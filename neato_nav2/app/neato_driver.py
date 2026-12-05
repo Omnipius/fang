@@ -1,0 +1,1479 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Async ROS 2 Jazzy bridge connecting Neato's ESP32 onboard smooth controller to Nav2."""
+
+import json
+import math
+import os
+import queue
+import socket
+import threading
+import time
+import urllib.request
+
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Quaternion, TransformStamped, Twist
+from nav2_msgs.action import ComputePathToPose
+from nav2_msgs.srv import ClearEntireCostmap
+from nav_msgs.msg import Odometry
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformBroadcaster, TransformListener
+
+
+def yaw_to_quat(yaw: float) -> Quaternion:
+    q = Quaternion()
+    q.x = 0.0
+    q.y = 0.0
+    q.z = math.sin(0.5 * yaw)
+    q.w = math.cos(0.5 * yaw)
+    return q
+
+
+def quat_to_yaw(q: Quaternion) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def wrap_angle(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+class NeatoDriver(Node):
+    def __init__(self):
+        super().__init__("neato_driver")
+
+        self.robot_host = os.environ.get("NEATO_HOST", "192.168.1.100")
+        self.robot_port = int(os.environ.get("NEATO_PORT", "9100"))
+        self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
+        self.bridge_switch_entity = os.environ.get("NEATO_BRIDGE_SWITCH", "switch.neato_vacuum_nav2_bridge").strip()
+        self.dock_wall_target = float(os.environ.get("NEATO_DOCK_WALL_TARGET_M", "0.0"))
+        self.dock_wall_yaw_ref = float(os.environ.get("NEATO_DOCK_WALL_YAW_REF", "0.0"))
+        self.dock_rear_angle_deg = float(os.environ.get("NEATO_DOCK_REAR_ANGLE_DEG", "180.0"))
+        self.dock_staging_x = float(os.environ.get("NEATO_DOCK_STAGING_X", "0.48"))
+        self.dock_staging_y = float(os.environ.get("NEATO_DOCK_STAGING_Y", "0.0"))
+        self.dock_staging_yaw = float(os.environ.get("NEATO_DOCK_STAGING_YAW", "0.0"))
+
+        self.pub_scan = self.create_publisher(LaserScan, "/scan", 10)
+        self.pub_odom = self.create_publisher(Odometry, "/odom", 10)
+        self.pub_status = self.create_publisher(String, "/neato/status", 10)
+        self.pub_init_pose = self.create_publisher(PoseWithCovarianceStamped, "/initialpose", 10)
+        self.tf_broadcaster = TransformBroadcaster(self)
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.cb_group = ReentrantCallbackGroup()
+
+        self.sub_cmd_vel = self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10, callback_group=self.cb_group)
+        self.sub_goal_cmd = self.create_subscription(String, "/neato/goal_cmd", self.on_goal_cmd, 10, callback_group=self.cb_group)
+        self.plan_client = ActionClient(self, ComputePathToPose, "compute_path_to_pose", callback_group=self.cb_group)
+        self.cli_clear_global = self.create_client(
+            ClearEntireCostmap, "/global_costmap/clear_entirely_global_costmap", callback_group=self.cb_group
+        )
+        self.cli_clear_local = self.create_client(
+            ClearEntireCostmap, "/local_costmap/clear_entirely_local_costmap", callback_group=self.cb_group
+        )
+
+        self.create_service(Trigger, "/neato/engage", self.srv_engage, callback_group=self.cb_group)
+        self.create_service(Trigger, "/neato/disengage", self.srv_disengage, callback_group=self.cb_group)
+        self.create_service(Trigger, "/neato/undock", self.srv_undock, callback_group=self.cb_group)
+        self.create_service(Trigger, "/neato/dock", self.srv_dock, callback_group=self.cb_group)
+        self.create_service(Trigger, "/neato/stop", self.srv_stop, callback_group=self.cb_group)
+        self.create_service(Trigger, "/neato/vacuum_on", self.srv_vacuum_on, callback_group=self.cb_group)
+        self.create_service(Trigger, "/neato/vacuum_off", self.srv_vacuum_off, callback_group=self.cb_group)
+        self.create_service(Trigger, "/neato/brush_on", self.srv_brush_on, callback_group=self.cb_group)
+        self.create_service(Trigger, "/neato/brush_off", self.srv_brush_off, callback_group=self.cb_group)
+
+        self.tx_lock = threading.Lock()
+        self.ctrl_lock = threading.Lock()
+        self.goal_lock = threading.Lock()
+
+        self.sock = None
+        self.rx_thread = None
+        self.rx_stop_ev = threading.Event()
+        self.handshake_q = queue.Queue(maxsize=64)
+
+        self.engaged = False
+        self.auto_mode = False
+        self.busy_maneuver = None
+        self.last_error = ""
+
+        # Live telemetry from ESP32
+        self.odom_x = 0.0
+        self.odom_y = 0.0
+        self.odom_th = 0.0
+        self.vx = 0.0
+        self.vth = 0.0
+        self.amcl_pose = [0.0, 0.0, 0.0]
+        self.tf_map_odom = [0.0, 0.0, 0.0]
+
+        self.fuel_pct = 0.0
+        self.ext_pwr = 0
+        self.vext_v = 0.0
+        self.bumpers = {"LSIDE": False, "LFRONT": False, "RFRONT": False, "RSIDE": False, "LLDS": False, "RLDS": False}
+        self.wheel_drops = False
+        self.esp_mode = 0
+        self.esp_wp_idx = 0
+        self.valid_rays = 0
+        self.lds_hz = 0.0
+        self._last_scan_ts = 0.0
+        self.last_ranges = [float("inf")] * 360
+        self.vacuum_on = False
+        self.brush_on = False
+
+        # Async ESP32 event synchronization
+        self.scan_ev = threading.Event()
+        self.reached_ev = threading.Event()
+        self.move_done_ev = threading.Event()
+        self.rotate_done_ev = threading.Event()
+        self.dock_ev = threading.Event()
+        self.dock_result = None
+        self.bumper_ev = threading.Event()
+        self.obstacle_ev = threading.Event()
+        self.snag_ev = threading.Event()
+        self.stalled_ev = threading.Event()
+        self.last_bump_event_mask = 0
+        self.last_known_amcl = None
+        self.last_event = ""
+
+        # Active goal tracking
+        self.nav_state = "idle"
+        self.active_goal_id = None
+        self.goal_cancel_ev = threading.Event()
+        self.goal_thread = None
+
+        self._idle_tick = 0
+        self._init_pose_sent = False
+
+        self.create_timer(0.05, self.publish_odom, callback_group=self.cb_group)
+        self.create_timer(0.5, self.tf_sync_and_idle_tick, callback_group=self.cb_group)
+        self.get_logger().info(f"Neato async driver ready. Target ESP32 bridge {self.robot_host}:{self.robot_port}")
+
+    def ha_switch(self, turn_on: bool):
+        if not self.sup_token or not self.bridge_switch_entity:
+            return
+        svc = "turn_on" if turn_on else "turn_off"
+        req = urllib.request.Request(
+            f"http://supervisor/core/api/services/switch/{svc}",
+            data=json.dumps({"entity_id": self.bridge_switch_entity}).encode(),
+            headers={"Authorization": f"Bearer {self.sup_token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            r.read()
+
+    def _send_line(self, line: str) -> bool:
+        with self.tx_lock:
+            if not self.sock:
+                return False
+            try:
+                if not line.endswith("\n"):
+                    line += "\n"
+                self.sock.sendall(line.encode())
+                return True
+            except OSError as exc:
+                self.last_error = f"TCP send error: {exc}"
+                self.get_logger().error(self.last_error)
+                self._handle_disconnect()
+                return False
+
+    def _handle_disconnect(self):
+        self.engaged = False
+        self.auto_mode = False
+        self.goal_cancel_ev.set()
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _clear_handshake_q(self):
+        while not self.handshake_q.empty():
+            try:
+                self.handshake_q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _handshake_cmd(self, cmd_str: str, wait_s: float = 2.5, expect: str = None) -> str:
+        self._clear_handshake_q()
+        if not self._send_line(cmd_str):
+            raise RuntimeError("TCP bridge not connected")
+        exp = expect or ("#PONG" if cmd_str.strip() == "#PING" else cmd_str.strip().split()[0])
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                txt = self.handshake_q.get(timeout=rem)
+            except queue.Empty:
+                break
+            if exp in txt:
+                return txt
+        return ""
+
+    def _rx_loop(self, sock):
+        buf = b""
+        sock.settimeout(0.5)
+        while not self.rx_stop_ev.is_set() and self.sock is sock:
+            try:
+                chunk = sock.recv(8192)
+                if not chunk:
+                    if not self.rx_stop_ev.is_set() and self.engaged:
+                        self.last_error = "TCP bridge closed by ESP32"
+                        self.get_logger().error(self.last_error)
+                        self._handle_disconnect()
+                    break
+                buf += chunk
+                while b"\x1a" in buf:
+                    idx = buf.index(b"\x1a")
+                    frame = buf[:idx].decode(errors="replace")
+                    buf = buf[idx + 1 :]
+                    self._dispatch_frame(frame)
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if not self.rx_stop_ev.is_set() and self.engaged:
+                    self.last_error = f"TCP recv error: {exc}"
+                    self.get_logger().error(self.last_error)
+                    self._handle_disconnect()
+                break
+
+    def _dispatch_frame(self, frame: str):
+        if not frame:
+            return
+        if frame.startswith("#T "):
+            parts = frame[3:].split()
+            if len(parts) >= 12:
+                try:
+                    self.odom_x = float(parts[1])
+                    self.odom_y = float(parts[2])
+                    self.odom_th = float(parts[3])
+                    self.vx = float(parts[4])
+                    self.vth = float(parts[5])
+                    bmask = int(parts[6])
+                    self.bumpers = {
+                        "LSIDE": bool(bmask & 1),
+                        "LFRONT": bool(bmask & 2),
+                        "RFRONT": bool(bmask & 4),
+                        "RSIDE": bool(bmask & 8),
+                        "LLDS": bool(bmask & 16),
+                        "RLDS": bool(bmask & 32),
+                    }
+                    self.wheel_drops = bool(int(parts[7]))
+                    self.ext_pwr = int(parts[8])
+                    self.fuel_pct = float(parts[9])
+                    self.esp_mode = int(parts[10])
+                    self.esp_wp_idx = int(parts[11])
+                    if len(parts) >= 13:
+                        self.vext_v = float(parts[12])
+                    if self.wheel_drops and not self.last_error:
+                        self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
+                except ValueError:
+                    pass
+            return
+
+        if frame.startswith("#S "):
+            if "|" not in frame:
+                return
+            hdr, pts_str = frame[3:].split("|", 1)
+            hp = hdr.split()
+            if len(hp) >= 4:
+                try:
+                    self.odom_x = float(hp[1])
+                    self.odom_y = float(hp[2])
+                    self.odom_th = float(hp[3])
+                except ValueError:
+                    pass
+            now_m = time.monotonic()
+            dt = (now_m - self._last_scan_ts) if self._last_scan_ts > 0 else 1.1
+            self._last_scan_ts = now_m
+            if 0.1 < dt < 5.0:
+                self.lds_hz = round(1.0 / dt, 2)
+            ranges = [float("inf")] * 360
+            valid = 0
+            if pts_str:
+                for tok in pts_str.split(","):
+                    if ":" not in tok:
+                        continue
+                    try:
+                        d_s, mm_s = tok.split(":", 1)
+                        deg = int(d_s)
+                        dist_mm = int(mm_s)
+                        if 0 <= deg < 360 and 160 <= dist_mm <= 5050:
+                            ranges[deg] = dist_mm / 1000.0
+                            valid += 1
+                    except ValueError:
+                        continue
+            self.valid_rays = valid
+            self.last_ranges = ranges
+            msg = LaserScan()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = "base_laser"
+            msg.angle_min = 0.0
+            msg.angle_increment = math.pi / 180.0
+            msg.angle_max = 359.0 * msg.angle_increment
+            msg.scan_time = min(2.0, max(0.2, dt))
+            msg.range_min = 0.16
+            msg.range_max = 5.05
+            msg.ranges = ranges
+            self.pub_scan.publish(msg)
+            self.scan_ev.set()
+            return
+
+        if frame.startswith("#E "):
+            ev = frame[3:].strip()
+            self.last_event = ev
+            self.get_logger().info(f"ESP32 event: {ev}")
+            if ev == "REACHED":
+                self.reached_ev.set()
+            elif ev == "MOVE_DONE":
+                self.move_done_ev.set()
+            elif ev == "ROTATE_DONE":
+                self.rotate_done_ev.set()
+            elif ev in ("DOCKED", "DOCK_MISS"):
+                self.dock_result = ev
+                self.dock_ev.set()
+            elif ev == "DOCK_REAR_BUMP":
+                self.dock_result = "DOCK_REAR_BUMP"
+                self.dock_ev.set()
+            elif ev == "REAR_COLLISION":
+                self.get_logger().warning("Rear wheel-drop while backing cleared by driving forward")
+                self.move_done_ev.set()
+            elif ev.startswith("BUMPER"):
+                parts = ev.split()
+                if len(parts) >= 2:
+                    try:
+                        self.last_bump_event_mask = int(parts[1])
+                    except ValueError:
+                        pass
+                self.bumper_ev.set()
+                self.move_done_ev.set()
+            elif ev == "OBSTACLE":
+                self.obstacle_ev.set()
+            elif ev == "WHEEL_SNAG":
+                self.snag_ev.set()
+            elif ev == "STALLED":
+                self.stalled_ev.set()
+                self.move_done_ev.set()
+                self.rotate_done_ev.set()
+            elif ev == "WHEEL_DROP":
+                self.wheel_drops = True
+                self.dock_result = "WHEEL_DROP"
+                self.dock_ev.set()
+                self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
+                self.goal_cancel_ev.set()
+            elif ev == "WATCHDOG":
+                self.last_error = "ESP32 deadman watchdog triggered"
+                self.goal_cancel_ev.set()
+            return
+
+        try:
+            self.handshake_q.put_nowait(frame)
+        except queue.Full:
+            try:
+                self.handshake_q.get_nowait()
+                self.handshake_q.put_nowait(frame)
+            except queue.Empty:
+                pass
+
+    def _parse_kv(self, resp: str) -> dict:
+        out = {}
+        for ln in resp.splitlines():
+            p = [x.strip() for x in ln.split(",")]
+            if len(p) >= 2:
+                out[p[0]] = p[1]
+        return out
+
+    def publish_odom(self):
+        now = self.get_clock().now().to_msg()
+        q = yaw_to_quat(self.odom_th)
+        tf = TransformStamped()
+        tf.header.stamp = now
+        tf.header.frame_id = "odom"
+        tf.child_frame_id = "base_link"
+        tf.transform.translation.x = self.odom_x
+        tf.transform.translation.y = self.odom_y
+        tf.transform.translation.z = 0.0
+        tf.transform.rotation = q
+        self.tf_broadcaster.sendTransform(tf)
+
+        od = Odometry()
+        od.header.stamp = now
+        od.header.frame_id = "odom"
+        od.child_frame_id = "base_link"
+        od.pose.pose.position.x = self.odom_x
+        od.pose.pose.position.y = self.odom_y
+        od.pose.pose.orientation = q
+        od.twist.twist.linear.x = self.vx
+        od.twist.twist.angular.z = self.vth
+        self.pub_odom.publish(od)
+
+    def tf_sync_and_idle_tick(self):
+        try:
+            t = self.tf_buffer.lookup_transform("map", "odom", rclpy.time.Time())
+            tx = t.transform.translation.x
+            ty = t.transform.translation.y
+            tyaw = quat_to_yaw(t.transform.rotation)
+            self.tf_map_odom = [tx, ty, tyaw]
+            c, s = math.cos(tyaw), math.sin(tyaw)
+            mx = tx + c * self.odom_x - s * self.odom_y
+            my = ty + s * self.odom_x + c * self.odom_y
+            mth = wrap_angle(tyaw + self.odom_th)
+            self.amcl_pose = [round(mx, 3), round(my, 3), round(mth, 3)]
+            if self.engaged:
+                self.last_known_amcl = list(self.amcl_pose)
+            if self.engaged and self.auto_mode and self.sock:
+                self._send_line(f"#TF {tx:.4f} {ty:.4f} {tyaw:.4f}")
+        except Exception:
+            if self.engaged and self.auto_mode and self.sock:
+                self._send_line("#KEEPALIVE")
+
+        if not self.engaged:
+            if not self._init_pose_sent and self._idle_tick >= 6:
+                init = PoseWithCovarianceStamped()
+                init.header.stamp = self.get_clock().now().to_msg()
+                init.header.frame_id = "map"
+                init.pose.pose.orientation = yaw_to_quat(0.0)
+                init.pose.covariance[0] = 0.05
+                init.pose.covariance[7] = 0.05
+                init.pose.covariance[35] = 0.05
+                self.pub_init_pose.publish(init)
+                self._init_pose_sent = True
+            if self._idle_tick % 4 == 0:
+                msg = LaserScan()
+                msg.header.stamp = self.get_clock().now().to_msg()
+                msg.header.frame_id = "base_laser"
+                msg.angle_min = 0.0
+                msg.angle_increment = math.pi / 180.0
+                msg.angle_max = 359.0 * msg.angle_increment
+                msg.scan_time = 2.0
+                msg.range_min = 0.16
+                msg.range_max = 5.05
+                msg.ranges = [float("inf")] * 360
+                self.pub_scan.publish(msg)
+            self._idle_tick += 1
+
+        self.publish_status()
+
+    def publish_status(self):
+        msg = String()
+        msg.data = json.dumps({
+            "engaged": self.engaged,
+            "auto_mode": self.auto_mode,
+            "busy": self.busy_maneuver,
+            "nav_state": self.nav_state,
+            "odom": [round(self.odom_x, 3), round(self.odom_y, 3), round(self.odom_th, 3)],
+            "amcl": self.amcl_pose,
+            "fuel_pct": self.fuel_pct,
+            "ext_pwr": self.ext_pwr,
+            "vext_v": round(self.vext_v, 2),
+            "valid_rays": self.valid_rays,
+            "lds_hz": self.lds_hz,
+            "vacuum_on": self.vacuum_on,
+            "brush_on": self.brush_on,
+            "wheel_drops": self.wheel_drops,
+            "bumpers": self.bumpers,
+            "esp_mode": self.esp_mode,
+            "esp_wp_idx": self.esp_wp_idx,
+            "last_event": self.last_event,
+            "last_error": self.last_error,
+        })
+        self.pub_status.publish(msg)
+
+    def on_cmd_vel(self, msg: Twist):
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return
+        if self.busy_maneuver or (self.goal_thread and self.goal_thread.is_alive()):
+            return
+        v = max(-0.22, min(0.22, float(msg.linear.x)))
+        w = max(-0.75, min(0.75, float(msg.angular.z)))
+        self._send_line(f"#VEL {v:.3f} {w:.3f}")
+
+    def _compute_global_path(self, x: float, y: float, yaw: float = 0.0) -> list:
+        if not self.plan_client.wait_for_server(timeout_sec=3.0):
+            return []
+        goal = ComputePathToPose.Goal()
+        goal.goal = PoseStamped()
+        goal.goal.header.frame_id = "map"
+        goal.goal.header.stamp = self.get_clock().now().to_msg()
+        goal.goal.pose.position.x = float(x)
+        goal.goal.pose.position.y = float(y)
+        goal.goal.pose.orientation = yaw_to_quat(float(yaw))
+        goal.start = PoseStamped()
+        goal.start.header.frame_id = "map"
+        goal.start.header.stamp = goal.goal.header.stamp
+        goal.start.pose.position.x = float(self.amcl_pose[0])
+        goal.start.pose.position.y = float(self.amcl_pose[1])
+        goal.start.pose.orientation = yaw_to_quat(float(self.amcl_pose[2]))
+        goal.planner_id = "GridBased"
+        goal.use_start = True
+
+        ev = threading.Event()
+        holder = {"res": None}
+        fut = self.plan_client.send_goal_async(goal)
+
+        def on_goal(f):
+            gh = f.result()
+            if not gh or not gh.accepted:
+                ev.set()
+                return
+            gh.get_result_async().add_done_callback(lambda rf: (holder.update({"res": rf.result().result}), ev.set()))
+
+        fut.add_done_callback(on_goal)
+        if not ev.wait(timeout=6.0):
+            self.get_logger().warning("ComputePathToPose timed out waiting 6s")
+            return []
+        if holder["res"] is None:
+            self.get_logger().warning("ComputePathToPose goal rejected or empty result")
+            return []
+        poses = holder["res"].path.poses
+        if not poses:
+            self.get_logger().warning("ComputePathToPose returned 0 poses")
+            return []
+
+        raw = [(p.pose.position.x, p.pose.position.y) for p in poses]
+        if len(raw) >= 2 and math.hypot(raw[0][0] - self.amcl_pose[0], raw[0][1] - self.amcl_pose[1]) < 0.12:
+            raw = raw[1:]
+        sampled = [raw[0]]
+        min_step = 0.18
+        for px, py in raw[1:-1]:
+            if math.hypot(px - sampled[-1][0], py - sampled[-1][1]) >= min_step:
+                sampled.append((px, py))
+        if math.hypot(raw[-1][0] - sampled[-1][0], raw[-1][1] - sampled[-1][1]) > 0.03 or len(sampled) == 1:
+            sampled.append(raw[-1])
+
+        # Cap to 90 waypoints for ESP32 fixed buffer
+        if len(sampled) > 90:
+            stride = int(math.ceil((len(sampled) - 1) / 88.0))
+            trimmed = sampled[:-1:stride]
+            if trimmed[-1] != sampled[-1]:
+                trimmed.append(sampled[-1])
+            sampled = trimmed[:90]
+        return sampled
+
+    def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool):
+        pts_str = " ".join(f"{px:.3f},{py:.3f}" for px, py in pts)
+        cmd = f"#PATH {1 if has_yaw else 0} {final_yaw:.4f} {pts_str}"
+        ok = self._send_line(cmd)
+        self.get_logger().info(f"Sent #PATH ({len(pts)} pts, ok={ok}, yaw={has_yaw}:{final_yaw:.2f}): {cmd[:140]}")
+
+    def _clear_costmaps(self):
+        """Clear global and local costmaps to recover from stale transient obstacles."""
+        for cli in (self.cli_clear_local, self.cli_clear_global):
+            try:
+                if cli.wait_for_service(timeout_sec=1.0):
+                    ev = threading.Event()
+                    fut = cli.call_async(ClearEntireCostmap.Request())
+                    fut.add_done_callback(lambda _: ev.set())
+                    ev.wait(timeout=2.0)
+            except Exception:
+                pass
+
+    def _escape_open_space(self, prefer_back: bool = True) -> bool:
+        """Scan 8 LIDAR sectors and drive toward the clearest direction."""
+        if not self.engaged or not self.auto_mode or not self.sock or self.wheel_drops:
+            return False
+        ranges = list(self.last_ranges)
+        sector_clear = {}
+        for center in (0, 45, 90, 135, 180, 225, 270, 315):
+            vals = []
+            for d_off in range(-20, 21):
+                deg = (center + d_off) % 360
+                r = ranges[deg]
+                if 0.16 <= r <= 5.05:
+                    vals.append(r)
+            if len(vals) >= 4:
+                vals.sort()
+                sector_clear[center] = vals[max(0, int(0.20 * (len(vals) - 1)))]
+            else:
+                sector_clear[center] = 0.0
+
+        if prefer_back and sector_clear.get(180, 0.0) > 0.35:
+            self.get_logger().info(f"Recovery escape: backing 120mm (rear clearance={sector_clear[180]:.2f}m)")
+            self.move_done_ev.clear()
+            self._send_line("#MOVE -120 80")
+            self.move_done_ev.wait(timeout=4.5)
+            self._wait_fresh_scan(timeout=2.5)
+            return True
+
+        scores = dict(sector_clear)
+        if self.last_bump_event_mask & 3:
+            scores[45] = scores.get(45, 0.0) - 0.15
+        if self.last_bump_event_mask & 12:
+            scores[315] = scores.get(315, 0.0) - 0.15
+        best_sec = max(scores, key=lambda k: scores[k])
+        if sector_clear.get(best_sec, 0.0) <= 0.42:
+            return False
+
+        rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
+        self.get_logger().info(
+            f"Recovery escape: turning {math.degrees(rel):+.0f}deg (clr={sector_clear[best_sec]:.2f}m) -> +160mm"
+        )
+        if abs(rel) > 0.15:
+            self.rotate_done_ev.clear()
+            self._send_line(f"#ROTATE_REL {rel:.4f}")
+            self.rotate_done_ev.wait(timeout=5.0)
+        self.move_done_ev.clear()
+        self._send_line("#MOVE 160 80")
+        self.move_done_ev.wait(timeout=5.0)
+        self._wait_fresh_scan(timeout=2.5)
+        return True
+
+    def _spin_relocalize(self):
+        """Perform small +/-0.60 rad sweeps with fresh scans to refresh AMCL and clear costmaps."""
+        if not self.engaged or not self.auto_mode or not self.sock or self.wheel_drops:
+            return
+        self.get_logger().info("Recovery spin relocalization (+/-0.60 rad)")
+        for ang in (0.60, -0.60):
+            self.rotate_done_ev.clear()
+            self._send_line(f"#ROTATE_REL {ang:.4f}")
+            self.rotate_done_ev.wait(timeout=5.0)
+            self._wait_fresh_scan(timeout=2.5)
+        self._clear_costmaps()
+
+    def _plan_with_recovery(self, x: float, y: float, yaw: float, allow_goal_nudge: bool = True) -> list:
+        """Tiered global planner: direct -> clear costmaps -> open-space escape -> spin -> nudged goal."""
+        pts = self._compute_global_path(x, y, yaw)
+        if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+            return pts
+
+        self.get_logger().info("Plan recovery tier 1: clearing costmaps & refreshing scan")
+        self._clear_costmaps()
+        self._wait_fresh_scan(timeout=2.5)
+        pts = self._compute_global_path(x, y, yaw)
+        if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+            return pts
+
+        self.get_logger().info("Plan recovery tier 2: escaping to open LIDAR space")
+        if self._escape_open_space(prefer_back=True):
+            self._clear_costmaps()
+            pts = self._compute_global_path(x, y, yaw)
+            if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+                return pts
+
+        self.get_logger().info("Plan recovery tier 3: spin relocalize")
+        self._spin_relocalize()
+        pts = self._compute_global_path(x, y, yaw)
+        if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+            return pts
+
+        if allow_goal_nudge:
+            rx, ry = self.amcl_pose[0], self.amcl_pose[1]
+            cands = [(x + 0.24, y), (x - 0.24, y), (x, y + 0.24), (x, y - 0.24)]
+            cands.sort(key=lambda c: math.hypot(c[0] - rx, c[1] - ry))
+            for nx, ny in cands:
+                pts = self._compute_global_path(nx, ny, yaw)
+                if pts:
+                    self.get_logger().info(f"Plan recovery tier 4: nudged goal to ({nx:.2f}, {ny:.2f})")
+                    return pts
+        return []
+
+    def execute_path_goal(
+        self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, timeout_s: float = 120.0, allow_goal_nudge: bool = True
+    ) -> int:
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return GoalStatus.STATUS_ABORTED
+
+        self.last_error = ""
+        self.goal_cancel_ev.clear()
+        self.reached_ev.clear()
+        self.bumper_ev.clear()
+        self.obstacle_ev.clear()
+        self.snag_ev.clear()
+        self.stalled_ev.clear()
+
+        pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+        if not pts:
+            self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"
+            self.get_logger().warning(self.last_error)
+            return GoalStatus.STATUS_ABORTED
+
+        self._send_path_to_esp(pts, yaw, has_yaw)
+        deadline = time.monotonic() + timeout_s
+        recoveries = 0
+        max_recoveries = 6
+        consec_obstacles = 0
+        consec_collisions = 0
+        stall_count = 0
+        last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
+        last_replan_ts = time.monotonic()
+        progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], time.monotonic())
+
+        def abort_check():
+            return self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
+
+        while time.monotonic() < deadline:
+            if abort_check():
+                self._send_line("#STOP")
+                return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
+
+            if self.reached_ev.wait(timeout=0.35):
+                return GoalStatus.STATUS_SUCCEEDED
+
+            if self.obstacle_ev.is_set():
+                self.obstacle_ev.clear()
+                recoveries += 1
+                if recoveries > max_recoveries:
+                    self._send_line("#STOP")
+                    self.last_error = "Too many recoveries during path"
+                    return GoalStatus.STATUS_ABORTED
+                if math.hypot(self.amcl_pose[0] - last_evt_xy[0], self.amcl_pose[1] - last_evt_xy[1]) < 0.35:
+                    consec_obstacles += 1
+                else:
+                    consec_obstacles = 1
+                last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
+                self.get_logger().info(f"Proactive obstacle brake (count={consec_obstacles}, rec={recoveries}/{max_recoveries})")
+                time.sleep(1.0)
+                if abort_check():
+                    return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
+                self._wait_fresh_scan(timeout=2.5)
+                if consec_obstacles >= 2:
+                    self._escape_open_space(prefer_back=True)
+                    self._clear_costmaps()
+                pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                if not pts2:
+                    self._send_line("#STOP")
+                    self.last_error = "No bypass path around obstacle"
+                    return GoalStatus.STATUS_ABORTED
+                pts = pts2
+                last_replan_ts = time.monotonic()
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
+                self._send_path_to_esp(pts, yaw, has_yaw)
+                continue
+
+            if self.bumper_ev.is_set() or self.snag_ev.is_set():
+                is_snag = self.snag_ev.is_set()
+                self.bumper_ev.clear()
+                self.snag_ev.clear()
+                recoveries += 1
+                if recoveries > max_recoveries:
+                    self._send_line("#STOP")
+                    self.last_error = "Too many collisions/snags during path"
+                    return GoalStatus.STATUS_ABORTED
+                if math.hypot(self.amcl_pose[0] - last_evt_xy[0], self.amcl_pose[1] - last_evt_xy[1]) < 0.35:
+                    consec_collisions += 1
+                else:
+                    consec_collisions = 1
+                last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
+                self.get_logger().info(
+                    f"Collision recovery ({'WHEEL_SNAG' if is_snag else 'BUMPER'}, "
+                    f"consec={consec_collisions}, rec={recoveries}/{max_recoveries})"
+                )
+                time.sleep(1.2)
+                if abort_check():
+                    return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
+                self._wait_fresh_scan(timeout=2.5)
+                if consec_collisions >= 2:
+                    self._escape_open_space(prefer_back=False)
+                    self._clear_costmaps()
+                pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                if not pts2:
+                    self._send_line("#STOP")
+                    self.last_error = "No recovery path after collision"
+                    return GoalStatus.STATUS_ABORTED
+                pts = pts2
+                last_replan_ts = time.monotonic()
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
+                self._send_path_to_esp(pts, yaw, has_yaw)
+                continue
+
+            now = time.monotonic()
+            dist_goal = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
+
+            if math.hypot(self.amcl_pose[0] - progress_anchor[0], self.amcl_pose[1] - progress_anchor[1]) > 0.10 or dist_goal < 0.20:
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], now)
+                consec_obstacles = 0
+                consec_collisions = 0
+            elif self.stalled_ev.is_set() or (now - progress_anchor[2] > 11.0):
+                self.stalled_ev.clear()
+                recoveries += 1
+                stall_count += 1
+                if recoveries > max_recoveries:
+                    self._send_line("#STOP")
+                    self.last_error = "Stalled waiting for progress toward goal"
+                    return GoalStatus.STATUS_ABORTED
+                self.get_logger().warning(f"Progress stall detected (stall={stall_count}, rec={recoveries}/{max_recoveries})")
+                self._send_line("#STOP")
+                if stall_count >= 2:
+                    self._spin_relocalize()
+                self._escape_open_space(prefer_back=True)
+                self._clear_costmaps()
+                if abort_check():
+                    return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
+                pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                if not pts2:
+                    self.last_error = "Unable to recover from stall"
+                    return GoalStatus.STATUS_ABORTED
+                pts = pts2
+                last_replan_ts = time.monotonic()
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
+                self._send_path_to_esp(pts, yaw, has_yaw)
+                continue
+
+            if pts and (now - last_replan_ts > 4.0) and dist_goal > 0.30:
+                min_d = min(math.hypot(px - self.amcl_pose[0], py - self.amcl_pose[1]) for px, py in pts)
+                if min_d > 0.60:
+                    self.get_logger().info(f"Off-path drift ({min_d:.2f}m); seamless replan")
+                    pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                    if pts2:
+                        pts = pts2
+                        last_replan_ts = time.monotonic()
+                        self._send_path_to_esp(pts, yaw, has_yaw)
+
+        self._send_line("#STOP")
+        return GoalStatus.STATUS_ABORTED
+
+    def on_goal_cmd(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        if data.get("cancel"):
+            self.cancel_active_goal()
+            return
+        x = float(data["x"])
+        y = float(data["y"])
+        yaw = float(data.get("yaw", 0.0))
+        has_yaw = bool(data.get("has_yaw", False))
+        goal_id = data.get("id") or f"g_{int(time.monotonic()*1000)}"
+
+        self.cancel_active_goal()
+        with self.goal_lock:
+            self.active_goal_id = goal_id
+            self.nav_state = "navigating"
+            self.goal_cancel_ev.clear()
+
+            def runner():
+                st = self.execute_path_goal(x, y, yaw=yaw, has_yaw=has_yaw, timeout_s=120.0)
+                if self.active_goal_id == goal_id:
+                    self.nav_state = f"done:{st}"
+
+            self.goal_thread = threading.Thread(target=runner, daemon=True)
+            self.goal_thread.start()
+
+    def cancel_active_goal(self):
+        self.goal_cancel_ev.set()
+        t = self.goal_thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        self.nav_state = "cancelled"
+
+    def srv_engage(self, req, res):
+        with self.ctrl_lock:
+            if self.engaged and self.sock and self.auto_mode:
+                res.success = True
+                res.message = "Already engaged"
+                return res
+            try:
+                self.ha_switch(True)
+                time.sleep(0.45)
+                s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+                self.rx_stop_ev.clear()
+                self.auto_mode = False
+                self.sock = s
+                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
+                self.rx_thread.start()
+
+                pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
+                if "#PONG" not in pong:
+                    raise RuntimeError(f"Unexpected PING response: {pong!r}")
+
+                self._handshake_cmd("TestMode On", wait_s=3.0)
+                self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
+                self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
+
+                for _ in range(3):
+                    chg = self._handshake_cmd("GetCharger", wait_s=2.0, expect="FuelPercent")
+                    kv = self._parse_kv(chg)
+                    if "ExtPwrPresent" in kv or "FuelPercent" in kv or "VExtV" in kv:
+                        if "FuelPercent" in kv:
+                            self.fuel_pct = float(kv["FuelPercent"])
+                        if "VExtV" in kv:
+                            self.vext_v = float(kv["VExtV"])
+                            if self.vext_v >= 10.0:
+                                self.ext_pwr = 1
+                            elif self.vext_v < 5.0:
+                                self.ext_pwr = 0
+                            elif "ExtPwrPresent" in kv:
+                                self.ext_pwr = int(kv["ExtPwrPresent"])
+                        elif "ExtPwrPresent" in kv:
+                            self.ext_pwr = int(kv["ExtPwrPresent"])
+                        break
+                    time.sleep(0.25)
+
+                self.odom_x = 0.0
+                self.odom_y = 0.0
+                self.odom_th = 0.0
+                self.vx = 0.0
+                self.vth = 0.0
+                self.wheel_drops = False
+                self.last_error = ""
+                self.nav_state = "idle"
+
+                time.sleep(3.5)
+                ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+                if "AUTO_ON" not in ack:
+                    raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+                self.auto_mode = True
+                self.engaged = True
+
+                for _ in range(3):
+                    self.scan_ev.clear()
+                    self.scan_ev.wait(timeout=4.0)
+                    if self.valid_rays >= 50:
+                        break
+
+                init = PoseWithCovarianceStamped()
+                init.header.stamp = self.get_clock().now().to_msg()
+                init.header.frame_id = "map"
+                if self.ext_pwr == 1:
+                    init.pose.pose.orientation = yaw_to_quat(0.0)
+                    init.pose.covariance[0] = 0.05
+                    init.pose.covariance[7] = 0.05
+                    init.pose.covariance[35] = 0.05
+                elif self.last_known_amcl and math.hypot(self.last_known_amcl[0], self.last_known_amcl[1]) > 0.6:
+                    init.pose.pose.position.x = float(self.last_known_amcl[0])
+                    init.pose.pose.position.y = float(self.last_known_amcl[1])
+                    init.pose.pose.orientation = yaw_to_quat(float(self.last_known_amcl[2]))
+                    init.pose.covariance[0] = 0.25
+                    init.pose.covariance[7] = 0.25
+                    init.pose.covariance[35] = 0.20
+                else:
+                    init.pose.pose.position.x = self.dock_staging_x
+                    init.pose.pose.position.y = self.dock_staging_y
+                    init.pose.pose.orientation = yaw_to_quat(self.dock_staging_yaw)
+                    init.pose.covariance[0] = 0.25
+                    init.pose.covariance[7] = 0.25
+                    init.pose.covariance[35] = 0.20
+                self.pub_init_pose.publish(init)
+                self._init_pose_sent = True
+
+                res.success = True
+                res.message = (
+                    f"Engaged onboard controller (ext_pwr={self.ext_pwr}, "
+                    f"vext={self.vext_v:.2f}V, fuel={self.fuel_pct}%, rays={self.valid_rays})"
+                )
+            except Exception as exc:
+                self.last_error = str(exc)
+                self._handle_disconnect()
+                res.success = False
+                res.message = f"Engage failed: {exc}"
+        return res
+
+    def srv_disengage(self, req, res):
+        self.cancel_active_goal()
+        with self.ctrl_lock:
+            self.engaged = False
+            self.busy_maneuver = None
+            try:
+                if self.sock:
+                    self._send_line("#STOP")
+                    self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+                    self.auto_mode = False
+                    self.vacuum_on = False
+                    self.brush_on = False
+                    self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
+                    self._handshake_cmd("TestMode Off", wait_s=1.5)
+                res.success = True
+                res.message = "Disengaged cleanly"
+            except Exception as exc:
+                self.last_error = str(exc)
+                res.success = False
+                res.message = f"Disengage error: {exc}"
+            finally:
+                self.auto_mode = False
+                self.rx_stop_ev.set()
+                if self.sock:
+                    try:
+                        self.sock.close()
+                    except OSError:
+                        pass
+                    self.sock = None
+                try:
+                    self.ha_switch(False)
+                except Exception:
+                    pass
+        return res
+
+    def srv_stop(self, req, res):
+        self.cancel_active_goal()
+        self.busy_maneuver = None
+        if self.sock:
+            self._send_line("#STOP")
+        self.vacuum_on = False
+        self.brush_on = False
+        res.success = True
+        res.message = "Stopped motors, vacuum, and brush"
+        return res
+
+    def srv_vacuum_on(self, req, res):
+        if not self.engaged or not self.auto_mode:
+            res.success = False
+            res.message = "Not engaged"
+            return res
+        self._send_line("#VAC 65")
+        self.vacuum_on = True
+        res.success = True
+        res.message = "Vacuum ON (65%)"
+        return res
+
+    def srv_vacuum_off(self, req, res):
+        if self.sock and self.auto_mode:
+            self._send_line("#VAC 0")
+        self.vacuum_on = False
+        res.success = True
+        res.message = "Vacuum OFF"
+        return res
+
+    def srv_brush_on(self, req, res):
+        if not self.engaged or not self.auto_mode:
+            res.success = False
+            res.message = "Not engaged"
+            return res
+        self._send_line("#BRUSH 1200")
+        self.brush_on = True
+        res.success = True
+        res.message = "Brush ON (1200 RPM)"
+        return res
+
+    def srv_brush_off(self, req, res):
+        if self.sock and self.auto_mode:
+            self._send_line("#BRUSH 0")
+        self.brush_on = False
+        res.success = True
+        res.message = "Brush OFF"
+        return res
+
+    def srv_undock(self, req, res):
+        if not self.engaged or not self.auto_mode or not self.sock:
+            res.success = False
+            res.message = "Engage robot first"
+            return res
+        with self.ctrl_lock:
+            self.busy_maneuver = "undock"
+            try:
+                if self.ext_pwr == 0 and self.vext_v < 5.0:
+                    ranges = self._wait_fresh_scan(timeout=2.0)
+                    wpre = self._measure_dock_walls(ranges)
+                    if wpre is not None and wpre["d_back"] >= 0.45:
+                        self.get_logger().info(
+                            f"Undock skipped: already off dock (d_back={wpre['d_back']:.2f}m, ext_pwr=0, vext={self.vext_v:.2f}V)"
+                        )
+                        res.success = True
+                        res.message = (
+                            f"Already off dock (d_back={wpre['d_back']:.2f}m, "
+                            f"ext_pwr=0, vext={self.vext_v:.2f}V)"
+                        )
+                        return res
+                self.move_done_ev.clear()
+                self._send_line("#MOVE 340 120")
+                if not self.move_done_ev.wait(timeout=10.0):
+                    self._send_line("#STOP")
+                    res.success = False
+                    res.message = "Undock move timed out"
+                    return res
+                deadline = time.monotonic() + 4.5
+                while time.monotonic() < deadline and self.ext_pwr != 0:
+                    time.sleep(0.20)
+                ranges = self._wait_fresh_scan(timeout=3.0)
+                wcheck = self._measure_dock_walls(ranges)
+                self.get_logger().info(f"Post-undock wall check: {wcheck}")
+                res.success = True
+                res.message = (
+                    f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), "
+                    f"ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
+                )
+            except Exception as exc:
+                self.last_error = str(exc)
+                res.success = False
+                res.message = f"Undock error: {exc}"
+            finally:
+                self.busy_maneuver = None
+        return res
+
+    def _wait_fresh_scan(self, timeout: float = 3.0) -> list:
+        self.scan_ev.clear()
+        self.scan_ev.wait(timeout=timeout)
+        return list(self.last_ranges)
+
+    @staticmethod
+    def _ols_line(pts: list):
+        n = len(pts)
+        sx = sum(p[0] for p in pts)
+        sy = sum(p[1] for p in pts)
+        sxx = sum(p[0] * p[0] for p in pts)
+        sxy = sum(p[0] * p[1] for p in pts)
+        den = n * sxx - sx * sx
+        if abs(den) < 1e-6:
+            return None
+        m = (n * sxy - sx * sy) / den
+        b = (sy - m * sx) / n
+        return m, b
+
+    def _measure_dock_walls(self, ranges: list):
+        """Measure dock tower face, rear wall, and optional 2-pass side-wall right-wall fit."""
+        proj = {
+            d: ranges[d] * math.cos(math.radians(d - self.dock_rear_angle_deg))
+            for d in range(158, 219)
+            if 0.16 <= ranges[d] <= 1.80
+        }
+        back_vals = sorted(proj[d] for d in range(160, 215) if d in proj)
+        if len(back_vals) < 5:
+            return None
+        d_back = back_vals[len(back_vals) // 2]
+
+        rear_vals = sorted(
+            proj[d]
+            for d in list(range(158, 173)) + list(range(204, 219))
+            if d in proj
+        )
+        if len(rear_vals) >= 3:
+            d_rear = rear_vals[len(rear_vals) // 2]
+        else:
+            all_sorted = sorted(proj.values())
+            d_rear = all_sorted[int(0.75 * (len(all_sorted) - 1))] if all_sorted else None
+
+        notch_rays = [
+            d for d in range(166, 211)
+            if d in proj and d_rear is not None and proj[d] <= d_rear - 0.040
+        ]
+        best_cluster = []
+        cur_cluster = []
+        for d in notch_rays:
+            if not cur_cluster or (d - cur_cluster[-1]) <= 3:
+                cur_cluster.append(d)
+            else:
+                if len(cur_cluster) > len(best_cluster):
+                    best_cluster = cur_cluster
+                cur_cluster = [d]
+        if len(cur_cluster) > len(best_cluster):
+            best_cluster = cur_cluster
+
+        if len(best_cluster) >= 5:
+            dock_notch = True
+            c_vals = sorted(proj[d] for d in best_cluster)
+            d_dock = c_vals[len(c_vals) // 2]
+            notch_deg = 0.5 * (best_cluster[0] + best_cluster[-1])
+        else:
+            dock_notch = False
+            notch_deg = None
+            dock_vals = sorted(proj[d] for d in range(180, 196) if d in proj)
+            d_dock = dock_vals[len(dock_vals) // 2] if len(dock_vals) >= 3 else None
+
+        if dock_notch:
+            dist_to_contacts = max(0.05, d_dock - 0.068)
+        elif d_rear is not None:
+            dist_to_contacts = max(0.05, d_rear - 0.160)
+        else:
+            dist_to_contacts = max(0.05, d_back - 0.160)
+
+        pts = []
+        for d in range(225, 330):
+            r = ranges[d]
+            if not (0.16 <= r <= 1.05):
+                continue
+            a = math.radians(d)
+            px = r * math.cos(a)
+            py = r * math.sin(a)
+            if -0.75 <= py <= -0.14 and 0.02 <= (px + dist_to_contacts) <= 0.65:
+                pts.append((px, py))
+
+        fit_ok = False
+        d_wall = None
+        wall_yaw = self.dock_wall_yaw_ref + self.amcl_pose[2]
+        inliers = []
+
+        if len(pts) >= 12:
+            fit1 = self._ols_line(pts)
+            if fit1 is not None:
+                m1, b1 = fit1
+                inliers = [p for p in pts if abs(p[1] - (m1 * p[0] + b1)) <= 0.015]
+                if len(inliers) >= 10:
+                    fit2 = self._ols_line(inliers)
+                    if fit2 is not None:
+                        m, b = fit2
+                        rms = math.sqrt(sum((p[1] - (m * p[0] + b)) ** 2 for p in inliers) / len(inliers))
+                        if rms <= 0.015 and abs(m) < 0.6:
+                            wall_yaw = -math.atan(m)
+                            d_wall = abs(b) / math.hypot(1.0, m)
+                            fit_ok = True
+
+        if not fit_ok:
+            right_vals = sorted(
+                -ranges[d] * math.sin(math.radians(d))
+                for d in range(268, 286)
+                if 0.16 <= ranges[d] <= 1.10
+            )
+            if len(right_vals) >= 5:
+                d_wall = right_vals[len(right_vals) // 2]
+            elif self.dock_wall_target <= 0.0:
+                d_wall = None
+            else:
+                return None
+
+        notch_y_err = (
+            d_dock * math.tan(math.radians(notch_deg - (180.0 - math.degrees(wall_yaw))))
+            if (dock_notch and notch_deg is not None and d_dock is not None)
+            else None
+        )
+
+        return {
+            "d_wall": d_wall,
+            "wall_yaw": wall_yaw,
+            "d_back": d_back,
+            "d_dock": d_dock if d_dock is not None else d_back,
+            "d_rear": d_rear if d_rear is not None else d_back,
+            "dock_notch": dock_notch,
+            "notch_deg": notch_deg,
+            "notch_y_err": notch_y_err,
+            "dist_to_contacts": dist_to_contacts,
+            "fit_ok": fit_ok,
+            "right_n": len(inliers) if fit_ok else len(pts),
+            "back_n": len(back_vals),
+        }
+
+    def _lidar_dock_servo(self) -> tuple:
+        dock_wall_target = self.dock_wall_target
+        use_side_wall = dock_wall_target > 0.0
+        lateral_offsets = (0.0, -0.010, 0.010)
+        attempts_used = 0
+        for attempt in range(3):
+            attempts_used = attempt + 1
+            if attempt == 0 or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.35:
+                self.rotate_done_ev.clear()
+                self._send_line(f"#ROTATE {self.dock_staging_yaw:.4f}")
+                self.rotate_done_ev.wait(timeout=6.0)
+                time.sleep(0.2)
+
+            ranges = self._wait_fresh_scan(timeout=3.0)
+            m = self._measure_dock_walls(ranges)
+            if m is None:
+                self.get_logger().warning(f"Dock attempt {attempts_used}: dock walls LIDAR unavailable")
+                continue
+
+            eff_target = dock_wall_target + lateral_offsets[attempt]
+            dw_s = f"{m['d_wall']:.3f}m" if m["d_wall"] is not None else "None"
+            err_s = f"{m['d_wall'] - eff_target:+.3f}m" if (use_side_wall and m["d_wall"] is not None) else "disabled"
+            nd_s = f"{m['notch_deg']:.1f}" if m["notch_deg"] is not None else "None"
+            nye_s = f"{m['notch_y_err']:+.3f}m" if m["notch_y_err"] is not None else "None"
+            self.get_logger().info(
+                f"Dock attempt {attempts_used} walls: d_wall={dw_s} "
+                f"(target={eff_target:.3f}m, err={err_s}, "
+                f"wall_yaw={m['wall_yaw']:+.3f}, ref={self.dock_wall_yaw_ref:+.3f}, fit={m['fit_ok']}, n={m['right_n']}) "
+                f"d_back={m['d_back']:.3f}m d_dock={m['d_dock']:.3f}m d_rear={m['d_rear']:.3f}m "
+                f"notch={m['dock_notch']} notch_deg={nd_s} notch_y={nye_s} contacts~={m['dist_to_contacts']:.3f}m amcl={self.amcl_pose}"
+            )
+
+            if m["d_back"] < 0.34:
+                fwd_mm = int((0.44 - m["d_back"]) * 1000)
+                if fwd_mm > 25:
+                    self.move_done_ev.clear()
+                    self._send_line(f"#MOVE {fwd_mm} 90")
+                    self.move_done_ev.wait(timeout=7.0)
+                    time.sleep(0.2)
+                    ranges = self._wait_fresh_scan(timeout=3.0)
+                    m = self._measure_dock_walls(ranges) or m
+
+            yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
+            if use_side_wall and m["fit_ok"] and 0.020 < abs(yaw_err_wall) < 0.30:
+                self.get_logger().info(
+                    f"Dock square-up: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err_wall:+.3f}rad"
+                )
+                self.rotate_done_ev.clear()
+                self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
+                self.rotate_done_ev.wait(timeout=6.0)
+                time.sleep(0.2)
+                ranges = self._wait_fresh_scan(timeout=3.0)
+                m = self._measure_dock_walls(ranges) or m
+
+            if use_side_wall and m["d_wall"] is not None:
+                y_err = m["d_wall"] - eff_target
+                if 0.18 <= m["d_wall"] <= 0.75 and abs(y_err) > 0.014:
+                    turn = (-math.pi / 2.0) if y_err > 0.0 else (math.pi / 2.0)
+                    step_mm = int(min(0.35, abs(y_err)) * 1000)
+                    self.get_logger().info(f"Dock sidestep: y_err={y_err:+.3f}m -> turn={turn:+.2f} move={step_mm}mm")
+                    self.rotate_done_ev.clear()
+                    self._send_line(f"#ROTATE_REL {turn:.4f}")
+                    self.rotate_done_ev.wait(timeout=6.0)
+                    self.move_done_ev.clear()
+                    self._send_line(f"#MOVE {step_mm} 80")
+                    self.move_done_ev.wait(timeout=7.0)
+                    self.rotate_done_ev.clear()
+                    self._send_line(f"#ROTATE_REL {-turn:.4f}")
+                    self.rotate_done_ev.wait(timeout=6.0)
+                    time.sleep(0.2)
+                    ranges = self._wait_fresh_scan(timeout=3.0)
+                    m = self._measure_dock_walls(ranges) or m
+                    yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
+                    if m["fit_ok"] and 0.018 < abs(yaw_err_wall) < 0.25:
+                        self.get_logger().info(
+                            f"Dock post-sidestep trim: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err_wall:+.3f}rad"
+                        )
+                        self.rotate_done_ev.clear()
+                        self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
+                        self.rotate_done_ev.wait(timeout=6.0)
+                        time.sleep(0.2)
+                        ranges = self._wait_fresh_scan(timeout=3.0)
+                        m = self._measure_dock_walls(ranges) or m
+
+            if m["dist_to_contacts"] > 0.46:
+                bak_mm = int((m["dist_to_contacts"] - 0.32) * 1000)
+                self.get_logger().info(f"Dock standoff back-in: {bak_mm}mm (contacts~={m['dist_to_contacts']:.3f}m)")
+                self.move_done_ev.clear()
+                self._send_line(f"#MOVE -{bak_mm} 45")
+                self.move_done_ev.wait(timeout=7.0)
+                time.sleep(0.2)
+                ranges = self._wait_fresh_scan(timeout=3.0)
+                m = self._measure_dock_walls(ranges) or m
+                yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
+                if use_side_wall and m["fit_ok"] and 0.020 < abs(yaw_err_wall) < 0.25:
+                    self.rotate_done_ev.clear()
+                    self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
+                    self.rotate_done_ev.wait(timeout=6.0)
+                    time.sleep(0.2)
+                    ranges = self._wait_fresh_scan(timeout=3.0)
+                    m = self._measure_dock_walls(ranges) or m
+            elif m["dist_to_contacts"] < 0.22:
+                fwd_mm = int((0.34 - m["dist_to_contacts"]) * 1000)
+                self.get_logger().info(f"Dock standoff pull-out: {fwd_mm}mm (contacts~={m['dist_to_contacts']:.3f}m)")
+                self.move_done_ev.clear()
+                self._send_line(f"#MOVE {fwd_mm} 80")
+                self.move_done_ev.wait(timeout=7.0)
+                time.sleep(0.2)
+                ranges = self._wait_fresh_scan(timeout=3.0)
+                m = self._measure_dock_walls(ranges) or m
+
+            dist_to_contacts = m["dist_to_contacts"]
+            wiggle_start_mm = max(0, int((dist_to_contacts - 0.100) * 1000))
+            max_mm = min(580, max(160, int((dist_to_contacts + 0.055) * 1000)))
+            dw_s2 = f"{m['d_wall']:.3f}m" if m["d_wall"] is not None else "None"
+            nd_s2 = f"{m['notch_deg']:.1f}" if m["notch_deg"] is not None else "None"
+            nye_s2 = f"{m['notch_y_err']:+.3f}m" if m["notch_y_err"] is not None else "None"
+            self.get_logger().info(
+                f"Dock attempt {attempts_used} backup: d_wall={dw_s2} (target={eff_target:.3f}m) "
+                f"wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} fit={m['fit_ok']} d_back={m['d_back']:.3f}m "
+                f"d_dock={m['d_dock']:.3f}m d_rear={m['d_rear']:.3f}m notch={m['dock_notch']} notch_deg={nd_s2} notch_y={nye_s2} "
+                f"contacts~={dist_to_contacts:.3f}m wiggle_start_mm={wiggle_start_mm} max_mm={max_mm} amcl={self.amcl_pose}"
+            )
+            self.dock_result = None
+            self.dock_ev.clear()
+            self._send_line(f"#DOCK_BACK {max_mm} 25 {wiggle_start_mm}")
+            self.dock_ev.wait(timeout=40.0)
+            time.sleep(0.75)
+
+            if self.dock_result == "DOCK_REAR_BUMP":
+                self.get_logger().warning(
+                    f"Dock attempt {attempts_used} hit rear wheel-drop; waiting for +80mm forward clear"
+                )
+                time.sleep(1.3)
+                if self.wheel_drops:
+                    self.get_logger().error(
+                        f"Dock attempt {attempts_used}: wheel drop persisted after forward clear; aborting dock"
+                    )
+                    return False, attempts_used
+                if attempt < 2:
+                    self.move_done_ev.clear()
+                    self._send_line("#MOVE 240 75")
+                    self.move_done_ev.wait(timeout=7.0)
+                    continue
+                return False, attempts_used
+
+            if self.dock_result == "WHEEL_DROP" or self.wheel_drops:
+                self.get_logger().error(f"Dock attempt {attempts_used} hit WHEEL_DROP; aborting dock")
+                return False, attempts_used
+
+            if self.dock_result == "DOCKED" or self.ext_pwr == 1 or self.vext_v >= 10.0:
+                self.get_logger().info(
+                    f"Docked cleanly via LIDAR + wiggle servo on attempt {attempts_used} "
+                    f"(ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
+                )
+                return True, attempts_used
+
+            if attempt < 2 and not self.wheel_drops:
+                self.get_logger().warning(f"Dock attempt {attempts_used} missed contacts; pulling forward 260mm")
+                self.move_done_ev.clear()
+                self._send_line("#MOVE 260 75")
+                self.move_done_ev.wait(timeout=7.0)
+
+        return (self.ext_pwr == 1 or self.dock_result == "DOCKED"), attempts_used
+
+    def srv_dock(self, req, res):
+        if not self.engaged or not self.auto_mode or not self.sock:
+            res.success = False
+            res.message = "Engage robot first"
+            return res
+
+        self.cancel_active_goal()
+        with self.ctrl_lock:
+            self.busy_maneuver = "dock_nav"
+            attempts_used = 0
+            try:
+                self._send_line("#VAC 0")
+                self._send_line("#BRUSH 0")
+                self.vacuum_on = False
+                self.brush_on = False
+
+                if self.ext_pwr == 1 or self.vext_v >= 10.0:
+                    self.dock_result = "DOCKED"
+                    res.success = True
+                    res.message = f"Already docked (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
+                    return res
+
+                ranges = self._wait_fresh_scan(timeout=3.0)
+                pre_m = self._measure_dock_walls(ranges)
+                in_staging = (
+                    math.hypot(self.amcl_pose[0] - self.dock_staging_x, self.amcl_pose[1] - self.dock_staging_y) < 0.75
+                    and pre_m is not None
+                    and pre_m["d_back"] < 1.15
+                )
+                if not in_staging:
+                    st = GoalStatus.STATUS_ABORTED
+                    for dx, dy in ((0.0, 0.0), (0.10, 0.05), (0.17, 0.0), (0.07, -0.05)):
+                        sx, sy = self.dock_staging_x + dx, self.dock_staging_y + dy
+                        st = self.execute_path_goal(sx, sy, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=120.0, allow_goal_nudge=True)
+                        if st == GoalStatus.STATUS_SUCCEEDED or not self.engaged:
+                            break
+                        self.get_logger().warning(f"Staging pose ({sx:.2f}, {sy:.2f}) failed (status={st}); trying alternate")
+                    if st != GoalStatus.STATUS_SUCCEEDED or not self.engaged:
+                        res.success = False
+                        res.message = f"Failed to reach dock staging pose (status={st})"
+                        return res
+
+                self.busy_maneuver = "dock_backup"
+                docked, attempts_used = self._lidar_dock_servo()
+                res.success = docked
+                res.message = (
+                    f"Dock contact ext_pwr={self.ext_pwr} vext={self.vext_v:.2f}V ({self.dock_result}), "
+                    f"attempts={attempts_used}, amcl={self.amcl_pose}, odom=({self.odom_x:.2f},{self.odom_y:.2f})"
+                )
+            except Exception as exc:
+                self.last_error = str(exc)
+                res.success = False
+                res.message = f"Dock error: {exc}"
+            finally:
+                self.busy_maneuver = None
+        return res
+
+
+def main():
+    rclpy.init()
+    node = NeatoDriver()
+    exe = MultiThreadedExecutor(num_threads=4)
+    exe.add_node(node)
+    try:
+        exe.spin()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

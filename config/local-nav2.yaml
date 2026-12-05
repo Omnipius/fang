@@ -1,0 +1,40 @@
+substitutions:
+  name: neato-vacuum # Also set bridge_switch_entity in the Neato ROS 2 Nav2 add-on options if you rename this device.
+  comment: ""
+
+  infointerval: 2sec
+  chargerinterval: 2min
+
+  ota_password: !secret neato_vacuum_ota
+
+  ### Home Assistant Wi-Fi & API secrets:
+  wifi_ssid: !secret wifi_ssid
+  wifi_password: !secret wifi_password
+  ha_encryption_key: !secret neato_vacuum_api
+
+  ### Optional custom UART pins:
+  # uart_tx: 7
+  # uart_rx: 6
+
+
+esphome:
+  includes:
+    - comp/nav2_tcp_bridge.h
+
+
+wifi:
+  # domain: .lan
+  # use_address: 192.168.1.100
+
+
+packages:
+  - !include boards/esp32c6.yaml
+  # - !include boards/esp32.yaml
+  # - !include boards/esp32c3.yaml
+  # - !include boards/esp32s3.yaml
+
+  - !include comp/ha.yaml
+  # - !include comp/no-ha.yaml
+
+  - !include comp/webserver.yaml
+  - !include comp/gen3-nav2.yaml

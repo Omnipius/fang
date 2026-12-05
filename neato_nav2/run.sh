@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+source /opt/ros/jazzy/setup.bash
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+export PYTHONUNBUFFERED=1
+
+mkdir -p /data/maps
+
+# Allow users to supply a custom floorplan map under /config/neato_nav2/ (mounted at /homeassistant/neato_nav2/)
+if [ -f /homeassistant/neato_nav2/map.pgm ] && [ -f /homeassistant/neato_nav2/map.yaml ]; then
+    cp -f /homeassistant/neato_nav2/map.pgm /data/maps/map.pgm
+    cp -f /homeassistant/neato_nav2/map.yaml /data/maps/map.yaml
+else
+    for f in map.pgm map.yaml; do
+        if [ ! -f "/data/maps/${f}" ]; then
+            cp -f "/app/maps/${f}" "/data/maps/${f}"
+        fi
+    done
+fi
+
+for f in keepout_mask.pgm keepout_mask.yaml; do
+    if [ ! -f "/data/maps/${f}" ]; then
+        cp -f "/app/maps/${f}" "/data/maps/${f}"
+    fi
+done
+
+if [ -f /data/options.json ]; then
+    export NEATO_HOST="$(jq -r '.robot_host // "192.168.1.100"' /data/options.json)"
+    export NEATO_PORT="$(jq -r '.robot_port // 9100' /data/options.json)"
+    export NEATO_BRIDGE_SWITCH="$(jq -r '.bridge_switch_entity // ""' /data/options.json)"
+    export NEATO_ROBOT_NAME="$(jq -r '.robot_name // "Neato Nav2"' /data/options.json)"
+    export NEATO_MQTT_PREFIX="$(jq -r '.mqtt_prefix // "neato_nav2"' /data/options.json)"
+    export NEATO_WHEEL_BASE="$(jq -r '.wheel_base_m // 0.255' /data/options.json)"
+    export NEATO_MAX_LIN="$(jq -r '.max_linear_vel // 0.20' /data/options.json)"
+    export NEATO_MAX_ANG="$(jq -r '.max_angular_vel // 0.75' /data/options.json)"
+    export NEATO_DOCK_WALL_TARGET_M="$(jq -r '.dock_wall_target_m // 0.0' /data/options.json)"
+    export NEATO_DOCK_WALL_YAW_REF="$(jq -r '.dock_wall_yaw_ref_rad // 0.0' /data/options.json)"
+    export NEATO_DOCK_REAR_ANGLE_DEG="$(jq -r '.dock_rear_angle_deg // 180.0' /data/options.json)"
+    export NEATO_DOCK_STAGING_X="$(jq -r '.dock_staging_x // 0.48' /data/options.json)"
+    export NEATO_DOCK_STAGING_Y="$(jq -r '.dock_staging_y // 0.0' /data/options.json)"
+    export NEATO_DOCK_STAGING_YAW="$(jq -r '.dock_staging_yaw // 0.0' /data/options.json)"
+fi
+
+exec ros2 launch /app/nav2_launch.py
