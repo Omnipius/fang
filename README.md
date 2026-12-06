@@ -2,9 +2,9 @@
 > **Downstream Fork Notice (ROS 2 Jazzy + Nav2 Autonomy Extension)**
 >
 > This repository is downstream of [`vacuula/fang`](https://github.com/vacuula/fang) (formerly `philip2809/neato-brainslug`) and adds an onboard ESP32 closed-loop pure-pursuit motion bridge paired with a Home Assistant OS **ROS 2 Jazzy + Nav2** add-on:
-> - [`config/comp/nav2_tcp_bridge.h`](./config/comp/nav2_tcp_bridge.h) &mdash; Onboard C++ motion controller (smooth `SetMotor` lookahead, slew-rate limiting, bumper/wheel-drop/LDS obstacle reflexes, and gentle wiggle-seating docking) exposed over TCP port `9100`.
+> - [`config/comp/nav2_tcp_bridge.h`](./config/comp/nav2_tcp_bridge.h) &mdash; Onboard C++ motion controller (smooth `SetMotor` lookahead, 7-arc local LIDAR swerving, `TRANSIT`/`CLEAN` clearance profiles, `#EDGE` right-wall perimeter mode, `#PASSIVE` mapping telemetry, and gentle wiggle-seating docking) exposed over TCP port `9100`.
 > - [`config/comp/gen3-nav2.yaml`](./config/comp/gen3-nav2.yaml) & [`config/local-nav2.yaml`](./config/local-nav2.yaml) &mdash; Modular ESPHome configuration adding the `Nav2 Bridge` switch while preserving all upstream `fang` Gen3 entities.
-> - [`neato_nav2/`](./neato_nav2/README.md) ([Documentation](./neato_nav2/DOCS.md)) &mdash; Home Assistant OS add-on running ROS 2 Jazzy (`AMCL`, `NavfnPlanner`, `KeepoutFilter`), multi-tier navigation recovery, room-based boustrophedon coverage planning, Ingress web map UI, and MQTT Discovery.
+> - [`neato_nav2/`](./neato_nav2/README.md) ([Documentation](./neato_nav2/DOCS.md)) &mdash; On-demand Home Assistant OS add-on running ROS 2 Jazzy (`AMCL`, `NavfnPlanner`, `KeepoutFilter`, `slam_toolbox` home mapping, `/navigate_to_pose` action server), multi-tier navigation recovery, perimeter+stripe room coverage planning, Ingress web map UI, and MQTT Discovery.
 > - Licensed under the MIT License; see [`LICENSE`](./LICENSE) and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
 
 ---

@@ -3,6 +3,8 @@
 # Copyright (c) 2026 Omnipius
 """Async ROS 2 Jazzy bridge connecting Neato's ESP32 onboard smooth controller to Nav2."""
 
+import argparse
+import io
 import json
 import math
 import os
@@ -15,11 +17,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Quaternion, TransformStamped, Twist
-from nav2_msgs.action import ComputePathToPose
+from lifecycle_msgs.srv import GetState
+from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from nav2_msgs.srv import ClearEntireCostmap, LoadMap
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry
+import numpy as np
+from PIL import Image
 import rclpy
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -47,8 +52,9 @@ def wrap_angle(a: float) -> float:
 
 
 class NeatoDriver(Node):
-    def __init__(self):
+    def __init__(self, mode: str = "nav"):
         super().__init__("neato_driver")
+        self.mode = mode
 
         self.robot_host = os.environ.get("NEATO_HOST", "192.168.1.100")
         self.robot_port = int(os.environ.get("NEATO_PORT", "9100"))
@@ -73,6 +79,9 @@ class NeatoDriver(Node):
 
         self.sub_cmd_vel = self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10, callback_group=self.cb_group)
         self.sub_goal_cmd = self.create_subscription(String, "/neato/goal_cmd", self.on_goal_cmd, 10, callback_group=self.cb_group)
+        self.sub_goal_pose = self.create_subscription(PoseStamped, "/goal_pose", self.on_ros_goal_pose, 10, callback_group=self.cb_group)
+        self.sub_map = self.create_subscription(OccupancyGrid, "/map", self.on_map, 10, callback_group=self.cb_group)
+
         self.plan_client = ActionClient(self, ComputePathToPose, "compute_path_to_pose", callback_group=self.cb_group)
         self.cli_clear_global = self.create_client(
             ClearEntireCostmap, "/global_costmap/clear_entirely_global_costmap", callback_group=self.cb_group
@@ -80,6 +89,22 @@ class NeatoDriver(Node):
         self.cli_load_mask = self.create_client(
             LoadMap, "/filter_mask_server/load_map", callback_group=self.cb_group
         )
+        self.cli_slam_state = self.create_client(
+            GetState, "/slam_toolbox/get_state", callback_group=self.cb_group
+        )
+
+        self.nav_action_server = None
+        if self.mode == "nav":
+            self.nav_action_server = ActionServer(
+                self,
+                NavigateToPose,
+                "navigate_to_pose",
+                execute_callback=self.execute_navigate_to_pose,
+                goal_callback=self.goal_nav_cb,
+                cancel_callback=self.cancel_nav_cb,
+                callback_group=self.cb_group,
+            )
+            self.get_logger().info("NavigateToPose action server ready")
 
         self.create_service(Trigger, "/neato/engage", self.srv_engage, callback_group=self.cb_group)
         self.create_service(Trigger, "/neato/disengage", self.srv_disengage, callback_group=self.cb_group)
@@ -102,6 +127,8 @@ class NeatoDriver(Node):
 
         self.engaged = False
         self.auto_mode = False
+        self.passive_mapping = False
+        self.motion_profile = "transit"
         self.busy_maneuver = None
         self.last_error = ""
 
@@ -130,12 +157,17 @@ class NeatoDriver(Node):
         self.brush_on = False
         self.keepout_sync_ok = False
         self.keepout_sync_msg = "Pending startup sync"
+        self.map_lock = threading.Lock()
+        self.latest_map = None
+        self.latest_map_ts = 0.0
+        self.dock_calib_ranges = None
 
         # Async ESP32 event synchronization
         self.scan_ev = threading.Event()
         self.reached_ev = threading.Event()
         self.move_done_ev = threading.Event()
         self.rotate_done_ev = threading.Event()
+        self.edge_done_ev = threading.Event()
         self.dock_ev = threading.Event()
         self.dock_result = None
         self.bumper_ev = threading.Event()
@@ -192,7 +224,9 @@ class NeatoDriver(Node):
     def _handle_disconnect(self):
         self.engaged = False
         self.auto_mode = False
+        self.passive_mapping = False
         self.goal_cancel_ev.set()
+        self.edge_done_ev.set()
         if self.sock:
             try:
                 self.sock.close()
@@ -230,7 +264,7 @@ class NeatoDriver(Node):
             try:
                 chunk = sock.recv(8192)
                 if not chunk:
-                    if not self.rx_stop_ev.is_set() and self.engaged:
+                    if not self.rx_stop_ev.is_set() and (self.engaged or self.passive_mapping):
                         self.last_error = "TCP bridge closed by ESP32"
                         self.get_logger().error(self.last_error)
                         self._handle_disconnect()
@@ -244,7 +278,7 @@ class NeatoDriver(Node):
             except socket.timeout:
                 continue
             except OSError as exc:
-                if not self.rx_stop_ev.is_set() and self.engaged:
+                if not self.rx_stop_ev.is_set() and (self.engaged or self.passive_mapping):
                     self.last_error = f"TCP recv error: {exc}"
                     self.get_logger().error(self.last_error)
                     self._handle_disconnect()
@@ -349,6 +383,8 @@ class NeatoDriver(Node):
                 self.move_done_ev.set()
             elif ev == "ROTATE_DONE":
                 self.rotate_done_ev.set()
+            elif ev == "EDGE_DONE":
+                self.edge_done_ev.set()
             elif ev in ("DOCKED", "DOCK_MISS"):
                 self.dock_result = ev
                 self.dock_ev.set()
@@ -404,7 +440,7 @@ class NeatoDriver(Node):
         return out
 
     def publish_odom(self):
-        if not self.engaged:
+        if not (self.engaged or self.passive_mapping):
             self._odom_idle_div += 1
             if self._odom_idle_div < 20:
                 return
@@ -436,8 +472,9 @@ class NeatoDriver(Node):
         self.pub_odom.publish(od)
 
     def tf_sync_and_idle_tick(self):
-        if not self.engaged:
-            if not self._init_pose_sent and self._idle_tick >= 1:
+        active_conn = self.engaged or self.passive_mapping
+        if not active_conn:
+            if self.mode == "nav" and not self._init_pose_sent and self._idle_tick >= 1:
                 init = PoseWithCovarianceStamped()
                 init.header.stamp = self.get_clock().now().to_msg()
                 init.header.frame_id = "map"
@@ -447,7 +484,7 @@ class NeatoDriver(Node):
                 init.pose.covariance[35] = 0.05
                 self.pub_init_pose.publish(init)
                 self._init_pose_sent = True
-            if self._idle_tick in (0, 2, 4) or (self._idle_tick % 8 == 0):
+            if self.mode == "nav" and (self._idle_tick in (0, 2, 4) or (self._idle_tick % 8 == 0)):
                 msg = LaserScan()
                 msg.header.stamp = self.get_clock().now().to_msg()
                 msg.header.frame_id = "base_laser"
@@ -561,12 +598,358 @@ class NeatoDriver(Node):
         self.keepout_sync_msg = msg_txt
         return {"nav2_reload_ok": ok, "result": result_code, "message": msg_txt}
 
+    def is_slam_active(self) -> bool:
+        try:
+            if not self.cli_slam_state.service_is_ready():
+                return False
+            ev = threading.Event()
+            holder = {"id": 0}
+            fut = self.cli_slam_state.call_async(GetState.Request())
+            def _done(f):
+                try:
+                    r = f.result()
+                    if r is not None:
+                        holder["id"] = int(r.current_state.id)
+                except Exception:
+                    pass
+                ev.set()
+            fut.add_done_callback(_done)
+            ev.wait(timeout=2.0)
+            return holder["id"] == 3
+        except Exception:
+            return False
+
     def is_nav2_ready(self) -> bool:
+        if self.mode == "mapping":
+            return self.is_slam_active()
         return bool(
             self.plan_client.server_is_ready()
             and self.cli_load_mask.service_is_ready()
             and self._init_pose_sent
         )
+
+    def on_map(self, msg: OccupancyGrid):
+        with self.map_lock:
+            self.latest_map = msg
+            self.latest_map_ts = time.monotonic()
+
+    @staticmethod
+    def _point_in_poly(x: float, y: float, poly: list) -> bool:
+        inside = False
+        n = len(poly)
+        j = n - 1
+        for i in range(n):
+            xi, yi = float(poly[i][0]), float(poly[i][1])
+            xj, yj = float(poly[j][0]), float(poly[j][1])
+            if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    def set_motion_profile(self, profile: str) -> dict:
+        prof = "clean" if str(profile).strip().lower() == "clean" else "transit"
+        self.motion_profile = prof
+        if self.sock and self.auto_mode:
+            ack = self._handshake_cmd(f"#PROFILE {prof.upper()}", wait_s=1.5, expect="#ACK PROFILE")
+            return {"success": "PROFILE" in ack, "profile": prof, "message": ack or f"Profile {prof} set"}
+        return {"success": True, "profile": prof, "message": f"Profile {prof} queued"}
+
+    def run_edge_follow(self, max_m: float = 12.0, max_s: float = 60.0, polygon: list = None) -> dict:
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return {"success": False, "message": "Engage robot first"}
+        self.edge_done_ev.clear()
+        ack = self._handshake_cmd(f"#EDGE {float(max_m):.2f} {float(max_s):.1f}", wait_s=2.0, expect="#ACK EDGE")
+        if "EDGE" not in ack:
+            return {"success": False, "message": f"Failed to start edge follow: {ack!r}"}
+        deadline = time.monotonic() + float(max_s) + 3.0
+        reason = "completed"
+        while time.monotonic() < deadline:
+            if self.edge_done_ev.wait(timeout=0.5):
+                reason = "edge_done"
+                break
+            if not self.engaged or self.wheel_drops:
+                reason = "interrupted"
+                break
+            if polygon and len(polygon) >= 3:
+                cx, cy = self.amcl_pose[0], self.amcl_pose[1]
+                inside = self._point_in_poly(cx, cy, polygon)
+                if not inside:
+                    d_edge = min(math.hypot(cx - float(p[0]), cy - float(p[1])) for p in polygon)
+                    if d_edge > 0.35:
+                        self._send_line("#STOP")
+                        reason = "boundary_exit"
+                        break
+        else:
+            self._send_line("#STOP")
+            reason = "timeout"
+        return {"success": True, "message": f"Edge follow ended ({reason})"}
+
+    def _compute_dock_calibration(self, ranges: list) -> dict:
+        cal = {
+            "dock_wall_target_m": 0.0,
+            "dock_wall_yaw_ref_rad": 0.0,
+            "dock_rear_angle_deg": 180.0,
+        }
+        if not ranges or len(ranges) < 360:
+            return cal
+        # Estimate rear-wall normal angle where back wall is flattest around 180 deg
+        rear_pts = []
+        for d in range(160, 201):
+            r = ranges[d]
+            if 0.16 <= r <= 1.20:
+                a = math.radians(d)
+                rear_pts.append((r * math.sin(a), r * math.cos(a)))
+        if len(rear_pts) >= 8:
+            fit_b = self._ols_line(rear_pts)
+            if fit_b is not None and abs(fit_b[0]) < 0.45:
+                rear_ang = 180.0 - math.degrees(math.atan(fit_b[0]))
+                if 165.0 <= rear_ang <= 195.0:
+                    cal["dock_rear_angle_deg"] = round(rear_ang, 1)
+
+        # Detect optional right-side reference wall within 0.18..0.65m
+        pts = []
+        for d in range(230, 320):
+            r = ranges[d]
+            if 0.16 <= r <= 0.85:
+                a = math.radians(d)
+                px, py = r * math.cos(a), r * math.sin(a)
+                if -0.65 <= py <= -0.15 and -0.45 <= px <= 0.45:
+                    pts.append((px, py))
+        if len(pts) >= 12:
+            fit1 = self._ols_line(pts)
+            if fit1 is not None:
+                m1, b1 = fit1
+                inliers = [p for p in pts if abs(p[1] - (m1 * p[0] + b1)) <= 0.015]
+                if len(inliers) >= 10:
+                    fit2 = self._ols_line(inliers)
+                    if fit2 is not None:
+                        m, b = fit2
+                        rms = math.sqrt(sum((p[1] - (m * p[0] + b)) ** 2 for p in inliers) / len(inliers))
+                        d_wall = abs(b) / math.hypot(1.0, m)
+                        if rms <= 0.015 and abs(m) < 0.45 and 0.18 <= d_wall <= 0.65:
+                            cal["dock_wall_target_m"] = round(d_wall, 3)
+                            cal["dock_wall_yaw_ref_rad"] = round(-math.atan(m), 3)
+        return cal
+
+    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False) -> dict:
+        if dry_run:
+            slam_ok = self.is_slam_active()
+            return {
+                "success": bool(slam_ok),
+                "slam_active": bool(slam_ok),
+                "message": "Mapping stack active (dry run)" if slam_ok else "slam_toolbox not active yet",
+            }
+        with self.ctrl_lock:
+            try:
+                self.ha_switch(True)
+                time.sleep(0.45)
+                s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.rx_stop_ev.clear()
+                self.auto_mode = False
+                self.passive_mapping = False
+                self.engaged = False
+                self.sock = s
+                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
+                self.rx_thread.start()
+
+                pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
+                if "#PONG" not in pong:
+                    raise RuntimeError(f"Unexpected PING response: {pong!r}")
+
+                self.odom_x = 0.0
+                self.odom_y = 0.0
+                self.odom_th = 0.0
+                self.vx = 0.0
+                self.vth = 0.0
+                with self.map_lock:
+                    self.latest_map = None
+                self.dock_calib_ranges = None
+
+                if mode == "manual":
+                    self._handshake_cmd("TestMode On", wait_s=3.0)
+                    self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
+                    self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
+                    time.sleep(3.0)
+                    ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+                    if "AUTO_ON" not in ack:
+                        raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+                    self.auto_mode = True
+                    self.engaged = True
+                    return {"success": True, "mode": "manual", "slam_active": self.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
+
+                ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
+                if "PASSIVE_ON" not in ack:
+                    raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
+                self.passive_mapping = True
+                self.scan_ev.clear()
+                if self.scan_ev.wait(timeout=3.5) and (self.ext_pwr == 1 or self.vext_v >= 10.0 or len(self.last_ranges) == 360):
+                    self.dock_calib_ranges = list(self.last_ranges)
+                self._send_line("Clean House")
+                return {
+                    "success": True,
+                    "mode": "stock_clean",
+                    "slam_active": self.is_slam_active(),
+                    "message": "Mapping started (stock Clean House + slam_toolbox)",
+                }
+            except Exception as exc:
+                self.last_error = str(exc)
+                self._handle_disconnect()
+                return {"success": False, "message": f"Mapping start failed: {exc}"}
+
+    def render_live_map_png(self):
+        with self.map_lock:
+            msg = self.latest_map
+        if msg is None or msg.info.width == 0 or msg.info.height == 0:
+            return None
+        w = int(msg.info.width)
+        h = int(msg.info.height)
+        raw = np.array(msg.data, dtype=np.int16).reshape((h, w))
+        grid = np.full((h, w), 205, dtype=np.uint8)
+        known = raw >= 0
+        vals = np.clip(raw[known], 0, 100).astype(np.float32)
+        grid[known] = np.clip(254.0 - (vals * 2.54), 0, 254).astype(np.uint8)
+        grid[raw >= 65] = 0
+        grid[(raw >= 0) & (raw <= 25)] = 254
+        img = Image.fromarray(np.flipud(grid), mode="L").convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def save_mapping(self) -> dict:
+        with self.map_lock:
+            msg = self.latest_map
+        if msg is None or msg.info.width == 0 or msg.info.height == 0:
+            return {"success": False, "message": "No SLAM map received yet — let the robot scan more before saving"}
+
+        w = int(msg.info.width)
+        h = int(msg.info.height)
+        res = round(float(msg.info.resolution), 4)
+        ox = round(float(msg.info.origin.position.x), 3)
+        oy = round(float(msg.info.origin.position.y), 3)
+
+        raw = np.array(msg.data, dtype=np.int16).reshape((h, w))
+        grid = np.full((h, w), 205, dtype=np.uint8)
+        grid[raw >= 65] = 0
+        grid[(raw >= 0) & (raw <= 25)] = 254
+        img = Image.fromarray(np.flipud(grid), mode="L")
+
+        yaml_text = (
+            f"image: map.pgm\n"
+            f"mode: trinary\n"
+            f"resolution: {res}\n"
+            f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\n"
+            f"negate: 0\n"
+            f"occupied_thresh: 0.65\n"
+            f"free_thresh: 0.196\n"
+        )
+
+        targets = ["/data/maps"]
+        if os.path.isdir("/homeassistant"):
+            targets.append("/homeassistant/neato_nav2")
+        for d in targets:
+            os.makedirs(d, exist_ok=True)
+            pgm_p = os.path.join(d, "map.pgm")
+            yml_p = os.path.join(d, "map.yaml")
+            tmp_p = f"{pgm_p}.tmp.{os.getpid()}.pgm"
+            img.save(tmp_p, format="PPM")
+            os.replace(tmp_p, pgm_p)
+            tmp_y = f"{yml_p}.tmp.{os.getpid()}"
+            with open(tmp_y, "w", encoding="utf-8", newline="\n") as f:
+                f.write(yaml_text)
+            os.replace(tmp_y, yml_p)
+
+        dock_cal = self._compute_dock_calibration(self.dock_calib_ranges)
+        with open("/data/dock_calibration.json", "w", encoding="utf-8", newline="\n") as f:
+            json.dump(dock_cal, f, indent=2)
+            f.write("\n")
+
+        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) and dock_cal={dock_cal}")
+        return {
+            "success": True,
+            "message": f"Saved map ({w}x{h} @ {res}m/px)",
+            "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]},
+            "dock_calibration": dock_cal,
+        }
+
+    def stop_mapping(self) -> dict:
+        with self.ctrl_lock:
+            try:
+                if self.sock:
+                    if self.passive_mapping:
+                        if self.ext_pwr == 0 and self.vext_v < 5.0:
+                            self._send_line("Clean Stop")
+                            time.sleep(0.3)
+                        self._handshake_cmd("#PASSIVE OFF", wait_s=1.5, expect="#ACK PASSIVE_OFF")
+                    elif self.auto_mode:
+                        self._send_line("#STOP")
+                        self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+                        self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
+                        self._handshake_cmd("TestMode Off", wait_s=1.5)
+                self.rx_stop_ev.set()
+                self._handle_disconnect()
+                self.ha_switch(False)
+                return {"success": True, "message": "Mapping stopped"}
+            except Exception as exc:
+                self.rx_stop_ev.set()
+                self._handle_disconnect()
+                return {"success": True, "message": f"Mapping stopped ({exc})"}
+
+    def goal_nav_cb(self, _goal_request):
+        return GoalResponse.ACCEPT if (self.engaged and self.auto_mode and self.sock) else GoalResponse.REJECT
+
+    def cancel_nav_cb(self, _goal_handle):
+        self.goal_cancel_ev.set()
+        return CancelResponse.ACCEPT
+
+    def on_ros_goal_pose(self, msg: PoseStamped):
+        x = float(msg.pose.position.x)
+        y = float(msg.pose.position.y)
+        yaw = quat_to_yaw(msg.pose.orientation)
+        self.start_goal(x, y, yaw=yaw, has_yaw=True)
+
+    def execute_navigate_to_pose(self, goal_handle):
+        p = goal_handle.request.pose.pose
+        x = float(p.position.x)
+        y = float(p.position.y)
+        yaw = quat_to_yaw(p.orientation)
+        res = NavigateToPose.Result()
+        if not self.engaged or not self.auto_mode or not self.sock:
+            goal_handle.abort()
+            return res
+
+        self.cancel_active_goal()
+        with self.goal_lock:
+            self.nav_state = "navigating"
+            self.goal_cancel_ev.clear()
+            done_ev = threading.Event()
+            st_holder = {"st": GoalStatus.STATUS_ABORTED}
+
+            def _run_nav():
+                st_holder["st"] = self.execute_path_goal(x, y, yaw=yaw, has_yaw=True, timeout_s=180.0)
+                done_ev.set()
+
+            t = threading.Thread(target=_run_nav, daemon=True)
+            self.goal_thread = t
+            t.start()
+            while not done_ev.wait(timeout=0.5):
+                if goal_handle.is_cancel_requested:
+                    self.goal_cancel_ev.set()
+                    break
+                fb = NavigateToPose.Feedback()
+                fb.distance_remaining = float(math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]))
+                goal_handle.publish_feedback(fb)
+            t.join(timeout=3.0)
+            st = st_holder["st"]
+            self.nav_state = f"done:{st}"
+
+        if goal_handle.is_cancel_requested or st == GoalStatus.STATUS_CANCELED:
+            goal_handle.canceled()
+        elif st == GoalStatus.STATUS_SUCCEEDED:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+        return res
 
     def start_internal_http(self, port: int = 8098):
         node = self
@@ -599,14 +982,25 @@ class NeatoDriver(Node):
 
             def do_GET(self):
                 if self.path == "/internal/ready":
-                    self._send_json({"ready": True, "nav2_active": node.is_nav2_ready()})
+                    self._send_json({"ready": True, "nav2_active": node.is_nav2_ready(), "mode": node.mode})
                 elif self.path == "/internal/state":
                     self._send_json({
                         "status": node.get_status_dict(),
                         "scan": node.latest_scan_xy,
                         "nav_state": node.nav_state,
+                        "mode": node.mode,
                         "keepout_sync": {"ok": node.keepout_sync_ok, "message": node.keepout_sync_msg},
                     })
+                elif self.path == "/internal/live_map.png":
+                    png = node.render_live_map_png()
+                    if png is None:
+                        self._send_json({"error": "No map yet"}, status=404)
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Content-Length", str(len(png)))
+                        self.end_headers()
+                        self.wfile.write(png)
                 else:
                     self._send_json({"error": "Not found"}, status=404)
 
@@ -648,6 +1042,28 @@ class NeatoDriver(Node):
                     self._send_json(res)
                 elif self.path == "/internal/reload_keepout":
                     res = node.reload_keepout_mask(body.get("yaml_path", "/data/maps/keepout_mask.yaml"))
+                    self._send_json(res)
+                elif self.path == "/internal/profile":
+                    res = node.set_motion_profile(body.get("profile", "transit"))
+                    self._send_json(res)
+                elif self.path == "/internal/edge_follow":
+                    res = node.run_edge_follow(
+                        float(body.get("max_m", 12.0)),
+                        float(body.get("max_s", 60.0)),
+                        body.get("polygon"),
+                    )
+                    self._send_json(res)
+                elif self.path == "/internal/mapping/start":
+                    res = node.start_mapping(
+                        str(body.get("mode", "stock_clean")),
+                        bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(res)
+                elif self.path == "/internal/mapping/save":
+                    res = node.save_mapping()
+                    self._send_json(res)
+                elif self.path == "/internal/mapping/stop":
+                    res = node.stop_mapping()
                     self._send_json(res)
                 else:
                     self._send_json({"error": "Not found"}, status=404)
@@ -1640,8 +2056,11 @@ class NeatoDriver(Node):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["nav", "mapping"], default="nav")
+    args, _ = parser.parse_known_args()
     rclpy.init()
-    node = NeatoDriver()
+    node = NeatoDriver(mode=args.mode)
     exe = MultiThreadedExecutor(num_threads=2)
     exe.add_node(node)
     try:

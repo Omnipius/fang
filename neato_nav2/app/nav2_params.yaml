@@ -73,7 +73,7 @@ planner_server:
     planner_plugins: ["GridBased"]
     GridBased:
       plugin: "nav2_navfn_planner::NavfnPlanner"
-      tolerance: 0.35
+      tolerance: 0.25
       use_astar: true
       allow_unknown: false
 
@@ -111,8 +111,8 @@ global_costmap:
           inf_is_valid: true
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.32
+        cost_scaling_factor: 9.0
+        inflation_radius: 0.24
       keepout_filter:
         plugin: "nav2_costmap_2d::KeepoutFilter"
         enabled: true

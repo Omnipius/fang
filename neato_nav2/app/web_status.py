@@ -79,6 +79,7 @@ class Nav2Manager:
         self.logger = logging.getLogger("neato_web_bridge")
         self.zones_mgr = ZonesManager("/data/zones.json")
         self.proc = None
+        self.stack_mode = "standby"
         self.lock = threading.RLock()
         self.sync_lock = threading.Lock()
         self.mqtt_bridge = None
@@ -114,6 +115,8 @@ class Nav2Manager:
 
     def ensure_started(self, timeout_s: float = 45.0) -> dict:
         with self.lock:
+            if self.is_running() and self.stack_mode == "mapping":
+                self.stop_stack()
             self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
             if not self.is_running():
                 self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
@@ -121,6 +124,7 @@ class Nav2Manager:
                     ["ros2", "launch", "/app/nav2_launch.py"],
                     start_new_session=True,
                 )
+                self.stack_mode = "nav"
                 self._state_cache_val = None
                 self._state_cache_ts = 0.0
 
@@ -176,11 +180,91 @@ class Nav2Manager:
         self.latest_status = _default_status()
         self.latest_status["amcl"] = amcl_saved
         self.latest_scan = []
+        self.stack_mode = "standby"
         self.nav_state = "standby"
         enabled_cnt = sum(1 for z in self.zones_mgr.get_all()["keepout_zones"] if z.get("enabled", True))
         self.keepout_sync_ok = True
         self.keepout_sync_msg = f"Standby ({enabled_cnt} active)"
         return {"success": True, "message": "Nav2 stack stopped (standby)"}
+
+    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0) -> dict:
+        with self.lock:
+            if self.is_running():
+                self.stop_stack()
+            self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run})...")
+            self.proc = subprocess.Popen(
+                ["ros2", "launch", "/app/mapping_launch.py"],
+                start_new_session=True,
+            )
+            self.stack_mode = "mapping"
+            self._state_cache_val = None
+            self._state_cache_ts = 0.0
+
+        deadline = time.monotonic() + timeout_s
+        ready = False
+        while time.monotonic() < deadline:
+            if not self.is_running():
+                self.stack_mode = "standby"
+                return {"success": False, "message": "Mapping stack exited during startup"}
+            try:
+                res = self._http_json("GET", "/internal/ready", timeout=2.0)
+                if res.get("nav2_active"):
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        if not ready:
+            self.stop_stack()
+            return {"success": False, "message": f"slam_toolbox timed out becoming active ({timeout_s:.0f}s)"}
+
+        res = self.call_driver(
+            "POST",
+            "/internal/mapping/start",
+            {"mode": str(mode), "dry_run": bool(dry_run)},
+            timeout=25.0,
+        )
+        if not res.get("success"):
+            self.stop_stack()
+            return res
+        self.nav_state = "mapping"
+        self.keepout_sync_ok = True
+        self.keepout_sync_msg = "Mapping Active"
+        self.last_activity_ts = time.monotonic()
+        return {**res, "stack_mode": self.stack_mode}
+
+    def save_mapping(self) -> dict:
+        if not self.is_running() or self.stack_mode != "mapping":
+            return {"success": False, "message": "Mapping is not running"}
+        res = self.call_driver("POST", "/internal/mapping/save", {}, timeout=15.0)
+        if res.get("success"):
+            self.meta = load_map_meta()
+            self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+            try:
+                self._http_json("POST", "/internal/mapping/stop", timeout=15.0)
+            except Exception:
+                pass
+            self.stop_stack()
+        return res
+
+    def stop_mapping(self) -> dict:
+        if self.is_running() and self.stack_mode == "mapping":
+            try:
+                self._http_json("POST", "/internal/mapping/stop", timeout=15.0)
+            except Exception as exc:
+                self.logger.warning(f"Mapping stop RPC returned: {exc}")
+        return self.stop_stack()
+
+    def get_live_map_png(self):
+        if not self.is_running() or self.stack_mode != "mapping":
+            return None
+        try:
+            req = urllib.request.Request(f"{DRIVER_URL}/internal/live_map.png", method="GET")
+            with urllib.request.urlopen(req, timeout=2.5) as r:
+                return r.read()
+        except Exception:
+            return None
 
     def call_driver(self, method: str, path: str, body: dict = None, timeout: float = 15.0) -> dict:
         if not self.is_running():
@@ -255,7 +339,10 @@ class Nav2Manager:
             st = d.get("status") or dict(self.latest_status)
             self.latest_status = st
             self.latest_scan = d.get("scan") or []
-            self.nav_state = d.get("nav_state") or st.get("nav_state") or "idle"
+            if self.stack_mode == "mapping":
+                self.nav_state = "mapping"
+            else:
+                self.nav_state = d.get("nav_state") or st.get("nav_state") or "idle"
             if st.get("amcl"):
                 self.last_amcl = list(st["amcl"])
             if st.get("engaged"):
@@ -432,6 +519,8 @@ class CleanMissionRunner:
                 if not r.get("success"):
                     raise RuntimeError(r.get("message") or "Undock failed")
 
+            self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+
             if self.cancel_ev.is_set():
                 final_state = "cancelled"
                 final_msg = "Cancelled before transit"
@@ -459,6 +548,7 @@ class CleanMissionRunner:
             if start_idx is None:
                 raise RuntimeError(f"Transit to {wps[0]['zone_name']} failed after trying {min(5, len(wps))} entry points")
 
+            self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
             if vacuum:
                 self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
             if brush:
@@ -490,7 +580,8 @@ class CleanMissionRunner:
 
                 with self.lock:
                     self.wp_index = idx + 1
-                    self.message = f"Cleaning {wp['zone_name']} ({idx + 1}/{len(wps)})"
+                    lbl = "Edge-cleaning" if wp.get("phase") == "edge" else "Cleaning"
+                    self.message = f"{lbl} {wp['zone_name']} ({idx + 1}/{len(wps)})"
 
                 self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False)
                 st = self._wait_nav_done(timeout_s=50.0)
@@ -544,6 +635,7 @@ class CleanMissionRunner:
                 if not self.mgr.get_live_state(force=True)["status"].get("engaged"):
                     self._ensure_engaged(max_tries=2)
                 if self.mgr.latest_status.get("engaged"):
+                    self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                     self._set_msg("Returning to dock...")
                     dr = self.mgr.call_driver("POST", "/internal/dock", timeout=185.0)
                     self.mgr.disengage()
@@ -605,6 +697,9 @@ HTML_PAGE = """<!doctype html>
       <button id="m_ko" onclick="setMode('draw_ko')">+ Draw Keep-Out</button>
       <button id="m_room" onclick="setMode('draw_room')">+ Draw Cleaning Zone</button>
       <span style="flex:1"></span>
+      <button class="primary" onclick="callApi('api/mapping/start',{mode:'stock_clean'})">Map Home</button>
+      <button class="ok" onclick="saveMap()">Save Map</button>
+      <button onclick="callApi('api/mapping/stop',{})">Stop Map</button>
       <button onclick="callApi('api/engage')">Engage</button>
       <button onclick="callApi('api/undock')">Undock</button>
       <button onclick="callApi('api/dock')">Dock</button>
@@ -644,13 +739,17 @@ HTML_PAGE = """<!doctype html>
 <script>
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
 let meta = null, mapImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[]}, S = 3;
-let mode = 'select', selectedRooms = new Set(), polyPts = [], preview = null;
+let mode = 'select', selectedRooms = new Set(), polyPts = [], preview = null, lastMapRefresh = 0, lastStackMode = 'standby';
 mapImg.src = 'api/map.png';
 
-async function init() {
+async function loadMeta() {
   meta = await (await fetch('api/meta')).json();
   S = Math.max(1, Math.min(4, Math.floor(900 / Math.max(meta.width, meta.height))));
   cv.width = meta.width * S; cv.height = meta.height * S;
+}
+
+async function init() {
+  await loadMeta();
   await refreshZones();
   await poll();
   setInterval(poll, 750);
@@ -666,9 +765,27 @@ async function poll() {
   try {
     st = await (await fetch('api/state')).json();
     if (st.preview && st.preview.segments && st.preview.segments.length && !preview) preview = st.preview;
+    const now = Date.now();
+    if (st.stack_mode === 'mapping' && (now - lastMapRefresh) > 2000) {
+      lastMapRefresh = now;
+      mapImg.src = 'api/map.png?t=' + now;
+    } else if (lastStackMode === 'mapping' && st.stack_mode !== 'mapping') {
+      await loadMeta();
+      mapImg.src = 'api/map.png?t=' + now;
+    }
+    lastStackMode = st.stack_mode || 'standby';
     renderStatus();
     draw();
   } catch(e) {}
+}
+
+async function saveMap() {
+  const r = await callApi('api/mapping/save', {});
+  await loadMeta();
+  mapImg.src = 'api/map.png?t=' + Date.now();
+  if (r.dock_calibration) {
+    document.getElementById('foot').innerText = `${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`;
+  }
 }
 
 async function callApi(url, body=null, method='POST') {
@@ -844,10 +961,11 @@ function draw() {
     drawPoly(k.polygon, on ? 'rgba(239,68,68,0.38)' : 'rgba(148,163,184,0.12)', on ? '#ef4444' : '#64748b', on ? [] : [5,5]);
   }
   if (preview && preview.segments) {
-    ctx.save(); ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 1.6;
+    ctx.save(); ctx.lineWidth = 1.6;
     for (const seg of preview.segments) {
       const [x1,y1] = worldToCanvas(seg[0][0], seg[0][1]);
       const [x2,y2] = worldToCanvas(seg[1][0], seg[1][1]);
+      ctx.strokeStyle = (seg[2] === 'edge') ? '#f59e0b' : '#22d3ee';
       ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
     }
     ctx.restore();
@@ -948,7 +1066,8 @@ def main():
                     live = mgr.get_live_state(force=True)
                     ms = mission.get_status()
                     if (
-                        not live["status"].get("engaged")
+                        mgr.stack_mode == "nav"
+                        and not live["status"].get("engaged")
                         and ms["state"] != "running"
                         and (time.monotonic() - mgr.last_activity_ts) > 120.0
                     ):
@@ -983,16 +1102,35 @@ def main():
             "status": live["status"],
             "scan": live["scan"],
             "nav_state": live["nav_state"],
+            "stack_mode": mgr.stack_mode,
             "mission": mission.get_status(),
             "keepout_sync": live["keepout_sync"],
             "preview": mgr.last_preview if mission.get_status()["state"] == "running" else None,
         })
 
     async def h_map(_):
+        live_png = await run_bg(mgr.get_live_map_png)
+        if live_png is not None:
+            return web.Response(body=live_png, content_type="image/png")
         buf = io.BytesIO()
         with Image.open(MAP_PGM) as im:
             im.convert("RGB").save(buf, format="PNG")
         return web.Response(body=buf.getvalue(), content_type="image/png")
+
+    async def h_map_start(request):
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        mode_arg = str(data.get("mode", "stock_clean"))
+        dry_run = bool(data.get("dry_run", False))
+        return web.json_response(await run_bg(mgr.start_mapping, mode_arg, dry_run, 35.0))
+
+    async def h_map_save(_):
+        return web.json_response(await run_bg(mgr.save_mapping))
+
+    async def h_map_stop(_):
+        return web.json_response(await run_bg(mgr.stop_mapping))
 
     async def h_wake(_):
         return web.json_response(await run_bg(mgr.ensure_started, 45.0))
@@ -1134,6 +1272,9 @@ def main():
     app.router.add_get("/api/meta", h_meta)
     app.router.add_get("/api/state", h_state)
     app.router.add_get("/api/map.png", h_map)
+    app.router.add_post("/api/mapping/start", h_map_start)
+    app.router.add_post("/api/mapping/save", h_map_save)
+    app.router.add_post("/api/mapping/stop", h_map_stop)
     app.router.add_post("/api/nav2/wake", h_wake)
     app.router.add_post("/api/nav2/sleep", h_sleep)
     app.router.add_post("/api/engage", h_engage)

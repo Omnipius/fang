@@ -7,12 +7,15 @@ This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the onboard ES
 1. **ESP32 Onboard Bridge (`config/comp/nav2_tcp_bridge.h` + `config/comp/gen3-nav2.yaml`)**
    - Listens on TCP port `9100` when the Home Assistant `Nav2 Bridge` diagnostic switch is enabled.
    - Polls Neato UART (`GetMotors`, `GetDigitalSensors`, `GetAnalogSensors`, `GetCharger`, `GetLDSScan`) over `uart_bus` (`8192`-byte RX buffer).
-   - Runs onboard differential pure-pursuit path tracking with slew-rate acceleration limits, 4-second deadman watchdog, front bumper arc back-off, forward wheel-snag / rear-collision wheel-drop clearing, proactive LIDAR obstacle braking, and gentle two-stage wiggle docking.
+   - Supports `#PASSIVE ON` telemetry streaming during native stock `Clean House` mapping runs without taking over motor control.
+   - Runs onboard differential pure-pursuit path tracking with slew-rate acceleration limits, 7-arc local LIDAR obstacle swerving, `TRANSIT` vs `CLEAN` clearance profiles, `#EDGE` right-wall-hugging perimeter mode, 4-second deadman watchdog, front bumper arc back-off, wheel-snag / rear-collision clearing, and gentle two-stage wiggle docking.
 
 2. **ROS 2 Jazzy + Nav2 Add-on (`neato_nav2/`)**
-   - `web_status.py` (Ingress port `8099`): Container entrypoint keeping Ingress UI, zone editor, coverage path preview, and MQTT Discovery available 24/7 with near-zero idle CPU. Launches the ROS 2 Nav2 stack on demand when engaging/cleaning (or via `POST /api/nav2/wake`) and returns to standby on disengage (or after 120 s idle).
-   - `nav2_launch.py` / `nav2_params.yaml`: On-demand Nav2 launch starting `map_server`, `filter_mask_server`, `costmap_filter_info_server`, `amcl`, `planner_server`, and `lifecycle_manager` under CycloneDDS (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`).
-   - `neato_driver.py`: Bridges ESP32 telemetry/scans into `/scan`, `/odom`, `odom -> base_link` TF, executes global `ComputePathToPose` planning with 4-tier automatic recovery (costmap clear, open-sector LIDAR escape, spin relocalization, goal nudge), and orchestrates LIDAR docking.
+   - `web_status.py` (Ingress port `8099`): Container entrypoint keeping Ingress UI, Map Home controls, zone editor, perimeter+stripe coverage path preview, and MQTT Discovery available 24/7 with near-zero idle CPU. Launches ROS 2 (`nav` or `mapping`) on demand and returns to standby on disengage/save (or after 120 s idle).
+   - `nav2_launch.py` / `nav2_params.yaml`: On-demand Nav2 launch starting `map_server`, `filter_mask_server`, `costmap_filter_info_server`, `amcl`, `planner_server`, and `lifecycle_manager` under CycloneDDS (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`), tuned for tight vacuum wall/corner/gap clearance (`inflation_radius: 0.24`, `cost_scaling_factor: 9.0`).
+   - `mapping_launch.py` / `slam_params.yaml`: On-demand `slam_toolbox` mapping launch (`POST /api/mapping/start` -> **Save Map** saves `map.{pgm,yaml}` and auto-estimates dock calibration).
+   - `neato_driver.py`: Bridges ESP32 telemetry/scans into `/scan`, `/odom`, `odom -> base_link` TF, exposes standard Nav2 `/navigate_to_pose` action & `/goal_pose` topic compatibility, executes global `ComputePathToPose` planning with 4-tier automatic recovery, and orchestrates LIDAR docking.
+   - `coverage_planner.py`: Generates tight perimeter edge loops (`edge`) followed by interior boustrophedon stripes (`stripe`) per room while respecting walls and Keep-Outs.
    - `mqtt_bridge.py`: Auto-publishes Home Assistant MQTT Discovery entities (`sensor`, `clean_all` / `stop` / `dock` buttons, per-zone clean buttons, and per-keepout switches).
 
 ## Setup Guide
@@ -31,14 +34,20 @@ Flash the ESP32 device attached to your Neato vacuum, add it to Home Assistant, 
 2. Add your GitHub fork URL (`https://github.com/Omnipius/fang` or your own fork).
 3. Install **Neato ROS 2 Nav2** (first build compiles the ROS 2 Jazzy container image).
 
-### 3. Supply Your Floorplan Map
+### 3. Map Your Home (or Supply an Existing Map)
 
-A blank `160x160` placeholder map (`0.05 m/px`, origin `[-4.0, -4.0, 0.0]`) is bundled so the stack boots cleanly out of the box. Replace it with your own ROS occupancy grid map (origin `(0, 0, 0)` aligned to the robot's docked pose, facing `+X` away from the dock):
+A blank `160x160` placeholder map (`0.05 m/px`, origin `[-4.0, -4.0, 0.0]`) is bundled so the stack boots cleanly out of the box.
 
-1. Place your `map.pgm` and `map.yaml` inside Home Assistant's config directory at:
-   - `/config/neato_nav2/map.pgm`
-   - `/config/neato_nav2/map.yaml` (ensure `image: map.pgm` is set inside `map.yaml`)
-2. Restart the **Neato ROS 2 Nav2** add-on. On startup, `run.sh` copies `/homeassistant/neato_nav2/map.{pgm,yaml}` into `/data/maps/` automatically.
+- **Option A — Built-in "Map Home" (`slam_toolbox` + Stock House Clean):**
+  1. Place your Neato on its dock (`odom` origin `(0, 0, 0)` starts on the dock).
+  2. Open the add-on Ingress UI and click **Map Home** (`POST /api/mapping/start`). The Neato runs a native `Clean House` cycle while the ESP32 streams LIDAR and odometry passively (`#PASSIVE ON`) into `slam_toolbox`.
+  3. Watch the live map fill in, then click **Save Map** (`POST /api/mapping/save`) once complete (or after it returns to dock). This saves `/config/neato_nav2/map.{pgm,yaml}` and computes initial dock wall calibration (`/data/dock_calibration.json`).
+
+- **Option B — Supply an Existing ROS Floorplan Map:**
+  1. Place your `map.pgm` and `map.yaml` inside Home Assistant's config directory at:
+     - `/config/neato_nav2/map.pgm`
+     - `/config/neato_nav2/map.yaml` (ensure `image: map.pgm` is set inside `map.yaml`)
+  2. Restart the **Neato ROS 2 Nav2** add-on. On startup, `run.sh` copies `/homeassistant/neato_nav2/map.{pgm,yaml}` into `/data/maps/` automatically.
 
 ### 4. Configuration Options
 
