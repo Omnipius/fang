@@ -3,6 +3,7 @@
 # Copyright (c) 2026 Omnipius
 """Boustrophedon room/zone coverage path planner for Neato."""
 
+from collections import deque
 import math
 import os
 
@@ -24,6 +25,30 @@ def _disk_erosion(mask: np.ndarray, radius_cells: int) -> np.ndarray:
             if dx * dx + dy * dy <= r2:
                 eroded &= padded[r + dy : r + dy + h, r + dx : r + dx + w]
     return eroded
+
+
+def _keep_reachable_component(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
+    """Keep only the main 4-connected component reachable from start_rc, dropping isolated pockets."""
+    rows, cols = np.where(mask)
+    if len(rows) == 0:
+        return mask.copy()
+    sr, sc = int(start_rc[0]), int(start_rc[1])
+    best_i = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
+    seed_r, seed_c = int(rows[best_i]), int(cols[best_i])
+    h, w = mask.shape
+    visited = np.zeros_like(mask, dtype=bool)
+    q = deque([(seed_r, seed_c)])
+    visited[seed_r, seed_c] = True
+    while q:
+        r, c = q.popleft()
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and not visited[nr, nc]:
+                visited[nr, nc] = True
+                q.append((nr, nc))
+    if int(np.count_nonzero(visited)) >= 0.5 * int(np.count_nonzero(mask)):
+        return visited
+    return mask.copy()
 
 
 def _rasterize_polygon(poly: list, w: int, h: int, res: float, ox: float, oy: float) -> np.ndarray:
@@ -268,8 +293,12 @@ def plan_coverage(
 
     clearance_cells = max(1, int(round(wall_clearance_m / res)))
     edge_cells = max(1, int(round(edge_clearance_m / res)))
-    safe = _disk_erosion(free, clearance_cells)
-    edge_safe = _disk_erosion(free, edge_cells)
+    start_rc = (
+        h - 1 - int(round((float(start_xy[1]) - oy) / res)),
+        int(round((float(start_xy[0]) - ox) / res)),
+    )
+    safe = _keep_reachable_component(_disk_erosion(free, clearance_cells), start_rc)
+    edge_safe = _keep_reachable_component(_disk_erosion(free, edge_cells), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
     edge_stride = max(4, int(round(0.35 / res)))
     max_seg_cells = max(4, int(round(1.6 / res)))

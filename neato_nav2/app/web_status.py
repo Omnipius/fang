@@ -599,6 +599,12 @@ class CleanMissionRunner:
                             final_state = "cancelled"
                             final_msg = f"Cancelled entering {zname}"
                             return
+                if not entered:
+                    self.mgr.get_logger().warning(f"Skipping unreachable room {zname} (failed room entry)")
+                    step_done += len(stripes)
+                    with self.lock:
+                        self.wp_index = step_done
+                    continue
 
                 if not stripes:
                     continue

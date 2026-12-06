@@ -691,8 +691,13 @@ class NeatoDriver(Node):
         if "EDGE" not in ack:
             return {"success": False, "message": f"Failed to start edge follow: {ack!r}"}
         deadline = time.monotonic() + float(max_s) + 3.0
+        last_ka_ts = time.monotonic()
         reason = "completed"
         while time.monotonic() < deadline:
+            now_m = time.monotonic()
+            if now_m - last_ka_ts >= 1.5:
+                self._send_line("#KEEPALIVE")
+                last_ka_ts = now_m
             if self.edge_done_ev.wait(timeout=0.35):
                 reason = "edge_done"
                 break
@@ -1200,6 +1205,7 @@ class NeatoDriver(Node):
         if not self.engaged or not self.auto_mode or not self.sock or self.wheel_drops:
             return False
         ranges = list(self.last_ranges)
+        sector_min = {}
         sector_clear = {}
         for center in (0, 45, 90, 135, 180, 225, 270, 315):
             vals = []
@@ -1210,38 +1216,46 @@ class NeatoDriver(Node):
                     vals.append(r)
             if len(vals) >= 4:
                 vals.sort()
+                sector_min[center] = vals[0]
                 sector_clear[center] = vals[max(0, int(0.20 * (len(vals) - 1)))]
             else:
+                sector_min[center] = 0.0
                 sector_clear[center] = 0.0
 
-        if sector_clear.get(180, 0.0) > 0.26:
-            self.get_logger().info(f"Recovery escape: backing 100mm (rear clearance={sector_clear[180]:.2f}m)")
+        if prefer_back and sector_min.get(180, 0.0) > 0.30 and sector_min.get(0, 0.0) < 0.45:
+            self.get_logger().info(
+                f"Recovery escape: backing 110mm (rear_min={sector_min[180]:.2f}m, fwd_min={sector_min.get(0, 0.0):.2f}m)"
+            )
             self.move_done_ev.clear()
-            self._send_line("#MOVE -100 70")
+            self._send_line("#MOVE -110 70")
             self.move_done_ev.wait(timeout=4.5)
             self._wait_fresh_scan(timeout=2.0)
             return True
 
-        scores = dict(sector_clear)
+        scores = {c: 0.6 * sector_min[c] + 0.4 * sector_clear[c] for c in sector_min}
         if self.last_bump_event_mask & 3:
             scores[45] = scores.get(45, 0.0) - 0.15
         if self.last_bump_event_mask & 12:
             scores[315] = scores.get(315, 0.0) - 0.15
+        if sector_min.get(180, 0.0) <= 0.30:
+            scores[180] = -1.0
         best_sec = max(scores, key=lambda k: scores[k])
-        if sector_clear.get(best_sec, 0.0) <= 0.45:
+        if sector_min.get(best_sec, 0.0) <= 0.22:
             return False
 
         rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
+        move_mm = 220 if sector_min[best_sec] >= 0.34 else 120
+        move_spd = 80 if sector_min[best_sec] >= 0.34 else 70
         self.get_logger().info(
-            f"Recovery escape: turning {math.degrees(rel):+.0f}deg (clr={sector_clear[best_sec]:.2f}m) -> +160mm"
+            f"Recovery escape: turning {math.degrees(rel):+.0f}deg (min={sector_min[best_sec]:.2f}m, clr={sector_clear[best_sec]:.2f}m) -> +{move_mm}mm"
         )
         if abs(rel) > 0.15:
             self.rotate_done_ev.clear()
             self._send_line(f"#ROTATE_REL {rel:.4f}")
             self.rotate_done_ev.wait(timeout=5.0)
         self.move_done_ev.clear()
-        self._send_line("#MOVE 160 80")
-        self.move_done_ev.wait(timeout=5.0)
+        self._send_line(f"#MOVE {move_mm} {move_spd}")
+        self.move_done_ev.wait(timeout=5.5)
         self._wait_fresh_scan(timeout=2.5)
         return True
 
@@ -1317,6 +1331,7 @@ class NeatoDriver(Node):
 
         self._send_path_to_esp(pts, yaw, has_yaw)
         deadline = time.monotonic() + timeout_s
+        last_ka_ts = time.monotonic()
         recoveries = 0
         max_recoveries = 2 if self.motion_profile == "clean" else 5
         consec_obstacles = 0
@@ -1330,6 +1345,9 @@ class NeatoDriver(Node):
             return self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
 
         while time.monotonic() < deadline:
+            if time.monotonic() - last_ka_ts >= 1.5:
+                self._send_line("#KEEPALIVE")
+                last_ka_ts = time.monotonic()
             if abort_check():
                 self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                 return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED

@@ -27,7 +27,7 @@ static constexpr float MAX_LIN_VEL = 0.22f;
 static constexpr float MAX_ANG_VEL = 0.75f;
 static constexpr float MAX_LIN_ACCEL = 0.35f;
 static constexpr float MAX_ANG_ACCEL = 0.95f;
-static constexpr uint32_t DEADMAN_MS = 4000;
+static constexpr uint32_t DEADMAN_MS = 7000;
 static constexpr uint32_t LDS_COOLDOWN_MS = 800;
 static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
 static constexpr uint32_t ANALOG_IDLE_INTERVAL_MS = 1500;
@@ -628,10 +628,17 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         stop_wheels_only(uart);
         last_motion_ms = now_ms;
         motors_active = true;
-        edge_backoff_until_ms = now_ms + 650;
-        edge_corner_turning = true;
-        edge_corner_turn_until_ms = now_ms + 1350;
-        queue_aux("SetMotor LWheelDist -45 RWheelDist -45 Speed 75");
+        if (bmask & 3) {
+          edge_backoff_until_ms = now_ms + 800;
+          edge_corner_turning = true;
+          edge_corner_turn_until_ms = now_ms + 1450;
+          queue_aux("SetMotor LWheelDist -65 RWheelDist -65 Speed 75");
+        } else {
+          edge_backoff_until_ms = now_ms + 650;
+          edge_corner_turning = true;
+          edge_corner_turn_until_ms = now_ms + 1350;
+          queue_aux("SetMotor LWheelDist -45 RWheelDist -45 Speed 75");
+        }
         char eb[32];
         snprintf(eb, sizeof(eb), "#E WALL_TOUCH %u\x1A", (unsigned) bmask);
         emit_frame(eb);
@@ -1235,6 +1242,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       float d_fr = 9.9f;
       float d_rr = 9.9f;
       float d_fcorner = 9.9f;
+      float d_fl = 9.9f;
       for (int b = 52; b <= 55; ++b) {
         if (lds_ring[b] < d_right) d_right = lds_ring[b];
       }
@@ -1244,11 +1252,14 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       for (int b = 45; b <= 48; ++b) {
         if (lds_ring[b] < d_rr) d_rr = lds_ring[b];
       }
-      for (int b = 64; b <= 67; ++b) {
+      for (int b = 66; b <= 68; ++b) {
         if (lds_ring[b] < d_fcorner) d_fcorner = lds_ring[b];
       }
+      for (int b = 4; b <= 9; ++b) {
+        if (lds_ring[b] < d_fl) d_fl = lds_ring[b];
+      }
       float front_min = lds_front_m;
-      bool ir_ok = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 600) &&
+      bool ir_ok = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1500) &&
                     wall_sensor_mm >= 15.0f && wall_sensor_mm <= 120.0f);
       bool has_wall = false;
       float gap_m = 0.010f;
@@ -1262,29 +1273,34 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       float angle_err = (d_fr <= 0.65f && d_rr <= 0.65f)
           ? clampf(d_rr - d_fr, -0.15f, 0.15f)
           : 0.0f;
-      if (!edge_corner_turning && (front_min <= 0.255f || d_fcorner <= 0.235f)) {
+      if (!edge_corner_turning &&
+          (front_min <= 0.235f || d_fcorner <= 0.220f ||
+           (has_wall && gap_m < 0.06f && d_fl <= 0.220f))) {
         edge_corner_turning = true;
-        edge_corner_turn_until_ms = now_ms + 750;
+        edge_corner_turn_until_ms = now_ms + 450;
       }
       if (edge_corner_turning) {
-        if (now_ms >= edge_corner_turn_until_ms && front_min > 0.30f && d_fcorner > 0.26f &&
-            (d_fr >= d_rr - 0.03f || d_fr > 0.45f)) {
+        if (now_ms >= edge_corner_turn_until_ms && front_min > 0.29f && d_fcorner > 0.255f &&
+            d_fl > 0.25f && (d_fr >= d_rr - 0.03f || d_fr > 0.45f)) {
           edge_corner_turning = false;
         } else {
           v_t = 0.0f;
           w_t = 0.40f;
-          horizon_s = 0.25f;
+          horizon_s = 0.95f;
         }
       }
       if (!edge_corner_turning) {
         if (has_wall) {
-          w_t = clampf(2.4f * (0.010f - gap_m) + 1.5f * angle_err, -0.35f, 0.35f);
-          v_t = (front_min < 0.36f || d_fcorner < 0.30f) ? 0.08f : 0.14f;
-          horizon_s = 0.30f;
+          w_t = clampf(2.2f * (0.010f - gap_m) + 1.4f * angle_err, -0.32f, 0.32f);
+          v_t = (front_min < 0.38f || d_fcorner < 0.30f) ? 0.09f : 0.14f;
+          horizon_s = 1.80f;
+          if (front_min < 0.55f) {
+            horizon_s = fminf(horizon_s, fmaxf(0.65f, (front_min - 0.19f) / fmaxf(0.06f, v_t)));
+          }
         } else {
-          v_t = 0.10f;
-          w_t = -0.28f;
-          horizon_s = 0.30f;
+          v_t = 0.11f;
+          w_t = -0.26f;
+          horizon_s = 1.50f;
         }
       }
     }
@@ -1733,7 +1749,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
 
   uint32_t analog_period = (ctrl_mode == MODE_DOCK_BACK)
       ? ANALOG_DOCK_INTERVAL_MS
-      : ((ctrl_mode == MODE_EDGE) ? 120 : ANALOG_IDLE_INTERVAL_MS);
+      : ((ctrl_mode == MODE_EDGE) ? 150 : ANALOG_IDLE_INTERVAL_MS);
   int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || ctrl_mode == MODE_EDGE) ? 1 : 2;
   bool analog_due = (last_analog_ms == 0) ||
                     (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period));
@@ -1760,11 +1776,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       suppress_lds = true;
     }
   }
-  bool lds_due = (ctrl_mode == MODE_EDGE)
-      ? ((last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
-         (last_lds_ms != 0 && fast_cycles_since_lds >= 2 && (now_ms - last_lds_ms >= 350)))
-      : ((last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
-         (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= LDS_COOLDOWN_MS)));
+  bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
+                 (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= LDS_COOLDOWN_MS));
   if (!suppress_lds && lds_due) {
     write_uart_line(uart, "GetLDSScan");
     wait_state = WAIT_LDS;
