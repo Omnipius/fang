@@ -2088,7 +2088,9 @@ class NeatoDriver(Node):
                 ranges = self._wait_fresh_scan(timeout=3.0)
                 pre_m = self._measure_dock_walls(ranges)
                 in_staging = (
-                    math.hypot(self.amcl_pose[0] - self.dock_staging_x, self.amcl_pose[1] - self.dock_staging_y) < 0.75
+                    abs(self.amcl_pose[0] - self.dock_staging_x) < 0.45
+                    and abs(self.amcl_pose[1] - self.dock_staging_y) < 0.25
+                    and abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) < 0.55
                     and pre_m is not None
                     and pre_m["d_back"] < 1.15
                 )

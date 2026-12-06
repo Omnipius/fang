@@ -32,6 +32,25 @@ MAP_YAML = "/data/maps/map.yaml"
 KEEPOUT_PGM = "/data/maps/keepout_mask.pgm"
 KEEPOUT_YAML = "/data/maps/keepout_mask.yaml"
 DRIVER_URL = "http://127.0.0.1:8098"
+BRIDGE_SWITCH = os.environ.get("NEATO_BRIDGE_SWITCH", "").strip()
+SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "").strip()
+
+
+def _turn_bridge_switch_off(logger):
+    """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
+    if not BRIDGE_SWITCH or not SUPERVISOR_TOKEN:
+        return
+    try:
+        req = urllib.request.Request(
+            "http://supervisor/core/api/services/switch/turn_off",
+            data=json.dumps({"entity_id": BRIDGE_SWITCH}).encode(),
+            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as r:
+            r.read()
+    except Exception as exc:
+        logger.warning(f"Fail-safe bridge switch off error: {exc}")
 
 
 def load_map_meta() -> dict:
@@ -290,12 +309,16 @@ class Nav2Manager:
         return res
 
     def disengage(self) -> dict:
+        need_switch_off = False
         if self.is_running():
             try:
                 self._http_json("POST", "/internal/disengage", timeout=15.0)
             except Exception as exc:
                 self.logger.warning(f"Disengage RPC before stop returned: {exc}")
+                need_switch_off = True
         self.stop_stack()
+        if need_switch_off:
+            _turn_bridge_switch_off(self.logger)
         return {"success": True, "message": "Disengaged & Nav2 in standby"}
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
@@ -684,7 +707,7 @@ class CleanMissionRunner:
                 if self.mgr.latest_status.get("engaged"):
                     self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                     self._set_msg("Returning to dock...")
-                    dr = self.mgr.call_driver("POST", "/internal/dock", timeout=185.0)
+                    dr = self.mgr.call_driver("POST", "/internal/dock", timeout=300.0)
                     self.mgr.disengage()
                     if dr.get("success"):
                         final_msg = f"{final_msg} & docked"
@@ -1205,7 +1228,7 @@ def main():
 
     async def h_dock(_):
         mission.cancel()
-        return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/dock", None, 185.0))
+        return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/dock", None, 300.0))
 
     async def h_stop(_):
         mission.cancel()
