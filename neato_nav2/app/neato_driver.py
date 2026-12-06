@@ -76,9 +76,6 @@ class NeatoDriver(Node):
         self.cli_clear_global = self.create_client(
             ClearEntireCostmap, "/global_costmap/clear_entirely_global_costmap", callback_group=self.cb_group
         )
-        self.cli_clear_local = self.create_client(
-            ClearEntireCostmap, "/local_costmap/clear_entirely_local_costmap", callback_group=self.cb_group
-        )
 
         self.create_service(Trigger, "/neato/engage", self.srv_engage, callback_group=self.cb_group)
         self.create_service(Trigger, "/neato/disengage", self.srv_disengage, callback_group=self.cb_group)
@@ -149,6 +146,7 @@ class NeatoDriver(Node):
         self.goal_thread = None
 
         self._idle_tick = 0
+        self._odom_idle_div = 0
         self._init_pose_sent = False
 
         self.create_timer(0.05, self.publish_odom, callback_group=self.cb_group)
@@ -391,6 +389,14 @@ class NeatoDriver(Node):
         return out
 
     def publish_odom(self):
+        if not self.engaged:
+            self._odom_idle_div += 1
+            if self._odom_idle_div < 20:
+                return
+            self._odom_idle_div = 0
+        else:
+            self._odom_idle_div = 0
+
         now = self.get_clock().now().to_msg()
         q = yaw_to_quat(self.odom_th)
         tf = TransformStamped()
@@ -415,25 +421,6 @@ class NeatoDriver(Node):
         self.pub_odom.publish(od)
 
     def tf_sync_and_idle_tick(self):
-        try:
-            t = self.tf_buffer.lookup_transform("map", "odom", rclpy.time.Time())
-            tx = t.transform.translation.x
-            ty = t.transform.translation.y
-            tyaw = quat_to_yaw(t.transform.rotation)
-            self.tf_map_odom = [tx, ty, tyaw]
-            c, s = math.cos(tyaw), math.sin(tyaw)
-            mx = tx + c * self.odom_x - s * self.odom_y
-            my = ty + s * self.odom_x + c * self.odom_y
-            mth = wrap_angle(tyaw + self.odom_th)
-            self.amcl_pose = [round(mx, 3), round(my, 3), round(mth, 3)]
-            if self.engaged:
-                self.last_known_amcl = list(self.amcl_pose)
-            if self.engaged and self.auto_mode and self.sock:
-                self._send_line(f"#TF {tx:.4f} {ty:.4f} {tyaw:.4f}")
-        except Exception:
-            if self.engaged and self.auto_mode and self.sock:
-                self._send_line("#KEEPALIVE")
-
         if not self.engaged:
             if not self._init_pose_sent and self._idle_tick >= 6:
                 init = PoseWithCovarianceStamped()
@@ -445,19 +432,55 @@ class NeatoDriver(Node):
                 init.pose.covariance[35] = 0.05
                 self.pub_init_pose.publish(init)
                 self._init_pose_sent = True
-            if self._idle_tick % 4 == 0:
+            if self._idle_tick % 8 == 0:
                 msg = LaserScan()
                 msg.header.stamp = self.get_clock().now().to_msg()
                 msg.header.frame_id = "base_laser"
                 msg.angle_min = 0.0
-                msg.angle_increment = math.pi / 180.0
-                msg.angle_max = 359.0 * msg.angle_increment
-                msg.scan_time = 2.0
+                msg.angle_increment = math.pi / 4.0
+                msg.angle_max = 7.0 * msg.angle_increment
+                msg.scan_time = 4.0
                 msg.range_min = 0.16
                 msg.range_max = 5.05
-                msg.ranges = [float("inf")] * 360
+                msg.ranges = [float("inf")] * 8
                 self.pub_scan.publish(msg)
+            do_sync = (self._idle_tick % 4 == 0)
             self._idle_tick += 1
+            if not do_sync:
+                return
+            try:
+                t = self.tf_buffer.lookup_transform("map", "odom", rclpy.time.Time())
+                tx = t.transform.translation.x
+                ty = t.transform.translation.y
+                tyaw = quat_to_yaw(t.transform.rotation)
+                self.tf_map_odom = [tx, ty, tyaw]
+                c, s = math.cos(tyaw), math.sin(tyaw)
+                mx = tx + c * self.odom_x - s * self.odom_y
+                my = ty + s * self.odom_x + c * self.odom_y
+                mth = wrap_angle(tyaw + self.odom_th)
+                self.amcl_pose = [round(mx, 3), round(my, 3), round(mth, 3)]
+            except Exception:
+                pass
+            self.publish_status()
+            return
+
+        try:
+            t = self.tf_buffer.lookup_transform("map", "odom", rclpy.time.Time())
+            tx = t.transform.translation.x
+            ty = t.transform.translation.y
+            tyaw = quat_to_yaw(t.transform.rotation)
+            self.tf_map_odom = [tx, ty, tyaw]
+            c, s = math.cos(tyaw), math.sin(tyaw)
+            mx = tx + c * self.odom_x - s * self.odom_y
+            my = ty + s * self.odom_x + c * self.odom_y
+            mth = wrap_angle(tyaw + self.odom_th)
+            self.amcl_pose = [round(mx, 3), round(my, 3), round(mth, 3)]
+            self.last_known_amcl = list(self.amcl_pose)
+            if self.auto_mode and self.sock:
+                self._send_line(f"#TF {tx:.4f} {ty:.4f} {tyaw:.4f}")
+        except Exception:
+            if self.auto_mode and self.sock:
+                self._send_line("#KEEPALIVE")
 
         self.publish_status()
 
@@ -564,16 +587,15 @@ class NeatoDriver(Node):
         self.get_logger().info(f"Sent #PATH ({len(pts)} pts, ok={ok}, yaw={has_yaw}:{final_yaw:.2f}): {cmd[:140]}")
 
     def _clear_costmaps(self):
-        """Clear global and local costmaps to recover from stale transient obstacles."""
-        for cli in (self.cli_clear_local, self.cli_clear_global):
-            try:
-                if cli.wait_for_service(timeout_sec=1.0):
-                    ev = threading.Event()
-                    fut = cli.call_async(ClearEntireCostmap.Request())
-                    fut.add_done_callback(lambda _: ev.set())
-                    ev.wait(timeout=2.0)
-            except Exception:
-                pass
+        """Clear global costmap to recover from stale transient obstacles."""
+        try:
+            if self.cli_clear_global.wait_for_service(timeout_sec=1.0):
+                ev = threading.Event()
+                fut = self.cli_clear_global.call_async(ClearEntireCostmap.Request())
+                fut.add_done_callback(lambda _: ev.set())
+                ev.wait(timeout=2.0)
+        except Exception:
+            pass
 
     def _escape_open_space(self, prefer_back: bool = True) -> bool:
         """Scan 8 LIDAR sectors and drive toward the clearest direction."""
@@ -1466,7 +1488,7 @@ class NeatoDriver(Node):
 def main():
     rclpy.init()
     node = NeatoDriver()
-    exe = MultiThreadedExecutor(num_threads=4)
+    exe = MultiThreadedExecutor(num_threads=2)
     exe.add_node(node)
     try:
         exe.spin()

@@ -128,7 +128,7 @@ class MqttBridge:
             "name": self.robot_name,
             "manufacturer": "Neato / ROS 2 Jazzy",
             "model": "Botvac Nav2 Add-on",
-            "sw_version": "1.0.0",
+            "sw_version": "1.0.1",
         }
 
     def publish_discovery(self):
@@ -229,7 +229,7 @@ class MqttBridge:
                 client.connect(creds["host"], int(creds.get("port", 1883)), keepalive=30)
                 client.loop_start()
                 while not self.stop_ev.is_set():
-                    time.sleep(2.0)
+                    time.sleep(5.0)
                     if self.connected:
                         self.publish_state()
                 client.loop_stop()

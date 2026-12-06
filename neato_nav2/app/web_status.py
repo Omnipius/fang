@@ -18,7 +18,7 @@ from nav2_msgs.srv import LoadMap
 from PIL import Image
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
@@ -817,7 +817,7 @@ def main():
 
     threading.Thread(target=startup_sync, daemon=True).start()
 
-    exe = MultiThreadedExecutor(num_threads=4)
+    exe = SingleThreadedExecutor()
     exe.add_node(node)
     threading.Thread(target=exe.spin, daemon=True).start()
 
