@@ -11,11 +11,12 @@ import socket
 import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Quaternion, TransformStamped, Twist
 from nav2_msgs.action import ComputePathToPose
-from nav2_msgs.srv import ClearEntireCostmap
+from nav2_msgs.srv import ClearEntireCostmap, LoadMap
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.action import ActionClient
@@ -76,6 +77,9 @@ class NeatoDriver(Node):
         self.cli_clear_global = self.create_client(
             ClearEntireCostmap, "/global_costmap/clear_entirely_global_costmap", callback_group=self.cb_group
         )
+        self.cli_load_mask = self.create_client(
+            LoadMap, "/filter_mask_server/load_map", callback_group=self.cb_group
+        )
 
         self.create_service(Trigger, "/neato/engage", self.srv_engage, callback_group=self.cb_group)
         self.create_service(Trigger, "/neato/disengage", self.srv_disengage, callback_group=self.cb_group)
@@ -121,8 +125,11 @@ class NeatoDriver(Node):
         self.lds_hz = 0.0
         self._last_scan_ts = 0.0
         self.last_ranges = [float("inf")] * 360
+        self.latest_scan_xy = []
         self.vacuum_on = False
         self.brush_on = False
+        self.keepout_sync_ok = False
+        self.keepout_sync_msg = "Pending startup sync"
 
         # Async ESP32 event synchronization
         self.scan_ev = threading.Event()
@@ -146,11 +153,12 @@ class NeatoDriver(Node):
         self.goal_thread = None
 
         self._idle_tick = 0
-        self._odom_idle_div = 0
+        self._odom_idle_div = 20
         self._init_pose_sent = False
 
         self.create_timer(0.05, self.publish_odom, callback_group=self.cb_group)
         self.create_timer(0.5, self.tf_sync_and_idle_tick, callback_group=self.cb_group)
+        self.start_internal_http(8098)
         self.get_logger().info(f"Neato async driver ready. Target ESP32 bridge {self.robot_host}:{self.robot_port}")
 
     def ha_switch(self, turn_on: bool):
@@ -310,6 +318,13 @@ class NeatoDriver(Node):
                         continue
             self.valid_rays = valid
             self.last_ranges = ranges
+            scan_xy = []
+            for deg in range(0, 360, 3):
+                r = ranges[deg]
+                if 0.16 <= r <= 5.05:
+                    ang = math.radians(deg)
+                    scan_xy.append([round(r * math.cos(ang), 3), round(r * math.sin(ang), 3)])
+            self.latest_scan_xy = scan_xy
             msg = LaserScan()
             msg.header.stamp = self.get_clock().now().to_msg()
             msg.header.frame_id = "base_laser"
@@ -422,7 +437,7 @@ class NeatoDriver(Node):
 
     def tf_sync_and_idle_tick(self):
         if not self.engaged:
-            if not self._init_pose_sent and self._idle_tick >= 6:
+            if not self._init_pose_sent and self._idle_tick >= 1:
                 init = PoseWithCovarianceStamped()
                 init.header.stamp = self.get_clock().now().to_msg()
                 init.header.frame_id = "map"
@@ -432,7 +447,7 @@ class NeatoDriver(Node):
                 init.pose.covariance[35] = 0.05
                 self.pub_init_pose.publish(init)
                 self._init_pose_sent = True
-            if self._idle_tick % 8 == 0:
+            if self._idle_tick in (0, 2, 4) or (self._idle_tick % 8 == 0):
                 msg = LaserScan()
                 msg.header.stamp = self.get_clock().now().to_msg()
                 msg.header.frame_id = "base_laser"
@@ -484,9 +499,8 @@ class NeatoDriver(Node):
 
         self.publish_status()
 
-    def publish_status(self):
-        msg = String()
-        msg.data = json.dumps({
+    def get_status_dict(self) -> dict:
+        return {
             "engaged": self.engaged,
             "auto_mode": self.auto_mode,
             "busy": self.busy_maneuver,
@@ -506,8 +520,141 @@ class NeatoDriver(Node):
             "esp_wp_idx": self.esp_wp_idx,
             "last_event": self.last_event,
             "last_error": self.last_error,
-        })
+        }
+
+    def publish_status(self):
+        msg = String()
+        msg.data = json.dumps(self.get_status_dict())
         self.pub_status.publish(msg)
+
+    def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
+        msg = PoseWithCovarianceStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "map"
+        msg.pose.pose.position.x = float(x)
+        msg.pose.pose.position.y = float(y)
+        msg.pose.pose.orientation = yaw_to_quat(float(yaw))
+        msg.pose.covariance[0] = 0.08
+        msg.pose.covariance[7] = 0.08
+        msg.pose.covariance[35] = 0.08
+        self.pub_init_pose.publish(msg)
+        self._init_pose_sent = True
+        return {"success": True, "message": f"Initial pose set to ({x:.2f}, {y:.2f}, {yaw:.2f})"}
+
+    def reload_keepout_mask(self, yaml_path: str = "/data/maps/keepout_mask.yaml") -> dict:
+        ok = False
+        result_code = -1
+        msg_txt = "filter_mask_server unavailable"
+        if self.cli_load_mask.wait_for_service(timeout_sec=3.0):
+            req = LoadMap.Request()
+            req.map_url = str(yaml_path)
+            fut = self.cli_load_mask.call_async(req)
+            ev = threading.Event()
+            fut.add_done_callback(lambda _: ev.set())
+            if ev.wait(timeout=6.0) and fut.result() is not None:
+                result_code = int(fut.result().result)
+                ok = (result_code == 0)
+                msg_txt = "KeepoutFilter synced" if ok else f"load_map returned result={result_code}"
+            else:
+                msg_txt = "filter_mask_server/load_map timed out"
+        self.keepout_sync_ok = ok
+        self.keepout_sync_msg = msg_txt
+        return {"nav2_reload_ok": ok, "result": result_code, "message": msg_txt}
+
+    def is_nav2_ready(self) -> bool:
+        return bool(
+            self.plan_client.server_is_ready()
+            and self.cli_load_mask.service_is_ready()
+            and self._init_pose_sent
+        )
+
+    def start_internal_http(self, port: int = 8098):
+        node = self
+
+        class _ReusableHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, obj: dict, status: int = 200):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _read_json(self) -> dict:
+                try:
+                    n = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    n = 0
+                if n <= 0:
+                    return {}
+                raw = self.rfile.read(n).decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+
+            def do_GET(self):
+                if self.path == "/internal/ready":
+                    self._send_json({"ready": True, "nav2_active": node.is_nav2_ready()})
+                elif self.path == "/internal/state":
+                    self._send_json({
+                        "status": node.get_status_dict(),
+                        "scan": node.latest_scan_xy,
+                        "nav_state": node.nav_state,
+                        "keepout_sync": {"ok": node.keepout_sync_ok, "message": node.keepout_sync_msg},
+                    })
+                else:
+                    self._send_json({"error": "Not found"}, status=404)
+
+            def do_POST(self):
+                trig_map = {
+                    "/internal/engage": node.srv_engage,
+                    "/internal/disengage": node.srv_disengage,
+                    "/internal/undock": node.srv_undock,
+                    "/internal/dock": node.srv_dock,
+                    "/internal/stop": node.srv_stop,
+                    "/internal/vacuum_on": node.srv_vacuum_on,
+                    "/internal/vacuum_off": node.srv_vacuum_off,
+                    "/internal/brush_on": node.srv_brush_on,
+                    "/internal/brush_off": node.srv_brush_off,
+                }
+                if self.path in trig_map:
+                    res = trig_map[self.path](Trigger.Request(), Trigger.Response())
+                    self._send_json({"success": bool(res.success), "message": res.message})
+                    return
+                body = self._read_json()
+                if self.path == "/internal/navigate":
+                    res = node.start_goal(
+                        float(body["x"]),
+                        float(body["y"]),
+                        float(body.get("yaw", 0.0)),
+                        bool(body.get("has_yaw", "yaw" in body)),
+                        body.get("id"),
+                    )
+                    self._send_json(res)
+                elif self.path == "/internal/cancel_nav":
+                    node.cancel_active_goal()
+                    self._send_json({"success": True, "message": "Cancelled"})
+                elif self.path == "/internal/initialpose":
+                    res = node.publish_initial_pose(
+                        float(body.get("x", 0.0)),
+                        float(body.get("y", 0.0)),
+                        float(body.get("yaw", 0.0)),
+                    )
+                    self._send_json(res)
+                elif self.path == "/internal/reload_keepout":
+                    res = node.reload_keepout_mask(body.get("yaml_path", "/data/maps/keepout_mask.yaml"))
+                    self._send_json(res)
+                else:
+                    self._send_json({"error": "Not found"}, status=404)
+
+        srv = _ReusableHTTPServer(("127.0.0.1", port), Handler)
+        self._internal_http = srv
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     def on_cmd_vel(self, msg: Twist):
         if not self.engaged or not self.auto_mode or not self.sock:
@@ -851,6 +998,25 @@ class NeatoDriver(Node):
         self._send_line("#STOP")
         return GoalStatus.STATUS_ABORTED
 
+    def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None) -> dict:
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return {"success": False, "message": "Engage robot first"}
+        gid = goal_id or f"g_{int(time.monotonic()*1000)}"
+        self.cancel_active_goal()
+        with self.goal_lock:
+            self.active_goal_id = gid
+            self.nav_state = "navigating"
+            self.goal_cancel_ev.clear()
+
+            def runner():
+                st = self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0)
+                if self.active_goal_id == gid:
+                    self.nav_state = f"done:{st}"
+
+            self.goal_thread = threading.Thread(target=runner, daemon=True)
+            self.goal_thread.start()
+        return {"success": True, "message": f"Goal ({x:.2f}, {y:.2f}) accepted"}
+
     def on_goal_cmd(self, msg: String):
         try:
             data = json.loads(msg.data)
@@ -859,25 +1025,13 @@ class NeatoDriver(Node):
         if data.get("cancel"):
             self.cancel_active_goal()
             return
-        x = float(data["x"])
-        y = float(data["y"])
-        yaw = float(data.get("yaw", 0.0))
-        has_yaw = bool(data.get("has_yaw", False))
-        goal_id = data.get("id") or f"g_{int(time.monotonic()*1000)}"
-
-        self.cancel_active_goal()
-        with self.goal_lock:
-            self.active_goal_id = goal_id
-            self.nav_state = "navigating"
-            self.goal_cancel_ev.clear()
-
-            def runner():
-                st = self.execute_path_goal(x, y, yaw=yaw, has_yaw=has_yaw, timeout_s=120.0)
-                if self.active_goal_id == goal_id:
-                    self.nav_state = f"done:{st}"
-
-            self.goal_thread = threading.Thread(target=runner, daemon=True)
-            self.goal_thread.start()
+        self.start_goal(
+            float(data["x"]),
+            float(data["y"]),
+            float(data.get("yaw", 0.0)),
+            bool(data.get("has_yaw", False)),
+            data.get("id"),
+        )
 
     def cancel_active_goal(self):
         self.goal_cancel_ev.set()

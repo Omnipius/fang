@@ -43,4 +43,4 @@ if [ -f /data/options.json ]; then
     export NEATO_DOCK_STAGING_YAW="$(jq -r '.dock_staging_yaw // 0.0' /data/options.json)"
 fi
 
-exec ros2 launch /app/nav2_launch.py
+exec python3 /app/web_status.py

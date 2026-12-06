@@ -10,9 +10,9 @@ This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the onboard ES
    - Runs onboard differential pure-pursuit path tracking with slew-rate acceleration limits, 4-second deadman watchdog, front bumper arc back-off, forward wheel-snag / rear-collision wheel-drop clearing, proactive LIDAR obstacle braking, and gentle two-stage wiggle docking.
 
 2. **ROS 2 Jazzy + Nav2 Add-on (`neato_nav2/`)**
-   - `nav2_launch.py` / `nav2_params.yaml`: Launches `map_server`, `filter_mask_server`, `costmap_filter_info_server`, `amcl`, `controller_server`, `planner_server`, `behavior_server`, `bt_navigator`, and lifecycle managers under CycloneDDS (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`).
+   - `web_status.py` (Ingress port `8099`): Container entrypoint keeping Ingress UI, zone editor, coverage path preview, and MQTT Discovery available 24/7 with near-zero idle CPU. Launches the ROS 2 Nav2 stack on demand when engaging/cleaning (or via `POST /api/nav2/wake`) and returns to standby on disengage (or after 120 s idle).
+   - `nav2_launch.py` / `nav2_params.yaml`: On-demand Nav2 launch starting `map_server`, `filter_mask_server`, `costmap_filter_info_server`, `amcl`, `planner_server`, and `lifecycle_manager` under CycloneDDS (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`).
    - `neato_driver.py`: Bridges ESP32 telemetry/scans into `/scan`, `/odom`, `odom -> base_link` TF, executes global `ComputePathToPose` planning with 4-tier automatic recovery (costmap clear, open-sector LIDAR escape, spin relocalization, goal nudge), and orchestrates LIDAR docking.
-   - `web_status.py` (Ingress port `8099`): Interactive map web UI to drive to goals, draw/toggle Keep-Out polygons (live synced to `KeepoutFilter`), draw Cleaning Zones, preview coverage paths, and run multi-room sweeps.
    - `mqtt_bridge.py`: Auto-publishes Home Assistant MQTT Discovery entities (`sensor`, `clean_all` / `stop` / `dock` buttons, per-zone clean buttons, and per-keepout switches).
 
 ## Setup Guide

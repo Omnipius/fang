@@ -128,7 +128,7 @@ class MqttBridge:
             "name": self.robot_name,
             "manufacturer": "Neato / ROS 2 Jazzy",
             "model": "Botvac Nav2 Add-on",
-            "sw_version": "1.0.1",
+            "sw_version": "1.0.2",
         }
 
     def publish_discovery(self):

@@ -38,5 +38,4 @@ def generate_launch_description():
             output="screen",
         ),
         ExecuteProcess(cmd=["python3", "/app/neato_driver.py"], output="screen"),
-        ExecuteProcess(cmd=["python3", "/app/web_status.py"], output="screen"),
     ])
