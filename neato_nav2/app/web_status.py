@@ -457,20 +457,21 @@ class CleanMissionRunner:
             start_xy=(float(amcl[0]), float(amcl[1])),
         )
         self.mgr.last_preview = plan
-        wps = plan["waypoints"]
-        if not wps:
+        zone_plans = plan.get("zone_plans") or []
+        total_wps = sum(len(zp.get("stripe_waypoints", [])) + (1 if zp.get("edge_entry") else 0) for zp in zone_plans)
+        if total_wps == 0:
             return {"success": False, "message": "No reachable cleanable cells in selected zones"}
 
         with self.lock:
             self.cancel_ev.clear()
             self.state = "running"
-            self.active_zones = [z["name"] for z in selected]
+            self.active_zones = [zp["zone_name"] for zp in zone_plans]
             self.wp_index = 0
-            self.wp_total = len(wps)
-            self.message = f"Starting clean ({len(selected)} zone(s), {len(wps)} waypoints)"
+            self.wp_total = total_wps
+            self.message = f"Starting clean ({len(zone_plans)} zone(s), {total_wps} steps)"
             self.thread = threading.Thread(
                 target=self._run,
-                args=(wps, bool(vacuum), bool(brush), bool(dock_after)),
+                args=(zone_plans, bool(vacuum), bool(brush), bool(dock_after)),
                 daemon=True,
             )
             self.thread.start()
@@ -506,7 +507,14 @@ class CleanMissionRunner:
             time.sleep(3.0)
         return bool(self.mgr.get_live_state(force=True)["status"].get("engaged"))
 
-    def _run(self, wps: list, vacuum: bool, brush: bool, dock_after: bool):
+    def _ensure_clean_motors(self, vacuum: bool, brush: bool, force: bool = False):
+        cur = self.mgr.get_live_state()["status"]
+        if vacuum and (force or int(cur.get("vac_rpm", 0) or 0) < 300):
+            self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
+        if brush and (force or int(cur.get("brush_rpm", 0) or 0) < 100):
+            self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
+
+    def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
         final_state = "done"
         final_msg = "Clean completed"
         try:
@@ -519,106 +527,139 @@ class CleanMissionRunner:
                 if not r.get("success"):
                     raise RuntimeError(r.get("message") or "Undock failed")
 
-            self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
-
             if self.cancel_ev.is_set():
                 final_state = "cancelled"
-                final_msg = "Cancelled before transit"
+                final_msg = "Cancelled before clean"
                 return
 
-            start_idx = None
-            for cand in range(min(5, len(wps))):
+            step_done = 0
+            total_steps = max(1, self.wp_total)
+
+            for z_idx, zp in enumerate(zone_plans):
+                zname = zp["zone_name"]
+                entry = zp.get("edge_entry")
+                stripes = zp.get("stripe_waypoints") or []
                 if self.cancel_ev.is_set():
                     final_state = "cancelled"
-                    final_msg = "Cancelled during transit"
+                    final_msg = f"Cancelled before {zname}"
                     return
-                if not self.mgr.get_live_state(force=True)["status"].get("engaged") and not self._ensure_engaged(max_tries=2):
-                    break
-                wp0 = wps[cand]
-                self._set_msg(f"Transiting to {wp0['zone_name']} (entry {cand + 1})...")
-                self.mgr.send_nav_goal(wp0["x"], wp0["y"], wp0["yaw"], has_yaw=True)
-                st = self._wait_nav_done(timeout_s=90.0)
-                if st == "done:4":
-                    start_idx = cand
-                    break
-                if st == "cancelled":
-                    final_state = "cancelled"
-                    final_msg = "Cancelled during transit"
-                    return
-            if start_idx is None:
-                raise RuntimeError(f"Transit to {wps[0]['zone_name']} failed after trying {min(5, len(wps))} entry points")
 
-            self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
-            if vacuum:
-                self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
-            if brush:
-                self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
-
-            consec_fail = 0
-            idx = start_idx + 1
-            while idx < len(wps):
-                wp = wps[idx]
-                if self.cancel_ev.is_set():
-                    final_state = "cancelled"
-                    final_msg = f"Cancelled at waypoint {idx}/{len(wps)}"
-                    break
-                cur = self.mgr.get_live_state()["status"]
+                cur = self.mgr.get_live_state(force=True)["status"]
                 fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
                 if 0.0 < fuel <= 20.0:
                     self.mgr.get_logger().warning(f"Battery low ({fuel:.0f}%); ending sweep early to dock")
                     final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
-                    break
-                if not cur.get("engaged"):
-                    if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
-                        final_state = "fault"
-                        final_msg = f"Stopped during {wp['zone_name']} (fault)"
-                        break
-                    if vacuum:
-                        self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
-                    if brush:
-                        self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
-
-                with self.lock:
-                    self.wp_index = idx + 1
-                    lbl = "Edge-cleaning" if wp.get("phase") == "edge" else "Cleaning"
-                    self.message = f"{lbl} {wp['zone_name']} ({idx + 1}/{len(wps)})"
-
-                self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False)
-                st = self._wait_nav_done(timeout_s=50.0)
-                if st == "done:4":
-                    consec_fail = 0
-                    idx += 1
-                elif st == "cancelled":
-                    final_state = "cancelled"
-                    final_msg = f"Stopped during {wp['zone_name']} (cancelled)"
-                    break
-                elif st == "fault" and self.mgr.latest_status.get("wheel_drops"):
+                    return
+                if not cur.get("engaged") and (cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2)):
                     final_state = "fault"
-                    final_msg = f"Stopped during {wp['zone_name']} (wheel_drop)"
-                    break
-                else:
-                    if st == "fault" and not self.mgr.get_live_state(force=True)["status"].get("engaged"):
-                        if self._ensure_engaged(max_tries=2):
-                            if vacuum:
-                                self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
-                            if brush:
-                                self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
-                    consec_fail += 1
-                    self.mgr.get_logger().warning(f"Skipping waypoint {idx + 1} ({st}, consec={consec_fail})")
-                    if consec_fail >= 3:
-                        cur_zone = wp["zone_id"]
-                        jump = min(idx + 4, len(wps))
-                        for k in range(idx + 1, min(idx + 5, len(wps))):
-                            if wps[k]["zone_id"] != cur_zone:
-                                jump = k
-                                break
-                        self.mgr.get_logger().warning(
-                            f"Bypassing blocked area in {wp['zone_name']}: jumping wp {idx + 1} -> {jump + 1}"
+                    final_msg = f"Stopped before {zname} (fault)"
+                    return
+
+                self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+                entered = False
+                if entry is not None:
+                    self._set_msg(f"Transiting to {zname} wall edge...")
+                    self.mgr.send_nav_goal(entry["x"], entry["y"], entry["yaw"], has_yaw=True)
+                    st = self._wait_nav_done(timeout_s=90.0)
+                    step_done += 1
+                    with self.lock:
+                        self.wp_index = step_done
+                    if st == "cancelled" or self.cancel_ev.is_set():
+                        final_state = "cancelled"
+                        final_msg = f"Cancelled entering {zname}"
+                        return
+                    if st == "done:4":
+                        entered = True
+                        self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+                        self._ensure_clean_motors(vacuum, brush, force=True)
+                        perim = float(entry.get("perimeter_m", 10.0) or 10.0)
+                        max_m = min(22.0, max(6.0, perim * 1.15))
+                        self._set_msg(f"Wall-following {zname} (10mm abeam)...")
+                        er = self.mgr.call_driver(
+                            "POST",
+                            "/internal/edge_follow",
+                            {"max_m": round(max_m, 2), "max_s": 75.0, "polygon": zp.get("polygon")},
+                            timeout=90.0,
                         )
-                        consec_fail = 0
-                        idx = jump
+                        self.mgr.get_logger().info(f"{zname} wall-follow result: {er.get('message')}")
+                if not entered and stripes:
+                    for cand in range(min(4, len(stripes))):
+                        if self.cancel_ev.is_set():
+                            final_state = "cancelled"
+                            final_msg = f"Cancelled entering {zname}"
+                            return
+                        wp0 = stripes[cand]
+                        self._set_msg(f"Transiting to {zname} stripes...")
+                        self.mgr.send_nav_goal(wp0["x"], wp0["y"], wp0["yaw"], has_yaw=True)
+                        st = self._wait_nav_done(timeout_s=90.0)
+                        if st == "done:4":
+                            entered = True
+                            break
+                        if st == "cancelled":
+                            final_state = "cancelled"
+                            final_msg = f"Cancelled entering {zname}"
+                            return
+
+                if not stripes:
+                    continue
+
+                self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+                self._ensure_clean_motors(vacuum, brush, force=(z_idx == 0))
+
+                consec_fail = 0
+                idx = 0
+                while idx < len(stripes):
+                    wp = stripes[idx]
+                    if self.cancel_ev.is_set():
+                        final_state = "cancelled"
+                        final_msg = f"Cancelled in {zname} ({step_done}/{total_steps})"
+                        return
+                    cur = self.mgr.get_live_state()["status"]
+                    fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
+                    if 0.0 < fuel <= 20.0:
+                        self.mgr.get_logger().warning(f"Battery low ({fuel:.0f}%); ending sweep early to dock")
+                        final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
+                        return
+                    if not cur.get("engaged"):
+                        if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
+                            final_state = "fault"
+                            final_msg = f"Stopped during {zname} (fault)"
+                            return
+                        self._ensure_clean_motors(vacuum, brush, force=True)
                     else:
+                        self._ensure_clean_motors(vacuum, brush, force=False)
+
+                    step_done += 1
+                    with self.lock:
+                        self.wp_index = step_done
+                        self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
+
+                    self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False)
+                    st = self._wait_nav_done(timeout_s=50.0)
+                    if st == "done:4":
+                        consec_fail = 0
                         idx += 1
+                    elif st == "cancelled":
+                        final_state = "cancelled"
+                        final_msg = f"Stopped during {zname} (cancelled)"
+                        return
+                    elif st == "fault" and self.mgr.latest_status.get("wheel_drops"):
+                        final_state = "fault"
+                        final_msg = f"Stopped during {zname} (wheel_drop)"
+                        return
+                    else:
+                        if st == "fault" and not self.mgr.get_live_state(force=True)["status"].get("engaged"):
+                            if self._ensure_engaged(max_tries=2):
+                                self._ensure_clean_motors(vacuum, brush, force=True)
+                        consec_fail += 1
+                        self.mgr.get_logger().warning(f"Skipping {zname} stripe {idx + 1} ({st}, consec={consec_fail})")
+                        if consec_fail >= 3:
+                            jump = min(idx + 3, len(stripes))
+                            self.mgr.get_logger().warning(f"Bypassing blocked area in {zname}: stripe {idx + 1} -> {jump + 1}")
+                            consec_fail = 0
+                            idx = jump
+                        else:
+                            idx += 1
         except Exception as exc:
             final_state = "error"
             final_msg = f"Clean mission error: {exc}"
@@ -921,6 +962,7 @@ function renderStatus() {
     `<span class="badge ${s.engaged?'ok':''}">Engaged: ${!!s.engaged}</span>` +
     `<span class="badge">Battery: ${s.fuel_pct||0}% ${s.ext_pwr?'(Docked)':''}</span>` +
     `<span class="badge">Nav: ${navLbl}</span>` +
+    `<span class="badge">Vac/Brush: ${s.vac_rpm||0}/${s.brush_rpm||0} RPM</span>` +
     `<span class="badge">LDS: ${s.valid_rays||0} (${s.lds_hz||0}Hz)</span>`;
   document.getElementById('mission_txt').innerText = `${m.state||'idle'} - ${m.message||''}`;
   const kb = document.getElementById('ko_sync');

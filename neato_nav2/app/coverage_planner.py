@@ -74,8 +74,47 @@ def _extract_runs(line: np.ndarray, min_cells: int = 3) -> list:
     return runs
 
 
+def _dp_indices(pts: list, i0: int, i1: int, eps2: float, keep: set):
+    if i1 <= i0 + 1:
+        return
+    ax, ay = pts[i0]
+    bx, by = pts[i1]
+    vx, vy = bx - ax, by - ay
+    vlen2 = vx * vx + vy * vy
+    best_i = -1
+    best_d2 = -1.0
+    for i in range(i0 + 1, i1):
+        px, py = pts[i]
+        if vlen2 < 1e-9:
+            d2 = (px - ax) ** 2 + (py - ay) ** 2
+        else:
+            t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / vlen2))
+            qx, qy = ax + t * vx, ay + t * vy
+            d2 = (px - qx) ** 2 + (py - qy) ** 2
+        if d2 > best_d2:
+            best_d2 = d2
+            best_i = i
+    if best_i >= 0 and best_d2 > eps2:
+        keep.add(best_i)
+        _dp_indices(pts, i0, best_i, eps2, keep)
+        _dp_indices(pts, best_i, i1, eps2, keep)
+
+
+def _simplify_polyline(pts: list, epsilon_cells: float = 2.8, min_step_cells: float = 7.0) -> list:
+    if len(pts) <= 3:
+        return list(pts)
+    keep = {0, len(pts) - 1}
+    _dp_indices(pts, 0, len(pts) - 1, float(epsilon_cells) ** 2, keep)
+    dp = [pts[i] for i in sorted(keep)]
+    out = [dp[0]]
+    for pt in dp[1:]:
+        if math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) >= min_step_cells or pt == dp[-1]:
+            out.append(pt)
+    return out
+
+
 def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7) -> list:
-    """Trace an ordered perimeter contour of mask (4-connected boundary) with corner preservation."""
+    """Trace an ordered, simplified perimeter contour of mask."""
     h, w = mask.shape
     padded = np.pad(mask, 1, mode="constant", constant_values=False)
     border = mask & (
@@ -120,26 +159,70 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7)
     if len(walk) < 3:
         return walk
 
-    sampled = [walk[0]]
-    last_i = 0
-    for i in range(1, len(walk) - 1):
-        d_prev = math.hypot(walk[i][0] - walk[last_i][0], walk[i][1] - walk[last_i][1])
-        v1r = walk[i][0] - walk[i - 1][0]
-        v1c = walk[i][1] - walk[i - 1][1]
-        v2r = walk[i + 1][0] - walk[i][0]
-        v2c = walk[i + 1][1] - walk[i][1]
-        dot = v1r * v2r + v1c * v2c
-        n1 = math.hypot(v1r, v1c)
-        n2 = math.hypot(v2r, v2c)
-        sharp_turn = (n1 > 0 and n2 > 0 and (dot / (n1 * n2)) < 0.75)
-        if d_prev >= stride_cells or (sharp_turn and d_prev >= 2.0):
-            sampled.append(walk[i])
-            last_i = i
-    if math.hypot(walk[-1][0] - sampled[-1][0], walk[-1][1] - sampled[-1][1]) >= 2.0:
-        sampled.append(walk[-1])
-    if len(sampled) >= 3 and math.hypot(sampled[0][0] - sampled[-1][0], sampled[0][1] - sampled[-1][1]) >= 2.0:
-        sampled.append(sampled[0])
-    return sampled
+    simplified = _simplify_polyline(walk, epsilon_cells=2.8, min_step_cells=float(stride_cells))
+    if len(simplified) >= 3 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) >= 2.0:
+        simplified.append(simplified[0])
+    return simplified
+
+
+def _find_edge_entry(
+    edge_loop: list,
+    wall_occ: np.ndarray,
+    ref_xy: tuple,
+    res: float,
+    ox: float,
+    oy: float,
+    h: int,
+    w: int,
+):
+    """Pick a wall-adjacent entry pose (x, y, yaw, perimeter_m) with an occupied wall on the right."""
+    if len(edge_loop) < 3:
+        return None
+    perim = 0.0
+    world_pts = []
+    for r, c in edge_loop:
+        wx = ox + c * res
+        wy = oy + (h - 1 - r) * res
+        if world_pts:
+            perim += math.hypot(wx - world_pts[-1][0], wy - world_pts[-1][1])
+        world_pts.append((wx, wy))
+    if perim < 1.2:
+        return None
+
+    best_entry = None
+    best_dist = 1e9
+    n = len(world_pts)
+    for i in range(n - 1):
+        ax, ay = world_pts[i]
+        bx, by = world_pts[i + 1]
+        seg = math.hypot(bx - ax, by - ay)
+        if seg < 0.25:
+            continue
+        tx, ty = (bx - ax) / seg, (by - ay) / seg
+        mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
+        for sign in (1.0, -1.0):
+            ftx, fty = sign * tx, sign * ty
+            rx, ry = fty, -ftx
+            wall_hits = 0
+            for d_m in (0.18, 0.23, 0.28, 0.34):
+                px = mx + rx * d_m
+                py = my + ry * d_m
+                pc = int(round((px - ox) / res))
+                pr = h - 1 - int(round((py - oy) / res))
+                if 0 <= pr < h and 0 <= pc < w and wall_occ[pr, pc]:
+                    wall_hits += 1
+            if wall_hits >= 1:
+                d_ref = math.hypot(mx - ref_xy[0], my - ref_xy[1])
+                if d_ref < best_dist:
+                    best_dist = d_ref
+                    best_entry = {
+                        "x": round(mx, 3),
+                        "y": round(my, 3),
+                        "yaw": round(math.atan2(fty, ftx), 3),
+                        "perimeter_m": round(perim, 2),
+                    }
+                break
+    return best_entry
 
 
 def plan_coverage(
@@ -148,15 +231,16 @@ def plan_coverage(
     map_pgm: str = "/data/maps/map.pgm",
     keepout_pgm: str = "/data/maps/keepout_mask.pgm",
     lane_spacing_m: float = 0.25,
-    wall_clearance_m: float = 0.185,
+    wall_clearance_m: float = 0.21,
     start_xy: tuple = (0.0, 0.0),
     perimeter_pass: bool = True,
-    edge_clearance_m: float = 0.175,
+    edge_clearance_m: float = 0.21,
 ) -> dict:
     """Compute perimeter + boustrophedon coverage waypoints avoiding walls and Keep-Outs."""
     if not selected_zones:
         return {
             "waypoints": [],
+            "zone_plans": [],
             "segments": [],
             "stats": {
                 "waypoint_count": 0,
@@ -174,6 +258,7 @@ def plan_coverage(
         arr = np.array(im.convert("L"))
     h, w = arr.shape
     free = arr >= 230
+    wall_occ = arr < 100
 
     if os.path.exists(keepout_pgm):
         with Image.open(keepout_pgm) as kim:
@@ -186,11 +271,13 @@ def plan_coverage(
     safe = _disk_erosion(free, clearance_cells)
     edge_safe = _disk_erosion(free, edge_cells)
     lane_step = max(4, int(round(lane_spacing_m / res)))
-    edge_stride = max(3, int(round(0.35 / res)))
+    edge_stride = max(4, int(round(0.35 / res)))
     max_seg_cells = max(4, int(round(1.6 / res)))
 
     raw_points = []
+    zone_raw_map = []
     total_cleanable_cells = 0
+    cur_xy = (float(start_xy[0]), float(start_xy[1]))
 
     for z in _order_zones_nearest(selected_zones, start_xy):
         z_mask = _rasterize_polygon(z["polygon"], w, h, res, ox, oy)
@@ -201,16 +288,18 @@ def plan_coverage(
             continue
         total_cleanable_cells += cells
 
-        zone_pts = []
+        edge_loop = []
+        edge_entry = None
+        zone_edge_pts = []
         if perimeter_pass and np.any(edge_cleanable):
-            ref_r = h - 1 - int(round((float(start_xy[1]) - oy) / res))
-            ref_c = int(round((float(start_xy[0]) - ox) / res))
-            if raw_points:
-                ref_r = int(round(raw_points[-1][0]))
-                ref_c = int(round(raw_points[-1][1]))
-            for pr, pc in _extract_edge_loop(edge_cleanable, (ref_r, ref_c), stride_cells=edge_stride):
-                zone_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
+            ref_r = h - 1 - int(round((cur_xy[1] - oy) / res))
+            ref_c = int(round((cur_xy[0] - ox) / res))
+            edge_loop = _extract_edge_loop(edge_cleanable, (ref_r, ref_c), stride_cells=edge_stride)
+            edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w)
+            for pr, pc in edge_loop:
+                zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
 
+        zone_stripe_pts = []
         if np.any(cleanable):
             rows, cols = np.where(cleanable)
             r_min, r_max = int(rows.min()), int(rows.max())
@@ -234,7 +323,7 @@ def plan_coverage(
                         n_sub = max(1, int(math.ceil(abs(rb - ra) / float(max_seg_cells))))
                         for k in range(n_sub + 1):
                             rr = ra + (rb - ra) * (k / float(n_sub))
-                            zone_pts.append((rr, float(c), z["id"], z["name"], "stripe"))
+                            zone_stripe_pts.append((rr, float(c), z["id"], z["name"], "stripe"))
                     reverse_dir = not reverse_dir
             else:
                 stripe_rows = list(range(r_min, r_max + 1, lane_step))
@@ -251,10 +340,10 @@ def plan_coverage(
                         n_sub = max(1, int(math.ceil(abs(cb - ca) / float(max_seg_cells))))
                         for k in range(n_sub + 1):
                             cc = ca + (cb - ca) * (k / float(n_sub))
-                            zone_pts.append((float(r), cc, z["id"], z["name"], "stripe"))
+                            zone_stripe_pts.append((float(r), cc, z["id"], z["name"], "stripe"))
                     reverse_dir = not reverse_dir
 
-        for pt in zone_pts:
+        for pt in zone_edge_pts + zone_stripe_pts:
             if (
                 not raw_points
                 or pt[4] != raw_points[-1][4]
@@ -262,40 +351,60 @@ def plan_coverage(
                 or abs(pt[1] - raw_points[-1][1]) > 0.2
             ):
                 raw_points.append(pt)
+        if zone_stripe_pts:
+            cur_xy = (ox + zone_stripe_pts[-1][1] * res, oy + (h - 1 - zone_stripe_pts[-1][0]) * res)
+        elif edge_entry:
+            cur_xy = (edge_entry["x"], edge_entry["y"])
+        zone_raw_map.append((z, edge_entry, zone_stripe_pts))
 
-    waypoints = []
-    edge_count = 0
-    for idx, (rr, cc, zid, zname, phase) in enumerate(raw_points):
-        if phase == "edge":
-            edge_count += 1
-        wx = round(ox + cc * res, 3)
-        wy = round(oy + (h - 1 - rr) * res, 3)
-        if idx + 1 < len(raw_points):
-            nrr, ncc, _, _, _ = raw_points[idx + 1]
-            nwx = ox + ncc * res
-            nwy = oy + (h - 1 - nrr) * res
-            yaw = round(math.atan2(nwy - wy, nwx - wx), 3)
-        elif waypoints:
-            yaw = waypoints[-1]["yaw"]
-        else:
-            yaw = 0.0
-        waypoints.append({"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": phase})
+    def _to_world_wps(pts_list: list) -> list:
+        out_wps = []
+        for idx, (rr, cc, zid, zname, phase) in enumerate(pts_list):
+            wx = round(ox + cc * res, 3)
+            wy = round(oy + (h - 1 - rr) * res, 3)
+            if idx + 1 < len(pts_list):
+                nrr, ncc, _, _, _ = pts_list[idx + 1]
+                nwx = ox + ncc * res
+                nwy = oy + (h - 1 - nrr) * res
+                yaw = round(math.atan2(nwy - wy, nwx - wx), 3)
+            elif out_wps:
+                yaw = out_wps[-1]["yaw"]
+            else:
+                yaw = 0.0
+            out_wps.append({"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": phase})
+        return out_wps
+
+    preview_wps = _to_world_wps(raw_points)
+    edge_count = sum(1 for wp in preview_wps if wp["phase"] == "edge")
+    stripe_wps = [wp for wp in preview_wps if wp["phase"] == "stripe"]
+
+    zone_plans = []
+    for z, edge_entry, z_stripes in zone_raw_map:
+        zone_plans.append({
+            "zone_id": z["id"],
+            "zone_name": z["name"],
+            "polygon": z["polygon"],
+            "edge_entry": edge_entry,
+            "stripe_waypoints": _to_world_wps(z_stripes),
+        })
 
     segments = []
     est_len = 0.0
-    for i in range(len(waypoints) - 1):
-        p1, p2 = waypoints[i], waypoints[i + 1]
+    for i in range(len(preview_wps) - 1):
+        p1, p2 = preview_wps[i], preview_wps[i + 1]
         segments.append([[p1["x"], p1["y"]], [p2["x"], p2["y"]], p1["phase"]])
         est_len += math.hypot(p2["x"] - p1["x"], p2["y"] - p1["y"])
 
     return {
-        "waypoints": waypoints,
+        "waypoints": stripe_wps,
+        "zone_plans": zone_plans,
         "segments": segments,
         "stats": {
-            "waypoint_count": len(waypoints),
+            "waypoint_count": len(stripe_wps),
             "edge_waypoint_count": edge_count,
+            "edge_entry_count": sum(1 for zp in zone_plans if zp["edge_entry"] is not None),
             "est_length_m": round(est_len, 2),
             "cleanable_area_m2": round(total_cleanable_cells * res * res, 2),
-            "zone_count": len(selected_zones),
+            "zone_count": len(zone_plans),
         },
     }

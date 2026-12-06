@@ -155,6 +155,9 @@ class NeatoDriver(Node):
         self.latest_scan_xy = []
         self.vacuum_on = False
         self.brush_on = False
+        self.vac_rpm = 0
+        self.brush_rpm = 0
+        self.wall_sensor_mm = -1.0
         self.keepout_sync_ok = False
         self.keepout_sync_msg = "Pending startup sync"
         self.map_lock = threading.Lock()
@@ -312,6 +315,12 @@ class NeatoDriver(Node):
                     self.esp_wp_idx = int(parts[11])
                     if len(parts) >= 13:
                         self.vext_v = float(parts[12])
+                    if len(parts) >= 14:
+                        self.vac_rpm = int(parts[13])
+                    if len(parts) >= 15:
+                        self.brush_rpm = int(parts[14])
+                    if len(parts) >= 16:
+                        self.wall_sensor_mm = float(parts[15])
                     if self.wheel_drops and not self.last_error:
                         self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
                 except ValueError:
@@ -551,6 +560,9 @@ class NeatoDriver(Node):
             "lds_hz": self.lds_hz,
             "vacuum_on": self.vacuum_on,
             "brush_on": self.brush_on,
+            "vac_rpm": self.vac_rpm,
+            "brush_rpm": self.brush_rpm,
+            "wall_sensor_mm": round(self.wall_sensor_mm, 1),
             "wheel_drops": self.wheel_drops,
             "bumpers": self.bumpers,
             "esp_mode": self.esp_mode,
@@ -654,18 +666,39 @@ class NeatoDriver(Node):
             return {"success": "PROFILE" in ack, "profile": prof, "message": ack or f"Profile {prof} set"}
         return {"success": True, "profile": prof, "message": f"Profile {prof} queued"}
 
+    @staticmethod
+    def _dist_to_poly_edges(x: float, y: float, poly: list) -> float:
+        best2 = 1e9
+        n = len(poly)
+        for i in range(n):
+            ax, ay = float(poly[i][0]), float(poly[i][1])
+            bx, by = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+            vx, vy = bx - ax, by - ay
+            v2 = vx * vx + vy * vy
+            t = 0.0 if v2 < 1e-9 else max(0.0, min(1.0, ((x - ax) * vx + (y - ay) * vy) / v2))
+            qx, qy = ax + t * vx, ay + t * vy
+            d2 = (x - qx) ** 2 + (y - qy) ** 2
+            if d2 < best2:
+                best2 = d2
+        return math.sqrt(best2)
+
     def run_edge_follow(self, max_m: float = 12.0, max_s: float = 60.0, polygon: list = None) -> dict:
         if not self.engaged or not self.auto_mode or not self.sock:
             return {"success": False, "message": "Engage robot first"}
         self.edge_done_ev.clear()
+        self.goal_cancel_ev.clear()
         ack = self._handshake_cmd(f"#EDGE {float(max_m):.2f} {float(max_s):.1f}", wait_s=2.0, expect="#ACK EDGE")
         if "EDGE" not in ack:
             return {"success": False, "message": f"Failed to start edge follow: {ack!r}"}
         deadline = time.monotonic() + float(max_s) + 3.0
         reason = "completed"
         while time.monotonic() < deadline:
-            if self.edge_done_ev.wait(timeout=0.5):
+            if self.edge_done_ev.wait(timeout=0.35):
                 reason = "edge_done"
+                break
+            if self.goal_cancel_ev.is_set():
+                self._send_line("#STOP_WHEELS")
+                reason = "cancelled"
                 break
             if not self.engaged or self.wheel_drops:
                 reason = "interrupted"
@@ -674,13 +707,13 @@ class NeatoDriver(Node):
                 cx, cy = self.amcl_pose[0], self.amcl_pose[1]
                 inside = self._point_in_poly(cx, cy, polygon)
                 if not inside:
-                    d_edge = min(math.hypot(cx - float(p[0]), cy - float(p[1])) for p in polygon)
-                    if d_edge > 0.35:
-                        self._send_line("#STOP")
+                    d_edge = self._dist_to_poly_edges(cx, cy, polygon)
+                    if d_edge > 0.25:
+                        self._send_line("#STOP_WHEELS")
                         reason = "boundary_exit"
                         break
         else:
-            self._send_line("#STOP")
+            self._send_line("#STOP_WHEELS")
             reason = "timeout"
         return {"success": True, "message": f"Edge follow ended ({reason})"}
 
@@ -1157,6 +1190,8 @@ class NeatoDriver(Node):
                 fut = self.cli_clear_global.call_async(ClearEntireCostmap.Request())
                 fut.add_done_callback(lambda _: ev.set())
                 ev.wait(timeout=2.0)
+                self._wait_fresh_scan(timeout=2.0)
+                time.sleep(0.35)
         except Exception:
             pass
 
@@ -1179,12 +1214,12 @@ class NeatoDriver(Node):
             else:
                 sector_clear[center] = 0.0
 
-        if prefer_back and sector_clear.get(180, 0.0) > 0.35:
-            self.get_logger().info(f"Recovery escape: backing 120mm (rear clearance={sector_clear[180]:.2f}m)")
+        if sector_clear.get(180, 0.0) > 0.26:
+            self.get_logger().info(f"Recovery escape: backing 100mm (rear clearance={sector_clear[180]:.2f}m)")
             self.move_done_ev.clear()
-            self._send_line("#MOVE -120 80")
+            self._send_line("#MOVE -100 70")
             self.move_done_ev.wait(timeout=4.5)
-            self._wait_fresh_scan(timeout=2.5)
+            self._wait_fresh_scan(timeout=2.0)
             return True
 
         scores = dict(sector_clear)
@@ -1193,7 +1228,7 @@ class NeatoDriver(Node):
         if self.last_bump_event_mask & 12:
             scores[315] = scores.get(315, 0.0) - 0.15
         best_sec = max(scores, key=lambda k: scores[k])
-        if sector_clear.get(best_sec, 0.0) <= 0.42:
+        if sector_clear.get(best_sec, 0.0) <= 0.45:
             return False
 
         rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
@@ -1242,11 +1277,12 @@ class NeatoDriver(Node):
             if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
                 return pts
 
-        self.get_logger().info("Plan recovery tier 3: spin relocalize")
-        self._spin_relocalize()
-        pts = self._compute_global_path(x, y, yaw)
-        if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
-            return pts
+        if self.motion_profile != "clean":
+            self.get_logger().info("Plan recovery tier 3: spin relocalize")
+            self._spin_relocalize()
+            pts = self._compute_global_path(x, y, yaw)
+            if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+                return pts
 
         if allow_goal_nudge:
             rx, ry = self.amcl_pose[0], self.amcl_pose[1]
@@ -1282,7 +1318,7 @@ class NeatoDriver(Node):
         self._send_path_to_esp(pts, yaw, has_yaw)
         deadline = time.monotonic() + timeout_s
         recoveries = 0
-        max_recoveries = 6
+        max_recoveries = 2 if self.motion_profile == "clean" else 5
         consec_obstacles = 0
         consec_collisions = 0
         stall_count = 0
@@ -1295,7 +1331,7 @@ class NeatoDriver(Node):
 
         while time.monotonic() < deadline:
             if abort_check():
-                self._send_line("#STOP")
+                self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                 return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
 
             if self.reached_ev.wait(timeout=0.35):
@@ -1305,7 +1341,7 @@ class NeatoDriver(Node):
                 self.obstacle_ev.clear()
                 recoveries += 1
                 if recoveries > max_recoveries:
-                    self._send_line("#STOP")
+                    self._send_line("#STOP_WHEELS")
                     self.last_error = "Too many recoveries during path"
                     return GoalStatus.STATUS_ABORTED
                 if math.hypot(self.amcl_pose[0] - last_evt_xy[0], self.amcl_pose[1] - last_evt_xy[1]) < 0.35:
@@ -1314,8 +1350,9 @@ class NeatoDriver(Node):
                     consec_obstacles = 1
                 last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
                 self.get_logger().info(f"Proactive obstacle brake (count={consec_obstacles}, rec={recoveries}/{max_recoveries})")
-                time.sleep(1.0)
+                time.sleep(0.8)
                 if abort_check():
+                    self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                     return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                 self._wait_fresh_scan(timeout=2.5)
                 if consec_obstacles >= 2:
@@ -1323,7 +1360,7 @@ class NeatoDriver(Node):
                     self._clear_costmaps()
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 if not pts2:
-                    self._send_line("#STOP")
+                    self._send_line("#STOP_WHEELS")
                     self.last_error = "No bypass path around obstacle"
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
@@ -1336,9 +1373,18 @@ class NeatoDriver(Node):
                 is_snag = self.snag_ev.is_set()
                 self.bumper_ev.clear()
                 self.snag_ev.clear()
+                if (
+                    not is_snag
+                    and self.motion_profile == "clean"
+                    and not has_yaw
+                    and math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.28
+                ):
+                    self.get_logger().info("Clean waypoint wall-kiss reached")
+                    time.sleep(0.45)
+                    return GoalStatus.STATUS_SUCCEEDED
                 recoveries += 1
                 if recoveries > max_recoveries:
-                    self._send_line("#STOP")
+                    self._send_line("#STOP_WHEELS")
                     self.last_error = "Too many collisions/snags during path"
                     return GoalStatus.STATUS_ABORTED
                 if math.hypot(self.amcl_pose[0] - last_evt_xy[0], self.amcl_pose[1] - last_evt_xy[1]) < 0.35:
@@ -1350,16 +1396,17 @@ class NeatoDriver(Node):
                     f"Collision recovery ({'WHEEL_SNAG' if is_snag else 'BUMPER'}, "
                     f"consec={consec_collisions}, rec={recoveries}/{max_recoveries})"
                 )
-                time.sleep(1.2)
+                time.sleep(0.9)
                 if abort_check():
+                    self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                     return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                 self._wait_fresh_scan(timeout=2.5)
                 if consec_collisions >= 2:
-                    self._escape_open_space(prefer_back=False)
+                    self._escape_open_space(prefer_back=True)
                     self._clear_costmaps()
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 if not pts2:
-                    self._send_line("#STOP")
+                    self._send_line("#STOP_WHEELS")
                     self.last_error = "No recovery path after collision"
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
@@ -1380,16 +1427,17 @@ class NeatoDriver(Node):
                 recoveries += 1
                 stall_count += 1
                 if recoveries > max_recoveries:
-                    self._send_line("#STOP")
+                    self._send_line("#STOP_WHEELS")
                     self.last_error = "Stalled waiting for progress toward goal"
                     return GoalStatus.STATUS_ABORTED
                 self.get_logger().warning(f"Progress stall detected (stall={stall_count}, rec={recoveries}/{max_recoveries})")
-                self._send_line("#STOP")
-                if stall_count >= 2:
+                self._send_line("#STOP_WHEELS")
+                if stall_count >= 2 and self.motion_profile != "clean":
                     self._spin_relocalize()
                 self._escape_open_space(prefer_back=True)
                 self._clear_costmaps()
                 if abort_check():
+                    self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                     return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 if not pts2:
@@ -1411,7 +1459,7 @@ class NeatoDriver(Node):
                         last_replan_ts = time.monotonic()
                         self._send_path_to_esp(pts, yaw, has_yaw)
 
-        self._send_line("#STOP")
+        self._send_line("#STOP_WHEELS")
         return GoalStatus.STATUS_ABORTED
 
     def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None) -> dict:
