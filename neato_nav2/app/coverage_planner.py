@@ -517,39 +517,47 @@ def _plan_stripes_for_angle(
     v_min = float(v_proj.min())
     v_max = float(v_proj.max())
 
-    v_vals = []
-    cur_v = v_min
-    while cur_v <= v_max + 1e-6:
-        v_vals.append(cur_v)
-        cur_v += float(lane_step)
-    if v_vals and (v_max - v_vals[-1]) >= 0.45 * lane_step:
-        v_vals.append(v_max)
+    span = v_max - v_min
+    inset = min(1.5, 0.35 * float(lane_step))
+    if span <= 2.0 * inset + 1e-6:
+        v_vals = [0.5 * (v_min + v_max)]
+    else:
+        va = v_min + inset
+        vb = v_max - inset
+        n_lanes = max(2, int(math.ceil((vb - va) / float(lane_step))) + 1)
+        step_v = (vb - va) / float(n_lanes - 1)
+        v_vals = [va + i * step_v for i in range(n_lanes)]
 
     u_samples = np.arange(u_min, u_max + 1, 1.0)
     lane_runs_by_idx = []
     covered_cells = 0
     run_len_sum = 0.0
+    num_runs = 0
+    for min_cells in (5, 3):
+        lane_runs_by_idx = []
+        covered_cells = 0
+        run_len_sum = 0.0
+        for v0 in v_vals:
+            cs = np.rint(u_samples * ux + v0 * vx).astype(int)
+            rs = np.rint(u_samples * uy + v0 * vy).astype(int)
+            in_bounds = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
+            line = np.zeros(len(u_samples), dtype=bool)
+            line[in_bounds] = cleanable[rs[in_bounds], cs[in_bounds]]
+            cur_lane = []
+            for a, b in _extract_runs(line, min_cells=min_cells):
+                p0 = (float(rs[a]), float(cs[a]))
+                p1 = (float(rs[b]), float(cs[b]))
+                rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                if rlen < 0.5:
+                    continue
+                cur_lane.append({"u_a": float(u_samples[a]), "u_b": float(u_samples[b]), "p0": p0, "p1": p1})
+                covered_cells += (b - a + 1)
+                run_len_sum += rlen
+            lane_runs_by_idx.append(cur_lane)
+        num_runs = sum(len(ln) for ln in lane_runs_by_idx)
+        if num_runs > 0:
+            break
 
-    for v0 in v_vals:
-        cs = np.rint(u_samples * ux + v0 * vx).astype(int)
-        rs = np.rint(u_samples * uy + v0 * vy).astype(int)
-        in_bounds = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
-        line = np.zeros(len(u_samples), dtype=bool)
-        line[in_bounds] = cleanable[rs[in_bounds], cs[in_bounds]]
-        runs = _extract_runs(line, min_cells=3)
-        cur_lane = []
-        for a, b in runs:
-            p0 = (float(rs[a]), float(cs[a]))
-            p1 = (float(rs[b]), float(cs[b]))
-            rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-            if rlen < 0.5:
-                continue
-            cur_lane.append({"u_a": float(u_samples[a]), "u_b": float(u_samples[b]), "p0": p0, "p1": p1})
-            covered_cells += (b - a + 1)
-            run_len_sum += rlen
-        lane_runs_by_idx.append(cur_lane)
-
-    num_runs = sum(len(ln) for ln in lane_runs_by_idx)
     if num_runs == 0:
         return {"pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
 
