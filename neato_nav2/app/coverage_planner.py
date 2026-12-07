@@ -214,8 +214,10 @@ def _find_edge_entry(
     if perim < 1.2:
         return None
 
-    best_entry = None
-    best_dist = 1e9
+    clear_best = None
+    clear_dist = 1e9
+    any_best = None
+    any_dist = 1e9
     n = len(world_pts)
     for i in range(n - 1):
         ax, ay = world_pts[i]
@@ -237,17 +239,208 @@ def _find_edge_entry(
                 if 0 <= pr < h and 0 <= pc < w and wall_occ[pr, pc]:
                     wall_hits += 1
             if wall_hits >= 1:
+                left_hits = 0
+                for d_m in (0.22, 0.30):
+                    px = mx - rx * d_m
+                    py = my - ry * d_m
+                    pc = int(round((px - ox) / res))
+                    pr = h - 1 - int(round((py - oy) / res))
+                    if 0 <= pr < h and 0 <= pc < w and wall_occ[pr, pc]:
+                        left_hits += 1
                 d_ref = math.hypot(mx - ref_xy[0], my - ref_xy[1])
-                if d_ref < best_dist:
-                    best_dist = d_ref
-                    best_entry = {
-                        "x": round(mx, 3),
-                        "y": round(my, 3),
-                        "yaw": round(math.atan2(fty, ftx), 3),
-                        "perimeter_m": round(perim, 2),
-                    }
+                cand = {
+                    "x": round(mx, 3),
+                    "y": round(my, 3),
+                    "yaw": round(math.atan2(fty, ftx), 3),
+                    "perimeter_m": round(perim, 2),
+                }
+                if d_ref < any_dist:
+                    any_dist = d_ref
+                    any_best = cand
+                if left_hits == 0 and d_ref < clear_dist:
+                    clear_dist = d_ref
+                    clear_best = cand
                 break
-    return best_entry
+    return clear_best if clear_best is not None else any_best
+
+
+def _candidate_sweep_angles(
+    cleanable: np.ndarray,
+    poly: list,
+    res: float,
+    ox: float,
+    oy: float,
+    h: int,
+) -> list:
+    """Collect normalized sweep angles [0, pi) from 15-deg grid, PCA axes, and longest room edges."""
+    raw_angles = [math.radians(deg) for deg in range(0, 180, 15)]
+
+    rows, cols = np.where(cleanable)
+    if len(rows) >= 6:
+        dc = cols.astype(float) - float(cols.mean())
+        dr = rows.astype(float) - float(rows.mean())
+        cov_cc = float(np.mean(dc * dc))
+        cov_rr = float(np.mean(dr * dr))
+        cov_cr = float(np.mean(dc * dr))
+        if cov_cc + cov_rr > 1e-6:
+            pca_th = 0.5 * math.atan2(2.0 * cov_cr, cov_cc - cov_rr)
+            raw_angles.append(pca_th)
+            raw_angles.append(pca_th + 0.5 * math.pi)
+
+    if poly and len(poly) >= 2:
+        grid_v = [((float(wx) - ox) / res, (h - 1) - (float(wy) - oy) / res) for wx, wy in poly]
+        edges = []
+        for i in range(len(grid_v)):
+            c1, r1 = grid_v[i]
+            c2, r2 = grid_v[(i + 1) % len(grid_v)]
+            el = math.hypot(c2 - c1, r2 - r1)
+            if el >= 2.0:
+                edges.append((el, math.atan2(r2 - r1, c2 - c1)))
+        edges.sort(reverse=True)
+        for _, ang in edges[:2]:
+            raw_angles.append(ang)
+
+    dedup = []
+    tol = math.radians(2.0)
+    for a in raw_angles:
+        na = a % math.pi
+        if any(min(abs(na - ea), math.pi - abs(na - ea)) < tol for ea in dedup):
+            continue
+        dedup.append(na)
+    return dedup
+
+
+def _plan_stripes_for_angle(
+    cleanable: np.ndarray,
+    theta: float,
+    lane_step: int,
+    start_rc: tuple,
+) -> dict:
+    """Build endpoint-only continuous boustrophedon stripes at angle theta in (col, row) grid space."""
+    rows, cols = np.where(cleanable)
+    if len(rows) == 0:
+        return {"pts": [], "num_runs": 0, "turns": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+
+    h, w = cleanable.shape
+    ux, uy = math.cos(theta), math.sin(theta)
+    vx, vy = -uy, ux
+    u_proj = cols * ux + rows * uy
+    v_proj = cols * vx + rows * vy
+
+    u_min = int(math.floor(float(u_proj.min())))
+    u_max = int(math.ceil(float(u_proj.max())))
+    v_min = float(v_proj.min())
+    v_max = float(v_proj.max())
+
+    v_vals = []
+    cur_v = v_min
+    while cur_v <= v_max + 1e-6:
+        v_vals.append(cur_v)
+        cur_v += float(lane_step)
+    if v_vals and (v_max - v_vals[-1]) >= 0.45 * lane_step:
+        v_vals.append(v_max)
+
+    u_samples = np.arange(u_min, u_max + 1, 1.0)
+    lane_runs = []
+    covered_cells = 0
+    run_len_sum = 0.0
+
+    for v0 in v_vals:
+        cs = np.rint(u_samples * ux + v0 * vx).astype(int)
+        rs = np.rint(u_samples * uy + v0 * vy).astype(int)
+        in_bounds = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
+        line = np.zeros(len(u_samples), dtype=bool)
+        line[in_bounds] = cleanable[rs[in_bounds], cs[in_bounds]]
+        runs = _extract_runs(line, min_cells=3)
+        if not runs:
+            continue
+        cur_lane = []
+        for a, b in runs:
+            p0 = (float(rs[a]), float(cs[a]))
+            p1 = (float(rs[b]), float(cs[b]))
+            rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            if rlen < 0.5:
+                continue
+            cur_lane.append((p0, p1))
+            covered_cells += (b - a + 1)
+            run_len_sum += rlen
+        if cur_lane:
+            lane_runs.append(cur_lane)
+
+    if not lane_runs:
+        return {"pts": [], "num_runs": 0, "turns": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+
+    num_runs = sum(len(ln) for ln in lane_runs)
+    best_plan = None
+    best_cost = 1e12
+    sr, sc = float(start_rc[0]), float(start_rc[1])
+
+    for v_rev in (False, True):
+        ordered_lanes = list(reversed(lane_runs)) if v_rev else lane_runs
+        for init_rev in (False, True):
+            pts = []
+            cur_rev = init_rev
+            for lane in ordered_lanes:
+                seq = list(reversed(lane)) if cur_rev else lane
+                for p0, p1 in seq:
+                    a_pt, b_pt = (p1, p0) if cur_rev else (p0, p1)
+                    if not pts or math.hypot(a_pt[0] - pts[-1][0], a_pt[1] - pts[-1][1]) > 0.25:
+                        pts.append(a_pt)
+                    if math.hypot(b_pt[0] - pts[-1][0], b_pt[1] - pts[-1][1]) > 0.25:
+                        pts.append(b_pt)
+                cur_rev = not cur_rev
+
+            if len(pts) < 2:
+                continue
+            total_len = sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
+            jump_len = max(0.0, total_len - run_len_sum)
+            entry_dist = math.hypot(pts[0][0] - sr, pts[0][1] - sc)
+            cost = entry_dist + jump_len
+            if cost < best_cost:
+                best_cost = cost
+                turns = 0
+                for i in range(1, len(pts) - 1):
+                    v1r, v1c = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+                    v2r, v2c = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+                    if math.hypot(v1r, v1c) > 0.2 and math.hypot(v2r, v2c) > 0.2:
+                        a1 = math.atan2(v1r, v1c)
+                        a2 = math.atan2(v2r, v2c)
+                        da = abs(math.atan2(math.sin(a2 - a1), math.cos(a2 - a1)))
+                        if da > math.radians(35.0):
+                            turns += 1
+                world_ang = round(math.degrees(math.atan2(-uy, ux)) % 180.0, 1)
+                best_plan = {
+                    "pts": pts,
+                    "num_runs": num_runs,
+                    "turns": turns,
+                    "total_len": total_len,
+                    "jump_len": jump_len,
+                    "covered_cells": covered_cells,
+                    "angle_deg": world_ang,
+                }
+
+    return best_plan or {"pts": [], "num_runs": 0, "turns": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+
+
+def _choose_min_turn_stripes(
+    cleanable: np.ndarray,
+    poly: list,
+    lane_step: int,
+    start_rc: tuple,
+    res: float,
+    ox: float,
+    oy: float,
+    h: int,
+) -> dict:
+    """Evaluate all candidate orientations and choose the sweep minimizing runs and turns."""
+    angles = _candidate_sweep_angles(cleanable, poly, res, ox, oy, h)
+    cands = [_plan_stripes_for_angle(cleanable, th, lane_step, start_rc) for th in angles]
+    cands = [c for c in cands if c["pts"]]
+    if not cands:
+        return {"pts": [], "num_runs": 0, "turns": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+    max_cov = max(c["covered_cells"] for c in cands)
+    viable = [c for c in cands if c["covered_cells"] >= 0.85 * max_cov]
+    return min(viable, key=lambda c: (c["num_runs"], c["turns"], round(c["jump_len"] + 0.15 * c["total_len"], 2)))
 
 
 def plan_coverage(
@@ -329,48 +522,20 @@ def plan_coverage(
                 zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
 
         zone_stripe_pts = []
+        sweep_info = {"angle_deg": 0.0, "num_runs": 0, "turns": 0}
         if np.any(cleanable):
-            rows, cols = np.where(cleanable)
-            r_min, r_max = int(rows.min()), int(rows.max())
-            c_min, c_max = int(cols.min()), int(cols.max())
-            height_cells = r_max - r_min + 1
-            width_cells = c_max - c_min + 1
-            reverse_dir = False
-
-            if height_cells >= width_cells:
-                stripe_cols = list(range(c_min, c_max + 1, lane_step))
-                if stripe_cols and c_max - stripe_cols[-1] >= max(2, lane_step // 2):
-                    stripe_cols.append(c_max)
-                for c in stripe_cols:
-                    runs = _extract_runs(cleanable[r_min : r_max + 1, c], min_cells=3)
-                    if not runs:
-                        continue
-                    if reverse_dir:
-                        runs = [(b, a) for (a, b) in reversed(runs)]
-                    for a, b in runs:
-                        ra, rb = r_min + a, r_min + b
-                        n_sub = max(1, int(math.ceil(abs(rb - ra) / float(max_seg_cells))))
-                        for k in range(n_sub + 1):
-                            rr = ra + (rb - ra) * (k / float(n_sub))
-                            zone_stripe_pts.append((rr, float(c), z["id"], z["name"], "stripe"))
-                    reverse_dir = not reverse_dir
-            else:
-                stripe_rows = list(range(r_min, r_max + 1, lane_step))
-                if stripe_rows and r_max - stripe_rows[-1] >= max(2, lane_step // 2):
-                    stripe_rows.append(r_max)
-                for r in stripe_rows:
-                    runs = _extract_runs(cleanable[r, c_min : c_max + 1], min_cells=3)
-                    if not runs:
-                        continue
-                    if reverse_dir:
-                        runs = [(b, a) for (a, b) in reversed(runs)]
-                    for a, b in runs:
-                        ca, cb = c_min + a, c_min + b
-                        n_sub = max(1, int(math.ceil(abs(cb - ca) / float(max_seg_cells))))
-                        for k in range(n_sub + 1):
-                            cc = ca + (cb - ca) * (k / float(n_sub))
-                            zone_stripe_pts.append((float(r), cc, z["id"], z["name"], "stripe"))
-                    reverse_dir = not reverse_dir
+            cur_rc = (
+                h - 1 - int(round((cur_xy[1] - oy) / res)),
+                int(round((cur_xy[0] - ox) / res)),
+            )
+            chosen = _choose_min_turn_stripes(cleanable, z["polygon"], lane_step, cur_rc, res, ox, oy, h)
+            for rr, cc in chosen["pts"]:
+                zone_stripe_pts.append((rr, cc, z["id"], z["name"], "stripe"))
+            sweep_info = {
+                "angle_deg": chosen["angle_deg"],
+                "num_runs": chosen["num_runs"],
+                "turns": chosen["turns"],
+            }
 
         for pt in zone_edge_pts + zone_stripe_pts:
             if (
@@ -384,7 +549,7 @@ def plan_coverage(
             cur_xy = (ox + zone_stripe_pts[-1][1] * res, oy + (h - 1 - zone_stripe_pts[-1][0]) * res)
         elif edge_entry:
             cur_xy = (edge_entry["x"], edge_entry["y"])
-        zone_raw_map.append((z, edge_entry, zone_stripe_pts))
+        zone_raw_map.append((z, edge_entry, zone_stripe_pts, sweep_info))
 
     def _to_world_wps(pts_list: list) -> list:
         out_wps = []
@@ -408,12 +573,19 @@ def plan_coverage(
     stripe_wps = [wp for wp in preview_wps if wp["phase"] == "stripe"]
 
     zone_plans = []
-    for z, edge_entry, z_stripes in zone_raw_map:
+    total_runs = 0
+    total_turns = 0
+    for z, edge_entry, z_stripes, s_info in zone_raw_map:
+        total_runs += int(s_info["num_runs"])
+        total_turns += int(s_info["turns"])
         zone_plans.append({
             "zone_id": z["id"],
             "zone_name": z["name"],
             "polygon": z["polygon"],
             "edge_entry": edge_entry,
+            "sweep_angle_deg": s_info["angle_deg"],
+            "run_count": s_info["num_runs"],
+            "turn_count": s_info["turns"],
             "stripe_waypoints": _to_world_wps(z_stripes),
         })
 
@@ -432,6 +604,8 @@ def plan_coverage(
             "waypoint_count": len(stripe_wps),
             "edge_waypoint_count": edge_count,
             "edge_entry_count": sum(1 for zp in zone_plans if zp["edge_entry"] is not None),
+            "total_runs": total_runs,
+            "total_turns": total_turns,
             "est_length_m": round(est_len, 2),
             "cleanable_area_m2": round(total_cleanable_cells * res * res, 2),
             "zone_count": len(zone_plans),
