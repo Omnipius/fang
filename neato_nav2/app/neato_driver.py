@@ -192,8 +192,6 @@ class NeatoDriver(Node):
         self._last_wifi_roam_ts = 0.0
         self._tf_lock = threading.Lock()
         self._last_reseed_ts = 0.0
-        self._reseed_target_tf = None
-        self._reseed_guard_until = 0.0
         self._chamfer_ev = threading.Event()
         self._chamfer_lock = threading.Lock()
         self._chamfer_scan = None
@@ -538,6 +536,18 @@ class NeatoDriver(Node):
 
     def _broadcast_odom_tf(self, stamp=None):
         now = stamp if stamp is not None else self.get_clock().now().to_msg()
+        if self.mode == "nav":
+            with self._tf_lock:
+                tx, ty, tyaw = self.tf_map_odom
+            tf_map = TransformStamped()
+            tf_map.header.stamp = now
+            tf_map.header.frame_id = "map"
+            tf_map.child_frame_id = "odom"
+            tf_map.transform.translation.x = float(tx)
+            tf_map.transform.translation.y = float(ty)
+            tf_map.transform.translation.z = 0.0
+            tf_map.transform.rotation = yaw_to_quat(float(tyaw))
+            self.tf_broadcaster.sendTransform(tf_map)
         q = yaw_to_quat(self.odom_th)
         tf = TransformStamped()
         tf.header.stamp = now
@@ -586,29 +596,17 @@ class NeatoDriver(Node):
 
     def tf_sync_and_idle_tick(self):
         active_conn = self.engaged or self.passive_mapping
+        if self.mode == "nav":
+            self._init_pose_sent = True
+            self._update_amcl_from_tf()
+            with self._tf_lock:
+                tx, ty, tyaw = self.tf_map_odom
+            if active_conn and self.auto_mode and self.sock:
+                self._send_line(f"#TF {tx:.4f} {ty:.4f} {tyaw:.4f}")
+            self.publish_status()
+            return
+
         if not active_conn:
-            if self.mode == "nav" and not self._init_pose_sent and self._idle_tick >= 1:
-                init = PoseWithCovarianceStamped()
-                init.header.stamp = rclpy.time.Time().to_msg()
-                init.header.frame_id = "map"
-                init.pose.pose.orientation = yaw_to_quat(0.0)
-                init.pose.covariance[0] = 0.05
-                init.pose.covariance[7] = 0.05
-                init.pose.covariance[35] = 0.05
-                self.pub_init_pose.publish(init)
-                self._init_pose_sent = True
-            if self.mode == "nav" and (self._idle_tick in (0, 2, 4) or (self._idle_tick % 8 == 0)):
-                msg = LaserScan()
-                msg.header.stamp = self.get_clock().now().to_msg()
-                msg.header.frame_id = "base_laser"
-                msg.angle_min = 0.0
-                msg.angle_increment = math.pi / 4.0
-                msg.angle_max = 7.0 * msg.angle_increment
-                msg.scan_time = 4.0
-                msg.range_min = 0.16
-                msg.range_max = 5.05
-                msg.ranges = [float("inf")] * 8
-                self.pub_scan.publish(msg)
             do_sync = (self._idle_tick % 4 == 0)
             self._idle_tick += 1
             if not do_sync:
@@ -620,11 +618,7 @@ class NeatoDriver(Node):
                 tyaw = quat_to_yaw(t.transform.rotation)
                 with self._tf_lock:
                     self.tf_map_odom = [tx, ty, tyaw]
-                c, s = math.cos(tyaw), math.sin(tyaw)
-                mx = tx + c * self.odom_x - s * self.odom_y
-                my = ty + s * self.odom_x + c * self.odom_y
-                mth = wrap_angle(tyaw + self.odom_th)
-                self.amcl_pose = [round(mx, 3), round(my, 3), round(mth, 3)]
+                self._update_amcl_from_tf()
             except Exception:
                 pass
             self.publish_status()
@@ -635,21 +629,8 @@ class NeatoDriver(Node):
             tx = t.transform.translation.x
             ty = t.transform.translation.y
             tyaw = quat_to_yaw(t.transform.rotation)
-            now_m = time.monotonic()
             with self._tf_lock:
-                if now_m < self._reseed_guard_until and self._reseed_target_tf is not None:
-                    rx, ry, ryaw = self._reseed_target_tf
-                    if math.hypot(tx - rx, ty - ry) <= 0.15 and abs(wrap_angle(tyaw - ryaw)) <= 0.20:
-                        self._reseed_target_tf = None
-                        self._reseed_guard_until = 0.0
-                        self.tf_map_odom = [tx, ty, tyaw]
-                    else:
-                        tx, ty, tyaw = rx, ry, ryaw
-                        self.tf_map_odom = [tx, ty, tyaw]
-                else:
-                    self._reseed_target_tf = None
-                    self._reseed_guard_until = 0.0
-                    self.tf_map_odom = [tx, ty, tyaw]
+                self.tf_map_odom = [tx, ty, tyaw]
             self._update_amcl_from_tf()
             if self.auto_mode and self.sock:
                 self._send_line(f"#TF {tx:.4f} {ty:.4f} {tyaw:.4f}")
@@ -693,34 +674,20 @@ class NeatoDriver(Node):
         msg.data = json.dumps(self.get_status_dict())
         self.pub_status.publish(msg)
 
-    def _apply_amcl_reseed(
+    def _set_map_pose(
         self,
         x: float,
         y: float,
         yaw: float,
-        cov_xy: float = 0.03,
-        cov_yaw: float = 0.03,
         ox: float = None,
         oy: float = None,
         oth: float = None,
+        reproject_scan: bool = True,
     ):
-        """Publish /initialpose with Time(0) and immediately update map->odom TF + UI scan overlay."""
+        """Authoritatively set map->odom TF from (x, y, yaw) and broadcast TF + #TF + scan overlay."""
         x = float(x)
         y = float(y)
         yaw = wrap_angle(float(yaw))
-        self._broadcast_odom_tf()
-        msg = PoseWithCovarianceStamped()
-        msg.header.stamp = rclpy.time.Time().to_msg()
-        msg.header.frame_id = "map"
-        msg.pose.pose.position.x = x
-        msg.pose.pose.position.y = y
-        msg.pose.pose.orientation = yaw_to_quat(yaw)
-        msg.pose.covariance[0] = float(cov_xy)
-        msg.pose.covariance[7] = float(cov_xy)
-        msg.pose.covariance[35] = float(cov_yaw)
-        self.pub_init_pose.publish(msg)
-        self._init_pose_sent = True
-
         use_ox = self.odom_x if ox is None else float(ox)
         use_oy = self.odom_y if oy is None else float(oy)
         use_oth = self.odom_th if oth is None else float(oth)
@@ -731,38 +698,27 @@ class NeatoDriver(Node):
 
         with self._tf_lock:
             self.tf_map_odom = [new_tx, new_ty, new_tyaw]
-            self._reseed_target_tf = [new_tx, new_ty, new_tyaw]
-            self._reseed_guard_until = time.monotonic() + 3.0
-            self._last_reseed_ts = time.monotonic()
+        self._init_pose_sent = True
         self._update_amcl_from_tf()
+        self._broadcast_odom_tf()
 
         if self.auto_mode and self.sock:
             self._send_line(f"#TF {new_tx:.4f} {new_ty:.4f} {new_tyaw:.4f}")
 
-        ax, ay, ath = self.amcl_pose
-        ranges = list(self.last_ranges)
-        scan_xy = []
-        for deg in range(0, 360, 3):
-            r = ranges[deg]
-            if 0.16 <= r <= 5.05:
-                ang = ath + math.radians(deg)
-                scan_xy.append([round(ax + r * math.cos(ang), 3), round(ay + r * math.sin(ang), 3)])
-        self.latest_scan_xy = scan_xy
+        if reproject_scan:
+            ax, ay, ath = self.amcl_pose
+            ranges = list(self.last_ranges)
+            scan_xy = []
+            for deg in range(0, 360, 3):
+                r = ranges[deg]
+                if 0.16 <= r <= 5.05:
+                    ang = ath + math.radians(deg)
+                    scan_xy.append([round(ax + r * math.cos(ang), 3), round(ay + r * math.sin(ang), 3)])
+            self.latest_scan_xy = scan_xy
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
-        self._broadcast_odom_tf()
-        msg = PoseWithCovarianceStamped()
-        msg.header.stamp = rclpy.time.Time().to_msg()
-        msg.header.frame_id = "map"
-        msg.pose.pose.position.x = float(x)
-        msg.pose.pose.position.y = float(y)
-        msg.pose.pose.orientation = yaw_to_quat(float(yaw))
-        msg.pose.covariance[0] = 0.08
-        msg.pose.covariance[7] = 0.08
-        msg.pose.covariance[35] = 0.08
-        self.pub_init_pose.publish(msg)
-        self._init_pose_sent = True
-        return {"success": True, "message": f"Initial pose set to ({x:.2f}, {y:.2f}, {yaw:.2f})"}
+        self._set_map_pose(x, y, yaw)
+        return {"success": True, "message": f"Pose set to ({float(x):.2f}, {float(y):.2f}, {float(yaw):.2f})"}
 
     def reload_keepout_mask(self, yaml_path: str = "/data/maps/keepout_mask.yaml") -> dict:
         ok = False
@@ -1627,7 +1583,7 @@ class NeatoDriver(Node):
 
     @staticmethod
     def _chamfer_eval_single(smap: dict, rel_x: np.ndarray, rel_y: np.ndarray, x: float, y: float, yaw: float) -> float:
-        """Mean capped Chamfer distance (m) from projected scan points to nearest static map wall."""
+        """Mean capped Chamfer distance (m, cap 0.40m) from projected scan points to nearest static map wall."""
         dist_map = smap["dist_map"]
         h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
         ca = math.cos(yaw)
@@ -1637,133 +1593,201 @@ class NeatoDriver(Node):
         cols = np.rint((wx - ox) / res).astype(np.int32)
         rows = (h - 1) - np.rint((wy - oy) / res).astype(np.int32)
         inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
-        errs = np.full(rel_x.shape[0], 0.6, dtype=np.float32)
+        errs = np.full(rel_x.shape[0], 0.40, dtype=np.float32)
         if np.any(inb):
-            errs[inb] = np.minimum(dist_map[rows[inb], cols[inb]], 0.6)
+            errs[inb] = np.minimum(dist_map[rows[inb], cols[inb]], 0.40)
         return float(np.mean(errs))
+
+    @staticmethod
+    def _eval_pose_grid(
+        smap: dict,
+        rel_x: np.ndarray,
+        rel_y: np.ndarray,
+        cand_x: np.ndarray,
+        cand_y: np.ndarray,
+        yaws: np.ndarray,
+        cur_x: float,
+        cur_y: float,
+        cur_yaw: float,
+        prior_pos_w: float = 0.0,
+        prior_yaw_w: float = 0.0,
+        top_k: int = 6,
+    ) -> list:
+        """Vectorized evaluation over (cand_x/y, yaws), returning top scored tuples."""
+        dist_map = smap["dist_map"]
+        h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
+        inv_res = 1.0 / res
+        dpos_vec = np.hypot(cand_x - cur_x, cand_y - cur_y) if prior_pos_w > 0.0 else None
+        out = []
+        for tyaw in yaws:
+            tyaw_f = float(tyaw)
+            ca = math.cos(tyaw_f)
+            sa = math.sin(tyaw_f)
+            rot_x = ca * rel_x - sa * rel_y
+            rot_y = sa * rel_x + ca * rel_y
+            wx = cand_x[:, None] + rot_x[None, :]
+            wy = cand_y[:, None] + rot_y[None, :]
+            cols = np.rint((wx - ox) * inv_res).astype(np.int32)
+            rows = (h - 1) - np.rint((wy - oy) * inv_res).astype(np.int32)
+            inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+            errs = np.full(wx.shape, 0.40, dtype=np.float32)
+            if np.any(inb):
+                errs[inb] = np.minimum(dist_map[rows[inb], cols[inb]], 0.40)
+            raw_sc = np.mean(errs, axis=1)
+            tot_sc = raw_sc
+            if dpos_vec is not None:
+                tot_sc = tot_sc + prior_pos_w * dpos_vec
+            if prior_yaw_w > 0.0:
+                tot_sc = tot_sc + prior_yaw_w * abs(wrap_angle(tyaw_f - cur_yaw))
+            k = min(top_k, int(tot_sc.size))
+            top_idx = np.argpartition(tot_sc, k - 1)[:k]
+            for idx in top_idx:
+                out.append((float(tot_sc[idx]), float(raw_sc[idx]), float(cand_x[idx]), float(cand_y[idx]), tyaw_f))
+        out.sort(key=lambda t: t[0])
+        return out
+
+    @classmethod
+    def _fine_refine_peaks(
+        cls,
+        smap: dict,
+        rel_x: np.ndarray,
+        rel_y: np.ndarray,
+        peaks: list,
+        cur_x: float,
+        cur_y: float,
+        cur_yaw: float,
+        xy_half_m: float = 0.10,
+        xy_step_m: float = 0.025,
+        yaw_half_deg: int = 4,
+        yaw_step_deg: int = 1,
+        prior_pos_w: float = 0.0,
+        prior_yaw_w: float = 0.0,
+    ):
+        """Refine around distinct coarse peaks, returning (best_tot, best_raw, best_x, best_y, best_yaw)."""
+        offs = np.arange(-xy_half_m, xy_half_m + 1e-4, xy_step_m, dtype=np.float32)
+        dyaws = np.radians(np.arange(-yaw_half_deg, yaw_half_deg + 1, yaw_step_deg, dtype=np.float32))
+        best = (9.9, 9.9, cur_x, cur_y, cur_yaw)
+        for _, _, px, py, pyaw in peaks:
+            fx, fy = np.meshgrid(px + offs, py + offs, indexing="ij")
+            cand = cls._eval_pose_grid(
+                smap,
+                rel_x,
+                rel_y,
+                fx.ravel(),
+                fy.ravel(),
+                pyaw + dyaws,
+                cur_x,
+                cur_y,
+                cur_yaw,
+                prior_pos_w=prior_pos_w,
+                prior_yaw_w=prior_yaw_w,
+                top_k=1,
+            )
+            if cand and cand[0][0] < best[0]:
+                t = cand[0]
+                best = (t[0], t[1], t[2], t[3], wrap_angle(t[4]))
+        return best
+
+    @staticmethod
+    def _filter_free_cands(smap: dict, cand_x: np.ndarray, cand_y: np.ndarray, require_strict_free: bool = True):
+        h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
+        mask_arr = smap["free"] if require_strict_free else (~smap["occ"])
+        c_idx = np.rint((cand_x - ox) / res).astype(np.int32)
+        r_idx = (h - 1) - np.rint((cand_y - oy) / res).astype(np.int32)
+        inb = (r_idx >= 0) & (r_idx < h) & (c_idx >= 0) & (c_idx < w)
+        ok = np.zeros_like(inb)
+        ok[inb] = mask_arr[r_idx[inb], c_idx[inb]]
+        return cand_x[ok], cand_y[ok]
 
     @classmethod
     def _match_scan_chamfer(
         cls, smap: dict, ranges: list, cur_x: float, cur_y: float, cur_yaw: float, force_global: bool = False
     ) -> dict:
-        """Vectorized NumPy Chamfer scan matcher against the static map distance field."""
+        """Vectorized NumPy Chamfer scan matcher (wide or full-map global) against the static map distance field."""
         pts = cls._extract_chamfer_pts(ranges, step=3)
         if pts is None:
             return {"ok": False, "reason": "insufficient_scan"}
         rel_x, rel_y = pts
-        dist_map = smap["dist_map"]
-        free = smap["free"]
         h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
-
-        cur_err = cls._chamfer_eval_single(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
+        raw_cur_err = cls._chamfer_eval_single(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
 
         if force_global:
             rr = np.arange(4, h - 4, 5)
             cc = np.arange(4, w - 4, 5)
             r_grid, c_grid = np.meshgrid(rr, cc, indexing="ij")
-            mask = free[r_grid, c_grid]
+            mask = smap["free"][r_grid, c_grid]
             cand_x = ox + c_grid[mask].astype(np.float32) * res
             cand_y = oy + ((h - 1) - r_grid[mask]).astype(np.float32) * res
             yaws = np.radians(np.arange(-180, 180, 15, dtype=np.float32))
+            prior_pos_w = 0.0
+            yaw_half = 7
         else:
-            offs = np.arange(-0.85, 0.86, 0.10, dtype=np.float32)
+            offs = np.arange(-0.90, 0.91, 0.10, dtype=np.float32)
             gx, gy = np.meshgrid(cur_x + offs, cur_y + offs, indexing="ij")
-            cand_x = gx.ravel()
-            cand_y = gy.ravel()
-            c_idx = np.rint((cand_x - ox) / res).astype(np.int32)
-            r_idx = (h - 1) - np.rint((cand_y - oy) / res).astype(np.int32)
-            inb = (r_idx >= 0) & (r_idx < h) & (c_idx >= 0) & (c_idx < w)
-            free_ok = np.zeros_like(inb)
-            free_ok[inb] = free[r_idx[inb], c_idx[inb]]
-            cand_x = cand_x[free_ok]
-            cand_y = cand_y[free_ok]
-            yaws = cur_yaw + np.radians(np.arange(-48, 49, 4, dtype=np.float32))
+            cand_x, cand_y = cls._filter_free_cands(smap, gx.ravel(), gy.ravel(), require_strict_free=True)
+            yaws = cur_yaw + np.radians(np.arange(-60, 61, 4, dtype=np.float32))
+            prior_pos_w = 0.012
+            yaw_half = 4
 
         if cand_x.size == 0:
-            return {"ok": False, "cur_err": round(cur_err, 3), "reason": "no_candidates"}
+            return {"ok": False, "cur_err": round(raw_cur_err, 4), "reason": "no_candidates"}
 
-        # Evaluate (A, C) poses vectorized across yaw slices to bound peak memory
-        cands = []
-        prior_w = 0.0 if force_global else 0.012
-        inv_res = 1.0 / res
-        for tyaw in yaws:
-            ca = float(math.cos(tyaw))
-            sa = float(math.sin(tyaw))
-            rot_x = ca * rel_x - sa * rel_y  # (P,)
-            rot_y = sa * rel_x + ca * rel_y  # (P,)
-            wx = cand_x[:, None] + rot_x[None, :]  # (C, P)
-            wy = cand_y[:, None] + rot_y[None, :]  # (C, P)
-            cols = np.rint((wx - ox) * inv_res).astype(np.int32)
-            rows = (h - 1) - np.rint((wy - oy) * inv_res).astype(np.int32)
-            inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
-            errs = np.full(wx.shape, 0.6, dtype=np.float32)
-            if np.any(inb):
-                errs[inb] = np.minimum(dist_map[rows[inb], cols[inb]], 0.6)
-            sc = np.mean(errs, axis=1)
-            if prior_w > 0.0:
-                sc = sc + prior_w * np.hypot(cand_x - cur_x, cand_y - cur_y)
-            k = min(6, int(sc.size))
-            top_idx = np.argpartition(sc, k - 1)[:k]
-            for idx in top_idx:
-                cands.append((float(sc[idx]), float(cand_x[idx]), float(cand_y[idx]), float(tyaw)))
-
+        cands = cls._eval_pose_grid(
+            smap,
+            rel_x,
+            rel_y,
+            cand_x,
+            cand_y,
+            yaws,
+            cur_x,
+            cur_y,
+            cur_yaw,
+            prior_pos_w=prior_pos_w,
+            prior_yaw_w=0.0,
+            top_k=6,
+        )
         if not cands:
-            return {"ok": False, "cur_err": round(cur_err, 3), "reason": "no_candidates"}
+            return {"ok": False, "cur_err": round(raw_cur_err, 4), "reason": "no_candidates"}
 
-        cands.sort(key=lambda t: t[0])
         peaks = []
         for item in cands:
-            if all(math.hypot(item[1] - p[1], item[2] - p[2]) > 0.40 for p in peaks):
+            if all(math.hypot(item[2] - p[2], item[3] - p[3]) > 0.40 for p in peaks):
                 peaks.append(item)
                 if len(peaks) >= 3:
                     break
 
-        best_sc = 9.9
-        best_pose = (cur_x, cur_y, cur_yaw)
-        fine_offs = np.arange(-0.10, 0.101, 0.025, dtype=np.float32)
-        fine_dyaws = np.radians(np.arange(-4, 5, 1, dtype=np.float32))
-        for _, px, py, pyaw in peaks:
-            fx, fy = np.meshgrid(px + fine_offs, py + fine_offs, indexing="ij")
-            fcx = fx.ravel()
-            fcy = fy.ravel()
-            for dyaw in fine_dyaws:
-                tyaw = float(pyaw + dyaw)
-                ca = math.cos(tyaw)
-                sa = math.sin(tyaw)
-                rot_x = ca * rel_x - sa * rel_y
-                rot_y = sa * rel_x + ca * rel_y
-                wx = fcx[:, None] + rot_x[None, :]
-                wy = fcy[:, None] + rot_y[None, :]
-                cols = np.rint((wx - ox) * inv_res).astype(np.int32)
-                rows = (h - 1) - np.rint((wy - oy) * inv_res).astype(np.int32)
-                inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
-                errs = np.full(wx.shape, 0.6, dtype=np.float32)
-                if np.any(inb):
-                    errs[inb] = np.minimum(dist_map[rows[inb], cols[inb]], 0.6)
-                sc = np.mean(errs, axis=1)
-                idx = int(np.argmin(sc))
-                val = float(sc[idx])
-                if val < best_sc:
-                    best_sc = val
-                    best_pose = (float(fcx[idx]), float(fcy[idx]), wrap_angle(tyaw))
-
-        bx, by, byaw = best_pose
+        _, best_raw, bx, by, byaw = cls._fine_refine_peaks(
+            smap,
+            rel_x,
+            rel_y,
+            peaks,
+            cur_x,
+            cur_y,
+            cur_yaw,
+            xy_half_m=0.10,
+            xy_step_m=0.025,
+            yaw_half_deg=yaw_half,
+            yaw_step_deg=1,
+            prior_pos_w=0.0,
+            prior_yaw_w=0.0,
+        )
         dpos = math.hypot(bx - cur_x, by - cur_y)
         dyaw_deg = math.degrees(wrap_angle(byaw - cur_yaw))
         if force_global:
-            accept = best_sc < 0.14
+            accept = best_raw < 0.12
         else:
             accept = (
-                cur_err > 0.11
-                and best_sc < 0.085
-                and best_sc <= cur_err - 0.055
-                and (dpos >= 0.10 or abs(dyaw_deg) >= 6.0)
+                raw_cur_err > 0.10
+                and best_raw < 0.075
+                and best_raw <= raw_cur_err - 0.045
+                and (dpos >= 0.06 or abs(dyaw_deg) >= 4.0)
             )
         return {
             "ok": True,
             "accept": bool(accept),
-            "cur_err": round(cur_err, 4),
-            "best_err": round(best_sc, 4),
+            "tier": 0 if force_global else 2,
+            "cur_err": round(raw_cur_err, 4),
+            "best_err": round(best_raw, 4),
             "best_x": bx,
             "best_y": by,
             "best_yaw": byaw,
@@ -1771,14 +1795,169 @@ class NeatoDriver(Node):
             "dyaw_deg": round(dyaw_deg, 1),
         }
 
+    @classmethod
+    def _chamfer_track_step(
+        cls,
+        smap: dict,
+        ranges: list,
+        cur_x: float,
+        cur_y: float,
+        cur_yaw: float,
+        allow_wide: bool = True,
+        allow_full_yaw: bool = True,
+    ) -> dict:
+        """3-tier continuous Chamfer localizer: tight tracking (Tier 1) + wide/full-yaw slip recovery (Tiers 2/3)."""
+        pts = cls._extract_chamfer_pts(ranges, step=3)
+        if pts is None:
+            return {"ok": False, "reason": "insufficient_scan"}
+        rel_x, rel_y = pts
+        raw_cur_err = cls._chamfer_eval_single(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
+
+        # Tier 1: tight local continuous tracking (±0.20m / ±12deg) with gentle odom prior
+        offs1 = np.arange(-0.20, 0.201, 0.05, dtype=np.float32)
+        gx1, gy1 = np.meshgrid(cur_x + offs1, cur_y + offs1, indexing="ij")
+        cx1, cy1 = cls._filter_free_cands(smap, gx1.ravel(), gy1.ravel(), require_strict_free=False)
+        if cx1.size > 0:
+            yaws1 = cur_yaw + np.radians(np.arange(-12, 13, 3, dtype=np.float32))
+            cands1 = cls._eval_pose_grid(
+                smap,
+                rel_x,
+                rel_y,
+                cx1,
+                cy1,
+                yaws1,
+                cur_x,
+                cur_y,
+                cur_yaw,
+                prior_pos_w=0.04,
+                prior_yaw_w=0.02,
+                top_k=3,
+            )
+            if cands1:
+                _, t1_raw, t1x, t1y, t1yaw = cls._fine_refine_peaks(
+                    smap,
+                    rel_x,
+                    rel_y,
+                    [cands1[0]],
+                    cur_x,
+                    cur_y,
+                    cur_yaw,
+                    xy_half_m=0.05,
+                    xy_step_m=0.025,
+                    yaw_half_deg=3,
+                    yaw_step_deg=1,
+                    prior_pos_w=0.04,
+                    prior_yaw_w=0.02,
+                )
+                t1_dpos = math.hypot(t1x - cur_x, t1y - cur_y)
+                t1_dyaw_deg = math.degrees(wrap_angle(t1yaw - cur_yaw))
+                t1_accept = (t1_raw < 0.085) and (t1_raw <= raw_cur_err - 0.002 or t1_raw < 0.045)
+                need_wide = (raw_cur_err > 0.10) and (t1_raw > 0.080)
+                if t1_accept and not need_wide:
+                    blend = 0.65 if (t1_dpos < 0.08 and abs(t1_dyaw_deg) < 4.0) else 1.0
+                    ox = cur_x + blend * (t1x - cur_x)
+                    oy = cur_y + blend * (t1y - cur_y)
+                    oyaw = wrap_angle(cur_yaw + blend * wrap_angle(t1yaw - cur_yaw))
+                    return {
+                        "ok": True,
+                        "accept": True,
+                        "tier": 1,
+                        "cur_err": round(raw_cur_err, 4),
+                        "best_err": round(t1_raw, 4),
+                        "best_x": ox,
+                        "best_y": oy,
+                        "best_yaw": oyaw,
+                        "dpos": round(math.hypot(ox - cur_x, oy - cur_y), 3),
+                        "dyaw_deg": round(math.degrees(wrap_angle(oyaw - cur_yaw)), 1),
+                    }
+
+        # Tier 2: wide slip recovery (±0.90m / ±60deg)
+        if allow_wide and raw_cur_err > 0.10:
+            res2 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=False)
+            if res2.get("ok") and res2.get("accept"):
+                return res2
+
+        # Tier 3: full-yaw recovery (±1.0m / ±180deg) for bumper wheel-slip > 60deg
+        if allow_full_yaw and raw_cur_err > 0.14:
+            offs3 = np.arange(-1.00, 1.01, 0.15, dtype=np.float32)
+            gx3, gy3 = np.meshgrid(cur_x + offs3, cur_y + offs3, indexing="ij")
+            cx3, cy3 = cls._filter_free_cands(smap, gx3.ravel(), gy3.ravel(), require_strict_free=True)
+            if cx3.size > 0:
+                yaws3 = cur_yaw + np.radians(np.arange(-180, 180, 10, dtype=np.float32))
+                cands3 = cls._eval_pose_grid(
+                    smap,
+                    rel_x,
+                    rel_y,
+                    cx3,
+                    cy3,
+                    yaws3,
+                    cur_x,
+                    cur_y,
+                    cur_yaw,
+                    prior_pos_w=0.008,
+                    prior_yaw_w=0.0,
+                    top_k=6,
+                )
+                peaks3 = []
+                for item in cands3:
+                    if all(math.hypot(item[2] - p[2], item[3] - p[3]) > 0.40 for p in peaks3):
+                        peaks3.append(item)
+                        if len(peaks3) >= 3:
+                            break
+                if peaks3:
+                    _, best_raw3, bx3, by3, byaw3 = cls._fine_refine_peaks(
+                        smap,
+                        rel_x,
+                        rel_y,
+                        peaks3,
+                        cur_x,
+                        cur_y,
+                        cur_yaw,
+                        xy_half_m=0.10,
+                        xy_step_m=0.025,
+                        yaw_half_deg=8,
+                        yaw_step_deg=1,
+                        prior_pos_w=0.0,
+                        prior_yaw_w=0.0,
+                    )
+                    if best_raw3 < 0.065 and best_raw3 <= raw_cur_err - 0.080:
+                        return {
+                            "ok": True,
+                            "accept": True,
+                            "tier": 3,
+                            "cur_err": round(raw_cur_err, 4),
+                            "best_err": round(best_raw3, 4),
+                            "best_x": bx3,
+                            "best_y": by3,
+                            "best_yaw": byaw3,
+                            "dpos": round(math.hypot(bx3 - cur_x, by3 - cur_y), 3),
+                            "dyaw_deg": round(math.degrees(wrap_angle(byaw3 - cur_yaw)), 1),
+                        }
+
+        return {
+            "ok": True,
+            "accept": False,
+            "tier": 0,
+            "cur_err": round(raw_cur_err, 4),
+            "best_err": round(raw_cur_err, 4),
+            "best_x": cur_x,
+            "best_y": cur_y,
+            "best_yaw": cur_yaw,
+            "dpos": 0.0,
+            "dyaw_deg": 0.0,
+        }
+
     def _auto_relocalize_if_drifted(self, force_global: bool = False) -> dict:
-        """Detect AMCL kidnapping/drift via Chamfer distance field and reseed /initialpose if confident."""
+        """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
         smap = self._load_static_map()
         if smap is None:
             return {"reseeded": False, "reason": "no_static_map"}
         ranges = list(self.last_ranges)
         cur_x, cur_y, cur_yaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
-        res = self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=force_global)
+        if force_global:
+            res = self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True)
+        else:
+            res = self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True)
         if not res.get("ok"):
             return {"reseeded": False, **res}
         if not res.get("accept"):
@@ -1786,14 +1965,14 @@ class NeatoDriver(Node):
                 "reseeded": False,
                 "cur_err": res["cur_err"],
                 "best_err": res["best_err"],
-                "reason": "amcl_ok" if (not force_global and res["cur_err"] <= 0.11) else "no_confident_match",
+                "reason": "pose_ok" if (not force_global and res["cur_err"] <= 0.10) else "no_confident_match",
             }
         bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
-        self._apply_amcl_reseed(bx, by, byaw, cov_xy=0.03, cov_yaw=0.03)
+        self._set_map_pose(bx, by, byaw)
         self._clear_costmaps()
         self._wait_fresh_scan(timeout=2.5)
         self.get_logger().warning(
-            f"[AMCL_RESEED] chamfer old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> "
+            f"[LOC_RECOVER] tier={res.get('tier', 0)} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> "
             f"new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)"
         )
         return {
@@ -1805,18 +1984,13 @@ class NeatoDriver(Node):
         }
 
     def _chamfer_guard_loop(self):
-        """Continuous low-cost Chamfer localization drift guard woken on each incoming #S scan."""
-        drift_streak = 0
+        """Continuous Chamfer scan-to-map tracker woken on each incoming #S scan."""
         while True:
             self._chamfer_ev.wait(timeout=2.0)
             self._chamfer_ev.clear()
             if not (self.engaged and self.auto_mode and self.mode == "nav"):
-                drift_streak = 0
                 continue
             if self.busy_maneuver or self.wheel_drops:
-                drift_streak = 0
-                continue
-            if (time.monotonic() - self._last_reseed_ts) < 4.0:
                 continue
             with self._chamfer_lock:
                 item = self._chamfer_scan
@@ -1824,7 +1998,7 @@ class NeatoDriver(Node):
             if not item:
                 continue
             ranges, ox, oy, oth, abs_vth, valid = item
-            if abs_vth > 0.25 or valid < 80:
+            if abs_vth >= 0.35 or valid < 60:
                 continue
             smap = self._load_static_map()
             if smap is None:
@@ -1835,32 +2009,35 @@ class NeatoDriver(Node):
             cur_x = tx + c * ox - s * oy
             cur_y = ty + s * ox + c * oy
             cur_yaw = wrap_angle(tyaw + oth)
-            pts = self._extract_chamfer_pts(ranges, step=3)
-            if pts is None:
-                continue
-            cur_err = self._chamfer_eval_single(smap, pts[0], pts[1], cur_x, cur_y, cur_yaw)
-            if cur_err > 0.11:
-                drift_streak += 1
-            else:
-                drift_streak = 0
-                continue
-            bumped_recently = (time.monotonic() - self._last_bump_ts) < 6.0
-            if drift_streak >= 2 or (drift_streak >= 1 and bumped_recently):
-                try:
-                    res = self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=False)
-                    if res.get("ok") and res.get("accept"):
-                        bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
-                        self._apply_amcl_reseed(
-                            bx, by, byaw, cov_xy=0.03, cov_yaw=0.03, ox=ox, oy=oy, oth=oth
-                        )
-                        drift_streak = 0
+            allow_recovery = (time.monotonic() - self._last_reseed_ts) >= 2.0
+            try:
+                res = self._chamfer_track_step(
+                    smap,
+                    ranges,
+                    cur_x,
+                    cur_y,
+                    cur_yaw,
+                    allow_wide=allow_recovery,
+                    allow_full_yaw=allow_recovery,
+                )
+                if res.get("ok") and res.get("accept"):
+                    bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
+                    tier = int(res.get("tier", 1))
+                    self._set_map_pose(bx, by, byaw, ox=ox, oy=oy, oth=oth, reproject_scan=True)
+                    if tier in (2, 3):
+                        self._last_reseed_ts = time.monotonic()
                         self.get_logger().warning(
-                            f"[AMCL_RESEED] chamfer old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> "
+                            f"[LOC_RECOVER] tier={tier} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> "
                             f"new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m "
                             f"(dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)"
                         )
-                except Exception as exc:
-                    self.get_logger().warning(f"Chamfer guard check failed: {exc}")
+                    elif res["dpos"] >= 0.06 or abs(res["dyaw_deg"]) >= 4.0:
+                        self.get_logger().info(
+                            f"[LOC_TRACK] err={res['cur_err']:.3f}->{res['best_err']:.3f}m "
+                            f"(dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)"
+                        )
+            except Exception as exc:
+                self.get_logger().warning(f"Chamfer guard check failed: {exc}")
 
     def _plan_with_recovery(self, x: float, y: float, yaw: float, allow_goal_nudge: bool = True) -> list:
         """Tiered global planner: direct -> clear costmaps -> local relocalize -> escape -> spin -> nudge."""
@@ -2323,31 +2500,18 @@ class NeatoDriver(Node):
                     if self.valid_rays >= 50:
                         break
 
-                self._broadcast_odom_tf()
-                init = PoseWithCovarianceStamped()
-                init.header.stamp = rclpy.time.Time().to_msg()
-                init.header.frame_id = "map"
                 if self.ext_pwr == 1:
-                    init.pose.pose.orientation = yaw_to_quat(0.0)
-                    init.pose.covariance[0] = 0.05
-                    init.pose.covariance[7] = 0.05
-                    init.pose.covariance[35] = 0.05
+                    self._set_map_pose(0.0, 0.0, 0.0)
                 elif self.last_known_amcl and math.hypot(self.last_known_amcl[0], self.last_known_amcl[1]) > 0.6:
-                    init.pose.pose.position.x = float(self.last_known_amcl[0])
-                    init.pose.pose.position.y = float(self.last_known_amcl[1])
-                    init.pose.pose.orientation = yaw_to_quat(float(self.last_known_amcl[2]))
-                    init.pose.covariance[0] = 0.25
-                    init.pose.covariance[7] = 0.25
-                    init.pose.covariance[35] = 0.20
+                    self._set_map_pose(
+                        float(self.last_known_amcl[0]),
+                        float(self.last_known_amcl[1]),
+                        float(self.last_known_amcl[2]),
+                    )
+                    self._auto_relocalize_if_drifted(force_global=True)
                 else:
-                    init.pose.pose.position.x = self.dock_staging_x
-                    init.pose.pose.position.y = self.dock_staging_y
-                    init.pose.pose.orientation = yaw_to_quat(self.dock_staging_yaw)
-                    init.pose.covariance[0] = 0.25
-                    init.pose.covariance[7] = 0.25
-                    init.pose.covariance[35] = 0.20
-                self.pub_init_pose.publish(init)
-                self._init_pose_sent = True
+                    self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)
+                    self._auto_relocalize_if_drifted(force_global=True)
 
                 res.success = True
                 res.message = (

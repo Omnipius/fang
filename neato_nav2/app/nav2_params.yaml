@@ -29,8 +29,8 @@ amcl:
     robot_model_type: "nav2_amcl::DifferentialMotionModel"
     save_pose_rate: 0.1
     sigma_hit: 0.12
-    tf_broadcast: true
-    transform_tolerance: 10.0
+    tf_broadcast: false
+    transform_tolerance: 1.5
     update_min_a: 0.04
     update_min_d: 0.03
     z_hit: 0.75
@@ -88,7 +88,7 @@ global_costmap:
       footprint: "[[0.162, 0.168], [0.162, -0.168], [0.0, -0.168], [-0.081, -0.140], [-0.140, -0.081], [-0.162, 0.0], [-0.140, 0.081], [-0.081, 0.140], [0.0, 0.168]]"
       resolution: 0.05
       track_unknown_space: true
-      transform_tolerance: 10.0
+      transform_tolerance: 2.0
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       filters: ["keepout_filter"]
       static_layer:
