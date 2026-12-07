@@ -154,7 +154,7 @@ class Nav2Manager:
     def __init__(self, meta: dict):
         self.meta = meta
         self.logger = logging.getLogger("neato_web_bridge")
-        if os.path.exists(MAP_PGM) and not os.path.exists(MAP_RAW_PGM):
+        if os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM):
             try:
                 cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=float(self.meta.get("resolution", 0.05)))
                 self.meta = load_map_meta()

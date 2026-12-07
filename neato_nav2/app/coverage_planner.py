@@ -10,7 +10,7 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw
 
-from map_cleaner import _trace_boundary_polygons
+from map_cleaner import _dp_simplify_closed, _trace_boundary_polygons
 
 
 def _disk_erosion(mask: np.ndarray, radius_cells: int) -> np.ndarray:
@@ -181,8 +181,8 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7)
     best_i = min(range(len(walk)), key=lambda i: (walk[i][0] - sr) ** 2 + (walk[i][1] - sc) ** 2)
     walk = walk[best_i:] + walk[:best_i]
 
-    simplified = _simplify_polyline(walk, epsilon_cells=1.5, min_step_cells=max(4.0, float(stride_cells) * 0.6))
-    if len(simplified) >= 3 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) >= 2.0:
+    simplified = _dp_simplify_closed(walk, eps=0.8)
+    if len(simplified) >= 3 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) >= 1.5:
         simplified.append(simplified[0])
     return simplified
 
@@ -480,7 +480,7 @@ def _extract_furniture_loops(
 
         if len(walk) < 4:
             continue
-        simp = _simplify_polyline(walk, epsilon_cells=1.0, min_step_cells=min(2.5, float(stride_cells)))
+        simp = _dp_simplify_closed(walk, eps=0.8)
         if len(simp) < 3:
             continue
 
