@@ -2056,7 +2056,7 @@ class NeatoDriver(Node):
             self._chamfer_ev.clear()
             if not (self.engaged and self.auto_mode and self.mode == "nav"):
                 continue
-            if self.busy_maneuver or self.wheel_drops:
+            if self.busy_maneuver in ("dock_backup", "undock") or self.wheel_drops:
                 continue
             with self._chamfer_lock:
                 item = self._chamfer_scan
@@ -3073,6 +3073,20 @@ class NeatoDriver(Node):
                         res.success = False
                         res.message = f"Failed to reach dock staging pose (status={st})"
                         return res
+
+                self._auto_relocalize_if_drifted(force_global=False)
+                if math.hypot(self.amcl_pose[0] - self.dock_staging_x, self.amcl_pose[1] - self.dock_staging_y) > 0.35:
+                    self.get_logger().warning(
+                        f"Post-staging Chamfer drift detected (amcl={[round(v, 2) for v in self.amcl_pose]}); re-staging"
+                    )
+                    self.execute_path_goal(
+                        self.dock_staging_x,
+                        self.dock_staging_y,
+                        yaw=self.dock_staging_yaw,
+                        has_yaw=True,
+                        timeout_s=60.0,
+                        allow_goal_nudge=True,
+                    )
 
                 self.busy_maneuver = "dock_backup"
                 docked, attempts_used = self._lidar_dock_servo()
