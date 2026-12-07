@@ -291,7 +291,7 @@ class NeatoDriver(Node):
                     buf = buf[idx + 1 :]
                     self._dispatch_frame(frame)
             except socket.timeout:
-                lim_s = 15.0 if self.uart_fault_active else 10.0
+                lim_s = 18.0 if self.uart_fault_active else 12.0
                 if (self.engaged or self.passive_mapping) and (time.monotonic() - last_rx_ts) > lim_s:
                     self.last_error = f"TCP bridge telemetry timeout (>{lim_s:.0f}s — robot offline or powered down)"
                     self.get_logger().error(self.last_error)
@@ -468,6 +468,9 @@ class NeatoDriver(Node):
                 self.uart_recovered_ev.clear()
                 self.uart_fault_ev.set()
                 self.get_logger().warning("[UART_FAULT] ESP32 bridge reported mainboard UART fault")
+            elif ev == "UART_RETRY":
+                self.uart_fault_active = True
+                self.get_logger().info("[UART_RETRY] ESP32 bridge attempting in-band UART resync")
             elif ev == "UART_RECOVERED":
                 self.uart_fault_active = False
                 self.uart_dead_ev.clear()
@@ -862,8 +865,16 @@ class NeatoDriver(Node):
         with self.ctrl_lock:
             try:
                 self.ha_switch(True)
-                time.sleep(0.45)
-                s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                time.sleep(0.8)
+                s = None
+                for conn_try in range(3):
+                    try:
+                        s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                        break
+                    except ConnectionRefusedError:
+                        if conn_try >= 2:
+                            raise
+                        time.sleep(0.6)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.rx_stop_ev.clear()
                 self.auto_mode = False
@@ -1955,8 +1966,16 @@ class NeatoDriver(Node):
                 return res
             try:
                 self.ha_switch(True)
-                time.sleep(0.45)
-                s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                time.sleep(0.8)
+                s = None
+                for conn_try in range(3):
+                    try:
+                        s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                        break
+                    except ConnectionRefusedError:
+                        if conn_try >= 2:
+                            raise
+                        time.sleep(0.6)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
                 self.rx_stop_ev.clear()
@@ -2009,8 +2028,12 @@ class NeatoDriver(Node):
                 self.engaged = True
 
                 for _ in range(3):
+                    if not self.engaged or not self.sock:
+                        raise RuntimeError(self.last_error or "TCP bridge disconnected waiting for initial scan")
                     self.scan_ev.clear()
                     self.scan_ev.wait(timeout=4.0)
+                    if not self.engaged or not self.sock:
+                        raise RuntimeError(self.last_error or "TCP bridge disconnected waiting for initial scan")
                     if self.valid_rays >= 50:
                         break
 

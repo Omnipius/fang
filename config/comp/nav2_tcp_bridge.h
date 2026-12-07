@@ -92,6 +92,7 @@ inline uint32_t passive_last_motors_ms = 0;
 inline uint32_t passive_last_lds_ms = 0;
 inline uint32_t passive_last_chg_ms = 0;
 inline uint32_t last_uart_rx_ms = 0;
+inline uint32_t last_telem_ms = 0;
 inline int uart_consec_timeouts = 0;
 inline int uart_bad_resp_streak = 0;
 inline bool uart_recovering = false;
@@ -346,6 +347,7 @@ inline void reset_auto_state() {
   passive_last_lds_ms = 0;
   passive_last_chg_ms = 0;
   last_uart_rx_ms = 0;
+  last_telem_ms = 0;
   uart_consec_timeouts = 0;
   uart_bad_resp_streak = 0;
   uart_recovering = false;
@@ -475,6 +477,7 @@ inline void get_map_pose(float &mx, float &my, float &mth) {
 }
 
 inline void emit_telemetry() {
+  last_telem_ms = esphome::millis();
   char buf[280];
   int len = snprintf(
       buf, sizeof(buf),
@@ -881,9 +884,11 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
   last_uart_rx_ms = esphome::millis();
   uart_consec_timeouts = 0;
 
-  if (auto_mode && !uart_recovering && !uart_dead &&
-      (payload.find("TestMode must be") != std::string::npos ||
-       payload.find("not in test mode") != std::string::npos)) {
+  if (auto_mode && !uart_recovering && !uart_dead && wait_state != WAIT_AUX &&
+      (payload.find("TestMode must") != std::string::npos ||
+       payload.find("test mode") != std::string::npos ||
+       payload.find("Not in TestMode") != std::string::npos ||
+       payload.find("Unknown Cmd") != std::string::npos)) {
     trigger_uart_recovery(uart, "testmode_lost");
     return;
   }
@@ -916,6 +921,7 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
       last_analog_ms = 0;
       clean_motor_rearm_ms = 0;
       last_motion_ms = esphome::millis();
+      last_telem_ms = last_motion_ms;
       ESP_LOGI(TAG, "UART link recovered cleanly");
       emit_frame("#E UART_RECOVERED\x1A");
       return;
@@ -925,6 +931,7 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
   }
   if (payload.find("SNSR_LEFT_WHEEL_EXTENDED") != std::string::npos ||
       payload.find("LFRONTBIT") != std::string::npos) {
+    uart_bad_resp_streak = 0;
     if (!passive_mode && !uart_recovering && !uart_dead) {
       parse_digital_sensors(uart, payload);
       fast_cycles_since_lds++;
@@ -944,6 +951,7 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
   }
   if (payload.find("ExternalVoltage") != std::string::npos ||
       payload.find("BatteryVoltage") != std::string::npos) {
+    uart_bad_resp_streak = 0;
     last_analog_ms = esphome::millis();
     fast_cycles_since_analog = 0;
     parse_analog_sensors(uart, payload);
@@ -955,10 +963,13 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
     return;
   }
   if (auto_mode && !uart_recovering && !uart_dead &&
-      (wait_state == WAIT_LDS || wait_state == WAIT_MOTORS)) {
+      (wait_state == WAIT_LDS || wait_state == WAIT_MOTORS ||
+       wait_state == WAIT_SENSORS || wait_state == WAIT_ANALOG)) {
     uart_bad_resp_streak++;
+    ESP_LOGW(TAG, "Unexpected UART reply for wait=%d (streak=%d): %.60s",
+             (int) wait_state, uart_bad_resp_streak, payload.c_str());
     if (uart_bad_resp_streak >= 3) {
-      trigger_uart_recovery(uart, (wait_state == WAIT_LDS) ? "lds_bad_resp" : "motors_bad_resp");
+      trigger_uart_recovery(uart, "bad_resp");
       return;
     }
   }
@@ -1474,6 +1485,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     last_motion_ms = esphome::millis();
     passive_mode = false;
     reset_auto_state();
+    last_telem_ms = last_motion_ms;
     auto_mode = true;
     emit_frame("#ACK AUTO_ON\x1A");
     return;
@@ -1805,6 +1817,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         return;
       }
       if (uart) uart->write_str("\r\n");
+      emit_frame("#E UART_RETRY\x1A");
       uart_recover_step = 1;
       uart_recover_next_ms = now_ms + 300;
       return;
@@ -1845,6 +1858,11 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     wait_state = WAIT_NONE;
     uart_recover_step = 0;
     uart_recover_next_ms = now_ms + 600;
+    return;
+  }
+
+  if (last_telem_ms > 0 && (now_ms - last_telem_ms > 4500)) {
+    trigger_uart_recovery(uart, "telem_stalled");
     return;
   }
 
@@ -1909,6 +1927,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   bool analog_due = (last_analog_ms == 0) ||
                     (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period));
   if (analog_due) {
+    last_analog_ms = now_ms;
+    fast_cycles_since_analog = 0;
     write_uart_line(uart, "GetAnalogSensors");
     wait_state = WAIT_ANALOG;
     wait_sent_ms = now_ms;
