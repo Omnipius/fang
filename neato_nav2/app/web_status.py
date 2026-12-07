@@ -5,6 +5,7 @@
 
 import asyncio
 import atexit
+from datetime import datetime, timezone
 import html
 import io
 import json
@@ -21,6 +22,7 @@ from aiohttp import web
 from PIL import Image
 
 from coverage_planner import plan_coverage
+from diagnostics import DiagnosticsStore, summarize_run_motion
 from mqtt_bridge import MqttBridge
 from zones_manager import ZonesManager
 
@@ -51,6 +53,26 @@ def _turn_bridge_switch_off(logger):
             r.read()
     except Exception as exc:
         logger.warning(f"Fail-safe bridge switch off error: {exc}")
+
+
+def _detect_addon_version() -> str:
+    if SUPERVISOR_TOKEN:
+        try:
+            req = urllib.request.Request(
+                "http://supervisor/addons/self/info",
+                headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as r:
+                data = json.loads(r.read().decode("utf-8")).get("data", {})
+            ver = str(data.get("version") or "").strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    return "0.0.1-alpha.1"
+
+
+ADDON_VERSION = _detect_addon_version()
 
 
 def load_map_meta() -> dict:
@@ -97,15 +119,18 @@ class Nav2Manager:
         self.meta = meta
         self.logger = logging.getLogger("neato_web_bridge")
         self.zones_mgr = ZonesManager("/data/zones.json")
+        self.diag = DiagnosticsStore("/data/diagnostics")
+        self.error_state = self.diag.load_active_error()
+        self.last_motion_summary = None
         self.proc = None
-        self.stack_mode = "standby"
+        self.stack_mode = "error" if self.error_state else "standby"
         self.lock = threading.RLock()
         self.sync_lock = threading.Lock()
         self.mqtt_bridge = None
 
         self.latest_status = _default_status()
         self.latest_scan = []
-        self.nav_state = "standby"
+        self.nav_state = "error" if self.error_state else "standby"
         self.last_amcl = [0.0, 0.0, 0.0]
         self.last_preview = {"waypoints": [], "segments": [], "stats": {}}
         self.last_activity_ts = time.monotonic()
@@ -199,8 +224,8 @@ class Nav2Manager:
         self.latest_status = _default_status()
         self.latest_status["amcl"] = amcl_saved
         self.latest_scan = []
-        self.stack_mode = "standby"
-        self.nav_state = "standby"
+        self.stack_mode = "error" if self.error_state else "standby"
+        self.nav_state = "error" if self.error_state else "standby"
         enabled_cnt = sum(1 for z in self.zones_mgr.get_all()["keepout_zones"] if z.get("enabled", True))
         self.keepout_sync_ok = True
         self.keepout_sync_msg = f"Standby ({enabled_cnt} active)"
@@ -320,6 +345,53 @@ class Nav2Manager:
         if need_switch_off:
             _turn_bridge_switch_off(self.logger)
         return {"success": True, "message": "Disengaged & Nav2 in standby"}
+
+    def capture_snapshot(self) -> dict:
+        if self.is_running():
+            try:
+                return self._http_json("GET", "/internal/diagnostics/snapshot", timeout=4.0)
+            except Exception:
+                pass
+        return {
+            "captured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "status": dict(self.latest_status),
+            "clearances": {"quads": {"fwd": None, "left": None, "rear": None, "right": None}, "sectors_30deg": {}},
+            "active_segment_live": None,
+            "recent_events": [],
+            "recent_telemetry": [],
+        }
+
+    def latch_error(
+        self,
+        fault_code: str,
+        message: str,
+        mission_info: dict = None,
+        room_metrics: list = None,
+        snapshot: dict = None,
+    ) -> dict:
+        snap = snapshot if snapshot is not None else self.capture_snapshot()
+        rec = self.diag.latch_fault(fault_code, message, ADDON_VERSION, mission_info, snap, room_metrics)
+        self.error_state = self.diag.compact_error_summary(rec)
+        self.logger.error(
+            f"[FAULT_CAPTURED] code={fault_code} msg={message} "
+            f"pose={self.error_state.get('pose')} quads={self.error_state.get('clearances')}"
+        )
+        self.disengage()
+        self.stack_mode = "error"
+        self.nav_state = "error"
+        if self.mqtt_bridge:
+            self.mqtt_bridge.publish_state()
+        return rec
+
+    def clear_error(self) -> dict:
+        self.diag.clear_error()
+        self.error_state = None
+        if not self.is_running():
+            self.stack_mode = "standby"
+            self.nav_state = "standby"
+        if self.mqtt_bridge:
+            self.mqtt_bridge.publish_state()
+        return {"success": True, "message": "Error state cleared"}
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
         self.last_amcl = [float(x), float(y), float(yaw)]
@@ -540,7 +612,16 @@ class CleanMissionRunner:
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
         final_state = "done"
         final_msg = "Clean completed"
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        battery_start_pct = float(self.mgr.latest_status.get("fuel_pct") or 0.0)
+        room_metrics = []
+        fault_snapshot = None
+        step_done = 0
+        total_steps = max(1, self.wp_total)
         try:
+            if self.mgr.error_state:
+                self.mgr.clear_error()
             if not self._ensure_engaged(max_tries=3):
                 raise RuntimeError("Unable to engage robot")
 
@@ -555,8 +636,9 @@ class CleanMissionRunner:
                 final_msg = "Cancelled before clean"
                 return
 
-            step_done = 0
-            total_steps = max(1, self.wp_total)
+            cur_init = self.mgr.get_live_state(force=True)["status"]
+            if float(cur_init.get("fuel_pct") or 0.0) > 0.0:
+                battery_start_pct = float(cur_init.get("fuel_pct") or 0.0)
 
             for z_idx, zp in enumerate(zone_plans):
                 zname = zp["zone_name"]
@@ -574,6 +656,7 @@ class CleanMissionRunner:
                     final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
                     return
                 if not cur.get("engaged") and (cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2)):
+                    fault_snapshot = self.mgr.capture_snapshot()
                     final_state = "fault"
                     final_msg = f"Stopped before {zname} (fault)"
                     return
@@ -601,9 +684,11 @@ class CleanMissionRunner:
                         er = self.mgr.call_driver(
                             "POST",
                             "/internal/edge_follow",
-                            {"max_m": round(max_m, 2), "max_s": 75.0, "polygon": zp.get("polygon")},
+                            {"max_m": round(max_m, 2), "max_s": 75.0, "polygon": zp.get("polygon"), "label": zname},
                             timeout=90.0,
                         )
+                        if er.get("motion"):
+                            room_metrics.append(er["motion"])
                         self.mgr.get_logger().info(f"{zname} wall-follow result: {er.get('message')}")
                 if not entered and stripes:
                     for cand in range(min(4, len(stripes))):
@@ -634,62 +719,77 @@ class CleanMissionRunner:
 
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
                 self._ensure_clean_motors(vacuum, brush, force=(z_idx == 0))
+                self.mgr.call_driver(
+                    "POST",
+                    "/internal/diagnostics/segment_start",
+                    {"kind": "stripes", "label": zname},
+                    timeout=4.0,
+                )
 
-                consec_fail = 0
-                idx = 0
-                while idx < len(stripes):
-                    wp = stripes[idx]
-                    if self.cancel_ev.is_set():
-                        final_state = "cancelled"
-                        final_msg = f"Cancelled in {zname} ({step_done}/{total_steps})"
-                        return
-                    cur = self.mgr.get_live_state()["status"]
-                    fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
-                    if 0.0 < fuel <= 20.0:
-                        self.mgr.get_logger().warning(f"Battery low ({fuel:.0f}%); ending sweep early to dock")
-                        final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
-                        return
-                    if not cur.get("engaged"):
-                        if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
-                            final_state = "fault"
-                            final_msg = f"Stopped during {zname} (fault)"
+                try:
+                    consec_fail = 0
+                    idx = 0
+                    while idx < len(stripes):
+                        wp = stripes[idx]
+                        if self.cancel_ev.is_set():
+                            final_state = "cancelled"
+                            final_msg = f"Cancelled in {zname} ({step_done}/{total_steps})"
                             return
-                        self._ensure_clean_motors(vacuum, brush, force=True)
-                    else:
-                        self._ensure_clean_motors(vacuum, brush, force=False)
-
-                    step_done += 1
-                    with self.lock:
-                        self.wp_index = step_done
-                        self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
-
-                    self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False)
-                    st = self._wait_nav_done(timeout_s=50.0)
-                    if st == "done:4":
-                        consec_fail = 0
-                        idx += 1
-                    elif st == "cancelled":
-                        final_state = "cancelled"
-                        final_msg = f"Stopped during {zname} (cancelled)"
-                        return
-                    elif st == "fault" and self.mgr.latest_status.get("wheel_drops"):
-                        final_state = "fault"
-                        final_msg = f"Stopped during {zname} (wheel_drop)"
-                        return
-                    else:
-                        if st == "fault" and not self.mgr.get_live_state(force=True)["status"].get("engaged"):
-                            if self._ensure_engaged(max_tries=2):
-                                self._ensure_clean_motors(vacuum, brush, force=True)
-                        consec_fail += 1
-                        self.mgr.get_logger().warning(f"Skipping {zname} stripe {idx + 1} ({st}, consec={consec_fail})")
-                        if consec_fail >= 3:
-                            jump = min(idx + 3, len(stripes))
-                            self.mgr.get_logger().warning(f"Bypassing blocked area in {zname}: stripe {idx + 1} -> {jump + 1}")
-                            consec_fail = 0
-                            idx = jump
+                        cur = self.mgr.get_live_state()["status"]
+                        fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
+                        if 0.0 < fuel <= 20.0:
+                            self.mgr.get_logger().warning(f"Battery low ({fuel:.0f}%); ending sweep early to dock")
+                            final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
+                            return
+                        if not cur.get("engaged"):
+                            if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
+                                fault_snapshot = self.mgr.capture_snapshot()
+                                final_state = "fault"
+                                final_msg = f"Stopped during {zname} (fault)"
+                                return
+                            self._ensure_clean_motors(vacuum, brush, force=True)
                         else:
+                            self._ensure_clean_motors(vacuum, brush, force=False)
+
+                        step_done += 1
+                        with self.lock:
+                            self.wp_index = step_done
+                            self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
+
+                        self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False)
+                        st = self._wait_nav_done(timeout_s=50.0)
+                        if st == "done:4":
+                            consec_fail = 0
                             idx += 1
+                        elif st == "cancelled":
+                            final_state = "cancelled"
+                            final_msg = f"Stopped during {zname} (cancelled)"
+                            return
+                        elif st == "fault" and self.mgr.latest_status.get("wheel_drops"):
+                            fault_snapshot = self.mgr.capture_snapshot()
+                            final_state = "fault"
+                            final_msg = f"Stopped during {zname} (wheel_drop)"
+                            return
+                        else:
+                            if st == "fault" and not self.mgr.get_live_state(force=True)["status"].get("engaged"):
+                                if self._ensure_engaged(max_tries=2):
+                                    self._ensure_clean_motors(vacuum, brush, force=True)
+                            consec_fail += 1
+                            self.mgr.get_logger().warning(f"Skipping {zname} stripe {idx + 1} ({st}, consec={consec_fail})")
+                            if consec_fail >= 3:
+                                jump = min(idx + 3, len(stripes))
+                                self.mgr.get_logger().warning(f"Bypassing blocked area in {zname}: stripe {idx + 1} -> {jump + 1}")
+                                consec_fail = 0
+                                idx = jump
+                            else:
+                                idx += 1
+                finally:
+                    if self.mgr.is_running():
+                        sr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
+                        if sr.get("motion"):
+                            room_metrics.append(sr["motion"])
         except Exception as exc:
+            fault_snapshot = self.mgr.capture_snapshot()
             final_state = "error"
             final_msg = f"Clean mission error: {exc}"
             self.mgr.get_logger().error(final_msg)
@@ -708,16 +808,63 @@ class CleanMissionRunner:
                     self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                     self._set_msg("Returning to dock...")
                     dr = self.mgr.call_driver("POST", "/internal/dock", timeout=300.0)
-                    self.mgr.disengage()
                     if dr.get("success"):
+                        self.mgr.disengage()
                         final_msg = f"{final_msg} & docked"
                     else:
+                        fault_snapshot = self.mgr.capture_snapshot()
                         final_state = "error"
                         final_msg = f"Clean finished but dock failed: {dr.get('message')}"
+                        self.mgr.disengage()
+
+            overall = summarize_run_motion(room_metrics)
+            self.mgr.last_motion_summary = overall
+            fault_code = None
+            if final_state in ("fault", "error"):
+                low_msg = final_msg.lower()
+                if "wheel_drop" in low_msg or self.mgr.latest_status.get("wheel_drops"):
+                    fault_code = "WHEEL_DROP"
+                elif "dock" in low_msg:
+                    fault_code = "DOCK_FAILED"
+                elif final_state == "error":
+                    fault_code = "MISSION_ERROR"
+                else:
+                    fault_code = "ROBOT_FAULT"
+
+            ended_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.mgr.diag.save_run({
+                "run_id": run_id,
+                "started_at": started_at,
+                "ended_at": ended_at,
+                "version": ADDON_VERSION,
+                "outcome": final_state,
+                "fault_code": fault_code,
+                "message": final_msg,
+                "zones": list(self.active_zones),
+                "wp_done": step_done,
+                "wp_total": total_steps,
+                "battery_start_pct": battery_start_pct,
+                "battery_end_pct": float(self.mgr.latest_status.get("fuel_pct") or 0.0),
+                "room_metrics": room_metrics,
+                "overall_motion": overall,
+            })
+            self.mgr.get_logger().info(
+                f"[MOTION_MISSION] run_id={run_id} outcome={final_state} dist={overall['distance_m']}m "
+                f"stops={overall['stop_count']} ({overall['stops_per_min']}/min) "
+                f"stopped={overall['stopped_pct']}% grade={overall['smoothness_grade']}"
+            )
             with self.lock:
                 self.state = final_state
                 self.message = final_msg
-            if self.mgr.mqtt_bridge:
+            if final_state in ("fault", "error"):
+                self.mgr.latch_error(
+                    fault_code,
+                    final_msg,
+                    mission_info=self.get_status(),
+                    room_metrics=room_metrics,
+                    snapshot=fault_snapshot,
+                )
+            elif self.mgr.mqtt_bridge:
                 self.mgr.mqtt_bridge.publish_state()
 
     def _set_msg(self, txt: str):
@@ -759,6 +906,11 @@ HTML_PAGE = """<!doctype html>
   <div class="badges" id="badges">Loading...</div>
 </div>
 
+<div id="err_banner" style="display:none;background:#450a0a;border:1px solid #ef4444;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12px;justify-content:space-between;align-items:center;gap:10px">
+  <div><strong style="color:#fca5a5">ERROR LATCHED:</strong> <span id="err_txt"></span></div>
+  <button class="danger sm" onclick="callApi('api/error/clear')">Clear Error</button>
+</div>
+
 <div class="layout">
   <div class="card">
     <div class="toolbar">
@@ -790,6 +942,7 @@ HTML_PAGE = """<!doctype html>
   <div class="card">
     <div id="mission_box" style="font-size:12px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px">
       <strong>Mission:</strong> <span id="mission_txt">Idle</span>
+      <div class="sub" id="motion_txt" style="margin-top:4px"></div>
     </div>
 
     <h3>Cleaning Zones <button class="sm" onclick="resetRooms()">Clear Zones</button></h3>
@@ -986,14 +1139,31 @@ function renderStatus() {
   const s = st.status || {};
   const m = st.mission || {};
   const ks = st.keepout_sync || {};
-  const navLbl = (st.nav_state === 'standby' || !st.nav_state) ? 'Standby' : st.nav_state;
+  const err = st.error_state || null;
+  const navLbl = err ? 'ERROR' : ((st.nav_state === 'standby' || !st.nav_state) ? 'Standby' : st.nav_state);
   document.getElementById('badges').innerHTML =
+    `<span class="badge">v${st.version||'?'}</span>` +
     `<span class="badge ${s.engaged?'ok':''}">Engaged: ${!!s.engaged}</span>` +
     `<span class="badge">Battery: ${s.fuel_pct||0}% ${s.ext_pwr?'(Docked)':''}</span>` +
-    `<span class="badge">Nav: ${navLbl}</span>` +
+    `<span class="badge ${err?'warn':''}">Nav: ${navLbl}</span>` +
     `<span class="badge">Vac/Brush: ${s.vac_rpm||0}/${s.brush_rpm||0} RPM</span>` +
     `<span class="badge">LDS: ${s.valid_rays||0} (${s.lds_hz||0}Hz)</span>`;
   document.getElementById('mission_txt').innerText = `${m.state||'idle'} - ${m.message||''}`;
+  const lm = st.last_motion || null;
+  document.getElementById('motion_txt').innerText = lm
+    ? `Motion: ${lm.smoothness_grade} | dist=${lm.distance_m}m | stops=${lm.stop_count} (${lm.stops_per_min}/min) | stopped=${lm.stopped_pct}%`
+    : '';
+  const eb = document.getElementById('err_banner');
+  if (err) {
+    const q = err.clearances || {};
+    const p = err.pose || [];
+    eb.style.display = 'flex';
+    document.getElementById('err_txt').innerText =
+      `[${err.code}] ${err.message} | pose=[${(p[0]||0).toFixed(2)}, ${(p[1]||0).toFixed(2)}] ` +
+      `| clr(f/l/r/b)=${q.fwd??'-'}/${q.left??'-'}/${q.right??'-'}/${q.rear??'-'}m`;
+  } else {
+    eb.style.display = 'none';
+  }
   const kb = document.getElementById('ko_sync');
   kb.innerText = ks.ok ? (st.nav_state === 'standby' ? 'Standby' : 'Nav2 Synced') : (ks.message || 'Pending');
   kb.className = 'badge ' + (ks.ok ? 'ok' : 'warn');
@@ -1073,18 +1243,20 @@ def main():
         live = mgr.get_live_state()
         s = live["status"]
         ms = mission.get_status()
-        if ms["state"] == "running":
+        if mgr.error_state or ms["state"] in ("fault", "error") or s.get("wheel_drops"):
+            top_state = "error"
+        elif ms["state"] == "running":
             top_state = "cleaning"
         elif live["nav_state"] == "navigating":
             top_state = "navigating"
         elif s.get("ext_pwr") == 1:
             top_state = "docked"
-        elif s.get("wheel_drops"):
-            top_state = "error"
         else:
             top_state = "idle"
+        err = mgr.error_state or {}
         return {
             "state": top_state,
+            "version": ADDON_VERSION,
             "engaged": s.get("engaged", False),
             "fuel_pct": s.get("fuel_pct", 0),
             "ext_pwr": s.get("ext_pwr", 0),
@@ -1095,6 +1267,12 @@ def main():
             "wp_total": ms["wp_total"],
             "mission_message": ms["message"],
             "keepout_synced": mgr.keepout_sync_ok,
+            "error_code": err.get("code"),
+            "error_message": err.get("message"),
+            "error_time": err.get("time"),
+            "error_pose": err.get("pose"),
+            "error_clearances": err.get("clearances"),
+            "last_motion": mgr.last_motion_summary,
         }
 
     def handle_mqtt_toggle_keepout(kid, val):
@@ -1115,7 +1293,7 @@ def main():
             r = mgr.engage()
             if not r.get("success"):
                 return
-        mgr.call_driver("POST", "/internal/dock", timeout=185.0)
+        mgr.call_driver("POST", "/internal/dock", timeout=300.0)
         mgr.disengage()
 
     mgr.mqtt_bridge = MqttBridge(
@@ -1127,6 +1305,8 @@ def main():
         on_toggle_keepout=handle_mqtt_toggle_keepout,
         get_state_fn=get_mqtt_state,
         logger=mgr.get_logger(),
+        sw_version=ADDON_VERSION,
+        on_clear_error=mgr.clear_error,
     )
 
     def idle_watchdog():
@@ -1170,12 +1350,15 @@ def main():
     async def h_state(_):
         live = await run_bg(mgr.get_live_state)
         return web.json_response({
+            "version": ADDON_VERSION,
             "status": live["status"],
             "scan": live["scan"],
             "nav_state": live["nav_state"],
             "stack_mode": mgr.stack_mode,
             "mission": mission.get_status(),
             "keepout_sync": live["keepout_sync"],
+            "error_state": mgr.error_state,
+            "last_motion": mgr.last_motion_summary,
             "preview": mgr.last_preview if mission.get_status()["state"] == "running" else None,
         })
 
@@ -1339,9 +1522,32 @@ def main():
         )
         return web.json_response(res)
 
+    async def h_diagnostics(_):
+        live_snap = await run_bg(mgr.capture_snapshot) if mgr.is_running() else None
+        return web.json_response({
+            "version": ADDON_VERSION,
+            "error_state": mgr.error_state,
+            "last_fault": mgr.diag.load_last_fault_full(),
+            "live_snapshot": live_snap,
+            "runs": mgr.diag.list_runs(limit=15),
+        })
+
+    async def h_diagnostics_run(request):
+        rid = request.match_info["id"]
+        rec = mgr.diag.load_run(rid)
+        if rec is None:
+            return web.json_response({"error": "Run not found"}, status=404)
+        return web.json_response(rec)
+
+    async def h_error_clear(_):
+        return web.json_response(await run_bg(mgr.clear_error))
+
     app.router.add_get("/", h_index)
     app.router.add_get("/api/meta", h_meta)
     app.router.add_get("/api/state", h_state)
+    app.router.add_get("/api/diagnostics", h_diagnostics)
+    app.router.add_get("/api/diagnostics/runs/{id}", h_diagnostics_run)
+    app.router.add_post("/api/error/clear", h_error_clear)
     app.router.add_get("/api/map.png", h_map)
     app.router.add_post("/api/mapping/start", h_map_start)
     app.router.add_post("/api/mapping/save", h_map_save)

@@ -25,6 +25,8 @@ class MqttBridge:
         on_toggle_keepout,
         get_state_fn,
         logger=None,
+        sw_version: str = "0.0.1-alpha.1",
+        on_clear_error=None,
     ):
         self.zones_mgr = zones_mgr
         self.on_clean_all = on_clean_all
@@ -34,6 +36,8 @@ class MqttBridge:
         self.on_toggle_keepout = on_toggle_keepout
         self.get_state_fn = get_state_fn
         self.logger = logger
+        self.sw_version = str(sw_version or "0.0.1-alpha.1")
+        self.on_clear_error = on_clear_error
 
         self.prefix = os.environ.get("NEATO_MQTT_PREFIX", "neato_nav2").strip() or "neato_nav2"
         self.robot_name = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
@@ -107,6 +111,8 @@ class MqttBridge:
                 self.on_stop()
             elif topic == f"{self.prefix}/cmd/dock":
                 self.on_dock()
+            elif topic == f"{self.prefix}/cmd/clear_error" and self.on_clear_error:
+                self.on_clear_error()
             elif topic.startswith(f"{self.prefix}/cmd/clean/"):
                 zid = topic.split(f"{self.prefix}/cmd/clean/", 1)[1]
                 self.on_clean_zone(zid)
@@ -128,7 +134,7 @@ class MqttBridge:
             "name": self.robot_name,
             "manufacturer": "Neato / ROS 2 Jazzy",
             "model": "Botvac Nav2 Add-on",
-            "sw_version": "1.1.1",
+            "sw_version": self.sw_version,
         }
 
     def publish_discovery(self):
@@ -156,6 +162,7 @@ class MqttBridge:
                 ("clean_all", "Clean All Zones", "mdi:broom", f"{self.prefix}/cmd/clean_all"),
                 ("stop", "Stop", "mdi:stop-circle-outline", f"{self.prefix}/cmd/stop"),
                 ("dock", "Return to Dock", "mdi:home-import-outline", f"{self.prefix}/cmd/dock"),
+                ("clear_error", "Clear Error", "mdi:alert-remove-outline", f"{self.prefix}/cmd/clear_error"),
             ]:
                 desired[f"homeassistant/button/{self.prefix}/{oid}/config"] = {
                     "name": name,

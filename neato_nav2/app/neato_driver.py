@@ -33,6 +33,8 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
+from diagnostics import MotionQualityTracker
+
 
 def yaw_to_quat(yaw: float) -> Quaternion:
     q = Quaternion()
@@ -180,6 +182,7 @@ class NeatoDriver(Node):
         self.last_bump_event_mask = 0
         self.last_known_amcl = None
         self.last_event = ""
+        self.motion_tracker = MotionQualityTracker()
 
         # Active goal tracking
         self.nav_state = "idle"
@@ -323,6 +326,21 @@ class NeatoDriver(Node):
                         self.wall_sensor_mm = float(parts[15])
                     if self.wheel_drops and not self.last_error:
                         self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
+                    self.motion_tracker.record_telemetry(
+                        self.odom_x,
+                        self.odom_y,
+                        self.odom_th,
+                        self.amcl_pose,
+                        self.vx,
+                        self.vth,
+                        bmask,
+                        self.wheel_drops,
+                        self.esp_mode,
+                        self.vac_rpm,
+                        self.brush_rpm,
+                        self.wall_sensor_mm,
+                        self.lds_hz,
+                    )
                 except ValueError:
                     pass
             return
@@ -385,6 +403,7 @@ class NeatoDriver(Node):
         if frame.startswith("#E "):
             ev = frame[3:].strip()
             self.last_event = ev
+            self.motion_tracker.record_event(ev, kind="esp")
             self.get_logger().info(f"ESP32 event: {ev}")
             if ev == "REACHED":
                 self.reached_ev.set()
@@ -682,45 +701,52 @@ class NeatoDriver(Node):
                 best2 = d2
         return math.sqrt(best2)
 
-    def run_edge_follow(self, max_m: float = 12.0, max_s: float = 60.0, polygon: list = None) -> dict:
+    def run_edge_follow(self, max_m: float = 12.0, max_s: float = 60.0, polygon: list = None, label: str = "") -> dict:
         if not self.engaged or not self.auto_mode or not self.sock:
             return {"success": False, "message": "Engage robot first"}
         self.edge_done_ev.clear()
         self.goal_cancel_ev.clear()
+        self.motion_tracker.start_segment("edge", label or "edge")
         ack = self._handshake_cmd(f"#EDGE {float(max_m):.2f} {float(max_s):.1f}", wait_s=2.0, expect="#ACK EDGE")
         if "EDGE" not in ack:
+            self.motion_tracker.finish_segment()
             return {"success": False, "message": f"Failed to start edge follow: {ack!r}"}
         deadline = time.monotonic() + float(max_s) + 3.0
         last_ka_ts = time.monotonic()
         reason = "completed"
-        while time.monotonic() < deadline:
-            now_m = time.monotonic()
-            if now_m - last_ka_ts >= 1.5:
-                self._send_line("#KEEPALIVE")
-                last_ka_ts = now_m
-            if self.edge_done_ev.wait(timeout=0.35):
-                reason = "edge_done"
-                break
-            if self.goal_cancel_ev.is_set():
+        try:
+            while time.monotonic() < deadline:
+                now_m = time.monotonic()
+                if now_m - last_ka_ts >= 1.5:
+                    self._send_line("#KEEPALIVE")
+                    last_ka_ts = now_m
+                if self.edge_done_ev.wait(timeout=0.35):
+                    reason = "edge_done"
+                    break
+                if self.goal_cancel_ev.is_set():
+                    self._send_line("#STOP_WHEELS")
+                    reason = "cancelled"
+                    break
+                if not self.engaged or self.wheel_drops:
+                    reason = "interrupted"
+                    break
+                if polygon and len(polygon) >= 3:
+                    cx, cy = self.amcl_pose[0], self.amcl_pose[1]
+                    inside = self._point_in_poly(cx, cy, polygon)
+                    if not inside:
+                        d_edge = self._dist_to_poly_edges(cx, cy, polygon)
+                        if d_edge > 0.25:
+                            self._send_line("#STOP_WHEELS")
+                            reason = "boundary_exit"
+                            break
+            else:
                 self._send_line("#STOP_WHEELS")
-                reason = "cancelled"
-                break
-            if not self.engaged or self.wheel_drops:
-                reason = "interrupted"
-                break
-            if polygon and len(polygon) >= 3:
-                cx, cy = self.amcl_pose[0], self.amcl_pose[1]
-                inside = self._point_in_poly(cx, cy, polygon)
-                if not inside:
-                    d_edge = self._dist_to_poly_edges(cx, cy, polygon)
-                    if d_edge > 0.25:
-                        self._send_line("#STOP_WHEELS")
-                        reason = "boundary_exit"
-                        break
-        else:
-            self._send_line("#STOP_WHEELS")
-            reason = "timeout"
-        return {"success": True, "message": f"Edge follow ended ({reason})"}
+                reason = "timeout"
+        finally:
+            metrics = self.motion_tracker.finish_segment()
+            if metrics:
+                self.get_logger().info(self.motion_tracker.format_segment_log(metrics))
+        return {"success": True, "message": f"Edge follow ended ({reason})", "reason": reason, "motion": metrics}
 
     def _compute_dock_calibration(self, ranges: list) -> dict:
         cal = {
@@ -1029,6 +1055,9 @@ class NeatoDriver(Node):
                         "mode": node.mode,
                         "keepout_sync": {"ok": node.keepout_sync_ok, "message": node.keepout_sync_msg},
                     })
+                elif self.path == "/internal/diagnostics/snapshot":
+                    snap = node.motion_tracker.get_snapshot(node.get_status_dict(), node.last_ranges)
+                    self._send_json(snap)
                 elif self.path == "/internal/live_map.png":
                     png = node.render_live_map_png()
                     if png is None:
@@ -1089,8 +1118,20 @@ class NeatoDriver(Node):
                         float(body.get("max_m", 12.0)),
                         float(body.get("max_s", 60.0)),
                         body.get("polygon"),
+                        str(body.get("label", "")),
                     )
                     self._send_json(res)
+                elif self.path == "/internal/diagnostics/segment_start":
+                    node.motion_tracker.start_segment(
+                        str(body.get("kind", "stripes")),
+                        str(body.get("label", "")),
+                    )
+                    self._send_json({"success": True})
+                elif self.path == "/internal/diagnostics/segment_end":
+                    metrics = node.motion_tracker.finish_segment()
+                    if metrics:
+                        node.get_logger().info(node.motion_tracker.format_segment_log(metrics))
+                    self._send_json({"success": True, "motion": metrics})
                 elif self.path == "/internal/mapping/start":
                     res = node.start_mapping(
                         str(body.get("mode", "stock_clean")),
