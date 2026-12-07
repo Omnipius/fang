@@ -553,7 +553,12 @@ class CleanMissionRunner:
         )
         self.mgr.last_preview = plan
         zone_plans = plan.get("zone_plans") or []
-        total_wps = sum(len(zp.get("stripe_waypoints", [])) + (1 if zp.get("edge_entry") else 0) for zp in zone_plans)
+        total_wps = sum(
+            len(zp.get("stripe_waypoints", []))
+            + sum(len(fl) for fl in (zp.get("furniture_edge_waypoints") or []))
+            + (1 if zp.get("edge_entry") else 0)
+            for zp in zone_plans
+        )
         if total_wps == 0:
             return {"success": False, "message": "No reachable cleanable cells in selected zones"}
 
@@ -643,6 +648,7 @@ class CleanMissionRunner:
             for z_idx, zp in enumerate(zone_plans):
                 zname = zp["zone_name"]
                 entry = zp.get("edge_entry")
+                floops = zp.get("furniture_edge_waypoints") or []
                 stripes = zp.get("stripe_waypoints") or []
                 if self.cancel_ev.is_set():
                     final_state = "cancelled"
@@ -709,10 +715,49 @@ class CleanMissionRunner:
                             return
                 if not entered:
                     self.mgr.get_logger().warning(f"Skipping unreachable room {zname} (failed room entry)")
-                    step_done += len(stripes)
+                    step_done += sum(len(fl) for fl in floops) + len(stripes)
                     with self.lock:
                         self.wp_index = step_done
                     continue
+
+                if floops:
+                    self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+                    self._ensure_clean_motors(vacuum, brush, force=False)
+                    self.mgr.call_driver(
+                        "POST",
+                        "/internal/diagnostics/segment_start",
+                        {"kind": "edge", "label": f"{zname}_furniture"},
+                        timeout=4.0,
+                    )
+                    try:
+                        for fl_idx, fl in enumerate(floops):
+                            for wpt in fl:
+                                if self.cancel_ev.is_set():
+                                    final_state = "cancelled"
+                                    final_msg = f"Cancelled edging furniture in {zname}"
+                                    return
+                                step_done += 1
+                                with self.lock:
+                                    self.wp_index = step_done
+                                    self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
+                                self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False)
+                                st = self._wait_nav_done(timeout_s=45.0)
+                                if st == "cancelled":
+                                    final_state = "cancelled"
+                                    final_msg = f"Stopped during {zname} furniture (cancelled)"
+                                    return
+                                if st == "fault" and self.mgr.latest_status.get("wheel_drops"):
+                                    fault_snapshot = self.mgr.capture_snapshot()
+                                    final_state = "fault"
+                                    final_msg = f"Stopped during {zname} furniture (wheel_drop)"
+                                    return
+                                if st != "done:4":
+                                    self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
+                    finally:
+                        if self.mgr.is_running():
+                            fr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
+                            if fr.get("motion"):
+                                room_metrics.append(fr["motion"])
 
                 if not stripes:
                     continue
@@ -1206,7 +1251,8 @@ function draw() {
     for (const seg of preview.segments) {
       const [x1,y1] = worldToCanvas(seg[0][0], seg[0][1]);
       const [x2,y2] = worldToCanvas(seg[1][0], seg[1][1]);
-      ctx.strokeStyle = (seg[2] === 'edge') ? '#f59e0b' : '#22d3ee';
+      ctx.setLineDash(seg[2] === 'transit' ? [3,3] : []);
+      ctx.strokeStyle = (seg[2] === 'edge') ? '#f59e0b' : (seg[2] === 'transit' ? '#64748b' : '#22d3ee');
       ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
     }
     ctx.restore();
