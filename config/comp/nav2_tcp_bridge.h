@@ -1014,42 +1014,65 @@ inline void forward_uart_rx(const std::string &payload) {
   on_uart_rx(nullptr, payload);
 }
 
-inline bool find_carrot(float mx, float my, float lookahead, float &cx, float &cy) {
-  if (path_len <= 0) return false;
-  int best_i = path_idx;
-  float best_d2 = 1e9f;
-  for (int i = path_idx; i < path_len; ++i) {
-    float dx = path[i].x - mx;
-    float dy = path[i].y - my;
-    float d2 = dx * dx + dy * dy;
-    if (d2 < best_d2) {
-      best_d2 = d2;
-      best_i = i;
-    }
+inline bool find_carrot(float mx, float my, float base_lookahead, float &cx, float &cy, float &cte_out) {
+  if (path_len <= 0) {
+    cte_out = 0.0f;
+    return false;
   }
-  path_idx = best_i;
-  while (path_idx < path_len - 1) {
-    float dx = path[path_idx].x - mx;
-    float dy = path[path_idx].y - my;
-    float sx = path[path_idx + 1].x - path[path_idx].x;
-    float sy = path[path_idx + 1].y - path[path_idx].y;
-    float ahead_dot = sx * (mx - path[path_idx].x) + sy * (my - path[path_idx].y);
-    if ((dx * dx + dy * dy < 0.18f * 0.18f) || (ahead_dot > 0.0f)) {
-      path_idx++;
-    } else {
-      break;
-    }
-  }
-  float px = path[path_idx].x;
-  float py = path[path_idx].y;
-  float d0 = hypotf(px - mx, py - my);
-  if (d0 >= lookahead || path_idx >= path_len - 1) {
-    cx = px;
-    cy = py;
+  if (path_len == 1) {
+    cx = path[0].x;
+    cy = path[0].y;
+    cte_out = hypotf(cx - mx, cy - my);
+    path_idx = 0;
     return true;
   }
-  float rem = lookahead - d0;
-  for (int i = path_idx; i < path_len - 1; ++i) {
+  int lo_i = (path_idx > 2) ? (path_idx - 2) : 0;
+  int hi_i = path_idx + 14;
+  if (hi_i > path_len - 2) hi_i = path_len - 2;
+  if (lo_i > hi_i) lo_i = hi_i;
+
+  int best_seg = lo_i;
+  float best_d2 = 1e9f;
+  float best_qx = path[lo_i].x;
+  float best_qy = path[lo_i].y;
+  float best_t = 0.0f;
+  float best_seg_len = 0.0f;
+
+  for (int i = lo_i; i <= hi_i; ++i) {
+    float ax = path[i].x, ay = path[i].y;
+    float bx = path[i + 1].x, by = path[i + 1].y;
+    float sx = bx - ax, sy = by - ay;
+    float seg2 = sx * sx + sy * sy;
+    float t = (seg2 > 1e-6f) ? clampf(((mx - ax) * sx + (my - ay) * sy) / seg2, 0.0f, 1.0f) : 0.0f;
+    float qx = ax + t * sx;
+    float qy = ay + t * sy;
+    float d2 = (mx - qx) * (mx - qx) + (my - qy) * (my - qy);
+    if (d2 < best_d2) {
+      best_d2 = d2;
+      best_seg = i;
+      best_qx = qx;
+      best_qy = qy;
+      best_t = t;
+      best_seg_len = sqrtf(seg2);
+    }
+  }
+
+  path_idx = best_seg;
+  float cte = sqrtf(best_d2);
+  cte_out = cte;
+  float lookahead = clampf(base_lookahead - 0.55f * cte, 0.14f, base_lookahead);
+
+  float rem = lookahead;
+  float rem_on_seg = best_seg_len * (1.0f - best_t);
+  if (best_seg_len > 1e-4f && rem <= rem_on_seg) {
+    float u = best_t + rem / best_seg_len;
+    cx = path[best_seg].x + u * (path[best_seg + 1].x - path[best_seg].x);
+    cy = path[best_seg].y + u * (path[best_seg + 1].y - path[best_seg].y);
+    return true;
+  }
+  rem -= rem_on_seg;
+
+  for (int i = best_seg + 1; i < path_len - 1; ++i) {
     float ax = path[i].x, ay = path[i].y;
     float bx = path[i + 1].x, by = path[i + 1].y;
     float seg = hypotf(bx - ax, by - ay);
@@ -1062,6 +1085,8 @@ inline bool find_carrot(float mx, float my, float lookahead, float &cx, float &c
     }
     rem -= seg;
   }
+  (void) best_qx;
+  (void) best_qy;
   cx = path[path_len - 1].x;
   cy = path[path_len - 1].y;
   return true;
@@ -1295,9 +1320,11 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           emit_frame("#E REACHED\x1A");
         }
       } else {
-        float lookahead = clampf(0.32f + 0.55f * fabsf(v_cmd), 0.30f, 0.50f);
-        float cx = gx, cy = gy;
-        find_carrot(mx, my, lookahead, cx, cy);
+        float base_la = (motion_profile == PROFILE_CLEAN)
+            ? clampf(0.24f + 0.35f * fabsf(v_cmd), 0.22f, 0.34f)
+            : clampf(0.28f + 0.45f * fabsf(v_cmd), 0.26f, 0.42f);
+        float cx = gx, cy = gy, cte = 0.0f;
+        find_carrot(mx, my, base_la, cx, cy, cte);
         float dx = cx - mx, dy = cy - my;
         float c = cosf(mth), s = sinf(mth);
         float lx = c * dx + s * dy;
@@ -1335,9 +1362,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             }
           }
         } else {
-          float L_eff = fmaxf(0.25f, hypotf(lx, ly));
+          float L_eff = fmaxf(0.18f, hypotf(lx, ly));
           float kappa = (2.0f * ly) / (L_eff * L_eff);
-          v_t = MAX_LIN_VEL / (1.0f + 1.6f * fabsf(kappa));
+          v_t = MAX_LIN_VEL / (1.0f + 1.8f * fabsf(kappa) + 1.5f * fmaxf(0.0f, cte - 0.06f));
           if (d_goal < 0.45f) {
             v_t = fminf(v_t, fmaxf(0.08f, 0.48f * d_goal));
           }

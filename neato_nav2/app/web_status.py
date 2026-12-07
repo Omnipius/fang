@@ -457,13 +457,17 @@ class Nav2Manager:
             return {"success": True, "message": f"Pose noted for next wake ({x:.2f}, {y:.2f}, {yaw:.2f})"}
         return self.call_driver("POST", "/internal/initialpose", {"x": float(x), "y": float(y), "yaw": float(yaw)}, timeout=5.0)
 
-    def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None) -> dict:
+    def send_nav_goal(
+        self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None
+    ) -> dict:
         if not self.is_running():
             return {"success": False, "message": "Engage robot first"}
         self.nav_state = "navigating"
         payload = {"x": float(x), "y": float(y), "yaw": float(yaw), "has_yaw": bool(has_yaw)}
         if goal_id:
             payload["id"] = goal_id
+        if line_start is not None:
+            payload["line_start"] = [float(line_start[0]), float(line_start[1])]
         return self.call_driver("POST", "/internal/navigate", payload, timeout=10.0)
 
     def cancel_nav(self):
@@ -601,9 +605,51 @@ class CleanedAreaTracker:
                         cleaned += 1
         return total >= 6 and (cleaned / float(total)) >= 0.88
 
+    def cleaned_run_ahead_m(
+        self, x: float, y: float, th: float, max_m: float = 2.2, goal_xy: tuple = None
+    ) -> float:
+        """Return continuous already-cleaned distance ahead along goal vector or heading."""
+        if goal_xy is not None:
+            dx, dy = float(goal_xy[0]) - x, float(goal_xy[1]) - y
+            d_goal = math.hypot(dx, dy)
+            if d_goal < 0.20:
+                return 0.0
+            tx, ty = dx / d_goal, dy / d_goal
+            limit = min(float(max_m), d_goal)
+        else:
+            tx, ty = math.cos(th), math.sin(th)
+            limit = float(max_m)
+        if limit < 0.20:
+            return 0.0
+        nx, ny = -ty, tx
+        steps = int(math.floor((limit - 0.10) / 0.05)) + 1
+        if steps < 2:
+            return 0.0
+        uncleaned_streak = 0
+        last_clean_s = 0.0
+        for i in range(steps):
+            s = 0.10 + i * 0.05
+            bx, by = x + s * tx, y + s * ty
+            tot = 0
+            cln = 0
+            for lat in (-0.12, 0.0, 0.12):
+                r, c = self._w2rc(bx + lat * nx, by + lat * ny)
+                if 0 <= r < self.h and 0 <= c < self.w:
+                    tot += 1
+                    if self.grid[r, c]:
+                        cln += 1
+            if tot >= 2 and cln >= min(tot, 2):
+                uncleaned_streak = 0
+                last_clean_s = s
+            else:
+                uncleaned_streak += 1
+                if uncleaned_streak >= 2:
+                    break
+        return last_clean_s
+
     def is_segment_cleaned(self, x0: float, y0: float, x1: float, y1: float) -> bool:
         dist = math.hypot(x1 - x0, y1 - y0)
-        if dist < 0.85:
+        if dist < 1.60:
             return False
         tx, ty = (x1 - x0) / dist, (y1 - y0) / dist
         nx, ny = -ty, tx
@@ -641,6 +687,7 @@ class CleanMissionRunner:
         self._motors_desired_on = False
         self._motors_last_change_ts = 0.0
         self._cleaned_streak_ts = 0.0
+        self._cleaned_streak_xy = None
         self._eco_off_s = 0.0
         self._eco_off_since = None
 
@@ -737,18 +784,30 @@ class CleanMissionRunner:
                 if int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100:
                     tracker.stamp_pose(px, py, pth)
                 if allow_eco and (vacuum or brush):
-                    ahead_clean = tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.45)
+                    ahead_clean = tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55)
                     now_m = time.monotonic()
                     if not ahead_clean:
                         self._cleaned_streak_ts = 0.0
+                        self._cleaned_streak_xy = None
                         if not self._motors_desired_on:
                             self._set_clean_motors(True, vacuum, brush, reason="approaching uncleaned floor")
                     elif self._motors_desired_on:
-                        if self._cleaned_streak_ts == 0.0:
-                            self._cleaned_streak_ts = now_m
                         dist_goal = math.hypot(goal_xy[0] - px, goal_xy[1] - py) if goal_xy else 9.9
-                        if (now_m - self._cleaned_streak_ts) >= 1.8 and dist_goal >= 0.70:
-                            self._set_clean_motors(False, vacuum, brush, reason="traversing already-cleaned floor")
+                        cleaned_span = (
+                            tracker.cleaned_run_ahead_m(px, py, pth, max_m=2.0, goal_xy=goal_xy)
+                            if dist_goal >= 1.60
+                            else 0.0
+                        )
+                        if cleaned_span < 1.60 or dist_goal < 1.60:
+                            self._cleaned_streak_ts = 0.0
+                            self._cleaned_streak_xy = None
+                        else:
+                            if self._cleaned_streak_ts == 0.0 or self._cleaned_streak_xy is None:
+                                self._cleaned_streak_ts = now_m
+                                self._cleaned_streak_xy = (px, py)
+                            moved_m = math.hypot(px - self._cleaned_streak_xy[0], py - self._cleaned_streak_xy[1])
+                            if (now_m - self._cleaned_streak_ts) >= 2.5 and moved_m >= 0.25:
+                                self._set_clean_motors(False, vacuum, brush, reason="traversing already-cleaned floor")
             st = str(live["nav_state"])
             if st.startswith("done:") or st == "cancelled":
                 return st
@@ -817,11 +876,12 @@ class CleanMissionRunner:
                 self._motors_desired_on = True
                 self._motors_last_change_ts = now
                 self._cleaned_streak_ts = 0.0
+                self._cleaned_streak_xy = None
                 self.mgr.get_logger().info(f"[CLEAN_ECO] Motors ON ({reason})")
         else:
             if not force and not self._motors_desired_on:
                 return
-            if not force and self._motors_last_change_ts > 0.0 and (now - self._motors_last_change_ts) < 3.5:
+            if not force and self._motors_last_change_ts > 0.0 and (now - self._motors_last_change_ts) < 10.0:
                 return
             was_on = self._motors_desired_on
             try:
@@ -836,6 +896,7 @@ class CleanMissionRunner:
                 self._motors_desired_on = False
                 self._motors_last_change_ts = now
                 self._cleaned_streak_ts = 0.0
+                self._cleaned_streak_xy = None
                 if was_on:
                     self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
 
@@ -966,6 +1027,7 @@ class CleanMissionRunner:
         self._motors_desired_on = False
         self._motors_last_change_ts = 0.0
         self._cleaned_streak_ts = 0.0
+        self._cleaned_streak_xy = None
         self._eco_off_s = 0.0
         self._eco_off_since = None
         try:
@@ -1292,7 +1354,8 @@ class CleanMissionRunner:
                             self.wp_index = step_done
                             self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
 
-                        self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False)
+                        line_s = (stripes[idx - 1]["x"], stripes[idx - 1]["y"]) if idx > 0 else None
+                        self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s)
                         st = self._wait_nav_done(
                             timeout_s=75.0,
                             tracker=tracker,

@@ -171,6 +171,8 @@ class NeatoDriver(Node):
         self.latest_map = None
         self.latest_map_ts = 0.0
         self.dock_calib_ranges = None
+        self._keepout_mask_cache = None
+        self._keepout_mask_mtime = 0.0
 
         # Async ESP32 event synchronization
         self.scan_ev = threading.Event()
@@ -1254,6 +1256,7 @@ class NeatoDriver(Node):
                         float(body.get("yaw", 0.0)),
                         bool(body.get("has_yaw", "yaw" in body)),
                         body.get("id"),
+                        line_start=body.get("line_start"),
                     )
                     self._send_json(res)
                 elif self.path == "/internal/cancel_nav":
@@ -1378,21 +1381,150 @@ class NeatoDriver(Node):
         if len(raw) >= 2 and math.hypot(raw[0][0] - self.amcl_pose[0], raw[0][1] - self.amcl_pose[1]) < 0.12:
             raw = raw[1:]
         sampled = [raw[0]]
-        min_step = 0.18
+        min_step = 0.15
         for px, py in raw[1:-1]:
             if math.hypot(px - sampled[-1][0], py - sampled[-1][1]) >= min_step:
                 sampled.append((px, py))
         if math.hypot(raw[-1][0] - sampled[-1][0], raw[-1][1] - sampled[-1][1]) > 0.03 or len(sampled) == 1:
             sampled.append(raw[-1])
 
-        # Cap to 90 waypoints for ESP32 fixed buffer
-        if len(sampled) > 90:
-            stride = int(math.ceil((len(sampled) - 1) / 88.0))
-            trimmed = sampled[:-1:stride]
-            if trimmed[-1] != sampled[-1]:
-                trimmed.append(sampled[-1])
-            sampled = trimmed[:90]
-        return sampled
+        return self._densify_path(sampled, max_step=0.15, max_pts=90)
+
+    @staticmethod
+    def _densify_path(pts: list, max_step: float = 0.15, max_pts: int = 90) -> list:
+        """Subdivide path segments so adjacent waypoints never exceed max_step (within max_pts cap)."""
+        if len(pts) < 2:
+            return list(pts)
+        out = [(float(pts[0][0]), float(pts[0][1]))]
+        step = max(0.05, float(max_step))
+        for bx, by in pts[1:]:
+            ax, ay = out[-1]
+            bx, by = float(bx), float(by)
+            seg = math.hypot(bx - ax, by - ay)
+            if seg > step:
+                n = int(math.ceil(seg / step))
+                for k in range(1, n):
+                    t = k / float(n)
+                    out.append((ax + t * (bx - ax), ay + t * (by - ay)))
+            if math.hypot(bx - out[-1][0], by - out[-1][1]) > 1e-4:
+                out.append((bx, by))
+        if len(out) > max_pts:
+            stride = int(math.ceil((len(out) - 1) / float(max(1, max_pts - 2))))
+            trimmed = out[:-1:stride]
+            if trimmed[-1] != out[-1]:
+                trimmed.append(out[-1])
+            out = trimmed[:max_pts]
+        return out
+
+    @staticmethod
+    def _point_to_polyline_dist(rx: float, ry: float, pts: list) -> float:
+        """Compute minimum Euclidean distance from (rx, ry) to any segment of polyline pts."""
+        if not pts:
+            return 0.0
+        if len(pts) == 1:
+            return math.hypot(float(pts[0][0]) - rx, float(pts[0][1]) - ry)
+        best2 = 1e12
+        for (ax, ay), (bx, by) in zip(pts[:-1], pts[1:]):
+            sx, sy = float(bx) - float(ax), float(by) - float(ay)
+            seg2 = sx * sx + sy * sy
+            t = 0.0 if seg2 <= 1e-9 else max(0.0, min(1.0, ((rx - float(ax)) * sx + (ry - float(ay)) * sy) / seg2))
+            qx, qy = float(ax) + t * sx, float(ay) + t * sy
+            d2 = (rx - qx) ** 2 + (ry - qy) ** 2
+            if d2 < best2:
+                best2 = d2
+        return math.sqrt(best2)
+
+    def _is_world_keepout(self, x: float, y: float) -> bool:
+        """Return True if world point (x, y) falls inside an enabled keepout zone."""
+        yaml_p = "/data/maps/keepout_mask.yaml"
+        pgm_p = "/data/maps/keepout_mask.pgm"
+        if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
+            return False
+        try:
+            mt = os.path.getmtime(pgm_p)
+            if self._keepout_mask_cache is None or mt != self._keepout_mask_mtime:
+                res = 0.05
+                ox, oy = 0.0, 0.0
+                with open(yaml_p, "r", encoding="utf-8") as f:
+                    for ln in f:
+                        if ln.startswith("resolution:"):
+                            res = float(ln.split(":", 1)[1])
+                        elif ln.startswith("origin:"):
+                            orig = json.loads(ln.split(":", 1)[1])
+                            ox, oy = float(orig[0]), float(orig[1])
+                with Image.open(pgm_p) as im:
+                    arr = np.array(im.convert("L"))
+                h, w = arr.shape
+                self._keepout_mask_cache = (arr, res, ox, oy, h, w)
+                self._keepout_mask_mtime = mt
+            arr, res, ox, oy, h, w = self._keepout_mask_cache
+            col = int(round((x - ox) / res))
+            row = int(round((h - 1) - (y - oy) / res))
+            if not (0 <= row < h and 0 <= col < w):
+                return True
+            return int(arr[row, col]) < 200
+        except Exception:
+            return False
+
+    def _build_stripe_line_path(self, line_start: tuple, goal_xy: tuple) -> list:
+        """Build collision-checked rejoin polyline back onto intended stripe line (line_start -> goal_xy)."""
+        if self.motion_profile != "clean" or not line_start:
+            return []
+        sx, sy = float(line_start[0]), float(line_start[1])
+        gx, gy = float(goal_xy[0]), float(goal_xy[1])
+        vx, vy = gx - sx, gy - sy
+        seg_len = math.hypot(vx, vy)
+        if seg_len < 0.40:
+            return []
+        ux, uy = vx / seg_len, vy / seg_len
+        rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
+        proj_s = max(0.0, min(seg_len, (rx - sx) * ux + (ry - sy) * uy))
+        px, py = sx + proj_s * ux, sy + proj_s * uy
+        cte = math.hypot(rx - px, ry - py)
+        if cte > 0.75 or (seg_len - proj_s) < 0.15:
+            return []
+
+        smap = self._load_static_map()
+        if smap is None:
+            return []
+        now = time.monotonic()
+        with self._bumper_lock:
+            bhits = [(mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0]
+
+        rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
+        cand = [(rx, ry)]
+        if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
+            cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
+        cand.append((gx, gy))
+
+        # Validate clearance at 0.05m steps against static map, keepout mask, and active bumper hits
+        dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
+        ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
+        for (ax, ay), (bx, by) in zip(cand[:-1], cand[1:]):
+            slen = math.hypot(bx - ax, by - ay)
+            n = max(2, int(math.ceil(slen / 0.05)))
+            for k in range(1, n + 1):
+                t = k / float(n)
+                wx = ax + t * (bx - ax)
+                wy = ay + t * (by - ay)
+                col = int(round((wx - ox) / res))
+                row = int(round((h - 1) - (wy - oy) / res))
+                if not (0 <= row < h and 0 <= col < w):
+                    return []
+                if not free[row, col] or float(dmap[row, col]) < 0.19:
+                    return []
+                if self._is_world_keepout(wx, wy):
+                    return []
+                for hx, hy in bhits:
+                    if math.hypot(wx - hx, wy - hy) < 0.22:
+                        return []
+
+        # Trim starting robot point if very close to first intermediate waypoint
+        if len(cand) >= 2 and math.hypot(cand[1][0] - rx, cand[1][1] - ry) < 0.08:
+            cand = cand[1:]
+        elif len(cand) > 1:
+            cand = cand[1:] if cte < 0.04 and math.hypot(cand[0][0] - rx, cand[0][1] - ry) < 0.08 else cand
+        return self._densify_path(cand, max_step=0.15, max_pts=90)
 
     def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool):
         pts_str = " ".join(f"{px:.3f},{py:.3f}" for px, py in pts)
@@ -2248,7 +2380,14 @@ class NeatoDriver(Node):
                 return False
 
     def execute_path_goal(
-        self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, timeout_s: float = 120.0, allow_goal_nudge: bool = True
+        self,
+        x: float,
+        y: float,
+        yaw: float = 0.0,
+        has_yaw: bool = False,
+        timeout_s: float = 120.0,
+        allow_goal_nudge: bool = True,
+        line_start: list = None,
     ) -> int:
         if not self.engaged or not self.auto_mode or not self.sock:
             return GoalStatus.STATUS_ABORTED
@@ -2261,7 +2400,10 @@ class NeatoDriver(Node):
         self.snag_ev.clear()
         self.stalled_ev.clear()
 
-        pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+        ls_xy = (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
+        pts = self._build_stripe_line_path(ls_xy, (x, y)) if ls_xy else []
+        if not pts:
+            pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
         if not pts:
             self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"
             self.get_logger().warning(self.last_error)
@@ -2277,6 +2419,7 @@ class NeatoDriver(Node):
         stall_count = 0
         last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
         last_replan_ts = time.monotonic()
+        last_evt_rejoin_guard = 0.0
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], time.monotonic())
         uart_rec_count = 0
 
@@ -2347,6 +2490,7 @@ class NeatoDriver(Node):
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
                 last_replan_ts = time.monotonic()
+                last_evt_rejoin_guard = last_replan_ts
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -2394,6 +2538,7 @@ class NeatoDriver(Node):
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
                 last_replan_ts = time.monotonic()
+                last_evt_rejoin_guard = last_replan_ts
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -2428,15 +2573,22 @@ class NeatoDriver(Node):
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
                 last_replan_ts = time.monotonic()
+                last_evt_rejoin_guard = last_replan_ts
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
-            if pts and (now - last_replan_ts > 4.0) and dist_goal > 0.30:
-                min_d = min(math.hypot(px - self.amcl_pose[0], py - self.amcl_pose[1]) for px, py in pts)
-                if min_d > 0.60:
-                    self.get_logger().info(f"Off-path drift ({min_d:.2f}m); seamless replan")
-                    pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+            if pts and (now - last_replan_ts > 2.0) and dist_goal > 0.25:
+                rx, ry = self.amcl_pose[0], self.amcl_pose[1]
+                drift_d = self._point_to_polyline_dist(rx, ry, pts)
+                if ls_xy and (now - last_evt_rejoin_guard) > 3.5:
+                    drift_d = max(drift_d, self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]))
+                thresh = 0.22 if self.motion_profile == "clean" else 0.30
+                if drift_d > thresh:
+                    self.get_logger().info(f"Off-path drift ({drift_d:.2f}m > {thresh:.2f}m); proactive rejoin")
+                    pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if ls_xy else []
+                    if not pts2:
+                        pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                     if pts2:
                         pts = pts2
                         last_replan_ts = time.monotonic()
@@ -2445,7 +2597,15 @@ class NeatoDriver(Node):
         self._send_line("#STOP_WHEELS")
         return GoalStatus.STATUS_ABORTED
 
-    def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None) -> dict:
+    def start_goal(
+        self,
+        x: float,
+        y: float,
+        yaw: float = 0.0,
+        has_yaw: bool = False,
+        goal_id: str = None,
+        line_start: list = None,
+    ) -> dict:
         if not self.engaged or not self.auto_mode or not self.sock:
             return {"success": False, "message": "Engage robot first"}
         gid = goal_id or f"g_{int(time.monotonic()*1000)}"
@@ -2456,7 +2616,14 @@ class NeatoDriver(Node):
             self.goal_cancel_ev.clear()
 
             def runner():
-                st = self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0)
+                st = self.execute_path_goal(
+                    float(x),
+                    float(y),
+                    yaw=float(yaw),
+                    has_yaw=bool(has_yaw),
+                    timeout_s=120.0,
+                    line_start=line_start,
+                )
                 if self.active_goal_id == gid:
                     self.nav_state = f"done:{st}"
 
@@ -2478,6 +2645,7 @@ class NeatoDriver(Node):
             float(data.get("yaw", 0.0)),
             bool(data.get("has_yaw", False)),
             data.get("id"),
+            line_start=data.get("line_start"),
         )
 
     def cancel_active_goal(self):
