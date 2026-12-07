@@ -34,7 +34,7 @@ static constexpr float MAX_ANG_VEL = 0.75f;
 static constexpr float MAX_LIN_ACCEL = 0.35f;
 static constexpr float MAX_ANG_ACCEL = 0.95f;
 static constexpr uint32_t DEADMAN_MS = 7000;
-static constexpr uint32_t LDS_COOLDOWN_MS = 800;
+static constexpr uint32_t LDS_COOLDOWN_MS = 450;
 static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
 static constexpr uint32_t ANALOG_IDLE_INTERVAL_MS = 1500;
 static constexpr uint32_t CHARGER_IDLE_INTERVAL_MS = 15000;
@@ -2042,7 +2042,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
   bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
-                 (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= LDS_COOLDOWN_MS));
+                 (last_lds_ms != 0 && fast_cycles_since_lds >= 2 && (now_ms - last_lds_ms >= LDS_COOLDOWN_MS));
   if (!suppress_lds && lds_due) {
     write_uart_line(uart, "GetLDSScan");
     wait_state = WAIT_LDS;
