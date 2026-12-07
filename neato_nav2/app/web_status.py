@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 
 from aiohttp import web
+import numpy as np
 from PIL import Image
 
 from coverage_planner import plan_coverage
@@ -551,6 +552,79 @@ class Nav2Manager:
             }
 
 
+class CleanedAreaTracker:
+    """Tracks cleaned world floor cells using Slugo's front D-brush footprint during a run."""
+
+    def __init__(self, meta: dict):
+        self.w = int(meta.get("width", 160))
+        self.h = int(meta.get("height", 160))
+        self.res = float(meta.get("resolution", 0.05))
+        origin = meta.get("origin") or [0.0, 0.0, 0.0]
+        self.ox = float(origin[0])
+        self.oy = float(origin[1])
+        self.grid = np.zeros((self.h, self.w), dtype=bool)
+        self._stamp_offsets = [
+            (lx, ly)
+            for lx in (0.055, 0.095, 0.135, 0.160)
+            for ly in (-0.140, -0.100, -0.060, -0.020, 0.020, 0.060, 0.100, 0.140)
+        ]
+
+    def _w2rc(self, wx: float, wy: float) -> tuple:
+        c = int(round((wx - self.ox) / self.res))
+        r = self.h - 1 - int(round((wy - self.oy) / self.res))
+        return (r, c)
+
+    def stamp_pose(self, x: float, y: float, th: float):
+        ct, st = math.cos(th), math.sin(th)
+        h, w, g = self.h, self.w, self.grid
+        for lx, ly in self._stamp_offsets:
+            wx = x + lx * ct - ly * st
+            wy = y + lx * st + ly * ct
+            r, c = self._w2rc(wx, wy)
+            if 0 <= r < h and 0 <= c < w:
+                g[r, c] = True
+
+    def is_brush_ahead_cleaned(self, x: float, y: float, th: float, lookahead_m: float = 0.45) -> bool:
+        ct, st = math.cos(th), math.sin(th)
+        steps = max(2, int(round(lookahead_m / 0.05)))
+        total = 0
+        cleaned = 0
+        for i in range(steps + 1):
+            lx = 0.08 + i * 0.05
+            for ly in (-0.12, 0.0, 0.12):
+                wx = x + lx * ct - ly * st
+                wy = y + lx * st + ly * ct
+                r, c = self._w2rc(wx, wy)
+                if 0 <= r < self.h and 0 <= c < self.w:
+                    total += 1
+                    if self.grid[r, c]:
+                        cleaned += 1
+        return total >= 6 and (cleaned / float(total)) >= 0.88
+
+    def is_segment_cleaned(self, x0: float, y0: float, x1: float, y1: float) -> bool:
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist < 0.85:
+            return False
+        tx, ty = (x1 - x0) / dist, (y1 - y0) / dist
+        nx, ny = -ty, tx
+        steps = max(3, int(round(dist / 0.05)))
+        total = 0
+        cleaned = 0
+        for i in range(steps + 1):
+            s = (i / float(steps)) * dist
+            bx, by = x0 + s * tx, y0 + s * ty
+            for lat in (-0.10, 0.0, 0.10):
+                r, c = self._w2rc(bx + lat * nx, by + lat * ny)
+                if 0 <= r < self.h and 0 <= c < self.w:
+                    total += 1
+                    if self.grid[r, c]:
+                        cleaned += 1
+        return total >= 12 and (cleaned / float(total)) >= 0.90
+
+    def cleaned_area_m2(self) -> float:
+        return round(int(np.count_nonzero(self.grid)) * self.res * self.res, 2)
+
+
 class CleanMissionRunner:
     """Executes multi-room boustrophedon cleaning missions using onboard smooth path following."""
 
@@ -564,6 +638,11 @@ class CleanMissionRunner:
         self.wp_index = 0
         self.wp_total = 0
         self.message = "Idle"
+        self._motors_desired_on = False
+        self._motors_last_change_ts = 0.0
+        self._cleaned_streak_ts = 0.0
+        self._eco_off_s = 0.0
+        self._eco_off_since = None
 
     def get_status(self) -> dict:
         with self.lock:
@@ -634,7 +713,15 @@ class CleanMissionRunner:
             self.thread.start()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
-    def _wait_nav_done(self, timeout_s: float = 65.0) -> str:
+    def _wait_nav_done(
+        self,
+        timeout_s: float = 65.0,
+        tracker: CleanedAreaTracker = None,
+        allow_eco: bool = False,
+        vacuum: bool = True,
+        brush: bool = True,
+        goal_xy: tuple = None,
+    ) -> str:
         time.sleep(0.25)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
@@ -644,6 +731,24 @@ class CleanMissionRunner:
             s = live["status"]
             if not s.get("engaged") or s.get("wheel_drops"):
                 return "fault"
+            pose = s.get("amcl") or s.get("odom")
+            if tracker is not None and pose and len(pose) >= 3:
+                px, py, pth = float(pose[0]), float(pose[1]), float(pose[2])
+                if int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100:
+                    tracker.stamp_pose(px, py, pth)
+                if allow_eco and (vacuum or brush):
+                    ahead_clean = tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.45)
+                    now_m = time.monotonic()
+                    if not ahead_clean:
+                        self._cleaned_streak_ts = 0.0
+                        if not self._motors_desired_on:
+                            self._set_clean_motors(True, vacuum, brush, reason="approaching uncleaned floor")
+                    elif self._motors_desired_on:
+                        if self._cleaned_streak_ts == 0.0:
+                            self._cleaned_streak_ts = now_m
+                        dist_goal = math.hypot(goal_xy[0] - px, goal_xy[1] - py) if goal_xy else 9.9
+                        if (now_m - self._cleaned_streak_ts) >= 1.8 and dist_goal >= 0.70:
+                            self._set_clean_motors(False, vacuum, brush, reason="traversing already-cleaned floor")
             st = str(live["nav_state"])
             if st.startswith("done:") or st == "cancelled":
                 return st
@@ -670,6 +775,42 @@ class CleanMissionRunner:
             self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
         if brush and (force or int(cur.get("brush_rpm", 0) or 0) < 100):
             self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
+
+    def _set_clean_motors(self, want_on: bool, vacuum: bool, brush: bool, reason: str = "", force: bool = False):
+        if not vacuum and not brush:
+            return
+        now = time.monotonic()
+        if want_on:
+            was_on = self._motors_desired_on
+            self._ensure_clean_motors(vacuum, brush, force=(force or not was_on))
+            if not was_on:
+                if self._eco_off_since is not None:
+                    self._eco_off_s += max(0.0, now - self._eco_off_since)
+                    self._eco_off_since = None
+                self._motors_desired_on = True
+                self._motors_last_change_ts = now
+                self._cleaned_streak_ts = 0.0
+                self.mgr.get_logger().info(f"[CLEAN_ECO] Motors ON ({reason})")
+        else:
+            if not force and not self._motors_desired_on:
+                return
+            if not force and self._motors_last_change_ts > 0.0 and (now - self._motors_last_change_ts) < 3.5:
+                return
+            was_on = self._motors_desired_on
+            try:
+                if self.mgr.is_running():
+                    self.mgr.call_driver("POST", "/internal/vacuum_off", timeout=6.0)
+                    self.mgr.call_driver("POST", "/internal/brush_off", timeout=6.0)
+            except Exception:
+                pass
+            if was_on or force:
+                if self._eco_off_since is None:
+                    self._eco_off_since = now
+                self._motors_desired_on = False
+                self._motors_last_change_ts = now
+                self._cleaned_streak_ts = 0.0
+                if was_on:
+                    self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
 
     def _needs_recharge(self, cur: dict, leg_start_ts: float) -> tuple:
         """Check whether battery fuel percentage or continuous leg runtime warrants mid-mission recharge."""
@@ -770,8 +911,9 @@ class CleanMissionRunner:
             return ("cancelled", leg_start_ts, False)
         if not ok:
             return ("error", reason, False)
-        self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
-        self._ensure_clean_motors(vacuum, brush, force=True)
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+        self._motors_desired_on = False
+        self._eco_off_since = None
         if seg_kind is not None:
             self.mgr.call_driver(
                 "POST",
@@ -793,6 +935,12 @@ class CleanMissionRunner:
         total_steps = max(1, self.wp_total)
         leg_start_ts = time.monotonic()
         recharge_cycles = 0
+        tracker = CleanedAreaTracker(self.mgr.meta)
+        self._motors_desired_on = False
+        self._motors_last_change_ts = 0.0
+        self._cleaned_streak_ts = 0.0
+        self._eco_off_s = 0.0
+        self._eco_off_since = None
         try:
             if self.mgr.error_state:
                 self.mgr.clear_error()
@@ -847,11 +995,12 @@ class CleanMissionRunner:
                     leg_start_ts = rc_val
 
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+                self._set_clean_motors(False, vacuum, brush, reason=f"transit to {zname}", force=True)
                 entered = False
                 if entry is not None:
                     self._set_msg(f"Transiting to {zname} wall edge...")
                     self.mgr.send_nav_goal(entry["x"], entry["y"], entry["yaw"], has_yaw=True)
-                    st = self._wait_nav_done(timeout_s=90.0)
+                    st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
                     step_done += 1
                     with self.lock:
                         self.wp_index = step_done
@@ -862,16 +1011,32 @@ class CleanMissionRunner:
                     if st == "done:4":
                         entered = True
                         self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
-                        self._ensure_clean_motors(vacuum, brush, force=True)
+                        self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}", force=True)
                         perim = float(entry.get("perimeter_m", 10.0) or 10.0)
                         max_m = min(22.0, max(6.0, perim * 1.15))
                         self._set_msg(f"Wall-following {zname} (10mm abeam)...")
-                        er = self.mgr.call_driver(
-                            "POST",
-                            "/internal/edge_follow",
-                            {"max_m": round(max_m, 2), "max_s": 75.0, "polygon": zp.get("polygon"), "label": zname},
-                            timeout=90.0,
-                        )
+                        edge_stop_ev = threading.Event()
+                        def _stamp_edge():
+                            while not edge_stop_ev.wait(0.4):
+                                try:
+                                    es = self.mgr.get_live_state()["status"]
+                                    ep = es.get("amcl") or es.get("odom")
+                                    if ep and len(ep) >= 3 and (int(es.get("vac_rpm") or 0) >= 300 or int(es.get("brush_rpm") or 0) >= 100):
+                                        tracker.stamp_pose(float(ep[0]), float(ep[1]), float(ep[2]))
+                                except Exception:
+                                    pass
+                        edge_th = threading.Thread(target=_stamp_edge, daemon=True)
+                        edge_th.start()
+                        try:
+                            er = self.mgr.call_driver(
+                                "POST",
+                                "/internal/edge_follow",
+                                {"max_m": round(max_m, 2), "max_s": 75.0, "polygon": zp.get("polygon"), "label": zname},
+                                timeout=90.0,
+                            )
+                        finally:
+                            edge_stop_ev.set()
+                            edge_th.join(timeout=1.5)
                         if er.get("motion"):
                             room_metrics.append(er["motion"])
                         self.mgr.get_logger().info(f"{zname} wall-follow result: {er.get('message')}")
@@ -888,7 +1053,7 @@ class CleanMissionRunner:
                         wp0 = stripes[cand]
                         self._set_msg(f"Transiting to {zname} stripes...")
                         self.mgr.send_nav_goal(wp0["x"], wp0["y"], wp0["yaw"], has_yaw=False)
-                        st = self._wait_nav_done(timeout_s=90.0)
+                        st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
                         if st == "done:4":
                             entered = True
                             break
@@ -905,7 +1070,6 @@ class CleanMissionRunner:
 
                 if floops:
                     self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
-                    self._ensure_clean_motors(vacuum, brush, force=False)
                     self.mgr.call_driver(
                         "POST",
                         "/internal/diagnostics/segment_start",
@@ -942,12 +1106,25 @@ class CleanMissionRunner:
                                 if did_rc:
                                     recharge_cycles += 1
                                     leg_start_ts = rc_val
+                                    cur = self.mgr.get_live_state()["status"]
+                                c_pose = cur.get("amcl") or cur.get("odom") or [wpt["x"], wpt["y"], 0.0]
+                                if tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wpt["x"], wpt["y"]):
+                                    self._set_clean_motors(False, vacuum, brush, reason=f"re-traversing cleaned floor in {zname}")
+                                elif not self._motors_desired_on:
+                                    self._set_clean_motors(True, vacuum, brush, reason=f"furniture {zname}")
                                 step_done += 1
                                 with self.lock:
                                     self.wp_index = step_done
                                     self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
                                 self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False)
-                                st = self._wait_nav_done(timeout_s=45.0)
+                                st = self._wait_nav_done(
+                                    timeout_s=45.0,
+                                    tracker=tracker,
+                                    allow_eco=True,
+                                    vacuum=vacuum,
+                                    brush=brush,
+                                    goal_xy=(wpt["x"], wpt["y"]),
+                                )
                                 if st == "cancelled":
                                     final_state = "cancelled"
                                     final_msg = f"Stopped during {zname} furniture (cancelled)"
@@ -969,7 +1146,6 @@ class CleanMissionRunner:
                     continue
 
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
-                self._ensure_clean_motors(vacuum, brush, force=(z_idx == 0))
                 self.mgr.call_driver(
                     "POST",
                     "/internal/diagnostics/segment_start",
@@ -1016,9 +1192,11 @@ class CleanMissionRunner:
                                 final_state = "fault"
                                 final_msg = f"Stopped during {zname} (fault)"
                                 return
-                            self._ensure_clean_motors(vacuum, brush, force=True)
-                        else:
-                            self._ensure_clean_motors(vacuum, brush, force=False)
+                        c_pose = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
+                        if tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wp["x"], wp["y"]):
+                            self._set_clean_motors(False, vacuum, brush, reason=f"re-traversing cleaned floor in {zname}")
+                        elif not self._motors_desired_on:
+                            self._set_clean_motors(True, vacuum, brush, reason=f"clean {zname}", force=(z_idx == 0 and idx == 0))
 
                         step_done += 1
                         with self.lock:
@@ -1026,7 +1204,14 @@ class CleanMissionRunner:
                             self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
 
                         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False)
-                        st = self._wait_nav_done(timeout_s=75.0)
+                        st = self._wait_nav_done(
+                            timeout_s=75.0,
+                            tracker=tracker,
+                            allow_eco=True,
+                            vacuum=vacuum,
+                            brush=brush,
+                            goal_xy=(wp["x"], wp["y"]),
+                        )
                         if st == "done:4":
                             consec_fail = 0
                             idx += 1
@@ -1109,6 +1294,9 @@ class CleanMissionRunner:
                 else:
                     fault_code = "ROBOT_FAULT"
 
+            if self._eco_off_since is not None:
+                self._eco_off_s += max(0.0, time.monotonic() - self._eco_off_since)
+                self._eco_off_since = None
             ended_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             self.mgr.diag.save_run({
                 "run_id": run_id,
@@ -1124,6 +1312,8 @@ class CleanMissionRunner:
                 "battery_start_pct": battery_start_pct,
                 "battery_end_pct": float(self.mgr.latest_status.get("fuel_pct") or 0.0),
                 "recharge_cycles": recharge_cycles,
+                "cleaned_area_m2": tracker.cleaned_area_m2(),
+                "eco_motor_off_s": round(self._eco_off_s, 1),
                 "room_metrics": room_metrics,
                 "overall_motion": overall,
             })
