@@ -549,6 +549,7 @@ class ZonesManager:
     def clear_dividers(self, meta: dict, map_pgm: str = "/data/maps/map.pgm") -> list:
         with self.lock:
             self.data["room_dividers"] = []
+            self.data["room_labels"] = []
             return self.recompute_rooms(meta, map_pgm)
 
     def rename_room(self, room_id: str, new_name: str, color: str = None) -> dict:
@@ -556,9 +557,13 @@ class ZonesManager:
         if not clean_name:
             raise ValueError("Room name cannot be empty")
         with self.lock:
+            zones_list = self.data.get("cleaning_zones") or []
+            other_ids = {z["id"] for z in zones_list if z["id"] != room_id}
+            new_id = self._unique_id(_slugify(clean_name, "room"), other_ids)
             updated = None
-            for z in self.data.get("cleaning_zones") or []:
+            for z in zones_list:
                 if z["id"] == room_id:
+                    z["id"] = new_id
                     z["name"] = clean_name
                     if color:
                         z["color"] = color
@@ -568,6 +573,7 @@ class ZonesManager:
                 raise KeyError(f"Room '{room_id}' not found")
             for lbl in self.data.get("room_labels") or []:
                 if lbl.get("id") == room_id:
+                    lbl["id"] = new_id
                     lbl["name"] = clean_name
                     if color:
                         lbl["color"] = color

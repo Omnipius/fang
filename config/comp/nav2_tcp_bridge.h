@@ -25,6 +25,10 @@ static const char *const TAG = "nav2_bridge";
 
 // Physical & slew-rate parameters (Neato Botvac Gen3 / D3-D7)
 static constexpr float WHEEL_BASE_M = 0.255f;
+static constexpr float D_FRONT_X = 0.162f;       // Flat front bumper ahead of axle
+static constexpr float D_HALF_W = 0.168f;        // Half-width of flat front & sides
+static constexpr float D_REAR_R = 0.162f;        // Rounded rear semicircle radius
+static constexpr float D_CORNER_SWING_R = 0.233f;  // hypot(D_FRONT_X, D_HALF_W)
 static constexpr float MAX_LIN_VEL = 0.22f;
 static constexpr float MAX_ANG_VEL = 0.75f;
 static constexpr float MAX_LIN_ACCEL = 0.35f;
@@ -1057,9 +1061,26 @@ inline bool find_carrot(float mx, float my, float lookahead, float &cx, float &c
   return true;
 }
 
+inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
+  float fx = D_FRONT_X + (half_w_eff - D_HALF_W);
+  if (fx < 0.145f) fx = 0.145f;
+  float rr = D_REAR_R + (half_w_eff - D_HALF_W);
+  if (rr < 0.145f) rr = 0.145f;
+  if (lx >= 0.0f) {
+    float ay = fabsf(ly);
+    float dx = lx - fx;
+    float dy = ay - half_w_eff;
+    if (dx <= 0.0f && dy <= 0.0f) {
+      return fmaxf(dx, dy);
+    }
+    return hypotf(fmaxf(0.0f, dx), fmaxf(0.0f, dy));
+  }
+  return hypotf(lx, ly) - rr;
+}
+
 inline float eval_arc_clearance(float v, float w, float half_w, float look_s) {
   float min_clr = 9.9f;
-  float rx[4], ry[4];
+  float rx[4], ry[4], rc[4], rs[4];
   float x = 0.0f, y = 0.0f, th = 0.0f;
   float dt_s = look_s * 0.25f;
   for (int k = 0; k < 4; ++k) {
@@ -1069,16 +1090,23 @@ inline float eval_arc_clearance(float v, float w, float half_w, float look_s) {
     th += w * dt_s;
     rx[k] = x;
     ry[k] = y;
+    rc[k] = cosf(th);
+    rs[k] = sinf(th);
   }
+  bool full_ring = (fabsf(w) > 0.05f || v < 0.0f);
   for (int b = 0; b < 72; ++b) {
-    if (b > 9 && b < 63) continue;
+    if (!full_ring && b > 15 && b < 57) continue;
     float r = lds_ring[b];
     if (r >= 1.25f || r < 0.15f) continue;
     float ang = (b * 5.0f + 2.5f) * 0.0174532925f;
     float px = r * cosf(ang);
     float py = r * sinf(ang);
     for (int k = 0; k < 4; ++k) {
-      float clr = hypotf(px - rx[k], py - ry[k]) - half_w;
+      float dx = px - rx[k];
+      float dy = py - ry[k];
+      float lx = rc[k] * dx + rs[k] * dy;
+      float ly = -rs[k] * dx + rc[k] * dy;
+      float clr = d_shape_clearance(lx, ly, half_w);
       if (clr < min_clr) min_clr = clr;
     }
   }
@@ -1163,6 +1191,14 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       w_t = (yaw_err >= 0.0f) ? mag : -mag;
       float t_est = rot_rem_yaw / mag;
       horizon_s = fminf(1.2f, fmaxf(0.05f, t_est * 0.85f));
+      if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
+        if (eval_arc_clearance(0.0f, w_t, D_HALF_W, 0.50f) < 0.012f &&
+            eval_arc_clearance(-0.065f, 0.0f, D_HALF_W, 0.45f) >= 0.020f) {
+          v_t = -0.065f;
+          w_t = 0.0f;
+          horizon_s = 0.45f;
+        }
+      }
     }
   } else if (ctrl_mode == MODE_DOCK_BACK) {
     if (dock_seat_stage == 2) {
@@ -1238,6 +1274,14 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             float mag = clampf(1.5f * fabsf(yaw_err), 0.22f, 0.65f);
             w_t = (yaw_err >= 0.0f) ? mag : -mag;
             horizon_s = fminf(1.0f, fmaxf(0.18f, (fabsf(yaw_err) / mag) * 0.90f));
+            if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
+              if (eval_arc_clearance(0.0f, w_t, D_HALF_W, 0.50f) < 0.012f &&
+                  eval_arc_clearance(-0.065f, 0.0f, D_HALF_W, 0.45f) >= 0.020f) {
+                v_t = -0.065f;
+                w_t = 0.0f;
+                horizon_s = 0.45f;
+              }
+            }
           }
         } else {
           ctrl_mode = MODE_IDLE;
@@ -1267,6 +1311,23 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               : clampf(1.3f * fabsf(herr), 0.22f, 0.60f);
           w_t = (herr >= 0.0f) ? mag : -mag;
           horizon_s = fminf(1.2f, fmaxf(0.20f, (fabsf(herr) / mag) * 0.90f));
+          if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
+            float rot_clr = eval_arc_clearance(0.0f, w_t, D_HALF_W, 0.50f);
+            if (rot_clr < 0.012f) {
+              if (eval_arc_clearance(-0.065f, 0.0f, D_HALF_W, 0.45f) >= 0.020f) {
+                v_t = -0.065f;
+                w_t = 0.0f;
+                horizon_s = 0.45f;
+              } else if (fabsf(herr) > 2.2f && eval_arc_clearance(0.0f, -w_t, D_HALF_W, 0.50f) >= 0.025f) {
+                w_t = -w_t;
+              } else if (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000)) {
+                obstacle_cooldown_ms = now_ms;
+                ctrl_mode = MODE_IDLE;
+                immediate_stop = true;
+                emit_frame("#E OBSTACLE\x1A");
+              }
+            }
+          }
         } else {
           float L_eff = fmaxf(0.25f, hypotf(lx, ly));
           float kappa = (2.0f * ly) / (L_eff * L_eff);
@@ -1395,6 +1456,14 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           v_t = 0.0f;
           w_t = 0.40f;
           horizon_s = 0.95f;
+          if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
+            if (eval_arc_clearance(0.0f, 0.40f, D_HALF_W, 0.45f) < 0.010f &&
+                eval_arc_clearance(-0.060f, 0.0f, D_HALF_W, 0.40f) >= 0.020f) {
+              v_t = -0.060f;
+              w_t = 0.12f;
+              horizon_s = 0.40f;
+            }
+          }
         }
       }
       if (!edge_corner_turning) {

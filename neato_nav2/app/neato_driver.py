@@ -1348,6 +1348,19 @@ class NeatoDriver(Node):
         except Exception:
             pass
 
+    def _front_corner_tight(self, thresh_m: float = 0.245) -> bool:
+        """True if multiple front-hemisphere LIDAR rays sit inside D-corner swing radius."""
+        ranges = self.last_ranges
+        tight = 0
+        for deg in range(360):
+            if deg <= 75 or deg >= 285:
+                r = ranges[deg]
+                if 0.16 <= r < thresh_m:
+                    tight += 1
+                    if tight >= 2:
+                        return True
+        return False
+
     def _escape_open_space(self, prefer_back: bool = True) -> bool:
         """Scan 8 LIDAR sectors and drive toward the clearest direction."""
         if not self.engaged or not self.auto_mode or not self.sock or self.wheel_drops:
@@ -1398,6 +1411,12 @@ class NeatoDriver(Node):
             f"Recovery escape: turning {math.degrees(rel):+.0f}deg (min={sector_min[best_sec]:.2f}m, clr={sector_clear[best_sec]:.2f}m) -> +{move_mm}mm"
         )
         if abs(rel) > 0.15:
+            if self._front_corner_tight(0.245) and sector_min.get(180, 0.0) > 0.26:
+                self.get_logger().info("D-corner tight before escape rotation -> backing 90mm first")
+                self.move_done_ev.clear()
+                self._send_line("#MOVE -90 70")
+                self.move_done_ev.wait(timeout=4.0)
+                self._wait_fresh_scan(timeout=2.0)
             self.rotate_done_ev.clear()
             self._send_line(f"#ROTATE_REL {rel:.4f}")
             self.rotate_done_ev.wait(timeout=5.0)
@@ -1411,6 +1430,19 @@ class NeatoDriver(Node):
         """Perform small +/-0.60 rad sweeps with fresh scans to refresh AMCL and clear costmaps."""
         if not self.engaged or not self.auto_mode or not self.sock or self.wheel_drops:
             return
+        if self._front_corner_tight(0.245):
+            rear_vals = [self.last_ranges[d] for d in range(155, 206) if 0.16 <= self.last_ranges[d] <= 5.05]
+            rear_min = min(rear_vals) if rear_vals else 0.0
+            if rear_min > 0.28:
+                self.get_logger().info("D-corner tight before spin relocalize -> backing 90mm first")
+                self.move_done_ev.clear()
+                self._send_line("#MOVE -90 70")
+                self.move_done_ev.wait(timeout=4.0)
+                self._wait_fresh_scan(timeout=2.0)
+            else:
+                self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
+                self._clear_costmaps()
+                return
         self.get_logger().info("Recovery spin relocalization (+/-0.60 rad)")
         for ang in (0.60, -0.60):
             self.rotate_done_ev.clear()

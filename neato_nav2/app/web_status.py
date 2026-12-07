@@ -1577,11 +1577,29 @@ function draw() {
     const [sx, sy] = worldToCanvas(pt[0], pt[1]);
     ctx.fillRect(sx-1.5, sy-1.5, 3, 3);
   }
+  const cth = Math.cos(th), sth = Math.sin(th);
+  const botPt = (lx, ly) => worldToCanvas(p[0] + lx*cth - ly*sth, p[1] + lx*sth + ly*cth);
+  const hull = [
+    [0.162, 0.145], [0.162, -0.145], [0.145, -0.168], [0.0, -0.168],
+    [-0.062, -0.150], [-0.115, -0.115], [-0.150, -0.062], [-0.162, 0.0],
+    [-0.150, 0.062], [-0.115, 0.115], [-0.062, 0.150], [0.0, 0.168], [0.145, 0.168]
+  ];
+  ctx.save(); ctx.beginPath();
+  hull.forEach((pt, i) => { const [hx, hy] = botPt(pt[0], pt[1]); if(i===0) ctx.moveTo(hx,hy); else ctx.lineTo(hx,hy); });
+  ctx.closePath();
+  ctx.fillStyle = '#f43f5e'; ctx.fill();
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+  const brush = [[0.085, 0.135], [0.135, 0.135], [0.135, -0.135], [0.085, -0.135]];
+  ctx.beginPath();
+  brush.forEach((pt, i) => { const [bx, by] = botPt(pt[0], pt[1]); if(i===0) ctx.moveTo(bx,by); else ctx.lineTo(bx,by); });
+  ctx.closePath();
+  ctx.fillStyle = '#38bdf8'; ctx.fill();
   const [rx, ry] = worldToCanvas(p[0], p[1]);
-  ctx.fillStyle = '#f43f5e'; ctx.beginPath(); ctx.arc(rx, ry, 7, 0, Math.PI*2); ctx.fill();
-  const [ax, ay] = worldToCanvas(p[0] + 0.35*Math.cos(th), p[1] + 0.35*Math.sin(th));
-  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5;
+  ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(rx, ry, 2.2, 0, Math.PI*2); ctx.fill();
+  const [ax, ay] = botPt(0.24, 0.0);
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
   ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(ax, ay); ctx.stroke();
+  ctx.restore();
 }
 init();
 </script></body></html>

@@ -12,21 +12,44 @@ from PIL import Image, ImageDraw
 
 from map_cleaner import _dp_simplify_closed, _morph, _trace_boundary_polygons
 
+NEATO_FRONT_X = 0.162
+NEATO_HALF_W = 0.168
+NEATO_CORNER_SWING_R = 0.233
+NEATO_BRUSH_OFFSET_X = 0.105
 
-def _disk_erosion(mask: np.ndarray, radius_cells: int) -> np.ndarray:
+
+def _disk_erosion(mask: np.ndarray, radius_cells: float) -> np.ndarray:
     """Erode a boolean 2D grid by a Euclidean disk structuring element."""
-    r = int(radius_cells)
-    if r <= 0:
+    rf = float(radius_cells)
+    if rf <= 0.0:
         return mask.copy()
+    r = int(math.ceil(rf))
     h, w = mask.shape
     padded = np.pad(mask, r, mode="constant", constant_values=False)
     eroded = np.ones((h, w), dtype=bool)
-    r2 = r * r
+    r2 = rf * rf + 1e-6
     for dy in range(-r, r + 1):
         for dx in range(-r, r + 1):
             if dx * dx + dy * dy <= r2:
                 eroded &= padded[r + dy : r + dy + h, r + dx : r + dx + w]
     return eroded
+
+
+def _disk_dilation(mask: np.ndarray, radius_cells: float) -> np.ndarray:
+    """Dilate a boolean 2D grid by a fractional Euclidean disk structuring element."""
+    rf = float(radius_cells)
+    if rf <= 0.0:
+        return mask.copy()
+    r = int(math.ceil(rf))
+    h, w = mask.shape
+    padded = np.pad(mask, r, mode="constant", constant_values=False)
+    out = np.zeros((h, w), dtype=bool)
+    r2 = rf * rf + 1e-6
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dx * dx + dy * dy <= r2:
+                out |= padded[r + dy : r + dy + h, r + dx : r + dx + w]
+    return out
 
 
 def _keep_reachable_component(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
@@ -500,6 +523,7 @@ def _plan_stripes_for_angle(
     theta: float,
     lane_step: int,
     start_rc: tuple,
+    leg_blocked: np.ndarray = None,
 ) -> dict:
     """Boustrophedon cellular decomposition & obstacle-free stripe routing at wall-aligned theta."""
     rows, cols = np.where(cleanable)
@@ -545,6 +569,18 @@ def _plan_stripes_for_angle(
             line[in_bounds] = cleanable[rs[in_bounds], cs[in_bounds]]
             cur_lane = []
             for a, b in _extract_runs(line, min_cells=min_cells):
+                if leg_blocked is not None and (b - a) >= 5:
+                    def _adj_leg(rr: int, cc: int) -> bool:
+                        for dr in (-1, 0, 1):
+                            for dc in (-1, 0, 1):
+                                nr, nc = rr + dr, cc + dc
+                                if 0 <= nr < h and 0 <= nc < w and leg_blocked[nr, nc]:
+                                    return True
+                        return False
+                    if _adj_leg(int(rs[a]), int(cs[a])):
+                        a += 1
+                    if (b - a) >= 4 and _adj_leg(int(rs[b]), int(cs[b])):
+                        b -= 1
                 p0 = (float(rs[a]), float(cs[a]))
                 p1 = (float(rs[b]), float(cs[b]))
                 rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
@@ -679,10 +715,11 @@ def _choose_min_turn_stripes(
     ox: float,
     oy: float,
     h: int,
+    leg_blocked: np.ndarray = None,
 ) -> dict:
     """Evaluate the two wall-aligned orthogonal directions and choose the one with fewest U-turns."""
     angles = _room_orthogonal_angles(poly, res, ox, oy, h)
-    cands = [_plan_stripes_for_angle(cleanable, safe_nav, th, lane_step, start_rc) for th in angles]
+    cands = [_plan_stripes_for_angle(cleanable, safe_nav, th, lane_step, start_rc, leg_blocked=leg_blocked) for th in angles]
     cands = [c for c in cands if c["pts"]]
     if not cands:
         return {"pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
@@ -702,7 +739,7 @@ def plan_coverage(
     perimeter_pass: bool = True,
     edge_clearance_m: float = 0.16,
     display_pgm: str = None,
-    leg_clearance_m: float = 0.16,
+    leg_clearance_m: float = 0.175,
 ) -> dict:
     """Compute perimeter + boustrophedon coverage waypoints avoiding walls, Keep-Outs, and legs."""
     if not selected_zones:
@@ -744,14 +781,14 @@ def plan_coverage(
 
     clearance_cells = max(1, int(round(wall_clearance_m / res)))
     edge_cells = max(1, int(round(edge_clearance_m / res)))
-    leg_cells = max(1, int(round(leg_clearance_m / res)))
+    leg_cells = max(1.0, float(leg_clearance_m) / res)
     start_rc = (
         h - 1 - int(round((float(start_xy[1]) - oy) / res)),
         int(round((float(start_xy[0]) - ox) / res)),
     )
     safe_walls = _keep_reachable_component(_disk_erosion(free, clearance_cells), start_rc)
     edge_safe_walls = _keep_reachable_component(_disk_erosion(free, edge_cells), start_rc)
-    leg_blocked = _morph(legs_occ, leg_cells, False, True) if np.any(legs_occ) else np.zeros_like(free, dtype=bool)
+    leg_blocked = _disk_dilation(legs_occ, leg_cells) if np.any(legs_occ) else np.zeros_like(free, dtype=bool)
     safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
     edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
@@ -811,7 +848,7 @@ def plan_coverage(
                 h - 1 - int(round((cur_xy[1] - oy) / res)),
                 int(round((cur_xy[0] - ox) / res)),
             )
-            chosen = _choose_min_turn_stripes(cleanable, safe, z["polygon"], lane_step, cur_rc, res, ox, oy, h)
+            chosen = _choose_min_turn_stripes(cleanable, safe, z["polygon"], lane_step, cur_rc, res, ox, oy, h, leg_blocked=leg_blocked)
             for rr, cc in chosen["pts"]:
                 zone_stripe_pts.append((rr, cc, z["id"], z["name"], "stripe"))
             sweep_info = {
