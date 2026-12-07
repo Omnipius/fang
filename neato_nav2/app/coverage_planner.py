@@ -10,6 +10,8 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw
 
+from map_cleaner import _trace_boundary_polygons
+
 
 def _disk_erosion(mask: np.ndarray, radius_cells: int) -> np.ndarray:
     """Erode a boolean 2D grid by a Euclidean disk structuring element."""
@@ -138,53 +140,48 @@ def _simplify_polyline(pts: list, epsilon_cells: float = 2.8, min_step_cells: fl
     return out
 
 
-def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7) -> list:
-    """Trace an ordered, simplified perimeter contour of mask."""
+def _corner_loop_to_mask_walk(corner_loop: list, mask: np.ndarray) -> list:
+    """Map boundary pixel-corner vertices cleanly onto interior border pixels of mask."""
     h, w = mask.shape
-    padded = np.pad(mask, 1, mode="constant", constant_values=False)
-    border = mask & (
-        (~padded[0:h, 1 : w + 1])
-        | (~padded[2 : h + 2, 1 : w + 1])
-        | (~padded[1 : h + 1, 0:w])
-        | (~padded[1 : h + 1, 2 : w + 2])
-    )
-    br, bc = np.where(border)
-    if len(br) == 0:
+    walk = []
+    for cx, cy in corner_loop:
+        adj = [
+            (r, c)
+            for r in (cy - 1, cy)
+            for c in (cx - 1, cx)
+            if 0 <= r < h and 0 <= c < w and mask[r, c]
+        ]
+        if not adj:
+            rr = min(h - 1, max(0, int(round(cy))))
+            cc = min(w - 1, max(0, int(round(cx))))
+            pt = (rr, cc)
+        else:
+            rr = int(round(sum(p[0] for p in adj) / float(len(adj))))
+            cc = int(round(sum(p[1] for p in adj) / float(len(adj))))
+            pt = (rr, cc) if mask[rr, cc] else adj[0]
+        if not walk or pt != walk[-1]:
+            walk.append(pt)
+    if len(walk) >= 2 and walk[0] == walk[-1]:
+        walk.pop()
+    return walk
+
+
+def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7) -> list:
+    """Trace an ordered, simplified perimeter contour of mask without cross-room jumps."""
+    h, w = mask.shape
+    polys = _trace_boundary_polygons(mask)
+    if not polys:
         return []
-
-    remaining = set(zip(br.tolist(), bc.tolist()))
-    sr, sc = start_rc
-    cur = min(remaining, key=lambda p: (p[0] - sr) ** 2 + (p[1] - sc) ** 2)
-    walk = [cur]
-    remaining.remove(cur)
-
-    while remaining:
-        cr, cc = cur
-        best_n = None
-        best_d2 = 999999
-        for dr in (-1, 0, 1):
-            for dc in (-1, 0, 1):
-                if dr == 0 and dc == 0:
-                    continue
-                nb = (cr + dr, cc + dc)
-                if nb in remaining:
-                    d2 = dr * dr + dc * dc
-                    if d2 < best_d2:
-                        best_d2 = d2
-                        best_n = nb
-        if best_n is None:
-            cand = min(remaining, key=lambda p: (p[0] - cr) ** 2 + (p[1] - cc) ** 2)
-            if (cand[0] - cr) ** 2 + (cand[1] - cc) ** 2 > 16:
-                break
-            best_n = cand
-        walk.append(best_n)
-        remaining.remove(best_n)
-        cur = best_n
-
+    polys.sort(key=len, reverse=True)
+    walk = _corner_loop_to_mask_walk(polys[0], mask)
     if len(walk) < 3:
         return walk
 
-    simplified = _simplify_polyline(walk, epsilon_cells=2.8, min_step_cells=float(stride_cells))
+    sr, sc = int(round(start_rc[0])), int(round(start_rc[1]))
+    best_i = min(range(len(walk)), key=lambda i: (walk[i][0] - sr) ** 2 + (walk[i][1] - sc) ** 2)
+    walk = walk[best_i:] + walk[:best_i]
+
+    simplified = _simplify_polyline(walk, epsilon_cells=1.5, min_step_cells=max(4.0, float(stride_cells) * 0.6))
     if len(simplified) >= 3 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) >= 2.0:
         simplified.append(simplified[0])
     return simplified
@@ -455,45 +452,35 @@ def _extract_furniture_loops(
         if len(comp) * res * res < min_area_m2:
             continue
 
-        ring = set()
+        hole_mask = np.zeros_like(interior, dtype=bool)
         for r, c in comp:
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    nr, nc = r + dr, c + dc
-                    if 0 <= nr < hh and 0 <= nc < ww and edge_cleanable[nr, nc]:
-                        ring.add((nr, nc))
-        if len(ring) < 6:
+            hole_mask[r, c] = True
+        polys = _trace_boundary_polygons(hole_mask)
+        if not polys:
             continue
-
-        cur = min(ring)
-        walk = [cur]
-        ring.remove(cur)
-        while ring:
-            cr, cc = cur
-            best_n = None
-            best_d2 = 999999
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    if dr == 0 and dc == 0:
-                        continue
-                    nb = (cr + dr, cc + dc)
-                    if nb in ring:
-                        d2 = dr * dr + dc * dc
-                        if d2 < best_d2:
-                            best_d2 = d2
-                            best_n = nb
-            if best_n is None:
-                cand = min(ring, key=lambda p: (p[0] - cr) ** 2 + (p[1] - cc) ** 2)
-                if (cand[0] - cr) ** 2 + (cand[1] - cc) ** 2 > 16:
-                    break
-                best_n = cand
-            walk.append(best_n)
-            ring.remove(best_n)
-            cur = best_n
+        polys.sort(key=len, reverse=True)
+        # Map hole boundary corners to the adjacent walkable edge_cleanable pixels around the obstacle
+        walk = []
+        for cx, cy in polys[0]:
+            adj = [
+                (rr, cc)
+                for rr in (cy - 1, cy)
+                for cc in (cx - 1, cx)
+                if 0 <= rr < hh and 0 <= cc < ww and edge_cleanable[rr, cc]
+            ]
+            if not adj:
+                continue
+            rr = int(round(sum(p[0] for p in adj) / float(len(adj))))
+            cc = int(round(sum(p[1] for p in adj) / float(len(adj))))
+            pt = (rr, cc) if edge_cleanable[rr, cc] else adj[0]
+            if not walk or pt != walk[-1]:
+                walk.append(pt)
+        if len(walk) >= 2 and walk[0] == walk[-1]:
+            walk.pop()
 
         if len(walk) < 4:
             continue
-        simp = _simplify_polyline(walk, epsilon_cells=2.0, min_step_cells=float(stride_cells))
+        simp = _simplify_polyline(walk, epsilon_cells=1.0, min_step_cells=min(2.5, float(stride_cells)))
         if len(simp) < 3:
             continue
 

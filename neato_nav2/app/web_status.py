@@ -1279,7 +1279,7 @@ async function saveMap() {
 async function callApi(url, body=null, method='POST') {
   const opt = body ? {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {method};
   const r = await (await fetch(url, opt)).json();
-  document.getElementById('foot').innerText = r.message || JSON.stringify(r);
+  if (r && r.message) document.getElementById('foot').innerText = r.message;
   poll();
   return r;
 }
@@ -1371,10 +1371,8 @@ async function previewClean() {
   const ids = Array.from(selectedRooms);
   const res = await callApi('api/preview_coverage', {zone_ids: ids});
   preview = res;
-  if (res.stats) {
-    document.getElementById('preview_stats').innerText =
-      `Sweep: ${res.stats.waypoint_count} pts, ${res.stats.est_length_m} m, ${res.stats.cleanable_area_m2} m^2`;
-  }
+  document.getElementById('preview_stats').innerText = '';
+  document.getElementById('foot').innerText = 'Route preview updated on map.';
   draw();
 }
 async function startClean(all) {
