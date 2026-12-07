@@ -190,7 +190,7 @@ def _corner_loop_to_mask_walk(corner_loop: list, mask: np.ndarray) -> list:
 
 
 def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7) -> list:
-    """Trace an ordered, simplified perimeter contour of mask without cross-room jumps."""
+    """Trace an ordered, world-CCW simplified perimeter contour of mask without cross-room jumps."""
     h, w = mask.shape
     polys = _trace_boundary_polygons(mask)
     if not polys:
@@ -200,14 +200,29 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7)
     if len(walk) < 3:
         return walk
 
+    # Enforce counter-clockwise (CCW) winding in world (x=+c, y=-r) coordinates
+    n = len(walk)
+    area2 = sum(
+        walk[(i + 1) % n][1] * walk[i][0] - walk[i][1] * walk[(i + 1) % n][0]
+        for i in range(n)
+    )
+    if area2 < 0:
+        walk.reverse()
+
     sr, sc = int(round(start_rc[0])), int(round(start_rc[1]))
     best_i = min(range(len(walk)), key=lambda i: (walk[i][0] - sr) ** 2 + (walk[i][1] - sc) ** 2)
     walk = walk[best_i:] + walk[:best_i]
 
-    simplified = _dp_simplify_closed(walk, eps=0.8)
-    if len(simplified) >= 3 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) >= 1.5:
-        simplified.append(simplified[0])
-    return simplified
+    simplified = _dp_simplify_closed(walk, eps=1.2)
+    filtered = [simplified[0]]
+    for pt in simplified[1:]:
+        if math.hypot(pt[0] - filtered[-1][0], pt[1] - filtered[-1][1]) >= 4.0:
+            filtered.append(pt)
+    if len(filtered) >= 3 and math.hypot(filtered[0][0] - filtered[-1][0], filtered[0][1] - filtered[-1][1]) >= 1.5:
+        filtered.append(filtered[0])
+    elif len(filtered) >= 3:
+        filtered[-1] = filtered[0]
+    return filtered if len(filtered) >= 4 else simplified
 
 
 def _find_edge_entry(
@@ -737,7 +752,7 @@ def plan_coverage(
     wall_clearance_m: float = 0.20,
     start_xy: tuple = (0.0, 0.0),
     perimeter_pass: bool = True,
-    edge_clearance_m: float = 0.16,
+    edge_clearance_m: float = 0.20,
     display_pgm: str = None,
     leg_clearance_m: float = 0.175,
 ) -> dict:
@@ -949,6 +964,7 @@ def plan_coverage(
             "zone_name": z["name"],
             "polygon": z["polygon"],
             "edge_entry": edge_entry,
+            "edge_waypoints": _to_world_wps(z_edge),
             "furniture_edge_waypoints": [_to_world_wps(fl) for fl in floops],
             "sweep_angle_deg": s_info["angle_deg"],
             "run_count": s_info["num_runs"],

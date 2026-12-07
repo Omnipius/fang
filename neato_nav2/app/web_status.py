@@ -739,7 +739,7 @@ class CleanMissionRunner:
         total_wps = sum(
             len(zp.get("stripe_waypoints", []))
             + sum(len(fl) for fl in (zp.get("furniture_edge_waypoints") or []))
-            + (1 if zp.get("edge_entry") else 0)
+            + len(zp.get("edge_waypoints") or [])
             for zp in zone_plans
         )
         if total_wps == 0:
@@ -1053,7 +1053,7 @@ class CleanMissionRunner:
 
             for z_idx, zp in enumerate(zone_plans):
                 zname = zp["zone_name"]
-                entry = zp.get("edge_entry")
+                edge_wps = zp.get("edge_waypoints") or []
                 floops = zp.get("furniture_edge_waypoints") or []
                 stripes = zp.get("stripe_waypoints") or []
                 if self.cancel_ev.is_set():
@@ -1088,71 +1088,158 @@ class CleanMissionRunner:
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                 self._set_clean_motors(False, vacuum, brush, reason=f"transit to {zname}", force=True)
                 entered = False
-                if entry is not None:
-                    st = ""
-                    for entry_try in range(3):
-                        if self.cancel_ev.is_set():
-                            final_state = "cancelled"
-                            final_msg = f"Cancelled entering {zname}"
-                            return
-                        self._set_msg(f"Transiting to {zname} wall edge...")
-                        self.mgr.send_nav_goal(entry["x"], entry["y"], entry["yaw"], has_yaw=True)
-                        st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
-                        if st == "cancelled" or self.cancel_ev.is_set():
-                            final_state = "cancelled"
-                            final_msg = f"Cancelled entering {zname}"
-                            return
-                        if st == "fault":
-                            pre_snap = self.mgr.capture_snapshot()
-                            if entry_try < 2 and self._recover_disconnect(f"entering {zname} edge", profile="transit"):
-                                continue
-                            fault_snapshot = pre_snap
-                            final_state = "fault"
-                            final_msg = f"Robot offline / disconnected entering {zname}"
-                            return
-                        break
-                    step_done += 1
-                    with self.lock:
-                        self.wp_index = step_done
-                    if st == "done:4":
-                        entered = True
-                        self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
-                        self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}", force=True)
-                        perim = float(entry.get("perimeter_m", 10.0) or 10.0)
-                        max_m = min(22.0, max(6.0, perim * 1.15))
-                        self._set_msg(f"Wall-following {zname} (10mm abeam)...")
-                        edge_stop_ev = threading.Event()
-                        def _stamp_edge():
-                            while not edge_stop_ev.wait(0.4):
-                                try:
-                                    es = self.mgr.get_live_state()["status"]
-                                    ep = es.get("amcl") or es.get("odom")
-                                    if ep and len(ep) >= 3 and (int(es.get("vac_rpm") or 0) >= 300 or int(es.get("brush_rpm") or 0) >= 100):
-                                        tracker.stamp_pose(float(ep[0]), float(ep[1]), float(ep[2]))
-                                except Exception:
-                                    pass
-                        edge_th = threading.Thread(target=_stamp_edge, daemon=True)
-                        edge_th.start()
-                        try:
-                            er = self.mgr.call_driver(
-                                "POST",
-                                "/internal/edge_follow",
-                                {"max_m": round(max_m, 2), "max_s": 75.0, "polygon": zp.get("polygon"), "label": zname},
-                                timeout=90.0,
-                            )
-                        finally:
-                            edge_stop_ev.set()
-                            edge_th.join(timeout=1.5)
-                        if er.get("motion"):
-                            room_metrics.append(er["motion"])
-                        self.mgr.get_logger().info(f"{zname} wall-follow result: {er.get('message')}")
-                        if not er.get("success") and not self.mgr.get_live_state(force=True)["status"].get("engaged"):
-                            pre_snap = self.mgr.capture_snapshot()
-                            if not self._recover_disconnect(f"wall-following {zname}", profile="clean"):
+                if edge_wps:
+                    edge_cands = sorted(set([0, len(edge_wps) // 4, len(edge_wps) // 2, (3 * len(edge_wps)) // 4]))
+                    entry_idx = None
+                    for cand in edge_cands:
+                        ewp0 = edge_wps[cand]
+                        cand_done = False
+                        for entry_try in range(3):
+                            if self.cancel_ev.is_set():
+                                final_state = "cancelled"
+                                final_msg = f"Cancelled entering {zname}"
+                                return
+                            self._set_msg(f"Transiting to {zname} wall edge...")
+                            self.mgr.send_nav_goal(ewp0["x"], ewp0["y"], ewp0["yaw"], has_yaw=False)
+                            st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
+                            if st == "cancelled" or self.cancel_ev.is_set():
+                                final_state = "cancelled"
+                                final_msg = f"Cancelled entering {zname}"
+                                return
+                            if st == "fault":
+                                pre_snap = self.mgr.capture_snapshot()
+                                if entry_try < 2 and self._recover_disconnect(f"entering {zname} edge", profile="transit"):
+                                    continue
                                 fault_snapshot = pre_snap
                                 final_state = "fault"
-                                final_msg = f"Robot offline / disconnected during {zname} wall follow"
+                                final_msg = f"Robot offline / disconnected entering {zname}"
                                 return
+                            if st == "done:4":
+                                entry_idx = cand
+                                entered = True
+                                cand_done = True
+                            break
+                        if cand_done:
+                            break
+                    if entered and entry_idx is not None:
+                        step_done += 1
+                        with self.lock:
+                            self.wp_index = step_done
+                        self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+                        self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}", force=True)
+                        closed_ring = (
+                            len(edge_wps) >= 2
+                            and math.hypot(edge_wps[0]["x"] - edge_wps[-1]["x"], edge_wps[0]["y"] - edge_wps[-1]["y"]) < 0.20
+                        )
+                        if closed_ring:
+                            open_ring = edge_wps[:-1]
+                            k0 = entry_idx % len(open_ring)
+                            ring = open_ring[k0:] + open_ring[:k0] + [open_ring[k0]]
+                        else:
+                            ring = edge_wps[entry_idx:] + edge_wps[:entry_idx]
+                        self.mgr.call_driver(
+                            "POST",
+                            "/internal/diagnostics/segment_start",
+                            {"kind": "edge", "label": zname},
+                            timeout=4.0,
+                        )
+                        try:
+                            for ei in range(1, len(ring)):
+                                if self.cancel_ev.is_set():
+                                    final_state = "cancelled"
+                                    final_msg = f"Cancelled edging {zname}"
+                                    return
+                                ewp = ring[ei]
+                                cur = self.mgr.get_live_state()["status"]
+                                rc_st, rc_val, did_rc = self._maybe_recharge(
+                                    cur,
+                                    leg_start_ts,
+                                    dock_after,
+                                    room_metrics,
+                                    vacuum,
+                                    brush,
+                                    seg_kind="edge",
+                                    seg_label=zname,
+                                )
+                                if rc_st == "cancelled":
+                                    final_state = "cancelled"
+                                    final_msg = f"Cancelled during recharge in {zname}"
+                                    return
+                                if rc_st == "error":
+                                    fault_snapshot = self.mgr.capture_snapshot()
+                                    final_state = "error"
+                                    final_msg = f"Recharge-and-resume failed ({rc_val})"
+                                    return
+                                if did_rc:
+                                    recharge_cycles += 1
+                                    leg_start_ts = rc_val
+                                    cur = self.mgr.get_live_state()["status"]
+                                if not cur.get("engaged"):
+                                    pre_snap = self.mgr.capture_snapshot()
+                                    if not self._recover_disconnect(
+                                        f"edging {zname}",
+                                        rearm_clean=True,
+                                        vacuum=vacuum,
+                                        brush=brush,
+                                        profile="clean",
+                                    ):
+                                        fault_snapshot = pre_snap
+                                        final_state = "fault"
+                                        final_msg = f"Robot offline / disconnected edging {zname}"
+                                        return
+                                c_pose = cur.get("amcl") or cur.get("odom") or [ewp["x"], ewp["y"], 0.0]
+                                if tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
+                                    self._set_clean_motors(False, vacuum, brush, reason=f"re-traversing cleaned floor in {zname}")
+                                elif not self._motors_desired_on:
+                                    self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}")
+                                step_done += 1
+                                with self.lock:
+                                    self.wp_index = step_done
+                                    self.message = f"Edging {zname} ({step_done}/{total_steps})"
+                                line_s = (ring[ei - 1]["x"], ring[ei - 1]["y"])
+                                st = ""
+                                for e_try in range(2):
+                                    self.mgr.send_nav_goal(ewp["x"], ewp["y"], ewp["yaw"], has_yaw=False, line_start=line_s)
+                                    st = self._wait_nav_done(
+                                        timeout_s=60.0,
+                                        tracker=tracker,
+                                        allow_eco=True,
+                                        vacuum=vacuum,
+                                        brush=brush,
+                                        goal_xy=(ewp["x"], ewp["y"]),
+                                    )
+                                    if st == "cancelled":
+                                        final_state = "cancelled"
+                                        final_msg = f"Cancelled edging {zname}"
+                                        return
+                                    if st == "fault":
+                                        pre_snap = self.mgr.capture_snapshot()
+                                        if e_try == 0 and self._recover_disconnect(
+                                            f"edging {zname}",
+                                            rearm_clean=True,
+                                            vacuum=vacuum,
+                                            brush=brush,
+                                            profile="clean",
+                                        ):
+                                            continue
+                                        fault_snapshot = pre_snap
+                                        final_state = "fault"
+                                        final_msg = (
+                                            f"Stopped during {zname} edge (wheel_drop)"
+                                            if self.mgr.latest_status.get("wheel_drops")
+                                            else f"Robot offline / disconnected edging {zname}"
+                                        )
+                                        return
+                                    break
+                                if st != "done:4":
+                                    self.mgr.get_logger().warning(
+                                        f"Skipping {zname} edge corner {ei}/{len(ring) - 1} ({st})"
+                                    )
+                        finally:
+                            if self.mgr.is_running():
+                                er = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
+                                if er.get("motion"):
+                                    room_metrics.append(er["motion"])
                 if not entered and stripes:
                     cur_amcl = self.mgr.get_live_state().get("status", {}).get("amcl") or [0.0, 0.0, 0.0]
                     cx, cy = float(cur_amcl[0]), float(cur_amcl[1])
@@ -1187,9 +1274,13 @@ class CleanMissionRunner:
                             break
                         if cand_done:
                             break
+                    if entered and edge_wps:
+                        step_done += len(edge_wps)
+                        with self.lock:
+                            self.wp_index = step_done
                 if not entered:
                     self.mgr.get_logger().warning(f"Skipping unreachable room {zname} (failed room entry)")
-                    step_done += sum(len(fl) for fl in floops) + len(stripes)
+                    step_done += len(edge_wps) + sum(len(fl) for fl in floops) + len(stripes)
                     with self.lock:
                         self.wp_index = step_done
                     continue
@@ -1204,7 +1295,7 @@ class CleanMissionRunner:
                     )
                     try:
                         for fl_idx, fl in enumerate(floops):
-                            for wpt in fl:
+                            for w_idx, wpt in enumerate(fl):
                                 if self.cancel_ev.is_set():
                                     final_state = "cancelled"
                                     final_msg = f"Cancelled edging furniture in {zname}"
@@ -1244,7 +1335,8 @@ class CleanMissionRunner:
                                     self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
                                 st = ""
                                 for wpt_try in range(2):
-                                    self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False)
+                                    fl_line = (fl[w_idx - 1]["x"], fl[w_idx - 1]["y"]) if w_idx > 0 else None
+                                    self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False, line_start=fl_line)
                                     st = self._wait_nav_done(
                                         timeout_s=45.0,
                                         tracker=tracker,
