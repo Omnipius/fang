@@ -546,7 +546,7 @@ def _plan_stripes_for_angle(
     covered_cells = 0
     run_len_sum = 0.0
     num_runs = 0
-    for min_cells in (5, 3):
+    for min_cells in (4, 3):
         lane_runs_by_idx = []
         covered_cells = 0
         run_len_sum = 0.0
@@ -710,10 +710,10 @@ def plan_coverage(
     map_pgm: str = "/data/maps/map.pgm",
     keepout_pgm: str = "/data/maps/keepout_mask.pgm",
     lane_spacing_m: float = 0.25,
-    wall_clearance_m: float = 0.25,
+    wall_clearance_m: float = 0.20,
     start_xy: tuple = (0.0, 0.0),
     perimeter_pass: bool = True,
-    edge_clearance_m: float = 0.21,
+    edge_clearance_m: float = 0.16,
 ) -> dict:
     """Compute perimeter + boustrophedon coverage waypoints avoiding walls and Keep-Outs."""
     if not selected_zones:
@@ -752,7 +752,6 @@ def plan_coverage(
         int(round((float(start_xy[0]) - ox) / res)),
     )
     safe = _keep_reachable_component(_disk_erosion(free, clearance_cells), start_rc)
-    furn_safe = _keep_reachable_component(_disk_erosion(free, clearance_cells + 1), start_rc)
     edge_safe = _keep_reachable_component(_disk_erosion(free, edge_cells), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
     edge_stride = max(4, int(round(0.35 / res)))
@@ -783,12 +782,9 @@ def plan_coverage(
             edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w, z_mask=z_mask)
             for pr, pc in edge_loop:
                 zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
-            furn_cleanable = furn_safe & z_mask
-            raw_floops = _extract_furniture_loops(furn_cleanable, z_mask, ox, oy, res, h, stride_cells=8, min_area_m2=0.20)
+            raw_floops = _extract_furniture_loops(cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
             if not raw_floops:
-                raw_floops = _extract_furniture_loops(cleanable, z_mask, ox, oy, res, h, stride_cells=8, min_area_m2=0.20)
-            if not raw_floops:
-                raw_floops = _extract_furniture_loops(edge_cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.20)
+                raw_floops = _extract_furniture_loops(edge_cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
             for fl in raw_floops:
                 best_k = min(range(max(1, len(fl) - 1)), key=lambda i: (fl[i][0] - ref_r) ** 2 + (fl[i][1] - ref_c) ** 2)
                 if len(fl) > 2 and math.hypot(fl[0][0] - fl[-1][0], fl[0][1] - fl[-1][1]) < 1.5:

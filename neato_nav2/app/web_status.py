@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import signal
 import subprocess
 import threading
@@ -24,6 +25,7 @@ from PIL import Image
 
 from coverage_planner import plan_coverage
 from diagnostics import DiagnosticsStore, summarize_run_motion
+from map_cleaner import clean_map_file
 from mqtt_bridge import MqttBridge
 from zones_manager import ZonesManager
 
@@ -31,6 +33,7 @@ logging.basicConfig(level=logging.INFO, format="[%(name)s] %(levelname)s: %(mess
 
 ROBOT_NAME = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
 MAP_PGM = "/data/maps/map.pgm"
+MAP_RAW_PGM = "/data/maps/map.raw.pgm"
 MAP_YAML = "/data/maps/map.yaml"
 KEEPOUT_PGM = "/data/maps/keepout_mask.pgm"
 KEEPOUT_YAML = "/data/maps/keepout_mask.yaml"
@@ -151,6 +154,13 @@ class Nav2Manager:
     def __init__(self, meta: dict):
         self.meta = meta
         self.logger = logging.getLogger("neato_web_bridge")
+        if os.path.exists(MAP_PGM) and not os.path.exists(MAP_RAW_PGM):
+            try:
+                cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=float(self.meta.get("resolution", 0.05)))
+                self.meta = load_map_meta()
+                self.logger.info(f"[MAP_CLEAN] {cres}")
+            except Exception as exc:
+                self.logger.warning(f"[MAP_CLEAN] Startup clean skipped: {exc}")
         self.zones_mgr = ZonesManager("/data/zones.json")
         self.diag = DiagnosticsStore("/data/diagnostics")
         self.error_state = self.diag.load_active_error()
@@ -1708,6 +1718,28 @@ def main():
             await run_bg(mgr.call_driver, "POST", "/internal/uart_recover", {}, 35.0)
         )
 
+    async def h_map_clean(_):
+        def do_clean():
+            res = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=float(mgr.meta.get("resolution", 0.05)))
+            mgr.meta = load_map_meta()
+            if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
+                mgr.stop_stack()
+            return res
+        return web.json_response(await run_bg(do_clean))
+
+    async def h_map_restore_raw(_):
+        def do_restore():
+            if not os.path.exists(MAP_RAW_PGM):
+                return {"success": False, "message": "No raw backup map found"}
+            tmp_p = f"{MAP_PGM}.tmp.{os.getpid()}.pgm"
+            shutil.copy2(MAP_RAW_PGM, tmp_p)
+            os.replace(tmp_p, MAP_PGM)
+            mgr.meta = load_map_meta()
+            if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
+                mgr.stop_stack()
+            return {"success": True, "message": "Restored raw map backup"}
+        return web.json_response(await run_bg(do_restore))
+
     async def h_vac_on(_):
         return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/vacuum_on", None, 10.0))
 
@@ -1822,6 +1854,8 @@ def main():
     app.router.add_get("/api/diagnostics/runs/{id}", h_diagnostics_run)
     app.router.add_post("/api/error/clear", h_error_clear)
     app.router.add_get("/api/map.png", h_map)
+    app.router.add_post("/api/map/clean", h_map_clean)
+    app.router.add_post("/api/map/restore_raw", h_map_restore_raw)
     app.router.add_post("/api/mapping/start", h_map_start)
     app.router.add_post("/api/mapping/save", h_map_save)
     app.router.add_post("/api/mapping/stop", h_map_stop)

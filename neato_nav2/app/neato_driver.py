@@ -34,6 +34,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from diagnostics import MotionQualityTracker, summarize_scan
+from map_cleaner import clean_occupancy_map
 
 
 def yaw_to_quat(yaw: float) -> Quaternion:
@@ -951,7 +952,10 @@ class NeatoDriver(Node):
         grid = np.full((h, w), 205, dtype=np.uint8)
         grid[raw >= 65] = 0
         grid[(raw >= 0) & (raw <= 25)] = 254
-        img = Image.fromarray(np.flipud(grid), mode="L")
+        raw_arr = np.flipud(grid)
+        raw_img = Image.fromarray(raw_arr, mode="L")
+        cleaned_arr, clean_stats = clean_occupancy_map(raw_arr, resolution=res)
+        img = Image.fromarray(cleaned_arr, mode="L")
 
         yaml_text = (
             f"image: map.pgm\n"
@@ -968,8 +972,12 @@ class NeatoDriver(Node):
             targets.append("/homeassistant/neato_nav2")
         for d in targets:
             os.makedirs(d, exist_ok=True)
+            raw_p = os.path.join(d, "map.raw.pgm")
             pgm_p = os.path.join(d, "map.pgm")
             yml_p = os.path.join(d, "map.yaml")
+            tmp_raw = f"{raw_p}.tmp.{os.getpid()}.pgm"
+            raw_img.save(tmp_raw, format="PPM")
+            os.replace(tmp_raw, raw_p)
             tmp_p = f"{pgm_p}.tmp.{os.getpid()}.pgm"
             img.save(tmp_p, format="PPM")
             os.replace(tmp_p, pgm_p)
@@ -978,16 +986,18 @@ class NeatoDriver(Node):
                 f.write(yaml_text)
             os.replace(tmp_y, yml_p)
 
+        self._static_map_cache = None
         dock_cal = self._compute_dock_calibration(self.dock_calib_ranges)
         with open("/data/dock_calibration.json", "w", encoding="utf-8", newline="\n") as f:
             json.dump(dock_cal, f, indent=2)
             f.write("\n")
 
-        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) and dock_cal={dock_cal}")
+        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) clean={clean_stats} and dock_cal={dock_cal}")
         return {
             "success": True,
             "message": f"Saved map ({w}x{h} @ {res}m/px)",
             "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]},
+            "map_clean": clean_stats,
             "dock_calibration": dock_cal,
         }
 
