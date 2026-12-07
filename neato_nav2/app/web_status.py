@@ -588,7 +588,14 @@ class CleanedAreaTracker:
             if 0 <= r < h and 0 <= c < w:
                 g[r, c] = True
 
-    def is_brush_ahead_cleaned(self, x: float, y: float, th: float, lookahead_m: float = 0.45) -> bool:
+    def is_brush_ahead_cleaned(
+        self, x: float, y: float, th: float, lookahead_m: float = 0.55, goal_xy: tuple = None
+    ) -> bool:
+        if goal_xy is not None:
+            dx = goal_xy[0] - x
+            dy = goal_xy[1] - y
+            if math.hypot(dx, dy) >= 0.20:
+                th = math.atan2(dy, dx)
         ct, st = math.cos(th), math.sin(th)
         steps = max(2, int(round(lookahead_m / 0.05)))
         total = 0
@@ -784,7 +791,9 @@ class CleanMissionRunner:
                 if int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100:
                     tracker.stamp_pose(px, py, pth)
                 if allow_eco and (vacuum or brush):
-                    ahead_clean = tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55)
+                    ahead_clean = tracker.is_brush_ahead_cleaned(
+                        px, py, pth, lookahead_m=0.55, goal_xy=goal_xy
+                    )
                     now_m = time.monotonic()
                     if not ahead_clean:
                         self._cleaned_streak_ts = 0.0

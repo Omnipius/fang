@@ -1378,6 +1378,8 @@ class NeatoDriver(Node):
             return []
 
         raw = [(p.pose.position.x, p.pose.position.y) for p in poses]
+        if len(raw) == 1 and math.hypot(raw[0][0] - self.amcl_pose[0], raw[0][1] - self.amcl_pose[1]) > 0.25:
+            return []
         if len(raw) >= 2 and math.hypot(raw[0][0] - self.amcl_pose[0], raw[0][1] - self.amcl_pose[1]) < 0.12:
             raw = raw[1:]
         sampled = [raw[0]]
@@ -1519,12 +1521,10 @@ class NeatoDriver(Node):
                     if math.hypot(wx - hx, wy - hy) < 0.22:
                         return []
 
-        # Trim starting robot point if very close to first intermediate waypoint
-        if len(cand) >= 2 and math.hypot(cand[1][0] - rx, cand[1][1] - ry) < 0.08:
-            cand = cand[1:]
-        elif len(cand) > 1:
-            cand = cand[1:] if cte < 0.04 and math.hypot(cand[0][0] - rx, cand[0][1] - ry) < 0.08 else cand
-        return self._densify_path(cand, max_step=0.15, max_pts=90)
+        dense = self._densify_path(cand, max_step=0.15, max_pts=90)
+        if len(dense) >= 3 and math.hypot(dense[0][0] - rx, dense[0][1] - ry) < 0.08:
+            dense = dense[1:]
+        return dense
 
     def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool):
         pts_str = " ".join(f"{px:.3f},{py:.3f}" for px, py in pts)
@@ -2402,6 +2402,7 @@ class NeatoDriver(Node):
 
         ls_xy = (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
         pts = self._build_stripe_line_path(ls_xy, (x, y)) if ls_xy else []
+        pts_is_ideal_line = bool(pts)
         if not pts:
             pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
         if not pts:
@@ -2457,7 +2458,9 @@ class NeatoDriver(Node):
                     self.last_error = "No path after UART recovery"
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
+                pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
+                last_evt_rejoin_guard = last_replan_ts
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -2489,6 +2492,7 @@ class NeatoDriver(Node):
                     self.last_error = "No bypass path around obstacle"
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
+                pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
@@ -2537,6 +2541,7 @@ class NeatoDriver(Node):
                     self.last_error = "No recovery path after collision"
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
+                pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
@@ -2572,6 +2577,7 @@ class NeatoDriver(Node):
                     self.last_error = "Unable to recover from stall"
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
+                pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
@@ -2580,19 +2586,37 @@ class NeatoDriver(Node):
 
             if pts and (now - last_replan_ts > 2.0) and dist_goal > 0.25:
                 rx, ry = self.amcl_pose[0], self.amcl_pose[1]
-                drift_d = self._point_to_polyline_dist(rx, ry, pts)
-                if ls_xy and (now - last_evt_rejoin_guard) > 3.5:
-                    drift_d = max(drift_d, self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]))
+                dist_pts = self._point_to_polyline_dist(rx, ry, pts)
                 thresh = 0.22 if self.motion_profile == "clean" else 0.30
-                if drift_d > thresh:
-                    self.get_logger().info(f"Off-path drift ({drift_d:.2f}m > {thresh:.2f}m); proactive rejoin")
+                want_replan = False
+                if dist_pts > thresh:
+                    self.get_logger().info(f"Off-path drift ({dist_pts:.2f}m > {thresh:.2f}m); proactive rejoin")
                     pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if ls_xy else []
-                    if not pts2:
+                    if pts2:
+                        pts_is_ideal_line = True
+                    else:
                         pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                        pts_is_ideal_line = False
                     if pts2:
                         pts = pts2
-                        last_replan_ts = time.monotonic()
-                        self._send_path_to_esp(pts, yaw, has_yaw)
+                        want_replan = True
+                elif (
+                    ls_xy
+                    and not pts_is_ideal_line
+                    and (now - last_evt_rejoin_guard) > 3.5
+                    and self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]) > thresh
+                ):
+                    pts2 = self._build_stripe_line_path(ls_xy, (x, y))
+                    if pts2:
+                        self.get_logger().info("Rejoining ideal stripe line")
+                        pts = pts2
+                        pts_is_ideal_line = True
+                        want_replan = True
+                    else:
+                        last_evt_rejoin_guard = now
+                if want_replan:
+                    last_replan_ts = now
+                    self._send_path_to_esp(pts, yaw, has_yaw)
 
         self._send_line("#STOP_WHEELS")
         return GoalStatus.STATUS_ABORTED
