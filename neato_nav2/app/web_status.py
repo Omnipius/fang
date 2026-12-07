@@ -56,6 +56,38 @@ def _turn_bridge_switch_off(logger):
         logger.warning(f"Fail-safe bridge switch off error: {exc}")
 
 
+def _ha_get_state(entity_id: str) -> str:
+    """Query a Home Assistant entity state via Supervisor REST API."""
+    if not SUPERVISOR_TOKEN:
+        return ""
+    try:
+        req = urllib.request.Request(
+            f"http://supervisor/core/api/states/{entity_id}",
+            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as r:
+            return str(json.loads(r.read().decode("utf-8")).get("state") or "")
+    except Exception:
+        return ""
+
+
+def _ha_press_button(entity_id: str):
+    """Press a Home Assistant button entity via Supervisor REST API."""
+    if not SUPERVISOR_TOKEN:
+        return
+    try:
+        req = urllib.request.Request(
+            "http://supervisor/core/api/services/button/press",
+            data=json.dumps({"entity_id": entity_id}).encode(),
+            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as r:
+            r.read()
+    except Exception:
+        pass
+
+
 def _detect_addon_version() -> str:
     if SUPERVISOR_TOKEN:
         try:
@@ -615,6 +647,116 @@ class CleanMissionRunner:
         if brush and (force or int(cur.get("brush_rpm", 0) or 0) < 100):
             self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
 
+    def _needs_recharge(self, cur: dict, leg_start_ts: float) -> tuple:
+        """Check whether battery fuel percentage or continuous leg runtime warrants mid-mission recharge."""
+        fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
+        leg_min = (time.monotonic() - leg_start_ts) / 60.0
+        if 0.0 < fuel <= 35.0:
+            return (True, f"fuel={fuel:.0f}%")
+        if leg_min >= 42.0 and 0.0 < fuel <= 50.0:
+            return (True, f"leg={leg_min:.0f}m, fuel={fuel:.0f}%")
+        if leg_min >= 52.0:
+            return (True, f"runtime={leg_min:.0f}m")
+        return (False, "")
+
+    def _recharge_and_resume(self, reason: str, target_pct: float = 85.0, max_wait_s: float = 9000.0) -> bool:
+        """Dock, fast-charge in standby until target_pct (or complete), then undock to resume mission."""
+        self.mgr.get_logger().warning(f"Starting automatic Recharge & Resume ({reason})")
+        try:
+            if self.mgr.is_running():
+                self.mgr.call_driver("POST", "/internal/vacuum_off", timeout=6.0)
+                self.mgr.call_driver("POST", "/internal/brush_off", timeout=6.0)
+                self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+        except Exception:
+            pass
+        self._set_msg(f"Recharging ({reason}) — returning to dock...")
+        dr = self.mgr.call_driver("POST", "/internal/dock", timeout=300.0)
+        if not dr.get("success"):
+            self.mgr.get_logger().error(f"Recharge dock failed: {dr.get('message')}")
+            return False
+        self.mgr.disengage()
+
+        with self.lock:
+            self.state = "recharging"
+            self.message = f"Recharging on dock (resuming at {target_pct:.0f}%)..."
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
+
+        start_wait = time.monotonic()
+        last_poll_ts = 0.0
+        while not self.cancel_ev.is_set() and (time.monotonic() - start_wait) < max_wait_s:
+            now_m = time.monotonic()
+            if (now_m - last_poll_ts) >= 60.0 or last_poll_ts == 0.0:
+                last_poll_ts = now_m
+                _ha_press_button("button.neato_vacuum_update_status")
+                for _ in range(3):
+                    if self.cancel_ev.wait(timeout=1.0):
+                        return False
+                fuel_s = _ha_get_state("sensor.neato_vacuum_fuel_percent")
+                chg_s = _ha_get_state("binary_sensor.neato_vacuum_charging_active")
+                try:
+                    fuel = float(fuel_s)
+                except (TypeError, ValueError):
+                    fuel = -1.0
+                if fuel >= 0.0:
+                    self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%)...")
+                    if fuel >= target_pct or (fuel >= 80.0 and chg_s == "off" and (time.monotonic() - start_wait) >= 600.0):
+                        break
+            if self.cancel_ev.wait(timeout=1.0):
+                return False
+
+        if self.cancel_ev.is_set():
+            return False
+
+        with self.lock:
+            self.state = "running"
+            self.message = "Recharged — undocking to resume clean..."
+        if not self._ensure_engaged(max_tries=3):
+            return False
+        if self.mgr.get_live_state(force=True)["status"].get("ext_pwr", 0) == 1:
+            ur = self.mgr.call_driver("POST", "/internal/undock", timeout=35.0)
+            if not ur.get("success"):
+                self.mgr.get_logger().error(f"Resume undock failed: {ur.get('message')}")
+                return False
+        return True
+
+    def _maybe_recharge(
+        self,
+        cur: dict,
+        leg_start_ts: float,
+        dock_after: bool,
+        room_metrics: list,
+        vacuum: bool,
+        brush: bool,
+        seg_kind: str = None,
+        seg_label: str = None,
+    ) -> tuple:
+        """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
+        if not dock_after:
+            return ("ok", leg_start_ts, False)
+        need, reason = self._needs_recharge(cur, leg_start_ts)
+        if not need:
+            return ("ok", leg_start_ts, False)
+        if seg_kind is not None and self.mgr.is_running():
+            sr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
+            if sr.get("motion"):
+                room_metrics.append(sr["motion"])
+        ok = self._recharge_and_resume(reason)
+        if self.cancel_ev.is_set():
+            return ("cancelled", leg_start_ts, False)
+        if not ok:
+            return ("error", reason, False)
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+        self._ensure_clean_motors(vacuum, brush, force=True)
+        if seg_kind is not None:
+            self.mgr.call_driver(
+                "POST",
+                "/internal/diagnostics/segment_start",
+                {"kind": seg_kind, "label": seg_label or ""},
+                timeout=4.0,
+            )
+        return ("ok", time.monotonic(), True)
+
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
         final_state = "done"
         final_msg = "Clean completed"
@@ -625,6 +767,8 @@ class CleanMissionRunner:
         fault_snapshot = None
         step_done = 0
         total_steps = max(1, self.wp_total)
+        leg_start_ts = time.monotonic()
+        recharge_cycles = 0
         try:
             if self.mgr.error_state:
                 self.mgr.clear_error()
@@ -657,16 +801,26 @@ class CleanMissionRunner:
                     return
 
                 cur = self.mgr.get_live_state(force=True)["status"]
-                fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
-                if 0.0 < fuel <= 30.0:
-                    self.mgr.get_logger().warning(f"Battery low ({fuel:.0f}%); ending sweep early to dock")
-                    final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
-                    return
                 if not cur.get("engaged") and (cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2)):
                     fault_snapshot = self.mgr.capture_snapshot()
                     final_state = "fault"
                     final_msg = f"Stopped before {zname} (fault)"
                     return
+                rc_st, rc_val, did_rc = self._maybe_recharge(
+                    cur, leg_start_ts, dock_after, room_metrics, vacuum, brush
+                )
+                if rc_st == "cancelled":
+                    final_state = "cancelled"
+                    final_msg = f"Cancelled during recharge before {zname}"
+                    return
+                if rc_st == "error":
+                    fault_snapshot = self.mgr.capture_snapshot()
+                    final_state = "error"
+                    final_msg = f"Recharge-and-resume failed ({rc_val})"
+                    return
+                if did_rc:
+                    recharge_cycles += 1
+                    leg_start_ts = rc_val
 
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                 entered = False
@@ -741,6 +895,29 @@ class CleanMissionRunner:
                                     final_state = "cancelled"
                                     final_msg = f"Cancelled edging furniture in {zname}"
                                     return
+                                cur = self.mgr.get_live_state()["status"]
+                                rc_st, rc_val, did_rc = self._maybe_recharge(
+                                    cur,
+                                    leg_start_ts,
+                                    dock_after,
+                                    room_metrics,
+                                    vacuum,
+                                    brush,
+                                    seg_kind="edge",
+                                    seg_label=f"{zname}_furniture",
+                                )
+                                if rc_st == "cancelled":
+                                    final_state = "cancelled"
+                                    final_msg = f"Cancelled during recharge in {zname}"
+                                    return
+                                if rc_st == "error":
+                                    fault_snapshot = self.mgr.capture_snapshot()
+                                    final_state = "error"
+                                    final_msg = f"Recharge-and-resume failed ({rc_val})"
+                                    return
+                                if did_rc:
+                                    recharge_cycles += 1
+                                    leg_start_ts = rc_val
                                 step_done += 1
                                 with self.lock:
                                     self.wp_index = step_done
@@ -786,11 +963,29 @@ class CleanMissionRunner:
                             final_msg = f"Cancelled in {zname} ({step_done}/{total_steps})"
                             return
                         cur = self.mgr.get_live_state()["status"]
-                        fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
-                        if 0.0 < fuel <= 30.0:
-                            self.mgr.get_logger().warning(f"Battery low ({fuel:.0f}%); ending sweep early to dock")
-                            final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
+                        rc_st, rc_val, did_rc = self._maybe_recharge(
+                            cur,
+                            leg_start_ts,
+                            dock_after,
+                            room_metrics,
+                            vacuum,
+                            brush,
+                            seg_kind="stripes",
+                            seg_label=zname,
+                        )
+                        if rc_st == "cancelled":
+                            final_state = "cancelled"
+                            final_msg = f"Cancelled during recharge in {zname}"
                             return
+                        if rc_st == "error":
+                            fault_snapshot = self.mgr.capture_snapshot()
+                            final_state = "error"
+                            final_msg = f"Recharge-and-resume failed ({rc_val})"
+                            return
+                        if did_rc:
+                            recharge_cycles += 1
+                            leg_start_ts = rc_val
+                            cur = self.mgr.get_live_state()["status"]
                         if not cur.get("engaged"):
                             if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
                                 fault_snapshot = self.mgr.capture_snapshot()
@@ -900,6 +1095,7 @@ class CleanMissionRunner:
                 "wp_total": total_steps,
                 "battery_start_pct": battery_start_pct,
                 "battery_end_pct": float(self.mgr.latest_status.get("fuel_pct") or 0.0),
+                "recharge_cycles": recharge_cycles,
                 "room_metrics": room_metrics,
                 "overall_motion": overall,
             })
@@ -1303,6 +1499,8 @@ def main():
             top_state = "error"
         elif ms["state"] == "running":
             top_state = "cleaning"
+        elif ms["state"] == "recharging":
+            top_state = "docked"
         elif live["nav_state"] == "navigating":
             top_state = "navigating"
         elif s.get("ext_pwr") == 1:

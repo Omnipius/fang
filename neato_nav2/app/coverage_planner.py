@@ -752,6 +752,7 @@ def plan_coverage(
         int(round((float(start_xy[0]) - ox) / res)),
     )
     safe = _keep_reachable_component(_disk_erosion(free, clearance_cells), start_rc)
+    furn_safe = _keep_reachable_component(_disk_erosion(free, clearance_cells + 1), start_rc)
     edge_safe = _keep_reachable_component(_disk_erosion(free, edge_cells), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
     edge_stride = max(4, int(round(0.35 / res)))
@@ -782,7 +783,10 @@ def plan_coverage(
             edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w, z_mask=z_mask)
             for pr, pc in edge_loop:
                 zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
-            raw_floops = _extract_furniture_loops(cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.20)
+            furn_cleanable = furn_safe & z_mask
+            raw_floops = _extract_furniture_loops(furn_cleanable, z_mask, ox, oy, res, h, stride_cells=8, min_area_m2=0.20)
+            if not raw_floops:
+                raw_floops = _extract_furniture_loops(cleanable, z_mask, ox, oy, res, h, stride_cells=8, min_area_m2=0.20)
             if not raw_floops:
                 raw_floops = _extract_furniture_loops(edge_cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.20)
             for fl in raw_floops:
