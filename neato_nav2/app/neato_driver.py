@@ -1777,7 +1777,7 @@ class NeatoDriver(Node):
             accept = best_raw < 0.12
         else:
             accept = (
-                raw_cur_err > 0.10
+                raw_cur_err > 0.085
                 and best_raw < 0.075
                 and best_raw <= raw_cur_err - 0.045
                 and (dpos >= 0.06 or abs(dyaw_deg) >= 4.0)
@@ -1813,12 +1813,12 @@ class NeatoDriver(Node):
         rel_x, rel_y = pts
         raw_cur_err = cls._chamfer_eval_single(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
 
-        # Tier 1: tight local continuous tracking (±0.20m / ±12deg) with gentle odom prior
+        # Tier 1: tight local continuous tracking (±0.20m / ±16deg) with gentle odom prior
         offs1 = np.arange(-0.20, 0.201, 0.05, dtype=np.float32)
         gx1, gy1 = np.meshgrid(cur_x + offs1, cur_y + offs1, indexing="ij")
         cx1, cy1 = cls._filter_free_cands(smap, gx1.ravel(), gy1.ravel(), require_strict_free=False)
         if cx1.size > 0:
-            yaws1 = cur_yaw + np.radians(np.arange(-12, 13, 3, dtype=np.float32))
+            yaws1 = cur_yaw + np.radians(np.arange(-16, 17, 4, dtype=np.float32))
             cands1 = cls._eval_pose_grid(
                 smap,
                 rel_x,
@@ -1844,7 +1844,7 @@ class NeatoDriver(Node):
                     cur_yaw,
                     xy_half_m=0.05,
                     xy_step_m=0.025,
-                    yaw_half_deg=3,
+                    yaw_half_deg=4,
                     yaw_step_deg=1,
                     prior_pos_w=0.04,
                     prior_yaw_w=0.02,
@@ -1852,7 +1852,7 @@ class NeatoDriver(Node):
                 t1_dpos = math.hypot(t1x - cur_x, t1y - cur_y)
                 t1_dyaw_deg = math.degrees(wrap_angle(t1yaw - cur_yaw))
                 t1_accept = (t1_raw < 0.085) and (t1_raw <= raw_cur_err - 0.002 or t1_raw < 0.045)
-                need_wide = (raw_cur_err > 0.10) and (t1_raw > 0.080)
+                need_wide = (raw_cur_err > 0.085) and (t1_raw > 0.075)
                 if t1_accept and not need_wide:
                     blend = 0.65 if (t1_dpos < 0.08 and abs(t1_dyaw_deg) < 4.0) else 1.0
                     ox = cur_x + blend * (t1x - cur_x)
@@ -1872,7 +1872,7 @@ class NeatoDriver(Node):
                     }
 
         # Tier 2: wide slip recovery (±0.90m / ±60deg)
-        if allow_wide and raw_cur_err > 0.10:
+        if allow_wide and raw_cur_err > 0.085:
             res2 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=False)
             if res2.get("ok") and res2.get("accept"):
                 return res2

@@ -973,11 +973,13 @@ class CleanMissionRunner:
                     return
 
                 cur = self.mgr.get_live_state(force=True)["status"]
-                if not cur.get("engaged") and (cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2)):
-                    fault_snapshot = self.mgr.capture_snapshot()
-                    final_state = "fault"
-                    final_msg = f"Stopped before {zname} (fault)"
-                    return
+                if not cur.get("engaged"):
+                    pre_snap = self.mgr.capture_snapshot()
+                    if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
+                        fault_snapshot = pre_snap
+                        final_state = "fault"
+                        final_msg = f"Stopped before {zname} (fault)"
+                        return
                 rc_st, rc_val, did_rc = self._maybe_recharge(
                     cur, leg_start_ts, dock_after, room_metrics, vacuum, brush
                 )
@@ -1187,8 +1189,9 @@ class CleanMissionRunner:
                             leg_start_ts = rc_val
                             cur = self.mgr.get_live_state()["status"]
                         if not cur.get("engaged"):
+                            pre_snap = self.mgr.capture_snapshot()
                             if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
-                                fault_snapshot = self.mgr.capture_snapshot()
+                                fault_snapshot = pre_snap
                                 final_state = "fault"
                                 final_msg = f"Stopped during {zname} (fault)"
                                 return
@@ -1225,14 +1228,16 @@ class CleanMissionRunner:
                             final_msg = f"Stopped during {zname} (wheel_drop)"
                             return
                         else:
-                            if st == "fault" and not self.mgr.get_live_state(force=True)["status"].get("engaged"):
-                                if self._ensure_engaged(max_tries=2):
-                                    self._ensure_clean_motors(vacuum, brush, force=True)
-                                else:
-                                    fault_snapshot = self.mgr.capture_snapshot()
-                                    final_state = "fault"
-                                    final_msg = f"Robot offline / disconnected during {zname}"
-                                    return
+                            if st == "fault":
+                                pre_snap = self.mgr.capture_snapshot()
+                                if not self.mgr.get_live_state(force=True)["status"].get("engaged"):
+                                    if self._ensure_engaged(max_tries=2):
+                                        self._ensure_clean_motors(vacuum, brush, force=True)
+                                    else:
+                                        fault_snapshot = pre_snap
+                                        final_state = "fault"
+                                        final_msg = f"Robot offline / disconnected during {zname}"
+                                        return
                             consec_fail += 1
                             self.mgr.get_logger().warning(f"Skipping {zname} stripe {idx + 1} ({st}, consec={consec_fail})")
                             if consec_fail >= 3:
@@ -1260,7 +1265,7 @@ class CleanMissionRunner:
             except Exception:
                 pass
             time.sleep(0.3)
-            if dock_after and not self.cancel_ev.is_set() and not self.mgr.latest_status.get("wheel_drops"):
+            if final_state == "done" and dock_after and not self.cancel_ev.is_set() and not self.mgr.latest_status.get("wheel_drops"):
                 if not self.mgr.get_live_state(force=True)["status"].get("engaged"):
                     self._ensure_engaged(max_tries=2)
                 if self.mgr.latest_status.get("engaged"):
