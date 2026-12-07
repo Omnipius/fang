@@ -225,6 +225,56 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7)
     return filtered if len(filtered) >= 4 else simplified
 
 
+def _relax_tight_edge_corners(
+    loop_rc: list,
+    corner_safe: np.ndarray,
+    edge_safe: np.ndarray,
+    z_mask: np.ndarray,
+    max_shift: int = 2,
+) -> list:
+    """Pull sharp inside edge corners (>=60 deg) slightly inward so the D-chassis can pivot without bumping."""
+    if not loop_rc or len(loop_rc) < 4:
+        return loop_rc
+    closed = math.hypot(loop_rc[0][0] - loop_rc[-1][0], loop_rc[0][1] - loop_rc[-1][1]) < 1.5
+    pts = list(loop_rc[:-1]) if closed else list(loop_rc)
+    if len(pts) < 3:
+        return loop_rc
+    h, w = corner_safe.shape
+    out = []
+    n = len(pts)
+    for i in range(n):
+        pr, pc = pts[(i - 1) % n]
+        cr, cc = pts[i]
+        nr_, nc_ = pts[(i + 1) % n]
+        v1r, v1c = cr - pr, cc - pc
+        v2r, v2c = nr_ - cr, nc_ - cc
+        n1 = math.hypot(v1r, v1c)
+        n2 = math.hypot(v2r, v2c)
+        turn_sharp = False
+        if n1 > 1e-6 and n2 > 1e-6:
+            cos_a = (v1r * v2r + v1c * v2c) / (n1 * n2)
+            turn_sharp = cos_a <= 0.5
+        ir = min(h - 1, max(0, int(round(cr))))
+        ic = min(w - 1, max(0, int(round(cc))))
+        if turn_sharp and not corner_safe[ir, ic]:
+            best = None
+            best_d2 = 1e9
+            for dr in range(-max_shift, max_shift + 1):
+                for dc in range(-max_shift, max_shift + 1):
+                    rr, cc2 = ir + dr, ic + dc
+                    if 0 <= rr < h and 0 <= cc2 < w and corner_safe[rr, cc2] and edge_safe[rr, cc2] and z_mask[rr, cc2]:
+                        d2 = dr * dr + dc * dc
+                        if d2 < best_d2:
+                            best_d2 = d2
+                            best = (rr, cc2)
+            out.append(best if best is not None else (cr, cc))
+        else:
+            out.append((cr, cc))
+    if closed:
+        out.append(out[0])
+    return out
+
+
 def _find_edge_entry(
     edge_loop: list,
     wall_occ: np.ndarray,
@@ -806,6 +856,7 @@ def plan_coverage(
     leg_blocked = _disk_dilation(legs_occ, leg_cells) if np.any(legs_occ) else np.zeros_like(free, dtype=bool)
     safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
     edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
+    corner_safe = _keep_reachable_component(_disk_erosion(free, max(edge_cells + 1, 5)) & (~leg_blocked), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
     edge_stride = max(4, int(round(0.35 / res)))
     max_seg_cells = max(4, int(round(1.6 / res)))
@@ -832,6 +883,7 @@ def plan_coverage(
             ref_r = h - 1 - int(round((cur_xy[1] - oy) / res))
             ref_c = int(round((cur_xy[0] - ox) / res))
             edge_loop = _extract_edge_loop(edge_cleanable, (ref_r, ref_c), stride_cells=edge_stride)
+            edge_loop = _relax_tight_edge_corners(edge_loop, corner_safe, edge_safe, z_mask)
             edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w, z_mask=z_mask)
             for pr, pc in edge_loop:
                 zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))

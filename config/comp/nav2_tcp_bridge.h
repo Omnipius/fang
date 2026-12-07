@@ -646,7 +646,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       bool was_backing = was_dock_back ||
                          (ctrl_mode == MODE_MOVE && move_dir < 0.0f) ||
                          (ctrl_mode == MODE_VEL && vel_target_v < -0.01f) ||
-                         (last_reverse_ms > 0 && (now_ms - last_reverse_ms < 1000));
+                         (last_reverse_ms > 0 && (now_ms - last_reverse_ms < 2500));
       bool single_drop = (left_drop != right_drop);
       bool was_fwd = (ctrl_mode == MODE_PATH) ||
                      (ctrl_mode == MODE_EDGE) ||
@@ -1347,8 +1347,18 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
             float rot_clr = eval_arc_clearance(0.0f, w_t, D_HALF_W, 0.50f);
             if (rot_clr < 0.012f) {
-              if (eval_arc_clearance(-0.065f, 0.0f, D_HALF_W, 0.45f) >= 0.020f) {
+              float arc_w = (herr >= 0.0f) ? 0.35f : -0.35f;
+              if ((rear_clear_cooldown_ms == 0 || (now_ms - rear_clear_cooldown_ms) > 20000) &&
+                  eval_arc_clearance(-0.065f, 0.0f, D_HALF_W, 0.45f) >= 0.025f) {
                 v_t = -0.065f;
+                w_t = 0.0f;
+                horizon_s = 0.45f;
+              } else if (eval_arc_clearance(0.070f, arc_w, D_HALF_W - 0.008f, 0.50f) >= 0.015f) {
+                v_t = 0.070f;
+                w_t = arc_w;
+                horizon_s = 0.50f;
+              } else if (eval_arc_clearance(0.070f, 0.0f, D_HALF_W - 0.008f, 0.45f) >= 0.020f) {
+                v_t = 0.070f;
                 w_t = 0.0f;
                 horizon_s = 0.45f;
               } else if (fabsf(herr) > 2.2f && eval_arc_clearance(0.0f, -w_t, D_HALF_W, 0.50f) >= 0.025f) {

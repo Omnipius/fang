@@ -182,6 +182,7 @@ class NeatoDriver(Node):
         self.edge_done_ev = threading.Event()
         self.dock_ev = threading.Event()
         self.dock_result = None
+        self._last_rear_collision_ts = 0.0
         self.bumper_ev = threading.Event()
         self.obstacle_ev = threading.Event()
         self.snag_ev = threading.Event()
@@ -468,6 +469,7 @@ class NeatoDriver(Node):
                 self.dock_result = "DOCK_REAR_BUMP"
                 self.dock_ev.set()
             elif ev == "REAR_COLLISION":
+                self._last_rear_collision_ts = time.monotonic()
                 self.get_logger().warning("Rear wheel-drop while backing cleared by driving forward")
                 self.move_done_ev.set()
             elif ev.startswith("BUMPER"):
@@ -1642,7 +1644,8 @@ class NeatoDriver(Node):
                 sector_clear[center] = 0.0
 
         bumped_front = bool(self.last_bump_event_mask & 15)
-        if prefer_back and sector_min.get(180, 0.0) > 0.30 and (sector_min.get(0, 0.0) < 0.45 or bumped_front):
+        recent_rear = (time.monotonic() - self._last_rear_collision_ts) < 30.0
+        if prefer_back and not recent_rear and sector_min.get(180, 0.0) > 0.36 and (bumped_front or sector_min.get(0, 0.0) < 0.30):
             self.get_logger().info(
                 f"Recovery escape: backing 120mm (rear_min={sector_min[180]:.2f}m, fwd_min={sector_min.get(0, 0.0):.2f}m, bump_mask={self.last_bump_event_mask})"
             )
@@ -1660,7 +1663,7 @@ class NeatoDriver(Node):
             scores[45] = scores.get(45, 0.0) - 0.15
         if self.last_bump_event_mask & 12:
             scores[315] = scores.get(315, 0.0) - 0.15
-        if sector_min.get(180, 0.0) <= 0.30:
+        if sector_min.get(180, 0.0) <= 0.36 or recent_rear:
             scores[180] = -1.0
         best_sec = max(scores, key=lambda k: scores[k])
         if sector_min.get(best_sec, 0.0) <= 0.22:
@@ -1673,12 +1676,19 @@ class NeatoDriver(Node):
             f"Recovery escape: turning {math.degrees(rel):+.0f}deg (min={sector_min[best_sec]:.2f}m, clr={sector_clear[best_sec]:.2f}m) -> +{move_mm}mm"
         )
         if abs(rel) > 0.15:
-            if self._front_corner_tight(0.245) and sector_min.get(180, 0.0) > 0.26:
-                self.get_logger().info("D-corner tight before escape rotation -> backing 90mm first")
-                self.move_done_ev.clear()
-                self._send_line("#MOVE -90 70")
-                self.move_done_ev.wait(timeout=4.0)
-                self._wait_fresh_scan(timeout=2.0)
+            if self._front_corner_tight(0.245):
+                if not recent_rear and sector_min.get(180, 0.0) > 0.36:
+                    self.get_logger().info("D-corner tight before escape rotation -> backing 90mm first")
+                    self.move_done_ev.clear()
+                    self._send_line("#MOVE -90 70")
+                    self.move_done_ev.wait(timeout=4.0)
+                    self._wait_fresh_scan(timeout=2.0)
+                elif not bumped_front and sector_min.get(0, 0.0) >= 0.32:
+                    self.get_logger().info("D-corner tight before escape rotation -> pulling forward 90mm first")
+                    self.move_done_ev.clear()
+                    self._send_line("#MOVE 90 70")
+                    self.move_done_ev.wait(timeout=4.0)
+                    self._wait_fresh_scan(timeout=2.0)
             self.rotate_done_ev.clear()
             self._send_line(f"#ROTATE_REL {rel:.4f}")
             self.rotate_done_ev.wait(timeout=5.0)

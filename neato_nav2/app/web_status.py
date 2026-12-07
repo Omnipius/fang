@@ -220,6 +220,7 @@ class Nav2Manager:
             self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
             if not self.is_running():
                 self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
+                self.last_activity_ts = time.monotonic()
                 self.proc = subprocess.Popen(
                     ["ros2", "launch", "/app/nav2_launch.py"],
                     start_new_session=True,
@@ -292,6 +293,7 @@ class Nav2Manager:
             if self.is_running():
                 self.stop_stack()
             self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run})...")
+            self.last_activity_ts = time.monotonic()
             self.proc = subprocess.Popen(
                 ["ros2", "launch", "/app/mapping_launch.py"],
                 start_new_session=True,
