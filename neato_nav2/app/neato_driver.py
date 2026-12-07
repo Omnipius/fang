@@ -2257,9 +2257,9 @@ class NeatoDriver(Node):
                     dyaw = abs(float(res["dyaw_deg"]))
                     if (
                         was_reversing
-                        and float(res["best_err"]) < 0.085
-                        and err_drop >= 0.030
-                        and (dpos >= 0.075 or dyaw >= 12.0)
+                        and float(res["best_err"]) < 0.080
+                        and err_drop >= 0.035
+                        and (dpos >= 0.09 or dyaw >= 15.0)
                     ):
                         self._send_line("#STOP_WHEELS")
                         self._record_rear_obstacle()
@@ -2269,18 +2269,6 @@ class NeatoDriver(Node):
                         self.get_logger().warning(
                             f"[REAR_IMPACT] Sudden odom-vs-LIDAR mismatch while backing "
                             f"(dpos={dpos:.2f}m, dyaw={dyaw:.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels & marked rear obstacle"
-                        )
-                    elif (
-                        not was_reversing
-                        and float(res["best_err"]) < 0.075
-                        and err_drop >= 0.045
-                        and (dpos >= 0.14 or dyaw >= 22.0)
-                    ):
-                        self._send_line("#STOP_WHEELS")
-                        self.bumper_ev.set()
-                        self.get_logger().warning(
-                            f"[SLIP_IMPACT] Sudden odom-vs-LIDAR mismatch while driving "
-                            f"(dpos={dpos:.2f}m, dyaw={dyaw:.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels for replan"
                         )
                     if tier in (2, 3):
                         self._last_reseed_ts = time.monotonic()
@@ -3125,6 +3113,14 @@ class NeatoDriver(Node):
         for attempt in range(3):
             attempts_used = attempt + 1
             if attempt == 0 or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.35:
+                rear_vals = [self.last_ranges[d % 360] for d in range(155, 206) if 0.14 <= self.last_ranges[d % 360] <= 5.0]
+                fwd_vals = [self.last_ranges[d % 360] for d in range(-25, 26) if 0.14 <= self.last_ranges[d % 360] <= 5.0]
+                if (rear_vals and min(rear_vals) < 0.24) and (fwd_vals and min(fwd_vals) > 0.42):
+                    self.get_logger().info("Dock pre-rotate: rear tight (<0.24m) -> pulling forward 220mm into open space")
+                    self.move_done_ev.clear()
+                    self._send_line("#MOVE 220 75")
+                    self.move_done_ev.wait(timeout=6.0)
+                    time.sleep(0.2)
                 self.rotate_done_ev.clear()
                 self._send_line(f"#ROTATE {self.dock_staging_yaw:.4f}")
                 self.rotate_done_ev.wait(timeout=6.0)
@@ -3327,10 +3323,22 @@ class NeatoDriver(Node):
                         return res
 
                 self._auto_relocalize_if_drifted(force_global=False)
-                if math.hypot(self.amcl_pose[0] - self.dock_staging_x, self.amcl_pose[1] - self.dock_staging_y) > 0.35:
+                if (
+                    math.hypot(self.amcl_pose[0] - self.dock_staging_x, self.amcl_pose[1] - self.dock_staging_y) > 0.35
+                    or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.45
+                    or self.amcl_pose[1] < -0.08
+                ):
                     self.get_logger().warning(
                         f"Post-staging Chamfer drift detected (amcl={[round(v, 2) for v in self.amcl_pose]}); re-staging"
                     )
+                    rear_vals = [self.last_ranges[d % 360] for d in range(155, 206) if 0.14 <= self.last_ranges[d % 360] <= 5.0]
+                    fwd_vals = [self.last_ranges[d % 360] for d in range(-25, 26) if 0.14 <= self.last_ranges[d % 360] <= 5.0]
+                    if (rear_vals and min(rear_vals) < 0.24) and (fwd_vals and min(fwd_vals) > 0.42):
+                        self.get_logger().info("Pre-restage: rear tight (<0.24m) -> pulling forward 220mm into open space")
+                        self.move_done_ev.clear()
+                        self._send_line("#MOVE 220 75")
+                        self.move_done_ev.wait(timeout=6.0)
+                        time.sleep(0.2)
                     self.execute_path_goal(
                         self.dock_staging_x,
                         self.dock_staging_y,

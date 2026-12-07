@@ -34,7 +34,7 @@ static constexpr float MAX_ANG_VEL = 0.75f;
 static constexpr float MAX_LIN_ACCEL = 0.35f;
 static constexpr float MAX_ANG_ACCEL = 0.95f;
 static constexpr uint32_t DEADMAN_MS = 7000;
-static constexpr uint32_t LDS_COOLDOWN_MS = 850;
+static constexpr uint32_t LDS_COOLDOWN_MS = 1050;
 static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
 static constexpr uint32_t ANALOG_IDLE_INTERVAL_MS = 1500;
 static constexpr uint32_t CHARGER_IDLE_INTERVAL_MS = 15000;
@@ -1178,7 +1178,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
 
   float v_t = 0.0f;
   float w_t = 0.0f;
-  float horizon_s = (motion_profile == PROFILE_CLEAN) ? 0.70f : 1.60f;
+  float horizon_s = 2.4f;
   float rot_rem_yaw = 0.0f;
   bool immediate_stop = false;
 
@@ -1418,7 +1418,6 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               if (v_t > cap) v_t = cap;
             }
             if (clean_prof && lds_front_m < 0.48f) {
-              horizon_s = fminf(horizon_s, 0.45f);
               if (v_t > 0.11f) v_t = 0.11f;
             }
             if (!clean_prof) {
@@ -2118,7 +2117,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (motion_profile == PROFILE_CLEAN &&
       (lds_front_m < 0.55f || lds_left_m < 0.38f || lds_right_m < 0.38f ||
        (bumper_cooldown_ms > 0 && now_ms - bumper_cooldown_ms < 4000))) {
-    lds_cd = 1250;
+    lds_cd = 1500;
   }
   bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
                  (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= lds_cd));
