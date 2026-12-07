@@ -267,6 +267,7 @@ class NeatoDriver(Node):
     def _rx_loop(self, sock):
         buf = b""
         sock.settimeout(0.5)
+        last_rx_ts = time.monotonic()
         while not self.rx_stop_ev.is_set() and self.sock is sock:
             try:
                 chunk = sock.recv(8192)
@@ -276,6 +277,7 @@ class NeatoDriver(Node):
                         self.get_logger().error(self.last_error)
                         self._handle_disconnect()
                     break
+                last_rx_ts = time.monotonic()
                 buf += chunk
                 while b"\x1a" in buf:
                     idx = buf.index(b"\x1a")
@@ -283,6 +285,11 @@ class NeatoDriver(Node):
                     buf = buf[idx + 1 :]
                     self._dispatch_frame(frame)
             except socket.timeout:
+                if (self.engaged or self.passive_mapping) and (time.monotonic() - last_rx_ts) > 10.0:
+                    self.last_error = "TCP bridge telemetry timeout (>10s — robot offline or powered down)"
+                    self.get_logger().error(self.last_error)
+                    self._handle_disconnect()
+                    break
                 continue
             except OSError as exc:
                 if not self.rx_stop_ev.is_set() and (self.engaged or self.passive_mapping):
@@ -578,6 +585,7 @@ class NeatoDriver(Node):
             "vext_v": round(self.vext_v, 2),
             "valid_rays": self.valid_rays,
             "lds_hz": self.lds_hz,
+            "scan_age_s": round(time.monotonic() - self._last_scan_ts, 1) if self._last_scan_ts > 0 else -1.0,
             "vacuum_on": self.vacuum_on,
             "brush_on": self.brush_on,
             "vac_rpm": self.vac_rpm,

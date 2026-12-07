@@ -658,7 +658,7 @@ class CleanMissionRunner:
 
                 cur = self.mgr.get_live_state(force=True)["status"]
                 fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
-                if 0.0 < fuel <= 20.0:
+                if 0.0 < fuel <= 30.0:
                     self.mgr.get_logger().warning(f"Battery low ({fuel:.0f}%); ending sweep early to dock")
                     final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
                     return
@@ -787,7 +787,7 @@ class CleanMissionRunner:
                             return
                         cur = self.mgr.get_live_state()["status"]
                         fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
-                        if 0.0 < fuel <= 20.0:
+                        if 0.0 < fuel <= 30.0:
                             self.mgr.get_logger().warning(f"Battery low ({fuel:.0f}%); ending sweep early to dock")
                             final_msg = f"Low battery ({fuel:.0f}%) — returning to dock"
                             return
@@ -807,7 +807,7 @@ class CleanMissionRunner:
                             self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
 
                         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False)
-                        st = self._wait_nav_done(timeout_s=50.0)
+                        st = self._wait_nav_done(timeout_s=75.0)
                         if st == "done:4":
                             consec_fail = 0
                             idx += 1
@@ -824,6 +824,11 @@ class CleanMissionRunner:
                             if st == "fault" and not self.mgr.get_live_state(force=True)["status"].get("engaged"):
                                 if self._ensure_engaged(max_tries=2):
                                     self._ensure_clean_motors(vacuum, brush, force=True)
+                                else:
+                                    fault_snapshot = self.mgr.capture_snapshot()
+                                    final_state = "fault"
+                                    final_msg = f"Robot offline / disconnected during {zname}"
+                                    return
                             consec_fail += 1
                             self.mgr.get_logger().warning(f"Skipping {zname} stripe {idx + 1} ({st}, consec={consec_fail})")
                             if consec_fail >= 3:
