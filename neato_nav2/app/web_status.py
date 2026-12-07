@@ -10,6 +10,7 @@ import html
 import io
 import json
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -697,14 +698,18 @@ class CleanMissionRunner:
                             room_metrics.append(er["motion"])
                         self.mgr.get_logger().info(f"{zname} wall-follow result: {er.get('message')}")
                 if not entered and stripes:
-                    for cand in range(min(4, len(stripes))):
+                    cur_amcl = self.mgr.get_live_state().get("status", {}).get("amcl") or [0.0, 0.0, 0.0]
+                    cx, cy = float(cur_amcl[0]), float(cur_amcl[1])
+                    cand_idxs = sorted(set([0, len(stripes) // 3, (2 * len(stripes)) // 3, len(stripes) - 1]))
+                    cand_idxs.sort(key=lambda idx: math.hypot(stripes[idx]["x"] - cx, stripes[idx]["y"] - cy))
+                    for cand in cand_idxs:
                         if self.cancel_ev.is_set():
                             final_state = "cancelled"
                             final_msg = f"Cancelled entering {zname}"
                             return
                         wp0 = stripes[cand]
                         self._set_msg(f"Transiting to {zname} stripes...")
-                        self.mgr.send_nav_goal(wp0["x"], wp0["y"], wp0["yaw"], has_yaw=True)
+                        self.mgr.send_nav_goal(wp0["x"], wp0["y"], wp0["yaw"], has_yaw=False)
                         st = self._wait_nav_done(timeout_s=90.0)
                         if st == "done:4":
                             entered = True
@@ -1481,6 +1486,16 @@ def main():
             await run_bg(mgr.publish_initial_pose, data.get("x", 0.0), data.get("y", 0.0), data.get("yaw", 0.0))
         )
 
+    async def h_relocalize(request):
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        force_global = bool((data or {}).get("force_global", False))
+        return web.json_response(
+            await run_bg(mgr.call_driver, "POST", "/internal/relocalize", {"force_global": force_global}, 20.0)
+        )
+
     async def h_vac_on(_):
         return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/vacuum_on", None, 10.0))
 
@@ -1607,6 +1622,7 @@ def main():
     app.router.add_post("/api/stop", h_stop)
     app.router.add_post("/api/navigate", h_nav)
     app.router.add_post("/api/initialpose", h_initialpose)
+    app.router.add_post("/api/relocalize", h_relocalize)
     app.router.add_post("/api/vacuum_on", h_vac_on)
     app.router.add_post("/api/vacuum_off", h_vac_off)
     app.router.add_post("/api/brush_on", h_brush_on)

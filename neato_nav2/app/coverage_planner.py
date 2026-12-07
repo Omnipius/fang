@@ -550,7 +550,7 @@ def _plan_stripes_for_angle(
                 rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
                 if rlen < 0.5:
                     continue
-                cur_lane.append({"u_a": float(u_samples[a]), "u_b": float(u_samples[b]), "p0": p0, "p1": p1})
+                cur_lane.append({"u_a": float(u_samples[a]), "u_b": float(u_samples[b]), "p0": p0, "p1": p1, "rlen": rlen, "cells": (b - a + 1)})
                 covered_cells += (b - a + 1)
                 run_len_sum += rlen
             lane_runs_by_idx.append(cur_lane)
@@ -560,6 +560,20 @@ def _plan_stripes_for_angle(
 
     if num_runs == 0:
         return {"pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+
+    # Prune fragmented outermost wall-skim lanes already covered by the perimeter pass
+    if len(lane_runs_by_idx) >= 3:
+        max_single_lane_len = max((sum(r["rlen"] for r in ln) for ln in lane_runs_by_idx if ln), default=0.0)
+        for edge_idx in (0, len(lane_runs_by_idx) - 1):
+            ln = lane_runs_by_idx[edge_idx]
+            if len(ln) >= 2 and sum(r["rlen"] for r in ln) < 0.75 * max_single_lane_len:
+                lane_runs_by_idx[edge_idx] = []
+        lane_runs_by_idx = [ln for ln in lane_runs_by_idx if ln]
+        num_runs = sum(len(ln) for ln in lane_runs_by_idx)
+        covered_cells = sum(r["cells"] for ln in lane_runs_by_idx for r in ln)
+        run_len_sum = sum(r["rlen"] for ln in lane_runs_by_idx for r in ln)
+        if num_runs == 0:
+            return {"pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
 
     # Cellular decomposition: group 1-to-1 overlapping runs across adjacent lanes without obstacle splits
     open_cells = []
@@ -683,7 +697,7 @@ def plan_coverage(
     map_pgm: str = "/data/maps/map.pgm",
     keepout_pgm: str = "/data/maps/keepout_mask.pgm",
     lane_spacing_m: float = 0.25,
-    wall_clearance_m: float = 0.21,
+    wall_clearance_m: float = 0.25,
     start_xy: tuple = (0.0, 0.0),
     perimeter_pass: bool = True,
     edge_clearance_m: float = 0.21,
@@ -755,7 +769,9 @@ def plan_coverage(
             edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w)
             for pr, pc in edge_loop:
                 zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
-            raw_floops = _extract_furniture_loops(edge_cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.20)
+            raw_floops = _extract_furniture_loops(cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.20)
+            if not raw_floops:
+                raw_floops = _extract_furniture_loops(edge_cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.20)
             for fl in raw_floops:
                 best_k = min(range(max(1, len(fl) - 1)), key=lambda i: (fl[i][0] - ref_r) ** 2 + (fl[i][1] - ref_c) ** 2)
                 if len(fl) > 2 and math.hypot(fl[0][0] - fl[-1][0], fl[0][1] - fl[-1][1]) < 1.5:

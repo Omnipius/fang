@@ -33,7 +33,7 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
-from diagnostics import MotionQualityTracker
+from diagnostics import MotionQualityTracker, summarize_scan
 
 
 def yaw_to_quat(yaw: float) -> Quaternion:
@@ -183,6 +183,7 @@ class NeatoDriver(Node):
         self.last_known_amcl = None
         self.last_event = ""
         self.motion_tracker = MotionQualityTracker()
+        self._static_map_cache = None
 
         # Active goal tracking
         self.nav_state = "idle"
@@ -1107,6 +1108,9 @@ class NeatoDriver(Node):
                         float(body.get("yaw", 0.0)),
                     )
                     self._send_json(res)
+                elif self.path == "/internal/relocalize":
+                    res = node._auto_relocalize_if_drifted(force_global=bool(body.get("force_global", False)))
+                    self._send_json(res)
                 elif self.path == "/internal/reload_keepout":
                     res = node.reload_keepout_mask(body.get("yaml_path", "/data/maps/keepout_mask.yaml"))
                     self._send_json(res)
@@ -1312,8 +1316,184 @@ class NeatoDriver(Node):
             self._wait_fresh_scan(timeout=2.5)
         self._clear_costmaps()
 
+    def _load_static_map(self):
+        """Lazily load and cache static house map arrays from /data/maps for scan-to-map matching."""
+        if self._static_map_cache is not None:
+            return self._static_map_cache
+        yaml_p = "/data/maps/map.yaml"
+        pgm_p = "/data/maps/map.pgm"
+        if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
+            return None
+        try:
+            res = 0.05
+            ox, oy = 0.0, 0.0
+            with open(yaml_p, "r", encoding="utf-8") as f:
+                for ln in f:
+                    if ln.startswith("resolution:"):
+                        res = float(ln.split(":", 1)[1])
+                    elif ln.startswith("origin:"):
+                        orig = json.loads(ln.split(":", 1)[1])
+                        ox, oy = float(orig[0]), float(orig[1])
+            with Image.open(pgm_p) as im:
+                arr = np.array(im.convert("L"))
+            h, w = arr.shape
+            self._static_map_cache = {
+                "occ": arr < 100,
+                "free": arr >= 230,
+                "res": res,
+                "ox": ox,
+                "oy": oy,
+                "h": h,
+                "w": w,
+            }
+            return self._static_map_cache
+        except Exception as exc:
+            self.get_logger().warning(f"Static map load failed: {exc}")
+            return None
+
+    @staticmethod
+    def _raycast_static(occ: np.ndarray, h: int, w: int, res: float, ox: float, oy: float, wx: float, wy: float, ang_rad: float, max_r: float = 5.0) -> float:
+        """Raycast on static occupancy grid from (wx, wy) at ang_rad up to max_r meters."""
+        dx = math.cos(ang_rad) * res
+        dy = math.sin(ang_rad) * res
+        x, y = wx, wy
+        steps = int(max_r / res)
+        for i in range(1, steps + 1):
+            x += dx
+            y += dy
+            c = int(round((x - ox) / res))
+            r = h - 1 - int(round((y - oy) / res))
+            if r < 0 or r >= h or c < 0 or c >= w or occ[r, c]:
+                return i * res
+        return max_r
+
+    def _score_pose_scan(self, smap: dict, wx: float, wy: float, yaw: float, obs_items, max_r: float = 5.0) -> float:
+        """Compute mean capped absolute error (m) between observed sector medians and map raycasts."""
+        occ, h, w = smap["occ"], smap["h"], smap["w"]
+        res, ox, oy = smap["res"], smap["ox"], smap["oy"]
+        err = 0.0
+        n = 0
+        for sdeg, omed in obs_items:
+            pred = self._raycast_static(occ, h, w, res, ox, oy, wx, wy, yaw + math.radians(sdeg), max_r=max_r)
+            err += min(abs(pred - min(omed, max_r)), 1.0)
+            n += 1
+        return (err / n) if n else 9.9
+
+    def _auto_relocalize_if_drifted(self, force_global: bool = False) -> dict:
+        """Detect AMCL kidnapping/drift against the static map and reseed /initialpose if confident."""
+        secs = summarize_scan(list(self.last_ranges)).get("sectors_30deg") or {}
+        obs = {int(k): float(v["med"]) for k, v in secs.items() if v and v.get("med") is not None}
+        if len(obs) < 8:
+            return {"reseeded": False, "reason": "insufficient_scan"}
+        smap = self._load_static_map()
+        if smap is None:
+            return {"reseeded": False, "reason": "no_static_map"}
+
+        cur_x, cur_y, cur_yaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        cur_err = self._score_pose_scan(smap, cur_x, cur_y, cur_yaw, obs.items())
+        if not force_global and cur_err <= 0.28:
+            return {"reseeded": False, "cur_err": round(cur_err, 3), "reason": "amcl_ok"}
+
+        occ, free = smap["occ"], smap["free"]
+        h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
+        ray_angles = [math.radians(a) for a in range(0, 360, 15)]
+        obs_list = list(obs.items())
+
+        def _search_region(r_lo: int, r_hi: int, r_step: int, c_lo: int, c_hi: int, c_step: int):
+            cands = []
+            for r in range(max(4, r_lo), min(h - 4, r_hi), r_step):
+                wy = oy + (h - 1 - r) * res
+                for c in range(max(4, c_lo), min(w - 4, c_hi), c_step):
+                    if not free[r, c]:
+                        continue
+                    wx = ox + c * res
+                    rays = [self._raycast_static(occ, h, w, res, ox, oy, wx, wy, ang) for ang in ray_angles]
+                    for yi in range(24):
+                        err = 0.0
+                        for sdeg, omed in obs_list:
+                            ri = (yi + sdeg // 15) % 24
+                            err += min(abs(rays[ri] - min(omed, 5.0)), 1.0)
+                        cands.append((err / len(obs_list), wx, wy, yi * 15.0))
+            if not cands:
+                return None
+            cands.sort(key=lambda t: t[0])
+            peaks = []
+            for item in cands:
+                if all(math.hypot(item[1] - p[1], item[2] - p[2]) > 0.45 for p in peaks):
+                    peaks.append(item)
+                    if len(peaks) >= 3:
+                        break
+            best = (9.9, cur_x, cur_y, math.degrees(cur_yaw))
+            offs = [i * 0.05 for i in range(-5, 6)]
+            for _, px, py, pyaw_deg in peaks:
+                for dx in offs:
+                    wx = px + dx
+                    cc = int(round((wx - ox) / res))
+                    if not (0 <= cc < w):
+                        continue
+                    for dy in offs:
+                        wy = py + dy
+                        rr = h - 1 - int(round((wy - oy) / res))
+                        if not (0 <= rr < h) or not free[rr, cc]:
+                            continue
+                        for da in (-15, -10, -5, 0, 5, 10, 15):
+                            yd = pyaw_deg + da
+                            sc = self._score_pose_scan(smap, wx, wy, math.radians(yd), obs_list)
+                            if sc < best[0]:
+                                best = (sc, wx, wy, yd)
+            return best
+
+        best = None
+        if not force_global:
+            cr = h - 1 - int(round((cur_y - oy) / res))
+            cc = int(round((cur_x - ox) / res))
+            win = int(round(2.5 / res))
+            best = _search_region(cr - win, cr + win + 1, 3, cc - win, cc + win + 1, 3)
+        if best is None or best[0] > 0.20:
+            gbest = _search_region(4, h - 4, 5, 4, w - 4, 5)
+            if gbest is not None and (best is None or gbest[0] < best[0]):
+                best = gbest
+
+        if best is None:
+            return {"reseeded": False, "cur_err": round(cur_err, 3), "reason": "no_candidates"}
+
+        best_err, best_x, best_y, best_yaw_deg = best
+        best_yaw = wrap_angle(math.radians(best_yaw_deg))
+        if best_err < 0.22 and (force_global or best_err <= cur_err - 0.12):
+            msg = PoseWithCovarianceStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = "map"
+            msg.pose.pose.position.x = float(best_x)
+            msg.pose.pose.position.y = float(best_y)
+            msg.pose.pose.orientation = yaw_to_quat(best_yaw)
+            msg.pose.covariance[0] = 0.04
+            msg.pose.covariance[7] = 0.04
+            msg.pose.covariance[35] = 0.05
+            self.pub_init_pose.publish(msg)
+            self._init_pose_sent = True
+            self.amcl_pose = [round(best_x, 3), round(best_y, 3), round(best_yaw, 3)]
+            self._clear_costmaps()
+            self._wait_fresh_scan(timeout=2.5)
+            self.get_logger().warning(
+                f"[AMCL_RESEED] old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={cur_err:.3f}m -> "
+                f"new=({best_x:.2f},{best_y:.2f},{best_yaw:.2f}) err={best_err:.3f}m"
+            )
+            return {
+                "reseeded": True,
+                "old_amcl": [round(cur_x, 3), round(cur_y, 3), round(cur_yaw, 3)],
+                "old_err": round(cur_err, 3),
+                "new_amcl": list(self.amcl_pose),
+                "new_err": round(best_err, 3),
+            }
+        return {
+            "reseeded": False,
+            "cur_err": round(cur_err, 3),
+            "best_err": round(best_err, 3),
+            "reason": "no_confident_match",
+        }
+
     def _plan_with_recovery(self, x: float, y: float, yaw: float, allow_goal_nudge: bool = True) -> list:
-        """Tiered global planner: direct -> clear costmaps -> open-space escape -> spin -> nudged goal."""
+        """Tiered global planner: direct -> clear costmaps -> relocalize -> escape -> global relocalize -> nudge."""
         pts = self._compute_global_path(x, y, yaw)
         if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
             return pts
@@ -1325,9 +1505,19 @@ class NeatoDriver(Node):
         if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
             return pts
 
+        if self._auto_relocalize_if_drifted(force_global=False).get("reseeded"):
+            pts = self._compute_global_path(x, y, yaw)
+            if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+                return pts
+
         self.get_logger().info("Plan recovery tier 2: escaping to open LIDAR space")
         if self._escape_open_space(prefer_back=True):
             self._clear_costmaps()
+            pts = self._compute_global_path(x, y, yaw)
+            if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+                return pts
+
+        if self._auto_relocalize_if_drifted(force_global=True).get("reseeded"):
             pts = self._compute_global_path(x, y, yaw)
             if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
                 return pts
@@ -1463,6 +1653,7 @@ class NeatoDriver(Node):
                 if consec_collisions >= 2:
                     self._escape_open_space(prefer_back=True)
                     self._clear_costmaps()
+                    self._auto_relocalize_if_drifted(force_global=False)
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 if not pts2:
                     self._send_line("#STOP_WHEELS")
