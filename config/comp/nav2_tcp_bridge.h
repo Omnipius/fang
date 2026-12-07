@@ -16,6 +16,8 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 #include "esphome/components/uart/uart.h"
+#include <esp_wifi.h>
+#include "esphome/components/wifi/wifi_component.h"
 
 namespace nav2_bridge {
 
@@ -100,6 +102,25 @@ inline int uart_recover_attempts = 0;
 inline int uart_recover_step = 0;
 inline uint32_t uart_recover_next_ms = 0;
 inline bool uart_dead = false;
+
+// Proactive Wi-Fi AP scanning & anti-flap roaming (no YAML changes required)
+static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 45000;
+static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 120000;
+static constexpr uint32_t WIFI_ROAM_SCAN_WAIT_MS = 2800;
+static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -58;     // Skip scans when signal is already strong
+static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -68;  // Never roam to a weak AP
+static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 12;     // Require >= +12 dB gain over current AP
+static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -72;      // Allow 1-scan fast roam if <= -72 & +15 dB gain
+static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 15;
+
+inline bool wifi_roam_scanning = false;
+inline uint32_t wifi_roam_scan_start_ms = 0;
+inline uint32_t wifi_roam_last_scan_ms = 0;
+inline uint32_t wifi_roam_last_switch_ms = 0;
+inline esphome::wifi::bssid_t wifi_roam_cand_bssid = {};
+inline uint8_t wifi_roam_cand_streak = 0;
+inline uint32_t wifi_roam_switch_count = 0;
+inline uint8_t wifi_roam_ssid_buf[33] = {};
 
 inline std::string aux_queue[AUX_CAP];
 inline int aux_head = 0;
@@ -2023,6 +2044,147 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   }
 }
 
+inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
+  auto *wf = esphome::wifi::global_wifi_component;
+  if (!wf || !wf->is_connected() || wf->is_roaming()) {
+    return;
+  }
+  if (uart_recovering || ctrl_mode == MODE_DOCK_BACK) {
+    return;
+  }
+
+  uint32_t now_ms = esphome::millis();
+
+  // Phase A: Evaluate completed proactive scan
+  if (wifi_roam_scanning) {
+    if (now_ms - wifi_roam_scan_start_ms < WIFI_ROAM_SCAN_WAIT_MS) {
+      return;
+    }
+    wifi_roam_scanning = false;
+    wifi_roam_last_scan_ms = now_ms;
+
+    int8_t cur_rssi = wf->wifi_rssi();
+    if (cur_rssi == esphome::wifi::WIFI_RSSI_DISCONNECTED || cur_rssi >= 0) {
+      return;
+    }
+
+    char cur_ssid_buf[esphome::wifi::SSID_BUFFER_SIZE];
+    const char *cur_ssid = wf->wifi_ssid_to(std::span<char, esphome::wifi::SSID_BUFFER_SIZE>(cur_ssid_buf));
+    if (!cur_ssid || cur_ssid[0] == '\0') {
+      return;
+    }
+    esphome::wifi::bssid_t cur_bssid = wf->wifi_bssid();
+
+    const esphome::wifi::WiFiScanResult *best = nullptr;
+    const auto &results = wf->get_scan_result();
+    for (const auto &res : results) {
+      if (res.get_ssid().compare(cur_ssid) != 0 || res.get_bssid() == cur_bssid) {
+        continue;
+      }
+      if (!best || res.get_rssi() > best->get_rssi()) {
+        best = &res;
+      }
+    }
+
+    if (!best) {
+      wifi_roam_cand_streak = 0;
+      wifi_roam_cand_bssid = {};
+      return;
+    }
+
+    int8_t best_rssi = best->get_rssi();
+    int8_t gain = best_rssi - cur_rssi;
+    if (best_rssi < WIFI_ROAM_MIN_TARGET_RSSI || gain < WIFI_ROAM_HYSTERESIS_DB) {
+      ESP_LOGD(TAG, "WiFi roam scan: cur=%d dBm, best=%d dBm (%+d dB) < threshold", cur_rssi, best_rssi, gain);
+      wifi_roam_cand_streak = 0;
+      wifi_roam_cand_bssid = {};
+      return;
+    }
+
+    if (best->get_bssid() == wifi_roam_cand_bssid) {
+      if (wifi_roam_cand_streak < 255) wifi_roam_cand_streak++;
+    } else {
+      wifi_roam_cand_bssid = best->get_bssid();
+      wifi_roam_cand_streak = 1;
+    }
+
+    bool urgent = (cur_rssi <= WIFI_ROAM_URGENT_RSSI && gain >= WIFI_ROAM_URGENT_GAIN_DB);
+    if (!urgent && wifi_roam_cand_streak < 2) {
+      ESP_LOGI(TAG, "WiFi roam candidate spotted (1/2 confirm): cur=%d dBm, cand=%d dBm (+%d dB, ch %u)",
+               cur_rssi, best_rssi, gain, best->get_channel());
+      return;
+    }
+
+    // Confirmed upgrade: pause wheels cleanly, notify driver, and roam to target BSSID
+    if (wheels_moving || motors_active) {
+      stop_wheels_only(uart);
+    }
+    last_motion_ms = now_ms;
+    last_telem_ms = now_ms;
+    if (client_fd >= 0) {
+      emit_frame("#E WIFI_ROAM\x1A");
+      flush_tx();
+    }
+
+    wifi_roam_last_switch_ms = now_ms;
+    wifi_roam_cand_streak = 0;
+    wifi_roam_cand_bssid = {};
+    wifi_roam_switch_count++;
+
+    ESP_LOGI(TAG, "Proactive WiFi roam #%u: cur=%d dBm -> cand=%d dBm (+%d dB, ch %u)",
+             (unsigned) wifi_roam_switch_count, cur_rssi, best_rssi, gain, best->get_channel());
+
+    esphome::wifi::WiFiAP target = wf->get_sta();
+    target.set_bssid(best->get_bssid());
+    target.set_channel(best->get_channel());
+    wf->start_connecting(target);
+    return;
+  }
+
+  // Phase B: Respect switch cooldown and periodic scan interval
+  if (wifi_roam_last_switch_ms != 0 && (now_ms - wifi_roam_last_switch_ms) < WIFI_ROAM_COOLDOWN_MS) {
+    return;
+  }
+  if (wifi_roam_last_scan_ms != 0 && (now_ms - wifi_roam_last_scan_ms) < WIFI_ROAM_SCAN_INTERVAL_MS) {
+    return;
+  }
+
+  int8_t cur_rssi = wf->wifi_rssi();
+  if (cur_rssi == esphome::wifi::WIFI_RSSI_DISCONNECTED || cur_rssi >= WIFI_ROAM_TRIGGER_RSSI) {
+    wifi_roam_cand_streak = 0;
+    wifi_roam_cand_bssid = {};
+    wifi_roam_last_scan_ms = now_ms;
+    return;
+  }
+
+  char cur_ssid_buf[esphome::wifi::SSID_BUFFER_SIZE];
+  const char *cur_ssid = wf->wifi_ssid_to(std::span<char, esphome::wifi::SSID_BUFFER_SIZE>(cur_ssid_buf));
+  if (!cur_ssid || cur_ssid[0] == '\0') {
+    wifi_roam_last_scan_ms = now_ms;
+    return;
+  }
+  strncpy(reinterpret_cast<char *>(wifi_roam_ssid_buf), cur_ssid, 32);
+  wifi_roam_ssid_buf[32] = '\0';
+
+  wifi_scan_config_t cfg {};
+  cfg.ssid = wifi_roam_ssid_buf;
+  cfg.bssid = nullptr;
+  cfg.channel = 0;
+  cfg.show_hidden = false;
+  cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+  cfg.scan_time.active.min = 30;
+  cfg.scan_time.active.max = 80;
+
+  esp_err_t err = esp_wifi_scan_start(&cfg, false);
+  if (err == ESP_OK) {
+    wifi_roam_scanning = true;
+    wifi_roam_scan_start_ms = now_ms;
+    ESP_LOGD(TAG, "Started proactive WiFi roam scan (cur=%d dBm)", cur_rssi);
+  } else {
+    wifi_roam_last_scan_ms = now_ms;
+  }
+}
+
 inline void ensure_listener() {
   if (listen_fd >= 0) return;
   int fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
@@ -2054,6 +2216,7 @@ inline void ensure_listener() {
 }
 
 inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
+  poll_wifi_roam(uart);
   if (!enabled) {
     if (listen_fd >= 0 || client_fd >= 0 || motors_active || auto_mode || passive_mode) {
       stop_bridge(uart);

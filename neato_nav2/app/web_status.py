@@ -34,6 +34,7 @@ logging.basicConfig(level=logging.INFO, format="[%(name)s] %(levelname)s: %(mess
 ROBOT_NAME = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
 MAP_PGM = "/data/maps/map.pgm"
 MAP_RAW_PGM = "/data/maps/map.raw.pgm"
+MAP_DISPLAY_PGM = "/data/maps/map_display.pgm"
 MAP_YAML = "/data/maps/map.yaml"
 KEEPOUT_PGM = "/data/maps/keepout_mask.pgm"
 KEEPOUT_YAML = "/data/maps/keepout_mask.yaml"
@@ -156,7 +157,12 @@ class Nav2Manager:
         self.logger = logging.getLogger("neato_web_bridge")
         if os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM):
             try:
-                cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=float(self.meta.get("resolution", 0.05)))
+                cres = clean_map_file(
+                    MAP_PGM,
+                    MAP_RAW_PGM,
+                    resolution=float(self.meta.get("resolution", 0.05)),
+                    display_pgm=MAP_DISPLAY_PGM,
+                )
                 self.meta = load_map_meta()
                 self.logger.info(f"[MAP_CLEAN] {cres}")
             except Exception as exc:
@@ -1481,9 +1487,7 @@ function draw() {
   const th = p[2] || 0;
   ctx.fillStyle = '#38bdf8';
   for (const pt of (st.scan || [])) {
-    const wx = p[0] + pt[0]*Math.cos(th) - pt[1]*Math.sin(th);
-    const wy = p[1] + pt[0]*Math.sin(th) + pt[1]*Math.cos(th);
-    const [sx, sy] = worldToCanvas(wx, wy);
+    const [sx, sy] = worldToCanvas(pt[0], pt[1]);
     ctx.fillRect(sx-1.5, sy-1.5, 3, 3);
   }
   const [rx, ry] = worldToCanvas(p[0], p[1]);
@@ -1633,7 +1637,8 @@ def main():
         if live_png is not None:
             return web.Response(body=live_png, content_type="image/png")
         buf = io.BytesIO()
-        with Image.open(MAP_PGM) as im:
+        src_pgm = MAP_DISPLAY_PGM if os.path.exists(MAP_DISPLAY_PGM) else MAP_PGM
+        with Image.open(src_pgm) as im:
             im.convert("RGB").save(buf, format="PNG")
         return web.Response(body=buf.getvalue(), content_type="image/png")
 
@@ -1718,7 +1723,12 @@ def main():
 
     async def h_map_clean(_):
         def do_clean():
-            res = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=float(mgr.meta.get("resolution", 0.05)))
+            res = clean_map_file(
+                MAP_PGM,
+                MAP_RAW_PGM,
+                resolution=float(mgr.meta.get("resolution", 0.05)),
+                display_pgm=MAP_DISPLAY_PGM,
+            )
             mgr.meta = load_map_meta()
             if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
                 mgr.stop_stack()
@@ -1732,6 +1742,9 @@ def main():
             tmp_p = f"{MAP_PGM}.tmp.{os.getpid()}.pgm"
             shutil.copy2(MAP_RAW_PGM, tmp_p)
             os.replace(tmp_p, MAP_PGM)
+            tmp_d = f"{MAP_DISPLAY_PGM}.tmp.{os.getpid()}.pgm"
+            shutil.copy2(MAP_RAW_PGM, tmp_d)
+            os.replace(tmp_d, MAP_DISPLAY_PGM)
             mgr.meta = load_map_meta()
             if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
                 mgr.stop_stack()

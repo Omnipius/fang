@@ -103,11 +103,11 @@ def _dp_simplify_closed(pts: list, eps: float) -> list:
     return a[:-1] + b[:-1]
 
 
-def _remove_ajar_doors(poly: list, resolution: float = 0.05) -> tuple:
-    """Detect acute angled partial door wedges protruding into free floor and assume open."""
+def _find_ajar_door_wedges(poly: list, resolution: float = 0.05) -> list:
+    """Detect acute angled partial door wedges protruding into free floor so they can be opened."""
     pts = [tuple(map(float, p)) for p in poly]
     if len(pts) < 5:
-        return pts, 0
+        return []
     area2 = sum(
         pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1]
         for i in range(len(pts))
@@ -119,7 +119,7 @@ def _remove_ajar_doors(poly: list, resolution: float = 0.05) -> tuple:
         ang = abs(math.degrees(math.atan2(by - ay, bx - ax))) % 90.0
         return min(ang, 90.0 - ang) >= 14.0
 
-    doors_removed = 0
+    wedges = []
     removed_any = True
     while removed_any and len(pts) >= 5:
         removed_any = False
@@ -146,71 +146,217 @@ def _remove_ajar_doors(poly: list, resolution: float = 0.05) -> tuple:
                     t2[0], t2[1], p_next[0], p_next[1]
                 )
                 if diag and tip_ang <= 62.0 and base_w <= 0.65:
+                    wedges.append([p_prev, t1, t2, p_next] if tip_span == 2 else [p_prev, t1, p_next])
                     drop = {(i + k) % n for k in range(tip_span)}
                     pts = [p for idx, p in enumerate(pts) if idx not in drop]
                     removed_any = True
-                    doors_removed += 1
                     break
             if removed_any:
                 break
-    return pts, doors_removed
+    return wedges
 
 
-def _ortho_clean_poly(poly: list, tol_deg: float = 15.0) -> list:
-    pts = [[float(x), float(y)] for x, y in poly]
-    for _ in range(4):
+def _clean_collinear(pts: list) -> list:
+    cleaned = []
+    n = len(pts)
+    for k in range(n):
+        pp = pts[(k - 1) % n]
+        pc = pts[k]
+        pn = pts[(k + 1) % n]
+        if math.hypot(pc[0] - pp[0], pc[1] - pp[1]) < 0.7:
+            continue
+        v1x, v1y = pc[0] - pp[0], pc[1] - pp[1]
+        v2x, v2y = pn[0] - pc[0], pn[1] - pc[1]
+        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if l1 > 0.1 and l2 > 0.1:
+            cross = abs(v1x * v2y - v1y * v2x) / (l1 * l2)
+            dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
+            if cross < 0.05 and dot > 0.9:
+                continue
+        cleaned.append(pc)
+    return cleaned
+
+
+def _is_smooth_arc_edge(pts: list, idx: int) -> bool:
+    """True when edge idx belongs to a genuine smooth curve (3 consecutive same-sign turns)."""
+    n = len(pts)
+    if n < 5:
+        return False
+
+    def signed_turn(i: int) -> float:
+        p0, p1, p2 = pts[(i - 1) % n], pts[i % n], pts[(i + 1) % n]
+        v1x, v1y = p1[0] - p0[0], p1[1] - p0[1]
+        v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if l1 < 1.5 or l2 < 1.5:
+            return 0.0
+        return math.degrees(math.atan2(v1x * v2y - v1y * v2x, v1x * v2x + v1y * v2y))
+
+    for start in (idx - 1, idx):
+        turns = [signed_turn(start + k) for k in range(3)]
+        if all(12.0 <= abs(t) <= 62.0 for t in turns):
+            if all(t > 0 for t in turns) or all(t < 0 for t in turns):
+                lens = [
+                    math.hypot(
+                        pts[(start + k + 1) % n][0] - pts[(start + k) % n][0],
+                        pts[(start + k + 1) % n][1] - pts[(start + k) % n][1],
+                    )
+                    for k in range(-1, 3)
+                ]
+                if min(lens) >= 4.5:
+                    return True
+    return False
+
+
+def _regularize_poly(orig_pts: list, eps: float = 1.45, tol_deg: float = 20.0) -> list:
+    """Clean wall jitter while preserving valid long diagonals and curved/round shapes."""
+    pts = [[float(x), float(y)] for x, y in _dp_simplify_closed(orig_pts, eps=eps)]
+    if len(pts) < 4:
+        return [(int(round(x)), int(round(y))) for x, y in pts]
+
+    def snap_hv(p_in: list) -> list:
+        p = [list(pt) for pt in p_in]
+        for _ in range(5):
+            n = len(p)
+            if n < 4:
+                break
+            arc_flags = [_is_smooth_arc_edge(p, i) for i in range(n)]
+            for i in range(n):
+                if arc_flags[i]:
+                    continue
+                j = (i + 1) % n
+                dx = p[j][0] - p[i][0]
+                dy = p[j][1] - p[i][1]
+                if math.hypot(dx, dy) < 1.0:
+                    continue
+                adx, ady = abs(dx), abs(dy)
+                ang = abs(math.degrees(math.atan2(dy, dx)))
+                if ang <= tol_deg or abs(ang - 180.0) <= tol_deg or (ady <= 2.3 and adx >= 2.2 * ady):
+                    my = 0.5 * (p[i][1] + p[j][1])
+                    p[i][1] = my
+                    p[j][1] = my
+                elif abs(ang - 90.0) <= tol_deg or (adx <= 2.3 and ady >= 2.2 * adx):
+                    mx = 0.5 * (p[i][0] + p[j][0])
+                    p[i][0] = mx
+                    p[j][0] = mx
+            p = _clean_collinear(p)
+        return p
+
+    def collapse_ripples(p_in: list) -> list:
+        p = [list(pt) for pt in p_in]
+        for _ in range(4):
+            changed = False
+            n = len(p)
+            if n < 5:
+                break
+            for span in (1, 2):
+                for i in range(n):
+                    if _is_smooth_arc_edge(p, i):
+                        continue
+                    a = p[(i - 1) % n]
+                    b = p[(i + span) % n]
+                    mids = [p[(i + k) % n] for k in range(span)]
+                    adx, ady = abs(b[0] - a[0]), abs(b[1] - a[1])
+                    if ady <= 2.5 and adx >= 4.0:
+                        if all(abs(m[1] - 0.5 * (a[1] + b[1])) <= 3.0 for m in mids):
+                            y_avg = 0.5 * (a[1] + b[1])
+                            a[1] = y_avg
+                            b[1] = y_avg
+                            drop = {(i + k) % n for k in range(span)}
+                            p = [pt for idx, pt in enumerate(p) if idx not in drop]
+                            changed = True
+                            break
+                    elif adx <= 2.5 and ady >= 4.0:
+                        if all(abs(m[0] - 0.5 * (a[0] + b[0])) <= 3.0 for m in mids):
+                            x_avg = 0.5 * (a[0] + b[0])
+                            a[0] = x_avg
+                            b[0] = x_avg
+                            drop = {(i + k) % n for k in range(span)}
+                            p = [pt for idx, pt in enumerate(p) if idx not in drop]
+                            changed = True
+                            break
+                if changed:
+                    break
+            if not changed:
+                break
+            p = snap_hv(_clean_collinear(p))
+        return p
+
+    def edge_axis(p, q) -> str:
+        adx, ady = abs(q[0] - p[0]), abs(q[1] - p[1])
+        if ady < 0.5 and adx >= 0.5:
+            return "H"
+        if adx < 0.5 and ady >= 0.5:
+            return "V"
+        return "D"
+
+    pts = collapse_ripples(snap_hv(pts))
+
+    for _ in range(12):
+        changed = False
         n = len(pts)
         if n < 4:
             break
+        arc_flags = [_is_smooth_arc_edge(pts, i) for i in range(n)]
         for i in range(n):
-            j = (i + 1) % n
-            dx = pts[j][0] - pts[i][0]
-            dy = pts[j][1] - pts[i][1]
-            if math.hypot(dx, dy) < 1.5:
+            if arc_flags[i]:
                 continue
-            ang = abs(math.degrees(math.atan2(dy, dx)))
-            if ang <= tol_deg or abs(ang - 180.0) <= tol_deg:
-                my = 0.5 * (pts[i][1] + pts[j][1])
-                pts[i][1] = my
-                pts[j][1] = my
-            elif abs(ang - 90.0) <= tol_deg:
-                mx = 0.5 * (pts[i][0] + pts[j][0])
-                pts[i][0] = mx
-                pts[j][0] = mx
-        cleaned = []
-        for i in range(len(pts)):
-            p_prev = pts[(i - 1) % len(pts)]
-            p_cur = pts[i]
-            p_next = pts[(i + 1) % len(pts)]
-            if math.hypot(p_cur[0] - p_prev[0], p_cur[1] - p_prev[1]) < 1.0:
+            a = pts[i]
+            b = pts[(i + 1) % n]
+            if edge_axis(a, b) != "D":
                 continue
-            v1x, v1y = p_cur[0] - p_prev[0], p_cur[1] - p_prev[1]
-            v2x, v2y = p_next[0] - p_cur[0], p_next[1] - p_cur[1]
-            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
-            if l1 > 0.1 and l2 > 0.1:
-                cross = abs(v1x * v2y - v1y * v2x) / (l1 * l2)
-                dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
-                if cross < 0.05 and dot > 0.9:
-                    continue
-            cleaned.append(p_cur)
-        pts = cleaned
+            seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
+            if seg_len > 9.0:
+                continue  # Preserve genuine long diagonal walls (>45cm)
+            p_prev = pts[(i - 1) % n]
+            p_next = pts[(i + 2) % n]
+            ax_prev = edge_axis(p_prev, a)
+            ax_next = edge_axis(b, p_next)
+            if (ax_prev == "H" and ax_next == "V") or (ax_prev == "V" and ax_next == "H"):
+                corner = [b[0], a[1]] if ax_prev == "H" else [a[0], b[1]]
+                pts = [corner if k == i else pts[k] for k in range(n) if k != (i + 1) % n]
+                changed = True
+                break
+            elif (ax_prev == "H" and ax_next == "H") or (ax_prev == "V" and ax_next == "V"):
+                mid = [0.5 * (a[0] + b[0]), a[1]] if ax_prev == "H" else [a[0], 0.5 * (a[1] + b[1])]
+                mid2 = [mid[0], b[1]] if ax_prev == "H" else [b[0], mid[1]]
+                pts = [mid if k == i else (mid2 if k == (i + 1) % n else pts[k]) for k in range(n)]
+                changed = True
+                break
+            elif seg_len <= 6.5 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
+                c = [b[0], a[1]] if (ax_prev == "H" or ax_next == "V") else [a[0], b[1]]
+                ins_idx = (i + 1) % n
+                if ins_idx == 0:
+                    pts.append(c)
+                else:
+                    pts.insert(ins_idx, c)
+                changed = True
+                break
+        if not changed:
+            break
+        pts = collapse_ripples(snap_hv(_clean_collinear(pts)))
+
     return [(int(round(x)), int(round(y))) for x, y in pts]
 
 
-def clean_occupancy_map(arr: np.ndarray, resolution: float = 0.05) -> tuple:
-    """Reconstruct crisp enclosed floor envelope minus true nested furniture areas."""
+def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tuple:
+    """Reconstruct crisp enclosed navigation map plus visual display map with furniture legs."""
     h, w = arr.shape
     free = arr >= 230
+    occ = arr < 50
     unk = (arr >= 100) & (arr < 230)
     free_before = int(np.count_nonzero(free))
     if free_before == 0:
-        return arr.copy(), {
+        empty_stats = {
             "nested_furniture_count": 0,
+            "leg_clusters": 0,
             "ajar_doors_opened": 0,
             "outer_verts": 0,
+            "diag_edges": 0,
             "free_cells_before": 0,
             "free_cells_after": 0,
         }
+        return arr.copy(), arr.copy(), empty_stats
 
     # 1. Largest 4-connected free floor component
     vis = np.zeros((h, w), dtype=bool)
@@ -263,11 +409,49 @@ def clean_occupancy_map(arr: np.ndarray, resolution: float = 0.05) -> tuple:
     floor_env_clean = _morph(_morph(floor_env, 1, False, True), 1, False, False)
     floor_env_clean = _morph(_morph(floor_env_clean, 1, True, False), 1, True, True)
 
-    # 3. Extract true nested enclosed furniture areas (unk_cells >= 20), stripped of LIDAR halos
+    # 3. Detect & open ajar door wedges before fine contour regularization
+    env_polys0 = _trace_boundary_polygons(floor_env_clean)
+    if not env_polys0:
+        unchanged_stats = {
+            "nested_furniture_count": 0,
+            "leg_clusters": 0,
+            "ajar_doors_opened": 0,
+            "outer_verts": 0,
+            "diag_edges": 0,
+            "free_cells_before": free_before,
+            "free_cells_after": free_before,
+        }
+        return arr.copy(), arr.copy(), unchanged_stats
+
+    env_polys0.sort(key=len, reverse=True)
+    wedges = _find_ajar_door_wedges(_dp_simplify_closed(env_polys0[0], eps=1.95), resolution=resolution)
+    if wedges:
+        w_im = Image.fromarray((floor_env_clean.astype(np.uint8) * 255), mode="L")
+        w_draw = ImageDraw.Draw(w_im)
+        for wg in wedges:
+            w_draw.polygon([(int(round(px)), int(round(py))) for px, py in wg], fill=255)
+        floor_env_clean = np.array(w_im, dtype=np.uint8) > 127
+        floor_env_clean = _morph(_morph(floor_env_clean, 1, False, True), 1, False, False)
+
+    env_polys = _trace_boundary_polygons(floor_env_clean)
+    env_polys.sort(key=len, reverse=True)
+    outer_poly = _regularize_poly(env_polys[0], eps=1.45, tol_deg=20.0)
+    diag_edges = sum(
+        1
+        for i in range(len(outer_poly))
+        if outer_poly[i][0] != outer_poly[(i + 1) % len(outer_poly)][0]
+        and outer_poly[i][1] != outer_poly[(i + 1) % len(outer_poly)][1]
+    )
+
+    # 4. Extract nested enclosed furniture areas (unk >= 20) & interior furniture leg clusters (occ >= 2)
+    near_ext = _morph(ext, 4, False, True)
     interior_obs = (~main_free) & (~ext)
     vis2 = np.zeros((h, w), dtype=bool)
     nested_mask = np.zeros((h, w), dtype=bool)
+    legs_mask = np.zeros((h, w), dtype=bool)
     nested_count = 0
+    leg_clusters = 0
+
     irs, ics = np.where(interior_obs)
     for y0, x0 in zip(irs.tolist(), ics.tolist()):
         if vis2[y0, x0]:
@@ -275,10 +459,13 @@ def clean_occupancy_map(arr: np.ndarray, resolution: float = 0.05) -> tuple:
         q = deque([(y0, x0)])
         vis2[y0, x0] = True
         unk_pts = []
+        occ_pts = []
         while q:
             cy, cx = q.popleft()
             if unk[cy, cx]:
                 unk_pts.append((cy, cx))
+            if occ[cy, cx]:
+                occ_pts.append((cy, cx))
             for dy in (-1, 0, 1):
                 for dx in (-1, 0, 1):
                     if dy == 0 and dx == 0:
@@ -287,63 +474,75 @@ def clean_occupancy_map(arr: np.ndarray, resolution: float = 0.05) -> tuple:
                     if 0 <= ny < h and 0 <= nx < w and interior_obs[ny, nx] and not vis2[ny, nx]:
                         vis2[ny, nx] = True
                         q.append((ny, nx))
-        if len(unk_pts) < 20:
-            continue
-        core = np.zeros((h, w), dtype=bool)
-        uy, ux = zip(*unk_pts)
-        core[list(uy), list(ux)] = True
-        core = _morph(_morph(core, 1, True, False), 1, True, True)
-        core = _morph(_morph(core, 1, True, True), 1, True, False)
-        cys, cxs = np.where(core)
-        if len(cys) == 0:
-            continue
-        nested_count += 1
-        by0, by1 = int(cys.min()), int(cys.max())
-        bx0, bx1 = int(cxs.min()), int(cxs.max())
-        fill = len(cys) / float(max(1, (by1 - by0 + 1) * (bx1 - bx0 + 1)))
-        if fill >= 0.62:
-            nested_mask[by0 : by1 + 1, bx0 : bx1 + 1] = True
-        else:
-            nested_mask |= core
-
-    env_polys = _trace_boundary_polygons(floor_env_clean)
-    if not env_polys:
-        return arr.copy(), {
-            "nested_furniture_count": nested_count,
-            "ajar_doors_opened": 0,
-            "outer_verts": 0,
-            "free_cells_before": free_before,
-            "free_cells_after": free_before,
-        }
-    env_polys.sort(key=len, reverse=True)
-    simp_env = _dp_simplify_closed(env_polys[0], eps=1.95)
-    opened_env, doors_opened = _remove_ajar_doors(simp_env, resolution=resolution)
-    outer_poly = _ortho_clean_poly(opened_env, tol_deg=15.0)
+        if len(unk_pts) >= 20:
+            core = np.zeros((h, w), dtype=bool)
+            uy, ux = zip(*unk_pts)
+            core[list(uy), list(ux)] = True
+            core = _morph(_morph(core, 1, True, False), 1, True, True)
+            core = _morph(_morph(core, 1, True, True), 1, True, False)
+            cys, cxs = np.where(core)
+            if len(cys) == 0:
+                continue
+            nested_count += 1
+            by0, by1 = int(cys.min()), int(cys.max())
+            bx0, bx1 = int(cxs.min()), int(cxs.max())
+            fill = len(cys) / float(max(1, (by1 - by0 + 1) * (bx1 - bx0 + 1)))
+            if fill >= 0.80:
+                nested_mask[by0 : by1 + 1, bx0 : bx1 + 1] = True
+            else:
+                nested_mask |= core
+        elif len(occ_pts) >= 2:
+            inner_occ = [(cy, cx) for cy, cx in occ_pts if not near_ext[cy, cx]]
+            if len(inner_occ) >= 2:
+                leg_clusters += 1
+                oys, oxs = zip(*inner_occ)
+                by0, by1, bx0, bx1 = int(min(oys)), int(max(oys)), int(min(oxs)), int(max(oxs))
+                if (by1 - by0 + 1) * (bx1 - bx0 + 1) <= 9:
+                    legs_mask[by0 : by1 + 1, bx0 : bx1 + 1] = True
+                else:
+                    legs_mask[list(oys), list(oxs)] = True
 
     clean_im = Image.new("L", (w, h), 205)
     draw = ImageDraw.Draw(clean_im)
     if len(outer_poly) >= 3:
         draw.polygon(outer_poly, fill=254)
     for fp in _trace_boundary_polygons(nested_mask):
-        sfp = _ortho_clean_poly(_dp_simplify_closed(fp, eps=1.2), tol_deg=15.0)
+        sfp = _regularize_poly(fp, eps=1.2, tol_deg=20.0)
         if len(sfp) >= 3:
             draw.polygon(sfp, fill=205)
 
-    clean_arr = np.array(clean_im, dtype=np.uint8)
-    clean_free = clean_arr == 254
-    adj_free = _morph(clean_free, 1, False, True)
-    clean_arr[(~clean_free) & adj_free] = 0
-    return clean_arr, {
+    nav_arr = np.array(clean_im, dtype=np.uint8)
+    nav_free = nav_arr == 254
+    adj_free = _morph(nav_free, 1, False, True)
+    nav_arr[(~nav_free) & adj_free] = 0
+
+    display_arr = nav_arr.copy()
+    display_arr[legs_mask & nav_free] = 0
+
+    return nav_arr, display_arr, {
         "nested_furniture_count": nested_count,
-        "ajar_doors_opened": doors_opened,
+        "leg_clusters": leg_clusters,
+        "ajar_doors_opened": len(wedges),
         "outer_verts": len(outer_poly),
+        "diag_edges": diag_edges,
         "free_cells_before": free_before,
-        "free_cells_after": int(np.count_nonzero(clean_free)),
+        "free_cells_after": int(np.count_nonzero(nav_free)),
     }
 
 
-def clean_map_file(map_pgm: str, raw_backup_pgm: str, resolution: float = 0.05) -> dict:
-    """Clean map_pgm idempotently from raw_backup_pgm (creating raw backup on first run)."""
+def clean_occupancy_map(arr: np.ndarray, resolution: float = 0.05) -> tuple:
+    """Backward-compatible wrapper returning (nav_arr, stats)."""
+    nav_arr, _display_arr, stats = clean_occupancy_map_layers(arr, resolution=resolution)
+    return nav_arr, stats
+
+
+def clean_map_file(
+    map_pgm: str,
+    raw_backup_pgm: str,
+    resolution: float = 0.05,
+    display_pgm: str = None,
+) -> dict:
+    """Clean map_pgm (and display_pgm) idempotently from raw_backup_pgm."""
     if not os.path.exists(map_pgm) and not os.path.exists(raw_backup_pgm):
         return {"success": False, "message": "No map file found"}
     if not os.path.exists(raw_backup_pgm) and os.path.exists(map_pgm):
@@ -355,8 +554,14 @@ def clean_map_file(map_pgm: str, raw_backup_pgm: str, resolution: float = 0.05) 
     with Image.open(src_path) as im:
         arr = np.array(im.convert("L"), dtype=np.uint8)
 
-    cleaned_arr, stats = clean_occupancy_map(arr, resolution=float(resolution))
+    nav_arr, display_arr, stats = clean_occupancy_map_layers(arr, resolution=float(resolution))
     tmp_out = f"{map_pgm}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(cleaned_arr, mode="L").save(tmp_out, format="PPM")
+    Image.fromarray(nav_arr, mode="L").save(tmp_out, format="PPM")
     os.replace(tmp_out, map_pgm)
+
+    disp_target = display_pgm or os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
+    tmp_disp = f"{disp_target}.tmp.{os.getpid()}.pgm"
+    Image.fromarray(display_arr, mode="L").save(tmp_disp, format="PPM")
+    os.replace(tmp_disp, disp_target)
+
     return {"success": True, **stats}

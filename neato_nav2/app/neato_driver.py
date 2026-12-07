@@ -34,7 +34,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from diagnostics import MotionQualityTracker, summarize_scan
-from map_cleaner import clean_occupancy_map
+from map_cleaner import clean_occupancy_map_layers
 
 
 def yaw_to_quat(yaw: float) -> Quaternion:
@@ -188,6 +188,7 @@ class NeatoDriver(Node):
         self.uart_dead_ev = threading.Event()
         self.uart_fault_active = False
         self.uart_recoveries = 0
+        self._last_wifi_roam_ts = 0.0
         self.motion_tracker = MotionQualityTracker()
         self._static_map_cache = None
 
@@ -291,7 +292,11 @@ class NeatoDriver(Node):
                     buf = buf[idx + 1 :]
                     self._dispatch_frame(frame)
             except socket.timeout:
-                lim_s = 18.0 if self.uart_fault_active else 12.0
+                lim_s = (
+                    18.0
+                    if (self.uart_fault_active or (time.monotonic() - self._last_wifi_roam_ts) < 20.0)
+                    else 12.0
+                )
                 if (self.engaged or self.passive_mapping) and (time.monotonic() - last_rx_ts) > lim_s:
                     self.last_error = f"TCP bridge telemetry timeout (>{lim_s:.0f}s — robot offline or powered down)"
                     self.get_logger().error(self.last_error)
@@ -394,12 +399,17 @@ class NeatoDriver(Node):
                         continue
             self.valid_rays = valid
             self.last_ranges = ranges
+            tx, ty, tyaw = self.tf_map_odom
+            ct, st_sin = math.cos(tyaw), math.sin(tyaw)
+            mx = tx + ct * self.odom_x - st_sin * self.odom_y
+            my = ty + st_sin * self.odom_x + ct * self.odom_y
+            mth = wrap_angle(tyaw + self.odom_th)
             scan_xy = []
             for deg in range(0, 360, 3):
                 r = ranges[deg]
                 if 0.16 <= r <= 5.05:
-                    ang = math.radians(deg)
-                    scan_xy.append([round(r * math.cos(ang), 3), round(r * math.sin(ang), 3)])
+                    ang = mth + math.radians(deg)
+                    scan_xy.append([round(mx + r * math.cos(ang), 3), round(my + r * math.sin(ang), 3)])
             self.latest_scan_xy = scan_xy
             msg = LaserScan()
             msg.header.stamp = self.get_clock().now().to_msg()
@@ -483,6 +493,9 @@ class NeatoDriver(Node):
                 self.uart_dead_ev.set()
                 self.uart_fault_ev.set()
                 self.get_logger().error("[UART_DEAD] ESP32 bridge exhausted in-band UART retries")
+            elif ev == "WIFI_ROAM":
+                self._last_wifi_roam_ts = time.monotonic()
+                self.get_logger().info("[WIFI_ROAM] ESP32 initiating proactive AP roam")
             return
 
         try:
@@ -965,8 +978,9 @@ class NeatoDriver(Node):
         grid[(raw >= 0) & (raw <= 25)] = 254
         raw_arr = np.flipud(grid)
         raw_img = Image.fromarray(raw_arr, mode="L")
-        cleaned_arr, clean_stats = clean_occupancy_map(raw_arr, resolution=res)
+        cleaned_arr, display_arr, clean_stats = clean_occupancy_map_layers(raw_arr, resolution=res)
         img = Image.fromarray(cleaned_arr, mode="L")
+        disp_img = Image.fromarray(display_arr, mode="L")
 
         yaml_text = (
             f"image: map.pgm\n"
@@ -985,6 +999,7 @@ class NeatoDriver(Node):
             os.makedirs(d, exist_ok=True)
             raw_p = os.path.join(d, "map.raw.pgm")
             pgm_p = os.path.join(d, "map.pgm")
+            disp_p = os.path.join(d, "map_display.pgm")
             yml_p = os.path.join(d, "map.yaml")
             tmp_raw = f"{raw_p}.tmp.{os.getpid()}.pgm"
             raw_img.save(tmp_raw, format="PPM")
@@ -992,6 +1007,9 @@ class NeatoDriver(Node):
             tmp_p = f"{pgm_p}.tmp.{os.getpid()}.pgm"
             img.save(tmp_p, format="PPM")
             os.replace(tmp_p, pgm_p)
+            tmp_d = f"{disp_p}.tmp.{os.getpid()}.pgm"
+            disp_img.save(tmp_d, format="PPM")
+            os.replace(tmp_d, disp_p)
             tmp_y = f"{yml_p}.tmp.{os.getpid()}"
             with open(tmp_y, "w", encoding="utf-8", newline="\n") as f:
                 f.write(yaml_text)
