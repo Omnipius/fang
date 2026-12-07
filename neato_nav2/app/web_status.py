@@ -912,15 +912,17 @@ class CleanMissionRunner:
                     self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
 
     def _needs_recharge(self, cur: dict, leg_start_ts: float) -> tuple:
-        """Check whether battery fuel percentage or continuous leg runtime warrants mid-mission recharge."""
+        """Check whether battery fuel percentage drops to 20% plus estimated return-to-dock budget."""
         fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
         leg_min = (time.monotonic() - leg_start_ts) / 60.0
-        if 0.0 < fuel <= 35.0:
-            return (True, f"fuel={fuel:.0f}%")
-        if leg_min >= 42.0 and 0.0 < fuel <= 50.0:
-            return (True, f"leg={leg_min:.0f}m, fuel={fuel:.0f}%")
-        if leg_min >= 52.0:
-            return (True, f"runtime={leg_min:.0f}m")
+        amcl = cur.get("amcl") or [0.0, 0.0, 0.0]
+        est_return_m = 1.35 * math.hypot(float(amcl[0]), float(amcl[1]))
+        return_est_pct = min(12.0, max(3.0, 3.0 + 0.25 * est_return_m))
+        threshold = 20.0 + return_est_pct
+        if 0.0 < fuel <= threshold:
+            return (True, f"fuel={fuel:.0f}% <= {threshold:.0f}% (20%+{return_est_pct:.0f}% return est for ~{est_return_m:.0f}m)")
+        if fuel <= 0.0 and leg_min >= 75.0:
+            return (True, f"runtime={leg_min:.0f}m (no fuel telemetry)")
         return (False, "")
 
     def _recharge_and_resume(self, reason: str, target_pct: float = 85.0, max_wait_s: float = 9000.0) -> bool:

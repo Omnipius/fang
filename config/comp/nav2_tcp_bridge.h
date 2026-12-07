@@ -34,7 +34,7 @@ static constexpr float MAX_ANG_VEL = 0.75f;
 static constexpr float MAX_LIN_ACCEL = 0.35f;
 static constexpr float MAX_ANG_ACCEL = 0.95f;
 static constexpr uint32_t DEADMAN_MS = 7000;
-static constexpr uint32_t LDS_COOLDOWN_MS = 450;
+static constexpr uint32_t LDS_COOLDOWN_MS = 850;
 static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
 static constexpr uint32_t ANALOG_IDLE_INTERVAL_MS = 1500;
 static constexpr uint32_t CHARGER_IDLE_INTERVAL_MS = 15000;
@@ -338,6 +338,25 @@ inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   wheels_moving = false;
   v_cmd = 0.0f;
   w_cmd = 0.0f;
+}
+
+inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR, int spd) {
+  clear_aux();
+  ctrl_mode = MODE_IDLE;
+  rotating_in_place = false;
+  pending_motor_update = false;
+  wheels_moving = false;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+  last_motion_ms = esphome::millis();
+  motors_active = true;
+  if (uart) {
+    char cmd[72];
+    snprintf(cmd, sizeof(cmd), "SetMotor LWheelDist %d RWheelDist %d Speed %d", dL, dR, spd);
+    write_uart_line(uart, cmd);
+    wait_state = WAIT_SETMOTOR;
+    wait_sent_ms = last_motion_ms;
+  }
 }
 
 inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char *reason) {
@@ -718,34 +737,34 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         char eb[32];
         snprintf(eb, sizeof(eb), "#E WALL_TOUCH %u\x1A", (unsigned) bmask);
         emit_frame(eb);
-      } else if ((v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH || ctrl_mode == MODE_EDGE ||
-                  (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE) &&
-                 (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 1200))) {
-        bumper_cooldown_ms = now_ms;
-        stop_wheels_only(uart);
-        ctrl_mode = MODE_IDLE;
-        last_motion_ms = now_ms;
-        motors_active = true;
-        if (bmask & 48) {
-          queue_aux("SetMotor LWheelDist -90 RWheelDist -90 Speed 80");
-        } else if (motion_profile == PROFILE_CLEAN) {
-          if ((bmask & 3) && !(bmask & 12)) {
-            queue_aux("SetMotor LWheelDist -40 RWheelDist -25 Speed 75");
+      } else if (v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH || ctrl_mode == MODE_EDGE ||
+                  (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE) {
+        if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
+          bumper_cooldown_ms = now_ms;
+          int rL = -60, rR = -60, rS = 90;
+          if (bmask & 48) {
+            rL = -85; rR = -85; rS = 85;
+          } else if (motion_profile == PROFILE_CLEAN) {
+            rS = 85;
+            if ((bmask & 3) && !(bmask & 12)) {
+              rL = -35; rR = -20;
+            } else if ((bmask & 12) && !(bmask & 3)) {
+              rL = -20; rR = -35;
+            } else {
+              rL = -35; rR = -35;
+            }
+          } else if ((bmask & 3) && !(bmask & 12)) {
+            rL = -60; rR = -40;
           } else if ((bmask & 12) && !(bmask & 3)) {
-            queue_aux("SetMotor LWheelDist -25 RWheelDist -40 Speed 75");
-          } else {
-            queue_aux("SetMotor LWheelDist -40 RWheelDist -40 Speed 75");
+            rL = -40; rR = -60;
           }
-        } else if ((bmask & 3) && !(bmask & 12)) {
-          queue_aux("SetMotor LWheelDist -65 RWheelDist -40 Speed 85");
-        } else if ((bmask & 12) && !(bmask & 3)) {
-          queue_aux("SetMotor LWheelDist -40 RWheelDist -65 Speed 85");
-        } else {
-          queue_aux("SetMotor LWheelDist -65 RWheelDist -65 Speed 85");
+          brake_and_retract(uart, rL, rR, rS);
+          char eb[32];
+          snprintf(eb, sizeof(eb), "#E BUMPER %u\x1A", (unsigned) bmask);
+          emit_frame(eb);
+        } else if (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f) {
+          brake_and_retract(uart, -6, -6, 65);
         }
-        char eb[32];
-        snprintf(eb, sizeof(eb), "#E BUMPER %u\x1A", (unsigned) bmask);
-        emit_frame(eb);
       }
     }
   }
@@ -968,7 +987,9 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
       fast_cycles_since_lds++;
       fast_cycles_since_analog++;
       emit_telemetry();
-      pending_motor_update = true;
+      if (last_bump_mask == 0 && !wheel_drops) {
+        pending_motor_update = true;
+      }
     }
     if (wait_state == WAIT_SENSORS) wait_state = WAIT_NONE;
     return;
@@ -1157,7 +1178,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
 
   float v_t = 0.0f;
   float w_t = 0.0f;
-  float horizon_s = 2.6f;
+  float horizon_s = (motion_profile == PROFILE_CLEAN) ? 0.70f : 1.60f;
   float rot_rem_yaw = 0.0f;
   bool immediate_stop = false;
 
@@ -1189,7 +1210,12 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       last_analog_ms = 0;
       last_chg_ms = 0;
       emit_frame("#E MOVE_DONE\x1A");
-    } else if (now_ms - move_stall_ms > 3000) {
+    } else if (move_dir < 0.0f && last_lds_ms > 0 && (now_ms - last_lds_ms < 2500) &&
+               eval_arc_clearance(-0.07f, 0.0f, D_HALF_W, 0.35f) < 0.012f) {
+      ctrl_mode = MODE_IDLE;
+      immediate_stop = true;
+      emit_frame("#E REAR_COLLISION\x1A");
+    } else if (now_ms - move_stall_ms > ((move_dir < 0.0f) ? 1000 : 3000)) {
       ctrl_mode = MODE_IDLE;
       immediate_stop = true;
       emit_frame("#E STALLED\x1A");
@@ -1383,13 +1409,17 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
             bool clean_prof = (motion_profile == PROFILE_CLEAN);
             float front_stop = clean_prof ? 0.170f : 0.20f;
-            float slow_start = clean_prof ? 0.24f : 0.34f;
+            float slow_start = clean_prof ? 0.42f : 0.34f;
             float half_w = clean_prof ? 0.155f : 0.175f;
             float look_s = clean_prof ? 0.45f : 0.75f;
 
             if (lds_front_m < slow_start) {
               float cap = clampf(0.06f + 0.65f * (lds_front_m - front_stop), 0.06f, MAX_LIN_VEL);
               if (v_t > cap) v_t = cap;
+            }
+            if (clean_prof && lds_front_m < 0.48f) {
+              horizon_s = fminf(horizon_s, 0.45f);
+              if (v_t > 0.11f) v_t = 0.11f;
             }
             if (!clean_prof) {
               if (lds_left_m < 0.24f && lds_right_m > 0.32f) {
@@ -2076,7 +2106,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  bool suppress_lds = (ctrl_mode == MODE_DOCK_BACK) || (ctrl_mode == MODE_ROTATE) || (ctrl_mode == MODE_MOVE);
+  bool suppress_lds = (ctrl_mode == MODE_DOCK_BACK) || (ctrl_mode == MODE_ROTATE) || (ctrl_mode == MODE_MOVE && move_dir >= 0.0f);
   if (!suppress_lds && ctrl_mode == MODE_PATH && path_len > 0) {
     float mx = 0.0f, my = 0.0f, mth = 0.0f;
     get_map_pose(mx, my, mth);
@@ -2084,8 +2114,14 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       suppress_lds = true;
     }
   }
+  uint32_t lds_cd = LDS_COOLDOWN_MS;
+  if (motion_profile == PROFILE_CLEAN &&
+      (lds_front_m < 0.55f || lds_left_m < 0.38f || lds_right_m < 0.38f ||
+       (bumper_cooldown_ms > 0 && now_ms - bumper_cooldown_ms < 4000))) {
+    lds_cd = 1250;
+  }
   bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
-                 (last_lds_ms != 0 && fast_cycles_since_lds >= 2 && (now_ms - last_lds_ms >= LDS_COOLDOWN_MS));
+                 (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= lds_cd));
   if (!suppress_lds && lds_due) {
     write_uart_line(uart, "GetLDSScan");
     wait_state = WAIT_LDS;

@@ -183,6 +183,7 @@ class NeatoDriver(Node):
         self.dock_ev = threading.Event()
         self.dock_result = None
         self._last_rear_collision_ts = 0.0
+        self._last_reverse_ts = 0.0
         self.bumper_ev = threading.Event()
         self.obstacle_ev = threading.Event()
         self.snag_ev = threading.Event()
@@ -239,6 +240,8 @@ class NeatoDriver(Node):
             if not self.sock:
                 return False
             try:
+                if line.startswith("#MOVE -"):
+                    self._last_reverse_ts = time.monotonic()
                 if not line.endswith("\n"):
                     line += "\n"
                 self.sock.sendall(line.encode())
@@ -336,6 +339,8 @@ class NeatoDriver(Node):
                     self.odom_th = float(parts[3])
                     self.vx = float(parts[4])
                     self.vth = float(parts[5])
+                    if self.vx < -0.015:
+                        self._last_reverse_ts = time.monotonic()
                     bmask = int(parts[6])
                     self.bumpers = {
                         "LSIDE": bool(bmask & 1),
@@ -1589,6 +1594,20 @@ class NeatoDriver(Node):
                 self._bumper_hits.append((now, mx, my))
         self._publish_bumper_cloud()
 
+    def _record_rear_obstacle(self):
+        """Record a rear un-bumpered contact point in map frame and publish to bumper_layer."""
+        if self.mode != "nav" or not self.engaged or self.busy_maneuver == "dock_backup":
+            return
+        rx, ry, ryaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        ca, sa = math.cos(ryaw), math.sin(ryaw)
+        now = time.monotonic()
+        with self._bumper_lock:
+            for lx, ly in ((-0.18, -0.08), (-0.18, 0.0), (-0.18, 0.08)):
+                mx = rx + lx * ca - ly * sa
+                my = ry + lx * sa + ly * ca
+                self._bumper_hits.append((now, mx, my))
+        self._publish_bumper_cloud()
+
     def _clear_costmaps(self, keep_bumpers: bool = False):
         """Clear global costmap to recover from stale transient obstacles."""
         if not keep_bumpers:
@@ -2232,6 +2251,37 @@ class NeatoDriver(Node):
                     bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
                     tier = int(res.get("tier", 1))
                     self._set_map_pose(bx, by, byaw, ox=ox, oy=oy, oth=oth, reproject_scan=True)
+                    was_reversing = (self.vx < -0.015) or ((time.monotonic() - self._last_reverse_ts) <= 2.5)
+                    err_drop = float(res["cur_err"]) - float(res["best_err"])
+                    dpos = float(res["dpos"])
+                    dyaw = abs(float(res["dyaw_deg"]))
+                    if (
+                        was_reversing
+                        and float(res["best_err"]) < 0.085
+                        and err_drop >= 0.030
+                        and (dpos >= 0.075 or dyaw >= 12.0)
+                    ):
+                        self._send_line("#STOP_WHEELS")
+                        self._record_rear_obstacle()
+                        self._last_rear_collision_ts = time.monotonic()
+                        self.move_done_ev.set()
+                        self.bumper_ev.set()
+                        self.get_logger().warning(
+                            f"[REAR_IMPACT] Sudden odom-vs-LIDAR mismatch while backing "
+                            f"(dpos={dpos:.2f}m, dyaw={dyaw:.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels & marked rear obstacle"
+                        )
+                    elif (
+                        not was_reversing
+                        and float(res["best_err"]) < 0.075
+                        and err_drop >= 0.045
+                        and (dpos >= 0.14 or dyaw >= 22.0)
+                    ):
+                        self._send_line("#STOP_WHEELS")
+                        self.bumper_ev.set()
+                        self.get_logger().warning(
+                            f"[SLIP_IMPACT] Sudden odom-vs-LIDAR mismatch while driving "
+                            f"(dpos={dpos:.2f}m, dyaw={dyaw:.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels for replan"
+                        )
                     if tier in (2, 3):
                         self._last_reseed_ts = time.monotonic()
                         self.get_logger().warning(
