@@ -1391,7 +1391,7 @@ class NeatoDriver(Node):
 
         cur_x, cur_y, cur_yaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
         cur_err = self._score_pose_scan(smap, cur_x, cur_y, cur_yaw, obs.items())
-        if not force_global and cur_err <= 0.28:
+        if not force_global and cur_err <= 0.36:
             return {"reseeded": False, "cur_err": round(cur_err, 3), "reason": "amcl_ok"}
 
         occ, free = smap["occ"], smap["free"]
@@ -1447,19 +1447,18 @@ class NeatoDriver(Node):
         if not force_global:
             cr = h - 1 - int(round((cur_y - oy) / res))
             cc = int(round((cur_x - ox) / res))
-            win = int(round(2.5 / res))
+            win = int(round(1.8 / res))
             best = _search_region(cr - win, cr + win + 1, 3, cc - win, cc + win + 1, 3)
-        if best is None or best[0] > 0.20:
-            gbest = _search_region(4, h - 4, 5, 4, w - 4, 5)
-            if gbest is not None and (best is None or gbest[0] < best[0]):
-                best = gbest
+        else:
+            best = _search_region(4, h - 4, 5, 4, w - 4, 5)
 
         if best is None:
             return {"reseeded": False, "cur_err": round(cur_err, 3), "reason": "no_candidates"}
 
         best_err, best_x, best_y, best_yaw_deg = best
         best_yaw = wrap_angle(math.radians(best_yaw_deg))
-        if best_err < 0.22 and (force_global or best_err <= cur_err - 0.12):
+        local_ok = (best_err < 0.20 and best_err <= cur_err - 0.14 and math.hypot(best_x - cur_x, best_y - cur_y) <= 1.8)
+        if (force_global and best_err < 0.22) or (not force_global and local_ok):
             msg = PoseWithCovarianceStamped()
             msg.header.stamp = self.get_clock().now().to_msg()
             msg.header.frame_id = "map"
@@ -1493,7 +1492,7 @@ class NeatoDriver(Node):
         }
 
     def _plan_with_recovery(self, x: float, y: float, yaw: float, allow_goal_nudge: bool = True) -> list:
-        """Tiered global planner: direct -> clear costmaps -> relocalize -> escape -> global relocalize -> nudge."""
+        """Tiered global planner: direct -> clear costmaps -> local relocalize -> escape -> spin -> nudge."""
         pts = self._compute_global_path(x, y, yaw)
         if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
             return pts
@@ -1513,11 +1512,6 @@ class NeatoDriver(Node):
         self.get_logger().info("Plan recovery tier 2: escaping to open LIDAR space")
         if self._escape_open_space(prefer_back=True):
             self._clear_costmaps()
-            pts = self._compute_global_path(x, y, yaw)
-            if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
-                return pts
-
-        if self._auto_relocalize_if_drifted(force_global=True).get("reseeded"):
             pts = self._compute_global_path(x, y, yaw)
             if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
                 return pts

@@ -199,6 +199,7 @@ def _find_edge_entry(
     oy: float,
     h: int,
     w: int,
+    z_mask: np.ndarray = None,
 ):
     """Pick a wall-adjacent entry pose (x, y, yaw, perimeter_m) with an occupied wall on the right."""
     if len(edge_loop) < 3:
@@ -216,6 +217,8 @@ def _find_edge_entry(
 
     clear_best = None
     clear_dist = 1e9
+    inside_best = None
+    inside_dist = 1e9
     any_best = None
     any_dist = 1e9
     n = len(world_pts)
@@ -247,6 +250,13 @@ def _find_edge_entry(
                     pr = h - 1 - int(round((py - oy) / res))
                     if 0 <= pr < h and 0 <= pc < w and wall_occ[pr, pc]:
                         left_hits += 1
+                fwd_inside = True
+                if z_mask is not None:
+                    fx = mx + 0.55 * ftx
+                    fy = my + 0.55 * fty
+                    fc = int(round((fx - ox) / res))
+                    fr = h - 1 - int(round((fy - oy) / res))
+                    fwd_inside = 0 <= fr < h and 0 <= fc < w and bool(z_mask[fr, fc])
                 d_ref = math.hypot(mx - ref_xy[0], my - ref_xy[1])
                 cand = {
                     "x": round(mx, 3),
@@ -257,11 +267,14 @@ def _find_edge_entry(
                 if d_ref < any_dist:
                     any_dist = d_ref
                     any_best = cand
-                if left_hits == 0 and d_ref < clear_dist:
+                if fwd_inside and d_ref < inside_dist:
+                    inside_dist = d_ref
+                    inside_best = cand
+                if fwd_inside and left_hits == 0 and d_ref < clear_dist:
                     clear_dist = d_ref
                     clear_best = cand
                 break
-    return clear_best if clear_best is not None else any_best
+    return clear_best if clear_best is not None else (inside_best if inside_best is not None else any_best)
 
 
 def _room_orthogonal_angles(
@@ -766,7 +779,7 @@ def plan_coverage(
             ref_r = h - 1 - int(round((cur_xy[1] - oy) / res))
             ref_c = int(round((cur_xy[0] - ox) / res))
             edge_loop = _extract_edge_loop(edge_cleanable, (ref_r, ref_c), stride_cells=edge_stride)
-            edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w)
+            edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w, z_mask=z_mask)
             for pr, pc in edge_loop:
                 zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
             raw_floops = _extract_furniture_loops(cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.20)
