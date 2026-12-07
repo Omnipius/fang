@@ -769,6 +769,33 @@ class CleanMissionRunner:
             time.sleep(3.0)
         return bool(self.mgr.get_live_state(force=True)["status"].get("engaged"))
 
+    def _recover_disconnect(
+        self,
+        context: str,
+        rearm_clean: bool = False,
+        vacuum: bool = True,
+        brush: bool = True,
+        profile: str = None,
+    ) -> bool:
+        """Re-engage and restore motion profile / cleaning motors after a transient TCP disconnect."""
+        if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
+            return False
+        self.mgr.get_logger().warning(
+            f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} — re-engaging..."
+        )
+        if self.cancel_ev.wait(timeout=1.0):
+            return False
+        if not self._ensure_engaged(max_tries=4):
+            return False
+        if profile:
+            try:
+                self.mgr.call_driver("POST", "/internal/profile", {"profile": profile}, timeout=5.0)
+            except Exception:
+                pass
+        if rearm_clean:
+            self._set_clean_motors(True, vacuum, brush, reason=f"resume {context}", force=True)
+        return True
+
     def _ensure_clean_motors(self, vacuum: bool, brush: bool, force: bool = False):
         cur = self.mgr.get_live_state()["status"]
         if vacuum and (force or int(cur.get("vac_rpm", 0) or 0) < 300):
@@ -835,7 +862,7 @@ class CleanMissionRunner:
         except Exception:
             pass
         self._set_msg(f"Recharging ({reason}) — returning to dock...")
-        dr = self.mgr.call_driver("POST", "/internal/dock", timeout=300.0)
+        dr = self.mgr.call_driver("POST", "/internal/dock", timeout=480.0)
         if not dr.get("success"):
             self.mgr.get_logger().error(f"Recharge dock failed: {dr.get('message')}")
             return False
@@ -1000,16 +1027,31 @@ class CleanMissionRunner:
                 self._set_clean_motors(False, vacuum, brush, reason=f"transit to {zname}", force=True)
                 entered = False
                 if entry is not None:
-                    self._set_msg(f"Transiting to {zname} wall edge...")
-                    self.mgr.send_nav_goal(entry["x"], entry["y"], entry["yaw"], has_yaw=True)
-                    st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
+                    st = ""
+                    for entry_try in range(3):
+                        if self.cancel_ev.is_set():
+                            final_state = "cancelled"
+                            final_msg = f"Cancelled entering {zname}"
+                            return
+                        self._set_msg(f"Transiting to {zname} wall edge...")
+                        self.mgr.send_nav_goal(entry["x"], entry["y"], entry["yaw"], has_yaw=True)
+                        st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
+                        if st == "cancelled" or self.cancel_ev.is_set():
+                            final_state = "cancelled"
+                            final_msg = f"Cancelled entering {zname}"
+                            return
+                        if st == "fault":
+                            pre_snap = self.mgr.capture_snapshot()
+                            if entry_try < 2 and self._recover_disconnect(f"entering {zname} edge", profile="transit"):
+                                continue
+                            fault_snapshot = pre_snap
+                            final_state = "fault"
+                            final_msg = f"Robot offline / disconnected entering {zname}"
+                            return
+                        break
                     step_done += 1
                     with self.lock:
                         self.wp_index = step_done
-                    if st == "cancelled" or self.cancel_ev.is_set():
-                        final_state = "cancelled"
-                        final_msg = f"Cancelled entering {zname}"
-                        return
                     if st == "done:4":
                         entered = True
                         self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
@@ -1042,27 +1084,47 @@ class CleanMissionRunner:
                         if er.get("motion"):
                             room_metrics.append(er["motion"])
                         self.mgr.get_logger().info(f"{zname} wall-follow result: {er.get('message')}")
+                        if not er.get("success") and not self.mgr.get_live_state(force=True)["status"].get("engaged"):
+                            pre_snap = self.mgr.capture_snapshot()
+                            if not self._recover_disconnect(f"wall-following {zname}", profile="clean"):
+                                fault_snapshot = pre_snap
+                                final_state = "fault"
+                                final_msg = f"Robot offline / disconnected during {zname} wall follow"
+                                return
                 if not entered and stripes:
                     cur_amcl = self.mgr.get_live_state().get("status", {}).get("amcl") or [0.0, 0.0, 0.0]
                     cx, cy = float(cur_amcl[0]), float(cur_amcl[1])
                     cand_idxs = sorted(set([0, len(stripes) // 3, (2 * len(stripes)) // 3, len(stripes) - 1]))
                     cand_idxs.sort(key=lambda idx: math.hypot(stripes[idx]["x"] - cx, stripes[idx]["y"] - cy))
                     for cand in cand_idxs:
-                        if self.cancel_ev.is_set():
-                            final_state = "cancelled"
-                            final_msg = f"Cancelled entering {zname}"
-                            return
                         wp0 = stripes[cand]
-                        self._set_msg(f"Transiting to {zname} stripes...")
-                        self.mgr.send_nav_goal(wp0["x"], wp0["y"], wp0["yaw"], has_yaw=False)
-                        st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
-                        if st == "done:4":
-                            entered = True
+                        cand_done = False
+                        for cand_try in range(2):
+                            if self.cancel_ev.is_set():
+                                final_state = "cancelled"
+                                final_msg = f"Cancelled entering {zname}"
+                                return
+                            self._set_msg(f"Transiting to {zname} stripes...")
+                            self.mgr.send_nav_goal(wp0["x"], wp0["y"], wp0["yaw"], has_yaw=False)
+                            st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
+                            if st == "cancelled":
+                                final_state = "cancelled"
+                                final_msg = f"Cancelled entering {zname}"
+                                return
+                            if st == "fault":
+                                pre_snap = self.mgr.capture_snapshot()
+                                if cand_try == 0 and self._recover_disconnect(f"entering {zname} stripes", profile="transit"):
+                                    continue
+                                fault_snapshot = pre_snap
+                                final_state = "fault"
+                                final_msg = f"Robot offline / disconnected entering {zname}"
+                                return
+                            if st == "done:4":
+                                entered = True
+                                cand_done = True
                             break
-                        if st == "cancelled":
-                            final_state = "cancelled"
-                            final_msg = f"Cancelled entering {zname}"
-                            return
+                        if cand_done:
+                            break
                 if not entered:
                     self.mgr.get_logger().warning(f"Skipping unreachable room {zname} (failed room entry)")
                     step_done += sum(len(fl) for fl in floops) + len(stripes)
@@ -1118,24 +1180,40 @@ class CleanMissionRunner:
                                 with self.lock:
                                     self.wp_index = step_done
                                     self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
-                                self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False)
-                                st = self._wait_nav_done(
-                                    timeout_s=45.0,
-                                    tracker=tracker,
-                                    allow_eco=True,
-                                    vacuum=vacuum,
-                                    brush=brush,
-                                    goal_xy=(wpt["x"], wpt["y"]),
-                                )
-                                if st == "cancelled":
-                                    final_state = "cancelled"
-                                    final_msg = f"Stopped during {zname} furniture (cancelled)"
-                                    return
-                                if st == "fault" and self.mgr.latest_status.get("wheel_drops"):
-                                    fault_snapshot = self.mgr.capture_snapshot()
-                                    final_state = "fault"
-                                    final_msg = f"Stopped during {zname} furniture (wheel_drop)"
-                                    return
+                                st = ""
+                                for wpt_try in range(2):
+                                    self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False)
+                                    st = self._wait_nav_done(
+                                        timeout_s=45.0,
+                                        tracker=tracker,
+                                        allow_eco=True,
+                                        vacuum=vacuum,
+                                        brush=brush,
+                                        goal_xy=(wpt["x"], wpt["y"]),
+                                    )
+                                    if st == "cancelled":
+                                        final_state = "cancelled"
+                                        final_msg = f"Stopped during {zname} furniture (cancelled)"
+                                        return
+                                    if st == "fault":
+                                        pre_snap = self.mgr.capture_snapshot()
+                                        if wpt_try == 0 and self._recover_disconnect(
+                                            f"edging {zname} furniture",
+                                            rearm_clean=True,
+                                            vacuum=vacuum,
+                                            brush=brush,
+                                            profile="clean",
+                                        ):
+                                            continue
+                                        fault_snapshot = pre_snap
+                                        final_state = "fault"
+                                        final_msg = (
+                                            f"Stopped during {zname} furniture (wheel_drop)"
+                                            if self.mgr.latest_status.get("wheel_drops")
+                                            else f"Robot offline / disconnected during {zname} furniture"
+                                        )
+                                        return
+                                    break
                                 if st != "done:4":
                                     self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
                     finally:
@@ -1157,6 +1235,7 @@ class CleanMissionRunner:
 
                 try:
                     consec_fail = 0
+                    stripe_rec_tries = 0
                     idx = 0
                     while idx < len(stripes):
                         wp = stripes[idx]
@@ -1190,7 +1269,13 @@ class CleanMissionRunner:
                             cur = self.mgr.get_live_state()["status"]
                         if not cur.get("engaged"):
                             pre_snap = self.mgr.capture_snapshot()
-                            if cur.get("wheel_drops") or not self._ensure_engaged(max_tries=2):
+                            if not self._recover_disconnect(
+                                f"cleaning {zname} stripe {idx + 1}",
+                                rearm_clean=True,
+                                vacuum=vacuum,
+                                brush=brush,
+                                profile="clean",
+                            ):
                                 fault_snapshot = pre_snap
                                 final_state = "fault"
                                 final_msg = f"Stopped during {zname} (fault)"
@@ -1201,7 +1286,8 @@ class CleanMissionRunner:
                         elif not self._motors_desired_on:
                             self._set_clean_motors(True, vacuum, brush, reason=f"clean {zname}", force=(z_idx == 0 and idx == 0))
 
-                        step_done += 1
+                        if stripe_rec_tries == 0:
+                            step_done += 1
                         with self.lock:
                             self.wp_index = step_done
                             self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
@@ -1217,6 +1303,7 @@ class CleanMissionRunner:
                         )
                         if st == "done:4":
                             consec_fail = 0
+                            stripe_rec_tries = 0
                             idx += 1
                         elif st == "cancelled":
                             final_state = "cancelled"
@@ -1227,17 +1314,23 @@ class CleanMissionRunner:
                             final_state = "fault"
                             final_msg = f"Stopped during {zname} (wheel_drop)"
                             return
+                        elif st == "fault":
+                            pre_snap = self.mgr.capture_snapshot()
+                            if stripe_rec_tries < 2 and self._recover_disconnect(
+                                f"cleaning {zname} stripe {idx + 1}",
+                                rearm_clean=True,
+                                vacuum=vacuum,
+                                brush=brush,
+                                profile="clean",
+                            ):
+                                stripe_rec_tries += 1
+                                continue
+                            fault_snapshot = pre_snap
+                            final_state = "fault"
+                            final_msg = f"Robot offline / disconnected during {zname}"
+                            return
                         else:
-                            if st == "fault":
-                                pre_snap = self.mgr.capture_snapshot()
-                                if not self.mgr.get_live_state(force=True)["status"].get("engaged"):
-                                    if self._ensure_engaged(max_tries=2):
-                                        self._ensure_clean_motors(vacuum, brush, force=True)
-                                    else:
-                                        fault_snapshot = pre_snap
-                                        final_state = "fault"
-                                        final_msg = f"Robot offline / disconnected during {zname}"
-                                        return
+                            stripe_rec_tries = 0
                             consec_fail += 1
                             self.mgr.get_logger().warning(f"Skipping {zname} stripe {idx + 1} ({st}, consec={consec_fail})")
                             if consec_fail >= 3:
@@ -1271,7 +1364,7 @@ class CleanMissionRunner:
                 if self.mgr.latest_status.get("engaged"):
                     self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                     self._set_msg("Returning to dock...")
-                    dr = self.mgr.call_driver("POST", "/internal/dock", timeout=300.0)
+                    dr = self.mgr.call_driver("POST", "/internal/dock", timeout=480.0)
                     if dr.get("success"):
                         self.mgr.disengage()
                         final_msg = f"{final_msg} & docked"

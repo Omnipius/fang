@@ -108,9 +108,11 @@ inline uint32_t uart_recover_next_ms = 0;
 inline bool uart_dead = false;
 
 // Proactive Wi-Fi AP scanning & anti-flap roaming (no YAML changes required)
-static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 45000;
+static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 15000;
+static constexpr uint32_t WIFI_ROAM_URGENT_SCAN_INTERVAL_MS = 6000;
 static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 120000;
 static constexpr uint32_t WIFI_ROAM_SCAN_WAIT_MS = 2800;
+static constexpr uint32_t WIFI_ROAM_HANDOFF_DELAY_MS = 250;
 static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -58;     // Skip scans when signal is already strong
 static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -68;  // Never roam to a weak AP
 static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 12;     // Require >= +12 dB gain over current AP
@@ -125,6 +127,10 @@ inline esphome::wifi::bssid_t wifi_roam_cand_bssid = {};
 inline uint8_t wifi_roam_cand_streak = 0;
 inline uint32_t wifi_roam_switch_count = 0;
 inline uint8_t wifi_roam_ssid_buf[33] = {};
+inline bool wifi_roam_pending = false;
+inline uint32_t wifi_roam_exec_ms = 0;
+inline esphome::wifi::bssid_t wifi_roam_target_bssid = {};
+inline uint8_t wifi_roam_target_channel = 0;
 
 inline std::string aux_queue[AUX_CAP];
 inline int aux_head = 0;
@@ -2115,14 +2121,34 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
 
 inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   auto *wf = esphome::wifi::global_wifi_component;
-  if (!wf || !wf->is_connected() || wf->is_roaming()) {
+  if (!wf) {
+    return;
+  }
+  uint32_t now_ms = esphome::millis();
+
+  // Phase 0: Two-phase TCP handoff (flush #E WIFI_ROAM + clean TCP FIN before AP switch)
+  if (wifi_roam_pending) {
+    flush_tx();
+    if ((int32_t) (now_ms - wifi_roam_exec_ms) < 0) {
+      return;
+    }
+    wifi_roam_pending = false;
+    if (client_fd >= 0) {
+      close_client(uart);
+    }
+    esphome::wifi::WiFiAP target = wf->get_sta();
+    target.set_bssid(wifi_roam_target_bssid);
+    target.set_channel(wifi_roam_target_channel);
+    wf->start_connecting(target);
+    return;
+  }
+
+  if (!wf->is_connected() || wf->is_roaming()) {
     return;
   }
   if (uart_recovering || ctrl_mode == MODE_DOCK_BACK) {
     return;
   }
-
-  uint32_t now_ms = esphome::millis();
 
   // Phase A: Evaluate completed proactive scan
   if (wifi_roam_scanning) {
@@ -2184,7 +2210,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
       return;
     }
 
-    // Confirmed upgrade: pause wheels cleanly, notify driver, and roam to target BSSID
+    // Confirmed upgrade: pause wheels cleanly, notify driver, schedule two-phase AP switch
     if (wheels_moving || motors_active) {
       stop_wheels_only(uart);
     }
@@ -2199,22 +2225,18 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     wifi_roam_cand_streak = 0;
     wifi_roam_cand_bssid = {};
     wifi_roam_switch_count++;
+    wifi_roam_target_bssid = best->get_bssid();
+    wifi_roam_target_channel = best->get_channel();
+    wifi_roam_pending = true;
+    wifi_roam_exec_ms = now_ms + WIFI_ROAM_HANDOFF_DELAY_MS;
 
     ESP_LOGI(TAG, "Proactive WiFi roam #%u: cur=%d dBm -> cand=%d dBm (+%d dB, ch %u)",
              (unsigned) wifi_roam_switch_count, cur_rssi, best_rssi, gain, best->get_channel());
-
-    esphome::wifi::WiFiAP target = wf->get_sta();
-    target.set_bssid(best->get_bssid());
-    target.set_channel(best->get_channel());
-    wf->start_connecting(target);
     return;
   }
 
   // Phase B: Respect switch cooldown and periodic scan interval
   if (wifi_roam_last_switch_ms != 0 && (now_ms - wifi_roam_last_switch_ms) < WIFI_ROAM_COOLDOWN_MS) {
-    return;
-  }
-  if (wifi_roam_last_scan_ms != 0 && (now_ms - wifi_roam_last_scan_ms) < WIFI_ROAM_SCAN_INTERVAL_MS) {
     return;
   }
 
@@ -2223,6 +2245,11 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     wifi_roam_cand_streak = 0;
     wifi_roam_cand_bssid = {};
     wifi_roam_last_scan_ms = now_ms;
+    return;
+  }
+
+  uint32_t scan_int = (cur_rssi <= -68) ? WIFI_ROAM_URGENT_SCAN_INTERVAL_MS : WIFI_ROAM_SCAN_INTERVAL_MS;
+  if (wifi_roam_last_scan_ms != 0 && (now_ms - wifi_roam_last_scan_ms) < scan_int) {
     return;
   }
 

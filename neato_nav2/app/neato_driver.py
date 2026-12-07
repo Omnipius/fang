@@ -10,6 +10,7 @@ import math
 import os
 import queue
 import socket
+import struct
 import threading
 import time
 import urllib.request
@@ -28,7 +29,7 @@ from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalRespons
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2, PointField
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
@@ -71,6 +72,9 @@ class NeatoDriver(Node):
         self.dock_staging_yaw = float(os.environ.get("NEATO_DOCK_STAGING_YAW", "0.0"))
 
         self.pub_scan = self.create_publisher(LaserScan, "/scan", 10)
+        self.pub_bumper_cloud = self.create_publisher(PointCloud2, "/bumper_obstacles", 10)
+        self._bumper_hits = []
+        self._bumper_lock = threading.Lock()
         self.pub_odom = self.create_publisher(Odometry, "/odom", 10)
         self.pub_status = self.create_publisher(String, "/neato/status", 10)
         self.pub_init_pose = self.create_publisher(PoseWithCovarianceStamped, "/initialpose", 10)
@@ -471,6 +475,7 @@ class NeatoDriver(Node):
                         self.last_bump_event_mask = int(parts[1])
                     except ValueError:
                         pass
+                self._record_bumper_obstacle(self.last_bump_event_mask)
                 self._last_bump_ts = time.monotonic()
                 self.bumper_ev.set()
                 self.move_done_ev.set()
@@ -1395,8 +1400,66 @@ class NeatoDriver(Node):
         ok = self._send_line(cmd)
         self.get_logger().info(f"Sent #PATH ({len(pts)} pts, ok={ok}, yaw={has_yaw}:{final_yaw:.2f}): {cmd[:140]}")
 
-    def _clear_costmaps(self):
+    def _publish_bumper_cloud(self):
+        """Publish active persistent low-obstacle bumper hits to /bumper_obstacles."""
+        now = time.monotonic()
+        with self._bumper_lock:
+            self._bumper_hits = [(ts, mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0][-120:]
+            pts = list(self._bumper_hits)
+        if not pts:
+            return
+        pc = PointCloud2()
+        pc.header.stamp = self.get_clock().now().to_msg()
+        pc.header.frame_id = "map"
+        pc.height = 1
+        pc.width = len(pts)
+        pc.fields = [
+            PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+        ]
+        pc.is_bigendian = False
+        pc.point_step = 12
+        pc.row_step = 12 * len(pts)
+        pc.is_dense = True
+        buf = bytearray()
+        for _, mx, my in pts:
+            buf.extend(struct.pack("<fff", float(mx), float(my), 0.05))
+        pc.data = bytes(buf)
+        self.pub_bumper_cloud.publish(pc)
+
+    def _record_bumper_obstacle(self, mask: int):
+        """Record low-obstacle contact point(s) in map frame and publish to bumper_layer."""
+        if self.mode != "nav" or not self.engaged or self.busy_maneuver == "dock_backup":
+            return
+        rx, ry, ryaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        local_pts = []
+        if (mask & 2) and (mask & 4):
+            local_pts.extend([(0.18, -0.10), (0.18, 0.0), (0.18, 0.10)])
+        elif mask & 2:
+            local_pts.extend([(0.18, 0.04), (0.18, 0.11)])
+        elif mask & 4:
+            local_pts.extend([(0.18, -0.04), (0.18, -0.11)])
+        if mask & 1:
+            local_pts.append((0.08, 0.18))
+        if mask & 8:
+            local_pts.append((0.08, -0.18))
+        if not local_pts:
+            local_pts.append((0.18, 0.0))
+        ca, sa = math.cos(ryaw), math.sin(ryaw)
+        now = time.monotonic()
+        with self._bumper_lock:
+            for lx, ly in local_pts:
+                mx = rx + lx * ca - ly * sa
+                my = ry + lx * sa + ly * ca
+                self._bumper_hits.append((now, mx, my))
+        self._publish_bumper_cloud()
+
+    def _clear_costmaps(self, keep_bumpers: bool = False):
         """Clear global costmap to recover from stale transient obstacles."""
+        if not keep_bumpers:
+            with self._bumper_lock:
+                self._bumper_hits.clear()
         try:
             if self.cli_clear_global.wait_for_service(timeout_sec=1.0):
                 ev = threading.Event()
@@ -1407,6 +1470,9 @@ class NeatoDriver(Node):
                 time.sleep(0.35)
         except Exception:
             pass
+        if keep_bumpers:
+            self._publish_bumper_cloud()
+            time.sleep(0.20)
 
     def _front_corner_tight(self, thresh_m: float = 0.245) -> bool:
         """True if multiple front-hemisphere LIDAR rays sit inside D-corner swing radius."""
@@ -2319,7 +2385,7 @@ class NeatoDriver(Node):
                 self._wait_fresh_scan(timeout=2.5)
                 if consec_collisions >= 2:
                     self._escape_open_space(prefer_back=True)
-                    self._clear_costmaps()
+                    self._clear_costmaps(keep_bumpers=True)
                     self._auto_relocalize_if_drifted(force_global=False)
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 if not pts2:
@@ -2482,6 +2548,8 @@ class NeatoDriver(Node):
                 self.wheel_drops = False
                 self.last_error = ""
                 self.nav_state = "idle"
+                with self._bumper_lock:
+                    self._bumper_hits.clear()
 
                 time.sleep(3.5)
                 ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
