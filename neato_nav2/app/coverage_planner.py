@@ -10,7 +10,7 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw
 
-from map_cleaner import _dp_simplify_closed, _trace_boundary_polygons
+from map_cleaner import _dp_simplify_closed, _morph, _trace_boundary_polygons
 
 
 def _disk_erosion(mask: np.ndarray, radius_cells: int) -> np.ndarray:
@@ -701,8 +701,10 @@ def plan_coverage(
     start_xy: tuple = (0.0, 0.0),
     perimeter_pass: bool = True,
     edge_clearance_m: float = 0.16,
+    display_pgm: str = None,
+    leg_clearance_m: float = 0.16,
 ) -> dict:
-    """Compute perimeter + boustrophedon coverage waypoints avoiding walls and Keep-Outs."""
+    """Compute perimeter + boustrophedon coverage waypoints avoiding walls, Keep-Outs, and legs."""
     if not selected_zones:
         return {
             "waypoints": [],
@@ -726,6 +728,14 @@ def plan_coverage(
     free = arr >= 230
     wall_occ = arr < 100
 
+    disp_path = display_pgm or os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
+    legs_occ = np.zeros_like(free, dtype=bool)
+    if disp_path and os.path.exists(disp_path):
+        with Image.open(disp_path) as dim:
+            darr = np.array(dim.convert("L"))
+        if darr.shape == arr.shape:
+            legs_occ = free & (darr < 50)
+
     if os.path.exists(keepout_pgm):
         with Image.open(keepout_pgm) as kim:
             ko = np.array(kim.convert("L"))
@@ -734,12 +744,16 @@ def plan_coverage(
 
     clearance_cells = max(1, int(round(wall_clearance_m / res)))
     edge_cells = max(1, int(round(edge_clearance_m / res)))
+    leg_cells = max(1, int(round(leg_clearance_m / res)))
     start_rc = (
         h - 1 - int(round((float(start_xy[1]) - oy) / res)),
         int(round((float(start_xy[0]) - ox) / res)),
     )
-    safe = _keep_reachable_component(_disk_erosion(free, clearance_cells), start_rc)
-    edge_safe = _keep_reachable_component(_disk_erosion(free, edge_cells), start_rc)
+    safe_walls = _keep_reachable_component(_disk_erosion(free, clearance_cells), start_rc)
+    edge_safe_walls = _keep_reachable_component(_disk_erosion(free, edge_cells), start_rc)
+    leg_blocked = _morph(legs_occ, leg_cells, False, True) if np.any(legs_occ) else np.zeros_like(free, dtype=bool)
+    safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
+    edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
     edge_stride = max(4, int(round(0.35 / res)))
     max_seg_cells = max(4, int(round(1.6 / res)))
@@ -769,9 +783,9 @@ def plan_coverage(
             edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w, z_mask=z_mask)
             for pr, pc in edge_loop:
                 zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
-            raw_floops = _extract_furniture_loops(cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
+            raw_floops = _extract_furniture_loops(safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
             if not raw_floops:
-                raw_floops = _extract_furniture_loops(edge_cleanable, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
+                raw_floops = _extract_furniture_loops(edge_safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
             for fl in raw_floops:
                 best_k = min(range(max(1, len(fl) - 1)), key=lambda i: (fl[i][0] - ref_r) ** 2 + (fl[i][1] - ref_c) ** 2)
                 if len(fl) > 2 and math.hypot(fl[0][0] - fl[-1][0], fl[0][1] - fl[-1][1]) < 1.5:
@@ -779,7 +793,16 @@ def plan_coverage(
                     rot = ring_open[best_k:] + ring_open[:best_k] + [ring_open[best_k]]
                 else:
                     rot = fl
-                furniture_loops.append([(rr, cc, z["id"], z["name"], "edge") for rr, cc in rot])
+                clean_fl = []
+                for rr, cc in rot:
+                    iri = min(h - 1, max(0, int(round(rr))))
+                    ici = min(w - 1, max(0, int(round(cc))))
+                    if leg_blocked[iri, ici]:
+                        snap = _nearest_true_rc(edge_safe, (rr, cc))
+                        if snap is not None:
+                            rr, cc = float(snap[0]), float(snap[1])
+                    clean_fl.append((rr, cc, z["id"], z["name"], "edge"))
+                furniture_loops.append(clean_fl)
 
         zone_stripe_pts = []
         sweep_info = {"angle_deg": 0.0, "num_runs": 0, "u_turns": 0}

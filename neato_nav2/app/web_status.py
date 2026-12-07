@@ -168,6 +168,12 @@ class Nav2Manager:
             except Exception as exc:
                 self.logger.warning(f"[MAP_CLEAN] Startup clean skipped: {exc}")
         self.zones_mgr = ZonesManager("/data/zones.json")
+        if os.path.exists(MAP_PGM):
+            try:
+                rooms = self.zones_mgr.recompute_rooms(self.meta, MAP_PGM)
+                self.logger.info(f"[ROOMS_PARTITION] {len(rooms)} room(s): {[r['name'] for r in rooms]}")
+            except Exception as exc:
+                self.logger.warning(f"[ROOMS_PARTITION] Startup partition skipped: {exc}")
         self.diag = DiagnosticsStore("/data/diagnostics")
         self.error_state = self.diag.load_active_error()
         self.last_motion_summary = None
@@ -333,6 +339,7 @@ class Nav2Manager:
         res = self.call_driver("POST", "/internal/mapping/save", {}, timeout=15.0)
         if res.get("success"):
             self.meta = load_map_meta()
+            self.zones_mgr.recompute_rooms(self.meta, MAP_PGM)
             self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
             try:
                 self._http_json("POST", "/internal/mapping/stop", timeout=15.0)
@@ -599,6 +606,7 @@ class CleanMissionRunner:
             map_pgm=MAP_PGM,
             keepout_pgm=KEEPOUT_PGM,
             start_xy=(float(amcl[0]), float(amcl[1])),
+            display_pgm=MAP_DISPLAY_PGM,
         )
         self.mgr.last_preview = plan
         zone_plans = plan.get("zone_plans") or []
@@ -1188,7 +1196,7 @@ HTML_PAGE = """<!doctype html>
       <button id="m_select" class="active" onclick="setMode('select')">Select Rooms</button>
       <button id="m_nav" onclick="setMode('nav')">Navigate Here</button>
       <button id="m_ko" onclick="setMode('draw_ko')">+ Draw Keep-Out</button>
-      <button id="m_room" onclick="setMode('draw_room')">+ Draw Cleaning Zone</button>
+      <button id="m_div" onclick="setMode('draw_divider')">+ Add Room Divider</button>
       <span style="flex:1"></span>
       <button class="primary" onclick="callApi('api/mapping/start',{mode:'stock_clean'})">Map Home</button>
       <button class="ok" onclick="saveMap()">Save Map</button>
@@ -1202,7 +1210,7 @@ HTML_PAGE = """<!doctype html>
     <div id="drawbar" class="drawbar">
       <span id="draw_hint">Click corners on map (3+ points)</span>
       <input id="draw_name" type="text" placeholder="Zone name..." />
-      <button class="ok sm" onclick="finishPoly()">Save Zone</button>
+      <button id="draw_save_btn" class="ok sm" onclick="finishPoly()">Save Zone</button>
       <button class="sm" onclick="polyPts.pop();draw()">Undo Point</button>
       <button class="danger sm" onclick="setMode('select')">Cancel</button>
     </div>
@@ -1216,7 +1224,7 @@ HTML_PAGE = """<!doctype html>
       <div class="sub" id="motion_txt" style="margin-top:4px"></div>
     </div>
 
-    <h3>Cleaning Zones <button class="sm" onclick="resetRooms()">Clear Zones</button></h3>
+    <h3>Rooms <button class="sm" onclick="resetRooms()">Merge All</button></h3>
     <div class="list" id="rooms_list"></div>
     <div class="toolbar" style="margin-top:8px;margin-bottom:4px">
       <button onclick="previewClean()">Preview Path</button>
@@ -1225,6 +1233,9 @@ HTML_PAGE = """<!doctype html>
     </div>
     <div class="sub" id="preview_stats"></div>
 
+    <h3>Room Dividers</h3>
+    <div class="list" id="div_list"></div>
+
     <h3>Keep-Out Zones <span id="ko_sync" class="badge" style="font-size:10px">--</span></h3>
     <div class="list" id="ko_list"></div>
   </div>
@@ -1232,8 +1243,8 @@ HTML_PAGE = """<!doctype html>
 
 <script>
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
-let meta = null, mapImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[]}, S = 3;
-let mode = 'select', selectedRooms = new Set(), polyPts = [], preview = null, lastMapRefresh = 0, lastStackMode = 'standby';
+let meta = null, mapImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[], room_dividers:[]}, S = 3;
+let mode = 'select', selectedRooms = new Set(), polyPts = [], hoverWorld = null, preview = null, lastMapRefresh = 0, lastStackMode = 'standby';
 mapImg.src = 'api/map.png';
 
 async function loadMeta() {
@@ -1251,6 +1262,10 @@ async function init() {
 
 async function refreshZones() {
   zones = await (await fetch('api/zones')).json();
+  const validIds = new Set((zones.cleaning_zones || []).map(z => z.id));
+  for (const id of Array.from(selectedRooms)) {
+    if (!validIds.has(id)) selectedRooms.delete(id);
+  }
   renderLists();
   draw();
 }
@@ -1291,13 +1306,20 @@ async function callApi(url, body=null, method='POST') {
 }
 
 function setMode(m) {
-  mode = m; polyPts = [];
-  ['m_select','m_nav','m_ko','m_room'].forEach(id => document.getElementById(id).classList.remove('active'));
-  const mapBtn = {select:'m_select', nav:'m_nav', draw_ko:'m_ko', draw_room:'m_room'};
+  mode = m; polyPts = []; hoverWorld = null;
+  ['m_select','m_nav','m_ko','m_div'].forEach(id => document.getElementById(id).classList.remove('active'));
+  const mapBtn = {select:'m_select', nav:'m_nav', draw_ko:'m_ko', draw_divider:'m_div'};
   document.getElementById(mapBtn[m]).classList.add('active');
   const db = document.getElementById('drawbar');
-  db.classList.toggle('show', m === 'draw_ko' || m === 'draw_room');
-  document.getElementById('draw_name').value = m === 'draw_ko' ? 'Keep-Out' : 'Custom Zone';
+  const isDraw = (m === 'draw_ko' || m === 'draw_divider');
+  db.classList.toggle('show', isDraw);
+  const isDiv = (m === 'draw_divider');
+  document.getElementById('draw_hint').innerText = isDiv
+    ? 'Click start & end points between walls to split a room (2 clicks)'
+    : 'Click corners on map (3+ points)';
+  document.getElementById('draw_name').style.display = isDiv ? 'none' : '';
+  document.getElementById('draw_save_btn').style.display = isDiv ? 'none' : '';
+  if (!isDiv) document.getElementById('draw_name').value = 'Keep-Out';
   draw();
 }
 
@@ -1321,6 +1343,18 @@ function pointInPoly(x, y, poly) {
   return inside;
 }
 
+cv.addEventListener('mousemove', (ev) => {
+  if (!meta || mode !== 'draw_divider' || polyPts.length !== 1) return;
+  const r = cv.getBoundingClientRect();
+  const px = (ev.clientX - r.left) * (cv.width / r.width);
+  const py = (ev.clientY - r.top) * (cv.height / r.height);
+  hoverWorld = canvasToWorld(px, py);
+  draw();
+});
+cv.addEventListener('mouseleave', () => {
+  if (hoverWorld) { hoverWorld = null; draw(); }
+});
+
 cv.addEventListener('click', async (ev) => {
   if (!meta) return;
   const r = cv.getBoundingClientRect();
@@ -1329,9 +1363,19 @@ cv.addEventListener('click', async (ev) => {
   const [wx, wy] = canvasToWorld(px, py);
   if (mode === 'nav') {
     callApi('api/navigate', {x: wx, y: wy, yaw: 0.0, has_yaw: false});
-  } else if (mode === 'draw_ko' || mode === 'draw_room') {
+  } else if (mode === 'draw_ko') {
     polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
     draw();
+  } else if (mode === 'draw_divider') {
+    polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
+    if (polyPts.length >= 2) {
+      const pts = [polyPts[0], polyPts[1]];
+      setMode('select');
+      await callApi('api/zones/dividers', {points: pts});
+      await refreshZones();
+    } else {
+      draw();
+    }
   } else if (mode === 'select') {
     for (const z of zones.cleaning_zones) {
       if (pointInPoly(wx, wy, z.polygon)) {
@@ -1344,12 +1388,8 @@ cv.addEventListener('click', async (ev) => {
 
 async function finishPoly() {
   if (polyPts.length < 3) { alert('Need at least 3 points'); return; }
-  const name = document.getElementById('draw_name').value.trim() || (mode === 'draw_ko' ? 'Keep-Out' : 'Zone');
-  if (mode === 'draw_ko') {
-    await callApi('api/zones/keepout', {name, enabled: true, polygon: polyPts});
-  } else {
-    await callApi('api/zones/cleaning', {name, polygon: polyPts});
-  }
+  const name = document.getElementById('draw_name').value.trim() || 'Keep-Out';
+  await callApi('api/zones/keepout', {name, enabled: true, polygon: polyPts});
   setMode('select');
   await refreshZones();
 }
@@ -1362,13 +1402,18 @@ async function delKeepout(id) {
   await callApi(`api/zones/keepout/${id}`, null, 'DELETE');
   await refreshZones();
 }
-async function delRoom(id) {
-  selectedRooms.delete(id);
-  await callApi(`api/zones/cleaning/${id}`, null, 'DELETE');
+async function renameRoom(id, curName) {
+  const nm = prompt('Room name:', curName || '');
+  if (!nm || !nm.trim()) return;
+  await callApi(`api/zones/rooms/${id}/rename`, {name: nm.trim()});
+  await refreshZones();
+}
+async function delDivider(id) {
+  await callApi(`api/zones/dividers/${id}`, null, 'DELETE');
   await refreshZones();
 }
 async function resetRooms() {
-  if (!confirm('Clear all cleaning zones?')) return;
+  if (!confirm('Remove all room dividers and merge into Whole Floor?')) return;
   selectedRooms.clear();
   await callApi('api/zones/reset_rooms', {});
   await refreshZones();
@@ -1392,9 +1437,28 @@ function renderLists() {
   for (const z of zones.cleaning_zones) {
     const chk = selectedRooms.has(z.id) ? 'checked' : '';
     const d = document.createElement('div'); d.className = 'item';
-    d.innerHTML = `<label><input type="checkbox" ${chk} onchange="if(this.checked)selectedRooms.add('${z.id}');else selectedRooms.delete('${z.id}');draw()"><span class="dot" style="background:${z.color||'#38bdf8'}"></span>${z.name}</label><button class="danger sm" onclick="delRoom('${z.id}')">X</button>`;
+    const lbl = document.createElement('label');
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!chk;
+    cb.onchange = () => { if (cb.checked) selectedRooms.add(z.id); else selectedRooms.delete(z.id); draw(); };
+    const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = z.color || '#38bdf8';
+    lbl.appendChild(cb); lbl.appendChild(dot);
+    lbl.appendChild(document.createTextNode(z.area_m2 ? `${z.name} (${z.area_m2}m\u00b2)` : z.name));
+    const btn = document.createElement('button'); btn.className = 'sm'; btn.textContent = 'Rename';
+    btn.onclick = () => renameRoom(z.id, z.name);
+    d.appendChild(lbl); d.appendChild(btn);
     rl.appendChild(d);
   }
+  const dl = document.getElementById('div_list'); dl.innerHTML = '';
+  (zones.room_dividers || []).forEach((dv, idx) => {
+    const d = document.createElement('div'); d.className = 'item';
+    const sp = document.createElement('span'); sp.style.flex = '1';
+    const p0 = (dv.points || [[0,0]])[0], p1 = (dv.points || [[0,0]])[1] || p0;
+    sp.textContent = `Divider ${idx+1} (${p0[0].toFixed(1)},${p0[1].toFixed(1)}\u2192${p1[0].toFixed(1)},${p1[1].toFixed(1)})`;
+    const btn = document.createElement('button'); btn.className = 'danger sm'; btn.textContent = 'X';
+    btn.onclick = () => delDivider(dv.id);
+    d.appendChild(sp); d.appendChild(btn);
+    dl.appendChild(d);
+  });
   const kl = document.getElementById('ko_list'); kl.innerHTML = '';
   for (const k of zones.keepout_zones) {
     const d = document.createElement('div'); d.className = 'item';
@@ -1460,11 +1524,23 @@ function draw() {
     const sel = selectedRooms.has(z.id);
     const col = z.color || '#38bdf8';
     drawPoly(z.polygon, sel ? col+'55' : col+'22', sel ? '#ffffff' : col, sel ? [] : [4,4]);
-    const cx = z.polygon.reduce((a,p)=>a+p[0],0)/z.polygon.length;
-    const cy = z.polygon.reduce((a,p)=>a+p[1],0)/z.polygon.length;
-    const [tx, ty] = worldToCanvas(cx, cy);
-    ctx.fillStyle = '#e2e8f0'; ctx.font = 'bold 12px Inter,sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText(z.name, tx, ty);
+    const lx = (z.label_xy && z.label_xy.length >= 2) ? z.label_xy[0] : z.polygon.reduce((a,p)=>a+p[0],0)/z.polygon.length;
+    const ly = (z.label_xy && z.label_xy.length >= 2) ? z.label_xy[1] : z.polygon.reduce((a,p)=>a+p[1],0)/z.polygon.length;
+    const [tx, ty] = worldToCanvas(lx, ly);
+    ctx.save(); ctx.font = 'bold 12px Inter,sans-serif'; ctx.textAlign = 'center';
+    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 3; ctx.strokeText(z.name, tx, ty);
+    ctx.fillStyle = '#e2e8f0'; ctx.fillText(z.name, tx, ty);
+    ctx.restore();
+  }
+  for (const dv of (zones.room_dividers || [])) {
+    const pts = dv.points || [];
+    if (pts.length < 2) continue;
+    ctx.save(); ctx.beginPath();
+    pts.forEach((pt, idx) => { const [x,y] = worldToCanvas(pt[0], pt[1]); if(idx===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+    ctx.setLineDash([6,4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.setLineDash([]); ctx.fillStyle = '#facc15';
+    pts.forEach(pt => { const [x,y] = worldToCanvas(pt[0], pt[1]); ctx.beginPath(); ctx.arc(x,y,3.5,0,Math.PI*2); ctx.fill(); });
+    ctx.restore();
   }
   for (const k of zones.keepout_zones) {
     const on = k.enabled !== false;
@@ -1481,7 +1557,18 @@ function draw() {
     }
     ctx.restore();
   }
-  if (polyPts.length) drawPoly(polyPts, 'rgba(56,189,248,0.2)', '#38bdf8', [3,3]);
+  if (mode === 'draw_divider' && polyPts.length === 1) {
+    const [x1,y1] = worldToCanvas(polyPts[0][0], polyPts[0][1]);
+    ctx.save(); ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.arc(x1,y1,4,0,Math.PI*2); ctx.fill();
+    if (hoverWorld) {
+      const [x2,y2] = worldToCanvas(hoverWorld[0], hoverWorld[1]);
+      ctx.setLineDash([5,4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+    }
+    ctx.restore();
+  } else if (polyPts.length) {
+    drawPoly(polyPts, 'rgba(56,189,248,0.2)', '#38bdf8', [3,3]);
+  }
 
   const p = s.amcl || s.odom || [0,0,0];
   const th = p[2] || 0;
@@ -1730,6 +1817,9 @@ def main():
                 display_pgm=MAP_DISPLAY_PGM,
             )
             mgr.meta = load_map_meta()
+            mgr.zones_mgr.recompute_rooms(mgr.meta, MAP_PGM)
+            if mgr.mqtt_bridge:
+                mgr.mqtt_bridge.publish_discovery()
             if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
                 mgr.stop_stack()
             return res
@@ -1746,6 +1836,9 @@ def main():
             shutil.copy2(MAP_RAW_PGM, tmp_d)
             os.replace(tmp_d, MAP_DISPLAY_PGM)
             mgr.meta = load_map_meta()
+            mgr.zones_mgr.recompute_rooms(mgr.meta, MAP_PGM)
+            if mgr.mqtt_bridge:
+                mgr.mqtt_bridge.publish_discovery()
             if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
                 mgr.stop_stack()
             return {"success": True, "message": "Restored raw map backup"}
@@ -1808,11 +1901,33 @@ def main():
             mgr.mqtt_bridge.publish_discovery()
         return web.json_response({"success": deleted})
 
-    async def h_reset_rooms(_):
-        mgr.zones_mgr.reset_default_rooms()
+    async def h_dividers_add(request):
+        data = await request.json()
+        res = await run_bg(mgr.zones_mgr.add_divider, data.get("points"), mgr.meta, MAP_PGM)
         if mgr.mqtt_bridge:
             mgr.mqtt_bridge.publish_discovery()
-        return web.json_response({"success": True, "message": "All cleaning zones cleared"})
+        return web.json_response({"success": True, **res})
+
+    async def h_dividers_del(request):
+        did = request.match_info["id"]
+        deleted, zones = await run_bg(mgr.zones_mgr.delete_divider, did, mgr.meta, MAP_PGM)
+        if mgr.mqtt_bridge:
+            mgr.mqtt_bridge.publish_discovery()
+        return web.json_response({"success": deleted, "cleaning_zones": zones})
+
+    async def h_room_rename(request):
+        rid = request.match_info["id"]
+        data = await request.json()
+        z = mgr.zones_mgr.rename_room(rid, data.get("name", ""), data.get("color"))
+        if mgr.mqtt_bridge:
+            mgr.mqtt_bridge.publish_discovery()
+        return web.json_response({"success": True, "room": z})
+
+    async def h_reset_rooms(_):
+        zones = await run_bg(mgr.zones_mgr.clear_dividers, mgr.meta, MAP_PGM)
+        if mgr.mqtt_bridge:
+            mgr.mqtt_bridge.publish_discovery()
+        return web.json_response({"success": True, "message": "Merged into Whole Floor", "cleaning_zones": zones})
 
     async def h_preview(request):
         data = await request.json()
@@ -1822,7 +1937,14 @@ def main():
             all_z = mgr.zones_mgr.get_all()["cleaning_zones"]
             sel = [z for z in all_z if z["id"] in set(zone_ids)] if zone_ids else list(all_z)
             amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
-            return plan_coverage(sel, mgr.meta, MAP_PGM, KEEPOUT_PGM, start_xy=(float(amcl[0]), float(amcl[1])))
+            return plan_coverage(
+                sel,
+                mgr.meta,
+                MAP_PGM,
+                KEEPOUT_PGM,
+                start_xy=(float(amcl[0]), float(amcl[1])),
+                display_pgm=MAP_DISPLAY_PGM,
+            )
         res = await run_bg(compute)
         mgr.last_preview = res
         return web.json_response(res)
@@ -1891,6 +2013,9 @@ def main():
     app.router.add_delete("/api/zones/keepout/{id}", h_keepout_del)
     app.router.add_post("/api/zones/cleaning", h_cleaning_upsert)
     app.router.add_delete("/api/zones/cleaning/{id}", h_cleaning_del)
+    app.router.add_post("/api/zones/dividers", h_dividers_add)
+    app.router.add_delete("/api/zones/dividers/{id}", h_dividers_del)
+    app.router.add_post("/api/zones/rooms/{id}/rename", h_room_rename)
     app.router.add_post("/api/zones/reset_rooms", h_reset_rooms)
     app.router.add_post("/api/preview_coverage", h_preview)
     app.router.add_post("/api/clean_zones", h_clean)
