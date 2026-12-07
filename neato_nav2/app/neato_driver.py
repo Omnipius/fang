@@ -182,6 +182,11 @@ class NeatoDriver(Node):
         self.last_bump_event_mask = 0
         self.last_known_amcl = None
         self.last_event = ""
+        self.uart_fault_ev = threading.Event()
+        self.uart_recovered_ev = threading.Event()
+        self.uart_dead_ev = threading.Event()
+        self.uart_fault_active = False
+        self.uart_recoveries = 0
         self.motion_tracker = MotionQualityTracker()
         self._static_map_cache = None
 
@@ -285,8 +290,9 @@ class NeatoDriver(Node):
                     buf = buf[idx + 1 :]
                     self._dispatch_frame(frame)
             except socket.timeout:
-                if (self.engaged or self.passive_mapping) and (time.monotonic() - last_rx_ts) > 10.0:
-                    self.last_error = "TCP bridge telemetry timeout (>10s — robot offline or powered down)"
+                lim_s = 15.0 if self.uart_fault_active else 10.0
+                if (self.engaged or self.passive_mapping) and (time.monotonic() - last_rx_ts) > lim_s:
+                    self.last_error = f"TCP bridge telemetry timeout (>{lim_s:.0f}s — robot offline or powered down)"
                     self.get_logger().error(self.last_error)
                     self._handle_disconnect()
                     break
@@ -456,6 +462,23 @@ class NeatoDriver(Node):
             elif ev == "WATCHDOG":
                 self.last_error = "ESP32 deadman watchdog triggered"
                 self.goal_cancel_ev.set()
+            elif ev == "UART_FAULT":
+                self.uart_fault_active = True
+                self.uart_recovered_ev.clear()
+                self.uart_fault_ev.set()
+                self.get_logger().warning("[UART_FAULT] ESP32 bridge reported mainboard UART fault")
+            elif ev == "UART_RECOVERED":
+                self.uart_fault_active = False
+                self.uart_dead_ev.clear()
+                self.uart_fault_ev.clear()
+                self.uart_recovered_ev.set()
+                self.uart_recoveries += 1
+                self.get_logger().info(f"[UART_RECOVERED] ESP32 bridge resynced mainboard UART (total={self.uart_recoveries})")
+            elif ev == "UART_DEAD":
+                self.uart_fault_active = True
+                self.uart_dead_ev.set()
+                self.uart_fault_ev.set()
+                self.get_logger().error("[UART_DEAD] ESP32 bridge exhausted in-band UART retries")
             return
 
         try:
@@ -595,6 +618,8 @@ class NeatoDriver(Node):
             "bumpers": self.bumpers,
             "esp_mode": self.esp_mode,
             "esp_wp_idx": self.esp_wp_idx,
+            "uart_fault": self.uart_fault_active,
+            "uart_recoveries": self.uart_recoveries,
             "last_event": self.last_event,
             "last_error": self.last_error,
         }
@@ -723,6 +748,7 @@ class NeatoDriver(Node):
         deadline = time.monotonic() + float(max_s) + 3.0
         last_ka_ts = time.monotonic()
         reason = "completed"
+        uart_rec_count = 0
         try:
             while time.monotonic() < deadline:
                 now_m = time.monotonic()
@@ -739,6 +765,26 @@ class NeatoDriver(Node):
                 if not self.engaged or self.wheel_drops:
                     reason = "interrupted"
                     break
+                if self.uart_fault_ev.is_set() or (
+                    self._last_scan_ts > 0 and (now_m - self._last_scan_ts) > 14.0
+                ):
+                    if uart_rec_count >= 2:
+                        self._send_line("#STOP_WHEELS")
+                        self.last_error = "Repeated UART faults during edge follow"
+                        reason = "uart_fault"
+                        break
+                    uart_rec_count += 1
+                    t0 = time.monotonic()
+                    req_esp = not self.uart_fault_ev.is_set()
+                    if not self._recover_uart_link(request_esp=req_esp):
+                        reason = "uart_fault"
+                        break
+                    deadline += (time.monotonic() - t0)
+                    rem_s = max(5.0, deadline - time.monotonic() - 3.0)
+                    self.edge_done_ev.clear()
+                    self._handshake_cmd(f"#EDGE {float(max_m):.2f} {rem_s:.1f}", wait_s=2.0, expect="#ACK EDGE")
+                    last_ka_ts = time.monotonic()
+                    continue
                 if polygon and len(polygon) >= 3:
                     cx, cy = self.amcl_pose[0], self.amcl_pose[1]
                     inside = self._point_in_poly(cx, cy, polygon)
@@ -1119,6 +1165,16 @@ class NeatoDriver(Node):
                 elif self.path == "/internal/relocalize":
                     res = node._auto_relocalize_if_drifted(force_global=bool(body.get("force_global", False)))
                     self._send_json(res)
+                elif self.path == "/internal/uart_recover":
+                    ok = node._recover_uart_link(request_esp=True)
+                    self._send_json({
+                        "success": bool(ok),
+                        "uart_recoveries": node.uart_recoveries,
+                        "valid_rays": node.valid_rays,
+                        "ext_pwr": node.ext_pwr,
+                        "fuel_pct": node.fuel_pct,
+                        "message": "UART recovery succeeded" if ok else (node.last_error or "UART recovery failed"),
+                    })
                 elif self.path == "/internal/reload_keepout":
                     res = node.reload_keepout_mask(body.get("yaml_path", "/data/maps/keepout_mask.yaml"))
                     self._send_json(res)
@@ -1542,6 +1598,105 @@ class NeatoDriver(Node):
                     return pts
         return []
 
+    def _recover_uart_link(self, request_esp: bool = False) -> bool:
+        """Gracefully recover mainboard UART sync via Tier-1 ESP resync or Tier-2 bridge reconnect."""
+        self.get_logger().warning("[UART_RECOVER] Starting Tier-1 in-bridge UART recovery")
+        self.uart_fault_active = True
+        if request_esp:
+            self.uart_recovered_ev.clear()
+            self.uart_dead_ev.clear()
+            if self.sock and self.auto_mode:
+                self._send_line("#UART_RECOVER")
+
+        wait_until = time.monotonic() + 12.0
+        while time.monotonic() < wait_until:
+            if self.uart_recovered_ev.is_set():
+                break
+            if self.uart_dead_ev.is_set() or self.goal_cancel_ev.is_set() or not self.sock:
+                break
+            time.sleep(0.25)
+
+        if self.uart_recovered_ev.is_set():
+            self.uart_fault_active = False
+            self.uart_fault_ev.clear()
+            self.stalled_ev.clear()
+            self._wait_fresh_scan(timeout=4.0)
+            self._auto_relocalize_if_drifted(force_global=False)
+            self._clear_costmaps()
+            self.get_logger().info("[UART_RECOVER] Tier-1 recovery succeeded")
+            return True
+
+        if self.goal_cancel_ev.is_set():
+            return False
+
+        self.get_logger().warning("[UART_RECOVER] Tier-1 failed; starting Tier-2 bridge reconnect")
+        saved_vac = bool(self.vacuum_on)
+        saved_brush = bool(self.brush_on)
+        saved_profile = str(self.motion_profile or "transit")
+        saved_amcl = list(self.amcl_pose)
+        with self.ctrl_lock:
+            try:
+                self.auto_mode = False
+                self.rx_stop_ev.set()
+                old_sock = self.sock
+                self.sock = None
+                if old_sock:
+                    try:
+                        old_sock.close()
+                    except OSError:
+                        pass
+
+                self.ha_switch(False)
+                time.sleep(2.0)
+                self.ha_switch(True)
+                time.sleep(1.5)
+
+                s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.rx_stop_ev.clear()
+                self.sock = s
+                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
+                self.rx_thread.start()
+
+                pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
+                if "#PONG" not in pong:
+                    raise RuntimeError(f"Unexpected PING after bridge bounce: {pong!r}")
+                self._handshake_cmd("TestMode On", wait_s=3.0)
+                self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
+                self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
+                time.sleep(3.0)
+                ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+                if "AUTO_ON" not in ack:
+                    raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
+
+                self.auto_mode = True
+                self.engaged = True
+                self.uart_fault_active = False
+                self.uart_fault_ev.clear()
+                self.uart_dead_ev.clear()
+                self.stalled_ev.clear()
+                self.uart_recoveries += 1
+
+                self.set_motion_profile(saved_profile)
+                if saved_vac:
+                    self._send_line("#VAC 65")
+                    self.vacuum_on = True
+                if saved_brush:
+                    self._send_line("#BRUSH 1200")
+                    self.brush_on = True
+
+                self._wait_fresh_scan(timeout=4.0)
+                self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
+                self._auto_relocalize_if_drifted(force_global=False)
+                self._clear_costmaps()
+                self.get_logger().info("[UART_RECOVER] Tier-2 reconnect succeeded")
+                return True
+            except Exception as exc:
+                self.last_error = f"UART link unrecoverable: {exc}"
+                self.get_logger().error(self.last_error)
+                self._handle_disconnect()
+                return False
+
     def execute_path_goal(
         self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, timeout_s: float = 120.0, allow_goal_nudge: bool = True
     ) -> int:
@@ -1573,6 +1728,7 @@ class NeatoDriver(Node):
         last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
         last_replan_ts = time.monotonic()
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], time.monotonic())
+        uart_rec_count = 0
 
         def abort_check():
             return self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
@@ -1587,6 +1743,31 @@ class NeatoDriver(Node):
 
             if self.reached_ev.wait(timeout=0.35):
                 return GoalStatus.STATUS_SUCCEEDED
+
+            if self.uart_fault_ev.is_set() or (
+                self._last_scan_ts > 0
+                and (time.monotonic() - self._last_scan_ts) > 14.0
+                and self.esp_mode in (1, 6)
+            ):
+                if uart_rec_count >= 2:
+                    self._send_line("#STOP_WHEELS")
+                    self.last_error = "Repeated UART faults during path"
+                    return GoalStatus.STATUS_ABORTED
+                uart_rec_count += 1
+                t0 = time.monotonic()
+                req_esp = not self.uart_fault_ev.is_set()
+                if not self._recover_uart_link(request_esp=req_esp):
+                    return GoalStatus.STATUS_ABORTED
+                deadline += (time.monotonic() - t0)
+                pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                if not pts2:
+                    self.last_error = "No path after UART recovery"
+                    return GoalStatus.STATUS_ABORTED
+                pts = pts2
+                last_replan_ts = time.monotonic()
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
+                self._send_path_to_esp(pts, yaw, has_yaw)
+                continue
 
             if self.obstacle_ev.is_set():
                 self.obstacle_ev.clear()

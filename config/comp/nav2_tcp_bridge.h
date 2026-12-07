@@ -91,6 +91,14 @@ inline bool pending_motor_update = false;
 inline uint32_t passive_last_motors_ms = 0;
 inline uint32_t passive_last_lds_ms = 0;
 inline uint32_t passive_last_chg_ms = 0;
+inline uint32_t last_uart_rx_ms = 0;
+inline int uart_consec_timeouts = 0;
+inline int uart_bad_resp_streak = 0;
+inline bool uart_recovering = false;
+inline int uart_recover_attempts = 0;
+inline int uart_recover_step = 0;
+inline uint32_t uart_recover_next_ms = 0;
+inline bool uart_dead = false;
 
 inline std::string aux_queue[AUX_CAP];
 inline int aux_head = 0;
@@ -300,6 +308,32 @@ inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   w_cmd = 0.0f;
 }
 
+inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char *reason) {
+  if (!auto_mode || client_fd < 0 || uart_recovering) return;
+  ESP_LOGW(TAG, "UART fault (%s) -> starting graceful recovery", reason ? reason : "unknown");
+  if (uart) {
+    uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+  }
+  ctrl_mode = MODE_IDLE;
+  rotating_in_place = false;
+  pending_motor_update = false;
+  wheels_moving = false;
+  motors_active = false;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+  clear_aux();
+  wait_state = WAIT_NONE;
+  odom_init = false;
+  uart_dead = false;
+  uart_recovering = true;
+  uart_recover_attempts = 0;
+  uart_recover_step = 0;
+  uart_recover_next_ms = esphome::millis() + 250;
+  uart_consec_timeouts = 0;
+  uart_bad_resp_streak = 0;
+  emit_frame("#E UART_FAULT\x1A");
+}
+
 inline void reset_auto_state() {
   ctrl_mode = MODE_IDLE;
   motion_profile = PROFILE_TRANSIT;
@@ -311,6 +345,14 @@ inline void reset_auto_state() {
   passive_last_motors_ms = 0;
   passive_last_lds_ms = 0;
   passive_last_chg_ms = 0;
+  last_uart_rx_ms = 0;
+  uart_consec_timeouts = 0;
+  uart_bad_resp_streak = 0;
+  uart_recovering = false;
+  uart_recover_attempts = 0;
+  uart_recover_step = 0;
+  uart_recover_next_ms = 0;
+  uart_dead = false;
   clear_aux();
   path_len = 0;
   path_idx = 0;
@@ -836,11 +878,22 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
     return;
   }
 
+  last_uart_rx_ms = esphome::millis();
+  uart_consec_timeouts = 0;
+
+  if (auto_mode && !uart_recovering && !uart_dead &&
+      (payload.find("TestMode must be") != std::string::npos ||
+       payload.find("not in test mode") != std::string::npos)) {
+    trigger_uart_recovery(uart, "testmode_lost");
+    return;
+  }
+
   if (wait_state == WAIT_AUX) {
     wait_state = WAIT_NONE;
     return;
   }
   if (payload.find("AngleInDegrees") != std::string::npos) {
+    uart_bad_resp_streak = 0;
     parse_lds_and_emit(payload);
     last_lds_ms = esphome::millis();
     passive_last_lds_ms = last_lds_ms;
@@ -849,15 +902,30 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
     return;
   }
   if (payload.find("LeftWheel_PositionInMM") != std::string::npos) {
+    uart_bad_resp_streak = 0;
     parse_motors(payload);
     passive_last_motors_ms = esphome::millis();
     if (wait_state == WAIT_MOTORS) wait_state = WAIT_NONE;
+    if (auto_mode && (uart_recovering || uart_dead)) {
+      uart_recovering = false;
+      uart_dead = false;
+      uart_recover_attempts = 0;
+      uart_recover_step = 0;
+      uart_consec_timeouts = 0;
+      last_lds_ms = 0;
+      last_analog_ms = 0;
+      clean_motor_rearm_ms = 0;
+      last_motion_ms = esphome::millis();
+      ESP_LOGI(TAG, "UART link recovered cleanly");
+      emit_frame("#E UART_RECOVERED\x1A");
+      return;
+    }
     if (passive_mode) emit_telemetry();
     return;
   }
   if (payload.find("SNSR_LEFT_WHEEL_EXTENDED") != std::string::npos ||
       payload.find("LFRONTBIT") != std::string::npos) {
-    if (!passive_mode) {
+    if (!passive_mode && !uart_recovering && !uart_dead) {
       parse_digital_sensors(uart, payload);
       fast_cycles_since_lds++;
       fast_cycles_since_analog++;
@@ -885,6 +953,14 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
   if (wait_state == WAIT_SETMOTOR || starts_with(payload, "SetMotor")) {
     if (wait_state == WAIT_SETMOTOR) wait_state = WAIT_NONE;
     return;
+  }
+  if (auto_mode && !uart_recovering && !uart_dead &&
+      (wait_state == WAIT_LDS || wait_state == WAIT_MOTORS)) {
+    uart_bad_resp_streak++;
+    if (uart_bad_resp_streak >= 3) {
+      trigger_uart_recovery(uart, (wait_state == WAIT_LDS) ? "lds_bad_resp" : "motors_bad_resp");
+      return;
+    }
   }
   if (wait_state != WAIT_NONE) {
     wait_state = WAIT_NONE;
@@ -1662,6 +1738,11 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     return;
   }
+  if (line == "#UART_RECOVER") {
+    emit_frame("#ACK UART_RECOVER\x1A");
+    trigger_uart_recovery(uart, "host_req");
+    return;
+  }
   if (line[0] == '#') {
     return;
   }
@@ -1698,10 +1779,80 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (!auto_mode || client_fd < 0) return;
   uint32_t now_ms = esphome::millis();
 
+  if (uart_dead) {
+    if ((int32_t) (now_ms - uart_recover_next_ms) >= 0) {
+      write_uart_line(uart, "\r\nGetMotors");
+      wait_state = WAIT_MOTORS;
+      wait_sent_ms = now_ms;
+      uart_recover_next_ms = now_ms + 5000;
+    }
+    return;
+  }
+
+  if (uart_recovering) {
+    if ((int32_t) (now_ms - uart_recover_next_ms) < 0) {
+      return;
+    }
+    if (uart_recover_step == 0) {
+      uart_recover_attempts++;
+      if (uart_recover_attempts > 3) {
+        ESP_LOGE(TAG, "UART recovery failed after 3 attempts -> marking UART dead");
+        uart_recovering = false;
+        uart_dead = true;
+        send_safe_stop(uart);
+        uart_recover_next_ms = now_ms + 5000;
+        emit_frame("#E UART_DEAD\x1A");
+        return;
+      }
+      if (uart) uart->write_str("\r\n");
+      uart_recover_step = 1;
+      uart_recover_next_ms = now_ms + 300;
+      return;
+    }
+    if (uart_recover_step == 1) {
+      write_uart_line(uart, "TestMode On");
+      wait_state = WAIT_AUX;
+      wait_sent_ms = now_ms;
+      uart_recover_step = 2;
+      uart_recover_next_ms = now_ms + 500;
+      return;
+    }
+    if (uart_recover_step == 2) {
+      write_uart_line(uart, "SetLDSRotation On");
+      wait_state = WAIT_AUX;
+      wait_sent_ms = now_ms;
+      uart_recover_step = 3;
+      uart_recover_next_ms = now_ms + 600;
+      return;
+    }
+    if (uart_recover_step == 3) {
+      write_uart_line(uart, "SetMotor LWheelEnable RWheelEnable");
+      wait_state = WAIT_AUX;
+      wait_sent_ms = now_ms;
+      uart_recover_step = 4;
+      uart_recover_next_ms = now_ms + 400;
+      return;
+    }
+    if (uart_recover_step == 4) {
+      write_uart_line(uart, "GetMotors");
+      wait_state = WAIT_MOTORS;
+      wait_sent_ms = now_ms;
+      uart_recover_step = 5;
+      uart_recover_next_ms = now_ms + 1200;
+      return;
+    }
+    ESP_LOGW(TAG, "UART recovery attempt %d/3 timed out", uart_recover_attempts);
+    wait_state = WAIT_NONE;
+    uart_recover_step = 0;
+    uart_recover_next_ms = now_ms + 600;
+    return;
+  }
+
   if (wait_state != WAIT_NONE) {
     uint32_t tout = (wait_state == WAIT_LDS) ? LDS_CMD_TIMEOUT_MS : FAST_CMD_TIMEOUT_MS;
     if (now_ms - wait_sent_ms > tout) {
-      ESP_LOGW(TAG, "UART wait %d timed out (%u ms)", (int) wait_state, (unsigned) tout);
+      uart_consec_timeouts++;
+      ESP_LOGW(TAG, "UART wait %d timed out (%u ms, consec=%d)", (int) wait_state, (unsigned) tout, uart_consec_timeouts);
       if (wait_state == WAIT_LDS) {
         last_lds_ms = now_ms;
         fast_cycles_since_lds = 0;
@@ -1710,6 +1861,10 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         fast_cycles_since_analog = 0;
       }
       wait_state = WAIT_NONE;
+      if (uart_consec_timeouts >= 3) {
+        trigger_uart_recovery(uart, "uart_timeout");
+        return;
+      }
     } else {
       return;
     }

@@ -21,6 +21,9 @@ _EVENT_KEYS = (
     "STALLED",
     "WATCHDOG",
     "WHEEL_DROP",
+    "UART_FAULT",
+    "UART_RECOVERED",
+    "UART_DEAD",
     "REACHED",
     "EDGE_DONE",
 )

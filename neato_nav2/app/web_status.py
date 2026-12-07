@@ -1074,6 +1074,10 @@ class CleanMissionRunner:
                 low_msg = final_msg.lower()
                 if "wheel_drop" in low_msg or self.mgr.latest_status.get("wheel_drops"):
                     fault_code = "WHEEL_DROP"
+                elif "uart" in low_msg:
+                    fault_code = "UART_OFFLINE"
+                elif "offline" in low_msg or "disconnected" in low_msg:
+                    fault_code = "ROBOT_OFFLINE"
                 elif "dock" in low_msg:
                     fault_code = "DOCK_FAILED"
                 elif final_state == "error":
@@ -1699,6 +1703,11 @@ def main():
             await run_bg(mgr.call_driver, "POST", "/internal/relocalize", {"force_global": force_global}, 20.0)
         )
 
+    async def h_uart_recover(_):
+        return web.json_response(
+            await run_bg(mgr.call_driver, "POST", "/internal/uart_recover", {}, 35.0)
+        )
+
     async def h_vac_on(_):
         return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/vacuum_on", None, 10.0))
 
@@ -1826,6 +1835,7 @@ def main():
     app.router.add_post("/api/navigate", h_nav)
     app.router.add_post("/api/initialpose", h_initialpose)
     app.router.add_post("/api/relocalize", h_relocalize)
+    app.router.add_post("/api/uart_recover", h_uart_recover)
     app.router.add_post("/api/vacuum_on", h_vac_on)
     app.router.add_post("/api/vacuum_off", h_vac_off)
     app.router.add_post("/api/brush_on", h_brush_on)
