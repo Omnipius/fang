@@ -2459,10 +2459,17 @@ class NeatoDriver(Node):
             return GoalStatus.STATUS_ABORTED
 
         self._send_path_to_esp(pts, yaw, has_yaw)
-        deadline = time.monotonic() + timeout_s
+        dist_start = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
+        eff_timeout = (
+            max(float(timeout_s), min(420.0, dist_start * 20.0 + 90.0))
+            if self.motion_profile != "clean"
+            else float(timeout_s)
+        )
+        deadline = time.monotonic() + eff_timeout
         last_ka_ts = time.monotonic()
         recoveries = 0
-        max_recoveries = 2 if self.motion_profile == "clean" else 5
+        max_recoveries = 2 if self.motion_profile == "clean" else 8
+        last_rec_dist_goal = dist_start
         consec_obstacles = 0
         consec_collisions = 0
         stall_count = 0
@@ -2516,6 +2523,10 @@ class NeatoDriver(Node):
             if self.obstacle_ev.is_set():
                 self.obstacle_ev.clear()
                 recoveries += 1
+                last_rec_dist_goal = min(
+                    last_rec_dist_goal,
+                    math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]),
+                )
                 if recoveries > max_recoveries:
                     self._send_line("#STOP_WHEELS")
                     self.last_error = "Too many recoveries during path"
@@ -2561,6 +2572,10 @@ class NeatoDriver(Node):
                     time.sleep(0.45)
                     return GoalStatus.STATUS_SUCCEEDED
                 recoveries += 1
+                last_rec_dist_goal = min(
+                    last_rec_dist_goal,
+                    math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]),
+                )
                 if recoveries > max_recoveries:
                     self._send_line("#STOP_WHEELS")
                     self.last_error = "Too many collisions/snags during path"
@@ -2598,6 +2613,14 @@ class NeatoDriver(Node):
 
             now = time.monotonic()
             dist_goal = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
+            if self.motion_profile != "clean" and recoveries > 0 and dist_goal <= (last_rec_dist_goal - 2.0):
+                self.get_logger().info(
+                    f"Transit progress ({last_rec_dist_goal - dist_goal:.1f}m closer to goal); "
+                    f"resetting recoveries ({recoveries}->0)"
+                )
+                recoveries = 0
+                stall_count = 0
+                last_rec_dist_goal = dist_goal
 
             if math.hypot(self.amcl_pose[0] - progress_anchor[0], self.amcl_pose[1] - progress_anchor[1]) > 0.10 or dist_goal < 0.20:
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], now)
@@ -2606,6 +2629,7 @@ class NeatoDriver(Node):
             elif self.stalled_ev.is_set() or (now - progress_anchor[2] > 11.0):
                 self.stalled_ev.clear()
                 recoveries += 1
+                last_rec_dist_goal = min(last_rec_dist_goal, dist_goal)
                 stall_count += 1
                 if recoveries > max_recoveries:
                     self._send_line("#STOP_WHEELS")
@@ -2666,6 +2690,8 @@ class NeatoDriver(Node):
                     last_replan_ts = now
                     self._send_path_to_esp(pts, yaw, has_yaw)
 
+        self.last_error = f"Timed out ({eff_timeout:.0f}s) navigating to ({x:.2f}, {y:.2f})"
+        self.get_logger().warning(self.last_error)
         self._send_line("#STOP_WHEELS")
         return GoalStatus.STATUS_ABORTED
 
@@ -3311,15 +3337,43 @@ class NeatoDriver(Node):
                 )
                 if not in_staging:
                     st = GoalStatus.STATUS_ABORTED
-                    for dx, dy in ((0.0, 0.0), (0.10, 0.05), (0.17, 0.0), (0.07, -0.05)):
+                    staging_offsets = ((0.0, 0.0), (0.10, 0.05), (0.17, 0.0), (0.07, -0.05))
+                    no_progress = 0
+                    for attempt_idx in range(6):
+                        dx, dy = staging_offsets[attempt_idx % len(staging_offsets)]
                         sx, sy = self.dock_staging_x + dx, self.dock_staging_y + dy
-                        st = self.execute_path_goal(sx, sy, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=120.0, allow_goal_nudge=True)
-                        if st == GoalStatus.STATUS_SUCCEEDED or not self.engaged:
+                        dist_before = math.hypot(self.amcl_pose[0] - sx, self.amcl_pose[1] - sy)
+                        nav_timeout = max(150.0, min(420.0, dist_before * 20.0 + 90.0))
+                        st = self.execute_path_goal(
+                            sx,
+                            sy,
+                            yaw=self.dock_staging_yaw,
+                            has_yaw=True,
+                            timeout_s=nav_timeout,
+                            allow_goal_nudge=True,
+                        )
+                        if st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.wheel_drops:
                             break
-                        self.get_logger().warning(f"Staging pose ({sx:.2f}, {sy:.2f}) failed (status={st}); trying alternate")
+                        dist_after = math.hypot(self.amcl_pose[0] - sx, self.amcl_pose[1] - sy)
+                        if dist_after < dist_before - 1.5:
+                            no_progress = 0
+                            self.get_logger().warning(
+                                f"Staging pose ({sx:.2f}, {sy:.2f}) attempt {attempt_idx + 1}/6 interrupted after "
+                                f"{dist_before - dist_after:.1f}m progress ({self.last_error}); continuing"
+                            )
+                        else:
+                            no_progress += 1
+                            self.get_logger().warning(
+                                f"Staging pose ({sx:.2f}, {sy:.2f}) attempt {attempt_idx + 1}/6 failed "
+                                f"(status={st}, no_progress={no_progress}/3): {self.last_error}"
+                            )
+                            if no_progress >= 3:
+                                break
+                            self._escape_open_space(prefer_back=True)
+                            self._clear_costmaps()
                     if st != GoalStatus.STATUS_SUCCEEDED or not self.engaged:
                         res.success = False
-                        res.message = f"Failed to reach dock staging pose (status={st})"
+                        res.message = f"Failed to reach dock staging pose (status={st}): {self.last_error}"
                         return res
 
                 self._auto_relocalize_if_drifted(force_global=False)

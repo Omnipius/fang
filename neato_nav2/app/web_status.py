@@ -936,7 +936,7 @@ class CleanMissionRunner:
         except Exception:
             pass
         self._set_msg(f"Recharging ({reason}) — returning to dock...")
-        dr = self.mgr.call_driver("POST", "/internal/dock", timeout=480.0)
+        dr = self.mgr.call_driver("POST", "/internal/dock", timeout=720.0)
         if not dr.get("success"):
             self.mgr.get_logger().error(f"Recharge dock failed: {dr.get('message')}")
             return False
@@ -1023,6 +1023,47 @@ class CleanMissionRunner:
                 timeout=4.0,
             )
         return ("ok", time.monotonic(), True)
+
+    def _transit_timeout_for(self, tx: float, ty: float, floor_s: float = 120.0) -> float:
+        """Compute transit timeout scaled by distance from current pose to target."""
+        try:
+            cur = self.mgr.get_live_state().get("status") or {}
+            c_pose = cur.get("amcl") or cur.get("odom") or [0.0, 0.0, 0.0]
+            dist = math.hypot(float(tx) - float(c_pose[0]), float(ty) - float(c_pose[1]))
+        except Exception:
+            dist = 0.0
+        return max(float(floor_s), min(420.0, dist * 20.0 + 90.0))
+
+    def _resume_to_waypoint(
+        self,
+        tx: float,
+        ty: float,
+        tyaw: float,
+        zname: str,
+        tracker: CleanedAreaTracker,
+        vacuum: bool,
+        brush: bool,
+    ) -> str:
+        """Transit in motors-off transit profile back to the paused zone waypoint after recharging."""
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+        self._set_clean_motors(False, vacuum, brush, reason=f"resume transit to {zname}", force=True)
+        self._set_msg(f"Resuming — transiting back to {zname}...")
+        for attempt in range(2):
+            if self.cancel_ev.is_set():
+                return "cancelled"
+            t_out = self._transit_timeout_for(tx, ty, floor_s=120.0)
+            self.mgr.send_nav_goal(tx, ty, tyaw, has_yaw=False, line_start=None)
+            st = self._wait_nav_done(timeout_s=t_out, tracker=tracker, allow_eco=False)
+            if st == "cancelled" or self.cancel_ev.is_set():
+                return "cancelled"
+            if st == "fault":
+                if attempt == 0 and self._recover_disconnect(f"resuming {zname}", profile="transit"):
+                    continue
+                return "fault"
+            break
+        if self.mgr.is_running():
+            self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+        return "ok"
 
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
         final_state = "done"
@@ -1113,8 +1154,9 @@ class CleanMissionRunner:
                                 final_msg = f"Cancelled entering {zname}"
                                 return
                             self._set_msg(f"Transiting to {zname} wall edge...")
+                            t_out = self._transit_timeout_for(ewp0["x"], ewp0["y"])
                             self.mgr.send_nav_goal(ewp0["x"], ewp0["y"], ewp0["yaw"], has_yaw=False)
-                            st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
+                            st = self._wait_nav_done(timeout_s=t_out, tracker=tracker, allow_eco=False)
                             if st == "cancelled" or self.cancel_ev.is_set():
                                 final_state = "cancelled"
                                 final_msg = f"Cancelled entering {zname}"
@@ -1186,6 +1228,18 @@ class CleanMissionRunner:
                                 if did_rc:
                                     recharge_cycles += 1
                                     leg_start_ts = rc_val
+                                    res_st = self._resume_to_waypoint(
+                                        ewp["x"], ewp["y"], ewp["yaw"], zname, tracker, vacuum, brush
+                                    )
+                                    if res_st == "cancelled":
+                                        final_state = "cancelled"
+                                        final_msg = f"Cancelled resuming {zname}"
+                                        return
+                                    if res_st == "fault":
+                                        fault_snapshot = self.mgr.capture_snapshot()
+                                        final_state = "fault"
+                                        final_msg = f"Robot offline / disconnected resuming {zname}"
+                                        return
                                     cur = self.mgr.get_live_state()["status"]
                                 if not cur.get("engaged"):
                                     pre_snap = self.mgr.capture_snapshot()
@@ -1209,7 +1263,7 @@ class CleanMissionRunner:
                                 with self.lock:
                                     self.wp_index = step_done
                                     self.message = f"Edging {zname} ({step_done}/{total_steps})"
-                                line_s = (ring[ei - 1]["x"], ring[ei - 1]["y"])
+                                line_s = None if did_rc else (ring[ei - 1]["x"], ring[ei - 1]["y"])
                                 st = ""
                                 for e_try in range(2):
                                     self.mgr.send_nav_goal(ewp["x"], ewp["y"], ewp["yaw"], has_yaw=False, line_start=line_s)
@@ -1267,8 +1321,9 @@ class CleanMissionRunner:
                                 final_msg = f"Cancelled entering {zname}"
                                 return
                             self._set_msg(f"Transiting to {zname} stripes...")
+                            t_out = self._transit_timeout_for(wp0["x"], wp0["y"])
                             self.mgr.send_nav_goal(wp0["x"], wp0["y"], wp0["yaw"], has_yaw=False)
-                            st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=False)
+                            st = self._wait_nav_done(timeout_s=t_out, tracker=tracker, allow_eco=False)
                             if st == "cancelled":
                                 final_state = "cancelled"
                                 final_msg = f"Cancelled entering {zname}"
@@ -1336,6 +1391,18 @@ class CleanMissionRunner:
                                 if did_rc:
                                     recharge_cycles += 1
                                     leg_start_ts = rc_val
+                                    res_st = self._resume_to_waypoint(
+                                        wpt["x"], wpt["y"], wpt["yaw"], zname, tracker, vacuum, brush
+                                    )
+                                    if res_st == "cancelled":
+                                        final_state = "cancelled"
+                                        final_msg = f"Cancelled resuming {zname}"
+                                        return
+                                    if res_st == "fault":
+                                        fault_snapshot = self.mgr.capture_snapshot()
+                                        final_state = "fault"
+                                        final_msg = f"Robot offline / disconnected resuming {zname}"
+                                        return
                                     cur = self.mgr.get_live_state()["status"]
                                 c_pose = cur.get("amcl") or cur.get("odom") or [wpt["x"], wpt["y"], 0.0]
                                 if tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wpt["x"], wpt["y"]):
@@ -1348,7 +1415,7 @@ class CleanMissionRunner:
                                     self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
                                 st = ""
                                 for wpt_try in range(2):
-                                    fl_line = (fl[w_idx - 1]["x"], fl[w_idx - 1]["y"]) if w_idx > 0 else None
+                                    fl_line = None if did_rc else ((fl[w_idx - 1]["x"], fl[w_idx - 1]["y"]) if w_idx > 0 else None)
                                     self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False, line_start=fl_line)
                                     st = self._wait_nav_done(
                                         timeout_s=45.0,
@@ -1433,6 +1500,18 @@ class CleanMissionRunner:
                         if did_rc:
                             recharge_cycles += 1
                             leg_start_ts = rc_val
+                            res_st = self._resume_to_waypoint(
+                                wp["x"], wp["y"], wp["yaw"], zname, tracker, vacuum, brush
+                            )
+                            if res_st == "cancelled":
+                                final_state = "cancelled"
+                                final_msg = f"Cancelled resuming {zname}"
+                                return
+                            if res_st == "fault":
+                                fault_snapshot = self.mgr.capture_snapshot()
+                                final_state = "fault"
+                                final_msg = f"Robot offline / disconnected resuming {zname}"
+                                return
                             cur = self.mgr.get_live_state()["status"]
                         if not cur.get("engaged"):
                             pre_snap = self.mgr.capture_snapshot()
@@ -1459,7 +1538,7 @@ class CleanMissionRunner:
                             self.wp_index = step_done
                             self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
 
-                        line_s = (stripes[idx - 1]["x"], stripes[idx - 1]["y"]) if idx > 0 else None
+                        line_s = None if did_rc else ((stripes[idx - 1]["x"], stripes[idx - 1]["y"]) if idx > 0 else None)
                         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s)
                         st = self._wait_nav_done(
                             timeout_s=75.0,
@@ -1532,7 +1611,7 @@ class CleanMissionRunner:
                 if self.mgr.latest_status.get("engaged"):
                     self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                     self._set_msg("Returning to dock...")
-                    dr = self.mgr.call_driver("POST", "/internal/dock", timeout=480.0)
+                    dr = self.mgr.call_driver("POST", "/internal/dock", timeout=720.0)
                     if dr.get("success"):
                         self.mgr.disengage()
                         final_msg = f"{final_msg} & docked"
@@ -2124,7 +2203,7 @@ def main():
             r = mgr.engage()
             if not r.get("success"):
                 return
-        mgr.call_driver("POST", "/internal/dock", timeout=300.0)
+        mgr.call_driver("POST", "/internal/dock", timeout=720.0)
         mgr.disengage()
 
     mgr.mqtt_bridge = MqttBridge(
@@ -2243,7 +2322,7 @@ def main():
 
     async def h_dock(_):
         mission.cancel()
-        return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/dock", None, 300.0))
+        return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/dock", None, 720.0))
 
     async def h_stop(_):
         mission.cancel()
