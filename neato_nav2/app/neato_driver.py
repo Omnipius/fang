@@ -3594,29 +3594,50 @@ class NeatoDriver(Node):
                 )
 
         dyaw = 0.0
+        is_pure_side = bmask in (1, 8)
+        is_front_corner = bool(bmask & 6) and ((bmask & 6) != 6)
         if not is_snag and not is_confirmed_obs and (bmask & 48) == 0 and front_min > (t_front + 0.07) and consec_collisions <= 3:
             seg_yaw = math.atan2(y - ls_xy[1], x - ls_xy[0]) if (ls_xy and math.hypot(x - ls_xy[0], y - ls_xy[1]) > 0.05) else None
             rel_yaw = wrap_angle(float(self.amcl_pose[2]) - seg_yaw) if seg_yaw is not None else 0.0
-            if (bmask & 12) and not (bmask & 3):
-                if seg_yaw is not None:
-                    dyaw = max(math.radians(3.0), min(math.radians(10.0), math.radians(3.0) - rel_yaw))
-                else:
-                    dyaw = math.radians(4.0)
-            elif (bmask & 3) and not (bmask & 12):
-                if seg_yaw is not None:
-                    dyaw = min(-math.radians(3.0), max(-math.radians(10.0), -math.radians(3.0) - rel_yaw))
-                else:
-                    dyaw = -math.radians(4.0)
+            if is_front_corner:
+                if (bmask & 12) and not (bmask & 3):
+                    if seg_yaw is not None:
+                        dyaw = max(math.radians(10.0), min(math.radians(14.0), math.radians(10.0) - rel_yaw))
+                    else:
+                        dyaw = math.radians(12.0)
+                elif (bmask & 3) and not (bmask & 12):
+                    if seg_yaw is not None:
+                        dyaw = min(-math.radians(10.0), max(-math.radians(14.0), -math.radians(10.0) - rel_yaw))
+                    else:
+                        dyaw = -math.radians(12.0)
+            elif is_pure_side:
+                if bmask == 8:
+                    if seg_yaw is not None:
+                        dyaw = max(math.radians(3.0), min(math.radians(8.0), math.radians(3.0) - rel_yaw))
+                    else:
+                        dyaw = math.radians(4.0)
+                elif bmask == 1:
+                    if seg_yaw is not None:
+                        dyaw = min(-math.radians(3.0), max(-math.radians(8.0), -math.radians(3.0) - rel_yaw))
+                    else:
+                        dyaw = -math.radians(4.0)
 
         if dyaw != 0.0:
-            self.get_logger().info(
-                f"[BUMPER_NUDGE] Grazing tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
-                f"-> heading trim {math.degrees(dyaw):+.1f}deg"
-            )
-            if consec_collisions >= 2:
+            if is_front_corner:
+                self.get_logger().info(
+                    f"[BUMPER_CORNER] Front-corner tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
+                    f"-> back 55mm & trim {math.degrees(dyaw):+.1f}deg"
+                )
+            else:
+                self.get_logger().info(
+                    f"[BUMPER_SIDE] Pure side graze (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
+                    f"-> heading trim {math.degrees(dyaw):+.1f}deg"
+                )
+            if is_front_corner or consec_collisions >= 2:
+                back_m = -0.055 if is_front_corner else -0.045
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_move_m(-0.045, 0.06)
+                self._send_move_m(back_m, 0.06)
                 self._wait_motion_ev(self.move_done_ev, 2.5)
             self.rotate_done_ev.clear()
             self.stalled_ev.clear()
@@ -3628,8 +3649,12 @@ class NeatoDriver(Node):
                 return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
             self._wait_fresh_scan(timeout=1.5)
             if ls_xy:
-                hold_m = 0.35 if consec_collisions == 1 else (0.55 if consec_collisions == 2 else 0.75)
-                lat_mag = 0.025 if consec_collisions == 1 else (0.055 if consec_collisions == 2 else 0.090)
+                if is_front_corner:
+                    hold_m = 0.55 if consec_collisions == 1 else (0.75 if consec_collisions == 2 else 0.90)
+                    lat_mag = 0.085 if consec_collisions == 1 else (0.120 if consec_collisions == 2 else 0.150)
+                else:
+                    hold_m = 0.35 if consec_collisions == 1 else (0.55 if consec_collisions == 2 else 0.75)
+                    lat_mag = 0.025 if consec_collisions == 1 else (0.055 if consec_collisions == 2 else 0.090)
                 lat_m = lat_mag if dyaw > 0.0 else -lat_mag
                 pts2 = self._build_stripe_line_path(
                     ls_xy,
@@ -3665,9 +3690,36 @@ class NeatoDriver(Node):
             time.sleep(0.25)
             return (GoalStatus.STATUS_SUCCEEDED, None, False)
 
-        if not is_snag and self.motion_profile != "edge" and front_min > (t_front + 0.06):
+        is_turret = (not is_snag) and bool(bmask & 48)
+        is_headon = (not is_snag) and ((bmask & 6) == 6) and (not is_confirmed_obs) and (not is_turret)
+        force_nav2_detour = bool(is_confirmed_obs or is_turret or is_headon)
+        if not is_snag and not force_nav2_detour and self.motion_profile != "edge" and front_min > (t_front + 0.06):
             self._record_bumper_obstacle(bmask)
-        if is_confirmed_obs:
+        if is_turret:
+            self.get_logger().info(
+                f"[BUMPER_TURRET] Overhang bump (mask={bmask}, consec={consec_collisions}) -> backing straight out 110mm & replanning"
+            )
+            if not is_confirmed_obs:
+                self._record_bumper_obstacle(bmask, confirmed=False)
+            self.move_done_ev.clear()
+            self.stalled_ev.clear()
+            self._send_move_m(-0.110, 0.06)
+            self._wait_motion_ev(self.move_done_ev, 3.5)
+            self._clear_costmaps(keep_bumpers=True)
+        elif is_headon:
+            self.get_logger().info(
+                f"[BUMPER_HEADON] Head-on bump (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) -> backing 85mm & routing around via Nav2"
+            )
+            self._record_bumper_obstacle(bmask, confirmed=False)
+            if consec_collisions >= 3:
+                self._escape_open_space(prefer_back=True)
+            else:
+                self.move_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_move_m(-0.085, 0.06)
+                self._wait_motion_ev(self.move_done_ev, 3.0)
+            self._clear_costmaps(keep_bumpers=True)
+        elif is_confirmed_obs:
             if consec_collisions >= 3 or local_tap_count >= 3:
                 self._escape_open_space(prefer_back=True)
             else:
@@ -3693,7 +3745,7 @@ class NeatoDriver(Node):
             self._send_line("#STOP_WHEELS")
         self._wait_fresh_scan(timeout=3.5)
         self._auto_relocalize_if_drifted(force_global=False)
-        pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and self.motion_profile == "edge" and not is_confirmed_obs) else []
+        pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and self.motion_profile == "edge" and not force_nav2_detour) else []
         pts2_ideal = bool(pts2)
         if not pts2:
             pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
