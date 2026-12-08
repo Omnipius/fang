@@ -2252,19 +2252,21 @@ class NeatoDriver(Node):
         if self.mode != "nav" or not self.engaged or self.busy_maneuver == "dock_backup":
             return
         pts = self._bumper_contact_points(mask)
+        rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
+        confirmed_pts = [(mx, my) for mx, my in pts if math.hypot(mx - rx, my - ry) >= 0.16]
         now = time.monotonic()
         with self._bumper_lock:
             for mx, my in pts:
                 self._bumper_hits.append((now, mx, my))
-            if confirmed:
+            if confirmed and confirmed_pts:
                 if not hasattr(self, "_confirmed_obstacles"):
                     self._confirmed_obstacles = []
-                for mx, my in pts:
-                    for ox_c, oy_c in ((0.0, 0.0), (0.07, 0.0), (-0.07, 0.0), (0.0, 0.07), (0.0, -0.07)):
-                        self._confirmed_obstacles.append((now, mx + ox_c, my + oy_c))
+                for mx, my in confirmed_pts:
+                    if not any(math.hypot(mx - ex, my - ey) < 0.06 for _, ex, ey in self._confirmed_obstacles):
+                        self._confirmed_obstacles.append((now, mx, my))
         self._publish_bumper_cloud()
-        if confirmed:
-            self._stamp_live_env_obstacle(pts)
+        if confirmed and confirmed_pts:
+            self._stamp_live_env_obstacle(confirmed_pts)
 
     def _record_rear_obstacle(self):
         """Record a rear un-bumpered contact point in map frame and publish to bumper_layer."""
@@ -2280,11 +2282,19 @@ class NeatoDriver(Node):
                 self._bumper_hits.append((now, mx, my))
         self._publish_bumper_cloud()
 
-    def _clear_costmaps(self, keep_bumpers: bool = False):
+    def _clear_costmaps(self, keep_bumpers: bool = False, drop_nearby_confirmed_m: float = 0.0):
         """Clear global costmap to recover from stale transient obstacles."""
-        if not keep_bumpers:
+        if not keep_bumpers or drop_nearby_confirmed_m > 0.0:
+            rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
             with self._bumper_lock:
-                self._bumper_hits.clear()
+                if not keep_bumpers:
+                    self._bumper_hits.clear()
+                if drop_nearby_confirmed_m > 0.0 and hasattr(self, "_confirmed_obstacles"):
+                    self._confirmed_obstacles = [
+                        (ts, mx, my)
+                        for ts, mx, my in self._confirmed_obstacles
+                        if math.hypot(mx - rx, my - ry) >= float(drop_nearby_confirmed_m)
+                    ]
         try:
             if self.cli_clear_global.wait_for_service(timeout_sec=1.0):
                 ev = threading.Event()
@@ -2342,7 +2352,7 @@ class NeatoDriver(Node):
 
         bumped_front = bool(self.last_bump_event_mask & 15)
         recent_rear = (time.monotonic() - self._last_rear_collision_ts) < 30.0
-        if prefer_back and not recent_rear and sector_min.get(180, 0.0) > 0.36 and (bumped_front or sector_min.get(0, 0.0) < 0.30):
+        if prefer_back and not recent_rear and sector_min.get(180, 0.0) > 0.30:
             self.get_logger().info(
                 f"Recovery escape: backing 120mm (rear_min={sector_min[180]:.2f}m, fwd_min={sector_min.get(0, 0.0):.2f}m, bump_mask={self.last_bump_event_mask})"
             )
@@ -2354,13 +2364,25 @@ class NeatoDriver(Node):
             return True
 
         scores = {c: 0.6 * sector_min[c] + 0.4 * sector_clear[c] for c in sector_min}
-        if bumped_front:
+        if bumped_front or prefer_back:
             scores[0] = scores.get(0, 0.0) - 2.0
         if self.last_bump_event_mask & 3:
             scores[45] = scores.get(45, 0.0) - 0.15
         if self.last_bump_event_mask & 12:
             scores[315] = scores.get(315, 0.0) - 0.15
-        if sector_min.get(180, 0.0) <= 0.36 or recent_rear:
+        rx_o, ry_o, rth_o = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        now_o = time.monotonic()
+        with self._bumper_lock:
+            near_conf = [
+                math.atan2(my - ry_o, mx - rx_o)
+                for ts, mx, my in getattr(self, "_confirmed_obstacles", [])
+                if (now_o - ts) <= 900.0 and 0.05 <= math.hypot(mx - rx_o, my - ry_o) <= 0.60
+            ]
+        for c in list(scores.keys()):
+            w_ang = wrap_angle(rth_o + math.radians(c))
+            if any(abs(wrap_angle(w_ang - c_ang)) <= math.radians(45.0) for c_ang in near_conf):
+                scores[c] = scores.get(c, 0.0) - 1.5
+        if sector_min.get(180, 0.0) <= 0.30 or recent_rear:
             scores[180] = -1.0
         best_sec = max(scores, key=lambda k: scores[k])
         if sector_min.get(best_sec, 0.0) <= 0.22:
@@ -2683,12 +2705,14 @@ class NeatoDriver(Node):
                 return False
             h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
             free = smap["free"]
+            rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
             for mx, my in pts:
-                for ox_c, oy_c in ((0.0, 0.0), (0.05, 0.0), (-0.05, 0.0), (0.0, 0.05), (0.0, -0.05)):
-                    c = int(round((float(mx) + ox_c - ox) / res))
-                    r = (h - 1) - int(round((float(my) + oy_c - oy) / res))
-                    if 0 <= r < h and 0 <= c < w and free[r, c] and not self._env_structural_mask[r, c]:
-                        self._env_log_odds[r, c] = min(6.0, float(self._env_log_odds[r, c]) + 3.5)
+                if math.hypot(float(mx) - rx, float(my) - ry) < 0.16:
+                    continue
+                c = int(round((float(mx) - ox) / res))
+                r = (h - 1) - int(round((float(my) - oy) / res))
+                if 0 <= r < h and 0 <= c < w and free[r, c] and not self._env_structural_mask[r, c]:
+                    self._env_log_odds[r, c] = min(6.0, float(self._env_log_odds[r, c]) + 3.5)
             new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
             diff_n = int(np.sum(new_added != self._env_added_mask))
             if diff_n >= 1:
@@ -3384,7 +3408,7 @@ class NeatoDriver(Node):
             return pts
 
         self.get_logger().info("Plan recovery tier 1: clearing costmaps & refreshing scan")
-        self._clear_costmaps()
+        self._clear_costmaps(drop_nearby_confirmed_m=0.30)
         self._wait_fresh_scan(timeout=2.5)
         pts = self._compute_global_path(x, y, yaw)
         if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
@@ -3550,7 +3574,7 @@ class NeatoDriver(Node):
 
         is_confirmed_obs = False
         local_tap_count = 0
-        if not is_snag and (front_min > (t_front + 0.07) or consec_collisions >= 3):
+        if not is_snag and bmask != 0 and (front_min > (t_front + 0.07) or consec_collisions >= 3):
             cpts = self._bumper_contact_points(bmask)
             cx = sum(p[0] for p in cpts) / len(cpts)
             cy = sum(p[1] for p in cpts) / len(cpts)
