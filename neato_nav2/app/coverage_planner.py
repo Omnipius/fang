@@ -866,6 +866,37 @@ def _expand_kinematic_edge_waypoints(
     return expanded
 
 
+def _expand_kinematic_stripe_waypoints(raw_stripe_wps: list, initial_yaw: float = None) -> list:
+    """Insert explicit stop+scan+rotate waypoints before every stripe and >20deg turn/lane-shift."""
+    if not raw_stripe_wps:
+        return []
+    out = [{**raw_stripe_wps[0], "action": "drive"}]
+    prev_yaw = initial_yaw
+    for idx in range(1, len(raw_stripe_wps)):
+        prev = raw_stripe_wps[idx - 1]
+        cur = raw_stripe_wps[idx]
+        dx = float(cur["x"]) - float(prev["x"])
+        dy = float(cur["y"]) - float(prev["y"])
+        seg_len = math.hypot(dx, dy)
+        if seg_len >= 0.08:
+            seg_yaw = round(math.atan2(dy, dx), 3)
+            if prev_yaw is None or abs(_wrap_angle(seg_yaw - prev_yaw)) > math.radians(20.0):
+                out.append({
+                    "x": prev["x"],
+                    "y": prev["y"],
+                    "yaw": seg_yaw,
+                    "zone_id": cur["zone_id"],
+                    "zone_name": cur["zone_name"],
+                    "phase": "stripe_turn",
+                    "action": "rotate",
+                })
+            out.append({**cur, "yaw": seg_yaw, "action": "drive"})
+            prev_yaw = seg_yaw
+        else:
+            out.append({**cur, "action": "drive"})
+    return out
+
+
 def _annotate_edge_corners(
     wps: list,
     inside_backup_m: float,
@@ -1613,7 +1644,7 @@ def plan_coverage(
             )
             for flw in raw_floop_world
         ]
-        stripe_world = _to_world_wps(zone_stripe_pts)
+        stripe_world = _expand_kinematic_stripe_waypoints(_to_world_wps(zone_stripe_pts))
 
         def _emit_kin_loop_segments(loop_wps: list):
             nonlocal prev_rc, est_len

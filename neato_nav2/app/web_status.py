@@ -1438,7 +1438,7 @@ class CleanMissionRunner:
                                         "POST",
                                         "/internal/rotate",
                                         {"yaw": ewp["yaw"], "wait_scan": True},
-                                        timeout=15.0,
+                                        timeout=28.0,
                                     )
                                     if not rt.get("success"):
                                         self.mgr.get_logger().warning(f"Edge rotate {ei}/{len(ring) - 1} note: {rt}")
@@ -1621,7 +1621,7 @@ class CleanMissionRunner:
                                     self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
                                 act = wpt.get("action")
                                 if act == "rotate":
-                                    self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=15.0)
+                                    self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0)
                                 elif act == "reverse":
                                     self.mgr.call_driver(
                                         "POST",
@@ -1773,6 +1773,37 @@ class CleanMissionRunner:
                             self.active_phase = "stripe"
                             self.phase_wp_seq = idx
                             self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
+
+                        if wp.get("action") == "rotate":
+                            rr = self.mgr.call_driver(
+                                "POST",
+                                "/internal/rotate",
+                                {"yaw": wp["yaw"], "wait_scan": True},
+                                timeout=28.0,
+                            )
+                            if self.cancel_ev.is_set():
+                                final_state = "cancelled"
+                                final_msg = f"Stopped during {zname} (cancelled)"
+                                return
+                            if not rr.get("success") and rr.get("status") == "fault":
+                                pre_snap = self.mgr.capture_snapshot()
+                                if stripe_rec_tries < 2 and self._recover_disconnect(
+                                    f"aligning {zname} stripe {idx + 1}",
+                                    rearm_clean=True,
+                                    vacuum=vacuum,
+                                    brush=brush,
+                                    profile="clean",
+                                ):
+                                    stripe_rec_tries += 1
+                                    continue
+                                fault_snapshot = pre_snap
+                                final_state = "fault"
+                                final_msg = f"Robot offline / disconnected during {zname}"
+                                return
+                            consec_fail = 0
+                            stripe_rec_tries = 0
+                            idx += 1
+                            continue
 
                         line_s = None if did_rc else ((stripes[idx - 1]["x"], stripes[idx - 1]["y"]) if idx > 0 else None)
                         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s)

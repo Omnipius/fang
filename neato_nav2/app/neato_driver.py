@@ -159,6 +159,7 @@ class NeatoDriver(Node):
         self.valid_rays = 0
         self.lds_hz = 0.0
         self._last_scan_ts = 0.0
+        self._last_telem_ts = 0.0
         self.last_ranges = [float("inf")] * 360
         self.latest_scan_xy = []
         self.vacuum_on = False
@@ -356,6 +357,7 @@ class NeatoDriver(Node):
                     self.odom_th = float(parts[3])
                     self.vx = float(parts[4])
                     self.vth = float(parts[5])
+                    self._last_telem_ts = time.monotonic()
                     if self.vx < -0.015:
                         self._last_reverse_ts = time.monotonic()
                     bmask = int(parts[6])
@@ -886,7 +888,8 @@ class NeatoDriver(Node):
                     reason = "interrupted"
                     break
                 if self.uart_fault_ev.is_set() or (
-                    self._last_scan_ts > 0 and (now_m - self._last_scan_ts) > 14.0
+                    getattr(self, "_last_telem_ts", 0.0) > 0
+                    and (now_m - self._last_telem_ts) > 6.5
                 ):
                     if uart_rec_count >= 2:
                         self._send_line("#STOP_WHEELS")
@@ -1012,19 +1015,83 @@ class NeatoDriver(Node):
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False
 
+    def _stationary_pose_fix(self, label: str = "turn") -> dict:
+        """Wait for a fresh stationary LIDAR scan and run synchronous Chamfer pose fix."""
+        if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+            return {"ok": False, "reason": "aborted"}
+        self._wait_fresh_scan(timeout=2.4)
+        if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+            return {"ok": False, "reason": "aborted"}
+        smap = self._load_static_map()
+        if smap is None:
+            return {"ok": False, "reason": "no_static_map"}
+        ranges = list(self.last_ranges)
+        cur_x, cur_y, cur_yaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        res = self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True)
+        if res.get("ok") and res.get("accept"):
+            bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
+            self._set_map_pose(bx, by, byaw, reproject_scan=True)
+            if int(res.get("tier", 1)) >= 2:
+                self._clear_costmaps()
+            if float(res.get("dpos", 0.0)) >= 0.015 or abs(float(res.get("dyaw_deg", 0.0))) >= 1.0:
+                self.get_logger().info(
+                    f"[TURN_FIX:{label}] tier={res.get('tier', 1)} err={res['cur_err']:.3f}->{res['best_err']:.3f}m "
+                    f"dpos={res['dpos']:.3f}m dyaw={res['dyaw_deg']:+.1f}deg "
+                    f"pose=({bx:.2f},{by:.2f},{math.degrees(byaw):+.1f}deg)"
+                )
+        return res
+
     def execute_rotate_primitive(self, target_yaw: float, wait_scan: bool = True) -> dict:
-        """Execute an explicit in-place rotation to target_yaw (rad)."""
+        """Stop, scan & fix pose -> rotate to target_yaw -> stop, scan & fix pose -> fine heading trim."""
         if not self.engaged or not self.auto_mode or not self.sock:
             return {"success": False, "message": "Engage robot first"}
         self._in_corner_maneuver = True
         try:
+            tyaw = wrap_angle(float(target_yaw))
+            if abs(float(getattr(self, "vx", 0.0))) > 0.015 or abs(float(getattr(self, "vth", 0.0))) > 0.02 or int(getattr(self, "esp_mode", 0)) != 0:
+                self._send_line("#STOP_WHEELS")
+                time.sleep(0.15)
+            if wait_scan:
+                self._stationary_pose_fix("pre_turn")
+            if self.goal_cancel_ev.is_set():
+                return {"success": False, "status": "cancelled"}
+            if not self.engaged or self.wheel_drops:
+                return {"success": False, "status": "fault"}
+
+            pre_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
+            if abs(pre_err) <= math.radians(2.5):
+                return {"success": True, "status": "already_aligned", "err_deg": round(math.degrees(pre_err), 1)}
+
             self.rotate_done_ev.clear()
             self.stalled_ev.clear()
-            self._send_line(f"#ROTATE {float(target_yaw):.4f} 0")
-            st_r = self._wait_motion_ev(self.rotate_done_ev, 7.0)
-            if wait_scan and st_r not in ("cancelled", "fault"):
-                self._wait_fresh_scan(timeout=1.5)
-            return {"success": st_r not in ("cancelled", "fault"), "status": st_r}
+            self._send_line(f"#ROTATE {tyaw:.4f} 0")
+            st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0)
+            if st_r in ("cancelled", "fault"):
+                return {"success": False, "status": st_r}
+
+            final_err_deg = round(math.degrees(wrap_angle(tyaw - float(self.amcl_pose[2]))), 1)
+            if wait_scan:
+                time.sleep(0.15)
+                self._stationary_pose_fix("post_turn")
+                if self.goal_cancel_ev.is_set():
+                    return {"success": False, "status": "cancelled"}
+                if not self.engaged or self.wheel_drops:
+                    return {"success": False, "status": "fault"}
+                post_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
+                if abs(post_err) > math.radians(2.5):
+                    self.get_logger().info(
+                        f"[TURN_TRIM] post_err={math.degrees(post_err):+.1f}deg -> fine rotate to {math.degrees(tyaw):+.1f}deg"
+                    )
+                    self.rotate_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self._send_line(f"#ROTATE {tyaw:.4f} 0")
+                    st_t = self._wait_motion_ev(self.rotate_done_ev, 5.0)
+                    if st_t in ("cancelled", "fault"):
+                        return {"success": False, "status": st_t}
+                    time.sleep(0.12)
+                    self._stationary_pose_fix("post_trim")
+                final_err_deg = round(math.degrees(wrap_angle(tyaw - float(self.amcl_pose[2]))), 1)
+            return {"success": True, "status": st_r, "final_err_deg": final_err_deg}
         finally:
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False
@@ -3007,7 +3074,7 @@ class NeatoDriver(Node):
         last_replan_ts = time.monotonic()
         last_evt_rejoin_guard = 0.0
         last_scan_check_ts = self._last_scan_ts
-        progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], time.monotonic())
+        progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], time.monotonic())
         uart_rec_count = 0
 
         def abort_check():
@@ -3025,8 +3092,8 @@ class NeatoDriver(Node):
                 return GoalStatus.STATUS_SUCCEEDED
 
             if self.uart_fault_ev.is_set() or (
-                self._last_scan_ts > 0
-                and (time.monotonic() - self._last_scan_ts) > 14.0
+                getattr(self, "_last_telem_ts", 0.0) > 0
+                and (time.monotonic() - self._last_telem_ts) > 6.5
                 and self.esp_mode in (1, 6)
             ):
                 if uart_rec_count >= 2:
@@ -3047,7 +3114,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
-                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
@@ -3112,7 +3179,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
-                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
@@ -3167,7 +3234,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = pts2_ideal
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
-                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
@@ -3182,11 +3249,15 @@ class NeatoDriver(Node):
                 stall_count = 0
                 last_rec_dist_goal = dist_goal
 
-            if math.hypot(self.amcl_pose[0] - progress_anchor[0], self.amcl_pose[1] - progress_anchor[1]) > 0.10 or dist_goal < 0.20:
-                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], now)
+            if (
+                math.hypot(self.amcl_pose[0] - progress_anchor[0], self.amcl_pose[1] - progress_anchor[1]) > 0.10
+                or abs(wrap_angle(self.amcl_pose[2] - progress_anchor[2])) > 0.15
+                or dist_goal < 0.20
+            ):
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], now)
                 consec_obstacles = 0
                 consec_collisions = 0
-            elif self.stalled_ev.is_set() or (now - progress_anchor[2] > 11.0):
+            elif self.stalled_ev.is_set() or (now - progress_anchor[3] > 15.0):
                 self.stalled_ev.clear()
                 recoveries += 1
                 last_rec_dist_goal = min(last_rec_dist_goal, dist_goal)
@@ -3212,7 +3283,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
-                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 

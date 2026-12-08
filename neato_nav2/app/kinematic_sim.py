@@ -190,14 +190,14 @@ class _KinematicRunner:
         if not poly:
             return
         gx, gy = float(poly[-1][0]), float(poly[-1][1])
-        arrive_r = 0.045 if profile == "edge" else (0.075 if profile == "clean" else 0.080)
+        arrive_r = 0.045 if profile in ("edge", "clean") else 0.080
         rotating_in_place = False
         idx_hint = 0
         for _ in range(1200):
             d_goal = math.hypot(gx - self.x, gy - self.y)
             if d_goal < arrive_r:
                 break
-            base_la = 0.34 if profile in ("edge", "clean") else 0.40
+            base_la = 0.26 if profile in ("edge", "clean") else 0.40
             # Pure pursuit carrot lookup
             if len(poly) == 1:
                 cx, cy, cte = gx, gy, d_goal
@@ -390,6 +390,16 @@ def simulate_plan(
             transit_to(runner, float(sw0["x"]), float(sw0["y"]), zid)
             prev_xy = (float(sw0["x"]), float(sw0["y"]))
             for sw in stripes[1:]:
+                act = str(sw.get("action") or "drive")
+                if act == "rotate":
+                    runner.rotate_to(
+                        float(sw["yaw"]),
+                        str(sw.get("phase") or "stripe_turn"),
+                        zid,
+                        (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]),
+                        active_clean=True,
+                    )
+                    continue
                 wx, wy = float(sw["x"]), float(sw["y"])
                 if math.hypot(wx - runner.x, wy - runner.y) > 0.45:
                     # Check if straight line is clear; if crossing obstacle, route cleanly
@@ -398,7 +408,7 @@ def simulate_plan(
                         prev_xy = (wx, wy)
                         continue
                 seg = (prev_xy[0], prev_xy[1], wx, wy)
-                runner.follow_polyline([(runner.x, runner.y), (wx, wy)], "clean", "stripe", zid, seg, active_clean=True)
+                runner.follow_polyline([prev_xy, (wx, wy)], "clean", "stripe", zid, seg, active_clean=True)
                 prev_xy = (wx, wy)
 
     devs = [s[2] for s in runner.samples]

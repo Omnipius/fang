@@ -1287,6 +1287,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     }
     if (fabsf(yaw_err) < tol) {
       ctrl_mode = MODE_IDLE;
+      last_lds_ms = 0;
       soft_stop = true;
       emit_frame("#E ROTATE_DONE\x1A");
     } else if (now_ms - rot_stall_ms > 3000) {
@@ -1372,9 +1373,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       float gy = path[path_len - 1].y;
       float d_goal = hypotf(gx - mx, gy - my);
       bool is_clean_mode = (motion_profile == PROFILE_CLEAN || motion_profile == PROFILE_EDGE);
-      float arrive_r = (!path_has_yaw && motion_profile == PROFILE_EDGE)
-          ? 0.045f
-          : ((!path_has_yaw && motion_profile == PROFILE_CLEAN) ? 0.075f : 0.08f);
+      float arrive_r = (!path_has_yaw && is_clean_mode) ? 0.045f : 0.08f;
       if (d_goal < arrive_r) {
         if (path_has_yaw) {
           float yaw_err = wrap_angle(path_final_yaw - mth);
@@ -1409,7 +1408,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
         }
       } else {
         float base_la = is_clean_mode
-            ? clampf(0.32f + 0.35f * fabsf(v_cmd), 0.30f, 0.42f)
+            ? clampf(0.22f + 0.25f * fabsf(v_cmd), 0.22f, 0.30f)
             : clampf(0.36f + 0.45f * fabsf(v_cmd), 0.34f, 0.48f);
         float cx = gx, cy = gy, cte = 0.0f;
         find_carrot(mx, my, base_la, cx, cy, cte);
@@ -1472,7 +1471,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             }
           }
         } else {
-          float L_eff = fmaxf(0.18f, hypotf(lx, ly));
+          float L_eff = fmaxf(0.16f, hypotf(lx, ly));
           float kappa = (2.0f * ly) / (L_eff * L_eff);
           v_t = MAX_LIN_VEL / (1.0f + 1.8f * fabsf(kappa) + 1.5f * fmaxf(0.0f, cte - 0.06f));
           float min_v_goal = (d_goal < 0.25f) ? 0.035f : 0.06f;
@@ -1925,6 +1924,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     edge_backoff_until_ms = 0;
     pending_motor_update = false;
     lds_pre_straight_sent = false;
+    last_lds_ms = 0;
     emit_frame("#ACK STOP_WHEELS\x1A");
     return;
   }
@@ -2325,7 +2325,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
   bool contact_zone = (lds_front_m < 0.40f || (bumper_cooldown_ms > 0 && (now_ms - bumper_cooldown_ms) < 3500));
-  uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 3500 : (contact_zone ? 2200 : 2800);
+  uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 3500 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 2200 : 2800);
   bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
                  (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= lds_cd));
   if (!suppress_lds && lds_due) {
