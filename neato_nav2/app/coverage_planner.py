@@ -304,6 +304,33 @@ def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
     return out
 
 
+def _grid_edge_adjacent_free(mask: np.ndarray, p0: tuple, p1: tuple) -> bool:
+    """Return True if every 0.5-cell step along grid segment p0->p1 has free mask on >=1 side."""
+    h, w = mask.shape
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    dx, dy = x1 - x0, y1 - y0
+    dist = math.hypot(dx, dy)
+    if dist < 1e-6:
+        return True
+    nx, ny = -dy / dist, dx / dist
+    steps = max(2, int(math.ceil(dist * 2.0)))
+    for k in range(1, steps):
+        t = k / float(steps)
+        sx = x0 + t * dx
+        sy = y0 + t * dy
+        found = False
+        for sign in (-0.5, 0.5):
+            cc = int(math.floor(sx + sign * nx))
+            rr = int(math.floor(sy + sign * ny))
+            if 0 <= rr < h and 0 <= cc < w and bool(mask[rr, cc]):
+                found = True
+                break
+        if not found:
+            return False
+    return True
+
+
 def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False) -> list:
     """
     Convert an axis-aligned pixel-corner loop into clean intersections at exact inward offset,
@@ -346,7 +373,7 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
             l1 = math.hypot(*d1)
             l2 = math.hypot(*d2)
             if e_short <= 2.1 and l1 >= 1.0 and l2 >= 1.0 and (d1[0] * d2[0] + d1[1] * d2[1] < 0):
-                if l1 <= 2.1 or l2 <= 2.1:
+                if (l1 <= 2.1 or l2 <= 2.1) and _grid_edge_adjacent_free(mask, p0, p3):
                     merged.pop((idx + 1) % len(merged))
                     if idx < len(merged):
                         merged.pop(idx)

@@ -987,9 +987,39 @@ class NeatoDriver(Node):
                 self.stalled_ev.clear()
                 self._send_line(f"#ROTATE {float(next_yaw):.4f} 0")
                 st_r = self._wait_motion_ev(self.rotate_done_ev, 6.0)
+                if st_r not in ("cancelled", "fault"):
+                    self._wait_fresh_scan(timeout=1.5)
                 return {"success": st_r not in ("cancelled", "fault"), "kind": "inside", "status": st_r}
 
             if kind_s == "outside":
+                # Phase 1: If right IR sensor still sees the old wall, creep forward until corner falloff
+                if (zero - 12.0) <= self.wall_sensor_mm <= (zero + 95.0):
+                    self.move_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self.obstacle_ev.clear()
+                    self.bumper_ev.clear()
+                    self._send_line("#MOVE 0.120 0.06")
+                    deadline_clr = time.monotonic() + 2.5
+                    while time.monotonic() < deadline_clr:
+                        if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+                            self._send_line("#STOP_WHEELS")
+                            break
+                        if self.move_done_ev.wait(timeout=0.04):
+                            break
+                        if self.stalled_ev.is_set() or self.obstacle_ev.is_set() or self.bumper_ev.is_set():
+                            self.stalled_ev.clear()
+                            self.obstacle_ev.clear()
+                            self.bumper_ev.clear()
+                            self._send_line("#STOP_WHEELS")
+                            break
+                        ws_clr = self.wall_sensor_mm
+                        if ws_clr < 0.0 or ws_clr > (zero + 115.0):
+                            self._send_line("#STOP_WHEELS")
+                            break
+                    if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+                        return {"success": False, "status": "cancelled" if self.goal_cancel_ev.is_set() else "fault"}
+
+                # Phase 2: Rotate right 90 deg to align right side with new wall
                 self.rotate_done_ev.clear()
                 self.stalled_ev.clear()
                 self._send_line(f"#ROTATE {float(next_yaw):.4f} 0")
@@ -997,12 +1027,21 @@ class NeatoDriver(Node):
                 if st_r in ("cancelled", "fault"):
                     return {"success": False, "status": st_r}
 
+                # Phase 3: Only back up if right IR sensor actually sees a new wall; never back blindly into open space
+                time.sleep(0.20)
+                ws0 = self.wall_sensor_mm
+                has_new_wall = (zero - 12.0) <= ws0 <= (zero + 115.0)
+                if not has_new_wall:
+                    self.get_logger().info(
+                        f"[CORNER_OUTSIDE] No right wall in IR range ({ws0:.0f}mm) after turn -> skipping backup"
+                    )
+                    return {"success": True, "kind": "outside", "status": "no_wall_skip_backup"}
+
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                max_bk = max(0.06, min(0.24, float(backup_max_m)))
+                max_bk = max(0.06, min(0.14, float(backup_max_m)))
                 self._send_line(f"#MOVE -{max_bk:.3f} 0.06")
-                deadline = time.monotonic() + 5.0
-                saw_wall = (zero - 12.0) <= self.wall_sensor_mm <= (zero + 110.0)
+                deadline = time.monotonic() + 3.5
                 res_st = "done"
                 while time.monotonic() < deadline:
                     if self.goal_cancel_ev.is_set():
@@ -1020,9 +1059,7 @@ class NeatoDriver(Node):
                         res_st = "stalled"
                         break
                     ws = self.wall_sensor_mm
-                    if (zero - 12.0) <= ws <= (zero + 110.0):
-                        saw_wall = True
-                    elif saw_wall and (ws < 0.0 or ws > (zero + 135.0)):
+                    if ws < 0.0 or ws > (zero + 125.0):
                         self._send_line("#STOP_WHEELS")
                         res_st = "corner_falloff"
                         break
@@ -1637,7 +1674,7 @@ class NeatoDriver(Node):
         gx, gy = float(goal_xy[0]), float(goal_xy[1])
         vx, vy = gx - sx, gy - sy
         seg_len = math.hypot(vx, vy)
-        min_seg = 0.18 if self.motion_profile == "edge" else 0.40
+        min_seg = 0.12 if self.motion_profile == "edge" else 0.22
         if seg_len < min_seg:
             return []
         ux, uy = vx / seg_len, vy / seg_len
@@ -1665,11 +1702,7 @@ class NeatoDriver(Node):
                 cand.append((gx, gy))
         else:
             if self.motion_profile == "edge":
-                rejoin_s = min(seg_len, proj_s + max(0.35, 3.0 * cte))
-                if cte >= 0.06:
-                    approach_ang = math.atan2(cte, max(1e-3, rejoin_s - proj_s))
-                    if approach_ang > math.radians(20.0):
-                        return []
+                rejoin_s = min(seg_len, proj_s + max(0.25, 2.2 * cte))
             else:
                 rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
             cand = [(rx, ry)]
@@ -1681,7 +1714,7 @@ class NeatoDriver(Node):
         dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
         ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
         for _seg_idx, ((ax, ay), (bx, by)) in enumerate(zip(cand[:-1], cand[1:])):
-            seg_min_wall_d = 0.140 if self.motion_profile == "edge" else 0.19
+            seg_min_wall_d = 0.135 if self.motion_profile == "edge" else 0.18
             slen = math.hypot(bx - ax, by - ay)
             n = max(2, int(math.ceil(slen / 0.05)))
             for k in range(1, n + 1):
@@ -1704,7 +1737,7 @@ class NeatoDriver(Node):
         if len(dense) >= 3 and math.hypot(dense[0][0] - rx, dense[0][1] - ry) < 0.08:
             dense = dense[1:]
         look_m = 1.5 if hold_offset_m > 0.0 else 2.0
-        if dense and self._path_blocked_by_scan(dense, lookahead_m=look_m)[0]:
+        if dense and self.motion_profile != "edge" and self._path_blocked_by_scan(dense, lookahead_m=look_m)[0]:
             return []
         return dense
 
@@ -1729,7 +1762,7 @@ class NeatoDriver(Node):
             if dmap is not None:
                 col = int(round((hx - ox) / res))
                 row = int(round((sh - 1) - (hy - oy) / res))
-                wall_ignore_m = 0.22 if self.motion_profile == "edge" else 0.15
+                wall_ignore_m = 0.28 if self.motion_profile == "edge" else 0.24
                 if 0 <= row < sh and 0 <= col < sw and float(dmap[row, col]) < wall_ignore_m:
                     continue
             hits.append((hx, hy))
@@ -1795,7 +1828,7 @@ class NeatoDriver(Node):
                     min_s = s_min_hit
                 if d2_min <= 0.12 * 0.12 and s_min_hit <= 0.70:
                     dead_center_close = True
-        if hit_count >= 2 or (dead_center_close and hit_count >= 1):
+        if hit_count >= 4 or (dead_center_close and hit_count >= 2):
             return (True, min_s, hit_count)
         return (False, 0.0, 0)
 
@@ -2517,7 +2550,7 @@ class NeatoDriver(Node):
                     bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
                     tier = int(res.get("tier", 1))
                     if tier == 1 and (abs(self.vx) > 0.02 or abs(self.vth) > 0.02):
-                        alpha = 0.35
+                        alpha = 0.85 if float(res["best_err"]) < 0.055 else 0.50
                         nx = cur_x + alpha * (bx - cur_x)
                         ny = cur_y + alpha * (by - cur_y)
                         nyaw = wrap_angle(cur_yaw + alpha * wrap_angle(byaw - cur_yaw))
@@ -3063,7 +3096,7 @@ class NeatoDriver(Node):
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
-            if pts and self._last_scan_ts > last_scan_check_ts and (now - last_replan_ts > 3.0) and dist_goal > 0.32:
+            if self.motion_profile != "edge" and pts and self._last_scan_ts > last_scan_check_ts and (now - last_replan_ts > 3.0) and dist_goal > 0.32:
                 last_scan_check_ts = self._last_scan_ts
                 blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=1.25)
                 if blocked:
@@ -3094,7 +3127,7 @@ class NeatoDriver(Node):
             if pts and (now - last_replan_ts > 2.0) and dist_goal > 0.25:
                 rx, ry = self.amcl_pose[0], self.amcl_pose[1]
                 dist_pts = self._point_to_polyline_dist(rx, ry, pts)
-                thresh = 0.22 if self.motion_profile in ("clean", "edge") else 0.30
+                thresh = 0.16 if self.motion_profile in ("clean", "edge") else 0.30
                 want_replan = False
                 if dist_pts > thresh:
                     self.get_logger().info(f"Off-path drift ({dist_pts:.2f}m > {thresh:.2f}m); proactive rejoin")
