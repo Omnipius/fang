@@ -755,6 +755,7 @@ class CleanMissionRunner:
         self._cleaned_streak_xy = None
         self._eco_off_s = 0.0
         self._eco_off_since = None
+        self._motor_zero_since = 0.0
 
     def get_status(self) -> dict:
         with self.lock:
@@ -844,6 +845,8 @@ class CleanMissionRunner:
             if not s.get("engaged") or s.get("wheel_drops"):
                 return "fault"
             pose = s.get("amcl") or s.get("odom")
+            if self._motors_desired_on and (vacuum or brush):
+                self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
             if tracker is not None and pose and len(pose) >= 3:
                 px, py, pth = float(pose[0]), float(pose[1]), float(pose[2])
                 if int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100:
@@ -929,9 +932,39 @@ class CleanMissionRunner:
         if brush and (force or int(cur.get("brush_rpm", 0) or 0) < 100):
             self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
 
+    def _check_rearm_clean_motors(self, cur: dict, vacuum: bool, brush: bool, at_wp_start: bool = False):
+        """Ensure vacuum/brush stay running whenever desired ON (recover after WATCHDOG or transient stops)."""
+        if not self._motors_desired_on or not (vacuum or brush):
+            self._motor_zero_since = 0.0
+            return
+        vac_low = vacuum and int(cur.get("vac_rpm") or 0) < 300
+        brush_low = brush and int(cur.get("brush_rpm") or 0) < 100
+        if not (vac_low or brush_low):
+            self._motor_zero_since = 0.0
+            return
+        now_r = time.monotonic()
+        if (now_r - self._motors_last_change_ts) < 4.0:
+            return
+        if at_wp_start:
+            self._ensure_clean_motors(vacuum, brush, force=True)
+            self._motor_zero_since = now_r
+            self.mgr.get_logger().warning(
+                f"[CLEAN_ECO] Re-arming motors at waypoint start (vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')})"
+            )
+            return
+        if self._motor_zero_since == 0.0:
+            self._motor_zero_since = now_r
+        elif (now_r - self._motor_zero_since) >= 4.0:
+            self._ensure_clean_motors(vacuum, brush, force=True)
+            self._motor_zero_since = now_r
+            self.mgr.get_logger().warning(
+                f"[CLEAN_ECO] Re-arming motors (telemetry dropped to vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')} while desired ON)"
+            )
+
     def _set_clean_motors(self, want_on: bool, vacuum: bool, brush: bool, reason: str = "", force: bool = False):
         if not vacuum and not brush:
             return
+        self._motor_zero_since = 0.0
         now = time.monotonic()
         if want_on:
             was_on = self._motors_desired_on
@@ -1141,6 +1174,7 @@ class CleanMissionRunner:
         self._cleaned_streak_xy = None
         self._eco_off_s = 0.0
         self._eco_off_since = None
+        self._motor_zero_since = 0.0
         try:
             if self.mgr.error_state:
                 self.mgr.clear_error()
@@ -1312,10 +1346,9 @@ class CleanMissionRunner:
                                         final_msg = f"Robot offline / disconnected edging {zname}"
                                         return
                                 c_pose = cur.get("amcl") or cur.get("odom") or [ewp["x"], ewp["y"], 0.0]
-                                if tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
-                                    self._set_clean_motors(False, vacuum, brush, reason=f"re-traversing cleaned floor in {zname}")
-                                elif not self._motors_desired_on:
+                                if not self._motors_desired_on and not tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
                                     self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}")
+                                self._check_rearm_clean_motors(cur, vacuum, brush, at_wp_start=True)
                                 step_done += 1
                                 with self.lock:
                                     self.wp_index = step_done
@@ -1462,10 +1495,9 @@ class CleanMissionRunner:
                                         return
                                     cur = self.mgr.get_live_state()["status"]
                                 c_pose = cur.get("amcl") or cur.get("odom") or [wpt["x"], wpt["y"], 0.0]
-                                if tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wpt["x"], wpt["y"]):
-                                    self._set_clean_motors(False, vacuum, brush, reason=f"re-traversing cleaned floor in {zname}")
-                                elif not self._motors_desired_on:
+                                if not self._motors_desired_on and not tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wpt["x"], wpt["y"]):
                                     self._set_clean_motors(True, vacuum, brush, reason=f"furniture {zname}")
+                                self._check_rearm_clean_motors(cur, vacuum, brush, at_wp_start=True)
                                 step_done += 1
                                 with self.lock:
                                     self.wp_index = step_done
@@ -1586,6 +1618,7 @@ class CleanMissionRunner:
                         c_pose = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
                         if not self._motors_desired_on and not tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wp["x"], wp["y"]):
                             self._set_clean_motors(True, vacuum, brush, reason=f"clean {zname}", force=(z_idx == 0 and idx == 0))
+                        self._check_rearm_clean_motors(cur, vacuum, brush, at_wp_start=True)
 
                         if stripe_rec_tries == 0:
                             step_done += 1

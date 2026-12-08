@@ -219,6 +219,7 @@ class NeatoDriver(Node):
         self.create_timer(0.05, self.publish_odom, callback_group=self.cb_group)
         self.create_timer(0.5, self.tf_sync_and_idle_tick, callback_group=self.cb_group)
         threading.Thread(target=self._chamfer_guard_loop, daemon=True).start()
+        threading.Thread(target=self._keepalive_loop, daemon=True).start()
         self.start_internal_http(8098)
         self.get_logger().info(f"Neato async driver ready. Target ESP32 bridge {self.robot_host}:{self.robot_port}")
 
@@ -504,6 +505,8 @@ class NeatoDriver(Node):
                 self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
                 self.goal_cancel_ev.set()
             elif ev == "WATCHDOG":
+                self.vacuum_on = False
+                self.brush_on = False
                 self.last_error = "ESP32 deadman watchdog triggered"
                 self.goal_cancel_ev.set()
             elif ev == "UART_FAULT":
@@ -607,6 +610,16 @@ class NeatoDriver(Node):
         od.twist.twist.linear.x = self.vx
         od.twist.twist.angular.z = self.vth
         self.pub_odom.publish(od)
+
+    def _keepalive_loop(self):
+        """Dedicated heartbeat so synchronous ROS/Nav2 waits never trip ESP32 deadman watchdog."""
+        while True:
+            time.sleep(1.5)
+            try:
+                if self.engaged and self.auto_mode and self.sock and not self.uart_fault_active:
+                    self._send_line("#KEEPALIVE")
+            except Exception:
+                pass
 
     def tf_sync_and_idle_tick(self):
         active_conn = self.engaged or self.passive_mapping
@@ -3548,7 +3561,7 @@ def main():
     args, _ = parser.parse_known_args()
     rclpy.init()
     node = NeatoDriver(mode=args.mode)
-    exe = MultiThreadedExecutor(num_threads=2)
+    exe = MultiThreadedExecutor(num_threads=6)
     exe.add_node(node)
     try:
         exe.spin()
