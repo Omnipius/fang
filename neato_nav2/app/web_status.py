@@ -1911,7 +1911,6 @@ class CleanMissionRunner:
                                 final_state = "fault"
                                 final_msg = f"Robot offline / disconnected during {zname}"
                                 return
-                            consec_fail = 0
                             stripe_rec_tries = 0
                             idx += 1
                             continue

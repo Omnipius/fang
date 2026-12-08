@@ -3756,6 +3756,7 @@ class NeatoDriver(Node):
         }
         back_vals = sorted(proj[d] for d in range(160, 215) if d in proj)
         if len(back_vals) < 5:
+            self.get_logger().warning(f"Dock measure_walls fail: back_n={len(back_vals)} (proj_n={len(proj)})")
             return None
         d_back = back_vals[len(back_vals) // 2]
 
@@ -3812,7 +3813,7 @@ class NeatoDriver(Node):
             a = math.radians(d)
             px = r * math.cos(a)
             py = r * math.sin(a)
-            if -0.75 <= py <= -0.14 and 0.02 <= (px + dist_to_contacts) <= 0.65:
+            if -0.95 <= py <= -0.14 and 0.02 <= (px + dist_to_contacts) <= 1.05:
                 pts.append((px, py))
 
         fit_ok = False
@@ -3846,6 +3847,10 @@ class NeatoDriver(Node):
             elif self.dock_wall_target <= 0.0:
                 d_wall = None
             else:
+                self.get_logger().warning(
+                    f"Dock measure_walls fail: back_n={len(back_vals)} right_pts={len(pts)} "
+                    f"right_vals={len(right_vals)} d_back={d_back:.3f} contacts~={dist_to_contacts:.3f}"
+                )
                 return None
 
         notch_y_err = (
@@ -3874,6 +3879,7 @@ class NeatoDriver(Node):
         use_side_wall = dock_wall_target > 0.0
         lateral_offsets = (0.0, -0.010, 0.010)
         attempts_used = 0
+        self._stationary_pose_fix(label="dock_pre", allow_wide=True)
         for attempt in range(3):
             attempts_used = attempt + 1
             if attempt == 0 or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.35:
@@ -3890,10 +3896,16 @@ class NeatoDriver(Node):
                 self.rotate_done_ev.wait(timeout=6.0)
                 time.sleep(0.2)
 
-            ranges = self._wait_fresh_scan(timeout=3.0)
+            ranges = self._wait_fresh_scan(timeout=5.0)
             m = self._measure_dock_walls(ranges)
             if m is None:
-                self.get_logger().warning(f"Dock attempt {attempts_used}: dock walls LIDAR unavailable")
+                self.get_logger().warning(f"Dock attempt {attempts_used}: dock walls LIDAR unavailable (amcl={self.amcl_pose})")
+                self._stationary_pose_fix(label=f"dock_miss_{attempts_used}", allow_wide=True)
+                if abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.25:
+                    self.rotate_done_ev.clear()
+                    self._send_line(f"#ROTATE {self.dock_staging_yaw:.4f}")
+                    self.rotate_done_ev.wait(timeout=6.0)
+                    time.sleep(0.2)
                 continue
 
             eff_target = dock_wall_target + lateral_offsets[attempt]
@@ -3916,7 +3928,7 @@ class NeatoDriver(Node):
                     self._send_line(f"#MOVE {fwd_mm} 90")
                     self.move_done_ev.wait(timeout=7.0)
                     time.sleep(0.2)
-                    ranges = self._wait_fresh_scan(timeout=3.0)
+                    ranges = self._wait_fresh_scan(timeout=5.0)
                     m = self._measure_dock_walls(ranges) or m
 
             yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
@@ -3928,7 +3940,7 @@ class NeatoDriver(Node):
                 self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
                 self.rotate_done_ev.wait(timeout=6.0)
                 time.sleep(0.2)
-                ranges = self._wait_fresh_scan(timeout=3.0)
+                ranges = self._wait_fresh_scan(timeout=5.0)
                 m = self._measure_dock_walls(ranges) or m
 
             if use_side_wall and m["d_wall"] is not None:
@@ -3947,7 +3959,7 @@ class NeatoDriver(Node):
                     self._send_line(f"#ROTATE_REL {-turn:.4f}")
                     self.rotate_done_ev.wait(timeout=6.0)
                     time.sleep(0.2)
-                    ranges = self._wait_fresh_scan(timeout=3.0)
+                    ranges = self._wait_fresh_scan(timeout=5.0)
                     m = self._measure_dock_walls(ranges) or m
                     yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
                     if m["fit_ok"] and 0.018 < abs(yaw_err_wall) < 0.25:
@@ -3958,7 +3970,7 @@ class NeatoDriver(Node):
                         self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
                         self.rotate_done_ev.wait(timeout=6.0)
                         time.sleep(0.2)
-                        ranges = self._wait_fresh_scan(timeout=3.0)
+                        ranges = self._wait_fresh_scan(timeout=5.0)
                         m = self._measure_dock_walls(ranges) or m
 
             if m["dist_to_contacts"] > 0.46:
@@ -3968,7 +3980,7 @@ class NeatoDriver(Node):
                 self._send_line(f"#MOVE -{bak_mm} 45")
                 self.move_done_ev.wait(timeout=7.0)
                 time.sleep(0.2)
-                ranges = self._wait_fresh_scan(timeout=3.0)
+                ranges = self._wait_fresh_scan(timeout=5.0)
                 m = self._measure_dock_walls(ranges) or m
                 yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
                 if use_side_wall and m["fit_ok"] and 0.020 < abs(yaw_err_wall) < 0.25:
@@ -3976,7 +3988,7 @@ class NeatoDriver(Node):
                     self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
                     self.rotate_done_ev.wait(timeout=6.0)
                     time.sleep(0.2)
-                    ranges = self._wait_fresh_scan(timeout=3.0)
+                    ranges = self._wait_fresh_scan(timeout=5.0)
                     m = self._measure_dock_walls(ranges) or m
             elif m["dist_to_contacts"] < 0.22:
                 fwd_mm = int((0.34 - m["dist_to_contacts"]) * 1000)
@@ -3985,7 +3997,7 @@ class NeatoDriver(Node):
                 self._send_line(f"#MOVE {fwd_mm} 80")
                 self.move_done_ev.wait(timeout=7.0)
                 time.sleep(0.2)
-                ranges = self._wait_fresh_scan(timeout=3.0)
+                ranges = self._wait_fresh_scan(timeout=5.0)
                 m = self._measure_dock_walls(ranges) or m
 
             dist_to_contacts = m["dist_to_contacts"]

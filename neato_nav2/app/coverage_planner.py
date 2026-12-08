@@ -1436,8 +1436,8 @@ def plan_coverage(
     clearance_cells = max(1, int(round(wall_clearance_m / res)))
     edge_box_r = max(1, int(round((wall_offset_m - 0.5 * res) / res)))
     inside_shift_cells = max(0.0, (wall_offset_m / res) - (edge_box_r + 0.5))
-    leg_cells = max(1.0, float(leg_clearance_m) / res)
-    leg_tight_cells = max(2.8, (d_half_w - 0.020) / res)
+    leg_cells = max(1.0, max(float(leg_clearance_m), d_half_w + 0.052) / res)
+    leg_tight_cells = leg_cells
     start_rc = (
         h - 1 - int(round((float(start_xy[1]) - oy) / res)),
         int(round((float(start_xy[0]) - ox) / res)),
@@ -1593,8 +1593,13 @@ def plan_coverage(
                 edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy_for_entry, res, ox, oy, h, w)
                 cur_rc = (edge_loop[-1][0], edge_loop[-1][1])
 
+            fl_edge_mask = _box_erosion(edge_cleanable, 1) & edge_cleanable
             raw_floops = _extract_furniture_loops(
-                edge_cleanable, z_mask, res, inside_shift_cells=inside_shift_cells, min_area_m2=0.18
+                fl_edge_mask if np.any(fl_edge_mask) else edge_cleanable,
+                z_mask,
+                res,
+                inside_shift_cells=inside_shift_cells,
+                min_area_m2=0.18,
             )
             z_rows, z_cols = np.where(z_mask)
             z_roi = (
@@ -1662,7 +1667,7 @@ def plan_coverage(
                 _stamp_segment(covered_zone, (fl[i][0], fl[i][1]), (fl[i + 1][0], fl[i + 1][1]), brush_r=2.5)
 
         probe_start = ordered_runs[-1][1] if ordered_runs else cur_rc
-        leg_probes = _plan_leg_maze_probes(safe_leg, z_mask, small_obs, covered_zone, angles, probe_start)
+        leg_probes = []
         if leg_probes:
             ordered_runs.extend(leg_probes)
             sweep_info["num_runs"] += len(leg_probes)

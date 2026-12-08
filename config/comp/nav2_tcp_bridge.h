@@ -1269,6 +1269,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       soft_stop = true;
       last_analog_ms = 0;
       last_chg_ms = 0;
+      last_lds_ms = 0;
       emit_frame("#E MOVE_DONE\x1A");
     } else if (move_dir < 0.0f && last_lds_ms > 0 && (now_ms - last_lds_ms < 2500) &&
                eval_arc_clearance(-0.07f, 0.0f, d_half_w, 0.35f) < 0.012f) {
