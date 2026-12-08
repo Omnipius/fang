@@ -186,7 +186,7 @@ class _KinematicRunner:
         self.vx = 0.0
         self.vth = 0.0
 
-    def follow_polyline(self, poly: list, profile: str, phase: str, zid: str, planned_seg: tuple, active_clean: bool = True):
+    def follow_polyline(self, poly: list, profile: str, phase: str, zid: str, planned_seg: tuple, active_clean: bool = True, final_yaw: float = None):
         if not poly:
             return
         gx, gy = float(poly[-1][0]), float(poly[-1][1])
@@ -195,7 +195,17 @@ class _KinematicRunner:
         idx_hint = 0
         for _ in range(1200):
             d_goal = math.hypot(gx - self.x, gy - self.y)
-            if d_goal < arrive_r:
+            edge_wall_leg = (profile == "edge" and final_yaw is not None and phase != "edge_reengage")
+            if edge_wall_leg:
+                psi_wall = _wrap_angle(self.th - final_yaw)
+                wall_aligned = abs(psi_wall) < 0.55
+                fx_w, fy_w = math.cos(final_yaw), math.sin(final_yaw)
+                along_rem = (gx - self.x) * fx_w + (gy - self.y) * fy_w
+                lat_err = -(gx - self.x) * fy_w + (gy - self.y) * fx_w
+                edge_plane_reached = (wall_aligned and along_rem <= 0.035 and abs(lat_err) <= 0.16 and d_goal <= 0.20)
+            else:
+                psi_wall, wall_aligned, along_rem, lat_err, edge_plane_reached = 0.0, False, d_goal, 0.0, False
+            if d_goal < arrive_r or edge_plane_reached:
                 break
             base_la = 0.26 if profile in ("edge", "clean") else 0.40
             # Pure pursuit carrot lookup
@@ -247,7 +257,10 @@ class _KinematicRunner:
             lx = c * dx + s * dy
             ly = -s * dx + c * dy
             herr = math.atan2(ly, lx)
-            if not rotating_in_place and abs(herr) > 0.90:
+            near_edge_plane = (edge_wall_leg and wall_aligned and along_rem <= 0.22 and along_rem > -0.05 and abs(lat_err) <= 0.22)
+            if near_edge_plane:
+                rotating_in_place = False
+            elif not rotating_in_place and abs(herr) > 0.90:
                 rotating_in_place = True
             elif rotating_in_place and abs(herr) < 0.18:
                 rotating_in_place = False
@@ -270,6 +283,9 @@ class _KinematicRunner:
                 vt = _clamp(vt, min_v, prof_max_v)
                 max_w = 0.40 if profile in ("edge", "clean") else 0.50
                 wt = _clamp(vt * kappa, -max_w, max_w)
+                if edge_wall_leg and wall_aligned and (along_rem <= 0.18 or d_goal <= 0.18):
+                    vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
+                    wt = _clamp(2.4 * _wrap_angle(0.0 - psi_wall), -0.14, 0.14)
             self._step_dynamics(vt, wt, dt=0.10)
             self._record_step(phase, zid, planned_seg, active_clean)
         self.vx = 0.0
@@ -382,7 +398,7 @@ def simulate_plan(
                     prev_xy = (wx, wy)
                 else:
                     seg = (prev_xy[0], prev_xy[1], wx, wy)
-                    runner.follow_polyline([prev_xy, (wx, wy)], "edge", ph, zid, seg, active_clean=True)
+                    runner.follow_polyline([prev_xy, (wx, wy)], "edge", ph, zid, seg, active_clean=True, final_yaw=wyaw)
                     prev_xy = (wx, wy)
 
         stripes = zp.get("stripe_waypoints") or []

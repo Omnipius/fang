@@ -1890,7 +1890,8 @@ class NeatoDriver(Node):
         proj_s = max(0.0, min(seg_len, (rx - sx) * ux + (ry - sy) * uy))
         px, py = sx + proj_s * ux, sy + proj_s * uy
         cte = math.hypot(rx - px, ry - py)
-        if cte > 0.75 or (seg_len - proj_s) < 0.15:
+        min_rem = 0.08 if self.motion_profile == "edge" else 0.15
+        if cte > 0.75 or (seg_len - proj_s) < min_rem:
             return []
 
         smap = self._load_static_map()
@@ -1913,8 +1914,8 @@ class NeatoDriver(Node):
                 rem_s = seg_len - proj_s
                 rejoin_s = min(seg_len, proj_s + max(0.45, 4.2 * cte))
                 cand = [(rx, ry)]
-                if cte >= 0.06 and rem_s < 3.5 * cte:
-                    max_close = rem_s * 0.24
+                if cte >= 0.05 and rem_s < 3.8 * cte:
+                    max_close = max(0.0, (rem_s - 0.25) * 0.20)
                     frac_keep = max(0.0, (cte - max_close) / cte)
                     end_x = gx + (rx - px) * frac_keep
                     end_y = gy + (ry - py) * frac_keep

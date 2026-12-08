@@ -1380,9 +1380,17 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       float gx = path[path_len - 1].x;
       float gy = path[path_len - 1].y;
       float d_goal = hypotf(gx - mx, gy - my);
+      bool edge_wall_leg = (motion_profile == PROFILE_EDGE && !path_has_yaw);
+      float psi_wall = wrap_angle(mth - path_final_yaw);
+      bool wall_aligned = (fabsf(psi_wall) < 0.55f);
+      float fx_w = cosf(path_final_yaw), fy_w = sinf(path_final_yaw);
+      float along_rem = (gx - mx) * fx_w + (gy - my) * fy_w;
+      float lat_err = -(gx - mx) * fy_w + (gy - my) * fx_w;
+      bool edge_plane_reached = (edge_wall_leg && wall_aligned && along_rem <= 0.035f &&
+                                 fabsf(lat_err) <= 0.18f && d_goal <= 0.22f);
       bool is_clean_mode = (motion_profile == PROFILE_CLEAN || motion_profile == PROFILE_EDGE);
       float arrive_r = (!path_has_yaw && is_clean_mode) ? 0.045f : 0.08f;
-      if (d_goal < arrive_r) {
+      if (d_goal < arrive_r || edge_plane_reached) {
         if (path_has_yaw) {
           float yaw_err = wrap_angle(path_final_yaw - mth);
           if (fabsf(yaw_err) < 0.08f) {
@@ -1426,7 +1434,11 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
         float ly = -s * dx + c * dy;
         float herr = atan2f(ly, lx);
 
-        if (!rotating_in_place && fabsf(herr) > 0.90f) {
+        bool near_edge_plane = (edge_wall_leg && wall_aligned && along_rem <= 0.22f &&
+                                along_rem > -0.05f && fabsf(lat_err) <= 0.22f);
+        if (near_edge_plane) {
+          rotating_in_place = false;
+        } else if (!rotating_in_place && fabsf(herr) > 0.90f) {
           rotating_in_place = true;
         } else if (rotating_in_place && fabsf(herr) < 0.18f) {
           rotating_in_place = false;
@@ -1525,27 +1537,27 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 lds_right_gap_m = fmaxf(0.0f, 0.5f * (y_fr + y_rr) - d_half_w);
               }
             }
-            bool approaching_corner = (d_goal <= 0.28f || front_box_x <= (turret_to_front_m() + 0.18f));
-            float psi_wall = wrap_angle(mth - path_final_yaw);
-            bool wall_aligned = (fabsf(psi_wall) < 0.65f);
-            if (approaching_corner && d_goal > 0.045f && fabsf(herr) < 0.45f && wall_aligned) {
+            bool approaching_corner = (along_rem <= 0.18f || d_goal <= 0.18f || front_box_x <= (turret_to_front_m() + 0.16f));
+            bool wall_aligned_edge = (fabsf(psi_wall) < 0.65f);
+            if (approaching_corner && wall_aligned && !edge_plane_reached) {
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= (wall_sensor_zero_mm - 12.0f) &&
                                wall_sensor_mm <= (wall_sensor_zero_mm + 90.0f));
-              v_t = fminf(v_t, 0.09f);
+              float v_corner_cap = clampf(0.30f * fmaxf(0.0f, along_rem) + 0.025f, 0.040f, 0.09f);
+              v_t = fminf(v_t, v_corner_cap);
               if (ir_valid) {
                 float gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
                 float psi_des = (gap_m < 0.026f) ? clampf(6.0f * (0.026f - gap_m), 0.0f, 0.20f) : 0.0f;
-                w_t = clampf(2.4f * wrap_angle(psi_des - psi_wall) + 1.2f * angle_err, -0.10f, 0.24f);
+                w_t = clampf(2.4f * wrap_angle(psi_des - psi_wall) + 1.2f * angle_err, -0.14f, 0.24f);
                 prev_edge_gap_m = gap_m;
               } else if (has_lds_wall) {
-                w_t = clampf(2.4f * wrap_angle(0.0f - psi_wall) + 1.2f * angle_err, -0.10f, 0.18f);
+                w_t = clampf(2.4f * wrap_angle(0.0f - psi_wall) + 1.2f * angle_err, -0.14f, 0.18f);
                 prev_edge_gap_m = -1.0f;
               } else {
-                w_t = clampf(w_t, -0.05f, 0.08f);
+                w_t = clampf(2.4f * wrap_angle(0.0f - psi_wall), -0.14f, 0.14f);
                 prev_edge_gap_m = -1.0f;
               }
-            } else if (!approaching_corner && d_goal > 0.07f && fabsf(herr) < 0.55f && wall_aligned && front_box_x > (turret_to_front_m() + 0.045f)) {
+            } else if (!approaching_corner && d_goal > 0.07f && fabsf(herr) < 0.55f && wall_aligned_edge && front_box_x > (turret_to_front_m() + 0.045f)) {
               constexpr float TARGET_GAP_M = 0.032f;
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= (wall_sensor_zero_mm - 12.0f) &&

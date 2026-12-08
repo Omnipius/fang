@@ -1548,7 +1548,15 @@ class CleanMissionRunner:
                                     if not mv.get("success"):
                                         self.mgr.get_logger().warning(f"Edge reverse {ei}/{len(ring) - 1} note: {mv}")
                                 else:
-                                    line_s = None if did_rc else (ring[ei - 1]["x"], ring[ei - 1]["y"])
+                                    if did_rc or ei <= 0:
+                                        line_s = None
+                                    else:
+                                        prev_wp = ring[ei - 1]
+                                        if prev_wp.get("action") in ("rotate", "reverse"):
+                                            seg_d = max(0.35, math.hypot(ewp["x"] - prev_wp["x"], ewp["y"] - prev_wp["y"]))
+                                            line_s = (ewp["x"] - seg_d * math.cos(ewp["yaw"]), ewp["y"] - seg_d * math.sin(ewp["yaw"]))
+                                        else:
+                                            line_s = (prev_wp["x"], prev_wp["y"])
                                     st = ""
                                     for e_try in range(2):
                                         self.mgr.send_nav_goal(ewp["x"], ewp["y"], ewp["yaw"], has_yaw=False, line_start=line_s)
@@ -1730,7 +1738,15 @@ class CleanMissionRunner:
                                 else:
                                     st = ""
                                     for wpt_try in range(2):
-                                        fl_line = None if did_rc else ((fl[w_idx - 1]["x"], fl[w_idx - 1]["y"]) if w_idx > 0 else None)
+                                        if did_rc or w_idx <= 0:
+                                            fl_line = None
+                                        else:
+                                            prev_fl = fl[w_idx - 1]
+                                            if prev_fl.get("action") in ("rotate", "reverse"):
+                                                seg_d = max(0.35, math.hypot(wpt["x"] - prev_fl["x"], wpt["y"] - prev_fl["y"]))
+                                                fl_line = (wpt["x"] - seg_d * math.cos(wpt["yaw"]), wpt["y"] - seg_d * math.sin(wpt["yaw"]))
+                                            else:
+                                                fl_line = (prev_fl["x"], prev_fl["y"])
                                         self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False, line_start=fl_line)
                                         st = self._wait_nav_done(
                                             timeout_s=45.0,

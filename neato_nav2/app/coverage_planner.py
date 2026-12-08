@@ -756,26 +756,35 @@ def _expand_kinematic_edge_waypoints(
         out.update(extra)
         return out
 
+    work_wps = [dict(w) for w in raw_wps]
     expanded = []
-    p0 = raw_wps[0]
-    p1 = raw_wps[1]
+    p0 = work_wps[0]
+    p1 = work_wps[1]
     yaw0 = math.atan2(p1["y"] - p0["y"], p1["x"] - p0["x"])
     expanded.append(mk_wp(p0, p0["x"], p0["y"], yaw0, "edge", "drive"))
 
     end_idx = n_pts - 1 if closed else n_pts
     for i in range(1, end_idx):
-        p_prev = raw_wps[i - 1]
-        p_cur = raw_wps[i]
-        dx_in = p_cur["x"] - p_prev["x"]
-        dy_in = p_cur["y"] - p_prev["y"]
+        p_prev = work_wps[i - 1]
+        p_cur = work_wps[i]
+        in_start = p_cur.get("_in_start")
+        if in_start is not None:
+            dx_in = p_cur["x"] - float(in_start[0])
+            dy_in = p_cur["y"] - float(in_start[1])
+        else:
+            dx_in = p_cur["x"] - p_prev["x"]
+            dy_in = p_cur["y"] - p_prev["y"]
         l_in = math.hypot(dx_in, dy_in)
-        yaw_in = math.atan2(dy_in, dx_in) if l_in > 1e-4 else p_cur["yaw"]
+        if p_cur.get("_in_yaw") is not None:
+            yaw_in = float(p_cur["_in_yaw"])
+        else:
+            yaw_in = math.atan2(dy_in, dx_in) if l_in > 1e-4 else p_cur["yaw"]
         ux_in = math.cos(yaw_in)
         uy_in = math.sin(yaw_in)
 
         kind = p_cur.get("corner")
         if i + 1 < n_pts:
-            p_next = raw_wps[i + 1]
+            p_next = work_wps[i + 1]
             dx_out = p_next["x"] - p_cur["x"]
             dy_out = p_next["y"] - p_cur["y"]
             l_out = math.hypot(dx_out, dy_out)
@@ -809,12 +818,40 @@ def _expand_kinematic_edge_waypoints(
             expanded.append(mk_wp(p_cur, bx, by, yaw_in, "edge_rev", "reverse", dist_m=round(best_back, 3)))
             expanded.append(mk_wp(p_cur, bx, by, yaw_out, "edge", "rotate"))
             reeng_s = max(0.55, 4.2 * best_back)
-            if l_out >= reeng_s + 0.12:
+            if l_out >= reeng_s + 0.18:
                 rx, ry = px + reeng_s * ux_out, py + reeng_s * uy_out
                 rc_r = int(round((h - 1) - (ry - oy) / res))
                 rc_c = int(round((rx - ox) / res))
                 if 0 <= rc_r < h and 0 <= rc_c < w and bool(edge_safe[rc_r, rc_c]):
                     expanded.append(mk_wp(p_cur, rx, ry, yaw_out, "edge_reengage", "drive"))
+            elif i + 1 < end_idx:
+                lat_x = bx - px
+                lat_y = by - py
+                par = lat_x * ux_out + lat_y * uy_out
+                lat_x -= par * ux_out
+                lat_y -= par * uy_out
+                lat_d = math.hypot(lat_x, lat_y)
+                if lat_d >= 0.04:
+                    max_close = max(0.0, (l_out - 0.25) * 0.18)
+                    keep_frac = max(0.0, (lat_d - max_close) / lat_d)
+                    nx_eff = float(work_wps[i + 1]["x"]) + lat_x * keep_frac
+                    ny_eff = float(work_wps[i + 1]["y"]) + lat_y * keep_frac
+                    nr_r = int(round((h - 1) - (ny_eff - oy) / res))
+                    nr_c = int(round((nx_eff - ox) / res))
+                    ok_next = (
+                        0 <= nr_r < h
+                        and 0 <= nr_c < w
+                        and bool(edge_safe[nr_r, nr_c])
+                        and d_shape_min_clearance_m(nx_eff, ny_eff, yaw_out, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r) >= 0.008
+                        and math.hypot(nx_eff - bx, ny_eff - by) >= 0.04
+                    )
+                    if ok_next and i + 2 < n_pts:
+                        ok_next = math.hypot(float(work_wps[i + 2]["x"]) - nx_eff, float(work_wps[i + 2]["y"]) - ny_eff) >= 0.04
+                    if ok_next:
+                        work_wps[i + 1]["x"] = round(nx_eff, 3)
+                        work_wps[i + 1]["y"] = round(ny_eff, 3)
+                        work_wps[i + 1]["_in_start"] = (bx, by)
+                        work_wps[i + 1]["_in_yaw"] = yaw_out
         elif kind == "outside":
             px, py = float(p_cur["x"]), float(p_cur["y"])
             # Nudge pivot slightly forward if rotating around the outside corner clips it
@@ -1534,6 +1571,11 @@ def plan_coverage(
         edge_cleanable = _box_erosion(free_solid & z_mask, edge_box_r) & edge_safe_walls
         if not np.any(edge_cleanable):
             edge_cleanable = edge_safe_walls & z_mask
+        if perimeter_pass and np.any(edge_cleanable):
+            sweep_inset_cells = max(1, int(round(lane_spacing_m / res)))
+            stripe_cleanable = _box_erosion(edge_cleanable, sweep_inset_cells) & cleanable
+        else:
+            stripe_cleanable = cleanable
         cells = int(np.count_nonzero(cleanable | edge_cleanable | (safe_leg & z_mask)))
         if cells == 0:
             continue
@@ -1599,9 +1641,9 @@ def plan_coverage(
         ordered_runs = []
         sweep_info = {"angle_deg": 0.0, "num_runs": 0, "u_turns": 0}
         angles = _room_orthogonal_angles(z["polygon"], res, ox, oy, h)
-        if np.any(cleanable):
+        if np.any(stripe_cleanable):
             chosen = _choose_min_turn_stripes(
-                cleanable, safe, z["polygon"], lane_step, cur_rc, res, ox, oy, h, leg_blocked=leg_blocked
+                stripe_cleanable, safe, z["polygon"], lane_step, cur_rc, res, ox, oy, h, leg_blocked=leg_blocked
             )
             ordered_runs = list(chosen.get("runs") or [])
             for a_pt, b_pt in ordered_runs:
