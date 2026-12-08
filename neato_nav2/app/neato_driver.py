@@ -1987,6 +1987,8 @@ class NeatoDriver(Node):
         smap = self._load_static_map()
         if smap is None:
             return []
+        dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
+        ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
         now = time.monotonic()
         with self._bumper_lock:
             bhits = [(mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0]
@@ -2005,10 +2007,22 @@ class NeatoDriver(Node):
                 rejoin_s = min(seg_len, proj_s + max(0.45, 4.2 * cte))
                 cand = [(rx, ry)]
                 if cte >= 0.05 and rem_s < 3.8 * cte:
+                    lat_left = (rx - px) * (-uy) + (ry - py) * ux
+                    if lat_left < -0.05:
+                        return []
                     max_close = max(0.0, (rem_s - 0.25) * 0.20)
                     frac_keep = max(0.0, (cte - max_close) / cte)
                     end_x = gx + (rx - px) * frac_keep
                     end_y = gy + (ry - py) * frac_keep
+                    e_col = int(round((end_x - ox) / res))
+                    e_row = int(round((h - 1) - (end_y - oy) / res))
+                    g_col = int(round((gx - ox) / res))
+                    g_row = int(round((h - 1) - (gy - oy) / res))
+                    if not (0 <= e_row < h and 0 <= e_col < w) or not free[e_row, e_col]:
+                        return []
+                    g_dist = float(dmap[g_row, g_col]) if (0 <= g_row < h and 0 <= g_col < w) else 0.18
+                    if float(dmap[e_row, e_col]) < (g_dist - 0.02):
+                        return []
                     cand.append((end_x, end_y))
                 else:
                     if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
@@ -2022,8 +2036,6 @@ class NeatoDriver(Node):
                 cand.append((gx, gy))
 
         # Validate clearance at 0.05m steps against static map, keepout mask, and active bumper hits
-        dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
-        ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
         for _seg_idx, ((ax, ay), (bx, by)) in enumerate(zip(cand[:-1], cand[1:])):
             seg_min_wall_d = 0.135 if self.motion_profile == "edge" else 0.18
             slen = math.hypot(bx - ax, by - ay)
@@ -3293,7 +3305,7 @@ class NeatoDriver(Node):
                 math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.14
                 or (
                     math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.35
-                    and (front_min <= (t_front + 0.08) or (bmask & 6) == 6)
+                    and front_min <= (t_front + 0.08)
                 )
             )
         ):
@@ -3632,6 +3644,7 @@ class NeatoDriver(Node):
                 elif (
                     ls_xy
                     and not pts_is_ideal_line
+                    and dist_goal > 0.65
                     and (now - last_evt_rejoin_guard) > 3.5
                     and self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]) > thresh
                 ):
