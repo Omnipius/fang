@@ -213,16 +213,33 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7)
     best_i = min(range(len(walk)), key=lambda i: (walk[i][0] - sr) ** 2 + (walk[i][1] - sc) ** 2)
     walk = walk[best_i:] + walk[:best_i]
 
-    simplified = _dp_simplify_closed(walk, eps=1.2)
-    filtered = [simplified[0]]
-    for pt in simplified[1:]:
-        if math.hypot(pt[0] - filtered[-1][0], pt[1] - filtered[-1][1]) >= 4.0:
+    simplified = _dp_simplify_closed(walk, eps=0.45)
+    ring_pts = list(simplified[:-1]) if (len(simplified) >= 2 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) < 0.5) else list(simplified)
+    filtered = []
+    m = len(ring_pts)
+    for i, pt in enumerate(ring_pts):
+        if not filtered:
             filtered.append(pt)
-    if len(filtered) >= 3 and math.hypot(filtered[0][0] - filtered[-1][0], filtered[0][1] - filtered[-1][1]) >= 1.5:
-        filtered.append(filtered[0])
-    elif len(filtered) >= 3:
-        filtered[-1] = filtered[0]
-    return filtered if len(filtered) >= 4 else simplified
+            continue
+        pr, pc = ring_pts[(i - 1) % m]
+        cr, cc = pt
+        nr_, nc_ = ring_pts[(i + 1) % m]
+        v1r, v1c = cr - pr, cc - pc
+        v2r, v2c = nr_ - cr, nc_ - cc
+        n1 = math.hypot(v1r, v1c)
+        n2 = math.hypot(v2r, v2c)
+        cos_a = ((v1r * v2r + v1c * v2c) / (n1 * n2)) if (n1 > 1e-6 and n2 > 1e-6) else 1.0
+        d_prev = math.hypot(cr - filtered[-1][0], cc - filtered[-1][1])
+        if cos_a > 0.96 or (d_prev < 1.5 and cos_a > 0.70):
+            continue
+        filtered.append(pt)
+    if len(filtered) >= 3:
+        if math.hypot(filtered[0][0] - filtered[-1][0], filtered[0][1] - filtered[-1][1]) >= 1.0:
+            filtered.append(filtered[0])
+        else:
+            filtered[-1] = filtered[0]
+        return filtered
+    return simplified
 
 
 def _relax_tight_edge_corners(
@@ -232,7 +249,7 @@ def _relax_tight_edge_corners(
     z_mask: np.ndarray,
     max_shift: int = 2,
 ) -> list:
-    """Pull sharp inside edge corners (>=60 deg) slightly inward so the D-chassis can pivot without bumping."""
+    """Pull concave inside sharp corners slightly inward with shoulder anchors so straight walls stay parallel."""
     if not loop_rc or len(loop_rc) < 4:
         return loop_rc
     closed = math.hypot(loop_rc[0][0] - loop_rc[-1][0], loop_rc[0][1] - loop_rc[-1][1]) < 1.5
@@ -240,8 +257,9 @@ def _relax_tight_edge_corners(
     if len(pts) < 3:
         return loop_rc
     h, w = corner_safe.shape
-    out = []
     n = len(pts)
+    relaxed = []
+    shifted = []
     for i in range(n):
         pr, pc = pts[(i - 1) % n]
         cr, cc = pts[i]
@@ -250,13 +268,14 @@ def _relax_tight_edge_corners(
         v2r, v2c = nr_ - cr, nc_ - cc
         n1 = math.hypot(v1r, v1c)
         n2 = math.hypot(v2r, v2c)
-        turn_sharp = False
+        concave_sharp = False
         if n1 > 1e-6 and n2 > 1e-6:
             cos_a = (v1r * v2r + v1c * v2c) / (n1 * n2)
-            turn_sharp = cos_a <= 0.5
+            cross = v1r * v2c - v1c * v2r
+            concave_sharp = (cross > 0.0) and (cos_a <= 0.35)
         ir = min(h - 1, max(0, int(round(cr))))
         ic = min(w - 1, max(0, int(round(cc))))
-        if turn_sharp and not corner_safe[ir, ic]:
+        if concave_sharp and not corner_safe[ir, ic]:
             best = None
             best_d2 = 1e9
             for dr in range(-max_shift, max_shift + 1):
@@ -266,12 +285,53 @@ def _relax_tight_edge_corners(
                         d2 = dr * dr + dc * dc
                         if d2 < best_d2:
                             best_d2 = d2
-                            best = (rr, cc2)
-            out.append(best if best is not None else (cr, cc))
+                            best = (float(rr), float(cc2))
+            if best is not None and math.hypot(best[0] - cr, best[1] - cc) >= 0.5:
+                relaxed.append(best)
+                shifted.append(True)
+            else:
+                relaxed.append((float(cr), float(cc)))
+                shifted.append(False)
         else:
-            out.append((cr, cc))
-    if closed:
-        out.append(out[0])
+            relaxed.append((float(cr), float(cc)))
+            shifted.append(False)
+
+    out = []
+    def _append_pt(p):
+        if not out or math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) >= 0.5:
+            out.append((float(p[0]), float(p[1])))
+
+    seg_count = n if closed else (n - 1)
+    for i in range(seg_count):
+        j = (i + 1) % n
+        _append_pt(relaxed[i])
+        ar, ac = float(pts[i][0]), float(pts[i][1])
+        br, bc = float(pts[j][0]), float(pts[j][1])
+        L = math.hypot(br - ar, bc - ac)
+        if L >= 10.0 and (shifted[i] or shifted[j]):
+            sh_cells = min(6.0, 0.30 * L)
+            ur, uc = (br - ar) / L, (bc - ac) / L
+            if shifted[i]:
+                pr_post = ar + sh_cells * ur
+                pc_post = ac + sh_cells * uc
+                rr_p = min(h - 1, max(0, int(round(pr_post))))
+                cc_p = min(w - 1, max(0, int(round(pc_post))))
+                if edge_safe[rr_p, cc_p] and z_mask[rr_p, cc_p]:
+                    _append_pt((pr_post, pc_post))
+            if shifted[j]:
+                pr_pre = br - sh_cells * ur
+                pc_pre = bc - sh_cells * uc
+                rr_q = min(h - 1, max(0, int(round(pr_pre))))
+                cc_q = min(w - 1, max(0, int(round(pc_pre))))
+                if edge_safe[rr_q, cc_q] and z_mask[rr_q, cc_q]:
+                    _append_pt((pr_pre, pc_pre))
+    if not closed:
+        _append_pt(relaxed[-1])
+    elif len(out) >= 3:
+        if math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) >= 0.5:
+            out.append(out[0])
+        else:
+            out[-1] = out[0]
     return out
 
 
@@ -568,7 +628,7 @@ def _extract_furniture_loops(
 
         if len(walk) < 4:
             continue
-        simp = _dp_simplify_closed(walk, eps=0.8)
+        simp = _dp_simplify_closed(walk, eps=0.45)
         if len(simp) < 3:
             continue
 
@@ -856,7 +916,7 @@ def plan_coverage(
     leg_blocked = _disk_dilation(legs_occ, leg_cells) if np.any(legs_occ) else np.zeros_like(free, dtype=bool)
     safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
     edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
-    corner_safe = _keep_reachable_component(_disk_erosion(free, 5) & (~leg_blocked), start_rc)
+    corner_safe = _keep_reachable_component(_disk_erosion(free, 4.2) & (~leg_blocked), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
     edge_stride = max(4, int(round(0.35 / res)))
     max_seg_cells = max(4, int(round(1.6 / res)))
@@ -887,7 +947,9 @@ def plan_coverage(
             edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w, z_mask=z_mask)
             for pr, pc in edge_loop:
                 zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
-            raw_floops = _extract_furniture_loops(safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
+            raw_floops = _extract_furniture_loops(edge_safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
+            if not raw_floops:
+                raw_floops = _extract_furniture_loops(safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
             if not raw_floops:
                 raw_floops = _extract_furniture_loops(edge_safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
             for fl in raw_floops:
