@@ -751,18 +751,25 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         char eb[32];
         snprintf(eb, sizeof(eb), "#E WALL_TOUCH %u\x1A", (unsigned) bmask);
         emit_frame(eb);
-      } else if (v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH || ctrl_mode == MODE_EDGE ||
-                  (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE) {
-        if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
-          bumper_cooldown_ms = now_ms;
-          // Immediate dead stop + 2 mm switch relief, then force an immediate LDS rescan for replanning.
-          brake_and_retract(uart, -2, -2, 35);
-          last_lds_ms = 0;
-          char eb[32];
-          snprintf(eb, sizeof(eb), "#E BUMPER %u\x1A", (unsigned) bmask);
-          emit_frame(eb);
-        } else if (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f) {
-          brake_and_retract(uart, -2, -2, 35);
+      } else {
+        float rot_rem = wrap_angle(rotate_target_yaw - odom_th);
+        bool peel_off_rot = (ctrl_mode == MODE_ROTATE && rotate_is_rel && !(bmask & 48) &&
+                             (((w_cmd > 0.01f || rot_rem > 0.01f) && (bmask & 12) && !(bmask & 3)) ||
+                              ((w_cmd < -0.01f || rot_rem < -0.01f) && (bmask & 3) && !(bmask & 12))));
+        if (!peel_off_rot &&
+            (v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH || ctrl_mode == MODE_EDGE ||
+             (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE)) {
+          if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
+            bumper_cooldown_ms = now_ms;
+            // Immediate dead stop + 2 mm switch relief, then force an immediate LDS rescan for replanning.
+            brake_and_retract(uart, -2, -2, 35);
+            last_lds_ms = 0;
+            char eb[32];
+            snprintf(eb, sizeof(eb), "#E BUMPER %u\x1A", (unsigned) bmask);
+            emit_frame(eb);
+          } else if (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f) {
+            brake_and_retract(uart, -2, -2, 35);
+          }
         }
       }
     }
@@ -1443,7 +1450,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               }
             }
             if (d_goal > 0.16f && fabsf(herr) < 0.55f && front_box_x > (turret_to_front_m() + 0.045f)) {
-              constexpr float TARGET_GAP_M = 0.018f;
+              constexpr float TARGET_GAP_M = 0.025f;
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= (wall_sensor_zero_mm - 12.0f) &&
                                wall_sensor_mm <= (wall_sensor_zero_mm + 160.0f));
@@ -1452,10 +1459,10 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 float gap_rate = (prev_edge_gap_m >= 0.0f) ? clampf(gap_m - prev_edge_gap_m, -0.025f, 0.025f) : 0.0f;
                 float err_gap = TARGET_GAP_M - gap_m;
                 float w_gap = (err_gap >= 0.0f)
-                    ? clampf(6.5f * err_gap, 0.0f, 0.34f)
-                    : clampf(2.4f * err_gap, -0.22f, 0.0f);
-                float w_wall = clampf(w_gap + 2.2f * angle_err - 4.5f * gap_rate, -0.24f, 0.36f);
-                if (gap_m < 0.010f || fr_intrude) {
+                    ? clampf(7.5f * err_gap, 0.0f, 0.36f)
+                    : clampf(1.6f * err_gap, -0.14f, 0.0f);
+                float w_wall = clampf(w_gap + 3.0f * angle_err - 6.0f * gap_rate, -0.15f, 0.38f);
+                if (gap_m < 0.014f || fr_intrude) {
                   w_wall = fmaxf(w_wall, 0.14f);
                   v_t = fminf(v_t, 0.08f);
                 }

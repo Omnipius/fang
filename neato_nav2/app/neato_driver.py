@@ -2722,6 +2722,7 @@ class NeatoDriver(Node):
             self.stalled_ev.clear()
             self._send_line(f"#ROTATE_REL {dyaw:.4f}")
             self._wait_motion_ev(self.rotate_done_ev, 2.5)
+            self.bumper_ev.clear()
             if abort_check():
                 self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                 return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
@@ -2855,6 +2856,14 @@ class NeatoDriver(Node):
 
             if self.obstacle_ev.is_set():
                 self.obstacle_ev.clear()
+                if (
+                    self.motion_profile in ("clean", "edge")
+                    and not has_yaw
+                    and math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.30
+                ):
+                    self.get_logger().info("Clean/edge waypoint LIDAR wall-stop reached")
+                    time.sleep(0.25)
+                    return GoalStatus.STATUS_SUCCEEDED
                 recoveries += 1
                 last_rec_dist_goal = min(
                     last_rec_dist_goal,
