@@ -1,5 +1,5 @@
 name: "Neato ROS 2 Nav2"
-version: "0.0.1-alpha.51"
+version: "0.0.1-alpha.52"
 slug: "neato_nav2"
 description: "ROS 2 Jazzy + Nav2 local navigation, keep-out zones, room cleaning, and gentle LIDAR docking for Neato vacuums running Fang"
 url: "https://github.com/Omnipius/fang"

@@ -808,8 +808,8 @@ def _expand_kinematic_edge_waypoints(
             expanded.append(mk_wp(p_cur, px, py, yaw_in, "edge", "drive", corner="inside", next_yaw=round(yaw_out, 3)))
             expanded.append(mk_wp(p_cur, bx, by, yaw_in, "edge_rev", "reverse", dist_m=round(best_back, 3)))
             expanded.append(mk_wp(p_cur, bx, by, yaw_out, "edge", "rotate"))
-            if l_out > 0.30:
-                reeng_s = min(l_out * 0.65, max(0.24, 2.2 * best_back))
+            reeng_s = max(0.55, 4.2 * best_back)
+            if l_out >= reeng_s + 0.12:
                 rx, ry = px + reeng_s * ux_out, py + reeng_s * uy_out
                 rc_r = int(round((h - 1) - (ry - oy) / res))
                 rc_c = int(round((rx - ox) / res))

@@ -632,6 +632,10 @@ class CleanedAreaTracker:
         self.grid = np.zeros((self.h, self.w), dtype=bool)
         self.version = 0
         self.actual_path = []
+        self._path_meta = []
+        self._last_fix_seq = None
+        self._last_fix_idx = 0
+        self._last_fix_tf = None
         self._stamp_offsets = [
             (lx, ly)
             for lx in (0.055, 0.095, 0.135, 0.160)
@@ -658,16 +662,83 @@ class CleanedAreaTracker:
             if changed:
                 self.version += 1
 
-    def record_pose(self, x: float, y: float, cleaning: bool):
+    def record_pose(
+        self,
+        x: float,
+        y: float,
+        cleaning: bool,
+        odom: list = None,
+        tf_map_odom: list = None,
+        pose_fix_seq: int = None,
+    ):
         px, py = round(float(x), 3), round(float(y), 3)
         c_flag = 1 if cleaning else 0
+        ox = float(odom[0]) if (odom and len(odom) >= 2) else None
+        oy = float(odom[1]) if (odom and len(odom) >= 2) else None
+        tf_t = tuple(float(v) for v in tf_map_odom[:3]) if (tf_map_odom and len(tf_map_odom) >= 3) else None
         with self.lock:
+            if pose_fix_seq is not None:
+                seq = int(pose_fix_seq)
+                if self._last_fix_seq is None:
+                    if not self.actual_path:
+                        self.actual_path.append([px, py, c_flag])
+                        self._path_meta.append([ox, oy, 0.0])
+                    self._last_fix_seq = seq
+                    self._last_fix_idx = max(0, len(self.actual_path) - 1)
+                    self._last_fix_tf = tf_t
+                    return
+                if seq > self._last_fix_seq:
+                    if self._last_fix_tf is not None and ox is not None and oy is not None and self.actual_path:
+                        tx0, ty0, tyaw0 = self._last_fix_tf
+                        c0, s0 = math.cos(tyaw0), math.sin(tyaw0)
+                        raw_x = tx0 + c0 * ox - s0 * oy
+                        raw_y = ty0 + s0 * ox + c0 * oy
+                        dx = float(x) - raw_x
+                        dy = float(y) - raw_y
+                        i0 = min(self._last_fix_idx, len(self.actual_path) - 1)
+                        n = len(self.actual_path)
+                        if math.hypot(dx, dy) >= 0.004 and n > i0 + 1:
+                            s0_arc = self._path_meta[i0][2]
+                            tail_step = math.hypot(raw_x - self.actual_path[-1][0], raw_y - self.actual_path[-1][1])
+                            total_s = (self._path_meta[-1][2] - s0_arc) + tail_step
+                            for j in range(i0 + 1, n):
+                                u = (
+                                    (self._path_meta[j][2] - s0_arc) / total_s
+                                    if total_s > 1e-4
+                                    else ((j - i0) / float(n - i0))
+                                )
+                                u = max(0.0, min(1.0, u))
+                                self.actual_path[j][0] = round(self.actual_path[j][0] + u * dx, 3)
+                                self.actual_path[j][1] = round(self.actual_path[j][1] + u * dy, 3)
+                    if not self.actual_path:
+                        self.actual_path.append([px, py, c_flag])
+                        self._path_meta.append([ox, oy, 0.0])
+                    else:
+                        lx, ly, lc = self.actual_path[-1]
+                        step_d = math.hypot(px - lx, py - ly)
+                        if step_d >= 0.02 or lc != c_flag:
+                            self.actual_path.append([px, py, c_flag])
+                            self._path_meta.append([ox, oy, self._path_meta[-1][2] + step_d])
+                        else:
+                            self.actual_path[-1][0] = px
+                            self.actual_path[-1][1] = py
+                            self._path_meta[-1][0] = ox
+                            self._path_meta[-1][1] = oy
+                    self._last_fix_seq = seq
+                    self._last_fix_idx = len(self.actual_path) - 1
+                    if tf_t is not None:
+                        self._last_fix_tf = tf_t
+                    return
+
             if not self.actual_path:
                 self.actual_path.append([px, py, c_flag])
+                self._path_meta.append([ox, oy, 0.0])
             else:
                 lx, ly, lc = self.actual_path[-1]
-                if math.hypot(px - lx, py - ly) >= 0.06 or lc != c_flag:
+                step_d = math.hypot(px - lx, py - ly)
+                if step_d >= 0.06 or lc != c_flag:
                     self.actual_path.append([px, py, c_flag])
+                    self._path_meta.append([ox, oy, self._path_meta[-1][2] + step_d])
 
     def render_png(self) -> bytes:
         with self.lock:
@@ -679,7 +750,7 @@ class CleanedAreaTracker:
 
     def get_actual_path(self) -> list:
         with self.lock:
-            return list(self.actual_path)
+            return [[p[0], p[1], p[2]] for p in self.actual_path]
 
     def is_brush_ahead_cleaned(
         self, x: float, y: float, th: float, lookahead_m: float = 0.55, goal_xy: tuple = None, min_ratio: float = 0.95
@@ -874,6 +945,18 @@ class CleanMissionRunner:
             self.thread.start()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
+    def _record_tracker_from_status(self, tracker: CleanedAreaTracker, s: dict, cleaning_now: bool):
+        pose = (s or {}).get("amcl") or (s or {}).get("odom")
+        if tracker is not None and pose and len(pose) >= 3:
+            tracker.record_pose(
+                float(pose[0]),
+                float(pose[1]),
+                cleaning_now,
+                odom=s.get("odom"),
+                tf_map_odom=s.get("tf_map_odom"),
+                pose_fix_seq=s.get("pose_fix_seq"),
+            )
+
     def _wait_nav_done(
         self,
         timeout_s: float = 65.0,
@@ -901,7 +984,14 @@ class CleanMissionRunner:
                     cleaning_now = int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100
                 else:
                     cleaning_now = bool(allow_eco)
-                tracker.record_pose(px, py, cleaning_now)
+                tracker.record_pose(
+                    px,
+                    py,
+                    cleaning_now,
+                    odom=s.get("odom"),
+                    tf_map_odom=s.get("tf_map_odom"),
+                    pose_fix_seq=s.get("pose_fix_seq"),
+                )
                 if cleaning_now:
                     tracker.stamp_pose(px, py, pth)
                 if allow_eco and (vacuum or brush):
@@ -1440,6 +1530,7 @@ class CleanMissionRunner:
                                         {"yaw": ewp["yaw"], "wait_scan": True},
                                         timeout=28.0,
                                     )
+                                    self._record_tracker_from_status(tracker, self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (vacuum or brush))
                                     if not rt.get("success"):
                                         self.mgr.get_logger().warning(f"Edge rotate {ei}/{len(ring) - 1} note: {rt}")
                                 elif act == "reverse":
@@ -1453,6 +1544,7 @@ class CleanMissionRunner:
                                         },
                                         timeout=15.0,
                                     )
+                                    self._record_tracker_from_status(tracker, self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (vacuum or brush))
                                     if not mv.get("success"):
                                         self.mgr.get_logger().warning(f"Edge reverse {ei}/{len(ring) - 1} note: {mv}")
                                 else:
@@ -1622,6 +1714,7 @@ class CleanMissionRunner:
                                 act = wpt.get("action")
                                 if act == "rotate":
                                     self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0)
+                                    self._record_tracker_from_status(tracker, self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (vacuum or brush))
                                 elif act == "reverse":
                                     self.mgr.call_driver(
                                         "POST",
@@ -1633,6 +1726,7 @@ class CleanMissionRunner:
                                         },
                                         timeout=15.0,
                                     )
+                                    self._record_tracker_from_status(tracker, self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (vacuum or brush))
                                 else:
                                     st = ""
                                     for wpt_try in range(2):
@@ -1781,6 +1875,7 @@ class CleanMissionRunner:
                                 {"yaw": wp["yaw"], "wait_scan": True},
                                 timeout=28.0,
                             )
+                            self._record_tracker_from_status(tracker, self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (vacuum or brush))
                             if self.cancel_ev.is_set():
                                 final_state = "cancelled"
                                 final_msg = f"Stopped during {zname} (cancelled)"

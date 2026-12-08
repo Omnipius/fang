@@ -148,6 +148,7 @@ class NeatoDriver(Node):
         self.vth = 0.0
         self.amcl_pose = [0.0, 0.0, 0.0]
         self.tf_map_odom = [0.0, 0.0, 0.0]
+        self._pose_fix_seq = 0
 
         self.fuel_pct = 0.0
         self.ext_pwr = 0
@@ -696,6 +697,8 @@ class NeatoDriver(Node):
             "nav_state": self.nav_state,
             "odom": [round(self.odom_x, 3), round(self.odom_y, 3), round(self.odom_th, 3)],
             "amcl": self.amcl_pose,
+            "tf_map_odom": [round(float(v), 4) for v in self.tf_map_odom],
+            "pose_fix_seq": int(getattr(self, "_pose_fix_seq", 0)),
             "fuel_pct": self.fuel_pct,
             "ext_pwr": self.ext_pwr,
             "vext_v": round(self.vext_v, 2),
@@ -736,6 +739,7 @@ class NeatoDriver(Node):
         oy: float = None,
         oth: float = None,
         reproject_scan: bool = True,
+        is_pose_fix: bool = False,
     ):
         """Authoritatively set map->odom TF from (x, y, yaw) and broadcast TF + #TF + scan overlay."""
         x = float(x)
@@ -751,6 +755,8 @@ class NeatoDriver(Node):
 
         with self._tf_lock:
             self.tf_map_odom = [new_tx, new_ty, new_tyaw]
+            if is_pose_fix:
+                self._pose_fix_seq = int(getattr(self, "_pose_fix_seq", 0)) + 1
         self._init_pose_sent = True
         self._update_amcl_from_tf()
         self._broadcast_odom_tf()
@@ -1049,7 +1055,7 @@ class NeatoDriver(Node):
         )
         if res.get("ok") and res.get("accept"):
             bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
-            self._set_map_pose(bx, by, byaw, reproject_scan=True)
+            self._set_map_pose(bx, by, byaw, reproject_scan=True, is_pose_fix=True)
             if int(res.get("tier", 1)) >= 2:
                 self._clear_costmaps()
             if float(res.get("dpos", 0.0)) >= 0.015 or abs(float(res.get("dyaw_deg", 0.0))) >= 1.0:
@@ -1086,11 +1092,11 @@ class NeatoDriver(Node):
             self.bumper_ev.clear()
             self._send_line(f"#ROTATE {tyaw:.4f} 0")
             st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
-            if st_r == "bumper":
-                self.get_logger().info("[TURN_BUMP] Bumper during rotate -> backing 45mm and retrying")
+            if st_r in ("bumper", "stalled", "timeout") and abs(wrap_angle(tyaw - float(self.amcl_pose[2]))) > math.radians(15.0):
+                self.get_logger().info(f"[TURN_BUMP] Rotate interrupted ({st_r}) -> backing 55mm and retrying")
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_move_m(-0.045, 0.06)
+                self._send_move_m(-0.055, 0.06)
                 self._wait_motion_ev(self.move_done_ev, 3.0)
                 if self.goal_cancel_ev.is_set():
                     return {"success": False, "status": "cancelled"}
@@ -1904,13 +1910,25 @@ class NeatoDriver(Node):
                 cand.append((gx, gy))
         else:
             if self.motion_profile == "edge":
-                rejoin_s = min(seg_len, proj_s + max(0.25, 2.2 * cte))
+                rem_s = seg_len - proj_s
+                rejoin_s = min(seg_len, proj_s + max(0.45, 4.2 * cte))
+                cand = [(rx, ry)]
+                if cte >= 0.06 and rem_s < 3.5 * cte:
+                    max_close = rem_s * 0.24
+                    frac_keep = max(0.0, (cte - max_close) / cte)
+                    end_x = gx + (rx - px) * frac_keep
+                    end_y = gy + (ry - py) * frac_keep
+                    cand.append((end_x, end_y))
+                else:
+                    if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
+                        cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
+                    cand.append((gx, gy))
             else:
                 rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
-            cand = [(rx, ry)]
-            if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
-                cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
-            cand.append((gx, gy))
+                cand = [(rx, ry)]
+                if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
+                    cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
+                cand.append((gx, gy))
 
         # Validate clearance at 0.05m steps against static map, keepout mask, and active bumper hits
         dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
@@ -2715,7 +2733,7 @@ class NeatoDriver(Node):
                 "reason": "pose_ok" if (not force_global and res["cur_err"] <= 0.10) else "no_confident_match",
             }
         bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
-        self._set_map_pose(bx, by, byaw)
+        self._set_map_pose(bx, by, byaw, is_pose_fix=True)
         self._clear_costmaps()
         self._wait_fresh_scan(timeout=2.5)
         self.get_logger().warning(
@@ -2780,7 +2798,7 @@ class NeatoDriver(Node):
                         nyaw = wrap_angle(cur_yaw + alpha * wrap_angle(byaw - cur_yaw))
                     else:
                         nx, ny, nyaw = bx, by, byaw
-                    self._set_map_pose(nx, ny, nyaw, ox=ox, oy=oy, oth=oth, reproject_scan=True)
+                    self._set_map_pose(nx, ny, nyaw, ox=ox, oy=oy, oth=oth, reproject_scan=True, is_pose_fix=True)
                     was_reversing = (self.vx < -0.015) or ((time.monotonic() - self._last_reverse_ts) <= 2.5)
                     err_drop = float(res["cur_err"]) - float(res["best_err"])
                     dpos = float(res["dpos"])

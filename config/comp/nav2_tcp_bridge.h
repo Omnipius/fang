@@ -1521,7 +1521,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               constexpr float TARGET_GAP_M = 0.032f;
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= (wall_sensor_zero_mm - 12.0f) &&
-                               wall_sensor_mm <= (wall_sensor_zero_mm + 160.0f));
+                               wall_sensor_mm <= (wall_sensor_zero_mm + 90.0f));
               v_t = fminf(v_t, 0.09f);
               if (ir_valid) {
                 float gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
@@ -1539,15 +1539,15 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               constexpr float TARGET_GAP_M = 0.032f;
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= (wall_sensor_zero_mm - 12.0f) &&
-                               wall_sensor_mm <= (wall_sensor_zero_mm + 160.0f));
+                               wall_sensor_mm <= (wall_sensor_zero_mm + 90.0f));
               if (ir_valid) {
                 float gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
                 float gap_rate = (prev_edge_gap_m >= 0.0f) ? clampf(gap_m - prev_edge_gap_m, -0.025f, 0.025f) : 0.0f;
                 float err_gap = TARGET_GAP_M - gap_m;
                 float w_gap = (err_gap >= 0.0f)
                     ? clampf(5.0f * err_gap, 0.0f, 0.26f)
-                    : clampf(2.8f * err_gap, -0.18f, 0.0f);
-                float w_wall = clampf(w_gap + 2.8f * angle_err - 7.5f * gap_rate, -0.18f, 0.26f);
+                    : clampf(1.7f * err_gap, -0.11f, 0.0f);
+                float w_wall = clampf(w_gap + 2.8f * angle_err - 7.5f * gap_rate, -0.12f, 0.26f);
                 if (fr_intrude) {
                   w_wall = fmaxf(w_wall, 0.28f);
                   v_t = fminf(v_t, 0.08f);
