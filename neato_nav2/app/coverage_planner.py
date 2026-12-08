@@ -1337,7 +1337,7 @@ def plan_coverage(
     d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
     d_rear_r = float(kin.get("d_rear_r", NEATO_REAR_R))
     d_corner_swing_r = math.hypot(d_front_x, d_half_w)
-    wall_gap_m = 0.028
+    wall_gap_m = 0.032
     wall_offset_m = d_half_w + wall_gap_m
     inside_backup_m = round(max(0.060, d_corner_swing_r + 0.015 - (d_front_x + 0.015)), 3)
     outside_backup_max_m = round(d_front_x + 0.045, 3)

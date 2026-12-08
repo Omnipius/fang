@@ -2854,6 +2854,7 @@ class NeatoDriver(Node):
             self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
             return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
         self._wait_fresh_scan(timeout=2.5)
+        self._auto_relocalize_if_drifted(force_global=False)
         front_vals = [
             self.last_ranges[d % 360]
             for d in range(-18, 19)
@@ -2864,15 +2865,23 @@ class NeatoDriver(Node):
         bmask = int(self.last_bump_event_mask)
 
         dyaw = 0.0
-        if not is_snag and (bmask & 48) == 0 and front_min > (t_front + 0.08) and consec_collisions == 1:
+        if not is_snag and (bmask & 48) == 0 and front_min > (t_front + 0.07) and consec_collisions <= 2:
+            seg_yaw = math.atan2(y - ls_xy[1], x - ls_xy[0]) if (ls_xy and math.hypot(x - ls_xy[0], y - ls_xy[1]) > 0.05) else None
+            rel_yaw = wrap_angle(float(self.amcl_pose[2]) - seg_yaw) if seg_yaw is not None else 0.0
             if (bmask & 12) and not (bmask & 3):
-                dyaw = math.radians(8.0)
+                if seg_yaw is not None:
+                    dyaw = max(math.radians(3.0), min(math.radians(10.0), math.radians(3.0) - rel_yaw))
+                else:
+                    dyaw = math.radians(4.0)
             elif (bmask & 3) and not (bmask & 12):
-                dyaw = -math.radians(8.0)
+                if seg_yaw is not None:
+                    dyaw = min(-math.radians(3.0), max(-math.radians(10.0), -math.radians(3.0) - rel_yaw))
+                else:
+                    dyaw = -math.radians(4.0)
 
         if dyaw != 0.0:
             self.get_logger().info(
-                f"[BUMPER_NUDGE] Grazing tap (mask={bmask}, front={front_min:.2f}m) "
+                f"[BUMPER_NUDGE] Grazing tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
                 f"-> heading trim {math.degrees(dyaw):+.1f}deg"
             )
             self.rotate_done_ev.clear()
@@ -2884,17 +2893,23 @@ class NeatoDriver(Node):
                 self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                 return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
             self._wait_fresh_scan(timeout=1.5)
-            pts2 = (
-                self._build_stripe_line_path(
+            if ls_xy:
+                hold_m = 0.25 if consec_collisions >= 2 else 0.0
+                lat_m = (0.015 if dyaw > 0.0 else -0.015) if consec_collisions >= 2 else 0.0
+                pts2 = self._build_stripe_line_path(
                     ls_xy,
                     (x, y),
-                    hold_offset_m=0.45,
-                    lateral_shift_m=(0.04 if dyaw > 0.0 else -0.04),
+                    hold_offset_m=hold_m,
+                    lateral_shift_m=lat_m,
                 )
-                if ls_xy
-                else []
-            )
+            else:
+                pts2 = []
             pts2_ideal = bool(pts2)
+            if not pts2 and self.motion_profile == "edge":
+                rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
+                if math.hypot(x - rx, y - ry) > 0.08:
+                    pts2 = self._densify_path([(rx, ry), (x, y)], max_step=0.15, max_pts=90)
+                    pts2_ideal = True
             if not pts2:
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 pts2_ideal = False
@@ -2914,27 +2929,33 @@ class NeatoDriver(Node):
             time.sleep(0.25)
             return (GoalStatus.STATUS_SUCCEEDED, None, False)
 
-        if not is_snag and (front_min > (t_front + 0.06) or self.motion_profile != "edge"):
+        if not is_snag and self.motion_profile != "edge" and front_min > (t_front + 0.06):
             self._record_bumper_obstacle(bmask)
         if consec_collisions <= 2:
             self.move_done_ev.clear()
             self.stalled_ev.clear()
-            self._send_move_m(-0.045, 0.06)
+            self._send_move_m(-0.035, 0.06)
             self._wait_motion_ev(self.move_done_ev, 3.0)
         else:
+            if not is_snag and self.motion_profile == "edge":
+                self._record_bumper_obstacle(bmask)
             self._escape_open_space(prefer_back=True)
             self._clear_costmaps(keep_bumpers=True)
-            self._auto_relocalize_if_drifted(force_global=False)
         if abort_check():
             self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
             return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
         self._wait_fresh_scan(timeout=2.0)
-        pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+        self._auto_relocalize_if_drifted(force_global=False)
+        pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and self.motion_profile == "edge") else []
+        pts2_ideal = bool(pts2)
+        if not pts2:
+            pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+            pts2_ideal = False
         if not pts2:
             self._send_line("#STOP_WHEELS")
             self.last_error = "No recovery path after collision"
             return (GoalStatus.STATUS_ABORTED, None, False)
-        return (None, pts2, False)
+        return (None, pts2, pts2_ideal)
 
     def execute_path_goal(
         self,

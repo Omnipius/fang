@@ -1518,7 +1518,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               }
             }
             if (d_goal > 0.07f && fabsf(herr) < 0.55f && front_box_x > (turret_to_front_m() + 0.045f)) {
-              constexpr float TARGET_GAP_M = 0.025f;
+              constexpr float TARGET_GAP_M = 0.032f;
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= (wall_sensor_zero_mm - 12.0f) &&
                                wall_sensor_mm <= (wall_sensor_zero_mm + 160.0f));
@@ -1527,15 +1527,17 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 float gap_rate = (prev_edge_gap_m >= 0.0f) ? clampf(gap_m - prev_edge_gap_m, -0.025f, 0.025f) : 0.0f;
                 float err_gap = TARGET_GAP_M - gap_m;
                 float w_gap = (err_gap >= 0.0f)
-                    ? clampf(7.5f * err_gap, 0.0f, 0.36f)
-                    : clampf(1.6f * err_gap, -0.14f, 0.0f);
-                float w_wall = clampf(w_gap + 3.0f * angle_err - 6.0f * gap_rate, -0.15f, 0.38f);
+                    ? clampf(5.5f * err_gap, 0.0f, 0.28f)
+                    : clampf(1.0f * err_gap, -0.08f, 0.0f);
+                float w_wall = clampf(w_gap + 2.5f * angle_err - 8.5f * gap_rate, -0.09f, 0.30f);
                 if (fr_intrude) {
-                  w_wall = fmaxf(w_wall, 0.38f);
+                  w_wall = fmaxf(w_wall, 0.28f);
                   v_t = fminf(v_t, 0.08f);
-                } else if (gap_m < 0.014f) {
-                  w_wall = fmaxf(w_wall, 0.16f);
+                } else if (gap_m < 0.018f) {
+                  w_wall = fmaxf(w_wall, 0.14f);
                   v_t = fminf(v_t, 0.08f);
+                } else if (gap_m < 0.024f) {
+                  v_t = fminf(v_t, 0.10f);
                 }
                 if (cte <= 0.22f) {
                   w_t = w_wall;
@@ -1549,13 +1551,13 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 if (has_lds_wall && lds_right_gap_m <= 0.24f && cte <= 0.22f) {
                   w_t = clampf(2.0f * angle_err - 1.2f * (lds_right_gap_m - TARGET_GAP_M), -0.18f, 0.22f);
                   if (fr_intrude) {
-                    w_t = fmaxf(w_t, 0.38f);
+                    w_t = fmaxf(w_t, 0.28f);
                     v_t = fminf(v_t, 0.08f);
                   } else {
                     v_t = clampf(v_t, 0.08f, 0.14f);
                   }
                 } else if (fr_intrude) {
-                  w_t = fmaxf(w_t, 0.38f);
+                  w_t = fmaxf(w_t, 0.28f);
                   v_t = fminf(v_t, 0.08f);
                 }
               }
@@ -1735,9 +1737,12 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  // Apply slew-rate limits
+  // Apply slew-rate limits (allow responsive peel-away when very close to right wall while keeping normal turns/stops silky)
   float dv_max = MAX_LIN_ACCEL * dt;
   float dw_max = MAX_ANG_ACCEL * dt;
+  if (motion_profile == PROFILE_EDGE && w_t > w_cmd && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.022f) {
+    dw_max = 0.75f * dt;
+  }
   v_cmd += clampf(v_t - v_cmd, -dv_max, dv_max);
   w_cmd += clampf(w_t - w_cmd, -dw_max, dw_max);
   if (rot_rem_yaw > 0.0f && rot_rem_yaw < 0.15f && fabsf(v_t) < 0.005f && fabsf(v_cmd) < 0.02f) {
@@ -2313,8 +2318,9 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     d_goal_cur = hypotf(path[path_len - 1].x - mx, path[path_len - 1].y - my);
     bool actively_turning = rotating_in_place || (fabsf(w_cmd) > 0.10f) || (fabsf(vth) > 0.14f);
     bool near_stop = (d_goal_cur < 0.35f) || (last_lds_ms > 0 && (now_ms - last_lds_ms < 4000) && lds_front_m < 0.48f);
+    bool tight_wall = (motion_profile == PROFILE_EDGE && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.026f);
     bool starve_override = (last_lds_ms > 0 && (now_ms - last_lds_ms >= 7000) && !rotating_in_place && d_goal_cur > 0.25f);
-    if (near_stop || (actively_turning && !starve_override)) {
+    if (near_stop || (tight_wall && !starve_override) || (actively_turning && !starve_override)) {
       suppress_lds = true;
     }
   }
