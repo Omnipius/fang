@@ -1410,6 +1410,7 @@ def plan_coverage(
     edge_clearance_m: float = 0.165,
     display_pgm: str = None,
     leg_clearance_m: float = 0.175,
+    live_env_pgm: str = None,
 ) -> dict:
     """Compute kinematic perimeter, boustrophedon stripes, shortest transits, and leg-maze probes."""
     if not selected_zones:
@@ -1452,6 +1453,17 @@ def plan_coverage(
             darr = np.array(dim.convert("L"))
         if darr.shape == arr.shape:
             legs_occ = free & (darr < 50)
+
+    env_path = live_env_pgm if live_env_pgm is not None else os.path.join(os.path.dirname(map_pgm), "map_live_plan.pgm")
+    if env_path and os.path.exists(env_path):
+        with Image.open(env_path) as eim:
+            larr = np.array(eim.convert("L"))
+        if larr.shape == arr.shape:
+            added_live = free & (larr < 100)
+            cleared_live = ((arr < 100) | legs_occ) & (larr >= 230)
+            free = (free & (~added_live)) | cleared_live
+            wall_occ = (wall_occ | added_live) & (~cleared_live)
+            legs_occ = legs_occ & (~cleared_live)
 
     if os.path.exists(keepout_pgm):
         with Image.open(keepout_pgm) as kim:

@@ -4,6 +4,7 @@
 """Async ROS 2 Jazzy bridge connecting Neato's ESP32 onboard smooth controller to Nav2."""
 
 import argparse
+from collections import deque
 from contextlib import nullcontext
 import io
 import json
@@ -194,6 +195,8 @@ class NeatoDriver(Node):
         self.stalled_ev = threading.Event()
         self.last_bump_event_mask = 0
         self._last_bump_ts = 0.0
+        self._recent_tap_log = []
+        self._confirmed_obstacles = []
         self.last_known_amcl = None
         self.last_event = ""
         self.uart_fault_ev = threading.Event()
@@ -214,6 +217,16 @@ class NeatoDriver(Node):
         self._stationary_fix_active = False
         self._last_wait_scan_fresh = True
         self._high_err_streak = 0
+        self._env_lock = threading.Lock()
+        self._env_log_odds = None
+        self._env_structural_mask = None
+        self._env_interior_clearable = None
+        self._env_added_mask = None
+        self._env_cleared_mask = None
+        self._env_last_save_ts = 0.0
+        self._live_env_version = 0
+        self._live_env_added_cells = 0
+        self._live_env_cleared_cells = 0
         self._in_corner_maneuver = False
         self._last_corner_maneuver_end_ts = 0.0
         self.kinematics = load_kinematics()
@@ -729,6 +742,9 @@ class NeatoDriver(Node):
             "uart_recoveries": self.uart_recoveries,
             "last_event": self.last_event,
             "last_error": self.last_error,
+            "live_env_version": int(getattr(self, "_live_env_version", 0)),
+            "live_env_added_cells": int(getattr(self, "_live_env_added_cells", 0)),
+            "live_env_cleared_cells": int(getattr(self, "_live_env_cleared_cells", 0)),
         }
 
     def publish_status(self):
@@ -1136,6 +1152,15 @@ class NeatoDriver(Node):
                             f"dpos={res['dpos']:.3f}m dyaw={res['dyaw_deg']:+.1f}deg "
                             f"pose=({bx:.2f},{by:.2f},{math.degrees(byaw):+.1f}deg)"
                         )
+                if res.get("ok"):
+                    if res.get("accept"):
+                        ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
+                        uerr = float(res.get("best_err", 9.9))
+                    else:
+                        ux, uy, uyaw = cur_x, cur_y, cur_yaw
+                        uerr = float(res.get("cur_err", 9.9))
+                    if uerr < 0.085:
+                        self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
             return res
         finally:
             self._stationary_fix_active = False
@@ -1809,6 +1834,9 @@ class NeatoDriver(Node):
                 elif self.path == "/internal/mapping/stop":
                     res = node.stop_mapping()
                     self._send_json(res)
+                elif self.path == "/internal/live_env/reset":
+                    res = node._reset_live_env()
+                    self._send_json(res)
                 else:
                     self._send_json({"error": "Not found"}, status=404)
 
@@ -1992,6 +2020,7 @@ class NeatoDriver(Node):
         now = time.monotonic()
         with self._bumper_lock:
             bhits = [(mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0]
+            chits = [(mx, my) for ts, mx, my in getattr(self, "_confirmed_obstacles", []) if (now - ts) <= 900.0]
 
         if hold_offset_m > 0.0:
             hold_s = min(seg_len - proj_s, float(hold_offset_m))
@@ -2055,12 +2084,15 @@ class NeatoDriver(Node):
                 for hx, hy in bhits:
                     if math.hypot(wx - hx, wy - hy) < 0.22:
                         return []
+                for cx_o, cy_o in chits:
+                    if math.hypot(wx - cx_o, wy - cy_o) < 0.24:
+                        return []
 
         dense = self._densify_path(cand, max_step=0.15, max_pts=90)
         if len(dense) >= 3 and math.hypot(dense[0][0] - rx, dense[0][1] - ry) < 0.08:
             dense = dense[1:]
-        look_m = 1.5 if hold_offset_m > 0.0 else 2.0
-        if dense and self.motion_profile != "edge" and self._path_blocked_by_scan(dense, lookahead_m=look_m)[0]:
+        look_m = 1.5 if hold_offset_m > 0.0 else (1.65 if self.motion_profile == "edge" else 2.0)
+        if dense and self._path_blocked_by_scan(dense, lookahead_m=look_m)[0]:
             return []
         return dense
 
@@ -2081,7 +2113,7 @@ class NeatoDriver(Node):
         ty_s = ry + sa_s * lx_off + ca_s * ly_off
         hits = []
         for deg, r in enumerate(list(self.last_ranges)):
-            if not (0.16 <= r <= 1.45) or not math.isfinite(r):
+            if not (0.16 <= r <= 2.20) or not math.isfinite(r):
                 continue
             ang = rth + math.radians(deg)
             hx = tx_s + r * math.cos(ang)
@@ -2089,7 +2121,7 @@ class NeatoDriver(Node):
             if dmap is not None:
                 col = int(round((hx - ox) / res))
                 row = int(round((sh - 1) - (hy - oy) / res))
-                wall_ignore_m = 0.28 if self.motion_profile == "edge" else 0.24
+                wall_ignore_m = 0.13 if self.motion_profile == "edge" else 0.16
                 if 0 <= row < sh and 0 <= col < sw and float(dmap[row, col]) < wall_ignore_m:
                     continue
             hits.append((hx, hy))
@@ -2117,7 +2149,7 @@ class NeatoDriver(Node):
         for (ax, ay), (bx, by) in zip(rem_poly[:-1], rem_poly[1:]):
             cum_s.append(cum_s[-1] + math.hypot(bx - ax, by - ay))
         rem_len = cum_s[-1]
-        s_end = min(float(lookahead_m), rem_len - 0.18)
+        s_end = min(float(lookahead_m), rem_len - 0.10)
         if s_end < 0.20:
             return (False, 0.0, 0)
 
@@ -2153,7 +2185,7 @@ class NeatoDriver(Node):
                 hit_count += 1
                 if s_min_hit < min_s:
                     min_s = s_min_hit
-                if d2_min <= 0.12 * 0.12 and s_min_hit <= 0.70:
+                if d2_min <= 0.12 * 0.12 and s_min_hit <= 0.85:
                     dead_center_close = True
         if hit_count >= 4 or (dead_center_close and hit_count >= 2):
             return (True, min_s, hit_count)
@@ -2166,11 +2198,14 @@ class NeatoDriver(Node):
         self.get_logger().info(f"Sent #PATH ({len(pts)} pts, ok={ok}, yaw={has_yaw}:{final_yaw:.2f}): {cmd[:140]}")
 
     def _publish_bumper_cloud(self):
-        """Publish active persistent low-obstacle bumper hits to /bumper_obstacles."""
+        """Publish active transient + confirmed low-obstacle bumper hits to /bumper_obstacles."""
         now = time.monotonic()
         with self._bumper_lock:
             self._bumper_hits = [(ts, mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0][-120:]
-            pts = list(self._bumper_hits)
+            self._confirmed_obstacles = [
+                (ts, mx, my) for ts, mx, my in getattr(self, "_confirmed_obstacles", []) if (now - ts) <= 900.0
+            ][-240:]
+            pts = list(self._bumper_hits) + list(self._confirmed_obstacles)
         if not pts:
             return
         pc = PointCloud2()
@@ -2193,10 +2228,8 @@ class NeatoDriver(Node):
         pc.data = bytes(buf)
         self.pub_bumper_cloud.publish(pc)
 
-    def _record_bumper_obstacle(self, mask: int):
-        """Record low-obstacle contact point(s) in map frame and publish to bumper_layer."""
-        if self.mode != "nav" or not self.engaged or self.busy_maneuver == "dock_backup":
-            return
+    def _bumper_contact_points(self, mask: int) -> list:
+        """Compute map-frame bumper contact points for bitmask at current pose."""
         rx, ry, ryaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
         local_pts = []
         if (mask & 2) and (mask & 4):
@@ -2212,13 +2245,26 @@ class NeatoDriver(Node):
         if not local_pts:
             local_pts.append((0.18, 0.0))
         ca, sa = math.cos(ryaw), math.sin(ryaw)
+        return [(rx + lx * ca - ly * sa, ry + lx * sa + ly * ca) for lx, ly in local_pts]
+
+    def _record_bumper_obstacle(self, mask: int, confirmed: bool = False):
+        """Record low-obstacle contact point(s) in map frame and publish to bumper_layer."""
+        if self.mode != "nav" or not self.engaged or self.busy_maneuver == "dock_backup":
+            return
+        pts = self._bumper_contact_points(mask)
         now = time.monotonic()
         with self._bumper_lock:
-            for lx, ly in local_pts:
-                mx = rx + lx * ca - ly * sa
-                my = ry + lx * sa + ly * ca
+            for mx, my in pts:
                 self._bumper_hits.append((now, mx, my))
+            if confirmed:
+                if not hasattr(self, "_confirmed_obstacles"):
+                    self._confirmed_obstacles = []
+                for mx, my in pts:
+                    for ox_c, oy_c in ((0.0, 0.0), (0.07, 0.0), (-0.07, 0.0), (0.0, 0.07), (0.0, -0.07)):
+                        self._confirmed_obstacles.append((now, mx + ox_c, my + oy_c))
         self._publish_bumper_cloud()
+        if confirmed:
+            self._stamp_live_env_obstacle(pts)
 
     def _record_rear_obstacle(self):
         """Record a rear un-bumpered contact point in map frame and publish to bumper_layer."""
@@ -2249,7 +2295,8 @@ class NeatoDriver(Node):
                 time.sleep(0.35)
         except Exception:
             pass
-        if keep_bumpers:
+        has_confirmed = bool(getattr(self, "_confirmed_obstacles", []))
+        if keep_bumpers or has_confirmed:
             self._publish_bumper_cloud()
             time.sleep(0.20)
 
@@ -2411,6 +2458,8 @@ class NeatoDriver(Node):
                     break
                 dist_map = nd
             self._static_map_cache = {
+                "arr": arr,
+                "pgm_path": pgm_p,
                 "occ": occ,
                 "free": free,
                 "dist_map": dist_map,
@@ -2424,6 +2473,260 @@ class NeatoDriver(Node):
         except Exception as exc:
             self.get_logger().warning(f"Static map load failed: {exc}")
             return None
+
+    def _env_paths(self) -> tuple:
+        map_pgm = getattr(self, "map_pgm_path", None)
+        base_dir = os.path.dirname(map_pgm) if map_pgm else "/data/maps"
+        return (os.path.join(base_dir, "live_env_delta.npy"), os.path.join(base_dir, "map_live_plan.pgm"))
+
+    def _ensure_live_env_grid(self, smap: dict) -> bool:
+        """Initialize passive remapping log-odds grid with permanent wall protection."""
+        h, w = int(smap["h"]), int(smap["w"])
+        if self._env_log_odds is not None and self._env_log_odds.shape == (h, w):
+            return True
+        occ = smap.get("occ")
+        free = smap.get("free")
+        dmap = smap.get("dist_map")
+        if occ is None or free is None or dmap is None:
+            return False
+        unknown = (~occ) & (~free)
+        near_unk = unknown.copy()
+        for _ in range(3):
+            p = np.pad(near_unk, 1, constant_values=True)
+            near_unk = (
+                p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+                | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | near_unk
+            )
+        occ_structural = np.zeros((h, w), dtype=bool)
+        occ_clearable = np.zeros((h, w), dtype=bool)
+        vis = np.zeros((h, w), dtype=bool)
+        oy_list, ox_list = np.where(occ)
+        for r0, c0 in zip(oy_list.tolist(), ox_list.tolist()):
+            if vis[r0, c0]:
+                continue
+            comp = []
+            touches_unk = False
+            q = deque([(r0, c0)])
+            vis[r0, c0] = True
+            while q:
+                cr, cc = q.popleft()
+                comp.append((cr, cc))
+                if near_unk[cr, cc]:
+                    touches_unk = True
+                for dr in (-1, 0, 1):
+                    nr = cr + dr
+                    if nr < 0 or nr >= h:
+                        continue
+                    for dc in (-1, 0, 1):
+                        if dr == 0 and dc == 0:
+                            continue
+                        nc = cc + dc
+                        if 0 <= nc < w and occ[nr, nc] and not vis[nr, nc]:
+                            vis[nr, nc] = True
+                            q.append((nr, nc))
+            target = occ_structural if (touches_unk or len(comp) >= 120) else occ_clearable
+            for cr, cc in comp:
+                target[cr, cc] = True
+
+        interior_clearable = occ_clearable.copy()
+        disp_p = os.path.join(os.path.dirname(self._env_paths()[1]), "map_display.pgm")
+        if os.path.exists(disp_p):
+            try:
+                with Image.open(disp_p) as dim:
+                    darr = np.array(dim.convert("L"))
+                if darr.shape == (h, w):
+                    interior_clearable |= free & (darr < 50) & (dmap >= 0.10)
+            except Exception:
+                pass
+        structural = (dmap < 0.10) | occ_structural
+
+        delta_p, _ = self._env_paths()
+        log_odds = None
+        if os.path.exists(delta_p):
+            try:
+                loaded = np.load(delta_p)
+                if loaded.shape == (h, w):
+                    log_odds = loaded.astype(np.float32)
+            except Exception:
+                log_odds = None
+        if log_odds is None:
+            log_odds = np.zeros((h, w), dtype=np.float32)
+
+        self._env_structural_mask = structural
+        self._env_interior_clearable = interior_clearable
+        self._env_log_odds = log_odds
+        self._env_added_mask = (~structural) & free & (log_odds >= 2.2)
+        self._env_cleared_mask = interior_clearable & (log_odds <= -2.0)
+        self._live_env_added_cells = int(np.sum(self._env_added_mask))
+        self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
+        return True
+
+    def _persist_live_env_unlocked(self, smap: dict):
+        delta_p, pgm_p = self._env_paths()
+        os.makedirs(os.path.dirname(pgm_p), exist_ok=True)
+        arr = smap.get("arr")
+        if arr is None:
+            arr = np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)).astype(np.uint8)
+        out_arr = np.array(arr, dtype=np.uint8, copy=True)
+        out_arr[self._env_added_mask] = 0
+        out_arr[self._env_cleared_mask] = 254
+        tmp_delta = f"{delta_p}.tmp.npy"
+        np.save(tmp_delta, self._env_log_odds)
+        os.replace(tmp_delta, delta_p)
+        tmp_pgm = f"{pgm_p}.tmp.{os.getpid()}.pgm"
+        Image.fromarray(out_arr, mode="L").save(tmp_pgm)
+        os.replace(tmp_pgm, pgm_p)
+
+    def _update_live_env_from_scan(
+        self,
+        smap: dict,
+        ranges: list,
+        rx: float,
+        ry: float,
+        rth: float,
+        force_save: bool = False,
+    ) -> bool:
+        """Passively accumulate localized LIDAR hits & free rays into live furniture overlay."""
+        if smap is None or ranges is None:
+            return False
+        env_lock = getattr(self, "_env_lock", None)
+        with (env_lock if env_lock is not None else nullcontext()):
+            if not self._ensure_live_env_grid(smap):
+                return False
+            h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+            inv_res = 1.0 / res
+            free = smap["free"]
+            degs = np.arange(0, 360, 2)
+            r_sub = np.asarray(ranges, dtype=np.float32)[degs]
+            valid = np.isfinite(r_sub) & (r_sub >= 0.16) & (r_sub <= 3.80)
+            if int(np.sum(valid)) < 10:
+                return False
+
+            lx_off, ly_off = self._laser_offset()
+            ca_s, sa_s = math.cos(rth), math.sin(rth)
+            tx_s = float(rx) + ca_s * lx_off - sa_s * ly_off
+            ty_s = float(ry) + sa_s * lx_off + ca_s * ly_off
+
+            rs = r_sub[valid]
+            angs = float(rth) + np.radians(degs[valid]).astype(np.float32)
+            cs = np.cos(angs)
+            ss = np.sin(angs)
+
+            # Hit cells (+0.85 on non-structural free cells)
+            hx = tx_s + rs * cs
+            hy = ty_s + rs * ss
+            hc = np.rint((hx - ox) * inv_res).astype(np.int32)
+            hr = (h - 1) - np.rint((hy - oy) * inv_res).astype(np.int32)
+            inb_h = (hr >= 0) & (hr < h) & (hc >= 0) & (hc < w)
+            if np.any(inb_h):
+                h_flat = np.unique(hr[inb_h] * w + hc[inb_h])
+                hr_u = h_flat // w
+                hc_u = h_flat % w
+                keep_h = free[hr_u, hc_u] & (~self._env_structural_mask[hr_u, hc_u])
+                if np.any(keep_h):
+                    self._env_log_odds[hr_u[keep_h], hc_u[keep_h]] += 0.85
+
+            # Free through-ray cells (-0.30 on interior clearable furniture or positive-log-odds transient hits)
+            max_r = float(np.max(rs))
+            steps = np.arange(0.22, max_r, 0.05, dtype=np.float32)
+            if steps.size > 0:
+                mask_s = steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.12)
+                if np.any(mask_s):
+                    fx = (tx_s + steps[None, :] * cs[:, None])[mask_s]
+                    fy = (ty_s + steps[None, :] * ss[:, None])[mask_s]
+                    fc = np.rint((fx - ox) * inv_res).astype(np.int32)
+                    fr = (h - 1) - np.rint((fy - oy) * inv_res).astype(np.int32)
+                    inb_f = (fr >= 0) & (fr < h) & (fc >= 0) & (fc < w)
+                    if np.any(inb_f):
+                        f_flat = np.unique(fr[inb_f] * w + fc[inb_f])
+                        fr_u = f_flat // w
+                        fc_u = f_flat % w
+                        keep_f = self._env_interior_clearable[fr_u, fc_u] | (self._env_log_odds[fr_u, fc_u] > 0.0)
+                        if np.any(keep_f):
+                            self._env_log_odds[fr_u[keep_f], fc_u[keep_f]] -= 0.30
+
+            np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
+            new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
+            new_cleared = self._env_interior_clearable & (self._env_log_odds <= -2.0)
+            diff_n = int(np.sum(new_added != self._env_added_mask) + np.sum(new_cleared != self._env_cleared_mask))
+            now_m = time.monotonic()
+            if ((diff_n >= 2) or (force_save and diff_n >= 1)) and (
+                force_save or ((now_m - float(getattr(self, "_env_last_save_ts", 0.0))) >= 5.0)
+            ):
+                self._env_added_mask = new_added
+                self._env_cleared_mask = new_cleared
+                self._live_env_added_cells = int(np.sum(new_added))
+                self._live_env_cleared_cells = int(np.sum(new_cleared))
+                self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+                self._env_last_save_ts = now_m
+                try:
+                    self._persist_live_env_unlocked(smap)
+                    self.get_logger().info(
+                        f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: "
+                        f"+{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells"
+                    )
+                except Exception as exc:
+                    self.get_logger().warning(f"Live env save failed: {exc}")
+                return True
+            return False
+
+    def _stamp_live_env_obstacle(self, pts: list) -> bool:
+        """Stamp confirmed recurring bumper obstacle points into the live furniture overlay."""
+        if not pts:
+            return False
+        smap = self._load_static_map()
+        if smap is None:
+            return False
+        env_lock = getattr(self, "_env_lock", None)
+        with (env_lock if env_lock is not None else nullcontext()):
+            if not self._ensure_live_env_grid(smap):
+                return False
+            h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+            free = smap["free"]
+            for mx, my in pts:
+                for ox_c, oy_c in ((0.0, 0.0), (0.05, 0.0), (-0.05, 0.0), (0.0, 0.05), (0.0, -0.05)):
+                    c = int(round((float(mx) + ox_c - ox) / res))
+                    r = (h - 1) - int(round((float(my) + oy_c - oy) / res))
+                    if 0 <= r < h and 0 <= c < w and free[r, c] and not self._env_structural_mask[r, c]:
+                        self._env_log_odds[r, c] = min(6.0, float(self._env_log_odds[r, c]) + 3.5)
+            new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
+            diff_n = int(np.sum(new_added != self._env_added_mask))
+            if diff_n >= 1:
+                self._env_added_mask = new_added
+                self._live_env_added_cells = int(np.sum(new_added))
+                self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+                self._env_last_save_ts = time.monotonic()
+                try:
+                    self._persist_live_env_unlocked(smap)
+                    self.get_logger().info(
+                        f"[LIVE_ENV] Stamped bumper obstacle in live map v{self._live_env_version}: "
+                        f"+{self._live_env_added_cells} occ cells"
+                    )
+                except Exception as exc:
+                    self.get_logger().warning(f"Live env bumper stamp failed: {exc}")
+                return True
+            return False
+
+    def _reset_live_env(self) -> dict:
+        """Clear accumulated live furniture deltas and delete map_live_plan.pgm."""
+        env_lock = getattr(self, "_env_lock", None)
+        with (env_lock if env_lock is not None else nullcontext()):
+            if self._env_log_odds is not None:
+                self._env_log_odds.fill(0.0)
+                if self._env_added_mask is not None:
+                    self._env_added_mask.fill(False)
+                if self._env_cleared_mask is not None:
+                    self._env_cleared_mask.fill(False)
+            self._live_env_added_cells = 0
+            self._live_env_cleared_cells = 0
+            self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+            for p in self._env_paths():
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+        return {"success": True, "live_env_version": self._live_env_version}
 
     @staticmethod
     def _extract_chamfer_pts(ranges: list, step: int = 3, laser_x: float = -0.0929, laser_y: float = -0.0007):
@@ -3062,6 +3365,15 @@ class NeatoDriver(Node):
                         self._high_err_streak = int(getattr(self, "_high_err_streak", 0)) + 1
                     else:
                         self._high_err_streak = 0
+                    if res.get("ok") and abs_vth < 0.12:
+                        if res.get("accept"):
+                            ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
+                            uerr = float(res.get("best_err", 9.9))
+                        else:
+                            ux, uy, uyaw = cur_x, cur_y, cur_yaw
+                            uerr = float(res.get("cur_err", 9.9))
+                        if uerr < 0.085:
+                            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
             except Exception as exc:
                 self.get_logger().warning(f"Chamfer guard check failed: {exc}")
 
@@ -3236,8 +3548,29 @@ class NeatoDriver(Node):
         t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
         bmask = int(self.last_bump_event_mask)
 
+        is_confirmed_obs = False
+        local_tap_count = 0
+        if not is_snag and (front_min > (t_front + 0.07) or consec_collisions >= 3):
+            cpts = self._bumper_contact_points(bmask)
+            cx = sum(p[0] for p in cpts) / len(cpts)
+            cy = sum(p[1] for p in cpts) / len(cpts)
+            now_tap = time.monotonic()
+            if not hasattr(self, "_recent_tap_log"):
+                self._recent_tap_log = []
+            self._recent_tap_log = [(ts, tx, ty, ifr) for ts, tx, ty, ifr in self._recent_tap_log if (now_tap - ts) <= 180.0]
+            self._recent_tap_log.append((now_tap, cx, cy, bool(bmask & 6)))
+            local_tap_count = sum(1 for _, tx, ty, _ in self._recent_tap_log if math.hypot(tx - cx, ty - cy) <= 0.28)
+            recurring_threshold = 2 if (bmask & 6) else 3
+            if local_tap_count >= recurring_threshold:
+                is_confirmed_obs = True
+                self._record_bumper_obstacle(bmask, confirmed=True)
+                self.get_logger().warning(
+                    f"[CONFIRMED_OBSTACLE] Recurring bumper tap (#{local_tap_count}) at ({cx:.2f},{cy:.2f}) "
+                    f"mask={bmask} -> marked obstacle & routing around via Nav2"
+                )
+
         dyaw = 0.0
-        if not is_snag and (bmask & 48) == 0 and front_min > (t_front + 0.07) and consec_collisions <= 3:
+        if not is_snag and not is_confirmed_obs and (bmask & 48) == 0 and front_min > (t_front + 0.07) and consec_collisions <= 3:
             seg_yaw = math.atan2(y - ls_xy[1], x - ls_xy[0]) if (ls_xy and math.hypot(x - ls_xy[0], y - ls_xy[1]) > 0.05) else None
             rel_yaw = wrap_angle(float(self.amcl_pose[2]) - seg_yaw) if seg_yaw is not None else 0.0
             if (bmask & 12) and not (bmask & 3):
@@ -3283,11 +3616,6 @@ class NeatoDriver(Node):
             else:
                 pts2 = []
             pts2_ideal = bool(pts2)
-            if not pts2 and self.motion_profile == "edge":
-                rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
-                if math.hypot(x - rx, y - ry) > 0.08:
-                    pts2 = self._densify_path([(rx, ry), (x, y)], max_step=0.15, max_pts=90)
-                    pts2_ideal = True
             if not pts2:
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 pts2_ideal = False
@@ -3315,7 +3643,16 @@ class NeatoDriver(Node):
 
         if not is_snag and self.motion_profile != "edge" and front_min > (t_front + 0.06):
             self._record_bumper_obstacle(bmask)
-        if consec_collisions <= 2:
+        if is_confirmed_obs:
+            if consec_collisions >= 3 or local_tap_count >= 3:
+                self._escape_open_space(prefer_back=True)
+            else:
+                self.move_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_move_m(-0.070, 0.06)
+                self._wait_motion_ev(self.move_done_ev, 3.0)
+            self._clear_costmaps(keep_bumpers=True)
+        elif consec_collisions <= 2:
             self.move_done_ev.clear()
             self.stalled_ev.clear()
             self._send_move_m(-0.035, 0.06)
@@ -3332,7 +3669,7 @@ class NeatoDriver(Node):
             self._send_line("#STOP_WHEELS")
         self._wait_fresh_scan(timeout=3.5)
         self._auto_relocalize_if_drifted(force_global=False)
-        pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and self.motion_profile == "edge") else []
+        pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and self.motion_profile == "edge" and not is_confirmed_obs) else []
         pts2_ideal = bool(pts2)
         if not pts2:
             pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
@@ -3597,13 +3934,13 @@ class NeatoDriver(Node):
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
-            if self.motion_profile != "edge" and pts and self._last_scan_ts > last_scan_check_ts and (now - last_replan_ts > 3.0) and dist_goal > 0.32:
+            if pts and self._last_scan_ts > last_scan_check_ts and (now - last_replan_ts > 2.5) and dist_goal > 0.28:
                 last_scan_check_ts = self._last_scan_ts
-                blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=1.25)
+                blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=1.65)
                 if blocked:
                     pts2 = self._compute_global_path(x, y, yaw)
                     if pts2 and (
-                        not self._path_blocked_by_scan(pts2, lookahead_m=1.0)[0]
+                        not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
                         or any(self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:8])
                     ):
                         self.get_logger().info(
@@ -3616,7 +3953,7 @@ class NeatoDriver(Node):
                         last_evt_rejoin_guard = now
                         self._send_path_to_esp(pts, yaw, has_yaw)
                         continue
-                    elif dist_goal < 0.55 and self.motion_profile in ("clean", "edge"):
+                    elif dist_goal < 1.15 and self.motion_profile in ("clean", "edge"):
                         self.get_logger().warning(
                             f"[PROACTIVE_SKIP] Goal ({x:.2f},{y:.2f}) blocked by live LIDAR obstacle "
                             f"({blk_d:.2f}m ahead, {n_hits} hits)"
@@ -4421,7 +4758,7 @@ class NeatoDriver(Node):
                         res.message = f"Failed to reach dock staging pose (status={st}): {self.last_error}"
                         return res
 
-                self._auto_relocalize_if_drifted(force_global=False)
+                self._stationary_pose_fix("post_stage", wait_timeout=4.5)
                 if (
                     math.hypot(self.amcl_pose[0] - self.dock_staging_x, self.amcl_pose[1] - self.dock_staging_y) > 0.35
                     or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.45

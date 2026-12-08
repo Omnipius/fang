@@ -40,6 +40,8 @@ ROBOT_PORT = int(os.environ.get("NEATO_PORT", "9100") or "9100")
 MAP_PGM = "/data/maps/map.pgm"
 MAP_RAW_PGM = "/data/maps/map.raw.pgm"
 MAP_DISPLAY_PGM = "/data/maps/map_display.pgm"
+LIVE_ENV_PGM = "/data/maps/map_live_plan.pgm"
+LIVE_ENV_DELTA = "/data/maps/live_env_delta.npy"
 MAP_YAML = "/data/maps/map.yaml"
 KEEPOUT_PGM = "/data/maps/keepout_mask.pgm"
 KEEPOUT_YAML = "/data/maps/keepout_mask.yaml"
@@ -1298,6 +1300,62 @@ class CleanMissionRunner:
             self.mgr.call_driver("POST", "/internal/profile", {"profile": restore_profile}, timeout=5.0)
         return "ok"
 
+    def _replan_single_zone(self, zid: str, cur_xy: tuple):
+        """Re-run coverage_planner on a single zone using the latest live furniture overlay."""
+        try:
+            all_z = self.mgr.zones_mgr.get_all().get("cleaning_zones") or []
+            target = [z for z in all_z if z.get("id") == zid]
+            if not target:
+                return None
+            plan = plan_coverage(
+                target,
+                self.mgr.meta,
+                map_pgm=MAP_PGM,
+                keepout_pgm=KEEPOUT_PGM,
+                start_xy=(float(cur_xy[0]), float(cur_xy[1])),
+                display_pgm=MAP_DISPLAY_PGM,
+                live_env_pgm=LIVE_ENV_PGM,
+            )
+            zps = plan.get("zone_plans") or []
+            return zps[0] if zps else None
+        except Exception as exc:
+            self.mgr.get_logger().warning(f"Live zone replan failed ({zid}): {exc}")
+            return None
+
+    def _update_zone_preview_and_total(self, zone_plans: list, z_idx: int, new_zp: dict):
+        zone_plans[z_idx] = new_zp
+        lp = self.mgr.last_preview
+        if isinstance(lp, dict) and isinstance(lp.get("zone_plans"), list) and len(lp["zone_plans"]) == len(zone_plans):
+            lp["zone_plans"][z_idx] = new_zp
+
+    def _edge_waypoints_blocked_by_live_env(self, wps: list) -> bool:
+        """True if any waypoint in wps lies within 0.15m of newly added obstacles in LIVE_ENV_PGM."""
+        if not wps or not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
+            return False
+        try:
+            with Image.open(MAP_PGM) as bim:
+                base_arr = np.array(bim.convert("L"))
+            with Image.open(LIVE_ENV_PGM) as lim:
+                live_arr = np.array(lim.convert("L"))
+            if base_arr.shape != live_arr.shape:
+                return False
+            added = (base_arr >= 230) & (live_arr < 100)
+            if not np.any(added):
+                return False
+            h, w = added.shape
+            res = float(self.mgr.meta["resolution"])
+            ox, oy = float(self.mgr.meta["origin"][0]), float(self.mgr.meta["origin"][1])
+            for wp in wps:
+                col = int(round((float(wp["x"]) - ox) / res))
+                row = (h - 1) - int(round((float(wp["y"]) - oy) / res))
+                r0, r1 = max(0, row - 3), min(h, row + 4)
+                c0, c1 = max(0, col - 3), min(w, col + 4)
+                if r0 < r1 and c0 < c1 and np.any(added[r0:r1, c0:c1]):
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
         final_state = "done"
         final_msg = "Clean completed"
@@ -1344,6 +1402,7 @@ class CleanMissionRunner:
             cur_init = self.mgr.get_live_state(force=True)["status"]
             if float(cur_init.get("fuel_pct") or 0.0) > 0.0:
                 battery_start_pct = float(cur_init.get("fuel_pct") or 0.0)
+            planned_env_ver = int(cur_init.get("live_env_version") or 0)
 
             for z_idx, zp in enumerate(zone_plans):
                 zid = zp["zone_id"]
@@ -1386,6 +1445,23 @@ class CleanMissionRunner:
 
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                 self._set_clean_motors(False, vacuum, brush, reason=f"transit to {zname}", force=True)
+                cur_env_ver = int(cur.get("live_env_version") or 0)
+                if cur_env_ver > planned_env_ver:
+                    c_pose_a = cur.get("amcl") or cur.get("odom") or [0.0, 0.0, 0.0]
+                    new_zp = self._replan_single_zone(zid, (float(c_pose_a[0]), float(c_pose_a[1])))
+                    if new_zp:
+                        edge_wps = new_zp.get("edge_waypoints") or []
+                        floops = new_zp.get("furniture_edge_waypoints") or []
+                        stripes = new_zp.get("stripe_waypoints") or []
+                        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+                        with self.lock:
+                            total_steps = max(1, step_done + sum(
+                                len(z2.get("stripe_waypoints", [])) + sum(len(fl2) for fl2 in (z2.get("furniture_edge_waypoints") or [])) + len(z2.get("edge_waypoints") or [])
+                                for z2 in zone_plans[z_idx:]
+                            ))
+                            self.wp_total = total_steps
+                        planned_env_ver = cur_env_ver
+                        self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Pre-zone replan for {zname} (env_v={cur_env_ver})")
                 entered = False
                 if edge_wps:
                     drive_idxs = [
@@ -1457,7 +1533,8 @@ class CleanMissionRunner:
                             timeout=4.0,
                         )
                         try:
-                            for ei in range(1, len(ring)):
+                            ei = 1
+                            while ei < len(ring):
                                 if self.cancel_ev.is_set():
                                     final_state = "cancelled"
                                     final_msg = f"Cancelled edging {zname}"
@@ -1513,6 +1590,54 @@ class CleanMissionRunner:
                                         final_msg = f"Robot offline / disconnected edging {zname}"
                                         return
                                 c_pose = cur.get("amcl") or cur.get("odom") or [ewp["x"], ewp["y"], 0.0]
+                                cur_env_ver = int(cur.get("live_env_version") or 0)
+                                if (
+                                    ewp.get("action", "drive") == "drive"
+                                    and cur_env_ver > planned_env_ver
+                                    and self._edge_waypoints_blocked_by_live_env(ring[ei : min(len(ring), ei + 8)])
+                                ):
+                                    c_xy = (float(c_pose[0]), float(c_pose[1]))
+                                    new_zp = self._replan_single_zone(zid, c_xy)
+                                    if new_zp:
+                                        new_edge = new_zp.get("edge_waypoints") or []
+                                        if new_edge:
+                                            unblocked_cands = [
+                                                w for w in ring[ei : min(len(ring), ei + 10)]
+                                                if w.get("action", "drive") == "drive"
+                                                and not self._edge_waypoints_blocked_by_live_env([w])
+                                            ]
+                                            anchor = (unblocked_cands[0]["x"], unblocked_cands[0]["y"]) if unblocked_cands else c_xy
+                                            best_k = min(
+                                                range(len(new_edge)),
+                                                key=lambda k: math.hypot(new_edge[k]["x"] - anchor[0], new_edge[k]["y"] - anchor[1]),
+                                            )
+                                            tail = new_edge[best_k:]
+                                            if tail:
+                                                ring = ring[:ei] + tail
+                                                ewp = ring[ei]
+                                                floops = new_zp.get("furniture_edge_waypoints") or []
+                                                stripes = new_zp.get("stripe_waypoints") or []
+                                                self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+                                                with self.lock:
+                                                    total_steps = max(
+                                                        1,
+                                                        step_done
+                                                        + (len(ring) - ei)
+                                                        + sum(len(fl_i) for fl_i in floops)
+                                                        + len(stripes)
+                                                        + sum(
+                                                            len(z2.get("stripe_waypoints", []))
+                                                            + sum(len(fl2) for fl2 in (z2.get("furniture_edge_waypoints") or []))
+                                                            + len(z2.get("edge_waypoints") or [])
+                                                            for z2 in zone_plans[z_idx + 1 :]
+                                                        ),
+                                                    )
+                                                    self.wp_total = total_steps
+                                                planned_env_ver = cur_env_ver
+                                                self.mgr.get_logger().info(
+                                                    f"[LIVE_REMAP_REPLAN] Mid-edge replan around new obstacle in {zname} "
+                                                    f"(env_v={cur_env_ver}, rem_edge={len(tail)})"
+                                                )
                                 if not self._motors_desired_on and not tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
                                     self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}")
                                 self._check_rearm_clean_motors(cur, vacuum, brush, at_wp_start=True)
@@ -1609,6 +1734,7 @@ class CleanMissionRunner:
                                         )
                                         if not cm.get("success"):
                                             self.mgr.get_logger().warning(f"Corner maneuver {ewp['corner']} note: {cm}")
+                                ei += 1
                         finally:
                             if self.mgr.is_running():
                                 er = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
@@ -1659,6 +1785,35 @@ class CleanMissionRunner:
                     with self.lock:
                         self.wp_index = step_done
                     continue
+
+                cur_c = self.mgr.get_live_state().get("status") or {}
+                cur_env_ver = int(cur_c.get("live_env_version") or 0)
+                if cur_env_ver > planned_env_ver:
+                    c_pose_c = cur_c.get("amcl") or cur_c.get("odom") or [0.0, 0.0, 0.0]
+                    new_zp = self._replan_single_zone(zid, (float(c_pose_c[0]), float(c_pose_c[1])))
+                    if new_zp:
+                        floops = new_zp.get("furniture_edge_waypoints") or []
+                        stripes = new_zp.get("stripe_waypoints") or []
+                        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+                        with self.lock:
+                            total_steps = max(
+                                1,
+                                step_done
+                                + sum(len(fl_i) for fl_i in floops)
+                                + len(stripes)
+                                + sum(
+                                    len(z2.get("stripe_waypoints", []))
+                                    + sum(len(fl2) for fl2 in (z2.get("furniture_edge_waypoints") or []))
+                                    + len(z2.get("edge_waypoints") or [])
+                                    for z2 in zone_plans[z_idx + 1 :]
+                                ),
+                            )
+                            self.wp_total = total_steps
+                        planned_env_ver = cur_env_ver
+                        self.mgr.get_logger().info(
+                            f"[LIVE_REMAP_REPLAN] Post-edge replan for {zname} stripes "
+                            f"(env_v={cur_env_ver}, floops={len(floops)}, stripes={len(stripes)})"
+                        )
 
                 if floops:
                     self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
@@ -2925,7 +3080,19 @@ def main():
         buf = io.BytesIO()
         src_pgm = MAP_DISPLAY_PGM if os.path.exists(MAP_DISPLAY_PGM) else MAP_PGM
         with Image.open(src_pgm) as im:
-            im.convert("RGB").save(buf, format="PNG")
+            rgb = np.array(im.convert("RGB"))
+        if os.path.exists(LIVE_ENV_PGM) and os.path.exists(MAP_PGM):
+            try:
+                with Image.open(MAP_PGM) as bim:
+                    base_arr = np.array(bim.convert("L"))
+                with Image.open(LIVE_ENV_PGM) as lim:
+                    live_arr = np.array(lim.convert("L"))
+                if base_arr.shape == rgb.shape[:2] and live_arr.shape == rgb.shape[:2]:
+                    rgb[(base_arr >= 230) & (live_arr < 100)] = (32, 92, 168)
+                    rgb[(base_arr < 100) & (live_arr >= 230)] = (246, 250, 252)
+            except Exception:
+                pass
+        Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
         return web.Response(body=buf.getvalue(), content_type="image/png")
 
     async def h_map_start(request):
@@ -3256,6 +3423,22 @@ def main():
     app.router.add_get("/api/map.png", h_map)
     app.router.add_get("/api/cleaned.png", h_cleaned)
     app.router.add_post("/api/map/clean", h_map_clean)
+    async def h_map_reset_live_env(_):
+        def do_reset():
+            if mgr.is_running():
+                res = mgr.call_driver("POST", "/internal/live_env/reset", {}, timeout=5.0)
+                if res.get("success"):
+                    return res
+            for p in (LIVE_ENV_DELTA, LIVE_ENV_PGM):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+            return {"success": True, "message": "Live environment overlay cleared"}
+        return web.json_response(await run_bg(do_reset))
+
+    app.router.add_post("/api/map/reset_live_env", h_map_reset_live_env)
     app.router.add_post("/api/map/restore_raw", h_map_restore_raw)
     app.router.add_post("/api/mapping/start", h_map_start)
     app.router.add_post("/api/mapping/save", h_map_save)
