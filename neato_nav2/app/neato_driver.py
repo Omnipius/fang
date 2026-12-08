@@ -967,7 +967,7 @@ class NeatoDriver(Node):
                     if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14
                 ]
                 front_min = min(front_vals) if front_vals else 9.9
-                creep = front_min - (t_front + 0.014)
+                creep = front_min - (t_front + 0.022)
                 if 0.015 <= creep <= 0.085:
                     self.move_done_ev.clear()
                     self.stalled_ev.clear()
@@ -978,7 +978,7 @@ class NeatoDriver(Node):
 
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_line(f"#MOVE -{max(0.04, min(0.14, float(backup_m))):.3f} 0.07")
+                self._send_line(f"#MOVE -{max(0.105, min(0.15, float(backup_m) + 0.030)):.3f} 0.07")
                 st_b = self._wait_motion_ev(self.move_done_ev, 4.5)
                 if st_b in ("cancelled", "fault"):
                     return {"success": False, "status": st_b}
@@ -1623,7 +1623,13 @@ class NeatoDriver(Node):
         except Exception:
             return False
 
-    def _build_stripe_line_path(self, line_start: tuple, goal_xy: tuple, hold_offset_m: float = 0.0) -> list:
+    def _build_stripe_line_path(
+        self,
+        line_start: tuple,
+        goal_xy: tuple,
+        hold_offset_m: float = 0.0,
+        lateral_shift_m: float = 0.0,
+    ) -> list:
         """Build collision-checked rejoin polyline back onto intended stripe line (line_start -> goal_xy)."""
         if self.motion_profile not in ("clean", "edge") or not line_start:
             return []
@@ -1651,7 +1657,9 @@ class NeatoDriver(Node):
 
         if hold_offset_m > 0.0:
             hold_s = min(seg_len - proj_s, float(hold_offset_m))
-            hx, hy = rx + hold_s * ux, ry + hold_s * uy
+            nx, ny = -uy, ux
+            hx = rx + hold_s * ux + float(lateral_shift_m) * nx
+            hy = ry + hold_s * uy + float(lateral_shift_m) * ny
             cand = [(rx, ry), (hx, hy)]
             if (seg_len - (proj_s + hold_s)) > 0.05 and math.hypot(gx - hx, gy - hy) > 0.05:
                 cand.append((gx, gy))
@@ -2483,7 +2491,7 @@ class NeatoDriver(Node):
             if not item:
                 continue
             ranges, ox, oy, oth, abs_vth, valid = item
-            if abs_vth >= 0.35 or valid < 60:
+            if abs_vth >= 0.10 or valid < 60:
                 continue
             smap = self._load_static_map()
             if smap is None:
@@ -2508,7 +2516,14 @@ class NeatoDriver(Node):
                 if res.get("ok") and res.get("accept"):
                     bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
                     tier = int(res.get("tier", 1))
-                    self._set_map_pose(bx, by, byaw, ox=ox, oy=oy, oth=oth, reproject_scan=True)
+                    if tier == 1 and (abs(self.vx) > 0.02 or abs(self.vth) > 0.02):
+                        alpha = 0.35
+                        nx = cur_x + alpha * (bx - cur_x)
+                        ny = cur_y + alpha * (by - cur_y)
+                        nyaw = wrap_angle(cur_yaw + alpha * wrap_angle(byaw - cur_yaw))
+                    else:
+                        nx, ny, nyaw = bx, by, byaw
+                    self._set_map_pose(nx, ny, nyaw, ox=ox, oy=oy, oth=oth, reproject_scan=True)
                     was_reversing = (self.vx < -0.015) or ((time.monotonic() - self._last_reverse_ts) <= 2.5)
                     err_drop = float(res["cur_err"]) - float(res["best_err"])
                     dpos = float(res["dpos"])
@@ -2517,6 +2532,7 @@ class NeatoDriver(Node):
                         was_reversing
                         and not self._in_corner_maneuver
                         and (time.monotonic() - self._last_corner_maneuver_end_ts) > 4.0
+                        and (time.monotonic() - self._last_bump_ts) > 4.0
                         and float(res["best_err"]) < 0.080
                         and err_drop >= 0.035
                         and (dpos >= 0.09 or dyaw >= 15.0)
@@ -2736,7 +2752,16 @@ class NeatoDriver(Node):
                 self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                 return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
             self._wait_fresh_scan(timeout=1.5)
-            pts2 = self._build_stripe_line_path(ls_xy, (x, y), hold_offset_m=0.45) if ls_xy else []
+            pts2 = (
+                self._build_stripe_line_path(
+                    ls_xy,
+                    (x, y),
+                    hold_offset_m=0.45,
+                    lateral_shift_m=(0.04 if dyaw > 0.0 else -0.04),
+                )
+                if ls_xy
+                else []
+            )
             pts2_ideal = bool(pts2)
             if not pts2:
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
