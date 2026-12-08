@@ -1087,17 +1087,28 @@ class NeatoDriver(Node):
             if abs(pre_err) <= math.radians(2.5):
                 return {"success": True, "status": "already_aligned", "err_deg": round(math.degrees(pre_err), 1)}
 
+            if self._front_corner_tight(0.255):
+                ranges_rot = self.last_ranges
+                rear_vals = [ranges_rot[d % 360] for d in range(155, 206) if 0.16 <= ranges_rot[d % 360] <= 5.0]
+                if rear_vals and min(rear_vals) > 0.34:
+                    self.get_logger().info("[TURN_CLEAR] Front corner tight -> backing 80mm before rotation")
+                    self.move_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self._send_move_m(-0.080, 0.06)
+                    self._wait_motion_ev(self.move_done_ev, 3.5)
+                    self._stationary_pose_fix("pre_turn_clear")
+
             self.rotate_done_ev.clear()
             self.stalled_ev.clear()
             self.bumper_ev.clear()
             self._send_line(f"#ROTATE {tyaw:.4f} 0")
             st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
             if st_r in ("bumper", "stalled", "timeout") and abs(wrap_angle(tyaw - float(self.amcl_pose[2]))) > math.radians(15.0):
-                self.get_logger().info(f"[TURN_BUMP] Rotate interrupted ({st_r}) -> backing 55mm and retrying")
+                self.get_logger().info(f"[TURN_BUMP] Rotate interrupted ({st_r}) -> backing 90mm and retrying")
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_move_m(-0.055, 0.06)
-                self._wait_motion_ev(self.move_done_ev, 3.0)
+                self._send_move_m(-0.090, 0.06)
+                self._wait_motion_ev(self.move_done_ev, 3.5)
                 if self.goal_cancel_ev.is_set():
                     return {"success": False, "status": "cancelled"}
                 if not self.engaged or self.wheel_drops:
@@ -2151,17 +2162,22 @@ class NeatoDriver(Node):
             self._publish_bumper_cloud()
             time.sleep(0.20)
 
-    def _front_corner_tight(self, thresh_m: float = 0.245) -> bool:
-        """True if multiple front-hemisphere LIDAR rays sit inside D-corner swing radius."""
+    def _front_corner_tight(self, thresh_m: float = 0.260) -> bool:
+        """True if multiple front-hemisphere LIDAR rays sit inside base-frame D-corner swing radius."""
         ranges = self.last_ranges
+        lx_off, ly_off = self._laser_offset()
         tight = 0
         for deg in range(360):
-            if deg <= 75 or deg >= 285:
-                r = ranges[deg]
-                if 0.16 <= r < thresh_m:
-                    tight += 1
-                    if tight >= 2:
-                        return True
+            r = ranges[deg]
+            if not (0.16 <= r <= 1.2):
+                continue
+            a = math.radians(deg)
+            px = lx_off + r * math.cos(a)
+            py = ly_off + r * math.sin(a)
+            if px >= -0.04 and math.hypot(px, py) < thresh_m:
+                tight += 1
+                if tight >= 2:
+                    return True
         return False
 
     def _escape_open_space(self, prefer_back: bool = True) -> bool:
@@ -3208,7 +3224,7 @@ class NeatoDriver(Node):
                 if (
                     self.motion_profile in ("clean", "edge")
                     and not has_yaw
-                    and (dist_goal_evt < 0.30 or (dist_goal_evt < 0.38 and front_min <= (t_front + 0.06)))
+                    and (dist_goal_evt < 0.14 or (dist_goal_evt < 0.35 and front_min <= (t_front + 0.08)))
                 ):
                     self.get_logger().info("Clean/edge waypoint LIDAR wall-stop reached")
                     time.sleep(0.25)

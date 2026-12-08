@@ -383,8 +383,34 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
         if not changed:
             break
 
+    # Collapse 1-2 cell monotonic staircase Z-steps (e.g. angled walls or chair rows) onto the inner free line
+    for _ in range(4):
+        changed = False
+        idx = 0
+        while idx < len(merged) and len(merged) >= 6:
+            m = len(merged)
+            p0 = merged[(idx - 1) % m]
+            p1 = merged[idx]
+            p2 = merged[(idx + 1) % m]
+            p3 = merged[(idx + 2) % m]
+            e_short = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            d1 = (p1[0] - p0[0], p1[1] - p0[1])
+            d2 = (p3[0] - p2[0], p3[1] - p2[1])
+            l1 = math.hypot(*d1)
+            l2 = math.hypot(*d2)
+            if e_short <= 1.05 and l1 >= 1.0 and l2 >= 1.0 and (d1[0] * d2[0] + d1[1] * d2[1] > 0):
+                if _grid_edge_adjacent_free(mask, p0, p3):
+                    merged.pop((idx + 1) % len(merged))
+                    if idx < len(merged):
+                        merged.pop(idx)
+                    changed = True
+                    continue
+            idx += 1
+        if not changed:
+            break
+
     # Lightly remove single-pixel collinear steps only (preserve strict orthogonal corners!)
-    simp = _dp_simplify_closed(merged, eps=0.55)
+    simp = _dp_simplify_closed(merged, eps=0.85)
     if len(simp) >= 2 and simp[0] == simp[-1]:
         simp = simp[:-1]
     if len(simp) < 3:
@@ -1477,6 +1503,51 @@ def plan_coverage(
     leg_tight_blocked = _disk_dilation(small_obs, leg_tight_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
     safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
     edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
+    # Block dense occupied chair-leg clusters (>= 6 real legs, ignoring gray SLAM noise) in edge_cleanable
+    real_small_obs = small_obs & (wall_occ | legs_occ)
+    leg_edge_r = max(1, int(math.ceil(leg_cells)))
+    edge_leg_blocked = np.zeros_like(free, dtype=bool)
+    if np.any(real_small_obs):
+        _leg_id = np.zeros((h, w), dtype=np.int32)
+        _lid = 0
+        _sr, _sc = np.where(real_small_obs)
+        for _r0, _c0 in zip(_sr.tolist(), _sc.tolist()):
+            if _leg_id[_r0, _c0]:
+                continue
+            _lid += 1
+            _leg_id[_r0, _c0] = _lid
+            _q = deque([(_r0, _c0)])
+            while _q:
+                _cr, _cc = _q.popleft()
+                for _dr in (-1, 0, 1):
+                    for _dc in (-1, 0, 1):
+                        _nr, _nc = _cr + _dr, _cc + _dc
+                        if 0 <= _nr < h and 0 <= _nc < w and real_small_obs[_nr, _nc] and _leg_id[_nr, _nc] == 0:
+                            _leg_id[_nr, _nc] = _lid
+                            _q.append((_nr, _nc))
+        _lb_raw = ~_box_erosion(~real_small_obs, leg_edge_r)
+        _lb_grp = _box_erosion(~_box_erosion(~_lb_raw, 6), 6)
+        _vis_g = np.zeros_like(_lb_grp, dtype=bool)
+        _gr, _gc = np.where(_lb_grp)
+        for _r0, _c0 in zip(_gr.tolist(), _gc.tolist()):
+            if _vis_g[_r0, _c0]:
+                continue
+            _comp = [(_r0, _c0)]
+            _vis_g[_r0, _c0] = True
+            _q = deque([(_r0, _c0)])
+            while _q:
+                _cr, _cc = _q.popleft()
+                for _dr, _dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    _nr, _nc = _cr + _dr, _cc + _dc
+                    if 0 <= _nr < h and 0 <= _nc < w and _lb_grp[_nr, _nc] and not _vis_g[_nr, _nc]:
+                        _vis_g[_nr, _nc] = True
+                        _comp.append((_nr, _nc))
+                        _q.append((_nr, _nc))
+            _ids = {_leg_id[_rr, _cc] for _rr, _cc in _comp if _leg_id[_rr, _cc] > 0}
+            if len(_ids) >= 6:
+                for _rr, _cc in _comp:
+                    edge_leg_blocked[_rr, _cc] = True
+    edge_safe_rect = _keep_reachable_component(edge_safe_walls & (~edge_leg_blocked), start_rc)
     safe_leg = _keep_reachable_component(safe_walls & (~leg_tight_blocked), start_rc)
     obs_dist_m = np.maximum(0.0, (_distance_from_obstacles(raw_obs, max_dist=12.0) - 0.5) * res)
     lane_step = max(4, int(round(lane_spacing_m / res)))
@@ -1568,7 +1639,8 @@ def plan_coverage(
     for z in ordered_zones:
         z_mask = _rasterize_polygon(z["polygon"], w, h, res, ox, oy)
         cleanable = safe & z_mask
-        edge_cleanable = _box_erosion(free_solid & z_mask, edge_box_r) & edge_safe_walls
+        _ec_raw = _box_erosion(free_solid & z_mask, edge_box_r) & edge_safe_rect
+        edge_cleanable = _keep_reachable_component(_ec_raw, start_rc) if np.any(_ec_raw) else (_box_erosion(free_solid & z_mask, edge_box_r) & edge_safe_walls)
         if not np.any(edge_cleanable):
             edge_cleanable = edge_safe_walls & z_mask
         if perimeter_pass and np.any(edge_cleanable):
