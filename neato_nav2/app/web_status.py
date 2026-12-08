@@ -405,6 +405,62 @@ class Nav2Manager:
             _turn_bridge_switch_off(self.logger)
         return {"success": True, "message": "Disengaged & Nav2 in standby"}
 
+    def dock_with_reconnect(
+        self,
+        context: str = "docking",
+        cancel_ev=None,
+        max_disconnect_retries: int = 2,
+    ) -> dict:
+        """Dock via /internal/dock, recovering and retrying if a transient bridge disconnect occurs."""
+        dr = {"success": False, "message": "Dock not attempted"}
+        for attempt in range(max_disconnect_retries + 1):
+            if cancel_ev is not None and cancel_ev.is_set():
+                return {"success": False, "message": "Cancelled during dock"}
+            try:
+                self.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+            except Exception:
+                pass
+            dr = self.call_driver("POST", "/internal/dock", timeout=720.0)
+            if dr.get("success"):
+                return dr
+            if cancel_ev is not None and cancel_ev.is_set():
+                return dr
+            live = self.get_live_state(force=True).get("status") or {}
+            if live.get("wheel_drops"):
+                return dr
+            msg_low = str(dr.get("message") or "").lower()
+            disconnected = (not live.get("engaged")) or any(
+                k in msg_low for k in ("tcp", "connection", "disconnected", "engage robot first")
+            )
+            if (not disconnected) or attempt >= max_disconnect_retries:
+                return dr
+            self.logger.warning(
+                f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} "
+                f"(attempt {attempt + 1}/{max_disconnect_retries}, msg={dr.get('message')}) — re-engaging..."
+            )
+            if cancel_ev is not None:
+                if cancel_ev.wait(timeout=1.5):
+                    return dr
+            else:
+                time.sleep(1.5)
+            re_ok = False
+            for r_try in range(4):
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return dr
+                eng = self.engage()
+                if eng.get("success"):
+                    re_ok = True
+                    break
+                if r_try < 3:
+                    if cancel_ev is not None:
+                        if cancel_ev.wait(timeout=2.5):
+                            return dr
+                    else:
+                        time.sleep(2.5)
+            if not re_ok:
+                return dr
+        return dr
+
     def capture_snapshot(self) -> dict:
         if self.is_running():
             try:
@@ -936,7 +992,7 @@ class CleanMissionRunner:
         except Exception:
             pass
         self._set_msg(f"Recharging ({reason}) — returning to dock...")
-        dr = self.mgr.call_driver("POST", "/internal/dock", timeout=720.0)
+        dr = self.mgr.dock_with_reconnect(context="recharge dock", cancel_ev=self.cancel_ev)
         if not dr.get("success"):
             self.mgr.get_logger().error(f"Recharge dock failed: {dr.get('message')}")
             return False
@@ -1611,7 +1667,7 @@ class CleanMissionRunner:
                 if self.mgr.latest_status.get("engaged"):
                     self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
                     self._set_msg("Returning to dock...")
-                    dr = self.mgr.call_driver("POST", "/internal/dock", timeout=720.0)
+                    dr = self.mgr.dock_with_reconnect(context="final dock", cancel_ev=self.cancel_ev)
                     if dr.get("success"):
                         self.mgr.disengage()
                         final_msg = f"{final_msg} & docked"
@@ -2203,7 +2259,7 @@ def main():
             r = mgr.engage()
             if not r.get("success"):
                 return
-        mgr.call_driver("POST", "/internal/dock", timeout=720.0)
+        mgr.dock_with_reconnect(context="mqtt dock")
         mgr.disengage()
 
     mgr.mqtt_bridge = MqttBridge(
@@ -2322,7 +2378,7 @@ def main():
 
     async def h_dock(_):
         mission.cancel()
-        return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/dock", None, 720.0))
+        return web.json_response(await run_bg(mgr.dock_with_reconnect, "api dock"))
 
     async def h_stop(_):
         mission.cancel()
