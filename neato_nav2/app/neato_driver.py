@@ -3292,15 +3292,6 @@ class NeatoDriver(Node):
                 is_snag = self.snag_ev.is_set()
                 self.bumper_ev.clear()
                 self.snag_ev.clear()
-                if (
-                    not is_snag
-                    and self.motion_profile in ("clean", "edge")
-                    and not has_yaw
-                    and math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.28
-                ):
-                    self.get_logger().info("Clean waypoint wall-kiss reached")
-                    time.sleep(0.45)
-                    return GoalStatus.STATUS_SUCCEEDED
                 recoveries += 1
                 last_rec_dist_goal = min(
                     last_rec_dist_goal,
