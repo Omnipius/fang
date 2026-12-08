@@ -1514,7 +1514,15 @@ class NeatoDriver(Node):
         with self._bumper_lock:
             bhits = [(mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0]
 
-        rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
+        if self.motion_profile == "edge":
+            # Shallow <=11-12deg tangent merge so flat D-front corner never clips wall
+            rejoin_s = min(seg_len, proj_s + max(0.75, 5.0 * cte))
+            if cte >= 0.06:
+                approach_ang = math.atan2(cte, max(1e-3, rejoin_s - proj_s))
+                if approach_ang > math.radians(14.0):
+                    return []
+        else:
+            rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
         cand = [(rx, ry)]
         if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
             cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
@@ -1523,8 +1531,11 @@ class NeatoDriver(Node):
         # Validate clearance at 0.05m steps against static map, keepout mask, and active bumper hits
         dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
         ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
-        min_wall_d = 0.165 if self.motion_profile == "edge" else 0.19
-        for (ax, ay), (bx, by) in zip(cand[:-1], cand[1:]):
+        for seg_idx, ((ax, ay), (bx, by)) in enumerate(zip(cand[:-1], cand[1:])):
+            if self.motion_profile == "edge":
+                seg_min_wall_d = 0.195 if (seg_idx == 0 and cte >= 0.06) else 0.165
+            else:
+                seg_min_wall_d = 0.19
             slen = math.hypot(bx - ax, by - ay)
             n = max(2, int(math.ceil(slen / 0.05)))
             for k in range(1, n + 1):
@@ -1535,7 +1546,7 @@ class NeatoDriver(Node):
                 row = int(round((h - 1) - (wy - oy) / res))
                 if not (0 <= row < h and 0 <= col < w):
                     return []
-                if not free[row, col] or float(dmap[row, col]) < min_wall_d:
+                if not free[row, col] or float(dmap[row, col]) < seg_min_wall_d:
                     return []
                 if self._is_world_keepout(wx, wy):
                     return []

@@ -1410,47 +1410,56 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           }
           v_t = clampf(v_t, 0.08f, MAX_LIN_VEL);
           w_t = clampf(v_t * kappa, -MAX_ANG_VEL, MAX_ANG_VEL);
-          if (motion_profile == PROFILE_EDGE && d_goal > 0.25f && fabsf(herr) < 0.35f && cte < 0.18f && lds_front_m > 0.30f) {
-            if (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1200) &&
-                wall_sensor_mm >= 15.0f && wall_sensor_mm <= 115.0f) {
-              float gap_m = fmaxf(0.0f, (wall_sensor_mm - 28.0f) * 0.001f);
-              float d_fr = 9.9f, d_rr = 9.9f, d_fcorner = 9.9f;
-              float angle_err = 0.0f;
-              if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
-                for (int b = 59; b <= 62; ++b) {
-                  if (lds_ring[b] < d_fr) d_fr = lds_ring[b];
+          if (motion_profile == PROFILE_EDGE) {
+            float d_fr = 9.9f, d_rr = 9.9f, d_fcorner = 9.9f;
+            float angle_err = 0.0f;
+            if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
+              for (int b = 58; b <= 62; ++b) {
+                if (lds_ring[b] < d_fr) d_fr = lds_ring[b];
+              }
+              for (int b = 45; b <= 48; ++b) {
+                if (lds_ring[b] < d_rr) d_rr = lds_ring[b];
+              }
+              for (int b = 64; b <= 69; ++b) {
+                if (lds_ring[b] < d_fcorner) d_fcorner = lds_ring[b];
+              }
+              angle_err = (d_fr <= 0.55f && d_rr <= 0.55f && fabsf(d_fr - d_rr) <= 0.16f)
+                  ? clampf(d_rr - d_fr, -0.10f, 0.10f)
+                  : 0.0f;
+            }
+            if (d_goal > 0.20f && fabsf(herr) < 0.65f && lds_front_m > 0.22f &&
+                d_fcorner < 0.30f && (d_fcorner < d_rr - 0.02f || d_fcorner < 0.25f)) {
+              if (w_t < 0.0f) w_t = 0.0f;
+              float w_flare = clampf(2.6f * (0.30f - d_fcorner), 0.0f, 0.38f);
+              w_t = clampf(w_t + w_flare, -MAX_ANG_VEL, MAX_ANG_VEL);
+              v_t = fminf(v_t, 0.09f);
+            }
+            if (d_goal > 0.25f && fabsf(herr) < 0.35f && cte < 0.18f && lds_front_m > 0.30f) {
+              if (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1200) &&
+                  wall_sensor_mm >= 15.0f && wall_sensor_mm <= 115.0f) {
+                float gap_m = fmaxf(0.0f, (wall_sensor_mm - 28.0f) * 0.001f);
+                float w_gap = 0.0f;
+                if (gap_m < 0.018f) {
+                  w_gap = clampf(4.5f * (0.022f - gap_m), 0.0f, 0.26f);
+                } else if (gap_m > 0.028f) {
+                  w_gap = clampf(1.2f * (0.022f - gap_m), -0.09f, 0.0f);
                 }
-                for (int b = 45; b <= 48; ++b) {
-                  if (lds_ring[b] < d_rr) d_rr = lds_ring[b];
+                float w_wall = w_gap + 1.5f * angle_err;
+                if ((d_fcorner < 0.27f || d_fr < 0.24f) && w_wall < 0.0f) {
+                  w_wall = 0.0f;
                 }
-                for (int b = 65; b <= 68; ++b) {
-                  if (lds_ring[b] < d_fcorner) d_fcorner = lds_ring[b];
+                if (d_fcorner < 0.21f || d_fr < 0.205f) {
+                  w_wall = fmaxf(w_wall, 0.16f);
                 }
-                angle_err = (d_fr <= 0.55f && d_rr <= 0.55f && fabsf(d_fr - d_rr) <= 0.16f)
-                    ? clampf(d_rr - d_fr, -0.10f, 0.10f)
-                    : 0.0f;
+                if (prev_edge_gap_m >= 0.0f && (prev_edge_gap_m - gap_m) > 0.003f && w_wall < 0.0f) {
+                  w_wall = 0.0f;
+                }
+                w_wall = clampf(w_wall, -0.09f, 0.28f);
+                w_t = clampf(w_t + w_wall, -MAX_ANG_VEL, MAX_ANG_VEL);
+                prev_edge_gap_m = gap_m;
+              } else {
+                prev_edge_gap_m = -1.0f;
               }
-              float w_gap = 0.0f;
-              if (gap_m < 0.018f) {
-                w_gap = clampf(4.5f * (0.022f - gap_m), 0.0f, 0.26f);
-              } else if (gap_m > 0.028f) {
-                w_gap = clampf(1.2f * (0.022f - gap_m), -0.09f, 0.0f);
-              }
-              float w_wall = w_gap + 1.5f * angle_err;
-              if ((d_fcorner < 0.24f || d_fr < 0.23f) && w_wall < 0.0f) {
-                w_wall = 0.0f;
-              }
-              if (d_fcorner < 0.21f || d_fr < 0.205f) {
-                w_wall = fmaxf(w_wall, 0.16f);
-              }
-              if (prev_edge_gap_m >= 0.0f && (prev_edge_gap_m - gap_m) > 0.003f && w_wall < 0.0f) {
-                w_wall = 0.0f;
-              }
-              w_wall = clampf(w_wall, -0.09f, 0.28f);
-              w_t = clampf(w_t + w_wall, -MAX_ANG_VEL, MAX_ANG_VEL);
-              prev_edge_gap_m = gap_m;
-            } else {
-              prev_edge_gap_m = -1.0f;
             }
           }
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
