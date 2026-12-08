@@ -1584,9 +1584,7 @@ class CleanMissionRunner:
                                 final_msg = f"Stopped during {zname} (fault)"
                                 return
                         c_pose = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
-                        if tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wp["x"], wp["y"]):
-                            self._set_clean_motors(False, vacuum, brush, reason=f"re-traversing cleaned floor in {zname}")
-                        elif not self._motors_desired_on:
+                        if not self._motors_desired_on and not tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wp["x"], wp["y"]):
                             self._set_clean_motors(True, vacuum, brush, reason=f"clean {zname}", force=(z_idx == 0 and idx == 0))
 
                         if stripe_rec_tries == 0:

@@ -750,16 +750,16 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           } else if (motion_profile == PROFILE_CLEAN || motion_profile == PROFILE_EDGE) {
             rS = 85;
             if ((bmask & 3) && !(bmask & 12)) {
-              rL = -35; rR = -20;
+              rL = -25; rR = -45;
             } else if ((bmask & 12) && !(bmask & 3)) {
-              rL = -20; rR = -35;
+              rL = -45; rR = -25;
             } else {
-              rL = -35; rR = -35;
+              rL = -40; rR = -40;
             }
           } else if ((bmask & 3) && !(bmask & 12)) {
-            rL = -60; rR = -40;
-          } else if ((bmask & 12) && !(bmask & 3)) {
             rL = -40; rR = -60;
+          } else if ((bmask & 12) && !(bmask & 3)) {
+            rL = -60; rR = -40;
           }
           brake_and_retract(uart, rL, rR, rS);
           char eb[32];

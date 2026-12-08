@@ -1677,7 +1677,7 @@ class NeatoDriver(Node):
         if mask & 1:
             local_pts.append((0.08, 0.18))
         if mask & 8:
-            local_pts.append((0.08, -0.18))
+            local_pts.append((0.08, -0.22 if (self.motion_profile == "edge" and mask == 8) else -0.18))
         if not local_pts:
             local_pts.append((0.18, 0.0))
         ca, sa = math.cos(ryaw), math.sin(ryaw)

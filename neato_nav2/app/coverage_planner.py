@@ -262,6 +262,93 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7)
     return simplified
 
 
+def _offset_edge_loop_from_walls(
+    loop_rc: list,
+    wall_occ: np.ndarray,
+    edge_safe: np.ndarray,
+    z_mask: np.ndarray,
+    shift_cells: float = 0.40,
+) -> list:
+    """Shift wall-adjacent perimeter vertices inward by fractional cells away from right-hand occupied walls."""
+    if not loop_rc or len(loop_rc) < 4:
+        return loop_rc
+    closed = math.hypot(loop_rc[0][0] - loop_rc[-1][0], loop_rc[0][1] - loop_rc[-1][1]) < 1.5
+    pts = list(loop_rc[:-1]) if closed else list(loop_rc)
+    n = len(pts)
+    if n < 3:
+        return loop_rc
+
+    h, w = wall_occ.shape
+    seg_left_norm = []
+    seg_has_wall = []
+    for i in range(n):
+        j = (i + 1) % n
+        ar, ac = float(pts[i][0]), float(pts[i][1])
+        br, bc = float(pts[j][0]), float(pts[j][1])
+        L = math.hypot(br - ar, bc - ac)
+        if L < 1e-6:
+            seg_left_norm.append((0.0, 0.0))
+            seg_has_wall.append(False)
+            continue
+        ur, uc = (br - ar) / L, (bc - ac) / L
+        lnr, lnc = -uc, ur
+        rnr, rnc = uc, -ur
+        seg_left_norm.append((lnr, lnc))
+        has_wall = False
+        if closed or i < n - 1:
+            for frac in (0.25, 0.50, 0.75):
+                sr = ar + frac * (br - ar)
+                sc = ac + frac * (bc - ac)
+                for d in (3.2, 3.8, 4.3):
+                    pr = int(round(sr + d * rnr))
+                    pc = int(round(sc + d * rnc))
+                    if 0 <= pr < h and 0 <= pc < w and wall_occ[pr, pc]:
+                        has_wall = True
+                        break
+                if has_wall:
+                    break
+        seg_has_wall.append(has_wall)
+
+    shifted_pts = []
+    for i in range(n):
+        cr, cc = float(pts[i][0]), float(pts[i][1])
+        norms = []
+        in_idx = (i - 1) % n
+        if (closed or i > 0) and seg_has_wall[in_idx]:
+            norms.append(seg_left_norm[in_idx])
+        if (closed or i < n - 1) and seg_has_wall[i]:
+            norms.append(seg_left_norm[i])
+        if not norms:
+            shifted_pts.append((cr, cc))
+            continue
+        if len(norms) == 1:
+            dr = shift_cells * norms[0][0]
+            dc = shift_cells * norms[0][1]
+        else:
+            n1r, n1c = norms[0]
+            n2r, n2c = norms[1]
+            br, bc = n1r + n2r, n1c + n2c
+            blen = math.hypot(br, bc)
+            if blen > 0.2:
+                denom = max(0.65, (br * n1r + bc * n1c) / blen)
+                scale = min(0.60, shift_cells / denom)
+                dr = scale * (br / blen)
+                dc = scale * (bc / blen)
+            else:
+                dr = shift_cells * n1r
+                dc = shift_cells * n1c
+        nr, nc = cr + dr, cc + dc
+        ir, ic = int(round(nr)), int(round(nc))
+        if 0 <= ir < h and 0 <= ic < w and edge_safe[ir, ic] and z_mask[ir, ic]:
+            shifted_pts.append((nr, nc))
+        else:
+            shifted_pts.append((cr, cc))
+
+    if closed and len(shifted_pts) >= 3:
+        shifted_pts.append(shifted_pts[0])
+    return shifted_pts
+
+
 def _relax_tight_edge_corners(
     loop_rc: list,
     corner_safe: np.ndarray,
@@ -936,7 +1023,7 @@ def plan_coverage(
     leg_blocked = _disk_dilation(legs_occ, leg_cells) if np.any(legs_occ) else np.zeros_like(free, dtype=bool)
     safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
     edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
-    corner_safe = _keep_reachable_component(_disk_erosion(free, 4.2) & (~leg_blocked), start_rc)
+    corner_safe = _keep_reachable_component(_disk_erosion(free, 4.5) & (~leg_blocked), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
     edge_stride = max(4, int(round(0.35 / res)))
     max_seg_cells = max(4, int(round(1.6 / res)))
@@ -963,6 +1050,7 @@ def plan_coverage(
             ref_r = h - 1 - int(round((cur_xy[1] - oy) / res))
             ref_c = int(round((cur_xy[0] - ox) / res))
             edge_loop = _extract_edge_loop(edge_cleanable, (ref_r, ref_c), stride_cells=edge_stride)
+            edge_loop = _offset_edge_loop_from_walls(edge_loop, wall_occ, edge_safe, z_mask, shift_cells=0.40)
             edge_loop = _relax_tight_edge_corners(edge_loop, corner_safe, edge_safe, z_mask)
             edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w, z_mask=z_mask)
             for pr, pc in edge_loop:
@@ -973,6 +1061,7 @@ def plan_coverage(
             if not raw_floops:
                 raw_floops = _extract_furniture_loops(edge_safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
             for fl in raw_floops:
+                fl = _offset_edge_loop_from_walls(fl, wall_occ, edge_safe, z_mask, shift_cells=0.35)
                 best_k = min(range(max(1, len(fl) - 1)), key=lambda i: (fl[i][0] - ref_r) ** 2 + (fl[i][1] - ref_c) ** 2)
                 if len(fl) > 2 and math.hypot(fl[0][0] - fl[-1][0], fl[0][1] - fl[-1][1]) < 1.5:
                     ring_open = fl[:-1]
