@@ -3879,7 +3879,7 @@ class NeatoDriver(Node):
         use_side_wall = dock_wall_target > 0.0
         lateral_offsets = (0.0, -0.010, 0.010)
         attempts_used = 0
-        self._stationary_pose_fix(label="dock_pre", allow_wide=True)
+        self._stationary_pose_fix(label="dock_pre")
         for attempt in range(3):
             attempts_used = attempt + 1
             if attempt == 0 or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.35:
@@ -3900,7 +3900,7 @@ class NeatoDriver(Node):
             m = self._measure_dock_walls(ranges)
             if m is None:
                 self.get_logger().warning(f"Dock attempt {attempts_used}: dock walls LIDAR unavailable (amcl={self.amcl_pose})")
-                self._stationary_pose_fix(label=f"dock_miss_{attempts_used}", allow_wide=True)
+                self._stationary_pose_fix(label=f"dock_miss_{attempts_used}")
                 if abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.25:
                     self.rotate_done_ev.clear()
                     self._send_line(f"#ROTATE {self.dock_staging_yaw:.4f}")
