@@ -1037,11 +1037,11 @@ class NeatoDriver(Node):
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False
 
-    def _stationary_pose_fix(self, label: str = "turn") -> dict:
+    def _stationary_pose_fix(self, label: str = "turn", wait_timeout: float = 2.4) -> dict:
         """Wait for a fresh stationary LIDAR scan and run synchronous Chamfer pose fix."""
         if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
             return {"ok": False, "reason": "aborted"}
-        self._wait_fresh_scan(timeout=2.4)
+        self._wait_fresh_scan(timeout=wait_timeout)
         if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
             return {"ok": False, "reason": "aborted"}
         smap = self._load_static_map()
@@ -3874,12 +3874,44 @@ class NeatoDriver(Node):
             "back_n": len(back_vals),
         }
 
+    def _dock_sidestep_and_trim(self, m: dict, y_err: float, max_step_m: float = 0.35) -> dict:
+        """Sidestep laterally by y_err and re-trim heading parallel to the dock side wall."""
+        turn = (-math.pi / 2.0) if y_err > 0.0 else (math.pi / 2.0)
+        step_mm = int(min(max_step_m, abs(y_err)) * 1000)
+        if step_mm < 10:
+            return m
+        self.get_logger().info(f"Dock sidestep: y_err={y_err:+.3f}m -> turn={turn:+.2f} move={step_mm}mm")
+        self.rotate_done_ev.clear()
+        self._send_line(f"#ROTATE_REL {turn:.4f}")
+        self.rotate_done_ev.wait(timeout=6.0)
+        self.move_done_ev.clear()
+        self._send_line(f"#MOVE {step_mm} 80")
+        self.move_done_ev.wait(timeout=7.0)
+        self.rotate_done_ev.clear()
+        self._send_line(f"#ROTATE_REL {-turn:.4f}")
+        self.rotate_done_ev.wait(timeout=6.0)
+        time.sleep(0.2)
+        ranges = self._wait_fresh_scan(timeout=5.0)
+        m = self._measure_dock_walls(ranges) or m
+        yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
+        if m["fit_ok"] and 0.018 < abs(yaw_err_wall) < 0.25:
+            self.get_logger().info(
+                f"Dock post-sidestep trim: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err_wall:+.3f}rad"
+            )
+            self.rotate_done_ev.clear()
+            self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
+            self.rotate_done_ev.wait(timeout=6.0)
+            time.sleep(0.2)
+            ranges = self._wait_fresh_scan(timeout=5.0)
+            m = self._measure_dock_walls(ranges) or m
+        return m
+
     def _lidar_dock_servo(self) -> tuple:
         dock_wall_target = self.dock_wall_target
         use_side_wall = dock_wall_target > 0.0
         lateral_offsets = (0.0, -0.010, 0.010)
         attempts_used = 0
-        self._stationary_pose_fix(label="dock_pre")
+        self._stationary_pose_fix(label="dock_pre", wait_timeout=5.5)
         for attempt in range(3):
             attempts_used = attempt + 1
             if attempt == 0 or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.35:
@@ -3900,7 +3932,7 @@ class NeatoDriver(Node):
             m = self._measure_dock_walls(ranges)
             if m is None:
                 self.get_logger().warning(f"Dock attempt {attempts_used}: dock walls LIDAR unavailable (amcl={self.amcl_pose})")
-                self._stationary_pose_fix(label=f"dock_miss_{attempts_used}")
+                self._stationary_pose_fix(label=f"dock_miss_{attempts_used}", wait_timeout=5.5)
                 if abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.25:
                     self.rotate_done_ev.clear()
                     self._send_line(f"#ROTATE {self.dock_staging_yaw:.4f}")
@@ -3944,34 +3976,13 @@ class NeatoDriver(Node):
                 m = self._measure_dock_walls(ranges) or m
 
             if use_side_wall and m["d_wall"] is not None:
-                y_err = m["d_wall"] - eff_target
-                if 0.18 <= m["d_wall"] <= 0.75 and abs(y_err) > 0.014:
-                    turn = (-math.pi / 2.0) if y_err > 0.0 else (math.pi / 2.0)
-                    step_mm = int(min(0.35, abs(y_err)) * 1000)
-                    self.get_logger().info(f"Dock sidestep: y_err={y_err:+.3f}m -> turn={turn:+.2f} move={step_mm}mm")
-                    self.rotate_done_ev.clear()
-                    self._send_line(f"#ROTATE_REL {turn:.4f}")
-                    self.rotate_done_ev.wait(timeout=6.0)
-                    self.move_done_ev.clear()
-                    self._send_line(f"#MOVE {step_mm} 80")
-                    self.move_done_ev.wait(timeout=7.0)
-                    self.rotate_done_ev.clear()
-                    self._send_line(f"#ROTATE_REL {-turn:.4f}")
-                    self.rotate_done_ev.wait(timeout=6.0)
-                    time.sleep(0.2)
-                    ranges = self._wait_fresh_scan(timeout=5.0)
-                    m = self._measure_dock_walls(ranges) or m
-                    yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
-                    if m["fit_ok"] and 0.018 < abs(yaw_err_wall) < 0.25:
-                        self.get_logger().info(
-                            f"Dock post-sidestep trim: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err_wall:+.3f}rad"
-                        )
-                        self.rotate_done_ev.clear()
-                        self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
-                        self.rotate_done_ev.wait(timeout=6.0)
-                        time.sleep(0.2)
-                        ranges = self._wait_fresh_scan(timeout=5.0)
-                        m = self._measure_dock_walls(ranges) or m
+                for _ss_iter in range(2):
+                    if m["d_wall"] is None:
+                        break
+                    y_err = m["d_wall"] - eff_target
+                    if not (0.18 <= m["d_wall"] <= 0.75 and abs(y_err) > 0.014):
+                        break
+                    m = self._dock_sidestep_and_trim(m, y_err, max_step_m=0.35)
 
             if m["dist_to_contacts"] > 0.46:
                 bak_mm = int((m["dist_to_contacts"] - 0.32) * 1000)
@@ -3999,6 +4010,11 @@ class NeatoDriver(Node):
                 time.sleep(0.2)
                 ranges = self._wait_fresh_scan(timeout=5.0)
                 m = self._measure_dock_walls(ranges) or m
+
+            if use_side_wall and m["d_wall"] is not None:
+                y_err = m["d_wall"] - eff_target
+                if 0.18 <= m["d_wall"] <= 0.75 and abs(y_err) > 0.015:
+                    m = self._dock_sidestep_and_trim(m, y_err, max_step_m=0.15)
 
             dist_to_contacts = m["dist_to_contacts"]
             wiggle_start_mm = max(0, int((dist_to_contacts - 0.100) * 1000))
@@ -4029,6 +4045,12 @@ class NeatoDriver(Node):
                     )
                     return False, attempts_used
                 if attempt < 2:
+                    self._stationary_pose_fix(label=f"dock_bump_{attempts_used}", wait_timeout=5.5)
+                    if abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.25:
+                        self.rotate_done_ev.clear()
+                        self._send_line(f"#ROTATE {self.dock_staging_yaw:.4f}")
+                        self.rotate_done_ev.wait(timeout=6.0)
+                        time.sleep(0.2)
                     self.move_done_ev.clear()
                     self._send_line("#MOVE 240 75")
                     self.move_done_ev.wait(timeout=7.0)
