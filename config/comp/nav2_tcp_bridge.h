@@ -27,7 +27,7 @@ static const char *const TAG = "nav2_bridge";
 static constexpr float WHEEL_BASE_M = 0.255f;
 static constexpr float D_FRONT_X = 0.165f;       // Flat front bumper ahead of axle
 static constexpr float D_HALF_W = 0.168f;        // Half-width of flat front & sides
-static constexpr float D_REAR_R = 0.162f;        // Rounded rear semicircle radius
+static constexpr float D_REAR_R = 0.171f;        // Rounded rear semicircle radius (0.171 + (-0.080) = 0.091m behind turret, 0.336m total)
 static constexpr float LASER_X_OFFSET = -0.080f; // LDS turret behind axle (0.165 - (-0.080) = 0.245m measured)
 static constexpr float D_CORNER_SWING_R = 0.235f;  // hypot(D_FRONT_X, D_HALF_W)
 static constexpr float MAX_LIN_VEL = 0.22f;
