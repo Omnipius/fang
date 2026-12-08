@@ -1623,7 +1623,7 @@ class NeatoDriver(Node):
         except Exception:
             return False
 
-    def _build_stripe_line_path(self, line_start: tuple, goal_xy: tuple) -> list:
+    def _build_stripe_line_path(self, line_start: tuple, goal_xy: tuple, hold_offset_m: float = 0.0) -> list:
         """Build collision-checked rejoin polyline back onto intended stripe line (line_start -> goal_xy)."""
         if self.motion_profile not in ("clean", "edge") or not line_start:
             return []
@@ -1649,18 +1649,25 @@ class NeatoDriver(Node):
         with self._bumper_lock:
             bhits = [(mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0]
 
-        if self.motion_profile == "edge":
-            rejoin_s = min(seg_len, proj_s + max(0.35, 3.0 * cte))
-            if cte >= 0.06:
-                approach_ang = math.atan2(cte, max(1e-3, rejoin_s - proj_s))
-                if approach_ang > math.radians(20.0):
-                    return []
+        if hold_offset_m > 0.0:
+            hold_s = min(seg_len - proj_s, float(hold_offset_m))
+            hx, hy = rx + hold_s * ux, ry + hold_s * uy
+            cand = [(rx, ry), (hx, hy)]
+            if (seg_len - (proj_s + hold_s)) > 0.05 and math.hypot(gx - hx, gy - hy) > 0.05:
+                cand.append((gx, gy))
         else:
-            rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
-        cand = [(rx, ry)]
-        if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
-            cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
-        cand.append((gx, gy))
+            if self.motion_profile == "edge":
+                rejoin_s = min(seg_len, proj_s + max(0.35, 3.0 * cte))
+                if cte >= 0.06:
+                    approach_ang = math.atan2(cte, max(1e-3, rejoin_s - proj_s))
+                    if approach_ang > math.radians(20.0):
+                        return []
+            else:
+                rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
+            cand = [(rx, ry)]
+            if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
+                cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
+            cand.append((gx, gy))
 
         # Validate clearance at 0.05m steps against static map, keepout mask, and active bumper hits
         dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
@@ -1688,7 +1695,8 @@ class NeatoDriver(Node):
         dense = self._densify_path(cand, max_step=0.15, max_pts=90)
         if len(dense) >= 3 and math.hypot(dense[0][0] - rx, dense[0][1] - ry) < 0.08:
             dense = dense[1:]
-        if dense and self._path_blocked_by_scan(dense, lookahead_m=2.0)[0]:
+        look_m = 1.5 if hold_offset_m > 0.0 else 2.0
+        if dense and self._path_blocked_by_scan(dense, lookahead_m=look_m)[0]:
             return []
         return dense
 
@@ -2690,8 +2698,9 @@ class NeatoDriver(Node):
         consec_collisions: int,
         is_snag: bool,
         abort_check,
+        has_yaw: bool = False,
     ) -> tuple:
-        """Stop -> fresh LIDAR scan -> minimal heading trim or short backup -> replan."""
+        """Stop -> fresh LIDAR scan -> minimal heading trim + parallel hold or short backup -> replan."""
         time.sleep(0.12)
         if abort_check():
             self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
@@ -2707,11 +2716,11 @@ class NeatoDriver(Node):
         bmask = int(self.last_bump_event_mask)
 
         dyaw = 0.0
-        if not is_snag and (bmask & 48) == 0 and front_min > (t_front + 0.05) and consec_collisions <= 2:
+        if not is_snag and (bmask & 48) == 0 and front_min > (t_front + 0.08) and consec_collisions == 1:
             if (bmask & 12) and not (bmask & 3):
-                dyaw = math.radians(6.0 if consec_collisions == 1 else 10.0)
+                dyaw = math.radians(8.0)
             elif (bmask & 3) and not (bmask & 12):
-                dyaw = -math.radians(6.0 if consec_collisions == 1 else 10.0)
+                dyaw = -math.radians(8.0)
 
         if dyaw != 0.0:
             self.get_logger().info(
@@ -2727,7 +2736,7 @@ class NeatoDriver(Node):
                 self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                 return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
             self._wait_fresh_scan(timeout=1.5)
-            pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if ls_xy else []
+            pts2 = self._build_stripe_line_path(ls_xy, (x, y), hold_offset_m=0.45) if ls_xy else []
             pts2_ideal = bool(pts2)
             if not pts2:
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
@@ -2737,6 +2746,16 @@ class NeatoDriver(Node):
                 self.last_error = "No recovery path after grazing bumper nudge"
                 return (GoalStatus.STATUS_ABORTED, None, False)
             return (None, pts2, pts2_ideal)
+
+        if (
+            not is_snag
+            and self.motion_profile in ("clean", "edge")
+            and not has_yaw
+            and math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.35
+        ):
+            self.get_logger().info("Clean/edge bumper wall-stop reached")
+            time.sleep(0.25)
+            return (GoalStatus.STATUS_SUCCEEDED, None, False)
 
         if not is_snag and (front_min > (t_front + 0.06) or self.motion_profile != "edge"):
             self._record_bumper_obstacle(bmask)
@@ -2856,19 +2875,24 @@ class NeatoDriver(Node):
 
             if self.obstacle_ev.is_set():
                 self.obstacle_ev.clear()
+                front_vals = [
+                    self.last_ranges[d % 360]
+                    for d in range(-18, 19)
+                    if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14
+                ]
+                front_min = min(front_vals) if front_vals else 9.9
+                t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+                dist_goal_evt = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
                 if (
                     self.motion_profile in ("clean", "edge")
                     and not has_yaw
-                    and math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.30
+                    and (dist_goal_evt < 0.30 or (dist_goal_evt < 0.38 and front_min <= (t_front + 0.06)))
                 ):
                     self.get_logger().info("Clean/edge waypoint LIDAR wall-stop reached")
                     time.sleep(0.25)
                     return GoalStatus.STATUS_SUCCEEDED
                 recoveries += 1
-                last_rec_dist_goal = min(
-                    last_rec_dist_goal,
-                    math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]),
-                )
+                last_rec_dist_goal = min(last_rec_dist_goal, dist_goal_evt)
                 if recoveries > max_recoveries:
                     self._send_line("#STOP_WHEELS")
                     self.last_error = "Too many recoveries during path"
@@ -2879,14 +2903,28 @@ class NeatoDriver(Node):
                     consec_obstacles = 1
                 last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
                 self.get_logger().info(f"Proactive obstacle brake (count={consec_obstacles}, rec={recoveries}/{max_recoveries})")
-                time.sleep(0.8)
+                time.sleep(0.25)
                 if abort_check():
                     self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                     return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                 self._wait_fresh_scan(timeout=2.5)
-                if consec_obstacles >= 2:
+                if consec_obstacles == 1:
+                    self.move_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self._send_line("#MOVE -0.045 0.06")
+                    self._wait_motion_ev(self.move_done_ev, 2.5)
+                    self._wait_fresh_scan(timeout=2.0)
+                elif consec_obstacles == 2:
+                    self.move_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self._send_line("#MOVE -0.060 0.06")
+                    self._wait_motion_ev(self.move_done_ev, 2.5)
+                    self._clear_costmaps()
+                    self._wait_fresh_scan(timeout=2.0)
+                else:
                     self._escape_open_space(prefer_back=True)
                     self._clear_costmaps()
+                    self._wait_fresh_scan(timeout=2.0)
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 if not pts2:
                     self._send_line("#STOP_WHEELS")
@@ -2943,6 +2981,7 @@ class NeatoDriver(Node):
                     consec_collisions,
                     is_snag,
                     abort_check,
+                    has_yaw=has_yaw,
                 )
                 if st_rec is not None:
                     return st_rec

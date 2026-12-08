@@ -1138,6 +1138,8 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
 
 inline float eval_arc_clearance(float v, float w, float half_w, float look_s) {
   float min_clr = 9.9f;
+  bool straight_rev = (v < -0.005f && fabsf(w) < 0.05f);
+  bool pure_rot = (fabsf(v) < 0.005f && fabsf(w) > 0.05f);
   float rx[4], ry[4], rc[4], rs[4];
   float x = 0.0f, y = 0.0f, th = 0.0f;
   float dt_s = look_s * 0.25f;
@@ -1159,12 +1161,15 @@ inline float eval_arc_clearance(float v, float w, float half_w, float look_s) {
     float ang = (b * 5.0f + 2.5f) * 0.0174532925f;
     float px = laser_x_offset + r * cosf(ang);
     float py = r * sinf(ang);
+    if (straight_rev && (px >= 0.0f || fabsf(py) >= (half_w - 0.004f))) continue;
+    float clr0 = pure_rot ? d_shape_clearance(px, py, half_w) : 9.9f;
     for (int k = 0; k < 4; ++k) {
       float dx = px - rx[k];
       float dy = py - ry[k];
       float lx = rc[k] * dx + rs[k] * dy;
       float ly = -rs[k] * dx + rc[k] * dy;
       float clr = d_shape_clearance(lx, ly, half_w);
+      if (pure_rot && clr0 < 0.015f && clr >= (clr0 - 0.002f) && clr > 0.0f) continue;
       if (clr < min_clr) min_clr = clr;
     }
   }
@@ -1379,10 +1384,10 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           w_t = (herr >= 0.0f) ? mag : -mag;
           horizon_s = fminf(1.2f, fmaxf(0.20f, (fabsf(herr) / mag) * 0.90f));
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
-            float rot_clr = eval_arc_clearance(0.0f, w_t, d_half_w, 0.50f);
+            float rot_clr = eval_arc_clearance(0.0f, w_t, d_half_w - 0.006f, 0.50f);
             if (rot_clr < 0.012f) {
               float arc_w = (herr >= 0.0f) ? 0.35f : -0.35f;
-              if ((rear_clear_cooldown_ms == 0 || (now_ms - rear_clear_cooldown_ms) > 20000) &&
+              if ((rear_clear_cooldown_ms == 0 || (now_ms - rear_clear_cooldown_ms) > 3500) &&
                   eval_arc_clearance(-0.065f, 0.0f, d_half_w, 0.45f) >= 0.025f) {
                 v_t = -0.065f;
                 w_t = 0.0f;
@@ -1431,8 +1436,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 if (px > 0.05f && py >= -(d_half_w - 0.004f) && py <= (d_half_w + 0.010f)) {
                   if (px < front_box_x) front_box_x = px;
                 }
-                if (px >= 0.10f && px <= (turret_to_front_m() + 0.06f) &&
-                    py >= -(d_half_w + 0.006f) && py <= -(d_half_w - 0.030f)) {
+                if (px >= 0.08f && px <= (turret_to_front_m() + 0.10f) &&
+                    py >= -(d_half_w + 0.014f) && py <= -(d_half_w - 0.045f)) {
                   fr_intrude = true;
                 }
                 float ry_abs = -py;
@@ -1515,12 +1520,12 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
 
             float nom_clr = eval_arc_clearance(v_t, w_t, half_w, look_s);
             if (nom_clr < 0.005f && eff_front < (front_stop + 0.05f)) {
-              static const float dw_cands[5] = {0.0f, 0.18f, -0.18f, 0.35f, -0.35f};
+              static const float dw_cands[6] = {0.0f, 0.18f, -0.18f, 0.35f, -0.35f, 0.52f};
               float v_try = fminf(v_t, 0.12f);
               float best_w = w_t;
               float best_cost = 1e6f;
               bool found_clear = false;
-              for (int i = 0; i < 5; ++i) {
+              for (int i = 0; i < 6; ++i) {
                 float w_cand = clampf(w_t + dw_cands[i], -MAX_ANG_VEL, MAX_ANG_VEL);
                 float clr = eval_arc_clearance(v_try, w_cand, half_w, look_s);
                 if (clr >= 0.005f) {
