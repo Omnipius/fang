@@ -618,9 +618,10 @@ class Nav2Manager:
 
 
 class CleanedAreaTracker:
-    """Tracks cleaned world floor cells using Slugo's front D-brush footprint during a run."""
+    """Tracks cleaned world floor cells, actual path trajectory, and brush swatch overlay."""
 
     def __init__(self, meta: dict):
+        self.lock = threading.Lock()
         self.w = int(meta.get("width", 160))
         self.h = int(meta.get("height", 160))
         self.res = float(meta.get("resolution", 0.05))
@@ -628,6 +629,8 @@ class CleanedAreaTracker:
         self.ox = float(origin[0])
         self.oy = float(origin[1])
         self.grid = np.zeros((self.h, self.w), dtype=bool)
+        self.version = 0
+        self.actual_path = []
         self._stamp_offsets = [
             (lx, ly)
             for lx in (0.055, 0.095, 0.135, 0.160)
@@ -642,12 +645,40 @@ class CleanedAreaTracker:
     def stamp_pose(self, x: float, y: float, th: float):
         ct, st = math.cos(th), math.sin(th)
         h, w, g = self.h, self.w, self.grid
-        for lx, ly in self._stamp_offsets:
-            wx = x + lx * ct - ly * st
-            wy = y + lx * st + ly * ct
-            r, c = self._w2rc(wx, wy)
-            if 0 <= r < h and 0 <= c < w:
-                g[r, c] = True
+        changed = False
+        with self.lock:
+            for lx, ly in self._stamp_offsets:
+                wx = x + lx * ct - ly * st
+                wy = y + lx * st + ly * ct
+                r, c = self._w2rc(wx, wy)
+                if 0 <= r < h and 0 <= c < w and not g[r, c]:
+                    g[r, c] = True
+                    changed = True
+            if changed:
+                self.version += 1
+
+    def record_pose(self, x: float, y: float, cleaning: bool):
+        px, py = round(float(x), 3), round(float(y), 3)
+        c_flag = 1 if cleaning else 0
+        with self.lock:
+            if not self.actual_path:
+                self.actual_path.append([px, py, c_flag])
+            else:
+                lx, ly, lc = self.actual_path[-1]
+                if math.hypot(px - lx, py - ly) >= 0.06 or lc != c_flag:
+                    self.actual_path.append([px, py, c_flag])
+
+    def render_png(self) -> bytes:
+        with self.lock:
+            rgba = np.zeros((self.h, self.w, 4), dtype=np.uint8)
+            rgba[self.grid] = [34, 197, 94, 96]
+        buf = io.BytesIO()
+        Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+        return buf.getvalue()
+
+    def get_actual_path(self) -> list:
+        with self.lock:
+            return list(self.actual_path)
 
     def is_brush_ahead_cleaned(
         self, x: float, y: float, th: float, lookahead_m: float = 0.55, goal_xy: tuple = None, min_ratio: float = 0.95
@@ -759,15 +790,28 @@ class CleanMissionRunner:
         self._eco_off_s = 0.0
         self._eco_off_since = None
         self._motor_zero_since = 0.0
+        self.active_tracker = None
+        self.completed_zones = set()
+        self.active_zone_id = None
+        self.active_phase = ""
+        self.phase_wp_seq = 0
 
     def get_status(self) -> dict:
         with self.lock:
+            tr = self.active_tracker
             return {
                 "state": self.state,
                 "active_zones": list(self.active_zones),
                 "wp_index": self.wp_index,
                 "wp_total": self.wp_total,
                 "message": self.message,
+                "completed_zones": sorted(self.completed_zones),
+                "active_zone_id": self.active_zone_id,
+                "active_phase": self.active_phase,
+                "phase_wp_seq": self.phase_wp_seq,
+                "cleaned_version": tr.version if tr else 0,
+                "cleaned_area_m2": tr.cleaned_area_m2() if tr else 0.0,
+                "actual_path": tr.get_actual_path() if tr else [],
             }
 
     def cancel(self):
@@ -852,7 +896,9 @@ class CleanMissionRunner:
                 self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
             if tracker is not None and pose and len(pose) >= 3:
                 px, py, pth = float(pose[0]), float(pose[1]), float(pose[2])
-                if int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100:
+                cleaning_now = int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100
+                tracker.record_pose(px, py, cleaning_now)
+                if cleaning_now:
                     tracker.stamp_pose(px, py, pth)
                 if allow_eco and (vacuum or brush):
                     ahead_clean = tracker.is_brush_ahead_cleaned(
@@ -1171,6 +1217,12 @@ class CleanMissionRunner:
         leg_start_ts = time.monotonic()
         recharge_cycles = 0
         tracker = CleanedAreaTracker(self.mgr.meta)
+        with self.lock:
+            self.active_tracker = tracker
+            self.completed_zones = set()
+            self.active_zone_id = None
+            self.active_phase = ""
+            self.phase_wp_seq = 0
         self._motors_desired_on = False
         self._motors_last_change_ts = 0.0
         self._cleaned_streak_ts = 0.0
@@ -1200,7 +1252,12 @@ class CleanMissionRunner:
                 battery_start_pct = float(cur_init.get("fuel_pct") or 0.0)
 
             for z_idx, zp in enumerate(zone_plans):
+                zid = zp["zone_id"]
                 zname = zp["zone_name"]
+                with self.lock:
+                    self.active_zone_id = zid
+                    self.active_phase = "edge"
+                    self.phase_wp_seq = 0
                 edge_wps = zp.get("edge_waypoints") or []
                 floops = zp.get("furniture_edge_waypoints") or []
                 stripes = zp.get("stripe_waypoints") or []
@@ -1355,6 +1412,8 @@ class CleanMissionRunner:
                                 step_done += 1
                                 with self.lock:
                                     self.wp_index = step_done
+                                    self.active_phase = "edge"
+                                    self.phase_wp_seq = ei
                                     self.message = f"Edging {zname} ({step_done}/{total_steps})"
                                 line_s = None if did_rc else (ring[ei - 1]["x"], ring[ei - 1]["y"])
                                 st = ""
@@ -1395,6 +1454,20 @@ class CleanMissionRunner:
                                     self.mgr.get_logger().warning(
                                         f"Skipping {zname} edge corner {ei}/{len(ring) - 1} ({st})"
                                     )
+                                elif ewp.get("corner") in ("inside", "outside"):
+                                    cm = self.mgr.call_driver(
+                                        "POST",
+                                        "/internal/corner_maneuver",
+                                        {
+                                            "kind": ewp["corner"],
+                                            "next_yaw": ewp["next_yaw"],
+                                            "backup_m": ewp.get("backup_m", 0.075),
+                                            "backup_max_m": ewp.get("backup_max_m", 0.198),
+                                        },
+                                        timeout=15.0,
+                                    )
+                                    if not cm.get("success"):
+                                        self.mgr.get_logger().warning(f"Corner maneuver {ewp['corner']} note: {cm}")
                         finally:
                             if self.mgr.is_running():
                                 er = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
@@ -1542,6 +1615,20 @@ class CleanMissionRunner:
                                     break
                                 if st != "done:4":
                                     self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
+                                elif wpt.get("corner") in ("inside", "outside"):
+                                    cm = self.mgr.call_driver(
+                                        "POST",
+                                        "/internal/corner_maneuver",
+                                        {
+                                            "kind": wpt["corner"],
+                                            "next_yaw": wpt["next_yaw"],
+                                            "backup_m": wpt.get("backup_m", 0.075),
+                                            "backup_max_m": wpt.get("backup_max_m", 0.198),
+                                        },
+                                        timeout=15.0,
+                                    )
+                                    if not cm.get("success"):
+                                        self.mgr.get_logger().warning(f"Furniture corner maneuver {wpt['corner']} note: {cm}")
                     finally:
                         if self.mgr.is_running():
                             fr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
@@ -1627,6 +1714,8 @@ class CleanMissionRunner:
                             step_done += 1
                         with self.lock:
                             self.wp_index = step_done
+                            self.active_phase = "stripe"
+                            self.phase_wp_seq = idx
                             self.message = f"Cleaning {zname} ({step_done}/{total_steps})"
 
                         line_s = None if did_rc else ((stripes[idx - 1]["x"], stripes[idx - 1]["y"]) if idx > 0 else None)
@@ -1683,6 +1772,9 @@ class CleanMissionRunner:
                         sr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
                         if sr.get("motion"):
                             room_metrics.append(sr["motion"])
+                with self.lock:
+                    self.completed_zones.add(zid)
+                    self.active_phase = "done"
         except Exception as exc:
             fault_snapshot = self.mgr.capture_snapshot()
             final_state = "error"
@@ -1795,8 +1887,14 @@ HTML_PAGE = """<!doctype html>
   button:hover{background:#334155} button.active{background:#0284c7;border-color:#7dd3fc}
   button.primary{background:#0369a1;border-color:#38bdf8} button.ok{background:#166534;border-color:#22c55e}
   button.danger{background:#7f1d1d;border-color:#ef4444} button.sm{padding:4px 8px;font-size:11px}
-  .map-wrap{display:flex;justify-content:center;align-items:center;background:#070d18;border:1px solid var(--border);border-radius:10px;padding:8px;overflow:hidden}
-  canvas{background:#070d18;border-radius:6px;width:auto;height:auto;max-width:100%;max-height:75vh;cursor:crosshair;display:block}
+  .map-wrap{display:flex;justify-content:center;align-items:flex-start;background:#070d18;border:1px solid var(--border);border-radius:10px;padding:8px;overflow:auto;max-height:75vh}
+  canvas{background:#070d18;border-radius:6px;width:auto;height:auto;max-width:100%;max-height:70vh;cursor:crosshair;display:block;flex-shrink:0;image-rendering:pixelated}
+  details.sec{margin-top:8px;border:1px solid #1e293b;border-radius:8px;padding:6px 8px;background:#0b1220}
+  details.sec>summary{cursor:pointer;font-size:13px;font-weight:700;color:#cbd5e1;display:flex;justify-content:space-between;align-items:center;list-style:none}
+  details.sec>summary::-webkit-details-marker{display:none}
+  .legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-top:6px;align-items:center}
+  .lchip{display:inline-flex;align-items:center;gap:4px}
+  .lswatch{width:12px;height:4px;border-radius:2px;display:inline-block}
   h3{margin:10px 0 6px;font-size:14px;color:#cbd5e1;display:flex;justify-content:space-between;align-items:center}
   .list{display:flex;flex-direction:column;gap:5px;max-height:240px;overflow-y:auto}
   .item{display:flex;align-items:center;justify-content:space-between;gap:6px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:6px 8px;font-size:12px}
@@ -1834,6 +1932,12 @@ HTML_PAGE = """<!doctype html>
       <button class="danger" onclick="callApi('api/stop')">STOP</button>
       <button onclick="callApi('api/disengage')">Disengage</button>
       <button onclick="openCalib()">Calibrate</button>
+      <span style="display:inline-flex;gap:3px;align-items:center;margin-left:4px">
+        <button class="sm" onclick="setZoom(zoomFactor-0.25)" title="Zoom Out">-</button>
+        <span id="zoom_lbl" class="sub" style="margin:0 2px;min-width:34px;text-align:center">100%</span>
+        <button class="sm" onclick="setZoom(zoomFactor+0.25)" title="Zoom In">+</button>
+        <button class="sm" onclick="setZoom(1)" title="Reset Zoom">1:1</button>
+      </span>
     </div>
     <div id="calib_modal" style="display:none;background:#0f172a;border:1px solid #38bdf8;border-radius:10px;padding:12px;margin-bottom:10px;font-size:12px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
@@ -1890,7 +1994,14 @@ HTML_PAGE = """<!doctype html>
       <button class="sm" onclick="polyPts.pop();draw()">Undo Point</button>
       <button class="danger sm" onclick="setMode('select')">Cancel</button>
     </div>
-    <div class="map-wrap"><canvas id="cv"></canvas></div>
+    <div class="map-wrap" id="map_wrap"><canvas id="cv"></canvas></div>
+    <div class="legend">
+      <span class="lchip"><span class="lswatch" style="background:#f59e0b"></span>To-Go Edge</span>
+      <span class="lchip"><span class="lswatch" style="background:#22d3ee"></span>To-Go Sweep</span>
+      <span class="lchip"><span class="lswatch" style="background:#64748b"></span>Transit</span>
+      <span class="lchip"><span class="lswatch" style="background:#4ade80"></span>Actual Path</span>
+      <span class="lchip"><span class="lswatch" style="background:rgba(34,197,94,0.65);height:10px"></span>Cleaned Brush Area</span>
+    </div>
     <div class="sub" id="foot">Click the map to select zones, draw keep-out areas, or set a navigation goal.</div>
   </div>
 
@@ -1900,34 +2011,76 @@ HTML_PAGE = """<!doctype html>
       <div class="sub" id="motion_txt" style="margin-top:4px"></div>
     </div>
 
-    <h3>Rooms <button class="sm" onclick="resetRooms()">Merge All</button></h3>
-    <div class="list" id="rooms_list"></div>
-    <div class="toolbar" style="margin-top:8px;margin-bottom:4px">
-      <button onclick="previewClean()">Preview Path</button>
-      <button class="ok" onclick="startClean(false)">Clean Selected</button>
-      <button class="primary" onclick="startClean(true)">Clean All</button>
-    </div>
-    <div class="sub" id="preview_stats"></div>
+    <details open class="sec" id="sec_rooms">
+      <summary><span>Rooms (<span id="rooms_cnt">0</span>)</span><button class="sm" onclick="event.preventDefault();event.stopPropagation();resetRooms()">Merge All</button></summary>
+      <div class="item" style="margin-top:6px"><label><input type="checkbox" id="rooms_select_all" onchange="toggleAllRooms(this.checked)"><strong>Select / Deselect All</strong></label></div>
+      <div class="list" id="rooms_list" style="margin-top:5px"></div>
+      <div class="toolbar" style="margin-top:8px;margin-bottom:4px">
+        <button onclick="previewClean()">Preview Path</button>
+        <button class="ok" onclick="startClean(false)">Clean Selected</button>
+        <button class="primary" onclick="startClean(true)">Clean All</button>
+      </div>
+      <div class="sub" id="preview_stats"></div>
+    </details>
 
-    <h3>Room Dividers</h3>
-    <div class="list" id="div_list"></div>
+    <details open class="sec" id="sec_divs">
+      <summary><span>Room Dividers (<span id="div_cnt">0</span>)</span></summary>
+      <div class="list" id="div_list" style="margin-top:6px"></div>
+    </details>
 
-    <h3>Keep-Out Zones <span id="ko_sync" class="badge" style="font-size:10px">--</span></h3>
-    <div class="list" id="ko_list"></div>
+    <details open class="sec" id="sec_ko">
+      <summary><span>Keep-Out Zones (<span id="ko_cnt">0</span>)</span><span id="ko_sync" class="badge" style="font-size:10px">--</span></summary>
+      <div class="list" id="ko_list" style="margin-top:6px"></div>
+    </details>
   </div>
 </div>
 
 <script>
-const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
-let meta = null, mapImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[], room_dividers:[]}, S = 3;
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), mapWrap = document.getElementById('map_wrap');
+let meta = null, mapImg = new Image(), cleanedImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[], room_dividers:[]}, S = 3;
 let mode = 'select', selectedRooms = new Set(), polyPts = [], hoverWorld = null, preview = null, lastMapRefresh = 0, lastStackMode = 'standby';
+let zoomFactor = 1.0, baseDispW = 0, baseDispH = 0, lastCleanedVer = -1;
 mapImg.src = 'api/map.png';
+mapImg.onload = () => draw();
+cleanedImg.onload = () => draw();
+
+function applyZoomLayout() {
+  if (!cv.width || !cv.height) return;
+  if (zoomFactor <= 1.001 && zoomFactor >= 0.999) {
+    cv.style.width = 'auto'; cv.style.height = 'auto';
+    cv.style.maxWidth = '100%'; cv.style.maxHeight = '70vh';
+    const r = cv.getBoundingClientRect();
+    if (r.width > 20 && r.height > 20) { baseDispW = r.width; baseDispH = r.height; }
+  } else {
+    if (!baseDispW || !baseDispH) {
+      const r = cv.getBoundingClientRect();
+      baseDispW = (r.width > 20 ? r.width : cv.width);
+      baseDispH = (r.height > 20 ? r.height : cv.height);
+    }
+    cv.style.maxWidth = 'none'; cv.style.maxHeight = 'none';
+    cv.style.width = Math.round(baseDispW * zoomFactor) + 'px';
+    cv.style.height = Math.round(baseDispH * zoomFactor) + 'px';
+  }
+  const zl = document.getElementById('zoom_lbl');
+  if (zl) zl.innerText = Math.round(zoomFactor * 100) + '%';
+}
+function setZoom(z) {
+  zoomFactor = Math.max(0.5, Math.min(4.0, Math.round(z * 4) / 4));
+  applyZoomLayout();
+}
+mapWrap.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  setZoom(zoomFactor + (ev.deltaY < 0 ? 0.25 : -0.25));
+}, {passive: false});
+window.addEventListener('resize', () => { if (Math.abs(zoomFactor - 1.0) < 0.01) applyZoomLayout(); });
 
 async function loadMeta() {
   meta = await (await fetch('api/meta')).json();
   S = Math.max(2, Math.min(4, Math.floor(1400 / Math.max(meta.width, meta.height))));
   cv.width = meta.width * S; cv.height = meta.height * S;
   cv.style.aspectRatio = `${cv.width} / ${cv.height}`;
+  baseDispW = 0; baseDispH = 0;
+  setTimeout(applyZoomLayout, 50);
 }
 
 async function init() {
@@ -1950,7 +2103,13 @@ async function refreshZones() {
 async function poll() {
   try {
     st = await (await fetch('api/state')).json();
-    if (st.preview && st.preview.segments && st.preview.segments.length && !preview) preview = st.preview;
+    if (st.preview && st.preview.segments && st.preview.segments.length && (!preview || (st.mission && st.mission.state === 'running'))) preview = st.preview;
+    const m = st.mission || {};
+    const cver = Number(m.cleaned_version || 0);
+    if (cver !== lastCleanedVer) {
+      lastCleanedVer = cver;
+      cleanedImg.src = 'api/cleaned.png?v=' + cver + '_' + Date.now();
+    }
     const now = Date.now();
     if (st.stack_mode === 'mapping' && (now - lastMapRefresh) > 2000) {
       lastMapRefresh = now;
@@ -2109,14 +2268,34 @@ async function startClean(all) {
   if (res.stats) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} pts`;
 }
 
+function syncSelectAllBox() {
+  const sa = document.getElementById('rooms_select_all');
+  if (!sa) return;
+  const total = (zones.cleaning_zones || []).length;
+  const sel = selectedRooms.size;
+  sa.checked = (total > 0 && sel === total);
+  sa.indeterminate = (sel > 0 && sel < total);
+}
+function toggleAllRooms(checked) {
+  selectedRooms.clear();
+  if (checked) {
+    for (const z of (zones.cleaning_zones || [])) selectedRooms.add(z.id);
+  }
+  renderLists();
+  draw();
+}
+
 function renderLists() {
+  document.getElementById('rooms_cnt').innerText = (zones.cleaning_zones || []).length;
+  document.getElementById('div_cnt').innerText = (zones.room_dividers || []).length;
+  document.getElementById('ko_cnt').innerText = (zones.keepout_zones || []).length;
   const rl = document.getElementById('rooms_list'); rl.innerHTML = '';
   for (const z of zones.cleaning_zones) {
     const chk = selectedRooms.has(z.id) ? 'checked' : '';
     const d = document.createElement('div'); d.className = 'item';
     const lbl = document.createElement('label');
     const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!chk;
-    cb.onchange = () => { if (cb.checked) selectedRooms.add(z.id); else selectedRooms.delete(z.id); draw(); };
+    cb.onchange = () => { if (cb.checked) selectedRooms.add(z.id); else selectedRooms.delete(z.id); syncSelectAllBox(); draw(); };
     const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = z.color || '#38bdf8';
     lbl.appendChild(cb); lbl.appendChild(dot);
     lbl.appendChild(document.createTextNode(z.area_m2 ? `${z.name} (${z.area_m2}m\u00b2)` : z.name));
@@ -2125,6 +2304,7 @@ function renderLists() {
     d.appendChild(lbl); d.appendChild(btn);
     rl.appendChild(d);
   }
+  syncSelectAllBox();
   const dl = document.getElementById('div_list'); dl.innerHTML = '';
   (zones.room_dividers || []).forEach((dv, idx) => {
     const d = document.createElement('div'); d.className = 'item';
@@ -2189,13 +2369,34 @@ function drawPoly(poly, fill, stroke, dash=[]) {
   ctx.restore();
 }
 
+function isSegCompleted(seg, m) {
+  if (!m || !m.actual_path || !m.actual_path.length) return false;
+  if (m.state === 'done') return true;
+  const ph = seg[2] || '';
+  const zid = seg[3] || '';
+  const wseq = Number(seg[4] ?? -1);
+  if (zid && Array.isArray(m.completed_zones) && m.completed_zones.includes(zid)) return true;
+  if (zid && zid === m.active_zone_id) {
+    if (m.active_phase === 'done') return true;
+    if (ph === 'edge' && m.active_phase === 'stripe') return true;
+    if (ph === 'transit' && m.active_phase === 'stripe' && wseq < 0) return true;
+    if (ph === m.active_phase && wseq >= 0 && wseq < Number(m.phase_wp_seq || 0)) return true;
+  }
+  return false;
+}
+
 function draw() {
   if (!meta) return;
   const s = st.status || {};
+  const m = st.mission || {};
   ctx.clearRect(0, 0, cv.width, cv.height);
   if (mapImg.complete) {
     ctx.save();
     ctx.imageSmoothingEnabled = false; ctx.drawImage(mapImg, 0, 0, cv.width, cv.height); ctx.restore();
+  }
+  if (cleanedImg.complete && cleanedImg.naturalWidth > 0 && Number(m.cleaned_version || 0) > 0) {
+    ctx.save();
+    ctx.imageSmoothingEnabled = false; ctx.drawImage(cleanedImg, 0, 0, cv.width, cv.height); ctx.restore();
   }
   for (const z of zones.cleaning_zones) {
     const sel = selectedRooms.has(z.id);
@@ -2226,10 +2427,25 @@ function draw() {
   if (preview && preview.segments) {
     ctx.save(); ctx.lineWidth = 1.6;
     for (const seg of preview.segments) {
+      if (isSegCompleted(seg, m)) continue;
       const [x1,y1] = worldToCanvas(seg[0][0], seg[0][1]);
       const [x2,y2] = worldToCanvas(seg[1][0], seg[1][1]);
       ctx.setLineDash(seg[2] === 'transit' ? [3,3] : []);
       ctx.strokeStyle = (seg[2] === 'edge') ? '#f59e0b' : (seg[2] === 'transit' ? '#64748b' : '#22d3ee');
+      ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  if (m.actual_path && m.actual_path.length >= 2) {
+    ctx.save();
+    for (let i = 1; i < m.actual_path.length; i++) {
+      const a = m.actual_path[i - 1], b = m.actual_path[i];
+      const [x1,y1] = worldToCanvas(a[0], a[1]);
+      const [x2,y2] = worldToCanvas(b[0], b[1]);
+      const isClean = (b[2] === 1 || a[2] === 1);
+      ctx.setLineDash(isClean ? [] : [3,3]);
+      ctx.lineWidth = isClean ? 2.2 : 1.3;
+      ctx.strokeStyle = isClean ? '#4ade80' : '#94a3b8';
       ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
     }
     ctx.restore();
@@ -2455,18 +2671,28 @@ def main():
 
     async def h_state(_):
         live = await run_bg(mgr.get_live_state)
+        ms = mission.get_status()
+        has_trail = bool(ms.get("actual_path"))
         return web.json_response({
             "version": ADDON_VERSION,
             "status": live["status"],
             "scan": live["scan"],
             "nav_state": live["nav_state"],
             "stack_mode": mgr.stack_mode,
-            "mission": mission.get_status(),
+            "mission": ms,
             "keepout_sync": live["keepout_sync"],
             "error_state": mgr.error_state,
             "last_motion": mgr.last_motion_summary,
-            "preview": mgr.last_preview if mission.get_status()["state"] == "running" else None,
+            "preview": mgr.last_preview if (ms["state"] in ("running", "recharging", "stopping") or has_trail) else None,
         })
+
+    async def h_cleaned(_):
+        tr = mission.active_tracker
+        if tr is not None:
+            return web.Response(body=tr.render_png(), content_type="image/png")
+        buf = io.BytesIO()
+        Image.new("RGBA", (int(mgr.meta.get("width", 160)), int(mgr.meta.get("height", 160))), (0, 0, 0, 0)).save(buf, format="PNG")
+        return web.Response(body=buf.getvalue(), content_type="image/png")
 
     async def h_map(_):
         live_png = await run_bg(mgr.get_live_map_png)
@@ -2772,6 +2998,7 @@ def main():
     app.router.add_get("/api/diagnostics/runs/{id}", h_diagnostics_run)
     app.router.add_post("/api/error/clear", h_error_clear)
     app.router.add_get("/api/map.png", h_map)
+    app.router.add_get("/api/cleaned.png", h_cleaned)
     app.router.add_post("/api/map/clean", h_map_clean)
     app.router.add_post("/api/map/restore_raw", h_map_restore_raw)
     app.router.add_post("/api/mapping/start", h_map_start)

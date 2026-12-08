@@ -1,21 +1,32 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Boustrophedon room/zone coverage path planner for Neato."""
+"""Boustrophedon room/zone coverage path planner with kinematic corners & leg-maze probing."""
 
 from collections import deque
+import heapq
 import math
 import os
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from map_cleaner import _dp_simplify_closed, _morph, _trace_boundary_polygons
+from map_cleaner import _dp_simplify_closed, _trace_boundary_polygons
 
-NEATO_FRONT_X = 0.162
-NEATO_HALF_W = 0.168
-NEATO_CORNER_SWING_R = 0.233
+try:
+    from kinematics_calibrator import load_kinematics
+except Exception:
+    load_kinematics = None
+
+NEATO_FRONT_X = 0.1525
+NEATO_HALF_W = 0.1680
+NEATO_REAR_R = 0.1836
+NEATO_CORNER_SWING_R = 0.2269
 NEATO_BRUSH_OFFSET_X = 0.105
+
+
+def _wrap_angle(a: float) -> float:
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
 
 
 def _disk_erosion(mask: np.ndarray, radius_cells: float) -> np.ndarray:
@@ -32,6 +43,20 @@ def _disk_erosion(mask: np.ndarray, radius_cells: float) -> np.ndarray:
         for dx in range(-r, r + 1):
             if dx * dx + dy * dy <= r2:
                 eroded &= padded[r + dy : r + dy + h, r + dx : r + dx + w]
+    return eroded
+
+
+def _box_erosion(mask: np.ndarray, radius_cells: int) -> np.ndarray:
+    """Erode a boolean 2D grid by a Chebyshev square structuring element (preserves crisp 90-deg corners)."""
+    r = int(radius_cells)
+    if r <= 0:
+        return mask.copy()
+    h, w = mask.shape
+    padded = np.pad(mask, r, mode="constant", constant_values=False)
+    eroded = np.ones((h, w), dtype=bool)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            eroded &= padded[r + dy : r + dy + h, r + dx : r + dx + w]
     return eroded
 
 
@@ -57,7 +82,7 @@ def _keep_reachable_component(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
     rows, cols = np.where(mask)
     if len(rows) == 0:
         return mask.copy()
-    sr, sc = int(start_rc[0]), int(start_rc[1])
+    sr, sc = int(round(start_rc[0])), int(round(start_rc[1]))
     best_i = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
     seed_r, seed_c = int(rows[best_i]), int(cols[best_i])
     h, w = mask.shape
@@ -71,7 +96,7 @@ def _keep_reachable_component(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
             if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and not visited[nr, nc]:
                 visited[nr, nc] = True
                 q.append((nr, nc))
-    if int(np.count_nonzero(visited)) >= 0.5 * int(np.count_nonzero(mask)):
+    if int(np.count_nonzero(visited)) >= 0.45 * int(np.count_nonzero(mask)):
         return visited
     return mask.copy()
 
@@ -93,477 +118,13 @@ def _poly_centroid(poly: list) -> tuple:
     return (sum(float(p[0]) for p in poly) / n, sum(float(p[1]) for p in poly) / n)
 
 
-def _order_zones_nearest(zones: list, start_xy: tuple) -> list:
-    remaining = list(zones)
-    ordered = []
-    cur = (float(start_xy[0]), float(start_xy[1]))
-    while remaining:
-        best_idx = min(
-            range(len(remaining)),
-            key=lambda i: math.hypot(_poly_centroid(remaining[i]["polygon"])[0] - cur[0],
-                                   _poly_centroid(remaining[i]["polygon"])[1] - cur[1]),
-        )
-        chosen = remaining.pop(best_idx)
-        ordered.append(chosen)
-        cur = _poly_centroid(chosen["polygon"])
-    return ordered
-
-
-def _extract_runs(line: np.ndarray, min_cells: int = 3) -> list:
-    runs = []
-    start = None
-    for idx, val in enumerate(line):
-        if val and start is None:
-            start = idx
-        elif not val and start is not None:
-            if idx - start >= min_cells:
-                runs.append((start, idx - 1))
-            start = None
-    if start is not None and len(line) - start >= min_cells:
-        runs.append((start, len(line) - 1))
-    return runs
-
-
-def _dp_indices(pts: list, i0: int, i1: int, eps2: float, keep: set):
-    if i1 <= i0 + 1:
-        return
-    ax, ay = pts[i0]
-    bx, by = pts[i1]
-    vx, vy = bx - ax, by - ay
-    vlen2 = vx * vx + vy * vy
-    best_i = -1
-    best_d2 = -1.0
-    for i in range(i0 + 1, i1):
-        px, py = pts[i]
-        if vlen2 < 1e-9:
-            d2 = (px - ax) ** 2 + (py - ay) ** 2
-        else:
-            t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / vlen2))
-            qx, qy = ax + t * vx, ay + t * vy
-            d2 = (px - qx) ** 2 + (py - qy) ** 2
-        if d2 > best_d2:
-            best_d2 = d2
-            best_i = i
-    if best_i >= 0 and best_d2 > eps2:
-        keep.add(best_i)
-        _dp_indices(pts, i0, best_i, eps2, keep)
-        _dp_indices(pts, best_i, i1, eps2, keep)
-
-
-def _simplify_polyline(pts: list, epsilon_cells: float = 2.8, min_step_cells: float = 7.0) -> list:
-    if len(pts) <= 3:
-        return list(pts)
-    keep = {0, len(pts) - 1}
-    _dp_indices(pts, 0, len(pts) - 1, float(epsilon_cells) ** 2, keep)
-    dp = [pts[i] for i in sorted(keep)]
-    out = [dp[0]]
-    for pt in dp[1:]:
-        if math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) >= min_step_cells or pt == dp[-1]:
-            out.append(pt)
-    return out
-
-
-def _corner_loop_to_mask_walk(corner_loop: list, mask: np.ndarray) -> list:
-    """Map boundary pixel-corner vertices cleanly onto interior border pixels of mask."""
-    h, w = mask.shape
-    walk = []
-    for cx, cy in corner_loop:
-        adj = [
-            (r, c)
-            for r in (cy - 1, cy)
-            for c in (cx - 1, cx)
-            if 0 <= r < h and 0 <= c < w and mask[r, c]
-        ]
-        if not adj:
-            rr = min(h - 1, max(0, int(round(cy))))
-            cc = min(w - 1, max(0, int(round(cx))))
-            pt = (rr, cc)
-        else:
-            rr = int(round(sum(p[0] for p in adj) / float(len(adj))))
-            cc = int(round(sum(p[1] for p in adj) / float(len(adj))))
-            pt = (rr, cc) if mask[rr, cc] else adj[0]
-        if not walk or pt != walk[-1]:
-            walk.append(pt)
-    if len(walk) >= 2 and walk[0] == walk[-1]:
-        walk.pop()
-    return walk
-
-
-def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7) -> list:
-    """Trace an ordered, world-CCW simplified perimeter contour of mask without cross-room jumps."""
-    h, w = mask.shape
-    polys = _trace_boundary_polygons(mask)
-    if not polys:
-        return []
-    polys.sort(key=len, reverse=True)
-    walk = _corner_loop_to_mask_walk(polys[0], mask)
-    if len(walk) < 3:
-        return walk
-
-    # Enforce counter-clockwise (CCW) winding in world (x=+c, y=-r) coordinates
-    n = len(walk)
-    area2 = sum(
-        walk[(i + 1) % n][1] * walk[i][0] - walk[i][1] * walk[(i + 1) % n][0]
-        for i in range(n)
-    )
-    if area2 < 0:
-        walk.reverse()
-
-    sr, sc = int(round(start_rc[0])), int(round(start_rc[1]))
-    best_i = min(range(len(walk)), key=lambda i: (walk[i][0] - sr) ** 2 + (walk[i][1] - sc) ** 2)
-    walk = walk[best_i:] + walk[:best_i]
-
-    simplified = _dp_simplify_closed(walk, eps=0.55)
-    ring_pts = (
-        list(simplified[:-1])
-        if (len(simplified) >= 2 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) < 0.5)
-        else list(simplified)
-    )
-    for _ in range(3):
-        if len(ring_pts) <= 4:
-            break
-        changed = False
-        idx = 0
-        while idx < len(ring_pts) and len(ring_pts) > 4:
-            m = len(ring_pts)
-            a = ring_pts[(idx - 1) % m]
-            b = ring_pts[idx]
-            c = ring_pts[(idx + 1) % m]
-            v1r, v1c = b[0] - a[0], b[1] - a[1]
-            v2r, v2c = c[0] - b[0], c[1] - b[1]
-            n1 = math.hypot(v1r, v1c)
-            n2 = math.hypot(v2r, v2c)
-            cos_a = ((v1r * v2r + v1c * v2c) / (n1 * n2)) if (n1 > 1e-6 and n2 > 1e-6) else 1.0
-            if cos_a > 0.97:
-                ring_pts.pop(idx)
-                changed = True
-                continue
-            dab = min(n1, n2)
-            if dab < 2.2:
-                vx, vy = c[0] - a[0], c[1] - a[1]
-                l2 = vx * vx + vy * vy
-                t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((b[0] - a[0]) * vx + (b[1] - a[1]) * vy) / l2))
-                perp_d = math.hypot(b[0] - (a[0] + t * vx), b[1] - (a[1] + t * vy))
-                if perp_d <= 1.2 and _line_clear_on_mask(mask, a, c):
-                    ring_pts.pop(idx)
-                    changed = True
-                    continue
-            idx += 1
-        if not changed:
-            break
-
-    filtered = list(ring_pts)
-    if len(filtered) >= 3:
-        if math.hypot(filtered[0][0] - filtered[-1][0], filtered[0][1] - filtered[-1][1]) >= 1.0:
-            filtered.append(filtered[0])
-        else:
-            filtered[-1] = filtered[0]
-        return filtered
-    return simplified
-
-
-def _offset_edge_loop_from_walls(
-    loop_rc: list,
-    wall_occ: np.ndarray,
-    edge_safe: np.ndarray,
-    z_mask: np.ndarray,
-    shift_cells: float = 0.40,
-) -> list:
-    """Shift wall-adjacent perimeter vertices inward by fractional cells away from right-hand occupied walls."""
-    if not loop_rc or len(loop_rc) < 4:
-        return loop_rc
-    closed = math.hypot(loop_rc[0][0] - loop_rc[-1][0], loop_rc[0][1] - loop_rc[-1][1]) < 1.5
-    pts = list(loop_rc[:-1]) if closed else list(loop_rc)
-    n = len(pts)
-    if n < 3:
-        return loop_rc
-
-    h, w = wall_occ.shape
-    seg_left_norm = []
-    seg_has_wall = []
-    for i in range(n):
-        j = (i + 1) % n
-        ar, ac = float(pts[i][0]), float(pts[i][1])
-        br, bc = float(pts[j][0]), float(pts[j][1])
-        L = math.hypot(br - ar, bc - ac)
-        if L < 1e-6:
-            seg_left_norm.append((0.0, 0.0))
-            seg_has_wall.append(False)
-            continue
-        ur, uc = (br - ar) / L, (bc - ac) / L
-        lnr, lnc = -uc, ur
-        rnr, rnc = uc, -ur
-        seg_left_norm.append((lnr, lnc))
-        has_wall = False
-        if closed or i < n - 1:
-            for frac in (0.25, 0.50, 0.75):
-                sr = ar + frac * (br - ar)
-                sc = ac + frac * (bc - ac)
-                for d in (3.2, 3.8, 4.3):
-                    pr = int(round(sr + d * rnr))
-                    pc = int(round(sc + d * rnc))
-                    if 0 <= pr < h and 0 <= pc < w and wall_occ[pr, pc]:
-                        has_wall = True
-                        break
-                if has_wall:
-                    break
-        seg_has_wall.append(has_wall)
-
-    shifted_pts = []
-    for i in range(n):
-        cr, cc = float(pts[i][0]), float(pts[i][1])
-        norms = []
-        in_idx = (i - 1) % n
-        if (closed or i > 0) and seg_has_wall[in_idx]:
-            norms.append(seg_left_norm[in_idx])
-        if (closed or i < n - 1) and seg_has_wall[i]:
-            norms.append(seg_left_norm[i])
-        if not norms:
-            shifted_pts.append((cr, cc))
-            continue
-        if len(norms) == 1:
-            dr = shift_cells * norms[0][0]
-            dc = shift_cells * norms[0][1]
-        else:
-            n1r, n1c = norms[0]
-            n2r, n2c = norms[1]
-            br, bc = n1r + n2r, n1c + n2c
-            blen = math.hypot(br, bc)
-            if blen > 0.2:
-                denom = max(0.65, (br * n1r + bc * n1c) / blen)
-                scale = min(0.60, shift_cells / denom)
-                dr = scale * (br / blen)
-                dc = scale * (bc / blen)
-            else:
-                dr = shift_cells * n1r
-                dc = shift_cells * n1c
-        nr, nc = cr + dr, cc + dc
-        ir, ic = int(round(nr)), int(round(nc))
-        if 0 <= ir < h and 0 <= ic < w and edge_safe[ir, ic] and z_mask[ir, ic]:
-            shifted_pts.append((nr, nc))
-        else:
-            shifted_pts.append((cr, cc))
-
-    if closed and len(shifted_pts) >= 3:
-        shifted_pts.append(shifted_pts[0])
-    return shifted_pts
-
-
-def _relax_tight_edge_corners(
-    loop_rc: list,
-    corner_safe: np.ndarray,
-    edge_safe: np.ndarray,
-    z_mask: np.ndarray,
-    max_shift: int = 2,
-) -> list:
-    """Pull concave inside sharp corners slightly inward with shoulder anchors so straight walls stay parallel."""
-    if not loop_rc or len(loop_rc) < 4:
-        return loop_rc
-    closed = math.hypot(loop_rc[0][0] - loop_rc[-1][0], loop_rc[0][1] - loop_rc[-1][1]) < 1.5
-    pts = list(loop_rc[:-1]) if closed else list(loop_rc)
-    if len(pts) < 3:
-        return loop_rc
-    h, w = corner_safe.shape
-    n = len(pts)
-    relaxed = []
-    shifted = []
-    for i in range(n):
-        pr, pc = pts[(i - 1) % n]
-        cr, cc = pts[i]
-        nr_, nc_ = pts[(i + 1) % n]
-        v1r, v1c = cr - pr, cc - pc
-        v2r, v2c = nr_ - cr, nc_ - cc
-        n1 = math.hypot(v1r, v1c)
-        n2 = math.hypot(v2r, v2c)
-        concave_sharp = False
-        if n1 > 1e-6 and n2 > 1e-6:
-            cos_a = (v1r * v2r + v1c * v2c) / (n1 * n2)
-            cross = v1r * v2c - v1c * v2r
-            concave_sharp = (cross > 0.0) and (cos_a <= 0.35)
-        ir = min(h - 1, max(0, int(round(cr))))
-        ic = min(w - 1, max(0, int(round(cc))))
-        if concave_sharp and not corner_safe[ir, ic]:
-            best = None
-            best_d2 = 1e9
-            for dr in range(-max_shift, max_shift + 1):
-                for dc in range(-max_shift, max_shift + 1):
-                    rr, cc2 = ir + dr, ic + dc
-                    if 0 <= rr < h and 0 <= cc2 < w and corner_safe[rr, cc2] and edge_safe[rr, cc2] and z_mask[rr, cc2]:
-                        d2 = dr * dr + dc * dc
-                        if d2 < best_d2:
-                            best_d2 = d2
-                            best = (float(rr), float(cc2))
-            if best is not None and math.hypot(best[0] - cr, best[1] - cc) >= 0.5:
-                relaxed.append(best)
-                shifted.append(True)
-            else:
-                relaxed.append((float(cr), float(cc)))
-                shifted.append(False)
-        else:
-            relaxed.append((float(cr), float(cc)))
-            shifted.append(False)
-
-    out = []
-    def _append_pt(p):
-        if not out or math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) >= 0.5:
-            out.append((float(p[0]), float(p[1])))
-
-    seg_count = n if closed else (n - 1)
-    for i in range(seg_count):
-        j = (i + 1) % n
-        _append_pt(relaxed[i])
-        ar, ac = float(pts[i][0]), float(pts[i][1])
-        br, bc = float(pts[j][0]), float(pts[j][1])
-        L = math.hypot(br - ar, bc - ac)
-        if L >= 10.0 and (shifted[i] or shifted[j]):
-            sh_cells = min(6.0, 0.30 * L)
-            ur, uc = (br - ar) / L, (bc - ac) / L
-            if shifted[i]:
-                pr_post = ar + sh_cells * ur
-                pc_post = ac + sh_cells * uc
-                rr_p = min(h - 1, max(0, int(round(pr_post))))
-                cc_p = min(w - 1, max(0, int(round(pc_post))))
-                if edge_safe[rr_p, cc_p] and z_mask[rr_p, cc_p]:
-                    _append_pt((pr_post, pc_post))
-            if shifted[j]:
-                pr_pre = br - sh_cells * ur
-                pc_pre = bc - sh_cells * uc
-                rr_q = min(h - 1, max(0, int(round(pr_pre))))
-                cc_q = min(w - 1, max(0, int(round(pc_pre))))
-                if edge_safe[rr_q, cc_q] and z_mask[rr_q, cc_q]:
-                    _append_pt((pr_pre, pc_pre))
-    if not closed:
-        _append_pt(relaxed[-1])
-    elif len(out) >= 3:
-        if math.hypot(out[0][0] - out[-1][0], out[0][1] - out[-1][1]) >= 0.5:
-            out.append(out[0])
-        else:
-            out[-1] = out[0]
-    return out
-
-
-def _find_edge_entry(
-    edge_loop: list,
-    wall_occ: np.ndarray,
-    ref_xy: tuple,
-    res: float,
-    ox: float,
-    oy: float,
-    h: int,
-    w: int,
-    z_mask: np.ndarray = None,
-):
-    """Pick a wall-adjacent entry pose (x, y, yaw, perimeter_m) with an occupied wall on the right."""
-    if len(edge_loop) < 3:
-        return None
-    perim = 0.0
-    world_pts = []
-    for r, c in edge_loop:
-        wx = ox + c * res
-        wy = oy + (h - 1 - r) * res
-        if world_pts:
-            perim += math.hypot(wx - world_pts[-1][0], wy - world_pts[-1][1])
-        world_pts.append((wx, wy))
-    if perim < 1.2:
-        return None
-
-    clear_best = None
-    clear_dist = 1e9
-    inside_best = None
-    inside_dist = 1e9
-    any_best = None
-    any_dist = 1e9
-    n = len(world_pts)
-    for i in range(n - 1):
-        ax, ay = world_pts[i]
-        bx, by = world_pts[i + 1]
-        seg = math.hypot(bx - ax, by - ay)
-        if seg < 0.25:
-            continue
-        tx, ty = (bx - ax) / seg, (by - ay) / seg
-        mx, my = 0.5 * (ax + bx), 0.5 * (ay + by)
-        for sign in (1.0, -1.0):
-            ftx, fty = sign * tx, sign * ty
-            rx, ry = fty, -ftx
-            wall_hits = 0
-            for d_m in (0.18, 0.23, 0.28, 0.34):
-                px = mx + rx * d_m
-                py = my + ry * d_m
-                pc = int(round((px - ox) / res))
-                pr = h - 1 - int(round((py - oy) / res))
-                if 0 <= pr < h and 0 <= pc < w and wall_occ[pr, pc]:
-                    wall_hits += 1
-            if wall_hits >= 1:
-                left_hits = 0
-                for d_m in (0.22, 0.30):
-                    px = mx - rx * d_m
-                    py = my - ry * d_m
-                    pc = int(round((px - ox) / res))
-                    pr = h - 1 - int(round((py - oy) / res))
-                    if 0 <= pr < h and 0 <= pc < w and wall_occ[pr, pc]:
-                        left_hits += 1
-                fwd_inside = True
-                if z_mask is not None:
-                    fx = mx + 0.55 * ftx
-                    fy = my + 0.55 * fty
-                    fc = int(round((fx - ox) / res))
-                    fr = h - 1 - int(round((fy - oy) / res))
-                    fwd_inside = 0 <= fr < h and 0 <= fc < w and bool(z_mask[fr, fc])
-                d_ref = math.hypot(mx - ref_xy[0], my - ref_xy[1])
-                cand = {
-                    "x": round(mx, 3),
-                    "y": round(my, 3),
-                    "yaw": round(math.atan2(fty, ftx), 3),
-                    "perimeter_m": round(perim, 2),
-                }
-                if d_ref < any_dist:
-                    any_dist = d_ref
-                    any_best = cand
-                if fwd_inside and d_ref < inside_dist:
-                    inside_dist = d_ref
-                    inside_best = cand
-                if fwd_inside and left_hits == 0 and d_ref < clear_dist:
-                    clear_dist = d_ref
-                    clear_best = cand
-                break
-    return clear_best if clear_best is not None else (inside_best if inside_best is not None else any_best)
-
-
-def _room_orthogonal_angles(
-    poly: list,
-    res: float,
-    ox: float,
-    oy: float,
-    h: int,
-) -> list:
-    """Return the two orthogonal wall-aligned sweep angles [base, base + pi/2] in [0, pi)."""
-    sx = 0.0
-    sy = 0.0
-    if poly and len(poly) >= 2:
-        grid_v = [((float(wx) - ox) / res, (h - 1) - (float(wy) - oy) / res) for wx, wy in poly]
-        for i in range(len(grid_v)):
-            c1, r1 = grid_v[i]
-            c2, r2 = grid_v[(i + 1) % len(grid_v)]
-            el = math.hypot(c2 - c1, r2 - r1)
-            if el >= 2.0:
-                ang = math.atan2(r2 - r1, c2 - c1)
-                sx += el * math.cos(4.0 * ang)
-                sy += el * math.sin(4.0 * ang)
-    base_th = (0.25 * math.atan2(sy, sx)) % (0.5 * math.pi) if (sx * sx + sy * sy) > 1e-6 else 0.0
-    if base_th > 0.25 * math.pi:
-        base_th -= 0.5 * math.pi
-    if abs(base_th) <= math.radians(8.0):
-        base_th = 0.0
-    return [base_th % math.pi, (base_th + 0.5 * math.pi) % math.pi]
-
-
 def _line_clear_on_mask(mask: np.ndarray, p0: tuple, p1: tuple) -> bool:
     """Check whether the straight segment from p0 to p1 in (r, c) stays inside mask."""
     h, w = mask.shape
     r0, c0 = float(p0[0]), float(p0[1])
     r1, c1 = float(p1[0]), float(p1[1])
     dist = math.hypot(r1 - r0, c1 - c0)
-    steps = max(2, int(math.ceil(dist * 2.0)))
+    steps = max(2, int(math.ceil(dist * 2.5)))
     for k in range(steps + 1):
         t = k / float(steps)
         rr = int(round(r0 + t * (r1 - r0)))
@@ -573,7 +134,7 @@ def _line_clear_on_mask(mask: np.ndarray, p0: tuple, p1: tuple) -> bool:
     return True
 
 
-def _nearest_true_rc(mask: np.ndarray, rc: tuple) -> tuple:
+def _nearest_true_rc(mask: np.ndarray, rc: tuple):
     r, c = int(round(rc[0])), int(round(rc[1]))
     h, w = mask.shape
     if 0 <= r < h and 0 <= c < w and mask[r, c]:
@@ -585,8 +146,69 @@ def _nearest_true_rc(mask: np.ndarray, rc: tuple) -> tuple:
     return (int(rows[idx]), int(cols[idx]))
 
 
+def _dijkstra_dist_map(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
+    """8-connected Euclidean grid distance field from start_rc on mask (inf where unreachable)."""
+    h, w = mask.shape
+    dist = np.full((h, w), np.inf, dtype=np.float64)
+    s = _nearest_true_rc(mask, start_rc)
+    if s is None:
+        return dist
+    dist[s] = 0.0
+    pq = [(0.0, s[0], s[1])]
+    rt2 = math.sqrt(2.0)
+    nbrs = (
+        (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+        (-1, -1, rt2), (-1, 1, rt2), (1, -1, rt2), (1, 1, rt2),
+    )
+    while pq:
+        d, cr, cc = heapq.heappop(pq)
+        if d > dist[cr, cc] + 1e-9:
+            continue
+        for dr, dc, cost in nbrs:
+            nr, nc = cr + dr, cc + dc
+            if 0 <= nr < h and 0 <= nc < w and mask[nr, nc]:
+                if dr != 0 and dc != 0 and not (mask[cr + dr, cc] and mask[cr, cc + dc]):
+                    continue
+                nd = d + cost
+                if nd < dist[nr, nc] - 1e-9:
+                    dist[nr, nc] = nd
+                    heapq.heappush(pq, (nd, nr, nc))
+    return dist
+
+
+def _distance_from_obstacles(obs_mask: np.ndarray) -> np.ndarray:
+    """Exact 8-connected Euclidean distance transform (in cells) from occupied obstacle pixels."""
+    h, w = obs_mask.shape
+    dist = np.full((h, w), 999.0, dtype=np.float64)
+    if not np.any(obs_mask):
+        return dist
+    ys, xs = np.where(obs_mask)
+    pq = []
+    for r, c in zip(ys.tolist(), xs.tolist()):
+        dist[r, c] = 0.0
+        pq.append((0.0, int(r), int(c)))
+    heapq.heapify(pq)
+    rt2 = math.sqrt(2.0)
+    nbrs = (
+        (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+        (-1, -1, rt2), (-1, 1, rt2), (1, -1, rt2), (1, 1, rt2),
+    )
+    while pq:
+        d, cr, cc = heapq.heappop(pq)
+        if d > dist[cr, cc] + 1e-9 or d >= 18.0:
+            continue
+        for dr, dc, cost in nbrs:
+            nr, nc = cr + dr, cc + dc
+            if 0 <= nr < h and 0 <= nc < w:
+                nd = d + cost
+                if nd < dist[nr, nc] - 1e-9:
+                    dist[nr, nc] = nd
+                    heapq.heappush(pq, (nd, nr, nc))
+    return dist
+
+
 def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
-    """Find a collision-free string-pulled polyline in mask connecting start_rc to goal_rc."""
+    """Find a shortest Euclidean A* string-pulled polyline in mask connecting start_rc to goal_rc."""
     if _line_clear_on_mask(mask, start_rc, goal_rc):
         return [(float(start_rc[0]), float(start_rc[1])), (float(goal_rc[0]), float(goal_rc[1]))]
     s = _nearest_true_rc(mask, start_rc)
@@ -599,22 +221,33 @@ def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
         raw = [s, g]
     else:
         h, w = mask.shape
-        q = deque([s])
+        g_score = {s: 0.0}
         parent = {s: None}
+        pq = [(math.hypot(g[0] - s[0], g[1] - s[1]), 0.0, s[0], s[1])]
+        rt2 = math.sqrt(2.0)
+        nbrs = (
+            (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+            (-1, -1, rt2), (-1, 1, rt2), (1, -1, rt2), (1, 1, rt2),
+        )
         found = False
-        while q:
-            cr, cc = q.popleft()
+        while pq:
+            _, gd, cr, cc = heapq.heappop(pq)
             if (cr, cc) == g:
                 found = True
                 break
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    if dr == 0 and dc == 0:
+            if gd > g_score.get((cr, cc), 1e18) + 1e-9:
+                continue
+            for dr, dc, cost in nbrs:
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < h and 0 <= nc < w and mask[nr, nc]:
+                    if dr != 0 and dc != 0 and not (mask[cr + dr, cc] and mask[cr, cc + dc]):
                         continue
-                    nr, nc = cr + dr, cc + dc
-                    if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and (nr, nc) not in parent:
+                    ng = gd + cost
+                    if ng < g_score.get((nr, nc), 1e18) - 1e-9:
+                        g_score[(nr, nc)] = ng
                         parent[(nr, nc)] = (cr, cc)
-                        q.append((nr, nc))
+                        hf = math.hypot(g[0] - nr, g[1] - nc)
+                        heapq.heappush(pq, (ng + hf, ng, nr, nc))
         if not found:
             return [(float(start_rc[0]), float(start_rc[1])), (float(goal_rc[0]), float(goal_rc[1]))]
         raw = []
@@ -624,17 +257,23 @@ def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
             cur = parent[cur]
         raw.reverse()
 
-    # Greedy line-of-sight string pulling
-    pulled = [raw[0]]
-    i = 0
-    while i < len(raw) - 1:
-        best_j = i + 1
-        for j in range(len(raw) - 1, i + 1, -1):
-            if _line_clear_on_mask(mask, raw[i], raw[j]):
-                best_j = j
-                break
-        pulled.append(raw[best_j])
-        i = best_j
+    def _string_pull(path):
+        pulled = [path[0]]
+        i = 0
+        while i < len(path) - 1:
+            best_j = i + 1
+            for j in range(len(path) - 1, i + 1, -1):
+                if _line_clear_on_mask(mask, path[i], path[j]):
+                    best_j = j
+                    break
+            pulled.append(path[best_j])
+            i = best_j
+        return pulled
+
+    # Forward + backward visibility string-pulling eliminates residual grid corners
+    pulled = _string_pull(raw)
+    if len(pulled) >= 3:
+        pulled = list(reversed(_string_pull(list(reversed(pulled)))))
 
     out = [(float(start_rc[0]), float(start_rc[1]))]
     for p in pulled:
@@ -647,17 +286,185 @@ def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
     return out
 
 
+def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False) -> list:
+    """
+    Convert an axis-aligned pixel-corner loop into clean intersections at exact inward offset,
+    eliminating 1-2 cell jagged notches and diagonal corner chamfers while keeping sharp 90-deg turns.
+    corner_xy_pts entries are pixel-grid corners (cx, cy) where grid cell (r, c) spans [c, c+1] x [r, r+1].
+    """
+    if len(corner_xy_pts) < 4:
+        return []
+    merged = []
+    n = len(corner_xy_pts)
+    for i in range(n):
+        p = corner_xy_pts[i]
+        if len(merged) >= 2:
+            a, b = merged[-2], merged[-1]
+            if (a[0] == b[0] == p[0]) or (a[1] == b[1] == p[1]):
+                merged[-1] = p
+                continue
+        merged.append(p)
+    while len(merged) >= 3:
+        if (merged[-2][0] == merged[-1][0] == merged[0][0]) or (merged[-2][1] == merged[-1][1] == merged[0][1]):
+            merged.pop()
+        elif (merged[-1][0] == merged[0][0] == merged[1][0]) or (merged[-1][1] == merged[0][1] == merged[1][1]):
+            merged.pop(0)
+        else:
+            break
+
+    # Remove tiny 1-2 cell U-bump/notch stairsteps along straight walls before shifting
+    for _ in range(3):
+        changed = False
+        idx = 0
+        while idx < len(merged) and len(merged) >= 6:
+            m = len(merged)
+            p0 = merged[(idx - 1) % m]
+            p1 = merged[idx]
+            p2 = merged[(idx + 1) % m]
+            p3 = merged[(idx + 2) % m]
+            e_short = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            d1 = (p1[0] - p0[0], p1[1] - p0[1])
+            d2 = (p3[0] - p2[0], p3[1] - p2[1])
+            l1 = math.hypot(*d1)
+            l2 = math.hypot(*d2)
+            if e_short <= 2.1 and l1 >= 1.0 and l2 >= 1.0 and (d1[0] * d2[0] + d1[1] * d2[1] < 0):
+                if l1 <= 2.1 or l2 <= 2.1:
+                    merged.pop((idx + 1) % len(merged))
+                    if idx < len(merged):
+                        merged.pop(idx)
+                    changed = True
+                    continue
+            idx += 1
+        if not changed:
+            break
+
+    # Lightly remove single-pixel collinear steps only (preserve strict orthogonal corners!)
+    simp = _dp_simplify_closed(merged, eps=0.55)
+    if len(simp) >= 2 and simp[0] == simp[-1]:
+        simp = simp[:-1]
+    if len(simp) < 3:
+        simp = merged
+
+    # Ensure world-CCW for outer perimeter, world-CW for holes.
+    # Remember image Y points down: world (x = cx, y = -cy)
+    area2_world = sum(
+        (simp[(i + 1) % len(simp)][1] * simp[i][0] - simp[i][1] * simp[(i + 1) % len(simp)][0])
+        for i in range(len(simp))
+    )
+    want_ccw = not is_hole
+    if (want_ccw and area2_world < 0) or ((not want_ccw) and area2_world > 0):
+        simp.reverse()
+
+    # For world-CCW outer loop in image coords (clockwise in image coords, area2_world > 0):
+    # traveling p_i -> p_{i+1}: inward (into free space = left of travel in world coords) in image coords:
+    # dx = x1 - x0, dy = y1 - y0.
+    # In world (x, -y): tx = dx, ty = -dy. Left normal in world = (-ty, tx) = (dy, dx) -> in image coords n = (dy, -dx)??
+    # Wait: test on square (0,0)->(0,10)->(10,10)->(10,0) in image coords:
+    # Edge 0: (0,0)->(0,10): dx=0, dy=+10 -> world (0,0)->(0,-10) down -> world left = +x (into square): image nx = +1 = dy/L, ny = 0 = -dx/L!
+    # Check Edge 1: (0,10)->(10,10): dx=+10, dy=0 -> world right -> world left = +y (up in world = -y in image): image nx = 0, ny = -1 = -dx/L!
+    # Verified! Both outer world-CCW (free on world-left) AND hole world-CW (hole on world-right => free STILL on world-left? WAIT!):
+    # Test hole in image coords with is_hole=True (world-CW, so image-CCW!):
+    # (0,0)->(10,0)->(10,10)->(0,10) in image coords = world (0,0)->(10,0)->(10,-10)->(0,-10) (CW!).
+    # Edge 0: (0,0)->(10,0): dx=+10, dy=0. Free space is ABOVE (image y < 0 => ny = -1 = -dx/L)!
+    # So ALWAYS image normal pointing into free space when outer=world-CCW and hole=world-CW is (dy/L, -dx/L)!
+    m = len(simp)
+    h, w = mask.shape
+    lines = []
+    # Pixel corner (cx, cy) corresponds to pixel center (row = cy - 0.5, col = cx - 0.5)
+    # Shifting into `mask` by `(inside_shift_cells)` from boundary edge means:
+    # first mask pixel center is already at distance 0.5 inside mask; plus `shift` gives `0.5 + shift` from edge line!
+    total_in = 0.5 + inside_shift_cells
+    for i in range(m):
+        ax, ay = float(simp[i][0]), float(simp[i][1])
+        bx, by = float(simp[(i + 1) % m][0]), float(simp[(i + 1) % m][1])
+        dx, dy = bx - ax, by - ay
+        L = math.hypot(dx, dy)
+        if L < 1e-6:
+            continue
+        nx, ny = dy / L, -dx / L
+        ux, uy = dx / L, dy / L
+        # Sample midpoint to verify normal points toward mask (free space); flip if local pocket inverted
+        mx = ax + 0.5 * dx + nx * 0.75
+        my = ay + 0.5 * dy + ny * 0.75
+        mr, mc = int(round(my - 0.5)), int(round(mx - 0.5))
+        mx2 = ax + 0.5 * dx - nx * 0.75
+        my2 = ay + 0.5 * dy - ny * 0.75
+        mr2, mc2 = int(round(my2 - 0.5)), int(round(mx2 - 0.5))
+        in1 = 0 <= mr < h and 0 <= mc < w and bool(mask[mr, mc])
+        in2 = 0 <= mr2 < h and 0 <= mc2 < w and bool(mask[mr2, mc2])
+        if (not in1) and in2:
+            nx, ny = -nx, -ny
+        lines.append((ax + total_in * nx, ay + total_in * ny, ux, uy, ax, ay, bx, by))
+
+    if len(lines) < 3:
+        return []
+
+    # Strictly check perpendicular distance & mask containment so intersections NEVER whisker outward
+    out_rc = []
+    ln = len(lines)
+    for i in range(ln):
+        p1x, p1y, u1x, u1y, _, _, end1x, end1y = lines[i]
+        p2x, p2y, u2x, u2y, st2x, st2y, _, _ = lines[(i + 1) % ln]
+        det = u1x * (-u2y) - u1y * (-u2x)
+        if abs(det) > 0.35:
+            rx, ry = p2x - p1x, p2y - p1y
+            t1 = (rx * (-u2y) - ry * (-u2x)) / det
+            ix = p1x + t1 * u1x
+            iy = p1y + t1 * u1y
+            if math.hypot(ix - st2x, iy - st2y) <= 1.35:
+                cr, cc = round(iy - 0.5, 3), round(ix - 0.5, 3)
+            else:
+                cr, cc = round(p2y - 0.5, 3), round(p2x - 0.5, 3)
+        else:
+            cr, cc = round(p2y - 0.5, 3), round(p2x - 0.5, 3)
+        ir = min(h - 1, max(0, int(round(cr))))
+        ic = min(w - 1, max(0, int(round(cc))))
+        if not mask[ir, ic]:
+            snap = _nearest_true_rc(mask, (cr, cc))
+            if snap is not None and math.hypot(snap[0] - cr, snap[1] - cc) <= 2.0:
+                cr, cc = float(snap[0]), float(snap[1])
+        if not out_rc or math.hypot(cr - out_rc[-1][0], cc - out_rc[-1][1]) >= 0.4:
+            out_rc.append((cr, cc))
+
+    if len(out_rc) >= 3:
+        if math.hypot(out_rc[0][0] - out_rc[-1][0], out_rc[0][1] - out_rc[-1][1]) >= 0.4:
+            out_rc.append(out_rc[0])
+        else:
+            out_rc[-1] = out_rc[0]
+    return out_rc
+
+
+def _rotate_closed_loop(loop_rc: list, ref_rc: tuple) -> list:
+    if not loop_rc or len(loop_rc) < 3:
+        return list(loop_rc)
+    closed = math.hypot(loop_rc[0][0] - loop_rc[-1][0], loop_rc[0][1] - loop_rc[-1][1]) < 1.0
+    ring = list(loop_rc[:-1]) if closed else list(loop_rc)
+    sr, sc = float(ref_rc[0]), float(ref_rc[1])
+    best_i = min(range(len(ring)), key=lambda i: (ring[i][0] - sr) ** 2 + (ring[i][1] - sc) ** 2)
+    rot = ring[best_i:] + ring[:best_i]
+    if closed:
+        rot.append(rot[0])
+    return rot
+
+
+def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26) -> list:
+    """Trace a crisp world-CCW orthogonal perimeter contour of mask."""
+    polys = _trace_boundary_polygons(mask)
+    if not polys:
+        return []
+    polys.sort(key=len, reverse=True)
+    loop = _clean_orthogonal_ring_rc(polys[0], inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False)
+    return _rotate_closed_loop(loop, start_rc) if loop else []
+
+
 def _extract_furniture_loops(
     edge_cleanable: np.ndarray,
     z_mask: np.ndarray,
-    ox: float,
-    oy: float,
     res: float,
-    h: int,
-    stride_cells: int = 6,
-    min_area_m2: float = 0.20,
+    inside_shift_cells: float = 0.26,
+    min_area_m2: float = 0.18,
 ) -> list:
-    """Extract clockwise perimeter edging loops around large interior furniture obstacles."""
+    """Extract crisp world-CW perimeter edging loops around interior furniture obstacles."""
     holes = (~edge_cleanable) & z_mask
     if not np.any(holes):
         return []
@@ -714,39 +521,101 @@ def _extract_furniture_loops(
         if not polys:
             continue
         polys.sort(key=len, reverse=True)
-        # Map hole boundary corners to the adjacent walkable edge_cleanable pixels around the obstacle
-        walk = []
-        for cx, cy in polys[0]:
-            adj = [
-                (rr, cc)
-                for rr in (cy - 1, cy)
-                for cc in (cx - 1, cx)
-                if 0 <= rr < hh and 0 <= cc < ww and edge_cleanable[rr, cc]
-            ]
-            if not adj:
-                continue
-            rr = int(round(sum(p[0] for p in adj) / float(len(adj))))
-            cc = int(round(sum(p[1] for p in adj) / float(len(adj))))
-            pt = (rr, cc) if edge_cleanable[rr, cc] else adj[0]
-            if not walk or pt != walk[-1]:
-                walk.append(pt)
-        if len(walk) >= 2 and walk[0] == walk[-1]:
-            walk.pop()
-
-        if len(walk) < 4:
-            continue
-        simp = _dp_simplify_closed(walk, eps=0.45)
-        if len(simp) < 3:
-            continue
-
-        wpts = [(ox + c * res, oy + (h - 1 - r) * res) for r, c in simp]
-        area2 = sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(wpts, wpts[1:] + wpts[:1]))
-        if area2 > 0.0:
-            simp.reverse()
-        if math.hypot(simp[0][0] - simp[-1][0], simp[0][1] - simp[-1][1]) >= 1.5:
-            simp.append(simp[0])
-        loops.append([(float(r), float(c)) for r, c in simp])
+        loop = _clean_orthogonal_ring_rc(
+            polys[0], inside_shift_cells=inside_shift_cells, mask=edge_cleanable, is_hole=True
+        )
+        if len(loop) >= 4:
+            loops.append(loop)
     return loops
+
+
+def _find_edge_entry(edge_loop: list, wall_occ: np.ndarray, ref_xy: tuple, res: float, ox: float, oy: float, h: int, w: int):
+    if len(edge_loop) < 3:
+        return None
+    perim = 0.0
+    world_pts = []
+    for r, c in edge_loop:
+        wx = ox + c * res
+        wy = oy + (h - 1 - r) * res
+        if world_pts:
+            perim += math.hypot(wx - world_pts[-1][0], wy - world_pts[-1][1])
+        world_pts.append((wx, wy))
+    if perim < 1.2:
+        return None
+    mx, my = world_pts[0]
+    if len(world_pts) >= 2:
+        ax, ay = world_pts[0]
+        bx, by = world_pts[1]
+        yaw = round(math.atan2(by - ay, bx - ax), 3)
+    else:
+        yaw = 0.0
+    return {"x": round(mx, 3), "y": round(my, 3), "yaw": yaw, "perimeter_m": round(perim, 2)}
+
+
+def _annotate_edge_corners(
+    wps: list,
+    inside_backup_m: float,
+    outside_backup_max_m: float,
+) -> list:
+    """Tag inside (+yaw turn) & outside (-yaw turn) corners on closed or open edge loops for kinematic maneuvers."""
+    if len(wps) < 4:
+        return wps
+    closed = math.hypot(wps[0]["x"] - wps[-1]["x"], wps[0]["y"] - wps[-1]["y"]) < 0.08
+    n_ring = (len(wps) - 1) if closed else len(wps)
+    if n_ring < 3:
+        return wps
+    for i in range(0 if closed else 1, n_ring):
+        p_prev = wps[(i - 1) % n_ring]
+        p_cur = wps[i]
+        p_next = wps[(i + 1) % n_ring]
+        yaw_in = math.atan2(p_cur["y"] - p_prev["y"], p_cur["x"] - p_prev["x"])
+        yaw_out = math.atan2(p_next["y"] - p_cur["y"], p_next["x"] - p_cur["x"])
+        d_yaw = _wrap_angle(yaw_out - yaw_in)
+        if d_yaw > 0.55:
+            p_cur["corner"] = "inside"
+            p_cur["next_yaw"] = round(yaw_out, 3)
+            p_cur["backup_m"] = float(inside_backup_m)
+        elif d_yaw < -0.55:
+            p_cur["corner"] = "outside"
+            p_cur["next_yaw"] = round(yaw_out, 3)
+            p_cur["backup_max_m"] = float(outside_backup_max_m)
+    return wps
+
+
+def _room_orthogonal_angles(poly: list, res: float, ox: float, oy: float, h: int) -> list:
+    sx = 0.0
+    sy = 0.0
+    if poly and len(poly) >= 2:
+        grid_v = [((float(wx) - ox) / res, (h - 1) - (float(wy) - oy) / res) for wx, wy in poly]
+        for i in range(len(grid_v)):
+            c1, r1 = grid_v[i]
+            c2, r2 = grid_v[(i + 1) % len(grid_v)]
+            el = math.hypot(c2 - c1, r2 - r1)
+            if el >= 2.0:
+                ang = math.atan2(r2 - r1, c2 - c1)
+                sx += el * math.cos(4.0 * ang)
+                sy += el * math.sin(4.0 * ang)
+    base_th = (0.25 * math.atan2(sy, sx)) % (0.5 * math.pi) if (sx * sx + sy * sy) > 1e-6 else 0.0
+    if base_th > 0.25 * math.pi:
+        base_th -= 0.5 * math.pi
+    if abs(base_th) <= math.radians(8.0):
+        base_th = 0.0
+    return [base_th % math.pi, (base_th + 0.5 * math.pi) % math.pi]
+
+
+def _extract_runs(line: np.ndarray, min_cells: int = 3) -> list:
+    runs = []
+    start = None
+    for idx, val in enumerate(line):
+        if val and start is None:
+            start = idx
+        elif not val and start is not None:
+            if idx - start >= min_cells:
+                runs.append((start, idx - 1))
+            start = None
+    if start is not None and len(line) - start >= min_cells:
+        runs.append((start, len(line) - 1))
+    return runs
 
 
 def _plan_stripes_for_angle(
@@ -757,10 +626,10 @@ def _plan_stripes_for_angle(
     start_rc: tuple,
     leg_blocked: np.ndarray = None,
 ) -> dict:
-    """Boustrophedon cellular decomposition & obstacle-free stripe routing at wall-aligned theta."""
+    """Boustrophedon cellular decomposition & Dijkstra-ordered monotonic stripe routing."""
     rows, cols = np.where(cleanable)
     if len(rows) == 0:
-        return {"pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+        return {"runs": [], "pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
 
     h, w = cleanable.shape
     ux, uy = math.cos(theta), math.sin(theta)
@@ -793,7 +662,7 @@ def _plan_stripes_for_angle(
         lane_runs_by_idx = []
         covered_cells = 0
         run_len_sum = 0.0
-        for v0 in v_vals:
+        for li, v0 in enumerate(v_vals):
             cs = np.rint(u_samples * ux + v0 * vx).astype(int)
             rs = np.rint(u_samples * uy + v0 * vy).astype(int)
             in_bounds = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
@@ -818,7 +687,15 @@ def _plan_stripes_for_angle(
                 rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
                 if rlen < 0.5:
                     continue
-                cur_lane.append({"u_a": float(u_samples[a]), "u_b": float(u_samples[b]), "p0": p0, "p1": p1, "rlen": rlen, "cells": (b - a + 1)})
+                cur_lane.append({
+                    "lane_idx": li,
+                    "u_a": float(u_samples[a]),
+                    "u_b": float(u_samples[b]),
+                    "p0": p0,
+                    "p1": p1,
+                    "rlen": rlen,
+                    "cells": (b - a + 1),
+                })
                 covered_cells += (b - a + 1)
                 run_len_sum += rlen
             lane_runs_by_idx.append(cur_lane)
@@ -827,7 +704,7 @@ def _plan_stripes_for_angle(
             break
 
     if num_runs == 0:
-        return {"pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+        return {"runs": [], "pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
 
     # Prune fragmented outermost wall-skim lanes already covered by the perimeter pass
     if len(lane_runs_by_idx) >= 3:
@@ -841,9 +718,9 @@ def _plan_stripes_for_angle(
         covered_cells = sum(r["cells"] for ln in lane_runs_by_idx for r in ln)
         run_len_sum = sum(r["rlen"] for ln in lane_runs_by_idx for r in ln)
         if num_runs == 0:
-            return {"pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+            return {"runs": [], "pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
 
-    # Cellular decomposition: group 1-to-1 overlapping runs across adjacent lanes without obstacle splits
+    # Cellular decomposition
     open_cells = []
     done_cells = []
     for cur_lane in lane_runs_by_idx:
@@ -879,53 +756,49 @@ def _plan_stripes_for_angle(
         open_cells = new_open
     done_cells.extend(open_cells)
 
-    # Order sub-cells greedily from start_rc using alternating boustrophedon passes
+    # Order cells by shortest walkable Dijkstra distance + monotonic lane continuity
     remaining = list(done_cells)
     cur_rc = (float(start_rc[0]), float(start_rc[1]))
-    raw_seq = []
+    cur_lane_idx = None
+    ordered_runs = []
+    jump_len = 0.0
     while remaining:
+        dmap = _dijkstra_dist_map(safe_nav, cur_rc)
         best_choice = None
-        best_d = 1e12
+        best_cost = 1e12
         for ci, cell in enumerate(remaining):
             for top_down in (False, True):
                 seq = list(reversed(cell)) if top_down else cell
+                first = seq[0]
                 for init_rev in (False, True):
-                    first = seq[0]
                     entry_pt = first["p1"] if init_rev else first["p0"]
-                    d = math.hypot(entry_pt[0] - cur_rc[0], entry_pt[1] - cur_rc[1])
-                    if not _line_clear_on_mask(safe_nav, cur_rc, entry_pt):
-                        d += 15.0
-                    if d < best_d:
-                        best_d = d
+                    er, ec = int(round(entry_pt[0])), int(round(entry_pt[1]))
+                    gd = float(dmap[er, ec]) if (0 <= er < h and 0 <= ec < w and math.isfinite(dmap[er, ec])) else (
+                        math.hypot(entry_pt[0] - cur_rc[0], entry_pt[1] - cur_rc[1]) + 25.0
+                    )
+                    lane_pen = 0.0 if cur_lane_idx is None else 2.2 * abs(first["lane_idx"] - cur_lane_idx)
+                    cost = gd + lane_pen
+                    if cost < best_cost:
+                        best_cost = cost
                         best_choice = (ci, seq, init_rev)
         ci, seq, cur_rev = best_choice
         remaining.pop(ci)
         for run in seq:
             a_pt, b_pt = (run["p1"], run["p0"]) if cur_rev else (run["p0"], run["p1"])
-            raw_seq.append(a_pt)
-            raw_seq.append(b_pt)
+            if ordered_runs:
+                prev_end = ordered_runs[-1][1]
+                jump_len += math.hypot(a_pt[0] - prev_end[0], a_pt[1] - prev_end[1])
+            ordered_runs.append((a_pt, b_pt))
             cur_rc = b_pt
+            cur_lane_idx = run["lane_idx"]
             cur_rev = not cur_rev
 
-    # Route transitions cleanly on safe_nav so zero segments bisect walls or furniture
-    pts = [raw_seq[0]]
-    for nxt in raw_seq[1:]:
-        prev = pts[-1]
-        if math.hypot(nxt[0] - prev[0], nxt[1] - prev[1]) <= 0.25:
-            continue
-        if _line_clear_on_mask(safe_nav, prev, nxt):
-            pts.append(nxt)
-        else:
-            detour = _route_on_mask(safe_nav, prev, nxt)
-            for dp in detour[1:]:
-                if math.hypot(dp[0] - pts[-1][0], dp[1] - pts[-1][1]) > 0.25:
-                    pts.append(dp)
-
-    total_len = sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
-    jump_len = max(0.0, total_len - run_len_sum)
+    pts = [p for pair in ordered_runs for p in pair]
+    total_len = run_len_sum + jump_len
     u_turns = max(0, num_runs - 1)
     world_ang = round(math.degrees(math.atan2(-uy, ux)) % 180.0, 1)
     return {
+        "runs": ordered_runs,
         "pts": pts,
         "num_runs": num_runs,
         "u_turns": u_turns,
@@ -934,6 +807,7 @@ def _plan_stripes_for_angle(
         "jump_len": jump_len,
         "covered_cells": covered_cells,
         "angle_deg": world_ang,
+        "angles": theta,
     }
 
 
@@ -949,15 +823,137 @@ def _choose_min_turn_stripes(
     h: int,
     leg_blocked: np.ndarray = None,
 ) -> dict:
-    """Evaluate the two wall-aligned orthogonal directions and choose the one with fewest U-turns."""
     angles = _room_orthogonal_angles(poly, res, ox, oy, h)
     cands = [_plan_stripes_for_angle(cleanable, safe_nav, th, lane_step, start_rc, leg_blocked=leg_blocked) for th in angles]
     cands = [c for c in cands if c["pts"]]
     if not cands:
-        return {"pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
+        return {"runs": [], "pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
     max_cov = max(c["covered_cells"] for c in cands)
     viable = [c for c in cands if c["covered_cells"] >= 0.85 * max_cov]
     return min(viable, key=lambda c: (c["u_turns"], c["num_cells"], round(c["jump_len"] + 0.10 * c["total_len"], 2)))
+
+
+def _stamp_segment(covered: np.ndarray, p0: tuple, p1: tuple, brush_r: float = 2.5):
+    h, w = covered.shape
+    r0, c0 = float(p0[0]), float(p0[1])
+    r1, c1 = float(p1[0]), float(p1[1])
+    steps = max(2, int(math.ceil(math.hypot(r1 - r0, c1 - c0) * 2.0)))
+    ri = int(math.ceil(brush_r))
+    r2 = brush_r * brush_r + 1e-6
+    offsets = [(dy, dx) for dy in range(-ri, ri + 1) for dx in range(-ri, ri + 1) if dx * dx + dy * dy <= r2]
+    for k in range(steps + 1):
+        t = k / float(steps)
+        cr = int(round(r0 + t * (r1 - r0)))
+        cc = int(round(c0 + t * (c1 - c0)))
+        for dy, dx in offsets:
+            rr, cc2 = cr + dy, cc + dx
+            if 0 <= rr < h and 0 <= cc2 < w:
+                covered[rr, cc2] = True
+
+
+def _plan_leg_maze_probes(
+    safe_leg: np.ndarray,
+    z_mask: np.ndarray,
+    legs_occ: np.ndarray,
+    covered: np.ndarray,
+    angles: list,
+    start_rc: tuple,
+) -> list:
+    """Find clear centerline corridors through dense chair-leg grids (e.g. Dining Room) reaching uncovered pockets."""
+    if int(np.count_nonzero(legs_occ & z_mask)) < 8:
+        return []
+    target_space = safe_leg & z_mask
+    near_legs = _disk_dilation(legs_occ, 7.0) & z_mask
+    uncovered = target_space & near_legs & (~covered)
+    if int(np.count_nonzero(uncovered)) < 10:
+        return []
+
+    h, w = safe_leg.shape
+    leg_dist = _distance_from_obstacles(legs_occ)
+    cands = []
+    for th in angles:
+        ux, uy = math.cos(th), math.sin(th)
+        vx, vy = -uy, ux
+        rows, cols = np.where(target_space)
+        if len(rows) == 0:
+            continue
+        u_proj = cols * ux + rows * uy
+        v_proj = cols * vx + rows * vy
+        u_min = int(math.floor(float(u_proj.min())))
+        u_max = int(math.ceil(float(u_proj.max())))
+        v_min = int(math.floor(float(v_proj.min())))
+        v_max = int(math.ceil(float(v_proj.max())))
+        u_samples = np.arange(u_min, u_max + 1, 1.0)
+        for v0 in range(v_min, v_max + 1, 1):
+            cs = np.rint(u_samples * ux + float(v0) * vx).astype(int)
+            rs = np.rint(u_samples * uy + float(v0) * vy).astype(int)
+            inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
+            line = np.zeros(len(u_samples), dtype=bool)
+            line[inb] = target_space[rs[inb], cs[inb]]
+            for a, b in _extract_runs(line, min_cells=5):
+                rr_seg = rs[a : b + 1]
+                cc_seg = cs[a : b + 1]
+                # Trim corridor to span the local uncovered leg-maze zone (+2 cells margin)
+                unc_mask = uncovered[rr_seg, cc_seg]
+                unc_idx = np.where(unc_mask)[0]
+                if len(unc_idx) < 4:
+                    continue
+                i0 = max(0, int(unc_idx[0]) - 2)
+                i1 = min(len(rr_seg) - 1, int(unc_idx[-1]) + 2)
+                if i1 - i0 < 4:
+                    continue
+                rr_sub = rr_seg[i0 : i1 + 1]
+                cc_sub = cc_seg[i0 : i1 + 1]
+                clr_mean = float(np.mean(leg_dist[rr_sub, cc_sub]))
+                clr_min = float(np.min(leg_dist[rr_sub, cc_sub]))
+                if clr_min < 2.8:
+                    continue
+                score = len(unc_idx) * (1.0 + 0.30 * min(6.0, clr_mean)) + 0.15 * len(rr_sub)
+                cands.append({
+                    "score": score,
+                    "p0": (float(rr_sub[0]), float(cc_sub[0])),
+                    "p1": (float(rr_sub[-1]), float(cc_sub[-1])),
+                    "rr": rr_sub,
+                    "cc": cc_sub,
+                })
+
+    if not cands:
+        return []
+    cands.sort(key=lambda c: c["score"], reverse=True)
+
+    cur_covered = covered.copy()
+    picked = []
+    cur_rc = start_rc
+    for c in cands:
+        if len(picked) >= 12:
+            break
+        new_unc = int(np.count_nonzero(uncovered[c["rr"], c["cc"]] & (~cur_covered[c["rr"], c["cc"]])))
+        if new_unc < 4:
+            continue
+        _stamp_segment(cur_covered, c["p0"], c["p1"], brush_r=4.2)
+        picked.append((c["p0"], c["p1"]))
+
+    # Order picked probe corridors cleanly via Dijkstra on safe_leg
+    ordered = []
+    while picked:
+        dmap = _dijkstra_dist_map(safe_leg, cur_rc)
+        best = None
+        best_d = 1e12
+        for idx, (p0, p1) in enumerate(picked):
+            for rev in (False, True):
+                ep = p1 if rev else p0
+                er, ec = int(round(ep[0])), int(round(ep[1]))
+                gd = float(dmap[er, ec]) if (0 <= er < h and 0 <= ec < w and math.isfinite(dmap[er, ec])) else (
+                    math.hypot(ep[0] - cur_rc[0], ep[1] - cur_rc[1]) + 25.0
+                )
+                if gd < best_d:
+                    best_d = gd
+                    best = (idx, (p1, p0) if rev else (p0, p1))
+        idx, pair = best
+        picked.pop(idx)
+        ordered.append(pair)
+        cur_rc = pair[1]
+    return ordered
 
 
 def plan_coverage(
@@ -973,7 +969,7 @@ def plan_coverage(
     display_pgm: str = None,
     leg_clearance_m: float = 0.175,
 ) -> dict:
-    """Compute perimeter + boustrophedon coverage waypoints avoiding walls, Keep-Outs, and legs."""
+    """Compute kinematic perimeter, boustrophedon stripes, shortest transits, and leg-maze probes."""
     if not selected_zones:
         return {
             "waypoints": [],
@@ -987,6 +983,16 @@ def plan_coverage(
                 "zone_count": 0,
             },
         }
+
+    kin = load_kinematics() if load_kinematics else {}
+    d_front_x = float(kin.get("d_front_x", NEATO_FRONT_X))
+    d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
+    d_rear_r = float(kin.get("d_rear_r", NEATO_REAR_R))
+    d_corner_swing_r = math.hypot(d_front_x, d_half_w)
+    wall_gap_m = 0.020
+    wall_offset_m = d_half_w + wall_gap_m
+    inside_backup_m = round(max(0.060, d_corner_swing_r + 0.015 - (d_front_x + 0.015)), 3)
+    outside_backup_max_m = round(d_front_x + 0.045, 3)
 
     res = float(meta["resolution"])
     ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
@@ -1012,102 +1018,83 @@ def plan_coverage(
             free = free & (ko >= 230)
 
     clearance_cells = max(1, int(round(wall_clearance_m / res)))
-    edge_cells = max(1.0, float(edge_clearance_m) / res)
+    edge_box_r = max(1, int(round((wall_offset_m - 0.5 * res) / res)))
+    inside_shift_cells = max(0.0, (wall_offset_m / res) - (edge_box_r + 0.5))
     leg_cells = max(1.0, float(leg_clearance_m) / res)
+    leg_tight_cells = max(2.8, (d_half_w - 0.020) / res)
     start_rc = (
         h - 1 - int(round((float(start_xy[1]) - oy) / res)),
         int(round((float(start_xy[0]) - ox) / res)),
     )
-    safe_walls = _keep_reachable_component(_disk_erosion(free, clearance_cells), start_rc)
-    edge_safe_walls = _keep_reachable_component(_disk_erosion(free, edge_cells), start_rc)
-    leg_blocked = _disk_dilation(legs_occ, leg_cells) if np.any(legs_occ) else np.zeros_like(free, dtype=bool)
+
+    # Separate solid walls/large furniture (>= 0.14 m2) from small chair/table legs so tight leg-maze corridors stay navigable
+    raw_obs = ~free
+    obs_vis = np.zeros_like(raw_obs, dtype=bool)
+    solid_obs = np.zeros_like(raw_obs, dtype=bool)
+    small_obs = legs_occ.copy()
+    oy_xs = np.where(raw_obs)
+    for r0, c0 in zip(oy_xs[0].tolist(), oy_xs[1].tolist()):
+        if obs_vis[r0, c0]:
+            continue
+        comp = [(r0, c0)]
+        obs_vis[r0, c0] = True
+        q_obs = deque([(r0, c0)])
+        while q_obs:
+            cr, cc = q_obs.popleft()
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    nr, nc = cr + dr, cc + dc
+                    if 0 <= nr < h and 0 <= nc < w and raw_obs[nr, nc] and not obs_vis[nr, nc]:
+                        obs_vis[nr, nc] = True
+                        comp.append((nr, nc))
+                        q_obs.append((nr, nc))
+        dst = solid_obs if (len(comp) * res * res >= 0.14) else small_obs
+        for cr, cc in comp:
+            dst[cr, cc] = True
+
+    free_solid = ~solid_obs
+    safe_walls = _keep_reachable_component(_disk_erosion(free_solid, clearance_cells), start_rc)
+    edge_safe_walls = _keep_reachable_component(_box_erosion(free_solid, edge_box_r), start_rc)
+    leg_blocked = _disk_dilation(small_obs, leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
+    leg_tight_blocked = _disk_dilation(small_obs, leg_tight_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
     safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
     edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
-    corner_safe = _keep_reachable_component(_disk_erosion(free, 4.5) & (~leg_blocked), start_rc)
+    safe_leg = _keep_reachable_component(safe_walls & (~leg_tight_blocked), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
-    edge_stride = max(4, int(round(0.35 / res)))
-    max_seg_cells = max(4, int(round(1.6 / res)))
 
-    raw_points = []
-    zone_raw_map = []
-    total_cleanable_cells = 0
-    cur_xy = (float(start_xy[0]), float(start_xy[1]))
-
-    for z in _order_zones_nearest(selected_zones, start_xy):
-        z_mask = _rasterize_polygon(z["polygon"], w, h, res, ox, oy)
-        cleanable = safe & z_mask
-        edge_cleanable = edge_safe & z_mask
-        cells = int(np.count_nonzero(cleanable | edge_cleanable))
-        if cells == 0:
-            continue
-        total_cleanable_cells += cells
-
-        edge_loop = []
-        edge_entry = None
-        zone_edge_pts = []
-        furniture_loops = []
-        if perimeter_pass and np.any(edge_cleanable):
-            ref_r = h - 1 - int(round((cur_xy[1] - oy) / res))
-            ref_c = int(round((cur_xy[0] - ox) / res))
-            edge_loop = _extract_edge_loop(edge_cleanable, (ref_r, ref_c), stride_cells=edge_stride)
-            edge_loop = _offset_edge_loop_from_walls(edge_loop, wall_occ, edge_safe, z_mask, shift_cells=0.40)
-            edge_loop = _relax_tight_edge_corners(edge_loop, corner_safe, edge_safe, z_mask)
-            edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy, res, ox, oy, h, w, z_mask=z_mask)
-            for pr, pc in edge_loop:
-                zone_edge_pts.append((float(pr), float(pc), z["id"], z["name"], "edge"))
-            raw_floops = _extract_furniture_loops(edge_safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
-            if not raw_floops:
-                raw_floops = _extract_furniture_loops(safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
-            if not raw_floops:
-                raw_floops = _extract_furniture_loops(edge_safe_walls & z_mask, z_mask, ox, oy, res, h, stride_cells=6, min_area_m2=0.18)
-            for fl in raw_floops:
-                fl = _offset_edge_loop_from_walls(fl, wall_occ, edge_safe, z_mask, shift_cells=0.35)
-                best_k = min(range(max(1, len(fl) - 1)), key=lambda i: (fl[i][0] - ref_r) ** 2 + (fl[i][1] - ref_c) ** 2)
-                if len(fl) > 2 and math.hypot(fl[0][0] - fl[-1][0], fl[0][1] - fl[-1][1]) < 1.5:
-                    ring_open = fl[:-1]
-                    rot = ring_open[best_k:] + ring_open[:best_k] + [ring_open[best_k]]
-                else:
-                    rot = fl
-                clean_fl = []
-                for rr, cc in rot:
-                    iri = min(h - 1, max(0, int(round(rr))))
-                    ici = min(w - 1, max(0, int(round(cc))))
-                    if leg_blocked[iri, ici]:
-                        snap = _nearest_true_rc(edge_safe, (rr, cc))
-                        if snap is not None:
-                            rr, cc = float(snap[0]), float(snap[1])
-                    clean_fl.append((rr, cc, z["id"], z["name"], "edge"))
-                furniture_loops.append(clean_fl)
-
-        zone_stripe_pts = []
-        sweep_info = {"angle_deg": 0.0, "num_runs": 0, "u_turns": 0}
-        if np.any(cleanable):
-            cur_rc = (
-                h - 1 - int(round((cur_xy[1] - oy) / res)),
-                int(round((cur_xy[0] - ox) / res)),
-            )
-            chosen = _choose_min_turn_stripes(cleanable, safe, z["polygon"], lane_step, cur_rc, res, ox, oy, h, leg_blocked=leg_blocked)
-            for rr, cc in chosen["pts"]:
-                zone_stripe_pts.append((rr, cc, z["id"], z["name"], "stripe"))
-            sweep_info = {
-                "angle_deg": chosen["angle_deg"],
-                "num_runs": chosen["num_runs"],
-                "u_turns": chosen["u_turns"],
-            }
-
-        for pt in zone_edge_pts + [p for fl in furniture_loops for p in fl] + zone_stripe_pts:
-            if (
-                not raw_points
-                or pt[4] != raw_points[-1][4]
-                or abs(pt[0] - raw_points[-1][0]) > 0.2
-                or abs(pt[1] - raw_points[-1][1]) > 0.2
-            ):
-                raw_points.append(pt)
-        if zone_stripe_pts:
-            cur_xy = (ox + zone_stripe_pts[-1][1] * res, oy + (h - 1 - zone_stripe_pts[-1][0]) * res)
-        elif edge_entry:
-            cur_xy = (edge_entry["x"], edge_entry["y"])
-        zone_raw_map.append((z, edge_entry, zone_edge_pts, furniture_loops, zone_stripe_pts, sweep_info))
+    # Order zones by actual shortest walkable distance on edge_safe
+    remaining_zones = list(selected_zones)
+    ordered_zones = []
+    order_rc = start_rc
+    while remaining_zones:
+        dmap = _dijkstra_dist_map(edge_safe, order_rc)
+        best_idx = 0
+        best_d = 1e18
+        best_exit = order_rc
+        for zi, z in enumerate(remaining_zones):
+            z_m = _rasterize_polygon(z["polygon"], w, h, res, ox, oy)
+            zm = edge_safe & z_m
+            if not np.any(zm):
+                zm = safe_leg & z_m
+            zr, zc = np.where(zm)
+            if len(zr) == 0:
+                cx, cy = _poly_centroid(z["polygon"])
+                cand_d = 1e9 + math.hypot((cx - ox) / res - order_rc[1], (h - 1 - (cy - oy) / res) - order_rc[0])
+                cand_exit = order_rc
+            else:
+                dists = dmap[zr, zc]
+                mi = int(np.argmin(dists))
+                cand_d = float(dists[mi]) if math.isfinite(dists[mi]) else 1e8
+                cand_exit = (int(zr[mi]), int(zc[mi]))
+            if cand_d < best_d:
+                best_d = cand_d
+                best_idx = zi
+                best_exit = cand_exit
+        chosen_z = remaining_zones.pop(best_idx)
+        ordered_zones.append(chosen_z)
+        order_rc = best_exit
 
     def _to_world_wps(pts_list: list) -> list:
         out_wps = []
@@ -1126,87 +1113,199 @@ def plan_coverage(
             out_wps.append({"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": phase})
         return out_wps
 
-    preview_wps = _to_world_wps(raw_points)
-    edge_count = sum(1 for wp in preview_wps if wp["phase"] == "edge")
-    stripe_wps = [wp for wp in preview_wps if wp["phase"] == "stripe"]
-
     zone_plans = []
+    segments = []
+    stripe_wps_all = []
+    edge_count_all = 0
     total_runs = 0
     total_turns = 0
     total_furniture_loops = 0
-    segments = []
+    total_cleanable_cells = 0
     est_len = 0.0
+    transit_len = 0.0
     prev_rc = None
+    cur_rc = start_rc
 
-    def _emit_routed_chain(pts_rc: list, nav_mask: np.ndarray, phase: str):
-        nonlocal est_len, prev_rc
-        for rr, cc in pts_rc:
-            cur = (float(rr), float(cc))
-            if prev_rc is not None and math.hypot(cur[0] - prev_rc[0], cur[1] - prev_rc[1]) > 0.25:
-                if _line_clear_on_mask(nav_mask, prev_rc, cur):
-                    chain = [prev_rc, cur]
-                else:
-                    chain = _route_on_mask(nav_mask, prev_rc, cur)
-                for a_rc, b_rc in zip(chain[:-1], chain[1:]):
-                    x1 = round(ox + a_rc[1] * res, 3)
-                    y1 = round(oy + (h - 1 - a_rc[0]) * res, 3)
-                    x2 = round(ox + b_rc[1] * res, 3)
-                    y2 = round(oy + (h - 1 - b_rc[0]) * res, 3)
-                    seg_len = math.hypot(x2 - x1, y2 - y1)
-                    if seg_len > 0.01:
-                        segments.append([[x1, y1], [x2, y2], phase])
-                        est_len += seg_len
-            prev_rc = cur
+    def _emit_segment(a_rc: tuple, b_rc: tuple, nav_mask: np.ndarray, phase: str, zid: str = "", wp_seq: int = -1):
+        nonlocal est_len, transit_len, prev_rc
+        if math.hypot(b_rc[0] - a_rc[0], b_rc[1] - a_rc[1]) <= 0.25:
+            prev_rc = b_rc
+            return
+        if _line_clear_on_mask(nav_mask, a_rc, b_rc):
+            chain = [a_rc, b_rc]
+        else:
+            chain = _route_on_mask(nav_mask, a_rc, b_rc)
+        for p1, p2 in zip(chain[:-1], chain[1:]):
+            x1 = round(ox + p1[1] * res, 3)
+            y1 = round(oy + (h - 1 - p1[0]) * res, 3)
+            x2 = round(ox + p2[1] * res, 3)
+            y2 = round(oy + (h - 1 - p2[0]) * res, 3)
+            seg_len = math.hypot(x2 - x1, y2 - y1)
+            if seg_len > 0.01:
+                segments.append([[x1, y1], [x2, y2], phase, zid, wp_seq])
+                est_len += seg_len
+                if phase == "transit":
+                    transit_len += seg_len
+        prev_rc = b_rc
 
-    for z, edge_entry, z_edge, floops, z_stripes, s_info in zone_raw_map:
-        total_runs += int(s_info["num_runs"])
-        total_turns += int(s_info["u_turns"])
-        total_furniture_loops += len(floops)
+    for z in ordered_zones:
+        z_mask = _rasterize_polygon(z["polygon"], w, h, res, ox, oy)
+        cleanable = safe & z_mask
+        edge_cleanable = edge_safe_walls & z_mask
+        cells = int(np.count_nonzero(cleanable | edge_cleanable | (safe_leg & z_mask)))
+        if cells == 0:
+            continue
+        total_cleanable_cells += cells
 
-        if z_edge:
-            ed_rc = [(p[0], p[1]) for p in z_edge]
-            if prev_rc is not None and ed_rc:
-                tchain = _route_on_mask(edge_safe, prev_rc, ed_rc[0])
-                _emit_routed_chain(tchain[1:], edge_safe, "transit")
-            _emit_routed_chain(ed_rc, edge_safe, "edge")
+        z_edge = []
+        edge_entry = None
+        floops = []
+        covered_zone = np.zeros_like(free, dtype=bool)
+        if perimeter_pass and np.any(edge_cleanable):
+            edge_loop = _extract_edge_loop(edge_cleanable, cur_rc, inside_shift_cells=inside_shift_cells)
+            if edge_loop:
+                z_edge = [(float(pr), float(pc), z["id"], z["name"], "edge") for pr, pc in edge_loop]
+                cur_xy_for_entry = (ox + cur_rc[1] * res, oy + (h - 1 - cur_rc[0]) * res)
+                edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy_for_entry, res, ox, oy, h, w)
+                cur_rc = (edge_loop[-1][0], edge_loop[-1][1])
+
+            raw_floops = _extract_furniture_loops(
+                edge_cleanable, z_mask, res, inside_shift_cells=inside_shift_cells, min_area_m2=0.18
+            )
+            rem_fl = list(raw_floops)
+            while rem_fl:
+                dmap = _dijkstra_dist_map(edge_safe, cur_rc)
+                best_fi = 0
+                best_d = 1e18
+                for fi, fl in enumerate(rem_fl):
+                    for pt in fl[:-1]:
+                        pr, pc = int(round(pt[0])), int(round(pt[1]))
+                        gd = float(dmap[pr, pc]) if (0 <= pr < h and 0 <= pc < w and math.isfinite(dmap[pr, pc])) else (
+                            math.hypot(pt[0] - cur_rc[0], pt[1] - cur_rc[1]) + 25.0
+                        )
+                        if gd < best_d:
+                            best_d = gd
+                            best_fi = fi
+                rot = _rotate_closed_loop(rem_fl.pop(best_fi), cur_rc)
+                clean_fl = []
+                for rr, cc in rot:
+                    iri = min(h - 1, max(0, int(round(rr))))
+                    ici = min(w - 1, max(0, int(round(cc))))
+                    if leg_blocked[iri, ici]:
+                        snap = _nearest_true_rc(edge_safe, (rr, cc))
+                        if snap is not None:
+                            rr, cc = float(snap[0]), float(snap[1])
+                    clean_fl.append((float(rr), float(cc), z["id"], z["name"], "edge"))
+                if len(clean_fl) >= 4:
+                    floops.append(clean_fl)
+                    cur_rc = (clean_fl[-1][0], clean_fl[-1][1])
+
+        zone_stripe_pts = []
+        ordered_runs = []
+        sweep_info = {"angle_deg": 0.0, "num_runs": 0, "u_turns": 0}
+        angles = _room_orthogonal_angles(z["polygon"], res, ox, oy, h)
+        if np.any(cleanable):
+            chosen = _choose_min_turn_stripes(
+                cleanable, safe, z["polygon"], lane_step, cur_rc, res, ox, oy, h, leg_blocked=leg_blocked
+            )
+            ordered_runs = list(chosen.get("runs") or [])
+            for a_pt, b_pt in ordered_runs:
+                _stamp_segment(covered_zone, a_pt, b_pt, brush_r=2.5)
+            sweep_info = {
+                "angle_deg": chosen["angle_deg"],
+                "num_runs": chosen["num_runs"],
+                "u_turns": chosen["u_turns"],
+            }
+
+        # Stamp edge and furniture passes as covered before probing narrow leg-maze aisles
+        for i in range(len(z_edge) - 1):
+            _stamp_segment(covered_zone, (z_edge[i][0], z_edge[i][1]), (z_edge[i + 1][0], z_edge[i + 1][1]), brush_r=2.5)
         for fl in floops:
-            fl_rc = [(p[0], p[1]) for p in fl]
-            if prev_rc is not None and fl_rc:
-                tchain = _route_on_mask(edge_safe, prev_rc, fl_rc[0])
-                _emit_routed_chain(tchain[1:], edge_safe, "transit")
-            _emit_routed_chain(fl_rc, edge_safe, "edge")
-        if z_stripes:
-            st_rc = [(p[0], p[1]) for p in z_stripes]
+            for i in range(len(fl) - 1):
+                _stamp_segment(covered_zone, (fl[i][0], fl[i][1]), (fl[i + 1][0], fl[i + 1][1]), brush_r=2.5)
+
+        probe_start = ordered_runs[-1][1] if ordered_runs else cur_rc
+        leg_probes = _plan_leg_maze_probes(safe_leg, z_mask, small_obs, covered_zone, angles, probe_start)
+        if leg_probes:
+            ordered_runs.extend(leg_probes)
+            sweep_info["num_runs"] += len(leg_probes)
+            sweep_info["u_turns"] += len(leg_probes)
+
+        for a_pt, b_pt in ordered_runs:
+            zone_stripe_pts.append((a_pt[0], a_pt[1], z["id"], z["name"], "stripe"))
+            zone_stripe_pts.append((b_pt[0], b_pt[1], z["id"], z["name"], "stripe"))
+        if zone_stripe_pts:
+            cur_rc = (zone_stripe_pts[-1][0], zone_stripe_pts[-1][1])
+
+        # Emit segments with transit vs active sweep separation
+        if z_edge:
             if prev_rc is not None:
-                tchain = _route_on_mask(edge_safe, prev_rc, st_rc[0])
-                _emit_routed_chain(tchain[1:], edge_safe, "transit")
-            _emit_routed_chain(st_rc, safe, "stripe")
+                _emit_segment(prev_rc, (z_edge[0][0], z_edge[0][1]), edge_safe, "transit", z["id"])
+            else:
+                prev_rc = (z_edge[0][0], z_edge[0][1])
+            for i in range(len(z_edge) - 1):
+                _emit_segment((z_edge[i][0], z_edge[i][1]), (z_edge[i + 1][0], z_edge[i + 1][1]), edge_safe, "edge", z["id"], i + 1)
+
+        for fl in floops:
+            if prev_rc is not None:
+                _emit_segment(prev_rc, (fl[0][0], fl[0][1]), edge_safe, "transit", z["id"])
+            else:
+                prev_rc = (fl[0][0], fl[0][1])
+            for i in range(len(fl) - 1):
+                _emit_segment((fl[i][0], fl[i][1]), (fl[i + 1][0], fl[i + 1][1]), edge_safe, "edge", z["id"], i + 1)
+
+        for ri, (a_pt, b_pt) in enumerate(ordered_runs):
+            is_probe = ri >= len(ordered_runs) - len(leg_probes)
+            nav_m = safe_leg if is_probe else safe
+            if prev_rc is not None:
+                jump_d = math.hypot(a_pt[0] - prev_rc[0], a_pt[1] - prev_rc[1])
+                if jump_d > 0.25:
+                    j_phase = "transit" if (is_probe or jump_d > 1.85 * lane_step or not _line_clear_on_mask(nav_m, prev_rc, a_pt)) else "stripe"
+                    _emit_segment(prev_rc, a_pt, nav_m, j_phase, z["id"])
+            _emit_segment(a_pt, b_pt, nav_m, "stripe", z["id"], 2 * ri + 1)
+
+        edge_world = _annotate_edge_corners(_to_world_wps(z_edge), inside_backup_m, outside_backup_max_m)
+        floop_world = [
+            _annotate_edge_corners(_to_world_wps(fl), inside_backup_m, outside_backup_max_m) for fl in floops
+        ]
+        stripe_world = _to_world_wps(zone_stripe_pts)
+
+        edge_count_all += len(edge_world) + sum(len(fl) for fl in floop_world)
+        stripe_wps_all.extend(stripe_world)
+        total_runs += int(sweep_info["num_runs"])
+        total_turns += int(sweep_info["u_turns"])
+        total_furniture_loops += len(floop_world)
 
         zone_plans.append({
             "zone_id": z["id"],
             "zone_name": z["name"],
             "polygon": z["polygon"],
             "edge_entry": edge_entry,
-            "edge_waypoints": _to_world_wps(z_edge),
-            "furniture_edge_waypoints": [_to_world_wps(fl) for fl in floops],
-            "sweep_angle_deg": s_info["angle_deg"],
-            "run_count": s_info["num_runs"],
-            "turn_count": s_info["u_turns"],
-            "stripe_waypoints": _to_world_wps(z_stripes),
+            "edge_waypoints": edge_world,
+            "furniture_edge_waypoints": floop_world,
+            "sweep_angle_deg": sweep_info["angle_deg"],
+            "run_count": sweep_info["num_runs"],
+            "turn_count": sweep_info["u_turns"],
+            "leg_probe_count": len(leg_probes),
+            "inside_corners": sum(1 for wp in edge_world + [w for fl in floop_world for w in fl] if wp.get("corner") == "inside"),
+            "outside_corners": sum(1 for wp in edge_world + [w for fl in floop_world for w in fl] if wp.get("corner") == "outside"),
+            "stripe_waypoints": stripe_world,
         })
 
     return {
-        "waypoints": stripe_wps,
+        "waypoints": stripe_wps_all,
         "zone_plans": zone_plans,
         "segments": segments,
         "stats": {
-            "waypoint_count": len(stripe_wps),
-            "edge_waypoint_count": edge_count,
+            "waypoint_count": len(stripe_wps_all),
+            "edge_waypoint_count": edge_count_all,
             "edge_entry_count": sum(1 for zp in zone_plans if zp["edge_entry"] is not None),
             "furniture_loop_count": total_furniture_loops,
             "total_runs": total_runs,
             "total_turns": total_turns,
+            "leg_probe_runs": sum(zp.get("leg_probe_count", 0) for zp in zone_plans),
             "est_length_m": round(est_len, 2),
+            "transit_length_m": round(transit_len, 2),
             "cleanable_area_m2": round(total_cleanable_cells * res * res, 2),
             "zone_count": len(zone_plans),
         },
