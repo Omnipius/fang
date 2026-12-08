@@ -3025,7 +3025,7 @@ class NeatoDriver(Node):
         bmask = int(self.last_bump_event_mask)
 
         dyaw = 0.0
-        if not is_snag and (bmask & 48) == 0 and front_min > (t_front + 0.07) and consec_collisions <= 2:
+        if not is_snag and (bmask & 48) == 0 and front_min > (t_front + 0.07) and consec_collisions <= 3:
             seg_yaw = math.atan2(y - ls_xy[1], x - ls_xy[0]) if (ls_xy and math.hypot(x - ls_xy[0], y - ls_xy[1]) > 0.05) else None
             rel_yaw = wrap_angle(float(self.amcl_pose[2]) - seg_yaw) if seg_yaw is not None else 0.0
             if (bmask & 12) and not (bmask & 3):
@@ -3044,6 +3044,11 @@ class NeatoDriver(Node):
                 f"[BUMPER_NUDGE] Grazing tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
                 f"-> heading trim {math.degrees(dyaw):+.1f}deg"
             )
+            if consec_collisions >= 2:
+                self.move_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_move_m(-0.045, 0.06)
+                self._wait_motion_ev(self.move_done_ev, 2.5)
             self.rotate_done_ev.clear()
             self.stalled_ev.clear()
             self._send_line(f"#ROTATE_REL {dyaw:.4f}")
@@ -3054,8 +3059,9 @@ class NeatoDriver(Node):
                 return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
             self._wait_fresh_scan(timeout=1.5)
             if ls_xy:
-                hold_m = 0.25 if consec_collisions >= 2 else 0.0
-                lat_m = (0.015 if dyaw > 0.0 else -0.015) if consec_collisions >= 2 else 0.0
+                hold_m = 0.35 if consec_collisions == 1 else (0.55 if consec_collisions == 2 else 0.75)
+                lat_mag = 0.025 if consec_collisions == 1 else (0.055 if consec_collisions == 2 else 0.090)
+                lat_m = lat_mag if dyaw > 0.0 else -lat_mag
                 pts2 = self._build_stripe_line_path(
                     ls_xy,
                     (x, y),
@@ -3083,7 +3089,13 @@ class NeatoDriver(Node):
             not is_snag
             and self.motion_profile in ("clean", "edge")
             and not has_yaw
-            and math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.35
+            and (
+                math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.14
+                or (
+                    math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.35
+                    and (front_min <= (t_front + 0.08) or (bmask & 6) == 6)
+                )
+            )
         ):
             self.get_logger().info("Clean/edge bumper wall-stop reached")
             time.sleep(0.25)
