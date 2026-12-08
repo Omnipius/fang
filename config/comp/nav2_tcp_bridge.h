@@ -41,6 +41,8 @@ inline float wall_sensor_zero_mm = DEFAULT_WALL_SENSOR_ZERO_MM;
 inline float turret_to_front_m() { return d_front_x - laser_x_offset; }
 inline float turret_to_fcorner_m() { return hypotf(turret_to_front_m(), d_half_w); }
 static constexpr float MAX_LIN_VEL = 0.22f;
+static constexpr float CLEAN_MAX_LIN_VEL = 0.14f;
+static constexpr float EDGE_MAX_LIN_VEL = 0.12f;
 static constexpr float MAX_ANG_VEL = 0.75f;
 static constexpr float MAX_LIN_ACCEL = 0.14f;
 static constexpr float MAX_ANG_ACCEL = 0.42f;
@@ -100,6 +102,12 @@ inline bool auto_mode = false;
 inline bool passive_mode = false;
 inline CtrlMode ctrl_mode = MODE_IDLE;
 inline MotionProfile motion_profile = PROFILE_TRANSIT;
+
+inline float profile_max_lin_vel() {
+  if (motion_profile == PROFILE_EDGE) return EDGE_MAX_LIN_VEL;
+  if (motion_profile == PROFILE_CLEAN) return CLEAN_MAX_LIN_VEL;
+  return MAX_LIN_VEL;
+}
 inline UartWait wait_state = WAIT_NONE;
 inline uint32_t wait_sent_ms = 0;
 inline bool need_sensors = false;
@@ -1471,14 +1479,15 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             }
           }
         } else {
+          float prof_max_v = profile_max_lin_vel();
           float L_eff = fmaxf(0.16f, hypotf(lx, ly));
           float kappa = (2.0f * ly) / (L_eff * L_eff);
-          v_t = MAX_LIN_VEL / (1.0f + 1.8f * fabsf(kappa) + 1.5f * fmaxf(0.0f, cte - 0.06f));
+          v_t = prof_max_v / (1.0f + 1.8f * fabsf(kappa) + 1.5f * fmaxf(0.0f, cte - 0.06f));
           float min_v_goal = (d_goal < 0.25f) ? 0.035f : 0.06f;
           if (d_goal < 0.55f) {
             v_t = fminf(v_t, fmaxf(min_v_goal, 0.34f * d_goal + 0.020f));
           }
-          v_t = clampf(v_t, min_v_goal, MAX_LIN_VEL);
+          v_t = clampf(v_t, min_v_goal, prof_max_v);
           float max_fwd_w = is_clean_mode ? 0.40f : 0.50f;
           w_t = clampf(v_t * kappa, -max_fwd_w, max_fwd_w);
           float front_box_x = 9.9f;
@@ -1562,7 +1571,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 } else {
                   w_t = clampf(0.55f * w_t + 0.45f * w_wall, -0.35f, 0.35f);
                 }
-                v_t = clampf(v_t, 0.08f, 0.14f);
+                v_t = clampf(v_t, 0.08f, EDGE_MAX_LIN_VEL);
                 prev_edge_gap_m = gap_m;
               } else {
                 prev_edge_gap_m = -1.0f;
@@ -1576,7 +1585,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     w_t = fmaxf(w_t, 0.28f);
                     v_t = fminf(v_t, 0.08f);
                   } else {
-                    v_t = clampf(v_t, 0.08f, 0.14f);
+                    v_t = clampf(v_t, 0.08f, EDGE_MAX_LIN_VEL);
                   }
                 } else if (fr_intrude) {
                   w_t = fmaxf(w_t, 0.28f);
@@ -1599,7 +1608,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 : lds_front_m;
 
             if (eff_front < slow_start) {
-              float cap = clampf(0.06f + 0.65f * (eff_front - front_stop), 0.06f, MAX_LIN_VEL);
+              float cap = clampf(0.06f + 0.65f * (eff_front - front_stop), 0.06f, prof_max_v);
               if (v_t > cap) v_t = cap;
             }
             if (clean_prof && eff_front < 0.54f) {
@@ -1736,7 +1745,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       if (!edge_corner_turning) {
         if (has_wall) {
           w_t = clampf(2.2f * (0.020f - gap_m) + 1.4f * angle_err, -0.32f, 0.32f);
-          v_t = (front_min < 0.46f || d_fcorner < 0.36f) ? 0.09f : 0.14f;
+          v_t = (front_min < 0.46f || d_fcorner < 0.36f) ? 0.09f : EDGE_MAX_LIN_VEL;
           horizon_s = 1.80f;
           if (front_min < 0.60f) {
             horizon_s = fminf(horizon_s, fmaxf(0.65f, (front_min - 0.26f) / fmaxf(0.06f, v_t)));
@@ -2355,7 +2364,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     bool skip_scan_now = false;
     if (ctrl_mode == MODE_PATH && wheels_moving && !lds_pre_straight_sent) {
       // Lock generous straight-ahead glide (w=0, dL==dR) right before the ~700ms UART scan pause so Neato never decelerates/brakes mid-scan.
-      float v_glide = clampf(v_cmd, 0.06f, MAX_LIN_VEL);
+      float v_glide = clampf(v_cmd, 0.06f, profile_max_lin_vel());
       float front_lim = (lds_front_m < 2.0f) ? fmaxf(0.0f, lds_front_m - turret_to_front_m() - 0.08f) : 2.0f;
       float safe_dist = fminf(fmaxf(0.0f, d_goal_cur - 0.06f), front_lim);
       if (safe_dist < 0.16f) {

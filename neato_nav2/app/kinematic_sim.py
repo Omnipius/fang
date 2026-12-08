@@ -260,13 +260,14 @@ class _KinematicRunner:
                     mag = _clamp(0.85 * abs(herr), 0.07, 0.34 if profile in ("edge", "clean") else 0.40)
                     wt = mag if herr >= 0.0 else -mag
             else:
+                prof_max_v = 0.12 if profile == "edge" else (0.14 if profile == "clean" else 0.22)
                 l_eff = max(0.18, math.hypot(lx, ly))
                 kappa = (2.0 * ly) / (l_eff * l_eff)
-                vt = 0.22 / (1.0 + 1.8 * abs(kappa) + 1.5 * max(0.0, cte - 0.06))
+                vt = prof_max_v / (1.0 + 1.8 * abs(kappa) + 1.5 * max(0.0, cte - 0.06))
                 min_v = 0.035 if d_goal < 0.25 else 0.06
                 if d_goal < 0.55:
                     vt = min(vt, max(min_v, 0.34 * d_goal + 0.020))
-                vt = _clamp(vt, min_v, 0.22)
+                vt = _clamp(vt, min_v, prof_max_v)
                 max_w = 0.40 if profile in ("edge", "clean") else 0.50
                 wt = _clamp(vt * kappa, -max_w, max_w)
             self._step_dynamics(vt, wt, dt=0.10)

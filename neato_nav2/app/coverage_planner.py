@@ -1531,7 +1531,9 @@ def plan_coverage(
     for z in ordered_zones:
         z_mask = _rasterize_polygon(z["polygon"], w, h, res, ox, oy)
         cleanable = safe & z_mask
-        edge_cleanable = edge_safe_walls & z_mask
+        edge_cleanable = _box_erosion(free_solid & z_mask, edge_box_r) & edge_safe_walls
+        if not np.any(edge_cleanable):
+            edge_cleanable = edge_safe_walls & z_mask
         cells = int(np.count_nonzero(cleanable | edge_cleanable | (safe_leg & z_mask)))
         if cells == 0:
             continue
@@ -1631,16 +1633,18 @@ def plan_coverage(
             cur_rc = (zone_stripe_pts[-1][0], zone_stripe_pts[-1][1])
 
         # Emit segments with transit vs active sweep separation; expand edge & furniture loops with exact kinematics
+        zone_edge_obs = raw_obs | (~z_mask)
+        zone_obs_dist_m = np.maximum(0.0, (_distance_from_obstacles(zone_edge_obs, max_dist=12.0) - 0.5) * res)
         raw_edge_world = _annotate_edge_corners(_to_world_wps(z_edge), inside_backup_m, outside_backup_max_m)
         edge_world = _expand_kinematic_edge_waypoints(
-            raw_edge_world, obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
+            raw_edge_world, zone_obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
         )
         raw_floop_world = [
             _annotate_edge_corners(_to_world_wps(fl), inside_backup_m, outside_backup_max_m) for fl in floops
         ]
         floop_world = [
             _expand_kinematic_edge_waypoints(
-                flw, obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
+                flw, zone_obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
             )
             for flw in raw_floop_world
         ]
