@@ -896,7 +896,10 @@ class CleanMissionRunner:
                 self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
             if tracker is not None and pose and len(pose) >= 3:
                 px, py, pth = float(pose[0]), float(pose[1]), float(pose[2])
-                cleaning_now = int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100
+                if vacuum or brush:
+                    cleaning_now = int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100
+                else:
+                    cleaning_now = bool(allow_eco)
                 tracker.record_pose(px, py, cleaning_now)
                 if cleaning_now:
                     tracker.stamp_pose(px, py, pth)
@@ -2015,7 +2018,8 @@ HTML_PAGE = """<!doctype html>
       <summary><span>Rooms (<span id="rooms_cnt">0</span>)</span><button class="sm" onclick="event.preventDefault();event.stopPropagation();resetRooms()">Merge All</button></summary>
       <div class="item" style="margin-top:6px"><label><input type="checkbox" id="rooms_select_all" onchange="toggleAllRooms(this.checked)"><strong>Select / Deselect All</strong></label></div>
       <div class="list" id="rooms_list" style="margin-top:5px"></div>
-      <div class="toolbar" style="margin-top:8px;margin-bottom:4px">
+      <div class="sub" style="margin-top:6px"><label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="quiet_test_cb" checked> Quiet Test (No Vac/Brush)</label></div>
+      <div class="toolbar" style="margin-top:6px;margin-bottom:4px">
         <button onclick="previewClean()">Preview Path</button>
         <button class="ok" onclick="startClean(false)">Clean Selected</button>
         <button class="primary" onclick="startClean(true)">Clean All</button>
@@ -2264,7 +2268,8 @@ async function previewClean() {
 }
 async function startClean(all) {
   const ids = all ? [] : Array.from(selectedRooms);
-  const res = await callApi('api/clean_zones', {zone_ids: ids, vacuum: true, brush: true, dock_after: true});
+  const quiet = !!document.getElementById('quiet_test_cb')?.checked;
+  const res = await callApi('api/clean_zones', {zone_ids: ids, vacuum: !quiet, brush: !quiet, dock_after: true});
   if (res.stats) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} pts`;
 }
 

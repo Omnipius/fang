@@ -204,6 +204,7 @@ class NeatoDriver(Node):
         self._chamfer_ev = threading.Event()
         self._chamfer_lock = threading.Lock()
         self._chamfer_scan = None
+        self._in_corner_maneuver = False
         self.kinematics = load_kinematics()
         self.motion_tracker = MotionQualityTracker(
             wall_sensor_zero_mm=float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
@@ -954,78 +955,82 @@ class NeatoDriver(Node):
         if not self.engaged or not self.auto_mode or not self.sock:
             return {"success": False, "message": "Engage robot first"}
 
-        kind_s = str(kind or "").strip().lower()
-        zero = float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
-        if kind_s == "inside":
-            t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
-            front_vals = [
-                self.last_ranges[d % 360]
-                for d in range(-10, 11)
-                if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14
-            ]
-            front_min = min(front_vals) if front_vals else 9.9
-            creep = front_min - (t_front + 0.014)
-            if 0.015 <= creep <= 0.085:
+        self._in_corner_maneuver = True
+        try:
+            kind_s = str(kind or "").strip().lower()
+            zero = float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
+            if kind_s == "inside":
+                t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+                front_vals = [
+                    self.last_ranges[d % 360]
+                    for d in range(-10, 11)
+                    if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14
+                ]
+                front_min = min(front_vals) if front_vals else 9.9
+                creep = front_min - (t_front + 0.014)
+                if 0.015 <= creep <= 0.085:
+                    self.move_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self.obstacle_ev.clear()
+                    self.bumper_ev.clear()
+                    self._send_line(f"#MOVE {min(0.055, creep):.3f} 0.06")
+                    self._wait_motion_ev(self.move_done_ev, 2.2, stop_on_obstacle=True)
+
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self.obstacle_ev.clear()
-                self.bumper_ev.clear()
-                self._send_line(f"#MOVE {min(0.055, creep):.3f} 0.06")
-                self._wait_motion_ev(self.move_done_ev, 2.2, stop_on_obstacle=True)
+                self._send_line(f"#MOVE -{max(0.04, min(0.14, float(backup_m))):.3f} 0.07")
+                st_b = self._wait_motion_ev(self.move_done_ev, 4.5)
+                if st_b in ("cancelled", "fault"):
+                    return {"success": False, "status": st_b}
 
-            self.move_done_ev.clear()
-            self.stalled_ev.clear()
-            self._send_line(f"#MOVE -{max(0.04, min(0.14, float(backup_m))):.3f} 0.07")
-            st_b = self._wait_motion_ev(self.move_done_ev, 4.5)
-            if st_b in ("cancelled", "fault"):
-                return {"success": False, "status": st_b}
+                self.rotate_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_line(f"#ROTATE {float(next_yaw):.4f} 0")
+                st_r = self._wait_motion_ev(self.rotate_done_ev, 6.0)
+                return {"success": st_r not in ("cancelled", "fault"), "kind": "inside", "status": st_r}
 
-            self.rotate_done_ev.clear()
-            self.stalled_ev.clear()
-            self._send_line(f"#ROTATE {float(next_yaw):.4f} 0")
-            st_r = self._wait_motion_ev(self.rotate_done_ev, 6.0)
-            return {"success": st_r not in ("cancelled", "fault"), "kind": "inside", "status": st_r}
+            if kind_s == "outside":
+                self.rotate_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_line(f"#ROTATE {float(next_yaw):.4f} 0")
+                st_r = self._wait_motion_ev(self.rotate_done_ev, 6.0)
+                if st_r in ("cancelled", "fault"):
+                    return {"success": False, "status": st_r}
 
-        if kind_s == "outside":
-            self.rotate_done_ev.clear()
-            self.stalled_ev.clear()
-            self._send_line(f"#ROTATE {float(next_yaw):.4f} 0")
-            st_r = self._wait_motion_ev(self.rotate_done_ev, 6.0)
-            if st_r in ("cancelled", "fault"):
-                return {"success": False, "status": st_r}
+                self.move_done_ev.clear()
+                self.stalled_ev.clear()
+                max_bk = max(0.06, min(0.24, float(backup_max_m)))
+                self._send_line(f"#MOVE -{max_bk:.3f} 0.06")
+                deadline = time.monotonic() + 5.0
+                saw_wall = (zero - 10.0) <= self.wall_sensor_mm <= (zero + 65.0)
+                res_st = "done"
+                while time.monotonic() < deadline:
+                    if self.goal_cancel_ev.is_set():
+                        self._send_line("#STOP_WHEELS")
+                        res_st = "cancelled"
+                        break
+                    if not self.engaged or self.wheel_drops:
+                        res_st = "fault"
+                        break
+                    if self.move_done_ev.wait(timeout=0.04):
+                        res_st = "move_done"
+                        break
+                    if self.stalled_ev.is_set():
+                        self.stalled_ev.clear()
+                        res_st = "stalled"
+                        break
+                    ws = self.wall_sensor_mm
+                    if (zero - 10.0) <= ws <= (zero + 65.0):
+                        saw_wall = True
+                    elif saw_wall and (ws < 0.0 or ws > (zero + 75.0)):
+                        self._send_line("#STOP_WHEELS")
+                        res_st = "corner_falloff"
+                        break
+                return {"success": res_st not in ("cancelled", "fault"), "kind": "outside", "status": res_st}
 
-            self.move_done_ev.clear()
-            self.stalled_ev.clear()
-            max_bk = max(0.06, min(0.24, float(backup_max_m)))
-            self._send_line(f"#MOVE -{max_bk:.3f} 0.06")
-            deadline = time.monotonic() + 5.0
-            saw_wall = (zero - 10.0) <= self.wall_sensor_mm <= (zero + 65.0)
-            res_st = "done"
-            while time.monotonic() < deadline:
-                if self.goal_cancel_ev.is_set():
-                    self._send_line("#STOP_WHEELS")
-                    res_st = "cancelled"
-                    break
-                if not self.engaged or self.wheel_drops:
-                    res_st = "fault"
-                    break
-                if self.move_done_ev.wait(timeout=0.04):
-                    res_st = "move_done"
-                    break
-                if self.stalled_ev.is_set():
-                    self.stalled_ev.clear()
-                    res_st = "stalled"
-                    break
-                ws = self.wall_sensor_mm
-                if (zero - 10.0) <= ws <= (zero + 65.0):
-                    saw_wall = True
-                elif saw_wall and (ws < 0.0 or ws > (zero + 75.0)):
-                    self._send_line("#STOP_WHEELS")
-                    res_st = "corner_falloff"
-                    break
-            return {"success": res_st not in ("cancelled", "fault"), "kind": "outside", "status": res_st}
-
-        return {"success": False, "message": f"Unknown corner kind: {kind}"}
+            return {"success": False, "message": f"Unknown corner kind: {kind}"}
+        finally:
+            self._in_corner_maneuver = False
 
     def _compute_dock_calibration(self, ranges: list) -> dict:
         cal = {
@@ -2504,6 +2509,7 @@ class NeatoDriver(Node):
                     dyaw = abs(float(res["dyaw_deg"]))
                     if (
                         was_reversing
+                        and not self._in_corner_maneuver
                         and float(res["best_err"]) < 0.080
                         and err_drop >= 0.035
                         and (dpos >= 0.09 or dyaw >= 15.0)

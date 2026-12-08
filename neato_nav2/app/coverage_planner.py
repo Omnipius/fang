@@ -363,14 +363,15 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
     if len(simp) < 3:
         simp = merged
 
-    # Ensure world-CCW for outer perimeter, world-CW for holes.
-    # Remember image Y points down: world (x = cx, y = -cy)
+    # Ensure world-CCW (area2_world > 0) for outer perimeter, world-CW (area2_world < 0) for holes.
+    # simp stores image corners (cx, cy) where world (wx = cx, wy = -cy).
     area2_world = sum(
-        (simp[(i + 1) % len(simp)][1] * simp[i][0] - simp[i][1] * simp[(i + 1) % len(simp)][0])
+        float(simp[i][0]) * (-float(simp[(i + 1) % len(simp)][1]))
+        - float(simp[(i + 1) % len(simp)][0]) * (-float(simp[i][1]))
         for i in range(len(simp))
     )
     want_ccw = not is_hole
-    if (want_ccw and area2_world < 0) or ((not want_ccw) and area2_world > 0):
+    if (want_ccw and area2_world < 0.0) or ((not want_ccw) and area2_world > 0.0):
         simp.reverse()
 
     # For world-CCW outer loop in image coords (clockwise in image coords, area2_world > 0):
@@ -445,10 +446,19 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
             out_rc.append((cr, cc))
 
     if len(out_rc) >= 3:
-        if math.hypot(out_rc[0][0] - out_rc[-1][0], out_rc[0][1] - out_rc[-1][1]) >= 0.4:
-            out_rc.append(out_rc[0])
+        # Final winding invariant check on (r, c) -> world (wx = c, wy = -r)
+        ring_chk = out_rc[:-1] if math.hypot(out_rc[0][0] - out_rc[-1][0], out_rc[0][1] - out_rc[-1][1]) < 0.4 else out_rc
+        a2_out = sum(
+            float(ring_chk[i][1]) * (-float(ring_chk[(i + 1) % len(ring_chk)][0]))
+            - float(ring_chk[(i + 1) % len(ring_chk)][1]) * (-float(ring_chk[i][0]))
+            for i in range(len(ring_chk))
+        )
+        if (want_ccw and a2_out < 0.0) or ((not want_ccw) and a2_out > 0.0):
+            out_rc = list(reversed(ring_chk))
         else:
-            out_rc[-1] = out_rc[0]
+            out_rc = list(ring_chk)
+        if len(out_rc) >= 3:
+            out_rc.append(out_rc[0])
     return out_rc
 
 
