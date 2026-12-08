@@ -62,6 +62,7 @@ enum CtrlMode {
 enum MotionProfile {
   PROFILE_TRANSIT = 0,
   PROFILE_CLEAN = 1,
+  PROFILE_EDGE = 2,
 };
 
 enum UartWait {
@@ -744,7 +745,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           int rL = -60, rR = -60, rS = 90;
           if (bmask & 48) {
             rL = -85; rR = -85; rS = 85;
-          } else if (motion_profile == PROFILE_CLEAN) {
+          } else if (motion_profile == PROFILE_CLEAN || motion_profile == PROFILE_EDGE) {
             rS = 85;
             if ((bmask & 3) && !(bmask & 12)) {
               rL = -35; rR = -20;
@@ -1318,7 +1319,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       float gx = path[path_len - 1].x;
       float gy = path[path_len - 1].y;
       float d_goal = hypotf(gx - mx, gy - my);
-      float arrive_r = (!path_has_yaw && motion_profile == PROFILE_CLEAN) ? 0.12f : 0.08f;
+      bool is_clean_mode = (motion_profile == PROFILE_CLEAN || motion_profile == PROFILE_EDGE);
+      float arrive_r = (!path_has_yaw && is_clean_mode) ? 0.12f : 0.08f;
       if (d_goal < arrive_r) {
         if (path_has_yaw) {
           float yaw_err = wrap_angle(path_final_yaw - mth);
@@ -1346,7 +1348,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           emit_frame("#E REACHED\x1A");
         }
       } else {
-        float base_la = (motion_profile == PROFILE_CLEAN)
+        float base_la = is_clean_mode
             ? clampf(0.24f + 0.35f * fabsf(v_cmd), 0.22f, 0.34f)
             : clampf(0.28f + 0.45f * fabsf(v_cmd), 0.26f, 0.42f);
         float cx = gx, cy = gy, cte = 0.0f;
@@ -1365,7 +1367,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
 
         if (rotating_in_place) {
           v_t = 0.0f;
-          float mag = (motion_profile == PROFILE_CLEAN)
+          float mag = is_clean_mode
               ? clampf(1.0f * fabsf(herr), 0.18f, 0.42f)
               : clampf(1.3f * fabsf(herr), 0.22f, 0.60f);
           w_t = (herr >= 0.0f) ? mag : -mag;
@@ -1406,8 +1408,16 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           }
           v_t = clampf(v_t, 0.08f, MAX_LIN_VEL);
           w_t = clampf(v_t * kappa, -MAX_ANG_VEL, MAX_ANG_VEL);
+          if (motion_profile == PROFILE_EDGE && d_goal > 0.30f && fabsf(herr) < 0.35f && cte < 0.15f && lds_front_m > 0.30f) {
+            if (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1200) &&
+                wall_sensor_mm >= 15.0f && wall_sensor_mm <= 115.0f) {
+              float gap_m = fmaxf(0.0f, (wall_sensor_mm - 28.0f) * 0.001f);
+              float w_wall = clampf(2.2f * (0.018f - gap_m), -0.20f, 0.24f);
+              w_t = clampf(w_t + w_wall, -MAX_ANG_VEL, MAX_ANG_VEL);
+            }
+          }
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
-            bool clean_prof = (motion_profile == PROFILE_CLEAN);
+            bool clean_prof = is_clean_mode;
             float front_stop = clean_prof ? 0.170f : 0.20f;
             float slow_start = clean_prof ? 0.42f : 0.34f;
             float half_w = clean_prof ? 0.155f : 0.175f;
@@ -1688,6 +1698,12 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     motion_profile = PROFILE_CLEAN;
     last_motion_ms = esphome::millis();
     emit_frame("#ACK PROFILE CLEAN\x1A");
+    return;
+  }
+  if (line == "#PROFILE EDGE") {
+    motion_profile = PROFILE_EDGE;
+    last_motion_ms = esphome::millis();
+    emit_frame("#ACK PROFILE EDGE\x1A");
     return;
   }
   if (starts_with(line, "#EDGE ")) {
@@ -2082,10 +2098,10 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
 
-  uint32_t analog_period = (ctrl_mode == MODE_DOCK_BACK)
+  uint32_t analog_period = (ctrl_mode == MODE_DOCK_BACK || motion_profile == PROFILE_EDGE)
       ? ANALOG_DOCK_INTERVAL_MS
       : ((ctrl_mode == MODE_EDGE) ? 150 : ANALOG_IDLE_INTERVAL_MS);
-  int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || ctrl_mode == MODE_EDGE) ? 1 : 2;
+  int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || ctrl_mode == MODE_EDGE || motion_profile == PROFILE_EDGE) ? 1 : 2;
   bool analog_due = (last_analog_ms == 0) ||
                     (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period));
   if (analog_due) {
@@ -2113,11 +2129,13 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       suppress_lds = true;
     }
   }
-  uint32_t lds_cd = LDS_COOLDOWN_MS;
-  if (motion_profile == PROFILE_CLEAN &&
-      (lds_front_m < 0.55f || lds_left_m < 0.38f || lds_right_m < 0.38f ||
-       (bumper_cooldown_ms > 0 && now_ms - bumper_cooldown_ms < 4000))) {
-    lds_cd = 1500;
+  bool congested = (lds_front_m < 0.85f || lds_left_m < 0.40f || lds_right_m < 0.40f);
+  bool contact_zone = (lds_front_m < 0.32f || (bumper_cooldown_ms > 0 && (now_ms - bumper_cooldown_ms) < 3500));
+  uint32_t lds_cd = 2100;
+  if (contact_zone) {
+    lds_cd = 1350;
+  } else if (congested) {
+    lds_cd = 900;
   }
   bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
                  (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= lds_cd));

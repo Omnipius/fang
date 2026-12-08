@@ -803,7 +803,8 @@ class NeatoDriver(Node):
         return inside
 
     def set_motion_profile(self, profile: str) -> dict:
-        prof = "clean" if str(profile).strip().lower() == "clean" else "transit"
+        p = str(profile).strip().lower()
+        prof = p if p in ("clean", "edge") else "transit"
         self.motion_profile = prof
         if self.sock and self.auto_mode:
             ack = self._handshake_cmd(f"#PROFILE {prof.upper()}", wait_s=1.5, expect="#ACK PROFILE")
@@ -1477,7 +1478,7 @@ class NeatoDriver(Node):
 
     def _build_stripe_line_path(self, line_start: tuple, goal_xy: tuple) -> list:
         """Build collision-checked rejoin polyline back onto intended stripe line (line_start -> goal_xy)."""
-        if self.motion_profile != "clean" or not line_start:
+        if self.motion_profile not in ("clean", "edge") or not line_start:
             return []
         sx, sy = float(line_start[0]), float(line_start[1])
         gx, gy = float(goal_xy[0]), float(goal_xy[1])
@@ -1509,6 +1510,7 @@ class NeatoDriver(Node):
         # Validate clearance at 0.05m steps against static map, keepout mask, and active bumper hits
         dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
         ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
+        min_wall_d = 0.165 if self.motion_profile == "edge" else 0.19
         for (ax, ay), (bx, by) in zip(cand[:-1], cand[1:]):
             slen = math.hypot(bx - ax, by - ay)
             n = max(2, int(math.ceil(slen / 0.05)))
@@ -1520,7 +1522,7 @@ class NeatoDriver(Node):
                 row = int(round((h - 1) - (wy - oy) / res))
                 if not (0 <= row < h and 0 <= col < w):
                     return []
-                if not free[row, col] or float(dmap[row, col]) < 0.19:
+                if not free[row, col] or float(dmap[row, col]) < min_wall_d:
                     return []
                 if self._is_world_keepout(wx, wy):
                     return []
@@ -1531,7 +1533,99 @@ class NeatoDriver(Node):
         dense = self._densify_path(cand, max_step=0.15, max_pts=90)
         if len(dense) >= 3 and math.hypot(dense[0][0] - rx, dense[0][1] - ry) < 0.08:
             dense = dense[1:]
+        if dense and self._path_blocked_by_scan(dense, lookahead_m=2.0)[0]:
+            return []
         return dense
+
+    def _path_blocked_by_scan(self, pts: list, lookahead_m: float = 1.25) -> tuple:
+        """Check whether live non-wall LIDAR hits block upcoming points along pts."""
+        if not pts or len(pts) < 2 or self._last_scan_ts <= 0 or (time.monotonic() - self._last_scan_ts) > 4.0:
+            return (False, 0.0, 0)
+        rx, ry, rth = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        smap = self._load_static_map()
+        dmap = smap["dist_map"] if smap is not None else None
+        ox, oy = (smap["ox"], smap["oy"]) if smap is not None else (0.0, 0.0)
+        res = float(smap["res"]) if smap is not None else 0.05
+        sh, sw = (smap["h"], smap["w"]) if smap is not None else (0, 0)
+
+        hits = []
+        for deg, r in enumerate(list(self.last_ranges)):
+            if not (0.16 <= r <= 1.45) or not math.isfinite(r):
+                continue
+            ang = rth + math.radians(deg)
+            hx = rx + r * math.cos(ang)
+            hy = ry + r * math.sin(ang)
+            if dmap is not None:
+                col = int(round((hx - ox) / res))
+                row = int(round((sh - 1) - (hy - oy) / res))
+                if 0 <= row < sh and 0 <= col < sw and float(dmap[row, col]) < 0.15:
+                    continue
+            hits.append((hx, hy))
+        if not hits:
+            return (False, 0.0, 0)
+
+        best_i = 0
+        best_proj = (float(pts[0][0]), float(pts[0][1]))
+        best_d2 = 1e9
+        for i in range(len(pts) - 1):
+            ax, ay = float(pts[i][0]), float(pts[i][1])
+            bx, by = float(pts[i + 1][0]), float(pts[i + 1][1])
+            vx, vy = bx - ax, by - ay
+            l2 = vx * vx + vy * vy
+            t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((rx - ax) * vx + (ry - ay) * vy) / l2))
+            px, py = ax + t * vx, ay + t * vy
+            d2 = (rx - px) * (rx - px) + (ry - py) * (ry - py)
+            if d2 < best_d2:
+                best_d2 = d2
+                best_i = i
+                best_proj = (px, py)
+
+        rem_poly = [best_proj] + [(float(p[0]), float(p[1])) for p in pts[best_i + 1 :]]
+        cum_s = [0.0]
+        for (ax, ay), (bx, by) in zip(rem_poly[:-1], rem_poly[1:]):
+            cum_s.append(cum_s[-1] + math.hypot(bx - ax, by - ay))
+        rem_len = cum_s[-1]
+        s_end = min(float(lookahead_m), rem_len - 0.18)
+        if s_end < 0.20:
+            return (False, 0.0, 0)
+
+        samples = []
+        for idx_seg, ((ax, ay), (bx, by)) in enumerate(zip(rem_poly[:-1], rem_poly[1:])):
+            sa, sb = cum_s[idx_seg], cum_s[idx_seg + 1]
+            seg_l = sb - sa
+            if seg_l < 1e-6 or sb < 0.20 or sa > s_end:
+                continue
+            n_sub = max(1, int(math.ceil(seg_l / 0.10)))
+            for k in range(n_sub + 1):
+                u = k / float(n_sub)
+                s_val = sa + u * seg_l
+                if 0.20 <= s_val <= s_end:
+                    samples.append((ax + u * (bx - ax), ay + u * (by - ay), s_val))
+        if not samples:
+            return (False, 0.0, 0)
+
+        corridor_r = 0.165 if self.motion_profile in ("clean", "edge") else 0.180
+        corridor_r2 = corridor_r * corridor_r
+        hit_count = 0
+        min_s = 1e9
+        dead_center_close = False
+        for hx, hy in hits:
+            d2_min = 1e9
+            s_min_hit = 1e9
+            for sx, sy, s_val in samples:
+                d2 = (hx - sx) * (hx - sx) + (hy - sy) * (hy - sy)
+                if d2 < d2_min:
+                    d2_min = d2
+                    s_min_hit = s_val
+            if d2_min <= corridor_r2:
+                hit_count += 1
+                if s_min_hit < min_s:
+                    min_s = s_min_hit
+                if d2_min <= 0.12 * 0.12 and s_min_hit <= 0.70:
+                    dead_center_close = True
+        if hit_count >= 2 or (dead_center_close and hit_count >= 1):
+            return (True, min_s, hit_count)
+        return (False, 0.0, 0)
 
     def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool):
         pts_str = " ".join(f"{px:.3f},{py:.3f}" for px, py in pts)
@@ -2462,13 +2556,13 @@ class NeatoDriver(Node):
         dist_start = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
         eff_timeout = (
             max(float(timeout_s), min(420.0, dist_start * 20.0 + 90.0))
-            if self.motion_profile != "clean"
+            if self.motion_profile not in ("clean", "edge")
             else float(timeout_s)
         )
         deadline = time.monotonic() + eff_timeout
         last_ka_ts = time.monotonic()
         recoveries = 0
-        max_recoveries = 2 if self.motion_profile == "clean" else 8
+        max_recoveries = 2 if self.motion_profile in ("clean", "edge") else 8
         last_rec_dist_goal = dist_start
         consec_obstacles = 0
         consec_collisions = 0
@@ -2476,6 +2570,7 @@ class NeatoDriver(Node):
         last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
         last_replan_ts = time.monotonic()
         last_evt_rejoin_guard = 0.0
+        last_scan_check_ts = self._last_scan_ts
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], time.monotonic())
         uart_rec_count = 0
 
@@ -2564,7 +2659,7 @@ class NeatoDriver(Node):
                 self.snag_ev.clear()
                 if (
                     not is_snag
-                    and self.motion_profile == "clean"
+                    and self.motion_profile in ("clean", "edge")
                     and not has_yaw
                     and math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.28
                 ):
@@ -2613,7 +2708,7 @@ class NeatoDriver(Node):
 
             now = time.monotonic()
             dist_goal = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
-            if self.motion_profile != "clean" and recoveries > 0 and dist_goal <= (last_rec_dist_goal - 2.0):
+            if self.motion_profile not in ("clean", "edge") and recoveries > 0 and dist_goal <= (last_rec_dist_goal - 2.0):
                 self.get_logger().info(
                     f"Transit progress ({last_rec_dist_goal - dist_goal:.1f}m closer to goal); "
                     f"resetting recoveries ({recoveries}->0)"
@@ -2637,7 +2732,7 @@ class NeatoDriver(Node):
                     return GoalStatus.STATUS_ABORTED
                 self.get_logger().warning(f"Progress stall detected (stall={stall_count}, rec={recoveries}/{max_recoveries})")
                 self._send_line("#STOP_WHEELS")
-                if stall_count >= 2 and self.motion_profile != "clean":
+                if stall_count >= 2 and self.motion_profile not in ("clean", "edge"):
                     self._spin_relocalize()
                 self._escape_open_space(prefer_back=True)
                 self._clear_costmaps()
@@ -2656,10 +2751,38 @@ class NeatoDriver(Node):
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
+            if pts and self._last_scan_ts > last_scan_check_ts and (now - last_replan_ts > 3.0) and dist_goal > 0.32:
+                last_scan_check_ts = self._last_scan_ts
+                blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=1.25)
+                if blocked:
+                    pts2 = self._compute_global_path(x, y, yaw)
+                    if pts2 and (
+                        not self._path_blocked_by_scan(pts2, lookahead_m=1.0)[0]
+                        or any(self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:8])
+                    ):
+                        self.get_logger().info(
+                            f"[PROACTIVE_REPLAN] Live LIDAR obstacle on path ({blk_d:.2f}m ahead, {n_hits} hits) "
+                            f"-> curving around via Nav2 ({len(pts2)} pts)"
+                        )
+                        pts = pts2
+                        pts_is_ideal_line = False
+                        last_replan_ts = now
+                        last_evt_rejoin_guard = now
+                        self._send_path_to_esp(pts, yaw, has_yaw)
+                        continue
+                    elif dist_goal < 0.55 and self.motion_profile in ("clean", "edge"):
+                        self.get_logger().warning(
+                            f"[PROACTIVE_SKIP] Goal ({x:.2f},{y:.2f}) blocked by live LIDAR obstacle "
+                            f"({blk_d:.2f}m ahead, {n_hits} hits)"
+                        )
+                        self._send_line("#STOP_WHEELS")
+                        self.last_error = "Goal blocked by live LIDAR obstacle"
+                        return GoalStatus.STATUS_ABORTED
+
             if pts and (now - last_replan_ts > 2.0) and dist_goal > 0.25:
                 rx, ry = self.amcl_pose[0], self.amcl_pose[1]
                 dist_pts = self._point_to_polyline_dist(rx, ry, pts)
-                thresh = 0.22 if self.motion_profile == "clean" else 0.30
+                thresh = 0.22 if self.motion_profile in ("clean", "edge") else 0.30
                 want_replan = False
                 if dist_pts > thresh:
                     self.get_logger().info(f"Off-path drift ({dist_pts:.2f}m > {thresh:.2f}m); proactive rejoin")

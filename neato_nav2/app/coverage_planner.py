@@ -802,7 +802,7 @@ def plan_coverage(
     wall_clearance_m: float = 0.20,
     start_xy: tuple = (0.0, 0.0),
     perimeter_pass: bool = True,
-    edge_clearance_m: float = 0.20,
+    edge_clearance_m: float = 0.160,
     display_pgm: str = None,
     leg_clearance_m: float = 0.175,
 ) -> dict:
@@ -845,7 +845,7 @@ def plan_coverage(
             free = free & (ko >= 230)
 
     clearance_cells = max(1, int(round(wall_clearance_m / res)))
-    edge_cells = max(1, int(round(edge_clearance_m / res)))
+    edge_cells = max(1.0, float(edge_clearance_m) / res)
     leg_cells = max(1.0, float(leg_clearance_m) / res)
     start_rc = (
         h - 1 - int(round((float(start_xy[1]) - oy) / res)),
@@ -856,7 +856,7 @@ def plan_coverage(
     leg_blocked = _disk_dilation(legs_occ, leg_cells) if np.any(legs_occ) else np.zeros_like(free, dtype=bool)
     safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
     edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
-    corner_safe = _keep_reachable_component(_disk_erosion(free, max(edge_cells + 1, 5)) & (~leg_blocked), start_rc)
+    corner_safe = _keep_reachable_component(_disk_erosion(free, 5) & (~leg_blocked), start_rc)
     lane_step = max(4, int(round(lane_spacing_m / res)))
     edge_stride = max(4, int(round(0.35 / res)))
     max_seg_cells = max(4, int(round(1.6 / res)))

@@ -1099,6 +1099,7 @@ class CleanMissionRunner:
         tracker: CleanedAreaTracker,
         vacuum: bool,
         brush: bool,
+        restore_profile: str = "clean",
     ) -> str:
         """Transit in motors-off transit profile back to the paused zone waypoint after recharging."""
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
@@ -1118,7 +1119,7 @@ class CleanMissionRunner:
                 return "fault"
             break
         if self.mgr.is_running():
-            self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+            self.mgr.call_driver("POST", "/internal/profile", {"profile": restore_profile}, timeout=5.0)
         return "ok"
 
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
@@ -1236,7 +1237,7 @@ class CleanMissionRunner:
                         step_done += 1
                         with self.lock:
                             self.wp_index = step_done
-                        self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+                        self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
                         self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}", force=True)
                         closed_ring = (
                             len(edge_wps) >= 2
@@ -1285,7 +1286,7 @@ class CleanMissionRunner:
                                     recharge_cycles += 1
                                     leg_start_ts = rc_val
                                     res_st = self._resume_to_waypoint(
-                                        ewp["x"], ewp["y"], ewp["yaw"], zname, tracker, vacuum, brush
+                                        ewp["x"], ewp["y"], ewp["yaw"], zname, tracker, vacuum, brush, restore_profile="edge"
                                     )
                                     if res_st == "cancelled":
                                         final_state = "cancelled"
@@ -1304,7 +1305,7 @@ class CleanMissionRunner:
                                         rearm_clean=True,
                                         vacuum=vacuum,
                                         brush=brush,
-                                        profile="clean",
+                                        profile="edge",
                                     ):
                                         fault_snapshot = pre_snap
                                         final_state = "fault"
@@ -1342,7 +1343,7 @@ class CleanMissionRunner:
                                             rearm_clean=True,
                                             vacuum=vacuum,
                                             brush=brush,
-                                            profile="clean",
+                                            profile="edge",
                                         ):
                                             continue
                                         fault_snapshot = pre_snap
@@ -1410,7 +1411,7 @@ class CleanMissionRunner:
                     continue
 
                 if floops:
-                    self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+                    self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
                     self.mgr.call_driver(
                         "POST",
                         "/internal/diagnostics/segment_start",
@@ -1448,7 +1449,7 @@ class CleanMissionRunner:
                                     recharge_cycles += 1
                                     leg_start_ts = rc_val
                                     res_st = self._resume_to_waypoint(
-                                        wpt["x"], wpt["y"], wpt["yaw"], zname, tracker, vacuum, brush
+                                        wpt["x"], wpt["y"], wpt["yaw"], zname, tracker, vacuum, brush, restore_profile="edge"
                                     )
                                     if res_st == "cancelled":
                                         final_state = "cancelled"
@@ -1492,7 +1493,7 @@ class CleanMissionRunner:
                                             rearm_clean=True,
                                             vacuum=vacuum,
                                             brush=brush,
-                                            profile="clean",
+                                            profile="edge",
                                         ):
                                             continue
                                         fault_snapshot = pre_snap
