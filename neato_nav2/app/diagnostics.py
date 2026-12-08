@@ -330,8 +330,8 @@ class MotionQualityTracker:
                 pivot_s += dt
 
             wm = float(s["wall_mm"])
-            if 15.0 <= wm <= 120.0:
-                wall_gaps.append(max(0.0, wm - 28.0))
+            if 40.0 <= wm <= 140.0:
+                wall_gaps.append(max(0.0, wm - 50.0))
             if s["vac_rpm"] > 0:
                 vac_vals.append(int(s["vac_rpm"]))
             if s["brush_rpm"] > 0:
