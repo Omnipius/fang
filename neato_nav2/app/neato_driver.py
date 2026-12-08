@@ -944,6 +944,91 @@ class NeatoDriver(Node):
         self._send_line("#STOP_WHEELS")
         return "timeout"
 
+    def _send_move_m(self, dist_m: float, speed_mps: float = 0.06):
+        """Send #MOVE with firmware units (millimeters and mm/s)."""
+        dist_mm = int(round(float(dist_m) * 1000.0))
+        spd_mms = int(round(max(0.05, float(speed_mps)) * 1000.0))
+        self._send_line(f"#MOVE {dist_mm} {spd_mms}")
+
+    def execute_move_primitive(
+        self,
+        dist_m: float,
+        speed_mps: float = 0.06,
+        stop_on_ir_falloff: bool = False,
+        stop_on_obstacle: bool = False,
+    ) -> dict:
+        """Execute an explicit linear move (m) with optional right-IR corner-falloff stop."""
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return {"success": False, "message": "Engage robot first"}
+        self._in_corner_maneuver = True
+        try:
+            d_m = float(dist_m)
+            spd = max(0.05, float(speed_mps))
+            zero = float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
+            if stop_on_ir_falloff and d_m < 0.0:
+                time.sleep(0.15)
+                ws0 = self.wall_sensor_mm
+                if not ((zero - 12.0) <= ws0 <= (zero + 115.0)):
+                    self.get_logger().info(
+                        f"[CORNER_OUTSIDE] No right wall in IR range ({ws0:.0f}mm) after turn -> skipping backup"
+                    )
+                    return {"success": True, "status": "no_wall_skip_backup"}
+                self.move_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_move_m(d_m, spd)
+                deadline = time.monotonic() + max(3.5, abs(d_m) / spd + 2.5)
+                res_st = "done"
+                while time.monotonic() < deadline:
+                    if self.goal_cancel_ev.is_set():
+                        self._send_line("#STOP_WHEELS")
+                        res_st = "cancelled"
+                        break
+                    if not self.engaged or self.wheel_drops:
+                        res_st = "fault"
+                        break
+                    if self.move_done_ev.wait(timeout=0.04):
+                        res_st = "move_done"
+                        break
+                    if self.stalled_ev.is_set():
+                        self.stalled_ev.clear()
+                        res_st = "stalled"
+                        break
+                    ws = self.wall_sensor_mm
+                    if ws < 0.0 or ws > (zero + 125.0):
+                        self._send_line("#STOP_WHEELS")
+                        res_st = "corner_falloff"
+                        break
+                return {"success": res_st not in ("cancelled", "fault"), "status": res_st}
+
+            self.move_done_ev.clear()
+            self.stalled_ev.clear()
+            self.obstacle_ev.clear()
+            self.bumper_ev.clear()
+            self._send_move_m(d_m, spd)
+            tout = max(3.5, abs(d_m) / spd + 2.5)
+            st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle))
+            return {"success": st_m not in ("cancelled", "fault"), "status": st_m}
+        finally:
+            self._last_corner_maneuver_end_ts = time.monotonic()
+            self._in_corner_maneuver = False
+
+    def execute_rotate_primitive(self, target_yaw: float, wait_scan: bool = True) -> dict:
+        """Execute an explicit in-place rotation to target_yaw (rad)."""
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return {"success": False, "message": "Engage robot first"}
+        self._in_corner_maneuver = True
+        try:
+            self.rotate_done_ev.clear()
+            self.stalled_ev.clear()
+            self._send_line(f"#ROTATE {float(target_yaw):.4f} 0")
+            st_r = self._wait_motion_ev(self.rotate_done_ev, 7.0)
+            if wait_scan and st_r not in ("cancelled", "fault"):
+                self._wait_fresh_scan(timeout=1.5)
+            return {"success": st_r not in ("cancelled", "fault"), "status": st_r}
+        finally:
+            self._last_corner_maneuver_end_ts = time.monotonic()
+            self._in_corner_maneuver = False
+
     def execute_corner_maneuver(
         self,
         kind: str,
@@ -973,13 +1058,13 @@ class NeatoDriver(Node):
                     self.stalled_ev.clear()
                     self.obstacle_ev.clear()
                     self.bumper_ev.clear()
-                    self._send_line(f"#MOVE {min(0.055, creep):.3f} 0.06")
-                    self._wait_motion_ev(self.move_done_ev, 2.2, stop_on_obstacle=True)
+                    self._send_move_m(min(0.055, creep), 0.06)
+                    self._wait_motion_ev(self.move_done_ev, 2.5, stop_on_obstacle=True)
 
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_line(f"#MOVE -{max(0.105, min(0.15, float(backup_m) + 0.030)):.3f} 0.07")
-                st_b = self._wait_motion_ev(self.move_done_ev, 4.5)
+                self._send_move_m(-max(0.105, min(0.15, float(backup_m) + 0.030)), 0.07)
+                st_b = self._wait_motion_ev(self.move_done_ev, 5.0)
                 if st_b in ("cancelled", "fault"):
                     return {"success": False, "status": st_b}
 
@@ -998,8 +1083,8 @@ class NeatoDriver(Node):
                     self.stalled_ev.clear()
                     self.obstacle_ev.clear()
                     self.bumper_ev.clear()
-                    self._send_line("#MOVE 0.120 0.06")
-                    deadline_clr = time.monotonic() + 2.5
+                    self._send_move_m(0.120, 0.06)
+                    deadline_clr = time.monotonic() + 3.5
                     while time.monotonic() < deadline_clr:
                         if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
                             self._send_line("#STOP_WHEELS")
@@ -1040,8 +1125,8 @@ class NeatoDriver(Node):
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
                 max_bk = max(0.06, min(0.14, float(backup_max_m)))
-                self._send_line(f"#MOVE -{max_bk:.3f} 0.06")
-                deadline = time.monotonic() + 3.5
+                self._send_move_m(-max_bk, 0.06)
+                deadline = time.monotonic() + 4.5
                 res_st = "done"
                 while time.monotonic() < deadline:
                     if self.goal_cancel_ev.is_set():
@@ -1486,6 +1571,20 @@ class NeatoDriver(Node):
                         float(body.get("next_yaw", 0.0)),
                         float(body.get("backup_m", 0.075)),
                         float(body.get("backup_max_m", 0.198)),
+                    )
+                    self._send_json(res)
+                elif self.path == "/internal/move":
+                    res = node.execute_move_primitive(
+                        float(body.get("dist_m", 0.0)),
+                        float(body.get("speed_mps", 0.06)),
+                        stop_on_ir_falloff=bool(body.get("stop_on_ir_falloff", False)),
+                        stop_on_obstacle=bool(body.get("stop_on_obstacle", False)),
+                    )
+                    self._send_json(res)
+                elif self.path == "/internal/rotate":
+                    res = node.execute_rotate_primitive(
+                        float(body.get("yaw", 0.0)),
+                        wait_scan=bool(body.get("wait_scan", True)),
                     )
                     self._send_json(res)
                 elif self.path == "/internal/diagnostics/segment_start":
@@ -2820,8 +2919,8 @@ class NeatoDriver(Node):
         if consec_collisions <= 2:
             self.move_done_ev.clear()
             self.stalled_ev.clear()
-            self._send_line("#MOVE -0.045 0.06")
-            self._wait_motion_ev(self.move_done_ev, 2.5)
+            self._send_move_m(-0.045, 0.06)
+            self._wait_motion_ev(self.move_done_ev, 3.0)
         else:
             self._escape_open_space(prefer_back=True)
             self._clear_costmaps(keep_bumpers=True)
@@ -2969,14 +3068,14 @@ class NeatoDriver(Node):
                 if consec_obstacles == 1:
                     self.move_done_ev.clear()
                     self.stalled_ev.clear()
-                    self._send_line("#MOVE -0.045 0.06")
-                    self._wait_motion_ev(self.move_done_ev, 2.5)
+                    self._send_move_m(-0.045, 0.06)
+                    self._wait_motion_ev(self.move_done_ev, 3.0)
                     self._wait_fresh_scan(timeout=2.0)
                 elif consec_obstacles == 2:
                     self.move_done_ev.clear()
                     self.stalled_ev.clear()
-                    self._send_line("#MOVE -0.060 0.06")
-                    self._wait_motion_ev(self.move_done_ev, 2.5)
+                    self._send_move_m(-0.060, 0.06)
+                    self._wait_motion_ev(self.move_done_ev, 3.0)
                     self._clear_costmaps()
                     self._wait_fresh_scan(timeout=2.0)
                 else:

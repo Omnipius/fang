@@ -607,6 +607,265 @@ def _find_edge_entry(edge_loop: list, wall_occ: np.ndarray, ref_xy: tuple, res: 
     return {"x": round(mx, 3), "y": round(my, 3), "yaw": yaw, "perimeter_m": round(perim, 2)}
 
 
+def _sample_obs_dist_m(obs_dist_m: np.ndarray, res: float, ox: float, oy: float, h: int, w: int, wx: float, wy: float) -> float:
+    """Bilinear lookup of distance-to-obstacle (meters) in map world coordinates."""
+    cf = (float(wx) - ox) / res
+    rf = (h - 1) - (float(wy) - oy) / res
+    r0 = int(math.floor(rf))
+    c0 = int(math.floor(cf))
+    if r0 < 0 or r0 >= h - 1 or c0 < 0 or c0 >= w - 1:
+        rr = min(h - 1, max(0, int(round(rf))))
+        cc = min(w - 1, max(0, int(round(cf))))
+        return float(obs_dist_m[rr, cc]) if (0 <= rr < h and 0 <= cc < w) else 0.0
+    fr = rf - r0
+    fc = cf - c0
+    d00 = float(obs_dist_m[r0, c0])
+    d01 = float(obs_dist_m[r0, c0 + 1])
+    d10 = float(obs_dist_m[r0 + 1, c0])
+    d11 = float(obs_dist_m[r0 + 1, c0 + 1])
+    return (1.0 - fr) * ((1.0 - fc) * d00 + fc * d01) + fr * ((1.0 - fc) * d10 + fc * d11)
+
+
+def d_shape_min_clearance_m(
+    x: float,
+    y: float,
+    yaw: float,
+    obs_dist_m: np.ndarray,
+    res: float,
+    ox: float,
+    oy: float,
+    h: int,
+    w: int,
+    d_front_x: float = NEATO_FRONT_X,
+    d_half_w: float = NEATO_HALF_W,
+    d_rear_r: float = NEATO_REAR_R,
+) -> float:
+    """Return minimum static-map clearance (m) over 10 perimeter points of Neato's D-shape."""
+    ca = math.cos(yaw)
+    sa = math.sin(yaw)
+    rear_cx = -(float(d_rear_r) - float(d_half_w))
+    if rear_cx > 0.0:
+        rear_cx = 0.0
+    pts_local = [
+        (d_front_x, d_half_w),
+        (d_front_x, 0.5 * d_half_w),
+        (d_front_x, 0.0),
+        (d_front_x, -0.5 * d_half_w),
+        (d_front_x, -d_half_w),
+        (0.0, d_half_w),
+        (0.0, -d_half_w),
+    ]
+    for deg in (135, 160, 180, 200, 225):
+        a = math.radians(deg)
+        pts_local.append((rear_cx + d_half_w * math.cos(a), d_half_w * math.sin(a)))
+    min_d = 9.9
+    for lx, ly in pts_local:
+        wx = x + ca * lx - sa * ly
+        wy = y + sa * lx + ca * ly
+        d = _sample_obs_dist_m(obs_dist_m, res, ox, oy, h, w, wx, wy)
+        if d < min_d:
+            min_d = d
+    return min_d
+
+
+def has_right_wall_on_map(
+    x: float,
+    y: float,
+    yaw: float,
+    solid_obs: np.ndarray,
+    res: float,
+    ox: float,
+    oy: float,
+    h: int,
+    w: int,
+    d_half_w: float = NEATO_HALF_W,
+) -> bool:
+    """Return True if a solid static wall/furniture exists along the robot's right IR band."""
+    ux, uy = math.cos(yaw), math.sin(yaw)
+    rnx, rny = uy, -ux
+    hits = 0
+    for dl in (-0.06, 0.0, 0.06):
+        for dw in (0.02, 0.06, 0.10, 0.14):
+            wx = x + dl * ux + (d_half_w + dw) * rnx
+            wy = y + dl * uy + (d_half_w + dw) * rny
+            cc = int(round((wx - ox) / res))
+            rr = int(round((h - 1) - (wy - oy) / res))
+            if 0 <= rr < h and 0 <= cc < w and bool(solid_obs[rr, cc]):
+                hits += 1
+    return hits >= 2
+
+
+def _min_rot_clearance_m(
+    x: float,
+    y: float,
+    yaw_a: float,
+    yaw_b: float,
+    obs_dist_m: np.ndarray,
+    res: float,
+    ox: float,
+    oy: float,
+    h: int,
+    w: int,
+    d_front_x: float,
+    d_half_w: float,
+    d_rear_r: float,
+) -> float:
+    dyaw = _wrap_angle(yaw_b - yaw_a)
+    steps = max(2, int(math.ceil(abs(dyaw) / math.radians(15.0))))
+    mc = 9.9
+    for k in range(steps + 1):
+        th = _wrap_angle(yaw_a + (k / float(steps)) * dyaw)
+        c = d_shape_min_clearance_m(x, y, th, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r)
+        if c < mc:
+            mc = c
+    return mc
+
+
+def _expand_kinematic_edge_waypoints(
+    raw_wps: list,
+    obs_dist_m: np.ndarray,
+    solid_obs: np.ndarray,
+    edge_safe: np.ndarray,
+    res: float,
+    ox: float,
+    oy: float,
+    h: int,
+    w: int,
+    kin: dict,
+) -> list:
+    """Expand an edge corner ring into explicit drive/reverse/rotate/reengage kinematic waypoints."""
+    if len(raw_wps) < 2:
+        return list(raw_wps)
+    d_front_x = float(kin.get("d_front_x", NEATO_FRONT_X))
+    d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
+    d_rear_r = float(kin.get("d_rear_r", NEATO_REAR_R))
+    closed = math.hypot(raw_wps[0]["x"] - raw_wps[-1]["x"], raw_wps[0]["y"] - raw_wps[-1]["y"]) < 0.08
+    n_pts = len(raw_wps)
+
+    def mk_wp(base: dict, x: float, y: float, yaw: float, phase: str, action: str, **extra) -> dict:
+        out = {
+            "x": round(float(x), 3),
+            "y": round(float(y), 3),
+            "yaw": round(float(_wrap_angle(yaw)), 3),
+            "zone_id": base["zone_id"],
+            "zone_name": base["zone_name"],
+            "phase": phase,
+            "action": action,
+            "wall_right": bool(has_right_wall_on_map(x, y, yaw, solid_obs, res, ox, oy, h, w, d_half_w)),
+        }
+        out.update(extra)
+        return out
+
+    expanded = []
+    p0 = raw_wps[0]
+    p1 = raw_wps[1]
+    yaw0 = math.atan2(p1["y"] - p0["y"], p1["x"] - p0["x"])
+    expanded.append(mk_wp(p0, p0["x"], p0["y"], yaw0, "edge", "drive"))
+
+    end_idx = n_pts - 1 if closed else n_pts
+    for i in range(1, end_idx):
+        p_prev = raw_wps[i - 1]
+        p_cur = raw_wps[i]
+        dx_in = p_cur["x"] - p_prev["x"]
+        dy_in = p_cur["y"] - p_prev["y"]
+        l_in = math.hypot(dx_in, dy_in)
+        yaw_in = math.atan2(dy_in, dx_in) if l_in > 1e-4 else p_cur["yaw"]
+        ux_in = math.cos(yaw_in)
+        uy_in = math.sin(yaw_in)
+
+        kind = p_cur.get("corner")
+        if i + 1 < n_pts:
+            p_next = raw_wps[i + 1]
+            dx_out = p_next["x"] - p_cur["x"]
+            dy_out = p_next["y"] - p_cur["y"]
+            l_out = math.hypot(dx_out, dy_out)
+            yaw_out = math.atan2(dy_out, dx_out) if l_out > 1e-4 else p_cur.get("next_yaw", yaw_in)
+        else:
+            l_out = 0.0
+            yaw_out = p_cur.get("next_yaw", yaw_in)
+        ux_out = math.cos(yaw_out)
+        uy_out = math.sin(yaw_out)
+
+        if kind == "inside":
+            px, py = float(p_cur["x"]), float(p_cur["y"])
+            # Pull back just enough if corner vertex sits too tight on front wall
+            for pull in (0.0, 0.02, 0.04, 0.06):
+                tx, ty = px - pull * ux_in, py - pull * uy_in
+                if d_shape_min_clearance_m(tx, ty, yaw_in, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r) >= 0.008:
+                    px, py = tx, ty
+                    break
+            max_back = max(0.06, min(0.16, l_in - 0.10))
+            best_back = min(0.10, max_back)
+            for cand_b in (0.10, 0.12, 0.14, 0.16):
+                if cand_b > max_back + 1e-4:
+                    continue
+                bx, by = px - cand_b * ux_in, py - cand_b * uy_in
+                r_clr = _min_rot_clearance_m(bx, by, yaw_in, yaw_out, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r)
+                if r_clr >= 0.006:
+                    best_back = cand_b
+                    break
+            bx, by = px - best_back * ux_in, py - best_back * uy_in
+            expanded.append(mk_wp(p_cur, px, py, yaw_in, "edge", "drive", corner="inside", next_yaw=round(yaw_out, 3)))
+            expanded.append(mk_wp(p_cur, bx, by, yaw_in, "edge_rev", "reverse", dist_m=round(best_back, 3)))
+            expanded.append(mk_wp(p_cur, bx, by, yaw_out, "edge", "rotate"))
+            if l_out > 0.30:
+                reeng_s = min(l_out * 0.65, max(0.24, 2.2 * best_back))
+                rx, ry = px + reeng_s * ux_out, py + reeng_s * uy_out
+                rc_r = int(round((h - 1) - (ry - oy) / res))
+                rc_c = int(round((rx - ox) / res))
+                if 0 <= rc_r < h and 0 <= rc_c < w and bool(edge_safe[rc_r, rc_c]):
+                    expanded.append(mk_wp(p_cur, rx, ry, yaw_out, "edge_reengage", "drive"))
+        elif kind == "outside":
+            px, py = float(p_cur["x"]), float(p_cur["y"])
+            # Nudge pivot slightly forward if rotating around the outside corner clips it
+            base_r_clr = _min_rot_clearance_m(px, py, yaw_in, yaw_out, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r)
+            if base_r_clr < 0.006:
+                for fwd in (0.02, 0.04, 0.06):
+                    fx, fy = px + fwd * ux_in, py + fwd * uy_in
+                    f_clr = d_shape_min_clearance_m(fx, fy, yaw_in, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r)
+                    r_clr = _min_rot_clearance_m(fx, fy, yaw_in, yaw_out, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r)
+                    if f_clr >= 0.008 and r_clr > base_r_clr:
+                        px, py = fx, fy
+                        base_r_clr = r_clr
+                        if r_clr >= 0.008:
+                            break
+            expanded.append(mk_wp(p_cur, px, py, yaw_in, "edge", "drive", corner="outside", next_yaw=round(yaw_out, 3)))
+            expanded.append(mk_wp(p_cur, px, py, yaw_out, "edge", "rotate"))
+            if has_right_wall_on_map(px, py, yaw_out, solid_obs, res, ox, oy, h, w, d_half_w):
+                d_reacq = 0.0
+                for bk in (0.04, 0.06, 0.08, 0.10):
+                    bx, by = px - bk * ux_out, py - bk * uy_out
+                    b_clr = d_shape_min_clearance_m(bx, by, yaw_out, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r)
+                    if b_clr < 0.012:
+                        break
+                    d_reacq = bk
+                    if not has_right_wall_on_map(bx, by, yaw_out, solid_obs, res, ox, oy, h, w, d_half_w):
+                        break
+                if d_reacq >= 0.04:
+                    bx, by = px - d_reacq * ux_out, py - d_reacq * uy_out
+                    expanded.append(
+                        mk_wp(
+                            p_cur,
+                            bx,
+                            by,
+                            yaw_out,
+                            "edge_rev",
+                            "reverse",
+                            dist_m=round(d_reacq, 3),
+                            stop_on_ir_falloff=True,
+                        )
+                    )
+        else:
+            expanded.append(mk_wp(p_cur, p_cur["x"], p_cur["y"], yaw_in, "edge", "drive"))
+
+    if closed and expanded:
+        p_close = raw_wps[-1]
+        last_xy = expanded[-1]
+        close_yaw = math.atan2(p_close["y"] - last_xy["y"], p_close["x"] - last_xy["x"]) if math.hypot(p_close["x"] - last_xy["x"], p_close["y"] - last_xy["y"]) > 1e-4 else yaw0
+        expanded.append(mk_wp(p_close, p_close["x"], p_close["y"], close_yaw, "edge", "drive"))
+    return expanded
+
+
 def _annotate_edge_corners(
     wps: list,
     inside_backup_m: float,
@@ -1078,7 +1337,7 @@ def plan_coverage(
     d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
     d_rear_r = float(kin.get("d_rear_r", NEATO_REAR_R))
     d_corner_swing_r = math.hypot(d_front_x, d_half_w)
-    wall_gap_m = 0.020
+    wall_gap_m = 0.028
     wall_offset_m = d_half_w + wall_gap_m
     inside_backup_m = round(max(0.060, d_corner_swing_r + 0.015 - (d_front_x + 0.015)), 3)
     outside_backup_max_m = round(d_front_x + 0.045, 3)
@@ -1151,6 +1410,7 @@ def plan_coverage(
     safe = _keep_reachable_component(safe_walls & (~leg_blocked), start_rc)
     edge_safe = _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc)
     safe_leg = _keep_reachable_component(safe_walls & (~leg_tight_blocked), start_rc)
+    obs_dist_m = np.maximum(0.0, (_distance_from_obstacles(raw_obs, max_dist=12.0) - 0.5) * res)
     lane_step = max(4, int(round(lane_spacing_m / res)))
 
     # Order zones by actual shortest walkable distance on edge_safe
@@ -1339,22 +1599,49 @@ def plan_coverage(
         if zone_stripe_pts:
             cur_rc = (zone_stripe_pts[-1][0], zone_stripe_pts[-1][1])
 
-        # Emit segments with transit vs active sweep separation
-        if z_edge:
-            if prev_rc is not None:
-                _emit_segment(prev_rc, (z_edge[0][0], z_edge[0][1]), edge_safe, "transit", z["id"])
-            else:
-                prev_rc = (z_edge[0][0], z_edge[0][1])
-            for i in range(len(z_edge) - 1):
-                _emit_segment((z_edge[i][0], z_edge[i][1]), (z_edge[i + 1][0], z_edge[i + 1][1]), edge_safe, "edge", z["id"], i + 1)
+        # Emit segments with transit vs active sweep separation; expand edge & furniture loops with exact kinematics
+        raw_edge_world = _annotate_edge_corners(_to_world_wps(z_edge), inside_backup_m, outside_backup_max_m)
+        edge_world = _expand_kinematic_edge_waypoints(
+            raw_edge_world, obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
+        )
+        raw_floop_world = [
+            _annotate_edge_corners(_to_world_wps(fl), inside_backup_m, outside_backup_max_m) for fl in floops
+        ]
+        floop_world = [
+            _expand_kinematic_edge_waypoints(
+                flw, obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
+            )
+            for flw in raw_floop_world
+        ]
+        stripe_world = _to_world_wps(zone_stripe_pts)
 
-        for fl in floops:
+        def _emit_kin_loop_segments(loop_wps: list):
+            nonlocal prev_rc, est_len
+            if not loop_wps:
+                return
+            first_rc = (
+                (h - 1) - (float(loop_wps[0]["y"]) - oy) / res,
+                (float(loop_wps[0]["x"]) - ox) / res,
+            )
             if prev_rc is not None:
-                _emit_segment(prev_rc, (fl[0][0], fl[0][1]), edge_safe, "transit", z["id"])
+                _emit_segment(prev_rc, first_rc, edge_safe, "transit", z["id"])
             else:
-                prev_rc = (fl[0][0], fl[0][1])
-            for i in range(len(fl) - 1):
-                _emit_segment((fl[i][0], fl[i][1]), (fl[i + 1][0], fl[i + 1][1]), edge_safe, "edge", z["id"], i + 1)
+                prev_rc = first_rc
+            prev_xy = (float(loop_wps[0]["x"]), float(loop_wps[0]["y"]))
+            for wi in range(1, len(loop_wps)):
+                wpt = loop_wps[wi]
+                nx, ny = float(wpt["x"]), float(wpt["y"])
+                seg_l = math.hypot(nx - prev_xy[0], ny - prev_xy[1])
+                if seg_l > 0.01:
+                    ph = str(wpt.get("phase") or "edge")
+                    segments.append([[round(prev_xy[0], 3), round(prev_xy[1], 3)], [round(nx, 3), round(ny, 3)], ph, z["id"], wi])
+                    est_len += seg_l
+                    prev_xy = (nx, ny)
+                    prev_rc = ((h - 1) - (ny - oy) / res, (nx - ox) / res)
+
+        _emit_kin_loop_segments(edge_world)
+        for flw in floop_world:
+            _emit_kin_loop_segments(flw)
 
         for ri, (a_pt, b_pt) in enumerate(ordered_runs):
             is_probe = ri >= len(ordered_runs) - len(leg_probes)
@@ -1365,12 +1652,6 @@ def plan_coverage(
                     j_phase = "transit" if (is_probe or jump_d > 1.85 * lane_step or not _line_clear_on_mask(nav_m, prev_rc, a_pt)) else "stripe"
                     _emit_segment(prev_rc, a_pt, nav_m, j_phase, z["id"])
             _emit_segment(a_pt, b_pt, nav_m, "stripe", z["id"], 2 * ri + 1)
-
-        edge_world = _annotate_edge_corners(_to_world_wps(z_edge), inside_backup_m, outside_backup_max_m)
-        floop_world = [
-            _annotate_edge_corners(_to_world_wps(fl), inside_backup_m, outside_backup_max_m) for fl in floops
-        ]
-        stripe_world = _to_world_wps(zone_stripe_pts)
 
         edge_count_all += len(edge_world) + sum(len(fl) for fl in floop_world)
         stripe_wps_all.extend(stripe_world)

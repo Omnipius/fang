@@ -26,7 +26,8 @@ from PIL import Image
 
 from coverage_planner import plan_coverage
 from diagnostics import DiagnosticsStore, summarize_run_motion
-from kinematics_calibrator import KinematicsCalibrator
+from kinematic_sim import simulate_plan
+from kinematics_calibrator import KinematicsCalibrator, load_kinematics
 from map_cleaner import clean_map_file
 from mqtt_bridge import MqttBridge
 from zones_manager import ZonesManager
@@ -1297,7 +1298,17 @@ class CleanMissionRunner:
                 self._set_clean_motors(False, vacuum, brush, reason=f"transit to {zname}", force=True)
                 entered = False
                 if edge_wps:
-                    edge_cands = sorted(set([0, len(edge_wps) // 4, len(edge_wps) // 2, (3 * len(edge_wps)) // 4]))
+                    drive_idxs = [
+                        i
+                        for i, w in enumerate(edge_wps[:-1])
+                        if w.get("action", "drive") == "drive"
+                    ] or [0]
+                    edge_cands = sorted(set([
+                        drive_idxs[0],
+                        drive_idxs[len(drive_idxs) // 4],
+                        drive_idxs[len(drive_idxs) // 2],
+                        drive_idxs[(3 * len(drive_idxs)) // 4],
+                    ]))
                     entry_idx = None
                     for cand in edge_cands:
                         ewp0 = edge_wps[cand]
@@ -1341,9 +1352,12 @@ class CleanMissionRunner:
                             and math.hypot(edge_wps[0]["x"] - edge_wps[-1]["x"], edge_wps[0]["y"] - edge_wps[-1]["y"]) < 0.20
                         )
                         if closed_ring:
-                            open_ring = edge_wps[:-1]
-                            k0 = entry_idx % len(open_ring)
-                            ring = open_ring[k0:] + open_ring[:k0] + [open_ring[k0]]
+                            if entry_idx == 0:
+                                ring = list(edge_wps)
+                            else:
+                                open_ring = edge_wps[:-1]
+                                k0 = entry_idx % len(open_ring)
+                                ring = open_ring[k0:] + open_ring[:k0] + [open_ring[k0]]
                         else:
                             ring = edge_wps[entry_idx:] + edge_wps[:entry_idx]
                         self.mgr.call_driver(
@@ -1418,59 +1432,83 @@ class CleanMissionRunner:
                                     self.active_phase = "edge"
                                     self.phase_wp_seq = ei
                                     self.message = f"Edging {zname} ({step_done}/{total_steps})"
-                                line_s = None if did_rc else (ring[ei - 1]["x"], ring[ei - 1]["y"])
-                                st = ""
-                                for e_try in range(2):
-                                    self.mgr.send_nav_goal(ewp["x"], ewp["y"], ewp["yaw"], has_yaw=False, line_start=line_s)
-                                    st = self._wait_nav_done(
-                                        timeout_s=60.0,
-                                        tracker=tracker,
-                                        allow_eco=True,
-                                        vacuum=vacuum,
-                                        brush=brush,
-                                        goal_xy=(ewp["x"], ewp["y"]),
-                                    )
-                                    if st == "cancelled":
-                                        final_state = "cancelled"
-                                        final_msg = f"Cancelled edging {zname}"
-                                        return
-                                    if st == "fault":
-                                        pre_snap = self.mgr.capture_snapshot()
-                                        if e_try == 0 and self._recover_disconnect(
-                                            f"edging {zname}",
-                                            rearm_clean=True,
-                                            vacuum=vacuum,
-                                            brush=brush,
-                                            profile="edge",
-                                        ):
-                                            continue
-                                        fault_snapshot = pre_snap
-                                        final_state = "fault"
-                                        final_msg = (
-                                            f"Stopped during {zname} edge (wheel_drop)"
-                                            if self.mgr.latest_status.get("wheel_drops")
-                                            else f"Robot offline / disconnected edging {zname}"
-                                        )
-                                        return
-                                    break
-                                if st != "done:4":
-                                    self.mgr.get_logger().warning(
-                                        f"Skipping {zname} edge corner {ei}/{len(ring) - 1} ({st})"
-                                    )
-                                elif ewp.get("corner") in ("inside", "outside"):
-                                    cm = self.mgr.call_driver(
+                                act = ewp.get("action")
+                                if act == "rotate":
+                                    rt = self.mgr.call_driver(
                                         "POST",
-                                        "/internal/corner_maneuver",
+                                        "/internal/rotate",
+                                        {"yaw": ewp["yaw"], "wait_scan": True},
+                                        timeout=15.0,
+                                    )
+                                    if not rt.get("success"):
+                                        self.mgr.get_logger().warning(f"Edge rotate {ei}/{len(ring) - 1} note: {rt}")
+                                elif act == "reverse":
+                                    mv = self.mgr.call_driver(
+                                        "POST",
+                                        "/internal/move",
                                         {
-                                            "kind": ewp["corner"],
-                                            "next_yaw": ewp["next_yaw"],
-                                            "backup_m": ewp.get("backup_m", 0.075),
-                                            "backup_max_m": ewp.get("backup_max_m", 0.198),
+                                            "dist_m": -abs(float(ewp.get("dist_m", 0.10))),
+                                            "speed_mps": 0.06,
+                                            "stop_on_ir_falloff": bool(ewp.get("stop_on_ir_falloff", False)),
                                         },
                                         timeout=15.0,
                                     )
-                                    if not cm.get("success"):
-                                        self.mgr.get_logger().warning(f"Corner maneuver {ewp['corner']} note: {cm}")
+                                    if not mv.get("success"):
+                                        self.mgr.get_logger().warning(f"Edge reverse {ei}/{len(ring) - 1} note: {mv}")
+                                else:
+                                    line_s = None if did_rc else (ring[ei - 1]["x"], ring[ei - 1]["y"])
+                                    st = ""
+                                    for e_try in range(2):
+                                        self.mgr.send_nav_goal(ewp["x"], ewp["y"], ewp["yaw"], has_yaw=False, line_start=line_s)
+                                        st = self._wait_nav_done(
+                                            timeout_s=60.0,
+                                            tracker=tracker,
+                                            allow_eco=True,
+                                            vacuum=vacuum,
+                                            brush=brush,
+                                            goal_xy=(ewp["x"], ewp["y"]),
+                                        )
+                                        if st == "cancelled":
+                                            final_state = "cancelled"
+                                            final_msg = f"Cancelled edging {zname}"
+                                            return
+                                        if st == "fault":
+                                            pre_snap = self.mgr.capture_snapshot()
+                                            if e_try == 0 and self._recover_disconnect(
+                                                f"edging {zname}",
+                                                rearm_clean=True,
+                                                vacuum=vacuum,
+                                                brush=brush,
+                                                profile="edge",
+                                            ):
+                                                continue
+                                            fault_snapshot = pre_snap
+                                            final_state = "fault"
+                                            final_msg = (
+                                                f"Stopped during {zname} edge (wheel_drop)"
+                                                if self.mgr.latest_status.get("wheel_drops")
+                                                else f"Robot offline / disconnected edging {zname}"
+                                            )
+                                            return
+                                        break
+                                    if st != "done:4":
+                                        self.mgr.get_logger().warning(
+                                            f"Skipping {zname} edge corner {ei}/{len(ring) - 1} ({st})"
+                                        )
+                                    elif ("action" not in ewp) and ewp.get("corner") in ("inside", "outside"):
+                                        cm = self.mgr.call_driver(
+                                            "POST",
+                                            "/internal/corner_maneuver",
+                                            {
+                                                "kind": ewp["corner"],
+                                                "next_yaw": ewp["next_yaw"],
+                                                "backup_m": ewp.get("backup_m", 0.075),
+                                                "backup_max_m": ewp.get("backup_max_m", 0.198),
+                                            },
+                                            timeout=15.0,
+                                        )
+                                        if not cm.get("success"):
+                                            self.mgr.get_logger().warning(f"Corner maneuver {ewp['corner']} note: {cm}")
                         finally:
                             if self.mgr.is_running():
                                 er = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
@@ -1581,57 +1619,72 @@ class CleanMissionRunner:
                                 with self.lock:
                                     self.wp_index = step_done
                                     self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
-                                st = ""
-                                for wpt_try in range(2):
-                                    fl_line = None if did_rc else ((fl[w_idx - 1]["x"], fl[w_idx - 1]["y"]) if w_idx > 0 else None)
-                                    self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False, line_start=fl_line)
-                                    st = self._wait_nav_done(
-                                        timeout_s=45.0,
-                                        tracker=tracker,
-                                        allow_eco=True,
-                                        vacuum=vacuum,
-                                        brush=brush,
-                                        goal_xy=(wpt["x"], wpt["y"]),
-                                    )
-                                    if st == "cancelled":
-                                        final_state = "cancelled"
-                                        final_msg = f"Stopped during {zname} furniture (cancelled)"
-                                        return
-                                    if st == "fault":
-                                        pre_snap = self.mgr.capture_snapshot()
-                                        if wpt_try == 0 and self._recover_disconnect(
-                                            f"edging {zname} furniture",
-                                            rearm_clean=True,
-                                            vacuum=vacuum,
-                                            brush=brush,
-                                            profile="edge",
-                                        ):
-                                            continue
-                                        fault_snapshot = pre_snap
-                                        final_state = "fault"
-                                        final_msg = (
-                                            f"Stopped during {zname} furniture (wheel_drop)"
-                                            if self.mgr.latest_status.get("wheel_drops")
-                                            else f"Robot offline / disconnected during {zname} furniture"
-                                        )
-                                        return
-                                    break
-                                if st != "done:4":
-                                    self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
-                                elif wpt.get("corner") in ("inside", "outside"):
-                                    cm = self.mgr.call_driver(
+                                act = wpt.get("action")
+                                if act == "rotate":
+                                    self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=15.0)
+                                elif act == "reverse":
+                                    self.mgr.call_driver(
                                         "POST",
-                                        "/internal/corner_maneuver",
+                                        "/internal/move",
                                         {
-                                            "kind": wpt["corner"],
-                                            "next_yaw": wpt["next_yaw"],
-                                            "backup_m": wpt.get("backup_m", 0.075),
-                                            "backup_max_m": wpt.get("backup_max_m", 0.198),
+                                            "dist_m": -abs(float(wpt.get("dist_m", 0.10))),
+                                            "speed_mps": 0.06,
+                                            "stop_on_ir_falloff": bool(wpt.get("stop_on_ir_falloff", False)),
                                         },
                                         timeout=15.0,
                                     )
-                                    if not cm.get("success"):
-                                        self.mgr.get_logger().warning(f"Furniture corner maneuver {wpt['corner']} note: {cm}")
+                                else:
+                                    st = ""
+                                    for wpt_try in range(2):
+                                        fl_line = None if did_rc else ((fl[w_idx - 1]["x"], fl[w_idx - 1]["y"]) if w_idx > 0 else None)
+                                        self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False, line_start=fl_line)
+                                        st = self._wait_nav_done(
+                                            timeout_s=45.0,
+                                            tracker=tracker,
+                                            allow_eco=True,
+                                            vacuum=vacuum,
+                                            brush=brush,
+                                            goal_xy=(wpt["x"], wpt["y"]),
+                                        )
+                                        if st == "cancelled":
+                                            final_state = "cancelled"
+                                            final_msg = f"Stopped during {zname} furniture (cancelled)"
+                                            return
+                                        if st == "fault":
+                                            pre_snap = self.mgr.capture_snapshot()
+                                            if wpt_try == 0 and self._recover_disconnect(
+                                                f"edging {zname} furniture",
+                                                rearm_clean=True,
+                                                vacuum=vacuum,
+                                                brush=brush,
+                                                profile="edge",
+                                            ):
+                                                continue
+                                            fault_snapshot = pre_snap
+                                            final_state = "fault"
+                                            final_msg = (
+                                                f"Stopped during {zname} furniture (wheel_drop)"
+                                                if self.mgr.latest_status.get("wheel_drops")
+                                                else f"Robot offline / disconnected during {zname} furniture"
+                                            )
+                                            return
+                                        break
+                                    if st != "done:4":
+                                        self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
+                                    elif ("action" not in wpt) and wpt.get("corner") in ("inside", "outside"):
+                                        cm = self.mgr.call_driver(
+                                            "POST",
+                                            "/internal/corner_maneuver",
+                                            {
+                                                "kind": wpt["corner"],
+                                                "next_yaw": wpt["next_yaw"],
+                                                "backup_m": wpt.get("backup_m", 0.075),
+                                                "backup_max_m": wpt.get("backup_max_m", 0.198),
+                                            },
+                                            timeout=15.0,
+                                        )
+                                        if not cm.get("success"):
+                                            self.mgr.get_logger().warning(f"Furniture corner maneuver {wpt['corner']} note: {cm}")
                     finally:
                         if self.mgr.is_running():
                             fr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
@@ -2002,6 +2055,7 @@ HTML_PAGE = """<!doctype html>
       <span class="lchip"><span class="lswatch" style="background:#f59e0b"></span>To-Go Edge</span>
       <span class="lchip"><span class="lswatch" style="background:#22d3ee"></span>To-Go Sweep</span>
       <span class="lchip"><span class="lswatch" style="background:#64748b"></span>Transit</span>
+      <span class="lchip"><span class="lswatch" style="background:#fb923c"></span>Simulated Path</span>
       <span class="lchip"><span class="lswatch" style="background:#4ade80"></span>Actual Path</span>
       <span class="lchip"><span class="lswatch" style="background:rgba(34,197,94,0.65);height:10px"></span>Cleaned Brush Area</span>
     </div>
@@ -2021,6 +2075,7 @@ HTML_PAGE = """<!doctype html>
       <div class="sub" style="margin-top:6px"><label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="quiet_test_cb" checked> Quiet Test (No Vac/Brush)</label></div>
       <div class="toolbar" style="margin-top:6px;margin-bottom:4px">
         <button onclick="previewClean()">Preview Path</button>
+        <button onclick="simClean()">Simulate</button>
         <button class="ok" onclick="startClean(false)">Clean Selected</button>
         <button class="primary" onclick="startClean(true)">Clean All</button>
       </div>
@@ -2262,8 +2317,21 @@ async function previewClean() {
   const ids = Array.from(selectedRooms);
   const res = await callApi('api/preview_coverage', {zone_ids: ids});
   preview = res;
+  simPath = null;
   document.getElementById('preview_stats').innerText = '';
   document.getElementById('foot').innerText = 'Route preview updated on map.';
+  draw();
+}
+let simPath = null;
+async function simClean() {
+  const ids = Array.from(selectedRooms);
+  const res = await callApi('api/simulate_plan', {zone_ids: ids});
+  if (res.preview) preview = res.preview;
+  simPath = res.sim_path || null;
+  const sm = res.summary || {};
+  document.getElementById('preview_stats').innerText =
+    `Sim: ${sm.dur_s||0}s, ${sm.dist_m||0}m, col=${sm.collisions||0}, mean=${sm.sim_mean_cm||0}cm, p90=${sm.sim_p90_cm||0}cm`;
+  document.getElementById('foot').innerText = 'Kinematic simulation overlay rendered on map.';
   draw();
 }
 async function startClean(all) {
@@ -2384,8 +2452,9 @@ function isSegCompleted(seg, m) {
   if (zid && zid === m.active_zone_id) {
     if (m.active_phase === 'done') return true;
     if (ph === 'edge' && m.active_phase === 'stripe') return true;
+    if ((ph === 'edge_rev' || ph === 'edge_reengage') && m.active_phase === 'stripe') return true;
     if (ph === 'transit' && m.active_phase === 'stripe' && wseq < 0) return true;
-    if (ph === m.active_phase && wseq >= 0 && wseq < Number(m.phase_wp_seq || 0)) return true;
+    if ((ph === m.active_phase || (m.active_phase === 'edge' && (ph === 'edge_rev' || ph === 'edge_reengage'))) && wseq >= 0 && wseq < Number(m.phase_wp_seq || 0)) return true;
   }
   return false;
 }
@@ -2435,10 +2504,19 @@ function draw() {
       if (isSegCompleted(seg, m)) continue;
       const [x1,y1] = worldToCanvas(seg[0][0], seg[0][1]);
       const [x2,y2] = worldToCanvas(seg[1][0], seg[1][1]);
-      ctx.setLineDash(seg[2] === 'transit' ? [3,3] : []);
-      ctx.strokeStyle = (seg[2] === 'edge') ? '#f59e0b' : (seg[2] === 'transit' ? '#64748b' : '#22d3ee');
+      const ph = seg[2];
+      ctx.setLineDash((ph === 'transit' || ph === 'edge_rev') ? [3,3] : []);
+      ctx.strokeStyle = (ph === 'edge') ? '#f59e0b' : (ph === 'edge_rev' ? '#fb923c' : (ph === 'edge_reengage' ? '#2dd4bf' : (ph === 'transit' ? '#64748b' : '#22d3ee')));
       ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
     }
+    ctx.restore();
+  }
+  if (simPath && simPath.length >= 2) {
+    ctx.save();
+    ctx.setLineDash([4,2]); ctx.lineWidth = 1.8; ctx.strokeStyle = 'rgba(251,146,60,0.85)';
+    ctx.beginPath();
+    simPath.forEach((pt, i) => { const [x,y] = worldToCanvas(pt[0], pt[1]); if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+    ctx.stroke();
     ctx.restore();
   }
   if (m.actual_path && m.actual_path.length >= 2) {
@@ -2929,6 +3007,38 @@ def main():
         mgr.last_preview = res
         return web.json_response(res)
 
+    async def h_simulate(request):
+        data = await request.json()
+        zone_ids = data.get("zone_ids") or []
+        def compute_sim():
+            mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+            all_z = mgr.zones_mgr.get_all()["cleaning_zones"]
+            sel = [z for z in all_z if z["id"] in set(zone_ids)] if zone_ids else list(all_z)
+            amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
+            sxy = (float(amcl[0]), float(amcl[1]))
+            syaw = float(amcl[2]) if len(amcl) >= 3 else 0.0
+            plan = plan_coverage(
+                sel,
+                mgr.meta,
+                MAP_PGM,
+                KEEPOUT_PGM,
+                start_xy=sxy,
+                display_pgm=MAP_DISPLAY_PGM,
+            )
+            sim = simulate_plan(
+                plan,
+                MAP_PGM,
+                mgr.meta,
+                keepout_pgm=KEEPOUT_PGM,
+                start_xy=sxy,
+                start_yaw=syaw,
+                kinematics=load_kinematics(),
+            )
+            return {"preview": plan, **sim}
+        res = await run_bg(compute_sim)
+        mgr.last_preview = res["preview"]
+        return web.json_response(res)
+
     async def h_clean(request):
         data = await request.json()
         res = await run_bg(
@@ -3035,6 +3145,7 @@ def main():
     app.router.add_post("/api/zones/rooms/{id}/rename", h_room_rename)
     app.router.add_post("/api/zones/reset_rooms", h_reset_rooms)
     app.router.add_post("/api/preview_coverage", h_preview)
+    app.router.add_post("/api/simulate_plan", h_simulate)
     app.router.add_post("/api/clean_zones", h_clean)
 
     web.run_app(app, host="0.0.0.0", port=8099, handle_signals=True)
