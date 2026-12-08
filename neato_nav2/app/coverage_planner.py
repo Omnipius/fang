@@ -146,13 +146,24 @@ def _nearest_true_rc(mask: np.ndarray, rc: tuple):
     return (int(rows[idx]), int(cols[idx]))
 
 
-def _dijkstra_dist_map(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
-    """8-connected Euclidean grid distance field from start_rc on mask (inf where unreachable)."""
+def _dijkstra_dist_map(
+    mask: np.ndarray,
+    start_rc: tuple,
+    bound_box: tuple = None,
+    targets: set = None,
+) -> np.ndarray:
+    """8-connected Euclidean grid distance field from start_rc on mask, optionally clipped to ROI and target set."""
     h, w = mask.shape
     dist = np.full((h, w), np.inf, dtype=np.float64)
     s = _nearest_true_rc(mask, start_rc)
     if s is None:
         return dist
+    r_lo, r_hi, c_lo, c_hi = bound_box if bound_box is not None else (0, h - 1, 0, w - 1)
+    r_lo = min(r_lo, s[0])
+    r_hi = max(r_hi, s[0])
+    c_lo = min(c_lo, s[1])
+    c_hi = max(c_hi, s[1])
+    rem_targets = set(targets) if targets else None
     dist[s] = 0.0
     pq = [(0.0, s[0], s[1])]
     rt2 = math.sqrt(2.0)
@@ -164,9 +175,13 @@ def _dijkstra_dist_map(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
         d, cr, cc = heapq.heappop(pq)
         if d > dist[cr, cc] + 1e-9:
             continue
+        if rem_targets is not None and (cr, cc) in rem_targets:
+            rem_targets.discard((cr, cc))
+            if not rem_targets:
+                break
         for dr, dc, cost in nbrs:
             nr, nc = cr + dr, cc + dc
-            if 0 <= nr < h and 0 <= nc < w and mask[nr, nc]:
+            if r_lo <= nr <= r_hi and c_lo <= nc <= c_hi and mask[nr, nc]:
                 if dr != 0 and dc != 0 and not (mask[cr + dr, cc] and mask[cr, cc + dc]):
                     continue
                 nd = d + cost
@@ -176,17 +191,20 @@ def _dijkstra_dist_map(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
     return dist
 
 
-def _distance_from_obstacles(obs_mask: np.ndarray) -> np.ndarray:
-    """Exact 8-connected Euclidean distance transform (in cells) from occupied obstacle pixels."""
+def _distance_from_obstacles(obs_mask: np.ndarray, bound_box: tuple = None, max_dist: float = 12.0) -> np.ndarray:
+    """Exact 8-connected Euclidean distance transform (in cells) from occupied obstacle pixels within ROI."""
     h, w = obs_mask.shape
     dist = np.full((h, w), 999.0, dtype=np.float64)
-    if not np.any(obs_mask):
+    r_lo, r_hi, c_lo, c_hi = bound_box if bound_box is not None else (0, h - 1, 0, w - 1)
+    sub = obs_mask[r_lo : r_hi + 1, c_lo : c_hi + 1]
+    if not np.any(sub):
         return dist
-    ys, xs = np.where(obs_mask)
+    ys, xs = np.where(sub)
     pq = []
-    for r, c in zip(ys.tolist(), xs.tolist()):
+    for rr, cc in zip(ys.tolist(), xs.tolist()):
+        r, c = int(rr) + r_lo, int(cc) + c_lo
         dist[r, c] = 0.0
-        pq.append((0.0, int(r), int(c)))
+        pq.append((0.0, r, c))
     heapq.heapify(pq)
     rt2 = math.sqrt(2.0)
     nbrs = (
@@ -195,11 +213,11 @@ def _distance_from_obstacles(obs_mask: np.ndarray) -> np.ndarray:
     )
     while pq:
         d, cr, cc = heapq.heappop(pq)
-        if d > dist[cr, cc] + 1e-9 or d >= 18.0:
+        if d > dist[cr, cc] + 1e-9 or d >= max_dist:
             continue
         for dr, dc, cost in nbrs:
             nr, nc = cr + dr, cc + dc
-            if 0 <= nr < h and 0 <= nc < w:
+            if r_lo <= nr <= r_hi and c_lo <= nc <= c_hi:
                 nd = d + cost
                 if nd < dist[nr, nc] - 1e-9:
                     dist[nr, nc] = nd
@@ -756,14 +774,32 @@ def _plan_stripes_for_angle(
         open_cells = new_open
     done_cells.extend(open_cells)
 
-    # Order cells by shortest walkable Dijkstra distance + monotonic lane continuity
+    # Order cells by shortest walkable Dijkstra distance (ROI-clipped + early-exit) + monotonic lane continuity
+    roi = (
+        max(0, int(rows.min()) - 14),
+        min(h - 1, int(rows.max()) + 14),
+        max(0, int(cols.min()) - 14),
+        min(w - 1, int(cols.max()) + 14),
+    )
     remaining = list(done_cells)
     cur_rc = (float(start_rc[0]), float(start_rc[1]))
     cur_lane_idx = None
     ordered_runs = []
     jump_len = 0.0
     while remaining:
-        dmap = _dijkstra_dist_map(safe_nav, cur_rc)
+        dmap = None
+        if len(remaining) > 1 or any(
+            not _line_clear_on_mask(safe_nav, cur_rc, ep)
+            for cell in remaining
+            for ep in (cell[0]["p0"], cell[0]["p1"], cell[-1]["p0"], cell[-1]["p1"])
+        ):
+            ep_targets = {
+                (min(h - 1, max(0, int(round(ep[0])))), min(w - 1, max(0, int(round(ep[1])))))
+                for cell in remaining
+                for ep in (cell[0]["p0"], cell[0]["p1"], cell[-1]["p0"], cell[-1]["p1"])
+            }
+            ep_targets = {pt for pt in ep_targets if safe_nav[pt]}
+            dmap = _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=ep_targets or None)
         best_choice = None
         best_cost = 1e12
         for ci, cell in enumerate(remaining):
@@ -773,9 +809,12 @@ def _plan_stripes_for_angle(
                 for init_rev in (False, True):
                     entry_pt = first["p1"] if init_rev else first["p0"]
                     er, ec = int(round(entry_pt[0])), int(round(entry_pt[1]))
-                    gd = float(dmap[er, ec]) if (0 <= er < h and 0 <= ec < w and math.isfinite(dmap[er, ec])) else (
-                        math.hypot(entry_pt[0] - cur_rc[0], entry_pt[1] - cur_rc[1]) + 25.0
-                    )
+                    if dmap is not None and 0 <= er < h and 0 <= ec < w and math.isfinite(dmap[er, ec]):
+                        gd = float(dmap[er, ec])
+                    else:
+                        gd = math.hypot(entry_pt[0] - cur_rc[0], entry_pt[1] - cur_rc[1])
+                        if dmap is not None:
+                            gd += 25.0
                     lane_pen = 0.0 if cur_lane_idx is None else 2.2 * abs(first["lane_idx"] - cur_lane_idx)
                     cost = gd + lane_pen
                     if cost < best_cost:
@@ -869,7 +908,14 @@ def _plan_leg_maze_probes(
         return []
 
     h, w = safe_leg.shape
-    leg_dist = _distance_from_obstacles(legs_occ)
+    zr, zc = np.where(z_mask)
+    roi = (
+        max(0, int(zr.min()) - 14),
+        min(h - 1, int(zr.max()) + 14),
+        max(0, int(zc.min()) - 14),
+        min(w - 1, int(zc.max()) + 14),
+    )
+    leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=10.0)
     cands = []
     for th in angles:
         ux, uy = math.cos(th), math.sin(th)
@@ -933,10 +979,16 @@ def _plan_leg_maze_probes(
         _stamp_segment(cur_covered, c["p0"], c["p1"], brush_r=4.2)
         picked.append((c["p0"], c["p1"]))
 
-    # Order picked probe corridors cleanly via Dijkstra on safe_leg
+    # Order picked probe corridors cleanly via ROI-clipped Dijkstra on safe_leg
     ordered = []
     while picked:
-        dmap = _dijkstra_dist_map(safe_leg, cur_rc)
+        ep_targets = {
+            (min(h - 1, max(0, int(round(ep[0])))), min(w - 1, max(0, int(round(ep[1])))))
+            for pair in picked
+            for ep in pair
+        }
+        ep_targets = {pt for pt in ep_targets if safe_leg[pt]}
+        dmap = _dijkstra_dist_map(safe_leg, cur_rc, bound_box=roi, targets=ep_targets or None)
         best = None
         best_d = 1e12
         for idx, (p0, p1) in enumerate(picked):
@@ -1172,9 +1224,22 @@ def plan_coverage(
             raw_floops = _extract_furniture_loops(
                 edge_cleanable, z_mask, res, inside_shift_cells=inside_shift_cells, min_area_m2=0.18
             )
+            z_rows, z_cols = np.where(z_mask)
+            z_roi = (
+                max(0, int(z_rows.min()) - 12),
+                min(h - 1, int(z_rows.max()) + 12),
+                max(0, int(z_cols.min()) - 12),
+                min(w - 1, int(z_cols.max()) + 12),
+            )
             rem_fl = list(raw_floops)
             while rem_fl:
-                dmap = _dijkstra_dist_map(edge_safe, cur_rc)
+                ftargets = {
+                    (min(h - 1, max(0, int(round(pt[0])))), min(w - 1, max(0, int(round(pt[1])))))
+                    for fl in rem_fl
+                    for pt in fl[:-1]
+                }
+                ftargets = {pt for pt in ftargets if edge_safe[pt]}
+                dmap = _dijkstra_dist_map(edge_safe, cur_rc, bound_box=z_roi, targets=ftargets or None)
                 best_fi = 0
                 best_d = 1e18
                 for fi, fl in enumerate(rem_fl):
