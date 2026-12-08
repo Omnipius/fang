@@ -26,6 +26,7 @@ from PIL import Image
 
 from coverage_planner import plan_coverage
 from diagnostics import DiagnosticsStore, summarize_run_motion
+from kinematics_calibrator import KinematicsCalibrator
 from map_cleaner import clean_map_file
 from mqtt_bridge import MqttBridge
 from zones_manager import ZonesManager
@@ -33,6 +34,8 @@ from zones_manager import ZonesManager
 logging.basicConfig(level=logging.INFO, format="[%(name)s] %(levelname)s: %(message)s")
 
 ROBOT_NAME = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
+ROBOT_HOST = os.environ.get("NEATO_HOST", "192.168.1.100").strip() or "192.168.1.100"
+ROBOT_PORT = int(os.environ.get("NEATO_PORT", "9100") or "9100")
 MAP_PGM = "/data/maps/map.pgm"
 MAP_RAW_PGM = "/data/maps/map.raw.pgm"
 MAP_DISPLAY_PGM = "/data/maps/map_display.pgm"
@@ -1830,6 +1833,55 @@ HTML_PAGE = """<!doctype html>
       <button onclick="callApi('api/dock')">Dock</button>
       <button class="danger" onclick="callApi('api/stop')">STOP</button>
       <button onclick="callApi('api/disengage')">Disengage</button>
+      <button onclick="openCalib()">Calibrate</button>
+    </div>
+    <div id="calib_modal" style="display:none;background:#0f172a;border:1px solid #38bdf8;border-radius:10px;padding:12px;margin-bottom:10px;font-size:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <strong>Robot Kinematics Calibration (4-Step Wizard)</strong>
+        <button class="sm" onclick="closeCalib()">Close</button>
+      </div>
+      <div class="sub" id="calib_status" style="margin-bottom:8px;color:#cbd5e1">Ready</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-bottom:10px">
+        <div class="item" style="flex-direction:column;align-items:stretch">
+          <strong>1. Right Side Flush</strong>
+          <span class="sub">Place right side flat against wall (0 mm gap).</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <span id="cal_rw" class="sub">--</span>
+            <button class="sm primary" onclick="runCalibStep('right_wall')">Measure Right</button>
+          </div>
+        </div>
+        <div class="item" style="flex-direction:column;align-items:stretch">
+          <strong>2. Front Bumper Flush</strong>
+          <span class="sub">Place flat front bumper flush against wall.</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <span id="cal_fw" class="sub">--</span>
+            <button class="sm primary" onclick="runCalibStep('front_wall')">Measure Front</button>
+          </div>
+        </div>
+        <div class="item" style="flex-direction:column;align-items:stretch">
+          <strong>3. Back Edge Flush</strong>
+          <span class="sub">Place flat back edge flush against wall.</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <span id="cal_bw" class="sub">--</span>
+            <button class="sm primary" onclick="runCalibStep('rear_wall')">Measure Rear</button>
+          </div>
+        </div>
+        <div class="item" style="flex-direction:column;align-items:stretch">
+          <strong>4. 360° Clear-Floor Spin</strong>
+          <span class="sub">Place in clear space near walls; spins in place ~36s.</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <span id="cal_sp" class="sub">--</span>
+            <button class="sm primary" onclick="runCalibStep('spin')">Run 360° Spin</button>
+          </div>
+        </div>
+      </div>
+      <div id="calib_summary" style="background:#070d18;border:1px solid #1e293b;border-radius:8px;padding:8px;margin-bottom:8px;font-family:monospace;font-size:11px;white-space:pre-wrap"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="ok sm" onclick="applyCalib()">Save &amp; Apply (#GEOM)</button>
+        <button class="danger sm" onclick="resetCalib()">Reset Defaults</button>
+        <button class="sm" onclick="toggleCpp()">Show C++ Snippet</button>
+      </div>
+      <pre id="calib_cpp" style="display:none;background:#070d18;border:1px solid #1e293b;border-radius:6px;padding:8px;margin-top:8px;font-size:11px;overflow-x:auto"></pre>
     </div>
     <div id="drawbar" class="drawbar">
       <span id="draw_hint">Click corners on map (3+ points)</span>
@@ -2226,6 +2278,59 @@ function draw() {
   ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(ax, ay); ctx.stroke();
   ctx.restore();
 }
+
+let calibTimer = null;
+function openCalib() {
+  document.getElementById('calib_modal').style.display = 'block';
+  refreshCalib();
+}
+function closeCalib() {
+  document.getElementById('calib_modal').style.display = 'none';
+  if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
+}
+function toggleCpp() {
+  const el = document.getElementById('calib_cpp');
+  el.style.display = (el.style.display === 'none') ? 'block' : 'none';
+}
+async function refreshCalib() {
+  try {
+    const c = await (await fetch('api/calibration')).json();
+    const d = c.draft || {};
+    document.getElementById('cal_rw').innerText = d.right_wall ? `${d.right_wall.wall_sensor_zero_mm} mm` : '--';
+    document.getElementById('cal_fw').innerText = d.front_wall ? `${d.front_wall.turret_to_front_mm} mm` : '--';
+    document.getElementById('cal_bw').innerText = d.rear_wall ? `${d.rear_wall.turret_to_rear_mm} mm` : '--';
+    document.getElementById('cal_sp').innerText = d.spin ? `RMS ${d.spin.rms_residual_mm} mm` : '--';
+    const stEl = document.getElementById('calib_status');
+    stEl.innerText = c.error ? `ERROR: ${c.error}` : (c.active ? `${c.message} (${c.progress}/${c.total_steps})` : c.message);
+    stEl.style.color = c.error ? '#fca5a5' : (c.active ? '#fde68a' : '#86efac');
+    const k = c.preview || c.saved || {};
+    document.getElementById('calib_summary').innerText =
+      `ACTIVE/PREVIEW: wb=${k.wheel_base_m}m  front_x=${k.d_front_x}m  half_w=${k.d_half_w}m  rear_r=${k.d_rear_r}m\n` +
+      `LASER: x_off=${k.laser_x_offset}m  y_off=${k.laser_y_offset}m  turret_front=${k.turret_to_front_m}m  turret_rear=${k.turret_to_rear_m}m  wall0=${k.wall_sensor_zero_mm}mm  cw=${k.lds_is_cw}\n` +
+      `CMD: ${c.geom_cmd || ''}`;
+    document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
+    if (c.active && document.getElementById('calib_modal').style.display !== 'none') {
+      calibTimer = setTimeout(refreshCalib, 800);
+    }
+  } catch (e) {}
+}
+async function runCalibStep(step) {
+  const r = await (await fetch('api/calibration/step', {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({step})
+  })).json();
+  if (r.error) document.getElementById('calib_status').innerText = 'ERROR: ' + r.error;
+  refreshCalib();
+}
+async function applyCalib() {
+  const r = await (await fetch('api/calibration/apply', {method:'POST'})).json();
+  document.getElementById('calib_status').innerText = r.error ? ('ERROR: ' + r.error) : 'Saved kinematics & queued #GEOM apply on next Engage.';
+  refreshCalib();
+}
+async function resetCalib() {
+  await fetch('api/calibration/reset', {method:'POST'});
+  refreshCalib();
+}
+
 init();
 </script></body></html>
 """
@@ -2235,6 +2340,7 @@ def main():
     meta = load_map_meta()
     mgr = Nav2Manager(meta)
     mission = CleanMissionRunner(mgr)
+    calibrator = KinematicsCalibrator(ROBOT_HOST, ROBOT_PORT, BRIDGE_SWITCH, SUPERVISOR_TOKEN, logger=mgr.get_logger())
     atexit.register(mgr.stop_stack)
 
     def get_mqtt_state():
@@ -2623,7 +2729,43 @@ def main():
     async def h_error_clear(_):
         return web.json_response(await run_bg(mgr.clear_error))
 
+    async def h_calib_get(_):
+        return web.json_response(calibrator.get_status())
+
+    async def h_calib_step(request):
+        ms = mission.get_status()
+        if mgr.is_running() or ms["state"] in ("running", "recharging"):
+            return web.json_response(
+                {"error": "Disengage / stop Nav2 & cleaning mission before running hardware calibration."},
+                status=409,
+            )
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        step_name = str(data.get("step", "")).strip()
+        try:
+            calibrator.start_step(step_name)
+        except (ValueError, RuntimeError) as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        return web.json_response({"started": True, "step": step_name, "status": calibrator.get_status()})
+
+    async def h_calib_apply(_):
+        try:
+            saved = calibrator.apply_draft()
+            return web.json_response({"success": True, "saved": saved, "status": calibrator.get_status()})
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def h_calib_reset(_):
+        saved = calibrator.reset_defaults()
+        return web.json_response({"success": True, "saved": saved, "status": calibrator.get_status()})
+
     app.router.add_get("/", h_index)
+    app.router.add_get("/api/calibration", h_calib_get)
+    app.router.add_post("/api/calibration/step", h_calib_step)
+    app.router.add_post("/api/calibration/apply", h_calib_apply)
+    app.router.add_post("/api/calibration/reset", h_calib_reset)
     app.router.add_get("/api/meta", h_meta)
     app.router.add_get("/api/state", h_state)
     app.router.add_get("/api/diagnostics", h_diagnostics)

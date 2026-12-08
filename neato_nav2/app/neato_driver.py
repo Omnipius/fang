@@ -35,6 +35,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from diagnostics import MotionQualityTracker, summarize_scan
+from kinematics_calibrator import format_geom_command, load_kinematics
 from map_cleaner import clean_occupancy_map_layers
 
 
@@ -203,7 +204,10 @@ class NeatoDriver(Node):
         self._chamfer_ev = threading.Event()
         self._chamfer_lock = threading.Lock()
         self._chamfer_scan = None
-        self.motion_tracker = MotionQualityTracker()
+        self.kinematics = load_kinematics()
+        self.motion_tracker = MotionQualityTracker(
+            wall_sensor_zero_mm=float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
+        )
         self._static_map_cache = None
 
         # Active goal tracking
@@ -235,6 +239,16 @@ class NeatoDriver(Node):
         )
         with urllib.request.urlopen(req, timeout=8) as r:
             r.read()
+
+    def _send_geom_config(self):
+        try:
+            self.kinematics = load_kinematics()
+            self.motion_tracker.wall_sensor_zero_mm = float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
+            ack = self._handshake_cmd(format_geom_command(self.kinematics), wait_s=1.0, expect="#ACK GEOM")
+            if "#ACK GEOM" not in ack:
+                self.get_logger().warning(f"Bridge #GEOM skipped/unsupported: {ack!r}")
+        except Exception as exc:
+            self.get_logger().warning(f"Bridge #GEOM send failed: {exc}")
 
     def _send_line(self, line: str) -> bool:
         with self.tx_lock:
@@ -1006,6 +1020,7 @@ class NeatoDriver(Node):
                     ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
                     if "AUTO_ON" not in ack:
                         raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+                    self._send_geom_config()
                     self.auto_mode = True
                     self.engaged = True
                     return {"success": True, "mode": "manual", "slam_active": self.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
@@ -2517,6 +2532,7 @@ class NeatoDriver(Node):
                 ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
                 if "AUTO_ON" not in ack:
                     raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
+                self._send_geom_config()
 
                 self.auto_mode = True
                 self.engaged = True
@@ -2969,6 +2985,7 @@ class NeatoDriver(Node):
                 ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
                 if "AUTO_ON" not in ack:
                     raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+                self._send_geom_config()
                 self.auto_mode = True
                 self.engaged = True
 

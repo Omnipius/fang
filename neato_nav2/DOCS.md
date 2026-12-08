@@ -49,7 +49,22 @@ A blank `160x160` placeholder map (`0.05 m/px`, origin `[-4.0, -4.0, 0.0]`) is b
      - `/config/neato_nav2/map.yaml` (ensure `image: map.pgm` is set inside `map.yaml`)
   2. Restart the **Neato ROS 2 Nav2** add-on. On startup, `run.sh` copies `/homeassistant/neato_nav2/map.{pgm,yaml}` into `/data/maps/` automatically.
 
-### 4. Configuration Options
+### 4. Calibrate Robot Kinematics (Recommended for New Models / Units)
+
+Different Neato models (D3, D5, D7, Botvac Connected) and aftermarket casters, bumpers, or LIDAR mounts vary slightly in axle-to-turret offset, wheel track width, front/rear overhang, and right-wall IR sensor zero point. Calibrating once during onboarding eliminates corner clipping on wall approaches, asymmetric wall-hugging drift, and inaccurate arc-clearance predictions.
+
+1. Make sure **Nav2 / cleaning is idle** (`Disengage` first if engaged).
+2. Open the add-on Ingress UI and click **Calibrate** (or drive via the REST API `/api/calibration*`) to run the **4-step guided sequence** using raw UART (`TestMode On`, vacuum/brush off):
+   - **Step 1 — Right Side Flush** (`POST /api/calibration/step` `{"step": "right_wall"}`): Place the robot's right side flat against a smooth wall (`0 mm` gap) to measure `wall_sensor_zero_mm`.
+   - **Step 2 — Front Bumper Flush** (`{"step": "front_wall"}`): Place the flat front bumper flush against a wall to measure `turret_to_front_m` from LIDAR rays within `±20°` of `0°`.
+   - **Step 3 — Back Edge Flush** (`{"step": "rear_wall"}`): Place the back edge flush against a wall. Where direct `180°` rays hit the LIDAR minimum-range blind zone (`< 140 mm`), oblique rays (`110°–164°`, `196°–250°`) automatically solve `turret_to_rear_m` via `-dist * cos(deg)`.
+   - **Step 4 — 360° Clear-Floor Spin** (`{"step": "spin"}`): Set the robot in clear floor space (`~0.5 m` radius clearance) near room walls. The robot steps through 12 in-place increments (`~360°`, aborting automatically if any bumper or wheel-drop triggers), runs point-to-line ICP against the global scan cloud plus a 4-parameter circle least-squares fit, and solves exact `wheel_base_m`, `laser_x_offset`, `laser_y_offset`, LDS chirality, `d_front_x`, `d_rear_r`, and `d_corner_swing_r`. Verify **Fit RMS `<= 10 mm`** (`~2.5–3.5 mm` typical).
+3. Click **Save & Apply (#GEOM)** (`POST /api/calibration/apply`) to persist `/data/kinematics.json` (mirrored to `/config/neato_nav2/kinematics.json` when present).
+   - **Zero-recompile live apply:** `neato_driver.py` automatically sends `#GEOM <wheel_base_m> <d_front_x> <d_half_w> <d_rear_r> <laser_x_offset> <wall_sensor_zero_mm>` right after every `#AUTO ON` handshake, so calibrated geometry takes effect immediately without rebuilding ESPHome firmware.
+   - **Optional C++ update:** Click **Show C++ Snippet** in the wizard to copy `DEFAULT_*` values back into `config/comp/nav2_tcp_bridge.h` if you want them baked into future builds.
+   - **Reference calibrated Botvac D3 (`Slugo`) values:** `wheel_base_m = 0.2555 m`, `d_front_x = 0.1525 m`, `d_half_w = 0.1680 m`, `d_rear_r = 0.1836 m`, `laser_x_offset = -0.0929 m`, `wall_sensor_zero_mm = 50.0 mm` (`turret_to_front_m = 0.2454 m`, `turret_to_rear_m = 0.0907 m`, `fit4 RMS = 2.86 mm`).
+
+### 5. Configuration Options
 
 | Option | Default | Description |
 |---|---|---|

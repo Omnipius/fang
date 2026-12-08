@@ -23,13 +23,23 @@ namespace nav2_bridge {
 
 static const char *const TAG = "nav2_bridge";
 
-// Physical & slew-rate parameters (Neato Botvac Gen3 / D3-D7)
-static constexpr float WHEEL_BASE_M = 0.2555f;   // Measured 255.49 mm over 366.2 deg spin
-static constexpr float D_FRONT_X = 0.1525f;      // Flat front bumper ahead of axle (245.4 + (-92.9) = 152.5 mm)
-static constexpr float D_HALF_W = 0.168f;        // Half-width of flat front & sides
-static constexpr float D_REAR_R = 0.1836f;       // Rounded rear semicircle radius (90.7 - (-92.9) = 183.6 mm behind axle)
-static constexpr float LASER_X_OFFSET = -0.0929f; // LDS turret behind axle (fit4: -92.89 mm, RMS 2.86 mm)
-static constexpr float D_CORNER_SWING_R = 0.2269f; // hypot(D_FRONT_X, D_HALF_W)
+// Physical & slew-rate parameters (Neato Botvac Gen3 / D3-D7; overridable at runtime via #GEOM)
+static constexpr float DEFAULT_WHEEL_BASE_M = 0.2555f;
+static constexpr float DEFAULT_D_FRONT_X = 0.1525f;
+static constexpr float DEFAULT_D_HALF_W = 0.1680f;
+static constexpr float DEFAULT_D_REAR_R = 0.1836f;
+static constexpr float DEFAULT_LASER_X_OFFSET = -0.0929f;
+static constexpr float DEFAULT_WALL_SENSOR_ZERO_MM = 50.0f;
+
+inline float wheel_base_m = DEFAULT_WHEEL_BASE_M;
+inline float d_front_x = DEFAULT_D_FRONT_X;
+inline float d_half_w = DEFAULT_D_HALF_W;
+inline float d_rear_r = DEFAULT_D_REAR_R;
+inline float laser_x_offset = DEFAULT_LASER_X_OFFSET;
+inline float wall_sensor_zero_mm = DEFAULT_WALL_SENSOR_ZERO_MM;
+
+inline float turret_to_front_m() { return d_front_x - laser_x_offset; }
+inline float turret_to_fcorner_m() { return hypotf(turret_to_front_m(), d_half_w); }
 static constexpr float MAX_LIN_VEL = 0.22f;
 static constexpr float MAX_ANG_VEL = 0.75f;
 static constexpr float MAX_LIN_ACCEL = 0.35f;
@@ -590,7 +600,7 @@ inline void parse_motors(const std::string &payload) {
 
   if (fabsf(dL) < 1.5f && fabsf(dR) < 1.5f) {
     float ds = 0.5f * (dL + dR);
-    float dth = (dR - dL) / WHEEL_BASE_M;
+    float dth = (dR - dL) / wheel_base_m;
     float mid = odom_th + 0.5f * dth;
     odom_x += ds * cosf(mid);
     odom_y += ds * sinf(mid);
@@ -1118,11 +1128,11 @@ inline bool find_carrot(float mx, float my, float base_lookahead, float &cx, flo
 }
 
 inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
-  float fx = D_FRONT_X + (half_w_eff - D_HALF_W);
-  if (fx < 0.145f) fx = 0.145f;
-  float rr = D_REAR_R + (half_w_eff - D_HALF_W);
-  if (rr < 0.145f) rr = 0.145f;
-  if (lx >= 0.0f) {
+  float fx = d_front_x + (half_w_eff - d_half_w);
+  if (fx < 0.120f) fx = 0.120f;
+  float rear_cx = -(d_rear_r - d_half_w);
+  if (rear_cx > 0.0f) rear_cx = 0.0f;
+  if (lx >= rear_cx) {
     float ay = fabsf(ly);
     float dx = lx - fx;
     float dy = ay - half_w_eff;
@@ -1131,7 +1141,7 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
     }
     return hypotf(fmaxf(0.0f, dx), fmaxf(0.0f, dy));
   }
-  return hypotf(lx, ly) - rr;
+  return hypotf(lx - rear_cx, ly) - half_w_eff;
 }
 
 inline float eval_arc_clearance(float v, float w, float half_w, float look_s) {
@@ -1155,7 +1165,7 @@ inline float eval_arc_clearance(float v, float w, float half_w, float look_s) {
     float r = lds_ring[b];
     if (r >= 1.25f || r < 0.15f) continue;
     float ang = (b * 5.0f + 2.5f) * 0.0174532925f;
-    float px = LASER_X_OFFSET + r * cosf(ang);
+    float px = laser_x_offset + r * cosf(ang);
     float py = r * sinf(ang);
     for (int k = 0; k < 4; ++k) {
       float dx = px - rx[k];
@@ -1215,7 +1225,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       last_chg_ms = 0;
       emit_frame("#E MOVE_DONE\x1A");
     } else if (move_dir < 0.0f && last_lds_ms > 0 && (now_ms - last_lds_ms < 2500) &&
-               eval_arc_clearance(-0.07f, 0.0f, D_HALF_W, 0.35f) < 0.012f) {
+               eval_arc_clearance(-0.07f, 0.0f, d_half_w, 0.35f) < 0.012f) {
       ctrl_mode = MODE_IDLE;
       immediate_stop = true;
       emit_frame("#E REAR_COLLISION\x1A");
@@ -1253,8 +1263,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       float t_est = rot_rem_yaw / mag;
       horizon_s = fminf(1.2f, fmaxf(0.05f, t_est * 0.85f));
       if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
-        if (eval_arc_clearance(0.0f, w_t, D_HALF_W, 0.50f) < 0.012f &&
-            eval_arc_clearance(-0.065f, 0.0f, D_HALF_W, 0.45f) >= 0.020f) {
+        if (eval_arc_clearance(0.0f, w_t, d_half_w, 0.50f) < 0.012f &&
+            eval_arc_clearance(-0.065f, 0.0f, d_half_w, 0.45f) >= 0.020f) {
           v_t = -0.065f;
           w_t = 0.0f;
           horizon_s = 0.45f;
@@ -1337,8 +1347,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             w_t = (yaw_err >= 0.0f) ? mag : -mag;
             horizon_s = fminf(1.0f, fmaxf(0.18f, (fabsf(yaw_err) / mag) * 0.90f));
             if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
-              if (eval_arc_clearance(0.0f, w_t, D_HALF_W, 0.50f) < 0.012f &&
-                  eval_arc_clearance(-0.065f, 0.0f, D_HALF_W, 0.45f) >= 0.020f) {
+              if (eval_arc_clearance(0.0f, w_t, d_half_w, 0.50f) < 0.012f &&
+                  eval_arc_clearance(-0.065f, 0.0f, d_half_w, 0.45f) >= 0.020f) {
                 v_t = -0.065f;
                 w_t = 0.0f;
                 horizon_s = 0.45f;
@@ -1376,23 +1386,23 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           w_t = (herr >= 0.0f) ? mag : -mag;
           horizon_s = fminf(1.2f, fmaxf(0.20f, (fabsf(herr) / mag) * 0.90f));
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
-            float rot_clr = eval_arc_clearance(0.0f, w_t, D_HALF_W, 0.50f);
+            float rot_clr = eval_arc_clearance(0.0f, w_t, d_half_w, 0.50f);
             if (rot_clr < 0.012f) {
               float arc_w = (herr >= 0.0f) ? 0.35f : -0.35f;
               if ((rear_clear_cooldown_ms == 0 || (now_ms - rear_clear_cooldown_ms) > 20000) &&
-                  eval_arc_clearance(-0.065f, 0.0f, D_HALF_W, 0.45f) >= 0.025f) {
+                  eval_arc_clearance(-0.065f, 0.0f, d_half_w, 0.45f) >= 0.025f) {
                 v_t = -0.065f;
                 w_t = 0.0f;
                 horizon_s = 0.45f;
-              } else if (eval_arc_clearance(0.070f, arc_w, D_HALF_W - 0.008f, 0.50f) >= 0.015f) {
+              } else if (eval_arc_clearance(0.070f, arc_w, d_half_w - 0.008f, 0.50f) >= 0.015f) {
                 v_t = 0.070f;
                 w_t = arc_w;
                 horizon_s = 0.50f;
-              } else if (eval_arc_clearance(0.070f, 0.0f, D_HALF_W - 0.008f, 0.45f) >= 0.020f) {
+              } else if (eval_arc_clearance(0.070f, 0.0f, d_half_w - 0.008f, 0.45f) >= 0.020f) {
                 v_t = 0.070f;
                 w_t = 0.0f;
                 horizon_s = 0.45f;
-              } else if (fabsf(herr) > 2.2f && eval_arc_clearance(0.0f, -w_t, D_HALF_W, 0.50f) >= 0.025f) {
+              } else if (fabsf(herr) > 2.2f && eval_arc_clearance(0.0f, -w_t, d_half_w, 0.50f) >= 0.025f) {
                 w_t = -w_t;
               } else if (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000)) {
                 obstacle_cooldown_ms = now_ms;
@@ -1437,8 +1447,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             }
             if (d_goal > 0.25f && fabsf(herr) < 0.35f && cte < 0.18f && lds_front_m > 0.38f) {
               if (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1200) &&
-                  wall_sensor_mm >= 40.0f && wall_sensor_mm <= 135.0f) {
-                float gap_m = fmaxf(0.0f, (wall_sensor_mm - 50.0f) * 0.001f);
+                  wall_sensor_mm >= (wall_sensor_zero_mm - 10.0f) &&
+                  wall_sensor_mm <= (wall_sensor_zero_mm + 85.0f)) {
+                float gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
                 float w_gap = 0.0f;
                 if (gap_m < 0.018f) {
                   w_gap = clampf(4.5f * (0.022f - gap_m), 0.0f, 0.26f);
@@ -1449,7 +1460,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 if ((d_fcorner < 0.335f || d_fr < 0.245f) && w_wall < 0.0f) {
                   w_wall = 0.0f;
                 }
-                if (d_fcorner < 0.305f || d_fr < 0.210f) {
+                if (d_fcorner < (turret_to_fcorner_m() + 0.008f) || d_fr < 0.210f) {
                   w_wall = fmaxf(w_wall, 0.18f);
                 }
                 if (prev_edge_gap_m >= 0.0f && (prev_edge_gap_m - gap_m) > 0.003f && w_wall < 0.0f) {
@@ -1465,7 +1476,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           }
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
             bool clean_prof = is_clean_mode;
-            float front_stop = clean_prof ? 0.258f : 0.280f;
+            float t_front = turret_to_front_m();
+            float front_stop = clean_prof ? (t_front + 0.013f) : (t_front + 0.035f);
             float slow_start = clean_prof ? 0.50f : 0.44f;
             float half_w = clean_prof ? 0.155f : 0.175f;
             float look_s = clean_prof ? 0.45f : 0.75f;
@@ -1558,21 +1570,23 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       }
       float front_min = lds_front_m;
       bool ir_ok = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1500) &&
-                    wall_sensor_mm >= 40.0f && wall_sensor_mm <= 135.0f);
+                    wall_sensor_mm >= (wall_sensor_zero_mm - 10.0f) &&
+                    wall_sensor_mm <= (wall_sensor_zero_mm + 85.0f));
       bool has_wall = false;
       float gap_m = 0.010f;
       if (ir_ok) {
-        gap_m = fmaxf(0.0f, (wall_sensor_mm - 50.0f) * 0.001f);
+        gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
         has_wall = true;
       } else if (d_right <= 0.45f) {
-        gap_m = fmaxf(0.0f, d_right - 0.168f);
+        gap_m = fmaxf(0.0f, d_right - d_half_w);
         has_wall = true;
       }
       float angle_err = (d_fr <= 0.65f && d_rr <= 0.65f)
           ? clampf(d_rr - d_fr, -0.15f, 0.15f)
           : 0.0f;
       if (!edge_corner_turning &&
-          (front_min <= 0.305f || d_fcorner <= 0.315f ||
+          (front_min <= (turret_to_front_m() + 0.060f) ||
+           d_fcorner <= (turret_to_fcorner_m() + 0.018f) ||
            (has_wall && gap_m < 0.06f && d_fl <= 0.260f))) {
         edge_corner_turning = true;
         edge_corner_turn_until_ms = now_ms + 450;
@@ -1586,8 +1600,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           w_t = 0.40f;
           horizon_s = 0.95f;
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
-            if (eval_arc_clearance(0.0f, 0.40f, D_HALF_W, 0.45f) < 0.010f &&
-                eval_arc_clearance(-0.060f, 0.0f, D_HALF_W, 0.40f) >= 0.020f) {
+            if (eval_arc_clearance(0.0f, 0.40f, d_half_w, 0.45f) < 0.010f &&
+                eval_arc_clearance(-0.060f, 0.0f, d_half_w, 0.40f) >= 0.020f) {
               v_t = -0.060f;
               w_t = 0.12f;
               horizon_s = 0.40f;
@@ -1646,8 +1660,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  float vL = v_cmd - 0.5f * w_cmd * WHEEL_BASE_M;
-  float vR = v_cmd + 0.5f * w_cmd * WHEEL_BASE_M;
+  float vL = v_cmd - 0.5f * w_cmd * wheel_base_m;
+  float vR = v_cmd + 0.5f * w_cmd * wheel_base_m;
   float max_wheel = fmaxf(fabsf(vL), fabsf(vR));
   int spd = (int) lroundf(max_wheel * 1000.0f);
   if (spd < 1) spd = 1;
@@ -1658,7 +1672,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   int dL = (int) lroundf(vL * horizon_s * 1000.0f);
   int dR = (int) lroundf(vR * horizon_s * 1000.0f);
   if (ctrl_mode == MODE_ROTATE && rot_rem_yaw > 0.0f) {
-    int max_arc = (int) lroundf(0.5f * rot_rem_yaw * WHEEL_BASE_M * 1000.0f);
+    int max_arc = (int) lroundf(0.5f * rot_rem_yaw * wheel_base_m * 1000.0f);
     if (max_arc < 2) max_arc = 2;
     if (abs(dL) > max_arc) dL = (dL >= 0) ? max_arc : -max_arc;
     if (abs(dR) > max_arc) dR = (dR >= 0) ? max_arc : -max_arc;
@@ -1752,6 +1766,21 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     prev_edge_gap_m = -1.0f;
     last_motion_ms = esphome::millis();
     emit_frame("#ACK PROFILE EDGE\x1A");
+    return;
+  }
+  if (starts_with(line, "#GEOM ")) {
+    float wb = 0.0f, dfx = 0.0f, dhw = 0.0f, drr = 0.0f, lx = 0.0f, wall0 = 0.0f;
+    if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
+      wheel_base_m = clampf(wb, 0.18f, 0.35f);
+      d_front_x = clampf(dfx, 0.10f, 0.25f);
+      d_half_w = clampf(dhw, 0.12f, 0.22f);
+      d_rear_r = clampf(drr, 0.12f, 0.25f);
+      laser_x_offset = clampf(lx, -0.15f, 0.05f);
+      wall_sensor_zero_mm = clampf(wall0, 10.0f, 120.0f);
+      emit_frame("#ACK GEOM\x1A");
+    } else {
+      emit_frame("#ERR GEOM_ARGS\x1A");
+    }
     return;
   }
   if (starts_with(line, "#EDGE ")) {
