@@ -1761,7 +1761,8 @@ HTML_PAGE = """<!doctype html>
   button:hover{background:#334155} button.active{background:#0284c7;border-color:#7dd3fc}
   button.primary{background:#0369a1;border-color:#38bdf8} button.ok{background:#166534;border-color:#22c55e}
   button.danger{background:#7f1d1d;border-color:#ef4444} button.sm{padding:4px 8px;font-size:11px}
-  canvas{background:#070d18;border:1px solid var(--border);border-radius:10px;width:100%;height:auto;cursor:crosshair;display:block}
+  .map-wrap{display:flex;justify-content:center;align-items:center;background:#070d18;border:1px solid var(--border);border-radius:10px;padding:8px;overflow:hidden}
+  canvas{background:#070d18;border-radius:6px;width:auto;height:auto;max-width:100%;max-height:75vh;cursor:crosshair;display:block}
   h3{margin:10px 0 6px;font-size:14px;color:#cbd5e1;display:flex;justify-content:space-between;align-items:center}
   .list{display:flex;flex-direction:column;gap:5px;max-height:240px;overflow-y:auto}
   .item{display:flex;align-items:center;justify-content:space-between;gap:6px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:6px 8px;font-size:12px}
@@ -1806,7 +1807,7 @@ HTML_PAGE = """<!doctype html>
       <button class="sm" onclick="polyPts.pop();draw()">Undo Point</button>
       <button class="danger sm" onclick="setMode('select')">Cancel</button>
     </div>
-    <canvas id="cv"></canvas>
+    <div class="map-wrap"><canvas id="cv"></canvas></div>
     <div class="sub" id="foot">Click the map to select zones, draw keep-out areas, or set a navigation goal.</div>
   </div>
 
@@ -1841,8 +1842,9 @@ mapImg.src = 'api/map.png';
 
 async function loadMeta() {
   meta = await (await fetch('api/meta')).json();
-  S = Math.max(1, Math.min(4, Math.floor(900 / Math.max(meta.width, meta.height))));
+  S = Math.max(2, Math.min(4, Math.floor(1400 / Math.max(meta.width, meta.height))));
   cv.width = meta.width * S; cv.height = meta.height * S;
+  cv.style.aspectRatio = `${cv.width} / ${cv.height}`;
 }
 
 async function init() {
