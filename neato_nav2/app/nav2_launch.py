@@ -20,7 +20,7 @@ def generate_launch_description():
             package="tf2_ros",
             executable="static_transform_publisher",
             name="base_to_laser_tf",
-            arguments=["--x", "0", "--y", "0", "--z", "0.08",
+            arguments=["--x", "-0.0929", "--y", "-0.0007", "--z", "0.08",
                        "--yaw", "0", "--pitch", "0", "--roll", "0",
                        "--frame-id", "base_link", "--child-frame-id", "base_laser"],
             output="screen",

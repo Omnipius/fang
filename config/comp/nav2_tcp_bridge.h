@@ -1516,7 +1516,26 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 lds_right_gap_m = fmaxf(0.0f, 0.5f * (y_fr + y_rr) - d_half_w);
               }
             }
-            if (d_goal > 0.07f && fabsf(herr) < 0.55f && front_box_x > (turret_to_front_m() + 0.045f)) {
+            bool approaching_corner = (d_goal <= 0.28f || front_box_x <= (turret_to_front_m() + 0.18f));
+            if (approaching_corner && d_goal > 0.045f && fabsf(herr) < 0.45f) {
+              constexpr float TARGET_GAP_M = 0.032f;
+              bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
+                               wall_sensor_mm >= (wall_sensor_zero_mm - 12.0f) &&
+                               wall_sensor_mm <= (wall_sensor_zero_mm + 160.0f));
+              v_t = fminf(v_t, 0.09f);
+              if (ir_valid) {
+                float gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
+                float w_prot = (gap_m < 0.026f) ? clampf(5.0f * (0.026f - gap_m), 0.0f, 0.22f) : 0.0f;
+                w_t = clampf(2.6f * angle_err + w_prot, -0.04f, 0.22f);
+                prev_edge_gap_m = gap_m;
+              } else if (has_lds_wall) {
+                w_t = clampf(2.4f * angle_err, -0.04f, 0.14f);
+                prev_edge_gap_m = -1.0f;
+              } else {
+                w_t = clampf(w_t, -0.05f, 0.08f);
+                prev_edge_gap_m = -1.0f;
+              }
+            } else if (!approaching_corner && d_goal > 0.07f && fabsf(herr) < 0.55f && front_box_x > (turret_to_front_m() + 0.045f)) {
               constexpr float TARGET_GAP_M = 0.032f;
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= (wall_sensor_zero_mm - 12.0f) &&
@@ -1526,9 +1545,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 float gap_rate = (prev_edge_gap_m >= 0.0f) ? clampf(gap_m - prev_edge_gap_m, -0.025f, 0.025f) : 0.0f;
                 float err_gap = TARGET_GAP_M - gap_m;
                 float w_gap = (err_gap >= 0.0f)
-                    ? clampf(5.5f * err_gap, 0.0f, 0.28f)
-                    : clampf(1.0f * err_gap, -0.08f, 0.0f);
-                float w_wall = clampf(w_gap + 2.5f * angle_err - 8.5f * gap_rate, -0.09f, 0.30f);
+                    ? clampf(5.0f * err_gap, 0.0f, 0.26f)
+                    : clampf(2.8f * err_gap, -0.18f, 0.0f);
+                float w_wall = clampf(w_gap + 2.8f * angle_err - 7.5f * gap_rate, -0.18f, 0.26f);
                 if (fr_intrude) {
                   w_wall = fmaxf(w_wall, 0.28f);
                   v_t = fminf(v_t, 0.08f);
@@ -1538,16 +1557,16 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 } else if (gap_m < 0.024f) {
                   v_t = fminf(v_t, 0.10f);
                 }
-                if (cte <= 0.22f) {
+                if (cte <= 0.12f) {
                   w_t = w_wall;
                 } else {
-                  w_t = clampf(0.45f * w_t + 0.55f * w_wall, -0.35f, 0.35f);
+                  w_t = clampf(0.55f * w_t + 0.45f * w_wall, -0.35f, 0.35f);
                 }
                 v_t = clampf(v_t, 0.08f, 0.14f);
                 prev_edge_gap_m = gap_m;
               } else {
                 prev_edge_gap_m = -1.0f;
-                if (has_lds_wall && lds_right_gap_m <= 0.24f && cte <= 0.22f) {
+                if (has_lds_wall && lds_right_gap_m <= 0.24f && cte <= 0.12f) {
                   w_t = clampf(2.0f * angle_err - 1.2f * (lds_right_gap_m - TARGET_GAP_M), -0.18f, 0.22f);
                   if (fr_intrude) {
                     w_t = fmaxf(w_t, 0.28f);

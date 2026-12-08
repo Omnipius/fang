@@ -442,12 +442,16 @@ class NeatoDriver(Node):
             self._broadcast_odom_tf(stamp)
             self._update_amcl_from_tf()
             ax, ay, ath = self.amcl_pose
+            lx_off, ly_off = self._laser_offset()
+            ca_s, sa_s = math.cos(ath), math.sin(ath)
+            tx_s = ax + ca_s * lx_off - sa_s * ly_off
+            ty_s = ay + sa_s * lx_off + ca_s * ly_off
             scan_xy = []
             for deg in range(0, 360, 3):
                 r = ranges[deg]
                 if 0.16 <= r <= 5.05:
                     ang = ath + math.radians(deg)
-                    scan_xy.append([round(ax + r * math.cos(ang), 3), round(ay + r * math.sin(ang), 3)])
+                    scan_xy.append([round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)])
             self.latest_scan_xy = scan_xy
             msg = LaserScan()
             msg.header.stamp = stamp
@@ -718,6 +722,11 @@ class NeatoDriver(Node):
         msg.data = json.dumps(self.get_status_dict())
         self.pub_status.publish(msg)
 
+    def _laser_offset(self) -> tuple:
+        """Return calibrated (laser_x_offset, laser_y_offset) of LDS turret in base_link frame."""
+        kin = getattr(self, "kinematics", None) or {}
+        return (float(kin.get("laser_x_offset", -0.0929)), float(kin.get("laser_y_offset", -0.0007)))
+
     def _set_map_pose(
         self,
         x: float,
@@ -751,13 +760,17 @@ class NeatoDriver(Node):
 
         if reproject_scan:
             ax, ay, ath = self.amcl_pose
+            lx_off, ly_off = self._laser_offset()
+            ca_s, sa_s = math.cos(ath), math.sin(ath)
+            tx_s = ax + ca_s * lx_off - sa_s * ly_off
+            ty_s = ay + sa_s * lx_off + ca_s * ly_off
             ranges = list(self.last_ranges)
             scan_xy = []
             for deg in range(0, 360, 3):
                 r = ranges[deg]
                 if 0.16 <= r <= 5.05:
                     ang = ath + math.radians(deg)
-                    scan_xy.append([round(ax + r * math.cos(ang), 3), round(ay + r * math.sin(ang), 3)])
+                    scan_xy.append([round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)])
             self.latest_scan_xy = scan_xy
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
@@ -926,7 +939,7 @@ class NeatoDriver(Node):
                 self.get_logger().info(self.motion_tracker.format_segment_log(metrics))
         return {"success": True, "message": f"Edge follow ended ({reason})", "reason": reason, "motion": metrics}
 
-    def _wait_motion_ev(self, ev: threading.Event, timeout_s: float, stop_on_obstacle: bool = False) -> str:
+    def _wait_motion_ev(self, ev: threading.Event, timeout_s: float, stop_on_obstacle: bool = False, stop_on_bumper: bool = False) -> str:
         deadline = time.monotonic() + float(timeout_s)
         while time.monotonic() < deadline:
             if self.goal_cancel_ev.is_set():
@@ -939,6 +952,9 @@ class NeatoDriver(Node):
             if self.stalled_ev.is_set():
                 self.stalled_ev.clear()
                 return "stalled"
+            if stop_on_bumper and self.bumper_ev.is_set():
+                self.bumper_ev.clear()
+                return "bumper"
             if stop_on_obstacle and (self.obstacle_ev.is_set() or self.bumper_ev.is_set()):
                 self.obstacle_ev.clear()
                 self.bumper_ev.clear()
@@ -1027,7 +1043,10 @@ class NeatoDriver(Node):
             return {"ok": False, "reason": "no_static_map"}
         ranges = list(self.last_ranges)
         cur_x, cur_y, cur_yaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
-        res = self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True)
+        lx_off, ly_off = self._laser_offset()
+        res = self._chamfer_track_step(
+            smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off
+        )
         if res.get("ok") and res.get("accept"):
             bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
             self._set_map_pose(bx, by, byaw, reproject_scan=True)
@@ -1064,8 +1083,24 @@ class NeatoDriver(Node):
 
             self.rotate_done_ev.clear()
             self.stalled_ev.clear()
+            self.bumper_ev.clear()
             self._send_line(f"#ROTATE {tyaw:.4f} 0")
-            st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0)
+            st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
+            if st_r == "bumper":
+                self.get_logger().info("[TURN_BUMP] Bumper during rotate -> backing 45mm and retrying")
+                self.move_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_move_m(-0.045, 0.06)
+                self._wait_motion_ev(self.move_done_ev, 3.0)
+                if self.goal_cancel_ev.is_set():
+                    return {"success": False, "status": "cancelled"}
+                if not self.engaged or self.wheel_drops:
+                    return {"success": False, "status": "fault"}
+                self.rotate_done_ev.clear()
+                self.stalled_ev.clear()
+                self.bumper_ev.clear()
+                self._send_line(f"#ROTATE {tyaw:.4f} 0")
+                st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
             if st_r in ("cancelled", "fault"):
                 return {"success": False, "status": st_r}
 
@@ -1084,8 +1119,9 @@ class NeatoDriver(Node):
                     )
                     self.rotate_done_ev.clear()
                     self.stalled_ev.clear()
+                    self.bumper_ev.clear()
                     self._send_line(f"#ROTATE {tyaw:.4f} 0")
-                    st_t = self._wait_motion_ev(self.rotate_done_ev, 5.0)
+                    st_t = self._wait_motion_ev(self.rotate_done_ev, 5.0, stop_on_bumper=True)
                     if st_t in ("cancelled", "fault"):
                         return {"success": False, "status": st_t}
                     time.sleep(0.12)
@@ -1918,13 +1954,17 @@ class NeatoDriver(Node):
         res = float(smap["res"]) if smap is not None else 0.05
         sh, sw = (smap["h"], smap["w"]) if smap is not None else (0, 0)
 
+        lx_off, ly_off = self._laser_offset()
+        ca_s, sa_s = math.cos(rth), math.sin(rth)
+        tx_s = rx + ca_s * lx_off - sa_s * ly_off
+        ty_s = ry + sa_s * lx_off + ca_s * ly_off
         hits = []
         for deg, r in enumerate(list(self.last_ranges)):
             if not (0.16 <= r <= 1.45) or not math.isfinite(r):
                 continue
             ang = rth + math.radians(deg)
-            hx = rx + r * math.cos(ang)
-            hy = ry + r * math.sin(ang)
+            hx = tx_s + r * math.cos(ang)
+            hy = ty_s + r * math.sin(ang)
             if dmap is not None:
                 col = int(round((hx - ox) / res))
                 row = int(round((sh - 1) - (hy - oy) / res))
@@ -2260,15 +2300,15 @@ class NeatoDriver(Node):
             return None
 
     @staticmethod
-    def _extract_chamfer_pts(ranges: list, step: int = 3):
+    def _extract_chamfer_pts(ranges: list, step: int = 3, laser_x: float = -0.0929, laser_y: float = -0.0007):
         rx_l = []
         ry_l = []
         for deg in range(0, 360, step):
             r = ranges[deg]
             if 0.20 <= r <= 4.80:
                 a = math.radians(deg)
-                rx_l.append(r * math.cos(a))
-                ry_l.append(r * math.sin(a))
+                rx_l.append(laser_x + r * math.cos(a))
+                ry_l.append(laser_y + r * math.sin(a))
         if len(rx_l) < 30:
             return None
         return np.asarray(rx_l, dtype=np.float32), np.asarray(ry_l, dtype=np.float32)
@@ -2393,10 +2433,18 @@ class NeatoDriver(Node):
 
     @classmethod
     def _match_scan_chamfer(
-        cls, smap: dict, ranges: list, cur_x: float, cur_y: float, cur_yaw: float, force_global: bool = False
+        cls,
+        smap: dict,
+        ranges: list,
+        cur_x: float,
+        cur_y: float,
+        cur_yaw: float,
+        force_global: bool = False,
+        laser_x: float = -0.0929,
+        laser_y: float = -0.0007,
     ) -> dict:
         """Vectorized NumPy Chamfer scan matcher (wide or full-map global) against the static map distance field."""
-        pts = cls._extract_chamfer_pts(ranges, step=3)
+        pts = cls._extract_chamfer_pts(ranges, step=3, laser_x=laser_x, laser_y=laser_y)
         if pts is None:
             return {"ok": False, "reason": "insufficient_scan"}
         rel_x, rel_y = pts
@@ -2497,9 +2545,11 @@ class NeatoDriver(Node):
         cur_yaw: float,
         allow_wide: bool = True,
         allow_full_yaw: bool = True,
+        laser_x: float = -0.0929,
+        laser_y: float = -0.0007,
     ) -> dict:
         """3-tier continuous Chamfer localizer: tight tracking (Tier 1) + wide/full-yaw slip recovery (Tiers 2/3)."""
-        pts = cls._extract_chamfer_pts(ranges, step=3)
+        pts = cls._extract_chamfer_pts(ranges, step=3, laser_x=laser_x, laser_y=laser_y)
         if pts is None:
             return {"ok": False, "reason": "insufficient_scan"}
         rel_x, rel_y = pts
@@ -2565,7 +2615,9 @@ class NeatoDriver(Node):
 
         # Tier 2: wide slip recovery (±0.90m / ±60deg)
         if allow_wide and raw_cur_err > 0.085:
-            res2 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=False)
+            res2 = cls._match_scan_chamfer(
+                smap, ranges, cur_x, cur_y, cur_yaw, force_global=False, laser_x=laser_x, laser_y=laser_y
+            )
             if res2.get("ok") and res2.get("accept"):
                 return res2
 
@@ -2646,10 +2698,13 @@ class NeatoDriver(Node):
             return {"reseeded": False, "reason": "no_static_map"}
         ranges = list(self.last_ranges)
         cur_x, cur_y, cur_yaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        lx_off, ly_off = self._laser_offset()
         if force_global:
-            res = self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True)
+            res = self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off)
         else:
-            res = self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True)
+            res = self._chamfer_track_step(
+                smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off
+            )
         if not res.get("ok"):
             return {"reseeded": False, **res}
         if not res.get("accept"):
@@ -2703,6 +2758,7 @@ class NeatoDriver(Node):
             cur_yaw = wrap_angle(tyaw + oth)
             allow_recovery = (time.monotonic() - self._last_reseed_ts) >= 2.0
             try:
+                lx_off, ly_off = self._laser_offset()
                 res = self._chamfer_track_step(
                     smap,
                     ranges,
@@ -2711,6 +2767,8 @@ class NeatoDriver(Node):
                     cur_yaw,
                     allow_wide=allow_recovery,
                     allow_full_yaw=allow_recovery,
+                    laser_x=lx_off,
+                    laser_y=ly_off,
                 )
                 if res.get("ok") and res.get("accept"):
                     bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
@@ -3495,7 +3553,8 @@ class NeatoDriver(Node):
                         break
 
                 if self.ext_pwr == 1:
-                    self._set_map_pose(0.0, 0.0, 0.0)
+                    lx_off, ly_off = self._laser_offset()
+                    self._set_map_pose(-lx_off, -ly_off, 0.0)
                 elif self.last_known_amcl and math.hypot(self.last_known_amcl[0], self.last_known_amcl[1]) > 0.6:
                     self._set_map_pose(
                         float(self.last_known_amcl[0]),
