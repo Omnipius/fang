@@ -213,26 +213,46 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, stride_cells: int = 7)
     best_i = min(range(len(walk)), key=lambda i: (walk[i][0] - sr) ** 2 + (walk[i][1] - sc) ** 2)
     walk = walk[best_i:] + walk[:best_i]
 
-    simplified = _dp_simplify_closed(walk, eps=0.45)
-    ring_pts = list(simplified[:-1]) if (len(simplified) >= 2 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) < 0.5) else list(simplified)
-    filtered = []
-    m = len(ring_pts)
-    for i, pt in enumerate(ring_pts):
-        if not filtered:
-            filtered.append(pt)
-            continue
-        pr, pc = ring_pts[(i - 1) % m]
-        cr, cc = pt
-        nr_, nc_ = ring_pts[(i + 1) % m]
-        v1r, v1c = cr - pr, cc - pc
-        v2r, v2c = nr_ - cr, nc_ - cc
-        n1 = math.hypot(v1r, v1c)
-        n2 = math.hypot(v2r, v2c)
-        cos_a = ((v1r * v2r + v1c * v2c) / (n1 * n2)) if (n1 > 1e-6 and n2 > 1e-6) else 1.0
-        d_prev = math.hypot(cr - filtered[-1][0], cc - filtered[-1][1])
-        if cos_a > 0.96 or (d_prev < 1.5 and cos_a > 0.70):
-            continue
-        filtered.append(pt)
+    simplified = _dp_simplify_closed(walk, eps=0.55)
+    ring_pts = (
+        list(simplified[:-1])
+        if (len(simplified) >= 2 and math.hypot(simplified[0][0] - simplified[-1][0], simplified[0][1] - simplified[-1][1]) < 0.5)
+        else list(simplified)
+    )
+    for _ in range(3):
+        if len(ring_pts) <= 4:
+            break
+        changed = False
+        idx = 0
+        while idx < len(ring_pts) and len(ring_pts) > 4:
+            m = len(ring_pts)
+            a = ring_pts[(idx - 1) % m]
+            b = ring_pts[idx]
+            c = ring_pts[(idx + 1) % m]
+            v1r, v1c = b[0] - a[0], b[1] - a[1]
+            v2r, v2c = c[0] - b[0], c[1] - b[1]
+            n1 = math.hypot(v1r, v1c)
+            n2 = math.hypot(v2r, v2c)
+            cos_a = ((v1r * v2r + v1c * v2c) / (n1 * n2)) if (n1 > 1e-6 and n2 > 1e-6) else 1.0
+            if cos_a > 0.97:
+                ring_pts.pop(idx)
+                changed = True
+                continue
+            dab = min(n1, n2)
+            if dab < 2.2:
+                vx, vy = c[0] - a[0], c[1] - a[1]
+                l2 = vx * vx + vy * vy
+                t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((b[0] - a[0]) * vx + (b[1] - a[1]) * vy) / l2))
+                perp_d = math.hypot(b[0] - (a[0] + t * vx), b[1] - (a[1] + t * vy))
+                if perp_d <= 1.2 and _line_clear_on_mask(mask, a, c):
+                    ring_pts.pop(idx)
+                    changed = True
+                    continue
+            idx += 1
+        if not changed:
+            break
+
+    filtered = list(ring_pts)
     if len(filtered) >= 3:
         if math.hypot(filtered[0][0] - filtered[-1][0], filtered[0][1] - filtered[-1][1]) >= 1.0:
             filtered.append(filtered[0])
@@ -862,7 +882,7 @@ def plan_coverage(
     wall_clearance_m: float = 0.20,
     start_xy: tuple = (0.0, 0.0),
     perimeter_pass: bool = True,
-    edge_clearance_m: float = 0.160,
+    edge_clearance_m: float = 0.165,
     display_pgm: str = None,
     leg_clearance_m: float = 0.175,
 ) -> dict:

@@ -1558,7 +1558,8 @@ class NeatoDriver(Node):
             if dmap is not None:
                 col = int(round((hx - ox) / res))
                 row = int(round((sh - 1) - (hy - oy) / res))
-                if 0 <= row < sh and 0 <= col < sw and float(dmap[row, col]) < 0.15:
+                wall_ignore_m = 0.22 if self.motion_profile == "edge" else 0.15
+                if 0 <= row < sh and 0 <= col < sw and float(dmap[row, col]) < wall_ignore_m:
                     continue
             hits.append((hx, hy))
         if not hits:
@@ -1604,7 +1605,7 @@ class NeatoDriver(Node):
         if not samples:
             return (False, 0.0, 0)
 
-        corridor_r = 0.165 if self.motion_profile in ("clean", "edge") else 0.180
+        corridor_r = 0.150 if self.motion_profile == "edge" else (0.165 if self.motion_profile == "clean" else 0.180)
         corridor_r2 = corridor_r * corridor_r
         hit_count = 0
         min_s = 1e9
@@ -2610,7 +2611,7 @@ class NeatoDriver(Node):
                 pts = pts2
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
-                last_evt_rejoin_guard = last_replan_ts
+                last_evt_rejoin_guard = last_replan_ts + 8.5
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -2648,7 +2649,7 @@ class NeatoDriver(Node):
                 pts = pts2
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
-                last_evt_rejoin_guard = last_replan_ts
+                last_evt_rejoin_guard = last_replan_ts + 8.5
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -2701,7 +2702,7 @@ class NeatoDriver(Node):
                 pts = pts2
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
-                last_evt_rejoin_guard = last_replan_ts
+                last_evt_rejoin_guard = last_replan_ts + 8.5
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -2746,7 +2747,7 @@ class NeatoDriver(Node):
                 pts = pts2
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
-                last_evt_rejoin_guard = last_replan_ts
+                last_evt_rejoin_guard = last_replan_ts + 8.5
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue

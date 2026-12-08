@@ -227,6 +227,7 @@ inline uint32_t edge_backoff_until_ms = 0;
 inline bool edge_corner_turning = false;
 inline uint32_t obstacle_cooldown_ms = 0;
 inline float wall_sensor_mm = -1.0f;
+inline float prev_edge_gap_m = -1.0f;
 inline uint32_t wall_sensor_ms = 0;
 inline int desired_vac_pct = 0;
 inline int desired_brush_rpm = 0;
@@ -455,6 +456,7 @@ inline void reset_auto_state() {
   edge_corner_turning = false;
   obstacle_cooldown_ms = 0;
   wall_sensor_mm = -1.0f;
+  prev_edge_gap_m = -1.0f;
   wall_sensor_ms = 0;
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
@@ -1408,12 +1410,47 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           }
           v_t = clampf(v_t, 0.08f, MAX_LIN_VEL);
           w_t = clampf(v_t * kappa, -MAX_ANG_VEL, MAX_ANG_VEL);
-          if (motion_profile == PROFILE_EDGE && d_goal > 0.30f && fabsf(herr) < 0.35f && cte < 0.15f && lds_front_m > 0.30f) {
+          if (motion_profile == PROFILE_EDGE && d_goal > 0.25f && fabsf(herr) < 0.35f && cte < 0.18f && lds_front_m > 0.30f) {
             if (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1200) &&
                 wall_sensor_mm >= 15.0f && wall_sensor_mm <= 115.0f) {
               float gap_m = fmaxf(0.0f, (wall_sensor_mm - 28.0f) * 0.001f);
-              float w_wall = clampf(2.2f * (0.018f - gap_m), -0.20f, 0.24f);
+              float d_fr = 9.9f, d_rr = 9.9f, d_fcorner = 9.9f;
+              float angle_err = 0.0f;
+              if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
+                for (int b = 59; b <= 62; ++b) {
+                  if (lds_ring[b] < d_fr) d_fr = lds_ring[b];
+                }
+                for (int b = 45; b <= 48; ++b) {
+                  if (lds_ring[b] < d_rr) d_rr = lds_ring[b];
+                }
+                for (int b = 65; b <= 68; ++b) {
+                  if (lds_ring[b] < d_fcorner) d_fcorner = lds_ring[b];
+                }
+                angle_err = (d_fr <= 0.55f && d_rr <= 0.55f && fabsf(d_fr - d_rr) <= 0.16f)
+                    ? clampf(d_rr - d_fr, -0.10f, 0.10f)
+                    : 0.0f;
+              }
+              float w_gap = 0.0f;
+              if (gap_m < 0.018f) {
+                w_gap = clampf(4.5f * (0.022f - gap_m), 0.0f, 0.26f);
+              } else if (gap_m > 0.028f) {
+                w_gap = clampf(1.2f * (0.022f - gap_m), -0.09f, 0.0f);
+              }
+              float w_wall = w_gap + 1.5f * angle_err;
+              if ((d_fcorner < 0.24f || d_fr < 0.23f) && w_wall < 0.0f) {
+                w_wall = 0.0f;
+              }
+              if (d_fcorner < 0.21f || d_fr < 0.205f) {
+                w_wall = fmaxf(w_wall, 0.16f);
+              }
+              if (prev_edge_gap_m >= 0.0f && (prev_edge_gap_m - gap_m) > 0.003f && w_wall < 0.0f) {
+                w_wall = 0.0f;
+              }
+              w_wall = clampf(w_wall, -0.09f, 0.28f);
               w_t = clampf(w_t + w_wall, -MAX_ANG_VEL, MAX_ANG_VEL);
+              prev_edge_gap_m = gap_m;
+            } else {
+              prev_edge_gap_m = -1.0f;
             }
           }
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
@@ -1702,6 +1739,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#PROFILE EDGE") {
     motion_profile = PROFILE_EDGE;
+    prev_edge_gap_m = -1.0f;
     last_motion_ms = esphome::millis();
     emit_frame("#ACK PROFILE EDGE\x1A");
     return;
@@ -1791,6 +1829,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         rotating_in_place = false;
       }
       ctrl_mode = MODE_PATH;
+      prev_edge_gap_m = -1.0f;
       last_motion_ms = esphome::millis();
       motors_active = true;
       char ack[32];

@@ -647,7 +647,7 @@ class CleanedAreaTracker:
                 g[r, c] = True
 
     def is_brush_ahead_cleaned(
-        self, x: float, y: float, th: float, lookahead_m: float = 0.55, goal_xy: tuple = None
+        self, x: float, y: float, th: float, lookahead_m: float = 0.55, goal_xy: tuple = None, min_ratio: float = 0.95
     ) -> bool:
         if goal_xy is not None:
             dx = goal_xy[0] - x
@@ -668,7 +668,7 @@ class CleanedAreaTracker:
                     total += 1
                     if self.grid[r, c]:
                         cleaned += 1
-        return total >= 6 and (cleaned / float(total)) >= 0.88
+        return total >= 6 and (cleaned / float(total)) >= float(min_ratio)
 
     def cleaned_run_ahead_m(
         self, x: float, y: float, th: float, max_m: float = 2.2, goal_xy: tuple = None
@@ -703,12 +703,12 @@ class CleanedAreaTracker:
                     tot += 1
                     if self.grid[r, c]:
                         cln += 1
-            if tot >= 2 and cln >= min(tot, 2):
+            if tot >= 2 and cln == tot:
                 uncleaned_streak = 0
                 last_clean_s = s
             else:
                 uncleaned_streak += 1
-                if uncleaned_streak >= 2:
+                if uncleaned_streak >= 1:
                     break
         return last_clean_s
 
@@ -724,13 +724,13 @@ class CleanedAreaTracker:
         for i in range(steps + 1):
             s = (i / float(steps)) * dist
             bx, by = x0 + s * tx, y0 + s * ty
-            for lat in (-0.10, 0.0, 0.10):
+            for lat in (-0.12, 0.0, 0.12):
                 r, c = self._w2rc(bx + lat * nx, by + lat * ny)
                 if 0 <= r < self.h and 0 <= c < self.w:
                     total += 1
                     if self.grid[r, c]:
                         cleaned += 1
-        return total >= 12 and (cleaned / float(total)) >= 0.90
+        return total >= 12 and (cleaned / float(total)) >= 0.95
 
     def cleaned_area_m2(self) -> float:
         return round(int(np.count_nonzero(self.grid)) * self.res * self.res, 2)
@@ -873,7 +873,7 @@ class CleanMissionRunner:
                                 self._cleaned_streak_ts = now_m
                                 self._cleaned_streak_xy = (px, py)
                             moved_m = math.hypot(px - self._cleaned_streak_xy[0], py - self._cleaned_streak_xy[1])
-                            if (now_m - self._cleaned_streak_ts) >= 2.5 and moved_m >= 0.25:
+                            if (now_m - self._cleaned_streak_ts) >= 4.0 and moved_m >= 0.50:
                                 self._set_clean_motors(False, vacuum, brush, reason="traversing already-cleaned floor")
             st = str(live["nav_state"])
             if st.startswith("done:") or st == "cancelled":
@@ -948,7 +948,7 @@ class CleanMissionRunner:
         else:
             if not force and not self._motors_desired_on:
                 return
-            if not force and self._motors_last_change_ts > 0.0 and (now - self._motors_last_change_ts) < 10.0:
+            if not force and self._motors_last_change_ts > 0.0 and (now - self._motors_last_change_ts) < 15.0:
                 return
             was_on = self._motors_desired_on
             try:
