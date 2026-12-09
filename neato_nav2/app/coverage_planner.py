@@ -1461,8 +1461,35 @@ def plan_coverage(
         if larr.shape == arr.shape:
             added_live = free & (larr < 100)
             cleared_live = ((arr < 100) | legs_occ) & (larr >= 230)
-            free = (free & (~added_live)) | cleared_live
-            wall_occ = (wall_occ | added_live) & (~cleared_live)
+            added_solid = np.zeros_like(free, dtype=bool)
+            if np.any(added_live):
+                vis_live = np.zeros_like(free, dtype=bool)
+                ay_list, ax_list = np.where(added_live)
+                for r0, c0 in zip(ay_list.tolist(), ax_list.tolist()):
+                    if vis_live[r0, c0]:
+                        continue
+                    comp = []
+                    q = deque([(r0, c0)])
+                    vis_live[r0, c0] = True
+                    while q:
+                        cr, cc = q.popleft()
+                        comp.append((cr, cc))
+                        for dr in (-2, -1, 0, 1, 2):
+                            nr = cr + dr
+                            if nr < 0 or nr >= h:
+                                continue
+                            for dc in (-2, -1, 0, 1, 2):
+                                if dr == 0 and dc == 0:
+                                    continue
+                                nc = cc + dc
+                                if 0 <= nc < w and added_live[nr, nc] and not vis_live[nr, nc]:
+                                    vis_live[nr, nc] = True
+                                    q.append((nr, nc))
+                    if len(comp) >= 4:
+                        for rr, cc in comp:
+                            added_solid[rr, cc] = True
+            free = (free & (~added_solid)) | cleared_live
+            wall_occ = (wall_occ | added_solid) & (~cleared_live)
             legs_occ = legs_occ & (~cleared_live)
 
     if os.path.exists(keepout_pgm):
