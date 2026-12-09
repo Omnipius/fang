@@ -637,35 +637,88 @@ class CleanedAreaTracker:
         self.ox = float(origin[0])
         self.oy = float(origin[1])
         self.grid = np.zeros((self.h, self.w), dtype=bool)
+        self._committed_grid = np.zeros((self.h, self.w), dtype=bool)
         self.version = 0
         self.actual_path = []
         self._path_meta = []
         self._last_fix_seq = None
         self._last_fix_idx = 0
         self._last_fix_tf = None
+        self._last_stamp_pose = None
         self._stamp_offsets = [
             (lx, ly)
             for lx in (0.055, 0.095, 0.135, 0.160)
             for ly in (-0.140, -0.100, -0.060, -0.020, 0.020, 0.060, 0.100, 0.140)
         ]
 
+    @staticmethod
+    def _wrap_angle(a: float) -> float:
+        return (a + math.pi) % (2.0 * math.pi) - math.pi
+
     def _w2rc(self, wx: float, wy: float) -> tuple:
         c = int(round((wx - self.ox) / self.res))
         r = self.h - 1 - int(round((wy - self.oy) / self.res))
         return (r, c)
 
-    def stamp_pose(self, x: float, y: float, th: float):
+    def _paint_brush_at(self, grid: np.ndarray, x: float, y: float, th: float) -> bool:
         ct, st = math.cos(th), math.sin(th)
-        h, w, g = self.h, self.w, self.grid
+        h, w = self.h, self.w
         changed = False
-        with self.lock:
-            for lx, ly in self._stamp_offsets:
-                wx = x + lx * ct - ly * st
-                wy = y + lx * st + ly * ct
-                r, c = self._w2rc(wx, wy)
-                if 0 <= r < h and 0 <= c < w and not g[r, c]:
-                    g[r, c] = True
+        for lx, ly in self._stamp_offsets:
+            wx = x + lx * ct - ly * st
+            wy = y + lx * st + ly * ct
+            r, c = self._w2rc(wx, wy)
+            if 0 <= r < h and 0 <= c < w and not grid[r, c]:
+                grid[r, c] = True
+                changed = True
+        return changed
+
+    def _paint_brush_segment(
+        self,
+        grid: np.ndarray,
+        x0: float,
+        y0: float,
+        th0: float,
+        x1: float,
+        y1: float,
+        th1: float,
+    ) -> bool:
+        dist = math.hypot(x1 - x0, y1 - y0)
+        dth = self._wrap_angle(th1 - th0)
+        steps = max(1, int(math.ceil(dist / 0.04)), int(math.ceil(abs(dth) / 0.20)))
+        changed = False
+        for k in range(steps + 1):
+            t = k / float(steps)
+            if self._paint_brush_at(grid, x0 + t * (x1 - x0), y0 + t * (y1 - y0), self._wrap_angle(th0 + t * dth)):
+                changed = True
+        return changed
+
+    def _paint_tail_onto(self, grid: np.ndarray, start_idx: int) -> bool:
+        changed = False
+        for j in range(max(0, start_idx), len(self.actual_path)):
+            if self.actual_path[j][2] != 1:
+                continue
+            th_j = float(self._path_meta[j][3]) if len(self._path_meta[j]) >= 4 else 0.0
+            px_j, py_j = self.actual_path[j][0], self.actual_path[j][1]
+            if j > 0 and self.actual_path[j - 1][2] == 1:
+                px_p, py_p = self.actual_path[j - 1][0], self.actual_path[j - 1][1]
+                th_p = float(self._path_meta[j - 1][3]) if len(self._path_meta[j - 1]) >= 4 else th_j
+                if self._paint_brush_segment(grid, px_p, py_p, th_p, px_j, py_j, th_j):
                     changed = True
+            else:
+                if self._paint_brush_at(grid, px_j, py_j, th_j):
+                    changed = True
+        return changed
+
+    def stamp_pose(self, x: float, y: float, th: float):
+        x_f, y_f, th_f = float(x), float(y), float(th)
+        with self.lock:
+            prev = self._last_stamp_pose
+            if prev is not None and math.hypot(x_f - prev[0], y_f - prev[1]) <= 0.80:
+                changed = self._paint_brush_segment(self.grid, prev[0], prev[1], prev[2], x_f, y_f, th_f)
+            else:
+                changed = self._paint_brush_at(self.grid, x_f, y_f, th_f)
+            self._last_stamp_pose = (x_f, y_f, th_f)
             if changed:
                 self.version += 1
 
@@ -677,34 +730,52 @@ class CleanedAreaTracker:
         odom: list = None,
         tf_map_odom: list = None,
         pose_fix_seq: int = None,
+        th: float = None,
     ):
-        px, py = round(float(x), 3), round(float(y), 3)
+        px_f, py_f = float(x), float(y)
+        px, py = round(px_f, 3), round(py_f, 3)
         c_flag = 1 if cleaning else 0
         ox = float(odom[0]) if (odom and len(odom) >= 2) else None
         oy = float(odom[1]) if (odom and len(odom) >= 2) else None
         tf_t = tuple(float(v) for v in tf_map_odom[:3]) if (tf_map_odom and len(tf_map_odom) >= 3) else None
         with self.lock:
+            if th is not None:
+                cur_th = self._wrap_angle(float(th))
+            elif self.actual_path and math.hypot(px - self.actual_path[-1][0], py - self.actual_path[-1][1]) >= 0.01:
+                cur_th = math.atan2(py - self.actual_path[-1][1], px - self.actual_path[-1][0])
+            elif self._path_meta:
+                cur_th = float(self._path_meta[-1][3])
+            else:
+                cur_th = 0.0
+
             if pose_fix_seq is not None:
                 seq = int(pose_fix_seq)
                 if self._last_fix_seq is None:
                     if not self.actual_path:
                         self.actual_path.append([px, py, c_flag])
-                        self._path_meta.append([ox, oy, 0.0])
+                        self._path_meta.append([ox, oy, 0.0, cur_th])
+                        if cleaning:
+                            p_chg = self._paint_brush_at(self.grid, px_f, py_f, cur_th)
+                            self._committed_grid = self.grid.copy()
+                            self._last_stamp_pose = (px_f, py_f, cur_th)
+                            if p_chg:
+                                self.version += 1
                     self._last_fix_seq = seq
                     self._last_fix_idx = max(0, len(self.actual_path) - 1)
                     self._last_fix_tf = tf_t
                     return
                 if seq > self._last_fix_seq:
+                    i0 = min(self._last_fix_idx, len(self.actual_path) - 1) if self.actual_path else 0
                     if self._last_fix_tf is not None and ox is not None and oy is not None and self.actual_path:
                         tx0, ty0, tyaw0 = self._last_fix_tf
                         c0, s0 = math.cos(tyaw0), math.sin(tyaw0)
                         raw_x = tx0 + c0 * ox - s0 * oy
                         raw_y = ty0 + s0 * ox + c0 * oy
-                        dx = float(x) - raw_x
-                        dy = float(y) - raw_y
-                        i0 = min(self._last_fix_idx, len(self.actual_path) - 1)
+                        dx = px_f - raw_x
+                        dy = py_f - raw_y
+                        dyaw = self._wrap_angle(tf_t[2] - tyaw0) if tf_t is not None else 0.0
                         n = len(self.actual_path)
-                        if math.hypot(dx, dy) >= 0.004 and n > i0 + 1:
+                        if (math.hypot(dx, dy) >= 0.004 or abs(dyaw) >= 0.01) and n > i0 + 1:
                             s0_arc = self._path_meta[i0][2]
                             tail_step = math.hypot(raw_x - self.actual_path[-1][0], raw_y - self.actual_path[-1][1])
                             total_s = (self._path_meta[-1][2] - s0_arc) + tail_step
@@ -717,35 +788,74 @@ class CleanedAreaTracker:
                                 u = max(0.0, min(1.0, u))
                                 self.actual_path[j][0] = round(self.actual_path[j][0] + u * dx, 3)
                                 self.actual_path[j][1] = round(self.actual_path[j][1] + u * dy, 3)
+                                self._path_meta[j][3] = self._wrap_angle(self._path_meta[j][3] + u * dyaw)
                     if not self.actual_path:
                         self.actual_path.append([px, py, c_flag])
-                        self._path_meta.append([ox, oy, 0.0])
+                        self._path_meta.append([ox, oy, 0.0, cur_th])
                     else:
                         lx, ly, lc = self.actual_path[-1]
                         step_d = math.hypot(px - lx, py - ly)
                         if step_d >= 0.02 or lc != c_flag:
                             self.actual_path.append([px, py, c_flag])
-                            self._path_meta.append([ox, oy, self._path_meta[-1][2] + step_d])
+                            self._path_meta.append([ox, oy, self._path_meta[-1][2] + step_d, cur_th])
                         else:
                             self.actual_path[-1][0] = px
                             self.actual_path[-1][1] = py
                             self._path_meta[-1][0] = ox
                             self._path_meta[-1][1] = oy
+                            self._path_meta[-1][3] = cur_th
+                    new_grid = self._committed_grid.copy()
+                    self._paint_tail_onto(new_grid, i0)
+                    mask_changed = not np.array_equal(new_grid, self.grid)
+                    self._committed_grid = new_grid.copy()
+                    self.grid = new_grid
+                    if mask_changed:
+                        self.version += 1
                     self._last_fix_seq = seq
                     self._last_fix_idx = len(self.actual_path) - 1
                     if tf_t is not None:
                         self._last_fix_tf = tf_t
+                    self._last_stamp_pose = (px_f, py_f, cur_th) if cleaning else None
                     return
+
+            prev_clean_pose = None
+            if cleaning:
+                if self._last_stamp_pose is not None and math.hypot(px_f - self._last_stamp_pose[0], py_f - self._last_stamp_pose[1]) <= 0.80:
+                    prev_clean_pose = self._last_stamp_pose
+                elif self.actual_path and self.actual_path[-1][2] == 1:
+                    p_th = float(self._path_meta[-1][3]) if self._path_meta else cur_th
+                    if math.hypot(px_f - self.actual_path[-1][0], py_f - self.actual_path[-1][1]) <= 0.80:
+                        prev_clean_pose = (self.actual_path[-1][0], self.actual_path[-1][1], p_th)
 
             if not self.actual_path:
                 self.actual_path.append([px, py, c_flag])
-                self._path_meta.append([ox, oy, 0.0])
+                self._path_meta.append([ox, oy, 0.0, cur_th])
             else:
                 lx, ly, lc = self.actual_path[-1]
+                prev_th = float(self._path_meta[-1][3]) if self._path_meta else cur_th
                 step_d = math.hypot(px - lx, py - ly)
-                if step_d >= 0.06 or lc != c_flag:
+                if step_d >= 0.05 or lc != c_flag or (cleaning and abs(self._wrap_angle(cur_th - prev_th)) >= 0.25):
                     self.actual_path.append([px, py, c_flag])
-                    self._path_meta.append([ox, oy, self._path_meta[-1][2] + step_d])
+                    self._path_meta.append([ox, oy, self._path_meta[-1][2] + step_d, cur_th])
+
+            if cleaning:
+                if prev_clean_pose is not None:
+                    p_chg = self._paint_brush_segment(
+                        self.grid,
+                        prev_clean_pose[0],
+                        prev_clean_pose[1],
+                        prev_clean_pose[2],
+                        px_f,
+                        py_f,
+                        cur_th,
+                    )
+                else:
+                    p_chg = self._paint_brush_at(self.grid, px_f, py_f, cur_th)
+                self._last_stamp_pose = (px_f, py_f, cur_th)
+                if p_chg:
+                    self.version += 1
+            else:
+                self._last_stamp_pose = None
 
     def render_png(self) -> bytes:
         with self.lock:
@@ -962,6 +1072,7 @@ class CleanMissionRunner:
                 odom=s.get("odom"),
                 tf_map_odom=s.get("tf_map_odom"),
                 pose_fix_seq=s.get("pose_fix_seq"),
+                th=float(pose[2]),
             )
 
     def _wait_nav_done(
@@ -998,9 +1109,8 @@ class CleanMissionRunner:
                     odom=s.get("odom"),
                     tf_map_odom=s.get("tf_map_odom"),
                     pose_fix_seq=s.get("pose_fix_seq"),
+                    th=pth,
                 )
-                if cleaning_now:
-                    tracker.stamp_pose(px, py, pth)
                 if allow_eco and (vacuum or brush):
                     ahead_clean = tracker.is_brush_ahead_cleaned(
                         px, py, pth, lookahead_m=0.55, goal_xy=goal_xy
