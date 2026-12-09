@@ -180,7 +180,7 @@ def summarize_run_motion(room_metrics: list) -> dict:
 class MotionQualityTracker:
     """Tracks high-rate #T/#E telemetry in ring buffers and scores segment smoothness."""
 
-    def __init__(self, telemetry_cap: int = 360, events_cap: int = 80, wall_sensor_zero_mm: float = 50.0):
+    def __init__(self, telemetry_cap: int = 360, events_cap: int = 80, wall_sensor_zero_mm: float = 0.0):
         self.lock = threading.Lock()
         self.telemetry = deque(maxlen=telemetry_cap)
         self.events = deque(maxlen=events_cap)
@@ -332,7 +332,7 @@ class MotionQualityTracker:
 
             wm = float(s["wall_mm"])
             zero = float(self.wall_sensor_zero_mm)
-            if (zero - 10.0) <= wm <= (zero + 90.0):
+            if max(0.0, zero - 10.0) <= wm <= (zero + 120.0):
                 wall_gaps.append(max(0.0, wm - zero))
             if s["vac_rpm"] > 0:
                 vac_vals.append(int(s["vac_rpm"]))

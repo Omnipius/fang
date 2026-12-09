@@ -23,7 +23,7 @@ DEFAULT_KINEMATICS = {
     "d_rear_r": 0.1836,
     "laser_x_offset": -0.0929,
     "laser_y_offset": -0.0007,
-    "wall_sensor_zero_mm": 50.0,
+    "wall_sensor_zero_mm": 0.0,
     "turret_to_front_m": 0.2454,
     "turret_to_rear_m": 0.0907,
     "lds_is_cw": False,

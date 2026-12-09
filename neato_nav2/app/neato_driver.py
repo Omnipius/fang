@@ -234,7 +234,7 @@ class NeatoDriver(Node):
         self._last_corner_maneuver_end_ts = 0.0
         self.kinematics = load_kinematics()
         self.motion_tracker = MotionQualityTracker(
-            wall_sensor_zero_mm=float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
+            wall_sensor_zero_mm=float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
         )
         self._static_map_cache = None
 
@@ -271,7 +271,7 @@ class NeatoDriver(Node):
     def _send_geom_config(self):
         try:
             self.kinematics = load_kinematics()
-            self.motion_tracker.wall_sensor_zero_mm = float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
+            self.motion_tracker.wall_sensor_zero_mm = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
             ack = self._handshake_cmd(format_geom_command(self.kinematics), wait_s=1.0, expect="#ACK GEOM")
             if "#ACK GEOM" not in ack:
                 self.get_logger().warning(f"Bridge #GEOM skipped/unsupported: {ack!r}")
@@ -1026,11 +1026,11 @@ class NeatoDriver(Node):
         try:
             d_m = float(dist_m)
             spd = max(0.05, float(speed_mps))
-            zero = float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
+            zero = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
             if stop_on_ir_falloff and d_m < 0.0:
                 time.sleep(0.15)
                 ws0 = self.wall_sensor_mm
-                if not ((zero - 12.0) <= ws0 <= (zero + 115.0)):
+                if not (max(0.0, zero - 12.0) <= ws0 <= (zero + 115.0)):
                     self.get_logger().info(
                         f"[CORNER_OUTSIDE] No right wall in IR range ({ws0:.0f}mm) after turn -> skipping backup"
                     )
@@ -1277,7 +1277,7 @@ class NeatoDriver(Node):
         self._in_corner_maneuver = True
         try:
             kind_s = str(kind or "").strip().lower()
-            zero = float(self.kinematics.get("wall_sensor_zero_mm", 50.0))
+            zero = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
             if kind_s == "inside":
                 t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
                 front_vals = [
@@ -1312,7 +1312,7 @@ class NeatoDriver(Node):
 
             if kind_s == "outside":
                 # Phase 1: If right IR sensor still sees the old wall, creep forward until corner falloff
-                if (zero - 12.0) <= self.wall_sensor_mm <= (zero + 95.0):
+                if max(0.0, zero - 12.0) <= self.wall_sensor_mm <= (zero + 95.0):
                     self.move_done_ev.clear()
                     self.stalled_ev.clear()
                     self.obstacle_ev.clear()
@@ -1349,7 +1349,7 @@ class NeatoDriver(Node):
                 # Phase 3: Only back up if right IR sensor actually sees a new wall; never back blindly into open space
                 time.sleep(0.20)
                 ws0 = self.wall_sensor_mm
-                has_new_wall = (zero - 12.0) <= ws0 <= (zero + 115.0)
+                has_new_wall = max(0.0, zero - 12.0) <= ws0 <= (zero + 115.0)
                 if not has_new_wall:
                     self.get_logger().info(
                         f"[CORNER_OUTSIDE] No right wall in IR range ({ws0:.0f}mm) after turn -> skipping backup"

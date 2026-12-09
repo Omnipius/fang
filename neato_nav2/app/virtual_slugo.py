@@ -150,8 +150,8 @@ class SimConfig:
     lidar_moving_period_s: float = 1.6
     lidar_stationary_period_s: float = 0.8
 
-    ir_zero_mm: float = 50.0
-    ir_max_gap_mm: float = 95.0
+    ir_zero_mm: float = 0.0
+    ir_max_gap_mm: float = 120.0
     ir_noise_mm: float = 2.5
     ir_mount_x: float = 0.08
 
@@ -159,7 +159,7 @@ class SimConfig:
     max_ang_accel: float = 0.42
     dt: float = 0.10
 
-    firmware_version: str = "alpha69"  # "alpha68" or "alpha69"
+    firmware_version: str = "alpha71"  # "alpha68", "alpha69", or "alpha71"
     driver_legacy_proactive: bool = False  # True simulates alpha.68 proactive scan filter
 
     # Unmapped physical world perturbations:
@@ -500,8 +500,11 @@ class VirtualEspController:
         t_front = self.cfg.turret_to_front_m
         front_box_x = 9.9
         fr_intrude = False
+        fr_step_ahead = False
         theta_wall = psi_wall
         lds_right_gap_m = 9.9
+        fit_ry_zero = 0.0
+        fit_slope = 0.0
         has_lds_wall = False
         angle_err_68 = 0.0
 
@@ -565,11 +568,34 @@ class VirtualEspController:
                             prop_th = _wrap_angle(self.plant.odom_th - wall_odom_yaw)
                             if rms_err <= 0.028 and abs(_wrap_angle(prop_th - psi_wall)) <= 0.35:
                                 has_lds_wall = True
+                                fit_ry_zero = ry_zero
+                                fit_slope = slope
                                 theta_wall = _clamp(prop_th, -0.50, 0.50)
                                 dx_o = self.plant.odom_x - self.lds_scan_odom_x
                                 dy_o = self.plant.odom_y - self.lds_scan_odom_y
                                 lat_away = -dx_o * math.sin(wall_odom_yaw) + dy_o * math.cos(wall_odom_yaw)
-                                lds_right_gap_m = max(0.0, ry_zero * math.cos(fit_th) - d_half_w + lat_away)
+                                ry_ref = (
+                                    ry_zero
+                                    if self.cfg.firmware_version == "alpha69"
+                                    else (ry_zero - slope * self.cfg.laser_x_offset)
+                                )
+                                lds_right_gap_m = max(0.0, ry_ref * math.cos(fit_th) - d_half_w + lat_away)
+                step_x_max = t_front + 0.28
+                close_x_max = t_front + 0.14
+                for b in range(72):
+                    r = self.lds_ring[b]
+                    if r >= 9.0:
+                        continue
+                    ang = (b * 5.0 + 2.5) * (math.pi / 180.0)
+                    px = r * math.cos(ang)
+                    py = r * math.sin(ang)
+                    if 0.10 <= px <= step_x_max and -(d_half_w + 0.012) <= py <= -(d_half_w - 0.065):
+                        ry_pt = -py
+                        if (has_lds_wall and ry_pt < (fit_ry_zero + fit_slope * px) - 0.018) or (
+                            px <= close_x_max and py >= -(d_half_w + 0.004)
+                        ):
+                            fr_step_ahead = True
+                            break
 
         approaching_corner = (along_rem <= 0.18 or d_goal <= 0.18 or front_box_x <= (t_front + 0.16))
         wall_aligned_edge = abs(psi_wall) < 0.65
@@ -633,21 +659,69 @@ class VirtualEspController:
                 self.prev_edge_gap_m = -1.0
             return vt, wt
 
-        # alpha69 controller
+        elif self.cfg.firmware_version == "alpha69":
+            # Legacy alpha69 controller (assumed fw_zero_mm=50.0 -> ~82-95mm standoff on D3)
+            eff_psi = theta_wall if has_lds_wall else psi_wall
+            fw_zero_mm = 50.0 if zero_mm < 1.0 else zero_mm
+            ir_valid = (fw_zero_mm - 12.0) <= self.wall_sensor_mm <= (fw_zero_mm + 70.0)
+            if approaching_corner and wall_aligned:
+                vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
+                if ir_valid:
+                    gap_m = max(0.0, (self.wall_sensor_mm - fw_zero_mm) * 0.001)
+                    psi_des = _clamp(4.5 * (0.024 - gap_m), 0.0, 0.16) if gap_m < 0.024 else 0.0
+                    wt = _clamp(1.8 * _wrap_angle(psi_des - eff_psi), -0.14, 0.20)
+                    self.prev_edge_gap_m = gap_m
+                else:
+                    wt = _clamp(1.8 * _wrap_angle(0.0 - eff_psi), -0.14, 0.16)
+                    self.prev_edge_gap_m = -1.0
+            elif not approaching_corner and d_goal > 0.07 and abs(herr) < 0.55 and wall_aligned_edge and front_box_x > (t_front + 0.045):
+                target_gap = 0.032
+                lds_valid = has_lds_wall and lds_right_gap_m <= 0.22
+                if ir_valid or lds_valid:
+                    raw_gap_m = max(0.0, (self.wall_sensor_mm - fw_zero_mm) * 0.001) if ir_valid else lds_right_gap_m
+                    gap_m = (0.55 * raw_gap_m + 0.45 * self.prev_edge_gap_m) if self.prev_edge_gap_m >= 0.0 else raw_gap_m
+                    self.prev_edge_gap_m = gap_m
+                    gap_err = gap_m - target_gap
+                    psi_des = (
+                        -_clamp(math.atan2(1.8 * gap_err, 1.0), 0.0, 0.18)
+                        if gap_err >= 0.0
+                        else _clamp(math.atan2(-4.5 * gap_err, 1.0), 0.0, 0.22)
+                    )
+                    w_wall = _clamp(1.8 * _wrap_angle(psi_des - eff_psi), -0.18, 0.22)
+                    if fr_intrude:
+                        w_wall = max(w_wall, 0.16)
+                        vt = min(vt, 0.08)
+                    elif gap_m < 0.010:
+                        w_wall = max(w_wall, 0.10)
+                        vt = min(vt, 0.08)
+                    elif gap_m < 0.020:
+                        vt = min(vt, 0.095)
+                    wt = w_wall if cte <= 0.25 else _clamp(0.55 * wt + 0.45 * w_wall, -0.30, 0.30)
+                    vt = _clamp(vt, 0.08, 0.12)
+                else:
+                    self.prev_edge_gap_m = -1.0
+                    if fr_intrude:
+                        wt = max(wt, 0.16)
+                        vt = min(vt, 0.08)
+            else:
+                self.prev_edge_gap_m = -1.0
+            return vt, wt
+
+        # alpha71 controller (20 mm tight edge gap with true wall_sensor_zero_mm)
         eff_psi = theta_wall if has_lds_wall else psi_wall
-        ir_valid = (zero_mm - 12.0) <= self.wall_sensor_mm <= (zero_mm + 70.0)
+        ir_valid = max(0.0, zero_mm - 12.0) <= self.wall_sensor_mm <= (zero_mm + 120.0)
         if approaching_corner and wall_aligned:
             vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
             if ir_valid:
                 gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
-                psi_des = _clamp(4.5 * (0.024 - gap_m), 0.0, 0.16) if gap_m < 0.024 else 0.0
-                wt = _clamp(1.8 * _wrap_angle(psi_des - eff_psi), -0.14, 0.20)
+                psi_des = _clamp(4.5 * (0.016 - gap_m), 0.0, 0.16) if gap_m < 0.016 else 0.0
+                wt = _clamp(2.0 * _wrap_angle(psi_des - eff_psi), -0.14, 0.20)
                 self.prev_edge_gap_m = gap_m
             else:
-                wt = _clamp(1.8 * _wrap_angle(0.0 - eff_psi), -0.14, 0.16)
+                wt = _clamp(2.0 * _wrap_angle(0.0 - eff_psi), -0.14, 0.16)
                 self.prev_edge_gap_m = -1.0
         elif not approaching_corner and d_goal > 0.07 and abs(herr) < 0.55 and wall_aligned_edge and front_box_x > (t_front + 0.045):
-            target_gap = 0.032
+            target_gap = 0.020
             lds_valid = has_lds_wall and lds_right_gap_m <= 0.22
             if ir_valid or lds_valid:
                 raw_gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001) if ir_valid else lds_right_gap_m
@@ -655,26 +729,47 @@ class VirtualEspController:
                 self.prev_edge_gap_m = gap_m
                 gap_err = gap_m - target_gap
                 psi_des = (
-                    -_clamp(math.atan2(1.8 * gap_err, 1.0), 0.0, 0.18)
+                    -_clamp(math.atan2(3.2 * gap_err, 1.0), 0.0, 0.22)
                     if gap_err >= 0.0
                     else _clamp(math.atan2(-4.5 * gap_err, 1.0), 0.0, 0.22)
                 )
-                w_wall = _clamp(1.8 * _wrap_angle(psi_des - eff_psi), -0.18, 0.22)
-                if fr_intrude:
-                    w_wall = max(w_wall, 0.16)
-                    vt = min(vt, 0.08)
-                elif gap_m < 0.010:
-                    w_wall = max(w_wall, 0.10)
-                    vt = min(vt, 0.08)
-                elif gap_m < 0.020:
-                    vt = min(vt, 0.095)
-                wt = w_wall if cte <= 0.25 else _clamp(0.55 * wt + 0.45 * w_wall, -0.30, 0.30)
+                w_wall = _clamp(2.0 * _wrap_angle(psi_des - eff_psi), -0.20, 0.24)
+                if self.has_lds and not has_lds_wall:
+                    if fr_intrude:
+                        wt = max(wt, 0.26)
+                        vt = min(vt, 0.075)
+                    elif fr_step_ahead:
+                        wt = max(wt, 0.24)
+                        vt = min(vt, 0.080)
+                    elif gap_m < 0.008:
+                        wt = max(wt, 0.12)
+                        vt = min(vt, 0.08)
+                    elif gap_err < 0.0:
+                        wt = max(wt, w_wall)
+                        if gap_m < 0.014:
+                            vt = min(vt, 0.095)
+                else:
+                    if fr_intrude:
+                        w_wall = max(w_wall, 0.26)
+                        vt = min(vt, 0.075)
+                    elif fr_step_ahead:
+                        w_wall = max(w_wall, 0.24)
+                        vt = min(vt, 0.080)
+                    elif gap_m < 0.008:
+                        w_wall = max(w_wall, 0.12)
+                        vt = min(vt, 0.08)
+                    elif gap_m < 0.014:
+                        vt = min(vt, 0.095)
+                    wt = w_wall if cte <= 0.25 else _clamp(0.55 * wt + 0.45 * w_wall, -0.30, 0.30)
                 vt = _clamp(vt, 0.08, 0.12)
             else:
                 self.prev_edge_gap_m = -1.0
                 if fr_intrude:
-                    wt = max(wt, 0.16)
-                    vt = min(vt, 0.08)
+                    wt = max(wt, 0.26)
+                    vt = min(vt, 0.075)
+                elif fr_step_ahead:
+                    wt = max(wt, 0.24)
+                    vt = min(vt, 0.080)
         else:
             self.prev_edge_gap_m = -1.0
         return vt, wt
@@ -1634,7 +1729,7 @@ def main():
     ap.add_argument("--keepout", default="", help="Optional keepout_mask.pgm")
     ap.add_argument("--zones-json", required=True, help="Path to cleaning_zones JSON")
     ap.add_argument("--zones", default="entryway", help="Comma-separated zone IDs")
-    ap.add_argument("--fw", default="alpha69", choices=["alpha68", "alpha69"])
+    ap.add_argument("--fw", default="alpha71", choices=["alpha68", "alpha69", "alpha71"])
     ap.add_argument("--legacy-proactive", action="store_true")
     ap.add_argument("--door-offset", action="store_true", help="Add Entryway recessed front-door baseboard rect")
     ap.add_argument("--tree", action="store_true", help="Add unmapped round Christmas tree stand in Living Room")
