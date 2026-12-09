@@ -2116,7 +2116,7 @@ class NeatoDriver(Node):
         dense = self._densify_path(cand, max_step=0.15, max_pts=90)
         if len(dense) >= 3 and math.hypot(dense[0][0] - rx, dense[0][1] - ry) < 0.08:
             dense = dense[1:]
-        look_m = 1.5 if hold_offset_m > 0.0 else (1.65 if self.motion_profile == "edge" else 2.0)
+        look_m = 1.5 if hold_offset_m > 0.0 else (1.40 if self.motion_profile == "edge" else 2.0)
         if dense and self._path_blocked_by_scan(dense, lookahead_m=look_m)[0]:
             return []
         return dense
@@ -2146,7 +2146,7 @@ class NeatoDriver(Node):
             if dmap is not None:
                 col = int(round((hx - ox) / res))
                 row = int(round((sh - 1) - (hy - oy) / res))
-                wall_ignore_m = 0.13 if self.motion_profile == "edge" else 0.16
+                wall_ignore_m = 0.18 if self.motion_profile == "edge" else 0.16
                 if 0 <= row < sh and 0 <= col < sw and float(dmap[row, col]) < wall_ignore_m:
                     continue
             hits.append((hx, hy))
@@ -2184,34 +2184,51 @@ class NeatoDriver(Node):
             seg_l = sb - sa
             if seg_l < 1e-6 or sb < 0.20 or sa > s_end:
                 continue
+            seg_raw = math.hypot(bx - ax, by - ay)
+            if seg_raw < 1e-6:
+                continue
+            ux, uy = (bx - ax) / seg_raw, (by - ay) / seg_raw
             n_sub = max(1, int(math.ceil(seg_l / 0.10)))
             for k in range(n_sub + 1):
                 u = k / float(n_sub)
                 s_val = sa + u * seg_l
                 if 0.20 <= s_val <= s_end:
-                    samples.append((ax + u * (bx - ax), ay + u * (by - ay), s_val))
+                    samples.append((ax + u * (bx - ax), ay + u * (by - ay), s_val, ux, uy))
         if not samples:
             return (False, 0.0, 0)
 
-        corridor_r = 0.150 if self.motion_profile == "edge" else (0.165 if self.motion_profile == "clean" else 0.180)
+        is_edge = self.motion_profile == "edge"
+        corridor_r = 0.155 if is_edge else (0.165 if self.motion_profile == "clean" else 0.180)
         corridor_r2 = corridor_r * corridor_r
         hit_count = 0
         min_s = 1e9
         dead_center_close = False
         for hx, hy in hits:
             d2_min = 1e9
-            s_min_hit = 1e9
-            for sx, sy, s_val in samples:
+            best_sample = None
+            for smp in samples:
+                sx, sy, s_val, ux, uy = smp
                 d2 = (hx - sx) * (hx - sx) + (hy - sy) * (hy - sy)
                 if d2 < d2_min:
                     d2_min = d2
-                    s_min_hit = s_val
-            if d2_min <= corridor_r2:
-                hit_count += 1
-                if s_min_hit < min_s:
-                    min_s = s_min_hit
-                if d2_min <= 0.12 * 0.12 and s_min_hit <= 0.85:
-                    dead_center_close = True
+                    best_sample = smp
+            if best_sample is not None and d2_min <= corridor_r2:
+                sx, sy, s_val, ux, uy = best_sample
+                if is_edge:
+                    along = (hx - sx) * ux + (hy - sy) * uy
+                    lat = (hx - sx) * (-uy) + (hy - sy) * ux
+                    if abs(along) <= 0.11 and -0.110 <= lat <= 0.150:
+                        hit_count += 1
+                        if s_val < min_s:
+                            min_s = s_val
+                        if abs(lat) <= 0.105 and s_val <= 0.85:
+                            dead_center_close = True
+                else:
+                    hit_count += 1
+                    if s_val < min_s:
+                        min_s = s_val
+                    if d2_min <= 0.12 * 0.12 and s_val <= 0.85:
+                        dead_center_close = True
         if hit_count >= 4 or (dead_center_close and hit_count >= 2):
             return (True, min_s, hit_count)
         return (False, 0.0, 0)
@@ -3833,6 +3850,7 @@ class NeatoDriver(Node):
         last_replan_ts = time.monotonic()
         last_evt_rejoin_guard = 0.0
         last_scan_check_ts = self._last_scan_ts
+        proactive_blk_streak = 0
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], time.monotonic())
         uart_rec_count = 0
 
@@ -3873,6 +3891,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
+                proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -3938,6 +3957,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
+                proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -3984,6 +4004,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = pts2_ideal
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
+                proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
@@ -4033,25 +4054,34 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
+                proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
             if pts and self._last_scan_ts > last_scan_check_ts and (now - last_replan_ts > 2.5) and dist_goal > 0.28:
                 last_scan_check_ts = self._last_scan_ts
-                blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=1.65)
+                proactive_look = 1.35 if self.motion_profile == "edge" else 1.65
+                blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=proactive_look)
                 if blocked:
+                    proactive_blk_streak += 1
+                else:
+                    proactive_blk_streak = 0
+                if blocked and (proactive_blk_streak >= 2 or (blk_d <= 0.65 and n_hits >= 5)):
                     pts2 = self._compute_global_path(x, y, yaw)
-                    if pts2 and (
-                        not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
-                        or any(self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:8])
-                    ):
+                    pts2_clear = bool(pts2) and not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
+                    pts2_detour = bool(pts2) and (
+                        self.motion_profile != "edge"
+                        and any(self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:8])
+                    )
+                    if pts2 and (pts2_clear or pts2_detour):
                         self.get_logger().info(
                             f"[PROACTIVE_REPLAN] Live LIDAR obstacle on path ({blk_d:.2f}m ahead, {n_hits} hits) "
                             f"-> curving around via Nav2 ({len(pts2)} pts)"
                         )
                         pts = pts2
                         pts_is_ideal_line = False
+                        proactive_blk_streak = 0
                         last_replan_ts = now
                         last_evt_rejoin_guard = now
                         self._send_path_to_esp(pts, yaw, has_yaw)
