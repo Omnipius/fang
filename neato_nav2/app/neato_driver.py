@@ -11,6 +11,7 @@ import json
 import math
 import os
 import queue
+import select
 import socket
 import struct
 import threading
@@ -205,6 +206,8 @@ class NeatoDriver(Node):
         self.uart_fault_active = False
         self.uart_recoveries = 0
         self._last_wifi_roam_ts = 0.0
+        self._last_disconnect_ts = 0.0
+        self._last_engage_ok_ts = 0.0
         self._tf_lock = threading.Lock()
         self._loc_lock = threading.Lock()
         self._last_reseed_ts = 0.0
@@ -293,6 +296,7 @@ class NeatoDriver(Node):
                 return False
 
     def _handle_disconnect(self):
+        self._last_disconnect_ts = time.monotonic()
         self.engaged = False
         self.auto_mode = False
         self.passive_mapping = False
@@ -330,10 +334,13 @@ class NeatoDriver(Node):
 
     def _rx_loop(self, sock):
         buf = b""
-        sock.settimeout(0.5)
+        sock.settimeout(4.0)
         last_rx_ts = time.monotonic()
         while not self.rx_stop_ev.is_set() and self.sock is sock:
             try:
+                ready, _, _ = select.select([sock], [], [], 0.5)
+                if not ready:
+                    raise socket.timeout("rx poll")
                 chunk = sock.recv(8192)
                 if not chunk:
                     if not self.rx_stop_ev.is_set() and (self.engaged or self.passive_mapping):
@@ -350,9 +357,9 @@ class NeatoDriver(Node):
                     self._dispatch_frame(frame)
             except socket.timeout:
                 lim_s = (
-                    18.0
-                    if (self.uart_fault_active or (time.monotonic() - self._last_wifi_roam_ts) < 20.0)
-                    else 12.0
+                    22.0
+                    if (self.uart_fault_active or (time.monotonic() - self._last_wifi_roam_ts) < 25.0)
+                    else 15.0
                 )
                 if (self.engaged or self.passive_mapping) and (time.monotonic() - last_rx_ts) > lim_s:
                     self.last_error = f"TCP bridge telemetry timeout (>{lim_s:.0f}s — robot offline or powered down)"
@@ -662,7 +669,7 @@ class NeatoDriver(Node):
         while True:
             time.sleep(1.5)
             try:
-                if self.engaged and self.auto_mode and self.sock and not self.uart_fault_active:
+                if self.engaged and self.auto_mode and self.sock:
                     self._send_line("#KEEPALIVE")
             except Exception:
                 pass
@@ -985,6 +992,9 @@ class NeatoDriver(Node):
             if self.stalled_ev.is_set():
                 self.stalled_ev.clear()
                 return "stalled"
+            if self.snag_ev.is_set():
+                self.snag_ev.clear()
+                return "snag"
             if stop_on_bumper and self.bumper_ev.is_set():
                 self.bumper_ev.clear()
                 return "bumper"
@@ -1436,18 +1446,33 @@ class NeatoDriver(Node):
             }
         with self.ctrl_lock:
             try:
-                self.ha_switch(True)
-                time.sleep(0.8)
+                now_eng = time.monotonic()
+                hot_reconnect = (self._last_disconnect_ts > 0.0 and (now_eng - self._last_disconnect_ts) < 60.0)
+                try:
+                    self.ha_switch(True)
+                except Exception as exc:
+                    if not hot_reconnect:
+                        raise
+                    self.get_logger().warning(f"Hot reconnect HA switch call skipped: {exc}")
+                time.sleep(0.2 if hot_reconnect else 0.8)
                 s = None
-                for conn_try in range(3):
+                for conn_try in range(4):
                     try:
-                        s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                        s = socket.create_connection((self.robot_host, self.robot_port), timeout=3.5)
                         break
-                    except ConnectionRefusedError:
-                        if conn_try >= 2:
+                    except (ConnectionRefusedError, TimeoutError, OSError):
+                        if conn_try >= 3:
                             raise
-                        time.sleep(0.6)
+                        time.sleep(0.8)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    for opt_name, opt_val in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+                        opt = getattr(socket, opt_name, None)
+                        if opt is not None:
+                            s.setsockopt(socket.IPPROTO_TCP, opt, opt_val)
+                except OSError:
+                    pass
                 self.rx_stop_ev.clear()
                 self.auto_mode = False
                 self.passive_mapping = False
@@ -3473,6 +3498,8 @@ class NeatoDriver(Node):
             return True
 
         if self.goal_cancel_ev.is_set():
+            self.uart_fault_active = False
+            self.uart_fault_ev.clear()
             return False
 
         self.get_logger().warning("[UART_RECOVER] Tier-1 failed; starting Tier-2 bridge reconnect")
@@ -3652,10 +3679,10 @@ class NeatoDriver(Node):
                 if is_front_corner:
                     hold_m = 0.55 if consec_collisions == 1 else (0.75 if consec_collisions == 2 else 0.90)
                     lat_mag = 0.085 if consec_collisions == 1 else (0.120 if consec_collisions == 2 else 0.150)
+                    lat_m = lat_mag if dyaw > 0.0 else -lat_mag
                 else:
-                    hold_m = 0.35 if consec_collisions == 1 else (0.55 if consec_collisions == 2 else 0.75)
-                    lat_mag = 0.025 if consec_collisions == 1 else (0.055 if consec_collisions == 2 else 0.090)
-                lat_m = lat_mag if dyaw > 0.0 else -lat_mag
+                    hold_m = 0.0
+                    lat_m = 0.0
                 pts2 = self._build_stripe_line_path(
                     ls_xy,
                     (x, y),
@@ -4139,22 +4166,38 @@ class NeatoDriver(Node):
     def srv_engage(self, req, res):
         with self.ctrl_lock:
             if self.engaged and self.sock and self.auto_mode:
+                self._last_engage_ok_ts = time.monotonic()
                 res.success = True
                 res.message = "Already engaged"
                 return res
             try:
-                self.ha_switch(True)
-                time.sleep(0.8)
+                now_eng = time.monotonic()
+                hot_reconnect = (self._last_disconnect_ts > 0.0 and (now_eng - self._last_disconnect_ts) < 60.0)
+                try:
+                    self.ha_switch(True)
+                except Exception as exc:
+                    if not hot_reconnect:
+                        raise
+                    self.get_logger().warning(f"Hot reconnect HA switch call skipped: {exc}")
+                time.sleep(0.2 if hot_reconnect else 0.8)
                 s = None
-                for conn_try in range(3):
+                for conn_try in range(4):
                     try:
-                        s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
+                        s = socket.create_connection((self.robot_host, self.robot_port), timeout=3.5)
                         break
-                    except ConnectionRefusedError:
-                        if conn_try >= 2:
+                    except (ConnectionRefusedError, TimeoutError, OSError):
+                        if conn_try >= 3:
                             raise
-                        time.sleep(0.6)
+                        time.sleep(0.8)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    for opt_name, opt_val in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+                        opt = getattr(socket, opt_name, None)
+                        if opt is not None:
+                            s.setsockopt(socket.IPPROTO_TCP, opt, opt_val)
+                except OSError:
+                    pass
 
                 self.rx_stop_ev.clear()
                 self.auto_mode = False
@@ -4195,12 +4238,17 @@ class NeatoDriver(Node):
                 self.vx = 0.0
                 self.vth = 0.0
                 self.wheel_drops = False
+                self.uart_fault_active = False
+                self.uart_fault_ev.clear()
+                self.uart_dead_ev.clear()
+                self.uart_recovered_ev.clear()
                 self.last_error = ""
                 self.nav_state = "idle"
                 with self._bumper_lock:
                     self._bumper_hits.clear()
 
-                time.sleep(3.5)
+                fast_lds = (self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 30.0)
+                time.sleep(0.6 if fast_lds else 3.5)
                 ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
                 if "AUTO_ON" not in ack:
                     raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
@@ -4232,6 +4280,7 @@ class NeatoDriver(Node):
                     self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)
                     self._auto_relocalize_if_drifted(force_global=True)
 
+                self._last_engage_ok_ts = time.monotonic()
                 res.success = True
                 res.message = (
                     f"Engaged onboard controller (ext_pwr={self.ext_pwr}, "
@@ -4769,6 +4818,7 @@ class NeatoDriver(Node):
             return res
 
         self.cancel_active_goal()
+        self.goal_cancel_ev.clear()
         with self.ctrl_lock:
             self.busy_maneuver = "dock_nav"
             attempts_used = 0

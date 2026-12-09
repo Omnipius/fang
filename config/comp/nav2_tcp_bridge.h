@@ -14,6 +14,7 @@
 #include <netinet/tcp.h>
 #include <string>
 #include "esphome/core/hal.h"
+#include "esphome/core/application.h"
 #include "esphome/core/log.h"
 #include "esphome/components/uart/uart.h"
 #include <esp_wifi.h>
@@ -46,7 +47,7 @@ static constexpr float EDGE_MAX_LIN_VEL = 0.12f;
 static constexpr float MAX_ANG_VEL = 0.75f;
 static constexpr float MAX_LIN_ACCEL = 0.14f;
 static constexpr float MAX_ANG_ACCEL = 0.42f;
-static constexpr uint32_t DEADMAN_MS = 7000;
+static constexpr uint32_t DEADMAN_MS = 15000;
 static constexpr uint32_t LDS_COOLDOWN_MS = 1050;
 static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
 static constexpr uint32_t ANALOG_IDLE_INTERVAL_MS = 1500;
@@ -129,17 +130,25 @@ inline uint32_t uart_recover_next_ms = 0;
 inline bool uart_dead = false;
 
 // Proactive Wi-Fi AP scanning & anti-flap roaming (no YAML changes required)
-static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 15000;
-static constexpr uint32_t WIFI_ROAM_URGENT_SCAN_INTERVAL_MS = 6000;
-static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 120000;
+static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 20000;
+static constexpr uint32_t WIFI_ROAM_URGENT_SCAN_INTERVAL_MS = 8000;
+static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 180000;
 static constexpr uint32_t WIFI_ROAM_SCAN_WAIT_MS = 2800;
 static constexpr uint32_t WIFI_ROAM_HANDOFF_DELAY_MS = 250;
-static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -58;     // Skip scans when signal is already strong
-static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -68;  // Never roam to a weak AP
-static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 12;     // Require >= +12 dB gain over current AP
-static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -72;      // Allow 1-scan fast roam if <= -72 & +15 dB gain
+static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -68;     // Skip scans at healthy -60..-63 dBm room boundaries
+static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -66;  // Never roam to a weak AP
+static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 14;     // Require >= +14 dB gain over current AP
+static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -76;      // Allow 1-scan fast roam if <= -76 & +15 dB gain
 static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 15;
+static constexpr uint32_t WIFI_ROAM_HANDOFF_TIMEOUT_MS = 10000;
+static constexpr uint32_t WIFI_DISCONN_RECONNECT_MS = 45000;
+static constexpr uint32_t WIFI_DISCONN_REBOOT_MS = 90000;
 
+inline bool wifi_ps_disabled = false;
+inline bool wifi_roam_handoff_active = false;
+inline uint32_t wifi_roam_handoff_start_ms = 0;
+inline uint32_t wifi_disconnected_since_ms = 0;
+inline uint32_t wifi_last_kick_ms = 0;
 inline bool wifi_roam_scanning = false;
 inline uint32_t wifi_roam_scan_start_ms = 0;
 inline uint32_t wifi_roam_last_scan_ms = 0;
@@ -549,7 +558,20 @@ inline void close_client(esphome::uart::UARTComponent *uart) {
   tx_tcp_buf.clear();
 }
 
+inline void set_wifi_active_ps(bool disable_ps) {
+  if (disable_ps && !wifi_ps_disabled) {
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    wifi_ps_disabled = true;
+    ESP_LOGI(TAG, "WiFi power save disabled (WIFI_PS_NONE) while Nav2 bridge active");
+  } else if (!disable_ps && wifi_ps_disabled) {
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    wifi_ps_disabled = false;
+    ESP_LOGI(TAG, "WiFi power save restored (WIFI_PS_MIN_MODEM)");
+  }
+}
+
 inline void stop_bridge(esphome::uart::UARTComponent *uart) {
+  set_wifi_active_ps(false);
   bool was_active = (motors_active || wheels_moving || auto_mode);
   if (was_active) {
     send_safe_stop(uart);
@@ -749,6 +771,25 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         motors_active = true;
         clear_aux();
         queue_aux("SetMotor LWheelDist -80 RWheelDist -80 Speed 80");
+        emit_frame("#E WHEEL_SNAG\x1A");
+      } else if (single_drop && ctrl_mode == MODE_ROTATE && (forward_snag_cooldown_ms == 0 || (now_ms - forward_snag_cooldown_ms > 4000))) {
+        forward_snag_cooldown_ms = now_ms;
+        rear_clear_until_ms = now_ms + 1400;
+        drop_clear_is_fwd = false;
+        wheel_drop_streak = 0;
+        wheel_drops = false;
+        float prev_w = w_cmd;
+        ctrl_mode = MODE_IDLE;
+        v_cmd = 0.0f;
+        w_cmd = 0.0f;
+        last_motion_ms = now_ms;
+        motors_active = true;
+        clear_aux();
+        if (prev_w >= 0.0f) {
+          queue_aux("SetMotor LWheelDist 30 RWheelDist -30 Speed 55");
+        } else {
+          queue_aux("SetMotor LWheelDist -30 RWheelDist 30 Speed 55");
+        }
         emit_frame("#E WHEEL_SNAG\x1A");
       } else {
         bool was_drop = wheel_drops;
@@ -2491,11 +2532,40 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     esphome::wifi::WiFiAP target = wf->get_sta();
     target.set_bssid(wifi_roam_target_bssid);
     target.set_channel(wifi_roam_target_channel);
+    wifi_roam_handoff_active = true;
+    wifi_roam_handoff_start_ms = now_ms;
     wf->start_connecting(target);
     return;
   }
 
-  if (!wf->is_connected() || wf->is_roaming()) {
+  if (wf->is_connected()) {
+    wifi_roam_handoff_active = false;
+    wifi_disconnected_since_ms = 0;
+    wifi_last_kick_ms = 0;
+  } else {
+    wifi_roam_scanning = false;
+    if (wifi_disconnected_since_ms == 0) {
+      wifi_disconnected_since_ms = now_ms;
+    }
+    if (wifi_roam_handoff_active && (now_ms - wifi_roam_handoff_start_ms) >= WIFI_ROAM_HANDOFF_TIMEOUT_MS) {
+      wifi_roam_handoff_active = false;
+      ESP_LOGW(TAG, "WiFi roam handoff stalled (>10s) - clearing pinned BSSID and reconnecting");
+      esp_wifi_disconnect();
+      esp_wifi_connect();
+    } else if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_REBOOT_MS && !wheels_moving && !motors_active) {
+      ESP_LOGE(TAG, "WiFi disconnected >=90s while stationary - triggering safe_reboot()");
+      esphome::App.safe_reboot();
+    } else if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_RECONNECT_MS &&
+               (wifi_last_kick_ms == 0 || (now_ms - wifi_last_kick_ms) >= 15000)) {
+      wifi_last_kick_ms = now_ms;
+      ESP_LOGW(TAG, "WiFi disconnected >=45s - kicking esp_wifi_disconnect/connect");
+      esp_wifi_disconnect();
+      esp_wifi_connect();
+    }
+    return;
+  }
+
+  if (wf->is_roaming()) {
     return;
   }
   if (uart_recovering || ctrl_mode == MODE_DOCK_BACK) {
@@ -2600,7 +2670,11 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  uint32_t scan_int = (cur_rssi <= -68) ? WIFI_ROAM_URGENT_SCAN_INTERVAL_MS : WIFI_ROAM_SCAN_INTERVAL_MS;
+  if ((wheels_moving || motors_active) && cur_rssi > WIFI_ROAM_URGENT_RSSI) {
+    return;
+  }
+
+  uint32_t scan_int = (cur_rssi <= -72) ? WIFI_ROAM_URGENT_SCAN_INTERVAL_MS : WIFI_ROAM_SCAN_INTERVAL_MS;
   if (wifi_roam_last_scan_ms != 0 && (now_ms - wifi_roam_last_scan_ms) < scan_int) {
     return;
   }
@@ -2666,10 +2740,16 @@ inline void ensure_listener() {
 inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   poll_wifi_roam(uart);
   if (!enabled) {
+    set_wifi_active_ps(false);
     if (listen_fd >= 0 || client_fd >= 0 || motors_active || auto_mode || passive_mode) {
       stop_bridge(uart);
     }
     return;
+  }
+
+  auto *wf = esphome::wifi::global_wifi_component;
+  if (wf && wf->is_connected()) {
+    set_wifi_active_ps(true);
   }
 
   ensure_listener();
@@ -2688,6 +2768,20 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
       if (flags >= 0) ::fcntl(nfd, F_SETFL, flags | O_NONBLOCK);
       int nodelay = 1;
       ::setsockopt(nfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+      int ka = 1;
+      ::setsockopt(nfd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
+#ifdef TCP_KEEPIDLE
+      int ka_idle = 5;
+      ::setsockopt(nfd, IPPROTO_TCP, TCP_KEEPIDLE, &ka_idle, sizeof(ka_idle));
+#endif
+#ifdef TCP_KEEPINTVL
+      int ka_intvl = 2;
+      ::setsockopt(nfd, IPPROTO_TCP, TCP_KEEPINTVL, &ka_intvl, sizeof(ka_intvl));
+#endif
+#ifdef TCP_KEEPCNT
+      int ka_cnt = 3;
+      ::setsockopt(nfd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof(ka_cnt));
+#endif
       client_fd = nfd;
       last_motion_ms = esphome::millis();
       auto_mode = false;

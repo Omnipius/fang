@@ -386,13 +386,18 @@ class Nav2Manager:
         except Exception as exc:
             return {"success": False, "message": f"Driver error: {exc}"}
 
-    def engage(self) -> dict:
+    def engage(self, keep_stack_on_fail: bool = False) -> dict:
         wake = self.ensure_started(timeout_s=45.0)
         if not wake.get("success"):
             return wake
         res = self.call_driver("POST", "/internal/engage", timeout=30.0)
         if not res.get("success"):
-            self.stop_stack()
+            if keep_stack_on_fail:
+                self.logger.warning(
+                    f"[RECOVER_DISCONNECT] Engage attempt failed (keeping ROS2/Nav2 stack warm): {res.get('message')}"
+                )
+            else:
+                self.stop_stack()
             return res
         self.last_activity_ts = time.monotonic()
         self.get_live_state(force=True)
@@ -450,19 +455,19 @@ class Nav2Manager:
             else:
                 time.sleep(1.5)
             re_ok = False
-            for r_try in range(4):
+            for r_try in range(5):
                 if cancel_ev is not None and cancel_ev.is_set():
                     return dr
-                eng = self.engage()
+                eng = self.engage(keep_stack_on_fail=True)
                 if eng.get("success"):
                     re_ok = True
                     break
-                if r_try < 3:
+                if r_try < 4:
                     if cancel_ev is not None:
-                        if cancel_ev.wait(timeout=2.5):
+                        if cancel_ev.wait(timeout=2.0):
                             return dr
                     else:
-                        time.sleep(2.5)
+                        time.sleep(2.0)
             if not re_ok:
                 return dr
         return dr
@@ -1029,7 +1034,7 @@ class CleanMissionRunner:
             time.sleep(0.25)
         return "timeout"
 
-    def _ensure_engaged(self, max_tries: int = 3) -> bool:
+    def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:
         live = self.mgr.get_live_state(force=True)
         if live["status"].get("engaged"):
             return True
@@ -1037,10 +1042,11 @@ class CleanMissionRunner:
             if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
                 return False
             self._set_msg(f"Starting Nav2 & engaging robot (attempt {attempt}/{max_tries})...")
-            r = self.mgr.engage()
+            r = self.mgr.engage(keep_stack_on_fail=keep_stack_on_fail)
             if r.get("success") and self.mgr.get_live_state(force=True)["status"].get("engaged"):
                 return True
-            time.sleep(3.0)
+            if self.cancel_ev.wait(timeout=2.0):
+                return False
         return bool(self.mgr.get_live_state(force=True)["status"].get("engaged"))
 
     def _recover_disconnect(
@@ -1059,7 +1065,7 @@ class CleanMissionRunner:
         )
         if self.cancel_ev.wait(timeout=1.0):
             return False
-        if not self._ensure_engaged(max_tries=4):
+        if not self._ensure_engaged(max_tries=5, keep_stack_on_fail=True):
             return False
         if profile:
             try:
