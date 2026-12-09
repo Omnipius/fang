@@ -991,8 +991,8 @@ class NeatoDriver(Node):
                 if (
                     not self.uart_fault_ev.is_set()
                     and getattr(self, "_last_telem_ts", 0.0) > 0
-                    and (now_m - self._last_telem_ts) > 4.5
-                    and (now_m - last_roam_hint_ts) >= 15.0
+                    and (now_m - self._last_telem_ts) > 7.5
+                    and (now_m - last_roam_hint_ts) >= 45.0
                 ):
                     last_roam_hint_ts = now_m
                     self._send_line("#ROAM_CHECK")
@@ -1001,7 +1001,7 @@ class NeatoDriver(Node):
                     )
                 if self.uart_fault_ev.is_set() or (
                     getattr(self, "_last_telem_ts", 0.0) > 0
-                    and (now_m - self._last_telem_ts) > 11.0
+                    and (now_m - self._last_telem_ts) > 15.0
                 ):
                     if uart_rec_count >= 2:
                         self._send_line("#STOP_WHEELS")
@@ -4089,9 +4089,9 @@ class NeatoDriver(Node):
             if (
                 not self.uart_fault_ev.is_set()
                 and getattr(self, "_last_telem_ts", 0.0) > 0
-                and (now_m - self._last_telem_ts) > 4.5
+                and (now_m - self._last_telem_ts) > 7.5
                 and self.esp_mode in (1, 6)
-                and (now_m - last_roam_hint_ts) >= 15.0
+                and (now_m - last_roam_hint_ts) >= 45.0
             ):
                 last_roam_hint_ts = now_m
                 self._send_line("#ROAM_CHECK")
@@ -4101,7 +4101,7 @@ class NeatoDriver(Node):
 
             if self.uart_fault_ev.is_set() or (
                 getattr(self, "_last_telem_ts", 0.0) > 0
-                and (now_m - self._last_telem_ts) > 11.0
+                and (now_m - self._last_telem_ts) > 15.0
                 and self.esp_mode in (1, 6)
             ):
                 if uart_rec_count >= 2:

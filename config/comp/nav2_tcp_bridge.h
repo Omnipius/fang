@@ -134,14 +134,14 @@ inline bool uart_dead = false;
 // Proactive Wi-Fi AP scanning & anti-flap roaming (no YAML changes required)
 static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 20000;
 static constexpr uint32_t WIFI_ROAM_URGENT_SCAN_INTERVAL_MS = 8000;
-static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 90000;
+static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 180000;
 static constexpr uint32_t WIFI_ROAM_SCAN_WAIT_MS = 2800;
-static constexpr uint32_t WIFI_ROAM_HANDOFF_DELAY_MS = 250;
-static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -56;     // Account for 10 dBm ESP32 uplink asymmetry in distant rooms
-static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -58;  // Require strong candidate AP
-static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 8;      // Require >= +8 dB gain over current AP
-static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -62;      // Allow 1-scan fast roam when downlink <= -62 dBm
-static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 8;
+static constexpr uint32_t WIFI_ROAM_HANDOFF_DELAY_MS = 400;
+static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -66;
+static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -60;
+static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 12;
+static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -72;
+static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 12;
 static constexpr uint32_t WIFI_ROAM_HANDOFF_TIMEOUT_MS = 10000;
 static constexpr uint32_t WIFI_DISCONN_RECONNECT_MS = 45000;
 static constexpr uint32_t WIFI_DISCONN_REBOOT_MS = 90000;
@@ -574,6 +574,9 @@ inline void close_client(esphome::uart::UARTComponent *uart) {
   passive_mode = false;
   reset_auto_state();
   if (client_fd >= 0) {
+    char drain_buf[64];
+    while (::recv(client_fd, drain_buf, sizeof(drain_buf), MSG_DONTWAIT) > 0) {}
+    ::shutdown(client_fd, SHUT_WR);
     ::close(client_fd);
     client_fd = -1;
   }
@@ -2816,7 +2819,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     esphome::wifi::bssid_t cand_bssid {};
     memcpy(cand_bssid.data(), best->bssid, 6);
     int8_t gain = best_rssi - cur_rssi;
-    int8_t min_gain = hint_scan ? 6 : WIFI_ROAM_HYSTERESIS_DB;
+    int8_t min_gain = hint_scan ? 10 : WIFI_ROAM_HYSTERESIS_DB;
     if (best_rssi < WIFI_ROAM_MIN_TARGET_RSSI || gain < min_gain) {
       ESP_LOGD(TAG, "WiFi roam scan: cur=%d dBm, best=%d dBm (%+d dB) < threshold", cur_rssi, best_rssi, gain);
       wifi_roam_cand_streak = 0;
@@ -2832,7 +2835,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     }
 
     bool urgent = (cur_rssi <= WIFI_ROAM_URGENT_RSSI && gain >= WIFI_ROAM_URGENT_GAIN_DB) ||
-                  (hint_scan && gain >= 6 && best_rssi >= WIFI_ROAM_MIN_TARGET_RSSI);
+                  (hint_scan && gain >= 10 && best_rssi >= WIFI_ROAM_MIN_TARGET_RSSI);
     if (!urgent && wifi_roam_cand_streak < 2) {
       ESP_LOGI(TAG, "WiFi roam candidate spotted (1/2 confirm): cur=%d dBm, cand=%d dBm (+%d dB, ch %u)",
                cur_rssi, best_rssi, gain, best_ch);
@@ -2865,7 +2868,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   }
 
   // Phase B: Respect switch cooldown and periodic scan interval
-  bool hint_cd_ok = wifi_roam_host_hint && (wifi_roam_last_switch_ms == 0 || (now_ms - wifi_roam_last_switch_ms) >= 30000);
+  bool hint_cd_ok = wifi_roam_host_hint && (wifi_roam_last_switch_ms == 0 || (now_ms - wifi_roam_last_switch_ms) >= 90000);
   if (wifi_roam_last_switch_ms != 0 && (now_ms - wifi_roam_last_switch_ms) < WIFI_ROAM_COOLDOWN_MS && !hint_cd_ok) {
     return;
   }
@@ -2886,7 +2889,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
 
   if (wifi_roam_host_hint) {
     wifi_roam_host_hint = false;
-    if (cur_rssi >= -50) {
+    if (cur_rssi >= -58) {
       return;
     }
     wifi_roam_scan_was_hint = true;

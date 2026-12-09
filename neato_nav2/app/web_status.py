@@ -1445,7 +1445,7 @@ class CleanMissionRunner:
             lp["zone_plans"][z_idx] = new_zp
 
     def _edge_waypoints_blocked_by_live_env(self, wps: list) -> bool:
-        """True if any waypoint in wps lies within 0.15m of newly added obstacles in LIVE_ENV_PGM."""
+        """True if any waypoint in wps lies within 0.10m of newly added obstacles in LIVE_ENV_PGM."""
         if not wps or not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
             return False
         try:
@@ -1464,13 +1464,54 @@ class CleanMissionRunner:
             for wp in wps:
                 col = int(round((float(wp["x"]) - ox) / res))
                 row = (h - 1) - int(round((float(wp["y"]) - oy) / res))
-                r0, r1 = max(0, row - 3), min(h, row + 4)
-                c0, c1 = max(0, col - 3), min(w, col + 4)
-                if r0 < r1 and c0 < c1 and np.any(added[r0:r1, c0:c1]):
-                    return True
+                for dr in range(-2, 3):
+                    rr = row + dr
+                    if rr < 0 or rr >= h:
+                        continue
+                    for dc in range(-2, 3):
+                        if dr * dr + dc * dc > 4:
+                            continue
+                        cc = col + dc
+                        if 0 <= cc < w and added[rr, cc]:
+                            return True
         except Exception:
             pass
         return False
+
+    @staticmethod
+    def _splice_mid_edge_replan(
+        ring: list,
+        ei: int,
+        new_edge: list,
+        anchor: tuple,
+        ring_end_xy: tuple,
+        max_extra_wps: int = 12,
+    ) -> list:
+        """Slice a mid-edge replanned loop from anchor to the original loop end without restarting the room."""
+        if not new_edge or ei >= len(ring):
+            return []
+        start_k = min(
+            range(len(new_edge)),
+            key=lambda k: math.hypot(new_edge[k]["x"] - anchor[0], new_edge[k]["y"] - anchor[1]),
+        )
+        rem_old = max(1, len(ring) - ei)
+        rem_frac = rem_old / max(1, len(ring))
+        if rem_frac > 0.85 or start_k >= len(new_edge) - 1:
+            tail = list(new_edge[start_k:])
+        else:
+            min_end_k = min(
+                len(new_edge) - 1,
+                start_k + max(1, int(len(new_edge) * min(0.15, rem_frac * 0.35))),
+            )
+            end_k = min(
+                range(min_end_k, len(new_edge)),
+                key=lambda k: math.hypot(new_edge[k]["x"] - ring_end_xy[0], new_edge[k]["y"] - ring_end_xy[1]),
+            )
+            tail = list(new_edge[start_k : end_k + 1])
+        max_tail = rem_old + max(0, int(max_extra_wps))
+        if len(tail) > max_tail:
+            tail = tail[:max_tail]
+        return tail
 
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
         final_state = "done"
@@ -1650,6 +1691,9 @@ class CleanMissionRunner:
                         )
                         try:
                             ei = 1
+                            ring_end_xy = (float(ring[-1]["x"]), float(ring[-1]["y"]))
+                            mid_edge_replans = 0
+                            last_mid_edge_replan_ei = -99
                             while ei < len(ring):
                                 if self.cancel_ev.is_set():
                                     final_state = "cancelled"
@@ -1710,10 +1754,14 @@ class CleanMissionRunner:
                                 if (
                                     ewp.get("action", "drive") == "drive"
                                     and cur_env_ver > planned_env_ver
+                                    and mid_edge_replans < 3
+                                    and ei >= last_mid_edge_replan_ei + 2
+                                    and (len(ring) - ei) >= 3
                                     and self._edge_waypoints_blocked_by_live_env(ring[ei : min(len(ring), ei + 8)])
                                 ):
                                     c_xy = (float(c_pose[0]), float(c_pose[1]))
                                     new_zp = self._replan_single_zone(zid, c_xy)
+                                    planned_env_ver = cur_env_ver
                                     if new_zp:
                                         new_edge = new_zp.get("edge_waypoints") or []
                                         if new_edge:
@@ -1723,11 +1771,9 @@ class CleanMissionRunner:
                                                 and not self._edge_waypoints_blocked_by_live_env([w])
                                             ]
                                             anchor = (unblocked_cands[0]["x"], unblocked_cands[0]["y"]) if unblocked_cands else c_xy
-                                            best_k = min(
-                                                range(len(new_edge)),
-                                                key=lambda k: math.hypot(new_edge[k]["x"] - anchor[0], new_edge[k]["y"] - anchor[1]),
+                                            tail = self._splice_mid_edge_replan(
+                                                ring, ei, new_edge, anchor, ring_end_xy, max_extra_wps=12
                                             )
-                                            tail = new_edge[best_k:]
                                             if tail:
                                                 ring = ring[:ei] + tail
                                                 ewp = ring[ei]
@@ -1749,10 +1795,11 @@ class CleanMissionRunner:
                                                         ),
                                                     )
                                                     self.wp_total = total_steps
-                                                planned_env_ver = cur_env_ver
+                                                mid_edge_replans += 1
+                                                last_mid_edge_replan_ei = ei
                                                 self.mgr.get_logger().info(
                                                     f"[LIVE_REMAP_REPLAN] Mid-edge replan around new obstacle in {zname} "
-                                                    f"(env_v={cur_env_ver}, rem_edge={len(tail)})"
+                                                    f"(env_v={cur_env_ver}, rem_edge={len(tail)}, replan={mid_edge_replans}/3)"
                                                 )
                                 if not self._motors_desired_on and not tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
                                     self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}")
