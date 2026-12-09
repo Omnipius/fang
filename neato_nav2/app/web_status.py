@@ -1799,10 +1799,11 @@ class CleanMissionRunner:
                                         else:
                                             line_s = (prev_wp["x"], prev_wp["y"])
                                     st = ""
+                                    edge_d = math.hypot(ewp["x"] - line_s[0], ewp["y"] - line_s[1]) if line_s else 1.5
                                     for e_try in range(2):
                                         self.mgr.send_nav_goal(ewp["x"], ewp["y"], ewp["yaw"], has_yaw=False, line_start=line_s)
                                         st = self._wait_nav_done(
-                                            timeout_s=60.0,
+                                            timeout_s=max(65.0, min(180.0, edge_d * 22.0 + 35.0)),
                                             tracker=tracker,
                                             allow_eco=True,
                                             vacuum=vacuum,
@@ -2187,9 +2188,10 @@ class CleanMissionRunner:
                             continue
 
                         line_s = None if did_rc else ((stripes[idx - 1]["x"], stripes[idx - 1]["y"]) if idx > 0 else None)
+                        stripe_d = math.hypot(wp["x"] - line_s[0], wp["y"] - line_s[1]) if line_s else 2.0
                         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s)
                         st = self._wait_nav_done(
-                            timeout_s=75.0,
+                            timeout_s=max(75.0, min(180.0, stripe_d * 18.0 + 35.0)),
                             tracker=tracker,
                             allow_eco=True,
                             vacuum=vacuum,

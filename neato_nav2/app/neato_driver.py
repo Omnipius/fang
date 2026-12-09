@@ -3646,31 +3646,38 @@ class NeatoDriver(Node):
             if is_front_corner:
                 if (bmask & 12) and not (bmask & 3):
                     if seg_yaw is not None:
-                        dyaw = max(math.radians(10.0), min(math.radians(14.0), math.radians(10.0) - rel_yaw))
+                        max_t = math.radians(35.0) if rel_yaw < -0.10 else math.radians(14.0)
+                        dyaw = max(math.radians(10.0), min(max_t, math.radians(10.0) - rel_yaw))
                     else:
                         dyaw = math.radians(12.0)
                 elif (bmask & 3) and not (bmask & 12):
                     if seg_yaw is not None:
-                        dyaw = min(-math.radians(10.0), max(-math.radians(14.0), -math.radians(10.0) - rel_yaw))
+                        max_t = math.radians(35.0) if rel_yaw > 0.10 else math.radians(14.0)
+                        dyaw = min(-math.radians(10.0), max(-max_t, -math.radians(10.0) - rel_yaw))
                     else:
                         dyaw = -math.radians(12.0)
             elif is_pure_side:
                 if bmask == 8:
                     if seg_yaw is not None:
-                        dyaw = max(math.radians(3.0), min(math.radians(8.0), math.radians(3.0) - rel_yaw))
+                        max_t = math.radians(24.0) if rel_yaw < -0.10 else math.radians(8.0)
+                        base_t = math.radians(5.0) if rel_yaw < -0.10 else math.radians(3.0)
+                        dyaw = max(math.radians(3.0), min(max_t, base_t - rel_yaw))
                     else:
                         dyaw = math.radians(4.0)
                 elif bmask == 1:
                     if seg_yaw is not None:
-                        dyaw = min(-math.radians(3.0), max(-math.radians(8.0), -math.radians(3.0) - rel_yaw))
+                        max_t = math.radians(24.0) if rel_yaw > 0.10 else math.radians(8.0)
+                        base_t = math.radians(5.0) if rel_yaw > 0.10 else math.radians(3.0)
+                        dyaw = min(-math.radians(3.0), max(-max_t, -base_t - rel_yaw))
                     else:
                         dyaw = -math.radians(4.0)
 
         if dyaw != 0.0:
+            back_m = (-0.085 if abs(rel_yaw) > 0.15 else -0.055) if is_front_corner else -0.045
             if is_front_corner:
                 self.get_logger().info(
                     f"[BUMPER_CORNER] Front-corner tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
-                    f"-> back 55mm & trim {math.degrees(dyaw):+.1f}deg"
+                    f"-> back {int(round(abs(back_m) * 1000))}mm & trim {math.degrees(dyaw):+.1f}deg"
                 )
             else:
                 self.get_logger().info(
@@ -3678,7 +3685,6 @@ class NeatoDriver(Node):
                     f"-> heading trim {math.degrees(dyaw):+.1f}deg"
                 )
             if is_front_corner or consec_collisions >= 2:
-                back_m = -0.055 if is_front_corner else -0.045
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
                 self._send_move_m(back_m, 0.06)

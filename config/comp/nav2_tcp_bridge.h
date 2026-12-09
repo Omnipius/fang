@@ -1646,7 +1646,10 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                       float dy_o = odom_y - lds_scan_odom_y;
                       float lat_away = -dx_o * sinf(wall_odom_yaw) + dy_o * cosf(wall_odom_yaw);
                       float ry_center = ry_zero - slope * laser_x_offset;
-                      lds_right_gap_m = fmaxf(0.0f, ry_center * cosf(fit_th) - d_half_w + lat_away);
+                      float ry_front = ry_zero + slope * (d_front_x - laser_x_offset);
+                      float gap_center = fmaxf(0.0f, ry_center * cosf(fit_th) - d_half_w + lat_away);
+                      float gap_front = fmaxf(0.0f, ry_front * cosf(fit_th) - d_half_w + lat_away);
+                      lds_right_gap_m = fminf(gap_center, gap_front);
                     }
                   }
                 }
@@ -1682,11 +1685,15 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               if (ir_valid) {
                 float gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
                 float psi_des = (gap_m < 0.016f) ? clampf(4.5f * (0.016f - gap_m), 0.0f, 0.16f) : 0.0f;
-                w_t = clampf(2.0f * wrap_angle(psi_des - eff_psi), -0.14f, 0.20f);
+                w_t = clampf(2.0f * wrap_angle(psi_des - eff_psi), -0.06f, 0.20f);
                 prev_edge_gap_m = gap_m;
               } else {
-                w_t = clampf(2.0f * wrap_angle(0.0f - eff_psi), -0.14f, 0.16f);
+                w_t = clampf(2.0f * wrap_angle(0.0f - eff_psi), -0.06f, 0.16f);
                 prev_edge_gap_m = -1.0f;
+              }
+              if (fr_intrude) {
+                w_t = fmaxf(w_t, 0.26f);
+                v_t = fminf(v_t, 0.075f);
               }
             } else if (!approaching_corner && d_goal > 0.07f && fabsf(herr) < 0.55f && wall_aligned_edge && front_box_x > (turret_to_front_m() + 0.045f)) {
               constexpr float TARGET_GAP_M = 0.020f;
@@ -1695,8 +1702,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                                wall_sensor_mm <= (wall_sensor_zero_mm + 120.0f));
               bool lds_valid = (has_lds_wall && lds_right_gap_m <= 0.22f);
               if (ir_valid || lds_valid) {
+                float ir_gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
                 float raw_gap_m = ir_valid
-                    ? fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f)
+                    ? ((has_lds_wall && lds_right_gap_m < 0.012f) ? fminf(ir_gap_m, lds_right_gap_m) : ir_gap_m)
                     : lds_right_gap_m;
                 float gap_m = (prev_edge_gap_m >= 0.0f)
                     ? (0.55f * raw_gap_m + 0.45f * prev_edge_gap_m)

@@ -152,6 +152,7 @@ class SimConfig:
 
     ir_zero_mm: float = 0.0
     ir_max_gap_mm: float = 120.0
+    ir_min_dropout_mm: float = 0.0
     ir_noise_mm: float = 2.5
     ir_mount_x: float = 0.08
 
@@ -327,6 +328,8 @@ class WorldModel:
             cc = int(round((px - self.ox) / self.w_res))
             rr = int(round((self.wh - 1) - (py - self.oy) / self.w_res))
             if not (0 <= rr < self.wh and 0 <= cc < self.ww) or bool(self.world_occ[rr, cc]):
+                if self.cfg.ir_min_dropout_mm > 0.0 and (g * 1000.0) < self.cfg.ir_min_dropout_mm:
+                    return 255.0
                 noise = float(rng.normal(0.0, self.cfg.ir_noise_mm)) if self.cfg.ir_noise_mm > 0 else 0.0
                 return _clamp(self.cfg.ir_zero_mm + g * 1000.0 + noise, self.cfg.ir_zero_mm - 10.0, 255.0)
             g += 0.005
@@ -574,12 +577,14 @@ class VirtualEspController:
                                 dx_o = self.plant.odom_x - self.lds_scan_odom_x
                                 dy_o = self.plant.odom_y - self.lds_scan_odom_y
                                 lat_away = -dx_o * math.sin(wall_odom_yaw) + dy_o * math.cos(wall_odom_yaw)
-                                ry_ref = (
-                                    ry_zero
-                                    if self.cfg.firmware_version == "alpha69"
-                                    else (ry_zero - slope * self.cfg.laser_x_offset)
-                                )
-                                lds_right_gap_m = max(0.0, ry_ref * math.cos(fit_th) - d_half_w + lat_away)
+                                if self.cfg.firmware_version == "alpha69":
+                                    lds_right_gap_m = max(0.0, ry_zero * math.cos(fit_th) - d_half_w + lat_away)
+                                else:
+                                    ry_center = ry_zero - slope * self.cfg.laser_x_offset
+                                    ry_front = ry_zero + slope * (self.cfg.d_front_x - self.cfg.laser_x_offset)
+                                    gap_center = max(0.0, ry_center * math.cos(fit_th) - d_half_w + lat_away)
+                                    gap_front = max(0.0, ry_front * math.cos(fit_th) - d_half_w + lat_away)
+                                    lds_right_gap_m = min(gap_center, gap_front)
                 step_x_max = t_front + 0.28
                 close_x_max = t_front + 0.14
                 for b in range(72):
@@ -707,7 +712,7 @@ class VirtualEspController:
                 self.prev_edge_gap_m = -1.0
             return vt, wt
 
-        # alpha71 controller (20 mm tight edge gap with true wall_sensor_zero_mm)
+        # alpha71/72 controller (20 mm tight edge gap with true wall_sensor_zero_mm)
         eff_psi = theta_wall if has_lds_wall else psi_wall
         ir_valid = max(0.0, zero_mm - 12.0) <= self.wall_sensor_mm <= (zero_mm + 120.0)
         if approaching_corner and wall_aligned:
@@ -715,16 +720,24 @@ class VirtualEspController:
             if ir_valid:
                 gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
                 psi_des = _clamp(4.5 * (0.016 - gap_m), 0.0, 0.16) if gap_m < 0.016 else 0.0
-                wt = _clamp(2.0 * _wrap_angle(psi_des - eff_psi), -0.14, 0.20)
+                wt = _clamp(2.0 * _wrap_angle(psi_des - eff_psi), -0.06, 0.20)
                 self.prev_edge_gap_m = gap_m
             else:
-                wt = _clamp(2.0 * _wrap_angle(0.0 - eff_psi), -0.14, 0.16)
+                wt = _clamp(2.0 * _wrap_angle(0.0 - eff_psi), -0.06, 0.16)
                 self.prev_edge_gap_m = -1.0
+            if fr_intrude:
+                wt = max(wt, 0.26)
+                vt = min(vt, 0.075)
         elif not approaching_corner and d_goal > 0.07 and abs(herr) < 0.55 and wall_aligned_edge and front_box_x > (t_front + 0.045):
             target_gap = 0.020
             lds_valid = has_lds_wall and lds_right_gap_m <= 0.22
             if ir_valid or lds_valid:
-                raw_gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001) if ir_valid else lds_right_gap_m
+                ir_gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
+                raw_gap_m = (
+                    (min(ir_gap_m, lds_right_gap_m) if (has_lds_wall and lds_right_gap_m < 0.012) else ir_gap_m)
+                    if ir_valid
+                    else lds_right_gap_m
+                )
                 gap_m = (0.55 * raw_gap_m + 0.45 * self.prev_edge_gap_m) if self.prev_edge_gap_m >= 0.0 else raw_gap_m
                 self.prev_edge_gap_m = gap_m
                 gap_err = gap_m - target_gap
