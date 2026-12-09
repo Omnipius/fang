@@ -3673,10 +3673,20 @@ class NeatoDriver(Node):
                         dyaw = -math.radians(4.0)
 
         if dyaw != 0.0:
-            back_m = (-0.085 if abs(rel_yaw) > 0.15 else -0.055) if is_front_corner else -0.045
+            back_m = (
+                (-0.085 if abs(rel_yaw) > 0.15 else -0.055)
+                if is_front_corner
+                else (-0.035 if (consec_collisions == 1 and abs(rel_yaw) > 0.12) else -0.045)
+            )
+            do_backup = is_front_corner or consec_collisions >= 2 or abs(rel_yaw) > 0.12
             if is_front_corner:
                 self.get_logger().info(
                     f"[BUMPER_CORNER] Front-corner tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
+                    f"-> back {int(round(abs(back_m) * 1000))}mm & trim {math.degrees(dyaw):+.1f}deg"
+                )
+            elif do_backup:
+                self.get_logger().info(
+                    f"[BUMPER_SIDE] Pure side graze (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
                     f"-> back {int(round(abs(back_m) * 1000))}mm & trim {math.degrees(dyaw):+.1f}deg"
                 )
             else:
@@ -3684,15 +3694,15 @@ class NeatoDriver(Node):
                     f"[BUMPER_SIDE] Pure side graze (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
                     f"-> heading trim {math.degrees(dyaw):+.1f}deg"
                 )
-            if is_front_corner or consec_collisions >= 2:
+            if do_backup:
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
                 self._send_move_m(back_m, 0.06)
-                self._wait_motion_ev(self.move_done_ev, 2.5)
+                self._wait_motion_ev(self.move_done_ev, 3.5)
             self.rotate_done_ev.clear()
             self.stalled_ev.clear()
             self._send_line(f"#ROTATE_REL {dyaw:.4f}")
-            self._wait_motion_ev(self.rotate_done_ev, 2.5)
+            self._wait_motion_ev(self.rotate_done_ev, 4.5)
             self.bumper_ev.clear()
             if abort_check():
                 self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")

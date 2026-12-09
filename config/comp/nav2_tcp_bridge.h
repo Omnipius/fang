@@ -675,6 +675,29 @@ inline void parse_motors(const std::string &payload) {
   }
 }
 
+inline bool is_bumper_escape_mode(uint8_t bmask) {
+  if (ctrl_mode == MODE_MOVE && move_dir < 0.0f) return true;
+  if (ctrl_mode == MODE_VEL && vel_target_v < -0.005f && fabsf(vel_target_w) < 0.10f) return true;
+  if ((ctrl_mode == MODE_ROTATE || (ctrl_mode == MODE_PATH && rotating_in_place)) && !(bmask & 48)) {
+    float rot_rem = 0.0f;
+    if (ctrl_mode == MODE_ROTATE) {
+      float cur_th = odom_th;
+      if (!rotate_is_rel) {
+        float mx_e = 0.0f, my_e = 0.0f;
+        get_map_pose(mx_e, my_e, cur_th);
+      }
+      rot_rem = wrap_angle(rotate_target_yaw - cur_th);
+    }
+    bool turning_left = (w_cmd > 0.01f) || (ctrl_mode == MODE_ROTATE && rot_rem > 0.01f);
+    bool turning_right = (w_cmd < -0.01f) || (ctrl_mode == MODE_ROTATE && rot_rem < -0.01f);
+    if ((turning_left && (bmask & 12) && !(bmask & 3)) ||
+        (turning_right && (bmask & 3) && !(bmask & 12))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
   uint8_t bmask = 0;
   bool left_drop = false, right_drop = false;
@@ -836,28 +859,14 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         snprintf(eb, sizeof(eb), "#E WALL_TOUCH %u\x1A", (unsigned) bmask);
         emit_frame(eb);
       } else {
-        float rot_rem = 0.0f;
-        if (ctrl_mode == MODE_ROTATE) {
-          float cur_th = odom_th;
-          if (!rotate_is_rel) {
-            float mx_e = 0.0f, my_e = 0.0f;
-            get_map_pose(mx_e, my_e, cur_th);
-          }
-          rot_rem = wrap_angle(rotate_target_yaw - cur_th);
-        }
-        bool turning_left = (w_cmd > 0.01f) || (ctrl_mode == MODE_ROTATE && rot_rem > 0.01f);
-        bool turning_right = (w_cmd < -0.01f) || (ctrl_mode == MODE_ROTATE && rot_rem < -0.01f);
-        bool peel_off_rot = ((ctrl_mode == MODE_ROTATE || (ctrl_mode == MODE_PATH && rotating_in_place)) &&
-                             !(bmask & 48) &&
-                             ((turning_left && (bmask & 12) && !(bmask & 3)) ||
-                              (turning_right && (bmask & 3) && !(bmask & 12))));
-        if (!peel_off_rot &&
+        bool escape_ok = is_bumper_escape_mode(bmask);
+        if (!escape_ok &&
             (v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH || ctrl_mode == MODE_EDGE ||
              (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE)) {
           if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
-            // Immediate dead stop + 2 mm switch relief, then force an immediate LDS rescan for replanning.
-            brake_and_retract(uart, -2, -2, 35);
+            // Immediate dead stop + 6 mm switch relief, then force an immediate LDS rescan for replanning.
+            brake_and_retract(uart, -6, -6, 40);
             last_lds_ms = 0;
             char eb[32];
             snprintf(eb, sizeof(eb), "#E BUMPER %u\x1A", (unsigned) bmask);
@@ -1091,7 +1100,7 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
       fast_cycles_since_lds++;
       fast_cycles_since_analog++;
       emit_telemetry();
-      if (last_bump_mask == 0 && !wheel_drops) {
+      if (!wheel_drops && (last_bump_mask == 0 || is_bumper_escape_mode(last_bump_mask))) {
         pending_motor_update = true;
       }
     }
@@ -1564,7 +1573,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             bool has_lds_wall = false;
             float rw_px[32], rw_ry[32];
             int n_rw = 0;
-            if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
+            if (last_lds_ms > 0 && (now_ms - last_lds_ms < 3600)) {
               for (int b = 0; b < 72; ++b) {
                 float r = lds_ring[b];
                 if (r >= 9.0f) continue;
@@ -1715,7 +1724,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     ? -clampf(atan2f(3.2f * gap_err, 1.0f), 0.0f, 0.22f)
                     : clampf(atan2f(-4.5f * gap_err, 1.0f), 0.0f, 0.22f);
                 float w_wall = clampf(2.0f * wrap_angle(psi_des - eff_psi), -0.20f, 0.24f);
-                bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500));
+                bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < 3600));
                 if (lds_fresh && !has_lds_wall) {
                   if (fr_intrude) {
                     w_t = fmaxf(w_t, 0.26f);
@@ -2518,14 +2527,14 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     d_goal_cur = hypotf(path[path_len - 1].x - mx, path[path_len - 1].y - my);
     bool actively_turning = rotating_in_place || (fabsf(w_cmd) > 0.10f) || (fabsf(vth) > 0.14f);
     bool near_stop = (d_goal_cur < 0.35f) || (last_lds_ms > 0 && (now_ms - last_lds_ms < 4000) && lds_front_m < 0.48f);
-    bool tight_wall = (motion_profile == PROFILE_EDGE && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.026f);
-    bool starve_override = (last_lds_ms > 0 && (now_ms - last_lds_ms >= 7000) && !rotating_in_place && d_goal_cur > 0.25f);
+    bool tight_wall = (motion_profile == PROFILE_EDGE && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.012f);
+    bool starve_override = (last_lds_ms > 0 && (now_ms - last_lds_ms >= 4500) && !rotating_in_place && d_goal_cur > 0.25f);
     if (near_stop || (tight_wall && !starve_override) || (actively_turning && !starve_override)) {
       suppress_lds = true;
     }
   }
   bool contact_zone = (lds_front_m < 0.40f || (bumper_cooldown_ms > 0 && (now_ms - bumper_cooldown_ms) < 3500));
-  uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 3500 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 2200 : 2800);
+  uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 2400 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 2200 : 2800);
   bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
                  (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= lds_cd));
   if (!suppress_lds && lds_due) {

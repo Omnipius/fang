@@ -1488,11 +1488,39 @@ class VirtualSlugoHarness:
                 is_pure_side = bmask in (1, 8)
                 self.drv._record_bumper_obstacle(bmask, confirmed=(consec_coll >= 2))
                 if (is_front_corner or is_pure_side) and consec_coll <= 2 and front_min > (self.cfg.turret_to_front_m + 0.06):
+                    seg_yaw = math.atan2(goal_xy[1] - line_start[1], goal_xy[0] - line_start[0]) if (line_start and math.hypot(goal_xy[0] - line_start[0], goal_xy[1] - line_start[1]) > 0.05) else None
+                    rel_yaw = _wrap_angle(self.drv.amcl_pose[2] - seg_yaw) if seg_yaw is not None else 0.0
                     if is_front_corner:
-                        self.move_linear(-0.055, 0.06, phase, zid, planned_seg, active_clean=active_clean)
-                        dyaw = math.radians(12.0) if (bmask & 12) and not (bmask & 3) else -math.radians(12.0)
+                        self.move_linear(-0.085 if abs(rel_yaw) > 0.15 else -0.055, 0.06, phase, zid, planned_seg, active_clean=active_clean)
+                        if (bmask & 12) and not (bmask & 3):
+                            if seg_yaw is not None:
+                                max_t = math.radians(35.0) if rel_yaw < -0.10 else math.radians(14.0)
+                                dyaw = max(math.radians(10.0), min(max_t, math.radians(10.0) - rel_yaw))
+                            else:
+                                dyaw = math.radians(12.0)
+                        else:
+                            if seg_yaw is not None:
+                                max_t = math.radians(35.0) if rel_yaw > 0.10 else math.radians(14.0)
+                                dyaw = min(-math.radians(10.0), max(-max_t, -math.radians(10.0) - rel_yaw))
+                            else:
+                                dyaw = -math.radians(12.0)
                     else:
-                        dyaw = math.radians(4.0) if bmask == 8 else -math.radians(4.0)
+                        if consec_coll >= 2 or abs(rel_yaw) > 0.12:
+                            self.move_linear(-0.035 if consec_coll == 1 else -0.045, 0.06, phase, zid, planned_seg, active_clean=active_clean)
+                        if bmask == 8:
+                            if seg_yaw is not None:
+                                max_t = math.radians(24.0) if rel_yaw < -0.10 else math.radians(8.0)
+                                base_t = math.radians(5.0) if rel_yaw < -0.10 else math.radians(3.0)
+                                dyaw = max(math.radians(3.0), min(max_t, base_t - rel_yaw))
+                            else:
+                                dyaw = math.radians(4.0)
+                        else:
+                            if seg_yaw is not None:
+                                max_t = math.radians(24.0) if rel_yaw > 0.10 else math.radians(8.0)
+                                base_t = math.radians(5.0) if rel_yaw > 0.10 else math.radians(3.0)
+                                dyaw = min(-math.radians(3.0), max(-max_t, -base_t - rel_yaw))
+                            else:
+                                dyaw = -math.radians(4.0)
                     self.rotate_rel(dyaw, phase, zid, planned_seg, active_clean=active_clean)
                     self._deliver_scan_and_localize(force=True, save_env=True)
                     hold_m = (0.55 if consec_coll == 1 else 0.75) if is_front_corner else 0.0
