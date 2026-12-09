@@ -217,6 +217,11 @@ class NeatoDriver(Node):
         self._last_scan_seq = 0
         self._last_localized_scan_seq = -1
         self._last_scan_odom = None
+        self._prev_scan_sig = None
+        self._prev_scan_odom = None
+        self._frozen_scan_streak = 0
+        self.lds_stalled_ev = threading.Event()
+        self._last_lds_rearm_ts = 0.0
         self._stationary_fix_active = False
         self._last_wait_scan_fresh = True
         self._high_err_streak = 0
@@ -446,10 +451,6 @@ class NeatoDriver(Node):
                 except ValueError:
                     pass
             now_m = time.monotonic()
-            dt = (now_m - self._last_scan_ts) if self._last_scan_ts > 0 else 1.1
-            self._last_scan_ts = now_m
-            if 0.1 < dt < 5.0:
-                self.lds_hz = round(1.0 / dt, 2)
             ranges = [float("inf")] * 360
             valid = 0
             if pts_str:
@@ -465,6 +466,48 @@ class NeatoDriver(Node):
                             valid += 1
                     except ValueError:
                         continue
+            sig = [(d, int(round(ranges[d] * 1000.0))) for d in range(360) if math.isfinite(ranges[d])]
+            prev_sig = getattr(self, "_prev_scan_sig", None)
+            prev_odom = getattr(self, "_prev_scan_odom", None)
+            if valid >= 30 and prev_sig is not None and len(sig) == len(prev_sig):
+                same = sum(1 for a, b in zip(sig, prev_sig) if a == b)
+                moved = False
+                if prev_odom is not None:
+                    moved = (
+                        math.hypot(self.odom_x - prev_odom[0], self.odom_y - prev_odom[1]) >= 0.04
+                        or abs(wrap_angle(self.odom_th - prev_odom[2])) >= 0.12
+                    )
+                streak = int(getattr(self, "_frozen_scan_streak", 0))
+                if same >= int(0.98 * len(sig)) and (
+                    moved
+                    or (
+                        streak >= 2
+                        and getattr(self, "auto_mode", False)
+                        and (abs(float(getattr(self, "vx", 0.0))) > 0.015 or abs(float(getattr(self, "vth", 0.0))) > 0.05)
+                    )
+                ):
+                    self._frozen_scan_streak = streak + 1
+                    if hasattr(self, "lds_stalled_ev"):
+                        self.lds_stalled_ev.set()
+                    self.get_logger().warning(
+                        f"[LDS_FROZEN] Scan unchanged across robot motion ({same}/{len(sig)} rays, streak={self._frozen_scan_streak}) -> halting localization & re-enabling LDS"
+                    )
+                    if (now_m - float(getattr(self, "_last_lds_rearm_ts", 0.0))) >= 5.0:
+                        self._last_lds_rearm_ts = now_m
+                        if getattr(self, "sock", None) is not None and getattr(self, "auto_mode", False):
+                            if getattr(self, "nav_state", "") == "navigating":
+                                self._send_line("#STOP_WHEELS")
+                            self._send_line("SetLDSRotation On")
+                    return
+            self._frozen_scan_streak = 0
+            if hasattr(self, "lds_stalled_ev"):
+                self.lds_stalled_ev.clear()
+            self._prev_scan_sig = sig
+            self._prev_scan_odom = (self.odom_x, self.odom_y, self.odom_th)
+            dt = (now_m - self._last_scan_ts) if self._last_scan_ts > 0 else 1.1
+            self._last_scan_ts = now_m
+            if 0.1 < dt < 5.0:
+                self.lds_hz = round(1.0 / dt, 2)
             self.valid_rays = valid
             self.last_ranges = ranges
             stamp = self.get_clock().now().to_msg()
@@ -585,6 +628,10 @@ class NeatoDriver(Node):
             elif ev == "WIFI_ROAM":
                 self._last_wifi_roam_ts = time.monotonic()
                 self.get_logger().info("[WIFI_ROAM] ESP32 initiating proactive AP roam")
+            elif ev == "LDS_STALLED":
+                if hasattr(self, "lds_stalled_ev"):
+                    self.lds_stalled_ev.set()
+                self.get_logger().warning("[LDS_STALLED] ESP32 reported LDS rotation stalled -> awaiting LDS restart")
             return
 
         try:
@@ -3262,6 +3309,10 @@ class NeatoDriver(Node):
 
     def _auto_relocalize_if_drifted(self, force_global: bool = False) -> dict:
         """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
+        if (getattr(self, "lds_stalled_ev", None) is not None and self.lds_stalled_ev.is_set()) or (
+            not force_global and float(getattr(self, "_last_scan_ts", 0.0)) > 0.0 and (time.monotonic() - float(self._last_scan_ts)) > 8.0
+        ):
+            return {"reseeded": False, "reason": "stale_or_frozen_scan"}
         smap = self._load_static_map()
         if smap is None:
             return {"reseeded": False, "reason": "no_static_map"}
@@ -3338,6 +3389,8 @@ class NeatoDriver(Node):
             if not (self.engaged and self.auto_mode and self.mode == "nav"):
                 continue
             if self.busy_maneuver in ("dock_backup", "undock") or self.wheel_drops:
+                continue
+            if getattr(self, "lds_stalled_ev", None) is not None and self.lds_stalled_ev.is_set():
                 continue
             if getattr(self, "_stationary_fix_active", False):
                 continue
@@ -3588,6 +3641,102 @@ class NeatoDriver(Node):
                 self._handle_disconnect()
                 return False
 
+    def _analyze_bumper_lidar(self, ranges: list, bmask: int) -> dict:
+        """Validate bumper contact geometry against the live 360-deg LIDAR scan."""
+        t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+        t_rear = float(self.kinematics.get("turret_to_rear_m", 0.0907))
+        d_half_w = float(self.kinematics.get("d_half_w", 0.1680))
+        d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
+        lx_off = float(self.kinematics.get("laser_x_offset", -0.0929))
+
+        def _min_sector(deg_lo: int, deg_hi: int) -> float:
+            vals = [
+                ranges[d % 360]
+                for d in range(deg_lo, deg_hi + 1)
+                if math.isfinite(ranges[d % 360]) and 0.14 < ranges[d % 360] <= 5.05
+            ]
+            return min(vals) if vals else 9.9
+
+        front_min = _min_sector(-18, 18)
+        rear_min = _min_sector(155, 205)
+        max_safe_back_m = max(0.0, rear_min - t_rear - 0.030)
+
+        is_right = bool(bmask & 12) and not (bmask & 3)
+        is_left = bool(bmask & 3) and not (bmask & 12)
+        side_sign = -1 if is_right else (1 if is_left else 0)
+        is_front_corner = bool(bmask & 6) and ((bmask & 6) != 6)
+
+        bump_sector_min = 9.9
+        if is_right:
+            bump_sector_min = _min_sector(-55, -15) if is_front_corner else _min_sector(-115, -55)
+        elif is_left:
+            bump_sector_min = _min_sector(15, 55) if is_front_corner else _min_sector(55, 115)
+
+        has_wall = False
+        wall_angle_rad = 0.0
+        wall_gap_m = 9.9
+        protrusion = False
+        if side_sign != 0:
+            deg_range = range(245, 336) if side_sign < 0 else range(25, 116)
+            pts_side = []
+            for d in deg_range:
+                r = ranges[d % 360]
+                if not (math.isfinite(r) and 0.14 < r <= 5.05):
+                    continue
+                ang = math.radians(d)
+                px = r * math.cos(ang) + lx_off
+                py = r * math.sin(ang)
+                s_py = side_sign * py
+                if -0.20 <= px <= 0.26 and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28):
+                    pts_side.append((px, s_py))
+            if len(pts_side) >= 4:
+                med_y = sorted(p[1] for p in pts_side)[len(pts_side) // 2]
+                inliers = [p for p in pts_side if abs(p[1] - med_y) <= 0.05]
+                if len(inliers) >= 4:
+                    x_min = min(p[0] for p in inliers)
+                    x_max = max(p[0] for p in inliers)
+                    if (x_max - x_min) >= 0.14:
+                        mean_x = sum(p[0] for p in inliers) / len(inliers)
+                        mean_y = sum(p[1] for p in inliers) / len(inliers)
+                        sxx = sum((p[0] - mean_x) ** 2 for p in inliers)
+                        sxy = sum((p[0] - mean_x) * (p[1] - mean_y) for p in inliers)
+                        if sxx > 0.004:
+                            slope = sxy / sxx
+                            ry0 = mean_y - slope * mean_x
+                            rms = math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / len(inliers))
+                            if rms <= 0.028:
+                                has_wall = True
+                                fit_th = math.atan(slope)
+                                wall_angle_rad = fit_th if side_sign < 0 else -fit_th
+                                ry_front = ry0 + slope * d_front_x
+                                wall_gap_m = max(0.0, min(ry0, ry_front) * math.cos(fit_th) - d_half_w)
+                                for d in deg_range:
+                                    r = ranges[d % 360]
+                                    if not (math.isfinite(r) and 0.14 < r <= 5.05):
+                                        continue
+                                    ang = math.radians(d)
+                                    px = r * math.cos(ang) + lx_off
+                                    py = r * math.sin(ang)
+                                    s_py = side_sign * py
+                                    if 0.08 <= px <= (t_front + 0.14) and (d_half_w - 0.055) <= s_py <= (d_half_w + 0.030):
+                                        if s_py < (ry0 + slope * px) - 0.018:
+                                            protrusion = True
+                                            break
+        if not has_wall and bump_sector_min <= (t_front + 0.06):
+            protrusion = True
+
+        return {
+            "front_min": front_min,
+            "rear_min": rear_min,
+            "max_safe_back_m": max_safe_back_m,
+            "side_sign": side_sign,
+            "bump_sector_min": bump_sector_min,
+            "has_wall": has_wall,
+            "wall_angle_rad": wall_angle_rad,
+            "wall_gap_m": wall_gap_m,
+            "protrusion": protrusion,
+        }
+
     def _handle_bumper_tap(
         self,
         x: float,
@@ -3600,21 +3749,23 @@ class NeatoDriver(Node):
         abort_check,
         has_yaw: bool = False,
     ) -> tuple:
-        """Stop -> fresh LIDAR scan -> minimal heading trim + parallel hold or short backup -> replan."""
+        """Stop -> fresh LIDAR scan -> LIDAR-validated minimal trim + proportionate backup -> replan."""
         time.sleep(0.12)
         if abort_check():
             self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
             return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
         self._wait_fresh_scan(timeout=2.5)
         self._auto_relocalize_if_drifted(force_global=False)
-        front_vals = [
-            self.last_ranges[d % 360]
-            for d in range(-18, 19)
-            if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14
-        ]
-        front_min = min(front_vals) if front_vals else 9.9
         t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
         bmask = int(self.last_bump_event_mask)
+        bl = self._analyze_bumper_lidar(list(self.last_ranges), bmask)
+        front_min = bl["front_min"]
+        max_back = bl["max_safe_back_m"]
+        lds_summary = (
+            f"lds_wall={math.degrees(bl['wall_angle_rad']):+.1f}deg(gap={int(round(bl['wall_gap_m']*1000))}mm,prot={int(bl['protrusion'])})"
+            if bl["has_wall"]
+            else f"lds_wall=none(sec={bl['bump_sector_min']:.2f}m,prot={int(bl['protrusion'])})"
+        ) + f" rear={bl['rear_min']:.2f}m"
 
         is_confirmed_obs = False
         local_tap_count = 0
@@ -3634,64 +3785,58 @@ class NeatoDriver(Node):
                 self._record_bumper_obstacle(bmask, confirmed=True)
                 self.get_logger().warning(
                     f"[CONFIRMED_OBSTACLE] Recurring bumper tap (#{local_tap_count}) at ({cx:.2f},{cy:.2f}) "
-                    f"mask={bmask} -> marked obstacle & routing around via Nav2"
+                    f"mask={bmask} {lds_summary} -> marked obstacle & routing around via Nav2"
                 )
 
         dyaw = 0.0
+        into_wall = 0.0
         is_pure_side = bmask in (1, 8)
         is_front_corner = bool(bmask & 6) and ((bmask & 6) != 6)
         if not is_snag and not is_confirmed_obs and (bmask & 48) == 0 and front_min > (t_front + 0.07) and consec_collisions <= 3:
             seg_yaw = math.atan2(y - ls_xy[1], x - ls_xy[0]) if (ls_xy and math.hypot(x - ls_xy[0], y - ls_xy[1]) > 0.05) else None
             rel_yaw = wrap_angle(float(self.amcl_pose[2]) - seg_yaw) if seg_yaw is not None else 0.0
+            eff_rel_yaw = bl["wall_angle_rad"] if bl["has_wall"] else rel_yaw
             if is_front_corner:
                 if (bmask & 12) and not (bmask & 3):
-                    if seg_yaw is not None:
-                        max_t = math.radians(35.0) if rel_yaw < -0.10 else math.radians(14.0)
-                        dyaw = max(math.radians(10.0), min(max_t, math.radians(10.0) - rel_yaw))
-                    else:
-                        dyaw = math.radians(12.0)
+                    into_wall = max(0.0, -eff_rel_yaw)
+                    dyaw = max(math.radians(6.0), min(math.radians(16.0), into_wall + math.radians(6.0)))
                 elif (bmask & 3) and not (bmask & 12):
-                    if seg_yaw is not None:
-                        max_t = math.radians(35.0) if rel_yaw > 0.10 else math.radians(14.0)
-                        dyaw = min(-math.radians(10.0), max(-max_t, -math.radians(10.0) - rel_yaw))
-                    else:
-                        dyaw = -math.radians(12.0)
+                    into_wall = max(0.0, eff_rel_yaw)
+                    dyaw = -max(math.radians(6.0), min(math.radians(16.0), into_wall + math.radians(6.0)))
             elif is_pure_side:
+                side_min = math.radians(5.0 if bl["protrusion"] else 3.0)
                 if bmask == 8:
-                    if seg_yaw is not None:
-                        max_t = math.radians(24.0) if rel_yaw < -0.10 else math.radians(8.0)
-                        base_t = math.radians(5.0) if rel_yaw < -0.10 else math.radians(3.0)
-                        dyaw = max(math.radians(3.0), min(max_t, base_t - rel_yaw))
-                    else:
-                        dyaw = math.radians(4.0)
+                    into_wall = max(0.0, -eff_rel_yaw)
+                    dyaw = max(side_min, min(math.radians(12.0), into_wall + side_min))
                 elif bmask == 1:
-                    if seg_yaw is not None:
-                        max_t = math.radians(24.0) if rel_yaw > 0.10 else math.radians(8.0)
-                        base_t = math.radians(5.0) if rel_yaw > 0.10 else math.radians(3.0)
-                        dyaw = min(-math.radians(3.0), max(-max_t, -base_t - rel_yaw))
-                    else:
-                        dyaw = -math.radians(4.0)
+                    into_wall = max(0.0, eff_rel_yaw)
+                    dyaw = -max(side_min, min(math.radians(12.0), into_wall + side_min))
 
         if dyaw != 0.0:
-            back_m = (
-                (-0.085 if abs(rel_yaw) > 0.15 else -0.055)
-                if is_front_corner
-                else (-0.035 if (consec_collisions == 1 and abs(rel_yaw) > 0.12) else -0.045)
-            )
-            do_backup = is_front_corner or consec_collisions >= 2 or abs(rel_yaw) > 0.12
             if is_front_corner:
+                if bl["has_wall"] and not bl["protrusion"]:
+                    raw_back = 0.040 if into_wall > 0.12 else 0.025
+                else:
+                    raw_back = 0.050 if into_wall > 0.12 else 0.035
+                back_m = -min(raw_back, max_back)
+                do_backup = abs(back_m) >= 0.010
+            else:
+                back_m = -min(0.025, max_back)
+                do_backup = (consec_collisions >= 2) and (abs(back_m) >= 0.010)
+            if is_front_corner:
+                back_txt = f"back {int(round(abs(back_m) * 1000))}mm & " if do_backup else ""
                 self.get_logger().info(
-                    f"[BUMPER_CORNER] Front-corner tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
-                    f"-> back {int(round(abs(back_m) * 1000))}mm & trim {math.degrees(dyaw):+.1f}deg"
+                    f"[BUMPER_CORNER] Front-corner tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m, {lds_summary}) "
+                    f"-> {back_txt}trim {math.degrees(dyaw):+.1f}deg"
                 )
             elif do_backup:
                 self.get_logger().info(
-                    f"[BUMPER_SIDE] Pure side graze (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
+                    f"[BUMPER_SIDE] Pure side graze (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m, {lds_summary}) "
                     f"-> back {int(round(abs(back_m) * 1000))}mm & trim {math.degrees(dyaw):+.1f}deg"
                 )
             else:
                 self.get_logger().info(
-                    f"[BUMPER_SIDE] Pure side graze (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) "
+                    f"[BUMPER_SIDE] Pure side graze (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m, {lds_summary}) "
                     f"-> heading trim {math.degrees(dyaw):+.1f}deg"
                 )
             if do_backup:
@@ -3710,8 +3855,12 @@ class NeatoDriver(Node):
             self._wait_fresh_scan(timeout=1.5)
             if ls_xy:
                 if is_front_corner:
-                    hold_m = 0.55 if consec_collisions == 1 else (0.75 if consec_collisions == 2 else 0.90)
-                    lat_mag = 0.085 if consec_collisions == 1 else (0.120 if consec_collisions == 2 else 0.150)
+                    if bl["has_wall"] and not bl["protrusion"]:
+                        hold_m = 0.25 if consec_collisions == 1 else 0.35
+                        lat_mag = 0.025 if consec_collisions == 1 else 0.045
+                    else:
+                        hold_m = 0.35 if consec_collisions == 1 else 0.50
+                        lat_mag = 0.045 if consec_collisions == 1 else 0.075
                     lat_m = lat_mag if dyaw > 0.0 else -lat_mag
                 else:
                     hold_m = 0.0
@@ -3756,43 +3905,49 @@ class NeatoDriver(Node):
         if not is_snag and not force_nav2_detour and self.motion_profile != "edge" and front_min > (t_front + 0.06):
             self._record_bumper_obstacle(bmask)
         if is_turret:
+            b_dist = min(0.080, max_back)
             self.get_logger().info(
-                f"[BUMPER_TURRET] Overhang bump (mask={bmask}, consec={consec_collisions}) -> backing straight out 110mm & replanning"
+                f"[BUMPER_TURRET] Overhang bump (mask={bmask}, consec={consec_collisions}, {lds_summary}) -> backing straight out {int(round(b_dist*1000))}mm & replanning"
             )
             if not is_confirmed_obs:
                 self._record_bumper_obstacle(bmask, confirmed=False)
-            self.move_done_ev.clear()
-            self.stalled_ev.clear()
-            self._send_move_m(-0.110, 0.06)
-            self._wait_motion_ev(self.move_done_ev, 3.5)
+            if b_dist >= 0.010:
+                self.move_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_move_m(-b_dist, 0.06)
+                self._wait_motion_ev(self.move_done_ev, 3.5)
             self._clear_costmaps(keep_bumpers=True)
         elif is_headon:
+            b_dist = min(0.060, max_back)
             self.get_logger().info(
-                f"[BUMPER_HEADON] Head-on bump (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m) -> backing 85mm & routing around via Nav2"
+                f"[BUMPER_HEADON] Head-on bump (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m, {lds_summary}) -> backing {int(round(b_dist*1000))}mm & routing around via Nav2"
             )
             self._record_bumper_obstacle(bmask, confirmed=False)
             if consec_collisions >= 3:
                 self._escape_open_space(prefer_back=True)
-            else:
+            elif b_dist >= 0.010:
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_move_m(-0.085, 0.06)
+                self._send_move_m(-b_dist, 0.06)
                 self._wait_motion_ev(self.move_done_ev, 3.0)
             self._clear_costmaps(keep_bumpers=True)
         elif is_confirmed_obs:
+            b_dist = min(0.055, max_back)
             if consec_collisions >= 3 or local_tap_count >= 3:
                 self._escape_open_space(prefer_back=True)
-            else:
+            elif b_dist >= 0.010:
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_move_m(-0.070, 0.06)
+                self._send_move_m(-b_dist, 0.06)
                 self._wait_motion_ev(self.move_done_ev, 3.0)
             self._clear_costmaps(keep_bumpers=True)
         elif consec_collisions <= 2:
-            self.move_done_ev.clear()
-            self.stalled_ev.clear()
-            self._send_move_m(-0.035, 0.06)
-            self._wait_motion_ev(self.move_done_ev, 3.0)
+            b_dist = min(0.030, max_back)
+            if b_dist >= 0.010:
+                self.move_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_move_m(-b_dist, 0.06)
+                self._wait_motion_ev(self.move_done_ev, 3.0)
         else:
             if not is_snag and self.motion_profile == "edge":
                 self._record_bumper_obstacle(bmask)

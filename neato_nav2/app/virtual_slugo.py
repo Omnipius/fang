@@ -1099,9 +1099,11 @@ class VirtualSlugoHarness:
         shutil.copy2(world.map_pgm, drv.map_pgm_path)
         drv.kinematics = {
             "wheel_base_m": cfg.wheel_base_m,
+            "d_front_x": cfg.d_front_x,
             "laser_x_offset": cfg.laser_x_offset,
             "laser_y_offset": cfg.laser_y_offset,
             "turret_to_front_m": cfg.turret_to_front_m,
+            "turret_to_rear_m": max(0.05, cfg.d_rear_r + cfg.laser_x_offset),
             "d_half_w": cfg.d_half_w,
             "wall_sensor_zero_mm": cfg.ir_zero_mm,
         }
@@ -1483,52 +1485,61 @@ class VirtualSlugoHarness:
                     consec_coll = 1
                 last_evt_xy = (self.drv.amcl_pose[0], self.drv.amcl_pose[1])
 
-                # Switch-specific reaction matching NeatoDriver._handle_bumper_tap
+                # Switch-specific LIDAR-validated reaction matching NeatoDriver._handle_bumper_tap
                 is_front_corner = bool(bmask & 6) and ((bmask & 6) != 6)
                 is_pure_side = bmask in (1, 8)
+                bl = self.drv._analyze_bumper_lidar(self.drv.last_ranges, bmask)
+                front_min = bl["front_min"]
+                max_back = bl["max_safe_back_m"]
                 self.drv._record_bumper_obstacle(bmask, confirmed=(consec_coll >= 2))
                 if (is_front_corner or is_pure_side) and consec_coll <= 2 and front_min > (self.cfg.turret_to_front_m + 0.06):
                     seg_yaw = math.atan2(goal_xy[1] - line_start[1], goal_xy[0] - line_start[0]) if (line_start and math.hypot(goal_xy[0] - line_start[0], goal_xy[1] - line_start[1]) > 0.05) else None
                     rel_yaw = _wrap_angle(self.drv.amcl_pose[2] - seg_yaw) if seg_yaw is not None else 0.0
+                    eff_rel_yaw = bl["wall_angle_rad"] if bl["has_wall"] else rel_yaw
                     if is_front_corner:
-                        self.move_linear(-0.085 if abs(rel_yaw) > 0.15 else -0.055, 0.06, phase, zid, planned_seg, active_clean=active_clean)
                         if (bmask & 12) and not (bmask & 3):
-                            if seg_yaw is not None:
-                                max_t = math.radians(35.0) if rel_yaw < -0.10 else math.radians(14.0)
-                                dyaw = max(math.radians(10.0), min(max_t, math.radians(10.0) - rel_yaw))
-                            else:
-                                dyaw = math.radians(12.0)
+                            into_wall = max(0.0, -eff_rel_yaw)
+                            dyaw = max(math.radians(6.0), min(math.radians(16.0), into_wall + math.radians(6.0)))
                         else:
-                            if seg_yaw is not None:
-                                max_t = math.radians(35.0) if rel_yaw > 0.10 else math.radians(14.0)
-                                dyaw = min(-math.radians(10.0), max(-max_t, -math.radians(10.0) - rel_yaw))
-                            else:
-                                dyaw = -math.radians(12.0)
+                            into_wall = max(0.0, eff_rel_yaw)
+                            dyaw = -max(math.radians(6.0), min(math.radians(16.0), into_wall + math.radians(6.0)))
+                        if bl["has_wall"] and not bl["protrusion"]:
+                            raw_back = 0.040 if into_wall > 0.12 else 0.025
+                        else:
+                            raw_back = 0.050 if into_wall > 0.12 else 0.035
+                        back_m = -min(raw_back, max_back)
+                        if abs(back_m) >= 0.010:
+                            self.move_linear(back_m, 0.06, phase, zid, planned_seg, active_clean=active_clean)
                     else:
-                        if consec_coll >= 2 or abs(rel_yaw) > 0.12:
-                            self.move_linear(-0.035 if consec_coll == 1 else -0.045, 0.06, phase, zid, planned_seg, active_clean=active_clean)
+                        side_min = math.radians(5.0 if bl["protrusion"] else 3.0)
                         if bmask == 8:
-                            if seg_yaw is not None:
-                                max_t = math.radians(24.0) if rel_yaw < -0.10 else math.radians(8.0)
-                                base_t = math.radians(5.0) if rel_yaw < -0.10 else math.radians(3.0)
-                                dyaw = max(math.radians(3.0), min(max_t, base_t - rel_yaw))
-                            else:
-                                dyaw = math.radians(4.0)
+                            into_wall = max(0.0, -eff_rel_yaw)
+                            dyaw = max(side_min, min(math.radians(12.0), into_wall + side_min))
                         else:
-                            if seg_yaw is not None:
-                                max_t = math.radians(24.0) if rel_yaw > 0.10 else math.radians(8.0)
-                                base_t = math.radians(5.0) if rel_yaw > 0.10 else math.radians(3.0)
-                                dyaw = min(-math.radians(3.0), max(-max_t, -base_t - rel_yaw))
-                            else:
-                                dyaw = -math.radians(4.0)
+                            into_wall = max(0.0, eff_rel_yaw)
+                            dyaw = -max(side_min, min(math.radians(12.0), into_wall + side_min))
+                        if consec_coll >= 2:
+                            back_m = -min(0.025, max_back)
+                            if abs(back_m) >= 0.010:
+                                self.move_linear(back_m, 0.06, phase, zid, planned_seg, active_clean=active_clean)
                     self.rotate_rel(dyaw, phase, zid, planned_seg, active_clean=active_clean)
                     self._deliver_scan_and_localize(force=True, save_env=True)
-                    hold_m = (0.55 if consec_coll == 1 else 0.75) if is_front_corner else 0.0
-                    lat_mag = (0.085 if consec_coll == 1 else 0.120) if is_front_corner else 0.0
+                    if is_front_corner:
+                        if bl["has_wall"] and not bl["protrusion"]:
+                            hold_m = 0.25 if consec_coll == 1 else 0.35
+                            lat_mag = 0.025 if consec_coll == 1 else 0.045
+                        else:
+                            hold_m = 0.35 if consec_coll == 1 else 0.50
+                            lat_mag = 0.045 if consec_coll == 1 else 0.075
+                    else:
+                        hold_m = 0.0
+                        lat_mag = 0.0
                     lat_m = (lat_mag if dyaw > 0.0 else -lat_mag) if lat_mag > 0.0 else 0.0
                     pts2 = self.drv._build_stripe_line_path(line_start, goal_xy, hold_offset_m=hold_m, lateral_shift_m=lat_m) if line_start else []
                 else:
-                    self.move_linear(-0.085, 0.06, phase, zid, planned_seg, active_clean=active_clean)
+                    back_m = -min(0.060, max_back)
+                    if abs(back_m) >= 0.010:
+                        self.move_linear(back_m, 0.06, phase, zid, planned_seg, active_clean=active_clean)
                     self._deliver_scan_and_localize(force=True, save_env=True)
                     ax, ay = self.drv.amcl_pose[0], self.drv.amcl_pose[1]
                     pts2 = self.planner.compute_path(ax, ay, goal_xy[0], goal_xy[1])

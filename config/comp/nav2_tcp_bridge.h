@@ -231,6 +231,7 @@ inline int ext_pwr = 0;
 inline float vext_v = 0.0f;
 inline float fuel_pct = 0.0f;
 inline uint32_t last_lds_ms = 0;
+inline uint32_t last_lds_rearm_ms = 0;
 inline float lds_scan_odom_x = 0.0f;
 inline float lds_scan_odom_y = 0.0f;
 inline float lds_scan_odom_th = 0.0f;
@@ -490,6 +491,7 @@ inline void reset_auto_state() {
   w_cmd = 0.0f;
   last_ctrl_ms = esphome::millis();
   last_lds_ms = 0;
+  last_lds_rearm_ms = 0;
   lds_scan_odom_x = 0.0f;
   lds_scan_odom_y = 0.0f;
   lds_scan_odom_th = 0.0f;
@@ -975,7 +977,7 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
   handle_dock_power_check(uart);
 }
 
-inline void parse_lds_and_emit(const std::string &payload) {
+inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::string &payload) {
   std::string out;
   out.reserve(1800);
   char hdr[96];
@@ -985,14 +987,19 @@ inline void parse_lds_and_emit(const std::string &payload) {
 
   bool first = true;
   float mf = 9.9f, ml = 9.9f, mr = 9.9f;
+  float lds_rot_rpm = -1.0f;
   for (int i = 0; i < 72; ++i) lds_ring[i] = 9.9f;
   const char *p = payload.c_str();
   while (*p) {
     const char *nl = strchr(p, '\n');
     const char *line_end = nl ? nl : (p + strlen(p));
-    if (p < line_end && *p >= '0' && *p <= '9') {
+    const char *lp = p;
+    while (lp < line_end && (*lp == '\r' || *lp == ' ')) lp++;
+    if ((size_t) (line_end - lp) >= 15 && strncmp(lp, "ROTATION_SPEED,", 15) == 0) {
+      lds_rot_rpm = strtof(lp + 15, nullptr);
+    } else if (lp < line_end && *lp >= '0' && *lp <= '9') {
       char *e1 = nullptr;
-      long deg = strtol(p, &e1, 10);
+      long deg = strtol(lp, &e1, 10);
       if (e1 && *e1 == ',' && deg >= 0 && deg < 360) {
         char *e2 = nullptr;
         long dist = strtol(e1 + 1, &e2, 10);
@@ -1027,11 +1034,27 @@ inline void parse_lds_and_emit(const std::string &payload) {
     if (!nl) break;
     p = nl + 1;
   }
+  if (lds_rot_rpm >= 0.0f && lds_rot_rpm < 1.0f) {
+    for (int i = 0; i < 72; ++i) lds_ring[i] = 9.9f;
+    if (auto_mode && (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_EDGE ||
+                      ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE)) {
+      stop_wheels_only(uart);
+      ctrl_mode = MODE_IDLE;
+    }
+    uint32_t now_ms = esphome::millis();
+    if (last_lds_rearm_ms == 0 || (now_ms - last_lds_rearm_ms >= 3000)) {
+      last_lds_rearm_ms = now_ms;
+      queue_aux("SetLDSRotation On");
+      emit_frame("#E LDS_STALLED\x1A");
+    }
+    return false;
+  }
   lds_front_m = mf;
   lds_left_m = ml;
   lds_right_m = mr;
   out.push_back('\x1A');
   queue_tcp_bytes(out.data(), out.size());
+  return true;
 }
 
 inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &payload) {
@@ -1059,13 +1082,14 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
   }
   if (payload.find("AngleInDegrees") != std::string::npos) {
     uart_bad_resp_streak = 0;
-    parse_lds_and_emit(payload);
-    last_lds_ms = esphome::millis();
-    lds_scan_odom_x = odom_x;
-    lds_scan_odom_y = odom_y;
-    lds_scan_odom_th = odom_th;
-    passive_last_lds_ms = last_lds_ms;
-    fast_cycles_since_lds = 0;
+    if (parse_lds_and_emit(uart, payload)) {
+      last_lds_ms = esphome::millis();
+      lds_scan_odom_x = odom_x;
+      lds_scan_odom_y = odom_y;
+      lds_scan_odom_th = odom_th;
+      passive_last_lds_ms = last_lds_ms;
+      fast_cycles_since_lds = 0;
+    }
     if (wait_state == WAIT_LDS) wait_state = WAIT_NONE;
     return;
   }
@@ -1074,7 +1098,7 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
     parse_motors(payload);
     passive_last_motors_ms = esphome::millis();
     if (wait_state == WAIT_MOTORS) wait_state = WAIT_NONE;
-    if (auto_mode && (uart_recovering || uart_dead)) {
+    if (auto_mode && (uart_dead || (uart_recovering && uart_recover_step >= 5))) {
       uart_recovering = false;
       uart_dead = false;
       uart_recover_attempts = 0;
