@@ -969,6 +969,7 @@ class NeatoDriver(Node):
             return {"success": False, "message": f"Failed to start edge follow: {ack!r}"}
         deadline = time.monotonic() + float(max_s) + 3.0
         last_ka_ts = time.monotonic()
+        last_roam_hint_ts = 0.0
         reason = "completed"
         uart_rec_count = 0
         try:
@@ -987,9 +988,20 @@ class NeatoDriver(Node):
                 if not self.engaged or self.wheel_drops:
                     reason = "interrupted"
                     break
+                if (
+                    not self.uart_fault_ev.is_set()
+                    and getattr(self, "_last_telem_ts", 0.0) > 0
+                    and (now_m - self._last_telem_ts) > 4.5
+                    and (now_m - last_roam_hint_ts) >= 15.0
+                ):
+                    last_roam_hint_ts = now_m
+                    self._send_line("#ROAM_CHECK")
+                    self.get_logger().info(
+                        f"[WIFI_HINT] Telemetry silent for {now_m - self._last_telem_ts:.1f}s -> sent #ROAM_CHECK"
+                    )
                 if self.uart_fault_ev.is_set() or (
                     getattr(self, "_last_telem_ts", 0.0) > 0
-                    and (now_m - self._last_telem_ts) > 6.5
+                    and (now_m - self._last_telem_ts) > 11.0
                 ):
                     if uart_rec_count >= 2:
                         self._send_line("#STOP_WHEELS")
@@ -4044,6 +4056,7 @@ class NeatoDriver(Node):
         )
         deadline = time.monotonic() + eff_timeout
         last_ka_ts = time.monotonic()
+        last_roam_hint_ts = 0.0
         recoveries = 0
         max_recoveries = 4 if self.motion_profile in ("clean", "edge") else 8
         last_rec_dist_goal = dist_start
@@ -4072,9 +4085,23 @@ class NeatoDriver(Node):
             if self.reached_ev.wait(timeout=0.35):
                 return GoalStatus.STATUS_SUCCEEDED
 
+            now_m = time.monotonic()
+            if (
+                not self.uart_fault_ev.is_set()
+                and getattr(self, "_last_telem_ts", 0.0) > 0
+                and (now_m - self._last_telem_ts) > 4.5
+                and self.esp_mode in (1, 6)
+                and (now_m - last_roam_hint_ts) >= 15.0
+            ):
+                last_roam_hint_ts = now_m
+                self._send_line("#ROAM_CHECK")
+                self.get_logger().info(
+                    f"[WIFI_HINT] Telemetry silent for {now_m - self._last_telem_ts:.1f}s -> sent #ROAM_CHECK"
+                )
+
             if self.uart_fault_ev.is_set() or (
                 getattr(self, "_last_telem_ts", 0.0) > 0
-                and (time.monotonic() - self._last_telem_ts) > 6.5
+                and (now_m - self._last_telem_ts) > 11.0
                 and self.esp_mode in (1, 6)
             ):
                 if uart_rec_count >= 2:
