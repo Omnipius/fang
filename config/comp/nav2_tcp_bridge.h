@@ -52,7 +52,7 @@ static constexpr uint32_t LDS_COOLDOWN_MS = 1050;
 static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
 static constexpr uint32_t ANALOG_IDLE_INTERVAL_MS = 1500;
 static constexpr uint32_t CHARGER_IDLE_INTERVAL_MS = 15000;
-static constexpr uint32_t FAST_CMD_TIMEOUT_MS = 450;
+static constexpr uint32_t FAST_CMD_TIMEOUT_MS = 750;
 static constexpr uint32_t LDS_CMD_TIMEOUT_MS = 2200;
 
 struct Waypoint {
@@ -92,6 +92,7 @@ enum UartWait {
 
 inline int listen_fd = -1;
 inline int client_fd = -1;
+inline uint32_t client_connected_ms = 0;
 inline bool motors_active = false;
 inline bool wheels_moving = false;
 inline uint32_t last_motion_ms = 0;
@@ -116,6 +117,7 @@ inline int fast_cycles_since_lds = 0;
 inline int fast_cycles_since_analog = 0;
 inline bool lds_pre_straight_sent = false;
 inline bool pending_motor_update = false;
+inline bool pending_stop_wheels = false;
 inline uint32_t passive_last_motors_ms = 0;
 inline uint32_t passive_last_lds_ms = 0;
 inline uint32_t passive_last_chg_ms = 0;
@@ -132,14 +134,14 @@ inline bool uart_dead = false;
 // Proactive Wi-Fi AP scanning & anti-flap roaming (no YAML changes required)
 static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 20000;
 static constexpr uint32_t WIFI_ROAM_URGENT_SCAN_INTERVAL_MS = 8000;
-static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 180000;
+static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 60000;
 static constexpr uint32_t WIFI_ROAM_SCAN_WAIT_MS = 2800;
 static constexpr uint32_t WIFI_ROAM_HANDOFF_DELAY_MS = 250;
-static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -68;     // Skip scans at healthy -60..-63 dBm room boundaries
-static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -66;  // Never roam to a weak AP
-static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 14;     // Require >= +14 dB gain over current AP
-static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -76;      // Allow 1-scan fast roam if <= -76 & +15 dB gain
-static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 15;
+static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -66;     // Scan below -66 dBm to roam before link degrades
+static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -64;  // Never roam to a weak AP
+static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 10;     // Require >= +10 dB gain over current AP
+static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -72;      // Allow 1-scan fast roam before YAML -76 dBm cutoff
+static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 10;
 static constexpr uint32_t WIFI_ROAM_HANDOFF_TIMEOUT_MS = 10000;
 static constexpr uint32_t WIFI_DISCONN_RECONNECT_MS = 45000;
 static constexpr uint32_t WIFI_DISCONN_REBOOT_MS = 90000;
@@ -362,14 +364,20 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   ctrl_mode = MODE_IDLE;
   rotating_in_place = false;
   pending_motor_update = false;
+  pending_stop_wheels = false;
   lds_pre_straight_sent = false;
 }
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   if (uart && wheels_moving) {
-    uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
-    wait_state = WAIT_SETMOTOR;
-    wait_sent_ms = esphome::millis();
+    if (wait_state == WAIT_NONE) {
+      uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+      wait_state = WAIT_SETMOTOR;
+      wait_sent_ms = esphome::millis();
+      pending_stop_wheels = false;
+    } else {
+      pending_stop_wheels = true;
+    }
   }
   wheels_moving = false;
   v_cmd = 0.0f;
@@ -430,11 +438,13 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   ctrl_mode = MODE_IDLE;
   rotating_in_place = false;
   pending_motor_update = false;
+  pending_stop_wheels = false;
   wheels_moving = false;
   motors_active = false;
   v_cmd = 0.0f;
   w_cmd = 0.0f;
   clear_aux();
+  int prev_ws = (int) wait_state;
   wait_state = WAIT_NONE;
   odom_init = false;
   uart_dead = false;
@@ -444,7 +454,9 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   uart_recover_next_ms = esphome::millis() + 250;
   uart_consec_timeouts = 0;
   uart_bad_resp_streak = 0;
-  emit_frame("#E UART_FAULT\x1A");
+  char fbuf[64];
+  snprintf(fbuf, sizeof(fbuf), "#E UART_FAULT %s w=%d\x1A", reason ? reason : "unknown", prev_ws);
+  emit_frame(fbuf);
 }
 
 inline void reset_auto_state() {
@@ -456,6 +468,7 @@ inline void reset_auto_state() {
   fast_cycles_since_analog = 0;
   lds_pre_straight_sent = false;
   pending_motor_update = false;
+  pending_stop_wheels = false;
   passive_last_motors_ms = 0;
   passive_last_lds_ms = 0;
   passive_last_chg_ms = 0;
@@ -562,6 +575,7 @@ inline void close_client(esphome::uart::UARTComponent *uart) {
     ::close(client_fd);
     client_fd = -1;
   }
+  client_connected_ms = 0;
   rx_cmd_buf.clear();
   tx_tcp_buf.clear();
 }
@@ -2138,6 +2152,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       edge_deadline_ms = now + (uint32_t) (clampf(max_s, 5.0f, 300.0f) * 1000.0f);
       edge_corner_turn_until_ms = 0;
       ctrl_mode = MODE_EDGE;
+      pending_stop_wheels = false;
       edge_corner_turning = false;
       edge_backoff_until_ms = 0;
       last_lds_ms = 0;
@@ -2212,6 +2227,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         rotating_in_place = false;
       }
       ctrl_mode = MODE_PATH;
+      pending_stop_wheels = false;
       prev_edge_gap_m = -1.0f;
       last_motion_ms = esphome::millis();
       motors_active = true;
@@ -2231,6 +2247,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       last_vel_ms = esphome::millis();
       last_motion_ms = last_vel_ms;
       ctrl_mode = MODE_VEL;
+      pending_stop_wheels = false;
       if (fabsf(v) > 0.005f || fabsf(w) > 0.02f) motors_active = true;
     }
     return;
@@ -2248,6 +2265,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_dir = (dist_mm >= 0.0f) ? 1.0f : -1.0f;
       move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, MAX_LIN_VEL);
       ctrl_mode = MODE_MOVE;
+      pending_stop_wheels = false;
       last_motion_ms = now;
       motors_active = true;
     }
@@ -2262,6 +2280,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_stall_ms = now;
       rot_last_th = odom_th;
       ctrl_mode = MODE_ROTATE;
+      pending_stop_wheels = false;
       last_motion_ms = now;
       motors_active = true;
     }
@@ -2276,6 +2295,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_stall_ms = now;
       rot_last_th = odom_th;
       ctrl_mode = MODE_ROTATE;
+      pending_stop_wheels = false;
       last_motion_ms = now;
       motors_active = true;
     }
@@ -2306,6 +2326,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       dock_seat_until_ms = 0;
       dock_rock_start_ms = 0;
       ctrl_mode = MODE_DOCK_BACK;
+      pending_stop_wheels = false;
       last_analog_ms = 0;
       fast_cycles_since_analog = 0;
       last_chg_ms = 0;
@@ -2467,7 +2488,9 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   }
 
   if (wait_state != WAIT_NONE) {
-    uint32_t tout = (wait_state == WAIT_LDS) ? LDS_CMD_TIMEOUT_MS : FAST_CMD_TIMEOUT_MS;
+    uint32_t tout = (wait_state == WAIT_LDS)
+        ? LDS_CMD_TIMEOUT_MS
+        : ((wait_state == WAIT_SETMOTOR) ? 1000 : FAST_CMD_TIMEOUT_MS);
     if (now_ms - wait_sent_ms > tout) {
       uart_consec_timeouts++;
       ESP_LOGW(TAG, "UART wait %d timed out (%u ms, consec=%d)", (int) wait_state, (unsigned) tout, uart_consec_timeouts);
@@ -2479,13 +2502,21 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         fast_cycles_since_analog = 0;
       }
       wait_state = WAIT_NONE;
-      if (uart_consec_timeouts >= 3) {
+      if (uart_consec_timeouts >= 4) {
         trigger_uart_recovery(uart, "uart_timeout");
         return;
       }
     } else {
       return;
     }
+  }
+
+  if (pending_stop_wheels) {
+    pending_stop_wheels = false;
+    write_uart_line(uart, "SetMotor LWheelDist 1 RWheelDist 1 Speed 20");
+    wait_state = WAIT_SETMOTOR;
+    wait_sent_ms = now_ms;
+    return;
   }
 
   if (aux_head != aux_tail) {
@@ -2739,14 +2770,25 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     }
     esphome::wifi::bssid_t cur_bssid = wf->wifi_bssid();
 
-    const esphome::wifi::WiFiScanResult *best = nullptr;
-    const auto &results = wf->get_scan_result();
-    for (const auto &res : results) {
-      if (res.get_ssid().compare(cur_ssid) != 0 || res.get_bssid() == cur_bssid) {
-        continue;
-      }
-      if (!best || res.get_rssi() > best->get_rssi()) {
-        best = &res;
+    uint16_t ap_num = 0;
+    if (esp_wifi_scan_get_ap_num(&ap_num) != ESP_OK || ap_num == 0) {
+      wifi_roam_cand_streak = 0;
+      wifi_roam_cand_bssid = {};
+      return;
+    }
+    uint16_t cap = (ap_num > 16) ? 16 : ap_num;
+    wifi_ap_record_t recs[16];
+    if (esp_wifi_scan_get_ap_records(&cap, recs) != ESP_OK) {
+      wifi_roam_cand_streak = 0;
+      wifi_roam_cand_bssid = {};
+      return;
+    }
+    const wifi_ap_record_t *best = nullptr;
+    for (uint16_t i = 0; i < cap; ++i) {
+      if (strncmp(reinterpret_cast<const char *>(recs[i].ssid), cur_ssid, 32) != 0) continue;
+      if (memcmp(recs[i].bssid, cur_bssid.data(), 6) == 0) continue;
+      if (!best || recs[i].rssi > best->rssi) {
+        best = &recs[i];
       }
     }
 
@@ -2756,7 +2798,10 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
       return;
     }
 
-    int8_t best_rssi = best->get_rssi();
+    int8_t best_rssi = best->rssi;
+    uint8_t best_ch = best->primary;
+    esphome::wifi::bssid_t cand_bssid {};
+    memcpy(cand_bssid.data(), best->bssid, 6);
     int8_t gain = best_rssi - cur_rssi;
     if (best_rssi < WIFI_ROAM_MIN_TARGET_RSSI || gain < WIFI_ROAM_HYSTERESIS_DB) {
       ESP_LOGD(TAG, "WiFi roam scan: cur=%d dBm, best=%d dBm (%+d dB) < threshold", cur_rssi, best_rssi, gain);
@@ -2765,17 +2810,17 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
       return;
     }
 
-    if (best->get_bssid() == wifi_roam_cand_bssid) {
+    if (cand_bssid == wifi_roam_cand_bssid) {
       if (wifi_roam_cand_streak < 255) wifi_roam_cand_streak++;
     } else {
-      wifi_roam_cand_bssid = best->get_bssid();
+      wifi_roam_cand_bssid = cand_bssid;
       wifi_roam_cand_streak = 1;
     }
 
     bool urgent = (cur_rssi <= WIFI_ROAM_URGENT_RSSI && gain >= WIFI_ROAM_URGENT_GAIN_DB);
     if (!urgent && wifi_roam_cand_streak < 2) {
       ESP_LOGI(TAG, "WiFi roam candidate spotted (1/2 confirm): cur=%d dBm, cand=%d dBm (+%d dB, ch %u)",
-               cur_rssi, best_rssi, gain, best->get_channel());
+               cur_rssi, best_rssi, gain, best_ch);
       return;
     }
 
@@ -2794,18 +2839,23 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     wifi_roam_cand_streak = 0;
     wifi_roam_cand_bssid = {};
     wifi_roam_switch_count++;
-    wifi_roam_target_bssid = best->get_bssid();
-    wifi_roam_target_channel = best->get_channel();
+    wifi_roam_target_bssid = cand_bssid;
+    wifi_roam_target_channel = best_ch;
     wifi_roam_pending = true;
     wifi_roam_exec_ms = now_ms + WIFI_ROAM_HANDOFF_DELAY_MS;
 
     ESP_LOGI(TAG, "Proactive WiFi roam #%u: cur=%d dBm -> cand=%d dBm (+%d dB, ch %u)",
-             (unsigned) wifi_roam_switch_count, cur_rssi, best_rssi, gain, best->get_channel());
+             (unsigned) wifi_roam_switch_count, cur_rssi, best_rssi, gain, best_ch);
     return;
   }
 
   // Phase B: Respect switch cooldown and periodic scan interval
   if (wifi_roam_last_switch_ms != 0 && (now_ms - wifi_roam_last_switch_ms) < WIFI_ROAM_COOLDOWN_MS) {
+    return;
+  }
+
+  if ((client_fd >= 0 && client_connected_ms > 0 && (now_ms - client_connected_ms) < 10000) ||
+      wait_state == WAIT_LDS || !tx_tcp_buf.empty()) {
     return;
   }
 
@@ -2930,7 +2980,8 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
       ::setsockopt(nfd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof(ka_cnt));
 #endif
       client_fd = nfd;
-      last_motion_ms = esphome::millis();
+      client_connected_ms = esphome::millis();
+      last_motion_ms = client_connected_ms;
       auto_mode = false;
       passive_mode = false;
       reset_auto_state();

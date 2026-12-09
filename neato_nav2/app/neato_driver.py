@@ -605,11 +605,11 @@ class NeatoDriver(Node):
                 self.brush_on = False
                 self.last_error = "ESP32 deadman watchdog triggered"
                 self.goal_cancel_ev.set()
-            elif ev == "UART_FAULT":
+            elif ev == "UART_FAULT" or ev.startswith("UART_FAULT "):
                 self.uart_fault_active = True
                 self.uart_recovered_ev.clear()
                 self.uart_fault_ev.set()
-                self.get_logger().warning("[UART_FAULT] ESP32 bridge reported mainboard UART fault")
+                self.get_logger().warning(f"[UART_FAULT] ESP32 bridge reported mainboard UART fault ({ev})")
             elif ev == "UART_RETRY":
                 self.uart_fault_active = True
                 self.get_logger().info("[UART_RETRY] ESP32 bridge attempting in-band UART resync")
@@ -1036,6 +1036,25 @@ class NeatoDriver(Node):
                 return "fault"
             if ev.wait(timeout=0.08):
                 return "done"
+            if self.uart_fault_ev.is_set():
+                rec_deadline = time.monotonic() + 5.5
+                while time.monotonic() < rec_deadline:
+                    if self.goal_cancel_ev.is_set():
+                        self._send_line("#STOP_WHEELS")
+                        return "cancelled"
+                    if not self.engaged or self.wheel_drops:
+                        return "fault"
+                    if self.uart_recovered_ev.wait(timeout=0.10):
+                        break
+                if self.goal_cancel_ev.is_set():
+                    self._send_line("#STOP_WHEELS")
+                    return "cancelled"
+                if not self.engaged or self.wheel_drops:
+                    return "fault"
+                if self.uart_recovered_ev.is_set():
+                    self.uart_fault_ev.clear()
+                    return "uart_recovered"
+                return "fault"
             if self.stalled_ev.is_set():
                 self.stalled_ev.clear()
                 return "stalled"
@@ -1259,6 +1278,13 @@ class NeatoDriver(Node):
             self.bumper_ev.clear()
             self._send_line(f"#ROTATE {tyaw:.4f} 0")
             st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
+            if st_r == "uart_recovered":
+                self.get_logger().info("[TURN_UART_RETRY] Re-issuing rotate after UART recovery")
+                self.rotate_done_ev.clear()
+                self.stalled_ev.clear()
+                self.bumper_ev.clear()
+                self._send_line(f"#ROTATE {tyaw:.4f} 0")
+                st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
             if st_r in ("bumper", "stalled", "timeout") and abs(wrap_angle(tyaw - float(self.amcl_pose[2]))) > math.radians(15.0):
                 self.get_logger().info(f"[TURN_BUMP] Rotate interrupted ({st_r}) -> backing 90mm and retrying")
                 self.move_done_ev.clear()
@@ -1300,6 +1326,13 @@ class NeatoDriver(Node):
                     self.bumper_ev.clear()
                     self._send_line(f"#ROTATE {tyaw:.4f} 0")
                     st_t = self._wait_motion_ev(self.rotate_done_ev, 5.0, stop_on_bumper=True)
+                    if st_t == "uart_recovered":
+                        self.get_logger().info("[TURN_UART_RETRY] Re-issuing fine trim after UART recovery")
+                        self.rotate_done_ev.clear()
+                        self.stalled_ev.clear()
+                        self.bumper_ev.clear()
+                        self._send_line(f"#ROTATE {tyaw:.4f} 0")
+                        st_t = self._wait_motion_ev(self.rotate_done_ev, 5.0, stop_on_bumper=True)
                     if st_t in ("cancelled", "fault"):
                         return {"success": False, "status": st_t}
                     time.sleep(0.12)
@@ -4372,6 +4405,7 @@ class NeatoDriver(Node):
                 res.message = "Already engaged"
                 return res
             try:
+                saved_last_amcl = list(self.last_known_amcl) if self.last_known_amcl else None
                 now_eng = time.monotonic()
                 hot_reconnect = (self._last_disconnect_ts > 0.0 and (now_eng - self._last_disconnect_ts) < 60.0)
                 try:
@@ -4454,8 +4488,23 @@ class NeatoDriver(Node):
                 if "AUTO_ON" not in ack:
                     raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
                 self._send_geom_config()
+                if self.ext_pwr == 1:
+                    lx_off, ly_off = self._laser_offset()
+                    self._set_map_pose(-lx_off, -ly_off, 0.0)
+                elif saved_last_amcl and math.hypot(saved_last_amcl[0], saved_last_amcl[1]) > 0.6:
+                    self._set_map_pose(
+                        float(saved_last_amcl[0]),
+                        float(saved_last_amcl[1]),
+                        float(saved_last_amcl[2]),
+                    )
+                else:
+                    self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)
                 self.auto_mode = True
                 self.engaged = True
+                if hasattr(self, "tf_map_odom") and hasattr(self, "_send_line"):
+                    with (self._tf_lock if getattr(self, "_tf_lock", None) is not None else nullcontext()):
+                        tx0, ty0, tyaw0 = self.tf_map_odom
+                    self._send_line(f"#TF {tx0:.4f} {ty0:.4f} {tyaw0:.4f}")
 
                 for _ in range(3):
                     if not self.engaged or not self.sock:
@@ -4470,11 +4519,11 @@ class NeatoDriver(Node):
                 if self.ext_pwr == 1:
                     lx_off, ly_off = self._laser_offset()
                     self._set_map_pose(-lx_off, -ly_off, 0.0)
-                elif self.last_known_amcl and math.hypot(self.last_known_amcl[0], self.last_known_amcl[1]) > 0.6:
+                elif saved_last_amcl and math.hypot(saved_last_amcl[0], saved_last_amcl[1]) > 0.6:
                     self._set_map_pose(
-                        float(self.last_known_amcl[0]),
-                        float(self.last_known_amcl[1]),
-                        float(self.last_known_amcl[2]),
+                        float(saved_last_amcl[0]),
+                        float(saved_last_amcl[1]),
+                        float(saved_last_amcl[2]),
                     )
                     self._auto_relocalize_if_drifted(force_global=True)
                 else:
