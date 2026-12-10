@@ -41,12 +41,12 @@ inline float wall_sensor_zero_mm = DEFAULT_WALL_SENSOR_ZERO_MM;
 
 inline float turret_to_front_m() { return d_front_x - laser_x_offset; }
 inline float turret_to_fcorner_m() { return hypotf(turret_to_front_m(), d_half_w); }
-static constexpr float MAX_LIN_VEL = 0.22f;
-static constexpr float CLEAN_MAX_LIN_VEL = 0.14f;
-static constexpr float EDGE_MAX_LIN_VEL = 0.12f;
+static constexpr float MAX_LIN_VEL = 0.24f;
+static constexpr float CLEAN_MAX_LIN_VEL = 0.22f;
+static constexpr float EDGE_MAX_LIN_VEL = 0.09f;
 static constexpr float MAX_ANG_VEL = 0.75f;
-static constexpr float MAX_LIN_ACCEL = 0.14f;
-static constexpr float MAX_ANG_ACCEL = 0.42f;
+static constexpr float MAX_LIN_ACCEL = 0.18f;
+static constexpr float MAX_ANG_ACCEL = 0.95f;
 static constexpr uint32_t DEADMAN_MS = 15000;
 static constexpr uint32_t LDS_COOLDOWN_MS = 1050;
 static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
@@ -243,6 +243,12 @@ inline uint32_t last_chg_ms = 0;
 inline uint32_t last_analog_ms = 0;
 inline bool analog_seen = false;
 inline uint32_t bumper_cooldown_ms = 0;
+inline uint32_t side_graze_until_ms = 0;
+inline float side_graze_dir = 0.0f;
+inline uint8_t side_graze_count = 0;
+inline uint32_t side_graze_window_ms = 0;
+inline uint8_t side_graze_last_mask = 0;
+inline uint32_t side_graze_emit_ms = 0;
 inline uint32_t last_reverse_ms = 0;
 inline uint32_t rear_clear_until_ms = 0;
 inline uint32_t rear_clear_cooldown_ms = 0;
@@ -515,6 +521,13 @@ inline void reset_auto_state() {
   analog_seen = false;
   wheel_drops = false;
   wheel_drop_streak = 0;
+  bumper_cooldown_ms = 0;
+  side_graze_until_ms = 0;
+  side_graze_dir = 0.0f;
+  side_graze_count = 0;
+  side_graze_window_ms = 0;
+  side_graze_last_mask = 0;
+  side_graze_emit_ms = 0;
   last_reverse_ms = 0;
   rear_clear_until_ms = 0;
   rear_clear_cooldown_ms = 0;
@@ -699,6 +712,9 @@ inline void parse_motors(const std::string &payload) {
 }
 
 inline bool is_bumper_escape_mode(uint8_t bmask) {
+  if (side_graze_until_ms > 0 && esphome::millis() < side_graze_until_ms && (bmask == 1 || bmask == 8)) {
+    return true;
+  }
   if (ctrl_mode == MODE_MOVE && move_dir < 0.0f) return true;
   if (ctrl_mode == MODE_VEL && vel_target_v < -0.005f && fabsf(vel_target_w) < 0.10f) return true;
   if ((ctrl_mode == MODE_ROTATE || (ctrl_mode == MODE_PATH && rotating_in_place)) && !(bmask & 48)) {
@@ -857,10 +873,40 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     wheel_drop_streak = 0;
     wheel_drops = false;
     if (bmask != 0) {
+      bool pure_side_fwd = ((bmask == 1 || bmask == 8) &&
+                            ((ctrl_mode == MODE_PATH && !rotating_in_place && v_cmd > 0.01f) ||
+                             ctrl_mode == MODE_EDGE));
+      bool handle_side_graze = false;
+      if (pure_side_fwd) {
+        if (side_graze_window_ms == 0 || (now_ms - side_graze_window_ms) > 2500 || bmask != side_graze_last_mask) {
+          side_graze_count = 0;
+          side_graze_window_ms = now_ms;
+          side_graze_last_mask = bmask;
+        }
+        if (side_graze_until_ms == 0 || now_ms >= side_graze_until_ms ||
+            (side_graze_emit_ms > 0 && (now_ms - side_graze_emit_ms) >= 450)) {
+          if (side_graze_count < 255) side_graze_count++;
+        }
+        if (side_graze_count <= 2) {
+          handle_side_graze = true;
+          side_graze_until_ms = now_ms + 550;
+          side_graze_dir = (bmask == 8) ? 1.0f : -1.0f;
+          if (side_graze_emit_ms == 0 || (now_ms - side_graze_emit_ms) >= 450) {
+            side_graze_emit_ms = now_ms;
+            char eb[32];
+            snprintf(eb, sizeof(eb), "#E SIDE_GRAZE %u\x1A", (unsigned) bmask);
+            emit_frame(eb);
+          }
+        } else {
+          side_graze_until_ms = 0;
+        }
+      }
       if (ctrl_mode == MODE_DOCK_BACK) {
         stop_wheels_only(uart);
         ctrl_mode = MODE_IDLE;
         emit_frame("#E DOCK_MISS\x1A");
+      } else if (handle_side_graze) {
+        // Keep moving forward smoothly while deflecting away from pure side graze
       } else if (ctrl_mode == MODE_EDGE && !(bmask & 48) &&
                  (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 1200))) {
         bumper_cooldown_ms = now_ms;
@@ -1410,7 +1456,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     } else {
       v_t = 0.0f;
       rot_rem_yaw = fabsf(yaw_err);
-      float mag = clampf(0.95f * rot_rem_yaw, 0.07f, 0.38f);
+      float mag = clampf(1.35f * rot_rem_yaw, 0.08f, 0.72f);
       w_t = (yaw_err >= 0.0f) ? mag : -mag;
       float t_est = rot_rem_yaw / mag;
       horizon_s = fminf(1.2f, fmaxf(0.05f, t_est * 0.85f));
@@ -1507,7 +1553,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           } else {
             v_t = 0.0f;
             rot_rem_yaw = fabsf(yaw_err);
-            float mag = clampf(0.95f * rot_rem_yaw, 0.07f, 0.36f);
+            float mag = clampf(1.35f * rot_rem_yaw, 0.08f, 0.68f);
             w_t = (yaw_err >= 0.0f) ? mag : -mag;
             horizon_s = fminf(1.0f, fmaxf(0.18f, (rot_rem_yaw / mag) * 0.90f));
             if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
@@ -1559,8 +1605,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             v_t = 0.0f;
             rot_rem_yaw = fabsf(herr);
             float mag = is_clean_mode
-                ? clampf(0.85f * rot_rem_yaw, 0.07f, 0.34f)
-                : clampf(0.95f * rot_rem_yaw, 0.07f, 0.40f);
+                ? clampf(1.30f * rot_rem_yaw, 0.08f, 0.68f)
+                : clampf(1.35f * rot_rem_yaw, 0.08f, 0.75f);
             w_t = (herr >= 0.0f) ? mag : -mag;
             horizon_s = fminf(1.0f, fmaxf(0.18f, (rot_rem_yaw / mag) * 0.90f));
           }
@@ -1605,7 +1651,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             v_t = fminf(v_t, fmaxf(min_v_goal, 0.34f * d_goal + 0.020f));
           }
           v_t = clampf(v_t, min_v_goal, prof_max_v);
-          float max_fwd_w = is_clean_mode ? 0.40f : 0.50f;
+          float max_fwd_w = is_clean_mode ? 0.55f : 0.65f;
           w_t = clampf(v_t * kappa, -max_fwd_w, max_fwd_w);
           float front_box_x = 9.9f;
           if (motion_profile == PROFILE_EDGE) {
@@ -1733,7 +1779,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             if (approaching_corner && wall_aligned && !edge_plane_reached) {
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= fmaxf(0.0f, wall_sensor_zero_mm - 12.0f) &&
-                               wall_sensor_mm <= (wall_sensor_zero_mm + 120.0f));
+                               wall_sensor_mm <= (wall_sensor_zero_mm + 165.0f));
               float v_corner_cap = clampf(0.30f * fmaxf(0.0f, along_rem) + 0.025f, 0.040f, 0.09f);
               v_t = fminf(v_t, v_corner_cap);
               if (ir_valid) {
@@ -1753,7 +1799,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               constexpr float TARGET_GAP_M = 0.020f;
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= fmaxf(0.0f, wall_sensor_zero_mm - 12.0f) &&
-                               wall_sensor_mm <= (wall_sensor_zero_mm + 120.0f));
+                               wall_sensor_mm <= (wall_sensor_zero_mm + 165.0f));
               bool lds_valid = (has_lds_wall && lds_right_gap_m <= 0.22f);
               if (ir_valid || lds_valid) {
                 float ir_gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
@@ -1764,11 +1810,14 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     ? (0.55f * raw_gap_m + 0.45f * prev_edge_gap_m)
                     : raw_gap_m;
                 prev_edge_gap_m = gap_m;
-                float gap_err = gap_m - TARGET_GAP_M;
+                float raw_err = gap_m - TARGET_GAP_M;
+                float gap_err = (fabsf(raw_err) < 0.004f)
+                    ? 0.0f
+                    : ((raw_err > 0.0f) ? (raw_err - 0.004f) : (raw_err + 0.004f));
                 float psi_des = (gap_err >= 0.0f)
-                    ? -clampf(atan2f(3.2f * gap_err, 1.0f), 0.0f, 0.22f)
-                    : clampf(atan2f(-4.5f * gap_err, 1.0f), 0.0f, 0.22f);
-                float w_wall = clampf(2.0f * wrap_angle(psi_des - eff_psi), -0.20f, 0.24f);
+                    ? -clampf(atan2f(2.6f * gap_err, 1.0f), 0.0f, 0.18f)
+                    : clampf(atan2f(-4.0f * gap_err, 1.0f), 0.0f, 0.20f);
+                float w_wall = clampf(1.8f * wrap_angle(psi_des - eff_psi), -0.18f, 0.22f);
                 bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < 3600));
                 if (lds_fresh && !has_lds_wall) {
                   if (fr_intrude) {
@@ -1803,7 +1852,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     w_t = clampf(0.55f * w_t + 0.45f * w_wall, -0.30f, 0.30f);
                   }
                 }
-                v_t = clampf(v_t, 0.08f, EDGE_MAX_LIN_VEL);
+                v_t = clampf(v_t, 0.06f, EDGE_MAX_LIN_VEL);
               } else {
                 prev_edge_gap_m = -1.0f;
                 if (fr_intrude) {
@@ -1874,6 +1923,10 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               }
             }
           }
+          if (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) {
+            v_t = fminf(v_t, 0.068f);
+            w_t = (side_graze_dir > 0.0f) ? fmaxf(w_t, 0.28f) : fminf(w_t, -0.28f);
+          }
           float max_abs_w = fmaxf(fabsf(w_t), fabsf(w_cmd));
           if (max_abs_w < 0.10f) {
             horizon_s = 1.8f;
@@ -1884,6 +1937,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           }
           if (!immediate_stop && d_goal < 0.45f) {
             horizon_s = fminf(horizon_s, fmaxf(0.28f, d_goal / fmaxf(0.06f, v_t)));
+          }
+          if (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) {
+            horizon_s = fminf(horizon_s, 0.45f);
           }
         }
       }
@@ -1926,7 +1982,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       float front_min = lds_front_m;
       bool ir_ok = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1500) &&
                     wall_sensor_mm >= fmaxf(0.0f, wall_sensor_zero_mm - 10.0f) &&
-                    wall_sensor_mm <= (wall_sensor_zero_mm + 120.0f));
+                    wall_sensor_mm <= (wall_sensor_zero_mm + 165.0f));
       bool has_wall = false;
       float gap_m = 0.010f;
       if (ir_ok) {
@@ -1952,7 +2008,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           edge_corner_turning = false;
         } else {
           v_t = 0.0f;
-          w_t = 0.40f;
+          w_t = 0.60f;
           horizon_s = 0.95f;
           if (last_lds_ms > 0 && (now_ms - last_lds_ms < 2500)) {
             if (eval_arc_clearance(0.0f, 0.40f, d_half_w, 0.45f) < 0.010f &&
@@ -1966,16 +2022,21 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       }
       if (!edge_corner_turning) {
         if (has_wall) {
-          w_t = clampf(2.2f * (0.020f - gap_m) + 1.4f * angle_err, -0.32f, 0.32f);
+          w_t = clampf(1.8f * (0.020f - gap_m) + 1.2f * angle_err, -0.22f, 0.24f);
           v_t = (front_min < 0.46f || d_fcorner < 0.36f) ? 0.09f : EDGE_MAX_LIN_VEL;
           horizon_s = 1.80f;
           if (front_min < 0.60f) {
             horizon_s = fminf(horizon_s, fmaxf(0.65f, (front_min - 0.26f) / fmaxf(0.06f, v_t)));
           }
         } else {
-          v_t = 0.11f;
+          v_t = 0.09f;
           w_t = -0.26f;
           horizon_s = 1.50f;
+        }
+        if (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) {
+          v_t = fminf(v_t, 0.068f);
+          w_t = (side_graze_dir > 0.0f) ? fmaxf(w_t, 0.28f) : fminf(w_t, -0.28f);
+          horizon_s = fminf(horizon_s, 0.45f);
         }
       }
     }
@@ -1993,8 +2054,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   // Apply slew-rate limits (allow responsive peel-away when very close to right wall while keeping normal turns/stops silky)
   float dv_max = MAX_LIN_ACCEL * dt;
   float dw_max = MAX_ANG_ACCEL * dt;
-  if (motion_profile == PROFILE_EDGE && w_t > w_cmd && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.014f) {
-    dw_max = 0.75f * dt;
+  if ((side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ||
+      (motion_profile == PROFILE_EDGE && w_t > w_cmd && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.014f)) {
+    dw_max = (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ? (1.25f * dt) : (0.75f * dt);
   }
   v_cmd += clampf(v_t - v_cmd, -dv_max, dv_max);
   w_cmd += clampf(w_t - w_cmd, -dw_max, dw_max);

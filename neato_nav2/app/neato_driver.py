@@ -585,6 +585,10 @@ class NeatoDriver(Node):
                 self._last_bump_ts = time.monotonic()
                 self.bumper_ev.set()
                 self.move_done_ev.set()
+            elif ev.startswith("SIDE_GRAZE"):
+                parts = ev.split()
+                gmask = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+                self.get_logger().info(f"[SIDE_GRAZE] Smooth onboard side deflection (mask={gmask})")
             elif ev == "OBSTACLE":
                 self.obstacle_ev.set()
             elif ev == "WHEEL_SNAG":
@@ -1389,7 +1393,7 @@ class NeatoDriver(Node):
 
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_move_m(-max(0.105, min(0.15, float(backup_m) + 0.030)), 0.07)
+                self._send_move_m(-max(0.065, min(0.10, float(backup_m))), 0.07)
                 st_b = self._wait_motion_ev(self.move_done_ev, 5.0)
                 if st_b in ("cancelled", "fault"):
                     return {"success": False, "status": st_b}
@@ -3842,12 +3846,15 @@ class NeatoDriver(Node):
             rel_yaw = wrap_angle(float(self.amcl_pose[2]) - seg_yaw) if seg_yaw is not None else 0.0
             eff_rel_yaw = bl["wall_angle_rad"] if bl["has_wall"] else rel_yaw
             if is_front_corner:
+                is_flat_wall = bool(bl["has_wall"] and not bl["protrusion"])
+                c_min = math.radians(6.0 if is_flat_wall else 12.0)
+                c_max = math.radians(16.0 if is_flat_wall else 26.0)
                 if (bmask & 12) and not (bmask & 3):
                     into_wall = max(0.0, -eff_rel_yaw)
-                    dyaw = max(math.radians(6.0), min(math.radians(16.0), into_wall + math.radians(6.0)))
+                    dyaw = max(c_min, min(c_max, into_wall + c_min))
                 elif (bmask & 3) and not (bmask & 12):
                     into_wall = max(0.0, eff_rel_yaw)
-                    dyaw = -max(math.radians(6.0), min(math.radians(16.0), into_wall + math.radians(6.0)))
+                    dyaw = -max(c_min, min(c_max, into_wall + c_min))
             elif is_pure_side:
                 side_min = math.radians(5.0 if bl["protrusion"] else 3.0)
                 if bmask == 8:
@@ -3860,9 +3867,9 @@ class NeatoDriver(Node):
         if dyaw != 0.0:
             if is_front_corner:
                 if bl["has_wall"] and not bl["protrusion"]:
-                    raw_back = 0.040 if into_wall > 0.12 else 0.025
+                    raw_back = 0.040 if into_wall > 0.12 else 0.030
                 else:
-                    raw_back = 0.050 if into_wall > 0.12 else 0.035
+                    raw_back = 0.060 if into_wall > 0.12 else 0.050
                 back_m = -min(raw_back, max_back)
                 do_backup = abs(back_m) >= 0.010
             else:
