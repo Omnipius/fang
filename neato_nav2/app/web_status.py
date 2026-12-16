@@ -147,6 +147,7 @@ def _default_status() -> dict:
         "vext_v": 0.0,
         "valid_rays": 0,
         "lds_hz": 0.0,
+        "lds_source": "unknown",
         "vacuum_on": False,
         "brush_on": False,
         "wheel_drops": False,
@@ -2871,7 +2872,7 @@ function renderStatus() {
     `<span class="badge">Battery: ${s.fuel_pct||0}% ${s.ext_pwr?'(Docked)':''}</span>` +
     `<span class="badge ${err?'warn':''}">Nav: ${navLbl}</span>` +
     `<span class="badge">Vac/Brush: ${s.vac_rpm||0}/${s.brush_rpm||0} RPM</span>` +
-    `<span class="badge">LDS: ${s.valid_rays||0} (${s.lds_hz||0}Hz)</span>`;
+    `<span class="badge">LDS: ${s.valid_rays||0} (${s.lds_hz||0}Hz${s.lds_source && s.lds_source !== 'unknown' ? ' ' + s.lds_source : ''})</span>`;
   document.getElementById('mission_txt').innerText = `${m.state||'idle'} - ${m.message||''}`;
   const lm = st.last_motion || null;
   document.getElementById('motion_txt').innerText = lm

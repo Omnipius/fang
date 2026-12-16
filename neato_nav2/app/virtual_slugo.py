@@ -1128,6 +1128,8 @@ class VirtualSlugoHarness:
         self._last_col_t = -99.0
         self._next_scan_t = 0.0
         self._last_bump_t = -99.0
+        self._last_chamfer_t = -99.0
+        self._last_proactive_t = -99.0
 
     def cleanup(self):
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
@@ -1181,6 +1183,9 @@ class VirtualSlugoHarness:
         self.drv._last_scan_seq += 1
 
         self._sync_driver_odom()
+        if not force and (self.plant.t_s - self._last_chamfer_t) < 0.45:
+            return True
+        self._last_chamfer_t = self.plant.t_s
         cur_x, cur_y, cur_yaw = self.drv.amcl_pose
         allow_rec = abs(self.plant.vth) < 0.12 and (self.plant.t_s - self.drv._last_reseed_ts) >= 2.0
         res = self.neato_driver.NeatoDriver._chamfer_track_step(
@@ -1549,10 +1554,16 @@ class VirtualSlugoHarness:
                     proactive_blk_streak = 0
                 continue
 
-            # Proactive LIDAR obstacle scan check on new scans
+            # Proactive LIDAR obstacle scan check on new scans (paced to match neato_driver.py ~2.2 Hz)
             d_goal_now = math.hypot(goal_xy[0] - self.drv.amcl_pose[0], goal_xy[1] - self.drv.amcl_pose[1])
-            if self.drv._last_scan_seq > last_scan_seq and (self.plant.t_s - last_replan_t) > 2.5 and d_goal_now > 0.28:
+            if (
+                self.drv._last_scan_seq > last_scan_seq
+                and (self.plant.t_s - self._last_proactive_t) >= 0.45
+                and (self.plant.t_s - last_replan_t) > 2.5
+                and d_goal_now > 0.28
+            ):
                 last_scan_seq = self.drv._last_scan_seq
+                self._last_proactive_t = self.plant.t_s
                 look = 1.65 if self.cfg.driver_legacy_proactive else (1.35 if profile == "edge" else 1.65)
                 blocked, blk_d, n_hits = self._check_blocked(pts, lookahead_m=look)
                 if blocked:

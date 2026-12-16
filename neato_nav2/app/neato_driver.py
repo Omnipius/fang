@@ -162,6 +162,7 @@ class NeatoDriver(Node):
         self.esp_wp_idx = 0
         self.valid_rays = 0
         self.lds_hz = 0.0
+        self.lds_source = "unknown"
         self._last_scan_ts = 0.0
         self._last_telem_ts = 0.0
         self.last_ranges = [float("inf")] * 360
@@ -214,6 +215,10 @@ class NeatoDriver(Node):
         self._chamfer_ev = threading.Event()
         self._chamfer_lock = threading.Lock()
         self._chamfer_scan = None
+        self._last_chamfer_run_ts = 0.0
+        self._last_chamfer_odom = None
+        self._last_chamfer_err = 9.9
+        self._last_live_env_ts = 0.0
         self._last_scan_seq = 0
         self._last_localized_scan_seq = -1
         self._last_scan_odom = None
@@ -506,8 +511,9 @@ class NeatoDriver(Node):
             self._prev_scan_odom = (self.odom_x, self.odom_y, self.odom_th)
             dt = (now_m - self._last_scan_ts) if self._last_scan_ts > 0 else 1.1
             self._last_scan_ts = now_m
-            if 0.1 < dt < 5.0:
-                self.lds_hz = round(1.0 / dt, 2)
+            if 0.05 < dt < 5.0:
+                inst = 1.0 / dt
+                self.lds_hz = round(0.35 * inst + 0.65 * self.lds_hz, 2) if self.lds_hz > 0.0 else round(inst, 2)
             self.valid_rays = valid
             self.last_ranges = ranges
             stamp = self.get_clock().now().to_msg()
@@ -636,6 +642,11 @@ class NeatoDriver(Node):
                 if hasattr(self, "lds_stalled_ev"):
                     self.lds_stalled_ev.set()
                 self.get_logger().warning("[LDS_STALLED] ESP32 reported LDS rotation stalled -> awaiting LDS restart")
+            elif ev.startswith("LDS_SOURCE "):
+                src = ev.split(None, 1)[1].strip()
+                if src:
+                    self.lds_source = src
+                    self.get_logger().info(f"[LDS_SOURCE] Active LIDAR source: {self.lds_source}")
             return
 
         try:
@@ -786,6 +797,7 @@ class NeatoDriver(Node):
             "vext_v": round(self.vext_v, 2),
             "valid_rays": self.valid_rays,
             "lds_hz": self.lds_hz,
+            "lds_source": getattr(self, "lds_source", "unknown"),
             "scan_age_s": round(time.monotonic() - self._last_scan_ts, 1) if self._last_scan_ts > 0 else -1.0,
             "vacuum_on": self.vacuum_on,
             "brush_on": self.brush_on,
@@ -1162,18 +1174,20 @@ class NeatoDriver(Node):
             return {"ok": False, "reason": "aborted"}
         self._stationary_fix_active = True
         try:
-            if getattr(self, "sock", None) is not None and (
-                force_rescan
-                or int(getattr(self, "esp_mode", 0)) != 0
-                or abs(float(getattr(self, "vx", 0.0))) > 0.015
-                or abs(float(getattr(self, "vth", 0.0))) > 0.02
-            ):
+            already_stopped = (
+                int(getattr(self, "esp_mode", 0)) == 0
+                and abs(float(getattr(self, "vx", 0.0))) <= 0.015
+                and abs(float(getattr(self, "vth", 0.0))) <= 0.02
+            )
+            is_tap = getattr(self, "lds_source", "") == "tap"
+            if getattr(self, "sock", None) is not None and (not already_stopped or (force_rescan and not is_tap)):
                 self._send_line("#STOP_WHEELS")
+            eff_wait = min(float(wait_timeout), 1.8) if is_tap else float(wait_timeout)
             self._last_wait_scan_fresh = True
-            self._wait_fresh_scan(timeout=wait_timeout)
+            self._wait_fresh_scan(timeout=eff_wait)
             if not getattr(self, "_last_wait_scan_fresh", True):
                 self.get_logger().warning(
-                    f"[TURN_FIX:{label}] no fresh scan within {wait_timeout:.1f}s -> skipping stale match"
+                    f"[TURN_FIX:{label}] no fresh scan within {eff_wait:.1f}s -> skipping stale match"
                 )
                 return {"ok": False, "reason": "stale_scan_timeout"}
             if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
@@ -1594,7 +1608,7 @@ class NeatoDriver(Node):
                     self._handshake_cmd("TestMode On", wait_s=3.0)
                     self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
                     self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
-                    time.sleep(3.0)
+                    time.sleep(2.5)
                     ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
                     if "AUTO_ON" not in ack:
                         raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
@@ -3451,6 +3465,16 @@ class NeatoDriver(Node):
             ranges, ox, oy, oth, abs_vth, valid, scan_seq = item
             if abs_vth >= 0.18 or valid < 60:
                 continue
+            now_c = time.monotonic()
+            last_c_ts = float(getattr(self, "_last_chamfer_run_ts", 0.0))
+            last_c_odom = getattr(self, "_last_chamfer_odom", None)
+            last_c_err = float(getattr(self, "_last_chamfer_err", 9.9))
+            is_stationary = abs(float(getattr(self, "vx", 0.0))) < 0.015 and abs(float(getattr(self, "vth", 0.0))) < 0.02
+            if is_stationary and last_c_odom is not None and last_c_err < 0.065 and (now_c - last_c_ts) < 2.0:
+                if math.hypot(ox - last_c_odom[0], oy - last_c_odom[1]) < 0.015 and abs(wrap_angle(oth - last_c_odom[2])) < 0.02:
+                    continue
+            if float(getattr(self, "lds_hz", 0.0)) > 2.0 and (now_c - last_c_ts) < 0.45:
+                continue
             smap = self._load_static_map()
             if smap is None:
                 continue
@@ -3483,6 +3507,10 @@ class NeatoDriver(Node):
                         allow_global=allow_global,
                     )
                     self._last_localized_scan_seq = scan_seq
+                    self._last_chamfer_run_ts = time.monotonic()
+                    self._last_chamfer_odom = (ox, oy, oth)
+                    if res.get("ok"):
+                        self._last_chamfer_err = float(res["best_err"]) if res.get("accept") else float(res.get("cur_err", 9.9))
                     if res.get("ok") and res.get("accept"):
                         self._high_err_streak = 0
                         bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
@@ -3533,7 +3561,7 @@ class NeatoDriver(Node):
                         self._high_err_streak = int(getattr(self, "_high_err_streak", 0)) + 1
                     else:
                         self._high_err_streak = 0
-                    if res.get("ok") and abs_vth < 0.12:
+                    if res.get("ok") and abs_vth < 0.12 and (now_c - float(getattr(self, "_last_live_env_ts", 0.0))) >= 0.50:
                         if res.get("accept"):
                             ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
                             uerr = float(res.get("best_err", 9.9))
@@ -3541,6 +3569,7 @@ class NeatoDriver(Node):
                             ux, uy, uyaw = cur_x, cur_y, cur_yaw
                             uerr = float(res.get("cur_err", 9.9))
                         if uerr < 0.085:
+                            self._last_live_env_ts = now_c
                             self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
             except Exception as exc:
                 self.get_logger().warning(f"Chamfer guard check failed: {exc}")
@@ -4297,8 +4326,8 @@ class NeatoDriver(Node):
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
-            if pts and self._last_scan_ts > last_scan_check_ts and (now - last_replan_ts > 2.5) and dist_goal > 0.28:
-                last_scan_check_ts = self._last_scan_ts
+            if pts and self._last_scan_ts > last_scan_check_ts and (now - last_scan_check_ts) >= 0.45 and (now - last_replan_ts > 2.5) and dist_goal > 0.28:
+                last_scan_check_ts = now
                 proactive_look = 1.35 if self.motion_profile == "edge" else 1.65
                 blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=proactive_look)
                 if blocked:
@@ -4517,7 +4546,7 @@ class NeatoDriver(Node):
                     self._bumper_hits.clear()
 
                 fast_lds = (self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 30.0)
-                time.sleep(0.6 if fast_lds else 3.5)
+                time.sleep(0.6 if fast_lds else 2.5)
                 ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
                 if "AUTO_ON" not in ack:
                     raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
