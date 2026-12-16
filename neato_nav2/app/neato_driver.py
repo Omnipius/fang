@@ -2417,8 +2417,6 @@ class NeatoDriver(Node):
                     if not any(math.hypot(mx - ex, my - ey) < 0.06 for _, ex, ey in self._confirmed_obstacles):
                         self._confirmed_obstacles.append((now, mx, my))
         self._publish_bumper_cloud()
-        if confirmed and confirmed_pts:
-            self._stamp_live_env_obstacle(confirmed_pts)
 
     def _record_rear_obstacle(self):
         """Record a rear un-bumpered contact point in map frame and publish to bumper_layer."""
