@@ -1586,13 +1586,11 @@ def plan_coverage(
     free = arr >= 230
     wall_occ = arr < 100
 
-    disp_path = display_pgm or os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
+    # Display-only movable chair/table legs from map_display.pgm are UI landmarks only and
+    # are avoided dynamically via live 5 Hz LIDAR + Nav2 obstacle_layer, while permanent
+    # solid furniture in map.pgm (solid_obs) and solid live obstacles in map_live_plan.pgm
+    # remain statically avoided.
     legs_occ = np.zeros_like(free, dtype=bool)
-    if disp_path and os.path.exists(disp_path):
-        with Image.open(disp_path) as dim:
-            darr = np.array(dim.convert("L"))
-        if darr.shape == arr.shape:
-            legs_occ = free & (darr < 50)
 
     env_path = live_env_pgm if live_env_pgm is not None else os.path.join(os.path.dirname(map_pgm), "map_live_plan.pgm")
     if env_path and os.path.exists(env_path):
@@ -1625,7 +1623,7 @@ def plan_coverage(
                                 if 0 <= nc < w and added_live[nr, nc] and not vis_live[nr, nc]:
                                     vis_live[nr, nc] = True
                                     q.append((nr, nc))
-                    if len(comp) >= 4:
+                    if len(comp) >= 6:
                         for rr, cc in comp:
                             added_solid[rr, cc] = True
             free = (free & (~added_solid)) | cleared_live

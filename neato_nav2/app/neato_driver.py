@@ -4337,7 +4337,7 @@ class NeatoDriver(Node):
                     pts2_clear = bool(pts2) and not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
                     pts2_detour = bool(pts2) and (
                         self.motion_profile != "edge"
-                        and any(self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:8])
+                        and any(self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:14])
                     )
                     if pts2 and (pts2_clear or pts2_detour):
                         self.get_logger().info(
