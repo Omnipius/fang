@@ -149,6 +149,8 @@ class SimConfig:
     lidar_noise_m: float = 0.006
     lidar_moving_period_s: float = 1.6
     lidar_stationary_period_s: float = 0.8
+    lds_lat_offset_m: float = 0.0
+    lds_turret_post_bias_m: float = 0.0
 
     ir_zero_mm: float = 0.0
     ir_max_gap_mm: float = 120.0
@@ -305,6 +307,13 @@ class WorldModel:
         if self.cfg.lidar_noise_m > 0.0:
             noise = rng.normal(0.0, self.cfg.lidar_noise_m, size=360).astype(np.float32)
             ranges[has_hit] = np.clip(ranges[has_hit] + noise[has_hit], 0.14, 5.1)
+        if self.cfg.lds_lat_offset_m != 0.0:
+            r_safe = np.maximum(0.18, ranges)
+            shift_deg = np.degrees(np.arctan2(self.cfg.lds_lat_offset_m, r_safe))
+            src_deg = np.rint(np.arange(360, dtype=np.float32) - shift_deg).astype(np.int32) % 360
+            ranges = ranges[src_deg]
+        if self.cfg.lds_turret_post_bias_m > 0.0:
+            ranges[250:259] = np.clip(ranges[250:259] + float(self.cfg.lds_turret_post_bias_m), 0.14, 5.1)
         ranges_list = [round(float(r), 4) for r in ranges]
         # Bin into 72 x 5-degree sectors (min valid reading per bin) matching bridge
         lds_ring = [9.9] * 72
@@ -464,12 +473,14 @@ class VirtualEspController:
         self.tf_y = 0.0
         self.tf_yaw = 0.0
         self.lds_ring = [9.9] * 72
+        self.lds_ranges = None
         self.has_lds = False
         self.lds_scan_odom_x = 0.0
         self.lds_scan_odom_y = 0.0
         self.lds_scan_odom_th = 0.0
         self.wall_sensor_mm = 255.0
         self.prev_edge_gap_m = -1.0
+        self.edge_psi_trim = 0.0
         self.motion_profile = "transit"
         self.rotating_in_place = False
 
@@ -512,7 +523,97 @@ class VirtualEspController:
         angle_err_68 = 0.0
 
         if self.has_lds:
-            if self.cfg.firmware_version == "alpha68":
+            if self.cfg.firmware_version == "alpha80":
+                lat_off = 0.0135
+                rw_pts = []
+                use_full = self.lds_ranges is not None and len(self.lds_ranges) == 360
+                degs = range(0, 360, 2) if use_full else range(72)
+                for idx_d in degs:
+                    if use_full:
+                        deg = idx_d
+                        r = float(self.lds_ranges[deg])
+                        if r < 0.160 or r > 5.050:
+                            continue
+                        ang = math.radians(deg)
+                    else:
+                        deg = idx_d * 5 + 2
+                        r = float(self.lds_ring[idx_d])
+                        if r >= 9.0 or r < 0.160 or r > 5.050:
+                            continue
+                        ang = (idx_d * 5.0 + 2.5) * (math.pi / 180.0)
+                    px = r * math.cos(ang)
+                    py = r * math.sin(ang)
+                    if px > 0.05 and -(d_half_w - 0.004) <= py <= (d_half_w + 0.010):
+                        if px < front_box_x:
+                            front_box_x = px
+                    if 0.08 <= px <= (t_front + 0.08) and -(d_half_w - 0.002) <= py <= -(d_half_w - 0.045):
+                        fr_intrude = True
+                    if (248 <= deg <= 258) or (294 <= deg <= 302):
+                        continue
+                    ang_w = ang - math.atan2(lat_off, r)
+                    px_w = r * math.cos(ang_w)
+                    ry_w = -(r * math.sin(ang_w))
+                    if -0.26 <= px_w <= 0.34 and (d_half_w - 0.02) <= ry_w <= (d_half_w + 0.28) and len(rw_pts) < 64:
+                        rw_pts.append((px_w, ry_w))
+                if len(rw_pts) >= 4:
+                    ry_med = sorted(p[1] for p in rw_pts)[len(rw_pts) // 2]
+                    inl = [(px_i, ry_i) for px_i, ry_i in rw_pts if abs(ry_i - ry_med) <= 0.05]
+                    if len(inl) >= 4 and (max(p[0] for p in inl) - min(p[0] for p in inl)) >= 0.14:
+                        mean_x = sum(p[0] for p in inl) / len(inl)
+                        mean_y = sum(p[1] for p in inl) / len(inl)
+                        sxx = sum((p[0] - mean_x) ** 2 for p in inl)
+                        sxy = sum((p[0] - mean_x) * (p[1] - mean_y) for p in inl)
+                        if sxx > 0.004:
+                            slope = sxy / sxx
+                            fit_th = math.atan(slope)
+                            ry_zero = mean_y - slope * mean_x
+                            rms_err = math.sqrt(sum((ry_i - (ry_zero + slope * px_i)) ** 2 for px_i, ry_i in inl) / len(inl))
+                            wall_odom_yaw = _wrap_angle(self.lds_scan_odom_th - fit_th)
+                            prop_th = _wrap_angle(self.plant.odom_th - wall_odom_yaw)
+                            if rms_err <= 0.028 and abs(_wrap_angle(prop_th - psi_wall)) <= 0.35:
+                                has_lds_wall = True
+                                fit_ry_zero = ry_zero
+                                fit_slope = slope
+                                theta_wall = _clamp(prop_th, -0.50, 0.50)
+                                dx_o = self.plant.odom_x - self.lds_scan_odom_x
+                                dy_o = self.plant.odom_y - self.lds_scan_odom_y
+                                lat_away = -dx_o * math.sin(wall_odom_yaw) + dy_o * math.cos(wall_odom_yaw)
+                                ry_center = ry_zero - slope * self.cfg.laser_x_offset
+                                ry_front = ry_zero + slope * (self.cfg.d_front_x - self.cfg.laser_x_offset)
+                                gap_center = max(0.0, ry_center * math.cos(fit_th) - d_half_w + lat_away)
+                                gap_front = max(0.0, ry_front * math.cos(fit_th) - d_half_w + lat_away)
+                                lds_right_gap_m = min(gap_center, gap_front)
+                step_x_max = t_front + 0.28
+                close_x_max = t_front + 0.14
+                fr_step_hits = 0
+                for idx_d in degs:
+                    if use_full:
+                        deg = idx_d
+                        r = float(self.lds_ranges[deg])
+                        if r < 0.160 or r > 5.050:
+                            continue
+                        ang = math.radians(deg)
+                    else:
+                        deg = idx_d * 5 + 2
+                        r = float(self.lds_ring[idx_d])
+                        if r >= 9.0 or r < 0.160 or r > 5.050:
+                            continue
+                        ang = (idx_d * 5.0 + 2.5) * (math.pi / 180.0)
+                    if (248 <= deg <= 258) or (294 <= deg <= 302):
+                        continue
+                    ang_w = ang - math.atan2(lat_off, r)
+                    px = r * math.cos(ang_w)
+                    py = r * math.sin(ang_w)
+                    if 0.10 <= px <= step_x_max and -(d_half_w + 0.012) <= py <= -(d_half_w - 0.065):
+                        ry_pt = -py
+                        if (has_lds_wall and ry_pt < (fit_ry_zero + fit_slope * px) - 0.018) or (
+                            px <= close_x_max and py >= -(d_half_w + 0.004)
+                        ):
+                            fr_step_hits += 1
+                            if fr_step_hits >= 2:
+                                fr_step_ahead = True
+                                break
+            elif self.cfg.firmware_version == "alpha68":
                 y_fr, y_rr = 9.9, 9.9
                 for b in range(72):
                     r = self.lds_ring[b]
@@ -710,6 +811,96 @@ class VirtualEspController:
                         vt = min(vt, 0.08)
             else:
                 self.prev_edge_gap_m = -1.0
+            return vt, wt
+
+        if self.cfg.firmware_version == "alpha80":
+            eff_psi = theta_wall if has_lds_wall else psi_wall
+            ir_valid = max(0.0, zero_mm - 12.0) <= self.wall_sensor_mm <= (zero_mm + 165.0)
+            if approaching_corner and wall_aligned:
+                self.edge_psi_trim = 0.0
+                vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
+                if ir_valid:
+                    gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
+                    psi_des = _clamp(4.5 * (0.016 - gap_m), 0.0, 0.16) if gap_m < 0.016 else 0.0
+                    wt = _clamp(2.0 * _wrap_angle(psi_des - eff_psi), -0.06, 0.20)
+                    self.prev_edge_gap_m = gap_m
+                else:
+                    wt = _clamp(2.0 * _wrap_angle(0.0 - eff_psi), -0.06, 0.16)
+                    self.prev_edge_gap_m = -1.0
+                if fr_intrude:
+                    wt = max(wt, 0.26)
+                    vt = min(vt, 0.075)
+            elif not approaching_corner and d_goal > 0.07 and abs(herr) < 0.55 and wall_aligned_edge and front_box_x > (t_front + 0.045):
+                target_gap = 0.018
+                lds_valid = has_lds_wall and lds_right_gap_m <= 0.22
+                if ir_valid or lds_valid:
+                    ir_gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
+                    raw_gap_m = (
+                        (min(ir_gap_m, lds_right_gap_m) if (has_lds_wall and lds_right_gap_m < 0.012) else ir_gap_m)
+                        if ir_valid
+                        else lds_right_gap_m
+                    )
+                    gap_m = (0.55 * raw_gap_m + 0.45 * self.prev_edge_gap_m) if self.prev_edge_gap_m >= 0.0 else raw_gap_m
+                    self.prev_edge_gap_m = gap_m
+                    raw_err = gap_m - target_gap
+                    gap_err = 0.0 if abs(raw_err) < 0.003 else ((raw_err - 0.003) if raw_err > 0.0 else (raw_err + 0.003))
+                    psi_des = (
+                        -_clamp(math.atan2(3.2 * gap_err, 1.0), 0.0, 0.20)
+                        if gap_err >= 0.0
+                        else _clamp(math.atan2(-4.5 * gap_err, 1.0), 0.0, 0.22)
+                    )
+                    if not (self.has_lds and not has_lds_wall) and not fr_intrude and not fr_step_ahead:
+                        dt_e = _clamp(float(self.cfg.dt), 0.02, 0.25)
+                        if gap_err > 0.0:
+                            self.edge_psi_trim = _clamp(self.edge_psi_trim - 0.22 * gap_err * dt_e, -0.10, 0.06)
+                        elif gap_err < 0.0:
+                            self.edge_psi_trim = _clamp(self.edge_psi_trim - 0.65 * gap_err * dt_e, -0.10, 0.06)
+                        if gap_m < 0.015 and self.edge_psi_trim < 0.0:
+                            self.edge_psi_trim = 0.0
+                    else:
+                        self.edge_psi_trim = 0.0
+                    psi_cmd = _clamp(psi_des + self.edge_psi_trim, -0.22, 0.22)
+                    w_wall = _clamp(2.0 * _wrap_angle(psi_cmd - eff_psi), -0.22, 0.24)
+                    if self.has_lds and not has_lds_wall:
+                        if fr_intrude:
+                            wt = max(wt, 0.26)
+                            vt = min(vt, 0.075)
+                        elif fr_step_ahead:
+                            wt = max(wt, 0.24)
+                            vt = min(vt, 0.080)
+                        elif gap_m < 0.008:
+                            wt = max(wt, 0.12)
+                            vt = min(vt, 0.08)
+                        elif gap_err < 0.0:
+                            wt = max(wt, w_wall)
+                            if gap_m < 0.014:
+                                vt = min(vt, 0.095)
+                    else:
+                        if fr_intrude:
+                            w_wall = max(w_wall, 0.26)
+                            vt = min(vt, 0.075)
+                        elif fr_step_ahead:
+                            w_wall = max(w_wall, 0.24)
+                            vt = min(vt, 0.080)
+                        elif gap_m < 0.008:
+                            w_wall = max(w_wall, 0.12)
+                            vt = min(vt, 0.08)
+                        elif gap_m < 0.014:
+                            vt = min(vt, 0.095)
+                        wt = w_wall if cte <= 0.25 else _clamp(0.55 * wt + 0.45 * w_wall, -0.30, 0.30)
+                    vt = _clamp(vt, 0.06, 0.09)
+                else:
+                    self.prev_edge_gap_m = -1.0
+                    self.edge_psi_trim = 0.0
+                    if fr_intrude:
+                        wt = max(wt, 0.26)
+                        vt = min(vt, 0.075)
+                    elif fr_step_ahead:
+                        wt = max(wt, 0.24)
+                        vt = min(vt, 0.080)
+            else:
+                self.prev_edge_gap_m = -1.0
+                self.edge_psi_trim = 0.0
             return vt, wt
 
         # alpha71/72 controller (20 mm tight edge gap with true wall_sensor_zero_mm)
@@ -1174,6 +1365,7 @@ class VirtualSlugoHarness:
             self.plant.true_x, self.plant.true_y, self.plant.true_th, self.rng
         )
         self.esp.lds_ring = lds_ring
+        self.esp.lds_ranges = ranges
         self.esp.has_lds = True
         self.esp.lds_scan_odom_x = self.plant.odom_x
         self.esp.lds_scan_odom_y = self.plant.odom_y
@@ -1439,6 +1631,7 @@ class VirtualSlugoHarness:
         self.drv.motion_profile = profile
         self.esp.motion_profile = profile
         self.esp.prev_edge_gap_m = -1.0
+        self.esp.edge_psi_trim = 0.0
         self.esp.rotating_in_place = False
 
         pts = self._build_initial_path(line_start, goal_xy)
@@ -1792,7 +1985,7 @@ def main():
     ap.add_argument("--keepout", default="", help="Optional keepout_mask.pgm")
     ap.add_argument("--zones-json", required=True, help="Path to cleaning_zones JSON")
     ap.add_argument("--zones", default="entryway", help="Comma-separated zone IDs")
-    ap.add_argument("--fw", default="alpha71", choices=["alpha68", "alpha69", "alpha71"])
+    ap.add_argument("--fw", default="alpha80", choices=["alpha68", "alpha69", "alpha71", "alpha80"])
     ap.add_argument("--legacy-proactive", action="store_true")
     ap.add_argument("--door-offset", action="store_true", help="Add Entryway recessed front-door baseboard rect")
     ap.add_argument("--tree", action="store_true", help="Add unmapped round Christmas tree stand in Living Room")

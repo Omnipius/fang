@@ -1051,7 +1051,7 @@ def _plan_stripes_for_angle(
     v_max = float(v_proj.max())
 
     span = v_max - v_min
-    inset = min(1.5, 0.35 * float(lane_step))
+    inset = min(0.8, 0.20 * float(lane_step))
     if span <= 2.0 * inset + 1e-6:
         v_vals = [0.5 * (v_min + v_max)]
     else:
@@ -1066,7 +1066,7 @@ def _plan_stripes_for_angle(
     covered_cells = 0
     run_len_sum = 0.0
     num_runs = 0
-    for min_cells in (4, 3):
+    for min_cells in (8, 6, 4, 3):
         lane_runs_by_idx = []
         covered_cells = 0
         run_len_sum = 0.0
@@ -1078,6 +1078,8 @@ def _plan_stripes_for_angle(
             line[in_bounds] = cleanable[rs[in_bounds], cs[in_bounds]]
             cur_lane = []
             for a, b in _extract_runs(line, min_cells=min_cells):
+                leg_trim_a = False
+                leg_trim_b = False
                 if leg_blocked is not None and (b - a) >= 5:
                     def _adj_leg(rr: int, cc: int) -> bool:
                         for dr in (-1, 0, 1):
@@ -1088,13 +1090,25 @@ def _plan_stripes_for_angle(
                         return False
                     if _adj_leg(int(rs[a]), int(cs[a])):
                         a += 1
+                        leg_trim_a = True
                     if (b - a) >= 4 and _adj_leg(int(rs[b]), int(cs[b])):
                         b -= 1
+                        leg_trim_b = True
                 p0 = (float(rs[a]), float(cs[a]))
                 p1 = (float(rs[b]), float(cs[b]))
                 rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
                 if rlen < 0.5:
                     continue
+                if rlen >= 4.0:
+                    # Trim 0.3 cell inward only on non-leg-trimmed ends so perpendicular edge clearance >= 0.20m
+                    t_trim = 0.3 / rlen
+                    dr_t = p1[0] - p0[0]
+                    dc_t = p1[1] - p0[1]
+                    if not leg_trim_a:
+                        p0 = (p0[0] + t_trim * dr_t, p0[1] + t_trim * dc_t)
+                    if not leg_trim_b:
+                        p1 = (p1[0] - t_trim * dr_t, p1[1] - t_trim * dc_t)
+                    rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
                 cur_lane.append({
                     "lane_idx": li,
                     "u_a": float(u_samples[a]),
@@ -1114,12 +1128,16 @@ def _plan_stripes_for_angle(
     if num_runs == 0:
         return {"runs": [], "pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0, "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0}
 
-    # Prune fragmented outermost wall-skim lanes already covered by the perimeter pass
+    # Prune only tiny fragmented stub outer lanes already covered by the perimeter pass
     if len(lane_runs_by_idx) >= 3:
         max_single_lane_len = max((sum(r["rlen"] for r in ln) for ln in lane_runs_by_idx if ln), default=0.0)
         for edge_idx in (0, len(lane_runs_by_idx) - 1):
             ln = lane_runs_by_idx[edge_idx]
-            if len(ln) >= 2 and sum(r["rlen"] for r in ln) < 0.75 * max_single_lane_len:
+            if (
+                len(ln) >= 2
+                and sum(r["rlen"] for r in ln) < 0.25 * max_single_lane_len
+                and max(r["rlen"] for r in ln) < 5.0
+            ):
                 lane_runs_by_idx[edge_idx] = []
         lane_runs_by_idx = [ln for ln in lane_runs_by_idx if ln]
         num_runs = sum(len(ln) for ln in lane_runs_by_idx)
@@ -1280,6 +1298,128 @@ def _stamp_segment(covered: np.ndarray, p0: tuple, p1: tuple, brush_r: float = 2
                 covered[rr, cc2] = True
 
 
+def _plan_pocket_stripes(
+    rem_uncov: np.ndarray,
+    pocket_nav: np.ndarray,
+    safe_nav: np.ndarray,
+    angles: list,
+    lane_step: int,
+    start_rc: tuple,
+) -> list:
+    """Add minimal orthogonal centerline sweeps for >=14-cell interior pockets missed by primary stripes."""
+    if int(np.count_nonzero(rem_uncov)) < 14 or not angles:
+        return []
+    h, w = rem_uncov.shape
+    vis = np.zeros_like(rem_uncov, dtype=bool)
+    ry, rx = np.where(rem_uncov)
+    picked = []
+    cov_extra = np.zeros_like(rem_uncov, dtype=bool)
+    step_c = max(4.0, float(lane_step))
+    for r0, c0 in zip(ry.tolist(), rx.tolist()):
+        if vis[r0, c0]:
+            continue
+        comp = [(r0, c0)]
+        vis[r0, c0] = True
+        q = deque([(r0, c0)])
+        while q:
+            cr, cc = q.popleft()
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    nr, nc = cr + dr, cc + dc
+                    if 0 <= nr < h and 0 <= nc < w and rem_uncov[nr, nc] and not vis[nr, nc]:
+                        vis[nr, nc] = True
+                        comp.append((nr, nc))
+                        q.append((nr, nc))
+        if len(comp) < 14:
+            continue
+        cr_arr = np.array([p[0] for p in comp], dtype=float)
+        cc_arr = np.array([p[1] for p in comp], dtype=float)
+        best_th = max(angles, key=lambda th: float(np.ptp(cc_arr * math.cos(th) + cr_arr * math.sin(th))))
+        ux, uy = math.cos(best_th), math.sin(best_th)
+        vx, vy = -uy, ux
+        v_proj = cc_arr * vx + cr_arr * vy
+        u_proj = cc_arr * ux + cr_arr * uy
+        v_min, v_max = float(v_proj.min()), float(v_proj.max())
+        u_min = int(math.floor(float(u_proj.min()))) - 2
+        u_max = int(math.ceil(float(u_proj.max()))) + 2
+        span_v = v_max - v_min
+        if span_v <= 4.5:
+            v_vals = [0.5 * (v_min + v_max)]
+        else:
+            n_l = max(2, int(math.ceil(span_v / step_c)))
+            sv = span_v / float(n_l - 1)
+            v_vals = [v_min + i * sv for i in range(n_l)]
+        u_s = np.arange(u_min, u_max + 1, 1.0)
+        comp_mask = np.zeros_like(rem_uncov, dtype=bool)
+        for rr, cc in comp:
+            comp_mask[rr, cc] = True
+        for v0 in v_vals:
+            cs = np.rint(u_s * ux + v0 * vx).astype(int)
+            rs = np.rint(u_s * uy + v0 * vy).astype(int)
+            inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
+            line = np.zeros(len(u_s), dtype=bool)
+            line[inb] = pocket_nav[rs[inb], cs[inb]]
+            for a, b in _extract_runs(line, min_cells=5):
+                rr_s, cc_s = rs[a : b + 1], cs[a : b + 1]
+                hits = np.where(comp_mask[rr_s, cc_s] & (~cov_extra[rr_s, cc_s]))[0]
+                if len(hits) < 3:
+                    continue
+                i0 = max(0, int(hits[0]) - 2)
+                i1 = min(len(rr_s) - 1, int(hits[-1]) + 2)
+                if i1 - i0 < 4:
+                    continue
+                p0 = (float(rr_s[i0]), float(cc_s[i0]))
+                p1 = (float(rr_s[i1]), float(cc_s[i1]))
+                if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 4.5:
+                    continue
+                tmp = np.zeros_like(rem_uncov, dtype=bool)
+                _stamp_segment(tmp, p0, p1, brush_r=2.5)
+                gain = int(np.count_nonzero(tmp & comp_mask & (~cov_extra)))
+                if gain >= 10:
+                    cov_extra |= tmp
+                    picked.append((p0, p1))
+    if not picked:
+        return []
+
+    pr_all = np.array([pt[0] for pair in picked for pt in pair] + [float(start_rc[0])], dtype=float)
+    pc_all = np.array([pt[1] for pair in picked for pt in pair] + [float(start_rc[1])], dtype=float)
+    roi = (
+        max(0, int(math.floor(float(pr_all.min()))) - 14),
+        min(h - 1, int(math.ceil(float(pr_all.max()))) + 14),
+        max(0, int(math.floor(float(pc_all.min()))) - 14),
+        min(w - 1, int(math.ceil(float(pc_all.max()))) + 14),
+    )
+    ordered = []
+    cur_rc = (float(start_rc[0]), float(start_rc[1]))
+    while picked:
+        ep_targets = {
+            (min(h - 1, max(0, int(round(ep[0])))), min(w - 1, max(0, int(round(ep[1])))))
+            for pair in picked
+            for ep in pair
+        }
+        ep_targets = {pt for pt in ep_targets if safe_nav[pt]}
+        dmap = _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=ep_targets or None)
+        best = None
+        best_d = 1e12
+        for idx, (p0, p1) in enumerate(picked):
+            for rev in (False, True):
+                ep = p1 if rev else p0
+                er, ec = int(round(ep[0])), int(round(ep[1]))
+                gd = float(dmap[er, ec]) if (0 <= er < h and 0 <= ec < w and math.isfinite(dmap[er, ec])) else (
+                    math.hypot(ep[0] - cur_rc[0], ep[1] - cur_rc[1]) + 25.0
+                )
+                if gd < best_d:
+                    best_d = gd
+                    best = (idx, (p1, p0) if rev else (p0, p1))
+        idx, pair = best
+        picked.pop(idx)
+        ordered.append(pair)
+        cur_rc = pair[1]
+    return ordered
+
+
 def _plan_leg_maze_probes(
     safe_leg: np.ndarray,
     z_mask: np.ndarray,
@@ -1432,7 +1572,7 @@ def plan_coverage(
     d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
     d_rear_r = float(kin.get("d_rear_r", NEATO_REAR_R))
     d_corner_swing_r = math.hypot(d_front_x, d_half_w)
-    wall_gap_m = 0.032
+    wall_gap_m = 0.020
     wall_offset_m = d_half_w + wall_gap_m
     inside_backup_m = round(max(0.060, d_corner_swing_r + 0.015 - (d_front_x + 0.015)), 3)
     outside_backup_max_m = round(d_front_x + 0.045, 3)
@@ -1499,7 +1639,7 @@ def plan_coverage(
             free = free & (ko >= 230)
 
     clearance_cells = max(1, int(round(wall_clearance_m / res)))
-    edge_box_r = max(1, int(round((wall_offset_m - 0.5 * res) / res)))
+    edge_box_r = max(1, int(math.floor((wall_offset_m / res) - 0.5)))
     inside_shift_cells = max(0.0, (wall_offset_m / res) - (edge_box_r + 0.5))
     leg_cells = max(1.0, max(float(leg_clearance_m), d_half_w + 0.052) / res)
     leg_tight_cells = leg_cells
@@ -1683,7 +1823,7 @@ def plan_coverage(
         if not np.any(edge_cleanable):
             edge_cleanable = edge_safe_walls & z_mask
         if perimeter_pass and np.any(edge_cleanable):
-            sweep_inset_cells = max(1, int(round(lane_spacing_m / res)))
+            sweep_inset_cells = max(1, int(round(lane_spacing_m / res)) - 1)
             stripe_cleanable = _box_erosion(edge_cleanable, sweep_inset_cells) & cleanable
         else:
             stripe_cleanable = cleanable
@@ -1783,6 +1923,17 @@ def plan_coverage(
             ordered_runs.extend(leg_probes)
             sweep_info["num_runs"] += len(leg_probes)
             sweep_info["u_turns"] += len(leg_probes)
+
+        pocket_nav = cleanable & _box_erosion(edge_cleanable, 3) if perimeter_pass and np.any(edge_cleanable) else cleanable
+        rem_uncov = pocket_nav & (~covered_zone)
+        pocket_runs = _plan_pocket_stripes(rem_uncov, pocket_nav, safe, angles, lane_step, probe_start)
+        if pocket_runs:
+            had_runs = bool(ordered_runs)
+            ordered_runs.extend(pocket_runs)
+            for a_pt, b_pt in pocket_runs:
+                _stamp_segment(covered_zone, a_pt, b_pt, brush_r=2.5)
+            sweep_info["num_runs"] += len(pocket_runs)
+            sweep_info["u_turns"] += len(pocket_runs) if had_runs else max(0, len(pocket_runs) - 1)
 
         for a_pt, b_pt in ordered_runs:
             zone_stripe_pts.append((a_pt[0], a_pt[1], z["id"], z["name"], "stripe"))
