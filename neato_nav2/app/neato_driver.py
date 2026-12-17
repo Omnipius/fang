@@ -236,6 +236,9 @@ class NeatoDriver(Node):
         self._env_lock = threading.Lock()
         self._env_log_odds = None
         self._env_structural_mask = None
+        self._env_occ_structural = None
+        self._env_wall_unk = None
+        self._env_wall_clearable = None
         self._env_interior_clearable = None
         self._env_added_mask = None
         self._env_cleared_mask = None
@@ -2730,7 +2733,7 @@ class NeatoDriver(Node):
         if cached is not None and getattr(self, "_live_plan_map_ver", None) == cache_key:
             return cached
         if has_mem:
-            added_solid = self._filter_live_added_clusters(added_m, min_cells=6)
+            added_solid = self._filter_live_added_clusters(added_m & smap["free"], min_cells=6) | (added_m & (~smap["free"]))
             if not (np.any(added_solid) or np.any(cleared_m)):
                 return smap
             occ_live = (smap["occ"] | added_solid) & (~cleared_m)
@@ -2747,7 +2750,8 @@ class NeatoDriver(Node):
                     return smap
                 base_arr = smap.get("arr")
                 added_raw = smap["free"] & (arr_live < 100)
-                added_solid = self._filter_live_added_clusters(added_raw, min_cells=6)
+                added_unk = (~smap["free"]) & (~smap["occ"]) & (arr_live < 100)
+                added_solid = self._filter_live_added_clusters(added_raw, min_cells=6) | added_unk
                 if base_arr is not None and base_arr.shape == (h, w):
                     cleared_d = (base_arr < 230) & (arr_live >= 230)
                 else:
@@ -2816,8 +2820,39 @@ class NeatoDriver(Node):
 
         threading.Thread(target=_worker, daemon=True, name="nav2_live_map_sync").start()
 
+    @staticmethod
+    def _dilate_8(mask: np.ndarray, steps: int = 2) -> np.ndarray:
+        """8-connected binary dilation for `steps` cells."""
+        out = mask.copy()
+        for _ in range(steps):
+            p = np.pad(out, 1, constant_values=False)
+            out = (
+                p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+                | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | out
+            )
+        return out
+
+    def _compute_live_env_masks(self, free: np.ndarray) -> tuple:
+        """Compute live added/cleared masks supporting both interior and wall-adjacent furniture."""
+        log_odds = self._env_log_odds
+        interior_clr = self._env_interior_clearable
+        wall_clr = getattr(self, "_env_wall_clearable", None)
+        occ_st = getattr(self, "_env_occ_structural", None)
+        rev_unk = getattr(self, "_env_wall_unk", None)
+        cleared_int = interior_clr & (log_odds <= -2.0)
+        new_cleared = (cleared_int | (wall_clr & (log_odds <= -2.6))) if wall_clr is not None else cleared_int
+        if occ_st is not None and np.any(new_cleared & occ_st):
+            wall_add_guard = self._dilate_8(occ_st & (~new_cleared), 2)
+        else:
+            wall_add_guard = self._env_structural_mask
+        new_added = (~wall_add_guard) & free & (log_odds >= 2.2)
+        if rev_unk is not None and np.any(new_cleared):
+            near_cleared_2 = self._dilate_8(new_cleared, 2)
+            new_added = new_added | (rev_unk & near_cleared_2 & (log_odds >= 2.2))
+        return new_added, new_cleared
+
     def _ensure_live_env_grid(self, smap: dict) -> bool:
-        """Initialize passive remapping log-odds grid separating walls from interior furniture islands."""
+        """Initialize passive remapping log-odds grid separating walls from interior & wall-adjacent furniture."""
         h, w = int(smap["h"]), int(smap["w"])
         if self._env_log_odds is not None and self._env_log_odds.shape == (h, w):
             return True
@@ -2827,8 +2862,6 @@ class NeatoDriver(Node):
         if occ is None or free is None or dmap is None:
             return False
         unknown = (~occ) & (~free)
-        # Exterior unknown cells: flood-fill from image borders across unknown pixels so walls/hearth/peninsula
-        # bordering exterior unknown stay STRUCTURAL while enclosed furniture cores remain clearable.
         border_mask = np.zeros((h, w), dtype=bool)
         border_mask[0, :] = True
         border_mask[-1, :] = True
@@ -2846,13 +2879,7 @@ class NeatoDriver(Node):
                     if 0 <= nr < h and 0 <= nc < w and unknown[nr, nc] and not ext_unk[nr, nc]:
                         ext_unk[nr, nc] = True
                         q_ext.append((nr, nc))
-        near_ext = ext_unk | border_mask
-        for _ in range(3):
-            p = np.pad(near_ext, 1, constant_values=True)
-            near_ext = (
-                p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
-                | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | near_ext
-            )
+        near_ext = self._dilate_8(ext_unk | border_mask, 3)
         interior_unk = unknown & (~ext_unk)
         solid_or_int = occ | interior_unk
         occ_structural = np.zeros((h, w), dtype=bool)
@@ -2891,24 +2918,30 @@ class NeatoDriver(Node):
                     occ_clearable[cr, cc] = True
 
         # Protect a 2-cell (0.10m) buffer ONLY around structural walls, never around clearable furniture islands
-        structural = occ_structural.copy()
-        for _ in range(2):
-            ps = np.pad(structural, 1, constant_values=False)
-            structural = (
-                ps[:-2, 1:-1] | ps[2:, 1:-1] | ps[1:-1, :-2] | ps[1:-1, 2:]
-                | ps[:-2, :-2] | ps[:-2, 2:] | ps[2:, :-2] | ps[2:, 2:] | structural
-            )
-
+        structural = self._dilate_8(occ_structural, 2)
         interior_clearable = occ_clearable & (~structural)
         disp_p = os.path.join(os.path.dirname(self._env_paths()[1]), "map_display.pgm")
         if os.path.exists(disp_p):
             try:
-                with Image.open(disp_p) as dim:
-                    darr = np.array(dim.convert("L"))
+                with open(disp_p, "rb") as _dfp:
+                    with Image.open(_dfp) as dim:
+                        darr = np.array(dim.convert("L"))
                 if darr.shape == (h, w):
                     interior_clearable |= free & (darr < 50) & (~structural)
             except Exception:
                 pass
+
+        # Allow wall-adjacent furniture (<= 1.25m behind static free floor) to clear when through-rays prove space open
+        border2 = np.zeros((h, w), dtype=bool)
+        border2[:min(2, h), :] = True
+        border2[max(0, h - 2):, :] = True
+        border2[:, :min(2, w)] = True
+        border2[:, max(0, w - 2):] = True
+        near_static_free = free.copy()
+        for _ in range(25):
+            pf = np.pad(near_static_free, 1, constant_values=False)
+            near_static_free = pf[:-2, 1:-1] | pf[2:, 1:-1] | pf[1:-1, :-2] | pf[1:-1, 2:] | near_static_free
+        wall_clearable = (occ_structural | unknown) & near_static_free & (~border2) & (~interior_clearable)
 
         delta_p, _ = self._env_paths()
         log_odds = None
@@ -2923,10 +2956,12 @@ class NeatoDriver(Node):
             log_odds = np.zeros((h, w), dtype=np.float32)
 
         self._env_structural_mask = structural
+        self._env_occ_structural = occ_structural
+        self._env_wall_unk = unknown & (~interior_clearable)
+        self._env_wall_clearable = wall_clearable
         self._env_interior_clearable = interior_clearable
         self._env_log_odds = log_odds
-        self._env_added_mask = (~structural) & free & (log_odds >= 2.2)
-        self._env_cleared_mask = interior_clearable & (log_odds <= -2.0)
+        self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(free)
         self._live_env_added_cells = int(np.sum(self._env_added_mask))
         self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
         if (self._live_env_added_cells > 0 or self._live_env_cleared_cells > 0) and os.path.exists(self._env_yaml_path()):
@@ -3002,7 +3037,17 @@ class NeatoDriver(Node):
             cs = np.cos(angs)
             ss = np.sin(angs)
 
-            # Hit cells (+0.85 on non-structural free cells)
+            occ_st = getattr(self, "_env_occ_structural", None)
+            rev_unk = getattr(self, "_env_wall_unk", None)
+            wall_clr = getattr(self, "_env_wall_clearable", None)
+            cur_cleared = self._env_cleared_mask
+            if occ_st is not None and np.any(cur_cleared & occ_st):
+                wall_add_guard = self._dilate_8(occ_st & (~cur_cleared), 2)
+            else:
+                wall_add_guard = self._env_structural_mask
+            near_cleared_2 = self._dilate_8(cur_cleared, 2) if np.any(cur_cleared) else np.zeros((h, w), dtype=bool)
+
+            # Hit cells (+0.85 on non-structural free cells, interior clearables, returning wall furniture, & revealed drywall)
             hx = tx_s + rs * cs
             hy = ty_s + rs * ss
             hc = np.rint((hx - ox) * inv_res).astype(np.int32)
@@ -3012,17 +3057,28 @@ class NeatoDriver(Node):
                 h_flat = np.unique(hr[inb_h] * w + hc[inb_h])
                 hr_u = h_flat // w
                 hc_u = h_flat % w
-                keep_h = (free[hr_u, hc_u] | self._env_interior_clearable[hr_u, hc_u]) & (~self._env_structural_mask[hr_u, hc_u])
+                free_ok = free[hr_u, hc_u] & (~wall_add_guard[hr_u, hc_u])
+                ic_ok = self._env_interior_clearable[hr_u, hc_u] & (~self._env_structural_mask[hr_u, hc_u])
+                wall_restore_ok = (
+                    (wall_clr[hr_u, hc_u] & occ_st[hr_u, hc_u] & (self._env_log_odds[hr_u, hc_u] < 0.0))
+                    if (wall_clr is not None and occ_st is not None)
+                    else np.zeros_like(free_ok)
+                )
+                revealed_wall_ok = (
+                    (rev_unk[hr_u, hc_u] & near_cleared_2[hr_u, hc_u])
+                    if rev_unk is not None
+                    else np.zeros_like(free_ok)
+                )
+                keep_h = free_ok | ic_ok | wall_restore_ok | revealed_wall_ok
                 if np.any(keep_h):
                     hr_k = hr_u[keep_h]
                     hc_k = hc_u[keep_h]
                     nv = self._env_log_odds[hr_k, hc_k] + 0.85
-                    static_ic = self._env_interior_clearable[hr_k, hc_k] & (~free[hr_k, hc_k])
+                    static_ic = (ic_ok[keep_h] & (~free[hr_k, hc_k])) | wall_restore_ok[keep_h]
                     nv = np.where(static_ic, np.minimum(0.0, nv), nv)
                     self._env_log_odds[hr_k, hc_k] = nv
 
-            # Free through-ray cells (-0.55 on positive live hits -> clears +6.0 in <= 8 scans;
-            # -0.45 on interior clearable furniture -> clears 0.0 to <= -2.0 in <= 5 scans)
+            # Free through-ray cells (-0.55 on positive live hits, -0.45 on interior clearable, -0.30 on high-confidence wall alcoves)
             max_r = float(np.max(rs))
             steps = np.arange(0.22, max_r, 0.05, dtype=np.float32)
             if steps.size > 0:
@@ -3046,9 +3102,46 @@ class NeatoDriver(Node):
                         if np.any(nz_d):
                             self._env_log_odds[fr_u[nz_d], fc_u[nz_d]] -= decay[nz_d]
 
+                if wall_clr is not None and occ_st is not None:
+                    # Wall face requires >=0.20m through-ray margin behind hit (rs >= 0.42m)
+                    valid_w = rs >= 0.42
+                    if np.any(valid_w):
+                        mask_w = (steps[None, :] <= (rs[valid_w, None] - 0.20))
+                        if np.any(mask_w):
+                            fxw = (tx_s + steps[None, :] * cs[valid_w, None])[mask_w]
+                            fyw = (ty_s + steps[None, :] * ss[valid_w, None])[mask_w]
+                            fcw = np.rint((fxw - ox) * inv_res).astype(np.int32)
+                            frw = (h - 1) - np.rint((fyw - oy) * inv_res).astype(np.int32)
+                            inb_w = (frw >= 0) & (frw < h) & (fcw >= 0) & (fcw < w)
+                            if np.any(inb_w):
+                                fw_flat = np.unique(frw[inb_w] * w + fcw[inb_w])
+                                frw_u = fw_flat // w
+                                fcw_u = fw_flat % w
+                                keep_w = wall_clr[frw_u, fcw_u] & occ_st[frw_u, fcw_u] & (self._env_log_odds[frw_u, fcw_u] <= 0.0)
+                                if np.any(keep_w):
+                                    self._env_log_odds[frw_u[keep_w], fcw_u[keep_w]] -= 0.30
+
+                if wall_clr is not None and occ_st is not None:
+                    # Unknown behind moved wall furniture requires >=0.08m margin (rs >= 0.30m)
+                    valid_u = rs >= 0.30
+                    if np.any(valid_u):
+                        mask_u = (steps[None, :] <= (rs[valid_u, None] - 0.08))
+                        if np.any(mask_u):
+                            fxu = (tx_s + steps[None, :] * cs[valid_u, None])[mask_u]
+                            fyu = (ty_s + steps[None, :] * ss[valid_u, None])[mask_u]
+                            fcu = np.rint((fxu - ox) * inv_res).astype(np.int32)
+                            fru = (h - 1) - np.rint((fyu - oy) * inv_res).astype(np.int32)
+                            inb_u = (fru >= 0) & (fru < h) & (fcu >= 0) & (fcu < w)
+                            if np.any(inb_u):
+                                fu_flat = np.unique(fru[inb_u] * w + fcu[inb_u])
+                                fru_u = fu_flat // w
+                                fcu_u = fu_flat % w
+                                keep_u = wall_clr[fru_u, fcu_u] & (~occ_st[fru_u, fcu_u]) & (self._env_log_odds[fru_u, fcu_u] <= 0.0)
+                                if np.any(keep_u):
+                                    self._env_log_odds[fru_u[keep_u], fcu_u[keep_u]] -= 0.30
+
             np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
-            new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
-            new_cleared = self._env_interior_clearable & (self._env_log_odds <= -2.0)
+            new_added, new_cleared = self._compute_live_env_masks(free)
             diff_n = int(np.sum(new_added != self._env_added_mask) + np.sum(new_cleared != self._env_cleared_mask))
             now_m = time.monotonic()
             if ((diff_n >= 2) or (force_save and diff_n >= 1)) and (

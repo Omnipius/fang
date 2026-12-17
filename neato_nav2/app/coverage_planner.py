@@ -1611,6 +1611,7 @@ def plan_coverage(
     display_pgm: str = None,
     leg_clearance_m: float = 0.175,
     live_env_pgm: str = None,
+    all_zones: list = None,
 ) -> dict:
     """Compute kinematic perimeter, boustrophedon stripes, shortest transits, and leg-maze probes."""
     if not selected_zones:
@@ -1644,7 +1645,9 @@ def plan_coverage(
         arr = np.array(im.convert("L"))
     h, w = arr.shape
     free = arr >= 230
+    static_free = free.copy()
     wall_occ = arr < 100
+    cleared_live = np.zeros_like(free, dtype=bool)
 
     # Display-only movable chair/table legs from map_display.pgm are UI landmarks only and
     # are avoided dynamically via live 5 Hz LIDAR + Nav2 obstacle_layer, while permanent
@@ -1660,6 +1663,7 @@ def plan_coverage(
         if larr.shape == arr.shape:
             added_live = free & (larr < 100)
             cleared_live = ((arr < 230) | legs_occ) & (larr >= 230)
+            revealed_wall = (arr >= 100) & (arr < 230) & (larr < 100)
             added_solid = np.zeros_like(free, dtype=bool)
             if np.any(added_live):
                 vis_live = np.zeros_like(free, dtype=bool)
@@ -1687,17 +1691,46 @@ def plan_coverage(
                     if len(comp) >= 6:
                         for rr, cc in comp:
                             added_solid[rr, cc] = True
-            if np.any(added_solid):
-                added_solid = _solidify_live_obstacles(added_solid, max_hole_cells=700)
             free = (free & (~added_solid)) | cleared_live
-            wall_occ = (wall_occ | added_solid) & (~cleared_live)
-            if np.any(cleared_live):
-                solid_wall = _solidify_live_obstacles(wall_occ, max_hole_cells=700)
-                restored_core = solid_wall & cleared_live
-                if np.any(restored_core):
-                    wall_occ |= restored_core
-                    free &= (~restored_core)
-                    cleared_live &= (~restored_core)
+            wall_occ = (wall_occ | added_solid | revealed_wall) & (~cleared_live)
+            if np.any(added_solid) or np.any(cleared_live):
+                solid_combined = _solidify_live_obstacles(wall_occ, max_hole_cells=700)
+                new_holes = solid_combined & (~wall_occ)
+                if np.any(new_holes):
+                    live_touch = added_solid | cleared_live
+                    for _ in range(2):
+                        pl = np.pad(live_touch, 1, constant_values=False)
+                        live_touch = (
+                            pl[:-2, 1:-1] | pl[2:, 1:-1] | pl[1:-1, :-2] | pl[1:-1, 2:]
+                            | pl[:-2, :-2] | pl[:-2, 2:] | pl[2:, :-2] | pl[2:, 2:] | live_touch
+                        )
+                    filled_holes = np.zeros_like(free, dtype=bool)
+                    vis_nh = np.zeros_like(free, dtype=bool)
+                    hy_list, hx_list = np.where(new_holes)
+                    for r0, c0 in zip(hy_list.tolist(), hx_list.tolist()):
+                        if vis_nh[r0, c0]:
+                            continue
+                        comp = []
+                        touches_live = False
+                        qh = deque([(r0, c0)])
+                        vis_nh[r0, c0] = True
+                        while qh:
+                            cr, cc = qh.popleft()
+                            comp.append((cr, cc))
+                            if live_touch[cr, cc]:
+                                touches_live = True
+                            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                                nr, nc = cr + dr, cc + dc
+                                if 0 <= nr < h and 0 <= nc < w and new_holes[nr, nc] and not vis_nh[nr, nc]:
+                                    vis_nh[nr, nc] = True
+                                    qh.append((nr, nc))
+                        if touches_live:
+                            for rr, cc in comp:
+                                filled_holes[rr, cc] = True
+                    if np.any(filled_holes):
+                        wall_occ |= filled_holes
+                        free &= (~filled_holes)
+                        cleared_live &= (~filled_holes)
             legs_occ = legs_occ & (~cleared_live)
 
     if os.path.exists(keepout_pgm):
@@ -1705,6 +1738,45 @@ def plan_coverage(
             ko = np.array(kim.convert("L"))
         if ko.shape == arr.shape:
             free = free & (ko >= 230)
+
+    # Expand zone masks into newly cleared wall-adjacent alcoves via nearest-zone multi-source BFS (<= 1.25m)
+    expandable_alcove = cleared_live & (~static_free) & free
+    alcove_by_zid = {}
+    if np.any(expandable_alcove):
+        zone_pool = list(all_zones) if all_zones else list(selected_zones)
+        owner = np.full((h, w), -1, dtype=np.int32)
+        q_alc = deque()
+        for zi, zz in enumerate(zone_pool):
+            zm_i = _rasterize_polygon(zz["polygon"], w, h, res, ox, oy)
+            yr, xc = np.where(zm_i)
+            for cr, cc in zip(yr.tolist(), xc.tolist()):
+                if expandable_alcove[cr, cc] and owner[cr, cc] < 0:
+                    owner[cr, cc] = zi
+                    q_alc.append((cr, cc, 0))
+                else:
+                    adj_alc = False
+                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < h and 0 <= nc < w and expandable_alcove[nr, nc]:
+                            adj_alc = True
+                            break
+                    if adj_alc and owner[cr, cc] < 0:
+                        owner[cr, cc] = zi
+                        q_alc.append((cr, cc, 0))
+        while q_alc:
+            cr, cc, depth = q_alc.popleft()
+            if depth >= 25:
+                continue
+            own_i = owner[cr, cc]
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < h and 0 <= nc < w and expandable_alcove[nr, nc] and owner[nr, nc] < 0:
+                    owner[nr, nc] = own_i
+                    q_alc.append((nr, nc, depth + 1))
+        for zi, zz in enumerate(zone_pool):
+            am = expandable_alcove & (owner == zi)
+            if np.any(am):
+                alcove_by_zid[zz.get("id")] = am
 
     clearance_cells = max(1, int(round(wall_clearance_m / res)))
     edge_box_r = max(1, int(math.floor((wall_offset_m / res) - 0.5)))
@@ -1810,6 +1882,8 @@ def plan_coverage(
         best_exit = order_rc
         for zi, z in enumerate(remaining_zones):
             z_m = _rasterize_polygon(z["polygon"], w, h, res, ox, oy)
+            if z.get("id") in alcove_by_zid:
+                z_m = z_m | alcove_by_zid[z.get("id")]
             zm = edge_safe & z_m
             if not np.any(zm):
                 zm = safe_leg & z_m
@@ -1885,6 +1959,8 @@ def plan_coverage(
 
     for z in ordered_zones:
         z_mask = _rasterize_polygon(z["polygon"], w, h, res, ox, oy)
+        if z.get("id") in alcove_by_zid:
+            z_mask = z_mask | alcove_by_zid[z.get("id")]
         cleanable = safe & z_mask
         _ec_raw = _box_erosion(free_solid & z_mask, edge_box_r) & edge_safe_rect
         edge_cleanable = _keep_reachable_component(_ec_raw, start_rc) if np.any(_ec_raw) else (_box_erosion(free_solid & z_mask, edge_box_r) & edge_safe_walls)

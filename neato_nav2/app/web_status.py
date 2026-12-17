@@ -1037,6 +1037,7 @@ class CleanMissionRunner:
             keepout_pgm=KEEPOUT_PGM,
             start_xy=(float(amcl[0]), float(amcl[1])),
             display_pgm=MAP_DISPLAY_PGM,
+            all_zones=all_zones,
         )
         self.mgr.last_preview = plan
         zone_plans = plan.get("zone_plans") or []
@@ -1433,6 +1434,7 @@ class CleanMissionRunner:
                 start_xy=(float(cur_xy[0]), float(cur_xy[1])),
                 display_pgm=MAP_DISPLAY_PGM,
                 live_env_pgm=LIVE_ENV_PGM,
+                all_zones=all_z,
             )
             zps = plan.get("zone_plans") or []
             return zps[0] if zps else None
@@ -1476,6 +1478,45 @@ class CleanMissionRunner:
                         cc = col + dc
                         if 0 <= cc < w and added[rr, cc]:
                             return True
+        except Exception:
+            pass
+        return False
+
+    def _edge_waypoints_opened_by_live_env(self, wps: list) -> bool:
+        """True if >= 6 newly cleared wall/alcove cells lie within 0.35m of upcoming edge waypoints."""
+        if not wps or not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
+            return False
+        try:
+            with open(MAP_PGM, "rb") as _bfp:
+                with Image.open(_bfp) as bim:
+                    base_arr = np.array(bim.convert("L"))
+            with open(LIVE_ENV_PGM, "rb") as _lfp:
+                with Image.open(_lfp) as lim:
+                    live_arr = np.array(lim.convert("L"))
+            if base_arr.shape != live_arr.shape:
+                return False
+            cleared = (base_arr < 230) & (live_arr >= 230)
+            if not np.any(cleared):
+                return False
+            h, w = cleared.shape
+            res = float(self.mgr.meta["resolution"])
+            ox, oy = float(self.mgr.meta["origin"][0]), float(self.mgr.meta["origin"][1])
+            for wp in wps:
+                col = int(round((float(wp["x"]) - ox) / res))
+                row = (h - 1) - int(round((float(wp["y"]) - oy) / res))
+                cnt = 0
+                for dr in range(-7, 8):
+                    rr = row + dr
+                    if rr < 0 or rr >= h:
+                        continue
+                    for dc in range(-7, 8):
+                        if dr * dr + dc * dc > 49:
+                            continue
+                        cc = col + dc
+                        if 0 <= cc < w and cleared[rr, cc]:
+                            cnt += 1
+                            if cnt >= 6:
+                                return True
         except Exception:
             pass
         return False
@@ -1759,7 +1800,10 @@ class CleanMissionRunner:
                                     and mid_edge_replans < 3
                                     and ei >= last_mid_edge_replan_ei + 2
                                     and (len(ring) - ei) >= 3
-                                    and self._edge_waypoints_blocked_by_live_env(ring[ei : min(len(ring), ei + 8)])
+                                    and (
+                                        self._edge_waypoints_blocked_by_live_env(ring[ei : min(len(ring), ei + 8)])
+                                        or self._edge_waypoints_opened_by_live_env(ring[ei : min(len(ring), ei + 8)])
+                                    )
                                 ):
                                     c_xy = (float(c_pose[0]), float(c_pose[1]))
                                     new_zp = self._replan_single_zone(zid, c_xy)
@@ -3255,7 +3299,7 @@ def main():
                 with Image.open(LIVE_ENV_PGM) as lim:
                     live_arr = np.array(lim.convert("L"))
                 if base_arr.shape == rgb.shape[:2] and live_arr.shape == rgb.shape[:2]:
-                    rgb[(base_arr >= 230) & (live_arr < 100)] = (32, 92, 168)
+                    rgb[(base_arr >= 100) & (live_arr < 100)] = (32, 92, 168)
                     rgb[(base_arr < 230) & (live_arr >= 230)] = (246, 250, 252)
             except Exception:
                 pass
@@ -3477,6 +3521,7 @@ def main():
                 KEEPOUT_PGM,
                 start_xy=(float(amcl[0]), float(amcl[1])),
                 display_pgm=MAP_DISPLAY_PGM,
+                all_zones=all_z,
             )
         res = await run_bg(compute)
         mgr.last_preview = res
@@ -3499,6 +3544,7 @@ def main():
                 KEEPOUT_PGM,
                 start_xy=sxy,
                 display_pgm=MAP_DISPLAY_PGM,
+                all_zones=all_z,
             )
             sim = simulate_plan(
                 plan,
