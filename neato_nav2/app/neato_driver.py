@@ -227,6 +227,8 @@ class NeatoDriver(Node):
         self._last_scan_odom = None
         self._prev_scan_sig = None
         self._prev_scan_odom = None
+        self._pending_yaw_sign = 0
+        self._pending_yaw_ts = 0.0
         self._frozen_scan_streak = 0
         self.lds_stalled_ev = threading.Event()
         self._last_lds_rearm_ts = 0.0
@@ -243,6 +245,7 @@ class NeatoDriver(Node):
         self._env_added_mask = None
         self._env_cleared_mask = None
         self._env_last_save_ts = 0.0
+        self._env_last_nav2_sync_ts = 0.0
         self._live_env_version = 0
         self._live_env_added_cells = 0
         self._live_env_cleared_cells = 0
@@ -458,11 +461,14 @@ class NeatoDriver(Node):
                 return
             hdr, pts_str = frame[3:].split("|", 1)
             hp = hdr.split()
+            scan_ox = float(getattr(self, "odom_x", 0.0))
+            scan_oy = float(getattr(self, "odom_y", 0.0))
+            scan_oth = float(getattr(self, "odom_th", 0.0))
             if len(hp) >= 4:
                 try:
-                    self.odom_x = float(hp[1])
-                    self.odom_y = float(hp[2])
-                    self.odom_th = float(hp[3])
+                    scan_ox = float(hp[1])
+                    scan_oy = float(hp[2])
+                    scan_oth = float(hp[3])
                 except ValueError:
                     pass
             now_m = time.monotonic()
@@ -489,8 +495,8 @@ class NeatoDriver(Node):
                 moved = False
                 if prev_odom is not None:
                     moved = (
-                        math.hypot(self.odom_x - prev_odom[0], self.odom_y - prev_odom[1]) >= 0.04
-                        or abs(wrap_angle(self.odom_th - prev_odom[2])) >= 0.12
+                        math.hypot(scan_ox - prev_odom[0], scan_oy - prev_odom[1]) >= 0.04
+                        or abs(wrap_angle(scan_oth - prev_odom[2])) >= 0.12
                     )
                 streak = int(getattr(self, "_frozen_scan_streak", 0))
                 if same >= int(0.98 * len(sig)) and (
@@ -518,7 +524,7 @@ class NeatoDriver(Node):
             if hasattr(self, "lds_stalled_ev"):
                 self.lds_stalled_ev.clear()
             self._prev_scan_sig = sig
-            self._prev_scan_odom = (self.odom_x, self.odom_y, self.odom_th)
+            self._prev_scan_odom = (scan_ox, scan_oy, scan_oth)
             dt = (now_m - self._last_scan_ts) if self._last_scan_ts > 0 else 1.1
             self._last_scan_ts = now_m
             if 0.05 < dt < 5.0:
@@ -527,9 +533,14 @@ class NeatoDriver(Node):
             self.valid_rays = valid
             self.last_ranges = ranges
             stamp = self.get_clock().now().to_msg()
-            self._broadcast_odom_tf(stamp)
-            self._update_amcl_from_tf()
-            ax, ay, ath = self.amcl_pose
+            if not getattr(self, "init_pose_sent", False) and not getattr(self, "_init_pose_sent", False):
+                self._update_amcl_from_tf()
+            with self._tf_lock:
+                tx, ty, tyaw = self.tf_map_odom
+            ct_tf, st_tf = math.cos(tyaw), math.sin(tyaw)
+            ax = tx + ct_tf * scan_ox - st_tf * scan_oy
+            ay = ty + st_tf * scan_ox + ct_tf * scan_oy
+            ath = wrap_angle(tyaw + scan_oth)
             lx_off, ly_off = self._laser_offset()
             ca_s, sa_s = math.cos(ath), math.sin(ath)
             tx_s = ax + ca_s * lx_off - sa_s * ly_off
@@ -554,12 +565,12 @@ class NeatoDriver(Node):
             self.pub_scan.publish(msg)
             with self._chamfer_lock:
                 self._last_scan_seq = int(getattr(self, "_last_scan_seq", 0)) + 1
-                self._last_scan_odom = (self.odom_x, self.odom_y, self.odom_th)
+                self._last_scan_odom = (scan_ox, scan_oy, scan_oth)
                 self._chamfer_scan = (
                     list(ranges),
-                    self.odom_x,
-                    self.odom_y,
-                    self.odom_th,
+                    scan_ox,
+                    scan_oy,
+                    scan_oth,
                     abs(self.vth),
                     valid,
                     self._last_scan_seq,
@@ -1178,6 +1189,39 @@ class NeatoDriver(Node):
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False
 
+    def execute_corner_creep(self, target_gap_m: float = 0.012, max_creep_m: float = 0.095) -> dict:
+        """Creep smoothly into an inside corner until front bumper sits ~12mm from the physical end wall."""
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return {"success": False, "crept_m": 0.0, "message": "Engage robot first"}
+        self._in_corner_maneuver = True
+        try:
+            self._wait_fresh_scan(timeout=1.2)
+            t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+            front_vals = [
+                self.last_ranges[d % 360]
+                for d in range(-10, 11)
+                if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14
+            ]
+            front_min = min(front_vals) if front_vals else 9.9
+            creep = front_min - (t_front + max(0.008, float(target_gap_m)))
+            if not (0.012 <= creep <= 0.100):
+                return {"success": True, "crept_m": 0.0, "front_min": round(front_min, 3), "status": "already_close"}
+            dist_cmd = min(float(max_creep_m), creep)
+            ox0, oy0 = float(self.odom_x), float(self.odom_y)
+            self.move_done_ev.clear()
+            self.stalled_ev.clear()
+            self.obstacle_ev.clear()
+            self.bumper_ev.clear()
+            self._send_move_m(dist_cmd, 0.05)
+            st_c = self._wait_motion_ev(self.move_done_ev, 3.5, stop_on_obstacle=True)
+            crept_m = min(dist_cmd, math.hypot(float(self.odom_x) - ox0, float(self.odom_y) - oy0))
+            if st_c == "done" and crept_m < 0.005:
+                crept_m = dist_cmd
+            return {"success": st_c not in ("cancelled", "fault"), "crept_m": round(crept_m, 3), "status": st_c}
+        finally:
+            self._last_corner_maneuver_end_ts = time.monotonic()
+            self._in_corner_maneuver = False
+
     def _stationary_pose_fix(self, label: str = "turn", wait_timeout: float = 3.8, force_rescan: bool = True) -> dict:
         """Wait for a fresh stationary LIDAR scan and run synchronous Chamfer pose fix."""
         if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
@@ -1302,7 +1346,7 @@ class NeatoDriver(Node):
             if abs(pre_err) <= math.radians(2.5):
                 return {"success": True, "status": "already_aligned", "err_deg": round(math.degrees(pre_err), 1)}
 
-            if self._front_corner_tight(0.255):
+            if self._front_corner_tight(0.255, turn_rad=pre_err):
                 ranges_rot = self.last_ranges
                 rear_vals = [ranges_rot[d % 360] for d in range(155, 206) if 0.16 <= ranges_rot[d % 360] <= 5.0]
                 if rear_vals and min(rear_vals) > 0.34:
@@ -1357,7 +1401,7 @@ class NeatoDriver(Node):
                 if not self.engaged or self.wheel_drops:
                     return {"success": False, "status": "fault"}
                 post_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
-                if abs(post_err) > math.radians(2.5):
+                if abs(post_err) > math.radians(3.5):
                     self.get_logger().info(
                         f"[TURN_TRIM] post_err={math.degrees(post_err):+.1f}deg -> fine rotate to {math.degrees(tyaw):+.1f}deg"
                     )
@@ -1946,6 +1990,12 @@ class NeatoDriver(Node):
                         float(body.get("backup_max_m", 0.198)),
                     )
                     self._send_json(res)
+                elif self.path == "/internal/corner_creep":
+                    res = node.execute_corner_creep(
+                        target_gap_m=float(body.get("target_gap_m", 0.012)),
+                        max_creep_m=float(body.get("max_creep_m", 0.095)),
+                    )
+                    self._send_json(res)
                 elif self.path == "/internal/move":
                     res = node.execute_move_primitive(
                         float(body.get("dist_m", 0.0)),
@@ -2475,10 +2525,47 @@ class NeatoDriver(Node):
             self._publish_bumper_cloud()
             time.sleep(0.20)
 
-    def _front_corner_tight(self, thresh_m: float = 0.260) -> bool:
-        """True if multiple front-hemisphere LIDAR rays sit inside base-frame D-corner swing radius."""
+    def _front_corner_tight(self, thresh_m: float = 0.260, turn_rad: float = 0.0) -> bool:
+        """True if D-corner swing arc will collide (>=2 rays) during rotation or tight front-corner sector."""
         ranges = self.last_ranges
         lx_off, ly_off = self._laser_offset()
+        d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
+        d_half_w = float(self.kinematics.get("d_half_w", 0.165))
+        d_rear_r = float(self.kinematics.get("d_rear_r", 0.175))
+        rear_cx = min(0.0, -(d_rear_r - d_half_w))
+
+        def _d_clr(px: float, py: float) -> float:
+            if px >= rear_cx:
+                dx = px - d_front_x
+                dy = abs(py) - d_half_w
+                if dx <= 0.0 and dy <= 0.0:
+                    return max(dx, dy)
+                return math.hypot(max(0.0, dx), max(0.0, dy))
+            return math.hypot(px - rear_cx, py) - d_half_w
+
+        if abs(float(turn_rad)) > 0.05:
+            n_steps = max(2, int(math.ceil(abs(float(turn_rad)) / math.radians(12.0))))
+            angs = [float(turn_rad) * (k / float(n_steps)) for k in range(1, n_steps + 1)]
+            rot_cs = [(math.cos(a), math.sin(a)) for a in angs]
+            hits = 0
+            for deg in range(360):
+                r = ranges[deg]
+                if not (0.16 <= r <= 0.70):
+                    continue
+                a = math.radians(deg)
+                px = lx_off + r * math.cos(a)
+                py = ly_off + r * math.sin(a)
+                clr0 = _d_clr(px, py)
+                min_clr = min(_d_clr(c * px + s * py, -s * px + c * py) for c, s in rot_cs)
+                # Ignore parallel side wall that is outside or moving strictly further away
+                if clr0 < 0.025 and min_clr >= (clr0 - 0.002) and min_clr > 0.0:
+                    continue
+                if min_clr < 0.006:
+                    hits += 1
+                    if hits >= 2:
+                        return True
+            return False
+
         tight = 0
         for deg in range(360):
             r = ranges[deg]
@@ -2487,7 +2574,7 @@ class NeatoDriver(Node):
             a = math.radians(deg)
             px = lx_off + r * math.cos(a)
             py = ly_off + r * math.sin(a)
-            if px >= -0.04 and math.hypot(px, py) < thresh_m:
+            if px >= 0.06 and abs(py) <= (d_half_w + 0.025) and math.hypot(px, py) < thresh_m:
                 tight += 1
                 if tight >= 2:
                     return True
@@ -3144,8 +3231,9 @@ class NeatoDriver(Node):
             new_added, new_cleared = self._compute_live_env_masks(free)
             diff_n = int(np.sum(new_added != self._env_added_mask) + np.sum(new_cleared != self._env_cleared_mask))
             now_m = time.monotonic()
-            if ((diff_n >= 2) or (force_save and diff_n >= 1)) and (
-                force_save or ((now_m - float(getattr(self, "_env_last_save_ts", 0.0))) >= 5.0)
+            last_nav2_sync_ts = float(getattr(self, "_env_last_nav2_sync_ts", 0.0))
+            if ((diff_n >= 6) or (force_save and diff_n >= 1)) and (
+                force_save or ((now_m - float(getattr(self, "_env_last_save_ts", 0.0))) >= 15.0)
             ):
                 self._env_added_mask = new_added
                 self._env_cleared_mask = new_cleared
@@ -3155,7 +3243,14 @@ class NeatoDriver(Node):
                 self._env_last_save_ts = now_m
                 try:
                     self._persist_live_env_unlocked(smap)
-                    self._sync_nav2_live_map_async(self._env_yaml_path())
+                    should_sync_nav2 = (
+                        force_save
+                        or (getattr(self, "nav_state", "") != "navigating" and (now_m - last_nav2_sync_ts) >= 20.0)
+                        or (diff_n >= 20 and (now_m - last_nav2_sync_ts) >= 35.0)
+                    )
+                    if should_sync_nav2:
+                        self._env_last_nav2_sync_ts = now_m
+                        self._sync_nav2_live_map_async(self._env_yaml_path())
                     self.get_logger().info(
                         f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: "
                         f"+{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells"
@@ -3557,7 +3652,7 @@ class NeatoDriver(Node):
                     )
                 )
                 if t1_accept:
-                    blend = 0.65 if (t1_dpos < 0.08 and abs(t1_dyaw_deg) < 4.0) else 1.0
+                    blend = 0.65 if (t1_dpos < 0.10 and abs(t1_dyaw_deg) < 12.0) else 1.0
                     ox = cur_x + blend * (t1x - cur_x)
                     oy = cur_y + blend * (t1y - cur_y)
                     oyaw = wrap_angle(cur_yaw + blend * wrap_angle(t1yaw - cur_yaw))
@@ -3782,13 +3877,15 @@ class NeatoDriver(Node):
                 continue
             if getattr(self, "_stationary_fix_active", False):
                 continue
+            if getattr(self, "_in_corner_maneuver", False) or int(getattr(self, "esp_mode", 0)) in (3, 4):
+                continue
             with self._chamfer_lock:
                 item = self._chamfer_scan
                 self._chamfer_scan = None
             if not item:
                 continue
             ranges, ox, oy, oth, abs_vth, valid, scan_seq = item
-            if abs_vth >= 0.18 or valid < 60:
+            if abs_vth >= 0.12 or abs(float(getattr(self, "vth", 0.0))) >= 0.12 or valid < 60:
                 continue
             now_c = time.monotonic()
             last_c_ts = float(getattr(self, "_last_chamfer_run_ts", 0.0))
@@ -3840,14 +3937,34 @@ class NeatoDriver(Node):
                         self._high_err_streak = 0
                         bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
                         tier = int(res.get("tier", 1))
-                        if tier == 1 and (abs(self.vx) > 0.02 or abs(self.vth) > 0.02):
-                            alpha = 0.85 if float(res["best_err"]) < 0.055 else 0.50
-                            nx = cur_x + alpha * (bx - cur_x)
-                            ny = cur_y + alpha * (by - cur_y)
-                            nyaw = wrap_angle(cur_yaw + alpha * wrap_angle(byaw - cur_yaw))
+                        raw_dpos = math.hypot(bx - cur_x, by - cur_y)
+                        raw_dyaw_deg = math.degrees(wrap_angle(byaw - cur_yaw))
+                        skip_pose_fix = False
+                        if tier == 1 and not is_stationary:
+                            if abs(raw_dyaw_deg) >= 3.5 and raw_dpos < 0.08:
+                                sgn = 1 if raw_dyaw_deg > 0.0 else -1
+                                p_sgn = int(getattr(self, "_pending_yaw_sign", 0))
+                                p_ts = float(getattr(self, "_pending_yaw_ts", 0.0))
+                                if p_sgn == sgn and (now_c - p_ts) <= 1.8:
+                                    self._pending_yaw_sign = 0
+                                else:
+                                    self._pending_yaw_sign = sgn
+                                    self._pending_yaw_ts = now_c
+                                    skip_pose_fix = True
+                            else:
+                                self._pending_yaw_sign = 0
+                            alpha_pos = 0.55 if float(res["best_err"]) < 0.055 else 0.35
+                            alpha_yaw = 0.35 if float(res["best_err"]) < 0.055 else 0.25
+                            nx = cur_x + alpha_pos * (bx - cur_x)
+                            ny = cur_y + alpha_pos * (by - cur_y)
+                            nyaw = wrap_angle(cur_yaw + alpha_yaw * wrap_angle(byaw - cur_yaw))
+                            if raw_dpos < 0.015 and abs(raw_dyaw_deg) < 1.2:
+                                skip_pose_fix = True
                         else:
+                            self._pending_yaw_sign = 0
                             nx, ny, nyaw = bx, by, byaw
-                        self._set_map_pose(nx, ny, nyaw, ox=ox, oy=oy, oth=oth, reproject_scan=True, is_pose_fix=True)
+                        if not skip_pose_fix:
+                            self._set_map_pose(nx, ny, nyaw, ox=ox, oy=oy, oth=oth, reproject_scan=True, is_pose_fix=True)
                         was_reversing = (self.vx < -0.015) or ((time.monotonic() - self._last_reverse_ts) <= 2.5)
                         err_drop = float(res["cur_err"]) - float(res["best_err"])
                         dpos = float(res["dpos"])
@@ -3877,7 +3994,7 @@ class NeatoDriver(Node):
                                 f"new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m "
                                 f"(dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)"
                             )
-                        elif res["dpos"] >= 0.06 or abs(res["dyaw_deg"]) >= 4.0:
+                        elif not skip_pose_fix and (res["dpos"] >= 0.06 or abs(res["dyaw_deg"]) >= 4.0):
                             self.get_logger().info(
                                 f"[LOC_TRACK] err={res['cur_err']:.3f}->{res['best_err']:.3f}m "
                                 f"(dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)"
@@ -3886,14 +4003,22 @@ class NeatoDriver(Node):
                         self._high_err_streak = int(getattr(self, "_high_err_streak", 0)) + 1
                     else:
                         self._high_err_streak = 0
-                    if res.get("ok") and abs_vth < 0.12 and (now_c - float(getattr(self, "_last_live_env_ts", 0.0))) >= 0.50:
+                    if (
+                        res.get("ok")
+                        and not getattr(self, "_in_corner_maneuver", False)
+                        and int(getattr(self, "esp_mode", 0)) not in (3, 4)
+                        and abs_vth < 0.05
+                        and abs(float(getattr(self, "vth", 0.0))) < 0.05
+                        and abs(float(res.get("dyaw_deg", 0.0))) < 2.5
+                        and (now_c - float(getattr(self, "_last_live_env_ts", 0.0))) >= 1.0
+                    ):
                         if res.get("accept"):
                             ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
                             uerr = float(res.get("best_err", 9.9))
                         else:
                             ux, uy, uyaw = cur_x, cur_y, cur_yaw
                             uerr = float(res.get("cur_err", 9.9))
-                        if uerr < 0.085:
+                        if uerr < 0.050:
                             self._last_live_env_ts = now_c
                             self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
             except Exception as exc:
@@ -3924,7 +4049,7 @@ class NeatoDriver(Node):
             if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
                 return pts
 
-        if self.motion_profile != "clean":
+        if self.motion_profile != "clean" and float(getattr(self, "_last_chamfer_err", 9.9)) >= 0.055:
             self.get_logger().info("Plan recovery tier 3: spin relocalize")
             self._spin_relocalize()
             pts = self._compute_global_path(x, y, yaw)
@@ -4182,7 +4307,13 @@ class NeatoDriver(Node):
             self._recent_tap_log = [(ts, tx, ty, ifr) for ts, tx, ty, ifr in self._recent_tap_log if (now_tap - ts) <= 180.0]
             self._recent_tap_log.append((now_tap, cx, cy, bool(bmask & 6)))
             local_tap_count = sum(1 for _, tx, ty, _ in self._recent_tap_log if math.hypot(tx - cx, ty - cy) <= 0.28)
-            recurring_threshold = 2 if (bmask & 6) else 3
+            flat_wall_edge = (
+                self.motion_profile == "edge"
+                and bl["has_wall"]
+                and not bl["protrusion"]
+                and (bmask & 6) != 6
+            )
+            recurring_threshold = 4 if flat_wall_edge else (2 if (bmask & 6) else 3)
             if local_tap_count >= recurring_threshold:
                 is_confirmed_obs = True
                 self._record_bumper_obstacle(bmask, confirmed=True)
@@ -4523,30 +4654,47 @@ class NeatoDriver(Node):
                     self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
                     return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                 self._wait_fresh_scan(timeout=2.5)
-                if consec_obstacles == 1:
+                if self.motion_profile == "edge" and not has_yaw and front_min > (t_front + 0.12) and consec_obstacles <= 2 and ls_xy:
                     self.move_done_ev.clear()
                     self.stalled_ev.clear()
-                    self._send_move_m(-0.045, 0.06)
+                    self._send_move_m(-0.035, 0.06)
                     self._wait_motion_ev(self.move_done_ev, 3.0)
-                    self._wait_fresh_scan(timeout=2.0)
-                elif consec_obstacles == 2:
-                    self.move_done_ev.clear()
+                    self.rotate_done_ev.clear()
                     self.stalled_ev.clear()
-                    self._send_move_m(-0.060, 0.06)
-                    self._wait_motion_ev(self.move_done_ev, 3.0)
-                    self._clear_costmaps()
-                    self._wait_fresh_scan(timeout=2.0)
+                    self._send_line("#ROTATE_REL 0.1047")
+                    self._wait_motion_ev(self.rotate_done_ev, 4.0)
+                    self._wait_fresh_scan(timeout=1.5)
+                    pts2 = self._build_stripe_line_path(ls_xy, (x, y), hold_offset_m=0.20, lateral_shift_m=0.020)
+                    pts2_ideal = bool(pts2)
+                    if not pts2:
+                        pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                        pts2_ideal = False
                 else:
-                    self._escape_open_space(prefer_back=True)
-                    self._clear_costmaps()
-                    self._wait_fresh_scan(timeout=2.0)
-                pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                    if consec_obstacles == 1:
+                        self.move_done_ev.clear()
+                        self.stalled_ev.clear()
+                        self._send_move_m(-0.045, 0.06)
+                        self._wait_motion_ev(self.move_done_ev, 3.0)
+                        self._wait_fresh_scan(timeout=2.0)
+                    elif consec_obstacles == 2:
+                        self.move_done_ev.clear()
+                        self.stalled_ev.clear()
+                        self._send_move_m(-0.060, 0.06)
+                        self._wait_motion_ev(self.move_done_ev, 3.0)
+                        self._clear_costmaps()
+                        self._wait_fresh_scan(timeout=2.0)
+                    else:
+                        self._escape_open_space(prefer_back=True)
+                        self._clear_costmaps()
+                        self._wait_fresh_scan(timeout=2.0)
+                    pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                    pts2_ideal = False
                 if not pts2:
                     self._send_line("#STOP_WHEELS")
                     self.last_error = "No bypass path around obstacle"
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
-                pts_is_ideal_line = False
+                pts_is_ideal_line = pts2_ideal
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + 8.5
                 proactive_blk_streak = 0

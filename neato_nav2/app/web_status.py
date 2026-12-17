@@ -1173,6 +1173,8 @@ class CleanMissionRunner:
         """Re-engage and restore motion profile / cleaning motors after a transient TCP disconnect."""
         if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
             return False
+        pre_amcl = self.mgr.latest_status.get("amcl")
+        pre_xy = (float(pre_amcl[0]), float(pre_amcl[1])) if (isinstance(pre_amcl, (list, tuple)) and len(pre_amcl) >= 2) else None
         self.mgr.get_logger().warning(
             f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} — re-engaging..."
         )
@@ -1180,6 +1182,24 @@ class CleanMissionRunner:
             return False
         if not self._ensure_engaged(max_tries=5, keep_stack_on_fail=True):
             return False
+        live_st = self.mgr.get_live_state(force=True)["status"]
+        if int(live_st.get("ext_pwr") or 0) == 1 or bool(live_st.get("wheel_drops")):
+            self.mgr.get_logger().warning(
+                "[RECOVER_DISCONNECT] Robot is back on dock (ext_pwr=1) / wheel drop after disconnect — aborting mission cleanly instead of resuming"
+            )
+            self._set_clean_motors(False, vacuum, brush, reason=f"abort {context} on dock", force=True)
+            self.mgr.disengage()
+            return False
+        new_amcl = live_st.get("amcl")
+        if pre_xy is not None and isinstance(new_amcl, (list, tuple)) and len(new_amcl) >= 2:
+            jump_m = math.hypot(float(new_amcl[0]) - pre_xy[0], float(new_amcl[1]) - pre_xy[1])
+            if jump_m > 1.0:
+                self.mgr.get_logger().warning(
+                    f"[RECOVER_DISCONNECT] Robot pose jumped {jump_m:.2f}m after disconnect — aborting mission cleanly instead of resuming"
+                )
+                self._set_clean_motors(False, vacuum, brush, reason=f"abort {context} moved", force=True)
+                self.mgr.disengage()
+                return False
         if profile:
             try:
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": profile}, timeout=5.0)
@@ -1930,6 +1950,17 @@ class CleanMissionRunner:
                                         self.mgr.get_logger().warning(
                                             f"Skipping {zname} edge corner {ei}/{len(ring) - 1} ({st})"
                                         )
+                                    elif ewp.get("corner") == "inside" and ei + 1 < len(ring) and ring[ei + 1].get("action") == "reverse":
+                                        cr = self.mgr.call_driver(
+                                            "POST",
+                                            "/internal/corner_creep",
+                                            {"target_gap_m": 0.012, "max_creep_m": 0.095},
+                                            timeout=8.0,
+                                        )
+                                        crept_m = float(cr.get("crept_m") or 0.0) if cr.get("success") else 0.0
+                                        if crept_m > 0.0:
+                                            orig_b = abs(float(ring[ei + 1].get("dist_m", 0.10)))
+                                            ring[ei + 1] = {**ring[ei + 1], "dist_m": round(min(0.15, orig_b + crept_m), 3)}
                                     elif ("action" not in ewp) and ewp.get("corner") in ("inside", "outside"):
                                         cm = self.mgr.call_driver(
                                             "POST",
