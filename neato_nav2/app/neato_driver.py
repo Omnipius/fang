@@ -100,6 +100,9 @@ class NeatoDriver(Node):
         self.cli_load_mask = self.create_client(
             LoadMap, "/filter_mask_server/load_map", callback_group=self.cb_group
         )
+        self.cli_load_map = self.create_client(
+            LoadMap, "/map_server/load_map", callback_group=self.cb_group
+        )
         self.cli_slam_state = self.create_client(
             GetState, "/slam_toolbox/get_state", callback_group=self.cb_group
         )
@@ -247,6 +250,10 @@ class NeatoDriver(Node):
             wall_sensor_zero_mm=float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
         )
         self._static_map_cache = None
+        self._live_plan_map_cache = None
+        self._live_plan_map_ver = -1
+        self._nav2_live_map_ver = -1
+        self._nav2_live_map_syncing = False
 
         # Active goal tracking
         self.nav_state = "idle"
@@ -1711,6 +1718,10 @@ class NeatoDriver(Node):
             os.replace(tmp_y, yml_p)
 
         self._static_map_cache = None
+        self._live_plan_map_cache = None
+        self._live_plan_map_ver = -1
+        self._nav2_live_map_ver = -1
+        self._nav2_live_map_syncing = False
         dock_cal = self._compute_dock_calibration(self.dock_calib_ranges)
         with open("/data/dock_calibration.json", "w", encoding="utf-8", newline="\n") as f:
             json.dump(dock_cal, f, indent=2)
@@ -2147,7 +2158,7 @@ class NeatoDriver(Node):
         if cte > 0.75 or (seg_len - proj_s) < min_rem:
             return []
 
-        smap = self._load_static_map()
+        smap = self._get_live_plan_map(self._load_static_map())
         if smap is None:
             return []
         dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
@@ -2236,6 +2247,7 @@ class NeatoDriver(Node):
         if not pts or len(pts) < 2 or self._last_scan_ts <= 0 or (time.monotonic() - self._last_scan_ts) > 4.0:
             return (False, 0.0, 0)
         rx, ry, rth = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        # Use static map dist_map so newly mapped live obstacles are NOT filtered out by wall_ignore_m
         smap = self._load_static_map()
         dmap = smap["dist_map"] if smap is not None else None
         ox, oy = (smap["ox"], smap["oy"]) if smap is not None else (0.0, 0.0)
@@ -2616,19 +2628,7 @@ class NeatoDriver(Node):
             h, w = arr.shape
             occ = arr < 100
             free = arr >= 230
-            d_cap = 1.5
-            dist_map = np.where(occ, 0.0, d_cap).astype(np.float32)
-            diag = float(res) * 1.41421356
-            max_steps = int(math.ceil(d_cap / max(float(res), 0.01)))
-            for _ in range(max_steps):
-                dp = np.pad(dist_map, 1, constant_values=d_cap)
-                nd = np.minimum(dist_map, np.minimum(dp[:-2, 1:-1] + res, dp[2:, 1:-1] + res))
-                nd = np.minimum(nd, np.minimum(dp[1:-1, :-2] + res, dp[1:-1, 2:] + res))
-                nd = np.minimum(nd, np.minimum(dp[:-2, :-2] + diag, dp[:-2, 2:] + diag))
-                nd = np.minimum(nd, np.minimum(dp[2:, :-2] + diag, dp[2:, 2:] + diag))
-                if np.array_equal(nd, dist_map):
-                    break
-                dist_map = nd
+            dist_map = self._compute_dist_map(occ, res)
             self._static_map_cache = {
                 "arr": arr,
                 "pgm_path": pgm_p,
@@ -2646,13 +2646,178 @@ class NeatoDriver(Node):
             self.get_logger().warning(f"Static map load failed: {exc}")
             return None
 
+    @staticmethod
+    def _compute_dist_map(occ: np.ndarray, res: float, d_cap: float = 1.5) -> np.ndarray:
+        """Compute Euclidean-like distance transform (capped at d_cap m) from occupied cells."""
+        dist_map = np.where(occ, 0.0, d_cap).astype(np.float32)
+        diag = float(res) * 1.41421356
+        max_steps = int(math.ceil(d_cap / max(float(res), 0.01)))
+        for _ in range(max_steps):
+            dp = np.pad(dist_map, 1, constant_values=d_cap)
+            nd = np.minimum(dist_map, np.minimum(dp[:-2, 1:-1] + res, dp[2:, 1:-1] + res))
+            nd = np.minimum(nd, np.minimum(dp[1:-1, :-2] + res, dp[1:-1, 2:] + res))
+            nd = np.minimum(nd, np.minimum(dp[:-2, :-2] + diag, dp[:-2, 2:] + diag))
+            nd = np.minimum(nd, np.minimum(dp[2:, :-2] + diag, dp[2:, 2:] + diag))
+            if np.array_equal(nd, dist_map):
+                break
+            dist_map = nd
+        return dist_map
+
     def _env_paths(self) -> tuple:
         map_pgm = getattr(self, "map_pgm_path", None)
         base_dir = os.path.dirname(map_pgm) if map_pgm else "/data/maps"
         return (os.path.join(base_dir, "live_env_delta.npy"), os.path.join(base_dir, "map_live_plan.pgm"))
 
+    def _env_yaml_path(self) -> str:
+        _, pgm_p = self._env_paths()
+        return os.path.join(os.path.dirname(pgm_p), "map_live_plan.yaml")
+
+    @staticmethod
+    def _filter_live_added_clusters(added_mask: np.ndarray, min_cells: int = 6) -> np.ndarray:
+        """Drop isolated <min_cells speckles using 5x5 neighborhood BFS, matching coverage_planner."""
+        if added_mask is None or not np.any(added_mask):
+            return added_mask if added_mask is not None else np.zeros((0, 0), dtype=bool)
+        h, w = added_mask.shape
+        out = np.zeros((h, w), dtype=bool)
+        vis = np.zeros((h, w), dtype=bool)
+        ay_list, ax_list = np.where(added_mask)
+        for r0, c0 in zip(ay_list.tolist(), ax_list.tolist()):
+            if vis[r0, c0]:
+                continue
+            comp = []
+            q = deque([(r0, c0)])
+            vis[r0, c0] = True
+            while q:
+                cr, cc = q.popleft()
+                comp.append((cr, cc))
+                for dr in (-2, -1, 0, 1, 2):
+                    nr = cr + dr
+                    if nr < 0 or nr >= h:
+                        continue
+                    for dc in (-2, -1, 0, 1, 2):
+                        if dr == 0 and dc == 0:
+                            continue
+                        nc = cc + dc
+                        if 0 <= nc < w and added_mask[nr, nc] and not vis[nr, nc]:
+                            vis[nr, nc] = True
+                            q.append((nr, nc))
+            if len(comp) >= min_cells:
+                for rr, cc in comp:
+                    out[rr, cc] = True
+        return out
+
+    def _get_live_plan_map(self, smap: dict):
+        """Return planning map dict incorporating live furniture additions & clearings."""
+        if smap is None:
+            return None
+        h, w = int(smap["h"]), int(smap["w"])
+        ver = int(getattr(self, "_live_env_version", 0))
+        added_m = getattr(self, "_env_added_mask", None)
+        cleared_m = getattr(self, "_env_cleared_mask", None)
+        has_mem = (
+            added_m is not None and cleared_m is not None
+            and added_m.shape == (h, w) and cleared_m.shape == (h, w)
+        )
+        _, pgm_p = self._env_paths()
+        has_disk = bool(pgm_p and os.path.exists(pgm_p))
+        if has_mem and not (np.any(added_m) or np.any(cleared_m)):
+            return smap
+        if (not has_mem) and (not has_disk):
+            return smap
+        disk_key = os.path.getmtime(pgm_p) if ((not has_mem) and has_disk) else 0.0
+        cache_key = (ver, h, w, disk_key)
+        cached = getattr(self, "_live_plan_map_cache", None)
+        if cached is not None and getattr(self, "_live_plan_map_ver", None) == cache_key:
+            return cached
+        if has_mem:
+            added_solid = self._filter_live_added_clusters(added_m, min_cells=6)
+            if not (np.any(added_solid) or np.any(cleared_m)):
+                return smap
+            occ_live = (smap["occ"] | added_solid) & (~cleared_m)
+            free_live = (smap["free"] & (~added_solid)) | cleared_m
+            arr_live = np.array(smap.get("arr", np.where(smap["occ"], 0, np.where(smap["free"], 254, 205))), dtype=np.uint8, copy=True)
+            arr_live[added_solid] = 0
+            arr_live[cleared_m] = 254
+        else:
+            try:
+                with open(pgm_p, "rb") as _lfp:
+                    with Image.open(_lfp) as lim:
+                        arr_live = np.array(lim.convert("L"))
+                if arr_live.shape != (h, w):
+                    return smap
+                base_arr = smap.get("arr")
+                added_raw = smap["free"] & (arr_live < 100)
+                added_solid = self._filter_live_added_clusters(added_raw, min_cells=6)
+                if base_arr is not None and base_arr.shape == (h, w):
+                    cleared_d = (base_arr < 230) & (arr_live >= 230)
+                else:
+                    cleared_d = (~smap["free"]) & (arr_live >= 230)
+                if not (np.any(added_solid) or np.any(cleared_d)):
+                    return smap
+                occ_live = (smap["occ"] | added_solid) & (~cleared_d)
+                free_live = (smap["free"] & (~added_solid)) | cleared_d
+                arr_live = np.array(
+                    base_arr if base_arr is not None else np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)),
+                    dtype=np.uint8,
+                    copy=True,
+                )
+                arr_live[added_solid] = 0
+                arr_live[cleared_d] = 254
+            except Exception:
+                return smap
+        dist_live = self._compute_dist_map(occ_live, float(smap["res"]))
+        live_smap = {
+            "arr": arr_live,
+            "pgm_path": pgm_p if has_disk else smap.get("pgm_path", "/data/maps/map.pgm"),
+            "occ": occ_live,
+            "free": free_live,
+            "dist_map": dist_live,
+            "res": float(smap["res"]),
+            "ox": float(smap["ox"]),
+            "oy": float(smap["oy"]),
+            "h": h,
+            "w": w,
+        }
+        self._live_plan_map_cache = live_smap
+        self._live_plan_map_ver = cache_key
+        return live_smap
+
+    def _sync_nav2_live_map_async(self, yaml_path: str, force: bool = False):
+        """Non-blocking LoadMap call on /map_server/load_map + clear global costmap."""
+        cli_load = getattr(self, "cli_load_map", None)
+        if cli_load is None or not yaml_path or not os.path.exists(yaml_path):
+            return
+        ver = int(getattr(self, "_live_env_version", 0))
+        if (not force) and ver == int(getattr(self, "_nav2_live_map_ver", -1)):
+            return
+        if getattr(self, "_nav2_live_map_syncing", False):
+            return
+        self._nav2_live_map_syncing = True
+
+        def _worker():
+            try:
+                if not cli_load.wait_for_service(timeout_sec=1.5):
+                    return
+                req = LoadMap.Request()
+                req.map_url = str(yaml_path)
+                fut = cli_load.call_async(req)
+                ev = threading.Event()
+                fut.add_done_callback(lambda _: ev.set())
+                if ev.wait(timeout=5.0) and fut.result() is not None and int(fut.result().result) == 0:
+                    self._nav2_live_map_ver = ver
+                    cli_clr = getattr(self, "cli_clear_global", None)
+                    if cli_clr is not None and cli_clr.service_is_ready():
+                        cli_clr.call_async(ClearEntireCostmap.Request())
+                    self.get_logger().info(f"[LIVE_ENV] Nav2 map_server synced -> {yaml_path} (v{ver})")
+            except Exception as exc:
+                self.get_logger().warning(f"Nav2 live map sync failed: {exc}")
+            finally:
+                self._nav2_live_map_syncing = False
+
+        threading.Thread(target=_worker, daemon=True, name="nav2_live_map_sync").start()
+
     def _ensure_live_env_grid(self, smap: dict) -> bool:
-        """Initialize passive remapping log-odds grid with permanent wall protection."""
+        """Initialize passive remapping log-odds grid separating walls from interior furniture islands."""
         h, w = int(smap["h"]), int(smap["w"])
         if self._env_log_odds is not None and self._env_log_odds.shape == (h, w):
             return True
@@ -2662,29 +2827,50 @@ class NeatoDriver(Node):
         if occ is None or free is None or dmap is None:
             return False
         unknown = (~occ) & (~free)
-        near_unk = unknown.copy()
+        # Exterior unknown cells: flood-fill from image borders across unknown pixels so walls/hearth/peninsula
+        # bordering exterior unknown stay STRUCTURAL while enclosed furniture cores remain clearable.
+        border_mask = np.zeros((h, w), dtype=bool)
+        border_mask[0, :] = True
+        border_mask[-1, :] = True
+        border_mask[:, 0] = True
+        border_mask[:, -1] = True
+        ext_unk = np.zeros((h, w), dtype=bool)
+        sy_list, sx_list = np.where(unknown & border_mask)
+        if len(sy_list) > 0:
+            q_ext = deque(zip(sy_list.tolist(), sx_list.tolist()))
+            ext_unk[sy_list, sx_list] = True
+            while q_ext:
+                cr, cc = q_ext.popleft()
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = cr + dr, cc + dc
+                    if 0 <= nr < h and 0 <= nc < w and unknown[nr, nc] and not ext_unk[nr, nc]:
+                        ext_unk[nr, nc] = True
+                        q_ext.append((nr, nc))
+        near_ext = ext_unk | border_mask
         for _ in range(3):
-            p = np.pad(near_unk, 1, constant_values=True)
-            near_unk = (
+            p = np.pad(near_ext, 1, constant_values=True)
+            near_ext = (
                 p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
-                | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | near_unk
+                | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | near_ext
             )
+        interior_unk = unknown & (~ext_unk)
+        solid_or_int = occ | interior_unk
         occ_structural = np.zeros((h, w), dtype=bool)
         occ_clearable = np.zeros((h, w), dtype=bool)
         vis = np.zeros((h, w), dtype=bool)
-        oy_list, ox_list = np.where(occ)
+        oy_list, ox_list = np.where(solid_or_int)
         for r0, c0 in zip(oy_list.tolist(), ox_list.tolist()):
             if vis[r0, c0]:
                 continue
             comp = []
-            touches_unk = False
+            touches_ext = False
             q = deque([(r0, c0)])
             vis[r0, c0] = True
             while q:
                 cr, cc = q.popleft()
                 comp.append((cr, cc))
-                if near_unk[cr, cc]:
-                    touches_unk = True
+                if near_ext[cr, cc]:
+                    touches_ext = True
                 for dr in (-1, 0, 1):
                     nr = cr + dr
                     if nr < 0 or nr >= h:
@@ -2693,24 +2879,36 @@ class NeatoDriver(Node):
                         if dr == 0 and dc == 0:
                             continue
                         nc = cc + dc
-                        if 0 <= nc < w and occ[nr, nc] and not vis[nr, nc]:
+                        if 0 <= nc < w and solid_or_int[nr, nc] and not vis[nr, nc]:
                             vis[nr, nc] = True
                             q.append((nr, nc))
-            target = occ_structural if (touches_unk or len(comp) >= 120) else occ_clearable
-            for cr, cc in comp:
-                target[cr, cc] = True
+            if touches_ext or len(comp) > 700:
+                for cr, cc in comp:
+                    if occ[cr, cc]:
+                        occ_structural[cr, cc] = True
+            else:
+                for cr, cc in comp:
+                    occ_clearable[cr, cc] = True
 
-        interior_clearable = occ_clearable.copy()
+        # Protect a 2-cell (0.10m) buffer ONLY around structural walls, never around clearable furniture islands
+        structural = occ_structural.copy()
+        for _ in range(2):
+            ps = np.pad(structural, 1, constant_values=False)
+            structural = (
+                ps[:-2, 1:-1] | ps[2:, 1:-1] | ps[1:-1, :-2] | ps[1:-1, 2:]
+                | ps[:-2, :-2] | ps[:-2, 2:] | ps[2:, :-2] | ps[2:, 2:] | structural
+            )
+
+        interior_clearable = occ_clearable & (~structural)
         disp_p = os.path.join(os.path.dirname(self._env_paths()[1]), "map_display.pgm")
         if os.path.exists(disp_p):
             try:
                 with Image.open(disp_p) as dim:
                     darr = np.array(dim.convert("L"))
                 if darr.shape == (h, w):
-                    interior_clearable |= free & (darr < 50) & (dmap >= 0.10)
+                    interior_clearable |= free & (darr < 50) & (~structural)
             except Exception:
                 pass
-        structural = (dmap < 0.10) | occ_structural
 
         delta_p, _ = self._env_paths()
         log_odds = None
@@ -2731,6 +2929,8 @@ class NeatoDriver(Node):
         self._env_cleared_mask = interior_clearable & (log_odds <= -2.0)
         self._live_env_added_cells = int(np.sum(self._env_added_mask))
         self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
+        if (self._live_env_added_cells > 0 or self._live_env_cleared_cells > 0) and os.path.exists(self._env_yaml_path()):
+            self._sync_nav2_live_map_async(self._env_yaml_path())
         return True
 
     def _persist_live_env_unlocked(self, smap: dict):
@@ -2748,6 +2948,24 @@ class NeatoDriver(Node):
         tmp_pgm = f"{pgm_p}.tmp.{os.getpid()}.pgm"
         Image.fromarray(out_arr, mode="L").save(tmp_pgm)
         os.replace(tmp_pgm, pgm_p)
+        yaml_p = self._env_yaml_path()
+        res = float(smap.get("res", 0.05))
+        ox = float(smap.get("ox", 0.0))
+        oy = float(smap.get("oy", 0.0))
+        yaml_txt = (
+            f"image: {os.path.basename(pgm_p)}\n"
+            f"resolution: {res:.6f}\n"
+            f"origin: [{ox:.6f}, {oy:.6f}, 0.0]\n"
+            "negate: 0\n"
+            "occupied_thresh: 0.65\n"
+            "free_thresh: 0.196\n"
+        )
+        tmp_yml = f"{yaml_p}.tmp.{os.getpid()}.yaml"
+        with open(tmp_yml, "w", encoding="utf-8") as yf:
+            yf.write(yaml_txt)
+        os.replace(tmp_yml, yaml_p)
+        self._live_plan_map_cache = None
+        self._live_plan_map_ver = -1
 
     def _update_live_env_from_scan(
         self,
@@ -2794,11 +3012,17 @@ class NeatoDriver(Node):
                 h_flat = np.unique(hr[inb_h] * w + hc[inb_h])
                 hr_u = h_flat // w
                 hc_u = h_flat % w
-                keep_h = free[hr_u, hc_u] & (~self._env_structural_mask[hr_u, hc_u])
+                keep_h = (free[hr_u, hc_u] | self._env_interior_clearable[hr_u, hc_u]) & (~self._env_structural_mask[hr_u, hc_u])
                 if np.any(keep_h):
-                    self._env_log_odds[hr_u[keep_h], hc_u[keep_h]] += 0.85
+                    hr_k = hr_u[keep_h]
+                    hc_k = hc_u[keep_h]
+                    nv = self._env_log_odds[hr_k, hc_k] + 0.85
+                    static_ic = self._env_interior_clearable[hr_k, hc_k] & (~free[hr_k, hc_k])
+                    nv = np.where(static_ic, np.minimum(0.0, nv), nv)
+                    self._env_log_odds[hr_k, hc_k] = nv
 
-            # Free through-ray cells (-0.30 on interior clearable furniture or positive-log-odds transient hits)
+            # Free through-ray cells (-0.55 on positive live hits -> clears +6.0 in <= 8 scans;
+            # -0.45 on interior clearable furniture -> clears 0.0 to <= -2.0 in <= 5 scans)
             max_r = float(np.max(rs))
             steps = np.arange(0.22, max_r, 0.05, dtype=np.float32)
             if steps.size > 0:
@@ -2813,9 +3037,14 @@ class NeatoDriver(Node):
                         f_flat = np.unique(fr[inb_f] * w + fc[inb_f])
                         fr_u = f_flat // w
                         fc_u = f_flat % w
-                        keep_f = self._env_interior_clearable[fr_u, fc_u] | (self._env_log_odds[fr_u, fc_u] > 0.0)
-                        if np.any(keep_f):
-                            self._env_log_odds[fr_u[keep_f], fc_u[keep_f]] -= 0.30
+                        decay = np.where(
+                            self._env_log_odds[fr_u, fc_u] > 0.0,
+                            0.55,
+                            np.where(self._env_interior_clearable[fr_u, fc_u], 0.45, 0.0),
+                        )
+                        nz_d = decay > 0.0
+                        if np.any(nz_d):
+                            self._env_log_odds[fr_u[nz_d], fc_u[nz_d]] -= decay[nz_d]
 
             np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
             new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
@@ -2833,6 +3062,7 @@ class NeatoDriver(Node):
                 self._env_last_save_ts = now_m
                 try:
                     self._persist_live_env_unlocked(smap)
+                    self._sync_nav2_live_map_async(self._env_yaml_path())
                     self.get_logger().info(
                         f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: "
                         f"+{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells"
@@ -2882,7 +3112,7 @@ class NeatoDriver(Node):
             return False
 
     def _reset_live_env(self) -> dict:
-        """Clear accumulated live furniture deltas and delete map_live_plan.pgm."""
+        """Clear accumulated live furniture deltas and delete map_live_plan.pgm/yaml."""
         env_lock = getattr(self, "_env_lock", None)
         with (env_lock if env_lock is not None else nullcontext()):
             if self._env_log_odds is not None:
@@ -2894,12 +3124,16 @@ class NeatoDriver(Node):
             self._live_env_added_cells = 0
             self._live_env_cleared_cells = 0
             self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
-            for p in self._env_paths():
+            self._live_plan_map_cache = None
+            self._live_plan_map_ver = -1
+            for p in (*self._env_paths(), self._env_yaml_path()):
                 try:
                     if os.path.exists(p):
                         os.remove(p)
                 except Exception:
                     pass
+        if os.path.exists("/data/maps/map.yaml"):
+            self._sync_nav2_live_map_async("/data/maps/map.yaml", force=True)
         return {"success": True, "live_env_version": self._live_env_version}
 
     @staticmethod

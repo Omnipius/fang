@@ -538,6 +538,66 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: fl
     return _rotate_closed_loop(loop, start_rc) if loop else []
 
 
+def _solidify_live_obstacles(obs_mask: np.ndarray, max_hole_cells: int = 700) -> np.ndarray:
+    """Close small LIDAR ray gaps (<=4 cells) and fill enclosed hollow furniture interiors."""
+    if not np.any(obs_mask):
+        return obs_mask
+    h, w = obs_mask.shape
+    shell = obs_mask.copy()
+    for _ in range(2):
+        p = np.pad(shell, 1, constant_values=False)
+        shell = (
+            p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+            | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | shell
+        )
+    filled = shell.copy()
+    vis = shell.copy()
+    q = deque()
+    for r in (0, h - 1):
+        for c in range(w):
+            if not vis[r, c]:
+                vis[r, c] = True
+                q.append((r, c))
+    for c in (0, w - 1):
+        for r in range(1, h - 1):
+            if not vis[r, c]:
+                vis[r, c] = True
+                q.append((r, c))
+    while q:
+        cr, cc = q.popleft()
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = cr + dr, cc + dc
+            if 0 <= nr < h and 0 <= nc < w and not vis[nr, nc]:
+                vis[nr, nc] = True
+                q.append((nr, nc))
+    fy_list, fx_list = np.where(~vis)
+    for r0, c0 in zip(fy_list.tolist(), fx_list.tolist()):
+        if vis[r0, c0]:
+            continue
+        comp = []
+        qc = deque([(r0, c0)])
+        vis[r0, c0] = True
+        while qc:
+            cr, cc = qc.popleft()
+            comp.append((cr, cc))
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < h and 0 <= nc < w and not vis[nr, nc]:
+                    vis[nr, nc] = True
+                    qc.append((nr, nc))
+        if len(comp) <= max_hole_cells:
+            for cr, cc in comp:
+                filled[cr, cc] = True
+    eroded = filled.copy()
+    for _ in range(2):
+        pe = np.pad(eroded, 1, constant_values=False)
+        eroded = (
+            pe[:-2, 1:-1] & pe[2:, 1:-1] & pe[1:-1, :-2] & pe[1:-1, 2:]
+            & pe[:-2, :-2] & pe[:-2, 2:] & pe[2:, :-2] & pe[2:, 2:] & eroded
+        )
+    return obs_mask | eroded
+
+
 def _extract_furniture_loops(
     edge_cleanable: np.ndarray,
     z_mask: np.ndarray,
@@ -1594,11 +1654,12 @@ def plan_coverage(
 
     env_path = live_env_pgm if live_env_pgm is not None else os.path.join(os.path.dirname(map_pgm), "map_live_plan.pgm")
     if env_path and os.path.exists(env_path):
-        with Image.open(env_path) as eim:
-            larr = np.array(eim.convert("L"))
+        with open(env_path, "rb") as _efp:
+            with Image.open(_efp) as eim:
+                larr = np.array(eim.convert("L"))
         if larr.shape == arr.shape:
             added_live = free & (larr < 100)
-            cleared_live = ((arr < 100) | legs_occ) & (larr >= 230)
+            cleared_live = ((arr < 230) | legs_occ) & (larr >= 230)
             added_solid = np.zeros_like(free, dtype=bool)
             if np.any(added_live):
                 vis_live = np.zeros_like(free, dtype=bool)
@@ -1626,8 +1687,17 @@ def plan_coverage(
                     if len(comp) >= 6:
                         for rr, cc in comp:
                             added_solid[rr, cc] = True
+            if np.any(added_solid):
+                added_solid = _solidify_live_obstacles(added_solid, max_hole_cells=700)
             free = (free & (~added_solid)) | cleared_live
             wall_occ = (wall_occ | added_solid) & (~cleared_live)
+            if np.any(cleared_live):
+                solid_wall = _solidify_live_obstacles(wall_occ, max_hole_cells=700)
+                restored_core = solid_wall & cleared_live
+                if np.any(restored_core):
+                    wall_occ |= restored_core
+                    free &= (~restored_core)
+                    cleared_live &= (~restored_core)
             legs_occ = legs_occ & (~cleared_live)
 
     if os.path.exists(keepout_pgm):

@@ -41,6 +41,7 @@ MAP_PGM = "/data/maps/map.pgm"
 MAP_RAW_PGM = "/data/maps/map.raw.pgm"
 MAP_DISPLAY_PGM = "/data/maps/map_display.pgm"
 LIVE_ENV_PGM = "/data/maps/map_live_plan.pgm"
+LIVE_ENV_YAML = "/data/maps/map_live_plan.yaml"
 LIVE_ENV_DELTA = "/data/maps/live_env_delta.npy"
 MAP_YAML = "/data/maps/map.yaml"
 KEEPOUT_PGM = "/data/maps/keepout_mask.pgm"
@@ -3255,7 +3256,7 @@ def main():
                     live_arr = np.array(lim.convert("L"))
                 if base_arr.shape == rgb.shape[:2] and live_arr.shape == rgb.shape[:2]:
                     rgb[(base_arr >= 230) & (live_arr < 100)] = (32, 92, 168)
-                    rgb[(base_arr < 100) & (live_arr >= 230)] = (246, 250, 252)
+                    rgb[(base_arr < 230) & (live_arr >= 230)] = (246, 250, 252)
             except Exception:
                 pass
         Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
@@ -3595,7 +3596,7 @@ def main():
                 res = mgr.call_driver("POST", "/internal/live_env/reset", {}, timeout=5.0)
                 if res.get("success"):
                     return res
-            for p in (LIVE_ENV_DELTA, LIVE_ENV_PGM):
+            for p in (LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML):
                 try:
                     if os.path.exists(p):
                         os.remove(p)
