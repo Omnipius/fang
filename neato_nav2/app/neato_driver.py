@@ -3410,7 +3410,7 @@ class NeatoDriver(Node):
                     allow_full_yaw=True,
                     laser_x=lx_off,
                     laser_y=ly_off,
-                    allow_global=True,
+                    allow_global=False,
                 )
             if not res.get("ok"):
                 return {"reseeded": False, **res}
@@ -3490,7 +3490,7 @@ class NeatoDriver(Node):
                     cur_y = ty + s * ox + c * oy
                     cur_yaw = wrap_angle(tyaw + oth)
                     allow_recovery = (abs_vth < 0.12) and ((time.monotonic() - self._last_reseed_ts) >= 2.0)
-                    allow_global = bool(allow_recovery and (int(getattr(self, "_high_err_streak", 0)) >= 2))
+                    allow_global = bool(allow_recovery and self.motion_profile not in ("clean", "edge") and (int(getattr(self, "_high_err_streak", 0)) >= 8))
                     lx_off, ly_off = self._laser_offset()
                     res = self._chamfer_track_step(
                         smap,
@@ -4099,7 +4099,7 @@ class NeatoDriver(Node):
         stall_count = 0
         last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
         last_replan_ts = time.monotonic()
-        last_evt_rejoin_guard = 0.0
+        last_evt_rejoin_guard = (time.monotonic() + 5.0) if (ls_xy and not pts_is_ideal_line) else 0.0
         last_scan_check_ts = self._last_scan_ts
         proactive_blk_streak = 0
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], time.monotonic())
@@ -4348,7 +4348,7 @@ class NeatoDriver(Node):
                         pts_is_ideal_line = False
                         proactive_blk_streak = 0
                         last_replan_ts = now
-                        last_evt_rejoin_guard = now
+                        last_evt_rejoin_guard = now + 4.5
                         self._send_path_to_esp(pts, yaw, has_yaw)
                         continue
                     elif dist_goal < 1.15 and self.motion_profile in ("clean", "edge"):
@@ -4884,15 +4884,22 @@ class NeatoDriver(Node):
 
     def _dock_recover_lost(self, label: str):
         """Re-localize via Chamfer and square up to dock_staging_yaw when dock walls are lost."""
+        if not self.engaged or not self.sock or self.wheel_drops:
+            return
         self._stationary_pose_fix(label=label, wait_timeout=5.5)
-        if abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.15:
+        if not self.engaged or not self.sock or self.wheel_drops:
+            return
+        dyaw = wrap_angle(self.dock_staging_yaw - float(self.amcl_pose[2]))
+        if abs(dyaw) > 0.15:
             self.rotate_done_ev.clear()
-            self._send_line(f"#ROTATE {self.dock_staging_yaw:.4f}")
+            self._send_line(f"#ROTATE_REL {dyaw:.4f}")
             self.rotate_done_ev.wait(timeout=6.0)
             time.sleep(0.2)
 
     def _dock_sidestep_and_trim(self, m: dict, y_err: float, max_step_m: float = 0.35):
         """Sidestep laterally by y_err and re-trim heading parallel to the dock side wall."""
+        if not self.engaged or not self.sock or self.wheel_drops:
+            return None
         turn = (-math.pi / 2.0) if y_err > 0.0 else (math.pi / 2.0)
         step_mm = int(min(max_step_m, abs(y_err)) * 1000)
         if step_mm < 10:
@@ -4901,14 +4908,22 @@ class NeatoDriver(Node):
         self.rotate_done_ev.clear()
         self._send_line(f"#ROTATE_REL {turn:.4f}")
         self.rotate_done_ev.wait(timeout=6.0)
+        if not self.engaged or not self.sock or self.wheel_drops:
+            return None
         self.move_done_ev.clear()
         self._send_line(f"#MOVE {step_mm} 80")
         self.move_done_ev.wait(timeout=7.0)
+        if not self.engaged or not self.sock or self.wheel_drops:
+            return None
         self.rotate_done_ev.clear()
         self._send_line(f"#ROTATE_REL {-turn:.4f}")
         self.rotate_done_ev.wait(timeout=6.0)
+        if not self.engaged or not self.sock or self.wheel_drops:
+            return None
         time.sleep(0.2)
         ranges = self._wait_fresh_scan(timeout=5.0)
+        if not self.engaged or not self.sock or self.wheel_drops:
+            return None
         m_new = self._measure_dock_walls(ranges)
         if m_new is None:
             return None
@@ -4921,6 +4936,8 @@ class NeatoDriver(Node):
             self.rotate_done_ev.clear()
             self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
             self.rotate_done_ev.wait(timeout=6.0)
+            if not self.engaged or not self.sock or self.wheel_drops:
+                return None
             time.sleep(0.2)
             ranges = self._wait_fresh_scan(timeout=5.0)
             m = self._measure_dock_walls(ranges)
@@ -4931,8 +4948,23 @@ class NeatoDriver(Node):
         use_side_wall = dock_wall_target > 0.0
         lateral_offsets = (0.0, -0.015, 0.015, -0.028)
         attempts_used = 0
+
+        def _dock_aborted():
+            if not self.engaged or not self.sock or self.wheel_drops:
+                self.get_logger().warning(
+                    f"Dock servo aborted (engaged={self.engaged}, sock={bool(self.sock)}, wheel_drops={self.wheel_drops})"
+                )
+                return True
+            return False
+
+        if _dock_aborted():
+            return False, attempts_used
         self._stationary_pose_fix(label="dock_pre", wait_timeout=5.5)
+        if _dock_aborted():
+            return False, attempts_used
         for attempt in range(len(lateral_offsets)):
+            if _dock_aborted():
+                return False, attempts_used
             attempts_used = attempt + 1
             if attempt == 0 or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.15:
                 rear_vals = [self.last_ranges[d % 360] for d in range(155, 206) if 0.14 <= self.last_ranges[d % 360] <= 5.0]
@@ -4942,17 +4974,25 @@ class NeatoDriver(Node):
                     self.move_done_ev.clear()
                     self._send_line("#MOVE 220 75")
                     self.move_done_ev.wait(timeout=6.0)
+                    if _dock_aborted():
+                        return False, attempts_used
                     time.sleep(0.2)
                 self.rotate_done_ev.clear()
                 self._send_line(f"#ROTATE {self.dock_staging_yaw:.4f}")
                 self.rotate_done_ev.wait(timeout=6.0)
+                if _dock_aborted():
+                    return False, attempts_used
                 time.sleep(0.2)
 
             ranges = self._wait_fresh_scan(timeout=5.0)
+            if _dock_aborted():
+                return False, attempts_used
             m = self._measure_dock_walls(ranges)
             if m is None:
                 self.get_logger().warning(f"Dock attempt {attempts_used}: dock walls LIDAR unavailable (amcl={self.amcl_pose})")
                 self._dock_recover_lost(f"dock_miss_{attempts_used}")
+                if _dock_aborted():
+                    return False, attempts_used
                 continue
 
             eff_target = dock_wall_target + lateral_offsets[attempt]
@@ -4974,12 +5014,18 @@ class NeatoDriver(Node):
                     self.move_done_ev.clear()
                     self._send_line(f"#MOVE {fwd_mm} 90")
                     self.move_done_ev.wait(timeout=7.0)
+                    if _dock_aborted():
+                        return False, attempts_used
                     time.sleep(0.2)
                     ranges = self._wait_fresh_scan(timeout=5.0)
+                    if _dock_aborted():
+                        return False, attempts_used
                     m = self._measure_dock_walls(ranges)
                     if m is None:
                         self.get_logger().warning(f"Dock attempt {attempts_used}: lost walls after back-clearance move")
                         self._dock_recover_lost(f"dock_lost_{attempts_used}")
+                        if _dock_aborted():
+                            return False, attempts_used
                         continue
 
             yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
@@ -4990,25 +5036,35 @@ class NeatoDriver(Node):
                 self.rotate_done_ev.clear()
                 self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
                 self.rotate_done_ev.wait(timeout=6.0)
+                if _dock_aborted():
+                    return False, attempts_used
                 time.sleep(0.2)
                 ranges = self._wait_fresh_scan(timeout=5.0)
+                if _dock_aborted():
+                    return False, attempts_used
                 m = self._measure_dock_walls(ranges)
                 if m is None:
                     self.get_logger().warning(f"Dock attempt {attempts_used}: lost walls after square-up")
                     self._dock_recover_lost(f"dock_lost_{attempts_used}")
+                    if _dock_aborted():
+                        return False, attempts_used
                     continue
 
-            if use_side_wall and m["d_wall"] is not None:
+            if use_side_wall and m["fit_ok"] and m["d_wall"] is not None:
                 for _ss_iter in range(2):
-                    if m is None or m["d_wall"] is None:
+                    if m is None or not m["fit_ok"] or m["d_wall"] is None:
                         break
                     y_err = m["d_wall"] - eff_target
                     if not (0.18 <= m["d_wall"] <= 0.75 and abs(y_err) > 0.014):
                         break
                     m = self._dock_sidestep_and_trim(m, y_err, max_step_m=0.35)
+                if _dock_aborted():
+                    return False, attempts_used
                 if m is None:
                     self.get_logger().warning(f"Dock attempt {attempts_used}: lost walls during sidestep")
                     self._dock_recover_lost(f"dock_lost_{attempts_used}")
+                    if _dock_aborted():
+                        return False, attempts_used
                     continue
 
             if m["dist_to_contacts"] > 0.46:
@@ -5017,24 +5073,36 @@ class NeatoDriver(Node):
                 self.move_done_ev.clear()
                 self._send_line(f"#MOVE -{bak_mm} 45")
                 self.move_done_ev.wait(timeout=7.0)
+                if _dock_aborted():
+                    return False, attempts_used
                 time.sleep(0.2)
                 ranges = self._wait_fresh_scan(timeout=5.0)
+                if _dock_aborted():
+                    return False, attempts_used
                 m = self._measure_dock_walls(ranges)
                 if m is None:
                     self.get_logger().warning(f"Dock attempt {attempts_used}: lost walls after standoff back-in")
                     self._dock_recover_lost(f"dock_lost_{attempts_used}")
+                    if _dock_aborted():
+                        return False, attempts_used
                     continue
                 yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
                 if use_side_wall and m["fit_ok"] and 0.020 < abs(yaw_err_wall) < 0.55:
                     self.rotate_done_ev.clear()
                     self._send_line(f"#ROTATE_REL {-yaw_err_wall:.4f}")
                     self.rotate_done_ev.wait(timeout=6.0)
+                    if _dock_aborted():
+                        return False, attempts_used
                     time.sleep(0.2)
                     ranges = self._wait_fresh_scan(timeout=5.0)
+                    if _dock_aborted():
+                        return False, attempts_used
                     m = self._measure_dock_walls(ranges)
                     if m is None:
                         self.get_logger().warning(f"Dock attempt {attempts_used}: lost walls after standoff trim")
                         self._dock_recover_lost(f"dock_lost_{attempts_used}")
+                        if _dock_aborted():
+                            return False, attempts_used
                         continue
             elif m["dist_to_contacts"] < 0.22:
                 fwd_mm = int((0.34 - m["dist_to_contacts"]) * 1000)
@@ -5042,21 +5110,31 @@ class NeatoDriver(Node):
                 self.move_done_ev.clear()
                 self._send_line(f"#MOVE {fwd_mm} 80")
                 self.move_done_ev.wait(timeout=7.0)
+                if _dock_aborted():
+                    return False, attempts_used
                 time.sleep(0.2)
                 ranges = self._wait_fresh_scan(timeout=5.0)
+                if _dock_aborted():
+                    return False, attempts_used
                 m = self._measure_dock_walls(ranges)
                 if m is None:
                     self.get_logger().warning(f"Dock attempt {attempts_used}: lost walls after standoff pull-out")
                     self._dock_recover_lost(f"dock_lost_{attempts_used}")
+                    if _dock_aborted():
+                        return False, attempts_used
                     continue
 
-            if use_side_wall and m["d_wall"] is not None:
+            if use_side_wall and m["fit_ok"] and m["d_wall"] is not None:
                 y_err = m["d_wall"] - eff_target
                 if 0.18 <= m["d_wall"] <= 0.75 and abs(y_err) > 0.015:
                     m = self._dock_sidestep_and_trim(m, y_err, max_step_m=0.15)
+                    if _dock_aborted():
+                        return False, attempts_used
                     if m is None:
                         self.get_logger().warning(f"Dock attempt {attempts_used}: lost walls during fine sidestep")
                         self._dock_recover_lost(f"dock_lost_{attempts_used}")
+                        if _dock_aborted():
+                            return False, attempts_used
                         continue
 
             if not m["fit_ok"] and abs(wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)) > 0.30:
@@ -5064,6 +5142,8 @@ class NeatoDriver(Node):
                     f"Dock attempt {attempts_used}: aborting backup with poor wall fit (yaw={m['wall_yaw']:+.3f})"
                 )
                 self._dock_recover_lost(f"dock_lost_{attempts_used}")
+                if _dock_aborted():
+                    return False, attempts_used
                 continue
 
             dist_to_contacts = m["dist_to_contacts"]
