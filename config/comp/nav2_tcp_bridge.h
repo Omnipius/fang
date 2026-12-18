@@ -319,6 +319,9 @@ inline uint32_t obstacle_cooldown_ms = 0;
 inline float wall_sensor_mm = -1.0f;
 inline float prev_edge_gap_m = -1.0f;
 inline float edge_psi_trim = 0.0f;
+inline float edge_hold_rem_m = 0.0f;
+inline float edge_hold_ox = 0.0f;
+inline float edge_hold_oy = 0.0f;
 inline uint32_t wall_sensor_ms = 0;
 inline int desired_vac_pct = 0;
 inline int desired_brush_rpm = 0;
@@ -608,6 +611,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   v_cmd = 0.0f;
   w_cmd = 0.0f;
   ctrl_mode = MODE_IDLE;
+  edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
@@ -657,6 +661,7 @@ inline void soft_stop_wheels(esphome::uart::UARTComponent *uart) {
 inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR, int spd) {
   clear_aux();
   ctrl_mode = MODE_IDLE;
+  edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   pending_motor_update = false;
   wheels_moving = false;
@@ -680,6 +685,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
     uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
   }
   ctrl_mode = MODE_IDLE;
+  edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
@@ -809,6 +815,7 @@ inline void reset_auto_state() {
   wall_sensor_mm = -1.0f;
   prev_edge_gap_m = -1.0f;
   edge_psi_trim = 0.0f;
+  edge_hold_rem_m = 0.0f;
   wall_sensor_ms = 0;
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
@@ -1684,13 +1691,16 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
   float rear_cx = -(d_rear_r - d_half_w);
   if (rear_cx > 0.0f) rear_cx = 0.0f;
   if (lx >= rear_cx) {
+    constexpr float CORNER_R = 0.018f;
+    float fx_in = fx - CORNER_R;
+    float hw_in = half_w_eff - CORNER_R;
     float ay = fabsf(ly);
-    float dx = lx - fx;
-    float dy = ay - half_w_eff;
+    float dx = lx - fx_in;
+    float dy = ay - hw_in;
     if (dx <= 0.0f && dy <= 0.0f) {
-      return fmaxf(dx, dy);
+      return fmaxf(dx, dy) - CORNER_R;
     }
-    return hypotf(fmaxf(0.0f, dx), fmaxf(0.0f, dy));
+    return hypotf(fmaxf(0.0f, dx), fmaxf(0.0f, dy)) - CORNER_R;
   }
   return hypotf(lx - rear_cx, ly) - half_w_eff;
 }
@@ -1778,7 +1788,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       move_last_prog_m = traveled;
       move_stall_ms = now_ms;
     }
-    if (rem <= 0.015f) {
+    float move_tol = (move_target_m <= 0.15f) ? 0.006f : 0.015f;
+    if (rem <= move_tol) {
       ctrl_mode = MODE_IDLE;
       soft_stop = true;
       last_analog_ms = 0;
@@ -1828,7 +1839,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       horizon_s = fminf(1.2f, fmaxf(0.05f, t_est * 0.85f));
       if (last_lds_ms > 0 && (now_ms - last_lds_ms < (lds_tap_active ? 1200u : 2500u))) {
         if ((!rotate_is_rel || fabsf(yaw_err) > 0.30f) &&
-            eval_arc_clearance(0.0f, w_t, d_half_w, 0.50f) < 0.012f &&
+            eval_arc_clearance(0.0f, w_t, d_half_w, 0.50f) < 0.006f &&
             eval_arc_clearance(-0.065f, 0.0f, d_half_w, 0.45f) >= 0.020f) {
           v_t = -0.065f;
           w_t = 0.0f;
@@ -2020,6 +2031,12 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           float max_fwd_w = is_clean_mode ? 0.55f : 0.65f;
           w_t = clampf(v_t * kappa, -max_fwd_w, max_fwd_w);
           float front_box_x = 9.9f;
+          if (edge_hold_rem_m > 0.0f) {
+            float dh = hypotf(odom_x - edge_hold_ox, odom_y - edge_hold_oy);
+            edge_hold_ox = odom_x;
+            edge_hold_oy = odom_y;
+            edge_hold_rem_m = fmaxf(0.0f, edge_hold_rem_m - dh);
+          }
           if (motion_profile == PROFILE_EDGE) {
             bool fr_intrude = false;
             int fr_intrude_hits = 0;
@@ -2131,7 +2148,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 float ang = deg * (3.14159265f / 180.0f);
                 float px_raw = r * cosf(ang);
                 float py_raw = r * sinf(ang);
-                if (px_raw > 0.05f && py_raw >= -(d_half_w - 0.004f) && py_raw <= (d_half_w + 0.010f)) {
+                float fb_right_y = (px_raw > 0.14f) ? -(d_half_w - 0.022f) : -(d_half_w - 0.004f);
+                if (px_raw > 0.05f && py_raw >= fb_right_y && py_raw <= (d_half_w + 0.010f)) {
                   bool on_right_wall = (has_lds_wall && py_raw < -0.05f && ((-py_raw) >= (fit_ry_zero + fit_slope * px_raw) - 0.025f));
                   if (!on_right_wall && px_raw < front_box_x) front_box_x = px_raw;
                 }
@@ -2182,7 +2200,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               v_t = fminf(v_t, v_corner_cap);
               if (ir_valid) {
                 float gap_m = fmaxf(0.0f, (wall_sensor_mm - wall_sensor_zero_mm) * 0.001f);
-                float psi_des = (gap_m < 0.016f) ? clampf(4.5f * (0.016f - gap_m), 0.0f, 0.16f) : 0.0f;
+                float psi_des = (gap_m < 0.011f) ? clampf(5.0f * (0.011f - gap_m), 0.0f, 0.16f) : 0.0f;
                 w_t = clampf(2.0f * wrap_angle(psi_des - eff_psi), -0.06f, 0.20f);
                 prev_edge_gap_m = gap_m;
               } else {
@@ -2194,7 +2212,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 v_t = fminf(v_t, 0.075f);
               }
             } else if (!approaching_corner && d_goal > 0.07f && fabsf(herr) < 0.55f && wall_aligned_edge && front_box_x > (turret_to_front_m() + 0.045f)) {
-              constexpr float TARGET_GAP_M = 0.018f;
+              constexpr float TARGET_GAP_M = 0.012f;
+              bool suppress_wall_pull = (edge_hold_rem_m > 0.0f) || (cte > 0.08f && w_t > 0.02f);
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= fmaxf(0.0f, wall_sensor_zero_mm - 12.0f) &&
                                wall_sensor_mm <= (wall_sensor_zero_mm + 165.0f));
@@ -2209,49 +2228,53 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     : raw_gap_m;
                 prev_edge_gap_m = gap_m;
                 float raw_err = gap_m - TARGET_GAP_M;
-                float gap_err = (fabsf(raw_err) < 0.003f)
+                float gap_err = (fabsf(raw_err) < 0.002f)
                     ? 0.0f
-                    : ((raw_err > 0.0f) ? (raw_err - 0.003f) : (raw_err + 0.003f));
+                    : ((raw_err > 0.0f) ? (raw_err - 0.002f) : (raw_err + 0.002f));
                 float psi_des;
+                float psi_arc_cap = 0.26f;
                 if (gap_err >= 0.0f) {
-                  float base_p = clampf(atan2f(2.4f * gap_err, 1.0f), 0.0f, 0.22f);
-                  float psi_corner = (has_lds_wall && lds_center_gap_m > 0.035f && lds_right_gap_m >= 0.020f && !fr_step_ahead && !fr_intrude)
-                      ? asinf(clampf((lds_center_gap_m - 0.028f) / (1.8f * d_front_x), 0.0f, 0.26f))
+                  float eff_center_gap = has_lds_wall ? lds_center_gap_m : gap_m;
+                  float base_p = clampf(atan2f(3.2f * gap_err, 1.0f), 0.0f, 0.24f);
+                  psi_arc_cap = asinf(clampf((eff_center_gap - 0.012f) / (1.35f * d_front_x), 0.0f, 0.26f));
+                  float psi_arc = (!fr_step_ahead && !fr_intrude && gap_m > 0.025f && eff_center_gap > 0.024f)
+                      ? (0.85f * psi_arc_cap)
                       : 0.0f;
-                  psi_des = -fmaxf(base_p, psi_corner);
+                  psi_des = -fminf(fmaxf(base_p, psi_arc), fmaxf(base_p, psi_arc_cap));
                 } else {
-                  psi_des = clampf(atan2f(-3.2f * gap_err, 1.0f), 0.0f, 0.16f);
+                  psi_des = clampf(atan2f(-4.5f * gap_err, 1.0f), 0.0f, 0.18f);
                 }
                 bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_max_age_ms));
-                if (!(lds_fresh && !has_lds_wall) && !fr_intrude && !fr_step_ahead && gap_m < 0.055f) {
+                if (!suppress_wall_pull && !(lds_fresh && !has_lds_wall) && !fr_intrude && !fr_step_ahead && gap_m < 0.030f) {
                   float dt_e = clampf(dt, 0.02f, 0.25f);
                   if (gap_err > 0.0f) {
-                    edge_psi_trim = clampf(edge_psi_trim - 0.14f * gap_err * dt_e, -0.06f, 0.04f);
+                    edge_psi_trim = clampf(edge_psi_trim - 0.24f * gap_err * dt_e, -0.08f, 0.04f);
                   } else if (gap_err < 0.0f) {
-                    edge_psi_trim = clampf(edge_psi_trim - 0.40f * gap_err * dt_e, -0.06f, 0.04f);
+                    edge_psi_trim = clampf(edge_psi_trim - 0.35f * gap_err * dt_e, -0.08f, 0.04f);
                   }
-                  if (gap_m < 0.015f && edge_psi_trim < 0.0f) {
+                  if (gap_m < 0.011f && edge_psi_trim < 0.0f) {
                     edge_psi_trim *= 0.80f;
                   }
                 } else {
                   edge_psi_trim = 0.0f;
                 }
-                float psi_cmd = clampf(psi_des + edge_psi_trim, -0.28f, 0.20f);
-                float w_in_lim = (has_lds_wall && lds_center_gap_m > 0.050f && lds_right_gap_m >= 0.020f && !fr_step_ahead && !fr_intrude) ? -0.24f : -0.18f;
-                float w_wall = clampf(1.5f * wrap_angle(psi_cmd - eff_psi), w_in_lim, 0.24f);
-                if (lds_fresh && !has_lds_wall) {
+                float psi_in_max = (gap_m > 0.025f) ? fmaxf(0.04f, psi_arc_cap) : 0.26f;
+                float psi_cmd = clampf(psi_des + edge_psi_trim, -psi_in_max, 0.22f);
+                float w_in_lim = (!fr_step_ahead && !fr_intrude && gap_m > 0.025f) ? -0.28f : -0.20f;
+                float w_wall = clampf(1.8f * wrap_angle(psi_cmd - eff_psi), w_in_lim, 0.26f);
+                if (suppress_wall_pull || (lds_fresh && !has_lds_wall)) {
                   if (fr_intrude) {
                     w_t = fmaxf(w_t, w_intr);
                     v_t = fminf(v_t, 0.075f);
                   } else if (fr_step_ahead) {
                     w_t = fmaxf(w_t, w_step);
                     v_t = fminf(v_t, 0.080f);
-                  } else if (gap_m < 0.008f) {
-                    w_t = fmaxf(w_t, 0.10f);
+                  } else if (gap_m < 0.007f) {
+                    w_t = fmaxf(w_t, 0.12f);
                     v_t = fminf(v_t, 0.08f);
-                  } else if (gap_err < 0.0f) {
+                  } else if (gap_err < 0.0f && (!suppress_wall_pull || gap_m < 0.010f)) {
                     w_t = fmaxf(w_t, w_wall);
-                    if (gap_m < 0.014f) v_t = fminf(v_t, 0.095f);
+                    if (gap_m < 0.011f) v_t = fminf(v_t, 0.095f);
                   }
                 } else {
                   if (fr_intrude) {
@@ -2260,16 +2283,16 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                   } else if (fr_step_ahead) {
                     w_wall = fmaxf(w_wall, w_step);
                     v_t = fminf(v_t, 0.080f);
-                  } else if (gap_m < 0.008f) {
-                    w_wall = fmaxf(w_wall, 0.10f);
+                  } else if (gap_m < 0.007f) {
+                    w_wall = fmaxf(w_wall, 0.12f);
                     v_t = fminf(v_t, 0.08f);
-                  } else if (gap_m < 0.014f) {
+                  } else if (gap_m < 0.011f) {
                     v_t = fminf(v_t, 0.095f);
                   }
                   if (cte <= 0.25f) {
                     w_t = w_wall;
                   } else {
-                    w_t = clampf(0.55f * w_t + 0.45f * w_wall, -0.30f, 0.30f);
+                    w_t = clampf(0.55f * w_t + 0.45f * w_wall, -0.34f, 0.34f);
                   }
                 }
                 v_t = clampf(v_t, 0.06f, EDGE_MAX_LIN_VEL);
@@ -2480,7 +2503,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   float dv_max = MAX_LIN_ACCEL * dt;
   float dw_max = MAX_ANG_ACCEL * dt;
   if ((side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ||
-      (motion_profile == PROFILE_EDGE && w_t > w_cmd && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.014f)) {
+      (motion_profile == PROFILE_EDGE && w_t > w_cmd && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.011f)) {
     dw_max = (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ? (1.25f * dt) : (0.75f * dt);
   }
   v_cmd += clampf(v_t - v_cmd, -dv_max, dv_max);
@@ -2610,12 +2633,14 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#PROFILE TRANSIT") {
     motion_profile = PROFILE_TRANSIT;
+    edge_hold_rem_m = 0.0f;
     last_motion_ms = esphome::millis();
     emit_frame("#ACK PROFILE TRANSIT\x1A");
     return;
   }
   if (line == "#PROFILE CLEAN") {
     motion_profile = PROFILE_CLEAN;
+    edge_hold_rem_m = 0.0f;
     last_motion_ms = esphome::millis();
     emit_frame("#ACK PROFILE CLEAN\x1A");
     return;
@@ -2624,8 +2649,20 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     motion_profile = PROFILE_EDGE;
     prev_edge_gap_m = -1.0f;
     edge_psi_trim = 0.0f;
+    edge_hold_rem_m = 0.0f;
     last_motion_ms = esphome::millis();
     emit_frame("#ACK PROFILE EDGE\x1A");
+    return;
+  }
+  if (starts_with(line, "#EDGE_HOLD ")) {
+    float d = 0.0f;
+    if (sscanf(line.c_str() + 11, "%f", &d) == 1) {
+      edge_hold_rem_m = clampf(d, 0.0f, 2.0f);
+      edge_hold_ox = odom_x;
+      edge_hold_oy = odom_y;
+      last_motion_ms = esphome::millis();
+      emit_frame("#ACK EDGE_HOLD\x1A");
+    }
     return;
   }
   if (starts_with(line, "#GEOM ")) {
@@ -2672,6 +2709,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     last_motion_ms = esphome::millis();
     stop_wheels_only(uart);
     ctrl_mode = MODE_IDLE;
+    edge_hold_rem_m = 0.0f;
     rotating_in_place = false;
     edge_corner_turning = false;
     edge_backoff_until_ms = 0;

@@ -1957,10 +1957,16 @@ class CleanMissionRunner:
                                             {"target_gap_m": 0.012, "max_creep_m": 0.095},
                                             timeout=8.0,
                                         )
-                                        crept_m = float(cr.get("crept_m") or 0.0) if cr.get("success") else 0.0
-                                        if crept_m > 0.0:
-                                            orig_b = abs(float(ring[ei + 1].get("dist_m", 0.10)))
-                                            ring[ei + 1] = {**ring[ei + 1], "dist_m": round(min(0.15, orig_b + crept_m), 3)}
+                                        if cr.get("success") and cr.get("recommended_back_m") is not None:
+                                            ring[ei + 1] = {
+                                                **ring[ei + 1],
+                                                "dist_m": round(max(0.035, min(0.090, float(cr["recommended_back_m"]))), 3),
+                                            }
+                                        else:
+                                            crept_m = float(cr.get("crept_m") or 0.0) if cr.get("success") else 0.0
+                                            if crept_m > 0.0:
+                                                orig_b = abs(float(ring[ei + 1].get("dist_m", 0.065)))
+                                                ring[ei + 1] = {**ring[ei + 1], "dist_m": round(min(0.095, max(0.060, orig_b + crept_m * 0.5)), 3)}
                                     elif ("action" not in ewp) and ewp.get("corner") in ("inside", "outside"):
                                         cm = self.mgr.call_driver(
                                             "POST",
@@ -3682,7 +3688,54 @@ def main():
             return {"success": True, "message": "Live environment overlay cleared"}
         return web.json_response(await run_bg(do_reset))
 
+    async def h_map_patch_cells(request):
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        patches = data.get("patches") or []
+        include_raw = bool(data.get("include_raw", False))
+        if not isinstance(patches, list) or not patches:
+            return web.json_response({"error": "patches list required"}, status=400)
+
+        def do_patch():
+            targets = [MAP_PGM]
+            if os.path.exists(MAP_DISPLAY_PGM):
+                targets.append(MAP_DISPLAY_PGM)
+            if include_raw and os.path.exists(MAP_RAW_PGM):
+                targets.append(MAP_RAW_PGM)
+            changed = {}
+            for path in targets:
+                if not os.path.exists(path):
+                    continue
+                with Image.open(path) as im:
+                    arr = np.array(im.convert("L"), dtype=np.uint8)
+                h, w = arr.shape
+                for p in patches:
+                    r0 = max(0, int(p["r0"]))
+                    r1 = min(h, int(p["r1"]))
+                    c0 = max(0, int(p["c0"]))
+                    c1 = min(w, int(p["c1"]))
+                    val = max(0, min(255, int(p["val"])))
+                    if r0 < r1 and c0 < c1:
+                        arr[r0:r1, c0:c1] = val
+                tmp_p = f"{path}.tmp.{os.getpid()}.pgm"
+                Image.fromarray(arr, mode="L").save(tmp_p, format="PPM")
+                os.replace(tmp_p, path)
+                changed[os.path.basename(path)] = f"{w}x{h}"
+            for lp in (LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML):
+                try:
+                    if os.path.exists(lp):
+                        os.remove(lp)
+                except Exception:
+                    pass
+            rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, MAP_PGM)
+            return {"success": True, "patched": changed, "room_count": len(rooms)}
+
+        return web.json_response(await run_bg(do_patch))
+
     app.router.add_post("/api/map/reset_live_env", h_map_reset_live_env)
+    app.router.add_post("/api/map/patch_cells", h_map_patch_cells)
     app.router.add_post("/api/map/restore_raw", h_map_restore_raw)
     app.router.add_post("/api/mapping/start", h_map_start)
     app.router.add_post("/api/mapping/save", h_map_save)

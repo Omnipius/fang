@@ -733,11 +733,11 @@ def d_shape_min_clearance_m(
     if rear_cx > 0.0:
         rear_cx = 0.0
     pts_local = [
-        (d_front_x, d_half_w),
+        (d_front_x - 0.0053, d_half_w - 0.0053),
         (d_front_x, 0.5 * d_half_w),
         (d_front_x, 0.0),
         (d_front_x, -0.5 * d_half_w),
-        (d_front_x, -d_half_w),
+        (d_front_x - 0.0053, -(d_half_w - 0.0053)),
         (0.0, d_half_w),
         (0.0, -d_half_w),
     ]
@@ -889,9 +889,9 @@ def _expand_kinematic_edge_waypoints(
                 if d_shape_min_clearance_m(tx, ty, yaw_in, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r) >= 0.008:
                     px, py = tx, ty
                     break
-            max_back = max(0.06, min(0.16, l_in - 0.10))
-            best_back = min(0.10, max_back)
-            for cand_b in (0.10, 0.12, 0.14, 0.16):
+            max_back = max(0.055, min(0.120, l_in - 0.08))
+            best_back = min(0.065, max_back)
+            for cand_b in (0.065, 0.075, 0.085, 0.100, 0.120):
                 if cand_b > max_back + 1e-4:
                     continue
                 bx, by = px - cand_b * ux_in, py - cand_b * uy_in
@@ -903,12 +903,29 @@ def _expand_kinematic_edge_waypoints(
             expanded.append(mk_wp(p_cur, px, py, yaw_in, "edge", "drive", corner="inside", next_yaw=round(yaw_out, 3)))
             expanded.append(mk_wp(p_cur, bx, by, yaw_in, "edge_rev", "reverse", dist_m=round(best_back, 3)))
             expanded.append(mk_wp(p_cur, bx, by, yaw_out, "edge", "rotate"))
-            reeng_s = max(0.55, 4.2 * best_back)
-            if l_out >= reeng_s + 0.18:
+            reeng_s = max(0.22, min(0.32, 3.2 * best_back))
+            if l_out >= reeng_s + 0.12:
+                lat_x = bx - px
+                lat_y = by - py
+                par = lat_x * ux_out + lat_y * uy_out
+                lat_x -= par * ux_out
+                lat_y -= par * uy_out
+                mx = px + 0.45 * reeng_s * ux_out + 0.35 * lat_x
+                my = py + 0.45 * reeng_s * uy_out + 0.35 * lat_y
                 rx, ry = px + reeng_s * ux_out, py + reeng_s * uy_out
+                mc_r = int(round((h - 1) - (my - oy) / res))
+                mc_c = int(round((mx - ox) / res))
                 rc_r = int(round((h - 1) - (ry - oy) / res))
                 rc_c = int(round((rx - ox) / res))
                 if 0 <= rc_r < h and 0 <= rc_c < w and bool(edge_safe[rc_r, rc_c]):
+                    if (
+                        math.hypot(lat_x, lat_y) >= 0.04
+                        and 0 <= mc_r < h
+                        and 0 <= mc_c < w
+                        and bool(edge_safe[mc_r, mc_c])
+                        and d_shape_min_clearance_m(mx, my, yaw_out, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r) >= 0.008
+                    ):
+                        expanded.append(mk_wp(p_cur, mx, my, yaw_out, "edge_reengage", "drive"))
                     expanded.append(mk_wp(p_cur, rx, ry, yaw_out, "edge_reengage", "drive"))
             elif i + 1 < end_idx:
                 lat_x = bx - px
@@ -918,7 +935,7 @@ def _expand_kinematic_edge_waypoints(
                 lat_y -= par * uy_out
                 lat_d = math.hypot(lat_x, lat_y)
                 if lat_d >= 0.04:
-                    max_close = max(0.0, (l_out - 0.25) * 0.18)
+                    max_close = max(0.0, (l_out - 0.18) * 0.32)
                     keep_frac = max(0.0, (lat_d - max_close) / lat_d)
                     nx_eff = float(work_wps[i + 1]["x"]) + lat_x * keep_frac
                     ny_eff = float(work_wps[i + 1]["y"]) + lat_y * keep_frac

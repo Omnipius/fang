@@ -162,7 +162,7 @@ class SimConfig:
     max_ang_accel: float = 0.42
     dt: float = 0.10
 
-    firmware_version: str = "alpha71"  # "alpha68", "alpha69", "alpha71", "alpha80", "alpha83", or "alpha86"
+    firmware_version: str = "alpha71"  # "alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86", or "alpha87"
     driver_legacy_proactive: bool = False  # True simulates alpha.68 proactive scan filter
 
     # Unmapped physical world perturbations:
@@ -481,6 +481,9 @@ class VirtualEspController:
         self.wall_sensor_mm = 255.0
         self.prev_edge_gap_m = -1.0
         self.edge_psi_trim = 0.0
+        self.edge_hold_rem_m = 0.0
+        self.edge_hold_ox = 0.0
+        self.edge_hold_oy = 0.0
         self.motion_profile = "transit"
         self.rotating_in_place = False
 
@@ -524,8 +527,9 @@ class VirtualEspController:
         angle_err_68 = 0.0
 
         if self.has_lds:
-            if self.cfg.firmware_version in ("alpha80", "alpha83", "alpha86"):
-                is_86 = (self.cfg.firmware_version == "alpha86")
+            if self.cfg.firmware_version in ("alpha80", "alpha83", "alpha86", "alpha87"):
+                is_86 = (self.cfg.firmware_version in ("alpha86", "alpha87"))
+                is_87 = (self.cfg.firmware_version == "alpha87")
                 lat_off = 0.0135
                 rw_pts = []
                 use_full = self.lds_ranges is not None and len(self.lds_ranges) == 360
@@ -606,7 +610,8 @@ class VirtualEspController:
                         ang = (idx_d * 5.0 + 2.5) * (math.pi / 180.0)
                     px_raw = r * math.cos(ang)
                     py_raw = r * math.sin(ang)
-                    if self.cfg.firmware_version in ("alpha83", "alpha86") and px_raw > 0.05 and -(d_half_w - 0.004) <= py_raw <= (d_half_w + 0.010):
+                    fb_ry = -(d_half_w - 0.022) if (self.cfg.firmware_version == "alpha87" and px_raw > 0.14) else -(d_half_w - 0.004)
+                    if self.cfg.firmware_version in ("alpha83", "alpha86", "alpha87") and px_raw > 0.05 and fb_ry <= py_raw <= (d_half_w + 0.010):
                         on_right_wall = has_lds_wall and py_raw < -0.05 and ((-py_raw) >= (fit_ry_zero + fit_slope * px_raw) - 0.025)
                         if not on_right_wall and px_raw < front_box_x:
                             front_box_x = px_raw
@@ -631,7 +636,7 @@ class VirtualEspController:
                             fr_step_hits += 1
                             if fr_step_hits >= 2:
                                 fr_step_ahead = True
-                                if self.cfg.firmware_version not in ("alpha83", "alpha86"):
+                                if self.cfg.firmware_version not in ("alpha83", "alpha86", "alpha87"):
                                     break
                 if is_86:
                     near_end_wall = (along_rem <= 0.52 or d_goal <= 0.52 or front_box_x <= (t_front + 0.32))
@@ -838,8 +843,9 @@ class VirtualEspController:
                 self.prev_edge_gap_m = -1.0
             return vt, wt
 
-        if self.cfg.firmware_version in ("alpha80", "alpha83", "alpha86"):
-            is_86 = (self.cfg.firmware_version == "alpha86")
+        if self.cfg.firmware_version in ("alpha80", "alpha83", "alpha86", "alpha87"):
+            is_86 = (self.cfg.firmware_version in ("alpha86", "alpha87"))
+            is_87 = (self.cfg.firmware_version == "alpha87")
             eff_psi = theta_wall if has_lds_wall else psi_wall
             w_intr = _clamp(2.0 * _wrap_angle(0.22 - eff_psi), 0.0, 0.24) if is_86 else 0.26
             w_step = _clamp(1.8 * _wrap_angle(0.16 - eff_psi), 0.0, 0.18) if is_86 else 0.24
@@ -852,7 +858,9 @@ class VirtualEspController:
                     vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
                 if ir_valid:
                     gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
-                    psi_des = _clamp(4.5 * (0.016 - gap_m), 0.0, 0.16) if gap_m < 0.016 else 0.0
+                    c_lim = 0.011 if is_87 else 0.016
+                    c_g = 5.0 if is_87 else 4.5
+                    psi_des = _clamp(c_g * (c_lim - gap_m), 0.0, 0.16) if gap_m < c_lim else 0.0
                     wt = _clamp(2.0 * _wrap_angle(psi_des - eff_psi), -0.06, 0.20)
                     self.prev_edge_gap_m = gap_m
                 else:
@@ -862,7 +870,8 @@ class VirtualEspController:
                     wt = max(wt, w_intr)
                     vt = min(vt, 0.075)
             elif not approaching_corner and d_goal > 0.07 and abs(herr) < 0.55 and wall_aligned_edge and front_box_x > (t_front + 0.045):
-                target_gap = 0.018
+                target_gap = 0.012 if is_87 else 0.018
+                suppress_wall_pull = is_87 and ((self.edge_hold_rem_m > 0.0) or (cte > 0.08 and wt > 0.02))
                 lds_valid = has_lds_wall and lds_right_gap_m <= 0.22
                 if ir_valid or lds_valid:
                     ir_gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
@@ -874,8 +883,19 @@ class VirtualEspController:
                     gap_m = (0.55 * raw_gap_m + 0.45 * self.prev_edge_gap_m) if self.prev_edge_gap_m >= 0.0 else raw_gap_m
                     self.prev_edge_gap_m = gap_m
                     raw_err = gap_m - target_gap
-                    gap_err = 0.0 if abs(raw_err) < 0.003 else ((raw_err - 0.003) if raw_err > 0.0 else (raw_err + 0.003))
-                    if is_86:
+                    db = 0.002 if is_87 else 0.003
+                    gap_err = 0.0 if abs(raw_err) < db else ((raw_err - db) if raw_err > 0.0 else (raw_err + db))
+                    psi_cap = 0.26
+                    if is_87:
+                        if gap_err >= 0.0:
+                            eff_cg = lds_center_gap_m if has_lds_wall else gap_m
+                            base_p = _clamp(math.atan2(3.2 * gap_err, 1.0), 0.0, 0.24)
+                            psi_cap = math.asin(_clamp((eff_cg - 0.012) / (1.35 * float(self.cfg.d_front_x)), 0.0, 0.26))
+                            psi_arc = (0.85 * psi_cap) if (not fr_step_ahead and not fr_intrude and gap_m > 0.025 and eff_cg > 0.024) else 0.0
+                            psi_des = -min(max(base_p, psi_arc), max(base_p, psi_cap))
+                        else:
+                            psi_des = _clamp(math.atan2(-4.5 * gap_err, 1.0), 0.0, 0.18)
+                    elif is_86:
                         if gap_err >= 0.0:
                             base_p = _clamp(math.atan2(2.4 * gap_err, 1.0), 0.0, 0.22)
                             psi_corner = (
@@ -903,10 +923,17 @@ class VirtualEspController:
                             if gap_err >= 0.0
                             else _clamp(math.atan2(-4.5 * gap_err, 1.0), 0.0, 0.22)
                         )
-                    trim_gap_ok = (gap_m < 0.055) if self.cfg.firmware_version in ("alpha83", "alpha86") else True
-                    if not (self.has_lds and not has_lds_wall) and not fr_intrude and not fr_step_ahead and trim_gap_ok:
+                    trim_gap_ok = (gap_m < 0.030) if is_87 else ((gap_m < 0.055) if self.cfg.firmware_version in ("alpha83", "alpha86") else True)
+                    if (not suppress_wall_pull) and (not (self.has_lds and not has_lds_wall)) and not fr_intrude and not fr_step_ahead and trim_gap_ok:
                         dt_e = _clamp(float(self.cfg.dt), 0.02, 0.25)
-                        if is_86:
+                        if is_87:
+                            if gap_err > 0.0:
+                                self.edge_psi_trim = _clamp(self.edge_psi_trim - 0.24 * gap_err * dt_e, -0.08, 0.04)
+                            elif gap_err < 0.0:
+                                self.edge_psi_trim = _clamp(self.edge_psi_trim - 0.35 * gap_err * dt_e, -0.08, 0.04)
+                            if gap_m < 0.011 and self.edge_psi_trim < 0.0:
+                                self.edge_psi_trim *= 0.80
+                        elif is_86:
                             if gap_err > 0.0:
                                 self.edge_psi_trim = _clamp(self.edge_psi_trim - 0.14 * gap_err * dt_e, -0.06, 0.04)
                             elif gap_err < 0.0:
@@ -922,7 +949,12 @@ class VirtualEspController:
                                 self.edge_psi_trim = 0.0
                     else:
                         self.edge_psi_trim = 0.0
-                    if is_86:
+                    if is_87:
+                        psi_in_max = max(0.04, psi_cap) if gap_m > 0.025 else 0.26
+                        psi_cmd = _clamp(psi_des + self.edge_psi_trim, -psi_in_max, 0.22)
+                        w_in_lim = -0.28 if (not fr_step_ahead and not fr_intrude and gap_m > 0.025) else -0.20
+                        w_wall = _clamp(1.8 * _wrap_angle(psi_cmd - eff_psi), w_in_lim, 0.26)
+                    elif is_86:
                         psi_cmd = _clamp(psi_des + self.edge_psi_trim, -0.28, 0.20)
                         w_in_lim = -0.24 if (has_lds_wall and lds_center_gap_m > 0.050 and lds_right_gap_m >= 0.020 and not fr_step_ahead and not fr_intrude) else -0.18
                         w_wall = _clamp(1.5 * _wrap_angle(psi_cmd - eff_psi), w_in_lim, 0.24)
@@ -933,20 +965,22 @@ class VirtualEspController:
                     else:
                         psi_cmd = _clamp(psi_des + self.edge_psi_trim, -0.22, 0.22)
                         w_wall = _clamp(2.0 * _wrap_angle(psi_cmd - eff_psi), -0.22, 0.24)
-                    peel_w = 0.10 if is_86 else 0.12
-                    if self.has_lds and not has_lds_wall:
+                    peel_w = 0.12 if is_87 else (0.10 if is_86 else 0.12)
+                    close_peel = 0.007 if is_87 else 0.008
+                    close_slow = 0.011 if is_87 else 0.014
+                    if suppress_wall_pull or (self.has_lds and not has_lds_wall):
                         if fr_intrude:
                             wt = max(wt, w_intr)
                             vt = min(vt, 0.075)
                         elif fr_step_ahead:
                             wt = max(wt, w_step)
                             vt = min(vt, 0.080)
-                        elif gap_m < 0.008:
+                        elif gap_m < close_peel:
                             wt = max(wt, peel_w)
                             vt = min(vt, 0.08)
-                        elif gap_err < 0.0:
+                        elif gap_err < 0.0 and ((not suppress_wall_pull) or gap_m < 0.010):
                             wt = max(wt, w_wall)
-                            if gap_m < 0.014:
+                            if gap_m < close_slow:
                                 vt = min(vt, 0.095)
                     else:
                         if fr_intrude:
@@ -955,12 +989,12 @@ class VirtualEspController:
                         elif fr_step_ahead:
                             w_wall = max(w_wall, w_step)
                             vt = min(vt, 0.080)
-                        elif gap_m < 0.008:
+                        elif gap_m < close_peel:
                             w_wall = max(w_wall, peel_w)
                             vt = min(vt, 0.08)
-                        elif gap_m < 0.014:
+                        elif gap_m < close_slow:
                             vt = min(vt, 0.095)
-                        wt = w_wall if cte <= 0.25 else _clamp(0.55 * wt + 0.45 * w_wall, -0.30, 0.30)
+                        wt = w_wall if cte <= 0.25 else _clamp(0.55 * wt + 0.45 * w_wall, -0.34, 0.34)
                     vt = _clamp(vt, 0.06, 0.09)
                 else:
                     self.prev_edge_gap_m = -1.0
@@ -1064,11 +1098,11 @@ class VirtualEspController:
         lat_err = -(gx - mx) * fy_w + (gy - my) * fx_w
         edge_plane_reached = (
             edge_wall_leg and wall_aligned
-            and along_rem <= (0.012 if self.cfg.firmware_version == "alpha86" else 0.035)
+            and along_rem <= (0.012 if self.cfg.firmware_version in ("alpha86", "alpha87") else 0.035)
             and abs(lat_err) <= 0.18 and d_goal <= 0.22
         )
         is_clean = self.motion_profile in ("clean", "edge")
-        if self.cfg.firmware_version == "alpha86":
+        if self.cfg.firmware_version in ("alpha86", "alpha87"):
             arrive_r = 0.020 if (not has_yaw and self.motion_profile == "edge") else (0.040 if (not has_yaw and is_clean) else 0.08)
         else:
             arrive_r = 0.045 if (not has_yaw and is_clean) else 0.08
@@ -1155,6 +1189,11 @@ class VirtualEspController:
         max_w = 0.40 if is_clean else 0.50
         wt = _clamp(vt * kappa, -max_w, max_w)
         if self.motion_profile == "edge":
+            if self.edge_hold_rem_m > 0.0:
+                dh = math.hypot(self.plant.odom_x - self.edge_hold_ox, self.plant.odom_y - self.edge_hold_oy)
+                self.edge_hold_ox = self.plant.odom_x
+                self.edge_hold_oy = self.plant.odom_y
+                self.edge_hold_rem_m = max(0.0, self.edge_hold_rem_m - dh)
             vt, wt = self._edge_wall_control(psi_wall, wall_aligned, along_rem, d_goal, herr, cte, vt, wt)
         return False, vt, wt
 
@@ -1687,7 +1726,8 @@ class VirtualSlugoHarness:
                 break
             traveled = math.hypot(self.plant.odom_x - sx, self.plant.odom_y - sy)
             rem = target - traveled
-            if rem <= 0.015:
+            move_tol = 0.006 if (self.cfg.firmware_version == "alpha87" and target <= 0.15) else 0.015
+            if rem <= move_tol:
                 break
             spd = min(float(speed_mps), max(0.030, 0.45 * rem + 0.020))
             self._step_and_record(direction * spd, 0.0, phase, zid, planned_seg, active_clean)
@@ -1710,6 +1750,7 @@ class VirtualSlugoHarness:
         self.esp.motion_profile = profile
         self.esp.prev_edge_gap_m = -1.0
         self.esp.edge_psi_trim = 0.0
+        self.esp.edge_hold_rem_m = 0.0
         self.esp.rotating_in_place = False
 
         pts = self._build_initial_path(line_start, goal_xy)
@@ -2063,7 +2104,7 @@ def main():
     ap.add_argument("--keepout", default="", help="Optional keepout_mask.pgm")
     ap.add_argument("--zones-json", required=True, help="Path to cleaning_zones JSON")
     ap.add_argument("--zones", default="entryway", help="Comma-separated zone IDs")
-    ap.add_argument("--fw", default="alpha86", choices=["alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86"])
+    ap.add_argument("--fw", default="alpha87", choices=["alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86", "alpha87"])
     ap.add_argument("--legacy-proactive", action="store_true")
     ap.add_argument("--door-offset", action="store_true", help="Add Entryway recessed front-door baseboard rect")
     ap.add_argument("--tree", action="store_true", help="Add unmapped round Christmas tree stand in Living Room")
