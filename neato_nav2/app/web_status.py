@@ -529,7 +529,14 @@ class Nav2Manager:
         return self.call_driver("POST", "/internal/initialpose", {"x": float(x), "y": float(y), "yaw": float(yaw)}, timeout=5.0)
 
     def send_nav_goal(
-        self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None
+        self,
+        x: float,
+        y: float,
+        yaw: float = 0.0,
+        has_yaw: bool = False,
+        goal_id: str = None,
+        line_start: tuple = None,
+        via_points: list = None,
     ) -> dict:
         if not self.is_running():
             return {"success": False, "message": "Engage robot first"}
@@ -539,6 +546,8 @@ class Nav2Manager:
             payload["id"] = goal_id
         if line_start is not None:
             payload["line_start"] = [float(line_start[0]), float(line_start[1])]
+        if via_points:
+            payload["via_points"] = [[float(p[0]), float(p[1])] for p in via_points]
         return self.call_driver("POST", "/internal/navigate", payload, timeout=10.0)
 
     def cancel_nav(self):
@@ -1468,6 +1477,21 @@ class CleanMissionRunner:
         if isinstance(lp, dict) and isinstance(lp.get("zone_plans"), list) and len(lp["zone_plans"]) == len(zone_plans):
             lp["zone_plans"][z_idx] = new_zp
 
+    @staticmethod
+    def _merge_reengage_goal(ring: list, idx: int) -> tuple:
+        """Merge contiguous edge_reengage drive waypoints into one continuous goal via_points list."""
+        wp = ring[idx]
+        if wp.get("phase") != "edge_reengage" or wp.get("action", "drive") != "drive":
+            return idx, None
+        j = idx
+        while j < len(ring) and ring[j].get("phase") == "edge_reengage" and ring[j].get("action", "drive") == "drive":
+            j += 1
+        if j < len(ring) and ring[j].get("phase") == "edge" and ring[j].get("action", "drive") == "drive":
+            return j, [(float(w["x"]), float(w["y"])) for w in ring[idx:j]]
+        target_idx = j - 1
+        via = [(float(w["x"]), float(w["y"])) for w in ring[idx:target_idx]] or None
+        return target_idx, via
+
     def _edge_waypoints_blocked_by_live_env(self, wps: list) -> bool:
         """True if any waypoint in wps lies within 0.10m of newly added obstacles in LIVE_ENV_PGM."""
         if not wps or not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
@@ -1902,26 +1926,43 @@ class CleanMissionRunner:
                                     if not mv.get("success"):
                                         self.mgr.get_logger().warning(f"Edge reverse {ei}/{len(ring) - 1} note: {mv}")
                                 else:
+                                    target_idx, via_pts = self._merge_reengage_goal(ring, ei)
+                                    target_wp = ring[target_idx]
+                                    if target_idx > ei:
+                                        step_done += target_idx - ei
+                                        with self.lock:
+                                            self.wp_index = step_done
+                                            self.message = f"Edging {zname} ({step_done}/{total_steps})"
                                     if did_rc or ei <= 0:
                                         line_s = None
                                     else:
                                         prev_wp = ring[ei - 1]
                                         if prev_wp.get("action") in ("rotate", "reverse"):
-                                            seg_d = max(0.35, math.hypot(ewp["x"] - prev_wp["x"], ewp["y"] - prev_wp["y"]))
-                                            line_s = (ewp["x"] - seg_d * math.cos(ewp["yaw"]), ewp["y"] - seg_d * math.sin(ewp["yaw"]))
+                                            seg_d = max(0.35, math.hypot(target_wp["x"] - prev_wp["x"], target_wp["y"] - prev_wp["y"]))
+                                            line_s = (
+                                                target_wp["x"] - seg_d * math.cos(target_wp["yaw"]),
+                                                target_wp["y"] - seg_d * math.sin(target_wp["yaw"]),
+                                            )
                                         else:
                                             line_s = (prev_wp["x"], prev_wp["y"])
                                     st = ""
-                                    edge_d = math.hypot(ewp["x"] - line_s[0], ewp["y"] - line_s[1]) if line_s else 1.5
+                                    edge_d = math.hypot(target_wp["x"] - line_s[0], target_wp["y"] - line_s[1]) if line_s else 1.5
                                     for e_try in range(2):
-                                        self.mgr.send_nav_goal(ewp["x"], ewp["y"], ewp["yaw"], has_yaw=False, line_start=line_s)
+                                        self.mgr.send_nav_goal(
+                                            target_wp["x"],
+                                            target_wp["y"],
+                                            target_wp["yaw"],
+                                            has_yaw=False,
+                                            line_start=line_s,
+                                            via_points=via_pts,
+                                        )
                                         st = self._wait_nav_done(
                                             timeout_s=max(65.0, min(180.0, edge_d * 22.0 + 35.0)),
                                             tracker=tracker,
                                             allow_eco=True,
                                             vacuum=vacuum,
                                             brush=brush,
-                                            goal_xy=(ewp["x"], ewp["y"]),
+                                            goal_xy=(target_wp["x"], target_wp["y"]),
                                         )
                                         if st == "cancelled":
                                             final_state = "cancelled"
@@ -1948,9 +1989,9 @@ class CleanMissionRunner:
                                         break
                                     if st != "done:4":
                                         self.mgr.get_logger().warning(
-                                            f"Skipping {zname} edge corner {ei}/{len(ring) - 1} ({st})"
+                                            f"Skipping {zname} edge corner {target_idx}/{len(ring) - 1} ({st})"
                                         )
-                                    elif ewp.get("corner") == "inside" and ei + 1 < len(ring) and ring[ei + 1].get("action") == "reverse":
+                                    elif target_wp.get("corner") == "inside" and target_idx + 1 < len(ring) and ring[target_idx + 1].get("action") == "reverse":
                                         cr = self.mgr.call_driver(
                                             "POST",
                                             "/internal/corner_creep",
@@ -1958,29 +1999,31 @@ class CleanMissionRunner:
                                             timeout=8.0,
                                         )
                                         if cr.get("success") and cr.get("recommended_back_m") is not None:
-                                            ring[ei + 1] = {
-                                                **ring[ei + 1],
+                                            ring[target_idx + 1] = {
+                                                **ring[target_idx + 1],
                                                 "dist_m": round(max(0.035, min(0.090, float(cr["recommended_back_m"]))), 3),
                                             }
                                         else:
                                             crept_m = float(cr.get("crept_m") or 0.0) if cr.get("success") else 0.0
                                             if crept_m > 0.0:
-                                                orig_b = abs(float(ring[ei + 1].get("dist_m", 0.065)))
-                                                ring[ei + 1] = {**ring[ei + 1], "dist_m": round(min(0.095, max(0.060, orig_b + crept_m * 0.5)), 3)}
-                                    elif ("action" not in ewp) and ewp.get("corner") in ("inside", "outside"):
+                                                orig_b = abs(float(ring[target_idx + 1].get("dist_m", 0.065)))
+                                                ring[target_idx + 1] = {**ring[target_idx + 1], "dist_m": round(min(0.095, max(0.060, orig_b + crept_m * 0.5)), 3)}
+                                    elif ("action" not in target_wp) and target_wp.get("corner") in ("inside", "outside"):
                                         cm = self.mgr.call_driver(
                                             "POST",
                                             "/internal/corner_maneuver",
                                             {
-                                                "kind": ewp["corner"],
-                                                "next_yaw": ewp["next_yaw"],
-                                                "backup_m": ewp.get("backup_m", 0.075),
-                                                "backup_max_m": ewp.get("backup_max_m", 0.198),
+                                                "kind": target_wp["corner"],
+                                                "next_yaw": target_wp["next_yaw"],
+                                                "backup_m": target_wp.get("backup_m", 0.075),
+                                                "backup_max_m": target_wp.get("backup_max_m", 0.198),
                                             },
                                             timeout=15.0,
                                         )
                                         if not cm.get("success"):
-                                            self.mgr.get_logger().warning(f"Corner maneuver {ewp['corner']} note: {cm}")
+                                            self.mgr.get_logger().warning(f"Corner maneuver {target_wp['corner']} note: {cm}")
+                                    ei = target_idx + 1
+                                    continue
                                 ei += 1
                         finally:
                             if self.mgr.is_running():
@@ -2072,7 +2115,9 @@ class CleanMissionRunner:
                     )
                     try:
                         for fl_idx, fl in enumerate(floops):
-                            for w_idx, wpt in enumerate(fl):
+                            w_idx = 0
+                            while w_idx < len(fl):
+                                wpt = fl[w_idx]
                                 if self.cancel_ev.is_set():
                                     final_state = "cancelled"
                                     final_msg = f"Cancelled edging furniture in {zname}"
@@ -2125,6 +2170,7 @@ class CleanMissionRunner:
                                 if act == "rotate":
                                     self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0)
                                     self._record_tracker_from_status(tracker, self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (vacuum or brush))
+                                    w_idx += 1
                                 elif act == "reverse":
                                     self.mgr.call_driver(
                                         "POST",
@@ -2137,7 +2183,15 @@ class CleanMissionRunner:
                                         timeout=15.0,
                                     )
                                     self._record_tracker_from_status(tracker, self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (vacuum or brush))
+                                    w_idx += 1
                                 else:
+                                    target_w_idx, fl_via = self._merge_reengage_goal(fl, w_idx)
+                                    target_wpt = fl[target_w_idx]
+                                    if target_w_idx > w_idx:
+                                        step_done += target_w_idx - w_idx
+                                        with self.lock:
+                                            self.wp_index = step_done
+                                            self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
                                     st = ""
                                     for wpt_try in range(2):
                                         if did_rc or w_idx <= 0:
@@ -2145,18 +2199,28 @@ class CleanMissionRunner:
                                         else:
                                             prev_fl = fl[w_idx - 1]
                                             if prev_fl.get("action") in ("rotate", "reverse"):
-                                                seg_d = max(0.35, math.hypot(wpt["x"] - prev_fl["x"], wpt["y"] - prev_fl["y"]))
-                                                fl_line = (wpt["x"] - seg_d * math.cos(wpt["yaw"]), wpt["y"] - seg_d * math.sin(wpt["yaw"]))
+                                                seg_d = max(0.35, math.hypot(target_wpt["x"] - prev_fl["x"], target_wpt["y"] - prev_fl["y"]))
+                                                fl_line = (
+                                                    target_wpt["x"] - seg_d * math.cos(target_wpt["yaw"]),
+                                                    target_wpt["y"] - seg_d * math.sin(target_wpt["yaw"]),
+                                                )
                                             else:
                                                 fl_line = (prev_fl["x"], prev_fl["y"])
-                                        self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False, line_start=fl_line)
+                                        self.mgr.send_nav_goal(
+                                            target_wpt["x"],
+                                            target_wpt["y"],
+                                            target_wpt["yaw"],
+                                            has_yaw=False,
+                                            line_start=fl_line,
+                                            via_points=fl_via,
+                                        )
                                         st = self._wait_nav_done(
                                             timeout_s=45.0,
                                             tracker=tracker,
                                             allow_eco=True,
                                             vacuum=vacuum,
                                             brush=brush,
-                                            goal_xy=(wpt["x"], wpt["y"]),
+                                            goal_xy=(target_wpt["x"], target_wpt["y"]),
                                         )
                                         if st == "cancelled":
                                             final_state = "cancelled"
@@ -2183,20 +2247,21 @@ class CleanMissionRunner:
                                         break
                                     if st != "done:4":
                                         self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
-                                    elif ("action" not in wpt) and wpt.get("corner") in ("inside", "outside"):
+                                    elif ("action" not in target_wpt) and target_wpt.get("corner") in ("inside", "outside"):
                                         cm = self.mgr.call_driver(
                                             "POST",
                                             "/internal/corner_maneuver",
                                             {
-                                                "kind": wpt["corner"],
-                                                "next_yaw": wpt["next_yaw"],
-                                                "backup_m": wpt.get("backup_m", 0.075),
-                                                "backup_max_m": wpt.get("backup_max_m", 0.198),
+                                                "kind": target_wpt["corner"],
+                                                "next_yaw": target_wpt["next_yaw"],
+                                                "backup_m": target_wpt.get("backup_m", 0.075),
+                                                "backup_max_m": target_wpt.get("backup_max_m", 0.198),
                                             },
                                             timeout=15.0,
                                         )
                                         if not cm.get("success"):
-                                            self.mgr.get_logger().warning(f"Furniture corner maneuver {wpt['corner']} note: {cm}")
+                                            self.mgr.get_logger().warning(f"Furniture corner maneuver {target_wpt['corner']} note: {cm}")
+                                    w_idx = target_w_idx + 1
                     finally:
                         if self.mgr.is_running():
                             fr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)

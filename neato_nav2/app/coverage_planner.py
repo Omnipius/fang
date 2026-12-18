@@ -902,41 +902,60 @@ def _expand_kinematic_edge_waypoints(
             bx, by = px - best_back * ux_in, py - best_back * uy_in
             expanded.append(mk_wp(p_cur, px, py, yaw_in, "edge", "drive", corner="inside", next_yaw=round(yaw_out, 3)))
             expanded.append(mk_wp(p_cur, bx, by, yaw_in, "edge_rev", "reverse", dist_m=round(best_back, 3)))
+
+            dx0 = bx - px
+            dy0 = by - py
+            s0 = dx0 * ux_out + dy0 * uy_out
+            d0 = dx0 * (-uy_out) + dy0 * ux_out
+            lat_d = abs(d0)
+            sign_d = 1.0 if d0 >= 0.0 else -1.0
+
+            arc_wps = []
+            if lat_d >= 0.035 and l_out >= max(0.28, s0 + 0.24 + 0.04):
+                r_target = 1.00
+                arc_s_full = max(0.24, min(0.40, math.sqrt(max(0.0, 2.0 * r_target * lat_d - lat_d * lat_d))))
+                arc_s = min(arc_s_full, max(0.22, l_out - 0.04 - s0))
+                r_arc = (arc_s * arc_s + lat_d * lat_d) / (2.0 * lat_d)
+                if r_arc >= 0.80:
+                    alpha0 = 2.0 * math.atan2(lat_d, arc_s)
+                    s_end = s0 + arc_s
+                    n_arc = max(4, min(7, int(math.ceil(arc_s / 0.065))))
+                    cand_arc = []
+                    arc_ok = True
+                    for k in range(1, n_arc + 1):
+                        theta_k = alpha0 * (1.0 - k / float(n_arc))
+                        s_k = s_end - r_arc * math.sin(theta_k)
+                        d_k = sign_d * r_arc * (1.0 - math.cos(theta_k))
+                        ax = px + s_k * ux_out + d_k * (-uy_out)
+                        ay = py + s_k * uy_out + d_k * ux_out
+                        ayaw = _wrap_angle(yaw_out - sign_d * theta_k)
+                        ar_r = int(round((h - 1) - (ay - oy) / res))
+                        ar_c = int(round((ax - ox) / res))
+                        if (
+                            not (0 <= ar_r < h and 0 <= ar_c < w)
+                            or not bool(edge_safe[ar_r, ar_c])
+                            or d_shape_min_clearance_m(ax, ay, ayaw, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r) < 0.008
+                        ):
+                            arc_ok = False
+                            break
+                        cand_arc.append((ax, ay, ayaw))
+                    if arc_ok and cand_arc:
+                        arc_wps = cand_arc
+
             expanded.append(mk_wp(p_cur, bx, by, yaw_out, "edge", "rotate"))
-            reeng_s = max(0.22, min(0.32, 3.2 * best_back))
-            if l_out >= reeng_s + 0.12:
-                lat_x = bx - px
-                lat_y = by - py
-                par = lat_x * ux_out + lat_y * uy_out
-                lat_x -= par * ux_out
-                lat_y -= par * uy_out
-                mx = px + 0.45 * reeng_s * ux_out + 0.35 * lat_x
-                my = py + 0.45 * reeng_s * uy_out + 0.35 * lat_y
-                rx, ry = px + reeng_s * ux_out, py + reeng_s * uy_out
-                mc_r = int(round((h - 1) - (my - oy) / res))
-                mc_c = int(round((mx - ox) / res))
-                rc_r = int(round((h - 1) - (ry - oy) / res))
-                rc_c = int(round((rx - ox) / res))
-                if 0 <= rc_r < h and 0 <= rc_c < w and bool(edge_safe[rc_r, rc_c]):
-                    if (
-                        math.hypot(lat_x, lat_y) >= 0.04
-                        and 0 <= mc_r < h
-                        and 0 <= mc_c < w
-                        and bool(edge_safe[mc_r, mc_c])
-                        and d_shape_min_clearance_m(mx, my, yaw_out, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r) >= 0.008
-                    ):
-                        expanded.append(mk_wp(p_cur, mx, my, yaw_out, "edge_reengage", "drive"))
-                    expanded.append(mk_wp(p_cur, rx, ry, yaw_out, "edge_reengage", "drive"))
+            if arc_wps:
+                for ax, ay, ayaw in arc_wps:
+                    expanded.append(mk_wp(p_cur, ax, ay, ayaw, "edge_reengage", "drive"))
             elif i + 1 < end_idx:
                 lat_x = bx - px
                 lat_y = by - py
                 par = lat_x * ux_out + lat_y * uy_out
                 lat_x -= par * ux_out
                 lat_y -= par * uy_out
-                lat_d = math.hypot(lat_x, lat_y)
-                if lat_d >= 0.04:
+                lat_d_fb = math.hypot(lat_x, lat_y)
+                if lat_d_fb >= 0.04:
                     max_close = max(0.0, (l_out - 0.18) * 0.32)
-                    keep_frac = max(0.0, (lat_d - max_close) / lat_d)
+                    keep_frac = max(0.0, (lat_d_fb - max_close) / lat_d_fb)
                     nx_eff = float(work_wps[i + 1]["x"]) + lat_x * keep_frac
                     ny_eff = float(work_wps[i + 1]["y"]) + lat_y * keep_frac
                     nr_r = int(round((h - 1) - (ny_eff - oy) / res))

@@ -312,6 +312,7 @@ class MotionQualityTracker:
         pivot_s = 0.0
         speeds = []
         wall_gaps = []
+        steady_wall_gaps = []
         vac_vals = []
         brush_vals = []
         lds_vals = []
@@ -333,7 +334,10 @@ class MotionQualityTracker:
             wm = float(s["wall_mm"])
             zero = float(self.wall_sensor_zero_mm)
             if max(0.0, zero - 10.0) <= wm <= (zero + 120.0):
-                wall_gaps.append(max(0.0, wm - zero))
+                gap_val = max(0.0, wm - zero)
+                wall_gaps.append(gap_val)
+                if int(s.get("mode", 0)) == 1 and vx >= 0.035:
+                    steady_wall_gaps.append(gap_val)
             if s["vac_rpm"] > 0:
                 vac_vals.append(int(s["vac_rpm"]))
             if s["brush_rpm"] > 0:
@@ -382,13 +386,24 @@ class MotionQualityTracker:
             grade = "JERKY"
 
         wg_sorted = sorted(wall_gaps)
+        sf_sorted = sorted(steady_wall_gaps)
         wall_gap_info = {
             "samples": len(wg_sorted),
+            "mean_mm": round(sum(wg_sorted) / len(wg_sorted), 1) if wg_sorted else None,
             "median_mm": round(_quantile(wg_sorted, 0.5), 1) if wg_sorted else None,
             "p90_mm": round(_quantile(wg_sorted, 0.9), 1) if wg_sorted else None,
             "within_15mm_pct": round(100.0 * sum(1 for g in wg_sorted if g <= 15.0) / len(wg_sorted), 1)
             if wg_sorted
             else None,
+            "steady_fwd": {
+                "samples": len(sf_sorted),
+                "mean_mm": round(sum(sf_sorted) / len(sf_sorted), 1) if sf_sorted else None,
+                "median_mm": round(_quantile(sf_sorted, 0.5), 1) if sf_sorted else None,
+                "p90_mm": round(_quantile(sf_sorted, 0.9), 1) if sf_sorted else None,
+                "within_15mm_pct": round(100.0 * sum(1 for g in sf_sorted if g <= 15.0) / len(sf_sorted), 1)
+                if sf_sorted
+                else None,
+            },
         }
 
         vac_vals.sort()

@@ -1973,6 +1973,7 @@ class NeatoDriver(Node):
                         bool(body.get("has_yaw", "yaw" in body)),
                         body.get("id"),
                         line_start=body.get("line_start"),
+                        via_points=body.get("via_points"),
                     )
                     self._send_json(res)
                 elif self.path == "/internal/cancel_nav":
@@ -2221,6 +2222,7 @@ class NeatoDriver(Node):
         goal_xy: tuple,
         hold_offset_m: float = 0.0,
         lateral_shift_m: float = 0.0,
+        via_points: list = None,
     ) -> list:
         """Build collision-checked rejoin polyline back onto intended stripe line (line_start -> goal_xy)."""
         if self.motion_profile not in ("clean", "edge") or not line_start:
@@ -2251,6 +2253,60 @@ class NeatoDriver(Node):
             bhits = [(mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0]
             chits = [(mx, my) for ts, mx, my in getattr(self, "_confirmed_obstacles", []) if (now - ts) <= 900.0]
 
+        def _validate_and_densify(cand_pts: list, step_m: float = 0.15) -> list:
+            if len(cand_pts) < 2:
+                return []
+            seg_min_wall_d = 0.135 if self.motion_profile == "edge" else 0.18
+            for (ax, ay), (bx, by) in zip(cand_pts[:-1], cand_pts[1:]):
+                slen = math.hypot(bx - ax, by - ay)
+                n = max(2, int(math.ceil(slen / 0.05)))
+                for k in range(1, n + 1):
+                    t = k / float(n)
+                    wx = ax + t * (bx - ax)
+                    wy = ay + t * (by - ay)
+                    col = int(round((wx - ox) / res))
+                    row = int(round((h - 1) - (wy - oy) / res))
+                    if not (0 <= row < h and 0 <= col < w):
+                        return []
+                    if not free[row, col] or float(dmap[row, col]) < seg_min_wall_d:
+                        return []
+                    if self._is_world_keepout(wx, wy):
+                        return []
+                    if hold_offset_m <= 0.0:
+                        for hx, hy in bhits:
+                            if math.hypot(wx - hx, wy - hy) < 0.22:
+                                return []
+                    for cx_o, cy_o in chits:
+                        if math.hypot(wx - cx_o, wy - cy_o) < 0.24:
+                            return []
+            dense_pts = self._densify_path(cand_pts, max_step=step_m, max_pts=90)
+            if len(dense_pts) >= 3 and math.hypot(dense_pts[0][0] - rx, dense_pts[0][1] - ry) < 0.08:
+                dense_pts = dense_pts[1:]
+            look_m = 1.5 if hold_offset_m > 0.0 else (1.40 if self.motion_profile == "edge" else 2.0)
+            if dense_pts and self._path_blocked_by_scan(dense_pts, lookahead_m=look_m)[0]:
+                return []
+            return dense_pts
+
+        if via_points and hold_offset_m <= 0.0:
+            filtered_vias = []
+            prev_s = 0.0
+            for vp in via_points:
+                try:
+                    vx_p, vy_p = float(vp[0]), float(vp[1])
+                except Exception:
+                    continue
+                along = (vx_p - rx) * ux + (vy_p - ry) * uy
+                if along <= max(0.02, prev_s + 0.01):
+                    continue
+                if math.hypot(vx_p - rx, vy_p - ry) < 0.035 or math.hypot(gx - vx_p, gy - vy_p) < 0.035:
+                    continue
+                filtered_vias.append((vx_p, vy_p))
+                prev_s = along
+            if filtered_vias:
+                via_dense = _validate_and_densify([(rx, ry)] + filtered_vias + [(gx, gy)], step_m=0.08)
+                if via_dense:
+                    return via_dense
+
         if hold_offset_m > 0.0:
             hold_s = min(seg_len - proj_s, float(hold_offset_m))
             nx, ny = -uy, ux
@@ -2262,7 +2318,7 @@ class NeatoDriver(Node):
         else:
             if self.motion_profile == "edge":
                 rem_s = seg_len - proj_s
-                rejoin_s = min(seg_len, proj_s + max(0.22, min(0.36, 3.0 * cte)))
+                rejoin_s = min(seg_len, proj_s + max(0.24, min(0.38, 3.6 * cte)))
                 cand = [(rx, ry)]
                 if cte >= 0.05 and rem_s < 2.6 * cte:
                     lat_left = (rx - px) * (-uy) + (ry - py) * ux
@@ -2285,10 +2341,16 @@ class NeatoDriver(Node):
                 else:
                     if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
                         re_dx = rejoin_s - proj_s
-                        mid_x = sx + (proj_s + 0.45 * re_dx) * ux + 0.35 * (rx - px)
-                        mid_y = sy + (proj_s + 0.45 * re_dx) * uy + 0.35 * (ry - py)
-                        cand.append((mid_x, mid_y))
-                        cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
+                        d0 = (rx - px) * (-uy) + (ry - py) * ux
+                        lat_d = abs(d0)
+                        sign_d = 1.0 if d0 >= 0.0 else -1.0
+                        r_arc = (re_dx * re_dx + lat_d * lat_d) / max(1e-5, 2.0 * lat_d)
+                        alpha0 = 2.0 * math.atan2(lat_d, re_dx)
+                        for k in range(1, 5):
+                            theta_k = alpha0 * (1.0 - k / 4.0)
+                            s_k = rejoin_s - r_arc * math.sin(theta_k)
+                            d_k = sign_d * r_arc * (1.0 - math.cos(theta_k))
+                            cand.append((sx + s_k * ux - d_k * uy, sy + s_k * uy + d_k * ux))
                     cand.append((gx, gy))
             else:
                 rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
@@ -2297,38 +2359,7 @@ class NeatoDriver(Node):
                     cand.append((sx + rejoin_s * ux, sy + rejoin_s * uy))
                 cand.append((gx, gy))
 
-        # Validate clearance at 0.05m steps against static map, keepout mask, and active bumper hits
-        for _seg_idx, ((ax, ay), (bx, by)) in enumerate(zip(cand[:-1], cand[1:])):
-            seg_min_wall_d = 0.135 if self.motion_profile == "edge" else 0.18
-            slen = math.hypot(bx - ax, by - ay)
-            n = max(2, int(math.ceil(slen / 0.05)))
-            for k in range(1, n + 1):
-                t = k / float(n)
-                wx = ax + t * (bx - ax)
-                wy = ay + t * (by - ay)
-                col = int(round((wx - ox) / res))
-                row = int(round((h - 1) - (wy - oy) / res))
-                if not (0 <= row < h and 0 <= col < w):
-                    return []
-                if not free[row, col] or float(dmap[row, col]) < seg_min_wall_d:
-                    return []
-                if self._is_world_keepout(wx, wy):
-                    return []
-                if hold_offset_m <= 0.0:
-                    for hx, hy in bhits:
-                        if math.hypot(wx - hx, wy - hy) < 0.22:
-                            return []
-                for cx_o, cy_o in chits:
-                    if math.hypot(wx - cx_o, wy - cy_o) < 0.24:
-                        return []
-
-        dense = self._densify_path(cand, max_step=0.15, max_pts=90)
-        if len(dense) >= 3 and math.hypot(dense[0][0] - rx, dense[0][1] - ry) < 0.08:
-            dense = dense[1:]
-        look_m = 1.5 if hold_offset_m > 0.0 else (1.40 if self.motion_profile == "edge" else 2.0)
-        if dense and self._path_blocked_by_scan(dense, lookahead_m=look_m)[0]:
-            return []
-        return dense
+        return _validate_and_densify(cand, step_m=0.15)
 
     def _path_blocked_by_scan(self, pts: list, lookahead_m: float = 1.25) -> tuple:
         """Check whether live non-wall LIDAR hits block upcoming points along pts."""
@@ -4581,6 +4612,7 @@ class NeatoDriver(Node):
         timeout_s: float = 120.0,
         allow_goal_nudge: bool = True,
         line_start: list = None,
+        via_points: list = None,
     ) -> int:
         if not self.engaged or not self.auto_mode or not self.sock:
             return GoalStatus.STATUS_ABORTED
@@ -4595,7 +4627,14 @@ class NeatoDriver(Node):
         self.stalled_ev.clear()
 
         ls_xy = (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
-        pts = self._build_stripe_line_path(ls_xy, (x, y)) if ls_xy else []
+        if ls_xy:
+            pts = (
+                self._build_stripe_line_path(ls_xy, (x, y), via_points=via_points)
+                if via_points
+                else self._build_stripe_line_path(ls_xy, (x, y))
+            )
+        else:
+            pts = []
         pts_is_ideal_line = bool(pts)
         if not pts:
             pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
@@ -4956,6 +4995,7 @@ class NeatoDriver(Node):
         has_yaw: bool = False,
         goal_id: str = None,
         line_start: list = None,
+        via_points: list = None,
     ) -> dict:
         if not self.engaged or not self.auto_mode or not self.sock:
             return {"success": False, "message": "Engage robot first"}
@@ -4974,6 +5014,7 @@ class NeatoDriver(Node):
                     has_yaw=bool(has_yaw),
                     timeout_s=120.0,
                     line_start=line_start,
+                    via_points=via_points,
                 )
                 if self.active_goal_id == gid:
                     self.nav_state = f"done:{st}"
@@ -4997,6 +5038,7 @@ class NeatoDriver(Node):
             bool(data.get("has_yaw", False)),
             data.get("id"),
             line_start=data.get("line_start"),
+            via_points=data.get("via_points"),
         )
 
     def cancel_active_goal(self):
