@@ -46,6 +46,8 @@ if [ -f /data/options.json ]; then
     export NEATO_DOCK_STAGING_X="$(jq -r '.dock_staging_x // 0.48' /data/options.json)"
     export NEATO_DOCK_STAGING_Y="$(jq -r '.dock_staging_y // 0.0' /data/options.json)"
     export NEATO_DOCK_STAGING_YAW="$(jq -r '.dock_staging_yaw // 0.0' /data/options.json)"
+    export NEATO_BATT_EMPTY_RAW_PCT="$(jq -r '.battery_empty_raw_pct // 28.0' /data/options.json)"
+    export NEATO_BATT_FULL_RAW_PCT="$(jq -r '.battery_full_raw_pct // 100.0' /data/options.json)"
 fi
 
 exec python3 /app/web_status.py

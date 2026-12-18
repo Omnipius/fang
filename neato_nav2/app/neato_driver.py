@@ -59,6 +59,20 @@ def wrap_angle(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
 
 
+BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "28.0"))
+BATT_FULL_RAW_PCT = float(os.environ.get("NEATO_BATT_FULL_RAW_PCT", "100.0"))
+
+
+def calibrate_battery_pct(
+    raw_pct: float,
+    empty_raw: float = BATT_EMPTY_RAW_PCT,
+    full_raw: float = BATT_FULL_RAW_PCT,
+) -> float:
+    """Rescale raw Neato FuelPercent to 0-100% using observed shutdown cutoff."""
+    span = max(1.0, float(full_raw) - float(empty_raw))
+    return round(max(0.0, min(100.0, ((float(raw_pct) - float(empty_raw)) / span) * 100.0)), 1)
+
+
 class NeatoDriver(Node):
     def __init__(self, mode: str = "nav"):
         super().__init__("neato_driver")
@@ -158,6 +172,8 @@ class NeatoDriver(Node):
         self._pose_fix_seq = 0
 
         self.fuel_pct = 0.0
+        self.raw_fuel_pct = 0.0
+        self.fuel_valid = False
         self.ext_pwr = 0
         self.vext_v = 0.0
         self.bumpers = {"LSIDE": False, "LFRONT": False, "RFRONT": False, "RSIDE": False, "LLDS": False, "RLDS": False}
@@ -425,7 +441,11 @@ class NeatoDriver(Node):
                     }
                     self.wheel_drops = bool(int(parts[7]))
                     self.ext_pwr = int(parts[8])
-                    self.fuel_pct = float(parts[9])
+                    raw_fuel = float(parts[9])
+                    if raw_fuel > 0.0:
+                        self.raw_fuel_pct = raw_fuel
+                        self.fuel_valid = True
+                        self.fuel_pct = calibrate_battery_pct(raw_fuel)
                     self.esp_mode = int(parts[10])
                     self.esp_wp_idx = int(parts[11])
                     if len(parts) >= 13:
@@ -818,6 +838,8 @@ class NeatoDriver(Node):
             "tf_map_odom": [round(float(v), 4) for v in self.tf_map_odom],
             "pose_fix_seq": int(getattr(self, "_pose_fix_seq", 0)),
             "fuel_pct": self.fuel_pct,
+            "raw_fuel_pct": round(float(getattr(self, "raw_fuel_pct", 0.0)), 1),
+            "fuel_valid": bool(getattr(self, "fuel_valid", False)),
             "ext_pwr": self.ext_pwr,
             "vext_v": round(self.vext_v, 2),
             "valid_rays": self.valid_rays,
@@ -2001,6 +2023,8 @@ class NeatoDriver(Node):
                         "valid_rays": node.valid_rays,
                         "ext_pwr": node.ext_pwr,
                         "fuel_pct": node.fuel_pct,
+                        "raw_fuel_pct": round(float(getattr(node, "raw_fuel_pct", 0.0)), 1),
+                        "fuel_valid": bool(getattr(node, "fuel_valid", False)),
                         "message": "UART recovery succeeded" if ok else (node.last_error or "UART recovery failed"),
                     })
                 elif self.path == "/internal/reload_keepout":
@@ -5214,7 +5238,11 @@ class NeatoDriver(Node):
                     kv = self._parse_kv(chg)
                     if "ExtPwrPresent" in kv or "FuelPercent" in kv or "VExtV" in kv:
                         if "FuelPercent" in kv:
-                            self.fuel_pct = float(kv["FuelPercent"])
+                            raw_fuel = float(kv["FuelPercent"])
+                            if raw_fuel > 0.0:
+                                self.raw_fuel_pct = raw_fuel
+                                self.fuel_valid = True
+                                self.fuel_pct = calibrate_battery_pct(raw_fuel)
                         if "VExtV" in kv:
                             self.vext_v = float(kv["VExtV"])
                             if self.vext_v >= 10.0:
@@ -5295,7 +5323,8 @@ class NeatoDriver(Node):
                 res.success = True
                 res.message = (
                     f"Engaged onboard controller (ext_pwr={self.ext_pwr}, "
-                    f"vext={self.vext_v:.2f}V, fuel={self.fuel_pct}%, rays={self.valid_rays})"
+                    f"vext={self.vext_v:.2f}V, fuel={self.fuel_pct:.1f}% "
+                    f"(raw={getattr(self, 'raw_fuel_pct', 0.0):.0f}%), rays={self.valid_rays})"
                 )
             except Exception as exc:
                 self.last_error = str(exc)

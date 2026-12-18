@@ -1,5 +1,5 @@
 name: "Neato ROS 2 Nav2"
-version: "0.0.1-alpha.94"
+version: "0.0.1-alpha.95"
 slug: "neato_nav2"
 description: "ROS 2 Jazzy + Nav2 local navigation, keep-out zones, room cleaning, and gentle LIDAR docking for Neato vacuums running Fang"
 url: "https://github.com/Omnipius/fang"
@@ -33,6 +33,8 @@ options:
   dock_staging_x: 0.48
   dock_staging_y: 0.0
   dock_staging_yaw: 0.0
+  battery_empty_raw_pct: 28.0
+  battery_full_raw_pct: 100.0
 schema:
   robot_host: str
   robot_port: int
@@ -48,3 +50,5 @@ schema:
   dock_staging_x: float
   dock_staging_y: float
   dock_staging_yaw: float
+  battery_empty_raw_pct: float
+  battery_full_raw_pct: float

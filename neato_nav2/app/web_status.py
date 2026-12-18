@@ -49,6 +49,18 @@ KEEPOUT_YAML = "/data/maps/keepout_mask.yaml"
 DRIVER_URL = "http://127.0.0.1:8098"
 BRIDGE_SWITCH = os.environ.get("NEATO_BRIDGE_SWITCH", "").strip()
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "").strip()
+BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "28.0"))
+BATT_FULL_RAW_PCT = float(os.environ.get("NEATO_BATT_FULL_RAW_PCT", "100.0"))
+
+
+def calibrate_battery_pct(
+    raw_pct: float,
+    empty_raw: float = BATT_EMPTY_RAW_PCT,
+    full_raw: float = BATT_FULL_RAW_PCT,
+) -> float:
+    """Rescale raw Neato FuelPercent to 0-100% using observed shutdown cutoff."""
+    span = max(1.0, float(full_raw) - float(empty_raw))
+    return round(max(0.0, min(100.0, ((float(raw_pct) - float(empty_raw)) / span) * 100.0)), 1)
 
 
 def _turn_bridge_switch_off(logger):
@@ -144,6 +156,8 @@ def _default_status() -> dict:
         "odom": [0.0, 0.0, 0.0],
         "amcl": [0.0, 0.0, 0.0],
         "fuel_pct": 0.0,
+        "raw_fuel_pct": 0.0,
+        "fuel_valid": False,
         "ext_pwr": 0,
         "vext_v": 0.0,
         "valid_rays": 0,
@@ -1314,20 +1328,27 @@ class CleanMissionRunner:
                     self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
 
     def _needs_recharge(self, cur: dict, leg_start_ts: float) -> tuple:
-        """Check whether battery fuel percentage drops to 20% plus estimated return-to-dock budget."""
-        fuel = float(cur.get("fuel_pct", 100.0) or 100.0)
-        leg_min = (time.monotonic() - leg_start_ts) / 60.0
+        """Check whether calibrated battery drops to 20% plus estimated return-to-dock budget (no duration cap)."""
+        raw_fuel = float(cur.get("raw_fuel_pct") or 0.0)
+        if "fuel_valid" in cur:
+            fuel_valid = bool(cur.get("fuel_valid"))
+        elif raw_fuel > 0.0:
+            fuel_valid = True
+        else:
+            fuel_valid = cur.get("fuel_pct") is not None and float(cur.get("fuel_pct") or 0.0) > 0.0
+        if not fuel_valid:
+            return (False, "")
+        fuel = float(cur.get("fuel_pct")) if cur.get("fuel_pct") is not None else calibrate_battery_pct(raw_fuel)
         amcl = cur.get("amcl") or [0.0, 0.0, 0.0]
         est_return_m = 1.35 * math.hypot(float(amcl[0]), float(amcl[1]))
         return_est_pct = min(12.0, max(3.0, 3.0 + 0.25 * est_return_m))
         threshold = 20.0 + return_est_pct
-        if 0.0 < fuel <= threshold:
-            return (True, f"fuel={fuel:.0f}% <= {threshold:.0f}% (20%+{return_est_pct:.0f}% return est for ~{est_return_m:.0f}m)")
-        if fuel <= 0.0 and leg_min >= 75.0:
-            return (True, f"runtime={leg_min:.0f}m (no fuel telemetry)")
+        if fuel <= threshold:
+            raw_tag = f" (raw {raw_fuel:.0f}%)" if raw_fuel > 0.0 else ""
+            return (True, f"fuel={fuel:.0f}%{raw_tag} <= {threshold:.0f}% (20%+{return_est_pct:.0f}% return est for ~{est_return_m:.0f}m)")
         return (False, "")
 
-    def _recharge_and_resume(self, reason: str, target_pct: float = 85.0, max_wait_s: float = 9000.0) -> bool:
+    def _recharge_and_resume(self, reason: str, target_pct: float = 80.0, max_wait_s: float = 9000.0) -> bool:
         """Dock, fast-charge in standby until target_pct (or complete), then undock to resume mission."""
         self.mgr.get_logger().warning(f"Starting automatic Recharge & Resume ({reason})")
         try:
@@ -1363,12 +1384,13 @@ class CleanMissionRunner:
                 fuel_s = _ha_get_state("sensor.neato_vacuum_fuel_percent")
                 chg_s = _ha_get_state("binary_sensor.neato_vacuum_charging_active")
                 try:
-                    fuel = float(fuel_s)
+                    raw_fuel = float(fuel_s)
                 except (TypeError, ValueError):
-                    fuel = -1.0
-                if fuel >= 0.0:
-                    self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%)...")
-                    if fuel >= target_pct or (fuel >= 80.0 and chg_s == "off" and (time.monotonic() - start_wait) >= 600.0):
+                    raw_fuel = -1.0
+                if raw_fuel > 0.0:
+                    fuel = calibrate_battery_pct(raw_fuel)
+                    self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%)...")
+                    if fuel >= target_pct or (fuel >= max(70.0, target_pct - 5.0) and chg_s == "off" and (time.monotonic() - start_wait) >= 600.0):
                         break
             if self.cancel_ev.wait(timeout=1.0):
                 return False
@@ -1722,7 +1744,7 @@ class CleanMissionRunner:
                 return
 
             cur_init = self.mgr.get_live_state(force=True)["status"]
-            if float(cur_init.get("fuel_pct") or 0.0) > 0.0:
+            if cur_init.get("fuel_valid") or float(cur_init.get("fuel_pct") or 0.0) > 0.0:
                 battery_start_pct = float(cur_init.get("fuel_pct") or 0.0)
             planned_env_ver = int(cur_init.get("live_env_version") or 0)
 
@@ -3101,7 +3123,7 @@ function renderStatus() {
   document.getElementById('badges').innerHTML =
     `<span class="badge">v${st.version||'?'}</span>` +
     `<span class="badge ${s.engaged?'ok':''}">Engaged: ${!!s.engaged}</span>` +
-    `<span class="badge">Battery: ${s.fuel_pct||0}% ${s.ext_pwr?'(Docked)':''}</span>` +
+    `<span class="badge">Battery: ${Math.round(s.fuel_pct||0)}%${s.raw_fuel_pct ? ' (raw ' + Math.round(s.raw_fuel_pct) + '%)' : ''} ${s.ext_pwr?'(Docked)':''}</span>` +
     `<span class="badge ${err?'warn':''}">Nav: ${navLbl}</span>` +
     `<span class="badge">Vac/Brush: ${s.vac_rpm||0}/${s.brush_rpm||0} RPM</span>` +
     `<span class="badge">LDS: ${s.valid_rays||0} (${s.lds_hz||0}Hz${s.lds_source && s.lds_source !== 'unknown' ? ' ' + s.lds_source : ''})</span>`;
@@ -3360,6 +3382,7 @@ def main():
             "version": ADDON_VERSION,
             "engaged": s.get("engaged", False),
             "fuel_pct": s.get("fuel_pct", 0),
+            "raw_fuel_pct": s.get("raw_fuel_pct", 0),
             "ext_pwr": s.get("ext_pwr", 0),
             "amcl": s.get("amcl", [0, 0, 0]),
             "mission_state": ms["state"],
