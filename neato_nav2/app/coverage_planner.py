@@ -515,27 +515,47 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
     return out_rc
 
 
-def _rotate_closed_loop(loop_rc: list, ref_rc: tuple) -> list:
+def _rotate_closed_loop(loop_rc: list, ref_rc: tuple, dist_map: np.ndarray = None) -> list:
     if not loop_rc or len(loop_rc) < 3:
         return list(loop_rc)
     closed = math.hypot(loop_rc[0][0] - loop_rc[-1][0], loop_rc[0][1] - loop_rc[-1][1]) < 1.0
     ring = list(loop_rc[:-1]) if closed else list(loop_rc)
     sr, sc = float(ref_rc[0]), float(ref_rc[1])
-    best_i = min(range(len(ring)), key=lambda i: (ring[i][0] - sr) ** 2 + (ring[i][1] - sc) ** 2)
+    if dist_map is not None:
+        dh, dw = dist_map.shape
+        def _entry_key(i: int) -> tuple:
+            rr, cc = ring[i]
+            ri, ci = int(round(rr)), int(round(cc))
+            best_g = float("inf")
+            for dr in (-2, -1, 0, 1, 2):
+                nr = ri + dr
+                if nr < 0 or nr >= dh:
+                    continue
+                for dc in (-2, -1, 0, 1, 2):
+                    nc = ci + dc
+                    if 0 <= nc < dw:
+                        val = float(dist_map[nr, nc])
+                        if val < best_g:
+                            best_g = val
+            euclid_sq = (rr - sr) ** 2 + (cc - sc) ** 2
+            return (best_g, euclid_sq)
+        best_i = min(range(len(ring)), key=_entry_key)
+    else:
+        best_i = min(range(len(ring)), key=lambda i: (ring[i][0] - sr) ** 2 + (ring[i][1] - sc) ** 2)
     rot = ring[best_i:] + ring[:best_i]
     if closed:
         rot.append(rot[0])
     return rot
 
 
-def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26) -> list:
+def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None) -> list:
     """Trace a crisp world-CCW orthogonal perimeter contour of mask."""
     polys = _trace_boundary_polygons(mask)
     if not polys:
         return []
     polys.sort(key=len, reverse=True)
     loop = _clean_orthogonal_ring_rc(polys[0], inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False)
-    return _rotate_closed_loop(loop, start_rc) if loop else []
+    return _rotate_closed_loop(loop, start_rc, dist_map=dist_map) if loop else []
 
 
 def _solidify_live_obstacles(obs_mask: np.ndarray, max_hole_cells: int = 700) -> np.ndarray:
@@ -2017,7 +2037,8 @@ def plan_coverage(
         floops = []
         covered_zone = np.zeros_like(free, dtype=bool)
         if perimeter_pass and np.any(edge_cleanable):
-            edge_loop = _extract_edge_loop(edge_cleanable, cur_rc, inside_shift_cells=inside_shift_cells)
+            entry_dmap = _dijkstra_dist_map(edge_safe, cur_rc)
+            edge_loop = _extract_edge_loop(edge_cleanable, cur_rc, inside_shift_cells=inside_shift_cells, dist_map=entry_dmap)
             if edge_loop:
                 z_edge = [(float(pr), float(pc), z["id"], z["name"], "edge") for pr, pc in edge_loop]
                 cur_xy_for_entry = (ox + cur_rc[1] * res, oy + (h - 1 - cur_rc[0]) * res)
@@ -2059,7 +2080,7 @@ def plan_coverage(
                         if gd < best_d:
                             best_d = gd
                             best_fi = fi
-                rot = _rotate_closed_loop(rem_fl.pop(best_fi), cur_rc)
+                rot = _rotate_closed_loop(rem_fl.pop(best_fi), cur_rc, dist_map=dmap)
                 clean_fl = []
                 for rr, cc in rot:
                     iri = min(h - 1, max(0, int(round(rr))))

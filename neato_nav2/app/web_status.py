@@ -1230,6 +1230,10 @@ class CleanMissionRunner:
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": profile}, timeout=5.0)
             except Exception:
                 pass
+        try:
+            self.mgr.call_driver("POST", "/internal/relocalize", {"force_global": False}, timeout=10.0)
+        except Exception:
+            pass
         if rearm_clean:
             self._set_clean_motors(True, vacuum, brush, reason=f"resume {context}", force=True)
         return True
@@ -1787,12 +1791,13 @@ class CleanMissionRunner:
                         for i, w in enumerate(edge_wps[:-1])
                         if w.get("action", "drive") == "drive"
                     ] or [0]
-                    edge_cands = sorted(set([
+                    raw_cands = [
                         drive_idxs[0],
                         drive_idxs[len(drive_idxs) // 4],
-                        drive_idxs[len(drive_idxs) // 2],
                         drive_idxs[(3 * len(drive_idxs)) // 4],
-                    ]))
+                        drive_idxs[len(drive_idxs) // 2],
+                    ]
+                    edge_cands = list(dict.fromkeys(raw_cands))
                     entry_idx = None
                     for cand in edge_cands:
                         ewp0 = edge_wps[cand]

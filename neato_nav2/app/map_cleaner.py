@@ -208,7 +208,7 @@ def _is_smooth_arc_edge(pts: list, idx: int) -> bool:
     return False
 
 
-def _regularize_poly(orig_pts: list, eps: float = 1.45, tol_deg: float = 20.0) -> list:
+def _regularize_poly(orig_pts: list, eps: float = 1.15, tol_deg: float = 20.0) -> list:
     """Clean wall jitter while preserving valid long diagonals and curved/round shapes."""
     pts = [[float(x), float(y)] for x, y in _dp_simplify_closed(orig_pts, eps=eps)]
     if len(pts) < 4:
@@ -257,8 +257,10 @@ def _regularize_poly(orig_pts: list, eps: float = 1.45, tol_deg: float = 20.0) -
                     b = p[(i + span) % n]
                     mids = [p[(i + k) % n] for k in range(span)]
                     adx, ady = abs(b[0] - a[0]), abs(b[1] - a[1])
-                    if ady <= 2.5 and adx >= 4.0:
-                        if all(abs(m[1] - 0.5 * (a[1] + b[1])) <= 3.0 for m in mids):
+                    mid_span_x = (max(m[0] for m in mids) - min(m[0] for m in mids)) if len(mids) >= 2 else 0.0
+                    mid_span_y = (max(m[1] for m in mids) - min(m[1] for m in mids)) if len(mids) >= 2 else 0.0
+                    if ady <= 2.5 and 4.0 <= adx <= 14.0 and mid_span_x <= 6.0:
+                        if all(abs(m[1] - 0.5 * (a[1] + b[1])) <= 2.5 for m in mids):
                             y_avg = 0.5 * (a[1] + b[1])
                             a[1] = y_avg
                             b[1] = y_avg
@@ -266,8 +268,8 @@ def _regularize_poly(orig_pts: list, eps: float = 1.45, tol_deg: float = 20.0) -
                             p = [pt for idx, pt in enumerate(p) if idx not in drop]
                             changed = True
                             break
-                    elif adx <= 2.5 and ady >= 4.0:
-                        if all(abs(m[0] - 0.5 * (a[0] + b[0])) <= 3.0 for m in mids):
+                    elif adx <= 2.5 and 4.0 <= ady <= 14.0 and mid_span_y <= 6.0:
+                        if all(abs(m[0] - 0.5 * (a[0] + b[0])) <= 2.5 for m in mids):
                             x_avg = 0.5 * (a[0] + b[0])
                             a[0] = x_avg
                             b[0] = x_avg
@@ -435,7 +437,7 @@ def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tup
 
     env_polys = _trace_boundary_polygons(floor_env_clean)
     env_polys.sort(key=len, reverse=True)
-    outer_poly = _regularize_poly(env_polys[0], eps=1.45, tol_deg=20.0)
+    outer_poly = _regularize_poly(env_polys[0], eps=1.15, tol_deg=20.0)
     diag_edges = sum(
         1
         for i in range(len(outer_poly))
