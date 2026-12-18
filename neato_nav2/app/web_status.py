@@ -1606,8 +1606,20 @@ class CleanMissionRunner:
         cyc = (open_new[start_k:] + open_new[:start_k] + [open_new[start_k]]) if closed else list(open_new[start_k:])
         rem_old = max(1, len(ring) - ei)
         rem_frac = rem_old / max(1, len(ring))
+        if closed and math.hypot(cyc[0]["x"] - anchor[0], cyc[0]["y"] - anchor[1]) > 0.80:
+            return []
         if rem_frac > 0.85 or len(cyc) <= 2:
             tail = list(cyc)
+        elif closed:
+            end_k = min(
+                range(0, max(1, len(open_new))),
+                key=lambda k: math.hypot(cyc[k]["x"] - ring_end_xy[0], cyc[k]["y"] - ring_end_xy[1]),
+            )
+            if end_k == 0:
+                return []
+            if math.hypot(cyc[end_k]["x"] - ring_end_xy[0], cyc[end_k]["y"] - ring_end_xy[1]) > 0.60:
+                return []
+            tail = list(cyc[: end_k + 1])
         else:
             min_end_k = min(
                 len(cyc) - 1,
@@ -1621,7 +1633,28 @@ class CleanMissionRunner:
         if rem_old >= 8 and len(tail) < max(6, int(rem_old * 0.35)):
             return []
         max_tail = rem_old + max(0, int(max_extra_wps))
-        if len(tail) > max_tail:
+        if closed:
+            max_closed_tail = min(max_tail, max(rem_old + 8, int(rem_old * 1.6) + 4))
+            if len(tail) > max_closed_tail:
+                return []
+            tail_frac = len(tail) / max(1, len(open_new))
+            if rem_frac <= 0.65 and tail_frac > min(0.92, rem_frac + 0.35):
+                return []
+            if rem_frac <= 0.85:
+                rem_old_wps = ring[ei:]
+                rem_dist_old = sum(
+                    math.hypot(rem_old_wps[k]["x"] - rem_old_wps[k - 1]["x"], rem_old_wps[k]["y"] - rem_old_wps[k - 1]["y"])
+                    for k in range(1, len(rem_old_wps))
+                )
+                rem_dist_new = sum(
+                    math.hypot(tail[k]["x"] - tail[k - 1]["x"], tail[k]["y"] - tail[k - 1]["y"])
+                    for k in range(1, len(tail))
+                )
+                if rem_dist_old < 0.35 and rem_dist_new > 1.20:
+                    return []
+                if rem_dist_old >= 0.35 and rem_dist_new > max(rem_dist_old * 1.8 + 1.0, rem_dist_old + 2.5):
+                    return []
+        elif len(tail) > max_tail:
             tail = tail[:max_tail]
         return tail
 
@@ -1869,7 +1902,7 @@ class CleanMissionRunner:
                                     and cur_env_ver > planned_env_ver
                                     and mid_edge_replans < 3
                                     and ei >= last_mid_edge_replan_ei + 2
-                                    and (len(ring) - ei) >= 3
+                                    and (len(ring) - ei) >= 5
                                     and (
                                         self._edge_waypoints_blocked_by_live_env(ring[ei : min(len(ring), ei + 8)])
                                         or self._edge_waypoints_opened_by_live_env(ring[ei : min(len(ring), ei + 8)])
@@ -1882,7 +1915,7 @@ class CleanMissionRunner:
                                         new_edge = new_zp.get("edge_waypoints") or []
                                         if new_edge:
                                             unblocked_cands = [
-                                                w for w in ring[ei : min(len(ring), ei + 10)]
+                                                w for w in ring[ei : min(len(ring) - 1, ei + 10)]
                                                 if w.get("action", "drive") == "drive"
                                                 and not self._edge_waypoints_blocked_by_live_env([w])
                                             ]
@@ -1916,6 +1949,11 @@ class CleanMissionRunner:
                                                 self.mgr.get_logger().info(
                                                     f"[LIVE_REMAP_REPLAN] Mid-edge replan around new obstacle in {zname} "
                                                     f"(env_v={cur_env_ver}, rem_edge={len(tail)}, replan={mid_edge_replans}/3)"
+                                                )
+                                            else:
+                                                self.mgr.get_logger().info(
+                                                    f"[LIVE_REMAP_REPLAN] Ignored unsafe/wrap-around mid-edge splice in {zname} "
+                                                    f"(env_v={cur_env_ver}, rem_old={len(ring) - ei})"
                                                 )
                                 if not self._motors_desired_on and not tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
                                     self._set_clean_motors(True, vacuum, brush, reason=f"edge {zname}")
