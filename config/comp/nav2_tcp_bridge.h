@@ -2219,7 +2219,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 v_t = fminf(v_t, 0.075f);
               }
             } else if (!approaching_corner && d_goal > 0.07f && fabsf(herr) < 0.55f && wall_aligned_edge && front_box_x > (turret_to_front_m() + 0.045f)) {
-              constexpr float TARGET_GAP_M = 0.012f;
+              constexpr float TARGET_GAP_M = 0.011f;
               bool suppress_wall_pull = (edge_hold_rem_m > 0.0f) || (cte > 0.08f && w_t > 0.02f);
               bool ir_valid = (wall_sensor_ms > 0 && (now_ms - wall_sensor_ms < 1000) &&
                                wall_sensor_mm >= fmaxf(0.0f, wall_sensor_zero_mm - 12.0f) &&
@@ -2235,15 +2235,15 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     : raw_gap_m;
                 prev_edge_gap_m = gap_m;
                 float raw_err = gap_m - TARGET_GAP_M;
-                float gap_err = (fabsf(raw_err) < 0.0015f)
+                float gap_err = (fabsf(raw_err) < 0.0010f)
                     ? 0.0f
-                    : ((raw_err > 0.0f) ? (raw_err - 0.0015f) : (raw_err + 0.0015f));
+                    : ((raw_err > 0.0f) ? (raw_err - 0.0010f) : (raw_err + 0.0010f));
                 float psi_des;
                 float psi_arc_cap = 0.22f;
                 if (gap_err >= 0.0f) {
                   float eff_center_gap = has_lds_wall ? lds_center_gap_m : gap_m;
                   float base_p = clampf(atan2f(5.5f * gap_err, 1.0f), 0.0f, 0.28f);
-                  psi_arc_cap = asinf(clampf((eff_center_gap - 0.012f) / (1.35f * d_front_x), 0.0f, 0.22f));
+                  psi_arc_cap = asinf(clampf((eff_center_gap - 0.008f) / (1.35f * d_front_x), 0.0f, 0.22f));
                   float psi_arc = (!fr_step_ahead && !fr_intrude && gap_m > 0.028f && eff_center_gap > 0.026f)
                       ? (0.75f * psi_arc_cap)
                       : 0.0f;

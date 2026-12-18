@@ -1572,29 +1572,54 @@ class CleanMissionRunner:
         new_edge: list,
         anchor: tuple,
         ring_end_xy: tuple,
-        max_extra_wps: int = 12,
+        max_extra_wps: int = 35,
     ) -> list:
-        """Slice a mid-edge replanned loop from anchor to the original loop end without restarting the room."""
+        """Slice a mid-edge replanned loop from anchor to the original loop end without restarting or truncating."""
         if not new_edge or ei >= len(ring):
             return []
-        start_k = min(
-            range(len(new_edge)),
-            key=lambda k: math.hypot(new_edge[k]["x"] - anchor[0], new_edge[k]["y"] - anchor[1]),
+        closed = (
+            len(new_edge) >= 2
+            and math.hypot(new_edge[0]["x"] - new_edge[-1]["x"], new_edge[0]["y"] - new_edge[-1]["y"]) < 0.20
         )
+        open_new = list(new_edge[:-1]) if closed and len(new_edge) > 2 else list(new_edge)
+        drive_idxs = [k for k, w in enumerate(open_new) if w.get("action", "drive") == "drive"]
+        edge_drive_idxs = [k for k in drive_idxs if open_new[k].get("phase") == "edge"]
+        if edge_drive_idxs:
+            best_edge_k = min(
+                edge_drive_idxs,
+                key=lambda k: math.hypot(open_new[k]["x"] - anchor[0], open_new[k]["y"] - anchor[1]),
+            )
+            if math.hypot(open_new[best_edge_k]["x"] - anchor[0], open_new[best_edge_k]["y"] - anchor[1]) <= 0.35:
+                start_k = best_edge_k
+            else:
+                cand_idxs = drive_idxs or list(range(len(open_new)))
+                start_k = min(
+                    cand_idxs,
+                    key=lambda k: math.hypot(open_new[k]["x"] - anchor[0], open_new[k]["y"] - anchor[1]),
+                )
+        else:
+            cand_idxs = drive_idxs or list(range(len(open_new)))
+            start_k = min(
+                cand_idxs,
+                key=lambda k: math.hypot(open_new[k]["x"] - anchor[0], open_new[k]["y"] - anchor[1]),
+            )
+        cyc = (open_new[start_k:] + open_new[:start_k] + [open_new[start_k]]) if closed else list(open_new[start_k:])
         rem_old = max(1, len(ring) - ei)
         rem_frac = rem_old / max(1, len(ring))
-        if rem_frac > 0.85 or start_k >= len(new_edge) - 1:
-            tail = list(new_edge[start_k:])
+        if rem_frac > 0.85 or len(cyc) <= 2:
+            tail = list(cyc)
         else:
             min_end_k = min(
-                len(new_edge) - 1,
-                start_k + max(1, int(len(new_edge) * min(0.15, rem_frac * 0.35))),
+                len(cyc) - 1,
+                max(1, int(len(cyc) * min(0.25, rem_frac * 0.50))),
             )
             end_k = min(
-                range(min_end_k, len(new_edge)),
-                key=lambda k: math.hypot(new_edge[k]["x"] - ring_end_xy[0], new_edge[k]["y"] - ring_end_xy[1]),
+                range(min_end_k, len(cyc)),
+                key=lambda k: math.hypot(cyc[k]["x"] - ring_end_xy[0], cyc[k]["y"] - ring_end_xy[1]),
             )
-            tail = list(new_edge[start_k : end_k + 1])
+            tail = list(cyc[: end_k + 1])
+        if rem_old >= 8 and len(tail) < max(6, int(rem_old * 0.35)):
+            return []
         max_tail = rem_old + max(0, int(max_extra_wps))
         if len(tail) > max_tail:
             tail = tail[:max_tail]
@@ -1840,6 +1865,7 @@ class CleanMissionRunner:
                                 cur_env_ver = int(cur.get("live_env_version") or 0)
                                 if (
                                     ewp.get("action", "drive") == "drive"
+                                    and ewp.get("phase") == "edge"
                                     and cur_env_ver > planned_env_ver
                                     and mid_edge_replans < 3
                                     and ei >= last_mid_edge_replan_ei + 2
@@ -1862,7 +1888,7 @@ class CleanMissionRunner:
                                             ]
                                             anchor = (unblocked_cands[0]["x"], unblocked_cands[0]["y"]) if unblocked_cands else c_xy
                                             tail = self._splice_mid_edge_replan(
-                                                ring, ei, new_edge, anchor, ring_end_xy, max_extra_wps=12
+                                                ring, ei, new_edge, anchor, ring_end_xy, max_extra_wps=35
                                             )
                                             if tail:
                                                 ring = ring[:ei] + tail

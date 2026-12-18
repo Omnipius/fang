@@ -885,7 +885,7 @@ class VirtualEspController:
                     wt = max(wt, w_intr)
                     vt = min(vt, 0.075)
             elif not approaching_corner and d_goal > 0.07 and abs(herr) < 0.55 and wall_aligned_edge and front_box_x > (t_front + 0.045):
-                target_gap = 0.012 if is_87 else 0.018
+                target_gap = 0.011 if is_88 else (0.012 if is_87 else 0.018)
                 suppress_wall_pull = is_87 and ((self.edge_hold_rem_m > 0.0) or (cte > 0.08 and wt > 0.02))
                 if is_88:
                     lds_valid = has_lds_wall and lds_center_gap_m <= 0.22
@@ -899,13 +899,13 @@ class VirtualEspController:
                         gap_m = (0.55 * raw_gap_m + 0.45 * self.prev_edge_gap_m) if self.prev_edge_gap_m >= 0.0 else raw_gap_m
                         self.prev_edge_gap_m = gap_m
                         raw_err = gap_m - target_gap
-                        db = 0.0015
+                        db = 0.0010
                         gap_err = 0.0 if abs(raw_err) < db else ((raw_err - db) if raw_err > 0.0 else (raw_err + db))
                         psi_cap = 0.22
                         if gap_err >= 0.0:
                             eff_cg = lds_center_gap_m if has_lds_wall else gap_m
                             base_p = _clamp(math.atan2(5.5 * gap_err, 1.0), 0.0, 0.28)
-                            psi_cap = math.asin(_clamp((eff_cg - 0.012) / (1.35 * float(self.cfg.d_front_x)), 0.0, 0.22))
+                            psi_cap = math.asin(_clamp((eff_cg - 0.008) / (1.35 * float(self.cfg.d_front_x)), 0.0, 0.22))
                             psi_arc = (0.75 * psi_cap) if (not fr_step_ahead and not fr_intrude and gap_m > 0.028 and eff_cg > 0.026) else 0.0
                             psi_des = -min(max(base_p, psi_arc), psi_cap)
                         else:
