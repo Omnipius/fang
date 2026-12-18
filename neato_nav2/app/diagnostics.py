@@ -229,6 +229,7 @@ class MotionQualityTracker:
         wall_sensor_mm: float,
         lds_hz: float,
         now_t: float = None,
+        lds_wall_gap_mm: float = -1.0,
     ):
         t = float(now_t) if now_t is not None else time.monotonic()
         with self.lock:
@@ -250,6 +251,7 @@ class MotionQualityTracker:
                 "vx": round(float(vx), 3),
                 "vth": round(float(vth), 3),
                 "wall_mm": round(float(wall_sensor_mm), 1),
+                "lds_wall_mm": round(float(lds_wall_gap_mm), 1),
                 "bmask": int(bmask),
                 "drop": bool(wheel_drops),
                 "vac_rpm": int(vac_rpm),
@@ -313,6 +315,9 @@ class MotionQualityTracker:
         speeds = []
         wall_gaps = []
         steady_wall_gaps = []
+        lds_steady_gaps = []
+        agreed_steady_gaps = []
+        agreed_ir_minus_lds = []
         vac_vals = []
         brush_vals = []
         lds_vals = []
@@ -333,11 +338,20 @@ class MotionQualityTracker:
 
             wm = float(s["wall_mm"])
             zero = float(self.wall_sensor_zero_mm)
-            if max(0.0, zero - 10.0) <= wm <= (zero + 120.0):
+            ir_ok = max(0.0, zero - 10.0) <= wm <= (zero + 120.0)
+            if ir_ok:
                 gap_val = max(0.0, wm - zero)
                 wall_gaps.append(gap_val)
                 if int(s.get("mode", 0)) == 1 and vx >= 0.035:
                     steady_wall_gaps.append(gap_val)
+            else:
+                gap_val = None
+            lm = float(s.get("lds_wall_mm", -1.0))
+            if int(s.get("mode", 0)) == 1 and vx >= 0.035 and 0.0 <= lm <= 120.0:
+                lds_steady_gaps.append(lm)
+                if gap_val is not None and abs(gap_val - lm) <= 15.0:
+                    agreed_steady_gaps.append(lm)
+                    agreed_ir_minus_lds.append(gap_val - lm)
             if s["vac_rpm"] > 0:
                 vac_vals.append(int(s["vac_rpm"]))
             if s["brush_rpm"] > 0:
@@ -387,6 +401,8 @@ class MotionQualityTracker:
 
         wg_sorted = sorted(wall_gaps)
         sf_sorted = sorted(steady_wall_gaps)
+        lsf_sorted = sorted(lds_steady_gaps)
+        ag_sorted = sorted(agreed_steady_gaps)
         wall_gap_info = {
             "samples": len(wg_sorted),
             "mean_mm": round(sum(wg_sorted) / len(wg_sorted), 1) if wg_sorted else None,
@@ -402,6 +418,27 @@ class MotionQualityTracker:
                 "p90_mm": round(_quantile(sf_sorted, 0.9), 1) if sf_sorted else None,
                 "within_15mm_pct": round(100.0 * sum(1 for g in sf_sorted if g <= 15.0) / len(sf_sorted), 1)
                 if sf_sorted
+                else None,
+            },
+            "lds_steady_fwd": {
+                "samples": len(lsf_sorted),
+                "mean_mm": round(sum(lsf_sorted) / len(lsf_sorted), 1) if lsf_sorted else None,
+                "median_mm": round(_quantile(lsf_sorted, 0.5), 1) if lsf_sorted else None,
+                "p90_mm": round(_quantile(lsf_sorted, 0.9), 1) if lsf_sorted else None,
+                "within_15mm_pct": round(100.0 * sum(1 for g in lsf_sorted if g <= 15.0) / len(lsf_sorted), 1)
+                if lsf_sorted
+                else None,
+            },
+            "agreed_steady_fwd": {
+                "samples": len(ag_sorted),
+                "mean_mm": round(sum(ag_sorted) / len(ag_sorted), 1) if ag_sorted else None,
+                "median_mm": round(_quantile(ag_sorted, 0.5), 1) if ag_sorted else None,
+                "p90_mm": round(_quantile(ag_sorted, 0.9), 1) if ag_sorted else None,
+                "within_15mm_pct": round(100.0 * sum(1 for g in ag_sorted if g <= 15.0) / len(ag_sorted), 1)
+                if ag_sorted
+                else None,
+                "mean_ir_minus_lds_mm": round(sum(agreed_ir_minus_lds) / len(agreed_ir_minus_lds), 1)
+                if agreed_ir_minus_lds
                 else None,
             },
         }

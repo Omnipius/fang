@@ -176,6 +176,7 @@ class NeatoDriver(Node):
         self.vac_rpm = 0
         self.brush_rpm = 0
         self.wall_sensor_mm = -1.0
+        self.lds_wall_gap_mm = -1.0
         self.keepout_sync_ok = False
         self.keepout_sync_msg = "Pending startup sync"
         self.map_lock = threading.Lock()
@@ -435,6 +436,7 @@ class NeatoDriver(Node):
                         self.brush_rpm = int(parts[14])
                     if len(parts) >= 16:
                         self.wall_sensor_mm = float(parts[15])
+                    self.lds_wall_gap_mm = float(parts[16]) if len(parts) >= 17 else -1.0
                     if self.wheel_drops and not self.last_error:
                         self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
                     self._update_amcl_from_tf()
@@ -452,6 +454,7 @@ class NeatoDriver(Node):
                         self.brush_rpm,
                         self.wall_sensor_mm,
                         self.lds_hz,
+                        lds_wall_gap_mm=self.lds_wall_gap_mm,
                     )
                 except ValueError:
                     pass
@@ -826,6 +829,7 @@ class NeatoDriver(Node):
             "vac_rpm": self.vac_rpm,
             "brush_rpm": self.brush_rpm,
             "wall_sensor_mm": round(self.wall_sensor_mm, 1),
+            "lds_wall_gap_mm": round(float(getattr(self, "lds_wall_gap_mm", -1.0)), 1),
             "wheel_drops": self.wheel_drops,
             "bumpers": self.bumpers,
             "esp_mode": self.esp_mode,

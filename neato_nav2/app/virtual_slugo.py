@@ -162,7 +162,7 @@ class SimConfig:
     max_ang_accel: float = 0.42
     dt: float = 0.10
 
-    firmware_version: str = "alpha71"  # "alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86", "alpha87", or "alpha88"
+    firmware_version: str = "alpha71"  # "alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86", "alpha87", "alpha88", or "alpha90"
     driver_legacy_proactive: bool = False  # True simulates alpha.68 proactive scan filter
 
     # Unmapped physical world perturbations:
@@ -528,10 +528,10 @@ class VirtualEspController:
         angle_err_68 = 0.0
 
         if self.has_lds:
-            if self.cfg.firmware_version in ("alpha80", "alpha83", "alpha86", "alpha87", "alpha88"):
-                is_86 = (self.cfg.firmware_version in ("alpha86", "alpha87", "alpha88"))
-                is_87 = (self.cfg.firmware_version in ("alpha87", "alpha88"))
-                is_88 = (self.cfg.firmware_version == "alpha88")
+            if self.cfg.firmware_version in ("alpha80", "alpha83", "alpha86", "alpha87", "alpha88", "alpha90"):
+                is_86 = (self.cfg.firmware_version in ("alpha86", "alpha87", "alpha88", "alpha90"))
+                is_87 = (self.cfg.firmware_version in ("alpha87", "alpha88", "alpha90"))
+                is_88 = (self.cfg.firmware_version in ("alpha88", "alpha90"))
                 lat_off = 0.0135
                 rw_pts = []
                 use_full = self.lds_ranges is not None and len(self.lds_ranges) == 360
@@ -614,7 +614,7 @@ class VirtualEspController:
                     px_raw = r * math.cos(ang)
                     py_raw = r * math.sin(ang)
                     fb_ry = -(d_half_w - 0.022) if (is_87 and px_raw > 0.14) else -(d_half_w - 0.004)
-                    if self.cfg.firmware_version in ("alpha83", "alpha86", "alpha87", "alpha88") and px_raw > 0.05 and fb_ry <= py_raw <= (d_half_w + 0.010):
+                    if self.cfg.firmware_version in ("alpha83", "alpha86", "alpha87", "alpha88", "alpha90") and px_raw > 0.05 and fb_ry <= py_raw <= (d_half_w + 0.010):
                         on_right_wall = has_lds_wall and py_raw < -0.05 and ((-py_raw) >= (fit_ry_zero + fit_slope * px_raw) - 0.025)
                         if not on_right_wall and px_raw < front_box_x:
                             front_box_x = px_raw
@@ -639,7 +639,7 @@ class VirtualEspController:
                             fr_step_hits += 1
                             if fr_step_hits >= 2:
                                 fr_step_ahead = True
-                                if self.cfg.firmware_version not in ("alpha83", "alpha86", "alpha87", "alpha88"):
+                                if self.cfg.firmware_version not in ("alpha83", "alpha86", "alpha87", "alpha88", "alpha90"):
                                     break
                 if is_86:
                     near_end_wall = (along_rem <= 0.52 or d_goal <= 0.52 or front_box_x <= (t_front + 0.32))
@@ -736,7 +736,7 @@ class VirtualEspController:
                             fr_step_ahead = True
                             break
 
-        if self.cfg.firmware_version == "alpha88":
+        if self.cfg.firmware_version in ("alpha88", "alpha90"):
             approaching_corner = (along_rem <= 0.16 or d_goal <= 0.16 or front_box_x <= (t_front + 0.15))
         else:
             approaching_corner = (along_rem <= 0.18 or d_goal <= 0.18 or front_box_x <= (t_front + 0.16))
@@ -849,10 +849,11 @@ class VirtualEspController:
                 self.prev_edge_gap_m = -1.0
             return vt, wt
 
-        if self.cfg.firmware_version in ("alpha80", "alpha83", "alpha86", "alpha87", "alpha88"):
-            is_86 = (self.cfg.firmware_version in ("alpha86", "alpha87", "alpha88"))
-            is_87 = (self.cfg.firmware_version in ("alpha87", "alpha88"))
-            is_88 = (self.cfg.firmware_version == "alpha88")
+        if self.cfg.firmware_version in ("alpha80", "alpha83", "alpha86", "alpha87", "alpha88", "alpha90"):
+            is_86 = (self.cfg.firmware_version in ("alpha86", "alpha87", "alpha88", "alpha90"))
+            is_87 = (self.cfg.firmware_version in ("alpha87", "alpha88", "alpha90"))
+            is_88 = (self.cfg.firmware_version in ("alpha88", "alpha90"))
+            is_90 = (self.cfg.firmware_version == "alpha90")
             eff_psi = theta_wall if has_lds_wall else psi_wall
             w_intr = _clamp(2.0 * _wrap_angle(0.22 - eff_psi), 0.0, 0.24) if is_86 else 0.26
             w_step = _clamp(1.8 * _wrap_angle(0.16 - eff_psi), 0.0, 0.18) if is_86 else 0.24
@@ -863,8 +864,13 @@ class VirtualEspController:
                     vt = min(vt, _clamp(0.28 * max(0.0, along_rem) + 0.020, 0.030, 0.085))
                 else:
                     vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
-                if ir_valid:
-                    gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
+                lds_valid_ac = is_90 and has_lds_wall and lds_center_gap_m <= 0.22
+                if ir_valid or lds_valid_ac:
+                    ir_gap_ac = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
+                    if is_90:
+                        gap_m = min(lds_center_gap_m, ir_gap_ac) if (lds_valid_ac and ir_valid) else (lds_center_gap_m if lds_valid_ac else ir_gap_ac)
+                    else:
+                        gap_m = ir_gap_ac
                     if is_88:
                         if gap_m < 0.010:
                             psi_des = _clamp(5.0 * (0.010 - gap_m), 0.0, 0.16)
@@ -872,6 +878,10 @@ class VirtualEspController:
                             psi_des = -_clamp(1.8 * (gap_m - 0.012), 0.0, 0.035)
                         else:
                             psi_des = 0.0
+                        if is_90 and has_lds_wall and lds_front_gap_m < 0.008:
+                            psi_fc_ac = _clamp(4.5 * (0.008 - lds_front_gap_m), 0.0, 0.16)
+                            if psi_des < psi_fc_ac:
+                                psi_des = psi_fc_ac
                     else:
                         c_lim = 0.011 if is_87 else 0.016
                         c_g = 5.0 if is_87 else 4.5
@@ -891,11 +901,18 @@ class VirtualEspController:
                     lds_valid = has_lds_wall and lds_center_gap_m <= 0.22
                     if ir_valid or lds_valid:
                         ir_gap_m = max(0.0, (self.wall_sensor_mm - zero_mm) * 0.001)
-                        raw_gap_m = (
-                            (min(ir_gap_m, lds_center_gap_m) if (has_lds_wall and lds_center_gap_m < 0.010) else ir_gap_m)
-                            if ir_valid
-                            else lds_center_gap_m
-                        )
+                        if is_90:
+                            raw_gap_m = (
+                                min(lds_center_gap_m, ir_gap_m)
+                                if (lds_valid and ir_valid)
+                                else (lds_center_gap_m if lds_valid else ir_gap_m)
+                            )
+                        else:
+                            raw_gap_m = (
+                                (min(ir_gap_m, lds_center_gap_m) if (has_lds_wall and lds_center_gap_m < 0.010) else ir_gap_m)
+                                if ir_valid
+                                else lds_center_gap_m
+                            )
                         gap_m = (0.55 * raw_gap_m + 0.45 * self.prev_edge_gap_m) if self.prev_edge_gap_m >= 0.0 else raw_gap_m
                         self.prev_edge_gap_m = gap_m
                         raw_err = gap_m - target_gap
@@ -903,7 +920,7 @@ class VirtualEspController:
                         gap_err = 0.0 if abs(raw_err) < db else ((raw_err - db) if raw_err > 0.0 else (raw_err + db))
                         psi_cap = 0.22
                         if gap_err >= 0.0:
-                            eff_cg = lds_center_gap_m if has_lds_wall else gap_m
+                            eff_cg = (min(lds_center_gap_m, gap_m) if is_90 else lds_center_gap_m) if has_lds_wall else gap_m
                             base_p = _clamp(math.atan2(5.5 * gap_err, 1.0), 0.0, 0.28)
                             psi_cap = math.asin(_clamp((eff_cg - 0.008) / (1.35 * float(self.cfg.d_front_x)), 0.0, 0.22))
                             psi_arc = (0.75 * psi_cap) if (not fr_step_ahead and not fr_intrude and gap_m > 0.028 and eff_cg > 0.026) else 0.0
@@ -1198,7 +1215,7 @@ class VirtualEspController:
             and abs(lat_err) <= 0.18 and d_goal <= 0.22
         )
         is_clean = self.motion_profile in ("clean", "edge")
-        if self.cfg.firmware_version in ("alpha86", "alpha87", "alpha88"):
+        if self.cfg.firmware_version in ("alpha86", "alpha87", "alpha88", "alpha90"):
             arrive_r = 0.020 if (not has_yaw and self.motion_profile == "edge") else (0.040 if (not has_yaw and is_clean) else 0.08)
         else:
             arrive_r = 0.045 if (not has_yaw and is_clean) else 0.08
@@ -2232,7 +2249,7 @@ def main():
     ap.add_argument("--keepout", default="", help="Optional keepout_mask.pgm")
     ap.add_argument("--zones-json", required=True, help="Path to cleaning_zones JSON")
     ap.add_argument("--zones", default="entryway", help="Comma-separated zone IDs")
-    ap.add_argument("--fw", default="alpha88", choices=["alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86", "alpha87", "alpha88"])
+    ap.add_argument("--fw", default="alpha90", choices=["alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86", "alpha87", "alpha88", "alpha90"])
     ap.add_argument("--legacy-proactive", action="store_true")
     ap.add_argument("--door-offset", action="store_true", help="Add Entryway recessed front-door baseboard rect")
     ap.add_argument("--tree", action="store_true", help="Add unmapped round Christmas tree stand in Living Room")
