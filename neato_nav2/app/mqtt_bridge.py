@@ -27,10 +27,12 @@ class MqttBridge:
         logger=None,
         sw_version: str = "0.0.1-alpha.1",
         on_clear_error=None,
+        on_clean_zones=None,
     ):
         self.zones_mgr = zones_mgr
         self.on_clean_all = on_clean_all
         self.on_clean_zone = on_clean_zone
+        self.on_clean_zones = on_clean_zones
         self.on_stop = on_stop
         self.on_dock = on_dock
         self.on_toggle_keepout = on_toggle_keepout
@@ -107,6 +109,38 @@ class MqttBridge:
         try:
             if topic == f"{self.prefix}/cmd/clean_all":
                 self.on_clean_all()
+            elif topic == f"{self.prefix}/cmd/clean_zones":
+                zone_ids = None
+                vacuum = True
+                brush = True
+                dock_after = True
+                if payload:
+                    if payload.startswith("{") or payload.startswith("["):
+                        parsed = json.loads(payload)
+                        if isinstance(parsed, dict):
+                            raw_ids = parsed.get("zone_ids")
+                            if isinstance(raw_ids, list):
+                                zone_ids = [str(z).strip() for z in raw_ids if str(z).strip()] or None
+                            elif isinstance(raw_ids, str) and raw_ids.strip():
+                                zone_ids = [z.strip() for z in raw_ids.split(",") if z.strip()] or None
+                            if "vacuum" in parsed:
+                                vacuum = bool(parsed["vacuum"])
+                            if "brush" in parsed:
+                                brush = bool(parsed["brush"])
+                            if "dock_after" in parsed:
+                                dock_after = bool(parsed["dock_after"])
+                        elif isinstance(parsed, list):
+                            zone_ids = [str(z).strip() for z in parsed if str(z).strip()] or None
+                    else:
+                        zone_ids = [z.strip() for z in payload.split(",") if z.strip()] or None
+                if self.on_clean_zones is not None:
+                    self.on_clean_zones(zone_ids, vacuum, brush, dock_after)
+                elif not zone_ids:
+                    self.on_clean_all()
+                elif len(zone_ids) == 1:
+                    self.on_clean_zone(zone_ids[0])
+                else:
+                    self._log("warning", f"on_clean_zones not configured; ignoring multi-zone request {zone_ids}")
             elif topic == f"{self.prefix}/cmd/stop":
                 self.on_stop()
             elif topic == f"{self.prefix}/cmd/dock":

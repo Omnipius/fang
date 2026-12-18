@@ -191,6 +191,7 @@ class Nav2Manager:
         self.lock = threading.RLock()
         self.sync_lock = threading.Lock()
         self.mqtt_bridge = None
+        self.docking_active = False
 
         self.latest_status = _default_status()
         self.latest_scan = []
@@ -426,53 +427,61 @@ class Nav2Manager:
     ) -> dict:
         """Dock via /internal/dock, recovering and retrying if a transient bridge disconnect occurs."""
         dr = {"success": False, "message": "Dock not attempted"}
-        for attempt in range(max_disconnect_retries + 1):
-            if cancel_ev is not None and cancel_ev.is_set():
-                return {"success": False, "message": "Cancelled during dock"}
-            try:
-                self.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
-            except Exception:
-                pass
-            dr = self.call_driver("POST", "/internal/dock", timeout=720.0)
-            if dr.get("success"):
-                return dr
-            if cancel_ev is not None and cancel_ev.is_set():
-                return dr
-            live = self.get_live_state(force=True).get("status") or {}
-            if live.get("wheel_drops"):
-                return dr
-            msg_low = str(dr.get("message") or "").lower()
-            disconnected = (not live.get("engaged")) or any(
-                k in msg_low for k in ("tcp", "connection", "disconnected", "engage robot first")
-            )
-            if (not disconnected) or attempt >= max_disconnect_retries:
-                return dr
-            self.logger.warning(
-                f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} "
-                f"(attempt {attempt + 1}/{max_disconnect_retries}, msg={dr.get('message')}) — re-engaging..."
-            )
-            if cancel_ev is not None:
-                if cancel_ev.wait(timeout=1.5):
+        self.docking_active = True
+        if self.mqtt_bridge:
+            self.mqtt_bridge.publish_state()
+        try:
+            for attempt in range(max_disconnect_retries + 1):
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return {"success": False, "message": "Cancelled during dock"}
+                try:
+                    self.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+                except Exception:
+                    pass
+                dr = self.call_driver("POST", "/internal/dock", timeout=720.0)
+                if dr.get("success"):
                     return dr
-            else:
-                time.sleep(1.5)
-            re_ok = False
-            for r_try in range(5):
                 if cancel_ev is not None and cancel_ev.is_set():
                     return dr
-                eng = self.engage(keep_stack_on_fail=True)
-                if eng.get("success"):
-                    re_ok = True
-                    break
-                if r_try < 4:
-                    if cancel_ev is not None:
-                        if cancel_ev.wait(timeout=2.0):
-                            return dr
-                    else:
-                        time.sleep(2.0)
-            if not re_ok:
-                return dr
-        return dr
+                live = self.get_live_state(force=True).get("status") or {}
+                if live.get("wheel_drops"):
+                    return dr
+                msg_low = str(dr.get("message") or "").lower()
+                disconnected = (not live.get("engaged")) or any(
+                    k in msg_low for k in ("tcp", "connection", "disconnected", "engage robot first")
+                )
+                if (not disconnected) or attempt >= max_disconnect_retries:
+                    return dr
+                self.logger.warning(
+                    f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} "
+                    f"(attempt {attempt + 1}/{max_disconnect_retries}, msg={dr.get('message')}) — re-engaging..."
+                )
+                if cancel_ev is not None:
+                    if cancel_ev.wait(timeout=1.5):
+                        return dr
+                else:
+                    time.sleep(1.5)
+                re_ok = False
+                for r_try in range(5):
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        return dr
+                    eng = self.engage(keep_stack_on_fail=True)
+                    if eng.get("success"):
+                        re_ok = True
+                        break
+                    if r_try < 4:
+                        if cancel_ev is not None:
+                            if cancel_ev.wait(timeout=2.0):
+                                return dr
+                        else:
+                            time.sleep(2.0)
+                if not re_ok:
+                    return dr
+            return dr
+        finally:
+            self.docking_active = False
+            if self.mqtt_bridge:
+                self.mqtt_bridge.publish_state()
 
     def capture_snapshot(self) -> dict:
         if self.is_running():
@@ -1021,6 +1030,8 @@ class CleanMissionRunner:
             if self.state == "running":
                 self.state = "stopping"
                 self.message = "Stopping clean mission..."
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
 
     def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True) -> dict:
         with self.lock:
@@ -1059,6 +1070,9 @@ class CleanMissionRunner:
         if total_wps == 0:
             return {"success": False, "message": "No reachable cleanable cells in selected zones"}
 
+        if self.mgr.error_state:
+            self.mgr.clear_error()
+
         with self.lock:
             self.cancel_ev.clear()
             self.state = "running"
@@ -1072,6 +1086,8 @@ class CleanMissionRunner:
                 daemon=True,
             )
             self.thread.start()
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
     def _record_tracker_from_status(self, tracker: CleanedAreaTracker, s: dict, cleaning_now: bool):
@@ -3321,6 +3337,8 @@ def main():
         ms = mission.get_status()
         if mgr.error_state or ms["state"] in ("fault", "error") or s.get("wheel_drops"):
             top_state = "error"
+        elif mgr.docking_active or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower()):
+            top_state = "returning"
         elif ms["state"] == "running":
             top_state = "cleaning"
         elif ms["state"] == "recharging":
@@ -3364,20 +3382,40 @@ def main():
         mission.cancel()
         if mgr.is_running():
             mgr.call_driver("POST", "/internal/stop", timeout=5.0)
+        if mgr.mqtt_bridge:
+            mgr.mqtt_bridge.publish_state()
+
+    mqtt_dock_lock = threading.Lock()
+    mqtt_dock_thread = [None]
 
     def handle_mqtt_dock():
         mission.cancel()
-        if not mgr.is_running() or not mgr.get_live_state(force=True)["status"].get("engaged"):
-            r = mgr.engage()
-            if not r.get("success"):
+        with mqtt_dock_lock:
+            t = mqtt_dock_thread[0]
+            if t is not None and t.is_alive():
                 return
-        mgr.dock_with_reconnect(context="mqtt dock")
-        mgr.disengage()
+
+            def _do_dock():
+                try:
+                    if not mgr.is_running() or not mgr.get_live_state(force=True)["status"].get("engaged"):
+                        r = mgr.engage()
+                        if not r.get("success"):
+                            return
+                    mgr.dock_with_reconnect(context="mqtt dock")
+                    mgr.disengage()
+                finally:
+                    if mgr.mqtt_bridge:
+                        mgr.mqtt_bridge.publish_state()
+
+            nt = threading.Thread(target=_do_dock, daemon=True)
+            mqtt_dock_thread[0] = nt
+            nt.start()
 
     mgr.mqtt_bridge = MqttBridge(
         mgr.zones_mgr,
         on_clean_all=lambda: mission.start(None, True, True, True),
         on_clean_zone=lambda zid: mission.start([zid], True, True, True),
+        on_clean_zones=lambda zids, vac=True, br=True, dock=True: mission.start(zids, vac, br, dock),
         on_stop=handle_mqtt_stop,
         on_dock=handle_mqtt_dock,
         on_toggle_keepout=handle_mqtt_toggle_keepout,
