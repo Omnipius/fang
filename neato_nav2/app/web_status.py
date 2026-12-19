@@ -3661,11 +3661,27 @@ def main():
         res = await run_bg(mgr.call_driver, "POST", "/internal/stop", None, 5.0)
         if dock_after_stop:
             def _bg_dock():
-                time.sleep(1.5)
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    try:
+                        ms_st = (mission.get_status() or {}).get("state")
+                        live = mgr.get_live_state(force=True) or {}
+                        nav_st = live.get("nav_state")
+                        busy = (live.get("status") or {}).get("busy_maneuver")
+                        if ms_st not in ("running", "recharging") and nav_st != "navigating" and busy is None:
+                            break
+                    except Exception:
+                        break
+                    time.sleep(0.3)
                 try:
-                    mgr.dock()
-                except Exception:
-                    pass
+                    mgr.logger.info("[STOP_DOCK] Returning robot to dock after stop")
+                    dr = mgr.dock_with_reconnect("stop dock")
+                    if isinstance(dr, dict) and dr.get("success"):
+                        mgr.logger.info(f"[STOP_DOCK] Dock completed: {dr.get('message', '')}")
+                    else:
+                        mgr.logger.warning(f"[STOP_DOCK] Dock failed: {dr}")
+                except Exception as exc:
+                    mgr.logger.warning(f"[STOP_DOCK] Dock exception: {exc}")
             threading.Thread(target=_bg_dock, daemon=True).start()
             res = dict(res) if isinstance(res, dict) else {"success": True}
             res["docking"] = True

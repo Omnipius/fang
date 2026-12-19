@@ -3715,6 +3715,50 @@ class NeatoDriver(Node):
         ok[inb] = mask_arr[r_idx[inb], c_idx[inb]]
         return cand_x[ok], cand_y[ok]
 
+    @staticmethod
+    def _chamfer_ray_blocked_frac(
+        smap: dict,
+        rel_x: np.ndarray,
+        rel_y: np.ndarray,
+        x: float,
+        y: float,
+        yaw: float,
+        laser_x: float = -0.0929,
+        laser_y: float = -0.0007,
+    ) -> float:
+        """Fraction of interior laser rays (>=0.45m) passing through occupied or OOB static-map cells."""
+        occ = smap["occ"]
+        h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
+        inv_res = 1.0 / res
+        ca = math.cos(yaw)
+        sa = math.sin(yaw)
+        tx = x + ca * laser_x - sa * laser_y
+        ty = y + sa * laser_x + ca * laser_y
+        ex = x + ca * rel_x - sa * rel_y
+        ey = y + sa * rel_x + ca * rel_y
+        dx = ex - tx
+        dy = ey - ty
+        lengths = np.hypot(dx, dy)
+        keep = lengths >= 0.45
+        if int(np.sum(keep)) < 5:
+            return 0.0
+        dx = dx[keep]
+        dy = dy[keep]
+        lengths = lengths[keep]
+        ux = dx / lengths
+        uy = dy / lengths
+        u = np.linspace(0.0, 1.0, 16, dtype=np.float32)[None, :]
+        dists = 0.16 + u * (lengths[:, None] - 0.34)
+        xs = tx + ux[:, None] * dists
+        ys = ty + uy[:, None] * dists
+        cols = np.rint((xs - ox) * inv_res).astype(np.int32)
+        rows = (h - 1) - np.rint((ys - oy) * inv_res).astype(np.int32)
+        inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+        blocked_cells = ~inb
+        if np.any(inb):
+            blocked_cells[inb] = occ[rows[inb], cols[inb]]
+        return float(np.mean(np.any(blocked_cells, axis=1)))
+
     @classmethod
     def _match_scan_chamfer(
         cls,
@@ -3768,11 +3812,12 @@ class NeatoDriver(Node):
             cur_yaw,
             prior_pos_w=prior_pos_w,
             prior_yaw_w=0.0,
-            top_k=6,
+            top_k=16 if force_global else 6,
         )
         if not cands:
             return {"ok": False, "cur_err": round(raw_cur_err, 4), "reason": "no_candidates"}
 
+        max_peaks = 8 if force_global else 3
         peaks = []
         for item in cands:
             if all(
@@ -3781,8 +3826,23 @@ class NeatoDriver(Node):
                 for p in peaks
             ):
                 peaks.append(item)
-                if len(peaks) >= 3:
+                if len(peaks) >= max_peaks:
                     break
+        if force_global:
+            cur_c = int(round((cur_x - ox) / res))
+            cur_r = (h - 1) - int(round((cur_y - oy) / res))
+            if 0 <= cur_r < h and 0 <= cur_c < w and bool(smap["free"][cur_r, cur_c]):
+                if all(
+                    math.hypot(cur_x - p[2], cur_y - p[3]) > 0.40
+                    or abs(wrap_angle(cur_yaw - p[4])) > math.radians(25.0)
+                    for p in peaks
+                ):
+                    peaks.append((0.0, raw_cur_err, cur_x, cur_y, cur_yaw))
+
+        cur_blk = cls._chamfer_ray_blocked_frac(
+            smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, laser_x=laser_x, laser_y=laser_y
+        )
+        cur_eff = raw_cur_err + 0.30 * cur_blk
 
         refined = []
         for pk in peaks:
@@ -3801,15 +3861,25 @@ class NeatoDriver(Node):
                 prior_pos_w=0.0,
                 prior_yaw_w=0.0,
             )
-            refined.append((r_raw, rx, ry, ryaw))
+            if force_global:
+                r_blk = cls._chamfer_ray_blocked_frac(
+                    smap, rel_x, rel_y, rx, ry, ryaw, laser_x=laser_x, laser_y=laser_y
+                )
+                r_eff = r_raw + 0.30 * r_blk
+            else:
+                r_blk = 0.0
+                r_eff = r_raw
+            refined.append((r_eff, r_raw, r_blk, rx, ry, ryaw))
         refined.sort(key=lambda t: t[0])
-        best_raw, bx, by, byaw = refined[0]
+        best_eff, best_raw, best_blk, bx, by, byaw = refined[0]
         _, best_trim, best_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, bx, by, byaw)
-        second_raw = refined[1][0] if len(refined) >= 2 else 9.9
+        second_raw = refined[1][1] if len(refined) >= 2 else 9.9
         dpos = math.hypot(bx - cur_x, by - cur_y)
         dyaw_deg = math.degrees(wrap_angle(byaw - cur_yaw))
         if force_global:
-            accept = best_raw < 0.12
+            accept = (best_raw < 0.12) and (best_blk <= 0.25)
+            if accept and raw_cur_err < 0.055 and cur_inlier >= 0.70 and cur_blk <= 0.10 and dpos > 0.80:
+                accept = (best_eff <= cur_eff - 0.035) and (best_blk <= 0.10)
         else:
             unique_ok = (dpos < 0.30 and abs(dyaw_deg) < 18.0) or (second_raw - best_raw >= 0.012)
             inlier_ok = (dpos < 0.30 and abs(dyaw_deg) < 18.0) or (
@@ -3841,6 +3911,8 @@ class NeatoDriver(Node):
             "best_trim_err": round(best_trim, 4),
             "cur_inlier": round(cur_inlier, 3),
             "best_inlier": round(best_inlier, 3),
+            "cur_ray_blocked": round(cur_blk, 3),
+            "best_ray_blocked": round(best_blk, 3),
             "second_err": round(second_raw, 4),
             "best_x": bx,
             "best_y": by,
@@ -4400,7 +4472,16 @@ class NeatoDriver(Node):
                             u_trim = float(res.get("cur_trim_err", uerr))
                             u_inlier = float(res.get("cur_inlier", 1.0))
                         self._last_chamfer_inlier = u_inlier
-                        if uerr < 0.050 or (u_trim < 0.042 and u_inlier >= 0.45):
+                        live_env_ok = (uerr < 0.050) or (uerr < 0.080 and u_trim < 0.042 and u_inlier >= 0.55)
+                        if live_env_ok and uerr >= 0.050:
+                            pts_le = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
+                            if pts_le is not None:
+                                blk_le = self._chamfer_ray_blocked_frac(
+                                    smap, pts_le[0], pts_le[1], ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off
+                                )
+                                if blk_le > 0.22:
+                                    live_env_ok = False
+                        if live_env_ok:
                             self._last_live_env_ts = now_c
                             self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
             except Exception as exc:
@@ -5634,13 +5715,19 @@ class NeatoDriver(Node):
                         float(saved_last_amcl[2]),
                     )
                     if got_fresh_scan:
-                        self._auto_relocalize_if_drifted(force_global=True)
+                        r_loc = self._auto_relocalize_if_drifted(force_global=False)
+                        loc_err = float(r_loc.get("new_err", r_loc.get("cur_err", 9.9))) if isinstance(r_loc, dict) else 9.9
+                        if loc_err > 0.065:
+                            self._auto_relocalize_if_drifted(force_global=True)
                     else:
                         self.get_logger().warning("[ENGAGE] No fresh post-#AUTO ON scan received; skipping initial relocalization")
                 else:
                     self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)
                     if got_fresh_scan:
-                        self._auto_relocalize_if_drifted(force_global=True)
+                        r_loc = self._auto_relocalize_if_drifted(force_global=False)
+                        loc_err = float(r_loc.get("new_err", r_loc.get("cur_err", 9.9))) if isinstance(r_loc, dict) else 9.9
+                        if loc_err > 0.065:
+                            self._auto_relocalize_if_drifted(force_global=True)
                     else:
                         self.get_logger().warning("[ENGAGE] No fresh post-#AUTO ON scan received; skipping initial relocalization")
 
