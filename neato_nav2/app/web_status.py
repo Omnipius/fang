@@ -3649,9 +3649,27 @@ def main():
         mission.cancel()
         return web.json_response(await run_bg(mgr.dock_with_reconnect, "api dock"))
 
-    async def h_stop(_):
+    async def h_stop(request):
+        dock_after_stop = False
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                dock_after_stop = bool(body.get("dock", False))
+        except Exception:
+            pass
         mission.cancel()
-        return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/stop", None, 5.0))
+        res = await run_bg(mgr.call_driver, "POST", "/internal/stop", None, 5.0)
+        if dock_after_stop:
+            def _bg_dock():
+                time.sleep(1.5)
+                try:
+                    mgr.dock()
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_dock, daemon=True).start()
+            res = dict(res) if isinstance(res, dict) else {"success": True}
+            res["docking"] = True
+        return web.json_response(res)
 
     async def h_nav(request):
         data = await request.json()
