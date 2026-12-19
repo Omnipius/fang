@@ -1212,7 +1212,7 @@ class CleanMissionRunner:
         """Re-engage and restore motion profile / cleaning motors after a transient TCP disconnect."""
         if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
             return False
-        pre_amcl = self.mgr.latest_status.get("amcl")
+        pre_amcl = self.mgr.latest_status.get("amcl") or self.mgr.last_amcl
         pre_xy = (float(pre_amcl[0]), float(pre_amcl[1])) if (isinstance(pre_amcl, (list, tuple)) and len(pre_amcl) >= 2) else None
         self.mgr.get_logger().warning(
             f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} — re-engaging..."
@@ -1234,7 +1234,7 @@ class CleanMissionRunner:
             jump_m = math.hypot(float(new_amcl[0]) - pre_xy[0], float(new_amcl[1]) - pre_xy[1])
             if jump_m > 1.0:
                 self.mgr.get_logger().warning(
-                    f"[RECOVER_DISCONNECT] Robot pose jumped {jump_m:.2f}m after disconnect — aborting mission cleanly instead of resuming"
+                    f"[RECOVER_DISCONNECT] Robot pose jumped {jump_m:.2f}m after disconnect (pre=({pre_xy[0]:.2f},{pre_xy[1]:.2f}) -> new=({float(new_amcl[0]):.2f},{float(new_amcl[1]):.2f})) — aborting mission cleanly instead of resuming"
                 )
                 self._set_clean_motors(False, vacuum, brush, reason=f"abort {context} moved", force=True)
                 self.mgr.disengage()

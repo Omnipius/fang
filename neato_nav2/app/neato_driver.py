@@ -419,6 +419,8 @@ class NeatoDriver(Node):
         if not frame:
             return
         if frame.startswith("#T "):
+            if getattr(self, "_engage_handshake_active", False):
+                return
             parts = frame[3:].split()
             if len(parts) >= 12:
                 try:
@@ -481,6 +483,8 @@ class NeatoDriver(Node):
             return
 
         if frame.startswith("#S "):
+            if getattr(self, "_engage_handshake_active", False):
+                return
             if "|" not in frame:
                 return
             hdr, pts_str = frame[3:].split("|", 1)
@@ -746,7 +750,18 @@ class NeatoDriver(Node):
         mth = wrap_angle(tyaw + self.odom_th)
         self.amcl_pose = [round(mx, 3), round(my, 3), round(mth, 3)]
         if self.engaged or self.passive_mapping:
-            self.last_known_amcl = list(self.amcl_pose)
+            in_bounds = True
+            smap = getattr(self, "_static_map", None)
+            if isinstance(smap, dict) and all(k in smap for k in ("origin_x", "origin_y", "w", "h", "res")):
+                ox = float(smap["origin_x"])
+                oy = float(smap["origin_y"])
+                res = float(smap["res"])
+                in_bounds = (
+                    (ox - 1.0) <= mx <= (ox + float(smap["w"]) * res + 1.0)
+                    and (oy - 1.0) <= my <= (oy + float(smap["h"]) * res + 1.0)
+                )
+            if in_bounds:
+                self.last_known_amcl = list(self.amcl_pose)
 
     def publish_odom(self):
         if not (self.engaged or self.passive_mapping):
@@ -4086,6 +4101,19 @@ class NeatoDriver(Node):
                 scan_odom = getattr(self, "_last_scan_odom", None)
                 scan_seq = int(getattr(self, "_last_scan_seq", 0))
             if scan_odom is not None:
+                cur_ox = float(getattr(self, "odom_x", 0.0))
+                cur_oy = float(getattr(self, "odom_y", 0.0))
+                cur_oth = float(getattr(self, "odom_th", 0.0))
+                if (
+                    math.hypot(float(scan_odom[0]) - cur_ox, float(scan_odom[1]) - cur_oy) > 0.35
+                    or abs(wrap_angle(float(scan_odom[2]) - cur_oth)) > 0.50
+                ):
+                    self.get_logger().warning(
+                        f"[LOC_RECOVER] Ignoring stale scan_odom=({float(scan_odom[0]):.2f},{float(scan_odom[1]):.2f},{float(scan_odom[2]):.2f}) "
+                        f"vs live odom=({cur_ox:.2f},{cur_oy:.2f},{cur_oth:.2f})"
+                    )
+                    scan_odom = None
+            if scan_odom is not None:
                 tf_lock = getattr(self, "_tf_lock", None)
                 with (tf_lock if tf_lock is not None else nullcontext()):
                     tx, ty, tyaw = self.tf_map_odom
@@ -5383,6 +5411,7 @@ class NeatoDriver(Node):
 
                 self.rx_stop_ev.clear()
                 self.auto_mode = False
+                self._engage_handshake_active = True
                 self.sock = s
                 self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
                 self.rx_thread.start()
@@ -5438,6 +5467,24 @@ class NeatoDriver(Node):
                 ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
                 if "AUTO_ON" not in ack:
                     raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+                self.odom_x = 0.0
+                self.odom_y = 0.0
+                self.odom_th = 0.0
+                self.vx = 0.0
+                self.vth = 0.0
+                self.valid_rays = 0
+                self._last_scan_ts = 0.0
+                self._prev_scan_sig = None
+                self._prev_scan_odom = None
+                self._frozen_scan_streak = 0
+                if getattr(self, "lds_stalled_ev", None) is not None:
+                    self.lds_stalled_ev.clear()
+                _cl = getattr(self, "_chamfer_lock", None)
+                with (_cl if _cl is not None else nullcontext()):
+                    self._last_scan_odom = None
+                    self._chamfer_scan = None
+                    pre_auto_scan_seq = int(getattr(self, "_last_scan_seq", 0))
+                self._engage_handshake_active = False
                 self._send_geom_config()
                 if self.ext_pwr == 1:
                     lx_off, ly_off = self._laser_offset()
@@ -5457,14 +5504,19 @@ class NeatoDriver(Node):
                         tx0, ty0, tyaw0 = self.tf_map_odom
                     self._send_line(f"#TF {tx0:.4f} {ty0:.4f} {tyaw0:.4f}")
 
+                got_fresh_scan = False
                 for _ in range(3):
                     if not self.engaged or not self.sock:
                         raise RuntimeError(self.last_error or "TCP bridge disconnected waiting for initial scan")
+                    if int(getattr(self, "_last_scan_seq", 0)) > pre_auto_scan_seq and self.valid_rays >= 50:
+                        got_fresh_scan = True
+                        break
                     self.scan_ev.clear()
                     self.scan_ev.wait(timeout=4.0)
                     if not self.engaged or not self.sock:
                         raise RuntimeError(self.last_error or "TCP bridge disconnected waiting for initial scan")
-                    if self.valid_rays >= 50:
+                    if int(getattr(self, "_last_scan_seq", 0)) > pre_auto_scan_seq and self.valid_rays >= 50:
+                        got_fresh_scan = True
                         break
 
                 if self.ext_pwr == 1:
@@ -5476,10 +5528,16 @@ class NeatoDriver(Node):
                         float(saved_last_amcl[1]),
                         float(saved_last_amcl[2]),
                     )
-                    self._auto_relocalize_if_drifted(force_global=True)
+                    if got_fresh_scan:
+                        self._auto_relocalize_if_drifted(force_global=True)
+                    else:
+                        self.get_logger().warning("[ENGAGE] No fresh post-#AUTO ON scan received; skipping initial relocalization")
                 else:
                     self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)
-                    self._auto_relocalize_if_drifted(force_global=True)
+                    if got_fresh_scan:
+                        self._auto_relocalize_if_drifted(force_global=True)
+                    else:
+                        self.get_logger().warning("[ENGAGE] No fresh post-#AUTO ON scan received; skipping initial relocalization")
 
                 self._last_engage_ok_ts = time.monotonic()
                 res.success = True
@@ -5493,6 +5551,8 @@ class NeatoDriver(Node):
                 self._handle_disconnect()
                 res.success = False
                 res.message = f"Engage failed: {exc}"
+            finally:
+                self._engage_handshake_active = False
         return res
 
     def srv_disengage(self, req, res):
