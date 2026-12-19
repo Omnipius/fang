@@ -2149,7 +2149,8 @@ class CleanMissionRunner:
                                         self.mgr.get_logger().warning(
                                             f"Skipping {zname} edge corner {target_idx}/{len(ring) - 1} ({st}, consec_skips={consec_edge_skips})"
                                         )
-                                        if consec_edge_skips >= 2 and mid_edge_replans < 4 and (len(ring) - target_idx) >= 4:
+                                        next_ei = self._advance_after_skipped_corner(ring, target_idx)
+                                        if consec_edge_skips >= 2 and mid_edge_replans < 4 and (len(ring) - next_ei) >= 4:
                                             cur_sk = self.mgr.get_live_state()["status"]
                                             c_pose_sk = cur_sk.get("amcl") or cur_sk.get("odom") or [target_wp["x"], target_wp["y"], 0.0]
                                             c_xy_sk = (float(c_pose_sk[0]), float(c_pose_sk[1]))
@@ -2159,16 +2160,17 @@ class CleanMissionRunner:
                                                 new_edge_sk = new_zp_sk.get("edge_waypoints") or []
                                                 if new_edge_sk:
                                                     unblocked_sk = [
-                                                        w for w in ring[target_idx : min(len(ring) - 1, target_idx + 10)]
+                                                        w for w in ring[next_ei : min(len(ring) - 1, next_ei + 10)]
                                                         if w.get("action", "drive") == "drive"
+                                                        and math.hypot(w["x"] - target_wp["x"], w["y"] - target_wp["y"]) >= 0.45
                                                         and not self._edge_waypoints_blocked_by_live_env([w])
                                                     ]
                                                     anchor_sk = (unblocked_sk[0]["x"], unblocked_sk[0]["y"]) if unblocked_sk else c_xy_sk
                                                     tail_sk = self._splice_mid_edge_replan(
-                                                        ring, target_idx, new_edge_sk, anchor_sk, ring_end_xy, max_extra_wps=65
+                                                        ring, next_ei, new_edge_sk, anchor_sk, ring_end_xy, max_extra_wps=65
                                                     )
-                                                    if tail_sk:
-                                                        ring = ring[:target_idx] + tail_sk
+                                                    if tail_sk and math.hypot(tail_sk[0]["x"] - target_wp["x"], tail_sk[0]["y"] - target_wp["y"]) >= 0.35:
+                                                        ring = ring[:next_ei] + tail_sk
                                                         floops = new_zp_sk.get("furniture_edge_waypoints") or []
                                                         stripes = new_zp_sk.get("stripe_waypoints") or []
                                                         self._update_zone_preview_and_total(zone_plans, z_idx, new_zp_sk)
@@ -2176,7 +2178,7 @@ class CleanMissionRunner:
                                                             total_steps = max(
                                                                 1,
                                                                 step_done
-                                                                + (len(ring) - target_idx)
+                                                                + (len(ring) - next_ei)
                                                                 + sum(len(fl_i) for fl_i in floops)
                                                                 + len(stripes)
                                                                 + sum(
@@ -2189,14 +2191,14 @@ class CleanMissionRunner:
                                                             self.wp_total = total_steps
                                                         mid_edge_replans += 1
                                                         consec_edge_skips = 0
-                                                        last_mid_edge_replan_ei = target_idx
-                                                        ei = target_idx
+                                                        last_mid_edge_replan_ei = next_ei
+                                                        ei = next_ei
                                                         self.mgr.get_logger().info(
                                                             f"[LIVE_REMAP_REPLAN] Mid-edge replan after consecutive skips in {zname} "
                                                             f"(rem_edge={len(tail_sk)}, replan={mid_edge_replans}/4)"
                                                         )
                                                         continue
-                                        ei = self._advance_after_skipped_corner(ring, target_idx)
+                                        ei = next_ei
                                         continue
                                     consec_edge_skips = 0
                                     if target_wp.get("corner") == "inside" and target_idx + 1 < len(ring) and ring[target_idx + 1].get("action") == "reverse":

@@ -4728,7 +4728,15 @@ class NeatoDriver(Node):
             "protrusion": protrusion,
         }
 
-    def _edge_detour_acceptable(self, pts2: list, cur_xy: tuple, goal_xy: tuple, ls_xy: tuple = None) -> bool:
+    def _edge_detour_acceptable(
+        self,
+        pts2: list,
+        cur_xy: tuple,
+        goal_xy: tuple,
+        ls_xy: tuple = None,
+        max_dev_m: float = 0.65,
+        max_len_floor: float = 1.85,
+    ) -> bool:
         """Keep edge-mode Nav2 detours tightly bounded near the wall line; skip single <=1m wp instead of wandering."""
         if not pts2:
             return False
@@ -4741,12 +4749,12 @@ class NeatoDriver(Node):
             ref_line = [ls_xy, goal_xy]
             cur_dev = self._point_to_polyline_dist(float(cur_xy[0]), float(cur_xy[1]), ref_line)
             max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
-            dev_ok = max_dev <= max(0.65, cur_dev + 0.25)
+            dev_ok = max_dev <= max(float(max_dev_m), cur_dev + 0.25)
         else:
             ref_line = [cur_xy, goal_xy]
             max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
-            dev_ok = max_dev <= 0.65
-        return detour_len <= max(1.85, 2.2 * straight_d + 0.45) and dev_ok
+            dev_ok = max_dev <= float(max_dev_m)
+        return detour_len <= max(float(max_len_floor), 2.2 * straight_d + 0.45) and dev_ok
 
     def _handle_bumper_tap(
         self,
@@ -5139,7 +5147,14 @@ class NeatoDriver(Node):
                 pts
                 and self.motion_profile == "edge"
                 and ls_xy is not None
-                and not self._edge_detour_acceptable(pts, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
+                and not self._edge_detour_acceptable(
+                    pts,
+                    (self.amcl_pose[0], self.amcl_pose[1]),
+                    (x, y),
+                    ls_xy,
+                    max_dev_m=1.15,
+                    max_len_floor=2.60,
+                )
             ):
                 self.last_error = f"Initial edge detour too wide/long for ({x:.2f}, {y:.2f})"
                 self.get_logger().warning(
