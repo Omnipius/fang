@@ -4737,9 +4737,16 @@ class NeatoDriver(Node):
             math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
             for a, b in zip(pts2[:-1], pts2[1:])
         )
-        ref_line = [ls_xy, goal_xy] if ls_xy else [cur_xy, goal_xy]
-        max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
-        return detour_len <= max(1.85, 2.2 * straight_d + 0.45) and max_dev <= 0.65
+        if ls_xy is not None:
+            ref_line = [ls_xy, goal_xy]
+            cur_dev = self._point_to_polyline_dist(float(cur_xy[0]), float(cur_xy[1]), ref_line)
+            max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
+            dev_ok = max_dev <= max(0.65, cur_dev + 0.25)
+        else:
+            ref_line = [cur_xy, goal_xy]
+            max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
+            dev_ok = max_dev <= 0.65
+        return detour_len <= max(1.85, 2.2 * straight_d + 0.45) and dev_ok
 
     def _handle_bumper_tap(
         self,
@@ -4943,12 +4950,22 @@ class NeatoDriver(Node):
             if not pts2:
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                 pts2_ideal = False
+                if (
+                    pts2
+                    and self.motion_profile == "edge"
+                    and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
+                ):
+                    self.get_logger().warning(
+                        f"[EDGE_DETOUR_REJECT] Bumper grazing detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp"
+                    )
+                    return (GoalStatus.STATUS_ABORTED, None, False)
             if not pts2:
                 self._send_line("#STOP_WHEELS")
                 self.last_error = "No recovery path after grazing bumper nudge"
                 return (GoalStatus.STATUS_ABORTED, None, False)
             return (None, pts2, pts2_ideal)
 
+        edge_corner_stop_d = 0.28 if (self.motion_profile == "edge" and is_front_corner) else 0.35
         if (
             not is_snag
             and self.motion_profile in ("clean", "edge")
@@ -4956,7 +4973,7 @@ class NeatoDriver(Node):
             and (
                 math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.14
                 or (
-                    math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.35
+                    math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < edge_corner_stop_d
                     and front_min <= (t_front + 0.08)
                 )
             )
@@ -5118,6 +5135,17 @@ class NeatoDriver(Node):
         pts_is_ideal_line = bool(pts)
         if not pts:
             pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+            if (
+                pts
+                and self.motion_profile == "edge"
+                and ls_xy is not None
+                and not self._edge_detour_acceptable(pts, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
+            ):
+                self.last_error = f"Initial edge detour too wide/long for ({x:.2f}, {y:.2f})"
+                self.get_logger().warning(
+                    f"[EDGE_DETOUR_REJECT] Initial Nav2 plan too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp"
+                )
+                return GoalStatus.STATUS_ABORTED
         if not pts:
             self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"
             self.get_logger().warning(self.last_error)
@@ -5191,6 +5219,17 @@ class NeatoDriver(Node):
                     return GoalStatus.STATUS_ABORTED
                 deadline += (time.monotonic() - t0)
                 pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                if (
+                    pts2
+                    and self.motion_profile == "edge"
+                    and ls_xy is not None
+                    and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
+                ):
+                    self.last_error = f"Post-UART edge detour too wide/long for ({x:.2f}, {y:.2f})"
+                    self.get_logger().warning(
+                        f"[EDGE_DETOUR_REJECT] Post-UART edge detour too wide/long for ({x:.2f},{y:.2f}) -> skipping wp"
+                    )
+                    return GoalStatus.STATUS_ABORTED
                 if not pts2:
                     self.last_error = "No path after UART recovery"
                     return GoalStatus.STATUS_ABORTED
