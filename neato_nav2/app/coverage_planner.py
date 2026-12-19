@@ -1045,6 +1045,99 @@ def _expand_kinematic_edge_waypoints(
     return expanded
 
 
+def _subdivide_waypoints_max_step(
+    wps: list,
+    max_step_m: float = 1.0,
+    solid_obs: np.ndarray = None,
+    nav_mask: np.ndarray = None,
+    res: float = 0.05,
+    ox: float = 0.0,
+    oy: float = 0.0,
+    h: int = 0,
+    w: int = 0,
+    d_half_w: float = NEATO_HALF_W,
+) -> list:
+    """Enforce maximum spacing between consecutive waypoints (routing around obstacles when nav_mask is given)."""
+    if len(wps) < 2 or max_step_m <= 0.05:
+        return list(wps)
+    out = [dict(wps[0])]
+    for raw_cur in wps[1:]:
+        cur = dict(raw_cur)
+        act = cur.get("action", "drive")
+        if act in ("rotate", "reverse"):
+            out.append(cur)
+            continue
+        prev = out[-1]
+        px, py = float(prev["x"]), float(prev["y"])
+        cx, cy = float(cur["x"]), float(cur["y"])
+        d_total = math.hypot(cx - px, cy - py)
+        if d_total <= max_step_m + 1e-4:
+            out.append(cur)
+            continue
+        pts_xy = [(px, py), (cx, cy)]
+        if nav_mask is not None and h > 0 and w > 0:
+            a_rc = ((h - 1) - (py - oy) / res, (px - ox) / res)
+            b_rc = ((h - 1) - (cy - oy) / res, (cx - ox) / res)
+            if not _line_clear_on_mask(nav_mask, a_rc, b_rc):
+                chain = _route_on_mask(nav_mask, a_rc, b_rc)
+                if len(chain) >= 2:
+                    pts_xy = [(px, py)] + [
+                        (ox + p[1] * res, oy + (h - 1 - p[0]) * res) for p in chain[1:-1]
+                    ] + [(cx, cy)]
+        n_legs = len(pts_xy) - 1
+        last_yaw = float(cur.get("yaw", 0.0))
+        for li in range(n_legs):
+            x0, y0 = pts_xy[li]
+            x1, y1 = pts_xy[li + 1]
+            leg_d = math.hypot(x1 - x0, y1 - y0)
+            if leg_d <= 1e-4:
+                continue
+            leg_yaw = math.atan2(y1 - y0, x1 - x0)
+            last_yaw = leg_yaw
+            n_seg = max(1, int(math.ceil(leg_d / max_step_m)))
+            for k in range(1, n_seg):
+                t = k / float(n_seg)
+                mx = x0 + t * (x1 - x0)
+                my = y0 + t * (y1 - y0)
+                wr = (
+                    bool(has_right_wall_on_map(mx, my, leg_yaw, solid_obs, res, ox, oy, h, w, d_half_w))
+                    if (solid_obs is not None and h > 0 and w > 0)
+                    else bool(cur.get("wall_right", False))
+                )
+                out.append({
+                    "x": round(mx, 3),
+                    "y": round(my, 3),
+                    "yaw": round(float(_wrap_angle(leg_yaw)), 3),
+                    "zone_id": cur["zone_id"],
+                    "zone_name": cur["zone_name"],
+                    "phase": cur.get("phase", "edge"),
+                    "action": "drive",
+                    "mid_segment": True,
+                    "wall_right": wr,
+                })
+            if li < n_legs - 1:
+                wr = (
+                    bool(has_right_wall_on_map(x1, y1, leg_yaw, solid_obs, res, ox, oy, h, w, d_half_w))
+                    if (solid_obs is not None and h > 0 and w > 0)
+                    else bool(cur.get("wall_right", False))
+                )
+                out.append({
+                    "x": round(x1, 3),
+                    "y": round(y1, 3),
+                    "yaw": round(float(_wrap_angle(leg_yaw)), 3),
+                    "zone_id": cur["zone_id"],
+                    "zone_name": cur["zone_name"],
+                    "phase": cur.get("phase", "edge"),
+                    "action": "drive",
+                    "mid_segment": True,
+                    "wall_right": wr,
+                })
+        if n_legs > 1:
+            cur["yaw"] = round(float(_wrap_angle(last_yaw)), 3)
+        out.append(cur)
+    return out
+
+
 def _expand_kinematic_stripe_waypoints(raw_stripe_wps: list, initial_yaw: float = None) -> list:
     """Insert explicit stop+scan+rotate waypoints before every stripe and >20deg turn/lane-shift."""
     if not raw_stripe_wps:
@@ -1422,8 +1515,8 @@ def _plan_pocket_stripes(
     lane_step: int,
     start_rc: tuple,
 ) -> list:
-    """Add minimal orthogonal centerline sweeps for >=14-cell interior pockets missed by primary stripes."""
-    if int(np.count_nonzero(rem_uncov)) < 14 or not angles:
+    """Add PCA/orthogonal & curved-corridor sweeps for >=8-cell pockets and between-furniture aisles."""
+    if int(np.count_nonzero(rem_uncov)) < 8 or not angles:
         return []
     h, w = rem_uncov.shape
     vis = np.zeros_like(rem_uncov, dtype=bool)
@@ -1448,11 +1541,21 @@ def _plan_pocket_stripes(
                         vis[nr, nc] = True
                         comp.append((nr, nc))
                         q.append((nr, nc))
-        if len(comp) < 14:
+        if len(comp) < 8:
             continue
         cr_arr = np.array([p[0] for p in comp], dtype=float)
         cc_arr = np.array([p[1] for p in comp], dtype=float)
-        best_th = max(angles, key=lambda th: float(np.ptp(cc_arr * math.cos(th) + cr_arr * math.sin(th))))
+        cand_angles = list(angles)
+        if len(comp) >= 8:
+            dc_m = cc_arr - float(np.mean(cc_arr))
+            dr_m = cr_arr - float(np.mean(cr_arr))
+            cov_xx = float(np.dot(dc_m, dc_m))
+            cov_yy = float(np.dot(dr_m, dr_m))
+            cov_xy = float(np.dot(dc_m, dr_m))
+            if (cov_xx + cov_yy) > 1e-3:
+                th_pca = 0.5 * math.atan2(2.0 * cov_xy, cov_xx - cov_yy)
+                cand_angles.extend([th_pca, th_pca + 0.5 * math.pi])
+        best_th = max(cand_angles, key=lambda th: float(np.ptp(cc_arr * math.cos(th) + cr_arr * math.sin(th))))
         ux, uy = math.cos(best_th), math.sin(best_th)
         vx, vy = -uy, ux
         v_proj = cc_arr * vx + cr_arr * vy
@@ -1471,31 +1574,50 @@ def _plan_pocket_stripes(
         comp_mask = np.zeros_like(rem_uncov, dtype=bool)
         for rr, cc in comp:
             comp_mask[rr, cc] = True
+        min_gain = 6 if len(comp) >= 12 else 8
         for v0 in v_vals:
             cs = np.rint(u_s * ux + v0 * vx).astype(int)
             rs = np.rint(u_s * uy + v0 * vy).astype(int)
             inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
             line = np.zeros(len(u_s), dtype=bool)
             line[inb] = pocket_nav[rs[inb], cs[inb]]
-            for a, b in _extract_runs(line, min_cells=5):
+            for a, b in _extract_runs(line, min_cells=3):
                 rr_s, cc_s = rs[a : b + 1], cs[a : b + 1]
                 hits = np.where(comp_mask[rr_s, cc_s] & (~cov_extra[rr_s, cc_s]))[0]
-                if len(hits) < 3:
+                if len(hits) < 2:
                     continue
                 i0 = max(0, int(hits[0]) - 2)
                 i1 = min(len(rr_s) - 1, int(hits[-1]) + 2)
-                if i1 - i0 < 4:
+                if i1 - i0 < 2:
                     continue
                 p0 = (float(rr_s[i0]), float(cc_s[i0]))
                 p1 = (float(rr_s[i1]), float(cc_s[i1]))
-                if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 4.5:
+                if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 2.5:
                     continue
                 tmp = np.zeros_like(rem_uncov, dtype=bool)
                 _stamp_segment(tmp, p0, p1, brush_r=2.5)
                 gain = int(np.count_nonzero(tmp & comp_mask & (~cov_extra)))
-                if gain >= 10:
+                if gain >= min_gain:
                     cov_extra |= tmp
                     picked.append((p0, p1))
+        # Curved / narrow corridor fallback for remaining uncovered cells between furniture
+        comp_rem = comp_mask & (~cov_extra)
+        if int(np.count_nonzero(comp_rem)) >= 12:
+            rr_r, cc_r = np.where(comp_rem)
+            pts_rem = list(zip(rr_r.tolist(), cc_r.tolist()))
+            seed = pts_rem[0]
+            p_a = max(pts_rem, key=lambda p: (p[0] - seed[0]) ** 2 + (p[1] - seed[1]) ** 2)
+            p_b = max(pts_rem, key=lambda p: (p[0] - p_a[0]) ** 2 + (p[1] - p_a[1]) ** 2)
+            if math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1]) >= 3.0:
+                chain = _route_on_mask(safe_nav, p_a, p_b)
+                for s0, s1 in zip(chain[:-1], chain[1:]):
+                    if math.hypot(s1[0] - s0[0], s1[1] - s0[1]) < 2.0:
+                        continue
+                    tmp = np.zeros_like(rem_uncov, dtype=bool)
+                    _stamp_segment(tmp, s0, s1, brush_r=2.5)
+                    if int(np.count_nonzero(tmp & comp_mask & (~cov_extra))) >= 6:
+                        cov_extra |= tmp
+                        picked.append(((float(s0[0]), float(s0[1])), (float(s1[0]), float(s1[1]))))
     if not picked:
         return []
 
@@ -2045,13 +2167,12 @@ def plan_coverage(
                 edge_entry = _find_edge_entry(edge_loop, wall_occ, cur_xy_for_entry, res, ox, oy, h, w)
                 cur_rc = (edge_loop[-1][0], edge_loop[-1][1])
 
-            fl_edge_mask = _box_erosion(edge_cleanable, 1) & edge_cleanable
             raw_floops = _extract_furniture_loops(
-                fl_edge_mask if np.any(fl_edge_mask) else edge_cleanable,
+                edge_cleanable,
                 z_mask,
                 res,
                 inside_shift_cells=inside_shift_cells,
-                min_area_m2=0.18,
+                min_area_m2=0.10,
             )
             z_rows, z_cols = np.where(z_mask)
             z_roi = (
@@ -2125,7 +2246,24 @@ def plan_coverage(
             sweep_info["num_runs"] += len(leg_probes)
             sweep_info["u_turns"] += len(leg_probes)
 
-        pocket_nav = cleanable & _box_erosion(edge_cleanable, 3) if perimeter_pass and np.any(edge_cleanable) else cleanable
+        if perimeter_pass and np.any(edge_cleanable):
+            _ec_obs = ~edge_cleanable
+            _ext_obs = np.zeros_like(_ec_obs, dtype=bool)
+            _by, _bx = np.where(_ec_obs & (np.arange(h)[:, None] == 0) | _ec_obs & (np.arange(h)[:, None] == h - 1) | _ec_obs & (np.arange(w)[None, :] == 0) | _ec_obs & (np.arange(w)[None, :] == w - 1))
+            if len(_by) > 0:
+                _q_ext = deque(zip(_by.tolist(), _bx.tolist()))
+                _ext_obs[_by, _bx] = True
+                while _q_ext:
+                    _cr, _cc = _q_ext.popleft()
+                    for _dr, _dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        _nr, _nc = _cr + _dr, _cc + _dc
+                        if 0 <= _nr < h and 0 <= _nc < w and _ec_obs[_nr, _nc] and not _ext_obs[_nr, _nc]:
+                            _ext_obs[_nr, _nc] = True
+                            _q_ext.append((_nr, _nc))
+            _outer_inset = _box_erosion(~_ext_obs, max(3, int(round(lane_spacing_m / res)) - 1))
+            pocket_nav = cleanable & _outer_inset
+        else:
+            pocket_nav = cleanable
         rem_uncov = pocket_nav & (~covered_zone)
         pocket_runs = _plan_pocket_stripes(rem_uncov, pocket_nav, safe, angles, lane_step, probe_start)
         if pocket_runs:
@@ -2146,19 +2284,52 @@ def plan_coverage(
         zone_edge_obs = raw_obs | (~z_mask)
         zone_obs_dist_m = np.maximum(0.0, (_distance_from_obstacles(zone_edge_obs, max_dist=12.0) - 0.5) * res)
         raw_edge_world = _annotate_edge_corners(_to_world_wps(z_edge), inside_backup_m, outside_backup_max_m)
-        edge_world = _expand_kinematic_edge_waypoints(
-            raw_edge_world, zone_obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
+        edge_world = _subdivide_waypoints_max_step(
+            _expand_kinematic_edge_waypoints(
+                raw_edge_world, zone_obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
+            ),
+            max_step_m=1.0,
+            solid_obs=solid_obs,
+            nav_mask=None,
+            res=res,
+            ox=ox,
+            oy=oy,
+            h=h,
+            w=w,
+            d_half_w=d_half_w,
         )
         raw_floop_world = [
             _annotate_edge_corners(_to_world_wps(fl), inside_backup_m, outside_backup_max_m) for fl in floops
         ]
         floop_world = [
-            _expand_kinematic_edge_waypoints(
-                flw, zone_obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
+            _subdivide_waypoints_max_step(
+                _expand_kinematic_edge_waypoints(
+                    flw, zone_obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin
+                ),
+                max_step_m=1.0,
+                solid_obs=solid_obs,
+                nav_mask=None,
+                res=res,
+                ox=ox,
+                oy=oy,
+                h=h,
+                w=w,
+                d_half_w=d_half_w,
             )
             for flw in raw_floop_world
         ]
-        stripe_world = _expand_kinematic_stripe_waypoints(_to_world_wps(zone_stripe_pts))
+        stripe_world = _subdivide_waypoints_max_step(
+            _expand_kinematic_stripe_waypoints(_to_world_wps(zone_stripe_pts)),
+            max_step_m=1.0,
+            solid_obs=solid_obs,
+            nav_mask=safe,
+            res=res,
+            ox=ox,
+            oy=oy,
+            h=h,
+            w=w,
+            d_half_w=d_half_w,
+        )
 
         def _emit_kin_loop_segments(loop_wps: list):
             nonlocal prev_rc, est_len

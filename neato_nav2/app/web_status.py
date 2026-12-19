@@ -1520,6 +1520,18 @@ class CleanMissionRunner:
             lp["zone_plans"][z_idx] = new_zp
 
     @staticmethod
+    def _advance_after_skipped_corner(ring: list, target_idx: int) -> int:
+        """Advance past coupled reverse/rotate/reengage steps of a skipped corner to the next wall drive waypoint."""
+        nxt = target_idx + 1
+        if target_idx < len(ring) and ring[target_idx].get("corner") in ("inside", "outside"):
+            while nxt < len(ring) and (
+                ring[nxt].get("action") in ("reverse", "rotate")
+                or ring[nxt].get("phase") == "edge_reengage"
+            ):
+                nxt += 1
+        return nxt
+
+    @staticmethod
     def _merge_reengage_goal(ring: list, idx: int) -> tuple:
         """Merge contiguous edge_reengage drive waypoints into one continuous goal via_points list."""
         wp = ring[idx]
@@ -2001,7 +2013,7 @@ class CleanMissionRunner:
                                             ]
                                             anchor = (unblocked_cands[0]["x"], unblocked_cands[0]["y"]) if unblocked_cands else c_xy
                                             tail = self._splice_mid_edge_replan(
-                                                ring, ei, new_edge, anchor, ring_end_xy, max_extra_wps=35
+                                                ring, ei, new_edge, anchor, ring_end_xy, max_extra_wps=65
                                             )
                                             if tail:
                                                 ring = ring[:ei] + tail
@@ -2135,6 +2147,8 @@ class CleanMissionRunner:
                                         self.mgr.get_logger().warning(
                                             f"Skipping {zname} edge corner {target_idx}/{len(ring) - 1} ({st})"
                                         )
+                                        ei = self._advance_after_skipped_corner(ring, target_idx)
+                                        continue
                                     elif target_wp.get("corner") == "inside" and target_idx + 1 < len(ring) and ring[target_idx + 1].get("action") == "reverse":
                                         cr = self.mgr.call_driver(
                                             "POST",
@@ -2398,6 +2412,8 @@ class CleanMissionRunner:
                                         break
                                     if st != "done:4":
                                         self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
+                                        w_idx = self._advance_after_skipped_corner(fl, target_w_idx)
+                                        continue
                                     elif ("action" not in target_wpt) and target_wpt.get("corner") in ("inside", "outside"):
                                         cm = self.mgr.call_driver(
                                             "POST",
