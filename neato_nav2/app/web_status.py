@@ -1534,6 +1534,43 @@ class CleanMissionRunner:
         via = [(float(w["x"]), float(w["y"])) for w in ring[idx:target_idx]] or None
         return target_idx, via
 
+    def _waypoint_blocked_by_live_env(self, wp: dict, clearance_m: float = 0.18) -> bool:
+        """True if wp lies within clearance_m of newly added obstacles in LIVE_ENV_PGM."""
+        if not wp or not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
+            return False
+        try:
+            with open(MAP_PGM, "rb") as _bfp:
+                with Image.open(_bfp) as bim:
+                    base_arr = np.array(bim.convert("L"))
+            with open(LIVE_ENV_PGM, "rb") as _lfp:
+                with Image.open(_lfp) as lim:
+                    live_arr = np.array(lim.convert("L"))
+            if base_arr.shape != live_arr.shape:
+                return False
+            added = (base_arr >= 230) & (live_arr < 100)
+            if not np.any(added):
+                return False
+            h, w = added.shape
+            res = float(self.mgr.meta["resolution"])
+            ox, oy = float(self.mgr.meta["origin"][0]), float(self.mgr.meta["origin"][1])
+            rad_cells = max(2, int(round(float(clearance_m) / max(1e-6, res))))
+            rad2 = rad_cells * rad_cells
+            col = int(round((float(wp["x"]) - ox) / res))
+            row = (h - 1) - int(round((float(wp["y"]) - oy) / res))
+            for dr in range(-rad_cells, rad_cells + 1):
+                rr = row + dr
+                if rr < 0 or rr >= h:
+                    continue
+                for dc in range(-rad_cells, rad_cells + 1):
+                    if dr * dr + dc * dc > rad2:
+                        continue
+                    cc = col + dc
+                    if 0 <= cc < w and added[rr, cc]:
+                        return True
+        except Exception:
+            pass
+        return False
+
     def _edge_waypoints_blocked_by_live_env(self, wps: list) -> bool:
         """True if any waypoint in wps lies within 0.10m of newly added obstacles in LIVE_ENV_PGM."""
         if not wps or not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
@@ -2299,6 +2336,13 @@ class CleanMissionRunner:
                                         with self.lock:
                                             self.wp_index = step_done
                                             self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
+                                    if self._waypoint_blocked_by_live_env(target_wpt, clearance_m=0.15):
+                                        self.mgr.get_logger().info(
+                                            f"[LIVE_OBS_SKIP] Skipping occluded {zname} furniture wp "
+                                            f"({target_wpt['x']:.2f},{target_wpt['y']:.2f}) inside newly mapped obstacle"
+                                        )
+                                        w_idx = target_w_idx + 1
+                                        continue
                                     st = ""
                                     for wpt_try in range(2):
                                         if did_rc or w_idx <= 0:
@@ -2485,6 +2529,15 @@ class CleanMissionRunner:
                                 final_state = "fault"
                                 final_msg = f"Robot offline / disconnected during {zname}"
                                 return
+                            stripe_rec_tries = 0
+                            idx += 1
+                            continue
+
+                        if self._waypoint_blocked_by_live_env(wp, clearance_m=0.18):
+                            self.mgr.get_logger().info(
+                                f"[LIVE_OBS_SKIP] Skipping occluded {zname} stripe wp {idx + 1} "
+                                f"({wp['x']:.2f},{wp['y']:.2f}) inside newly mapped obstacle"
+                            )
                             stripe_rec_tries = 0
                             idx += 1
                             continue

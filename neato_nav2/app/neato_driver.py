@@ -1326,23 +1326,6 @@ class NeatoDriver(Node):
                 res = self._chamfer_track_step(
                     smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off
                 )
-                if res.get("ok") and not res.get("accept") and float(res.get("cur_err", 0.0)) > 0.16:
-                    res4 = self._match_scan_chamfer(
-                        smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off
-                    )
-                    cur_err_f = float(res.get("cur_err", 0.0))
-                    best4 = float(res4.get("best_err", 9.9))
-                    sec4 = float(res4.get("second_err", 9.9))
-                    if (
-                        res4.get("ok")
-                        and best4 < 0.095
-                        and best4 <= cur_err_f - 0.080
-                        and best4 <= cur_err_f * 0.55
-                        and (sec4 - best4 >= 0.015)
-                    ):
-                        res4["tier"] = 4
-                        res4["accept"] = True
-                        res = res4
                 if res.get("ok") and res.get("accept"):
                     bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
                     if scan_odom is not None:
@@ -1372,10 +1355,15 @@ class NeatoDriver(Node):
                     if res.get("accept"):
                         ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
                         uerr = float(res.get("best_err", 9.9))
+                        u_trim = float(res.get("best_trim_err", uerr))
+                        u_inlier = float(res.get("best_inlier", 1.0))
                     else:
                         ux, uy, uyaw = cur_x, cur_y, cur_yaw
                         uerr = float(res.get("cur_err", 9.9))
-                    if uerr < 0.085:
+                        u_trim = float(res.get("cur_trim_err", uerr))
+                        u_inlier = float(res.get("cur_inlier", 1.0))
+                    self._last_chamfer_inlier = u_inlier
+                    if uerr < 0.085 or (u_trim < 0.055 and u_inlier >= 0.42):
                         self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
             return res
         finally:
@@ -1426,10 +1414,32 @@ class NeatoDriver(Node):
                 self._send_line(f"#ROTATE {tyaw:.4f} 0")
                 st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
             if st_r in ("bumper", "stalled", "timeout") and abs(wrap_angle(tyaw - float(self.amcl_pose[2]))) > math.radians(15.0):
-                self.get_logger().info(f"[TURN_BUMP] Rotate interrupted ({st_r}) -> backing 90mm and retrying")
+                back_tb = 0.090
+                if st_r == "bumper":
+                    bmask_tb = int(getattr(self, "last_bump_event_mask", 0) or 0)
+                    if not bmask_tb:
+                        bm = getattr(self, "bumpers", None) or {}
+                        bmask_tb = (
+                            (1 if bm.get("LSIDE") else 0)
+                            | (2 if bm.get("LFRONT") else 0)
+                            | (4 if bm.get("RFRONT") else 0)
+                            | (8 if bm.get("RSIDE") else 0)
+                            | (16 if bm.get("LLDS") else 0)
+                            | (32 if bm.get("RLDS") else 0)
+                        )
+                    if bmask_tb:
+                        self._record_bumper_obstacle(bmask_tb, confirmed=False)
+                    rear_vals_tb = [
+                        r for deg in range(155, 206)
+                        for r in (self.last_ranges[deg % 360],)
+                        if 0.16 <= r <= 5.05 and math.isfinite(r)
+                    ]
+                    if rear_vals_tb:
+                        back_tb = max(0.060, min(0.090, min(rear_vals_tb) - 0.22))
+                self.get_logger().info(f"[TURN_BUMP] Rotate interrupted ({st_r}) -> backing {int(round(back_tb * 1000))}mm and retrying")
                 self.move_done_ev.clear()
                 self.stalled_ev.clear()
-                self._send_move_m(-0.090, 0.06)
+                self._send_move_m(-back_tb, 0.06)
                 self._wait_motion_ev(self.move_done_ev, 3.5)
                 if self.goal_cancel_ev.is_set():
                     return {"success": False, "status": "cancelled"}
@@ -1445,6 +1455,47 @@ class NeatoDriver(Node):
                 self.bumper_ev.clear()
                 self._send_line(f"#ROTATE {tyaw:.4f} 0")
                 st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
+                if st_r == "bumper" and abs(wrap_angle(tyaw - float(self.amcl_pose[2]))) > math.radians(15.0):
+                    bmask_tb2 = int(getattr(self, "last_bump_event_mask", 0) or 0)
+                    if not bmask_tb2:
+                        bm2 = getattr(self, "bumpers", None) or {}
+                        bmask_tb2 = (
+                            (1 if bm2.get("LSIDE") else 0)
+                            | (2 if bm2.get("LFRONT") else 0)
+                            | (4 if bm2.get("RFRONT") else 0)
+                            | (8 if bm2.get("RSIDE") else 0)
+                            | (16 if bm2.get("LLDS") else 0)
+                            | (32 if bm2.get("RLDS") else 0)
+                        )
+                    if bmask_tb2:
+                        self._record_bumper_obstacle(bmask_tb2, confirmed=True)
+                    back_tb2 = 0.150
+                    rear_vals_tb2 = [
+                        r for deg in range(155, 206)
+                        for r in (self.last_ranges[deg % 360],)
+                        if 0.16 <= r <= 5.05 and math.isfinite(r)
+                    ]
+                    if rear_vals_tb2:
+                        back_tb2 = max(0.060, min(0.150, min(rear_vals_tb2) - 0.22))
+                    self.get_logger().info(f"[TURN_BUMP_2] Second rotate bump -> backing {int(round(back_tb2 * 1000))}mm and retrying")
+                    self.move_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self._send_move_m(-back_tb2, 0.06)
+                    self._wait_motion_ev(self.move_done_ev, 4.0)
+                    if self.goal_cancel_ev.is_set():
+                        return {"success": False, "status": "cancelled"}
+                    if not self.engaged or self.wheel_drops:
+                        return {"success": False, "status": "fault"}
+                    self._stationary_pose_fix("turn_retry2")
+                    if self.goal_cancel_ev.is_set():
+                        return {"success": False, "status": "cancelled"}
+                    if not self.engaged or self.wheel_drops:
+                        return {"success": False, "status": "fault"}
+                    self.rotate_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self.bumper_ev.clear()
+                    self._send_line(f"#ROTATE {tyaw:.4f} 0")
+                    st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
             if st_r in ("cancelled", "fault"):
                 return {"success": False, "status": st_r}
 
@@ -2601,6 +2652,42 @@ class NeatoDriver(Node):
                     if not any(math.hypot(mx - ex, my - ey) < 0.06 for _, ex, ey in self._confirmed_obstacles):
                         self._confirmed_obstacles.append((now, mx, my))
         self._publish_bumper_cloud()
+        if confirmed and confirmed_pts and float(getattr(self, "_last_chamfer_inlier", 1.0)) >= 0.40:
+            self._stamp_confirmed_obstacle_to_live_env(confirmed_pts)
+
+    def _stamp_confirmed_obstacle_to_live_env(self, pts: list):
+        """Stamp confirmed low/soft bumper obstacles into live_env log-odds so Nav2 persists them."""
+        if not pts:
+            return
+        smap = self._load_static_map()
+        if smap is None:
+            return
+        env_lock = getattr(self, "_env_lock", None)
+        with (env_lock if env_lock is not None else nullcontext()):
+            if not self._ensure_live_env_grid(smap):
+                return
+            h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+            free = smap["free"]
+            struct_mask = getattr(self, "_env_structural_mask", np.zeros((h, w), dtype=bool))
+            stamped = 0
+            for mx, my in pts:
+                col = int(round((float(mx) - ox) / res))
+                row = (h - 1) - int(round((float(my) - oy) / res))
+                for dr in range(-1, 2):
+                    rr = row + dr
+                    if not (0 <= rr < h):
+                        continue
+                    for dc in range(-1, 2):
+                        cc = col + dc
+                        if not (0 <= cc < w):
+                            continue
+                        if free[rr, cc] and not struct_mask[rr, cc]:
+                            self._env_log_odds[rr, cc] = min(6.0, float(self._env_log_odds[rr, cc]) + 2.5)
+                            stamped += 1
+            if stamped > 0:
+                self._env_dirty = True
+                self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+                self._live_plan_map_ver = -1
 
     def _record_rear_obstacle(self):
         """Record a rear un-bumpered contact point in map frame and publish to bumper_layer."""
@@ -3476,6 +3563,35 @@ class NeatoDriver(Node):
         return float(np.mean(errs))
 
     @staticmethod
+    def _chamfer_eval_stats(
+        smap: dict,
+        rel_x: np.ndarray,
+        rel_y: np.ndarray,
+        x: float,
+        y: float,
+        yaw: float,
+        keep_frac: float = 0.62,
+    ) -> tuple:
+        """Return (raw_mean, trimmed_err, inlier_frac) against static map walls (cap 0.40m, inlier <= 0.10m)."""
+        dist_map = smap["dist_map"]
+        h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
+        ca = math.cos(yaw)
+        sa = math.sin(yaw)
+        wx = x + ca * rel_x - sa * rel_y
+        wy = y + sa * rel_x + ca * rel_y
+        cols = np.rint((wx - ox) / res).astype(np.int32)
+        rows = (h - 1) - np.rint((wy - oy) / res).astype(np.int32)
+        inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+        errs = np.full(rel_x.shape[0], 0.40, dtype=np.float32)
+        if np.any(inb):
+            errs[inb] = np.minimum(dist_map[rows[inb], cols[inb]], 0.40)
+        raw_mean = float(np.mean(errs))
+        k = max(1, min(int(errs.size), int(round(float(errs.size) * float(keep_frac)))))
+        trimmed_err = float(np.mean(np.partition(errs, k - 1)[:k]))
+        inlier_frac = float(np.mean(errs <= 0.10))
+        return raw_mean, trimmed_err, inlier_frac
+
+    @staticmethod
     def _eval_pose_grid(
         smap: dict,
         rel_x: np.ndarray,
@@ -3594,7 +3710,7 @@ class NeatoDriver(Node):
             return {"ok": False, "reason": "insufficient_scan"}
         rel_x, rel_y = pts
         h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
-        raw_cur_err = cls._chamfer_eval_single(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
+        raw_cur_err, cur_trim, cur_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
 
         if force_global:
             rr = np.arange(4, h - 4, 5)
@@ -3665,6 +3781,7 @@ class NeatoDriver(Node):
             refined.append((r_raw, rx, ry, ryaw))
         refined.sort(key=lambda t: t[0])
         best_raw, bx, by, byaw = refined[0]
+        _, best_trim, best_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, bx, by, byaw)
         second_raw = refined[1][0] if len(refined) >= 2 else 9.9
         dpos = math.hypot(bx - cur_x, by - cur_y)
         dyaw_deg = math.degrees(wrap_angle(byaw - cur_yaw))
@@ -3672,10 +3789,15 @@ class NeatoDriver(Node):
             accept = best_raw < 0.12
         else:
             unique_ok = (dpos < 0.30 and abs(dyaw_deg) < 18.0) or (second_raw - best_raw >= 0.012)
+            inlier_ok = (dpos < 0.30 and abs(dyaw_deg) < 18.0) or (
+                best_inlier >= max(0.50, cur_inlier + 0.08)
+                and (cur_inlier < 0.58 or best_inlier >= cur_inlier + 0.15)
+            )
             accept = (
                 raw_cur_err > 0.085
                 and (dpos >= 0.06 or abs(dyaw_deg) >= 4.0)
                 and unique_ok
+                and inlier_ok
                 and (
                     (best_raw < 0.078 and best_raw <= raw_cur_err - 0.040)
                     or (
@@ -3692,6 +3814,10 @@ class NeatoDriver(Node):
             "tier": 0 if force_global else 2,
             "cur_err": round(raw_cur_err, 4),
             "best_err": round(best_raw, 4),
+            "cur_trim_err": round(cur_trim, 4),
+            "best_trim_err": round(best_trim, 4),
+            "cur_inlier": round(cur_inlier, 3),
+            "best_inlier": round(best_inlier, 3),
             "second_err": round(second_raw, 4),
             "best_x": bx,
             "best_y": by,
@@ -3719,11 +3845,13 @@ class NeatoDriver(Node):
         if pts is None:
             return {"ok": False, "reason": "insufficient_scan"}
         rel_x, rel_y = pts
-        raw_cur_err = cls._chamfer_eval_single(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
+        raw_cur_err, cur_trim, cur_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
 
         # Tier 1: tight local continuous tracking (±0.20m / ±16deg) with gentle odom prior
         t1_accept = False
         t1_raw = 9.9
+        t1_well_locked = False
+        cur_well_locked = (cur_inlier >= 0.48 and cur_trim < 0.060)
         t1_result = None
         need_wide = bool(allow_wide and raw_cur_err > 0.085)
         offs1 = np.arange(-0.20, 0.201, 0.05, dtype=np.float32)
@@ -3761,12 +3889,25 @@ class NeatoDriver(Node):
                     prior_pos_w=0.04,
                     prior_yaw_w=0.02,
                 )
+                _, t1_trim, t1_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, t1x, t1y, t1yaw)
                 t1_dpos = math.hypot(t1x - cur_x, t1y - cur_y)
                 t1_dyaw_deg = math.degrees(wrap_angle(t1yaw - cur_yaw))
-                t1_accept = (t1_raw < 0.085) and (t1_raw <= raw_cur_err - 0.002 or t1_raw < 0.045)
                 t1_at_edge = (abs(t1x - cur_x) >= 0.175) or (abs(t1y - cur_y) >= 0.175) or (abs(t1_dyaw_deg) >= 13.5)
+                t1_accept = (
+                    (t1_raw < 0.085 and (t1_raw <= raw_cur_err - 0.002 or t1_raw < 0.045))
+                    or (
+                        (not t1_at_edge)
+                        and t1_dpos <= 0.14
+                        and t1_inlier >= 0.45
+                        and t1_trim < 0.060
+                        and (t1_trim <= cur_trim - 0.002 or t1_trim < 0.040)
+                    )
+                )
+                cur_well_locked = (cur_inlier >= 0.48 and cur_trim < 0.060 and not t1_at_edge)
+                t1_well_locked = (t1_inlier >= 0.48 and t1_trim < 0.055 and not t1_at_edge and t1_dpos <= 0.14)
                 need_wide = bool(
                     allow_wide
+                    and not t1_well_locked
                     and (
                         (raw_cur_err > 0.085 and t1_raw > 0.065)
                         or (raw_cur_err > 0.11 and t1_at_edge)
@@ -3778,12 +3919,17 @@ class NeatoDriver(Node):
                     ox = cur_x + blend * (t1x - cur_x)
                     oy = cur_y + blend * (t1y - cur_y)
                     oyaw = wrap_angle(cur_yaw + blend * wrap_angle(t1yaw - cur_yaw))
+                    _, o_trim, o_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, ox, oy, oyaw)
                     t1_result = {
                         "ok": True,
                         "accept": True,
                         "tier": 1,
                         "cur_err": round(raw_cur_err, 4),
                         "best_err": round(t1_raw, 4),
+                        "cur_trim_err": round(cur_trim, 4),
+                        "best_trim_err": round(o_trim, 4),
+                        "cur_inlier": round(cur_inlier, 3),
+                        "best_inlier": round(o_inlier, 3),
                         "best_x": ox,
                         "best_y": oy,
                         "best_yaw": oyaw,
@@ -3794,7 +3940,7 @@ class NeatoDriver(Node):
                         return t1_result
 
         # Tier 2: wide slip recovery (±1.10m / ±68deg)
-        if allow_wide and raw_cur_err > 0.085:
+        if allow_wide and raw_cur_err > 0.085 and not (t1_accept and (t1_well_locked or cur_well_locked)):
             res2 = cls._match_scan_chamfer(
                 smap, ranges, cur_x, cur_y, cur_yaw, force_global=False, laser_x=laser_x, laser_y=laser_y
             )
@@ -3802,11 +3948,11 @@ class NeatoDriver(Node):
                 if (not t1_accept) or float(res2["best_err"]) <= t1_raw - 0.012 or t1_raw > 0.075:
                     return res2
 
-        if t1_result is not None and t1_raw < 0.075:
+        if t1_result is not None and (t1_raw < 0.075 or t1_well_locked):
             return t1_result
 
         # Tier 3: full-yaw recovery (±1.50m / ±180deg) for bumper wheel-slip > 68deg
-        if allow_full_yaw and raw_cur_err > 0.13:
+        if allow_full_yaw and raw_cur_err > 0.13 and not cur_well_locked and cur_inlier < 0.50:
             offs3 = np.arange(-1.50, 1.51, 0.15, dtype=np.float32)
             gx3, gy3 = np.meshgrid(cur_x + offs3, cur_y + offs3, indexing="ij")
             cx3, cy3 = cls._filter_free_cands(smap, gx3.ravel(), gy3.ravel(), require_strict_free=True)
@@ -3857,6 +4003,7 @@ class NeatoDriver(Node):
                         refined3.append((r3, x3, y3, yaw3))
                     refined3.sort(key=lambda t: t[0])
                     best_raw3, bx3, by3, byaw3 = refined3[0]
+                    _, best_trim3, best_inlier3 = cls._chamfer_eval_stats(smap, rel_x, rel_y, bx3, by3, byaw3)
                     second_raw3 = refined3[1][0] if len(refined3) >= 2 else 9.9
                     if (
                         (
@@ -3868,6 +4015,7 @@ class NeatoDriver(Node):
                             )
                         )
                         and (second_raw3 - best_raw3 >= 0.012)
+                        and best_inlier3 >= max(0.55, cur_inlier + 0.15)
                     ):
                         return {
                             "ok": True,
@@ -3875,6 +4023,10 @@ class NeatoDriver(Node):
                             "tier": 3,
                             "cur_err": round(raw_cur_err, 4),
                             "best_err": round(best_raw3, 4),
+                            "cur_trim_err": round(cur_trim, 4),
+                            "best_trim_err": round(best_trim3, 4),
+                            "cur_inlier": round(cur_inlier, 3),
+                            "best_inlier": round(best_inlier3, 3),
                             "second_err": round(second_raw3, 4),
                             "best_x": bx3,
                             "best_y": by3,
@@ -3884,7 +4036,7 @@ class NeatoDriver(Node):
                         }
 
         # Tier 4: automatic full-map global recovery for large slips > 1.5m when unique peak exists
-        if allow_global and raw_cur_err > 0.16:
+        if allow_global and raw_cur_err > 0.16 and cur_inlier < 0.35:
             res4 = cls._match_scan_chamfer(
                 smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=laser_x, laser_y=laser_y
             )
@@ -3894,6 +4046,7 @@ class NeatoDriver(Node):
                 and float(res4.get("best_err", 9.9)) <= raw_cur_err - 0.080
                 and float(res4.get("best_err", 9.9)) <= raw_cur_err * 0.55
                 and (float(res4.get("second_err", 9.9)) - float(res4.get("best_err", 9.9)) >= 0.015)
+                and float(res4.get("best_inlier", 0.0)) >= 0.65
             ):
                 res4["tier"] = 4
                 res4["accept"] = True
@@ -3905,6 +4058,10 @@ class NeatoDriver(Node):
             "tier": 0,
             "cur_err": round(raw_cur_err, 4),
             "best_err": round(raw_cur_err, 4),
+            "cur_trim_err": round(cur_trim, 4),
+            "best_trim_err": round(cur_trim, 4),
+            "cur_inlier": round(cur_inlier, 3),
+            "best_inlier": round(cur_inlier, 3),
             "best_x": cur_x,
             "best_y": cur_y,
             "best_yaw": cur_yaw,
@@ -4178,10 +4335,15 @@ class NeatoDriver(Node):
                         if res.get("accept"):
                             ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
                             uerr = float(res.get("best_err", 9.9))
+                            u_trim = float(res.get("best_trim_err", uerr))
+                            u_inlier = float(res.get("best_inlier", 1.0))
                         else:
                             ux, uy, uyaw = cur_x, cur_y, cur_yaw
                             uerr = float(res.get("cur_err", 9.9))
-                        if uerr < 0.050:
+                            u_trim = float(res.get("cur_trim_err", uerr))
+                            u_inlier = float(res.get("cur_inlier", 1.0))
+                        self._last_chamfer_inlier = u_inlier
+                        if uerr < 0.050 or (u_trim < 0.042 and u_inlier >= 0.45):
                             self._last_live_env_ts = now_c
                             self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
             except Exception as exc:
