@@ -253,6 +253,7 @@ class NeatoDriver(Node):
         self._stationary_fix_active = False
         self._last_wait_scan_fresh = True
         self._high_err_streak = 0
+        self._drift_fix_needed = False
         self._env_lock = threading.Lock()
         self._env_log_odds = None
         self._env_structural_mask = None
@@ -662,7 +663,11 @@ class NeatoDriver(Node):
             elif ev == "WATCHDOG":
                 self.vacuum_on = False
                 self.brush_on = False
+                self.dock_result = "WATCHDOG"
                 self.last_error = "ESP32 deadman watchdog triggered"
+                self.dock_ev.set()
+                self.move_done_ev.set()
+                self.rotate_done_ev.set()
                 self.goal_cancel_ev.set()
             elif ev == "UART_FAULT" or ev.startswith("UART_FAULT "):
                 self.uart_fault_active = True
@@ -1358,6 +1363,7 @@ class NeatoDriver(Node):
                         self._set_map_pose(bx, by, byaw, reproject_scan=True, is_pose_fix=True)
                     self._last_localized_scan_seq = scan_seq
                     self._high_err_streak = 0
+                    self._drift_fix_needed = False
                     if int(res.get("tier", 1)) >= 2:
                         self._clear_costmaps()
                     if float(res.get("dpos", 0.0)) >= 0.015 or abs(float(res.get("dyaw_deg", 0.0))) >= 1.0:
@@ -3881,6 +3887,10 @@ class NeatoDriver(Node):
             if accept and raw_cur_err < 0.055 and cur_inlier >= 0.70 and cur_blk <= 0.10 and dpos > 0.80:
                 accept = (best_eff <= cur_eff - 0.035) and (best_blk <= 0.10)
         else:
+            if best_raw >= 0.105 and raw_cur_err >= 0.20:
+                best_blk = cls._chamfer_ray_blocked_frac(
+                    smap, rel_x, rel_y, bx, by, byaw, laser_x=laser_x, laser_y=laser_y
+                )
             unique_ok = (dpos < 0.30 and abs(dyaw_deg) < 18.0) or (second_raw - best_raw >= 0.012)
             inlier_ok = (dpos < 0.30 and abs(dyaw_deg) < 18.0) or (
                 best_inlier >= max(0.50, cur_inlier + 0.08)
@@ -3898,6 +3908,16 @@ class NeatoDriver(Node):
                         and best_raw <= raw_cur_err - 0.055
                         and best_raw <= raw_cur_err * 0.65
                         and (second_raw - best_raw >= 0.010)
+                    )
+                    or (
+                        raw_cur_err >= 0.20
+                        and best_raw < 0.145
+                        and best_trim < 0.055
+                        and best_inlier >= max(0.55, cur_inlier + 0.10)
+                        and best_raw <= raw_cur_err - 0.080
+                        and best_raw <= raw_cur_err * 0.62
+                        and best_blk <= 0.22
+                        and (second_raw - best_raw >= 0.012)
                     )
                 )
             )
@@ -4237,6 +4257,7 @@ class NeatoDriver(Node):
                 self._set_map_pose(bx, by, byaw, is_pose_fix=True)
             self._last_localized_scan_seq = scan_seq
             self._high_err_streak = 0
+            self._drift_fix_needed = False
             self.get_logger().warning(
                 f"[LOC_RECOVER] tier={res.get('tier', 0)} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> "
                 f"new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)"
@@ -4302,7 +4323,7 @@ class NeatoDriver(Node):
                     cur_y = ty + s * ox + c * oy
                     cur_yaw = wrap_angle(tyaw + oth)
                     p_rec_chk = getattr(self, "_pending_rec_tf", None)
-                    pending_rec_active = bool(p_rec_chk is not None and (now_c - float(p_rec_chk[0])) <= 3.5)
+                    pending_rec_active = bool(p_rec_chk is not None and (now_c - float(p_rec_chk[0])) <= 12.0)
                     min_reseed_gap = 0.0 if pending_rec_active else (2.0 if is_stationary else 4.0)
                     allow_recovery = (abs_vth < (0.12 if is_stationary else 0.06)) and (
                         (time.monotonic() - self._last_reseed_ts) >= min_reseed_gap
@@ -4378,9 +4399,9 @@ class NeatoDriver(Node):
                                 exp_y = p_ty + st_p * ox + ct_p * oy
                                 exp_yaw = wrap_angle(p_tyaw + oth)
                                 if (
-                                    (now_c - p_ts) <= 3.5
-                                    and math.hypot(bx - exp_x, by - exp_y) <= 0.22
-                                    and abs(math.degrees(wrap_angle(byaw - exp_yaw))) <= 8.0
+                                    (now_c - p_ts) <= 12.0
+                                    and math.hypot(bx - exp_x, by - exp_y) <= 0.28
+                                    and abs(math.degrees(wrap_angle(byaw - exp_yaw))) <= 10.0
                                 ):
                                     confirmed_rec = True
                             if confirmed_rec:
@@ -4394,7 +4415,10 @@ class NeatoDriver(Node):
                             self._pending_rec_tf = None
                             nx, ny, nyaw = bx, by, byaw
                         if not skip_pose_fix:
+                            self._drift_fix_needed = False
                             self._set_map_pose(nx, ny, nyaw, ox=ox, oy=oy, oth=oth, reproject_scan=True, is_pose_fix=True)
+                        elif float(res.get("cur_err", 0.0)) < 0.22:
+                            self._drift_fix_needed = False
                         was_reversing = (self.vx < -0.015) or ((time.monotonic() - self._last_reverse_ts) <= 2.5)
                         err_drop = float(res["cur_err"]) - float(res["best_err"])
                         dpos = float(res["dpos"])
@@ -4440,18 +4464,29 @@ class NeatoDriver(Node):
                             )
                     elif res.get("ok") and float(res.get("cur_err", 0.0)) > 0.16:
                         self._high_err_streak = int(getattr(self, "_high_err_streak", 0)) + 1
+                        cur_err_dg = float(res.get("cur_err", 0.0))
+                        cur_trim_dg = float(res.get("cur_trim_err", cur_err_dg))
+                        if (
+                            (self._high_err_streak >= 6 or (pending_rec_active and self._high_err_streak >= 4))
+                            and cur_err_dg >= 0.22
+                            and cur_trim_dg >= 0.12
+                            and self.motion_profile in ("clean", "edge")
+                            and not getattr(self, "_in_corner_maneuver", False)
+                        ):
+                            self._drift_fix_needed = True
                         if (
                             self._high_err_streak >= 4
-                            and float(res.get("cur_err", 0.0)) >= 0.22
-                            and float(res.get("cur_trim_err", res.get("cur_err", 0.0))) >= 0.14
+                            and cur_err_dg >= 0.22
+                            and cur_trim_dg >= 0.14
                             and self.motion_profile in ("clean", "edge")
                             and not getattr(self, "_in_corner_maneuver", False)
                         ):
                             self.get_logger().warning(
-                                f"[LOC_DRIFT_GUARD] Persistent drift (streak={self._high_err_streak}, err={float(res.get('cur_err', 0.0)):.3f}m)"
+                                f"[LOC_DRIFT_GUARD] Persistent drift (streak={self._high_err_streak}, err={cur_err_dg:.3f}m)"
                             )
                     else:
                         self._high_err_streak = 0
+                        self._drift_fix_needed = False
                     if (
                         res.get("ok")
                         and not getattr(self, "_in_corner_maneuver", False)
@@ -5189,6 +5224,8 @@ class NeatoDriver(Node):
         proactive_blk_streak = 0
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], time.monotonic())
         uart_rec_count = 0
+        drift_fixes = 0
+        last_drift_fix_ts = 0.0
 
         def abort_check():
             return self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
@@ -5461,7 +5498,64 @@ class NeatoDriver(Node):
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
-            if pts and self._last_scan_ts > last_scan_check_ts and (now - last_scan_check_ts) >= 0.45 and (now - last_replan_ts > 2.5) and dist_goal > 0.28:
+            if (
+                (
+                    getattr(self, "_drift_fix_needed", False)
+                    or (self.motion_profile in ("clean", "edge") and int(getattr(self, "_high_err_streak", 0)) >= 6)
+                )
+                and drift_fixes < 3
+                and (now - last_drift_fix_ts) >= 10.0
+            ):
+                self._drift_fix_needed = False
+                drift_fixes += 1
+                last_drift_fix_ts = now
+                self.get_logger().warning(
+                    f"[LOC_DRIFT_PAUSE] Persistent drift (streak={int(getattr(self, '_high_err_streak', 0))}, "
+                    f"err={float(getattr(self, '_last_chamfer_err', 0.0)):.3f}m) -> pausing wheels for stationary pose fix ({drift_fixes}/3)"
+                )
+                self._send_line("#STOP_WHEELS")
+                time.sleep(0.25)
+                self._stationary_pose_fix(label="drift_guard", wait_timeout=3.5)
+                if abort_check():
+                    self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
+                    return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
+                pts2 = self._build_stripe_line_path(ls_xy, (x, y)) if ls_xy else []
+                pts2_ideal = bool(pts2)
+                if not pts2:
+                    pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                    pts2_ideal = False
+                if (
+                    (not pts2_ideal)
+                    and pts2
+                    and self.motion_profile == "edge"
+                    and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
+                ):
+                    self.get_logger().warning(
+                        f"[EDGE_DETOUR_REJECT] Drift-pause detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp"
+                    )
+                    self._send_line("#STOP_WHEELS")
+                    self.last_error = "Edge detour rejected after drift pose fix"
+                    return GoalStatus.STATUS_ABORTED
+                if not pts2:
+                    self._send_line("#STOP_WHEELS")
+                    self.last_error = "No path after drift pose fix"
+                    return GoalStatus.STATUS_ABORTED
+                pts = pts2
+                pts_is_ideal_line = pts2_ideal
+                proactive_blk_streak = 0
+                last_replan_ts = time.monotonic()
+                progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
+                self._send_path_to_esp(pts, yaw, has_yaw)
+                continue
+
+            if (
+                pts
+                and int(getattr(self, "_high_err_streak", 0)) < 4
+                and self._last_scan_ts > last_scan_check_ts
+                and (now - last_scan_check_ts) >= 0.45
+                and (now - last_replan_ts > 2.5)
+                and dist_goal > 0.28
+            ):
                 last_scan_check_ts = now
                 proactive_look = 1.35 if self.motion_profile == "edge" else 1.65
                 blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=proactive_look)
@@ -6147,9 +6241,9 @@ class NeatoDriver(Node):
         attempts_used = 0
 
         def _dock_aborted():
-            if not self.engaged or not self.sock or self.wheel_drops:
+            if self.goal_cancel_ev.is_set() or not self.engaged or not self.sock or self.wheel_drops:
                 self.get_logger().warning(
-                    f"Dock servo aborted (engaged={self.engaged}, sock={bool(self.sock)}, wheel_drops={self.wheel_drops})"
+                    f"Dock servo aborted (cancel={self.goal_cancel_ev.is_set()}, engaged={self.engaged}, sock={bool(self.sock)}, wheel_drops={self.wheel_drops})"
                 )
                 return True
             return False
@@ -6448,7 +6542,7 @@ class NeatoDriver(Node):
                             timeout_s=nav_timeout,
                             allow_goal_nudge=True,
                         )
-                        if st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.wheel_drops:
+                        if st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.wheel_drops or self.goal_cancel_ev.is_set():
                             break
                         dist_after = math.hypot(self.amcl_pose[0] - sx, self.amcl_pose[1] - sy)
                         if dist_after < dist_before - 1.5:
@@ -6465,9 +6559,21 @@ class NeatoDriver(Node):
                             )
                             if no_progress >= 3:
                                 break
-                            self._escape_open_space(prefer_back=True)
-                            self._clear_costmaps()
-                    if st != GoalStatus.STATUS_SUCCEEDED or not self.engaged:
+                            if no_progress == 1 and (
+                                int(getattr(self, "_live_env_added_cells", 0)) > 0
+                                or os.path.exists(self._env_paths()[1])
+                            ):
+                                self.get_logger().warning(
+                                    "[DOCK_LIVE_ENV_RESET] Dock staging failed with live_env active -> resetting live_env to static map"
+                                )
+                                self._reset_live_env()
+                                time.sleep(0.5)
+                                self._clear_costmaps()
+                                self._stationary_pose_fix("dock_stage_fix", wait_timeout=3.5)
+                            else:
+                                self._escape_open_space(prefer_back=True)
+                                self._clear_costmaps()
+                    if st != GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.goal_cancel_ev.is_set():
                         res.success = False
                         res.message = f"Failed to reach dock staging pose (status={st}): {self.last_error}"
                         return res
