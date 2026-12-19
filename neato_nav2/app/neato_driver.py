@@ -2613,7 +2613,13 @@ class NeatoDriver(Node):
             self._confirmed_obstacles = [
                 (ts, mx, my) for ts, mx, my in getattr(self, "_confirmed_obstacles", []) if (now - ts) <= 900.0
             ][-240:]
-            pts = list(self._bumper_hits) + list(self._confirmed_obstacles)
+            pts = list(self._bumper_hits)
+            for _, mx, my in getattr(self, "_confirmed_obstacles", []):
+                pts.append((0.0, mx, my))
+                pts.append((0.0, mx + 0.07, my))
+                pts.append((0.0, mx - 0.07, my))
+                pts.append((0.0, mx, my + 0.07))
+                pts.append((0.0, mx, my - 0.07))
         if not pts:
             return
         pc = PointCloud2()
@@ -2709,6 +2715,22 @@ class NeatoDriver(Node):
                 self._env_dirty = True
                 self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
                 self._live_plan_map_ver = -1
+                new_added = (~struct_mask) & free & (self._env_log_odds >= 2.2)
+                if self._env_added_mask is None or int(np.sum(new_added != self._env_added_mask)) >= 1:
+                    self._env_added_mask = new_added
+                    self._live_env_added_cells = int(np.sum(new_added))
+                    self._env_last_save_ts = time.monotonic()
+                    try:
+                        self._persist_live_env_unlocked(smap)
+                        self.get_logger().info(
+                            f"[LIVE_ENV] Stamped confirmed bumper obstacle v{self._live_env_version}: "
+                            f"+{self._live_env_added_cells} occ cells"
+                        )
+                    except Exception as exc:
+                        self.get_logger().warning(f"Live env confirmed bumper save failed: {exc}")
+        yml_p = self._env_yaml_path()
+        if stamped > 0 and yml_p and os.path.exists(yml_p):
+            self._sync_nav2_live_map_async(yml_p, force=True)
 
     def _record_rear_obstacle(self):
         """Record a rear un-bumpered contact point in map frame and publish to bumper_layer."""
@@ -4844,10 +4866,12 @@ class NeatoDriver(Node):
         )
         is_confirmed_obs = False
         local_tap_count = 0
+        conf_cx, conf_cy = None, None
         if not is_snag and bmask != 0 and (front_min > (t_front + 0.07) or consec_collisions >= 3):
             cpts = self._bumper_contact_points(bmask)
             cx = sum(p[0] for p in cpts) / len(cpts)
             cy = sum(p[1] for p in cpts) / len(cpts)
+            conf_cx, conf_cy = cx, cy
             now_tap = time.monotonic()
             if not hasattr(self, "_recent_tap_log"):
                 self._recent_tap_log = []
@@ -5064,16 +5088,31 @@ class NeatoDriver(Node):
                 self._wait_motion_ev(self.move_done_ev, 3.0)
             self._clear_costmaps(keep_bumpers=True)
         elif is_confirmed_obs:
-            b_dist = min(0.055, max_back)
+            if self.motion_profile == "edge" and consec_collisions >= 3:
+                self.get_logger().warning(
+                    f"[CONFIRMED_OBSTACLE_SKIP] Persistent confirmed obstacle in edge mode (consec={consec_collisions}) -> escaping & skipping wp"
+                )
+                self._escape_open_space(prefer_back=True)
+                self._send_line("#STOP_WHEELS")
+                self.last_error = "Confirmed obstacle blocked edge waypoint"
+                return (GoalStatus.STATUS_ABORTED, None, False)
+            b_dist = min(0.095 if consec_collisions == 1 else 0.130, max_back)
             if self.motion_profile == "edge":
                 self._edge_hold_next_m = 0.70
             if consec_collisions >= 4 or ((consec_collisions >= 3 or local_tap_count >= 3) and self.motion_profile != "edge"):
                 self._escape_open_space(prefer_back=True)
-            elif b_dist >= 0.010:
-                self.move_done_ev.clear()
-                self.stalled_ev.clear()
-                self._send_move_m(-b_dist, 0.06)
-                self._wait_motion_ev(self.move_done_ev, 3.0)
+            else:
+                if b_dist >= 0.010:
+                    self.move_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self._send_move_m(-b_dist, 0.06)
+                    self._wait_motion_ev(self.move_done_ev, 3.5)
+                if (bmask & 6) in (2, 4):
+                    dyaw_co = math.radians(18.0 if (bmask & 4) else -18.0)
+                    self.rotate_done_ev.clear()
+                    self.stalled_ev.clear()
+                    self._send_line(f"#ROTATE_REL {dyaw_co:.4f}")
+                    self._wait_motion_ev(self.rotate_done_ev, 4.5)
             self._clear_costmaps(keep_bumpers=True)
         elif consec_collisions <= 2:
             seg_yaw_c = math.atan2(y - ls_xy[1], x - ls_xy[0]) if (ls_xy and math.hypot(x - ls_xy[0], y - ls_xy[1]) > 0.05) else None
@@ -5132,6 +5171,20 @@ class NeatoDriver(Node):
         if not pts2:
             pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
             pts2_ideal = False
+        if (
+            is_confirmed_obs
+            and self.motion_profile == "edge"
+            and consec_collisions >= 2
+            and pts2
+            and conf_cx is not None
+            and any(math.hypot(float(px) - conf_cx, float(py) - conf_cy) < 0.22 for px, py in pts2[:6])
+        ):
+            self.get_logger().warning(
+                f"[CONFIRMED_OBSTACLE_SKIP] Replanned path still grazes confirmed obstacle ({conf_cx:.2f},{conf_cy:.2f}) -> skipping wp"
+            )
+            self._send_line("#STOP_WHEELS")
+            self.last_error = "Confirmed obstacle blocked edge waypoint"
+            return (GoalStatus.STATUS_ABORTED, None, False)
         if (not pts2_ideal) and pts2 and self.motion_profile == "edge" and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy):
             self.get_logger().warning(f"[EDGE_DETOUR_REJECT] Collision detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp")
             self._send_line("#STOP_WHEELS")

@@ -1993,7 +1993,7 @@ class CleanMissionRunner:
                                     ewp.get("action", "drive") == "drive"
                                     and ewp.get("phase") in ("edge", "edge_reengage")
                                     and cur_env_ver > planned_env_ver
-                                    and mid_edge_replans < 3
+                                    and mid_edge_replans < 4
                                     and ei >= last_mid_edge_replan_ei + 2
                                     and (len(ring) - ei) >= 5
                                     and (
@@ -2041,7 +2041,7 @@ class CleanMissionRunner:
                                                 last_mid_edge_replan_ei = ei
                                                 self.mgr.get_logger().info(
                                                     f"[LIVE_REMAP_REPLAN] Mid-edge replan around new obstacle in {zname} "
-                                                    f"(env_v={cur_env_ver}, rem_edge={len(tail)}, replan={mid_edge_replans}/3)"
+                                                    f"(env_v={cur_env_ver}, rem_edge={len(tail)}, replan={mid_edge_replans}/4)"
                                                 )
                                             else:
                                                 self.mgr.get_logger().info(
@@ -2150,7 +2150,7 @@ class CleanMissionRunner:
                                             f"Skipping {zname} edge corner {target_idx}/{len(ring) - 1} ({st}, consec_skips={consec_edge_skips})"
                                         )
                                         next_ei = self._advance_after_skipped_corner(ring, target_idx)
-                                        if consec_edge_skips >= 2 and mid_edge_replans < 4 and (len(ring) - next_ei) >= 4:
+                                        if consec_edge_skips >= 2 and mid_edge_replans < 6 and (len(ring) - next_ei) >= 4:
                                             cur_sk = self.mgr.get_live_state()["status"]
                                             c_pose_sk = cur_sk.get("amcl") or cur_sk.get("odom") or [target_wp["x"], target_wp["y"], 0.0]
                                             c_xy_sk = (float(c_pose_sk[0]), float(c_pose_sk[1]))
@@ -2195,7 +2195,7 @@ class CleanMissionRunner:
                                                         ei = next_ei
                                                         self.mgr.get_logger().info(
                                                             f"[LIVE_REMAP_REPLAN] Mid-edge replan after consecutive skips in {zname} "
-                                                            f"(rem_edge={len(tail_sk)}, replan={mid_edge_replans}/4)"
+                                                            f"(rem_edge={len(tail_sk)}, replan={mid_edge_replans}/6)"
                                                         )
                                                         continue
                                         ei = next_ei
