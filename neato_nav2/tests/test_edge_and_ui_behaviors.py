@@ -375,13 +375,23 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         drv._build_stripe_line_path = _mock_stripe
         drv._plan_with_recovery = lambda *a, **k: [(0.40, 18.20), (0.40, 17.50), (0.16, 16.50)]
         sent_times = []
+        moved = [False]
 
         def _mock_send_path(pts, yaw, has_yaw):
             sent_times.append(time.monotonic())
             if len(sent_times) >= 2:
                 drv.reached_ev.set()
 
+        orig_wait = drv.reached_ev.wait
+
+        def _step_wait(timeout=0.35):
+            if sent_times and not moved[0]:
+                moved[0] = True
+                drv.amcl_pose = [0.40, 17.80, -1.57]
+            return orig_wait(timeout=timeout)
+
         drv._send_path_to_esp = _mock_send_path
+        drv.reached_ev.wait = _step_wait
         st = drv.execute_path_goal(0.16, 16.50, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=10.0)
         self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
         self.assertEqual(len(sent_times), 2)
@@ -555,6 +565,65 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         self.assertTrue(planned)
         self.assertEqual(len(striped), 0)
         self.assertEqual(len(pts), 3)
+
+    def test_edge_detour_rejects_cross_room_joyride_when_start_is_upstream_of_segment(self):
+        drv = _make_driver()
+        egregious_joyride = [
+            (0.584, 19.156),
+            (1.581, 18.930),
+            (2.064, 18.554),
+            (1.747, 17.205),
+            (0.150, 15.950),
+        ]
+        self.assertFalse(
+            drv._edge_detour_acceptable(egregious_joyride, (0.584, 19.156), (0.163, 15.926), (0.163, 16.849))
+        )
+        # Valid tree bypass, chair bypass, and sofa wall rejoin stay accepted
+        tree_corner_bypass = [(4.46, 16.58), (3.62, 17.50), (3.62, 18.50), (4.22, 19.29), (4.74, 19.29)]
+        self.assertTrue(drv._edge_detour_acceptable(tree_corner_bypass, (4.46, 16.58), (4.74, 19.29), (4.74, 16.58)))
+        chair_corner_bypass = [(0.23, 15.02), (0.80, 15.02), (1.20, 14.50), (0.16, 14.06)]
+        self.assertTrue(drv._edge_detour_acceptable(chair_corner_bypass, (0.23, 15.02), (0.16, 14.06), (0.16, 15.02)))
+        sofa_rejoin = [(0.37, 15.36), (0.50, 15.74), (1.48, 14.02)]
+        self.assertTrue(drv._edge_detour_acceptable(sofa_rejoin, (0.37, 15.36), (1.48, 14.02), (0.37, 14.02)))
+
+    def test_edge_rejoin_waits_until_robot_clears_obstacle_detour_start(self):
+        drv = _make_driver()
+        drv.amcl_pose = [0.60, 19.10, -1.57]
+        drv._last_scan_ts = 0.0
+        stripe_calls = [0]
+
+        def _mock_stripe(ls, goal, **k):
+            stripe_calls[0] += 1
+            if stripe_calls[0] == 1:
+                return []
+            return [(0.60, 18.70), (0.16, 18.30), (0.16, 16.85)]
+
+        drv._build_stripe_line_path = _mock_stripe
+        drv._plan_with_recovery = lambda *a, **k: [(0.60, 19.10), (0.60, 18.40), (0.16, 16.85)]
+        sent_times = []
+        moved = [False]
+
+        def _mock_send_path(pts, yaw, has_yaw):
+            sent_times.append(time.monotonic())
+            if len(sent_times) >= 2:
+                drv.reached_ev.set()
+
+        orig_wait = drv.reached_ev.wait
+
+        def _step_wait(timeout=0.35):
+            if sent_times and not moved[0] and (time.monotonic() - sent_times[0]) >= 4.2:
+                moved[0] = True
+                drv.amcl_pose = [0.60, 18.70, -1.57]  # moved 0.40 m past detour start
+            return orig_wait(timeout=timeout)
+
+        drv._send_path_to_esp = _mock_send_path
+        drv.reached_ev.wait = _step_wait
+        st = drv.execute_path_goal(0.16, 16.85, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=10.0)
+        self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(len(sent_times), 2)
+        dt = sent_times[1] - sent_times[0]
+        self.assertGreaterEqual(dt, 4.0, f"Rejoined too early before clearing obstacle ({dt:.2f}s)")
+        self.assertLess(dt, 6.0, f"Should rejoin promptly after clearing >=0.35m ({dt:.2f}s)")
 
 
 if __name__ == "__main__":

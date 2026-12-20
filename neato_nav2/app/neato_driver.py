@@ -4812,18 +4812,26 @@ class NeatoDriver(Node):
             math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
             for a, b in zip(pts2[:-1], pts2[1:])
         )
+        chord_line = [cur_xy, goal_xy]
+        max_chord_dev = max((self._point_to_polyline_dist(float(px), float(py), chord_line) for px, py in pts2), default=0.0)
         if ls_xy is not None:
-            ref_line = [ls_xy, goal_xy]
-            cur_dev = self._point_to_polyline_dist(float(cur_xy[0]), float(cur_xy[1]), ref_line)
-            end_dev = self._point_to_polyline_dist(float(pts2[-1][0]), float(pts2[-1][1]), ref_line)
-            max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
-            extra_allow = 0.45 if (cur_dev > 0.25 and end_dev <= 0.15) else 0.25
-            dev_ok = max_dev <= max(float(max_dev_m), cur_dev + extra_allow)
+            seg_dx = float(goal_xy[0]) - float(ls_xy[0])
+            seg_dy = float(goal_xy[1]) - float(ls_xy[1])
+            seg_l = math.hypot(seg_dx, seg_dy)
+            if seg_l > 0.05:
+                ux, uy = seg_dx / seg_l, seg_dy / seg_l
+                def _perp(pt):
+                    return abs((float(pt[0]) - float(ls_xy[0])) * (-uy) + (float(pt[1]) - float(ls_xy[1])) * ux)
+                cur_perp = _perp(cur_xy)
+                end_perp = _perp(pts2[-1])
+                max_perp = max((_perp(p) for p in pts2), default=0.0)
+                extra_allow = 0.45 if (cur_perp > 0.25 and end_perp <= 0.15) else 0.25
+                dev_ok = (max_perp <= max(float(max_dev_m), cur_perp + extra_allow)) and (max_chord_dev <= float(max_dev_m))
+            else:
+                dev_ok = max_chord_dev <= float(max_dev_m)
         else:
-            ref_line = [cur_xy, goal_xy]
-            max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
-            dev_ok = max_dev <= float(max_dev_m)
-        return detour_len <= max(float(max_len_floor), 2.2 * straight_d + 0.45) and dev_ok
+            dev_ok = max_chord_dev <= float(max_dev_m)
+        return detour_len <= max(float(max_len_floor), 1.65 * straight_d + 0.45) and dev_ok
 
     def _handle_bumper_tap(
         self,
@@ -5303,6 +5311,7 @@ class NeatoDriver(Node):
         last_evt_xy = (self.amcl_pose[0], self.amcl_pose[1])
         last_replan_ts = time.monotonic()
         last_evt_rejoin_guard = (time.monotonic() + (0.0 if self.motion_profile == "edge" else 5.0)) if (ls_xy and not pts_is_ideal_line) else 0.0
+        detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
         last_scan_check_ts = self._last_scan_ts
         proactive_blk_streak = 0
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], time.monotonic())
@@ -5372,6 +5381,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + (1.0 if self.motion_profile == "edge" else 8.5)
+                detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
                 proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
@@ -5473,6 +5483,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = pts2_ideal
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + (1.0 if self.motion_profile == "edge" else 8.5)
+                detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
                 proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
@@ -5523,6 +5534,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = pts2_ideal
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + (1.0 if self.motion_profile == "edge" else 8.5)
+                detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
                 proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
@@ -5576,6 +5588,7 @@ class NeatoDriver(Node):
                 pts_is_ideal_line = False
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + (1.0 if self.motion_profile == "edge" else 8.5)
+                detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
                 proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
@@ -5664,6 +5677,7 @@ class NeatoDriver(Node):
                         proactive_blk_streak = 0
                         last_replan_ts = now
                         last_evt_rejoin_guard = now + (1.0 if self.motion_profile == "edge" else 4.5)
+                        detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
                         self._send_path_to_esp(pts, yaw, has_yaw)
                         continue
                     elif dist_goal < 1.15 and self.motion_profile in ("clean", "edge"):
@@ -5710,6 +5724,7 @@ class NeatoDriver(Node):
                             self.motion_profile == "edge"
                             and dist_goal > 0.35
                             and (now - last_evt_rejoin_guard) > 2.5
+                            and (math.hypot(rx - detour_anchor_xy[0], ry - detour_anchor_xy[1]) >= 0.35 or (now - last_replan_ts) >= 6.0)
                             and self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]) > 0.08
                         )
                         or (
