@@ -1125,10 +1125,21 @@ class CleanMissionRunner:
         vacuum: bool = True,
         brush: bool = True,
         goal_xy: tuple = None,
+        max_progress_ext_s: float = 45.0,
     ) -> str:
         time.sleep(0.25)
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout_s
+        hard_deadline = start_ts + timeout_s + max(0.0, float(max_progress_ext_s))
+        last_prog_xy = None
+        last_prog_ts = start_ts
+        while True:
+            now_loop = time.monotonic()
+            if now_loop >= deadline:
+                if (goal_xy is not None) and (deadline < hard_deadline) and ((now_loop - last_prog_ts) < 15.0):
+                    deadline = min(hard_deadline, now_loop + 15.0)
+                else:
+                    return "timeout"
             if self.cancel_ev.is_set():
                 return "cancelled"
             live = self.mgr.get_live_state(force=True)
@@ -1136,6 +1147,14 @@ class CleanMissionRunner:
             if not s.get("engaged") or s.get("wheel_drops"):
                 return "fault"
             pose = s.get("amcl") or s.get("odom")
+            if pose and len(pose) >= 2:
+                _px, _py = float(pose[0]), float(pose[1])
+                if last_prog_xy is None:
+                    last_prog_xy = (_px, _py)
+                    last_prog_ts = time.monotonic()
+                elif math.hypot(_px - last_prog_xy[0], _py - last_prog_xy[1]) >= 0.20:
+                    last_prog_xy = (_px, _py)
+                    last_prog_ts = time.monotonic()
             if self._motors_desired_on and (vacuum or brush):
                 self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
             if tracker is not None and pose and len(pose) >= 3:
@@ -2142,7 +2161,10 @@ class CleanMissionRunner:
                                         else:
                                             line_s = (prev_wp["x"], prev_wp["y"])
                                     st = ""
-                                    edge_d = math.hypot(target_wp["x"] - line_s[0], target_wp["y"] - line_s[1]) if line_s else 1.5
+                                    edge_d = max(
+                                        math.hypot(target_wp["x"] - line_s[0], target_wp["y"] - line_s[1]) if line_s else 1.5,
+                                        math.hypot(target_wp["x"] - float(c_pose[0]), target_wp["y"] - float(c_pose[1])),
+                                    )
                                     for e_try in range(2):
                                         self.mgr.send_nav_goal(
                                             target_wp["x"],
@@ -2153,7 +2175,7 @@ class CleanMissionRunner:
                                             via_points=via_pts,
                                         )
                                         st = self._wait_nav_done(
-                                            timeout_s=max(65.0, min(180.0, edge_d * 22.0 + 35.0)),
+                                            timeout_s=max(90.0, min(180.0, edge_d * 25.0 + 50.0)),
                                             tracker=tracker,
                                             allow_eco=True,
                                             vacuum=vacuum,
@@ -2189,7 +2211,9 @@ class CleanMissionRunner:
                                             f"Skipping {zname} edge corner {target_idx}/{len(ring) - 1} ({st}, consec_skips={consec_edge_skips})"
                                         )
                                         next_ei = self._advance_after_skipped_corner(ring, target_idx)
-                                        if consec_edge_skips >= 2 and mid_edge_replans < 6 and (len(ring) - next_ei) >= 4:
+                                        keep_unblocked_target = (st == "timeout") and (not self._edge_waypoints_blocked_by_live_env([target_wp]))
+                                        splice_ei = target_idx if keep_unblocked_target else next_ei
+                                        if consec_edge_skips >= 2 and mid_edge_replans < 6 and (len(ring) - splice_ei) >= 4:
                                             cur_sk = self.mgr.get_live_state()["status"]
                                             c_pose_sk = cur_sk.get("amcl") or cur_sk.get("odom") or [target_wp["x"], target_wp["y"], 0.0]
                                             c_xy_sk = (float(c_pose_sk[0]), float(c_pose_sk[1]))
@@ -2199,17 +2223,17 @@ class CleanMissionRunner:
                                                 new_edge_sk = new_zp_sk.get("edge_waypoints") or []
                                                 if new_edge_sk:
                                                     unblocked_sk = [
-                                                        w for w in ring[next_ei : min(len(ring) - 1, next_ei + 10)]
+                                                        w for w in ring[splice_ei : min(len(ring) - 1, next_ei + 10)]
                                                         if w.get("action", "drive") == "drive"
-                                                        and math.hypot(w["x"] - target_wp["x"], w["y"] - target_wp["y"]) >= 0.45
+                                                        and (keep_unblocked_target or math.hypot(w["x"] - target_wp["x"], w["y"] - target_wp["y"]) >= 0.45)
                                                         and not self._edge_waypoints_blocked_by_live_env([w])
                                                     ]
                                                     anchor_sk = (unblocked_sk[0]["x"], unblocked_sk[0]["y"]) if unblocked_sk else c_xy_sk
                                                     tail_sk = self._splice_mid_edge_replan(
-                                                        ring, next_ei, new_edge_sk, anchor_sk, ring_end_xy, max_extra_wps=65
+                                                        ring, splice_ei, new_edge_sk, anchor_sk, ring_end_xy, max_extra_wps=65
                                                     )
-                                                    if tail_sk and math.hypot(tail_sk[0]["x"] - target_wp["x"], tail_sk[0]["y"] - target_wp["y"]) >= 0.35:
-                                                        ring = ring[:next_ei] + tail_sk
+                                                    if tail_sk and (keep_unblocked_target or math.hypot(tail_sk[0]["x"] - target_wp["x"], tail_sk[0]["y"] - target_wp["y"]) >= 0.35):
+                                                        ring = ring[:splice_ei] + tail_sk
                                                         floops = new_zp_sk.get("furniture_edge_waypoints") or []
                                                         stripes = new_zp_sk.get("stripe_waypoints") or []
                                                         self._update_zone_preview_and_total(zone_plans, z_idx, new_zp_sk, ring_override=ring)
@@ -2217,7 +2241,7 @@ class CleanMissionRunner:
                                                             total_steps = max(
                                                                 1,
                                                                 step_done
-                                                                + (len(ring) - next_ei)
+                                                                + (len(ring) - splice_ei)
                                                                 + sum(len(fl_i) for fl_i in floops)
                                                                 + len(stripes)
                                                                 + sum(
@@ -2230,8 +2254,8 @@ class CleanMissionRunner:
                                                             self.wp_total = total_steps
                                                         mid_edge_replans += 1
                                                         consec_edge_skips = 0
-                                                        last_mid_edge_replan_ei = next_ei
-                                                        ei = next_ei
+                                                        last_mid_edge_replan_ei = splice_ei
+                                                        ei = splice_ei
                                                         self.mgr.get_logger().info(
                                                             f"[LIVE_REMAP_REPLAN] Mid-edge replan after consecutive skips in {zname} "
                                                             f"(rem_edge={len(tail_sk)}, replan={mid_edge_replans}/6)"

@@ -306,6 +306,127 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         self.assertAlmostEqual(drv.latest_scan_xy[0][0], 1.0, delta=0.01)
         self.assertAlmostEqual(drv.latest_scan_xy[0][1], 0.0, delta=0.01)
 
+    def test_confirmed_obstacle_stamp_marks_single_cell_preserving_narrow_lane(self):
+        drv = _make_driver()
+        smap = {
+            "h": 20,
+            "w": 20,
+            "res": 0.05,
+            "ox": 0.0,
+            "oy": 0.0,
+            "occ": np.zeros((20, 20), dtype=bool),
+            "free": np.ones((20, 20), dtype=bool),
+        }
+        drv._load_static_map = lambda: smap
+        drv._ensure_live_env_grid = lambda s: True
+        drv._env_structural_mask = np.zeros((20, 20), dtype=bool)
+        drv._env_log_odds = np.zeros((20, 20), dtype=np.float32)
+        drv._env_added_mask = np.zeros((20, 20), dtype=bool)
+        drv._live_env_version = 0
+        persisted = []
+        synced = []
+        with tempfile.NamedTemporaryFile(suffix=".yaml", delete=False) as tf:
+            yml_path = tf.name
+        try:
+            drv._env_yaml_path = lambda: yml_path
+            drv._persist_live_env_unlocked = lambda s: persisted.append(True)
+            drv._sync_nav2_live_map_async = lambda p, force=False: synced.append((p, force))
+            drv._stamp_confirmed_obstacle_to_live_env([(0.50, 0.50)])
+        finally:
+            if os.path.exists(yml_path):
+                os.remove(yml_path)
+        self.assertEqual(drv._live_env_added_cells, 1)
+        self.assertEqual(int(np.sum(drv._env_added_mask)), 1)
+        # Adjacent cells stay unstamped so narrow passages remain navigable
+        col = int(round(0.50 / 0.05))
+        row = 19 - int(round(0.50 / 0.05))
+        self.assertTrue(bool(drv._env_added_mask[row, col]))
+        self.assertFalse(bool(drv._env_added_mask[row, col + 1]))
+        self.assertFalse(bool(drv._env_added_mask[row, col - 1]))
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(synced, [(yml_path, True)])
+
+    def test_edge_detour_accepts_corner_bypasses_and_rejects_cross_room_joyrides(self):
+        drv = _make_driver()
+        # ~1.05 m bypass around Christmas tree into top-right corner
+        tree_corner_bypass = [(4.46, 16.58), (3.62, 17.50), (3.62, 18.50), (4.22, 19.29), (4.74, 19.29)]
+        self.assertTrue(drv._edge_detour_acceptable(tree_corner_bypass, (4.46, 16.58), (4.74, 19.29), (4.74, 16.58)))
+        # ~1.04 m bypass around chair leg into bottom-left corner
+        chair_corner_bypass = [(0.23, 15.02), (0.80, 15.02), (1.20, 14.50), (0.16, 14.06)]
+        self.assertTrue(drv._edge_detour_acceptable(chair_corner_bypass, (0.23, 15.02), (0.16, 14.06), (0.16, 15.02)))
+        # Wide cross-room joyrides stay rejected
+        west_joyride = [(0.61, 19.20), (1.35, 19.17), (2.60, 18.16), (1.50, 17.90), (0.16, 17.78)]
+        self.assertFalse(drv._edge_detour_acceptable(west_joyride, (0.61, 19.20), (0.16, 17.78), (0.16, 19.05)))
+        wide_detour = [(0.56, 19.13), (1.89, 18.50), (0.16, 18.68)]
+        self.assertFalse(drv._edge_detour_acceptable(wide_detour, (0.56, 19.13), (0.16, 18.68), (0.16, 19.05)))
+
+    def test_edge_mode_rejoins_wall_without_long_post_recovery_lockout(self):
+        drv = _make_driver()
+        drv.amcl_pose = [0.40, 18.20, -1.57]
+        drv._last_scan_ts = 0.0
+        stripe_calls = [0]
+
+        def _mock_stripe(ls, goal, **k):
+            stripe_calls[0] += 1
+            if stripe_calls[0] == 1:
+                return []
+            return [(0.40, 18.20), (0.16, 17.80), (0.16, 16.50)]
+
+        drv._build_stripe_line_path = _mock_stripe
+        drv._plan_with_recovery = lambda *a, **k: [(0.40, 18.20), (0.40, 17.50), (0.16, 16.50)]
+        sent_times = []
+
+        def _mock_send_path(pts, yaw, has_yaw):
+            sent_times.append(time.monotonic())
+            if len(sent_times) >= 2:
+                drv.reached_ev.set()
+
+        drv._send_path_to_esp = _mock_send_path
+        st = drv.execute_path_goal(0.16, 16.50, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=10.0)
+        self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(len(sent_times), 2)
+        self.assertLess(sent_times[1] - sent_times[0], 5.5)
+
+    def test_wait_nav_done_extends_deadline_while_robot_makes_progress(self):
+        runner = web_status.CleanMissionRunner.__new__(web_status.CleanMissionRunner)
+        runner.cancel_ev = threading.Event()
+        runner._motors_desired_on = False
+
+        # Case 1: robot keeps advancing >= 0.20 m past short initial timeout -> succeeds
+        polls = [0]
+
+        def _moving_state(force=True):
+            polls[0] += 1
+            t = polls[0]
+            return {
+                "nav_state": "done:4" if t >= 5 else "running",
+                "status": {"engaged": True, "wheel_drops": False, "amcl": [0.25 * t, 0.0, 0.0]},
+            }
+
+        runner.mgr = types.SimpleNamespace(get_live_state=_moving_state)
+        st_ok = runner._wait_nav_done(timeout_s=0.45, goal_xy=(2.0, 0.0), max_progress_ext_s=3.0)
+        self.assertEqual(st_ok, "done:4")
+
+        # Case 2: stationary robot with fake monotonic clock hits timeout promptly without extension
+        fake_t = [100.0]
+        orig_mono = web_status.time.monotonic
+        orig_sleep = web_status.time.sleep
+        web_status.time.monotonic = lambda: fake_t[0]
+        web_status.time.sleep = lambda dt: fake_t.__setitem__(0, fake_t[0] + dt)
+        try:
+            runner.mgr = types.SimpleNamespace(
+                get_live_state=lambda force=True: {
+                    "nav_state": "running",
+                    "status": {"engaged": True, "wheel_drops": False, "amcl": [0.0, 0.0, 0.0]},
+                }
+            )
+            st_to = runner._wait_nav_done(timeout_s=20.0, goal_xy=(2.0, 0.0), max_progress_ext_s=20.0)
+            self.assertEqual(st_to, "timeout")
+            self.assertLess(fake_t[0] - 100.0, 21.0)
+        finally:
+            web_status.time.monotonic = orig_mono
+            web_status.time.sleep = orig_sleep
+
 
 if __name__ == "__main__":
     unittest.main()
