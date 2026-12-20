@@ -2395,6 +2395,7 @@ class NeatoDriver(Node):
         hold_offset_m: float = 0.0,
         lateral_shift_m: float = 0.0,
         via_points: list = None,
+        min_wall_d: float = None,
     ) -> list:
         """Build collision-checked rejoin polyline back onto intended stripe line (line_start -> goal_xy)."""
         if self.motion_profile not in ("clean", "edge") or not line_start:
@@ -2428,7 +2429,11 @@ class NeatoDriver(Node):
         def _validate_and_densify(cand_pts: list, step_m: float = 0.15) -> list:
             if len(cand_pts) < 2:
                 return []
-            seg_min_wall_d = 0.135 if self.motion_profile == "edge" else 0.18
+            seg_min_wall_d = (
+                float(min_wall_d)
+                if min_wall_d is not None
+                else (0.135 if self.motion_profile == "edge" else 0.18)
+            )
             for (ax, ay), (bx, by) in zip(cand_pts[:-1], cand_pts[1:]):
                 slen = math.hypot(bx - ax, by - ay)
                 n = max(2, int(math.ceil(slen / 0.05)))
@@ -5399,6 +5404,27 @@ class NeatoDriver(Node):
             return (GoalStatus.STATUS_ABORTED, None, False)
         return (None, pts2, pts2_ideal)
 
+    def _detour_still_widening(
+        self,
+        pts: list,
+        rx: float,
+        ry: float,
+        ls_xy: tuple,
+        goal_xy: tuple,
+        margin_m: float = 0.12,
+    ) -> bool:
+        """True if the active Nav2 detour ahead still curves further away from the wall line."""
+        if not pts or ls_xy is None:
+            return False
+        wall_line = [ls_xy, goal_xy]
+        ci = min(range(len(pts)), key=lambda i: math.hypot(float(pts[i][0]) - rx, float(pts[i][1]) - ry))
+        cur_perp = self._point_to_polyline_dist(rx, ry, wall_line)
+        ahead_max_perp = max(
+            (self._point_to_polyline_dist(float(px), float(py), wall_line) for px, py in pts[ci : ci + 18]),
+            default=cur_perp,
+        )
+        return ahead_max_perp > (cur_perp + float(margin_m))
+
     def execute_path_goal(
         self,
         x: float,
@@ -5475,6 +5501,8 @@ class NeatoDriver(Node):
         last_replan_ts = time.monotonic()
         last_evt_rejoin_guard = (time.monotonic() + (0.0 if self.motion_profile == "edge" else 5.0)) if (ls_xy and not pts_is_ideal_line) else 0.0
         detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
+        rejoin_aborted_by_obs = False
+        last_path_was_rejoin = False
         last_scan_check_ts = self._last_scan_ts
         proactive_blk_streak = 0
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], time.monotonic())
@@ -5543,6 +5571,7 @@ class NeatoDriver(Node):
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + (1.0 if self.motion_profile == "edge" else 8.5)
                 detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
+                last_path_was_rejoin = False
                 proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
@@ -5550,6 +5579,12 @@ class NeatoDriver(Node):
 
             if self.obstacle_ev.is_set():
                 self.obstacle_ev.clear()
+                if last_path_was_rejoin:
+                    rejoin_aborted_by_obs = True
+                    last_path_was_rejoin = False
+                    self.get_logger().info(
+                        f"[EDGE_REJOIN_SUPPRESS] Rejoin hit obstacle -> letting Nav2 finish detour to ({x:.2f},{y:.2f})"
+                    )
                 front_vals = [
                     self.last_ranges[d % 360]
                     for d in range(-18, 19)
@@ -5642,6 +5677,7 @@ class NeatoDriver(Node):
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + (1.0 if self.motion_profile == "edge" else 8.5)
                 detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
+                last_path_was_rejoin = False
                 proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
@@ -5654,6 +5690,12 @@ class NeatoDriver(Node):
                 is_snag = self.snag_ev.is_set()
                 self.bumper_ev.clear()
                 self.snag_ev.clear()
+                if last_path_was_rejoin:
+                    rejoin_aborted_by_obs = True
+                    last_path_was_rejoin = False
+                    self.get_logger().info(
+                        f"[EDGE_REJOIN_SUPPRESS] Rejoin hit obstacle -> letting Nav2 finish detour to ({x:.2f},{y:.2f})"
+                    )
                 recoveries += 1
                 last_rec_dist_goal = min(
                     last_rec_dist_goal,
@@ -5693,6 +5735,7 @@ class NeatoDriver(Node):
                 last_replan_ts = time.monotonic()
                 last_evt_rejoin_guard = last_replan_ts + (1.0 if self.motion_profile == "edge" else 8.5)
                 detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
+                last_path_was_rejoin = False
                 proactive_blk_streak = 0
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
@@ -5793,6 +5836,7 @@ class NeatoDriver(Node):
                     return GoalStatus.STATUS_ABORTED
                 pts = pts2
                 pts_is_ideal_line = pts2_ideal
+                last_path_was_rejoin = False
                 proactive_blk_streak = 0
                 last_replan_ts = time.monotonic()
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
@@ -5829,12 +5873,18 @@ class NeatoDriver(Node):
                             f"[EDGE_DETOUR_WIDE] Proactive detour exceeds ideal corridor for ({x:.2f},{y:.2f}); keeping original wp"
                         )
                     if pts2 and (pts2_clear or pts2_detour):
+                        if last_path_was_rejoin:
+                            rejoin_aborted_by_obs = True
+                            self.get_logger().info(
+                                f"[EDGE_REJOIN_SUPPRESS] Rejoin hit obstacle -> letting Nav2 finish detour to ({x:.2f},{y:.2f})"
+                            )
                         self.get_logger().info(
                             f"[PROACTIVE_REPLAN] Live LIDAR obstacle on path ({blk_d:.2f}m ahead, {n_hits} hits) "
                             f"-> curving around via Nav2 ({len(pts2)} pts)"
                         )
                         pts = pts2
                         pts_is_ideal_line = False
+                        last_path_was_rejoin = False
                         proactive_blk_streak = 0
                         last_replan_ts = now
                         last_evt_rejoin_guard = now + (1.0 if self.motion_profile == "edge" else 4.5)
@@ -5844,11 +5894,17 @@ class NeatoDriver(Node):
                     elif not pts2:
                         pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                         if pts2:
+                            if last_path_was_rejoin:
+                                rejoin_aborted_by_obs = True
+                                self.get_logger().info(
+                                    f"[EDGE_REJOIN_SUPPRESS] Rejoin hit obstacle -> letting Nav2 finish detour to ({x:.2f},{y:.2f})"
+                                )
                             self.get_logger().info(
                                 f"[PROACTIVE_REPLAN] Recovery found route around live LIDAR obstacle to ({x:.2f},{y:.2f}) ({len(pts2)} pts)"
                             )
                             pts = pts2
                             pts_is_ideal_line = False
+                            last_path_was_rejoin = False
                             proactive_blk_streak = 0
                             last_replan_ts = now
                             last_evt_rejoin_guard = now + (1.0 if self.motion_profile == "edge" else 4.5)
@@ -5881,10 +5937,12 @@ class NeatoDriver(Node):
                             self.get_logger().info(f"[EDGE_DETOUR_WIDE] Rejoin detour exceeds ideal corridor for edge wp ({x:.2f},{y:.2f}); keeping original wp")
                     if pts2:
                         pts = pts2
+                        last_path_was_rejoin = False
                         want_replan = True
                 elif (
                     ls_xy
                     and not pts_is_ideal_line
+                    and not rejoin_aborted_by_obs
                     and (
                         (
                             self.motion_profile == "edge"
@@ -5892,6 +5950,7 @@ class NeatoDriver(Node):
                             and (now - last_evt_rejoin_guard) > 2.5
                             and (math.hypot(rx - detour_anchor_xy[0], ry - detour_anchor_xy[1]) >= 0.35 or (now - last_replan_ts) >= 6.0)
                             and self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]) > 0.08
+                            and not self._detour_still_widening(pts, rx, ry, ls_xy, (x, y))
                         )
                         or (
                             self.motion_profile == "clean"
@@ -5902,13 +5961,18 @@ class NeatoDriver(Node):
                         )
                     )
                 ):
-                    pts2 = self._build_stripe_line_path(ls_xy, (x, y))
+                    pts2 = (
+                        self._build_stripe_line_path(ls_xy, (x, y), min_wall_d=0.19)
+                        if self.motion_profile == "edge"
+                        else self._build_stripe_line_path(ls_xy, (x, y))
+                    )
                     if pts2:
                         self.get_logger().info(
                             "Rejoining ideal edge wall line" if self.motion_profile == "edge" else "Rejoining ideal stripe line"
                         )
                         pts = pts2
                         pts_is_ideal_line = True
+                        last_path_was_rejoin = True
                         want_replan = True
                     else:
                         last_evt_rejoin_guard = now

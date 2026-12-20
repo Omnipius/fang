@@ -797,6 +797,125 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         runner._edge_waypoints_blocked_by_live_env = lambda wps: True
         self.assertFalse(runner._should_retry_edge_waypoint_via_live_map(wp, "done:6", "Too many recoveries during path"))
 
+    def test_edge_rejoin_does_not_interrupt_widening_nav2_detour(self):
+        drv = _make_driver()
+        drv.amcl_pose = [0.65, 19.20, -1.57]
+        drv._last_scan_ts = 0.0
+        widening = [(0.65, 19.20), (1.05, 19.19), (1.40, 19.17), (1.35, 18.40), (0.16, 17.78)]
+        self.assertTrue(drv._detour_still_widening(widening, 0.65, 19.20, (0.16, 19.05), (0.16, 17.78)))
+        # Once past the widest point and curving back toward the wall, rejoin is allowed
+        self.assertFalse(drv._detour_still_widening(widening, 1.35, 18.40, (0.16, 19.05), (0.16, 17.78)))
+
+        stripe_calls = [0]
+
+        def _mock_stripe(ls, goal, **k):
+            stripe_calls[0] += 1
+            if stripe_calls[0] == 1:
+                return []
+            return [(0.65, 19.20), (0.16, 18.50), (0.16, 17.78)]
+
+        drv._build_stripe_line_path = _mock_stripe
+        drv._plan_with_recovery = lambda *a, **k: widening
+        sent = []
+
+        def _mock_send(pts, yaw, has_yaw):
+            sent.append(pts)
+
+        drv._send_path_to_esp = _mock_send
+        t0 = [time.monotonic()]
+        orig_wait = drv.reached_ev.wait
+
+        def _step_wait(timeout=0.35):
+            if (time.monotonic() - t0[0]) >= 6.8:
+                drv.reached_ev.set()
+            return orig_wait(timeout=timeout)
+
+        drv.reached_ev.wait = _step_wait
+        st = drv.execute_path_goal(0.16, 17.78, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=10.0)
+        self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(len(sent), 1)
+        self.assertFalse(any("Rejoining ideal edge wall line" in m for _, m in drv._logger.msgs))
+
+    def test_edge_rejoin_suppressed_after_rejoin_hits_obstacle(self):
+        drv = _make_driver()
+        drv.amcl_pose = [0.70, 19.00, -1.57]
+        drv._last_scan_ts = 1.0
+        stripe_calls = [0]
+
+        def _mock_stripe(ls, goal, **k):
+            stripe_calls[0] += 1
+            if stripe_calls[0] == 1:
+                return []
+            return [(0.70, 18.50), (0.16, 18.10), (0.16, 16.50)]
+
+        drv._build_stripe_line_path = _mock_stripe
+        drv._plan_with_recovery = lambda *a, **k: [(0.70, 19.00), (0.70, 18.20), (0.16, 16.50)]
+        drv._compute_global_path = lambda *a, **k: [(0.70, 18.50), (1.10, 18.40), (0.16, 16.50)]
+        drv._path_blocked_by_scan = lambda pts, lookahead_m=1.1: (
+            (True, 0.55, 8) if pts and pts[0][0] == 0.70 and len(pts) == 3 and pts[1][0] == 0.16 else (False, 0.0, 0)
+        )
+        sent = []
+
+        def _mock_send(pts, yaw, has_yaw):
+            sent.append(pts)
+            # After rejoin fires (2nd path), bump scan_ts so proactive replan runs
+            if len(sent) == 2:
+                drv.amcl_pose = [0.70, 18.50, -1.57]
+                drv._last_scan_ts = time.monotonic() + 1.0
+
+        drv._send_path_to_esp = _mock_send
+        t0 = [time.monotonic()]
+        moved = [False]
+        orig_wait = drv.reached_ev.wait
+
+        def _step_wait(timeout=0.35):
+            drv._last_telem_ts = time.monotonic()
+            elapsed = time.monotonic() - t0[0]
+            if len(sent) == 1 and not moved[0]:
+                moved[0] = True
+                drv.amcl_pose = [0.70, 18.60, -1.57]
+            if len(sent) == 2 and elapsed >= 3.0:
+                drv._last_scan_ts += 1.0
+            if len(sent) >= 3 and elapsed >= 10.0:
+                drv.reached_ev.set()
+            return orig_wait(timeout=timeout)
+
+        drv.reached_ev.wait = _step_wait
+        st = drv.execute_path_goal(0.16, 16.50, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=15.0)
+        self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
+        rejoin_logs = [m for _, m in drv._logger.msgs if "Rejoining ideal edge wall line" in m]
+        suppress_logs = [m for _, m in drv._logger.msgs if "[EDGE_REJOIN_SUPPRESS]" in m]
+        self.assertEqual(len(rejoin_logs), 1, rejoin_logs)
+        self.assertTrue(suppress_logs, drv._logger.msgs)
+
+    def test_edge_rejoin_requires_footprint_clearance_on_live_map(self):
+        drv = _make_driver()
+        drv.amcl_pose = [0.60, 19.00, -1.57]
+        drv._last_scan_ts = 0.0
+        drv._path_blocked_by_scan = lambda pts, lookahead_m=1.4: (False, 0.0, 0)
+
+        narrow_map = {
+            "h": 60,
+            "w": 60,
+            "res": 0.05,
+            "ox": 0.0,
+            "oy": 16.5,
+            "free": np.ones((60, 60), dtype=bool),
+            "dist_map": np.full((60, 60), 0.15, dtype=np.float32),
+        }
+        drv._get_live_plan_map = lambda s: narrow_map
+        drv._load_static_map = lambda: narrow_map
+        self.assertEqual(
+            neato_driver.NeatoDriver._build_stripe_line_path(drv, (0.16, 19.05), (0.16, 17.78), min_wall_d=0.19),
+            [],
+        )
+
+        open_map = {**narrow_map, "dist_map": np.full((60, 60), 0.25, dtype=np.float32)}
+        drv._get_live_plan_map = lambda s: open_map
+        drv._load_static_map = lambda: open_map
+        pts_ok = neato_driver.NeatoDriver._build_stripe_line_path(drv, (0.16, 19.05), (0.16, 17.78), min_wall_d=0.19)
+        self.assertTrue(pts_ok)
+
 
 if __name__ == "__main__":
     unittest.main()
