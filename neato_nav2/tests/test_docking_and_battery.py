@@ -161,6 +161,47 @@ class DockingAndBatteryTests(unittest.TestCase):
         self.assertFalse(res)
         self.assertTrue(disengaged)
 
+    def test_dock_sidestep_trusts_side_wall_over_disagreeing_notch(self):
+        drv = make_stub_driver()
+        drv.dock_wall_target = 0.282
+        drv.dock_wall_yaw_ref = -0.117
+        drv.engaged = True
+        drv.sock = object()
+        drv.wheel_drops = False
+        drv.rotate_done_ev = threading.Event()
+        drv.move_done_ev = threading.Event()
+        sent = []
+
+        def _send(cmd):
+            sent.append(cmd)
+            if cmd.startswith("#ROTATE_REL"):
+                drv.rotate_done_ev.set()
+            elif cmd.startswith("#MOVE"):
+                drv.move_done_ev.set()
+            return True
+
+        drv._send_line = _send
+        drv._wait_fresh_scan = lambda timeout=5.0: [1.0] * 360
+        drv._measure_dock_walls = lambda r: {
+            "fit_ok": True,
+            "d_wall": 0.282,
+            "wall_yaw": -0.117,
+            "dock_notch": False,
+            "notch_y_err": None,
+        }
+        faulty_m = {
+            "fit_ok": True,
+            "d_wall": 0.412,
+            "wall_yaw": -0.117,
+            "dock_notch": True,
+            "notch_y_err": -0.164,
+        }
+        drv._dock_maybe_sidestep(faulty_m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
+        self.assertEqual(sent, ["#ROTATE_REL -1.5708", "#MOVE 130 80", "#ROTATE_REL 1.5708"])
+
+        open_err = drv._select_dock_lateral_err(faulty_m, lat_off=0.04, use_side_wall=False, eff_target=0.0)
+        self.assertAlmostEqual(open_err, -0.124, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

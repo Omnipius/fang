@@ -218,16 +218,27 @@ class DockControllerMixin:
                 return None, fatal
         return self._dock_maybe_sidestep(m, lat_off, use_side_wall, eff_target), False
 
+    def _select_dock_lateral_err(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
+        has_wall = use_side_wall and m["d_wall"] is not None and 0.16 <= m["d_wall"] <= 1.00
+        wall_err = (float(m["d_wall"]) - eff_target) if has_wall else None
+        has_notch = bool(m.get("dock_notch") and m.get("notch_y_err") is not None)
+        notch_err = (float(m["notch_y_err"]) + lat_off) if has_notch else None
+        if wall_err is not None:
+            if notch_err is not None and abs(notch_err - wall_err) <= 0.08:
+                return notch_err
+            if notch_err is not None:
+                self.get_logger().warning(
+                    f"Dock notch_y={notch_err:+.3f}m disagrees with wall_err={wall_err:+.3f}m "
+                    f"(d_wall={m['d_wall']:.3f}m, target={eff_target:.3f}m); trusting side wall"
+                )
+            return wall_err
+        return notch_err
+
     def _dock_maybe_sidestep(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
-        if not m["fit_ok"]:
+        if not m["fit_ok"] and not (use_side_wall and m["d_wall"] is not None):
             return m
-        ss_y = None
-        if m.get("dock_notch") and m.get("notch_y_err") is not None:
-            cand = float(m["notch_y_err"]) + lat_off
-            ss_y = cand if abs(cand) > 0.055 else None
-        elif use_side_wall and m["d_wall"] is not None and 0.18 <= m["d_wall"] <= 0.75:
-            cand = float(m["d_wall"]) - eff_target
-            ss_y = cand if abs(cand) > 0.055 else None
+        cand = self._select_dock_lateral_err(m, lat_off, use_side_wall, eff_target)
+        ss_y = cand if (cand is not None and abs(cand) > 0.055) else None
         return self._dock_sidestep_and_trim(m, ss_y, max_step_m=0.35) if ss_y is not None else m
 
     def _log_dock_walls(self, tag: str, m: dict, eff_target: float, use_side_wall: bool):
