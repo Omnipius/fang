@@ -109,6 +109,21 @@ class CodeQualityGateTests(unittest.TestCase):
         tracked = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual(tracked, [], f"Tracked .pyc files found: {tracked}")
 
+    def test_nav2_bridge_bundle_in_sync(self):
+        parts_dir = os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge")
+        out_path = os.path.join(REPO_ROOT, "config", "comp", "nav2_tcp_bridge.h")
+        bundler = os.path.join(REPO_ROOT, "scripts", "bundle_nav2_bridge.py")
+        if not (os.path.isdir(parts_dir) and os.path.exists(out_path) and os.path.exists(bundler)):
+            self.skipTest("nav2_bridge bundle files not present")
+        import sys as _sys
+        proc = subprocess.run(
+            [_sys.executable, bundler, "--check", "--parts-dir", parts_dir, "--out", out_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

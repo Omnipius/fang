@@ -1,0 +1,711 @@
+inline void reset_lds_tap_stats() {
+  lds_tap_rx_bytes = 0;
+  lds_tap_pkts_ok = 0;
+  lds_tap_pkts_bad_chk = 0;
+  lds_tap_scans_ok = 0;
+  lds_tap_last_byte_ms = 0;
+  lds_tap_rpm = 0.0f;
+  lds_tap_pkt_pos = 0;
+  lds_tap_prev_idx = -1;
+  lds_tap_sample_len = 0;
+  lds_tap_scan_valid_cnt = 0;
+  memset(lds_tap_cur_dist_mm, 0, sizeof(lds_tap_cur_dist_mm));
+  memset(lds_tap_scan_dist_mm, 0, sizeof(lds_tap_scan_dist_mm));
+}
+
+inline void init_lds_tap_uart() {
+  if (lds_tap_init_tried) return;
+  lds_tap_init_tried = true;
+
+  uart_port_t port = UART_NUM_MAX;
+  if (!uart_is_driver_installed(UART_NUM_1)) {
+    port = UART_NUM_1;
+  } else if (!uart_is_driver_installed(UART_NUM_0)) {
+    port = UART_NUM_0;
+  } else {
+    lds_tap_init_err = -1;
+    ESP_LOGW(TAG, "No free HP UART for LDS tap");
+    return;
+  }
+
+  uart_config_t cfg = {};
+  cfg.baud_rate = LDS_TAP_BAUD;
+  cfg.data_bits = UART_DATA_8_BITS;
+  cfg.parity = UART_PARITY_DISABLE;
+  cfg.stop_bits = UART_STOP_BITS_1;
+  cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+  cfg.rx_flow_ctrl_thresh = 0;
+  cfg.source_clk = UART_SCLK_DEFAULT;
+
+  esp_err_t err = uart_driver_install(port, 4096, 0, 0, nullptr, 0);
+  if (err != ESP_OK) {
+    lds_tap_init_err = (int) err;
+    ESP_LOGW(TAG, "LDS tap uart_driver_install(%d) failed err=%d", (int) port, (int) err);
+    return;
+  }
+  err = uart_param_config(port, &cfg);
+  if (err != ESP_OK) {
+    lds_tap_init_err = (int) err;
+    ESP_LOGW(TAG, "LDS tap uart_param_config(%d) failed err=%d", (int) port, (int) err);
+    uart_driver_delete(port);
+    return;
+  }
+  err = uart_set_pin(port, UART_PIN_NO_CHANGE, LDS_TAP_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+  if (err != ESP_OK) {
+    lds_tap_init_err = (int) err;
+    ESP_LOGW(TAG, "LDS tap uart_set_pin(%d) failed err=%d", (int) port, (int) err);
+    uart_driver_delete(port);
+    return;
+  }
+  err = gpio_set_pull_mode(LDS_TAP_RX_PIN, GPIO_FLOATING);
+  if (err != ESP_OK) {
+    lds_tap_init_err = (int) err;
+    ESP_LOGW(TAG, "LDS tap gpio_set_pull_mode(%d) failed err=%d", (int) LDS_TAP_RX_PIN, (int) err);
+    uart_driver_delete(port);
+    return;
+  }
+
+  lds_tap_port = port;
+  lds_tap_init_err = 0;
+  ESP_LOGI(TAG, "LDS tap UART%d initialized on GPIO%d @ %d", (int) port, (int) LDS_TAP_RX_PIN, LDS_TAP_BAUD);
+}
+
+inline float wrap_angle(float a) {
+  while (a > 3.14159265f) a -= 6.28318530f;
+  while (a < -3.14159265f) a += 6.28318530f;
+  return a;
+}
+
+inline float clampf(float v, float lo, float hi) {
+  return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline float wrap_quarter_pi(float a) {
+  static constexpr float HALF_PI_F = 1.57079633f;
+  static constexpr float QTR_PI_F = 0.78539816f;
+  while (a > QTR_PI_F) a -= HALF_PI_F;
+  while (a < -QTR_PI_F) a += HALF_PI_F;
+  return a;
+}
+
+inline bool estimate_lds_wall_axis_rad(
+    const uint16_t dist_mm[360],
+    float &out_axis_rad,
+    float &out_conf,
+    int &out_pairs) {
+  static constexpr float DEG2RAD_F = 0.0174532925f;
+  static constexpr float RAD2DEG_F = 57.2957795f;
+  static constexpr float HALF_PI_F = 1.57079633f;
+  float hist[90] = {};
+  float total_w = 0.0f;
+  int pairs = 0;
+  for (int deg = 0; deg < 360; deg += 2) {
+    uint16_t r1 = dist_mm[deg];
+    uint16_t r2 = dist_mm[(deg + 2) % 360];
+    if (r1 < 350 || r1 > 4500 || r2 < 350 || r2 > 4500) continue;
+    int dr = (int) r2 - (int) r1;
+    if (dr > 140 || dr < -140) continue;
+    float a1 = deg * DEG2RAD_F;
+    float a2 = ((deg + 2) % 360) * DEG2RAD_F;
+    float dx = (r2 * 0.001f) * cosf(a2) - (r1 * 0.001f) * cosf(a1);
+    float dy = (r2 * 0.001f) * sinf(a2) - (r1 * 0.001f) * sinf(a1);
+    float seg = hypotf(dx, dy);
+    if (seg < 0.015f || seg > 0.18f) continue;
+    float phi = atan2f(dy, dx);
+    while (phi < 0.0f) phi += HALF_PI_F;
+    while (phi >= HALF_PI_F) phi -= HALF_PI_F;
+    int bin = ((int) floorf(phi * RAD2DEG_F)) % 90;
+    if (bin < 0) bin += 90;
+    hist[bin] += seg;
+    total_w += seg;
+    pairs++;
+  }
+  out_pairs = pairs;
+  if (pairs < 24 || total_w <= 1e-4f) {
+    out_conf = 0.0f;
+    return false;
+  }
+  float sm[90];
+  int pk = 0;
+  float best_sm = -1.0f;
+  for (int b = 0; b < 90; ++b) {
+    sm[b] = hist[(b + 89) % 90] + 2.0f * hist[b] + hist[(b + 1) % 90];
+    if (sm[b] > best_sm) {
+      best_sm = sm[b];
+      pk = b;
+    }
+  }
+  float sm_l = sm[(pk + 89) % 90];
+  float sm_c = sm[pk];
+  float sm_r = sm[(pk + 1) % 90];
+  float denom = (sm_l - 2.0f * sm_c + sm_r);
+  float off = (fabsf(denom) > 1e-5f) ? clampf(0.5f * (sm_l - sm_r) / denom, -0.5f, 0.5f) : 0.0f;
+  float pk_deg = (float) pk + off;
+  while (pk_deg < 0.0f) pk_deg += 90.0f;
+  while (pk_deg >= 90.0f) pk_deg -= 90.0f;
+  float peak_w = 0.0f;
+  for (int k = -3; k <= 3; ++k) {
+    peak_w += hist[(pk + k + 90) % 90];
+  }
+  out_conf = peak_w / total_w;
+  out_axis_rad = pk_deg * DEG2RAD_F;
+  return (out_conf >= 0.30f);
+}
+
+inline void update_lds_heading_lock(const uint16_t dist_mm[360], float &scan_oth, uint32_t now_ms) {
+  float cur_axis = 0.0f;
+  float conf = 0.0f;
+  int pairs = 0;
+  if (!estimate_lds_wall_axis_rad(dist_mm, cur_axis, conf, pairs)) {
+    lds_axis_prev_valid = false;
+    return;
+  }
+  if (lds_axis_prev_valid && (now_ms - lds_axis_prev_ms) <= 700 && fabsf(vth) <= 0.85f && ctrl_mode != MODE_IDLE) {
+    float dth_lds = wrap_quarter_pi(-(cur_axis - lds_axis_prev_rad));
+    float dth_enc = wrap_angle(scan_oth - lds_axis_prev_oth);
+    float slip = wrap_angle(dth_lds - dth_enc);
+    if (fabsf(slip) >= 0.0025f && fabsf(slip) <= 0.22f) {
+      float corr = 0.80f * slip;
+      odom_th = wrap_angle(odom_th + corr);
+      scan_oth = wrap_angle(scan_oth + corr);
+      lds_heading_fixes++;
+    }
+  }
+  lds_axis_prev_valid = true;
+  lds_axis_prev_rad = cur_axis;
+  lds_axis_prev_oth = scan_oth;
+  lds_axis_prev_ms = now_ms;
+}
+
+inline void poll_lds_tap() {
+  if (!lds_tap_init_tried) {
+    init_lds_tap_uart();
+  }
+  if (lds_tap_port == UART_NUM_MAX) return;
+
+  uint32_t now_ms = esphome::millis();
+  uint8_t buf[256];
+  for (int iter = 0; iter < 8; ++iter) {
+    int n = uart_read_bytes(lds_tap_port, buf, sizeof(buf), 0);
+    if (n <= 0) break;
+    for (int i = 0; i < n; ++i) {
+      uint8_t b = buf[i];
+      lds_tap_rx_bytes++;
+      lds_tap_last_byte_ms = now_ms;
+      if (lds_tap_sample_len < sizeof(lds_tap_sample)) {
+        lds_tap_sample[lds_tap_sample_len++] = b;
+      }
+      if (lds_tap_pkt_pos == 0) {
+        if (b == 0xFA) {
+          lds_tap_pkt_buf[0] = b;
+          lds_tap_pkt_pos = 1;
+        }
+      } else if (lds_tap_pkt_pos == 1) {
+        if (b >= 0xA0 && b <= 0xF9) {
+          lds_tap_pkt_buf[1] = b;
+          lds_tap_pkt_pos = 2;
+        } else if (b == 0xFA) {
+          lds_tap_pkt_buf[0] = 0xFA;
+          lds_tap_pkt_pos = 1;
+        } else {
+          lds_tap_pkt_pos = 0;
+        }
+      } else {
+        lds_tap_pkt_buf[lds_tap_pkt_pos++] = b;
+        if (lds_tap_pkt_pos == 22) {
+          uint32_t chk32 = 0;
+          for (int w_i = 0; w_i < 10; ++w_i) {
+            uint16_t w = (uint16_t) lds_tap_pkt_buf[2 * w_i] |
+                         ((uint16_t) lds_tap_pkt_buf[2 * w_i + 1] << 8);
+            chk32 = (chk32 << 1) + w;
+          }
+          uint16_t calc = (uint16_t) (((chk32 & 0x7FFF) + (chk32 >> 15)) & 0x7FFF);
+          uint16_t got = (uint16_t) lds_tap_pkt_buf[20] |
+                         ((uint16_t) lds_tap_pkt_buf[21] << 8);
+          if (calc == got) {
+            lds_tap_pkts_ok++;
+            int idx = (int) (lds_tap_pkt_buf[1] - 0xA0);
+            if (lds_tap_prev_idx >= 0 && idx < lds_tap_prev_idx) {
+              uint16_t vcnt = 0;
+              for (int a = 0; a < 360; ++a) {
+                uint16_t d = lds_tap_cur_dist_mm[a];
+                lds_tap_scan_dist_mm[a] = d;
+                if (d >= 160 && d <= 5050) vcnt++;
+              }
+              lds_tap_scan_valid_cnt = vcnt;
+              lds_tap_scans_ok++;
+              float dt_now = (odom_init && prev_odom_ms > 0 && now_ms > prev_odom_ms)
+                  ? clampf((now_ms - prev_odom_ms) * 0.001f, 0.0f, 0.18f)
+                  : 0.0f;
+              float mid_th_now = wrap_angle(odom_th + 0.5f * vth * dt_now);
+              float cur_ox = odom_x + vx * cosf(mid_th_now) * dt_now;
+              float cur_oy = odom_y + vx * sinf(mid_th_now) * dt_now;
+              float cur_oth = wrap_angle(odom_th + vth * dt_now);
+              lds_tap_scan_ox = lds_tap_mid_captured ? lds_tap_mid_ox : cur_ox;
+              lds_tap_scan_oy = lds_tap_mid_captured ? lds_tap_mid_oy : cur_oy;
+              lds_tap_scan_oth = lds_tap_mid_captured ? lds_tap_mid_oth : cur_oth;
+              lds_tap_mid_captured = false;
+              lds_tap_last_scan_ms = now_ms;
+              lds_tap_new_scan_ready = true;
+              memset(lds_tap_cur_dist_mm, 0, sizeof(lds_tap_cur_dist_mm));
+            }
+            if (idx >= 45 && !lds_tap_mid_captured) {
+              float dt_ext = (odom_init && prev_odom_ms > 0 && now_ms > prev_odom_ms)
+                  ? clampf((now_ms - prev_odom_ms) * 0.001f, 0.0f, 0.18f)
+                  : 0.0f;
+              float mid_th = wrap_angle(odom_th + 0.5f * vth * dt_ext);
+              lds_tap_mid_ox = odom_x + vx * cosf(mid_th) * dt_ext;
+              lds_tap_mid_oy = odom_y + vx * sinf(mid_th) * dt_ext;
+              lds_tap_mid_oth = wrap_angle(odom_th + vth * dt_ext);
+              lds_tap_mid_captured = true;
+            }
+            lds_tap_prev_idx = idx;
+            uint16_t spd_raw = (uint16_t) lds_tap_pkt_buf[2] |
+                               ((uint16_t) lds_tap_pkt_buf[3] << 8);
+            lds_tap_rpm = spd_raw / 64.0f;
+            for (int k = 0; k < 4; ++k) {
+              int deg = idx * 4 + k;
+              uint8_t d0 = lds_tap_pkt_buf[4 + 4 * k];
+              uint8_t d1 = lds_tap_pkt_buf[4 + 4 * k + 1];
+              bool invalid = (d1 & 0x80) != 0;
+              uint16_t dist = (uint16_t) d0 | ((uint16_t) (d1 & 0x3F) << 8);
+              lds_tap_cur_dist_mm[deg] = invalid ? 0 : dist;
+            }
+            lds_tap_pkt_pos = 0;
+          } else {
+            lds_tap_pkts_bad_chk++;
+            int next_sync = -1;
+            for (int j = 1; j < 22; ++j) {
+              if (lds_tap_pkt_buf[j] == 0xFA &&
+                  (j == 21 || (lds_tap_pkt_buf[j + 1] >= 0xA0 && lds_tap_pkt_buf[j + 1] <= 0xF9))) {
+                next_sync = j;
+                break;
+              }
+            }
+            if (next_sync > 0) {
+              memmove(lds_tap_pkt_buf, lds_tap_pkt_buf + next_sync, (size_t) (22 - next_sync));
+              lds_tap_pkt_pos = (uint8_t) (22 - next_sync);
+            } else {
+              lds_tap_pkt_pos = 0;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+inline bool starts_with(const std::string &s, const char *prefix) {
+  size_t plen = std::char_traits<char>::length(prefix);
+  return s.size() >= plen && s.compare(0, plen, prefix) == 0;
+}
+
+inline void write_uart_line(esphome::uart::UARTComponent *uart, const std::string &line) {
+  if (!uart) return;
+  std::string out = line;
+  if (out.empty() || out.back() != '\n') out.push_back('\n');
+  uart->write_str(out.c_str());
+}
+
+inline bool queue_aux(const std::string &cmd) {
+  int next = (aux_tail + 1) % AUX_CAP;
+  if (next == aux_head) return false;
+  aux_queue[aux_tail] = cmd;
+  aux_tail = next;
+  return true;
+}
+
+inline void clear_aux() {
+  aux_head = 0;
+  aux_tail = 0;
+}
+
+inline void flush_tx() {
+  if (client_fd < 0 || tx_tcp_buf.empty()) return;
+  while (!tx_tcp_buf.empty()) {
+    int n = ::send(client_fd, tx_tcp_buf.data(), tx_tcp_buf.size(), MSG_DONTWAIT);
+    if (n > 0) {
+      tx_tcp_buf.erase(0, static_cast<size_t>(n));
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return;
+    }
+    ESP_LOGW(TAG, "TCP send failed n=%d errno=%d -> closing client", n, errno);
+    ::close(client_fd);
+    client_fd = -1;
+    tx_tcp_buf.clear();
+    return;
+  }
+}
+
+inline void queue_tcp_bytes(const char *data, size_t len) {
+  if (client_fd < 0 || !data || len == 0) return;
+  if (tx_tcp_buf.size() + len > 16384) {
+    ESP_LOGW(TAG, "TCP TX buffer full (%u + %u bytes), dropping stale prefix",
+             (unsigned) tx_tcp_buf.size(), (unsigned) len);
+    tx_tcp_buf.clear();
+  }
+  tx_tcp_buf.append(data, len);
+  flush_tx();
+}
+
+inline void emit_frame(const std::string &msg) {
+  if (client_fd < 0 || msg.empty()) return;
+  std::string out = msg;
+  if (out.back() != '\x1A') out.push_back('\x1A');
+  queue_tcp_bytes(out.data(), out.size());
+}
+
+inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
+  if (uart) {
+    uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+    uart->write_str("SetMotor VacuumOff\n");
+    uart->write_str("SetMotor BrushDisable\n");
+  }
+  clear_aux();
+  desired_vac_pct = 0;
+  desired_brush_rpm = 0;
+  edge_corner_turning = false;
+  edge_backoff_until_ms = 0;
+  motors_active = false;
+  wheels_moving = false;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+  ctrl_mode = MODE_IDLE;
+  edge_hold_rem_m = 0.0f;
+  rotating_in_place = false;
+  pending_motor_update = false;
+  pending_stop_wheels = false;
+  lds_axis_prev_valid = false;
+}
+
+inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
+  if (uart && wheels_moving) {
+    if (wait_state == WAIT_NONE) {
+      uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+      wait_state = WAIT_SETMOTOR;
+      wait_sent_ms = esphome::millis();
+      pending_stop_wheels = false;
+    } else {
+      pending_stop_wheels = true;
+    }
+  }
+  wheels_moving = false;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+}
+
+inline void soft_stop_wheels(esphome::uart::UARTComponent *uart) {
+  if (uart && wheels_moving) {
+    float vL = v_cmd - 0.5f * w_cmd * wheel_base_m;
+    float vR = v_cmd + 0.5f * w_cmd * wheel_base_m;
+    float max_w = fmaxf(fabsf(vL), fabsf(vR));
+    if (max_w > 0.025f) {
+      int dL = (int) lroundf(clampf(0.5f * vL * 0.35f, -0.025f, 0.025f) * 1000.0f);
+      int dR = (int) lroundf(clampf(0.5f * vR * 0.35f, -0.025f, 0.025f) * 1000.0f);
+      if (dL == 0 && fabsf(vL) > 0.02f) dL = (vL > 0.0f) ? 3 : -3;
+      if (dR == 0 && fabsf(vR) > 0.02f) dR = (vR > 0.0f) ? 3 : -3;
+      int spd = (int) lroundf(clampf(max_w * 0.55f, 0.018f, 0.060f) * 1000.0f);
+      char cmd[72];
+      snprintf(cmd, sizeof(cmd), "SetMotor LWheelDist %d RWheelDist %d Speed %d", dL, dR, spd);
+      write_uart_line(uart, cmd);
+    } else {
+      uart->write_str("SetMotor LWheelDist 2 RWheelDist 2 Speed 18\n");
+    }
+    wait_state = WAIT_SETMOTOR;
+    wait_sent_ms = esphome::millis();
+  }
+  wheels_moving = false;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+}
+
+inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR, int spd) {
+  clear_aux();
+  ctrl_mode = MODE_IDLE;
+  edge_hold_rem_m = 0.0f;
+  rotating_in_place = false;
+  pending_motor_update = false;
+  wheels_moving = false;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+  last_motion_ms = esphome::millis();
+  motors_active = true;
+  if (uart) {
+    char cmd[72];
+    snprintf(cmd, sizeof(cmd), "SetMotor LWheelDist %d RWheelDist %d Speed %d", dL, dR, spd);
+    write_uart_line(uart, cmd);
+    wait_state = WAIT_SETMOTOR;
+    wait_sent_ms = last_motion_ms;
+  }
+}
+
+inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char *reason) {
+  if (!auto_mode || client_fd < 0 || uart_recovering) return;
+  ESP_LOGW(TAG, "UART fault (%s) -> starting graceful recovery", reason ? reason : "unknown");
+  if (uart) {
+    uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+  }
+  ctrl_mode = MODE_IDLE;
+  edge_hold_rem_m = 0.0f;
+  rotating_in_place = false;
+  pending_motor_update = false;
+  pending_stop_wheels = false;
+  wheels_moving = false;
+  motors_active = false;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+  clear_aux();
+  int prev_ws = (int) wait_state;
+  wait_state = WAIT_NONE;
+  odom_init = false;
+  uart_dead = false;
+  uart_recovering = true;
+  uart_recover_attempts = 0;
+  uart_recover_step = 0;
+  uart_recover_next_ms = esphome::millis() + 250;
+  uart_consec_timeouts = 0;
+  uart_bad_resp_streak = 0;
+  char fbuf[64];
+  snprintf(fbuf, sizeof(fbuf), "#E UART_FAULT %s w=%d\x1A", reason ? reason : "unknown", prev_ws);
+  emit_frame(fbuf);
+}
+
+inline void reset_auto_state() {
+  ctrl_mode = MODE_IDLE;
+  motion_profile = PROFILE_TRANSIT;
+  wait_state = WAIT_NONE;
+  need_sensors = false;
+  fast_cycles_since_lds = 0;
+  fast_cycles_since_analog = 0;
+  pending_motor_update = false;
+  pending_stop_wheels = false;
+  passive_last_motors_ms = 0;
+  passive_last_lds_ms = 0;
+  passive_last_chg_ms = 0;
+  last_uart_rx_ms = 0;
+  last_telem_ms = 0;
+  uart_consec_timeouts = 0;
+  uart_bad_resp_streak = 0;
+  uart_recovering = false;
+  uart_recover_attempts = 0;
+  uart_recover_step = 0;
+  uart_recover_next_ms = 0;
+  uart_dead = false;
+  clear_aux();
+  path_len = 0;
+  path_idx = 0;
+  path_has_yaw = false;
+  path_final_yaw = 0.0f;
+  rotating_in_place = false;
+  vel_target_v = 0.0f;
+  vel_target_w = 0.0f;
+  odom_init = false;
+  prev_wl_mm = 0.0f;
+  prev_wr_mm = 0.0f;
+  odom_x = 0.0f;
+  odom_y = 0.0f;
+  odom_th = 0.0f;
+  vx = 0.0f;
+  vth = 0.0f;
+  tf_x = 0.0f;
+  tf_y = 0.0f;
+  tf_yaw = 0.0f;
+  v_cmd = 0.0f;
+  w_cmd = 0.0f;
+  last_ctrl_ms = esphome::millis();
+  last_lds_ms = 0;
+  last_lds_rearm_ms = 0;
+  lds_scan_odom_x = 0.0f;
+  lds_scan_odom_y = 0.0f;
+  lds_scan_odom_th = 0.0f;
+  last_chg_ms = 0;
+  last_analog_ms = 0;
+  analog_seen = false;
+  wheel_drops = false;
+  wheel_drop_streak = 0;
+  wheel_drop_start_ms = 0;
+  wheel_drop_clear_ms = 0;
+  wheel_drop_settle_tries = 0;
+  wheel_drop_ctx_backing = false;
+  wheel_drop_ctx_dock_back = false;
+  wheel_drop_ctx_fwd = false;
+  wheel_drop_ctx_rotate = false;
+  wheel_drop_ctx_w = 0.0f;
+  lds_axis_prev_valid = false;
+  lds_axis_prev_rad = 0.0f;
+  lds_axis_prev_oth = 0.0f;
+  lds_axis_prev_ms = 0;
+  lds_heading_fixes = 0;
+  bumper_cooldown_ms = 0;
+  side_graze_until_ms = 0;
+  side_graze_dir = 0.0f;
+  side_graze_count = 0;
+  side_graze_window_ms = 0;
+  side_graze_last_mask = 0;
+  side_graze_emit_ms = 0;
+  last_reverse_ms = 0;
+  rear_clear_until_ms = 0;
+  rear_clear_cooldown_ms = 0;
+  forward_snag_cooldown_ms = 0;
+  drop_clear_is_fwd = true;
+  lds_front_m = 9.9f;
+  lds_left_m = 9.9f;
+  lds_right_m = 9.9f;
+  lds_rear_m = 9.9f;
+  for (int i = 0; i < 72; ++i) lds_ring[i] = 9.9f;
+  memset(lds_dist_mm, 0, sizeof(lds_dist_mm));
+  lds_tap_active = false;
+  lds_tap_ever_active = false;
+  lds_tap_last_scan_ms = 0;
+  lds_tap_new_scan_ready = false;
+  lds_tap_mid_captured = false;
+  lds_tap_mid_ox = 0.0f;
+  lds_tap_mid_oy = 0.0f;
+  lds_tap_mid_oth = 0.0f;
+  lds_tap_scan_ox = 0.0f;
+  lds_tap_scan_oy = 0.0f;
+  lds_tap_scan_oth = 0.0f;
+  auto_mode_start_ms = 0;
+  last_lds_tcp_emit_ms = 0;
+  lds_post_stop_scans = 0;
+  lds_source_reported = 0;
+  last_telem_emit_ms = 0;
+  prev_emitted_bump_mask = 0;
+  prev_emitted_drops = false;
+  prev_emitted_ext_pwr = -1;
+  prev_emitted_mode = -1;
+  prev_emitted_path_idx = -1;
+  edge_start_ox = 0.0f;
+  edge_start_oy = 0.0f;
+  edge_prev_ox = 0.0f;
+  edge_prev_oy = 0.0f;
+  edge_traveled_m = 0.0f;
+  edge_max_m = 12.0f;
+  edge_deadline_ms = 0;
+  edge_corner_turn_until_ms = 0;
+  edge_backoff_until_ms = 0;
+  edge_corner_turning = false;
+  obstacle_cooldown_ms = 0;
+  wall_sensor_mm = -1.0f;
+  last_lds_wall_gap_mm = -1.0f;
+  prev_edge_gap_m = -1.0f;
+  edge_psi_trim = 0.0f;
+  edge_graze_cushion_m = 0.0f;
+  edge_hold_rem_m = 0.0f;
+  wall_sensor_ms = 0;
+  desired_vac_pct = 0;
+  desired_brush_rpm = 0;
+  vac_rpm = 0;
+  brush_rpm = 0;
+  clean_motor_rearm_ms = 0;
+  move_stall_ms = 0;
+  move_last_prog_m = 0.0f;
+  rot_stall_ms = 0;
+  rot_last_th = 0.0f;
+  rot_backed_m = 0.0f;
+  rot_back_ox = 0.0f;
+  rot_back_oy = 0.0f;
+  ext_pwr = 0;
+  vext_v = 0.0f;
+  wheels_moving = false;
+  motors_active = false;
+  move_hold_yaw = 0.0f;
+  rotate_is_rel = false;
+  dock_wiggle_start_m = 0.25f;
+  dock_in_wiggle = false;
+  dock_wiggle_phase_ms = 0;
+  dock_wiggle_start_ms = 0;
+  dock_hold_yaw = 0.0f;
+  dock_stall_ms = 0;
+  dock_last_progress_m = 0.0f;
+  dock_pwr_confirm = 0;
+  dock_seat_stage = 0;
+  dock_seat_until_ms = 0;
+  dock_rock_start_ms = 0;
+}
+
+inline void close_client(esphome::uart::UARTComponent *uart) {
+  if (motors_active || wheels_moving || auto_mode) {
+    send_safe_stop(uart);
+  }
+  auto_mode = false;
+  passive_mode = false;
+  reset_auto_state();
+  if (client_fd >= 0) {
+    char drain_buf[64];
+    while (::recv(client_fd, drain_buf, sizeof(drain_buf), MSG_DONTWAIT) > 0) {}
+    ::shutdown(client_fd, SHUT_WR);
+    ::close(client_fd);
+    client_fd = -1;
+  }
+  client_connected_ms = 0;
+  wifi_roam_host_hint = false;
+  wifi_roam_scan_was_hint = false;
+  rx_cmd_buf.clear();
+  tx_tcp_buf.clear();
+}
+
+inline void set_wifi_active_ps(bool disable_ps) {
+  if (disable_ps && !wifi_ps_disabled) {
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    wifi_ps_disabled = true;
+    ESP_LOGI(TAG, "WiFi power save disabled (WIFI_PS_NONE) while Nav2 bridge active");
+  } else if (!disable_ps && wifi_ps_disabled) {
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    wifi_ps_disabled = false;
+    ESP_LOGI(TAG, "WiFi power save restored (WIFI_PS_MIN_MODEM)");
+  }
+}
+
+inline void stop_bridge(esphome::uart::UARTComponent *uart) {
+  set_wifi_active_ps(false);
+  bool was_active = (motors_active || wheels_moving || auto_mode);
+  if (was_active) {
+    send_safe_stop(uart);
+    if (uart) {
+      uart->write_str("SetLDSRotation Off\n");
+      uart->write_str("TestMode Off\n");
+    }
+  }
+  auto_mode = false;
+  passive_mode = false;
+  close_client(uart);
+  if (listen_fd >= 0) {
+    ::close(listen_fd);
+    listen_fd = -1;
+  }
+  rx_cmd_buf.clear();
+  tx_tcp_buf.clear();
+}
+
+inline void get_map_pose(float &mx, float &my, float &mth) {
+  float c = cosf(tf_yaw);
+  float s = sinf(tf_yaw);
+  mx = tf_x + c * odom_x - s * odom_y;
+  my = tf_y + s * odom_x + c * odom_y;
+  mth = wrap_angle(tf_yaw + odom_th);
+}
+
+inline void emit_telemetry() {
+  uint32_t now_ms = esphome::millis();
+  last_telem_ms = now_ms;
+  last_telem_emit_ms = now_ms;
+  prev_emitted_bump_mask = last_bump_mask;
+  prev_emitted_drops = wheel_drops;
+  prev_emitted_ext_pwr = ext_pwr;
+  prev_emitted_mode = (int) ctrl_mode;
+  prev_emitted_path_idx = path_idx;
+  char buf[280];
+  int len = snprintf(
+      buf, sizeof(buf),
+      "#T %lu %.4f %.4f %.4f %.3f %.3f %u %d %d %.1f %d %d %.2f %d %d %.1f %.1f\x1A",
+      (unsigned long) now_ms,
+      odom_x, odom_y, odom_th, vx, vth,
+      (unsigned) last_bump_mask, wheel_drops ? 1 : 0,
+      ext_pwr, fuel_pct, (int) ctrl_mode, path_idx, vext_v,
+      vac_rpm, brush_rpm, wall_sensor_mm, last_lds_wall_gap_mm);
+  if (len > 0) queue_tcp_bytes(buf, (size_t) len);
+}
+

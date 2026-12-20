@@ -1,0 +1,442 @@
+inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::string &raw_line) {
+  std::string line = raw_line;
+  while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+    line.pop_back();
+  }
+  if (line.empty()) return;
+
+  if (line == "#KEEPALIVE") {
+    last_motion_ms = esphome::millis();
+    return;
+  }
+  if (line == "#PING") {
+    last_motion_ms = esphome::millis();
+    emit_frame("#PONG\x1A");
+    return;
+  }
+  if (line == "#ROAM_CHECK") {
+    last_motion_ms = esphome::millis();
+    wifi_roam_host_hint = true;
+    wifi_roam_last_scan_ms = 0;
+    emit_frame("#ACK ROAM_CHECK\x1A");
+    return;
+  }
+  if (line == "#AUTO ON") {
+    last_motion_ms = esphome::millis();
+    passive_mode = false;
+    reset_auto_state();
+    auto_mode_start_ms = last_motion_ms;
+    last_telem_ms = last_motion_ms;
+    auto_mode = true;
+    emit_frame("#ACK AUTO_ON\x1A");
+    return;
+  }
+  if (line == "#AUTO OFF") {
+    last_motion_ms = esphome::millis();
+    send_safe_stop(uart);
+    auto_mode = false;
+    reset_auto_state();
+    emit_frame("#ACK AUTO_OFF\x1A");
+    return;
+  }
+  if (line == "#PASSIVE ON") {
+    last_motion_ms = esphome::millis();
+    auto_mode = false;
+    motors_active = false;
+    wheels_moving = false;
+    reset_auto_state();
+    auto_mode_start_ms = last_motion_ms;
+    passive_mode = true;
+    emit_frame("#ACK PASSIVE_ON\x1A");
+    return;
+  }
+  if (line == "#PASSIVE OFF") {
+    last_motion_ms = esphome::millis();
+    passive_mode = false;
+    wait_state = WAIT_NONE;
+    clear_aux();
+    emit_frame("#ACK PASSIVE_OFF\x1A");
+    return;
+  }
+  if (line == "#PROFILE TRANSIT") {
+    motion_profile = PROFILE_TRANSIT;
+    edge_hold_rem_m = 0.0f;
+    last_motion_ms = esphome::millis();
+    emit_frame("#ACK PROFILE TRANSIT\x1A");
+    return;
+  }
+  if (line == "#PROFILE CLEAN") {
+    motion_profile = PROFILE_CLEAN;
+    edge_hold_rem_m = 0.0f;
+    last_motion_ms = esphome::millis();
+    emit_frame("#ACK PROFILE CLEAN\x1A");
+    return;
+  }
+  if (line == "#PROFILE EDGE") {
+    motion_profile = PROFILE_EDGE;
+    prev_edge_gap_m = -1.0f;
+    edge_psi_trim = 0.0f;
+    edge_graze_cushion_m = 0.0f;
+    edge_hold_rem_m = 0.0f;
+    last_motion_ms = esphome::millis();
+    emit_frame("#ACK PROFILE EDGE\x1A");
+    return;
+  }
+  if (starts_with(line, "#EDGE_HOLD ")) {
+    float d = 0.0f;
+    if (sscanf(line.c_str() + 11, "%f", &d) == 1) {
+      edge_hold_rem_m = clampf(d, 0.0f, 2.0f);
+      edge_hold_ox = odom_x;
+      edge_hold_oy = odom_y;
+      last_motion_ms = esphome::millis();
+      emit_frame("#ACK EDGE_HOLD\x1A");
+    }
+    return;
+  }
+  if (starts_with(line, "#GEOM ")) {
+    float wb = 0.0f, dfx = 0.0f, dhw = 0.0f, drr = 0.0f, lx = 0.0f, wall0 = 0.0f;
+    if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
+      wheel_base_m = clampf(wb, 0.18f, 0.35f);
+      d_front_x = clampf(dfx, 0.10f, 0.25f);
+      d_half_w = clampf(dhw, 0.12f, 0.22f);
+      d_rear_r = clampf(drr, 0.12f, 0.25f);
+      laser_x_offset = clampf(lx, -0.15f, 0.05f);
+      wall_sensor_zero_mm = clampf(wall0, 0.0f, 120.0f);
+      emit_frame("#ACK GEOM\x1A");
+    } else {
+      emit_frame("#ERR GEOM_ARGS\x1A");
+    }
+    return;
+  }
+  if (starts_with(line, "#EDGE ")) {
+    float max_m = 12.0f, max_s = 60.0f;
+    if (sscanf(line.c_str() + 6, "%f %f", &max_m, &max_s) >= 1) {
+      uint32_t now = esphome::millis();
+      edge_start_ox = odom_x;
+      edge_start_oy = odom_y;
+      edge_prev_ox = odom_x;
+      edge_prev_oy = odom_y;
+      edge_traveled_m = 0.0f;
+      edge_max_m = clampf(fabsf(max_m), 0.5f, 60.0f);
+      edge_deadline_ms = now + (uint32_t) (clampf(max_s, 5.0f, 300.0f) * 1000.0f);
+      edge_corner_turn_until_ms = 0;
+      ctrl_mode = MODE_EDGE;
+      pending_stop_wheels = false;
+      edge_corner_turning = false;
+      edge_backoff_until_ms = 0;
+      lds_post_stop_scans = 0;
+      if (!lds_tap_active) last_lds_ms = 0;
+      last_analog_ms = 0;
+      last_motion_ms = now;
+      motors_active = true;
+      emit_frame("#ACK EDGE\x1A");
+    }
+    return;
+  }
+  if (line == "#STOP_WHEELS") {
+    last_motion_ms = esphome::millis();
+    stop_wheels_only(uart);
+    ctrl_mode = MODE_IDLE;
+    edge_hold_rem_m = 0.0f;
+    rotating_in_place = false;
+    edge_corner_turning = false;
+    edge_backoff_until_ms = 0;
+    pending_motor_update = false;
+    lds_post_stop_scans = 0;
+    lds_axis_prev_valid = false;
+    if (!lds_tap_active) last_lds_ms = 0;
+    emit_frame("#ACK STOP_WHEELS\x1A");
+    return;
+  }
+  if (line == "#STOP") {
+    last_motion_ms = esphome::millis();
+    send_safe_stop(uart);
+    emit_frame("#ACK STOP\x1A");
+    return;
+  }
+  if (starts_with(line, "#TF ")) {
+    float x = 0.0f, y = 0.0f, yaw = 0.0f;
+    if (sscanf(line.c_str() + 4, "%f %f %f", &x, &y, &yaw) == 3) {
+      tf_x = x;
+      tf_y = y;
+      tf_yaw = yaw;
+      last_motion_ms = esphome::millis();
+    }
+    return;
+  }
+  if (starts_with(line, "#PATH ")) {
+    const char *p = line.c_str() + 6;
+    char *endptr = nullptr;
+    int hy = (int) strtol(p, &endptr, 10);
+    if (endptr == p) return;
+    p = endptr;
+    float fy = strtof(p, &endptr);
+    if (endptr == p) return;
+    p = endptr;
+    int cnt = 0;
+    Waypoint tmp[MAX_PATH];
+    while (*p && cnt < MAX_PATH) {
+      while (*p == ' ' || *p == '\t') p++;
+      if (!*p) break;
+      float wx = strtof(p, &endptr);
+      if (endptr == p || *endptr != ',') break;
+      p = endptr + 1;
+      float wy = strtof(p, &endptr);
+      if (endptr == p) break;
+      tmp[cnt].x = wx;
+      tmp[cnt].y = wy;
+      cnt++;
+      p = endptr;
+    }
+    if (cnt > 0) {
+      bool was_path = (ctrl_mode == MODE_PATH);
+      memcpy(path, tmp, (size_t) cnt * sizeof(Waypoint));
+      path_len = cnt;
+      path_idx = 0;
+      path_has_yaw = (hy != 0);
+      path_final_yaw = fy;
+      if (!was_path) {
+        rotating_in_place = false;
+      }
+      ctrl_mode = MODE_PATH;
+      pending_stop_wheels = false;
+      prev_edge_gap_m = -1.0f;
+      edge_psi_trim = 0.0f;
+      edge_graze_cushion_m = 0.0f;
+      last_motion_ms = esphome::millis();
+      motors_active = true;
+      char ack[32];
+      snprintf(ack, sizeof(ack), "#ACK PATH %d\x1A", cnt);
+      emit_frame(ack);
+    } else {
+      ESP_LOGW(TAG, "Ignored empty #PATH: %s", line.c_str());
+    }
+    return;
+  }
+  if (starts_with(line, "#VEL ")) {
+    float v = 0.0f, w = 0.0f;
+    if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2) {
+      vel_target_v = v;
+      vel_target_w = w;
+      last_vel_ms = esphome::millis();
+      last_motion_ms = last_vel_ms;
+      ctrl_mode = MODE_VEL;
+      pending_stop_wheels = false;
+      if (fabsf(v) > 0.005f || fabsf(w) > 0.02f) motors_active = true;
+    }
+    return;
+  }
+  if (starts_with(line, "#MOVE ")) {
+    float dist_mm = 0.0f, spd_mms = 140.0f;
+    if (sscanf(line.c_str() + 6, "%f %f", &dist_mm, &spd_mms) >= 1) {
+      uint32_t now = esphome::millis();
+      move_start_ox = odom_x;
+      move_start_oy = odom_y;
+      move_hold_yaw = odom_th;
+      move_stall_ms = now;
+      move_last_prog_m = 0.0f;
+      move_target_m = fabsf(dist_mm) * 0.001f;
+      move_dir = (dist_mm >= 0.0f) ? 1.0f : -1.0f;
+      move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, MAX_LIN_VEL);
+      ctrl_mode = MODE_MOVE;
+      pending_stop_wheels = false;
+      last_motion_ms = now;
+      motors_active = true;
+    }
+    return;
+  }
+  if (starts_with(line, "#ROTATE_REL ")) {
+    float dyaw = 0.0f;
+    if (sscanf(line.c_str() + 12, "%f", &dyaw) == 1) {
+      uint32_t now = esphome::millis();
+      rotate_is_rel = true;
+      rotate_target_yaw = wrap_angle(odom_th + dyaw);
+      rot_stall_ms = now;
+      rot_last_th = odom_th;
+      rot_backed_m = 0.0f;
+      rot_back_ox = odom_x;
+      rot_back_oy = odom_y;
+      ctrl_mode = MODE_ROTATE;
+      pending_stop_wheels = false;
+      last_motion_ms = now;
+      motors_active = true;
+    }
+    return;
+  }
+  if (starts_with(line, "#ROTATE ")) {
+    float yaw = 0.0f;
+    if (sscanf(line.c_str() + 8, "%f", &yaw) == 1) {
+      uint32_t now = esphome::millis();
+      rotate_is_rel = false;
+      rotate_target_yaw = wrap_angle(yaw);
+      rot_stall_ms = now;
+      rot_last_th = odom_th;
+      rot_backed_m = 0.0f;
+      rot_back_ox = odom_x;
+      rot_back_oy = odom_y;
+      ctrl_mode = MODE_ROTATE;
+      pending_stop_wheels = false;
+      last_motion_ms = now;
+      motors_active = true;
+    }
+    return;
+  }
+  if (starts_with(line, "#DOCK_BACK ")) {
+    float max_mm = 650.0f, spd_mms = 25.0f, wig_mm = -1.0f;
+    int parsed = sscanf(line.c_str() + 11, "%f %f %f", &max_mm, &spd_mms, &wig_mm);
+    if (parsed >= 1) {
+      uint32_t now = esphome::millis();
+      dock_start_ox = odom_x;
+      dock_start_oy = odom_y;
+      dock_hold_yaw = odom_th;
+      dock_max_m = clampf(fabsf(max_mm) * 0.001f, 0.10f, 1.50f);
+      dock_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.015f, 0.035f);
+      if (parsed < 3 || wig_mm < 0.0f) {
+        float def_mm = fabsf(max_mm) - 100.0f;
+        wig_mm = (def_mm > 0.0f) ? def_mm : 0.0f;
+      }
+      dock_wiggle_start_m = clampf(wig_mm * 0.001f, 0.0f, dock_max_m);
+      dock_in_wiggle = (dock_wiggle_start_m <= 0.01f);
+      dock_wiggle_phase_ms = now;
+      dock_wiggle_start_ms = now;
+      dock_stall_ms = now;
+      dock_last_progress_m = 0.0f;
+      dock_pwr_confirm = 0;
+      dock_seat_stage = 0;
+      dock_seat_until_ms = 0;
+      dock_rock_start_ms = 0;
+      ctrl_mode = MODE_DOCK_BACK;
+      pending_stop_wheels = false;
+      last_analog_ms = 0;
+      fast_cycles_since_analog = 0;
+      last_chg_ms = 0;
+      last_motion_ms = now;
+      motors_active = true;
+    }
+    return;
+  }
+  if (starts_with(line, "#VAC ")) {
+    int pct = atoi(line.c_str() + 5);
+    last_motion_ms = esphome::millis();
+    clean_motor_rearm_ms = last_motion_ms;
+    if (pct <= 0) {
+      desired_vac_pct = 0;
+      queue_aux("SetMotor VacuumOff");
+    } else {
+      if (pct > 100) pct = 100;
+      desired_vac_pct = pct;
+      char cmd[48];
+      snprintf(cmd, sizeof(cmd), "SetMotor VacuumOn VacuumSpeed %d", pct);
+      queue_aux(cmd);
+      motors_active = true;
+    }
+    return;
+  }
+  if (starts_with(line, "#BRUSH ")) {
+    int rpm = atoi(line.c_str() + 7);
+    last_motion_ms = esphome::millis();
+    clean_motor_rearm_ms = last_motion_ms;
+    if (rpm <= 0) {
+      desired_brush_rpm = 0;
+      queue_aux("SetMotor BrushDisable");
+    } else {
+      if (rpm < 100) rpm = 100;
+      if (rpm > 3000) rpm = 3000;
+      desired_brush_rpm = rpm;
+      char cmd[48];
+      snprintf(cmd, sizeof(cmd), "SetMotor Brush RPM %d", rpm);
+      queue_aux("SetMotor BrushEnable");
+      queue_aux(cmd);
+      motors_active = true;
+    }
+    return;
+  }
+  if (line == "#UART_RECOVER") {
+    emit_frame("#ACK UART_RECOVER\x1A");
+    trigger_uart_recovery(uart, "host_req");
+    return;
+  }
+  if (line == "#LDS_TAP_RESET") {
+    reset_lds_tap_stats();
+    emit_frame("#ACK LDS_TAP_RESET\x1A");
+    return;
+  }
+  if (line == "#LDS_TAP") {
+    char hex_buf[sizeof(lds_tap_sample) * 2 + 1];
+    size_t slen = lds_tap_sample_len;
+    if (slen > sizeof(lds_tap_sample)) slen = sizeof(lds_tap_sample);
+    for (size_t i = 0; i < slen; ++i) {
+      snprintf(hex_buf + i * 2, 3, "%02X", (unsigned) lds_tap_sample[i]);
+    }
+    hex_buf[slen * 2] = '\0';
+    uint32_t age_ms = lds_tap_rx_bytes ? (esphome::millis() - lds_tap_last_byte_ms) : 0;
+    int port_i = (lds_tap_port == UART_NUM_MAX) ? -1 : (int) lds_tap_port;
+    char msg[280];
+    snprintf(msg, sizeof(msg),
+             "#E LDS_TAP port=%d err=%d bytes=%lu ok=%lu bad=%lu scans=%lu rpm=%.2f valid=%u age=%lu hex=%s\x1A",
+             port_i, lds_tap_init_err,
+             (unsigned long) lds_tap_rx_bytes,
+             (unsigned long) lds_tap_pkts_ok,
+             (unsigned long) lds_tap_pkts_bad_chk,
+             (unsigned long) lds_tap_scans_ok,
+             lds_tap_rpm,
+             (unsigned) lds_tap_scan_valid_cnt,
+             (unsigned long) age_ms,
+             slen > 0 ? hex_buf : "-");
+    emit_frame(msg);
+    return;
+  }
+  if (line == "#LDS_TAP_SCAN") {
+    std::string out;
+    out.reserve(2048);
+    char hdr[32];
+    int hlen = snprintf(hdr, sizeof(hdr), "#T %u|", (unsigned) lds_tap_scan_valid_cnt);
+    if (hlen > 0) out.append(hdr, (size_t) hlen);
+    bool first = true;
+    for (int deg = 0; deg < 360; ++deg) {
+      uint16_t d = lds_tap_scan_dist_mm[deg];
+      if (d >= 160 && d <= 5050) {
+        char pt[16];
+        int plen = snprintf(pt, sizeof(pt), "%s%d:%u", first ? "" : ",", deg, (unsigned) d);
+        if (plen > 0) {
+          out.append(pt, (size_t) plen);
+          first = false;
+        }
+      }
+    }
+    out.push_back('\x1A');
+    emit_frame(out);
+    return;
+  }
+  if (line[0] == '#') {
+    return;
+  }
+
+  if (line == "TestMode Off") {
+    motors_active = false;
+    wheels_moving = false;
+  } else if (starts_with(line, "SetMotor")) {
+    bool is_wheel_stop = (line.find("LWheelDist 0 RWheelDist 0") != std::string::npos) &&
+                         (line.find("VacuumOn") == std::string::npos) &&
+                         (line.find("Brush") == std::string::npos || line.find("BrushDisable") != std::string::npos);
+    bool activates = (line.find("LWheelDist") != std::string::npos) ||
+                     (line.find("RWheelDist") != std::string::npos) ||
+                     (line.find("VacuumOn") != std::string::npos) ||
+                     (line.find("Brush") != std::string::npos && line.find("BrushDisable") == std::string::npos);
+    if (is_wheel_stop) {
+      motors_active = false;
+      wheels_moving = false;
+    } else if (activates) {
+      motors_active = true;
+      last_motion_ms = esphome::millis();
+    }
+  }
+
+  if (passive_mode && !auto_mode) {
+    queue_aux(line);
+    return;
+  }
+
+  write_uart_line(uart, line);
+}
+

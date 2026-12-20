@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Omnipius
+// Onboard ESP32 closed-loop pure-pursuit motion controller & TCP:9100 bridge for Neato ROS 2 Nav2.
+
+#pragma once
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <lwip/sockets.h>
+#include <netinet/tcp.h>
+#include <string>
+#include "esphome/core/hal.h"
+#include "esphome/core/application.h"
+#include "esphome/core/log.h"
+#include "esphome/components/uart/uart.h"
+#include <esp_wifi.h>
+#include <driver/uart.h>
+#include <driver/gpio.h>
+#include "esphome/components/wifi/wifi_component.h"
+
+namespace nav2_bridge {
+
+static const char *const TAG = "nav2_bridge";
+
+// Physical & slew-rate parameters (Neato Botvac Gen3 / D3-D7; overridable at runtime via #GEOM)
+static constexpr float DEFAULT_WHEEL_BASE_M = 0.2555f;
+static constexpr float DEFAULT_D_FRONT_X = 0.1525f;
+static constexpr float DEFAULT_D_HALF_W = 0.1680f;
+static constexpr float DEFAULT_D_REAR_R = 0.1836f;
+static constexpr float DEFAULT_LASER_X_OFFSET = -0.0929f;
+static constexpr float DEFAULT_LDS_LAT_OFFSET_M = 0.0135f;
+static constexpr float DEFAULT_WALL_SENSOR_ZERO_MM = 0.0f;
+
+inline float wheel_base_m = DEFAULT_WHEEL_BASE_M;
+inline float d_front_x = DEFAULT_D_FRONT_X;
+inline float d_half_w = DEFAULT_D_HALF_W;
+inline float d_rear_r = DEFAULT_D_REAR_R;
+inline float laser_x_offset = DEFAULT_LASER_X_OFFSET;
+inline float lds_lat_offset_m = DEFAULT_LDS_LAT_OFFSET_M;
+inline float wall_sensor_zero_mm = DEFAULT_WALL_SENSOR_ZERO_MM;
+
+inline float turret_to_front_m() { return d_front_x - laser_x_offset; }
+inline float turret_to_fcorner_m() { return hypotf(turret_to_front_m(), d_half_w); }
+static constexpr float MAX_LIN_VEL = 0.24f;
+static constexpr float CLEAN_MAX_LIN_VEL = 0.22f;
+static constexpr float EDGE_MAX_LIN_VEL = 0.09f;
+static constexpr float MAX_ANG_VEL = 0.75f;
+static constexpr float MAX_LIN_ACCEL = 0.18f;
+static constexpr float MAX_ANG_ACCEL = 0.95f;
+static constexpr uint32_t DEADMAN_MS = 15000;
+static constexpr uint32_t LDS_COOLDOWN_MS = 1050;
+static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
+static constexpr uint32_t ANALOG_IDLE_INTERVAL_MS = 1500;
+static constexpr uint32_t CHARGER_IDLE_INTERVAL_MS = 15000;
+static constexpr uint32_t FAST_CMD_TIMEOUT_MS = 750;
+static constexpr uint32_t LDS_CMD_TIMEOUT_MS = 2200;
+
+struct Waypoint {
+  float x;
+  float y;
+};
+
+static constexpr int MAX_PATH = 96;
+static constexpr int AUX_CAP = 8;
+
+enum CtrlMode {
+  MODE_IDLE = 0,
+  MODE_PATH = 1,
+  MODE_VEL = 2,
+  MODE_MOVE = 3,
+  MODE_ROTATE = 4,
+  MODE_DOCK_BACK = 5,
+  MODE_EDGE = 6,
+};
+
+enum MotionProfile {
+  PROFILE_TRANSIT = 0,
+  PROFILE_CLEAN = 1,
+  PROFILE_EDGE = 2,
+};
+
+enum UartWait {
+  WAIT_NONE = 0,
+  WAIT_MOTORS = 1,
+  WAIT_SENSORS = 2,
+  WAIT_SETMOTOR = 3,
+  WAIT_LDS = 4,
+  WAIT_CHARGER = 5,
+  WAIT_AUX = 6,
+  WAIT_ANALOG = 7,
+};
+
+inline int listen_fd = -1;
+inline int client_fd = -1;
+inline uint32_t client_connected_ms = 0;
+inline bool motors_active = false;
+inline bool wheels_moving = false;
+inline uint32_t last_motion_ms = 0;
+inline std::string rx_cmd_buf;
+inline std::string tx_tcp_buf;
+
+// Autonomous onboard motion controller & passive mapping state
+inline bool auto_mode = false;
+inline bool passive_mode = false;
+inline CtrlMode ctrl_mode = MODE_IDLE;
+inline MotionProfile motion_profile = PROFILE_TRANSIT;
+
+inline float profile_max_lin_vel() {
+  if (motion_profile == PROFILE_EDGE) return EDGE_MAX_LIN_VEL;
+  if (motion_profile == PROFILE_CLEAN) return CLEAN_MAX_LIN_VEL;
+  return MAX_LIN_VEL;
+}
+inline UartWait wait_state = WAIT_NONE;
+inline uint32_t wait_sent_ms = 0;
+inline bool need_sensors = false;
+inline int fast_cycles_since_lds = 0;
+inline int fast_cycles_since_analog = 0;
+inline bool pending_motor_update = false;
+inline bool pending_stop_wheels = false;
+inline uint32_t passive_last_motors_ms = 0;
+inline uint32_t passive_last_lds_ms = 0;
+inline uint32_t passive_last_chg_ms = 0;
+inline uint32_t last_uart_rx_ms = 0;
+inline uint32_t last_telem_ms = 0;
+inline int uart_consec_timeouts = 0;
+inline int uart_bad_resp_streak = 0;
+inline bool uart_recovering = false;
+inline int uart_recover_attempts = 0;
+inline int uart_recover_step = 0;
+inline uint32_t uart_recover_next_ms = 0;
+inline bool uart_dead = false;
+
+// Proactive Wi-Fi AP scanning & anti-flap roaming (no YAML changes required)
+static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 20000;
+static constexpr uint32_t WIFI_ROAM_URGENT_SCAN_INTERVAL_MS = 8000;
+static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 180000;
+static constexpr uint32_t WIFI_ROAM_SCAN_WAIT_MS = 2800;
+static constexpr uint32_t WIFI_ROAM_HANDOFF_DELAY_MS = 400;
+static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -66;
+static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -60;
+static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 12;
+static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -72;
+static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 12;
+static constexpr uint32_t WIFI_ROAM_HANDOFF_TIMEOUT_MS = 10000;
+static constexpr uint32_t WIFI_DISCONN_RECONNECT_MS = 45000;
+static constexpr uint32_t WIFI_DISCONN_REBOOT_MS = 90000;
+
+inline bool wifi_ps_disabled = false;
+inline bool wifi_roam_handoff_active = false;
+inline uint32_t wifi_roam_handoff_start_ms = 0;
+inline uint32_t wifi_disconnected_since_ms = 0;
+inline uint32_t wifi_last_kick_ms = 0;
+inline bool wifi_roam_scanning = false;
+inline uint32_t wifi_roam_scan_start_ms = 0;
+inline uint32_t wifi_roam_last_scan_ms = 0;
+inline uint32_t wifi_roam_last_switch_ms = 0;
+inline esphome::wifi::bssid_t wifi_roam_cand_bssid = {};
+inline uint8_t wifi_roam_cand_streak = 0;
+inline uint32_t wifi_roam_switch_count = 0;
+inline uint8_t wifi_roam_ssid_buf[33] = {};
+inline bool wifi_roam_pending = false;
+inline bool wifi_roam_host_hint = false;
+inline bool wifi_roam_scan_was_hint = false;
+inline uint32_t wifi_roam_exec_ms = 0;
+inline esphome::wifi::bssid_t wifi_roam_target_bssid = {};
+inline uint8_t wifi_roam_target_channel = 0;
+
+inline std::string aux_queue[AUX_CAP];
+inline int aux_head = 0;
+inline int aux_tail = 0;
+
+// Path & setpoint state
+inline Waypoint path[MAX_PATH];
+inline int path_len = 0;
+inline int path_idx = 0;
+inline bool path_has_yaw = false;
+inline float path_final_yaw = 0.0f;
+inline bool rotating_in_place = false;
+
+inline float vel_target_v = 0.0f;
+inline float vel_target_w = 0.0f;
+inline uint32_t last_vel_ms = 0;
+
+inline float move_start_ox = 0.0f;
+inline float move_start_oy = 0.0f;
+inline float move_target_m = 0.0f;
+inline float move_dir = 1.0f;
+inline float move_speed_mps = 0.14f;
+inline float move_hold_yaw = 0.0f;
+
+inline float rotate_target_yaw = 0.0f;
+inline bool rotate_is_rel = false;
+
+inline float dock_start_ox = 0.0f;
+inline float dock_start_oy = 0.0f;
+inline float dock_max_m = 0.75f;
+inline float dock_speed_mps = 0.040f;
+inline float dock_wiggle_start_m = 0.25f;
+inline bool dock_in_wiggle = false;
+inline uint32_t dock_wiggle_phase_ms = 0;
+inline uint32_t dock_wiggle_start_ms = 0;
+inline float dock_hold_yaw = 0.0f;
+inline uint32_t dock_stall_ms = 0;
+inline float dock_last_progress_m = 0.0f;
+inline int dock_pwr_confirm = 0;
+inline int dock_seat_stage = 0;
+inline uint32_t dock_seat_until_ms = 0;
+inline uint32_t dock_rock_start_ms = 0;
+
+// Odometry & map transform state
+inline bool odom_init = false;
+inline float prev_wl_mm = 0.0f;
+inline float prev_wr_mm = 0.0f;
+inline uint32_t prev_odom_ms = 0;
+inline float odom_x = 0.0f;
+inline float odom_y = 0.0f;
+inline float odom_th = 0.0f;
+inline float vx = 0.0f;
+inline float vth = 0.0f;
+
+inline float tf_x = 0.0f;
+inline float tf_y = 0.0f;
+inline float tf_yaw = 0.0f;
+
+inline float v_cmd = 0.0f;
+inline float w_cmd = 0.0f;
+inline uint32_t last_ctrl_ms = 0;
+
+// Telemetry cache
+inline uint8_t last_bump_mask = 0;
+inline bool wheel_drops = false;
+inline int wheel_drop_streak = 0;
+inline uint32_t wheel_drop_start_ms = 0;
+inline uint32_t wheel_drop_clear_ms = 0;
+inline uint8_t wheel_drop_settle_tries = 0;
+inline bool wheel_drop_ctx_backing = false;
+inline bool wheel_drop_ctx_dock_back = false;
+inline bool wheel_drop_ctx_fwd = false;
+inline bool wheel_drop_ctx_rotate = false;
+inline float wheel_drop_ctx_w = 0.0f;
+inline bool lds_axis_prev_valid = false;
+inline float lds_axis_prev_rad = 0.0f;
+inline float lds_axis_prev_oth = 0.0f;
+inline uint32_t lds_axis_prev_ms = 0;
+inline uint32_t lds_heading_fixes = 0;
+inline int ext_pwr = 0;
+inline float vext_v = 0.0f;
+inline float fuel_pct = 0.0f;
+inline uint32_t last_lds_ms = 0;
+inline uint32_t last_lds_rearm_ms = 0;
+inline float lds_scan_odom_x = 0.0f;
+inline float lds_scan_odom_y = 0.0f;
+inline float lds_scan_odom_th = 0.0f;
+inline uint32_t last_chg_ms = 0;
+inline uint32_t last_analog_ms = 0;
+inline bool analog_seen = false;
+inline uint32_t bumper_cooldown_ms = 0;
+inline uint32_t side_graze_until_ms = 0;
+inline float side_graze_dir = 0.0f;
+inline uint8_t side_graze_count = 0;
+inline uint32_t side_graze_window_ms = 0;
+inline uint8_t side_graze_last_mask = 0;
+inline uint32_t side_graze_emit_ms = 0;
+inline uint32_t last_reverse_ms = 0;
+inline uint32_t rear_clear_until_ms = 0;
+inline uint32_t rear_clear_cooldown_ms = 0;
+inline uint32_t forward_snag_cooldown_ms = 0;
+inline bool drop_clear_is_fwd = true;
+inline float lds_front_m = 9.9f;
+inline float lds_left_m = 9.9f;
+inline float lds_right_m = 9.9f;
+inline float lds_rear_m = 9.9f;
+inline float lds_ring[72];
+inline uint16_t lds_dist_mm[360] = {};
+
+// Passive hardware UART tap on Neato LDS TX (Seeed XIAO ESP32-C6 D3 / GPIO21 @ 115200 8N1)
+static constexpr gpio_num_t LDS_TAP_RX_PIN = GPIO_NUM_21;
+static constexpr int LDS_TAP_BAUD = 115200;
+inline uart_port_t lds_tap_port = UART_NUM_MAX;
+inline bool lds_tap_init_tried = false;
+inline int lds_tap_init_err = 0;
+inline uint32_t lds_tap_rx_bytes = 0;
+inline uint32_t lds_tap_pkts_ok = 0;
+inline uint32_t lds_tap_pkts_bad_chk = 0;
+inline uint32_t lds_tap_scans_ok = 0;
+inline uint32_t lds_tap_last_byte_ms = 0;
+inline uint32_t lds_tap_last_scan_ms = 0;
+inline bool lds_tap_active = false;
+inline bool lds_tap_ever_active = false;
+inline bool lds_tap_new_scan_ready = false;
+inline bool lds_tap_mid_captured = false;
+inline float lds_tap_mid_ox = 0.0f;
+inline float lds_tap_mid_oy = 0.0f;
+inline float lds_tap_mid_oth = 0.0f;
+inline float lds_tap_scan_ox = 0.0f;
+inline float lds_tap_scan_oy = 0.0f;
+inline float lds_tap_scan_oth = 0.0f;
+inline float lds_tap_rpm = 0.0f;
+inline uint16_t lds_tap_cur_dist_mm[360] = {};
+inline uint16_t lds_tap_scan_dist_mm[360] = {};
+inline uint16_t lds_tap_scan_valid_cnt = 0;
+inline uint8_t lds_tap_pkt_buf[22] = {};
+inline uint8_t lds_tap_pkt_pos = 0;
+inline int lds_tap_prev_idx = -1;
+inline uint8_t lds_tap_sample[48] = {};
+inline uint8_t lds_tap_sample_len = 0;
+inline uint32_t auto_mode_start_ms = 0;
+inline uint32_t last_lds_tcp_emit_ms = 0;
+inline uint8_t lds_post_stop_scans = 0;
+inline uint8_t lds_source_reported = 0;
+inline uint32_t last_telem_emit_ms = 0;
+inline uint8_t prev_emitted_bump_mask = 0;
+inline bool prev_emitted_drops = false;
+inline int prev_emitted_ext_pwr = -1;
+inline int prev_emitted_mode = -1;
+inline int prev_emitted_path_idx = -1;
+inline float edge_start_ox = 0.0f;
+inline float edge_start_oy = 0.0f;
+inline float edge_prev_ox = 0.0f;
+inline float edge_prev_oy = 0.0f;
+inline float edge_traveled_m = 0.0f;
+inline float edge_max_m = 12.0f;
+inline uint32_t edge_deadline_ms = 0;
+inline uint32_t edge_corner_turn_until_ms = 0;
+inline uint32_t edge_backoff_until_ms = 0;
+inline bool edge_corner_turning = false;
+inline uint32_t obstacle_cooldown_ms = 0;
+inline float wall_sensor_mm = -1.0f;
+inline float last_lds_wall_gap_mm = -1.0f;
+inline float prev_edge_gap_m = -1.0f;
+inline float edge_psi_trim = 0.0f;
+inline float edge_graze_cushion_m = 0.0f;
+inline float edge_hold_rem_m = 0.0f;
+inline float edge_hold_ox = 0.0f;
+inline float edge_hold_oy = 0.0f;
+inline uint32_t wall_sensor_ms = 0;
+inline int desired_vac_pct = 0;
+inline int desired_brush_rpm = 0;
+inline int vac_rpm = 0;
+inline int brush_rpm = 0;
+inline uint32_t clean_motor_rearm_ms = 0;
+inline uint32_t move_stall_ms = 0;
+inline float move_last_prog_m = 0.0f;
+inline uint32_t rot_stall_ms = 0;
+inline float rot_last_th = 0.0f;
+inline float rot_backed_m = 0.0f;
+inline float rot_back_ox = 0.0f;
+inline float rot_back_oy = 0.0f;
+
