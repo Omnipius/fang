@@ -103,62 +103,68 @@ class MqttBridge:
         self.connected = False
         self._log("warning", f"Disconnected from MQTT broker (rc={reason_code})")
 
+    @staticmethod
+    def _parse_zone_ids(raw_ids) -> list:
+        if isinstance(raw_ids, list):
+            return [str(z).strip() for z in raw_ids if str(z).strip()] or None
+        if isinstance(raw_ids, str) and raw_ids.strip():
+            return [z.strip() for z in raw_ids.split(",") if z.strip()] or None
+        return None
+
+    @classmethod
+    def _parse_clean_zones_payload(cls, payload: str) -> tuple:
+        zone_ids, vacuum, brush, dock_after = None, True, True, True
+        if not payload:
+            return zone_ids, vacuum, brush, dock_after
+        if not (payload.startswith("{") or payload.startswith("[")):
+            return cls._parse_zone_ids(payload), vacuum, brush, dock_after
+        parsed = json.loads(payload)
+        if isinstance(parsed, list):
+            return cls._parse_zone_ids(parsed), vacuum, brush, dock_after
+        if isinstance(parsed, dict):
+            zone_ids = cls._parse_zone_ids(parsed.get("zone_ids"))
+            vacuum = bool(parsed.get("vacuum", True))
+            brush = bool(parsed.get("brush", True))
+            dock_after = bool(parsed.get("dock_after", True))
+        return zone_ids, vacuum, brush, dock_after
+
+    def _handle_clean_zones(self, payload: str):
+        zone_ids, vacuum, brush, dock_after = self._parse_clean_zones_payload(payload)
+        if self.on_clean_zones is not None:
+            self.on_clean_zones(zone_ids, vacuum, brush, dock_after)
+        elif not zone_ids:
+            self.on_clean_all()
+        elif len(zone_ids) == 1:
+            self.on_clean_zone(zone_ids[0])
+        else:
+            self._log("warning", f"on_clean_zones not configured; ignoring multi-zone request {zone_ids}")
+
+    def _handle_keepout(self, zid: str, payload: str):
+        toggle_map = {"ON": True, "TRUE": True, "1": True, "OFF": False, "FALSE": False, "0": False}
+        self.on_toggle_keepout(zid, toggle_map.get(payload.upper(), None))
+
+    def _dispatch_command(self, topic: str, payload: str):
+        exact = {
+            f"{self.prefix}/cmd/clean_all": lambda: self.on_clean_all(),
+            f"{self.prefix}/cmd/clean_zones": lambda: self._handle_clean_zones(payload),
+            f"{self.prefix}/cmd/stop": lambda: self.on_stop(),
+            f"{self.prefix}/cmd/dock": lambda: self.on_dock(),
+            f"{self.prefix}/cmd/clear_error": lambda: self.on_clear_error() if self.on_clear_error else None,
+        }
+        handler = exact.get(topic)
+        if handler is not None:
+            handler()
+            return
+        if topic.startswith(f"{self.prefix}/cmd/clean/"):
+            self.on_clean_zone(topic.split(f"{self.prefix}/cmd/clean/", 1)[1])
+        elif topic.startswith(f"{self.prefix}/cmd/keepout/"):
+            self._handle_keepout(topic.split(f"{self.prefix}/cmd/keepout/", 1)[1], payload)
+
     def _on_message(self, client, userdata, msg):
         topic = msg.topic
         payload = msg.payload.decode("utf-8", errors="replace").strip()
         try:
-            if topic == f"{self.prefix}/cmd/clean_all":
-                self.on_clean_all()
-            elif topic == f"{self.prefix}/cmd/clean_zones":
-                zone_ids = None
-                vacuum = True
-                brush = True
-                dock_after = True
-                if payload:
-                    if payload.startswith("{") or payload.startswith("["):
-                        parsed = json.loads(payload)
-                        if isinstance(parsed, dict):
-                            raw_ids = parsed.get("zone_ids")
-                            if isinstance(raw_ids, list):
-                                zone_ids = [str(z).strip() for z in raw_ids if str(z).strip()] or None
-                            elif isinstance(raw_ids, str) and raw_ids.strip():
-                                zone_ids = [z.strip() for z in raw_ids.split(",") if z.strip()] or None
-                            if "vacuum" in parsed:
-                                vacuum = bool(parsed["vacuum"])
-                            if "brush" in parsed:
-                                brush = bool(parsed["brush"])
-                            if "dock_after" in parsed:
-                                dock_after = bool(parsed["dock_after"])
-                        elif isinstance(parsed, list):
-                            zone_ids = [str(z).strip() for z in parsed if str(z).strip()] or None
-                    else:
-                        zone_ids = [z.strip() for z in payload.split(",") if z.strip()] or None
-                if self.on_clean_zones is not None:
-                    self.on_clean_zones(zone_ids, vacuum, brush, dock_after)
-                elif not zone_ids:
-                    self.on_clean_all()
-                elif len(zone_ids) == 1:
-                    self.on_clean_zone(zone_ids[0])
-                else:
-                    self._log("warning", f"on_clean_zones not configured; ignoring multi-zone request {zone_ids}")
-            elif topic == f"{self.prefix}/cmd/stop":
-                self.on_stop()
-            elif topic == f"{self.prefix}/cmd/dock":
-                self.on_dock()
-            elif topic == f"{self.prefix}/cmd/clear_error" and self.on_clear_error:
-                self.on_clear_error()
-            elif topic.startswith(f"{self.prefix}/cmd/clean/"):
-                zid = topic.split(f"{self.prefix}/cmd/clean/", 1)[1]
-                self.on_clean_zone(zid)
-            elif topic.startswith(f"{self.prefix}/cmd/keepout/"):
-                zid = topic.split(f"{self.prefix}/cmd/keepout/", 1)[1]
-                upper = payload.upper()
-                if upper in ("ON", "TRUE", "1"):
-                    self.on_toggle_keepout(zid, True)
-                elif upper in ("OFF", "FALSE", "0"):
-                    self.on_toggle_keepout(zid, False)
-                else:
-                    self.on_toggle_keepout(zid, None)
+            self._dispatch_command(topic, payload)
         except Exception as exc:
             self._log("error", f"Command error on {topic}: {exc}")
 

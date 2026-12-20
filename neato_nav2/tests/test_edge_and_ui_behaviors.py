@@ -14,80 +14,10 @@ import numpy as np
 from PIL import Image
 
 
-def _install_ros_stubs():
-    """Install minimal ROS 2 module stubs so neato_driver imports without ROS."""
-    for mod_name in [
-        "rclpy",
-        "rclpy.action",
-        "rclpy.callback_groups",
-        "rclpy.executors",
-        "rclpy.node",
-        "lifecycle_msgs",
-        "lifecycle_msgs.srv",
-        "action_msgs",
-        "action_msgs.msg",
-        "geometry_msgs",
-        "geometry_msgs.msg",
-        "nav_msgs",
-        "nav_msgs.msg",
-        "nav2_msgs",
-        "nav2_msgs.action",
-        "nav2_msgs.srv",
-        "sensor_msgs",
-        "sensor_msgs.msg",
-        "std_msgs",
-        "std_msgs.msg",
-        "std_srvs",
-        "std_srvs.srv",
-        "tf2_ros",
-    ]:
-        if mod_name not in sys.modules:
-            sys.modules[mod_name] = types.ModuleType(mod_name)
-
-    class _Node:
-        pass
-
-    class _GoalStatus:
-        STATUS_SUCCEEDED = 4
-        STATUS_CANCELED = 5
-        STATUS_ABORTED = 6
-
-    sys.modules["rclpy.node"].Node = _Node
-    sys.modules["rclpy.action"].ActionClient = object
-    sys.modules["rclpy.action"].ActionServer = object
-    sys.modules["rclpy.action"].CancelResponse = object
-    sys.modules["rclpy.action"].GoalResponse = object
-    sys.modules["rclpy.callback_groups"].ReentrantCallbackGroup = object
-    sys.modules["rclpy.executors"].MultiThreadedExecutor = object
-    sys.modules["lifecycle_msgs.srv"].GetState = object
-    sys.modules["action_msgs.msg"].GoalStatus = _GoalStatus
-    for attr in ["PoseStamped", "PoseWithCovarianceStamped", "Quaternion", "TransformStamped", "Twist"]:
-        setattr(sys.modules["geometry_msgs.msg"], attr, object)
-    sys.modules["nav_msgs.msg"].OccupancyGrid = object
-    sys.modules["nav_msgs.msg"].Odometry = object
-    for attr in ["ComputePathToPose", "NavigateToPose"]:
-        setattr(sys.modules["nav2_msgs.action"], attr, object)
-    sys.modules["nav2_msgs.srv"].ClearEntireCostmap = object
-    sys.modules["nav2_msgs.srv"].LoadMap = object
-    for attr in ["LaserScan", "PointCloud2", "PointField"]:
-        setattr(sys.modules["sensor_msgs.msg"], attr, object)
-    sys.modules["std_msgs.msg"].String = object
-    sys.modules["std_srvs.srv"].Trigger = object
-    for attr in ["Buffer", "TransformBroadcaster", "TransformListener"]:
-        setattr(sys.modules["tf2_ros"], attr, object)
-    for mod_name in ("aiohttp", "aiohttp.web", "yaml", "paho", "paho.mqtt", "paho.mqtt.client"):
-        if mod_name not in sys.modules:
-            sys.modules[mod_name] = types.ModuleType(mod_name)
-    sys.modules["aiohttp"].web = sys.modules["aiohttp.web"]
-    sys.modules["paho.mqtt.client"].Client = object
-    return _GoalStatus
-
+from ros_stubs import install_ros_stubs  # noqa: E402
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
-if APP_DIR not in sys.path:
-    sys.path.insert(0, APP_DIR)
-
-GoalStatus = _install_ros_stubs()
+GoalStatus = install_ros_stubs()
 import coverage_planner  # noqa: E402
 import neato_driver  # noqa: E402
 import web_status  # noqa: E402

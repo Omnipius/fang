@@ -100,6 +100,17 @@ def filter_uncleaned_furniture_loops(
     return _greedy_order_sequences(kept, cur_xy)
 
 
+def _flush_on_jump(runs: list, cur: list) -> list:
+    if cur and cur[-1].get("action") == "rotate":
+        lead = cur.pop()
+        if cur:
+            runs.append(cur)
+        return [lead]
+    if cur:
+        runs.append(cur)
+    return []
+
+
 def _split_stripe_runs(stripes: list, jump_m: float = 1.20) -> list:
     runs = []
     cur = []
@@ -115,14 +126,7 @@ def _split_stripe_runs(stripes: list, jump_m: float = 1.20) -> list:
             continue
         if (not is_rot) and last_drive is not None:
             if math.hypot(float(wp["x"]) - float(last_drive["x"]), float(wp["y"]) - float(last_drive["y"])) > jump_m:
-                if cur and cur[-1].get("action") == "rotate":
-                    lead = cur.pop()
-                    if cur:
-                        runs.append(cur)
-                    cur = [lead]
-                elif cur:
-                    runs.append(cur)
-                    cur = []
+                cur = _flush_on_jump(runs, cur)
         cur.append(wp)
         if not is_rot:
             last_drive = wp

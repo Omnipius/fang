@@ -17,7 +17,9 @@ APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-import test_edge_and_ui_behaviors as _stubs  # noqa: E402, F401
+from ros_stubs import install_ros_stubs  # noqa: E402
+
+install_ros_stubs()
 import coverage_planner  # noqa: E402
 import furniture_map  # noqa: E402
 import live_replan  # noqa: E402

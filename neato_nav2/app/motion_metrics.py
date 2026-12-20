@@ -1,0 +1,399 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Motion-quality telemetry ring buffers, scan summaries, and smoothness scoring."""
+
+from collections import deque
+from datetime import datetime, timezone
+import math
+import threading
+import time
+
+_EVENT_KEYS = (
+    "WALL_TOUCH",
+    "BUMPER",
+    "OBSTACLE",
+    "WHEEL_SNAG",
+    "STALLED",
+    "WATCHDOG",
+    "WHEEL_DROP",
+    "UART_FAULT",
+    "UART_RECOVERED",
+    "UART_DEAD",
+    "REACHED",
+    "EDGE_DONE",
+)
+
+
+def utc_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _quantile(sorted_vals: list, q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, float(q))) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    return float(sorted_vals[lo] * (1.0 - (pos - lo)) + sorted_vals[hi] * (pos - lo))
+
+
+def _gap_bucket_stats(vals: list) -> dict:
+    svals = sorted(vals)
+    n = len(svals)
+    if not n:
+        return {"samples": 0, "mean_mm": None, "median_mm": None, "p90_mm": None, "within_15mm_pct": None}
+    return {
+        "samples": n,
+        "mean_mm": round(sum(svals) / n, 1),
+        "median_mm": round(_quantile(svals, 0.5), 1),
+        "p90_mm": round(_quantile(svals, 0.9), 1),
+        "within_15mm_pct": round(100.0 * sum(1 for g in svals if g <= 15.0) / n, 1),
+    }
+
+
+def _smoothness_grade(active_s: float, stops_per_min: float, stopped_pct: float, accel_rms: float) -> str:
+    if active_s < 1.0:
+        return "NO_DATA"
+    if stops_per_min <= 2.0 and stopped_pct <= 15.0 and accel_rms <= 0.18:
+        return "SMOOTH"
+    if stops_per_min <= 6.0 and stopped_pct <= 35.0 and accel_rms <= 0.32:
+        return "MODERATE"
+    return "JERKY"
+
+
+def format_segment_log(metrics: dict) -> str:
+    """Format a compact single-line summary of segment motion quality for logs."""
+    if not metrics:
+        return "[MOTION] no data"
+    kind = str(metrics.get("kind", "seg")).upper()
+    wg = metrics.get("wall_gap_mm") or {}
+    wg_med, wg_pct = wg.get("median_mm"), wg.get("within_15mm_pct")
+    wg_str = f"{wg_med:.1f}mm (<=15mm:{wg_pct:.0f}%)" if wg_med is not None else "n/a"
+    ev = metrics.get("events") or {}
+    return (
+        f"[MOTION_{kind}] label={metrics.get('label', '')} grade={metrics.get('smoothness_grade', 'NO_DATA')} "
+        f"dur={metrics.get('duration_s', 0.0):.1f}s dist={metrics.get('distance_m', 0.0):.2f}m "
+        f"mean_v={metrics.get('mean_v_mps', 0.0):.3f}m/s "
+        f"stops={metrics.get('stop_count', 0)} ({metrics.get('stops_per_min', 0.0):.1f}/min) "
+        f"stopped={metrics.get('stopped_pct', 0.0):.1f}% pivot={metrics.get('pivot_pct', 0.0):.1f}% "
+        f"accel_rms={metrics.get('accel_rms_mps2', 0.0):.3f} jerk_rms={metrics.get('jerk_rms_mps3', 0.0):.3f} "
+        f"wall_gap_med={wg_str} "
+        f"touches={ev.get('WALL_TOUCH', 0)} bumpers={ev.get('BUMPER', 0)} "
+        f"vac={metrics.get('vac_rpm_median', 0)} brush={metrics.get('brush_rpm_median', 0)}"
+    )
+
+
+def _bin_scan_ray(deg: int, r: float, quads: dict, sectors: dict):
+    if deg <= 20 or deg >= 340:
+        quads["fwd"].append(r)
+    if 70 <= deg <= 110:
+        quads["left"].append(r)
+    if 160 <= deg <= 200:
+        quads["rear"].append(r)
+    if 250 <= deg <= 290:
+        quads["right"].append(r)
+    sectors[(int(((deg + 15) % 360) // 30) * 30) % 360].append(r)
+
+
+def summarize_scan(ranges: list) -> dict:
+    """Compute 4-quadrant min distances and 30-degree sector stats from a 360-ray scan."""
+    if not ranges or len(ranges) < 360:
+        return {"quads": {"fwd": None, "left": None, "rear": None, "right": None}, "sectors_30deg": {}}
+    quads = {"fwd": [], "left": [], "rear": [], "right": []}
+    sectors = {d: [] for d in range(0, 360, 30)}
+    for deg in range(360):
+        r = float(ranges[deg])
+        if 0.16 <= r <= 5.05:
+            _bin_scan_ray(deg, r, quads, sectors)
+    sec_out = {
+        str(deg): (
+            {"min": round(min(vals), 3), "med": round(_quantile(sorted(vals), 0.5), 3), "n": len(vals)}
+            if vals
+            else {"min": None, "med": None, "n": 0}
+        )
+        for deg, vals in sectors.items()
+    }
+    return {
+        "quads": {k: round(min(v), 3) if v else None for k, v in quads.items()},
+        "sectors_30deg": sec_out,
+    }
+
+
+def _seg_weight(m: dict) -> float:
+    return float(m.get("active_s", 0.0)) or float(m.get("duration_s", 0.0))
+
+
+def _weighted_rms(segs: list, key: str, w_sum: float) -> float:
+    return math.sqrt(sum(_seg_weight(m) * (float(m.get(key, 0.0)) ** 2) for m in segs) / w_sum)
+
+
+def _empty_run_summary() -> dict:
+    return {
+        "segment_count": 0, "duration_s": 0.0, "distance_m": 0.0, "active_s": 0.0,
+        "stopped_s": 0.0, "stopped_pct": 0.0, "stop_count": 0, "stops_per_min": 0.0,
+        "stops_per_m": 0.0, "mean_v_mps": 0.0, "accel_rms_mps2": 0.0, "jerk_rms_mps3": 0.0,
+        "wall_touch_total": 0, "bumper_total": 0, "smoothness_grade": "NO_DATA",
+    }
+
+
+def _sum_seg_field(segs: list, key: str, cast=float):
+    return sum(cast(m.get(key, 0.0)) for m in segs)
+
+
+def _sum_seg_event(segs: list, event_key: str) -> int:
+    return sum(int((m.get("events") or {}).get(event_key, 0)) for m in segs)
+
+
+def _stop_rates(act: float, dist: float, stopped: float, stops: int) -> tuple:
+    stopped_pct = (100.0 * stopped / act) if act > 0.0 else 0.0
+    stops_per_min = (stops * 60.0 / act) if act > 0.0 else 0.0
+    stops_per_m = (stops / dist) if dist > 0.1 else 0.0
+    return stopped_pct, stops_per_min, stops_per_m
+
+
+def summarize_run_motion(room_metrics: list) -> dict:
+    """Aggregate overall mission motion metrics from per-segment records."""
+    segs = [m for m in (room_metrics or []) if isinstance(m, dict) and m.get("duration_s", 0.0) > 0.0]
+    if not segs:
+        return _empty_run_summary()
+    dur, dist = _sum_seg_field(segs, "duration_s"), _sum_seg_field(segs, "distance_m")
+    act, stopped = _sum_seg_field(segs, "active_s"), _sum_seg_field(segs, "stopped_s")
+    stops = _sum_seg_field(segs, "stop_count", int)
+    w_sum = sum(_seg_weight(m) for m in segs) or 1.0
+    mean_v = sum(_seg_weight(m) * float(m.get("mean_v_mps", 0.0)) for m in segs) / w_sum
+    accel_rms = _weighted_rms(segs, "accel_rms_mps2", w_sum)
+    jerk_rms = _weighted_rms(segs, "jerk_rms_mps3", w_sum)
+    stopped_pct, stops_per_min, stops_per_m = _stop_rates(act, dist, stopped, stops)
+    return {
+        "segment_count": len(segs), "duration_s": round(dur, 1), "distance_m": round(dist, 2),
+        "active_s": round(act, 1), "stopped_s": round(stopped, 1), "stopped_pct": round(stopped_pct, 1),
+        "stop_count": stops, "stops_per_min": round(stops_per_min, 2), "stops_per_m": round(stops_per_m, 2),
+        "mean_v_mps": round(mean_v, 3), "accel_rms_mps2": round(accel_rms, 3), "jerk_rms_mps3": round(jerk_rms, 3),
+        "wall_touch_total": _sum_seg_event(segs, "WALL_TOUCH"),
+        "bumper_total": _sum_seg_event(segs, "BUMPER"),
+        "smoothness_grade": _smoothness_grade(act, stops_per_min, stopped_pct, accel_rms),
+    }
+
+
+def _update_stop_counter(seg: dict, esp_mode: int, vx: float, vth: float, t: float):
+    if int(esp_mode) not in (1, 6):
+        return
+    avx, avth = abs(float(vx)), abs(float(vth))
+    if avx >= 0.045:
+        seg["_was_fast"], seg["_stop_enter_ts"], seg["_stop_counted"] = True, None, False
+    elif avx < 0.015 and avth < 0.15:
+        if not seg["_was_fast"]:
+            return
+        if seg["_stop_enter_ts"] is None:
+            seg["_stop_enter_ts"] = t
+        elif not seg["_stop_counted"] and (t - seg["_stop_enter_ts"]) >= 0.25:
+            seg["stop_count"] += 1
+            seg["_stop_counted"], seg["_was_fast"] = True, False
+    else:
+        seg["_stop_enter_ts"] = None
+
+
+def _collect_wall_gaps(s: dict, zero: float, out: dict):
+    wm = float(s["wall_mm"])
+    vx = float(s["vx"])
+    steady = int(s.get("mode", 0)) == 1 and vx >= 0.035
+    gap_val = max(0.0, wm - zero) if (max(0.0, zero - 10.0) <= wm <= zero + 120.0) else None
+    if gap_val is not None:
+        out["wall"].append(gap_val)
+        if steady:
+            out["steady"].append(gap_val)
+    lm = float(s.get("lds_wall_mm", -1.0))
+    if steady and 0.0 <= lm <= 120.0:
+        out["lds"].append(lm)
+        if gap_val is not None and abs(gap_val - lm) <= 15.0:
+            out["agreed"].append(lm)
+            out["delta"].append(gap_val - lm)
+
+
+def _compute_deriv_stats(samples: list) -> tuple:
+    ax_list, ax_times, wz_list = [], [], []
+    for idx in range(1, len(samples)):
+        cur, prev = samples[idx], samples[idx - 1]
+        dt_pair = cur["t"] - prev["t"]
+        if 0.02 <= dt_pair <= 0.6:
+            ax_list.append((float(cur["vx"]) - float(prev["vx"])) / dt_pair)
+            ax_times.append(cur["t"])
+            wz_list.append((float(cur["vth"]) - float(prev["vth"])) / dt_pair)
+    jerk = [
+        (ax_list[k] - ax_list[k - 1]) / (ax_times[k] - ax_times[k - 1])
+        for k in range(1, len(ax_list))
+        if 0.02 <= (ax_times[k] - ax_times[k - 1]) <= 0.6
+    ]
+    rms = lambda arr: math.sqrt(sum(v * v for v in arr) / len(arr)) if arr else 0.0
+    return rms(ax_list), rms(jerk), rms(wz_list)
+
+
+def _accumulate_samples(samples: list, zero: float) -> dict:
+    acc = {
+        "active_s": 0.0, "stopped_s": 0.0, "pivot_s": 0.0, "speeds": [],
+        "wall": [], "steady": [], "lds": [], "agreed": [], "delta": [],
+        "vac": [], "brush": [], "lds_hz": [],
+    }
+    for s in samples:
+        dt, vx, vth = float(s["dt"]), float(s["vx"]), float(s["vth"])
+        acc["active_s"] += dt
+        acc["speeds"].append(abs(vx))
+        if abs(vx) < 0.015 and abs(vth) < 0.08:
+            acc["stopped_s"] += dt
+        elif abs(vx) < 0.02 and abs(vth) >= 0.12:
+            acc["pivot_s"] += dt
+        _collect_wall_gaps(s, zero, acc)
+        if s["vac_rpm"] > 0:
+            acc["vac"].append(int(s["vac_rpm"]))
+        if s["brush_rpm"] > 0:
+            acc["brush"].append(int(s["brush_rpm"]))
+        if s["lds_hz"] > 0:
+            acc["lds_hz"].append(float(s["lds_hz"]))
+    return acc
+
+
+def _build_wall_gap_info(acc: dict) -> dict:
+    info = _gap_bucket_stats(acc["wall"])
+    info["steady_fwd"] = _gap_bucket_stats(acc["steady"])
+    info["lds_steady_fwd"] = _gap_bucket_stats(acc["lds"])
+    agreed = _gap_bucket_stats(acc["agreed"])
+    deltas = acc["delta"]
+    agreed["mean_ir_minus_lds_mm"] = round(sum(deltas) / len(deltas), 1) if deltas else None
+    info["agreed_steady_fwd"] = agreed
+    return info
+
+
+class MotionQualityTracker:
+    """Tracks high-rate #T/#E telemetry in ring buffers and scores segment smoothness."""
+
+    def __init__(self, telemetry_cap: int = 360, events_cap: int = 80, wall_sensor_zero_mm: float = 0.0):
+        self.lock = threading.Lock()
+        self.telemetry = deque(maxlen=telemetry_cap)
+        self.events = deque(maxlen=events_cap)
+        self.wall_sensor_zero_mm = float(wall_sensor_zero_mm)
+        self._last_t = None
+        self.active = None
+
+    @staticmethod
+    def format_segment_log(metrics: dict) -> str:
+        return format_segment_log(metrics)
+
+    @staticmethod
+    def summarize_scan(ranges: list) -> dict:
+        return summarize_scan(ranges)
+
+    def start_segment(self, kind: str, label: str = "", now_t: float = None):
+        t = float(now_t) if now_t is not None else time.monotonic()
+        with self.lock:
+            self.active = {
+                "kind": str(kind or "stripes"), "label": str(label or ""), "start_ts": t,
+                "samples": [], "events": {k: 0 for k in _EVENT_KEYS}, "last_odom": None,
+                "distance_m": 0.0, "stop_count": 0, "_was_fast": False,
+                "_stop_enter_ts": None, "_stop_counted": False,
+            }
+
+    def record_telemetry(
+        self, odom_x: float, odom_y: float, odom_th: float, amcl_pose: list,
+        vx: float, vth: float, bmask: int, wheel_drops: bool, esp_mode: int,
+        vac_rpm: int, brush_rpm: int, wall_sensor_mm: float, lds_hz: float,
+        now_t: float = None, lds_wall_gap_mm: float = -1.0,
+    ):
+        t = float(now_t) if now_t is not None else time.monotonic()
+        pose = [round(float(amcl_pose[i]), 3) for i in range(3)] if (amcl_pose and len(amcl_pose) >= 3) else [0.0, 0.0, 0.0]
+        with self.lock:
+            raw_dt = (t - self._last_t) if (self._last_t is not None and t > self._last_t) else 0.10
+            dt = max(0.02, min(1.0, raw_dt))
+            self._last_t = t
+            row = {
+                "t": round(t, 3), "dt": round(dt, 3), "mode": int(esp_mode), "amcl": pose,
+                "odom": [round(float(odom_x), 3), round(float(odom_y), 3), round(float(odom_th), 3)],
+                "vx": round(float(vx), 3), "vth": round(float(vth), 3),
+                "wall_mm": round(float(wall_sensor_mm), 1), "lds_wall_mm": round(float(lds_wall_gap_mm), 1),
+                "bmask": int(bmask), "drop": bool(wheel_drops),
+                "vac_rpm": int(vac_rpm), "brush_rpm": int(brush_rpm), "lds_hz": round(float(lds_hz), 2),
+            }
+            self.telemetry.append(row)
+            seg = self.active
+            if seg is None:
+                return
+            seg["samples"].append(row)
+            cur_xy = (float(odom_x), float(odom_y))
+            if seg["last_odom"] is not None:
+                step = math.hypot(cur_xy[0] - seg["last_odom"][0], cur_xy[1] - seg["last_odom"][1])
+                if step < 0.5:
+                    seg["distance_m"] += step
+            seg["last_odom"] = cur_xy
+            _update_stop_counter(seg, esp_mode, vx, vth, t)
+
+    def record_event(self, event: str, kind: str = "esp", now_t: float = None):
+        t = float(now_t) if now_t is not None else time.monotonic()
+        ev = str(event or "").strip()
+        if not ev:
+            return
+        with self.lock:
+            self.events.append({"t": round(t, 3), "kind": str(kind), "event": ev})
+            seg = self.active
+            if seg is not None and ev.split()[0] in seg["events"]:
+                seg["events"][ev.split()[0]] += 1
+
+    @staticmethod
+    def _median_or_zero(vals: list) -> float:
+        return _quantile(sorted(vals), 0.5) if vals else 0.0
+
+    def _compute_metrics(self, seg: dict, now_t: float = None) -> dict:
+        t = float(now_t) if now_t is not None else time.monotonic()
+        samples = seg["samples"]
+        duration_s = max(0.0, t - seg["start_ts"])
+        if len(samples) >= 2:
+            duration_s = max(duration_s, samples[-1]["t"] - samples[0]["t"])
+        acc = _accumulate_samples(samples, float(self.wall_sensor_zero_mm))
+        active_s = acc["active_s"]
+        accel_rms, jerk_rms, yaw_accel_rms = _compute_deriv_stats(samples)
+        speeds_sorted = sorted(acc["speeds"])
+        mean_v = sum(abs(float(s["vx"])) * float(s["dt"]) for s in samples) / active_s if active_s > 0.0 else 0.0
+        stopped_pct = (100.0 * acc["stopped_s"] / active_s) if active_s > 0.0 else 0.0
+        pivot_pct = (100.0 * acc["pivot_s"] / active_s) if active_s > 0.0 else 0.0
+        dist_m, stops = float(seg["distance_m"]), int(seg["stop_count"])
+        stops_per_min = (stops * 60.0 / active_s) if active_s > 0.0 else 0.0
+        stops_per_m = (stops / dist_m) if dist_m > 0.1 else 0.0
+        return {
+            "kind": seg["kind"], "label": seg["label"], "duration_s": round(duration_s, 1),
+            "distance_m": round(dist_m, 2), "active_s": round(active_s, 1),
+            "stopped_s": round(acc["stopped_s"], 1), "stopped_pct": round(stopped_pct, 1),
+            "pivot_s": round(acc["pivot_s"], 1), "pivot_pct": round(pivot_pct, 1),
+            "stop_count": stops, "stops_per_min": round(stops_per_min, 2), "stops_per_m": round(stops_per_m, 2),
+            "mean_v_mps": round(mean_v, 3), "median_v_mps": round(_quantile(speeds_sorted, 0.5), 3),
+            "p10_v_mps": round(_quantile(speeds_sorted, 0.1), 3), "p90_v_mps": round(_quantile(speeds_sorted, 0.9), 3),
+            "accel_rms_mps2": round(accel_rms, 3), "jerk_rms_mps3": round(jerk_rms, 3),
+            "yaw_accel_rms_rads2": round(yaw_accel_rms, 3), "wall_gap_mm": _build_wall_gap_info(acc),
+            "vac_rpm_median": int(round(self._median_or_zero(acc["vac"]))),
+            "brush_rpm_median": int(round(self._median_or_zero(acc["brush"]))),
+            "lds_hz_median": round(self._median_or_zero(acc["lds_hz"]), 2),
+            "events": dict(seg["events"]),
+            "smoothness_grade": _smoothness_grade(active_s, stops_per_min, stopped_pct, accel_rms),
+        }
+
+    def finish_segment(self, now_t: float = None):
+        with self.lock:
+            seg = self.active
+            self.active = None
+            return self._compute_metrics(seg, now_t=now_t) if seg is not None else None
+
+    def get_active_live(self, now_t: float = None):
+        with self.lock:
+            return self._compute_metrics(self.active, now_t=now_t) if self.active is not None else None
+
+    def get_snapshot(self, status_dict: dict, ranges: list) -> dict:
+        with self.lock:
+            live_seg = self._compute_metrics(self.active) if self.active is not None else None
+            recent_events, recent_telemetry = list(self.events)[-60:], list(self.telemetry)[-180:]
+        return {
+            "captured_at": utc_iso(),
+            "status": dict(status_dict or {}),
+            "clearances": summarize_scan(ranges),
+            "active_segment_live": live_seg,
+            "recent_events": recent_events,
+            "recent_telemetry": recent_telemetry,
+        }

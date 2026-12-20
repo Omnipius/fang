@@ -1,0 +1,420 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""High-level coverage plan builder combining live map overlays, edge loops, and sweeps."""
+
+from collections import deque
+import math
+import os
+
+import numpy as np
+from PIL import Image
+
+from planner.edge_planner import (
+    _annotate_edge_corners,
+    _expand_kinematic_edge_waypoints,
+    _expand_kinematic_stripe_waypoints,
+    _subdivide_waypoints_max_step,
+)
+from planner.grid_routing import (
+    NEATO_FRONT_X,
+    NEATO_HALF_W,
+    _box_erosion,
+    _dijkstra_dist_map,
+    _disk_dilation,
+    _disk_erosion,
+    _distance_from_obstacles,
+    _keep_reachable_component,
+    _line_clear_on_mask,
+    _nearest_true_rc,
+    _poly_centroid,
+    _rasterize_polygon,
+    _route_on_mask,
+)
+from planner.live_map_prep import (
+    _cluster_dense_legs,
+    _expand_alcoves_by_zone,
+    _merge_live_env,
+    _split_solid_and_small_obs,
+)
+from planner.pocket_planner import _plan_pocket_stripes, _stamp_segment
+from planner.ring_cleaner import (
+    _extract_edge_loop,
+    _extract_furniture_loops,
+    _find_edge_entry,
+    _rotate_closed_loop,
+)
+from planner.stripe_planner import _choose_min_turn_stripes, _room_orthogonal_angles
+
+
+def _empty_plan() -> dict:
+    return {
+        "waypoints": [],
+        "zone_plans": [],
+        "segments": [],
+        "stats": {
+            "waypoint_count": 0, "edge_waypoint_count": 0,
+            "est_length_m": 0.0, "cleanable_area_m2": 0.0, "zone_count": 0,
+        },
+    }
+
+
+def _zone_entry_dist(z: dict, dmap, edge_safe, safe_leg, alcove_by_zid, order_rc, w, h, res, ox, oy):
+    z_m = _rasterize_polygon(z["polygon"], w, h, res, ox, oy) | alcove_by_zid.get(z.get("id"), False)
+    zm = edge_safe & z_m
+    if not np.any(zm):
+        zm = safe_leg & z_m
+    zr, zc = np.where(zm)
+    if len(zr) == 0:
+        cx, cy = _poly_centroid(z["polygon"])
+        return 1e9 + math.hypot((cx - ox) / res - order_rc[1], (h - 1 - (cy - oy) / res) - order_rc[0]), order_rc
+    dists = dmap[zr, zc]
+    mi = int(np.argmin(dists))
+    return (float(dists[mi]) if math.isfinite(dists[mi]) else 1e8), (int(zr[mi]), int(zc[mi]))
+
+
+def _order_zones(selected_zones: list, edge_safe, safe_leg, alcove_by_zid, start_rc, w, h, res, ox, oy) -> list:
+    remaining, ordered, order_rc = list(selected_zones), [], start_rc
+    while remaining:
+        dmap = _dijkstra_dist_map(edge_safe, order_rc)
+        best = min(
+            ((*_zone_entry_dist(z, dmap, edge_safe, safe_leg, alcove_by_zid, order_rc, w, h, res, ox, oy), zi) for zi, z in enumerate(remaining)),
+            key=lambda item: item[0],
+        )
+        ordered.append(remaining.pop(best[2]))
+        order_rc = best[1]
+    return ordered
+
+
+def _to_world_wps(pts_list: list, h: int, res: float, ox: float, oy: float) -> list:
+    out_wps = []
+    for idx, (rr, cc, zid, zname, phase) in enumerate(pts_list):
+        wx, wy = round(ox + cc * res, 3), round(oy + (h - 1 - rr) * res, 3)
+        if idx + 1 < len(pts_list):
+            nrr, ncc = pts_list[idx + 1][0], pts_list[idx + 1][1]
+            yaw = round(math.atan2(oy + (h - 1 - nrr) * res - wy, ox + ncc * res - wx), 3)
+        else:
+            yaw = out_wps[-1]["yaw"] if out_wps else 0.0
+        out_wps.append({"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": phase})
+    return out_wps
+
+
+def _emit_segment(state: dict, a_rc, b_rc, nav_mask, phase: str, zid: str, wp_seq: int, ctx: dict):
+    if math.hypot(b_rc[0] - a_rc[0], b_rc[1] - a_rc[1]) <= 0.25:
+        state["prev_rc"] = b_rc
+        return
+    h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
+    chain = [a_rc, b_rc] if _line_clear_on_mask(nav_mask, a_rc, b_rc) else _route_on_mask(nav_mask, a_rc, b_rc)
+    for p1, p2 in zip(chain[:-1], chain[1:]):
+        x1, y1 = round(ox + p1[1] * res, 3), round(oy + (h - 1 - p1[0]) * res, 3)
+        x2, y2 = round(ox + p2[1] * res, 3), round(oy + (h - 1 - p2[0]) * res, 3)
+        seg_len = math.hypot(x2 - x1, y2 - y1)
+        if seg_len > 0.01:
+            state["segments"].append([[x1, y1], [x2, y2], phase, zid, wp_seq])
+            state["est_len"] += seg_len
+            if phase.startswith("transit"):
+                state["transit_len"] += seg_len
+    state["prev_rc"] = b_rc
+
+
+def _map_furn_phase(raw_ph: str, phase_prefix: str) -> str:
+    if phase_prefix != "furniture":
+        return raw_ph
+    return {"edge": "furniture", "edge_rev": "furniture_rev", "edge_reengage": "furniture_reengage"}.get(raw_ph, raw_ph)
+
+
+def _emit_kin_loop_segments(state: dict, loop_wps: list, phase_prefix: str, seq_offset: int, zid: str, ctx: dict):
+    if not loop_wps:
+        return
+    h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
+    first_rc = ((h - 1) - (float(loop_wps[0]["y"]) - oy) / res, (float(loop_wps[0]["x"]) - ox) / res)
+    if state["prev_rc"] is not None:
+        _emit_segment(state, state["prev_rc"], first_rc, ctx["edge_safe"], "transit" if phase_prefix == "edge" else "transit_furniture", zid, seq_offset, ctx)
+    else:
+        state["prev_rc"] = first_rc
+    prev_xy = (float(loop_wps[0]["x"]), float(loop_wps[0]["y"]))
+    for wi in range(1, len(loop_wps)):
+        wpt = loop_wps[wi]
+        nx, ny = float(wpt["x"]), float(wpt["y"])
+        seg_l = math.hypot(nx - prev_xy[0], ny - prev_xy[1])
+        if seg_l > 0.01:
+            ph = _map_furn_phase(str(wpt.get("phase") or "edge"), phase_prefix)
+            state["segments"].append([[round(prev_xy[0], 3), round(prev_xy[1], 3)], [round(nx, 3), round(ny, 3)], ph, zid, seq_offset + wi])
+            state["est_len"] += seg_l
+            prev_xy = (nx, ny)
+            state["prev_rc"] = ((h - 1) - (ny - oy) / res, (nx - ox) / res)
+
+
+def _emit_stripe_segments(state: dict, stripe_world: list, zid: str, ctx: dict):
+    if not stripe_world:
+        return
+    h, res, ox, oy, safe, lane_step = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"], ctx["safe"], ctx["lane_step"]
+    s0_rc = ((h - 1) - (float(stripe_world[0]["y"]) - oy) / res, (float(stripe_world[0]["x"]) - ox) / res)
+    if state["prev_rc"] is not None:
+        _emit_segment(state, state["prev_rc"], s0_rc, safe, "transit_stripe", zid, 0, ctx)
+    else:
+        state["prev_rc"] = s0_rc
+    for wi in range(1, len(stripe_world)):
+        wpt = stripe_world[wi]
+        if wpt.get("action") == "rotate":
+            continue
+        w_rc = ((h - 1) - (float(wpt["y"]) - oy) / res, (float(wpt["x"]) - ox) / res)
+        jump_cells = math.hypot(w_rc[0] - state["prev_rc"][0], w_rc[1] - state["prev_rc"][1])
+        if jump_cells <= 0.25:
+            state["prev_rc"] = w_rc
+            continue
+        s_ph = "transit_stripe" if (jump_cells > max(22.0, 1.85 * lane_step) or not _line_clear_on_mask(safe, state["prev_rc"], w_rc)) else "stripe"
+        _emit_segment(state, state["prev_rc"], w_rc, safe, s_ph, zid, wi, ctx)
+
+
+def _floop_pt_dist(dmap, pt, cur_rc, h: int, w: int) -> float:
+    pr, pc = int(round(pt[0])), int(round(pt[1]))
+    if 0 <= pr < h and 0 <= pc < w and math.isfinite(dmap[pr, pc]):
+        return float(dmap[pr, pc])
+    return math.hypot(pt[0] - cur_rc[0], pt[1] - cur_rc[1]) + 25.0
+
+
+def _snap_floop_pts(rot: list, z: dict, ctx: dict) -> list:
+    h, w, edge_safe, leg_blocked = ctx["h"], ctx["w"], ctx["edge_safe"], ctx["leg_blocked"]
+    clean_fl = []
+    for rr, cc in rot:
+        if leg_blocked[min(h - 1, max(0, int(round(rr)))), min(w - 1, max(0, int(round(cc))))]:
+            snap = _nearest_true_rc(edge_safe, (rr, cc))
+            if snap is not None:
+                rr, cc = float(snap[0]), float(snap[1])
+        clean_fl.append((float(rr), float(cc), z["id"], z["name"], "edge"))
+    return clean_fl
+
+
+def _order_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc: tuple, ctx: dict) -> tuple:
+    h, w, edge_safe = ctx["h"], ctx["w"], ctx["edge_safe"]
+    zr, zc = np.where(z_mask)
+    z_roi = (max(0, int(zr.min()) - 12), min(h - 1, int(zr.max()) + 12), max(0, int(zc.min()) - 12), min(w - 1, int(zc.max()) + 12))
+    rem, floops = list(raw_floops), []
+    while rem:
+        ft = {(min(h - 1, max(0, int(round(pt[0])))), min(w - 1, max(0, int(round(pt[1]))))) for fl in rem for pt in fl[:-1]}
+        dmap = _dijkstra_dist_map(edge_safe, cur_rc, bound_box=z_roi, targets={p for p in ft if edge_safe[p]} or None)
+        best_fi = min(range(len(rem)), key=lambda fi: min(_floop_pt_dist(dmap, pt, cur_rc, h, w) for pt in rem[fi][:-1]))
+        clean_fl = _snap_floop_pts(_rotate_closed_loop(rem.pop(best_fi), cur_rc, dist_map=dmap), z, ctx)
+        if len(clean_fl) >= 4:
+            floops.append(clean_fl)
+            cur_rc = (clean_fl[-1][0], clean_fl[-1][1])
+    return floops, cur_rc
+
+
+def _compute_pocket_nav(perimeter_pass: bool, edge_cleanable: np.ndarray, cleanable: np.ndarray, lane_spacing_m: float, res: float) -> np.ndarray:
+    if not (perimeter_pass and np.any(edge_cleanable)):
+        return cleanable
+    h, w = edge_cleanable.shape
+    ec_obs = ~edge_cleanable
+    ext_obs = np.zeros_like(ec_obs, dtype=bool)
+    border = (np.arange(h)[:, None] == 0) | (np.arange(h)[:, None] == h - 1) | (np.arange(w)[None, :] == 0) | (np.arange(w)[None, :] == w - 1)
+    by, bx = np.where(ec_obs & border)
+    if len(by) > 0:
+        q = deque(zip(by.tolist(), bx.tolist()))
+        ext_obs[by, bx] = True
+        while q:
+            cr, cc = q.popleft()
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < h and 0 <= nc < w and ec_obs[nr, nc] and not ext_obs[nr, nc]:
+                    ext_obs[nr, nc] = True
+                    q.append((nr, nc))
+    return cleanable & _box_erosion(~ext_obs, max(3, int(round(lane_spacing_m / res)) - 1))
+
+
+def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict) -> list:
+    raw_world = _annotate_edge_corners(_to_world_wps(pts, ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]), ctx["inside_backup_m"], ctx["outside_backup_max_m"])
+    expanded = _expand_kinematic_edge_waypoints(raw_world, z_obs_dist, ctx["solid_obs"], ctx["edge_safe"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["kin"])
+    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=None, res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"])
+
+
+def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
+    z_mask = _rasterize_polygon(z["polygon"], ctx["w"], ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]) | ctx["alcove_by_zid"].get(z.get("id"), False)
+    cleanable = ctx["safe"] & z_mask
+    ec_raw = _box_erosion(ctx["free_solid"] & z_mask, ctx["edge_box_r"]) & ctx["edge_safe_rect"]
+    edge_cleanable = _keep_reachable_component(ec_raw, ctx["start_rc"]) if np.any(ec_raw) else (_box_erosion(ctx["free_solid"] & z_mask, ctx["edge_box_r"]) & ctx["edge_safe_walls"])
+    if not np.any(edge_cleanable):
+        edge_cleanable = ctx["edge_safe_walls"] & z_mask
+    inset = max(1, int(round(ctx["lane_spacing_m"] / ctx["res"])) - 1)
+    stripe_cleanable = (_box_erosion(edge_cleanable, inset) & cleanable) if (ctx["perimeter_pass"] and np.any(edge_cleanable)) else cleanable
+    return z_mask, cleanable, edge_cleanable, stripe_cleanable
+
+
+def _plan_zone_loops(z: dict, z_mask, edge_cleanable, cur_rc: tuple, ctx: dict) -> tuple:
+    if not (ctx["perimeter_pass"] and np.any(edge_cleanable)):
+        return [], None, [], cur_rc
+    h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
+    edge_loop = _extract_edge_loop(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], dist_map=_dijkstra_dist_map(ctx["edge_safe"], cur_rc))
+    z_edge, edge_entry = [], None
+    if edge_loop:
+        z_edge = [(float(pr), float(pc), z["id"], z["name"], "edge") for pr, pc in edge_loop]
+        edge_entry = _find_edge_entry(edge_loop, ctx["wall_occ"], (ox + cur_rc[1] * res, oy + (h - 1 - cur_rc[0]) * res), res, ox, oy, h, ctx["w"])
+        cur_rc = (edge_loop[-1][0], edge_loop[-1][1])
+    raw_fl = _extract_furniture_loops(edge_cleanable, z_mask, res, inside_shift_cells=ctx["inside_shift_cells"], min_area_m2=0.10)
+    floops, cur_rc = _order_furniture_loops(raw_fl, z, z_mask, cur_rc, ctx)
+    return z_edge, edge_entry, floops, cur_rc
+
+
+def _stamp_loops_and_runs(covered: np.ndarray, ordered_runs: list, loops: list):
+    for a_pt, b_pt in ordered_runs:
+        _stamp_segment(covered, a_pt, b_pt, brush_r=2.5)
+    for loop in loops:
+        for i in range(len(loop) - 1):
+            _stamp_segment(covered, (loop[i][0], loop[i][1]), (loop[i + 1][0], loop[i + 1][1]), brush_r=2.5)
+
+
+def _plan_zone_sweeps(z: dict, cleanable, edge_cleanable, stripe_cleanable, z_edge, floops, cur_rc: tuple, ctx: dict) -> tuple:
+    h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
+    covered = np.zeros((h, ctx["w"]), dtype=bool)
+    angles = _room_orthogonal_angles(z["polygon"], res, ox, oy, h)
+    chosen = (
+        _choose_min_turn_stripes(stripe_cleanable, ctx["safe"], z["polygon"], ctx["lane_step"], cur_rc, res, ox, oy, h, leg_blocked=ctx["leg_blocked"])
+        if np.any(stripe_cleanable) else {"runs": [], "angle_deg": 0.0, "num_runs": 0, "u_turns": 0}
+    )
+    ordered_runs = list(chosen.get("runs") or [])
+    _stamp_loops_and_runs(covered, ordered_runs, [z_edge] + floops)
+    pocket_nav = _compute_pocket_nav(ctx["perimeter_pass"], edge_cleanable, cleanable, ctx["lane_spacing_m"], res)
+    pocket_runs = _plan_pocket_stripes(pocket_nav & (~covered), pocket_nav, ctx["safe"], angles, ctx["lane_step"], ordered_runs[-1][1] if ordered_runs else cur_rc)
+    sweep_info = {"angle_deg": chosen["angle_deg"], "num_runs": chosen["num_runs"], "u_turns": chosen["u_turns"]}
+    if pocket_runs:
+        sweep_info["num_runs"] += len(pocket_runs)
+        sweep_info["u_turns"] += len(pocket_runs) if ordered_runs else max(0, len(pocket_runs) - 1)
+        ordered_runs.extend(pocket_runs)
+    z_stripe_pts = [pt for a_pt, b_pt in ordered_runs for pt in ((a_pt[0], a_pt[1], z["id"], z["name"], "stripe"), (b_pt[0], b_pt[1], z["id"], z["name"], "stripe"))]
+    return z_stripe_pts, sweep_info, (z_stripe_pts[-1][:2] if z_stripe_pts else cur_rc)
+
+
+def _emit_zone_paths(z: dict, z_mask, z_edge, floops, z_stripe_pts, state: dict, ctx: dict) -> tuple:
+    h, w, res, ox, oy = ctx["h"], ctx["w"], ctx["res"], ctx["ox"], ctx["oy"]
+    z_obs_dist = np.maximum(0.0, (_distance_from_obstacles(ctx["raw_obs"] | (~z_mask), max_dist=12.0) - 0.5) * res)
+    edge_world = _expand_and_subdivide_edge(z_edge, z_obs_dist, ctx)
+    floop_world = [_expand_and_subdivide_edge(fl, z_obs_dist, ctx) for fl in floops]
+    stripe_world = _subdivide_waypoints_max_step(
+        _expand_kinematic_stripe_waypoints(_to_world_wps(z_stripe_pts, h, res, ox, oy)),
+        max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=ctx["safe"], res=res, ox=ox, oy=oy, h=h, w=w, d_half_w=ctx["d_half_w"],
+    )
+    _emit_kin_loop_segments(state, edge_world, "edge", 0, z["id"], ctx)
+    f_seq = 0
+    for flw in floop_world:
+        _emit_kin_loop_segments(state, flw, "furniture", f_seq, z["id"], ctx)
+        f_seq += len(flw)
+    _emit_stripe_segments(state, stripe_world, z["id"], ctx)
+    return edge_world, floop_world, stripe_world
+
+
+def _build_single_zone(z: dict, state: dict, ctx: dict):
+    z_mask, cleanable, edge_cleanable, stripe_cleanable = _zone_edge_masks(z, ctx)
+    cells = int(np.count_nonzero(cleanable | edge_cleanable | (ctx["safe_leg"] & z_mask)))
+    if cells == 0:
+        return None
+    state["total_cleanable_cells"] += cells
+    z_edge, edge_entry, floops, cur_rc = _plan_zone_loops(z, z_mask, edge_cleanable, state["cur_rc"], ctx)
+    z_stripe_pts, sweep_info, state["cur_rc"] = _plan_zone_sweeps(z, cleanable, edge_cleanable, stripe_cleanable, z_edge, floops, cur_rc, ctx)
+    edge_world, floop_world, stripe_world = _emit_zone_paths(z, z_mask, z_edge, floops, z_stripe_pts, state, ctx)
+    state["edge_count_all"] += len(edge_world) + sum(len(fl) for fl in floop_world)
+    state["stripe_wps_all"].extend(stripe_world)
+    state["total_runs"] += int(sweep_info["num_runs"])
+    state["total_turns"] += int(sweep_info["u_turns"])
+    state["total_furniture_loops"] += len(floop_world)
+    all_edge = edge_world + [wp for fl in floop_world for wp in fl]
+    return {
+        "zone_id": z["id"], "zone_name": z["name"], "polygon": z["polygon"], "edge_entry": edge_entry,
+        "edge_waypoints": edge_world, "furniture_edge_waypoints": floop_world,
+        "sweep_angle_deg": sweep_info["angle_deg"], "run_count": sweep_info["num_runs"],
+        "turn_count": sweep_info["u_turns"], "leg_probe_count": 0,
+        "inside_corners": sum(1 for wp in all_edge if wp.get("corner") == "inside"),
+        "outside_corners": sum(1 for wp in all_edge if wp.get("corner") == "outside"),
+        "stripe_waypoints": stripe_world,
+    }
+
+
+def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, leg_clearance_m, live_env_pgm, all_zones, kin):
+    d_front_x, d_half_w = float(kin.get("d_front_x", NEATO_FRONT_X)), float(kin.get("d_half_w", NEATO_HALF_W))
+    d_corner_swing_r = math.hypot(d_front_x, d_half_w)
+    wall_offset_m = d_half_w + 0.020
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    with Image.open(map_pgm) as im:
+        arr = np.array(im.convert("L"))
+    h, w = arr.shape
+    static_free = arr >= 230
+    env_path = live_env_pgm if live_env_pgm is not None else os.path.join(os.path.dirname(map_pgm), "map_live_plan.pgm")
+    free, wall_occ, legs_occ, cleared_live = _merge_live_env(arr, static_free.copy(), arr < 100, np.zeros_like(static_free, dtype=bool), env_path)
+    if os.path.exists(keepout_pgm):
+        with Image.open(keepout_pgm) as kim:
+            ko = np.array(kim.convert("L"))
+        if ko.shape == arr.shape:
+            free = free & (ko >= 230)
+    alcove_by_zid = _expand_alcoves_by_zone(cleared_live & (~static_free) & free, list(all_zones) if all_zones else list(selected_zones), w, h, res, ox, oy)
+    edge_box_r = max(1, int(math.floor((wall_offset_m / res) - 0.5)))
+    leg_cells = max(1.0, max(float(leg_clearance_m), d_half_w + 0.052) / res)
+    start_rc = (h - 1 - int(round((float(start_xy[1]) - oy) / res)), int(round((float(start_xy[0]) - ox) / res)))
+    raw_obs = ~free
+    solid_obs, small_obs = _split_solid_and_small_obs(raw_obs, legs_occ, res)
+    free_solid = ~solid_obs
+    safe_walls = _keep_reachable_component(_disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res)))), start_rc)
+    edge_safe_walls = _keep_reachable_component(_box_erosion(free_solid, edge_box_r), start_rc)
+    leg_blocked = _disk_dilation(small_obs, leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
+    edge_leg_blocked = _cluster_dense_legs(small_obs & (wall_occ | legs_occ), max(1, int(math.ceil(leg_cells))))
+    return {
+        "h": h, "w": w, "res": res, "ox": ox, "oy": oy, "kin": kin, "d_half_w": d_half_w,
+        "inside_backup_m": round(max(0.060, d_corner_swing_r - d_front_x), 3),
+        "outside_backup_max_m": round(d_front_x + 0.045, 3),
+        "edge_box_r": edge_box_r, "inside_shift_cells": max(0.0, (wall_offset_m / res) - (edge_box_r + 0.5)),
+        "lane_spacing_m": lane_spacing_m, "lane_step": max(4, int(round(lane_spacing_m / res))),
+        "perimeter_pass": perimeter_pass, "start_rc": start_rc, "wall_occ": wall_occ,
+        "raw_obs": raw_obs, "solid_obs": solid_obs, "free_solid": free_solid, "leg_blocked": leg_blocked,
+        "safe": _keep_reachable_component(safe_walls & (~leg_blocked), start_rc),
+        "edge_safe_walls": edge_safe_walls,
+        "edge_safe": _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc),
+        "edge_safe_rect": _keep_reachable_component(edge_safe_walls & (~edge_leg_blocked), start_rc),
+        "safe_leg": _keep_reachable_component(safe_walls & (~leg_blocked), start_rc),
+        "alcove_by_zid": alcove_by_zid,
+    }
+
+
+def plan_coverage(
+    selected_zones: list,
+    meta: dict,
+    map_pgm: str = "/data/maps/map.pgm",
+    keepout_pgm: str = "/data/maps/keepout_mask.pgm",
+    lane_spacing_m: float = 0.25,
+    wall_clearance_m: float = 0.20,
+    start_xy: tuple = (0.0, 0.0),
+    perimeter_pass: bool = True,
+    edge_clearance_m: float = 0.165,
+    display_pgm: str = None,
+    leg_clearance_m: float = 0.175,
+    live_env_pgm: str = None,
+    all_zones: list = None,
+    kin_loader=None,
+) -> dict:
+    """Compute kinematic perimeter, boustrophedon stripes, shortest transits, and leg-maze probes."""
+    if not selected_zones:
+        return _empty_plan()
+    kin = kin_loader() if kin_loader else {}
+    ctx = _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, leg_clearance_m, live_env_pgm, all_zones, kin)
+    ordered_zones = _order_zones(selected_zones, ctx["edge_safe"], ctx["safe_leg"], ctx["alcove_by_zid"], ctx["start_rc"], ctx["w"], ctx["h"], ctx["res"], ctx["ox"], ctx["oy"])
+    state = {
+        "segments": [], "stripe_wps_all": [], "edge_count_all": 0, "total_runs": 0, "total_turns": 0,
+        "total_furniture_loops": 0, "total_cleanable_cells": 0, "est_len": 0.0, "transit_len": 0.0,
+        "prev_rc": None, "cur_rc": ctx["start_rc"],
+    }
+    zone_plans = [zp for z in ordered_zones if (zp := _build_single_zone(z, state, ctx)) is not None]
+    return {
+        "waypoints": state["stripe_wps_all"],
+        "zone_plans": zone_plans,
+        "segments": state["segments"],
+        "stats": {
+            "waypoint_count": len(state["stripe_wps_all"]),
+            "edge_waypoint_count": state["edge_count_all"],
+            "edge_entry_count": sum(1 for zp in zone_plans if zp["edge_entry"] is not None),
+            "furniture_loop_count": state["total_furniture_loops"],
+            "total_runs": state["total_runs"],
+            "total_turns": state["total_turns"],
+            "leg_probe_runs": sum(zp.get("leg_probe_count", 0) for zp in zone_plans),
+            "est_length_m": round(state["est_len"], 2),
+            "transit_length_m": round(state["transit_len"], 2),
+            "cleanable_area_m2": round(state["total_cleanable_cells"] * ctx["res"] * ctx["res"], 2),
+            "zone_count": len(zone_plans),
+        },
+    }

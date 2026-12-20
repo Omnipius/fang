@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pocket/aisle sweep planning, segment stamping, and chair-leg-maze probe corridors."""
+
+from collections import deque
+import math
+
+import numpy as np
+
+from planner.grid_routing import (
+    _dijkstra_dist_map,
+    _disk_dilation,
+    _distance_from_obstacles,
+    _route_on_mask,
+)
+from planner.stripe_planner import _endpoint_dist, _extract_runs
+
+
+def _stamp_segment(covered: np.ndarray, p0: tuple, p1: tuple, brush_r: float = 2.5):
+    h, w = covered.shape
+    r0, c0, r1, c1 = float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])
+    steps = max(2, int(math.ceil(math.hypot(r1 - r0, c1 - c0) * 2.0)))
+    ri, r2 = int(math.ceil(brush_r)), brush_r * brush_r + 1e-6
+    offsets = [(dy, dx) for dy in range(-ri, ri + 1) for dx in range(-ri, ri + 1) if dx * dx + dy * dy <= r2]
+    for k in range(steps + 1):
+        t = k / float(steps)
+        cr, cc = int(round(r0 + t * (r1 - r0))), int(round(c0 + t * (c1 - c0)))
+        for dy, dx in offsets:
+            rr, cc2 = cr + dy, cc + dx
+            if 0 <= rr < h and 0 <= cc2 < w:
+                covered[rr, cc2] = True
+
+
+def _collect_8conn_comp(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int) -> list:
+    h, w = mask.shape
+    comp = [(r0, c0)]
+    vis[r0, c0] = True
+    q = deque([(r0, c0)])
+    while q:
+        cr, cc = q.popleft()
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                nr, nc = cr + dr, cc + dc
+                if (dr != 0 or dc != 0) and 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and not vis[nr, nc]:
+                    vis[nr, nc] = True
+                    comp.append((nr, nc))
+                    q.append((nr, nc))
+    return comp
+
+
+def _best_pocket_angle(comp: list, angles: list) -> float:
+    cr_arr = np.array([p[0] for p in comp], dtype=float)
+    cc_arr = np.array([p[1] for p in comp], dtype=float)
+    dc_m, dr_m = cc_arr - float(np.mean(cc_arr)), cr_arr - float(np.mean(cr_arr))
+    cov_xx, cov_yy, cov_xy = float(np.dot(dc_m, dc_m)), float(np.dot(dr_m, dr_m)), float(np.dot(dc_m, dr_m))
+    cand_angles = list(angles)
+    if (cov_xx + cov_yy) > 1e-3:
+        th_pca = 0.5 * math.atan2(2.0 * cov_xy, cov_xx - cov_yy)
+        cand_angles.extend([th_pca, th_pca + 0.5 * math.pi])
+    return max(cand_angles, key=lambda th: float(np.ptp(cc_arr * math.cos(th) + cr_arr * math.sin(th))))
+
+
+def _clamp_rc(ep: tuple, h: int, w: int) -> tuple:
+    return (min(h - 1, max(0, int(round(ep[0])))), min(w - 1, max(0, int(round(ep[1])))))
+
+
+def _pick_closest_pair(rem: list, dmap, cur_rc: tuple, h: int, w: int) -> tuple:
+    best, best_d = None, 1e12
+    for idx, (p0, p1) in enumerate(rem):
+        for rev in (False, True):
+            gd = _endpoint_dist(dmap, h, w, p1 if rev else p0, cur_rc)
+            if gd < best_d:
+                best_d, best = gd, (idx, (p1, p0) if rev else (p0, p1))
+    return best
+
+
+def _order_pairs_dijkstra(picked: list, nav_mask: np.ndarray, start_rc: tuple, roi: tuple) -> list:
+    h, w = nav_mask.shape
+    rem = list(picked)
+    ordered, cur_rc = [], (float(start_rc[0]), float(start_rc[1]))
+    while rem:
+        targets = {pt for pair in rem for ep in pair if nav_mask[(pt := _clamp_rc(ep, h, w))]}
+        dmap = _dijkstra_dist_map(nav_mask, cur_rc, bound_box=roi, targets=targets or None)
+        idx, pair = _pick_closest_pair(rem, dmap, cur_rc, h, w)
+        rem.pop(idx)
+        ordered.append(pair)
+        cur_rc = pair[1]
+    return ordered
+
+
+def _pocket_v_vals(v_min: float, v_max: float, step_c: float) -> list:
+    if v_max - v_min <= 4.5:
+        return [0.5 * (v_min + v_max)]
+    n_l = max(2, int(math.ceil((v_max - v_min) / step_c)))
+    return [v_min + i * (v_max - v_min) / float(n_l - 1) for i in range(n_l)]
+
+
+def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray, min_gain: int):
+    hits = np.where(comp_mask[rs_s, cc_s] & (~cov_extra[rs_s, cc_s]))[0]
+    if len(hits) < 2:
+        return None
+    i0, i1 = max(0, int(hits[0]) - 2), min(len(rs_s) - 1, int(hits[-1]) + 2)
+    p0, p1 = (float(rs_s[i0]), float(cc_s[i0])), (float(rs_s[i1]), float(cc_s[i1]))
+    if i1 - i0 < 2 or math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 2.5:
+        return None
+    tmp = np.zeros_like(comp_mask, dtype=bool)
+    _stamp_segment(tmp, p0, p1, brush_r=2.5)
+    if int(np.count_nonzero(tmp & comp_mask & (~cov_extra))) < min_gain:
+        return None
+    cov_extra |= tmp
+    return (p0, p1)
+
+
+def _pocket_sweeps_for_comp(comp: list, pocket_nav: np.ndarray, comp_mask: np.ndarray, cov_extra: np.ndarray, angles: list, step_c: float) -> list:
+    h, w = pocket_nav.shape
+    cr_arr = np.array([p[0] for p in comp], dtype=float)
+    cc_arr = np.array([p[1] for p in comp], dtype=float)
+    best_th = _best_pocket_angle(comp, angles)
+    ux, uy = math.cos(best_th), math.sin(best_th)
+    vx, vy = -uy, ux
+    v_proj, u_proj = cc_arr * vx + cr_arr * vy, cc_arr * ux + cr_arr * uy
+    v_vals = _pocket_v_vals(float(v_proj.min()), float(v_proj.max()), step_c)
+    u_s = np.arange(int(math.floor(float(u_proj.min()))) - 2, int(math.ceil(float(u_proj.max()))) + 3, 1.0)
+    min_gain = 6 if len(comp) >= 12 else 8
+    picked = []
+    for v0 in v_vals:
+        cs, rs = np.rint(u_s * ux + v0 * vx).astype(int), np.rint(u_s * uy + v0 * vy).astype(int)
+        inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
+        line = np.zeros(len(u_s), dtype=bool)
+        line[inb] = pocket_nav[rs[inb], cs[inb]]
+        for a, b in _extract_runs(line, min_cells=3):
+            seg = _pocket_run_segment(rs[a : b + 1], cs[a : b + 1], comp_mask, cov_extra, min_gain)
+            if seg is not None:
+                picked.append(seg)
+    return picked
+
+
+def _pocket_corridor_fallback(comp_mask: np.ndarray, cov_extra: np.ndarray, safe_nav: np.ndarray) -> list:
+    comp_rem = comp_mask & (~cov_extra)
+    if int(np.count_nonzero(comp_rem)) < 12:
+        return []
+    rr_r, cc_r = np.where(comp_rem)
+    pts_rem = list(zip(rr_r.tolist(), cc_r.tolist()))
+    p_a = max(pts_rem, key=lambda p: (p[0] - pts_rem[0][0]) ** 2 + (p[1] - pts_rem[0][1]) ** 2)
+    p_b = max(pts_rem, key=lambda p: (p[0] - p_a[0]) ** 2 + (p[1] - p_a[1]) ** 2)
+    if math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1]) < 3.0:
+        return []
+    picked = []
+    chain = _route_on_mask(safe_nav, p_a, p_b)
+    for s0, s1 in zip(chain[:-1], chain[1:]):
+        if math.hypot(s1[0] - s0[0], s1[1] - s0[1]) < 2.0:
+            continue
+        tmp = np.zeros_like(comp_mask, dtype=bool)
+        _stamp_segment(tmp, s0, s1, brush_r=2.5)
+        if int(np.count_nonzero(tmp & comp_mask & (~cov_extra))) >= 6:
+            cov_extra |= tmp
+            picked.append(((float(s0[0]), float(s0[1])), (float(s1[0]), float(s1[1]))))
+    return picked
+
+
+def _roi_for_pairs(picked: list, start_rc: tuple, h: int, w: int) -> tuple:
+    pr = [pt[0] for pair in picked for pt in pair] + [float(start_rc[0])]
+    pc = [pt[1] for pair in picked for pt in pair] + [float(start_rc[1])]
+    return (
+        max(0, int(math.floor(min(pr))) - 14),
+        min(h - 1, int(math.ceil(max(pr))) + 14),
+        max(0, int(math.floor(min(pc))) - 14),
+        min(w - 1, int(math.ceil(max(pc))) + 14),
+    )
+
+
+def _plan_pocket_stripes(
+    rem_uncov: np.ndarray,
+    pocket_nav: np.ndarray,
+    safe_nav: np.ndarray,
+    angles: list,
+    lane_step: int,
+    start_rc: tuple,
+) -> list:
+    """Add PCA/orthogonal & curved-corridor sweeps for >=8-cell pockets and between-furniture aisles."""
+    if int(np.count_nonzero(rem_uncov)) < 8 or not angles:
+        return []
+    h, w = rem_uncov.shape
+    vis = np.zeros_like(rem_uncov, dtype=bool)
+    cov_extra = np.zeros_like(rem_uncov, dtype=bool)
+    picked, step_c = [], max(4.0, float(lane_step))
+    ry, rx = np.where(rem_uncov)
+    for r0, c0 in zip(ry.tolist(), rx.tolist()):
+        if vis[r0, c0]:
+            continue
+        comp = _collect_8conn_comp(rem_uncov, vis, r0, c0)
+        if len(comp) < 8:
+            continue
+        comp_mask = np.zeros_like(rem_uncov, dtype=bool)
+        for rr, cc in comp:
+            comp_mask[rr, cc] = True
+        picked.extend(_pocket_sweeps_for_comp(comp, pocket_nav, comp_mask, cov_extra, angles, step_c))
+        picked.extend(_pocket_corridor_fallback(comp_mask, cov_extra, safe_nav))
+    if not picked:
+        return []
+    return _order_pairs_dijkstra(picked, safe_nav, start_rc, _roi_for_pairs(picked, start_rc, h, w))
+
+
+def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_dist: np.ndarray, th: float) -> list:
+    h, w = target_space.shape
+    rows, cols = np.where(target_space)
+    if len(rows) == 0:
+        return []
+    ux, uy = math.cos(th), math.sin(th)
+    vx, vy = -uy, ux
+    u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
+    u_samples = np.arange(int(math.floor(float(u_proj.min()))), int(math.ceil(float(u_proj.max()))) + 1, 1.0)
+    cands = []
+    for v0 in range(int(math.floor(float(v_proj.min()))), int(math.ceil(float(v_proj.max()))) + 1):
+        cs, rs = np.rint(u_samples * ux + float(v0) * vx).astype(int), np.rint(u_samples * uy + float(v0) * vy).astype(int)
+        inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
+        line = np.zeros(len(u_samples), dtype=bool)
+        line[inb] = target_space[rs[inb], cs[inb]]
+        for a, b in _extract_runs(line, min_cells=5):
+            rr_seg, cc_seg = rs[a : b + 1], cs[a : b + 1]
+            unc_idx = np.where(uncovered[rr_seg, cc_seg])[0]
+            if len(unc_idx) < 4:
+                continue
+            i0, i1 = max(0, int(unc_idx[0]) - 2), min(len(rr_seg) - 1, int(unc_idx[-1]) + 2)
+            rr_sub, cc_sub = rr_seg[i0 : i1 + 1], cc_seg[i0 : i1 + 1]
+            if i1 - i0 < 4 or float(np.min(leg_dist[rr_sub, cc_sub])) < 2.8:
+                continue
+            score = len(unc_idx) * (1.0 + 0.30 * min(6.0, float(np.mean(leg_dist[rr_sub, cc_sub])))) + 0.15 * len(rr_sub)
+            cands.append({"score": score, "p0": (float(rr_sub[0]), float(cc_sub[0])), "p1": (float(rr_sub[-1]), float(cc_sub[-1])), "rr": rr_sub, "cc": cc_sub})
+    return cands
+
+
+def _plan_leg_maze_probes(
+    safe_leg: np.ndarray,
+    z_mask: np.ndarray,
+    legs_occ: np.ndarray,
+    covered: np.ndarray,
+    angles: list,
+    start_rc: tuple,
+) -> list:
+    """Find clear centerline corridors through dense chair-leg grids reaching uncovered pockets."""
+    if int(np.count_nonzero(legs_occ & z_mask)) < 8:
+        return []
+    target_space = safe_leg & z_mask
+    uncovered = target_space & (_disk_dilation(legs_occ, 7.0) & z_mask) & (~covered)
+    if int(np.count_nonzero(uncovered)) < 10:
+        return []
+    h, w = safe_leg.shape
+    zr, zc = np.where(z_mask)
+    roi = (max(0, int(zr.min()) - 14), min(h - 1, int(zr.max()) + 14), max(0, int(zc.min()) - 14), min(w - 1, int(zc.max()) + 14))
+    leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=10.0)
+    cands = [c for th in angles for c in _score_leg_corridors(target_space, uncovered, leg_dist, th)]
+    if not cands:
+        return []
+    cands.sort(key=lambda c: c["score"], reverse=True)
+    cur_covered, picked = covered.copy(), []
+    for c in cands:
+        if len(picked) >= 12:
+            break
+        if int(np.count_nonzero(uncovered[c["rr"], c["cc"]] & (~cur_covered[c["rr"], c["cc"]]))) < 4:
+            continue
+        _stamp_segment(cur_covered, c["p0"], c["p1"], brush_r=4.2)
+        picked.append((c["p0"], c["p1"]))
+    return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi)

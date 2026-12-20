@@ -2,22 +2,26 @@
 # Copyright (c) 2026 Omnipius
 """Deterministic pre-run kinematic simulator for Slugo Nav2 coverage plans."""
 
-from collections import deque
 import math
-import os
+
 import numpy as np
-from PIL import Image
 
 from coverage_planner import (
     NEATO_FRONT_X,
     NEATO_HALF_W,
     NEATO_REAR_R,
-    _distance_from_obstacles,
     _line_clear_on_mask,
-    _route_on_mask,
     _wrap_angle,
     d_shape_min_clearance_m,
     has_right_wall_on_map,
+)
+from kinematic_sim_helpers import (
+    build_sim_report,
+    clamp as _clamp,
+    find_carrot_point,
+    load_sim_maps,
+    percentile as _percentile,
+    transit_between,
 )
 
 
@@ -28,20 +32,6 @@ def _point_to_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by
         return math.hypot(px - ax, py - ay)
     t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / l2))
     return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
-
-
-def _clamp(v: float, lo: float, hi: float) -> float:
-    return lo if v < lo else (hi if v > hi else v)
-
-
-def _percentile(sorted_vals: list, p: float) -> float:
-    if not sorted_vals:
-        return 0.0
-    idx = (len(sorted_vals) - 1) * (p / 100.0)
-    lo = int(math.floor(idx))
-    hi = min(len(sorted_vals) - 1, lo + 1)
-    frac = idx - lo
-    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
 class _KinematicRunner:
@@ -186,110 +176,127 @@ class _KinematicRunner:
         self.vx = 0.0
         self.vth = 0.0
 
+    def _edge_plane_state(self, gx: float, gy: float, profile: str, phase: str, final_yaw):
+        d_goal = math.hypot(gx - self.x, gy - self.y)
+        if not (profile == "edge" and final_yaw is not None and phase != "edge_reengage"):
+            return d_goal, False, 0.0, False, d_goal, 0.0, False
+        psi_wall = _wrap_angle(self.th - final_yaw)
+        wall_aligned = abs(psi_wall) < 0.55
+        fx_w, fy_w = math.cos(final_yaw), math.sin(final_yaw)
+        along_rem = (gx - self.x) * fx_w + (gy - self.y) * fy_w
+        lat_err = -(gx - self.x) * fy_w + (gy - self.y) * fx_w
+        reached = wall_aligned and along_rem <= 0.035 and abs(lat_err) <= 0.16 and d_goal <= 0.20
+        return d_goal, True, psi_wall, wall_aligned, along_rem, lat_err, reached
+
+    def _update_rotate_flag(self, rotating: bool, herr: float, near_edge_plane: bool) -> bool:
+        if near_edge_plane:
+            return False
+        if not rotating and abs(herr) > 0.90:
+            return True
+        if rotating and abs(herr) < 0.18:
+            return False
+        return rotating
+
+    def _rotate_cmd(self, herr: float, profile: str) -> tuple:
+        if abs(self.vx) > 0.03:
+            return 0.0, 0.0
+        max_r = 0.34 if profile in ("edge", "clean") else 0.40
+        mag = _clamp(0.85 * abs(herr), 0.07, max_r)
+        return 0.0, (mag if herr >= 0.0 else -mag)
+
+    def _compute_polyline_cmd(self, lx, ly, herr, cte, d_goal, profile, rotating, edge_state):
+        if rotating:
+            return self._rotate_cmd(herr, profile)
+        edge_wall_leg, psi_wall, wall_aligned, along_rem = edge_state
+        prof_max_v = {"edge": 0.12, "clean": 0.14}.get(profile, 0.22)
+        l_eff = max(0.18, math.hypot(lx, ly))
+        kappa = (2.0 * ly) / (l_eff * l_eff)
+        vt = prof_max_v / (1.0 + 1.8 * abs(kappa) + 1.5 * max(0.0, cte - 0.06))
+        min_v = 0.035 if d_goal < 0.25 else 0.06
+        if d_goal < 0.55:
+            vt = min(vt, max(min_v, 0.34 * d_goal + 0.020))
+        vt = _clamp(vt, min_v, prof_max_v)
+        max_w = 0.40 if profile in ("edge", "clean") else 0.50
+        wt = _clamp(vt * kappa, -max_w, max_w)
+        if edge_wall_leg and wall_aligned and (along_rem <= 0.18 or d_goal <= 0.18):
+            vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
+            wt = _clamp(2.4 * _wrap_angle(0.0 - psi_wall), -0.14, 0.14)
+        return vt, wt
+
     def follow_polyline(self, poly: list, profile: str, phase: str, zid: str, planned_seg: tuple, active_clean: bool = True, final_yaw: float = None):
         if not poly:
             return
         gx, gy = float(poly[-1][0]), float(poly[-1][1])
         arrive_r = 0.045 if profile in ("edge", "clean") else 0.080
-        rotating_in_place = False
-        idx_hint = 0
+        base_la = 0.26 if profile in ("edge", "clean") else 0.40
+        rotating, idx_hint = False, 0
         for _ in range(1200):
-            d_goal = math.hypot(gx - self.x, gy - self.y)
-            edge_wall_leg = (profile == "edge" and final_yaw is not None and phase != "edge_reengage")
-            if edge_wall_leg:
-                psi_wall = _wrap_angle(self.th - final_yaw)
-                wall_aligned = abs(psi_wall) < 0.55
-                fx_w, fy_w = math.cos(final_yaw), math.sin(final_yaw)
-                along_rem = (gx - self.x) * fx_w + (gy - self.y) * fy_w
-                lat_err = -(gx - self.x) * fy_w + (gy - self.y) * fx_w
-                edge_plane_reached = (wall_aligned and along_rem <= 0.035 and abs(lat_err) <= 0.16 and d_goal <= 0.20)
-            else:
-                psi_wall, wall_aligned, along_rem, lat_err, edge_plane_reached = 0.0, False, d_goal, 0.0, False
-            if d_goal < arrive_r or edge_plane_reached:
+            d_goal, edge_leg, psi_wall, aligned, along_rem, lat_err, reached = self._edge_plane_state(
+                gx, gy, profile, phase, final_yaw
+            )
+            if d_goal < arrive_r or reached:
                 break
-            base_la = 0.26 if profile in ("edge", "clean") else 0.40
-            # Pure pursuit carrot lookup
-            if len(poly) == 1:
-                cx, cy, cte = gx, gy, d_goal
-            else:
-                best_seg = min(max(0, idx_hint), len(poly) - 2)
-                best_d2 = 1e9
-                best_t = 0.0
-                best_l = 0.0
-                for si in range(max(0, idx_hint - 1), len(poly) - 1):
-                    ax, ay = poly[si]
-                    bx, by = poly[si + 1]
-                    vx, vy = bx - ax, by - ay
-                    s2 = vx * vx + vy * vy
-                    t = _clamp(((self.x - ax) * vx + (self.y - ay) * vy) / s2, 0.0, 1.0) if s2 > 1e-8 else 0.0
-                    qx, qy = ax + t * vx, ay + t * vy
-                    d2 = (self.x - qx) ** 2 + (self.y - qy) ** 2
-                    if d2 < best_d2:
-                        best_d2 = d2
-                        best_seg = si
-                        best_t = t
-                        best_l = math.sqrt(s2)
-                idx_hint = best_seg
-                cte = math.sqrt(best_d2)
-                la = _clamp(base_la - 0.55 * cte, 0.14, base_la)
-                rem = la
-                cx, cy = gx, gy
-                rem_seg = best_l * (1.0 - best_t)
-                if best_l > 1e-4 and rem <= rem_seg:
-                    u = best_t + rem / best_l
-                    cx = poly[best_seg][0] + u * (poly[best_seg + 1][0] - poly[best_seg][0])
-                    cy = poly[best_seg][1] + u * (poly[best_seg + 1][1] - poly[best_seg][1])
-                else:
-                    rem -= rem_seg
-                    for si in range(best_seg + 1, len(poly) - 1):
-                        ax, ay = poly[si]
-                        bx, by = poly[si + 1]
-                        sl = math.hypot(bx - ax, by - ay)
-                        if sl > 1e-4 and rem <= sl:
-                            u = rem / sl
-                            cx = ax + u * (bx - ax)
-                            cy = ay + u * (by - ay)
-                            break
-                        rem -= sl
-
+            cx, cy, cte, idx_hint = find_carrot_point(poly, self.x, self.y, idx_hint, base_la)
             dx, dy = cx - self.x, cy - self.y
             c, s = math.cos(self.th), math.sin(self.th)
-            lx = c * dx + s * dy
-            ly = -s * dx + c * dy
+            lx, ly = c * dx + s * dy, -s * dx + c * dy
             herr = math.atan2(ly, lx)
-            near_edge_plane = (edge_wall_leg and wall_aligned and along_rem <= 0.22 and along_rem > -0.05 and abs(lat_err) <= 0.22)
-            if near_edge_plane:
-                rotating_in_place = False
-            elif not rotating_in_place and abs(herr) > 0.90:
-                rotating_in_place = True
-            elif rotating_in_place and abs(herr) < 0.18:
-                rotating_in_place = False
-
-            if rotating_in_place:
-                if abs(self.vx) > 0.03:
-                    vt, wt = 0.0, 0.0
-                else:
-                    vt = 0.0
-                    mag = _clamp(0.85 * abs(herr), 0.07, 0.34 if profile in ("edge", "clean") else 0.40)
-                    wt = mag if herr >= 0.0 else -mag
-            else:
-                prof_max_v = 0.12 if profile == "edge" else (0.14 if profile == "clean" else 0.22)
-                l_eff = max(0.18, math.hypot(lx, ly))
-                kappa = (2.0 * ly) / (l_eff * l_eff)
-                vt = prof_max_v / (1.0 + 1.8 * abs(kappa) + 1.5 * max(0.0, cte - 0.06))
-                min_v = 0.035 if d_goal < 0.25 else 0.06
-                if d_goal < 0.55:
-                    vt = min(vt, max(min_v, 0.34 * d_goal + 0.020))
-                vt = _clamp(vt, min_v, prof_max_v)
-                max_w = 0.40 if profile in ("edge", "clean") else 0.50
-                wt = _clamp(vt * kappa, -max_w, max_w)
-                if edge_wall_leg and wall_aligned and (along_rem <= 0.18 or d_goal <= 0.18):
-                    vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
-                    wt = _clamp(2.4 * _wrap_angle(0.0 - psi_wall), -0.14, 0.14)
+            near_plane = edge_leg and aligned and -0.05 < along_rem <= 0.22 and abs(lat_err) <= 0.22
+            rotating = self._update_rotate_flag(rotating, herr, near_plane)
+            vt, wt = self._compute_polyline_cmd(
+                lx, ly, herr, cte, d_goal, profile, rotating, (edge_leg, psi_wall, aligned, along_rem)
+            )
             self._step_dynamics(vt, wt, dt=0.10)
             self._record_step(phase, zid, planned_seg, active_clean)
         self.vx = 0.0
         self.vth = 0.0
+
+
+def _run_edge_loop(runner: _KinematicRunner, maps: dict, loop_wps: list, zid: str):
+    w0 = loop_wps[0]
+    transit_between(runner, maps, float(w0["x"]), float(w0["y"]), zid)
+    prev_xy = (float(w0["x"]), float(w0["y"]))
+    for wpt in loop_wps[1:]:
+        act = str(wpt.get("action") or "drive")
+        ph = str(wpt.get("phase") or "edge")
+        wx, wy, wyaw = float(wpt["x"]), float(wpt["y"]), float(wpt["yaw"])
+        seg = (prev_xy[0], prev_xy[1], wx, wy)
+        if act == "rotate":
+            runner.rotate_to(wyaw, ph, zid, (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]), active_clean=True)
+        elif act == "reverse":
+            d_m = -abs(float(wpt.get("dist_m", 0.10)))
+            runner.move_linear(
+                d_m, 0.06, ph, zid, seg,
+                stop_on_ir_falloff=bool(wpt.get("stop_on_ir_falloff", False)), active_clean=True,
+            )
+            prev_xy = (wx, wy)
+        else:
+            runner.follow_polyline([prev_xy, (wx, wy)], "edge", ph, zid, seg, active_clean=True, final_yaw=wyaw)
+            prev_xy = (wx, wy)
+
+
+def _run_zone_stripes(runner: _KinematicRunner, maps: dict, stripes: list, zid: str):
+    if not stripes:
+        return
+    h, res, ox, oy, safe_cells = maps["h"], maps["res"], maps["ox"], maps["oy"], maps["safe_cells"]
+    sw0 = stripes[0]
+    transit_between(runner, maps, float(sw0["x"]), float(sw0["y"]), zid)
+    prev_xy = (float(sw0["x"]), float(sw0["y"]))
+    for sw in stripes[1:]:
+        if str(sw.get("action") or "drive") == "rotate":
+            runner.rotate_to(
+                float(sw["yaw"]), str(sw.get("phase") or "stripe_turn"), zid,
+                (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]), active_clean=True,
+            )
+            continue
+        wx, wy = float(sw["x"]), float(sw["y"])
+        r0, c0 = (h - 1) - (runner.y - oy) / res, (runner.x - ox) / res
+        r1, c1 = (h - 1) - (wy - oy) / res, (wx - ox) / res
+        if math.hypot(wx - runner.x, wy - runner.y) > 0.45 and not _line_clear_on_mask(safe_cells, (r0, c0), (r1, c1)):
+            transit_between(runner, maps, wx, wy, zid)
+        else:
+            runner.follow_polyline([prev_xy, (wx, wy)], "clean", "stripe", zid, (prev_xy[0], prev_xy[1], wx, wy), active_clean=True)
+        prev_xy = (wx, wy)
 
 
 def simulate_plan(
@@ -302,149 +309,18 @@ def simulate_plan(
     kinematics: dict = None,
 ) -> dict:
     """Deterministically simulate a coverage plan with static-map D-shape collision & deviation checks."""
-    res = float(meta["resolution"])
-    ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
-    with Image.open(map_pgm) as im:
-        arr = np.array(im.convert("L"))
-    h, w = arr.shape
-    free = arr >= 230
-    if keepout_pgm and os.path.exists(keepout_pgm):
-        with Image.open(keepout_pgm) as kim:
-            ko = np.array(kim.convert("L"))
-        if ko.shape == arr.shape:
-            free = free & (ko >= 230)
-
-    raw_obs = ~free
-    # Connected components >= 0.14 m^2 are solid structural walls/furniture for IR wall checks
-    obs_vis = np.zeros_like(raw_obs, dtype=bool)
-    solid_obs = np.zeros_like(raw_obs, dtype=bool)
-    oy_xs = np.where(raw_obs)
-    for r0, c0 in zip(oy_xs[0].tolist(), oy_xs[1].tolist()):
-        if obs_vis[r0, c0]:
-            continue
-        comp = [(r0, c0)]
-        obs_vis[r0, c0] = True
-        q_obs = deque([(r0, c0)])
-        while q_obs:
-            cr, cc = q_obs.popleft()
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    if dr == 0 and dc == 0:
-                        continue
-                    nr, nc = cr + dr, cc + dc
-                    if 0 <= nr < h and 0 <= nc < w and raw_obs[nr, nc] and not obs_vis[nr, nc]:
-                        obs_vis[nr, nc] = True
-                        comp.append((nr, nc))
-                        q_obs.append((nr, nc))
-        if len(comp) * res * res >= 0.14:
-            for cr, cc in comp:
-                solid_obs[cr, cc] = True
-
-    obs_dist_m = np.maximum(0.0, (_distance_from_obstacles(raw_obs, max_dist=12.0) - 0.5) * res)
-    safe_cells = obs_dist_m >= 0.175
-
-    def to_rc(wx: float, wy: float) -> tuple:
-        return (h - 1) - (wy - oy) / res, (wx - ox) / res
-
-    def to_xy(rr: float, cc: float) -> tuple:
-        return (ox + cc * res, oy + (h - 1 - rr) * res)
-
-    def transit_to(runner: _KinematicRunner, gx: float, gy: float, zid: str):
-        ax, ay = runner.x, runner.y
-        r0, c0 = to_rc(ax, ay)
-        r1, c1 = to_rc(gx, gy)
-        if _line_clear_on_mask(safe_cells, (r0, c0), (r1, c1)):
-            poly = [(ax, ay), (gx, gy)]
-        else:
-            chain = _route_on_mask(safe_cells, (r0, c0), (r1, c1))
-            poly = [to_xy(rr, cc) for rr, cc in chain]
-        for p1, p2 in zip(poly[:-1], poly[1:]):
-            runner.follow_polyline([p1, p2], "transit", "transit", zid, (p1[0], p1[1], p2[0], p2[1]), active_clean=False)
-
-    runner = _KinematicRunner(obs_dist_m, solid_obs, safe_cells, res, ox, oy, h, w, kinematics or {})
+    maps = load_sim_maps(map_pgm, meta, keepout_pgm=keepout_pgm)
+    runner = _KinematicRunner(
+        maps["obs_dist_m"], maps["solid_obs"], maps["safe_cells"],
+        maps["res"], maps["ox"], maps["oy"], maps["h"], maps["w"], kinematics or {},
+    )
     runner.set_pose(float(start_xy[0]), float(start_xy[1]), float(start_yaw))
-
     for zp in plan.get("zone_plans") or []:
         zid = str(zp.get("zone_id") or "")
-        edge_loops = []
-        if zp.get("edge_waypoints"):
-            edge_loops.append(zp["edge_waypoints"])
-        for fl in zp.get("furniture_edge_waypoints") or []:
-            if fl:
-                edge_loops.append(fl)
-
+        edge_loops = ([zp["edge_waypoints"]] if zp.get("edge_waypoints") else []) + [
+            fl for fl in (zp.get("furniture_edge_waypoints") or []) if fl
+        ]
         for loop_wps in edge_loops:
-            w0 = loop_wps[0]
-            transit_to(runner, float(w0["x"]), float(w0["y"]), zid)
-            prev_xy = (float(w0["x"]), float(w0["y"]))
-            for wpt in loop_wps[1:]:
-                act = str(wpt.get("action") or "drive")
-                ph = str(wpt.get("phase") or "edge")
-                wx, wy, wyaw = float(wpt["x"]), float(wpt["y"]), float(wpt["yaw"])
-                if act == "rotate":
-                    runner.rotate_to(wyaw, ph, zid, (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]), active_clean=True)
-                elif act == "reverse":
-                    d_m = -abs(float(wpt.get("dist_m", 0.10)))
-                    seg = (prev_xy[0], prev_xy[1], wx, wy)
-                    runner.move_linear(
-                        d_m,
-                        0.06,
-                        ph,
-                        zid,
-                        seg,
-                        stop_on_ir_falloff=bool(wpt.get("stop_on_ir_falloff", False)),
-                        active_clean=True,
-                    )
-                    prev_xy = (wx, wy)
-                else:
-                    seg = (prev_xy[0], prev_xy[1], wx, wy)
-                    runner.follow_polyline([prev_xy, (wx, wy)], "edge", ph, zid, seg, active_clean=True, final_yaw=wyaw)
-                    prev_xy = (wx, wy)
-
-        stripes = zp.get("stripe_waypoints") or []
-        if stripes:
-            sw0 = stripes[0]
-            transit_to(runner, float(sw0["x"]), float(sw0["y"]), zid)
-            prev_xy = (float(sw0["x"]), float(sw0["y"]))
-            for sw in stripes[1:]:
-                act = str(sw.get("action") or "drive")
-                if act == "rotate":
-                    runner.rotate_to(
-                        float(sw["yaw"]),
-                        str(sw.get("phase") or "stripe_turn"),
-                        zid,
-                        (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]),
-                        active_clean=True,
-                    )
-                    continue
-                wx, wy = float(sw["x"]), float(sw["y"])
-                if math.hypot(wx - runner.x, wy - runner.y) > 0.45:
-                    # Check if straight line is clear; if crossing obstacle, route cleanly
-                    if not _line_clear_on_mask(safe_cells, to_rc(runner.x, runner.y), to_rc(wx, wy)):
-                        transit_to(runner, wx, wy, zid)
-                        prev_xy = (wx, wy)
-                        continue
-                seg = (prev_xy[0], prev_xy[1], wx, wy)
-                runner.follow_polyline([prev_xy, (wx, wy)], "clean", "stripe", zid, seg, active_clean=True)
-                prev_xy = (wx, wy)
-
-    devs = [s[2] for s in runner.samples]
-    sorted_devs = sorted(devs)
-    n = len(sorted_devs)
-    return {
-        "summary": {
-            "dur_s": round(runner.t_s, 1),
-            "dist_m": round(runner.dist_m, 2),
-            "sample_count": n,
-            "collisions": len(runner.collisions),
-            "collision_events": runner.collisions[:20],
-            "sim_mean_cm": round(sum(sorted_devs) / n, 1) if n else 0.0,
-            "sim_p50_cm": round(_percentile(sorted_devs, 50), 1) if n else 0.0,
-            "sim_p90_cm": round(_percentile(sorted_devs, 90), 1) if n else 0.0,
-            "sim_p95_cm": round(_percentile(sorted_devs, 95), 1) if n else 0.0,
-            "sim_max_cm": round(sorted_devs[-1], 1) if n else 0.0,
-            "le5_pct": round(100.0 * sum(1 for v in sorted_devs if v <= 5.0) / n, 1) if n else 0.0,
-            "le10_pct": round(100.0 * sum(1 for v in sorted_devs if v <= 10.0) / n, 1) if n else 0.0,
-        },
-        "sim_path": runner.sim_path,
-    }
+            _run_edge_loop(runner, maps, loop_wps, zid)
+        _run_zone_stripes(runner, maps, zp.get("stripe_waypoints") or [], zid)
+    return build_sim_report(runner)

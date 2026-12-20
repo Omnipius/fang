@@ -16,9 +16,9 @@ for _p in (TESTS_DIR, APP_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-if "action_msgs" not in sys.modules:
-    import test_edge_and_ui_behaviors as _stubs  # noqa: F401
+from ros_stubs import install_ros_stubs  # noqa: E402
 
+install_ros_stubs()
 import neato_driver  # noqa: E402
 
 REPO_HEADER = os.path.abspath(

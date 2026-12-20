@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Floor partitioning helpers for ZonesManager room decomposition and legacy migration."""
+
+from collections import deque
+import math
+import os
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from map_cleaner import _dp_simplify_closed, _trace_boundary_polygons
+
+ROOM_PALETTE = ["#38bdf8", "#818cf8", "#34d399", "#fbbf24", "#f472b6", "#22d3ee", "#fb923c"]
+
+
+def _w2rc(wx: float, wy: float, h: int, ox: float, oy: float, res: float) -> tuple:
+    return (h - 1 - int(round((float(wy) - oy) / res)), int(round((float(wx) - ox) / res)))
+
+
+def _rc2w(r: float, c: float, h: int, ox: float, oy: float, res: float) -> list:
+    return [round(ox + float(c) * res, 3), round(oy + (h - 1 - float(r)) * res, 3)]
+
+
+def _bfs_4conn(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int, val: bool = True) -> list:
+    h, w = mask.shape
+    q = deque([(y0, x0)])
+    vis[y0, x0] = val
+    comp = []
+    while q:
+        cy, cx = q.popleft()
+        comp.append((cy, cx))
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
+                vis[ny, nx] = val
+                q.append((ny, nx))
+    return comp
+
+
+def _largest_free_component(free: np.ndarray) -> np.ndarray:
+    h, w = free.shape
+    vis = np.zeros((h, w), dtype=bool)
+    best = []
+    rs, cs = np.where(free)
+    for y0, x0 in zip(rs.tolist(), cs.tolist()):
+        if not vis[y0, x0]:
+            comp = _bfs_4conn(free, vis, y0, x0)
+            if len(comp) > len(best):
+                best = comp
+    out = np.zeros((h, w), dtype=bool)
+    if best:
+        by, bx = zip(*best)
+        out[list(by), list(bx)] = True
+    return out
+
+
+def _append_run_if_long(runs: list, p0: tuple, p1: tuple):
+    if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 0.40:
+        runs.append(([round(p0[0], 3), round(p0[1], 3)], [round(p1[0], 3), round(p1[1], 3)]))
+
+
+def _sample_edge_inside_runs(ax: float, ay: float, bx: float, by: float, main_free: np.ndarray, meta: dict) -> list:
+    h, w = main_free.shape
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    seg_len = math.hypot(bx - ax, by - ay)
+    if seg_len < 0.35:
+        return []
+    steps = max(4, int(math.ceil(seg_len / (res * 0.5))))
+    runs, run_start = [], None
+    for k in range(steps + 1):
+        t = k / float(steps)
+        wx, wy = ax + t * (bx - ax), ay + t * (by - ay)
+        r, c = _w2rc(wx, wy, h, ox, oy, res)
+        inside = 0 <= r < h and 0 <= c < w and bool(main_free[r, c])
+        if inside and run_start is None:
+            run_start = (wx, wy)
+        elif (not inside) and run_start is not None:
+            p1 = (ax + (k - 1) / float(steps) * (bx - ax), ay + (k - 1) / float(steps) * (by - ay))
+            _append_run_if_long(runs, run_start, p1)
+            run_start = None
+    if run_start is not None:
+        _append_run_if_long(runs, run_start, (bx, by))
+    return runs
+
+
+def _dedup_segments(raw_segs: list) -> list:
+    dedup = []
+    for p0, p1 in raw_segs:
+        mx, my = 0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])
+        ang = math.atan2(p1[1] - p0[1], p1[0] - p0[0]) % math.pi
+        if not any(
+            min(abs(ang - (math.atan2(q1[1] - q0[1], q1[0] - q0[0]) % math.pi)),
+                math.pi - abs(ang - (math.atan2(q1[1] - q0[1], q1[0] - q0[0]) % math.pi))) < math.radians(18.0)
+            and math.hypot(mx - 0.5 * (q0[0] + q1[0]), my - 0.5 * (q0[1] + q1[1])) < 0.45
+            for q0, q1 in dedup
+        ):
+            dedup.append([p0, p1])
+    return dedup
+
+
+def _make_legacy_label(z: dict, idx: int, f_rs, f_cs, main_free: np.ndarray, meta: dict, slugify_fn) -> dict:
+    h = main_free.shape[0]
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    poly = z["polygon"]
+    cx = sum(float(p[0]) for p in poly) / len(poly)
+    cy = sum(float(p[1]) for p in poly) / len(poly)
+    best_i = int(np.argmin((f_rs - (h - 1 - (cy - oy) / res)) ** 2 + (f_cs - ((cx - ox) / res)) ** 2))
+    return {
+        "id": z.get("id") or slugify_fn(z.get("name", "room"), "room"),
+        "name": z.get("name") or "Room",
+        "color": z.get("color") or ROOM_PALETTE[idx % len(ROOM_PALETTE)],
+        "anchor": _rc2w(int(f_rs[best_i]), int(f_cs[best_i]), h, ox, oy, res),
+    }
+
+
+def migrate_legacy_dividers(data: dict, main_free: np.ndarray, meta: dict, slugify_fn):
+    """Convert legacy rectangle zones into initial room labels and wall-to-wall dividers once."""
+    f_rs, f_cs = np.where(main_free)
+    if len(f_rs) == 0:
+        return
+    labels, raw_segs = [], []
+    for z in data.get("cleaning_zones") or []:
+        poly = z.get("polygon") or []
+        if len(poly) < 3:
+            continue
+        labels.append(_make_legacy_label(z, len(labels), f_rs, f_cs, main_free, meta, slugify_fn))
+        for i in range(len(poly)):
+            p0, p1 = poly[i], poly[(i + 1) % len(poly)]
+            raw_segs.extend(_sample_edge_inside_runs(float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]), main_free, meta))
+    data["room_labels"] = labels
+    data["room_dividers"] = [{"id": f"div_{idx + 1}", "points": seg} for idx, seg in enumerate(_dedup_segments(raw_segs))]
+
+
+def _extend_endpoint(pt: tuple, prev_pt: tuple, main_free: np.ndarray, div_bases: list, skip_idx: int) -> tuple:
+    h, w = main_free.shape
+    dr, dc = pt[0] - prev_pt[0], pt[1] - prev_pt[1]
+    ll = math.hypot(dr, dc)
+    if ll <= 1e-6:
+        return pt
+    ur, uc = dr / ll, dc / ll
+    sr, sc = float(pt[0]), float(pt[1])
+    for _ in range(14):
+        rr, cc = int(round(sr)), int(round(sc))
+        if not (0 <= rr < h and 0 <= cc < w) or not main_free[rr, cc]:
+            break
+        if any(j != skip_idx and b is not None and b[rr, cc] for j, b in enumerate(div_bases)):
+            break
+        sr += ur
+        sc += uc
+    return (int(round(sr)), int(round(sc)))
+
+
+def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -> np.ndarray:
+    h, w = main_free.shape
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    div_bases = []
+    for d in dividers:
+        pts = d.get("points") or []
+        if len(pts) < 2:
+            div_bases.append(None)
+            continue
+        di = Image.new("L", (w, h), 0)
+        pxs = [(_w2rc(p[0], p[1], h, ox, oy, res)[1], _w2rc(p[0], p[1], h, ox, oy, res)[0]) for p in pts]
+        ImageDraw.Draw(di).line(pxs, fill=255, width=2)
+        div_bases.append(np.array(di, dtype=np.uint8) > 0)
+    div_img = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(div_img)
+    for idx, d in enumerate(dividers):
+        pts = d.get("points") or []
+        if len(pts) < 2:
+            continue
+        px_pts = [_w2rc(p[0], p[1], h, ox, oy, res) for p in pts]
+        px_pts[0] = _extend_endpoint(px_pts[0], px_pts[1], main_free, div_bases, idx)
+        px_pts[-1] = _extend_endpoint(px_pts[-1], px_pts[-2], main_free, div_bases, idx)
+        draw.line([(c, r) for r, c in px_pts], fill=255, width=2)
+    return np.array(div_img, dtype=np.uint8) > 0
+
+
+def _expand_room_labels(label_grid: np.ndarray, seeds: deque, main_free: np.ndarray):
+    h, w = main_free.shape
+    while seeds:
+        cy, cx = seeds.popleft()
+        cid = int(label_grid[cy, cx])
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and main_free[ny, nx] and label_grid[ny, nx] == -1:
+                label_grid[ny, nx] = cid
+                seeds.append((ny, nx))
+
+
+def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray) -> tuple:
+    h, w = main_free.shape
+    vis = np.zeros((h, w), dtype=bool)
+    raw_comps = []
+    rs, cs = np.where(part_floor)
+    for y0, x0 in zip(rs.tolist(), cs.tolist()):
+        if not vis[y0, x0]:
+            raw_comps.append(_bfs_4conn(part_floor, vis, y0, x0))
+    label_grid = np.full((h, w), -1, dtype=np.int32)
+    seeds = deque()
+    large_count = 0
+    for comp in raw_comps:
+        if len(comp) >= 100:
+            for cy, cx in comp:
+                label_grid[cy, cx] = large_count
+                seeds.append((cy, cx))
+            large_count += 1
+    if large_count == 0:
+        label_grid[main_free] = 0
+        return label_grid, 1
+    _expand_room_labels(label_grid, seeds, main_free)
+    return label_grid, large_count
+
+
+def _build_room_objects(label_grid: np.ndarray, large_count: int, meta: dict) -> list:
+    h, _w = label_grid.shape
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    objs = []
+    for cid in range(large_count):
+        mask = label_grid == cid
+        rys, rxs = np.where(mask)
+        if len(rys) == 0:
+            continue
+        cen_r, cen_c = float(rys.mean()), float(rxs.mean())
+        center_w = _rc2w(cen_r, cen_c, h, ox, oy, res)
+        best_i = int(np.argmin((rys - cen_r) ** 2 + (rxs - cen_c) ** 2))
+        polys = _trace_boundary_polygons(mask)
+        if not polys:
+            continue
+        polys.sort(key=len, reverse=True)
+        world_poly = [_rc2w(py, px, h, ox, oy, res) for px, py in _dp_simplify_closed(polys[0], eps=0.9)]
+        if len(world_poly) >= 3:
+            objs.append({
+                "mask": mask,
+                "sort_key": (center_w[1], center_w[0]),
+                "label_xy": _rc2w(int(rys[best_i]), int(rxs[best_i]), h, ox, oy, res),
+                "area_m2": round(len(rys) * res * res, 2),
+                "polygon": world_poly,
+            })
+    objs.sort(key=lambda r: r["sort_key"])
+    return objs
+
+
+def _match_room_label(mask: np.ndarray, existing: list, used_idx: set, meta: dict):
+    h, w = mask.shape
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    for li, lbl in enumerate(existing):
+        anc = lbl.get("anchor")
+        if li in used_idx or not anc or len(anc) < 2:
+            continue
+        ar, ac = _w2rc(anc[0], anc[1], h, ox, oy, res)
+        if 0 <= ar < h and 0 <= ac < w and mask[ar, ac]:
+            used_idx.add(li)
+            return lbl
+    return None
+
+
+def _next_default_room_name(used_names: set, single_undivided: bool) -> str:
+    if single_undivided:
+        return "Whole Floor"
+    n_num = 1
+    while f"Room {n_num}" in used_names:
+        n_num += 1
+    return f"Room {n_num}"
+
+
+def partition_rooms_data(data: dict, meta: dict, map_pgm: str, slugify_fn, unique_id_fn) -> list:
+    """Compute wall-hugging rooms from map_pgm and update data['cleaning_zones'] / ['room_labels']."""
+    if not os.path.exists(map_pgm):
+        return []
+    with Image.open(map_pgm) as im:
+        arr = np.array(im.convert("L"), dtype=np.uint8)
+    free = arr >= 230
+    if not np.any(free):
+        return []
+    main_free = _largest_free_component(free)
+    if "room_dividers" not in data:
+        migrate_legacy_dividers(data, main_free, meta, slugify_fn)
+    dividers = list(data.setdefault("room_dividers", []))
+    existing_labels = list(data.setdefault("room_labels", []))
+    part_floor = main_free & (~_rasterize_divider_mask(main_free, dividers, meta))
+    label_grid, large_count = _label_and_expand_rooms(main_free, part_floor)
+    room_objs = _build_room_objects(label_grid, large_count, meta)
+
+    used_idx, used_ids, used_names = set(), set(), set()
+    new_zones, new_labels = [], []
+    for r_idx, ro in enumerate(room_objs):
+        matched = _match_room_label(ro["mask"], existing_labels, used_idx, meta)
+        if matched:
+            rname = (matched.get("name") or f"Room {r_idx + 1}").strip()
+            rcolor = matched.get("color") or ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
+            rid = unique_id_fn(matched.get("id") or slugify_fn(rname, "room"), used_ids)
+        else:
+            rname = _next_default_room_name(used_names, len(room_objs) == 1 and not dividers)
+            rcolor = ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
+            rid = unique_id_fn(slugify_fn(rname, "room"), used_ids)
+        used_ids.add(rid)
+        used_names.add(rname)
+        new_zones.append({
+            "id": rid, "name": rname, "color": rcolor,
+            "polygon": ro["polygon"], "label_xy": ro["label_xy"], "area_m2": ro["area_m2"],
+        })
+        new_labels.append({"id": rid, "name": rname, "color": rcolor, "anchor": ro["label_xy"]})
+    data["cleaning_zones"] = new_zones
+    data["room_labels"] = new_labels
+    return new_zones

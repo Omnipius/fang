@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Boustrophedon stripe sweeps and Dijkstra-ordered cellular decomposition."""
+
+import math
+
+import numpy as np
+
+from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask
+
+
+def _empty_stripes_result() -> dict:
+    return {
+        "runs": [], "pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0,
+        "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0,
+    }
+
+
+def _room_orthogonal_angles(poly: list, res: float, ox: float, oy: float, h: int) -> list:
+    sx = sy = 0.0
+    if poly and len(poly) >= 2:
+        grid_v = [((float(wx) - ox) / res, (h - 1) - (float(wy) - oy) / res) for wx, wy in poly]
+        for i in range(len(grid_v)):
+            c1, r1 = grid_v[i]
+            c2, r2 = grid_v[(i + 1) % len(grid_v)]
+            el = math.hypot(c2 - c1, r2 - r1)
+            if el >= 2.0:
+                ang = math.atan2(r2 - r1, c2 - c1)
+                sx += el * math.cos(4.0 * ang)
+                sy += el * math.sin(4.0 * ang)
+    base_th = (0.25 * math.atan2(sy, sx)) % (0.5 * math.pi) if (sx * sx + sy * sy) > 1e-6 else 0.0
+    if base_th > 0.25 * math.pi:
+        base_th -= 0.5 * math.pi
+    if abs(base_th) <= math.radians(8.0):
+        base_th = 0.0
+    return [base_th % math.pi, (base_th + 0.5 * math.pi) % math.pi]
+
+
+def _extract_runs(line: np.ndarray, min_cells: int = 3) -> list:
+    runs, start = [], None
+    for idx, val in enumerate(line):
+        if val and start is None:
+            start = idx
+        elif not val and start is not None:
+            if idx - start >= min_cells:
+                runs.append((start, idx - 1))
+            start = None
+    if start is not None and len(line) - start >= min_cells:
+        runs.append((start, len(line) - 1))
+    return runs
+
+
+def _adj_leg_cell(leg_blocked: np.ndarray, rr: int, cc: int) -> bool:
+    h, w = leg_blocked.shape
+    return bool(np.any(leg_blocked[max(0, rr - 1) : min(h, rr + 2), max(0, cc - 1) : min(w, cc + 2)]))
+
+
+def _trim_run_endpoints(rs, cs, a: int, b: int, leg_blocked):
+    leg_trim_a = leg_trim_b = False
+    if leg_blocked is not None and (b - a) >= 5:
+        if _adj_leg_cell(leg_blocked, int(rs[a]), int(cs[a])):
+            a += 1
+            leg_trim_a = True
+        if (b - a) >= 4 and _adj_leg_cell(leg_blocked, int(rs[b]), int(cs[b])):
+            b -= 1
+            leg_trim_b = True
+    p0, p1 = (float(rs[a]), float(cs[a])), (float(rs[b]), float(cs[b]))
+    rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+    if rlen < 0.5:
+        return None
+    if rlen >= 4.0:
+        t_trim = 0.3 / rlen
+        dr_t, dc_t = p1[0] - p0[0], p1[1] - p0[1]
+        if not leg_trim_a:
+            p0 = (p0[0] + t_trim * dr_t, p0[1] + t_trim * dc_t)
+        if not leg_trim_b:
+            p1 = (p1[0] - t_trim * dr_t, p1[1] - t_trim * dc_t)
+        rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+    return a, b, p0, p1, rlen
+
+
+def _compute_lane_v_vals(v_min: float, v_max: float, lane_step: int) -> list:
+    inset = min(0.8, 0.20 * float(lane_step))
+    if (v_max - v_min) <= 2.0 * inset + 1e-6:
+        return [0.5 * (v_min + v_max)]
+    va, vb = v_min + inset, v_max - inset
+    n_lanes = max(2, int(math.ceil((vb - va) / float(lane_step))) + 1)
+    step_v = (vb - va) / float(n_lanes - 1)
+    return [va + i * step_v for i in range(n_lanes)]
+
+
+def _extract_runs_for_min_cells(cleanable, ux, uy, vx, vy, v_vals, u_samples, min_cells: int, leg_blocked):
+    h, w = cleanable.shape
+    lane_runs, covered_cells, run_len_sum = [], 0, 0.0
+    for li, v0 in enumerate(v_vals):
+        cs = np.rint(u_samples * ux + v0 * vx).astype(int)
+        rs = np.rint(u_samples * uy + v0 * vy).astype(int)
+        inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
+        line = np.zeros(len(u_samples), dtype=bool)
+        line[inb] = cleanable[rs[inb], cs[inb]]
+        cur_lane = []
+        for a, b in _extract_runs(line, min_cells=min_cells):
+            trimmed = _trim_run_endpoints(rs, cs, a, b, leg_blocked)
+            if trimmed is None:
+                continue
+            ta, tb, p0, p1, rlen = trimmed
+            cur_lane.append({"lane_idx": li, "u_a": float(u_samples[ta]), "u_b": float(u_samples[tb]), "p0": p0, "p1": p1, "rlen": rlen, "cells": (tb - ta + 1)})
+            covered_cells += (tb - ta + 1)
+            run_len_sum += rlen
+        lane_runs.append(cur_lane)
+    return lane_runs, sum(len(ln) for ln in lane_runs), covered_cells, run_len_sum
+
+
+def _is_stub_outer_lane(ln: list, max_len: float) -> bool:
+    return len(ln) >= 2 and sum(r["rlen"] for r in ln) < 0.25 * max_len and max(r["rlen"] for r in ln) < 5.0
+
+
+def _summarize_lane_runs(lane_runs: list) -> tuple:
+    num_runs = covered = 0
+    run_len = 0.0
+    for ln in lane_runs:
+        num_runs += len(ln)
+        for r in ln:
+            covered += r["cells"]
+            run_len += r["rlen"]
+    return lane_runs, num_runs, covered, run_len
+
+
+def _prune_stub_outer_lanes(lane_runs: list) -> tuple:
+    if len(lane_runs) >= 3:
+        max_len = max((sum(r["rlen"] for r in ln) for ln in lane_runs if ln), default=0.0)
+        for edge_idx in (0, len(lane_runs) - 1):
+            if _is_stub_outer_lane(lane_runs[edge_idx], max_len):
+                lane_runs[edge_idx] = []
+        lane_runs = [ln for ln in lane_runs if ln]
+    return _summarize_lane_runs(lane_runs)
+
+
+def _match_lane_to_cells(open_cells: list, cur_lane: list, safe_nav: np.ndarray) -> tuple:
+    cell_matches = {ci: [] for ci in range(len(open_cells))}
+    run_matches = {ri: [] for ri in range(len(cur_lane))}
+    for ci, cell in enumerate(open_cells):
+        prev = cell[-1]
+        pm = (0.5 * (prev["p0"][0] + prev["p1"][0]), 0.5 * (prev["p0"][1] + prev["p1"][1]))
+        for ri, run in enumerate(cur_lane):
+            rm = (0.5 * (run["p0"][0] + run["p1"][0]), 0.5 * (run["p0"][1] + run["p1"][1]))
+            if min(prev["u_b"], run["u_b"]) >= max(prev["u_a"], run["u_a"]) - 2.0 and _line_clear_on_mask(safe_nav, pm, rm):
+                cell_matches[ci].append(ri)
+                run_matches[ri].append(ci)
+    return cell_matches, run_matches
+
+
+def _advance_open_cells(open_cells: list, cur_lane: list, done_cells: list, safe_nav: np.ndarray) -> list:
+    cell_matches, run_matches = _match_lane_to_cells(open_cells, cur_lane, safe_nav)
+    new_open, extended = [], set()
+    for ci, cell in enumerate(open_cells):
+        ms = cell_matches[ci]
+        if len(ms) == 1 and len(run_matches[ms[0]]) == 1:
+            cell.append(cur_lane[ms[0]])
+            new_open.append(cell)
+            extended.add(ms[0])
+        else:
+            done_cells.append(cell)
+    new_open.extend([run] for ri, run in enumerate(cur_lane) if ri not in extended)
+    return new_open
+
+
+def _decompose_boustrophedon_cells(lane_runs: list, safe_nav: np.ndarray) -> list:
+    open_cells, done_cells = [], []
+    for cur_lane in lane_runs:
+        if not cur_lane:
+            done_cells.extend(open_cells)
+            open_cells = []
+            continue
+        open_cells = _advance_open_cells(open_cells, cur_lane, done_cells, safe_nav)
+    done_cells.extend(open_cells)
+    return done_cells
+
+
+def _cell_dijkstra_map(remaining: list, cur_rc: tuple, safe_nav: np.ndarray, roi: tuple):
+    h, w = safe_nav.shape
+    endpoints = [ep for cell in remaining for ep in (cell[0]["p0"], cell[0]["p1"], cell[-1]["p0"], cell[-1]["p1"])]
+    if len(remaining) <= 1 and all(_line_clear_on_mask(safe_nav, cur_rc, ep) for ep in endpoints):
+        return None
+    ep_targets = {
+        (min(h - 1, max(0, int(round(ep[0])))), min(w - 1, max(0, int(round(ep[1])))))
+        for ep in endpoints
+    }
+    ep_targets = {pt for pt in ep_targets if safe_nav[pt]}
+    return _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=ep_targets or None)
+
+
+def _endpoint_dist(dmap, h: int, w: int, ep: tuple, cur_rc: tuple) -> float:
+    er, ec = int(round(ep[0])), int(round(ep[1]))
+    if dmap is not None and 0 <= er < h and 0 <= ec < w and math.isfinite(dmap[er, ec]):
+        return float(dmap[er, ec])
+    return math.hypot(ep[0] - cur_rc[0], ep[1] - cur_rc[1]) + (25.0 if dmap is not None else 0.0)
+
+
+def _order_boustrophedon_cells(done_cells: list, safe_nav: np.ndarray, start_rc: tuple, roi: tuple) -> tuple:
+    h, w = safe_nav.shape
+    remaining = list(done_cells)
+    cur_rc, cur_lane_idx = (float(start_rc[0]), float(start_rc[1])), None
+    ordered_runs, jump_len = [], 0.0
+    while remaining:
+        dmap = _cell_dijkstra_map(remaining, cur_rc, safe_nav, roi)
+        best_choice, best_cost = None, 1e12
+        for ci, cell in enumerate(remaining):
+            for seq in (cell, list(reversed(cell))):
+                first = seq[0]
+                for init_rev in (False, True):
+                    ep = first["p1"] if init_rev else first["p0"]
+                    cost = _endpoint_dist(dmap, h, w, ep, cur_rc) + (0.0 if cur_lane_idx is None else 2.2 * abs(first["lane_idx"] - cur_lane_idx))
+                    if cost < best_cost:
+                        best_cost, best_choice = cost, (ci, seq, init_rev)
+        ci, seq, cur_rev = best_choice
+        remaining.pop(ci)
+        for run in seq:
+            a_pt, b_pt = (run["p1"], run["p0"]) if cur_rev else (run["p0"], run["p1"])
+            if ordered_runs:
+                jump_len += math.hypot(a_pt[0] - ordered_runs[-1][1][0], a_pt[1] - ordered_runs[-1][1][1])
+            ordered_runs.append((a_pt, b_pt))
+            cur_rc, cur_lane_idx, cur_rev = b_pt, run["lane_idx"], not cur_rev
+    return ordered_runs, jump_len
+
+
+def _plan_stripes_for_angle(
+    cleanable: np.ndarray,
+    safe_nav: np.ndarray,
+    theta: float,
+    lane_step: int,
+    start_rc: tuple,
+    leg_blocked: np.ndarray = None,
+) -> dict:
+    """Boustrophedon cellular decomposition & Dijkstra-ordered monotonic stripe routing."""
+    rows, cols = np.where(cleanable)
+    if len(rows) == 0:
+        return _empty_stripes_result()
+    h, w = cleanable.shape
+    ux, uy = math.cos(theta), math.sin(theta)
+    vx, vy = -uy, ux
+    u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
+    v_vals = _compute_lane_v_vals(float(v_proj.min()), float(v_proj.max()), lane_step)
+    u_samples = np.arange(int(math.floor(float(u_proj.min()))), int(math.ceil(float(u_proj.max()))) + 1, 1.0)
+    lane_runs, num_runs, covered_cells, run_len_sum = [], 0, 0, 0.0
+    for min_cells in (8, 6, 4, 3):
+        lane_runs, num_runs, covered_cells, run_len_sum = _extract_runs_for_min_cells(
+            cleanable, ux, uy, vx, vy, v_vals, u_samples, min_cells, leg_blocked
+        )
+        if num_runs > 0:
+            break
+    if num_runs == 0:
+        return _empty_stripes_result()
+    lane_runs, num_runs, covered_cells, run_len_sum = _prune_stub_outer_lanes(lane_runs)
+    if num_runs == 0:
+        return _empty_stripes_result()
+    done_cells = _decompose_boustrophedon_cells(lane_runs, safe_nav)
+    roi = (max(0, int(rows.min()) - 14), min(h - 1, int(rows.max()) + 14), max(0, int(cols.min()) - 14), min(w - 1, int(cols.max()) + 14))
+    ordered_runs, jump_len = _order_boustrophedon_cells(done_cells, safe_nav, start_rc, roi)
+    return {
+        "runs": ordered_runs, "pts": [p for pair in ordered_runs for p in pair],
+        "num_runs": num_runs, "u_turns": max(0, num_runs - 1), "num_cells": len(done_cells),
+        "total_len": run_len_sum + jump_len, "jump_len": jump_len,
+        "covered_cells": covered_cells, "angle_deg": round(math.degrees(math.atan2(-uy, ux)) % 180.0, 1),
+        "angles": theta,
+    }
+
+
+def _choose_min_turn_stripes(
+    cleanable: np.ndarray,
+    safe_nav: np.ndarray,
+    poly: list,
+    lane_step: int,
+    start_rc: tuple,
+    res: float,
+    ox: float,
+    oy: float,
+    h: int,
+    leg_blocked: np.ndarray = None,
+) -> dict:
+    angles = _room_orthogonal_angles(poly, res, ox, oy, h)
+    cands = [_plan_stripes_for_angle(cleanable, safe_nav, th, lane_step, start_rc, leg_blocked=leg_blocked) for th in angles]
+    cands = [c for c in cands if c["pts"]]
+    if not cands:
+        return _empty_stripes_result()
+    max_cov = max(c["covered_cells"] for c in cands)
+    viable = [c for c in cands if c["covered_cells"] >= 0.85 * max_cov]
+    return min(viable, key=lambda c: (c["u_turns"], c["num_cells"], round(c["jump_len"] + 0.10 * c["total_len"], 2)))
