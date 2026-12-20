@@ -183,7 +183,9 @@ class Nav2Manager:
     def __init__(self, meta: dict):
         self.meta = meta
         self.logger = logging.getLogger("neato_web_bridge")
-        if os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM):
+        if (os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM)) and not (
+            os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM)
+        ):
             try:
                 cres = clean_map_file(
                     MAP_PGM,
@@ -4217,6 +4219,13 @@ def main():
                 resolution=float(mgr.meta.get("resolution", 0.05)),
                 display_pgm=MAP_DISPLAY_PGM,
             )
+            if os.path.isdir("/homeassistant/neato_nav2"):
+                for src, name in ((MAP_PGM, "map.pgm"), (MAP_DISPLAY_PGM, "map_display.pgm")):
+                    if os.path.exists(src):
+                        dst = os.path.join("/homeassistant/neato_nav2", name)
+                        tmp_dst = f"{dst}.tmp.{os.getpid()}.pgm"
+                        shutil.copy2(src, tmp_dst)
+                        os.replace(tmp_dst, dst)
             mgr.meta = load_map_meta()
             mgr.zones_mgr.recompute_rooms(mgr.meta, MAP_PGM)
             if mgr.mqtt_bridge:

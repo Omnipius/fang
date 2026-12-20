@@ -12,6 +12,9 @@ mkdir -p /data/maps
 if [ -f /homeassistant/neato_nav2/map.pgm ] && [ -f /homeassistant/neato_nav2/map.yaml ]; then
     cp -f /homeassistant/neato_nav2/map.pgm /data/maps/map.pgm
     cp -f /homeassistant/neato_nav2/map.yaml /data/maps/map.yaml
+    if [ -f /homeassistant/neato_nav2/map_display.pgm ]; then
+        cp -f /homeassistant/neato_nav2/map_display.pgm /data/maps/map_display.pgm
+    fi
     if [ -f /homeassistant/neato_nav2/map.raw.pgm ]; then
         cp -f /homeassistant/neato_nav2/map.raw.pgm /data/maps/map.raw.pgm
     else

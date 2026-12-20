@@ -21,6 +21,7 @@ import test_edge_and_ui_behaviors as _stubs  # noqa: E402, F401
 import coverage_planner  # noqa: E402
 import furniture_map  # noqa: E402
 import live_replan  # noqa: E402
+import map_cleaner  # noqa: E402
 import neato_driver  # noqa: E402
 
 
@@ -119,10 +120,15 @@ class FurnitureMapAndLiveReplanTests(unittest.TestCase):
         # Vacated north edge is now free (254) and structural wall untouched
         self.assertTrue(np.all(rec["arr"][30:32, 30:42] >= 230))
         self.assertTrue(np.all(rec["arr"][0:2, :] == 0))
+        # Shifted island uses canonical 205 interior + 1-cell 0 border (no hollow rims)
+        self.assertTrue(np.all(rec["arr"][32:44, 29:41] < 230))
+        self.assertTrue(np.all(rec["arr"][32, 29:41] == 0))
+        self.assertTrue(np.all(rec["arr"][43, 29:41] == 0))
+        self.assertTrue(np.all(rec["arr"][33:43, 30:40] == 205))
         # No bloat across the 50 cm west aisle (cols 19..28)
         self.assertTrue(np.all(rec["arr"][32:44, 19:29] >= 230))
 
-    def test_removed_furniture_island_clears_completely(self):
+    def test_static_furniture_island_never_deleted_on_negative_log_odds(self):
         smap = _make_room_with_ottoman(r0=30, r1=38, c0=30, c1=38)
         islands = furniture_map.extract_furniture_islands(smap)
         self.assertEqual(len(islands), 1)
@@ -133,13 +139,13 @@ class FurnitureMapAndLiveReplanTests(unittest.TestCase):
         structural[:, 0:4] = True
         structural[:, -4:] = True
         lo = np.zeros((h, w), dtype=np.float32)
-        lo[30:38, 30:38] = -3.0
+        lo[30:38, 30:38] = -5.0
 
         rec = furniture_map.reconcile_furniture_map(
             smap, islands, lo, structural, smap["occ"] & structural, smap["occ"] & (~structural)
         )
-        self.assertEqual(len(rec["removed_islands"]), 1)
-        self.assertTrue(np.all(rec["arr"][30:38, 30:38] >= 230))
+        self.assertEqual(rec["removed_islands"], [])
+        self.assertTrue(np.all(rec["arr"][30:38, 30:38] < 230))
 
     def test_non_persistent_live_map_and_static_commit_updates_next_plan(self):
         tmp = tempfile.mkdtemp(prefix="furn_commit_")
@@ -180,7 +186,11 @@ class FurnitureMapAndLiveReplanTests(unittest.TestCase):
                 with Image.open(path) as im:
                     updated = np.array(im.convert("L"))
                 self.assertTrue(np.all(updated[30:32, 30:42] >= 230))
-                self.assertTrue(np.all(updated[32:44, 29:41] == 0))
+                self.assertTrue(np.all(updated[32:44, 29:41] < 230))
+                self.assertTrue(np.all(updated[32, 29:41] == 0))
+                self.assertTrue(np.all(updated[33:43, 30:40] == 205))
+                _nav, _disp, cstats = map_cleaner.clean_occupancy_map_layers(updated)
+                self.assertEqual(cstats["nested_furniture_count"], 1)
 
             # Next run planning straight off static map.pgm routes around new location
             zones = [{"id": "lr", "name": "Living Room", "polygon": [[0.2, 0.2], [3.8, 0.2], [3.8, 3.8], [0.2, 3.8]]}]
@@ -275,12 +285,107 @@ class FurnitureMapAndLiveReplanTests(unittest.TestCase):
             drv._stamp_confirmed_obstacle_to_live_env([(0.50, 0.50)])
             self.assertTrue(bool(drv._env_added_mask[69, 10]))
             self.assertTrue(bool(drv._env_reconciled_arr[69, 10] == 0))
-            # Shifted ottoman cells MUST remain intact in both mask and reconciled array
-            self.assertTrue(np.all(drv._env_reconciled_arr[32:44, 29:41] == 0))
+            # Shifted ottoman cells MUST remain intact in canonical format (0 border, 205 interior)
+            self.assertTrue(np.all(drv._env_reconciled_arr[32:44, 29:41] < 230))
+            self.assertTrue(np.all(drv._env_reconciled_arr[32, 29:41] == 0))
+            self.assertTrue(np.all(drv._env_reconciled_arr[33:43, 30:40] == 205))
             self.assertTrue(np.all(drv._env_reconciled_arr[30:32, 30:42] >= 230))
             self.assertGreaterEqual(int(drv._live_env_added_cells), 25)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_commit_skips_temporary_clusters_and_high_drift_runs(self):
+        tmp = tempfile.mkdtemp(prefix="furn_drift_gate_")
+        try:
+            smap = _make_room_with_ottoman(r0=30, r1=42, c0=30, c1=42)
+            map_pgm = os.path.join(tmp, "map.pgm")
+            Image.fromarray(smap["arr"], mode="L").save(map_pgm, format="PPM")
+
+            # Large 36-cell new cluster (e.g. seasonal tree) must NOT be baked into static map
+            drv = _make_driver(map_pgm)
+            self.assertTrue(drv._ensure_live_env_grid(smap))
+            drv._env_log_odds[10:16, 10:16] = 4.5
+            res_cl = drv.commit_furniture_updates()
+            self.assertFalse(res_cl["committed"])
+            self.assertEqual(res_cl["added_clusters"], 0)
+            with Image.open(map_pgm) as im:
+                after_cl = np.array(im.convert("L"))
+            self.assertTrue(np.all(after_cl[10:16, 10:16] >= 230))
+
+            # High drift streak must gate static furniture commit even for valid shift
+            self.assertTrue(drv._ensure_live_env_grid(smap))
+            drv._env_log_odds[30:32, 30:42] = -3.0
+            drv._env_log_odds[30:42, 41] = -3.0
+            drv._env_log_odds[42:44, 29:41] = 3.5
+            drv._env_log_odds[32:44, 29] = 3.5
+            drv._run_max_drift_streak = 25
+            res_dg = drv.commit_furniture_updates()
+            self.assertFalse(res_dg["committed"])
+            self.assertEqual(res_dg.get("skipped_reason"), "localization_drift")
+            with Image.open(map_pgm) as im:
+                after_dg = np.array(im.convert("L"))
+            self.assertTrue(np.all(after_dg[30:42, 30:42] == 0))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_map_cleaner_preserves_solid_black_furniture_island(self):
+        smap = _make_room_with_ottoman(r0=30, r1=40, c0=30, c1=40)
+        nav_arr, _disp_arr, stats = map_cleaner.clean_occupancy_map_layers(smap["arr"])
+        self.assertEqual(stats["nested_furniture_count"], 1)
+        self.assertTrue(np.all(nav_arr[30:40, 30:40] < 230))
+
+    def test_stationary_pose_fix_drift_guard_allows_crisp_recovery_only(self):
+        smap = _make_room_with_ottoman(r0=30, r1=40, c0=30, c1=40)
+
+        def _run_fix(label: str):
+            drv = _make_driver("")
+            drv.goal_cancel_ev = threading.Event()
+            drv.snag_ev = threading.Event()
+            drv.engaged = True
+            drv.wheel_drops = False
+            drv.esp_mode = 0
+            drv.vx = 0.0
+            drv.vth = 0.0
+            drv.lds_source = "tap"
+            drv.sock = None
+            drv._wait_fresh_scan = lambda timeout=1.0: None
+            drv._last_wait_scan_fresh = True
+            drv._load_static_map = lambda: smap
+            drv.last_ranges = [1.5] * 360
+            drv._last_scan_odom = None
+            drv._last_scan_seq = 5
+            drv.amcl_pose = [1.0, 1.0, 0.0]
+            drv._laser_offset = lambda: (0.0, 0.0)
+            drv._high_err_streak = 12
+            drv._chamfer_track_step = lambda *a, **kw: {
+                "ok": True,
+                "accept": True,
+                "tier": 2,
+                "dpos": 0.70,
+                "dyaw_deg": 5.0,
+                "cur_err": 0.35,
+                "best_err": 0.04,
+                "cur_trim_err": 0.30,
+                "best_trim_err": 0.03,
+                "best_inlier": 0.80,
+                "best_x": 1.70,
+                "best_y": 1.00,
+                "best_yaw": 0.08,
+            }
+            drv._extract_chamfer_pts = lambda *a, **kw: (np.zeros(10), np.zeros(10))
+            drv._chamfer_ray_blocked_frac = lambda *a, **kw: 0.0
+            drv._set_map_pose = lambda x, y, yaw, **kw: setattr(drv, "amcl_pose", [x, y, yaw])
+            drv._clear_costmaps = lambda *a, **kw: None
+            drv._update_live_env_from_scan = lambda *a, **kw: None
+            return drv._stationary_pose_fix(label=label, wait_timeout=0.5, force_rescan=False)
+
+        r_turn = _run_fix("turn")
+        self.assertFalse(r_turn.get("ok"))
+        self.assertEqual(r_turn.get("reason"), "excessive_tier2_jump")
+
+        r_dg = _run_fix("drift_guard")
+        self.assertTrue(r_dg.get("ok"))
+        self.assertTrue(r_dg.get("accept"))
 
 
 if __name__ == "__main__":

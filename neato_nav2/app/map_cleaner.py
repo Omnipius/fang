@@ -476,9 +476,14 @@ def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tup
                     if 0 <= ny < h and 0 <= nx < w and interior_obs[ny, nx] and not vis2[ny, nx]:
                         vis2[ny, nx] = True
                         q.append((ny, nx))
-        if len(unk_pts) >= 20:
+        is_solid_furniture = (
+            (len(unk_pts) + len(occ_pts) >= 60)
+            and not any(near_ext[y, x] for y, x in occ_pts)
+        )
+        if len(unk_pts) >= 20 or is_solid_furniture:
             core = np.zeros((h, w), dtype=bool)
-            uy, ux = zip(*unk_pts)
+            src_pts = unk_pts if len(unk_pts) >= 20 else occ_pts
+            uy, ux = zip(*src_pts)
             core[list(uy), list(ux)] = True
             core = _morph(_morph(core, 1, True, False), 1, True, True)
             core = _morph(_morph(core, 1, True, True), 1, True, False)

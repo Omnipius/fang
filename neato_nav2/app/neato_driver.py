@@ -1429,11 +1429,33 @@ class NeatoDriver(Node):
                     if int(res.get("tier", 1)) >= 2 and (
                         float(res.get("dpos", 0.0)) > 0.45 or abs(float(res.get("dyaw_deg", 0.0))) > 45.0
                     ):
-                        self.get_logger().warning(
-                            f"[TURN_FIX:{label}] Rejected excessive tier=2 jump "
-                            f"(dpos={float(res.get('dpos', 0.0)):.3f}m, dyaw={float(res.get('dyaw_deg', 0.0)):+.1f}deg)"
-                        )
-                        return {"ok": False, "reason": "excessive_tier2_jump"}
+                        allow_drift_rec = False
+                        if label == "drift_guard" and int(getattr(self, "_high_err_streak", 0)) >= 6:
+                            dpos_r = float(res.get("dpos", 0.0))
+                            berr_r = float(res.get("best_err", 9.9))
+                            cerr_r = float(res.get("cur_err", 0.0))
+                            binl_r = float(res.get("best_inlier", 0.0))
+                            if dpos_r <= 1.50 and berr_r <= 0.085 and binl_r >= 0.55 and (cerr_r - berr_r) >= 0.10:
+                                pts_dg = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
+                                blk_dg = 1.0
+                                if pts_dg is not None:
+                                    blk_dg = self._chamfer_ray_blocked_frac(
+                                        smap,
+                                        pts_dg[0],
+                                        pts_dg[1],
+                                        float(res["best_x"]),
+                                        float(res["best_y"]),
+                                        float(res["best_yaw"]),
+                                        laser_x=lx_off,
+                                        laser_y=ly_off,
+                                    )
+                                allow_drift_rec = blk_dg <= 0.18
+                        if not allow_drift_rec:
+                            self.get_logger().warning(
+                                f"[TURN_FIX:{label}] Rejected excessive tier={int(res.get('tier', 2))} jump "
+                                f"(dpos={float(res.get('dpos', 0.0)):.3f}m, dyaw={float(res.get('dyaw_deg', 0.0)):+.1f}deg)"
+                            )
+                            return {"ok": False, "reason": "excessive_tier2_jump"}
                     bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
                     if scan_odom is not None:
                         self._set_map_pose(
@@ -3818,11 +3840,18 @@ class NeatoDriver(Node):
                 r = (h - 1) - int(round((float(my) - oy) / res))
                 if 0 <= r < h and 0 <= c < w and free[r, c] and not self._env_structural_mask[r, c]:
                     self._env_log_odds[r, c] = min(6.0, float(self._env_log_odds[r, c]) + 3.5)
-            new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
+            if getattr(self, "_env_interior_clearable", None) is not None:
+                new_added, new_cleared = self._compute_live_env_masks(free)
+            else:
+                new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
+                new_cleared = None
             diff_n = int(np.sum(new_added != self._env_added_mask))
             if diff_n >= 1:
                 self._env_added_mask = new_added
                 self._live_env_added_cells = int(np.sum(new_added))
+                if new_cleared is not None:
+                    self._env_cleared_mask = new_cleared
+                    self._live_env_cleared_cells = int(np.sum(new_cleared))
                 self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
                 self._env_last_save_ts = time.monotonic()
                 try:
@@ -3841,6 +3870,19 @@ class NeatoDriver(Node):
     def commit_furniture_updates(self) -> dict:
         """Commit verified session furniture updates to static maps and clear ephemeral live state."""
         res = {"committed": False, "shifted": 0, "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}
+        max_streak = int(getattr(self, "_run_max_drift_streak", 0))
+        drift_pauses = int(getattr(self, "_run_drift_pauses", 0))
+        if max_streak >= 20 or drift_pauses >= 2:
+            self.get_logger().warning(
+                f"[STATIC_FURNITURE_COMMIT] Skipped due to localization drift "
+                f"(max_streak={max_streak}, drift_pauses={drift_pauses})"
+            )
+            self._static_map_cache = None
+            self._env_base_smap = None
+            self._env_furniture_islands = None
+            self._env_reconciled_arr = None
+            self._reset_live_env()
+            return {**res, "skipped_reason": "localization_drift"}
         env_lock = getattr(self, "_env_lock", None)
         with (env_lock if env_lock is not None else nullcontext()):
             base_smap = getattr(self, "_env_base_smap", None)
@@ -3889,6 +3931,8 @@ class NeatoDriver(Node):
             self._env_removed_islands = []
             self._live_env_added_cells = 0
             self._live_env_cleared_cells = 0
+            self._run_max_drift_streak = 0
+            self._run_drift_pauses = 0
             self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
             self._live_plan_map_cache = None
             self._live_plan_map_ver = -1
@@ -4473,6 +4517,9 @@ class NeatoDriver(Node):
                         )
                         and (second_raw3 - best_raw3 >= 0.012)
                         and best_inlier3 >= max(0.55, cur_inlier + 0.15)
+                        and cls._chamfer_ray_blocked_frac(
+                            smap, rel_x, rel_y, bx3, by3, byaw3, laser_x=laser_x, laser_y=laser_y
+                        ) <= 0.18
                     ):
                         return {
                             "ok": True,
@@ -4718,7 +4765,12 @@ class NeatoDriver(Node):
                     allow_recovery = (abs_vth < (0.12 if is_stationary else 0.06)) and (
                         (time.monotonic() - self._last_reseed_ts) >= min_reseed_gap
                     )
-                    allow_global = bool(allow_recovery and self.motion_profile not in ("clean", "edge") and (int(getattr(self, "_high_err_streak", 0)) >= 8))
+                    allow_global = bool(
+                        allow_recovery
+                        and self.busy_maneuver is not None
+                        and self.motion_profile not in ("clean", "edge")
+                        and (int(getattr(self, "_high_err_streak", 0)) >= 8)
+                    )
                     lx_off, ly_off = self._laser_offset()
                     res = self._chamfer_track_step(
                         smap,
@@ -4836,6 +4888,10 @@ class NeatoDriver(Node):
                             )
                     elif res.get("ok") and float(res.get("cur_err", 0.0)) > 0.16:
                         self._high_err_streak = int(getattr(self, "_high_err_streak", 0)) + 1
+                        self._run_max_drift_streak = max(
+                            int(getattr(self, "_run_max_drift_streak", 0)),
+                            self._high_err_streak,
+                        )
                         cur_err_dg = float(res.get("cur_err", 0.0))
                         cur_trim_dg = float(res.get("cur_trim_err", cur_err_dg))
                         if (
@@ -6072,6 +6128,7 @@ class NeatoDriver(Node):
             ):
                 self._drift_fix_needed = False
                 drift_fixes += 1
+                self._run_drift_pauses = int(getattr(self, "_run_drift_pauses", 0)) + 1
                 last_drift_fix_ts = now
                 self.get_logger().warning(
                     f"[LOC_DRIFT_PAUSE] Persistent drift (streak={int(getattr(self, '_high_err_streak', 0))}, "
@@ -6109,6 +6166,20 @@ class NeatoDriver(Node):
                 progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], last_replan_ts)
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
+
+            if (
+                drift_fixes >= 3
+                and int(getattr(self, "_high_err_streak", 0)) >= 30
+                and float(getattr(self, "_last_chamfer_err", 0.0)) >= 0.25
+                and self.motion_profile in ("clean", "edge")
+            ):
+                self._send_line("#STOP_WHEELS")
+                self.last_error = "Localization drift unrecoverable"
+                self.get_logger().warning(
+                    f"[LOC_DRIFT_ABORT] Unrecoverable drift (streak={int(getattr(self, '_high_err_streak', 0))}, "
+                    f"err={float(getattr(self, '_last_chamfer_err', 0.0)):.3f}m, pauses={drift_fixes}) -> aborting safely"
+                )
+                return GoalStatus.STATUS_ABORTED
 
             if (
                 pts
@@ -6991,7 +7062,7 @@ class NeatoDriver(Node):
                     if m is None or not m["fit_ok"] or m["d_wall"] is None:
                         break
                     y_err = m["d_wall"] - eff_target
-                    if not (0.18 <= m["d_wall"] <= 0.75 and abs(y_err) > 0.014):
+                    if not (0.18 <= m["d_wall"] <= 0.75 and abs(y_err) > 0.025):
                         break
                     m = self._dock_sidestep_and_trim(m, y_err, max_step_m=0.35)
                 if _dock_aborted():

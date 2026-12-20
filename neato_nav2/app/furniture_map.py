@@ -61,6 +61,16 @@ def _extract_boundary_cells(cells: np.ndarray, h: int, w: int) -> np.ndarray:
     return cells[is_bnd]
 
 
+def _neighbors_8(cr: int, cc: int, h: int, w: int):
+    for dr in (-1, 0, 1):
+        nr = cr + dr
+        if 0 <= nr < h:
+            for dc in (-1, 0, 1):
+                nc = cc + dc
+                if (dr != 0 or dc != 0) and 0 <= nc < w:
+                    yield nr, nc
+
+
 def _collect_component(
     solid: np.ndarray, vis: np.ndarray, near_ext: np.ndarray, r0: int, c0: int
 ) -> tuple:
@@ -73,23 +83,15 @@ def _collect_component(
     while q:
         cr, cc = q.popleft()
         comp.append((cr, cc))
-        if near_ext[cr, cc]:
-            touches_ext = True
-        for dr in (-1, 0, 1):
-            nr = cr + dr
-            if nr < 0 or nr >= h:
-                continue
-            for dc in (-1, 0, 1):
-                if dr == 0 and dc == 0:
-                    continue
-                nc = cc + dc
-                if 0 <= nc < w and solid[nr, nc] and not vis[nr, nc]:
-                    vis[nr, nc] = True
-                    q.append((nr, nc))
+        touches_ext = touches_ext or bool(near_ext[cr, cc])
+        for nr, nc in _neighbors_8(cr, cc, h, w):
+            if solid[nr, nc] and not vis[nr, nc]:
+                vis[nr, nc] = True
+                q.append((nr, nc))
     return comp, touches_ext
 
 
-def extract_furniture_islands(smap: dict, min_cells: int = 12, max_cells: int = 700) -> list:
+def extract_furniture_islands(smap: dict, min_cells: int = 20, max_cells: int = 700) -> list:
     """Extract interior movable furniture islands from a static map dictionary."""
     occ = smap.get("occ")
     free = smap.get("free")
@@ -134,13 +136,64 @@ def _has_local_evidence(
     return bool(np.any(hit_mask[r0:r1, c0:c1]) or np.any(free_mask[r0:r1, c0:c1]))
 
 
+def _paint_canonical_island(arr: np.ndarray, cells: np.ndarray, boundary: np.ndarray):
+    """Paint a furniture island in canonical map format: 205 interior + 1-cell 0 border."""
+    arr[cells[:, 0], cells[:, 1]] = 205
+    if boundary is not None and len(boundary) > 0:
+        arr[boundary[:, 0], boundary[:, 1]] = 0
+
+
+def _eval_shift_candidate(
+    dr: int,
+    dc: int,
+    rs: np.ndarray,
+    cs: np.ndarray,
+    br: np.ndarray,
+    bc: np.ndarray,
+    hit_mask: np.ndarray,
+    hit_near: np.ndarray,
+    free_mask: np.ndarray,
+    structural_mask: np.ndarray,
+    min_nh: int,
+    max_fc: int,
+):
+    srs, scs = rs + dr, cs + dc
+    if np.any(structural_mask[srs, scs]):
+        return None
+    fc = int(np.sum(free_mask[srs, scs]))
+    if fc > max_fc:
+        return None
+    sbr, sbc = br + dr, bc + dc
+    nh = int(np.sum(hit_near[sbr, sbc]))
+    if nh < min_nh:
+        return None
+    eh = int(np.sum(hit_mask[sbr, sbc]))
+    score = 1.5 * nh + 0.5 * eh - 2.5 * fc - 0.15 * (abs(dr) + abs(dc))
+    return (dr, dc, score, nh, fc)
+
+
+def _shift_bounds(rs: np.ndarray, cs: np.ndarray, h: int, w: int, max_shift: int) -> tuple:
+    r_lo = max(-max_shift, -int(np.min(rs)))
+    r_hi = min(max_shift, (h - 1) - int(np.max(rs)))
+    c_lo = max(-max_shift, -int(np.min(cs)))
+    c_hi = min(max_shift, (w - 1) - int(np.max(cs)))
+    return r_lo, r_hi, c_lo, c_hi
+
+
+def _accept_shift(bdr: int, bdc: int, gain: float, min_gain: float, fc_0: int, bnh: int, near_0: int) -> bool:
+    if (bdr, bdc) == (0, 0) or gain < float(min_gain):
+        return False
+    return not (fc_0 < 2 and bnh < near_0 + 5)
+
+
 def match_island_shift(
     island: dict,
     hit_mask: np.ndarray,
     hit_near: np.ndarray,
     free_mask: np.ndarray,
     structural_mask: np.ndarray,
-    max_shift: int = 8,
+    max_shift: int = 5,
+    min_gain: float = 6.0,
 ) -> tuple:
     """Find best rigid integer translation (dr, dc) explaining live observations."""
     cells = island["cells"]
@@ -149,57 +202,37 @@ def match_island_shift(
     h, w = hit_mask.shape
     rs, cs = cells[:, 0], cells[:, 1]
     br, bc = island["boundary"][:, 0], island["boundary"][:, 1]
-    area = int(island["area"])
-    min_r, max_r = int(np.min(rs)), int(np.max(rs))
-    min_c, max_c = int(np.min(cs)), int(np.max(cs))
 
     exact_0 = int(np.sum(hit_mask[br, bc]))
     near_0 = int(np.sum(hit_near[br, bc]))
     fc_0 = int(np.sum(free_mask[rs, cs]))
     score_0 = 1.5 * near_0 + 0.5 * exact_0 - 2.5 * fc_0
 
-    min_nh = max(4, int(0.12 * len(br)))
-    max_fc = max(2, int(0.08 * area))
+    min_nh = max(6, int(0.18 * len(br)))
+    max_fc = max(2, int(0.08 * int(island["area"])))
     best = (0, 0, score_0, near_0, fc_0)
 
-    for dr in range(-max_shift, max_shift + 1):
-        if min_r + dr < 0 or max_r + dr >= h:
-            continue
-        srs = rs + dr
-        sbr = br + dr
-        for dc in range(-max_shift, max_shift + 1):
-            if (dr == 0 and dc == 0) or min_c + dc < 0 or max_c + dc >= w:
+    r_lo, r_hi, c_lo, c_hi = _shift_bounds(rs, cs, h, w, max_shift)
+    for dr in range(r_lo, r_hi + 1):
+        for dc in range(c_lo, c_hi + 1):
+            if dr == 0 and dc == 0:
                 continue
-            scs = cs + dc
-            if np.any(structural_mask[srs, scs]):
-                continue
-            fc = int(np.sum(free_mask[srs, scs]))
-            if fc > max_fc:
-                continue
-            sbc = bc + dc
-            nh = int(np.sum(hit_near[sbr, sbc]))
-            if nh < min_nh:
-                continue
-            eh = int(np.sum(hit_mask[sbr, sbc]))
-            score = 1.5 * nh + 0.5 * eh - 2.5 * fc - 0.15 * (abs(dr) + abs(dc))
-            if score > best[2]:
-                best = (dr, dc, score, nh, fc)
+            cand = _eval_shift_candidate(
+                dr, dc, rs, cs, br, bc, hit_mask, hit_near, free_mask, structural_mask, min_nh, max_fc
+            )
+            if cand is not None and cand[2] > best[2]:
+                best = cand
 
     bdr, bdc, bscore, bnh, bfc = best
     gain = float(bscore - score_0)
-    if (bdr, bdc) == (0, 0):
-        return (0, 0, 0.0, near_0, fc_0)
-    if gain < 4.0 or (fc_0 < 2 and bnh < near_0 + 4):
+    if not _accept_shift(bdr, bdc, gain, min_gain, fc_0, bnh, near_0):
         return (0, 0, 0.0, near_0, fc_0)
     return (int(bdr), int(bdc), gain, int(bnh), int(bfc))
 
 
 def is_island_removed(island: dict, hit_near: np.ndarray, free_mask: np.ndarray) -> bool:
-    """True if through-rays prove the static island is gone with almost no live hits."""
-    rs, cs = island["cells"][:, 0], island["cells"][:, 1]
-    if int(np.sum(hit_near[rs, cs])) > 1:
-        return False
-    return int(np.sum(free_mask[rs, cs])) >= max(4, int(0.45 * int(island["area"])))
+    """Disabled by policy: static furniture islands are shifted, never deleted."""
+    return False
 
 
 def _base_array(smap: dict) -> np.ndarray:
@@ -215,6 +248,55 @@ def _wall_add_guard(structural_mask: np.ndarray, occ_structural, free_wall: np.n
     return structural_mask
 
 
+def _collect_shifted_islands(
+    islands: list,
+    hit_mask: np.ndarray,
+    hit_near: np.ndarray,
+    free_mask: np.ndarray,
+    structural_mask: np.ndarray,
+    h: int,
+    w: int,
+    max_shift: int = 5,
+    min_gain: float = 6.0,
+) -> tuple:
+    """Match non-overlapping rigid island shifts; returns (shifted, protected, shifted_occ, absorbed)."""
+    shifted = []
+    protected = np.zeros((h, w), dtype=bool)
+    shifted_occ = np.zeros((h, w), dtype=bool)
+    absorbed = np.zeros((h, w), dtype=bool)
+    occupied_by_shifted = np.zeros((h, w), dtype=bool)
+
+    for island in islands:
+        r0, c0 = island["cells"][:, 0], island["cells"][:, 1]
+        dr, dc, gain, _, _ = match_island_shift(
+            island, hit_mask, hit_near, free_mask, structural_mask,
+            max_shift=max_shift, min_gain=min_gain,
+        )
+        r1, c1 = r0 + dr, c0 + dc
+        if (dr, dc) != (0, 0) and not np.any(occupied_by_shifted[r1, c1]):
+            new_cells = np.column_stack([r1, c1])
+            bnd = island["boundary"]
+            new_bnd = np.column_stack([bnd[:, 0] + dr, bnd[:, 1] + dc])
+            occupied_by_shifted[r1, c1] = True
+            protected[r1, c1] = True
+            shifted_occ[r1, c1] = True
+            halo = np.zeros((h, w), dtype=bool)
+            halo[r1, c1] = True
+            absorbed |= dilate_8(halo, 1)
+            shifted.append({
+                "id": island["id"],
+                "dr": int(dr),
+                "dc": int(dc),
+                "gain": float(gain),
+                "old_cells": island["cells"],
+                "new_cells": new_cells,
+                "new_boundary": new_bnd,
+            })
+        else:
+            protected[r0, c0] = True
+    return shifted, protected, shifted_occ, absorbed
+
+
 def reconcile_furniture_map(
     smap: dict,
     islands: list,
@@ -224,8 +306,10 @@ def reconcile_furniture_map(
     interior_clearable: np.ndarray,
     wall_clearable=None,
     wall_unk=None,
+    max_shift: int = 5,
+    min_gain: float = 6.0,
 ) -> dict:
-    """Reconcile static furniture islands against live log-odds without bloating."""
+    """Reconcile static furniture islands against live log-odds without deleting or bloating."""
     h, w = int(smap["h"]), int(smap["w"])
     hit_mask = log_odds >= 2.2
     hit_near = dilate_8(hit_mask, 1)
@@ -234,39 +318,20 @@ def reconcile_furniture_map(
     free_mask = free_int | free_wall
 
     out_arr = _base_array(smap)
-    absorbed_hits = np.zeros((h, w), dtype=bool)
-    shifted_occ = np.zeros((h, w), dtype=bool)
-    shifted_islands = []
-    removed_islands = []
+    shifted, protected, shifted_occ, absorbed_hits = _collect_shifted_islands(
+        islands, hit_mask, hit_near, free_mask, structural_mask, h, w,
+        max_shift=max_shift, min_gain=min_gain,
+    )
 
-    for island in islands:
-        r0, c0 = island["cells"][:, 0], island["cells"][:, 1]
-        dr, dc, _, _, _ = match_island_shift(island, hit_mask, hit_near, free_mask, structural_mask)
-        if (dr, dc) != (0, 0):
-            r1, c1 = r0 + dr, c0 + dc
-            out_arr[r0, c0] = 254
-            out_arr[r1, c1] = 0
-            shifted_occ[r1, c1] = True
-            halo = np.zeros((h, w), dtype=bool)
-            halo[r1, c1] = True
-            absorbed_hits |= dilate_8(halo, 1)
-            shifted_islands.append({
-                "id": island["id"],
-                "dr": int(dr),
-                "dc": int(dc),
-                "old_cells": island["cells"],
-                "new_cells": np.column_stack([r1, c1]),
-            })
-        elif is_island_removed(island, hit_near, free_mask):
-            out_arr[r0, c0] = 254
-            removed_islands.append({"id": island["id"], "cells": island["cells"]})
-        else:
-            clr_i = free_int[r0, c0]
-            if np.any(clr_i):
-                out_arr[r0[clr_i], c0[clr_i]] = 254
+    # Two-pass canonical update: clear all vacated footprints first, then paint shifted islands
+    for sh in shifted:
+        ro, co = sh["old_cells"][:, 0], sh["old_cells"][:, 1]
+        out_arr[ro, co] = 254
+    for sh in shifted:
+        _paint_canonical_island(out_arr, sh["new_cells"], sh["new_boundary"])
 
-    out_arr[free_int & (~shifted_occ)] = 254
-    out_arr[free_wall] = 254
+    out_arr[free_int & (~protected)] = 254
+    out_arr[free_wall & (~protected)] = 254
 
     guard = _wall_add_guard(structural_mask, occ_structural, free_wall)
     extra_added = (~guard) & smap["free"] & hit_mask & (~absorbed_hits)
@@ -282,47 +347,10 @@ def reconcile_furniture_map(
         "added_mask": added_mask,
         "cleared_mask": cleared_mask,
         "shifted_occ": shifted_occ,
-        "shifted_islands": shifted_islands,
-        "removed_islands": removed_islands,
+        "shifted_islands": shifted,
+        "removed_islands": [],
         "absorbed_hits": absorbed_hits,
     }
-
-
-def _find_persistent_new_clusters(
-    cand_mask: np.ndarray, log_odds: np.ndarray, min_cells: int = 20, min_mean_lo: float = 3.8
-) -> list:
-    """Find 5x5-connected high-confidence new furniture clusters eligible for static commit."""
-    if not np.any(cand_mask):
-        return []
-    h, w = cand_mask.shape
-    vis = np.zeros((h, w), dtype=bool)
-    clusters = []
-    ys, xs = np.where(cand_mask)
-    for r0, c0 in zip(ys.tolist(), xs.tolist()):
-        if vis[r0, c0]:
-            continue
-        comp = []
-        q = deque([(int(r0), int(c0))])
-        vis[r0, c0] = True
-        while q:
-            cr, cc = q.popleft()
-            comp.append((cr, cc))
-            for dr in (-2, -1, 0, 1, 2):
-                nr = cr + dr
-                if nr < 0 or nr >= h:
-                    continue
-                for dc in (-2, -1, 0, 1, 2):
-                    if dr == 0 and dc == 0:
-                        continue
-                    nc = cc + dc
-                    if 0 <= nc < w and cand_mask[nr, nc] and not vis[nr, nc]:
-                        vis[nr, nc] = True
-                        q.append((nr, nc))
-        if len(comp) >= min_cells:
-            arr_c = np.asarray(comp, dtype=np.int32)
-            if float(np.mean(log_odds[arr_c[:, 0], arr_c[:, 1]])) >= min_mean_lo:
-                clusters.append(arr_c)
-    return clusters
 
 
 def _atomic_save_pgm(path: str, arr: np.ndarray):
@@ -331,28 +359,39 @@ def _atomic_save_pgm(path: str, arr: np.ndarray):
     os.replace(tmp, path)
 
 
-def _apply_commit_edits(arr: np.ndarray, shifted: list, removed: list, clusters: list, alc_clr, rev_hits):
-    changed = False
+def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
+    if not shifted:
+        return False
     for sh in shifted:
         ro, co = sh["old_cells"][:, 0], sh["old_cells"][:, 1]
-        rn, cn = sh["new_cells"][:, 0], sh["new_cells"][:, 1]
         arr[ro, co] = 254
-        arr[rn, cn] = 0
-        changed = True
-    for rm in removed:
-        rr, cc = rm["cells"][:, 0], rm["cells"][:, 1]
-        arr[rr, cc] = 254
-        changed = True
-    for cl in clusters:
-        arr[cl[:, 0], cl[:, 1]] = 0
-        changed = True
-    if alc_clr is not None and np.any(alc_clr):
-        arr[alc_clr] = 254
-        changed = True
-    if rev_hits is not None and np.any(rev_hits):
-        arr[rev_hits] = 0
-        changed = True
-    return changed
+    for sh in shifted:
+        _paint_canonical_island(arr, sh["new_cells"], sh["new_boundary"])
+    return True
+
+
+def _commit_target_paths(map_pgm: str, display_pgm: str) -> list:
+    targets = [p for p in (map_pgm, display_pgm) if p]
+    dedup = list(dict.fromkeys(targets))
+    if map_pgm == "/data/maps/map.pgm" and os.path.isdir("/homeassistant/neato_nav2"):
+        for name in ("map.pgm", "map_display.pgm"):
+            mirror = os.path.join("/homeassistant/neato_nav2", name)
+            if mirror not in dedup:
+                dedup.append(mirror)
+    return dedup
+
+
+def _commit_single_target(path: str, map_pgm: str, expected_shape: tuple, shifted: list) -> bool:
+    src = path if os.path.exists(path) else (map_pgm if os.path.exists(map_pgm) else None)
+    if not src:
+        return False
+    with open(src, "rb") as _fp:
+        with Image.open(_fp) as im:
+            cur_arr = np.array(im.convert("L"), dtype=np.uint8, copy=True)
+    if cur_arr.shape != expected_shape or not _apply_commit_edits(cur_arr, shifted):
+        return False
+    _atomic_save_pgm(path, cur_arr)
+    return True
 
 
 def commit_furniture_updates_to_static(
@@ -367,62 +406,26 @@ def commit_furniture_updates_to_static(
     wall_clearable=None,
     wall_unk=None,
 ) -> dict:
-    """Commit verified shifted, removed, and persistent new furniture updates to static maps."""
+    """Commit verified rigid shifts of existing furniture islands to canonical static maps."""
     rec = reconcile_furniture_map(
         smap, islands, log_odds, structural_mask, occ_structural,
         interior_clearable, wall_clearable=wall_clearable, wall_unk=wall_unk,
+        max_shift=5, min_gain=8.0,
     )
     shifted = rec["shifted_islands"]
-    removed = rec["removed_islands"]
-    absorbed = rec["absorbed_hits"]
-    free_wall = (wall_clearable & (log_odds <= -2.6)) if wall_clearable is not None else np.zeros_like(interior_clearable)
-    guard = _wall_add_guard(structural_mask, occ_structural, free_wall)
-
-    new_cand = smap["free"] & (~guard) & (~absorbed) & (log_odds >= 3.2)
-    clusters = _find_persistent_new_clusters(new_cand, log_odds, min_cells=20, min_mean_lo=3.8)
-
-    alc_clr = None
-    rev_hits = None
-    n_alc = 0
-    if wall_clearable is not None:
-        raw_alc = wall_clearable & (log_odds <= -3.2)
-        n_alc = int(np.sum(raw_alc))
-        if n_alc >= 6:
-            alc_clr = raw_alc
-            if wall_unk is not None:
-                rev_hits = wall_unk & dilate_8(alc_clr, 2) & (log_odds >= 3.2)
-        else:
-            n_alc = 0
-
-    if not (shifted or removed or clusters or n_alc):
+    if not shifted:
         return {"committed": False, "shifted": 0, "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}
 
-    targets = [map_pgm]
-    if display_pgm and os.path.exists(display_pgm):
-        targets.append(display_pgm)
-    if map_pgm == "/data/maps/map.pgm" and os.path.isdir("/homeassistant/neato_nav2"):
-        for name in ("map.pgm", "map_display.pgm"):
-            mirror = os.path.join("/homeassistant/neato_nav2", name)
-            if os.path.exists(mirror):
-                targets.append(mirror)
-
+    expected_shape = (int(smap["h"]), int(smap["w"]))
     changed_any = False
-    for path in targets:
-        if not path or not os.path.exists(path):
-            continue
-        with open(path, "rb") as _fp:
-            with Image.open(_fp) as im:
-                cur_arr = np.array(im.convert("L"), dtype=np.uint8, copy=True)
-        if cur_arr.shape != (int(smap["h"]), int(smap["w"])):
-            continue
-        if _apply_commit_edits(cur_arr, shifted, removed, clusters, alc_clr, rev_hits):
-            _atomic_save_pgm(path, cur_arr)
+    for path in _commit_target_paths(map_pgm, display_pgm):
+        if _commit_single_target(path, map_pgm, expected_shape, shifted):
             changed_any = True
 
     return {
         "committed": changed_any,
         "shifted": len(shifted),
-        "removed": len(removed),
-        "added_clusters": len(clusters),
-        "cleared_alcove_cells": n_alc,
+        "removed": 0,
+        "added_clusters": 0,
+        "cleared_alcove_cells": 0,
     }
