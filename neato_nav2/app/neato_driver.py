@@ -3645,11 +3645,7 @@ class NeatoDriver(Node):
                 self._env_last_save_ts = now_m
                 try:
                     self._persist_live_env_unlocked(smap)
-                    should_sync_nav2 = (
-                        force_save
-                        or (getattr(self, "nav_state", "") != "navigating" and (now_m - last_nav2_sync_ts) >= 20.0)
-                        or (diff_n >= 20 and (now_m - last_nav2_sync_ts) >= 35.0)
-                    )
+                    should_sync_nav2 = force_save or ((now_m - last_nav2_sync_ts) >= 15.0)
                     if should_sync_nav2:
                         self._env_last_nav2_sync_ts = now_m
                         self._sync_nav2_live_map_async(self._env_yaml_path())
@@ -3660,6 +3656,13 @@ class NeatoDriver(Node):
                 except Exception as exc:
                     self.get_logger().warning(f"Live env save failed: {exc}")
                 return True
+            if (
+                int(getattr(self, "_live_env_version", 0)) > int(getattr(self, "_nav2_live_map_ver", -1))
+                and (now_m - last_nav2_sync_ts) >= 15.0
+                and os.path.exists(self._env_yaml_path())
+            ):
+                self._env_last_nav2_sync_ts = now_m
+                self._sync_nav2_live_map_async(self._env_yaml_path())
             return False
 
     def _stamp_live_env_obstacle(self, pts: list) -> bool:
@@ -3692,6 +3695,8 @@ class NeatoDriver(Node):
                 self._env_last_save_ts = time.monotonic()
                 try:
                     self._persist_live_env_unlocked(smap)
+                    self._env_last_nav2_sync_ts = time.monotonic()
+                    self._sync_nav2_live_map_async(self._env_yaml_path())
                     self.get_logger().info(
                         f"[LIVE_ENV] Stamped bumper obstacle in live map v{self._live_env_version}: "
                         f"+{self._live_env_added_cells} occ cells"
@@ -5425,6 +5430,24 @@ class NeatoDriver(Node):
         )
         return ahead_max_perp > (cur_perp + float(margin_m))
 
+    @staticmethod
+    def _path_initial_heading(pts: list, rx: float, ry: float, min_step_m: float = 0.25):
+        """Unit heading vector along initial segment of pts starting from (rx, ry)."""
+        if not pts:
+            return None
+        chosen = None
+        for px, py in pts:
+            if math.hypot(float(px) - rx, float(py) - ry) >= min_step_m:
+                chosen = (float(px), float(py))
+                break
+        if chosen is None:
+            chosen = (float(pts[-1][0]), float(pts[-1][1]))
+        dx, dy = chosen[0] - rx, chosen[1] - ry
+        d = math.hypot(dx, dy)
+        if d < 0.05:
+            return None
+        return (dx / d, dy / d)
+
     def execute_path_goal(
         self,
         x: float,
@@ -5505,6 +5528,9 @@ class NeatoDriver(Node):
         last_path_was_rejoin = False
         last_scan_check_ts = self._last_scan_ts
         proactive_blk_streak = 0
+        proactive_replans = 0
+        proactive_reversals = 0
+        proactive_best_dist = dist_start
         progress_anchor = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], time.monotonic())
         uart_rec_count = 0
         drift_fixes = 0
@@ -5683,6 +5709,9 @@ class NeatoDriver(Node):
                 if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
                     self._send_line(f"#EDGE_HOLD {self._edge_hold_next_m:.2f}")
                     self._edge_hold_next_m = 0.0
+                if abort_check():
+                    self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
+                    return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
@@ -5741,6 +5770,9 @@ class NeatoDriver(Node):
                 if self.motion_profile == "edge" and getattr(self, "_edge_hold_next_m", 0.0) > 0.0:
                     self._send_line(f"#EDGE_HOLD {self._edge_hold_next_m:.2f}")
                     self._edge_hold_next_m = 0.0
+                if abort_check():
+                    self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
+                    return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                 self._send_path_to_esp(pts, yaw, has_yaw)
                 continue
 
@@ -5859,7 +5891,36 @@ class NeatoDriver(Node):
                 else:
                     proactive_blk_streak = 0
                 if blocked and (proactive_blk_streak >= 2 or (blk_d <= 0.65 and n_hits >= 5)):
+                    if (
+                        int(getattr(self, "_live_env_version", 0)) > int(getattr(self, "_nav2_live_map_ver", -1))
+                        and os.path.exists(self._env_yaml_path())
+                    ):
+                        self._env_last_nav2_sync_ts = now
+                        self._sync_nav2_live_map_async(self._env_yaml_path())
                     pts2 = self._compute_global_path(x, y, yaw)
+                    if pts2:
+                        old_dir = self._path_initial_heading(pts, self.amcl_pose[0], self.amcl_pose[1])
+                        new_dir = self._path_initial_heading(pts2, self.amcl_pose[0], self.amcl_pose[1])
+                        is_reversal = bool(old_dir and new_dir and (old_dir[0] * new_dir[0] + old_dir[1] * new_dir[1]) < -0.35)
+                        made_progress = dist_goal < (proactive_best_dist - 0.25)
+                        if made_progress:
+                            proactive_best_dist = dist_goal
+                            proactive_replans = 0
+                            if not is_reversal:
+                                proactive_reversals = 0
+                        else:
+                            proactive_replans += 1
+                        if is_reversal:
+                            proactive_reversals += 1
+                        if proactive_reversals >= 2 or proactive_replans >= 5:
+                            self.get_logger().warning(
+                                f"[PROACTIVE_OSCILLATION] Replan oscillation / no progress toward ({x:.2f},{y:.2f}) "
+                                f"(replans={proactive_replans}, flips={proactive_reversals}, dist={dist_goal:.2f}m, best={proactive_best_dist:.2f}m) "
+                                f"-> aborting unreachable wp"
+                            )
+                            self._send_line("#STOP_WHEELS")
+                            self.last_error = f"Proactive replan oscillation / no path around obstacle to ({x:.2f}, {y:.2f})"
+                            return GoalStatus.STATUS_ABORTED
                     pts2_clear = bool(pts2) and not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
                     pts2_detour = bool(pts2) and any(
                         self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:14]
@@ -5889,6 +5950,9 @@ class NeatoDriver(Node):
                         last_replan_ts = now
                         last_evt_rejoin_guard = now + (1.0 if self.motion_profile == "edge" else 4.5)
                         detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
+                        if abort_check():
+                            self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
+                            return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                         self._send_path_to_esp(pts, yaw, has_yaw)
                         continue
                     elif not pts2:
@@ -5909,6 +5973,9 @@ class NeatoDriver(Node):
                             last_replan_ts = now
                             last_evt_rejoin_guard = now + (1.0 if self.motion_profile == "edge" else 4.5)
                             detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
+                            if abort_check():
+                                self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
+                                return GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED
                             self._send_path_to_esp(pts, yaw, has_yaw)
                             continue
                         self.get_logger().warning(

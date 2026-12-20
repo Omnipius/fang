@@ -1645,9 +1645,11 @@ class CleanMissionRunner:
         self, target_wp: dict, nav_status: str, driver_last_error: str
     ) -> bool:
         """True if a failed edge waypoint is still open on the live map and no route failure was proven."""
-        if not target_wp or nav_status in ("done:4", "cancelled", "fault"):
+        if not target_wp or nav_status in ("done:4", "cancelled", "fault", "timeout"):
             return False
-        if self._edge_waypoints_blocked_by_live_env([target_wp]):
+        if self._edge_waypoints_blocked_by_live_env([target_wp]) or self._waypoint_blocked_by_live_env(
+            target_wp, clearance_m=0.18
+        ):
             return False
         err_l = str(driver_last_error or "").lower()
         unreachable_markers = (
@@ -1656,6 +1658,8 @@ class CleanMissionRunner:
             "no bypass path",
             "no path",
             "unable to recover",
+            "oscillation",
+            "timed out",
         )
         if any(m in err_l for m in unreachable_markers):
             return False

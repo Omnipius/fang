@@ -784,8 +784,14 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         wp = {"x": 4.74, "y": 19.29, "yaw": 1.57, "corner": "inside"}
 
         runner._edge_waypoints_blocked_by_live_env = lambda wps: False
+        runner._waypoint_blocked_by_live_env = lambda wp, clearance_m=0.18: False
         self.assertTrue(runner._should_retry_edge_waypoint_via_live_map(wp, "done:6", "Too many recoveries during path"))
-        self.assertTrue(runner._should_retry_edge_waypoint_via_live_map(wp, "timeout", ""))
+        self.assertFalse(runner._should_retry_edge_waypoint_via_live_map(wp, "timeout", ""))
+        self.assertFalse(
+            runner._should_retry_edge_waypoint_via_live_map(
+                wp, "done:6", "Proactive replan oscillation / no path around obstacle to (4.74, 17.26)"
+            )
+        )
         self.assertFalse(
             runner._should_retry_edge_waypoint_via_live_map(
                 wp, "done:6", "ComputePathToPose found no path to (4.74, 19.29) after recovery"
@@ -915,6 +921,156 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         drv._load_static_map = lambda: open_map
         pts_ok = neato_driver.NeatoDriver._build_stripe_line_path(drv, (0.16, 19.05), (0.16, 17.78), min_wall_d=0.19)
         self.assertTrue(pts_ok)
+
+    def test_proactive_replan_aborts_on_heading_reversal_oscillation(self):
+        drv = _make_driver()
+        drv.amcl_pose = [4.00, 18.00, 0.0]
+        drv._last_scan_ts = time.monotonic() + 1.0
+        drv._last_telem_ts = time.monotonic()
+        drv._build_stripe_line_path = lambda *a, **k: []
+
+        # Start going east (+x), flip 1 goes west (-x, allowed), flip 2 goes east (+x, aborts)
+        east_path = [(4.00, 18.00), (4.35, 18.05), (4.65, 17.80), (4.74, 17.26)]
+        west_path = [(4.00, 18.00), (3.65, 17.95), (3.55, 17.50), (4.74, 17.26)]
+        drv._plan_with_recovery = lambda *a, **k: east_path
+        plan_seq = [west_path, east_path]
+        plan_calls = [0]
+
+        def _mock_compute(*a, **k):
+            p = plan_seq[min(plan_calls[0], len(plan_seq) - 1)]
+            plan_calls[0] += 1
+            return p
+
+        drv._compute_global_path = _mock_compute
+        drv._path_blocked_by_scan = lambda pts, lookahead_m=1.1: (
+            (True, 0.45, 8) if lookahead_m < 1.0 else (False, 0.0, 0)
+        )
+        sent = []
+        drv._send_path_to_esp = lambda pts, yaw, has_yaw: sent.append(pts)
+        orig_wait = drv.reached_ev.wait
+
+        def _step_wait(timeout=0.35):
+            drv._last_telem_ts = time.monotonic()
+            drv._last_scan_ts = time.monotonic() + 1.0
+            return orig_wait(timeout=0.05)
+
+        drv.reached_ev.wait = _step_wait
+        st = drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=20.0)
+        self.assertEqual(st, GoalStatus.STATUS_ABORTED)
+        self.assertIn("oscillation", drv.last_error.lower())
+        self.assertIn("no path", drv.last_error.lower())
+        self.assertEqual(plan_calls[0], 2, f"Expected 1st reversal allowed & 2nd abort: {plan_calls[0]}")
+        self.assertEqual(len(sent), 2, f"Expected initial + 1st reversal only, got {len(sent)}")
+
+    def test_proactive_replan_aborts_after_no_progress_replan_budget(self):
+        drv = _make_driver()
+        drv.amcl_pose = [3.50, 17.50, 1.57]
+        drv._last_scan_ts = time.monotonic() + 1.0
+        drv._last_telem_ts = time.monotonic()
+        drv._build_stripe_line_path = lambda *a, **k: []
+
+        # Non-reversing detours; progress >= 0.25m on call 2 resets the budget, then 5 more without progress abort
+        p_init = [(3.50, 17.50), (3.50, 17.90), (4.00, 18.10), (4.74, 17.26)]
+        p_detour = [(3.50, 17.50), (3.62, 17.90), (4.10, 18.10), (4.74, 17.26)]
+        drv._plan_with_recovery = lambda *a, **k: p_init
+        plan_calls = [0]
+
+        def _mock_compute(*a, **k):
+            plan_calls[0] += 1
+            if plan_calls[0] == 2:
+                # Next loop starts closer by >0.25m, resetting the no-progress budget
+                drv.amcl_pose = [4.00, 17.85, 0.0]
+                return [(4.00, 17.85), (4.35, 17.95), (4.74, 17.26)]
+            if plan_calls[0] >= 3:
+                return [(4.00, 17.85), (4.30, 18.02), (4.74, 17.26)]
+            return p_detour
+
+        drv._compute_global_path = _mock_compute
+        drv._path_blocked_by_scan = lambda pts, lookahead_m=1.1: (
+            (True, 0.45, 8) if lookahead_m < 1.0 else (False, 0.0, 0)
+        )
+        sent = []
+        drv._send_path_to_esp = lambda pts, yaw, has_yaw: sent.append(pts)
+        orig_wait = drv.reached_ev.wait
+
+        def _step_wait(timeout=0.35):
+            drv._last_telem_ts = time.monotonic()
+            drv._last_scan_ts = time.monotonic() + 1.0
+            return orig_wait(timeout=0.05)
+
+        drv.reached_ev.wait = _step_wait
+        st = drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=45.0)
+        self.assertEqual(st, GoalStatus.STATUS_ABORTED)
+        self.assertIn("oscillation", drv.last_error.lower())
+        # Call 1 & 2 (before loop sees moved pose): no progress (replans=1,2);
+        # Call 3 (loop dist_goal dropped >=0.25m): resets to 0; Calls 4..8 (5 no-progress -> abort on 8)
+        self.assertEqual(plan_calls[0], 8, f"Expected progress reset then 5 no-progress abort, got {plan_calls[0]}")
+
+    def test_live_env_catches_up_skipped_nav2_map_sync(self):
+        import tempfile, shutil
+        from PIL import Image
+        tmp = tempfile.mkdtemp(prefix="neato_env_catchup_")
+        try:
+            drv = _make_driver()
+            drv._env_lock = threading.Lock()
+            drv._env_log_odds = None
+            drv._env_structural_mask = None
+            drv._env_occ_structural = None
+            drv._env_wall_unk = None
+            drv._env_wall_clearable = None
+            drv._env_interior_clearable = None
+            drv._env_added_mask = None
+            drv._env_cleared_mask = None
+            drv._live_env_version = 0
+            drv._live_env_added_cells = 0
+            drv._live_env_cleared_cells = 0
+            drv.map_pgm_path = os.path.join(tmp, "map.pgm")
+            h, w = 40, 40
+            arr = np.full((h, w), 254, dtype=np.uint8)
+            arr[0, :] = 0
+            arr[-1, :] = 0
+            arr[:, 0] = 0
+            arr[:, -1] = 0
+            Image.fromarray(arr, mode="L").save(drv.map_pgm_path)
+            with open(os.path.join(tmp, "map.yaml"), "w", encoding="utf-8") as yf:
+                yf.write("image: map.pgm\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\n")
+            occ = arr < 100
+            free = arr >= 230
+            smap = {
+                "arr": arr,
+                "pgm_path": drv.map_pgm_path,
+                "occ": occ,
+                "free": free,
+                "dist_map": neato_driver.NeatoDriver._compute_dist_map(occ, 0.05),
+                "res": 0.05,
+                "ox": 0.0,
+                "oy": 0.0,
+                "h": h,
+                "w": w,
+            }
+            synced = []
+            drv._sync_nav2_live_map_async = lambda p, force=False: synced.append((p, force))
+            drv.nav_state = "navigating"
+            drv._nav2_live_map_ver = 0
+            sc = [float("inf")] * 360
+            for dg in range(10, 45):
+                sc[dg] = 0.70
+            # First save inside 15s Nav2 sync cooldown skips sync
+            drv._env_last_save_ts = time.monotonic() - 20.0
+            drv._env_last_nav2_sync_ts = time.monotonic()
+            for _ in range(3):
+                drv._update_live_env_from_scan(smap, sc, 0.50, 0.50, 0.0, force_save=False)
+            self.assertGreater(drv._live_env_version, 0)
+            self.assertEqual(len(synced), 0, f"Expected initial sync skipped inside 15s cooldown: {synced}")
+
+            # Once >=15s elapses, even a scan with diff_n < 6 catches up the skipped Nav2 map sync
+            drv._env_last_nav2_sync_ts = time.monotonic() - 16.0
+            drv._env_last_save_ts = time.monotonic()
+            res = drv._update_live_env_from_scan(smap, sc, 0.50, 0.50, 0.0, force_save=False)
+            self.assertFalse(res)
+            self.assertEqual(len(synced), 1, f"Expected catch-up sync when diff_n < 6: {synced}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
