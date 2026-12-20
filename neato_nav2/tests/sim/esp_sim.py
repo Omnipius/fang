@@ -5,13 +5,8 @@
 import math
 
 from .config import SimConfig, clamp, ensure_ros_stubs
-from .esp_edge_legacy import (
-    edge_wall_control_alpha68,
-    edge_wall_control_alpha69,
-    edge_wall_control_alpha71,
-)
 from .esp_edge_modern import edge_wall_control_modern
-from .esp_lds_fit import FWS_86_PLUS, FWS_88_PLUS, MODERN_FWS, analyze_lds_wall
+from .esp_lds_fit import analyze_lds_wall
 from .world_model import VirtualRobotPlant
 
 ensure_ros_stubs()
@@ -138,30 +133,22 @@ class VirtualEspController:
 
     def _edge_wall_control(self, psi_wall: float, wall_aligned: bool, along_rem: float, d_goal: float, herr: float, cte: float, vt: float, wt: float) -> tuple:
         fit = analyze_lds_wall(self, psi_wall, along_rem, d_goal)
-        fw, t_front = self.cfg.firmware_version, self.cfg.turret_to_front_m
-        lim = 0.16 if fw in FWS_88_PLUS else 0.18
-        box_lim = t_front + (0.15 if fw in FWS_88_PLUS else 0.16)
-        approaching = along_rem <= lim or d_goal <= lim or fit["front_box_x"] <= box_lim
+        t_front = self.cfg.turret_to_front_m
+        approaching = along_rem <= 0.16 or d_goal <= 0.16 or fit["front_box_x"] <= (t_front + 0.15)
         in_straight = (not approaching) and d_goal > 0.07 and abs(herr) < 0.55 and abs(psi_wall) < 0.65 and fit["front_box_x"] > (t_front + 0.045)
         ctx = {"psi_wall": psi_wall, "wall_aligned": wall_aligned, "along_rem": along_rem, "cte": cte, "approaching_corner": approaching, "in_straight": in_straight}
-        dispatch = {"alpha68": edge_wall_control_alpha68, "alpha69": edge_wall_control_alpha69}
-        fn = dispatch.get(fw, edge_wall_control_modern if fw in MODERN_FWS else edge_wall_control_alpha71)
-        return fn(self, fit, ctx, vt, wt)
+        return edge_wall_control_modern(self, fit, ctx, vt, wt)
 
-    def _arrive_radius(self, fw: str, has_yaw: bool) -> float:
+    def _arrive_radius(self, has_yaw: bool) -> float:
         is_clean = self.motion_profile in ("clean", "edge")
         if has_yaw or not is_clean:
             return 0.08
-        if fw in FWS_86_PLUS:
-            return 0.020 if self.motion_profile == "edge" else 0.040
-        return 0.045
+        return 0.020 if self.motion_profile == "edge" else 0.040
 
     def _goal_reached(self, d_goal: float, edge_wall_leg: bool, wall_aligned: bool, along_rem: float, lat_err: float, has_yaw: bool) -> bool:
-        fw = self.cfg.firmware_version
-        edge_plane_lim = 0.012 if fw in ("alpha86", "alpha87") else 0.035
-        if edge_wall_leg and wall_aligned and along_rem <= edge_plane_lim and abs(lat_err) <= 0.18 and d_goal <= 0.22:
+        if edge_wall_leg and wall_aligned and along_rem <= 0.012 and abs(lat_err) <= 0.18 and d_goal <= 0.22:
             return True
-        return d_goal < self._arrive_radius(fw, has_yaw)
+        return d_goal < self._arrive_radius(has_yaw)
 
     def _update_rotate_state(self, near_edge_plane: bool, herr: float):
         if near_edge_plane:
@@ -172,9 +159,39 @@ class VirtualEspController:
             self.rotating_in_place = False
 
     def _apply_graze_override(self, vt: float, wt: float) -> tuple:
-        if self.cfg.firmware_version == "alpha91" and 0.0 < self.side_graze_until_s and self.plant.t_s < self.side_graze_until_s:
+        if 0.0 < self.side_graze_until_s and self.plant.t_s < self.side_graze_until_s:
             return min(vt, 0.068), (max(wt, 0.28) if self.side_graze_dir > 0.0 else min(wt, -0.28))
         return vt, wt
+
+    def update_lds_heading_lock(self, fit: dict, deadband_rad: float = 0.007) -> float:
+        """Apply optional onboard LDS wall-axis heading lock adjustment."""
+        if not self.cfg.enable_heading_lock or not fit.get("has_lds_wall"):
+            return 0.0
+        err = _wrap_angle(float(fit.get("theta_wall", 0.0)))
+        if abs(err) < deadband_rad:
+            return 0.0
+        return clamp(-0.25 * err, -0.02, 0.02)
+
+    def eval_arc_clearance(self, vt: float, wt: float, horizon_s: float = 0.35) -> float:
+        """Estimate minimum forward/side clearance over a short constant-curvature rollout."""
+        if not self.cfg.enable_arc_guard or not self.lds_ranges:
+            return 9.9
+        min_clr = 9.9
+        x = y = th = 0.0
+        dt = 0.05
+        steps = max(1, int(round(horizon_s / dt)))
+        for _ in range(steps):
+            x += vt * math.cos(th) * dt
+            y += vt * math.sin(th) * dt
+            th += wt * dt
+            for deg in range(0, 360, 10):
+                r = float(self.lds_ranges[deg])
+                if 0.16 <= r <= 1.2:
+                    a = math.radians(deg)
+                    d = math.hypot(r * math.cos(a) - x, r * math.sin(a) - y) - self.cfg.d_half_w
+                    if d < min_clr:
+                        min_clr = d
+        return min_clr
 
     def compute_path_cmd(self, pts: list, final_yaw: float, has_yaw: bool) -> tuple:
         """Compute one ESP32 MODE_PATH tick (reached, vt, wt)."""

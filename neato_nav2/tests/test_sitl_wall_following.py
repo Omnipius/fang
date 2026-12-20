@@ -33,6 +33,7 @@ def _run_wall_sitl(ir_bias_mm: float = 0.0, fw: str = "alpha91") -> dict:
         firmware_version=fw, ir_zero_mm=0.0,
         lidar_moving_period_s=0.20, lidar_stationary_period_s=0.20,
         lds_lat_offset_m=0.0135, lidar_noise_m=0.004, ir_noise_mm=1.5,
+        save_live_env=False,
     )
     world = WorldModel(pgm, meta, cfg=cfg)
     orig_ir = world.read_wall_ir
@@ -101,7 +102,7 @@ class SitlWallFollowingTests(unittest.TestCase):
     def test_side_graze_adds_adaptive_cushion_and_decays(self):
         pgm = _make_test_room_pgm()
         meta = {"resolution": 0.01, "origin": [0.0, 0.0, 0.0], "width": 340, "height": 240}
-        cfg = SimConfig(firmware_version="alpha91", ir_zero_mm=0.0, lidar_moving_period_s=0.20, lidar_stationary_period_s=0.20, lds_lat_offset_m=0.0135, lidar_noise_m=0.002, ir_noise_mm=1.0)
+        cfg = SimConfig(firmware_version="alpha91", ir_zero_mm=0.0, lidar_moving_period_s=0.20, lidar_stationary_period_s=0.20, lds_lat_offset_m=0.0135, lidar_noise_m=0.002, ir_noise_mm=1.0, save_live_env=False)
         world = WorldModel(pgm, meta, cfg=cfg)
         y_probe = 0.200 + cfg.d_half_w + 0.020
         y_wall = y_probe - cfg.d_half_w - world.read_wall_ir(1.0, y_probe, 0.0, np.random.default_rng(1)) * 0.001

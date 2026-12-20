@@ -111,6 +111,9 @@ class SimConfig:
 
     firmware_version: str = "alpha91"
     driver_legacy_proactive: bool = False
+    save_live_env: bool = True
+    enable_heading_lock: bool = False
+    enable_arc_guard: bool = False
 
     # Unmapped physical world perturbations:
     # extra_circles: ((cx, cy, r_m, label), ...) - visible to LIDAR + IR + bumper

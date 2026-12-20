@@ -31,28 +31,6 @@ def _make_rect_ring() -> list:
     return ring
 
 
-def _wall_x_band(arr: np.ndarray, kh: int, ox: float, oy: float, res: float, y_lo: float, y_hi: float) -> list:
-    xs = []
-    cc0, cc1 = int(round((0.40 - ox) / res)), int(round((1.20 - ox) / res))
-    for y in np.arange(y_lo, y_hi + 0.001, res):
-        rr = kh - 1 - int(round((y - oy) / res))
-        free_cols = [c for c in range(cc0, cc1) if arr[rr, c] >= 230]
-        if free_cols:
-            xs.append(ox + (free_cols[0] - 1) * res)
-    return xs
-
-
-def _south_y_band(arr: np.ndarray, kh: int, ox: float, oy: float, res: float, x_lo: float, x_hi: float) -> list:
-    ys = []
-    r_top, r_bot = kh - 1 - int(round((11.20 - oy) / res)), kh - 1 - int(round((10.80 - oy) / res))
-    for x in np.arange(x_lo, x_hi + 0.001, res):
-        cc = int(round((x - ox) / res))
-        free_rows = [r for r in range(r_top, r_bot + 1) if arr[r, cc] >= 230]
-        if free_rows:
-            ys.append(oy + (kh - 1 - (free_rows[-1] + 1)) * res)
-    return ys
-
-
 class CoverageAndCleaningTests(unittest.TestCase):
     def test_cleaned_area_tracker_rebuilds_after_pose_fix(self):
         tr = web_status.CleanedAreaTracker({"width": 80, "height": 80, "resolution": 0.05, "origin": [-1.0, -1.0, 0.0]})
@@ -151,22 +129,27 @@ class CoverageAndCleaningTests(unittest.TestCase):
         ])
 
     def test_map_cleaner_preserves_kitchen_appliance_bumpins(self):
-        cfg_map = r"\\homeassistant.local\config\neato_nav2\map.raw.pgm"
-        if not os.path.exists(cfg_map):
-            cfg_map = r"\\homeassistant.local\config\neato_nav2\map.pgm"
-        if not os.path.exists(cfg_map):
-            self.skipTest("HA map.pgm not reachable")
-        raw = np.array(Image.open(cfg_map).convert("L"))
-        cleaned, _ = map_cleaner.clean_occupancy_map(raw, resolution=0.05)
-        kh = raw.shape[0]
-        cab_w = _wall_x_band(cleaned, kh, -1.05, -1.05, 0.05, 11.10, 11.50)
-        rng_w = _wall_x_band(cleaned, kh, -1.05, -1.05, 0.05, 12.00, 12.40)
-        self.assertTrue(cab_w and rng_w)
-        self.assertGreaterEqual(max(rng_w), min(cab_w) + 0.10)
-        frg_s = _south_y_band(cleaned, kh, -1.05, -1.05, 0.05, 0.90, 1.75)
-        cab_s = _south_y_band(cleaned, kh, -1.05, -1.05, 0.05, 2.10, 2.90)
-        self.assertTrue(frg_s and cab_s)
-        self.assertGreaterEqual(max(frg_s), min(cab_s) + 0.049)
+        # Synthetic kitchen: outer room with left-wall range bump-in (15 cm / 3 cells)
+        # and south-wall refrigerator bump-in (10 cm / 2 cells).
+        h, w, res = 80, 100, 0.05
+        raw = np.full((h, w), 205, dtype=np.uint8)
+        raw[10:65, 15:85] = 254
+        # Outer walls
+        raw[9, 14:86] = raw[65, 14:86] = 0
+        raw[9:66, 14] = raw[9:66, 85] = 0
+        # Left-wall range bump-in (protrudes +3 cells east along rows 20..32)
+        raw[20:32, 15:18] = 0
+        # South-wall refrigerator bump-in (protrudes +2 cells north along cols 30..46)
+        raw[63:65, 30:46] = 0
+        cleaned, _ = map_cleaner.clean_occupancy_map(raw, resolution=res)
+        # Verify range bump-in east face is further east than adjacent cabinet wall
+        cab_left = [c for r in range(38, 52) for c in (int(np.argmax(cleaned[r, :] >= 230)),)]
+        rng_left = [c for r in range(22, 30) for c in (int(np.argmax(cleaned[r, :] >= 230)),)]
+        self.assertGreaterEqual(min(rng_left) - max(cab_left), 2, (rng_left, cab_left))
+        # Verify refrigerator bump-in north face is further north (smaller row index) than south cabinet wall
+        frg_rows = [int(np.where(cleaned[15:68, c] >= 230)[0][-1]) + 15 for c in range(32, 44)]
+        cab_rows = [int(np.where(cleaned[15:68, c] >= 230)[0][-1]) + 15 for c in range(54, 72)]
+        self.assertLessEqual(max(frg_rows), min(cab_rows) - 1, (frg_rows, cab_rows))
 
 
 if __name__ == "__main__":

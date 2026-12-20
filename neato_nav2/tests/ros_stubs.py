@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Idempotent ROS 2 / Nav2 / optional dependency stubs for offline unit tests."""
 
+import importlib.util
 import os
 import sys
 import types
@@ -67,6 +68,25 @@ _ATTR_BINDINGS = (
 )
 
 
+def _install_optional_stubs():
+    for root_pkg, mods in (
+        ("aiohttp", ("aiohttp", "aiohttp.web")),
+        ("yaml", ("yaml",)),
+        ("paho", ("paho", "paho.mqtt", "paho.mqtt.client")),
+    ):
+        if root_pkg not in sys.modules and importlib.util.find_spec(root_pkg) is not None:
+            continue
+        for mod_name in mods:
+            if mod_name not in sys.modules:
+                sys.modules[mod_name] = types.ModuleType(mod_name)
+    aiohttp_mod = sys.modules.get("aiohttp")
+    if isinstance(aiohttp_mod, types.ModuleType) and "aiohttp.web" in sys.modules and not hasattr(aiohttp_mod, "web"):
+        aiohttp_mod.web = sys.modules["aiohttp.web"]
+    paho_cli = sys.modules.get("paho.mqtt.client")
+    if paho_cli is not None and not hasattr(paho_cli, "Client"):
+        paho_cli.Client = object
+
+
 def install_ros_stubs():
     """Ensure APP_DIR is on sys.path and install minimal ROS 2/Nav2 stubs idempotently."""
     if APP_DIR not in sys.path:
@@ -79,10 +99,5 @@ def install_ros_stubs():
         for attr in attrs:
             if not hasattr(mod, attr):
                 setattr(mod, attr, value)
-    for mod_name in ("aiohttp", "aiohttp.web", "yaml", "paho", "paho.mqtt", "paho.mqtt.client"):
-        if mod_name not in sys.modules:
-            sys.modules[mod_name] = types.ModuleType(mod_name)
-    sys.modules["aiohttp"].web = sys.modules["aiohttp.web"]
-    if not hasattr(sys.modules["paho.mqtt.client"], "Client"):
-        sys.modules["paho.mqtt.client"].Client = object
+    _install_optional_stubs()
     return sys.modules["action_msgs.msg"].GoalStatus

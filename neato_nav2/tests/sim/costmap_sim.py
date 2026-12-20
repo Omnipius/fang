@@ -84,7 +84,7 @@ class Nav2CostmapPlanner:
         cost = np.where(
             lethal,
             np.inf,
-            np.where(d_m < 0.26, 1.0 + 18.0 * np.exp(-10.0 * np.maximum(0.0, d_m - 0.155)), 1.0),
+            np.where(d_m < 0.20, 1.0 + 18.0 * np.exp(-20.0 * np.maximum(0.0, d_m - 0.155)), 1.0),
         ).astype(np.float32)
         self._cost_cache = cost
         return cost

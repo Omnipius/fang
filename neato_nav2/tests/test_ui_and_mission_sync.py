@@ -5,6 +5,7 @@
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -14,7 +15,7 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from driver_fixtures import make_behavior_driver
+from driver_fixtures import FakeClock, make_behavior_driver
 from ros_stubs import install_ros_stubs
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
@@ -123,7 +124,8 @@ class UiAndMissionSyncTests(unittest.TestCase):
             return {"nav_state": "done:4" if polls[0] >= 5 else "running", "status": {"engaged": True, "wheel_drops": False, "amcl": [0.25 * polls[0], 0.0, 0.0]}}
 
         runner.mgr = types.SimpleNamespace(get_live_state=_moving_state)
-        self.assertEqual(runner._wait_nav_done(timeout_s=0.45, goal_xy=(2.0, 0.0), max_progress_ext_s=3.0), "done:4")
+        with FakeClock():
+            self.assertEqual(runner._wait_nav_done(timeout_s=0.45, goal_xy=(2.0, 0.0), max_progress_ext_s=3.0), "done:4")
         fake_t = [100.0]
         orig_mono, orig_sleep = web_status.time.monotonic, web_status.time.sleep
         web_status.time.monotonic = lambda: fake_t[0]
@@ -134,6 +136,14 @@ class UiAndMissionSyncTests(unittest.TestCase):
             self.assertLess(fake_t[0] - 100.0, 21.0)
         finally:
             web_status.time.monotonic, web_status.time.sleep = orig_mono, orig_sleep
+
+    def test_ui_app_js_node_suite(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        mjs = os.path.abspath(os.path.join(os.path.dirname(__file__), "test_ui_app.mjs"))
+        proc = subprocess.run([node, "--test", mjs], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
     def test_live_env_catches_up_skipped_nav2_map_sync(self):
         tmp = tempfile.mkdtemp(prefix="neato_env_catchup_")
@@ -179,6 +189,14 @@ class UiAndMissionSyncTests(unittest.TestCase):
             self.assertEqual(len(cancels), 1)
         finally:
             web_status.time.monotonic, web_status.time.sleep = orig_mono, orig_sleep
+
+    def test_ui_app_js_node_suite(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        mjs = os.path.abspath(os.path.join(os.path.dirname(__file__), "test_ui_app.mjs"))
+        proc = subprocess.run([node, "--test", mjs], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
 
 if __name__ == "__main__":

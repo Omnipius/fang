@@ -129,7 +129,7 @@ class VirtualSlugoHarness:
         )
         if res.get("ok") and res.get("accept"):
             self._apply_chamfer_fix(res, cur_x, cur_y, cur_yaw, moving)
-        if save_env and res.get("ok") and abs(self.plant.vth) < 0.12:
+        if self.cfg.save_live_env and save_env and res.get("ok") and abs(self.plant.vth) < 0.12:
             uerr = float(res.get("best_err", 9.9) if res.get("accept") else res.get("cur_err", 9.9))
             if uerr < 0.085:
                 self.drv._update_live_env_from_scan(self.world.smap, ranges, *self.drv.amcl_pose, force_save=True)
@@ -198,7 +198,7 @@ class VirtualSlugoHarness:
     def _step_and_record(self, vt: float, wt: float, phase: str, zid: str, planned_seg: tuple, active_clean: bool) -> int:
         self.esp.wall_sensor_mm = self.world.read_wall_ir(self.plant.true_x, self.plant.true_y, self.plant.true_th, self.rng)
         bmask, clr = self.plant.step_physics(vt, wt)
-        if self.cfg.firmware_version == "alpha91" and bmask in (1, 8):
+        if bmask in (1, 8):
             self.esp.on_bumper_mask(bmask, self.plant.t_s)
         self._sync_driver_odom()
         self._deliver_scan_and_localize(force=False, save_env=True)
@@ -243,7 +243,7 @@ class VirtualSlugoHarness:
         target = abs(float(dist_m))
         sx, sy = self.plant.odom_x, self.plant.odom_y
         self.plant.vth = 0.0
-        move_tol = 0.006 if (self.cfg.firmware_version == "alpha87" and target <= 0.15) else 0.015
+        move_tol = 0.006 if target <= 0.15 else 0.015
         for _ in range(140):
             self.esp.wall_sensor_mm = self.world.read_wall_ir(self.plant.true_x, self.plant.true_y, self.plant.true_th, self.rng)
             if stop_on_ir_falloff and dist_m < 0.0 and self.esp.wall_sensor_mm > (self.cfg.ir_zero_mm + self.cfg.ir_max_gap_mm):

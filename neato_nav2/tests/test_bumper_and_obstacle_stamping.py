@@ -11,7 +11,7 @@ import unittest
 
 import numpy as np
 
-from driver_fixtures import make_behavior_driver
+from driver_fixtures import FakeClock, make_behavior_driver
 from ros_stubs import install_ros_stubs
 
 APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
@@ -25,7 +25,8 @@ def _measure_bumper_reaction(mask: int, lead_bit: int = 0, diff_ms=None) -> tupl
     d.last_bump_event_mask = mask
     d.last_bump_lead_bit = lead_bit
     d.last_bump_diff_ms = diff_ms
-    d._handle_bumper_tap(2.20, 0.50, 0.0, (0.50, 0.50), True, 1, False, lambda: False)
+    with FakeClock():
+        d._handle_bumper_tap(2.20, 0.50, 0.0, (0.50, 0.50), True, 1, False, lambda: False)
     mv = [abs(int(s.split()[1])) for s in d._sent_lines if s.startswith("#MOVE -")]
     rt = [abs(math.degrees(float(s.split()[1]))) for s in d._sent_lines if s.startswith("#ROTATE_REL")]
     headon = any("BUMPER_HEADON" in m for _, m in d._logger.msgs)
@@ -202,10 +203,11 @@ class BumperAndObstacleStampingTests(unittest.TestCase):
         drv.raw_fuel_pct, drv.fuel_valid, drv.fuel_pct = 0.0, False, 0.0
         drv.vac_rpm = drv.brush_rpm = 0
         drv.wall_sensor_mm = drv.lds_wall_gap_mm = -1.0
-        drv._dispatch_frame("#T 1 0.0 0.0 0.0 0.1 0.0 2 0 0 80.0 1 0")
-        time.sleep(0.055)
-        drv._dispatch_frame("#T 2 0.0 0.0 0.0 0.1 0.0 6 0 0 80.0 1 0")
-        drv._dispatch_frame("#E BUMPER 6")
+        with FakeClock():
+            drv._dispatch_frame("#T 1 0.0 0.0 0.0 0.1 0.0 2 0 0 80.0 1 0")
+            time.sleep(0.055)
+            drv._dispatch_frame("#T 2 0.0 0.0 0.0 0.1 0.0 6 0 0 80.0 1 0")
+            drv._dispatch_frame("#E BUMPER 6")
         self.assertEqual(drv.last_bump_lead_bit, 2)
         self.assertIsNotNone(drv.last_bump_diff_ms)
         self.assertGreaterEqual(drv.last_bump_diff_ms, 30.0)

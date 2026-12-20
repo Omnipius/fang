@@ -137,6 +137,19 @@ def _proactive_triggered(harness, blocked: bool, blk_d: float, n_hits: int, stre
     return bool(harness.cfg.driver_legacy_proactive or streak >= 2 or (blk_d <= 0.65 and n_hits >= 5))
 
 
+def _proactive_accept(harness, pts_old: list, pts_new: list, profile: str) -> bool:
+    if len(pts_new) < 2:
+        return False
+    if profile == "edge":
+        ax, ay = harness.drv.amcl_pose[0], harness.drv.amcl_pose[1]
+        goal_xy = pts_old[-1] if pts_old else pts_new[-1]
+        line_s = pts_old[0] if pts_old else (ax, ay)
+        return bool(harness.drv._edge_detour_acceptable(pts_new, (ax, ay), goal_xy, line_s))
+    old_len = sum(math.hypot(pts_old[i][0] - pts_old[i - 1][0], pts_old[i][1] - pts_old[i - 1][1]) for i in range(1, len(pts_old)))
+    new_len = sum(math.hypot(pts_new[i][0] - pts_new[i - 1][0], pts_new[i][1] - pts_new[i - 1][1]) for i in range(1, len(pts_new)))
+    return old_len <= 0.05 or new_len <= max(old_len * 3.0 + 1.0, 2.5)
+
+
 def _maybe_proactive_replan(harness, st: dict) -> tuple:
     d_goal_now = math.hypot(st["goal_xy"][0] - harness.drv.amcl_pose[0], st["goal_xy"][1] - harness.drv.amcl_pose[1])
     if not _proactive_scan_due(harness, st, d_goal_now):
@@ -161,7 +174,7 @@ def _maybe_proactive_replan(harness, st: dict) -> tuple:
 
 
 def _is_active_side_graze(harness, bmask: int) -> bool:
-    return bmask in (1, 8) and harness.cfg.firmware_version == "alpha91" and harness.esp.side_graze_until_s > harness.plant.t_s
+    return bmask in (1, 8) and harness.esp.side_graze_until_s > harness.plant.t_s
 
 
 def follow_goal(

@@ -3,12 +3,13 @@
 """Unit tests for calibrated battery math, recharge policy, telemetry fuel parsing, and dock abort."""
 
 import inspect
+import math
 import threading
 import time
 import types
 import unittest
 
-from driver_fixtures import DummyLogger, make_stub_driver
+from driver_fixtures import DummyLogger, FakeClock, make_stub_driver
 from ros_stubs import install_ros_stubs
 
 install_ros_stubs()
@@ -107,25 +108,27 @@ class DockingAndBatteryTests(unittest.TestCase):
                 return seq[i]
             return "on" if eid == "binary_sensor.neato_vacuum_charging_active" else ""
 
-        try:
+        with FakeClock() as clk:
             runner = object.__new__(web_status.CleanMissionRunner)
             runner.mgr = _FakeMgr()
             runner.lock = threading.Lock()
             runner.cancel_ev = threading.Event()
+            runner.cancel_ev.wait = clk.make_wait(runner.cancel_ev)
             runner.state, runner.message = "running", ""
             runner._set_msg = msgs.append
             runner._ensure_engaged = lambda max_tries=3: True
             mission_helpers._ha_get_state = _fake_get
             mission_helpers._ha_press_button = lambda eid: None
             mission_helpers.time.monotonic = _fake_mono
-            self.assertTrue(runner._recharge_and_resume("test_reason"))
-            self.assertEqual(polls[0], 2)
-            self.assertTrue(any("72% / 80%, raw 80%" in m for m in msgs), msgs)
-            self.assertTrue(any("81% / 80%, raw 86%" in m for m in msgs), msgs)
-        finally:
-            mission_helpers._ha_get_state = orig_get
-            mission_helpers._ha_press_button = orig_btn
-            mission_helpers.time.monotonic = orig_mono
+            try:
+                self.assertTrue(runner._recharge_and_resume("test_reason"))
+            finally:
+                mission_helpers._ha_get_state = orig_get
+                mission_helpers._ha_press_button = orig_btn
+                mission_helpers.time.monotonic = orig_mono
+        self.assertEqual(polls[0], 2)
+        self.assertTrue(any("72% / 80%, raw 80%" in m for m in msgs), msgs)
+        self.assertTrue(any("81% / 80%, raw 86%" in m for m in msgs), msgs)
 
     def test_telemetry_frame_calibrates_fuel_pct(self):
         drv = make_stub_driver()
@@ -143,6 +146,7 @@ class DockingAndBatteryTests(unittest.TestCase):
         disengaged = []
         runner = object.__new__(web_status.CleanMissionRunner)
         runner.cancel_ev = threading.Event()
+        runner.cancel_ev.wait = lambda timeout=None: False
         runner._motors_desired_on = False
         runner._motors_last_change_ts = 0.0
         runner._motor_zero_since = 0.0
@@ -205,6 +209,32 @@ class DockingAndBatteryTests(unittest.TestCase):
 
         open_err = drv._select_dock_lateral_err(faulty_m, lat_off=0.04, use_side_wall=False, eff_target=0.0)
         self.assertAlmostEqual(open_err, -0.204, places=3)
+
+    def test_measure_dock_walls_on_synthetic_corner_scan(self):
+        drv = make_stub_driver()
+        drv.dock_wall_target = 0.28
+        drv.dock_wall_yaw_ref = 0.0
+        drv.dock_rear_angle_deg = 180.0
+        drv.dock_staging_yaw = 0.0
+        drv.amcl_pose = [0.40, 0.0, 0.0]
+        ranges = [2.0] * 360
+        for deg in range(155, 220):
+            ca = math.cos(math.radians(deg - 180.0))
+            if ca > 0.2:
+                ranges[deg] = 0.50 / ca
+        for deg in range(225, 330):
+            sa = -math.sin(math.radians(deg))
+            if sa > 0.2:
+                r = 0.30 / sa
+                if r <= 1.05:
+                    ranges[deg] = r
+        m = drv._measure_dock_walls(ranges)
+        self.assertIsNotNone(m)
+        self.assertTrue(m["fit_ok"])
+        self.assertAlmostEqual(m["d_wall"], 0.30, delta=0.02)
+        self.assertAlmostEqual(m["wall_yaw"], 0.0, delta=0.05)
+        self.assertAlmostEqual(m["d_back"], 0.50, delta=0.02)
+        self.assertAlmostEqual(m["dist_to_contacts"], 0.34, delta=0.03)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,45 @@ install_ros_stubs()
 import neato_driver  # noqa: E402
 
 
+class FakeClock:
+    """Deterministic virtual clock patching time.monotonic and time.sleep for fast offline tests."""
+
+    def __init__(self, start: float = 100.0):
+        self.now = float(start)
+        self._orig_mono = None
+        self._orig_sleep = None
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, dt: float):
+        if dt and dt > 0.0:
+            self.now += float(dt)
+
+    def advance(self, dt: float):
+        self.now += float(dt)
+
+    def make_wait(self, ev):
+        def _wait(timeout=None):
+            if ev.is_set():
+                return True
+            if timeout is not None and timeout > 0.0:
+                self.now += float(timeout)
+            return ev.is_set()
+        return _wait
+
+    def __enter__(self):
+        self._orig_mono = time.monotonic
+        self._orig_sleep = time.sleep
+        time.monotonic = self.monotonic
+        time.sleep = self.sleep
+        return self
+
+    def __exit__(self, *_exc):
+        time.monotonic = self._orig_mono
+        time.sleep = self._orig_sleep
+
+
 class DummyLogger:
     """In-memory logger capturing (level, message) tuples."""
 
@@ -82,6 +121,17 @@ def make_stub_driver(motion_profile="clean"):
     drv.bumper_ev = threading.Event()
     drv.snag_ev = threading.Event()
     drv.lds_stalled_ev = threading.Event()
+    drv.uart_fault_ev = threading.Event()
+    drv.dock_ev = threading.Event()
+    drv.reached_ev = threading.Event()
+    drv._motion_cond = threading.Condition()
+    drv._shutdown_ev = threading.Event()
+    drv._handshake_lock = threading.Lock()
+    drv._engage_handshake_active = False
+    drv.last_bump_event_mask = 0
+    drv.last_bump_lead_bit = 0
+    drv.last_bump_diff_ms = None
+    drv.bumpers = {}
     drv._chamfer_ev = threading.Event()
     drv._chamfer_lock = threading.Lock()
     drv._tf_lock = threading.Lock()
@@ -126,6 +176,9 @@ def make_behavior_driver():
     d._loc_lock = threading.Lock()
     d._chamfer_lock = threading.Lock()
     d._env_lock = threading.Lock()
+    d._handshake_lock = threading.Lock()
+    d._motion_cond = None
+    d._shutdown_ev = threading.Event()
     d._last_scan_ts = time.monotonic()
     d._last_scan_odom = None
     d.last_ranges = [2.0] * 360

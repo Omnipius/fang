@@ -16,6 +16,7 @@ for _p in (TESTS_DIR, APP_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from driver_fixtures import FakeClock, make_stub_driver  # noqa: E402
 from ros_stubs import install_ros_stubs  # noqa: E402
 
 install_ros_stubs()
@@ -27,64 +28,11 @@ REPO_HEADER = os.path.abspath(
 HA_HEADER = r"\\homeassistant.local\config\esphome\nav2_tcp_bridge.h"
 
 
-def _make_stub_driver():
-    drv = neato_driver.NeatoDriver.__new__(neato_driver.NeatoDriver)
-    drv.engaged = True
-    drv.auto_mode = True
-    drv.sock = object()
-    drv.mode = "nav"
-    drv.busy_maneuver = None
-    drv.wheel_drops = False
-    drv.lds_stalled_ev = threading.Event()
-    drv._stationary_fix_active = False
-    drv._in_corner_maneuver = False
-    drv.esp_mode = 1
-    drv._chamfer_ev = threading.Event()
-    drv._chamfer_lock = threading.Lock()
-    drv._tf_lock = threading.Lock()
-    drv._loc_lock = threading.Lock()
-    drv._chamfer_scan = None
-    drv.tf_map_odom = [0.0, 0.0, 0.0]
-    drv.amcl_pose = [0.0, 0.0, 0.0]
-    drv._last_chamfer_run_ts = 0.0
-    drv._last_chamfer_odom = None
-    drv._last_chamfer_err = 9.9
-    drv._last_reseed_ts = 0.0
-    drv._last_localized_scan_seq = 0
-    drv._high_err_streak = 0
-    drv._pending_yaw_sign = 0
-    drv._pending_yaw_ts = 0.0
-    drv._pending_rec_tf = None
-    drv._drift_fix_needed = False
-    drv._last_reverse_ts = 0.0
-    drv._last_corner_maneuver_end_ts = 0.0
-    drv._last_bump_ts = 0.0
-    drv._last_live_env_ts = time.monotonic() + 999.0
-    drv.lds_hz = 5.0
-    drv.motion_profile = "clean"
-    drv.vx = 0.08
-    drv.vth = 0.0
-    drv.goal_cancel_ev = threading.Event()
-    drv.rotate_done_ev = threading.Event()
-    drv.move_done_ev = threading.Event()
-    drv.stalled_ev = threading.Event()
-    drv.bumper_ev = threading.Event()
-    drv.snag_ev = threading.Event()
-    drv.last_ranges = [2.0] * 360
-    drv.kinematics = {}
-    drv._load_static_map = lambda: {"ok": True}
-    drv._laser_offset = lambda: (-0.0929, -0.0007)
-    drv._stationary_pose_fix = lambda *a, **kw: {"ok": True}
-    drv.get_logger = lambda: type(
-        "_L", (), {"info": lambda *a: None, "warning": lambda *a: None}
-    )()
-    return drv
-
-
 class HeadingAndWheelDropTests(unittest.TestCase):
     def test_clean_mode_relocks_heading_on_every_5hz_scan(self):
-        drv = _make_stub_driver()
+        drv = make_stub_driver()
         drv.motion_profile = "clean"
+        drv.vx = 0.08
         drv.vth = 0.12
         fixes = []
         drv._set_map_pose = lambda nx, ny, nyaw, **kw: fixes.append(math.degrees(nyaw))
@@ -101,25 +49,17 @@ class HeadingAndWheelDropTests(unittest.TestCase):
             "dpos": 0.02,
             "dyaw_deg": -12.0,
         }
-        worker = threading.Thread(target=drv._chamfer_guard_loop, daemon=True)
-        worker.start()
-
-        for seq in (1, 2, 3):
-            with drv._chamfer_lock:
-                drv._chamfer_scan = ([1.0] * 360, 0.0, 0.0, 0.0, 0.12, 300, seq)
-            drv._chamfer_ev.set()
-            time.sleep(0.08)
-
-        drv.engaged = False
-        drv._chamfer_ev.set()
-        worker.join(timeout=1.0)
+        with FakeClock() as clk:
+            for seq in (1, 2, 3):
+                drv._run_chamfer_guard_once(([1.0] * 360, 0.0, 0.0, 0.0, 0.12, 300, seq), clk.now)
+                clk.advance(0.20)
 
         self.assertEqual(len(fixes), 3)
         self.assertLessEqual(fixes[0], -7.9)
         self.assertGreaterEqual(fixes[0], -8.1)
 
     def test_rotate_primitive_stops_without_turn_trim_on_snag(self):
-        drv = _make_stub_driver()
+        drv = make_stub_driver()
         sent = []
         drv._send_line = lambda line: sent.append(line)
         drv._send_move_m = lambda d, s: sent.append(f"MOVE {d:.3f}")
@@ -151,7 +91,7 @@ class HeadingAndWheelDropTests(unittest.TestCase):
             )
 
     def test_edge_rejoin_never_shifts_endpoint_off_planned_wall(self):
-        drv = _make_stub_driver()
+        drv = make_stub_driver()
         drv.motion_profile = "edge"
         drv._last_scan_ts = 0.0
         drv._bumper_lock = threading.Lock()
@@ -182,7 +122,7 @@ class HeadingAndWheelDropTests(unittest.TestCase):
         self.assertEqual(short_pts, [])
 
     def test_rotate_primitive_stops_without_turn_trim_on_stalled(self):
-        drv = _make_stub_driver()
+        drv = make_stub_driver()
         sent = []
         pose_fixes = []
         drv._send_line = lambda line: sent.append(line)
@@ -198,8 +138,9 @@ class HeadingAndWheelDropTests(unittest.TestCase):
         self.assertNotIn("post_turn", pose_fixes)
 
     def test_chamfer_guard_rejects_large_moving_tier2_yaw_jump(self):
-        drv = _make_stub_driver()
+        drv = make_stub_driver()
         drv.motion_profile = "edge"
+        drv.vx = 0.08
         fixes = []
         drv._set_map_pose = lambda nx, ny, nyaw, **kw: fixes.append((nx, ny, nyaw))
         drv._chamfer_track_step = lambda *a, **kw: {
@@ -215,23 +156,15 @@ class HeadingAndWheelDropTests(unittest.TestCase):
             "dpos": 0.18,
             "dyaw_deg": -55.0,
         }
-        worker = threading.Thread(target=drv._chamfer_guard_loop, daemon=True)
-        worker.start()
-
-        for seq in (1, 2):
-            with drv._chamfer_lock:
-                drv._chamfer_scan = ([1.0] * 360, 0.0, 0.0, 0.0, 0.0, 300, seq)
-            drv._chamfer_ev.set()
-            time.sleep(0.08)
-
-        drv.engaged = False
-        drv._chamfer_ev.set()
-        worker.join(timeout=1.0)
+        with FakeClock() as clk:
+            for seq in (1, 2):
+                drv._run_chamfer_guard_once(([1.0] * 360, 0.0, 0.0, 0.0, 0.0, 300, seq), clk.now)
+                clk.advance(0.20)
 
         self.assertEqual(fixes, [])
 
     def test_chamfer_guard_rejects_moving_tier2_ottoman_teleport_in_edge_mode(self):
-        drv = _make_stub_driver()
+        drv = make_stub_driver()
         drv.engaged = True
         drv.motion_profile = "edge"
         drv.vx = 0.08
@@ -252,23 +185,15 @@ class HeadingAndWheelDropTests(unittest.TestCase):
             "dyaw_deg": 14.0,
         }
         drv.amcl_pose = [3.44, 16.62, math.radians(-94.0)]
-        worker = threading.Thread(target=drv._chamfer_guard_loop, daemon=True)
-        worker.start()
-
-        for seq in (1, 2):
-            with drv._chamfer_lock:
-                drv._chamfer_scan = ([1.0] * 360, 0.0, 0.0, 0.0, 0.0, 300, seq)
-            drv._chamfer_ev.set()
-            time.sleep(0.08)
-
-        drv.engaged = False
-        drv._chamfer_ev.set()
-        worker.join(timeout=1.0)
+        with FakeClock() as clk:
+            for seq in (1, 2):
+                drv._run_chamfer_guard_once(([1.0] * 360, 0.0, 0.0, 0.0, 0.0, 300, seq), clk.now)
+                clk.advance(0.20)
 
         self.assertEqual(fixes, [])
 
     def test_dock_servo_backs_straight_in_without_micro_sidesteps(self):
-        drv = _make_stub_driver()
+        drv = make_stub_driver()
         drv.dock_wall_target = 0.282
         drv.dock_wall_yaw_ref = -0.117
         drv.dock_staging_yaw = 0.0
@@ -307,14 +232,15 @@ class HeadingAndWheelDropTests(unittest.TestCase):
             return True
 
         drv._send_line = _send_ok
-        ok, attempts = drv._lidar_dock_servo()
+        with FakeClock():
+            ok, attempts = drv._lidar_dock_servo()
         self.assertTrue(ok)
         self.assertEqual(attempts, 1)
         self.assertEqual(len(sent), 1)
         self.assertTrue(sent[0].startswith("#DOCK_BACK "))
 
         # Half-open TCP fast-fail: #DOCK_BACK times out with zero odom movement
-        drv2 = _make_stub_driver()
+        drv2 = make_stub_driver()
         drv2.dock_wall_target = 0.282
         drv2.dock_wall_yaw_ref = -0.117
         drv2.dock_staging_yaw = 0.0
@@ -331,7 +257,8 @@ class HeadingAndWheelDropTests(unittest.TestCase):
         drv2._measure_dock_walls = drv._measure_dock_walls
         sent2 = []
         drv2._send_line = lambda line: (sent2.append(line), True)[1]
-        ok2, attempts2 = drv2._lidar_dock_servo()
+        with FakeClock():
+            ok2, attempts2 = drv2._lidar_dock_servo()
         self.assertFalse(ok2)
         self.assertEqual(attempts2, 1)
         self.assertEqual(len(sent2), 1)
