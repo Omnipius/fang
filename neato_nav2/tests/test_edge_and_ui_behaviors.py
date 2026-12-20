@@ -427,6 +427,85 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
             web_status.time.monotonic = orig_mono
             web_status.time.sleep = orig_sleep
 
+    def test_costmap_inflation_allows_tight_obstacle_hugging(self):
+        params_path = os.path.join(APP_DIR, "nav2_params.yaml")
+        with open(params_path, encoding="utf-8") as fh:
+            txt = fh.read()
+        inf_r = None
+        cost_s = None
+        for line in txt.splitlines():
+            s = line.strip()
+            if s.startswith("inflation_radius:"):
+                inf_r = float(s.split(":", 1)[1].strip())
+            elif s.startswith("cost_scaling_factor:"):
+                cost_s = float(s.split(":", 1)[1].strip())
+        self.assertIsNotNone(inf_r)
+        self.assertIsNotNone(cost_s)
+        self.assertLessEqual(inf_r, 0.20)
+        self.assertGreaterEqual(cost_s, 20.0)
+        self.assertIn("0.155", txt)
+
+    def test_confirmed_bumper_cloud_publishes_single_point_without_cross_bloat(self):
+        orig_pc = neato_driver.PointCloud2
+        orig_pf = neato_driver.PointField
+        published = []
+        neato_driver.PointCloud2 = lambda: types.SimpleNamespace(
+            header=types.SimpleNamespace(stamp=None, frame_id=""),
+            height=0,
+            width=0,
+            fields=[],
+            is_bigendian=False,
+            point_step=0,
+            row_step=0,
+            is_dense=False,
+            data=b"",
+        )
+        neato_driver.PointField = type("_PF", (), {"FLOAT32": 7, "__init__": lambda self, **k: self.__dict__.update(k)})
+        drv = _make_driver()
+        drv._bumper_hits = [(time.monotonic(), 1.0, 2.0)]
+        drv._confirmed_obstacles = [(time.monotonic(), 3.0, 4.0)]
+        drv.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(to_msg=lambda: None))
+        drv.pub_bumper_cloud = types.SimpleNamespace(publish=lambda msg: published.append(msg))
+        try:
+            drv._publish_bumper_cloud()
+        finally:
+            neato_driver.PointCloud2 = orig_pc
+            neato_driver.PointField = orig_pf
+        self.assertEqual(len(published), 1)
+        self.assertEqual(published[0].width, 2)
+        self.assertEqual(published[0].row_step, 24)
+
+    def test_edge_rejoin_returns_to_wall_on_tangent_arc_without_wall_dive(self):
+        drv = _make_driver()
+        drv.amcl_pose = [0.40, 14.95, -1.57]
+        drv._last_scan_ts = 0.0
+        smap = {
+            "h": 40,
+            "w": 40,
+            "res": 0.05,
+            "ox": 0.0,
+            "oy": 13.5,
+            "free": np.ones((40, 40), dtype=bool),
+            "dist_map": np.full((40, 40), 0.50, dtype=np.float32),
+        }
+        drv._get_live_plan_map = lambda s: smap
+        drv._load_static_map = lambda: smap
+        drv._path_blocked_by_scan = lambda pts, lookahead_m=1.25: (False, 0.0, 0)
+        pts = neato_driver.NeatoDriver._build_stripe_line_path(drv, (0.163, 15.0), (0.163, 14.0))
+        self.assertTrue(pts)
+        self.assertLessEqual(pts[-1][0], 0.175, pts)
+
+    def test_edge_escape_stays_compact_near_obstacles(self):
+        drv = _make_driver()
+        drv.last_ranges = [1.5] * 360
+        drv.last_bump_event_mask = 2
+        drv._front_corner_tight = lambda r=0.245: False
+        neato_driver.NeatoDriver._escape_open_space(drv, prefer_back=False)
+        moves = [s for s in drv._sent_lines if s.startswith("#MOVE ")]
+        self.assertTrue(moves, drv._sent_lines)
+        move_mm = abs(float(moves[0].split()[1]))
+        self.assertLessEqual(move_mm, 120.0, moves)
+
 
 if __name__ == "__main__":
     unittest.main()

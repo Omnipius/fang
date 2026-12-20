@@ -2638,10 +2638,6 @@ class NeatoDriver(Node):
             pts = list(self._bumper_hits)
             for _, mx, my in getattr(self, "_confirmed_obstacles", []):
                 pts.append((0.0, mx, my))
-                pts.append((0.0, mx + 0.035, my))
-                pts.append((0.0, mx - 0.035, my))
-                pts.append((0.0, mx, my + 0.035))
-                pts.append((0.0, mx, my - 0.035))
         if not pts:
             return
         pc = PointCloud2()
@@ -2905,7 +2901,7 @@ class NeatoDriver(Node):
             return False
 
         rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
-        move_mm = 220 if sector_min[best_sec] >= 0.34 else 120
+        move_mm = (110 if sector_min[best_sec] >= 0.34 else 80) if self.motion_profile == "edge" else (220 if sector_min[best_sec] >= 0.34 else 120)
         move_spd = 80 if sector_min[best_sec] >= 0.34 else 70
         self.get_logger().info(
             f"Recovery escape: turning {math.degrees(rel):+.0f}deg (min={sector_min[best_sec]:.2f}m, clr={sector_clear[best_sec]:.2f}m) -> +{move_mm}mm"
@@ -5094,7 +5090,7 @@ class NeatoDriver(Node):
             if not lidar_overshot:
                 self._record_bumper_obstacle(bmask, confirmed=False)
             if self.motion_profile == "edge":
-                self._edge_hold_next_m = 0.70
+                self._edge_hold_next_m = 0.30
             if consec_collisions >= 3:
                 self._escape_open_space(prefer_back=True)
             elif b_dist >= 0.010:
@@ -5193,7 +5189,7 @@ class NeatoDriver(Node):
             and consec_collisions >= 2
             and pts2
             and conf_cx is not None
-            and any(math.hypot(float(px) - conf_cx, float(py) - conf_cy) < 0.22 for px, py in pts2[:6])
+            and any(math.hypot(float(px) - conf_cx, float(py) - conf_cy) < 0.185 for px, py in pts2[:6])
         ):
             self.get_logger().warning(
                 f"[CONFIRMED_OBSTACLE_SKIP] Replanned path still grazes confirmed obstacle ({conf_cx:.2f},{conf_cy:.2f}) -> skipping wp"
@@ -5626,7 +5622,7 @@ class NeatoDriver(Node):
                 and dist_goal > 0.28
             ):
                 last_scan_check_ts = now
-                proactive_look = 1.35 if self.motion_profile == "edge" else 1.65
+                proactive_look = 0.90 if self.motion_profile == "edge" else 1.65
                 blocked, blk_d, n_hits = self._path_blocked_by_scan(pts, lookahead_m=proactive_look)
                 if blocked:
                     proactive_blk_streak += 1
