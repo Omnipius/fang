@@ -506,6 +506,56 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         move_mm = abs(float(moves[0].split()[1]))
         self.assertLessEqual(move_mm, 120.0, moves)
 
+    def test_mid_segment_close_front_obstacle_confirms_on_second_tap_and_detours(self):
+        drv = _make_driver()
+        drv.amcl_pose = [4.10, 19.24, math.pi]
+        drv.last_bump_event_mask = 2
+        drv.last_ranges = [1.5] * 360
+        for dg in range(-18, 19):
+            drv.last_ranges[dg % 360] = 0.25
+        recorded = []
+        planned = []
+        striped = []
+        drv._record_bumper_obstacle = lambda m, confirmed=False: recorded.append((m, confirmed))
+        drv._build_stripe_line_path = lambda *a, **k: (striped.append(True) or [(4.10, 19.24), (3.57, 19.29)])
+        drv._plan_with_recovery = lambda *a, **k: (planned.append(True) or [(4.10, 19.24), (4.00, 18.90), (3.57, 19.29)])
+
+        st1, _, _ = drv._handle_bumper_tap(3.57, 19.29, math.pi, (4.31, 19.25), True, 1, False, lambda: False)
+        self.assertIsNone(st1)
+        self.assertEqual(len(drv._recent_tap_log), 1)
+        self.assertFalse(any(c for _, c in recorded))
+        striped.clear()
+
+        st2, pts2, ideal2 = drv._handle_bumper_tap(3.57, 19.29, math.pi, (4.31, 19.25), True, 2, False, lambda: False)
+        self.assertIsNone(st2)
+        self.assertFalse(ideal2)
+        self.assertTrue(any(c for _, c in recorded), recorded)
+        self.assertTrue(planned, "Expected Nav2 detour after second close front tap")
+        self.assertEqual(len(striped), 0)
+        self.assertEqual(len(pts2), 3)
+
+    def test_third_consecutive_collision_forces_nav2_detour_after_escape(self):
+        drv = _make_driver()
+        drv.amcl_pose = [4.10, 19.24, math.pi]
+        drv.last_bump_event_mask = 2
+        drv.last_ranges = [1.5] * 360
+        for dg in range(-18, 19):
+            drv.last_ranges[dg % 360] = 0.26
+        escaped = []
+        planned = []
+        striped = []
+        drv._escape_open_space = lambda prefer_back=True: escaped.append(prefer_back)
+        drv._build_stripe_line_path = lambda *a, **k: (striped.append(True) or [(4.10, 19.24), (3.57, 19.29)])
+        drv._plan_with_recovery = lambda *a, **k: (planned.append(True) or [(4.20, 19.24), (4.00, 18.85), (3.57, 19.29)])
+
+        st, pts, ideal = drv._handle_bumper_tap(3.57, 19.29, math.pi, (4.31, 19.25), True, 3, False, lambda: False)
+        self.assertIsNone(st)
+        self.assertTrue(escaped)
+        self.assertFalse(ideal)
+        self.assertTrue(planned)
+        self.assertEqual(len(striped), 0)
+        self.assertEqual(len(pts), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

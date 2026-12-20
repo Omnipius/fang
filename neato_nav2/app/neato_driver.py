@@ -4879,7 +4879,19 @@ class NeatoDriver(Node):
         is_confirmed_obs = False
         local_tap_count = 0
         conf_cx, conf_cy = None, None
-        if not is_snag and bmask != 0 and (front_min > (t_front + 0.07) or consec_collisions >= 3):
+        if (
+            not is_snag
+            and bmask != 0
+            and (
+                front_min > (t_front + 0.07)
+                or consec_collisions >= 3
+                or (
+                    not on_mapped_wall
+                    and bool(bmask & 6)
+                    and math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) >= 0.28
+                )
+            )
+        ):
             cpts = self._bumper_contact_points(bmask)
             cx = sum(p[0] for p in cpts) / len(cpts)
             cy = sum(p[1] for p in cpts) / len(cpts)
@@ -4890,7 +4902,12 @@ class NeatoDriver(Node):
             self._recent_tap_log = [(ts, tx, ty, ifr) for ts, tx, ty, ifr in self._recent_tap_log if (now_tap - ts) <= 180.0]
             self._recent_tap_log.append((now_tap, cx, cy, bool(bmask & 6)))
             prox_r = 0.55 if lidar_overshot else 0.28
-            local_tap_count = sum(1 for _, tx, ty, _ in self._recent_tap_log if math.hypot(tx - cx, ty - cy) <= prox_r)
+            local_tap_count = sum(
+                1
+                for _, tx, ty, ifr in self._recent_tap_log
+                if math.hypot(tx - cx, ty - cy) <= prox_r
+                and (front_min > (t_front + 0.07) or consec_collisions >= 3 or ifr)
+            )
             flat_wall_edge = (
                 (not lidar_overshot)
                 and self.motion_profile == "edge"
@@ -5163,6 +5180,7 @@ class NeatoDriver(Node):
                 self._record_bumper_obstacle(bmask)
             self._escape_open_space(prefer_back=True)
             self._clear_costmaps(keep_bumpers=True)
+            force_nav2_detour = True
         if abort_check():
             self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
             return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)

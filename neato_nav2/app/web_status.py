@@ -2211,12 +2211,22 @@ class CleanMissionRunner:
                                             f"Skipping {zname} edge corner {target_idx}/{len(ring) - 1} ({st}, consec_skips={consec_edge_skips})"
                                         )
                                         next_ei = self._advance_after_skipped_corner(ring, target_idx)
-                                        keep_unblocked_target = (st == "timeout") and (not self._edge_waypoints_blocked_by_live_env([target_wp]))
+                                        cur_sk = self.mgr.get_live_state()["status"] if (consec_edge_skips >= 2 and mid_edge_replans < 6) else None
+                                        c_pose_sk = (cur_sk.get("amcl") or cur_sk.get("odom") or [target_wp["x"], target_wp["y"], 0.0]) if cur_sk else [target_wp["x"], target_wp["y"], 0.0]
+                                        c_xy_sk = (float(c_pose_sk[0]), float(c_pose_sk[1]))
+                                        keep_unblocked_target = (
+                                            not self._edge_waypoints_blocked_by_live_env([target_wp])
+                                            and (
+                                                st == "timeout"
+                                                or (
+                                                    target_wp.get("corner") in ("inside", "outside")
+                                                    and cur_sk is not None
+                                                    and math.hypot(target_wp["x"] - c_xy_sk[0], target_wp["y"] - c_xy_sk[1]) >= 0.65
+                                                )
+                                            )
+                                        )
                                         splice_ei = target_idx if keep_unblocked_target else next_ei
                                         if consec_edge_skips >= 2 and mid_edge_replans < 6 and (len(ring) - splice_ei) >= 4:
-                                            cur_sk = self.mgr.get_live_state()["status"]
-                                            c_pose_sk = cur_sk.get("amcl") or cur_sk.get("odom") or [target_wp["x"], target_wp["y"], 0.0]
-                                            c_xy_sk = (float(c_pose_sk[0]), float(c_pose_sk[1]))
                                             new_zp_sk = self._replan_single_zone(zid, c_xy_sk)
                                             planned_env_ver = int(cur_sk.get("live_env_version") or planned_env_ver)
                                             if new_zp_sk:
