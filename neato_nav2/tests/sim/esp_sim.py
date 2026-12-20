@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Python mirror of ESP32-C6 nav2_tcp_bridge.h motion & edge wall controllers for SITL."""
+
+import math
+
+from .config import SimConfig, clamp, ensure_ros_stubs
+from .esp_edge_legacy import (
+    edge_wall_control_alpha68,
+    edge_wall_control_alpha69,
+    edge_wall_control_alpha71,
+)
+from .esp_edge_modern import edge_wall_control_modern
+from .esp_lds_fit import FWS_86_PLUS, FWS_88_PLUS, MODERN_FWS, analyze_lds_wall
+from .world_model import VirtualRobotPlant
+
+ensure_ros_stubs()
+from coverage_planner import _wrap_angle  # noqa: E402
+
+
+def _closest_seg_proj(pts: list, mx: float, my: float) -> tuple:
+    best_seg, best_d2, best_t, best_l = 0, 1e9, 0.0, 0.0
+    for si in range(len(pts) - 1):
+        ax, ay = float(pts[si][0]), float(pts[si][1])
+        bx, by = float(pts[si + 1][0]), float(pts[si + 1][1])
+        vx, vy = bx - ax, by - ay
+        s2 = vx * vx + vy * vy
+        t = clamp(((mx - ax) * vx + (my - ay) * vy) / s2, 0.0, 1.0) if s2 > 1e-8 else 0.0
+        d2 = (mx - (ax + t * vx)) ** 2 + (my - (ay + t * vy)) ** 2
+        if d2 < best_d2:
+            best_seg, best_d2, best_t, best_l = si, d2, t, math.sqrt(s2)
+    return best_seg, best_d2, best_t, best_l
+
+
+def _find_carrot(pts: list, mx: float, my: float, gx: float, gy: float, d_goal: float, base_la: float) -> tuple:
+    if len(pts) == 1:
+        return gx, gy, d_goal
+    best_seg, best_d2, best_t, best_l = _closest_seg_proj(pts, mx, my)
+    cte = math.sqrt(best_d2)
+    rem = clamp(base_la - 0.55 * cte, 0.14, base_la)
+    rem_seg = best_l * (1.0 - best_t)
+    if best_l > 1e-4 and rem <= rem_seg:
+        u = best_t + rem / best_l
+        ax, ay = float(pts[best_seg][0]), float(pts[best_seg][1])
+        bx, by = float(pts[best_seg + 1][0]), float(pts[best_seg + 1][1])
+        return ax + u * (bx - ax), ay + u * (by - ay), cte
+    rem -= rem_seg
+    for si in range(best_seg + 1, len(pts) - 1):
+        ax, ay = float(pts[si][0]), float(pts[si][1])
+        bx, by = float(pts[si + 1][0]), float(pts[si + 1][1])
+        sl = math.hypot(bx - ax, by - ay)
+        if sl > 1e-4 and rem <= sl:
+            u = rem / sl
+            return ax + u * (bx - ax), ay + u * (by - ay), cte
+        rem -= sl
+    return gx, gy, cte
+
+
+class VirtualEspController:
+    """Faithful Python mirror of ESP32-C6 nav2_tcp_bridge.h motion & edge wall controllers."""
+
+    def __init__(self, plant: VirtualRobotPlant, cfg: SimConfig):
+        self.plant = plant
+        self.cfg = cfg
+        self.tf_x = 0.0
+        self.tf_y = 0.0
+        self.tf_yaw = 0.0
+        self.lds_ring = [9.9] * 72
+        self.lds_ranges = None
+        self.has_lds = False
+        self.lds_scan_odom_x = 0.0
+        self.lds_scan_odom_y = 0.0
+        self.lds_scan_odom_th = 0.0
+        self.wall_sensor_mm = 255.0
+        self.prev_edge_gap_m = -1.0
+        self.edge_psi_trim = 0.0
+        self.edge_graze_cushion_m = 0.0
+        self.side_graze_until_s = 0.0
+        self.side_graze_dir = 0.0
+        self.side_graze_count = 0
+        self.side_graze_window_s = 0.0
+        self.side_graze_last_mask = 0
+        self.side_graze_emit_s = -1.0
+        self.edge_hold_rem_m = 0.0
+        self.edge_hold_ox = 0.0
+        self.edge_hold_oy = 0.0
+        self.motion_profile = "transit"
+        self.rotating_in_place = False
+
+    def _is_new_graze_ep(self, t_s: float) -> bool:
+        return (
+            self.side_graze_until_s == 0.0
+            or t_s >= self.side_graze_until_s
+            or (self.side_graze_emit_s >= 0.0 and (t_s - self.side_graze_emit_s) >= 0.45)
+        )
+
+    def _apply_right_graze(self, new_ep: bool):
+        self.edge_psi_trim = max(0.0, self.edge_psi_trim)
+        if new_ep:
+            self.edge_graze_cushion_m = min(0.012, self.edge_graze_cushion_m + 0.004)
+
+    def _reset_graze_window(self, bmask: int, t_s: float):
+        if self.side_graze_window_s == 0.0 or (t_s - self.side_graze_window_s) > 2.5 or bmask != self.side_graze_last_mask:
+            self.side_graze_count, self.side_graze_window_s, self.side_graze_last_mask = 0, t_s, bmask
+
+    def on_bumper_mask(self, bmask: int, t_s: float) -> bool:
+        """Mirror ESP32-C6 parse_bumpers() side-graze handling + adaptive cushion."""
+        if bmask not in (1, 8):
+            return False
+        self._reset_graze_window(bmask, t_s)
+        new_ep = self._is_new_graze_ep(t_s)
+        if new_ep and self.side_graze_count < 255:
+            self.side_graze_count += 1
+        if self.side_graze_count > 2:
+            self.side_graze_until_s = 0.0
+            return False
+        self.side_graze_until_s = t_s + 0.55
+        self.side_graze_dir = 1.0 if bmask == 8 else -1.0
+        if bmask == 8:
+            self._apply_right_graze(new_ep)
+        if self.side_graze_emit_s < 0.0 or (t_s - self.side_graze_emit_s) >= 0.45:
+            self.side_graze_emit_s = t_s
+        return True
+
+    def set_tf(self, tx: float, ty: float, tyaw: float):
+        self.tf_x = float(tx)
+        self.tf_y = float(ty)
+        self.tf_yaw = _wrap_angle(float(tyaw))
+
+    def est_pose(self) -> tuple:
+        c, s = math.cos(self.tf_yaw), math.sin(self.tf_yaw)
+        ox, oy, oth = self.plant.odom_x, self.plant.odom_y, self.plant.odom_th
+        return (
+            self.tf_x + c * ox - s * oy,
+            self.tf_y + s * ox + c * oy,
+            _wrap_angle(self.tf_yaw + oth),
+        )
+
+    def _edge_wall_control(self, psi_wall: float, wall_aligned: bool, along_rem: float, d_goal: float, herr: float, cte: float, vt: float, wt: float) -> tuple:
+        fit = analyze_lds_wall(self, psi_wall, along_rem, d_goal)
+        fw, t_front = self.cfg.firmware_version, self.cfg.turret_to_front_m
+        lim = 0.16 if fw in FWS_88_PLUS else 0.18
+        box_lim = t_front + (0.15 if fw in FWS_88_PLUS else 0.16)
+        approaching = along_rem <= lim or d_goal <= lim or fit["front_box_x"] <= box_lim
+        in_straight = (not approaching) and d_goal > 0.07 and abs(herr) < 0.55 and abs(psi_wall) < 0.65 and fit["front_box_x"] > (t_front + 0.045)
+        ctx = {"psi_wall": psi_wall, "wall_aligned": wall_aligned, "along_rem": along_rem, "cte": cte, "approaching_corner": approaching, "in_straight": in_straight}
+        dispatch = {"alpha68": edge_wall_control_alpha68, "alpha69": edge_wall_control_alpha69}
+        fn = dispatch.get(fw, edge_wall_control_modern if fw in MODERN_FWS else edge_wall_control_alpha71)
+        return fn(self, fit, ctx, vt, wt)
+
+    def _arrive_radius(self, fw: str, has_yaw: bool) -> float:
+        is_clean = self.motion_profile in ("clean", "edge")
+        if has_yaw or not is_clean:
+            return 0.08
+        if fw in FWS_86_PLUS:
+            return 0.020 if self.motion_profile == "edge" else 0.040
+        return 0.045
+
+    def _goal_reached(self, d_goal: float, edge_wall_leg: bool, wall_aligned: bool, along_rem: float, lat_err: float, has_yaw: bool) -> bool:
+        fw = self.cfg.firmware_version
+        edge_plane_lim = 0.012 if fw in ("alpha86", "alpha87") else 0.035
+        if edge_wall_leg and wall_aligned and along_rem <= edge_plane_lim and abs(lat_err) <= 0.18 and d_goal <= 0.22:
+            return True
+        return d_goal < self._arrive_radius(fw, has_yaw)
+
+    def _update_rotate_state(self, near_edge_plane: bool, herr: float):
+        if near_edge_plane:
+            self.rotating_in_place = False
+        elif not self.rotating_in_place and abs(herr) > 0.90:
+            self.rotating_in_place = True
+        elif self.rotating_in_place and abs(herr) < 0.18:
+            self.rotating_in_place = False
+
+    def _apply_graze_override(self, vt: float, wt: float) -> tuple:
+        if self.cfg.firmware_version == "alpha91" and 0.0 < self.side_graze_until_s and self.plant.t_s < self.side_graze_until_s:
+            return min(vt, 0.068), (max(wt, 0.28) if self.side_graze_dir > 0.0 else min(wt, -0.28))
+        return vt, wt
+
+    def compute_path_cmd(self, pts: list, final_yaw: float, has_yaw: bool) -> tuple:
+        """Compute one ESP32 MODE_PATH tick (reached, vt, wt)."""
+        mx, my, mth = self.est_pose()
+        gx, gy = float(pts[-1][0]), float(pts[-1][1])
+        d_goal = math.hypot(gx - mx, gy - my)
+        edge_wall_leg = self.motion_profile == "edge" and not has_yaw
+        psi_wall = _wrap_angle(mth - final_yaw)
+        wall_aligned = abs(psi_wall) < 0.55
+        fx_w, fy_w = math.cos(final_yaw), math.sin(final_yaw)
+        along_rem, lat_err = (gx - mx) * fx_w + (gy - my) * fy_w, -(gx - mx) * fy_w + (gy - my) * fx_w
+        if self._goal_reached(d_goal, edge_wall_leg, wall_aligned, along_rem, lat_err, has_yaw):
+            self.rotating_in_place = False
+            return True, 0.0, 0.0
+        is_clean = self.motion_profile in ("clean", "edge")
+        base_la = clamp(0.22 + 0.25 * abs(self.plant.vx), 0.22, 0.30) if is_clean else clamp(0.36 + 0.45 * abs(self.plant.vx), 0.34, 0.48)
+        cx, cy, cte = _find_carrot(pts, mx, my, gx, gy, d_goal, base_la)
+        c, s = math.cos(mth), math.sin(mth)
+        lx, ly = c * (cx - mx) + s * (cy - my), -s * (cx - mx) + c * (cy - my)
+        herr = math.atan2(ly, lx)
+        self._update_rotate_state(edge_wall_leg and wall_aligned and -0.05 < along_rem <= 0.22 and abs(lat_err) <= 0.22, herr)
+        if self.rotating_in_place:
+            return self._rotate_in_place_cmd(herr, is_clean)
+        vt, wt = self._compute_drive_cmd(lx, ly, d_goal, cte, is_clean)
+        if self.motion_profile == "edge":
+            self._tick_edge_hold()
+            vt, wt = self._edge_wall_control(psi_wall, wall_aligned, along_rem, d_goal, herr, cte, vt, wt)
+        vt, wt = self._apply_graze_override(vt, wt)
+        return False, vt, wt
+
+    def _rotate_in_place_cmd(self, herr: float, is_clean: bool) -> tuple:
+        if abs(self.plant.vx) > 0.03:
+            return False, 0.0, 0.0
+        mag = clamp(0.85 * abs(herr), 0.07, 0.34 if is_clean else 0.40)
+        return False, 0.0, (mag if herr >= 0.0 else -mag)
+
+    def _compute_drive_cmd(self, lx: float, ly: float, d_goal: float, cte: float, is_clean: bool) -> tuple:
+        prof_max_v = 0.12 if self.motion_profile == "edge" else (0.14 if self.motion_profile == "clean" else 0.22)
+        l_eff = max(0.16, math.hypot(lx, ly))
+        kappa = (2.0 * ly) / (l_eff * l_eff)
+        vt = prof_max_v / (1.0 + 1.8 * abs(kappa) + 1.5 * max(0.0, cte - 0.06))
+        min_v = 0.035 if d_goal < 0.25 else 0.06
+        if d_goal < 0.55:
+            vt = min(vt, max(min_v, 0.34 * d_goal + 0.020))
+        vt = clamp(vt, min_v, prof_max_v)
+        max_w = 0.40 if is_clean else 0.50
+        return vt, clamp(vt * kappa, -max_w, max_w)
+
+    def _tick_edge_hold(self):
+        if self.edge_hold_rem_m > 0.0:
+            dh = math.hypot(self.plant.odom_x - self.edge_hold_ox, self.plant.odom_y - self.edge_hold_oy)
+            self.edge_hold_ox = self.plant.odom_x
+            self.edge_hold_oy = self.plant.odom_y
+            self.edge_hold_rem_m = max(0.0, self.edge_hold_rem_m - dh)

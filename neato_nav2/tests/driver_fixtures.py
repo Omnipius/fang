@@ -110,3 +110,65 @@ def make_stub_driver(motion_profile="clean"):
     drv._stationary_pose_fix = lambda *a, **kw: {"ok": True}
     drv.get_logger = DummyLogger
     return drv
+
+
+def make_behavior_driver():
+    """Construct a NeatoDriver configured for edge/bumper/replan behavioral tests."""
+    d = neato_driver.NeatoDriver.__new__(neato_driver.NeatoDriver)
+    d.motion_profile = "edge"
+    d.amcl_pose = [0.50, 0.50, 0.0]
+    d.odom_x = 0.0
+    d.odom_y = 0.0
+    d.odom_th = 0.0
+    d.tf_map_odom = [0.0, 0.0, 0.0]
+    d._bumper_lock = threading.Lock()
+    d._tf_lock = threading.Lock()
+    d._loc_lock = threading.Lock()
+    d._chamfer_lock = threading.Lock()
+    d._env_lock = threading.Lock()
+    d._last_scan_ts = time.monotonic()
+    d._last_scan_odom = None
+    d.last_ranges = [2.0] * 360
+    d.latest_scan_xy = []
+    d.active_nav_path = []
+    d.kinematics = {"turret_to_front_m": 0.2454, "laser_x_offset": -0.0929, "laser_y_offset": -0.0007}
+    for name in ("rotate_done_ev", "move_done_ev", "stalled_ev", "obstacle_ev", "bumper_ev", "snag_ev", "uart_fault_ev", "reached_ev", "goal_cancel_ev"):
+        setattr(d, name, threading.Event())
+    d.engaged = True
+    d.auto_mode = True
+    d.sock = object()
+    d.wheel_drops = False
+    d.mode = "nav"
+    d.esp_mode = 1
+    d._last_telem_ts = time.monotonic()
+    d._last_rear_collision_ts = 0.0
+    d._high_err_streak = 0
+    d._drift_fix_needed = False
+    d._bumper_hits = []
+    d._recent_tap_log = []
+    d._confirmed_obstacles = []
+    d._edge_hold_next_m = 0.0
+    d.last_error = ""
+    d._sent_lines = []
+    d._logger = DummyLogger()
+    d.get_logger = lambda: d._logger
+
+    def _send_line(s):
+        d._sent_lines.append(s)
+        if s.startswith("#ROTATE_REL"):
+            d.rotate_done_ev.set()
+        elif s.startswith("#MOVE"):
+            d.move_done_ev.set()
+        return True
+
+    d._send_line = _send_line
+    d._wait_fresh_scan = lambda timeout=2.5: True
+    d._load_static_map = lambda: None
+    d._is_world_keepout = lambda x, y: False
+    d._record_bumper_obstacle = lambda m, confirmed=False: None
+    d._clear_costmaps = lambda keep_bumpers=False: None
+    d._auto_relocalize_if_drifted = lambda force_global=False: None
+    d._escape_open_space = lambda prefer_back=True: None
+    d._build_stripe_line_path = lambda *a, **k: [(0.5, 0.5), (1.0, 0.5)]
+    d._plan_with_recovery = lambda *a, **k: [(0.5, 0.5), (1.0, 0.5)]
+    return d

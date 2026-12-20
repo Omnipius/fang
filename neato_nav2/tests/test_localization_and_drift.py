@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Unit tests for Chamfer scan-matching localization, drift guards, and handshake isolation."""
+
+import math
+import threading
+import time
+import types
+import unittest
+
+import numpy as np
+
+from driver_fixtures import make_stub_driver
+from ros_stubs import install_ros_stubs
+
+install_ros_stubs()
+import neato_driver  # noqa: E402
+
+
+_ASYM_ROOM_SEGS = (
+    (0.40, 0.40, 5.20, 0.40),
+    (5.20, 0.40, 5.20, 3.10),
+    (5.20, 3.10, 3.40, 3.10),
+    (3.40, 3.10, 3.40, 4.90),
+    (3.40, 4.90, 0.40, 4.90),
+    (0.40, 4.90, 0.40, 0.40),
+    (1.70, 2.50, 2.20, 2.50),
+    (1.70, 2.50, 1.70, 3.20),
+)
+
+
+def _seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    vx, vy = x2 - x1, y2 - y1
+    l2 = vx * vx + vy * vy
+    t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / l2))
+    return math.hypot(px - (x1 + t * vx), py - (y1 + t * vy))
+
+
+def _build_asym_room_map() -> dict:
+    h, w, res = 120, 120, 0.05
+    occ = np.zeros((h, w), dtype=bool)
+    free = np.ones((h, w), dtype=bool)
+    dist = np.full((h, w), 3.0, dtype=np.float32)
+    for r_i in range(h):
+        wy = (h - 1 - r_i) * res
+        for c_i in range(w):
+            wx = c_i * res
+            d_m = min(_seg_dist(wx, wy, *sg) for sg in _ASYM_ROOM_SEGS)
+            dist[r_i, c_i] = d_m
+            inside = (0.40 < wx < 5.20 and 0.40 < wy < 3.10) or (0.40 < wx < 3.40 and 0.40 < wy < 4.90)
+            if d_m < 0.035:
+                occ[r_i, c_i] = True
+                free[r_i, c_i] = False
+            elif not inside:
+                free[r_i, c_i] = False
+    return {"dist_map": dist, "free": free, "occ": occ, "res": res, "ox": 0.0, "oy": 0.0, "h": h, "w": w}
+
+
+def _build_symmetric_square_map() -> dict:
+    h, w, res = 100, 100, 0.05
+    segs = ((0.5, 0.5, 4.5, 0.5), (4.5, 0.5, 4.5, 4.5), (4.5, 4.5, 0.5, 4.5), (0.5, 4.5, 0.5, 0.5))
+    occ = np.zeros((h, w), dtype=bool)
+    free = np.ones((h, w), dtype=bool)
+    dist = np.full((h, w), 3.0, dtype=np.float32)
+    for r_i in range(h):
+        wy = (h - 1 - r_i) * res
+        for c_i in range(w):
+            wx = c_i * res
+            d_m = min(_seg_dist(wx, wy, *sg) for sg in segs)
+            dist[r_i, c_i] = d_m
+            if d_m < 0.035:
+                occ[r_i, c_i] = True
+                free[r_i, c_i] = False
+            elif not (0.5 < wx < 4.5 and 0.5 < wy < 4.5):
+                free[r_i, c_i] = False
+    return {"dist_map": dist, "free": free, "occ": occ, "res": res, "ox": 0.0, "oy": 0.0, "h": h, "w": w}, segs
+
+
+def _ray_hit_dist(tx: float, ty: float, dx: float, dy: float, segs) -> float:
+    best_t = 5.0
+    for x1, y1, x2, y2 in segs:
+        sx, sy = x2 - x1, y2 - y1
+        den = dx * sy - dy * sx
+        if abs(den) < 1e-8:
+            continue
+        qpx, qpy = x1 - tx, y1 - ty
+        t = (qpx * sy - qpy * sx) / den
+        u = (qpx * dy - qpy * dx) / den
+        if 0.16 <= t < best_t and 0.0 <= u <= 1.0:
+            best_t = t
+    return best_t
+
+
+def _raycast_segments(rx: float, ry: float, rth: float, segs, lx: float = -0.0929, ly: float = -0.0007) -> list:
+    tx = rx + math.cos(rth) * lx - math.sin(rth) * ly
+    ty = ry + math.sin(rth) * lx + math.cos(rth) * ly
+    rng = [float("inf")] * 360
+    for deg in range(0, 360, 3):
+        a = rth + math.radians(deg)
+        best_t = _ray_hit_dist(tx, ty, math.cos(a), math.sin(a), segs)
+        if best_t <= 4.95:
+            rng[deg] = best_t
+    return rng
+
+
+def _add_wedge_occlusion(scan: list, width_deg: int) -> list:
+    out = list(scan)
+    for d in range(0, width_deg):
+        if out[d] > 0.75:
+            out[d] = 0.60 + 0.10 * ((d % 5) / 4.0)
+    return out
+
+
+class LocalizationAndDriftTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.smap = _build_asym_room_map()
+        cls.tx, cls.ty, cls.tyaw = 2.60, 1.65, 0.25
+        cls.scan = _raycast_segments(cls.tx, cls.ty, cls.tyaw, _ASYM_ROOM_SEGS)
+
+    def test_chamfer_tier2_recovers_beyond_tier1_box(self):
+        res = neato_driver.NeatoDriver._chamfer_track_step(
+            self.smap, self.scan, self.tx - 0.30, self.ty - 0.12, self.tyaw - math.radians(18.0),
+            allow_wide=True, allow_full_yaw=False,
+        )
+        self.assertTrue(res.get("accept"))
+        self.assertEqual(res.get("tier"), 2)
+        self.assertLess(math.hypot(res["best_x"] - self.tx, res["best_y"] - self.ty), 0.08)
+
+    def test_chamfer_tier2_tolerates_unmodeled_clutter(self):
+        cluttered = list(self.scan)
+        hits = 0
+        for deg in range(0, 360, 3):
+            if cluttered[deg] < 4.5:
+                hits += 1
+                if hits % 5 == 0:
+                    cluttered[deg] = max(0.35, cluttered[deg] - 0.45)
+        res = neato_driver.NeatoDriver._chamfer_track_step(
+            self.smap, cluttered, self.tx - 0.35, self.ty + 0.25, self.tyaw - math.radians(22.0),
+            allow_wide=True, allow_full_yaw=False,
+        )
+        self.assertTrue(res.get("accept"))
+        self.assertEqual(res.get("tier"), 2)
+        self.assertLess(math.hypot(res["best_x"] - self.tx, res["best_y"] - self.ty), 0.12)
+
+    def test_chamfer_tier3_accepts_asymmetric_and_rejects_symmetric_square(self):
+        res_ok = neato_driver.NeatoDriver._chamfer_track_step(
+            self.smap, self.scan, self.tx - 1.10, self.ty + 0.40,
+            neato_driver.wrap_angle(self.tyaw + math.radians(135.0)),
+            allow_wide=True, allow_full_yaw=True,
+        )
+        self.assertTrue(res_ok.get("accept"))
+        self.assertEqual(res_ok.get("tier"), 3)
+        self.assertLess(math.hypot(res_ok["best_x"] - self.tx, res_ok["best_y"] - self.ty), 0.12)
+
+        sq_map, sq_segs = _build_symmetric_square_map()
+        sq_scan = _raycast_segments(2.50, 2.50, 0.0, sq_segs, lx=0.0, ly=0.0)
+        res_sym = neato_driver.NeatoDriver._chamfer_track_step(
+            sq_map, sq_scan, 1.90, 2.50, math.radians(90.0),
+            allow_wide=False, allow_full_yaw=True, laser_x=0.0, laser_y=0.0,
+        )
+        self.assertIs(res_sym.get("accept"), False)
+
+    def test_chamfer_tier4_global_fallback_recovers_large_slip(self):
+        res = neato_driver.NeatoDriver._chamfer_track_step(
+            self.smap, self.scan, 1.50, 4.10,
+            neato_driver.wrap_angle(self.tyaw + math.radians(160.0)),
+            allow_wide=True, allow_full_yaw=True, allow_global=True,
+        )
+        self.assertTrue(res.get("accept"))
+        self.assertEqual(res.get("tier"), 4)
+        self.assertLess(math.hypot(res["best_x"] - self.tx, res["best_y"] - self.ty), 0.12)
+
+    def test_large_unmapped_obstacle_wedge_keeps_tier1_lock_and_recovers_slip(self):
+        tree_scan = _add_wedge_occlusion(self.scan, 145)
+        pts = neato_driver.NeatoDriver._extract_chamfer_pts(tree_scan, step=3)
+        raw_err, trim_err, inl = neato_driver.NeatoDriver._chamfer_eval_stats(self.smap, pts[0], pts[1], self.tx, self.ty, self.tyaw)
+        self.assertGreater(raw_err, 0.14)
+        self.assertLess(trim_err, 0.05)
+        self.assertGreaterEqual(inl, 0.55)
+        hold = neato_driver.NeatoDriver._chamfer_track_step(
+            self.smap, tree_scan, self.tx + 0.04, self.ty - 0.03, self.tyaw + math.radians(3.0),
+            allow_wide=True, allow_full_yaw=True, allow_global=True,
+        )
+        self.assertEqual(hold.get("tier"), 1)
+        self.assertLess(math.hypot(hold["best_x"] - self.tx, hold["best_y"] - self.ty), 0.08)
+        self.assertLess(abs(math.degrees(neato_driver.wrap_angle(hold["best_yaw"] - self.tyaw))), 6.0)
+
+        smaller_tree = _add_wedge_occlusion(self.scan, 75)
+        slip = neato_driver.NeatoDriver._chamfer_track_step(
+            self.smap, smaller_tree, self.tx - 0.40, self.ty + 0.15, self.tyaw - math.radians(25.0),
+            allow_wide=True, allow_full_yaw=True, allow_global=True,
+        )
+        self.assertTrue(slip.get("accept"))
+        self.assertLess(math.hypot(slip["best_x"] - self.tx, slip["best_y"] - self.ty), 0.15)
+
+    def test_stale_scan_odom_is_ignored_in_auto_relocalize(self):
+        drv = make_stub_driver()
+        drv._load_static_map = lambda: self.smap
+        drv.tf_map_odom = [4.31, 14.33, 0.70]
+        drv.amcl_pose = [4.31, 14.33, 0.70]
+        drv.last_known_amcl = [4.31, 14.33, 0.70]
+        drv._last_scan_odom = (-12.16, 1.15, 3.14)
+        drv._last_scan_seq = 5
+        drv._last_scan_ts = time.monotonic()
+        drv._broadcast_odom_tf = lambda stamp=None: None
+        drv._update_amcl_from_tf = lambda: neato_driver.NeatoDriver._update_amcl_from_tf(drv)
+        drv._clear_costmaps = lambda: None
+        drv._send_line = lambda *a, **kw: True
+        drv._wait_fresh_scan = lambda timeout=2.5: True
+        drv._match_scan_chamfer = lambda *a, **kw: {
+            "ok": True, "accept": True, "tier": 0,
+            "best_x": 4.30, "best_y": 14.45, "best_yaw": 0.70,
+            "cur_err": 0.40, "best_err": 0.062, "dpos": 12.21, "dyaw_deg": 179.8,
+        }
+        res = neato_driver.NeatoDriver._auto_relocalize_if_drifted(drv, force_global=True)
+        self.assertIs(res.get("reseeded"), True)
+        self.assertLess(math.hypot(drv.amcl_pose[0] - 4.30, drv.amcl_pose[1] - 14.45), 0.02)
+        self.assertLess(math.hypot(drv.last_known_amcl[0] - 4.30, drv.last_known_amcl[1] - 14.45), 0.02)
+
+    def test_dispatch_frame_drops_telemetry_and_scan_during_handshake(self):
+        drv = make_stub_driver()
+        drv._engage_handshake_active = True
+        drv.valid_rays = 0
+        drv._last_scan_seq = 0
+        drv._last_scan_odom = None
+        drv._dispatch_frame("#T 1000 -12.1600 1.1500 3.1400 0.000 0.000 0 0 0 80.0 0 0 0.00 0 0 999.0")
+        drv._dispatch_frame("#S 1000 -12.1600 1.1500 3.1400|0:1000,90:1000,180:1000,270:1000")
+        self.assertEqual(drv.odom_x, 0.0)
+        self.assertEqual(drv._last_scan_seq, 0)
+        self.assertIsNone(drv._last_scan_odom)
+
+    def test_out_of_bounds_amcl_pose_does_not_corrupt_last_known_amcl(self):
+        drv = make_stub_driver()
+        drv._tf_lock = threading.Lock()
+        drv.passive_mapping = False
+        drv._static_map = {"origin_x": -2.0, "origin_y": -2.0, "w": 200, "h": 440, "res": 0.05}
+        drv.last_known_amcl = [4.31, 14.33, 0.70]
+        drv.tf_map_odom = [-7.86, 13.30, -2.44]
+        neato_driver.NeatoDriver._update_amcl_from_tf(drv)
+        self.assertEqual(drv.amcl_pose, [-7.86, 13.3, -2.44])
+        self.assertEqual(drv.last_known_amcl, [4.31, 14.33, 0.70])
+        drv.tf_map_odom = [4.30, 14.45, 0.70]
+        neato_driver.NeatoDriver._update_amcl_from_tf(drv)
+        self.assertEqual(drv.last_known_amcl, [4.3, 14.45, 0.7])
+
+    def test_scan_frame_does_not_overwrite_live_odom(self):
+        drv = make_stub_driver()
+        drv.odom_x, drv.odom_y, drv.odom_th = 1.25, 2.50, 0.45
+        drv._engage_handshake_active = False
+        drv._last_scan_seq = 0
+        drv._last_scan_ts = 0.0
+        drv._last_scan_odom = None
+        drv._prev_scan_sig = None
+        drv._prev_scan_odom = None
+        drv._frozen_scan_streak = 0
+        drv.scan_ev = threading.Event()
+        drv._publish_scan_msg = lambda ranges, dt: None
+        drv._broadcast_odom_tf = lambda stamp=None: None
+        drv._update_amcl_from_tf = lambda: None
+        drv._dispatch_frame("#S 2000 0.1000 0.2000 1.5000|0:1200,90:1200,180:1200,270:1200")
+        self.assertAlmostEqual(drv.odom_x, 1.25, places=4)
+        self.assertAlmostEqual(drv.odom_y, 2.50, places=4)
+        self.assertAlmostEqual(drv.odom_th, 0.45, places=4)
+
+
+if __name__ == "__main__":
+    unittest.main()

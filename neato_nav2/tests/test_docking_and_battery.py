@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Unit tests for calibrated battery math, recharge policy, telemetry fuel parsing, and dock abort."""
+
+import inspect
+import threading
+import time
+import types
+import unittest
+
+from driver_fixtures import DummyLogger, make_stub_driver
+from ros_stubs import install_ros_stubs
+
+install_ros_stubs()
+import neato_driver  # noqa: E402
+from web import mission_helpers  # noqa: E402
+import web_status  # noqa: E402
+
+
+class _FakeMgr:
+    def __init__(self):
+        self.mqtt_bridge = None
+
+    def is_running(self):
+        return False
+
+    def get_logger(self):
+        return DummyLogger()
+
+    def dock_with_reconnect(self, context="", cancel_ev=None):
+        return {"success": True}
+
+    def disengage(self):
+        pass
+
+    def get_live_state(self, force=False):
+        return {"status": {"ext_pwr": 0}}
+
+
+class DockingAndBatteryTests(unittest.TestCase):
+    def test_calibrate_battery_pct_matches_shutdown_floor(self):
+        expected = (
+            (28.0, 0.0),
+            (27.0, 0.0),
+            (42.4, 20.0),
+            (48.5, 28.5),
+            (64.0, 50.0),
+            (85.6, 80.0),
+            (100.0, 100.0),
+        )
+        for mod in (neato_driver, web_status):
+            for raw, cal in expected:
+                self.assertEqual(mod.calibrate_battery_pct(raw), cal)
+
+    def test_needs_recharge_uses_calibrated_reserve_and_no_duration_cap(self):
+        runner = object.__new__(web_status.CleanMissionRunner)
+        now = time.monotonic()
+        old_start = now - 180.0 * 60.0
+
+        need_dock, msg_dock = runner._needs_recharge(
+            {"fuel_pct": 20.0, "raw_fuel_pct": 42.4, "fuel_valid": True, "amcl": [0.0, 0.0, 0.0]}, now
+        )
+        self.assertTrue(need_dock)
+        self.assertIn("raw 42%", msg_dock)
+
+        need_far, msg_far = runner._needs_recharge(
+            {"fuel_pct": 28.5, "raw_fuel_pct": 48.5, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, now
+        )
+        self.assertTrue(need_far)
+        self.assertTrue("raw 48%" in msg_far or "raw 49%" in msg_far, msg_far)
+
+        need_ok, _ = runner._needs_recharge(
+            {"fuel_pct": 30.0, "raw_fuel_pct": 49.6, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, now
+        )
+        self.assertFalse(need_ok)
+
+        need_zero, msg_zero = runner._needs_recharge(
+            {"fuel_pct": 0.0, "raw_fuel_pct": 28.0, "fuel_valid": True, "amcl": [0.0, 0.0, 0.0]}, now
+        )
+        self.assertTrue(need_zero)
+        self.assertIn("fuel=0%", msg_zero)
+
+        self.assertFalse(runner._needs_recharge(
+            {"fuel_pct": 0.0, "raw_fuel_pct": 0.0, "fuel_valid": False, "amcl": [0.0, 0.0, 0.0]}, old_start
+        )[0])
+        self.assertFalse(runner._needs_recharge(
+            {"fuel_pct": 50.0, "raw_fuel_pct": 64.0, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, old_start
+        )[0])
+
+    def test_recharge_and_resume_targets_80_calibrated_from_ha_raw(self):
+        default_target = inspect.signature(web_status.CleanMissionRunner._recharge_and_resume).parameters["target_pct"].default
+        self.assertEqual(default_target, 80.0)
+        orig_get = mission_helpers._ha_get_state
+        orig_btn = mission_helpers._ha_press_button
+        orig_mono = mission_helpers.time.monotonic
+        polls, seq, msgs, fake_t = [0], ["80", "86"], [], [100.0]
+
+        def _fake_mono():
+            val = fake_t[0]
+            fake_t[0] += 65.0
+            return val
+
+        def _fake_get(eid):
+            if eid == "sensor.neato_vacuum_fuel_percent":
+                i = min(polls[0], len(seq) - 1)
+                polls[0] += 1
+                return seq[i]
+            return "on" if eid == "binary_sensor.neato_vacuum_charging_active" else ""
+
+        try:
+            runner = object.__new__(web_status.CleanMissionRunner)
+            runner.mgr = _FakeMgr()
+            runner.lock = threading.Lock()
+            runner.cancel_ev = threading.Event()
+            runner.state, runner.message = "running", ""
+            runner._set_msg = msgs.append
+            runner._ensure_engaged = lambda max_tries=3: True
+            mission_helpers._ha_get_state = _fake_get
+            mission_helpers._ha_press_button = lambda eid: None
+            mission_helpers.time.monotonic = _fake_mono
+            self.assertTrue(runner._recharge_and_resume("test_reason"))
+            self.assertEqual(polls[0], 2)
+            self.assertTrue(any("72% / 80%, raw 80%" in m for m in msgs), msgs)
+            self.assertTrue(any("81% / 80%, raw 86%" in m for m in msgs), msgs)
+        finally:
+            mission_helpers._ha_get_state = orig_get
+            mission_helpers._ha_press_button = orig_btn
+            mission_helpers.time.monotonic = orig_mono
+
+    def test_telemetry_frame_calibrates_fuel_pct(self):
+        drv = make_stub_driver()
+        drv._engage_handshake_active = False
+        drv._last_telem_ts = 0.0
+        drv.bumpers = {}
+        drv.motion_tracker = types.SimpleNamespace(record_telemetry=lambda *a, **k: None, record_event=lambda *a, **k: None)
+        drv._update_amcl_from_tf = lambda: None
+        drv._dispatch_frame("#T 1000 0.0 0.0 0.0 0.0 0.0 0 0 0 65.0 1 1 0.0 0 0 18.0 12.0")
+        self.assertEqual(drv.raw_fuel_pct, 65.0)
+        self.assertAlmostEqual(drv.fuel_pct, 51.4, places=1)
+        self.assertTrue(drv.fuel_valid)
+
+    def test_recover_disconnect_aborts_when_robot_back_on_dock(self):
+        disengaged = []
+        runner = object.__new__(web_status.CleanMissionRunner)
+        runner.cancel_ev = threading.Event()
+        runner._motors_desired_on = False
+        runner._motors_last_change_ts = 0.0
+        runner._motor_zero_since = 0.0
+        runner._eco_off_since = None
+        runner._set_msg = lambda m: None
+        runner._ensure_engaged = lambda max_tries=5, keep_stack_on_fail=True: True
+        runner.mgr = types.SimpleNamespace(
+            latest_status={"wheel_drops": False, "amcl": [1.0, 2.0, 0.0]},
+            last_amcl=[1.0, 2.0, 0.0],
+            get_logger=lambda: DummyLogger(),
+            get_live_state=lambda force=False: {"status": {"ext_pwr": 1, "vext_v": 18.5, "amcl": [0.0, 0.0, 0.0]}},
+            call_driver=lambda *a, **kw: {},
+            disengage=lambda: disengaged.append(True),
+        )
+        res = runner._recover_disconnect("edge", rearm_clean=True)
+        self.assertFalse(res)
+        self.assertTrue(disengaged)
+
+
+if __name__ == "__main__":
+    unittest.main()

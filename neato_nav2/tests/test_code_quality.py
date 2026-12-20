@@ -11,15 +11,9 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 NEATO_ROOT = os.path.join(REPO_ROOT, "neato_nav2")
 
 # Temporary allowlist for monoliths slated for Phases 5-6. Shrinks to empty by Phase 7.
-LEGACY_LINE_ALLOWLIST = {
-    "neato_nav2/app/virtual_slugo.py",
-    "neato_nav2/tests/test_edge_and_ui_behaviors.py",
-}
+LEGACY_LINE_ALLOWLIST = set()
 
-LEGACY_CC_ALLOWLIST = {
-    "neato_nav2/app/virtual_slugo.py",
-    "neato_nav2/tests/test_edge_and_ui_behaviors.py",
-}
+LEGACY_CC_ALLOWLIST = set()
 
 HARD_LINE_CAP = 1000
 TARGET_LINE_CAP = 500
