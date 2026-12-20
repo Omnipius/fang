@@ -2932,10 +2932,21 @@ class NeatoDriver(Node):
                 self._env_dirty = True
                 self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
                 self._live_plan_map_ver = -1
-                new_added = (~struct_mask) & free & (self._env_log_odds >= 2.2)
-                if self._env_added_mask is None or int(np.sum(new_added != self._env_added_mask)) >= 1:
+                if getattr(self, "_env_interior_clearable", None) is not None:
+                    new_added, new_cleared = self._compute_live_env_masks(free)
+                else:
+                    new_added = (~struct_mask) & free & (self._env_log_odds >= 2.2)
+                    new_cleared = getattr(self, "_env_cleared_mask", None)
+                changed_add = self._env_added_mask is None or int(np.sum(new_added != self._env_added_mask)) >= 1
+                changed_clr = new_cleared is not None and (
+                    self._env_cleared_mask is None or int(np.sum(new_cleared != self._env_cleared_mask)) >= 1
+                )
+                if changed_add or changed_clr:
                     self._env_added_mask = new_added
                     self._live_env_added_cells = int(np.sum(new_added))
+                    if new_cleared is not None:
+                        self._env_cleared_mask = new_cleared
+                        self._live_env_cleared_cells = int(np.sum(new_cleared))
                     self._env_last_save_ts = time.monotonic()
                     try:
                         self._persist_live_env_unlocked(smap)
@@ -4739,7 +4750,10 @@ class NeatoDriver(Node):
                                 cur_x, cur_y, cur_yaw, res, now_c
                             )
                         elif tier in (2, 3) and not is_stationary and (raw_dpos >= 0.30 or abs(raw_dyaw_deg) >= 15.0):
-                            if tier == 2 and abs(raw_dyaw_deg) > 45.0:
+                            if tier == 2 and (
+                                abs(raw_dyaw_deg) > 45.0
+                                or (raw_dpos > 0.45 and (float(res.get("best_err", 9.0)) > 0.060 or self.motion_profile in ("edge", "clean")))
+                            ):
                                 self._pending_rec_tf = None
                                 skip_pose_fix = True
                             else:

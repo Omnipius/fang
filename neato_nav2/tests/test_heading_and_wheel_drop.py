@@ -230,6 +230,43 @@ class HeadingAndWheelDropTests(unittest.TestCase):
 
         self.assertEqual(fixes, [])
 
+    def test_chamfer_guard_rejects_moving_tier2_ottoman_teleport_in_edge_mode(self):
+        drv = _make_stub_driver()
+        drv.engaged = True
+        drv.motion_profile = "edge"
+        drv.vx = 0.08
+        drv.vth = 0.0
+        fixes = []
+        drv._set_map_pose = lambda *a, **kw: fixes.append((a, kw))
+        drv._chamfer_track_step = lambda *a, **kw: {
+            "ok": True,
+            "accept": True,
+            "tier": 2,
+            "cur_err": 0.257,
+            "best_err": 0.102,
+            "best_inlier": 0.52,
+            "best_x": 2.42,
+            "best_y": 16.09,
+            "best_yaw": math.radians(-80.0),
+            "dpos": 1.15,
+            "dyaw_deg": 14.0,
+        }
+        drv.amcl_pose = [3.44, 16.62, math.radians(-94.0)]
+        worker = threading.Thread(target=drv._chamfer_guard_loop, daemon=True)
+        worker.start()
+
+        for seq in (1, 2):
+            with drv._chamfer_lock:
+                drv._chamfer_scan = ([1.0] * 360, 0.0, 0.0, 0.0, 0.0, 300, seq)
+            drv._chamfer_ev.set()
+            time.sleep(0.08)
+
+        drv.engaged = False
+        drv._chamfer_ev.set()
+        worker.join(timeout=1.0)
+
+        self.assertEqual(fixes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

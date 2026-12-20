@@ -250,6 +250,38 @@ class FurnitureMapAndLiveReplanTests(unittest.TestCase):
         self.assertAlmostEqual(rem[0]["x"], 1.7)
         self.assertAlmostEqual(rem[2]["x"], 3.0)
 
+    def test_confirmed_bumper_stamp_preserves_shifted_furniture_islands(self):
+        tmp = tempfile.mkdtemp(prefix="furn_stamp_")
+        try:
+            smap = _make_room_with_ottoman(r0=30, r1=42, c0=30, c1=42)
+            map_pgm = os.path.join(tmp, "map.pgm")
+            Image.fromarray(smap["arr"], mode="L").save(map_pgm, format="PPM")
+
+            drv = _make_driver(map_pgm)
+            drv._load_static_map = lambda: smap
+            drv._sync_nav2_live_map_async = lambda *a, **kw: None
+            self.assertTrue(drv._ensure_live_env_grid(smap))
+
+            # Establish a rigidly shifted ottoman (+2 rows, -1 col)
+            drv._env_log_odds[30:32, 30:42] = -3.0
+            drv._env_log_odds[30:42, 41] = -3.0
+            drv._env_log_odds[42:44, 29:41] = 3.5
+            drv._env_log_odds[32:44, 29] = 3.5
+            drv._env_added_mask, drv._env_cleared_mask = drv._compute_live_env_masks(smap["free"])
+            shifted_cells = drv._env_shifted_occ.copy()
+            self.assertEqual(int(np.sum(shifted_cells)), 144)
+
+            # Stamp a confirmed bumper obstacle at (0.50, 0.50) -> row 69, col 10
+            drv._stamp_confirmed_obstacle_to_live_env([(0.50, 0.50)])
+            self.assertTrue(bool(drv._env_added_mask[69, 10]))
+            self.assertTrue(bool(drv._env_reconciled_arr[69, 10] == 0))
+            # Shifted ottoman cells MUST remain intact in both mask and reconciled array
+            self.assertTrue(np.all(drv._env_reconciled_arr[32:44, 29:41] == 0))
+            self.assertTrue(np.all(drv._env_reconciled_arr[30:32, 30:42] >= 230))
+            self.assertGreaterEqual(int(drv._live_env_added_cells), 25)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

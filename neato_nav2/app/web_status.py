@@ -2245,7 +2245,7 @@ class CleanMissionRunner:
                                                 last_mid_edge_replan_ei = ei
                                                 self.mgr.get_logger().info(
                                                     f"[LIVE_REMAP_REPLAN] Mid-edge replan around new obstacle in {zname} "
-                                                    f"(env_v={cur_env_ver}, rem_edge={len(tail)}, replan={mid_edge_replans}/4)"
+                                                    f"(env_v={cur_env_ver}, rem_edge={len(tail)}, replan={mid_edge_replans}/12)"
                                                 )
                                             else:
                                                 self.mgr.get_logger().info(
@@ -2585,6 +2585,8 @@ class CleanMissionRunner:
                         f_base = 0
                         furniture_replans = 0
                         steps_since_fl_replan = 2
+                        last_fl_added = int(cur_c.get("live_env_added_cells") or 0)
+                        last_fl_cleared = int(cur_c.get("live_env_cleared_cells") or 0)
                         fl_idx = 0
                         while fl_idx < len(floops):
                             fl = floops[fl_idx]
@@ -2604,23 +2606,35 @@ class CleanMissionRunner:
                                     and furniture_replans < 8
                                     and steps_since_fl_replan >= 2
                                 ):
-                                    c_pose_fl = cur.get("amcl") or cur.get("odom") or [wpt["x"], wpt["y"], 0.0]
-                                    new_fl, new_st, planned_env_ver = self._maybe_replan_furniture_live(
-                                        zid, zname, cur_env_fl, planned_env_ver,
-                                        (float(c_pose_fl[0]), float(c_pose_fl[1])),
-                                        tracker, zone_plans, z_idx, step_done,
+                                    cur_fl_add = int(cur.get("live_env_added_cells") or 0)
+                                    cur_fl_clr = int(cur.get("live_env_cleared_cells") or 0)
+                                    fl_cell_delta = abs(cur_fl_add - last_fl_added) + abs(cur_fl_clr - last_fl_cleared)
+                                    fl_blocked = self._edge_waypoints_blocked_by_live_env(fl[w_idx : min(len(fl), w_idx + 8)])
+                                    fl_opened = (cur_fl_clr - last_fl_cleared >= 15) and zone_has_newly_opened_floor(
+                                        MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta
                                     )
-                                    if new_fl is not None:
-                                        floops = new_fl
-                                        stripes = new_st
-                                        with self.lock:
-                                            total_steps = self.wp_total
-                                        furniture_replans += 1
-                                        steps_since_fl_replan = 0
-                                        fl_idx = 0
-                                        f_base = 0
-                                        replanned_fl = True
-                                        break
+                                    if fl_blocked or fl_opened or fl_cell_delta >= 25:
+                                        c_pose_fl = cur.get("amcl") or cur.get("odom") or [wpt["x"], wpt["y"], 0.0]
+                                        new_fl, new_st, planned_env_ver = self._maybe_replan_furniture_live(
+                                            zid, zname, cur_env_fl, planned_env_ver,
+                                            (float(c_pose_fl[0]), float(c_pose_fl[1])),
+                                            tracker, zone_plans, z_idx, step_done,
+                                        )
+                                        if new_fl is not None:
+                                            floops = new_fl
+                                            stripes = new_st
+                                            last_fl_added = cur_fl_add
+                                            last_fl_cleared = cur_fl_clr
+                                            with self.lock:
+                                                total_steps = self.wp_total
+                                            furniture_replans += 1
+                                            steps_since_fl_replan = 0
+                                            fl_idx = 0
+                                            f_base = 0
+                                            replanned_fl = True
+                                            break
+                                    else:
+                                        planned_env_ver = cur_env_fl
                                 steps_since_fl_replan += 1
                                 rc_st, rc_val, did_rc = self._maybe_recharge(
                                     cur,
@@ -2861,6 +2875,7 @@ class CleanMissionRunner:
                     sweep_replans = 0
                     steps_since_sw_replan = 2
                     extra_edge_passes = 0
+                    last_sw_cleared = int(cur_ps.get("live_env_cleared_cells") or 0)
                     idx = 0
                     while idx < len(stripes):
                         wp = stripes[idx]
@@ -2875,28 +2890,33 @@ class CleanMissionRunner:
                             and cur_env_sw > planned_env_ver
                             and sweep_replans < 8
                             and steps_since_sw_replan >= 2
-                            and (
-                                self._waypoint_blocked_by_live_env(wp, clearance_m=0.18)
-                                or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta)
-                            )
                         ):
-                            c_pose_sw = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
-                            c_xy_sw = (float(c_pose_sw[0]), float(c_pose_sw[1]))
-                            rem_st, new_fl_sw, planned_env_ver = self._maybe_replan_stripes_live(
-                                zid, zname, cur_env_sw, planned_env_ver, c_xy_sw,
-                                tracker, zone_plans, z_idx, step_done,
+                            cur_sw_clr = int(cur.get("live_env_cleared_cells") or 0)
+                            sw_blocked = self._waypoint_blocked_by_live_env(wp, clearance_m=0.18)
+                            sw_opened = (cur_sw_clr - last_sw_cleared >= 15) and zone_has_newly_opened_floor(
+                                MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta
                             )
-                            if rem_st is not None:
-                                stripes = rem_st
-                                idx = 0
-                                steps_since_sw_replan = 0
-                                sweep_replans += 1
-                                with self.lock:
-                                    total_steps = self.wp_total
-                                if new_fl_sw and extra_edge_passes < 2:
-                                    extra_edge_passes += 1
-                                    self._run_quick_edge_loops(new_fl_sw, zname, tracker, vacuum, brush)
-                                continue
+                            if sw_blocked or sw_opened:
+                                c_pose_sw = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
+                                c_xy_sw = (float(c_pose_sw[0]), float(c_pose_sw[1]))
+                                rem_st, new_fl_sw, planned_env_ver = self._maybe_replan_stripes_live(
+                                    zid, zname, cur_env_sw, planned_env_ver, c_xy_sw,
+                                    tracker, zone_plans, z_idx, step_done,
+                                )
+                                if rem_st is not None:
+                                    stripes = rem_st
+                                    last_sw_cleared = cur_sw_clr
+                                    idx = 0
+                                    steps_since_sw_replan = 0
+                                    sweep_replans += 1
+                                    with self.lock:
+                                        total_steps = self.wp_total
+                                    if new_fl_sw and extra_edge_passes < 2:
+                                        extra_edge_passes += 1
+                                        self._run_quick_edge_loops(new_fl_sw, zname, tracker, vacuum, brush)
+                                    continue
+                            else:
+                                planned_env_ver = cur_env_sw
                         steps_since_sw_replan += 1
                         rc_st, rc_val, did_rc = self._maybe_recharge(
                             cur,
