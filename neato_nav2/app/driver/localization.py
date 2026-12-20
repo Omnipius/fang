@@ -96,11 +96,19 @@ class LocalizationMixin:
         base = self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
         return bool(base or (include_snag and self.snag_ev.is_set()))
 
+    def _wait_wheels_settled(self, timeout_s: float = 0.45):
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if abs(float(getattr(self, "vx", 0.0))) <= 0.015 and abs(float(getattr(self, "vth", 0.0))) <= 0.02:
+                return
+            time.sleep(0.03)
+
     def _prepare_stationary_scan(self, label: str, wait_timeout: float, force_rescan: bool):
         already_stopped = int(getattr(self, "esp_mode", 0)) == 0 and abs(float(getattr(self, "vx", 0.0))) <= 0.015 and abs(float(getattr(self, "vth", 0.0))) <= 0.02
         is_tap = getattr(self, "lds_source", "") == "tap"
         if getattr(self, "sock", None) is not None and (not already_stopped or (force_rescan and not is_tap)):
             self._send_line("#STOP_WHEELS")
+            self._wait_wheels_settled()
         eff_wait = min(float(wait_timeout), 1.8) if is_tap else float(wait_timeout)
         self._last_wait_scan_fresh = True
         self._wait_fresh_scan(timeout=eff_wait)
@@ -345,6 +353,15 @@ class LocalizationMixin:
     def _guard_scan_too_fast(self, abs_vth: float, valid: int) -> bool:
         return abs_vth >= 0.25 or abs(float(getattr(self, "vth", 0.0))) >= 0.25 or valid < 60
 
+    def _chamfer_deskew_kwargs(self) -> dict:
+        kin = getattr(self, "kinematics", None) or {}
+        return {
+            "vx": float(getattr(self, "vx", 0.0)),
+            "vth": float(getattr(self, "vth", 0.0)),
+            "lds_hz": float(getattr(self, "lds_hz", 5.0)),
+            "lds_is_cw": bool(kin.get("lds_is_cw", False)),
+        }
+
     def _run_chamfer_guard_once(self, item, now_c: float):
         ranges, ox, oy, oth, abs_vth, valid, scan_seq = item
         if self._guard_scan_too_fast(abs_vth, valid):
@@ -359,7 +376,12 @@ class LocalizationMixin:
             cur_x, cur_y, cur_yaw = self._pose_from_scan_odom((ox, oy, oth))
             pending_rec, allow_rec, allow_global = self._guard_recovery_flags(abs_vth, is_stationary, now_c)
             lx_off, ly_off = self._laser_offset()
-            res = self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=allow_rec, allow_full_yaw=is_stationary, laser_x=lx_off, laser_y=ly_off, allow_global=allow_global)
+            res = self._chamfer_track_step(
+                smap, ranges, cur_x, cur_y, cur_yaw,
+                allow_wide=allow_rec, allow_full_yaw=is_stationary,
+                laser_x=lx_off, laser_y=ly_off, allow_global=allow_global,
+                **self._chamfer_deskew_kwargs(),
+            )
             self._last_localized_scan_seq, self._last_chamfer_run_ts, self._last_chamfer_odom = scan_seq, time.monotonic(), (ox, oy, oth)
             if not res.get("ok"):
                 return
@@ -369,10 +391,15 @@ class LocalizationMixin:
 
     def _chamfer_guard_loop(self):
         """Continuous Chamfer scan-to-map tracker woken on each incoming #S scan."""
-        while True:
+        stop_ev = getattr(self, "_shutdown_ev", None)
+        while stop_ev is None or not stop_ev.is_set():
             self._chamfer_ev.wait(timeout=2.0)
             self._chamfer_ev.clear()
+            if stop_ev is not None and stop_ev.is_set():
+                break
             if not self._guard_should_run():
+                with self._chamfer_lock:
+                    self._chamfer_scan = None
                 continue
             with self._chamfer_lock:
                 item, self._chamfer_scan = self._chamfer_scan, None

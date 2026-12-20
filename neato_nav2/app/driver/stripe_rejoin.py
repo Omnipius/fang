@@ -78,15 +78,14 @@ class StripeRejoinMixin:
 
     @staticmethod
     def _tangent_arc_pts(sx: float, sy: float, ux: float, uy: float, nx: float, ny: float, rejoin_s: float, re_dx: float, lat: float, n_pts: int) -> list:
-        lat_d = abs(lat)
-        sign_d = 1.0 if lat >= 0.0 else -1.0
-        r_arc = (re_dx * re_dx + lat_d * lat_d) / max(1e-5, 2.0 * lat_d)
-        alpha0 = 2.0 * math.atan2(lat_d, re_dx)
+        """C1 cosine-ease S-curve tangent to the wall direction at both start and rejoin endpoints."""
+        s0 = rejoin_s - re_dx
         pts = []
-        for k in range(1, n_pts + 1):
-            theta_k = alpha0 * (1.0 - k / float(n_pts))
-            s_k = rejoin_s - r_arc * math.sin(theta_k)
-            d_k = sign_d * r_arc * (1.0 - math.cos(theta_k))
+        steps = max(2, int(n_pts))
+        for k in range(1, steps + 1):
+            u = k / float(steps)
+            s_k = s0 + u * re_dx
+            d_k = lat * 0.5 * (1.0 + math.cos(math.pi * u))
             pts.append((sx + s_k * ux + d_k * nx, sy + s_k * uy + d_k * ny))
         return pts
 

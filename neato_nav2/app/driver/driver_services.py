@@ -120,10 +120,14 @@ class DriverServicesMixin:
         self._engage_handshake_active = False
         self._send_geom_config()
         self._seed_engage_pose(saved_last_amcl)
-        self.auto_mode = self.engaged = True
-        self._push_initial_tf_line()
-        got_fresh = self._wait_engage_initial_scan(pre_seq)
-        self._seed_engage_pose(saved_last_amcl, got_fresh_scan=got_fresh, relocalize=True)
+        self._stationary_fix_active = True
+        try:
+            self.auto_mode = self.engaged = True
+            self._push_initial_tf_line()
+            got_fresh = self._wait_engage_initial_scan(pre_seq)
+            self._seed_engage_pose(saved_last_amcl, got_fresh_scan=got_fresh, relocalize=True)
+        finally:
+            self._stationary_fix_active = False
 
     def _push_initial_tf_line(self):
         if hasattr(self, "tf_map_odom") and hasattr(self, "_send_line"):

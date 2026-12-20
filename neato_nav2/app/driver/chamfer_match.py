@@ -11,14 +11,30 @@ from driver.geom_utils import wrap_angle
 
 class ChamferMatchMixin:
     @staticmethod
-    def _extract_chamfer_pts(ranges: list, step: int = 3, laser_x: float = -0.0929, laser_y: float = -0.0007):
+    def _deskew_ray_xy(r: float, deg: int, laser_x: float, laser_y: float, vx: float, vth: float, lds_hz: float, lds_is_cw: bool) -> tuple:
+        if abs(vth) <= 0.03 and abs(vx) <= 0.03:
+            a = math.radians(deg)
+            return laser_x + r * math.cos(a), laser_y + r * math.sin(a)
+        dir_sign = -1.0 if lds_is_cw else 1.0
+        dt_ray = dir_sign * ((deg - 180.0) / 360.0) / max(1.0, float(lds_hz))
+        dth = vth * dt_ray
+        cd, sd = math.cos(dth), math.sin(dth)
+        px = laser_x + r * math.cos(math.radians(deg))
+        py = laser_y + r * math.sin(math.radians(deg))
+        return vx * dt_ray + cd * px - sd * py, sd * px + cd * py
+
+    @classmethod
+    def _extract_chamfer_pts(
+        cls, ranges: list, step: int = 3, laser_x: float = -0.0929, laser_y: float = -0.0007,
+        vx: float = 0.0, vth: float = 0.0, lds_hz: float = 5.0, lds_is_cw: bool = False,
+    ):
         rx_l, ry_l = [], []
         for deg in range(0, 360, step):
             r = ranges[deg]
             if 0.20 <= r <= 4.80:
-                a = math.radians(deg)
-                rx_l.append(laser_x + r * math.cos(a))
-                ry_l.append(laser_y + r * math.sin(a))
+                px, py = cls._deskew_ray_xy(r, deg, laser_x, laser_y, vx, vth, lds_hz, lds_is_cw)
+                rx_l.append(px)
+                ry_l.append(py)
         if len(rx_l) < 30:
             return None
         return np.asarray(rx_l, dtype=np.float32), np.asarray(ry_l, dtype=np.float32)

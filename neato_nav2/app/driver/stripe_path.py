@@ -167,8 +167,10 @@ class StripePathMixin:
         added = getattr(self, "_env_added_mask", None)
         in_live_obs = False
         if added is not None and added.shape == (h, w) and np.any(added):
-            rad = max(1, int(round(0.15 / max(1e-6, res))))
-            in_live_obs = self._mask_has_within_radius(added, row, col, h, w, rad)
+            filt = self._filter_live_added_clusters(added, min_cells=6) if hasattr(self, "_filter_live_added_clusters") else added
+            if np.any(filt):
+                rad = max(1, int(round(0.15 / max(1e-6, res))))
+                in_live_obs = self._mask_has_within_radius(filt, row, col, h, w, rad)
         return (d_m, in_live_obs)
 
     @staticmethod
@@ -291,6 +293,8 @@ class StripePathMixin:
         for nx, ny in cands:
             if self._plan_aborted():
                 return []
+            if hasattr(self, "_is_world_keepout") and self._is_world_keepout(nx, ny):
+                continue
             p = self._compute_global_path(nx, ny, yaw)
             if p:
                 self.get_logger().info(f"Plan recovery tier 4: nudged goal to ({nx:.2f}, {ny:.2f})")
@@ -322,7 +326,7 @@ class StripePathMixin:
         fwd_min = self._recovery_front_min()
         bumped_front = bool(int(getattr(self, "last_bump_event_mask", 0)) & 15)
         tight = rob_clr < 0.19 or fwd_min < 0.28 or bumped_front
-        nudged_early = allow_goal_nudge and (not tight or goal_clr < 0.14 or goal_live_obs)
+        nudged_early = allow_goal_nudge and (goal_clr < 0.14 or goal_live_obs)
         return {"rx": rx, "ry": ry, "fwd_min": fwd_min, "bumped_front": bumped_front, "tight": tight, "nudged_early": nudged_early}
 
     def _plan_recovery_tiers(self, x: float, y: float, yaw: float, allow_goal_nudge: bool) -> list:

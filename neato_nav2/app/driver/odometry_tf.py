@@ -18,6 +18,21 @@ from driver.geom_utils import dist_to_poly_edges, point_in_poly, quat_to_yaw, wr
 
 
 class OdometryTfMixin:
+    def _get_odom_snapshot(self) -> tuple:
+        lock = getattr(self, "_tf_lock", None)
+        if lock is not None:
+            with lock:
+                return float(self.odom_x), float(self.odom_y), float(self.odom_th), float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0))
+        return float(self.odom_x), float(self.odom_y), float(self.odom_th), float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0))
+
+    def _set_odom_snapshot(self, ox: float, oy: float, oth: float, vx: float, vth: float):
+        lock = getattr(self, "_tf_lock", None)
+        if lock is not None:
+            with lock:
+                self.odom_x, self.odom_y, self.odom_th, self.vx, self.vth = ox, oy, oth, vx, vth
+        else:
+            self.odom_x, self.odom_y, self.odom_th, self.vx, self.vth = ox, oy, oth, vx, vth
+
     def _broadcast_odom_tf(self, stamp=None):
         now = stamp if stamp is not None else self.get_clock().now().to_msg()
         if self.mode == "nav":
@@ -32,34 +47,40 @@ class OdometryTfMixin:
             tf_map.transform.translation.z = 0.0
             tf_map.transform.rotation = yaw_to_quat(float(tyaw))
             self.tf_broadcaster.sendTransform(tf_map)
+        ox, oy, oth, _, _ = self._get_odom_snapshot()
         tf = TransformStamped()
         tf.header.stamp = now
         tf.header.frame_id = "odom"
         tf.child_frame_id = "base_link"
-        tf.transform.translation.x = self.odom_x
-        tf.transform.translation.y = self.odom_y
+        tf.transform.translation.x = ox
+        tf.transform.translation.y = oy
         tf.transform.translation.z = 0.0
-        tf.transform.rotation = yaw_to_quat(self.odom_th)
+        tf.transform.rotation = yaw_to_quat(oth)
         self.tf_broadcaster.sendTransform(tf)
         return now
 
     def _pose_in_static_bounds(self, mx: float, my: float) -> bool:
-        smap = getattr(self, "_static_map", None)
-        if not (isinstance(smap, dict) and all(k in smap for k in ("origin_x", "origin_y", "w", "h", "res"))):
+        smap = getattr(self, "_static_map_cache", None) or getattr(self, "_static_map", None)
+        if not isinstance(smap, dict):
             return True
-        ox, oy, res = float(smap["origin_x"]), float(smap["origin_y"]), float(smap["res"])
+        ox = smap.get("ox", smap.get("origin_x"))
+        oy = smap.get("oy", smap.get("origin_y"))
+        if ox is None or oy is None or not all(k in smap for k in ("w", "h", "res")):
+            return True
+        ox_f, oy_f, res = float(ox), float(oy), float(smap["res"])
         return (
-            (ox - 1.0) <= mx <= (ox + float(smap["w"]) * res + 1.0)
-            and (oy - 1.0) <= my <= (oy + float(smap["h"]) * res + 1.0)
+            (ox_f - 1.0) <= mx <= (ox_f + float(smap["w"]) * res + 1.0)
+            and (oy_f - 1.0) <= my <= (oy_f + float(smap["h"]) * res + 1.0)
         )
 
     def _update_amcl_from_tf(self):
         with self._tf_lock:
             tx, ty, tyaw = self.tf_map_odom
+            ox, oy, oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
         c, s = math.cos(tyaw), math.sin(tyaw)
-        mx = tx + c * self.odom_x - s * self.odom_y
-        my = ty + s * self.odom_x + c * self.odom_y
-        mth = wrap_angle(tyaw + self.odom_th)
+        mx = tx + c * ox - s * oy
+        my = ty + s * ox + c * oy
+        mth = wrap_angle(tyaw + oth)
         self.amcl_pose = [round(mx, 3), round(my, 3), round(mth, 3)]
         if (self.engaged or self.passive_mapping) and self._pose_in_static_bounds(mx, my):
             self.last_known_amcl = list(self.amcl_pose)
@@ -71,15 +92,16 @@ class OdometryTfMixin:
                 return
         self._odom_idle_div = 0
         now = self._broadcast_odom_tf()
+        ox, oy, oth, vx_s, vth_s = self._get_odom_snapshot()
         od = Odometry()
         od.header.stamp = now
         od.header.frame_id = "odom"
         od.child_frame_id = "base_link"
-        od.pose.pose.position.x = self.odom_x
-        od.pose.pose.position.y = self.odom_y
-        od.pose.pose.orientation = yaw_to_quat(self.odom_th)
-        od.twist.twist.linear.x = self.vx
-        od.twist.twist.angular.z = self.vth
+        od.pose.pose.position.x = ox
+        od.pose.pose.position.y = oy
+        od.pose.pose.orientation = yaw_to_quat(oth)
+        od.twist.twist.linear.x = vx_s
+        od.twist.twist.angular.z = vth_s
         self.pub_odom.publish(od)
 
     def _sync_tf_from_buffer(self) -> tuple:
@@ -167,13 +189,13 @@ class OdometryTfMixin:
 
     def _reproject_last_scan(self, x: float, y: float, yaw: float, new_tx: float, new_ty: float, new_tyaw: float):
         scan_odom = getattr(self, "_last_scan_odom", None)
-        if scan_odom is not None:
-            ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
-            sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
-            ax, ay = new_tx + ct * sox - st * soy, new_ty + st * sox + ct * soy
-            ath = wrap_angle(new_tyaw + soth)
-        else:
-            ax, ay, ath = x, y, yaw
+        if scan_odom is None:
+            self.latest_scan_xy = []
+            return
+        ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
+        sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
+        ax, ay = new_tx + ct * sox - st * soy, new_ty + st * sox + ct * soy
+        ath = wrap_angle(new_tyaw + soth)
         lx_off, ly_off = self._laser_offset()
         ca_s, sa_s = math.cos(ath), math.sin(ath)
         tx_s, ty_s = ax + ca_s * lx_off - sa_s * ly_off, ay + sa_s * lx_off + ca_s * ly_off

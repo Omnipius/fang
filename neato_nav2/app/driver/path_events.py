@@ -70,11 +70,14 @@ class PathEventsMixin:
     def _obstacle_bypass_path(self, ps: dict, front_min: float, t_front: float, rear_ok_back: float) -> tuple:
         x, y, yaw, ls_xy, consec = ps["x"], ps["y"], ps["yaw"], ps["ls_xy"], ps["consec_obstacles"]
         if self.motion_profile == "edge" and (not ps["has_yaw"]) and front_min > (t_front + 0.12) and consec <= 2 and ls_xy:
-            obs_hold, obs_lat = (0.35, 0.045) if consec == 1 else (0.55, 0.080)
+            l_clr = self._min_lidar_sector(self.last_ranges, 20, 75)
+            r_clr = self._min_lidar_sector(self.last_ranges, 285, 340)
+            turn_sign = 1.0 if l_clr >= r_clr else -1.0
+            obs_hold, obs_lat = (0.35, 0.045 * turn_sign) if consec == 1 else (0.55, 0.080 * turn_sign)
             self._send_back_wait(min(0.035, rear_ok_back), 3.0)
             self.rotate_done_ev.clear()
             self.stalled_ev.clear()
-            self._send_line("#ROTATE_REL 0.1047")
+            self._send_line(f"#ROTATE_REL {0.1047 * turn_sign:.4f}")
             self._wait_motion_ev(self.rotate_done_ev, 4.0)
             self._wait_fresh_scan(timeout=1.5)
             pts2 = self._build_stripe_line_path(ls_xy, (x, y), hold_offset_m=obs_hold, lateral_shift_m=obs_lat)
@@ -99,7 +102,7 @@ class PathEventsMixin:
         front_min = self._min_lidar_sector(self.last_ranges, -18, 18)
         t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
         dist_goal = math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
-        if self.motion_profile in ("clean", "edge") and (not ps["has_yaw"]) and (dist_goal < 0.14 or (dist_goal < 0.35 and front_min <= (t_front + 0.08))):
+        if self.motion_profile in ("clean", "edge") and (not ps["has_yaw"]) and (dist_goal < 0.14 or (dist_goal < 0.15 and front_min <= (t_front + 0.08))):
             self.get_logger().info("Clean/edge waypoint LIDAR wall-stop reached")
             time.sleep(0.25)
             return GoalStatus.STATUS_SUCCEEDED
@@ -205,7 +208,6 @@ class PathEventsMixin:
             self.last_error = "No path after drift pose fix"
             return GoalStatus.STATUS_ABORTED
         self._reset_after_replan(ps, pts2, pts2_ideal, False, 1.0, 8.5)
-        ps["last_evt_rejoin_guard"] = ps["last_evt_rejoin_guard"] if pts2_ideal else ps["last_evt_rejoin_guard"]
         self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
         return None
 
@@ -216,6 +218,9 @@ class PathEventsMixin:
         if int(getattr(self, "_live_env_version", 0)) > int(getattr(self, "_nav2_live_map_ver", -1)) and os.path.exists(self._env_yaml_path()):
             self._env_last_nav2_sync_ts = now
             self._sync_nav2_live_map_async(self._env_yaml_path())
+            wait_end = time.monotonic() + 1.5
+            while getattr(self, "_nav2_live_map_syncing", False) and time.monotonic() < wait_end:
+                time.sleep(0.05)
 
     def _proactive_replan_if_blocked(self, ps: dict, now: float, abort_check):
         ps["last_scan_check_ts"] = now

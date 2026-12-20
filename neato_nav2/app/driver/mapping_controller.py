@@ -125,7 +125,7 @@ class MappingControllerMixin:
             raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
         self.passive_mapping = True
         self.scan_ev.clear()
-        if self.scan_ev.wait(timeout=3.5) and (self.ext_pwr == 1 or self.vext_v >= 10.0 or len(self.last_ranges) == 360):
+        if self.scan_ev.wait(timeout=3.5) and (self.ext_pwr == 1 or self.vext_v >= 10.0) and self.valid_rays >= 50:
             self.dock_calib_ranges = list(self.last_ranges)
         self._send_line("Clean House")
         return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}

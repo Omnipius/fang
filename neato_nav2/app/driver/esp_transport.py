@@ -76,20 +76,23 @@ class EspTransportMixin:
                 break
 
     def _handshake_cmd(self, cmd_str: str, wait_s: float = 2.5, expect: str = None) -> str:
-        self._clear_handshake_q()
-        if not self._send_line(cmd_str):
-            raise RuntimeError("TCP bridge not connected")
-        exp = expect or ("#PONG" if cmd_str.strip() == "#PING" else cmd_str.strip().split()[0])
-        deadline = time.monotonic() + wait_s
-        while time.monotonic() < deadline:
-            rem = max(0.05, deadline - time.monotonic())
-            try:
-                txt = self.handshake_q.get(timeout=rem)
-            except queue.Empty:
-                break
-            if exp in txt:
-                return txt
-        return ""
+        from contextlib import nullcontext
+        lock = getattr(self, "_handshake_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            self._clear_handshake_q()
+            if not self._send_line(cmd_str):
+                raise RuntimeError("TCP bridge not connected")
+            exp = expect or ("#PONG" if cmd_str.strip() == "#PING" else cmd_str.strip().split()[0])
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    txt = self.handshake_q.get(timeout=rem)
+                except queue.Empty:
+                    break
+                if exp in txt:
+                    return txt
+            return ""
 
     def _rx_active(self) -> bool:
         return bool(not self.rx_stop_ev.is_set() and (self.engaged or self.passive_mapping))
@@ -189,12 +192,16 @@ class EspTransportMixin:
         time.sleep(1.5)
         s = socket.create_connection((self.robot_host, self.robot_port), timeout=5.0)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if hasattr(self, "_apply_tcp_keepalive"):
+            self._apply_tcp_keepalive(s)
         self.rx_stop_ev.clear()
+        self._engage_handshake_active = True
         self.sock = s
         self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
         self.rx_thread.start()
         pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
         if "#PONG" not in pong:
+            self._engage_handshake_active = False
             raise RuntimeError(f"Unexpected PING after bridge bounce: {pong!r}")
         self._handshake_cmd("TestMode On", wait_s=3.0)
         self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
@@ -202,7 +209,15 @@ class EspTransportMixin:
         time.sleep(3.0)
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         if "AUTO_ON" not in ack:
+            self._engage_handshake_active = False
             raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
+        if hasattr(self, "_set_odom_snapshot"):
+            self._set_odom_snapshot(0.0, 0.0, 0.0, 0.0, 0.0)
+        else:
+            self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+        if hasattr(self, "_reset_post_auto_scan_state"):
+            self._reset_post_auto_scan_state()
+        self._engage_handshake_active = False
         self._send_geom_config()
         self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl)
 

@@ -30,18 +30,15 @@ class ChamferTiersMixin:
 
     @classmethod
     def _build_tier1_result(cls, smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, t1x, t1y, t1yaw, raw_cur_err, cur_trim, cur_inlier, t1_raw, t1_dpos, t1_dyaw_deg):
-        blend = 0.65 if (t1_dpos < 0.10 and abs(t1_dyaw_deg) < 12.0) else 1.0
-        ox, oy = cur_x + blend * (t1x - cur_x), cur_y + blend * (t1y - cur_y)
-        oyaw = wrap_angle(cur_yaw + blend * wrap_angle(t1yaw - cur_yaw))
-        _, o_trim, o_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, ox, oy, oyaw)
+        _, o_trim, o_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, t1x, t1y, t1yaw)
         return {
             "ok": True, "accept": True, "tier": 1,
             "cur_err": round(raw_cur_err, 4), "best_err": round(t1_raw, 4),
             "cur_trim_err": round(cur_trim, 4), "best_trim_err": round(o_trim, 4),
             "cur_inlier": round(cur_inlier, 3), "best_inlier": round(o_inlier, 3),
-            "best_x": ox, "best_y": oy, "best_yaw": oyaw,
-            "dpos": round(math.hypot(ox - cur_x, oy - cur_y), 3),
-            "dyaw_deg": round(math.degrees(wrap_angle(oyaw - cur_yaw)), 1),
+            "best_x": t1x, "best_y": t1y, "best_yaw": t1yaw,
+            "dpos": round(t1_dpos, 3),
+            "dyaw_deg": round(t1_dyaw_deg, 1),
         }
 
     @classmethod
@@ -143,9 +140,13 @@ class ChamferTiersMixin:
         cls, smap: dict, ranges: list, cur_x: float, cur_y: float, cur_yaw: float,
         allow_wide: bool = True, allow_full_yaw: bool = True,
         laser_x: float = -0.0929, laser_y: float = -0.0007, allow_global: bool = False,
+        vx: float = 0.0, vth: float = 0.0, lds_hz: float = 5.0, lds_is_cw: bool = False,
     ) -> dict:
         """4-tier continuous Chamfer localizer: tight tracking (Tier 1) + wide/full-yaw/global slip recovery (Tiers 2/3/4)."""
-        pts = cls._extract_chamfer_pts(ranges, step=3, laser_x=laser_x, laser_y=laser_y)
+        pts = cls._extract_chamfer_pts(
+            ranges, step=3, laser_x=laser_x, laser_y=laser_y,
+            vx=vx, vth=vth, lds_hz=lds_hz, lds_is_cw=lds_is_cw,
+        )
         if pts is None:
             return {"ok": False, "reason": "insufficient_scan"}
         rel_x, rel_y = pts

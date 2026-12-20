@@ -62,6 +62,12 @@ class FrameParserMixin:
             self.wall_sensor_mm = float(parts[15])
         self.lds_wall_gap_mm = float(parts[16]) if len(parts) >= 17 else -1.0
 
+    def _notify_motion(self):
+        cond = getattr(self, "_motion_cond", None)
+        if cond is not None:
+            with cond:
+                cond.notify_all()
+
     def _dispatch_telem_frame(self, frame: str):
         if getattr(self, "_engage_handshake_active", False):
             return
@@ -69,10 +75,14 @@ class FrameParserMixin:
         if len(parts) < 12:
             return
         try:
-            self.odom_x, self.odom_y, self.odom_th = float(parts[1]), float(parts[2]), float(parts[3])
-            self.vx, self.vth = float(parts[4]), float(parts[5])
+            ox, oy, oth = float(parts[1]), float(parts[2]), float(parts[3])
+            vx_s, vth_s = float(parts[4]), float(parts[5])
+            if hasattr(self, "_set_odom_snapshot"):
+                self._set_odom_snapshot(ox, oy, oth, vx_s, vth_s)
+            else:
+                self.odom_x, self.odom_y, self.odom_th, self.vx, self.vth = ox, oy, oth, vx_s, vth_s
             self._last_telem_ts = time.monotonic()
-            if self.vx < -0.015:
+            if vx_s < -0.015:
                 self._last_reverse_ts = self._last_telem_ts
             bmask = int(parts[6])
             self._update_front_bumper_onsets(bmask, self._last_telem_ts)
@@ -87,12 +97,13 @@ class FrameParserMixin:
                 self.fuel_pct = calibrate_battery_pct(raw_fuel)
             self.esp_mode, self.esp_wp_idx = int(parts[10]), int(parts[11])
             self._apply_optional_telem_fields(parts)
-            if self.wheel_drops and not self.last_error:
+            recent_rev = (self._last_telem_ts - float(getattr(self, "_last_reverse_ts", 0.0))) < 3.0
+            if self.wheel_drops and not self.last_error and not recent_rev:
                 self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
             self._update_amcl_from_tf()
             self.motion_tracker.record_telemetry(
-                self.odom_x, self.odom_y, self.odom_th, self.amcl_pose,
-                self.vx, self.vth, bmask, self.wheel_drops, self.esp_mode,
+                ox, oy, oth, self.amcl_pose,
+                vx_s, vth_s, bmask, self.wheel_drops, self.esp_mode,
                 self.vac_rpm, self.brush_rpm, self.wall_sensor_mm, self.lds_hz,
                 lds_wall_gap_mm=self.lds_wall_gap_mm,
             )
@@ -172,13 +183,14 @@ class FrameParserMixin:
         lx_off, ly_off = self._laser_offset()
         vth_s = float(getattr(self, "vth", 0.0))
         hz_s = max(2.0, float(getattr(self, "lds_hz", 5.0)))
+        dir_sign = -1.0 if bool((getattr(self, "kinematics", None) or {}).get("lds_is_cw", False)) else 1.0
         do_deskew = abs(vth_s) > 0.03
         scan_xy = []
         for deg in range(0, 360, 3):
             r = ranges[deg]
             if not (0.16 <= r <= 5.05):
                 continue
-            ath_d = ath + (vth_s * ((deg - 180.0) / 360.0) / hz_s if do_deskew else 0.0)
+            ath_d = ath + (dir_sign * vth_s * ((deg - 180.0) / 360.0) / hz_s if do_deskew else 0.0)
             cd, sd = math.cos(ath_d), math.sin(ath_d)
             tx_d, ty_d = ax + cd * lx_off - sd * ly_off, ay + sd * lx_off + cd * ly_off
             ang = ath_d + math.radians(deg)
@@ -245,6 +257,10 @@ class FrameParserMixin:
         parts = ev.split()
         if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
             self.last_bump_event_mask = int(parts[1])
+        else:
+            b = getattr(self, "bumpers", None) or {}
+            bits = (("LSIDE", 1), ("LFRONT", 2), ("RFRONT", 4), ("RSIDE", 8), ("LLDS", 16), ("RLDS", 32))
+            self.last_bump_event_mask = sum(bit for name, bit in bits if b.get(name))
         bmask_ev = int(getattr(self, "last_bump_event_mask", 0) or 0)
         if len(parts) >= 4:
             try:
@@ -260,27 +276,34 @@ class FrameParserMixin:
         self._last_bump_ts = time.monotonic()
         self.bumper_ev.set()
         self.move_done_ev.set()
+        self._notify_motion()
 
     def _handle_simple_event(self, ev: str) -> bool:
         if ev in ("DOCKED", "DOCK_MISS", "DOCK_REAR_BUMP"):
             self.dock_result = ev
             self.dock_ev.set()
+            self._notify_motion()
             return True
         if ev == "REACHED":
             self.active_nav_path = []
             self.reached_ev.set()
+            self._notify_motion()
             return True
         if ev == "MOVE_DONE":
             self.move_done_ev.set()
+            self._notify_motion()
             return True
         if ev == "ROTATE_DONE":
             self.rotate_done_ev.set()
+            self._notify_motion()
             return True
         if ev == "EDGE_DONE":
             self.edge_done_ev.set()
+            self._notify_motion()
             return True
         if ev == "OBSTACLE":
             self.obstacle_ev.set()
+            self._notify_motion()
             return True
         return self._handle_fault_or_misc_event(ev)
 
@@ -288,11 +311,13 @@ class FrameParserMixin:
         if ev == "WHEEL_SNAG":
             self._last_bump_ts = time.monotonic()
             self.snag_ev.set()
+            self._notify_motion()
             return True
         if ev == "STALLED":
             self.stalled_ev.set()
             self.move_done_ev.set()
             self.rotate_done_ev.set()
+            self._notify_motion()
             return True
         handlers = {
             "REAR_COLLISION": self._on_rear_collision_ev,
@@ -308,9 +333,17 @@ class FrameParserMixin:
         return True
 
     def _on_rear_collision_ev(self):
-        self._last_rear_collision_ts = time.monotonic()
+        now_m = time.monotonic()
+        self._last_rear_collision_ts = now_m
+        self._rear_clear_until_ts = now_m + 1.5
+        if hasattr(self, "_record_rear_obstacle"):
+            try:
+                self._record_rear_obstacle()
+            except Exception:
+                pass
         self.get_logger().warning("Rear wheel-drop while backing cleared by driving forward")
         self.move_done_ev.set()
+        self._notify_motion()
 
     def _on_wheel_drop_ev(self):
         self.wheel_drops = True
@@ -318,6 +351,7 @@ class FrameParserMixin:
         self.dock_ev.set()
         self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
         self.goal_cancel_ev.set()
+        self._notify_motion()
 
     def _on_watchdog_ev(self):
         self.vacuum_on = False
@@ -326,6 +360,7 @@ class FrameParserMixin:
         self.last_error = "ESP32 deadman watchdog triggered"
         for flag in (self.dock_ev, self.move_done_ev, self.rotate_done_ev, self.goal_cancel_ev):
             flag.set()
+        self._notify_motion()
 
     def _on_wifi_roam_ev(self):
         self._last_wifi_roam_ts = time.monotonic()

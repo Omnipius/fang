@@ -20,7 +20,10 @@ class BumperRecoveryMixin:
     def _collect_side_pts(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float) -> list:
         pts = []
         for d in deg_range:
-            r = ranges[d % 360]
+            dd = d % 360
+            if (248 <= dd <= 258) or (294 <= dd <= 302):
+                continue
+            r = ranges[dd]
             if not (math.isfinite(r) and 0.14 < r <= 5.05):
                 continue
             px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
@@ -60,17 +63,20 @@ class BumperRecoveryMixin:
         slope, ry0 = fit
         fit_th = math.atan(slope)
         wall_gap = max(0.0, min(ry0, ry0 + slope * d_front_x) * math.cos(fit_th) - d_half_w)
-        protrusion = BumperRecoveryMixin._has_side_protrusion(ranges, deg_range, side_sign, lx_off, d_half_w, t_front, ry0, slope)
+        protrusion = BumperRecoveryMixin._has_side_protrusion(ranges, deg_range, side_sign, lx_off, d_half_w, d_front_x, ry0, slope)
         return True, (fit_th if side_sign < 0 else -fit_th), wall_gap, protrusion
 
     @staticmethod
-    def _has_side_protrusion(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, t_front: float, ry0: float, slope: float) -> bool:
+    def _has_side_protrusion(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float) -> bool:
         for d in deg_range:
-            r = ranges[d % 360]
+            dd = d % 360
+            if (248 <= dd <= 258) or (294 <= dd <= 302):
+                continue
+            r = ranges[dd]
             if not (math.isfinite(r) and 0.14 < r <= 5.05):
                 continue
             px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
-            if 0.08 <= px <= (t_front + 0.14) and (d_half_w - 0.055) <= s_py <= (d_half_w + 0.030) and s_py < (ry0 + slope * px) - 0.018:
+            if 0.08 <= px <= (d_front_x + 0.14) and (d_half_w - 0.055) <= s_py <= (d_half_w + 0.030) and s_py < (ry0 + slope * px) - 0.018:
                 return True
         return False
 

@@ -170,6 +170,10 @@ class DockingAndBatteryTests(unittest.TestCase):
         drv.wheel_drops = False
         drv.rotate_done_ev = threading.Event()
         drv.move_done_ev = threading.Event()
+        drv.uart_fault_ev = threading.Event()
+        drv.stalled_ev = threading.Event()
+        drv.snag_ev = threading.Event()
+        drv.bumper_ev = threading.Event()
         sent = []
 
         def _send(cmd):
@@ -200,7 +204,7 @@ class DockingAndBatteryTests(unittest.TestCase):
         self.assertEqual(sent, ["#ROTATE_REL -1.5708", "#MOVE 130 80", "#ROTATE_REL 1.5708"])
 
         open_err = drv._select_dock_lateral_err(faulty_m, lat_off=0.04, use_side_wall=False, eff_target=0.0)
-        self.assertAlmostEqual(open_err, -0.124, places=3)
+        self.assertAlmostEqual(open_err, -0.204, places=3)
 
 
 if __name__ == "__main__":

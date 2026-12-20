@@ -15,7 +15,7 @@ class BumperTapActionsMixin:
     def _grazing_eligible(ctx: dict) -> bool:
         if ctx["is_snag"] or ctx["is_confirmed_obs"] or (ctx["bmask"] & 48) != 0 or ctx["consec"] > 3:
             return False
-        return ctx["front_min"] > (ctx["t_front"] + 0.07) or (ctx["is_diff"] and ctx["consec"] == 1 and ctx["dist_goal"] >= ctx["edge_corner_stop_d"])
+        return ctx["front_min"] > (ctx["t_front"] + 0.07) or (ctx["is_diff"] and ctx["consec"] <= 2 and ctx["dist_goal"] >= ctx["edge_corner_stop_d"])
 
     def _grazing_rel_yaw(self, ctx: dict) -> float:
         bl, ls_xy = ctx["bl"], ctx["ls_xy"]
@@ -130,18 +130,18 @@ class BumperTapActionsMixin:
         self._wait_motion_ev(self.rotate_done_ev, rot_timeout)
         self.bumper_ev.clear()
 
-    def _replan_after_bump(self, ctx: dict, pts2: list, tag: str) -> tuple:
-        pts2_ideal = bool(pts2)
+    def _replan_after_bump(self, ctx: dict, pts2: list, tag: str, pts2_ideal: bool = None) -> tuple:
+        ideal = bool(pts2) if pts2_ideal is None else bool(pts2_ideal and pts2)
         if not pts2:
             pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
-        if (not pts2_ideal) and pts2 and self.motion_profile == "edge":
+        if (not ideal) and pts2 and self.motion_profile == "edge":
             if not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (ctx["x"], ctx["y"]), ctx["ls_xy"]):
                 self.get_logger().info(f"[EDGE_DETOUR_WIDE] {tag} ({ctx['x']:.2f},{ctx['y']:.2f}); keeping original wp")
         if not pts2:
             self._send_line("#STOP_WHEELS")
             self.last_error = "No recovery path after grazing bumper nudge" if "grazing" in tag.lower() else "No recovery path after collision"
             return (GoalStatus.STATUS_ABORTED, None, False)
-        return (None, pts2, pts2_ideal)
+        return (None, pts2, ideal)
 
     def _exec_grazing_nudge(self, ctx: dict, dyaw: float, into_wall: float, abort_check) -> tuple:
         back_m, do_backup = self._grazing_backup_dist(ctx, into_wall)
@@ -161,7 +161,7 @@ class BumperTapActionsMixin:
     def _bumper_wall_stop_reached(self, ctx: dict) -> bool:
         return bool(
             (not ctx["is_snag"]) and self.motion_profile in ("clean", "edge") and (not ctx["has_yaw"])
-            and (ctx["dist_goal"] < 0.14 or (ctx["dist_goal"] < ctx["edge_corner_stop_d"] and ctx["front_min"] <= (ctx["t_front"] + 0.08)))
+            and (ctx["dist_goal"] < 0.14 or (ctx["dist_goal"] < min(0.15, ctx["edge_corner_stop_d"]) and ctx["front_min"] <= (ctx["t_front"] + 0.08)))
         )
 
     def _send_back_wait(self, dist_m: float, timeout_s: float = 3.5):
@@ -286,9 +286,12 @@ class BumperTapActionsMixin:
         self._auto_relocalize_if_drifted(force_global=False)
         pts2 = self._post_bump_rejoin_pts(ctx, force_nav2, ec_handled, ec_hold, ec_lat)
         pts2_ideal = bool(pts2)
+        if not pts2:
+            pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
         if self._pts_hit_confirmed_obs(ctx, pts2):
             if pts2_ideal:
                 pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
+                pts2_ideal = False
             else:
                 self.get_logger().info(f"[CONFIRMED_OBSTACLE_RETRY] Nav2 path passes near confirmed obstacle ({ctx['conf_cx']:.2f},{ctx['conf_cy']:.2f}); keeping original wp ({ctx['x']:.2f},{ctx['y']:.2f})")
-        return self._replan_after_bump(ctx, pts2, "Collision detour exceeds ideal corridor for edge wp")
+        return self._replan_after_bump(ctx, pts2, "Collision detour exceeds ideal corridor for edge wp", pts2_ideal=pts2_ideal)

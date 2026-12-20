@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Rotation and inside/outside corner maneuver primitives for NeatoDriver."""
+"""Rotation primitive with pose-fix and fine heading trim for NeatoDriver."""
 
 import math
 import time
@@ -64,10 +64,12 @@ class CornerRotateMixin:
         self.move_done_ev.clear()
         self.stalled_ev.clear()
         self._send_move_m(-back_m, 0.06)
-        self._wait_motion_ev(self.move_done_ev, wait_s)
+        st_b = self._wait_motion_ev(self.move_done_ev, wait_s)
         ab = self._abort_status()
         if ab is not None:
             return None, ab
+        if st_b in ("cancelled", "fault"):
+            return None, {"success": False, "status": st_b}
         self._stationary_pose_fix(label)
         ab = self._abort_status()
         if ab is not None:
@@ -81,14 +83,14 @@ class CornerRotateMixin:
         if ab is not None:
             return ab
         post_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
-        if abs(post_err) <= math.radians(3.5):
+        if abs(post_err) <= math.radians(2.0):
             return None
         self.get_logger().info(f"[TURN_TRIM] post_err={math.degrees(post_err):+.1f}deg -> fine rotate to {math.degrees(tyaw):+.1f}deg")
         st_t = self._send_rotate_and_wait(tyaw, 5.0)
         if st_t == "uart_recovered":
             self.get_logger().info("[TURN_UART_RETRY] Re-issuing fine trim after UART recovery")
             st_t = self._send_rotate_and_wait(tyaw, 5.0)
-        if st_t in ("cancelled", "fault"):
+        if st_t in ("cancelled", "fault", "bumper", "stalled", "timeout"):
             return {"success": False, "status": st_t}
         time.sleep(0.12)
         self._stationary_pose_fix("post_trim")
@@ -136,7 +138,7 @@ class CornerRotateMixin:
             st_r, ab = self._run_rotate_with_retries(tyaw)
             if ab is not None:
                 return ab
-            if st_r in ("cancelled", "fault", "snag", "stalled"):
+            if st_r in ("cancelled", "fault", "snag", "stalled", "bumper", "timeout"):
                 return {"success": False, "status": st_r}
             if wait_scan:
                 ab = self._post_turn_trim(tyaw)
@@ -144,102 +146,6 @@ class CornerRotateMixin:
                     return ab
             final_err_deg = round(math.degrees(wrap_angle(tyaw - float(self.amcl_pose[2]))), 1)
             return {"success": True, "status": st_r, "final_err_deg": final_err_deg}
-        finally:
-            self._last_corner_maneuver_end_ts = time.monotonic()
-            self._in_corner_maneuver = False
-
-    def _inside_corner_maneuver(self, next_yaw: float, backup_m: float) -> dict:
-        t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
-        front_min = self._front_min_lidar()
-        creep = front_min - (t_front + 0.022)
-        if 0.015 <= creep <= 0.085:
-            self.move_done_ev.clear()
-            self.stalled_ev.clear()
-            self.obstacle_ev.clear()
-            self.bumper_ev.clear()
-            self._send_move_m(min(0.055, creep), 0.06)
-            self._wait_motion_ev(self.move_done_ev, 2.5, stop_on_obstacle=True)
-        self.move_done_ev.clear()
-        self.stalled_ev.clear()
-        self._send_move_m(-max(0.065, min(0.10, float(backup_m))), 0.07)
-        st_b = self._wait_motion_ev(self.move_done_ev, 5.0)
-        if st_b in ("cancelled", "fault"):
-            return {"success": False, "status": st_b}
-        self.rotate_done_ev.clear()
-        self.stalled_ev.clear()
-        self._send_line(f"#ROTATE {float(next_yaw):.4f} 0")
-        st_r = self._wait_motion_ev(self.rotate_done_ev, 6.0)
-        if st_r not in ("cancelled", "fault"):
-            self._wait_fresh_scan(timeout=1.5)
-        return {"success": st_r not in ("cancelled", "fault"), "kind": "inside", "status": st_r}
-
-    def _poll_outside_creep_stop(self, zero: float) -> bool:
-        if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
-            self._send_line("#STOP_WHEELS")
-            return True
-        if self.move_done_ev.wait(timeout=0.04):
-            return True
-        if self.stalled_ev.is_set() or self.obstacle_ev.is_set() or self.bumper_ev.is_set():
-            self.stalled_ev.clear()
-            self.obstacle_ev.clear()
-            self.bumper_ev.clear()
-            self._send_line("#STOP_WHEELS")
-            return True
-        if self.wall_sensor_mm < 0.0 or self.wall_sensor_mm > (zero + 115.0):
-            self._send_line("#STOP_WHEELS")
-            return True
-        return False
-
-    def _outside_creep_past_corner(self, zero: float):
-        if not (max(0.0, zero - 12.0) <= self.wall_sensor_mm <= (zero + 95.0)):
-            return None
-        self.move_done_ev.clear()
-        self.stalled_ev.clear()
-        self.obstacle_ev.clear()
-        self.bumper_ev.clear()
-        self._send_move_m(0.120, 0.06)
-        deadline_clr = time.monotonic() + 3.5
-        while time.monotonic() < deadline_clr:
-            if self._poll_outside_creep_stop(zero):
-                break
-        return self._abort_status()
-
-    def _outside_corner_maneuver(self, next_yaw: float, backup_max_m: float, zero: float) -> dict:
-        ab = self._outside_creep_past_corner(zero)
-        if ab is not None:
-            return ab
-        self.rotate_done_ev.clear()
-        self.stalled_ev.clear()
-        self._send_line(f"#ROTATE {float(next_yaw):.4f} 0")
-        st_r = self._wait_motion_ev(self.rotate_done_ev, 6.0)
-        if st_r in ("cancelled", "fault"):
-            return {"success": False, "status": st_r}
-        time.sleep(0.20)
-        ws0 = self.wall_sensor_mm
-        if not (max(0.0, zero - 12.0) <= ws0 <= (zero + 115.0)):
-            self.get_logger().info(f"[CORNER_OUTSIDE] No right wall in IR range ({ws0:.0f}mm) after turn -> skipping backup")
-            return {"success": True, "kind": "outside", "status": "no_wall_skip_backup"}
-        self.move_done_ev.clear()
-        self.stalled_ev.clear()
-        self._send_move_m(-max(0.06, min(0.14, float(backup_max_m))), 0.06)
-        res_st = self._wait_ir_falloff_loop(4.5, zero + 125.0)
-        return {"success": res_st not in ("cancelled", "fault"), "kind": "outside", "status": res_st}
-
-    def execute_corner_maneuver(
-        self, kind: str, next_yaw: float, backup_m: float = 0.075, backup_max_m: float = 0.198,
-    ) -> dict:
-        """Execute exact kinematic inside/outside corner entry, rotation, and wall reacquisition."""
-        if not self.engaged or not self.auto_mode or not self.sock:
-            return {"success": False, "message": "Engage robot first"}
-        self._in_corner_maneuver = True
-        try:
-            kind_s = str(kind or "").strip().lower()
-            zero = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
-            if kind_s == "inside":
-                return self._inside_corner_maneuver(next_yaw, backup_m)
-            if kind_s == "outside":
-                return self._outside_corner_maneuver(next_yaw, backup_max_m, zero)
-            return {"success": False, "message": f"Unknown corner kind: {kind}"}
         finally:
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False

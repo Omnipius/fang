@@ -280,28 +280,27 @@ class LiveEnvScanMixin:
         self._reset_live_env()
         return res
 
+    def _remove_live_env_files(self):
+        for p in (*self._env_paths(), self._env_yaml_path()):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
     def _reset_live_env(self) -> dict:
         """Clear ephemeral live furniture deltas and delete map_live_plan.pgm/yaml."""
         env_lock = getattr(self, "_env_lock", None)
         with (env_lock if env_lock is not None else nullcontext()):
-            if self._env_log_odds is not None:
-                self._env_log_odds.fill(0.0)
-                if self._env_added_mask is not None:
-                    self._env_added_mask.fill(False)
-                if self._env_cleared_mask is not None:
-                    self._env_cleared_mask.fill(False)
+            self._env_log_odds = self._env_added_mask = self._env_cleared_mask = None
             self._env_reconciled_arr = self._env_shifted_occ = None
+            self._env_base_smap = self._env_furniture_islands = None
             self._env_shifted_islands, self._env_removed_islands = [], []
             self._live_env_added_cells = self._live_env_cleared_cells = 0
             self._run_max_drift_streak = self._run_drift_pauses = 0
             self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
             self._live_plan_map_cache, self._live_plan_map_ver = None, -1
-            for p in (*self._env_paths(), self._env_yaml_path()):
-                try:
-                    if os.path.exists(p):
-                        os.remove(p)
-                except Exception:
-                    pass
+            self._remove_live_env_files()
         if os.path.exists("/data/maps/map.yaml"):
             self._sync_nav2_live_map_async("/data/maps/map.yaml", force=True)
         return {"success": True, "live_env_version": self._live_env_version}

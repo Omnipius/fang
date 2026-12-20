@@ -18,11 +18,15 @@ from furniture_map import extract_furniture_islands, reconcile_furniture_map
 class LiveEnvStoreMixin:
     def _load_static_map(self):
         """Lazily load and cache static house map arrays from /data/maps for scan-to-map matching."""
-        if self._static_map_cache is not None:
-            return self._static_map_cache
         yaml_p, pgm_p = "/data/maps/map.yaml", "/data/maps/map.pgm"
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
-            return None
+            return self._static_map_cache
+        try:
+            mtime = os.path.getmtime(pgm_p)
+        except OSError:
+            mtime = 0.0
+        if self._static_map_cache is not None and getattr(self, "_static_map_mtime", None) == mtime:
+            return self._static_map_cache
         try:
             res, ox, oy = 0.05, 0.0, 0.0
             with open(yaml_p, "r", encoding="utf-8") as f:
@@ -41,6 +45,7 @@ class LiveEnvStoreMixin:
                 "dist_map": self._compute_dist_map(occ, res),
                 "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
             }
+            self._static_map_mtime = mtime
             return self._static_map_cache
         except Exception as exc:
             self.get_logger().warning(f"Static map load failed: {exc}")
@@ -114,6 +119,12 @@ class LiveEnvStoreMixin:
             added_solid = self._filter_live_added_clusters(added_m & smap["free"], min_cells=6) | (added_m & (~smap["free"]))
         if not (np.any(added_solid) or np.any(cleared_m)):
             return None
+        rec_arr = getattr(self, "_env_reconciled_arr", None)
+        if rec_arr is not None and rec_arr.shape == (h, w):
+            arr_live = np.array(rec_arr, dtype=np.uint8, copy=True)
+            occ_live = (arr_live < 100)
+            free_live = (arr_live >= 230)
+            return occ_live, free_live, arr_live
         base_arr = smap.get("arr", np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)))
         arr_live = np.array(base_arr, dtype=np.uint8, copy=True)
         arr_live[added_solid] = 0
@@ -188,12 +199,29 @@ class LiveEnvStoreMixin:
         if cli_load is None or not yaml_path or not os.path.exists(yaml_path):
             return
         ver = int(getattr(self, "_live_env_version", 0))
-        if ((not force) and ver == int(getattr(self, "_nav2_live_map_ver", -1))) or getattr(self, "_nav2_live_map_syncing", False):
+        if (not force) and ver == int(getattr(self, "_nav2_live_map_ver", -1)):
+            return
+        if getattr(self, "_nav2_live_map_syncing", False):
+            self._pending_nav2_map_sync = (yaml_path, ver)
             return
         self._nav2_live_map_syncing = True
         threading.Thread(target=self._nav2_live_map_worker, args=(cli_load, yaml_path, ver), daemon=True, name="nav2_live_map_sync").start()
 
     def _nav2_live_map_worker(self, cli_load, yaml_path: str, ver: int):
+        cur_yaml, cur_ver = yaml_path, ver
+        try:
+            while cur_yaml:
+                self._load_nav2_map_once(cli_load, cur_yaml, cur_ver)
+                pending = getattr(self, "_pending_nav2_map_sync", None)
+                self._pending_nav2_map_sync = None
+                if pending and os.path.exists(pending[0]):
+                    cur_yaml, cur_ver = pending
+                else:
+                    break
+        finally:
+            self._nav2_live_map_syncing = False
+
+    def _load_nav2_map_once(self, cli_load, yaml_path: str, ver: int):
         try:
             if not cli_load.wait_for_service(timeout_sec=1.5):
                 return
@@ -210,8 +238,6 @@ class LiveEnvStoreMixin:
                 self.get_logger().info(f"[LIVE_ENV] Nav2 map_server synced -> {yaml_path} (v{ver})")
         except Exception as exc:
             self.get_logger().warning(f"Nav2 live map sync failed: {exc}")
-        finally:
-            self._nav2_live_map_syncing = False
 
     @staticmethod
     def _dilate_8(mask: np.ndarray, steps: int = 2) -> np.ndarray:

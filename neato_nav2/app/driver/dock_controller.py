@@ -69,7 +69,7 @@ class DockControllerMixin:
 
     def _fit_dock_right_wall(self, ranges: list, dist_to_contacts: float):
         pts = self._collect_right_wall_pts(ranges, dist_to_contacts)
-        default_yaw = self.dock_wall_yaw_ref + self.amcl_pose[2]
+        default_yaw = self.dock_wall_yaw_ref + wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)
         fit1 = self._ols_line(pts) if len(pts) >= 12 else None
         inliers = [p for p in pts if abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015] if fit1 is not None else []
         fit2 = self._ols_line(inliers) if len(inliers) >= 10 else None
@@ -95,11 +95,11 @@ class DockControllerMixin:
         all_sorted = sorted(proj.values())
         return all_sorted[int(0.75 * (len(all_sorted) - 1))] if all_sorted else None
 
-    @staticmethod
-    def _compute_notch_y_err(dock_notch: bool, notch_deg, d_dock, wall_yaw: float):
+    def _compute_notch_y_err(self, dock_notch: bool, notch_deg, d_dock, wall_yaw: float):
         if not (dock_notch and notch_deg is not None and d_dock is not None):
             return None
-        return d_dock * math.tan(math.radians(notch_deg - (180.0 - math.degrees(wall_yaw))))
+        ref_deg = float(self.dock_rear_angle_deg) - math.degrees(wall_yaw - float(self.dock_wall_yaw_ref))
+        return d_dock * math.tan(math.radians(notch_deg - ref_deg))
 
     def _measure_dock_walls(self, ranges: list):
         """Measure dock tower face, rear wall, and optional 2-pass side-wall right-wall fit."""
@@ -145,12 +145,31 @@ class DockControllerMixin:
 
     def _send_wait_dock_step(self, cmd: str, ev, timeout_s: float) -> bool:
         ev.clear()
+        if hasattr(self, "stalled_ev"):
+            self.stalled_ev.clear()
+        if hasattr(self, "bumper_ev"):
+            self.bumper_ev.clear()
         if not self._send_line(cmd):
             return False
-        ev.wait(timeout=timeout_s)
-        return self._dock_alive()
+        if hasattr(self, "_wait_motion_ev"):
+            st = self._wait_motion_ev(ev, timeout_s, stop_on_bumper=True)
+            return st == "done" and self._dock_alive()
+        ok = bool(ev.wait(timeout=timeout_s))
+        if not ok:
+            self._send_line("#STOP_WHEELS")
+        return ok and self._dock_alive()
 
-    def _dock_sidestep_and_trim(self, m: dict, y_err: float, max_step_m: float = 0.35):
+    def _dock_post_sidestep_trim(self, m: dict, use_side_wall: bool):
+        yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
+        if not (use_side_wall and m["fit_ok"] and 0.04 < abs(yaw_err_wall) < 0.55):
+            return m
+        self.get_logger().info(f"Dock post-sidestep trim: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err_wall:+.3f}rad")
+        if not self._send_wait_dock_step(f"#ROTATE_REL {-yaw_err_wall:.4f}", self.rotate_done_ev, 6.0):
+            return None
+        time.sleep(0.2)
+        return self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0))
+
+    def _dock_sidestep_and_trim(self, m: dict, y_err: float, max_step_m: float = 0.35, use_side_wall: bool = True):
         """Sidestep laterally by y_err and re-trim heading only if genuinely crooked."""
         if not self._dock_alive():
             return None
@@ -166,14 +185,7 @@ class DockControllerMixin:
         m = self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0))
         if m is None or not self._dock_alive():
             return None
-        yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
-        if m["fit_ok"] and 0.08 < abs(yaw_err_wall) < 0.55:
-            self.get_logger().info(f"Dock post-sidestep trim: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err_wall:+.3f}rad")
-            if not self._send_wait_dock_step(f"#ROTATE_REL {-yaw_err_wall:.4f}", self.rotate_done_ev, 6.0):
-                return None
-            time.sleep(0.2)
-            return self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0))
-        return m
+        return self._dock_post_sidestep_trim(m, use_side_wall)
 
     def _dock_aborted(self) -> bool:
         if self.goal_cancel_ev.is_set() or not self._dock_alive():
@@ -222,7 +234,7 @@ class DockControllerMixin:
         has_wall = use_side_wall and m["d_wall"] is not None and 0.16 <= m["d_wall"] <= 1.00
         wall_err = (float(m["d_wall"]) - eff_target) if has_wall else None
         has_notch = bool(m.get("dock_notch") and m.get("notch_y_err") is not None)
-        notch_err = (float(m["notch_y_err"]) + lat_off) if has_notch else None
+        notch_err = (float(m["notch_y_err"]) - lat_off) if has_notch else None
         if wall_err is not None:
             if notch_err is not None and abs(notch_err - wall_err) <= 0.08:
                 return notch_err
@@ -235,11 +247,11 @@ class DockControllerMixin:
         return notch_err
 
     def _dock_maybe_sidestep(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
-        if not m["fit_ok"] and not (use_side_wall and m["d_wall"] is not None):
+        if not m["fit_ok"] and not (use_side_wall and m["d_wall"] is not None) and not m.get("dock_notch"):
             return m
         cand = self._select_dock_lateral_err(m, lat_off, use_side_wall, eff_target)
-        ss_y = cand if (cand is not None and abs(cand) > 0.055) else None
-        return self._dock_sidestep_and_trim(m, ss_y, max_step_m=0.35) if ss_y is not None else m
+        ss_y = cand if (cand is not None and abs(cand) > 0.025) else None
+        return self._dock_sidestep_and_trim(m, ss_y, max_step_m=0.35, use_side_wall=use_side_wall) if ss_y is not None else m
 
     def _log_dock_walls(self, tag: str, m: dict, eff_target: float, use_side_wall: bool):
         dw = f"{m['d_wall']:.3f}m" if m["d_wall"] is not None else "None"
@@ -269,8 +281,10 @@ class DockControllerMixin:
             return "docked"
         if has_more and not self.wheel_drops:
             self.get_logger().warning(f"Dock attempt {attempt_num} missed contacts; pulling forward 220mm")
+            if not self._send_wait_dock_step("#MOVE 220 75", self.move_done_ev, 7.0):
+                return "fail"
             self._dock_recover_lost(f"dock_miss_fix_{attempt_num}")
-            return "retry" if self._send_wait_dock_step("#MOVE 220 75", self.move_done_ev, 7.0) else "fail"
+            return "retry"
         return "retry"
 
     def _recover_dock_rear_bump(self, attempt_num: int, has_more: bool) -> str:
@@ -280,8 +294,10 @@ class DockControllerMixin:
             self.get_logger().error(f"Dock attempt {attempt_num}: wheel drop persisted after forward clear; aborting dock")
             return "fail"
         if has_more:
+            if not self._send_wait_dock_step("#MOVE 240 75", self.move_done_ev, 7.0):
+                return "fail"
             self._dock_recover_lost(f"dock_bump_{attempt_num}")
-            return "retry" if self._send_wait_dock_step("#MOVE 240 75", self.move_done_ev, 7.0) else "fail"
+            return "retry"
         return "fail"
 
     def _run_dock_servo_attempt(self, attempt_num: int, lat_off: float, use_side_wall: bool, has_more: bool) -> str:
@@ -301,7 +317,7 @@ class DockControllerMixin:
             self._dock_recover_lost(f"dock_lost_{attempt_num}")
             return "fail" if self._dock_aborted() else "retry"
         d_c = m["dist_to_contacts"]
-        wiggle_mm, max_mm = max(0, int((d_c - 0.080) * 1000)), min(650, max(180, int((d_c + 0.080) * 1000)))
+        wiggle_mm, max_mm = max(0, int((d_c - 0.020) * 1000)), min(650, max(180, int((d_c + 0.080) * 1000)))
         self._log_dock_walls(f"Dock attempt {attempt_num} backup (wiggle={wiggle_mm} max={max_mm})", m, eff_target, use_side_wall)
         odom_before = (float(self.odom_x), float(self.odom_y), float(self.odom_th))
         self.dock_result = None
@@ -374,7 +390,7 @@ class DockControllerMixin:
 
     def _maybe_restage_after_drift(self):
         self._stationary_pose_fix("post_stage", wait_timeout=4.5)
-        drifted = math.hypot(self.amcl_pose[0] - self.dock_staging_x, self.amcl_pose[1] - self.dock_staging_y) > 0.35 or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.45 or self.amcl_pose[1] < -0.08
+        drifted = math.hypot(self.amcl_pose[0] - self.dock_staging_x, self.amcl_pose[1] - self.dock_staging_y) > 0.35 or abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) > 0.45
         if not drifted:
             return
         self.get_logger().warning(f"Post-staging Chamfer drift detected (amcl={[round(v, 2) for v in self.amcl_pose]}); re-staging")
@@ -382,7 +398,9 @@ class DockControllerMixin:
             self.get_logger().info("Pre-restage: rear tight (<0.24m) -> pulling forward 220mm into open space")
             self._send_wait_dock_step("#MOVE 220 75", self.move_done_ev, 6.0)
             time.sleep(0.2)
-        self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True)
+        st = self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True)
+        if st != GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().warning(f"Dock re-staging returned status={st}: {self.last_error}")
 
     def srv_dock(self, req, res):
         if not self.engaged or not self.auto_mode or not self.sock:

@@ -198,6 +198,10 @@ class NeatoDriver(
 
     def _init_localization_state(self):
         self._tf_lock, self._loc_lock, self._chamfer_lock, self._env_lock = threading.Lock(), threading.Lock(), threading.Lock(), threading.Lock()
+        self._handshake_lock = threading.Lock()
+        self._motion_cond = threading.Condition()
+        self._shutdown_ev = threading.Event()
+        self._pending_nav2_map_sync = None
         self._chamfer_ev = threading.Event()
         self._chamfer_scan = self._last_chamfer_odom = self._last_scan_odom = self._prev_scan_sig = self._prev_scan_odom = None
         self._last_reseed_ts = self._last_chamfer_run_ts = self._last_live_env_ts = self._pending_yaw_ts = 0.0
@@ -216,6 +220,8 @@ class NeatoDriver(
         self._live_plan_map_ver = self._nav2_live_map_ver = -1
         self.nav_state, self.goal_cancel_ev = "idle", threading.Event()
         self._idle_tick, self._odom_idle_div, self._init_pose_sent = 0, 20, False
+        if self.mode == "nav" and hasattr(self, "_remove_live_env_files"):
+            self._remove_live_env_files()
 
     def _init_threads(self):
         self.create_timer(0.05, self.publish_odom, callback_group=self.cb_group)

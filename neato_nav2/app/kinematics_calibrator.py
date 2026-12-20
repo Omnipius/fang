@@ -111,15 +111,19 @@ def load_kinematics(path: str = KINEMATICS_PATH) -> dict:
 
 
 def save_kinematics(data: dict, path: str = KINEMATICS_PATH, mirror_path: str = MIRROR_KINEMATICS_PATH) -> dict:
-    """Persist normalized kinematics to /data and mirror under /homeassistant/neato_nav2 if present."""
+    """Persist normalized kinematics atomically to /data and mirror under /homeassistant/neato_nav2 if present."""
     norm = _normalize_kinematics(data)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+    tmp_p = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
         json.dump(norm, f, indent=2)
+    os.replace(tmp_p, path)
     if mirror_path and os.path.isdir(os.path.dirname(mirror_path)):
         try:
-            with open(mirror_path, "w", encoding="utf-8", newline="\n") as f:
+            mtmp = f"{mirror_path}.tmp.{os.getpid()}"
+            with open(mtmp, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(norm, f, indent=2)
+            os.replace(mtmp, mirror_path)
         except Exception:
             pass
     return norm
@@ -159,9 +163,13 @@ def _parse_kv(text: str) -> dict:
     out = {}
     for line in text.splitlines():
         line = line.strip()
-        if "," in line:
-            k, v = line.split(",", 1)
-            out[k.strip()] = v.strip()
+        if "," not in line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3 and parts[1].lower() in ("mv", "mm", "degc", "ma", "pct", "v"):
+            out[parts[0]] = parts[-1]
+        elif len(parts) >= 2:
+            out[parts[0]] = parts[1]
     return out
 
 
@@ -339,7 +347,11 @@ class KinematicsCalibrator:
             if val is not None:
                 samples.append(float(val))
             time.sleep(0.12)
-        step_res = analyze_right_wall(samples)
+        pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
+        try:
+            step_res = analyze_right_wall(samples, scan_pts=pts)
+        except TypeError:
+            step_res = analyze_right_wall(samples)
         return step_res, f"Right wall zero = {step_res['wall_sensor_zero_mm']:.1f} mm"
 
     def _capture_front_wall(self, sock, buf) -> tuple[dict, str]:
@@ -409,7 +421,7 @@ class KinematicsCalibrator:
     def _run_worker(self, step_name: str):
         sock = None
         buf = bytearray()
-        with_lds = step_name != "right_wall"
+        with_lds = True
         with_motors = step_name == "spin"
         try:
             sock, buf = self._connect_raw(with_lds=with_lds, with_motors=with_motors)

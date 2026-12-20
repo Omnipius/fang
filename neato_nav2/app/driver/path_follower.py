@@ -161,14 +161,33 @@ class PathFollowerMixin:
             self._maybe_rejoin_ideal_line(ps, now)
         return None, False
 
+    def _path_wake_ready(self) -> bool:
+        return bool(
+            self.reached_ev.is_set() or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
+            or self.bumper_ev.is_set() or self.obstacle_ev.is_set() or self.snag_ev.is_set()
+            or self.stalled_ev.is_set() or self.uart_fault_ev.is_set()
+        )
+
     def _run_path_wait_loop(self, ps: dict, abort_check) -> int:
+        cond = getattr(self, "_motion_cond", None)
         while time.monotonic() < ps["deadline"]:
             if time.monotonic() - ps["last_ka_ts"] >= 1.5:
                 self._send_line("#KEEPALIVE")
                 ps["last_ka_ts"] = time.monotonic()
             if abort_check():
                 return self._ev_abort_status()
-            if self.reached_ev.wait(timeout=0.35):
+            if self.reached_ev.is_set():
+                return GoalStatus.STATUS_SUCCEEDED
+            if not self._path_wake_ready():
+                if cond is not None:
+                    with cond:
+                        if not self._path_wake_ready():
+                            cond.wait(timeout=0.35)
+                else:
+                    self.reached_ev.wait(timeout=0.35)
+            if abort_check():
+                return self._ev_abort_status()
+            if self.reached_ev.is_set():
                 return GoalStatus.STATUS_SUCCEEDED
             st, _ = self._step_path_loop(ps, abort_check)
             if st is not None:
@@ -237,10 +256,13 @@ class PathFollowerMixin:
 
     def cancel_active_goal(self):
         self.goal_cancel_ev.set()
+        if hasattr(self, "_notify_motion"):
+            self._notify_motion()
         self.active_nav_path = []
         if self.sock and self.auto_mode:
             self._send_line("#STOP_WHEELS")
         t = self.goal_thread
         if t and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=4.0)
-        self.nav_state = "cancelled"
+        with self.goal_lock:
+            self.nav_state = "cancelled"
