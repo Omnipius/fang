@@ -1641,6 +1641,26 @@ class CleanMissionRunner:
             pass
         return False
 
+    def _should_retry_edge_waypoint_via_live_map(
+        self, target_wp: dict, nav_status: str, driver_last_error: str
+    ) -> bool:
+        """True if a failed edge waypoint is still open on the live map and no route failure was proven."""
+        if not target_wp or nav_status in ("done:4", "cancelled", "fault"):
+            return False
+        if self._edge_waypoints_blocked_by_live_env([target_wp]):
+            return False
+        err_l = str(driver_last_error or "").lower()
+        unreachable_markers = (
+            "found no path",
+            "no recovery path",
+            "no bypass path",
+            "no path",
+            "unable to recover",
+        )
+        if any(m in err_l for m in unreachable_markers):
+            return False
+        return True
+
     def _edge_waypoints_blocked_by_live_env(self, wps: list) -> bool:
         """True if any waypoint in wps lies within 0.10m of newly added obstacles in LIVE_ENV_PGM."""
         if not wps or not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
@@ -2075,6 +2095,11 @@ class CleanMissionRunner:
                                                 ring, ei, new_edge, anchor, ring_end_xy, max_extra_wps=65
                                             )
                                             if tail:
+                                                if (
+                                                    not self._edge_waypoints_blocked_by_live_env([ring[ei]])
+                                                    and math.hypot(tail[0]["x"] - ring[ei]["x"], tail[0]["y"] - ring[ei]["y"]) > 0.35
+                                                ):
+                                                    tail = [ring[ei]] + tail
                                                 ring = ring[:ei] + tail
                                                 ewp = ring[ei]
                                                 floops = new_zp.get("furniture_edge_waypoints") or []
@@ -2205,6 +2230,44 @@ class CleanMissionRunner:
                                             )
                                             return
                                         break
+                                    if st != "done:4" and line_s is not None:
+                                        cur_fail = self.mgr.get_live_state()["status"]
+                                        fail_err = str(cur_fail.get("last_error") or "")
+                                        if self._should_retry_edge_waypoint_via_live_map(target_wp, st, fail_err):
+                                            self.mgr.get_logger().info(
+                                                f"[EDGE_REPLAN_ORIGINAL] Replanning route back to original {zname} edge "
+                                                f"waypoint {target_idx}/{len(ring) - 1} ({target_wp['x']:.2f},{target_wp['y']:.2f}) via live map"
+                                            )
+                                            self.mgr.send_nav_goal(
+                                                target_wp["x"],
+                                                target_wp["y"],
+                                                target_wp["yaw"],
+                                                has_yaw=False,
+                                                line_start=None,
+                                                via_points=None,
+                                            )
+                                            st = self._wait_nav_done(
+                                                timeout_s=max(90.0, min(180.0, edge_d * 25.0 + 50.0)),
+                                                tracker=tracker,
+                                                allow_eco=True,
+                                                vacuum=vacuum,
+                                                brush=brush,
+                                                goal_xy=(target_wp["x"], target_wp["y"]),
+                                            )
+                                            if st == "cancelled":
+                                                final_state = "cancelled"
+                                                final_msg = f"Cancelled edging {zname}"
+                                                return
+                                            if st == "fault":
+                                                pre_snap = self.mgr.capture_snapshot()
+                                                fault_snapshot = pre_snap
+                                                final_state = "fault"
+                                                final_msg = (
+                                                    f"Stopped during {zname} edge (wheel_drop)"
+                                                    if self.mgr.latest_status.get("wheel_drops")
+                                                    else f"Robot offline / disconnected edging {zname}"
+                                                )
+                                                return
                                     if st != "done:4":
                                         consec_edge_skips += 1
                                         self.mgr.get_logger().warning(

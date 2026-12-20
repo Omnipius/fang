@@ -218,6 +218,11 @@ class NeatoDriver(Node):
         self.snag_ev = threading.Event()
         self.stalled_ev = threading.Event()
         self.last_bump_event_mask = 0
+        self.last_bump_lead_bit = 0
+        self.last_bump_diff_ms = None
+        self._lfront_onset_ts = 0.0
+        self._rfront_onset_ts = 0.0
+        self._front_clear_ts = 0.0
         self._last_bump_ts = 0.0
         self._recent_tap_log = []
         self._confirmed_obstacles = []
@@ -435,6 +440,21 @@ class NeatoDriver(Node):
                     if self.vx < -0.015:
                         self._last_reverse_ts = time.monotonic()
                     bmask = int(parts[6])
+                    now_b = time.monotonic()
+                    lf_on = bool(bmask & 2)
+                    rf_on = bool(bmask & 4)
+                    if lf_on and getattr(self, "_lfront_onset_ts", 0.0) <= 0.0:
+                        self._lfront_onset_ts = now_b
+                    if rf_on and getattr(self, "_rfront_onset_ts", 0.0) <= 0.0:
+                        self._rfront_onset_ts = now_b
+                    if not lf_on and not rf_on:
+                        if getattr(self, "_front_clear_ts", 0.0) <= 0.0:
+                            self._front_clear_ts = now_b
+                        if (now_b - getattr(self, "_front_clear_ts", 0.0)) >= 0.35:
+                            self._lfront_onset_ts = 0.0
+                            self._rfront_onset_ts = 0.0
+                    else:
+                        self._front_clear_ts = 0.0
                     self.bumpers = {
                         "LSIDE": bool(bmask & 1),
                         "LFRONT": bool(bmask & 2),
@@ -651,6 +671,37 @@ class NeatoDriver(Node):
                         self.last_bump_event_mask = int(parts[1])
                     except ValueError:
                         pass
+                bmask_ev = int(getattr(self, "last_bump_event_mask", 0) or 0)
+                if len(parts) >= 4:
+                    try:
+                        self.last_bump_lead_bit = int(parts[2])
+                        self.last_bump_diff_ms = float(parts[3])
+                    except ValueError:
+                        self.last_bump_lead_bit = 0
+                        self.last_bump_diff_ms = None
+                elif (bmask_ev & 6) == 6:
+                    lf_ts = float(getattr(self, "_lfront_onset_ts", 0.0) or 0.0)
+                    rf_ts = float(getattr(self, "_rfront_onset_ts", 0.0) or 0.0)
+                    if lf_ts > 0.0 and rf_ts > 0.0:
+                        dt_ms = abs(lf_ts - rf_ts) * 1000.0
+                        if dt_ms >= 5.0:
+                            self.last_bump_lead_bit = 2 if lf_ts < rf_ts else 4
+                            self.last_bump_diff_ms = dt_ms
+                        else:
+                            self.last_bump_lead_bit = 0
+                            self.last_bump_diff_ms = 0.0
+                    else:
+                        self.last_bump_lead_bit = 0
+                        self.last_bump_diff_ms = 0.0
+                elif (bmask_ev & 6) == 2:
+                    self.last_bump_lead_bit = 2
+                    self.last_bump_diff_ms = None
+                elif (bmask_ev & 6) == 4:
+                    self.last_bump_lead_bit = 4
+                    self.last_bump_diff_ms = None
+                else:
+                    self.last_bump_lead_bit = 0
+                    self.last_bump_diff_ms = None
                 self._last_bump_ts = time.monotonic()
                 self.bumper_ev.set()
                 self.move_done_ev.set()
@@ -2660,22 +2711,100 @@ class NeatoDriver(Node):
         pc.data = bytes(buf)
         self.pub_bumper_cloud.publish(pc)
 
-    def _bumper_contact_points(self, mask: int) -> list:
+    def _classify_front_bumper_differential(
+        self, mask: int, lead_bit: int = None, diff_ms: float = None
+    ) -> dict:
+        """Classify bumper switch asymmetry into side_sign, diff_ratio [0..1], and contact kind.
+
+        Larger diff_ratio means the contact is further from robot center (smaller avoidance warranted).
+        side_sign: +1.0 = left obstacle (trim right / negative yaw), -1.0 = right obstacle, 0.0 = center.
+        """
+        if lead_bit is None:
+            lead_bit = int(getattr(self, "last_bump_lead_bit", 0) or 0)
+        if diff_ms is None:
+            diff_ms = getattr(self, "last_bump_diff_ms", None)
+        lf = bool(mask & 2)
+        rf = bool(mask & 4)
+        ls = bool(mask & 1)
+        rs = bool(mask & 8)
+        if (lf and not rf and ls) or (rf and not lf and rs):
+            return {
+                "kind": "outer_corner",
+                "side_sign": 1.0 if lf else -1.0,
+                "diff_ratio": 1.0,
+                "is_center_frontal": False,
+            }
+        if lf != rf:
+            return {
+                "kind": "single_front",
+                "side_sign": 1.0 if lf else -1.0,
+                "diff_ratio": 0.75,
+                "is_center_frontal": False,
+            }
+        if lf and rf:
+            if lead_bit == 2 or (ls and not rs):
+                side_sign = 1.0
+            elif lead_bit == 4 or (rs and not ls):
+                side_sign = -1.0
+            else:
+                side_sign = 0.0
+            ratio = (
+                min(0.70, max(0.0, float(diff_ms) / 120.0))
+                if (diff_ms is not None and side_sign != 0.0)
+                else 0.0
+            )
+            if (ls != rs) and ratio < 0.55:
+                ratio = 0.55
+            if side_sign != 0.0 and ratio >= 0.15:
+                return {
+                    "kind": "lead_lag_front",
+                    "side_sign": side_sign,
+                    "diff_ratio": ratio,
+                    "is_center_frontal": False,
+                }
+            return {
+                "kind": "center_frontal",
+                "side_sign": 0.0,
+                "diff_ratio": 0.0,
+                "is_center_frontal": True,
+            }
+        if mask in (1, 8):
+            return {
+                "kind": "side",
+                "side_sign": 1.0 if mask == 1 else -1.0,
+                "diff_ratio": 1.0,
+                "is_center_frontal": False,
+            }
+        return {
+            "kind": "other",
+            "side_sign": 0.0,
+            "diff_ratio": 0.0,
+            "is_center_frontal": False,
+        }
+
+    def _bumper_contact_points(
+        self, mask: int, lead_bit: int = None, diff_ms: float = None
+    ) -> list:
         """Compute map-frame bumper contact points for bitmask at current pose."""
         rx, ry, ryaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        fb = self._classify_front_bumper_differential(mask, lead_bit=lead_bit, diff_ms=diff_ms)
+        kind = fb["kind"]
         local_pts = []
-        if (mask & 2) and (mask & 4):
-            local_pts.extend([(0.18, -0.10), (0.18, 0.0), (0.18, 0.10)])
-        elif mask & 2:
-            local_pts.extend([(0.18, 0.04), (0.18, 0.11)])
-        elif mask & 4:
-            local_pts.extend([(0.18, -0.04), (0.18, -0.11)])
-        if mask & 1:
-            local_pts.append((0.08, 0.18))
-        if mask & 8:
-            local_pts.append((0.08, -0.22 if (self.motion_profile == "edge" and mask == 8) else -0.18))
-        if not local_pts:
-            local_pts.append((0.18, 0.0))
+        if kind == "outer_corner":
+            local_pts.append((0.155, fb["side_sign"] * 0.155))
+        elif kind == "single_front":
+            local_pts.append((0.175, fb["side_sign"] * 0.125))
+        elif kind == "lead_lag_front":
+            local_pts.append((0.180, fb["side_sign"] * round(0.03 + 0.11 * fb["diff_ratio"], 3)))
+        elif kind == "center_frontal":
+            local_pts.extend([(0.18, -0.07), (0.18, 0.0), (0.18, 0.07)])
+        else:
+            if mask & 1:
+                local_pts.append((0.08, 0.18))
+            if mask & 8:
+                local_pts.append((0.08, -0.22 if (self.motion_profile == "edge" and mask == 8) else -0.18))
+            if not local_pts:
+                local_pts.append((0.18, 0.0))
         ca, sa = math.cos(ryaw), math.sin(ryaw)
         return [(rx + lx * ca - ly * sa, ry + lx * sa + ly * ca) for lx, ly in local_pts]
 
@@ -4855,16 +4984,23 @@ class NeatoDriver(Node):
         t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
         bmask = int(self.last_bump_event_mask)
         bl = self._analyze_bumper_lidar(list(self.last_ranges), bmask)
+        fb = self._classify_front_bumper_differential(bmask)
+        is_diff_front = fb["kind"] in ("outer_corner", "single_front", "lead_lag_front")
+        is_center_frontal = bool(fb["is_center_frontal"])
+        diff_ratio = float(fb["diff_ratio"])
+        fb_side_sign = float(fb["side_sign"])
+        dist_goal = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
+        edge_corner_stop_d = 0.28 if (self.motion_profile == "edge" and is_diff_front) else 0.35
         front_min = bl["front_min"]
         max_back = bl["max_safe_back_m"]
         lds_summary = (
             f"lds_wall={math.degrees(bl['wall_angle_rad']):+.1f}deg(gap={int(round(bl['wall_gap_m']*1000))}mm,prot={int(bl['protrusion'])})"
             if bl["has_wall"]
             else f"lds_wall=none(sec={bl['bump_sector_min']:.2f}m,prot={int(bl['protrusion'])})"
-        ) + f" rear={bl['rear_min']:.2f}m"
+        ) + f" rear={bl['rear_min']:.2f}m diff={diff_ratio:.2f}({fb['kind']})"
 
         on_mapped_wall = False
-        if not is_snag and bmask != 0 and (bmask & 6) != 6 and self.motion_profile == "edge":
+        if not is_snag and bmask != 0 and not is_center_frontal and self.motion_profile == "edge":
             smap_b = self._load_static_map()
             if smap_b is not None and smap_b.get("dist_map") is not None:
                 dm_b = smap_b["dist_map"]
@@ -4882,7 +5018,7 @@ class NeatoDriver(Node):
             and (not on_mapped_wall)
             and bool(bmask & 6)
             and (front_min > (t_front + 0.08))
-            and (((bmask & 6) == 6) or (not bl["has_wall"]) or (bl["wall_gap_m"] > 0.032))
+            and (is_center_frontal or (not bl["has_wall"]) or (bl["wall_gap_m"] > 0.032))
         )
         is_confirmed_obs = False
         local_tap_count = 0
@@ -4937,28 +5073,45 @@ class NeatoDriver(Node):
         dyaw = 0.0
         into_wall = 0.0
         is_pure_side = bmask in (1, 8)
-        is_front_corner = bool(bmask & 6) and ((bmask & 6) != 6)
+        is_front_corner = is_diff_front
         wall_low_protrusion = bool(
-            on_mapped_wall and is_front_corner and bl["has_wall"] and (bl["wall_gap_m"] > 0.028 or bl["protrusion"])
+            on_mapped_wall and is_diff_front and bl["has_wall"] and (bl["wall_gap_m"] > 0.028 or bl["protrusion"])
         )
         is_flat_wall = bool(
             (not lidar_overshot)
             and ((on_mapped_wall and not wall_low_protrusion) or (bl["has_wall"] and not bl["protrusion"] and bl["wall_gap_m"] <= 0.028))
         )
         is_wall_prot = bool((not lidar_overshot) and (not on_mapped_wall) and bl["has_wall"] and bl["protrusion"])
-        if not is_snag and not is_confirmed_obs and (bmask & 48) == 0 and front_min > (t_front + 0.07) and consec_collisions <= 3:
+        inv_diff = 1.0 - min(1.0, diff_ratio)
+        if (
+            not is_snag
+            and not is_confirmed_obs
+            and (bmask & 48) == 0
+            and consec_collisions <= 3
+            and (
+                front_min > (t_front + 0.07)
+                or (is_diff_front and consec_collisions == 1 and dist_goal >= edge_corner_stop_d)
+            )
+        ):
             seg_yaw = math.atan2(y - ls_xy[1], x - ls_xy[0]) if (ls_xy and math.hypot(x - ls_xy[0], y - ls_xy[1]) > 0.05) else None
             rel_yaw = wrap_angle(float(self.amcl_pose[2]) - seg_yaw) if seg_yaw is not None else 0.0
             eff_rel_yaw = bl["wall_angle_rad"] if bl["has_wall"] else rel_yaw
-            if is_front_corner:
-                c_min = math.radians(10.0 if (lidar_overshot and consec_collisions == 1) else (14.0 if lidar_overshot else (6.0 if (is_flat_wall or is_wall_prot) else 10.0)))
-                c_max = math.radians(16.0 if (lidar_overshot and consec_collisions == 1) else (22.0 if lidar_overshot else (14.0 if on_mapped_wall else (16.0 if is_flat_wall else (18.0 if is_wall_prot else 22.0)))))
-                if (bmask & 12) and not (bmask & 3):
-                    into_wall = max(0.0, -eff_rel_yaw)
-                    dyaw = max(c_min, min(c_max, into_wall + c_min))
-                elif (bmask & 3) and not (bmask & 12):
-                    into_wall = max(0.0, eff_rel_yaw)
-                    dyaw = -max(c_min, min(c_max, into_wall + c_min))
+            if is_diff_front and fb_side_sign != 0.0:
+                if fb["kind"] == "outer_corner":
+                    c_min = math.radians(6.0)
+                    c_max = math.radians(10.0)
+                elif fb["kind"] == "single_front":
+                    if is_flat_wall or is_wall_prot or wall_low_protrusion:
+                        c_min = math.radians(6.0)
+                        c_max = math.radians(14.0 if on_mapped_wall else 12.0)
+                    else:
+                        c_min = math.radians(8.0 if consec_collisions == 1 else 11.0)
+                        c_max = math.radians(12.0 if consec_collisions == 1 else 16.0)
+                else:
+                    c_min = math.radians(6.0 + 10.0 * inv_diff)
+                    c_max = math.radians(10.0 + 12.0 * inv_diff)
+                into_wall = max(0.0, fb_side_sign * eff_rel_yaw)
+                dyaw = -fb_side_sign * max(c_min, min(c_max, into_wall + c_min))
             elif is_pure_side:
                 side_min = math.radians(5.0 if (bl["protrusion"] or lidar_overshot) else 3.0)
                 if bmask == 8:
@@ -4969,23 +5122,28 @@ class NeatoDriver(Node):
                     dyaw = -max(side_min, min(math.radians(12.0), into_wall + side_min))
 
         if dyaw != 0.0:
-            if is_front_corner:
-                if is_flat_wall or is_wall_prot or wall_low_protrusion:
-                    raw_back = 0.035 if into_wall > 0.12 else 0.030
+            if is_diff_front:
+                if fb["kind"] == "outer_corner":
+                    raw_back = 0.022
+                elif fb["kind"] == "single_front":
+                    if is_flat_wall or is_wall_prot or wall_low_protrusion:
+                        raw_back = 0.035 if into_wall > 0.12 else 0.030
+                    else:
+                        raw_back = 0.030 if consec_collisions == 1 else 0.045
                 else:
-                    raw_back = 0.040 if (lidar_overshot and consec_collisions == 1) else (0.060 if (lidar_overshot or into_wall > 0.12) else 0.045)
+                    raw_back = round(0.022 + 0.038 * inv_diff, 3)
                 back_m = -min(raw_back, max_back)
                 do_backup = abs(back_m) >= 0.010
             else:
                 back_m = -min(0.025, max_back)
                 do_backup = (consec_collisions >= 2) and (abs(back_m) >= 0.010)
-            if is_front_corner and lidar_overshot:
+            if is_diff_front and lidar_overshot:
                 back_txt = f"back {int(round(abs(back_m) * 1000))}mm & " if do_backup else ""
                 self.get_logger().info(
                     f"[BUMPER_LOW_OBS] Low-obstacle front-corner tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m, {lds_summary}) "
                     f"-> {back_txt}trim {math.degrees(dyaw):+.1f}deg & hold bypass"
                 )
-            elif is_front_corner:
+            elif is_diff_front:
                 back_txt = f"back {int(round(abs(back_m) * 1000))}mm & " if do_backup else ""
                 self.get_logger().info(
                     f"[BUMPER_CORNER] Front-corner tap (mask={bmask}, consec={consec_collisions}, front={front_min:.2f}m, {lds_summary}) "
@@ -5018,26 +5176,42 @@ class NeatoDriver(Node):
             if lidar_overshot:
                 time.sleep(0.35)
             if ls_xy:
-                if is_front_corner:
-                    if lidar_overshot:
-                        hold_m = 0.28 if consec_collisions == 1 else 0.42
-                        lat_mag = 0.055 if consec_collisions == 1 else 0.085
-                        if self.motion_profile == "edge":
-                            self._edge_hold_next_m = 0.28 if consec_collisions == 1 else 0.45
-                    elif wall_low_protrusion:
-                        hold_m = 0.40 if consec_collisions == 1 else 0.55
-                        lat_mag = min(0.085, max(0.045, (bl["wall_gap_m"] + 0.022) if bl["has_wall"] else 0.055))
-                        if self.motion_profile == "edge":
-                            self._edge_hold_next_m = hold_m
-                    elif is_flat_wall:
-                        hold_m = 0.20 if consec_collisions == 1 else 0.30
-                        lat_mag = 0.020 if consec_collisions == 1 else 0.035
-                    elif is_wall_prot:
-                        hold_m = 0.25 if consec_collisions == 1 else 0.35
-                        lat_mag = 0.025 if consec_collisions == 1 else 0.045
+                if is_diff_front:
+                    if fb["kind"] == "outer_corner":
+                        if wall_low_protrusion:
+                            hold_m = 0.24 if consec_collisions == 1 else 0.34
+                            lat_mag = min(0.055, max(0.030, (bl["wall_gap_m"] + 0.012) if bl["has_wall"] else 0.040))
+                            if self.motion_profile == "edge":
+                                self._edge_hold_next_m = hold_m
+                        else:
+                            hold_m = 0.18 if consec_collisions == 1 else 0.26
+                            lat_mag = 0.025 if consec_collisions == 1 else 0.040
+                            if self.motion_profile == "edge" and lidar_overshot:
+                                self._edge_hold_next_m = hold_m
+                    elif fb["kind"] == "single_front":
+                        if wall_low_protrusion:
+                            hold_m = 0.32 if consec_collisions == 1 else 0.45
+                            lat_mag = min(0.075, max(0.035, (bl["wall_gap_m"] + 0.020) if bl["has_wall"] else 0.045))
+                            if self.motion_profile == "edge":
+                                self._edge_hold_next_m = hold_m
+                        elif is_flat_wall:
+                            hold_m = 0.18 if consec_collisions == 1 else 0.26
+                            lat_mag = 0.018 if consec_collisions == 1 else 0.030
+                        elif is_wall_prot:
+                            hold_m = 0.22 if consec_collisions == 1 else 0.32
+                            lat_mag = 0.022 if consec_collisions == 1 else 0.040
+                        else:
+                            hold_m = 0.22 if consec_collisions == 1 else 0.34
+                            lat_mag = 0.035 if consec_collisions == 1 else 0.060
+                            if self.motion_profile == "edge" and lidar_overshot:
+                                self._edge_hold_next_m = hold_m
                     else:
-                        hold_m = 0.35 if consec_collisions == 1 else 0.50
-                        lat_mag = 0.045 if consec_collisions == 1 else 0.075
+                        hold_base = round(0.18 + 0.18 * inv_diff, 3)
+                        lat_base = round(0.025 + 0.045 * inv_diff, 3)
+                        hold_m = hold_base if consec_collisions == 1 else round(hold_base * 1.35, 3)
+                        lat_mag = lat_base if consec_collisions == 1 else round(lat_base * 1.45, 3)
+                        if self.motion_profile == "edge" and lidar_overshot:
+                            self._edge_hold_next_m = hold_m
                     lat_m = lat_mag if dyaw > 0.0 else -lat_mag
                 else:
                     hold_m = 0.0
@@ -5059,25 +5233,23 @@ class NeatoDriver(Node):
                     and self.motion_profile == "edge"
                     and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
                 ):
-                    self.get_logger().warning(
-                        f"[EDGE_DETOUR_REJECT] Bumper grazing detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp"
+                    self.get_logger().info(
+                        f"[EDGE_DETOUR_WIDE] Bumper grazing detour exceeds ideal corridor for edge wp ({x:.2f},{y:.2f}); keeping original wp"
                     )
-                    return (GoalStatus.STATUS_ABORTED, None, False)
             if not pts2:
                 self._send_line("#STOP_WHEELS")
                 self.last_error = "No recovery path after grazing bumper nudge"
                 return (GoalStatus.STATUS_ABORTED, None, False)
             return (None, pts2, pts2_ideal)
 
-        edge_corner_stop_d = 0.28 if (self.motion_profile == "edge" and is_front_corner) else 0.35
         if (
             not is_snag
             and self.motion_profile in ("clean", "edge")
             and not has_yaw
             and (
-                math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < 0.14
+                dist_goal < 0.14
                 or (
-                    math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]) < edge_corner_stop_d
+                    dist_goal < edge_corner_stop_d
                     and front_min <= (t_front + 0.08)
                 )
             )
@@ -5087,7 +5259,7 @@ class NeatoDriver(Node):
             return (GoalStatus.STATUS_SUCCEEDED, None, False)
 
         is_turret = (not is_snag) and bool(bmask & 48)
-        is_headon = (not is_snag) and ((bmask & 6) == 6) and (not is_confirmed_obs) and (not is_turret)
+        is_headon = (not is_snag) and is_center_frontal and (not is_confirmed_obs) and (not is_turret)
         force_nav2_detour = bool(is_confirmed_obs or is_turret or is_headon)
         if not is_snag and not force_nav2_detour and self.motion_profile != "edge" and front_min > (t_front + 0.06):
             self._record_bumper_obstacle(bmask)
@@ -5125,18 +5297,13 @@ class NeatoDriver(Node):
                 self._wait_motion_ev(self.move_done_ev, 3.0)
             self._clear_costmaps(keep_bumpers=True)
         elif is_confirmed_obs:
-            if self.motion_profile == "edge" and consec_collisions >= 3:
-                self.get_logger().warning(
-                    f"[CONFIRMED_OBSTACLE_SKIP] Persistent confirmed obstacle in edge mode (consec={consec_collisions}) -> escaping & skipping wp"
-                )
-                self._escape_open_space(prefer_back=True)
-                self._send_line("#STOP_WHEELS")
-                self.last_error = "Confirmed obstacle blocked edge waypoint"
-                return (GoalStatus.STATUS_ABORTED, None, False)
             b_dist = min(0.065 if consec_collisions == 1 else 0.095, max_back)
             if self.motion_profile == "edge":
                 self._edge_hold_next_m = 0.38
-            if consec_collisions >= 4 or ((consec_collisions >= 3 or local_tap_count >= 3) and self.motion_profile != "edge"):
+            if consec_collisions >= 3 or (local_tap_count >= 3 and self.motion_profile != "edge"):
+                self.get_logger().info(
+                    f"[CONFIRMED_OBSTACLE_DETOUR] Persistent confirmed obstacle (consec={consec_collisions}) -> escaping & replanning to original wp ({x:.2f},{y:.2f})"
+                )
                 self._escape_open_space(prefer_back=True)
             else:
                 if b_dist >= 0.010:
@@ -5217,17 +5384,15 @@ class NeatoDriver(Node):
             and conf_cx is not None
             and any(math.hypot(float(px) - conf_cx, float(py) - conf_cy) < 0.185 for px, py in pts2[:6])
         ):
-            self.get_logger().warning(
-                f"[CONFIRMED_OBSTACLE_SKIP] Replanned path still grazes confirmed obstacle ({conf_cx:.2f},{conf_cy:.2f}) -> skipping wp"
-            )
-            self._send_line("#STOP_WHEELS")
-            self.last_error = "Confirmed obstacle blocked edge waypoint"
-            return (GoalStatus.STATUS_ABORTED, None, False)
+            if pts2_ideal:
+                pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                pts2_ideal = False
+            else:
+                self.get_logger().info(
+                    f"[CONFIRMED_OBSTACLE_RETRY] Nav2 path passes near confirmed obstacle ({conf_cx:.2f},{conf_cy:.2f}); keeping original wp ({x:.2f},{y:.2f})"
+                )
         if (not pts2_ideal) and pts2 and self.motion_profile == "edge" and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy):
-            self.get_logger().warning(f"[EDGE_DETOUR_REJECT] Collision detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp")
-            self._send_line("#STOP_WHEELS")
-            self.last_error = "Edge detour rejected (exceeds wall corridor)"
-            return (GoalStatus.STATUS_ABORTED, None, False)
+            self.get_logger().info(f"[EDGE_DETOUR_WIDE] Collision detour exceeds ideal corridor for edge wp ({x:.2f},{y:.2f}); keeping original wp")
         if not pts2:
             self._send_line("#STOP_WHEELS")
             self.last_error = "No recovery path after collision"
@@ -5282,11 +5447,9 @@ class NeatoDriver(Node):
                     max_len_floor=2.60,
                 )
             ):
-                self.last_error = f"Initial edge detour too wide/long for ({x:.2f}, {y:.2f})"
-                self.get_logger().warning(
-                    f"[EDGE_DETOUR_REJECT] Initial Nav2 plan too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp"
+                self.get_logger().info(
+                    f"[EDGE_DETOUR_WIDE] Initial Nav2 plan exceeds ideal corridor for edge wp ({x:.2f},{y:.2f}); keeping original wp"
                 )
-                return GoalStatus.STATUS_ABORTED
         if not pts:
             self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"
             self.get_logger().warning(self.last_error)
@@ -5303,7 +5466,7 @@ class NeatoDriver(Node):
         last_ka_ts = time.monotonic()
         last_roam_hint_ts = 0.0
         recoveries = 0
-        max_recoveries = 4 if self.motion_profile in ("clean", "edge") else 8
+        max_recoveries = 6 if self.motion_profile == "edge" else (4 if self.motion_profile == "clean" else 8)
         last_rec_dist_goal = dist_start
         consec_obstacles = 0
         consec_collisions = 0
@@ -5369,11 +5532,9 @@ class NeatoDriver(Node):
                     and ls_xy is not None
                     and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
                 ):
-                    self.last_error = f"Post-UART edge detour too wide/long for ({x:.2f}, {y:.2f})"
-                    self.get_logger().warning(
-                        f"[EDGE_DETOUR_REJECT] Post-UART edge detour too wide/long for ({x:.2f},{y:.2f}) -> skipping wp"
+                    self.get_logger().info(
+                        f"[EDGE_DETOUR_WIDE] Post-UART edge detour exceeds ideal corridor for ({x:.2f},{y:.2f}); keeping original wp"
                     )
-                    return GoalStatus.STATUS_ABORTED
                 if not pts2:
                     self.last_error = "No path after UART recovery"
                     return GoalStatus.STATUS_ABORTED
@@ -5471,10 +5632,7 @@ class NeatoDriver(Node):
                     pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
                     pts2_ideal = False
                 if (not pts2_ideal) and pts2 and self.motion_profile == "edge" and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy):
-                    self.get_logger().warning(f"[EDGE_DETOUR_REJECT] Obstacle detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp")
-                    self._send_line("#STOP_WHEELS")
-                    self.last_error = "Edge detour rejected (exceeds wall corridor)"
-                    return GoalStatus.STATUS_ABORTED
+                    self.get_logger().info(f"[EDGE_DETOUR_WIDE] Obstacle detour exceeds ideal corridor for edge wp ({x:.2f},{y:.2f}); keeping original wp")
                 if not pts2:
                     self._send_line("#STOP_WHEELS")
                     self.last_error = "No bypass path around obstacle"
@@ -5626,12 +5784,9 @@ class NeatoDriver(Node):
                     and self.motion_profile == "edge"
                     and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
                 ):
-                    self.get_logger().warning(
-                        f"[EDGE_DETOUR_REJECT] Drift-pause detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp"
+                    self.get_logger().info(
+                        f"[EDGE_DETOUR_WIDE] Drift-pause detour exceeds ideal corridor for edge wp ({x:.2f},{y:.2f}); keeping original wp"
                     )
-                    self._send_line("#STOP_WHEELS")
-                    self.last_error = "Edge detour rejected after drift pose fix"
-                    return GoalStatus.STATUS_ABORTED
                 if not pts2:
                     self._send_line("#STOP_WHEELS")
                     self.last_error = "No path after drift pose fix"
@@ -5662,12 +5817,18 @@ class NeatoDriver(Node):
                 if blocked and (proactive_blk_streak >= 2 or (blk_d <= 0.65 and n_hits >= 5)):
                     pts2 = self._compute_global_path(x, y, yaw)
                     pts2_clear = bool(pts2) and not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
-                    pts2_detour = bool(pts2) and (
-                        self.motion_profile != "edge"
-                        and any(self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:14])
+                    pts2_detour = bool(pts2) and any(
+                        self._point_to_polyline_dist(px, py, pts) >= 0.08 for px, py in pts2[:14]
                     )
-                    pts2_edge_ok = (self.motion_profile != "edge") or self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
-                    if pts2 and pts2_edge_ok and (pts2_clear or pts2_detour):
+                    if (
+                        pts2
+                        and self.motion_profile == "edge"
+                        and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy)
+                    ):
+                        self.get_logger().info(
+                            f"[EDGE_DETOUR_WIDE] Proactive detour exceeds ideal corridor for ({x:.2f},{y:.2f}); keeping original wp"
+                        )
+                    if pts2 and (pts2_clear or pts2_detour):
                         self.get_logger().info(
                             f"[PROACTIVE_REPLAN] Live LIDAR obstacle on path ({blk_d:.2f}m ahead, {n_hits} hits) "
                             f"-> curving around via Nav2 ({len(pts2)} pts)"
@@ -5680,18 +5841,26 @@ class NeatoDriver(Node):
                         detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
                         self._send_path_to_esp(pts, yaw, has_yaw)
                         continue
-                    elif dist_goal < 1.15 and self.motion_profile in ("clean", "edge"):
-                        if not pts2_edge_ok:
-                            self.get_logger().warning(
-                                f"[EDGE_DETOUR_REJECT] Proactive detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp"
+                    elif not pts2:
+                        pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+                        if pts2:
+                            self.get_logger().info(
+                                f"[PROACTIVE_REPLAN] Recovery found route around live LIDAR obstacle to ({x:.2f},{y:.2f}) ({len(pts2)} pts)"
                             )
-                        else:
-                            self.get_logger().warning(
-                                f"[PROACTIVE_SKIP] Goal ({x:.2f},{y:.2f}) blocked by live LIDAR obstacle "
-                                f"({blk_d:.2f}m ahead, {n_hits} hits)"
-                            )
+                            pts = pts2
+                            pts_is_ideal_line = False
+                            proactive_blk_streak = 0
+                            last_replan_ts = now
+                            last_evt_rejoin_guard = now + (1.0 if self.motion_profile == "edge" else 4.5)
+                            detour_anchor_xy = (float(self.amcl_pose[0]), float(self.amcl_pose[1]))
+                            self._send_path_to_esp(pts, yaw, has_yaw)
+                            continue
+                        self.get_logger().warning(
+                            f"[PROACTIVE_UNREACHABLE] No live-map route to ({x:.2f},{y:.2f}) around LIDAR obstacle "
+                            f"({blk_d:.2f}m ahead, {n_hits} hits)"
+                        )
                         self._send_line("#STOP_WHEELS")
-                        self.last_error = "Goal blocked by live LIDAR obstacle"
+                        self.last_error = "ComputePathToPose found no path around live LIDAR obstacle"
                         return GoalStatus.STATUS_ABORTED
 
             if pts and (now - last_replan_ts > 2.0) and dist_goal > 0.25:
@@ -5709,10 +5878,7 @@ class NeatoDriver(Node):
                         pts2_ideal = False
                         pts_is_ideal_line = False
                         if pts2 and self.motion_profile == "edge" and not self._edge_detour_acceptable(pts2, (rx, ry), (x, y), ls_xy):
-                            self.get_logger().warning(f"[EDGE_DETOUR_REJECT] Rejoin detour too wide/long for edge wp ({x:.2f},{y:.2f}) -> skipping wp")
-                            self._send_line("#STOP_WHEELS")
-                            self.last_error = "Edge detour rejected (exceeds wall corridor)"
-                            return GoalStatus.STATUS_ABORTED
+                            self.get_logger().info(f"[EDGE_DETOUR_WIDE] Rejoin detour exceeds ideal corridor for edge wp ({x:.2f},{y:.2f}); keeping original wp")
                     if pts2:
                         pts = pts2
                         want_replan = True

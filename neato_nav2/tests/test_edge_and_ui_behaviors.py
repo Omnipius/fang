@@ -180,10 +180,10 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         drv = _make_driver()
         drv.last_bump_event_mask = 2
         drv._handle_bumper_tap(2.20, 0.50, 0.0, (0.50, 0.50), True, 1, False, lambda: False)
-        self.assertTrue(any(s.startswith("#MOVE -40") for s in drv._sent_lines), drv._sent_lines)
+        self.assertTrue(any(s.startswith("#MOVE -30") for s in drv._sent_lines), drv._sent_lines)
         rot_degs = [math.degrees(float(s.split()[1])) for s in drv._sent_lines if s.startswith("#ROTATE_REL")]
-        self.assertTrue(rot_degs and -16.1 <= rot_degs[0] <= -9.9, rot_degs)
-        self.assertAlmostEqual(drv._edge_hold_next_m, 0.28, places=4)
+        self.assertTrue(rot_degs and -12.1 <= rot_degs[0] <= -7.9, rot_degs)
+        self.assertAlmostEqual(drv._edge_hold_next_m, 0.22, places=4)
 
     def test_edge_detour_accepts_wall_rejoin_and_rejects_cross_room_joyride(self):
         drv = _make_driver()
@@ -624,6 +624,178 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         dt = sent_times[1] - sent_times[0]
         self.assertGreaterEqual(dt, 4.0, f"Rejoined too early before clearing obstacle ({dt:.2f}s)")
         self.assertLess(dt, 6.0, f"Should rejoin promptly after clearing >=0.35m ({dt:.2f}s)")
+
+    def test_front_bumper_differential_places_outer_contact_and_scales_avoidance(self):
+        drv = _make_driver()
+        drv.amcl_pose = [0.0, 0.0, 0.0]
+
+        pts_outer = drv._bumper_contact_points(12)
+        self.assertEqual(len(pts_outer), 1)
+        self.assertAlmostEqual(pts_outer[0][0], 0.155, places=3)
+        self.assertAlmostEqual(pts_outer[0][1], -0.155, places=3)
+
+        pts_single = drv._bumper_contact_points(4)
+        self.assertEqual(len(pts_single), 1)
+        self.assertAlmostEqual(pts_single[0][0], 0.175, places=3)
+        self.assertAlmostEqual(pts_single[0][1], -0.125, places=3)
+
+        pts_lag = drv._bumper_contact_points(6, lead_bit=4, diff_ms=60.0)
+        self.assertEqual(len(pts_lag), 1)
+        self.assertLess(pts_lag[0][1], -0.06)
+
+        pts_center = drv._bumper_contact_points(6, lead_bit=0, diff_ms=0.0)
+        self.assertEqual([round(p[1], 3) for p in pts_center], [-0.07, 0.0, 0.07])
+
+        def _measure_reaction(mask, lead_bit=0, diff_ms=None):
+            d = _make_driver()
+            d.amcl_pose = [0.50, 0.50, 0.0]
+            d.last_bump_event_mask = mask
+            d.last_bump_lead_bit = lead_bit
+            d.last_bump_diff_ms = diff_ms
+            d._handle_bumper_tap(2.20, 0.50, 0.0, (0.50, 0.50), True, 1, False, lambda: False)
+            mv = [abs(int(s.split()[1])) for s in d._sent_lines if s.startswith("#MOVE -")]
+            rt = [abs(math.degrees(float(s.split()[1]))) for s in d._sent_lines if s.startswith("#ROTATE_REL")]
+            headon = any("BUMPER_HEADON" in m for _, m in d._logger.msgs)
+            return (mv[0] if mv else 0, rt[0] if rt else 0.0, headon)
+
+        b_outer, r_outer, h_outer = _measure_reaction(12)
+        b_single, r_single, h_single = _measure_reaction(4)
+        b_lag60, r_lag60, h_lag60 = _measure_reaction(6, lead_bit=4, diff_ms=60.0)
+        b_lag24, r_lag24, h_lag24 = _measure_reaction(6, lead_bit=4, diff_ms=24.0)
+        b_center, _, h_center = _measure_reaction(6, lead_bit=0, diff_ms=0.0)
+
+        self.assertFalse(h_outer)
+        self.assertFalse(h_single)
+        self.assertFalse(h_lag60)
+        self.assertFalse(h_lag24)
+        self.assertTrue(h_center)
+
+        self.assertLess(b_outer, b_single)
+        self.assertLess(b_single, b_lag60)
+        self.assertLess(b_lag60, b_lag24)
+        self.assertLess(b_lag24, b_center)
+
+        self.assertLess(r_outer, r_single)
+        self.assertLess(r_single, r_lag60)
+        self.assertLess(r_lag60, r_lag24)
+
+    def test_telemetry_tracks_front_bumper_lead_lag_differential(self):
+        drv = _make_driver()
+        drv.last_bump_lead_bit = 0
+        drv.last_bump_diff_ms = None
+        drv._lfront_onset_ts = 0.0
+        drv._rfront_onset_ts = 0.0
+        drv._front_clear_ts = 0.0
+        drv._last_telem_ts = 0.0
+        drv._last_reverse_ts = 0.0
+        drv.motion_tracker = types.SimpleNamespace(record_telemetry=lambda *a, **k: None, record_event=lambda *a, **k: None)
+        drv._update_amcl_from_tf = lambda: None
+        drv.bumpers = {}
+        drv.lds_hz = 5.0
+        drv.ext_pwr = 0
+        drv.vext_v = 0.0
+        drv.raw_fuel_pct = 0.0
+        drv.fuel_valid = False
+        drv.fuel_pct = 0.0
+        drv.vac_rpm = 0
+        drv.brush_rpm = 0
+        drv.wall_sensor_mm = -1.0
+        drv.lds_wall_gap_mm = -1.0
+
+        drv._dispatch_frame("#T 1 0.0 0.0 0.0 0.1 0.0 2 0 0 80.0 1 0")
+        time.sleep(0.055)
+        drv._dispatch_frame("#T 2 0.0 0.0 0.0 0.1 0.0 6 0 0 80.0 1 0")
+        drv._dispatch_frame("#E BUMPER 6")
+
+        self.assertEqual(drv.last_bump_lead_bit, 2)
+        self.assertIsNotNone(drv.last_bump_diff_ms)
+        self.assertGreaterEqual(drv.last_bump_diff_ms, 30.0)
+        fb = drv._classify_front_bumper_differential(6)
+        self.assertEqual(fb["kind"], "lead_lag_front")
+        self.assertFalse(fb["is_center_frontal"])
+
+    def test_edge_goal_follows_nav2_detour_to_original_waypoint_and_only_skips_when_unreachable(self):
+        # 1) Wide bypass around Christmas tree to top-right corner is followed, NOT skipped
+        drv = _make_driver()
+        drv.amcl_pose = [4.46, 16.58, 1.57]
+        drv._last_scan_ts = 0.0
+        drv._build_stripe_line_path = lambda *a, **k: []
+        tree_bypass = [(4.46, 16.58), (2.80, 17.50), (2.80, 19.00), (4.74, 19.29)]
+        drv._plan_with_recovery = lambda *a, **k: tree_bypass
+        sent = []
+
+        def _send_and_reach(pts, yaw, has_yaw):
+            sent.append(pts)
+            drv.reached_ev.set()
+
+        drv._send_path_to_esp = _send_and_reach
+        st = drv.execute_path_goal(4.74, 19.29, 1.57, has_yaw=False, line_start=[4.74, 16.58], timeout_s=5.0)
+        self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(sent[0], tree_bypass)
+
+        # 2) Wide bypass around floor lamp to bottom-left corner is followed, NOT skipped
+        drv2 = _make_driver()
+        drv2.amcl_pose = [0.23, 15.02, -1.57]
+        drv2._last_scan_ts = 0.0
+        drv2._build_stripe_line_path = lambda *a, **k: []
+        lamp_bypass = [(0.23, 15.02), (1.80, 15.02), (1.80, 14.06), (0.16, 14.06)]
+        drv2._plan_with_recovery = lambda *a, **k: lamp_bypass
+        sent2 = []
+
+        def _send_and_reach2(pts, yaw, has_yaw):
+            sent2.append(pts)
+            drv2.reached_ev.set()
+
+        drv2._send_path_to_esp = _send_and_reach2
+        st2 = drv2.execute_path_goal(0.16, 14.06, -1.57, has_yaw=False, line_start=[0.16, 15.02], timeout_s=5.0)
+        self.assertEqual(st2, GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(sent2[0], lamp_bypass)
+
+        # 3) Only aborts when Nav2 genuinely finds no path on live map
+        drv3 = _make_driver()
+        drv3.amcl_pose = [0.23, 15.02, -1.57]
+        drv3._build_stripe_line_path = lambda *a, **k: []
+        drv3._plan_with_recovery = lambda *a, **k: []
+        st3 = drv3.execute_path_goal(0.16, 14.06, -1.57, has_yaw=False, line_start=[0.16, 15.02], timeout_s=5.0)
+        self.assertEqual(st3, GoalStatus.STATUS_ABORTED)
+
+        # 4) Confirmed obstacle at consec_collisions == 3 escapes & follows Nav2 route when reachable
+        drv4 = _make_driver()
+        drv4.amcl_pose = [0.60, 18.30, -1.40]
+        drv4.last_bump_event_mask = 2
+        drv4._recent_tap_log = [(time.monotonic(), 0.71, 18.12, True), (time.monotonic(), 0.71, 18.12, True)]
+        drv4._build_stripe_line_path = lambda *a, **k: []
+        drv4._plan_with_recovery = lambda *a, **k: [(0.60, 18.30), (0.30, 18.40), (0.16, 17.78)]
+        escaped = []
+        drv4._escape_open_space = lambda prefer_back=True: escaped.append(prefer_back)
+        st4, pts4, ideal4 = drv4._handle_bumper_tap(0.16, 17.78, -1.57, (0.16, 19.05), True, 3, False, lambda: False)
+        self.assertIsNone(st4)
+        self.assertTrue(escaped)
+        self.assertFalse(ideal4)
+        self.assertEqual(pts4[-1], (0.16, 17.78))
+
+        # 5) Confirmed obstacle at consec_collisions == 3 aborts ONLY when no route exists
+        drv4._plan_with_recovery = lambda *a, **k: []
+        st5, _, _ = drv4._handle_bumper_tap(0.16, 17.78, -1.57, (0.16, 19.05), True, 3, False, lambda: False)
+        self.assertEqual(st5, GoalStatus.STATUS_ABORTED)
+
+    def test_edge_runner_retries_unblocked_waypoint_via_live_map_before_skipping(self):
+        runner = web_status.CleanMissionRunner.__new__(web_status.CleanMissionRunner)
+        wp = {"x": 4.74, "y": 19.29, "yaw": 1.57, "corner": "inside"}
+
+        runner._edge_waypoints_blocked_by_live_env = lambda wps: False
+        self.assertTrue(runner._should_retry_edge_waypoint_via_live_map(wp, "done:6", "Too many recoveries during path"))
+        self.assertTrue(runner._should_retry_edge_waypoint_via_live_map(wp, "timeout", ""))
+        self.assertFalse(
+            runner._should_retry_edge_waypoint_via_live_map(
+                wp, "done:6", "ComputePathToPose found no path to (4.74, 19.29) after recovery"
+            )
+        )
+        self.assertFalse(runner._should_retry_edge_waypoint_via_live_map(wp, "done:6", "No recovery path after collision"))
+        self.assertFalse(runner._should_retry_edge_waypoint_via_live_map(wp, "cancelled", ""))
+
+        runner._edge_waypoints_blocked_by_live_env = lambda wps: True
+        self.assertFalse(runner._should_retry_edge_waypoint_via_live_map(wp, "done:6", "Too many recoveries during path"))
 
 
 if __name__ == "__main__":
