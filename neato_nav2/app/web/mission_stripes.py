@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Furniture-loop, stripe sweep, and mission finalization mixins for CleanMissionRunner."""
+
+from datetime import datetime, timezone
+import math
+import time
+
+from diagnostics import summarize_run_motion
+from live_replan import zone_has_newly_opened_floor
+from web.config import ADDON_VERSION, LIVE_ENV_PGM, MAP_PGM
+from web.mission_phases import _line_start_for_wp
+
+
+def _classify_fault_code(final_state: str, final_msg: str, wheel_drops: bool):
+    if final_state not in ("fault", "error"):
+        return None
+    low = final_msg.lower()
+    if "wheel_drop" in low or wheel_drops:
+        return "WHEEL_DROP"
+    for key, code in (("uart", "UART_OFFLINE"), ("offline", "ROBOT_OFFLINE"), ("disconnected", "ROBOT_OFFLINE"), ("dock", "DOCK_FAILED")):
+        if key in low:
+            return code
+    return "MISSION_ERROR" if final_state == "error" else "ROBOT_FAULT"
+
+
+class MissionStripesMixin:
+    """Furniture edging, stripe sweep execution, and mission finalization."""
+
+    def _maybe_replan_fl_step(self, rs: dict, fctx: dict, fl: list, w_idx: int, cur: dict, zid: str, zname: str, z_idx: int, zone_poly):
+        cur_env = int(cur.get("live_env_version") or 0)
+        if fl[w_idx].get("action", "drive") != "drive" or cur_env <= rs["planned_env_ver"] or fctx["replans"] >= 8 or fctx["since_rp"] < 2:
+            fctx["since_rp"] += 1
+            return None, None
+        triggered = self._edge_waypoints_blocked_by_live_env(fl[w_idx : w_idx + 8]) or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta)
+        if not triggered:
+            rs["planned_env_ver"] = cur_env
+            fctx["since_rp"] += 1
+            return None, None
+        cp = cur.get("amcl") or cur.get("odom") or [fl[w_idx]["x"], fl[w_idx]["y"], 0.0]
+        new_fl, new_st, rs["planned_env_ver"] = self._maybe_replan_furniture_live(zid, zname, cur_env, rs["planned_env_ver"], (float(cp[0]), float(cp[1])), rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
+        if new_fl is None:
+            fctx["since_rp"] += 1
+            return None, None
+        rs["total_steps"] = self.wp_total
+        fctx.update({"replans": fctx["replans"] + 1, "since_rp": 0, "fl_idx": 0, "f_base": 0})
+        return new_fl, new_st
+
+    def _run_furniture_loops(self, rs: dict, zp: dict, z_idx: int, floops: list, stripes: list) -> tuple:
+        if not floops:
+            return stripes, True
+        zid, zname, zone_poly = zp["zone_id"], zp["zone_name"], zp.get("polygon") or []
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
+        self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": "edge", "label": f"{zname}_furniture"}, timeout=4.0)
+        try:
+            fctx = {"f_base": 0, "fl_idx": 0, "replans": 0, "since_rp": 2}
+            while fctx["fl_idx"] < len(floops):
+                floops, stripes, ok = self._run_one_furniture_loop(rs, fctx, floops, stripes, zid, zname, z_idx, zone_poly)
+                if not ok:
+                    return stripes, False
+            return stripes, True
+        finally:
+            self._end_segment_record(rs["room_metrics"])
+
+    def _run_one_furniture_loop(self, rs: dict, fctx: dict, floops: list, stripes: list, zid: str, zname: str, z_idx: int, zone_poly):
+        fl = floops[fctx["fl_idx"]]
+        w_idx = 0
+        while w_idx < len(fl):
+            if self.cancel_ev.is_set():
+                return floops, stripes, self._abort(rs, "cancelled", f"Cancelled edging furniture in {zname}")
+            cur = self.mgr.get_live_state()["status"]
+            new_fl, new_st = self._maybe_replan_fl_step(rs, fctx, fl, w_idx, cur, zid, zname, z_idx, zone_poly)
+            if new_fl is not None:
+                return new_fl, new_st, True
+            ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, fl[w_idx], zname, "edge", f"{zname}_furniture", "edge")
+            if not ok:
+                return floops, stripes, False
+            w_idx, ok = self._exec_furniture_wp(rs, fl, w_idx, fctx["f_base"], cur, did_rc, zname)
+            if not ok:
+                return floops, stripes, False
+        fctx["f_base"], fctx["fl_idx"] = fctx["f_base"] + len(fl), fctx["fl_idx"] + 1
+        return floops, stripes, True
+
+    def _exec_furniture_wp(self, rs: dict, fl: list, w_idx: int, f_base: int, cur: dict, did_rc: bool, zname: str):
+        wpt = fl[w_idx]
+        c_pose = cur.get("amcl") or cur.get("odom") or [wpt["x"], wpt["y"], 0.0]
+        if not self._motors_desired_on and not rs["tracker"].is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wpt["x"], wpt["y"]):
+            self._set_clean_motors(True, rs["vacuum"], rs["brush"], reason=f"furniture {zname}")
+        self._check_rearm_clean_motors(cur, rs["vacuum"], rs["brush"], at_wp_start=True)
+        rs["step_done"] += 1
+        with self.lock:
+            self.wp_index, self.active_phase, self.phase_wp_seq = rs["step_done"], "furniture", f_base + w_idx
+            self.message = f"Edging {zname} furniture ({rs['step_done']}/{rs['total_steps']})"
+        if wpt.get("action") in ("rotate", "reverse"):
+            self._exec_corner_action(rs, wpt["action"], wpt, f"{zname} furniture")
+            return w_idx + 1, True
+        return self._exec_furniture_drive(rs, fl, w_idx, c_pose, did_rc, zname)
+
+    def _exec_furniture_drive(self, rs: dict, fl: list, w_idx: int, c_pose, did_rc: bool, zname: str):
+        t_idx, via = self._merge_reengage_goal(fl, w_idx)
+        tw = fl[t_idx]
+        if t_idx > w_idx:
+            rs["step_done"] += t_idx - w_idx
+            with self.lock:
+                self.wp_index, self.message = rs["step_done"], f"Edging {zname} furniture ({rs['step_done']}/{rs['total_steps']})"
+        if self._waypoint_blocked_by_live_env(tw, clearance_m=0.15):
+            return t_idx + 1, True
+        fl_line = _line_start_for_wp(fl, w_idx, tw, did_rc)
+        fl_d = max(math.hypot(tw["x"] - fl_line[0], tw["y"] - fl_line[1]) if fl_line else 1.5, math.hypot(tw["x"] - float(c_pose[0]), tw["y"] - float(c_pose[1])))
+        st, ok = self._send_edge_goal_with_retry(rs, tw, fl_line, via, fl_d, f"{zname} furniture", f"edging {zname} furniture")
+        if not ok:
+            return t_idx + 1, False
+        if st != "done:4":
+            self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
+            return self._advance_after_skipped_corner(fl, t_idx), True
+        self._finish_corner_after_drive(fl, t_idx, tw, f"{zname} furniture")
+        return t_idx + 1, True
+
+    def _run_zone_stripes(self, rs: dict, zp: dict, z_idx: int, stripes: list) -> bool:
+        if not stripes:
+            return True
+        zid, zname, zone_poly = zp["zone_id"], zp["zone_name"], zp.get("polygon") or []
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+        self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": "stripes", "label": zname}, timeout=4.0)
+        try:
+            ctx = {"consec_fail": 0, "rec_tries": 0, "replans": 0, "since_rp": 2, "extra_edge": 0, "idx": 0}
+            while ctx["idx"] < len(stripes):
+                if self.cancel_ev.is_set():
+                    return self._abort(rs, "cancelled", f"Cancelled in {zname} ({rs['step_done']}/{rs['total_steps']})")
+                cur = self.mgr.get_live_state()["status"]
+                new_st = self._maybe_stripe_replan(rs, ctx, stripes, zid, zname, z_idx, zone_poly, cur)
+                if new_st is not None:
+                    stripes = new_st
+                    continue
+                ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, stripes[ctx["idx"]], zname, "stripes", zname, "clean")
+                if not ok or not self._exec_stripe_step(rs, ctx, stripes, z_idx, zname, cur, did_rc):
+                    return False
+            return True
+        finally:
+            self._end_segment_record(rs["room_metrics"])
+
+    def _stripe_replan_due(self, wp: dict, cur_env: int, planned_env: int, ctx: dict) -> bool:
+        return wp.get("action", "drive") == "drive" and cur_env > planned_env and ctx["replans"] < 8 and ctx["since_rp"] >= 2
+
+    def _maybe_stripe_replan(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly, cur: dict):
+        wp = stripes[ctx["idx"]]
+        cur_env = int(cur.get("live_env_version") or 0)
+        if not self._stripe_replan_due(wp, cur_env, rs["planned_env_ver"], ctx):
+            ctx["since_rp"] += 1
+            return None
+        if not (self._waypoint_blocked_by_live_env(wp, clearance_m=0.18) or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta)):
+            rs["planned_env_ver"] = cur_env
+            ctx["since_rp"] += 1
+            return None
+        cp = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
+        rem_st, new_fl, rs["planned_env_ver"] = self._maybe_replan_stripes_live(zid, zname, cur_env, rs["planned_env_ver"], (float(cp[0]), float(cp[1])), rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
+        if rem_st is None:
+            ctx["since_rp"] += 1
+            return None
+        ctx.update({"idx": 0, "since_rp": 0, "replans": ctx["replans"] + 1})
+        rs["total_steps"] = self.wp_total
+        if new_fl and ctx["extra_edge"] < 2:
+            ctx["extra_edge"] += 1
+            self._run_quick_edge_loops(new_fl, zname, rs["tracker"], rs["vacuum"], rs["brush"])
+        return rem_st
+
+    def _prep_stripe_motors_and_idx(self, rs: dict, ctx: dict, wp: dict, z_idx: int, zname: str, cur: dict):
+        cp = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
+        if not self._motors_desired_on and not rs["tracker"].is_segment_cleaned(float(cp[0]), float(cp[1]), wp["x"], wp["y"]):
+            self._set_clean_motors(True, rs["vacuum"], rs["brush"], reason=f"clean {zname}", force=(z_idx == 0 and ctx["idx"] == 0))
+        self._check_rearm_clean_motors(cur, rs["vacuum"], rs["brush"], at_wp_start=True)
+        if ctx["rec_tries"] == 0:
+            rs["step_done"] += 1
+        with self.lock:
+            self.wp_index, self.active_phase, self.phase_wp_seq = rs["step_done"], "stripe", ctx["idx"]
+            self.message = f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
+
+    def _exec_stripe_step(self, rs: dict, ctx: dict, stripes: list, z_idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
+        idx = ctx["idx"]
+        wp = stripes[idx]
+        if not cur.get("engaged") and not self._recover_disconnect(f"cleaning {zname} stripe {idx + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
+            return self._abort(rs, "fault", f"Stopped during {zname} (fault)", capture_snap=True)
+        self._prep_stripe_motors_and_idx(rs, ctx, wp, z_idx, zname, cur)
+        if wp.get("action") == "rotate":
+            return self._exec_stripe_rotate(rs, ctx, wp, zname)
+        if self._waypoint_blocked_by_live_env(wp, clearance_m=0.18):
+            ctx["rec_tries"], ctx["idx"] = 0, idx + 1
+            return True
+        line_s = None if (did_rc or idx == 0) else (stripes[idx - 1]["x"], stripes[idx - 1]["y"])
+        sd = math.hypot(wp["x"] - line_s[0], wp["y"] - line_s[1]) if line_s else 2.0
+        self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s)
+        st = self._wait_nav_done(timeout_s=max(75.0, min(180.0, sd * 18.0 + 35.0)), tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]))
+        return self._handle_stripe_result(rs, ctx, st, len(stripes), zname)
+
+    def _exec_stripe_rotate(self, rs: dict, ctx: dict, wp: dict, zname: str) -> bool:
+        rr = self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wp["yaw"], "wait_scan": True}, timeout=28.0)
+        self._record_tracker_from_status(rs["tracker"], self.mgr.get_live_state(force=True)["status"], self._motors_desired_on or not (rs["vacuum"] or rs["brush"]))
+        if self.cancel_ev.is_set():
+            return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+        if not rr.get("success") and rr.get("status") == "fault":
+            pre_snap = self.mgr.capture_snapshot()
+            if ctx["rec_tries"] < 2 and self._recover_disconnect(f"aligning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
+                ctx["rec_tries"] += 1
+                return True
+            rs["fault_snapshot"] = pre_snap
+            return self._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
+        ctx["rec_tries"], ctx["idx"] = 0, ctx["idx"] + 1
+        return True
+
+    def _handle_stripe_result(self, rs: dict, ctx: dict, st: str, total_len: int, zname: str) -> bool:
+        if st == "done:4":
+            ctx.update({"consec_fail": 0, "rec_tries": 0, "idx": ctx["idx"] + 1})
+            return True
+        if st == "cancelled":
+            return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+        if st == "fault" and self.mgr.latest_status.get("wheel_drops"):
+            return self._abort(rs, "fault", f"Stopped during {zname} (wheel_drop)", capture_snap=True)
+        if st == "fault":
+            pre_snap = self.mgr.capture_snapshot()
+            if ctx["rec_tries"] < 2 and self._recover_disconnect(f"cleaning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
+                ctx["rec_tries"] += 1
+                return True
+            rs["fault_snapshot"] = pre_snap
+            return self._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
+        ctx["rec_tries"], ctx["consec_fail"] = 0, ctx["consec_fail"] + 1
+        self.mgr.get_logger().warning(f"Skipping {zname} stripe {ctx['idx'] + 1} ({st}, consec={ctx['consec_fail']})")
+        ctx["idx"] = min(ctx["idx"] + 3, total_len) if ctx["consec_fail"] >= 3 else ctx["idx"] + 1
+        if ctx["consec_fail"] >= 3:
+            ctx["consec_fail"] = 0
+        return True
+
+    def _finalize_mission_run(self, rs: dict):
+        try:
+            if self.mgr.is_running():
+                self.mgr.call_driver("POST", "/internal/vacuum_off", timeout=6.0)
+                self.mgr.call_driver("POST", "/internal/brush_off", timeout=6.0)
+        except Exception:
+            pass
+        time.sleep(0.3)
+        self._maybe_final_dock(rs)
+        self._commit_or_clear_live_env(rs)
+        overall = summarize_run_motion(rs["room_metrics"])
+        self.mgr.last_motion_summary = overall
+        fault_code = _classify_fault_code(rs["final_state"], rs["final_msg"], bool(self.mgr.latest_status.get("wheel_drops")))
+        if self._eco_off_since is not None:
+            self._eco_off_s += max(0.0, time.monotonic() - self._eco_off_since)
+            self._eco_off_since = None
+        self.mgr.diag.save_run({
+            "run_id": rs["run_id"], "started_at": rs["started_at"],
+            "ended_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "version": ADDON_VERSION, "outcome": rs["final_state"], "fault_code": fault_code,
+            "message": rs["final_msg"], "zones": list(self.active_zones),
+            "wp_done": rs["step_done"], "wp_total": rs["total_steps"],
+            "battery_start_pct": rs["battery_start_pct"],
+            "battery_end_pct": float(self.mgr.latest_status.get("fuel_pct") or 0.0),
+            "recharge_cycles": rs["recharge_cycles"], "cleaned_area_m2": rs["tracker"].cleaned_area_m2(),
+            "eco_motor_off_s": round(self._eco_off_s, 1), "room_metrics": rs["room_metrics"], "overall_motion": overall,
+        })
+        self.mgr.get_logger().info(f"[MOTION_MISSION] run_id={rs['run_id']} outcome={rs['final_state']} dist={overall['distance_m']}m stops={overall['stop_count']} ({overall['stops_per_min']}/min) stopped={overall['stopped_pct']}% grade={overall['smoothness_grade']}")
+        with self.lock:
+            self.state, self.message = rs["final_state"], rs["final_msg"]
+        if rs["final_state"] in ("fault", "error"):
+            self.mgr.latch_error(fault_code, rs["final_msg"], mission_info=self.get_status(), room_metrics=rs["room_metrics"], snapshot=rs["fault_snapshot"])
+        elif self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
+
+    def _commit_or_clear_live_env(self, rs: dict):
+        if rs["entered_any_zone"] and rs["final_state"] in ("done", "cancelled") and self.mgr.is_running():
+            try:
+                self.mgr.call_driver("POST", "/internal/live_env/commit_furniture", {}, timeout=8.0)
+                return
+            except Exception as exc:
+                self.mgr.get_logger().warning(f"Static furniture commit call failed: {exc}")
+        self._clear_ephemeral_live_env()
+
+    def _maybe_final_dock(self, rs: dict):
+        if not (rs["final_state"] == "done" and rs["dock_after"] and not self.cancel_ev.is_set() and not self.mgr.latest_status.get("wheel_drops")):
+            return
+        if not self.mgr.get_live_state(force=True)["status"].get("engaged"):
+            self._ensure_engaged(max_tries=2)
+        if not self.mgr.latest_status.get("engaged"):
+            return
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+        self._set_msg("Returning to dock...")
+        dr = self.mgr.dock_with_reconnect(context="final dock", cancel_ev=self.cancel_ev)
+        if dr.get("success"):
+            self.mgr.disengage()
+            rs["final_msg"] = f"{rs['final_msg']} & docked"
+        else:
+            rs["fault_snapshot"] = self.mgr.capture_snapshot()
+            rs["final_state"] = "error"
+            rs["final_msg"] = f"Clean finished but dock failed: {dr.get('message')}"
+            self.mgr.disengage()

@@ -1,0 +1,140 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__ROBOT_NAME__</title>
+<link rel="stylesheet" href="static/styles.css">
+</head><body>
+<div class="top">
+  <h2>__ROBOT_NAME__ Control</h2>
+  <div class="badges" id="badges">Loading...</div>
+</div>
+
+<div id="err_banner" style="display:none;background:#450a0a;border:1px solid #ef4444;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12px;justify-content:space-between;align-items:center;gap:10px">
+  <div><strong style="color:#fca5a5">ERROR LATCHED:</strong> <span id="err_txt"></span></div>
+  <button class="danger sm" onclick="callApi('api/error/clear')">Clear Error</button>
+</div>
+
+<div class="layout">
+  <div class="card">
+    <div class="toolbar">
+      <button id="m_select" class="active" onclick="setMode('select')">Select Rooms</button>
+      <button id="m_nav" onclick="setMode('nav')">Navigate Here</button>
+      <button id="m_ko" onclick="setMode('draw_ko')">+ Draw Keep-Out</button>
+      <button id="m_div" onclick="setMode('draw_divider')">+ Add Room Divider</button>
+      <span style="flex:1"></span>
+      <button class="primary" onclick="callApi('api/mapping/start',{mode:'stock_clean'})">Map Home</button>
+      <button class="ok" onclick="saveMap()">Save Map</button>
+      <button onclick="callApi('api/mapping/stop',{})">Stop Map</button>
+      <button onclick="callApi('api/engage')">Engage</button>
+      <button onclick="callApi('api/undock')">Undock</button>
+      <button onclick="callApi('api/dock')">Dock</button>
+      <button class="danger" onclick="callApi('api/stop')">STOP</button>
+      <button onclick="callApi('api/disengage')">Disengage</button>
+      <button onclick="openCalib()">Calibrate</button>
+      <span style="display:inline-flex;gap:3px;align-items:center;margin-left:4px">
+        <button class="sm" onclick="setZoom(zoomFactor-0.25)" title="Zoom Out">-</button>
+        <span id="zoom_lbl" class="sub" style="margin:0 2px;min-width:34px;text-align:center">100%</span>
+        <button class="sm" onclick="setZoom(zoomFactor+0.25)" title="Zoom In">+</button>
+        <button class="sm" onclick="setZoom(1)" title="Reset Zoom">1:1</button>
+      </span>
+    </div>
+    <div id="calib_modal" style="display:none;background:#0f172a;border:1px solid #38bdf8;border-radius:10px;padding:12px;margin-bottom:10px;font-size:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <strong>Robot Kinematics Calibration (4-Step Wizard)</strong>
+        <button class="sm" onclick="closeCalib()">Close</button>
+      </div>
+      <div class="sub" id="calib_status" style="margin-bottom:8px;color:#cbd5e1">Ready</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-bottom:10px">
+        <div class="item" style="flex-direction:column;align-items:stretch">
+          <strong>1. Right Side Flush</strong>
+          <span class="sub">Place right side flat against wall (0 mm gap).</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <span id="cal_rw" class="sub">--</span>
+            <button class="sm primary" onclick="runCalibStep('right_wall')">Measure Right</button>
+          </div>
+        </div>
+        <div class="item" style="flex-direction:column;align-items:stretch">
+          <strong>2. Front Bumper Flush</strong>
+          <span class="sub">Place flat front bumper flush against wall.</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <span id="cal_fw" class="sub">--</span>
+            <button class="sm primary" onclick="runCalibStep('front_wall')">Measure Front</button>
+          </div>
+        </div>
+        <div class="item" style="flex-direction:column;align-items:stretch">
+          <strong>3. Back Edge Flush</strong>
+          <span class="sub">Place flat back edge flush against wall.</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <span id="cal_bw" class="sub">--</span>
+            <button class="sm primary" onclick="runCalibStep('rear_wall')">Measure Rear</button>
+          </div>
+        </div>
+        <div class="item" style="flex-direction:column;align-items:stretch">
+          <strong>4. 360° Clear-Floor Spin</strong>
+          <span class="sub">Place in clear space near walls; spins in place ~36s.</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            <span id="cal_sp" class="sub">--</span>
+            <button class="sm primary" onclick="runCalibStep('spin')">Run 360° Spin</button>
+          </div>
+        </div>
+      </div>
+      <div id="calib_summary" style="background:#070d18;border:1px solid #1e293b;border-radius:8px;padding:8px;margin-bottom:8px;font-family:monospace;font-size:11px;white-space:pre-wrap"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="ok sm" onclick="applyCalib()">Save &amp; Apply (#GEOM)</button>
+        <button class="danger sm" onclick="resetCalib()">Reset Defaults</button>
+        <button class="sm" onclick="toggleCpp()">Show C++ Snippet</button>
+      </div>
+      <pre id="calib_cpp" style="display:none;background:#070d18;border:1px solid #1e293b;border-radius:6px;padding:8px;margin-top:8px;font-size:11px;overflow-x:auto"></pre>
+    </div>
+    <div id="drawbar" class="drawbar">
+      <span id="draw_hint">Click corners on map (3+ points)</span>
+      <input id="draw_name" type="text" placeholder="Zone name..." />
+      <button id="draw_save_btn" class="ok sm" onclick="finishPoly()">Save Zone</button>
+      <button class="sm" onclick="polyPts.pop();draw()">Undo Point</button>
+      <button class="danger sm" onclick="setMode('select')">Cancel</button>
+    </div>
+    <div class="map-wrap" id="map_wrap"><canvas id="cv"></canvas></div>
+    <div class="legend">
+      <span class="lchip"><span class="lswatch" style="background:#f59e0b"></span>To-Go Edge</span>
+      <span class="lchip"><span class="lswatch" style="background:#22d3ee"></span>To-Go Sweep</span>
+      <span class="lchip"><span class="lswatch" style="background:#64748b"></span>Transit</span>
+      <span class="lchip"><span class="lswatch" style="background:#fb923c"></span>Simulated Path</span>
+      <span class="lchip"><span class="lswatch" style="background:#4ade80"></span>Actual Path</span>
+      <span class="lchip"><span class="lswatch" style="background:rgba(34,197,94,0.65);height:10px"></span>Cleaned Brush Area</span>
+    </div>
+    <div class="sub" id="foot">Click the map to select zones, draw keep-out areas, or set a navigation goal.</div>
+  </div>
+
+  <div class="card">
+    <div id="mission_box" style="font-size:12px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px">
+      <strong>Mission:</strong> <span id="mission_txt">Idle</span>
+      <div class="sub" id="motion_txt" style="margin-top:4px"></div>
+    </div>
+
+    <details open class="sec" id="sec_rooms">
+      <summary><span>Rooms (<span id="rooms_cnt">0</span>)</span><button class="sm" onclick="event.preventDefault();event.stopPropagation();resetRooms()">Merge All</button></summary>
+      <div class="item" style="margin-top:6px"><label><input type="checkbox" id="rooms_select_all" onchange="toggleAllRooms(this.checked)"><strong>Select / Deselect All</strong></label></div>
+      <div class="list" id="rooms_list" style="margin-top:5px"></div>
+      <div class="sub" style="margin-top:6px"><label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="quiet_test_cb" checked> Quiet Test (No Vac/Brush)</label></div>
+      <div class="toolbar" style="margin-top:6px;margin-bottom:4px">
+        <button onclick="previewClean()">Preview Path</button>
+        <button onclick="simClean()">Simulate</button>
+        <button class="ok" onclick="startClean(false)">Clean Selected</button>
+        <button class="primary" onclick="startClean(true)">Clean All</button>
+      </div>
+      <div class="sub" id="preview_stats"></div>
+    </details>
+
+    <details open class="sec" id="sec_divs">
+      <summary><span>Room Dividers (<span id="div_cnt">0</span>)</span></summary>
+      <div class="list" id="div_list" style="margin-top:6px"></div>
+    </details>
+
+    <details open class="sec" id="sec_ko">
+      <summary><span>Keep-Out Zones (<span id="ko_cnt">0</span>)</span><span id="ko_sync" class="badge" style="font-size:10px">--</span></summary>
+      <div class="list" id="ko_list" style="margin-top:6px"></div>
+    </details>
+  </div>
+</div>
+
+<script src="static/app.js"></script>
+</body></html>

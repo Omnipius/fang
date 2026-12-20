@@ -1,0 +1,219 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""CleanMissionRunner orchestrator combining helpers, replanning, and per-phase mixins."""
+
+from datetime import datetime, timezone
+import threading
+import time
+
+from coverage_planner import plan_coverage
+from web.cleaned_tracker import CleanedAreaTracker
+from web.config import KEEPOUT_PGM, MAP_DISPLAY_PGM, MAP_PGM
+from web.mission_helpers import MissionHelpersMixin
+from web.mission_phases import MissionPhasesMixin
+from web.mission_replan import MissionReplanMixin
+from web.mission_stripes import MissionStripesMixin
+from web.nav2_manager import Nav2Manager
+
+
+class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesMixin, MissionStripesMixin):
+    """Executes multi-room boustrophedon cleaning missions using onboard smooth path following."""
+
+    def __init__(self, mgr: Nav2Manager):
+        self.mgr = mgr
+        self.lock = threading.Lock()
+        self.cancel_ev = threading.Event()
+        self.thread = None
+        self.state = "idle"
+        self.active_zones = []
+        self.wp_index = 0
+        self.wp_total = 0
+        self.message = "Idle"
+        self._motors_desired_on = False
+        self._motors_last_change_ts = 0.0
+        self._cleaned_streak_ts = 0.0
+        self._cleaned_streak_xy = None
+        self._eco_off_s = 0.0
+        self._eco_off_since = None
+        self._motor_zero_since = 0.0
+        self.active_tracker = None
+        self.completed_zones = set()
+        self.active_zone_id = None
+        self.active_phase = ""
+        self.phase_wp_seq = 0
+
+    def get_status(self) -> dict:
+        with self.lock:
+            tr = self.active_tracker
+            return {
+                "state": self.state, "active_zones": list(self.active_zones),
+                "wp_index": self.wp_index, "wp_total": self.wp_total, "message": self.message,
+                "completed_zones": sorted(self.completed_zones),
+                "active_zone_id": self.active_zone_id, "active_phase": self.active_phase,
+                "phase_wp_seq": self.phase_wp_seq,
+                "cleaned_version": tr.version if tr else 0,
+                "cleaned_area_m2": tr.cleaned_area_m2() if tr else 0.0,
+                "actual_path": tr.get_actual_path() if tr else [],
+            }
+
+    def cancel(self):
+        self.cancel_ev.set()
+        self.mgr.cancel_nav()
+        with self.lock:
+            if self.state == "running":
+                self.state, self.message = "stopping", "Stopping clean mission..."
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
+
+    @staticmethod
+    def _count_plan_wps(zone_plans: list) -> int:
+        return sum(
+            len(zp.get("stripe_waypoints", []))
+            + sum(len(fl) for fl in (zp.get("furniture_edge_waypoints") or []))
+            + len(zp.get("edge_waypoints") or [])
+            for zp in zone_plans
+        )
+
+    def _launch_mission_thread(self, zone_plans: list, total_wps: int, vacuum: bool, brush: bool, dock_after: bool):
+        with self.lock:
+            self.cancel_ev.clear()
+            self.state = "running"
+            self.active_zones = [zp["zone_name"] for zp in zone_plans]
+            self.wp_index, self.wp_total = 0, total_wps
+            self.message = f"Starting clean ({len(zone_plans)} zone(s), {total_wps} steps)"
+            self.thread = threading.Thread(target=self._run, args=(zone_plans, bool(vacuum), bool(brush), bool(dock_after)), daemon=True)
+            self.thread.start()
+
+    def _select_zones(self, zone_ids):
+        all_zones = self.mgr.zones_mgr.get_all()["cleaning_zones"]
+        wanted = set(zone_ids) if zone_ids else None
+        selected = [z for z in all_zones if z["id"] in wanted] if wanted else list(all_zones)
+        return all_zones, selected
+
+    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True) -> dict:
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return {"success": False, "message": "Cleaning mission already running"}
+        sync_info = self.mgr.sync_keepout_mask()
+        all_zones, selected = self._select_zones(zone_ids)
+        if not selected:
+            return {"success": False, "message": "No matching cleaning zones selected"}
+        self._clear_ephemeral_live_env()
+        amcl = self.mgr.last_amcl or [0.0, 0.0, 0.0]
+        plan = plan_coverage(selected, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=MAP_DISPLAY_PGM, all_zones=all_zones)
+        self.mgr.last_preview = plan
+        zone_plans = plan.get("zone_plans") or []
+        total_wps = self._count_plan_wps(zone_plans)
+        if total_wps == 0:
+            return {"success": False, "message": "No reachable cleanable cells in selected zones"}
+        if self.mgr.error_state:
+            self.mgr.clear_error()
+        self._launch_mission_thread(zone_plans, total_wps, vacuum, brush, dock_after)
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
+        return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
+
+    def _init_run_state(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool) -> dict:
+        tracker = CleanedAreaTracker(self.mgr.meta)
+        with self.lock:
+            self.active_tracker, self.completed_zones = tracker, set()
+            self.active_zone_id, self.active_phase, self.phase_wp_seq = None, "", 0
+        self._motors_desired_on, self._motors_last_change_ts = False, 0.0
+        self._reset_cleaned_streak()
+        self._eco_off_s, self._eco_off_since, self._motor_zero_since = 0.0, None, 0.0
+        return {
+            "zone_plans": zone_plans, "vacuum": vacuum, "brush": brush, "dock_after": dock_after,
+            "final_state": "done", "final_msg": "Clean completed",
+            "run_id": datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
+            "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "battery_start_pct": float(self.mgr.latest_status.get("fuel_pct") or 0.0),
+            "room_metrics": [], "fault_snapshot": None, "step_done": 0,
+            "total_steps": max(1, self.wp_total), "leg_start_ts": time.monotonic(),
+            "recharge_cycles": 0, "planned_env_ver": 0, "tracker": tracker, "entered_any_zone": False,
+        }
+
+    def _try_enter_zone(self, rs: dict, edge_wps: list, stripes: list, zname: str, zp: dict, z_idx: int):
+        if edge_wps:
+            entry_idx, ok = self._enter_zone_edge(rs, edge_wps, zname)
+            if not ok:
+                return False, None, None, False
+            if entry_idx is not None:
+                floops, stripes, ok = self._run_edge_ring(rs, zp, z_idx, edge_wps, entry_idx)
+                return True, floops, stripes, ok
+        if not stripes:
+            return False, None, stripes, True
+        entered, ok = self._enter_zone_stripes_fallback(rs, stripes, zname)
+        if entered and edge_wps:
+            rs["step_done"] += len(edge_wps)
+            with self.lock:
+                self.wp_index = rs["step_done"]
+        return entered, None, stripes, ok
+
+    def _run_single_zone(self, rs: dict, zp: dict, z_idx: int) -> bool:
+        zp, ok = self._pre_zone_prepare(rs, zp, z_idx)
+        if not ok:
+            return False
+        zid, zname = zp["zone_id"], zp["zone_name"]
+        edge_wps, floops, stripes = zp.get("edge_waypoints") or [], zp.get("furniture_edge_waypoints") or [], zp.get("stripe_waypoints") or []
+        entered, fl_upd, st_upd, ok = self._try_enter_zone(rs, edge_wps, stripes, zname, zp, z_idx)
+        if not ok:
+            return False
+        if fl_upd is not None:
+            floops, stripes = fl_upd, st_upd
+        if not entered:
+            self.mgr.get_logger().warning(f"Skipping unreachable room {zname} (failed room entry)")
+            rs["step_done"] += len(edge_wps) + sum(len(fl) for fl in floops) + len(stripes)
+            with self.lock:
+                self.wp_index = rs["step_done"]
+            return True
+        rs["entered_any_zone"] = True
+        stripes, ok = self._run_furniture_loops(rs, zp, z_idx, floops, stripes)
+        if not ok or not self._run_zone_stripes(rs, zp, z_idx, stripes):
+            return False
+        with self.lock:
+            self.completed_zones.add(zid)
+            self.active_phase = "done"
+        return True
+
+    def _undock_if_needed(self):
+        if self.mgr.latest_status.get("ext_pwr", 0) != 1:
+            return
+        self._set_msg("Undocking...")
+        r = self.mgr.call_driver("POST", "/internal/undock", timeout=35.0)
+        if not r.get("success"):
+            raise RuntimeError(r.get("message") or "Undock failed")
+
+    def _prepare_mission_start(self, rs: dict) -> bool:
+        if self.mgr.error_state:
+            self.mgr.clear_error()
+        if not self._ensure_engaged(max_tries=3):
+            raise RuntimeError("Unable to engage robot")
+        self._undock_if_needed()
+        if self.cancel_ev.is_set():
+            rs["final_state"], rs["final_msg"] = "cancelled", "Cancelled before clean"
+            return False
+        cur_init = self.mgr.get_live_state(force=True)["status"]
+        fuel_pct = float(cur_init.get("fuel_pct") or 0.0)
+        if cur_init.get("fuel_valid") or fuel_pct > 0.0:
+            rs["battery_start_pct"] = fuel_pct
+        rs["planned_env_ver"] = int(cur_init.get("live_env_version") or 0)
+        return True
+
+    def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
+        rs = self._init_run_state(zone_plans, vacuum, brush, dock_after)
+        try:
+            if not self._prepare_mission_start(rs):
+                return
+            for z_idx, zp in enumerate(zone_plans):
+                if not self._run_single_zone(rs, zp, z_idx):
+                    return
+        except Exception as exc:
+            rs["fault_snapshot"] = self.mgr.capture_snapshot()
+            rs["final_state"], rs["final_msg"] = "error", f"Clean mission error: {exc}"
+            self.mgr.get_logger().error(rs["final_msg"])
+        finally:
+            self._finalize_mission_run(rs)
+
+    def _set_msg(self, txt: str):
+        with self.lock:
+            self.message = txt

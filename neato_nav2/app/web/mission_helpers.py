@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Mission runner helpers: motor/eco control, battery recharge, disconnect recovery, and nav polling."""
+
+import math
+import os
+import time
+
+from web.config import (
+    LIVE_ENV_DELTA,
+    LIVE_ENV_PGM,
+    LIVE_ENV_YAML,
+    _ha_get_state,
+    _ha_press_button,
+    calibrate_battery_pct,
+)
+
+
+class MissionHelpersMixin:
+    """Reusable operational helpers mixed into CleanMissionRunner."""
+
+    def _record_tracker_from_status(self, tracker, s: dict, cleaning_now: bool):
+        pose = (s or {}).get("amcl") or (s or {}).get("odom")
+        if tracker is not None and pose and len(pose) >= 3:
+            tracker.record_pose(
+                float(pose[0]), float(pose[1]), cleaning_now,
+                odom=s.get("odom"), tf_map_odom=s.get("tf_map_odom"),
+                pose_fix_seq=s.get("pose_fix_seq"), th=float(pose[2]),
+            )
+
+    def _update_progress_xy(self, pose, last_prog_xy, last_prog_ts: float):
+        if not pose or len(pose) < 2:
+            return last_prog_xy, last_prog_ts
+        px, py = float(pose[0]), float(pose[1])
+        if last_prog_xy is None or math.hypot(px - last_prog_xy[0], py - last_prog_xy[1]) >= 0.20:
+            return (px, py), time.monotonic()
+        return last_prog_xy, last_prog_ts
+
+    def _reset_cleaned_streak(self):
+        self._cleaned_streak_ts = 0.0
+        self._cleaned_streak_xy = None
+
+    def _check_eco_turn_off(self, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool):
+        dist_goal = math.hypot(goal_xy[0] - px, goal_xy[1] - py) if goal_xy else 9.9
+        cleaned_span = tracker.cleaned_run_ahead_m(px, py, pth, max_m=2.0, goal_xy=goal_xy) if dist_goal >= 1.60 else 0.0
+        if cleaned_span < 1.60 or dist_goal < 1.60:
+            self._reset_cleaned_streak()
+            return
+        now_m = time.monotonic()
+        if self._cleaned_streak_ts == 0.0 or self._cleaned_streak_xy is None:
+            self._cleaned_streak_ts, self._cleaned_streak_xy = now_m, (px, py)
+            return
+        if (now_m - self._cleaned_streak_ts) >= 4.0 and math.hypot(px - self._cleaned_streak_xy[0], py - self._cleaned_streak_xy[1]) >= 0.50:
+            self._set_clean_motors(False, vacuum, brush, reason="traversing already-cleaned floor")
+
+    def _update_eco_motors(self, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool):
+        if not tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy):
+            self._reset_cleaned_streak()
+            if not self._motors_desired_on:
+                self._set_clean_motors(True, vacuum, brush, reason="approaching uncleaned floor")
+            return
+        if self._motors_desired_on:
+            self._check_eco_turn_off(tracker, px, py, pth, goal_xy, vacuum, brush)
+
+    @staticmethod
+    def _is_cleaning_active(s: dict, allow_eco: bool, vacuum: bool, brush: bool) -> bool:
+        if not (vacuum or brush):
+            return bool(allow_eco)
+        return int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100
+
+    def _track_nav_pose(self, tracker, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool, goal_xy):
+        if tracker is None or not pose or len(pose) < 3:
+            return
+        self._record_tracker_from_status(tracker, s, self._is_cleaning_active(s, allow_eco, vacuum, brush))
+        if allow_eco and (vacuum or brush):
+            self._update_eco_motors(tracker, float(pose[0]), float(pose[1]), float(pose[2]), goal_xy, vacuum, brush)
+
+    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float):
+        if self.cancel_ev.is_set():
+            return "cancelled", last_xy, last_ts
+        live = self.mgr.get_live_state(force=True)
+        s = live["status"]
+        if not s.get("engaged") or s.get("wheel_drops"):
+            return "fault", last_xy, last_ts
+        pose = s.get("amcl") or s.get("odom")
+        last_xy, last_ts = self._update_progress_xy(pose, last_xy, last_ts)
+        if self._motors_desired_on and (vacuum or brush):
+            self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
+        self._track_nav_pose(tracker, s, pose, allow_eco, vacuum, brush, goal_xy)
+        st = str(live["nav_state"])
+        return (st if (st.startswith("done:") or st == "cancelled") else None), last_xy, last_ts
+
+    def _wait_nav_done(
+        self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False,
+        vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0,
+    ) -> str:
+        time.sleep(0.25)
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout_s
+        hard_deadline = start_ts + timeout_s + max(0.0, float(max_progress_ext_s))
+        last_xy, last_ts = None, start_ts
+        while True:
+            now_loop = time.monotonic()
+            if now_loop >= deadline:
+                if (goal_xy is not None) and (deadline < hard_deadline) and ((now_loop - last_ts) < 15.0):
+                    deadline = min(hard_deadline, now_loop + 15.0)
+                else:
+                    if hasattr(self.mgr, "cancel_nav"):
+                        self.mgr.cancel_nav()
+                    return "timeout"
+            done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts)
+            if done is not None:
+                return done
+            time.sleep(0.25)
+
+    def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:
+        if self.mgr.get_live_state(force=True)["status"].get("engaged"):
+            return True
+        for attempt in range(1, max_tries + 1):
+            if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
+                return False
+            self._set_msg(f"Starting Nav2 & engaging robot (attempt {attempt}/{max_tries})...")
+            r = self.mgr.engage(keep_stack_on_fail=keep_stack_on_fail)
+            if r.get("success") and self.mgr.get_live_state(force=True)["status"].get("engaged"):
+                return True
+            if self.cancel_ev.wait(timeout=2.0):
+                return False
+        return bool(self.mgr.get_live_state(force=True)["status"].get("engaged"))
+
+    def _post_disconnect_safe(self, context: str, pre_xy, live_st: dict, vacuum: bool, brush: bool) -> bool:
+        if int(live_st.get("ext_pwr") or 0) == 1 or bool(live_st.get("wheel_drops")):
+            self.mgr.get_logger().warning("[RECOVER_DISCONNECT] Robot is back on dock / wheel drop after disconnect — aborting mission cleanly")
+            self._set_clean_motors(False, vacuum, brush, reason=f"abort {context} on dock", force=True)
+            self.mgr.disengage()
+            return False
+        new_amcl = live_st.get("amcl")
+        if pre_xy is not None and isinstance(new_amcl, (list, tuple)) and len(new_amcl) >= 2:
+            jump_m = math.hypot(float(new_amcl[0]) - pre_xy[0], float(new_amcl[1]) - pre_xy[1])
+            if jump_m > 1.0:
+                self.mgr.get_logger().warning(f"[RECOVER_DISCONNECT] Robot pose jumped {jump_m:.2f}m after disconnect — aborting mission cleanly")
+                self._set_clean_motors(False, vacuum, brush, reason=f"abort {context} moved", force=True)
+                self.mgr.disengage()
+                return False
+        return True
+
+    def _restore_after_disconnect(self, context: str, rearm_clean: bool, vacuum: bool, brush: bool, profile: str):
+        if profile:
+            try:
+                self.mgr.call_driver("POST", "/internal/profile", {"profile": profile}, timeout=5.0)
+            except Exception:
+                pass
+        try:
+            self.mgr.call_driver("POST", "/internal/relocalize", {"force_global": False}, timeout=10.0)
+        except Exception:
+            pass
+        if rearm_clean:
+            self._set_clean_motors(True, vacuum, brush, reason=f"resume {context}", force=True)
+
+    def _recover_disconnect(self, context: str, rearm_clean: bool = False, vacuum: bool = True, brush: bool = True, profile: str = None) -> bool:
+        """Re-engage and restore motion profile / cleaning motors after a transient TCP disconnect."""
+        if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
+            return False
+        pre_amcl = self.mgr.latest_status.get("amcl") or self.mgr.last_amcl
+        pre_xy = (float(pre_amcl[0]), float(pre_amcl[1])) if (isinstance(pre_amcl, (list, tuple)) and len(pre_amcl) >= 2) else None
+        self.mgr.get_logger().warning(f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} — re-engaging...")
+        if self.cancel_ev.wait(timeout=1.0) or not self._ensure_engaged(max_tries=5, keep_stack_on_fail=True):
+            return False
+        if not self._post_disconnect_safe(context, pre_xy, self.mgr.get_live_state(force=True)["status"], vacuum, brush):
+            return False
+        self._restore_after_disconnect(context, rearm_clean, vacuum, brush, profile)
+        return True
+
+    def _ensure_clean_motors(self, vacuum: bool, brush: bool, force: bool = False):
+        cur = self.mgr.get_live_state()["status"]
+        if vacuum and (force or int(cur.get("vac_rpm", 0) or 0) < 300):
+            self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
+        if brush and (force or int(cur.get("brush_rpm", 0) or 0) < 100):
+            self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
+
+    def _motors_reading_low(self, cur: dict, vacuum: bool, brush: bool) -> bool:
+        return (vacuum and int(cur.get("vac_rpm") or 0) < 300) or (brush and int(cur.get("brush_rpm") or 0) < 100)
+
+    def _check_rearm_clean_motors(self, cur: dict, vacuum: bool, brush: bool, at_wp_start: bool = False):
+        """Ensure vacuum/brush stay running whenever desired ON (recover after WATCHDOG or transient stops)."""
+        if not self._motors_desired_on or not (vacuum or brush) or not self._motors_reading_low(cur, vacuum, brush):
+            self._motor_zero_since = 0.0
+            return
+        now_r = time.monotonic()
+        if (now_r - self._motors_last_change_ts) < 4.0:
+            return
+        if at_wp_start or (self._motor_zero_since > 0.0 and (now_r - self._motor_zero_since) >= 4.0):
+            self._ensure_clean_motors(vacuum, brush, force=True)
+            self._motor_zero_since = now_r
+            tag = "at waypoint start" if at_wp_start else "while desired ON"
+            self.mgr.get_logger().warning(f"[CLEAN_ECO] Re-arming motors ({tag}: vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')})")
+        elif self._motor_zero_since == 0.0:
+            self._motor_zero_since = now_r
+
+    def _motors_turn_on(self, vacuum: bool, brush: bool, reason: str, force: bool, now: float):
+        was_on = self._motors_desired_on
+        self._ensure_clean_motors(vacuum, brush, force=(force or not was_on))
+        if was_on:
+            return
+        if self._eco_off_since is not None:
+            self._eco_off_s += max(0.0, now - self._eco_off_since)
+            self._eco_off_since = None
+        self._motors_desired_on, self._motors_last_change_ts = True, now
+        self._reset_cleaned_streak()
+        self.mgr.get_logger().info(f"[CLEAN_ECO] Motors ON ({reason})")
+
+    def _motors_turn_off(self, reason: str, force: bool, now: float):
+        if not force and (not self._motors_desired_on or (self._motors_last_change_ts > 0.0 and (now - self._motors_last_change_ts) < 15.0)):
+            return
+        was_on = self._motors_desired_on
+        try:
+            if self.mgr.is_running():
+                self.mgr.call_driver("POST", "/internal/vacuum_off", timeout=6.0)
+                self.mgr.call_driver("POST", "/internal/brush_off", timeout=6.0)
+        except Exception:
+            pass
+        if was_on or force:
+            self._eco_off_since = now if self._eco_off_since is None else self._eco_off_since
+            self._motors_desired_on, self._motors_last_change_ts = False, now
+            self._reset_cleaned_streak()
+            if was_on:
+                self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
+
+    def _set_clean_motors(self, want_on: bool, vacuum: bool, brush: bool, reason: str = "", force: bool = False):
+        if not vacuum and not brush:
+            return
+        self._motor_zero_since = 0.0
+        now = time.monotonic()
+        if want_on:
+            self._motors_turn_on(vacuum, brush, reason, force, now)
+        else:
+            self._motors_turn_off(reason, force, now)
+
+    def _needs_recharge(self, cur: dict, leg_start_ts: float) -> tuple:
+        """Check whether calibrated battery drops to 20% plus estimated return-to-dock budget."""
+        raw_fuel = float(cur.get("raw_fuel_pct") or 0.0)
+        fuel_valid = bool(cur.get("fuel_valid")) if "fuel_valid" in cur else (raw_fuel > 0.0 or float(cur.get("fuel_pct") or 0.0) > 0.0)
+        if not fuel_valid:
+            return (False, "")
+        fuel = float(cur.get("fuel_pct")) if cur.get("fuel_pct") is not None else calibrate_battery_pct(raw_fuel)
+        amcl = cur.get("amcl") or [0.0, 0.0, 0.0]
+        est_return_m = 1.35 * math.hypot(float(amcl[0]), float(amcl[1]))
+        return_est_pct = min(12.0, max(3.0, 3.0 + 0.25 * est_return_m))
+        threshold = 20.0 + return_est_pct
+        if fuel <= threshold:
+            raw_tag = f" (raw {raw_fuel:.0f}%)" if raw_fuel > 0.0 else ""
+            return (True, f"fuel={fuel:.0f}%{raw_tag} <= {threshold:.0f}% (20%+{return_est_pct:.0f}% return est for ~{est_return_m:.0f}m)")
+        return (False, "")
+
+    def _poll_recharge_done(self, target_pct: float, elapsed_s: float) -> bool:
+        _ha_press_button("button.neato_vacuum_update_status")
+        if any(self.cancel_ev.wait(timeout=1.0) for _ in range(3)):
+            return False
+        try:
+            raw_fuel = float(_ha_get_state("sensor.neato_vacuum_fuel_percent"))
+        except (TypeError, ValueError):
+            return False
+        if raw_fuel <= 0.0:
+            return False
+        fuel = calibrate_battery_pct(raw_fuel)
+        chg_s = _ha_get_state("binary_sensor.neato_vacuum_charging_active")
+        self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%)...")
+        return fuel >= target_pct or (fuel >= max(70.0, target_pct - 5.0) and chg_s == "off" and elapsed_s >= 600.0)
+
+    def _wait_until_recharged(self, target_pct: float, max_wait_s: float) -> bool:
+        start_wait, last_poll_ts = time.monotonic(), 0.0
+        while not self.cancel_ev.is_set() and (time.monotonic() - start_wait) < max_wait_s:
+            now_m = time.monotonic()
+            if (now_m - last_poll_ts) >= 60.0 or last_poll_ts == 0.0:
+                last_poll_ts = now_m
+                if self._poll_recharge_done(target_pct, now_m - start_wait):
+                    return True
+            if self.cancel_ev.wait(timeout=1.0):
+                return False
+        return not self.cancel_ev.is_set()
+
+    def _recharge_and_resume(self, reason: str, target_pct: float = 80.0, max_wait_s: float = 9000.0) -> bool:
+        """Dock, fast-charge in standby until target_pct (or complete), then undock to resume mission."""
+        self.mgr.get_logger().warning(f"Starting automatic Recharge & Resume ({reason})")
+        try:
+            if self.mgr.is_running():
+                for path, body in (("/internal/vacuum_off", None), ("/internal/brush_off", None), ("/internal/profile", {"profile": "transit"})):
+                    self.mgr.call_driver("POST", path, body, timeout=6.0)
+        except Exception:
+            pass
+        self._set_msg(f"Recharging ({reason}) — returning to dock...")
+        dr = self.mgr.dock_with_reconnect(context="recharge dock", cancel_ev=self.cancel_ev)
+        if not dr.get("success"):
+            self.mgr.get_logger().error(f"Recharge dock failed: {dr.get('message')}")
+            return False
+        self.mgr.disengage()
+        with self.lock:
+            self.state, self.message = "recharging", f"Recharging on dock (resuming at {target_pct:.0f}%)..."
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
+        if not self._wait_until_recharged(target_pct, max_wait_s):
+            return False
+        with self.lock:
+            self.state, self.message = "running", "Recharged — undocking to resume clean..."
+        if not self._ensure_engaged(max_tries=3):
+            return False
+        if self.mgr.get_live_state(force=True)["status"].get("ext_pwr", 0) == 1:
+            ur = self.mgr.call_driver("POST", "/internal/undock", timeout=35.0)
+            if not ur.get("success"):
+                self.mgr.get_logger().error(f"Resume undock failed: {ur.get('message')}")
+                return False
+        return True
+
+    def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None) -> tuple:
+        """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
+        if not dock_after:
+            return ("ok", leg_start_ts, False)
+        need, reason = self._needs_recharge(cur, leg_start_ts)
+        if not need:
+            return ("ok", leg_start_ts, False)
+        if seg_kind is not None and self.mgr.is_running():
+            sr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
+            if sr.get("motion"):
+                room_metrics.append(sr["motion"])
+        ok = self._recharge_and_resume(reason)
+        if self.cancel_ev.is_set():
+            return ("cancelled", leg_start_ts, False)
+        if not ok:
+            return ("error", reason, False)
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+        self._motors_desired_on, self._eco_off_since = False, None
+        if seg_kind is not None:
+            self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": seg_kind, "label": seg_label or ""}, timeout=4.0)
+        return ("ok", time.monotonic(), True)
+
+    def _transit_timeout_for(self, tx: float, ty: float, floor_s: float = 120.0) -> float:
+        try:
+            cur = self.mgr.get_live_state().get("status") or {}
+            c_pose = cur.get("amcl") or cur.get("odom") or [0.0, 0.0, 0.0]
+            dist = math.hypot(float(tx) - float(c_pose[0]), float(ty) - float(c_pose[1]))
+        except Exception:
+            dist = 0.0
+        return max(float(floor_s), min(420.0, dist * 20.0 + 90.0))
+
+    def _resume_to_waypoint(self, tx: float, ty: float, tyaw: float, zname: str, tracker, vacuum: bool, brush: bool, restore_profile: str = "clean") -> str:
+        """Transit in motors-off transit profile back to the paused zone waypoint after recharging."""
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+        self._set_clean_motors(False, vacuum, brush, reason=f"resume transit to {zname}", force=True)
+        self._set_msg(f"Resuming — transiting back to {zname}...")
+        for attempt in range(2):
+            if self.cancel_ev.is_set():
+                return "cancelled"
+            self.mgr.send_nav_goal(tx, ty, tyaw, has_yaw=False, line_start=None)
+            st = self._wait_nav_done(timeout_s=self._transit_timeout_for(tx, ty, floor_s=120.0), tracker=tracker, allow_eco=False)
+            if st == "cancelled" or self.cancel_ev.is_set():
+                return "cancelled"
+            if st == "fault":
+                if attempt == 0 and self._recover_disconnect(f"resuming {zname}", profile="transit"):
+                    continue
+                return "fault"
+            break
+        if self.mgr.is_running():
+            self.mgr.call_driver("POST", "/internal/profile", {"profile": restore_profile}, timeout=5.0)
+        return "ok"
+
+    def _clear_ephemeral_live_env(self):
+        """Clear any ephemeral live map state so runs never inherit prior-run overlays."""
+        try:
+            if self.mgr.is_running():
+                self.mgr.call_driver("POST", "/internal/live_env/reset", {}, timeout=5.0)
+        except Exception:
+            pass
+        for p in (LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass

@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Live-map obstacle queries, zone replanning, preview segment updates, and mid-edge splicing."""
+
+import math
+import os
+
+import numpy as np
+from PIL import Image
+
+from coverage_planner import plan_coverage
+from live_replan import filter_uncleaned_furniture_loops, filter_uncleaned_stripes
+from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
+
+_EDGE_PHS = ("edge", "edge_rev", "edge_reengage", "transit")
+_UNREACHABLE_MARKERS = (
+    "found no path", "no recovery path", "no bypass path",
+    "no path", "unable to recover", "occupied on live map",
+)
+
+
+def _load_live_diff(mode: str = "added"):
+    if not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
+        return None
+    with open(MAP_PGM, "rb") as bfp:
+        with Image.open(bfp) as bim:
+            base_arr = np.array(bim.convert("L"))
+    with open(LIVE_ENV_PGM, "rb") as lfp:
+        with Image.open(lfp) as lim:
+            live_arr = np.array(lim.convert("L"))
+    if base_arr.shape != live_arr.shape:
+        return None
+    diff = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else ((base_arr < 230) & (live_arr >= 230))
+    return diff if np.any(diff) else None
+
+
+def _count_disk_hits(mask: np.ndarray, row: int, col: int, rad: int, limit: int = 1) -> int:
+    h, w = mask.shape
+    rad2 = rad * rad
+    cnt = 0
+    for dr in range(-rad, rad + 1):
+        rr = row + dr
+        if rr < 0 or rr >= h:
+            continue
+        for dc in range(-rad, rad + 1):
+            cc = col + dc
+            if dr * dr + dc * dc <= rad2 and 0 <= cc < w and mask[rr, cc]:
+                cnt += 1
+                if cnt >= limit:
+                    return cnt
+    return cnt
+
+
+def _pick_splice_start(open_new: list, anchor: tuple) -> int:
+    drive_idxs = [k for k, w in enumerate(open_new) if w.get("action", "drive") == "drive"]
+    edge_drive = [k for k in drive_idxs if open_new[k].get("phase") == "edge"]
+    dist_fn = lambda k: math.hypot(open_new[k]["x"] - anchor[0], open_new[k]["y"] - anchor[1])
+    if edge_drive:
+        best_e = min(edge_drive, key=dist_fn)
+        if dist_fn(best_e) <= 0.35:
+            return best_e
+    return min(drive_idxs or list(range(len(open_new))), key=dist_fn)
+
+
+def _polyline_len(pts: list) -> float:
+    return sum(math.hypot(pts[k]["x"] - pts[k - 1]["x"], pts[k]["y"] - pts[k - 1]["y"]) for k in range(1, len(pts)))
+
+
+def _slice_splice_tail(cyc: list, open_new: list, rem_frac: float, closed: bool, ring_end_xy: tuple):
+    if rem_frac > 0.85 or len(cyc) <= 2:
+        return list(cyc)
+    if closed:
+        end_k = min(range(0, max(1, len(open_new))), key=lambda k: math.hypot(cyc[k]["x"] - ring_end_xy[0], cyc[k]["y"] - ring_end_xy[1]))
+        if end_k == 0 or math.hypot(cyc[end_k]["x"] - ring_end_xy[0], cyc[end_k]["y"] - ring_end_xy[1]) > 0.60:
+            return None
+        return list(cyc[: end_k + 1])
+    min_end_k = min(len(cyc) - 1, max(1, int(len(cyc) * min(0.25, rem_frac * 0.50))))
+    end_k = min(range(min_end_k, len(cyc)), key=lambda k: math.hypot(cyc[k]["x"] - ring_end_xy[0], cyc[k]["y"] - ring_end_xy[1]))
+    return list(cyc[: end_k + 1])
+
+
+def _closed_tail_valid(tail: list, ring_rem: list, open_len: int, rem_frac: float, max_tail: int) -> bool:
+    rem_old = max(1, len(ring_rem))
+    if len(tail) > min(max_tail, max(rem_old + 8, int(rem_old * 1.6) + 4)):
+        return False
+    tail_frac = len(tail) / max(1, open_len)
+    if rem_frac <= 0.65 and tail_frac > min(0.92, rem_frac + 0.35):
+        return False
+    if rem_frac > 0.85:
+        return True
+    d_old, d_new = _polyline_len(ring_rem), _polyline_len(tail)
+    if d_old < 0.35:
+        return d_new <= 1.20
+    return d_new <= max(d_old * 1.8 + 1.0, d_old + 2.5)
+
+
+def _ring_override_segments(ring_override: list, zid: str) -> list:
+    if not ring_override:
+        return []
+    out = []
+    px, py = float(ring_override[0]["x"]), float(ring_override[0]["y"])
+    for wi in range(1, len(ring_override)):
+        wpt = ring_override[wi]
+        nx, ny = float(wpt["x"]), float(wpt["y"])
+        if math.hypot(nx - px, ny - py) > 0.01:
+            out.append([[round(px, 3), round(py, 3)], [round(nx, 3), round(ny, 3)], str(wpt.get("phase") or "edge"), zid, wi])
+            px, py = nx, ny
+    return out
+
+
+class MissionReplanMixin:
+    """Live-map obstacle checks, greedy replanning, and preview segment splicing."""
+
+    def _recompute_total_steps(
+        self, step_done: int, zone_plans: list, z_idx: int,
+        rem_edge: int = 0, floops: list = None, stripes: list = None,
+    ) -> int:
+        fl_cnt = sum(len(fl_i) for fl_i in (floops or []))
+        st_cnt = len(stripes or [])
+        later_cnt = sum(
+            len(z2.get("stripe_waypoints", []))
+            + sum(len(fl2) for fl2 in (z2.get("furniture_edge_waypoints") or []))
+            + len(z2.get("edge_waypoints") or [])
+            for z2 in zone_plans[z_idx + 1 :]
+        )
+        return max(1, step_done + rem_edge + fl_cnt + st_cnt + later_cnt)
+
+    def _maybe_replan_furniture_live(
+        self, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int,
+        c_xy: tuple, tracker, zone_plans: list, z_idx: int, step_done: int,
+    ):
+        new_zp = self._replan_single_zone(zid, c_xy)
+        if not new_zp:
+            return None, None, cur_env_ver
+        new_floops = filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy)
+        new_stripes = new_zp.get("stripe_waypoints") or []
+        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+        with self.lock:
+            self.wp_total = self._recompute_total_steps(step_done, zone_plans, z_idx, floops=new_floops, stripes=new_stripes)
+        self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Mid-furniture greedy replan for {zname} (env_v={cur_env_ver}, prev_v={planned_env_ver}, floops={len(new_floops)}, stripes={len(new_stripes)})")
+        return new_floops, new_stripes, cur_env_ver
+
+    def _maybe_replan_stripes_live(
+        self, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int,
+        c_xy: tuple, tracker, zone_plans: list, z_idx: int, step_done: int,
+    ):
+        new_zp = self._replan_single_zone(zid, c_xy)
+        if not new_zp:
+            return None, [], cur_env_ver
+        rem_stripes = filter_uncleaned_stripes(new_zp.get("stripe_waypoints") or [], tracker, c_xy)
+        new_floops = filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy, cleaned_thresh=0.55)
+        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+        with self.lock:
+            self.wp_total = self._recompute_total_steps(step_done, zone_plans, z_idx, floops=new_floops, stripes=rem_stripes)
+        self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Mid-sweep greedy replan for {zname} (env_v={cur_env_ver}, prev_v={planned_env_ver}, rem_stripes={len(rem_stripes)}, new_floops={len(new_floops)})")
+        return rem_stripes, new_floops, cur_env_ver
+
+    def _replan_single_zone(self, zid: str, cur_xy: tuple):
+        try:
+            all_z = self.mgr.zones_mgr.get_all().get("cleaning_zones") or []
+            target = [z for z in all_z if z.get("id") == zid]
+            if not target:
+                return None
+            plan = plan_coverage(target, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=MAP_DISPLAY_PGM, live_env_pgm=LIVE_ENV_PGM, all_zones=all_z)
+            zps = plan.get("zone_plans") or []
+            if not zps:
+                return None
+            zps[0]["_segments"] = [s for s in (plan.get("segments") or []) if self._is_zone_seg(s, zid)]
+            return zps[0]
+        except Exception as exc:
+            self.mgr.get_logger().warning(f"Live zone replan failed ({zid}): {exc}")
+            return None
+
+    @staticmethod
+    def _is_zone_seg(seg, zid: str) -> bool:
+        return len(seg) >= 4 and seg[3] == zid
+
+    @staticmethod
+    def _is_non_edge_seg(seg) -> bool:
+        return len(seg) >= 3 and seg[2] not in _EDGE_PHS
+
+    def _replace_zone_segs(self, old_segs: list, z_segs: list, zid: str) -> list:
+        insert_at = next((i for i, s in enumerate(old_segs) if self._is_zone_seg(s, zid)), len(old_segs))
+        before = [s for s in old_segs[:insert_at] if not self._is_zone_seg(s, zid)]
+        after = [s for s in old_segs[insert_at:] if not self._is_zone_seg(s, zid)]
+        return before + z_segs + after
+
+    def _merge_zone_segments(self, old_segs: list, new_segs: list, zid: str, ring_override):
+        rest = [s for s in new_segs if self._is_non_edge_seg(s)]
+        if ring_override is not None:
+            z_segs = _ring_override_segments(ring_override, zid) + rest
+        elif self.active_phase in ("furniture", "stripe", "done"):
+            z_segs = [s for s in old_segs if self._is_zone_seg(s, zid) and s[2] in _EDGE_PHS] + rest
+        else:
+            z_segs = new_segs
+        return self._replace_zone_segs(old_segs, z_segs, zid) if (z_segs or new_segs) else old_segs
+
+    def _update_zone_preview_and_total(self, zone_plans: list, z_idx: int, new_zp: dict, ring_override: list = None):
+        if ring_override is not None:
+            new_zp["edge_waypoints"] = list(ring_override)
+        zone_plans[z_idx] = new_zp
+        lp = self.mgr.last_preview
+        if not isinstance(lp, dict):
+            return
+        if isinstance(lp.get("zone_plans"), list) and len(lp["zone_plans"]) == len(zone_plans):
+            lp["zone_plans"][z_idx] = new_zp
+        zid = new_zp.get("zone_id")
+        if zid and isinstance(lp.get("segments"), list):
+            lp["segments"] = self._merge_zone_segments(lp["segments"], list(new_zp.get("_segments") or []), zid, ring_override)
+
+    @staticmethod
+    def _advance_after_skipped_corner(ring: list, target_idx: int) -> int:
+        nxt = target_idx + 1
+        if target_idx < len(ring) and ring[target_idx].get("corner") in ("inside", "outside"):
+            while nxt < len(ring) and (ring[nxt].get("action") in ("reverse", "rotate") or ring[nxt].get("phase") == "edge_reengage"):
+                nxt += 1
+        return nxt
+
+    @staticmethod
+    def _is_reengage_drive(wp: dict) -> bool:
+        return wp.get("phase") == "edge_reengage" and wp.get("action", "drive") == "drive"
+
+    @staticmethod
+    def _merge_reengage_goal(ring: list, idx: int) -> tuple:
+        if not MissionReplanMixin._is_reengage_drive(ring[idx]):
+            return idx, None
+        j = idx
+        while j < len(ring) and MissionReplanMixin._is_reengage_drive(ring[j]):
+            j += 1
+        if j < len(ring) and ring[j].get("phase") == "edge" and ring[j].get("action", "drive") == "drive":
+            return j, [(float(w["x"]), float(w["y"])) for w in ring[idx:j]]
+        target_idx = j - 1
+        return target_idx, ([(float(w["x"]), float(w["y"])) for w in ring[idx:target_idx]] or None)
+
+    def _wp_hits_diff(self, wps: list, mode: str, rad_m: float, min_hits: int) -> bool:
+        try:
+            diff = _load_live_diff(mode)
+            if diff is None:
+                return False
+            h = diff.shape[0]
+            res = float(self.mgr.meta["resolution"])
+            ox, oy = float(self.mgr.meta["origin"][0]), float(self.mgr.meta["origin"][1])
+            rad = max(2, int(round(rad_m / max(1e-6, res))))
+            for wp in wps:
+                col = int(round((float(wp["x"]) - ox) / res))
+                row = (h - 1) - int(round((float(wp["y"]) - oy) / res))
+                if _count_disk_hits(diff, row, col, rad, limit=min_hits) >= min_hits:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _waypoint_blocked_by_live_env(self, wp: dict, clearance_m: float = 0.18) -> bool:
+        return bool(wp) and self._wp_hits_diff([wp], "added", float(clearance_m), 1)
+
+    def _should_retry_edge_waypoint_via_live_map(self, target_wp: dict, nav_status: str, driver_last_error: str) -> bool:
+        if not target_wp or nav_status in ("done:4", "cancelled", "fault"):
+            return False
+        if self._edge_waypoints_blocked_by_live_env([target_wp]) or self._waypoint_blocked_by_live_env(target_wp, clearance_m=0.15):
+            return False
+        err_l = str(driver_last_error or "").lower()
+        return not any(m in err_l for m in _UNREACHABLE_MARKERS)
+
+    def _edge_waypoints_blocked_by_live_env(self, wps: list) -> bool:
+        return bool(wps) and self._wp_hits_diff(wps, "added", 0.10, 1)
+
+    def _edge_waypoints_opened_by_live_env(self, wps: list) -> bool:
+        return bool(wps) and self._wp_hits_diff(wps, "cleared", 0.35, 6)
+
+    @staticmethod
+    def _is_closed_ring(wps: list) -> bool:
+        return len(wps) >= 2 and math.hypot(wps[0]["x"] - wps[-1]["x"], wps[0]["y"] - wps[-1]["y"]) < 0.20
+
+    @staticmethod
+    def _tail_too_short(tail: list, rem_old: int) -> bool:
+        return (not tail) or (rem_old >= 8 and len(tail) < max(6, int(rem_old * 0.35)))
+
+    @staticmethod
+    def _splice_mid_edge_replan(ring: list, ei: int, new_edge: list, anchor: tuple, ring_end_xy: tuple, max_extra_wps: int = 35) -> list:
+        """Slice a mid-edge replanned loop from anchor to the original loop end without restarting or truncating."""
+        if not new_edge or ei >= len(ring):
+            return []
+        closed = MissionReplanMixin._is_closed_ring(new_edge)
+        open_new = list(new_edge[:-1]) if (closed and len(new_edge) > 2) else list(new_edge)
+        start_k = _pick_splice_start(open_new, anchor)
+        cyc = (open_new[start_k:] + open_new[:start_k] + [open_new[start_k]]) if closed else list(open_new[start_k:])
+        if closed and math.hypot(cyc[0]["x"] - anchor[0], cyc[0]["y"] - anchor[1]) > 0.80:
+            return []
+        rem_old = max(1, len(ring) - ei)
+        rem_frac = rem_old / max(1, len(ring))
+        tail = _slice_splice_tail(cyc, open_new, rem_frac, closed, ring_end_xy)
+        if MissionReplanMixin._tail_too_short(tail, rem_old):
+            return []
+        max_tail = rem_old + max(0, int(max_extra_wps))
+        if closed:
+            return tail if _closed_tail_valid(tail, ring[ei:], len(open_new), rem_frac, max_tail) else []
+        return tail[:max_tail]

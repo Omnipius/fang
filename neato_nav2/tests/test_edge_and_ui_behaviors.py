@@ -214,7 +214,7 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         self.assertEqual(lr_stripes_after, [[[9, 9], [9, 8], "stripe", "lr", 1]])
 
     def test_ui_phase_rank_prevents_early_hide_and_orphaned_uturns(self):
-        with open(os.path.join(APP_DIR, "web_status.py"), encoding="utf-8") as fh:
+        with open(os.path.join(APP_DIR, "static", "app.js"), encoding="utf-8") as fh:
             src = fh.read()
         self.assertIn("function segPhaseRank(ph)", src)
         self.assertIn("if (ph === 'furniture' || ph === 'furniture_rev' || ph === 'furniture_reengage' || ph === 'transit_furniture') return 1;", src)
