@@ -78,9 +78,11 @@ def _collapse_stairsteps(merged: list, mask: np.ndarray, mode: str, passes: int)
         idx = 0
         while idx < len(merged) and len(merged) >= 6:
             if _should_collapse_step(merged, idx, mask, mode):
-                merged.pop((idx + 1) % len(merged))
-                if idx < len(merged):
-                    merged.pop(idx)
+                i1, i2 = idx, (idx + 1) % len(merged)
+                for j in sorted((i1, i2), reverse=True):
+                    merged.pop(j)
+                if i2 < i1:
+                    idx = max(0, idx - 1)
                 changed = True
                 continue
             idx += 1
@@ -126,9 +128,10 @@ def _build_inward_lines(simp: list, inside_shift_cells: float, mask: np.ndarray)
     return lines
 
 
-def _intersect_shifted_lines(lines: list, mask: np.ndarray) -> list:
+def _intersect_shifted_lines(lines: list, mask: np.ndarray, total_in: float = 0.76) -> list:
     h, w = mask.shape
     ln = len(lines)
+    miter_lim = min(3.5, 2.2 * max(0.5, float(total_in)))
     out_rc = []
     for i in range(ln):
         p1x, p1y, u1x, u1y = lines[i][:4]
@@ -138,7 +141,7 @@ def _intersect_shifted_lines(lines: list, mask: np.ndarray) -> list:
         if abs(det) > 0.35:
             t1 = ((p2x - p1x) * (-u2y) - (p2y - p1y) * (-u2x)) / det
             ix, iy = p1x + t1 * u1x, p1y + t1 * u1y
-            if math.hypot(ix - st2x, iy - st2y) <= 1.35:
+            if math.hypot(ix - st2x, iy - st2y) <= miter_lim:
                 cr, cc = round(iy - 0.5, 3), round(ix - 0.5, 3)
         ir, ic = min(h - 1, max(0, int(round(cr)))), min(w - 1, max(0, int(round(cc))))
         if not mask[ir, ic]:
@@ -184,25 +187,25 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
     lines = _build_inward_lines(simp, inside_shift_cells, mask)
     if len(lines) < 3:
         return []
-    return _enforce_ring_winding(_intersect_shifted_lines(lines, mask), want_ccw)
+    return _enforce_ring_winding(_intersect_shifted_lines(lines, mask, total_in=0.5 + inside_shift_cells), want_ccw)
 
 
-def _best_dmap_neighborhood(dist_map: np.ndarray, ri: int, ci: int) -> float:
+def _best_dmap_neighborhood(dist_map: np.ndarray, ri: int, ci: int, mask: np.ndarray = None) -> float:
     dh, dw = dist_map.shape
     best_g = float("inf")
-    for dr in (-2, -1, 0, 1, 2):
+    for dr in (-1, 0, 1):
         nr = ri + dr
         if 0 <= nr < dh:
-            for dc in (-2, -1, 0, 1, 2):
+            for dc in (-1, 0, 1):
                 nc = ci + dc
-                if 0 <= nc < dw:
+                if 0 <= nc < dw and (mask is None or bool(mask[nr, nc])):
                     val = float(dist_map[nr, nc])
                     if val < best_g:
                         best_g = val
     return best_g
 
 
-def _rotate_closed_loop(loop_rc: list, ref_rc: tuple, dist_map: np.ndarray = None) -> list:
+def _rotate_closed_loop(loop_rc: list, ref_rc: tuple, dist_map: np.ndarray = None, mask: np.ndarray = None) -> list:
     if not loop_rc or len(loop_rc) < 3:
         return list(loop_rc)
     closed = math.hypot(loop_rc[0][0] - loop_rc[-1][0], loop_rc[0][1] - loop_rc[-1][1]) < 1.0
@@ -212,7 +215,7 @@ def _rotate_closed_loop(loop_rc: list, ref_rc: tuple, dist_map: np.ndarray = Non
         best_i = min(
             range(len(ring)),
             key=lambda i: (
-                _best_dmap_neighborhood(dist_map, int(round(ring[i][0])), int(round(ring[i][1]))),
+                _best_dmap_neighborhood(dist_map, int(round(ring[i][0])), int(round(ring[i][1])), mask=mask),
                 (ring[i][0] - sr) ** 2 + (ring[i][1] - sc) ** 2,
             ),
         )
@@ -231,7 +234,7 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: fl
         return []
     polys.sort(key=len, reverse=True)
     loop = _clean_orthogonal_ring_rc(polys[0], inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False)
-    return _rotate_closed_loop(loop, start_rc, dist_map=dist_map) if loop else []
+    return _rotate_closed_loop(loop, start_rc, dist_map=dist_map, mask=mask) if loop else []
 
 
 def _flood_holes_from_seeds(holes: np.ndarray, seeds_mask: np.ndarray) -> np.ndarray:

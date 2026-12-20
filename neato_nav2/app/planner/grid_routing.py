@@ -44,17 +44,20 @@ def _disk_erosion(mask: np.ndarray, radius_cells: float) -> np.ndarray:
 
 
 def _box_erosion(mask: np.ndarray, radius_cells: int) -> np.ndarray:
-    """Erode a boolean 2D grid by a Chebyshev square structuring element (preserves crisp 90-deg corners)."""
+    """Erode a boolean 2D grid by a separable Chebyshev square (preserves crisp 90-deg corners)."""
     r = int(radius_cells)
     if r <= 0:
         return mask.copy()
     h, w = mask.shape
-    padded = np.pad(mask, r, mode="constant", constant_values=False)
-    eroded = np.ones((h, w), dtype=bool)
+    pad_v = np.pad(mask, ((r, r), (0, 0)), mode="constant", constant_values=False)
+    vert = np.ones((h, w), dtype=bool)
     for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            eroded &= padded[r + dy : r + dy + h, r + dx : r + dx + w]
-    return eroded
+        vert &= pad_v[r + dy : r + dy + h, :]
+    pad_h = np.pad(vert, ((0, 0), (r, r)), mode="constant", constant_values=False)
+    out = np.ones((h, w), dtype=bool)
+    for dx in range(-r, r + 1):
+        out &= pad_h[:, r + dx : r + dx + w]
+    return out
 
 
 def _disk_dilation(mask: np.ndarray, radius_cells: float) -> np.ndarray:
@@ -278,12 +281,12 @@ def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
         return [fs, fg]
     s, g = _nearest_true_rc(mask, start_rc), _nearest_true_rc(mask, goal_rc)
     if s is None or g is None:
-        return [fs, fg]
+        return []
     if s == g:
         return [fs, (float(s[0]), float(s[1])), fg]
     raw = [s, g] if _line_clear_on_mask(mask, s, g) else _astar_grid_path(mask, s, g)
     if not raw:
-        return [fs, fg]
+        return []
     pulled = _string_pull(mask, raw)
     if len(pulled) >= 3:
         pulled = list(reversed(_string_pull(mask, list(reversed(pulled)))))
@@ -385,10 +388,12 @@ def _sample_obs_dist_m(obs_dist_m: np.ndarray, res: float, ox: float, oy: float,
     cf = (float(wx) - ox) / res
     rf = (h - 1) - (float(wy) - oy) / res
     r0, c0 = int(math.floor(rf)), int(math.floor(cf))
+    if rf < -0.5 or rf > h - 0.5 or cf < -0.5 or cf > w - 0.5:
+        return 0.0
     if r0 < 0 or r0 >= h - 1 or c0 < 0 or c0 >= w - 1:
         rr = min(h - 1, max(0, int(round(rf))))
         cc = min(w - 1, max(0, int(round(cf))))
-        return float(obs_dist_m[rr, cc]) if (0 <= rr < h and 0 <= cc < w) else 0.0
+        return float(obs_dist_m[rr, cc])
     fr, fc = rf - r0, cf - c0
     d00, d01 = float(obs_dist_m[r0, c0]), float(obs_dist_m[r0, c0 + 1])
     d10, d11 = float(obs_dist_m[r0 + 1, c0]), float(obs_dist_m[r0 + 1, c0 + 1])

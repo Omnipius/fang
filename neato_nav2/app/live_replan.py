@@ -19,7 +19,7 @@ def _point_is_cleaned(tracker, bx: float, by: float, radius_cells: int) -> bool:
     return bool(np.any(tracker.grid[r0:r1, c0:c1]))
 
 
-def segment_cleaned_fraction(pts: list, tracker, radius_cells: int = 2) -> float:
+def segment_cleaned_fraction(pts: list, tracker, radius_cells: int = 1) -> float:
     """Fraction of polyline sampled every 0.10 m covered in tracker.grid."""
     if tracker is None or not pts:
         return 0.0
@@ -54,7 +54,7 @@ def _rotate_loop_to_nearest_uncleaned(fl: list, tracker, cur_xy: tuple) -> list:
     uncleaned_idxs = [
         i for i, w in enumerate(open_fl)
         if w.get("action", "drive") == "drive"
-        and not _point_is_cleaned(tracker, float(w["x"]), float(w["y"]), 2)
+        and not _point_is_cleaned(tracker, float(w["x"]), float(w["y"]), 1)
     ]
     if not uncleaned_idxs:
         return list(fl)
@@ -111,28 +111,66 @@ def _flush_on_jump(runs: list, cur: list) -> list:
     return []
 
 
+def _should_break_run(wp: dict, last_drive, last_run_id, jump_m: float) -> bool:
+    wp_rid = wp.get("run_id")
+    if wp_rid is not None and last_run_id is not None and wp_rid != last_run_id:
+        return True
+    if wp.get("action") == "rotate" or last_drive is None:
+        return False
+    return math.hypot(float(wp["x"]) - float(last_drive["x"]), float(wp["y"]) - float(last_drive["y"])) > jump_m
+
+
 def _split_stripe_runs(stripes: list, jump_m: float = 1.20) -> list:
-    runs = []
-    cur = []
-    last_drive = None
+    runs, cur = [], []
+    last_drive = last_run_id = None
     for wp in stripes:
-        is_rot = wp.get("action") == "rotate"
         if wp.get("phase") == "transit_stripe":
             if cur:
                 runs.append(cur)
                 cur = []
             runs.append([wp])
-            last_drive = None
+            last_drive = last_run_id = None
             continue
-        if (not is_rot) and last_drive is not None:
-            if math.hypot(float(wp["x"]) - float(last_drive["x"]), float(wp["y"]) - float(last_drive["y"])) > jump_m:
-                cur = _flush_on_jump(runs, cur)
+        if _should_break_run(wp, last_drive, last_run_id, jump_m):
+            cur = _flush_on_jump(runs, cur)
+            last_drive = None
         cur.append(wp)
-        if not is_rot:
+        if wp.get("action") != "rotate":
             last_drive = wp
+        if wp.get("run_id") is not None:
+            last_run_id = wp["run_id"]
     if cur:
         runs.append(cur)
     return runs
+
+
+def _group_uncleaned_arcs(edge_wps: list, tracker, radius_cells: int) -> list:
+    arcs, cur = [], []
+    for wp in edge_wps:
+        is_clean = wp.get("action", "drive") == "drive" and _point_is_cleaned(tracker, float(wp["x"]), float(wp["y"]), radius_cells)
+        if is_clean:
+            if cur:
+                arcs.append(cur)
+                cur = []
+        else:
+            cur.append(wp)
+    if cur:
+        arcs.append(cur)
+    return arcs
+
+
+def filter_uncleaned_edge_arcs(
+    edge_wps: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.70, radius_cells: int = 1
+) -> list:
+    """Extract contiguous uncleaned drive arcs from a room edge loop, ordered nearest-first."""
+    if not edge_wps or tracker is None:
+        return []
+    kept = []
+    for arc in _group_uncleaned_arcs(edge_wps, tracker, radius_cells):
+        drives = [w for w in arc if w.get("action", "drive") == "drive"]
+        if len(drives) >= 2 and segment_cleaned_fraction(drives, tracker, radius_cells=radius_cells) < cleaned_thresh:
+            kept.append(arc)
+    return _greedy_order_sequences(kept, cur_xy)
 
 
 def filter_uncleaned_stripes(
@@ -171,7 +209,9 @@ def _point_in_poly_mask(xs: np.ndarray, ys: np.ndarray, poly: list) -> np.ndarra
     return inside
 
 
-def _cleared_in_expanded_zone(cleared: np.ndarray, poly: list, meta: dict, pad_cells: int = 8) -> int:
+def _cleared_in_expanded_zone(
+    cleared: np.ndarray, poly: list, meta: dict, pad_cells: int = 8, tracker=None
+) -> int:
     h, w = cleared.shape
     res = float(meta["resolution"])
     ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
@@ -184,13 +224,21 @@ def _cleared_in_expanded_zone(cleared: np.ndarray, poly: list, meta: dict, pad_c
     if r0 >= r1 or c0 >= c1:
         return 0
     sub = cleared[r0:r1, c0:c1]
-    return int(np.sum(sub))
+    if not np.any(sub):
+        return 0
+    if tracker is not None and getattr(tracker, "grid", None) is not None and tracker.grid.shape == cleared.shape:
+        sub = sub & (~tracker.grid[r0:r1, c0:c1])
+        if not np.any(sub):
+            return 0
+    rs_g, cs_g = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
+    in_poly = _point_in_poly_mask(ox + cs_g * res, oy + (h - 1 - rs_g) * res, poly)
+    return int(np.sum(sub & in_poly))
 
 
 def zone_has_newly_opened_floor(
-    map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, min_cells: int = 6
+    map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, min_cells: int = 6, tracker=None
 ) -> bool:
-    """True if live_env_pgm has >= min_cells newly cleared cells inside/near zone_poly."""
+    """True if live_env_pgm has >= min_cells uncleaned newly cleared cells inside zone_poly."""
     if not zone_poly or not meta or not os.path.exists(map_pgm) or not os.path.exists(live_env_pgm):
         return False
     try:
@@ -205,6 +253,6 @@ def zone_has_newly_opened_floor(
         cleared = (base_arr < 230) & (live_arr >= 230)
         if not np.any(cleared):
             return False
-        return _cleared_in_expanded_zone(cleared, zone_poly, meta, pad_cells=8) >= min_cells
+        return _cleared_in_expanded_zone(cleared, zone_poly, meta, pad_cells=8, tracker=tracker) >= min_cells
     except Exception:
         return False

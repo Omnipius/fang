@@ -197,10 +197,9 @@ def _stamp_leg_cluster(legs_mask: np.ndarray, inner_occ: list):
 
 
 def _classify_single_blob(unk_pts: list, occ_pts: list, near_ext: np.ndarray, nested_mask: np.ndarray, legs_mask: np.ndarray) -> tuple:
-    is_solid = len(unk_pts) + len(occ_pts) >= 60 and not any(near_ext[y, x] for y, x in occ_pts)
-    if len(unk_pts) >= 20 or is_solid:
-        pts = unk_pts if len(unk_pts) >= 20 else occ_pts
-        return (1 if _stamp_nested_blob(nested_mask, pts) else 0), 0
+    all_pts = unk_pts + occ_pts
+    if len(unk_pts) >= 12 or len(all_pts) >= 12:
+        return (1 if _stamp_nested_blob(nested_mask, all_pts) else 0), 0
     if len(occ_pts) >= 2:
         inner_occ = [(cy, cx) for cy, cx in occ_pts if not near_ext[cy, cx]]
         if len(inner_occ) >= 2:
@@ -240,16 +239,21 @@ def _open_ajar_doors(floor_env_clean: np.ndarray, env_poly0: list, resolution: f
     return _morph(_morph(opened, 1, False, True), 1, False, False), len(wedges)
 
 
+def _scale_poly_2x(poly: list) -> list:
+    return [(int(round(px * 2)), int(round(py * 2))) for px, py in poly]
+
+
 def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray) -> tuple:
-    clean_im = Image.new("L", (w, h), 205)
+    # Rasterize pixel-corner polygons at 2x scale and sample odd indices (cell centers) to avoid +1 px SE shift/bloat.
+    clean_im = Image.new("L", (w * 2, h * 2), 205)
     draw = ImageDraw.Draw(clean_im)
     if len(outer_poly) >= 3:
-        draw.polygon(outer_poly, fill=254)
+        draw.polygon(_scale_poly_2x(outer_poly), fill=254)
     for fp in _trace_boundary_polygons(nested_mask):
-        sfp = _regularize_poly(fp, eps=1.2, tol_deg=20.0)
+        sfp = _regularize_poly(fp, eps=0.70, tol_deg=20.0)
         if len(sfp) >= 3:
-            draw.polygon(sfp, fill=205)
-    nav_arr = np.array(clean_im, dtype=np.uint8)
+            draw.polygon(_scale_poly_2x(sfp), fill=205)
+    nav_arr = np.array(clean_im, dtype=np.uint8)[1::2, 1::2].copy()
     nav_free = nav_arr == 254
     nav_arr[(~nav_free) & _morph(nav_free, 1, False, True)] = 0
     display_arr = nav_arr.copy()
@@ -260,7 +264,7 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
 def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tuple:
     """Reconstruct crisp enclosed navigation map plus visual display map with furniture legs."""
     h, w = arr.shape
-    free, occ, unk = arr >= 230, arr < 50, (arr >= 100) & (arr < 230)
+    free, occ, unk = arr >= 230, arr < 100, (arr >= 100) & (arr < 230)
     free_before = int(np.count_nonzero(free))
     base_stats = {
         "nested_furniture_count": 0, "leg_clusters": 0, "ajar_doors_opened": 0,
@@ -278,7 +282,7 @@ def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tup
     env_polys0.sort(key=len, reverse=True)
     floor_env, doors_opened = _open_ajar_doors(floor_env, env_polys0[0], resolution)
     env_polys = sorted(_trace_boundary_polygons(floor_env), key=len, reverse=True)
-    outer_poly = _regularize_poly(env_polys[0], eps=1.15, tol_deg=20.0)
+    outer_poly = _regularize_poly(env_polys[0], eps=0.70, tol_deg=20.0)
     diag_edges = sum(
         1 for i in range(len(outer_poly))
         if outer_poly[i][0] != outer_poly[(i + 1) % len(outer_poly)][0]

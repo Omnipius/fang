@@ -54,9 +54,13 @@ def _best_pocket_angle(comp: list, angles: list) -> float:
     dc_m, dr_m = cc_arr - float(np.mean(cc_arr)), cr_arr - float(np.mean(cr_arr))
     cov_xx, cov_yy, cov_xy = float(np.dot(dc_m, dc_m)), float(np.dot(dr_m, dr_m)), float(np.dot(dc_m, dr_m))
     cand_angles = list(angles)
-    if (cov_xx + cov_yy) > 1e-3:
-        th_pca = 0.5 * math.atan2(2.0 * cov_xy, cov_xx - cov_yy)
-        cand_angles.extend([th_pca, th_pca + 0.5 * math.pi])
+    trace = cov_xx + cov_yy
+    if trace > 1e-3:
+        disc = math.sqrt(max(0.0, (cov_xx - cov_yy) ** 2 + 4.0 * cov_xy * cov_xy))
+        lam1, lam2 = 0.5 * (trace + disc), 0.5 * (trace - disc)
+        if lam1 >= 2.5 * max(1e-6, lam2):
+            th_pca = 0.5 * math.atan2(2.0 * cov_xy, cov_xx - cov_yy)
+            cand_angles.extend([th_pca, th_pca + 0.5 * math.pi])
     return max(cand_angles, key=lambda th: float(np.ptp(cc_arr * math.cos(th) + cr_arr * math.sin(th))))
 
 
@@ -89,10 +93,15 @@ def _order_pairs_dijkstra(picked: list, nav_mask: np.ndarray, start_rc: tuple, r
 
 
 def _pocket_v_vals(v_min: float, v_max: float, step_c: float) -> list:
-    if v_max - v_min <= 4.5:
+    span = v_max - v_min
+    if span <= max(4.5, 0.75 * step_c):
         return [0.5 * (v_min + v_max)]
-    n_l = max(2, int(math.ceil((v_max - v_min) / step_c)))
-    return [v_min + i * (v_max - v_min) / float(n_l - 1) for i in range(n_l)]
+    inset = min(1.0, 0.20 * step_c)
+    va, vb = v_min + inset, v_max - inset
+    if vb <= va + 1e-6:
+        return [0.5 * (v_min + v_max)]
+    n_l = max(2, int(math.ceil((vb - va) / step_c)) + 1)
+    return [va + i * (vb - va) / float(n_l - 1) for i in range(n_l)]
 
 
 def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray, min_gain: int):
@@ -121,7 +130,7 @@ def _pocket_sweeps_for_comp(comp: list, pocket_nav: np.ndarray, comp_mask: np.nd
     v_proj, u_proj = cc_arr * vx + cr_arr * vy, cc_arr * ux + cr_arr * uy
     v_vals = _pocket_v_vals(float(v_proj.min()), float(v_proj.max()), step_c)
     u_s = np.arange(int(math.floor(float(u_proj.min()))) - 2, int(math.ceil(float(u_proj.max()))) + 3, 1.0)
-    min_gain = 6 if len(comp) >= 12 else 8
+    min_gain = min(6, max(3, len(comp) // 2))
     picked = []
     for v0 in v_vals:
         cs, rs = np.rint(u_s * ux + v0 * vx).astype(int), np.rint(u_s * uy + v0 * vy).astype(int)

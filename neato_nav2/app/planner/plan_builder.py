@@ -58,8 +58,19 @@ def _empty_plan() -> dict:
     }
 
 
-def _zone_entry_dist(z: dict, dmap, edge_safe, safe_leg, alcove_by_zid, order_rc, w, h, res, ox, oy):
-    z_m = _rasterize_polygon(z["polygon"], w, h, res, ox, oy) | alcove_by_zid.get(z.get("id"), False)
+def _get_zone_mask(z: dict, ctx: dict) -> np.ndarray:
+    zid = z.get("id")
+    cache = ctx["zone_masks"]
+    if zid in cache:
+        return cache[zid]
+    zm = _rasterize_polygon(z["polygon"], ctx["w"], ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]) | ctx["alcove_by_zid"].get(zid, False)
+    cache[zid] = zm
+    return zm
+
+
+def _zone_entry_dist(z: dict, dmap, edge_safe, safe_leg, ctx: dict, order_rc):
+    z_m = _get_zone_mask(z, ctx)
+    w, h, res, ox, oy = ctx["w"], ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
     zm = edge_safe & z_m
     if not np.any(zm):
         zm = safe_leg & z_m
@@ -72,12 +83,12 @@ def _zone_entry_dist(z: dict, dmap, edge_safe, safe_leg, alcove_by_zid, order_rc
     return (float(dists[mi]) if math.isfinite(dists[mi]) else 1e8), (int(zr[mi]), int(zc[mi]))
 
 
-def _order_zones(selected_zones: list, edge_safe, safe_leg, alcove_by_zid, start_rc, w, h, res, ox, oy) -> list:
+def _order_zones(selected_zones: list, edge_safe, safe_leg, ctx: dict, start_rc) -> list:
     remaining, ordered, order_rc = list(selected_zones), [], start_rc
     while remaining:
         dmap = _dijkstra_dist_map(edge_safe, order_rc)
         best = min(
-            ((*_zone_entry_dist(z, dmap, edge_safe, safe_leg, alcove_by_zid, order_rc, w, h, res, ox, oy), zi) for zi, z in enumerate(remaining)),
+            ((*_zone_entry_dist(z, dmap, edge_safe, safe_leg, ctx, order_rc), zi) for zi, z in enumerate(remaining)),
             key=lambda item: item[0],
         )
         ordered.append(remaining.pop(best[2]))
@@ -87,14 +98,18 @@ def _order_zones(selected_zones: list, edge_safe, safe_leg, alcove_by_zid, start
 
 def _to_world_wps(pts_list: list, h: int, res: float, ox: float, oy: float) -> list:
     out_wps = []
-    for idx, (rr, cc, zid, zname, phase) in enumerate(pts_list):
+    for idx, item in enumerate(pts_list):
+        rr, cc, zid, zname, phase = item[:5]
         wx, wy = round(ox + cc * res, 3), round(oy + (h - 1 - rr) * res, 3)
         if idx + 1 < len(pts_list):
             nrr, ncc = pts_list[idx + 1][0], pts_list[idx + 1][1]
             yaw = round(math.atan2(oy + (h - 1 - nrr) * res - wy, ox + ncc * res - wx), 3)
         else:
             yaw = out_wps[-1]["yaw"] if out_wps else 0.0
-        out_wps.append({"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": phase})
+        wp = {"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": phase}
+        if len(item) >= 6 and item[5] is not None:
+            wp["run_id"] = item[5]
+        out_wps.append(wp)
     return out_wps
 
 
@@ -225,16 +240,15 @@ def _compute_pocket_nav(perimeter_pass: bool, edge_cleanable: np.ndarray, cleana
 def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict) -> list:
     raw_world = _annotate_edge_corners(_to_world_wps(pts, ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]), ctx["inside_backup_m"], ctx["outside_backup_max_m"])
     expanded = _expand_kinematic_edge_waypoints(raw_world, z_obs_dist, ctx["solid_obs"], ctx["edge_safe"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["kin"])
-    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=None, res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"])
+    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=ctx["edge_safe"], res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"])
 
 
 def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
-    z_mask = _rasterize_polygon(z["polygon"], ctx["w"], ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]) | ctx["alcove_by_zid"].get(z.get("id"), False)
+    z_mask = _get_zone_mask(z, ctx)
     cleanable = ctx["safe"] & z_mask
-    ec_raw = _box_erosion(ctx["free_solid"] & z_mask, ctx["edge_box_r"]) & ctx["edge_safe_rect"]
-    edge_cleanable = _keep_reachable_component(ec_raw, ctx["start_rc"]) if np.any(ec_raw) else (_box_erosion(ctx["free_solid"] & z_mask, ctx["edge_box_r"]) & ctx["edge_safe_walls"])
-    if not np.any(edge_cleanable):
-        edge_cleanable = ctx["edge_safe_walls"] & z_mask
+    # Use globally eroded edge masks so virtual zone dividers never create fake 10-12 cm seams or drop halves.
+    ec_raw = ctx["edge_safe_rect"] & z_mask
+    edge_cleanable = ec_raw if np.any(ec_raw) else (ctx["edge_safe_walls"] & z_mask)
     inset = max(1, int(round(ctx["lane_spacing_m"] / ctx["res"])) - 1)
     stripe_cleanable = (_box_erosion(edge_cleanable, inset) & cleanable) if (ctx["perimeter_pass"] and np.any(edge_cleanable)) else cleanable
     return z_mask, cleanable, edge_cleanable, stripe_cleanable
@@ -280,13 +294,24 @@ def _plan_zone_sweeps(z: dict, cleanable, edge_cleanable, stripe_cleanable, z_ed
         sweep_info["num_runs"] += len(pocket_runs)
         sweep_info["u_turns"] += len(pocket_runs) if ordered_runs else max(0, len(pocket_runs) - 1)
         ordered_runs.extend(pocket_runs)
-    z_stripe_pts = [pt for a_pt, b_pt in ordered_runs for pt in ((a_pt[0], a_pt[1], z["id"], z["name"], "stripe"), (b_pt[0], b_pt[1], z["id"], z["name"], "stripe"))]
+    z_stripe_pts = []
+    prev_end = None
+    for ri, (a_pt, b_pt) in enumerate(ordered_runs):
+        if prev_end is not None:
+            jump_cells = math.hypot(a_pt[0] - prev_end[0], a_pt[1] - prev_end[1])
+            if jump_cells > max(22.0, 1.85 * ctx["lane_step"]) or not _line_clear_on_mask(ctx["safe"], prev_end, a_pt):
+                z_stripe_pts.append((a_pt[0], a_pt[1], z["id"], z["name"], "transit_stripe", ri))
+        z_stripe_pts.append((a_pt[0], a_pt[1], z["id"], z["name"], "stripe", ri))
+        z_stripe_pts.append((b_pt[0], b_pt[1], z["id"], z["name"], "stripe", ri))
+        prev_end = b_pt
     return z_stripe_pts, sweep_info, (z_stripe_pts[-1][:2] if z_stripe_pts else cur_rc)
 
 
 def _emit_zone_paths(z: dict, z_mask, z_edge, floops, z_stripe_pts, state: dict, ctx: dict) -> tuple:
     h, w, res, ox, oy = ctx["h"], ctx["w"], ctx["res"], ctx["ox"], ctx["oy"]
-    z_obs_dist = np.maximum(0.0, (_distance_from_obstacles(ctx["raw_obs"] | (~z_mask), max_dist=12.0) - 0.5) * res)
+    zr, zc = np.where(z_mask)
+    roi = (max(0, int(zr.min()) - 16), min(h - 1, int(zr.max()) + 16), max(0, int(zc.min()) - 16), min(w - 1, int(zc.max()) + 16)) if len(zr) else None
+    z_obs_dist = np.maximum(0.0, (_distance_from_obstacles(ctx["raw_obs"], bound_box=roi, max_dist=12.0) - 0.5) * res)
     edge_world = _expand_and_subdivide_edge(z_edge, z_obs_dist, ctx)
     floop_world = [_expand_and_subdivide_edge(fl, z_obs_dist, ctx) for fl in floops]
     stripe_world = _subdivide_waypoints_max_step(
@@ -328,29 +353,43 @@ def _build_single_zone(z: dict, state: dict, ctx: dict):
     }
 
 
-def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, leg_clearance_m, live_env_pgm, all_zones, kin):
+def _load_keepout_and_legs(arr, static_free, keepout_pgm: str, display_pgm: str) -> tuple:
+    keepout_obs = np.zeros_like(static_free, dtype=bool)
+    legs_occ = np.zeros_like(static_free, dtype=bool)
+    if keepout_pgm and os.path.exists(keepout_pgm):
+        with Image.open(keepout_pgm) as kim:
+            ko = np.array(kim.convert("L"))
+        if ko.shape == arr.shape:
+            keepout_obs = ko < 230
+    if display_pgm and os.path.exists(display_pgm):
+        with Image.open(display_pgm) as dim:
+            da = np.array(dim.convert("L"))
+        if da.shape == arr.shape:
+            legs_occ = static_free & (da < 100)
+    return keepout_obs, legs_occ
+
+
+def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, edge_clearance_m, display_pgm, leg_clearance_m, live_env_pgm, all_zones, kin):
     d_front_x, d_half_w = float(kin.get("d_front_x", NEATO_FRONT_X)), float(kin.get("d_half_w", NEATO_HALF_W))
     d_corner_swing_r = math.hypot(d_front_x, d_half_w)
-    wall_offset_m = d_half_w + 0.020
+    wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
     with Image.open(map_pgm) as im:
         arr = np.array(im.convert("L"))
     h, w = arr.shape
     static_free = arr >= 230
+    keepout_obs, legs_occ = _load_keepout_and_legs(arr, static_free, keepout_pgm, display_pgm)
     env_path = live_env_pgm if live_env_pgm is not None else os.path.join(os.path.dirname(map_pgm), "map_live_plan.pgm")
-    free, wall_occ, legs_occ, cleared_live = _merge_live_env(arr, static_free.copy(), arr < 100, np.zeros_like(static_free, dtype=bool), env_path)
-    if os.path.exists(keepout_pgm):
-        with Image.open(keepout_pgm) as kim:
-            ko = np.array(kim.convert("L"))
-        if ko.shape == arr.shape:
-            free = free & (ko >= 230)
-    alcove_by_zid = _expand_alcoves_by_zone(cleared_live & (~static_free) & free, list(all_zones) if all_zones else list(selected_zones), w, h, res, ox, oy)
+    free, wall_occ, legs_occ, cleared_live = _merge_live_env(arr, static_free.copy(), arr < 100, legs_occ, env_path)
+    alcove_by_zid = _expand_alcoves_by_zone(cleared_live & (~static_free) & free & (~keepout_obs), list(all_zones) if all_zones else list(selected_zones), w, h, res, ox, oy)
     edge_box_r = max(1, int(math.floor((wall_offset_m / res) - 0.5)))
     leg_cells = max(1.0, max(float(leg_clearance_m), d_half_w + 0.052) / res)
     start_rc = (h - 1 - int(round((float(start_xy[1]) - oy) / res)), int(round((float(start_xy[0]) - ox) / res)))
-    raw_obs = ~free
-    solid_obs, small_obs = _split_solid_and_small_obs(raw_obs, legs_occ, res)
-    free_solid = ~solid_obs
+    # Keep physical obstacles separate from virtual keepouts so wall_right is never True on a keepout edge.
+    phys_obs = ~free
+    solid_obs, small_obs = _split_solid_and_small_obs(phys_obs, legs_occ, res)
+    raw_obs = phys_obs | keepout_obs
+    free_solid = (~solid_obs) & (~keepout_obs)
     safe_walls = _keep_reachable_component(_disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res)))), start_rc)
     edge_safe_walls = _keep_reachable_component(_box_erosion(free_solid, edge_box_r), start_rc)
     leg_blocked = _disk_dilation(small_obs, leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
@@ -368,7 +407,7 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
         "edge_safe": _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc),
         "edge_safe_rect": _keep_reachable_component(edge_safe_walls & (~edge_leg_blocked), start_rc),
         "safe_leg": _keep_reachable_component(safe_walls & (~leg_blocked), start_rc),
-        "alcove_by_zid": alcove_by_zid,
+        "alcove_by_zid": alcove_by_zid, "zone_masks": {},
     }
 
 
@@ -392,8 +431,8 @@ def plan_coverage(
     if not selected_zones:
         return _empty_plan()
     kin = kin_loader() if kin_loader else {}
-    ctx = _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, leg_clearance_m, live_env_pgm, all_zones, kin)
-    ordered_zones = _order_zones(selected_zones, ctx["edge_safe"], ctx["safe_leg"], ctx["alcove_by_zid"], ctx["start_rc"], ctx["w"], ctx["h"], ctx["res"], ctx["ox"], ctx["oy"])
+    ctx = _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, edge_clearance_m, display_pgm, leg_clearance_m, live_env_pgm, all_zones, kin)
+    ordered_zones = _order_zones(selected_zones, ctx["edge_safe"], ctx["safe_leg"], ctx, ctx["start_rc"])
     state = {
         "segments": [], "stripe_wps_all": [], "edge_count_all": 0, "total_runs": 0, "total_turns": 0,
         "total_furniture_loops": 0, "total_cleanable_cells": 0, "est_len": 0.0, "transit_len": 0.0,

@@ -80,8 +80,11 @@ def _trim_run_endpoints(rs, cs, a: int, b: int, leg_blocked):
 
 
 def _compute_lane_v_vals(v_min: float, v_max: float, lane_step: int) -> list:
+    span = v_max - v_min
+    if span < 0.75 * float(lane_step):
+        return [0.5 * (v_min + v_max)]
     inset = min(0.8, 0.20 * float(lane_step))
-    if (v_max - v_min) <= 2.0 * inset + 1e-6:
+    if span <= 2.0 * inset + 1e-6:
         return [0.5 * (v_min + v_max)]
     va, vb = v_min + inset, v_max - inset
     n_lanes = max(2, int(math.ceil((vb - va) / float(lane_step))) + 1)
@@ -136,15 +139,23 @@ def _prune_stub_outer_lanes(lane_runs: list) -> tuple:
     return _summarize_lane_runs(lane_runs)
 
 
+def _pair_los_ok(safe_nav: np.ndarray, prev: dict, run: dict) -> bool:
+    pm = (0.5 * (prev["p0"][0] + prev["p1"][0]), 0.5 * (prev["p0"][1] + prev["p1"][1]))
+    rm = (0.5 * (run["p0"][0] + run["p1"][0]), 0.5 * (run["p0"][1] + run["p1"][1]))
+    if not _line_clear_on_mask(safe_nav, pm, rm):
+        return False
+    direct = _line_clear_on_mask(safe_nav, prev["p0"], run["p0"]) and _line_clear_on_mask(safe_nav, prev["p1"], run["p1"])
+    crossed = _line_clear_on_mask(safe_nav, prev["p0"], run["p1"]) and _line_clear_on_mask(safe_nav, prev["p1"], run["p0"])
+    return direct or crossed
+
+
 def _match_lane_to_cells(open_cells: list, cur_lane: list, safe_nav: np.ndarray) -> tuple:
     cell_matches = {ci: [] for ci in range(len(open_cells))}
     run_matches = {ri: [] for ri in range(len(cur_lane))}
     for ci, cell in enumerate(open_cells):
         prev = cell[-1]
-        pm = (0.5 * (prev["p0"][0] + prev["p1"][0]), 0.5 * (prev["p0"][1] + prev["p1"][1]))
         for ri, run in enumerate(cur_lane):
-            rm = (0.5 * (run["p0"][0] + run["p1"][0]), 0.5 * (run["p0"][1] + run["p1"][1]))
-            if min(prev["u_b"], run["u_b"]) >= max(prev["u_a"], run["u_a"]) - 2.0 and _line_clear_on_mask(safe_nav, pm, rm):
+            if min(prev["u_b"], run["u_b"]) >= max(prev["u_a"], run["u_a"]) - 2.0 and _pair_los_ok(safe_nav, prev, run):
                 cell_matches[ci].append(ri)
                 run_matches[ri].append(ci)
     return cell_matches, run_matches
@@ -197,6 +208,20 @@ def _endpoint_dist(dmap, h: int, w: int, ep: tuple, cur_rc: tuple) -> float:
     return math.hypot(ep[0] - cur_rc[0], ep[1] - cur_rc[1]) + (25.0 if dmap is not None else 0.0)
 
 
+def _pick_next_cell(remaining: list, dmap, h: int, w: int, cur_rc: tuple, cur_lane_idx) -> tuple:
+    best_choice, best_cost = None, 1e12
+    for ci, cell in enumerate(remaining):
+        for seq in (cell, list(reversed(cell))):
+            first = seq[0]
+            lane_pen = 0.0 if cur_lane_idx is None else 2.2 * abs(first["lane_idx"] - cur_lane_idx)
+            for init_rev in (False, True):
+                ep = first["p1"] if init_rev else first["p0"]
+                cost = _endpoint_dist(dmap, h, w, ep, cur_rc) + lane_pen
+                if cost < best_cost:
+                    best_cost, best_choice = cost, (ci, seq, init_rev)
+    return best_choice
+
+
 def _order_boustrophedon_cells(done_cells: list, safe_nav: np.ndarray, start_rc: tuple, roi: tuple) -> tuple:
     h, w = safe_nav.shape
     remaining = list(done_cells)
@@ -204,21 +229,15 @@ def _order_boustrophedon_cells(done_cells: list, safe_nav: np.ndarray, start_rc:
     ordered_runs, jump_len = [], 0.0
     while remaining:
         dmap = _cell_dijkstra_map(remaining, cur_rc, safe_nav, roi)
-        best_choice, best_cost = None, 1e12
-        for ci, cell in enumerate(remaining):
-            for seq in (cell, list(reversed(cell))):
-                first = seq[0]
-                for init_rev in (False, True):
-                    ep = first["p1"] if init_rev else first["p0"]
-                    cost = _endpoint_dist(dmap, h, w, ep, cur_rc) + (0.0 if cur_lane_idx is None else 2.2 * abs(first["lane_idx"] - cur_lane_idx))
-                    if cost < best_cost:
-                        best_cost, best_choice = cost, (ci, seq, init_rev)
-        ci, seq, cur_rev = best_choice
+        ci, seq, cur_rev = _pick_next_cell(remaining, dmap, h, w, cur_rc, cur_lane_idx)
         remaining.pop(ci)
-        for run in seq:
+        for ri_in_seq, run in enumerate(seq):
             a_pt, b_pt = (run["p1"], run["p0"]) if cur_rev else (run["p0"], run["p1"])
             if ordered_runs:
-                jump_len += math.hypot(a_pt[0] - ordered_runs[-1][1][0], a_pt[1] - ordered_runs[-1][1][1])
+                if ri_in_seq == 0 and dmap is not None:
+                    jump_len += _endpoint_dist(dmap, h, w, a_pt, cur_rc)
+                else:
+                    jump_len += math.hypot(a_pt[0] - ordered_runs[-1][1][0], a_pt[1] - ordered_runs[-1][1][1])
             ordered_runs.append((a_pt, b_pt))
             cur_rc, cur_lane_idx, cur_rev = b_pt, run["lane_idx"], not cur_rev
     return ordered_runs, jump_len
@@ -242,13 +261,9 @@ def _plan_stripes_for_angle(
     u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
     v_vals = _compute_lane_v_vals(float(v_proj.min()), float(v_proj.max()), lane_step)
     u_samples = np.arange(int(math.floor(float(u_proj.min()))), int(math.ceil(float(u_proj.max()))) + 1, 1.0)
-    lane_runs, num_runs, covered_cells, run_len_sum = [], 0, 0, 0.0
-    for min_cells in (8, 6, 4, 3):
-        lane_runs, num_runs, covered_cells, run_len_sum = _extract_runs_for_min_cells(
-            cleanable, ux, uy, vx, vy, v_vals, u_samples, min_cells, leg_blocked
-        )
-        if num_runs > 0:
-            break
+    lane_runs, num_runs, covered_cells, run_len_sum = _extract_runs_for_min_cells(
+        cleanable, ux, uy, vx, vy, v_vals, u_samples, 3, leg_blocked
+    )
     if num_runs == 0:
         return _empty_stripes_result()
     lane_runs, num_runs, covered_cells, run_len_sum = _prune_stub_outer_lanes(lane_runs)

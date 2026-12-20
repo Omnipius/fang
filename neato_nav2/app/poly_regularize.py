@@ -24,18 +24,29 @@ def _collect_boundary_edges(mask: np.ndarray) -> dict:
     return edges
 
 
+def _pick_sharpest_right(prev: tuple, cur: tuple, cands: list) -> tuple:
+    vx, vy = cur[0] - prev[0], cur[1] - prev[1]
+    return max(
+        cands,
+        key=lambda p: math.atan2(
+            vx * (p[1] - cur[1]) - vy * (p[0] - cur[0]),
+            vx * (p[0] - cur[0]) + vy * (p[1] - cur[1]),
+        ),
+    )
+
+
 def _walk_edge_loop(edges: dict, used: set, start: tuple, n0: tuple) -> list:
     loop = [start]
-    cur = n0
+    prev, cur = start, n0
     used.add((start, n0))
     while cur != start:
         loop.append(cur)
         cands = [p for p in edges.get(cur, []) if (cur, p) not in used]
         if not cands:
             break
-        nxt = cands[0]
+        nxt = cands[0] if len(cands) == 1 else _pick_sharpest_right(prev, cur, cands)
         used.add((cur, nxt))
-        cur = nxt
+        prev, cur = cur, nxt
     return loop
 
 
@@ -151,9 +162,9 @@ def _snap_edge_hv(p: list, i: int, tol_deg: float):
         return
     adx, ady = abs(dx), abs(dy)
     ang = abs(math.degrees(math.atan2(dy, dx)))
-    if ang <= tol_deg or abs(ang - 180.0) <= tol_deg or (ady <= 2.3 and adx >= 2.2 * ady):
+    if ang <= tol_deg or abs(ang - 180.0) <= tol_deg or (ady <= 1.2 and adx >= 2.2 * ady):
         p[i][1] = p[j][1] = 0.5 * (p[i][1] + p[j][1])
-    elif abs(ang - 90.0) <= tol_deg or (adx <= 2.3 and ady >= 2.2 * adx):
+    elif abs(ang - 90.0) <= tol_deg or (adx <= 1.2 and ady >= 2.2 * adx):
         p[i][0] = p[j][0] = 0.5 * (p[i][0] + p[j][0])
 
 
@@ -183,10 +194,10 @@ def _is_axis_ripple(a, b, mids: list, along: int, perp: int) -> bool:
     d_perp = abs(b[perp] - a[perp])
     mid_perp = 0.5 * (a[perp] + b[perp])
     return (
-        d_perp <= 2.5
+        d_perp <= 1.2
         and 4.0 <= d_along <= 14.0
-        and _coord_span(mids, along) <= 6.0
-        and all(abs(m[perp] - mid_perp) <= 2.5 for m in mids)
+        and _coord_span(mids, along) <= 3.0
+        and all(abs(m[perp] - mid_perp) <= 1.2 for m in mids)
     )
 
 
@@ -252,7 +263,7 @@ def _square_diagonal_at(pts: list, i: int):
     n = len(pts)
     a, b = pts[i], pts[(i + 1) % n]
     seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
-    if _edge_axis(a, b) != "D" or seg_len > 9.0:
+    if _edge_axis(a, b) != "D" or seg_len > 3.5:
         return None
     ax_prev = _edge_axis(pts[(i - 1) % n], a)
     ax_next = _edge_axis(b, pts[(i + 2) % n])
@@ -260,7 +271,7 @@ def _square_diagonal_at(pts: list, i: int):
         return _square_hv_pair(pts, i, a, b, ax_prev)
     if ax_prev == ax_next and ax_prev in ("H", "V"):
         return _square_same_axis(pts, i, a, b, ax_prev)
-    if seg_len <= 6.5 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
+    if seg_len <= 3.0 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
         return _insert_corner_for_diag(pts, i, a, b, ax_prev, ax_next)
     return None
 
@@ -277,7 +288,7 @@ def _square_diagonals_pass(pts: list):
     return pts, False
 
 
-def _regularize_poly(orig_pts: list, eps: float = 1.15, tol_deg: float = 20.0) -> list:
+def _regularize_poly(orig_pts: list, eps: float = 0.70, tol_deg: float = 20.0) -> list:
     """Clean wall jitter while preserving valid long diagonals and curved/round shapes."""
     pts = [[float(x), float(y)] for x, y in _dp_simplify_closed(orig_pts, eps=eps)]
     if len(pts) < 4:

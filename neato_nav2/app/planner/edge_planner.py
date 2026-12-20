@@ -68,7 +68,7 @@ def _sample_inside_arc(px, py, bx, by, yaw_out, l_out, ctx: dict) -> list:
         return []
     sign_d = 1.0 if d0 >= 0.0 else -1.0
     arc_s_full = max(0.24, min(0.40, math.sqrt(max(0.0, 2.0 * lat_d - lat_d * lat_d))))
-    arc_s = min(arc_s_full, max(0.22, l_out - 0.04 - s0))
+    arc_s = min(arc_s_full, max(0.22, l_out - 0.08 - s0))
     r_arc = (arc_s * arc_s + lat_d * lat_d) / (2.0 * lat_d)
     if r_arc < 0.80:
         return []
@@ -202,6 +202,33 @@ def _corner_yaws(work_wps: list, i: int) -> tuple:
     return yaw_in, yaw_out, l_in, l_out
 
 
+def _start_closed_loop_mid_edge(work_wps: list) -> list:
+    if len(work_wps) < 4 or not work_wps[0].get("corner"):
+        return work_wps
+    ring = work_wps[:-1]
+    best_i = max(range(len(ring)), key=lambda i: math.hypot(ring[(i + 1) % len(ring)]["x"] - ring[i]["x"], ring[(i + 1) % len(ring)]["y"] - ring[i]["y"]))
+    a, b = ring[best_i], ring[(best_i + 1) % len(ring)]
+    yaw_ab = round(math.atan2(b["y"] - a["y"], b["x"] - a["x"]), 3)
+    mid = {
+        "x": round(0.5 * (float(a["x"]) + float(b["x"])), 3),
+        "y": round(0.5 * (float(a["y"]) + float(b["y"])), 3),
+        "yaw": yaw_ab,
+        "zone_id": a["zone_id"],
+        "zone_name": a["zone_name"],
+        "phase": a.get("phase", "edge"),
+        "action": "drive",
+    }
+    rotated = ring[best_i + 1 :] + ring[: best_i + 1]
+    return [mid] + rotated + [dict(mid)]
+
+
+def _close_expanded_loop(expanded: list, p_close: dict, yaw0: float, ctx: dict):
+    last_xy = expanded[-1]
+    d_cl = math.hypot(p_close["x"] - last_xy["x"], p_close["y"] - last_xy["y"])
+    close_yaw = math.atan2(p_close["y"] - last_xy["y"], p_close["x"] - last_xy["x"]) if d_cl > 1e-4 else yaw0
+    expanded.append(_mk_edge_wp(p_close, p_close["x"], p_close["y"], close_yaw, "edge", "drive", ctx))
+
+
 def _expand_kinematic_edge_waypoints(
     raw_wps: list,
     obs_dist_m: np.ndarray,
@@ -225,10 +252,10 @@ def _expand_kinematic_edge_waypoints(
         "d_rear_r": float(kin.get("d_rear_r", NEATO_REAR_R)),
     }
     closed = math.hypot(raw_wps[0]["x"] - raw_wps[-1]["x"], raw_wps[0]["y"] - raw_wps[-1]["y"]) < 0.08
-    work_wps = [dict(wp) for wp in raw_wps]
+    work_wps = _start_closed_loop_mid_edge([dict(wp) for wp in raw_wps]) if closed else [dict(wp) for wp in raw_wps]
     yaw0 = math.atan2(work_wps[1]["y"] - work_wps[0]["y"], work_wps[1]["x"] - work_wps[0]["x"])
     expanded = [_mk_edge_wp(work_wps[0], work_wps[0]["x"], work_wps[0]["y"], yaw0, "edge", "drive", ctx)]
-    end_idx = len(raw_wps) - 1 if closed else len(raw_wps)
+    end_idx = len(work_wps) - 1 if closed else len(work_wps)
     for i in range(1, end_idx):
         p_cur = work_wps[i]
         yaw_in, yaw_out, l_in, l_out = _corner_yaws(work_wps, i)
@@ -240,10 +267,7 @@ def _expand_kinematic_edge_waypoints(
         else:
             expanded.append(_mk_edge_wp(p_cur, p_cur["x"], p_cur["y"], yaw_in, "edge", "drive", ctx))
     if closed and expanded:
-        p_close, last_xy = raw_wps[-1], expanded[-1]
-        d_cl = math.hypot(p_close["x"] - last_xy["x"], p_close["y"] - last_xy["y"])
-        close_yaw = math.atan2(p_close["y"] - last_xy["y"], p_close["x"] - last_xy["x"]) if d_cl > 1e-4 else yaw0
-        expanded.append(_mk_edge_wp(p_close, p_close["x"], p_close["y"], close_yaw, "edge", "drive", ctx))
+        _close_expanded_loop(expanded, work_wps[-1], yaw0, ctx)
     return expanded
 
 
@@ -267,11 +291,14 @@ def _route_subdiv_points(px, py, cx, cy, nav_mask, res, ox, oy, h, w) -> list:
 
 
 def _make_mid_wp(mx, my, yaw, cur: dict, wr: bool) -> dict:
-    return {
+    out = {
         "x": round(mx, 3), "y": round(my, 3), "yaw": round(float(_wrap_angle(yaw)), 3),
         "zone_id": cur["zone_id"], "zone_name": cur["zone_name"],
         "phase": cur.get("phase", "edge"), "action": "drive", "mid_segment": True, "wall_right": wr,
     }
+    if "run_id" in cur:
+        out["run_id"] = cur["run_id"]
+    return out
 
 
 def _emit_subdiv_leg(out: list, p0, p1, cur: dict, max_step_m: float, add_end: bool, grid_args: tuple):
@@ -318,10 +345,10 @@ def _subdivide_waypoints_max_step(
             continue
         px, py = float(out[-1]["x"]), float(out[-1]["y"])
         cx, cy = float(cur["x"]), float(cur["y"])
-        if math.hypot(cx - px, cy - py) <= max_step_m + 1e-4:
+        pts_xy = _route_subdiv_points(px, py, cx, cy, nav_mask, res, ox, oy, h, w)
+        if len(pts_xy) <= 2 and math.hypot(cx - px, cy - py) <= max_step_m + 1e-4:
             out.append(cur)
             continue
-        pts_xy = _route_subdiv_points(px, py, cx, cy, nav_mask, res, ox, oy, h, w)
         last_yaw = float(cur.get("yaw", 0.0))
         for li in range(len(pts_xy) - 1):
             leg_yaw = _emit_subdiv_leg(out, pts_xy[li], pts_xy[li + 1], cur, max_step_m, li < len(pts_xy) - 2, grid_args)

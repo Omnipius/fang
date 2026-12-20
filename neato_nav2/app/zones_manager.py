@@ -3,10 +3,8 @@
 # Copyright (c) 2026 Omnipius
 """Persistent management of wall-to-wall room dividers and Keep-Out polygons."""
 
-from collections import deque
 import copy
 import json
-import math
 import os
 import re
 import threading
@@ -27,7 +25,9 @@ def _slugify(name: str, fallback: str = "zone") -> str:
 
 
 def _atomic_write_bytes(path: str, payload: bytes):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     with open(tmp, "wb") as f:
         f.write(payload)
@@ -243,6 +243,28 @@ class ZonesManager:
                 return entry
         return None
 
+    @staticmethod
+    def _default_room_anchor(target: dict) -> list:
+        if target.get("label_xy"):
+            return target["label_xy"]
+        poly = target.get("polygon") or []
+        if not poly:
+            return [0.0, 0.0]
+        return [round(sum(p[0] for p in poly) / len(poly), 3), round(sum(p[1] for p in poly) / len(poly), 3)]
+
+    def _sync_renamed_label(self, room_id: str, new_id: str, clean_name: str, color: str, target: dict):
+        labels = self.data.setdefault("room_labels", [])
+        lbl = self._find_by_id(labels, room_id)
+        if lbl is not None:
+            self._apply_rename_entry(lbl, new_id, clean_name, color)
+            return
+        labels.append({
+            "id": new_id,
+            "name": clean_name,
+            "color": target.get("color") or ROOM_PALETTE[0],
+            "anchor": self._default_room_anchor(target),
+        })
+
     def rename_room(self, room_id: str, new_name: str, color: str = None) -> dict:
         clean_name = (new_name or "").strip()
         if not clean_name:
@@ -255,9 +277,7 @@ class ZonesManager:
             if target is None:
                 raise KeyError(f"Room '{room_id}' not found")
             self._apply_rename_entry(target, new_id, clean_name, color)
-            lbl = self._find_by_id(self.data.get("room_labels") or [], room_id)
-            if lbl is not None:
-                self._apply_rename_entry(lbl, new_id, clean_name, color)
+            self._sync_renamed_label(room_id, new_id, clean_name, color, target)
             self._save_locked()
             return copy.deepcopy(target)
 
@@ -289,8 +309,10 @@ class ZonesManager:
                     draw.polygon(pts, fill=0, outline=0)
                     enabled_count += 1
 
-            os.makedirs(os.path.dirname(pgm_path), exist_ok=True)
-            tmp_pgm = f"{pgm_path}.tmp.{os.getpid()}.pgm"
+            parent = os.path.dirname(pgm_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_pgm = f"{pgm_path}.tmp.{os.getpid()}.{threading.get_ident()}.pgm"
             img.save(tmp_pgm, format="PPM")
             os.replace(tmp_pgm, pgm_path)
 

@@ -140,7 +140,7 @@ def _extend_endpoint(pt: tuple, prev_pt: tuple, main_free: np.ndarray, div_bases
         return pt
     ur, uc = dr / ll, dc / ll
     sr, sc = float(pt[0]), float(pt[1])
-    for _ in range(14):
+    for _ in range(30):
         rr, cc = int(round(sr)), int(round(sc))
         if not (0 <= rr < h and 0 <= cc < w) or not main_free[rr, cc]:
             break
@@ -173,7 +173,11 @@ def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -
         px_pts = [_w2rc(p[0], p[1], h, ox, oy, res) for p in pts]
         px_pts[0] = _extend_endpoint(px_pts[0], px_pts[1], main_free, div_bases, idx)
         px_pts[-1] = _extend_endpoint(px_pts[-1], px_pts[-2], main_free, div_bases, idx)
-        draw.line([(c, r) for r, c in px_pts], fill=255, width=2)
+        ext_pts = [(c, r) for r, c in px_pts]
+        draw.line(ext_pts, fill=255, width=2)
+        ext_img = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(ext_img).line(ext_pts, fill=255, width=2)
+        div_bases[idx] = np.array(ext_img, dtype=np.uint8) > 0
     return np.array(div_img, dtype=np.uint8) > 0
 
 
@@ -189,6 +193,15 @@ def _expand_room_labels(label_grid: np.ndarray, seeds: deque, main_free: np.ndar
                 seeds.append((ny, nx))
 
 
+def _is_boundary_cell(cy: int, cx: int, main_free: np.ndarray, label_grid: np.ndarray) -> bool:
+    h, w = main_free.shape
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        ny, nx = cy + dy, cx + dx
+        if 0 <= ny < h and 0 <= nx < w and main_free[ny, nx] and label_grid[ny, nx] == -1:
+            return True
+    return False
+
+
 def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray) -> tuple:
     h, w = main_free.shape
     vis = np.zeros((h, w), dtype=bool)
@@ -198,19 +211,21 @@ def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray) -> tu
         if not vis[y0, x0]:
             raw_comps.append(_bfs_4conn(part_floor, vis, y0, x0))
     label_grid = np.full((h, w), -1, dtype=np.int32)
-    seeds = deque()
-    large_count = 0
-    for comp in raw_comps:
-        if len(comp) >= 100:
-            for cy, cx in comp:
-                label_grid[cy, cx] = large_count
-                seeds.append((cy, cx))
-            large_count += 1
-    if large_count == 0:
+    large_comps = [c for c in raw_comps if len(c) >= 100]
+    if not large_comps:
         label_grid[main_free] = 0
         return label_grid, 1
+    for cid, comp in enumerate(large_comps):
+        for cy, cx in comp:
+            label_grid[cy, cx] = cid
+    seeds = deque(
+        (cy, cx)
+        for comp in large_comps
+        for cy, cx in comp
+        if _is_boundary_cell(cy, cx, main_free, label_grid)
+    )
     _expand_room_labels(label_grid, seeds, main_free)
-    return label_grid, large_count
+    return label_grid, len(large_comps)
 
 
 def _build_room_objects(label_grid: np.ndarray, large_count: int, meta: dict) -> list:

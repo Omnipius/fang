@@ -32,51 +32,54 @@ def _collect_comp_radius2(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int) -
     return comp
 
 
-def _solid_added_live(added_live: np.ndarray) -> np.ndarray:
+def _solid_added_live(added_live: np.ndarray) -> tuple:
     added_solid = np.zeros_like(added_live, dtype=bool)
+    added_small = np.zeros_like(added_live, dtype=bool)
     if not np.any(added_live):
-        return added_solid
+        return added_solid, added_small
     vis = np.zeros_like(added_live, dtype=bool)
     ay, ax = np.where(added_live)
     for r0, c0 in zip(ay.tolist(), ax.tolist()):
         if vis[r0, c0]:
             continue
         comp = _collect_comp_radius2(added_live, vis, r0, c0)
-        if len(comp) >= 6:
-            for rr, cc in comp:
-                added_solid[rr, cc] = True
-    return added_solid
+        dst = added_solid if len(comp) >= 6 else added_small
+        for rr, cc in comp:
+            dst[rr, cc] = True
+    return added_solid, added_small
 
 
-def _collect_hole_touch(new_holes: np.ndarray, touch_dil: np.ndarray, vis: np.ndarray, r0: int, c0: int):
+def _collect_hole_touch(new_holes: np.ndarray, touch_dil: np.ndarray, cleared_live: np.ndarray, vis: np.ndarray, r0: int, c0: int):
     h, w = new_holes.shape
-    comp, touches, q = [], False, deque([(r0, c0)])
+    comp, touches, has_cleared, q = [], False, False, deque([(r0, c0)])
     vis[r0, c0] = True
     while q:
         cr, cc = q.popleft()
         comp.append((cr, cc))
         touches = touches or bool(touch_dil[cr, cc])
+        has_cleared = has_cleared or bool(cleared_live[cr, cc])
         for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             nr, nc = cr + dr, cc + dc
             if 0 <= nr < h and 0 <= nc < w and new_holes[nr, nc] and not vis[nr, nc]:
                 vis[nr, nc] = True
                 q.append((nr, nc))
-    return comp, touches
+    return comp, touches and not has_cleared
 
 
-def _fill_holes_touching_live(wall_occ: np.ndarray, live_touch: np.ndarray) -> np.ndarray:
+def _fill_holes_touching_live(wall_occ: np.ndarray, live_touch: np.ndarray, cleared_live: np.ndarray = None) -> np.ndarray:
     new_holes = _solidify_live_obstacles(wall_occ, max_hole_cells=700) & (~wall_occ)
     filled = np.zeros_like(wall_occ, dtype=bool)
     if not np.any(new_holes):
         return filled
     touch_dil = _dilate8(live_touch, steps=2)
+    clr = cleared_live if cleared_live is not None else np.zeros_like(wall_occ, dtype=bool)
     vis = np.zeros_like(wall_occ, dtype=bool)
     hy, hx = np.where(new_holes)
     for r0, c0 in zip(hy.tolist(), hx.tolist()):
         if vis[r0, c0]:
             continue
-        comp, touches = _collect_hole_touch(new_holes, touch_dil, vis, r0, c0)
-        if touches:
+        comp, should_fill = _collect_hole_touch(new_holes, touch_dil, clr, vis, r0, c0)
+        if should_fill:
             for rr, cc in comp:
                 filled[rr, cc] = True
     return filled
@@ -91,18 +94,19 @@ def _merge_live_env(arr: np.ndarray, free: np.ndarray, wall_occ: np.ndarray, leg
             larr = np.array(eim.convert("L"))
     if larr.shape != arr.shape:
         return free, wall_occ, legs_occ, cleared_live
-    added_solid = _solid_added_live(free & (larr < 100))
+    added_solid, added_small = _solid_added_live(free & (larr < 100))
     cleared_live = ((arr < 230) | legs_occ) & (larr >= 230)
     revealed_wall = (arr >= 100) & (arr < 230) & (larr < 100)
-    free = (free & (~added_solid)) | cleared_live
+    free = (free & (~added_solid) & (~added_small)) | cleared_live
     wall_occ = (wall_occ | added_solid | revealed_wall) & (~cleared_live)
-    if np.any(added_solid) or np.any(cleared_live):
-        filled = _fill_holes_touching_live(wall_occ, added_solid | cleared_live)
+    legs_occ = (legs_occ | added_small) & (~cleared_live)
+    if np.any(added_solid):
+        filled = _fill_holes_touching_live(wall_occ, added_solid, cleared_live)
         if np.any(filled):
             wall_occ |= filled
             free &= (~filled)
             cleared_live &= (~filled)
-    return free, wall_occ, legs_occ & (~cleared_live), cleared_live
+    return free, wall_occ, legs_occ, cleared_live
 
 
 def _adj_to_mask(mask: np.ndarray, cr: int, cc: int) -> bool:
@@ -125,7 +129,7 @@ def _propagate_alcoves(expandable: np.ndarray, owner: np.ndarray, q_alc: deque):
     h, w = expandable.shape
     while q_alc:
         cr, cc, depth = q_alc.popleft()
-        if depth >= 25:
+        if depth >= 60:
             continue
         for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             nr, nc = cr + dr, cc + dc
