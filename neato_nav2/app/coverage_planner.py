@@ -2131,7 +2131,7 @@ def plan_coverage(
             if seg_len > 0.01:
                 segments.append([[x1, y1], [x2, y2], phase, zid, wp_seq])
                 est_len += seg_len
-                if phase == "transit":
+                if phase.startswith("transit"):
                     transit_len += seg_len
         prev_rc = b_rc
 
@@ -2331,7 +2331,7 @@ def plan_coverage(
             d_half_w=d_half_w,
         )
 
-        def _emit_kin_loop_segments(loop_wps: list):
+        def _emit_kin_loop_segments(loop_wps: list, phase_prefix: str = "edge", seq_offset: int = 0):
             nonlocal prev_rc, est_len
             if not loop_wps:
                 return
@@ -2340,7 +2340,8 @@ def plan_coverage(
                 (float(loop_wps[0]["x"]) - ox) / res,
             )
             if prev_rc is not None:
-                _emit_segment(prev_rc, first_rc, edge_safe, "transit", z["id"])
+                t_ph = "transit" if phase_prefix == "edge" else "transit_furniture"
+                _emit_segment(prev_rc, first_rc, edge_safe, t_ph, z["id"], seq_offset)
             else:
                 prev_rc = first_rc
             prev_xy = (float(loop_wps[0]["x"]), float(loop_wps[0]["y"]))
@@ -2349,25 +2350,56 @@ def plan_coverage(
                 nx, ny = float(wpt["x"]), float(wpt["y"])
                 seg_l = math.hypot(nx - prev_xy[0], ny - prev_xy[1])
                 if seg_l > 0.01:
-                    ph = str(wpt.get("phase") or "edge")
-                    segments.append([[round(prev_xy[0], 3), round(prev_xy[1], 3)], [round(nx, 3), round(ny, 3)], ph, z["id"], wi])
+                    raw_ph = str(wpt.get("phase") or "edge")
+                    if phase_prefix == "furniture":
+                        if raw_ph == "edge":
+                            ph = "furniture"
+                        elif raw_ph == "edge_rev":
+                            ph = "furniture_rev"
+                        elif raw_ph == "edge_reengage":
+                            ph = "furniture_reengage"
+                        else:
+                            ph = raw_ph
+                    else:
+                        ph = raw_ph
+                    segments.append([[round(prev_xy[0], 3), round(prev_xy[1], 3)], [round(nx, 3), round(ny, 3)], ph, z["id"], seq_offset + wi])
                     est_len += seg_l
                     prev_xy = (nx, ny)
                     prev_rc = ((h - 1) - (ny - oy) / res, (nx - ox) / res)
 
-        _emit_kin_loop_segments(edge_world)
+        _emit_kin_loop_segments(edge_world, "edge", 0)
+        f_seq_base = 0
         for flw in floop_world:
-            _emit_kin_loop_segments(flw)
+            _emit_kin_loop_segments(flw, "furniture", f_seq_base)
+            f_seq_base += len(flw)
 
-        for ri, (a_pt, b_pt) in enumerate(ordered_runs):
-            is_probe = ri >= len(ordered_runs) - len(leg_probes)
-            nav_m = safe_leg if is_probe else safe
+        if stripe_world:
+            s0_rc = (
+                (h - 1) - (float(stripe_world[0]["y"]) - oy) / res,
+                (float(stripe_world[0]["x"]) - ox) / res,
+            )
             if prev_rc is not None:
-                jump_d = math.hypot(a_pt[0] - prev_rc[0], a_pt[1] - prev_rc[1])
-                if jump_d > 0.25:
-                    j_phase = "transit" if (is_probe or jump_d > 1.85 * lane_step or not _line_clear_on_mask(nav_m, prev_rc, a_pt)) else "stripe"
-                    _emit_segment(prev_rc, a_pt, nav_m, j_phase, z["id"])
-            _emit_segment(a_pt, b_pt, nav_m, "stripe", z["id"], 2 * ri + 1)
+                _emit_segment(prev_rc, s0_rc, safe, "transit_stripe", z["id"], 0)
+            else:
+                prev_rc = s0_rc
+            for wi in range(1, len(stripe_world)):
+                wpt = stripe_world[wi]
+                if wpt.get("action") == "rotate":
+                    continue
+                w_rc = (
+                    (h - 1) - (float(wpt["y"]) - oy) / res,
+                    (float(wpt["x"]) - ox) / res,
+                )
+                jump_cells = math.hypot(w_rc[0] - prev_rc[0], w_rc[1] - prev_rc[1])
+                if jump_cells <= 0.25:
+                    prev_rc = w_rc
+                    continue
+                s_ph = (
+                    "transit_stripe"
+                    if (jump_cells > max(22.0, 1.85 * lane_step) or not _line_clear_on_mask(safe, prev_rc, w_rc))
+                    else "stripe"
+                )
+                _emit_segment(prev_rc, w_rc, safe, s_ph, z["id"], wi)
 
         edge_count_all += len(edge_world) + sum(len(fl) for fl in floop_world)
         stripe_wps_all.extend(stripe_world)

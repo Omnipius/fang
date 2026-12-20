@@ -1508,16 +1508,55 @@ class CleanMissionRunner:
                 all_zones=all_z,
             )
             zps = plan.get("zone_plans") or []
-            return zps[0] if zps else None
+            if zps:
+                zp = zps[0]
+                zp["_segments"] = [
+                    seg for seg in (plan.get("segments") or [])
+                    if len(seg) >= 4 and seg[3] == zid
+                ]
+                return zp
+            return None
         except Exception as exc:
             self.mgr.get_logger().warning(f"Live zone replan failed ({zid}): {exc}")
             return None
 
-    def _update_zone_preview_and_total(self, zone_plans: list, z_idx: int, new_zp: dict):
+    def _update_zone_preview_and_total(self, zone_plans: list, z_idx: int, new_zp: dict, ring_override: list = None):
+        if ring_override is not None:
+            new_zp["edge_waypoints"] = list(ring_override)
         zone_plans[z_idx] = new_zp
         lp = self.mgr.last_preview
         if isinstance(lp, dict) and isinstance(lp.get("zone_plans"), list) and len(lp["zone_plans"]) == len(zone_plans):
             lp["zone_plans"][z_idx] = new_zp
+        if isinstance(lp, dict) and isinstance(lp.get("segments"), list):
+            zid = new_zp.get("zone_id")
+            if zid:
+                edge_phs = ("edge", "edge_rev", "edge_reengage", "transit")
+                old_segs = lp["segments"]
+                new_segs = list(new_zp.get("_segments") or [])
+                if ring_override is not None:
+                    e_segs = []
+                    if ring_override:
+                        px, py = float(ring_override[0]["x"]), float(ring_override[0]["y"])
+                        for wi in range(1, len(ring_override)):
+                            wpt = ring_override[wi]
+                            nx, ny = float(wpt["x"]), float(wpt["y"])
+                            if math.hypot(nx - px, ny - py) > 0.01:
+                                e_segs.append([[round(px, 3), round(py, 3)], [round(nx, 3), round(ny, 3)], str(wpt.get("phase") or "edge"), zid, wi])
+                                px, py = nx, ny
+                    rest_segs = [seg for seg in new_segs if len(seg) >= 3 and seg[2] not in edge_phs]
+                    z_segs = e_segs + rest_segs
+                elif self.active_phase in ("furniture", "stripe", "done"):
+                    keep_e = [seg for seg in old_segs if len(seg) >= 4 and seg[3] == zid and seg[2] in edge_phs]
+                    rest_segs = [seg for seg in new_segs if len(seg) >= 3 and seg[2] not in edge_phs]
+                    z_segs = keep_e + rest_segs
+                else:
+                    z_segs = new_segs
+                if z_segs or new_segs:
+                    insert_at = next((i for i, seg in enumerate(old_segs) if len(seg) >= 4 and seg[3] == zid), len(old_segs))
+                    updated = [seg for seg in old_segs[:insert_at] if not (len(seg) >= 4 and seg[3] == zid)]
+                    updated.extend(z_segs)
+                    updated.extend(seg for seg in old_segs[insert_at:] if not (len(seg) >= 4 and seg[3] == zid))
+                    lp["segments"] = updated
 
     @staticmethod
     def _advance_after_skipped_corner(ring: list, target_idx: int) -> int:
@@ -2021,7 +2060,7 @@ class CleanMissionRunner:
                                                 ewp = ring[ei]
                                                 floops = new_zp.get("furniture_edge_waypoints") or []
                                                 stripes = new_zp.get("stripe_waypoints") or []
-                                                self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+                                                self._update_zone_preview_and_total(zone_plans, z_idx, new_zp, ring_override=ring)
                                                 with self.lock:
                                                     total_steps = max(
                                                         1,
@@ -2173,7 +2212,7 @@ class CleanMissionRunner:
                                                         ring = ring[:next_ei] + tail_sk
                                                         floops = new_zp_sk.get("furniture_edge_waypoints") or []
                                                         stripes = new_zp_sk.get("stripe_waypoints") or []
-                                                        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp_sk)
+                                                        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp_sk, ring_override=ring)
                                                         with self.lock:
                                                             total_steps = max(
                                                                 1,
@@ -2324,6 +2363,7 @@ class CleanMissionRunner:
                         timeout=4.0,
                     )
                     try:
+                        f_base = 0
                         for fl_idx, fl in enumerate(floops):
                             w_idx = 0
                             while w_idx < len(fl):
@@ -2375,6 +2415,8 @@ class CleanMissionRunner:
                                 step_done += 1
                                 with self.lock:
                                     self.wp_index = step_done
+                                    self.active_phase = "furniture"
+                                    self.phase_wp_seq = f_base + w_idx
                                     self.message = f"Edging {zname} furniture ({step_done}/{total_steps})"
                                 act = wpt.get("action")
                                 if act == "rotate":
@@ -2481,6 +2523,7 @@ class CleanMissionRunner:
                                         if not cm.get("success"):
                                             self.mgr.get_logger().warning(f"Furniture corner maneuver {target_wpt['corner']} note: {cm}")
                                     w_idx = target_w_idx + 1
+                            f_base += len(fl)
                     finally:
                         if self.mgr.is_running():
                             fr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
@@ -3279,6 +3322,13 @@ function drawPoly(poly, fill, stroke, dash=[]) {
   ctx.restore();
 }
 
+function segPhaseRank(ph) {
+  if (ph === 'edge' || ph === 'edge_rev' || ph === 'edge_reengage' || ph === 'transit') return 0;
+  if (ph === 'furniture' || ph === 'furniture_rev' || ph === 'furniture_reengage' || ph === 'transit_furniture') return 1;
+  if (ph === 'stripe' || ph === 'transit_stripe') return 2;
+  return -1;
+}
+
 function isSegCompleted(seg, m) {
   if (!m || !m.actual_path || !m.actual_path.length) return false;
   if (m.state === 'done') return true;
@@ -3287,11 +3337,15 @@ function isSegCompleted(seg, m) {
   const wseq = Number(seg[4] ?? -1);
   if (zid && Array.isArray(m.completed_zones) && m.completed_zones.includes(zid)) return true;
   if (zid && zid === m.active_zone_id) {
-    if (m.active_phase === 'done') return true;
-    if (ph === 'edge' && m.active_phase === 'stripe') return true;
-    if ((ph === 'edge_rev' || ph === 'edge_reengage') && m.active_phase === 'stripe') return true;
-    if (ph === 'transit' && m.active_phase === 'stripe' && wseq < 0) return true;
-    if ((ph === m.active_phase || (m.active_phase === 'edge' && (ph === 'edge_rev' || ph === 'edge_reengage'))) && wseq >= 0 && wseq < Number(m.phase_wp_seq || 0)) return true;
+    const actMap = { edge: 0, furniture: 1, stripe: 2, done: 3 };
+    const actRank = (m.active_phase in actMap) ? actMap[m.active_phase] : -1;
+    if (actRank < 0) return false;
+    if (actRank === 3) return true;
+    const segRank = segPhaseRank(ph);
+    if (segRank < 0) return false;
+    if (segRank < actRank) return true;
+    if (segRank > actRank) return false;
+    return (wseq >= 0) ? (wseq < Number(m.phase_wp_seq || 0)) : (Number(m.phase_wp_seq || 0) > 0);
   }
   return false;
 }
@@ -3341,11 +3395,19 @@ function draw() {
       if (isSegCompleted(seg, m)) continue;
       const [x1,y1] = worldToCanvas(seg[0][0], seg[0][1]);
       const [x2,y2] = worldToCanvas(seg[1][0], seg[1][1]);
-      const ph = seg[2];
-      ctx.setLineDash((ph === 'transit' || ph === 'edge_rev') ? [3,3] : []);
-      ctx.strokeStyle = (ph === 'edge') ? '#f59e0b' : (ph === 'edge_rev' ? '#fb923c' : (ph === 'edge_reengage' ? '#2dd4bf' : (ph === 'transit' ? '#64748b' : '#22d3ee')));
+      const ph = seg[2] || '';
+      ctx.setLineDash((ph.startsWith('transit') || ph.endsWith('_rev')) ? [3,3] : []);
+      ctx.strokeStyle = (ph === 'edge' || ph === 'furniture') ? '#f59e0b' : ((ph === 'edge_rev' || ph === 'furniture_rev') ? '#fb923c' : ((ph === 'edge_reengage' || ph === 'furniture_reengage') ? '#2dd4bf' : (ph.startsWith('transit') ? '#64748b' : '#22d3ee')));
       ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
     }
+    ctx.restore();
+  }
+  if (st.nav_state === 'navigating' && Array.isArray(s.active_nav_path) && s.active_nav_path.length >= 2) {
+    ctx.save();
+    ctx.setLineDash([5,3]); ctx.lineWidth = 2.0; ctx.strokeStyle = '#f472b6';
+    ctx.beginPath();
+    s.active_nav_path.forEach((pt, i) => { const [x,y] = worldToCanvas(pt[0], pt[1]); if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+    ctx.stroke();
     ctx.restore();
   }
   if (simPath && simPath.length >= 2) {

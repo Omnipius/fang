@@ -187,6 +187,7 @@ class NeatoDriver(Node):
         self._last_telem_ts = 0.0
         self.last_ranges = [float("inf")] * 360
         self.latest_scan_xy = []
+        self.active_nav_path = []
         self.vacuum_on = False
         self.brush_on = False
         self.vac_rpm = 0
@@ -571,6 +572,9 @@ class NeatoDriver(Node):
             ay = ty + st_tf * scan_ox + ct_tf * scan_oy
             ath = wrap_angle(tyaw + scan_oth)
             lx_off, ly_off = self._laser_offset()
+            vth_s = float(getattr(self, "vth", 0.0))
+            hz_s = max(2.0, float(getattr(self, "lds_hz", 5.0)))
+            do_deskew = abs(vth_s) > 0.03
             ca_s, sa_s = math.cos(ath), math.sin(ath)
             tx_s = ax + ca_s * lx_off - sa_s * ly_off
             ty_s = ay + sa_s * lx_off + ca_s * ly_off
@@ -578,8 +582,16 @@ class NeatoDriver(Node):
             for deg in range(0, 360, 3):
                 r = ranges[deg]
                 if 0.16 <= r <= 5.05:
-                    ang = ath + math.radians(deg)
-                    scan_xy.append([round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)])
+                    if do_deskew:
+                        ath_d = ath + vth_s * ((deg - 180.0) / 360.0) / hz_s
+                        cd, sd = math.cos(ath_d), math.sin(ath_d)
+                        tx_d = ax + cd * lx_off - sd * ly_off
+                        ty_d = ay + sd * lx_off + cd * ly_off
+                        ang = ath_d + math.radians(deg)
+                        scan_xy.append([round(tx_d + r * math.cos(ang), 3), round(ty_d + r * math.sin(ang), 3)])
+                    else:
+                        ang = ath + math.radians(deg)
+                        scan_xy.append([round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)])
             self.latest_scan_xy = scan_xy
             msg = LaserScan()
             msg.header.stamp = stamp
@@ -614,6 +626,7 @@ class NeatoDriver(Node):
             self.motion_tracker.record_event(ev, kind="esp")
             self.get_logger().info(f"ESP32 event: {ev}")
             if ev == "REACHED":
+                self.active_nav_path = []
                 self.reached_ev.set()
             elif ev == "MOVE_DONE":
                 self.move_done_ev.set()
@@ -883,6 +896,7 @@ class NeatoDriver(Node):
             "live_env_version": int(getattr(self, "_live_env_version", 0)),
             "live_env_added_cells": int(getattr(self, "_live_env_added_cells", 0)),
             "live_env_cleared_cells": int(getattr(self, "_live_env_cleared_cells", 0)),
+            "active_nav_path": list(getattr(self, "active_nav_path", [])),
         }
 
     def publish_status(self):
@@ -930,7 +944,14 @@ class NeatoDriver(Node):
             self._send_line(f"#TF {new_tx:.4f} {new_ty:.4f} {new_tyaw:.4f}")
 
         if reproject_scan:
-            ax, ay, ath = self.amcl_pose
+            scan_odom = getattr(self, "_last_scan_odom", None)
+            if scan_odom is not None:
+                sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
+                ax = new_tx + ct * sox - st * soy
+                ay = new_ty + st * sox + ct * soy
+                ath = wrap_angle(new_tyaw + soth)
+            else:
+                ax, ay, ath = x, y, yaw
             lx_off, ly_off = self._laser_offset()
             ca_s, sa_s = math.cos(ath), math.sin(ath)
             tx_s = ax + ca_s * lx_off - sa_s * ly_off
@@ -2600,6 +2621,7 @@ class NeatoDriver(Node):
         return (False, 0.0, 0)
 
     def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool):
+        self.active_nav_path = [[round(float(px), 3), round(float(py), 3)] for px, py in pts]
         pts_str = " ".join(f"{px:.3f},{py:.3f}" for px, py in pts)
         cmd = f"#PATH {1 if has_yaw else 0} {final_yaw:.4f} {pts_str}"
         ok = self._send_line(cmd)
@@ -2616,10 +2638,10 @@ class NeatoDriver(Node):
             pts = list(self._bumper_hits)
             for _, mx, my in getattr(self, "_confirmed_obstacles", []):
                 pts.append((0.0, mx, my))
-                pts.append((0.0, mx + 0.07, my))
-                pts.append((0.0, mx - 0.07, my))
-                pts.append((0.0, mx, my + 0.07))
-                pts.append((0.0, mx, my - 0.07))
+                pts.append((0.0, mx + 0.035, my))
+                pts.append((0.0, mx - 0.035, my))
+                pts.append((0.0, mx, my + 0.035))
+                pts.append((0.0, mx, my - 0.035))
         if not pts:
             return
         pc = PointCloud2()
@@ -4805,8 +4827,10 @@ class NeatoDriver(Node):
         if ls_xy is not None:
             ref_line = [ls_xy, goal_xy]
             cur_dev = self._point_to_polyline_dist(float(cur_xy[0]), float(cur_xy[1]), ref_line)
+            end_dev = self._point_to_polyline_dist(float(pts2[-1][0]), float(pts2[-1][1]), ref_line)
             max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
-            dev_ok = max_dev <= max(float(max_dev_m), cur_dev + 0.25)
+            extra_allow = 0.45 if (cur_dev > 0.25 and end_dev <= 0.15) else 0.25
+            dev_ok = max_dev <= max(float(max_dev_m), cur_dev + extra_allow)
         else:
             ref_line = [cur_xy, goal_xy]
             max_dev = max((self._point_to_polyline_dist(float(px), float(py), ref_line) for px, py in pts2), default=0.0)
@@ -4914,8 +4938,8 @@ class NeatoDriver(Node):
             rel_yaw = wrap_angle(float(self.amcl_pose[2]) - seg_yaw) if seg_yaw is not None else 0.0
             eff_rel_yaw = bl["wall_angle_rad"] if bl["has_wall"] else rel_yaw
             if is_front_corner:
-                c_min = math.radians(14.0 if lidar_overshot else (6.0 if (is_flat_wall or is_wall_prot) else 12.0))
-                c_max = math.radians(26.0 if lidar_overshot else (14.0 if on_mapped_wall else (16.0 if is_flat_wall else (18.0 if is_wall_prot else 26.0))))
+                c_min = math.radians(10.0 if (lidar_overshot and consec_collisions == 1) else (14.0 if lidar_overshot else (6.0 if (is_flat_wall or is_wall_prot) else 10.0)))
+                c_max = math.radians(16.0 if (lidar_overshot and consec_collisions == 1) else (22.0 if lidar_overshot else (14.0 if on_mapped_wall else (16.0 if is_flat_wall else (18.0 if is_wall_prot else 22.0)))))
                 if (bmask & 12) and not (bmask & 3):
                     into_wall = max(0.0, -eff_rel_yaw)
                     dyaw = max(c_min, min(c_max, into_wall + c_min))
@@ -4936,7 +4960,7 @@ class NeatoDriver(Node):
                 if is_flat_wall or is_wall_prot or wall_low_protrusion:
                     raw_back = 0.035 if into_wall > 0.12 else 0.030
                 else:
-                    raw_back = 0.060 if (lidar_overshot or into_wall > 0.12) else 0.050
+                    raw_back = 0.040 if (lidar_overshot and consec_collisions == 1) else (0.060 if (lidar_overshot or into_wall > 0.12) else 0.045)
                 back_m = -min(raw_back, max_back)
                 do_backup = abs(back_m) >= 0.010
             else:
@@ -4983,12 +5007,12 @@ class NeatoDriver(Node):
             if ls_xy:
                 if is_front_corner:
                     if lidar_overshot:
-                        hold_m = 0.50
-                        lat_mag = 0.085 if consec_collisions == 1 else 0.115
+                        hold_m = 0.28 if consec_collisions == 1 else 0.42
+                        lat_mag = 0.055 if consec_collisions == 1 else 0.085
                         if self.motion_profile == "edge":
-                            self._edge_hold_next_m = 0.55 if consec_collisions == 1 else 0.70
+                            self._edge_hold_next_m = 0.28 if consec_collisions == 1 else 0.45
                     elif wall_low_protrusion:
-                        hold_m = 0.65 if consec_collisions == 1 else 0.85
+                        hold_m = 0.40 if consec_collisions == 1 else 0.55
                         lat_mag = min(0.085, max(0.045, (bl["wall_gap_m"] + 0.022) if bl["has_wall"] else 0.055))
                         if self.motion_profile == "edge":
                             self._edge_hold_next_m = hold_m
@@ -5096,9 +5120,9 @@ class NeatoDriver(Node):
                 self._send_line("#STOP_WHEELS")
                 self.last_error = "Confirmed obstacle blocked edge waypoint"
                 return (GoalStatus.STATUS_ABORTED, None, False)
-            b_dist = min(0.095 if consec_collisions == 1 else 0.130, max_back)
+            b_dist = min(0.065 if consec_collisions == 1 else 0.095, max_back)
             if self.motion_profile == "edge":
-                self._edge_hold_next_m = 0.70
+                self._edge_hold_next_m = 0.38
             if consec_collisions >= 4 or ((consec_collisions >= 3 or local_tap_count >= 3) and self.motion_profile != "edge"):
                 self._escape_open_space(prefer_back=True)
             else:
@@ -5108,7 +5132,7 @@ class NeatoDriver(Node):
                     self._send_move_m(-b_dist, 0.06)
                     self._wait_motion_ev(self.move_done_ev, 3.5)
                 if (bmask & 6) in (2, 4):
-                    dyaw_co = math.radians(18.0 if (bmask & 4) else -18.0)
+                    dyaw_co = math.radians(14.0 if (bmask & 4) else -14.0)
                     self.rotate_done_ev.clear()
                     self.stalled_ev.clear()
                     self._send_line(f"#ROTATE_REL {dyaw_co:.4f}")
@@ -5675,15 +5699,27 @@ class NeatoDriver(Node):
                 elif (
                     ls_xy
                     and not pts_is_ideal_line
-                    and self.motion_profile == "clean"
-                    and recoveries == 0
-                    and dist_goal > 0.65
-                    and (now - last_evt_rejoin_guard) > 12.0
-                    and self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]) > thresh
+                    and (
+                        (
+                            self.motion_profile == "edge"
+                            and dist_goal > 0.35
+                            and (now - last_evt_rejoin_guard) > 2.5
+                            and self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]) > 0.08
+                        )
+                        or (
+                            self.motion_profile == "clean"
+                            and recoveries == 0
+                            and dist_goal > 0.65
+                            and (now - last_evt_rejoin_guard) > 12.0
+                            and self._point_to_polyline_dist(rx, ry, [ls_xy, (x, y)]) > thresh
+                        )
+                    )
                 ):
                     pts2 = self._build_stripe_line_path(ls_xy, (x, y))
                     if pts2:
-                        self.get_logger().info("Rejoining ideal stripe line")
+                        self.get_logger().info(
+                            "Rejoining ideal edge wall line" if self.motion_profile == "edge" else "Rejoining ideal stripe line"
+                        )
                         pts = pts2
                         pts_is_ideal_line = True
                         want_replan = True
@@ -5727,6 +5763,7 @@ class NeatoDriver(Node):
                     line_start=line_start,
                     via_points=via_points,
                 )
+                self.active_nav_path = []
                 if self.active_goal_id == gid:
                     self.nav_state = f"done:{st}"
 
@@ -5754,6 +5791,7 @@ class NeatoDriver(Node):
 
     def cancel_active_goal(self):
         self.goal_cancel_ev.set()
+        self.active_nav_path = []
         t = self.goal_thread
         if t and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
