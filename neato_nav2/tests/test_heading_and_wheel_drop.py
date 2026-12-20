@@ -267,6 +267,76 @@ class HeadingAndWheelDropTests(unittest.TestCase):
 
         self.assertEqual(fixes, [])
 
+    def test_dock_servo_backs_straight_in_without_micro_sidesteps(self):
+        drv = _make_stub_driver()
+        drv.dock_wall_target = 0.282
+        drv.dock_wall_yaw_ref = -0.117
+        drv.dock_staging_yaw = 0.0
+        drv.amcl_pose = [0.231, -0.035, -0.10]
+        drv.odom_x = 0.0
+        drv.odom_y = 0.0
+        drv.odom_th = 0.0
+        drv.ext_pwr = 0
+        drv.vext_v = 0.0
+        drv.dock_ev = threading.Event()
+        drv.dock_result = None
+        drv._wait_fresh_scan = lambda timeout=5.0: [1.0] * 360
+        drv._measure_dock_walls = lambda r: {
+            "d_wall": 0.335,
+            "wall_yaw": -0.160,
+            "d_back": 0.398,
+            "d_dock": 0.395,
+            "d_rear": 0.443,
+            "dock_notch": True,
+            "notch_deg": 189.0,
+            "notch_y_err": -0.003,
+            "dist_to_contacts": 0.327,
+            "fit_ok": True,
+            "right_n": 83,
+            "back_n": 20,
+        }
+        sent = []
+
+        def _send_ok(line):
+            sent.append(line)
+            if line.startswith("#DOCK_BACK"):
+                drv.dock_result = "DOCKED"
+                drv.ext_pwr = 1
+                drv.vext_v = 16.0
+                drv.dock_ev.set()
+            return True
+
+        drv._send_line = _send_ok
+        ok, attempts = drv._lidar_dock_servo()
+        self.assertTrue(ok)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith("#DOCK_BACK "))
+
+        # Half-open TCP fast-fail: #DOCK_BACK times out with zero odom movement
+        drv2 = _make_stub_driver()
+        drv2.dock_wall_target = 0.282
+        drv2.dock_wall_yaw_ref = -0.117
+        drv2.dock_staging_yaw = 0.0
+        drv2.amcl_pose = [0.231, -0.035, -0.10]
+        drv2.odom_x = 0.0
+        drv2.odom_y = 0.0
+        drv2.odom_th = 0.0
+        drv2.ext_pwr = 0
+        drv2.vext_v = 0.0
+        drv2.dock_ev = threading.Event()
+        drv2.dock_ev.wait = lambda timeout=35.0: False
+        drv2.dock_result = None
+        drv2._wait_fresh_scan = lambda timeout=5.0: [1.0] * 360
+        drv2._measure_dock_walls = drv._measure_dock_walls
+        sent2 = []
+        drv2._send_line = lambda line: (sent2.append(line), True)[1]
+        ok2, attempts2 = drv2._lidar_dock_servo()
+        self.assertFalse(ok2)
+        self.assertEqual(attempts2, 1)
+        self.assertEqual(len(sent2), 1)
+        self.assertTrue(sent2[0].startswith("#DOCK_BACK "))
+
 
 if __name__ == "__main__":
     unittest.main()
