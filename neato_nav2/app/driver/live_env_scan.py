@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Passive live-environment LIDAR log-odds updates, obstacle stamping, and static commit."""
+
+from contextlib import nullcontext
+import math
+import os
+import time
+
+import numpy as np
+from PIL import Image
+
+from furniture_map import commit_furniture_updates_to_static
+
+
+class LiveEnvScanMixin:
+    def _persist_live_env_unlocked(self, smap: dict):
+        _, pgm_p = self._env_paths()
+        os.makedirs(os.path.dirname(pgm_p), exist_ok=True)
+        rec_arr = getattr(self, "_env_reconciled_arr", None)
+        if rec_arr is not None and rec_arr.shape == (int(smap["h"]), int(smap["w"])):
+            out_arr = np.array(rec_arr, dtype=np.uint8, copy=True)
+        else:
+            arr = smap.get("arr")
+            if arr is None:
+                arr = np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)).astype(np.uint8)
+            out_arr = np.array(arr, dtype=np.uint8, copy=True)
+        out_arr[self._env_added_mask] = 0
+        out_arr[self._env_cleared_mask] = 254
+        tmp_pgm = f"{pgm_p}.tmp.{os.getpid()}.pgm"
+        Image.fromarray(out_arr, mode="L").save(tmp_pgm, format="PPM")
+        os.replace(tmp_pgm, pgm_p)
+        yaml_p = self._env_yaml_path()
+        res, ox, oy = float(smap.get("res", 0.05)), float(smap.get("ox", 0.0)), float(smap.get("oy", 0.0))
+        yaml_txt = (
+            f"image: {os.path.basename(pgm_p)}\nresolution: {res:.6f}\n"
+            f"origin: [{ox:.6f}, {oy:.6f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
+        )
+        tmp_yml = f"{yaml_p}.tmp.{os.getpid()}.yaml"
+        with open(tmp_yml, "w", encoding="utf-8") as yf:
+            yf.write(yaml_txt)
+        os.replace(tmp_yml, yaml_p)
+        self._live_plan_map_cache = None
+        self._live_plan_map_ver = -1
+
+    def _apply_scan_hit_log_odds(self, hr: np.ndarray, hc: np.ndarray, inb_h: np.ndarray, free: np.ndarray, h: int, w: int):
+        if not np.any(inb_h):
+            return
+        occ_st = getattr(self, "_env_occ_structural", None)
+        rev_unk = getattr(self, "_env_wall_unk", None)
+        wall_clr = getattr(self, "_env_wall_clearable", None)
+        cur_cleared = self._env_cleared_mask
+        wall_add_guard = self._dilate_8(occ_st & (~cur_cleared), 2) if (occ_st is not None and np.any(cur_cleared & occ_st)) else self._env_structural_mask
+        near_cleared_2 = self._dilate_8(cur_cleared, 2) if np.any(cur_cleared) else np.zeros((h, w), dtype=bool)
+        h_flat = np.unique(hr[inb_h] * w + hc[inb_h])
+        hr_u, hc_u = h_flat // w, h_flat % w
+        free_ok = free[hr_u, hc_u] & (~wall_add_guard[hr_u, hc_u])
+        ic_ok = self._env_interior_clearable[hr_u, hc_u] & (~self._env_structural_mask[hr_u, hc_u])
+        wall_restore_ok = (
+            (wall_clr[hr_u, hc_u] & occ_st[hr_u, hc_u] & (self._env_log_odds[hr_u, hc_u] < 0.0))
+            if (wall_clr is not None and occ_st is not None) else np.zeros_like(free_ok)
+        )
+        revealed_wall_ok = (rev_unk[hr_u, hc_u] & near_cleared_2[hr_u, hc_u]) if rev_unk is not None else np.zeros_like(free_ok)
+        keep_h = free_ok | ic_ok | wall_restore_ok | revealed_wall_ok
+        if np.any(keep_h):
+            hr_k, hc_k = hr_u[keep_h], hc_u[keep_h]
+            nv = self._env_log_odds[hr_k, hc_k] + 0.85
+            static_ic = (ic_ok[keep_h] & (~free[hr_k, hc_k])) | wall_restore_ok[keep_h]
+            self._env_log_odds[hr_k, hc_k] = np.where(static_ic, np.minimum(0.0, nv), nv)
+
+    def _ray_cells_inb(self, tx_s: float, ty_s: float, steps: np.ndarray, cs: np.ndarray, ss: np.ndarray, mask: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
+        if not np.any(mask):
+            return None, None
+        fx = (tx_s + steps[None, :] * cs[:, None])[mask]
+        fy = (ty_s + steps[None, :] * ss[:, None])[mask]
+        fc = np.rint((fx - ox) * inv_res).astype(np.int32)
+        fr = (h - 1) - np.rint((fy - oy) * inv_res).astype(np.int32)
+        inb = (fr >= 0) & (fr < h) & (fc >= 0) & (fc < w)
+        if not np.any(inb):
+            return None, None
+        flat = np.unique(fr[inb] * w + fc[inb])
+        return flat // w, flat % w
+
+    def _apply_scan_free_rays(self, tx_s: float, ty_s: float, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray, hit_backs_alcove: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
+        steps = np.arange(0.22, float(np.max(rs)), 0.05, dtype=np.float32)
+        if steps.size == 0:
+            return
+        fr_u, fc_u = self._ray_cells_inb(tx_s, ty_s, steps, cs, ss, steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.12), ox, oy, inv_res, h, w)
+        if fr_u is not None:
+            decay = np.where(self._env_log_odds[fr_u, fc_u] > 0.0, 0.55, np.where(self._env_interior_clearable[fr_u, fc_u], 0.45, 0.0))
+            nz = decay > 0.0
+            if np.any(nz):
+                self._env_log_odds[fr_u[nz], fc_u[nz]] -= decay[nz]
+        mask_ic = (steps[None, :] > np.maximum(0.22, rs[:, None] - 0.12)) & (steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.05))
+        fri_u, fci_u = self._ray_cells_inb(tx_s, ty_s, steps, cs, ss, mask_ic, ox, oy, inv_res, h, w)
+        if fri_u is not None:
+            ic_hit = self._env_interior_clearable[fri_u, fci_u]
+            if np.any(ic_hit):
+                self._env_log_odds[fri_u[ic_hit], fci_u[ic_hit]] -= 0.45
+        self._apply_wall_alcove_decay(tx_s, ty_s, steps, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w)
+
+    def _apply_wall_alcove_decay(self, tx_s: float, ty_s: float, steps: np.ndarray, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray, hit_backs_alcove: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
+        wall_clr, occ_st = getattr(self, "_env_wall_clearable", None), getattr(self, "_env_occ_structural", None)
+        if wall_clr is None or occ_st is None:
+            return
+        for r_min, margin, is_occ in ((0.42, 0.20, True), (0.30, 0.08, False)):
+            sel = (rs >= r_min) & (rs <= 2.20) & hit_backs_alcove
+            if not np.any(sel):
+                continue
+            fr_u, fc_u = self._ray_cells_inb(tx_s, ty_s, steps, cs[sel], ss[sel], steps[None, :] <= (rs[sel, None] - margin), ox, oy, inv_res, h, w)
+            if fr_u is None:
+                continue
+            occ_match = occ_st[fr_u, fc_u] if is_occ else (~occ_st[fr_u, fc_u])
+            keep = wall_clr[fr_u, fc_u] & occ_match & (self._env_log_odds[fr_u, fc_u] <= 0.0)
+            if np.any(keep):
+                self._env_log_odds[fr_u[keep], fc_u[keep]] -= 0.30
+
+    def _nav2_live_sync_due(self, now_m: float, last_sync: float) -> bool:
+        return (
+            int(getattr(self, "_live_env_version", 0)) > int(getattr(self, "_nav2_live_map_ver", -1))
+            and (now_m - last_sync) >= 15.0
+            and os.path.exists(self._env_yaml_path())
+        )
+
+    def _maybe_persist_live_env(self, smap: dict, free: np.ndarray, force_save: bool) -> bool:
+        new_added, new_cleared = self._compute_live_env_masks(free)
+        diff_n = int(np.sum(new_added != self._env_added_mask) + np.sum(new_cleared != self._env_cleared_mask))
+        now_m = time.monotonic()
+        last_sync = float(getattr(self, "_env_last_nav2_sync_ts", 0.0))
+        want_save = (diff_n >= 6) or (force_save and diff_n >= 1)
+        interval_ok = force_save or (now_m - float(getattr(self, "_env_last_save_ts", 0.0))) >= 15.0
+        if want_save and interval_ok:
+            self._env_added_mask, self._env_cleared_mask = new_added, new_cleared
+            self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(new_added)), int(np.sum(new_cleared))
+            self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+            self._env_last_save_ts = now_m
+            try:
+                self._persist_live_env_unlocked(smap)
+                if force_save or (now_m - last_sync) >= 15.0:
+                    self._env_last_nav2_sync_ts = now_m
+                    self._sync_nav2_live_map_async(self._env_yaml_path())
+                self.get_logger().info(f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: +{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells")
+            except Exception as exc:
+                self.get_logger().warning(f"Live env save failed: {exc}")
+            return True
+        if self._nav2_live_sync_due(now_m, last_sync):
+            self._env_last_nav2_sync_ts = now_m
+            self._sync_nav2_live_map_async(self._env_yaml_path())
+        return False
+
+    def _update_live_env_from_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool = False) -> bool:
+        """Passively accumulate localized LIDAR hits & free rays into live furniture overlay."""
+        if smap is None or ranges is None:
+            return False
+        env_lock = getattr(self, "_env_lock", None)
+        with (env_lock if env_lock is not None else nullcontext()):
+            if not self._ensure_live_env_grid(smap):
+                return False
+            h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+            inv_res, free = 1.0 / res, smap["free"]
+            degs = np.arange(0, 360, 2)
+            r_sub = np.asarray(ranges, dtype=np.float32)[degs]
+            valid = np.isfinite(r_sub) & (r_sub >= 0.16) & (r_sub <= 3.80)
+            if int(np.sum(valid)) < 10:
+                return False
+            lx_off, ly_off = self._laser_offset()
+            ca_s, sa_s = math.cos(rth), math.sin(rth)
+            tx_s, ty_s = float(rx) + ca_s * lx_off - sa_s * ly_off, float(ry) + sa_s * lx_off + ca_s * ly_off
+            rs = r_sub[valid]
+            angs = float(rth) + np.radians(degs[valid]).astype(np.float32)
+            cs, ss = np.cos(angs), np.sin(angs)
+            hc = np.rint((tx_s + rs * cs - ox) * inv_res).astype(np.int32)
+            hr = (h - 1) - np.rint((ty_s + rs * ss - oy) * inv_res).astype(np.int32)
+            inb_h = (hr >= 0) & (hr < h) & (hc >= 0) & (hc < w)
+            near_sf = getattr(self, "_env_near_static_free", None)
+            hit_backs_alcove = (inb_h & near_sf[np.clip(hr, 0, h - 1), np.clip(hc, 0, w - 1)]) if near_sf is not None else inb_h
+            self._apply_scan_hit_log_odds(hr, hc, inb_h, free, h, w)
+            self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w)
+            np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
+            return self._maybe_persist_live_env(smap, free, force_save)
+
+    def _stamp_pts_unlocked(self, smap: dict, pts: list, delta: float, min_dist_robot: float = 0.0) -> int:
+        h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+        free, struct_mask = smap["free"], getattr(self, "_env_structural_mask", np.zeros((h, w), dtype=bool))
+        rx, ry = (float(self.amcl_pose[0]), float(self.amcl_pose[1])) if min_dist_robot > 0.0 else (0.0, 0.0)
+        stamped = 0
+        for mx, my in pts:
+            if min_dist_robot > 0.0 and math.hypot(float(mx) - rx, float(my) - ry) < min_dist_robot:
+                continue
+            col, row = int(round((float(mx) - ox) / res)), (h - 1) - int(round((float(my) - oy) / res))
+            if 0 <= row < h and 0 <= col < w and free[row, col] and not struct_mask[row, col]:
+                self._env_log_odds[row, col] = min(6.0, float(self._env_log_odds[row, col]) + delta)
+                stamped += 1
+        return stamped
+
+    def _stamp_confirmed_obstacle_to_live_env(self, pts: list):
+        """Stamp confirmed low/soft bumper obstacles into live_env log-odds so Nav2 persists them."""
+        smap = self._load_static_map() if pts else None
+        if smap is None:
+            return
+        stamped = 0
+        with (getattr(self, "_env_lock", None) or nullcontext()):
+            if not self._ensure_live_env_grid(smap):
+                return
+            stamped = self._stamp_pts_unlocked(smap, pts, 2.5)
+            if stamped > 0:
+                self._commit_bumper_stamp_unlocked(smap, smap["free"], getattr(self, "_env_structural_mask", np.zeros((int(smap["h"]), int(smap["w"])), dtype=bool)), "[LIVE_ENV] Stamped confirmed bumper obstacle")
+        yml_p = self._env_yaml_path()
+        if stamped > 0 and yml_p and os.path.exists(yml_p):
+            self._sync_nav2_live_map_async(yml_p, force=True)
+
+    def _commit_bumper_stamp_unlocked(self, smap: dict, free: np.ndarray, struct_mask: np.ndarray, log_prefix: str) -> bool:
+        self._env_dirty = True
+        self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+        self._live_plan_map_ver = -1
+        if getattr(self, "_env_interior_clearable", None) is not None:
+            new_added, new_cleared = self._compute_live_env_masks(free)
+        else:
+            new_added, new_cleared = (~struct_mask) & free & (self._env_log_odds >= 2.2), getattr(self, "_env_cleared_mask", None)
+        changed_add = self._env_added_mask is None or int(np.sum(new_added != self._env_added_mask)) >= 1
+        changed_clr = new_cleared is not None and (self._env_cleared_mask is None or int(np.sum(new_cleared != self._env_cleared_mask)) >= 1)
+        if not (changed_add or changed_clr):
+            return False
+        self._env_added_mask = new_added
+        self._live_env_added_cells = int(np.sum(new_added))
+        if new_cleared is not None:
+            self._env_cleared_mask = new_cleared
+            self._live_env_cleared_cells = int(np.sum(new_cleared))
+        self._env_last_save_ts = time.monotonic()
+        try:
+            self._persist_live_env_unlocked(smap)
+            self.get_logger().info(f"{log_prefix} v{self._live_env_version}: +{self._live_env_added_cells} occ cells")
+            return True
+        except Exception as exc:
+            self.get_logger().warning(f"Live env bumper save failed: {exc}")
+            return False
+
+    def _stamp_live_env_obstacle(self, pts: list) -> bool:
+        """Stamp confirmed recurring bumper obstacle points into the live furniture overlay."""
+        smap = self._load_static_map() if pts else None
+        if smap is None:
+            return False
+        with (getattr(self, "_env_lock", None) or nullcontext()):
+            if not self._ensure_live_env_grid(smap):
+                return False
+            self._stamp_pts_unlocked(smap, pts, 3.5, min_dist_robot=0.16)
+            ok = self._commit_bumper_stamp_unlocked(smap, smap["free"], self._env_structural_mask, "[LIVE_ENV] Stamped bumper obstacle in live map")
+            if ok:
+                self._env_last_nav2_sync_ts = time.monotonic()
+                self._sync_nav2_live_map_async(self._env_yaml_path())
+            return ok
+
+    def commit_furniture_updates(self) -> dict:
+        """Commit verified session furniture updates to static maps and clear ephemeral live state."""
+        res = {"committed": False, "shifted": 0, "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}
+        max_streak, drift_pauses = int(getattr(self, "_run_max_drift_streak", 0)), int(getattr(self, "_run_drift_pauses", 0))
+        if max_streak >= 20 or drift_pauses >= 2:
+            self.get_logger().warning(f"[STATIC_FURNITURE_COMMIT] Skipped due to localization drift (max_streak={max_streak}, drift_pauses={drift_pauses})")
+            self._static_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
+            self._reset_live_env()
+            return {**res, "skipped_reason": "localization_drift"}
+        env_lock = getattr(self, "_env_lock", None)
+        with (env_lock if env_lock is not None else nullcontext()):
+            base_smap, islands, log_odds = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None), getattr(self, "_env_log_odds", None)
+            if log_odds is not None and base_smap is not None and islands is not None:
+                map_pgm = getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
+                disp_pgm = os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
+                try:
+                    res = commit_furniture_updates_to_static(
+                        map_pgm, disp_pgm, base_smap, islands, log_odds, self._env_structural_mask,
+                        getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
+                        wall_clearable=getattr(self, "_env_wall_clearable", None),
+                        wall_unk=getattr(self, "_env_wall_unk", None),
+                    )
+                    if res.get("committed"):
+                        self.get_logger().info(f"[STATIC_FURNITURE_COMMIT] {res}")
+                except Exception as exc:
+                    self.get_logger().warning(f"Static furniture commit failed: {exc}")
+            self._static_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
+        self._reset_live_env()
+        return res
+
+    def _reset_live_env(self) -> dict:
+        """Clear ephemeral live furniture deltas and delete map_live_plan.pgm/yaml."""
+        env_lock = getattr(self, "_env_lock", None)
+        with (env_lock if env_lock is not None else nullcontext()):
+            if self._env_log_odds is not None:
+                self._env_log_odds.fill(0.0)
+                if self._env_added_mask is not None:
+                    self._env_added_mask.fill(False)
+                if self._env_cleared_mask is not None:
+                    self._env_cleared_mask.fill(False)
+            self._env_reconciled_arr = self._env_shifted_occ = None
+            self._env_shifted_islands, self._env_removed_islands = [], []
+            self._live_env_added_cells = self._live_env_cleared_cells = 0
+            self._run_max_drift_streak = self._run_drift_pauses = 0
+            self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+            self._live_plan_map_cache, self._live_plan_map_ver = None, -1
+            for p in (*self._env_paths(), self._env_yaml_path()):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+        if os.path.exists("/data/maps/map.yaml"):
+            self._sync_nav2_live_map_async("/data/maps/map.yaml", force=True)
+        return {"success": True, "live_env_version": self._live_env_version}

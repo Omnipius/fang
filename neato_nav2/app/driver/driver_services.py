@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""ROS 2 Trigger services for engage, disengage, stop, motors, and undock."""
+
+from contextlib import nullcontext
+import math
+import time
+
+from driver.geom_utils import calibrate_battery_pct
+
+
+class DriverServicesMixin:
+    def _read_charger_kv(self):
+        for _ in range(3):
+            chg = self._handshake_cmd("GetCharger", wait_s=2.0, expect="FuelPercent")
+            kv = self._parse_kv(chg)
+            if any(k in kv for k in ("ExtPwrPresent", "FuelPercent", "VExtV")):
+                self._apply_charger_kv(kv)
+                return
+            time.sleep(0.25)
+
+    def _apply_charger_kv(self, kv: dict):
+        if "FuelPercent" in kv:
+            raw_fuel = float(kv["FuelPercent"])
+            if raw_fuel > 0.0:
+                self.raw_fuel_pct, self.fuel_valid = raw_fuel, True
+                self.fuel_pct = calibrate_battery_pct(raw_fuel)
+        if "VExtV" in kv:
+            self.vext_v = float(kv["VExtV"])
+            if self.vext_v >= 10.0:
+                self.ext_pwr = 1
+            elif self.vext_v < 5.0:
+                self.ext_pwr = 0
+            elif "ExtPwrPresent" in kv:
+                self.ext_pwr = int(kv["ExtPwrPresent"])
+        elif "ExtPwrPresent" in kv:
+            self.ext_pwr = int(kv["ExtPwrPresent"])
+
+    def _reset_engage_state(self):
+        self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+        self.wheel_drops = False
+        self.uart_fault_active = False
+        for ev in (self.uart_fault_ev, self.uart_dead_ev, self.uart_recovered_ev):
+            ev.clear()
+        self.last_error = ""
+        self.nav_state = "idle"
+        with self._bumper_lock:
+            self._bumper_hits.clear()
+
+    def _reset_post_auto_scan_state(self) -> int:
+        self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+        self.valid_rays = 0
+        self._last_scan_ts = 0.0
+        self._prev_scan_sig = self._prev_scan_odom = None
+        self._frozen_scan_streak = 0
+        if getattr(self, "lds_stalled_ev", None) is not None:
+            self.lds_stalled_ev.clear()
+        with (getattr(self, "_chamfer_lock", None) or nullcontext()):
+            self._last_scan_odom = self._chamfer_scan = None
+            return int(getattr(self, "_last_scan_seq", 0))
+
+    def _wait_engage_initial_scan(self, pre_auto_scan_seq: int) -> bool:
+        for _ in range(3):
+            if self._fresh_auto_scan_ready(pre_auto_scan_seq):
+                return True
+            self.scan_ev.clear()
+            self.scan_ev.wait(timeout=4.0)
+            if self._fresh_auto_scan_ready(pre_auto_scan_seq):
+                return True
+        return False
+
+    def _fresh_auto_scan_ready(self, pre_auto_scan_seq: int) -> bool:
+        if not self.engaged or not self.sock:
+            raise RuntimeError(self.last_error or "TCP bridge disconnected waiting for initial scan")
+        return int(getattr(self, "_last_scan_seq", 0)) > pre_auto_scan_seq and self.valid_rays >= 50
+
+    def _seed_engage_pose(self, saved_last_amcl, got_fresh_scan: bool = False, relocalize: bool = False):
+        if self.ext_pwr == 1:
+            lx_off, ly_off = self._laser_offset()
+            self._set_map_pose(-lx_off, -ly_off, 0.0)
+            return
+        if saved_last_amcl and math.hypot(saved_last_amcl[0], saved_last_amcl[1]) > 0.6:
+            self._set_map_pose(float(saved_last_amcl[0]), float(saved_last_amcl[1]), float(saved_last_amcl[2]))
+        else:
+            self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)
+        if not relocalize:
+            return
+        if not got_fresh_scan:
+            self.get_logger().warning("[ENGAGE] No fresh post-#AUTO ON scan received; skipping initial relocalization")
+            return
+        r_loc = self._auto_relocalize_if_drifted(force_global=False)
+        loc_err = float(r_loc.get("new_err", r_loc.get("cur_err", 9.9))) if isinstance(r_loc, dict) else 9.9
+        if loc_err > 0.065:
+            self._auto_relocalize_if_drifted(force_global=True)
+
+    def _start_engage_handshake(self, saved_last_amcl):
+        import threading
+        hot = self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 60.0
+        s = self._open_bridge_socket(hot)
+        self.rx_stop_ev.clear()
+        self.auto_mode = False
+        self._engage_handshake_active = True
+        self.sock = s
+        self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
+        self.rx_thread.start()
+        pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
+        if "#PONG" not in pong:
+            raise RuntimeError(f"Unexpected PING response: {pong!r}")
+        self._handshake_cmd("TestMode On", wait_s=3.0)
+        self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
+        self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
+        self._read_charger_kv()
+        self._reset_engage_state()
+        fast_lds = self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 30.0
+        time.sleep(0.6 if fast_lds else 2.5)
+        ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+        if "AUTO_ON" not in ack:
+            raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+        pre_seq = self._reset_post_auto_scan_state()
+        self._engage_handshake_active = False
+        self._send_geom_config()
+        self._seed_engage_pose(saved_last_amcl)
+        self.auto_mode = self.engaged = True
+        self._push_initial_tf_line()
+        got_fresh = self._wait_engage_initial_scan(pre_seq)
+        self._seed_engage_pose(saved_last_amcl, got_fresh_scan=got_fresh, relocalize=True)
+
+    def _push_initial_tf_line(self):
+        if hasattr(self, "tf_map_odom") and hasattr(self, "_send_line"):
+            with (getattr(self, "_tf_lock", None) or nullcontext()):
+                tx0, ty0, tyaw0 = self.tf_map_odom
+            self._send_line(f"#TF {tx0:.4f} {ty0:.4f} {tyaw0:.4f}")
+
+    def srv_engage(self, req, res):
+        with self.ctrl_lock:
+            if self.engaged and self.sock and self.auto_mode:
+                self._last_engage_ok_ts = time.monotonic()
+                res.success, res.message = True, "Already engaged"
+                return res
+            try:
+                saved = list(self.last_known_amcl) if self.last_known_amcl else None
+                self._start_engage_handshake(saved)
+                self._last_engage_ok_ts = time.monotonic()
+                res.success = True
+                res.message = (
+                    f"Engaged onboard controller (ext_pwr={self.ext_pwr}, "
+                    f"vext={self.vext_v:.2f}V, fuel={self.fuel_pct:.1f}% "
+                    f"(raw={getattr(self, 'raw_fuel_pct', 0.0):.0f}%), rays={self.valid_rays})"
+                )
+            except Exception as exc:
+                self.last_error = str(exc)
+                self._handle_disconnect()
+                res.success, res.message = False, f"Engage failed: {exc}"
+            finally:
+                self._engage_handshake_active = False
+        return res
+
+    def srv_disengage(self, req, res):
+        self.cancel_active_goal()
+        with self.ctrl_lock:
+            self.engaged = False
+            self.busy_maneuver = None
+            try:
+                if self.sock:
+                    self._send_line("#STOP")
+                    self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+                    self.auto_mode = self.vacuum_on = self.brush_on = False
+                    self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
+                    self._handshake_cmd("TestMode Off", wait_s=1.5)
+                res.success, res.message = True, "Disengaged cleanly"
+            except Exception as exc:
+                self.last_error = str(exc)
+                res.success, res.message = False, f"Disengage error: {exc}"
+            finally:
+                self.auto_mode = False
+                self.rx_stop_ev.set()
+                self._close_sock_quiet()
+                try:
+                    self.ha_switch(False)
+                except Exception:
+                    pass
+        return res
+
+    def srv_stop(self, req, res):
+        self.cancel_active_goal()
+        self.busy_maneuver = None
+        if self.sock:
+            self._send_line("#STOP")
+        self.vacuum_on = self.brush_on = False
+        res.success, res.message = True, "Stopped motors, vacuum, and brush"
+        return res
+
+    def srv_vacuum_on(self, req, res):
+        if not self.engaged or not self.auto_mode:
+            res.success, res.message = False, "Not engaged"
+            return res
+        self._send_line("#VAC 65")
+        self.vacuum_on = True
+        res.success, res.message = True, "Vacuum ON (65%)"
+        return res
+
+    def srv_vacuum_off(self, req, res):
+        if self.sock and self.auto_mode:
+            self._send_line("#VAC 0")
+        self.vacuum_on = False
+        res.success, res.message = True, "Vacuum OFF"
+        return res
+
+    def srv_brush_on(self, req, res):
+        if not self.engaged or not self.auto_mode:
+            res.success, res.message = False, "Not engaged"
+            return res
+        self._send_line("#BRUSH 1200")
+        self.brush_on = True
+        res.success, res.message = True, "Brush ON (1200 RPM)"
+        return res
+
+    def srv_brush_off(self, req, res):
+        if self.sock and self.auto_mode:
+            self._send_line("#BRUSH 0")
+        self.brush_on = False
+        res.success, res.message = True, "Brush OFF"
+        return res
+
+    def _already_off_dock(self):
+        if not (self.ext_pwr == 0 and self.vext_v < 5.0):
+            return None
+        wpre = self._measure_dock_walls(self._wait_fresh_scan(timeout=2.0))
+        if wpre is not None and wpre["d_back"] >= 0.45:
+            return wpre["d_back"]
+        return None
+
+    def srv_undock(self, req, res):
+        if not self.engaged or not self.auto_mode or not self.sock:
+            res.success, res.message = False, "Engage robot first"
+            return res
+        with self.ctrl_lock:
+            self.busy_maneuver = "undock"
+            try:
+                d_back = self._already_off_dock()
+                if d_back is not None:
+                    msg = f"Already off dock (d_back={d_back:.2f}m, ext_pwr=0, vext={self.vext_v:.2f}V)"
+                    self.get_logger().info(f"Undock skipped: {msg}")
+                    res.success, res.message = True, msg
+                    return res
+                self.move_done_ev.clear()
+                self._send_line("#MOVE 340 120")
+                if not self.move_done_ev.wait(timeout=10.0):
+                    self._send_line("#STOP")
+                    res.success, res.message = False, "Undock move timed out"
+                    return res
+                deadline = time.monotonic() + 4.5
+                while time.monotonic() < deadline and self.ext_pwr != 0:
+                    time.sleep(0.20)
+                wcheck = self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))
+                self.get_logger().info(f"Post-undock wall check: {wcheck}")
+                res.success = True
+                res.message = f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
+            except Exception as exc:
+                self.last_error = str(exc)
+                res.success, res.message = False, f"Undock error: {exc}"
+            finally:
+                self.busy_maneuver = None
+        return res

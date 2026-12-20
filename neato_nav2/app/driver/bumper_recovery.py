@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""LIDAR-validated bumper contact analysis, detour acceptance, and bumper tap handler."""
+
+import math
+import time
+
+from action_msgs.msg import GoalStatus
+
+from driver.geom_utils import wrap_angle
+
+
+class BumperRecoveryMixin:
+    @staticmethod
+    def _min_lidar_sector(ranges: list, deg_lo: int, deg_hi: int) -> float:
+        vals = [ranges[d % 360] for d in range(deg_lo, deg_hi + 1) if math.isfinite(ranges[d % 360]) and 0.14 < ranges[d % 360] <= 5.05]
+        return min(vals) if vals else 9.9
+
+    @staticmethod
+    def _collect_side_pts(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float) -> list:
+        pts = []
+        for d in deg_range:
+            r = ranges[d % 360]
+            if not (math.isfinite(r) and 0.14 < r <= 5.05):
+                continue
+            px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
+            if -0.20 <= px <= 0.26 and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28):
+                pts.append((px, s_py))
+        return pts
+
+    @staticmethod
+    def _ols_inliers(pts_side: list):
+        if len(pts_side) < 4:
+            return []
+        med_y = sorted(p[1] for p in pts_side)[len(pts_side) // 2]
+        inliers = [p for p in pts_side if abs(p[1] - med_y) <= 0.05]
+        return inliers if (len(inliers) >= 4 and (max(p[0] for p in inliers) - min(p[0] for p in inliers)) >= 0.14) else []
+
+    @classmethod
+    def _ols_side_wall(cls, pts_side: list):
+        inliers = cls._ols_inliers(pts_side)
+        if not inliers:
+            return None
+        mean_x = sum(p[0] for p in inliers) / len(inliers)
+        mean_y = sum(p[1] for p in inliers) / len(inliers)
+        sxx = sum((p[0] - mean_x) ** 2 for p in inliers)
+        if sxx <= 0.004:
+            return None
+        slope = sum((p[0] - mean_x) * (p[1] - mean_y) for p in inliers) / sxx
+        ry0 = mean_y - slope * mean_x
+        rms = math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / len(inliers))
+        return None if rms > 0.028 else (slope, ry0)
+
+    @staticmethod
+    def _fit_side_wall_line(ranges: list, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, t_front: float):
+        deg_range = range(245, 336) if side_sign < 0 else range(25, 116)
+        fit = BumperRecoveryMixin._ols_side_wall(BumperRecoveryMixin._collect_side_pts(ranges, deg_range, side_sign, lx_off, d_half_w))
+        if fit is None:
+            return False, 0.0, 9.9, False
+        slope, ry0 = fit
+        fit_th = math.atan(slope)
+        wall_gap = max(0.0, min(ry0, ry0 + slope * d_front_x) * math.cos(fit_th) - d_half_w)
+        protrusion = BumperRecoveryMixin._has_side_protrusion(ranges, deg_range, side_sign, lx_off, d_half_w, t_front, ry0, slope)
+        return True, (fit_th if side_sign < 0 else -fit_th), wall_gap, protrusion
+
+    @staticmethod
+    def _has_side_protrusion(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, t_front: float, ry0: float, slope: float) -> bool:
+        for d in deg_range:
+            r = ranges[d % 360]
+            if not (math.isfinite(r) and 0.14 < r <= 5.05):
+                continue
+            px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
+            if 0.08 <= px <= (t_front + 0.14) and (d_half_w - 0.055) <= s_py <= (d_half_w + 0.030) and s_py < (ry0 + slope * px) - 0.018:
+                return True
+        return False
+
+    @classmethod
+    def _bump_sector_min(cls, ranges: list, bmask: int, side_sign: int) -> float:
+        is_fc = bool(bmask & 6) and ((bmask & 6) != 6)
+        if side_sign < 0:
+            return cls._min_lidar_sector(ranges, -55, -15) if is_fc else cls._min_lidar_sector(ranges, -115, -55)
+        if side_sign > 0:
+            return cls._min_lidar_sector(ranges, 15, 55) if is_fc else cls._min_lidar_sector(ranges, 55, 115)
+        return 9.9
+
+    def _analyze_bumper_lidar(self, ranges: list, bmask: int) -> dict:
+        """Validate bumper contact geometry against the live 360-deg LIDAR scan."""
+        t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+        t_rear = float(self.kinematics.get("turret_to_rear_m", 0.0907))
+        d_half_w = float(self.kinematics.get("d_half_w", 0.1680))
+        d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
+        lx_off = float(self.kinematics.get("laser_x_offset", -0.0929))
+        front_min, rear_min = self._min_lidar_sector(ranges, -18, 18), self._min_lidar_sector(ranges, 155, 205)
+        side_sign = -1 if (bool(bmask & 12) and not (bmask & 3)) else (1 if (bool(bmask & 3) and not (bmask & 12)) else 0)
+        bump_sec = self._bump_sector_min(ranges, bmask, side_sign)
+        has_wall, wall_ang, wall_gap, protrusion = (
+            self._fit_side_wall_line(ranges, side_sign, lx_off, d_half_w, d_front_x, t_front)
+            if side_sign != 0 else (False, 0.0, 9.9, False)
+        )
+        protrusion = protrusion or (not has_wall and bump_sec <= (t_front + 0.06))
+        return {
+            "front_min": front_min, "rear_min": rear_min,
+            "max_safe_back_m": max(0.0, rear_min - t_rear - 0.030),
+            "side_sign": side_sign, "bump_sector_min": bump_sec,
+            "has_wall": has_wall, "wall_angle_rad": wall_ang,
+            "wall_gap_m": wall_gap, "protrusion": protrusion,
+        }
+
+    def _edge_detour_acceptable(self, pts2: list, cur_xy: tuple, goal_xy: tuple, ls_xy: tuple = None, max_dev_m: float = 1.15, max_len_floor: float = 2.60) -> bool:
+        """Keep edge-mode Nav2 detours tightly bounded near the wall line; skip single <=1m wp instead of wandering."""
+        if not pts2:
+            return False
+        straight_d = math.hypot(goal_xy[0] - cur_xy[0], goal_xy[1] - cur_xy[1])
+        detour_len = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1])) for a, b in zip(pts2[:-1], pts2[1:]))
+        max_chord_dev = max((self._point_to_polyline_dist(float(px), float(py), [cur_xy, goal_xy]) for px, py in pts2), default=0.0)
+        dev_ok = max_chord_dev <= float(max_dev_m)
+        if ls_xy is not None:
+            seg_dx, seg_dy = float(goal_xy[0]) - float(ls_xy[0]), float(goal_xy[1]) - float(ls_xy[1])
+            seg_l = math.hypot(seg_dx, seg_dy)
+            if seg_l > 0.05:
+                ux, uy = seg_dx / seg_l, seg_dy / seg_l
+                perp = lambda pt: abs((float(pt[0]) - float(ls_xy[0])) * (-uy) + (float(pt[1]) - float(ls_xy[1])) * ux)
+                cur_perp, end_perp = perp(cur_xy), perp(pts2[-1])
+                extra = 0.45 if (cur_perp > 0.25 and end_perp <= 0.15) else 0.25
+                dev_ok = dev_ok and (max((perp(p) for p in pts2), default=0.0) <= max(float(max_dev_m), cur_perp + extra))
+        return detour_len <= max(float(max_len_floor), 1.65 * straight_d + 0.45) and dev_ok
+
+    def _bumper_on_mapped_wall(self, bmask: int, is_snag: bool, is_center_frontal: bool) -> bool:
+        if is_snag or bmask == 0 or is_center_frontal or self.motion_profile != "edge":
+            return False
+        smap = self._load_static_map()
+        if smap is None or smap.get("dist_map") is None:
+            return False
+        dm, hb, wb = smap["dist_map"], int(smap["h"]), int(smap["w"])
+        res, ox, oy = float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+        for cpx, cpy in self._bumper_contact_points(bmask):
+            rr, cc = (hb - 1) - int(round((cpy - oy) / res)), int(round((cpx - ox) / res))
+            if 0 <= rr < hb and 0 <= cc < wb and float(dm[rr, cc]) <= 0.15:
+                return True
+        return False
+
+    def _tap_qualifies_for_confirm(self, ctx: dict) -> bool:
+        bmask = ctx["bmask"]
+        if ctx["is_snag"] or bmask == 0:
+            return False
+        if ctx["front_min"] > (ctx["t_front"] + 0.07) or ctx["consec"] >= 3:
+            return True
+        return (not ctx["on_mapped_wall"]) and bool(bmask & 6) and math.hypot(ctx["x"] - self.amcl_pose[0], ctx["y"] - self.amcl_pose[1]) >= 0.28
+
+    def _tap_recurring_threshold(self, ctx: dict) -> int:
+        if ctx["on_mapped_wall"]:
+            return 5
+        bl, lidar_over = ctx["bl"], ctx["lidar_overshot"]
+        wall_like = bl["has_wall"] and not bl["protrusion"]
+        if (not lidar_over) and self.motion_profile == "edge" and wall_like and (ctx["bmask"] & 6) != 6:
+            return 4
+        return 2 if (lidar_over or (ctx["bmask"] & 6)) else 3
+
+    def _count_local_taps(self, cx: float, cy: float, bmask: int, ctx: dict) -> int:
+        now_tap = time.monotonic()
+        log = [(ts, tx, ty, ifr) for ts, tx, ty, ifr in getattr(self, "_recent_tap_log", []) if (now_tap - ts) <= 180.0]
+        log.append((now_tap, cx, cy, bool(bmask & 6)))
+        self._recent_tap_log = log
+        prox_r = 0.55 if ctx["lidar_overshot"] else 0.28
+        force_count = ctx["front_min"] > (ctx["t_front"] + 0.07) or ctx["consec"] >= 3
+        return sum(1 for _, tx, ty, ifr in log if math.hypot(tx - cx, ty - cy) <= prox_r and (force_count or ifr))
+
+    def _update_tap_confirmation(self, ctx: dict):
+        bmask = ctx["bmask"]
+        if not self._tap_qualifies_for_confirm(ctx):
+            if ctx["lidar_overshot"]:
+                self._record_bumper_obstacle(bmask, confirmed=False)
+            return False, 0, None, None
+        cpts = self._bumper_contact_points(bmask)
+        cx, cy = sum(p[0] for p in cpts) / len(cpts), sum(p[1] for p in cpts) / len(cpts)
+        local_n = self._count_local_taps(cx, cy, bmask, ctx)
+        if local_n >= self._tap_recurring_threshold(ctx):
+            if not ctx["on_mapped_wall"]:
+                self._record_bumper_obstacle(bmask, confirmed=True)
+            self.get_logger().warning(f"[CONFIRMED_OBSTACLE] Recurring bumper tap (#{local_n}) at ({cx:.2f},{cy:.2f}) mask={bmask} {ctx['lds_summary']} -> marked obstacle & routing around via Nav2")
+            return True, local_n, cx, cy
+        if ctx["lidar_overshot"]:
+            self._record_bumper_obstacle(bmask, confirmed=False)
+        return False, local_n, cx, cy
+
+    @staticmethod
+    def _format_lds_summary(bl: dict, fb: dict) -> str:
+        head = (
+            f"lds_wall={math.degrees(bl['wall_angle_rad']):+.1f}deg(gap={int(round(bl['wall_gap_m']*1000))}mm,prot={int(bl['protrusion'])})"
+            if bl["has_wall"] else f"lds_wall=none(sec={bl['bump_sector_min']:.2f}m,prot={int(bl['protrusion'])})"
+        )
+        return f"{head} rear={bl['rear_min']:.2f}m diff={float(fb['diff_ratio']):.2f}({fb['kind']})"
+
+    @staticmethod
+    def _is_lidar_overshot(is_snag: bool, on_wall: bool, bmask: int, bl: dict, t_front: float, is_center: bool) -> bool:
+        if is_snag or on_wall or not (bmask & 6) or bl["front_min"] <= (t_front + 0.08):
+            return False
+        return is_center or (not bl["has_wall"]) or bl["wall_gap_m"] > 0.032
+
+    @staticmethod
+    def _has_wall_low_prot(on_wall: bool, is_diff: bool, bl: dict) -> bool:
+        return bool(on_wall and is_diff and bl["has_wall"] and (bl["wall_gap_m"] > 0.028 or bl["protrusion"]))
+
+    @classmethod
+    def _wall_contact_flags(cls, on_wall: bool, is_diff: bool, bl: dict, lidar_over: bool) -> dict:
+        wall_low_prot = cls._has_wall_low_prot(on_wall, is_diff, bl)
+        clean_wall = bl["has_wall"] and not bl["protrusion"] and bl["wall_gap_m"] <= 0.028
+        flat_wall = (not lidar_over) and ((on_wall and not wall_low_prot) or clean_wall)
+        wall_prot = (not lidar_over) and (not on_wall) and bl["has_wall"] and bl["protrusion"]
+        return {"wall_low_protrusion": wall_low_prot, "is_flat_wall": bool(flat_wall), "is_wall_prot": bool(wall_prot)}
+
+    def _build_bumper_ctx(self, x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw) -> dict:
+        t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+        bmask = int(self.last_bump_event_mask)
+        bl = self._analyze_bumper_lidar(list(self.last_ranges), bmask)
+        fb = self._classify_front_bumper_differential(bmask)
+        is_diff = fb["kind"] in ("outer_corner", "single_front", "lead_lag_front")
+        is_center = bool(fb["is_center_frontal"])
+        on_wall = self._bumper_on_mapped_wall(bmask, is_snag, is_center)
+        lidar_over = self._is_lidar_overshot(is_snag, on_wall, bmask, bl, t_front, is_center)
+        ctx = {
+            "x": x, "y": y, "yaw": yaw, "ls_xy": ls_xy, "allow_goal_nudge": allow_goal_nudge,
+            "consec": consec_collisions, "is_snag": is_snag, "has_yaw": has_yaw,
+            "t_front": t_front, "bmask": bmask, "bl": bl, "fb": fb,
+            "is_diff": is_diff, "is_center": is_center, "diff_ratio": float(fb["diff_ratio"]),
+            "fb_side_sign": float(fb["side_sign"]), "front_min": bl["front_min"],
+            "max_back": bl["max_safe_back_m"], "lds_summary": self._format_lds_summary(bl, fb),
+            "dist_goal": math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]),
+            "edge_corner_stop_d": 0.28 if (self.motion_profile == "edge" and is_diff) else 0.35,
+            "on_mapped_wall": on_wall, "lidar_overshot": lidar_over,
+        }
+        conf, local_n, conf_cx, conf_cy = self._update_tap_confirmation(ctx)
+        ctx.update({"is_confirmed_obs": conf, "local_tap_count": local_n, "conf_cx": conf_cx, "conf_cy": conf_cy})
+        ctx.update(self._wall_contact_flags(on_wall, is_diff, bl, lidar_over))
+        return ctx
+
+    def _handle_bumper_tap(
+        self, x: float, y: float, yaw: float, ls_xy: tuple, allow_goal_nudge: bool,
+        consec_collisions: int, is_snag: bool, abort_check, has_yaw: bool = False,
+    ) -> tuple:
+        """Stop -> fresh LIDAR scan -> LIDAR-validated minimal trim + proportionate backup -> replan."""
+        time.sleep(0.12)
+        if abort_check():
+            self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
+            return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
+        self._wait_fresh_scan(timeout=2.5)
+        self._auto_relocalize_if_drifted(force_global=False)
+        ctx = self._build_bumper_ctx(x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw)
+        dyaw, into_wall = self._compute_grazing_trim(ctx)
+        if dyaw != 0.0:
+            return self._exec_grazing_nudge(ctx, dyaw, into_wall, abort_check)
+        if self._bumper_wall_stop_reached(ctx):
+            self.get_logger().info("Clean/edge bumper wall-stop reached")
+            time.sleep(0.25)
+            return (GoalStatus.STATUS_SUCCEEDED, None, False)
+        return self._exec_non_grazing_recovery(ctx, abort_check)

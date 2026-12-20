@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Collision-checked stripe and edge-wall rejoin polyline generator."""
+
+import math
+import time
+
+import numpy as np
+
+
+class StripeRejoinMixin:
+    def _stripe_rejoin_hits(self) -> tuple:
+        now = time.monotonic()
+        with self._bumper_lock:
+            bhits = [(mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0]
+            chits = [(mx, my) for ts, mx, my in getattr(self, "_confirmed_obstacles", []) if (now - ts) <= 900.0]
+        return bhits, chits
+
+    def _hits_live_added_mask(self, row: int, col: int, h: int, w: int, res: float, live_obs_clearance_m: float) -> bool:
+        if live_obs_clearance_m <= 0.0:
+            return False
+        added_mask = getattr(self, "_env_added_mask", None)
+        if added_mask is None or added_mask.shape != (h, w) or not np.any(added_mask):
+            return False
+        rad = max(1, int(round(float(live_obs_clearance_m) / max(1e-6, res))))
+        return self._mask_has_within_radius(added_mask, row, col, h, w, rad)
+
+    def _rejoin_point_clear(self, wx: float, wy: float, smap: dict, seg_min_wall_d: float, bhits: list, chits: list, hold_offset_m: float, live_obs_clearance_m: float) -> bool:
+        dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
+        ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
+        col, row = int(round((wx - ox) / res)), int(round((h - 1) - (wy - oy) / res))
+        if not (0 <= row < h and 0 <= col < w) or not free[row, col]:
+            return False
+        if float(dmap[row, col]) < seg_min_wall_d or self._is_world_keepout(wx, wy):
+            return False
+        if hold_offset_m <= 0.0 and any(math.hypot(wx - hx, wy - hy) < 0.22 for hx, hy in bhits):
+            return False
+        if any(math.hypot(wx - cx_o, wy - cy_o) < 0.20 for cx_o, cy_o in chits):
+            return False
+        return not self._hits_live_added_mask(row, col, h, w, res, live_obs_clearance_m)
+
+    def _rejoin_segments_clear(self, cand_pts: list, ctx: dict) -> bool:
+        min_wall_d = ctx["min_wall_d"]
+        seg_min_wall_d = float(min_wall_d) if min_wall_d is not None else (0.135 if self.motion_profile == "edge" else 0.18)
+        for (ax, ay), (bx, by) in zip(cand_pts[:-1], cand_pts[1:]):
+            n = max(2, int(math.ceil(math.hypot(bx - ax, by - ay) / 0.05)))
+            for k in range(1, n + 1):
+                t = k / float(n)
+                if not self._rejoin_point_clear(ax + t * (bx - ax), ay + t * (by - ay), ctx["smap"], seg_min_wall_d, ctx["bhits"], ctx["chits"], ctx["hold_offset_m"], ctx["live_obs_clearance_m"]):
+                    return False
+        return True
+
+    def _validate_and_densify_rejoin(self, cand_pts: list, ctx: dict, step_m: float = 0.15) -> list:
+        if len(cand_pts) < 2 or not self._rejoin_segments_clear(cand_pts, ctx):
+            return []
+        dense_pts = self._densify_path(cand_pts, max_step=step_m, max_pts=90)
+        if len(dense_pts) >= 3 and math.hypot(dense_pts[0][0] - ctx["rx"], dense_pts[0][1] - ctx["ry"]) < 0.08:
+            dense_pts = dense_pts[1:]
+        look_m = 1.5 if ctx["hold_offset_m"] > 0.0 else (1.40 if self.motion_profile == "edge" else 2.0)
+        return [] if (dense_pts and self._path_blocked_by_scan(dense_pts, lookahead_m=look_m)[0]) else dense_pts
+
+    @staticmethod
+    def _filter_via_points(via_points: list, rx: float, ry: float, gx: float, gy: float, ux: float, uy: float) -> list:
+        filtered, prev_s = [], 0.0
+        for vp in via_points:
+            try:
+                vx_p, vy_p = float(vp[0]), float(vp[1])
+            except Exception:
+                continue
+            along = (vx_p - rx) * ux + (vy_p - ry) * uy
+            if along <= max(0.02, prev_s + 0.01):
+                continue
+            if math.hypot(vx_p - rx, vy_p - ry) < 0.035 or math.hypot(gx - vx_p, gy - vy_p) < 0.035:
+                continue
+            filtered.append((vx_p, vy_p))
+            prev_s = along
+        return filtered
+
+    @staticmethod
+    def _tangent_arc_pts(sx: float, sy: float, ux: float, uy: float, nx: float, ny: float, rejoin_s: float, re_dx: float, lat: float, n_pts: int) -> list:
+        lat_d = abs(lat)
+        sign_d = 1.0 if lat >= 0.0 else -1.0
+        r_arc = (re_dx * re_dx + lat_d * lat_d) / max(1e-5, 2.0 * lat_d)
+        alpha0 = 2.0 * math.atan2(lat_d, re_dx)
+        pts = []
+        for k in range(1, n_pts + 1):
+            theta_k = alpha0 * (1.0 - k / float(n_pts))
+            s_k = rejoin_s - r_arc * math.sin(theta_k)
+            d_k = sign_d * r_arc * (1.0 - math.cos(theta_k))
+            pts.append((sx + s_k * ux + d_k * nx, sy + s_k * uy + d_k * ny))
+        return pts
+
+    def _build_hold_offset_cand(self, ctx: dict, hold_offset_m: float, lateral_shift_m: float):
+        sx, sy, ux, uy = ctx["sx"], ctx["sy"], ctx["ux"], ctx["uy"]
+        rx, ry, gx, gy = ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"]
+        px, py, proj_s, seg_len = ctx["px"], ctx["py"], ctx["proj_s"], ctx["seg_len"]
+        hold_s = min(seg_len - proj_s, float(hold_offset_m))
+        nx, ny = -uy, ux
+        cur_lat = (rx - px) * nx + (ry - py) * ny
+        if lateral_shift_m > 0.0:
+            hold_lat = cur_lat if cur_lat >= 0.12 else min(0.12, cur_lat + float(lateral_shift_m))
+        elif lateral_shift_m < 0.0:
+            hold_lat = cur_lat if cur_lat <= -0.12 else max(-0.12, cur_lat + float(lateral_shift_m))
+        else:
+            hold_lat = cur_lat
+        hx, hy = sx + (proj_s + hold_s) * ux + hold_lat * nx, sy + (proj_s + hold_s) * uy + hold_lat * ny
+        if self.motion_profile == "edge" and abs(hold_lat) >= 0.04:
+            rejoin_s = proj_s + hold_s + max(0.28, min(0.55, 2.4 * abs(hold_lat)))
+            if (seg_len - rejoin_s) > 0.10:
+                arc = self._tangent_arc_pts(sx, sy, ux, uy, nx, ny, rejoin_s, rejoin_s - (proj_s + hold_s), hold_lat, 3)
+                dense = self._validate_and_densify_rejoin([(rx, ry), (hx, hy)] + arc + [(gx, gy)], ctx, step_m=0.15)
+                if dense:
+                    return dense, True
+        cand = [(rx, ry), (hx, hy)]
+        if (seg_len - (proj_s + hold_s)) > 0.05 and math.hypot(gx - hx, gy - hy) > 0.05:
+            cand.append((gx, gy))
+        return cand, False
+
+    @staticmethod
+    def _edge_end_offset_pt(ctx: dict, d0: float):
+        if d0 < -0.05:
+            return None
+        smap = ctx["smap"]
+        dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
+        ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
+        end_x, end_y = ctx["gx"] + (ctx["rx"] - ctx["px"]), ctx["gy"] + (ctx["ry"] - ctx["py"])
+        ec, er = int(round((end_x - ox) / res)), int(round((h - 1) - (end_y - oy) / res))
+        gc, gr = int(round((ctx["gx"] - ox) / res)), int(round((h - 1) - (ctx["gy"] - oy) / res))
+        if not (0 <= er < h and 0 <= ec < w) or not free[er, ec]:
+            return None
+        g_dist = float(dmap[gr, gc]) if (0 <= gr < h and 0 <= gc < w) else 0.18
+        return None if float(dmap[er, ec]) < (g_dist - 0.02) else (end_x, end_y)
+
+    def _build_edge_rejoin_cand(self, ctx: dict):
+        sx, sy, ux, uy = ctx["sx"], ctx["sy"], ctx["ux"], ctx["uy"]
+        rx, ry, gx, gy = ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"]
+        proj_s, seg_len, cte = ctx["proj_s"], ctx["seg_len"], ctx["cte"]
+        rem_s = seg_len - proj_s
+        d0 = (rx - ctx["px"]) * (-uy) + (ry - ctx["py"]) * ux
+        if cte >= 0.05 and rem_s <= 0.20:
+            end_pt = self._edge_end_offset_pt(ctx, d0)
+            return [(rx, ry), end_pt] if end_pt is not None else []
+        cand = [(rx, ry)]
+        if cte >= 0.04:
+            if d0 < -0.12 or (d0 >= 0.04 and rem_s < 1.10 * cte):
+                return []
+            rejoin_s = min(seg_len, proj_s + max(0.24, min(0.38, 3.6 * cte)))
+            if (seg_len - rejoin_s) > 0.05 or cte >= 0.12:
+                cand.extend(self._tangent_arc_pts(sx, sy, ux, uy, -uy, ux, rejoin_s, rejoin_s - proj_s, d0, 4))
+        return cand + [(gx, gy)]
+
+    def _build_rejoin_ctx(self, line_start: tuple, goal_xy: tuple, min_wall_d, hold_offset_m: float, live_obs_clearance_m: float):
+        if self.motion_profile not in ("clean", "edge") or not line_start:
+            return None
+        sx, sy, gx, gy = float(line_start[0]), float(line_start[1]), float(goal_xy[0]), float(goal_xy[1])
+        seg_len = math.hypot(gx - sx, gy - sy)
+        if seg_len < (0.12 if self.motion_profile == "edge" else 0.22):
+            return None
+        ux, uy = (gx - sx) / seg_len, (gy - sy) / seg_len
+        rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
+        proj_s = max(0.0, min(seg_len, (rx - sx) * ux + (ry - sy) * uy))
+        px, py = sx + proj_s * ux, sy + proj_s * uy
+        cte = math.hypot(rx - px, ry - py)
+        if cte > 0.75 or (seg_len - proj_s) < (0.08 if self.motion_profile == "edge" else 0.15):
+            return None
+        smap = self._get_live_plan_map(self._load_static_map())
+        if smap is None:
+            return None
+        bhits, chits = self._stripe_rejoin_hits()
+        return {
+            "smap": smap, "bhits": bhits, "chits": chits, "min_wall_d": min_wall_d,
+            "hold_offset_m": hold_offset_m, "live_obs_clearance_m": live_obs_clearance_m,
+            "sx": sx, "sy": sy, "gx": gx, "gy": gy, "ux": ux, "uy": uy,
+            "rx": rx, "ry": ry, "px": px, "py": py, "proj_s": proj_s, "seg_len": seg_len, "cte": cte,
+        }
+
+    def _build_stripe_line_path(
+        self, line_start: tuple, goal_xy: tuple,
+        hold_offset_m: float = 0.0, lateral_shift_m: float = 0.0,
+        via_points: list = None, min_wall_d: float = None,
+        live_obs_clearance_m: float = 0.0,
+    ) -> list:
+        """Build collision-checked rejoin polyline back onto intended stripe line (line_start -> goal_xy)."""
+        ctx = self._build_rejoin_ctx(line_start, goal_xy, min_wall_d, hold_offset_m, live_obs_clearance_m)
+        if ctx is None:
+            return []
+        rx, ry, gx, gy = ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"]
+        if via_points and hold_offset_m <= 0.0:
+            vias = self._filter_via_points(via_points, rx, ry, gx, gy, ctx["ux"], ctx["uy"])
+            if vias:
+                via_dense = self._validate_and_densify_rejoin([(rx, ry)] + vias + [(gx, gy)], ctx, step_m=0.08)
+                if via_dense:
+                    return via_dense
+        if hold_offset_m > 0.0:
+            cand, already_dense = self._build_hold_offset_cand(ctx, hold_offset_m, lateral_shift_m)
+            return cand if already_dense else self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)
+        if self.motion_profile == "edge":
+            cand = self._build_edge_rejoin_cand(ctx)
+        else:
+            rejoin_s = min(ctx["seg_len"], ctx["proj_s"] + max(0.25, min(0.45, 1.5 * ctx["cte"])))
+            mid = [(ctx["sx"] + rejoin_s * ctx["ux"], ctx["sy"] + rejoin_s * ctx["uy"])] if (ctx["cte"] >= 0.04 and (ctx["seg_len"] - rejoin_s) > 0.05) else []
+            cand = [(rx, ry)] + mid + [(gx, gy)]
+        return self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)

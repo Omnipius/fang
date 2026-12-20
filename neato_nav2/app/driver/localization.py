@@ -1,0 +1,384 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Stationary/continuous Chamfer localization loop, drift guard, and spin relocalization."""
+
+from contextlib import nullcontext
+import math
+import time
+
+from driver.geom_utils import wrap_angle
+
+
+class LocalizationMixin:
+    def _spin_relocalize(self):
+        """Perform small +/-0.60 rad sweeps with fresh scans to refresh AMCL and clear costmaps."""
+        if not self.engaged or not self.auto_mode or not self.sock or self.wheel_drops:
+            return
+        if self._front_corner_tight(0.245):
+            rear_vals = [self.last_ranges[d] for d in range(155, 206) if 0.16 <= self.last_ranges[d] <= 5.05]
+            if rear_vals and min(rear_vals) > 0.28:
+                self.get_logger().info("D-corner tight before spin relocalize -> backing 90mm first")
+                self.move_done_ev.clear()
+                self._send_line("#MOVE -90 70")
+                self.move_done_ev.wait(timeout=4.0)
+                self._wait_fresh_scan(timeout=2.0)
+            else:
+                self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
+                self._clear_costmaps()
+                return
+        self.get_logger().info("Recovery spin relocalization (+/-0.60 rad)")
+        for ang in (0.60, -0.60):
+            self.rotate_done_ev.clear()
+            self._send_line(f"#ROTATE_REL {ang:.4f}")
+            self.rotate_done_ev.wait(timeout=5.0)
+            self._wait_fresh_scan(timeout=2.5)
+        self._clear_costmaps()
+
+    def _pose_from_scan_odom(self, scan_odom) -> tuple:
+        if scan_odom is None:
+            return float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        tf_lock = getattr(self, "_tf_lock", None)
+        with (tf_lock if tf_lock is not None else nullcontext()):
+            tx, ty, tyaw = self.tf_map_odom
+        c, s = math.cos(tyaw), math.sin(tyaw)
+        return tx + c * scan_odom[0] - s * scan_odom[1], ty + s * scan_odom[0] + c * scan_odom[1], wrap_angle(tyaw + scan_odom[2])
+
+    def _allow_drift_guard_tier2_jump(self, label: str, res: dict, smap: dict, ranges: list, lx_off: float, ly_off: float) -> bool:
+        if label != "drift_guard" or int(getattr(self, "_high_err_streak", 0)) < 6:
+            return False
+        if not (float(res.get("dpos", 0.0)) <= 1.50 and float(res.get("best_err", 9.9)) <= 0.085 and float(res.get("best_inlier", 0.0)) >= 0.55 and (float(res.get("cur_err", 0.0)) - float(res.get("best_err", 9.9))) >= 0.10):
+            return False
+        pts_dg = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
+        if pts_dg is None:
+            return False
+        blk = self._chamfer_ray_blocked_frac(smap, pts_dg[0], pts_dg[1], float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"]), laser_x=lx_off, laser_y=ly_off)
+        return blk <= 0.18
+
+    def _apply_accepted_stationary_fix(self, label: str, res: dict, smap: dict, ranges: list, scan_odom, scan_seq: int, lx_off: float, ly_off: float):
+        if self.wheel_drops or self.snag_ev.is_set():
+            return {"ok": False, "reason": "wheel_drop_or_snag"}
+        big_jump = int(res.get("tier", 1)) >= 2 and (float(res.get("dpos", 0.0)) > 0.45 or abs(float(res.get("dyaw_deg", 0.0))) > 45.0)
+        if big_jump and not self._allow_drift_guard_tier2_jump(label, res, smap, ranges, lx_off, ly_off):
+            self.get_logger().warning(f"[TURN_FIX:{label}] Rejected excessive tier={int(res.get('tier', 2))} jump (dpos={float(res.get('dpos', 0.0)):.3f}m, dyaw={float(res.get('dyaw_deg', 0.0)):+.1f}deg)")
+            return {"ok": False, "reason": "excessive_tier2_jump"}
+        bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
+        kw = {"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if scan_odom is not None else {}
+        self._set_map_pose(bx, by, byaw, reproject_scan=True, is_pose_fix=True, **kw)
+        self._last_localized_scan_seq, self._high_err_streak, self._drift_fix_needed = scan_seq, 0, False
+        if int(res.get("tier", 1)) >= 2:
+            self._clear_costmaps()
+        if float(res.get("dpos", 0.0)) >= 0.015 or abs(float(res.get("dyaw_deg", 0.0))) >= 1.0:
+            self.get_logger().info(f"[TURN_FIX:{label}] tier={res.get('tier', 1)} err={res['cur_err']:.3f}->{res['best_err']:.3f}m dpos={res['dpos']:.3f}m dyaw={res['dyaw_deg']:+.1f}deg pose=({bx:.2f},{by:.2f},{math.degrees(byaw):+.1f}deg)")
+        return None
+
+    def _apply_stationary_fix_result(self, label: str, res: dict, smap: dict, ranges: list, scan_odom, scan_seq: int, cur_pose: tuple, lx_off: float, ly_off: float):
+        if res.get("accept"):
+            rej = self._apply_accepted_stationary_fix(label, res, smap, ranges, scan_odom, scan_seq, lx_off, ly_off)
+            if rej is not None:
+                return rej
+        self._maybe_update_env_after_fix(res, smap, ranges, cur_pose)
+        return res
+
+    def _maybe_update_env_after_fix(self, res: dict, smap: dict, ranges: list, cur_pose: tuple):
+        if res.get("accept"):
+            ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
+            uerr, u_inlier = float(res.get("best_err", 9.9)), float(res.get("best_inlier", 1.0))
+            u_trim = float(res.get("best_trim_err", uerr))
+        else:
+            ux, uy, uyaw = cur_pose
+            uerr, u_inlier = float(res.get("cur_err", 9.9)), float(res.get("cur_inlier", 1.0))
+            u_trim = float(res.get("cur_trim_err", uerr))
+        self._last_chamfer_inlier = u_inlier
+        if uerr < 0.085 or (u_trim < 0.055 and u_inlier >= 0.42):
+            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
+
+    def _fix_aborted(self, include_snag: bool = False) -> bool:
+        base = self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
+        return bool(base or (include_snag and self.snag_ev.is_set()))
+
+    def _prepare_stationary_scan(self, label: str, wait_timeout: float, force_rescan: bool):
+        already_stopped = int(getattr(self, "esp_mode", 0)) == 0 and abs(float(getattr(self, "vx", 0.0))) <= 0.015 and abs(float(getattr(self, "vth", 0.0))) <= 0.02
+        is_tap = getattr(self, "lds_source", "") == "tap"
+        if getattr(self, "sock", None) is not None and (not already_stopped or (force_rescan and not is_tap)):
+            self._send_line("#STOP_WHEELS")
+        eff_wait = min(float(wait_timeout), 1.8) if is_tap else float(wait_timeout)
+        self._last_wait_scan_fresh = True
+        self._wait_fresh_scan(timeout=eff_wait)
+        if not getattr(self, "_last_wait_scan_fresh", True):
+            self.get_logger().warning(f"[TURN_FIX:{label}] no fresh scan within {eff_wait:.1f}s -> skipping stale match")
+            return False
+        return True
+
+    def _stationary_pose_fix(self, label: str = "turn", wait_timeout: float = 3.8, force_rescan: bool = True) -> dict:
+        """Wait for a fresh stationary LIDAR scan and run synchronous Chamfer pose fix."""
+        if self._fix_aborted():
+            return {"ok": False, "reason": "aborted"}
+        self._stationary_fix_active = True
+        try:
+            if not self._prepare_stationary_scan(label, wait_timeout, force_rescan):
+                return {"ok": False, "reason": "stale_scan_timeout"}
+            if self._fix_aborted(include_snag=True):
+                return {"ok": False, "reason": "aborted"}
+            smap = self._load_static_map()
+            if smap is None:
+                return {"ok": False, "reason": "no_static_map"}
+            with (getattr(self, "_loc_lock", None) or nullcontext()):
+                with (getattr(self, "_chamfer_lock", None) or nullcontext()):
+                    ranges, scan_odom, scan_seq = list(self.last_ranges), getattr(self, "_last_scan_odom", None), int(getattr(self, "_last_scan_seq", 0))
+                cur_pose = self._pose_from_scan_odom(scan_odom)
+                lx_off, ly_off = self._laser_offset()
+                res = self._chamfer_track_step(smap, ranges, *cur_pose, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off)
+                return self._apply_stationary_fix_result(label, res, smap, ranges, scan_odom, scan_seq, cur_pose, lx_off, ly_off) if res.get("ok") else res
+        finally:
+            self._stationary_fix_active = False
+
+    def _validated_scan_odom(self, scan_odom):
+        if scan_odom is None:
+            return None
+        cur_ox, cur_oy, cur_oth = float(getattr(self, "odom_x", 0.0)), float(getattr(self, "odom_y", 0.0)), float(getattr(self, "odom_th", 0.0))
+        if math.hypot(float(scan_odom[0]) - cur_ox, float(scan_odom[1]) - cur_oy) > 0.35 or abs(wrap_angle(float(scan_odom[2]) - cur_oth)) > 0.50:
+            self.get_logger().warning(f"[LOC_RECOVER] Ignoring stale scan_odom=({float(scan_odom[0]):.2f},{float(scan_odom[1]):.2f},{float(scan_odom[2]):.2f}) vs live odom=({cur_ox:.2f},{cur_oy:.2f},{cur_oth:.2f})")
+            return None
+        return scan_odom
+
+    def _scan_too_stale_for_reloc(self, force_global: bool) -> bool:
+        if getattr(self, "lds_stalled_ev", None) is not None and self.lds_stalled_ev.is_set():
+            return True
+        return (not force_global) and float(getattr(self, "_last_scan_ts", 0.0)) > 0.0 and (time.monotonic() - float(self._last_scan_ts)) > 8.0
+
+    def _run_reloc_match(self, smap, ranges, cur_x, cur_y, cur_yaw, force_global, lx_off, ly_off) -> dict:
+        if force_global:
+            return self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off)
+        return self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, allow_global=False)
+
+    def _auto_relocalize_if_drifted(self, force_global: bool = False) -> dict:
+        """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
+        if self._scan_too_stale_for_reloc(force_global):
+            return {"reseeded": False, "reason": "stale_or_frozen_scan"}
+        smap = self._load_static_map()
+        if smap is None:
+            return {"reseeded": False, "reason": "no_static_map"}
+        with (getattr(self, "_loc_lock", None) or nullcontext()):
+            with (getattr(self, "_chamfer_lock", None) or nullcontext()):
+                ranges, scan_odom, scan_seq = list(self.last_ranges), getattr(self, "_last_scan_odom", None), int(getattr(self, "_last_scan_seq", 0))
+            scan_odom = self._validated_scan_odom(scan_odom)
+            cur_x, cur_y, cur_yaw = self._pose_from_scan_odom(scan_odom)
+            res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset())
+            if not res.get("ok"):
+                return {"reseeded": False, **res}
+            if not res.get("accept"):
+                reason = "pose_ok" if (not force_global and res["cur_err"] <= 0.10) else "no_confident_match"
+                return {"reseeded": False, "cur_err": res["cur_err"], "best_err": res["best_err"], "reason": reason}
+            bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
+            kw = {"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if scan_odom is not None else {}
+            self._set_map_pose(bx, by, byaw, is_pose_fix=True, **kw)
+            self._last_localized_scan_seq, self._high_err_streak, self._drift_fix_needed = scan_seq, 0, False
+            self.get_logger().warning(f"[LOC_RECOVER] tier={res.get('tier', 0)} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
+        self._clear_costmaps()
+        self._wait_fresh_scan(timeout=2.5)
+        return {"reseeded": True, "old_amcl": [round(cur_x, 3), round(cur_y, 3), round(cur_yaw, 3)], "old_err": res["cur_err"], "new_amcl": list(self.amcl_pose), "new_err": res["best_err"]}
+
+    def _tier1_gains(self, is_clean: bool, best_err: float, best_inlier: float) -> tuple:
+        if not is_clean:
+            return 0.55, 0.045, 0.60, 4.0
+        return (0.65, 0.055, 0.85, 8.0) if (best_err < 0.055 and best_inlier >= 0.45) else (0.50, 0.045, 0.65, 5.0)
+
+    def _confirm_large_yaw_step(self, raw_dyaw_deg: float, best_err: float, is_clean: bool, now_c: float) -> bool:
+        if abs(raw_dyaw_deg) < 8.0 or (best_err < 0.050 and is_clean):
+            self._pending_yaw_sign = 0
+            return True
+        sgn = 1 if raw_dyaw_deg > 0.0 else -1
+        confirmed = int(getattr(self, "_pending_yaw_sign", 0)) == sgn and (now_c - float(getattr(self, "_pending_yaw_ts", 0.0))) <= 1.8
+        self._pending_yaw_sign, self._pending_yaw_ts = sgn, now_c
+        return confirmed
+
+    def _compute_moving_tier1_step(self, cur_x: float, cur_y: float, cur_yaw: float, res: dict, now_c: float) -> tuple:
+        """Compute per-scan moving Tier-1 pose step with crisp heading relock and outlier guard."""
+        bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
+        raw_dpos, raw_dyaw_deg = math.hypot(bx - cur_x, by - cur_y), math.degrees(wrap_angle(byaw - cur_yaw))
+        best_err, is_clean = float(res.get("best_err", 9.9)), self.motion_profile in ("clean", "edge")
+        if not self._confirm_large_yaw_step(raw_dyaw_deg, best_err, is_clean, now_c):
+            return (cur_x, cur_y, cur_yaw, True)
+        alpha_pos, max_dpos, alpha_yaw, max_dyaw_deg = self._tier1_gains(is_clean, best_err, float(res.get("best_inlier", 0.0)))
+        sx, sy = alpha_pos * (bx - cur_x), alpha_pos * (by - cur_y)
+        sd = math.hypot(sx, sy)
+        if sd > max_dpos:
+            sx, sy = sx * (max_dpos / sd), sy * (max_dpos / sd)
+        lim = math.radians(max_dyaw_deg)
+        return (cur_x + sx, cur_y + sy, wrap_angle(cur_yaw + max(-lim, min(lim, alpha_yaw * wrap_angle(byaw - cur_yaw)))), raw_dpos < 0.012 and abs(raw_dyaw_deg) < 0.4)
+
+    def _guard_should_run(self) -> bool:
+        if not (self.engaged and self.auto_mode and self.mode == "nav"):
+            return False
+        if self.busy_maneuver in ("dock_backup", "undock") or self.wheel_drops:
+            return False
+        if getattr(self, "lds_stalled_ev", None) is not None and self.lds_stalled_ev.is_set():
+            return False
+        return not (getattr(self, "_stationary_fix_active", False) or getattr(self, "_in_corner_maneuver", False) or int(getattr(self, "esp_mode", 0)) in (3, 4))
+
+    def _resolve_guard_step(self, cur_x: float, cur_y: float, cur_yaw: float, ox: float, oy: float, oth: float, res: dict, is_stationary: bool, now_c: float):
+        bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
+        tier, raw_dpos, raw_dyaw_deg = int(res.get("tier", 1)), math.hypot(bx - cur_x, by - cur_y), math.degrees(wrap_angle(byaw - cur_yaw))
+        if tier == 1 and not is_stationary:
+            self._pending_rec_tf = None
+            return self._compute_moving_tier1_step(cur_x, cur_y, cur_yaw, res, now_c)
+        if tier in (2, 3) and not is_stationary and (raw_dpos >= 0.30 or abs(raw_dyaw_deg) >= 15.0):
+            return self._confirm_moving_recovery_step(bx, by, byaw, ox, oy, oth, cur_x, cur_y, cur_yaw, res, tier, raw_dpos, raw_dyaw_deg, now_c)
+        self._pending_yaw_sign, self._pending_rec_tf = 0, None
+        return (bx, by, byaw, False)
+
+    def _confirm_moving_recovery_step(self, bx, by, byaw, ox, oy, oth, cur_x, cur_y, cur_yaw, res, tier, raw_dpos, raw_dyaw_deg, now_c):
+        if tier == 2 and (abs(raw_dyaw_deg) > 45.0 or (raw_dpos > 0.45 and (float(res.get("best_err", 9.0)) > 0.060 or self.motion_profile in ("edge", "clean")))):
+            self._pending_rec_tf = None
+            return (cur_x, cur_y, cur_yaw, True)
+        self._pending_yaw_sign = 0
+        c_tyaw = wrap_angle(byaw - oth)
+        ct_c, st_c = math.cos(c_tyaw), math.sin(c_tyaw)
+        c_tx, c_ty = bx - (ct_c * ox - st_c * oy), by - (st_c * ox + ct_c * oy)
+        p_rec = getattr(self, "_pending_rec_tf", None)
+        if p_rec is not None:
+            p_ts, p_tx, p_ty, p_tyaw = p_rec
+            ct_p, st_p = math.cos(p_tyaw), math.sin(p_tyaw)
+            exp_x, exp_y, exp_yaw = p_tx + ct_p * ox - st_p * oy, p_ty + st_p * ox + ct_p * oy, wrap_angle(p_tyaw + oth)
+            if (now_c - p_ts) <= 12.0 and math.hypot(bx - exp_x, by - exp_y) <= 0.28 and abs(math.degrees(wrap_angle(byaw - exp_yaw))) <= 10.0:
+                self._pending_rec_tf = None
+                return (bx, by, byaw, False)
+        self._pending_rec_tf = (now_c, c_tx, c_ty, c_tyaw)
+        return (cur_x, cur_y, cur_yaw, True)
+
+    def _check_rear_impact_from_guard(self, res: dict, skip_pose_fix: bool, tier: int):
+        err_drop = float(res["cur_err"]) - float(res["best_err"])
+        dpos, dyaw = float(res["dpos"]), abs(float(res["dyaw_deg"]))
+        if (
+            (not skip_pose_fix) and tier == 1 and self.vx < -0.015 and not self._in_corner_maneuver
+            and (time.monotonic() - self._last_corner_maneuver_end_ts) > 4.0
+            and (time.monotonic() - self._last_bump_ts) > 4.0
+            and float(res["best_err"]) < 0.080 and err_drop >= 0.035 and (dpos >= 0.09 or dyaw >= 15.0)
+        ):
+            self._send_line("#STOP_WHEELS")
+            self._record_rear_obstacle()
+            self._last_rear_collision_ts = time.monotonic()
+            self.move_done_ev.set()
+            self.bumper_ev.set()
+            self.get_logger().warning(f"[REAR_IMPACT] Sudden odom-vs-LIDAR mismatch while backing (dpos={dpos:.2f}m, dyaw={dyaw:.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels & marked rear obstacle")
+
+    def _handle_guard_accepted(self, cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c):
+        self._high_err_streak = 0
+        tier = int(res.get("tier", 1))
+        nx, ny, nyaw, skip = self._resolve_guard_step(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c)
+        if not skip:
+            self._drift_fix_needed = False
+            self._set_map_pose(nx, ny, nyaw, ox=ox, oy=oy, oth=oth, reproject_scan=True, is_pose_fix=True)
+        elif float(res.get("cur_err", 0.0)) < 0.22:
+            self._drift_fix_needed = False
+        self._check_rear_impact_from_guard(res, skip, tier)
+        bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
+        if tier in (2, 3, 4):
+            if skip:
+                self.get_logger().info(f"[LOC_CANDIDATE] tier={tier} awaiting 2nd scan old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> cand=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
+            else:
+                self._last_reseed_ts = time.monotonic()
+                self.get_logger().warning(f"[LOC_RECOVER] tier={tier} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
+        elif not skip and (res["dpos"] >= 0.06 or abs(res["dyaw_deg"]) >= 4.0):
+            self.get_logger().info(f"[LOC_TRACK] err={res['cur_err']:.3f}->{res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
+
+    def _update_drift_streak(self, res: dict, pending_rec_active: bool):
+        cur_err = float(res.get("cur_err", 0.0))
+        if cur_err <= 0.16:
+            self._high_err_streak, self._drift_fix_needed = 0, False
+            return
+        streak = int(getattr(self, "_high_err_streak", 0)) + 1
+        self._high_err_streak = streak
+        self._run_max_drift_streak = max(int(getattr(self, "_run_max_drift_streak", 0)), streak)
+        cur_trim = float(res.get("cur_trim_err", cur_err))
+        if self.motion_profile not in ("clean", "edge") or getattr(self, "_in_corner_maneuver", False) or cur_err < 0.22:
+            return
+        if (streak >= 6 or (pending_rec_active and streak >= 4)) and cur_trim >= 0.12:
+            self._drift_fix_needed = True
+        if streak >= 4 and cur_trim >= 0.14:
+            self.get_logger().warning(f"[LOC_DRIFT_GUARD] Persistent drift (streak={streak}, err={cur_err:.3f}m)")
+
+    def _guard_env_update_ready(self, res: dict, abs_vth: float, now_c: float) -> bool:
+        if not res.get("ok") or getattr(self, "_in_corner_maneuver", False) or int(getattr(self, "esp_mode", 0)) in (3, 4):
+            return False
+        if abs_vth >= 0.05 or abs(float(getattr(self, "vth", 0.0))) >= 0.05 or abs(float(res.get("dyaw_deg", 0.0))) >= 2.5:
+            return False
+        return (now_c - float(getattr(self, "_last_live_env_ts", 0.0))) >= 1.0
+
+    def _extract_env_pose_stats(self, res: dict, cur_x: float, cur_y: float, cur_yaw: float):
+        if res.get("accept"):
+            uerr = float(res.get("best_err", 9.9))
+            return float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"]), uerr, float(res.get("best_trim_err", uerr)), float(res.get("best_inlier", 1.0))
+        uerr = float(res.get("cur_err", 9.9))
+        return cur_x, cur_y, cur_yaw, uerr, float(res.get("cur_trim_err", uerr)), float(res.get("cur_inlier", 1.0))
+
+    def _maybe_guard_update_live_env(self, smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c):
+        if not self._guard_env_update_ready(res, abs_vth, now_c):
+            return
+        ux, uy, uyaw, uerr, u_trim, u_inlier = self._extract_env_pose_stats(res, cur_x, cur_y, cur_yaw)
+        self._last_chamfer_inlier = u_inlier
+        ok = (uerr < 0.050) or (uerr < 0.080 and u_trim < 0.042 and u_inlier >= 0.55)
+        if ok and uerr >= 0.050:
+            pts_le = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
+            if pts_le is not None and self._chamfer_ray_blocked_frac(smap, pts_le[0], pts_le[1], ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off) > 0.22:
+                ok = False
+        if ok:
+            self._last_live_env_ts = now_c
+            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
+
+    def _guard_skip_stationary(self, ox: float, oy: float, oth: float, is_stationary: bool, now_c: float) -> bool:
+        last_odom = getattr(self, "_last_chamfer_odom", None)
+        if not is_stationary or last_odom is None or float(getattr(self, "_last_chamfer_err", 9.9)) >= 0.065:
+            return False
+        if (now_c - float(getattr(self, "_last_chamfer_run_ts", 0.0))) >= 2.0:
+            return False
+        return math.hypot(ox - last_odom[0], oy - last_odom[1]) < 0.015 and abs(wrap_angle(oth - last_odom[2])) < 0.02
+
+    def _guard_recovery_flags(self, abs_vth: float, is_stationary: bool, now_c: float) -> tuple:
+        p_rec = getattr(self, "_pending_rec_tf", None)
+        pending_rec = bool(p_rec is not None and (now_c - float(p_rec[0])) <= 12.0)
+        min_gap = 0.0 if pending_rec else (2.0 if is_stationary else 4.0)
+        allow_rec = abs_vth < (0.12 if is_stationary else 0.06) and (time.monotonic() - self._last_reseed_ts) >= min_gap
+        allow_global = allow_rec and self.busy_maneuver is not None and self.motion_profile not in ("clean", "edge") and int(getattr(self, "_high_err_streak", 0)) >= 8
+        return pending_rec, allow_rec, allow_global
+
+    def _guard_scan_too_fast(self, abs_vth: float, valid: int) -> bool:
+        return abs_vth >= 0.25 or abs(float(getattr(self, "vth", 0.0))) >= 0.25 or valid < 60
+
+    def _run_chamfer_guard_once(self, item, now_c: float):
+        ranges, ox, oy, oth, abs_vth, valid, scan_seq = item
+        if self._guard_scan_too_fast(abs_vth, valid):
+            return
+        is_stationary = abs(float(getattr(self, "vx", 0.0))) < 0.015 and abs(float(getattr(self, "vth", 0.0))) < 0.02
+        smap = None if self._guard_skip_stationary(ox, oy, oth, is_stationary, now_c) else self._load_static_map()
+        if smap is None:
+            return
+        with (getattr(self, "_loc_lock", None) or nullcontext()):
+            if getattr(self, "_stationary_fix_active", False) or scan_seq <= int(getattr(self, "_last_localized_scan_seq", -1)):
+                return
+            cur_x, cur_y, cur_yaw = self._pose_from_scan_odom((ox, oy, oth))
+            pending_rec, allow_rec, allow_global = self._guard_recovery_flags(abs_vth, is_stationary, now_c)
+            lx_off, ly_off = self._laser_offset()
+            res = self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=allow_rec, allow_full_yaw=is_stationary, laser_x=lx_off, laser_y=ly_off, allow_global=allow_global)
+            self._last_localized_scan_seq, self._last_chamfer_run_ts, self._last_chamfer_odom = scan_seq, time.monotonic(), (ox, oy, oth)
+            if not res.get("ok"):
+                return
+            self._last_chamfer_err = float(res["best_err"]) if res.get("accept") else float(res.get("cur_err", 9.9))
+            self._handle_guard_accepted(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c) if res.get("accept") else self._update_drift_streak(res, pending_rec)
+            self._maybe_guard_update_live_env(smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c)
+
+    def _chamfer_guard_loop(self):
+        """Continuous Chamfer scan-to-map tracker woken on each incoming #S scan."""
+        while True:
+            self._chamfer_ev.wait(timeout=2.0)
+            self._chamfer_ev.clear()
+            if not self._guard_should_run():
+                continue
+            with self._chamfer_lock:
+                item, self._chamfer_scan = self._chamfer_scan, None
+            if not item:
+                continue
+            try:
+                self._run_chamfer_guard_once(item, time.monotonic())
+            except Exception as exc:
+                self.get_logger().warning(f"Chamfer guard check failed: {exc}")

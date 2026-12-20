@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Static map loading, distance transform, live plan map cache, and Nav2 map sync."""
+
+from collections import deque
+import json
+import math
+import os
+import threading
+
+from nav2_msgs.srv import ClearEntireCostmap, LoadMap
+import numpy as np
+from PIL import Image
+
+from furniture_map import extract_furniture_islands, reconcile_furniture_map
+
+
+class LiveEnvStoreMixin:
+    def _load_static_map(self):
+        """Lazily load and cache static house map arrays from /data/maps for scan-to-map matching."""
+        if self._static_map_cache is not None:
+            return self._static_map_cache
+        yaml_p, pgm_p = "/data/maps/map.yaml", "/data/maps/map.pgm"
+        if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
+            return None
+        try:
+            res, ox, oy = 0.05, 0.0, 0.0
+            with open(yaml_p, "r", encoding="utf-8") as f:
+                for ln in f:
+                    if ln.startswith("resolution:"):
+                        res = float(ln.split(":", 1)[1])
+                    elif ln.startswith("origin:"):
+                        orig = json.loads(ln.split(":", 1)[1])
+                        ox, oy = float(orig[0]), float(orig[1])
+            with Image.open(pgm_p) as im:
+                arr = np.array(im.convert("L"))
+            h, w = arr.shape
+            occ, free = arr < 100, arr >= 230
+            self._static_map_cache = {
+                "arr": arr, "pgm_path": pgm_p, "occ": occ, "free": free,
+                "dist_map": self._compute_dist_map(occ, res),
+                "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
+            }
+            return self._static_map_cache
+        except Exception as exc:
+            self.get_logger().warning(f"Static map load failed: {exc}")
+            return None
+
+    @staticmethod
+    def _compute_dist_map(occ: np.ndarray, res: float, d_cap: float = 1.5) -> np.ndarray:
+        """Compute Euclidean-like distance transform (capped at d_cap m) from occupied cells."""
+        dist_map = np.where(occ, 0.0, d_cap).astype(np.float32)
+        diag = float(res) * 1.41421356
+        for _ in range(int(math.ceil(d_cap / max(float(res), 0.01)))):
+            dp = np.pad(dist_map, 1, constant_values=d_cap)
+            nd = np.minimum(dist_map, np.minimum(dp[:-2, 1:-1] + res, dp[2:, 1:-1] + res))
+            nd = np.minimum(nd, np.minimum(dp[1:-1, :-2] + res, dp[1:-1, 2:] + res))
+            nd = np.minimum(nd, np.minimum(dp[:-2, :-2] + diag, dp[:-2, 2:] + diag))
+            nd = np.minimum(nd, np.minimum(dp[2:, :-2] + diag, dp[2:, 2:] + diag))
+            if np.array_equal(nd, dist_map):
+                break
+            dist_map = nd
+        return dist_map
+
+    def _env_paths(self) -> tuple:
+        map_pgm = getattr(self, "map_pgm_path", None)
+        base_dir = os.path.dirname(map_pgm) if map_pgm else "/data/maps"
+        return (os.path.join(base_dir, "live_env_delta.npy"), os.path.join(base_dir, "map_live_plan.pgm"))
+
+    def _env_yaml_path(self) -> str:
+        _, pgm_p = self._env_paths()
+        return os.path.join(os.path.dirname(pgm_p), "map_live_plan.yaml")
+
+    @staticmethod
+    def _bfs_5x5_component(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, h: int, w: int) -> list:
+        comp, q = [], deque([(r0, c0)])
+        vis[r0, c0] = True
+        while q:
+            cr, cc = q.popleft()
+            comp.append((cr, cc))
+            for nr in range(max(0, cr - 2), min(h, cr + 3)):
+                for nc in range(max(0, cc - 2), min(w, cc + 3)):
+                    if mask[nr, nc] and not vis[nr, nc]:
+                        vis[nr, nc] = True
+                        q.append((nr, nc))
+        return comp
+
+    @classmethod
+    def _filter_live_added_clusters(cls, added_mask: np.ndarray, min_cells: int = 6) -> np.ndarray:
+        """Drop isolated <min_cells speckles using 5x5 neighborhood BFS, matching coverage_planner."""
+        if added_mask is None or not np.any(added_mask):
+            return added_mask if added_mask is not None else np.zeros((0, 0), dtype=bool)
+        h, w = added_mask.shape
+        out, vis = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
+        ay_list, ax_list = np.where(added_mask)
+        for r0, c0 in zip(ay_list.tolist(), ax_list.tolist()):
+            if vis[r0, c0]:
+                continue
+            comp = cls._bfs_5x5_component(added_mask, vis, r0, c0, h, w)
+            if len(comp) >= min_cells:
+                for rr, cc in comp:
+                    out[rr, cc] = True
+        return out
+
+    def _build_live_from_mem(self, smap: dict, added_m: np.ndarray, cleared_m: np.ndarray, h: int, w: int):
+        shifted_occ = getattr(self, "_env_shifted_occ", None)
+        if shifted_occ is not None and shifted_occ.shape == (h, w):
+            non_shifted = added_m & smap["free"] & (~shifted_occ)
+            added_solid = (
+                self._filter_live_added_clusters(non_shifted, min_cells=6)
+                | (added_m & shifted_occ) | (added_m & (~smap["free"]))
+            )
+        else:
+            added_solid = self._filter_live_added_clusters(added_m & smap["free"], min_cells=6) | (added_m & (~smap["free"]))
+        if not (np.any(added_solid) or np.any(cleared_m)):
+            return None
+        base_arr = smap.get("arr", np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)))
+        arr_live = np.array(base_arr, dtype=np.uint8, copy=True)
+        arr_live[added_solid] = 0
+        arr_live[cleared_m] = 254
+        return (smap["occ"] | added_solid) & (~cleared_m), (smap["free"] & (~added_solid)) | cleared_m, arr_live
+
+    def _build_live_from_disk(self, smap: dict, pgm_p: str, h: int, w: int):
+        try:
+            with open(pgm_p, "rb") as lfp:
+                with Image.open(lfp) as lim:
+                    arr_live = np.array(lim.convert("L"))
+            if arr_live.shape != (h, w):
+                return None
+            base_arr = smap.get("arr")
+            added_raw = smap["free"] & (arr_live < 100)
+            added_unk = (~smap["free"]) & (~smap["occ"]) & (arr_live < 100)
+            added_solid = self._filter_live_added_clusters(added_raw, min_cells=6) | added_unk
+            cleared_d = ((base_arr < 230) if (base_arr is not None and base_arr.shape == (h, w)) else (~smap["free"])) & (arr_live >= 230)
+            if not (np.any(added_solid) or np.any(cleared_d)):
+                return None
+            src_arr = base_arr if base_arr is not None else np.where(smap["occ"], 0, np.where(smap["free"], 254, 205))
+            out_arr = np.array(src_arr, dtype=np.uint8, copy=True)
+            out_arr[added_solid] = 0
+            out_arr[cleared_d] = 254
+            return (smap["occ"] | added_solid) & (~cleared_d), (smap["free"] & (~added_solid)) | cleared_d, out_arr
+        except Exception:
+            return None
+
+    def _has_mem_env_masks(self, h: int, w: int):
+        added_m, cleared_m = getattr(self, "_env_added_mask", None), getattr(self, "_env_cleared_mask", None)
+        ok = added_m is not None and cleared_m is not None and added_m.shape == (h, w) and cleared_m.shape == (h, w)
+        return ok, added_m, cleared_m
+
+    def _live_plan_cache_hit(self, ver: int, h: int, w: int, pgm_p: str, has_mem: bool, has_disk: bool):
+        key = (ver, h, w, os.path.getmtime(pgm_p) if (not has_mem and has_disk) else 0.0)
+        cached = getattr(self, "_live_plan_map_cache", None)
+        return key, (cached if (cached is not None and getattr(self, "_live_plan_map_ver", None) == key) else None)
+
+    def _live_plan_skip(self, has_mem: bool, added_m, cleared_m, has_disk: bool) -> bool:
+        if has_mem:
+            return not (np.any(added_m) or np.any(cleared_m))
+        return not has_disk
+
+    def _get_live_plan_map(self, smap: dict):
+        """Return planning map dict incorporating live furniture additions & clearings."""
+        if smap is None:
+            return None
+        h, w = int(smap["h"]), int(smap["w"])
+        has_mem, added_m, cleared_m = self._has_mem_env_masks(h, w)
+        _, pgm_p = self._env_paths()
+        has_disk = bool(pgm_p and os.path.exists(pgm_p))
+        if self._live_plan_skip(has_mem, added_m, cleared_m, has_disk):
+            return smap
+        cache_key, hit = self._live_plan_cache_hit(int(getattr(self, "_live_env_version", 0)), h, w, pgm_p, has_mem, has_disk)
+        if hit is not None:
+            return hit
+        built = self._build_live_from_mem(smap, added_m, cleared_m, h, w) if has_mem else self._build_live_from_disk(smap, pgm_p, h, w)
+        if built is None:
+            return smap
+        occ_live, free_live, arr_live = built
+        live_smap = {
+            "arr": arr_live, "pgm_path": pgm_p if has_disk else smap.get("pgm_path", "/data/maps/map.pgm"),
+            "occ": occ_live, "free": free_live, "dist_map": self._compute_dist_map(occ_live, float(smap["res"])),
+            "res": float(smap["res"]), "ox": float(smap["ox"]), "oy": float(smap["oy"]), "h": h, "w": w,
+        }
+        self._live_plan_map_cache, self._live_plan_map_ver = live_smap, cache_key
+        return live_smap
+
+    def _sync_nav2_live_map_async(self, yaml_path: str, force: bool = False):
+        """Non-blocking LoadMap call on /map_server/load_map + clear global costmap."""
+        cli_load = getattr(self, "cli_load_map", None)
+        if cli_load is None or not yaml_path or not os.path.exists(yaml_path):
+            return
+        ver = int(getattr(self, "_live_env_version", 0))
+        if ((not force) and ver == int(getattr(self, "_nav2_live_map_ver", -1))) or getattr(self, "_nav2_live_map_syncing", False):
+            return
+        self._nav2_live_map_syncing = True
+        threading.Thread(target=self._nav2_live_map_worker, args=(cli_load, yaml_path, ver), daemon=True, name="nav2_live_map_sync").start()
+
+    def _nav2_live_map_worker(self, cli_load, yaml_path: str, ver: int):
+        try:
+            if not cli_load.wait_for_service(timeout_sec=1.5):
+                return
+            req = LoadMap.Request()
+            req.map_url = str(yaml_path)
+            fut = cli_load.call_async(req)
+            ev = threading.Event()
+            fut.add_done_callback(lambda _: ev.set())
+            if ev.wait(timeout=5.0) and fut.result() is not None and int(fut.result().result) == 0:
+                self._nav2_live_map_ver = ver
+                cli_clr = getattr(self, "cli_clear_global", None)
+                if cli_clr is not None and cli_clr.service_is_ready():
+                    cli_clr.call_async(ClearEntireCostmap.Request())
+                self.get_logger().info(f"[LIVE_ENV] Nav2 map_server synced -> {yaml_path} (v{ver})")
+        except Exception as exc:
+            self.get_logger().warning(f"Nav2 live map sync failed: {exc}")
+        finally:
+            self._nav2_live_map_syncing = False
+
+    @staticmethod
+    def _dilate_8(mask: np.ndarray, steps: int = 2) -> np.ndarray:
+        """8-connected binary dilation for `steps` cells."""
+        out = mask.copy()
+        for _ in range(steps):
+            p = np.pad(out, 1, constant_values=False)
+            out = p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:] | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | out
+        return out
+
+    def _compute_live_env_masks(self, free: np.ndarray) -> tuple:
+        """Compute live added/cleared masks using rigid island reconciliation when available."""
+        base_smap, islands = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None)
+        if base_smap is not None and islands is not None:
+            rec = reconcile_furniture_map(
+                base_smap, islands, self._env_log_odds, self._env_structural_mask,
+                getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
+                wall_clearable=getattr(self, "_env_wall_clearable", None),
+                wall_unk=getattr(self, "_env_wall_unk", None),
+            )
+            self._env_reconciled_arr, self._env_shifted_occ = rec["arr"], rec["shifted_occ"]
+            self._env_shifted_islands, self._env_removed_islands = rec["shifted_islands"], rec["removed_islands"]
+            return rec["added_mask"], rec["cleared_mask"]
+        log_odds, interior_clr = self._env_log_odds, self._env_interior_clearable
+        wall_clr, occ_st, rev_unk = getattr(self, "_env_wall_clearable", None), getattr(self, "_env_occ_structural", None), getattr(self, "_env_wall_unk", None)
+        cleared_int = interior_clr & (log_odds <= -2.0)
+        new_cleared = (cleared_int | (wall_clr & (log_odds <= -2.6))) if wall_clr is not None else cleared_int
+        wall_add_guard = self._dilate_8(occ_st & (~new_cleared), 2) if (occ_st is not None and np.any(new_cleared & occ_st)) else self._env_structural_mask
+        new_added = (~wall_add_guard) & free & (log_odds >= 2.2)
+        if rev_unk is not None and np.any(new_cleared):
+            new_added = new_added | (rev_unk & self._dilate_8(new_cleared, 2) & (log_odds >= 2.2))
+        return new_added, new_cleared
+
+    @staticmethod
+    def _flood_exterior_unknown(unknown: np.ndarray, border_mask: np.ndarray, h: int, w: int) -> np.ndarray:
+        ext_unk = np.zeros((h, w), dtype=bool)
+        sy_list, sx_list = np.where(unknown & border_mask)
+        if len(sy_list) == 0:
+            return ext_unk
+        q_ext = deque(zip(sy_list.tolist(), sx_list.tolist()))
+        ext_unk[sy_list, sx_list] = True
+        while q_ext:
+            cr, cc = q_ext.popleft()
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < h and 0 <= nc < w and unknown[nr, nc] and not ext_unk[nr, nc]:
+                    ext_unk[nr, nc] = True
+                    q_ext.append((nr, nc))
+        return ext_unk
+
+    @staticmethod
+    def _bfs_8_component(solid_or_int: np.ndarray, near_ext: np.ndarray, vis: np.ndarray, r0: int, c0: int, h: int, w: int) -> tuple:
+        comp, touches_ext, q = [], False, deque([(r0, c0)])
+        vis[r0, c0] = True
+        while q:
+            cr, cc = q.popleft()
+            comp.append((cr, cc))
+            touches_ext = touches_ext or bool(near_ext[cr, cc])
+            for nr in range(max(0, cr - 1), min(h, cr + 2)):
+                for nc in range(max(0, cc - 1), min(w, cc + 2)):
+                    if solid_or_int[nr, nc] and not vis[nr, nc]:
+                        vis[nr, nc] = True
+                        q.append((nr, nc))
+        return comp, touches_ext
+
+    @classmethod
+    def _classify_solid_components(cls, solid_or_int: np.ndarray, occ: np.ndarray, near_ext: np.ndarray, h: int, w: int) -> tuple:
+        occ_structural, occ_clearable, vis = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
+        oy_list, ox_list = np.where(solid_or_int)
+        for r0, c0 in zip(oy_list.tolist(), ox_list.tolist()):
+            if vis[r0, c0]:
+                continue
+            comp, touches_ext = cls._bfs_8_component(solid_or_int, near_ext, vis, r0, c0, h, w)
+            is_struct = touches_ext or len(comp) > 700
+            for cr, cc in comp:
+                if is_struct and occ[cr, cc]:
+                    occ_structural[cr, cc] = True
+                elif not is_struct:
+                    occ_clearable[cr, cc] = True
+        return occ_structural, occ_clearable
+
+    def _merge_display_clearable(self, interior_clearable: np.ndarray, free: np.ndarray, structural: np.ndarray, h: int, w: int) -> np.ndarray:
+        disp_p = os.path.join(os.path.dirname(self._env_paths()[1]), "map_display.pgm")
+        if not os.path.exists(disp_p):
+            return interior_clearable
+        try:
+            with open(disp_p, "rb") as dfp:
+                with Image.open(dfp) as dim:
+                    darr = np.array(dim.convert("L"))
+            if darr.shape == (h, w):
+                return interior_clearable | (free & (darr < 50) & (~structural))
+        except Exception:
+            pass
+        return interior_clearable
+
+    def _ensure_live_env_grid(self, smap: dict) -> bool:
+        """Initialize passive remapping log-odds grid separating walls from interior & wall-adjacent furniture."""
+        h, w = int(smap["h"]), int(smap["w"])
+        if self._env_log_odds is not None and self._env_log_odds.shape == (h, w):
+            return True
+        occ, free, dmap = smap.get("occ"), smap.get("free"), smap.get("dist_map")
+        if occ is None or free is None or dmap is None:
+            return False
+        unknown = (~occ) & (~free)
+        border_mask = np.zeros((h, w), dtype=bool)
+        border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
+        ext_unk = self._flood_exterior_unknown(unknown, border_mask, h, w)
+        near_ext = self._dilate_8(ext_unk | border_mask, 3)
+        occ_structural, occ_clearable = self._classify_solid_components(occ | (unknown & (~ext_unk)), occ, near_ext, h, w)
+        structural = self._dilate_8(occ_structural, 2)
+        interior_clearable = self._merge_display_clearable(occ_clearable & (~structural), free, structural, h, w)
+        border2 = np.zeros((h, w), dtype=bool)
+        border2[:min(2, h), :] = border2[max(0, h - 2):, :] = border2[:, :min(2, w)] = border2[:, max(0, w - 2):] = True
+        near_static_free = free.copy()
+        for _ in range(25):
+            pf = np.pad(near_static_free, 1, constant_values=False)
+            near_static_free = pf[:-2, 1:-1] | pf[2:, 1:-1] | pf[1:-1, :-2] | pf[1:-1, 2:] | near_static_free
+        self._env_structural_mask, self._env_occ_structural = structural, occ_structural
+        self._env_wall_unk = unknown & (~interior_clearable)
+        self._env_wall_clearable = (occ_structural | unknown) & near_static_free & (~border2) & (~interior_clearable)
+        self._env_interior_clearable, self._env_near_static_free = interior_clearable, near_static_free
+        self._env_log_odds, self._env_base_smap = np.zeros((h, w), dtype=np.float32), smap
+        self._env_furniture_islands = extract_furniture_islands(smap)
+        self._env_reconciled_arr, self._env_shifted_occ = None, np.zeros((h, w), dtype=bool)
+        self._env_shifted_islands, self._env_removed_islands = [], []
+        self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(free)
+        self._live_env_added_cells = int(np.sum(self._env_added_mask))
+        self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
+        return True

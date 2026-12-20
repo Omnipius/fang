@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""ROS 2 NavigateToPose callbacks, goal execution loop, and goal lifecycle control."""
+
+import json
+import math
+import threading
+import time
+
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import CancelResponse, GoalResponse
+from std_msgs.msg import String
+
+from driver.geom_utils import quat_to_yaw, wrap_angle
+
+
+class PathFollowerMixin:
+    def goal_nav_cb(self, _goal_request):
+        return GoalResponse.ACCEPT if (self.engaged and self.auto_mode and self.sock) else GoalResponse.REJECT
+
+    def cancel_nav_cb(self, _goal_handle):
+        self.goal_cancel_ev.set()
+        return CancelResponse.ACCEPT
+
+    def on_ros_goal_pose(self, msg: PoseStamped):
+        self.start_goal(float(msg.pose.position.x), float(msg.pose.position.y), yaw=quat_to_yaw(msg.pose.orientation), has_yaw=True)
+
+    def execute_navigate_to_pose(self, goal_handle):
+        p = goal_handle.request.pose.pose
+        x, y, yaw = float(p.position.x), float(p.position.y), quat_to_yaw(p.orientation)
+        res = NavigateToPose.Result()
+        if not self.engaged or not self.auto_mode or not self.sock:
+            goal_handle.abort()
+            return res
+        self.cancel_active_goal()
+        with self.goal_lock:
+            self.nav_state = "navigating"
+            self.goal_cancel_ev.clear()
+            done_ev, st_holder = threading.Event(), {"st": GoalStatus.STATUS_ABORTED}
+            t = threading.Thread(target=lambda: (st_holder.update({"st": self.execute_path_goal(x, y, yaw=yaw, has_yaw=True, timeout_s=180.0)}), done_ev.set()), daemon=True)
+            self.goal_thread = t
+            t.start()
+            while not done_ev.wait(timeout=0.5):
+                if goal_handle.is_cancel_requested:
+                    self.goal_cancel_ev.set()
+                    break
+                fb = NavigateToPose.Feedback()
+                fb.distance_remaining = float(math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]))
+                goal_handle.publish_feedback(fb)
+            t.join(timeout=3.0)
+            st = st_holder["st"]
+            self.nav_state = f"done:{st}"
+        if goal_handle.is_cancel_requested or st == GoalStatus.STATUS_CANCELED:
+            goal_handle.canceled()
+        elif st == GoalStatus.STATUS_SUCCEEDED:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+        return res
+
+    def _init_path_state(self, x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal):
+        now = time.monotonic()
+        dist_start = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
+        eff_timeout = max(float(timeout_s), min(420.0, dist_start * 20.0 + 90.0)) if self.motion_profile not in ("clean", "edge") else float(timeout_s)
+        return {
+            "x": x, "y": y, "yaw": yaw, "has_yaw": has_yaw, "allow_goal_nudge": allow_goal_nudge, "ls_xy": ls_xy,
+            "pts": pts, "pts_is_ideal_line": pts_is_ideal, "eff_timeout": eff_timeout,
+            "deadline": now + eff_timeout, "last_ka_ts": now, "last_roam_hint_ts": 0.0,
+            "recoveries": 0, "max_recoveries": 12 if self.motion_profile in ("edge", "clean") else 10,
+            "last_rec_dist_goal": dist_start, "consec_obstacles": 0, "consec_collisions": 0, "stall_count": 0,
+            "last_evt_xy": (self.amcl_pose[0], self.amcl_pose[1]), "last_replan_ts": now,
+            "last_evt_rejoin_guard": (now + (0.0 if self.motion_profile == "edge" else 5.0)) if (ls_xy and not pts_is_ideal) else 0.0,
+            "detour_anchor_xy": (float(self.amcl_pose[0]), float(self.amcl_pose[1])),
+            "rejoin_suppress_xy": None, "last_path_was_rejoin": False,
+            "last_scan_check_ts": self._last_scan_ts, "proactive_blk_streak": 0,
+            "progress_anchor": (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], now),
+            "uart_rec_count": 0, "drift_fixes": 0, "last_drift_fix_ts": 0.0,
+        }
+
+    def _update_progress_reset(self, ps: dict, dist_goal: float, now: float):
+        drop = 2.0 if self.motion_profile not in ("clean", "edge") else 0.40
+        if ps["recoveries"] > 0 and dist_goal <= (ps["last_rec_dist_goal"] - drop):
+            if drop > 1.0:
+                self.get_logger().info(f"Transit progress ({ps['last_rec_dist_goal'] - dist_goal:.1f}m closer to goal); resetting recoveries ({ps['recoveries']}->0)")
+            ps["recoveries"] = ps["stall_count"] = 0
+            ps["last_rec_dist_goal"] = dist_goal
+        pa = ps["progress_anchor"]
+        if math.hypot(self.amcl_pose[0] - pa[0], self.amcl_pose[1] - pa[1]) > 0.10 or abs(wrap_angle(self.amcl_pose[2] - pa[2])) > 0.15 or dist_goal < 0.20:
+            ps["progress_anchor"] = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], now)
+            ps["consec_obstacles"] = ps["consec_collisions"] = 0
+            return False
+        return bool(self.stalled_ev.is_set() or (now - pa[3] > 15.0))
+
+    def _plan_initial_goal_pts(self, x: float, y: float, yaw: float, allow_goal_nudge: bool, ls_xy, via_points):
+        pts = self._build_stripe_line_path(ls_xy, (x, y), **({"via_points": via_points} if via_points else {})) if ls_xy else []
+        is_ideal = bool(pts)
+        if not pts:
+            pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+            self._maybe_warn_edge_detour(pts, x, y, ls_xy, "Initial Nav2 plan exceeds ideal corridor for edge wp")
+        return pts, is_ideal
+
+    def _uart_fault_due(self, now_m: float) -> bool:
+        if self.uart_fault_ev.is_set():
+            return True
+        last_t = getattr(self, "_last_telem_ts", 0.0)
+        return last_t > 0 and (now_m - last_t) > 15.0 and self.esp_mode in (1, 6)
+
+    def _drift_pause_due(self, ps: dict, now: float) -> bool:
+        if ps["drift_fixes"] >= 3 or (now - ps["last_drift_fix_ts"]) < 10.0:
+            return False
+        return bool(getattr(self, "_drift_fix_needed", False)) or (self.motion_profile in ("clean", "edge") and int(getattr(self, "_high_err_streak", 0)) >= 6)
+
+    def _drift_abort_due(self, ps: dict) -> bool:
+        return (
+            ps["drift_fixes"] >= 3 and self.motion_profile in ("clean", "edge")
+            and int(getattr(self, "_high_err_streak", 0)) >= 30
+            and float(getattr(self, "_last_chamfer_err", 0.0)) >= 0.25
+        )
+
+    def _proactive_check_due(self, ps: dict, dist_goal: float, now: float) -> bool:
+        return (
+            bool(ps["pts"]) and int(getattr(self, "_high_err_streak", 0)) < 4
+            and self._last_scan_ts > ps["last_scan_check_ts"]
+            and (now - ps["last_scan_check_ts"]) >= 0.45
+            and (now - ps["last_replan_ts"] > 2.5) and dist_goal > 0.28
+        )
+
+    def _step_path_events(self, ps: dict, now_m: float, abort_check):
+        if self._uart_fault_due(now_m):
+            return self._handle_goal_uart_fault(ps), True
+        if self.obstacle_ev.is_set():
+            return self._handle_goal_obstacle_ev(ps, abort_check), True
+        if self.bumper_ev.is_set() or self.snag_ev.is_set():
+            return self._handle_goal_bumper_ev(ps, abort_check), True
+        return None, False
+
+    def _step_path_loop(self, ps: dict, abort_check):
+        now_m = time.monotonic()
+        self._maybe_send_roam_check(ps, now_m)
+        st, handled = self._step_path_events(ps, now_m, abort_check)
+        if handled:
+            return st, True
+        now = time.monotonic()
+        dist_goal = math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
+        if self._update_progress_reset(ps, dist_goal, now):
+            return self._handle_goal_stall(ps, dist_goal, abort_check), True
+        if self._drift_pause_due(ps, now):
+            return self._handle_goal_drift_pause(ps, now, abort_check), True
+        if self._drift_abort_due(ps):
+            self._send_line("#STOP_WHEELS")
+            self.last_error = "Localization drift unrecoverable"
+            self.get_logger().warning(f"[LOC_DRIFT_ABORT] Unrecoverable drift (streak={int(getattr(self, '_high_err_streak', 0))}, err={float(getattr(self, '_last_chamfer_err', 0.0)):.3f}m, pauses={ps['drift_fixes']}) -> aborting safely")
+            return GoalStatus.STATUS_ABORTED, True
+        if self._proactive_check_due(ps, dist_goal, now):
+            st, cont = self._proactive_replan_if_blocked(ps, now, abort_check)
+            if st is not None or cont:
+                return st, True
+        if ps["pts"] and (now - ps["last_replan_ts"] > 2.0) and dist_goal > 0.25:
+            self._maybe_rejoin_ideal_line(ps, now)
+        return None, False
+
+    def _run_path_wait_loop(self, ps: dict, abort_check) -> int:
+        while time.monotonic() < ps["deadline"]:
+            if time.monotonic() - ps["last_ka_ts"] >= 1.5:
+                self._send_line("#KEEPALIVE")
+                ps["last_ka_ts"] = time.monotonic()
+            if abort_check():
+                return self._ev_abort_status()
+            if self.reached_ev.wait(timeout=0.35):
+                return GoalStatus.STATUS_SUCCEEDED
+            st, _ = self._step_path_loop(ps, abort_check)
+            if st is not None:
+                return st
+        self.last_error = f"Timed out ({ps['eff_timeout']:.0f}s) navigating to ({ps['x']:.2f}, {ps['y']:.2f})"
+        self.get_logger().warning(self.last_error)
+        self._send_line("#STOP_WHEELS")
+        return GoalStatus.STATUS_ABORTED
+
+    def _clear_goal_events(self, evs):
+        for ev in evs:
+            ev.clear()
+
+    def execute_path_goal(
+        self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False,
+        timeout_s: float = 120.0, allow_goal_nudge: bool = True,
+        line_start: list = None, via_points: list = None,
+    ) -> int:
+        if not (self.engaged and self.auto_mode and self.sock):
+            return GoalStatus.STATUS_ABORTED
+        self.last_error, self._edge_hold_next_m = "", 0.0
+        self._clear_goal_events((self.goal_cancel_ev, self.reached_ev, self.bumper_ev, self.obstacle_ev, self.snag_ev, self.stalled_ev))
+        ls_xy = (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
+        pts, pts_is_ideal = self._plan_initial_goal_pts(x, y, yaw, allow_goal_nudge, ls_xy, via_points)
+        if not pts:
+            self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"
+            self.get_logger().warning(self.last_error)
+            return GoalStatus.STATUS_ABORTED
+        self._clear_goal_events((self.stalled_ev, self.bumper_ev, self.obstacle_ev))
+        self._send_path_to_esp(pts, yaw, has_yaw)
+        ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal)
+        return self._run_path_wait_loop(ps, lambda: self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
+
+    def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None) -> dict:
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return {"success": False, "message": "Engage robot first"}
+        gid = goal_id or f"g_{int(time.monotonic() * 1000)}"
+        self.cancel_active_goal()
+        with self.goal_lock:
+            self.active_goal_id, self.nav_state = gid, "navigating"
+            self.goal_cancel_ev.clear()
+
+            def runner():
+                st = self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points)
+                self.active_nav_path = []
+                if self.active_goal_id == gid:
+                    self.nav_state = f"done:{st}"
+
+            self.goal_thread = threading.Thread(target=runner, daemon=True)
+            self.goal_thread.start()
+        return {"success": True, "message": f"Goal ({x:.2f}, {y:.2f}) accepted"}
+
+    def on_goal_cmd(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        if data.get("cancel"):
+            self.cancel_active_goal()
+            return
+        self.start_goal(
+            float(data["x"]), float(data["y"]), float(data.get("yaw", 0.0)),
+            bool(data.get("has_yaw", False)), data.get("id"),
+            line_start=data.get("line_start"), via_points=data.get("via_points"),
+        )
+
+    def cancel_active_goal(self):
+        self.goal_cancel_ev.set()
+        self.active_nav_path = []
+        if self.sock and self.auto_mode:
+            self._send_line("#STOP_WHEELS")
+        t = self.goal_thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=4.0)
+        self.nav_state = "cancelled"

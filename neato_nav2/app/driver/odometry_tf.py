@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Odometry, TF broadcasting, status publishing, keepout reload, and pose setters."""
+
+import json
+import math
+import threading
+import time
+
+from geometry_msgs.msg import TransformStamped, Twist
+from lifecycle_msgs.srv import GetState
+from nav2_msgs.srv import LoadMap
+from nav_msgs.msg import OccupancyGrid, Odometry
+import rclpy
+from std_msgs.msg import String
+
+from driver.geom_utils import dist_to_poly_edges, point_in_poly, quat_to_yaw, wrap_angle, yaw_to_quat
+
+
+class OdometryTfMixin:
+    def _broadcast_odom_tf(self, stamp=None):
+        now = stamp if stamp is not None else self.get_clock().now().to_msg()
+        if self.mode == "nav":
+            with self._tf_lock:
+                tx, ty, tyaw = self.tf_map_odom
+            tf_map = TransformStamped()
+            tf_map.header.stamp = now
+            tf_map.header.frame_id = "map"
+            tf_map.child_frame_id = "odom"
+            tf_map.transform.translation.x = float(tx)
+            tf_map.transform.translation.y = float(ty)
+            tf_map.transform.translation.z = 0.0
+            tf_map.transform.rotation = yaw_to_quat(float(tyaw))
+            self.tf_broadcaster.sendTransform(tf_map)
+        tf = TransformStamped()
+        tf.header.stamp = now
+        tf.header.frame_id = "odom"
+        tf.child_frame_id = "base_link"
+        tf.transform.translation.x = self.odom_x
+        tf.transform.translation.y = self.odom_y
+        tf.transform.translation.z = 0.0
+        tf.transform.rotation = yaw_to_quat(self.odom_th)
+        self.tf_broadcaster.sendTransform(tf)
+        return now
+
+    def _pose_in_static_bounds(self, mx: float, my: float) -> bool:
+        smap = getattr(self, "_static_map", None)
+        if not (isinstance(smap, dict) and all(k in smap for k in ("origin_x", "origin_y", "w", "h", "res"))):
+            return True
+        ox, oy, res = float(smap["origin_x"]), float(smap["origin_y"]), float(smap["res"])
+        return (
+            (ox - 1.0) <= mx <= (ox + float(smap["w"]) * res + 1.0)
+            and (oy - 1.0) <= my <= (oy + float(smap["h"]) * res + 1.0)
+        )
+
+    def _update_amcl_from_tf(self):
+        with self._tf_lock:
+            tx, ty, tyaw = self.tf_map_odom
+        c, s = math.cos(tyaw), math.sin(tyaw)
+        mx = tx + c * self.odom_x - s * self.odom_y
+        my = ty + s * self.odom_x + c * self.odom_y
+        mth = wrap_angle(tyaw + self.odom_th)
+        self.amcl_pose = [round(mx, 3), round(my, 3), round(mth, 3)]
+        if (self.engaged or self.passive_mapping) and self._pose_in_static_bounds(mx, my):
+            self.last_known_amcl = list(self.amcl_pose)
+
+    def publish_odom(self):
+        if not (self.engaged or self.passive_mapping):
+            self._odom_idle_div += 1
+            if self._odom_idle_div < 20:
+                return
+        self._odom_idle_div = 0
+        now = self._broadcast_odom_tf()
+        od = Odometry()
+        od.header.stamp = now
+        od.header.frame_id = "odom"
+        od.child_frame_id = "base_link"
+        od.pose.pose.position.x = self.odom_x
+        od.pose.pose.position.y = self.odom_y
+        od.pose.pose.orientation = yaw_to_quat(self.odom_th)
+        od.twist.twist.linear.x = self.vx
+        od.twist.twist.angular.z = self.vth
+        self.pub_odom.publish(od)
+
+    def _sync_tf_from_buffer(self) -> tuple:
+        t = self.tf_buffer.lookup_transform("map", "odom", rclpy.time.Time())
+        tx, ty, tyaw = t.transform.translation.x, t.transform.translation.y, quat_to_yaw(t.transform.rotation)
+        with self._tf_lock:
+            self.tf_map_odom = [tx, ty, tyaw]
+        self._update_amcl_from_tf()
+        return tx, ty, tyaw
+
+    def _send_tf_if_auto(self, tx: float, ty: float, tyaw: float):
+        if self.auto_mode and self.sock:
+            self._send_line(f"#TF {tx:.4f} {ty:.4f} {tyaw:.4f}")
+
+    def _sync_idle_tick(self):
+        do_sync = (self._idle_tick % 4 == 0)
+        self._idle_tick += 1
+        if not do_sync:
+            return
+        try:
+            self._sync_tf_from_buffer()
+        except Exception:
+            pass
+        self.publish_status()
+
+    def tf_sync_and_idle_tick(self):
+        active_conn = self.engaged or self.passive_mapping
+        if self.mode == "nav":
+            self._init_pose_sent = True
+            self._update_amcl_from_tf()
+            with self._tf_lock:
+                tf = tuple(self.tf_map_odom)
+            if active_conn:
+                self._send_tf_if_auto(*tf)
+            self.publish_status()
+            return
+        if not active_conn:
+            self._sync_idle_tick()
+            return
+        try:
+            self._send_tf_if_auto(*self._sync_tf_from_buffer())
+        except Exception:
+            if self.auto_mode and self.sock:
+                self._send_line("#KEEPALIVE")
+        self.publish_status()
+
+    def get_status_dict(self) -> dict:
+        return {
+            "engaged": self.engaged, "auto_mode": self.auto_mode, "busy": self.busy_maneuver,
+            "nav_state": self.nav_state,
+            "odom": [round(self.odom_x, 3), round(self.odom_y, 3), round(self.odom_th, 3)],
+            "amcl": self.amcl_pose,
+            "tf_map_odom": [round(float(v), 4) for v in self.tf_map_odom],
+            "pose_fix_seq": int(getattr(self, "_pose_fix_seq", 0)),
+            "fuel_pct": self.fuel_pct,
+            "raw_fuel_pct": round(float(getattr(self, "raw_fuel_pct", 0.0)), 1),
+            "fuel_valid": bool(getattr(self, "fuel_valid", False)),
+            "ext_pwr": self.ext_pwr, "vext_v": round(self.vext_v, 2),
+            "valid_rays": self.valid_rays, "lds_hz": self.lds_hz,
+            "lds_source": getattr(self, "lds_source", "unknown"),
+            "scan_age_s": round(time.monotonic() - self._last_scan_ts, 1) if self._last_scan_ts > 0 else -1.0,
+            "vacuum_on": self.vacuum_on, "brush_on": self.brush_on,
+            "vac_rpm": self.vac_rpm, "brush_rpm": self.brush_rpm,
+            "wall_sensor_mm": round(self.wall_sensor_mm, 1),
+            "lds_wall_gap_mm": round(float(getattr(self, "lds_wall_gap_mm", -1.0)), 1),
+            "wheel_drops": self.wheel_drops, "bumpers": self.bumpers,
+            "esp_mode": self.esp_mode, "esp_wp_idx": self.esp_wp_idx,
+            "uart_fault": self.uart_fault_active, "uart_recoveries": self.uart_recoveries,
+            "last_event": self.last_event, "last_error": self.last_error,
+            "live_env_version": int(getattr(self, "_live_env_version", 0)),
+            "live_env_added_cells": int(getattr(self, "_live_env_added_cells", 0)),
+            "live_env_cleared_cells": int(getattr(self, "_live_env_cleared_cells", 0)),
+            "active_nav_path": list(getattr(self, "active_nav_path", [])),
+        }
+
+    def publish_status(self):
+        msg = String()
+        msg.data = json.dumps(self.get_status_dict())
+        self.pub_status.publish(msg)
+
+    def _laser_offset(self) -> tuple:
+        """Return calibrated (laser_x_offset, laser_y_offset) of LDS turret in base_link frame."""
+        kin = getattr(self, "kinematics", None) or {}
+        return (float(kin.get("laser_x_offset", -0.0929)), float(kin.get("laser_y_offset", -0.0007)))
+
+    def _reproject_last_scan(self, x: float, y: float, yaw: float, new_tx: float, new_ty: float, new_tyaw: float):
+        scan_odom = getattr(self, "_last_scan_odom", None)
+        if scan_odom is not None:
+            ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
+            sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
+            ax, ay = new_tx + ct * sox - st * soy, new_ty + st * sox + ct * soy
+            ath = wrap_angle(new_tyaw + soth)
+        else:
+            ax, ay, ath = x, y, yaw
+        lx_off, ly_off = self._laser_offset()
+        ca_s, sa_s = math.cos(ath), math.sin(ath)
+        tx_s, ty_s = ax + ca_s * lx_off - sa_s * ly_off, ay + sa_s * lx_off + ca_s * ly_off
+        ranges = list(self.last_ranges)
+        scan_xy = []
+        for deg in range(0, 360, 3):
+            r = ranges[deg]
+            if 0.16 <= r <= 5.05:
+                ang = ath + math.radians(deg)
+                scan_xy.append([round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)])
+        self.latest_scan_xy = scan_xy
+
+    def _set_map_pose(
+        self, x: float, y: float, yaw: float,
+        ox: float = None, oy: float = None, oth: float = None,
+        reproject_scan: bool = True, is_pose_fix: bool = False,
+    ):
+        """Authoritatively set map->odom TF from (x, y, yaw) and broadcast TF + #TF + scan overlay."""
+        x, y, yaw = float(x), float(y), wrap_angle(float(yaw))
+        use_ox = self.odom_x if ox is None else float(ox)
+        use_oy = self.odom_y if oy is None else float(oy)
+        use_oth = self.odom_th if oth is None else float(oth)
+        new_tyaw = wrap_angle(yaw - use_oth)
+        ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
+        new_tx = x - (ct * use_ox - st * use_oy)
+        new_ty = y - (st * use_ox + ct * use_oy)
+        with self._tf_lock:
+            self.tf_map_odom = [new_tx, new_ty, new_tyaw]
+            if is_pose_fix:
+                self._pose_fix_seq = int(getattr(self, "_pose_fix_seq", 0)) + 1
+        self._init_pose_sent = True
+        self._update_amcl_from_tf()
+        self._broadcast_odom_tf()
+        if self.auto_mode and self.sock:
+            self._send_line(f"#TF {new_tx:.4f} {new_ty:.4f} {new_tyaw:.4f}")
+        if reproject_scan:
+            self._reproject_last_scan(x, y, yaw, new_tx, new_ty, new_tyaw)
+
+    def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
+        self._set_map_pose(x, y, yaw)
+        return {"success": True, "message": f"Pose set to ({float(x):.2f}, {float(y):.2f}, {float(yaw):.2f})"}
+
+    def reload_keepout_mask(self, yaml_path: str = "/data/maps/keepout_mask.yaml") -> dict:
+        ok, result_code, msg_txt = False, -1, "filter_mask_server unavailable"
+        if self.cli_load_mask.wait_for_service(timeout_sec=3.0):
+            req = LoadMap.Request()
+            req.map_url = str(yaml_path)
+            fut = self.cli_load_mask.call_async(req)
+            ev = threading.Event()
+            fut.add_done_callback(lambda _: ev.set())
+            if ev.wait(timeout=6.0) and fut.result() is not None:
+                result_code = int(fut.result().result)
+                ok = (result_code == 0)
+                msg_txt = "KeepoutFilter synced" if ok else f"load_map returned result={result_code}"
+            else:
+                msg_txt = "filter_mask_server/load_map timed out"
+        self.keepout_sync_ok = ok
+        self.keepout_sync_msg = msg_txt
+        return {"nav2_reload_ok": ok, "result": result_code, "message": msg_txt}
+
+    def is_slam_active(self) -> bool:
+        try:
+            if not self.cli_slam_state.service_is_ready():
+                return False
+            ev, holder = threading.Event(), {"id": 0}
+            fut = self.cli_slam_state.call_async(GetState.Request())
+
+            def _done(f):
+                try:
+                    r = f.result()
+                    if r is not None:
+                        holder["id"] = int(r.current_state.id)
+                except Exception:
+                    pass
+                ev.set()
+
+            fut.add_done_callback(_done)
+            ev.wait(timeout=2.0)
+            return holder["id"] == 3
+        except Exception:
+            return False
+
+    def is_nav2_ready(self) -> bool:
+        if self.mode == "mapping":
+            return self.is_slam_active()
+        return bool(self.plan_client.server_is_ready() and self.cli_load_mask.service_is_ready() and self._init_pose_sent)
+
+    def on_map(self, msg: OccupancyGrid):
+        with self.map_lock:
+            self.latest_map = msg
+            self.latest_map_ts = time.monotonic()
+
+    def on_cmd_vel(self, msg: Twist):
+        if not self.engaged or not self.auto_mode or not self.sock:
+            return
+        if self.busy_maneuver or (self.goal_thread and self.goal_thread.is_alive()):
+            return
+        v = max(-0.22, min(0.22, float(msg.linear.x)))
+        w = max(-0.75, min(0.75, float(msg.angular.z)))
+        self._send_line(f"#VEL {v:.3f} {w:.3f}")
+
+    def set_motion_profile(self, profile: str) -> dict:
+        p = str(profile).strip().lower()
+        prof = p if p in ("clean", "edge") else "transit"
+        self.motion_profile = prof
+        if self.sock and self.auto_mode:
+            ack = self._handshake_cmd(f"#PROFILE {prof.upper()}", wait_s=1.5, expect="#ACK PROFILE")
+            return {"success": "PROFILE" in ack, "profile": prof, "message": ack or f"Profile {prof} set"}
+        return {"success": True, "profile": prof, "message": f"Profile {prof} queued"}
+
+    @staticmethod
+    def _point_in_poly(x: float, y: float, poly: list) -> bool:
+        return point_in_poly(x, y, poly)
+
+    @staticmethod
+    def _dist_to_poly_edges(x: float, y: float, poly: list) -> float:
+        return dist_to_poly_edges(x, y, poly)

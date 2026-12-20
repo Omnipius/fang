@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""SLAM mapping lifecycle, dock calibration, and atomic PGM/YAML persistence."""
+
+import io
+import json
+import math
+import os
+import socket
+import threading
+import time
+
+import numpy as np
+from PIL import Image
+
+from map_cleaner import clean_occupancy_map_layers
+
+
+class MappingControllerMixin:
+    def _estimate_rear_dock_angle(self, ranges: list) -> float:
+        rear_pts = []
+        for d in range(160, 201):
+            r = ranges[d]
+            if 0.16 <= r <= 1.20:
+                a = math.radians(d)
+                rear_pts.append((r * math.sin(a), r * math.cos(a)))
+        if len(rear_pts) < 8:
+            return 180.0
+        fit_b = self._ols_line(rear_pts)
+        if fit_b is None or abs(fit_b[0]) >= 0.45:
+            return 180.0
+        rear_ang = 180.0 - math.degrees(math.atan(fit_b[0]))
+        return round(rear_ang, 1) if 165.0 <= rear_ang <= 195.0 else 180.0
+
+    @staticmethod
+    def _collect_dock_side_pts(ranges: list) -> list:
+        pts = []
+        for d in range(230, 320):
+            r = ranges[d]
+            if not (0.16 <= r <= 0.85):
+                continue
+            px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
+            if -0.65 <= py <= -0.15 and -0.45 <= px <= 0.45:
+                pts.append((px, py))
+        return pts
+
+    def _estimate_side_dock_wall(self, ranges: list):
+        pts = self._collect_dock_side_pts(ranges)
+        fit1 = self._ols_line(pts) if len(pts) >= 12 else None
+        inliers = [p for p in pts if abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015] if fit1 is not None else []
+        fit2 = self._ols_line(inliers) if len(inliers) >= 10 else None
+        if fit2 is None:
+            return None
+        m, b = fit2
+        rms = math.sqrt(sum((p[1] - (m * p[0] + b)) ** 2 for p in inliers) / len(inliers))
+        d_wall = abs(b) / math.hypot(1.0, m)
+        if rms <= 0.015 and abs(m) < 0.45 and 0.18 <= d_wall <= 0.65:
+            return (round(d_wall, 3), round(-math.atan(m), 3))
+        return None
+
+    def _compute_dock_calibration(self, ranges: list) -> dict:
+        cal = {"dock_wall_target_m": 0.0, "dock_wall_yaw_ref_rad": 0.0, "dock_rear_angle_deg": 180.0}
+        if not ranges or len(ranges) < 360:
+            return cal
+        cal["dock_rear_angle_deg"] = self._estimate_rear_dock_angle(ranges)
+        side = self._estimate_side_dock_wall(ranges)
+        if side is not None:
+            cal["dock_wall_target_m"], cal["dock_wall_yaw_ref_rad"] = side
+        return cal
+
+    def _open_bridge_socket(self, hot_reconnect: bool):
+        try:
+            self.ha_switch(True)
+        except Exception as exc:
+            if not hot_reconnect:
+                raise
+            self.get_logger().warning(f"Hot reconnect HA switch call skipped: {exc}")
+        time.sleep(0.2 if hot_reconnect else 0.8)
+        s = None
+        for conn_try in range(4):
+            try:
+                s = socket.create_connection((self.robot_host, self.robot_port), timeout=3.5)
+                break
+            except (ConnectionRefusedError, TimeoutError, OSError):
+                if conn_try >= 3:
+                    raise
+                time.sleep(0.8)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._apply_tcp_keepalive(s)
+        return s
+
+    @staticmethod
+    def _apply_tcp_keepalive(s):
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for opt_name, opt_val in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+                opt = getattr(socket, opt_name, None)
+                if opt is not None:
+                    s.setsockopt(socket.IPPROTO_TCP, opt, opt_val)
+        except OSError:
+            pass
+
+    def _reset_mapping_session_state(self):
+        self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+        with self.map_lock:
+            self.latest_map = None
+        self.dock_calib_ranges = None
+
+    def _start_manual_mapping(self) -> dict:
+        self._handshake_cmd("TestMode On", wait_s=3.0)
+        self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
+        self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
+        time.sleep(2.5)
+        ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+        if "AUTO_ON" not in ack:
+            raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+        self._send_geom_config()
+        self.auto_mode = True
+        self.engaged = True
+        return {"success": True, "mode": "manual", "slam_active": self.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
+
+    def _start_stock_mapping(self) -> dict:
+        ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
+        if "PASSIVE_ON" not in ack:
+            raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
+        self.passive_mapping = True
+        self.scan_ev.clear()
+        if self.scan_ev.wait(timeout=3.5) and (self.ext_pwr == 1 or self.vext_v >= 10.0 or len(self.last_ranges) == 360):
+            self.dock_calib_ranges = list(self.last_ranges)
+        self._send_line("Clean House")
+        return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}
+
+    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False) -> dict:
+        if dry_run:
+            slam_ok = self.is_slam_active()
+            return {"success": bool(slam_ok), "slam_active": bool(slam_ok), "message": "Mapping stack active (dry run)" if slam_ok else "slam_toolbox not active yet"}
+        with self.ctrl_lock:
+            try:
+                hot_reconnect = self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 60.0
+                s = self._open_bridge_socket(hot_reconnect)
+                self.rx_stop_ev.clear()
+                self.auto_mode = self.passive_mapping = self.engaged = False
+                self.sock = s
+                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
+                self.rx_thread.start()
+                pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
+                if "#PONG" not in pong:
+                    raise RuntimeError(f"Unexpected PING response: {pong!r}")
+                self._reset_mapping_session_state()
+                return self._start_manual_mapping() if mode == "manual" else self._start_stock_mapping()
+            except Exception as exc:
+                self.last_error = str(exc)
+                self._handle_disconnect()
+                return {"success": False, "message": f"Mapping start failed: {exc}"}
+
+    def render_live_map_png(self):
+        with self.map_lock:
+            msg = self.latest_map
+        if msg is None or msg.info.width == 0 or msg.info.height == 0:
+            return None
+        w, h = int(msg.info.width), int(msg.info.height)
+        raw = np.array(msg.data, dtype=np.int16).reshape((h, w))
+        grid = np.full((h, w), 205, dtype=np.uint8)
+        known = raw >= 0
+        grid[known] = np.clip(254.0 - (np.clip(raw[known], 0, 100).astype(np.float32) * 2.54), 0, 254).astype(np.uint8)
+        grid[raw >= 65] = 0
+        grid[(raw >= 0) & (raw <= 25)] = 254
+        buf = io.BytesIO()
+        Image.fromarray(np.flipud(grid), mode="L").convert("RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    @staticmethod
+    def _write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
+        os.makedirs(d, exist_ok=True)
+        pid = os.getpid()
+        for name, im in (("map.raw.pgm", raw_img), ("map.pgm", img), ("map_display.pgm", disp_img)):
+            p = os.path.join(d, name)
+            tmp = f"{p}.tmp.{pid}.pgm"
+            im.save(tmp, format="PPM")
+            os.replace(tmp, p)
+        yml_p = os.path.join(d, "map.yaml")
+        tmp_y = f"{yml_p}.tmp.{pid}"
+        with open(tmp_y, "w", encoding="utf-8", newline="\n") as f:
+            f.write(yaml_text)
+        os.replace(tmp_y, yml_p)
+
+    def save_mapping(self) -> dict:
+        with self.map_lock:
+            msg = self.latest_map
+        if msg is None or msg.info.width == 0 or msg.info.height == 0:
+            return {"success": False, "message": "No SLAM map received yet — let the robot scan more before saving"}
+        w, h = int(msg.info.width), int(msg.info.height)
+        res = round(float(msg.info.resolution), 4)
+        ox, oy = round(float(msg.info.origin.position.x), 3), round(float(msg.info.origin.position.y), 3)
+        raw = np.array(msg.data, dtype=np.int16).reshape((h, w))
+        grid = np.full((h, w), 205, dtype=np.uint8)
+        grid[raw >= 65] = 0
+        grid[(raw >= 0) & (raw <= 25)] = 254
+        raw_arr = np.flipud(grid)
+        cleaned_arr, display_arr, clean_stats = clean_occupancy_map_layers(raw_arr, resolution=res)
+        yaml_text = (
+            f"image: map.pgm\nmode: trinary\nresolution: {res}\n"
+            f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
+            f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
+        )
+        targets = ["/data/maps"] + (["/homeassistant/neato_nav2"] if os.path.isdir("/homeassistant") else [])
+        for d in targets:
+            self._write_map_dir(d, Image.fromarray(raw_arr, mode="L"), Image.fromarray(cleaned_arr, mode="L"), Image.fromarray(display_arr, mode="L"), yaml_text)
+        self._static_map_cache = self._live_plan_map_cache = None
+        self._live_plan_map_ver = self._nav2_live_map_ver = -1
+        self._nav2_live_map_syncing = False
+        dock_cal = self._compute_dock_calibration(self.dock_calib_ranges)
+        with open("/data/dock_calibration.json", "w", encoding="utf-8", newline="\n") as f:
+            json.dump(dock_cal, f, indent=2)
+            f.write("\n")
+        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) clean={clean_stats} and dock_cal={dock_cal}")
+        return {
+            "success": True, "message": f"Saved map ({w}x{h} @ {res}m/px)",
+            "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]},
+            "map_clean": clean_stats, "dock_calibration": dock_cal,
+        }
+
+    def stop_mapping(self) -> dict:
+        with self.ctrl_lock:
+            try:
+                if self.sock:
+                    if self.passive_mapping:
+                        if self.ext_pwr == 0 and self.vext_v < 5.0:
+                            self._send_line("Clean Stop")
+                            time.sleep(0.3)
+                        self._handshake_cmd("#PASSIVE OFF", wait_s=1.5, expect="#ACK PASSIVE_OFF")
+                    elif self.auto_mode:
+                        self._send_line("#STOP")
+                        self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+                        self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
+                        self._handshake_cmd("TestMode Off", wait_s=1.5)
+                self.rx_stop_ev.set()
+                self._handle_disconnect()
+                self.ha_switch(False)
+                return {"success": True, "message": "Mapping stopped"}
+            except Exception as exc:
+                self.rx_stop_ev.set()
+                self._handle_disconnect()
+                return {"success": True, "message": f"Mapping stopped ({exc})"}

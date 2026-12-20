@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Internal localhost HTTP API for communication between web_status and NeatoDriver."""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from std_srvs.srv import Trigger
+
+
+def _handle_get(node, path: str):
+    if path == "/internal/ready":
+        return {"ready": True, "nav2_active": node.is_nav2_ready(), "mode": node.mode}, 200, None
+    if path == "/internal/state":
+        return {
+            "status": node.get_status_dict(), "scan": node.latest_scan_xy,
+            "nav_state": node.nav_state, "mode": node.mode,
+            "keepout_sync": {"ok": node.keepout_sync_ok, "message": node.keepout_sync_msg},
+        }, 200, None
+    if path == "/internal/diagnostics/snapshot":
+        return node.motion_tracker.get_snapshot(node.get_status_dict(), node.last_ranges), 200, None
+    if path == "/internal/live_map.png":
+        png = node.render_live_map_png()
+        return ({"error": "No map yet"}, 404, None) if png is None else (None, 200, png)
+    return {"error": "Not found"}, 404, None
+
+
+def _uart_recover_resp(node) -> dict:
+    ok = node._recover_uart_link(request_esp=True)
+    return {
+        "success": bool(ok), "uart_recoveries": node.uart_recoveries,
+        "valid_rays": node.valid_rays, "ext_pwr": node.ext_pwr, "fuel_pct": node.fuel_pct,
+        "raw_fuel_pct": round(float(getattr(node, "raw_fuel_pct", 0.0)), 1),
+        "fuel_valid": bool(getattr(node, "fuel_valid", False)),
+        "message": "UART recovery succeeded" if ok else (node.last_error or "UART recovery failed"),
+    }
+
+
+def _segment_end_resp(node) -> dict:
+    metrics = node.motion_tracker.finish_segment()
+    if metrics:
+        node.get_logger().info(node.motion_tracker.format_segment_log(metrics))
+    return {"success": True, "motion": metrics}
+
+
+def _handle_post(node, path: str, body: dict):
+    trig_map = {
+        "/internal/engage": node.srv_engage, "/internal/disengage": node.srv_disengage,
+        "/internal/undock": node.srv_undock, "/internal/dock": node.srv_dock,
+        "/internal/stop": node.srv_stop, "/internal/vacuum_on": node.srv_vacuum_on,
+        "/internal/vacuum_off": node.srv_vacuum_off, "/internal/brush_on": node.srv_brush_on,
+        "/internal/brush_off": node.srv_brush_off,
+    }
+    if path in trig_map:
+        res = trig_map[path](Trigger.Request(), Trigger.Response())
+        return {"success": bool(res.success), "message": res.message}, 200
+    routes = {
+        "/internal/navigate": lambda: node.start_goal(
+            float(body["x"]), float(body["y"]), float(body.get("yaw", 0.0)),
+            bool(body.get("has_yaw", "yaw" in body)), body.get("id"),
+            line_start=body.get("line_start"), via_points=body.get("via_points"),
+        ),
+        "/internal/cancel_nav": lambda: (node.cancel_active_goal(), {"success": True, "message": "Cancelled"})[1],
+        "/internal/initialpose": lambda: node.publish_initial_pose(float(body.get("x", 0.0)), float(body.get("y", 0.0)), float(body.get("yaw", 0.0))),
+        "/internal/relocalize": lambda: node._auto_relocalize_if_drifted(force_global=bool(body.get("force_global", False))),
+        "/internal/uart_recover": lambda: _uart_recover_resp(node),
+        "/internal/reload_keepout": lambda: node.reload_keepout_mask(body.get("yaml_path", "/data/maps/keepout_mask.yaml")),
+        "/internal/profile": lambda: node.set_motion_profile(body.get("profile", "transit")),
+        "/internal/edge_follow": lambda: node.run_edge_follow(float(body.get("max_m", 12.0)), float(body.get("max_s", 60.0)), body.get("polygon"), str(body.get("label", ""))),
+        "/internal/corner_maneuver": lambda: node.execute_corner_maneuver(str(body.get("kind", "inside")), float(body.get("next_yaw", 0.0)), float(body.get("backup_m", 0.075)), float(body.get("backup_max_m", 0.198))),
+        "/internal/corner_creep": lambda: node.execute_corner_creep(target_gap_m=float(body.get("target_gap_m", 0.012)), max_creep_m=float(body.get("max_creep_m", 0.095))),
+        "/internal/move": lambda: node.execute_move_primitive(float(body.get("dist_m", 0.0)), float(body.get("speed_mps", 0.06)), stop_on_ir_falloff=bool(body.get("stop_on_ir_falloff", False)), stop_on_obstacle=bool(body.get("stop_on_obstacle", False))),
+        "/internal/rotate": lambda: node.execute_rotate_primitive(float(body.get("yaw", 0.0)), wait_scan=bool(body.get("wait_scan", True))),
+        "/internal/diagnostics/segment_start": lambda: (node.motion_tracker.start_segment(str(body.get("kind", "stripes")), str(body.get("label", ""))), {"success": True})[1],
+        "/internal/diagnostics/segment_end": lambda: _segment_end_resp(node),
+        "/internal/mapping/start": lambda: node.start_mapping(str(body.get("mode", "stock_clean")), bool(body.get("dry_run", False))),
+        "/internal/mapping/save": lambda: node.save_mapping(),
+        "/internal/mapping/stop": lambda: node.stop_mapping(),
+        "/internal/live_env/reset": lambda: node._reset_live_env(),
+        "/internal/live_env/commit_furniture": lambda: node.commit_furniture_updates(),
+    }
+    fn = routes.get(path)
+    return (fn(), 200) if fn is not None else ({"error": "Not found"}, 404)
+
+
+class InternalHttpMixin:
+    def start_internal_http(self, port: int = 8098):
+        node = self
+
+        class _ReusableHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, obj: dict, status: int = 200):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _read_json(self) -> dict:
+                try:
+                    n = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    n = 0
+                raw = self.rfile.read(n).decode("utf-8", errors="replace") if n > 0 else ""
+                return json.loads(raw) if raw.strip() else {}
+
+            def do_GET(self):
+                obj, status, png = _handle_get(node, self.path)
+                if png is not None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                else:
+                    self._send_json(obj, status=status)
+
+            def do_POST(self):
+                obj, status = _handle_post(node, self.path, self._read_json())
+                self._send_json(obj, status=status)
+
+        srv = _ReusableHTTPServer(("127.0.0.1", port), Handler)
+        self._internal_http = srv
+        threading.Thread(target=srv.serve_forever, daemon=True).start()

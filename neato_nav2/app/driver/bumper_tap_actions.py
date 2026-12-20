@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Grazing trim, head-on/turret/confirmed-obstacle recovery, and post-bump replanning."""
+
+import math
+import time
+
+from action_msgs.msg import GoalStatus
+
+from driver.geom_utils import wrap_angle
+
+
+class BumperTapActionsMixin:
+    @staticmethod
+    def _grazing_eligible(ctx: dict) -> bool:
+        if ctx["is_snag"] or ctx["is_confirmed_obs"] or (ctx["bmask"] & 48) != 0 or ctx["consec"] > 3:
+            return False
+        return ctx["front_min"] > (ctx["t_front"] + 0.07) or (ctx["is_diff"] and ctx["consec"] == 1 and ctx["dist_goal"] >= ctx["edge_corner_stop_d"])
+
+    def _grazing_rel_yaw(self, ctx: dict) -> float:
+        bl, ls_xy = ctx["bl"], ctx["ls_xy"]
+        if bl["has_wall"]:
+            return bl["wall_angle_rad"]
+        if ls_xy and math.hypot(ctx["x"] - ls_xy[0], ctx["y"] - ls_xy[1]) > 0.05:
+            return wrap_angle(float(self.amcl_pose[2]) - math.atan2(ctx["y"] - ls_xy[1], ctx["x"] - ls_xy[0]))
+        return 0.0
+
+    def _compute_grazing_trim(self, ctx: dict) -> tuple:
+        if not self._grazing_eligible(ctx):
+            return 0.0, 0.0
+        bmask, bl = ctx["bmask"], ctx["bl"]
+        eff_rel = self._grazing_rel_yaw(ctx)
+        if ctx["is_diff"] and ctx["fb_side_sign"] != 0.0:
+            c_min, c_max = self._diff_trim_bounds(ctx)
+            into = max(0.0, ctx["fb_side_sign"] * eff_rel)
+            return -ctx["fb_side_sign"] * max(c_min, min(c_max, into + c_min)), into
+        if bmask in (1, 8):
+            s_min = math.radians(5.0 if (bl["protrusion"] or ctx["lidar_overshot"]) else 3.0)
+            into = max(0.0, -eff_rel if bmask == 8 else eff_rel)
+            mag = max(s_min, min(math.radians(12.0), into + s_min))
+            return (mag if bmask == 8 else -mag), into
+        return 0.0, 0.0
+
+    @staticmethod
+    def _diff_trim_bounds(ctx: dict) -> tuple:
+        fb = ctx["fb"]
+        if fb["kind"] == "outer_corner":
+            return math.radians(6.0), math.radians(10.0)
+        if fb["kind"] == "single_front":
+            if ctx["is_flat_wall"] or ctx["is_wall_prot"] or ctx["wall_low_protrusion"]:
+                return math.radians(6.0), math.radians(14.0 if ctx["on_mapped_wall"] else 12.0)
+            return math.radians(8.0 if ctx["consec"] == 1 else 11.0), math.radians(12.0 if ctx["consec"] == 1 else 16.0)
+        inv = 1.0 - min(1.0, ctx["diff_ratio"])
+        return math.radians(6.0 + 10.0 * inv), math.radians(10.0 + 12.0 * inv)
+
+    def _grazing_backup_dist(self, ctx: dict, into_wall: float) -> tuple:
+        if not ctx["is_diff"]:
+            back_m = -min(0.025, ctx["max_back"])
+            return back_m, (ctx["consec"] >= 2) and (abs(back_m) >= 0.010)
+        kind = ctx["fb"]["kind"]
+        if kind == "outer_corner":
+            raw_back = 0.022
+        elif kind == "single_front":
+            raw_back = (0.035 if into_wall > 0.12 else 0.030) if (ctx["is_flat_wall"] or ctx["is_wall_prot"] or ctx["wall_low_protrusion"]) else (0.030 if ctx["consec"] == 1 else 0.045)
+        else:
+            raw_back = round(0.022 + 0.038 * (1.0 - min(1.0, ctx["diff_ratio"])), 3)
+        back_m = -min(raw_back, ctx["max_back"])
+        return back_m, abs(back_m) >= 0.010
+
+    def _outer_corner_hold(self, ctx: dict) -> tuple:
+        consec, bl = ctx["consec"], ctx["bl"]
+        if ctx["wall_low_protrusion"]:
+            hold_m = 0.24 if consec == 1 else 0.34
+            lat_mag = min(0.055, max(0.030, (bl["wall_gap_m"] + 0.012) if bl["has_wall"] else 0.040))
+        else:
+            hold_m, lat_mag = (0.18, 0.025) if consec == 1 else (0.26, 0.040)
+        if self.motion_profile == "edge" and (ctx["wall_low_protrusion"] or ctx["lidar_overshot"]):
+            self._edge_hold_next_m = hold_m
+        return hold_m, lat_mag
+
+    def _lead_lag_hold(self, ctx: dict) -> tuple:
+        inv = 1.0 - min(1.0, ctx["diff_ratio"])
+        consec = ctx["consec"]
+        hold_m = round((0.18 + 0.18 * inv) * (1.0 if consec == 1 else 1.35), 3)
+        lat_mag = round((0.025 + 0.045 * inv) * (1.0 if consec == 1 else 1.45), 3)
+        if self.motion_profile == "edge" and ctx["lidar_overshot"]:
+            self._edge_hold_next_m = hold_m
+        return hold_m, lat_mag
+
+    def _grazing_hold_params(self, ctx: dict, dyaw: float) -> tuple:
+        if not ctx["is_diff"]:
+            return 0.0, 0.0
+        kind = ctx["fb"]["kind"]
+        if kind == "outer_corner":
+            hold_m, lat_mag = self._outer_corner_hold(ctx)
+        elif kind == "single_front":
+            hold_m, lat_mag = self._single_front_hold(ctx)
+        else:
+            hold_m, lat_mag = self._lead_lag_hold(ctx)
+        return hold_m, (lat_mag if dyaw > 0.0 else -lat_mag)
+
+    def _single_front_hold(self, ctx: dict) -> tuple:
+        consec, bl = ctx["consec"], ctx["bl"]
+        if ctx["wall_low_protrusion"]:
+            gap_lat = (bl["wall_gap_m"] + 0.020) if bl["has_wall"] else 0.045
+            hold_m, lat_mag = (0.32 if consec == 1 else 0.45), min(0.075, max(0.035, gap_lat))
+            self._maybe_set_edge_hold(hold_m, True)
+            return hold_m, lat_mag
+        if ctx["is_flat_wall"]:
+            return (0.18, 0.018) if consec == 1 else (0.26, 0.030)
+        if ctx["is_wall_prot"]:
+            return (0.22, 0.022) if consec == 1 else (0.32, 0.040)
+        hold_m, lat_mag = (0.22, 0.035) if consec == 1 else (0.34, 0.060)
+        self._maybe_set_edge_hold(hold_m, ctx["lidar_overshot"])
+        return hold_m, lat_mag
+
+    def _maybe_set_edge_hold(self, hold_m: float, active: bool):
+        if active and self.motion_profile == "edge":
+            self._edge_hold_next_m = hold_m
+
+    def _back_and_rotate(self, back_m: float, do_backup: bool, dyaw: float, rot_timeout: float = 4.5):
+        if do_backup:
+            self.move_done_ev.clear()
+            self.stalled_ev.clear()
+            self._send_move_m(back_m, 0.06)
+            self._wait_motion_ev(self.move_done_ev, 3.5)
+        self.rotate_done_ev.clear()
+        self.stalled_ev.clear()
+        self._send_line(f"#ROTATE_REL {dyaw:.4f}")
+        self._wait_motion_ev(self.rotate_done_ev, rot_timeout)
+        self.bumper_ev.clear()
+
+    def _replan_after_bump(self, ctx: dict, pts2: list, tag: str) -> tuple:
+        pts2_ideal = bool(pts2)
+        if not pts2:
+            pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
+        if (not pts2_ideal) and pts2 and self.motion_profile == "edge":
+            if not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (ctx["x"], ctx["y"]), ctx["ls_xy"]):
+                self.get_logger().info(f"[EDGE_DETOUR_WIDE] {tag} ({ctx['x']:.2f},{ctx['y']:.2f}); keeping original wp")
+        if not pts2:
+            self._send_line("#STOP_WHEELS")
+            self.last_error = "No recovery path after grazing bumper nudge" if "grazing" in tag.lower() else "No recovery path after collision"
+            return (GoalStatus.STATUS_ABORTED, None, False)
+        return (None, pts2, pts2_ideal)
+
+    def _exec_grazing_nudge(self, ctx: dict, dyaw: float, into_wall: float, abort_check) -> tuple:
+        back_m, do_backup = self._grazing_backup_dist(ctx, into_wall)
+        back_txt = f"back {int(round(abs(back_m) * 1000))}mm & " if do_backup else ""
+        tag = "[BUMPER_LOW_OBS]" if (ctx["is_diff"] and ctx["lidar_overshot"]) else ("[BUMPER_CORNER]" if ctx["is_diff"] else "[BUMPER_SIDE]")
+        self.get_logger().info(f"{tag} mask={ctx['bmask']} consec={ctx['consec']} front={ctx['front_min']:.2f}m {ctx['lds_summary']} -> {back_txt}trim {math.degrees(dyaw):+.1f}deg")
+        self._back_and_rotate(back_m, do_backup, dyaw)
+        if abort_check():
+            self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
+            return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
+        self._wait_fresh_scan(timeout=1.5)
+        if ctx["lidar_overshot"]:
+            time.sleep(0.35)
+        pts2 = self._build_stripe_line_path(ctx["ls_xy"], (ctx["x"], ctx["y"]), *self._grazing_hold_params(ctx, dyaw)) if ctx["ls_xy"] else []
+        return self._replan_after_bump(ctx, pts2, "Bumper grazing detour exceeds ideal corridor for edge wp")
+
+    def _bumper_wall_stop_reached(self, ctx: dict) -> bool:
+        return bool(
+            (not ctx["is_snag"]) and self.motion_profile in ("clean", "edge") and (not ctx["has_yaw"])
+            and (ctx["dist_goal"] < 0.14 or (ctx["dist_goal"] < ctx["edge_corner_stop_d"] and ctx["front_min"] <= (ctx["t_front"] + 0.08)))
+        )
+
+    def _send_back_wait(self, dist_m: float, timeout_s: float = 3.5):
+        if dist_m >= 0.010:
+            self.move_done_ev.clear()
+            self.stalled_ev.clear()
+            self._send_move_m(-dist_m, 0.06)
+            self._wait_motion_ev(self.move_done_ev, timeout_s)
+
+    def _exec_turret_action(self, ctx: dict) -> tuple:
+        bmask, consec = ctx["bmask"], ctx["consec"]
+        b_dist = min(0.080, ctx["max_back"])
+        self.get_logger().info(f"[BUMPER_TURRET] Overhang bump (mask={bmask}, consec={consec}, {ctx['lds_summary']}) -> backing {int(round(b_dist*1000))}mm")
+        if not ctx["is_confirmed_obs"]:
+            self._record_bumper_obstacle(bmask, confirmed=False)
+        self._send_back_wait(b_dist)
+        self._clear_costmaps(keep_bumpers=True)
+        return True, False, 0.0, 0.0
+
+    def _exec_headon_action(self, ctx: dict) -> tuple:
+        bmask, consec = ctx["bmask"], ctx["consec"]
+        b_dist = min(0.060, ctx["max_back"])
+        self.get_logger().info(f"[BUMPER_HEADON] Head-on bump (mask={bmask}, consec={consec}, front={ctx['front_min']:.2f}m, {ctx['lds_summary']}) -> backing {int(round(b_dist*1000))}mm")
+        if not ctx["lidar_overshot"]:
+            self._record_bumper_obstacle(bmask, confirmed=False)
+        if self.motion_profile == "edge":
+            self._edge_hold_next_m = 0.30
+        self._escape_open_space(prefer_back=True) if consec >= 3 else self._send_back_wait(b_dist, 3.0)
+        self._clear_costmaps(keep_bumpers=True)
+        return True, False, 0.0, 0.0
+
+    def _non_grazing_kinds(self, ctx: dict) -> tuple:
+        is_turret = (not ctx["is_snag"]) and bool(ctx["bmask"] & 48)
+        is_headon = (not ctx["is_snag"]) and ctx["is_center"] and (not ctx["is_confirmed_obs"]) and (not is_turret)
+        return is_turret, is_headon
+
+    def _maybe_record_non_grazing(self, ctx: dict, force_nav2: bool):
+        if ctx["is_snag"] or force_nav2 or self.motion_profile == "edge":
+            return
+        if ctx["front_min"] > (ctx["t_front"] + 0.06):
+            self._record_bumper_obstacle(ctx["bmask"])
+
+    def _exec_non_grazing_action(self, ctx: dict) -> tuple:
+        is_turret, is_headon = self._non_grazing_kinds(ctx)
+        self._maybe_record_non_grazing(ctx, ctx["is_confirmed_obs"] or is_turret or is_headon)
+        if is_turret:
+            return self._exec_turret_action(ctx)
+        if is_headon:
+            return self._exec_headon_action(ctx)
+        if ctx["is_confirmed_obs"]:
+            return self._exec_confirmed_obs_action(ctx)
+        if ctx["consec"] <= 2:
+            return self._exec_minor_corner_or_back(ctx)
+        if (not ctx["is_snag"]) and self.motion_profile == "edge":
+            self._record_bumper_obstacle(ctx["bmask"])
+        self._escape_open_space(prefer_back=True)
+        self._clear_costmaps(keep_bumpers=True)
+        return True, False, 0.0, 0.0
+
+    def _exec_confirmed_obs_action(self, ctx: dict) -> tuple:
+        bmask, consec = ctx["bmask"], ctx["consec"]
+        b_dist = min(0.065 if consec == 1 else 0.095, ctx["max_back"])
+        if self.motion_profile == "edge":
+            self._edge_hold_next_m = 0.38
+        if consec >= 3 or (ctx["local_tap_count"] >= 3 and self.motion_profile != "edge"):
+            self.get_logger().info(f"[CONFIRMED_OBSTACLE_DETOUR] Persistent confirmed obstacle (consec={consec}) -> escaping & replanning to ({ctx['x']:.2f},{ctx['y']:.2f})")
+            self._escape_open_space(prefer_back=True)
+        else:
+            self._send_back_wait(b_dist)
+            if (bmask & 6) in (2, 4):
+                self.rotate_done_ev.clear()
+                self.stalled_ev.clear()
+                self._send_line(f"#ROTATE_REL {math.radians(14.0 if (bmask & 4) else -14.0):.4f}")
+                self._wait_motion_ev(self.rotate_done_ev, 4.5)
+        self._clear_costmaps(keep_bumpers=True)
+        return True, False, 0.0, 0.0
+
+    def _edge_minor_angled(self, ctx: dict) -> bool:
+        bmask, ls_xy = ctx["bmask"], ctx["ls_xy"]
+        has_seg = bool(ls_xy and math.hypot(ctx["x"] - ls_xy[0], ctx["y"] - ls_xy[1]) > 0.05)
+        rel_yaw = wrap_angle(float(self.amcl_pose[2]) - math.atan2(ctx["y"] - ls_xy[1], ctx["x"] - ls_xy[0])) if has_seg else 0.0
+        return bool(((bmask & 12) and rel_yaw <= -0.22) or ((bmask & 3) and rel_yaw >= 0.22))
+
+    def _is_edge_minor_corner(self, ctx: dict) -> bool:
+        if ctx["is_snag"] or self.motion_profile != "edge" or not ctx["is_diff"] or (ctx["bmask"] & 6) not in (2, 4):
+            return False
+        return ctx["consec"] >= 2 or self._edge_minor_angled(ctx)
+
+    def _exec_minor_corner_or_back(self, ctx: dict) -> tuple:
+        if self._is_edge_minor_corner(ctx):
+            bmask, consec = ctx["bmask"], ctx["consec"]
+            b_dist = min(0.045, ctx["max_back"])
+            dyaw_c = math.radians(16.0 if (bmask & 12) else -16.0)
+            self.get_logger().info(f"[BUMPER_EDGE_CORNER] mask={bmask} consec={consec} -> back {int(round(b_dist*1000))}mm & trim {math.degrees(dyaw_c):+.1f}deg")
+            self._back_and_rotate(-b_dist, b_dist >= 0.010, dyaw_c, rot_timeout=4.0)
+            hold_m = 0.25 if consec == 1 else 0.35
+            lat_m = (0.035 if consec == 1 else 0.055) * (1.0 if dyaw_c > 0.0 else -1.0)
+            self._edge_hold_next_m = hold_m
+            return False, True, hold_m, lat_m
+        self._send_back_wait(min(0.030, ctx["max_back"]), 3.0)
+        return False, False, 0.0, 0.0
+
+    def _pts_hit_confirmed_obs(self, ctx: dict, pts2: list) -> bool:
+        if not (ctx["is_confirmed_obs"] and self.motion_profile == "edge" and ctx["consec"] >= 2 and pts2 and ctx["conf_cx"] is not None):
+            return False
+        return any(math.hypot(float(px) - ctx["conf_cx"], float(py) - ctx["conf_cy"]) < 0.185 for px, py in pts2[:6])
+
+    def _post_bump_rejoin_pts(self, ctx: dict, force_nav2: bool, ec_handled: bool, ec_hold: float, ec_lat: float) -> list:
+        x, y, ls_xy = ctx["x"], ctx["y"], ctx["ls_xy"]
+        if ec_handled and ls_xy:
+            return self._build_stripe_line_path(ls_xy, (x, y), hold_offset_m=ec_hold, lateral_shift_m=ec_lat)
+        return self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and self.motion_profile == "edge" and not force_nav2) else []
+
+    def _exec_non_grazing_recovery(self, ctx: dict, abort_check) -> tuple:
+        force_nav2, ec_handled, ec_hold, ec_lat = self._exec_non_grazing_action(ctx)
+        if abort_check():
+            self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
+            return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
+        if getattr(self, "sock", None) is not None:
+            self._send_line("#STOP_WHEELS")
+        self._wait_fresh_scan(timeout=3.5)
+        self._auto_relocalize_if_drifted(force_global=False)
+        pts2 = self._post_bump_rejoin_pts(ctx, force_nav2, ec_handled, ec_hold, ec_lat)
+        pts2_ideal = bool(pts2)
+        if self._pts_hit_confirmed_obs(ctx, pts2):
+            if pts2_ideal:
+                pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
+            else:
+                self.get_logger().info(f"[CONFIRMED_OBSTACLE_RETRY] Nav2 path passes near confirmed obstacle ({ctx['conf_cx']:.2f},{ctx['conf_cy']:.2f}); keeping original wp ({ctx['x']:.2f},{ctx['y']:.2f})")
+        return self._replan_after_bump(ctx, pts2, "Collision detour exceeds ideal corridor for edge wp")
