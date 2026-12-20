@@ -53,9 +53,95 @@ def build_mqtt_state(mgr, mission) -> dict:
     }
 
 
-def make_mqtt_handlers(mgr, mission):
-    dock_lock, dock_thread = threading.Lock(), [None]
+_DOCK_LOCK = threading.Lock()
+_DOCK_THREAD = [None]
+_INDEX_HTML_CACHE = [None]
 
+
+def _is_idle_for_dock(mgr, mission) -> bool:
+    ms_st = (mission.get_status() or {}).get("state")
+    live = mgr.get_live_state(force=True) or {}
+    busy = (live.get("status") or {}).get("busy")
+    return ms_st not in ("running", "recharging", "stopping") and live.get("nav_state") != "navigating" and busy is None
+
+
+def _wait_idle_for_stop_dock(mgr, mission, timeout_s: float = 15.0):
+    deadline = time.monotonic() + timeout_s
+    t = getattr(mission, "thread", None)
+    if t is not None and t.is_alive() and t is not threading.current_thread():
+        t.join(timeout=max(0.1, deadline - time.monotonic()))
+    while time.monotonic() < deadline:
+        try:
+            if _is_idle_for_dock(mgr, mission):
+                return
+        except Exception:
+            return
+        time.sleep(0.3)
+
+
+def _run_dock_job(mgr, mission, context: str, result_holder: list = None):
+    res = {"success": False, "message": "Dock failed"}
+    try:
+        _wait_idle_for_stop_dock(mgr, mission)
+        if not mgr.is_running() or not mgr.get_live_state(force=True)["status"].get("engaged"):
+            eng = mgr.engage()
+            if not eng.get("success"):
+                res = eng
+                return
+        dr = mgr.dock_with_reconnect(context=context)
+        res = dr if isinstance(dr, dict) else {"success": bool(dr), "message": str(dr)}
+        if res.get("success"):
+            mgr.logger.info(f"[{context.upper()}] Dock completed: {res.get('message', '')}")
+        else:
+            mgr.logger.warning(f"[{context.upper()}] Dock failed: {res}")
+    except Exception as exc:
+        res = {"success": False, "message": f"Dock exception: {exc}"}
+        mgr.logger.warning(f"[{context.upper()}] Dock exception: {exc}")
+    finally:
+        try:
+            mgr.disengage()
+        except Exception:
+            pass
+        if mgr.mqtt_bridge:
+            mgr.mqtt_bridge.publish_state()
+        if result_holder is not None:
+            result_holder.append(res)
+
+
+def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
+    mission.cancel()
+    with _DOCK_LOCK:
+        cur_t = _DOCK_THREAD[0]
+        if cur_t is not None and cur_t.is_alive():
+            if not blocking:
+                return {"success": True, "message": "Dock already in progress", "docking": True}
+            wait_t = cur_t
+        else:
+            holder = []
+            wait_t = threading.Thread(target=_run_dock_job, args=(mgr, mission, context, holder), daemon=True)
+            _DOCK_THREAD[0] = wait_t
+            wait_t.start()
+            if not blocking:
+                return {"success": True, "message": "Returning to dock...", "docking": True}
+    wait_t.join()
+    return holder[0] if "holder" in locals() and holder else {"success": True, "message": "Dock completed"}
+
+
+def _do_estop(mgr, mission) -> dict:
+    mission.cancel()
+    if mgr.is_running():
+        for path in ("/internal/stop", "/internal/vacuum_off", "/internal/brush_off"):
+            try:
+                mgr.call_driver("POST", path, None, timeout=4.0)
+            except Exception:
+                pass
+    res = mgr.disengage()
+    if mgr.mqtt_bridge:
+        mgr.mqtt_bridge.publish_state()
+    return {"success": True, "message": "E-Stop engaged — motors halted & disengaged", "disengage": res}
+
+
+def make_mqtt_handlers(mgr, mission):
     def on_toggle_keepout(kid, val):
         mgr.zones_mgr.toggle_keepout(kid, val)
         mgr.sync_keepout_mask()
@@ -70,25 +156,8 @@ def make_mqtt_handlers(mgr, mission):
         if mgr.mqtt_bridge:
             mgr.mqtt_bridge.publish_state()
 
-    def _do_dock():
-        try:
-            if not mgr.is_running() or not mgr.get_live_state(force=True)["status"].get("engaged"):
-                if not mgr.engage().get("success"):
-                    return
-            mgr.dock_with_reconnect(context="mqtt dock")
-            mgr.disengage()
-        finally:
-            if mgr.mqtt_bridge:
-                mgr.mqtt_bridge.publish_state()
-
     def on_dock():
-        mission.cancel()
-        with dock_lock:
-            if dock_thread[0] is not None and dock_thread[0].is_alive():
-                return
-            t = threading.Thread(target=_do_dock, daemon=True)
-            dock_thread[0] = t
-            t.start()
+        _start_dock_job(mgr, mission, "mqtt dock", blocking=False)
 
     return on_toggle_keepout, on_stop, on_dock
 
@@ -111,36 +180,6 @@ def start_idle_watchdog(mgr, mission):
     threading.Thread(target=_loop, daemon=True).start()
 
 
-def _wait_idle_for_stop_dock(mgr, mission, timeout_s: float = 15.0):
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            ms_st = (mission.get_status() or {}).get("state")
-            live = mgr.get_live_state(force=True) or {}
-            busy = (live.get("status") or {}).get("busy_maneuver")
-            if ms_st not in ("running", "recharging") and live.get("nav_state") != "navigating" and busy is None:
-                return
-        except Exception:
-            return
-        time.sleep(0.3)
-
-
-def _bg_stop_dock(mgr, mission):
-    _wait_idle_for_stop_dock(mgr, mission)
-    try:
-        dr = mgr.dock_with_reconnect("stop dock")
-        if isinstance(dr, dict) and dr.get("success"):
-            mgr.logger.info(f"[STOP_DOCK] Dock completed: {dr.get('message', '')}")
-        else:
-            mgr.logger.warning(f"[STOP_DOCK] Dock failed: {dr}")
-    except Exception as exc:
-        mgr.logger.warning(f"[STOP_DOCK] Dock exception: {exc}")
-
-
-def _spawn_stop_dock(mgr, mission):
-    threading.Thread(target=_bg_stop_dock, args=(mgr, mission), daemon=True).start()
-
-
 async def _json_bg(fn, *args):
     return web.json_response(await run_bg(fn, *args))
 
@@ -150,20 +189,25 @@ def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
         mission.cancel()
         return web.json_response(await run_bg(mgr.disengage))
 
+    async def h_estop(_):
+        return web.json_response(await run_bg(_do_estop, mgr, mission))
+
     async def h_dock(_):
-        mission.cancel()
-        return web.json_response(await run_bg(mgr.dock_with_reconnect, "api dock"))
+        return web.json_response(await run_bg(_start_dock_job, mgr, mission, "api dock", True))
 
     async def h_diag(_):
-        live_snap = await run_bg(mgr.capture_snapshot) if mgr.is_running() else None
-        return web.json_response({
-            "version": ADDON_VERSION, "error_state": mgr.error_state,
-            "last_fault": mgr.diag.load_last_fault_full(),
-            "live_snapshot": live_snap, "runs": mgr.diag.list_runs(limit=15),
-        })
+        def _build():
+            live_snap = mgr.capture_snapshot() if mgr.is_running() else None
+            return {
+                "version": ADDON_VERSION, "error_state": mgr.error_state,
+                "last_fault": mgr.diag.load_last_fault_full(),
+                "live_snapshot": live_snap, "runs": mgr.diag.list_runs(limit=15),
+            }
+        return web.json_response(await run_bg(_build))
 
     async def h_diag_run(request):
-        rec = mgr.diag.load_run(request.match_info["id"])
+        run_id = request.match_info["id"]
+        rec = await run_bg(mgr.diag.load_run, run_id)
         return web.json_response({"error": "Run not found"}, status=404) if rec is None else web.json_response(rec)
 
     async def h_calib_step(request):
@@ -175,19 +219,25 @@ def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
             data = {}
         step_name = str((data or {}).get("step", "")).strip()
         try:
-            calibrator.start_step(step_name)
+            await run_bg(calibrator.start_step, step_name)
         except (ValueError, RuntimeError) as exc:
             return web.json_response({"error": str(exc)}, status=409)
-        return web.json_response({"started": True, "step": step_name, "status": calibrator.get_status()})
+        return web.json_response({"started": True, "step": step_name, "status": await run_bg(calibrator.get_status)})
 
     async def h_calib_apply(_):
         try:
-            return web.json_response({"success": True, "saved": calibrator.apply_draft(), "status": calibrator.get_status()})
+            saved = await run_bg(calibrator.apply_draft)
+            return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
+    async def h_calib_reset(_):
+        saved = await run_bg(calibrator.reset_defaults)
+        return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
+
     app.router.add_post("/api/engage", lambda _: _json_bg(mgr.engage))
     app.router.add_post("/api/disengage", h_disengage)
+    app.router.add_post("/api/estop", h_estop)
     app.router.add_post("/api/undock", lambda _: _json_bg(mgr.call_driver, "POST", "/internal/undock", None, 35.0))
     app.router.add_post("/api/dock", h_dock)
     app.router.add_post("/api/uart_recover", lambda _: _json_bg(mgr.call_driver, "POST", "/internal/uart_recover", {}, 35.0))
@@ -196,10 +246,17 @@ def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
     app.router.add_get("/api/diagnostics", h_diag)
     app.router.add_get("/api/diagnostics/runs/{id}", h_diag_run)
     app.router.add_post("/api/error/clear", lambda _: _json_bg(mgr.clear_error))
-    app.router.add_get("/api/calibration", lambda _: web.json_response(calibrator.get_status()))
+    app.router.add_get("/api/calibration", lambda _: _json_bg(calibrator.get_status))
     app.router.add_post("/api/calibration/step", h_calib_step)
     app.router.add_post("/api/calibration/apply", h_calib_apply)
-    app.router.add_post("/api/calibration/reset", lambda _: web.json_response({"success": True, "saved": calibrator.reset_defaults(), "status": calibrator.get_status()}))
+    app.router.add_post("/api/calibration/reset", h_calib_reset)
+
+
+def _read_index_html() -> str:
+    if _INDEX_HTML_CACHE[0] is None:
+        with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
+            _INDEX_HTML_CACHE[0] = f.read().replace("__ROBOT_NAME__", html.escape(ROBOT_NAME))
+    return _INDEX_HTML_CACHE[0]
 
 
 def register_control_routes(app, mgr, mission, calibrator):
@@ -208,9 +265,7 @@ def register_control_routes(app, mgr, mission, calibrator):
         return web.json_response(await run_bg(mgr.ensure_started, 45.0))
 
     async def h_index(_):
-        with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
-            page = f.read()
-        return web.Response(text=page.replace("__ROBOT_NAME__", html.escape(ROBOT_NAME)), content_type="text/html")
+        return web.Response(text=await run_bg(_read_index_html), content_type="text/html")
 
     async def h_state(_):
         live = await run_bg(mgr.get_live_state)
@@ -241,7 +296,7 @@ def register_control_routes(app, mgr, mission, calibrator):
         mission.cancel()
         res = await run_bg(mgr.call_driver, "POST", "/internal/stop", None, 5.0)
         if dock_after:
-            _spawn_stop_dock(mgr, mission)
+            _start_dock_job(mgr, mission, "stop dock", blocking=False)
             res = {**(res if isinstance(res, dict) else {"success": True}), "docking": True}
         return web.json_response(res)
 

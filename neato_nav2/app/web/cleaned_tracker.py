@@ -197,6 +197,13 @@ class CleanedAreaTracker:
         if self._last_fix_seq is None:
             self._init_first_fix(px, py, px_f, py_f, c_flag, ox, oy, cur_th, cleaning, seq, tf_t)
             return True
+        if seq < self._last_fix_seq:
+            # Driver restarted and reset pose_fix_seq; commit current grid and re-baseline epoch.
+            self._committed_grid = self.grid.copy()
+            self._last_fix_seq = seq
+            self._last_fix_idx = max(0, len(self.actual_path) - 1)
+            self._last_fix_tf = tf_t
+            return False
         if seq > self._last_fix_seq:
             self._apply_pose_fix(seq, px, py, px_f, py_f, c_flag, ox, oy, cur_th, cleaning, tf_t)
             return True
@@ -244,13 +251,14 @@ class CleanedAreaTracker:
             th = math.atan2(goal_xy[1] - y, goal_xy[0] - x)
         ct, st = math.cos(th), math.sin(th)
         total = cleaned = 0
-        for i in range(max(2, int(round(lookahead_m / 0.05))) + 1):
-            lx = 0.08 + i * 0.05
-            for ly in (-0.12, 0.0, 0.12):
-                r, c = self._w2rc(x + lx * ct - ly * st, y + lx * st + ly * ct)
-                if 0 <= r < self.h and 0 <= c < self.w:
-                    total += 1
-                    cleaned += int(bool(self.grid[r, c]))
+        with self.lock:
+            for i in range(max(2, int(round(lookahead_m / 0.05))) + 1):
+                lx = 0.08 + i * 0.05
+                for ly in (-0.12, 0.0, 0.12):
+                    r, c = self._w2rc(x + lx * ct - ly * st, y + lx * st + ly * ct)
+                    if 0 <= r < self.h and 0 <= c < self.w:
+                        total += 1
+                        cleaned += int(bool(self.grid[r, c]))
         return total >= 6 and (cleaned / float(total)) >= float(min_ratio)
 
     def _strip_all_cleaned(self, bx: float, by: float, nx: float, ny: float) -> bool:
@@ -276,12 +284,13 @@ class CleanedAreaTracker:
             tx, ty, limit = math.cos(th), math.sin(th), float(max_m)
         steps = int(math.floor((limit - 0.10) / 0.05)) + 1 if limit >= 0.20 else 0
         last_clean_s = 0.0
-        for i in range(max(0, steps)):
-            s = 0.10 + i * 0.05
-            if self._strip_all_cleaned(x + s * tx, y + s * ty, -ty, tx):
-                last_clean_s = s
-            else:
-                break
+        with self.lock:
+            for i in range(max(0, steps)):
+                s = 0.10 + i * 0.05
+                if self._strip_all_cleaned(x + s * tx, y + s * ty, -ty, tx):
+                    last_clean_s = s
+                else:
+                    break
         return last_clean_s
 
     def is_segment_cleaned(self, x0: float, y0: float, x1: float, y1: float) -> bool:
@@ -291,14 +300,16 @@ class CleanedAreaTracker:
         tx, ty = (x1 - x0) / dist, (y1 - y0) / dist
         steps = max(3, int(round(dist / 0.05)))
         total = cleaned = 0
-        for i in range(steps + 1):
-            s = (i / float(steps)) * dist
-            for lat in (-0.12, 0.0, 0.12):
-                r, c = self._w2rc(x0 + s * tx - lat * ty, y0 + s * ty + lat * tx)
-                if 0 <= r < self.h and 0 <= c < self.w:
-                    total += 1
-                    cleaned += int(bool(self.grid[r, c]))
+        with self.lock:
+            for i in range(steps + 1):
+                s = (i / float(steps)) * dist
+                for lat in (-0.12, 0.0, 0.12):
+                    r, c = self._w2rc(x0 + s * tx - lat * ty, y0 + s * ty + lat * tx)
+                    if 0 <= r < self.h and 0 <= c < self.w:
+                        total += 1
+                        cleaned += int(bool(self.grid[r, c]))
         return total >= 12 and (cleaned / float(total)) >= 0.95
 
     def cleaned_area_m2(self) -> float:
-        return round(int(np.count_nonzero(self.grid)) * self.res * self.res, 2)
+        with self.lock:
+            return round(int(np.count_nonzero(self.grid)) * self.res * self.res, 2)

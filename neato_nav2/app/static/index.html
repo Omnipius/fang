@@ -26,8 +26,8 @@
       <button onclick="callApi('api/mapping/stop',{})">Stop Map</button>
       <button onclick="callApi('api/engage')">Engage</button>
       <button onclick="callApi('api/undock')">Undock</button>
-      <button onclick="callApi('api/dock')">Dock</button>
-      <button class="danger" onclick="callApi('api/stop')">STOP</button>
+      <button class="primary" onclick="returnToDock()">Return to Dock</button>
+      <button class="danger" onclick="eStop()">E-Stop</button>
       <button onclick="callApi('api/disengage')">Disengage</button>
       <button onclick="openCalib()">Calibrate</button>
       <span style="display:inline-flex;gap:3px;align-items:center;margin-left:4px">
@@ -114,7 +114,7 @@
       <summary><span>Rooms (<span id="rooms_cnt">0</span>)</span><button class="sm" onclick="event.preventDefault();event.stopPropagation();resetRooms()">Merge All</button></summary>
       <div class="item" style="margin-top:6px"><label><input type="checkbox" id="rooms_select_all" onchange="toggleAllRooms(this.checked)"><strong>Select / Deselect All</strong></label></div>
       <div class="list" id="rooms_list" style="margin-top:5px"></div>
-      <div class="sub" style="margin-top:6px"><label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="quiet_test_cb" checked> Quiet Test (No Vac/Brush)</label></div>
+      <div class="sub" style="margin-top:6px"><label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="quiet_test_cb"> Quiet Test (No Vac/Brush)</label></div>
       <div class="toolbar" style="margin-top:6px;margin-bottom:4px">
         <button onclick="previewClean()">Preview Path</button>
         <button onclick="simClean()">Simulate</button>

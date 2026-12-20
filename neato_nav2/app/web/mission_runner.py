@@ -24,6 +24,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self.lock = threading.Lock()
         self.cancel_ev = threading.Event()
         self.thread = None
+        self._starting = False
         self.state = "idle"
         self.active_zones = []
         self.wp_index = 0
@@ -86,14 +87,12 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
 
     def _select_zones(self, zone_ids):
         all_zones = self.mgr.zones_mgr.get_all()["cleaning_zones"]
-        wanted = set(zone_ids) if zone_ids else None
-        selected = [z for z in all_zones if z["id"] in wanted] if wanted else list(all_zones)
-        return all_zones, selected
+        if zone_ids is None:
+            return all_zones, list(all_zones)
+        wanted = set(zone_ids)
+        return all_zones, [z for z in all_zones if z["id"] in wanted]
 
-    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True) -> dict:
-        with self.lock:
-            if self.thread and self.thread.is_alive():
-                return {"success": False, "message": "Cleaning mission already running"}
+    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool) -> dict:
         sync_info = self.mgr.sync_keepout_mask()
         all_zones, selected = self._select_zones(zone_ids)
         if not selected:
@@ -112,6 +111,17 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         if self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
+
+    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True) -> dict:
+        with self.lock:
+            if self._starting or (self.thread and self.thread.is_alive()):
+                return {"success": False, "message": "Cleaning mission already running"}
+            self._starting = True
+        try:
+            return self._start_locked(zone_ids, vacuum, brush, dock_after)
+        finally:
+            with self.lock:
+                self._starting = False
 
     def _init_run_state(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool) -> dict:
         tracker = CleanedAreaTracker(self.mgr.meta)

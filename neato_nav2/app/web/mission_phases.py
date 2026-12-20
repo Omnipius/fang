@@ -32,27 +32,38 @@ def _line_start_for_wp(ring: list, idx: int, target_wp: dict, did_rc: bool):
 class MissionPhasesMixin:
     """Modular edge and furniture phase execution mixed into CleanMissionRunner."""
 
-    def _run_quick_edge_loops(self, floops: list, zname: str, tracker, vacuum: bool, brush: bool):
+    def _run_quick_edge_loops(self, floops: list, zname: str, tracker, vacuum: bool, brush: bool) -> str:
+        with self.lock:
+            prev_phase = self.active_phase
+            self.active_phase = "furniture"
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
         try:
             for fl in floops:
                 for wpt in fl:
                     if self.cancel_ev.is_set():
-                        return
-                    self._exec_quick_edge_wp(wpt, tracker, vacuum, brush)
+                        return "cancelled"
+                    st = self._exec_quick_edge_wp(wpt, tracker, vacuum, brush)
+                    if st in ("cancelled", "fault"):
+                        return st
+            return "ok"
         finally:
+            with self.lock:
+                self.active_phase = prev_phase
             if self.mgr.is_running():
                 self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
 
-    def _exec_quick_edge_wp(self, wpt: dict, tracker, vacuum: bool, brush: bool):
+    def _exec_quick_edge_wp(self, wpt: dict, tracker, vacuum: bool, brush: bool) -> str:
         act = wpt.get("action")
         if act == "rotate":
             self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0)
-        elif act == "reverse":
+            return "cancelled" if self.cancel_ev.is_set() else "ok"
+        if act == "reverse":
             self.mgr.call_driver("POST", "/internal/move", {"dist_m": -abs(float(wpt.get("dist_m", 0.10))), "speed_mps": 0.06, "stop_on_ir_falloff": bool(wpt.get("stop_on_ir_falloff", False))}, timeout=15.0)
-        elif not self._waypoint_blocked_by_live_env(wpt, clearance_m=0.15):
+            return "cancelled" if self.cancel_ev.is_set() else "ok"
+        if not self._waypoint_blocked_by_live_env(wpt, clearance_m=0.15):
             self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False)
-            self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=True, vacuum=vacuum, brush=brush, goal_xy=(wpt["x"], wpt["y"]))
+            return self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=True, vacuum=vacuum, brush=brush, goal_xy=(wpt["x"], wpt["y"]))
+        return "ok"
 
     def _abort(self, rs: dict, state: str, msg: str, capture_snap: bool = False) -> bool:
         if capture_snap:
@@ -78,7 +89,9 @@ class MissionPhasesMixin:
             if res_st != "ok":
                 msg = f"Cancelled resuming {zname}" if res_st == "cancelled" else f"Robot offline / disconnected resuming {zname}"
                 return False, True, self._abort(rs, res_st, msg, capture_snap=(res_st == "fault"))
-        return True, True, self.mgr.get_live_state()["status"]
+        fresh_cur = self.mgr.get_live_state(force=True)["status"]
+        rs["planned_env_ver"] = int(fresh_cur.get("live_env_version") or 0)
+        return True, True, fresh_cur
 
     def _maybe_pre_zone_replan(self, rs: dict, zp: dict, z_idx: int, cur: dict) -> dict:
         zid, zname = zp["zone_id"], zp["zone_name"]
@@ -217,10 +230,6 @@ class MissionPhasesMixin:
     def _finish_corner_after_drive(self, ring: list, target_idx: int, target_wp: dict, label: str):
         if target_wp.get("corner") == "inside" and target_idx + 1 < len(ring) and ring[target_idx + 1].get("action") == "reverse":
             ring[target_idx + 1] = self._adjust_inside_reverse(ring[target_idx + 1])
-        elif ("action" not in target_wp) and target_wp.get("corner") in ("inside", "outside"):
-            cm = self.mgr.call_driver("POST", "/internal/corner_maneuver", {"kind": target_wp["corner"], "next_yaw": target_wp["next_yaw"], "backup_m": target_wp.get("backup_m", 0.075), "backup_max_m": target_wp.get("backup_max_m", 0.198)}, timeout=15.0)
-            if not cm.get("success"):
-                self.mgr.get_logger().warning(f"Corner maneuver {target_wp['corner']} note ({label}): {cm}")
 
     def _try_mid_edge_splice(self, rs: dict, ring: list, ei: int, zid: str, z_idx: int, ring_end_xy: tuple, c_xy: tuple, max_extra_wps: int = 65):
         new_zp = self._replan_single_zone(zid, c_xy)
@@ -258,7 +267,7 @@ class MissionPhasesMixin:
         triggered = (
             self._edge_waypoints_blocked_by_live_env(ring[ei : ei + 8])
             or self._edge_waypoints_opened_by_live_env(ring[ei : ei + 16])
-            or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta)
+            or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta, tracker=rs["tracker"])
         )
         if not triggered:
             return ring, None
@@ -329,6 +338,8 @@ class MissionPhasesMixin:
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
         self._set_clean_motors(True, rs["vacuum"], rs["brush"], reason=f"edge {zname}", force=True)
         ring = _rotate_ring_to_entry(edge_wps, entry_idx)
+        if entry_idx != 0:
+            self._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp, ring_override=ring)
         self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": "edge", "label": zname}, timeout=4.0)
         try:
             ectx = {"ring_end_xy": (float(ring[-1]["x"]), float(ring[-1]["y"])), "replans": 0, "consec_skips": 0, "last_rp": -99}

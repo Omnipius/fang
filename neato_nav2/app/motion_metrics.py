@@ -289,7 +289,7 @@ class MotionQualityTracker:
         with self.lock:
             self.active = {
                 "kind": str(kind or "stripes"), "label": str(label or ""), "start_ts": t,
-                "samples": [], "events": {k: 0 for k in _EVENT_KEYS}, "last_odom": None,
+                "samples": deque(maxlen=7200), "events": {k: 0 for k in _EVENT_KEYS}, "last_odom": None,
                 "distance_m": 0.0, "stop_count": 0, "_was_fast": False,
                 "_stop_enter_ts": None, "_stop_counted": False,
             }
@@ -375,20 +375,31 @@ class MotionQualityTracker:
             "smoothness_grade": _smoothness_grade(active_s, stops_per_min, stopped_pct, accel_rms),
         }
 
+    @staticmethod
+    def _copy_seg_locked(seg: dict) -> dict:
+        return {
+            **seg,
+            "samples": list(seg["samples"]),
+            "events": dict(seg["events"]),
+        }
+
     def finish_segment(self, now_t: float = None):
         with self.lock:
             seg = self.active
             self.active = None
-            return self._compute_metrics(seg, now_t=now_t) if seg is not None else None
+            seg_copy = self._copy_seg_locked(seg) if seg is not None else None
+        return self._compute_metrics(seg_copy, now_t=now_t) if seg_copy is not None else None
 
     def get_active_live(self, now_t: float = None):
         with self.lock:
-            return self._compute_metrics(self.active, now_t=now_t) if self.active is not None else None
+            seg_copy = self._copy_seg_locked(self.active) if self.active is not None else None
+        return self._compute_metrics(seg_copy, now_t=now_t) if seg_copy is not None else None
 
     def get_snapshot(self, status_dict: dict, ranges: list) -> dict:
         with self.lock:
-            live_seg = self._compute_metrics(self.active) if self.active is not None else None
+            seg_copy = self._copy_seg_locked(self.active) if self.active is not None else None
             recent_events, recent_telemetry = list(self.events)[-60:], list(self.telemetry)[-180:]
+        live_seg = self._compute_metrics(seg_copy) if seg_copy is not None else None
         return {
             "captured_at": utc_iso(),
             "status": dict(status_dict or {}),

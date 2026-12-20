@@ -4,12 +4,17 @@
 
 import math
 import os
+import threading
 
 import numpy as np
 from PIL import Image
 
 from coverage_planner import plan_coverage
-from live_replan import filter_uncleaned_furniture_loops, filter_uncleaned_stripes
+from live_replan import (
+    filter_uncleaned_edge_arcs,
+    filter_uncleaned_furniture_loops,
+    filter_uncleaned_stripes,
+)
 from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
 
 _EDGE_PHS = ("edge", "edge_rev", "edge_reengage", "transit")
@@ -17,11 +22,20 @@ _UNREACHABLE_MARKERS = (
     "found no path", "no recovery path", "no bypass path",
     "no path", "unable to recover", "occupied on live map",
 )
+_DIFF_CACHE_LOCK = threading.Lock()
+_DIFF_CACHE = {}
 
 
 def _load_live_diff(mode: str = "added"):
     if not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
         return None
+    try:
+        key = (mode, os.path.getmtime(MAP_PGM), os.path.getmtime(LIVE_ENV_PGM))
+    except OSError:
+        return None
+    with _DIFF_CACHE_LOCK:
+        if key in _DIFF_CACHE:
+            return _DIFF_CACHE[key]
     with open(MAP_PGM, "rb") as bfp:
         with Image.open(bfp) as bim:
             base_arr = np.array(bim.convert("L"))
@@ -29,9 +43,15 @@ def _load_live_diff(mode: str = "added"):
         with Image.open(lfp) as lim:
             live_arr = np.array(lim.convert("L"))
     if base_arr.shape != live_arr.shape:
-        return None
-    diff = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else ((base_arr < 230) & (live_arr >= 230))
-    return diff if np.any(diff) else None
+        diff = None
+    else:
+        raw = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else ((base_arr < 230) & (live_arr >= 230))
+        diff = raw if np.any(raw) else None
+    with _DIFF_CACHE_LOCK:
+        if len(_DIFF_CACHE) > 8:
+            _DIFF_CACHE.clear()
+        _DIFF_CACHE[key] = diff
+    return diff
 
 
 def _count_disk_hits(mask: np.ndarray, row: int, col: int, rad: int, limit: int = 1) -> int:
@@ -108,6 +128,25 @@ def _ring_override_segments(ring_override: list, zid: str) -> list:
     return out
 
 
+def _segments_from_wps(seqs: list, default_phase: str, zid: str) -> list:
+    out, seq = [], 0
+    for wps in seqs:
+        if not wps:
+            continue
+        px, py = float(wps[0]["x"]), float(wps[0]["y"])
+        for wi in range(1, len(wps)):
+            wpt = wps[wi]
+            if wpt.get("action") == "rotate":
+                continue
+            nx, ny = float(wpt["x"]), float(wpt["y"])
+            if math.hypot(nx - px, ny - py) > 0.01:
+                ph = str(wpt.get("phase") or default_phase)
+                out.append([[round(px, 3), round(py, 3)], [round(nx, 3), round(ny, 3)], ph, zid, seq + wi])
+                px, py = nx, ny
+        seq += len(wps)
+    return out
+
+
 class MissionReplanMixin:
     """Live-map obstacle checks, greedy replanning, and preview segment splicing."""
 
@@ -132,8 +171,11 @@ class MissionReplanMixin:
         new_zp = self._replan_single_zone(zid, c_xy)
         if not new_zp:
             return None, None, cur_env_ver
-        new_floops = filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy)
+        edge_arcs = filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
+        new_floops = edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy)
         new_stripes = new_zp.get("stripe_waypoints") or []
+        kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
+        new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([new_stripes], "stripe", zid)
         self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
         with self.lock:
             self.wp_total = self._recompute_total_steps(step_done, zone_plans, z_idx, floops=new_floops, stripes=new_stripes)
@@ -148,7 +190,10 @@ class MissionReplanMixin:
         if not new_zp:
             return None, [], cur_env_ver
         rem_stripes = filter_uncleaned_stripes(new_zp.get("stripe_waypoints") or [], tracker, c_xy)
-        new_floops = filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy, cleaned_thresh=0.55)
+        edge_arcs = filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
+        new_floops = edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy, cleaned_thresh=0.55)
+        kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
+        new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([rem_stripes], "stripe", zid)
         self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
         with self.lock:
             self.wp_total = self._recompute_total_steps(step_done, zone_plans, z_idx, floops=new_floops, stripes=rem_stripes)

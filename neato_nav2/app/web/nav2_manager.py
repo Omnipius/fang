@@ -3,6 +3,7 @@
 """On-demand ROS 2 Jazzy + Nav2 stack supervisor with dock reconnect recovery."""
 
 from datetime import datetime, timezone
+import http.client
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from diagnostics import DiagnosticsStore
@@ -50,8 +52,14 @@ class Nav2Manager:
         self.last_motion_summary = None
         self.proc = None
         self.stack_mode = "error" if self.error_state else "standby"
-        self.lock = threading.RLock()
+        self._proc_lock = threading.RLock()
+        self.lock = self._proc_lock
+        self._state_lock = threading.RLock()
         self.sync_lock = threading.Lock()
+        self._http_local = threading.local()
+        _u = urllib.parse.urlparse(DRIVER_URL)
+        self._drv_host = _u.hostname or "127.0.0.1"
+        self._drv_port = int(_u.port or 8098)
         self.mqtt_bridge = None
         self.docking_active = False
         self.latest_status = _default_status()
@@ -91,17 +99,43 @@ class Nav2Manager:
         return self.logger
 
     def is_running(self) -> bool:
-        with self.lock:
+        with self._proc_lock:
             if self.proc is not None and self.proc.poll() is not None:
                 self.proc = None
             return self.proc is not None
 
+    def _reset_http_conn(self):
+        conn = getattr(self._http_local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._http_local.conn = None
+
     def _http_json(self, method: str, path: str, body: dict = None, timeout: float = 10.0) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json"} if data is not None else {}
-        req = urllib.request.Request(f"{DRIVER_URL}{path}", data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+        headers = {"Content-Type": "application/json", "Connection": "keep-alive"} if data is not None else {"Connection": "keep-alive"}
+        max_tries = 2 if method == "GET" else 1
+        for attempt in range(max_tries):
+            conn = getattr(self._http_local, "conn", None)
+            if conn is None:
+                conn = http.client.HTTPConnection(self._drv_host, self._drv_port, timeout=timeout)
+                self._http_local.conn = conn
+            else:
+                conn.timeout = timeout
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8")
+                if resp.status >= 400:
+                    raise RuntimeError(f"HTTP {resp.status}: {raw[:160]}")
+                return json.loads(raw)
+            except (http.client.HTTPException, OSError):
+                self._reset_http_conn()
+                if attempt + 1 >= max_tries:
+                    raise
+        raise RuntimeError("HTTP request failed")
 
     def _wait_driver_ready(self, timeout_s: float) -> tuple:
         deadline = time.monotonic() + timeout_s
@@ -117,17 +151,22 @@ class Nav2Manager:
         return False, "timeout"
 
     def ensure_started(self, timeout_s: float = 45.0) -> dict:
-        with self.lock:
-            if self.is_running() and self.stack_mode == "mapping":
-                self.stop_stack()
-            self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
-            if not self.is_running():
+        with self._state_lock:
+            was_mapping = self.is_running() and self.stack_mode == "mapping"
+        if was_mapping:
+            self.stop_stack()
+        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+        with self._proc_lock:
+            if self.proc is not None and self.proc.poll() is not None:
+                self.proc = None
+            if self.proc is None:
                 self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
-                self.last_activity_ts = time.monotonic()
                 self.proc = subprocess.Popen(["ros2", "launch", "/app/nav2_launch.py"], start_new_session=True)
-                self.stack_mode = "nav"
-                self._state_cache_val = None
-                self._state_cache_ts = 0.0
+                with self._state_lock:
+                    self.last_activity_ts = time.monotonic()
+                    self.stack_mode = "nav"
+                    self._state_cache_val = None
+                    self._state_cache_ts = 0.0
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
             if reason == "timeout":
@@ -135,9 +174,10 @@ class Nav2Manager:
                 return {"success": False, "message": f"Nav2 stack timed out becoming active ({timeout_s:.0f}s)"}
             return {"success": False, "message": "Nav2 stack exited during startup"}
         self.sync_keepout_mask()
-        self.last_activity_ts = time.monotonic()
-        if self.nav_state == "standby":
-            self.nav_state = "idle"
+        with self._state_lock:
+            self.last_activity_ts = time.monotonic()
+            if self.nav_state == "standby":
+                self.nav_state = "idle"
         return {"success": True, "message": "Nav2 stack active"}
 
     @staticmethod
@@ -155,31 +195,34 @@ class Nav2Manager:
             pass
 
     def stop_stack(self) -> dict:
-        with self.lock:
+        with self._proc_lock:
             proc, self.proc = self.proc, None
-            self._state_cache_val = None
-            self._state_cache_ts = 0.0
+        self._reset_http_conn()
         if proc is not None and proc.poll() is None:
             self.logger.info("Stopping ROS 2 + Nav2 stack (entering standby)...")
             self._terminate_proc_group(proc)
-        amcl_saved = list(self.last_amcl)
-        self.latest_status = _default_status()
-        self.latest_status["amcl"] = amcl_saved
-        self.latest_scan = []
-        self.stack_mode = "error" if self.error_state else "standby"
-        self.nav_state = "error" if self.error_state else "standby"
         enabled_cnt = sum(1 for z in self.zones_mgr.get_all()["keepout_zones"] if z.get("enabled", True))
-        self.keepout_sync_ok = True
-        self.keepout_sync_msg = f"Standby ({enabled_cnt} active)"
+        with self._state_lock:
+            self._state_cache_val = None
+            self._state_cache_ts = 0.0
+            amcl_saved = list(self.last_amcl)
+            self.latest_status = _default_status()
+            self.latest_status["amcl"] = amcl_saved
+            self.latest_scan = []
+            self.stack_mode = "error" if self.error_state else "standby"
+            self.nav_state = "error" if self.error_state else "standby"
+            self.keepout_sync_ok = True
+            self.keepout_sync_msg = f"Standby ({enabled_cnt} active)"
         return {"success": True, "message": "Nav2 stack stopped (standby)"}
 
     def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0) -> dict:
-        with self.lock:
-            if self.is_running():
-                self.stop_stack()
-            self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run})...")
-            self.last_activity_ts = time.monotonic()
+        if self.is_running():
+            self.stop_stack()
+        self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run})...")
+        with self._proc_lock:
             self.proc = subprocess.Popen(["ros2", "launch", "/app/mapping_launch.py"], start_new_session=True)
+        with self._state_lock:
+            self.last_activity_ts = time.monotonic()
             self.stack_mode = "mapping"
             self._state_cache_val = None
             self._state_cache_ts = 0.0
@@ -384,37 +427,54 @@ class Nav2Manager:
             self.call_driver("POST", "/internal/cancel_nav", {}, timeout=5.0)
             self.nav_state = "cancelled"
 
+    def _store_state_snapshot(self, d: dict, now: float) -> dict:
+        with self._state_lock:
+            st = d.get("status") or dict(self.latest_status)
+            self.latest_status = st
+            self.latest_scan = d.get("scan") or []
+            self.nav_state = "mapping" if self.stack_mode == "mapping" else (d.get("nav_state") or st.get("nav_state") or "idle")
+            if st.get("amcl"):
+                self.last_amcl = list(st["amcl"])
+            if st.get("engaged"):
+                self.last_activity_ts = now
+            ks = d.get("keepout_sync") or {}
+            if ks:
+                self.keepout_sync_ok = bool(ks.get("ok"))
+                self.keepout_sync_msg = ks.get("message") or self.keepout_sync_msg
+            val = {"status": self.latest_status, "scan": self.latest_scan, "nav_state": self.nav_state, "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
+            self._state_cache_val = val
+            self._state_cache_ts = now
+            return val
+
     def _refresh_state_from_driver(self, now: float) -> dict:
-        d = self._http_json("GET", "/internal/state", timeout=2.5)
-        st = d.get("status") or dict(self.latest_status)
-        self.latest_status = st
-        self.latest_scan = d.get("scan") or []
-        self.nav_state = "mapping" if self.stack_mode == "mapping" else (d.get("nav_state") or st.get("nav_state") or "idle")
-        if st.get("amcl"):
-            self.last_amcl = list(st["amcl"])
-        if st.get("engaged"):
-            self.last_activity_ts = now
-        ks = d.get("keepout_sync") or {}
-        if ks:
-            self.keepout_sync_ok = bool(ks.get("ok"))
-            self.keepout_sync_msg = ks.get("message") or self.keepout_sync_msg
-        val = {"status": self.latest_status, "scan": self.latest_scan, "nav_state": self.nav_state, "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
-        self._state_cache_val = val
-        self._state_cache_ts = now
-        return val
+        return self._store_state_snapshot(self._http_json("GET", "/internal/state", timeout=2.5), now)
+
+    def wait_nav_state(self, timeout_s: float = 0.25) -> dict:
+        if not self.is_running():
+            return self.get_live_state()
+        t_clamped = max(0.05, min(2.0, float(timeout_s)))
+        try:
+            d = self._http_json("GET", f"/internal/nav_wait?timeout={t_clamped:.2f}", timeout=t_clamped + 1.5)
+            return self._store_state_snapshot(d, time.monotonic())
+        except Exception:
+            time.sleep(min(0.25, t_clamped))
+            return self.get_live_state(force=True)
 
     def get_live_state(self, force: bool = False) -> dict:
         if not self.is_running():
-            st = dict(self.latest_status)
-            st["amcl"] = list(self.last_amcl)
-            return {"status": st, "scan": [], "nav_state": "standby", "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
+            with self._state_lock:
+                st = dict(self.latest_status)
+                st["amcl"] = list(self.last_amcl)
+                return {"status": st, "scan": [], "nav_state": "standby", "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
         now = time.monotonic()
-        if not force and self._state_cache_val is not None and (now - self._state_cache_ts) < 0.4:
-            return self._state_cache_val
+        with self._state_lock:
+            if not force and self._state_cache_val is not None and (now - self._state_cache_ts) < 0.4:
+                return self._state_cache_val
         try:
             return self._refresh_state_from_driver(now)
         except Exception:
-            return {"status": self.latest_status, "scan": self.latest_scan, "nav_state": self.nav_state, "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
+            with self._state_lock:
+                return {"status": self.latest_status, "scan": self.latest_scan, "nav_state": self.nav_state, "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
 
     def sync_keepout_mask(self) -> dict:
         with self.sync_lock:

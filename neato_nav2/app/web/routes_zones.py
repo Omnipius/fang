@@ -104,7 +104,10 @@ def register_zone_routes(app, mgr, mission):
 
     async def h_clean(request):
         data = await request.json()
-        return web.json_response(await run_bg(mission.start, data.get("zone_ids"), bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True))))
+        zone_ids = data.get("zone_ids")
+        if isinstance(zone_ids, list) and len(zone_ids) == 0:
+            return web.json_response({"success": False, "message": "Select at least one room to clean"})
+        return web.json_response(await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True))))
 
     async def h_zones_get(_):
         return web.json_response(mgr.zones_mgr.get_all())

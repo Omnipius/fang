@@ -1,10 +1,61 @@
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), mapWrap = document.getElementById('map_wrap');
 let meta = null, mapImg = new Image(), cleanedImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[], room_dividers:[]}, S = 3;
 let mode = 'select', selectedRooms = new Set(), polyPts = [], hoverWorld = null, preview = null, lastMapRefresh = 0, lastStackMode = 'standby';
-let zoomFactor = 1.0, baseDispW = 0, baseDispH = 0, lastCleanedVer = -1;
-mapImg.src = 'api/map.png';
-mapImg.onload = () => draw();
-cleanedImg.onload = () => draw();
+let zoomFactor = 1.0, baseDispW = 0, baseDispH = 0, lastCleanedVer = -1, lastLiveEnvVer = -1;
+let manualPreview = false, pollInFlight = false;
+let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
+const ANIM_DUR_MS = 220;
+let mapLoadSeq = 0, cleanedLoadSeq = 0;
+
+function loadBufferedImg(url, seqRef, onReady) {
+  const img = new Image();
+  img.onload = () => { if (seqRef.ok()) { onReady(img); draw(); } };
+  img.src = url;
+}
+function refreshMapImg(url) {
+  const mySeq = ++mapLoadSeq;
+  loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => { mapImg = img; });
+}
+function refreshCleanedImg(url) {
+  const mySeq = ++cleanedLoadSeq;
+  loadBufferedImg(url, { ok: () => mySeq === cleanedLoadSeq }, (img) => { cleanedImg = img; });
+}
+function wrapAngle(a) {
+  while (a > Math.PI) a -= 2 * Math.PI;
+  while (a < -Math.PI) a += 2 * Math.PI;
+  return a;
+}
+function updateTargetPose(rawPose) {
+  if (!rawPose || rawPose.length < 2) return;
+  const nx = Number(rawPose[0] || 0), ny = Number(rawPose[1] || 0), nth = Number(rawPose[2] || 0);
+  if (!animPose || Math.hypot(nx - animPose[0], ny - animPose[1]) > 0.8) {
+    animPose = [nx, ny, nth];
+    animFrom = [nx, ny, nth];
+    targetPose = [nx, ny, nth];
+    return;
+  }
+  if (targetPose && Math.hypot(nx - targetPose[0], ny - targetPose[1]) < 0.002 && Math.abs(wrapAngle(nth - targetPose[2])) < 0.004) {
+    return;
+  }
+  animFrom = [animPose[0], animPose[1], animPose[2]];
+  targetPose = [nx, ny, nth];
+  animStartTs = performance.now();
+  if (!animRafId) animRafId = requestAnimationFrame(stepAnim);
+}
+function stepAnim(now) {
+  animRafId = 0;
+  if (!animFrom || !targetPose) return;
+  const u = Math.min(1, Math.max(0, (now - animStartTs) / ANIM_DUR_MS));
+  const ease = u * (2 - u);
+  animPose = [
+    animFrom[0] + (targetPose[0] - animFrom[0]) * ease,
+    animFrom[1] + (targetPose[1] - animFrom[1]) * ease,
+    wrapAngle(animFrom[2] + wrapAngle(targetPose[2] - animFrom[2]) * ease),
+  ];
+  draw();
+  if (u < 1) animRafId = requestAnimationFrame(stepAnim);
+}
+refreshMapImg('api/map.png');
 
 function applyZoomLayout() {
   if (!cv.width || !cv.height) return;
@@ -63,36 +114,69 @@ async function refreshZones() {
 }
 
 async function poll() {
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
-    st = await (await fetch('api/state')).json();
-    if (st.preview && st.preview.segments && st.preview.segments.length && (!preview || (st.mission && st.mission.state === 'running'))) preview = st.preview;
+    const resp = await fetch('api/state');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    st = await resp.json();
     const m = st.mission || {};
+    const s = st.status || {};
+    if (m.state === 'running') manualPreview = false;
+    if (st.preview && st.preview.segments && st.preview.segments.length && (m.state === 'running' || (!manualPreview && !preview))) {
+      preview = st.preview;
+    }
     const cver = Number(m.cleaned_version || 0);
     if (cver !== lastCleanedVer) {
       lastCleanedVer = cver;
-      cleanedImg.src = 'api/cleaned.png?v=' + cver + '_' + Date.now();
+      if (cver > 0) {
+        refreshCleanedImg('api/cleaned.png?v=' + cver + '_' + Date.now());
+      } else {
+        cleanedLoadSeq++;
+        cleanedImg = new Image();
+      }
     }
+    const envVer = Number(s.live_env_version || 0);
     const now = Date.now();
     if (st.stack_mode === 'mapping' && (now - lastMapRefresh) > 2000) {
       lastMapRefresh = now;
-      mapImg.src = 'api/map.png?t=' + now;
+      refreshMapImg('api/map.png?t=' + now);
     } else if (lastStackMode === 'mapping' && st.stack_mode !== 'mapping') {
       await loadMeta();
-      mapImg.src = 'api/map.png?t=' + now;
+      refreshMapImg('api/map.png?t=' + now);
+    } else if (envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0) {
+      refreshMapImg('api/map.png?e=' + envVer + '_' + now);
     }
+    lastLiveEnvVer = envVer;
     lastStackMode = st.stack_mode || 'standby';
+    updateTargetPose(s.amcl || s.odom || [0, 0, 0]);
     renderStatus();
     draw();
-  } catch(e) {}
+  } catch(e) {
+    const foot = document.getElementById('foot');
+    if (foot) foot.innerText = `Status poll error: ${e.message || e}`;
+  } finally {
+    pollInFlight = false;
+  }
 }
 
 async function saveMap() {
   const r = await callApi('api/mapping/save', {});
   await loadMeta();
-  mapImg.src = 'api/map.png?t=' + Date.now();
+  refreshMapImg('api/map.png?t=' + Date.now());
   if (r.dock_calibration) {
     document.getElementById('foot').innerText = `${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`;
   }
+}
+
+async function eStop() {
+  document.getElementById('foot').innerText = 'E-Stop sent...';
+  await callApi('api/estop', {});
+}
+
+async function returnToDock() {
+  document.getElementById('foot').innerText = 'Returning to dock...';
+  await callApi('api/dock', {});
 }
 
 async function callApi(url, body=null, method='POST') {
@@ -220,6 +304,7 @@ async function previewClean() {
   const ids = Array.from(selectedRooms);
   const res = await callApi('api/preview_coverage', {zone_ids: ids});
   preview = res;
+  manualPreview = true;
   simPath = null;
   document.getElementById('preview_stats').innerText = '';
   document.getElementById('foot').innerText = 'Route preview updated on map.';
@@ -229,7 +314,7 @@ let simPath = null;
 async function simClean() {
   const ids = Array.from(selectedRooms);
   const res = await callApi('api/simulate_plan', {zone_ids: ids});
-  if (res.preview) preview = res.preview;
+  if (res.preview) { preview = res.preview; manualPreview = true; }
   simPath = res.sim_path || null;
   const sm = res.summary || {};
   document.getElementById('preview_stats').innerText =
@@ -238,7 +323,12 @@ async function simClean() {
   draw();
 }
 async function startClean(all) {
-  const ids = all ? [] : Array.from(selectedRooms);
+  if (!all && selectedRooms.size === 0) {
+    document.getElementById('foot').innerText = 'Select at least one room before starting Clean Selected.';
+    return;
+  }
+  const ids = all ? null : Array.from(selectedRooms);
+  manualPreview = false;
   const quiet = !!document.getElementById('quiet_test_cb')?.checked;
   const res = await callApi('api/clean_zones', {zone_ids: ids, vacuum: !quiet, brush: !quiet, dock_after: true});
   if (res.stats) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} pts`;
@@ -296,7 +386,12 @@ function renderLists() {
   for (const k of zones.keepout_zones) {
     const d = document.createElement('div'); d.className = 'item';
     const on = k.enabled !== false;
-    d.innerHTML = `<span style="flex:1">${k.name}</span><button class="${on?'ok':'sm'} sm" onclick="toggleKeepout('${k.id}')">${on?'ON':'OFF'}</button><button class="danger sm" onclick="delKeepout('${k.id}')">X</button>`;
+    const nm = document.createElement('span'); nm.style.flex = '1'; nm.textContent = k.name || 'Keep-Out';
+    const tbtn = document.createElement('button'); tbtn.className = (on ? 'ok' : 'sm') + ' sm'; tbtn.textContent = on ? 'ON' : 'OFF';
+    tbtn.onclick = () => toggleKeepout(k.id);
+    const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = 'X';
+    dbtn.onclick = () => delKeepout(k.id);
+    d.appendChild(nm); d.appendChild(tbtn); d.appendChild(dbtn);
     kl.appendChild(d);
   }
 }
@@ -353,6 +448,7 @@ function segPhaseRank(ph) {
 }
 
 function isSegCompleted(seg, m) {
+  if (manualPreview) return false;
   if (!m || !m.actual_path || !m.actual_path.length) return false;
   if (m.state === 'done') return true;
   const ph = seg[2] || '';
@@ -412,10 +508,13 @@ function draw() {
     const on = k.enabled !== false;
     drawPoly(k.polygon, on ? 'rgba(239,68,68,0.38)' : 'rgba(148,163,184,0.12)', on ? '#ef4444' : '#64748b', on ? [] : [5,5]);
   }
+  const hasActiveNav = st.nav_state === 'navigating' && Array.isArray(s.active_nav_path) && s.active_nav_path.length >= 2;
   if (preview && preview.segments) {
     ctx.save(); ctx.lineWidth = 1.6;
     for (const seg of preview.segments) {
       if (isSegCompleted(seg, m)) continue;
+      const segSeq = Number(seg[4] ?? -1);
+      if (hasActiveNav && seg[3] === m.active_zone_id && segSeq === Number(m.phase_wp_seq || -2) && segPhaseRank(seg[2] || '') === ({edge:0,furniture:1,stripe:2}[m.active_phase] ?? -2)) continue;
       const [x1,y1] = worldToCanvas(seg[0][0], seg[0][1]);
       const [x2,y2] = worldToCanvas(seg[1][0], seg[1][1]);
       const ph = seg[2] || '';
@@ -468,12 +567,18 @@ function draw() {
     drawPoly(polyPts, 'rgba(56,189,248,0.2)', '#38bdf8', [3,3]);
   }
 
-  const p = s.amcl || s.odom || [0,0,0];
+  const p = animPose || s.amcl || s.odom || [0,0,0];
   const th = p[2] || 0;
-  ctx.fillStyle = '#38bdf8';
-  for (const pt of (st.scan || [])) {
-    const [sx, sy] = worldToCanvas(pt[0], pt[1]);
-    ctx.fillRect(sx-1.5, sy-1.5, 3, 3);
+  const scanAge = (s.scan_age_s !== undefined && s.scan_age_s !== null) ? Number(s.scan_age_s) : 0;
+  if (scanAge <= 3.0) {
+    ctx.save();
+    ctx.globalAlpha = (scanAge > 1.5) ? 0.4 : 1.0;
+    ctx.fillStyle = '#38bdf8';
+    for (const pt of (st.scan || [])) {
+      const [sx, sy] = worldToCanvas(pt[0], pt[1]);
+      ctx.fillRect(sx-1.5, sy-1.5, 3, 3);
+    }
+    ctx.restore();
   }
   const cth = Math.cos(th), sth = Math.sin(th);
   const botPt = (lx, ly) => worldToCanvas(p[0] + lx*cth - ly*sth, p[1] + lx*sth + ly*cth);

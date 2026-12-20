@@ -94,11 +94,11 @@ class MissionHelpersMixin:
         self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False,
         vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0,
     ) -> str:
-        time.sleep(0.25)
         start_ts = time.monotonic()
         deadline = start_ts + timeout_s
         hard_deadline = start_ts + timeout_s + max(0.0, float(max_progress_ext_s))
         last_xy, last_ts = None, start_ts
+        wait_fn = getattr(self.mgr, "wait_nav_state", None)
         while True:
             now_loop = time.monotonic()
             if now_loop >= deadline:
@@ -111,7 +111,10 @@ class MissionHelpersMixin:
             done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts)
             if done is not None:
                 return done
-            time.sleep(0.25)
+            if wait_fn is not None:
+                wait_fn(0.25)
+            else:
+                time.sleep(0.25)
 
     def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:
         if self.mgr.get_live_state(force=True)["status"].get("engaged"):
@@ -276,7 +279,7 @@ class MissionHelpersMixin:
                     return True
             if self.cancel_ev.wait(timeout=1.0):
                 return False
-        return not self.cancel_ev.is_set()
+        return False
 
     def _recharge_and_resume(self, reason: str, target_pct: float = 80.0, max_wait_s: float = 9000.0) -> bool:
         """Dock, fast-charge in standby until target_pct (or complete), then undock to resume mission."""
@@ -341,23 +344,31 @@ class MissionHelpersMixin:
             dist = 0.0
         return max(float(floor_s), min(420.0, dist * 20.0 + 90.0))
 
+    def _try_resume_goal(self, tx: float, ty: float, tyaw: float, zname: str, tracker, attempt: int) -> str:
+        if self.cancel_ev.is_set():
+            return "cancelled"
+        self.mgr.send_nav_goal(tx, ty, tyaw, has_yaw=False, line_start=None)
+        st = self._wait_nav_done(timeout_s=self._transit_timeout_for(tx, ty, floor_s=120.0), tracker=tracker, allow_eco=False)
+        if st == "cancelled" or self.cancel_ev.is_set():
+            return "cancelled"
+        if st == "done:4":
+            return "ok"
+        if attempt == 0 and (st != "fault" or self._recover_disconnect(f"resuming {zname}", profile="transit")):
+            return "retry"
+        return "fault"
+
     def _resume_to_waypoint(self, tx: float, ty: float, tyaw: float, zname: str, tracker, vacuum: bool, brush: bool, restore_profile: str = "clean") -> str:
         """Transit in motors-off transit profile back to the paused zone waypoint after recharging."""
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
         self._set_clean_motors(False, vacuum, brush, reason=f"resume transit to {zname}", force=True)
         self._set_msg(f"Resuming — transiting back to {zname}...")
+        res = "fault"
         for attempt in range(2):
-            if self.cancel_ev.is_set():
-                return "cancelled"
-            self.mgr.send_nav_goal(tx, ty, tyaw, has_yaw=False, line_start=None)
-            st = self._wait_nav_done(timeout_s=self._transit_timeout_for(tx, ty, floor_s=120.0), tracker=tracker, allow_eco=False)
-            if st == "cancelled" or self.cancel_ev.is_set():
-                return "cancelled"
-            if st == "fault":
-                if attempt == 0 and self._recover_disconnect(f"resuming {zname}", profile="transit"):
-                    continue
-                return "fault"
-            break
+            res = self._try_resume_goal(tx, ty, tyaw, zname, tracker, attempt)
+            if res != "retry":
+                break
+        if res != "ok":
+            return "cancelled" if res == "cancelled" else "fault"
         if self.mgr.is_running():
             self.mgr.call_driver("POST", "/internal/profile", {"profile": restore_profile}, timeout=5.0)
         return "ok"

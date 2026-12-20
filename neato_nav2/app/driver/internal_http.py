@@ -4,20 +4,46 @@
 
 import json
 import threading
+import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from std_srvs.srv import Trigger
 
 
-def _handle_get(node, path: str):
+def _state_payload(node) -> dict:
+    return {
+        "status": node.get_status_dict(), "scan": node.latest_scan_xy,
+        "nav_state": node.nav_state, "mode": node.mode,
+        "keepout_sync": {"ok": node.keepout_sync_ok, "message": node.keepout_sync_msg},
+    }
+
+
+def _wait_nav_and_state(node, query: str) -> dict:
+    qs = urllib.parse.parse_qs(query or "")
+    try:
+        timeout_s = max(0.05, min(2.0, float((qs.get("timeout") or ["0.25"])[0])))
+    except ValueError:
+        timeout_s = 0.25
+    cond = getattr(node, "_motion_cond", None)
+    if cond is not None and node.nav_state == "navigating":
+        deadline = time.monotonic() + timeout_s
+        with cond:
+            while node.nav_state == "navigating":
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                cond.wait(timeout=rem)
+    return _state_payload(node)
+
+
+def _handle_get(node, path: str, query: str = ""):
     if path == "/internal/ready":
         return {"ready": True, "nav2_active": node.is_nav2_ready(), "mode": node.mode}, 200, None
     if path == "/internal/state":
-        return {
-            "status": node.get_status_dict(), "scan": node.latest_scan_xy,
-            "nav_state": node.nav_state, "mode": node.mode,
-            "keepout_sync": {"ok": node.keepout_sync_ok, "message": node.keepout_sync_msg},
-        }, 200, None
+        return _state_payload(node), 200, None
+    if path == "/internal/nav_wait":
+        return _wait_nav_and_state(node, query), 200, None
     if path == "/internal/diagnostics/snapshot":
         return node.motion_tracker.get_snapshot(node.get_status_dict(), node.last_ranges), 200, None
     if path == "/internal/live_map.png":
@@ -112,8 +138,8 @@ class InternalHttpMixin:
 
             def do_GET(self):
                 try:
-                    path = self.path.split("?", 1)[0]
-                    obj, status, png = _handle_get(node, path)
+                    parts = self.path.split("?", 1)
+                    obj, status, png = _handle_get(node, parts[0], parts[1] if len(parts) > 1 else "")
                     if png is not None:
                         self.send_response(200)
                         self.send_header("Content-Type", "image/png")

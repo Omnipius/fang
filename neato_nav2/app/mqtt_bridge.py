@@ -160,13 +160,19 @@ class MqttBridge:
         elif topic.startswith(f"{self.prefix}/cmd/keepout/"):
             self._handle_keepout(topic.split(f"{self.prefix}/cmd/keepout/", 1)[1], payload)
 
-    def _on_message(self, client, userdata, msg):
-        topic = msg.topic
-        payload = msg.payload.decode("utf-8", errors="replace").strip()
+    def _run_command_safe(self, topic: str, payload: str):
         try:
             self._dispatch_command(topic, payload)
         except Exception as exc:
             self._log("error", f"Command error on {topic}: {exc}")
+
+    def _on_message(self, client, userdata, msg):
+        topic = msg.topic
+        payload = msg.payload.decode("utf-8", errors="replace").strip()
+        if client is None:
+            self._run_command_safe(topic, payload)
+            return
+        threading.Thread(target=self._run_command_safe, args=(topic, payload), daemon=True).start()
 
     def _device_block(self) -> dict:
         return {

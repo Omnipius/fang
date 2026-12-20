@@ -118,12 +118,14 @@ def register_map_routes(app, mgr, mission):
     """Register map image, live-env, cleanup, and SLAM mapping endpoints."""
 
     async def h_cleaned(_):
-        tr = mission.active_tracker
-        if tr is not None:
-            return web.Response(body=tr.render_png(), content_type="image/png")
-        buf = io.BytesIO()
-        Image.new("RGBA", (int(mgr.meta.get("width", 160)), int(mgr.meta.get("height", 160))), (0, 0, 0, 0)).save(buf, format="PNG")
-        return web.Response(body=buf.getvalue(), content_type="image/png")
+        def _render():
+            tr = mission.active_tracker
+            if tr is not None:
+                return tr.render_png()
+            buf = io.BytesIO()
+            Image.new("RGBA", (int(mgr.meta.get("width", 160)), int(mgr.meta.get("height", 160))), (0, 0, 0, 0)).save(buf, format="PNG")
+            return buf.getvalue()
+        return web.Response(body=await run_bg(_render), content_type="image/png")
 
     async def h_map(_):
         live_png = await run_bg(mgr.get_live_map_png)
