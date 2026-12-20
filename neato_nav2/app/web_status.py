@@ -1125,7 +1125,7 @@ class CleanMissionRunner:
         vacuum: bool = True,
         brush: bool = True,
         goal_xy: tuple = None,
-        max_progress_ext_s: float = 45.0,
+        max_progress_ext_s: float = 180.0,
     ) -> str:
         time.sleep(0.25)
         start_ts = time.monotonic()
@@ -1647,10 +1647,10 @@ class CleanMissionRunner:
         self, target_wp: dict, nav_status: str, driver_last_error: str
     ) -> bool:
         """True if a failed edge waypoint is still open on the live map and no route failure was proven."""
-        if not target_wp or nav_status in ("done:4", "cancelled", "fault", "timeout"):
+        if not target_wp or nav_status in ("done:4", "cancelled", "fault"):
             return False
         if self._edge_waypoints_blocked_by_live_env([target_wp]) or self._waypoint_blocked_by_live_env(
-            target_wp, clearance_m=0.18
+            target_wp, clearance_m=0.15
         ):
             return False
         err_l = str(driver_last_error or "").lower()
@@ -1660,8 +1660,7 @@ class CleanMissionRunner:
             "no bypass path",
             "no path",
             "unable to recover",
-            "oscillation",
-            "timed out",
+            "occupied on live map",
         )
         if any(m in err_l for m in unreachable_markers):
             return False
@@ -2469,7 +2468,6 @@ class CleanMissionRunner:
                         f_base = 0
                         for fl_idx, fl in enumerate(floops):
                             w_idx = 0
-                            consec_fl_skips = 0
                             while w_idx < len(fl):
                                 wpt = fl[w_idx]
                                 if self.cancel_ev.is_set():
@@ -2556,6 +2554,8 @@ class CleanMissionRunner:
                                         w_idx = target_w_idx + 1
                                         continue
                                     st = ""
+                                    fl_line = None
+                                    fl_d = 1.5
                                     for wpt_try in range(2):
                                         if did_rc or w_idx <= 0:
                                             fl_line = None
@@ -2569,6 +2569,10 @@ class CleanMissionRunner:
                                                 )
                                             else:
                                                 fl_line = (prev_fl["x"], prev_fl["y"])
+                                        fl_d = max(
+                                            math.hypot(target_wpt["x"] - fl_line[0], target_wpt["y"] - fl_line[1]) if fl_line else 1.5,
+                                            math.hypot(target_wpt["x"] - float(c_pose[0]), target_wpt["y"] - float(c_pose[1])),
+                                        )
                                         self.mgr.send_nav_goal(
                                             target_wpt["x"],
                                             target_wpt["y"],
@@ -2578,7 +2582,7 @@ class CleanMissionRunner:
                                             via_points=fl_via,
                                         )
                                         st = self._wait_nav_done(
-                                            timeout_s=45.0,
+                                            timeout_s=max(90.0, min(180.0, fl_d * 25.0 + 60.0)),
                                             tracker=tracker,
                                             allow_eco=True,
                                             vacuum=vacuum,
@@ -2608,18 +2612,48 @@ class CleanMissionRunner:
                                             )
                                             return
                                         break
-                                    if st != "done:4":
-                                        consec_fl_skips += 1
-                                        self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
-                                        if consec_fl_skips >= 3:
-                                            self.mgr.get_logger().warning(
-                                                f"[FURNITURE_LOOP_SKIP] Aborting occluded {zname} furniture loop "
-                                                f"after {consec_fl_skips} consecutive skipped corners"
+                                    if st != "done:4" and fl_line is not None:
+                                        cur_fail_fl = self.mgr.get_live_state()["status"]
+                                        fail_err_fl = str(cur_fail_fl.get("last_error") or "")
+                                        if self._should_retry_edge_waypoint_via_live_map(target_wpt, st, fail_err_fl):
+                                            self.mgr.get_logger().info(
+                                                f"[EDGE_REPLAN_ORIGINAL] Replanning route back to original {zname} furniture "
+                                                f"waypoint ({target_wpt['x']:.2f},{target_wpt['y']:.2f}) via live map"
                                             )
-                                            break
+                                            self.mgr.send_nav_goal(
+                                                target_wpt["x"],
+                                                target_wpt["y"],
+                                                target_wpt["yaw"],
+                                                has_yaw=False,
+                                                line_start=None,
+                                                via_points=None,
+                                            )
+                                            st = self._wait_nav_done(
+                                                timeout_s=max(90.0, min(180.0, fl_d * 25.0 + 60.0)),
+                                                tracker=tracker,
+                                                allow_eco=True,
+                                                vacuum=vacuum,
+                                                brush=brush,
+                                                goal_xy=(target_wpt["x"], target_wpt["y"]),
+                                            )
+                                            if st == "cancelled":
+                                                final_state = "cancelled"
+                                                final_msg = f"Stopped during {zname} furniture (cancelled)"
+                                                return
+                                            if st == "fault":
+                                                pre_snap = self.mgr.capture_snapshot()
+                                                fault_snapshot = pre_snap
+                                                final_state = "fault"
+                                                final_msg = (
+                                                    f"Stopped during {zname} furniture (wheel_drop)"
+                                                    if self.mgr.latest_status.get("wheel_drops")
+                                                    else f"Robot offline / disconnected during {zname} furniture"
+                                                )
+                                                return
+                                    if st != "done:4":
+                                        self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
                                         w_idx = self._advance_after_skipped_corner(fl, target_w_idx)
                                         continue
-                                    consec_fl_skips = 0
                                     if ("action" not in target_wpt) and target_wpt.get("corner") in ("inside", "outside"):
                                         cm = self.mgr.call_driver(
                                             "POST",

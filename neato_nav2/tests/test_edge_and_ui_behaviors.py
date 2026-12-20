@@ -622,8 +622,8 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
         self.assertEqual(len(sent_times), 2)
         dt = sent_times[1] - sent_times[0]
-        self.assertGreaterEqual(dt, 4.0, f"Rejoined too early before clearing obstacle ({dt:.2f}s)")
-        self.assertLess(dt, 6.0, f"Should rejoin promptly after clearing >=0.35m ({dt:.2f}s)")
+        self.assertGreaterEqual(dt, 2.8, f"Rejoined too early before clearing obstacle ({dt:.2f}s)")
+        self.assertLess(dt, 5.5, f"Should rejoin promptly after clearing >=0.20m / 3.0s ({dt:.2f}s)")
 
     def test_front_bumper_differential_places_outer_contact_and_scales_avoidance(self):
         drv = _make_driver()
@@ -784,12 +784,12 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         wp = {"x": 4.74, "y": 19.29, "yaw": 1.57, "corner": "inside"}
 
         runner._edge_waypoints_blocked_by_live_env = lambda wps: False
-        runner._waypoint_blocked_by_live_env = lambda wp, clearance_m=0.18: False
+        runner._waypoint_blocked_by_live_env = lambda wp, clearance_m=0.15: False
         self.assertTrue(runner._should_retry_edge_waypoint_via_live_map(wp, "done:6", "Too many recoveries during path"))
-        self.assertFalse(runner._should_retry_edge_waypoint_via_live_map(wp, "timeout", ""))
+        self.assertTrue(runner._should_retry_edge_waypoint_via_live_map(wp, "timeout", ""))
         self.assertFalse(
             runner._should_retry_edge_waypoint_via_live_map(
-                wp, "done:6", "Proactive replan oscillation / no path around obstacle to (4.74, 17.26)"
+                wp, "done:6", "ComputePathToPose found no path: target (4.74, 17.26) occupied on live map"
             )
         )
         self.assertFalse(
@@ -856,7 +856,7 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
 
         drv._build_stripe_line_path = _mock_stripe
         drv._plan_with_recovery = lambda *a, **k: [(0.70, 19.00), (0.70, 18.20), (0.16, 16.50)]
-        drv._compute_global_path = lambda *a, **k: [(0.70, 18.50), (1.10, 18.40), (0.16, 16.50)]
+        drv._compute_global_path = lambda *a, **k: [(0.70, 18.50), (1.10, 18.30), (0.70, 17.70), (0.16, 16.50)]
         drv._path_blocked_by_scan = lambda pts, lookahead_m=1.1: (
             (True, 0.55, 8) if pts and pts[0][0] == 0.70 and len(pts) == 3 and pts[1][0] == 0.16 else (False, 0.0, 0)
         )
@@ -870,8 +870,10 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
                 drv._last_scan_ts = time.monotonic() + 1.0
 
         drv._send_path_to_esp = _mock_send
+        # While near bump spot (0.70, 18.50), rejoin stays suppressed; once >=0.35m past curve apex, rejoin is allowed again
         t0 = [time.monotonic()]
         moved = [False]
+        cleared_obs = [False]
         orig_wait = drv.reached_ev.wait
 
         def _step_wait(timeout=0.35):
@@ -882,7 +884,10 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
                 drv.amcl_pose = [0.70, 18.60, -1.57]
             if len(sent) == 2 and elapsed >= 3.0:
                 drv._last_scan_ts += 1.0
-            if len(sent) >= 3 and elapsed >= 10.0:
+            if len(sent) == 3 and not cleared_obs[0] and elapsed >= 6.0:
+                cleared_obs[0] = True
+                drv.amcl_pose = [0.70, 17.70, -1.57]
+            if len(sent) >= 4 and elapsed >= 8.0:
                 drv.reached_ev.set()
             return orig_wait(timeout=timeout)
 
@@ -891,7 +896,7 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
         rejoin_logs = [m for _, m in drv._logger.msgs if "Rejoining ideal edge wall line" in m]
         suppress_logs = [m for _, m in drv._logger.msgs if "[EDGE_REJOIN_SUPPRESS]" in m]
-        self.assertEqual(len(rejoin_logs), 1, rejoin_logs)
+        self.assertGreaterEqual(len(rejoin_logs), 2, f"Expected rejoin suppressed near obstacle then re-enabled past 0.35m: {rejoin_logs}")
         self.assertTrue(suppress_logs, drv._logger.msgs)
 
     def test_edge_rejoin_requires_footprint_clearance_on_live_map(self):
@@ -915,31 +920,49 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
             neato_driver.NeatoDriver._build_stripe_line_path(drv, (0.16, 19.05), (0.16, 17.78), min_wall_d=0.19),
             [],
         )
+        # Static wall at 0.15m IS permitted when checking only live_obs_clearance_m=0.18
+        drv._env_added_mask = np.zeros((60, 60), dtype=bool)
+        pts_static_ok = neato_driver.NeatoDriver._build_stripe_line_path(
+            drv, (0.16, 19.05), (0.16, 17.78), live_obs_clearance_m=0.18
+        )
+        self.assertTrue(pts_static_ok)
+        # Newly added live obstacle near the rejoin path IS rejected
+        live_added = np.zeros((60, 60), dtype=bool)
+        obs_col = int(round((0.16 - 0.0) / 0.05))
+        obs_row = int(round(59 - (18.40 - 16.5) / 0.05))
+        live_added[obs_row, obs_col] = True
+        drv._env_added_mask = live_added
+        self.assertEqual(
+            neato_driver.NeatoDriver._build_stripe_line_path(
+                drv, (0.16, 19.05), (0.16, 17.78), live_obs_clearance_m=0.18
+            ),
+            [],
+        )
 
         open_map = {**narrow_map, "dist_map": np.full((60, 60), 0.25, dtype=np.float32)}
+        drv._env_added_mask = np.zeros((60, 60), dtype=bool)
         drv._get_live_plan_map = lambda s: open_map
         drv._load_static_map = lambda: open_map
         pts_ok = neato_driver.NeatoDriver._build_stripe_line_path(drv, (0.16, 19.05), (0.16, 17.78), min_wall_d=0.19)
         self.assertTrue(pts_ok)
 
-    def test_proactive_replan_aborts_on_heading_reversal_oscillation(self):
+    def test_proactive_replan_never_skips_while_live_map_route_exists(self):
         drv = _make_driver()
         drv.amcl_pose = [4.00, 18.00, 0.0]
         drv._last_scan_ts = time.monotonic() + 1.0
         drv._last_telem_ts = time.monotonic()
         drv._build_stripe_line_path = lambda *a, **k: []
+        drv._point_live_clearance = lambda x, y: (0.40, False)
 
-        # Start going east (+x), flip 1 goes west (-x, allowed), flip 2 goes east (+x, aborts)
+        # 6 reroutes alternating headings MUST continue cleanly while Nav2 finds a route
         east_path = [(4.00, 18.00), (4.35, 18.05), (4.65, 17.80), (4.74, 17.26)]
         west_path = [(4.00, 18.00), (3.65, 17.95), (3.55, 17.50), (4.74, 17.26)]
         drv._plan_with_recovery = lambda *a, **k: east_path
-        plan_seq = [west_path, east_path]
         plan_calls = [0]
 
         def _mock_compute(*a, **k):
-            p = plan_seq[min(plan_calls[0], len(plan_seq) - 1)]
             plan_calls[0] += 1
-            return p
+            return west_path if (plan_calls[0] % 2 == 1) else east_path
 
         drv._compute_global_path = _mock_compute
         drv._path_blocked_by_scan = lambda pts, lookahead_m=1.1: (
@@ -952,59 +975,110 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         def _step_wait(timeout=0.35):
             drv._last_telem_ts = time.monotonic()
             drv._last_scan_ts = time.monotonic() + 1.0
-            return orig_wait(timeout=0.05)
-
-        drv.reached_ev.wait = _step_wait
-        st = drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=20.0)
-        self.assertEqual(st, GoalStatus.STATUS_ABORTED)
-        self.assertIn("oscillation", drv.last_error.lower())
-        self.assertIn("no path", drv.last_error.lower())
-        self.assertEqual(plan_calls[0], 2, f"Expected 1st reversal allowed & 2nd abort: {plan_calls[0]}")
-        self.assertEqual(len(sent), 2, f"Expected initial + 1st reversal only, got {len(sent)}")
-
-    def test_proactive_replan_aborts_after_no_progress_replan_budget(self):
-        drv = _make_driver()
-        drv.amcl_pose = [3.50, 17.50, 1.57]
-        drv._last_scan_ts = time.monotonic() + 1.0
-        drv._last_telem_ts = time.monotonic()
-        drv._build_stripe_line_path = lambda *a, **k: []
-
-        # Non-reversing detours; progress >= 0.25m on call 2 resets the budget, then 5 more without progress abort
-        p_init = [(3.50, 17.50), (3.50, 17.90), (4.00, 18.10), (4.74, 17.26)]
-        p_detour = [(3.50, 17.50), (3.62, 17.90), (4.10, 18.10), (4.74, 17.26)]
-        drv._plan_with_recovery = lambda *a, **k: p_init
-        plan_calls = [0]
-
-        def _mock_compute(*a, **k):
-            plan_calls[0] += 1
-            if plan_calls[0] == 2:
-                # Next loop starts closer by >0.25m, resetting the no-progress budget
-                drv.amcl_pose = [4.00, 17.85, 0.0]
-                return [(4.00, 17.85), (4.35, 17.95), (4.74, 17.26)]
-            if plan_calls[0] >= 3:
-                return [(4.00, 17.85), (4.30, 18.02), (4.74, 17.26)]
-            return p_detour
-
-        drv._compute_global_path = _mock_compute
-        drv._path_blocked_by_scan = lambda pts, lookahead_m=1.1: (
-            (True, 0.45, 8) if lookahead_m < 1.0 else (False, 0.0, 0)
-        )
-        sent = []
-        drv._send_path_to_esp = lambda pts, yaw, has_yaw: sent.append(pts)
-        orig_wait = drv.reached_ev.wait
-
-        def _step_wait(timeout=0.35):
-            drv._last_telem_ts = time.monotonic()
-            drv._last_scan_ts = time.monotonic() + 1.0
+            if plan_calls[0] >= 6:
+                drv.reached_ev.set()
             return orig_wait(timeout=0.05)
 
         drv.reached_ev.wait = _step_wait
         st = drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=45.0)
-        self.assertEqual(st, GoalStatus.STATUS_ABORTED)
-        self.assertIn("oscillation", drv.last_error.lower())
-        # Call 1 & 2 (before loop sees moved pose): no progress (replans=1,2);
-        # Call 3 (loop dist_goal dropped >=0.25m): resets to 0; Calls 4..8 (5 no-progress -> abort on 8)
-        self.assertEqual(plan_calls[0], 8, f"Expected progress reset then 5 no-progress abort, got {plan_calls[0]}")
+        self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
+        self.assertGreaterEqual(plan_calls[0], 6)
+
+        # Now mark target occupied on live map -> aborts cleanly
+        plan_calls[0] = 0
+        drv.reached_ev.clear()
+        drv._point_live_clearance = lambda x, y: (0.05, True)
+        drv._compute_global_path = lambda *a, **k: east_path
+        st_occ = drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=10.0)
+        self.assertEqual(st_occ, GoalStatus.STATUS_ABORTED)
+        self.assertIn("occupied on live map", drv.last_error.lower())
+
+        # Open target again, but Nav2 returns [] after recovery -> aborts cleanly
+        plan_calls[0] = 0
+        drv.reached_ev.clear()
+        drv._point_live_clearance = lambda x, y: (0.40, False)
+        drv._compute_global_path = lambda *a, **k: []
+        drv._plan_with_recovery = lambda *a, **k: east_path
+        drv._plan_with_recovery_orig = None
+        first_p = [True]
+
+        def _plan_once(*a, **k):
+            if first_p[0]:
+                first_p[0] = False
+                return east_path
+            return []
+
+        drv._plan_with_recovery = _plan_once
+        st_no = drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=10.0)
+        self.assertEqual(st_no, GoalStatus.STATUS_ABORTED)
+        self.assertIn("no path", drv.last_error.lower())
+
+    def test_plan_with_recovery_nudges_blocked_goal_without_backing_up_when_robot_is_clear(self):
+        drv = _make_driver()
+        drv.amcl_pose = [3.80, 17.50, 0.0]
+        drv.last_ranges = [2.0] * 360
+        drv.last_bump_event_mask = 0
+        drv._last_chamfer_err = 0.03
+        drv._point_live_clearance = lambda x, y: (0.45, False) if math.hypot(x - 3.80, y - 17.50) < 0.1 else (0.05, True)
+        escaped = []
+        moved = []
+        drv._escape_open_space = lambda *a, **k: (escaped.append(1), True)[1]
+        drv._spin_relocalize = lambda *a, **k: escaped.append(2)
+        drv._send_line = lambda line: moved.append(line)
+        drv._clear_costmaps = lambda *a, **k: None
+        drv._wait_fresh_scan = lambda *a, **k: None
+        drv._auto_relocalize_if_drifted = lambda *a, **k: {"reseeded": False}
+
+        def _mock_compute(gx, gy, gyaw=0.0):
+            # Original goal (4.74, 17.26) fails; nudged goal succeeds
+            if math.hypot(gx - 4.74, gy - 17.26) < 0.05:
+                return []
+            return [(3.80, 17.50), (4.54, 17.26)]
+
+        drv._compute_global_path = _mock_compute
+        pts = neato_driver.NeatoDriver._plan_with_recovery(drv, 4.74, 17.26, 0.0, allow_goal_nudge=True)
+        self.assertTrue(pts)
+        self.assertEqual(escaped, [], f"Should nudge without escaping/spinning when robot is clear: {escaped}")
+        self.assertFalse(any(m.startswith("#MOVE -") for m in moved), moved)
+
+    def test_stationary_pose_fix_blocks_wheel_drop_and_rejects_huge_tier2_jump(self):
+        drv = _make_driver()
+        drv._stationary_fix_active = False
+        drv.last_ranges = [1.0] * 360
+        drv._last_wait_scan_fresh = True
+        drv._wait_fresh_scan = lambda *a, **k: None
+        drv._load_static_map = lambda: {"h": 10, "w": 10}
+        drv._update_live_env_from_scan = lambda *a, **k: False
+
+        # 1) Aborts on wheel_drops or snag_ev
+        drv.wheel_drops = True
+        res_wd = neato_driver.NeatoDriver._stationary_pose_fix(drv, label="post_turn")
+        self.assertFalse(res_wd["ok"])
+        drv.wheel_drops = False
+        drv.snag_ev.set()
+        res_snag = neato_driver.NeatoDriver._stationary_pose_fix(drv, label="post_turn")
+        self.assertFalse(res_snag["ok"])
+        drv.snag_ev.clear()
+
+        # 2) Rejects bogus 1.085m / -71deg tier=2 jump
+        drv._chamfer_track_step = lambda *a, **k: {
+            "ok": True,
+            "accept": True,
+            "tier": 2,
+            "dpos": 1.085,
+            "dyaw_deg": -71.0,
+            "cur_err": 0.184,
+            "best_err": 0.091,
+            "best_x": 2.21,
+            "best_y": 15.46,
+            "best_yaw": -0.21,
+        }
+        applied = []
+        drv._set_map_pose = lambda *a, **k: applied.append(a)
+        res_jmp = neato_driver.NeatoDriver._stationary_pose_fix(drv, label="post_turn")
+        self.assertFalse(res_jmp["ok"])
+        self.assertEqual(res_jmp["reason"], "excessive_tier2_jump")
+        self.assertEqual(applied, [])
 
     def test_live_env_catches_up_skipped_nav2_map_sync(self):
         import tempfile, shutil
