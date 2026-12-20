@@ -234,6 +234,19 @@ inline uint32_t last_ctrl_ms = 0;
 inline uint8_t last_bump_mask = 0;
 inline bool wheel_drops = false;
 inline int wheel_drop_streak = 0;
+inline uint32_t wheel_drop_start_ms = 0;
+inline uint32_t wheel_drop_clear_ms = 0;
+inline uint8_t wheel_drop_settle_tries = 0;
+inline bool wheel_drop_ctx_backing = false;
+inline bool wheel_drop_ctx_dock_back = false;
+inline bool wheel_drop_ctx_fwd = false;
+inline bool wheel_drop_ctx_rotate = false;
+inline float wheel_drop_ctx_w = 0.0f;
+inline bool lds_axis_prev_valid = false;
+inline float lds_axis_prev_rad = 0.0f;
+inline float lds_axis_prev_oth = 0.0f;
+inline uint32_t lds_axis_prev_ms = 0;
+inline uint32_t lds_heading_fixes = 0;
 inline int ext_pwr = 0;
 inline float vext_v = 0.0f;
 inline float fuel_pct = 0.0f;
@@ -415,6 +428,103 @@ inline float wrap_angle(float a) {
 
 inline float clampf(float v, float lo, float hi) {
   return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline float wrap_quarter_pi(float a) {
+  static constexpr float HALF_PI_F = 1.57079633f;
+  static constexpr float QTR_PI_F = 0.78539816f;
+  while (a > QTR_PI_F) a -= HALF_PI_F;
+  while (a < -QTR_PI_F) a += HALF_PI_F;
+  return a;
+}
+
+inline bool estimate_lds_wall_axis_rad(
+    const uint16_t dist_mm[360],
+    float &out_axis_rad,
+    float &out_conf,
+    int &out_pairs) {
+  static constexpr float DEG2RAD_F = 0.0174532925f;
+  static constexpr float RAD2DEG_F = 57.2957795f;
+  static constexpr float HALF_PI_F = 1.57079633f;
+  float hist[90] = {};
+  float total_w = 0.0f;
+  int pairs = 0;
+  for (int deg = 0; deg < 360; deg += 2) {
+    uint16_t r1 = dist_mm[deg];
+    uint16_t r2 = dist_mm[(deg + 2) % 360];
+    if (r1 < 350 || r1 > 4500 || r2 < 350 || r2 > 4500) continue;
+    int dr = (int) r2 - (int) r1;
+    if (dr > 140 || dr < -140) continue;
+    float a1 = deg * DEG2RAD_F;
+    float a2 = ((deg + 2) % 360) * DEG2RAD_F;
+    float dx = (r2 * 0.001f) * cosf(a2) - (r1 * 0.001f) * cosf(a1);
+    float dy = (r2 * 0.001f) * sinf(a2) - (r1 * 0.001f) * sinf(a1);
+    float seg = hypotf(dx, dy);
+    if (seg < 0.015f || seg > 0.18f) continue;
+    float phi = atan2f(dy, dx);
+    while (phi < 0.0f) phi += HALF_PI_F;
+    while (phi >= HALF_PI_F) phi -= HALF_PI_F;
+    int bin = ((int) floorf(phi * RAD2DEG_F)) % 90;
+    if (bin < 0) bin += 90;
+    hist[bin] += seg;
+    total_w += seg;
+    pairs++;
+  }
+  out_pairs = pairs;
+  if (pairs < 24 || total_w <= 1e-4f) {
+    out_conf = 0.0f;
+    return false;
+  }
+  float sm[90];
+  int pk = 0;
+  float best_sm = -1.0f;
+  for (int b = 0; b < 90; ++b) {
+    sm[b] = hist[(b + 89) % 90] + 2.0f * hist[b] + hist[(b + 1) % 90];
+    if (sm[b] > best_sm) {
+      best_sm = sm[b];
+      pk = b;
+    }
+  }
+  float sm_l = sm[(pk + 89) % 90];
+  float sm_c = sm[pk];
+  float sm_r = sm[(pk + 1) % 90];
+  float denom = (sm_l - 2.0f * sm_c + sm_r);
+  float off = (fabsf(denom) > 1e-5f) ? clampf(0.5f * (sm_l - sm_r) / denom, -0.5f, 0.5f) : 0.0f;
+  float pk_deg = (float) pk + off;
+  while (pk_deg < 0.0f) pk_deg += 90.0f;
+  while (pk_deg >= 90.0f) pk_deg -= 90.0f;
+  float peak_w = 0.0f;
+  for (int k = -3; k <= 3; ++k) {
+    peak_w += hist[(pk + k + 90) % 90];
+  }
+  out_conf = peak_w / total_w;
+  out_axis_rad = pk_deg * DEG2RAD_F;
+  return (out_conf >= 0.30f);
+}
+
+inline void update_lds_heading_lock(const uint16_t dist_mm[360], float &scan_oth, uint32_t now_ms) {
+  float cur_axis = 0.0f;
+  float conf = 0.0f;
+  int pairs = 0;
+  if (!estimate_lds_wall_axis_rad(dist_mm, cur_axis, conf, pairs)) {
+    lds_axis_prev_valid = false;
+    return;
+  }
+  if (lds_axis_prev_valid && (now_ms - lds_axis_prev_ms) <= 700 && fabsf(vth) <= 0.85f && ctrl_mode != MODE_IDLE) {
+    float dth_lds = wrap_quarter_pi(-(cur_axis - lds_axis_prev_rad));
+    float dth_enc = wrap_angle(scan_oth - lds_axis_prev_oth);
+    float slip = wrap_angle(dth_lds - dth_enc);
+    if (fabsf(slip) >= 0.0025f && fabsf(slip) <= 0.22f) {
+      float corr = 0.80f * slip;
+      odom_th = wrap_angle(odom_th + corr);
+      scan_oth = wrap_angle(scan_oth + corr);
+      lds_heading_fixes++;
+    }
+  }
+  lds_axis_prev_valid = true;
+  lds_axis_prev_rad = cur_axis;
+  lds_axis_prev_oth = scan_oth;
+  lds_axis_prev_ms = now_ms;
 }
 
 inline void poll_lds_tap() {
@@ -617,6 +727,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  lds_axis_prev_valid = false;
 }
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
@@ -764,6 +875,19 @@ inline void reset_auto_state() {
   analog_seen = false;
   wheel_drops = false;
   wheel_drop_streak = 0;
+  wheel_drop_start_ms = 0;
+  wheel_drop_clear_ms = 0;
+  wheel_drop_settle_tries = 0;
+  wheel_drop_ctx_backing = false;
+  wheel_drop_ctx_dock_back = false;
+  wheel_drop_ctx_fwd = false;
+  wheel_drop_ctx_rotate = false;
+  wheel_drop_ctx_w = 0.0f;
+  lds_axis_prev_valid = false;
+  lds_axis_prev_rad = 0.0f;
+  lds_axis_prev_oth = 0.0f;
+  lds_axis_prev_ms = 0;
+  lds_heading_fixes = 0;
   bumper_cooldown_ms = 0;
   side_graze_until_ms = 0;
   side_graze_dir = 0.0f;
@@ -1064,6 +1188,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     }
     if (!raw_drop) {
       wheel_drop_streak = 0;
+      wheel_drop_start_ms = 0;
       wheel_drops = false;
       return;
     }
@@ -1074,22 +1199,29 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
   }
 
   if (raw_drop) {
+    if (wheel_drop_start_ms == 0) {
+      wheel_drop_start_ms = now_ms;
+      wheel_drop_ctx_dock_back = (ctrl_mode == MODE_DOCK_BACK);
+      wheel_drop_ctx_backing = wheel_drop_ctx_dock_back ||
+                               (ctrl_mode == MODE_MOVE && move_dir < 0.0f) ||
+                               (ctrl_mode == MODE_VEL && vel_target_v < -0.01f) ||
+                               (last_reverse_ms > 0 && (now_ms - last_reverse_ms < 3000));
+      wheel_drop_ctx_fwd = (ctrl_mode == MODE_PATH) ||
+                           (ctrl_mode == MODE_EDGE) ||
+                           (ctrl_mode == MODE_MOVE && move_dir > 0.0f) ||
+                           (v_cmd > 0.01f);
+      wheel_drop_ctx_rotate = (ctrl_mode == MODE_ROTATE);
+      wheel_drop_ctx_w = w_cmd;
+    }
+    wheel_drop_clear_ms = 0;
     wheel_drop_streak++;
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {
       stop_wheels_only(uart);
     }
-    if (wheel_drop_streak >= 2) {
-      bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
-      bool was_backing = was_dock_back ||
-                         (ctrl_mode == MODE_MOVE && move_dir < 0.0f) ||
-                         (ctrl_mode == MODE_VEL && vel_target_v < -0.01f) ||
-                         (last_reverse_ms > 0 && (now_ms - last_reverse_ms < 2500));
-      bool single_drop = (left_drop != right_drop);
-      bool was_fwd = (ctrl_mode == MODE_PATH) ||
-                     (ctrl_mode == MODE_EDGE) ||
-                     (ctrl_mode == MODE_MOVE && move_dir > 0.0f) ||
-                     (v_cmd > 0.01f);
-      if (was_backing && bmask == 0 && (rear_clear_cooldown_ms == 0 || (now_ms - rear_clear_cooldown_ms > 4000))) {
+    bool single_drop = (left_drop != right_drop);
+    if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2) {
+      if (wheel_drop_ctx_backing) {
+        wheel_drop_settle_tries++;
         rear_clear_cooldown_ms = now_ms;
         rear_clear_until_ms = now_ms + 1400;
         drop_clear_is_fwd = true;
@@ -1101,9 +1233,10 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         last_motion_ms = now_ms;
         motors_active = true;
         clear_aux();
-        queue_aux("SetMotor LWheelDist 80 RWheelDist 80 Speed 65");
-        emit_frame(was_dock_back ? "#E DOCK_REAR_BUMP\x1A" : "#E REAR_COLLISION\x1A");
-      } else if (single_drop && was_fwd && (forward_snag_cooldown_ms == 0 || (now_ms - forward_snag_cooldown_ms > 4000))) {
+        queue_aux("SetMotor LWheelDist 70 RWheelDist 70 Speed 60");
+        emit_frame(wheel_drop_ctx_dock_back ? "#E DOCK_REAR_BUMP\x1A" : "#E REAR_COLLISION\x1A");
+      } else if (single_drop && wheel_drop_ctx_rotate) {
+        wheel_drop_settle_tries++;
         forward_snag_cooldown_ms = now_ms;
         rear_clear_until_ms = now_ms + 1400;
         drop_clear_is_fwd = false;
@@ -1115,40 +1248,47 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         last_motion_ms = now_ms;
         motors_active = true;
         clear_aux();
-        queue_aux("SetMotor LWheelDist -80 RWheelDist -80 Speed 80");
-        emit_frame("#E WHEEL_SNAG\x1A");
-      } else if (single_drop && ctrl_mode == MODE_ROTATE && (forward_snag_cooldown_ms == 0 || (now_ms - forward_snag_cooldown_ms > 4000))) {
-        forward_snag_cooldown_ms = now_ms;
-        rear_clear_until_ms = now_ms + 1400;
-        drop_clear_is_fwd = false;
-        wheel_drop_streak = 0;
-        wheel_drops = false;
-        float prev_w = w_cmd;
-        ctrl_mode = MODE_IDLE;
-        v_cmd = 0.0f;
-        w_cmd = 0.0f;
-        last_motion_ms = now_ms;
-        motors_active = true;
-        clear_aux();
-        if (prev_w >= 0.0f) {
+        if (wheel_drop_ctx_w >= 0.0f) {
           queue_aux("SetMotor LWheelDist 30 RWheelDist -30 Speed 55");
         } else {
           queue_aux("SetMotor LWheelDist -30 RWheelDist 30 Speed 55");
         }
         emit_frame("#E WHEEL_SNAG\x1A");
-      } else {
-        bool was_drop = wheel_drops;
-        wheel_drops = true;
+      } else if (single_drop && wheel_drop_ctx_fwd) {
+        wheel_drop_settle_tries++;
+        forward_snag_cooldown_ms = now_ms;
+        rear_clear_until_ms = now_ms + 1400;
+        drop_clear_is_fwd = false;
+        wheel_drop_streak = 0;
+        wheel_drops = false;
         ctrl_mode = MODE_IDLE;
-        send_safe_stop(uart);
-        if (!was_drop) {
-          emit_frame("#E WHEEL_DROP\x1A");
-        }
+        v_cmd = 0.0f;
+        w_cmd = 0.0f;
+        last_motion_ms = now_ms;
+        motors_active = true;
+        clear_aux();
+        queue_aux("SetMotor LWheelDist -60 RWheelDist -60 Speed 65");
+        emit_frame("#E WHEEL_SNAG\x1A");
+      }
+    }
+    if (wheel_drop_start_ms > 0 && (now_ms - wheel_drop_start_ms) >= 1500) {
+      bool was_drop = wheel_drops;
+      wheel_drops = true;
+      ctrl_mode = MODE_IDLE;
+      send_safe_stop(uart);
+      if (!was_drop) {
+        emit_frame("#E WHEEL_DROP\x1A");
       }
     }
   } else {
     wheel_drop_streak = 0;
+    wheel_drop_start_ms = 0;
     wheel_drops = false;
+    if (wheel_drop_clear_ms == 0) {
+      wheel_drop_clear_ms = now_ms;
+    } else if ((now_ms - wheel_drop_clear_ms) >= 4000) {
+      wheel_drop_settle_tries = 0;
+    }
     if (bmask != 0) {
       bool pure_side_fwd = ((bmask == 1 || bmask == 8) &&
                             ((ctrl_mode == MODE_PATH && !rotating_in_place && v_cmd > 0.01f) ||
@@ -1342,6 +1482,7 @@ inline void ingest_lds_scan_360(
     float scan_oth,
     uint32_t now_ms,
     bool emit_tcp) {
+  update_lds_heading_lock(dist_mm, scan_oth, now_ms);
   static char lds_tx_buf[3840];
   size_t out_len = 0;
   if (emit_tcp && client_fd >= 0) {
@@ -2771,6 +2912,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     edge_backoff_until_ms = 0;
     pending_motor_update = false;
     lds_post_stop_scans = 0;
+    lds_axis_prev_valid = false;
     if (!lds_tap_active) last_lds_ms = 0;
     emit_frame("#ACK STOP_WHEELS\x1A");
     return;

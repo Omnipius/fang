@@ -1603,7 +1603,7 @@ class NeatoDriver(Node):
                     self.bumper_ev.clear()
                     self._send_line(f"#ROTATE {tyaw:.4f} 0")
                     st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
-            if st_r in ("cancelled", "fault"):
+            if st_r in ("cancelled", "fault", "snag"):
                 return {"success": False, "status": st_r}
 
             final_err_deg = round(math.degrees(wrap_angle(tyaw - float(self.amcl_pose[2]))), 1)
@@ -4513,6 +4513,56 @@ class NeatoDriver(Node):
             "new_err": res["best_err"],
         }
 
+    def _compute_moving_tier1_step(
+        self,
+        cur_x: float,
+        cur_y: float,
+        cur_yaw: float,
+        res: dict,
+        now_c: float,
+    ) -> tuple:
+        """Compute per-scan moving Tier-1 pose step with crisp heading relock and outlier guard."""
+        bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
+        raw_dpos = math.hypot(bx - cur_x, by - cur_y)
+        raw_dyaw_deg = math.degrees(wrap_angle(byaw - cur_yaw))
+        best_err = float(res.get("best_err", 9.9))
+        best_inlier = float(res.get("best_inlier", 0.0))
+        is_clean = self.motion_profile in ("clean", "edge")
+        needs_confirm = (
+            abs(raw_dyaw_deg) >= 8.0 and (best_err >= 0.050 or not is_clean)
+        )
+        if needs_confirm:
+            sgn = 1 if raw_dyaw_deg > 0.0 else -1
+            p_sgn = int(getattr(self, "_pending_yaw_sign", 0))
+            p_ts = float(getattr(self, "_pending_yaw_ts", 0.0))
+            confirmed = (p_sgn == sgn and (now_c - p_ts) <= 1.8)
+            self._pending_yaw_sign = sgn
+            self._pending_yaw_ts = now_c
+            if not confirmed:
+                return (cur_x, cur_y, cur_yaw, True)
+        else:
+            self._pending_yaw_sign = 0
+
+        if is_clean:
+            crisp = (best_err < 0.055 and best_inlier >= 0.45)
+            alpha_pos, max_dpos = (0.65, 0.055) if crisp else (0.50, 0.045)
+            alpha_yaw, max_dyaw_deg = (0.85, 8.0) if crisp else (0.65, 5.0)
+        else:
+            alpha_pos, max_dpos = 0.55, 0.045
+            alpha_yaw, max_dyaw_deg = 0.60, 4.0
+
+        step_x = alpha_pos * (bx - cur_x)
+        step_y = alpha_pos * (by - cur_y)
+        step_d = math.hypot(step_x, step_y)
+        if step_d > max_dpos:
+            scale_d = max_dpos / step_d
+            step_x *= scale_d
+            step_y *= scale_d
+        max_dyaw_step = math.radians(max_dyaw_deg)
+        step_yaw = max(-max_dyaw_step, min(max_dyaw_step, alpha_yaw * wrap_angle(byaw - cur_yaw)))
+        skip_pose_fix = (raw_dpos < 0.012 and abs(raw_dyaw_deg) < 0.4)
+        return (cur_x + step_x, cur_y + step_y, wrap_angle(cur_yaw + step_yaw), skip_pose_fix)
+
     def _chamfer_guard_loop(self):
         """Continuous Chamfer scan-to-map tracker woken on each incoming #S scan."""
         while True:
@@ -4534,7 +4584,7 @@ class NeatoDriver(Node):
             if not item:
                 continue
             ranges, ox, oy, oth, abs_vth, valid, scan_seq = item
-            max_vth = 0.08 if abs(float(getattr(self, "vx", 0.0))) >= 0.06 else 0.12
+            max_vth = 0.25
             if abs_vth >= max_vth or abs(float(getattr(self, "vth", 0.0))) >= max_vth or valid < 60:
                 continue
             now_c = time.monotonic()
@@ -4545,8 +4595,6 @@ class NeatoDriver(Node):
             if is_stationary and last_c_odom is not None and last_c_err < 0.065 and (now_c - last_c_ts) < 2.0:
                 if math.hypot(ox - last_c_odom[0], oy - last_c_odom[1]) < 0.015 and abs(wrap_angle(oth - last_c_odom[2])) < 0.02:
                     continue
-            if float(getattr(self, "lds_hz", 0.0)) > 2.0 and (now_c - last_c_ts) < 0.45:
-                continue
             smap = self._load_static_map()
             if smap is None:
                 continue
@@ -4597,34 +4645,9 @@ class NeatoDriver(Node):
                         skip_pose_fix = False
                         if tier == 1 and not is_stationary:
                             self._pending_rec_tf = None
-                            if abs(raw_dyaw_deg) >= 3.5 and raw_dpos < 0.16:
-                                sgn = 1 if raw_dyaw_deg > 0.0 else -1
-                                p_sgn = int(getattr(self, "_pending_yaw_sign", 0))
-                                p_ts = float(getattr(self, "_pending_yaw_ts", 0.0))
-                                if p_sgn == sgn and (now_c - p_ts) <= 1.8:
-                                    self._pending_yaw_sign = 0
-                                else:
-                                    self._pending_yaw_sign = sgn
-                                    self._pending_yaw_ts = now_c
-                                    skip_pose_fix = True
-                            else:
-                                self._pending_yaw_sign = 0
-                            alpha_pos = 0.55 if float(res["best_err"]) < 0.055 else 0.35
-                            alpha_yaw = 0.35 if float(res["best_err"]) < 0.055 else 0.25
-                            step_x = alpha_pos * (bx - cur_x)
-                            step_y = alpha_pos * (by - cur_y)
-                            step_d = math.hypot(step_x, step_y)
-                            if step_d > 0.045:
-                                scale_d = 0.045 / step_d
-                                step_x *= scale_d
-                                step_y *= scale_d
-                            max_dyaw_step = math.radians(1.8 if self.motion_profile == "transit" else 2.2)
-                            step_yaw = max(-max_dyaw_step, min(max_dyaw_step, alpha_yaw * wrap_angle(byaw - cur_yaw)))
-                            nx = cur_x + step_x
-                            ny = cur_y + step_y
-                            nyaw = wrap_angle(cur_yaw + step_yaw)
-                            if raw_dpos < 0.015 and abs(raw_dyaw_deg) < 1.2:
-                                skip_pose_fix = True
+                            nx, ny, nyaw, skip_pose_fix = self._compute_moving_tier1_step(
+                                cur_x, cur_y, cur_yaw, res, now_c
+                            )
                         elif tier in (2, 3) and not is_stationary and (raw_dpos >= 0.30 or abs(raw_dyaw_deg) >= 15.0):
                             self._pending_yaw_sign = 0
                             c_tyaw = wrap_angle(byaw - oth)
