@@ -347,6 +347,9 @@ inline uint32_t move_stall_ms = 0;
 inline float move_last_prog_m = 0.0f;
 inline uint32_t rot_stall_ms = 0;
 inline float rot_last_th = 0.0f;
+inline float rot_backed_m = 0.0f;
+inline float rot_back_ox = 0.0f;
+inline float rot_back_oy = 0.0f;
 
 inline void reset_lds_tap_stats() {
   lds_tap_rx_bytes = 0;
@@ -954,6 +957,9 @@ inline void reset_auto_state() {
   move_last_prog_m = 0.0f;
   rot_stall_ms = 0;
   rot_last_th = 0.0f;
+  rot_backed_m = 0.0f;
+  rot_back_ox = 0.0f;
+  rot_back_oy = 0.0f;
   ext_pwr = 0;
   vext_v = 0.0f;
   wheels_moving = false;
@@ -1994,7 +2000,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       float t_est = rot_rem_yaw / mag;
       horizon_s = fminf(1.2f, fmaxf(0.05f, t_est * 0.85f));
       if (last_lds_ms > 0 && (now_ms - last_lds_ms < (lds_tap_active ? 1200u : 2500u))) {
-        if ((!rotate_is_rel || fabsf(yaw_err) > 0.30f) &&
+        rot_backed_m = hypotf(odom_x - rot_back_ox, odom_y - rot_back_oy);
+        if (rot_backed_m < 0.065f &&
+            (!rotate_is_rel || fabsf(yaw_err) > 0.30f) &&
             eval_arc_clearance(0.0f, w_t, d_half_w, 0.50f) < 0.006f &&
             eval_arc_clearance(-0.065f, 0.0f, d_half_w, 0.45f) >= 0.020f) {
           v_t = -0.065f;
@@ -3022,6 +3030,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rotate_target_yaw = wrap_angle(odom_th + dyaw);
       rot_stall_ms = now;
       rot_last_th = odom_th;
+      rot_backed_m = 0.0f;
+      rot_back_ox = odom_x;
+      rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
       pending_stop_wheels = false;
       last_motion_ms = now;
@@ -3037,6 +3048,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rotate_target_yaw = wrap_angle(yaw);
       rot_stall_ms = now;
       rot_last_th = odom_th;
+      rot_backed_m = 0.0f;
+      rot_back_ox = odom_x;
+      rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
       pending_stop_wheels = false;
       last_motion_ms = now;

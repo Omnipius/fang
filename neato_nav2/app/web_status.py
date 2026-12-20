@@ -28,6 +28,11 @@ from coverage_planner import plan_coverage
 from diagnostics import DiagnosticsStore, summarize_run_motion
 from kinematic_sim import simulate_plan
 from kinematics_calibrator import KinematicsCalibrator, load_kinematics
+from live_replan import (
+    filter_uncleaned_furniture_loops,
+    filter_uncleaned_stripes,
+    zone_has_newly_opened_floor,
+)
 from map_cleaner import clean_map_file
 from mqtt_bridge import MqttBridge
 from zones_manager import ZonesManager
@@ -1063,6 +1068,8 @@ class CleanMissionRunner:
         if not selected:
             return {"success": False, "message": "No matching cleaning zones selected"}
 
+        self._clear_ephemeral_live_env()
+
         amcl = self.mgr.last_amcl or [0.0, 0.0, 0.0]
         plan = plan_coverage(
             selected,
@@ -1511,6 +1518,111 @@ class CleanMissionRunner:
             self.mgr.call_driver("POST", "/internal/profile", {"profile": restore_profile}, timeout=5.0)
         return "ok"
 
+    def _clear_ephemeral_live_env(self):
+        """Clear any ephemeral live map state so runs never inherit prior-run overlays."""
+        try:
+            if self.mgr.is_running():
+                self.mgr.call_driver("POST", "/internal/live_env/reset", {}, timeout=5.0)
+        except Exception:
+            pass
+        for p in (LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+    def _recompute_total_steps(
+        self, step_done: int, zone_plans: list, z_idx: int,
+        rem_edge: int = 0, floops: list = None, stripes: list = None,
+    ) -> int:
+        fl_cnt = sum(len(fl_i) for fl_i in (floops or []))
+        st_cnt = len(stripes or [])
+        later_cnt = sum(
+            len(z2.get("stripe_waypoints", []))
+            + sum(len(fl2) for fl2 in (z2.get("furniture_edge_waypoints") or []))
+            + len(z2.get("edge_waypoints") or [])
+            for z2 in zone_plans[z_idx + 1 :]
+        )
+        return max(1, step_done + rem_edge + fl_cnt + st_cnt + later_cnt)
+
+    def _maybe_replan_furniture_live(
+        self, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int,
+        c_xy: tuple, tracker, zone_plans: list, z_idx: int, step_done: int,
+    ):
+        """Replan furniture edging loops and stripes greedily when the live map updates."""
+        new_zp = self._replan_single_zone(zid, c_xy)
+        if not new_zp:
+            return None, None, cur_env_ver
+        raw_floops = new_zp.get("furniture_edge_waypoints") or []
+        new_floops = filter_uncleaned_furniture_loops(raw_floops, tracker, c_xy)
+        new_stripes = new_zp.get("stripe_waypoints") or []
+        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+        with self.lock:
+            self.wp_total = self._recompute_total_steps(
+                step_done, zone_plans, z_idx, floops=new_floops, stripes=new_stripes
+            )
+        self.mgr.get_logger().info(
+            f"[LIVE_REMAP_REPLAN] Mid-furniture greedy replan for {zname} "
+            f"(env_v={cur_env_ver}, prev_v={planned_env_ver}, floops={len(new_floops)}, stripes={len(new_stripes)})"
+        )
+        return new_floops, new_stripes, cur_env_ver
+
+    def _maybe_replan_stripes_live(
+        self, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int,
+        c_xy: tuple, tracker, zone_plans: list, z_idx: int, step_done: int,
+    ):
+        """Replan remaining stripes and any newly exposed uncleaned furniture edges."""
+        new_zp = self._replan_single_zone(zid, c_xy)
+        if not new_zp:
+            return None, [], cur_env_ver
+        raw_stripes = new_zp.get("stripe_waypoints") or []
+        rem_stripes = filter_uncleaned_stripes(raw_stripes, tracker, c_xy)
+        raw_floops = new_zp.get("furniture_edge_waypoints") or []
+        new_floops = filter_uncleaned_furniture_loops(raw_floops, tracker, c_xy, cleaned_thresh=0.55)
+        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+        with self.lock:
+            self.wp_total = self._recompute_total_steps(
+                step_done, zone_plans, z_idx, floops=new_floops, stripes=rem_stripes
+            )
+        self.mgr.get_logger().info(
+            f"[LIVE_REMAP_REPLAN] Mid-sweep greedy replan for {zname} "
+            f"(env_v={cur_env_ver}, prev_v={planned_env_ver}, rem_stripes={len(rem_stripes)}, new_floops={len(new_floops)})"
+        )
+        return rem_stripes, new_floops, cur_env_ver
+
+    def _run_quick_edge_loops(
+        self, floops: list, zname: str, tracker: CleanedAreaTracker, vacuum: bool, brush: bool
+    ):
+        """Run a concise edging pass over newly exposed uncleaned furniture loops during sweeps."""
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
+        try:
+            for fl in floops:
+                for wpt in fl:
+                    if self.cancel_ev.is_set():
+                        return
+                    act = wpt.get("action")
+                    if act == "rotate":
+                        self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wpt["yaw"], "wait_scan": True}, timeout=28.0)
+                        continue
+                    if act == "reverse":
+                        self.mgr.call_driver(
+                            "POST", "/internal/move",
+                            {"dist_m": -abs(float(wpt.get("dist_m", 0.10))), "speed_mps": 0.06, "stop_on_ir_falloff": bool(wpt.get("stop_on_ir_falloff", False))},
+                            timeout=15.0,
+                        )
+                        continue
+                    if self._waypoint_blocked_by_live_env(wpt, clearance_m=0.15):
+                        continue
+                    self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False)
+                    self._wait_nav_done(
+                        timeout_s=90.0, tracker=tracker, allow_eco=True,
+                        vacuum=vacuum, brush=brush, goal_xy=(wpt["x"], wpt["y"]),
+                    )
+        finally:
+            if self.mgr.is_running():
+                self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+
     def _replan_single_zone(self, zid: str, cur_xy: tuple):
         """Re-run coverage_planner on a single zone using the latest live furniture overlay."""
         try:
@@ -1858,6 +1970,7 @@ class CleanMissionRunner:
         self._eco_off_s = 0.0
         self._eco_off_since = None
         self._motor_zero_since = 0.0
+        entered_any_zone = False
         try:
             if self.mgr.error_state:
                 self.mgr.clear_error()
@@ -1883,6 +1996,7 @@ class CleanMissionRunner:
             for z_idx, zp in enumerate(zone_plans):
                 zid = zp["zone_id"]
                 zname = zp["zone_name"]
+                zone_poly = zp.get("polygon") or []
                 with self.lock:
                     self.active_zone_id = zid
                     self.active_phase = "edge"
@@ -1985,6 +2099,7 @@ class CleanMissionRunner:
                         if cand_done:
                             break
                     if entered and entry_idx is not None:
+                        entered_any_zone = True
                         step_done += 1
                         with self.lock:
                             self.wp_index = step_done
@@ -2076,12 +2191,13 @@ class CleanMissionRunner:
                                     ewp.get("action", "drive") == "drive"
                                     and ewp.get("phase") in ("edge", "edge_reengage")
                                     and cur_env_ver > planned_env_ver
-                                    and mid_edge_replans < 4
+                                    and mid_edge_replans < 12
                                     and ei >= last_mid_edge_replan_ei + 2
                                     and (len(ring) - ei) >= 5
                                     and (
                                         self._edge_waypoints_blocked_by_live_env(ring[ei : min(len(ring), ei + 8)])
-                                        or self._edge_waypoints_opened_by_live_env(ring[ei : min(len(ring), ei + 8)])
+                                        or self._edge_waypoints_opened_by_live_env(ring[ei : min(len(ring), ei + 16)])
+                                        or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta)
                                     )
                                 ):
                                     c_xy = (float(c_pose[0]), float(c_pose[1]))
@@ -2426,6 +2542,7 @@ class CleanMissionRunner:
                     with self.lock:
                         self.wp_index = step_done
                     continue
+                entered_any_zone = True
 
                 cur_c = self.mgr.get_live_state().get("status") or {}
                 cur_env_ver = int(cur_c.get("live_env_version") or 0)
@@ -2466,8 +2583,13 @@ class CleanMissionRunner:
                     )
                     try:
                         f_base = 0
-                        for fl_idx, fl in enumerate(floops):
+                        furniture_replans = 0
+                        steps_since_fl_replan = 2
+                        fl_idx = 0
+                        while fl_idx < len(floops):
+                            fl = floops[fl_idx]
                             w_idx = 0
+                            replanned_fl = False
                             while w_idx < len(fl):
                                 wpt = fl[w_idx]
                                 if self.cancel_ev.is_set():
@@ -2475,6 +2597,31 @@ class CleanMissionRunner:
                                     final_msg = f"Cancelled edging furniture in {zname}"
                                     return
                                 cur = self.mgr.get_live_state()["status"]
+                                cur_env_fl = int(cur.get("live_env_version") or 0)
+                                if (
+                                    wpt.get("action", "drive") == "drive"
+                                    and cur_env_fl > planned_env_ver
+                                    and furniture_replans < 8
+                                    and steps_since_fl_replan >= 2
+                                ):
+                                    c_pose_fl = cur.get("amcl") or cur.get("odom") or [wpt["x"], wpt["y"], 0.0]
+                                    new_fl, new_st, planned_env_ver = self._maybe_replan_furniture_live(
+                                        zid, zname, cur_env_fl, planned_env_ver,
+                                        (float(c_pose_fl[0]), float(c_pose_fl[1])),
+                                        tracker, zone_plans, z_idx, step_done,
+                                    )
+                                    if new_fl is not None:
+                                        floops = new_fl
+                                        stripes = new_st
+                                        with self.lock:
+                                            total_steps = self.wp_total
+                                        furniture_replans += 1
+                                        steps_since_fl_replan = 0
+                                        fl_idx = 0
+                                        f_base = 0
+                                        replanned_fl = True
+                                        break
+                                steps_since_fl_replan += 1
                                 rc_st, rc_val, did_rc = self._maybe_recharge(
                                     cur,
                                     leg_start_ts,
@@ -2669,12 +2816,33 @@ class CleanMissionRunner:
                                         if not cm.get("success"):
                                             self.mgr.get_logger().warning(f"Furniture corner maneuver {target_wpt['corner']} note: {cm}")
                                     w_idx = target_w_idx + 1
+                            if replanned_fl:
+                                continue
                             f_base += len(fl)
+                            fl_idx += 1
                     finally:
                         if self.mgr.is_running():
                             fr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
                             if fr.get("motion"):
                                 room_metrics.append(fr["motion"])
+
+                cur_ps = self.mgr.get_live_state().get("status") or {}
+                cur_env_ps = int(cur_ps.get("live_env_version") or 0)
+                if cur_env_ps > planned_env_ver:
+                    c_pose_ps = cur_ps.get("amcl") or cur_ps.get("odom") or [0.0, 0.0, 0.0]
+                    c_xy_ps = (float(c_pose_ps[0]), float(c_pose_ps[1]))
+                    new_zp_ps = self._replan_single_zone(zid, c_xy_ps)
+                    if new_zp_ps:
+                        stripes = filter_uncleaned_stripes(new_zp_ps.get("stripe_waypoints") or [], tracker, c_xy_ps)
+                        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp_ps)
+                        with self.lock:
+                            total_steps = self._recompute_total_steps(step_done, zone_plans, z_idx, stripes=stripes)
+                            self.wp_total = total_steps
+                        planned_env_ver = cur_env_ps
+                        self.mgr.get_logger().info(
+                            f"[LIVE_REMAP_REPLAN] Post-furniture replan for {zname} stripes "
+                            f"(env_v={cur_env_ps}, stripes={len(stripes)})"
+                        )
 
                 if not stripes:
                     continue
@@ -2690,6 +2858,9 @@ class CleanMissionRunner:
                 try:
                     consec_fail = 0
                     stripe_rec_tries = 0
+                    sweep_replans = 0
+                    steps_since_sw_replan = 2
+                    extra_edge_passes = 0
                     idx = 0
                     while idx < len(stripes):
                         wp = stripes[idx]
@@ -2698,6 +2869,35 @@ class CleanMissionRunner:
                             final_msg = f"Cancelled in {zname} ({step_done}/{total_steps})"
                             return
                         cur = self.mgr.get_live_state()["status"]
+                        cur_env_sw = int(cur.get("live_env_version") or 0)
+                        if (
+                            wp.get("action", "drive") == "drive"
+                            and cur_env_sw > planned_env_ver
+                            and sweep_replans < 8
+                            and steps_since_sw_replan >= 2
+                            and (
+                                self._waypoint_blocked_by_live_env(wp, clearance_m=0.18)
+                                or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta)
+                            )
+                        ):
+                            c_pose_sw = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
+                            c_xy_sw = (float(c_pose_sw[0]), float(c_pose_sw[1]))
+                            rem_st, new_fl_sw, planned_env_ver = self._maybe_replan_stripes_live(
+                                zid, zname, cur_env_sw, planned_env_ver, c_xy_sw,
+                                tracker, zone_plans, z_idx, step_done,
+                            )
+                            if rem_st is not None:
+                                stripes = rem_st
+                                idx = 0
+                                steps_since_sw_replan = 0
+                                sweep_replans += 1
+                                with self.lock:
+                                    total_steps = self.wp_total
+                                if new_fl_sw and extra_edge_passes < 2:
+                                    extra_edge_passes += 1
+                                    self._run_quick_edge_loops(new_fl_sw, zname, tracker, vacuum, brush)
+                                continue
+                        steps_since_sw_replan += 1
                         rc_st, rc_val, did_rc = self._maybe_recharge(
                             cur,
                             leg_start_ts,
@@ -2885,6 +3085,15 @@ class CleanMissionRunner:
                         final_state = "error"
                         final_msg = f"Clean finished but dock failed: {dr.get('message')}"
                         self.mgr.disengage()
+
+            if entered_any_zone and final_state in ("done", "cancelled") and self.mgr.is_running():
+                try:
+                    self.mgr.call_driver("POST", "/internal/live_env/commit_furniture", {}, timeout=8.0)
+                except Exception as exc:
+                    self.mgr.get_logger().warning(f"Static furniture commit call failed: {exc}")
+                    self._clear_ephemeral_live_env()
+            else:
+                self._clear_ephemeral_live_env()
 
             overall = summarize_run_motion(room_metrics)
             self.mgr.last_motion_summary = overall

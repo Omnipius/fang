@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Greedy live replanning helpers for uncleaned furniture loops and sweep runs."""
+
+import math
+import os
+
+import numpy as np
+from PIL import Image
+
+
+def _point_is_cleaned(tracker, bx: float, by: float, radius_cells: int) -> bool:
+    r, c = tracker._w2rc(bx, by)
+    h, w = tracker.h, tracker.w
+    r0, r1 = max(0, r - radius_cells), min(h, r + radius_cells + 1)
+    c0, c1 = max(0, c - radius_cells), min(w, c + radius_cells + 1)
+    if r0 >= r1 or c0 >= c1:
+        return False
+    return bool(np.any(tracker.grid[r0:r1, c0:c1]))
+
+
+def segment_cleaned_fraction(pts: list, tracker, radius_cells: int = 2) -> float:
+    """Fraction of polyline sampled every 0.10 m covered in tracker.grid."""
+    if tracker is None or not pts:
+        return 0.0
+    total = 0
+    cleaned = 0
+    for i in range(len(pts)):
+        x0, y0 = float(pts[i]["x"]), float(pts[i]["y"])
+        if i == 0:
+            total += 1
+            cleaned += int(_point_is_cleaned(tracker, x0, y0, radius_cells))
+            continue
+        px, py = float(pts[i - 1]["x"]), float(pts[i - 1]["y"])
+        dist = math.hypot(x0 - px, y0 - py)
+        steps = max(1, int(math.ceil(dist / 0.10)))
+        for k in range(1, steps + 1):
+            t = k / float(steps)
+            bx = px + t * (x0 - px)
+            by = py + t * (y0 - py)
+            total += 1
+            cleaned += int(_point_is_cleaned(tracker, bx, by, radius_cells))
+    return (cleaned / float(total)) if total > 0 else 0.0
+
+
+def _rotate_loop_to_nearest_uncleaned(fl: list, tracker, cur_xy: tuple) -> list:
+    closed = (
+        len(fl) >= 2
+        and math.hypot(float(fl[0]["x"]) - float(fl[-1]["x"]), float(fl[0]["y"]) - float(fl[-1]["y"])) < 0.20
+    )
+    if not closed or len(fl) <= 3:
+        return list(fl)
+    open_fl = list(fl[:-1])
+    uncleaned_idxs = [
+        i for i, w in enumerate(open_fl)
+        if w.get("action", "drive") == "drive"
+        and not _point_is_cleaned(tracker, float(w["x"]), float(w["y"]), 2)
+    ]
+    if not uncleaned_idxs:
+        return list(fl)
+    k0 = min(
+        uncleaned_idxs,
+        key=lambda i: math.hypot(float(open_fl[i]["x"]) - cur_xy[0], float(open_fl[i]["y"]) - cur_xy[1]),
+    )
+    return open_fl[k0:] + open_fl[:k0] + [open_fl[k0]]
+
+
+def _greedy_order_sequences(seqs: list, cur_xy: tuple) -> list:
+    remaining = list(seqs)
+    ordered = []
+    cx, cy = float(cur_xy[0]), float(cur_xy[1])
+    while remaining:
+        best_i = min(
+            range(len(remaining)),
+            key=lambda i: math.hypot(float(remaining[i][0]["x"]) - cx, float(remaining[i][0]["y"]) - cy),
+        )
+        chosen = remaining.pop(best_i)
+        ordered.append(chosen)
+        cx, cy = float(chosen[-1]["x"]), float(chosen[-1]["y"])
+    return ordered
+
+
+def filter_uncleaned_furniture_loops(
+    floops: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.70
+) -> list:
+    """Keep uncleaned furniture loops, rotate partially cleaned closed loops, order nearest-first."""
+    if not floops:
+        return []
+    kept = []
+    for fl in floops:
+        drives = [w for w in fl if w.get("action", "drive") == "drive"]
+        if not drives:
+            continue
+        frac = segment_cleaned_fraction(drives, tracker)
+        if frac >= cleaned_thresh:
+            continue
+        if tracker is not None and frac > 0.10:
+            fl = _rotate_loop_to_nearest_uncleaned(fl, tracker, cur_xy)
+        kept.append(fl)
+    return _greedy_order_sequences(kept, cur_xy)
+
+
+def _split_stripe_runs(stripes: list, jump_m: float = 1.20) -> list:
+    runs = []
+    cur = []
+    last_drive = None
+    for wp in stripes:
+        is_rot = wp.get("action") == "rotate"
+        if wp.get("phase") == "transit_stripe":
+            if cur:
+                runs.append(cur)
+                cur = []
+            runs.append([wp])
+            last_drive = None
+            continue
+        if (not is_rot) and last_drive is not None:
+            if math.hypot(float(wp["x"]) - float(last_drive["x"]), float(wp["y"]) - float(last_drive["y"])) > jump_m:
+                if cur and cur[-1].get("action") == "rotate":
+                    lead = cur.pop()
+                    if cur:
+                        runs.append(cur)
+                    cur = [lead]
+                elif cur:
+                    runs.append(cur)
+                    cur = []
+        cur.append(wp)
+        if not is_rot:
+            last_drive = wp
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def filter_uncleaned_stripes(
+    stripes: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.75
+) -> list:
+    """Drop already-cleaned stripe runs and greedily order remaining runs nearest-first."""
+    if not stripes:
+        return []
+    runs = _split_stripe_runs(stripes)
+    kept = []
+    for run in runs:
+        drives = [w for w in run if w.get("action", "drive") == "drive"]
+        if not drives:
+            continue
+        if any(w.get("phase") == "transit_stripe" for w in run):
+            continue
+        if segment_cleaned_fraction(drives, tracker) < cleaned_thresh:
+            kept.append(run)
+    ordered = _greedy_order_sequences(kept, cur_xy)
+    out = []
+    for run in ordered:
+        out.extend(run)
+    return out
+
+
+def _point_in_poly_mask(xs: np.ndarray, ys: np.ndarray, poly: list) -> np.ndarray:
+    inside = np.zeros(xs.shape, dtype=bool)
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        cond = ((yi > ys) != (yj > ys)) & (xs < (xj - xi) * (ys - yi) / max(1e-9, abs(yj - yi)) * (1.0 if yj > yi else -1.0) + xi)
+        inside ^= cond
+        j = i
+    return inside
+
+
+def _cleared_in_expanded_zone(cleared: np.ndarray, poly: list, meta: dict, pad_cells: int = 8) -> int:
+    h, w = cleared.shape
+    res = float(meta["resolution"])
+    ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
+    xs_p = [float(p[0]) for p in poly]
+    ys_p = [float(p[1]) for p in poly]
+    c0 = max(0, int(math.floor((min(xs_p) - ox) / res)) - pad_cells)
+    c1 = min(w, int(math.ceil((max(xs_p) - ox) / res)) + pad_cells + 1)
+    r0 = max(0, (h - 1) - int(math.ceil((max(ys_p) - oy) / res)) - pad_cells)
+    r1 = min(h, (h - 1) - int(math.floor((min(ys_p) - oy) / res)) + pad_cells + 1)
+    if r0 >= r1 or c0 >= c1:
+        return 0
+    sub = cleared[r0:r1, c0:c1]
+    return int(np.sum(sub))
+
+
+def zone_has_newly_opened_floor(
+    map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, min_cells: int = 6
+) -> bool:
+    """True if live_env_pgm has >= min_cells newly cleared cells inside/near zone_poly."""
+    if not zone_poly or not meta or not os.path.exists(map_pgm) or not os.path.exists(live_env_pgm):
+        return False
+    try:
+        with open(map_pgm, "rb") as _bfp:
+            with Image.open(_bfp) as bim:
+                base_arr = np.array(bim.convert("L"))
+        with open(live_env_pgm, "rb") as _lfp:
+            with Image.open(_lfp) as lim:
+                live_arr = np.array(lim.convert("L"))
+        if base_arr.shape != live_arr.shape:
+            return False
+        cleared = (base_arr < 230) & (live_arr >= 230)
+        if not np.any(cleared):
+            return False
+        return _cleared_in_expanded_zone(cleared, zone_poly, meta, pad_cells=8) >= min_cells
+    except Exception:
+        return False

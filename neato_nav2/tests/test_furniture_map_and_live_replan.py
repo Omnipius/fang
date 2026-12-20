@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Unit tests for rigid furniture reconciliation, non-persistent live maps, and greedy replanning."""
+
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import types
+import unittest
+
+import numpy as np
+from PIL import Image
+
+APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+
+import test_edge_and_ui_behaviors as _stubs  # noqa: E402, F401
+import coverage_planner  # noqa: E402
+import furniture_map  # noqa: E402
+import live_replan  # noqa: E402
+import neato_driver  # noqa: E402
+
+
+def _make_room_with_ottoman(h=80, w=80, r0=30, r1=42, c0=30, c1=42):
+    arr = np.full((h, w), 254, dtype=np.uint8)
+    arr[0:2, :] = 0
+    arr[-2:, :] = 0
+    arr[:, 0:2] = 0
+    arr[:, -2:] = 0
+    arr[r0:r1, c0:c1] = 0
+    occ = arr < 100
+    free = arr >= 230
+    res = 0.05
+    dmap = neato_driver.NeatoDriver._compute_dist_map(occ, res)
+    return {"arr": arr, "occ": occ, "free": free, "dist_map": dmap, "res": res, "ox": 0.0, "oy": 0.0, "h": h, "w": w}
+
+
+def _make_driver(map_pgm_path: str):
+    drv = object.__new__(neato_driver.NeatoDriver)
+    drv.map_pgm_path = map_pgm_path
+    drv._env_lock = threading.Lock()
+    drv._env_log_odds = None
+    drv._env_added_mask = None
+    drv._env_cleared_mask = None
+    drv._env_structural_mask = None
+    drv._env_interior_clearable = None
+    drv._live_env_version = 0
+    drv._live_env_added_cells = 0
+    drv._live_env_cleared_cells = 0
+    drv._live_plan_map_cache = None
+    drv._live_plan_map_ver = -1
+    drv._static_map_cache = None
+    drv._env_last_save_ts = 0.0
+    drv._env_last_nav2_sync_ts = 0.0
+    drv.cli_load_map = None
+    drv.get_logger = lambda: types.SimpleNamespace(info=lambda m: None, warning=lambda m: None)
+    return drv
+
+
+class _DummyTracker:
+    def __init__(self, h=80, w=80, res=0.05, ox=0.0, oy=0.0):
+        self.h = h
+        self.w = w
+        self.res = res
+        self.ox = ox
+        self.oy = oy
+        self.grid = np.zeros((h, w), dtype=bool)
+
+    def _w2rc(self, x, y):
+        c = int(round((float(x) - self.ox) / self.res))
+        r = (self.h - 1) - int(round((float(y) - self.oy) / self.res))
+        return r, c
+
+    def mark_rect(self, x0, y0, x1, y1):
+        for r in range(self.h):
+            wy = self.oy + (self.h - 1 - r) * self.res
+            if not (y0 <= wy <= y1):
+                continue
+            for c in range(self.w):
+                wx = self.ox + c * self.res
+                if x0 <= wx <= x1:
+                    self.grid[r, c] = True
+
+
+class FurnitureMapAndLiveReplanTests(unittest.TestCase):
+    def test_rigid_ottoman_relocation_preserves_area_and_opens_aisle(self):
+        smap = _make_room_with_ottoman(r0=30, r1=42, c0=30, c1=42)
+        islands = furniture_map.extract_furniture_islands(smap)
+        self.assertEqual(len(islands), 1)
+        orig_area = islands[0]["area"]
+
+        h, w = smap["h"], smap["w"]
+        structural = np.zeros((h, w), dtype=bool)
+        structural[0:4, :] = True
+        structural[-4:, :] = True
+        structural[:, 0:4] = True
+        structural[:, -4:] = True
+        occ_st = smap["occ"] & structural
+        interior_clr = smap["occ"] & (~structural)
+
+        # Simulate ottoman shifted by (+2 rows, -1 col) with partial north/east side hits
+        # and free through-rays along vacated north rows 30..31 and east cols 41.
+        lo = np.zeros((h, w), dtype=np.float32)
+        lo[30:32, 30:42] = -3.0
+        lo[30:42, 41] = -3.0
+        lo[42:44, 29:41] = 3.5
+        lo[32:44, 29] = 3.5
+
+        rec = furniture_map.reconcile_furniture_map(
+            smap, islands, lo, structural, occ_st, interior_clr
+        )
+        self.assertEqual(len(rec["shifted_islands"]), 1)
+        sh = rec["shifted_islands"][0]
+        self.assertEqual((sh["dr"], sh["dc"]), (2, -1))
+        self.assertEqual(int(np.sum(rec["shifted_occ"])), orig_area)
+        # Vacated north edge is now free (254) and structural wall untouched
+        self.assertTrue(np.all(rec["arr"][30:32, 30:42] >= 230))
+        self.assertTrue(np.all(rec["arr"][0:2, :] == 0))
+        # No bloat across the 50 cm west aisle (cols 19..28)
+        self.assertTrue(np.all(rec["arr"][32:44, 19:29] >= 230))
+
+    def test_removed_furniture_island_clears_completely(self):
+        smap = _make_room_with_ottoman(r0=30, r1=38, c0=30, c1=38)
+        islands = furniture_map.extract_furniture_islands(smap)
+        self.assertEqual(len(islands), 1)
+        h, w = smap["h"], smap["w"]
+        structural = np.zeros((h, w), dtype=bool)
+        structural[0:4, :] = True
+        structural[-4:, :] = True
+        structural[:, 0:4] = True
+        structural[:, -4:] = True
+        lo = np.zeros((h, w), dtype=np.float32)
+        lo[30:38, 30:38] = -3.0
+
+        rec = furniture_map.reconcile_furniture_map(
+            smap, islands, lo, structural, smap["occ"] & structural, smap["occ"] & (~structural)
+        )
+        self.assertEqual(len(rec["removed_islands"]), 1)
+        self.assertTrue(np.all(rec["arr"][30:38, 30:38] >= 230))
+
+    def test_non_persistent_live_map_and_static_commit_updates_next_plan(self):
+        tmp = tempfile.mkdtemp(prefix="furn_commit_")
+        try:
+            smap = _make_room_with_ottoman(r0=30, r1=42, c0=30, c1=42)
+            map_pgm = os.path.join(tmp, "map.pgm")
+            disp_pgm = os.path.join(tmp, "map_display.pgm")
+            Image.fromarray(smap["arr"], mode="L").save(map_pgm, format="PPM")
+            Image.fromarray(smap["arr"], mode="L").save(disp_pgm, format="PPM")
+
+            # Place a stale live_env_delta.npy on disk and verify _ensure_live_env_grid ignores it
+            delta_p = os.path.join(tmp, "live_env_delta.npy")
+            stale = np.full((smap["h"], smap["w"]), 5.0, dtype=np.float32)
+            np.save(delta_p, stale)
+
+            drv = _make_driver(map_pgm)
+            self.assertTrue(drv._ensure_live_env_grid(smap))
+            self.assertEqual(float(np.max(np.abs(drv._env_log_odds))), 0.0)
+
+            # Apply shifted ottoman evidence & persist ephemeral map_live_plan.pgm
+            drv._env_log_odds[30:32, 30:42] = -3.0
+            drv._env_log_odds[30:42, 41] = -3.0
+            drv._env_log_odds[42:44, 29:41] = 3.5
+            drv._env_log_odds[32:44, 29] = 3.5
+            drv._env_added_mask, drv._env_cleared_mask = drv._compute_live_env_masks(smap["free"])
+            os.remove(delta_p)
+            drv._persist_live_env_unlocked(smap)
+            self.assertFalse(os.path.exists(delta_p))
+            self.assertTrue(os.path.exists(os.path.join(tmp, "map_live_plan.pgm")))
+
+            # Commit updates to static maps & wipe live artifacts
+            res = drv.commit_furniture_updates()
+            self.assertTrue(res["committed"])
+            self.assertEqual(res["shifted"], 1)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "map_live_plan.pgm")))
+
+            for path in (map_pgm, disp_pgm):
+                with Image.open(path) as im:
+                    updated = np.array(im.convert("L"))
+                self.assertTrue(np.all(updated[30:32, 30:42] >= 230))
+                self.assertTrue(np.all(updated[32:44, 29:41] == 0))
+
+            # Next run planning straight off static map.pgm routes around new location
+            zones = [{"id": "lr", "name": "Living Room", "polygon": [[0.2, 0.2], [3.8, 0.2], [3.8, 3.8], [0.2, 3.8]]}]
+            meta = {"resolution": 0.05, "origin": [0.0, 0.0, 0.0]}
+            plan = coverage_planner.plan_coverage(
+                zones, meta, map_pgm=map_pgm, keepout_pgm="", display_pgm="", live_env_pgm="", start_xy=(0.5, 0.5)
+            )
+            st_wps = plan["zone_plans"][0]["stripe_waypoints"]
+            self.assertTrue(st_wps)
+            for wp in st_wps:
+                if wp.get("action") == "drive":
+                    c = int(round(wp["x"] / 0.05))
+                    r = 79 - int(round(wp["y"] / 0.05))
+                    self.assertFalse(32 <= r < 44 and 29 <= c < 41, f"Stripe entered relocated ottoman at {wp}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_transient_small_clutter_not_committed_to_static_map(self):
+        tmp = tempfile.mkdtemp(prefix="furn_clutter_")
+        try:
+            smap = _make_room_with_ottoman(r0=30, r1=42, c0=30, c1=42)
+            map_pgm = os.path.join(tmp, "map.pgm")
+            Image.fromarray(smap["arr"], mode="L").save(map_pgm, format="PPM")
+
+            drv = _make_driver(map_pgm)
+            self.assertTrue(drv._ensure_live_env_grid(smap))
+            # 6-cell transient clutter + single bumper stamp stay in session mask but must NOT commit statically
+            drv._env_log_odds[15:17, 15:18] = 3.5
+            drv._env_log_odds[55, 55] = 4.5
+            added, _ = drv._compute_live_env_masks(smap["free"])
+            self.assertTrue(bool(added[55, 55]))
+            self.assertEqual(int(np.sum(added[15:17, 15:18])), 6)
+
+            res = drv.commit_furniture_updates()
+            self.assertFalse(res["committed"])
+            self.assertEqual(res["added_clusters"], 0)
+            with Image.open(map_pgm) as im:
+                after = np.array(im.convert("L"))
+            self.assertTrue(np.all(after[15:17, 15:18] >= 230))
+            self.assertTrue(after[55, 55] >= 230)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_greedy_replan_filters_cleaned_and_orders_nearest_first(self):
+        tr = _DummyTracker()
+        tr.mark_rect(0.2, 0.2, 1.4, 1.4)
+
+        loop_clean = [{"x": 0.4, "y": 0.4}, {"x": 1.0, "y": 0.4}, {"x": 1.0, "y": 1.0}, {"x": 0.4, "y": 0.4}]
+        loop_far = [{"x": 3.0, "y": 3.0}, {"x": 3.4, "y": 3.0}, {"x": 3.4, "y": 3.4}, {"x": 3.0, "y": 3.0}]
+        loop_near = [{"x": 1.8, "y": 1.8}, {"x": 2.2, "y": 1.8}, {"x": 2.2, "y": 2.2}, {"x": 1.8, "y": 1.8}]
+
+        kept_fl = live_replan.filter_uncleaned_furniture_loops([loop_clean, loop_far, loop_near], tr, (1.5, 1.5))
+        self.assertEqual(len(kept_fl), 2)
+        self.assertAlmostEqual(kept_fl[0][0]["x"], 1.8)
+        self.assertAlmostEqual(kept_fl[1][0]["x"], 3.0)
+
+        stripes = [
+            {"x": 0.4, "y": 0.5, "yaw": 0.0},
+            {"x": 1.2, "y": 0.5, "yaw": 0.0},
+            {"x": 3.0, "y": 3.0, "yaw": 0.0},
+            {"x": 3.6, "y": 3.0, "yaw": 0.0},
+            {"x": 1.7, "y": 1.7, "yaw": 0.0},
+            {"x": 2.3, "y": 1.7, "yaw": 0.0},
+        ]
+        rem = live_replan.filter_uncleaned_stripes(stripes, tr, (1.6, 1.6))
+        self.assertEqual(len(rem), 4)
+        self.assertAlmostEqual(rem[0]["x"], 1.7)
+        self.assertAlmostEqual(rem[2]["x"], 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

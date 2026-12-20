@@ -38,6 +38,11 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from diagnostics import MotionQualityTracker, summarize_scan
+from furniture_map import (
+    commit_furniture_updates_to_static,
+    extract_furniture_islands,
+    reconcile_furniture_map,
+)
 from kinematics_calibrator import format_geom_command, load_kinematics
 from map_cleaner import clean_occupancy_map_layers
 
@@ -1603,7 +1608,7 @@ class NeatoDriver(Node):
                     self.bumper_ev.clear()
                     self._send_line(f"#ROTATE {tyaw:.4f} 0")
                     st_r = self._wait_motion_ev(self.rotate_done_ev, 12.0, stop_on_bumper=True)
-            if st_r in ("cancelled", "fault", "snag"):
+            if st_r in ("cancelled", "fault", "snag", "stalled"):
                 return {"success": False, "status": st_r}
 
             final_err_deg = round(math.degrees(wrap_angle(tyaw - float(self.amcl_pose[2]))), 1)
@@ -2253,6 +2258,9 @@ class NeatoDriver(Node):
                 elif self.path == "/internal/live_env/reset":
                     res = node._reset_live_env()
                     self._send_json(res)
+                elif self.path == "/internal/live_env/commit_furniture":
+                    res = node.commit_furniture_updates()
+                    self._send_json(res)
                 else:
                     self._send_json({"error": "Not found"}, status=404)
 
@@ -2584,14 +2592,12 @@ class NeatoDriver(Node):
                 rem_s = seg_len - proj_s
                 rejoin_s = min(seg_len, proj_s + max(0.24, min(0.38, 3.6 * cte)))
                 cand = [(rx, ry)]
-                if cte >= 0.05 and rem_s < 2.6 * cte:
+                if cte >= 0.05 and rem_s <= 0.20:
                     lat_left = (rx - px) * (-uy) + (ry - py) * ux
                     if lat_left < -0.05:
                         return []
-                    max_close = max(0.0, (rem_s - 0.18) * 0.32)
-                    frac_keep = max(0.0, (cte - max_close) / cte)
-                    end_x = gx + (rx - px) * frac_keep
-                    end_y = gy + (ry - py) * frac_keep
+                    end_x = gx + (rx - px)
+                    end_y = gy + (ry - py)
                     e_col = int(round((end_x - ox) / res))
                     e_row = int(round((h - 1) - (end_y - oy) / res))
                     g_col = int(round((gx - ox) / res))
@@ -2603,18 +2609,23 @@ class NeatoDriver(Node):
                         return []
                     cand.append((end_x, end_y))
                 else:
-                    if cte >= 0.04 and (seg_len - rejoin_s) > 0.05:
-                        re_dx = rejoin_s - proj_s
+                    if cte >= 0.04:
                         d0 = (rx - px) * (-uy) + (ry - py) * ux
-                        lat_d = abs(d0)
-                        sign_d = 1.0 if d0 >= 0.0 else -1.0
-                        r_arc = (re_dx * re_dx + lat_d * lat_d) / max(1e-5, 2.0 * lat_d)
-                        alpha0 = 2.0 * math.atan2(lat_d, re_dx)
-                        for k in range(1, 5):
-                            theta_k = alpha0 * (1.0 - k / 4.0)
-                            s_k = rejoin_s - r_arc * math.sin(theta_k)
-                            d_k = sign_d * r_arc * (1.0 - math.cos(theta_k))
-                            cand.append((sx + s_k * ux - d_k * uy, sy + s_k * uy + d_k * ux))
+                        if d0 < -0.12:
+                            return []
+                        if d0 >= 0.04 and rem_s < 1.10 * cte:
+                            return []
+                        if (seg_len - rejoin_s) > 0.05 or cte >= 0.12:
+                            re_dx = rejoin_s - proj_s
+                            lat_d = abs(d0)
+                            sign_d = 1.0 if d0 >= 0.0 else -1.0
+                            r_arc = (re_dx * re_dx + lat_d * lat_d) / max(1e-5, 2.0 * lat_d)
+                            alpha0 = 2.0 * math.atan2(lat_d, re_dx)
+                            for k in range(1, 5):
+                                theta_k = alpha0 * (1.0 - k / 4.0)
+                                s_k = rejoin_s - r_arc * math.sin(theta_k)
+                                d_k = sign_d * r_arc * (1.0 - math.cos(theta_k))
+                                cand.append((sx + s_k * ux - d_k * uy, sy + s_k * uy + d_k * ux))
                     cand.append((gx, gy))
             else:
                 rejoin_s = min(seg_len, proj_s + max(0.25, min(0.45, 1.5 * cte)))
@@ -3284,7 +3295,16 @@ class NeatoDriver(Node):
         if cached is not None and getattr(self, "_live_plan_map_ver", None) == cache_key:
             return cached
         if has_mem:
-            added_solid = self._filter_live_added_clusters(added_m & smap["free"], min_cells=6) | (added_m & (~smap["free"]))
+            shifted_occ = getattr(self, "_env_shifted_occ", None)
+            if shifted_occ is not None and shifted_occ.shape == (h, w):
+                non_shifted = added_m & smap["free"] & (~shifted_occ)
+                added_solid = (
+                    self._filter_live_added_clusters(non_shifted, min_cells=6)
+                    | (added_m & shifted_occ)
+                    | (added_m & (~smap["free"]))
+                )
+            else:
+                added_solid = self._filter_live_added_clusters(added_m & smap["free"], min_cells=6) | (added_m & (~smap["free"]))
             if not (np.any(added_solid) or np.any(cleared_m)):
                 return smap
             occ_live = (smap["occ"] | added_solid) & (~cleared_m)
@@ -3384,7 +3404,25 @@ class NeatoDriver(Node):
         return out
 
     def _compute_live_env_masks(self, free: np.ndarray) -> tuple:
-        """Compute live added/cleared masks supporting both interior and wall-adjacent furniture."""
+        """Compute live added/cleared masks using rigid island reconciliation when available."""
+        base_smap = getattr(self, "_env_base_smap", None)
+        islands = getattr(self, "_env_furniture_islands", None)
+        if base_smap is not None and islands is not None:
+            rec = reconcile_furniture_map(
+                base_smap,
+                islands,
+                self._env_log_odds,
+                self._env_structural_mask,
+                getattr(self, "_env_occ_structural", None),
+                self._env_interior_clearable,
+                wall_clearable=getattr(self, "_env_wall_clearable", None),
+                wall_unk=getattr(self, "_env_wall_unk", None),
+            )
+            self._env_reconciled_arr = rec["arr"]
+            self._env_shifted_occ = rec["shifted_occ"]
+            self._env_shifted_islands = rec["shifted_islands"]
+            self._env_removed_islands = rec["removed_islands"]
+            return rec["added_mask"], rec["cleared_mask"]
         log_odds = self._env_log_odds
         interior_clr = self._env_interior_clearable
         wall_clr = getattr(self, "_env_wall_clearable", None)
@@ -3494,17 +3532,7 @@ class NeatoDriver(Node):
             near_static_free = pf[:-2, 1:-1] | pf[2:, 1:-1] | pf[1:-1, :-2] | pf[1:-1, 2:] | near_static_free
         wall_clearable = (occ_structural | unknown) & near_static_free & (~border2) & (~interior_clearable)
 
-        delta_p, _ = self._env_paths()
-        log_odds = None
-        if os.path.exists(delta_p):
-            try:
-                loaded = np.load(delta_p)
-                if loaded.shape == (h, w):
-                    log_odds = loaded.astype(np.float32)
-            except Exception:
-                log_odds = None
-        if log_odds is None:
-            log_odds = np.zeros((h, w), dtype=np.float32)
+        log_odds = np.zeros((h, w), dtype=np.float32)
 
         self._env_structural_mask = structural
         self._env_occ_structural = occ_structural
@@ -3513,27 +3541,32 @@ class NeatoDriver(Node):
         self._env_interior_clearable = interior_clearable
         self._env_near_static_free = near_static_free
         self._env_log_odds = log_odds
+        self._env_base_smap = smap
+        self._env_furniture_islands = extract_furniture_islands(smap)
+        self._env_reconciled_arr = None
+        self._env_shifted_occ = np.zeros((h, w), dtype=bool)
+        self._env_shifted_islands = []
+        self._env_removed_islands = []
         self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(free)
         self._live_env_added_cells = int(np.sum(self._env_added_mask))
         self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
-        if (self._live_env_added_cells > 0 or self._live_env_cleared_cells > 0) and os.path.exists(self._env_yaml_path()):
-            self._sync_nav2_live_map_async(self._env_yaml_path())
         return True
 
     def _persist_live_env_unlocked(self, smap: dict):
-        delta_p, pgm_p = self._env_paths()
+        _, pgm_p = self._env_paths()
         os.makedirs(os.path.dirname(pgm_p), exist_ok=True)
-        arr = smap.get("arr")
-        if arr is None:
-            arr = np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)).astype(np.uint8)
-        out_arr = np.array(arr, dtype=np.uint8, copy=True)
+        rec_arr = getattr(self, "_env_reconciled_arr", None)
+        if rec_arr is not None and rec_arr.shape == (int(smap["h"]), int(smap["w"])):
+            out_arr = np.array(rec_arr, dtype=np.uint8, copy=True)
+        else:
+            arr = smap.get("arr")
+            if arr is None:
+                arr = np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)).astype(np.uint8)
+            out_arr = np.array(arr, dtype=np.uint8, copy=True)
         out_arr[self._env_added_mask] = 0
         out_arr[self._env_cleared_mask] = 254
-        tmp_delta = f"{delta_p}.tmp.npy"
-        np.save(tmp_delta, self._env_log_odds)
-        os.replace(tmp_delta, delta_p)
         tmp_pgm = f"{pgm_p}.tmp.{os.getpid()}.pgm"
-        Image.fromarray(out_arr, mode="L").save(tmp_pgm)
+        Image.fromarray(out_arr, mode="L").save(tmp_pgm, format="PPM")
         os.replace(tmp_pgm, pgm_p)
         yaml_p = self._env_yaml_path()
         res = float(smap.get("res", 0.05))
@@ -3661,6 +3694,24 @@ class NeatoDriver(Node):
                         if np.any(nz_d):
                             self._env_log_odds[fr_u[nz_d], fc_u[nz_d]] -= decay[nz_d]
 
+                mask_ic_extra = (
+                    (steps[None, :] > np.maximum(0.22, rs[:, None] - 0.12))
+                    & (steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.05))
+                )
+                if np.any(mask_ic_extra):
+                    fxi = (tx_s + steps[None, :] * cs[:, None])[mask_ic_extra]
+                    fyi = (ty_s + steps[None, :] * ss[:, None])[mask_ic_extra]
+                    fci = np.rint((fxi - ox) * inv_res).astype(np.int32)
+                    fri = (h - 1) - np.rint((fyi - oy) * inv_res).astype(np.int32)
+                    inb_i = (fri >= 0) & (fri < h) & (fci >= 0) & (fci < w)
+                    if np.any(inb_i):
+                        i_flat = np.unique(fri[inb_i] * w + fci[inb_i])
+                        fri_u = i_flat // w
+                        fci_u = i_flat % w
+                        ic_hit = self._env_interior_clearable[fri_u, fci_u]
+                        if np.any(ic_hit):
+                            self._env_log_odds[fri_u[ic_hit], fci_u[ic_hit]] -= 0.45
+
                 if wall_clr is not None and occ_st is not None:
                     # Wall face requires >=0.20m through-ray margin behind hit (0.42 <= rs <= 2.20m) & hit must terminate within alcove band
                     valid_w = (rs >= 0.42) & (rs <= 2.20) & hit_backs_alcove
@@ -3776,8 +3827,43 @@ class NeatoDriver(Node):
                 return True
             return False
 
+    def commit_furniture_updates(self) -> dict:
+        """Commit verified session furniture updates to static maps and clear ephemeral live state."""
+        res = {"committed": False, "shifted": 0, "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}
+        env_lock = getattr(self, "_env_lock", None)
+        with (env_lock if env_lock is not None else nullcontext()):
+            base_smap = getattr(self, "_env_base_smap", None)
+            islands = getattr(self, "_env_furniture_islands", None)
+            log_odds = getattr(self, "_env_log_odds", None)
+            if log_odds is not None and base_smap is not None and islands is not None:
+                map_pgm = getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
+                disp_pgm = os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
+                try:
+                    res = commit_furniture_updates_to_static(
+                        map_pgm,
+                        disp_pgm,
+                        base_smap,
+                        islands,
+                        log_odds,
+                        self._env_structural_mask,
+                        getattr(self, "_env_occ_structural", None),
+                        self._env_interior_clearable,
+                        wall_clearable=getattr(self, "_env_wall_clearable", None),
+                        wall_unk=getattr(self, "_env_wall_unk", None),
+                    )
+                    if res.get("committed"):
+                        self.get_logger().info(f"[STATIC_FURNITURE_COMMIT] {res}")
+                except Exception as exc:
+                    self.get_logger().warning(f"Static furniture commit failed: {exc}")
+            self._static_map_cache = None
+            self._env_base_smap = None
+            self._env_furniture_islands = None
+            self._env_reconciled_arr = None
+        self._reset_live_env()
+        return res
+
     def _reset_live_env(self) -> dict:
-        """Clear accumulated live furniture deltas and delete map_live_plan.pgm/yaml."""
+        """Clear ephemeral live furniture deltas and delete map_live_plan.pgm/yaml."""
         env_lock = getattr(self, "_env_lock", None)
         with (env_lock if env_lock is not None else nullcontext()):
             if self._env_log_odds is not None:
@@ -3786,6 +3872,10 @@ class NeatoDriver(Node):
                     self._env_added_mask.fill(False)
                 if self._env_cleared_mask is not None:
                     self._env_cleared_mask.fill(False)
+            self._env_reconciled_arr = None
+            self._env_shifted_occ = None
+            self._env_shifted_islands = []
+            self._env_removed_islands = []
             self._live_env_added_cells = 0
             self._live_env_cleared_cells = 0
             self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
@@ -4649,31 +4739,35 @@ class NeatoDriver(Node):
                                 cur_x, cur_y, cur_yaw, res, now_c
                             )
                         elif tier in (2, 3) and not is_stationary and (raw_dpos >= 0.30 or abs(raw_dyaw_deg) >= 15.0):
-                            self._pending_yaw_sign = 0
-                            c_tyaw = wrap_angle(byaw - oth)
-                            ct_c, st_c = math.cos(c_tyaw), math.sin(c_tyaw)
-                            c_tx = bx - (ct_c * ox - st_c * oy)
-                            c_ty = by - (st_c * ox + ct_c * oy)
-                            p_rec = getattr(self, "_pending_rec_tf", None)
-                            confirmed_rec = False
-                            if p_rec is not None:
-                                p_ts, p_tx, p_ty, p_tyaw = p_rec
-                                ct_p, st_p = math.cos(p_tyaw), math.sin(p_tyaw)
-                                exp_x = p_tx + ct_p * ox - st_p * oy
-                                exp_y = p_ty + st_p * ox + ct_p * oy
-                                exp_yaw = wrap_angle(p_tyaw + oth)
-                                if (
-                                    (now_c - p_ts) <= 12.0
-                                    and math.hypot(bx - exp_x, by - exp_y) <= 0.28
-                                    and abs(math.degrees(wrap_angle(byaw - exp_yaw))) <= 10.0
-                                ):
-                                    confirmed_rec = True
-                            if confirmed_rec:
+                            if tier == 2 and abs(raw_dyaw_deg) > 45.0:
                                 self._pending_rec_tf = None
-                                nx, ny, nyaw = bx, by, byaw
-                            else:
-                                self._pending_rec_tf = (now_c, c_tx, c_ty, c_tyaw)
                                 skip_pose_fix = True
+                            else:
+                                self._pending_yaw_sign = 0
+                                c_tyaw = wrap_angle(byaw - oth)
+                                ct_c, st_c = math.cos(c_tyaw), math.sin(c_tyaw)
+                                c_tx = bx - (ct_c * ox - st_c * oy)
+                                c_ty = by - (st_c * ox + ct_c * oy)
+                                p_rec = getattr(self, "_pending_rec_tf", None)
+                                confirmed_rec = False
+                                if p_rec is not None:
+                                    p_ts, p_tx, p_ty, p_tyaw = p_rec
+                                    ct_p, st_p = math.cos(p_tyaw), math.sin(p_tyaw)
+                                    exp_x = p_tx + ct_p * ox - st_p * oy
+                                    exp_y = p_ty + st_p * ox + ct_p * oy
+                                    exp_yaw = wrap_angle(p_tyaw + oth)
+                                    if (
+                                        (now_c - p_ts) <= 12.0
+                                        and math.hypot(bx - exp_x, by - exp_y) <= 0.28
+                                        and abs(math.degrees(wrap_angle(byaw - exp_yaw))) <= 10.0
+                                    ):
+                                        confirmed_rec = True
+                                if confirmed_rec:
+                                    self._pending_rec_tf = None
+                                    nx, ny, nyaw = bx, by, byaw
+                                else:
+                                    self._pending_rec_tf = (now_c, c_tx, c_ty, c_tyaw)
+                                    skip_pose_fix = True
                         else:
                             self._pending_yaw_sign = 0
                             self._pending_rec_tf = None
