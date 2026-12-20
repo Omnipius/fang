@@ -1139,6 +1139,8 @@ class CleanMissionRunner:
                 if (goal_xy is not None) and (deadline < hard_deadline) and ((now_loop - last_prog_ts) < 15.0):
                     deadline = min(hard_deadline, now_loop + 15.0)
                 else:
+                    if hasattr(self.mgr, "cancel_nav"):
+                        self.mgr.cancel_nav()
                     return "timeout"
             if self.cancel_ev.is_set():
                 return "cancelled"
@@ -2467,6 +2469,7 @@ class CleanMissionRunner:
                         f_base = 0
                         for fl_idx, fl in enumerate(floops):
                             w_idx = 0
+                            consec_fl_skips = 0
                             while w_idx < len(fl):
                                 wpt = fl[w_idx]
                                 if self.cancel_ev.is_set():
@@ -2606,10 +2609,18 @@ class CleanMissionRunner:
                                             return
                                         break
                                     if st != "done:4":
+                                        consec_fl_skips += 1
                                         self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
+                                        if consec_fl_skips >= 3:
+                                            self.mgr.get_logger().warning(
+                                                f"[FURNITURE_LOOP_SKIP] Aborting occluded {zname} furniture loop "
+                                                f"after {consec_fl_skips} consecutive skipped corners"
+                                            )
+                                            break
                                         w_idx = self._advance_after_skipped_corner(fl, target_w_idx)
                                         continue
-                                    elif ("action" not in target_wpt) and target_wpt.get("corner") in ("inside", "outside"):
+                                    consec_fl_skips = 0
+                                    if ("action" not in target_wpt) and target_wpt.get("corner") in ("inside", "outside"):
                                         cm = self.mgr.call_driver(
                                             "POST",
                                             "/internal/corner_maneuver",

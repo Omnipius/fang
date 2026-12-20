@@ -4711,6 +4711,8 @@ class NeatoDriver(Node):
             if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
                 return pts
 
+        if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+            return []
         self.get_logger().info("Plan recovery tier 2: escaping to open LIDAR space")
         if self._escape_open_space(prefer_back=True):
             self._clear_costmaps()
@@ -4718,6 +4720,8 @@ class NeatoDriver(Node):
             if pts or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
                 return pts
 
+        if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+            return []
         if self.motion_profile != "clean" and float(getattr(self, "_last_chamfer_err", 9.9)) >= 0.055:
             self.get_logger().info("Plan recovery tier 3: spin relocalize")
             self._spin_relocalize()
@@ -4730,6 +4734,8 @@ class NeatoDriver(Node):
             cands = [(x + 0.24, y), (x - 0.24, y), (x, y + 0.24), (x, y - 0.24)]
             cands.sort(key=lambda c: math.hypot(c[0] - rx, c[1] - ry))
             for nx, ny in cands:
+                if self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops:
+                    return []
                 pts = self._compute_global_path(nx, ny, yaw)
                 if pts:
                     self.get_logger().info(f"Plan recovery tier 4: nudged goal to ({nx:.2f}, {ny:.2f})")
@@ -5906,13 +5912,14 @@ class NeatoDriver(Node):
                         if made_progress:
                             proactive_best_dist = dist_goal
                             proactive_replans = 0
-                            if not is_reversal:
-                                proactive_reversals = 0
+                            proactive_reversals = 0
                         else:
                             proactive_replans += 1
                         if is_reversal:
                             proactive_reversals += 1
-                        if proactive_reversals >= 2 or proactive_replans >= 5:
+                        max_flips = 2 if self.motion_profile in ("edge", "clean") else 4
+                        max_no_prog = 5 if self.motion_profile in ("edge", "clean") else 8
+                        if proactive_reversals >= max_flips or proactive_replans >= max_no_prog:
                             self.get_logger().warning(
                                 f"[PROACTIVE_OSCILLATION] Replan oscillation / no progress toward ({x:.2f},{y:.2f}) "
                                 f"(replans={proactive_replans}, flips={proactive_reversals}, dist={dist_goal:.2f}m, best={proactive_best_dist:.2f}m) "
@@ -6110,9 +6117,11 @@ class NeatoDriver(Node):
     def cancel_active_goal(self):
         self.goal_cancel_ev.set()
         self.active_nav_path = []
+        if self.sock and self.auto_mode:
+            self._send_line("#STOP_WHEELS")
         t = self.goal_thread
         if t and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=2.0)
+            t.join(timeout=4.0)
         self.nav_state = "cancelled"
 
     def srv_engage(self, req, res):

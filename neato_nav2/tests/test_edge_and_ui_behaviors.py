@@ -1072,6 +1072,88 @@ class EdgeAndUiBehaviorTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_proactive_replan_resets_reversals_after_progress_on_transit_goal(self):
+        drv = _make_driver()
+        drv.motion_profile = "transit"
+        drv.amcl_pose = [2.00, 15.00, -1.57]
+        drv._last_scan_ts = time.monotonic() + 1.0
+        drv._last_telem_ts = time.monotonic()
+        drv._build_stripe_line_path = lambda *a, **k: []
+
+        init_path = [(2.00, 15.00), (2.00, 14.50), (0.48, 0.00)]
+        drv._plan_with_recovery = lambda *a, **k: init_path
+        calls = [0]
+
+        def _mock_compute(*a, **k):
+            calls[0] += 1
+            if calls[0] == 1:
+                # Reversal 1 (+y) after moving >=0.25m closer to dock (y: 15 -> 14)
+                drv.amcl_pose = [2.00, 14.00, -1.57]
+                return [(2.00, 14.00), (2.00, 14.55), (0.48, 0.00)]
+            if calls[0] == 2:
+                # Reversal 2 (-y) after moving >=0.25m closer again (y: 14 -> 13)
+                drv.amcl_pose = [2.00, 13.00, 1.57]
+                return [(2.00, 13.00), (2.00, 12.40), (0.48, 0.00)]
+            return [(2.00, 13.00), (2.00, 12.20), (0.48, 0.00)]
+
+        drv._compute_global_path = _mock_compute
+        drv._path_blocked_by_scan = lambda pts, lookahead_m=1.65: (
+            (True, 0.45, 8) if lookahead_m > 1.2 and calls[0] < 2 else (False, 0.0, 0)
+        )
+        sent = []
+        drv._send_path_to_esp = lambda pts, yaw, has_yaw: sent.append(pts)
+        orig_wait = drv.reached_ev.wait
+
+        def _step_wait(timeout=0.35):
+            drv._last_telem_ts = time.monotonic()
+            drv._last_scan_ts = time.monotonic() + 1.0
+            if calls[0] >= 2:
+                drv.reached_ev.set()
+            return orig_wait(timeout=0.05)
+
+        drv.reached_ev.wait = _step_wait
+        st = drv.execute_path_goal(0.48, 0.00, 0.0, has_yaw=True, timeout_s=20.0)
+        self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED, drv.last_error)
+        self.assertFalse(any("[PROACTIVE_OSCILLATION]" in m for _, m in drv._logger.msgs))
+
+    def test_wait_nav_done_cancels_active_goal_on_timeout(self):
+        runner = web_status.CleanMissionRunner.__new__(web_status.CleanMissionRunner)
+        runner.cancel_ev = threading.Event()
+        runner._motors_desired_on = False
+        cancels = []
+        fake_t = [50.0]
+        orig_mono = web_status.time.monotonic
+        orig_sleep = web_status.time.sleep
+        web_status.time.monotonic = lambda: fake_t[0]
+        web_status.time.sleep = lambda dt: fake_t.__setitem__(0, fake_t[0] + dt)
+        try:
+            runner.mgr = types.SimpleNamespace(
+                get_live_state=lambda force=True: {
+                    "nav_state": "running",
+                    "status": {"engaged": True, "wheel_drops": False, "amcl": [0.0, 0.0, 0.0]},
+                },
+                cancel_nav=lambda: cancels.append(1),
+            )
+            st = runner._wait_nav_done(timeout_s=5.0, goal_xy=(2.0, 0.0), max_progress_ext_s=5.0)
+            self.assertEqual(st, "timeout")
+            self.assertEqual(len(cancels), 1)
+        finally:
+            web_status.time.monotonic = orig_mono
+            web_status.time.sleep = orig_sleep
+
+    def test_plan_with_recovery_exits_promptly_when_cancelled(self):
+        drv = _make_driver()
+        drv.goal_cancel_ev.set()
+        called = []
+        drv._compute_global_path = lambda *a, **k: []
+        drv._clear_costmaps = lambda *a, **k: called.append("clear")
+        drv._wait_fresh_scan = lambda *a, **k: called.append("wait")
+        drv._escape_open_space = lambda *a, **k: called.append("escape")
+        drv._spin_relocalize = lambda *a, **k: called.append("spin")
+        res = neato_driver.NeatoDriver._plan_with_recovery(drv, 1.0, 2.0, 0.0, allow_goal_nudge=True)
+        self.assertEqual(res, [])
+        self.assertEqual(called, [])
+
 
 if __name__ == "__main__":
     unittest.main()
