@@ -145,12 +145,15 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   bool tap_grace = (lds_tap_port != UART_NUM_MAX && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
 
+  bool edge_wall_close = (last_lds_wall_gap_mm < 0.0f || last_lds_wall_gap_mm < 35.0f ||
+                          (wall_sensor_mm >= 0.0f && (wall_sensor_mm - wall_sensor_zero_mm) < 35.0f));
+  uint32_t edge_analog_ms = tap_healthy ? (edge_wall_close ? 100u : 200u) : 150u;
   uint32_t analog_period = (ctrl_mode == MODE_DOCK_BACK)
       ? (tap_healthy ? 100 : ANALOG_DOCK_INTERVAL_MS)
-      : ((ctrl_mode == MODE_EDGE || motion_profile == PROFILE_EDGE)
-             ? (tap_healthy ? 100 : 150)
+      : ((motion_profile == PROFILE_EDGE)
+             ? edge_analog_ms
              : ANALOG_IDLE_INTERVAL_MS);
-  int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || ctrl_mode == MODE_EDGE || motion_profile == PROFILE_EDGE) ? 1 : 2;
+  int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || motion_profile == PROFILE_EDGE) ? 1 : 2;
   bool analog_due = (last_analog_ms == 0) ||
                     (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period));
   if (analog_due) {

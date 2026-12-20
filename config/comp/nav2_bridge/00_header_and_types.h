@@ -74,7 +74,6 @@ enum CtrlMode {
   MODE_MOVE = 3,
   MODE_ROTATE = 4,
   MODE_DOCK_BACK = 5,
-  MODE_EDGE = 6,
 };
 
 enum MotionProfile {
@@ -121,6 +120,31 @@ inline int fast_cycles_since_lds = 0;
 inline int fast_cycles_since_analog = 0;
 inline bool pending_motor_update = false;
 inline bool pending_stop_wheels = false;
+inline bool in_uart_rx_chain = false;
+inline void run_auto_scheduler(esphome::uart::UARTComponent *uart);
+inline void run_passive_scheduler(esphome::uart::UARTComponent *uart);
+
+inline bool trig_luts_ready = false;
+inline float lut_cos_deg[360] = {};
+inline float lut_sin_deg[360] = {};
+inline float lut_cos_ring[72] = {};
+inline float lut_sin_ring[72] = {};
+
+inline void ensure_trig_luts() {
+  if (trig_luts_ready) return;
+  static constexpr float DEG2RAD_F = 0.0174532925f;
+  for (int deg = 0; deg < 360; ++deg) {
+    float a = (float) deg * DEG2RAD_F;
+    lut_cos_deg[deg] = cosf(a);
+    lut_sin_deg[deg] = sinf(a);
+  }
+  for (int b = 0; b < 72; ++b) {
+    float a = ((float) b * 5.0f + 2.5f) * DEG2RAD_F;
+    lut_cos_ring[b] = cosf(a);
+    lut_sin_ring[b] = sinf(a);
+  }
+  trig_luts_ready = true;
+}
 inline uint32_t passive_last_motors_ms = 0;
 inline uint32_t passive_last_lds_ms = 0;
 inline uint32_t passive_last_chg_ms = 0;
@@ -232,6 +256,9 @@ inline uint32_t last_ctrl_ms = 0;
 
 // Telemetry cache
 inline uint8_t last_bump_mask = 0;
+inline uint32_t lfront_onset_ms = 0;
+inline uint32_t rfront_onset_ms = 0;
+inline uint32_t front_clear_ms = 0;
 inline bool wheel_drops = false;
 inline int wheel_drop_streak = 0;
 inline uint32_t wheel_drop_start_ms = 0;
@@ -246,6 +273,8 @@ inline bool lds_axis_prev_valid = false;
 inline float lds_axis_prev_rad = 0.0f;
 inline float lds_axis_prev_oth = 0.0f;
 inline uint32_t lds_axis_prev_ms = 0;
+inline bool lds_room_axis_valid = false;
+inline float lds_room_axis_world_rad = 0.0f;
 inline uint32_t lds_heading_fixes = 0;
 inline int ext_pwr = 0;
 inline float vext_v = 0.0f;
@@ -275,7 +304,23 @@ inline float lds_left_m = 9.9f;
 inline float lds_right_m = 9.9f;
 inline float lds_rear_m = 9.9f;
 inline float lds_ring[72];
+inline float lds_ring_px[72] = {};
+inline float lds_ring_py[72] = {};
 inline uint16_t lds_dist_mm[360] = {};
+inline bool lds_edge_fit_valid = false;
+inline float lds_edge_fit_ry_zero = 0.0f;
+inline float lds_edge_fit_slope = 0.0f;
+inline float lds_edge_fit_wall_odom_yaw = 0.0f;
+inline float lds_edge_fit_sin_wy = 0.0f;
+inline float lds_edge_fit_cos_wy = 1.0f;
+inline float lds_edge_fit_ry_center_proj = 0.0f;
+inline float lds_edge_fit_ry_front_proj = 0.0f;
+inline float lds_scan_front_box_fit = 9.9f;
+inline float lds_scan_front_box_nofit = 9.9f;
+inline int lds_scan_fr_intrude_fit = 0;
+inline int lds_scan_fr_intrude_nofit = 0;
+inline bool lds_scan_fr_step_fit = false;
+inline bool lds_scan_fr_step_nofit = false;
 
 // Passive hardware UART tap on Neato LDS TX (Seeed XIAO ESP32-C6 D3 / GPIO21 @ 115200 8N1)
 static constexpr gpio_num_t LDS_TAP_RX_PIN = GPIO_NUM_21;
@@ -318,16 +363,6 @@ inline bool prev_emitted_drops = false;
 inline int prev_emitted_ext_pwr = -1;
 inline int prev_emitted_mode = -1;
 inline int prev_emitted_path_idx = -1;
-inline float edge_start_ox = 0.0f;
-inline float edge_start_oy = 0.0f;
-inline float edge_prev_ox = 0.0f;
-inline float edge_prev_oy = 0.0f;
-inline float edge_traveled_m = 0.0f;
-inline float edge_max_m = 12.0f;
-inline uint32_t edge_deadline_ms = 0;
-inline uint32_t edge_corner_turn_until_ms = 0;
-inline uint32_t edge_backoff_until_ms = 0;
-inline bool edge_corner_turning = false;
 inline uint32_t obstacle_cooldown_ms = 0;
 inline float wall_sensor_mm = -1.0f;
 inline float last_lds_wall_gap_mm = -1.0f;

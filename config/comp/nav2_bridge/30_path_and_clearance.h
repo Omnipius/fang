@@ -91,36 +91,56 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
     if (dx <= 0.0f && dy <= 0.0f) {
       return fmaxf(dx, dy) - CORNER_R;
     }
-    return hypotf(fmaxf(0.0f, dx), fmaxf(0.0f, dy)) - CORNER_R;
+    float ox = fmaxf(0.0f, dx);
+    float oy = fmaxf(0.0f, dy);
+    return sqrtf(ox * ox + oy * oy) - CORNER_R;
   }
-  return hypotf(lx - rear_cx, ly) - half_w_eff;
+  float rx = lx - rear_cx;
+  return sqrtf(rx * rx + ly * ly) - half_w_eff;
 }
 
-inline float eval_arc_clearance(float v, float w, float half_w, float look_s) {
+inline float eval_arc_clearance(
+    float v,
+    float w,
+    float half_w,
+    float look_s,
+    float early_exit_clr = -1e9f) {
+  ensure_trig_luts();
   float min_clr = 9.9f;
   bool straight_rev = (v < -0.005f && fabsf(w) < 0.05f);
   bool pure_rot = (fabsf(v) < 0.005f && fabsf(w) > 0.05f);
   float rx[4], ry[4], rc[4], rs[4];
-  float x = 0.0f, y = 0.0f, th = 0.0f;
   float dt_s = look_s * 0.25f;
-  for (int k = 0; k < 4; ++k) {
-    float mid = th + 0.5f * w * dt_s;
-    x += v * cosf(mid) * dt_s;
-    y += v * sinf(mid) * dt_s;
-    th += w * dt_s;
-    rx[k] = x;
-    ry[k] = y;
-    rc[k] = cosf(th);
-    rs[k] = sinf(th);
+  if (fabsf(w) < 1e-4f) {
+    for (int k = 0; k < 4; ++k) {
+      rx[k] = v * dt_s * (float) (k + 1);
+      ry[k] = 0.0f;
+      rc[k] = 1.0f;
+      rs[k] = 0.0f;
+    }
+  } else {
+    float x = 0.0f, y = 0.0f, th = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+      float mid = th + 0.5f * w * dt_s;
+      x += v * cosf(mid) * dt_s;
+      y += v * sinf(mid) * dt_s;
+      th += w * dt_s;
+      rx[k] = x;
+      ry[k] = y;
+      rc[k] = cosf(th);
+      rs[k] = sinf(th);
+    }
   }
   bool full_ring = (fabsf(w) > 0.05f || v < 0.0f);
+  float max_reach = fabsf(v) * look_s + 0.42f;
+  float max_reach2 = max_reach * max_reach;
   for (int b = 0; b < 72; ++b) {
     if (!full_ring && b > 15 && b < 57) continue;
     float r = lds_ring[b];
     if (r >= 1.25f || r < 0.15f) continue;
-    float ang = (b * 5.0f + 2.5f) * 0.0174532925f;
-    float px = laser_x_offset + r * cosf(ang);
-    float py = r * sinf(ang);
+    float px = lds_ring_px[b];
+    float py = lds_ring_py[b];
+    if (px * px + py * py > max_reach2) continue;
     if (straight_rev && (px >= 0.0f || fabsf(py) >= (half_w - 0.004f))) continue;
     float clr0 = pure_rot ? d_shape_clearance(px, py, half_w) : 9.9f;
     for (int k = 0; k < 4; ++k) {
@@ -130,7 +150,10 @@ inline float eval_arc_clearance(float v, float w, float half_w, float look_s) {
       float ly = -rs[k] * dx + rc[k] * dy;
       float clr = d_shape_clearance(lx, ly, half_w);
       if (pure_rot && clr0 < 0.015f && clr >= (clr0 - 0.002f) && clr > 0.0f) continue;
-      if (clr < min_clr) min_clr = clr;
+      if (clr < min_clr) {
+        min_clr = clr;
+        if (min_clr < early_exit_clr) return min_clr;
+      }
     }
   }
   return min_clr;

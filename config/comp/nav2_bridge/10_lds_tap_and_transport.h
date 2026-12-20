@@ -96,21 +96,43 @@ inline bool estimate_lds_wall_axis_rad(
   static constexpr float DEG2RAD_F = 0.0174532925f;
   static constexpr float RAD2DEG_F = 57.2957795f;
   static constexpr float HALF_PI_F = 1.57079633f;
+  ensure_trig_luts();
+  bool use_deskew = (fabsf(vth) > 0.05f);
+  float t_scan = (lds_tap_rpm >= 60.0f) ? (60.0f / lds_tap_rpm) : 0.20f;
+  float k_deskew = vth * (t_scan / 360.0f);
   float hist[90] = {};
   float total_w = 0.0f;
   int pairs = 0;
-  for (int deg = 0; deg < 360; deg += 2) {
+  for (int deg = 0; deg <= 352; deg += 2) {
+    int deg2 = deg + 6;
     uint16_t r1 = dist_mm[deg];
-    uint16_t r2 = dist_mm[(deg + 2) % 360];
-    if (r1 < 350 || r1 > 4500 || r2 < 350 || r2 > 4500) continue;
+    uint16_t rm = dist_mm[deg + 3];
+    uint16_t r2 = dist_mm[deg2];
+    if (r1 < 350 || r1 > 4500 || rm < 350 || rm > 4500 || r2 < 350 || r2 > 4500) continue;
     int dr = (int) r2 - (int) r1;
-    if (dr > 140 || dr < -140) continue;
-    float a1 = deg * DEG2RAD_F;
-    float a2 = ((deg + 2) % 360) * DEG2RAD_F;
-    float dx = (r2 * 0.001f) * cosf(a2) - (r1 * 0.001f) * cosf(a1);
-    float dy = (r2 * 0.001f) * sinf(a2) - (r1 * 0.001f) * sinf(a1);
-    float seg = hypotf(dx, dy);
-    if (seg < 0.015f || seg > 0.18f) continue;
+    if (dr > 360 || dr < -360) continue;
+    int mid_lin = ((int) r1 + (int) r2) >> 1;
+    int col_err = (int) rm - mid_lin;
+    if (col_err > 35 || col_err < -35) continue;
+    float c1 = lut_cos_deg[deg], s1 = lut_sin_deg[deg];
+    float c2 = lut_cos_deg[deg2], s2 = lut_sin_deg[deg2];
+    if (use_deskew) {
+      float da1 = k_deskew * ((float) deg - 180.0f);
+      float nc1 = c1 - s1 * da1;
+      float ns1 = s1 + c1 * da1;
+      c1 = nc1;
+      s1 = ns1;
+      float da2 = k_deskew * ((float) deg2 - 180.0f);
+      float nc2 = c2 - s2 * da2;
+      float ns2 = s2 + c2 * da2;
+      c2 = nc2;
+      s2 = ns2;
+    }
+    float dx = (r2 * 0.001f) * c2 - (r1 * 0.001f) * c1;
+    float dy = (r2 * 0.001f) * s2 - (r1 * 0.001f) * s1;
+    float seg2 = dx * dx + dy * dy;
+    if (seg2 < 0.001225f || seg2 > 0.3025f) continue;
+    float seg = sqrtf(seg2);
     float phi = atan2f(dy, dx);
     while (phi < 0.0f) phi += HALF_PI_F;
     while (phi >= HALF_PI_F) phi -= HALF_PI_F;
@@ -121,7 +143,7 @@ inline bool estimate_lds_wall_axis_rad(
     pairs++;
   }
   out_pairs = pairs;
-  if (pairs < 24 || total_w <= 1e-4f) {
+  if (pairs < 20 || total_w <= 1e-4f) {
     out_conf = 0.0f;
     return false;
   }
@@ -149,7 +171,7 @@ inline bool estimate_lds_wall_axis_rad(
   }
   out_conf = peak_w / total_w;
   out_axis_rad = pk_deg * DEG2RAD_F;
-  return (out_conf >= 0.30f);
+  return (out_conf >= 0.42f);
 }
 
 inline void update_lds_heading_lock(const uint16_t dist_mm[360], float &scan_oth, uint32_t now_ms) {
@@ -157,19 +179,35 @@ inline void update_lds_heading_lock(const uint16_t dist_mm[360], float &scan_oth
   float conf = 0.0f;
   int pairs = 0;
   if (!estimate_lds_wall_axis_rad(dist_mm, cur_axis, conf, pairs)) {
-    lds_axis_prev_valid = false;
+    if (lds_axis_prev_ms == 0 || (now_ms - lds_axis_prev_ms) > 1200) {
+      lds_axis_prev_valid = false;
+      lds_room_axis_valid = false;
+    }
     return;
   }
-  if (lds_axis_prev_valid && (now_ms - lds_axis_prev_ms) <= 700 && fabsf(vth) <= 0.85f && ctrl_mode != MODE_IDLE) {
-    float dth_lds = wrap_quarter_pi(-(cur_axis - lds_axis_prev_rad));
-    float dth_enc = wrap_angle(scan_oth - lds_axis_prev_oth);
-    float slip = wrap_angle(dth_lds - dth_enc);
-    if (fabsf(slip) >= 0.0025f && fabsf(slip) <= 0.22f) {
-      float corr = 0.80f * slip;
-      odom_th = wrap_angle(odom_th + corr);
-      scan_oth = wrap_angle(scan_oth + corr);
-      lds_heading_fixes++;
+  float world_axis = wrap_quarter_pi(scan_oth + cur_axis);
+  if (lds_axis_prev_valid && lds_room_axis_valid &&
+      (now_ms - lds_axis_prev_ms) <= 1200 && fabsf(vth) <= 0.75f && ctrl_mode != MODE_IDLE) {
+    float step_dth_lds = wrap_quarter_pi(-(cur_axis - lds_axis_prev_rad));
+    float step_dth_enc = wrap_angle(scan_oth - lds_axis_prev_oth);
+    float step_slip = wrap_angle(step_dth_lds - step_dth_enc);
+    float anchor_slip = wrap_quarter_pi(lds_room_axis_world_rad - world_axis);
+    if (fabsf(step_slip) > 0.18f || fabsf(anchor_slip) > 0.18f) {
+      lds_room_axis_world_rad = world_axis;
+    } else {
+      if (fabsf(anchor_slip) >= 0.007f) {
+        float corr = clampf(0.40f * anchor_slip, -0.06f, 0.06f);
+        odom_th = wrap_angle(odom_th + corr);
+        scan_oth = wrap_angle(scan_oth + corr);
+        lds_heading_fixes++;
+      }
+      if (fabsf(anchor_slip) < 0.08f) {
+        lds_room_axis_world_rad = wrap_quarter_pi(lds_room_axis_world_rad - 0.03f * anchor_slip);
+      }
     }
+  } else {
+    lds_room_axis_world_rad = world_axis;
+    lds_room_axis_valid = true;
   }
   lds_axis_prev_valid = true;
   lds_axis_prev_rad = cur_axis;
@@ -366,8 +404,6 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   clear_aux();
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
-  edge_corner_turning = false;
-  edge_backoff_until_ms = 0;
   motors_active = false;
   wheels_moving = false;
   v_cmd = 0.0f;
@@ -378,6 +414,8 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   pending_motor_update = false;
   pending_stop_wheels = false;
   lds_axis_prev_valid = false;
+  lds_room_axis_valid = false;
+  lds_room_axis_world_rad = 0.0f;
 }
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
@@ -481,6 +519,11 @@ inline void reset_auto_state() {
   fast_cycles_since_analog = 0;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  in_uart_rx_chain = false;
+  ensure_trig_luts();
+  lfront_onset_ms = 0;
+  rfront_onset_ms = 0;
+  front_clear_ms = 0;
   passive_last_motors_ms = 0;
   passive_last_lds_ms = 0;
   passive_last_chg_ms = 0;
@@ -537,6 +580,8 @@ inline void reset_auto_state() {
   lds_axis_prev_rad = 0.0f;
   lds_axis_prev_oth = 0.0f;
   lds_axis_prev_ms = 0;
+  lds_room_axis_valid = false;
+  lds_room_axis_world_rad = 0.0f;
   lds_heading_fixes = 0;
   bumper_cooldown_ms = 0;
   side_graze_until_ms = 0;
@@ -554,8 +599,26 @@ inline void reset_auto_state() {
   lds_left_m = 9.9f;
   lds_right_m = 9.9f;
   lds_rear_m = 9.9f;
-  for (int i = 0; i < 72; ++i) lds_ring[i] = 9.9f;
+  for (int i = 0; i < 72; ++i) {
+    lds_ring[i] = 9.9f;
+    lds_ring_px[i] = 0.0f;
+    lds_ring_py[i] = 0.0f;
+  }
   memset(lds_dist_mm, 0, sizeof(lds_dist_mm));
+  lds_edge_fit_valid = false;
+  lds_edge_fit_ry_zero = 0.0f;
+  lds_edge_fit_slope = 0.0f;
+  lds_edge_fit_wall_odom_yaw = 0.0f;
+  lds_edge_fit_sin_wy = 0.0f;
+  lds_edge_fit_cos_wy = 1.0f;
+  lds_edge_fit_ry_center_proj = 0.0f;
+  lds_edge_fit_ry_front_proj = 0.0f;
+  lds_scan_front_box_fit = 9.9f;
+  lds_scan_front_box_nofit = 9.9f;
+  lds_scan_fr_intrude_fit = 0;
+  lds_scan_fr_intrude_nofit = 0;
+  lds_scan_fr_step_fit = false;
+  lds_scan_fr_step_nofit = false;
   lds_tap_active = false;
   lds_tap_ever_active = false;
   lds_tap_last_scan_ms = 0;
@@ -577,16 +640,6 @@ inline void reset_auto_state() {
   prev_emitted_ext_pwr = -1;
   prev_emitted_mode = -1;
   prev_emitted_path_idx = -1;
-  edge_start_ox = 0.0f;
-  edge_start_oy = 0.0f;
-  edge_prev_ox = 0.0f;
-  edge_prev_oy = 0.0f;
-  edge_traveled_m = 0.0f;
-  edge_max_m = 12.0f;
-  edge_deadline_ms = 0;
-  edge_corner_turn_until_ms = 0;
-  edge_backoff_until_ms = 0;
-  edge_corner_turning = false;
   obstacle_cooldown_ms = 0;
   wall_sensor_mm = -1.0f;
   last_lds_wall_gap_mm = -1.0f;

@@ -108,42 +108,16 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     return;
   }
-  if (starts_with(line, "#EDGE ")) {
-    float max_m = 12.0f, max_s = 60.0f;
-    if (sscanf(line.c_str() + 6, "%f %f", &max_m, &max_s) >= 1) {
-      uint32_t now = esphome::millis();
-      edge_start_ox = odom_x;
-      edge_start_oy = odom_y;
-      edge_prev_ox = odom_x;
-      edge_prev_oy = odom_y;
-      edge_traveled_m = 0.0f;
-      edge_max_m = clampf(fabsf(max_m), 0.5f, 60.0f);
-      edge_deadline_ms = now + (uint32_t) (clampf(max_s, 5.0f, 300.0f) * 1000.0f);
-      edge_corner_turn_until_ms = 0;
-      ctrl_mode = MODE_EDGE;
-      pending_stop_wheels = false;
-      edge_corner_turning = false;
-      edge_backoff_until_ms = 0;
-      lds_post_stop_scans = 0;
-      if (!lds_tap_active) last_lds_ms = 0;
-      last_analog_ms = 0;
-      last_motion_ms = now;
-      motors_active = true;
-      emit_frame("#ACK EDGE\x1A");
-    }
-    return;
-  }
   if (line == "#STOP_WHEELS") {
     last_motion_ms = esphome::millis();
     stop_wheels_only(uart);
     ctrl_mode = MODE_IDLE;
     edge_hold_rem_m = 0.0f;
     rotating_in_place = false;
-    edge_corner_turning = false;
-    edge_backoff_until_ms = 0;
     pending_motor_update = false;
     lds_post_stop_scans = 0;
     lds_axis_prev_valid = false;
+    lds_room_axis_valid = false;
     if (!lds_tap_active) last_lds_ms = 0;
     emit_frame("#ACK STOP_WHEELS\x1A");
     return;
