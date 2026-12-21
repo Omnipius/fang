@@ -11,6 +11,7 @@ import shutil
 import numpy as np
 from PIL import Image, ImageDraw
 
+from grid_ops import area_cells_for_m2
 from poly_regularize import (  # noqa: F401
     _dp_simplify_closed,
     _regularize_poly,
@@ -168,49 +169,68 @@ def _collect_interior_blob(interior_obs: np.ndarray, unk: np.ndarray, occ: np.nd
     return unk_pts, occ_pts
 
 
-def _stamp_nested_blob(nested_mask: np.ndarray, pts: list) -> bool:
+def _fill_1px_pinholes(mask: np.ndarray) -> np.ndarray:
+    p = np.pad(mask, 1, mode="constant", constant_values=False)
+    n4 = (
+        p[:-2, 1:-1].astype(np.uint8)
+        + p[2:, 1:-1].astype(np.uint8)
+        + p[1:-1, :-2].astype(np.uint8)
+        + p[1:-1, 2:].astype(np.uint8)
+    )
+    return mask | (n4 >= 4)
+
+
+def _stamp_nested_blob(nested_mask: np.ndarray, pts: list, resolution: float = 0.05) -> bool:
     h, w = nested_mask.shape
-    core = np.zeros((h, w), dtype=bool)
+    raw_core = np.zeros((h, w), dtype=bool)
     uy, ux = zip(*pts)
-    core[list(uy), list(ux)] = True
-    core = _morph(_morph(core, 1, True, False), 1, True, True)
-    core = _morph(_morph(core, 1, True, True), 1, True, False)
+    raw_core[list(uy), list(ux)] = True
+    # Fill 1-cell pinholes without eroding away raw island boundaries.
+    core = _fill_1px_pinholes(raw_core) if resolution >= 0.035 else _morph(_morph(raw_core, 1, True, True), 1, True, False)
+    core |= raw_core
     cys, cxs = np.where(core)
     if len(cys) == 0:
         return False
     by0, by1, bx0, bx1 = int(cys.min()), int(cys.max()), int(cxs.min()), int(cxs.max())
     fill = len(cys) / float(max(1, (by1 - by0 + 1) * (bx1 - bx0 + 1)))
-    if fill >= 0.80:
+    if fill >= 0.88:
         nested_mask[by0 : by1 + 1, bx0 : bx1 + 1] = True
     else:
         nested_mask |= core
     return True
 
 
-def _stamp_leg_cluster(legs_mask: np.ndarray, inner_occ: list):
+def _stamp_leg_cluster(legs_mask: np.ndarray, inner_occ: list, resolution: float = 0.05):
     oys, oxs = zip(*inner_occ)
+    if len(inner_occ) == 1:
+        legs_mask[oys[0], oxs[0]] = True
+        return
     by0, by1, bx0, bx1 = int(min(oys)), int(max(oys)), int(min(oxs)), int(max(oxs))
-    if (by1 - by0 + 1) * (bx1 - bx0 + 1) <= 9:
+    max_bbox = area_cells_for_m2(0.025, resolution, min_cells=4)
+    if (by1 - by0 + 1) * (bx1 - bx0 + 1) <= max_bbox:
         legs_mask[by0 : by1 + 1, bx0 : bx1 + 1] = True
     else:
         legs_mask[list(oys), list(oxs)] = True
 
 
-def _classify_single_blob(unk_pts: list, occ_pts: list, near_ext: np.ndarray, nested_mask: np.ndarray, legs_mask: np.ndarray) -> tuple:
+def _classify_single_blob(unk_pts: list, occ_pts: list, near_ext: np.ndarray, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05) -> tuple:
     all_pts = unk_pts + occ_pts
-    if len(unk_pts) >= 12 or len(all_pts) >= 12:
-        return (1 if _stamp_nested_blob(nested_mask, all_pts) else 0), 0
-    if len(occ_pts) >= 2:
+    min_nested = area_cells_for_m2(0.03, resolution, min_cells=12)
+    if len(unk_pts) >= min_nested or len(all_pts) >= min_nested:
+        return (1 if _stamp_nested_blob(nested_mask, all_pts, resolution=resolution) else 0), 0
+    min_leg_occ = 1 if float(resolution) >= 0.035 else 2
+    if len(occ_pts) >= min_leg_occ:
         inner_occ = [(cy, cx) for cy, cx in occ_pts if not near_ext[cy, cx]]
-        if len(inner_occ) >= 2:
-            _stamp_leg_cluster(legs_mask, inner_occ)
+        if len(inner_occ) >= min_leg_occ:
+            _stamp_leg_cluster(legs_mask, inner_occ, resolution=resolution)
             return 0, 1
     return 0, 0
 
 
-def _classify_interior_components(main_free: np.ndarray, ext: np.ndarray, unk: np.ndarray, occ: np.ndarray):
+def _classify_interior_components(main_free: np.ndarray, ext: np.ndarray, unk: np.ndarray, occ: np.ndarray, resolution: float = 0.05):
     h, w = main_free.shape
-    near_ext = _morph(ext, 4, False, True)
+    near_r = max(1, int(round(0.04 / max(0.01, float(resolution)))))
+    near_ext = _morph(ext, near_r, False, True)
     interior_obs = (~main_free) & (~ext)
     vis = np.zeros((h, w), dtype=bool)
     nested_mask = np.zeros((h, w), dtype=bool)
@@ -221,14 +241,15 @@ def _classify_interior_components(main_free: np.ndarray, ext: np.ndarray, unk: n
         if vis[y0, x0]:
             continue
         unk_pts, occ_pts = _collect_interior_blob(interior_obs, unk, occ, vis, y0, x0)
-        dn, dl = _classify_single_blob(unk_pts, occ_pts, near_ext, nested_mask, legs_mask)
+        dn, dl = _classify_single_blob(unk_pts, occ_pts, near_ext, nested_mask, legs_mask, resolution=resolution)
         nested_count += dn
         leg_clusters += dl
     return nested_mask, legs_mask, nested_count, leg_clusters
 
 
 def _open_ajar_doors(floor_env_clean: np.ndarray, env_poly0: list, resolution: float) -> tuple:
-    wedges = _find_ajar_door_wedges(_dp_simplify_closed(env_poly0, eps=1.95), resolution=resolution)
+    eps_door = max(1.5, 0.095 / max(0.01, float(resolution)))
+    wedges = _find_ajar_door_wedges(_dp_simplify_closed(env_poly0, eps=eps_door), resolution=resolution)
     if not wedges:
         return floor_env_clean, 0
     w_im = Image.fromarray((floor_env_clean.astype(np.uint8) * 255), mode="L")
@@ -255,14 +276,14 @@ def _denoise_preserve_corners(mask: np.ndarray) -> np.ndarray:
     return mask & (n4 >= 2)
 
 
-def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray) -> tuple:
+def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05) -> tuple:
     # Rasterize pixel-corner polygons at 2x scale and sample odd indices (cell centers) to avoid +1 px SE shift/bloat.
     clean_im = Image.new("L", (w * 2, h * 2), 205)
     draw = ImageDraw.Draw(clean_im)
     if len(outer_poly) >= 3:
         draw.polygon(_scale_poly_2x(outer_poly), fill=254)
     for fp in _trace_boundary_polygons(nested_mask):
-        sfp = _regularize_poly(fp, eps=0.70, tol_deg=20.0)
+        sfp = _regularize_poly(fp, tol_deg=15.0, resolution=resolution)
         if len(sfp) >= 3:
             draw.polygon(_scale_poly_2x(sfp), fill=205)
     nav_arr = np.array(clean_im, dtype=np.uint8)[1::2, 1::2].copy()
@@ -281,6 +302,7 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
 def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tuple:
     """Reconstruct crisp enclosed navigation map plus visual display map with furniture legs."""
     h, w = arr.shape
+    res = float(resolution)
     free, occ, unk = arr >= 230, arr < 100, (arr >= 100) & (arr < 230)
     free_before = int(np.count_nonzero(free))
     base_stats = {
@@ -291,22 +313,22 @@ def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tup
         return arr.copy(), arr.copy(), base_stats
     main_free = _largest_free_component(free)
     ext = _flood_exterior(main_free)
-    floor_env = _morph(_morph(~ext, 1, False, True), 1, False, False)
+    floor_env = _fill_1px_pinholes(~ext) if res >= 0.035 else _morph(_morph(~ext, 1, False, True), 1, False, False)
     floor_env = _denoise_preserve_corners(floor_env)
     env_polys0 = _trace_boundary_polygons(floor_env)
     if not env_polys0:
         return arr.copy(), arr.copy(), base_stats
     env_polys0.sort(key=len, reverse=True)
-    floor_env, doors_opened = _open_ajar_doors(floor_env, env_polys0[0], resolution)
+    floor_env, doors_opened = _open_ajar_doors(floor_env, env_polys0[0], res)
     env_polys = sorted(_trace_boundary_polygons(floor_env), key=len, reverse=True)
-    outer_poly = _regularize_poly(env_polys[0], eps=0.70, tol_deg=20.0)
+    outer_poly = _regularize_poly(env_polys[0], tol_deg=15.0, resolution=res)
     diag_edges = sum(
         1 for i in range(len(outer_poly))
         if outer_poly[i][0] != outer_poly[(i + 1) % len(outer_poly)][0]
         and outer_poly[i][1] != outer_poly[(i + 1) % len(outer_poly)][1]
     )
-    nested_mask, legs_mask, nested_count, leg_clusters = _classify_interior_components(main_free, ext, unk, occ)
-    nav_arr, display_arr, free_after = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask)
+    nested_mask, legs_mask, nested_count, leg_clusters = _classify_interior_components(main_free, ext, unk, occ, resolution=res)
+    nav_arr, display_arr, free_after = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask, resolution=res)
     return nav_arr, display_arr, {
         "nested_furniture_count": nested_count, "leg_clusters": leg_clusters,
         "ajar_doors_opened": doors_opened, "outer_verts": len(outer_poly),

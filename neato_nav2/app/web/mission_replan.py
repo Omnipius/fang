@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image
 
 from coverage_planner import plan_coverage
+from grid_ops import area_cells_for_m2, cells_for_m
 from live_replan import (
     filter_uncleaned_edge_arcs,
     filter_uncleaned_furniture_loops,
@@ -27,8 +28,8 @@ _DIFF_CACHE_LOCK = threading.Lock()
 _DIFF_CACHE = {}
 
 
-def _filter_added_clusters(mask: np.ndarray, min_cells: int = 6) -> np.ndarray:
-    """Drop isolated <min_cells speckles using 5x5 BFS, matching live_env_store."""
+def _filter_added_clusters(mask: np.ndarray, min_cells: int = 6, rad: int = 2) -> np.ndarray:
+    """Drop isolated <min_cells speckles using neighborhood BFS, matching live_env_store."""
     if not np.any(mask):
         return mask
     h, w = mask.shape
@@ -43,8 +44,8 @@ def _filter_added_clusters(mask: np.ndarray, min_cells: int = 6) -> np.ndarray:
         while q:
             cr, cc = q.popleft()
             comp.append((cr, cc))
-            for nr in range(max(0, cr - 2), min(h, cr + 3)):
-                for nc in range(max(0, cc - 2), min(w, cc + 3)):
+            for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
+                for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
                     if mask[nr, nc] and not vis[nr, nc]:
                         vis[nr, nc] = True
                         q.append((nr, nc))
@@ -62,11 +63,11 @@ def _seg_yaw(a: dict, b: dict) -> float:
     return math.atan2(float(b["y"]) - float(a["y"]), float(b["x"]) - float(a["x"]))
 
 
-def _load_live_diff(mode: str = "added"):
+def _load_live_diff(mode: str = "added", res: float = 0.05):
     if not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
         return None
     try:
-        key = (mode, os.path.getmtime(MAP_PGM), os.path.getmtime(LIVE_ENV_PGM))
+        key = (mode, round(float(res), 4), os.path.getmtime(MAP_PGM), os.path.getmtime(LIVE_ENV_PGM))
     except OSError:
         return None
     with _DIFF_CACHE_LOCK:
@@ -83,7 +84,7 @@ def _load_live_diff(mode: str = "added"):
     else:
         raw = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else (((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255))
         if mode == "added" and np.any(raw):
-            raw = _filter_added_clusters(raw, min_cells=6)
+            raw = _filter_added_clusters(raw, min_cells=area_cells_for_m2(0.015, res, min_cells=6), rad=cells_for_m(0.10, res, min_cells=2))
         diff = raw if np.any(raw) else None
     with _DIFF_CACHE_LOCK:
         if len(_DIFF_CACHE) > 8:
@@ -383,11 +384,11 @@ class MissionReplanMixin:
 
     def _wp_hits_diff(self, wps: list, mode: str, rad_m: float, min_hits: int) -> bool:
         try:
-            diff = _load_live_diff(mode)
+            res = float(self.mgr.meta["resolution"])
+            diff = _load_live_diff(mode, res=res)
             if diff is None:
                 return False
             h = diff.shape[0]
-            res = float(self.mgr.meta["resolution"])
             ox, oy = float(self.mgr.meta["origin"][0]), float(self.mgr.meta["origin"][1])
             rad = max(2, int(round(rad_m / max(1e-6, res))))
             for wp in wps:
@@ -414,7 +415,8 @@ class MissionReplanMixin:
         return bool(wps) and self._wp_hits_diff(wps, "added", 0.10, 1)
 
     def _edge_waypoints_opened_by_live_env(self, wps: list) -> bool:
-        return bool(wps) and self._wp_hits_diff(wps, "cleared", 0.35, 6)
+        res = float(self.mgr.meta.get("resolution", 0.05))
+        return bool(wps) and self._wp_hits_diff(wps, "cleared", 0.35, area_cells_for_m2(0.015, res, min_cells=6))
 
     @staticmethod
     def _is_closed_ring(wps: list) -> bool:

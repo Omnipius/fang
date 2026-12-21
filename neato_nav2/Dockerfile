@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-paho-mqtt \
     python3-numpy \
     python3-pil \
+    python3-scipy \
     jq \
     && rm -rf /var/lib/apt/lists/*
 

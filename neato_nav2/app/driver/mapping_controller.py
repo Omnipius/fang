@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image
 
 from map_cleaner import clean_occupancy_map_layers
+from map_layers import rebuild_layers_from_clean
 
 
 class MappingControllerMixin:
@@ -184,6 +185,35 @@ class MappingControllerMixin:
             f.write(yaml_text)
         os.replace(tmp_y, yml_p)
 
+    def _serialize_slam_posegraph(self, targets: list):
+        try:
+            from slam_toolbox.srv import SerializePoseGraph
+            cli = self.create_client(SerializePoseGraph, "/slam_toolbox/serialize_map")
+            if not cli.wait_for_service(timeout_sec=1.5):
+                return False
+            req = SerializePoseGraph.Request()
+            req.filename = "/data/maps/map"
+            fut = cli.call_async(req)
+            ev = threading.Event()
+            fut.add_done_callback(lambda _: ev.set())
+            if not ev.wait(timeout=10.0) or fut.result() is None:
+                return False
+            for d in targets:
+                if d == "/data/maps":
+                    continue
+                for ext in (".posegraph", ".data"):
+                    src = f"/data/maps/map{ext}"
+                    if os.path.exists(src):
+                        os.makedirs(d, exist_ok=True)
+                        tmp = os.path.join(d, f"map{ext}.tmp.{os.getpid()}")
+                        with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
+                            dfp.write(sfp.read())
+                        os.replace(tmp, os.path.join(d, f"map{ext}"))
+            return True
+        except Exception as exc:
+            self.get_logger().warning(f"SLAM posegraph serialization skipped: {exc}")
+            return False
+
     def save_mapping(self) -> dict:
         with self.map_lock:
             msg = self.latest_map
@@ -206,18 +236,20 @@ class MappingControllerMixin:
         targets = ["/data/maps"] + (["/homeassistant/neato_nav2"] if os.path.isdir("/homeassistant") else [])
         for d in targets:
             self._write_map_dir(d, Image.fromarray(raw_arr, mode="L"), Image.fromarray(cleaned_arr, mode="L"), Image.fromarray(display_arr, mode="L"), yaml_text)
-        self._static_map_cache = self._live_plan_map_cache = None
+        rebuild_layers_from_clean(cleaned_arr, display_arr, "/data/maps", res, ox, oy)
+        posegraph_saved = self._serialize_slam_posegraph(targets)
+        self._static_map_cache = self._lidar_map_cache = self._live_plan_map_cache = None
         self._live_plan_map_ver = self._nav2_live_map_ver = -1
         self._nav2_live_map_syncing = False
         dock_cal = self._compute_dock_calibration(self.dock_calib_ranges)
         with open("/data/dock_calibration.json", "w", encoding="utf-8", newline="\n") as f:
             json.dump(dock_cal, f, indent=2)
             f.write("\n")
-        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) clean={clean_stats} and dock_cal={dock_cal}")
+        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) clean={clean_stats} posegraph={posegraph_saved} dock_cal={dock_cal}")
         return {
             "success": True, "message": f"Saved map ({w}x{h} @ {res}m/px)",
             "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]},
-            "map_clean": clean_stats, "dock_calibration": dock_cal,
+            "map_clean": clean_stats, "posegraph_saved": posegraph_saved, "dock_calibration": dock_cal,
         }
 
     def stop_mapping(self) -> dict:

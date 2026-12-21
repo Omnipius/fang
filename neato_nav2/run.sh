@@ -15,6 +15,11 @@ if [ -f /homeassistant/neato_nav2/map.pgm ] && [ -f /homeassistant/neato_nav2/ma
     if [ -f /homeassistant/neato_nav2/map_display.pgm ]; then
         cp -f /homeassistant/neato_nav2/map_display.pgm /data/maps/map_display.pgm
     fi
+    for extra in map_lidar.pgm map_lidar.yaml map_ir.pgm map_ir.yaml sensor_features.json map.posegraph map.data; do
+        if [ -f "/homeassistant/neato_nav2/${extra}" ]; then
+            cp -f "/homeassistant/neato_nav2/${extra}" "/data/maps/${extra}"
+        fi
+    done
     if [ -f /homeassistant/neato_nav2/map.raw.pgm ]; then
         cp -f /homeassistant/neato_nav2/map.raw.pgm /data/maps/map.raw.pgm
     else

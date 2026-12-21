@@ -8,6 +8,7 @@ import time
 from action_msgs.msg import GoalStatus
 
 from driver.geom_utils import wrap_angle
+from map_layers import nearest_feature
 
 
 class BumperRecoveryMixin:
@@ -160,7 +161,17 @@ class BumperRecoveryMixin:
             return True
         return (not ctx["on_mapped_wall"]) and bool(bmask & 6) and math.hypot(ctx["x"] - self.amcl_pose[0], ctx["y"] - self.amcl_pose[1]) >= 0.28
 
+    def _known_overhang_near_tap(self, bmask: int) -> bool:
+        feats = getattr(self, "_sensor_features", None)
+        cpts = self._bumper_contact_points(bmask) if feats else []
+        if not cpts:
+            return False
+        cx, cy = sum(p[0] for p in cpts) / len(cpts), sum(p[1] for p in cpts) / len(cpts)
+        return nearest_feature(feats, cx, cy, "bumper_overhang", 0.15) is not None
+
     def _tap_recurring_threshold(self, ctx: dict) -> int:
+        if self._known_overhang_near_tap(ctx["bmask"]):
+            return 1
         if ctx["on_mapped_wall"]:
             return 5
         bl, lidar_over = ctx["bl"], ctx["lidar_overshot"]
@@ -178,6 +189,12 @@ class BumperRecoveryMixin:
         force_count = ctx["front_min"] > (ctx["t_front"] + 0.07) or ctx["consec"] >= 3
         return sum(1 for _, tx, ty, ifr in log if math.hypot(tx - cx, ty - cy) <= prox_r and (force_count or ifr))
 
+    def _maybe_record_overhang_obs(self, ctx: dict, cx: float, cy: float):
+        is_overhang = ctx["lidar_overshot"] or (ctx["on_mapped_wall"] and ctx["front_min"] > (ctx["t_front"] + 0.12))
+        ovh_buf = getattr(self, "_session_overhang_obs", None)
+        if is_overhang and ovh_buf is not None and float(getattr(self, "_last_chamfer_inlier", 1.0)) >= 0.45:
+            ovh_buf.append((cx, cy))
+
     def _update_tap_confirmation(self, ctx: dict):
         bmask = ctx["bmask"]
         if not self._tap_qualifies_for_confirm(ctx):
@@ -186,6 +203,7 @@ class BumperRecoveryMixin:
             return False, 0, None, None
         cpts = self._bumper_contact_points(bmask)
         cx, cy = sum(p[0] for p in cpts) / len(cpts), sum(p[1] for p in cpts) / len(cpts)
+        self._maybe_record_overhang_obs(ctx, cx, cy)
         local_n = self._count_local_taps(cx, cy, bmask, ctx)
         if local_n >= self._tap_recurring_threshold(ctx):
             if not ctx["on_mapped_wall"]:

@@ -9,6 +9,8 @@ import os
 import numpy as np
 from PIL import Image
 
+from grid_ops import cells_for_m
+from map_layers import load_sensor_features, rasterize_bumper_overhangs
 from planner.edge_planner import (
     _annotate_edge_corners,
     _expand_kinematic_edge_waypoints,
@@ -87,7 +89,7 @@ def _zone_entry_dist(z: dict, dmap, edge_safe, safe_leg, ctx: dict, order_rc):
 def _order_zones(selected_zones: list, edge_safe, safe_leg, ctx: dict, start_rc) -> list:
     remaining, ordered, order_rc = list(selected_zones), [], start_rc
     while remaining:
-        dmap = _dijkstra_dist_map(edge_safe, order_rc)
+        dmap = _dijkstra_dist_map(edge_safe, order_rc, res=ctx["res"])
         best = min(
             ((*_zone_entry_dist(z, dmap, edge_safe, safe_leg, ctx, order_rc), zi) for zi, z in enumerate(remaining)),
             key=lambda item: item[0],
@@ -115,7 +117,8 @@ def _to_world_wps(pts_list: list, h: int, res: float, ox: float, oy: float) -> l
 
 
 def _emit_segment(state: dict, a_rc, b_rc, nav_mask, phase: str, zid: str, wp_seq: int, ctx: dict):
-    if math.hypot(b_rc[0] - a_rc[0], b_rc[1] - a_rc[1]) <= 0.25:
+    min_skip = max(0.25, 0.0125 / max(0.01, ctx["res"]))
+    if math.hypot(b_rc[0] - a_rc[0], b_rc[1] - a_rc[1]) <= min_skip:
         state["prev_rc"] = b_rc
         return
     h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
@@ -178,7 +181,7 @@ def _emit_stripe_segments(state: dict, stripe_world: list, zid: str, ctx: dict):
         if jump_cells <= 0.25:
             state["prev_rc"] = w_rc
             continue
-        s_ph = "transit_stripe" if (jump_cells > max(22.0, 1.85 * lane_step) or not _line_clear_on_mask(safe, state["prev_rc"], w_rc)) else "stripe"
+        s_ph = "transit_stripe" if (jump_cells > max(1.10 / max(0.01, res), 1.85 * lane_step) or not _line_clear_on_mask(safe, state["prev_rc"], w_rc)) else "stripe"
         _emit_segment(state, state["prev_rc"], w_rc, safe, s_ph, zid, wi, ctx)
 
 
@@ -203,8 +206,9 @@ def _snap_floop_pts(rot: list, z: dict, ctx: dict) -> list:
 
 def _order_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc: tuple, ctx: dict) -> tuple:
     h, w, edge_safe = ctx["h"], ctx["w"], ctx["edge_safe"]
+    pad = cells_for_m(0.60, ctx["res"], min_cells=12)
     zr, zc = np.where(z_mask)
-    z_roi = (max(0, int(zr.min()) - 12), min(h - 1, int(zr.max()) + 12), max(0, int(zc.min()) - 12), min(w - 1, int(zc.max()) + 12))
+    z_roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
     rem, floops = list(raw_floops), []
     while rem:
         ft = {(min(h - 1, max(0, int(round(pt[0])))), min(w - 1, max(0, int(round(pt[1]))))) for fl in rem for pt in fl[:-1]}
@@ -260,8 +264,8 @@ def _plan_zone_loops(z: dict, z_mask, edge_cleanable, cur_rc: tuple, ctx: dict) 
     if not (ctx["perimeter_pass"] and np.any(edge_cleanable)):
         return [], None, [], cur_rc
     h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
-    dmap = _dijkstra_dist_map(ctx["edge_safe_rect"], cur_rc)
-    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], dist_map=dmap)
+    dmap = _dijkstra_dist_map(ctx["edge_safe_rect"], cur_rc, res=ctx["res"])
+    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], dist_map=dmap, res=res)
     z_edge, edge_entry, extra_pockets = [], None, []
     if edge_loops:
         edge_loop = edge_loops[0]
@@ -280,18 +284,19 @@ def _loop_perimeter_m(loop_rc: list, res: float) -> float:
     return sum(math.hypot(loop_rc[i][0] - loop_rc[i - 1][0], loop_rc[i][1] - loop_rc[i - 1][1]) for i in range(1, len(loop_rc))) * res
 
 
-def _stamp_loops_and_runs(covered: np.ndarray, ordered_runs: list, loops: list):
+def _stamp_loops_and_runs(covered: np.ndarray, ordered_runs: list, loops: list, res: float = 0.05):
+    br = 0.125 / max(0.01, float(res))
     for a_pt, b_pt in ordered_runs:
-        _stamp_segment(covered, a_pt, b_pt, brush_r=2.5)
+        _stamp_segment(covered, a_pt, b_pt, brush_r=br)
     for loop in loops:
         for i in range(len(loop) - 1):
-            _stamp_segment(covered, (loop[i][0], loop[i][1]), (loop[i + 1][0], loop[i + 1][1]), brush_r=2.5)
+            _stamp_segment(covered, (loop[i][0], loop[i][1]), (loop[i + 1][0], loop[i + 1][1]), brush_r=br)
 
 
 def _build_stripe_pts(ordered_runs: list, z: dict, ctx: dict) -> list:
     z_stripe_pts = []
     prev_end = None
-    jump_lim = max(22.0, 1.85 * ctx["lane_step"])
+    jump_lim = max(1.10 / max(0.01, ctx["res"]), 1.85 * ctx["lane_step"])
     for ri, (a_pt, b_pt) in enumerate(ordered_runs):
         need_transit = prev_end is not None and (math.hypot(a_pt[0] - prev_end[0], a_pt[1] - prev_end[1]) > jump_lim or not _line_clear_on_mask(ctx["safe"], prev_end, a_pt))
         start_ph = "transit_stripe" if need_transit else "stripe"
@@ -310,9 +315,9 @@ def _plan_zone_sweeps(z: dict, cleanable, edge_cleanable, stripe_cleanable, z_ed
         if np.any(stripe_cleanable) else {"runs": [], "angle_deg": 0.0, "num_runs": 0, "u_turns": 0}
     )
     ordered_runs = list(chosen.get("runs") or [])
-    _stamp_loops_and_runs(covered, ordered_runs, [z_edge] + floops)
+    _stamp_loops_and_runs(covered, ordered_runs, [z_edge] + floops, res=res)
     pocket_nav = _compute_pocket_nav(ctx["perimeter_pass"], edge_cleanable, cleanable, ctx["lane_spacing_m"], res)
-    pocket_runs = _plan_pocket_stripes(pocket_nav & (~covered), pocket_nav, ctx["safe"], angles, ctx["lane_step"], ordered_runs[-1][1] if ordered_runs else cur_rc)
+    pocket_runs = _plan_pocket_stripes(pocket_nav & (~covered), pocket_nav, ctx["safe"], angles, ctx["lane_step"], ordered_runs[-1][1] if ordered_runs else cur_rc, res=res)
     sweep_info = {"angle_deg": chosen["angle_deg"], "num_runs": chosen["num_runs"], "u_turns": chosen["u_turns"]}
     if pocket_runs:
         sweep_info["num_runs"] += len(pocket_runs)
@@ -324,9 +329,10 @@ def _plan_zone_sweeps(z: dict, cleanable, edge_cleanable, stripe_cleanable, z_ed
 
 def _emit_zone_paths(z: dict, z_mask, z_edge, floops, z_stripe_pts, state: dict, ctx: dict) -> tuple:
     h, w, res, ox, oy = ctx["h"], ctx["w"], ctx["res"], ctx["ox"], ctx["oy"]
+    pad = cells_for_m(0.80, res, min_cells=16)
     zr, zc = np.where(z_mask)
-    roi = (max(0, int(zr.min()) - 16), min(h - 1, int(zr.max()) + 16), max(0, int(zc.min()) - 16), min(w - 1, int(zc.max()) + 16)) if len(zr) else None
-    z_obs_dist = np.maximum(0.0, (_distance_from_obstacles(ctx["raw_obs"], bound_box=roi, max_dist=12.0) - 0.5) * res)
+    roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad)) if len(zr) else None
+    z_obs_dist = np.maximum(0.0, (_distance_from_obstacles(ctx["raw_obs"], bound_box=roi, max_dist=0.60 / max(0.01, res)) - 0.5) * res)
     edge_world = _expand_and_subdivide_edge(z_edge, z_obs_dist, ctx)
     floop_world = [_expand_and_subdivide_edge(fl, z_obs_dist, ctx) for fl in floops]
     stripe_world = _subdivide_waypoints_max_step(
@@ -395,7 +401,12 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     static_free = arr >= 230
     keepout_obs, legs_occ = _load_keepout_and_legs(arr, static_free, keepout_pgm, display_pgm)
     env_path = live_env_pgm if live_env_pgm is not None else os.path.join(os.path.dirname(map_pgm), "map_live_plan.pgm")
-    free, wall_occ, legs_occ, cleared_live = _merge_live_env(arr, static_free.copy(), arr < 100, legs_occ, env_path)
+    free, wall_occ, legs_occ, cleared_live = _merge_live_env(arr, static_free.copy(), arr < 100, legs_occ, env_path, res=res)
+    sf_path = os.path.join(os.path.dirname(map_pgm), "sensor_features.json")
+    if os.path.exists(sf_path):
+        feats = load_sensor_features(sf_path)
+        if feats:
+            legs_occ = legs_occ | rasterize_bumper_overhangs(feats, h, w, res, ox, oy)
     alcove_by_zid = _expand_alcoves_by_zone(cleared_live & (~static_free) & free & (~keepout_obs), list(all_zones) if all_zones else list(selected_zones), w, h, res, ox, oy)
     edge_box_r = max(1, int(math.floor((wall_offset_m / res) - 0.5)))
     leg_cells = max(1.0, max(float(leg_clearance_m), d_half_w + 0.052) / res)
@@ -408,7 +419,7 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     safe_walls = _keep_reachable_component(_disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res)))), start_rc)
     edge_safe_walls = _keep_reachable_component(_box_erosion(free_solid, edge_box_r), start_rc)
     leg_blocked = _disk_dilation(small_obs, leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
-    edge_leg_blocked = _cluster_dense_legs(small_obs & (wall_occ | legs_occ), max(1, int(math.ceil(leg_cells))))
+    edge_leg_blocked = _cluster_dense_legs(small_obs & (wall_occ | legs_occ), max(1, int(math.ceil(leg_cells))), res=res)
     return {
         "h": h, "w": w, "res": res, "ox": ox, "oy": oy, "kin": kin, "d_half_w": d_half_w,
         "inside_backup_m": round(max(0.060, d_corner_swing_r - d_front_x), 3),

@@ -134,10 +134,21 @@ class ChamferMatchMixin:
         return cand_x[ok], cand_y[ok]
 
     @staticmethod
+    def _passthrough_exempt_mask(wx: np.ndarray, wy: np.ndarray, features: list) -> np.ndarray:
+        exempt = np.zeros(wx.shape, dtype=bool)
+        for f in features or []:
+            if f.get("kind") != "lidar_passthrough":
+                continue
+            r2 = float(f.get("radius_m", 0.30)) ** 2
+            exempt |= ((wx - float(f["x"])) ** 2 + (wy - float(f["y"])) ** 2) <= r2
+        return exempt
+
+    @classmethod
     def _chamfer_ray_blocked_frac(
-        smap: dict, rel_x: np.ndarray, rel_y: np.ndarray,
+        cls, smap: dict, rel_x: np.ndarray, rel_y: np.ndarray,
         x: float, y: float, yaw: float,
         laser_x: float = -0.0929, laser_y: float = -0.0007,
+        passthrough_features: list = None,
     ) -> float:
         """Fraction of interior laser rays (>=0.45m) passing through occupied or OOB static-map cells."""
         occ, h, w, res, ox, oy = smap["occ"], smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
@@ -152,12 +163,17 @@ class ChamferMatchMixin:
         dx, dy, lengths = dx[keep], dy[keep], lengths[keep]
         u = np.linspace(0.0, 1.0, 16, dtype=np.float32)[None, :]
         dists = 0.16 + u * (lengths[:, None] - 0.34)
-        cols = np.rint((tx + (dx / lengths)[:, None] * dists - ox) * inv_res).astype(np.int32)
-        rows = (h - 1) - np.rint((ty + (dy / lengths)[:, None] * dists - oy) * inv_res).astype(np.int32)
+        wx = tx + (dx / lengths)[:, None] * dists
+        wy = ty + (dy / lengths)[:, None] * dists
+        cols = np.rint((wx - ox) * inv_res).astype(np.int32)
+        rows = (h - 1) - np.rint((wy - oy) * inv_res).astype(np.int32)
         inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
         blocked = ~inb
         if np.any(inb):
             blocked[inb] = occ[rows[inb], cols[inb]]
+        pt_feats = passthrough_features if passthrough_features is not None else smap.get("passthrough_features")
+        if pt_feats and np.any(blocked):
+            blocked &= ~cls._passthrough_exempt_mask(wx, wy, pt_feats)
         return float(np.mean(np.any(blocked, axis=1)))
 
     @staticmethod

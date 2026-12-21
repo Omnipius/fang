@@ -250,19 +250,23 @@ def _plan_stripes_for_angle(
     lane_step: int,
     start_rc: tuple,
     leg_blocked: np.ndarray = None,
+    res: float = 0.05,
 ) -> dict:
     """Boustrophedon cellular decomposition & Dijkstra-ordered monotonic stripe routing."""
     rows, cols = np.where(cleanable)
     if len(rows) == 0:
         return _empty_stripes_result()
     h, w = cleanable.shape
+    r_f = max(0.01, float(res))
+    min_run = max(3, int(round(0.15 / r_f)))
+    pad = max(14, int(round(0.70 / r_f)))
     ux, uy = math.cos(theta), math.sin(theta)
     vx, vy = -uy, ux
     u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
     v_vals = _compute_lane_v_vals(float(v_proj.min()), float(v_proj.max()), lane_step)
     u_samples = np.arange(int(math.floor(float(u_proj.min()))), int(math.ceil(float(u_proj.max()))) + 1, 1.0)
     lane_runs, num_runs, covered_cells, run_len_sum = _extract_runs_for_min_cells(
-        cleanable, ux, uy, vx, vy, v_vals, u_samples, 3, leg_blocked
+        cleanable, ux, uy, vx, vy, v_vals, u_samples, min_run, leg_blocked
     )
     if num_runs == 0:
         return _empty_stripes_result()
@@ -270,7 +274,7 @@ def _plan_stripes_for_angle(
     if num_runs == 0:
         return _empty_stripes_result()
     done_cells = _decompose_boustrophedon_cells(lane_runs, safe_nav)
-    roi = (max(0, int(rows.min()) - 14), min(h - 1, int(rows.max()) + 14), max(0, int(cols.min()) - 14), min(w - 1, int(cols.max()) + 14))
+    roi = (max(0, int(rows.min()) - pad), min(h - 1, int(rows.max()) + pad), max(0, int(cols.min()) - pad), min(w - 1, int(cols.max()) + pad))
     ordered_runs, jump_len = _order_boustrophedon_cells(done_cells, safe_nav, start_rc, roi)
     return {
         "runs": ordered_runs, "pts": [p for pair in ordered_runs for p in pair],
@@ -294,7 +298,7 @@ def _choose_min_turn_stripes(
     leg_blocked: np.ndarray = None,
 ) -> dict:
     angles = _room_orthogonal_angles(poly, res, ox, oy, h)
-    cands = [_plan_stripes_for_angle(cleanable, safe_nav, th, lane_step, start_rc, leg_blocked=leg_blocked) for th in angles]
+    cands = [_plan_stripes_for_angle(cleanable, safe_nav, th, lane_step, start_rc, leg_blocked=leg_blocked, res=res) for th in angles]
     cands = [c for c in cands if c["pts"]]
     if not cands:
         return _empty_stripes_result()

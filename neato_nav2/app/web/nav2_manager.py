@@ -16,6 +16,7 @@ import urllib.request
 
 from diagnostics import DiagnosticsStore
 from map_cleaner import clean_map_file
+from map_layers import ensure_map_layers
 from web.config import (
     ADDON_VERSION,
     DRIVER_URL,
@@ -78,9 +79,11 @@ class Nav2Manager:
         has_any = os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM)
         has_both = os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM)
         if not has_any or has_both:
+            ensure_map_layers("/data/maps")
             return
         try:
             cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=float(self.meta.get("resolution", 0.05)), display_pgm=MAP_DISPLAY_PGM)
+            ensure_map_layers("/data/maps")
             self.meta = load_map_meta()
             self.logger.info(f"[MAP_CLEAN] {cres}")
         except Exception as exc:

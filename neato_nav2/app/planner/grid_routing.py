@@ -9,6 +9,16 @@ import math
 import numpy as np
 from PIL import Image, ImageDraw
 
+from grid_ops import (
+    box_erosion as _box_erosion,
+    dilate_8 as _dilate8,
+    disk_dilation as _disk_dilation,
+    disk_erosion as _disk_erosion,
+    distance_transform_m as _distance_transform_m,
+    downsample_dijkstra_grid as _downsample_dijkstra_grid,
+    erode_8 as _erode8,
+)
+
 NEATO_FRONT_X = 0.1525
 NEATO_HALF_W = 0.1680
 NEATO_REAR_R = 0.1836
@@ -24,57 +34,6 @@ _NBRS_8 = (
 
 def _wrap_angle(a: float) -> float:
     return (a + math.pi) % (2.0 * math.pi) - math.pi
-
-
-def _disk_erosion(mask: np.ndarray, radius_cells: float) -> np.ndarray:
-    """Erode a boolean 2D grid by a Euclidean disk structuring element."""
-    rf = float(radius_cells)
-    if rf <= 0.0:
-        return mask.copy()
-    r = int(math.ceil(rf))
-    h, w = mask.shape
-    padded = np.pad(mask, r, mode="constant", constant_values=False)
-    eroded = np.ones((h, w), dtype=bool)
-    r2 = rf * rf + 1e-6
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            if dx * dx + dy * dy <= r2:
-                eroded &= padded[r + dy : r + dy + h, r + dx : r + dx + w]
-    return eroded
-
-
-def _box_erosion(mask: np.ndarray, radius_cells: int) -> np.ndarray:
-    """Erode a boolean 2D grid by a separable Chebyshev square (preserves crisp 90-deg corners)."""
-    r = int(radius_cells)
-    if r <= 0:
-        return mask.copy()
-    h, w = mask.shape
-    pad_v = np.pad(mask, ((r, r), (0, 0)), mode="constant", constant_values=False)
-    vert = np.ones((h, w), dtype=bool)
-    for dy in range(-r, r + 1):
-        vert &= pad_v[r + dy : r + dy + h, :]
-    pad_h = np.pad(vert, ((0, 0), (r, r)), mode="constant", constant_values=False)
-    out = np.ones((h, w), dtype=bool)
-    for dx in range(-r, r + 1):
-        out &= pad_h[:, r + dx : r + dx + w]
-    return out
-
-
-def _disk_dilation(mask: np.ndarray, radius_cells: float) -> np.ndarray:
-    """Dilate a boolean 2D grid by a fractional Euclidean disk structuring element."""
-    rf = float(radius_cells)
-    if rf <= 0.0:
-        return mask.copy()
-    r = int(math.ceil(rf))
-    h, w = mask.shape
-    padded = np.pad(mask, r, mode="constant", constant_values=False)
-    out = np.zeros((h, w), dtype=bool)
-    r2 = rf * rf + 1e-6
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            if dx * dx + dy * dy <= r2:
-                out |= padded[r + dy : r + dy + h, r + dx : r + dx + w]
-    return out
 
 
 def _bfs_4conn_mask(mask: np.ndarray, visited: np.ndarray, seed_r: int, seed_c: int):
@@ -169,8 +128,11 @@ def _dijkstra_dist_map(
     start_rc: tuple,
     bound_box: tuple = None,
     targets: set = None,
+    res: float = 0.05,
 ) -> np.ndarray:
     """8-connected Euclidean grid distance field from start_rc on mask, optionally clipped to ROI and target set."""
+    if bound_box is None and targets is None and float(res) < 0.04:
+        return _downsample_dijkstra_grid(mask, start_rc, float(res))
     h, w = mask.shape
     dist = np.full((h, w), np.inf, dtype=np.float64)
     s = _nearest_true_rc(mask, start_rc)
@@ -205,7 +167,7 @@ def _obs_relax(dist: np.ndarray, pq: list, cr: int, cc: int, d: float, box: tupl
 
 
 def _distance_from_obstacles(obs_mask: np.ndarray, bound_box: tuple = None, max_dist: float = 12.0) -> np.ndarray:
-    """Exact 8-connected Euclidean distance transform (in cells) from occupied obstacle pixels within ROI."""
+    """Euclidean distance transform (in cells) from occupied obstacle pixels within ROI."""
     h, w = obs_mask.shape
     dist = np.full((h, w), 999.0, dtype=np.float64)
     box = bound_box if bound_box is not None else (0, h - 1, 0, w - 1)
@@ -213,18 +175,7 @@ def _distance_from_obstacles(obs_mask: np.ndarray, bound_box: tuple = None, max_
     sub = obs_mask[r_lo : r_hi + 1, c_lo : c_hi + 1]
     if not np.any(sub):
         return dist
-    ys, xs = np.where(sub)
-    pq = []
-    for rr, cc in zip(ys.tolist(), xs.tolist()):
-        r, c = int(rr) + r_lo, int(cc) + c_lo
-        dist[r, c] = 0.0
-        pq.append((0.0, r, c))
-    heapq.heapify(pq)
-    while pq:
-        d, cr, cc = heapq.heappop(pq)
-        if d > dist[cr, cc] + 1e-9 or d >= max_dist:
-            continue
-        _obs_relax(dist, pq, cr, cc, d, box)
+    dist[r_lo : r_hi + 1, c_lo : c_hi + 1] = _distance_transform_m(sub, 1.0, d_cap=max_dist)
     return dist
 
 
@@ -298,28 +249,6 @@ def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
     return out
 
 
-def _dilate8(mask: np.ndarray, steps: int = 2) -> np.ndarray:
-    cur = mask.copy()
-    for _ in range(steps):
-        p = np.pad(cur, 1, constant_values=False)
-        cur = (
-            p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
-            | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | cur
-        )
-    return cur
-
-
-def _erode8(mask: np.ndarray, steps: int = 2) -> np.ndarray:
-    cur = mask.copy()
-    for _ in range(steps):
-        p = np.pad(cur, 1, constant_values=False)
-        cur = (
-            p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
-            & p[:-2, :-2] & p[:-2, 2:] & p[2:, :-2] & p[2:, 2:] & cur
-        )
-    return cur
-
-
 def _seed_border_bg(vis: np.ndarray) -> deque:
     h, w = vis.shape
     q = deque()
@@ -364,11 +293,12 @@ def _collect_4conn_unvisited(vis: np.ndarray, r0: int, c0: int) -> list:
     return comp
 
 
-def _solidify_live_obstacles(obs_mask: np.ndarray, max_hole_cells: int = 700) -> np.ndarray:
-    """Close small LIDAR ray gaps (<=4 cells) and fill enclosed hollow furniture interiors."""
+def _solidify_live_obstacles(obs_mask: np.ndarray, max_hole_cells: int = 700, close_steps: int = 2) -> np.ndarray:
+    """Close small LIDAR ray gaps and fill enclosed hollow furniture interiors."""
     if not np.any(obs_mask):
         return obs_mask
-    shell = _dilate8(obs_mask, steps=2)
+    steps = max(1, int(close_steps))
+    shell = _dilate8(obs_mask, steps=steps)
     filled = shell.copy()
     vis = shell.copy()
     _flood_bg_from_border(vis)
@@ -380,7 +310,7 @@ def _solidify_live_obstacles(obs_mask: np.ndarray, max_hole_cells: int = 700) ->
         if len(comp) <= max_hole_cells:
             for cr, cc in comp:
                 filled[cr, cc] = True
-    return obs_mask | _erode8(filled, steps=2)
+    return obs_mask | _erode8(filled, steps=steps)
 
 
 def _sample_obs_dist_m(obs_dist_m: np.ndarray, res: float, ox: float, oy: float, h: int, w: int, wx: float, wy: float) -> float:
@@ -424,8 +354,8 @@ def d_shape_min_clearance_m(
         (d_front_x, -0.5 * d_half_w),
         (d_front_x - 0.0053, -(d_half_w - 0.0053)),
     ]
-    # Sample straight sides at <=4 cm spacing so 5 cm grid protrusions never slip between points.
-    for lx in (0.11, 0.075, 0.038, 0.0):
+    # Sample straight sides at <=2.5 cm spacing so 2 cm grid protrusions never slip between points.
+    for lx in (0.13, 0.105, 0.08, 0.055, 0.03, 0.0):
         pts_local.append((lx, d_half_w))
         pts_local.append((lx, -d_half_w))
     for deg in (102, 114, 126, 138, 152, 166, 180, 194, 208, 222, 234, 246, 258):

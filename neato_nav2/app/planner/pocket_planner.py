@@ -7,6 +7,7 @@ import math
 
 import numpy as np
 
+from grid_ops import area_cells_for_m2, cells_for_m
 from planner.grid_routing import (
     _dijkstra_dist_map,
     _disk_dilation,
@@ -92,11 +93,11 @@ def _order_pairs_dijkstra(picked: list, nav_mask: np.ndarray, start_rc: tuple, r
     return ordered
 
 
-def _pocket_v_vals(v_min: float, v_max: float, step_c: float) -> list:
+def _pocket_v_vals(v_min: float, v_max: float, step_c: float, res: float = 0.05) -> list:
     span = v_max - v_min
-    if span <= max(4.5, 0.75 * step_c):
+    if span <= max(0.22 / max(0.01, float(res)), 0.75 * step_c):
         return [0.5 * (v_min + v_max)]
-    inset = min(1.0, 0.20 * step_c)
+    inset = min(0.05 / max(0.01, float(res)), 0.20 * step_c)
     va, vb = v_min + inset, v_max - inset
     if vb <= va + 1e-6:
         return [0.5 * (v_min + v_max)]
@@ -104,77 +105,84 @@ def _pocket_v_vals(v_min: float, v_max: float, step_c: float) -> list:
     return [va + i * (vb - va) / float(n_l - 1) for i in range(n_l)]
 
 
-def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray, min_gain: int):
+def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray, min_gain: int, brush_r: float = 2.5, min_seg_cells: float = 2.5):
     hits = np.where(comp_mask[rs_s, cc_s] & (~cov_extra[rs_s, cc_s]))[0]
     if len(hits) < 2:
         return None
-    i0, i1 = max(0, int(hits[0]) - 2), min(len(rs_s) - 1, int(hits[-1]) + 2)
+    pad = max(2, int(round(brush_r * 0.8)))
+    i0, i1 = max(0, int(hits[0]) - pad), min(len(rs_s) - 1, int(hits[-1]) + pad)
     p0, p1 = (float(rs_s[i0]), float(cc_s[i0])), (float(rs_s[i1]), float(cc_s[i1]))
-    if i1 - i0 < 2 or math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 2.5:
+    if i1 - i0 < 2 or math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < min_seg_cells:
         return None
     tmp = np.zeros_like(comp_mask, dtype=bool)
-    _stamp_segment(tmp, p0, p1, brush_r=2.5)
+    _stamp_segment(tmp, p0, p1, brush_r=brush_r)
     if int(np.count_nonzero(tmp & comp_mask & (~cov_extra))) < min_gain:
         return None
     cov_extra |= tmp
     return (p0, p1)
 
 
-def _pocket_sweeps_for_comp(comp: list, pocket_nav: np.ndarray, comp_mask: np.ndarray, cov_extra: np.ndarray, angles: list, step_c: float) -> list:
+def _pocket_sweeps_for_comp(comp: list, pocket_nav: np.ndarray, comp_mask: np.ndarray, cov_extra: np.ndarray, angles: list, step_c: float, res: float = 0.05) -> list:
     h, w = pocket_nav.shape
+    r_f = max(0.01, float(res))
+    brush_r = 0.125 / r_f
+    min_run = max(2, cells_for_m(0.12, r_f))
     cr_arr = np.array([p[0] for p in comp], dtype=float)
     cc_arr = np.array([p[1] for p in comp], dtype=float)
     best_th = _best_pocket_angle(comp, angles)
     ux, uy = math.cos(best_th), math.sin(best_th)
     vx, vy = -uy, ux
     v_proj, u_proj = cc_arr * vx + cr_arr * vy, cc_arr * ux + cr_arr * uy
-    v_vals = _pocket_v_vals(float(v_proj.min()), float(v_proj.max()), step_c)
-    u_s = np.arange(int(math.floor(float(u_proj.min()))) - 2, int(math.ceil(float(u_proj.max()))) + 3, 1.0)
-    min_gain = min(6, max(3, len(comp) // 2))
+    v_vals = _pocket_v_vals(float(v_proj.min()), float(v_proj.max()), step_c, res=r_f)
+    u_s = np.arange(int(math.floor(float(u_proj.min()))) - min_run, int(math.ceil(float(u_proj.max()))) + min_run + 1, 1.0)
+    min_gain = min(area_cells_for_m2(0.015, r_f, min_cells=6), max(area_cells_for_m2(0.0075, r_f, min_cells=3), len(comp) // 2))
     picked = []
     for v0 in v_vals:
         cs, rs = np.rint(u_s * ux + v0 * vx).astype(int), np.rint(u_s * uy + v0 * vy).astype(int)
         inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
         line = np.zeros(len(u_s), dtype=bool)
         line[inb] = pocket_nav[rs[inb], cs[inb]]
-        for a, b in _extract_runs(line, min_cells=3):
-            seg = _pocket_run_segment(rs[a : b + 1], cs[a : b + 1], comp_mask, cov_extra, min_gain)
+        for a, b in _extract_runs(line, min_cells=min_run):
+            seg = _pocket_run_segment(rs[a : b + 1], cs[a : b + 1], comp_mask, cov_extra, min_gain, brush_r=brush_r, min_seg_cells=max(2.5, 0.125 / r_f))
             if seg is not None:
                 picked.append(seg)
     return picked
 
 
-def _pocket_corridor_fallback(comp_mask: np.ndarray, cov_extra: np.ndarray, safe_nav: np.ndarray) -> list:
+def _pocket_corridor_fallback(comp_mask: np.ndarray, cov_extra: np.ndarray, safe_nav: np.ndarray, res: float = 0.05) -> list:
+    r_f = max(0.01, float(res))
     comp_rem = comp_mask & (~cov_extra)
-    if int(np.count_nonzero(comp_rem)) < 12:
+    if int(np.count_nonzero(comp_rem)) < area_cells_for_m2(0.03, r_f, min_cells=12):
         return []
     rr_r, cc_r = np.where(comp_rem)
     pts_rem = list(zip(rr_r.tolist(), cc_r.tolist()))
     p_a = max(pts_rem, key=lambda p: (p[0] - pts_rem[0][0]) ** 2 + (p[1] - pts_rem[0][1]) ** 2)
     p_b = max(pts_rem, key=lambda p: (p[0] - p_a[0]) ** 2 + (p[1] - p_a[1]) ** 2)
-    if math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1]) < 3.0:
+    if math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1]) < max(3.0, 0.15 / r_f):
         return []
     picked = []
+    brush_r = 0.125 / r_f
+    min_gain = area_cells_for_m2(0.015, r_f, min_cells=6)
     chain = _route_on_mask(safe_nav, p_a, p_b)
     for s0, s1 in zip(chain[:-1], chain[1:]):
-        if math.hypot(s1[0] - s0[0], s1[1] - s0[1]) < 2.0:
+        if math.hypot(s1[0] - s0[0], s1[1] - s0[1]) < max(2.0, 0.10 / r_f):
             continue
         tmp = np.zeros_like(comp_mask, dtype=bool)
-        _stamp_segment(tmp, s0, s1, brush_r=2.5)
-        if int(np.count_nonzero(tmp & comp_mask & (~cov_extra))) >= 6:
+        _stamp_segment(tmp, s0, s1, brush_r=brush_r)
+        if int(np.count_nonzero(tmp & comp_mask & (~cov_extra))) >= min_gain:
             cov_extra |= tmp
             picked.append(((float(s0[0]), float(s0[1])), (float(s1[0]), float(s1[1]))))
     return picked
 
 
-def _roi_for_pairs(picked: list, start_rc: tuple, h: int, w: int) -> tuple:
+def _roi_for_pairs(picked: list, start_rc: tuple, h: int, w: int, pad: int = 14) -> tuple:
     pr = [pt[0] for pair in picked for pt in pair] + [float(start_rc[0])]
     pc = [pt[1] for pair in picked for pt in pair] + [float(start_rc[1])]
     return (
-        max(0, int(math.floor(min(pr))) - 14),
-        min(h - 1, int(math.ceil(max(pr))) + 14),
-        max(0, int(math.floor(min(pc))) - 14),
-        min(w - 1, int(math.ceil(max(pc))) + 14),
+        max(0, int(math.floor(min(pr))) - pad),
+        min(h - 1, int(math.ceil(max(pr))) + pad),
+        max(0, int(math.floor(min(pc))) - pad),
+        min(w - 1, int(math.ceil(max(pc))) + pad),
     )
 
 
@@ -185,9 +193,11 @@ def _plan_pocket_stripes(
     angles: list,
     lane_step: int,
     start_rc: tuple,
+    res: float = 0.05,
 ) -> list:
-    """Add PCA/orthogonal & curved-corridor sweeps for >=8-cell pockets and between-furniture aisles."""
-    if int(np.count_nonzero(rem_uncov)) < 8 or not angles:
+    """Add PCA/orthogonal & curved-corridor sweeps for >=0.02 m^2 pockets and between-furniture aisles."""
+    min_comp = area_cells_for_m2(0.02, res, min_cells=8)
+    if int(np.count_nonzero(rem_uncov)) < min_comp or not angles:
         return []
     h, w = rem_uncov.shape
     vis = np.zeros_like(rem_uncov, dtype=bool)
@@ -198,16 +208,17 @@ def _plan_pocket_stripes(
         if vis[r0, c0]:
             continue
         comp = _collect_8conn_comp(rem_uncov, vis, r0, c0)
-        if len(comp) < 8:
+        if len(comp) < min_comp:
             continue
         comp_mask = np.zeros_like(rem_uncov, dtype=bool)
         for rr, cc in comp:
             comp_mask[rr, cc] = True
-        picked.extend(_pocket_sweeps_for_comp(comp, pocket_nav, comp_mask, cov_extra, angles, step_c))
-        picked.extend(_pocket_corridor_fallback(comp_mask, cov_extra, safe_nav))
+        picked.extend(_pocket_sweeps_for_comp(comp, pocket_nav, comp_mask, cov_extra, angles, step_c, res=res))
+        picked.extend(_pocket_corridor_fallback(comp_mask, cov_extra, safe_nav, res=res))
     if not picked:
         return []
-    return _order_pairs_dijkstra(picked, safe_nav, start_rc, _roi_for_pairs(picked, start_rc, h, w))
+    roi = _roi_for_pairs(picked, start_rc, h, w, pad=cells_for_m(0.70, res, min_cells=14))
+    return _order_pairs_dijkstra(picked, safe_nav, start_rc, roi)
 
 
 def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_dist: np.ndarray, th: float) -> list:
@@ -246,28 +257,32 @@ def _plan_leg_maze_probes(
     covered: np.ndarray,
     angles: list,
     start_rc: tuple,
+    res: float = 0.05,
 ) -> list:
     """Find clear centerline corridors through dense chair-leg grids reaching uncovered pockets."""
-    if int(np.count_nonzero(legs_occ & z_mask)) < 8:
+    r_f = max(0.01, float(res))
+    if int(np.count_nonzero(legs_occ & z_mask)) < area_cells_for_m2(0.02, r_f, min_cells=8):
         return []
     target_space = safe_leg & z_mask
-    uncovered = target_space & (_disk_dilation(legs_occ, 7.0) & z_mask) & (~covered)
-    if int(np.count_nonzero(uncovered)) < 10:
+    uncovered = target_space & (_disk_dilation(legs_occ, 0.35 / r_f) & z_mask) & (~covered)
+    if int(np.count_nonzero(uncovered)) < area_cells_for_m2(0.025, r_f, min_cells=10):
         return []
     h, w = safe_leg.shape
     zr, zc = np.where(z_mask)
-    roi = (max(0, int(zr.min()) - 14), min(h - 1, int(zr.max()) + 14), max(0, int(zc.min()) - 14), min(w - 1, int(zc.max()) + 14))
-    leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=10.0)
+    pad = cells_for_m(0.70, r_f, min_cells=14)
+    roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
+    leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=0.50 / r_f)
     cands = [c for th in angles for c in _score_leg_corridors(target_space, uncovered, leg_dist, th)]
     if not cands:
         return []
     cands.sort(key=lambda c: c["score"], reverse=True)
     cur_covered, picked = covered.copy(), []
+    min_gain = area_cells_for_m2(0.01, r_f, min_cells=4)
     for c in cands:
         if len(picked) >= 12:
             break
-        if int(np.count_nonzero(uncovered[c["rr"], c["cc"]] & (~cur_covered[c["rr"], c["cc"]]))) < 4:
+        if int(np.count_nonzero(uncovered[c["rr"], c["cc"]] & (~cur_covered[c["rr"], c["cc"]]))) < min_gain:
             continue
-        _stamp_segment(cur_covered, c["p0"], c["p1"], brush_r=4.2)
+        _stamp_segment(cur_covered, c["p0"], c["p1"], brush_r=0.21 / r_f)
         picked.append((c["p0"], c["p1"]))
     return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi)

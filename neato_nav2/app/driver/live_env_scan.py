@@ -11,6 +11,16 @@ import numpy as np
 from PIL import Image
 
 from furniture_map import commit_furniture_updates_to_static
+from grid_ops import area_cells_for_m2
+from map_layers import (
+    apply_features_to_nav_map,
+    build_ir_layer_array,
+    load_sensor_features,
+    merge_session_observations,
+    save_sensor_features,
+    _atomic_save_pgm,
+    _mirror_to_ha,
+)
 
 
 class LiveEnvScanMixin:
@@ -86,7 +96,9 @@ class LiveEnvScanMixin:
         return flat // w, flat % w
 
     def _apply_scan_free_rays(self, tx_s: float, ty_s: float, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray, hit_backs_alcove: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
-        steps = np.arange(0.22, float(np.max(rs)), 0.05, dtype=np.float32)
+        res_m = 1.0 / max(1e-3, float(inv_res))
+        step_m = min(0.05, max(0.015, res_m * 0.9))
+        steps = np.arange(0.22, float(np.max(rs)), step_m, dtype=np.float32)
         if steps.size == 0:
             return
         fr_u, fc_u = self._ray_cells_inb(tx_s, ty_s, steps, cs, ss, steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.12), ox, oy, inv_res, h, w)
@@ -134,7 +146,9 @@ class LiveEnvScanMixin:
         diff_n = int(np.sum(new_added != self._env_added_mask) + np.sum(new_cleared != self._env_cleared_mask))
         now_m = time.monotonic()
         last_sync = float(getattr(self, "_env_last_nav2_sync_ts", 0.0))
-        want_save = (diff_n >= 6) or (force_save and diff_n >= 1)
+        res_m = float(smap.get("res", 0.05))
+        min_diff = area_cells_for_m2(0.015, res_m, min_cells=6)
+        want_save = (diff_n >= min_diff) or (force_save and diff_n >= 1)
         interval_ok = force_save or (now_m - float(getattr(self, "_env_last_save_ts", 0.0))) >= 15.0
         if want_save and interval_ok:
             self._env_added_mask, self._env_cleared_mask = new_added, new_cleared
@@ -154,6 +168,37 @@ class LiveEnvScanMixin:
             self._env_last_nav2_sync_ts = now_m
             self._sync_nav2_live_map_async(self._env_yaml_path())
         return False
+
+    def _check_lidar_passthrough_obs(self, smap: dict, ranges: list, ir_mm: float, wx: float, wy: float, rth: float):
+        sdm = getattr(self, "_env_struct_dist_map", None)
+        if not (0.0 < ir_mm <= 65.0 and len(ranges) >= 360 and sdm is not None):
+            return
+        r_right = float(ranges[270])
+        if not (math.isfinite(r_right) and r_right >= 0.45):
+            return
+        h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+        rr, cc = (h - 1) - int(round((wy - oy) / res)), int(round((wx - ox) / res))
+        if 0 <= rr < h and 0 <= cc < w and float(sdm[rr, cc]) <= 0.15:
+            self._session_passthrough_obs.append({"x": wx, "y": wy, "yaw": rth})
+
+    def _record_clean_pose(self, rx: float, ry: float):
+        clean_poses = getattr(self, "_session_clean_poses", None)
+        if clean_poses is None or (time.monotonic() - float(getattr(self, "_last_bump_ts", 0.0))) <= 2.5:
+            return
+        if not clean_poses or math.hypot(rx - clean_poses[-1][0], ry - clean_poses[-1][1]) >= 0.15:
+            clean_poses.append((float(rx), float(ry)))
+
+    def _record_ir_discrepancies(self, smap: dict, ranges: list, rx: float, ry: float, rth: float):
+        if getattr(self, "motion_profile", "") != "edge":
+            return
+        ir_mm = float(getattr(self, "wall_sensor_mm", 255.0))
+        lds_mm = float(getattr(self, "lds_wall_gap_mm", -1.0))
+        wx = float(rx) + 0.168 * math.sin(rth)
+        wy = float(ry) - 0.168 * math.cos(rth)
+        if 0.0 < ir_mm < 150.0 and lds_mm >= 0.0 and abs(ir_mm - lds_mm) >= 18.0:
+            self._session_ir_bias_obs.append({"x": wx, "y": wy, "yaw": rth, "ir_minus_lds_mm": ir_mm - lds_mm})
+        self._check_lidar_passthrough_obs(smap, ranges, ir_mm, wx, wy, rth)
+        self._record_clean_pose(rx, ry)
 
     def _update_live_env_from_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool = False) -> bool:
         """Passively accumulate localized LIDAR hits & free rays into live furniture overlay."""
@@ -184,6 +229,7 @@ class LiveEnvScanMixin:
             self._apply_scan_hit_log_odds(hr, hc, inb_h, free, h, w)
             self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w)
             np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
+            self._record_ir_discrepancies(smap, ranges, rx, ry, rth)
             return self._maybe_persist_live_env(smap, free, force_save)
 
     def _stamp_single_pt(self, row: int, col: int, delta: float, pin_bumper: bool, pinned, h: int, w: int):
@@ -263,13 +309,42 @@ class LiveEnvScanMixin:
                 self._sync_nav2_live_map_async(self._env_yaml_path())
             return ok
 
+    def _commit_sensor_features_unlocked(self, map_pgm: str, base_smap: dict) -> dict:
+        obs = {
+            "bumper_overhang": list(getattr(self, "_session_overhang_obs", []) or []),
+            "ir_bias": list(getattr(self, "_session_ir_bias_obs", []) or []),
+            "lidar_passthrough": list(getattr(self, "_session_passthrough_obs", []) or []),
+        }
+        clear_pts = list(getattr(self, "_session_clean_poses", []) or [])
+        if not any(obs.values()) and not clear_pts:
+            return {}
+        maps_dir = os.path.dirname(map_pgm)
+        sf_path = os.path.join(maps_dir, "sensor_features.json")
+        feats, stats = merge_session_observations(load_sensor_features(sf_path), obs, clear_pts=clear_pts)
+        save_sensor_features(feats, sf_path)
+        lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
+        src_pgm = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
+        if os.path.exists(src_pgm):
+            with Image.open(src_pgm) as im:
+                lidar_arr = np.array(im.convert("L"), dtype=np.uint8)
+            h, w = lidar_arr.shape
+            res, ox, oy = float(base_smap["res"]), float(base_smap["ox"]), float(base_smap["oy"])
+            ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lidar_arr)
+            nav_arr = apply_features_to_nav_map(lidar_arr, feats, res, ox, oy)
+            ir_p, nav_p = os.path.join(maps_dir, "map_ir.pgm"), os.path.join(maps_dir, "map.pgm")
+            _atomic_save_pgm(ir_p, ir_arr)
+            _atomic_save_pgm(nav_p, nav_arr)
+            _mirror_to_ha(ir_p, maps_dir)
+            _mirror_to_ha(nav_p, maps_dir)
+        return stats
+
     def commit_furniture_updates(self) -> dict:
-        """Commit verified session furniture updates to static maps and clear ephemeral live state."""
+        """Commit verified session furniture updates and sensor discrepancies to static map layers."""
         res = {"committed": False, "shifted": 0, "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}
         max_streak, drift_pauses = int(getattr(self, "_run_max_drift_streak", 0)), int(getattr(self, "_run_drift_pauses", 0))
         if max_streak >= 20 or drift_pauses >= 2:
             self.get_logger().warning(f"[STATIC_FURNITURE_COMMIT] Skipped due to localization drift (max_streak={max_streak}, drift_pauses={drift_pauses})")
-            self._static_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
+            self._static_map_cache = self._lidar_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
             self._reset_live_env()
             return {**res, "skipped_reason": "localization_drift"}
         env_lock = getattr(self, "_env_lock", None)
@@ -277,20 +352,24 @@ class LiveEnvScanMixin:
             base_smap, islands, log_odds = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None), getattr(self, "_env_log_odds", None)
             if log_odds is not None and base_smap is not None and islands is not None:
                 map_pgm = getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
-                disp_pgm = os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
+                maps_dir = os.path.dirname(map_pgm)
+                disp_pgm = os.path.join(maps_dir, "map_display.pgm")
+                lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
+                target_pgm = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
                 try:
                     res = commit_furniture_updates_to_static(
-                        map_pgm, disp_pgm, base_smap, islands, log_odds, self._env_structural_mask,
+                        target_pgm, disp_pgm, base_smap, islands, log_odds, self._env_structural_mask,
                         getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
                         wall_clearable=getattr(self, "_env_wall_clearable", None),
                         wall_unk=getattr(self, "_env_wall_unk", None),
                         static_hit_counts=getattr(self, "_env_static_hit_counts", None),
                     )
+                    res["sensor_features"] = self._commit_sensor_features_unlocked(map_pgm, base_smap)
                     if res.get("committed"):
                         self.get_logger().info(f"[STATIC_FURNITURE_COMMIT] {res}")
                 except Exception as exc:
                     self.get_logger().warning(f"Static furniture commit failed: {exc}")
-            self._static_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
+            self._static_map_cache = self._lidar_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
         self._reset_live_env()
         return res
 
@@ -311,6 +390,8 @@ class LiveEnvScanMixin:
             self._env_reconciled_arr = self._env_shifted_occ = None
             self._env_base_smap = self._env_furniture_islands = None
             self._env_shifted_islands, self._env_removed_islands = [], []
+            self._session_overhang_obs, self._session_ir_bias_obs = [], []
+            self._session_passthrough_obs, self._session_clean_poses = [], []
             self._live_env_added_cells = self._live_env_cleared_cells = 0
             self._run_max_drift_streak = self._run_drift_pauses = 0
             self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1

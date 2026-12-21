@@ -9,6 +9,7 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw
 
+from grid_ops import area_cells_for_m2, cells_for_m
 from map_cleaner import _dp_simplify_closed, _trace_boundary_polygons
 
 ROOM_PALETTE = ["#38bdf8", "#818cf8", "#34d399", "#fbbf24", "#f472b6", "#22d3ee", "#fb923c"]
@@ -132,7 +133,7 @@ def migrate_legacy_dividers(data: dict, main_free: np.ndarray, meta: dict, slugi
     data["room_dividers"] = [{"id": f"div_{idx + 1}", "points": seg} for idx, seg in enumerate(_dedup_segments(raw_segs))]
 
 
-def _extend_endpoint(pt: tuple, prev_pt: tuple, main_free: np.ndarray, div_bases: list, skip_idx: int) -> tuple:
+def _extend_endpoint(pt: tuple, prev_pt: tuple, main_free: np.ndarray, div_bases: list, skip_idx: int, max_steps: int = 30) -> tuple:
     h, w = main_free.shape
     dr, dc = pt[0] - prev_pt[0], pt[1] - prev_pt[1]
     ll = math.hypot(dr, dc)
@@ -140,7 +141,7 @@ def _extend_endpoint(pt: tuple, prev_pt: tuple, main_free: np.ndarray, div_bases
         return pt
     ur, uc = dr / ll, dc / ll
     sr, sc = float(pt[0]), float(pt[1])
-    for _ in range(30):
+    for _ in range(max_steps):
         rr, cc = int(round(sr)), int(round(sc))
         if not (0 <= rr < h and 0 <= cc < w) or not main_free[rr, cc]:
             break
@@ -154,6 +155,8 @@ def _extend_endpoint(pt: tuple, prev_pt: tuple, main_free: np.ndarray, div_bases
 def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -> np.ndarray:
     h, w = main_free.shape
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    div_w = max(2, cells_for_m(0.06, res))
+    max_ext = cells_for_m(1.5, res, min_cells=30)
     div_bases = []
     for d in dividers:
         pts = d.get("points") or []
@@ -162,7 +165,7 @@ def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -
             continue
         di = Image.new("L", (w, h), 0)
         pxs = [(_w2rc(p[0], p[1], h, ox, oy, res)[1], _w2rc(p[0], p[1], h, ox, oy, res)[0]) for p in pts]
-        ImageDraw.Draw(di).line(pxs, fill=255, width=2)
+        ImageDraw.Draw(di).line(pxs, fill=255, width=div_w)
         div_bases.append(np.array(di, dtype=np.uint8) > 0)
     div_img = Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(div_img)
@@ -171,12 +174,12 @@ def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -
         if len(pts) < 2:
             continue
         px_pts = [_w2rc(p[0], p[1], h, ox, oy, res) for p in pts]
-        px_pts[0] = _extend_endpoint(px_pts[0], px_pts[1], main_free, div_bases, idx)
-        px_pts[-1] = _extend_endpoint(px_pts[-1], px_pts[-2], main_free, div_bases, idx)
+        px_pts[0] = _extend_endpoint(px_pts[0], px_pts[1], main_free, div_bases, idx, max_steps=max_ext)
+        px_pts[-1] = _extend_endpoint(px_pts[-1], px_pts[-2], main_free, div_bases, idx, max_steps=max_ext)
         ext_pts = [(c, r) for r, c in px_pts]
-        draw.line(ext_pts, fill=255, width=2)
+        draw.line(ext_pts, fill=255, width=div_w)
         ext_img = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(ext_img).line(ext_pts, fill=255, width=2)
+        ImageDraw.Draw(ext_img).line(ext_pts, fill=255, width=div_w)
         div_bases[idx] = np.array(ext_img, dtype=np.uint8) > 0
     return np.array(div_img, dtype=np.uint8) > 0
 
@@ -202,7 +205,7 @@ def _is_boundary_cell(cy: int, cx: int, main_free: np.ndarray, label_grid: np.nd
     return False
 
 
-def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray) -> tuple:
+def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray, res: float = 0.05) -> tuple:
     h, w = main_free.shape
     vis = np.zeros((h, w), dtype=bool)
     raw_comps = []
@@ -211,7 +214,8 @@ def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray) -> tu
         if not vis[y0, x0]:
             raw_comps.append(_bfs_4conn(part_floor, vis, y0, x0))
     label_grid = np.full((h, w), -1, dtype=np.int32)
-    large_comps = [c for c in raw_comps if len(c) >= 100]
+    min_comp = area_cells_for_m2(0.25, res, min_cells=100)
+    large_comps = [c for c in raw_comps if len(c) >= min_comp]
     if not large_comps:
         label_grid[main_free] = 0
         return label_grid, 1
@@ -244,7 +248,7 @@ def _build_room_objects(label_grid: np.ndarray, large_count: int, meta: dict) ->
         if not polys:
             continue
         polys.sort(key=len, reverse=True)
-        world_poly = [_rc2w(py - 0.5, px - 0.5, h, ox, oy, res) for px, py in _dp_simplify_closed(polys[0], eps=0.5)]
+        world_poly = [_rc2w(py - 0.5, px - 0.5, h, ox, oy, res) for px, py in _dp_simplify_closed(polys[0], eps=max(0.5, 0.025 / max(0.01, res)))]
         if len(world_poly) >= 3:
             objs.append({
                 "mask": mask,
@@ -295,7 +299,7 @@ def partition_rooms_data(data: dict, meta: dict, map_pgm: str, slugify_fn, uniqu
     dividers = list(data.setdefault("room_dividers", []))
     existing_labels = list(data.setdefault("room_labels", []))
     part_floor = main_free & (~_rasterize_divider_mask(main_free, dividers, meta))
-    label_grid, large_count = _label_and_expand_rooms(main_free, part_floor)
+    label_grid, large_count = _label_and_expand_rooms(main_free, part_floor, res=float(meta["resolution"]))
     room_objs = _build_room_objects(label_grid, large_count, meta)
 
     used_idx, used_ids, used_names = set(), set(), set()

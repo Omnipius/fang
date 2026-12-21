@@ -11,6 +11,17 @@ import numpy as np
 from PIL import Image
 
 from map_cleaner import clean_map_file
+from map_layers import (
+    IR_CLOSER_LOW,
+    IR_PASSTHROUGH_BARRIER,
+    IR_RECESSED,
+    MAP_IR_PGM,
+    MAP_LIDAR_PGM,
+    SENSOR_FEATURES_JSON,
+    load_sensor_features,
+    rebuild_layers_from_clean,
+    save_sensor_features,
+)
 from web.config import (
     LIVE_ENV_DELTA,
     LIVE_ENV_PGM,
@@ -23,22 +34,77 @@ from web.config import (
 from web.routes_control import run_bg
 
 
-def _render_static_map_png() -> bytes:
+def _paint_feature_marker(rgb: np.ndarray, f: dict, h: int, w: int, res: float, ox: float, oy: float):
+    kind = f.get("kind")
+    rr = (h - 1) - int(round((float(f["y"]) - oy) / res))
+    cc = int(round((float(f["x"]) - ox) / res))
+    if not (0 <= rr < h and 0 <= cc < w):
+        return
+    if kind == "bumper_overhang" and max(int(f.get("hits", 0)), int(f.get("runs_seen", 0))) >= 2:
+        rgb[max(0, rr - 1) : min(h, rr + 2), max(0, cc - 1) : min(w, cc + 2)] = (245, 158, 11)
+    elif kind == "lidar_passthrough" and int(f.get("hits", 0)) >= 2:
+        rgb[max(0, rr - 1) : min(h, rr + 2), max(0, cc - 1) : min(w, cc + 2)] = (6, 182, 212)
+    elif kind == "ir_bias" and int(f.get("samples", 0)) >= 6 and f.get("mode") == "lds_closer":
+        rgb[rr, cc] = (168, 85, 247)
+
+
+def _overlay_sensor_markers(rgb: np.ndarray, meta: dict):
+    feats = load_sensor_features(SENSOR_FEATURES_JSON)
+    if not feats:
+        return
+    h, w = rgb.shape[:2]
+    res = float(meta.get("resolution", 0.05))
+    ox, oy = float((meta.get("origin") or [0.0, 0.0])[0]), float((meta.get("origin") or [0.0, 0.0])[1])
+    for f in feats:
+        _paint_feature_marker(rgb, f, h, w, res, ox, oy)
+
+
+def _render_ir_layer_png() -> bytes:
     buf = io.BytesIO()
-    src_pgm = MAP_DISPLAY_PGM if os.path.exists(MAP_DISPLAY_PGM) else MAP_PGM
-    with Image.open(src_pgm) as im:
+    src = MAP_IR_PGM if os.path.exists(MAP_IR_PGM) else MAP_PGM
+    with Image.open(src) as im:
+        arr = np.array(im.convert("L"))
+    rgb = np.full((*arr.shape, 3), (205, 205, 205), dtype=np.uint8)
+    rgb[arr >= 230] = (240, 245, 248)
+    rgb[arr == IR_PASSTHROUGH_BARRIER] = (6, 182, 212)
+    rgb[arr == IR_CLOSER_LOW] = (245, 158, 11)
+    rgb[arr == IR_RECESSED] = (168, 85, 247)
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _pick_layer_pgm(layer: str) -> str:
+    if layer == "lidar" and os.path.exists(MAP_LIDAR_PGM):
+        return MAP_LIDAR_PGM
+    if layer == "nav":
+        return MAP_PGM
+    return MAP_DISPLAY_PGM if os.path.exists(MAP_DISPLAY_PGM) else MAP_PGM
+
+
+def _apply_live_env_tint(rgb: np.ndarray):
+    if not (os.path.exists(LIVE_ENV_PGM) and os.path.exists(MAP_PGM)):
+        return
+    try:
+        with Image.open(MAP_PGM) as bim, Image.open(LIVE_ENV_PGM) as lim:
+            base_arr = np.array(bim.convert("L"))
+            live_arr = np.array(lim.convert("L"))
+        if base_arr.shape == rgb.shape[:2] and live_arr.shape == rgb.shape[:2]:
+            rgb[(base_arr >= 100) & (live_arr < 100)] = (32, 92, 168)
+            rgb[(base_arr < 230) & (live_arr >= 230)] = (246, 250, 252)
+    except Exception:
+        pass
+
+
+def _render_static_map_png(layer: str = "composite", meta: dict = None) -> bytes:
+    if layer == "ir":
+        return _render_ir_layer_png()
+    buf = io.BytesIO()
+    with Image.open(_pick_layer_pgm(layer)) as im:
         rgb = np.array(im.convert("RGB"))
-    if os.path.exists(LIVE_ENV_PGM) and os.path.exists(MAP_PGM):
-        try:
-            with Image.open(MAP_PGM) as bim:
-                base_arr = np.array(bim.convert("L"))
-            with Image.open(LIVE_ENV_PGM) as lim:
-                live_arr = np.array(lim.convert("L"))
-            if base_arr.shape == rgb.shape[:2] and live_arr.shape == rgb.shape[:2]:
-                rgb[(base_arr >= 100) & (live_arr < 100)] = (32, 92, 168)
-                rgb[(base_arr < 230) & (live_arr >= 230)] = (246, 250, 252)
-        except Exception:
-            pass
+    if layer == "composite":
+        _apply_live_env_tint(rgb)
+        if meta:
+            _overlay_sensor_markers(rgb, meta)
     Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
     return buf.getvalue()
 
@@ -84,11 +150,14 @@ def _refresh_after_map_change(mgr):
 
 
 def _do_map_clean(mgr) -> dict:
-    res = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=float(mgr.meta.get("resolution", 0.05)), display_pgm=MAP_DISPLAY_PGM)
-    if os.path.isdir("/homeassistant/neato_nav2"):
-        for src, name in ((MAP_PGM, "map.pgm"), (MAP_DISPLAY_PGM, "map_display.pgm")):
-            if os.path.exists(src):
-                _copy_map_atomic(src, os.path.join("/homeassistant/neato_nav2", name))
+    res_m = float(mgr.meta.get("resolution", 0.05))
+    ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
+    res = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=res_m, display_pgm=MAP_DISPLAY_PGM)
+    if res.get("success") and os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM):
+        with Image.open(MAP_PGM) as lim, Image.open(MAP_DISPLAY_PGM) as dim:
+            lidar_arr = np.array(lim.convert("L"), dtype=np.uint8)
+            disp_arr = np.array(dim.convert("L"), dtype=np.uint8)
+        res["layers"] = rebuild_layers_from_clean(lidar_arr, disp_arr, os.path.dirname(MAP_PGM), res_m, ox, oy)
     _refresh_after_map_change(mgr)
     return res
 
@@ -114,8 +183,66 @@ def _do_map_patch_cells(mgr, patches: list, include_raw: bool) -> dict:
     return {"success": True, "patched": changed, "room_count": len(rooms)}
 
 
+def _map_layers_payload(mgr) -> dict:
+    feats = load_sensor_features(SENSOR_FEATURES_JSON)
+    counts = {}
+    for f in feats:
+        k = str(f.get("kind") or "unknown")
+        counts[k] = counts.get(k, 0) + 1
+    return {
+        "resolution": float(mgr.meta.get("resolution", 0.05)),
+        "origin": mgr.meta.get("origin"),
+        "layers": {
+            "nav": os.path.exists(MAP_PGM),
+            "lidar": os.path.exists(MAP_LIDAR_PGM),
+            "ir": os.path.exists(MAP_IR_PGM),
+            "display": os.path.exists(MAP_DISPLAY_PGM),
+        },
+        "feature_counts": counts,
+        "features": feats,
+    }
+
+
+def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
+    feats = load_sensor_features(SENSOR_FEATURES_JSON)
+    new_feats = [f for f in feats if f.get("id") != fid] if fid else []
+    save_sensor_features(new_feats, SENSOR_FEATURES_JSON)
+    if os.path.exists(MAP_LIDAR_PGM) and os.path.exists(MAP_DISPLAY_PGM):
+        with Image.open(MAP_LIDAR_PGM) as lim, Image.open(MAP_DISPLAY_PGM) as dim:
+            rebuild_layers_from_clean(
+                np.array(lim.convert("L"), dtype=np.uint8),
+                np.array(dim.convert("L"), dtype=np.uint8),
+                os.path.dirname(MAP_PGM),
+                float(mgr.meta.get("resolution", 0.05)),
+                float((mgr.meta.get("origin") or [0.0, 0.0])[0]),
+                float((mgr.meta.get("origin") or [0.0, 0.0])[1]),
+            )
+    return {"success": True, "remaining": len(new_feats)}
+
+
+def _register_layer_routes(app, mgr):
+    async def h_map(request):
+        layer = (request.query.get("layer") or "composite").strip().lower()
+        layer = layer if layer in ("composite", "nav", "lidar", "ir") else "composite"
+        live_png = await run_bg(mgr.get_live_map_png) if layer == "composite" else None
+        body = live_png if live_png is not None else await run_bg(_render_static_map_png, layer, mgr.meta)
+        return web.Response(body=body, content_type="image/png")
+
+    async def h_map_layers(_):
+        return web.json_response(await run_bg(_map_layers_payload, mgr))
+
+    async def h_sensor_features_del(request):
+        fid = (request.query.get("id") or "").strip()
+        return web.json_response(await run_bg(_delete_sensor_feature_sync, mgr, fid))
+
+    app.router.add_get("/api/map.png", h_map)
+    app.router.add_get("/api/map/layers", h_map_layers)
+    app.router.add_delete("/api/map/sensor_features", h_sensor_features_del)
+
+
 def register_map_routes(app, mgr, mission):
     """Register map image, live-env, cleanup, and SLAM mapping endpoints."""
+    _register_layer_routes(app, mgr)
 
     async def h_cleaned(_):
         def _render():
@@ -126,11 +253,6 @@ def register_map_routes(app, mgr, mission):
             Image.new("RGBA", (int(mgr.meta.get("width", 160)), int(mgr.meta.get("height", 160))), (0, 0, 0, 0)).save(buf, format="PNG")
             return buf.getvalue()
         return web.Response(body=await run_bg(_render), content_type="image/png")
-
-    async def h_map(_):
-        live_png = await run_bg(mgr.get_live_map_png)
-        body = live_png if live_png is not None else await run_bg(_render_static_map_png)
-        return web.Response(body=body, content_type="image/png")
 
     async def h_map_start(request):
         try:
@@ -171,7 +293,6 @@ def register_map_routes(app, mgr, mission):
     async def h_map_restore(_):
         return web.json_response(await run_bg(_do_map_restore_raw, mgr))
 
-    app.router.add_get("/api/map.png", h_map)
     app.router.add_get("/api/cleaned.png", h_cleaned)
     app.router.add_post("/api/map/clean", h_map_clean)
     app.router.add_post("/api/map/reset_live_env", h_map_reset_live_env)

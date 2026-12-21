@@ -29,11 +29,13 @@ class CleanedAreaTracker:
         self._last_fix_idx = 0
         self._last_fix_tf = None
         self._last_stamp_pose = None
-        self._stamp_offsets = [
-            (lx, ly)
-            for lx in (0.055, 0.095, 0.135, 0.160)
-            for ly in (-0.140, -0.100, -0.060, -0.020, 0.020, 0.060, 0.100, 0.140)
-        ]
+        sp = min(0.04, max(0.015, self.res * 0.85))
+        self._stamp_step = sp
+        nx = max(2, int(round((0.160 - 0.055) / sp)) + 1)
+        ny = max(2, int(round(0.280 / sp)) + 1)
+        xs_s = [0.055 + i * (0.160 - 0.055) / float(nx - 1) for i in range(nx)]
+        ys_s = [-0.140 + j * 0.280 / float(ny - 1) for j in range(ny)]
+        self._stamp_offsets = [(lx, ly) for lx in xs_s for ly in ys_s]
 
     @staticmethod
     def _wrap_angle(a: float) -> float:
@@ -54,7 +56,7 @@ class CleanedAreaTracker:
 
     def _paint_brush_segment(self, grid: np.ndarray, x0, y0, th0, x1, y1, th1) -> bool:
         dth = self._wrap_angle(th1 - th0)
-        steps = max(1, int(math.ceil(math.hypot(x1 - x0, y1 - y0) / 0.04)), int(math.ceil(abs(dth) / 0.20)))
+        steps = max(1, int(math.ceil(math.hypot(x1 - x0, y1 - y0) / self._stamp_step)), int(math.ceil(abs(dth) / 0.20)))
         changed = False
         for k in range(steps + 1):
             t = k / float(steps)

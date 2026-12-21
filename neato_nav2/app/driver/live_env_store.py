@@ -13,11 +13,54 @@ import numpy as np
 from PIL import Image
 
 from furniture_map import extract_furniture_islands, reconcile_furniture_map
+from grid_ops import area_cells_for_m2, cells_for_m, distance_transform_m
+from map_layers import load_sensor_features, rasterize_bumper_overhangs
 
 
 class LiveEnvStoreMixin:
+    def _load_pgm_map_pair(self, yaml_p: str, pgm_p: str):
+        res, ox, oy = 0.05, 0.0, 0.0
+        with open(yaml_p, "r", encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("resolution:"):
+                    res = float(ln.split(":", 1)[1])
+                elif ln.startswith("origin:"):
+                    orig = json.loads(ln.split(":", 1)[1])
+                    ox, oy = float(orig[0]), float(orig[1])
+        with Image.open(pgm_p) as im:
+            arr = np.array(im.convert("L"))
+        h, w = arr.shape
+        occ, free = arr < 100, arr >= 230
+        return {
+            "arr": arr, "pgm_path": pgm_p, "occ": occ, "free": free,
+            "dist_map": self._compute_dist_map(occ, res),
+            "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
+        }
+
+    def _load_lidar_map(self):
+        """Load pure LIDAR map layer (/data/maps/map_lidar.pgm) for AMCL/Chamfer localization."""
+        yaml_p, pgm_p = "/data/maps/map_lidar.yaml", "/data/maps/map_lidar.pgm"
+        if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
+            return self._load_static_map()
+        try:
+            mtime = os.path.getmtime(pgm_p)
+        except OSError:
+            mtime = 0.0
+        if getattr(self, "_lidar_map_cache", None) is not None and getattr(self, "_lidar_map_mtime", None) == mtime:
+            return self._lidar_map_cache
+        try:
+            smap = self._load_pgm_map_pair(yaml_p, pgm_p)
+            sf_p = os.path.join(os.path.dirname(pgm_p), "sensor_features.json")
+            smap["passthrough_features"] = [f for f in load_sensor_features(sf_p) if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2]
+            self._lidar_map_cache = smap
+            self._lidar_map_mtime = mtime
+            return smap
+        except Exception as exc:
+            self.get_logger().warning(f"LIDAR map load failed: {exc}")
+            return self._load_static_map()
+
     def _load_static_map(self):
-        """Lazily load and cache static house map arrays from /data/maps for scan-to-map matching."""
+        """Lazily load and cache static house map arrays from /data/maps for planning and live_env."""
         yaml_p, pgm_p = "/data/maps/map.yaml", "/data/maps/map.pgm"
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return self._static_map_cache
@@ -28,23 +71,7 @@ class LiveEnvStoreMixin:
         if self._static_map_cache is not None and getattr(self, "_static_map_mtime", None) == mtime:
             return self._static_map_cache
         try:
-            res, ox, oy = 0.05, 0.0, 0.0
-            with open(yaml_p, "r", encoding="utf-8") as f:
-                for ln in f:
-                    if ln.startswith("resolution:"):
-                        res = float(ln.split(":", 1)[1])
-                    elif ln.startswith("origin:"):
-                        orig = json.loads(ln.split(":", 1)[1])
-                        ox, oy = float(orig[0]), float(orig[1])
-            with Image.open(pgm_p) as im:
-                arr = np.array(im.convert("L"))
-            h, w = arr.shape
-            occ, free = arr < 100, arr >= 230
-            self._static_map_cache = {
-                "arr": arr, "pgm_path": pgm_p, "occ": occ, "free": free,
-                "dist_map": self._compute_dist_map(occ, res),
-                "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
-            }
+            self._static_map_cache = self._load_pgm_map_pair(yaml_p, pgm_p)
             self._static_map_mtime = mtime
             return self._static_map_cache
         except Exception as exc:
@@ -53,19 +80,8 @@ class LiveEnvStoreMixin:
 
     @staticmethod
     def _compute_dist_map(occ: np.ndarray, res: float, d_cap: float = 1.5) -> np.ndarray:
-        """Compute Euclidean-like distance transform (capped at d_cap m) from occupied cells."""
-        dist_map = np.where(occ, 0.0, d_cap).astype(np.float32)
-        diag = float(res) * 1.41421356
-        for _ in range(int(math.ceil(d_cap / max(float(res), 0.01)))):
-            dp = np.pad(dist_map, 1, constant_values=d_cap)
-            nd = np.minimum(dist_map, np.minimum(dp[:-2, 1:-1] + res, dp[2:, 1:-1] + res))
-            nd = np.minimum(nd, np.minimum(dp[1:-1, :-2] + res, dp[1:-1, 2:] + res))
-            nd = np.minimum(nd, np.minimum(dp[:-2, :-2] + diag, dp[:-2, 2:] + diag))
-            nd = np.minimum(nd, np.minimum(dp[2:, :-2] + diag, dp[2:, 2:] + diag))
-            if np.array_equal(nd, dist_map):
-                break
-            dist_map = nd
-        return dist_map
+        """Compute Euclidean distance transform (capped at d_cap m) from occupied cells."""
+        return distance_transform_m(occ, res, d_cap=d_cap)
 
     def _env_paths(self) -> tuple:
         map_pgm = getattr(self, "map_pgm_path", None)
@@ -77,22 +93,22 @@ class LiveEnvStoreMixin:
         return os.path.join(os.path.dirname(pgm_p), "map_live_plan.yaml")
 
     @staticmethod
-    def _bfs_5x5_component(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, h: int, w: int) -> list:
+    def _bfs_5x5_component(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, h: int, w: int, rad: int = 2) -> list:
         comp, q = [], deque([(r0, c0)])
         vis[r0, c0] = True
         while q:
             cr, cc = q.popleft()
             comp.append((cr, cc))
-            for nr in range(max(0, cr - 2), min(h, cr + 3)):
-                for nc in range(max(0, cc - 2), min(w, cc + 3)):
+            for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
+                for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
                     if mask[nr, nc] and not vis[nr, nc]:
                         vis[nr, nc] = True
                         q.append((nr, nc))
         return comp
 
     @classmethod
-    def _filter_live_added_clusters(cls, added_mask: np.ndarray, min_cells: int = 6) -> np.ndarray:
-        """Drop isolated <min_cells speckles using 5x5 neighborhood BFS, matching coverage_planner."""
+    def _filter_live_added_clusters(cls, added_mask: np.ndarray, min_cells: int = 6, rad: int = 2) -> np.ndarray:
+        """Drop isolated <min_cells speckles using neighborhood BFS, matching coverage_planner."""
         if added_mask is None or not np.any(added_mask):
             return added_mask if added_mask is not None else np.zeros((0, 0), dtype=bool)
         h, w = added_mask.shape
@@ -101,24 +117,26 @@ class LiveEnvStoreMixin:
         for r0, c0 in zip(ay_list.tolist(), ax_list.tolist()):
             if vis[r0, c0]:
                 continue
-            comp = cls._bfs_5x5_component(added_mask, vis, r0, c0, h, w)
+            comp = cls._bfs_5x5_component(added_mask, vis, r0, c0, h, w, rad=rad)
             if len(comp) >= min_cells:
                 for rr, cc in comp:
                     out[rr, cc] = True
         return out
 
     def _build_live_from_mem(self, smap: dict, added_m: np.ndarray, cleared_m: np.ndarray, h: int, w: int):
+        res = float(smap.get("res", 0.05))
+        min_c, rad = area_cells_for_m2(0.015, res, min_cells=6), cells_for_m(0.10, res, min_cells=2)
         shifted_occ = getattr(self, "_env_shifted_occ", None)
         pinned = getattr(self, "_env_bumper_pinned", None)
         pin_m = pinned if (pinned is not None and pinned.shape == (h, w)) else np.zeros((h, w), dtype=bool)
         if shifted_occ is not None and shifted_occ.shape == (h, w):
             non_shifted = added_m & smap["free"] & (~shifted_occ) & (~pin_m)
             added_solid = (
-                self._filter_live_added_clusters(non_shifted, min_cells=6)
+                self._filter_live_added_clusters(non_shifted, min_cells=min_c, rad=rad)
                 | (added_m & shifted_occ) | (added_m & (~smap["free"])) | (pin_m & smap["free"])
             )
         else:
-            added_solid = self._filter_live_added_clusters(added_m & smap["free"] & (~pin_m), min_cells=6) | (added_m & (~smap["free"])) | (pin_m & smap["free"])
+            added_solid = self._filter_live_added_clusters(added_m & smap["free"] & (~pin_m), min_cells=min_c, rad=rad) | (added_m & (~smap["free"])) | (pin_m & smap["free"])
         if not (np.any(added_solid) or np.any(cleared_m)):
             return None
         rec_arr = getattr(self, "_env_reconciled_arr", None)
@@ -318,14 +336,14 @@ class LiveEnvStoreMixin:
         return comp, touches_ext
 
     @classmethod
-    def _classify_solid_components(cls, solid_or_int: np.ndarray, occ: np.ndarray, near_ext: np.ndarray, h: int, w: int) -> tuple:
+    def _classify_solid_components(cls, solid_or_int: np.ndarray, occ: np.ndarray, near_ext: np.ndarray, h: int, w: int, max_struct: int = 700) -> tuple:
         occ_structural, occ_clearable, vis = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
         oy_list, ox_list = np.where(solid_or_int)
         for r0, c0 in zip(oy_list.tolist(), ox_list.tolist()):
             if vis[r0, c0]:
                 continue
             comp, touches_ext = cls._bfs_8_component(solid_or_int, near_ext, vis, r0, c0, h, w)
-            is_struct = touches_ext or len(comp) > 700
+            is_struct = touches_ext or len(comp) > max_struct
             for cr, cc in comp:
                 if is_struct and occ[cr, cc]:
                     occ_structural[cr, cc] = True
@@ -347,6 +365,25 @@ class LiveEnvStoreMixin:
             pass
         return interior_clearable
 
+    def _seed_sensor_features(self, smap: dict, h: int, w: int, res: float):
+        sf_p = os.path.join(os.path.dirname(self._env_paths()[1]), "sensor_features.json")
+        feats = load_sensor_features(sf_p)
+        self._sensor_features = feats
+        self._session_overhang_obs = []
+        self._session_ir_bias_obs = []
+        self._session_passthrough_obs = []
+        self._session_clean_poses = []
+        if feats:
+            ox, oy = float(smap.get("ox", 0.0)), float(smap.get("oy", 0.0))
+            ovh = rasterize_bumper_overhangs(feats, h, w, res, ox, oy, min_hits=2)
+            self._env_bumper_pinned = self._env_bumper_pinned | ovh
+            if hasattr(self, "_confirmed_obstacles"):
+                import time as _t
+                now_ts = _t.monotonic()
+                for f in feats:
+                    if f.get("kind") == "bumper_overhang" and (int(f.get("hits", 0)) >= 2 or int(f.get("runs_seen", 0)) >= 2):
+                        self._confirmed_obstacles.append((now_ts, float(f["x"]), float(f["y"])))
+
     def _ensure_live_env_grid(self, smap: dict) -> bool:
         """Initialize passive remapping log-odds grid separating walls from interior & wall-adjacent furniture."""
         h, w = int(smap["h"]), int(smap["w"])
@@ -355,28 +392,32 @@ class LiveEnvStoreMixin:
         occ, free, dmap = smap.get("occ"), smap.get("free"), smap.get("dist_map")
         if occ is None or free is None or dmap is None:
             return False
+        res = float(smap.get("res", 0.05))
         unknown = (~occ) & (~free)
         border_mask = np.zeros((h, w), dtype=bool)
         border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
         ext_unk = self._flood_exterior_unknown(unknown, border_mask, h, w)
-        near_ext = self._dilate_8(ext_unk | border_mask, 3)
-        occ_structural, occ_clearable = self._classify_solid_components(occ | (unknown & (~ext_unk)), occ, near_ext, h, w)
-        structural = self._dilate_8(occ_structural, 2)
+        near_ext = self._dilate_8(ext_unk | border_mask, cells_for_m(0.15, res, min_cells=3))
+        max_struct = area_cells_for_m2(1.75, res, min_cells=700)
+        occ_structural, occ_clearable = self._classify_solid_components(occ | (unknown & (~ext_unk)), occ, near_ext, h, w, max_struct=max_struct)
+        structural = self._dilate_8(occ_structural, cells_for_m(0.08, res, min_cells=2))
         interior_clearable = self._merge_display_clearable(occ_clearable & (~structural), free, structural, h, w)
         border2 = np.zeros((h, w), dtype=bool)
-        border2[:min(2, h), :] = border2[max(0, h - 2):, :] = border2[:, :min(2, w)] = border2[:, max(0, w - 2):] = True
+        b_n = cells_for_m(0.10, res, min_cells=2)
+        border2[:min(b_n, h), :] = border2[max(0, h - b_n):, :] = border2[:, :min(b_n, w)] = border2[:, max(0, w - b_n):] = True
         near_static_free = free.copy()
-        for _ in range(25):
+        for _ in range(cells_for_m(1.25, res, min_cells=25)):
             pf = np.pad(near_static_free, 1, constant_values=False)
             near_static_free = pf[:-2, 1:-1] | pf[2:, 1:-1] | pf[1:-1, :-2] | pf[1:-1, 2:] | near_static_free
         self._env_structural_mask, self._env_occ_structural = structural, occ_structural
-        self._env_struct_dist_map = self._compute_dist_map(occ_structural, float(smap.get("res", 0.05))) if np.any(occ_structural) else None
+        self._env_struct_dist_map = self._compute_dist_map(occ_structural, res) if np.any(occ_structural) else None
         self._env_wall_unk = unknown & (~interior_clearable)
         self._env_wall_clearable = (occ_structural | unknown) & near_static_free & (~border2) & (~interior_clearable)
         self._env_interior_clearable, self._env_near_static_free = interior_clearable, near_static_free
         self._env_log_odds, self._env_base_smap = np.zeros((h, w), dtype=np.float32), smap
         self._env_bumper_pinned = np.zeros((h, w), dtype=bool)
         self._env_static_hit_counts = np.zeros((h, w), dtype=np.int32)
+        self._seed_sensor_features(smap, h, w, res)
         self._env_furniture_islands = extract_furniture_islands(smap)
         self._env_reconciled_arr, self._env_shifted_occ = None, np.zeros((h, w), dtype=bool)
         self._env_shifted_islands, self._env_removed_islands = [], []

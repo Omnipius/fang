@@ -8,6 +8,15 @@ import os
 import numpy as np
 from PIL import Image
 
+from grid_ops import area_cells_for_m2, cells_for_m
+
+
+def _tracker_radius_cells(tracker, radius_cells) -> int:
+    if radius_cells is not None:
+        return int(radius_cells)
+    res = float(getattr(tracker, "res", 0.05)) if tracker is not None else 0.05
+    return cells_for_m(0.05, res, min_cells=1)
+
 
 def _point_is_cleaned(tracker, bx: float, by: float, radius_cells: int) -> bool:
     r, c = tracker._w2rc(bx, by)
@@ -19,17 +28,18 @@ def _point_is_cleaned(tracker, bx: float, by: float, radius_cells: int) -> bool:
     return bool(np.any(tracker.grid[r0:r1, c0:c1]))
 
 
-def segment_cleaned_fraction(pts: list, tracker, radius_cells: int = 1) -> float:
+def segment_cleaned_fraction(pts: list, tracker, radius_cells: int = None) -> float:
     """Fraction of polyline sampled every 0.10 m covered in tracker.grid."""
     if tracker is None or not pts:
         return 0.0
+    rad = _tracker_radius_cells(tracker, radius_cells)
     total = 0
     cleaned = 0
     for i in range(len(pts)):
         x0, y0 = float(pts[i]["x"]), float(pts[i]["y"])
         if i == 0:
             total += 1
-            cleaned += int(_point_is_cleaned(tracker, x0, y0, radius_cells))
+            cleaned += int(_point_is_cleaned(tracker, x0, y0, rad))
             continue
         px, py = float(pts[i - 1]["x"]), float(pts[i - 1]["y"])
         dist = math.hypot(x0 - px, y0 - py)
@@ -39,7 +49,7 @@ def segment_cleaned_fraction(pts: list, tracker, radius_cells: int = 1) -> float
             bx = px + t * (x0 - px)
             by = py + t * (y0 - py)
             total += 1
-            cleaned += int(_point_is_cleaned(tracker, bx, by, radius_cells))
+            cleaned += int(_point_is_cleaned(tracker, bx, by, rad))
     return (cleaned / float(total)) if total > 0 else 0.0
 
 
@@ -51,10 +61,11 @@ def _rotate_loop_to_nearest_uncleaned(fl: list, tracker, cur_xy: tuple) -> list:
     if not closed or len(fl) <= 3:
         return list(fl)
     open_fl = list(fl[:-1])
+    rad = _tracker_radius_cells(tracker, None)
     uncleaned_idxs = [
         i for i, w in enumerate(open_fl)
         if w.get("action", "drive") == "drive"
-        and not _point_is_cleaned(tracker, float(w["x"]), float(w["y"]), 1)
+        and not _point_is_cleaned(tracker, float(w["x"]), float(w["y"]), rad)
     ]
     if not uncleaned_idxs:
         return list(fl)
@@ -174,15 +185,16 @@ def _arc_keepable(arc: list, tracker, cleaned_thresh: float, radius_cells: int) 
 
 
 def filter_uncleaned_edge_arcs(
-    edge_wps: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.70, radius_cells: int = 1
+    edge_wps: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.70, radius_cells: int = None
 ) -> list:
     """Extract contiguous uncleaned drive arcs from a room edge loop, ordered nearest-first."""
     if not edge_wps or tracker is None:
         return []
+    rad = _tracker_radius_cells(tracker, radius_cells)
     kept = [
-        arc for raw_arc in _group_uncleaned_arcs(edge_wps, tracker, radius_cells)
+        arc for raw_arc in _group_uncleaned_arcs(edge_wps, tracker, rad)
         for arc in (_trim_arc_actions(raw_arc),)
-        if _arc_keepable(arc, tracker, cleaned_thresh, radius_cells)
+        if _arc_keepable(arc, tracker, cleaned_thresh, rad)
     ]
     return _greedy_order_sequences(kept, cur_xy)
 
@@ -250,44 +262,49 @@ def _point_in_poly_mask(xs: np.ndarray, ys: np.ndarray, poly: list) -> np.ndarra
     return inside
 
 
+def _dilate_4_steps(mask: np.ndarray, steps: int) -> np.ndarray:
+    near = mask
+    for _ in range(steps):
+        p = np.pad(near, 1, constant_values=False)
+        near = p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:] | near
+    return near
+
+
 def _cleared_in_expanded_zone(
-    cleared: np.ndarray, poly: list, meta: dict, pad_cells: int = 8, tracker=None
+    cleared: np.ndarray, poly: list, meta: dict, pad_cells: int = None, tracker=None
 ) -> int:
     h, w = cleared.shape
     res = float(meta["resolution"])
+    pad = cells_for_m(0.40, res, min_cells=8) if pad_cells is None else int(pad_cells)
     ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
     xs_p = [float(p[0]) for p in poly]
     ys_p = [float(p[1]) for p in poly]
-    c0 = max(0, int(math.floor((min(xs_p) - ox) / res)) - pad_cells)
-    c1 = min(w, int(math.ceil((max(xs_p) - ox) / res)) + pad_cells + 1)
-    r0 = max(0, (h - 1) - int(math.ceil((max(ys_p) - oy) / res)) - pad_cells)
-    r1 = min(h, (h - 1) - int(math.floor((min(ys_p) - oy) / res)) + pad_cells + 1)
+    c0 = max(0, int(math.floor((min(xs_p) - ox) / res)) - pad)
+    c1 = min(w, int(math.ceil((max(xs_p) - ox) / res)) + pad + 1)
+    r0 = max(0, (h - 1) - int(math.ceil((max(ys_p) - oy) / res)) - pad)
+    r1 = min(h, (h - 1) - int(math.floor((min(ys_p) - oy) / res)) + pad + 1)
     if r0 >= r1 or c0 >= c1:
         return 0
     sub = cleared[r0:r1, c0:c1]
-    if not np.any(sub):
-        return 0
     if tracker is not None and getattr(tracker, "grid", None) is not None and tracker.grid.shape == cleared.shape:
         sub = sub & (~tracker.grid[r0:r1, c0:c1])
-        if not np.any(sub):
-            return 0
+    if not np.any(sub):
+        return 0
     rs_g, cs_g = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
     in_poly = _point_in_poly_mask(ox + cs_g * res, oy + (h - 1 - rs_g) * res, poly)
-    # Include wall alcoves immediately adjacent (<=2 cells) to the polygon boundary.
-    near_poly = in_poly
-    for _ in range(2):
-        p = np.pad(near_poly, 1, constant_values=False)
-        near_poly = p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:] | near_poly
+    near_poly = _dilate_4_steps(in_poly, cells_for_m(0.10, res, min_cells=2))
     return int(np.sum(sub & near_poly))
 
 
 def zone_has_newly_opened_floor(
-    map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, min_cells: int = 4, tracker=None
+    map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, min_cells: int = None, tracker=None
 ) -> bool:
     """True if live_env_pgm has >= min_cells uncleaned newly cleared cells inside zone_poly."""
     if not zone_poly or not meta or not os.path.exists(map_pgm) or not os.path.exists(live_env_pgm):
         return False
     try:
+        res = float(meta.get("resolution", 0.05))
+        eff_min = area_cells_for_m2(0.01, res, min_cells=4) if min_cells is None else int(min_cells)
         with open(map_pgm, "rb") as _bfp:
             with Image.open(_bfp) as bim:
                 base_arr = np.array(bim.convert("L"))
@@ -299,6 +316,6 @@ def zone_has_newly_opened_floor(
         cleared = (base_arr < 230) & (live_arr >= 230)
         if not np.any(cleared):
             return False
-        return _cleared_in_expanded_zone(cleared, zone_poly, meta, pad_cells=8, tracker=tracker) >= min_cells
+        return _cleared_in_expanded_zone(cleared, zone_poly, meta, tracker=tracker) >= eff_min
     except Exception:
         return False

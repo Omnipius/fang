@@ -127,7 +127,7 @@ class LocalizationMixin:
                 return {"ok": False, "reason": "stale_scan_timeout"}
             if self._fix_aborted(include_snag=True):
                 return {"ok": False, "reason": "aborted"}
-            smap = self._load_static_map()
+            smap = self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
             if smap is None:
                 return {"ok": False, "reason": "no_static_map"}
             with (getattr(self, "_loc_lock", None) or nullcontext()):
@@ -163,7 +163,7 @@ class LocalizationMixin:
         """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
         if self._scan_too_stale_for_reloc(force_global):
             return {"reseeded": False, "reason": "stale_or_frozen_scan"}
-        smap = self._load_static_map()
+        smap = self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
         if smap is None:
             return {"reseeded": False, "reason": "no_static_map"}
         with (getattr(self, "_loc_lock", None) or nullcontext()):
@@ -362,12 +362,15 @@ class LocalizationMixin:
             "lds_is_cw": bool(kin.get("lds_is_cw", False)),
         }
 
+    def _guard_load_map(self):
+        return self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
+
     def _run_chamfer_guard_once(self, item, now_c: float):
         ranges, ox, oy, oth, abs_vth, valid, scan_seq = item
         if self._guard_scan_too_fast(abs_vth, valid):
             return
         is_stationary = abs(float(getattr(self, "vx", 0.0))) < 0.015 and abs(float(getattr(self, "vth", 0.0))) < 0.02
-        smap = None if self._guard_skip_stationary(ox, oy, oth, is_stationary, now_c) else self._load_static_map()
+        smap = None if self._guard_skip_stationary(ox, oy, oth, is_stationary, now_c) else self._guard_load_map()
         if smap is None:
             return
         with (getattr(self, "_loc_lock", None) or nullcontext()):

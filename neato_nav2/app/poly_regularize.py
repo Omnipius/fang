@@ -125,25 +125,26 @@ def _signed_turn_deg(pts: list, i: int) -> float:
     return math.degrees(math.atan2(v1x * v2y - v1y * v2x, v1x * v2x + v1y * v2y))
 
 
-def _arc_window_ok(pts: list, start: int) -> bool:
+def _arc_window_ok(pts: list, start: int, resolution: float = 0.05) -> bool:
     n = len(pts)
     turns = [_signed_turn_deg(pts, start + k) for k in range(3)]
     if not all(12.0 <= abs(t) <= 62.0 for t in turns):
         return False
     if not (all(t > 0 for t in turns) or all(t < 0 for t in turns)):
         return False
+    min_len = max(2.2, 0.22 / max(0.01, float(resolution)))
     lens = [
         math.hypot(pts[(start + k + 1) % n][0] - pts[(start + k) % n][0], pts[(start + k + 1) % n][1] - pts[(start + k) % n][1])
         for k in range(-1, 3)
     ]
-    return min(lens) >= 4.5
+    return min(lens) >= min_len
 
 
-def _is_smooth_arc_edge(pts: list, idx: int) -> bool:
+def _is_smooth_arc_edge(pts: list, idx: int, resolution: float = 0.05) -> bool:
     """True when edge idx belongs to a genuine smooth curve (3 consecutive same-sign turns)."""
     if len(pts) < 5:
         return False
-    return _arc_window_ok(pts, idx - 1) or _arc_window_ok(pts, idx)
+    return _arc_window_ok(pts, idx - 1, resolution) or _arc_window_ok(pts, idx, resolution)
 
 
 def _edge_axis(p, q) -> str:
@@ -155,29 +156,30 @@ def _edge_axis(p, q) -> str:
     return "D"
 
 
-def _snap_edge_hv(p: list, i: int, tol_deg: float):
+def _snap_edge_hv(p: list, i: int, tol_deg: float, resolution: float = 0.05):
     j = (i + 1) % len(p)
     dx, dy = p[j][0] - p[i][0], p[j][1] - p[i][1]
     if math.hypot(dx, dy) < 1.0:
         return
     adx, ady = abs(dx), abs(dy)
     ang = abs(math.degrees(math.atan2(dy, dx)))
-    if ang <= tol_deg or abs(ang - 180.0) <= tol_deg or (ady <= 1.2 and adx >= 2.2 * ady):
+    step_lim = max(0.6, 0.025 / max(0.01, float(resolution)))
+    if ang <= tol_deg or abs(ang - 180.0) <= tol_deg or (ady <= step_lim and adx >= 2.2 * ady):
         p[i][1] = p[j][1] = 0.5 * (p[i][1] + p[j][1])
-    elif abs(ang - 90.0) <= tol_deg or (adx <= 1.2 and ady >= 2.2 * adx):
+    elif abs(ang - 90.0) <= tol_deg or (adx <= step_lim and ady >= 2.2 * adx):
         p[i][0] = p[j][0] = 0.5 * (p[i][0] + p[j][0])
 
 
-def _snap_hv(p_in: list, tol_deg: float) -> list:
+def _snap_hv(p_in: list, tol_deg: float, resolution: float = 0.05) -> list:
     p = [list(pt) for pt in p_in]
     for _ in range(5):
         n = len(p)
         if n < 4:
             break
-        arc_flags = [_is_smooth_arc_edge(p, i) for i in range(n)]
+        arc_flags = [_is_smooth_arc_edge(p, i, resolution) for i in range(n)]
         for i in range(n):
             if not arc_flags[i]:
-                _snap_edge_hv(p, i, tol_deg)
+                _snap_edge_hv(p, i, tol_deg, resolution)
         p = _clean_collinear(p)
     return p
 
@@ -189,24 +191,28 @@ def _coord_span(mids: list, axis: int) -> float:
     return max(vals) - min(vals)
 
 
-def _is_axis_ripple(a, b, mids: list, along: int, perp: int) -> bool:
+def _is_axis_ripple(a, b, mids: list, along: int, perp: int, resolution: float = 0.05) -> bool:
+    res = max(0.01, float(resolution))
+    d_perp_max = min(1.0, max(0.45, 0.020 / res))
+    along_lo, along_hi = 0.20 / res, 0.70 / res
+    span_max = max(1.5, 0.15 / res)
     d_along = abs(b[along] - a[along])
     d_perp = abs(b[perp] - a[perp])
     mid_perp = 0.5 * (a[perp] + b[perp])
     return (
-        d_perp <= 1.2
-        and 4.0 <= d_along <= 14.0
-        and _coord_span(mids, along) <= 3.0
-        and all(abs(m[perp] - mid_perp) <= 1.2 for m in mids)
+        d_perp <= d_perp_max
+        and along_lo <= d_along <= along_hi
+        and _coord_span(mids, along) <= span_max
+        and all(abs(m[perp] - mid_perp) <= d_perp_max for m in mids)
     )
 
 
-def _try_collapse_ripple_at(p: list, i: int, span: int):
+def _try_collapse_ripple_at(p: list, i: int, span: int, resolution: float = 0.05):
     n = len(p)
     a, b = p[(i - 1) % n], p[(i + span) % n]
     mids = [p[(i + k) % n] for k in range(span)]
-    horiz = _is_axis_ripple(a, b, mids, 0, 1)
-    vert = _is_axis_ripple(a, b, mids, 1, 0)
+    horiz = _is_axis_ripple(a, b, mids, 0, 1, resolution)
+    vert = _is_axis_ripple(a, b, mids, 1, 0, resolution)
     if not (horiz or vert):
         return None
     axis = 1 if horiz else 0
@@ -215,27 +221,27 @@ def _try_collapse_ripple_at(p: list, i: int, span: int):
     return [pt for idx, pt in enumerate(p) if idx not in drop]
 
 
-def _collapse_ripples_pass(p: list):
+def _collapse_ripples_pass(p: list, resolution: float = 0.05):
     n = len(p)
     for span in (1, 2):
         for i in range(n):
-            if _is_smooth_arc_edge(p, i):
+            if _is_smooth_arc_edge(p, i, resolution):
                 continue
-            collapsed = _try_collapse_ripple_at(p, i, span)
+            collapsed = _try_collapse_ripple_at(p, i, span, resolution)
             if collapsed is not None:
                 return collapsed, True
     return p, False
 
 
-def _collapse_ripples(p_in: list, tol_deg: float) -> list:
+def _collapse_ripples(p_in: list, tol_deg: float, resolution: float = 0.05) -> list:
     p = [list(pt) for pt in p_in]
     for _ in range(4):
         if len(p) < 5:
             break
-        p, changed = _collapse_ripples_pass(p)
+        p, changed = _collapse_ripples_pass(p, resolution)
         if not changed:
             break
-        p = _snap_hv(_clean_collinear(p), tol_deg)
+        p = _snap_hv(_clean_collinear(p), tol_deg, resolution)
     return p
 
 
@@ -259,11 +265,12 @@ def _insert_corner_for_diag(pts: list, i: int, a, b, ax_prev: str, ax_next: str)
     return (pts + [c]) if ins == 0 else (pts[:ins] + [c] + pts[ins:])
 
 
-def _square_diagonal_at(pts: list, i: int):
+def _square_diagonal_at(pts: list, i: int, resolution: float = 0.05):
     n = len(pts)
     a, b = pts[i], pts[(i + 1) % n]
     seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
-    if _edge_axis(a, b) != "D" or seg_len > 3.5:
+    max_diag = max(1.6, 0.08 / max(0.01, float(resolution)))
+    if _edge_axis(a, b) != "D" or seg_len > max_diag:
         return None
     ax_prev = _edge_axis(pts[(i - 1) % n], a)
     ax_next = _edge_axis(b, pts[(i + 2) % n])
@@ -271,34 +278,36 @@ def _square_diagonal_at(pts: list, i: int):
         return _square_hv_pair(pts, i, a, b, ax_prev)
     if ax_prev == ax_next and ax_prev in ("H", "V"):
         return _square_same_axis(pts, i, a, b, ax_prev)
-    if seg_len <= 3.0 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
+    if seg_len <= max_diag * 0.85 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
         return _insert_corner_for_diag(pts, i, a, b, ax_prev, ax_next)
     return None
 
 
-def _square_diagonals_pass(pts: list):
+def _square_diagonals_pass(pts: list, resolution: float = 0.05):
     n = len(pts)
-    arc_flags = [_is_smooth_arc_edge(pts, i) for i in range(n)]
+    arc_flags = [_is_smooth_arc_edge(pts, i, resolution) for i in range(n)]
     for i in range(n):
         if arc_flags[i]:
             continue
-        updated = _square_diagonal_at(pts, i)
+        updated = _square_diagonal_at(pts, i, resolution)
         if updated is not None:
             return updated, True
     return pts, False
 
 
-def _regularize_poly(orig_pts: list, eps: float = 0.70, tol_deg: float = 20.0) -> list:
-    """Clean wall jitter while preserving valid long diagonals and curved/round shapes."""
-    pts = [[float(x), float(y)] for x, y in _dp_simplify_closed(orig_pts, eps=eps)]
+def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, resolution: float = 0.05) -> list:
+    """Clean wall jitter while preserving real cabinet steps, long diagonals, and curves."""
+    res = max(0.01, float(resolution))
+    eff_eps = max(0.35, min(0.85, 0.018 / res)) if eps is None else float(eps)
+    pts = [[float(x), float(y)] for x, y in _dp_simplify_closed(orig_pts, eps=eff_eps)]
     if len(pts) < 4:
         return [(int(round(x)), int(round(y))) for x, y in pts]
-    pts = _collapse_ripples(_snap_hv(pts, tol_deg), tol_deg)
+    pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
     for _ in range(12):
         if len(pts) < 4:
             break
-        pts, changed = _square_diagonals_pass(pts)
+        pts, changed = _square_diagonals_pass(pts, res)
         if not changed:
             break
-        pts = _collapse_ripples(_snap_hv(_clean_collinear(pts), tol_deg), tol_deg)
+        pts = _collapse_ripples(_snap_hv(_clean_collinear(pts), tol_deg, res), tol_deg, res)
     return [(int(round(x)), int(round(y))) for x, y in pts]

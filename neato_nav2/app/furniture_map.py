@@ -9,16 +9,7 @@ import numpy as np
 from PIL import Image
 
 
-def dilate_8(mask: np.ndarray, steps: int = 1) -> np.ndarray:
-    """8-connected binary dilation for `steps` cells."""
-    out = mask.copy()
-    for _ in range(steps):
-        p = np.pad(out, 1, constant_values=False)
-        out = (
-            p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
-            | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:] | out
-        )
-    return out
+from grid_ops import area_cells_for_m2, cells_for_m, dilate_8
 
 
 def _flood_exterior_unknown(unknown: np.ndarray) -> np.ndarray:
@@ -91,13 +82,16 @@ def _collect_component(
     return comp, touches_ext
 
 
-def extract_furniture_islands(smap: dict, min_cells: int = 20, max_cells: int = 700) -> list:
+def extract_furniture_islands(smap: dict, min_cells: int = None, max_cells: int = None) -> list:
     """Extract interior movable furniture islands from a static map dictionary."""
     occ = smap.get("occ")
     free = smap.get("free")
     if occ is None or free is None:
         return []
     h, w = int(smap["h"]), int(smap["w"])
+    res = float(smap.get("res", 0.05))
+    lo_c = area_cells_for_m2(0.05, res, min_cells=20) if min_cells is None else int(min_cells)
+    hi_c = area_cells_for_m2(1.75, res, min_cells=700) if max_cells is None else int(max_cells)
     unknown = (~occ) & (~free)
     ext_unk = _flood_exterior_unknown(unknown)
     border = np.zeros((h, w), dtype=bool)
@@ -105,7 +99,7 @@ def extract_furniture_islands(smap: dict, min_cells: int = 20, max_cells: int = 
     border[-1, :] = True
     border[:, 0] = True
     border[:, -1] = True
-    near_ext = dilate_8(ext_unk | border, 3)
+    near_ext = dilate_8(ext_unk | border, cells_for_m(0.15, res, min_cells=3))
     solid = occ | (unknown & (~ext_unk))
     vis = np.zeros((h, w), dtype=bool)
     islands = []
@@ -114,7 +108,7 @@ def extract_furniture_islands(smap: dict, min_cells: int = 20, max_cells: int = 
         if vis[r0, c0]:
             continue
         comp, touches_ext = _collect_component(solid, vis, near_ext, int(r0), int(c0))
-        if (not touches_ext) and min_cells <= len(comp) <= max_cells:
+        if (not touches_ext) and lo_c <= len(comp) <= hi_c:
             cells = np.asarray(comp, dtype=np.int32)
             islands.append({
                 "id": len(islands),
@@ -196,6 +190,17 @@ def _eval_island_pose(dr: int, dc: int, deg: float, r_cells: np.ndarray, r_bnd: 
     return (dr, dc, deg, score, nh, fc, np.column_stack([srs, scs]), np.column_stack([sbr, sbc]))
 
 
+def _scan_shift_window(r_lo, r_hi, c_lo, c_hi, step, deg, r_cells, r_bnd, hit_mask, hit_near, free_mask, structural_mask, min_nh, max_fc, orig_bnd_n, best=None):
+    for dr in range(r_lo, r_hi + 1, step):
+        for dc in range(c_lo, c_hi + 1, step):
+            if dr == 0 and dc == 0 and abs(deg) < 1e-3:
+                continue
+            cand = _eval_island_pose(dr, dc, deg, r_cells, r_bnd, hit_mask, hit_near, free_mask, structural_mask, min_nh, max_fc, orig_bnd_n=orig_bnd_n)
+            if cand is not None and (best is None or cand[3] > best[3]):
+                best = cand
+    return best
+
+
 def _search_island_angle(deg: float, cells: np.ndarray, orig_bnd: np.ndarray, cr: float, cc: float, hit_mask, hit_near, free_mask, structural_mask, max_shift: int, min_nh: int, max_fc: int):
     h, w = hit_mask.shape
     r_cells = _rotate_rc_cells(cells, cr, cc, deg, h, w)
@@ -203,14 +208,11 @@ def _search_island_angle(deg: float, cells: np.ndarray, orig_bnd: np.ndarray, cr
         return None
     r_bnd = _extract_boundary_cells(r_cells, h, w) if abs(deg) > 1e-3 else orig_bnd
     r_lo, r_hi, c_lo, c_hi = _shift_bounds(r_cells[:, 0], r_cells[:, 1], h, w, max_shift)
-    best = None
-    for dr in range(r_lo, r_hi + 1):
-        for dc in range(c_lo, c_hi + 1):
-            if dr == 0 and dc == 0 and abs(deg) < 1e-3:
-                continue
-            cand = _eval_island_pose(dr, dc, deg, r_cells, r_bnd, hit_mask, hit_near, free_mask, structural_mask, min_nh, max_fc, orig_bnd_n=len(orig_bnd))
-            if cand is not None and (best is None or cand[3] > best[3]):
-                best = cand
+    step = 2 if max_shift > 10 else 1
+    best = _scan_shift_window(r_lo, r_hi, c_lo, c_hi, step, deg, r_cells, r_bnd, hit_mask, hit_near, free_mask, structural_mask, min_nh, max_fc, len(orig_bnd))
+    if step == 2 and best is not None:
+        br0, bc0 = best[0], best[1]
+        best = _scan_shift_window(max(r_lo, br0 - 2), min(r_hi, br0 + 2), max(c_lo, bc0 - 2), min(c_hi, bc0 + 2), 1, deg, r_cells, r_bnd, hit_mask, hit_near, free_mask, structural_mask, min_nh, max_fc, len(orig_bnd), best=best)
     return best
 
 
@@ -223,6 +225,7 @@ def _match_island_pose(
     max_shift: int = 9,
     min_gain: float = 6.0,
     static_hit_counts: np.ndarray = None,
+    res: float = 0.05,
 ) -> tuple:
     """Find best rigid translation + small rotation; returns (dr, dc, deg, gain, nh, fc, new_cells, new_bnd)."""
     cells = island["cells"]
@@ -230,6 +233,7 @@ def _match_island_pose(
     if not _has_local_evidence(cells, hit_mask, free_mask, max_shift):
         return (0, 0, 0.0, 0.0, 0, 0, cells, orig_bnd)
     h, w = hit_mask.shape
+    scale = float(res) / 0.05
     rs, cs, br, bc = cells[:, 0], cells[:, 1], orig_bnd[:, 0], orig_bnd[:, 1]
     static_ok = (static_hit_counts[br, bc] >= 2) if (static_hit_counts is not None and static_hit_counts.shape == (h, w)) else False
     exact_0, near_0 = int(np.sum(hit_mask[br, bc] | static_ok)), int(np.sum(hit_near[br, bc] | static_ok))
@@ -237,14 +241,15 @@ def _match_island_pose(
     score_0 = 1.5 * near_0 + 0.5 * exact_0 - 2.5 * fc_0
     min_nh, max_fc = max(6, int(0.18 * len(br))), max(2, int(0.08 * int(island["area"])))
     best = (0, 0, 0.0, score_0, near_0, fc_0, cells, orig_bnd)
-    angles = (0.0, -15.0, -7.5, 7.5, 15.0) if int(island["area"]) <= 250 else (0.0,)
+    rot_cap = area_cells_for_m2(0.625, res, min_cells=250)
+    angles = (0.0, -15.0, -7.5, 7.5, 15.0) if int(island["area"]) <= rot_cap else (0.0,)
     cr, cc = float(np.mean(rs)), float(np.mean(cs))
     for deg in angles:
         cand = _search_island_angle(deg, cells, orig_bnd, cr, cc, hit_mask, hit_near, free_mask, structural_mask, max_shift, min_nh, max_fc)
         if cand is not None and cand[3] > best[3]:
             best = cand
     bdr, bdc, bang, bscore, bnh, bfc, bcells, bbnd = best
-    gain = float(bscore - score_0)
+    gain = float(bscore - score_0) * scale
     if not _accept_shift(bdr, bdc, bang, gain, min_gain, fc_0, len(br), bnh, near_0):
         return (0, 0, 0.0, 0.0, near_0, fc_0, cells, orig_bnd)
     return (int(bdr), int(bdc), float(bang), gain, int(bnh), int(bfc), bcells, bbnd)
@@ -297,6 +302,7 @@ def _collect_shifted_islands(
     max_shift: int = 9,
     min_gain: float = 6.0,
     static_hit_counts: np.ndarray = None,
+    res: float = 0.05,
 ) -> tuple:
     """Match non-overlapping rigid island shifts; returns (shifted, protected, shifted_occ, absorbed)."""
     shifted = []
@@ -309,7 +315,7 @@ def _collect_shifted_islands(
         r0, c0 = island["cells"][:, 0], island["cells"][:, 1]
         dr, dc, deg, gain, _, _, new_cells, new_bnd = _match_island_pose(
             island, hit_mask, hit_near, free_mask, structural_mask,
-            max_shift=max_shift, min_gain=min_gain, static_hit_counts=static_hit_counts,
+            max_shift=max_shift, min_gain=min_gain, static_hit_counts=static_hit_counts, res=res,
         )
         r1, c1 = new_cells[:, 0], new_cells[:, 1]
         moved = (dr, dc) != (0, 0) or abs(deg) > 1e-3
@@ -344,15 +350,17 @@ def reconcile_furniture_map(
     interior_clearable: np.ndarray,
     wall_clearable=None,
     wall_unk=None,
-    max_shift: int = 9,
+    max_shift: int = None,
     min_gain: float = 6.0,
     static_hit_counts: np.ndarray = None,
     live_clear_unmatched: bool = False,
 ) -> dict:
     """Reconcile static furniture islands against live log-odds without deleting or bloating."""
     h, w = int(smap["h"]), int(smap["w"])
+    res = float(smap.get("res", 0.05))
+    eff_shift = cells_for_m(0.45, res, min_cells=9) if max_shift is None else int(max_shift)
     hit_mask = log_odds >= 2.2
-    hit_near = dilate_8(hit_mask, 1)
+    hit_near = dilate_8(hit_mask, cells_for_m(0.05, res, min_cells=1))
     free_int = interior_clearable & (log_odds <= -1.8)
     free_wall = (wall_clearable & (log_odds <= -2.6)) if wall_clearable is not None else np.zeros((h, w), dtype=bool)
     free_mask = free_int | free_wall
@@ -360,7 +368,7 @@ def reconcile_furniture_map(
     out_arr = _base_array(smap)
     shifted, protected, shifted_occ, absorbed_hits = _collect_shifted_islands(
         islands, hit_mask, hit_near, free_mask, structural_mask, h, w,
-        max_shift=max_shift, min_gain=min_gain, static_hit_counts=static_hit_counts,
+        max_shift=eff_shift, min_gain=min_gain, static_hit_counts=static_hit_counts, res=res,
     )
 
     # Two-pass canonical update: clear all vacated footprints first, then paint shifted islands
@@ -456,7 +464,7 @@ def commit_furniture_updates_to_static(
     rec = reconcile_furniture_map(
         smap, islands, log_odds, structural_mask, occ_structural,
         interior_clearable, wall_clearable=wall_clearable, wall_unk=wall_unk,
-        max_shift=9, min_gain=8.0, static_hit_counts=static_hit_counts,
+        max_shift=None, min_gain=8.0, static_hit_counts=static_hit_counts,
         live_clear_unmatched=False,
     )
     shifted = rec["shifted_islands"]

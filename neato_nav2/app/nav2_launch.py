@@ -9,6 +9,7 @@ def generate_launch_description():
     params = "/app/nav2_params.yaml"
     managed_nodes = [
         "map_server",
+        "lidar_map_server",
         "filter_mask_server",
         "costmap_filter_info_server",
         "amcl",
@@ -26,6 +27,7 @@ def generate_launch_description():
             output="screen",
         ),
         Node(package="nav2_map_server", executable="map_server", name="map_server", parameters=[params], output="screen"),
+        Node(package="nav2_map_server", executable="map_server", name="lidar_map_server", parameters=[params], output="screen"),
         Node(package="nav2_map_server", executable="map_server", name="filter_mask_server", parameters=[params], output="screen"),
         Node(package="nav2_map_server", executable="costmap_filter_info_server", name="costmap_filter_info_server", parameters=[params], output="screen"),
         Node(package="nav2_amcl", executable="amcl", name="amcl", parameters=[params], output="screen"),
