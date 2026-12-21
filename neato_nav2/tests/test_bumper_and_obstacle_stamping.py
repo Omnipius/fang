@@ -90,7 +90,7 @@ class BumperAndObstacleStampingTests(unittest.TestCase):
         self.assertIsNotNone(cost_s)
         self.assertLessEqual(inf_r, 0.20)
         self.assertGreaterEqual(cost_s, 20.0)
-        self.assertIn("0.155", txt)
+        self.assertIn("0.1525", txt)
 
     def test_confirmed_bumper_cloud_publishes_single_point_without_cross_bloat(self):
         orig_pc, orig_pf = neato_driver.PointCloud2, neato_driver.PointField

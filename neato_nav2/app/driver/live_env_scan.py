@@ -26,7 +26,8 @@ class LiveEnvScanMixin:
                 arr = np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)).astype(np.uint8)
             out_arr = np.array(arr, dtype=np.uint8, copy=True)
         out_arr[self._env_added_mask] = 0
-        out_arr[self._env_cleared_mask] = 254
+        # Write 255 for explicitly ray-cleared cells so untouched static free (254) never erases legs.
+        out_arr[self._env_cleared_mask] = 255
         tmp_pgm = f"{pgm_p}.tmp.{os.getpid()}.pgm"
         Image.fromarray(out_arr, mode="L").save(tmp_pgm, format="PPM")
         os.replace(tmp_pgm, pgm_p)
@@ -67,6 +68,9 @@ class LiveEnvScanMixin:
             nv = self._env_log_odds[hr_k, hc_k] + 0.85
             static_ic = (ic_ok[keep_h] & (~free[hr_k, hc_k])) | wall_restore_ok[keep_h]
             self._env_log_odds[hr_k, hc_k] = np.where(static_ic, np.minimum(0.0, nv), nv)
+            shc = getattr(self, "_env_static_hit_counts", None)
+            if shc is not None and np.any(static_ic):
+                shc[hr_k[static_ic], hc_k[static_ic]] += 1
 
     def _ray_cells_inb(self, tx_s: float, ty_s: float, steps: np.ndarray, cs: np.ndarray, ss: np.ndarray, mask: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
         if not np.any(mask):
@@ -86,8 +90,11 @@ class LiveEnvScanMixin:
         if steps.size == 0:
             return
         fr_u, fc_u = self._ray_cells_inb(tx_s, ty_s, steps, cs, ss, steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.12), ox, oy, inv_res, h, w)
+        pinned = getattr(self, "_env_bumper_pinned", None)
         if fr_u is not None:
             decay = np.where(self._env_log_odds[fr_u, fc_u] > 0.0, 0.55, np.where(self._env_interior_clearable[fr_u, fc_u], 0.45, 0.0))
+            if pinned is not None and pinned.shape == (h, w):
+                decay = np.where(pinned[fr_u, fc_u], 0.0, decay)
             nz = decay > 0.0
             if np.any(nz):
                 self._env_log_odds[fr_u[nz], fc_u[nz]] -= decay[nz]
@@ -179,9 +186,15 @@ class LiveEnvScanMixin:
             np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
             return self._maybe_persist_live_env(smap, free, force_save)
 
-    def _stamp_pts_unlocked(self, smap: dict, pts: list, delta: float, min_dist_robot: float = 0.0) -> int:
+    def _stamp_single_pt(self, row: int, col: int, delta: float, pin_bumper: bool, pinned, h: int, w: int):
+        self._env_log_odds[row, col] = min(6.0, float(self._env_log_odds[row, col]) + delta)
+        if pin_bumper and pinned is not None and pinned.shape == (h, w):
+            pinned[row, col] = True
+
+    def _stamp_pts_unlocked(self, smap: dict, pts: list, delta: float, min_dist_robot: float = 0.0, pin_bumper: bool = False) -> int:
         h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
         free, struct_mask = smap["free"], getattr(self, "_env_structural_mask", np.zeros((h, w), dtype=bool))
+        pinned = getattr(self, "_env_bumper_pinned", None)
         rx, ry = (float(self.amcl_pose[0]), float(self.amcl_pose[1])) if min_dist_robot > 0.0 else (0.0, 0.0)
         stamped = 0
         for mx, my in pts:
@@ -189,7 +202,7 @@ class LiveEnvScanMixin:
                 continue
             col, row = int(round((float(mx) - ox) / res)), (h - 1) - int(round((float(my) - oy) / res))
             if 0 <= row < h and 0 <= col < w and free[row, col] and not struct_mask[row, col]:
-                self._env_log_odds[row, col] = min(6.0, float(self._env_log_odds[row, col]) + delta)
+                self._stamp_single_pt(row, col, delta, pin_bumper, pinned, h, w)
                 stamped += 1
         return stamped
 
@@ -202,7 +215,7 @@ class LiveEnvScanMixin:
         with (getattr(self, "_env_lock", None) or nullcontext()):
             if not self._ensure_live_env_grid(smap):
                 return
-            stamped = self._stamp_pts_unlocked(smap, pts, 2.5)
+            stamped = self._stamp_pts_unlocked(smap, pts, 2.5, pin_bumper=True)
             if stamped > 0:
                 self._commit_bumper_stamp_unlocked(smap, smap["free"], getattr(self, "_env_structural_mask", np.zeros((int(smap["h"]), int(smap["w"])), dtype=bool)), "[LIVE_ENV] Stamped confirmed bumper obstacle")
         yml_p = self._env_yaml_path()
@@ -243,7 +256,7 @@ class LiveEnvScanMixin:
         with (getattr(self, "_env_lock", None) or nullcontext()):
             if not self._ensure_live_env_grid(smap):
                 return False
-            self._stamp_pts_unlocked(smap, pts, 3.5, min_dist_robot=0.16)
+            self._stamp_pts_unlocked(smap, pts, 3.5, min_dist_robot=0.16, pin_bumper=True)
             ok = self._commit_bumper_stamp_unlocked(smap, smap["free"], self._env_structural_mask, "[LIVE_ENV] Stamped bumper obstacle in live map")
             if ok:
                 self._env_last_nav2_sync_ts = time.monotonic()
@@ -271,6 +284,7 @@ class LiveEnvScanMixin:
                         getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
                         wall_clearable=getattr(self, "_env_wall_clearable", None),
                         wall_unk=getattr(self, "_env_wall_unk", None),
+                        static_hit_counts=getattr(self, "_env_static_hit_counts", None),
                     )
                     if res.get("committed"):
                         self.get_logger().info(f"[STATIC_FURNITURE_COMMIT] {res}")
@@ -293,6 +307,7 @@ class LiveEnvScanMixin:
         env_lock = getattr(self, "_env_lock", None)
         with (env_lock if env_lock is not None else nullcontext()):
             self._env_log_odds = self._env_added_mask = self._env_cleared_mask = None
+            self._env_bumper_pinned = self._env_static_hit_counts = self._env_struct_dist_map = None
             self._env_reconciled_arr = self._env_shifted_occ = None
             self._env_base_smap = self._env_furniture_islands = None
             self._env_shifted_islands, self._env_removed_islands = [], []

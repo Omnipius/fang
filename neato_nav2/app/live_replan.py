@@ -159,18 +159,55 @@ def _group_uncleaned_arcs(edge_wps: list, tracker, radius_cells: int) -> list:
     return arcs
 
 
+def _trim_arc_actions(arc: list) -> list:
+    while arc and arc[0].get("action", "drive") in ("rotate", "reverse"):
+        arc = arc[1:]
+    while arc and arc[-1].get("action", "drive") in ("rotate", "reverse"):
+        arc = arc[:-1]
+    return arc
+
+
+def _arc_keepable(arc: list, tracker, cleaned_thresh: float, radius_cells: int) -> bool:
+    drives = [w for w in arc if w.get("action", "drive") == "drive"]
+    min_pts = 1 if any(w.get("corner") in ("inside", "outside") for w in drives) else 2
+    return len(drives) >= min_pts and segment_cleaned_fraction(drives, tracker, radius_cells=radius_cells) < cleaned_thresh
+
+
 def filter_uncleaned_edge_arcs(
     edge_wps: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.70, radius_cells: int = 1
 ) -> list:
     """Extract contiguous uncleaned drive arcs from a room edge loop, ordered nearest-first."""
     if not edge_wps or tracker is None:
         return []
-    kept = []
-    for arc in _group_uncleaned_arcs(edge_wps, tracker, radius_cells):
-        drives = [w for w in arc if w.get("action", "drive") == "drive"]
-        if len(drives) >= 2 and segment_cleaned_fraction(drives, tracker, radius_cells=radius_cells) < cleaned_thresh:
-            kept.append(arc)
+    kept = [
+        arc for raw_arc in _group_uncleaned_arcs(edge_wps, tracker, radius_cells)
+        for arc in (_trim_arc_actions(raw_arc),)
+        if _arc_keepable(arc, tracker, cleaned_thresh, radius_cells)
+    ]
     return _greedy_order_sequences(kept, cur_xy)
+
+
+def _orient_stripe_run(run: list, cur_xy: tuple) -> list:
+    """Strip stale leading stripe_turn rotate and orient run from its nearest endpoint."""
+    while run and run[0].get("action") == "rotate":
+        run = run[1:]
+    drives = [w for w in run if w.get("action", "drive") == "drive"]
+    if len(drives) < 2:
+        return run
+    d_start = math.hypot(float(drives[0]["x"]) - cur_xy[0], float(drives[0]["y"]) - cur_xy[1])
+    d_end = math.hypot(float(drives[-1]["x"]) - cur_xy[0], float(drives[-1]["y"]) - cur_xy[1])
+    if d_end + 0.15 < d_start:
+        rev = list(reversed(drives))
+        out = []
+        for i, wp in enumerate(rev):
+            nw = dict(wp)
+            if i + 1 < len(rev):
+                nw["yaw"] = round(math.atan2(float(rev[i + 1]["y"]) - float(wp["y"]), float(rev[i + 1]["x"]) - float(wp["x"])), 3)
+            elif i > 0:
+                nw["yaw"] = out[-1]["yaw"]
+            out.append(nw)
+        return out
+    return drives
 
 
 def filter_uncleaned_stripes(
@@ -191,8 +228,12 @@ def filter_uncleaned_stripes(
             kept.append(run)
     ordered = _greedy_order_sequences(kept, cur_xy)
     out = []
+    cx, cy = float(cur_xy[0]), float(cur_xy[1])
     for run in ordered:
-        out.extend(run)
+        oriented = _orient_stripe_run(run, (cx, cy))
+        if oriented:
+            out.extend(oriented)
+            cx, cy = float(oriented[-1]["x"]), float(oriented[-1]["y"])
     return out
 
 
@@ -232,11 +273,16 @@ def _cleared_in_expanded_zone(
             return 0
     rs_g, cs_g = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
     in_poly = _point_in_poly_mask(ox + cs_g * res, oy + (h - 1 - rs_g) * res, poly)
-    return int(np.sum(sub & in_poly))
+    # Include wall alcoves immediately adjacent (<=2 cells) to the polygon boundary.
+    near_poly = in_poly
+    for _ in range(2):
+        p = np.pad(near_poly, 1, constant_values=False)
+        near_poly = p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:] | near_poly
+    return int(np.sum(sub & near_poly))
 
 
 def zone_has_newly_opened_floor(
-    map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, min_cells: int = 6, tracker=None
+    map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, min_cells: int = 4, tracker=None
 ) -> bool:
     """True if live_env_pgm has >= min_cells uncleaned newly cleared cells inside zone_poly."""
     if not zone_poly or not meta or not os.path.exists(map_pgm) or not os.path.exists(live_env_pgm):

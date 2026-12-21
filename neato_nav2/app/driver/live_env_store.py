@@ -109,27 +109,31 @@ class LiveEnvStoreMixin:
 
     def _build_live_from_mem(self, smap: dict, added_m: np.ndarray, cleared_m: np.ndarray, h: int, w: int):
         shifted_occ = getattr(self, "_env_shifted_occ", None)
+        pinned = getattr(self, "_env_bumper_pinned", None)
+        pin_m = pinned if (pinned is not None and pinned.shape == (h, w)) else np.zeros((h, w), dtype=bool)
         if shifted_occ is not None and shifted_occ.shape == (h, w):
-            non_shifted = added_m & smap["free"] & (~shifted_occ)
+            non_shifted = added_m & smap["free"] & (~shifted_occ) & (~pin_m)
             added_solid = (
                 self._filter_live_added_clusters(non_shifted, min_cells=6)
-                | (added_m & shifted_occ) | (added_m & (~smap["free"]))
+                | (added_m & shifted_occ) | (added_m & (~smap["free"])) | (pin_m & smap["free"])
             )
         else:
-            added_solid = self._filter_live_added_clusters(added_m & smap["free"], min_cells=6) | (added_m & (~smap["free"]))
+            added_solid = self._filter_live_added_clusters(added_m & smap["free"] & (~pin_m), min_cells=6) | (added_m & (~smap["free"])) | (pin_m & smap["free"])
         if not (np.any(added_solid) or np.any(cleared_m)):
             return None
         rec_arr = getattr(self, "_env_reconciled_arr", None)
         if rec_arr is not None and rec_arr.shape == (h, w):
             arr_live = np.array(rec_arr, dtype=np.uint8, copy=True)
+            arr_live[pin_m & smap["free"]] = 0
+            arr_live[cleared_m & (~pin_m)] = 255
             occ_live = (arr_live < 100)
             free_live = (arr_live >= 230)
             return occ_live, free_live, arr_live
         base_arr = smap.get("arr", np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)))
         arr_live = np.array(base_arr, dtype=np.uint8, copy=True)
         arr_live[added_solid] = 0
-        arr_live[cleared_m] = 254
-        return (smap["occ"] | added_solid) & (~cleared_m), (smap["free"] & (~added_solid)) | cleared_m, arr_live
+        arr_live[cleared_m & (~pin_m)] = 255
+        return (smap["occ"] | added_solid) & (~(cleared_m & (~pin_m))), (smap["free"] & (~added_solid)) | (cleared_m & (~pin_m)), arr_live
 
     def _build_live_from_disk(self, smap: dict, pgm_p: str, h: int, w: int):
         try:
@@ -235,6 +239,8 @@ class LiveEnvStoreMixin:
                 cli_clr = getattr(self, "cli_clear_global", None)
                 if cli_clr is not None and cli_clr.service_is_ready():
                     cli_clr.call_async(ClearEntireCostmap.Request())
+                    if hasattr(self, "_publish_bumper_cloud") and getattr(self, "pub_bumper_cloud", None) is not None:
+                        self._publish_bumper_cloud()
                 self.get_logger().info(f"[LIVE_ENV] Nav2 map_server synced -> {yaml_path} (v{ver})")
         except Exception as exc:
             self.get_logger().warning(f"Nav2 live map sync failed: {exc}")
@@ -251,16 +257,24 @@ class LiveEnvStoreMixin:
     def _compute_live_env_masks(self, free: np.ndarray) -> tuple:
         """Compute live added/cleared masks using rigid island reconciliation when available."""
         base_smap, islands = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None)
+        pinned = getattr(self, "_env_bumper_pinned", None)
         if base_smap is not None and islands is not None:
             rec = reconcile_furniture_map(
                 base_smap, islands, self._env_log_odds, self._env_structural_mask,
                 getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
                 wall_clearable=getattr(self, "_env_wall_clearable", None),
                 wall_unk=getattr(self, "_env_wall_unk", None),
+                static_hit_counts=getattr(self, "_env_static_hit_counts", None),
+                live_clear_unmatched=True,
             )
             self._env_reconciled_arr, self._env_shifted_occ = rec["arr"], rec["shifted_occ"]
             self._env_shifted_islands, self._env_removed_islands = rec["shifted_islands"], rec["removed_islands"]
-            return rec["added_mask"], rec["cleared_mask"]
+            new_added, new_cleared = rec["added_mask"], rec["cleared_mask"]
+            if pinned is not None and pinned.shape == new_added.shape and np.any(pinned):
+                new_added = new_added | (pinned & free)
+                new_cleared = new_cleared & (~pinned)
+                self._env_reconciled_arr[pinned & free] = 0
+            return new_added, new_cleared
         log_odds, interior_clr = self._env_log_odds, self._env_interior_clearable
         wall_clr, occ_st, rev_unk = getattr(self, "_env_wall_clearable", None), getattr(self, "_env_occ_structural", None), getattr(self, "_env_wall_unk", None)
         cleared_int = interior_clr & (log_odds <= -2.0)
@@ -356,10 +370,13 @@ class LiveEnvStoreMixin:
             pf = np.pad(near_static_free, 1, constant_values=False)
             near_static_free = pf[:-2, 1:-1] | pf[2:, 1:-1] | pf[1:-1, :-2] | pf[1:-1, 2:] | near_static_free
         self._env_structural_mask, self._env_occ_structural = structural, occ_structural
+        self._env_struct_dist_map = self._compute_dist_map(occ_structural, float(smap.get("res", 0.05))) if np.any(occ_structural) else None
         self._env_wall_unk = unknown & (~interior_clearable)
         self._env_wall_clearable = (occ_structural | unknown) & near_static_free & (~border2) & (~interior_clearable)
         self._env_interior_clearable, self._env_near_static_free = interior_clearable, near_static_free
         self._env_log_odds, self._env_base_smap = np.zeros((h, w), dtype=np.float32), smap
+        self._env_bumper_pinned = np.zeros((h, w), dtype=bool)
+        self._env_static_hit_counts = np.zeros((h, w), dtype=np.int32)
         self._env_furniture_islands = extract_furniture_islands(smap)
         self._env_reconciled_arr, self._env_shifted_occ = None, np.zeros((h, w), dtype=bool)
         self._env_shifted_islands, self._env_removed_islands = [], []

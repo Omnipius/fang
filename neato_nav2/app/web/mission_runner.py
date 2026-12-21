@@ -61,7 +61,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self.cancel_ev.set()
         self.mgr.cancel_nav()
         with self.lock:
-            if self.state == "running":
+            if self.state in ("running", "recharging"):
                 self.state, self.message = "stopping", "Stopping clean mission..."
         if self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()

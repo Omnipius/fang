@@ -131,10 +131,10 @@ class VirtualEspController:
             _wrap_angle(self.tf_yaw + oth),
         )
 
-    def _edge_wall_control(self, psi_wall: float, wall_aligned: bool, along_rem: float, d_goal: float, herr: float, cte: float, vt: float, wt: float) -> tuple:
+    def _edge_wall_control(self, psi_wall: float, wall_aligned: bool, along_rem: float, d_goal: float, herr: float, cte: float, vt: float, wt: float, mid_goal: bool = False) -> tuple:
         fit = analyze_lds_wall(self, psi_wall, along_rem, d_goal)
         t_front = self.cfg.turret_to_front_m
-        approaching = along_rem <= 0.16 or d_goal <= 0.16 or fit["front_box_x"] <= (t_front + 0.15)
+        approaching = (not mid_goal and (along_rem <= 0.16 or d_goal <= 0.16)) or fit["front_box_x"] <= (t_front + 0.15)
         in_straight = (not approaching) and d_goal > 0.07 and abs(herr) < 0.55 and abs(psi_wall) < 0.65 and fit["front_box_x"] > (t_front + 0.045)
         ctx = {"psi_wall": psi_wall, "wall_aligned": wall_aligned, "along_rem": along_rem, "cte": cte, "approaching_corner": approaching, "in_straight": in_straight}
         return edge_wall_control_modern(self, fit, ctx, vt, wt)
@@ -145,8 +145,8 @@ class VirtualEspController:
             return 0.08
         return 0.020 if self.motion_profile == "edge" else 0.040
 
-    def _goal_reached(self, d_goal: float, edge_wall_leg: bool, wall_aligned: bool, along_rem: float, lat_err: float, has_yaw: bool) -> bool:
-        if edge_wall_leg and wall_aligned and along_rem <= 0.012 and abs(lat_err) <= 0.18 and d_goal <= 0.22:
+    def _goal_reached(self, d_goal: float, edge_wall_leg: bool, wall_aligned: bool, along_rem: float, lat_err: float, has_yaw: bool, mid_goal: bool = False) -> bool:
+        if (not mid_goal) and edge_wall_leg and wall_aligned and along_rem <= 0.012 and abs(lat_err) <= 0.07 and d_goal <= 0.12:
             return True
         return d_goal < self._arrive_radius(has_yaw)
 
@@ -193,17 +193,22 @@ class VirtualEspController:
                         min_clr = d
         return min_clr
 
-    def compute_path_cmd(self, pts: list, final_yaw: float, has_yaw: bool) -> tuple:
+    def compute_path_cmd(self, pts: list, final_yaw: float, has_yaw: bool, mid_goal: bool = False) -> tuple:
         """Compute one ESP32 MODE_PATH tick (reached, vt, wt)."""
         mx, my, mth = self.est_pose()
         gx, gy = float(pts[-1][0]), float(pts[-1][1])
         d_goal = math.hypot(gx - mx, gy - my)
         edge_wall_leg = self.motion_profile == "edge" and not has_yaw
-        psi_wall = _wrap_angle(mth - final_yaw)
+        seg_ref_yaw = final_yaw
+        if len(pts) >= 2:
+            dx_s, dy_s = float(pts[1][0]) - float(pts[0][0]), float(pts[1][1]) - float(pts[0][1])
+            if math.hypot(dx_s, dy_s) > 0.05:
+                seg_ref_yaw = math.atan2(dy_s, dx_s)
+        psi_wall = _wrap_angle(mth - seg_ref_yaw)
         wall_aligned = abs(psi_wall) < 0.55
         fx_w, fy_w = math.cos(final_yaw), math.sin(final_yaw)
         along_rem, lat_err = (gx - mx) * fx_w + (gy - my) * fy_w, -(gx - mx) * fy_w + (gy - my) * fx_w
-        if self._goal_reached(d_goal, edge_wall_leg, wall_aligned, along_rem, lat_err, has_yaw):
+        if self._goal_reached(d_goal, edge_wall_leg, wall_aligned, along_rem, lat_err, has_yaw, mid_goal=mid_goal):
             self.rotating_in_place = False
             return True, 0.0, 0.0
         is_clean = self.motion_profile in ("clean", "edge")
@@ -215,10 +220,10 @@ class VirtualEspController:
         self._update_rotate_state(edge_wall_leg and wall_aligned and -0.05 < along_rem <= 0.22 and abs(lat_err) <= 0.22, herr)
         if self.rotating_in_place:
             return self._rotate_in_place_cmd(herr, is_clean)
-        vt, wt = self._compute_drive_cmd(lx, ly, d_goal, cte, is_clean)
+        vt, wt = self._compute_drive_cmd(lx, ly, d_goal, cte, is_clean, mid_goal=mid_goal)
         if self.motion_profile == "edge":
             self._tick_edge_hold()
-            vt, wt = self._edge_wall_control(psi_wall, wall_aligned, along_rem, d_goal, herr, cte, vt, wt)
+            vt, wt = self._edge_wall_control(psi_wall, wall_aligned, along_rem, d_goal, herr, cte, vt, wt, mid_goal=mid_goal)
         vt, wt = self._apply_graze_override(vt, wt)
         return False, vt, wt
 
@@ -228,13 +233,13 @@ class VirtualEspController:
         mag = clamp(0.85 * abs(herr), 0.07, 0.34 if is_clean else 0.40)
         return False, 0.0, (mag if herr >= 0.0 else -mag)
 
-    def _compute_drive_cmd(self, lx: float, ly: float, d_goal: float, cte: float, is_clean: bool) -> tuple:
+    def _compute_drive_cmd(self, lx: float, ly: float, d_goal: float, cte: float, is_clean: bool, mid_goal: bool = False) -> tuple:
         prof_max_v = 0.12 if self.motion_profile == "edge" else (0.14 if self.motion_profile == "clean" else 0.22)
         l_eff = max(0.16, math.hypot(lx, ly))
         kappa = (2.0 * ly) / (l_eff * l_eff)
         vt = prof_max_v / (1.0 + 1.8 * abs(kappa) + 1.5 * max(0.0, cte - 0.06))
         min_v = 0.035 if d_goal < 0.25 else 0.06
-        if d_goal < 0.55:
+        if (not mid_goal and d_goal < 0.55) or (mid_goal and d_goal < 0.25):
             vt = min(vt, max(min_v, 0.34 * d_goal + 0.020))
         vt = clamp(vt, min_v, prof_max_v)
         max_w = 0.40 if is_clean else 0.50

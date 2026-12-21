@@ -39,6 +39,7 @@ from planner.live_map_prep import (
 from planner.pocket_planner import _plan_pocket_stripes, _stamp_segment
 from planner.ring_cleaner import (
     _extract_edge_loop,
+    _extract_edge_loops,
     _extract_furniture_loops,
     _find_edge_entry,
     _rotate_closed_loop,
@@ -239,8 +240,9 @@ def _compute_pocket_nav(perimeter_pass: bool, edge_cleanable: np.ndarray, cleana
 
 def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict) -> list:
     raw_world = _annotate_edge_corners(_to_world_wps(pts, ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]), ctx["inside_backup_m"], ctx["outside_backup_max_m"])
-    expanded = _expand_kinematic_edge_waypoints(raw_world, z_obs_dist, ctx["solid_obs"], ctx["edge_safe"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["kin"])
-    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=ctx["edge_safe"], res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"])
+    nav_mask = ctx["edge_safe_rect"]
+    expanded = _expand_kinematic_edge_waypoints(raw_world, z_obs_dist, ctx["solid_obs"], nav_mask, ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["kin"])
+    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=nav_mask, res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"])
 
 
 def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
@@ -258,15 +260,24 @@ def _plan_zone_loops(z: dict, z_mask, edge_cleanable, cur_rc: tuple, ctx: dict) 
     if not (ctx["perimeter_pass"] and np.any(edge_cleanable)):
         return [], None, [], cur_rc
     h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
-    edge_loop = _extract_edge_loop(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], dist_map=_dijkstra_dist_map(ctx["edge_safe"], cur_rc))
-    z_edge, edge_entry = [], None
-    if edge_loop:
+    dmap = _dijkstra_dist_map(ctx["edge_safe_rect"], cur_rc)
+    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], dist_map=dmap)
+    z_edge, edge_entry, extra_pockets = [], None, []
+    if edge_loops:
+        edge_loop = edge_loops[0]
         z_edge = [(float(pr), float(pc), z["id"], z["name"], "edge") for pr, pc in edge_loop]
         edge_entry = _find_edge_entry(edge_loop, ctx["wall_occ"], (ox + cur_rc[1] * res, oy + (h - 1 - cur_rc[0]) * res), res, ox, oy, h, ctx["w"])
         cur_rc = (edge_loop[-1][0], edge_loop[-1][1])
-    raw_fl = _extract_furniture_loops(edge_cleanable, z_mask, res, inside_shift_cells=ctx["inside_shift_cells"], min_area_m2=0.10)
+        for sec in edge_loops[1:]:
+            if len(sec) >= 4 and _loop_perimeter_m(sec, res) >= 0.8:
+                extra_pockets.append(sec)
+    raw_fl = extra_pockets + _extract_furniture_loops(edge_cleanable, z_mask, res, inside_shift_cells=ctx["inside_shift_cells"], min_area_m2=0.10)
     floops, cur_rc = _order_furniture_loops(raw_fl, z, z_mask, cur_rc, ctx)
     return z_edge, edge_entry, floops, cur_rc
+
+
+def _loop_perimeter_m(loop_rc: list, res: float) -> float:
+    return sum(math.hypot(loop_rc[i][0] - loop_rc[i - 1][0], loop_rc[i][1] - loop_rc[i - 1][1]) for i in range(1, len(loop_rc))) * res
 
 
 def _stamp_loops_and_runs(covered: np.ndarray, ordered_runs: list, loops: list):
@@ -275,6 +286,19 @@ def _stamp_loops_and_runs(covered: np.ndarray, ordered_runs: list, loops: list):
     for loop in loops:
         for i in range(len(loop) - 1):
             _stamp_segment(covered, (loop[i][0], loop[i][1]), (loop[i + 1][0], loop[i + 1][1]), brush_r=2.5)
+
+
+def _build_stripe_pts(ordered_runs: list, z: dict, ctx: dict) -> list:
+    z_stripe_pts = []
+    prev_end = None
+    jump_lim = max(22.0, 1.85 * ctx["lane_step"])
+    for ri, (a_pt, b_pt) in enumerate(ordered_runs):
+        need_transit = prev_end is not None and (math.hypot(a_pt[0] - prev_end[0], a_pt[1] - prev_end[1]) > jump_lim or not _line_clear_on_mask(ctx["safe"], prev_end, a_pt))
+        start_ph = "transit_stripe" if need_transit else "stripe"
+        z_stripe_pts.append((a_pt[0], a_pt[1], z["id"], z["name"], start_ph, ri))
+        z_stripe_pts.append((b_pt[0], b_pt[1], z["id"], z["name"], "stripe", ri))
+        prev_end = b_pt
+    return z_stripe_pts
 
 
 def _plan_zone_sweeps(z: dict, cleanable, edge_cleanable, stripe_cleanable, z_edge, floops, cur_rc: tuple, ctx: dict) -> tuple:
@@ -294,16 +318,7 @@ def _plan_zone_sweeps(z: dict, cleanable, edge_cleanable, stripe_cleanable, z_ed
         sweep_info["num_runs"] += len(pocket_runs)
         sweep_info["u_turns"] += len(pocket_runs) if ordered_runs else max(0, len(pocket_runs) - 1)
         ordered_runs.extend(pocket_runs)
-    z_stripe_pts = []
-    prev_end = None
-    for ri, (a_pt, b_pt) in enumerate(ordered_runs):
-        if prev_end is not None:
-            jump_cells = math.hypot(a_pt[0] - prev_end[0], a_pt[1] - prev_end[1])
-            if jump_cells > max(22.0, 1.85 * ctx["lane_step"]) or not _line_clear_on_mask(ctx["safe"], prev_end, a_pt):
-                z_stripe_pts.append((a_pt[0], a_pt[1], z["id"], z["name"], "transit_stripe", ri))
-        z_stripe_pts.append((a_pt[0], a_pt[1], z["id"], z["name"], "stripe", ri))
-        z_stripe_pts.append((b_pt[0], b_pt[1], z["id"], z["name"], "stripe", ri))
-        prev_end = b_pt
+    z_stripe_pts = _build_stripe_pts(ordered_runs, z, ctx)
     return z_stripe_pts, sweep_info, (z_stripe_pts[-1][:2] if z_stripe_pts else cur_rc)
 
 

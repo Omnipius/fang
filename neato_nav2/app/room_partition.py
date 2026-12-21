@@ -244,7 +244,7 @@ def _build_room_objects(label_grid: np.ndarray, large_count: int, meta: dict) ->
         if not polys:
             continue
         polys.sort(key=len, reverse=True)
-        world_poly = [_rc2w(py, px, h, ox, oy, res) for px, py in _dp_simplify_closed(polys[0], eps=0.9)]
+        world_poly = [_rc2w(py - 0.5, px - 0.5, h, ox, oy, res) for px, py in _dp_simplify_closed(polys[0], eps=0.5)]
         if len(world_poly) >= 3:
             objs.append({
                 "mask": mask,

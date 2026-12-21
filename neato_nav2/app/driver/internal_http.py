@@ -86,6 +86,7 @@ def _handle_post(node, path: str, body: dict):
             float(body["x"]), float(body["y"]), float(body.get("yaw", 0.0)),
             bool(body.get("has_yaw", "yaw" in body)), body.get("id"),
             line_start=body.get("line_start"), via_points=body.get("via_points"),
+            mid_goal=bool(body.get("mid_goal", False)),
         ),
         "/internal/cancel_nav": lambda: (node.cancel_active_goal(), {"success": True, "message": "Cancelled"})[1],
         "/internal/initialpose": lambda: node.publish_initial_pose(float(body.get("x", 0.0)), float(body.get("y", 0.0)), float(body.get("yaw", 0.0))),

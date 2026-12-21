@@ -85,7 +85,7 @@ global_costmap:
       publish_frequency: 0.0
       global_frame: "map"
       robot_base_frame: "base_link"
-      footprint: "[[0.155, 0.160], [0.155, -0.160], [0.0, -0.160], [-0.078, -0.135], [-0.135, -0.078], [-0.155, 0.0], [-0.135, 0.078], [-0.078, 0.135], [0.0, 0.160]]"
+      footprint: "[[0.1525, 0.168], [0.1525, -0.168], [0.0, -0.168], [-0.092, -0.159], [-0.159, -0.092], [-0.184, 0.0], [-0.159, 0.092], [-0.092, 0.159], [0.0, 0.168]]"
       resolution: 0.05
       track_unknown_space: true
       transform_tolerance: 1.0
@@ -118,7 +118,7 @@ global_costmap:
           topic: "/bumper_obstacles"
           data_type: "PointCloud2"
           marking: true
-          clearing: false
+          clearing: true
           min_obstacle_height: -0.5
           max_obstacle_height: 2.0
           obstacle_max_range: 25.0
@@ -126,7 +126,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 35.0
-        inflation_radius: 0.175
+        inflation_radius: 0.195
       keepout_filter:
         plugin: "nav2_costmap_2d::KeepoutFilter"
         enabled: true

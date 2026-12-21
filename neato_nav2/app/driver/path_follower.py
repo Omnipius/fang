@@ -52,6 +52,8 @@ class PathFollowerMixin:
             t.join(timeout=3.0)
             st = st_holder["st"]
             self.nav_state = f"done:{st}"
+            if hasattr(self, "_notify_motion"):
+                self._notify_motion()
         if goal_handle.is_cancel_requested or st == GoalStatus.STATUS_CANCELED:
             goal_handle.canceled()
         elif st == GoalStatus.STATUS_SUCCEEDED:
@@ -60,12 +62,14 @@ class PathFollowerMixin:
             goal_handle.abort()
         return res
 
-    def _init_path_state(self, x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal):
+    def _init_path_state(self, x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal: bool = False):
         now = time.monotonic()
         dist_start = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
-        eff_timeout = max(float(timeout_s), min(420.0, dist_start * 20.0 + 90.0)) if self.motion_profile not in ("clean", "edge") else float(timeout_s)
+        path_len = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1])) for a, b in zip(pts[:-1], pts[1:])) if pts and len(pts) >= 2 else dist_start
+        scaled_t = max(45.0, path_len / 0.05 + 30.0)
+        eff_timeout = max(float(timeout_s), min(420.0, dist_start * 20.0 + 90.0)) if self.motion_profile not in ("clean", "edge") else max(float(timeout_s), min(300.0, scaled_t))
         return {
-            "x": x, "y": y, "yaw": yaw, "has_yaw": has_yaw, "allow_goal_nudge": allow_goal_nudge, "ls_xy": ls_xy,
+            "x": x, "y": y, "yaw": yaw, "has_yaw": has_yaw, "mid_goal": bool(mid_goal), "allow_goal_nudge": allow_goal_nudge, "ls_xy": ls_xy,
             "pts": pts, "pts_is_ideal_line": pts_is_ideal, "eff_timeout": eff_timeout,
             "deadline": now + eff_timeout, "last_ka_ts": now, "last_roam_hint_ts": 0.0,
             "recoveries": 0, "max_recoveries": 12 if self.motion_profile in ("edge", "clean") else 10,
@@ -98,14 +102,15 @@ class PathFollowerMixin:
         is_ideal = bool(pts)
         if not pts:
             pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
-            self._maybe_warn_edge_detour(pts, x, y, ls_xy, "Initial Nav2 plan exceeds ideal corridor for edge wp")
+            # Never skip a reachable original waypoint just because the detour is wide.
+            self._edge_detour_ok_or_reject(pts, x, y, ls_xy, "Initial Nav2 plan exceeds ideal corridor for edge wp")
         return pts, is_ideal
 
     def _uart_fault_due(self, now_m: float) -> bool:
         if self.uart_fault_ev.is_set():
             return True
         last_t = getattr(self, "_last_telem_ts", 0.0)
-        return last_t > 0 and (now_m - last_t) > 15.0 and self.esp_mode in (1, 6)
+        return last_t > 0 and (now_m - last_t) > 15.0 and self.esp_mode == 1
 
     def _drift_pause_due(self, ps: dict, now: float) -> bool:
         if ps["drift_fixes"] >= 3 or (now - ps["last_drift_fix_ts"]) < 10.0:
@@ -201,10 +206,17 @@ class PathFollowerMixin:
         for ev in evs:
             ev.clear()
 
+    def _send_goal_path(self, pts: list, yaw: float, has_yaw: bool, mid_goal: bool):
+        if mid_goal:
+            self._send_path_to_esp(pts, yaw, has_yaw, mid_goal=True)
+        else:
+            self._send_path_to_esp(pts, yaw, has_yaw)
+
     def execute_path_goal(
         self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False,
         timeout_s: float = 120.0, allow_goal_nudge: bool = True,
-        line_start: list = None, via_points: list = None,
+        line_start: list = None, via_points: list = None, mid_goal: bool = False,
+        goal_gen: int = None,
     ) -> int:
         if not (self.engaged and self.auto_mode and self.sock):
             return GoalStatus.STATUS_ABORTED
@@ -212,29 +224,38 @@ class PathFollowerMixin:
         self._clear_goal_events((self.goal_cancel_ev, self.reached_ev, self.bumper_ev, self.obstacle_ev, self.snag_ev, self.stalled_ev))
         ls_xy = (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
         pts, pts_is_ideal = self._plan_initial_goal_pts(x, y, yaw, allow_goal_nudge, ls_xy, via_points)
+        if goal_gen is not None and int(getattr(self, "_goal_gen", 0)) != goal_gen:
+            return GoalStatus.STATUS_CANCELED
         if not pts:
             self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"
             self.get_logger().warning(self.last_error)
             return GoalStatus.STATUS_ABORTED
         self._clear_goal_events((self.stalled_ev, self.bumper_ev, self.obstacle_ev))
-        self._send_path_to_esp(pts, yaw, has_yaw)
-        ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal)
+        self._send_goal_path(pts, yaw, has_yaw, mid_goal)
+        ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal=mid_goal)
         return self._run_path_wait_loop(ps, lambda: self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
 
-    def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None) -> dict:
+    def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None, mid_goal: bool = False) -> dict:
         if not self.engaged or not self.auto_mode or not self.sock:
             return {"success": False, "message": "Engage robot first"}
         gid = goal_id or f"g_{int(time.monotonic() * 1000)}"
-        self.cancel_active_goal()
+        t_prev = getattr(self, "goal_thread", None)
+        if t_prev and t_prev.is_alive():
+            self.cancel_active_goal()
         with self.goal_lock:
+            gen = int(getattr(self, "_goal_gen", 0)) + 1
+            self._goal_gen = gen
             self.active_goal_id, self.nav_state = gid, "navigating"
             self.goal_cancel_ev.clear()
 
             def runner():
-                st = self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points)
-                self.active_nav_path = []
-                if self.active_goal_id == gid:
-                    self.nav_state = f"done:{st}"
+                st = self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen)
+                if int(getattr(self, "_goal_gen", 0)) == gen:
+                    self.active_nav_path = []
+                    if self.active_goal_id == gid:
+                        self.nav_state = f"done:{st}"
+                        if hasattr(self, "_notify_motion"):
+                            self._notify_motion()
 
             self.goal_thread = threading.Thread(target=runner, daemon=True)
             self.goal_thread.start()

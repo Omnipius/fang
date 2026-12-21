@@ -175,14 +175,17 @@ class MotionPrimitivesMixin:
             front_min = self._front_min_lidar()
             pre_front_gap = max(0.0, front_min - t_front) if front_min < 5.0 else 0.020
             creep = front_min - (t_front + max(0.008, float(target_gap_m)))
-            if not (0.012 <= creep <= 0.100):
-                rec_back_m = max(0.035, min(0.088, (corner_r + 0.008) - (d_front_x + pre_front_gap)))
+            if creep < 0.012:
+                raw_back = (corner_r + 0.008) - (d_front_x + pre_front_gap)
+                rec_back_m = 0.0 if raw_back <= 0.0 else max(0.035, min(0.088, raw_back))
                 return {
                     "success": True, "crept_m": 0.0, "front_min": round(front_min, 3),
                     "front_gap_m": round(pre_front_gap, 4), "recommended_back_m": round(rec_back_m, 3),
                     "status": "already_close",
                 }
-            return self._do_corner_creep_drive(min(float(max_creep_m), creep), pre_front_gap, t_front, d_front_x, corner_r)
+            # When >10cm short (e.g. early wall-stop), creep safely up to 16cm instead of returning already_close.
+            eff_cap = min(0.160, creep) if creep > 0.100 else min(float(max_creep_m), creep)
+            return self._do_corner_creep_drive(eff_cap, pre_front_gap, t_front, d_front_x, corner_r)
         finally:
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False
@@ -204,7 +207,8 @@ class MotionPrimitivesMixin:
             post_min = self._front_min_lidar()
             if post_min < 9.0:
                 post_front_gap = max(0.0, post_min - t_front)
-        rec_back_m = max(0.035, min(0.088, (corner_r + 0.008) - (d_front_x + post_front_gap)))
+        raw_back = (corner_r + 0.008) - (d_front_x + post_front_gap)
+        rec_back_m = 0.0 if raw_back <= 0.0 else max(0.035, min(0.088, raw_back))
         return {
             "success": st_c not in ("cancelled", "fault"), "crept_m": round(crept_m, 3),
             "front_gap_m": round(post_front_gap, 4), "recommended_back_m": round(rec_back_m, 3),

@@ -243,6 +243,18 @@ def _scale_poly_2x(poly: list) -> list:
     return [(int(round(px * 2)), int(round(py * 2))) for px, py in poly]
 
 
+def _denoise_preserve_corners(mask: np.ndarray) -> np.ndarray:
+    """Remove isolated 1-pixel protrusions (<=1 cardinal neighbor) without beveling 90-deg corners."""
+    p = np.pad(mask, 1, mode="constant", constant_values=False)
+    n4 = (
+        p[:-2, 1:-1].astype(np.uint8)
+        + p[2:, 1:-1].astype(np.uint8)
+        + p[1:-1, :-2].astype(np.uint8)
+        + p[1:-1, 2:].astype(np.uint8)
+    )
+    return mask & (n4 >= 2)
+
+
 def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray) -> tuple:
     # Rasterize pixel-corner polygons at 2x scale and sample odd indices (cell centers) to avoid +1 px SE shift/bloat.
     clean_im = Image.new("L", (w * 2, h * 2), 205)
@@ -255,7 +267,12 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
             draw.polygon(_scale_poly_2x(sfp), fill=205)
     nav_arr = np.array(clean_im, dtype=np.uint8)[1::2, 1::2].copy()
     nav_free = nav_arr == 254
-    nav_arr[(~nav_free) & _morph(nav_free, 1, False, True)] = 0
+    p8 = np.pad(nav_free, 1, mode="constant", constant_values=False)
+    dil8 = (
+        p8[:-2, 1:-1] | p8[2:, 1:-1] | p8[1:-1, :-2] | p8[1:-1, 2:]
+        | p8[:-2, :-2] | p8[:-2, 2:] | p8[2:, :-2] | p8[2:, 2:]
+    )
+    nav_arr[(~nav_free) & dil8] = 0
     display_arr = nav_arr.copy()
     display_arr[legs_mask & nav_free] = 0
     return nav_arr, display_arr, int(np.count_nonzero(nav_free))
@@ -275,7 +292,7 @@ def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tup
     main_free = _largest_free_component(free)
     ext = _flood_exterior(main_free)
     floor_env = _morph(_morph(~ext, 1, False, True), 1, False, False)
-    floor_env = _morph(_morph(floor_env, 1, True, False), 1, True, True)
+    floor_env = _denoise_preserve_corners(floor_env)
     env_polys0 = _trace_boundary_polygons(floor_env)
     if not env_polys0:
         return arr.copy(), arr.copy(), base_stats

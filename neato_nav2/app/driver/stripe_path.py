@@ -173,13 +173,16 @@ class StripePathMixin:
                 in_live_obs = self._mask_has_within_radius(filt, row, col, h, w, rad)
         return (d_m, in_live_obs)
 
-    @staticmethod
-    def _hit_is_static_wall(smap, hx: float, hy: float, wall_ignore_m: float) -> bool:
+    def _hit_is_static_wall(self, smap, hx: float, hy: float, wall_ignore_m: float) -> bool:
         if smap is None:
             return False
+        # Prefer structural wall distance map so shifted movable furniture still triggers avoidance.
+        dmap = getattr(self, "_env_struct_dist_map", None)
+        if dmap is None or dmap.shape != (smap["h"], smap["w"]):
+            dmap = smap["dist_map"]
         col = int(round((hx - smap["ox"]) / float(smap["res"])))
         row = (smap["h"] - 1) - int(round((hy - smap["oy"]) / float(smap["res"])))
-        return 0 <= row < smap["h"] and 0 <= col < smap["w"] and float(smap["dist_map"][row, col]) < wall_ignore_m
+        return 0 <= row < smap["h"] and 0 <= col < smap["w"] and float(dmap[row, col]) < wall_ignore_m
 
     def _non_wall_scan_hits(self, rx: float, ry: float, rth: float) -> list:
         smap = self._load_static_map()
@@ -275,12 +278,13 @@ class StripePathMixin:
                 dead_center = dead_center or res[1]
         return (True, min_s, hit_count) if (hit_count >= 4 or (dead_center and hit_count >= 2)) else (False, 0.0, 0)
 
-    def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool):
+    def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool, mid_goal: bool = False):
         self.active_nav_path = [[round(float(px), 3), round(float(py), 3)] for px, py in pts]
         pts_str = " ".join(f"{px:.3f},{py:.3f}" for px, py in pts)
-        cmd = f"#PATH {1 if has_yaw else 0} {final_yaw:.4f} {pts_str}"
+        flags = (1 if has_yaw else 0) | (2 if mid_goal else 0)
+        cmd = f"#PATH {flags} {final_yaw:.4f} {pts_str}"
         ok = self._send_line(cmd)
-        self.get_logger().info(f"Sent #PATH ({len(pts)} pts, ok={ok}, yaw={has_yaw}:{final_yaw:.2f}): {cmd[:140]}")
+        self.get_logger().info(f"Sent #PATH ({len(pts)} pts, ok={ok}, yaw={has_yaw}:{final_yaw:.2f}, mid={mid_goal}): {cmd[:140]}")
 
     def _plan_aborted(self) -> bool:
         return bool(self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
@@ -351,7 +355,7 @@ class StripePathMixin:
         if pts or self._plan_aborted():
             return pts
         self.get_logger().info("Plan recovery tier 1: clearing costmaps & refreshing scan")
-        self._clear_costmaps(drop_nearby_confirmed_m=0.30)
+        self._clear_costmaps(keep_bumpers=True, drop_nearby_confirmed_m=0.0)
         self._wait_fresh_scan(timeout=2.5)
         pts = self._compute_global_path(x, y, yaw)
         if pts or self._plan_aborted():

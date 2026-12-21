@@ -173,8 +173,12 @@ class BumperSensorsMixin:
     @staticmethod
     def _d_chassis_clr(px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float) -> float:
         if px >= rear_cx:
-            dx, dy = px - d_front_x, abs(py) - d_half_w
-            return max(dx, dy) if (dx <= 0.0 and dy <= 0.0) else math.hypot(max(0.0, dx), max(0.0, dy))
+            # Match the 18mm front corner fillet used by firmware & corner creep.
+            r_fil = 0.018
+            dx = px - (d_front_x - r_fil)
+            dy = abs(py) - (d_half_w - r_fil)
+            base = max(dx, dy) if (dx <= 0.0 and dy <= 0.0) else math.hypot(max(0.0, dx), max(0.0, dy))
+            return base - r_fil
         return math.hypot(px - rear_cx, py) - d_half_w
 
     def _front_corner_tight(self, thresh_m: float = 0.260, turn_rad: float = 0.0) -> bool:
@@ -182,8 +186,8 @@ class BumperSensorsMixin:
         ranges = self.last_ranges
         lx_off, ly_off = self._laser_offset()
         d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
-        d_half_w = float(self.kinematics.get("d_half_w", 0.165))
-        d_rear_r = float(self.kinematics.get("d_rear_r", 0.175))
+        d_half_w = float(self.kinematics.get("d_half_w", 0.1680))
+        d_rear_r = float(self.kinematics.get("d_rear_r", 0.1836))
         rear_cx = min(0.0, -(d_rear_r - d_half_w))
         if abs(float(turn_rad)) > 0.05:
             return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad))

@@ -53,8 +53,13 @@ class MissionHelpersMixin:
         if (now_m - self._cleaned_streak_ts) >= 4.0 and math.hypot(px - self._cleaned_streak_xy[0], py - self._cleaned_streak_xy[1]) >= 0.50:
             self._set_clean_motors(False, vacuum, brush, reason="traversing already-cleaned floor")
 
-    def _update_eco_motors(self, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool):
-        if not tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy):
+    def _update_eco_motors(self, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool, chain_wps: list = None):
+        if chain_wps and len(chain_wps) > 1:
+            rem_cleaned = all(tracker.is_segment_cleaned(float(a["x"]), float(a["y"]), float(b["x"]), float(b["y"])) for a, b in zip(chain_wps[:-1], chain_wps[1:]))
+            ahead_cleaned = rem_cleaned and tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy)
+        else:
+            ahead_cleaned = tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy)
+        if not ahead_cleaned:
             self._reset_cleaned_streak()
             if not self._motors_desired_on:
                 self._set_clean_motors(True, vacuum, brush, reason="approaching uncleaned floor")
@@ -68,14 +73,14 @@ class MissionHelpersMixin:
             return bool(allow_eco)
         return int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100
 
-    def _track_nav_pose(self, tracker, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool, goal_xy):
+    def _track_nav_pose(self, tracker, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, chain_wps: list = None):
         if tracker is None or not pose or len(pose) < 3:
             return
         self._record_tracker_from_status(tracker, s, self._is_cleaning_active(s, allow_eco, vacuum, brush))
         if allow_eco and (vacuum or brush):
-            self._update_eco_motors(tracker, float(pose[0]), float(pose[1]), float(pose[2]), goal_xy, vacuum, brush)
+            self._update_eco_motors(tracker, float(pose[0]), float(pose[1]), float(pose[2]), goal_xy, vacuum, brush, chain_wps=chain_wps)
 
-    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float):
+    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float, chain_wps: list = None):
         if self.cancel_ev.is_set():
             return "cancelled", last_xy, last_ts
         live = self.mgr.get_live_state(force=True)
@@ -86,13 +91,14 @@ class MissionHelpersMixin:
         last_xy, last_ts = self._update_progress_xy(pose, last_xy, last_ts)
         if self._motors_desired_on and (vacuum or brush):
             self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
-        self._track_nav_pose(tracker, s, pose, allow_eco, vacuum, brush, goal_xy)
+        self._track_nav_pose(tracker, s, pose, allow_eco, vacuum, brush, goal_xy, chain_wps=chain_wps)
         st = str(live["nav_state"])
         return (st if (st.startswith("done:") or st == "cancelled") else None), last_xy, last_ts
 
     def _wait_nav_done(
         self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False,
         vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0,
+        chain_wps: list = None,
     ) -> str:
         start_ts = time.monotonic()
         deadline = start_ts + timeout_s
@@ -108,7 +114,7 @@ class MissionHelpersMixin:
                     if hasattr(self.mgr, "cancel_nav"):
                         self.mgr.cancel_nav()
                     return "timeout"
-            done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts)
+            done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts, chain_wps=chain_wps)
             if done is not None:
                 return done
             if wait_fn is not None:
@@ -211,7 +217,14 @@ class MissionHelpersMixin:
         self._reset_cleaned_streak()
         self.mgr.get_logger().info(f"[CLEAN_ECO] Motors ON ({reason})")
 
-    def _motors_turn_off(self, reason: str, force: bool, now: float):
+    def _update_eco_timer_off(self, now: float, count_eco: bool):
+        if count_eco:
+            self._eco_off_since = now if self._eco_off_since is None else self._eco_off_since
+        elif self._eco_off_since is not None:
+            self._eco_off_s += max(0.0, now - self._eco_off_since)
+            self._eco_off_since = None
+
+    def _motors_turn_off(self, reason: str, force: bool, now: float, count_eco: bool = True):
         if not force and (not self._motors_desired_on or (self._motors_last_change_ts > 0.0 and (now - self._motors_last_change_ts) < 15.0)):
             return
         was_on = self._motors_desired_on
@@ -222,13 +235,13 @@ class MissionHelpersMixin:
         except Exception:
             pass
         if was_on or force:
-            self._eco_off_since = now if self._eco_off_since is None else self._eco_off_since
+            self._update_eco_timer_off(now, count_eco)
             self._motors_desired_on, self._motors_last_change_ts = False, now
             self._reset_cleaned_streak()
             if was_on:
                 self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
 
-    def _set_clean_motors(self, want_on: bool, vacuum: bool, brush: bool, reason: str = "", force: bool = False):
+    def _set_clean_motors(self, want_on: bool, vacuum: bool, brush: bool, reason: str = "", force: bool = False, count_eco: bool = True):
         if not vacuum and not brush:
             return
         self._motor_zero_since = 0.0
@@ -236,7 +249,7 @@ class MissionHelpersMixin:
         if want_on:
             self._motors_turn_on(vacuum, brush, reason, force, now)
         else:
-            self._motors_turn_off(reason, force, now)
+            self._motors_turn_off(reason, force, now, count_eco=count_eco)
 
     def _needs_recharge(self, cur: dict, leg_start_ts: float) -> tuple:
         """Check whether calibrated battery drops to 20% plus estimated return-to-dock budget."""
@@ -360,7 +373,7 @@ class MissionHelpersMixin:
     def _resume_to_waypoint(self, tx: float, ty: float, tyaw: float, zname: str, tracker, vacuum: bool, brush: bool, restore_profile: str = "clean") -> str:
         """Transit in motors-off transit profile back to the paused zone waypoint after recharging."""
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
-        self._set_clean_motors(False, vacuum, brush, reason=f"resume transit to {zname}", force=True)
+        self._set_clean_motors(False, vacuum, brush, reason=f"resume transit to {zname}", force=True, count_eco=False)
         self._set_msg(f"Resuming — transiting back to {zname}...")
         res = "fault"
         for attempt in range(2):

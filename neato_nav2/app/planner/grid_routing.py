@@ -423,10 +423,12 @@ def d_shape_min_clearance_m(
         (d_front_x, 0.0),
         (d_front_x, -0.5 * d_half_w),
         (d_front_x - 0.0053, -(d_half_w - 0.0053)),
-        (0.0, d_half_w),
-        (0.0, -d_half_w),
     ]
-    for deg in (135, 160, 180, 200, 225):
+    # Sample straight sides at <=4 cm spacing so 5 cm grid protrusions never slip between points.
+    for lx in (0.11, 0.075, 0.038, 0.0):
+        pts_local.append((lx, d_half_w))
+        pts_local.append((lx, -d_half_w))
+    for deg in (102, 114, 126, 138, 152, 166, 180, 194, 208, 222, 234, 246, 258):
         a = math.radians(deg)
         pts_local.append((rear_cx + d_half_w * math.cos(a), d_half_w * math.sin(a)))
     return min(

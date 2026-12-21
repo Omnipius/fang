@@ -167,16 +167,17 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       memcpy(path, tmp, (size_t) cnt * sizeof(Waypoint));
       path_len = cnt;
       path_idx = 0;
-      path_has_yaw = (hy != 0);
+      path_has_yaw = ((hy & 1) != 0);
+      path_end_is_mid = ((hy & 2) != 0);
       path_final_yaw = fy;
       if (!was_path) {
         rotating_in_place = false;
+        prev_edge_gap_m = -1.0f;
+        edge_psi_trim = 0.0f;
+        edge_graze_cushion_m = 0.0f;
       }
       ctrl_mode = MODE_PATH;
       pending_stop_wheels = false;
-      prev_edge_gap_m = -1.0f;
-      edge_psi_trim = 0.0f;
-      edge_graze_cushion_m = 0.0f;
       last_motion_ms = esphome::millis();
       motors_active = true;
       char ack[32];

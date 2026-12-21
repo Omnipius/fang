@@ -123,7 +123,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (wait_state != WAIT_NONE) return;
   }
 
-  if (!wheel_drops && ext_pwr == 0 && (now_ms - clean_motor_rearm_ms >= 3000)) {
+  if (!wheel_drops && ext_pwr == 0 && (now_ms - clean_motor_rearm_ms >= 500)) {
     if (desired_vac_pct > 0 && vac_rpm < 500) {
       clean_motor_rearm_ms = now_ms;
       char vcmd[48];

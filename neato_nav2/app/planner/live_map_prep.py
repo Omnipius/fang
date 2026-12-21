@@ -49,25 +49,46 @@ def _solid_added_live(added_live: np.ndarray) -> tuple:
     return added_solid, added_small
 
 
-def _collect_hole_touch(new_holes: np.ndarray, touch_dil: np.ndarray, cleared_live: np.ndarray, vis: np.ndarray, r0: int, c0: int):
+def _hole_nbr_flags(nr: int, nc: int, static_wall, open_floor) -> tuple:
+    hw = bool(static_wall is not None and static_wall[nr, nc])
+    of = int(bool(open_floor is not None and open_floor[nr, nc]))
+    return hw, of
+
+
+def _visit_hole_nbrs(cr: int, cc: int, new_holes, vis, q, static_wall, open_floor) -> tuple:
     h, w = new_holes.shape
-    comp, touches, has_cleared, q = [], False, False, deque([(r0, c0)])
+    dp, df, hw = 0, 0, False
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        nr, nc = cr + dr, cc + dc
+        if not (0 <= nr < h and 0 <= nc < w):
+            continue
+        if new_holes[nr, nc]:
+            if not vis[nr, nc]:
+                vis[nr, nc] = True
+                q.append((nr, nc))
+        else:
+            f_hw, f_of = _hole_nbr_flags(nr, nc, static_wall, open_floor)
+            dp, df, hw = dp + 1, df + f_of, (hw or f_hw)
+    return dp, df, hw
+
+
+def _collect_hole_touch(new_holes: np.ndarray, touch_dil: np.ndarray, cleared_live: np.ndarray, vis: np.ndarray, r0: int, c0: int, static_wall: np.ndarray = None, open_floor: np.ndarray = None):
+    comp, touches, has_cleared, hits_wall, perim, floor_perim = [], False, False, False, 0, 0
+    q = deque([(r0, c0)])
     vis[r0, c0] = True
     while q:
         cr, cc = q.popleft()
         comp.append((cr, cc))
         touches = touches or bool(touch_dil[cr, cc])
         has_cleared = has_cleared or bool(cleared_live[cr, cc])
-        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nr, nc = cr + dr, cc + dc
-            if 0 <= nr < h and 0 <= nc < w and new_holes[nr, nc] and not vis[nr, nc]:
-                vis[nr, nc] = True
-                q.append((nr, nc))
-    return comp, touches and not has_cleared
+        dp, df, hw = _visit_hole_nbrs(cr, cc, new_holes, vis, q, static_wall, open_floor)
+        perim, floor_perim, hits_wall = perim + dp, floor_perim + df, (hits_wall or hw)
+    floor_ok = (perim == 0) or (floor_perim / float(perim) <= 0.35)
+    return comp, touches and (not has_cleared) and (not hits_wall) and floor_ok
 
 
-def _fill_holes_touching_live(wall_occ: np.ndarray, live_touch: np.ndarray, cleared_live: np.ndarray = None) -> np.ndarray:
-    new_holes = _solidify_live_obstacles(wall_occ, max_hole_cells=700) & (~wall_occ)
+def _fill_holes_touching_live(wall_occ: np.ndarray, live_touch: np.ndarray, cleared_live: np.ndarray = None, static_wall: np.ndarray = None, open_floor: np.ndarray = None) -> np.ndarray:
+    new_holes = _solidify_live_obstacles(wall_occ, max_hole_cells=120) & (~wall_occ)
     filled = np.zeros_like(wall_occ, dtype=bool)
     if not np.any(new_holes):
         return filled
@@ -78,7 +99,7 @@ def _fill_holes_touching_live(wall_occ: np.ndarray, live_touch: np.ndarray, clea
     for r0, c0 in zip(hy.tolist(), hx.tolist()):
         if vis[r0, c0]:
             continue
-        comp, should_fill = _collect_hole_touch(new_holes, touch_dil, clr, vis, r0, c0)
+        comp, should_fill = _collect_hole_touch(new_holes, touch_dil, clr, vis, r0, c0, static_wall=static_wall, open_floor=open_floor)
         if should_fill:
             for rr, cc in comp:
                 filled[rr, cc] = True
@@ -95,13 +116,16 @@ def _merge_live_env(arr: np.ndarray, free: np.ndarray, wall_occ: np.ndarray, leg
     if larr.shape != arr.shape:
         return free, wall_occ, legs_occ, cleared_live
     added_solid, added_small = _solid_added_live(free & (larr < 100))
-    cleared_live = ((arr < 230) | legs_occ) & (larr >= 230)
+    # Untouched static free cells remain 254; explicitly ray-cleared cells are 255.
+    cleared_live = ((arr < 230) & (larr >= 230)) | (legs_occ & (larr == 255))
     revealed_wall = (arr >= 100) & (arr < 230) & (larr < 100)
+    static_wall = arr < 100
+    open_floor = free & (larr >= 230) & (~added_solid) & (~added_small)
     free = (free & (~added_solid) & (~added_small)) | cleared_live
     wall_occ = (wall_occ | added_solid | revealed_wall) & (~cleared_live)
     legs_occ = (legs_occ | added_small) & (~cleared_live)
     if np.any(added_solid):
-        filled = _fill_holes_touching_live(wall_occ, added_solid, cleared_live)
+        filled = _fill_holes_touching_live(wall_occ, added_solid, cleared_live, static_wall=static_wall, open_floor=open_floor)
         if np.any(filled):
             wall_occ |= filled
             free &= (~filled)

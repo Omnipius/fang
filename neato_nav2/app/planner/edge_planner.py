@@ -89,7 +89,7 @@ def _sample_inside_arc(px, py, bx, by, yaw_out, l_out, ctx: dict) -> list:
     return cand_arc
 
 
-def _nudge_next_wp_fallback(work_wps: list, i: int, px, py, bx, by, yaw_out, l_out, ctx: dict):
+def _nudge_next_wp_fallback(expanded: list, work_wps: list, i: int, px, py, bx, by, yaw_out, l_out, ctx: dict):
     ux_out, uy_out = math.cos(yaw_out), math.sin(yaw_out)
     lat_x, lat_y = bx - px, by - py
     par = lat_x * ux_out + lat_y * uy_out
@@ -108,21 +108,35 @@ def _nudge_next_wp_fallback(work_wps: list, i: int, px, py, bx, by, yaw_out, l_o
         return
     if i + 2 < len(work_wps) and math.hypot(float(work_wps[i + 2]["x"]) - nx_eff, float(work_wps[i + 2]["y"]) - ny_eff) < 0.04:
         return
+    if work_wps[i + 1].get("corner"):
+        # Never shift a true corner off the wall; insert an intermediate re-engage waypoint instead.
+        mx = 0.5 * (bx + nx_eff)
+        my = 0.5 * (by + ny_eff)
+        if _in_edge_safe(mx, my, ctx) and _pose_clr(mx, my, yaw_out, ctx) >= 0.008:
+            expanded.append(_mk_edge_wp(work_wps[i], mx, my, yaw_out, "edge_reengage", "drive", ctx))
+        return
     work_wps[i + 1]["x"] = round(nx_eff, 3)
     work_wps[i + 1]["y"] = round(ny_eff, 3)
     work_wps[i + 1]["_in_start"] = (bx, by)
     work_wps[i + 1]["_in_yaw"] = yaw_out
 
 
-def _pick_inside_corner_pose(px: float, py: float, ux_in: float, uy_in: float, yaw_in: float, yaw_out: float, l_in: float, ctx: dict):
+def _pick_inside_corner_pose(px: float, py: float, ux_in: float, uy_in: float, yaw_in: float, yaw_out: float, l_in: float, ctx: dict, pref_back: float = 0.065):
+    best_px, best_py, best_clr = px, py, -1e9
     for pull in (0.0, 0.02, 0.04, 0.06):
         tx, ty = px - pull * ux_in, py - pull * uy_in
-        if _pose_clr(tx, ty, yaw_in, ctx) >= 0.008:
-            px, py = tx, ty
+        clr = _pose_clr(tx, ty, yaw_in, ctx)
+        if clr >= 0.008:
+            best_px, best_py = tx, ty
             break
-    max_back = max(0.055, min(0.120, l_in - 0.08))
-    best_back = min(0.065, max_back)
-    for cand_b in (0.065, 0.075, 0.085, 0.100, 0.120):
+        if clr > best_clr:
+            best_px, best_py, best_clr = tx, ty, clr
+    px, py = best_px, best_py
+    max_back = max(0.0, min(0.120, l_in - 0.04))
+    pref = max(0.035, min(0.120, float(pref_back)))
+    best_back = min(pref, max_back)
+    cands = sorted({round(pref, 3), 0.065, 0.075, 0.085, 0.100, 0.120})
+    for cand_b in cands:
         if cand_b <= max_back + 1e-4 and _rot_clr(px - cand_b * ux_in, py - cand_b * uy_in, yaw_in, yaw_out, ctx) >= 0.006:
             best_back = cand_b
             break
@@ -132,17 +146,19 @@ def _pick_inside_corner_pose(px: float, py: float, ux_in: float, uy_in: float, y
 def _expand_inside_corner(expanded: list, work_wps: list, i: int, end_idx: int, yaw_in, yaw_out, l_in, l_out, ctx: dict):
     p_cur = work_wps[i]
     ux_in, uy_in = math.cos(yaw_in), math.sin(yaw_in)
-    px, py, best_back = _pick_inside_corner_pose(float(p_cur["x"]), float(p_cur["y"]), ux_in, uy_in, yaw_in, yaw_out, l_in, ctx)
+    pref_back = float(p_cur.get("backup_m") or 0.065)
+    px, py, best_back = _pick_inside_corner_pose(float(p_cur["x"]), float(p_cur["y"]), ux_in, uy_in, yaw_in, yaw_out, l_in, ctx, pref_back=pref_back)
     bx, by = px - best_back * ux_in, py - best_back * uy_in
     expanded.append(_mk_edge_wp(p_cur, px, py, yaw_in, "edge", "drive", ctx, corner="inside", next_yaw=round(yaw_out, 3)))
-    expanded.append(_mk_edge_wp(p_cur, bx, by, yaw_in, "edge_rev", "reverse", ctx, dist_m=round(best_back, 3)))
+    if best_back >= 0.015:
+        expanded.append(_mk_edge_wp(p_cur, bx, by, yaw_in, "edge_rev", "reverse", ctx, dist_m=round(best_back, 3)))
     arc_wps = _sample_inside_arc(px, py, bx, by, yaw_out, l_out, ctx)
     expanded.append(_mk_edge_wp(p_cur, bx, by, yaw_out, "edge", "rotate", ctx))
     if arc_wps:
         for ax, ay, ayaw in arc_wps:
             expanded.append(_mk_edge_wp(p_cur, ax, ay, ayaw, "edge_reengage", "drive", ctx))
     elif i + 1 < end_idx:
-        _nudge_next_wp_fallback(work_wps, i, px, py, bx, by, yaw_out, l_out, ctx)
+        _nudge_next_wp_fallback(expanded, work_wps, i, px, py, bx, by, yaw_out, l_out, ctx)
 
 
 def _nudge_outside_corner_pivot(px: float, py: float, yaw_in: float, yaw_out: float, ctx: dict):
@@ -167,8 +183,10 @@ def _expand_outside_corner(expanded: list, p_cur: dict, yaw_in: float, yaw_out: 
     if not has_right_wall_on_map(px, py, yaw_out, ctx["solid_obs"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_half_w"]):
         return
     ux_out, uy_out = math.cos(yaw_out), math.sin(yaw_out)
+    max_bk = float(p_cur.get("backup_max_m") or 0.198)
     d_reacq = 0.0
-    for bk in (0.04, 0.06, 0.08, 0.10):
+    bk_steps = [round(v, 3) for v in (0.04, 0.06, 0.08, 0.10, 0.12, 0.15, 0.18, max_bk) if v <= max_bk + 1e-4]
+    for bk in sorted(set(bk_steps)):
         bx, by = px - bk * ux_out, py - bk * uy_out
         if _pose_clr(bx, by, yaw_out, ctx) < 0.012:
             break
@@ -202,21 +220,23 @@ def _corner_yaws(work_wps: list, i: int) -> tuple:
     return yaw_in, yaw_out, l_in, l_out
 
 
-def _start_closed_loop_mid_edge(work_wps: list) -> list:
+def _start_closed_loop_mid_edge(work_wps: list, ctx: dict = None) -> list:
     if len(work_wps) < 4 or not work_wps[0].get("corner"):
         return work_wps
     ring = work_wps[:-1]
-    best_i = max(range(len(ring)), key=lambda i: math.hypot(ring[(i + 1) % len(ring)]["x"] - ring[i]["x"], ring[(i + 1) % len(ring)]["y"] - ring[i]["y"]))
-    a, b = ring[best_i], ring[(best_i + 1) % len(ring)]
+    # Pick the longer edge adjacent to vertex 0 to preserve nearest-to-robot entry.
+    n = len(ring)
+    adj_edges = [n - 1, 0]
+    best_i = max(adj_edges, key=lambda i: math.hypot(ring[(i + 1) % n]["x"] - ring[i]["x"], ring[(i + 1) % n]["y"] - ring[i]["y"]))
+    a, b = ring[best_i], ring[(best_i + 1) % n]
+    mx, my = round(0.5 * (float(a["x"]) + float(b["x"])), 3), round(0.5 * (float(a["y"]) + float(b["y"])), 3)
+    if ctx is not None and not _in_edge_safe(mx, my, ctx):
+        return work_wps
     yaw_ab = round(math.atan2(b["y"] - a["y"], b["x"] - a["x"]), 3)
     mid = {
-        "x": round(0.5 * (float(a["x"]) + float(b["x"])), 3),
-        "y": round(0.5 * (float(a["y"]) + float(b["y"])), 3),
-        "yaw": yaw_ab,
-        "zone_id": a["zone_id"],
-        "zone_name": a["zone_name"],
-        "phase": a.get("phase", "edge"),
-        "action": "drive",
+        "x": mx, "y": my, "yaw": yaw_ab,
+        "zone_id": a["zone_id"], "zone_name": a["zone_name"],
+        "phase": a.get("phase", "edge"), "action": "drive",
     }
     rotated = ring[best_i + 1 :] + ring[: best_i + 1]
     return [mid] + rotated + [dict(mid)]
@@ -252,7 +272,7 @@ def _expand_kinematic_edge_waypoints(
         "d_rear_r": float(kin.get("d_rear_r", NEATO_REAR_R)),
     }
     closed = math.hypot(raw_wps[0]["x"] - raw_wps[-1]["x"], raw_wps[0]["y"] - raw_wps[-1]["y"]) < 0.08
-    work_wps = _start_closed_loop_mid_edge([dict(wp) for wp in raw_wps]) if closed else [dict(wp) for wp in raw_wps]
+    work_wps = _start_closed_loop_mid_edge([dict(wp) for wp in raw_wps], ctx=ctx) if closed else [dict(wp) for wp in raw_wps]
     yaw0 = math.atan2(work_wps[1]["y"] - work_wps[0]["y"], work_wps[1]["x"] - work_wps[0]["x"])
     expanded = [_mk_edge_wp(work_wps[0], work_wps[0]["x"], work_wps[0]["y"], yaw0, "edge", "drive", ctx)]
     end_idx = len(work_wps) - 1 if closed else len(work_wps)
@@ -354,7 +374,7 @@ def _subdivide_waypoints_max_step(
             leg_yaw = _emit_subdiv_leg(out, pts_xy[li], pts_xy[li + 1], cur, max_step_m, li < len(pts_xy) - 2, grid_args)
             if leg_yaw is not None:
                 last_yaw = leg_yaw
-        if len(pts_xy) > 2:
+        if len(pts_xy) > 2 and cur.get("corner") not in ("inside", "outside"):
             cur["yaw"] = round(float(_wrap_angle(last_yaw)), 3)
         out.append(cur)
     return out
@@ -370,6 +390,8 @@ def _expand_kinematic_stripe_waypoints(raw_stripe_wps: list, initial_yaw: float 
         prev, cur = raw_stripe_wps[idx - 1], raw_stripe_wps[idx]
         dx, dy = float(cur["x"]) - float(prev["x"]), float(cur["y"]) - float(prev["y"])
         if math.hypot(dx, dy) < 0.08:
+            if out and math.hypot(float(cur["x"]) - float(out[-1]["x"]), float(cur["y"]) - float(out[-1]["y"])) < 0.04:
+                continue
             out.append({**cur, "action": "drive"})
             continue
         seg_yaw = round(math.atan2(dy, dx), 3)
@@ -396,13 +418,33 @@ def _annotate_edge_corners(
     n_ring = (len(wps) - 1) if closed else len(wps)
     if n_ring < 3:
         return wps
-    for i in range(0 if closed else 1, n_ring):
+    d_yaws = []
+    for i in range(n_ring):
         p_prev, p_cur, p_next = wps[(i - 1) % n_ring], wps[i], wps[(i + 1) % n_ring]
         yaw_in = math.atan2(p_cur["y"] - p_prev["y"], p_cur["x"] - p_prev["x"])
         yaw_out = math.atan2(p_next["y"] - p_cur["y"], p_next["x"] - p_cur["x"])
-        d_yaw = _wrap_angle(yaw_out - yaw_in)
+        d_yaws.append((_wrap_angle(yaw_out - yaw_in), yaw_out))
+    for i in range(0 if closed else 1, n_ring):
+        d_yaw, yaw_out = d_yaws[i]
+        p_cur = wps[i]
         if d_yaw > 0.55:
             p_cur.update({"corner": "inside", "next_yaw": round(yaw_out, 3), "backup_m": float(inside_backup_m)})
         elif d_yaw < -0.55:
             p_cur.update({"corner": "outside", "next_yaw": round(yaw_out, 3), "backup_max_m": float(outside_backup_max_m)})
+        else:
+            _maybe_tag_bevel_corner(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m)
     return wps
+
+
+def _maybe_tag_bevel_corner(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float):
+    if not closed and i < 2:
+        return
+    prev_i = (i - 1) % n_ring
+    d_prev = d_yaws[prev_i][0]
+    d_cur, yaw_out = d_yaws[i]
+    if 0.35 <= abs(d_prev) < 0.55 and 0.35 <= abs(d_cur) < 0.55 and d_prev * d_cur > 0:
+        if math.hypot(wps[i]["x"] - wps[prev_i]["x"], wps[i]["y"] - wps[prev_i]["y"]) <= 0.18 and abs(d_prev + d_cur) >= 0.70:
+            kind = "inside" if d_cur > 0 else "outside"
+            key = "backup_m" if d_cur > 0 else "backup_max_m"
+            val = float(inside_backup_m if d_cur > 0 else outside_backup_max_m)
+            wps[i].update({"corner": kind, "next_yaw": round(yaw_out, 3), key: val})

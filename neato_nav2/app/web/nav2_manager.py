@@ -409,11 +409,11 @@ class Nav2Manager:
             return {"success": True, "message": f"Pose noted for next wake ({x:.2f}, {y:.2f}, {yaw:.2f})"}
         return self.call_driver("POST", "/internal/initialpose", {"x": float(x), "y": float(y), "yaw": float(yaw)}, timeout=5.0)
 
-    def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None) -> dict:
+    def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None, mid_goal: bool = False) -> dict:
         if not self.is_running():
             return {"success": False, "message": "Engage robot first"}
         self.nav_state = "navigating"
-        payload = {"x": float(x), "y": float(y), "yaw": float(yaw), "has_yaw": bool(has_yaw)}
+        payload = {"x": float(x), "y": float(y), "yaw": float(yaw), "has_yaw": bool(has_yaw), "mid_goal": bool(mid_goal)}
         if goal_id:
             payload["id"] = goal_id
         if line_start is not None:

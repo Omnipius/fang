@@ -77,7 +77,8 @@ inline bool find_carrot(float mx, float my, float base_lookahead, float &cx, flo
 }
 
 inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
-  float fx = d_front_x + (half_w_eff - d_half_w);
+  // Never shrink front bumper reach inward when half_w_eff < d_half_w.
+  float fx = d_front_x + fmaxf(0.0f, half_w_eff - d_half_w);
   if (fx < 0.120f) fx = 0.120f;
   float rear_cx = -(d_rear_r - d_half_w);
   if (rear_cx > 0.0f) rear_cx = 0.0f;

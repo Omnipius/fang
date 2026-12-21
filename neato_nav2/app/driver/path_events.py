@@ -22,9 +22,16 @@ class PathEventsMixin:
         ps["proactive_blk_streak"] = 0
         ps["progress_anchor"] = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], now)
 
-    def _maybe_warn_edge_detour(self, pts2: list, x: float, y: float, ls_xy, tag: str):
+    def _edge_detour_ok_or_reject(self, pts2: list, x: float, y: float, ls_xy, tag: str) -> bool:
         if pts2 and self.motion_profile == "edge" and ls_xy is not None and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (x, y), ls_xy):
             self.get_logger().info(f"[EDGE_DETOUR_WIDE] {tag} ({x:.2f},{y:.2f}); keeping original wp")
+        return True
+
+    def _send_path_ps(self, pts2: list, ps: dict):
+        if ps.get("mid_goal"):
+            self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"], mid_goal=True)
+        else:
+            self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
 
     def _ev_abort_status(self):
         self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
@@ -32,7 +39,7 @@ class PathEventsMixin:
 
     def _maybe_send_roam_check(self, ps: dict, now_m: float):
         last_t = getattr(self, "_last_telem_ts", 0.0)
-        if (not self.uart_fault_ev.is_set()) and last_t > 0 and (now_m - last_t) > 7.5 and self.esp_mode in (1, 6) and (now_m - ps["last_roam_hint_ts"]) >= 45.0:
+        if (not self.uart_fault_ev.is_set()) and last_t > 0 and (now_m - last_t) > 7.5 and self.esp_mode == 1 and (now_m - ps["last_roam_hint_ts"]) >= 45.0:
             ps["last_roam_hint_ts"] = now_m
             self._send_line("#ROAM_CHECK")
             self.get_logger().info(f"[WIFI_HINT] Telemetry silent for {now_m - last_t:.1f}s -> sent #ROAM_CHECK")
@@ -48,12 +55,14 @@ class PathEventsMixin:
             return GoalStatus.STATUS_ABORTED
         ps["deadline"] += time.monotonic() - t0
         pts2 = self._plan_with_recovery(ps["x"], ps["y"], ps["yaw"], allow_goal_nudge=ps["allow_goal_nudge"])
-        self._maybe_warn_edge_detour(pts2, ps["x"], ps["y"], ps["ls_xy"], "Post-UART edge detour exceeds ideal corridor for")
+        if not self._edge_detour_ok_or_reject(pts2, ps["x"], ps["y"], ps["ls_xy"], "Post-UART edge detour exceeds ideal corridor for"):
+            self.last_error = "Edge detour too wide; replanning"
+            return GoalStatus.STATUS_ABORTED
         if not pts2:
             self.last_error = "No path after UART recovery"
             return GoalStatus.STATUS_ABORTED
         self._reset_after_replan(ps, pts2, False, False, 1.0, 8.5)
-        self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        self._send_path_ps(pts2, ps)
         return None
 
     def _suppress_rejoin_if_needed(self, ps: dict):
@@ -102,7 +111,7 @@ class PathEventsMixin:
         front_min = self._min_lidar_sector(self.last_ranges, -18, 18)
         t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
         dist_goal = math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
-        if self.motion_profile in ("clean", "edge") and (not ps["has_yaw"]) and (dist_goal < 0.14 or (dist_goal < 0.15 and front_min <= (t_front + 0.08))):
+        if self.motion_profile in ("clean", "edge") and (not ps["has_yaw"]) and dist_goal < 0.15 and front_min <= (t_front + 0.08):
             self.get_logger().info("Clean/edge waypoint LIDAR wall-stop reached")
             time.sleep(0.25)
             return GoalStatus.STATUS_SUCCEEDED
@@ -120,8 +129,10 @@ class PathEventsMixin:
         self._wait_fresh_scan(timeout=2.5)
         rear_ok = 0.0 if (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) < 8.0 else self._analyze_bumper_lidar(list(self.last_ranges), 0)["max_safe_back_m"]
         pts2, pts2_ideal = self._obstacle_bypass_path(ps, front_min, t_front, rear_ok)
-        if not pts2_ideal:
-            self._maybe_warn_edge_detour(pts2, ps["x"], ps["y"], ps["ls_xy"], "Obstacle detour exceeds ideal corridor for edge wp")
+        if (not pts2_ideal) and (not self._edge_detour_ok_or_reject(pts2, ps["x"], ps["y"], ps["ls_xy"], "Obstacle detour exceeds ideal corridor for edge wp")):
+            self._send_line("#STOP_WHEELS")
+            self.last_error = "Edge detour too wide; replanning"
+            return GoalStatus.STATUS_ABORTED
         if not pts2:
             self._send_line("#STOP_WHEELS")
             self.last_error = "No bypass path around obstacle"
@@ -135,7 +146,7 @@ class PathEventsMixin:
             self._edge_hold_next_m = 0.0
         if abort_check():
             return self._ev_abort_status()
-        self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        self._send_path_ps(pts2, ps)
         return None
 
     def _handle_goal_bumper_ev(self, ps: dict, abort_check):
@@ -184,7 +195,7 @@ class PathEventsMixin:
             self.last_error = "Unable to recover from stall"
             return GoalStatus.STATUS_ABORTED
         self._reset_after_replan(ps, pts2, False, ps["last_path_was_rejoin"], 1.0, 8.5)
-        self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        self._send_path_ps(pts2, ps)
         return None
 
     def _handle_goal_drift_pause(self, ps: dict, now: float, abort_check):
@@ -202,13 +213,15 @@ class PathEventsMixin:
         pts2_ideal = bool(pts2)
         if not pts2:
             pts2 = self._plan_with_recovery(ps["x"], ps["y"], ps["yaw"], allow_goal_nudge=ps["allow_goal_nudge"])
-            self._maybe_warn_edge_detour(pts2, ps["x"], ps["y"], ps["ls_xy"], "Drift-pause detour exceeds ideal corridor for edge wp")
+            if not self._edge_detour_ok_or_reject(pts2, ps["x"], ps["y"], ps["ls_xy"], "Drift-pause detour exceeds ideal corridor for edge wp"):
+                self.last_error = "Edge detour too wide; replanning"
+                return GoalStatus.STATUS_ABORTED
         if not pts2:
             self._send_line("#STOP_WHEELS")
             self.last_error = "No path after drift pose fix"
             return GoalStatus.STATUS_ABORTED
         self._reset_after_replan(ps, pts2, pts2_ideal, False, 1.0, 8.5)
-        self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        self._send_path_ps(pts2, ps)
         return None
 
     def _sync_live_env_on_proactive(self, now: float):
@@ -228,6 +241,9 @@ class PathEventsMixin:
         ps["proactive_blk_streak"] = (ps["proactive_blk_streak"] + 1) if blocked else 0
         if not (blocked and (ps["proactive_blk_streak"] >= 2 or (blk_d <= 0.65 and n_hits >= 5))):
             return None, False
+        # Decelerate moving wheels while running synchronous live-env sync & replan.
+        if abs(float(getattr(self, "vx", 0.0) or 0.0)) > 0.02:
+            self._send_line("#STOP_WHEELS")
         self._sync_live_env_on_proactive(now)
         if self.motion_profile in ("edge", "clean") and self._point_live_clearance(ps["x"], ps["y"])[1]:
             self.get_logger().warning(f"[PROACTIVE_GOAL_OCCUPIED] Target ({ps['x']:.2f},{ps['y']:.2f}) is occupied on live map -> aborting unreachable wp")
@@ -241,7 +257,10 @@ class PathEventsMixin:
         pts2 = self._compute_global_path(x, y, yaw)
         clear = bool(pts2) and not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
         detour = bool(pts2) and any(self._point_to_polyline_dist(px, py, ps["pts"]) >= 0.08 for px, py in pts2[:14])
-        self._maybe_warn_edge_detour(pts2, x, y, ps["ls_xy"], "Proactive detour exceeds ideal corridor for")
+        if not self._edge_detour_ok_or_reject(pts2, x, y, ps["ls_xy"], "Proactive detour exceeds ideal corridor for"):
+            self._send_line("#STOP_WHEELS")
+            self.last_error = "Edge detour too wide; replanning"
+            return GoalStatus.STATUS_ABORTED, True
         if pts2 and (clear or detour):
             self._suppress_rejoin_if_needed(ps)
             self.get_logger().info(f"[PROACTIVE_REPLAN] Live LIDAR obstacle ({blk_d:.2f}m ahead, {n_hits} hits) -> curving around ({len(pts2)} pts)")
@@ -264,7 +283,7 @@ class PathEventsMixin:
         ps["progress_anchor"] = old_anchor
         if abort_check():
             return self._ev_abort_status(), True
-        self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        self._send_path_ps(pts2, ps)
         return None, True
 
     def _rejoin_after_off_path_drift(self, ps: dict, now: float):
@@ -273,7 +292,8 @@ class PathEventsMixin:
         ps["pts_is_ideal_line"] = bool(pts2)
         if not pts2:
             pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=ps["allow_goal_nudge"])
-            self._maybe_warn_edge_detour(pts2, x, y, ls_xy, "Rejoin detour exceeds ideal corridor for edge wp")
+            if not self._edge_detour_ok_or_reject(pts2, x, y, ls_xy, "Rejoin detour exceeds ideal corridor for edge wp"):
+                return
         if pts2:
             ps["pts"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, False, now
             self._send_path_to_esp(pts2, yaw, ps["has_yaw"])

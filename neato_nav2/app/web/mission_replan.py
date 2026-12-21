@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Live-map obstacle queries, zone replanning, preview segment updates, and mid-edge splicing."""
 
+from collections import deque
 import math
 import os
 import threading
@@ -26,6 +27,41 @@ _DIFF_CACHE_LOCK = threading.Lock()
 _DIFF_CACHE = {}
 
 
+def _filter_added_clusters(mask: np.ndarray, min_cells: int = 6) -> np.ndarray:
+    """Drop isolated <min_cells speckles using 5x5 BFS, matching live_env_store."""
+    if not np.any(mask):
+        return mask
+    h, w = mask.shape
+    out = np.zeros((h, w), dtype=bool)
+    vis = np.zeros((h, w), dtype=bool)
+    ys, xs = np.where(mask)
+    for r0, c0 in zip(ys.tolist(), xs.tolist()):
+        if vis[r0, c0]:
+            continue
+        comp, q = [], deque([(r0, c0)])
+        vis[r0, c0] = True
+        while q:
+            cr, cc = q.popleft()
+            comp.append((cr, cc))
+            for nr in range(max(0, cr - 2), min(h, cr + 3)):
+                for nc in range(max(0, cc - 2), min(w, cc + 3)):
+                    if mask[nr, nc] and not vis[nr, nc]:
+                        vis[nr, nc] = True
+                        q.append((nr, nc))
+        if len(comp) >= min_cells:
+            for rr, cc in comp:
+                out[rr, cc] = True
+    return out
+
+
+def _wrap_diff(a: float, b: float) -> float:
+    return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
+def _seg_yaw(a: dict, b: dict) -> float:
+    return math.atan2(float(b["y"]) - float(a["y"]), float(b["x"]) - float(a["x"]))
+
+
 def _load_live_diff(mode: str = "added"):
     if not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
         return None
@@ -45,7 +81,9 @@ def _load_live_diff(mode: str = "added"):
     if base_arr.shape != live_arr.shape:
         diff = None
     else:
-        raw = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else ((base_arr < 230) & (live_arr >= 230))
+        raw = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else (((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255))
+        if mode == "added" and np.any(raw):
+            raw = _filter_added_clusters(raw, min_cells=6)
         diff = raw if np.any(raw) else None
     with _DIFF_CACHE_LOCK:
         if len(_DIFF_CACHE) > 8:
@@ -276,6 +314,72 @@ class MissionReplanMixin:
             return j, [(float(w["x"]), float(w["y"])) for w in ring[idx:j]]
         target_idx = j - 1
         return target_idx, ([(float(w["x"]), float(w["y"])) for w in ring[idx:target_idx]] or None)
+
+    @staticmethod
+    def _compatible_chain_phase(start_ph: str, next_ph: str) -> bool:
+        if start_ph == "edge_reengage":
+            return next_ph in ("edge_reengage", "edge")
+        return next_ph == start_ph
+
+    @staticmethod
+    def _chain_step_ok(wps: list, j: int, start_ph: str, cur_yaw, max_rad: float, blocked_fn) -> tuple:
+        if j >= len(wps):
+            return False, cur_yaw
+        nxt = wps[j]
+        if nxt.get("action", "drive") != "drive":
+            return False, cur_yaw
+        if not MissionReplanMixin._compatible_chain_phase(start_ph, str(nxt.get("phase") or "edge")):
+            return False, cur_yaw
+        if blocked_fn is not None and blocked_fn(nxt):
+            return False, cur_yaw
+        prev = wps[j - 1]
+        if math.hypot(float(nxt["x"]) - float(prev["x"]), float(nxt["y"]) - float(prev["y"])) < 0.02:
+            return True, cur_yaw
+        nyaw = _seg_yaw(prev, nxt)
+        if cur_yaw is not None and abs(_wrap_diff(nyaw, cur_yaw)) > max_rad:
+            return False, cur_yaw
+        return True, nyaw
+
+    @staticmethod
+    def _build_chain_via(wps: list, idx: int, target_idx: int) -> list:
+        via = []
+        for k in range(idx, target_idx):
+            wk = wps[k]
+            if wk.get("phase") == "edge_reengage":
+                via.append((float(wk["x"]), float(wk["y"])))
+                continue
+            if k > idx and wk.get("mid_segment"):
+                y_in = _seg_yaw(wps[k - 1], wk)
+                y_out = _seg_yaw(wk, wps[k + 1])
+                if abs(_wrap_diff(y_out, y_in)) <= math.radians(2.0):
+                    continue
+            via.append((float(wk["x"]), float(wk["y"])))
+        return via
+
+    @staticmethod
+    def _chain_straight_drive_run(wps: list, idx: int, blocked_fn=None, max_angle_deg: float = 12.0, max_pts: int = 14) -> tuple:
+        """Chain consecutive collinear/near-straight (<=12 deg) drive waypoints without mid-wall stops."""
+        if idx >= len(wps) or wps[idx].get("action", "drive") != "drive":
+            return idx, None, False
+        start_ph = str(wps[idx].get("phase") or "edge")
+        max_rad = math.radians(float(max_angle_deg))
+        t_idx = idx
+        cur_yaw = None
+        total_len = 0.0
+        while not (wps[t_idx].get("corner") in ("inside", "outside")):
+            if (t_idx - idx) >= max_pts or total_len >= 6.0:
+                break
+            ok, nyaw = MissionReplanMixin._chain_step_ok(wps, t_idx + 1, start_ph, cur_yaw, max_rad, blocked_fn)
+            if not ok:
+                break
+            total_len += math.hypot(float(wps[t_idx + 1]["x"]) - float(wps[t_idx]["x"]), float(wps[t_idx + 1]["y"]) - float(wps[t_idx]["y"]))
+            cur_yaw = nyaw
+            t_idx += 1
+        end_is_corner = wps[t_idx].get("corner") in ("inside", "outside")
+        if t_idx == idx:
+            return idx, None, end_is_corner
+        via = MissionReplanMixin._build_chain_via(wps, idx, t_idx)
+        return t_idx, (via or None), end_is_corner
 
     def _wp_hits_diff(self, wps: list, mode: str, rad_m: float, min_hits: int) -> bool:
         try:

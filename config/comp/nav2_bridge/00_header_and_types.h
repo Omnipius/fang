@@ -202,6 +202,7 @@ inline Waypoint path[MAX_PATH];
 inline int path_len = 0;
 inline int path_idx = 0;
 inline bool path_has_yaw = false;
+inline bool path_end_is_mid = false;
 inline float path_final_yaw = 0.0f;
 inline bool rotating_in_place = false;
 

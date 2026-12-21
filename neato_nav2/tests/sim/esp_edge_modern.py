@@ -38,8 +38,8 @@ def _corner_psi_des(esp, fit: dict, gap_m: float, along_rem: float, use_cushion:
     allow_hold = (not use_cushion) or (esp.edge_graze_cushion_m <= 0.001)
     if gap_m < peel_lim:
         psi_des = clamp(5.0 * (peel_lim - gap_m), 0.0, 0.16)
-    elif allow_hold and along_rem > 0.06 and 0.016 < gap_m < 0.035:
-        psi_des = -clamp(1.8 * (gap_m - 0.012), 0.0, 0.035)
+    elif allow_hold and along_rem > 0.06 and gap_m > 0.016:
+        psi_des = -clamp(1.2 * (gap_m - 0.012), 0.0, 0.040)
     else:
         psi_des = 0.0
     if fit["has_lds_wall"] and fit["lds_front_gap_m"] < 0.008:

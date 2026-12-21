@@ -187,7 +187,7 @@ inline void update_lds_heading_lock(const uint16_t dist_mm[360], float &scan_oth
   }
   float world_axis = wrap_quarter_pi(scan_oth + cur_axis);
   if (lds_axis_prev_valid && lds_room_axis_valid &&
-      (now_ms - lds_axis_prev_ms) <= 1200 && fabsf(vth) <= 0.75f && ctrl_mode != MODE_IDLE) {
+      (now_ms - lds_axis_prev_ms) <= 1200 && fabsf(vth) <= 0.30f && ctrl_mode != MODE_IDLE) {
     float step_dth_lds = wrap_quarter_pi(-(cur_axis - lds_axis_prev_rad));
     float step_dth_enc = wrap_angle(scan_oth - lds_axis_prev_oth);
     float step_slip = wrap_angle(step_dth_lds - step_dth_enc);
@@ -449,7 +449,11 @@ inline void soft_stop_wheels(esphome::uart::UARTComponent *uart) {
       snprintf(cmd, sizeof(cmd), "SetMotor LWheelDist %d RWheelDist %d Speed %d", dL, dR, spd);
       write_uart_line(uart, cmd);
     } else {
-      uart->write_str("SetMotor LWheelDist 2 RWheelDist 2 Speed 18\n");
+      if (v_cmd < -0.002f) {
+        uart->write_str("SetMotor LWheelDist -2 RWheelDist -2 Speed 18\n");
+      } else {
+        uart->write_str("SetMotor LWheelDist 2 RWheelDist 2 Speed 18\n");
+      }
     }
     wait_state = WAIT_SETMOTOR;
     wait_sent_ms = esphome::millis();
@@ -540,6 +544,7 @@ inline void reset_auto_state() {
   path_len = 0;
   path_idx = 0;
   path_has_yaw = false;
+  path_end_is_mid = false;
   path_final_yaw = 0.0f;
   rotating_in_place = false;
   vel_target_v = 0.0f;

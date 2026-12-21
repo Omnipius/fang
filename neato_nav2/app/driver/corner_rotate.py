@@ -30,7 +30,11 @@ class CornerRotateMixin:
             for r in (self.last_ranges[deg % 360],)
             if 0.16 <= r <= 5.05 and math.isfinite(r)
         ]
-        return max(0.060, min(max_m, min(vals) - 0.22)) if vals else default_m
+        if not vals:
+            return default_m
+        t_rear = float(self.kinematics.get("d_rear_r", 0.1836)) - float(self.kinematics.get("laser_x_offset", -0.0929))
+        safe_clr = min(vals) - (t_rear + 0.04)
+        return max(0.0, min(max_m, safe_clr))
 
     def _send_rotate_and_wait(self, tyaw: float, timeout_s: float) -> str:
         self.rotate_done_ev.clear()
@@ -53,7 +57,7 @@ class CornerRotateMixin:
             self._stationary_pose_fix("pre_turn_clear")
 
     def _retry_rotate_after_bump(self, tyaw: float, st_r: str, attempt: int, confirmed: bool, max_back: float, wait_s: float, label: str):
-        back_m = self._rear_backup_for_bump(max_back, max_back) if st_r == "bumper" else 0.090
+        back_m = self._rear_backup_for_bump(max_back, max_back)
         if st_r == "bumper":
             bmask = self._current_bumper_mask()
             if bmask:
@@ -61,15 +65,16 @@ class CornerRotateMixin:
         tag = "[TURN_BUMP]" if attempt == 1 else "[TURN_BUMP_2]"
         msg = f"Rotate interrupted ({st_r})" if attempt == 1 else "Second rotate bump"
         self.get_logger().info(f"{tag} {msg} -> backing {int(round(back_m * 1000))}mm and retrying")
-        self.move_done_ev.clear()
-        self.stalled_ev.clear()
-        self._send_move_m(-back_m, 0.06)
-        st_b = self._wait_motion_ev(self.move_done_ev, wait_s)
-        ab = self._abort_status()
-        if ab is not None:
-            return None, ab
-        if st_b in ("cancelled", "fault"):
-            return None, {"success": False, "status": st_b}
+        if back_m >= 0.010:
+            self.move_done_ev.clear()
+            self.stalled_ev.clear()
+            self._send_move_m(-back_m, 0.06)
+            st_b = self._wait_motion_ev(self.move_done_ev, wait_s)
+            ab = self._abort_status()
+            if ab is not None:
+                return None, ab
+            if st_b in ("cancelled", "fault"):
+                return None, {"success": False, "status": st_b}
         self._stationary_pose_fix(label)
         ab = self._abort_status()
         if ab is not None:

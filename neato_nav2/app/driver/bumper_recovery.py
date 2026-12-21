@@ -131,13 +131,20 @@ class BumperRecoveryMixin:
                 dev_ok = dev_ok and (max((perp(p) for p in pts2), default=0.0) <= max(float(max_dev_m), cur_perp + extra))
         return detour_len <= max(float(max_len_floor), 1.65 * straight_d + 0.45) and dev_ok
 
+    def _resolve_struct_dmap(self, smap: dict):
+        dm = getattr(self, "_env_struct_dist_map", None)
+        if dm is not None and dm.shape == (int(smap["h"]), int(smap["w"])):
+            return dm
+        return smap.get("dist_map")
+
     def _bumper_on_mapped_wall(self, bmask: int, is_snag: bool, is_center_frontal: bool) -> bool:
         if is_snag or bmask == 0 or is_center_frontal or self.motion_profile != "edge":
             return False
         smap = self._load_static_map()
-        if smap is None or smap.get("dist_map") is None:
+        dm = self._resolve_struct_dmap(smap) if smap is not None else None
+        if dm is None:
             return False
-        dm, hb, wb = smap["dist_map"], int(smap["h"]), int(smap["w"])
+        hb, wb = int(smap["h"]), int(smap["w"])
         res, ox, oy = float(smap["res"]), float(smap["ox"]), float(smap["oy"])
         for cpx, cpy in self._bumper_contact_points(bmask):
             rr, cc = (hb - 1) - int(round((cpy - oy) / res)), int(round((cpx - ox) / res))

@@ -161,7 +161,8 @@ class BumperTapActionsMixin:
     def _bumper_wall_stop_reached(self, ctx: dict) -> bool:
         return bool(
             (not ctx["is_snag"]) and self.motion_profile in ("clean", "edge") and (not ctx["has_yaw"])
-            and (ctx["dist_goal"] < 0.14 or (ctx["dist_goal"] < min(0.15, ctx["edge_corner_stop_d"]) and ctx["front_min"] <= (ctx["t_front"] + 0.08)))
+            and ctx["dist_goal"] < min(0.15, ctx["edge_corner_stop_d"])
+            and ctx["front_min"] <= (ctx["t_front"] + 0.08)
         )
 
     def _send_back_wait(self, dist_m: float, timeout_s: float = 3.5):
