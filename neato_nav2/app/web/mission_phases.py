@@ -113,7 +113,10 @@ class MissionPhasesMixin:
         rc_st, rc_val, did_rc = self._maybe_recharge(
             cur, rs["leg_start_ts"], rs["dock_after"], rs["room_metrics"],
             rs["vacuum"], rs["brush"], seg_kind=seg_kind, seg_label=seg_label,
+            remap_mode=bool(rs.get("remap_mode")),
         )
+        if rc_st == "remap_stop_save":
+            return False, False, self._abort(rs, "partial_low_batt", f"Remap paused on low battery ({rc_val})")
         if rc_st == "cancelled":
             return False, False, self._abort(rs, "cancelled", f"Cancelled during recharge in {zname}")
         if rc_st == "error":

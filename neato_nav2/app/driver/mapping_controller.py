@@ -186,7 +186,21 @@ class MappingControllerMixin:
             f.write(yaml_text)
         os.replace(tmp_y, yml_p)
 
+    def _copy_posegraph_mirrors(self, targets: list):
+        for d in targets:
+            if d == "/data/maps":
+                continue
+            for ext in (".posegraph", ".data"):
+                src = f"/data/maps/map{ext}"
+                if os.path.exists(src):
+                    os.makedirs(d, exist_ok=True)
+                    tmp = os.path.join(d, f"map{ext}.tmp.{os.getpid()}")
+                    with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
+                        dfp.write(sfp.read())
+                    os.replace(tmp, os.path.join(d, f"map{ext}"))
+
     def _serialize_slam_posegraph(self, targets: list):
+        cli = None
         try:
             from slam_toolbox.srv import SerializePoseGraph
             cli = self.create_client(SerializePoseGraph, "/slam_toolbox/serialize_map")
@@ -199,21 +213,39 @@ class MappingControllerMixin:
             fut.add_done_callback(lambda _: ev.set())
             if not ev.wait(timeout=10.0) or fut.result() is None:
                 return False
-            for d in targets:
-                if d == "/data/maps":
-                    continue
-                for ext in (".posegraph", ".data"):
-                    src = f"/data/maps/map{ext}"
-                    if os.path.exists(src):
-                        os.makedirs(d, exist_ok=True)
-                        tmp = os.path.join(d, f"map{ext}.tmp.{os.getpid()}")
-                        with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
-                            dfp.write(sfp.read())
-                        os.replace(tmp, os.path.join(d, f"map{ext}"))
+            self._copy_posegraph_mirrors(targets)
             return True
         except Exception as exc:
             self.get_logger().warning(f"SLAM posegraph serialization skipped: {exc}")
             return False
+        finally:
+            if cli is not None and hasattr(self, "destroy_client"):
+                try:
+                    self.destroy_client(cli)
+                except Exception:
+                    pass
+
+    def _persist_dock_calibration(self, cal_path: str = "/data/dock_calibration.json") -> dict:
+        if self.dock_calib_ranges is None and os.path.exists(cal_path):
+            try:
+                with open(cal_path, "r", encoding="utf-8") as fp:
+                    return json.load(fp)
+            except Exception:
+                pass
+        dock_cal = self._compute_dock_calibration(self.dock_calib_ranges)
+        tmp_c = f"{cal_path}.tmp.{os.getpid()}"
+        with open(tmp_c, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(dock_cal, f, indent=2)
+            f.write("\n")
+        os.replace(tmp_c, cal_path)
+        return dock_cal
+
+    def _safe_write_ha_mirror(self, ha_dir: str, raw_img, img, disp_img, yaml_text: str):
+        try:
+            if os.path.isdir(os.path.dirname(ha_dir)):
+                self._write_map_dir(ha_dir, raw_img, img, disp_img, yaml_text)
+        except Exception as exc:
+            self.get_logger().warning(f"HA map mirror skipped ({ha_dir}): {exc}")
 
     def save_mapping(self) -> dict:
         with self.map_lock:
@@ -234,18 +266,20 @@ class MappingControllerMixin:
             f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
             f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
         )
-        targets = ["/data/maps"] + (["/homeassistant/neato_nav2"] if os.path.isdir("/homeassistant") else [])
-        for d in targets:
-            self._write_map_dir(d, Image.fromarray(raw_arr, mode="L"), Image.fromarray(cleaned_arr, mode="L"), Image.fromarray(display_arr, mode="L"), yaml_text)
+        raw_img, img, disp_img = Image.fromarray(raw_arr, mode="L"), Image.fromarray(cleaned_arr, mode="L"), Image.fromarray(display_arr, mode="L")
+        self._write_map_dir("/data/maps", raw_img, img, disp_img, yaml_text)
+        targets = ["/data/maps"]
+        if os.path.isdir("/homeassistant"):
+            # Mirror raw/yaml first so rebuild_layers_from_clean writes featured map.pgm/display/lidar/ir last.
+            self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
+            targets.append("/homeassistant/neato_nav2")
+        # rebuild_layers_from_clean writes synchronized layers to /data/maps AND mirrors them to /homeassistant/neato_nav2.
         rebuild_layers_from_clean(cleaned_arr, display_arr, "/data/maps", res, ox, oy)
         posegraph_saved = self._serialize_slam_posegraph(targets)
         self._static_map_cache = self._lidar_map_cache = self._live_plan_map_cache = None
         self._live_plan_map_ver = self._nav2_live_map_ver = -1
         self._nav2_live_map_syncing = False
-        dock_cal = self._compute_dock_calibration(self.dock_calib_ranges)
-        with open("/data/dock_calibration.json", "w", encoding="utf-8", newline="\n") as f:
-            json.dump(dock_cal, f, indent=2)
-            f.write("\n")
+        dock_cal = self._persist_dock_calibration()
         self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) clean={clean_stats} posegraph={posegraph_saved} dock_cal={dock_cal}")
         return {
             "success": True, "message": f"Saved map ({w}x{h} @ {res}m/px)",

@@ -293,11 +293,18 @@ class MissionStripesMixin:
         with self.lock:
             self.state, self.message = rs["final_state"], rs["final_msg"]
         if rs["final_state"] in ("fault", "error"):
-            self.mgr.latch_error(fault_code, rs["final_msg"], mission_info=self.get_status(), room_metrics=rs["room_metrics"], snapshot=rs["fault_snapshot"])
+            if rs.get("preserve_remap_stack"):
+                self.mgr.get_logger().error(f"[REMAP_PRESERVED] {rs['final_msg']}")
+            else:
+                self.mgr.latch_error(fault_code, rs["final_msg"], mission_info=self.get_status(), room_metrics=rs["room_metrics"], snapshot=rs["fault_snapshot"])
         elif self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
 
     def _commit_or_clear_live_env(self, rs: dict):
+        # Skip mutating the old static map during a full-house remap.
+        if rs.get("remap_mode"):
+            self._clear_ephemeral_live_env()
+            return
         # Commit rigid furniture shifts only after a cleanly completed mission.
         if rs["entered_any_zone"] and rs["final_state"] == "done" and self.mgr.is_running():
             try:
@@ -307,21 +314,64 @@ class MissionStripesMixin:
                 self.mgr.get_logger().warning(f"Static furniture commit call failed: {exc}")
         self._clear_ephemeral_live_env()
 
+    def _finalize_remap_save(self, rs: dict, docked_ok: bool, dock_msg: str = ""):
+        auto_save = bool(rs.get("remap_auto_save"))
+        if docked_ok:
+            if auto_save:
+                if not rs.get("entered_any_zone"):
+                    self.mgr.disengage()
+                    rs["final_msg"] = f"{rs['final_msg']} — existing map kept"
+                    return
+                sr = self.mgr.save_mapping()
+                if sr.get("success"):
+                    rs["final_msg"] = f"{rs['final_msg']} & docked (2cm map saved)"
+                    return
+                rs["final_state"] = "error"
+                rs["preserve_remap_stack"] = True
+                rs["final_msg"] = f"Remap docked but auto-save failed: {sr.get('message')} (SLAM map still in memory — click Save Map)"
+                return
+            dis_res = self.mgr.call_driver("POST", "/internal/disengage", timeout=15.0)
+            note = "ready to save" if dis_res.get("success") else f"disengage warning: {dis_res.get('message')}"
+            rs["final_msg"] = f"{rs['final_msg']} & docked ({note})"
+            return
+        if auto_save and rs.get("entered_any_zone"):
+            sr = self.mgr.save_mapping()
+            if sr.get("success"):
+                rs["final_msg"] = f"Remap finished (2cm map saved) but dock failed: {dock_msg}"
+                return
+            rs["preserve_remap_stack"] = True
+            rs["final_msg"] = f"Remap finished but dock & auto-save failed ({dock_msg}; {sr.get('message')}) — SLAM map still in memory"
+            return
+        rs["preserve_remap_stack"] = True
+        rs["final_msg"] = f"Remap finished (not saved) and dock failed: {dock_msg}"
+
+    def _finish_dock_outcome(self, rs: dict, dr: dict):
+        if dr.get("success"):
+            if rs.get("remap_mode"):
+                self._finalize_remap_save(rs, docked_ok=True)
+            else:
+                self.mgr.disengage()
+                rs["final_msg"] = f"{rs['final_msg']} & docked"
+            return
+        rs["fault_snapshot"] = self.mgr.capture_snapshot()
+        rs["final_state"] = "error"
+        if rs.get("remap_mode"):
+            self._finalize_remap_save(rs, docked_ok=False, dock_msg=str(dr.get("message") or ""))
+        else:
+            rs["final_msg"] = f"Clean finished but dock failed: {dr.get('message')}"
+            self.mgr.disengage()
+
     def _maybe_final_dock(self, rs: dict):
-        if not (rs["final_state"] == "done" and rs["dock_after"] and not self.cancel_ev.is_set() and not self.mgr.latest_status.get("wheel_drops")):
+        if rs["final_state"] not in ("done", "partial_low_batt") or not rs["dock_after"] or self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
             return
         if not self.mgr.get_live_state(force=True)["status"].get("engaged"):
             self._ensure_engaged(max_tries=2)
         if not self.mgr.latest_status.get("engaged"):
+            if rs.get("remap_mode"):
+                rs["final_state"] = "error"
+                self._finalize_remap_save(rs, docked_ok=False, dock_msg="unable to re-engage robot")
             return
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
         self._set_msg("Returning to dock...")
         dr = self.mgr.dock_with_reconnect(context="final dock", cancel_ev=self.cancel_ev)
-        if dr.get("success"):
-            self.mgr.disengage()
-            rs["final_msg"] = f"{rs['final_msg']} & docked"
-        else:
-            rs["fault_snapshot"] = self.mgr.capture_snapshot()
-            rs["final_state"] = "error"
-            rs["final_msg"] = f"Clean finished but dock failed: {dr.get('message')}"
-            self.mgr.disengage()
+        self._finish_dock_outcome(rs, dr)

@@ -93,9 +93,10 @@ class NeatoDriver(
     DockControllerMixin,
     Node,
 ):
-    def __init__(self, mode: str = "nav"):
+    def __init__(self, mode: str = "nav", parallel_slam: bool = False):
         super().__init__("neato_driver")
         self.mode = mode
+        self.parallel_slam = bool(parallel_slam)
         self._init_params()
         self._init_ros_interfaces()
         self._init_telemetry_state()
@@ -132,7 +133,15 @@ class NeatoDriver(
         self.sub_cmd_vel = self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10, callback_group=self.cb_group)
         self.sub_goal_cmd = self.create_subscription(String, "/neato/goal_cmd", self.on_goal_cmd, 10, callback_group=self.cb_group)
         self.sub_goal_pose = self.create_subscription(PoseStamped, "/goal_pose", self.on_ros_goal_pose, 10, callback_group=self.cb_group)
-        self.sub_map = self.create_subscription(OccupancyGrid, "/map", self.on_map, 10, callback_group=self.cb_group)
+        if self.parallel_slam:
+            from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+            from tf2_msgs.msg import TFMessage
+            slam_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+            self.sub_map = self.create_subscription(OccupancyGrid, "/slam_map", self.on_map, slam_qos, callback_group=self.cb_group)
+            self.pub_slam_tf = self.create_publisher(TFMessage, "/slam_tf", 100)
+        else:
+            self.sub_map = self.create_subscription(OccupancyGrid, "/map", self.on_map, 10, callback_group=self.cb_group)
+            self.pub_slam_tf = None
         self.plan_client = ActionClient(self, ComputePathToPose, "compute_path_to_pose", callback_group=self.cb_group)
         self.cli_clear_global = self.create_client(ClearEntireCostmap, "/global_costmap/clear_entirely_global_costmap", callback_group=self.cb_group)
         self.cli_load_mask = self.create_client(LoadMap, "/filter_mask_server/load_map", callback_group=self.cb_group)
@@ -200,6 +209,8 @@ class NeatoDriver(
         self.uart_fault_active, self.uart_recoveries = False, 0
         self._last_wifi_roam_ts = self._last_disconnect_ts = self._last_engage_ok_ts = 0.0
         self.lds_stalled_ev = threading.Event()
+        self._slam_odom_offset = [0.0, 0.0, 0.0]
+        self._slam_odom_started = False
 
     def _init_localization_state(self):
         self._tf_lock, self._loc_lock, self._chamfer_lock, self._env_lock = threading.Lock(), threading.Lock(), threading.Lock(), threading.Lock()
@@ -239,9 +250,10 @@ class NeatoDriver(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["nav", "mapping"], default="nav")
+    parser.add_argument("--parallel-slam", action="store_true")
     args, _ = parser.parse_known_args()
     rclpy.init()
-    node = NeatoDriver(mode=args.mode)
+    node = NeatoDriver(mode=args.mode, parallel_slam=args.parallel_slam)
     exe = MultiThreadedExecutor(num_threads=6)
     exe.add_node(node)
     try:

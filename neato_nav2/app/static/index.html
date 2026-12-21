@@ -22,6 +22,7 @@
       <button id="m_div" onclick="setMode('draw_divider')">+ Add Room Divider</button>
       <span style="flex:1"></span>
       <button class="primary" onclick="callApi('api/mapping/start',{mode:'stock_clean'})">Map Home</button>
+      <button class="primary" onclick="callApi('api/mapping/start',{mode:'quiet_remap'})">Quiet Auto-Map</button>
       <button class="ok" onclick="saveMap()">Save Map</button>
       <button onclick="callApi('api/mapping/stop',{})">Stop Map</button>
       <button onclick="callApi('api/engage')">Engage</button>

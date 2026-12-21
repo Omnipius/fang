@@ -75,14 +75,14 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             for zp in zone_plans
         )
 
-    def _launch_mission_thread(self, zone_plans: list, total_wps: int, vacuum: bool, brush: bool, dock_after: bool):
+    def _launch_mission_thread(self, zone_plans: list, total_wps: int, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False):
         with self.lock:
             self.cancel_ev.clear()
             self.state = "running"
             self.active_zones = [zp["zone_name"] for zp in zone_plans]
             self.wp_index, self.wp_total = 0, total_wps
             self.message = f"Starting clean ({len(zone_plans)} zone(s), {total_wps} steps)"
-            self.thread = threading.Thread(target=self._run, args=(zone_plans, bool(vacuum), bool(brush), bool(dock_after)), daemon=True)
+            self.thread = threading.Thread(target=self._run, args=(zone_plans, bool(vacuum), bool(brush), bool(dock_after), bool(remap_mode), bool(remap_auto_save)), daemon=True)
             self.thread.start()
 
     def _select_zones(self, zone_ids):
@@ -92,14 +92,14 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         wanted = set(zone_ids)
         return all_zones, [z for z in all_zones if z["id"] in wanted]
 
-    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool) -> dict:
+    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False) -> dict:
         sync_info = self.mgr.sync_keepout_mask()
         all_zones, selected = self._select_zones(zone_ids)
         if not selected:
             return {"success": False, "message": "No matching cleaning zones selected"}
         self._clear_ephemeral_live_env()
         amcl = self.mgr.last_amcl or [0.0, 0.0, 0.0]
-        plan = plan_coverage(selected, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=MAP_DISPLAY_PGM, all_zones=all_zones)
+        plan = plan_coverage(selected, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, lane_spacing_m=float(lane_spacing_m), start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=MAP_DISPLAY_PGM, all_zones=all_zones)
         self.mgr.last_preview = plan
         zone_plans = plan.get("zone_plans") or []
         total_wps = self._count_plan_wps(zone_plans)
@@ -107,23 +107,23 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             return {"success": False, "message": "No reachable cleanable cells in selected zones"}
         if self.mgr.error_state:
             self.mgr.clear_error()
-        self._launch_mission_thread(zone_plans, total_wps, vacuum, brush, dock_after)
+        self._launch_mission_thread(zone_plans, total_wps, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save)
         if self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
-    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True) -> dict:
+    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False) -> dict:
         with self.lock:
             if self._starting or (self.thread and self.thread.is_alive()):
                 return {"success": False, "message": "Cleaning mission already running"}
             self._starting = True
         try:
-            return self._start_locked(zone_ids, vacuum, brush, dock_after)
+            return self._start_locked(zone_ids, vacuum, brush, dock_after, lane_spacing_m=lane_spacing_m, remap_mode=remap_mode, remap_auto_save=remap_auto_save)
         finally:
             with self.lock:
                 self._starting = False
 
-    def _init_run_state(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool) -> dict:
+    def _init_run_state(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False) -> dict:
         tracker = CleanedAreaTracker(self.mgr.meta)
         with self.lock:
             self.active_tracker, self.completed_zones = tracker, set()
@@ -133,7 +133,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._eco_off_s, self._eco_off_since, self._motor_zero_since = 0.0, None, 0.0
         return {
             "zone_plans": zone_plans, "vacuum": vacuum, "brush": brush, "dock_after": dock_after,
-            "final_state": "done", "final_msg": "Clean completed",
+            "remap_mode": bool(remap_mode), "remap_auto_save": bool(remap_auto_save),
+            "final_state": "done", "final_msg": "Remap completed" if remap_mode else "Clean completed",
             "run_id": datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
             "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "battery_start_pct": float(self.mgr.latest_status.get("fuel_pct") or 0.0),
@@ -209,8 +210,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         rs["planned_env_ver"] = int(cur_init.get("live_env_version") or 0)
         return True
 
-    def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool):
-        rs = self._init_run_state(zone_plans, vacuum, brush, dock_after)
+    def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False):
+        rs = self._init_run_state(zone_plans, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save)
         try:
             if not self._prepare_mission_start(rs):
                 return

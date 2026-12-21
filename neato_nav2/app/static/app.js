@@ -155,8 +155,9 @@ async function poll() {
     if (st.stack_mode === 'mapping' && (now - lastMapRefresh) > 2000) {
       lastMapRefresh = now;
       refreshMapImg(buildMapUrl('t=' + now));
-    } else if (lastStackMode === 'mapping' && st.stack_mode !== 'mapping') {
+    } else if ((lastStackMode === 'mapping' || lastStackMode === 'remap') && st.stack_mode !== lastStackMode) {
       await loadMeta();
+      await refreshZones();
       refreshMapImg(buildMapUrl('t=' + now));
     } else if (envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0) {
       refreshMapImg(buildMapUrl('e=' + envVer + '_' + now));

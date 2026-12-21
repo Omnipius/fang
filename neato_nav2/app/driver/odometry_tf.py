@@ -17,6 +17,17 @@ from std_msgs.msg import String
 from driver.geom_utils import dist_to_poly_edges, point_in_poly, quat_to_yaw, wrap_angle, yaw_to_quat
 
 
+def _get_tf_message_cls():
+    global _TF_MSG_CLS
+    if _TF_MSG_CLS is None:
+        from tf2_msgs.msg import TFMessage
+        _TF_MSG_CLS = TFMessage
+    return _TF_MSG_CLS
+
+
+_TF_MSG_CLS = None
+
+
 class OdometryTfMixin:
     def _get_odom_snapshot(self) -> tuple:
         lock = getattr(self, "_tf_lock", None)
@@ -24,6 +35,15 @@ class OdometryTfMixin:
             with lock:
                 return float(self.odom_x), float(self.odom_y), float(self.odom_th), float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0))
         return float(self.odom_x), float(self.odom_y), float(self.odom_th), float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0))
+
+    def _get_odom_and_slam_offset(self) -> tuple:
+        lock = getattr(self, "_tf_lock", None)
+        if lock is not None:
+            with lock:
+                off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+                return float(self.odom_x), float(self.odom_y), float(self.odom_th), off
+        off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+        return float(self.odom_x), float(self.odom_y), float(self.odom_th), off
 
     def _set_odom_snapshot(self, ox: float, oy: float, oth: float, vx: float, vth: float):
         lock = getattr(self, "_tf_lock", None)
@@ -47,7 +67,7 @@ class OdometryTfMixin:
             tf_map.transform.translation.z = 0.0
             tf_map.transform.rotation = yaw_to_quat(float(tyaw))
             self.tf_broadcaster.sendTransform(tf_map)
-        ox, oy, oth, _, _ = self._get_odom_snapshot()
+        ox, oy, oth, slam_off = self._get_odom_and_slam_offset()
         tf = TransformStamped()
         tf.header.stamp = now
         tf.header.frame_id = "odom"
@@ -57,7 +77,27 @@ class OdometryTfMixin:
         tf.transform.translation.z = 0.0
         tf.transform.rotation = yaw_to_quat(oth)
         self.tf_broadcaster.sendTransform(tf)
+        self._publish_slam_odom_tf(now, ox, oy, oth, slam_off=slam_off)
         return now
+
+    def _publish_slam_odom_tf(self, now, ox: float, oy: float, oth: float, slam_off: tuple = None):
+        pub = getattr(self, "pub_slam_tf", None)
+        if pub is None:
+            return
+        bx, by, bth = slam_off if slam_off is not None else self._get_odom_and_slam_offset()[3]
+        cb, sb = math.cos(bth), math.sin(bth)
+        sx = bx + cb * ox - sb * oy
+        sy = by + sb * ox + cb * oy
+        sth = wrap_angle(bth + oth)
+        tf_slam = TransformStamped()
+        tf_slam.header.stamp = now
+        tf_slam.header.frame_id = "odom"
+        tf_slam.child_frame_id = "base_link"
+        tf_slam.transform.translation.x = float(sx)
+        tf_slam.transform.translation.y = float(sy)
+        tf_slam.transform.translation.z = 0.0
+        tf_slam.transform.rotation = yaw_to_quat(sth)
+        pub.publish(_get_tf_message_cls()(transforms=[tf_slam]))
 
     def _pose_in_static_bounds(self, mx: float, my: float) -> bool:
         smap = getattr(self, "_static_map_cache", None) or getattr(self, "_static_map", None)
@@ -284,7 +324,8 @@ class OdometryTfMixin:
     def is_nav2_ready(self) -> bool:
         if self.mode == "mapping":
             return self.is_slam_active()
-        return bool(self.plan_client.server_is_ready() and self.cli_load_mask.service_is_ready() and self._init_pose_sent)
+        base_ok = bool(self.plan_client.server_is_ready() and self.cli_load_mask.service_is_ready() and self._init_pose_sent)
+        return (base_ok and self.is_slam_active()) if getattr(self, "parallel_slam", False) else base_ok
 
     def on_map(self, msg: OccupancyGrid):
         with self.map_lock:

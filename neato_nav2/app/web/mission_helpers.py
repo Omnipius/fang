@@ -326,13 +326,16 @@ class MissionHelpersMixin:
                 return False
         return True
 
-    def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None) -> tuple:
+    def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None, remap_mode: bool = False) -> tuple:
         """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
         if not dock_after:
             return ("ok", leg_start_ts, False)
         need, reason = self._needs_recharge(cur, leg_start_ts)
         if not need:
             return ("ok", leg_start_ts, False)
+        if remap_mode:
+            self.mgr.get_logger().warning(f"Low battery during quiet remap ({reason}); docking & saving partial 2cm map instead of killing SLAM")
+            return ("remap_stop_save", reason, False)
         if seg_kind is not None and self.mgr.is_running():
             sr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
             if sr.get("motion"):

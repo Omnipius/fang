@@ -6,7 +6,7 @@ from contextlib import nullcontext
 import math
 import time
 
-from driver.geom_utils import calibrate_battery_pct
+from driver.geom_utils import calibrate_battery_pct, wrap_angle
 
 
 class DriverServicesMixin:
@@ -36,8 +36,29 @@ class DriverServicesMixin:
         elif "ExtPwrPresent" in kv:
             self.ext_pwr = int(kv["ExtPwrPresent"])
 
+    def _accumulate_slam_odom_before_reset(self, zero_odom: bool = False):
+        if not getattr(self, "parallel_slam", False):
+            if zero_odom:
+                self._zero_odom_locked()
+            return
+        lock = getattr(self, "_tf_lock", None) or nullcontext()
+        with lock:
+            if getattr(self, "_slam_odom_started", False):
+                bx, by, bth = getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0))
+                cb, sb = math.cos(bth), math.sin(bth)
+                ox, oy, oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
+                self._slam_odom_offset = [bx + cb * ox - sb * oy, by + sb * ox + cb * oy, wrap_angle(bth + oth)]
+            self._slam_odom_started = True
+            if zero_odom:
+                self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+
+    def _zero_odom_locked(self):
+        lock = getattr(self, "_tf_lock", None) or nullcontext()
+        with lock:
+            self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+
     def _reset_engage_state(self):
-        self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+        self._accumulate_slam_odom_before_reset(zero_odom=True)
         self.wheel_drops = False
         self.uart_fault_active = False
         for ev in (self.uart_fault_ev, self.uart_dead_ev, self.uart_recovered_ev):
@@ -125,6 +146,8 @@ class DriverServicesMixin:
             self.auto_mode = self.engaged = True
             self._push_initial_tf_line()
             got_fresh = self._wait_engage_initial_scan(pre_seq)
+            if getattr(self, "parallel_slam", False) and got_fresh and (self.ext_pwr == 1 or self.vext_v >= 10.0) and getattr(self, "dock_calib_ranges", None) is None:
+                self.dock_calib_ranges = list(self.last_ranges)
             self._seed_engage_pose(saved_last_amcl, got_fresh_scan=got_fresh, relocalize=True)
         finally:
             self._stationary_fix_active = False

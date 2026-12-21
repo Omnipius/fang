@@ -211,7 +211,9 @@ class EspTransportMixin:
         if "AUTO_ON" not in ack:
             self._engage_handshake_active = False
             raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
-        if hasattr(self, "_set_odom_snapshot"):
+        if hasattr(self, "_accumulate_slam_odom_before_reset"):
+            self._accumulate_slam_odom_before_reset(zero_odom=True)
+        elif hasattr(self, "_set_odom_snapshot"):
             self._set_odom_snapshot(0.0, 0.0, 0.0, 0.0, 0.0)
         else:
             self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0

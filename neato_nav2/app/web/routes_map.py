@@ -3,8 +3,10 @@
 """Map rendering, live-env reset/patch, cleaning, restore, and SLAM mapping routes."""
 
 import io
+import math
 import os
 import shutil
+import threading
 
 from aiohttp import web
 import numpy as np
@@ -270,15 +272,97 @@ def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
     return {"success": True, "remaining": len(new_feats)}
 
 
+def _map_png_response_sync(mgr, layer: str, show_lidar: bool, show_ir: bool):
+    use_live = (layer == "slam" and mgr.stack_mode in ("mapping", "remap")) or (
+        layer == "composite" and show_lidar and show_ir and mgr.stack_mode == "mapping"
+    )
+    live_png = mgr.get_live_map_png() if use_live else None
+    if layer == "slam":
+        return live_png, (200 if live_png is not None else 404)
+    body = live_png if live_png is not None else _render_static_map_png(layer, mgr.meta, show_lidar, show_ir)
+    return body, 200
+
+
+_MAPPING_OP_LOCK = threading.Lock()
+
+
+def _validate_quiet_remap_req(mission, data: dict):
+    if not isinstance(data, dict):
+        return None, "Request body must be a JSON object"
+    ms_state = (mission.get_status() or {}).get("state")
+    if ms_state in ("running", "recharging", "stopping"):
+        return None, f"Cannot start quiet remap while mission is {ms_state}"
+    zone_ids = data.get("zone_ids")
+    if zone_ids is not None and (not isinstance(zone_ids, list) or len(zone_ids) == 0):
+        return None, "zone_ids must be a non-empty list when provided"
+    try:
+        lane_spacing_m = float(data.get("lane_spacing_m", 0.50))
+    except (TypeError, ValueError):
+        return None, "lane_spacing_m must be a finite number"
+    if not math.isfinite(lane_spacing_m) or not (0.15 <= lane_spacing_m <= 1.50):
+        return None, "lane_spacing_m must be between 0.15 and 1.50"
+    return {"zone_ids": zone_ids, "lane_spacing_m": lane_spacing_m, "auto_save": bool(data.get("auto_save", True))}, None
+
+
+def _start_quiet_remap_sync(mgr, mission, data: dict) -> dict:
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"success": False, "message": "Another mapping operation is already in progress"}
+    try:
+        opts, err = _validate_quiet_remap_req(mission, data)
+        if err is not None:
+            return {"success": False, "message": err}
+        rem = mgr.start_quiet_remap(timeout_s=50.0)
+        if not rem.get("success"):
+            return rem
+        try:
+            ms = mission.start(
+                zone_ids=opts["zone_ids"],
+                vacuum=False,
+                brush=False,
+                dock_after=True,
+                lane_spacing_m=opts["lane_spacing_m"],
+                remap_mode=True,
+                remap_auto_save=opts["auto_save"],
+            )
+        except Exception as exc:
+            mgr.stop_stack()
+            return {"success": False, "message": f"Quiet remap start failed: {exc}"}
+        if not ms.get("success"):
+            mgr.stop_stack()
+            return ms
+        return {**ms, "mode": "quiet_remap", "stack_mode": mgr.stack_mode}
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+def _stop_mapping_sync(mgr, mission) -> dict:
+    with _MAPPING_OP_LOCK:
+        if mgr.stack_mode == "remap":
+            mission.cancel()
+            t = getattr(mission, "thread", None)
+            if t is not None and t.is_alive():
+                t.join(timeout=5.0)
+        return mgr.stop_mapping()
+
+
+def _save_mapping_sync(mgr) -> dict:
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"success": False, "message": "Another mapping operation is already in progress"}
+    try:
+        return mgr.save_mapping()
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
 def _register_layer_routes(app, mgr):
     async def h_map(request):
         layer = (request.query.get("layer") or "composite").strip().lower()
-        layer = layer if layer in ("composite", "nav", "lidar", "ir") else "composite"
+        layer = layer if layer in ("composite", "nav", "lidar", "ir", "slam") else "composite"
         show_lidar = (request.query.get("lidar") or "1").strip() not in ("0", "false", "no")
         show_ir = (request.query.get("ir") or "1").strip() not in ("0", "false", "no")
-        use_live = layer == "composite" and show_lidar and show_ir and mgr.stack_mode == "mapping"
-        live_png = await run_bg(mgr.get_live_map_png) if use_live else None
-        body = live_png if live_png is not None else await run_bg(_render_static_map_png, layer, mgr.meta, show_lidar, show_ir)
+        body, status = await run_bg(_map_png_response_sync, mgr, layer, show_lidar, show_ir)
+        if status == 404:
+            return web.json_response({"error": "No live SLAM map yet"}, status=404)
         return web.Response(body=body, content_type="image/png")
 
     async def h_map_layers(_):
@@ -312,7 +396,12 @@ def register_map_routes(app, mgr, mission):
             data = await request.json()
         except Exception:
             data = {}
-        return web.json_response(await run_bg(mgr.start_mapping, str(data.get("mode", "stock_clean")), bool(data.get("dry_run", False)), 35.0))
+        if not isinstance(data, dict):
+            return web.json_response({"success": False, "message": "JSON object required"}, status=400)
+        mode = str(data.get("mode", "stock_clean"))
+        if mode in ("quiet_remap", "auto_remap"):
+            return web.json_response(await run_bg(_start_quiet_remap_sync, mgr, mission, data))
+        return web.json_response(await run_bg(mgr.start_mapping, mode, bool(data.get("dry_run", False)), 35.0))
 
     async def h_map_reset_live_env(_):
         def _do():
@@ -335,10 +424,10 @@ def register_map_routes(app, mgr, mission):
         return web.json_response(await run_bg(_do_map_patch_cells, mgr, patches, bool(data.get("include_raw", False))))
 
     async def h_map_save(_):
-        return web.json_response(await run_bg(mgr.save_mapping))
+        return web.json_response(await run_bg(_save_mapping_sync, mgr))
 
     async def h_map_stop(_):
-        return web.json_response(await run_bg(mgr.stop_mapping))
+        return web.json_response(await run_bg(_stop_mapping_sync, mgr, mission))
 
     async def h_map_clean(_):
         return web.json_response(await run_bg(_do_map_clean, mgr))

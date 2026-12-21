@@ -30,6 +30,7 @@ from web.config import (
     _turn_bridge_switch_off,
     load_map_meta,
 )
+from web.mapping_mixin import MappingManagerMixin
 from zones_manager import ZonesManager
 
 
@@ -40,7 +41,7 @@ def _wait_or_sleep(cancel_ev, seconds: float) -> bool:
     return False
 
 
-class Nav2Manager:
+class Nav2Manager(MappingManagerMixin):
     """Supervises on-demand ROS 2 Jazzy + Nav2 stack so idle CPU/RAM stays near zero."""
 
     def __init__(self, meta: dict):
@@ -220,66 +221,6 @@ class Nav2Manager:
             self.keepout_sync_ok = True
             self.keepout_sync_msg = f"Standby ({enabled_cnt} active)"
         return {"success": True, "message": "Nav2 stack stopped (standby)"}
-
-    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0) -> dict:
-        if self.is_running():
-            self.stop_stack()
-        self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run})...")
-        with self._proc_lock:
-            self.proc = subprocess.Popen(["ros2", "launch", "/app/mapping_launch.py"], start_new_session=True)
-        with self._state_lock:
-            self.last_activity_ts = time.monotonic()
-            self.stack_mode = "mapping"
-            self._state_cache_val = None
-            self._state_cache_ts = 0.0
-        ready, reason = self._wait_driver_ready(timeout_s)
-        if not ready:
-            if reason == "timeout":
-                self.stop_stack()
-                return {"success": False, "message": f"slam_toolbox timed out becoming active ({timeout_s:.0f}s)"}
-            self.stack_mode = "standby"
-            return {"success": False, "message": "Mapping stack exited during startup"}
-        res = self.call_driver("POST", "/internal/mapping/start", {"mode": str(mode), "dry_run": bool(dry_run)}, timeout=25.0)
-        if not res.get("success"):
-            self.stop_stack()
-            return res
-        self.nav_state = "mapping"
-        self.keepout_sync_ok = True
-        self.keepout_sync_msg = "Mapping Active"
-        self.last_activity_ts = time.monotonic()
-        return {**res, "stack_mode": self.stack_mode}
-
-    def save_mapping(self) -> dict:
-        if not self.is_running() or self.stack_mode != "mapping":
-            return {"success": False, "message": "Mapping is not running"}
-        res = self.call_driver("POST", "/internal/mapping/save", {}, timeout=15.0)
-        if res.get("success"):
-            self.meta = load_map_meta()
-            self.zones_mgr.recompute_rooms(self.meta, MAP_PGM)
-            self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
-            try:
-                self._http_json("POST", "/internal/mapping/stop", timeout=15.0)
-            except Exception:
-                pass
-            self.stop_stack()
-        return res
-
-    def stop_mapping(self) -> dict:
-        if self.is_running() and self.stack_mode == "mapping":
-            try:
-                self._http_json("POST", "/internal/mapping/stop", timeout=15.0)
-            except Exception as exc:
-                self.logger.warning(f"Mapping stop RPC returned: {exc}")
-        return self.stop_stack()
-
-    def get_live_map_png(self):
-        if not self.is_running() or self.stack_mode != "mapping":
-            return None
-        try:
-            with urllib.request.urlopen(urllib.request.Request(f"{DRIVER_URL}/internal/live_map.png", method="GET"), timeout=2.5) as r:
-                return r.read()
-        except Exception:
-            return None
 
     def call_driver(self, method: str, path: str, body: dict = None, timeout: float = 15.0) -> dict:
         if not self.is_running():
