@@ -19,18 +19,18 @@ class MotionPrimitivesMixin:
     def _wait_uart_during_motion(self) -> str:
         rec_deadline = time.monotonic() + 5.5
         while time.monotonic() < rec_deadline:
+            if not self.engaged or self.wheel_drops:
+                return "fault"
             if self.goal_cancel_ev.is_set():
                 self._send_line("#STOP_WHEELS")
                 return "cancelled"
-            if not self.engaged or self.wheel_drops:
-                return "fault"
             if self.uart_recovered_ev.wait(timeout=0.10):
                 break
+        if not self.engaged or self.wheel_drops:
+            return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
             return "cancelled"
-        if not self.engaged or self.wheel_drops:
-            return "fault"
         if self.uart_recovered_ev.is_set():
             self.uart_fault_ev.clear()
             return "uart_recovered"
@@ -56,11 +56,11 @@ class MotionPrimitivesMixin:
     def _wait_motion_ev(self, ev: threading.Event, timeout_s: float, stop_on_obstacle: bool = False, stop_on_bumper: bool = False) -> str:
         deadline = time.monotonic() + float(timeout_s)
         while time.monotonic() < deadline:
+            if not self.engaged or self.wheel_drops:
+                return "fault"
             if self.goal_cancel_ev.is_set():
                 self._send_line("#STOP_WHEELS")
                 return "cancelled"
-            if not self.engaged or self.wheel_drops:
-                return "fault"
             if self.uart_fault_ev.is_set():
                 return self._wait_uart_during_motion()
             hit = self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
@@ -99,11 +99,11 @@ class MotionPrimitivesMixin:
         return {"success": res_st not in ("cancelled", "fault"), "status": res_st}
 
     def _ir_falloff_poll(self, max_ws_mm: float):
+        if not self.engaged or self.wheel_drops:
+            return "fault"
         if self.goal_cancel_ev.is_set():
             self._send_line("#STOP_WHEELS")
             return "cancelled"
-        if not self.engaged or self.wheel_drops:
-            return "fault"
         if self.stalled_ev.is_set():
             self.stalled_ev.clear()
             return "stalled"

@@ -93,10 +93,10 @@ class MissionStripesMixin:
             self.wp_index, self.active_phase, self.phase_wp_seq = rs["step_done"], "furniture", f_base + w_idx
             self.message = f"Edging {zname} furniture ({rs['step_done']}/{rs['total_steps']})"
         if wpt.get("action") in ("rotate", "reverse"):
-            res = self._exec_corner_action(rs, wpt["action"], wpt, f"{zname} furniture")
-            if self.cancel_ev.is_set() or res.get("status") == "cancelled":
+            rc_st = self._run_corner_action_with_recovery(rs, wpt["action"], wpt, f"{zname} furniture", zname, profile="edge")
+            if rc_st == "cancelled":
                 return w_idx + 1, self._abort(rs, "cancelled", f"Cancelled edging furniture in {zname}")
-            if res.get("status") == "fault":
+            if rc_st == "fault":
                 return w_idx + 1, self._abort(rs, "fault", f"Fault during {zname} furniture {wpt['action']}", capture_snap=True)
             return w_idx + 1, True
         return self._exec_furniture_drive(rs, fl, w_idx, c_pose, did_rc, zname)

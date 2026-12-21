@@ -10,10 +10,11 @@ from driver.geom_utils import wrap_angle
 
 class CornerRotateMixin:
     def _abort_status(self):
-        if self.goal_cancel_ev.is_set():
-            return {"success": False, "status": "cancelled"}
+        # Check disconnect/wheel-drop BEFORE goal_cancel_ev because TCP timeout sets both.
         if not self.engaged or self.wheel_drops:
             return {"success": False, "status": "fault"}
+        if self.goal_cancel_ev.is_set():
+            return {"success": False, "status": "cancelled"}
         return None
 
     def _current_bumper_mask(self) -> int:

@@ -256,6 +256,22 @@ class ContinuousCornersAndFurnitureTests(unittest.TestCase):
         runner.cancel()
         self.assertEqual(runner.state, "stopping")
 
+    def test_disconnect_beats_cancel_and_recovers_corner_action(self):
+        drv = make_behavior_driver()
+        drv.engaged = False
+        drv.wheel_drops = False
+        drv.goal_cancel_ev.set()
+        self.assertEqual(drv._abort_status()["status"], "fault")
+
+        runner = _make_runner_stub()
+        attempts, recovered = [], []
+        runner._exec_corner_action = lambda rs, act, wp, lbl: (attempts.append(1), {"success": len(attempts) >= 2, "status": "fault" if len(attempts) == 1 else "done"})[1]
+        runner._recover_disconnect = lambda *a, **k: (recovered.append(1), True)[1]
+        rs = {"vacuum": False, "brush": False}
+        self.assertEqual(runner._run_corner_action_with_recovery(rs, "rotate", {"yaw": 0.0}, "Edge 3", "Kitchen"), "ok")
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(len(attempts), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

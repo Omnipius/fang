@@ -304,6 +304,21 @@ class MissionPhasesMixin:
         ectx["replans"], ectx["last_rp"] = ectx["replans"] + 1, ei
         return new_ring, new_zp
 
+    def _run_corner_action_with_recovery(self, rs: dict, act: str, wp: dict, label: str, zname: str, profile: str = "edge") -> str:
+        res = self._exec_corner_action(rs, act, wp, label)
+        if self.cancel_ev.is_set():
+            return "cancelled"
+        disconnected = res.get("status") == "fault" or not self.mgr.get_live_state().get("status", {}).get("engaged", True)
+        if disconnected:
+            if self._recover_disconnect(f"{label} {act}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile=profile):
+                res = self._exec_corner_action(rs, act, wp, label)
+                if self.cancel_ev.is_set():
+                    return "cancelled"
+                if res.get("status") != "fault":
+                    return "ok"
+            return "fault"
+        return "ok"
+
     def _step_edge_waypoint(self, rs: dict, ring: list, ei: int, cur: dict, did_rc: bool, c_pose, zname: str):
         ewp = ring[ei]
         if not self._motors_desired_on and not rs["tracker"].is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
@@ -315,10 +330,10 @@ class MissionPhasesMixin:
             self.message = f"Edging {zname} ({rs['step_done']}/{rs['total_steps']})"
         act = ewp.get("action")
         if act in ("rotate", "reverse"):
-            res = self._exec_corner_action(rs, act, ewp, f"Edge {ei}/{len(ring) - 1}")
-            if self.cancel_ev.is_set() or res.get("status") == "cancelled":
+            rc_st = self._run_corner_action_with_recovery(rs, act, ewp, f"Edge {ei}/{len(ring) - 1}", zname, profile="edge")
+            if rc_st == "cancelled":
                 return "cancelled", ei + 1, None, self._abort(rs, "cancelled", f"Cancelled edging {zname}")
-            if res.get("status") == "fault":
+            if rc_st == "fault":
                 return "fault", ei + 1, None, self._abort(rs, "fault", f"Fault during {zname} edge {act}", capture_snap=True)
             return "next", ei + 1, None, True
         target_idx, via_pts, end_corner = self._chain_straight_drive_run(ring, ei, blocked_fn=self._edge_waypoints_blocked_by_live_env_single)
