@@ -18,6 +18,44 @@ from web import mission_helpers  # noqa: E402
 import web_status  # noqa: E402
 
 
+def _ray_hits_seg(ox, oy, dx, dy, ax, ay, bx, by):
+    vx, vy = bx - ax, by - ay
+    det = dx * (-vy) - dy * (-vx)
+    if abs(det) < 1e-9:
+        return None
+    t = ((ax - ox) * (-vy) - (ay - oy) * (-vx)) / det
+    u = (dx * (ay - oy) - dy * (ax - ox)) / det
+    return t if (t > 0.0 and 0.0 <= u <= 1.0) else None
+
+
+def _synth_dock_scan(rx, ry, rth, include_corner_shelf=False, laser_x_offset=0.0):
+    # Back wall along x = 0.0, dock tower centered at y = 0.0 (w=0.25m, protrusion=0.075m)
+    ox = rx + laser_x_offset * math.cos(rth)
+    oy = ry + laser_x_offset * math.sin(rth)
+    if include_corner_shelf:
+        segs = [
+            (0.0, -0.30, 0.0, -0.125),
+            (0.0, -0.30, 1.20, -0.30),
+            (0.075, -0.125, 0.075, 0.125),
+            (0.0, 0.125, 0.0, 0.26),
+            (0.38, 0.26, 0.38, 0.68),
+            (0.0, 0.26, 0.38, 0.26),
+        ]
+    else:
+        segs = [
+            (0.0, -0.45, 0.0, -0.125),
+            (0.075, -0.125, 0.075, 0.125),
+            (0.0, 0.125, 0.0, 0.65),
+        ]
+    ranges = [5.0] * 360
+    for deg in range(360):
+        ang = rth + math.radians(deg)
+        dx, dy = math.cos(ang), math.sin(ang)
+        best = min((t for seg in segs if (t := _ray_hits_seg(ox, oy, dx, dy, *seg)) is not None), default=5.0)
+        ranges[deg] = best if best >= 0.16 else float("nan")
+    return ranges
+
+
 class _FakeMgr:
     def __init__(self):
         self.mqtt_bridge = None
@@ -165,40 +203,142 @@ class DockingAndBatteryTests(unittest.TestCase):
         self.assertFalse(res)
         self.assertTrue(disengaged)
 
-    def test_dock_steer_trusts_side_wall_over_disagreeing_notch_without_sidestep(self):
+    def test_dock_bumpout_primary_and_side_wall_fallback(self):
         drv = make_stub_driver()
         drv.dock_wall_target = 0.282
         drv.dock_wall_yaw_ref = -0.117
         drv.dock_staging_yaw = 0.0
         drv.amcl_pose = [0.40, 0.0, 0.0]
-        faulty_m = {
+        # Primary: dock bump-out overrides disagreeing stale side wall target
+        bump_m = {
             "fit_ok": True,
+            "back_fit_ok": True,
+            "dock_bumpout": True,
+            "bump_y_err": 0.10,
+            "wall_yaw": 0.0,
+            "wall_yaw_ref": 0.0,
             "d_wall": 0.412,
-            "wall_yaw": -0.117,
             "d_back": 0.50,
             "dist_to_contacts": 0.34,
-            "dock_notch": True,
-            "notch_y_err": -0.164,
         }
-        # Too far left (+0.130m) -> positive delta_yaw angles nose left so reverse swings rear right
-        dyaw, spd_mms, rem_mm = drv._compute_dock_steer_cmd(faulty_m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
-        self.assertGreater(dyaw, 0.10)
+        self.assertAlmostEqual(drv._select_dock_lateral_err(bump_m, lat_off=0.0, use_side_wall=True, eff_target=0.282), 0.10, places=3)
+        dyaw, spd_mms, rem_mm = drv._compute_dock_steer_cmd(bump_m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
+        self.assertGreater(dyaw, 0.15)
         self.assertEqual(spd_mms, 32)
         self.assertEqual(rem_mm, 410)
-        # Near contact (<0.04m) -> tapers lateral offset angle to 0 to square up straight on contacts
-        near_m = dict(faulty_m, dist_to_contacts=0.03)
-        dyaw_near, spd_near, _ = drv._compute_dock_steer_cmd(near_m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
+        # Close-range (<0.14m): bump-out drops below LDS 0.16m min range -> hold square to back wall (y_err=0)
+        close_m = dict(bump_m, dock_bumpout=False, bump_y_err=None, dist_to_contacts=0.10)
+        self.assertAlmostEqual(drv._select_dock_lateral_err(close_m, lat_off=0.0, use_side_wall=True, eff_target=0.282), 0.0, places=3)
+        dyaw_near, spd_near, _ = drv._compute_dock_steer_cmd(dict(bump_m, dist_to_contacts=0.03), lat_off=0.0, use_side_wall=True, eff_target=0.282)
         self.assertAlmostEqual(dyaw_near, 0.0, places=3)
         self.assertEqual(spd_near, 18)
+        # Fallback to side wall only when no bump-out and beyond close range
+        fb_m = dict(bump_m, dock_bumpout=False, bump_y_err=None, dist_to_contacts=0.35)
+        self.assertAlmostEqual(drv._select_dock_lateral_err(fb_m, lat_off=0.0, use_side_wall=True, eff_target=0.282), 0.13, places=3)
         # No 90-deg sidestep commands emitted by _dock_align_to_walls when enough runway exists
         sent = []
         drv.engaged, drv.sock, drv.wheel_drops = True, object(), False
         drv._send_line = lambda c: (sent.append(c), True)[1]
-        drv._dock_align_to_walls(dict(faulty_m, d_back=0.58), 1, 0.0, True, 0.282)
+        drv._dock_align_to_walls(dict(bump_m, d_back=0.58), 1, 0.0, True, 0.282)
         self.assertEqual(sent, [])
 
-        open_err = drv._select_dock_lateral_err(faulty_m, lat_off=0.04, use_side_wall=False, eff_target=0.0)
-        self.assertAlmostEqual(open_err, -0.204, places=3)
+    def test_dock_bumpout_open_wall_corner_shelf_and_closed_loop_reverse(self):
+        from driver.dock_geometry import measure_dock_from_scan
+
+        # 1. Open flat wall (no side wall at all!)
+        m_open = measure_dock_from_scan(_synth_dock_scan(0.55, 0.08, 0.0, False))
+        self.assertIsNotNone(m_open)
+        self.assertTrue(m_open["back_fit_ok"])
+        self.assertTrue(m_open["dock_bumpout"])
+        self.assertAlmostEqual(m_open["bump_y_err"], 0.08, delta=0.015)
+        self.assertAlmostEqual(m_open["wall_yaw"], 0.0, delta=0.03)
+        self.assertAlmostEqual(m_open["wall_yaw_ref"], 0.0, places=4)
+
+        # 2. Corner + adjacent black shelf matching photo, laterally offset +12cm and yawed +/-10deg
+        for yaw_deg in (-10.0, 0.0, 10.0):
+            y_r = 0.12
+            m_cs = measure_dock_from_scan(_synth_dock_scan(0.55, y_r, math.radians(yaw_deg), True), dock_wall_target=0.282, dock_wall_yaw_ref=-0.117)
+            self.assertIsNotNone(m_cs, f"yaw={yaw_deg}")
+            self.assertTrue(m_cs["dock_bumpout"], f"yaw={yaw_deg} m={m_cs}")
+            self.assertAlmostEqual(m_cs["bump_y_err"], y_r, delta=0.018, msg=f"yaw={yaw_deg} m={m_cs}")
+            self.assertAlmostEqual(m_cs["wall_yaw"], math.radians(yaw_deg), delta=0.035)
+            self.assertAlmostEqual(m_cs["wall_yaw_ref"], 0.0, places=4)
+
+        # 3. Closed-loop kinematic reverse backup simulation with real LDS turret offset (-0.0929m) & 0.20s scan cadence
+        drv = make_stub_driver()
+        drv.dock_wall_target, drv.dock_wall_yaw_ref, drv.dock_staging_yaw, drv.dock_rear_angle_deg = 0.282, -0.117, 0.0, 180.0
+        drv._dock_target_odom_th = None
+        rx, ry, rth, dt, last_spd, last_w = 0.64, 0.12, -0.15, 0.20, 24, 0.0
+        for _ in range(160):
+            drv.amcl_pose, drv.odom_th = [rx, ry, rth], rth
+            drv.last_ranges = _synth_dock_scan(rx, ry, rth, True, laser_x_offset=-0.0929)
+            m = drv._measure_dock_walls(drv.last_ranges)
+            if (rx - 0.0929) >= 0.30:
+                self.assertIsNotNone(m, f"rx={rx:.3f} ry={ry:.3f} rth={rth:.3f}")
+            if m is not None and m.get("back_fit_ok") and float(m.get("d_back", 1.0)) < 0.26:
+                cmd = drv._close_range_square_steer(m)
+                last_w = max(-0.22, min(0.22, 1.8 * cmd[0])) if cmd is not None else 0.0
+                last_spd = cmd[1] if cmd is not None else 18
+            elif m is not None:
+                drv._dock_target_odom_th = rth - (float(m["wall_yaw"]) - float(m.get("wall_yaw_ref", 0.0)))
+                dyaw, last_spd, _ = drv._compute_dock_steer_cmd(m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
+                last_w = max(-0.22, min(0.22, 1.8 * dyaw))
+            else:
+                last_w = 0.0
+            v = -last_spd * 0.001
+            rth += last_w * dt
+            rx += v * math.cos(rth) * dt
+            ry += v * math.sin(rth) * dt
+            if (rx - 0.0929) <= 0.143:
+                break
+        self.assertLess(abs(ry), 0.035, f"final y={ry:.3f}m th={rth:.3f}")
+        self.assertLess(abs(rth), 0.06, f"final y={ry:.3f}m th={rth:.3f}")
+
+    def test_dock_geometry_rejects_recessed_doorway_and_side_bag_and_freezes_close_range(self):
+        from driver.dock_geometry import measure_dock_from_scan
+
+        # Recessed doorway behind the dock wall (x=-0.20) must not steal fit_back_wall
+        segs_door = [
+            (0.0, -0.50, 0.0, -0.125),
+            (0.075, -0.125, 0.075, 0.125),
+            (0.0, 0.125, 0.0, 0.30),
+            (-0.20, 0.30, -0.20, 0.90),
+        ]
+        ranges_door = [5.0] * 360
+        for deg in range(360):
+            dx, dy = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+            best = min((t for seg in segs_door if (t := _ray_hits_seg(0.55, 0.0, dx, dy, *seg)) is not None), default=5.0)
+            ranges_door[deg] = best if best >= 0.16 else float("nan")
+        m_door = measure_dock_from_scan(ranges_door)
+        self.assertIsNotNone(m_door)
+        self.assertAlmostEqual(m_door["d_back"], 0.55, delta=0.03)
+        self.assertTrue(m_door["dock_bumpout"])
+
+        # Side bag at y=+0.42m with no dock must NOT trigger a false bump-out (max_u_m=0.35)
+        segs_bag = [
+            (0.0, -0.50, 0.0, 0.31),
+            (0.08, 0.31, 0.08, 0.53),
+            (0.0, 0.53, 0.0, 0.90),
+        ]
+        ranges_bag = [5.0] * 360
+        for deg in range(360):
+            dx, dy = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+            best = min((t for seg in segs_bag if (t := _ray_hits_seg(0.55, 0.0, dx, dy, *seg)) is not None), default=5.0)
+            ranges_bag[deg] = best if best >= 0.16 else float("nan")
+        m_bag = measure_dock_from_scan(ranges_bag)
+        self.assertIsNotNone(m_bag)
+        self.assertFalse(m_bag["dock_bumpout"])
+
+        # Close-range < 0.26m squares using last clean odometry heading, NOT phantom -15.3deg LIDAR yaw
+        drv = make_stub_driver()
+        drv.dock_wall_target, drv.dock_wall_yaw_ref, drv.dock_staging_yaw, drv.dock_rear_angle_deg = 0.282, -0.117, 0.0, 180.0
+        drv.amcl_pose, drv.odom_th, drv._dock_target_odom_th = [0.21, 0.10, 0.0], 0.0, 0.0
+        drv.last_ranges = _synth_dock_scan(0.21, 0.10, 0.0, True)
+        sent = []
+        drv._send_line = lambda c: (sent.append(c), True)[1]
+        drv._try_send_dock_steer(0.0, True, 0.282, 0.0)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith("#DOCK_STEER 0.0000 18 "), sent)
 
     def test_measure_dock_walls_on_synthetic_corner_scan(self):
         drv = make_stub_driver()

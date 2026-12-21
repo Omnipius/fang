@@ -318,6 +318,15 @@ class FrameParserMixin:
         dt_ms = abs(lf_ts - rf_ts) * 1000.0
         return (2 if lf_ts < rf_ts else 4, dt_ms) if dt_ms >= 5.0 else (0, 0.0)
 
+    def _record_recent_bump(self, bmask_ev: int):
+        self._last_bump_ts = time.monotonic()
+        low_mask = bmask_ev & 15
+        if low_mask and getattr(self, "busy_maneuver", None) != "dock_backup":
+            self._recent_bump_mask = low_mask
+            self._recent_bump_ts = self._last_bump_ts
+            pose = getattr(self, "amcl_pose", None)
+            self._recent_bump_pose = (float(pose[0]), float(pose[1]), float(pose[2])) if pose and len(pose) >= 3 else None
+
     def _handle_bumper_event(self, ev: str):
         parts = ev.split()
         if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
@@ -338,7 +347,7 @@ class FrameParserMixin:
             self.last_bump_lead_bit, self.last_bump_diff_ms = bmask_ev & 6, None
         else:
             self.last_bump_lead_bit, self.last_bump_diff_ms = 0, None
-        self._last_bump_ts = time.monotonic()
+        self._record_recent_bump(bmask_ev)
         self.bumper_ev.set()
         self.move_done_ev.set()
         self._notify_motion()

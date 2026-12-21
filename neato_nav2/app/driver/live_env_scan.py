@@ -363,21 +363,54 @@ class LiveEnvScanMixin:
         sf_path = os.path.join(maps_dir, "sensor_features.json")
         feats, stats = merge_session_observations(load_sensor_features(sf_path), obs, clear_pts=clear_pts)
         save_sensor_features(feats, sf_path)
-        lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
-        src_pgm = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
-        if os.path.exists(src_pgm):
-            with Image.open(src_pgm) as im:
+        lidar_pgm, disp_pgm = os.path.join(maps_dir, "map_lidar.pgm"), os.path.join(maps_dir, "map_display.pgm")
+        src_lidar = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
+        src_nav = disp_pgm if os.path.exists(disp_pgm) else src_lidar
+        if os.path.exists(src_lidar):
+            with Image.open(src_lidar) as im:
                 lidar_arr = np.array(im.convert("L"), dtype=np.uint8)
+            with Image.open(src_nav) as nim:
+                nav_base_arr = np.array(nim.convert("L"), dtype=np.uint8)
             h, w = lidar_arr.shape
             res, ox, oy = float(base_smap["res"]), float(base_smap["ox"]), float(base_smap["oy"])
             ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lidar_arr)
-            nav_arr = apply_features_to_nav_map(lidar_arr, feats, res, ox, oy)
+            nav_arr = apply_features_to_nav_map(nav_base_arr, feats, res, ox, oy)
             ir_p, nav_p = os.path.join(maps_dir, "map_ir.pgm"), os.path.join(maps_dir, "map.pgm")
             _atomic_save_pgm(ir_p, ir_arr)
             _atomic_save_pgm(nav_p, nav_arr)
             _mirror_to_ha(ir_p, maps_dir)
             _mirror_to_ha(nav_p, maps_dir)
         return stats
+
+    def _refresh_nav_map_from_display_unlocked(self, map_pgm: str, base_smap: dict):
+        maps_dir = os.path.dirname(map_pgm)
+        disp_pgm = os.path.join(maps_dir, "map_display.pgm")
+        if not os.path.exists(disp_pgm):
+            return
+        feats = load_sensor_features(os.path.join(maps_dir, "sensor_features.json"))
+        with Image.open(disp_pgm) as nim:
+            nav_base = np.array(nim.convert("L"), dtype=np.uint8)
+        nav_arr = apply_features_to_nav_map(nav_base, feats, float(base_smap["res"]), float(base_smap["ox"]), float(base_smap["oy"]))
+        nav_p = os.path.join(maps_dir, "map.pgm")
+        _atomic_save_pgm(nav_p, nav_arr)
+        _mirror_to_ha(nav_p, maps_dir)
+
+    def _run_furniture_commit_unlocked(self, base_smap: dict, islands: list, log_odds) -> dict:
+        map_pgm = getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
+        maps_dir = os.path.dirname(map_pgm)
+        disp_pgm, lidar_pgm = os.path.join(maps_dir, "map_display.pgm"), os.path.join(maps_dir, "map_lidar.pgm")
+        target_pgm = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
+        res = commit_furniture_updates_to_static(
+            target_pgm, disp_pgm, base_smap, islands, log_odds, self._env_structural_mask,
+            getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
+            wall_clearable=getattr(self, "_env_wall_clearable", None),
+            wall_unk=getattr(self, "_env_wall_unk", None),
+            static_hit_counts=getattr(self, "_env_static_hit_counts", None),
+        )
+        res["sensor_features"] = self._commit_sensor_features_unlocked(map_pgm, base_smap)
+        if res.get("committed") and not res.get("sensor_features"):
+            self._refresh_nav_map_from_display_unlocked(map_pgm, base_smap)
+        return res
 
     def commit_furniture_updates(self) -> dict:
         """Commit verified session furniture updates and sensor discrepancies to static map layers."""
@@ -392,20 +425,8 @@ class LiveEnvScanMixin:
         with (env_lock if env_lock is not None else nullcontext()):
             base_smap, islands, log_odds = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None), getattr(self, "_env_log_odds", None)
             if log_odds is not None and base_smap is not None and islands is not None:
-                map_pgm = getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
-                maps_dir = os.path.dirname(map_pgm)
-                disp_pgm = os.path.join(maps_dir, "map_display.pgm")
-                lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
-                target_pgm = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
                 try:
-                    res = commit_furniture_updates_to_static(
-                        target_pgm, disp_pgm, base_smap, islands, log_odds, self._env_structural_mask,
-                        getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
-                        wall_clearable=getattr(self, "_env_wall_clearable", None),
-                        wall_unk=getattr(self, "_env_wall_unk", None),
-                        static_hit_counts=getattr(self, "_env_static_hit_counts", None),
-                    )
-                    res["sensor_features"] = self._commit_sensor_features_unlocked(map_pgm, base_smap)
+                    res = self._run_furniture_commit_unlocked(base_smap, islands, log_odds)
                     if res.get("committed"):
                         self.get_logger().info(f"[STATIC_FURNITURE_COMMIT] {res}")
                 except Exception as exc:

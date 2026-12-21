@@ -317,7 +317,7 @@ def rebuild_layers_from_clean(lidar_arr: np.ndarray, display_arr: np.ndarray, ma
     feats = load_sensor_features(sf_path)
     h, w = lidar_arr.shape
     ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lidar_arr)
-    nav_arr = apply_features_to_nav_map(lidar_arr, feats, res, ox, oy)
+    nav_arr = apply_features_to_nav_map(display_arr, feats, res, ox, oy)
     lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
     lidar_yml = os.path.join(maps_dir, "map_lidar.yaml")
     ir_pgm = os.path.join(maps_dir, "map_ir.pgm")

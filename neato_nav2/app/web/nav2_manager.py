@@ -16,7 +16,8 @@ import urllib.request
 
 from diagnostics import DiagnosticsStore
 from map_cleaner import clean_map_file
-from map_layers import ensure_map_layers
+from map_layers import ensure_map_layers, rebuild_layers_from_clean
+import numpy as np; from PIL import Image
 from web.config import (
     ADDON_VERSION,
     DRIVER_URL,
@@ -82,10 +83,12 @@ class Nav2Manager:
             ensure_map_layers("/data/maps")
             return
         try:
-            cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=float(self.meta.get("resolution", 0.05)), display_pgm=MAP_DISPLAY_PGM)
-            ensure_map_layers("/data/maps")
-            self.meta = load_map_meta()
-            self.logger.info(f"[MAP_CLEAN] {cres}")
+            res_m = float(self.meta.get("resolution", 0.05))
+            cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=res_m, display_pgm=MAP_DISPLAY_PGM)
+            if cres.get("success") and os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM):
+                ox, oy = (self.meta.get("origin") or [0.0, 0.0])[:2]
+                rebuild_layers_from_clean(np.array(Image.open(MAP_PGM).convert("L"), np.uint8), np.array(Image.open(MAP_DISPLAY_PGM).convert("L"), np.uint8), "/data/maps", res_m, float(ox), float(oy))
+            ensure_map_layers("/data/maps"); self.meta = load_map_meta(); self.logger.info(f"[MAP_CLEAN] {cres}")
         except Exception as exc:
             self.logger.warning(f"[MAP_CLEAN] Startup clean skipped: {exc}")
 

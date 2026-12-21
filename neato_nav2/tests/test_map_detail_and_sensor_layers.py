@@ -116,6 +116,9 @@ class MapDetailAndSensorLayersTests(unittest.TestCase):
             lidar_arr = np.full((h, w), 254, dtype=np.uint8)
             lidar_arr[:2, :] = lidar_arr[-2:, :] = lidar_arr[:, :2] = lidar_arr[:, -2:] = 0
             disp_arr = lidar_arr.copy()
+            # Chair leg in display_arr must block nav layer (map.pgm) while staying free in pure LIDAR layer
+            leg_r, leg_c = (h - 1) - 25, 25
+            disp_arr[leg_r, leg_c] = 0
             feats = []
             obs = {
                 "bumper_overhang": [(1.50, 1.50), (1.51, 1.50)],
@@ -132,9 +135,11 @@ class MapDetailAndSensorLayersTests(unittest.TestCase):
             lid_out = np.array(Image.open(os.path.join(tmp, "map_lidar.pgm")).convert("L"))
             ir_out = np.array(Image.open(os.path.join(tmp, "map_ir.pgm")).convert("L"))
 
-            # Pure LIDAR layer stays free at bumper overhang and glass passthrough; Navigation layer blocks both.
+            # Pure LIDAR layer stays free at chair leg, bumper overhang, and glass passthrough; nav layer blocks all three.
             ovh_r, ovh_c = (h - 1) - 30, 30
             pt_r, pt_c = (h - 1) - 10, 10
+            self.assertGreaterEqual(int(lid_out[leg_r, leg_c]), 230)
+            self.assertLess(int(nav_out[leg_r, leg_c]), 100)
             self.assertGreaterEqual(int(lid_out[ovh_r, ovh_c]), 230)
             self.assertLess(int(nav_out[ovh_r, ovh_c]), 100)
             self.assertGreaterEqual(int(lid_out[pt_r, pt_c]), 230)

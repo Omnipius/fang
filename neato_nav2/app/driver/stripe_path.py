@@ -249,7 +249,7 @@ class StripePathMixin:
             if not (abs(along) <= 0.11 and -0.110 <= lat <= 0.150):
                 return None
             return (s_val, abs(lat) <= 0.105 and s_val <= 0.85)
-        return (s_val, d2_min <= 0.12 * 0.12 and s_val <= 0.85)
+        return (s_val, d2_min <= 0.175 * 0.175 and s_val <= 1.25)
 
     def _scan_blocked_ready(self, pts: list) -> bool:
         return bool(pts and len(pts) >= 2 and self._last_scan_ts > 0 and (time.monotonic() - self._last_scan_ts) <= 4.0)
@@ -329,7 +329,8 @@ class StripePathMixin:
         goal_clr, goal_live_obs = self._point_live_clearance(x, y)
         fwd_min = self._recovery_front_min()
         bumped_front = bool(int(getattr(self, "last_bump_event_mask", 0)) & 15)
-        tight = rob_clr < 0.19 or fwd_min < 0.28 or bumped_front
+        start_trapped = (not goal_live_obs) and goal_clr >= 0.22 and rob_clr < 0.35
+        tight = rob_clr < 0.26 or fwd_min < 0.28 or bumped_front or start_trapped
         nudged_early = allow_goal_nudge and (goal_clr < 0.14 or goal_live_obs)
         return {"rx": rx, "ry": ry, "fwd_min": fwd_min, "bumped_front": bumped_front, "tight": tight, "nudged_early": nudged_early}
 

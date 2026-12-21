@@ -239,14 +239,26 @@ class PathEventsMixin:
             while getattr(self, "_nav2_live_map_syncing", False) and time.monotonic() < wait_end:
                 time.sleep(0.05)
 
+    def _should_proactive_replan(self, ps: dict, blocked: bool, blk_d: float, n_hits: int) -> bool:
+        if not blocked:
+            return False
+        thin_leg = (self.motion_profile != "edge") and ps["proactive_blk_streak"] >= 2 and blk_d <= 0.85 and n_hits >= 2
+        return ps["proactive_blk_streak"] >= 2 or (blk_d <= 0.65 and n_hits >= 5) or thin_leg
+
+    def _proactive_resume_if_needed(self, ps: dict, st, cont: bool, was_moving: bool):
+        if st is None and not cont and was_moving and ps.get("pts"):
+            self._send_path_ps(ps["pts"], ps)
+        return st, cont
+
     def _proactive_replan_if_blocked(self, ps: dict, now: float, abort_check):
         ps["last_scan_check_ts"] = now
         blocked, blk_d, n_hits = self._path_blocked_by_scan(ps["pts"], lookahead_m=0.90 if self.motion_profile == "edge" else 1.65)
         ps["proactive_blk_streak"] = (ps["proactive_blk_streak"] + 1) if blocked else 0
-        if not (blocked and (ps["proactive_blk_streak"] >= 2 or (blk_d <= 0.65 and n_hits >= 5))):
+        if not self._should_proactive_replan(ps, blocked, blk_d, n_hits):
             return None, False
         # Decelerate moving wheels while running synchronous live-env sync & replan.
-        if abs(float(getattr(self, "vx", 0.0) or 0.0)) > 0.02:
+        was_moving = abs(float(getattr(self, "vx", 0.0) or 0.0)) > 0.02
+        if was_moving:
             self._send_line("#STOP_WHEELS")
         self._sync_live_env_on_proactive(now)
         if self.motion_profile in ("edge", "clean") and self._point_live_clearance(ps["x"], ps["y"])[1]:
@@ -254,7 +266,8 @@ class PathEventsMixin:
             self._send_line("#STOP_WHEELS")
             self.last_error = f"ComputePathToPose found no path: target ({ps['x']:.2f}, {ps['y']:.2f}) occupied on live map"
             return GoalStatus.STATUS_ABORTED, True
-        return self._apply_proactive_replan_result(ps, blk_d, n_hits, abort_check)
+        st, cont = self._apply_proactive_replan_result(ps, blk_d, n_hits, abort_check)
+        return self._proactive_resume_if_needed(ps, st, cont, was_moving)
 
     def _apply_proactive_replan_result(self, ps: dict, blk_d: float, n_hits: int, abort_check):
         x, y, yaw = ps["x"], ps["y"], ps["yaw"]

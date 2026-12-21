@@ -240,11 +240,31 @@ class BumperSensorsMixin:
                     out.append(math.atan2(my - ry_o, mx - rx_o))
             return out
 
+    def _effective_bump_mask(self) -> int:
+        cur = int(self.last_bump_event_mask) & 15
+        if cur:
+            return cur
+        rec = int(getattr(self, "_recent_bump_mask", 0)) & 15
+        if not rec or (time.monotonic() - float(getattr(self, "_recent_bump_ts", 0.0))) >= 20.0:
+            return 0
+        bp = getattr(self, "_recent_bump_pose", None)
+        if bp is not None:
+            if math.hypot(float(self.amcl_pose[0]) - bp[0], float(self.amcl_pose[1]) - bp[1]) > 0.25:
+                return 0
+            if abs(wrap_angle(float(self.amcl_pose[2]) - bp[2])) > 0.45:
+                return 0
+        return rec
+
+    def _apply_bumper_sector_penalties(self, scores: dict, eff_bump: int):
+        for bit, sec, pen in ((3, 45, 2.5), (1, 90, 1.5), (12, 315, 2.5), (8, 270, 1.5)):
+            if eff_bump & bit:
+                scores[sec] -= pen
+
     def _score_escape_sectors(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> dict:
         scores = {c: 0.6 * sector_min[c] + 0.4 * sector_clear[c] for c in sector_min}
-        scores[0] -= 2.0 if (bumped_front or prefer_back) else 0.0
-        scores[45] -= 0.15 if (self.last_bump_event_mask & 3) else 0.0
-        scores[315] -= 0.15 if (self.last_bump_event_mask & 12) else 0.0
+        eff_bump = self._effective_bump_mask()
+        scores[0] -= 2.0 if (bumped_front or prefer_back or bool(eff_bump & 6)) else 0.0
+        self._apply_bumper_sector_penalties(scores, eff_bump)
         rth_o = float(self.amcl_pose[2])
         near_conf = self._near_confirmed_angles(float(self.amcl_pose[0]), float(self.amcl_pose[1]))
         for c in list(scores):

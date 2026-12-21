@@ -13,6 +13,7 @@ import time
 import numpy as np
 from PIL import Image
 
+from driver.dock_geometry import ols_y_of_x
 from map_cleaner import clean_occupancy_map_layers
 from map_layers import rebuild_layers_from_clean
 
@@ -27,7 +28,7 @@ class MappingControllerMixin:
                 rear_pts.append((r * math.sin(a), r * math.cos(a)))
         if len(rear_pts) < 8:
             return 180.0
-        fit_b = self._ols_line(rear_pts)
+        fit_b = ols_y_of_x(rear_pts)
         if fit_b is None or abs(fit_b[0]) >= 0.45:
             return 180.0
         rear_ang = 180.0 - math.degrees(math.atan(fit_b[0]))
@@ -47,9 +48,9 @@ class MappingControllerMixin:
 
     def _estimate_side_dock_wall(self, ranges: list):
         pts = self._collect_dock_side_pts(ranges)
-        fit1 = self._ols_line(pts) if len(pts) >= 12 else None
+        fit1 = ols_y_of_x(pts) if len(pts) >= 12 else None
         inliers = [p for p in pts if abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015] if fit1 is not None else []
-        fit2 = self._ols_line(inliers) if len(inliers) >= 10 else None
+        fit2 = ols_y_of_x(inliers) if len(inliers) >= 10 else None
         if fit2 is None:
             return None
         m, b = fit2

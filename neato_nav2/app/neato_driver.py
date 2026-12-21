@@ -192,9 +192,9 @@ class NeatoDriver(
         self._last_rear_collision_ts = self._last_reverse_ts = 0.0
         self.bumper_ev, self.obstacle_ev = threading.Event(), threading.Event()
         self.snag_ev, self.stalled_ev = threading.Event(), threading.Event()
-        self.last_bump_event_mask = self.last_bump_lead_bit = 0
-        self.last_bump_diff_ms = None
-        self._lfront_onset_ts = self._rfront_onset_ts = self._front_clear_ts = self._last_bump_ts = 0.0
+        self.last_bump_event_mask = self.last_bump_lead_bit = self._recent_bump_mask = 0
+        self.last_bump_diff_ms = self._recent_bump_pose = None
+        self._lfront_onset_ts = self._rfront_onset_ts = self._front_clear_ts = self._last_bump_ts = self._recent_bump_ts = 0.0
         self._recent_tap_log, self._confirmed_obstacles, self.last_known_amcl, self.last_event = [], [], None, ""
         self.uart_fault_ev, self.uart_recovered_ev, self.uart_dead_ev = threading.Event(), threading.Event(), threading.Event()
         self.uart_fault_active, self.uart_recoveries = False, 0
