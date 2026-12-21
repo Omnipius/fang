@@ -76,10 +76,10 @@ class LocalizationMixin:
             rej = self._apply_accepted_stationary_fix(label, res, smap, ranges, scan_odom, scan_seq, lx_off, ly_off)
             if rej is not None:
                 return rej
-        self._maybe_update_env_after_fix(res, smap, ranges, cur_pose)
+        self._maybe_update_env_after_fix(res, smap, ranges, cur_pose, scan_seq=scan_seq)
         return res
 
-    def _maybe_update_env_after_fix(self, res: dict, smap: dict, ranges: list, cur_pose: tuple):
+    def _maybe_update_env_after_fix(self, res: dict, smap: dict, ranges: list, cur_pose: tuple, scan_seq=None):
         if res.get("accept"):
             ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
             uerr, u_inlier = float(res.get("best_err", 9.9)), float(res.get("best_inlier", 1.0))
@@ -90,7 +90,7 @@ class LocalizationMixin:
             u_trim = float(res.get("cur_trim_err", uerr))
         self._last_chamfer_inlier = u_inlier
         if uerr < 0.085 or (u_trim < 0.055 and u_inlier >= 0.42):
-            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
+            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
 
     def _fix_aborted(self, include_snag: bool = False) -> bool:
         base = self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
@@ -320,7 +320,7 @@ class LocalizationMixin:
         uerr = float(res.get("cur_err", 9.9))
         return cur_x, cur_y, cur_yaw, uerr, float(res.get("cur_trim_err", uerr)), float(res.get("cur_inlier", 1.0))
 
-    def _maybe_guard_update_live_env(self, smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c):
+    def _maybe_guard_update_live_env(self, smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c, scan_seq=None):
         if not self._guard_env_update_ready(res, abs_vth, now_c):
             return
         ux, uy, uyaw, uerr, u_trim, u_inlier = self._extract_env_pose_stats(res, cur_x, cur_y, cur_yaw)
@@ -332,7 +332,7 @@ class LocalizationMixin:
                 ok = False
         if ok:
             self._last_live_env_ts = now_c
-            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw)
+            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
 
     def _guard_skip_stationary(self, ox: float, oy: float, oth: float, is_stationary: bool, now_c: float) -> bool:
         last_odom = getattr(self, "_last_chamfer_odom", None)
@@ -390,7 +390,7 @@ class LocalizationMixin:
                 return
             self._last_chamfer_err = float(res["best_err"]) if res.get("accept") else float(res.get("cur_err", 9.9))
             self._handle_guard_accepted(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c) if res.get("accept") else self._update_drift_streak(res, pending_rec)
-            self._maybe_guard_update_live_env(smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c)
+            self._maybe_guard_update_live_env(smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c, scan_seq=scan_seq)
 
     def _chamfer_guard_loop(self):
         """Continuous Chamfer scan-to-map tracker woken on each incoming #S scan."""

@@ -95,9 +95,59 @@ def _apply_live_env_tint(rgb: np.ndarray):
         pass
 
 
-def _render_static_map_png(layer: str = "composite", meta: dict = None) -> bytes:
+def _overlay_lidar_layer(rgb: np.ndarray, nav_arr: np.ndarray):
+    lidar_src = MAP_LIDAR_PGM if os.path.exists(MAP_LIDAR_PGM) else None
+    disp_src = MAP_DISPLAY_PGM if os.path.exists(MAP_DISPLAY_PGM) else None
+    nav_free = nav_arr >= 230
+    if lidar_src:
+        with Image.open(lidar_src) as lim:
+            lidar_arr = np.array(lim.convert("L"))
+        if lidar_arr.shape == rgb.shape[:2]:
+            lidar_occ = lidar_arr < 100
+            rgb[lidar_occ & (~nav_free)] = (15, 23, 42)
+            rgb[lidar_occ & nav_free] = (2, 132, 199)
+    if disp_src:
+        with Image.open(disp_src) as dim:
+            disp_arr = np.array(dim.convert("L"))
+        if disp_arr.shape == rgb.shape[:2]:
+            rgb[(disp_arr < 100) & nav_free] = (2, 132, 199)
+
+
+def _overlay_ir_layer(rgb: np.ndarray):
+    if not os.path.exists(MAP_IR_PGM):
+        return
+    with Image.open(MAP_IR_PGM) as iim:
+        ir_arr = np.array(iim.convert("L"))
+    if ir_arr.shape != rgb.shape[:2]:
+        return
+    rgb[ir_arr == IR_PASSTHROUGH_BARRIER] = (6, 182, 212)
+    rgb[ir_arr == IR_CLOSER_LOW] = (245, 158, 11)
+    rgb[ir_arr == IR_RECESSED] = (168, 85, 247)
+
+
+def _render_composite_map_png(meta: dict = None, show_lidar: bool = True, show_ir: bool = True) -> bytes:
+    buf = io.BytesIO()
+    with Image.open(MAP_PGM) as im:
+        nav_arr = np.array(im.convert("L"))
+    rgb = np.full((*nav_arr.shape, 3), (100, 116, 139), dtype=np.uint8)
+    rgb[nav_arr >= 230] = (241, 245, 249)
+    rgb[nav_arr < 100] = (51, 65, 85)
+    if show_lidar:
+        _overlay_lidar_layer(rgb, nav_arr)
+    _apply_live_env_tint(rgb)
+    if show_ir:
+        _overlay_ir_layer(rgb)
+        if meta:
+            _overlay_sensor_markers(rgb, meta)
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _render_static_map_png(layer: str = "composite", meta: dict = None, show_lidar: bool = True, show_ir: bool = True) -> bytes:
     if layer == "ir":
         return _render_ir_layer_png()
+    if layer == "composite" and os.path.exists(MAP_PGM):
+        return _render_composite_map_png(meta=meta, show_lidar=show_lidar, show_ir=show_ir)
     buf = io.BytesIO()
     with Image.open(_pick_layer_pgm(layer)) as im:
         rgb = np.array(im.convert("RGB"))
@@ -224,8 +274,11 @@ def _register_layer_routes(app, mgr):
     async def h_map(request):
         layer = (request.query.get("layer") or "composite").strip().lower()
         layer = layer if layer in ("composite", "nav", "lidar", "ir") else "composite"
-        live_png = await run_bg(mgr.get_live_map_png) if layer == "composite" else None
-        body = live_png if live_png is not None else await run_bg(_render_static_map_png, layer, mgr.meta)
+        show_lidar = (request.query.get("lidar") or "1").strip() not in ("0", "false", "no")
+        show_ir = (request.query.get("ir") or "1").strip() not in ("0", "false", "no")
+        use_live = layer == "composite" and show_lidar and show_ir and mgr.stack_mode == "mapping"
+        live_png = await run_bg(mgr.get_live_map_png) if use_live else None
+        body = live_png if live_png is not None else await run_bg(_render_static_map_png, layer, mgr.meta, show_lidar, show_ir)
         return web.Response(body=body, content_type="image/png")
 
     async def h_map_layers(_):

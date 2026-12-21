@@ -54,7 +54,9 @@ static constexpr float MAX_ANG_ACCEL = 0.95f;
 static constexpr uint32_t DEADMAN_MS = 15000;
 static constexpr uint32_t LDS_COOLDOWN_MS = 1050;
 static constexpr uint32_t ANALOG_DOCK_INTERVAL_MS = 250;
+static constexpr uint32_t ACCEL_MOVING_INTERVAL_MS = 250;
 static constexpr uint32_t ANALOG_IDLE_INTERVAL_MS = 1500;
+static constexpr float TILT_DEADBAND_DEG = 0.6f;
 static constexpr uint32_t CHARGER_IDLE_INTERVAL_MS = 15000;
 static constexpr uint32_t FAST_CMD_TIMEOUT_MS = 750;
 static constexpr uint32_t LDS_CMD_TIMEOUT_MS = 2200;
@@ -91,6 +93,7 @@ enum UartWait {
   WAIT_CHARGER = 5,
   WAIT_AUX = 6,
   WAIT_ANALOG = 7,
+  WAIT_ACCEL = 8,
 };
 
 inline int listen_fd = -1;
@@ -223,6 +226,7 @@ inline bool rotate_is_rel = false;
 inline float dock_start_ox = 0.0f;
 inline float dock_start_oy = 0.0f;
 inline float dock_max_m = 0.75f;
+inline float dock_init_max_m = 0.75f;
 inline float dock_speed_mps = 0.040f;
 inline float dock_wiggle_start_m = 0.25f;
 inline bool dock_in_wiggle = false;
@@ -367,6 +371,13 @@ inline int prev_emitted_path_idx = -1;
 inline uint32_t obstacle_cooldown_ms = 0;
 inline float wall_sensor_mm = -1.0f;
 inline float last_lds_wall_gap_mm = -1.0f;
+inline bool accel_valid = false;
+inline float tilt_pitch_deg = 0.0f;
+inline float tilt_roll_deg = 0.0f;
+inline uint32_t last_accel_ms = 0;
+inline int fast_cycles_since_accel = 0;
+inline float accel_prev_vx = 0.0f;
+inline uint32_t accel_prev_ms = 0;
 inline float prev_edge_gap_m = -1.0f;
 inline float edge_psi_trim = 0.0f;
 inline float edge_graze_cushion_m = 0.0f;
@@ -910,6 +921,7 @@ inline void reset_auto_state() {
   need_sensors = false;
   fast_cycles_since_lds = 0;
   fast_cycles_since_analog = 0;
+  fast_cycles_since_accel = 0;
   pending_motor_update = false;
   pending_stop_wheels = false;
   in_uart_rx_chain = false;
@@ -1037,6 +1049,14 @@ inline void reset_auto_state() {
   obstacle_cooldown_ms = 0;
   wall_sensor_mm = -1.0f;
   last_lds_wall_gap_mm = -1.0f;
+  accel_valid = false;
+  tilt_pitch_deg = 0.0f;
+  tilt_roll_deg = 0.0f;
+  last_accel_ms = 0;
+  fast_cycles_since_accel = 0;
+  accel_prev_vx = 0.0f;
+  accel_prev_ms = 0;
+  dock_init_max_m = 0.75f;
   prev_edge_gap_m = -1.0f;
   edge_psi_trim = 0.0f;
   edge_graze_cushion_m = 0.0f;
@@ -1144,15 +1164,16 @@ inline void emit_telemetry() {
   prev_emitted_ext_pwr = ext_pwr;
   prev_emitted_mode = (int) ctrl_mode;
   prev_emitted_path_idx = path_idx;
-  char buf[280];
+  char buf[304];
   int len = snprintf(
       buf, sizeof(buf),
-      "#T %lu %.4f %.4f %.4f %.3f %.3f %u %d %d %.1f %d %d %.2f %d %d %.1f %.1f\x1A",
+      "#T %lu %.4f %.4f %.4f %.3f %.3f %u %d %d %.1f %d %d %.2f %d %d %.1f %.1f %.2f %.2f\x1A",
       (unsigned long) now_ms,
       odom_x, odom_y, odom_th, vx, vth,
       (unsigned) last_bump_mask, wheel_drops ? 1 : 0,
       ext_pwr, fuel_pct, (int) ctrl_mode, path_idx, vext_v,
-      vac_rpm, brush_rpm, wall_sensor_mm, last_lds_wall_gap_mm);
+      vac_rpm, brush_rpm, wall_sensor_mm, last_lds_wall_gap_mm,
+      tilt_pitch_deg, tilt_roll_deg);
   if (len > 0) queue_tcp_bytes(buf, (size_t) len);
 }
 
@@ -1567,7 +1588,68 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
   handle_dock_power_check(uart);
 }
 
+inline void parse_accel(const std::string &payload) {
+  float raw_pitch = 0.0f, raw_roll = 0.0f, sum_g = 1.0f;
+  bool got_p = false, got_r = false, got_sum = false;
+  uint32_t now_ms = esphome::millis();
+  const char *p = payload.c_str();
+  while (*p) {
+    const char *nl = strchr(p, '\n');
+    size_t llen = nl ? (size_t) (nl - p) : strlen(p);
+    const char *lp = p;
+    size_t ll = llen;
+    while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
+    if (ll > 15 && strncmp(lp, "PitchInDegrees,", 15) == 0) {
+      raw_pitch = strtof(lp + 15, nullptr);
+      got_p = true;
+    } else if (ll > 14 && strncmp(lp, "RollInDegrees,", 14) == 0) {
+      raw_roll = strtof(lp + 14, nullptr);
+      got_r = true;
+    } else if (ll > 7 && strncmp(lp, "SumInG,", 7) == 0) {
+      sum_g = strtof(lp + 7, nullptr);
+      got_sum = true;
+    }
+    if (!nl) break;
+    p = nl + 1;
+  }
+  if (!got_p || !got_r) return;
+  if (got_sum && (sum_g < 0.75f || sum_g > 1.25f)) {
+    accel_prev_vx = vx;
+    accel_prev_ms = now_ms;
+    return;
+  }
+  // Neato GetAccel PitchInDegrees is nose-down positive; RollInDegrees is left-side-up positive.
+  // Export REP-103 convention: tilt_pitch_deg nose-up positive, tilt_roll_deg left-side-up positive.
+  float p_deg = -raw_pitch;
+  float r_deg = raw_roll;
+  bool moving = wheels_moving || fabsf(vx) >= 0.01f;
+  if (moving) {
+    if (accel_prev_ms > 0 && now_ms > accel_prev_ms) {
+      float dt = (now_ms - accel_prev_ms) * 0.001f;
+      if (dt >= 0.05f && dt <= 1.0f) {
+        p_deg -= clampf(atan2f((vx - accel_prev_vx) / dt, 9.80665f) * 57.29578f, -12.0f, 12.0f);
+      }
+    }
+    r_deg -= clampf(atan2f(vx * vth, 9.80665f) * 57.29578f, -12.0f, 12.0f);
+  }
+  accel_prev_vx = vx;
+  accel_prev_ms = now_ms;
+  if (!accel_valid) {
+    tilt_pitch_deg = p_deg;
+    tilt_roll_deg = r_deg;
+    accel_valid = true;
+  } else {
+    tilt_pitch_deg = 0.5f * tilt_pitch_deg + 0.5f * p_deg;
+    tilt_roll_deg = 0.5f * tilt_roll_deg + 0.5f * r_deg;
+  }
+  if (hypotf(tilt_pitch_deg, tilt_roll_deg) < TILT_DEADBAND_DEG) {
+    tilt_pitch_deg = 0.0f;
+    tilt_roll_deg = 0.0f;
+  }
+}
+
 inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  uint32_t now_ms = esphome::millis();
   const char *p = payload.c_str();
   while (*p) {
     const char *nl = strchr(p, '\n');
@@ -1582,7 +1664,7 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
       analog_seen = true;
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       wall_sensor_mm = strtof(lp + 14, nullptr);
-      wall_sensor_ms = esphome::millis();
+      wall_sensor_ms = now_ms;
     }
     if (!nl) break;
     p = nl + 1;
@@ -1745,8 +1827,9 @@ inline void ingest_lds_scan_360(
   static char lds_tx_buf[3840];
   size_t out_len = 0;
   if (emit_tcp && client_fd >= 0) {
-    int hlen = snprintf(lds_tx_buf, sizeof(lds_tx_buf), "#S %lu %.4f %.4f %.4f|",
-                        (unsigned long) now_ms, scan_ox, scan_oy, scan_oth);
+    int hlen = snprintf(lds_tx_buf, sizeof(lds_tx_buf), "#S %lu %.4f %.4f %.4f %.2f %.2f|",
+                        (unsigned long) now_ms, scan_ox, scan_oy, scan_oth,
+                        tilt_pitch_deg, tilt_roll_deg);
     if (hlen > 0 && (size_t) hlen < sizeof(lds_tx_buf)) out_len = (size_t) hlen;
   }
 
@@ -1985,6 +2068,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       parse_digital_sensors(uart, payload);
       fast_cycles_since_lds++;
       fast_cycles_since_analog++;
+      fast_cycles_since_accel++;
       bool state_changed = (last_bump_mask != prev_emitted_bump_mask) ||
                            (wheel_drops != prev_emitted_drops) ||
                            (ext_pwr != prev_emitted_ext_pwr) ||
@@ -2016,13 +2100,22 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
     if (wait_state == WAIT_ANALOG) wait_state = WAIT_NONE;
     return;
   }
+  if (payload.find("PitchInDegrees") != std::string::npos) {
+    uart_bad_resp_streak = 0;
+    last_accel_ms = esphome::millis();
+    fast_cycles_since_accel = 0;
+    parse_accel(payload);
+    if (wait_state == WAIT_ACCEL) wait_state = WAIT_NONE;
+    return;
+  }
   if (wait_state == WAIT_SETMOTOR || starts_with(payload, "SetMotor")) {
     if (wait_state == WAIT_SETMOTOR) wait_state = WAIT_NONE;
     return;
   }
   if (auto_mode && !uart_recovering && !uart_dead &&
       (wait_state == WAIT_LDS || wait_state == WAIT_MOTORS ||
-       wait_state == WAIT_SENSORS || wait_state == WAIT_ANALOG)) {
+       wait_state == WAIT_SENSORS || wait_state == WAIT_ANALOG ||
+       wait_state == WAIT_ACCEL)) {
     uart_bad_resp_streak++;
     ESP_LOGW(TAG, "Unexpected UART reply for wait=%d (streak=%d): %.60s",
              (int) wait_state, uart_bad_resp_streak, payload.c_str());
@@ -2368,6 +2461,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
         dock_wiggle_start_ms = now_ms;
       }
       if (backed >= dock_max_m ||
+          (now_ms - dock_stall_ms > 3000) ||
           (dock_in_wiggle && (now_ms - dock_wiggle_start_ms > 20000)) ||
           (dock_in_wiggle && (now_ms - dock_stall_ms > 2200))) {
         ctrl_mode = MODE_IDLE;
@@ -2376,7 +2470,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
         emit_frame("#E DOCK_MISS\x1A");
       } else if (!dock_in_wiggle) {
         v_t = -dock_speed_mps;
-        w_t = clampf(1.5f * wrap_angle(dock_hold_yaw - odom_th), -0.15f, 0.15f);
+        w_t = clampf(1.8f * wrap_angle(dock_hold_yaw - odom_th), -0.22f, 0.22f);
         horizon_s = 0.45f;
       } else {
         v_t = -0.015f;
@@ -3147,6 +3241,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       dock_start_oy = odom_y;
       dock_hold_yaw = odom_th;
       dock_max_m = clampf(fabsf(max_mm) * 0.001f, 0.10f, 1.50f);
+      dock_init_max_m = dock_max_m;
       dock_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.015f, 0.035f);
       if (parsed < 3 || wig_mm < 0.0f) {
         float def_mm = fabsf(max_mm) - 100.0f;
@@ -3169,6 +3264,28 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       last_chg_ms = 0;
       last_motion_ms = now;
       motors_active = true;
+    }
+    return;
+  }
+  if (starts_with(line, "#DOCK_STEER ")) {
+    if (ctrl_mode == MODE_DOCK_BACK && dock_seat_stage == 0) {
+      float dyaw = 0.0f, spd_mms = -1.0f, rem_mm = -1.0f;
+      int parsed = sscanf(line.c_str() + 12, "%f %f %f", &dyaw, &spd_mms, &rem_mm);
+      if (parsed >= 1) {
+        dock_hold_yaw = wrap_angle(odom_th + clampf(dyaw, -0.45f, 0.45f));
+        if (parsed >= 2 && spd_mms >= 10.0f) {
+          dock_speed_mps = clampf(spd_mms * 0.001f, 0.015f, 0.045f);
+        }
+        if (parsed >= 3 && rem_mm >= 20.0f) {
+          float backed = hypotf(odom_x - dock_start_ox, odom_y - dock_start_oy);
+          float hard_cap = fminf(dock_init_max_m + 0.12f, 1.50f);
+          dock_max_m = clampf(backed + rem_mm * 0.001f, fminf(backed + 0.06f, hard_cap), hard_cap);
+          if (!dock_in_wiggle && backed < dock_wiggle_start_m) {
+            dock_wiggle_start_m = clampf(backed + fmaxf(0.0f, rem_mm * 0.001f - 0.085f), 0.0f, dock_max_m);
+          }
+        }
+        last_motion_ms = esphome::millis();
+      }
     }
     return;
   }
@@ -3389,6 +3506,9 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       } else if (wait_state == WAIT_ANALOG) {
         last_analog_ms = now_ms;
         fast_cycles_since_analog = 0;
+      } else if (wait_state == WAIT_ACCEL) {
+        last_accel_ms = now_ms;
+        fast_cycles_since_accel = 0;
       }
       wait_state = WAIT_NONE;
       if (uart_consec_timeouts >= 4) {
@@ -3460,6 +3580,22 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     fast_cycles_since_analog = 0;
     write_uart_line(uart, "GetAnalogSensors");
     wait_state = WAIT_ANALOG;
+    wait_sent_ms = now_ms;
+    return;
+  }
+
+  bool is_moving = (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
+                    (wheels_moving || fabsf(v_cmd) > 0.01f));
+  bool tilt_nonzero = (fabsf(tilt_pitch_deg) > 0.0f || fabsf(tilt_roll_deg) > 0.0f);
+  uint32_t accel_period = is_moving ? ACCEL_MOVING_INTERVAL_MS : 500u;
+  bool accel_due = (is_moving || tilt_nonzero) &&
+                   (last_accel_ms == 0 ||
+                    (fast_cycles_since_accel >= 1 && (now_ms - last_accel_ms >= accel_period)));
+  if (accel_due) {
+    last_accel_ms = now_ms;
+    fast_cycles_since_accel = 0;
+    write_uart_line(uart, "GetAccel");
+    wait_state = WAIT_ACCEL;
     wait_sent_ms = now_ms;
     return;
   }

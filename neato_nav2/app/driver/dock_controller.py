@@ -159,33 +159,53 @@ class DockControllerMixin:
             self._send_line("#STOP_WHEELS")
         return ok and self._dock_alive()
 
-    def _dock_post_sidestep_trim(self, m: dict, use_side_wall: bool):
-        yaw_err_wall = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
-        if not (use_side_wall and m["fit_ok"] and 0.04 < abs(yaw_err_wall) < 0.55):
-            return m
-        self.get_logger().info(f"Dock post-sidestep trim: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err_wall:+.3f}rad")
-        if not self._send_wait_dock_step(f"#ROTATE_REL {-yaw_err_wall:.4f}", self.rotate_done_ev, 6.0):
-            return None
-        time.sleep(0.2)
-        return self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0))
+    def _compute_dock_steer_cmd(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float) -> tuple:
+        """Compute continuous reverse steering (delta_yaw_rad, speed_mms, rem_mm) from live LIDAR."""
+        d_c = float(m["dist_to_contacts"])
+        if m.get("fit_ok"):
+            yaw_err = wrap_angle(float(m["wall_yaw"]) - float(self.dock_wall_yaw_ref))
+        else:
+            yaw_err = wrap_angle(float(self.amcl_pose[2]) - float(self.dock_staging_yaw))
+        y_err = float(self._select_dock_lateral_err(m, lat_off, use_side_wall, eff_target) or 0.0)
+        taper = min(1.0, max(0.0, (d_c - 0.04) / 0.14))
+        lookahead = max(0.26, d_c)
+        yaw_target_rel = max(-0.32, min(0.32, math.atan2(y_err, lookahead) * taper))
+        delta_yaw = max(-0.40, min(0.40, wrap_angle(yaw_target_rel - yaw_err)))
+        spd_mms = 32 if d_c > 0.22 else (24 if d_c > 0.10 else 18)
+        rem_mm = int(max(65, min(700, (d_c + 0.070) * 1000)))
+        return delta_yaw, spd_mms, rem_mm
 
-    def _dock_sidestep_and_trim(self, m: dict, y_err: float, max_step_m: float = 0.35, use_side_wall: bool = True):
-        """Sidestep laterally by y_err and re-trim heading only if genuinely crooked."""
-        if not self._dock_alive():
-            return None
-        turn = (-math.pi / 2.0) if y_err > 0.0 else (math.pi / 2.0)
-        step_mm = int(min(max_step_m, abs(y_err)) * 1000)
-        if step_mm < 10:
-            return m
-        self.get_logger().info(f"Dock sidestep: y_err={y_err:+.3f}m -> turn={turn:+.2f} move={step_mm}mm")
-        for cmd, ev, tout in ((f"#ROTATE_REL {turn:.4f}", self.rotate_done_ev, 6.0), (f"#MOVE {step_mm} 80", self.move_done_ev, 7.0), (f"#ROTATE_REL {-turn:.4f}", self.rotate_done_ev, 6.0)):
-            if not self._send_wait_dock_step(cmd, ev, tout):
-                return None
-        time.sleep(0.2)
-        m = self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0))
-        if m is None or not self._dock_alive():
-            return None
-        return self._dock_post_sidestep_trim(m, use_side_wall)
+    def _dock_backup_finished(self) -> bool:
+        return bool(self.dock_ev.is_set() or self._dock_aborted())
+
+    def _try_send_dock_steer(self, lat_off: float, use_side_wall: bool, eff_target: float, last_steer_ts: float) -> float:
+        now = time.monotonic()
+        if (now - last_steer_ts) < 0.18:
+            return last_steer_ts
+        m = self._measure_dock_walls(list(self.last_ranges))
+        if m is None:
+            return last_steer_ts
+        delta_yaw, spd_mms, rem_mm = self._compute_dock_steer_cmd(m, lat_off, use_side_wall, eff_target)
+        self._send_line(f"#DOCK_STEER {delta_yaw:.4f} {spd_mms} {rem_mm}")
+        return now
+
+    def _steer_dock_backup_loop(self, lat_off: float, use_side_wall: bool, eff_target: float, timeout_s: float = 35.0):
+        """Continuously steer reverse docking heading & speed using live LIDAR until dock_ev sets."""
+        scan_ev = getattr(self, "scan_ev", None)
+        if scan_ev is None:
+            self.dock_ev.wait(timeout=timeout_s)
+            return
+        deadline = time.monotonic() + timeout_s
+        last_steer_ts = 0.0
+        while time.monotonic() < deadline and not self._dock_backup_finished():
+            scan_ev.clear()
+            got_scan = bool(scan_ev.wait(timeout=0.20))
+            if self._dock_backup_finished():
+                return
+            if got_scan:
+                last_steer_ts = self._try_send_dock_steer(lat_off, use_side_wall, eff_target, last_steer_ts)
+        if not self.dock_ev.is_set() and getattr(self, "sock", None) is not None:
+            self._send_line("#STOP_WHEELS")
 
     def _dock_aborted(self) -> bool:
         if self.goal_cancel_ev.is_set() or not self._dock_alive():
@@ -217,18 +237,27 @@ class DockControllerMixin:
         time.sleep(0.2)
         return self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0)), False
 
+    def _dock_pull_forward_if_tight(self, m: dict, y_err):
+        if y_err is None or abs(y_err) <= 0.04:
+            return m, False
+        need_d = max(0.28, 0.16 + 2.8 * abs(y_err))
+        if m["d_back"] >= need_d:
+            return m, False
+        pull_mm = int((min(0.60, need_d + 0.16) - m["d_back"]) * 1000)
+        if pull_mm <= 25:
+            return m, False
+        return self._dock_step_and_remeasure(f"#MOVE {pull_mm} 90", self.move_done_ev, 7.0)
+
     def _dock_align_to_walls(self, m: dict, attempt_num: int, lat_off: float, use_side_wall: bool, eff_target: float):
-        if m["d_back"] < 0.30 and int((0.44 - m["d_back"]) * 1000) > 25:
-            m, fatal = self._dock_step_and_remeasure(f"#MOVE {int((0.44 - m['d_back']) * 1000)} 90", self.move_done_ev, 7.0)
-            if fatal or m is None:
-                return None, fatal
+        y_err = self._select_dock_lateral_err(m, lat_off, use_side_wall, eff_target)
+        m, fatal = self._dock_pull_forward_if_tight(m, y_err)
+        if fatal or m is None:
+            return None, fatal
         yaw_err = wrap_angle(m["wall_yaw"] - self.dock_wall_yaw_ref)
-        if use_side_wall and m["fit_ok"] and 0.08 < abs(yaw_err) < 0.70:
-            self.get_logger().info(f"Dock square-up: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err:+.3f}rad")
-            m, fatal = self._dock_step_and_remeasure(f"#ROTATE_REL {-yaw_err:.4f}", self.rotate_done_ev, 6.0)
-            if fatal or m is None:
-                return None, fatal
-        return self._dock_maybe_sidestep(m, lat_off, use_side_wall, eff_target), False
+        if use_side_wall and m["fit_ok"] and 0.35 < abs(yaw_err) < 0.90:
+            self.get_logger().info(f"Dock coarse square-up: wall_yaw={m['wall_yaw']:+.3f} ref={self.dock_wall_yaw_ref:+.3f} err={yaw_err:+.3f}rad")
+            return self._dock_step_and_remeasure(f"#ROTATE_REL {-yaw_err:.4f}", self.rotate_done_ev, 6.0)
+        return m, False
 
     def _select_dock_lateral_err(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
         has_wall = use_side_wall and m["d_wall"] is not None and 0.16 <= m["d_wall"] <= 1.00
@@ -247,11 +276,8 @@ class DockControllerMixin:
         return notch_err
 
     def _dock_maybe_sidestep(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
-        if not m["fit_ok"] and not (use_side_wall and m["d_wall"] is not None) and not m.get("dock_notch"):
-            return m
-        cand = self._select_dock_lateral_err(m, lat_off, use_side_wall, eff_target)
-        ss_y = cand if (cand is not None and abs(cand) > 0.025) else None
-        return self._dock_sidestep_and_trim(m, ss_y, max_step_m=0.35, use_side_wall=use_side_wall) if ss_y is not None else m
+        """Retained no-op shim; lateral offset is corrected continuously via #DOCK_STEER while backing."""
+        return m
 
     def _log_dock_walls(self, tag: str, m: dict, eff_target: float, use_side_wall: bool):
         dw = f"{m['d_wall']:.3f}m" if m["d_wall"] is not None else "None"
@@ -324,7 +350,7 @@ class DockControllerMixin:
         self.dock_ev.clear()
         if not self._send_line(f"#DOCK_BACK {max_mm} 25 {wiggle_mm}"):
             return "fail"
-        self.dock_ev.wait(timeout=35.0)
+        self._steer_dock_backup_loop(lat_off, use_side_wall, eff_target, timeout_s=35.0)
         return self._eval_dock_backup_result(attempt_num, has_more, odom_before)
 
     def _lidar_dock_servo(self) -> tuple:
@@ -345,7 +371,10 @@ class DockControllerMixin:
                 return True, attempts_used
             if out == "fail":
                 return False, attempts_used
-        return (self.ext_pwr == 1 or self.dock_result == "DOCKED"), attempts_used
+        docked = bool(self.ext_pwr == 1 or self.dock_result == "DOCKED")
+        if not docked and getattr(self, "sock", None) is not None:
+            self._send_line("#STOP_WHEELS")
+        return docked, attempts_used
 
     def _in_dock_staging(self, pre_m) -> bool:
         return (

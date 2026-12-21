@@ -6,6 +6,20 @@ let manualPreview = false, pollInFlight = false;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
 const ANIM_DUR_MS = 220;
 let mapLoadSeq = 0, cleanedLoadSeq = 0;
+let showLidarLayer = true, showIrLayer = true;
+
+function buildMapUrl(extra) {
+  const qs = [`lidar=${showLidarLayer ? 1 : 0}`, `ir=${showIrLayer ? 1 : 0}`];
+  if (extra) qs.push(extra);
+  return 'api/map.png?' + qs.join('&');
+}
+function toggleMapLayers() {
+  const lc = document.getElementById('layer_lidar_cb');
+  const ic = document.getElementById('layer_ir_cb');
+  showLidarLayer = lc ? !!lc.checked : true;
+  showIrLayer = ic ? !!ic.checked : true;
+  refreshMapImg(buildMapUrl('t=' + Date.now()));
+}
 
 function loadBufferedImg(url, seqRef, onReady) {
   const img = new Image();
@@ -55,7 +69,7 @@ function stepAnim(now) {
   draw();
   if (u < 1) animRafId = requestAnimationFrame(stepAnim);
 }
-refreshMapImg('api/map.png');
+refreshMapImg(buildMapUrl());
 
 function applyZoomLayout() {
   if (!cv.width || !cv.height) return;
@@ -140,12 +154,12 @@ async function poll() {
     const now = Date.now();
     if (st.stack_mode === 'mapping' && (now - lastMapRefresh) > 2000) {
       lastMapRefresh = now;
-      refreshMapImg('api/map.png?t=' + now);
+      refreshMapImg(buildMapUrl('t=' + now));
     } else if (lastStackMode === 'mapping' && st.stack_mode !== 'mapping') {
       await loadMeta();
-      refreshMapImg('api/map.png?t=' + now);
+      refreshMapImg(buildMapUrl('t=' + now));
     } else if (envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0) {
-      refreshMapImg('api/map.png?e=' + envVer + '_' + now);
+      refreshMapImg(buildMapUrl('e=' + envVer + '_' + now));
     }
     lastLiveEnvVer = envVer;
     lastStackMode = st.stack_mode || 'standby';
@@ -163,7 +177,7 @@ async function poll() {
 async function saveMap() {
   const r = await callApi('api/mapping/save', {});
   await loadMeta();
-  refreshMapImg('api/map.png?t=' + Date.now());
+  refreshMapImg(buildMapUrl('t=' + Date.now()));
   if (r.dock_calibration) {
     document.getElementById('foot').innerText = `${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`;
   }

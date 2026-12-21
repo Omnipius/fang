@@ -65,3 +65,68 @@ def dist_to_poly_edges(x: float, y: float, poly: list) -> float:
         if d2 < best2:
             best2 = d2
     return math.sqrt(best2)
+
+
+def _tilt_band_range(s: float, z_turret: float, z_min: float, z_max: float) -> float:
+    if s > 1e-4:
+        return max(0.0, (z_max - z_turret) / s)
+    if s < -1e-4:
+        return max(0.0, (z_turret - z_min) / (-s))
+    return float("inf")
+
+
+def filter_scan_by_tilt(
+    ranges: list,
+    pitch_deg: float,
+    roll_deg: float,
+    lx_off: float = -0.0929,
+    ly_off: float = -0.0007,
+    z_lds: float = 0.080,
+    z_min: float = 0.020,
+    z_max: float = 0.110,
+    deadband_deg: float = 0.6,
+) -> tuple:
+    """Filter individual LIDAR rays outside robot height band [z_min, z_max] under pitch/roll tilt.
+
+    Returns (filtered_ranges, tilt_dropped, clear_reach, dropped_count).
+    - pitch_deg > 0: nose UP (+X forward points up).
+    - roll_deg  > 0: left side UP (+Y left points up).
+    - Valid hits are projected horizontally; floor/above-clearance hits (and raw inf rays exiting
+      the band before 4.5 m) become inf in filtered_ranges, flagged in tilt_dropped, with
+      clear_reach giving the horizontal distance where the ray exited the band.
+    """
+    n = len(ranges)
+    if math.hypot(float(pitch_deg), float(roll_deg)) < float(deadband_deg):
+        return list(ranges), [False] * n, None, 0
+    u_x = math.sin(math.radians(float(pitch_deg)))
+    u_y = math.sin(math.radians(float(roll_deg)))
+    z_turret = float(z_lds) + float(lx_off) * u_x + float(ly_off) * u_y
+    filtered = [float("inf")] * n
+    dropped = [False] * n
+    clear_reach = [float("nan")] * n
+    dropped_cnt = 0
+    for deg in range(n):
+        r = float(ranges[deg])
+        is_inf = math.isinf(r) and r > 0.0
+        if not is_inf and not (math.isfinite(r) and 0.16 <= r <= 5.05):
+            continue
+        ang = math.radians(deg)
+        s = u_x * math.cos(ang) + u_y * math.sin(ang)
+        cos_a = math.sqrt(max(0.0, 1.0 - s * s))
+        r_band_h = _tilt_band_range(s, z_turret, z_min, z_max) * cos_a
+        if is_inf:
+            if r_band_h < 4.5:
+                dropped[deg] = True
+                dropped_cnt += 1
+                clear_reach[deg] = r_band_h
+            continue
+        z_hit = z_turret + r * s
+        r_horiz = r * cos_a
+        if z_hit < z_min or z_hit > z_max:
+            dropped[deg] = True
+            dropped_cnt += 1
+            clear_reach[deg] = min(r_horiz, r_band_h)
+        else:
+            filtered[deg] = r_horiz
+            clear_reach[deg] = r_horiz
+    return filtered, dropped, clear_reach, dropped_cnt

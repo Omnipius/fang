@@ -227,7 +227,11 @@ class PathEventsMixin:
     def _sync_live_env_on_proactive(self, now: float):
         smap_pr = self._load_static_map()
         if smap_pr is not None:
-            self._update_live_env_from_scan(smap_pr, list(self.last_ranges), float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2]), force_save=True)
+            self._update_live_env_from_scan(
+                smap_pr, list(self.last_ranges),
+                float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2]),
+                force_save=True, scan_seq=int(getattr(self, "_last_scan_seq", 0)),
+            )
         if int(getattr(self, "_live_env_version", 0)) > int(getattr(self, "_nav2_live_map_ver", -1)) and os.path.exists(self._env_yaml_path()):
             self._env_last_nav2_sync_ts = now
             self._sync_nav2_live_map_async(self._env_yaml_path())

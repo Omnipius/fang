@@ -251,13 +251,17 @@ def _open_ajar_doors(floor_env_clean: np.ndarray, env_poly0: list, resolution: f
     eps_door = max(1.5, 0.095 / max(0.01, float(resolution)))
     wedges = _find_ajar_door_wedges(_dp_simplify_closed(env_poly0, eps=eps_door), resolution=resolution)
     if not wedges:
-        return floor_env_clean, 0
+        return floor_env_clean, 0, np.zeros_like(floor_env_clean, dtype=bool)
     w_im = Image.fromarray((floor_env_clean.astype(np.uint8) * 255), mode="L")
-    w_draw = ImageDraw.Draw(w_im)
+    m_im = Image.new("L", (floor_env_clean.shape[1], floor_env_clean.shape[0]), 0)
+    w_draw, m_draw = ImageDraw.Draw(w_im), ImageDraw.Draw(m_im)
     for wg in wedges:
-        w_draw.polygon([(int(round(px)), int(round(py))) for px, py in wg], fill=255)
+        pts_i = [(int(round(px)), int(round(py))) for px, py in wg]
+        w_draw.polygon(pts_i, fill=255)
+        m_draw.polygon(pts_i, fill=255)
     opened = np.array(w_im, dtype=np.uint8) > 127
-    return _morph(_morph(opened, 1, False, True), 1, False, False), len(wedges)
+    wedge_mask = np.array(m_im, dtype=np.uint8) > 127
+    return _morph(_morph(opened, 1, False, True), 1, False, False), len(wedges), wedge_mask
 
 
 def _scale_poly_2x(poly: list) -> list:
@@ -276,7 +280,39 @@ def _denoise_preserve_corners(mask: np.ndarray) -> np.ndarray:
     return mask & (n4 >= 2)
 
 
-def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05) -> tuple:
+def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, resolution: float = 0.05) -> np.ndarray:
+    """Restore wall-attached thin raw occupied protrusions without undoing straightened walls."""
+    clipped = raw_occ & nav_free
+    if not np.any(clipped):
+        return np.zeros_like(raw_occ, dtype=bool)
+    res = max(0.01, float(resolution))
+    min_proj = max(2, int(round(0.08 / res)))
+    max_thick = max(2.2, 0.10 / res)
+    wall = ~nav_free
+    dist = np.zeros(raw_occ.shape, dtype=np.int32)
+    cur = wall.copy()
+    for step in range(1, min_proj + 3):
+        nxt = _morph(cur, 1, True, True)
+        dist[(~cur) & nxt] = step
+        cur = nxt
+    dist[nav_free & (~cur)] = min_proj + 3
+    h, w = raw_occ.shape
+    vis = np.zeros((h, w), dtype=bool)
+    keep = np.zeros((h, w), dtype=bool)
+    rs, cs = np.where(clipped)
+    for y0, x0 in zip(rs.tolist(), cs.tolist()):
+        if vis[y0, x0]:
+            continue
+        comp = _bfs_4conn(clipped, vis, y0, x0)
+        ds = [int(dist[y, x]) for y, x in comp]
+        ys, xs = zip(*comp)
+        span = max(max(ys) - min(ys) + 1, max(xs) - min(xs) + 1)
+        if len(comp) >= 2 and min(ds) == 1 and max(ds) >= min_proj and (len(comp) / float(max(1, span))) <= max_thick:
+            keep[list(ys), list(xs)] = True
+    return keep
+
+
+def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05, raw_occ: np.ndarray = None) -> tuple:
     # Rasterize pixel-corner polygons at 2x scale and sample odd indices (cell centers) to avoid +1 px SE shift/bloat.
     clean_im = Image.new("L", (w * 2, h * 2), 205)
     draw = ImageDraw.Draw(clean_im)
@@ -294,6 +330,10 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
         | p8[:-2, :-2] | p8[:-2, 2:] | p8[2:, :-2] | p8[2:, 2:]
     )
     nav_arr[(~nav_free) & dil8] = 0
+    if raw_occ is not None:
+        thin_keep = _preserve_thin_wall_features(raw_occ, nav_free, resolution=resolution)
+        nav_arr[thin_keep] = 0
+        nav_free = nav_arr == 254
     display_arr = nav_arr.copy()
     display_arr[legs_mask & nav_free] = 0
     return nav_arr, display_arr, int(np.count_nonzero(nav_free))
@@ -319,7 +359,7 @@ def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tup
     if not env_polys0:
         return arr.copy(), arr.copy(), base_stats
     env_polys0.sort(key=len, reverse=True)
-    floor_env, doors_opened = _open_ajar_doors(floor_env, env_polys0[0], res)
+    floor_env, doors_opened, wedge_mask = _open_ajar_doors(floor_env, env_polys0[0], res)
     env_polys = sorted(_trace_boundary_polygons(floor_env), key=len, reverse=True)
     outer_poly = _regularize_poly(env_polys[0], tol_deg=15.0, resolution=res)
     diag_edges = sum(
@@ -328,7 +368,8 @@ def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tup
         and outer_poly[i][1] != outer_poly[(i + 1) % len(outer_poly)][1]
     )
     nested_mask, legs_mask, nested_count, leg_clusters = _classify_interior_components(main_free, ext, unk, occ, resolution=res)
-    nav_arr, display_arr, free_after = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask, resolution=res)
+    raw_occ_clean = occ & (~wedge_mask) if np.any(wedge_mask) else occ
+    nav_arr, display_arr, free_after = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask, resolution=res, raw_occ=raw_occ_clean)
     return nav_arr, display_arr, {
         "nested_furniture_count": nested_count, "leg_clusters": leg_clusters,
         "ajar_doors_opened": doors_opened, "outer_verts": len(outer_poly),

@@ -104,7 +104,7 @@ global_costmap:
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
-        observation_sources: scan
+        observation_sources: scan scan_tilt_clear
         scan:
           topic: "/scan"
           max_obstacle_height: 2.0
@@ -116,6 +116,15 @@ global_costmap:
           obstacle_max_range: 4.0
           obstacle_min_range: 0.16
           inf_is_valid: true
+        scan_tilt_clear:
+          topic: "/scan_tilt_clear"
+          max_obstacle_height: 2.0
+          clearing: true
+          marking: false
+          data_type: "LaserScan"
+          raytrace_max_range: 4.5
+          raytrace_min_range: 0.16
+          inf_is_valid: false
       bumper_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true

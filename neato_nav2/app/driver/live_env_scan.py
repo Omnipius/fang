@@ -95,28 +95,41 @@ class LiveEnvScanMixin:
         flat = np.unique(fr[inb] * w + fc[inb])
         return flat // w, flat % w
 
-    def _apply_scan_free_rays(self, tx_s: float, ty_s: float, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray, hit_backs_alcove: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
-        res_m = 1.0 / max(1e-3, float(inv_res))
-        step_m = min(0.05, max(0.015, res_m * 0.9))
-        steps = np.arange(0.22, float(np.max(rs)), step_m, dtype=np.float32)
+    def _apply_free_clear_rays(self, tx_s: float, ty_s: float, rs_clear: np.ndarray, cs: np.ndarray, ss: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
+        if rs_clear.size == 0:
+            return
+        step_m = min(0.05, max(0.015, (1.0 / max(1e-3, float(inv_res))) * 0.9))
+        steps = np.arange(0.22, float(np.max(rs_clear)), step_m, dtype=np.float32)
         if steps.size == 0:
             return
-        fr_u, fc_u = self._ray_cells_inb(tx_s, ty_s, steps, cs, ss, steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.12), ox, oy, inv_res, h, w)
+        fr_u, fc_u = self._ray_cells_inb(tx_s, ty_s, steps, cs, ss, steps[None, :] <= rs_clear[:, None], ox, oy, inv_res, h, w)
+        if fr_u is None:
+            return
         pinned = getattr(self, "_env_bumper_pinned", None)
-        if fr_u is not None:
-            decay = np.where(self._env_log_odds[fr_u, fc_u] > 0.0, 0.55, np.where(self._env_interior_clearable[fr_u, fc_u], 0.45, 0.0))
-            if pinned is not None and pinned.shape == (h, w):
-                decay = np.where(pinned[fr_u, fc_u], 0.0, decay)
-            nz = decay > 0.0
-            if np.any(nz):
-                self._env_log_odds[fr_u[nz], fc_u[nz]] -= decay[nz]
-        mask_ic = (steps[None, :] > np.maximum(0.22, rs[:, None] - 0.12)) & (steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.05))
-        fri_u, fci_u = self._ray_cells_inb(tx_s, ty_s, steps, cs, ss, mask_ic, ox, oy, inv_res, h, w)
-        if fri_u is not None:
-            ic_hit = self._env_interior_clearable[fri_u, fci_u]
-            if np.any(ic_hit):
-                self._env_log_odds[fri_u[ic_hit], fci_u[ic_hit]] -= 0.45
-        self._apply_wall_alcove_decay(tx_s, ty_s, steps, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w)
+        decay = np.where(self._env_log_odds[fr_u, fc_u] > 0.0, 0.55, np.where(self._env_interior_clearable[fr_u, fc_u], 0.45, 0.0))
+        if pinned is not None and pinned.shape == (h, w):
+            decay = np.where(pinned[fr_u, fc_u], 0.0, decay)
+        nz = decay > 0.0
+        if np.any(nz):
+            self._env_log_odds[fr_u[nz], fc_u[nz]] -= decay[nz]
+
+    def _apply_scan_free_rays(self, tx_s: float, ty_s: float, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray, hit_backs_alcove: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int, extra_clear: tuple = None):
+        res_m = 1.0 / max(1e-3, float(inv_res))
+        step_m = min(0.05, max(0.015, res_m * 0.9))
+        if rs.size > 0:
+            rs_valid_clear = np.maximum(0.22, rs - 0.12)
+            self._apply_free_clear_rays(tx_s, ty_s, rs_valid_clear, cs, ss, ox, oy, inv_res, h, w)
+            steps = np.arange(0.22, float(np.max(rs)), step_m, dtype=np.float32)
+            if steps.size > 0:
+                mask_ic = (steps[None, :] > rs_valid_clear[:, None]) & (steps[None, :] <= np.maximum(0.22, rs[:, None] - 0.05))
+                fri_u, fci_u = self._ray_cells_inb(tx_s, ty_s, steps, cs, ss, mask_ic, ox, oy, inv_res, h, w)
+                if fri_u is not None:
+                    ic_hit = self._env_interior_clearable[fri_u, fci_u]
+                    if np.any(ic_hit):
+                        self._env_log_odds[fri_u[ic_hit], fci_u[ic_hit]] -= 0.45
+                self._apply_wall_alcove_decay(tx_s, ty_s, steps, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w)
+        if extra_clear is not None and extra_clear[0].size > 0:
+            self._apply_free_clear_rays(tx_s, ty_s, extra_clear[0], extra_clear[1], extra_clear[2], ox, oy, inv_res, h, w)
 
     def _apply_wall_alcove_decay(self, tx_s: float, ty_s: float, steps: np.ndarray, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray, hit_backs_alcove: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
         wall_clr, occ_st = getattr(self, "_env_wall_clearable", None), getattr(self, "_env_occ_structural", None)
@@ -188,19 +201,45 @@ class LiveEnvScanMixin:
         if not clean_poses or math.hypot(rx - clean_poses[-1][0], ry - clean_poses[-1][1]) >= 0.15:
             clean_poses.append((float(rx), float(ry)))
 
-    def _record_ir_discrepancies(self, smap: dict, ranges: list, rx: float, ry: float, rth: float):
+    def _record_ir_discrepancies(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, tilt_dropped=None):
         if getattr(self, "motion_profile", "") != "edge":
             return
         ir_mm = float(getattr(self, "wall_sensor_mm", 255.0))
         lds_mm = float(getattr(self, "lds_wall_gap_mm", -1.0))
         wx = float(rx) + 0.168 * math.sin(rth)
         wy = float(ry) - 0.168 * math.cos(rth)
-        if 0.0 < ir_mm < 150.0 and lds_mm >= 0.0 and abs(ir_mm - lds_mm) >= 18.0:
-            self._session_ir_bias_obs.append({"x": wx, "y": wy, "yaw": rth, "ir_minus_lds_mm": ir_mm - lds_mm})
-        self._check_lidar_passthrough_obs(smap, ranges, ir_mm, wx, wy, rth)
+        right_tilted = bool(tilt_dropped and len(tilt_dropped) > 270 and tilt_dropped[270])
+        if not right_tilted:
+            if 0.0 < ir_mm < 150.0 and lds_mm >= 0.0 and abs(ir_mm - lds_mm) >= 18.0:
+                self._session_ir_bias_obs.append({"x": wx, "y": wy, "yaw": rth, "ir_minus_lds_mm": ir_mm - lds_mm})
+            self._check_lidar_passthrough_obs(smap, ranges, ir_mm, wx, wy, rth)
         self._record_clean_pose(rx, ry)
 
-    def _update_live_env_from_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool = False) -> bool:
+    def _resolve_tilt_clear_rays(self, degs: np.ndarray, rth: float, tilt_dropped, clear_reach):
+        if tilt_dropped is None or clear_reach is None:
+            return None
+        td = np.asarray(tilt_dropped, dtype=bool)[degs]
+        cr = np.asarray(clear_reach, dtype=np.float32)[degs]
+        sel = td & np.isfinite(cr) & (cr >= 0.22)
+        if not np.any(sel):
+            return None
+        angs = float(rth) + np.radians(degs[sel]).astype(np.float32)
+        return np.minimum(cr[sel], 3.80), np.cos(angs), np.sin(angs)
+
+    def _extract_scan_tilt_meta(self, tilt_dropped, clear_reach, scan_seq=None) -> tuple:
+        if tilt_dropped is not None and clear_reach is not None:
+            return tilt_dropped, clear_reach
+        if scan_seq is None:
+            return None, None
+        tmap = getattr(self, "_scan_tilt_by_seq", None)
+        if not tmap:
+            return None, None
+        lock = getattr(self, "_chamfer_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            entry = tmap.get(int(scan_seq))
+        return entry if (entry is not None and len(entry) == 2) else (None, None)
+
+    def _update_live_env_from_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool = False, tilt_dropped=None, clear_reach=None, scan_seq=None) -> bool:
         """Passively accumulate localized LIDAR hits & free rays into live furniture overlay."""
         if smap is None or ranges is None:
             return False
@@ -208,12 +247,14 @@ class LiveEnvScanMixin:
         with (env_lock if env_lock is not None else nullcontext()):
             if not self._ensure_live_env_grid(smap):
                 return False
+            tilt_dropped, clear_reach = self._extract_scan_tilt_meta(tilt_dropped, clear_reach, scan_seq=scan_seq)
             h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
             inv_res, free = 1.0 / res, smap["free"]
             degs = np.arange(0, 360, 2)
             r_sub = np.asarray(ranges, dtype=np.float32)[degs]
             valid = np.isfinite(r_sub) & (r_sub >= 0.16) & (r_sub <= 3.80)
-            if int(np.sum(valid)) < 10:
+            extra_clear = self._resolve_tilt_clear_rays(degs, rth, tilt_dropped, clear_reach)
+            if int(np.sum(valid)) < 10 and (extra_clear is None or extra_clear[0].size < 4):
                 return False
             lx_off, ly_off = self._laser_offset()
             ca_s, sa_s = math.cos(rth), math.sin(rth)
@@ -227,9 +268,9 @@ class LiveEnvScanMixin:
             near_sf = getattr(self, "_env_near_static_free", None)
             hit_backs_alcove = (inb_h & near_sf[np.clip(hr, 0, h - 1), np.clip(hc, 0, w - 1)]) if near_sf is not None else inb_h
             self._apply_scan_hit_log_odds(hr, hc, inb_h, free, h, w)
-            self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w)
+            self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w, extra_clear=extra_clear)
             np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
-            self._record_ir_discrepancies(smap, ranges, rx, ry, rth)
+            self._record_ir_discrepancies(smap, ranges, rx, ry, rth, tilt_dropped=tilt_dropped)
             return self._maybe_persist_live_env(smap, free, force_save)
 
     def _stamp_single_pt(self, row: int, col: int, delta: float, pin_bumper: bool, pinned, h: int, w: int):

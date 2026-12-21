@@ -8,7 +8,7 @@ import time
 
 from sensor_msgs.msg import LaserScan
 
-from driver.geom_utils import calibrate_battery_pct, wrap_angle
+from driver.geom_utils import calibrate_battery_pct, filter_scan_by_tilt, wrap_angle
 
 
 class FrameParserMixin:
@@ -61,6 +61,9 @@ class FrameParserMixin:
         if len(parts) >= 16:
             self.wall_sensor_mm = float(parts[15])
         self.lds_wall_gap_mm = float(parts[16]) if len(parts) >= 17 else -1.0
+        if len(parts) >= 19:
+            self.tilt_pitch_deg = float(parts[17])
+            self.tilt_roll_deg = float(parts[18])
 
     def _notify_motion(self):
         cond = getattr(self, "_motion_cond", None)
@@ -205,14 +208,48 @@ class FrameParserMixin:
             self.lds_hz = round(0.35 * inst + 0.65 * self.lds_hz, 2) if self.lds_hz > 0.0 else round(inst, 2)
         return dt
 
+    def _scan_hdr_tilt(self, hp: list) -> tuple:
+        if len(hp) >= 6:
+            try:
+                return float(hp[4]), float(hp[5])
+            except ValueError:
+                pass
+        return float(getattr(self, "tilt_pitch_deg", 0.0)), float(getattr(self, "tilt_roll_deg", 0.0))
+
+    def _log_tilt_filtered(self, pitch_deg: float, roll_deg: float, dropped_cnt: int, valid: int, now_m: float):
+        if dropped_cnt <= 0:
+            return
+        self._tilt_filtered_rays_total = int(getattr(self, "_tilt_filtered_rays_total", 0)) + dropped_cnt
+        if (now_m - float(getattr(self, "_last_tilt_log_ts", 0.0))) >= 5.0:
+            self._last_tilt_log_ts = now_m
+            self.get_logger().info(
+                f"[TILT_FILTER] pitch={pitch_deg:+.2f}deg roll={roll_deg:+.2f}deg "
+                f"dropped {dropped_cnt}/{valid} rays (clearing to z-band)"
+            )
+
+    def _store_scan_tilt_by_seq(self, seq: int, tilt_dropped, clear_reach):
+        tmap = getattr(self, "_scan_tilt_by_seq", None)
+        if tmap is None:
+            tmap = {}
+            self._scan_tilt_by_seq = tmap
+        tmap[seq] = (tilt_dropped, clear_reach)
+        while len(tmap) > 8:
+            tmap.pop(min(tmap.keys()), None)
+
+    @staticmethod
+    def _count_finite_ranges(ranges: list) -> int:
+        return sum(1 for r in ranges if math.isfinite(r))
+
     def _dispatch_scan_frame(self, frame: str):
         if getattr(self, "_engage_handshake_active", False) or "|" not in frame:
             return
         hdr, pts_str = frame[3:].split("|", 1)
-        scan_odom = self._scan_hdr_odom(hdr.split())
+        hp = hdr.split()
+        scan_odom = self._scan_hdr_odom(hp)
+        scan_pitch, scan_roll = self._scan_hdr_tilt(hp)
         now_m = time.monotonic()
-        ranges, valid = self._parse_scan_ranges(pts_str)
-        sig = [(d, int(round(ranges[d] * 1000.0))) for d in range(360) if math.isfinite(ranges[d])]
+        raw_ranges, valid = self._parse_scan_ranges(pts_str)
+        sig = [(d, int(round(raw_ranges[d] * 1000.0))) for d in range(360) if math.isfinite(raw_ranges[d])]
         if self._is_frozen_scan(sig, valid, scan_odom, now_m):
             return
         self._frozen_scan_streak = 0
@@ -220,21 +257,31 @@ class FrameParserMixin:
             self.lds_stalled_ev.clear()
         self._prev_scan_sig, self._prev_scan_odom = sig, scan_odom
         dt = self._record_scan_rate(now_m)
-        self.valid_rays, self.last_ranges = valid, ranges
+        lx_off, ly_off = self._laser_offset()
+        ranges, tilt_dropped, clear_reach, dropped_cnt = filter_scan_by_tilt(
+            raw_ranges, scan_pitch, scan_roll, lx_off=lx_off, ly_off=ly_off,
+        )
+        self._log_tilt_filtered(scan_pitch, scan_roll, dropped_cnt, valid, now_m)
+        self.valid_rays, self.last_ranges = self._count_finite_ranges(ranges), ranges
         if not (getattr(self, "init_pose_sent", False) or getattr(self, "_init_pose_sent", False)):
             self._update_amcl_from_tf()
         self.latest_scan_xy = self._project_scan_xy(ranges, *scan_odom)
-        self._publish_scan_msg(ranges, dt)
+        if dropped_cnt > 0:
+            self._publish_scan_msg(ranges, dt, tilt_dropped=tilt_dropped, clear_reach=clear_reach)
+        else:
+            self._publish_scan_msg(ranges, dt)
         with self._chamfer_lock:
-            self._last_scan_seq = int(getattr(self, "_last_scan_seq", 0)) + 1
+            next_seq = int(getattr(self, "_last_scan_seq", 0)) + 1
+            self._last_scan_seq = next_seq
             self._last_scan_odom = scan_odom
-            self._chamfer_scan = (list(ranges), scan_odom[0], scan_odom[1], scan_odom[2], abs(self.vth), valid, self._last_scan_seq)
+            self._store_scan_tilt_by_seq(next_seq, tilt_dropped, clear_reach)
+            self._chamfer_scan = (list(ranges), scan_odom[0], scan_odom[1], scan_odom[2], abs(self.vth), self.valid_rays, next_seq)
         self._chamfer_ev.set()
         self.scan_ev.set()
 
-    def _publish_scan_msg(self, ranges: list, dt: float):
+    def _build_scan_msg(self, ranges: list, dt: float, stamp) -> LaserScan:
         msg = LaserScan()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.stamp = stamp
         msg.header.frame_id = "base_laser"
         msg.angle_min = 0.0
         msg.angle_increment = math.pi / 180.0
@@ -243,7 +290,25 @@ class FrameParserMixin:
         msg.range_min = 0.16
         msg.range_max = 5.05
         msg.ranges = ranges
-        self.pub_scan.publish(msg)
+        return msg
+
+    def _publish_tilt_clear_msg(self, tilt_dropped, clear_reach, dt: float, stamp):
+        pub_clear = getattr(self, "pub_scan_tilt_clear", None)
+        if clear_reach is None or pub_clear is None:
+            return
+        clr = [
+            min(float(clear_reach[i]), 4.5) if (tilt_dropped[i] and math.isfinite(clear_reach[i]) and clear_reach[i] >= 0.16) else float("nan")
+            for i in range(len(tilt_dropped))
+        ]
+        pub_clear.publish(self._build_scan_msg(clr, dt, stamp))
+
+    def _publish_scan_msg(self, ranges: list, dt: float, tilt_dropped=None, clear_reach=None):
+        stamp = self.get_clock().now().to_msg()
+        has_drop = bool(tilt_dropped and any(tilt_dropped))
+        pub_ranges = [float("nan") if tilt_dropped[i] else ranges[i] for i in range(len(ranges))] if has_drop else ranges
+        self.pub_scan.publish(self._build_scan_msg(pub_ranges, dt, stamp))
+        if has_drop:
+            self._publish_tilt_clear_msg(tilt_dropped, clear_reach, dt, stamp)
 
     def _compute_bump_diff_from_onsets(self):
         lf_ts = float(getattr(self, "_lfront_onset_ts", 0.0) or 0.0)

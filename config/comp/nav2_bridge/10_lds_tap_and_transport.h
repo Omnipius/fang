@@ -521,6 +521,7 @@ inline void reset_auto_state() {
   need_sensors = false;
   fast_cycles_since_lds = 0;
   fast_cycles_since_analog = 0;
+  fast_cycles_since_accel = 0;
   pending_motor_update = false;
   pending_stop_wheels = false;
   in_uart_rx_chain = false;
@@ -648,6 +649,14 @@ inline void reset_auto_state() {
   obstacle_cooldown_ms = 0;
   wall_sensor_mm = -1.0f;
   last_lds_wall_gap_mm = -1.0f;
+  accel_valid = false;
+  tilt_pitch_deg = 0.0f;
+  tilt_roll_deg = 0.0f;
+  last_accel_ms = 0;
+  fast_cycles_since_accel = 0;
+  accel_prev_vx = 0.0f;
+  accel_prev_ms = 0;
+  dock_init_max_m = 0.75f;
   prev_edge_gap_m = -1.0f;
   edge_psi_trim = 0.0f;
   edge_graze_cushion_m = 0.0f;
@@ -755,15 +764,16 @@ inline void emit_telemetry() {
   prev_emitted_ext_pwr = ext_pwr;
   prev_emitted_mode = (int) ctrl_mode;
   prev_emitted_path_idx = path_idx;
-  char buf[280];
+  char buf[304];
   int len = snprintf(
       buf, sizeof(buf),
-      "#T %lu %.4f %.4f %.4f %.3f %.3f %u %d %d %.1f %d %d %.2f %d %d %.1f %.1f\x1A",
+      "#T %lu %.4f %.4f %.4f %.3f %.3f %u %d %d %.1f %d %d %.2f %d %d %.1f %.1f %.2f %.2f\x1A",
       (unsigned long) now_ms,
       odom_x, odom_y, odom_th, vx, vth,
       (unsigned) last_bump_mask, wheel_drops ? 1 : 0,
       ext_pwr, fuel_pct, (int) ctrl_mode, path_idx, vext_v,
-      vac_rpm, brush_rpm, wall_sensor_mm, last_lds_wall_gap_mm);
+      vac_rpm, brush_rpm, wall_sensor_mm, last_lds_wall_gap_mm,
+      tilt_pitch_deg, tilt_roll_deg);
   if (len > 0) queue_tcp_bytes(buf, (size_t) len);
 }
 

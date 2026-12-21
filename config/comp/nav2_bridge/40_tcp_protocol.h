@@ -265,6 +265,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       dock_start_oy = odom_y;
       dock_hold_yaw = odom_th;
       dock_max_m = clampf(fabsf(max_mm) * 0.001f, 0.10f, 1.50f);
+      dock_init_max_m = dock_max_m;
       dock_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.015f, 0.035f);
       if (parsed < 3 || wig_mm < 0.0f) {
         float def_mm = fabsf(max_mm) - 100.0f;
@@ -287,6 +288,28 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       last_chg_ms = 0;
       last_motion_ms = now;
       motors_active = true;
+    }
+    return;
+  }
+  if (starts_with(line, "#DOCK_STEER ")) {
+    if (ctrl_mode == MODE_DOCK_BACK && dock_seat_stage == 0) {
+      float dyaw = 0.0f, spd_mms = -1.0f, rem_mm = -1.0f;
+      int parsed = sscanf(line.c_str() + 12, "%f %f %f", &dyaw, &spd_mms, &rem_mm);
+      if (parsed >= 1) {
+        dock_hold_yaw = wrap_angle(odom_th + clampf(dyaw, -0.45f, 0.45f));
+        if (parsed >= 2 && spd_mms >= 10.0f) {
+          dock_speed_mps = clampf(spd_mms * 0.001f, 0.015f, 0.045f);
+        }
+        if (parsed >= 3 && rem_mm >= 20.0f) {
+          float backed = hypotf(odom_x - dock_start_ox, odom_y - dock_start_oy);
+          float hard_cap = fminf(dock_init_max_m + 0.12f, 1.50f);
+          dock_max_m = clampf(backed + rem_mm * 0.001f, fminf(backed + 0.06f, hard_cap), hard_cap);
+          if (!dock_in_wiggle && backed < dock_wiggle_start_m) {
+            dock_wiggle_start_m = clampf(backed + fmaxf(0.0f, rem_mm * 0.001f - 0.085f), 0.0f, dock_max_m);
+          }
+        }
+        last_motion_ms = esphome::millis();
+      }
     }
     return;
   }

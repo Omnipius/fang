@@ -163,7 +163,7 @@ def _snap_edge_hv(p: list, i: int, tol_deg: float, resolution: float = 0.05):
         return
     adx, ady = abs(dx), abs(dy)
     ang = abs(math.degrees(math.atan2(dy, dx)))
-    step_lim = max(0.6, 0.025 / max(0.01, float(resolution)))
+    step_lim = 1.05 if float(resolution) >= 0.035 else 0.65
     if ang <= tol_deg or abs(ang - 180.0) <= tol_deg or (ady <= step_lim and adx >= 2.2 * ady):
         p[i][1] = p[j][1] = 0.5 * (p[i][1] + p[j][1])
     elif abs(ang - 90.0) <= tol_deg or (adx <= step_lim and ady >= 2.2 * adx):
@@ -193,8 +193,8 @@ def _coord_span(mids: list, axis: int) -> float:
 
 def _is_axis_ripple(a, b, mids: list, along: int, perp: int, resolution: float = 0.05) -> bool:
     res = max(0.01, float(resolution))
-    d_perp_max = min(1.0, max(0.45, 0.020 / res))
-    along_lo, along_hi = 0.20 / res, 0.70 / res
+    d_perp_max = 1.05 if res >= 0.035 else 0.65
+    along_lo, along_hi = 0.20 / res, (1.20 if res >= 0.035 else 0.70) / res
     span_max = max(1.5, 0.15 / res)
     d_along = abs(b[along] - a[along])
     d_perp = abs(b[perp] - a[perp])
@@ -269,7 +269,7 @@ def _square_diagonal_at(pts: list, i: int, resolution: float = 0.05):
     n = len(pts)
     a, b = pts[i], pts[(i + 1) % n]
     seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
-    max_diag = max(1.6, 0.08 / max(0.01, float(resolution)))
+    max_diag = 2.4
     if _edge_axis(a, b) != "D" or seg_len > max_diag:
         return None
     ax_prev = _edge_axis(pts[(i - 1) % n], a)
@@ -298,12 +298,12 @@ def _square_diagonals_pass(pts: list, resolution: float = 0.05):
 def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, resolution: float = 0.05) -> list:
     """Clean wall jitter while preserving real cabinet steps, long diagonals, and curves."""
     res = max(0.01, float(resolution))
-    eff_eps = max(0.35, min(0.85, 0.018 / res)) if eps is None else float(eps)
+    eff_eps = max(0.45, min(0.65, 0.024 / res)) if eps is None else float(eps)
     pts = [[float(x), float(y)] for x, y in _dp_simplify_closed(orig_pts, eps=eff_eps)]
     if len(pts) < 4:
         return [(int(round(x)), int(round(y))) for x, y in pts]
     pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
-    for _ in range(12):
+    for _ in range(120):
         if len(pts) < 4:
             break
         pts, changed = _square_diagonals_pass(pts, res)

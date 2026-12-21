@@ -118,6 +118,7 @@ class NeatoDriver(
 
     def _init_ros_interfaces(self):
         self.pub_scan = self.create_publisher(LaserScan, "/scan", 10)
+        self.pub_scan_tilt_clear = self.create_publisher(LaserScan, "/scan_tilt_clear", 10)
         self.pub_bumper_cloud = self.create_publisher(PointCloud2, "/bumper_obstacles", 10)
         self._bumper_hits = []
         self._bumper_lock = threading.Lock()
@@ -174,6 +175,10 @@ class NeatoDriver(
         self.last_ranges, self.latest_scan_xy, self.active_nav_path = [float("inf")] * 360, [], []
         self.vacuum_on = self.brush_on = False
         self.wall_sensor_mm = self.lds_wall_gap_mm = -1.0
+        self.tilt_pitch_deg = self.tilt_roll_deg = 0.0
+        self._tilt_filtered_rays_total = 0
+        self._last_tilt_log_ts = 0.0
+        self._scan_tilt_by_seq = {}
         self.keepout_sync_ok, self.keepout_sync_msg = False, "Pending startup sync"
         self.map_lock, self.latest_map, self.latest_map_ts = threading.Lock(), None, 0.0
         self.dock_calib_ranges = self._keepout_mask_cache = None

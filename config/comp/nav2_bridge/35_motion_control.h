@@ -141,6 +141,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
         dock_wiggle_start_ms = now_ms;
       }
       if (backed >= dock_max_m ||
+          (now_ms - dock_stall_ms > 3000) ||
           (dock_in_wiggle && (now_ms - dock_wiggle_start_ms > 20000)) ||
           (dock_in_wiggle && (now_ms - dock_stall_ms > 2200))) {
         ctrl_mode = MODE_IDLE;
@@ -149,7 +150,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
         emit_frame("#E DOCK_MISS\x1A");
       } else if (!dock_in_wiggle) {
         v_t = -dock_speed_mps;
-        w_t = clampf(1.5f * wrap_angle(dock_hold_yaw - odom_th), -0.15f, 0.15f);
+        w_t = clampf(1.8f * wrap_angle(dock_hold_yaw - odom_th), -0.22f, 0.22f);
         horizon_s = 0.45f;
       } else {
         v_t = -0.015f;
