@@ -19,6 +19,28 @@ def _rotate_ring_to_entry(edge_wps: list, entry_idx: int) -> list:
     return open_ring[k0:] + open_ring[:k0] + [open_ring[k0]]
 
 
+def _recent_corner_xys(ring: list, ei: int, lookback: int = 5) -> list:
+    return [
+        (float(w["x"]), float(w["y"]))
+        for w in ring[max(0, ei - lookback) : ei]
+        if w.get("corner") in ("inside", "outside")
+    ]
+
+
+def _is_near_any(wp: dict, pts: list, tol_m: float = 0.15) -> bool:
+    wx, wy = float(wp["x"]), float(wp["y"])
+    return any(math.hypot(wx - px, wy - py) <= tol_m for px, py in pts)
+
+
+def _tail_repeats_recent_corner(tail: list, recent_corners: list, tol_m: float = 0.15) -> bool:
+    if not tail or not recent_corners:
+        return False
+    starts_corner = tail[0].get("corner") in ("inside", "outside") or (
+        len(tail) > 1 and tail[1].get("action") == "reverse"
+    )
+    return starts_corner and _is_near_any(tail[0], recent_corners, tol_m=tol_m)
+
+
 def _line_start_for_wp(ring: list, idx: int, target_wp: dict, did_rc: bool):
     if did_rc or idx <= 0:
         return None
@@ -256,14 +278,28 @@ class MissionPhasesMixin:
             return False
         return math.hypot(tail0["x"] - wp["x"], tail0["y"] - wp["y"]) > 0.35
 
+    def _splice_anchor_xy(self, ring: list, ei: int, recent_corners: list, c_xy: tuple):
+        cands = [
+            w for w in ring[ei : min(len(ring) - 1, ei + 10)]
+            if w.get("action", "drive") == "drive"
+            and w.get("phase") == "edge"
+            and not self._edge_waypoints_blocked_by_live_env([w])
+            and not _is_near_any(w, recent_corners, tol_m=0.15)
+        ]
+        if cands:
+            return (cands[0]["x"], cands[0]["y"])
+        return None if recent_corners else c_xy
+
     def _try_mid_edge_splice(self, rs: dict, ring: list, ei: int, zid: str, z_idx: int, ring_end_xy: tuple, c_xy: tuple, max_extra_wps: int = 65):
         new_zp = self._replan_single_zone(zid, c_xy)
         if not new_zp or not (new_zp.get("edge_waypoints") or []):
             return None, None
-        cands = [w for w in ring[ei : min(len(ring) - 1, ei + 10)] if w.get("action", "drive") == "drive" and not self._edge_waypoints_blocked_by_live_env([w])]
-        anchor = (cands[0]["x"], cands[0]["y"]) if cands else c_xy
+        recent_corners = _recent_corner_xys(ring, ei, lookback=5)
+        anchor = self._splice_anchor_xy(ring, ei, recent_corners, c_xy)
+        if anchor is None:
+            return None, None
         tail = self._splice_mid_edge_replan(ring, ei, new_zp["edge_waypoints"], anchor, ring_end_xy, max_extra_wps=max_extra_wps)
-        if not tail:
+        if not tail or _tail_repeats_recent_corner(tail, recent_corners):
             return None, None
         if self._should_prepend_ring_start(ring[ei], tail[0]):
             tail = [ring[ei]] + tail
@@ -280,14 +316,17 @@ class MissionPhasesMixin:
             if er.get("motion"):
                 room_metrics.append(er["motion"])
 
-    def _edge_replan_eligible(self, wp: dict, cur_env: int, planned_env: int, replans: int, ei: int, last_rp: int, rem_len: int) -> bool:
-        if wp.get("action", "drive") != "drive" or wp.get("phase") not in ("edge", "edge_reengage"):
+    def _edge_replan_eligible(self, wp: dict, cur_env: int, planned_env: int, replans: int, ei: int, last_rp: int, rem_len: int, prev_wp: dict = None) -> bool:
+        if wp.get("action", "drive") != "drive" or wp.get("phase") != "edge":
             return False
-        return cur_env > planned_env and replans < 12 and ei >= last_rp + 2 and rem_len >= 2
+        if prev_wp is not None and prev_wp.get("action") in ("rotate", "reverse"):
+            return False
+        return cur_env > planned_env and replans < 12 and ei >= last_rp + 6 and rem_len >= 2
 
     def _maybe_replan_edge_step(self, rs: dict, ectx: dict, ring: list, ei: int, cur: dict, zid: str, z_idx: int, zone_poly, c_pose):
         cur_env = int(cur.get("live_env_version") or 0)
-        if not self._edge_replan_eligible(ring[ei], cur_env, rs["planned_env_ver"], ectx["replans"], ei, ectx["last_rp"], len(ring) - ei):
+        prev_wp = ring[ei - 1] if ei > 0 else None
+        if not self._edge_replan_eligible(ring[ei], cur_env, rs["planned_env_ver"], ectx["replans"], ei, ectx["last_rp"], len(ring) - ei, prev_wp=prev_wp):
             return ring, None
         triggered = (
             self._edge_waypoints_blocked_by_live_env(ring[ei : ei + 8])

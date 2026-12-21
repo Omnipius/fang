@@ -272,6 +272,47 @@ class ContinuousCornersAndFurnitureTests(unittest.TestCase):
         self.assertEqual(len(recovered), 1)
         self.assertEqual(len(attempts), 2)
 
+    def test_mid_edge_splice_blocks_duplicate_corner_and_enforces_cooldown(self):
+        runner = _make_runner_stub()
+        ne_corner = {"x": 4.387, "y": 13.737, "phase": "edge", "action": "drive", "corner": "inside"}
+        ne_rev = {"x": 4.387, "y": 13.672, "phase": "edge_rev", "action": "reverse"}
+        ne_rot = {"x": 4.387, "y": 13.672, "phase": "edge", "action": "rotate"}
+        ring = [
+            {"x": 4.387, "y": 11.0, "phase": "edge", "action": "drive"},
+            {"x": 4.387, "y": 12.5, "phase": "edge", "action": "drive"},
+            ne_corner,
+            ne_rev,
+            ne_rot,
+            {"x": 4.300, "y": 13.737, "phase": "edge", "action": "drive"},
+            {"x": 3.300, "y": 13.737, "phase": "edge", "action": "drive"},
+            {"x": 2.300, "y": 13.737, "phase": "edge", "action": "drive"},
+            {"x": 1.300, "y": 13.737, "phase": "edge", "action": "drive"},
+            {"x": 1.300, "y": 11.0, "phase": "edge", "action": "drive"},
+            {"x": 4.387, "y": 11.0, "phase": "edge", "action": "drive"},
+        ]
+        # Immediately after rotate or with <6 wp cooldown, or on edge_reengage, splicing is blocked.
+        self.assertFalse(runner._edge_replan_eligible(ring[5], 8, 7, 1, 5, 0, 6, prev_wp=ne_rot))
+        self.assertFalse(runner._edge_replan_eligible(ring[6], 8, 7, 1, 6, 3, 5, prev_wp=ring[5]))
+        self.assertFalse(runner._edge_replan_eligible({"x": 4.2, "y": 13.7, "phase": "edge_reengage", "action": "drive"}, 8, 7, 0, 5, -99, 6))
+        self.assertTrue(runner._edge_replan_eligible(ring[6], 8, 7, 1, 6, 0, 5, prev_wp=ring[5]))
+
+        # Even if _try_mid_edge_splice runs at ei=5 right after NE corner, a replan whose tail restarts at NE corner is rejected.
+        runner._edge_waypoints_blocked_by_live_env = lambda wps: False
+        runner._replan_single_zone = lambda zid, c_xy: {"edge_waypoints": list(ring)}
+        runner._splice_mid_edge_replan = lambda *a, **k: [ne_corner, ne_rev, ne_rot] + ring[5:]
+        runner._update_zone_preview_and_total = lambda *a, **k: None
+        rs = {"zone_plans": [{}], "step_done": 5, "total_steps": len(ring)}
+        new_ring, new_zp = runner._try_mid_edge_splice(rs, ring, 5, "kitchen", 0, (4.387, 11.0), (4.387, 13.672))
+        self.assertIsNone(new_ring)
+        self.assertIsNone(new_zp)
+
+        # Anchor skips waypoints within 0.15 m of the just-completed corner (4.387, 13.737).
+        seen_anchors = []
+        runner._splice_mid_edge_replan = lambda r, ei, ne, anc, end, **k: (seen_anchors.append(anc), ring[6:])[1]
+        new_ring2, _ = runner._try_mid_edge_splice(rs, ring, 5, "kitchen", 0, (4.387, 11.0), (4.387, 13.672))
+        self.assertIsNotNone(new_ring2)
+        self.assertEqual(seen_anchors[0], (3.300, 13.737))
+
 
 if __name__ == "__main__":
     unittest.main()
