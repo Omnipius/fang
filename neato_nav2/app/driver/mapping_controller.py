@@ -17,6 +17,7 @@ from driver.dock_geometry import ols_y_of_x
 from map_cleaner import reconstruct_multilayer_maps
 from map_layers import (
     _mirror_to_ha,
+    clear_aux_layers,
     load_sensor_features,
     merge_session_observations,
     rebuild_layers_from_clean,
@@ -438,6 +439,8 @@ class MappingControllerMixin:
             self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
             targets.append("/homeassistant/neato_nav2")
         use_chamfer = getattr(self, "_remap_2cm", None) is not None
+        if not use_chamfer:
+            clear_aux_layers("/data/maps")
         sf_stats = self._persist_remap_sensor_features("/data/maps") if use_chamfer else {}
         # rebuild_layers_from_clean writes synchronized layers to /data/maps AND mirrors them to /homeassistant/neato_nav2.
         rebuild_layers_from_clean(

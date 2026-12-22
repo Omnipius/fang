@@ -375,6 +375,22 @@ def _load_aux_layers(aux_path: str, shape: tuple):
         return None
 
 
+def load_aux_layers(maps_dir: str, shape: tuple):
+    """Load persisted multi-sensor aux grids from map_aux.npz when matching `shape`."""
+    return _load_aux_layers(os.path.join(maps_dir, "map_aux.npz"), shape)
+
+
+def clear_aux_layers(maps_dir: str):
+    """Remove stale map_aux.npz from maps_dir and its HA mirror if present."""
+    aux_path = os.path.join(maps_dir, "map_aux.npz")
+    for p in (aux_path, os.path.join("/homeassistant/neato_nav2", "map_aux.npz") if os.path.abspath(maps_dir) == os.path.abspath("/data/maps") else ""):
+        if p and os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def rebuild_layers_from_clean(
     lidar_arr: np.ndarray,
     display_arr: np.ndarray,

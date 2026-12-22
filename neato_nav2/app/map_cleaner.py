@@ -153,19 +153,20 @@ def _neighbors_8(cy: int, cx: int, h: int, w: int):
                     yield ny, nx
 
 
-def _collect_interior_blob(interior_obs: np.ndarray, unk: np.ndarray, occ: np.ndarray, vis: np.ndarray, y0: int, x0: int):
-    h, w = interior_obs.shape
+def _collect_interior_blob(group_obs: np.ndarray, interior_obs: np.ndarray, unk: np.ndarray, occ: np.ndarray, vis: np.ndarray, y0: int, x0: int):
+    h, w = group_obs.shape
     q = deque([(y0, x0)])
     vis[y0, x0] = True
     unk_pts, occ_pts = [], []
     while q:
         cy, cx = q.popleft()
-        if unk[cy, cx]:
-            unk_pts.append((cy, cx))
-        if occ[cy, cx]:
-            occ_pts.append((cy, cx))
+        if interior_obs[cy, cx]:
+            if unk[cy, cx]:
+                unk_pts.append((cy, cx))
+            if occ[cy, cx]:
+                occ_pts.append((cy, cx))
         for ny, nx in _neighbors_8(cy, cx, h, w):
-            if interior_obs[ny, nx] and not vis[ny, nx]:
+            if group_obs[ny, nx] and not vis[ny, nx]:
                 vis[ny, nx] = True
                 q.append((ny, nx))
     return unk_pts, occ_pts
@@ -241,6 +242,7 @@ def _classify_interior_components(raw_arr: np.ndarray, main_free: np.ndarray, ex
     near_r = max(1, int(round(0.04 / max(0.01, float(resolution)))))
     near_ext = _morph(ext, near_r, False, True)
     interior_obs = (~main_free) & (~ext)
+    group_obs = _morph(_morph(interior_obs, 1, True, True), 1, True, False) if float(resolution) < 0.035 else interior_obs
     vis = np.zeros((h, w), dtype=bool)
     nested_mask = np.zeros((h, w), dtype=bool)
     legs_mask = np.zeros((h, w), dtype=bool)
@@ -250,7 +252,7 @@ def _classify_interior_components(raw_arr: np.ndarray, main_free: np.ndarray, ex
     for y0, x0 in zip(irs.tolist(), ics.tolist()):
         if vis[y0, x0]:
             continue
-        unk_pts, occ_pts = _collect_interior_blob(interior_obs, unk, occ, vis, y0, x0)
+        unk_pts, occ_pts = _collect_interior_blob(group_obs, interior_obs, unk, occ, vis, y0, x0)
         dn, dl = _classify_single_blob(raw_arr, unk_pts, occ_pts, near_ext, nested_mask, legs_mask, islands_out, resolution=resolution, close_occ=close_occ, visited_mask=visited_mask)
         nested_count += dn
         leg_clusters += dl

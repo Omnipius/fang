@@ -21,6 +21,8 @@ from map_layers import (
     MAP_IR_PGM,
     MAP_LIDAR_PGM,
     SENSOR_FEATURES_JSON,
+    clear_aux_layers,
+    load_aux_layers,
     load_sensor_features,
     rebuild_layers_from_clean,
     save_sensor_features,
@@ -238,10 +240,12 @@ def _do_map_clean(mgr) -> dict:
             _copy_map_atomic(MAP_PGM, MAP_RAW_PGM)
         with Image.open(src_path) as im:
             raw_arr = np.array(im.convert("L"), dtype=np.uint8)
-        rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m)
+        maps_dir = os.path.dirname(MAP_PGM)
+        aux = load_aux_layers(maps_dir, raw_arr.shape)
+        rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m, aux_layers=aux)
         layers = rebuild_layers_from_clean(
-            rec["nav"], rec["display"], os.path.dirname(MAP_PGM), res_m, ox, oy,
-            raw_arr=raw_arr, islands=rec["islands"], specular_mask=rec["specular_mask"],
+            rec["nav"], rec["display"], maps_dir, res_m, ox, oy,
+            raw_arr=raw_arr, aux_layers=aux, islands=rec["islands"], specular_mask=rec["specular_mask"],
         )
         _refresh_after_map_change(mgr)
         return {"success": True, **rec["stats"], "layers": layers}
@@ -252,6 +256,7 @@ def _do_map_clean(mgr) -> dict:
 def _do_map_restore_raw(mgr) -> dict:
     if not os.path.exists(MAP_RAW_PGM):
         return {"success": False, "message": "No raw backup map found"}
+    clear_aux_layers(os.path.dirname(MAP_PGM))
     _copy_map_atomic(MAP_RAW_PGM, MAP_PGM)
     _copy_map_atomic(MAP_RAW_PGM, MAP_DISPLAY_PGM)
     _refresh_after_map_change(mgr)

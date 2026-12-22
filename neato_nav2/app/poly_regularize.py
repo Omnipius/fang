@@ -265,7 +265,7 @@ def _batch_diag_action(pts: list, i: int, resolution: float = 0.05):
     n = len(pts)
     a, b = pts[i], pts[(i + 1) % n]
     seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
-    max_diag = 2.4
+    max_diag = max(2.4, 0.14 / max(0.01, float(resolution)))
     if _edge_axis(a, b) != "D" or seg_len > max_diag:
         return None
     ax_prev = _edge_axis(pts[(i - 1) % n], a)
@@ -302,7 +302,7 @@ def _square_diagonals_pass(pts: list, resolution: float = 0.05):
 
 def _is_short_blip(a, b, mids: list, along: int, perp: int, res: float) -> bool:
     max_span = 0.28 / res
-    max_exc = 0.06 / res
+    max_exc = 0.08 / res
     if abs(b[perp] - a[perp]) > 0.5:
         return False
     base_p = 0.5 * (a[perp] + b[perp])
@@ -344,17 +344,58 @@ def _collapse_blip_pass(p: list, res: float):
 
 
 def _collapse_short_cardinal_blips(p_in: list, resolution: float = 0.05) -> list:
-    """Collapse short (<=28 cm wide, <=6 cm deep) collinear cardinal jitter blips at fine resolution."""
+    """Collapse short (<=28 cm wide, <=8 cm deep) collinear cardinal jitter blips at fine resolution."""
     res = max(0.01, float(resolution))
     if res >= 0.035 or len(p_in) < 6:
         return p_in
     p = [list(pt) for pt in p_in]
-    max_iters = max(8, min(64, len(p)))
+    max_iters = min(512, max(64, len(p)))
     for _ in range(max_iters):
         p, changed = _collapse_blip_pass(p, res)
         if not changed:
             break
     return _clean_collinear(p)
+
+
+def _try_flatten_1px_step(p: list, i: int, res: float) -> bool:
+    n = len(p)
+    p_a, p_b, p_c, p_d = p[(i - 1) % n], p[i], p[(i + 1) % n], p[(i + 2) % n]
+    ax1, ax2 = _edge_axis(p_a, p_b), _edge_axis(p_c, p_d)
+    if ax1 != ax2 or ax1 not in ("H", "V"):
+        return False
+    along, perp = (0, 1) if ax1 == "H" else (1, 0)
+    if abs(p_c[perp] - p_b[perp]) > 1.05 or abs(p_c[along] - p_b[along]) > 0.5:
+        return False
+    len1, len2 = abs(p_b[along] - p_a[along]), abs(p_d[along] - p_c[along])
+    if min(len1, len2) < 2.0 or (len1 + len2) < (0.28 / res):
+        return False
+    if len1 >= len2:
+        p_c[perp] = p_d[perp] = p_b[perp]
+    else:
+        p_a[perp] = p_b[perp] = p_c[perp]
+    return True
+
+
+def _flatten_1px_wall_steps(p_in: list, resolution: float = 0.05) -> list:
+    """Flatten strictly 1-px (2 cm) cardinal wall wobbles while preserving all >=4 cm steps."""
+    res = max(0.01, float(resolution))
+    if res >= 0.035 or len(p_in) < 6:
+        return p_in
+    p = [list(pt) for pt in p_in]
+    for _ in range(2):
+        n = len(p)
+        if n < 6:
+            break
+        changed = False
+        for i in range(n):
+            if any(_is_smooth_arc_edge(p, (i + d) % n, res) for d in (-1, 0, 1)):
+                continue
+            if _try_flatten_1px_step(p, i, res):
+                changed = True
+        p = _clean_collinear(p)
+        if not changed:
+            break
+    return p
 
 
 def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, resolution: float = 0.05) -> list:
@@ -373,5 +414,8 @@ def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, r
             break
         pts = _clean_collinear(pts)
     if len(pts) >= 4:
-        pts = _snap_hv(_collapse_short_cardinal_blips(_collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res), res), tol_deg, res)
+        pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
+        pts = _collapse_short_cardinal_blips(pts, res)
+        pts = _flatten_1px_wall_steps(pts, res)
+        pts = _snap_hv(_collapse_short_cardinal_blips(pts, res), tol_deg, res)
     return [(int(round(x)), int(round(y))) for x, y in pts]

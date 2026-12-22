@@ -23,7 +23,7 @@ import map_cleaner  # noqa: E402
 import map_furniture_layers  # noqa: E402
 import map_layers  # noqa: E402
 from map_ray_prune import prune_ray_bleed_lobes  # noqa: E402
-from poly_regularize import _collapse_short_cardinal_blips  # noqa: E402
+from poly_regularize import _collapse_short_cardinal_blips, _regularize_poly  # noqa: E402
 
 
 class MultilayerMapReconstructionTests(unittest.TestCase):
@@ -288,6 +288,82 @@ class MultilayerMapReconstructionTests(unittest.TestCase):
         raw_blk[38, 40:78] = 0
         info_blk = map_furniture_layers.regularize_interior_island(raw_blk, unk_pts, occ_pts, res, visited_mask=vis_empty)
         self.assertEqual(info_blk["bbox"][0], 39)
+
+    def test_stage_b_hole_filled_envelope_preserves_corridor_near_interior_obstacle(self):
+        res = 0.02
+        raw = np.full((220, 220), 205, dtype=np.uint8)
+        raw[60:190, 20:200] = 254
+        raw[59, 20:200] = raw[190, 20:200] = raw[60:190, 19] = raw[60:190, 200] = 0
+        # Large interior obstacle 50 cm south of north glass wall (rows 85..130, cols 80..130)
+        raw[85:130, 80:130] = 205
+        raw[85, 80:130] = raw[129, 80:130] = raw[85:130, 80] = raw[85:130, 129] = 0
+        # Unwalled outward glass ray horn shooting north past the wall
+        raw[20:60, 95:108] = 254
+        raw[59, 96:107] = 254
+        pruned, _spec, _stats = prune_ray_bleed_lobes(raw, resolution=res)
+        # Horn outside wall is pruned flat
+        self.assertFalse(bool(np.any(pruned[20:55, 92:112])))
+        # Corridor between north wall and interior obstacle stays intact
+        self.assertTrue(bool(np.all(pruned[62:83, 82:128])))
+
+    def test_regularize_poly_2cm_flattens_1px_wobble_keeps_steps_and_handles_many_blips(self):
+        # 1 px (2 cm) wobble along a long wall is flattened while 3 px (6 cm) stepped panes stay intact
+        poly_step = [
+            [0, 100], [0, 30], [20, 30], [20, 29], [40, 29], [40, 30], [60, 30],  # 1-px wobble
+            [60, 27], [110, 27], [110, 24], [160, 24], [160, 30], [200, 30], [200, 100],
+        ]
+        out_step = _regularize_poly(poly_step, tol_deg=15.0, resolution=0.02)
+        ys_top = sorted({pt[1] for pt in out_step if pt[1] < 50})
+        self.assertNotIn(29, ys_top)
+        self.assertEqual(ys_top, [24, 27, 30])
+        # Diagonal (6 px = 12 cm at 2 cm) squares cleanly, and >64 blips collapse completely
+        many = [[0, 120], [0, 0]]
+        for k in range(70):
+            x = 20 + k * 20
+            many.extend([[x, 0], [x, 2], [x + 6, 2], [x + 6, 0]])
+        many.extend([[1450, 0], [1450, 120]])
+        out_many = _regularize_poly(many, tol_deg=15.0, resolution=0.02)
+        self.assertEqual(len(out_many), 4)
+        self.assertEqual(sorted({pt[1] for pt in out_many}), [0, 120])
+
+    def test_grazing_ray_across_ottoman_corner_keeps_single_island_without_tab(self):
+        res, h, w = 0.02, 160, 160
+        raw = np.full((h, w), 254, dtype=np.uint8)
+        raw[10:150, 10:150] = 205
+        raw[10:150, 10:150] = 254
+        raw[9, 10:150] = raw[150, 10:150] = raw[10:150, 9] = raw[10:150, 150] = 0
+        # Solid ottoman 38x38 with a 1-px grazing ray slicing off its NE corner (2x4 block)
+        raw[55:93, 55:93] = 205
+        raw[55, 55:93] = raw[92, 55:93] = raw[55:93, 55] = raw[55:93, 92] = 0
+        raw[51:54, 89:93] = 0  # detached corner cap separated by 1-px free row 54
+        rec = map_cleaner.reconstruct_multilayer_maps(raw, resolution=res)
+        self.assertEqual(len([i for i in rec["islands"] if i["snapped_rect"]]), 1)
+        self.assertEqual(rec["stats"]["leg_clusters"], 0)
+
+    def test_flush_ir_contact_and_clear_aux_layers(self):
+        import math
+
+        b = Remap2cmBuilder(resolution=0.02, pad_m=0.2)
+        smap = {"w": 80, "h": 80, "res": 0.05, "ox": -0.5, "oy": -0.5}
+        self.assertTrue(b.ensure_initialized(smap))
+        # Exact contact: ir_mm == wall_zero_mm -> ir_gap_mm == 0.0
+        b.record_ir_sample(0.60, 0.0, math.pi / 2.0, ir_mm=50.0, lds_mm=100.0, right_range_m=1.2, wall_zero_mm=50.0, d_half_w=0.168)
+        b.record_ir_sample(0.60, 0.2, math.pi / 2.0, ir_mm=50.0, lds_mm=80.0, right_range_m=0.25, wall_zero_mm=50.0, d_half_w=0.168)
+        self.assertEqual(int(np.sum(b.ir_passthrough_hits)), 1)
+        self.assertEqual(int(np.sum(b.ir_closer_hits)), 1)
+
+        tmp = tempfile.mkdtemp(prefix="clear_aux_")
+        try:
+            lid = np.full((40, 40), 254, dtype=np.uint8)
+            g = np.zeros((40, 40), dtype=np.uint16)
+            g[10, 10] = 3
+            map_layers.save_sensor_features([], os.path.join(tmp, "sensor_features.json"))
+            map_layers.rebuild_layers_from_clean(lid, lid, tmp, 0.02, 0.0, 0.0, aux_layers={"ir_recessed": g})
+            self.assertIsNotNone(map_layers.load_aux_layers(tmp, (40, 40)))
+            map_layers.clear_aux_layers(tmp)
+            self.assertIsNone(map_layers.load_aux_layers(tmp, (40, 40)))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

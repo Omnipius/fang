@@ -6,7 +6,7 @@ from collections import deque
 
 import numpy as np
 
-from grid_ops import _ndi, disk_dilation, disk_erosion
+from grid_ops import _ndi
 
 
 def _coerce_bool_mask(mask, shape: tuple):
@@ -47,13 +47,63 @@ def _cross_op(mask: np.ndarray, radius: int, dilate_op: bool) -> np.ndarray:
     return _cross_op_np(mask, r, dilate_op)
 
 
+def _op_1d_np(mask: np.ndarray, r: int, axis: int, dilate_op: bool) -> np.ndarray:
+    h, w = mask.shape
+    pad_spec = ((r, r), (0, 0)) if axis == 0 else ((0, 0), (r, r))
+    padded = np.pad(mask, pad_spec, mode="constant", constant_values=False)
+    out = np.zeros((h, w), dtype=bool) if dilate_op else np.ones((h, w), dtype=bool)
+    for d in range(-r, r + 1):
+        sl = padded[r + d : r + d + h, :] if axis == 0 else padded[:, r + d : r + d + w]
+        if dilate_op:
+            out |= sl
+        else:
+            out &= sl
+    return out
+
+
+def _op_1d(mask: np.ndarray, radius: int, axis: int, dilate_op: bool) -> np.ndarray:
+    r = int(radius)
+    if r <= 0:
+        return mask.copy()
+    if _ndi is not None:
+        st = np.ones((1, 2 * r + 1), dtype=bool) if axis == 1 else np.ones((2 * r + 1, 1), dtype=bool)
+        return _ndi.binary_dilation(mask, structure=st, border_value=0) if dilate_op else _ndi.binary_erosion(mask, structure=st, border_value=0)
+    return _op_1d_np(mask, r, axis, dilate_op)
+
+
+def _close_1d(mask: np.ndarray, radius: int, axis: int) -> np.ndarray:
+    return _op_1d(_op_1d(mask, radius, axis, True), radius, axis, False)
+
+
 def _morph_close_cross(mask: np.ndarray, radius: int) -> np.ndarray:
     return _cross_op(_cross_op(mask, radius, True), radius, False)
 
 
-def _morph_open_disk(mask: np.ndarray, radius: int) -> np.ndarray:
-    r = float(radius)
-    return disk_dilation(disk_erosion(mask, r), r)
+def _box_open(mask: np.ndarray, radius: int) -> np.ndarray:
+    e = _op_1d(_op_1d(mask, radius, 0, False), radius, 1, False)
+    return _op_1d(_op_1d(e, radius, 0, True), radius, 1, True)
+
+
+def _seed_border_bfs(not_free: np.ndarray) -> np.ndarray:
+    h, w = not_free.shape
+    ext = np.zeros((h, w), dtype=bool)
+    for x in range(w):
+        for y in (0, h - 1):
+            if not_free[y, x] and not ext[y, x]:
+                _bfs_comp(not_free, ext, y, x)
+    for y in range(h):
+        for x in (0, w - 1):
+            if not_free[y, x] and not ext[y, x]:
+                _bfs_comp(not_free, ext, y, x)
+    return ext
+
+
+def _fill_interior_holes(mask: np.ndarray) -> np.ndarray:
+    if not np.any(mask):
+        return mask.copy()
+    if _ndi is not None:
+        return _ndi.binary_fill_holes(mask)
+    return ~_seed_border_bfs(~mask)
 
 
 def _bfs_comp(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
@@ -125,7 +175,8 @@ def _keep_stage_a_comp(cm: np.ndarray, sl: tuple, area_m2: float, support: float
 
 def _stage_a_specular_fans(free: np.ndarray, occ: np.ndarray, occ_near: np.ndarray, res: float, visited_mask) -> tuple:
     r_bar = max(1, int(round(0.06 / res)))
-    closed_occ = _morph_close_cross(occ, r_bar)
+    r_1d = max(r_bar, int(round(0.08 / res)))
+    closed_occ = _morph_close_cross(occ, r_bar) | (_close_1d(occ, r_1d, 1) & (~occ)) | (_close_1d(occ, r_1d, 0) & (~occ))
     # Exclude only synthetic closing bridges, never real occupied walls.
     bridge_only = closed_occ & (~occ)
     split_free = free & (~closed_occ)
@@ -154,7 +205,7 @@ def _stage_a_specular_fans(free: np.ndarray, occ: np.ndarray, occ_near: np.ndarr
 
 def _stage_b_horn_pass(main_free: np.ndarray, occ_near: np.ndarray, radius_m: float, min_support: float, res: float, visited_mask) -> tuple:
     r_px = max(2, int(round(radius_m / res)))
-    opened = _morph_open_disk(main_free, r_px)
+    opened = _box_open(main_free, r_px)
     if not np.any(opened):
         return main_free, 0, 0
     protrusions = main_free & (~opened)
@@ -181,8 +232,10 @@ def prune_ray_bleed_lobes(raw_arr: np.ndarray, resolution: float = 0.05, visited
         return free, np.zeros_like(free, dtype=bool), {"pruned_bleed_cells": 0, "pruned_lobes": 0}
     occ_near = _cross_op(occ, max(1, int(round(0.04 / res))), True)
     kept_a, spec_bar, c_a, l_a = _stage_a_specular_fans(free, occ, occ_near, res, vis)
-    cur, c_b1, l_b1 = _stage_b_horn_pass(kept_a, occ_near, 0.22, 0.42, res, vis)
-    cur, c_b2, l_b2 = _stage_b_horn_pass(cur, occ_near, 0.34, 0.16, res, vis)
+    env = _fill_interior_holes(kept_a)
+    env, c_b1, l_b1 = _stage_b_horn_pass(env, occ_near, 0.22, 0.42, res, vis)
+    env, c_b2, l_b2 = _stage_b_horn_pass(env, occ_near, 0.34, 0.22, res, vis)
+    cur = kept_a & env
     if vis is not None:
         cur |= free & vis
     return cur, spec_bar, {"pruned_bleed_cells": c_a + c_b1 + c_b2, "pruned_lobes": l_a + l_b1 + l_b2}

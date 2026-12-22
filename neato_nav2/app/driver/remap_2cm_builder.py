@@ -137,14 +137,14 @@ class Remap2cmBuilder:
 
     def _record_ir_hit(self, rx: float, ry: float, rth: float, ir_gap_mm: float, lds_mm: float, right_range_m: float, d_half_w: float):
         sin_t, cos_t = math.sin(rth), math.cos(rth)
-        if 0.0 < ir_gap_mm <= 40.0 and math.isfinite(right_range_m) and right_range_m >= 0.45:
+        if 0.0 <= ir_gap_mm <= 40.0 and math.isfinite(right_range_m) and right_range_m >= 0.45:
             wx = rx + (d_half_w + ir_gap_mm * 0.001) * sin_t
             wy = ry - (d_half_w + ir_gap_mm * 0.001) * cos_t
             self._inc_ir_cell(self.ir_passthrough_hits, wx, wy)
         elif 0.0 <= lds_mm < 150.0 and ir_gap_mm > (lds_mm + 25.0):
             dist = d_half_w + lds_mm * 0.001
             self._inc_ir_cell(self.ir_recessed_hits, rx + dist * sin_t, ry - dist * cos_t)
-        elif 0.0 < ir_gap_mm < 150.0 and lds_mm >= 0.0 and ir_gap_mm < (lds_mm - 25.0):
+        elif 0.0 <= ir_gap_mm < 150.0 and lds_mm >= 0.0 and ir_gap_mm < (lds_mm - 25.0):
             dist = d_half_w + ir_gap_mm * 0.001
             self._inc_ir_cell(self.ir_closer_hits, rx + dist * sin_t, ry - dist * cos_t)
 
