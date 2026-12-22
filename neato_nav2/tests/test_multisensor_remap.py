@@ -305,14 +305,14 @@ class MultiSensorRemapTests(unittest.TestCase):
                 self.mgr = types.SimpleNamespace(get_logger=lambda: logging.getLogger("test_batt"))
 
         ms = _Mission()
-        st_ok, _, _ = ms._maybe_recharge({"fuel_pct": 64.0, "raw_fuel_pct": 74.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
+        st_ok, _, _ = ms._maybe_recharge({"fuel_pct": 45.0, "raw_fuel_pct": 74.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
         self.assertEqual(st_ok, "ok")
         # Two sudden plunge frames (>15% drop) are ignored as glitches.
         for _ in range(2):
-            st_g, _, _ = ms._maybe_recharge({"fuel_pct": 5.6, "raw_fuel_pct": 32.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
+            st_g, _, _ = ms._maybe_recharge({"fuel_pct": 0.0, "raw_fuel_pct": 32.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
             self.assertEqual(st_g, "ok")
         # Third consecutive low reading is treated as real.
-        st_real, _, _ = ms._maybe_recharge({"fuel_pct": 5.6, "raw_fuel_pct": 32.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
+        st_real, _, _ = ms._maybe_recharge({"fuel_pct": 0.0, "raw_fuel_pct": 32.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
         self.assertEqual(st_real, "remap_stop_save")
 
     def test_remap_builder_stops_tilt_at_wall_protects_legs_and_exports_atomically(self):

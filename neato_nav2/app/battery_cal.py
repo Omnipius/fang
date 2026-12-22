@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Single source of truth for Neato battery calibration (piecewise cliff-safe curve)."""
+
+import math
+import os
+from typing import Optional
+
+BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "40.0"))
+BATT_FULL_RAW_PCT = float(os.environ.get("NEATO_BATT_FULL_RAW_PCT", "100.0"))
+_BATT_RAW_CURVE = (
+    (40.0, 0.0),
+    (55.0, 14.0),
+    (65.0, 28.0),
+    (74.0, 45.0),
+    (85.0, 72.0),
+    (100.0, 100.0),
+)
+
+
+def _interp_curve(x: float, pts: tuple) -> float:
+    if not math.isfinite(x):
+        return 0.0
+    if x <= pts[0][0]:
+        return pts[0][1]
+    if x >= pts[-1][0]:
+        return pts[-1][1]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            return y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+    return pts[-1][1]
+
+
+def calibrate_battery_pct(
+    raw_pct: float,
+    empty_raw: Optional[float] = None,
+    full_raw: Optional[float] = None,
+) -> float:
+    """Rescale raw Neato FuelPercent to 0-100% using piecewise cliff-safe curve or custom bounds."""
+    raw = float(raw_pct)
+    eff_empty = BATT_EMPTY_RAW_PCT if empty_raw is None else float(empty_raw)
+    eff_full = BATT_FULL_RAW_PCT if full_raw is None else float(full_raw)
+    if not (math.isfinite(raw) and math.isfinite(eff_empty) and math.isfinite(eff_full)):
+        return 0.0
+    if eff_empty == 40.0 and eff_full == 100.0:
+        return round(max(0.0, min(100.0, _interp_curve(raw, _BATT_RAW_CURVE))), 1)
+    span = max(1.0, eff_full - eff_empty)
+    return round(max(0.0, min(100.0, ((raw - eff_empty) / span) * 100.0)), 1)

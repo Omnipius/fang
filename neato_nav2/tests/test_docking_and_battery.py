@@ -13,6 +13,7 @@ from driver_fixtures import DummyLogger, FakeClock, make_stub_driver
 from ros_stubs import install_ros_stubs
 
 install_ros_stubs()
+import battery_cal  # noqa: E402
 import neato_driver  # noqa: E402
 from web import mission_helpers  # noqa: E402
 import web_status  # noqa: E402
@@ -79,17 +80,37 @@ class _FakeMgr:
 class DockingAndBatteryTests(unittest.TestCase):
     def test_calibrate_battery_pct_matches_shutdown_floor(self):
         expected = (
+            (-5.0, 0.0),
+            (0.0, 0.0),
             (28.0, 0.0),
-            (27.0, 0.0),
-            (42.4, 20.0),
-            (48.5, 28.5),
-            (64.0, 50.0),
-            (85.6, 80.0),
+            (39.0, 0.0),
+            (40.0, 0.0),
+            (55.0, 14.0),
+            (65.0, 28.0),
+            (74.0, 45.0),
+            (85.0, 72.0),
+            (92.5, 86.0),
             (100.0, 100.0),
+            (105.0, 100.0),
         )
-        for mod in (neato_driver, web_status):
+        for mod in (battery_cal, neato_driver, web_status):
             for raw, cal in expected:
                 self.assertEqual(mod.calibrate_battery_pct(raw), cal)
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                self.assertEqual(mod.calibrate_battery_pct(bad), 0.0)
+            self.assertEqual(mod.calibrate_battery_pct(64.0, empty_raw=28.0, full_raw=100.0), 50.0)
+        # Strict monotonicity over [-10, 110].
+        vals = [battery_cal.calibrate_battery_pct(i * 0.5) for i in range(-20, 221)]
+        self.assertTrue(all(b >= a for a, b in zip(vals, vals[1:])))
+        # Env override works dynamically and does not break explicit bounds.
+        orig_empty = battery_cal.BATT_EMPTY_RAW_PCT
+        try:
+            battery_cal.BATT_EMPTY_RAW_PCT = 28.0
+            self.assertEqual(battery_cal.calibrate_battery_pct(64.0), 50.0)
+            self.assertEqual(battery_cal.calibrate_battery_pct(64.0, empty_raw=28.0, full_raw=100.0), 50.0)
+            self.assertEqual(battery_cal.calibrate_battery_pct(64.0, empty_raw=40.0, full_raw=100.0), 26.6)
+        finally:
+            battery_cal.BATT_EMPTY_RAW_PCT = orig_empty
 
     def test_needs_recharge_uses_calibrated_reserve_and_no_duration_cap(self):
         runner = object.__new__(web_status.CleanMissionRunner)
@@ -97,24 +118,24 @@ class DockingAndBatteryTests(unittest.TestCase):
         old_start = now - 180.0 * 60.0
 
         need_dock, msg_dock = runner._needs_recharge(
-            {"fuel_pct": 20.0, "raw_fuel_pct": 42.4, "fuel_valid": True, "amcl": [0.0, 0.0, 0.0]}, now
+            {"fuel_pct": 20.0, "raw_fuel_pct": 59.3, "fuel_valid": True, "amcl": [0.0, 0.0, 0.0]}, now
         )
         self.assertTrue(need_dock)
-        self.assertIn("raw 42%", msg_dock)
+        self.assertIn("raw 59%", msg_dock)
 
         need_far, msg_far = runner._needs_recharge(
-            {"fuel_pct": 28.5, "raw_fuel_pct": 48.5, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, now
+            {"fuel_pct": 28.5, "raw_fuel_pct": 65.3, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, now
         )
         self.assertTrue(need_far)
-        self.assertTrue("raw 48%" in msg_far or "raw 49%" in msg_far, msg_far)
+        self.assertIn("raw 65%", msg_far)
 
         need_ok, _ = runner._needs_recharge(
-            {"fuel_pct": 30.0, "raw_fuel_pct": 49.6, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, now
+            {"fuel_pct": 30.0, "raw_fuel_pct": 66.1, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, now
         )
         self.assertFalse(need_ok)
 
         need_zero, msg_zero = runner._needs_recharge(
-            {"fuel_pct": 0.0, "raw_fuel_pct": 28.0, "fuel_valid": True, "amcl": [0.0, 0.0, 0.0]}, now
+            {"fuel_pct": 0.0, "raw_fuel_pct": 40.0, "fuel_valid": True, "amcl": [0.0, 0.0, 0.0]}, now
         )
         self.assertTrue(need_zero)
         self.assertIn("fuel=0%", msg_zero)
@@ -123,7 +144,7 @@ class DockingAndBatteryTests(unittest.TestCase):
             {"fuel_pct": 0.0, "raw_fuel_pct": 0.0, "fuel_valid": False, "amcl": [0.0, 0.0, 0.0]}, old_start
         )[0])
         self.assertFalse(runner._needs_recharge(
-            {"fuel_pct": 50.0, "raw_fuel_pct": 64.0, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, old_start
+            {"fuel_pct": 50.0, "raw_fuel_pct": 76.0, "fuel_valid": True, "amcl": [0.0, 16.3, 0.0]}, old_start
         )[0])
 
     def test_recharge_and_resume_targets_80_calibrated_from_ha_raw(self):
@@ -132,7 +153,7 @@ class DockingAndBatteryTests(unittest.TestCase):
         orig_get = mission_helpers._ha_get_state
         orig_btn = mission_helpers._ha_press_button
         orig_mono = mission_helpers.time.monotonic
-        polls, seq, msgs, fake_t = [0], ["80", "86"], [], [100.0]
+        polls, seq, chg_ma_seq, msgs, fake_t = [0], ["92.5", "95", "92.5"], ["1400", "1200", "250"], [], [100.0]
 
         def _fake_mono():
             val = fake_t[0]
@@ -144,6 +165,9 @@ class DockingAndBatteryTests(unittest.TestCase):
                 i = min(polls[0], len(seq) - 1)
                 polls[0] += 1
                 return seq[i]
+            if eid == "sensor.neato_vacuum_charger_mah":
+                i = min(max(0, polls[0] - 1), len(chg_ma_seq) - 1)
+                return chg_ma_seq[i]
             return "on" if eid == "binary_sensor.neato_vacuum_charging_active" else ""
 
         with FakeClock() as clk:
@@ -164,9 +188,49 @@ class DockingAndBatteryTests(unittest.TestCase):
                 mission_helpers._ha_get_state = orig_get
                 mission_helpers._ha_press_button = orig_btn
                 mission_helpers.time.monotonic = orig_mono
-        self.assertEqual(polls[0], 2)
-        self.assertTrue(any("72% / 80%, raw 80%" in m for m in msgs), msgs)
-        self.assertTrue(any("81% / 80%, raw 86%" in m for m in msgs), msgs)
+        # Bulk charging (1400 mA, 1200 mA) must block resume even above target SOC until taper <= 300 mA.
+        self.assertEqual(polls[0], 3)
+        self.assertTrue(any("86% / 80%, raw 92%, 1400mA" in m for m in msgs), msgs)
+        self.assertTrue(any("91% / 80%, raw 95%, 1200mA" in m for m in msgs), msgs)
+        self.assertTrue(any("86% / 80%, raw 92%, 250mA" in m for m in msgs), msgs)
+
+    def test_recharge_ready_and_poll_edge_cases(self):
+        rr = web_status.CleanMissionRunner._recharge_ready
+        # Bulk & boundary current gating
+        self.assertFalse(rr("on", 1400.0, 95.0, 80.0, 60.0))
+        self.assertFalse(rr("ON", 300.1, 100.0, 80.0, 60.0))
+        self.assertTrue(rr("ON", 300.0, 80.0, 80.0, 60.0))
+        # charging_active == off dwell & threshold checks
+        self.assertFalse(rr("off", 0.0, 90.0, 80.0, 0.0))
+        self.assertTrue(rr("OFF", 0.0, 75.0, 80.0, 120.0))
+        self.assertFalse(rr("off", 0.0, 74.9, 80.0, 120.0))
+        self.assertTrue(rr("off", 0.0, 60.0, 50.0, 120.0))
+        self.assertFalse(rr("off", 0.0, 49.9, 50.0, 120.0))
+        # Missing / invalid charger_ma or state fails closed until safety dwell
+        self.assertFalse(rr("on", None, 90.0, 80.0, 300.0))
+        self.assertFalse(rr("on", float("nan"), 90.0, 80.0, 300.0))
+        self.assertTrue(rr("on", None, 90.0, 80.0, 1800.0))
+        self.assertFalse(rr("unavailable", 0.0, 90.0, 80.0, 300.0))
+        self.assertFalse(rr("", 1200.0, 95.0, 80.0, 900.0))
+        self.assertTrue(rr("unavailable", 0.0, 90.0, 80.0, 600.0))
+        self.assertFalse(rr("on", 0.0, float("nan"), 80.0, 1800.0))
+        # _poll_recharge_done rejects non-finite / out-of-range fuel strings
+        orig_get = mission_helpers._ha_get_state
+        orig_btn = mission_helpers._ha_press_button
+        runner = object.__new__(web_status.CleanMissionRunner)
+        runner.cancel_ev = threading.Event()
+        runner.cancel_ev.wait = lambda timeout=None: False
+        runner._set_msg = lambda _m: None
+        mission_helpers._ha_press_button = lambda _eid: None
+        try:
+            for bad_fuel in ("nan", "inf", "-inf", "150", "0", "-5", "unavailable"):
+                mission_helpers._ha_get_state = lambda eid, bf=bad_fuel: (
+                    bf if eid == "sensor.neato_vacuum_fuel_percent" else ("0" if "mah" in eid else "off")
+                )
+                self.assertFalse(runner._poll_recharge_done(80.0, 600.0), bad_fuel)
+        finally:
+            mission_helpers._ha_get_state = orig_get
+            mission_helpers._ha_press_button = orig_btn
 
     def test_telemetry_frame_calibrates_fuel_pct(self):
         drv = make_stub_driver()
@@ -177,7 +241,7 @@ class DockingAndBatteryTests(unittest.TestCase):
         drv._update_amcl_from_tf = lambda: None
         drv._dispatch_frame("#T 1000 0.0 0.0 0.0 0.0 0.0 0 0 0 65.0 1 1 0.0 0 0 18.0 12.0")
         self.assertEqual(drv.raw_fuel_pct, 65.0)
-        self.assertAlmostEqual(drv.fuel_pct, 51.4, places=1)
+        self.assertAlmostEqual(drv.fuel_pct, 28.0, places=1)
         self.assertTrue(drv.fuel_valid)
 
     def test_recover_disconnect_aborts_when_robot_back_on_dock(self):

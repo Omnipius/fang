@@ -8,6 +8,14 @@ import urllib.request
 
 from PIL import Image
 
+from battery_cal import (  # noqa: F401
+    BATT_EMPTY_RAW_PCT,
+    BATT_FULL_RAW_PCT,
+    _BATT_RAW_CURVE,
+    _interp_curve,
+    calibrate_battery_pct,
+)
+
 ROBOT_NAME = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
 ROBOT_HOST = os.environ.get("NEATO_HOST", "192.168.1.100").strip() or "192.168.1.100"
 ROBOT_PORT = int(os.environ.get("NEATO_PORT", "9100") or "9100")
@@ -23,18 +31,6 @@ KEEPOUT_YAML = "/data/maps/keepout_mask.yaml"
 DRIVER_URL = "http://127.0.0.1:8098"
 BRIDGE_SWITCH = os.environ.get("NEATO_BRIDGE_SWITCH", "").strip()
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "").strip()
-BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "28.0"))
-BATT_FULL_RAW_PCT = float(os.environ.get("NEATO_BATT_FULL_RAW_PCT", "100.0"))
-
-
-def calibrate_battery_pct(
-    raw_pct: float,
-    empty_raw: float = BATT_EMPTY_RAW_PCT,
-    full_raw: float = BATT_FULL_RAW_PCT,
-) -> float:
-    """Rescale raw Neato FuelPercent to 0-100% using observed shutdown cutoff."""
-    span = max(1.0, float(full_raw) - float(empty_raw))
-    return round(max(0.0, min(100.0, ((float(raw_pct) - float(empty_raw)) / span) * 100.0)), 1)
 
 
 def _turn_bridge_switch_off(logger):

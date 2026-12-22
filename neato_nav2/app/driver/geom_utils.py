@@ -3,12 +3,16 @@
 """Geometry, quaternion, polygon, and battery calibration helpers for NeatoDriver."""
 
 import math
-import os
 
 from geometry_msgs.msg import Quaternion
 
-BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "28.0"))
-BATT_FULL_RAW_PCT = float(os.environ.get("NEATO_BATT_FULL_RAW_PCT", "100.0"))
+from battery_cal import (  # noqa: F401
+    BATT_EMPTY_RAW_PCT,
+    BATT_FULL_RAW_PCT,
+    _BATT_RAW_CURVE,
+    _interp_curve,
+    calibrate_battery_pct,
+)
 
 
 def yaw_to_quat(yaw: float) -> Quaternion:
@@ -26,16 +30,6 @@ def quat_to_yaw(q: Quaternion) -> float:
 
 def wrap_angle(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
-
-
-def calibrate_battery_pct(
-    raw_pct: float,
-    empty_raw: float = BATT_EMPTY_RAW_PCT,
-    full_raw: float = BATT_FULL_RAW_PCT,
-) -> float:
-    """Rescale raw Neato FuelPercent to 0-100% using observed shutdown cutoff."""
-    span = max(1.0, float(full_raw) - float(empty_raw))
-    return round(max(0.0, min(100.0, ((float(raw_pct) - float(empty_raw)) / span) * 100.0)), 1)
 
 
 def point_in_poly(x: float, y: float, poly: list) -> bool:

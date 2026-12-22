@@ -5,6 +5,7 @@
 import math
 import os
 import time
+from typing import Optional
 
 from web.config import (
     LIVE_ENV_DELTA,
@@ -14,6 +15,30 @@ from web.config import (
     _ha_press_button,
     calibrate_battery_pct,
 )
+
+
+def _norm_state(val) -> str:
+    return ("" if val is None else str(val)).strip().lower()
+
+
+def _parse_nonneg_float(raw_val) -> Optional[float]:
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val >= 0.0 else None
+
+
+def _recharge_min_done(target_pct: float) -> float:
+    return max(70.0, target_pct - 5.0) if target_pct >= 75.0 else target_pct
+
+
+def _recharge_min_wait_s(state: str, ma: Optional[float]) -> float:
+    if state == "off":
+        return 120.0
+    if state == "on":
+        return 0.0 if ma is not None else 1800.0
+    return 600.0
 
 
 class MissionHelpersMixin:
@@ -267,20 +292,45 @@ class MissionHelpersMixin:
             return (True, f"fuel={fuel:.0f}%{raw_tag} <= {threshold:.0f}% (20%+{return_est_pct:.0f}% return est for ~{est_return_m:.0f}m)")
         return (False, "")
 
+    @staticmethod
+    def _recharge_ready(
+        chg_s: str,
+        charger_ma: Optional[float],
+        fuel: float,
+        target_pct: float,
+        elapsed_s: float = 0.0,
+    ) -> bool:
+        """Return True when dock charging is ready to resume.
+
+        Note: On this Neato D-series/Botvac Connected firmware, GetCharger's `Charger_mAH`
+        (`sensor.neato_vacuum_charger_mah`) empirically reports instantaneous charge current
+        in mA (monotonically tapering ~1995 -> 1424 -> 1002 -> 844 -> 604 -> 434 -> 377 -> 0 mA
+        across CC/CV charging), despite the legacy `mAh` key name.
+        """
+        if not math.isfinite(fuel):
+            return False
+        state = _norm_state(chg_s)
+        ma = _parse_nonneg_float(charger_ma)
+        if state != "off" and ma is not None and ma > 300.0:
+            return False
+        if elapsed_s < _recharge_min_wait_s(state, ma):
+            return False
+        req = _recharge_min_done(target_pct) if state == "off" else target_pct
+        return fuel >= req
+
     def _poll_recharge_done(self, target_pct: float, elapsed_s: float) -> bool:
         _ha_press_button("button.neato_vacuum_update_status")
         if any(self.cancel_ev.wait(timeout=1.0) for _ in range(3)):
             return False
-        try:
-            raw_fuel = float(_ha_get_state("sensor.neato_vacuum_fuel_percent"))
-        except (TypeError, ValueError):
+        raw_fuel = _parse_nonneg_float(_ha_get_state("sensor.neato_vacuum_fuel_percent"))
+        if raw_fuel is None or raw_fuel <= 0.0 or raw_fuel > 100.0:
             return False
-        if raw_fuel <= 0.0:
-            return False
+        charger_ma = _parse_nonneg_float(_ha_get_state("sensor.neato_vacuum_charger_mah"))
         fuel = calibrate_battery_pct(raw_fuel)
-        chg_s = _ha_get_state("binary_sensor.neato_vacuum_charging_active")
-        self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%)...")
-        return fuel >= target_pct or (fuel >= max(70.0, target_pct - 5.0) and chg_s == "off" and elapsed_s >= 600.0)
+        chg_s = _norm_state(_ha_get_state("binary_sensor.neato_vacuum_charging_active"))
+        chg_txt = f"{charger_ma:.0f}mA" if charger_ma is not None else (chg_s or "unknown")
+        self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%, {chg_txt})...")
+        return self._recharge_ready(chg_s, charger_ma, fuel, target_pct, elapsed_s)
 
     def _wait_until_recharged(self, target_pct: float, max_wait_s: float) -> bool:
         start_wait, last_poll_ts = time.monotonic(), 0.0
