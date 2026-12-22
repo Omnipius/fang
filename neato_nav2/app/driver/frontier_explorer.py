@@ -249,16 +249,62 @@ class FrontierExplorer:
         rx, ry, _rth = self._current_pose()
         return math.hypot(rx - self.start_pose[0], ry - self.start_pose[1]) <= 0.45
 
+    def _ensure_return_link(self) -> bool:
+        if self._stop_ev.is_set() or getattr(self.driver, "wheel_drops", False):
+            return False
+        if getattr(self.driver, "engaged", False) and getattr(self.driver, "sock", None) is not None:
+            return True
+        return self._try_hot_reconnect()
+
+    def _run_return_attempt(self, attempt: int, max_attempts: int) -> tuple:
+        """Return (status, progressed) for one replanned return-to-dock leg."""
+        grid = self._export_grid()
+        if grid is None:
+            return "abort", False
+        raw, _vis, res, ox, oy = grid
+        cur_xy = self._current_pose()[:2]
+        d_before = math.hypot(cur_xy[0] - self.start_pose[0], cur_xy[1] - self.start_pose[1])
+        path = plan_frontier_path(raw, res, ox, oy, cur_xy, self.start_pose[:2])
+        if not path:
+            self._safe_backoff()
+            return "retry_wait", False
+        if self._drive_waypoints(path) or self._at_start_dock_area():
+            return "reached", True
+        if not getattr(self.driver, "engaged", False) or getattr(self.driver, "sock", None) is None:
+            return "disconnect", False
+        nx_xy = self._current_pose()[:2]
+        d_after = math.hypot(nx_xy[0] - self.start_pose[0], nx_xy[1] - self.start_pose[1])
+        _log(self.driver, f"Return attempt {attempt}/{max_attempts} interrupted (dist {d_before:.2f}m -> {d_after:.2f}m); replanning")
+        return "retry", (d_before - d_after) >= 0.20
+
+    def _next_return_stalls(self, status: str, progressed: bool, stalls: int) -> int:
+        if status == "disconnect":
+            return stalls
+        return 0 if progressed else stalls + 1
+
+    def _navigate_to_start_dock(self, reason: str, max_attempts: int = 6) -> bool:
+        if reason not in ("complete", "low_battery", "timeout"):
+            return False
+        stalls = 0
+        for attempt in range(1, max_attempts + 1):
+            if self._at_start_dock_area():
+                return True
+            if not self._ensure_return_link() or not self._can_return_drive(reason):
+                return False
+            status, progressed = self._run_return_attempt(attempt, max_attempts)
+            if status in ("reached", "abort"):
+                return status == "reached"
+            stalls = self._next_return_stalls(status, progressed, stalls)
+            if stalls >= 2 or (status == "retry_wait" and self._stop_ev.wait(0.5)):
+                return False
+        return self._at_start_dock_area()
+
     def _drive_return_and_dock(self, reason: str):
         self._set_status("returning", f"Returning to dock ({reason})")
         _log(self.driver, f"Returning to start pose {self.start_pose} ({reason})")
-        grid = self._export_grid()
-        if grid is not None and not self._at_start_dock_area():
-            raw, _vis, res, ox, oy = grid
-            path = plan_frontier_path(raw, res, ox, oy, self._current_pose()[:2], self.start_pose[:2])
-            if not path or not self._drive_waypoints(path):
-                _log(self.driver, "Return path failed; skipping blind dock servo")
-                return
+        if not self._navigate_to_start_dock(reason):
+            _log(self.driver, "Return path failed; skipping blind dock servo")
+            return
         if not self._at_start_dock_area() or not self._can_return_drive(reason):
             _log(self.driver, "Not near start dock pose; skipping blind dock servo")
             return

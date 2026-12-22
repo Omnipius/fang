@@ -10,16 +10,29 @@ mkdir -p /data/maps
 
 # Allow users to supply a custom floorplan map under /config/neato_nav2/ (mounted at /homeassistant/neato_nav2/)
 if [ -f /homeassistant/neato_nav2/map.pgm ] && [ -f /homeassistant/neato_nav2/map.yaml ]; then
+    HA_MAP_CHANGED=0
+    if ! cmp -s /homeassistant/neato_nav2/map.pgm /data/maps/map.pgm || ! cmp -s /homeassistant/neato_nav2/map.yaml /data/maps/map.yaml; then
+        HA_MAP_CHANGED=1
+    fi
     cp -f /homeassistant/neato_nav2/map.pgm /data/maps/map.pgm
     cp -f /homeassistant/neato_nav2/map.yaml /data/maps/map.yaml
     if [ -f /homeassistant/neato_nav2/map_display.pgm ]; then
         cp -f /homeassistant/neato_nav2/map_display.pgm /data/maps/map_display.pgm
     fi
-    for extra in map_lidar.pgm map_lidar.yaml map_ir.pgm map_ir.yaml sensor_features.json map.posegraph map.data; do
+    for extra in map_lidar.pgm map_lidar.yaml map_ir.pgm map_ir.yaml map_aux.npz sensor_features.json map.posegraph map.data; do
         if [ -f "/homeassistant/neato_nav2/${extra}" ]; then
             cp -f "/homeassistant/neato_nav2/${extra}" "/data/maps/${extra}"
+        elif [ "${extra}" = "map_aux.npz" ] && [ "${HA_MAP_CHANGED}" = "1" ]; then
+            rm -f "/data/maps/map_aux.npz"
         fi
     done
+    if [ -f /homeassistant/neato_nav2/dock_calibration.json ]; then
+        if [ ! -f /data/dock_calibration.json ] || [ "${HA_MAP_CHANGED}" = "1" ] || [ /homeassistant/neato_nav2/dock_calibration.json -nt /data/dock_calibration.json ]; then
+            cp -f /homeassistant/neato_nav2/dock_calibration.json /data/dock_calibration.json
+        fi
+    elif [ "${HA_MAP_CHANGED}" = "1" ]; then
+        rm -f /data/dock_calibration.json
+    fi
     if [ -f /homeassistant/neato_nav2/map.raw.pgm ]; then
         cp -f /homeassistant/neato_nav2/map.raw.pgm /data/maps/map.raw.pgm
     else

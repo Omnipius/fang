@@ -124,7 +124,9 @@ class DriverServicesMixin:
     def _seed_engage_pose(self, saved_last_amcl, got_fresh_scan: bool = False, relocalize: bool = False):
         if self.ext_pwr == 1:
             lx_off, ly_off = self._laser_offset()
-            self._set_map_pose(-lx_off, -ly_off, 0.0)
+            dth = float(getattr(self, "dock_staging_yaw", 0.0))
+            ca, sa = math.cos(dth), math.sin(dth)
+            self._set_map_pose(-(ca * lx_off - sa * ly_off), -(sa * lx_off + ca * ly_off), dth)
             return
         if saved_last_amcl and math.hypot(saved_last_amcl[0], saved_last_amcl[1]) > 0.6:
             self._set_map_pose(float(saved_last_amcl[0]), float(saved_last_amcl[1]), float(saved_last_amcl[2]))

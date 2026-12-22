@@ -168,7 +168,7 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
             def _persist_remap_sensor_features(self, _d):
                 return {}
 
-            def _persist_dock_calibration(self):
+            def _persist_dock_calibration(self, cal_path="/data/dock_calibration.json", dock_pose=None):
                 return {}
 
         node = _FakeNode()

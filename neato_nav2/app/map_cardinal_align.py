@@ -118,13 +118,16 @@ def align_raw_map_cardinal(
     cw_x = float(ox) + cx_old * float(res)
     cw_y = float(oy) + (h - 1 - cy_old) * float(res)
     h_new, w_new = rot_raw.shape
-    ox_new = round(cw_x - cx_new * float(res), 4)
-    oy_new = round(cw_y - (h_new - 1 - cy_new) * float(res), 4)
+    ox_new = cw_x - cx_new * float(res)
+    oy_new = cw_y - (h_new - 1 - cy_new) * float(res)
     dx_n, dy_n = _rotate_world_pt(dock_pose[0], dock_pose[1], cw_x, cw_y, rot_rad)
+    # Anchor the dock world XY at dock_pose[:2] (default (0, 0)) so Nav2's dock frame stays fixed.
+    ox_new = round(ox_new + (float(dock_pose[0]) - dx_n), 4)
+    oy_new = round(oy_new + (float(dock_pose[1]) - dy_n), 4)
     dth_n = wrap_angle(float(dock_pose[2]) + rot_rad)
     return {
         "raw": rot_raw, "aux_layers": rot_aux,
         "ox": ox_new, "oy": oy_new, "w": int(w_new), "h": int(h_new),
         "angle_deg": round(math.degrees(rot_rad), 2), "confidence": round(conf, 3),
-        "rotated": True, "dock_pose": (round(dx_n, 4), round(dy_n, 4), round(dth_n, 4)),
+        "rotated": True, "dock_pose": (round(float(dock_pose[0]), 4), round(float(dock_pose[1]), 4), round(dth_n, 4)),
     }

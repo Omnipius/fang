@@ -138,7 +138,7 @@ class MultiSensorRemapTests(unittest.TestCase):
             def _serialize_slam_posegraph(self, _targets):
                 raise AssertionError("Chamfer 2 cm remap must skip posegraph serialization")
 
-            def _persist_dock_calibration(self):
+            def _persist_dock_calibration(self, cal_path="/data/dock_calibration.json", dock_pose=None):
                 return {}
 
         with tempfile.TemporaryDirectory() as td:

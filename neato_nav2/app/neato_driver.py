@@ -4,6 +4,7 @@
 """Async ROS 2 Jazzy bridge connecting Neato's ESP32 onboard smooth controller to Nav2."""
 
 import argparse
+import math
 import os
 import queue
 import threading
@@ -117,6 +118,39 @@ class NeatoDriver(
         self.dock_staging_x = float(os.environ.get("NEATO_DOCK_STAGING_X", "0.48"))
         self.dock_staging_y = float(os.environ.get("NEATO_DOCK_STAGING_Y", "0.0"))
         self.dock_staging_yaw = float(os.environ.get("NEATO_DOCK_STAGING_YAW", "0.0"))
+        self._apply_saved_dock_calibration()
+
+    def _apply_saved_dock_wall(self, cal: dict):
+        try:
+            rear = float(cal.get("dock_rear_angle_deg", self.dock_rear_angle_deg))
+            if self.dock_rear_angle_deg == 180.0 and math.isfinite(rear):
+                self.dock_rear_angle_deg = rear
+            wt = float(cal.get("dock_wall_target_m", 0.0))
+            wy = float(cal.get("dock_wall_yaw_ref_rad", self.dock_wall_yaw_ref))
+            if self.dock_wall_target == 0.0 and math.isfinite(wt) and wt > 0.0 and math.isfinite(wy):
+                self.dock_wall_target = wt
+                self.dock_wall_yaw_ref = wy
+        except (TypeError, ValueError):
+            pass
+
+    def _apply_saved_dock_staging(self, cal: dict):
+        if (self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw) != (0.48, 0.0, 0.0):
+            return
+        try:
+            sx = float(cal.get("dock_staging_x", 0.48))
+            sy = float(cal.get("dock_staging_y", 0.0))
+            syaw = float(cal.get("dock_staging_yaw", 0.0))
+            if all(math.isfinite(v) for v in (sx, sy, syaw)):
+                self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw = sx, sy, syaw
+        except (TypeError, ValueError):
+            pass
+
+    def _apply_saved_dock_calibration(self, cal_path: str = "/data/dock_calibration.json"):
+        from driver.map_persistence import load_dock_calibration
+        cal = load_dock_calibration(cal_path)
+        if cal:
+            self._apply_saved_dock_wall(cal)
+            self._apply_saved_dock_staging(cal)
 
     def _init_ros_interfaces(self):
         self.pub_scan = self.create_publisher(LaserScan, "/scan", 10)

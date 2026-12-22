@@ -4,6 +4,7 @@
 
 import json
 import os
+import shutil
 import threading
 
 import numpy as np
@@ -88,19 +89,79 @@ def remove_stale_posegraphs(targets: list):
                     pass
 
 
-def persist_dock_calibration(dock_calib_ranges, compute_fn, cal_path: str = "/data/dock_calibration.json") -> dict:
-    if dock_calib_ranges is None and os.path.exists(cal_path):
-        try:
-            with open(cal_path, "r", encoding="utf-8") as fp:
-                return json.load(fp)
-        except Exception:
-            pass
-    dock_cal = compute_fn(dock_calib_ranges)
-    tmp_c = f"{cal_path}.tmp.{os.getpid()}"
-    with open(tmp_c, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(dock_cal, f, indent=2)
-        f.write("\n")
-    os.replace(tmp_c, cal_path)
+def load_dock_calibration(cal_path: str = "/data/dock_calibration.json") -> dict:
+    if not cal_path or not os.path.exists(cal_path):
+        return {}
+    try:
+        with open(cal_path, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _atomic_write_json(path: str, payload: dict):
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(payload, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _mirror_dock_cal_to_ha(cal_path: str):
+    if os.path.abspath(cal_path) != "/data/dock_calibration.json":
+        return
+    if not os.path.isdir("/homeassistant/neato_nav2"):
+        return
+    ha_cal = "/homeassistant/neato_nav2/dock_calibration.json"
+    tmp_h = f"{ha_cal}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        shutil.copyfile(cal_path, tmp_h)
+        os.replace(tmp_h, ha_cal)
+    except OSError as exc:
+        print(f"[map_persistence] WARNING: failed to mirror dock_calibration.json: {exc}")
+    finally:
+        if os.path.exists(tmp_h):
+            try:
+                os.remove(tmp_h)
+            except OSError:
+                pass
+
+
+def _apply_dock_pose_fields(dock_cal: dict, dock_pose, staging_dist_m: float):
+    import math
+    dx, dy, dth = float(dock_pose[0]), float(dock_pose[1]), float(dock_pose[2])
+    dock_cal["dock_pose"] = [round(dx, 4), round(dy, 4), round(dth, 4)]
+    dock_cal["dock_staging_x"] = round(dx + float(staging_dist_m) * math.cos(dth), 4)
+    dock_cal["dock_staging_y"] = round(dy + float(staging_dist_m) * math.sin(dth), 4)
+    dock_cal["dock_staging_yaw"] = round(dth, 4)
+
+
+def persist_dock_calibration(
+    dock_calib_ranges,
+    compute_fn,
+    cal_path: str = "/data/dock_calibration.json",
+    dock_pose=None,
+    staging_dist_m: float = 0.48,
+) -> dict:
+    existing = load_dock_calibration(cal_path)
+    dock_cal = dict(existing) if (dock_calib_ranges is None and existing) else compute_fn(dock_calib_ranges)
+    if dock_pose is not None:
+        _apply_dock_pose_fields(dock_cal, dock_pose, staging_dist_m)
+    elif existing:
+        for k in ("dock_pose", "dock_staging_x", "dock_staging_y", "dock_staging_yaw"):
+            if k in existing and k not in dock_cal:
+                dock_cal[k] = existing[k]
+    if (dock_calib_ranges is not None) or (dock_pose is not None) or (not os.path.exists(cal_path)):
+        _atomic_write_json(cal_path, dock_cal)
+        _mirror_dock_cal_to_ha(cal_path)
     return dock_cal
 
 

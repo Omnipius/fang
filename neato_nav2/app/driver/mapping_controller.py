@@ -374,8 +374,8 @@ class MappingControllerMixin:
             self.get_logger().info(f"[SLAM_CHECKPOINT] tag={tag or 'auto'} {w}x{h}@{res} origin=({ox},{oy}) posegraph={pg_ok}")
             return {"success": True, "tag": tag, "posegraph_saved": pg_ok, "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}}
 
-    def _persist_dock_calibration(self, cal_path: str = "/data/dock_calibration.json") -> dict:
-        return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path)
+    def _persist_dock_calibration(self, cal_path: str = "/data/dock_calibration.json", dock_pose=None) -> dict:
+        return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path, dock_pose=dock_pose)
 
     def _safe_write_ha_mirror(self, ha_dir: str, raw_img, img, disp_img, yaml_text: str):
         try:
@@ -409,7 +409,7 @@ class MappingControllerMixin:
         al = align_raw_map_cardinal(raw_arr, res, ox, oy, aux_layers=aux_layers)
         rot = bool(al["rotated"])
         c_occ = (al["aux_layers"] or {}).get("close_occ") if rot else close_occ
-        dock = list(al["dock_pose"]) if rot else None
+        dock = list(al["dock_pose"])
         return al["raw"], res, al["ox"], al["oy"], al["w"], al["h"], c_occ, al["aux_layers"], float(al["angle_deg"]), rot, dock
 
     def _save_mapping_locked(self) -> dict:
@@ -450,7 +450,7 @@ class MappingControllerMixin:
         self._static_map_cache = self._lidar_map_cache = self._live_plan_map_cache = None
         self._live_plan_map_ver = self._nav2_live_map_ver = -1
         self._nav2_live_map_syncing = False
-        dock_cal = self._persist_dock_calibration()
+        dock_cal = self._persist_dock_calibration(dock_pose=aligned_dock)
         self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) rot={cardinal_deg}deg clean={clean_stats} posegraph={posegraph_saved} sf={sf_stats} dock_cal={dock_cal}")
         out = {
             "success": True, "message": f"Saved map ({w}x{h} @ {res}m/px)",

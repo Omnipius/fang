@@ -302,6 +302,150 @@ class RealtimeMappingAlignTests(unittest.TestCase):
         node._run_chamfer_guard_once(item_9, 100.0)
         self.assertEqual(called, ["loaded"])
 
+    def test_cardinal_align_anchors_dock_at_origin_and_rotates_yaw(self):
+        from map_cardinal_align import align_raw_map_cardinal
+
+        raw = np.full((240, 240), 205, dtype=np.uint8)
+        ang = math.radians(18.0)
+        ca, sa = math.cos(ang), math.sin(ang)
+        yy, xx = np.indices((240, 240), dtype=np.float32)
+        dx, dy = xx - 120.0, 120.0 - yy
+        rx = ca * dx + sa * dy
+        ry = -sa * dx + ca * dy
+        inside = (np.abs(rx) <= 55.0) & (np.abs(ry) <= 40.0)
+        border = (np.abs(rx) <= 57.0) & (np.abs(ry) <= 42.0) & (~inside)
+        raw[inside] = 254
+        raw[border] = 0
+        res = 0.02
+        ox_in, oy_in = -1.5, -1.2
+        out = align_raw_map_cardinal(raw, res, ox_in, oy_in, dock_pose=(0.0, 0.0, 0.0))
+        self.assertTrue(out["rotated"])
+        self.assertEqual(out["dock_pose"][:2], (0.0, 0.0))
+        self.assertAlmostEqual(out["dock_pose"][2], math.radians(out["angle_deg"]), delta=0.02)
+        # Verify the original dock pixel rotates to world (0, 0) in the aligned map frame.
+        c0 = int(round((0.0 - ox_in) / res))
+        r0 = (raw.shape[0] - 1) - int(round((0.0 - oy_in) / res))
+        cx_old, cy_old = 0.5 * (raw.shape[1] - 1), 0.5 * (raw.shape[0] - 1)
+        cx_new, cy_new = 0.5 * (out["w"] - 1), 0.5 * (out["h"] - 1)
+        rr = math.radians(out["angle_deg"])
+        cr, sr = math.cos(rr), math.sin(rr)
+        dx_o, dy_o = c0 - cx_old, cy_old - r0
+        c_new = cx_new + cr * dx_o - sr * dy_o
+        r_new = cy_new - (sr * dx_o + cr * dy_o)
+        wx_new = out["ox"] + c_new * res
+        wy_new = out["oy"] + (out["h"] - 1 - r_new) * res
+        self.assertAlmostEqual(wx_new, 0.0, delta=0.02)
+        self.assertAlmostEqual(wy_new, 0.0, delta=0.02)
+
+    def test_dock_calibration_round_trip_and_rotated_seed_pose(self):
+        import tempfile
+        from driver.driver_services import DriverServicesMixin
+        from driver.map_persistence import load_dock_calibration, persist_dock_calibration
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cal_path = os.path.join(tmp, "dock_calibration.json")
+            saved = persist_dock_calibration(
+                None,
+                lambda _r: {"dock_wall_target_m": 0.26, "dock_wall_yaw_ref_rad": 0.02, "dock_rear_angle_deg": 180.0},
+                cal_path=cal_path,
+                dock_pose=(0.0, 0.0, math.pi * 0.5),
+            )
+            loaded = load_dock_calibration(cal_path)
+            self.assertEqual(loaded["dock_pose"], [0.0, 0.0, round(math.pi * 0.5, 4)])
+            self.assertAlmostEqual(loaded["dock_staging_x"], 0.0, delta=0.002)
+            self.assertAlmostEqual(loaded["dock_staging_y"], 0.48, delta=0.002)
+            self.assertAlmostEqual(loaded["dock_staging_yaw"], math.pi * 0.5, delta=0.002)
+            self.assertEqual(saved["dock_wall_target_m"], 0.26)
+            # Quiet remap (dock_pose=None, fresh dock_calib_ranges) must preserve dock_pose & staging.
+            updated = persist_dock_calibration(
+                [1.0] * 360,
+                lambda _r: {"dock_wall_target_m": 0.28, "dock_wall_yaw_ref_rad": 0.03, "dock_rear_angle_deg": 179.0},
+                cal_path=cal_path,
+                dock_pose=None,
+            )
+            self.assertEqual(updated["dock_wall_target_m"], 0.28)
+            self.assertEqual(updated["dock_pose"], loaded["dock_pose"])
+            self.assertEqual(updated["dock_staging_y"], loaded["dock_staging_y"])
+
+            posed = []
+
+            class _SeedNode(DriverServicesMixin):
+                ext_pwr = 1
+                dock_staging_yaw = loaded["dock_staging_yaw"]
+
+                def _laser_offset(self):
+                    return (-0.10, 0.0)
+
+                def _set_map_pose(self, x, y, yaw):
+                    posed.append((x, y, yaw))
+
+            _SeedNode()._seed_engage_pose(None, got_fresh_scan=False, relocalize=False)
+            self.assertEqual(len(posed), 1)
+            self.assertAlmostEqual(posed[0][0], 0.0, delta=0.002)
+            self.assertAlmostEqual(posed[0][1], 0.10, delta=0.002)
+            self.assertAlmostEqual(posed[0][2], math.pi * 0.5, delta=0.002)
+
+    def test_frontier_return_retries_with_replan_and_aborts_on_stall(self):
+        from driver.frontier_explorer import FrontierExplorer
+        from unittest.mock import patch
+
+        grid = np.full((120, 120), 254, dtype=np.uint8)
+        vis = np.ones((120, 120), dtype=bool)
+        docked = []
+        poses = [[3.0, 0.0, 0.0]]
+
+        class _FakeDrv:
+            mode = "mapping"
+            engaged = True
+            sock = object()
+            wheel_drops = False
+            last_ranges = [1.5] * 360
+
+            @property
+            def amcl_pose(self):
+                return list(poses[0])
+
+            def execute_rotate_primitive(self, _yaw, wait_scan=True):
+                return {"success": True}
+
+            def execute_move_primitive(self, *_a, **_k):
+                return {"success": True, "status": "done"}
+
+        exp = FrontierExplorer(_FakeDrv())
+        exp.start_pose = (0.0, 0.0, 0.0)
+        exp._export_grid = lambda: (grid, vis, 0.02, -1.0, -1.0)
+        exp._dock_after_return = lambda: docked.append("docked")
+        attempts = [0]
+
+        def _fake_drive(_wps):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                poses[0] = [1.5, 0.0, 0.0]
+                return False
+            poses[0] = [0.1, 0.0, 0.0]
+            return True
+
+        exp._drive_waypoints = _fake_drive
+        with patch("driver.frontier_explorer.plan_frontier_path", return_value=[(1.5, 0.0), (0.0, 0.0)]):
+            exp._drive_return_and_dock("complete")
+        self.assertEqual(attempts[0], 2)
+        self.assertEqual(docked, ["docked"])
+
+        # Stalled return must abort cleanly without blind dock servo.
+        docked.clear()
+        poses[0] = [3.0, 0.0, 0.0]
+        stall_calls = [0]
+
+        def _stalled_drive(_wps):
+            stall_calls[0] += 1
+            return False
+
+        exp._drive_waypoints = _stalled_drive
+        with patch("driver.frontier_explorer.plan_frontier_path", return_value=[(1.5, 0.0), (0.0, 0.0)]):
+            exp._drive_return_and_dock("complete")
+        self.assertEqual(stall_calls[0], 2)
+        self.assertEqual(docked, [])
+
 
 if __name__ == "__main__":
     unittest.main()
