@@ -213,12 +213,16 @@ def _stamp_leg_cluster(legs_mask: np.ndarray, inner_occ: list, resolution: float
         legs_mask[list(oys), list(oxs)] = True
 
 
-def _classify_single_blob(unk_pts: list, occ_pts: list, near_ext: np.ndarray, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05) -> tuple:
+def _blob_has_close_occ(occ_pts: list, close_occ) -> bool:
+    return close_occ is not None and any(bool(close_occ[cy, cx]) for cy, cx in occ_pts)
+
+
+def _classify_single_blob(unk_pts: list, occ_pts: list, near_ext: np.ndarray, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05, close_occ=None) -> tuple:
     all_pts = unk_pts + occ_pts
     min_nested = area_cells_for_m2(0.03, resolution, min_cells=12)
     if len(unk_pts) >= min_nested or len(all_pts) >= min_nested:
         return (1 if _stamp_nested_blob(nested_mask, all_pts, resolution=resolution) else 0), 0
-    min_leg_occ = 1 if float(resolution) >= 0.035 else 2
+    min_leg_occ = 1 if (float(resolution) >= 0.035 or _blob_has_close_occ(occ_pts, close_occ)) else 2
     if len(occ_pts) >= min_leg_occ:
         inner_occ = [(cy, cx) for cy, cx in occ_pts if not near_ext[cy, cx]]
         if len(inner_occ) >= min_leg_occ:
@@ -227,7 +231,7 @@ def _classify_single_blob(unk_pts: list, occ_pts: list, near_ext: np.ndarray, ne
     return 0, 0
 
 
-def _classify_interior_components(main_free: np.ndarray, ext: np.ndarray, unk: np.ndarray, occ: np.ndarray, resolution: float = 0.05):
+def _classify_interior_components(main_free: np.ndarray, ext: np.ndarray, unk: np.ndarray, occ: np.ndarray, resolution: float = 0.05, close_occ=None):
     h, w = main_free.shape
     near_r = max(1, int(round(0.04 / max(0.01, float(resolution)))))
     near_ext = _morph(ext, near_r, False, True)
@@ -241,7 +245,7 @@ def _classify_interior_components(main_free: np.ndarray, ext: np.ndarray, unk: n
         if vis[y0, x0]:
             continue
         unk_pts, occ_pts = _collect_interior_blob(interior_obs, unk, occ, vis, y0, x0)
-        dn, dl = _classify_single_blob(unk_pts, occ_pts, near_ext, nested_mask, legs_mask, resolution=resolution)
+        dn, dl = _classify_single_blob(unk_pts, occ_pts, near_ext, nested_mask, legs_mask, resolution=resolution, close_occ=close_occ)
         nested_count += dn
         leg_clusters += dl
     return nested_mask, legs_mask, nested_count, leg_clusters
@@ -339,7 +343,7 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
     return nav_arr, display_arr, int(np.count_nonzero(nav_free))
 
 
-def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tuple:
+def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05, close_occ=None) -> tuple:
     """Reconstruct crisp enclosed navigation map plus visual display map with furniture legs."""
     h, w = arr.shape
     res = float(resolution)
@@ -367,7 +371,8 @@ def clean_occupancy_map_layers(arr: np.ndarray, resolution: float = 0.05) -> tup
         if outer_poly[i][0] != outer_poly[(i + 1) % len(outer_poly)][0]
         and outer_poly[i][1] != outer_poly[(i + 1) % len(outer_poly)][1]
     )
-    nested_mask, legs_mask, nested_count, leg_clusters = _classify_interior_components(main_free, ext, unk, occ, resolution=res)
+    valid_close = close_occ if (close_occ is not None and close_occ.shape == arr.shape) else None
+    nested_mask, legs_mask, nested_count, leg_clusters = _classify_interior_components(main_free, ext, unk, occ, resolution=res, close_occ=valid_close)
     raw_occ_clean = occ & (~wedge_mask) if np.any(wedge_mask) else occ
     nav_arr, display_arr, free_after = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask, resolution=res, raw_occ=raw_occ_clean)
     return nav_arr, display_arr, {

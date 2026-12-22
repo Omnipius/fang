@@ -54,9 +54,23 @@ class LiveEnvScanMixin:
         self._live_plan_map_cache = None
         self._live_plan_map_ver = -1
 
-    def _apply_scan_hit_log_odds(self, hr: np.ndarray, hc: np.ndarray, inb_h: np.ndarray, free: np.ndarray, h: int, w: int):
+    def _record_close_hits(self, hr: np.ndarray, hc: np.ndarray, inb_h: np.ndarray, rs, free: np.ndarray, h: int, w: int):
+        chc = getattr(self, "_env_close_hit_counts", None)
+        if rs is None or chc is None or chc.shape != (h, w):
+            return
+        cmask = inb_h & (rs <= 1.50)
+        if not np.any(cmask):
+            return
+        c_flat = np.unique(hr[cmask] * w + hc[cmask])
+        cr, cc = c_flat // w, c_flat % w
+        ok = free[cr, cc] & (~self._env_structural_mask[cr, cc])
+        if np.any(ok):
+            chc[cr[ok], cc[ok]] += 1
+
+    def _apply_scan_hit_log_odds(self, hr: np.ndarray, hc: np.ndarray, inb_h: np.ndarray, free: np.ndarray, h: int, w: int, rs=None):
         if not np.any(inb_h):
             return
+        self._record_close_hits(hr, hc, inb_h, rs, free, h, w)
         occ_st = getattr(self, "_env_occ_structural", None)
         rev_unk = getattr(self, "_env_wall_unk", None)
         wall_clr = getattr(self, "_env_wall_clearable", None)
@@ -202,7 +216,7 @@ class LiveEnvScanMixin:
             clean_poses.append((float(rx), float(ry)))
 
     def _record_ir_discrepancies(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, tilt_dropped=None):
-        if getattr(self, "motion_profile", "") != "edge":
+        if getattr(self, "motion_profile", "") != "edge" and not getattr(self, "parallel_slam", False):
             return
         ir_mm = float(getattr(self, "wall_sensor_mm", 255.0))
         lds_mm = float(getattr(self, "lds_wall_gap_mm", -1.0))
@@ -267,7 +281,7 @@ class LiveEnvScanMixin:
             inb_h = (hr >= 0) & (hr < h) & (hc >= 0) & (hc < w)
             near_sf = getattr(self, "_env_near_static_free", None)
             hit_backs_alcove = (inb_h & near_sf[np.clip(hr, 0, h - 1), np.clip(hc, 0, w - 1)]) if near_sf is not None else inb_h
-            self._apply_scan_hit_log_odds(hr, hc, inb_h, free, h, w)
+            self._apply_scan_hit_log_odds(hr, hc, inb_h, free, h, w, rs=rs)
             self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w, extra_clear=extra_clear)
             np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
             self._record_ir_discrepancies(smap, ranges, rx, ry, rth, tilt_dropped=tilt_dropped)
@@ -448,7 +462,7 @@ class LiveEnvScanMixin:
         env_lock = getattr(self, "_env_lock", None)
         with (env_lock if env_lock is not None else nullcontext()):
             self._env_log_odds = self._env_added_mask = self._env_cleared_mask = None
-            self._env_bumper_pinned = self._env_static_hit_counts = self._env_struct_dist_map = None
+            self._env_bumper_pinned = self._env_static_hit_counts = self._env_close_hit_counts = self._env_struct_dist_map = None
             self._env_reconciled_arr = self._env_shifted_occ = None
             self._env_base_smap = self._env_furniture_islands = None
             self._env_shifted_islands, self._env_removed_islands = [], []

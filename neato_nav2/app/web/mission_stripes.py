@@ -311,9 +311,8 @@ class MissionStripesMixin:
             self.mgr.mqtt_bridge.publish_state()
 
     def _commit_or_clear_live_env(self, rs: dict):
-        # Skip mutating the old static map during a full-house remap.
+        # Preserve live obstacles for docking and _session_*_obs for remap save_mapping().
         if rs.get("remap_mode"):
-            self._clear_ephemeral_live_env()
             return
         # Commit rigid furniture shifts only after a cleanly completed mission.
         if rs["entered_any_zone"] and rs["final_state"] == "done" and self.mgr.is_running():

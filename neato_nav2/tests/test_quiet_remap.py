@@ -69,21 +69,14 @@ class _DummyDriver(OdometryTfMixin, DriverServicesMixin):
 
 
 class QuietRemapTests(unittest.TestCase):
-    def test_remap_launch_isolates_slam_tf_and_map(self):
+    def test_remap_launch_uses_parallel_slam_without_slam_toolbox(self):
         path = os.path.join(APP_DIR, "remap_launch.py")
         with open(path, encoding="utf-8") as fp:
             src = fp.read()
-        for token in (
-            "/slam_tf",
-            "/slam_tf_static",
-            "/slam_map",
-            "/slam_map_metadata",
-            "--parallel-slam",
-            "slam_toolbox",
-            "slam_base_to_laser_tf",
-            "lifecycle_manager_mapping",
-        ):
-            self.assertIn(token, src)
+        self.assertIn("--parallel-slam", src)
+        self.assertNotIn("slam_toolbox", src)
+        self.assertNotIn("slam_base_to_laser_tf", src)
+        self.assertNotIn("lifecycle_manager_mapping", src)
 
     def test_slam_odom_accumulates_continuously_across_reconnect(self):
         class _TS:

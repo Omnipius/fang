@@ -378,6 +378,8 @@ class MissionPhasesMixin:
             if rc_st == "fault":
                 return "fault", ei + 1, None, self._abort(rs, "fault", f"Fault during {zname} edge {act}", capture_snap=True)
             return "next", ei + 1, None, True
+        if self._waypoint_blocked_by_live_env(ewp, clearance_m=0.14):
+            return "blocked", ei, ewp, True
         target_idx, via_pts, end_corner = self._chain_straight_drive_run(ring, ei, blocked_fn=self._edge_waypoints_blocked_by_live_env_single)
         target_wp = ring[target_idx]
         if target_idx > ei:

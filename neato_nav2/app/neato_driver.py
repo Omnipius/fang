@@ -51,6 +51,7 @@ from driver.motion_primitives import MotionPrimitivesMixin
 from driver.odometry_tf import OdometryTfMixin
 from driver.path_events import PathEventsMixin
 from driver.path_follower import PathFollowerMixin
+from driver.remap_2cm_builder import Remap2cmBuilder
 from driver.stripe_path import StripePathMixin
 from driver.stripe_rejoin import StripeRejoinMixin
 from kinematics_calibrator import load_kinematics
@@ -235,6 +236,7 @@ class NeatoDriver(
         self.kinematics = load_kinematics()
         self.motion_tracker = MotionQualityTracker(wall_sensor_zero_mm=float(self.kinematics.get("wall_sensor_zero_mm", 0.0)))
         self._static_map_cache = self._live_plan_map_cache = self.active_goal_id = self.goal_thread = None
+        self._remap_2cm = Remap2cmBuilder(resolution=0.02) if self.parallel_slam else None
         self._live_plan_map_ver = self._nav2_live_map_ver = -1
         self.nav_state, self.goal_cancel_ev = "idle", threading.Event()
         self._idle_tick, self._odom_idle_div, self._init_pose_sent = 0, 20, False

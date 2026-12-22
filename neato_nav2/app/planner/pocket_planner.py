@@ -221,11 +221,15 @@ def _plan_pocket_stripes(
     return _order_pairs_dijkstra(picked, safe_nav, start_rc, roi)
 
 
-def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_dist: np.ndarray, th: float) -> list:
+def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_dist: np.ndarray, th: float, res: float = 0.05) -> list:
     h, w = target_space.shape
     rows, cols = np.where(target_space)
     if len(rows) == 0:
         return []
+    r_f = max(0.01, float(res))
+    min_run = max(3, cells_for_m(0.20, r_f))
+    min_unc = max(2, cells_for_m(0.15, r_f))
+    min_leg_d = max(2.2, 0.165 / r_f)
     ux, uy = math.cos(th), math.sin(th)
     vx, vy = -uy, ux
     u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
@@ -236,14 +240,14 @@ def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_di
         inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
         line = np.zeros(len(u_samples), dtype=bool)
         line[inb] = target_space[rs[inb], cs[inb]]
-        for a, b in _extract_runs(line, min_cells=5):
+        for a, b in _extract_runs(line, min_cells=min_run):
             rr_seg, cc_seg = rs[a : b + 1], cs[a : b + 1]
             unc_idx = np.where(uncovered[rr_seg, cc_seg])[0]
-            if len(unc_idx) < 4:
+            if len(unc_idx) < min_unc:
                 continue
             i0, i1 = max(0, int(unc_idx[0]) - 2), min(len(rr_seg) - 1, int(unc_idx[-1]) + 2)
             rr_sub, cc_sub = rr_seg[i0 : i1 + 1], cc_seg[i0 : i1 + 1]
-            if i1 - i0 < 4 or float(np.min(leg_dist[rr_sub, cc_sub])) < 2.8:
+            if i1 - i0 < min_unc or float(np.min(leg_dist[rr_sub, cc_sub])) < min_leg_d:
                 continue
             score = len(unc_idx) * (1.0 + 0.30 * min(6.0, float(np.mean(leg_dist[rr_sub, cc_sub])))) + 0.15 * len(rr_sub)
             cands.append({"score": score, "p0": (float(rr_sub[0]), float(cc_sub[0])), "p1": (float(rr_sub[-1]), float(cc_sub[-1])), "rr": rr_sub, "cc": cc_sub})
@@ -272,7 +276,7 @@ def _plan_leg_maze_probes(
     pad = cells_for_m(0.70, r_f, min_cells=14)
     roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
     leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=0.50 / r_f)
-    cands = [c for th in angles for c in _score_leg_corridors(target_space, uncovered, leg_dist, th)]
+    cands = [c for th in angles for c in _score_leg_corridors(target_space, uncovered, leg_dist, th, res=r_f)]
     if not cands:
         return []
     cands.sort(key=lambda c: c["score"], reverse=True)

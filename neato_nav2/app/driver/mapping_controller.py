@@ -15,7 +15,13 @@ from PIL import Image
 
 from driver.dock_geometry import ols_y_of_x
 from map_cleaner import clean_occupancy_map_layers
-from map_layers import rebuild_layers_from_clean
+from map_layers import (
+    _mirror_to_ha,
+    load_sensor_features,
+    merge_session_observations,
+    rebuild_layers_from_clean,
+    save_sensor_features,
+)
 
 
 class MappingControllerMixin:
@@ -190,6 +196,9 @@ class MappingControllerMixin:
                 return {"success": False, "message": f"Mapping start failed: {exc}"}
 
     def render_live_map_png(self):
+        builder = getattr(self, "_remap_2cm", None)
+        if builder is not None:
+            return builder.render_png()
         with self.map_lock:
             msg = self.latest_map
         if msg is None or msg.info.width == 0 or msg.info.height == 0:
@@ -299,14 +308,53 @@ class MappingControllerMixin:
             self._save_lock = lock
         return lock
 
+    def _extract_active_slam_raw(self):
+        builder = getattr(self, "_remap_2cm", None)
+        if builder is not None:
+            exported = builder.export_raw_map()
+            return (exported, None) if exported is not None else (None, "No 2 cm Chamfer-locked scans integrated yet")
+        with self.map_lock:
+            msg = self.latest_map
+        if msg is None or msg.info.width == 0 or msg.info.height == 0:
+            return None, "No SLAM map received yet"
+        return self._build_raw_map_from_msg(msg), None
+
+    def _persist_remap_sensor_features(self, maps_dir: str = "/data/maps") -> dict:
+        obs = {
+            "bumper_overhang": list(getattr(self, "_session_overhang_obs", []) or []),
+            "ir_bias": list(getattr(self, "_session_ir_bias_obs", []) or []),
+            "lidar_passthrough": list(getattr(self, "_session_passthrough_obs", []) or []),
+        }
+        clear_pts = list(getattr(self, "_session_clean_poses", []) or [])
+        if not any(obs.values()) and not clear_pts:
+            return {}
+        sf_path = os.path.join(maps_dir, "sensor_features.json")
+        feats, stats = merge_session_observations(load_sensor_features(sf_path), obs, clear_pts=clear_pts)
+        if save_sensor_features(feats, sf_path):
+            _mirror_to_ha(sf_path, maps_dir)
+            self._session_overhang_obs, self._session_ir_bias_obs = [], []
+            self._session_passthrough_obs, self._session_clean_poses = [], []
+            return stats
+        return {}
+
+    @staticmethod
+    def _remove_stale_posegraphs(targets: list):
+        for d in targets:
+            for ext in (".posegraph", ".data"):
+                p = os.path.join(d, f"map{ext}")
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
     def checkpoint_mapping(self, tag: str = "") -> dict:
         """Atomically save a non-destructive SLAM checkpoint without overwriting active map files."""
         with self._get_save_lock():
-            with self.map_lock:
-                msg = self.latest_map
-            if msg is None or msg.info.width == 0 or msg.info.height == 0:
-                return {"success": False, "message": "No SLAM map received yet"}
-            raw_arr, w, h, res, ox, oy = self._build_raw_map_from_msg(msg)
+            exported, err = self._extract_active_slam_raw()
+            if exported is None:
+                return {"success": False, "message": err}
+            raw_arr, w, h, res, ox, oy = exported
             yaml_text = (
                 f"image: map_checkpoint.raw.pgm\nmode: trinary\nresolution: {res}\n"
                 f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
@@ -318,7 +366,7 @@ class MappingControllerMixin:
             ha_ckpt = "/homeassistant/neato_nav2/checkpoint"
             if os.path.isdir("/homeassistant"):
                 targets.append(ha_ckpt)
-            pg_ok = self._serialize_posegraph_to(ckpt_dir, "map_checkpoint", targets)
+            pg_ok = False if getattr(self, "_remap_2cm", None) is not None else self._serialize_posegraph_to(ckpt_dir, "map_checkpoint", targets)
             self._write_checkpoint_dir(ckpt_dir, raw_img, yaml_text)
             if ha_ckpt in targets:
                 try:
@@ -355,12 +403,13 @@ class MappingControllerMixin:
             return self._save_mapping_locked()
 
     def _save_mapping_locked(self) -> dict:
-        with self.map_lock:
-            msg = self.latest_map
-        if msg is None or msg.info.width == 0 or msg.info.height == 0:
-            return {"success": False, "message": "No SLAM map received yet — let the robot scan more before saving"}
-        raw_arr, w, h, res, ox, oy = self._build_raw_map_from_msg(msg)
-        cleaned_arr, display_arr, clean_stats = clean_occupancy_map_layers(raw_arr, resolution=res)
+        exported, err = self._extract_active_slam_raw()
+        if exported is None:
+            return {"success": False, "message": f"{err} — let the robot scan more before saving"}
+        raw_arr, w, h, res, ox, oy = exported
+        builder = getattr(self, "_remap_2cm", None)
+        close_occ = builder.export_close_occ_mask() if (builder is not None and hasattr(builder, "export_close_occ_mask")) else None
+        cleaned_arr, display_arr, clean_stats = clean_occupancy_map_layers(raw_arr, resolution=res, close_occ=close_occ)
         yaml_text = (
             f"image: map.pgm\nmode: trinary\nresolution: {res}\n"
             f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
@@ -373,18 +422,24 @@ class MappingControllerMixin:
             # Mirror raw/yaml first so rebuild_layers_from_clean writes featured map.pgm/display/lidar/ir last.
             self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
             targets.append("/homeassistant/neato_nav2")
+        use_chamfer = getattr(self, "_remap_2cm", None) is not None
+        sf_stats = self._persist_remap_sensor_features("/data/maps") if use_chamfer else {}
         # rebuild_layers_from_clean writes synchronized layers to /data/maps AND mirrors them to /homeassistant/neato_nav2.
         rebuild_layers_from_clean(cleaned_arr, display_arr, "/data/maps", res, ox, oy)
-        posegraph_saved = self._serialize_slam_posegraph(targets)
+        if use_chamfer:
+            self._remove_stale_posegraphs(targets)
+            posegraph_saved = False
+        else:
+            posegraph_saved = self._serialize_slam_posegraph(targets)
         self._static_map_cache = self._lidar_map_cache = self._live_plan_map_cache = None
         self._live_plan_map_ver = self._nav2_live_map_ver = -1
         self._nav2_live_map_syncing = False
         dock_cal = self._persist_dock_calibration()
-        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) clean={clean_stats} posegraph={posegraph_saved} dock_cal={dock_cal}")
+        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) clean={clean_stats} posegraph={posegraph_saved} sf={sf_stats} dock_cal={dock_cal}")
         return {
             "success": True, "message": f"Saved map ({w}x{h} @ {res}m/px)",
             "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]},
-            "map_clean": clean_stats, "posegraph_saved": posegraph_saved, "dock_calibration": dock_cal,
+            "map_clean": clean_stats, "posegraph_saved": posegraph_saved, "sensor_features": sf_stats, "dock_calibration": dock_cal,
         }
 
     def stop_mapping(self) -> dict:

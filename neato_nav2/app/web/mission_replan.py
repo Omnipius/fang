@@ -83,8 +83,7 @@ def _load_live_diff(mode: str = "added", res: float = 0.05):
         diff = None
     else:
         raw = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else (((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255))
-        if mode == "added" and np.any(raw):
-            raw = _filter_added_clusters(raw, min_cells=area_cells_for_m2(0.015, res, min_cells=6), rad=cells_for_m(0.10, res, min_cells=2))
+        # Preserve validated 1-cell bumper hits and close-range legs emitted by live_env_store.
         diff = raw if np.any(raw) else None
     with _DIFF_CACHE_LOCK:
         if len(_DIFF_CACHE) > 8:
@@ -138,12 +137,31 @@ def _slice_splice_tail(cyc: list, open_new: list, rem_frac: float, closed: bool,
     return list(cyc[: end_k + 1])
 
 
+def _axis_extent_preserved(rem_xy: list, tail_xy: list, axis: int, max_shrink_m: float) -> bool:
+    rem_vals = [p[axis] for p in rem_xy]
+    rmin, rmax = min(rem_vals), max(rem_vals)
+    if rmax - rmin < 2.0:
+        return True
+    tail_vals = [p[axis] for p in tail_xy]
+    return min(tail_vals) <= rmin + max_shrink_m and max(tail_vals) >= rmax - max_shrink_m
+
+
+def _tail_preserves_remaining_extent(tail: list, ring_rem: list, max_shrink_m: float = 0.85) -> bool:
+    rem_xy = [(float(w["x"]), float(w["y"])) for w in ring_rem if w.get("action", "drive") == "drive"]
+    tail_xy = [(float(w["x"]), float(w["y"])) for w in tail if w.get("action", "drive") == "drive"]
+    if len(rem_xy) < 4 or not tail_xy:
+        return True
+    return _axis_extent_preserved(rem_xy, tail_xy, 0, max_shrink_m) and _axis_extent_preserved(rem_xy, tail_xy, 1, max_shrink_m)
+
+
 def _closed_tail_valid(tail: list, ring_rem: list, open_len: int, rem_frac: float, max_tail: int) -> bool:
     rem_old = max(1, len(ring_rem))
     if len(tail) > min(max_tail, max(rem_old + 8, int(rem_old * 1.6) + 4)):
         return False
     tail_frac = len(tail) / max(1, open_len)
     if rem_frac <= 0.65 and tail_frac > min(0.92, rem_frac + 0.35):
+        return False
+    if not _tail_preserves_remaining_extent(tail, ring_rem):
         return False
     if rem_frac > 0.85:
         return True

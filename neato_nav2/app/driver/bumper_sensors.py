@@ -82,24 +82,27 @@ class BumperSensorsMixin:
             return {"kind": "side", "side_sign": 1.0 if mask == 1 else -1.0, "diff_ratio": 1.0, "is_center_frontal": False}
         return {"kind": "other", "side_sign": 0.0, "diff_ratio": 0.0, "is_center_frontal": False}
 
-    def _bumper_contact_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
-        """Compute map-frame bumper contact points for bitmask at current pose."""
-        rx, ry, ryaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+    def _bumper_local_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
+        """Return robot-frame bumper contact points (lx, ly) for active bitmask."""
         fb = self._classify_front_bumper_differential(mask, lead_bit=lead_bit, diff_ms=diff_ms)
         kind, sgn = fb["kind"], fb["side_sign"]
         if kind == "outer_corner":
-            local_pts = [(0.155, sgn * 0.155)]
-        elif kind == "single_front":
-            local_pts = [(0.175, sgn * 0.125)]
-        elif kind == "lead_lag_front":
-            local_pts = [(0.180, sgn * round(0.03 + 0.11 * fb["diff_ratio"], 3))]
-        elif kind == "center_frontal":
-            local_pts = [(0.18, -0.07), (0.18, 0.0), (0.18, 0.07)]
-        else:
-            local_pts = ([(0.08, 0.18)] if (mask & 1) else []) + (
-                [(0.08, -0.22 if (self.motion_profile == "edge" and mask == 8) else -0.18)] if (mask & 8) else []
-            )
-            local_pts = local_pts or [(0.18, 0.0)]
+            return [(0.155, sgn * 0.155)]
+        if kind == "single_front":
+            return [(0.175, sgn * 0.125)]
+        if kind == "lead_lag_front":
+            return [(0.180, sgn * round(0.03 + 0.11 * fb["diff_ratio"], 3))]
+        if kind == "center_frontal":
+            return [(0.18, -0.07), (0.18, 0.0), (0.18, 0.07)]
+        local_pts = ([(0.08, 0.18)] if (mask & 1) else []) + (
+            [(0.08, -0.22 if (self.motion_profile == "edge" and mask == 8) else -0.18)] if (mask & 8) else []
+        )
+        return local_pts or [(0.18, 0.0)]
+
+    def _bumper_contact_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
+        """Compute map-frame bumper contact points for bitmask at current pose."""
+        rx, ry, ryaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        local_pts = self._bumper_local_points(mask, lead_bit=lead_bit, diff_ms=diff_ms)
         ca, sa = math.cos(ryaw), math.sin(ryaw)
         return [(rx + lx * ca - ly * sa, ry + lx * sa + ly * ca) for lx, ly in local_pts]
 

@@ -91,6 +91,60 @@ class LocalizationMixin:
         self._last_chamfer_inlier = u_inlier
         if uerr < 0.085 or (u_trim < 0.055 and u_inlier >= 0.42):
             self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+            self._maybe_integrate_remap_2cm(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+
+    def _maybe_integrate_remap_2cm(self, smap: dict, ranges: list, ux: float, uy: float, uyaw: float, scan_seq=None):
+        builder = getattr(self, "_remap_2cm", None)
+        if builder is None:
+            return
+        td, cr = self._extract_scan_tilt_meta(None, None, scan_seq=scan_seq) if hasattr(self, "_extract_scan_tilt_meta") else (None, None)
+        lx_off, ly_off = self._laser_offset()
+        builder.integrate_scan(smap, ranges, ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off, tilt_dropped=td, clear_reach=cr)
+
+    def _recent_bumper_mask_ok(self) -> int:
+        recent = int(getattr(self, "_recent_bump_mask", 0) or 0)
+        if not recent:
+            return 0
+        last_ts = float(getattr(self, "_last_bump_ts", 0.0) or 0.0)
+        last_rev = float(getattr(self, "_last_reverse_ts", 0.0) or 0.0)
+        fresh = last_ts > last_rev and (time.monotonic() - last_ts) <= 1.2
+        return recent if (fresh and abs(float(getattr(self, "vx", 0.0))) < 0.05) else 0
+
+    def _active_bumper_mask_for_aux(self) -> int:
+        bm = getattr(self, "bumpers", None) or {}
+        mask = sum(bit for name, bit in (("LSIDE", 1), ("LFRONT", 2), ("RFRONT", 4), ("RSIDE", 8)) if bm.get(name))
+        return mask if mask else self._recent_bumper_mask_ok()
+
+    def _append_ir_aux(self, ax: list, ay: list, aw: list, scan_seq=None):
+        ir_mm = float(getattr(self, "wall_sensor_mm", -1.0))
+        if not (0.0 < ir_mm < 140.0):
+            return
+        td, _ = self._extract_scan_tilt_meta(None, None, scan_seq=scan_seq) if hasattr(self, "_extract_scan_tilt_meta") else (None, None)
+        if td is not None and len(td) > 270 and td[270]:
+            return
+        ax.append(0.0)
+        ay.append(-(0.168 + ir_mm / 1000.0))
+        aw.append(0.08)
+
+    def _append_bumper_aux(self, ax: list, ay: list, aw: list):
+        bmask = self._active_bumper_mask_for_aux()
+        if not bmask or not hasattr(self, "_bumper_local_points"):
+            return
+        pts = self._bumper_local_points(bmask)
+        w_each = 0.06 / max(1, len(pts))
+        for lx, ly in pts:
+            ax.append(float(lx))
+            ay.append(float(ly))
+            aw.append(w_each)
+
+    def _build_chamfer_aux(self, scan_seq=None):
+        nav_smap = self._load_static_map() if hasattr(self, "_load_static_map") else None
+        if nav_smap is None:
+            return None
+        ax, ay, aw = [], [], []
+        self._append_ir_aux(ax, ay, aw, scan_seq=scan_seq)
+        self._append_bumper_aux(ax, ay, aw)
+        return {"x": ax, "y": ay, "w": aw, "smap": nav_smap} if ax else None
 
     def _fix_aborted(self, include_snag: bool = False) -> bool:
         base = self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
@@ -135,7 +189,8 @@ class LocalizationMixin:
                     ranges, scan_odom, scan_seq = list(self.last_ranges), getattr(self, "_last_scan_odom", None), int(getattr(self, "_last_scan_seq", 0))
                 cur_pose = self._pose_from_scan_odom(scan_odom)
                 lx_off, ly_off = self._laser_offset()
-                res = self._chamfer_track_step(smap, ranges, *cur_pose, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off)
+                aux = self._build_chamfer_aux(scan_seq=scan_seq)
+                res = self._chamfer_track_step(smap, ranges, *cur_pose, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, aux=aux)
                 return self._apply_stationary_fix_result(label, res, smap, ranges, scan_odom, scan_seq, cur_pose, lx_off, ly_off) if res.get("ok") else res
         finally:
             self._stationary_fix_active = False
@@ -154,10 +209,10 @@ class LocalizationMixin:
             return True
         return (not force_global) and float(getattr(self, "_last_scan_ts", 0.0)) > 0.0 and (time.monotonic() - float(self._last_scan_ts)) > 8.0
 
-    def _run_reloc_match(self, smap, ranges, cur_x, cur_y, cur_yaw, force_global, lx_off, ly_off) -> dict:
+    def _run_reloc_match(self, smap, ranges, cur_x, cur_y, cur_yaw, force_global, lx_off, ly_off, aux=None) -> dict:
         if force_global:
-            return self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off)
-        return self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, allow_global=False)
+            return self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off, aux=aux)
+        return self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, allow_global=False, aux=aux)
 
     def _auto_relocalize_if_drifted(self, force_global: bool = False) -> dict:
         """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
@@ -171,7 +226,8 @@ class LocalizationMixin:
                 ranges, scan_odom, scan_seq = list(self.last_ranges), getattr(self, "_last_scan_odom", None), int(getattr(self, "_last_scan_seq", 0))
             scan_odom = self._validated_scan_odom(scan_odom)
             cur_x, cur_y, cur_yaw = self._pose_from_scan_odom(scan_odom)
-            res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset())
+            aux = self._build_chamfer_aux(scan_seq=scan_seq)
+            res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset(), aux=aux)
             if not res.get("ok"):
                 return {"reseeded": False, **res}
             if not res.get("accept"):
@@ -188,8 +244,8 @@ class LocalizationMixin:
 
     def _tier1_gains(self, is_clean: bool, best_err: float, best_inlier: float) -> tuple:
         if not is_clean:
-            return 0.55, 0.045, 0.60, 4.0
-        return (0.65, 0.055, 0.85, 8.0) if (best_err < 0.055 and best_inlier >= 0.45) else (0.50, 0.045, 0.65, 5.0)
+            return 0.65, 0.06, 0.75, 6.0
+        return (0.80, 0.08, 0.90, 8.0) if (best_err < 0.055 and best_inlier >= 0.45) else (0.65, 0.06, 0.80, 7.0)
 
     def _confirm_large_yaw_step(self, raw_dyaw_deg: float, best_err: float, is_clean: bool, now_c: float) -> bool:
         if abs(raw_dyaw_deg) < 8.0 or (best_err < 0.050 and is_clean):
@@ -333,6 +389,7 @@ class LocalizationMixin:
         if ok:
             self._last_live_env_ts = now_c
             self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+            self._maybe_integrate_remap_2cm(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
 
     def _guard_skip_stationary(self, ox: float, oy: float, oth: float, is_stationary: bool, now_c: float) -> bool:
         last_odom = getattr(self, "_last_chamfer_odom", None)
@@ -379,11 +436,12 @@ class LocalizationMixin:
             cur_x, cur_y, cur_yaw = self._pose_from_scan_odom((ox, oy, oth))
             pending_rec, allow_rec, allow_global = self._guard_recovery_flags(abs_vth, is_stationary, now_c)
             lx_off, ly_off = self._laser_offset()
+            aux = self._build_chamfer_aux(scan_seq=scan_seq)
             res = self._chamfer_track_step(
                 smap, ranges, cur_x, cur_y, cur_yaw,
                 allow_wide=allow_rec, allow_full_yaw=is_stationary,
                 laser_x=lx_off, laser_y=ly_off, allow_global=allow_global,
-                **self._chamfer_deskew_kwargs(),
+                aux=aux, **self._chamfer_deskew_kwargs(),
             )
             self._last_localized_scan_seq, self._last_chamfer_run_ts, self._last_chamfer_odom = scan_seq, time.monotonic(), (ox, oy, oth)
             if not res.get("ok"):

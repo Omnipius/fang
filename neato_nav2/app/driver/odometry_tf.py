@@ -311,6 +311,8 @@ class OdometryTfMixin:
         return {"nav2_reload_ok": ok, "result": result_code, "message": msg_txt}
 
     def is_slam_active(self) -> bool:
+        if getattr(self, "_remap_2cm", None) is not None:
+            return True
         try:
             if not self.cli_slam_state.service_is_ready():
                 return False
