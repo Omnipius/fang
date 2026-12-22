@@ -142,6 +142,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self.active_zone_id, self.active_phase, self.phase_wp_seq = None, "", 0
         self._motors_desired_on, self._motors_last_change_ts = False, 0.0
         self._reset_cleaned_streak()
+        self._last_good_fuel_pct, self._low_batt_streak = 0.0, 0
         self._eco_off_s, self._eco_off_since, self._motor_zero_since = 0.0, None, 0.0
         return {
             "zone_plans": zone_plans, "vacuum": vacuum, "brush": brush, "dock_after": dock_after,

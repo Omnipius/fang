@@ -281,7 +281,7 @@ def _plan_leg_maze_probes(
         return []
     cands.sort(key=lambda c: c["score"], reverse=True)
     cur_covered, picked = covered.copy(), []
-    min_gain = area_cells_for_m2(0.01, r_f, min_cells=4)
+    min_gain = cells_for_m(0.20, r_f, min_cells=4)
     for c in cands:
         if len(picked) >= 12:
             break

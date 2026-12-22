@@ -265,6 +265,149 @@ class MultiSensorRemapTests(unittest.TestCase):
         ]
         self.assertTrue(len(entered) > 0, "Planner abandoned interior between chair legs")
 
+    def test_battery_glitch_filtered_in_driver_and_mission(self):
+        import logging
+        from driver.driver_services import DriverServicesMixin
+        from web.mission_helpers import MissionHelpersMixin
+
+        class _Drv(DriverServicesMixin):
+            def __init__(self):
+                self.fuel_valid = False
+                self.raw_fuel_pct = 0.0
+                self.fuel_pct = 0.0
+
+        drv = _Drv()
+        drv._record_raw_fuel(73.0)
+        self.assertAlmostEqual(drv.raw_fuel_pct, 73.0, places=1)
+        # NaN / inf / out-of-range frames must be ignored without poisoning median window.
+        for bad in (float("nan"), float("inf"), -5.0, 105.0):
+            drv._record_raw_fuel(bad)
+        self.assertAlmostEqual(drv.raw_fuel_pct, 73.0, places=1)
+        # 2 consecutive plunge glitch frames must not replace valid reading.
+        drv._record_raw_fuel(30.0)
+        drv._record_raw_fuel(29.0)
+        self.assertAlmostEqual(drv.raw_fuel_pct, 73.0, places=1)
+        # Recovery frame clears drop streak cleanly (median of [73.0, 72.0] -> 72.0).
+        drv._record_raw_fuel(72.0)
+        self.assertAlmostEqual(drv.raw_fuel_pct, 72.0, places=1)
+        # Genuine sustained drop over 3 consecutive plunge frames tracks downward.
+        drv._record_raw_fuel(40.0)
+        drv._record_raw_fuel(39.0)
+        self.assertAlmostEqual(drv.raw_fuel_pct, 72.0, places=1)
+        drv._record_raw_fuel(38.0)
+        self.assertAlmostEqual(drv.raw_fuel_pct, 38.0, places=1)
+
+        class _Mission(MissionHelpersMixin):
+            def __init__(self):
+                self.cancel_ev = threading.Event()
+                self._last_good_fuel_pct = 0.0
+                self._low_batt_streak = 0
+                self.mgr = types.SimpleNamespace(get_logger=lambda: logging.getLogger("test_batt"))
+
+        ms = _Mission()
+        st_ok, _, _ = ms._maybe_recharge({"fuel_pct": 64.0, "raw_fuel_pct": 74.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
+        self.assertEqual(st_ok, "ok")
+        # Two sudden plunge frames (>15% drop) are ignored as glitches.
+        for _ in range(2):
+            st_g, _, _ = ms._maybe_recharge({"fuel_pct": 5.6, "raw_fuel_pct": 32.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
+            self.assertEqual(st_g, "ok")
+        # Third consecutive low reading is treated as real.
+        st_real, _, _ = ms._maybe_recharge({"fuel_pct": 5.6, "raw_fuel_pct": 32.0, "fuel_valid": True, "amcl": [1.0, 1.0, 0.0]}, 0.0, True, [], False, False, remap_mode=True)
+        self.assertEqual(st_real, "remap_stop_save")
+
+    def test_remap_builder_stops_tilt_at_wall_protects_legs_and_exports_atomically(self):
+        from driver.remap_2cm_builder import Remap2cmBuilder
+
+        b = Remap2cmBuilder(resolution=0.02, pad_m=0.2)
+        smap = {"w": 120, "h": 120, "res": 0.05, "ox": -1.0, "oy": -1.0}
+        self.assertTrue(b.ensure_initialized(smap))
+        # Seed a solid vertical wall at x=1.0m and a close-hit thin leg at (0.8, 0.0).
+        wc = int(round((1.0 - b.ox) * b.inv_res))
+        wr0 = (b.h - 1) - int(round((0.5 - b.oy) * b.inv_res))
+        wr1 = (b.h - 1) - int(round((-0.5 - b.oy) * b.inv_res))
+        b.log_odds[wr0:wr1 + 1, wc] = 3.0
+        b.obs_mask[wr0:wr1 + 1, wc] = True
+        lc = int(round((0.8 - b.ox) * b.inv_res))
+        lr = (b.h - 1) - int(round((0.0 - b.oy) * b.inv_res))
+        b.log_odds[lr, lc] = 2.5
+        b.close_hits[lr, lc] = 2
+        b.obs_mask[lr, lc] = True
+        # Tilt-clear ray pointing east (+x) from (0.0, 0.0) carves pre-wall (x=0.5), preserves wall (x=1.0), and stops before x=1.4.
+        b._carve_rays(0.0, 0.0, np.array([2.0], dtype=np.float32), np.array([1.0], dtype=np.float32), np.array([0.0], dtype=np.float32), stop_at_occ=True)
+        fc_pre = int(round((0.5 - b.ox) * b.inv_res))
+        fc_out = int(round((1.4 - b.ox) * b.inv_res))
+        self.assertLess(float(b.log_odds[lr, fc_pre]), 0.0)
+        self.assertEqual(float(b.log_odds[lr, wc]), 3.0)
+        self.assertFalse(bool(b.obs_mask[lr, fc_out]))
+        # Far-range (>1.50m) carving ray from (-1.2, 0.0) carves open cell (-0.2) but protects close-hit leg at (0.8, 0.0).
+        lo_before = float(b.log_odds[lr, lc])
+        fc_open = int(round((-0.2 - b.ox) * b.inv_res))
+        b._carve_rays(-1.2, 0.0, np.array([2.5], dtype=np.float32), np.array([1.0], dtype=np.float32), np.array([0.0], dtype=np.float32), stop_at_occ=False)
+        self.assertLess(float(b.log_odds[lr, fc_open]), 0.0)
+        self.assertEqual(float(b.log_odds[lr, lc]), lo_before)
+        # Tilt-clear cap is 2.20m.
+        td = [False] * 360
+        cr = [0.0] * 360
+        td[0], cr[0] = True, 3.80
+        td_r, _, _ = b._tilt_clear_arrays(np.arange(360, dtype=np.int32), 0.0, td, cr)
+        self.assertAlmostEqual(float(td_r[0]), 2.20, places=2)
+        # Single-scan close_hits deduplication: two hits on same cell increment close_hits by 1 only.
+        b2 = Remap2cmBuilder(resolution=0.02, pad_m=0.2)
+        b2.ensure_initialized(smap)
+        b2._apply_hits(0.0, 0.0, np.array([0.50, 0.501], dtype=np.float32), np.array([1.0, 1.0], dtype=np.float32), np.array([0.0, 0.0], dtype=np.float32))
+        self.assertEqual(int(np.max(b2.close_hits)), 1)
+        exp, cmask = b.export_raw_map_and_close_occ()
+        self.assertIsNotNone(exp)
+        self.assertEqual(cmask.shape, exp[0].shape)
+        self.assertTrue(bool(np.any(cmask)))
+
+    def test_pocket_planner_2cm_allows_short_leg_probe_corridors(self):
+        from planner.pocket_planner import _plan_leg_maze_probes
+
+        # 2cm/px room with two rows of chair legs and a ~0.30m uncovered corridor between them.
+        res = 0.02
+        h, w = 120, 120
+        z_mask = np.zeros((h, w), dtype=bool)
+        z_mask[10:110, 10:110] = True
+        safe_leg = z_mask.copy()
+        legs_occ = np.zeros((h, w), dtype=bool)
+        for rr in (48, 72):
+            for cc in (45, 55, 65):
+                legs_occ[rr - 1:rr + 2, cc - 1:cc + 2] = True
+                safe_leg[rr - 2:rr + 3, cc - 2:cc + 3] = False
+        covered = z_mask.copy()
+        # Leave a 0.30m x 0.24m uncovered centerline strip (15 cols x 12 rows at 2cm/px).
+        covered[54:66, 48:63] = False
+        probes = _plan_leg_maze_probes(safe_leg, z_mask, legs_occ, covered, angles=(0.0, 1.5708), start_rc=(60, 20), res=res)
+        self.assertGreaterEqual(len(probes), 1)
+        p0, p1 = probes[0]
+        self.assertTrue(54 <= 0.5 * (p0[0] + p1[0]) <= 66)
+
+    def test_poly_regularize_wraparound_and_checkpoint_cleanup(self):
+        from driver.mapping_controller import MappingControllerMixin
+        from poly_regularize import _regularize_poly
+
+        # HV wrap-around must drop stale pts[0] instead of leaving a zero-width spike.
+        hv = [[11.0, 1.0], [11.0, -4.0], [0.0, -4.0], [0.0, 0.0], [10.0, 0.0]]
+        reg_hv = _regularize_poly(hv, eps=0.0, resolution=0.02)
+        self.assertEqual(len(reg_hv), 4)
+        self.assertNotIn((11, 1), reg_hv)
+        # Same-axis H wrap-around must not retain stale (12, 1).
+        sa = [[12.0, 1.0], [5.0, 1.0], [5.0, 10.0], [0.0, 10.0], [0.0, 0.0], [10.0, 0.0]]
+        reg_sa = _regularize_poly(sa, eps=0.0, resolution=0.02)
+        self.assertNotIn((12, 1), reg_sa)
+        # _remove_stale_posegraphs removes both root map and checkpoint posegraph/data.
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = os.path.join(td, "checkpoint")
+            os.makedirs(ckpt)
+            stale = [os.path.join(td, "map.posegraph"), os.path.join(td, "map.data"), os.path.join(ckpt, "map_checkpoint.posegraph"), os.path.join(ckpt, "map_checkpoint.data")]
+            for p in stale:
+                with open(p, "wb") as fp:
+                    fp.write(b"x")
+            MappingControllerMixin._remove_stale_posegraphs([td])
+            for p in stale:
+                self.assertFalse(os.path.exists(p), p)
+
 
 if __name__ == "__main__":
     unittest.main()

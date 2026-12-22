@@ -245,27 +245,23 @@ def _collapse_ripples(p_in: list, tol_deg: float, resolution: float = 0.05) -> l
     return p
 
 
-def _square_hv_pair(pts: list, i: int, a, b, ax_prev: str):
-    n = len(pts)
-    corner = [b[0], a[1]] if ax_prev == "H" else [a[0], b[1]]
-    return [corner if k == i else pts[k] for k in range(n) if k != (i + 1) % n]
+def _diag_replacement(a, b, ax_prev: str, ax_next: str, seg_len: float, max_diag: float):
+    if {ax_prev, ax_next} == {"H", "V"}:
+        corner = [b[0], a[1]] if ax_prev == "H" else [a[0], b[1]]
+        return [corner], True
+    if ax_prev == ax_next and ax_prev in ("H", "V"):
+        if ax_prev == "H":
+            mid = [0.5 * (a[0] + b[0]), a[1]]
+            return [mid, [mid[0], b[1]]], True
+        mid = [a[0], 0.5 * (a[1] + b[1])]
+        return [mid, [b[0], mid[1]]], True
+    if seg_len <= max_diag * 0.85 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
+        c = [b[0], a[1]] if (ax_prev == "H" or ax_next == "V") else [a[0], b[1]]
+        return [a, c], False
+    return None
 
 
-def _square_same_axis(pts: list, i: int, a, b, ax_prev: str):
-    n = len(pts)
-    mid = [0.5 * (a[0] + b[0]), a[1]] if ax_prev == "H" else [a[0], 0.5 * (a[1] + b[1])]
-    mid2 = [mid[0], b[1]] if ax_prev == "H" else [b[0], mid[1]]
-    return [mid if k == i else (mid2 if k == (i + 1) % n else pts[k]) for k in range(n)]
-
-
-def _insert_corner_for_diag(pts: list, i: int, a, b, ax_prev: str, ax_next: str):
-    n = len(pts)
-    c = [b[0], a[1]] if (ax_prev == "H" or ax_next == "V") else [a[0], b[1]]
-    ins = (i + 1) % n
-    return (pts + [c]) if ins == 0 else (pts[:ins] + [c] + pts[ins:])
-
-
-def _square_diagonal_at(pts: list, i: int, resolution: float = 0.05):
+def _batch_diag_action(pts: list, i: int, resolution: float = 0.05):
     n = len(pts)
     a, b = pts[i], pts[(i + 1) % n]
     seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
@@ -274,25 +270,34 @@ def _square_diagonal_at(pts: list, i: int, resolution: float = 0.05):
         return None
     ax_prev = _edge_axis(pts[(i - 1) % n], a)
     ax_next = _edge_axis(b, pts[(i + 2) % n])
-    if {ax_prev, ax_next} == {"H", "V"}:
-        return _square_hv_pair(pts, i, a, b, ax_prev)
-    if ax_prev == ax_next and ax_prev in ("H", "V"):
-        return _square_same_axis(pts, i, a, b, ax_prev)
-    if seg_len <= max_diag * 0.85 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
-        return _insert_corner_for_diag(pts, i, a, b, ax_prev, ax_next)
-    return None
+    return _diag_replacement(a, b, ax_prev, ax_next, seg_len, max_diag)
+
+
+def _apply_wrap_diag(out: list, repl: list, is_last: bool, consume_next: bool):
+    if is_last and consume_next and out:
+        out.pop(0)
+    out.extend(repl)
 
 
 def _square_diagonals_pass(pts: list, resolution: float = 0.05):
     n = len(pts)
     arc_flags = [_is_smooth_arc_edge(pts, i, resolution) for i in range(n)]
-    for i in range(n):
-        if arc_flags[i]:
+    out = []
+    changed = False
+    i = 0
+    touched_zero = False
+    while i < n:
+        act = None if (arc_flags[i] or (i == n - 1 and touched_zero)) else _batch_diag_action(pts, i, resolution)
+        if act is None:
+            out.append(pts[i])
+            i += 1
             continue
-        updated = _square_diagonal_at(pts, i, resolution)
-        if updated is not None:
-            return updated, True
-    return pts, False
+        repl, consume_next = act
+        _apply_wrap_diag(out, repl, i == n - 1, consume_next)
+        changed = True
+        touched_zero = touched_zero or (i == 0)
+        i += 2 if consume_next else 1
+    return (out if changed else pts), changed
 
 
 def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, resolution: float = 0.05) -> list:
@@ -303,11 +308,15 @@ def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, r
     if len(pts) < 4:
         return [(int(round(x)), int(round(y))) for x, y in pts]
     pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
-    for _ in range(120):
+    any_changed = False
+    for _ in range(24):
         if len(pts) < 4:
             break
         pts, changed = _square_diagonals_pass(pts, res)
         if not changed:
             break
-        pts = _collapse_ripples(_snap_hv(_clean_collinear(pts), tol_deg, res), tol_deg, res)
+        any_changed = True
+        pts = _clean_collinear(pts)
+    if any_changed and len(pts) >= 4:
+        pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
     return [(int(round(x)), int(round(y))) for x, y in pts]

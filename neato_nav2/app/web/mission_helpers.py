@@ -324,13 +324,45 @@ class MissionHelpersMixin:
             if not ur.get("success"):
                 self.mgr.get_logger().error(f"Resume undock failed: {ur.get('message')}")
                 return False
+        self._last_good_fuel_pct, self._low_batt_streak = 0.0, 0
         return True
+
+    @staticmethod
+    def _fuel_reading(cur: dict) -> tuple:
+        raw_fuel = float(cur.get("raw_fuel_pct") or 0.0)
+        fuel_valid = bool(cur.get("fuel_valid")) if "fuel_valid" in cur else (raw_fuel > 0.0 or float(cur.get("fuel_pct") or 0.0) > 0.0)
+        fuel = float(cur.get("fuel_pct")) if cur.get("fuel_pct") is not None else calibrate_battery_pct(raw_fuel)
+        return fuel_valid, fuel
+
+    def _is_battery_drop_glitch(self, cur: dict, need: bool) -> bool:
+        fuel_valid, fuel = self._fuel_reading(cur)
+        if not need:
+            if fuel_valid and fuel > 0.0:
+                self._last_good_fuel_pct = fuel
+                self._low_batt_streak = 0
+            return False
+        streak = int(getattr(self, "_low_batt_streak", 0)) + 1
+        self._low_batt_streak = streak
+        last_good = float(getattr(self, "_last_good_fuel_pct", 0.0))
+        if last_good > 0.0 and (last_good - fuel) > 15.0 and streak < 3:
+            self.mgr.get_logger().warning(f"Ignoring sudden battery drop glitch ({last_good:.1f}% -> {fuel:.1f}%, streak={streak}/3)")
+            return True
+        return False
+
+    def _check_recharge_needed(self, cur: dict, leg_start_ts: float) -> tuple:
+        need, reason = self._needs_recharge(cur, leg_start_ts)
+        if not need:
+            self._is_battery_drop_glitch(cur, False)
+            return False, ""
+        if self._is_battery_drop_glitch(cur, True):
+            return False, ""
+        return True, reason
 
     def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None, remap_mode: bool = False) -> tuple:
         """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
         if not dock_after:
             return ("ok", leg_start_ts, False)
-        need, reason = self._needs_recharge(cur, leg_start_ts)
+        need, reason = self._check_recharge_needed(cur, leg_start_ts)
         if not need:
             return ("ok", leg_start_ts, False)
         if remap_mode:

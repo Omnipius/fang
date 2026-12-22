@@ -339,9 +339,10 @@ class MappingControllerMixin:
 
     @staticmethod
     def _remove_stale_posegraphs(targets: list):
+        rels = ("map.posegraph", "map.data", os.path.join("checkpoint", "map_checkpoint.posegraph"), os.path.join("checkpoint", "map_checkpoint.data"))
         for d in targets:
-            for ext in (".posegraph", ".data"):
-                p = os.path.join(d, f"map{ext}")
+            for rel in rels:
+                p = os.path.join(d, rel)
                 if os.path.exists(p):
                     try:
                         os.remove(p)
@@ -403,12 +404,16 @@ class MappingControllerMixin:
             return self._save_mapping_locked()
 
     def _save_mapping_locked(self) -> dict:
-        exported, err = self._extract_active_slam_raw()
+        builder = getattr(self, "_remap_2cm", None)
+        if builder is not None and hasattr(builder, "export_raw_map_and_close_occ"):
+            exported, close_occ = builder.export_raw_map_and_close_occ()
+            err = "No 2 cm Chamfer-locked scans integrated yet"
+        else:
+            exported, err = self._extract_active_slam_raw()
+            close_occ = builder.export_close_occ_mask() if (builder is not None and hasattr(builder, "export_close_occ_mask")) else None
         if exported is None:
             return {"success": False, "message": f"{err} — let the robot scan more before saving"}
         raw_arr, w, h, res, ox, oy = exported
-        builder = getattr(self, "_remap_2cm", None)
-        close_occ = builder.export_close_occ_mask() if (builder is not None and hasattr(builder, "export_close_occ_mask")) else None
         cleaned_arr, display_arr, clean_stats = clean_occupancy_map_layers(raw_arr, resolution=res, close_occ=close_occ)
         yaml_text = (
             f"image: map.pgm\nmode: trinary\nresolution: {res}\n"

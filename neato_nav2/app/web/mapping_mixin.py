@@ -85,7 +85,7 @@ class MappingManagerMixin:
     def save_mapping(self) -> dict:
         if not self.is_running() or self.stack_mode not in ("mapping", "remap"):
             return {"success": False, "message": "Mapping is not running"}
-        res = self.call_driver("POST", "/internal/mapping/save", {}, timeout=60.0)
+        res = self.call_driver("POST", "/internal/mapping/save", {}, timeout=120.0)
         if res.get("success"):
             try:
                 self._refresh_after_map_save()

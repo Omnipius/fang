@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """ROS 2 Trigger services for engage, disengage, stop, motors, and undock."""
 
+from collections import deque
 from contextlib import nullcontext
 import math
 import time
@@ -19,12 +20,36 @@ class DriverServicesMixin:
                 return
             time.sleep(0.25)
 
+    def _record_raw_fuel(self, raw_fuel: float):
+        if not math.isfinite(raw_fuel) or raw_fuel <= 0.0 or raw_fuel > 100.0:
+            return
+        buf = getattr(self, "_fuel_samples", None)
+        if buf is None:
+            buf = deque(maxlen=5)
+            self._fuel_samples = buf
+        if not getattr(self, "fuel_valid", False):
+            buf.clear()
+            buf.append(raw_fuel)
+            self._fuel_drop_streak = 0
+            self.raw_fuel_pct, self.fuel_valid = raw_fuel, True
+            self.fuel_pct = calibrate_battery_pct(raw_fuel)
+            return
+        if raw_fuel < float(getattr(self, "raw_fuel_pct", raw_fuel)) - 12.0:
+            streak = int(getattr(self, "_fuel_drop_streak", 0)) + 1
+            self._fuel_drop_streak = streak
+            if streak < 3:
+                return
+            buf.clear()
+        self._fuel_drop_streak = 0
+        buf.append(raw_fuel)
+        ordered = sorted(buf)
+        med = ordered[len(ordered) // 2] if len(ordered) >= 3 else raw_fuel
+        self.raw_fuel_pct, self.fuel_valid = med, True
+        self.fuel_pct = calibrate_battery_pct(med)
+
     def _apply_charger_kv(self, kv: dict):
         if "FuelPercent" in kv:
-            raw_fuel = float(kv["FuelPercent"])
-            if raw_fuel > 0.0:
-                self.raw_fuel_pct, self.fuel_valid = raw_fuel, True
-                self.fuel_pct = calibrate_battery_pct(raw_fuel)
+            self._record_raw_fuel(float(kv["FuelPercent"]))
         if "VExtV" in kv:
             self.vext_v = float(kv["VExtV"])
             if self.vext_v >= 10.0:

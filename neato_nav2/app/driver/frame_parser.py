@@ -95,7 +95,9 @@ class FrameParserMixin:
             }
             self.wheel_drops, self.ext_pwr = bool(int(parts[7])), int(parts[8])
             raw_fuel = float(parts[9])
-            if raw_fuel > 0.0:
+            if hasattr(self, "_record_raw_fuel"):
+                self._record_raw_fuel(raw_fuel)
+            elif raw_fuel > 0.0:
                 self.raw_fuel_pct, self.fuel_valid = raw_fuel, True
                 self.fuel_pct = calibrate_battery_pct(raw_fuel)
             self.esp_mode, self.esp_wp_idx = int(parts[10]), int(parts[11])

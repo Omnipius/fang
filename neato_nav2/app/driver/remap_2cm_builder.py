@@ -98,27 +98,40 @@ class Remap2cmBuilder:
         np.add.at(self.log_odds, (hr_i, hc_i), w_hit)
         close_sel = rs_i <= 1.50
         if np.any(close_sel):
-            np.add.at(self.close_hits, (hr_i[close_sel], hc_i[close_sel]), 1)
+            flat_c = np.unique(hr_i[close_sel] * self.w + hc_i[close_sel])
+            np.add.at(self.close_hits, (flat_c // self.w, flat_c % self.w), 1)
         self.obs_mask[hr_i, hc_i] = True
 
-    def _carve_rays(self, tx: float, ty: float, reaches: np.ndarray, cs: np.ndarray, ss: np.ndarray):
-        if reaches.size == 0:
+    def _mask_carve_cells(self, fr: np.ndarray, fc: np.ndarray, inb: np.ndarray, mask: np.ndarray, steps: np.ndarray, stop_at_occ: bool):
+        if stop_at_occ:
+            fr_c = np.clip(fr, 0, self.h - 1)
+            fc_c = np.clip(fc, 0, self.w - 1)
+            hit_occ = inb & (self.log_odds[fr_c, fc_c] >= 0.8)
+            mask &= np.cumsum(hit_occ, axis=1) == 0
+        sel = mask & inb
+        if not np.any(sel):
+            return np.empty(0, dtype=np.int32)
+        ru, cu = fr[sel], fc[sel]
+        far_step = np.broadcast_to(steps[None, :] > 1.50, sel.shape)[sel]
+        protected = far_step & (self.close_hits[ru, cu] >= 2) & (self.log_odds[ru, cu] >= 1.2)
+        keep = ~protected
+        if not np.any(keep):
+            return np.empty(0, dtype=np.int32)
+        return np.unique(ru[keep] * self.w + cu[keep])
+
+    def _carve_rays(self, tx: float, ty: float, reaches: np.ndarray, cs: np.ndarray, ss: np.ndarray, stop_at_occ: bool = False):
+        if reaches.size == 0 or float(np.max(reaches)) < 0.16:
             return
-        max_r = float(np.max(reaches))
-        if max_r < 0.16:
-            return
-        steps = np.arange(0.14, max_r, 0.015, dtype=np.float32)
+        steps = np.arange(0.14, float(np.max(reaches)), 0.015, dtype=np.float32)
         if steps.size == 0:
             return
         mask = steps[None, :] <= reaches[:, None]
-        fx = (tx + steps[None, :] * cs[:, None])[mask]
-        fy = (ty + steps[None, :] * ss[:, None])[mask]
-        fc = np.rint((fx - self.ox) * self.inv_res).astype(np.int32)
-        fr = (self.h - 1) - np.rint((fy - self.oy) * self.inv_res).astype(np.int32)
+        fc = np.rint((tx + steps[None, :] * cs[:, None] - self.ox) * self.inv_res).astype(np.int32)
+        fr = (self.h - 1) - np.rint((ty + steps[None, :] * ss[:, None] - self.oy) * self.inv_res).astype(np.int32)
         inb = (fr >= 0) & (fr < self.h) & (fc >= 0) & (fc < self.w)
-        if not np.any(inb):
+        flat = self._mask_carve_cells(fr, fc, inb, mask, steps, stop_at_occ)
+        if flat.size == 0:
             return
-        flat = np.unique(fr[inb] * self.w + fc[inb])
         ru, cu = flat // self.w, flat % self.w
         self.log_odds[ru, cu] -= 0.38
         self.obs_mask[ru, cu] = True
@@ -151,7 +164,7 @@ class Remap2cmBuilder:
                 self._carve_rays(tx, ty, np.maximum(0.14, rs - 0.03), cs, ss)
                 self._apply_hits(tx, ty, rs, cs, ss)
             if td_reaches.size > 0:
-                self._carve_rays(tx, ty, td_reaches, td_cs, td_ss)
+                self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True)
             np.clip(self.log_odds, -5.0, 8.0, out=self.log_odds)
             self.scan_count += 1
             return True
@@ -168,7 +181,7 @@ class Remap2cmBuilder:
             empty = np.empty(0, dtype=np.float32)
             return empty, empty, empty
         angs = float(rth) + np.radians(degs[sel]).astype(np.float32)
-        return np.minimum(cr[sel], 3.80), np.cos(angs), np.sin(angs)
+        return np.minimum(cr[sel], 2.20), np.cos(angs), np.sin(angs)
 
     def _crop_bounds(self):
         rows, cols = np.where(self.obs_mask)
@@ -179,26 +192,41 @@ class Remap2cmBuilder:
             min(self.w, int(cols.max()) + 13),
         )
 
+    def _export_close_unlocked(self, bounds: tuple):
+        if self.close_hits is None:
+            return None
+        r0, r1, c0, c1 = bounds
+        return (self.close_hits[r0:r1, c0:c1] >= 2) & (self.log_odds[r0:r1, c0:c1] >= 1.0)
+
+    def _export_raw_unlocked(self, bounds: tuple):
+        r0, r1, c0, c1 = bounds
+        lo = self.log_odds[r0:r1, c0:c1]
+        om = self.obs_mask[r0:r1, c0:c1]
+        raw = np.full(lo.shape, 205, dtype=np.uint8)
+        raw[om & (lo <= -0.5)] = 254
+        raw[lo >= 1.2] = 0
+        crop_ox = round(self.ox + c0 * self.res, 3)
+        crop_oy = round(self.oy + (self.h - r1) * self.res, 3)
+        return raw, int(raw.shape[1]), int(raw.shape[0]), round(self.res, 4), crop_ox, crop_oy
+
+    def export_raw_map_and_close_occ(self) -> tuple:
+        with self.lock:
+            if not self.initialized or not np.any(self.obs_mask):
+                return None, None
+            bounds = self._crop_bounds()
+            return self._export_raw_unlocked(bounds), self._export_close_unlocked(bounds)
+
     def export_close_occ_mask(self):
         with self.lock:
             if not self.initialized or self.close_hits is None or not np.any(self.obs_mask):
                 return None
-            r0, r1, c0, c1 = self._crop_bounds()
-            return (self.close_hits[r0:r1, c0:c1] >= 2) & (self.log_odds[r0:r1, c0:c1] >= 1.0)
+            return self._export_close_unlocked(self._crop_bounds())
 
     def export_raw_map(self):
         with self.lock:
             if not self.initialized or not np.any(self.obs_mask):
                 return None
-            r0, r1, c0, c1 = self._crop_bounds()
-            lo = self.log_odds[r0:r1, c0:c1]
-            om = self.obs_mask[r0:r1, c0:c1]
-            raw = np.full(lo.shape, 205, dtype=np.uint8)
-            raw[om & (lo <= -0.5)] = 254
-            raw[lo >= 1.2] = 0
-            crop_ox = round(self.ox + c0 * self.res, 3)
-            crop_oy = round(self.oy + (self.h - r1) * self.res, 3)
-            return raw, int(raw.shape[1]), int(raw.shape[0]), round(self.res, 4), crop_ox, crop_oy
+            return self._export_raw_unlocked(self._crop_bounds())
 
     def render_png(self):
         exported = self.export_raw_map()
