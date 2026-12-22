@@ -283,13 +283,30 @@ class TestTiltRayFilterAndMapLayers(unittest.TestCase):
                 import io
                 p_both = routes_map._render_static_map_png("composite", None, True, True)
                 p_no_ir = routes_map._render_static_map_png("composite", None, True, False)
+                p_no_lidar = routes_map._render_static_map_png("composite", None, False, True)
                 p_none = routes_map._render_static_map_png("composite", None, False, False)
-                self.assertNotEqual(p_both, p_none)
-                self.assertNotEqual(p_both, p_no_ir)
+                self.assertEqual(len({p_both, p_no_ir, p_no_lidar, p_none}), 4)
                 rgb_both = np.array(Image.open(io.BytesIO(p_both)))
                 # Live-cleared cell (30, 13) shows live-cleared tint (246, 250, 252), not static LIDAR blue
                 self.assertEqual(tuple(int(v) for v in rgb_both[30, 13]), (246, 250, 252))
                 self.assertTrue(p_both.startswith(b"\x89PNG"))
+                # Even with only IR_AGREES (no discrepancy features), all 4 toggle combos stay visibly distinct.
+                ir_agrees = np.full_like(nav, 205)
+                ir_agrees[nav < 100] = 254
+                Image.fromarray(ir_agrees, mode="L").save(os.path.join(td, "map_ir.pgm"), format="PPM")
+                renders = {
+                    (True, True): (109, 40, 217),
+                    (True, False): (29, 78, 216),
+                    (False, True): (219, 39, 119),
+                    (False, False): (71, 85, 105),
+                }
+                pngs = set()
+                for (sl, si), exp_rgb in renders.items():
+                    png = routes_map._render_static_map_png("composite", None, sl, si)
+                    pngs.add(png)
+                    rgb = np.array(Image.open(io.BytesIO(png)))
+                    self.assertEqual(tuple(int(v) for v in rgb[30, 10]), exp_rgb)
+                self.assertEqual(len(pngs), 4)
             finally:
                 (routes_map.MAP_PGM, routes_map.MAP_LIDAR_PGM, routes_map.MAP_IR_PGM, routes_map.MAP_DISPLAY_PGM, routes_map.LIVE_ENV_PGM, routes_map.SENSOR_FEATURES_JSON) = old
 
