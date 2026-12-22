@@ -175,6 +175,10 @@ class LocalizationMixin:
         """Wait for a fresh stationary LIDAR scan and run synchronous Chamfer pose fix."""
         if self._fix_aborted():
             return {"ok": False, "reason": "aborted"}
+        if getattr(self, "mode", "nav") == "mapping":
+            if force_rescan:
+                self._prepare_stationary_scan(label, wait_timeout, force_rescan)
+            return {"ok": False, "reason": "mapping_mode"}
         self._stationary_fix_active = True
         try:
             if not self._prepare_stationary_scan(label, wait_timeout, force_rescan):

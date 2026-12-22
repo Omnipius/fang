@@ -276,7 +276,7 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
 
         md_seq.srv_undock = _seq_undock
         exp_seq = FrontierExplorer(md_seq)
-        with patch("driver.auto_calibrator.AutoCalibrator.run_sync", side_effect=lambda _d: (order.append("autocal"), {"success": True})[1]):
+        with patch("driver.auto_calibrator.AutoCalibrator.run_sync", side_effect=lambda _d, **_kw: (order.append("autocal"), {"success": True})[1]):
             exp_seq._maybe_prepare_start(auto_calibrate=True)
         self.assertEqual(order, ["undock", "autocal"])
         exp_seq._stop_ev.set()
@@ -344,6 +344,133 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
         self.assertTrue(res_ok["success"])
         self.assertTrue(drv.geom_sent)
         self.assertAlmostEqual(seen_yaws[12], 0.70, delta=0.15)  # world yaw = amcl_pose[2] + local normal(~0)
+
+    def test_alpha138_low_items_and_mapping_stationary_fix_guard(self):
+        from driver.localization import LocalizationMixin
+
+        # AutoCalibrator.start() clears _stop_ev before spawning; immediate stop() must win
+        cal = AutoCalibrator()
+        drv_race = SimpleNamespace(engaged=True, auto_mode=True, sock=object(), wheel_drops=False, goal_cancel_ev=__import__("threading").Event())
+        cal._stop_ev.set()
+        res_cancel = cal.run_sync(drv_race, clear_stop=False)
+        self.assertFalse(res_cancel["success"])
+        self.assertEqual(res_cancel["message"], "Cancelled")
+
+        # Spin solve with RMS > 10.0 mm must be rejected
+        drv_rms = SimpleNamespace(
+            engaged=True, auto_mode=True, sock=object(), wheel_drops=False,
+            odom_th=0.0, amcl_pose=[0.0, 0.0, 0.0], last_ranges=_box_scan(0.8, 1.3, 1.2, 1.1),
+            execute_rotate_primitive=lambda yaw, wait_scan=True: (setattr(drv_rms, "odom_th", drv_rms.odom_th + math.pi / 6.0), {"success": True})[1],
+        )
+        base = {"wheel_base_m": 0.2555, "turret_to_front_m": 0.2454, "turret_to_rear_m": 0.0907, "d_half_w": 0.168}
+        with patch("driver.auto_calibrator.solve_spin_kinematics", return_value={"wheel_base_m": 0.258, "rms_residual_mm": 15.0}):
+            self.assertEqual(cal._collect_and_solve_spin(drv_rms, base), {})
+
+        # _stationary_pose_fix in mapping mode must NOT touch static map or tf_map_odom
+        class _MappingLoc(LocalizationMixin):
+            mode = "mapping"
+            engaged = True
+            wheel_drops = False
+            goal_cancel_ev = __import__("threading").Event()
+            snag_ev = __import__("threading").Event()
+            tf_map_odom = [1.0, 2.0, 0.5]
+            prep_called = False
+            load_called = False
+
+            def _prepare_stationary_scan(self, *_args):
+                self.prep_called = True
+                return True
+
+            def _load_lidar_map(self):
+                self.load_called = True
+                return {}
+
+            def _load_static_map(self):
+                self.load_called = True
+                return {}
+
+        ml = _MappingLoc()
+        out_m = ml._stationary_pose_fix("pre_turn", force_rescan=True)
+        self.assertEqual(out_m, {"ok": False, "reason": "mapping_mode"})
+        self.assertTrue(ml.prep_called)
+        self.assertFalse(ml.load_called)
+        self.assertEqual(ml.tf_map_odom, [1.0, 2.0, 0.5])
+
+        # FrontierExplorer._return_and_save rotates to start_pose[2] before docking; stop() guards self-join
+        import threading
+        events = []
+        drv_ret = SimpleNamespace(
+            mode="mapping", engaged=True, sock=object(), wheel_drops=False,
+            amcl_pose=[0.4, 0.0, 1.5], busy_maneuver=None,
+            execute_rotate_primitive=lambda yaw, wait_scan=True: (events.append(("rot", round(yaw, 3))), {"success": True})[1],
+            _lidar_dock_servo=lambda: (events.append(("dock",)), (True, 1))[1],
+            _extract_active_slam_raw=lambda: (None, ""),
+            save_mapping=lambda: (events.append(("save",)), {"success": True})[1],
+        )
+        exp = FrontierExplorer(drv_ret)
+        exp.start_pose = (0.4, 0.0, 0.25)
+        exp._return_and_save(auto_save=True, reason="complete")
+        self.assertEqual([e[0] for e in events], ["rot", "dock", "save"])
+        self.assertAlmostEqual(events[0][1], 0.25, delta=0.01)
+        self.assertEqual(drv_ret.dock_staging_yaw, 0.25)
+        self.assertEqual(drv_ret.dock_wall_target, 0.0)
+        exp._thread = threading.current_thread()
+        exp.stop(timeout_s=0.1)
+
+    def test_pro_review_guards_blind_arc_cancel_and_teardown(self):
+        import threading
+        from driver.auto_calibrator import _arc_min
+        from driver.frontier_explorer import _arc_min_range
+
+        # Blind rear arc (< 0.16 m -> inf) must return 0.0 (never 9.9)
+        blind = [float("inf")] * 360
+        self.assertEqual(_arc_min(blind, 155, 205), 0.0)
+        self.assertEqual(_arc_min_range(blind, 155, 205), 0.0)
+
+        # run_sync(..., clear_stop=False) must NOT clear a pre-set goal_cancel_ev
+        cal = AutoCalibrator()
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        drv_c = SimpleNamespace(engaged=True, auto_mode=True, sock=object(), wheel_drops=False, goal_cancel_ev=cancel_ev)
+        self.assertFalse(cal.run_sync(drv_c, clear_stop=False)["success"])
+        self.assertTrue(cancel_ev.is_set())
+
+        # Return path failure / far from dock skips blind dock servo; disengage still runs even if save fails
+        cmds, docked = [], []
+        drv_far = SimpleNamespace(
+            mode="mapping", engaged=True, auto_mode=True, vacuum_on=False, brush_on=False,
+            sock=object(), wheel_drops=False, amcl_pose=[3.0, 3.0, 0.0], busy_maneuver=None,
+            _send_line=lambda c: cmds.append(c),
+            _handshake_cmd=lambda c, **_kw: (cmds.append(c), "#ACK")[1],
+            rx_stop_ev=threading.Event(),
+            _handle_disconnect=lambda: setattr(drv_far, "sock", None),
+            ha_switch=lambda on: cmds.append(f"switch:{on}"),
+            _lidar_dock_servo=lambda: (docked.append(True), (True, 1))[1],
+            _extract_active_slam_raw=lambda: (None, ""),
+            save_mapping=lambda: {"success": False},
+        )
+        exp_far = FrontierExplorer(drv_far)
+        exp_far.start_pose = (0.4, 0.0, 0.0)
+        exp_far._return_and_save(auto_save=True, reason="complete")
+        self.assertEqual(docked, [])
+        self.assertIn("SetLDSRotation Off", cmds)
+        self.assertIn("#AUTO OFF", cmds)
+        self.assertLess(cmds.index("SetLDSRotation Off"), cmds.index("#AUTO OFF"))
+        self.assertFalse(drv_far.engaged)
+        self.assertFalse(drv_far.auto_mode)
+
+        # _wait_initial_sensors must not early-return on scan alone when _last_telem_ts == 0
+        drv_t = SimpleNamespace(valid_rays=200, _last_telem_ts=0.0)
+        exp_t = FrontierExplorer(drv_t)
+        calls = {"n": 0}
+        def _fake_sleep(_s):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                drv_t._last_telem_ts = 1.0
+        with patch("driver.frontier_explorer.time.sleep", side_effect=_fake_sleep):
+            exp_t._wait_initial_sensors(timeout_s=1.0)
+        self.assertEqual(drv_t._last_telem_ts, 1.0)
+        self.assertGreaterEqual(calls["n"], 2)
 
 
 if __name__ == "__main__":

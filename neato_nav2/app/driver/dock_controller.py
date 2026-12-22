@@ -15,7 +15,17 @@ from driver.geom_utils import wrap_angle
 class DockControllerMixin:
     def _wait_fresh_scan(self, timeout: float = 3.0) -> list:
         self.scan_ev.clear()
-        self._last_wait_scan_fresh = bool(self.scan_ev.wait(timeout=timeout))
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        cancel_ev = getattr(self, "goal_cancel_ev", None)
+        fresh = False
+        while time.monotonic() < deadline:
+            if cancel_ev is not None and cancel_ev.is_set():
+                break
+            rem = min(0.2, max(0.01, deadline - time.monotonic()))
+            if self.scan_ev.wait(timeout=rem):
+                fresh = True
+                break
+        self._last_wait_scan_fresh = fresh
         return list(self.last_ranges)
 
     def _measure_dock_walls(self, ranges: list):

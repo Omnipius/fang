@@ -2,9 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Autonomous frontier exploration for single-pass zero-prior-map 2 cm room discovery."""
 
-from collections import deque
 from contextlib import nullcontext
-import heapq
 import math
 import threading
 import time
@@ -12,250 +10,34 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from grid_ops import disk_dilation
+from driver.frontier_grid import detect_frontiers, plan_frontier_path  # noqa: F401
 
 
-def _pool_coarse(raw_grid: np.ndarray, res: float, coarse_res: float = 0.06) -> tuple:
-    h, w = raw_grid.shape
-    k = max(1, int(round(float(coarse_res) / max(1e-4, float(res)))))
-    hc, wc = (h + k - 1) // k, (w + k - 1) // k
-    pad_h, pad_w = hc * k - h, wc * k - w
-    pad = np.pad(raw_grid, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=205) if (pad_h or pad_w) else raw_grid
-    blk = pad.reshape(hc, k, wc, k)
-    occ_c = (blk < 100).any(axis=(1, 3))
-    free_c = (blk >= 230).any(axis=(1, 3)) & (~occ_c)
-    unk_c = (~occ_c) & (~free_c)
-    return free_c, occ_c, unk_c, k, float(k) * float(res)
-
-
-def _pool_visited_coarse(visited_mask, shape: tuple, k: int, hc: int, wc: int):
-    if visited_mask is None or getattr(visited_mask, "shape", None) != shape:
-        return None
-    h, w = shape
-    pad_h, pad_w = hc * k - h, wc * k - w
-    vis = np.asarray(visited_mask, dtype=bool)
-    pad = np.pad(vis, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=False) if (pad_h or pad_w) else vis
-    return pad.reshape(hc, k, wc, k).any(axis=(1, 3))
-
-
-def _cell_to_world(cr: int, cc: int, h: int, k: int, res: float, ox: float, oy: float) -> tuple:
-    r = min(h - 1, cr * k + k // 2)
-    c = cc * k + k // 2
-    return float(ox) + c * float(res), float(oy) + (h - 1 - r) * float(res)
-
-
-def _world_to_coarse(xy: tuple, h: int, hc: int, wc: int, k: int, res: float, ox: float, oy: float) -> tuple:
-    col = int(round((float(xy[0]) - float(ox)) / float(res)))
-    row = (h - 1) - int(round((float(xy[1]) - float(oy)) / float(res)))
-    return min(hc - 1, max(0, row // k)), min(wc - 1, max(0, col // k))
-
-
-def _step_ok(safe_c: np.ndarray, cr: int, cc: int, dr: int, dc: int) -> bool:
-    hc, wc = safe_c.shape
-    nr, nc = cr + dr, cc + dc
-    if not (0 <= nr < hc and 0 <= nc < wc and safe_c[nr, nc]):
-        return False
-    return (dr == 0 or dc == 0) or bool(safe_c[cr + dr, cc] and safe_c[cr, cc + dc])
-
-
-def _dijkstra_coarse(safe_c: np.ndarray, start_rc: tuple) -> np.ndarray:
-    hc, wc = safe_c.shape
-    sr, sc = start_rc
-    rows, cols = np.where(safe_c)
-    if rows.size == 0:
-        return np.full((hc, wc), np.inf, dtype=np.float64)
-    if not safe_c[sr, sc]:
-        idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
-        sr, sc = int(rows[idx]), int(cols[idx])
-    dist = np.full((hc, wc), np.inf, dtype=np.float64)
-    dist[sr, sc] = 0.0
-    pq = [(0.0, sr, sc)]
-    nbrs = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414))
-    while pq:
-        d, cr, cc = heapq.heappop(pq)
-        if d > dist[cr, cc] + 1e-9:
-            continue
-        for dr, dc, step in nbrs:
-            if _step_ok(safe_c, cr, cc, dr, dc):
-                nr, nc, nd = cr + dr, cc + dc, d + step
-                if nd < dist[nr, nc] - 1e-9:
-                    dist[nr, nc] = nd
-                    heapq.heappush(pq, (nd, nr, nc))
-    return dist
-
-
-def _bfs_frontier_cluster(fmask: np.ndarray, vis: np.ndarray, r0: int, c0: int) -> list:
-    hc, wc = fmask.shape
-    q = deque([(r0, c0)])
-    vis[r0, c0] = True
-    pts = []
-    while q:
-        cr, cc = q.popleft()
-        pts.append((cr, cc))
-        for dr, dc in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
-            nr, nc = cr + dr, cc + dc
-            if 0 <= nr < hc and 0 <= nc < wc and fmask[nr, nc] and not vis[nr, nc]:
-                vis[nr, nc] = True
-                q.append((nr, nc))
-    return pts
-
-
-def _cluster_frontiers(fmask: np.ndarray) -> list:
-    vis = np.zeros(fmask.shape, dtype=bool)
-    clusters = []
-    rs, cs = np.where(fmask)
-    for r0, c0 in zip(rs.tolist(), cs.tolist()):
-        if not vis[r0, c0]:
-            pts = _bfs_frontier_cluster(fmask, vis, r0, c0)
-            if len(pts) >= 3:
-                clusters.append(pts)
-    return clusters
-
-
-def _near_failed(gx: float, gy: float, failed_goals: list) -> bool:
-    return any(math.hypot(gx - fx, gy - fy) < 0.35 for fx, fy in (failed_goals or ()))
-
-
-def _score_frontier(pts: list, dist_c: np.ndarray, occ_c: np.ndarray, vis_c, h: int, k: int, res: float, c_res: float, ox: float, oy: float, failed_goals: list):
-    reach = [(r, c, float(dist_c[r, c])) for r, c in pts if math.isfinite(float(dist_c[r, c]))]
-    if not reach:
-        return None
-    mr = sum(r for r, _, _ in reach) / len(reach)
-    mc = sum(c for _, c, _ in reach) / len(reach)
-    gr, gc, gd = min(reach, key=lambda item: (item[0] - mr) ** 2 + (item[1] - mc) ** 2)
-    gx, gy = _cell_to_world(gr, gc, h, k, res, ox, oy)
-    if _near_failed(gx, gy, failed_goals):
-        return None
-    hc, wc = occ_c.shape
-    near_wall = bool(np.any(occ_c[max(0, gr - 6) : min(hc, gr + 7), max(0, gc - 6) : min(wc, gc + 7)]))
-    unvisited = vis_c is not None and not bool(any(vis_c[r, c] for r, c, _ in reach))
-    dist_m = gd * c_res
-    info_gain = float(len(pts)) * (1.25 if near_wall else 1.0) * (1.35 if unvisited else 1.0)
-    return {"x": round(gx, 3), "y": round(gy, 3), "dist_m": round(dist_m, 3), "cells": len(pts), "score": round(info_gain / (dist_m + 0.6), 4), "near_wall": near_wall}
-
-
-def detect_frontiers(
-    raw_grid: np.ndarray,
-    visited_mask: np.ndarray,
-    res: float,
-    ox: float,
-    oy: float,
-    robot_xy: tuple,
-    robot_radius_m: float = 0.18,
-    failed_goals: list = None,
-) -> list:
-    """Detect reachable frontier clusters on a coarse inflated grid and rank by info_gain/(dist+0.6)."""
-    if raw_grid is None or raw_grid.ndim != 2 or raw_grid.size == 0:
-        return []
-    free_c, occ_c, unk_c, k, c_res = _pool_coarse(raw_grid, res, coarse_res=0.06)
-    safe_c = free_c & (~disk_dilation(occ_c, max(1.0, (robot_radius_m + 0.04) / c_res)))
-    h = raw_grid.shape[0]
-    hc, wc = safe_c.shape
-    vis_c = _pool_visited_coarse(visited_mask, raw_grid.shape, k, hc, wc)
-    start_rc = _world_to_coarse(robot_xy, h, hc, wc, k, res, ox, oy)
-    dist_c = _dijkstra_coarse(safe_c, start_rc)
-    up = np.pad(unk_c, 1, mode="constant", constant_values=False)
-    fmask = safe_c & (up[:-2, 1:-1] | up[2:, 1:-1] | up[1:-1, :-2] | up[1:-1, 2:])
-    out = [
-        cand for pts in _cluster_frontiers(fmask)
-        if (cand := _score_frontier(pts, dist_c, occ_c, vis_c, h, k, res, c_res, ox, oy, failed_goals)) is not None
-    ]
-    out.sort(key=lambda item: item["score"], reverse=True)
-    return out
-
-
-def _line_clear(safe_c: np.ndarray, a: tuple, b: tuple) -> bool:
-    r0, c0 = a
-    r1, c1 = b
-    steps = max(abs(r1 - r0), abs(c1 - c0))
-    if steps == 0:
-        return bool(safe_c[r0, c0])
-    for i in range(steps + 1):
-        t = i / float(steps)
-        if not safe_c[int(round(r0 + t * (r1 - r0))), int(round(c0 + t * (c1 - c0)))]:
-            return False
-    return True
-
-
-def _prune_path_los(safe_c: np.ndarray, path_rc: list) -> list:
-    if len(path_rc) <= 2:
-        return path_rc
-    out = [path_rc[0]]
-    idx = 0
-    while idx < len(path_rc) - 1:
-        nxt = len(path_rc) - 1
-        while nxt > idx + 1 and not _line_clear(safe_c, path_rc[idx], path_rc[nxt]):
-            nxt -= 1
-        out.append(path_rc[nxt])
-        idx = nxt
-    return out
-
-
-def _astar_coarse(safe_c: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
-    sr, sc = start_rc
-    gr, gc = goal_rc
-    g_score = {start_rc: 0.0}
-    came = {}
-    pq = [(math.hypot(gr - sr, gc - sc), 0.0, sr, sc)]
-    nbrs = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414))
-    while pq:
-        _f, g, cr, cc = heapq.heappop(pq)
-        if (cr, cc) == goal_rc:
-            path = [(cr, cc)]
-            while path[-1] in came:
-                path.append(came[path[-1]])
-            return list(reversed(path))
-        if g > g_score.get((cr, cc), np.inf) + 1e-9:
-            continue
-        for dr, dc, step in nbrs:
-            if _step_ok(safe_c, cr, cc, dr, dc):
-                nr, nc, ng = cr + dr, cc + dc, g + step
-                if ng < g_score.get((nr, nc), np.inf) - 1e-9:
-                    g_score[(nr, nc)] = ng
-                    came[(nr, nc)] = (cr, cc)
-                    heapq.heappush(pq, (ng + math.hypot(gr - nr, gc - nc), ng, nr, nc))
-    return []
-
-
-def plan_frontier_path(
-    raw_grid: np.ndarray,
-    res: float,
-    ox: float,
-    oy: float,
-    start_xy: tuple,
-    goal_xy: tuple,
-    robot_radius_m: float = 0.18,
-) -> list:
-    """Plan an obstacle-safe world waypoint list from start_xy to goal_xy on raw_grid."""
-    if raw_grid is None or raw_grid.ndim != 2 or raw_grid.size == 0:
-        return []
-    free_c, occ_c, _unk_c, k, c_res = _pool_coarse(raw_grid, res, coarse_res=0.06)
-    safe_c = free_c & (~disk_dilation(occ_c, max(1.0, (robot_radius_m + 0.04) / c_res)))
-    h = raw_grid.shape[0]
-    hc, wc = safe_c.shape
-    rows, cols = np.where(safe_c)
-    if rows.size == 0:
-        return []
-    sr, sc = _world_to_coarse(start_xy, h, hc, wc, k, res, ox, oy)
-    gr, gc = _world_to_coarse(goal_xy, h, hc, wc, k, res, ox, oy)
-    if not safe_c[sr, sc]:
-        idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
-        sr, sc = int(rows[idx]), int(cols[idx])
-    if not safe_c[gr, gc]:
-        idx = int(np.argmin((rows - gr) ** 2 + (cols - gc) ** 2))
-        gr, gc = int(rows[idx]), int(cols[idx])
-    raw_path = _astar_coarse(safe_c, (sr, sc), (gr, gc))
-    if not raw_path:
-        return []
-    pruned = _prune_path_los(safe_c, raw_path)
-    return [(round(x, 3), round(y, 3)) for x, y in (_cell_to_world(r, c, h, k, res, ox, oy) for r, c in pruned)]
+def _log(driver, msg: str):
+    if hasattr(driver, "get_logger"):
+        try:
+            driver.get_logger().info(f"[FRONTIER_EXPLORE] {msg}")
+        except Exception:
+            pass
 
 
 def _arc_min_range(ranges: list, lo_deg: int, hi_deg: int) -> float:
     if not ranges or len(ranges) < 360:
         return 0.0
     vals = [float(ranges[d % 360]) for d in range(lo_deg, hi_deg + 1) if math.isfinite(float(ranges[d % 360])) and float(ranges[d % 360]) > 0.14]
-    return min(vals) if vals else 9.9
+    return min(vals) if vals else 0.0
+
+
+def _send_explore_teardown_cmds(drv):
+    try:
+        if hasattr(drv, "_send_line"):
+            drv._send_line("#STOP")
+        if hasattr(drv, "_handshake_cmd"):
+            drv._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
+            drv._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+            drv._handshake_cmd("TestMode Off", wait_s=1.5)
+    except Exception as exc:
+        _log(drv, f"Post-save disengage command warning: {exc}")
 
 
 class FrontierExplorer:
@@ -309,6 +91,9 @@ class FrontierExplorer:
         cancel_ev = getattr(self.driver, "goal_cancel_ev", None)
         if cancel_ev is not None:
             cancel_ev.set()
+        cal = getattr(self.driver, "_auto_calibrator", None)
+        if cal is not None and hasattr(cal, "stop"):
+            cal.stop()
         if getattr(self.driver, "sock", None) is not None and hasattr(self.driver, "_send_line"):
             try:
                 self.driver._send_line("#STOP_WHEELS")
@@ -316,7 +101,7 @@ class FrontierExplorer:
                 pass
         with self._lock:
             th = self._thread
-        if th is not None and th.is_alive():
+        if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=timeout_s)
 
     def _current_pose(self) -> tuple:
@@ -337,7 +122,7 @@ class FrontierExplorer:
 
     def _safe_backoff(self):
         rear_min = _arc_min_range(getattr(self.driver, "last_ranges", []), 155, 205)
-        if rear_min >= 0.24:
+        if rear_min >= 0.28:
             self.driver.execute_move_primitive(-0.08, 0.08, stop_on_obstacle=False)
 
     def _drive_leg_to(self, wx: float, wy: float) -> bool:
@@ -373,8 +158,23 @@ class FrontierExplorer:
             return "low_battery"
         return ""
 
+    def _anchor_mapping_dock_refs(self):
+        drv = self.driver
+        drv.dock_staging_yaw = self.start_pose[2]
+        cal = None
+        if getattr(drv, "dock_calib_ranges", None) and hasattr(drv, "_compute_dock_calibration"):
+            cal = drv._compute_dock_calibration(drv.dock_calib_ranges)
+        if cal:
+            drv.dock_wall_target = float(cal.get("dock_wall_target_m", 0.0))
+            drv.dock_wall_yaw_ref = float(cal.get("dock_wall_yaw_ref_rad", 0.0))
+            drv.dock_rear_angle_deg = float(cal.get("dock_rear_angle_deg", 180.0))
+        else:
+            drv.dock_wall_target, drv.dock_wall_yaw_ref, drv.dock_rear_angle_deg = 0.0, 0.0, 180.0
+
     def _dock_after_return(self):
+        _log(self.driver, "Docking after return")
         if getattr(self.driver, "mode", "") == "mapping" and hasattr(self.driver, "_lidar_dock_servo"):
+            self._anchor_mapping_dock_refs()
             lock = getattr(self.driver, "ctrl_lock", None) or nullcontext()
             with lock:
                 self.driver.busy_maneuver = "dock_backup"
@@ -395,37 +195,101 @@ class FrontierExplorer:
             and not bool(getattr(self.driver, "wheel_drops", False))
         )
 
+    def _disengage_after_explore(self):
+        drv = self.driver
+        if getattr(drv, "sock", None) is None:
+            return
+        drv.engaged = drv.auto_mode = drv.vacuum_on = drv.brush_on = False
+        with (getattr(drv, "ctrl_lock", None) or nullcontext()):
+            if getattr(drv, "sock", None) is None:
+                return
+            _send_explore_teardown_cmds(drv)
+            if hasattr(drv, "rx_stop_ev"):
+                drv.rx_stop_ev.set()
+            if hasattr(drv, "_handle_disconnect"):
+                drv._handle_disconnect()
+            if hasattr(drv, "ha_switch"):
+                try:
+                    drv.ha_switch(False)
+                except Exception:
+                    pass
+
+    def _at_start_dock_area(self) -> bool:
+        rx, ry, _rth = self._current_pose()
+        return math.hypot(rx - self.start_pose[0], ry - self.start_pose[1]) <= 0.45
+
+    def _drive_return_and_dock(self, reason: str):
+        self._set_status("returning", f"Returning to dock ({reason})")
+        _log(self.driver, f"Returning to start pose {self.start_pose} ({reason})")
+        grid = self._export_grid()
+        if grid is not None and not self._at_start_dock_area():
+            raw, _vis, res, ox, oy = grid
+            path = plan_frontier_path(raw, res, ox, oy, self._current_pose()[:2], self.start_pose[:2])
+            if not path or not self._drive_waypoints(path):
+                _log(self.driver, "Return path failed; skipping blind dock servo")
+                return
+        if not self._at_start_dock_area() or not self._can_return_drive(reason):
+            _log(self.driver, "Not near start dock pose; skipping blind dock servo")
+            return
+        if hasattr(self.driver, "execute_rotate_primitive"):
+            rot = self.driver.execute_rotate_primitive(self.start_pose[2], wait_scan=True)
+            if not (rot or {}).get("success", False):
+                _log(self.driver, "Return heading align failed; skipping dock servo")
+                return
+        if self._can_return_drive(reason):
+            self._dock_after_return()
+
     def _return_and_save(self, auto_save: bool, reason: str):
+        saved_ok = False
         try:
             if self._can_return_drive(reason):
-                self._set_status("returning", f"Returning to dock ({reason})")
-                grid = self._export_grid()
-                if grid is not None:
-                    raw, _vis, res, ox, oy = grid
-                    path = plan_frontier_path(raw, res, ox, oy, self._current_pose()[:2], self.start_pose[:2])
-                    if path:
-                        self._drive_waypoints(path)
-                if self._can_return_drive(reason):
-                    self._dock_after_return()
+                self._drive_return_and_dock(reason)
         finally:
             if auto_save and reason in ("complete", "low_battery", "timeout"):
                 self._set_status("saving", "Saving auto-aligned 2 cm map")
-                self.driver.save_mapping()
+                _log(self.driver, f"Saving 2 cm map ({reason})")
+                res = self.driver.save_mapping()
+                saved_ok = bool((res or {}).get("success", False))
+                _log(self.driver, f"Save result: {res}")
+            if reason in ("complete", "low_battery", "timeout"):
+                self._disengage_after_explore()
         self._set_status("completed" if reason == "complete" else reason, f"Exploration finished ({reason})")
+        _log(self.driver, f"Finished ({reason}, frontiers_visited={self.frontiers_visited}, saved={saved_ok})")
+
+    def _wait_initial_sensors(self, timeout_s: float = 4.0):
+        deadline = time.monotonic() + float(timeout_s)
+        track_telem = hasattr(self.driver, "_last_telem_ts")
+        while time.monotonic() < deadline and not self._stop_ev.is_set():
+            has_telem = (not track_telem) or (float(getattr(self.driver, "_last_telem_ts", 0.0)) > 0.0)
+            has_scan = int(getattr(self.driver, "valid_rays", 0)) >= 50
+            if has_telem and has_scan:
+                return
+            if not has_scan and hasattr(self.driver, "_wait_fresh_scan"):
+                self.driver._wait_fresh_scan(timeout=min(2.5, max(0.2, deadline - time.monotonic())))
+            else:
+                time.sleep(0.1)
 
     def _maybe_prepare_start(self, auto_calibrate: bool):
+        _log(self.driver, f"Preparing start (auto_calibrate={auto_calibrate})")
+        self._wait_initial_sensors(timeout_s=4.0)
         if getattr(self.driver, "ext_pwr", 0) == 1 or float(getattr(self.driver, "vext_v", 0.0)) >= 10.0:
             if getattr(self.driver, "valid_rays", 0) >= 50:
                 self.driver.dock_calib_ranges = list(self.driver.last_ranges)
             if hasattr(self.driver, "srv_undock"):
+                _log(self.driver, "Undocking from charging dock")
                 res = self.driver.srv_undock(None, SimpleNamespace(success=False, message=""))
                 if res is not None and not getattr(res, "success", True):
                     raise RuntimeError(getattr(res, "message", "Undock failed"))
         self.start_pose = self._current_pose()
+        _log(self.driver, f"Start pose anchored at {self.start_pose}")
         if auto_calibrate and not self._stop_ev.is_set():
             from driver.auto_calibrator import AutoCalibrator
+            cal = AutoCalibrator()
+            self.driver._auto_calibrator = cal
             self._set_status("calibrating", "Running autonomous calibration")
-            AutoCalibrator().run_sync(self.driver)
+            _log(self.driver, "Starting autonomous calibration")
+            cal_res = cal.run_sync(self.driver, clear_stop=False)
+            _log(self.driver, f"Autonomous calibration result: success={cal_res.get('success')} msg={cal_res.get('message', '')}")
 
     def _explore_step(self, empty_streak: int) -> int:
         grid = self._export_grid()
@@ -440,10 +304,12 @@ class FrontierExplorer:
             time.sleep(1.0)
             return empty_streak + 1
         goal = fronts[0]
+        _log(self.driver, f"Navigating to frontier ({goal['x']}, {goal['y']}) dist={goal['dist_m']}m cells={goal['cells']}")
         path = plan_frontier_path(raw, res, ox, oy, self._current_pose()[:2], (goal["x"], goal["y"]))
         if not path or not self._drive_waypoints(path):
             with self._lock:
                 self.failed_goals.append((goal["x"], goal["y"]))
+            _log(self.driver, f"Frontier ({goal['x']}, {goal['y']}) unreachable/failed")
             return 0
         self.frontiers_visited += 1
         if goal.get("near_wall") and hasattr(self.driver, "execute_rotate_primitive"):
@@ -455,6 +321,7 @@ class FrontierExplorer:
         try:
             self._maybe_prepare_start(auto_calibrate)
             self._set_status("exploring", "Exploring unknown frontiers")
+            _log(self.driver, "Exploring unknown frontiers")
             empty_streak = 0
             while empty_streak < 5:
                 reason = self._should_abort_safety(t0)
@@ -464,4 +331,5 @@ class FrontierExplorer:
                 empty_streak = self._explore_step(empty_streak)
             self._return_and_save(auto_save, "complete")
         except Exception as exc:
+            _log(self.driver, f"Exploration error: {exc}")
             self._set_status("error", f"Exploration failed: {exc}")

@@ -3,7 +3,6 @@
 """SLAM mapping lifecycle, dock calibration, and atomic PGM/YAML persistence."""
 
 import io
-import json
 import math
 import os
 import socket
@@ -14,13 +13,21 @@ import numpy as np
 from PIL import Image
 
 from driver.dock_geometry import estimate_rear_dock_angle, estimate_side_dock_wall
+from driver.map_persistence import (
+    build_raw_map_from_msg,
+    copy_posegraph_mirrors,
+    persist_dock_calibration,
+    persist_remap_sensor_features,
+    remove_stale_posegraphs,
+    write_checkpoint_dir,
+    write_map_dir,
+)
 from map_cardinal_align import align_raw_map_cardinal
 from map_cleaner import reconstruct_multilayer_maps
 from map_layers import (
     _mirror_to_ha,
     clear_aux_layers,
     load_sensor_features,
-    merge_session_observations,
     rebuild_layers_from_clean,
     save_sensor_features,
 )
@@ -200,32 +207,10 @@ class MappingControllerMixin:
 
     @staticmethod
     def _write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
-        os.makedirs(d, exist_ok=True)
-        pid = os.getpid()
-        for name, im in (("map.raw.pgm", raw_img), ("map.pgm", img), ("map_display.pgm", disp_img)):
-            p = os.path.join(d, name)
-            tmp = f"{p}.tmp.{pid}.pgm"
-            im.save(tmp, format="PPM")
-            os.replace(tmp, p)
-        yml_p = os.path.join(d, "map.yaml")
-        tmp_y = f"{yml_p}.tmp.{pid}"
-        with open(tmp_y, "w", encoding="utf-8", newline="\n") as f:
-            f.write(yaml_text)
-        os.replace(tmp_y, yml_p)
+        write_map_dir(d, raw_img, img, disp_img, yaml_text)
 
     def _copy_posegraph_mirrors(self, src_dir: str, base_name: str, targets: list):
-        tok = f"{os.getpid()}.{threading.get_ident()}"
-        for d in targets:
-            if d == src_dir:
-                continue
-            for ext in (".posegraph", ".data"):
-                src = os.path.join(src_dir, f"{base_name}{ext}")
-                if os.path.exists(src):
-                    os.makedirs(d, exist_ok=True)
-                    tmp = os.path.join(d, f"{base_name}{ext}.tmp.{tok}")
-                    with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
-                        dfp.write(sfp.read())
-                    os.replace(tmp, os.path.join(d, f"{base_name}{ext}"))
+        copy_posegraph_mirrors(src_dir, base_name, targets)
 
     def _serialize_posegraph_to(self, src_dir: str, base_name: str, targets: list) -> bool:
         cli = None
@@ -262,28 +247,11 @@ class MappingControllerMixin:
 
     @staticmethod
     def _build_raw_map_from_msg(msg) -> tuple:
-        w, h = int(msg.info.width), int(msg.info.height)
-        res = round(float(msg.info.resolution), 4)
-        ox, oy = round(float(msg.info.origin.position.x), 3), round(float(msg.info.origin.position.y), 3)
-        raw = np.array(msg.data, dtype=np.int16).reshape((h, w))
-        grid = np.full((h, w), 205, dtype=np.uint8)
-        grid[raw >= 65] = 0
-        grid[(raw >= 0) & (raw <= 25)] = 254
-        return np.flipud(grid), w, h, res, ox, oy
+        return build_raw_map_from_msg(msg)
 
     @staticmethod
     def _write_checkpoint_dir(d: str, raw_img, yaml_text: str):
-        os.makedirs(d, exist_ok=True)
-        tok = f"{os.getpid()}.{threading.get_ident()}"
-        p = os.path.join(d, "map_checkpoint.raw.pgm")
-        tmp_p = f"{p}.tmp.{tok}.pgm"
-        raw_img.save(tmp_p, format="PPM")
-        os.replace(tmp_p, p)
-        y = os.path.join(d, "map_checkpoint.yaml")
-        tmp_y = f"{y}.tmp.{tok}"
-        with open(tmp_y, "w", encoding="utf-8", newline="\n") as f:
-            f.write(yaml_text)
-        os.replace(tmp_y, y)
+        write_checkpoint_dir(d, raw_img, yaml_text)
 
     def _get_save_lock(self):
         lock = getattr(self, "_save_lock", None)
@@ -304,34 +272,16 @@ class MappingControllerMixin:
         return self._build_raw_map_from_msg(msg), None
 
     def _persist_remap_sensor_features(self, maps_dir: str = "/data/maps") -> dict:
-        obs = {
-            "bumper_overhang": list(getattr(self, "_session_overhang_obs", []) or []),
-            "ir_bias": list(getattr(self, "_session_ir_bias_obs", []) or []),
-            "lidar_passthrough": list(getattr(self, "_session_passthrough_obs", []) or []),
-        }
-        clear_pts = list(getattr(self, "_session_clean_poses", []) or [])
-        if not any(obs.values()) and not clear_pts:
-            return {}
-        sf_path = os.path.join(maps_dir, "sensor_features.json")
-        feats, stats = merge_session_observations(load_sensor_features(sf_path), obs, clear_pts=clear_pts)
-        if save_sensor_features(feats, sf_path):
-            _mirror_to_ha(sf_path, maps_dir)
-            self._session_overhang_obs, self._session_ir_bias_obs = [], []
-            self._session_passthrough_obs, self._session_clean_poses = [], []
-            return stats
-        return {}
+        return persist_remap_sensor_features(
+            self, maps_dir,
+            load_fn=load_sensor_features,
+            save_fn=save_sensor_features,
+            mirror_fn=_mirror_to_ha,
+        )
 
     @staticmethod
     def _remove_stale_posegraphs(targets: list):
-        rels = ("map.posegraph", "map.data", os.path.join("checkpoint", "map_checkpoint.posegraph"), os.path.join("checkpoint", "map_checkpoint.data"))
-        for d in targets:
-            for rel in rels:
-                p = os.path.join(d, rel)
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
+        remove_stale_posegraphs(targets)
 
     def checkpoint_mapping(self, tag: str = "") -> dict:
         """Atomically save a non-destructive SLAM checkpoint without overwriting active map files."""
@@ -362,19 +312,7 @@ class MappingControllerMixin:
             return {"success": True, "tag": tag, "posegraph_saved": pg_ok, "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}}
 
     def _persist_dock_calibration(self, cal_path: str = "/data/dock_calibration.json") -> dict:
-        if self.dock_calib_ranges is None and os.path.exists(cal_path):
-            try:
-                with open(cal_path, "r", encoding="utf-8") as fp:
-                    return json.load(fp)
-            except Exception:
-                pass
-        dock_cal = self._compute_dock_calibration(self.dock_calib_ranges)
-        tmp_c = f"{cal_path}.tmp.{os.getpid()}"
-        with open(tmp_c, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(dock_cal, f, indent=2)
-            f.write("\n")
-        os.replace(tmp_c, cal_path)
-        return dock_cal
+        return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path)
 
     def _safe_write_ha_mirror(self, ha_dir: str, raw_img, img, disp_img, yaml_text: str):
         try:
@@ -464,25 +402,27 @@ class MappingControllerMixin:
     def stop_mapping(self) -> dict:
         exp = getattr(self, "_frontier_explorer", None)
         if exp is not None:
-            exp.stop(timeout_s=3.0)
-        with self.ctrl_lock:
-            try:
-                if self.sock:
-                    if self.passive_mapping:
-                        if self.ext_pwr == 0 and self.vext_v < 5.0:
-                            self._send_line("Clean Stop")
-                            time.sleep(0.3)
-                        self._handshake_cmd("#PASSIVE OFF", wait_s=1.5, expect="#ACK PASSIVE_OFF")
-                    elif self.auto_mode:
-                        self._send_line("#STOP")
-                        self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
-                        self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
-                        self._handshake_cmd("TestMode Off", wait_s=1.5)
-                self.rx_stop_ev.set()
-                self._handle_disconnect()
-                self.ha_switch(False)
-                return {"success": True, "message": "Mapping stopped"}
-            except Exception as exc:
-                self.rx_stop_ev.set()
-                self._handle_disconnect()
-                return {"success": True, "message": f"Mapping stopped ({exc})"}
+            exp.stop(timeout_s=10.0)
+        # Wait for any in-flight save_mapping() before disconnecting/exiting.
+        with self._get_save_lock():
+            with self.ctrl_lock:
+                try:
+                    if self.sock:
+                        if self.passive_mapping:
+                            if self.ext_pwr == 0 and self.vext_v < 5.0:
+                                self._send_line("Clean Stop")
+                                time.sleep(0.3)
+                            self._handshake_cmd("#PASSIVE OFF", wait_s=1.5, expect="#ACK PASSIVE_OFF")
+                        elif self.auto_mode:
+                            self._send_line("#STOP")
+                            self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
+                            self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+                            self._handshake_cmd("TestMode Off", wait_s=1.5)
+                    self.rx_stop_ev.set()
+                    self._handle_disconnect()
+                    self.ha_switch(False)
+                    return {"success": True, "message": "Mapping stopped"}
+                except Exception as exc:
+                    self.rx_stop_ev.set()
+                    self._handle_disconnect()
+                    return {"success": True, "message": f"Mapping stopped ({exc})"}

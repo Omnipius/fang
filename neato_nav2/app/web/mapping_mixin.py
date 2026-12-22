@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """SLAM mapping and quiet brushless parallel-remap lifecycle mixin for Nav2Manager."""
 
+import os
 import subprocess
 import time
 import urllib.request
@@ -101,12 +102,25 @@ class MappingManagerMixin:
         return res
 
     def stop_mapping(self) -> dict:
+        saved_explore = False
         if self.is_running() and self.stack_mode in ("mapping", "remap"):
+            if self.stack_mode == "mapping":
+                try:
+                    ex = self.call_driver("GET", "/internal/mapping/explore_status", None, 3.0)
+                    saved_explore = (ex or {}).get("state") in ("completed", "low_battery", "timeout")
+                except Exception:
+                    pass
             try:
-                self._http_json("POST", "/internal/mapping/stop", timeout=15.0)
+                self._http_json("POST", "/internal/mapping/stop", timeout=25.0)
             except Exception as exc:
                 self.logger.warning(f"Mapping stop RPC returned: {exc}")
-        return self.stop_stack()
+        res = self.stop_stack()
+        if saved_explore and os.path.exists(MAP_PGM):
+            try:
+                self._refresh_after_map_save()
+            except Exception as exc:
+                self.logger.warning(f"Post-stop map refresh warning: {exc}")
+        return res
 
     def get_live_map_png(self):
         if not self.is_running() or self.stack_mode not in ("mapping", "remap"):

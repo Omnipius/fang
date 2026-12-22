@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pure coarse-grid frontier detection, Dijkstra reachability, and A* LOS path planning."""
+
+from collections import deque
+import heapq
+import math
+
+import numpy as np
+
+from grid_ops import disk_dilation
+
+
+def _pool_coarse(raw_grid: np.ndarray, res: float, coarse_res: float = 0.06) -> tuple:
+    h, w = raw_grid.shape
+    k = max(1, int(round(float(coarse_res) / max(1e-4, float(res)))))
+    hc, wc = (h + k - 1) // k, (w + k - 1) // k
+    pad_h, pad_w = hc * k - h, wc * k - w
+    pad = np.pad(raw_grid, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=205) if (pad_h or pad_w) else raw_grid
+    blk = pad.reshape(hc, k, wc, k)
+    occ_c = (blk < 100).any(axis=(1, 3))
+    free_c = (blk >= 230).any(axis=(1, 3)) & (~occ_c)
+    unk_c = (~occ_c) & (~free_c)
+    return free_c, occ_c, unk_c, k, float(k) * float(res)
+
+
+def _pool_visited_coarse(visited_mask, shape: tuple, k: int, hc: int, wc: int):
+    if visited_mask is None or getattr(visited_mask, "shape", None) != shape:
+        return None
+    h, w = shape
+    pad_h, pad_w = hc * k - h, wc * k - w
+    vis = np.asarray(visited_mask, dtype=bool)
+    pad = np.pad(vis, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=False) if (pad_h or pad_w) else vis
+    return pad.reshape(hc, k, wc, k).any(axis=(1, 3))
+
+
+def _cell_to_world(cr: int, cc: int, h: int, k: int, res: float, ox: float, oy: float) -> tuple:
+    r = min(h - 1, cr * k + k // 2)
+    c = cc * k + k // 2
+    return float(ox) + c * float(res), float(oy) + (h - 1 - r) * float(res)
+
+
+def _world_to_coarse(xy: tuple, h: int, hc: int, wc: int, k: int, res: float, ox: float, oy: float) -> tuple:
+    col = int(round((float(xy[0]) - float(ox)) / float(res)))
+    row = (h - 1) - int(round((float(xy[1]) - float(oy)) / float(res)))
+    return min(hc - 1, max(0, row // k)), min(wc - 1, max(0, col // k))
+
+
+def _step_ok(safe_c: np.ndarray, cr: int, cc: int, dr: int, dc: int) -> bool:
+    hc, wc = safe_c.shape
+    nr, nc = cr + dr, cc + dc
+    if not (0 <= nr < hc and 0 <= nc < wc and safe_c[nr, nc]):
+        return False
+    return (dr == 0 or dc == 0) or bool(safe_c[cr + dr, cc] and safe_c[cr, cc + dc])
+
+
+def _dijkstra_coarse(safe_c: np.ndarray, start_rc: tuple) -> np.ndarray:
+    hc, wc = safe_c.shape
+    sr, sc = start_rc
+    rows, cols = np.where(safe_c)
+    if rows.size == 0:
+        return np.full((hc, wc), np.inf, dtype=np.float64)
+    if not safe_c[sr, sc]:
+        idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
+        sr, sc = int(rows[idx]), int(cols[idx])
+    dist = np.full((hc, wc), np.inf, dtype=np.float64)
+    dist[sr, sc] = 0.0
+    pq = [(0.0, sr, sc)]
+    nbrs = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414))
+    while pq:
+        d, cr, cc = heapq.heappop(pq)
+        if d > dist[cr, cc] + 1e-9:
+            continue
+        for dr, dc, step in nbrs:
+            if _step_ok(safe_c, cr, cc, dr, dc):
+                nr, nc, nd = cr + dr, cc + dc, d + step
+                if nd < dist[nr, nc] - 1e-9:
+                    dist[nr, nc] = nd
+                    heapq.heappush(pq, (nd, nr, nc))
+    return dist
+
+
+def _bfs_frontier_cluster(fmask: np.ndarray, vis: np.ndarray, r0: int, c0: int) -> list:
+    hc, wc = fmask.shape
+    q = deque([(r0, c0)])
+    vis[r0, c0] = True
+    pts = []
+    while q:
+        cr, cc = q.popleft()
+        pts.append((cr, cc))
+        for dr, dc in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+            nr, nc = cr + dr, cc + dc
+            if 0 <= nr < hc and 0 <= nc < wc and fmask[nr, nc] and not vis[nr, nc]:
+                vis[nr, nc] = True
+                q.append((nr, nc))
+    return pts
+
+
+def _cluster_frontiers(fmask: np.ndarray) -> list:
+    vis = np.zeros(fmask.shape, dtype=bool)
+    clusters = []
+    rs, cs = np.where(fmask)
+    for r0, c0 in zip(rs.tolist(), cs.tolist()):
+        if not vis[r0, c0]:
+            pts = _bfs_frontier_cluster(fmask, vis, r0, c0)
+            if len(pts) >= 3:
+                clusters.append(pts)
+    return clusters
+
+
+def _near_failed(gx: float, gy: float, failed_goals: list) -> bool:
+    return any(math.hypot(gx - fx, gy - fy) < 0.35 for fx, fy in (failed_goals or ()))
+
+
+def _score_frontier(pts: list, dist_c: np.ndarray, occ_c: np.ndarray, vis_c, h: int, k: int, res: float, c_res: float, ox: float, oy: float, failed_goals: list):
+    reach = [(r, c, float(dist_c[r, c])) for r, c in pts if math.isfinite(float(dist_c[r, c]))]
+    if not reach:
+        return None
+    mr = sum(r for r, _, _ in reach) / len(reach)
+    mc = sum(c for _, c, _ in reach) / len(reach)
+    gr, gc, gd = min(reach, key=lambda item: (item[0] - mr) ** 2 + (item[1] - mc) ** 2)
+    gx, gy = _cell_to_world(gr, gc, h, k, res, ox, oy)
+    if _near_failed(gx, gy, failed_goals):
+        return None
+    hc, wc = occ_c.shape
+    near_wall = bool(np.any(occ_c[max(0, gr - 6) : min(hc, gr + 7), max(0, gc - 6) : min(wc, gc + 7)]))
+    unvisited = vis_c is not None and not bool(any(vis_c[r, c] for r, c, _ in reach))
+    dist_m = gd * c_res
+    info_gain = float(len(pts)) * (1.25 if near_wall else 1.0) * (1.35 if unvisited else 1.0)
+    return {"x": round(gx, 3), "y": round(gy, 3), "dist_m": round(dist_m, 3), "cells": len(pts), "score": round(info_gain / (dist_m + 0.6), 4), "near_wall": near_wall}
+
+
+def detect_frontiers(
+    raw_grid: np.ndarray,
+    visited_mask: np.ndarray,
+    res: float,
+    ox: float,
+    oy: float,
+    robot_xy: tuple,
+    robot_radius_m: float = 0.18,
+    failed_goals: list = None,
+) -> list:
+    """Detect reachable frontier clusters on a coarse inflated grid and rank by info_gain/(dist+0.6)."""
+    if raw_grid is None or raw_grid.ndim != 2 or raw_grid.size == 0:
+        return []
+    free_c, occ_c, unk_c, k, c_res = _pool_coarse(raw_grid, res, coarse_res=0.06)
+    safe_c = free_c & (~disk_dilation(occ_c, max(1.0, (robot_radius_m + 0.04) / c_res)))
+    h = raw_grid.shape[0]
+    hc, wc = safe_c.shape
+    vis_c = _pool_visited_coarse(visited_mask, raw_grid.shape, k, hc, wc)
+    start_rc = _world_to_coarse(robot_xy, h, hc, wc, k, res, ox, oy)
+    dist_c = _dijkstra_coarse(safe_c, start_rc)
+    up = np.pad(unk_c, 1, mode="constant", constant_values=False)
+    fmask = safe_c & (up[:-2, 1:-1] | up[2:, 1:-1] | up[1:-1, :-2] | up[1:-1, 2:])
+    out = [
+        cand for pts in _cluster_frontiers(fmask)
+        if (cand := _score_frontier(pts, dist_c, occ_c, vis_c, h, k, res, c_res, ox, oy, failed_goals)) is not None
+    ]
+    out.sort(key=lambda item: item["score"], reverse=True)
+    return out
+
+
+def _line_clear(safe_c: np.ndarray, a: tuple, b: tuple) -> bool:
+    r0, c0 = a
+    r1, c1 = b
+    steps = max(abs(r1 - r0), abs(c1 - c0))
+    if steps == 0:
+        return bool(safe_c[r0, c0])
+    for i in range(steps + 1):
+        t = i / float(steps)
+        if not safe_c[int(round(r0 + t * (r1 - r0))), int(round(c0 + t * (c1 - c0)))]:
+            return False
+    return True
+
+
+def _prune_path_los(safe_c: np.ndarray, path_rc: list) -> list:
+    if len(path_rc) <= 2:
+        return path_rc
+    out = [path_rc[0]]
+    idx = 0
+    while idx < len(path_rc) - 1:
+        nxt = len(path_rc) - 1
+        while nxt > idx + 1 and not _line_clear(safe_c, path_rc[idx], path_rc[nxt]):
+            nxt -= 1
+        out.append(path_rc[nxt])
+        idx = nxt
+    return out
+
+
+def _astar_coarse(safe_c: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
+    sr, sc = start_rc
+    gr, gc = goal_rc
+    g_score = {start_rc: 0.0}
+    came = {}
+    pq = [(math.hypot(gr - sr, gc - sc), 0.0, sr, sc)]
+    nbrs = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414))
+    while pq:
+        _f, g, cr, cc = heapq.heappop(pq)
+        if (cr, cc) == goal_rc:
+            path = [(cr, cc)]
+            while path[-1] in came:
+                path.append(came[path[-1]])
+            return list(reversed(path))
+        if g > g_score.get((cr, cc), np.inf) + 1e-9:
+            continue
+        for dr, dc, step in nbrs:
+            if _step_ok(safe_c, cr, cc, dr, dc):
+                nr, nc, ng = cr + dr, cc + dc, g + step
+                if ng < g_score.get((nr, nc), np.inf) - 1e-9:
+                    g_score[(nr, nc)] = ng
+                    came[(nr, nc)] = (cr, cc)
+                    heapq.heappush(pq, (ng + math.hypot(gr - nr, gc - nc), ng, nr, nc))
+    return []
+
+
+def plan_frontier_path(
+    raw_grid: np.ndarray,
+    res: float,
+    ox: float,
+    oy: float,
+    start_xy: tuple,
+    goal_xy: tuple,
+    robot_radius_m: float = 0.18,
+) -> list:
+    """Plan an obstacle-safe world waypoint list from start_xy to goal_xy on raw_grid."""
+    if raw_grid is None or raw_grid.ndim != 2 or raw_grid.size == 0:
+        return []
+    free_c, occ_c, _unk_c, k, c_res = _pool_coarse(raw_grid, res, coarse_res=0.06)
+    safe_c = free_c & (~disk_dilation(occ_c, max(1.0, (robot_radius_m + 0.04) / c_res)))
+    h = raw_grid.shape[0]
+    hc, wc = safe_c.shape
+    rows, cols = np.where(safe_c)
+    if rows.size == 0:
+        return []
+    sr, sc = _world_to_coarse(start_xy, h, hc, wc, k, res, ox, oy)
+    gr, gc = _world_to_coarse(goal_xy, h, hc, wc, k, res, ox, oy)
+    if not safe_c[sr, sc]:
+        idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
+        sr, sc = int(rows[idx]), int(cols[idx])
+    if not safe_c[gr, gc]:
+        idx = int(np.argmin((rows - gr) ** 2 + (cols - gc) ** 2))
+        gr, gc = int(rows[idx]), int(cols[idx])
+    raw_path = _astar_coarse(safe_c, (sr, sc), (gr, gc))
+    if not raw_path:
+        return []
+    pruned = _prune_path_los(safe_c, raw_path)
+    return [(round(x, 3), round(y, 3)) for x, y in (_cell_to_world(r, c, h, k, res, ox, oy) for r, c in pruned)]

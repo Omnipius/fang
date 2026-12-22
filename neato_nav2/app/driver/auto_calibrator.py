@@ -180,7 +180,7 @@ def _arc_min(ranges: list, lo_deg: int, hi_deg: int) -> float:
     if not ranges or len(ranges) < 360:
         return 0.0
     vals = [float(ranges[d % 360]) for d in range(lo_deg, hi_deg + 1) if math.isfinite(float(ranges[d % 360])) and float(ranges[d % 360]) > 0.14]
-    return min(vals) if vals else 9.9
+    return min(vals) if vals else 0.0
 
 
 def _driver_ready_for_cal(driver) -> tuple:
@@ -189,6 +189,14 @@ def _driver_ready_for_cal(driver) -> tuple:
     if getattr(driver, "wheel_drops", False):
         return False, "Wheel drop active"
     return True, ""
+
+
+def _log(driver, msg: str):
+    if hasattr(driver, "get_logger"):
+        try:
+            driver.get_logger().info(f"[AUTO_CAL] {msg}")
+        except Exception:
+            pass
 
 
 def _bumper_dict_to_bits(bumpers: dict) -> dict:
@@ -228,8 +236,9 @@ class AutoCalibrator:
             return {"active": self.active, "phase": self.phase, "message": self.message, "error": self.error, "result": self.result, "odom_scale_check": self.odom_scale_check}
 
     def stop(self):
-        self._stop_ev.set()
-        drv = self._driver
+        with self._lock:
+            self._stop_ev.set()
+            drv = self._driver
         if drv is None:
             return
         cancel_ev = getattr(drv, "goal_cancel_ev", None)
@@ -250,17 +259,23 @@ class AutoCalibrator:
             self._driver = driver
             self.phase = "starting"
             self.message = "Starting autonomous calibration"
-        self._stop_ev.clear()
-        self._thread = threading.Thread(target=self.run_sync, args=(driver,), daemon=True)
-        self._thread.start()
-        return True
+            self._stop_ev.clear()
+            cancel_ev = getattr(driver, "goal_cancel_ev", None)
+            if cancel_ev is not None:
+                cancel_ev.clear()
+            self._thread = threading.Thread(target=self.run_sync, args=(driver, False), daemon=True)
+            self._thread.start()
+            return True
 
     def _aborted(self, driver) -> bool:
-        return self._stop_ev.is_set() or not getattr(driver, "engaged", False) or bool(getattr(driver, "wheel_drops", False))
+        cancel_ev = getattr(driver, "goal_cancel_ev", None)
+        cancelled = bool(cancel_ev is not None and cancel_ev.is_set())
+        return self._stop_ev.is_set() or cancelled or not getattr(driver, "engaged", False) or bool(getattr(driver, "wheel_drops", False))
 
     def _phase0_imu_zero(self, driver):
         self._set_state("imu_zero", "Zeroing stationary IMU level bias")
         if abs(float(getattr(driver, "vx", 0.0))) >= 0.015 or abs(float(getattr(driver, "vth", 0.0))) >= 0.025:
+            _log(driver, "Phase 0 IMU skipped: robot moving")
             return None
         samples = []
         for _ in range(15):
@@ -268,7 +283,9 @@ class AutoCalibrator:
                 return None
             samples.append((float(getattr(driver, "tilt_pitch_deg", 0.0)), float(getattr(driver, "tilt_roll_deg", 0.0))))
             time.sleep(0.05)
-        return compute_imu_zero_bias(samples)
+        bias = compute_imu_zero_bias(samples)
+        _log(driver, f"Phase 0 IMU zero bias: pitch={bias[0]:+.3f}deg roll={bias[1]:+.3f}deg")
+        return bias
 
     def _phase1_spin(self, driver, base: dict) -> dict:
         self._set_state("spin", "Running 13-step 360-deg spin kinematics solve")
@@ -280,6 +297,8 @@ class AutoCalibrator:
             mv = driver.execute_move_primitive(-0.18, 0.08, stop_on_obstacle=True)
             if not (mv or {}).get("success", False):
                 return {}
+            if hasattr(driver, "_wait_fresh_scan"):
+                driver._wait_fresh_scan(timeout=1.5)
         return self._collect_and_solve_spin(driver, base)
 
     def _collect_and_solve_spin(self, driver, base: dict) -> dict:
@@ -303,19 +322,27 @@ class AutoCalibrator:
             d_mm = int(round(cum_th * 0.5 * wb_mm))
             steps.append({"step": i, "left_mm": -d_mm, "right_mm": d_mm, "scan": _ranges_to_lds_pts(getattr(driver, "last_ranges", []))})
         res = solve_spin_kinematics(steps, turret_to_front_mm=float(base["turret_to_front_m"]) * 1000.0, turret_to_rear_mm=float(base["turret_to_rear_m"]) * 1000.0, d_half_w_mm=float(base["d_half_w"]) * 1000.0)
-        return res if float(res.get("rms_residual_mm", 999.0)) <= 25.0 else {}
+        rms = float(res.get("rms_residual_mm", 999.0))
+        _log(driver, f"Phase 1 spin solve: wb={res.get('wheel_base_m')}m lx={res.get('laser_x_offset')}m ly={res.get('laser_y_offset')}m cw={res.get('lds_is_cw')} rms={rms:.2f}mm")
+        return res if rms <= 10.0 else {}
 
     def _cal_front_wall(self, driver, wall: dict, world_yaw: float, cand: dict):
         if not (driver.execute_rotate_primitive(world_yaw, wait_scan=True) or {}).get("success", False):
             return
-        mv = driver.execute_move_primitive(wall["dist_m"] + 0.05, 0.05, stop_on_obstacle=True) or {}
+        driver.execute_move_primitive(wall["dist_m"] + 0.05, 0.05, stop_on_obstacle=True)
         b = getattr(driver, "bumpers", None) or {}
-        if b.get("LFRONT") or b.get("RFRONT") or mv.get("status") == "touch":
-            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges), _bumper_dict_to_bits(b))
-            cand["turret_to_front_m"] = round(float(fw["turret_to_front_mm"]) / 1000.0, 4)
-            cand["d_front_x"] = round(cand["turret_to_front_m"] + float(cand["laser_x_offset"]), 4)
-        if _arc_min(getattr(driver, "last_ranges", []), 155, 205) >= 0.28:
-            driver.execute_move_primitive(-0.18, 0.08, stop_on_obstacle=True)
+        if b.get("LFRONT") or b.get("RFRONT"):
+            if hasattr(driver, "_wait_fresh_scan"):
+                driver._wait_fresh_scan(timeout=1.5)
+            try:
+                fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges), _bumper_dict_to_bits(b))
+                cand["turret_to_front_m"] = round(float(fw["turret_to_front_mm"]) / 1000.0, 4)
+                cand["d_front_x"] = round(cand["turret_to_front_m"] + float(cand["laser_x_offset"]), 4)
+                _log(driver, f"Phase 2 front wall: turret_to_front={cand['turret_to_front_m']:.4f}m d_front_x={cand['d_front_x']:.4f}m")
+            except ValueError as exc:
+                _log(driver, f"Phase 2 front wall skipped: {exc}")
+        if not self._aborted(driver) and _arc_min(getattr(driver, "last_ranges", []), 155, 205) >= 0.28:
+            driver.execute_move_primitive(-0.10, 0.08, stop_on_obstacle=True)
 
     def _cal_right_wall(self, driver, world_yaw: float, cand: dict):
         if not (driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi * 0.5), wait_scan=True) or {}).get("success", False):
@@ -323,12 +350,26 @@ class AutoCalibrator:
         d_right_m = _arc_median(getattr(driver, "last_ranges", []), 265, 276)
         b = getattr(driver, "bumpers", None) or {}
         ir_mm = float(getattr(driver, "wall_sensor_mm", 255.0))
-        if d_right_m is not None and 0.15 <= d_right_m <= 0.30 and 0.0 < ir_mm < 220.0:
+        if d_right_m is not None and 0.15 <= d_right_m <= 0.42 and 0.0 < ir_mm < 230.0:
             if b.get("RSIDE"):
                 rw = analyze_right_wall([ir_mm], scan_pts=_ranges_to_lds_pts(driver.last_ranges))
                 cand["d_half_w"] = float(rw.get("d_half_w_est_m", cand["d_half_w"]))
             fit = solve_ir_linear_fit([(d_right_m * 1000.0, ir_mm)], float(cand["d_half_w"]) * 1000.0)
             cand["wall_sensor_zero_mm"] = float(fit["wall_sensor_zero_mm"])
+            _log(driver, f"Phase 2 right wall IR: d_right={d_right_m:.3f}m ir={ir_mm:.1f}mm zero={cand['wall_sensor_zero_mm']:.2f}mm")
+
+    def _measure_rear_wall_if_touched(self, driver, mv: dict, cand: dict):
+        if mv.get("status") not in ("stalled", "touch"):
+            return
+        if hasattr(driver, "_wait_fresh_scan"):
+            driver._wait_fresh_scan(timeout=1.5)
+        try:
+            bw = analyze_rear_wall(_ranges_to_lds_pts(driver.last_ranges))
+            cand["turret_to_rear_m"] = round(float(bw["turret_to_rear_mm"]) / 1000.0, 4)
+            cand["d_rear_r"] = round(cand["turret_to_rear_m"] - float(cand["laser_x_offset"]), 4)
+            _log(driver, f"Phase 2 rear wall ({bw.get('method')}): turret_to_rear={cand['turret_to_rear_m']:.4f}m d_rear_r={cand['d_rear_r']:.4f}m")
+        except ValueError as exc:
+            _log(driver, f"Phase 2 rear wall skipped: {exc}")
 
     def _cal_rear_wall(self, driver, world_yaw: float, cand: dict):
         if not (driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True) or {}).get("success", False):
@@ -337,11 +378,7 @@ class AutoCalibrator:
         if rear_med is None or rear_med > 0.45:
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
-        post_rear = _arc_median(getattr(driver, "last_ranges", []), 170, 190)
-        if mv.get("status") in ("stalled", "touch") and post_rear is not None and post_rear <= 0.18:
-            bw = analyze_rear_wall(_ranges_to_lds_pts(driver.last_ranges))
-            cand["turret_to_rear_m"] = round(float(bw["turret_to_rear_mm"]) / 1000.0, 4)
-            cand["d_rear_r"] = round(cand["turret_to_rear_m"] - float(cand["laser_x_offset"]), 4)
+        self._measure_rear_wall_if_touched(driver, mv, cand)
         if _arc_min(getattr(driver, "last_ranges", []), -10, 10) >= 0.30:
             driver.execute_move_primitive(0.18, 0.08, stop_on_obstacle=True)
 
@@ -368,9 +405,13 @@ class AutoCalibrator:
         mv = driver.execute_move_primitive(0.45, 0.12, stop_on_obstacle=True) or {}
         if mv.get("status") != "done":
             return None
+        if hasattr(driver, "_wait_fresh_scan"):
+            driver._wait_fresh_scan(timeout=1.5)
         r1 = _arc_median(getattr(driver, "last_ranges", []), -5, 5)
         d_odom = math.hypot(float(getattr(driver, "odom_x", 0.0)) - ox0, float(getattr(driver, "odom_y", 0.0)) - oy0)
-        return compute_linear_odom_scale(d_odom, abs(r0 - r1)) if r1 is not None else None
+        scale = compute_linear_odom_scale(d_odom, abs(r0 - r1)) if r1 is not None else None
+        _log(driver, f"Phase 3 odom check: d_odom={d_odom:.3f}m r0={r0:.3f}m r1={r1} scale={scale}")
+        return scale
 
     def _run_phases_locked(self, driver, base: dict) -> tuple:
         cand = dict(base)
@@ -390,39 +431,54 @@ class AutoCalibrator:
             return None, None
         return cand, self._phase3_odom_check(driver)
 
-    def run_sync(self, driver) -> dict:
-        """Execute full 4-phase calibration safely under ctrl_lock, persist, and push #GEOM."""
+    def _apply_and_persist_cal(self, driver, cand: dict, base: dict, odom_chk) -> dict:
+        cand["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        saved = save_kinematics(validate_calibrated_kinematics(cand, base))
+        driver.kinematics = saved
+        if getattr(driver, "motion_tracker", None) is not None:
+            driver.motion_tracker.wall_sensor_zero_mm = float(saved.get("wall_sensor_zero_mm", 0.0))
+        if hasattr(driver, "_send_geom_config"):
+            driver._send_geom_config()
+        with self._lock:
+            self.result, self.odom_scale_check, self.error = saved, odom_chk, ""
+        self._set_state("done", "Autonomous calibration saved & applied", active=False)
+        _log(driver, f"Saved kinematics: {saved} odom_scale_check={odom_chk}")
+        return {"success": True, "saved": saved, "odom_scale_check": odom_chk}
+
+    def _prepare_run_sync(self, driver, clear_stop: bool):
         ok, msg = _driver_ready_for_cal(driver)
         if not ok:
             with self._lock:
                 self.error = msg
             self._set_state("error", msg, active=False)
-            return {"success": False, "message": msg}
-        self._driver = driver
-        self._stop_ev.clear()
+            return False, msg
+        with self._lock:
+            self._driver = driver
+            if clear_stop:
+                self._stop_ev.clear()
+            stopped = self._stop_ev.is_set()
         cancel_ev = getattr(driver, "goal_cancel_ev", None)
-        if cancel_ev is not None:
+        if stopped or (not clear_stop and cancel_ev is not None and cancel_ev.is_set()):
+            self._set_state("cancelled", "Autonomous calibration cancelled", active=False)
+            return False, "Cancelled"
+        if clear_stop and cancel_ev is not None:
             cancel_ev.clear()
+        return True, ""
+
+    def run_sync(self, driver, clear_stop: bool = True) -> dict:
+        """Execute full 4-phase calibration safely under ctrl_lock, persist, and push #GEOM."""
+        ok, msg = self._prepare_run_sync(driver, clear_stop)
+        if not ok:
+            return {"success": False, "message": msg}
         base = load_kinematics()
-        lock = getattr(driver, "ctrl_lock", None) or nullcontext()
-        with lock:
+        with (getattr(driver, "ctrl_lock", None) or nullcontext()):
             driver.busy_maneuver = "auto_cal"
             try:
                 cand, odom_chk = self._run_phases_locked(driver, base)
                 if cand is None or self._aborted(driver):
                     self._set_state("cancelled", "Autonomous calibration cancelled", active=False)
                     return {"success": False, "message": "Cancelled"}
-                cand["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                saved = save_kinematics(validate_calibrated_kinematics(cand, base))
-                driver.kinematics = saved
-                if getattr(driver, "motion_tracker", None) is not None:
-                    driver.motion_tracker.wall_sensor_zero_mm = float(saved.get("wall_sensor_zero_mm", 0.0))
-                if hasattr(driver, "_send_geom_config"):
-                    driver._send_geom_config()
-                with self._lock:
-                    self.result, self.odom_scale_check, self.error = saved, odom_chk, ""
-                self._set_state("done", "Autonomous calibration saved & applied", active=False)
-                return {"success": True, "saved": saved, "odom_scale_check": odom_chk}
+                return self._apply_and_persist_cal(driver, cand, base, odom_chk)
             except Exception as exc:
                 with self._lock:
                     self.error = str(exc)

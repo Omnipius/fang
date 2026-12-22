@@ -162,18 +162,30 @@ def make_mqtt_handlers(mgr, mission):
     return on_toggle_keepout, on_stop, on_dock
 
 
+def _idle_watchdog_tick(mgr, mission):
+    if not mgr.is_running():
+        return
+    live = mgr.get_live_state(force=True)
+    if live["status"].get("engaged"):
+        return
+    if mgr.stack_mode == "nav":
+        ms = mission.get_status()
+        if ms["state"] != "running" and (time.monotonic() - mgr.last_activity_ts) > 120.0:
+            mgr.get_logger().info("Nav2 idle timeout (120s disengaged); returning to standby")
+            mgr.stop_stack()
+    elif mgr.stack_mode == "mapping":
+        ex = mgr.call_driver("GET", "/internal/mapping/explore_status", None, 3.0) or {}
+        if ex.get("state") in ("completed", "low_battery", "timeout") and not ex.get("running"):
+            mgr.get_logger().info(f"Frontier exploration ended ({ex.get('state')}); refreshing map & returning to standby")
+            mgr.stop_mapping()
+
+
 def start_idle_watchdog(mgr, mission):
     def _loop():
         while True:
             time.sleep(15.0)
             try:
-                if mgr.is_running():
-                    live = mgr.get_live_state(force=True)
-                    ms = mission.get_status()
-                    idle_s = time.monotonic() - mgr.last_activity_ts
-                    if mgr.stack_mode == "nav" and not live["status"].get("engaged") and ms["state"] != "running" and idle_s > 120.0:
-                        mgr.get_logger().info("Nav2 idle timeout (120s disengaged); returning to standby")
-                        mgr.stop_stack()
+                _idle_watchdog_tick(mgr, mission)
             except Exception as exc:
                 mgr.get_logger().warning(f"Idle watchdog error: {exc}")
 
