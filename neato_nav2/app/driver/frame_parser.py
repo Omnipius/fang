@@ -182,6 +182,9 @@ class FrameParserMixin(FrameEventsMixin):
     def _project_scan_xy(self, ranges: list, scan_ox: float, scan_oy: float, scan_oth: float) -> list:
         with self._tf_lock:
             tx, ty, tyaw = self.tf_map_odom
+            slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+        if getattr(self, "mode", "") == "mapping" and hasattr(self, "_compose_slam_odom"):
+            scan_ox, scan_oy, scan_oth = self._compose_slam_odom(scan_ox, scan_oy, scan_oth, slam_off)
         ct_tf, st_tf = math.cos(tyaw), math.sin(tyaw)
         ax = tx + ct_tf * scan_ox - st_tf * scan_oy
         ay = ty + st_tf * scan_ox + ct_tf * scan_oy
@@ -280,7 +283,11 @@ class FrameParserMixin(FrameEventsMixin):
             self._last_scan_seq = next_seq
             self._last_scan_odom = scan_odom
             self._store_scan_tilt_by_seq(next_seq, tilt_dropped, clear_reach)
-            self._chamfer_scan = (list(ranges), scan_odom[0], scan_odom[1], scan_odom[2], abs(self.vth), self.valid_rays, next_seq)
+            self._chamfer_scan = (
+                list(ranges), scan_odom[0], scan_odom[1], scan_odom[2],
+                abs(self.vth), self.valid_rays, next_seq,
+                float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0)),
+            )
         self._chamfer_ev.set()
         self.scan_ev.set()
 

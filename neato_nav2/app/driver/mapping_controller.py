@@ -153,6 +153,9 @@ class MappingControllerMixin:
         self._send_geom_config()
         if hasattr(self, "_push_initial_tf_line"):
             self._push_initial_tf_line()
+        tr = getattr(self, "_realtime_tracker", None)
+        if tr is not None and hasattr(tr, "mark_wide_search"):
+            tr.mark_wide_search()
         if not self._reconnect_safe_to_engage():
             return False
         if hasattr(self, "goal_cancel_ev"):
@@ -439,7 +442,7 @@ class MappingControllerMixin:
             cleaned_arr, display_arr, "/data/maps", res, ox, oy,
             raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"],
         )
-        if use_chamfer or aligned_rot:
+        if use_2cm or aligned_rot:
             self._remove_stale_posegraphs(targets)
             posegraph_saved = False
         else:

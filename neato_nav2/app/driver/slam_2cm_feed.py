@@ -1,10 +1,33 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Zero-prior-map feed pushing slam_toolbox-localized scans and IR into Remap2cmBuilder."""
+"""Zero-prior-map feed with per-ray motion deskew and realtime 2 cm scan-to-map realignment."""
 
 import math
 
 from driver.geom_utils import wrap_angle
+from driver.slam_realtime import RealtimeMappingTracker, deskew_scan_points
+
+
+def _get_tracker(driver) -> RealtimeMappingTracker:
+    tr = getattr(driver, "_realtime_tracker", None)
+    if tr is None:
+        tr = RealtimeMappingTracker()
+        driver._realtime_tracker = tr
+    return tr
+
+
+def _effective_odom(driver, scan_odom: tuple) -> tuple:
+    sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
+    if getattr(driver, "mode", "") != "mapping":
+        return sox, soy, soth
+    tf_lock = getattr(driver, "_tf_lock", None)
+    if tf_lock is not None:
+        with tf_lock:
+            bx, by, bth = tuple(getattr(driver, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+    else:
+        bx, by, bth = tuple(getattr(driver, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+    cb, sb = math.cos(bth), math.sin(bth)
+    return bx + cb * sox - sb * soy, by + sb * sox + cb * soy, wrap_angle(bth + soth)
 
 
 def _scan_pose_in_map(driver, scan_odom: tuple) -> tuple:
@@ -12,20 +35,11 @@ def _scan_pose_in_map(driver, scan_odom: tuple) -> tuple:
     if tf_lock is not None:
         with tf_lock:
             tx, ty, tyaw = driver.tf_map_odom
-            slam_off = tuple(getattr(driver, "_slam_odom_offset", (0.0, 0.0, 0.0)))
     else:
         tx, ty, tyaw = driver.tf_map_odom
-        slam_off = tuple(getattr(driver, "_slam_odom_offset", (0.0, 0.0, 0.0)))
-    sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
-    if getattr(driver, "mode", "") == "mapping":
-        bx, by, bth = slam_off
-        cb, sb = math.cos(bth), math.sin(bth)
-        sox, soy, soth = bx + cb * sox - sb * soy, by + sb * sox + cb * soy, wrap_angle(bth + soth)
+    sox, soy, soth = _effective_odom(driver, scan_odom)
     ct, st = math.cos(tyaw), math.sin(tyaw)
-    rx = float(tx) + ct * sox - st * soy
-    ry = float(ty) + st * sox + ct * soy
-    rth = wrap_angle(float(tyaw) + soth)
-    return rx, ry, rth
+    return float(tx) + ct * sox - st * soy, float(ty) + st * sox + ct * soy, wrap_angle(float(tyaw) + soth)
 
 
 def _extract_tilt_pair(driver, scan_seq):
@@ -57,19 +71,78 @@ def _forward_ir_sample(driver, builder, ranges: list, rx: float, ry: float, rth:
     builder.record_ir_sample(rx, ry, rth, ir_mm, lds_mm, r_right, wall_zero_mm=zero_mm, d_half_w=d_half_w)
 
 
-def feed_zero_prior_2cm_scan(driver, ranges: list, scan_odom: tuple, scan_seq=None) -> bool:
-    """Integrate a scan into Remap2cmBuilder using live slam_toolbox map->odom TF (no prior map)."""
+def _log_warn(driver, msg: str):
+    if hasattr(driver, "get_logger"):
+        try:
+            driver.get_logger().warning(msg)
+        except Exception:
+            pass
+
+
+def _align_and_commit_pose(driver, builder, tracker, lx_r, ly_r, pred_pose: tuple, eff_odom: tuple, vth: float):
+    if builder.scan_count >= 15:
+        res = tracker.align_and_score(builder, lx_r, ly_r, pred_pose, wide=tracker.is_wide_search())
+        if not res["accepted"]:
+            streak = tracker.bump_reject_streak()
+            if streak >= 3 and abs(vth) <= 0.15:
+                _log_warn(driver, f"[MAP_ALIGN_FALLBACK] streak={streak} -> integrating on odom pred")
+                ax, ay, ath = pred_pose
+            else:
+                tracker.mark_wide_search()
+                _log_warn(driver, f"[MAP_ALIGN_REJECT] hit_frac={res['hit_frac']:.2f} n_obs={res.get('n_obs', 0)} streak={streak}")
+                return None
+        else:
+            ax, ay, ath = float(res["x"]), float(res["y"]), float(res["th"])
+    else:
+        ax, ay, ath = pred_pose
+    tracker.commit_pose(ax, ay, ath, eff_odom)
+    if hasattr(driver, "_set_map_pose"):
+        driver._set_map_pose(ax, ay, ath, ox=eff_odom[0], oy=eff_odom[1], oth=eff_odom[2], reproject_scan=False, is_pose_fix=True)
+    return ax, ay, ath
+
+
+def _scan_vel_pair(driver, scan_vx, scan_vth) -> tuple:
+    vx = float(getattr(driver, "vx", 0.0)) if scan_vx is None else float(scan_vx)
+    vth = float(getattr(driver, "vth", 0.0)) if scan_vth is None else float(scan_vth)
+    return vx, vth
+
+
+def _deskew_for_driver(driver, ranges: list, vx: float, vth: float, scan_seq):
+    lx_off, ly_off = driver._laser_offset() if hasattr(driver, "_laser_offset") else (-0.0929, -0.0007)
+    td, cr = _extract_tilt_pair(driver, scan_seq)
+    kin = getattr(driver, "kinematics", None) or {}
+    lx_r, ly_r, _rs, _degs = deskew_scan_points(
+        ranges, vx, vth, float(getattr(driver, "lds_hz", 5.0)), bool(kin.get("lds_is_cw", False)),
+        laser_x=lx_off, laser_y=ly_off, tilt_dropped=td,
+    )
+    return lx_r, ly_r, lx_off, ly_off, td, cr
+
+
+def feed_zero_prior_2cm_scan(driver, ranges: list, scan_odom: tuple, scan_seq=None, scan_vx=None, scan_vth=None) -> bool:
+    """Deskew, correlatively align onto live 2 cm map, update TF, and integrate scan + IR."""
     builder = getattr(driver, "_remap_2cm", None)
     if builder is None or ranges is None or len(ranges) < 360:
         return False
-    rx, ry, rth = _scan_pose_in_map(driver, scan_odom)
-    lx_off, ly_off = driver._laser_offset() if hasattr(driver, "_laser_offset") else (-0.0929, -0.0007)
-    td, cr = _extract_tilt_pair(driver, scan_seq)
-    ok = builder.integrate_scan(
-        None, ranges, rx, ry, rth,
-        laser_x=lx_off, laser_y=ly_off,
-        tilt_dropped=td, clear_reach=cr,
-    )
+    tracker = _get_tracker(driver)
+    eff_odom = _effective_odom(driver, scan_odom)
+    # Never paint AutoCalibrator's 13-step spins or wall touches into the floor map.
+    if getattr(driver, "busy_maneuver", None) == "auto_cal":
+        tracker.set_odom_baseline(eff_odom)
+        return False
+    pred_pose = tracker.predict_pose(eff_odom) if tracker.last_pose is not None else _scan_pose_in_map(driver, scan_odom)
+    vx, vth = _scan_vel_pair(driver, scan_vx, scan_vth)
+    if abs(vth) > 0.35:
+        tracker.commit_pose(*pred_pose, eff_odom)
+        tracker.mark_wide_search()
+        return False
+    lx_r, ly_r, lx_off, ly_off, td, cr = _deskew_for_driver(driver, ranges, vx, vth, scan_seq)
+    if lx_r.size < 16:
+        return False
+    aligned = _align_and_commit_pose(driver, builder, tracker, lx_r, ly_r, pred_pose, eff_odom, vth)
+    if aligned is None:
+        return False
+    ax, ay, ath = aligned
+    ok = builder.integrate_deskewed_scan(ax, ay, ath, lx_r, ly_r, laser_x=lx_off, laser_y=ly_off, tilt_dropped=td, clear_reach=cr)
     if ok:
-        _forward_ir_sample(driver, builder, ranges, rx, ry, rth, td)
+        _forward_ir_sample(driver, builder, ranges, ax, ay, ath, td)
     return bool(ok)

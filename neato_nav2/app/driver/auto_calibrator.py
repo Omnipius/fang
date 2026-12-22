@@ -485,4 +485,11 @@ class AutoCalibrator:
                 self._set_state("error", f"Auto-calibration failed: {exc}", active=False)
                 return {"success": False, "message": str(exc)}
             finally:
+                ch_lock = getattr(driver, "_chamfer_lock", None)
+                if ch_lock is not None:
+                    with ch_lock:
+                        driver._chamfer_scan = None
+                tr = getattr(driver, "_realtime_tracker", None)
+                if tr is not None and hasattr(tr, "reset"):
+                    tr.reset()
                 driver.busy_maneuver = None

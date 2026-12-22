@@ -301,6 +301,14 @@ def _read_index_html() -> str:
     return _INDEX_HTML_CACHE[0]
 
 
+def _live_or_static_meta(mgr):
+    if mgr.stack_mode == "mapping":
+        live_meta = (mgr.get_live_state().get("status") or {}).get("live_map_meta")
+        if isinstance(live_meta, dict) and live_meta.get("width") and live_meta.get("height"):
+            return live_meta
+    return mgr.meta
+
+
 def register_control_routes(app, mgr, mission, calibrator):
     """Register UI, control, diagnostics, and kinematics calibration endpoints."""
     async def h_wake(_):
@@ -357,9 +365,12 @@ def register_control_routes(app, mgr, mission, calibrator):
             data = {}
         return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/relocalize", {"force_global": bool((data or {}).get("force_global", False))}, 20.0))
 
+    async def h_meta(_):
+        return web.json_response(_live_or_static_meta(mgr))
+
     app.router.add_static("/static", STATIC_DIR)
     app.router.add_get("/", h_index)
-    app.router.add_get("/api/meta", lambda _: web.json_response(mgr.meta))
+    app.router.add_get("/api/meta", h_meta)
     app.router.add_get("/api/state", h_state)
     app.router.add_post("/api/nav2/wake", h_wake)
     app.router.add_post("/api/nav2/sleep", h_sleep)

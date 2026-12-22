@@ -45,6 +45,16 @@ class Remap2cmBuilder:
         self.ir_passthrough_hits = np.zeros((self.h, self.w), dtype=np.uint16)
         self.ir_closer_hits = np.zeros((self.h, self.w), dtype=np.uint16)
 
+    def reset(self):
+        """Clear all grids and reset dynamic bounds for a fresh post-calibration map."""
+        with self.lock:
+            self.initialized = False
+            self.ox = self.oy = 0.0
+            self.w = self.h = self.scan_count = 0
+            self._cached_live_meta = None
+            for name in ("log_odds", "obs_mask", "close_hits", "barrier_contra", "visited_mask", "ir_recessed_hits", "ir_passthrough_hits", "ir_closer_hits"):
+                setattr(self, name, None)
+
     def ensure_initialized(self, smap: dict) -> bool:
         if self.initialized:
             return True
@@ -262,6 +272,43 @@ class Remap2cmBuilder:
         self.log_odds[ru, cu] -= 0.38
         self.obs_mask[ru, cu] = True
 
+    def _integrate_deskewed_unlocked(self, px: float, py: float, pth: float, lx_r: np.ndarray, ly_r: np.ndarray, laser_x: float, laser_y: float, td_reaches, td_cs, td_ss):
+        self._stamp_visited(px, py)
+        ca, sa = math.cos(pth), math.sin(pth)
+        tx = px + ca * laser_x - sa * laser_y
+        ty = py + sa * laser_x + ca * laser_y
+        if lx_r.size > 0:
+            wx = px + ca * lx_r - sa * ly_r
+            wy = py + sa * lx_r + ca * ly_r
+            dx_w, dy_w = wx - tx, wy - ty
+            rs_eff = np.hypot(dx_w, dy_w).astype(np.float32)
+            good = rs_eff >= 0.14
+            if np.any(good):
+                rs_g = rs_eff[good]
+                cs_g, ss_g = (dx_w[good] / rs_g).astype(np.float32), (dy_w[good] / rs_g).astype(np.float32)
+                self._carve_rays(tx, ty, np.maximum(0.14, rs_g - 0.03), cs_g, ss_g)
+                self._apply_hits(tx, ty, rs_g, cs_g, ss_g)
+        if td_reaches.size > 0:
+            self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True)
+        np.clip(self.log_odds, -5.0, 8.0, out=self.log_odds)
+        self.scan_count += 1
+
+    def integrate_deskewed_scan(
+        self, rx: float, ry: float, rth: float, lx_r: np.ndarray, ly_r: np.ndarray,
+        laser_x: float = -0.0929, laser_y: float = -0.0007,
+        tilt_dropped=None, clear_reach=None,
+    ) -> bool:
+        """Integrate pre-deskewed base_link scan points into the dynamic 2 cm grid."""
+        degs = np.arange(360, dtype=np.int32)
+        td_reaches, td_cs, td_ss = self._tilt_clear_arrays(degs, rth, tilt_dropped, clear_reach)
+        if lx_r.size < 12 and td_reaches.size < 4:
+            return False
+        with self.lock:
+            if not self.ensure_dynamic_bounds(float(rx), float(ry)):
+                return False
+            self._integrate_deskewed_unlocked(float(rx), float(ry), float(rth), lx_r, ly_r, laser_x, laser_y, td_reaches, td_cs, td_ss)
+            return True
+
     def integrate_scan(
         self, smap: dict, ranges: list, rx: float, ry: float, rth: float,
         laser_x: float = -0.0929, laser_y: float = -0.0007,
@@ -374,6 +421,26 @@ class Remap2cmBuilder:
             if not self.initialized or not np.any(self.obs_mask):
                 return None
             return self._export_aux_unlocked(self._crop_bounds())
+
+    def export_live_meta(self):
+        """Return cached live cropped map metadata dict matching render_png(), or None if empty."""
+        with self.lock:
+            if not self.initialized or self.obs_mask is None:
+                return None
+            cached = getattr(self, "_cached_live_meta", None)
+            if cached is not None and cached[0] == self.scan_count:
+                return cached[1]
+            if not np.any(self.obs_mask):
+                return None
+            r0, r1, c0, c1 = self._crop_bounds()
+            meta = {
+                "width": int(c1 - c0),
+                "height": int(r1 - r0),
+                "resolution": round(self.res, 4),
+                "origin": [round(self.ox + c0 * self.res, 3), round(self.oy + (self.h - r1) * self.res, 3), 0.0],
+            }
+            self._cached_live_meta = (self.scan_count, meta)
+            return meta
 
     def export_live_grid(self):
         """Return cropped (raw, visited, res, ox, oy) snapshot for frontier exploration."""

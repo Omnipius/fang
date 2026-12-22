@@ -136,6 +136,11 @@ class FrontierExplorer:
             return False
         return self._reconnect_count < 6 and hasattr(self.driver, "_reconnect_manual_mapping_once")
 
+    def _mark_tracker_wide(self):
+        tr = getattr(self.driver, "_realtime_tracker", None)
+        if tr is not None:
+            tr.mark_wide_search()
+
     def _try_hot_reconnect(self) -> bool:
         if not self._reconnect_allowed():
             return False
@@ -147,6 +152,7 @@ class FrontierExplorer:
             _log(self.driver, f"Hot reconnect attempt {attempt}/3 (total={self._reconnect_count + 1}/6)")
             if self.driver._reconnect_manual_mapping_once():
                 self._reconnect_count += 1
+                self._mark_tracker_wide()
                 self._wait_initial_sensors(timeout_s=4.0)
                 return not self._stop_ev.is_set() and not getattr(self.driver, "wheel_drops", False) and bool(getattr(self.driver, "engaged", False) and getattr(self.driver, "sock", None) is not None)
         return False
@@ -298,6 +304,23 @@ class FrontierExplorer:
             else:
                 time.sleep(0.1)
 
+    def _reset_map_after_cal(self):
+        if self._stop_ev.is_set():
+            return
+        ch_lock = getattr(self.driver, "_chamfer_lock", None)
+        if ch_lock is not None:
+            with ch_lock:
+                self.driver._chamfer_scan = None
+        builder = getattr(self.driver, "_remap_2cm", None)
+        if builder is not None and hasattr(builder, "reset"):
+            builder.reset()
+        tr = getattr(self.driver, "_realtime_tracker", None)
+        if tr is not None and hasattr(tr, "reset"):
+            tr.reset()
+        if hasattr(self.driver, "_wait_fresh_scan"):
+            self.driver._wait_fresh_scan(timeout=2.0)
+        _log(self.driver, f"Reset 2 cm map post-calibration; keeping dock start_pose={self.start_pose}")
+
     def _maybe_prepare_start(self, auto_calibrate: bool):
         _log(self.driver, f"Preparing start (auto_calibrate={auto_calibrate})")
         self._wait_initial_sensors(timeout_s=4.0)
@@ -319,6 +342,7 @@ class FrontierExplorer:
             _log(self.driver, "Starting autonomous calibration")
             cal_res = cal.run_sync(self.driver, clear_stop=False)
             _log(self.driver, f"Autonomous calibration result: success={cal_res.get('success')} msg={cal_res.get('message', '')}")
+            self._reset_map_after_cal()
 
     def _record_interrupted_goal(self, gx: float, gy: float, moved_m: float):
         if not getattr(self.driver, "engaged", False) or getattr(self.driver, "sock", None) is None:

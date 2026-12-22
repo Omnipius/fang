@@ -427,7 +427,7 @@ class LocalizationMixin:
         return self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
 
     def _run_chamfer_guard_once(self, item, now_c: float):
-        ranges, ox, oy, oth, abs_vth, valid, scan_seq = item
+        ranges, ox, oy, oth, abs_vth, valid, scan_seq = item[:7]
         if self._guard_scan_too_fast(abs_vth, valid):
             return
         is_stationary = abs(float(getattr(self, "vx", 0.0))) < 0.015 and abs(float(getattr(self, "vth", 0.0))) < 0.02
@@ -457,7 +457,12 @@ class LocalizationMixin:
     def _maybe_feed_mapping_scan(self, item):
         if item and getattr(self, "mode", "") == "mapping" and getattr(self, "_remap_2cm", None) is not None:
             from driver.slam_2cm_feed import feed_zero_prior_2cm_scan
-            feed_zero_prior_2cm_scan(self, item[0], (item[1], item[2], item[3]), scan_seq=item[6])
+            try:
+                svx = item[7] if len(item) >= 9 else None
+                svth = item[8] if len(item) >= 9 else None
+                feed_zero_prior_2cm_scan(self, item[0], (item[1], item[2], item[3]), scan_seq=item[6], scan_vx=svx, scan_vth=svth)
+            except Exception as exc:
+                self.get_logger().warning(f"Mapping 2cm scan feed failed: {exc}")
 
     def _chamfer_guard_loop(self):
         """Continuous Chamfer scan-to-map tracker woken on each incoming #S scan."""

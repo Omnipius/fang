@@ -64,7 +64,7 @@ class OdometryTfMixin:
 
     def _broadcast_odom_tf(self, stamp=None):
         now = stamp if stamp is not None else self.get_clock().now().to_msg()
-        if self.mode == "nav":
+        if self.mode in ("nav", "mapping"):
             with self._tf_lock:
                 tx, ty, tyaw = self.tf_map_odom
             tf_map = TransformStamped()
@@ -189,7 +189,7 @@ class OdometryTfMixin:
 
     def tf_sync_and_idle_tick(self):
         active_conn = self.engaged or self.passive_mapping
-        if self.mode == "nav":
+        if self.mode == "nav" or (self.mode == "mapping" and getattr(self, "_remap_2cm", None) is not None):
             self._init_pose_sent = True
             self._update_amcl_from_tf()
             with self._tf_lock:
@@ -238,6 +238,7 @@ class OdometryTfMixin:
             "live_env_added_cells": int(getattr(self, "_live_env_added_cells", 0)),
             "live_env_cleared_cells": int(getattr(self, "_live_env_cleared_cells", 0)),
             "active_nav_path": list(getattr(self, "active_nav_path", [])),
+            "live_map_meta": self._remap_2cm.export_live_meta() if (self.mode == "mapping" and getattr(self, "_remap_2cm", None) is not None and hasattr(self._remap_2cm, "export_live_meta")) else None,
         }
 
     def publish_status(self):
@@ -257,6 +258,9 @@ class OdometryTfMixin:
             return
         ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
         sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
+        if self.mode == "mapping":
+            slam_off = self._get_odom_and_slam_offset()[3]
+            sox, soy, soth = self._compose_slam_odom(sox, soy, soth, slam_off)
         ax, ay = new_tx + ct * sox - st * soy, new_ty + st * sox + ct * soy
         ath = wrap_angle(new_tyaw + soth)
         lx_off, ly_off = self._laser_offset()
@@ -278,9 +282,16 @@ class OdometryTfMixin:
     ):
         """Authoritatively set map->odom TF from (x, y, yaw) and broadcast TF + #TF + scan overlay."""
         x, y, yaw = float(x), float(y), wrap_angle(float(yaw))
-        use_ox = self.odom_x if ox is None else float(ox)
-        use_oy = self.odom_y if oy is None else float(oy)
-        use_oth = self.odom_th if oth is None else float(oth)
+        if ox is None or oy is None or oth is None:
+            with self._tf_lock:
+                raw_ox, raw_oy, raw_oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
+                slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+            eff_ox, eff_oy, eff_oth = self._effective_tf_odom(raw_ox, raw_oy, raw_oth, slam_off)
+            use_ox = eff_ox if ox is None else float(ox)
+            use_oy = eff_oy if oy is None else float(oy)
+            use_oth = eff_oth if oth is None else float(oth)
+        else:
+            use_ox, use_oy, use_oth = float(ox), float(oy), float(oth)
         new_tyaw = wrap_angle(yaw - use_oth)
         ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
         new_tx = x - (ct * use_ox - st * use_oy)
@@ -293,11 +304,15 @@ class OdometryTfMixin:
         self._update_amcl_from_tf()
         self._broadcast_odom_tf()
         if self.auto_mode and self.sock:
-            self._send_line(f"#TF {new_tx:.4f} {new_ty:.4f} {new_tyaw:.4f}")
+            etx, ety, etyaw = self._effective_map_odom_tf(new_tx, new_ty, new_tyaw)
+            self._send_line(f"#TF {etx:.4f} {ety:.4f} {etyaw:.4f}")
         if reproject_scan:
             self._reproject_last_scan(x, y, yaw, new_tx, new_ty, new_tyaw)
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
+        tr = getattr(self, "_realtime_tracker", None)
+        if tr is not None and hasattr(tr, "reset"):
+            tr.reset()
         self._set_map_pose(x, y, yaw)
         return {"success": True, "message": f"Pose set to ({float(x):.2f}, {float(y):.2f}, {float(yaw):.2f})"}
 
@@ -320,7 +335,7 @@ class OdometryTfMixin:
         return {"nav2_reload_ok": ok, "result": result_code, "message": msg_txt}
 
     def is_slam_active(self) -> bool:
-        if getattr(self, "parallel_slam", False) and getattr(self, "_remap_2cm", None) is not None:
+        if getattr(self, "_remap_2cm", None) is not None:
             return True
         try:
             if not self.cli_slam_state.service_is_ready():

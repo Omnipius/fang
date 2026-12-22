@@ -154,6 +154,12 @@ async function poll() {
     const now = Date.now();
     if (st.stack_mode === 'mapping' && (now - lastMapRefresh) > 2000) {
       lastMapRefresh = now;
+      const m = await (await fetch('api/meta')).json();
+      if (m && m.width && m.height && (!meta || m.width !== meta.width || m.height !== meta.height || m.origin[0] !== meta.origin[0] || m.origin[1] !== meta.origin[1])) {
+        meta = m;
+        S = Math.max(2, Math.min(4, Math.floor(1400 / Math.max(meta.width, meta.height))));
+        if (cv.width !== meta.width * S || cv.height !== meta.height * S) { cv.width = meta.width * S; cv.height = meta.height * S; }
+      }
       refreshMapImg(buildMapUrl('t=' + now));
     } else if ((lastStackMode === 'mapping' || lastStackMode === 'remap') && st.stack_mode !== lastStackMode) {
       await loadMeta();
