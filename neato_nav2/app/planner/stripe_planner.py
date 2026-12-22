@@ -243,6 +243,33 @@ def _order_boustrophedon_cells(done_cells: list, safe_nav: np.ndarray, start_rc:
     return ordered_runs, jump_len
 
 
+def _brush_covered_cells(cleanable: np.ndarray, runs: list, res: float) -> int:
+    if not runs:
+        return 0
+    rows, cols = np.where(cleanable)
+    if len(rows) == 0:
+        return 0
+    from PIL import Image, ImageDraw
+    h, w = cleanable.shape
+    br = 0.125 / max(0.01, float(res))
+    pad = int(math.ceil(br)) + 1
+    r0, r1 = max(0, int(rows.min()) - pad), min(h, int(rows.max()) + pad + 1)
+    c0, c1 = max(0, int(cols.min()) - pad), min(w, int(cols.max()) + pad + 1)
+    im = Image.new("L", (c1 - c0, r1 - r0), 0)
+    dr = ImageDraw.Draw(im)
+    swath = max(1, int(math.floor(2.0 * br + 0.5)))
+    rad = max(0, int(round(br)))
+    for p0, p1 in runs:
+        x0, y0 = float(p0[1]) - c0, float(p0[0]) - r0
+        x1, y1 = float(p1[1]) - c0, float(p1[0]) - r0
+        dr.line([(x0, y0), (x1, y1)], fill=255, width=swath)
+        if rad > 0:
+            dr.ellipse([x0 - rad, y0 - rad, x0 + rad, y0 + rad], fill=255)
+            dr.ellipse([x1 - rad, y1 - rad, x1 + rad, y1 + rad], fill=255)
+    cov = np.array(im, dtype=np.uint8) > 127
+    return int(np.count_nonzero(cov & cleanable[r0:r1, c0:c1]))
+
+
 def _plan_stripes_for_angle(
     cleanable: np.ndarray,
     safe_nav: np.ndarray,
@@ -276,11 +303,13 @@ def _plan_stripes_for_angle(
     done_cells = _decompose_boustrophedon_cells(lane_runs, safe_nav)
     roi = (max(0, int(rows.min()) - pad), min(h - 1, int(rows.max()) + pad), max(0, int(cols.min()) - pad), min(w - 1, int(cols.max()) + pad))
     ordered_runs, jump_len = _order_boustrophedon_cells(done_cells, safe_nav, start_rc, roi)
+    swept_cells = _brush_covered_cells(cleanable, ordered_runs, r_f)
     return {
         "runs": ordered_runs, "pts": [p for pair in ordered_runs for p in pair],
         "num_runs": num_runs, "u_turns": max(0, num_runs - 1), "num_cells": len(done_cells),
         "total_len": run_len_sum + jump_len, "jump_len": jump_len,
-        "covered_cells": covered_cells, "angle_deg": round(math.degrees(math.atan2(-uy, ux)) % 180.0, 1),
+        "covered_cells": swept_cells if swept_cells > 0 else covered_cells,
+        "angle_deg": round(math.degrees(math.atan2(-uy, ux)) % 180.0, 1),
         "angles": theta,
     }
 

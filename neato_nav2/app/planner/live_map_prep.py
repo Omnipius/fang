@@ -225,12 +225,27 @@ def _collect_4conn_mask(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int) -> 
     return comp
 
 
+def _stamp_smoothed_cluster(dst: np.ndarray, comp: list, smooth_r: int) -> None:
+    h, w = dst.shape
+    ys = [p[0] for p in comp]
+    xs = [p[1] for p in comp]
+    r0, r1 = max(0, min(ys) - smooth_r), min(h, max(ys) + smooth_r + 1)
+    c0, c1 = max(0, min(xs) - smooth_r), min(w, max(xs) + smooth_r + 1)
+    sub = np.zeros((r1 - r0, c1 - c0), dtype=bool)
+    for rr, cc in comp:
+        sub[rr - r0, cc - c0] = True
+    padded = np.pad(sub, smooth_r, mode="constant", constant_values=False)
+    closed = _box_erosion(~_box_erosion(~padded, smooth_r), smooth_r)
+    dst[r0:r1, c0:c1] |= closed[smooth_r : smooth_r + (r1 - r0), smooth_r : smooth_r + (c1 - c0)]
+
+
 def _cluster_dense_legs(real_small_obs: np.ndarray, leg_edge_r: int, res: float = 0.05) -> np.ndarray:
     edge_leg_blocked = np.zeros_like(real_small_obs, dtype=bool)
     if not np.any(real_small_obs):
         return edge_leg_blocked
     leg_id = _label_leg_ids(real_small_obs)
-    close_r = cells_for_m(0.30, res, min_cells=6)
+    close_r = cells_for_m(0.14, res, min_cells=2)
+    smooth_r = cells_for_m(0.16, res, min_cells=3)
     lb_grp = _box_erosion(~_box_erosion(~(~_box_erosion(~real_small_obs, leg_edge_r)), close_r), close_r)
     vis_g = np.zeros_like(lb_grp, dtype=bool)
     gr, gc = np.where(lb_grp)
@@ -239,6 +254,5 @@ def _cluster_dense_legs(real_small_obs: np.ndarray, leg_edge_r: int, res: float 
             continue
         comp = _collect_4conn_mask(lb_grp, vis_g, r0, c0)
         if len({leg_id[rr, cc] for rr, cc in comp if leg_id[rr, cc] > 0}) >= 6:
-            for rr, cc in comp:
-                edge_leg_blocked[rr, cc] = True
+            _stamp_smoothed_cluster(edge_leg_blocked, comp, smooth_r)
     return edge_leg_blocked

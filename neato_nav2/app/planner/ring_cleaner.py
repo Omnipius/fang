@@ -67,8 +67,8 @@ def _should_collapse_step(merged: list, idx: int, mask: np.ndarray, mode: str, r
     if l1 < s or l2 < s:
         return False
     if mode == "ubump":
-        # Preserve genuine recessed cabinet/appliance corners; collapse only <=~6 cm noise notches.
-        geom_ok = e_short <= 2.1 * s and dot < 0 and min(l1, l2) <= 1.25 * s
+        # Preserve genuine recessed cabinet/appliance corners; collapse only <=~12 cm wide / 8 cm deep notches.
+        geom_ok = e_short <= 2.4 * s and dot < 0 and min(l1, l2) <= 1.6 * s
         if not (geom_ok and _line_clear_on_mask(mask, (p0[1] - 0.5, p0[0] - 0.5), (p3[1] - 0.5, p3[0] - 0.5))):
             return False
         return _grid_edge_adjacent_free(mask, p0, p3)
@@ -294,6 +294,9 @@ def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: f
     polys = _trace_boundary_polygons(mask)
     if not polys:
         return []
+    # _trace_boundary_polygons emits outer contours with negative signed world area2 and inner holes positive.
+    outer_polys = [p for p in polys if _signed_world_area2(p, is_rc=False) < 0.0]
+    polys = outer_polys if outer_polys else polys
     polys.sort(key=len, reverse=True)
     loops = []
     for poly in polys:

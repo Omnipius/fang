@@ -10,7 +10,6 @@ import numpy as np
 from PIL import Image
 
 from grid_ops import cells_for_m
-from map_layers import load_sensor_features, rasterize_bumper_overhangs
 from planner.edge_planner import (
     _annotate_edge_corners,
     _expand_kinematic_edge_waypoints,
@@ -46,7 +45,8 @@ from planner.ring_cleaner import (
     _find_edge_entry,
     _rotate_closed_loop,
 )
-from planner.stripe_planner import _choose_min_turn_stripes, _room_orthogonal_angles
+from planner.stripe_planner import _room_orthogonal_angles
+from planner.sweep_subdivider import plan_subdivided_stripes
 
 
 def _empty_plan() -> dict:
@@ -182,7 +182,8 @@ def _emit_stripe_segments(state: dict, stripe_world: list, zid: str, ctx: dict):
         if jump_cells <= 0.25:
             state["prev_rc"] = w_rc
             continue
-        s_ph = "transit_stripe" if (jump_cells > max(1.10 / max(0.01, res), 1.85 * lane_step) or not _line_clear_on_mask(safe_m, state["prev_rc"], w_rc)) else "stripe"
+        is_transit_wp = str(wpt.get("phase") or "") == "transit_stripe"
+        s_ph = "transit_stripe" if (is_transit_wp or jump_cells > max(1.10 / max(0.01, res), 1.85 * lane_step) or not _line_clear_on_mask(safe_m, state["prev_rc"], w_rc)) else "stripe"
         _emit_segment(state, state["prev_rc"], w_rc, safe_m, s_ph, zid, wi, ctx)
 
 
@@ -286,7 +287,7 @@ def _loop_perimeter_m(loop_rc: list, res: float) -> float:
 
 
 def _stamp_loops_and_runs(covered: np.ndarray, ordered_runs: list, loops: list, res: float = 0.05):
-    br = 0.125 / max(0.01, float(res))
+    br = 0.140 / max(0.01, float(res))
     for a_pt, b_pt in ordered_runs:
         _stamp_segment(covered, a_pt, b_pt, brush_r=br)
     for loop in loops:
@@ -312,8 +313,8 @@ def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanab
     covered = np.zeros((h, ctx["w"]), dtype=bool)
     angles = _room_orthogonal_angles(z["polygon"], res, ox, oy, h)
     chosen = (
-        _choose_min_turn_stripes(stripe_cleanable, ctx["safe"], z["polygon"], ctx["lane_step"], cur_rc, res, ox, oy, h, leg_blocked=ctx["leg_blocked"])
-        if np.any(stripe_cleanable) else {"runs": [], "angle_deg": 0.0, "num_runs": 0, "u_turns": 0}
+        plan_subdivided_stripes(stripe_cleanable, ctx["safe"], z["polygon"], ctx["lane_step"], cur_rc, res, ox, oy, h, leg_blocked=ctx["leg_blocked"])
+        if np.any(stripe_cleanable) else {"runs": [], "angle_deg": 0.0, "num_runs": 0, "u_turns": 0, "subzone_count": 0}
     )
     ordered_runs = list(chosen.get("runs") or [])
     _stamp_loops_and_runs(covered, ordered_runs, [z_edge] + floops, res=res)
@@ -328,7 +329,7 @@ def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanab
     if leg_probes:
         ordered_runs.extend(leg_probes)
     ctx["has_leg_probes"] = bool(leg_probes)
-    sweep_info = {"angle_deg": chosen["angle_deg"], "num_runs": chosen["num_runs"] + len(pocket_runs) + len(leg_probes), "u_turns": chosen["u_turns"] + len(pocket_runs) + len(leg_probes), "leg_probe_count": len(leg_probes)}
+    sweep_info = {"angle_deg": chosen["angle_deg"], "num_runs": chosen["num_runs"] + len(pocket_runs) + len(leg_probes), "u_turns": chosen["u_turns"] + len(pocket_runs) + len(leg_probes), "leg_probe_count": len(leg_probes), "subzone_count": int(chosen.get("subzone_count", 1))}
     z_stripe_pts = _build_stripe_pts(ordered_runs, z, ctx)
     return z_stripe_pts, sweep_info, (z_stripe_pts[-1][:2] if z_stripe_pts else cur_rc)
 
@@ -408,11 +409,6 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     keepout_obs, legs_occ = _load_keepout_and_legs(arr, static_free, keepout_pgm, display_pgm)
     env_path = live_env_pgm if live_env_pgm is not None else os.path.join(os.path.dirname(map_pgm), "map_live_plan.pgm")
     free, wall_occ, legs_occ, cleared_live = _merge_live_env(arr, static_free.copy(), arr < 100, legs_occ, env_path, res=res)
-    sf_path = os.path.join(os.path.dirname(map_pgm), "sensor_features.json")
-    if os.path.exists(sf_path):
-        feats = load_sensor_features(sf_path)
-        if feats:
-            legs_occ = legs_occ | rasterize_bumper_overhangs(feats, h, w, res, ox, oy)
     alcove_by_zid = _expand_alcoves_by_zone(cleared_live & (~static_free) & free & (~keepout_obs), list(all_zones) if all_zones else list(selected_zones), w, h, res, ox, oy)
     edge_box_r = max(1, int(math.floor((wall_offset_m / res) - 0.5)))
     leg_cells = max(1.0, max(float(leg_clearance_m), d_half_w + 0.025) / res)

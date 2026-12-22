@@ -406,6 +406,35 @@ def _expand_kinematic_stripe_waypoints(raw_stripe_wps: list, initial_yaw: float 
     return out
 
 
+def _opposite_turn_short_leg(d_yaws: list, adj_i: int, d_cur: float, leg_len: float) -> bool:
+    d_adj = d_yaws[adj_i][0]
+    return leg_len <= 0.10 and d_adj * d_cur < 0 and abs(d_adj) > 0.55 and abs(d_adj + d_cur) < 0.45
+
+
+def _far_side_alternates(wps: list, d_yaws: list, adj_i: int, step_dir: int, n_ring: int, closed: bool) -> bool:
+    if not closed and not (1 <= adj_i + step_dir <= n_ring - 2):
+        return False
+    far_i = (adj_i + step_dir) % n_ring
+    leg_len = math.hypot(wps[far_i]["x"] - wps[adj_i]["x"], wps[far_i]["y"] - wps[adj_i]["y"])
+    return _opposite_turn_short_leg(d_yaws, far_i, d_yaws[adj_i][0], leg_len)
+
+
+def _is_micro_z_jog(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool) -> bool:
+    p_prev, p_cur, p_next = wps[(i - 1) % n_ring], wps[i], wps[(i + 1) % n_ring]
+    l_in = math.hypot(p_cur["x"] - p_prev["x"], p_cur["y"] - p_prev["y"])
+    l_out = math.hypot(p_next["x"] - p_cur["x"], p_next["y"] - p_cur["y"])
+    if min(l_in, l_out) > 0.08:
+        return False
+    d_cur = d_yaws[i][0]
+    prev_ok = (closed or i >= 2) and _opposite_turn_short_leg(d_yaws, (i - 1) % n_ring, d_cur, l_in)
+    next_ok = (closed or i + 1 < n_ring - 1) and _opposite_turn_short_leg(d_yaws, (i + 1) % n_ring, d_cur, l_out)
+    # Require an isolated opposite-turn pair on BOTH sides; never suppress alternating staircase corners.
+    if prev_ok == next_ok:
+        return False
+    adj_i, step_dir = ((i - 1) % n_ring, -1) if prev_ok else ((i + 1) % n_ring, 1)
+    return not _far_side_alternates(wps, d_yaws, adj_i, step_dir, n_ring, closed)
+
+
 def _annotate_edge_corners(
     wps: list,
     inside_backup_m: float,
@@ -427,6 +456,8 @@ def _annotate_edge_corners(
     for i in range(0 if closed else 1, n_ring):
         d_yaw, yaw_out = d_yaws[i]
         p_cur = wps[i]
+        if abs(d_yaw) > 0.55 and _is_micro_z_jog(wps, d_yaws, i, n_ring, closed):
+            continue
         if d_yaw > 0.55:
             p_cur.update({"corner": "inside", "next_yaw": round(yaw_out, 3), "backup_m": float(inside_backup_m)})
         elif d_yaw < -0.55:

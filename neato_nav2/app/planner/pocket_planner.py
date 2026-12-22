@@ -10,7 +10,6 @@ import numpy as np
 from grid_ops import area_cells_for_m2, cells_for_m
 from planner.grid_routing import (
     _dijkstra_dist_map,
-    _disk_dilation,
     _distance_from_obstacles,
     _route_on_mask,
 )
@@ -195,8 +194,8 @@ def _plan_pocket_stripes(
     start_rc: tuple,
     res: float = 0.05,
 ) -> list:
-    """Add PCA/orthogonal & curved-corridor sweeps for >=0.02 m^2 pockets and between-furniture aisles."""
-    min_comp = area_cells_for_m2(0.02, res, min_cells=8)
+    """Add PCA/orthogonal & curved-corridor sweeps for >=0.06 m^2 pockets and between-furniture aisles."""
+    min_comp = area_cells_for_m2(0.06, res, min_cells=12)
     if int(np.count_nonzero(rem_uncov)) < min_comp or not angles:
         return []
     h, w = rem_uncov.shape
@@ -221,6 +220,36 @@ def _plan_pocket_stripes(
     return _order_pairs_dijkstra(picked, safe_nav, start_rc, roi)
 
 
+def _group_uncovered_subruns(unc_idx, max_gap: int) -> list:
+    if len(unc_idx) == 0:
+        return []
+    groups = []
+    s = int(unc_idx[0])
+    p = s
+    for raw_v in unc_idx[1:]:
+        v = int(raw_v)
+        if v - p <= max_gap + 1:
+            p = v
+        else:
+            groups.append((s, p))
+            s = p = v
+    groups.append((s, p))
+    return groups
+
+
+def _eval_leg_subrun(rr_seg, cc_seg, i0_raw, i1_raw, uncovered, leg_dist, min_unc, min_leg_d, pad_cells: int = 2):
+    rr_raw, cc_raw = rr_seg[i0_raw : i1_raw + 1], cc_seg[i0_raw : i1_raw + 1]
+    raw_unc = int(np.count_nonzero(uncovered[rr_raw, cc_raw]))
+    if raw_unc < min_unc or (raw_unc / float(max(1, len(rr_raw)))) < 0.50:
+        return None
+    i0, i1 = max(0, i0_raw - pad_cells), min(len(rr_seg) - 1, i1_raw + pad_cells)
+    rr_sub, cc_sub = rr_seg[i0 : i1 + 1], cc_seg[i0 : i1 + 1]
+    if i1 - i0 < min_unc or float(np.min(leg_dist[rr_sub, cc_sub])) < min_leg_d:
+        return None
+    score = raw_unc * (1.0 + 0.30 * min(6.0, float(np.mean(leg_dist[rr_sub, cc_sub])))) + 0.15 * len(rr_sub)
+    return {"score": score, "p0": (float(rr_sub[0]), float(cc_sub[0])), "p1": (float(rr_sub[-1]), float(cc_sub[-1])), "rr": rr_sub, "cc": cc_sub}
+
+
 def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_dist: np.ndarray, th: float, res: float = 0.05) -> list:
     h, w = target_space.shape
     rows, cols = np.where(target_space)
@@ -230,6 +259,8 @@ def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_di
     min_run = max(3, cells_for_m(0.20, r_f))
     min_unc = max(2, cells_for_m(0.15, r_f))
     min_leg_d = max(2.2, 0.165 / r_f)
+    max_gap = cells_for_m(0.06, r_f, min_cells=1)
+    pad_cells = cells_for_m(0.04, r_f, min_cells=1)
     ux, uy = math.cos(th), math.sin(th)
     vx, vy = -uy, ux
     u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
@@ -243,14 +274,10 @@ def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_di
         for a, b in _extract_runs(line, min_cells=min_run):
             rr_seg, cc_seg = rs[a : b + 1], cs[a : b + 1]
             unc_idx = np.where(uncovered[rr_seg, cc_seg])[0]
-            if len(unc_idx) < min_unc:
-                continue
-            i0, i1 = max(0, int(unc_idx[0]) - 2), min(len(rr_seg) - 1, int(unc_idx[-1]) + 2)
-            rr_sub, cc_sub = rr_seg[i0 : i1 + 1], cc_seg[i0 : i1 + 1]
-            if i1 - i0 < min_unc or float(np.min(leg_dist[rr_sub, cc_sub])) < min_leg_d:
-                continue
-            score = len(unc_idx) * (1.0 + 0.30 * min(6.0, float(np.mean(leg_dist[rr_sub, cc_sub])))) + 0.15 * len(rr_sub)
-            cands.append({"score": score, "p0": (float(rr_sub[0]), float(cc_sub[0])), "p1": (float(rr_sub[-1]), float(cc_sub[-1])), "rr": rr_sub, "cc": cc_sub})
+            for g0, g1 in _group_uncovered_subruns(unc_idx, max_gap):
+                cand = _eval_leg_subrun(rr_seg, cc_seg, g0, g1, uncovered, leg_dist, min_unc, min_leg_d, pad_cells=pad_cells)
+                if cand is not None:
+                    cands.append(cand)
     return cands
 
 
@@ -267,23 +294,23 @@ def _plan_leg_maze_probes(
     r_f = max(0.01, float(res))
     if int(np.count_nonzero(legs_occ & z_mask)) < area_cells_for_m2(0.02, r_f, min_cells=8):
         return []
-    target_space = safe_leg & z_mask
-    uncovered = target_space & (_disk_dilation(legs_occ, 0.35 / r_f) & z_mask) & (~covered)
-    if int(np.count_nonzero(uncovered)) < area_cells_for_m2(0.025, r_f, min_cells=10):
-        return []
     h, w = safe_leg.shape
     zr, zc = np.where(z_mask)
     pad = cells_for_m(0.70, r_f, min_cells=14)
     roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
-    leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=0.50 / r_f)
+    leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=0.55 / r_f)
+    target_space = safe_leg & z_mask & (leg_dist < 0.50 / r_f)
+    uncovered = target_space & (leg_dist <= 0.35 / r_f) & (~covered)
+    if int(np.count_nonzero(uncovered)) < area_cells_for_m2(0.025, r_f, min_cells=10):
+        return []
     cands = [c for th in angles for c in _score_leg_corridors(target_space, uncovered, leg_dist, th, res=r_f)]
     if not cands:
         return []
     cands.sort(key=lambda c: c["score"], reverse=True)
     cur_covered, picked = covered.copy(), []
-    min_gain = cells_for_m(0.20, r_f, min_cells=4)
+    min_gain = cells_for_m(0.24, r_f, min_cells=5)
     for c in cands:
-        if len(picked) >= 12:
+        if len(picked) >= 6:
             break
         if int(np.count_nonzero(uncovered[c["rr"], c["cc"]] & (~cur_covered[c["rr"], c["cc"]]))) < min_gain:
             continue
