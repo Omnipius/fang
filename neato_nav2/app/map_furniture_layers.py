@@ -132,13 +132,28 @@ def _is_snapped_rect(area_m2: float, aspect: float, fill: float, vis_in: bool, c
     return _has_rect_support(fill, corners, edge_cov)
 
 
-def _is_open_shelf(snapped: bool, inner_free_frac: float, rec_occ: int, aspect: float, corners: int, res: float) -> bool:
-    min_rec_occ = max(4, int(round(0.002 / (res * res))))
-    if not snapped or rec_occ < min_rec_occ:
+def _core50_metrics(raw_arr: np.ndarray, bbox: tuple) -> tuple:
+    """Return (connected_occ_count, free_frac) strictly inside the central 50% core."""
+    by0, by1, bx0, bx1 = bbox
+    dy = max(2, (by1 - by0 + 1) // 4)
+    dx = max(2, (bx1 - bx0 + 1) // 4)
+    if (by1 - by0) <= 2 * dy or (bx1 - bx0) <= 2 * dx:
+        return 0, 0.0
+    sub = raw_arr[by0 + dy : by1 - dy + 1, bx0 + dx : bx1 - dx + 1]
+    sub_occ = sub < 100
+    free_frac = float(np.count_nonzero(sub >= 230)) / float(max(1, sub.size))
+    if not np.any(sub_occ):
+        return 0, free_frac
+    p = np.pad(sub_occ.astype(np.uint8), 1, mode="constant", constant_values=0)
+    n8 = p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:] + p[1:-1, :-2] + p[1:-1, 2:] + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    return int(np.count_nonzero(sub_occ & (n8 > 0))), free_frac
+
+
+def _is_open_shelf(snapped: bool, core_occ: int, core_free: float, res: float) -> bool:
+    if not snapped:
         return False
-    if inner_free_frac >= 0.03:
-        return True
-    return aspect >= 1.15 or corners >= 3
+    min_core_occ = max(4, int(round(0.0015 / (res * res))))
+    return core_occ >= min_core_occ or core_free >= 0.05
 
 
 def regularize_interior_island(
@@ -161,7 +176,7 @@ def regularize_interior_island(
     edge_cov = _edge_coverage(raw_occ | core, bbox, max(1, int(round(0.04 / res))))
     q_max = max(1, min(by1 - by0 + 1, bx1 - bx0 + 1) // 3)
     corners = _corner_hits(raw_occ, bbox, max(1, min(q_max, int(round(0.14 / res)))))
-    inner_free_frac, rec_occ, vis_in = _inner_metrics(raw_arr, bbox, res, visited_mask)
+    _inner_free_frac, _rec_occ, vis_in = _inner_metrics(raw_arr, bbox, res, visited_mask)
     snapped = _is_snapped_rect(h_m * w_m, aspect, fill, vis_in, corners, edge_cov)
     if snapped:
         bbox = _extend_grazed_side(bbox, edge_cov, raw_occ & (~core), res, visited_mask)
@@ -170,7 +185,8 @@ def regularize_interior_island(
         nav_mask[by0 : by1 + 1, bx0 : bx1 + 1] = True
     else:
         nav_mask = core
-    is_shelf = _is_open_shelf(snapped, inner_free_frac, rec_occ, aspect, corners, res)
+    core_occ, core_free = _core50_metrics(raw_arr, bbox)
+    is_shelf = _is_open_shelf(snapped, core_occ, core_free, res)
     return {"nav_mask": nav_mask, "raw_core": core, "bbox": bbox, "snapped_rect": snapped, "is_overhang_shelf": is_shelf}
 
 
@@ -233,7 +249,7 @@ def _stamp_solid_rect_layers(lidar_arr: np.ndarray, ir_arr: np.ndarray, bbox: tu
     _stamp_rect_perim(lidar_arr, bbox, 0)
     _clear_ir_agrees(ir_arr, bbox)
     for rr, cc in _bbox_perim(bbox):
-        if ir_arr[rr, cc] == IR_UNOBSERVED:
+        if ir_arr[rr, cc] in (IR_UNOBSERVED, IR_CLOSER_LOW):
             ir_arr[rr, cc] = IR_AGREES
 
 
@@ -245,17 +261,9 @@ def _layers_valid(raw_arr, nav_arr, lidar_arr, ir_arr) -> bool:
 
 
 def _has_interior_raw_occ(raw_arr: np.ndarray, bbox: tuple, res: float) -> bool:
-    by0, by1, bx0, bx1 = bbox
-    inset = max(2, int(round(0.06 / res)))
-    if (by1 - by0) <= 2 * inset or (bx1 - bx0) <= 2 * inset:
-        return False
-    sub_occ = raw_arr[by0 + inset : by1 - inset + 1, bx0 + inset : bx1 - inset + 1] < 100
-    if not np.any(sub_occ):
-        return False
-    p = np.pad(sub_occ.astype(np.uint8), 1, mode="constant", constant_values=0)
-    n8 = p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:] + p[1:-1, :-2] + p[1:-1, 2:] + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
-    min_occ = max(4, int(round(0.002 / (res * res))))
-    return int(np.count_nonzero(sub_occ & (n8 > 0))) >= min_occ
+    core_occ, _core_free = _core50_metrics(raw_arr, bbox)
+    min_occ = max(4, int(round(0.0015 / (res * res))))
+    return core_occ >= min_occ
 
 
 def _apply_single_island(info: dict, raw_arr: np.ndarray, nav_arr: np.ndarray, lidar_arr: np.ndarray, ir_arr: np.ndarray, disp, res: float):

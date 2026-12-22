@@ -24,13 +24,7 @@ from driver.map_persistence import (
 )
 from map_cardinal_align import align_raw_map_cardinal
 from map_cleaner import reconstruct_multilayer_maps
-from map_layers import (
-    _mirror_to_ha,
-    clear_aux_layers,
-    load_sensor_features,
-    rebuild_layers_from_clean,
-    save_sensor_features,
-)
+from map_layers import _mirror_to_ha, clear_aux_layers, load_sensor_features, rasterize_bumper_overhangs, rebuild_layers_from_clean, save_sensor_features
 
 
 class MappingControllerMixin:
@@ -412,13 +406,22 @@ class MappingControllerMixin:
         dock = list(al["dock_pose"])
         return al["raw"], res, al["ox"], al["oy"], al["w"], al["h"], c_occ, al["aux_layers"], float(al["angle_deg"]), rot, dock
 
+    def _with_bumper_aux(self, aux_layers, h: int, w: int, res: float, ox: float, oy: float, aligned_rot: bool):
+        if aligned_rot or getattr(self, "mode", "") == "mapping":
+            return aux_layers
+        feats = load_sensor_features("/data/maps/sensor_features.json")
+        if not any(f.get("kind") == "bumper_overhang" for f in feats):
+            return aux_layers
+        return {**(aux_layers or {}), "bumper_mask": rasterize_bumper_overhangs(feats, h, w, res, ox, oy, min_hits=2)}
+
     def _save_mapping_locked(self) -> dict:
         exported, close_occ, aux_layers, err = self._export_mapping_source()
         if exported is None:
             return {"success": False, "message": f"{err} — let the robot scan more before saving"}
         raw_arr, w, h, res, ox, oy = exported
         raw_arr, res, ox, oy, w, h, close_occ, aux_layers, cardinal_deg, aligned_rot, aligned_dock = self._align_if_mapping(raw_arr, res, ox, oy, w, h, close_occ, aux_layers)
-        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=aux_layers)
+        aux_rec = self._with_bumper_aux(aux_layers, h, w, res, ox, oy, aligned_rot)
+        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=aux_rec)
         cleaned_arr, display_arr, clean_stats = rec["nav"], rec["display"], rec["stats"]
         yaml_text = (
             f"image: map.pgm\nmode: trinary\nresolution: {res}\n"

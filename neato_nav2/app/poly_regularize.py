@@ -6,6 +6,8 @@ import math
 
 import numpy as np
 
+from poly_straighten import straighten_cardinal_wall_runs
+
 
 def _collect_boundary_edges(mask: np.ndarray) -> dict:
     h, w = mask.shape
@@ -417,5 +419,6 @@ def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, r
         pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
         pts = _collapse_short_cardinal_blips(pts, res)
         pts = _flatten_1px_wall_steps(pts, res)
+        pts = straighten_cardinal_wall_runs(pts, res, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
         pts = _snap_hv(_collapse_short_cardinal_blips(pts, res), tol_deg, res)
     return [(int(round(x)), int(round(y))) for x, y in pts]
