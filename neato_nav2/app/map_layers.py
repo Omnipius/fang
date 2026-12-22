@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Separate Navigation, LIDAR, and IR map layers backed by world-meter sensor_features.json."""
+"""Separate Navigation, LIDAR, and IR map layers backed by world-meter sensor_features.json.
+
+Confirmed bumper_overhang features are baked directly into map.pgm during map rebuilding
+and live env updates so map.pgm remains the single source of truth for coverage planning.
+"""
 
 from datetime import datetime, timezone
 import json

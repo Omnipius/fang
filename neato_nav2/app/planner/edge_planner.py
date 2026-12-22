@@ -220,26 +220,35 @@ def _corner_yaws(work_wps: list, i: int) -> tuple:
     return yaw_in, yaw_out, l_in, l_out
 
 
-def _start_closed_loop_mid_edge(work_wps: list, ctx: dict = None) -> list:
+def _edge_entry_cand(ring: list, idx: int, n: int, ctx: dict, ref_xy: tuple):
+    a, b = ring[idx], ring[(idx + 1) % n]
+    dx, dy = float(b["x"]) - float(a["x"]), float(b["y"]) - float(a["y"])
+    length = math.hypot(dx, dy)
+    if length < 0.12:
+        return None
+    off = min(0.5 * length, 0.28)
+    t = (off / length) if idx == 0 else (1.0 - off / length)
+    mx, my = round(float(a["x"]) + t * dx, 3), round(float(a["y"]) + t * dy, 3)
+    if ctx is not None and not _in_edge_safe(mx, my, ctx):
+        return None
+    if ref_xy is not None:
+        score = math.hypot(mx - ref_xy[0], my - ref_xy[1]) + (0.5 if length < 0.36 else 0.0)
+    else:
+        score = -length
+    return (score, idx, mx, my, round(math.atan2(dy, dx), 3))
+
+
+def _start_closed_loop_mid_edge(work_wps: list, ctx: dict = None, ref_xy: tuple = None) -> list:
     if len(work_wps) < 4 or not work_wps[0].get("corner"):
         return work_wps
-    ring = work_wps[:-1]
-    # Pick the longer edge adjacent to vertex 0 to preserve nearest-to-robot entry.
-    n = len(ring)
-    adj_edges = [n - 1, 0]
-    best_i = max(adj_edges, key=lambda i: math.hypot(ring[(i + 1) % n]["x"] - ring[i]["x"], ring[(i + 1) % n]["y"] - ring[i]["y"]))
-    a, b = ring[best_i], ring[(best_i + 1) % n]
-    mx, my = round(0.5 * (float(a["x"]) + float(b["x"])), 3), round(0.5 * (float(a["y"]) + float(b["y"])), 3)
-    if ctx is not None and not _in_edge_safe(mx, my, ctx):
+    ring, n = work_wps[:-1], len(work_wps) - 1
+    cands = [c for idx in (n - 1, 0) if (c := _edge_entry_cand(ring, idx, n, ctx, ref_xy)) is not None]
+    if not cands:
         return work_wps
-    yaw_ab = round(math.atan2(b["y"] - a["y"], b["x"] - a["x"]), 3)
-    mid = {
-        "x": mx, "y": my, "yaw": yaw_ab,
-        "zone_id": a["zone_id"], "zone_name": a["zone_name"],
-        "phase": a.get("phase", "edge"), "action": "drive",
-    }
-    rotated = ring[best_i + 1 :] + ring[: best_i + 1]
-    return [mid] + rotated + [dict(mid)]
+    _score, best_i, mx, my, yaw_ab = min(cands, key=lambda c: c[0])
+    a = ring[best_i]
+    mid = {"x": mx, "y": my, "yaw": yaw_ab, "zone_id": a["zone_id"], "zone_name": a["zone_name"], "phase": a.get("phase", "edge"), "action": "drive"}
+    return [mid] + ring[best_i + 1 :] + ring[: best_i + 1] + [dict(mid)]
 
 
 def _close_expanded_loop(expanded: list, p_close: dict, yaw0: float, ctx: dict):
@@ -260,6 +269,7 @@ def _expand_kinematic_edge_waypoints(
     h: int,
     w: int,
     kin: dict,
+    ref_xy: tuple = None,
 ) -> list:
     """Expand an edge corner ring into explicit drive/reverse/rotate/reengage kinematic waypoints."""
     if len(raw_wps) < 2:
@@ -272,7 +282,7 @@ def _expand_kinematic_edge_waypoints(
         "d_rear_r": float(kin.get("d_rear_r", NEATO_REAR_R)),
     }
     closed = math.hypot(raw_wps[0]["x"] - raw_wps[-1]["x"], raw_wps[0]["y"] - raw_wps[-1]["y"]) < 0.08
-    work_wps = _start_closed_loop_mid_edge([dict(wp) for wp in raw_wps], ctx=ctx) if closed else [dict(wp) for wp in raw_wps]
+    work_wps = _start_closed_loop_mid_edge([dict(wp) for wp in raw_wps], ctx=ctx, ref_xy=ref_xy) if closed else [dict(wp) for wp in raw_wps]
     yaw0 = math.atan2(work_wps[1]["y"] - work_wps[0]["y"], work_wps[1]["x"] - work_wps[0]["x"])
     expanded = [_mk_edge_wp(work_wps[0], work_wps[0]["x"], work_wps[0]["y"], yaw0, "edge", "drive", ctx)]
     end_idx = len(work_wps) - 1 if closed else len(work_wps)

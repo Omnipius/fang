@@ -17,12 +17,14 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from coverage_planner import plan_coverage
-from planner.edge_planner import _annotate_edge_corners
+from planner.edge_planner import _annotate_edge_corners, _start_closed_loop_mid_edge
+from planner.grid_routing import _line_clear_on_mask
 from planner.plan_builder import _emit_stripe_segments
 from planner.pocket_planner import _plan_leg_maze_probes
 from planner.ring_cleaner import _extract_edge_loops
-from planner.stripe_planner import _choose_min_turn_stripes
-from planner.sweep_subdivider import plan_subdivided_stripes
+from planner.stripe_planner import _choose_min_turn_stripes, _compute_lane_v_vals
+from planner.sweep_subdivider import _held_karp_subzone_order, _routed_jump_cells, _structural_split_mask, _subzone_dmap, plan_subdivided_stripes
+from planner.zone_order import order_zones_optimal
 
 
 class PlanCleanlinessTests(unittest.TestCase):
@@ -164,6 +166,127 @@ class PlanCleanlinessTests(unittest.TestCase):
         phases = [s[2] for s in state["segments"]]
         self.assertEqual(phases, ["transit_stripe", "stripe"])
         self.assertGreater(state["transit_len"], 0.4)
+
+    def test_order_zones_optimal_visits_branch_before_continuing(self):
+        h, w, res = 120, 120, 0.05
+        nav = np.zeros((h, w), dtype=bool)
+        # Vertical hallway connecting entryway (south) to dining/kitchen (east) and powder (west branch).
+        nav[70:110, 45:65] = True   # entryway
+        nav[25:75, 48:62] = True    # hallway
+        nav[22:42, 15:52] = True    # powder room (dead-end west branch)
+        nav[25:60, 60:90] = True    # dining room (slightly closer to hallway entry than powder)
+        nav[15:55, 88:112] = True   # kitchen
+        zones = [
+            {"id": "entryway", "name": "Entryway", "polygon": [[2.2, 0.5], [3.3, 0.5], [3.3, 2.5], [2.2, 2.5]]},
+            {"id": "hallway", "name": "Hallway", "polygon": [[2.35, 2.25], [3.15, 2.25], [3.15, 4.75], [2.35, 4.75]]},
+            {"id": "dining_room", "name": "Dining", "polygon": [[3.0, 3.0], [4.55, 3.0], [4.55, 4.75], [3.0, 4.75]]},
+            {"id": "powder_room", "name": "Powder", "polygon": [[0.7, 3.9], [2.5, 3.9], [2.5, 4.9], [0.7, 4.9]]},
+            {"id": "kitchen", "name": "Kitchen", "polygon": [[4.4, 3.25], [5.65, 3.25], [5.65, 5.25], [4.4, 5.25]]},
+        ]
+        ctx = {"h": h, "w": w, "res": res, "ox": 0.0, "oy": 0.0, "alcove_by_zid": {}, "zone_masks": {}}
+        ordered, reps = order_zones_optimal(zones, nav, nav, ctx, start_rc=(105, 55))
+        ids = [z["id"] for z in ordered]
+        self.assertEqual(ids, ["entryway", "hallway", "powder_room", "dining_room", "kitchen"])
+        self.assertEqual(len(reps), len(zones))
+
+    def test_start_closed_loop_mid_edge_prefers_boundary_near_ref(self):
+        pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 4.0), (0.0, 4.0), (0.0, 0.0)]
+        wps = [{"x": x, "y": y, "yaw": 0.0, "zone_id": "hall", "zone_name": "Hall", "phase": "edge", "corner": "inside"} for x, y in pts]
+        rot = _start_closed_loop_mid_edge(wps, ctx=None, ref_xy=(0.5, -0.05))
+        self.assertAlmostEqual(rot[0]["y"], 0.0, places=2)
+        self.assertLessEqual(abs(rot[0]["x"] - 0.5), 0.35)
+
+    def test_hallway_alcove_subdivides_to_cut_turns(self):
+        res = 0.02
+        h, w = 260, 120
+        mask = np.zeros((h, w), dtype=bool)
+        # Main vertical hallway (0.48 m x 4.4 m) + narrow NW alcove (1.0 m x 0.34 m).
+        mask[20:240, 70:94] = True
+        mask[20:37, 20:94] = True
+        poly = [[0.4, 4.4], [1.88, 4.4], [1.88, 0.4], [1.4, 0.4], [1.4, 4.06], [0.4, 4.06]]
+        whole = _choose_min_turn_stripes(mask, mask, poly, 12, (230, 82), res, 0.0, 0.0, h)
+        sub = plan_subdivided_stripes(mask, mask, poly, 12, (230, 82), res, 0.0, 0.0, h, safe_walls=mask)
+        self.assertGreaterEqual(sub["subzone_count"], 2)
+        self.assertLess(sub["u_turns"], whole["u_turns"])
+        self.assertGreaterEqual(sub["covered_cells"], 0.96 * whole["covered_cells"])
+
+    def test_leg_diversion_bridges_isolated_leg_not_solid_wall(self):
+        res = 0.02
+        h, w = 80, 240
+        safe_walls = np.zeros((h, w), dtype=bool)
+        safe_walls[10:70, 10:230] = True
+        leg_blocked = np.zeros((h, w), dtype=bool)
+        leg_blocked[32:48, 114:126] = True  # isolated leg blocking center lane
+        safe_nav = safe_walls & (~leg_blocked)
+        poly = [[0.2, 0.2], [4.6, 0.2], [4.6, 1.4], [0.2, 1.4]]
+
+        bridged = _choose_min_turn_stripes(safe_nav, safe_nav, poly, 12, (40, 20), res, 0.0, 0.0, h, leg_blocked=leg_blocked, safe_walls=safe_walls)
+        self.assertTrue(any(len(run) >= 3 for run in bridged["runs"]), "Expected polyline diversion around isolated leg")
+        for run in bridged["runs"]:
+            for pr, pc in run:
+                self.assertTrue(bool(safe_nav[int(round(pr)), int(round(pc))]))
+            for a_pt, b_pt in zip(run[:-1], run[1:]):
+                self.assertTrue(_line_clear_on_mask(safe_nav, a_pt, b_pt), f"Segment clipped leg_blocked: {a_pt}->{b_pt}")
+
+        # Solid wall across the corridor must NOT be bridged as a leg diversion.
+        solid_walls = safe_walls.copy()
+        solid_walls[:, 114:126] = False
+        solid_nav = solid_walls.copy()
+        blocked = _choose_min_turn_stripes(solid_nav, solid_nav, poly, 12, (40, 20), res, 0.0, 0.0, h, leg_blocked=leg_blocked, safe_walls=solid_walls)
+        self.assertTrue(all(len(run) == 2 for run in blocked["runs"]), "Must not bridge across solid divider/wall")
+
+    def test_held_karp_parity_lane_spacing_structural_mask_and_leg_fallback(self):
+        # 1. Held-Karp excludes d_start[first] from jump_len (matches greedy & whole cost parity).
+        nav = np.ones((80, 120), dtype=bool)
+        rl = [[((40.0, 80.0), (40.0, 100.0))], [((41.0, 80.0), (41.0, 100.0))]]
+        _runs, _dist_m, jump_cells = _held_karp_subzone_order(rl, nav, start_rc=(40, 10), exit_rc=None, roi=(0, 79, 0, 119), res=0.02)
+        self.assertLessEqual(jump_cells, 1.5, f"d_start leaked into jump_len: {jump_cells}")
+
+        # 2. _compute_lane_v_vals returns 1 centered lane for span in (0.85, 1.0] * lane_step.
+        self.assertEqual(len(_compute_lane_v_vals(0.0, 11.4, lane_step=12)), 1)
+        self.assertEqual(len(_compute_lane_v_vals(0.0, 16.0, lane_step=12)), 2)
+
+        # 3. _structural_split_mask plugs enclosed interior holes, NOT wall-adjacent perimeter legs.
+        sc = np.zeros((60, 60), dtype=bool)
+        sc[10:50, 10:50] = True
+        sc[26:32, 26:32] = False  # enclosed interior hole
+        sw = np.zeros((60, 60), dtype=bool)
+        sw[4:56, 4:56] = True
+        lb = np.zeros((60, 60), dtype=bool)
+        lb[26:32, 26:32] = True
+        lb[10:14, 6:12] = True    # touches perimeter exterior
+        sm = _structural_split_mask(sc, lb, sw, res=0.02)
+        self.assertTrue(bool(sm[29, 29]))
+        self.assertFalse(bool(sm[12, 8]))
+
+        # 4. zone_order falls back to safe_leg when a zone has no edge_safe cells.
+        edge_safe = np.zeros((60, 80), dtype=bool)
+        edge_safe[10:50, 5:35] = True
+        safe_leg = np.zeros((60, 80), dtype=bool)
+        safe_leg[10:50, 5:75] = True
+        zs = [
+            {"id": "a", "name": "A", "polygon": [[0.2, 0.2], [1.6, 0.2], [1.6, 2.2], [0.2, 2.2]]},
+            {"id": "b", "name": "B", "polygon": [[2.0, 0.2], [3.6, 0.2], [3.6, 2.2], [2.0, 2.2]]},
+        ]
+        ctx = {"h": 60, "w": 80, "res": 0.05, "ox": 0.0, "oy": 0.0, "alcove_by_zid": {}, "zone_masks": {}}
+        ordered, _reps = order_zones_optimal(zs, edge_safe, safe_leg, ctx, start_rc=(30, 15))
+        self.assertEqual([z["id"] for z in ordered], ["a", "b"])
+
+    def test_subzone_dmap_fast_fallback_and_routed_jump_cells(self):
+        import math
+        # Disconnected pocket at 1 cm/px uses downsampled fallback cleanly.
+        m = np.zeros((100, 100), dtype=bool)
+        m[10:40, 10:40] = True
+        m[60:90, 60:90] = True
+        dmap = _subzone_dmap(m, (20, 20), (0, 45, 0, 45), {(75, 75)}, res=0.01)
+        self.assertTrue(math.isfinite(float(dmap[30, 30])))
+        self.assertFalse(math.isfinite(float(dmap[75, 75])))
+
+        # Obstacle-aware jump distance strictly exceeds Euclidean when a wall intervenes.
+        wmask = np.ones((60, 60), dtype=bool)
+        wmask[10:50, 28:32] = False
+        jd = _routed_jump_cells(wmask, (30.0, 15.0), (30.0, 45.0))
+        self.assertGreater(jd, math.hypot(0.0, 30.0) + 10.0)
 
 
 if __name__ == "__main__":
