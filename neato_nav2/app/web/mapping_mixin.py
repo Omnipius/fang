@@ -12,10 +12,10 @@ from web.config import DRIVER_URL, KEEPOUT_PGM, KEEPOUT_YAML, MAP_PGM, load_map_
 class MappingManagerMixin:
     """Supervises slam_toolbox standalone mapping and parallel quiet remap stacks."""
 
-    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0) -> dict:
+    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0, auto_save: bool = True, auto_calibrate: bool = False) -> dict:
         if self.is_running():
             self.stop_stack()
-        self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run})...")
+        self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run}, auto_cal={auto_calibrate})...")
         with self._proc_lock:
             self.proc = subprocess.Popen(["ros2", "launch", "/app/mapping_launch.py"], start_new_session=True)
         with self._state_lock:
@@ -30,7 +30,8 @@ class MappingManagerMixin:
                 return {"success": False, "message": f"slam_toolbox timed out becoming active ({timeout_s:.0f}s)"}
             self.stack_mode = "standby"
             return {"success": False, "message": "Mapping stack exited during startup"}
-        res = self.call_driver("POST", "/internal/mapping/start", {"mode": str(mode), "dry_run": bool(dry_run)}, timeout=25.0)
+        payload = {"mode": str(mode), "dry_run": bool(dry_run), "auto_save": bool(auto_save), "auto_calibrate": bool(auto_calibrate)}
+        res = self.call_driver("POST", "/internal/mapping/start", payload, timeout=25.0)
         if not res.get("success"):
             self.stop_stack()
             return res

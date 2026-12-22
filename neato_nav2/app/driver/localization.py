@@ -450,6 +450,11 @@ class LocalizationMixin:
             self._handle_guard_accepted(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c) if res.get("accept") else self._update_drift_streak(res, pending_rec)
             self._maybe_guard_update_live_env(smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c, scan_seq=scan_seq)
 
+    def _maybe_feed_mapping_scan(self, item):
+        if item and getattr(self, "mode", "") == "mapping" and getattr(self, "_remap_2cm", None) is not None:
+            from driver.slam_2cm_feed import feed_zero_prior_2cm_scan
+            feed_zero_prior_2cm_scan(self, item[0], (item[1], item[2], item[3]), scan_seq=item[6])
+
     def _chamfer_guard_loop(self):
         """Continuous Chamfer scan-to-map tracker woken on each incoming #S scan."""
         stop_ev = getattr(self, "_shutdown_ev", None)
@@ -460,7 +465,8 @@ class LocalizationMixin:
                 break
             if not self._guard_should_run():
                 with self._chamfer_lock:
-                    self._chamfer_scan = None
+                    item, self._chamfer_scan = self._chamfer_scan, None
+                self._maybe_feed_mapping_scan(item)
                 continue
             with self._chamfer_lock:
                 item, self._chamfer_scan = self._chamfer_scan, None

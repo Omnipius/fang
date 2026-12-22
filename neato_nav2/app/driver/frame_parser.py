@@ -211,12 +211,14 @@ class FrameParserMixin:
         return dt
 
     def _scan_hdr_tilt(self, hp: list) -> tuple:
+        kin = getattr(self, "kinematics", None) or {}
+        pz, rz = float(kin.get("imu_pitch_zero_deg", 0.0)), float(kin.get("imu_roll_zero_deg", 0.0))
         if len(hp) >= 6:
             try:
-                return float(hp[4]), float(hp[5])
+                return float(hp[4]) - pz, float(hp[5]) - rz
             except ValueError:
                 pass
-        return float(getattr(self, "tilt_pitch_deg", 0.0)), float(getattr(self, "tilt_roll_deg", 0.0))
+        return float(getattr(self, "tilt_pitch_deg", 0.0)) - pz, float(getattr(self, "tilt_roll_deg", 0.0)) - rz
 
     def _log_tilt_filtered(self, pitch_deg: float, roll_deg: float, dropped_cnt: int, valid: int, now_m: float):
         if dropped_cnt <= 0:

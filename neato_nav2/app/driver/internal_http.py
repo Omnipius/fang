@@ -49,6 +49,12 @@ def _handle_get(node, path: str, query: str = ""):
     if path == "/internal/live_map.png":
         png = node.render_live_map_png()
         return ({"error": "No map yet"}, 404, None) if png is None else (None, 200, png)
+    if path == "/internal/mapping/explore_status":
+        exp = getattr(node, "_frontier_explorer", None)
+        return (exp.get_status() if exp is not None else {"state": "idle", "running": False}), 200, None
+    if path == "/internal/calibration/auto_status":
+        cal = getattr(node, "_auto_calibrator", None)
+        return (cal.get_status() if cal is not None else {"active": False, "phase": "idle"}), 200, None
     return {"error": "Not found"}, 404, None
 
 
@@ -99,7 +105,12 @@ def _handle_post(node, path: str, body: dict):
         "/internal/rotate": lambda: node.execute_rotate_primitive(float(body.get("yaw", 0.0)), wait_scan=bool(body.get("wait_scan", True))),
         "/internal/diagnostics/segment_start": lambda: (node.motion_tracker.start_segment(str(body.get("kind", "stripes")), str(body.get("label", ""))), {"success": True})[1],
         "/internal/diagnostics/segment_end": lambda: _segment_end_resp(node),
-        "/internal/mapping/start": lambda: node.start_mapping(str(body.get("mode", "stock_clean")), bool(body.get("dry_run", False))),
+        "/internal/mapping/start": lambda: node.start_mapping(
+            str(body.get("mode", "stock_clean")), bool(body.get("dry_run", False)),
+            auto_save=bool(body.get("auto_save", True)), auto_calibrate=bool(body.get("auto_calibrate", False)),
+        ),
+        "/internal/calibration/auto_start": lambda: node.start_auto_calibration(),
+        "/internal/calibration/auto_stop": lambda: node.stop_auto_calibration(),
         "/internal/mapping/checkpoint": lambda: node.checkpoint_mapping(str(body.get("tag", ""))),
         "/internal/mapping/save": lambda: node.save_mapping(),
         "/internal/mapping/stop": lambda: node.stop_mapping(),

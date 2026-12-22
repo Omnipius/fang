@@ -14,27 +14,14 @@ from PIL import Image
 
 from map_cleaner import reconstruct_multilayer_maps
 from map_layers import (
-    IR_AGREES,
-    IR_CLOSER_LOW,
-    IR_PASSTHROUGH_BARRIER,
-    IR_RECESSED,
-    MAP_IR_PGM,
-    MAP_LIDAR_PGM,
-    SENSOR_FEATURES_JSON,
-    clear_aux_layers,
-    load_aux_layers,
-    load_sensor_features,
-    rebuild_layers_from_clean,
-    save_sensor_features,
+    IR_AGREES, IR_CLOSER_LOW, IR_PASSTHROUGH_BARRIER, IR_RECESSED,
+    MAP_IR_PGM, MAP_LIDAR_PGM, SENSOR_FEATURES_JSON,
+    clear_aux_layers, load_aux_layers, load_sensor_features,
+    rebuild_layers_from_clean, save_sensor_features,
 )
 from web.config import (
-    LIVE_ENV_DELTA,
-    LIVE_ENV_PGM,
-    LIVE_ENV_YAML,
-    MAP_DISPLAY_PGM,
-    MAP_PGM,
-    MAP_RAW_PGM,
-    load_map_meta,
+    LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML,
+    MAP_DISPLAY_PGM, MAP_PGM, MAP_RAW_PGM, load_map_meta,
 )
 from web.routes_control import run_bg
 
@@ -381,6 +368,18 @@ def _start_quiet_remap_sync(mgr, mission, data: dict) -> dict:
         _MAPPING_OP_LOCK.release()
 
 
+def _start_mapping_mode_sync(mgr, mission, data: dict) -> dict:
+    mode = str(data.get("mode", "stock_clean"))
+    if mode in ("quiet_remap", "auto_remap"):
+        return _start_quiet_remap_sync(mgr, mission, data)
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"success": False, "message": "Another mapping operation is already in progress"}
+    try:
+        return mgr.start_mapping(mode, bool(data.get("dry_run", False)), 35.0, bool(data.get("auto_save", True)), bool(data.get("auto_calibrate", False)))
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
 def _stop_mapping_sync(mgr, mission) -> dict:
     with _MAPPING_OP_LOCK:
         if mgr.stack_mode == "remap":
@@ -418,8 +417,13 @@ def _register_layer_routes(app, mgr):
         fid = (request.query.get("id") or "").strip()
         return web.json_response(await run_bg(_delete_sensor_feature_sync, mgr, fid))
 
+    async def h_explore_status(_):
+        res = await run_bg(lambda: mgr.call_driver("GET", "/internal/mapping/explore_status", None, 5.0) if mgr.is_running() else {"state": "idle", "running": False})
+        return web.json_response(res)
+
     app.router.add_get("/api/map.png", h_map)
     app.router.add_get("/api/map/layers", h_map_layers)
+    app.router.add_get("/api/mapping/explore_status", h_explore_status)
     app.router.add_delete("/api/map/sensor_features", h_sensor_features_del)
 
 
@@ -444,10 +448,7 @@ def register_map_routes(app, mgr, mission):
             data = {}
         if not isinstance(data, dict):
             return web.json_response({"success": False, "message": "JSON object required"}, status=400)
-        mode = str(data.get("mode", "stock_clean"))
-        if mode in ("quiet_remap", "auto_remap"):
-            return web.json_response(await run_bg(_start_quiet_remap_sync, mgr, mission, data))
-        return web.json_response(await run_bg(mgr.start_mapping, mode, bool(data.get("dry_run", False)), 35.0))
+        return web.json_response(await run_bg(_start_mapping_mode_sync, mgr, mission, data))
 
     async def h_map_reset_live_env(_):
         def _do():

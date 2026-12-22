@@ -33,6 +33,18 @@ class Remap2cmBuilder:
         self.ir_closer_hits = None
         self.scan_count = 0
 
+    def _alloc_grids(self, h: int, w: int):
+        self.w = int(w)
+        self.h = int(h)
+        self.log_odds = np.zeros((self.h, self.w), dtype=np.float32)
+        self.obs_mask = np.zeros((self.h, self.w), dtype=bool)
+        self.close_hits = np.zeros((self.h, self.w), dtype=np.int32)
+        self.barrier_contra = np.zeros((self.h, self.w), dtype=np.uint8)
+        self.visited_mask = np.zeros((self.h, self.w), dtype=bool)
+        self.ir_recessed_hits = np.zeros((self.h, self.w), dtype=np.uint16)
+        self.ir_passthrough_hits = np.zeros((self.h, self.w), dtype=np.uint16)
+        self.ir_closer_hits = np.zeros((self.h, self.w), dtype=np.uint16)
+
     def ensure_initialized(self, smap: dict) -> bool:
         if self.initialized:
             return True
@@ -46,18 +58,53 @@ class Remap2cmBuilder:
         max_y = s_oy + float(smap["h"]) * s_res + self.pad_m
         self.ox = round(min_x, 3)
         self.oy = round(min_y, 3)
-        self.w = max(16, int(math.ceil((max_x - self.ox) * self.inv_res)))
-        self.h = max(16, int(math.ceil((max_y - self.oy) * self.inv_res)))
-        self.log_odds = np.zeros((self.h, self.w), dtype=np.float32)
-        self.obs_mask = np.zeros((self.h, self.w), dtype=bool)
-        self.close_hits = np.zeros((self.h, self.w), dtype=np.int32)
-        self.barrier_contra = np.zeros((self.h, self.w), dtype=np.uint8)
-        self.visited_mask = np.zeros((self.h, self.w), dtype=bool)
-        self.ir_recessed_hits = np.zeros((self.h, self.w), dtype=np.uint16)
-        self.ir_passthrough_hits = np.zeros((self.h, self.w), dtype=np.uint16)
-        self.ir_closer_hits = np.zeros((self.h, self.w), dtype=np.uint16)
+        w = max(16, int(math.ceil((max_x - self.ox) * self.inv_res)))
+        h = max(16, int(math.ceil((max_y - self.oy) * self.inv_res)))
+        self._alloc_grids(h, w)
         self.scan_count = 0
         self.initialized = True
+        return True
+
+    def _expand_arrays(self, pad_n: int, pad_s: int, pad_w: int, pad_e: int):
+        new_h = self.h + pad_n + pad_s
+        new_w = self.w + pad_w + pad_e
+        if new_h > 1600 or new_w > 1600:
+            return False
+        r_sl = slice(pad_n, pad_n + self.h)
+        c_sl = slice(pad_w, pad_w + self.w)
+        for name in ("log_odds", "obs_mask", "close_hits", "barrier_contra", "visited_mask", "ir_recessed_hits", "ir_passthrough_hits", "ir_closer_hits"):
+            old = getattr(self, name)
+            if old is not None:
+                new = np.zeros((new_h, new_w), dtype=old.dtype)
+                new[r_sl, c_sl] = old
+                setattr(self, name, new)
+        self.ox = round(self.ox - pad_w * self.res, 4)
+        self.oy = round(self.oy - pad_s * self.res, 4)
+        self.h, self.w = new_h, new_w
+        return True
+
+    def _in_world_bounds(self, x: float, y: float) -> bool:
+        return (self.ox <= float(x) <= (self.ox + self.w * self.res)) and (self.oy <= float(y) <= (self.oy + self.h * self.res))
+
+    def ensure_dynamic_bounds(self, x: float, y: float, reach_m: float = 4.2) -> bool:
+        """Initialize or expand the 2 cm grid dynamically around robot pose (zero prior map)."""
+        if not self.initialized:
+            half = 6.0
+            self.ox = round(float(x) - half, 3)
+            self.oy = round(float(y) - half, 3)
+            side = max(16, int(round((2.0 * half) * self.inv_res)))
+            self._alloc_grids(side, side)
+            self.scan_count = 0
+            self.initialized = True
+            return True
+        margin = 0.50
+        step_px = max(16, int(round(4.0 * self.inv_res)))
+        pad_w = step_px if (float(x) - reach_m) < (self.ox + margin) else 0
+        pad_e = step_px if (float(x) + reach_m) > (self.ox + self.w * self.res - margin) else 0
+        pad_s = step_px if (float(y) - reach_m) < (self.oy + margin) else 0
+        pad_n = step_px if (float(y) + reach_m) > (self.oy + self.h * self.res - margin) else 0
+        if pad_n or pad_s or pad_w or pad_e:
+            return True if self._expand_arrays(pad_n, pad_s, pad_w, pad_e) else self._in_world_bounds(x, y)
         return True
 
     def _polish_pose_2cm(self, rx: float, ry: float, rth: float, rs: np.ndarray, degs: np.ndarray, laser_x: float, laser_y: float) -> tuple:
@@ -229,11 +276,12 @@ class Remap2cmBuilder:
         if int(np.sum(valid)) < 12 and td_reaches.size < 4:
             return False
         with self.lock:
-            if not self.ensure_initialized(smap):
+            init_ok = self.ensure_dynamic_bounds(float(rx), float(ry)) if smap is None else self.ensure_initialized(smap)
+            if not init_ok:
                 return False
             rs = r_arr[valid]
             degs_v = degs[valid]
-            px, py, pth = self._polish_pose_2cm(float(rx), float(ry), float(rth), rs, degs_v, laser_x, laser_y)
+            px, py, pth = (float(rx), float(ry), float(rth)) if smap is None else self._polish_pose_2cm(float(rx), float(ry), float(rth), rs, degs_v, laser_x, laser_y)
             self._stamp_visited(px, py)
             ca, sa = math.cos(pth), math.sin(pth)
             tx = px + ca * laser_x - sa * laser_y
@@ -326,6 +374,17 @@ class Remap2cmBuilder:
             if not self.initialized or not np.any(self.obs_mask):
                 return None
             return self._export_aux_unlocked(self._crop_bounds())
+
+    def export_live_grid(self):
+        """Return cropped (raw, visited, res, ox, oy) snapshot for frontier exploration."""
+        with self.lock:
+            if not self.initialized or not np.any(self.obs_mask):
+                return None
+            bounds = self._crop_bounds()
+            raw, _w, _h, res, ox, oy = self._export_raw_unlocked(bounds)
+            r0, r1, c0, c1 = bounds
+            vis = self.visited_mask[r0:r1, c0:c1].copy() if self.visited_mask is not None else np.zeros_like(raw, dtype=bool)
+            return raw, vis, res, ox, oy
 
     def export_raw_map(self):
         with self.lock:

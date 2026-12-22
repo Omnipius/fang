@@ -13,7 +13,8 @@ import time
 import numpy as np
 from PIL import Image
 
-from driver.dock_geometry import ols_y_of_x
+from driver.dock_geometry import estimate_rear_dock_angle, estimate_side_dock_wall
+from map_cardinal_align import align_raw_map_cardinal
 from map_cleaner import reconstruct_multilayer_maps
 from map_layers import (
     _mirror_to_ha,
@@ -26,53 +27,12 @@ from map_layers import (
 
 
 class MappingControllerMixin:
-    def _estimate_rear_dock_angle(self, ranges: list) -> float:
-        rear_pts = []
-        for d in range(160, 201):
-            r = ranges[d]
-            if 0.16 <= r <= 1.20:
-                a = math.radians(d)
-                rear_pts.append((r * math.sin(a), r * math.cos(a)))
-        if len(rear_pts) < 8:
-            return 180.0
-        fit_b = ols_y_of_x(rear_pts)
-        if fit_b is None or abs(fit_b[0]) >= 0.45:
-            return 180.0
-        rear_ang = 180.0 - math.degrees(math.atan(fit_b[0]))
-        return round(rear_ang, 1) if 165.0 <= rear_ang <= 195.0 else 180.0
-
-    @staticmethod
-    def _collect_dock_side_pts(ranges: list) -> list:
-        pts = []
-        for d in range(230, 320):
-            r = ranges[d]
-            if not (0.16 <= r <= 0.85):
-                continue
-            px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
-            if -0.65 <= py <= -0.15 and -0.45 <= px <= 0.45:
-                pts.append((px, py))
-        return pts
-
-    def _estimate_side_dock_wall(self, ranges: list):
-        pts = self._collect_dock_side_pts(ranges)
-        fit1 = ols_y_of_x(pts) if len(pts) >= 12 else None
-        inliers = [p for p in pts if abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015] if fit1 is not None else []
-        fit2 = ols_y_of_x(inliers) if len(inliers) >= 10 else None
-        if fit2 is None:
-            return None
-        m, b = fit2
-        rms = math.sqrt(sum((p[1] - (m * p[0] + b)) ** 2 for p in inliers) / len(inliers))
-        d_wall = abs(b) / math.hypot(1.0, m)
-        if rms <= 0.015 and abs(m) < 0.45 and 0.18 <= d_wall <= 0.65:
-            return (round(d_wall, 3), round(-math.atan(m), 3))
-        return None
-
     def _compute_dock_calibration(self, ranges: list) -> dict:
         cal = {"dock_wall_target_m": 0.0, "dock_wall_yaw_ref_rad": 0.0, "dock_rear_angle_deg": 180.0}
         if not ranges or len(ranges) < 360:
             return cal
-        cal["dock_rear_angle_deg"] = self._estimate_rear_dock_angle(ranges)
-        side = self._estimate_side_dock_wall(ranges)
+        cal["dock_rear_angle_deg"] = estimate_rear_dock_angle(ranges)
+        side = estimate_side_dock_wall(ranges)
         if side is not None:
             cal["dock_wall_target_m"], cal["dock_wall_yaw_ref_rad"] = side
         return cal
@@ -173,7 +133,28 @@ class MappingControllerMixin:
         self._send_line("Clean House")
         return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}
 
-    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False) -> dict:
+    def _start_frontier_mapping(self, auto_save: bool, auto_calibrate: bool) -> dict:
+        from driver.frontier_explorer import FrontierExplorer
+        res = self._start_manual_mapping()
+        exp = FrontierExplorer(self)
+        self._frontier_explorer = exp
+        exp.start(auto_save=auto_save, auto_calibrate=auto_calibrate)
+        return {**res, "mode": "frontier_explore", "message": "Autonomous zero-prior frontier exploration started"}
+
+    def start_auto_calibration(self) -> dict:
+        from driver.auto_calibrator import AutoCalibrator
+        cal = getattr(self, "_auto_calibrator", None) or AutoCalibrator()
+        self._auto_calibrator = cal
+        ok = cal.start(self)
+        return {"success": bool(ok), "status": cal.get_status()}
+
+    def stop_auto_calibration(self) -> dict:
+        cal = getattr(self, "_auto_calibrator", None)
+        if cal is not None:
+            cal.stop()
+        return {"success": True}
+
+    def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, auto_save: bool = True, auto_calibrate: bool = False) -> dict:
         if dry_run:
             slam_ok = self.is_slam_active()
             return {"success": bool(slam_ok), "slam_active": bool(slam_ok), "message": "Mapping stack active (dry run)" if slam_ok else "slam_toolbox not active yet"}
@@ -190,6 +171,8 @@ class MappingControllerMixin:
                 if "#PONG" not in pong:
                     raise RuntimeError(f"Unexpected PING response: {pong!r}")
                 self._reset_mapping_session_state()
+                if mode == "frontier_explore":
+                    return self._start_frontier_mapping(auto_save, auto_calibrate)
                 return self._start_manual_mapping() if mode == "manual" else self._start_stock_mapping()
             except Exception as exc:
                 self.last_error = str(exc)
@@ -419,11 +402,21 @@ class MappingControllerMixin:
         close_occ = builder.export_close_occ_mask() if (builder is not None and hasattr(builder, "export_close_occ_mask")) else None
         return exported, close_occ, None, err
 
+    def _align_if_mapping(self, raw_arr, res, ox, oy, w, h, close_occ, aux_layers):
+        if getattr(self, "mode", "") != "mapping":
+            return raw_arr, res, ox, oy, w, h, close_occ, aux_layers, 0.0, False, None
+        al = align_raw_map_cardinal(raw_arr, res, ox, oy, aux_layers=aux_layers)
+        rot = bool(al["rotated"])
+        c_occ = (al["aux_layers"] or {}).get("close_occ") if rot else close_occ
+        dock = list(al["dock_pose"]) if rot else None
+        return al["raw"], res, al["ox"], al["oy"], al["w"], al["h"], c_occ, al["aux_layers"], float(al["angle_deg"]), rot, dock
+
     def _save_mapping_locked(self) -> dict:
         exported, close_occ, aux_layers, err = self._export_mapping_source()
         if exported is None:
             return {"success": False, "message": f"{err} — let the robot scan more before saving"}
         raw_arr, w, h, res, ox, oy = exported
+        raw_arr, res, ox, oy, w, h, close_occ, aux_layers, cardinal_deg, aligned_rot, aligned_dock = self._align_if_mapping(raw_arr, res, ox, oy, w, h, close_occ, aux_layers)
         rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=aux_layers)
         cleaned_arr, display_arr, clean_stats = rec["nav"], rec["display"], rec["stats"]
         yaml_text = (
@@ -438,16 +431,17 @@ class MappingControllerMixin:
             # Mirror raw/yaml first so rebuild_layers_from_clean writes featured map.pgm/display/lidar/ir last.
             self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
             targets.append("/homeassistant/neato_nav2")
-        use_chamfer = getattr(self, "_remap_2cm", None) is not None
-        if not use_chamfer:
+        use_2cm = getattr(self, "_remap_2cm", None) is not None
+        use_chamfer = use_2cm and getattr(self, "mode", "") != "mapping"
+        if not use_2cm and aux_layers is None:
             clear_aux_layers("/data/maps")
-        sf_stats = self._persist_remap_sensor_features("/data/maps") if use_chamfer else {}
+        sf_stats = self._persist_remap_sensor_features("/data/maps") if use_2cm else {}
         # rebuild_layers_from_clean writes synchronized layers to /data/maps AND mirrors them to /homeassistant/neato_nav2.
         rebuild_layers_from_clean(
             cleaned_arr, display_arr, "/data/maps", res, ox, oy,
             raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"],
         )
-        if use_chamfer:
+        if use_chamfer or aligned_rot:
             self._remove_stale_posegraphs(targets)
             posegraph_saved = False
         else:
@@ -456,14 +450,21 @@ class MappingControllerMixin:
         self._live_plan_map_ver = self._nav2_live_map_ver = -1
         self._nav2_live_map_syncing = False
         dock_cal = self._persist_dock_calibration()
-        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) clean={clean_stats} posegraph={posegraph_saved} sf={sf_stats} dock_cal={dock_cal}")
-        return {
+        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) rot={cardinal_deg}deg clean={clean_stats} posegraph={posegraph_saved} sf={sf_stats} dock_cal={dock_cal}")
+        out = {
             "success": True, "message": f"Saved map ({w}x{h} @ {res}m/px)",
             "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]},
+            "cardinal_align_deg": cardinal_deg,
             "map_clean": clean_stats, "posegraph_saved": posegraph_saved, "sensor_features": sf_stats, "dock_calibration": dock_cal,
         }
+        if aligned_dock is not None:
+            out["dock_pose"] = aligned_dock
+        return out
 
     def stop_mapping(self) -> dict:
+        exp = getattr(self, "_frontier_explorer", None)
+        if exp is not None:
+            exp.stop(timeout_s=3.0)
         with self.ctrl_lock:
             try:
                 if self.sock:

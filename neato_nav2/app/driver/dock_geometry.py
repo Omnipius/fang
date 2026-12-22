@@ -283,6 +283,49 @@ def ols_y_of_x(pts: list):
     return _ols_y_of_x(pts)
 
 
+def estimate_rear_dock_angle(ranges: list) -> float:
+    rear_pts = []
+    for d in range(160, 201):
+        r = ranges[d]
+        if 0.16 <= r <= 1.20:
+            a = math.radians(d)
+            rear_pts.append((r * math.sin(a), r * math.cos(a)))
+    if len(rear_pts) < 8:
+        return 180.0
+    fit_b = ols_y_of_x(rear_pts)
+    if fit_b is None or abs(fit_b[0]) >= 0.45:
+        return 180.0
+    rear_ang = 180.0 - math.degrees(math.atan(fit_b[0]))
+    return round(rear_ang, 1) if 165.0 <= rear_ang <= 195.0 else 180.0
+
+
+def collect_dock_side_pts(ranges: list) -> list:
+    pts = []
+    for d in range(230, 320):
+        r = ranges[d]
+        if not (0.16 <= r <= 0.85):
+            continue
+        px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
+        if -0.65 <= py <= -0.15 and -0.45 <= px <= 0.45:
+            pts.append((px, py))
+    return pts
+
+
+def estimate_side_dock_wall(ranges: list):
+    pts = collect_dock_side_pts(ranges)
+    fit1 = ols_y_of_x(pts) if len(pts) >= 12 else None
+    inliers = [p for p in pts if abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015] if fit1 is not None else []
+    fit2 = ols_y_of_x(inliers) if len(inliers) >= 10 else None
+    if fit2 is None:
+        return None
+    m, b = fit2
+    rms = math.sqrt(sum((p[1] - (m * p[0] + b)) ** 2 for p in inliers) / len(inliers))
+    d_wall = abs(b) / math.hypot(1.0, m)
+    if rms <= 0.015 and abs(m) < 0.45 and 0.18 <= d_wall <= 0.65:
+        return (round(d_wall, 3), round(-math.atan(m), 3))
+    return None
+
+
 def measure_dock_from_scan(
     ranges: list,
     dock_wall_target: float = 0.0,

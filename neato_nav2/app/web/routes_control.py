@@ -250,6 +250,36 @@ def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
     app.router.add_post("/api/calibration/step", h_calib_step)
     app.router.add_post("/api/calibration/apply", h_calib_apply)
     app.router.add_post("/api/calibration/reset", h_calib_reset)
+    _register_auto_cal_routes(app, mgr)
+
+
+def _register_auto_cal_routes(app, mgr):
+    async def h_auto_cal_start(_):
+        def _do():
+            if not mgr.is_running():
+                wake = mgr.ensure_started(45.0)
+                if not wake.get("success"):
+                    return wake
+            if not (mgr.get_live_state(force=True).get("status") or {}).get("engaged"):
+                eng = mgr.engage()
+                if not eng.get("success"):
+                    return eng
+            return mgr.call_driver("POST", "/internal/calibration/auto_start", {}, timeout=10.0)
+        return web.json_response(await run_bg(_do))
+
+    async def h_auto_cal_stop(_):
+        return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/calibration/auto_stop", {}, 5.0))
+
+    async def h_auto_cal_status(_):
+        def _do():
+            if not mgr.is_running():
+                return {"active": False, "phase": "idle", "message": "Standby"}
+            return mgr.call_driver("GET", "/internal/calibration/auto_status", None, 5.0)
+        return web.json_response(await run_bg(_do))
+
+    app.router.add_post("/api/calibration/auto_start", h_auto_cal_start)
+    app.router.add_post("/api/calibration/auto_stop", h_auto_cal_stop)
+    app.router.add_get("/api/calibration/auto_status", h_auto_cal_status)
 
 
 def _read_index_html() -> str:
