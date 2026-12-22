@@ -6,18 +6,27 @@ let manualPreview = false, pollInFlight = false;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
 const ANIM_DUR_MS = 220;
 let mapLoadSeq = 0, cleanedLoadSeq = 0;
-let showLidarLayer = true, showIrLayer = true;
+const MAP_LAYER_IDS = [
+  ['legs', 'layer_legs_cb', true],
+  ['lidar', 'layer_lidar_cb', false],
+  ['ir_both', 'layer_ir_both_cb', false],
+  ['ir_only', 'layer_ir_only_cb', false],
+  ['glass', 'layer_glass_cb', false],
+  ['low', 'layer_low_cb', false],
+  ['recessed', 'layer_recessed_cb', false],
+];
+let mapLayers = Object.fromEntries(MAP_LAYER_IDS.map(([k, _id, def]) => [k, def]));
 
 function buildMapUrl(extra) {
-  const qs = [`lidar=${showLidarLayer ? 1 : 0}`, `ir=${showIrLayer ? 1 : 0}`];
+  const qs = MAP_LAYER_IDS.map(([k]) => `${k}=${mapLayers[k] ? 1 : 0}`);
   if (extra) qs.push(extra);
   return 'api/map.png?' + qs.join('&');
 }
 function toggleMapLayers() {
-  const lc = document.getElementById('layer_lidar_cb');
-  const ic = document.getElementById('layer_ir_cb');
-  showLidarLayer = lc ? !!lc.checked : true;
-  showIrLayer = ic ? !!ic.checked : true;
+  for (const [k, id, def] of MAP_LAYER_IDS) {
+    const el = document.getElementById(id);
+    mapLayers[k] = el ? !!el.checked : def;
+  }
   refreshMapImg(buildMapUrl('t=' + Date.now()));
 }
 

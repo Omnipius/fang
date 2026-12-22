@@ -38,13 +38,40 @@ from web.map_render import (  # noqa: F401
 from web.routes_control import run_bg
 
 
-def _render_static_map_png(layer: str = "composite", meta: dict = None, show_lidar: bool = True, show_ir: bool = True) -> bytes:
+def _render_static_map_png(
+    layer: str = "composite", meta: dict = None, show_lidar: bool = True, show_ir: bool = True, layer_flags: dict = None,
+) -> bytes:
     paths = {
         "MAP_PGM": MAP_PGM, "MAP_LIDAR_PGM": MAP_LIDAR_PGM, "MAP_IR_PGM": MAP_IR_PGM,
         "MAP_DISPLAY_PGM": MAP_DISPLAY_PGM, "LIVE_ENV_PGM": LIVE_ENV_PGM,
         "SENSOR_FEATURES_JSON": SENSOR_FEATURES_JSON,
     }
-    return _render_static_map_png_impl(layer, meta, show_lidar, show_ir, paths=paths)
+    return _render_static_map_png_impl(layer, meta, show_lidar, show_ir, paths=paths, layer_flags=layer_flags)
+
+
+def _flag_on(query, key: str, default: bool) -> bool:
+    if key not in query:
+        return default
+    raw = (query.get(key) or "").strip().lower()
+    return default if not raw else (raw not in ("0", "false", "no"))
+
+
+def _parse_layer_flags(query) -> tuple:
+    show_lidar = _flag_on(query, "lidar", True)
+    show_ir = _flag_on(query, "ir", True)
+    granular_keys = ("legs", "ir_both", "ir_only", "glass", "low", "recessed")
+    if not any(k in query for k in granular_keys):
+        return show_lidar, show_ir, None
+    flags = {
+        "lidar": show_lidar,
+        "legs": _flag_on(query, "legs", show_lidar),
+        "ir_both": _flag_on(query, "ir_both", show_ir and show_lidar),
+        "ir_only": _flag_on(query, "ir_only", show_ir),
+        "glass": _flag_on(query, "glass", show_ir),
+        "low": _flag_on(query, "low", show_ir),
+        "recessed": _flag_on(query, "recessed", show_ir),
+    }
+    return show_lidar, show_ir, flags
 
 
 def _remove_live_env_files():
@@ -172,14 +199,14 @@ def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
     return {"success": True, "remaining": len(new_feats)}
 
 
-def _map_png_response_sync(mgr, layer: str, show_lidar: bool, show_ir: bool):
+def _map_png_response_sync(mgr, layer: str, show_lidar: bool, show_ir: bool, layer_flags: dict = None):
     use_live = (layer == "slam" and mgr.stack_mode in ("mapping", "remap")) or (
-        layer == "composite" and show_lidar and show_ir and mgr.stack_mode == "mapping"
+        layer == "composite" and mgr.stack_mode == "mapping"
     )
     live_png = mgr.get_live_map_png() if use_live else None
     if layer == "slam":
         return live_png, (200 if live_png is not None else 404)
-    body = live_png if live_png is not None else _render_static_map_png(layer, mgr.meta, show_lidar, show_ir)
+    body = live_png if live_png is not None else _render_static_map_png(layer, mgr.meta, show_lidar, show_ir, layer_flags=layer_flags)
     return body, 200
 
 
@@ -276,9 +303,8 @@ def _register_layer_routes(app, mgr):
     async def h_map(request):
         layer = (request.query.get("layer") or "composite").strip().lower()
         layer = layer if layer in ("composite", "nav", "lidar", "ir", "slam") else "composite"
-        show_lidar = (request.query.get("lidar") or "1").strip() not in ("0", "false", "no")
-        show_ir = (request.query.get("ir") or "1").strip() not in ("0", "false", "no")
-        body, status = await run_bg(_map_png_response_sync, mgr, layer, show_lidar, show_ir)
+        show_lidar, show_ir, layer_flags = _parse_layer_flags(request.query)
+        body, status = await run_bg(_map_png_response_sync, mgr, layer, show_lidar, show_ir, layer_flags)
         if status == 404:
             return web.json_response({"error": "No live SLAM map yet"}, status=404)
         return web.Response(body=body, content_type="image/png")

@@ -141,3 +141,42 @@ test('wrapAngle normalizes angles into [-pi, pi]', () => {
   assert.ok(Math.abs(sandbox.wrapAngle(3 * Math.PI) - Math.PI) < 1e-6);
   assert.ok(Math.abs(sandbox.wrapAngle(-2.5 * Math.PI) - (-0.5 * Math.PI)) < 1e-6);
 });
+
+test('map layers default to legs only and toggle independently', () => {
+  const { sandbox, getEl, createdImages } = loadAppSandbox();
+  assert.equal(
+    sandbox.buildMapUrl(),
+    'api/map.png?legs=1&lidar=0&ir_both=0&ir_only=0&glass=0&low=0&recessed=0',
+  );
+  getEl('layer_legs_cb').checked = true;
+  getEl('layer_lidar_cb').checked = true;
+  getEl('layer_ir_both_cb').checked = false;
+  getEl('layer_ir_only_cb').checked = true;
+  getEl('layer_glass_cb').checked = false;
+  getEl('layer_low_cb').checked = true;
+  getEl('layer_recessed_cb').checked = false;
+  sandbox.toggleMapLayers();
+  const lastSrc = createdImages[createdImages.length - 1].src;
+  assert.match(lastSrc, /^api\/map\.png\?legs=1&lidar=1&ir_both=0&ir_only=1&glass=0&low=1&recessed=0&t=\d+$/);
+});
+
+test('index.html layer checkboxes match app.js defaults and swatches', () => {
+  const htmlPath = path.resolve(path.dirname(appJsPath), 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const expected = [
+    ['layer_legs_cb', true, '#0ea5e9'],
+    ['layer_lidar_cb', false, '#1d4ed8'],
+    ['layer_ir_both_cb', false, '#6d28d9'],
+    ['layer_ir_only_cb', false, '#db2777'],
+    ['layer_glass_cb', false, '#14b8a6'],
+    ['layer_low_cb', false, '#ea580c'],
+    ['layer_recessed_cb', false, '#ca8a04'],
+  ];
+  for (const [id, isChecked, hex] of expected) {
+    const re = new RegExp(`id="${id}"([^>]*)>[^<]*<span class="lswatch" style="background:${hex}"`);
+    const m = html.match(re);
+    assert.ok(m, `Missing or mismatched checkbox/swatch for ${id} (${hex})`);
+    assert.equal(/\bchecked\b/.test(m[1]), isChecked, `Unexpected default checked state for ${id}`);
+    assert.match(m[1], /onchange="toggleMapLayers\(\)"/);
+  }
+});

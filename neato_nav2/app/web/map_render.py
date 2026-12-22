@@ -20,6 +20,25 @@ from map_layers import (
 )
 from web.config import LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
 
+LAYER_KEYS = ("lidar", "legs", "ir_both", "ir_only", "glass", "low", "recessed")
+
+
+def _normalize_layer_flags(show_lidar: bool = True, show_ir: bool = True, layer_flags: dict = None) -> dict:
+    flags = {
+        "lidar": bool(show_lidar),
+        "legs": bool(show_lidar),
+        "ir_both": bool(show_ir and show_lidar),
+        "ir_only": bool(show_ir),
+        "glass": bool(show_ir),
+        "low": bool(show_ir),
+        "recessed": bool(show_ir),
+    }
+    if layer_flags:
+        for k in LAYER_KEYS:
+            if k in layer_flags and layer_flags[k] is not None:
+                flags[k] = bool(layer_flags[k])
+    return flags
+
 
 def _resolve_paths(paths: dict = None) -> dict:
     base = {
@@ -32,21 +51,41 @@ def _resolve_paths(paths: dict = None) -> dict:
     return base
 
 
-def _paint_feature_marker(rgb: np.ndarray, f: dict, h: int, w: int, res: float, ox: float, oy: float):
+def _feature_marker_style(f: dict, show_glass: bool, show_low: bool, show_recessed: bool):
     kind = f.get("kind")
+    if kind == "bumper_overhang" and show_low:
+        return (1, (234, 88, 12)) if max(int(f.get("hits", 0)), int(f.get("runs_seen", 0))) >= 2 else None
+    if kind == "lidar_passthrough" and show_glass:
+        return (1, (20, 184, 166)) if int(f.get("hits", 0)) >= 2 else None
+    if kind == "ir_bias" and show_recessed:
+        return (0, (202, 138, 4)) if (int(f.get("samples", 0)) >= 6 and f.get("mode") == "lds_closer") else None
+    return None
+
+
+def _paint_feature_marker(
+    rgb: np.ndarray, f: dict, h: int, w: int, res: float, ox: float, oy: float,
+    show_glass: bool = True, show_low: bool = True, show_recessed: bool = True,
+):
+    style = _feature_marker_style(f, show_glass, show_low, show_recessed)
+    if style is None:
+        return
+    rad, color = style
     rr = (h - 1) - int(round((float(f["y"]) - oy) / res))
     cc = int(round((float(f["x"]) - ox) / res))
     if not (0 <= rr < h and 0 <= cc < w):
         return
-    if kind == "bumper_overhang" and max(int(f.get("hits", 0)), int(f.get("runs_seen", 0))) >= 2:
-        rgb[max(0, rr - 1) : min(h, rr + 2), max(0, cc - 1) : min(w, cc + 2)] = (234, 88, 12)
-    elif kind == "lidar_passthrough" and int(f.get("hits", 0)) >= 2:
-        rgb[max(0, rr - 1) : min(h, rr + 2), max(0, cc - 1) : min(w, cc + 2)] = (20, 184, 166)
-    elif kind == "ir_bias" and int(f.get("samples", 0)) >= 6 and f.get("mode") == "lds_closer":
-        rgb[rr, cc] = (202, 138, 4)
+    if rad <= 0:
+        rgb[rr, cc] = color
+    else:
+        rgb[max(0, rr - rad) : min(h, rr + rad + 1), max(0, cc - rad) : min(w, cc + rad + 1)] = color
 
 
-def _overlay_sensor_markers(rgb: np.ndarray, meta: dict, paths: dict = None):
+def _overlay_sensor_markers(
+    rgb: np.ndarray, meta: dict, paths: dict = None,
+    show_glass: bool = True, show_low: bool = True, show_recessed: bool = True,
+):
+    if not (show_glass or show_low or show_recessed):
+        return
     p = _resolve_paths(paths)
     feats = load_sensor_features(p["SENSOR_FEATURES_JSON"])
     if not feats:
@@ -55,7 +94,7 @@ def _overlay_sensor_markers(rgb: np.ndarray, meta: dict, paths: dict = None):
     res = float(meta.get("resolution", 0.05))
     ox, oy = float((meta.get("origin") or [0.0, 0.0])[0]), float((meta.get("origin") or [0.0, 0.0])[1])
     for f in feats:
-        _paint_feature_marker(rgb, f, h, w, res, ox, oy)
+        _paint_feature_marker(rgb, f, h, w, res, ox, oy, show_glass, show_low, show_recessed)
 
 
 def _render_ir_layer_png(paths: dict = None) -> bytes:
@@ -110,81 +149,142 @@ def _load_ir_array(shape: tuple, paths: dict = None):
     return ir_arr if ir_arr.shape == shape else None
 
 
-def _overlay_lidar_layer(rgb: np.ndarray, nav_arr: np.ndarray, paths: dict = None):
+def _detect_leg_mask(nav_arr: np.ndarray, disp_arr: np.ndarray) -> np.ndarray:
+    """Detect isolated interior furniture legs on pre-baked and rebuilt maps."""
+    disp_occ = disp_arr < 100
+    direct = disp_occ & (nav_arr >= 230)
+    if np.any(direct):
+        return direct
+    unk = (nav_arr >= 100) & (nav_arr < 230)
+    p = np.pad(unk, 1, mode="constant", constant_values=True)
+    adj_unk8 = (
+        p[:-2, :-2] | p[:-2, 1:-1] | p[:-2, 2:]
+        | p[1:-1, :-2] | p[1:-1, 2:]
+        | p[2:, :-2] | p[2:, 1:-1] | p[2:, 2:]
+    )
+    wall_conn = disp_occ & adj_unk8
+    for _ in range(16):
+        pw = np.pad(wall_conn, 1, mode="constant", constant_values=False)
+        nxt = disp_occ & (
+            wall_conn | pw[:-2, 1:-1] | pw[2:, 1:-1] | pw[1:-1, :-2] | pw[1:-1, 2:]
+        )
+        if np.array_equal(nxt, wall_conn):
+            break
+        wall_conn = nxt
+    return disp_occ & (~wall_conn)
+
+
+def _load_lidar_occ(path: str, shape: tuple):
+    if not os.path.exists(path):
+        return None
+    with Image.open(path) as lim:
+        lidar_arr = np.array(lim.convert("L"))
+    return (lidar_arr < 100) if lidar_arr.shape == shape else None
+
+
+def _overlay_lidar_layer(
+    rgb: np.ndarray, nav_arr: np.ndarray, paths: dict = None,
+    show_lidar: bool = True, show_legs: bool = True, load_lidar_occ: bool = True,
+):
     p = _resolve_paths(paths)
-    lidar_src = p["MAP_LIDAR_PGM"] if os.path.exists(p["MAP_LIDAR_PGM"]) else None
-    disp_src = p["MAP_DISPLAY_PGM"] if os.path.exists(p["MAP_DISPLAY_PGM"]) else None
     nav_free = nav_arr >= 230
-    lidar_occ = np.zeros(rgb.shape[:2], dtype=bool)
-    if lidar_src:
-        with Image.open(lidar_src) as lim:
-            lidar_arr = np.array(lim.convert("L"))
-        if lidar_arr.shape == rgb.shape[:2]:
-            lidar_occ = lidar_arr < 100
-            rgb[lidar_occ & (~nav_free)] = (29, 78, 216)
-            rgb[lidar_occ & nav_free] = (14, 165, 233)
-    if disp_src:
-        with Image.open(disp_src) as dim:
+    lidar_occ = _load_lidar_occ(p["MAP_LIDAR_PGM"], rgb.shape[:2]) if (show_lidar or load_lidar_occ) else None
+    if show_lidar and lidar_occ is not None:
+        rgb[lidar_occ & (~nav_free)] = (29, 78, 216)
+        rgb[lidar_occ & nav_free] = (14, 165, 233) if show_legs else (29, 78, 216)
+    if show_legs and os.path.exists(p["MAP_DISPLAY_PGM"]):
+        with Image.open(p["MAP_DISPLAY_PGM"]) as dim:
             disp_arr = np.array(dim.convert("L"))
         if disp_arr.shape == rgb.shape[:2]:
-            rgb[(disp_arr < 100) & nav_free] = (14, 165, 233)
+            rgb[_detect_leg_mask(nav_arr, disp_arr)] = (14, 165, 233)
     return lidar_occ
 
 
-def _overlay_ir_agreement(rgb: np.ndarray, ir_arr, lidar_occ):
-    if ir_arr is None:
+def _overlay_ir_agreement(
+    rgb: np.ndarray, ir_arr, lidar_occ,
+    show_both: bool = True, show_only: bool = True, has_lidar_ref: bool = True,
+):
+    if ir_arr is None or not (show_both or show_only):
         return
     agrees = ir_arr == IR_AGREES
-    if lidar_occ is not None:
+    if show_both and lidar_occ is not None:
         rgb[agrees & lidar_occ] = (109, 40, 217)
-        rgb[agrees & (~lidar_occ)] = (219, 39, 119)
-    else:
-        rgb[agrees] = (219, 39, 119)
+    if show_only:
+        if (has_lidar_ref or show_both) and lidar_occ is not None:
+            rgb[agrees & (~lidar_occ)] = (219, 39, 119)
+        else:
+            rgb[agrees] = (219, 39, 119)
 
 
-def _overlay_ir_discrepancies(rgb: np.ndarray, ir_arr):
+def _overlay_ir_discrepancies(
+    rgb: np.ndarray, ir_arr, show_glass: bool = True, show_low: bool = True, show_recessed: bool = True,
+):
     if ir_arr is None:
         return
-    rgb[ir_arr == IR_PASSTHROUGH_BARRIER] = (20, 184, 166)
-    rgb[ir_arr == IR_CLOSER_LOW] = (234, 88, 12)
-    rgb[ir_arr == IR_RECESSED] = (202, 138, 4)
+    if show_glass:
+        rgb[ir_arr == IR_PASSTHROUGH_BARRIER] = (20, 184, 166)
+    if show_low:
+        rgb[ir_arr == IR_CLOSER_LOW] = (234, 88, 12)
+    if show_recessed:
+        rgb[ir_arr == IR_RECESSED] = (202, 138, 4)
 
 
-def _render_composite_map_png(meta: dict = None, show_lidar: bool = True, show_ir: bool = True, paths: dict = None) -> bytes:
+def _apply_discrepancy_and_markers(rgb: np.ndarray, ir_arr, meta, paths: dict, flags: dict):
+    g, lo, rc = flags["glass"], flags["low"], flags["recessed"]
+    if not (g or lo or rc):
+        return
+    _overlay_ir_discrepancies(rgb, ir_arr, g, lo, rc)
+    if meta:
+        _overlay_sensor_markers(rgb, meta, paths=paths, show_glass=g, show_low=lo, show_recessed=rc)
+
+
+def _render_composite_map_png(
+    meta: dict = None, show_lidar: bool = True, show_ir: bool = True,
+    paths: dict = None, layer_flags: dict = None,
+) -> bytes:
     p = _resolve_paths(paths)
+    is_granular = layer_flags is not None
+    flags = _normalize_layer_flags(show_lidar, show_ir, layer_flags)
     buf = io.BytesIO()
     with Image.open(p["MAP_PGM"]) as im:
         nav_arr = np.array(im.convert("L"))
     rgb = np.full((*nav_arr.shape, 3), (148, 163, 184), dtype=np.uint8)
     rgb[nav_arr >= 230] = (248, 250, 252)
     rgb[nav_arr < 100] = (71, 85, 105)
-    lidar_occ = _overlay_lidar_layer(rgb, nav_arr, paths=p) if show_lidar else None
-    ir_arr = _load_ir_array(rgb.shape[:2], paths=p) if show_ir else None
-    if show_ir:
-        _overlay_ir_agreement(rgb, ir_arr, lidar_occ)
+    need_lidar_ref = flags["lidar"] or flags["ir_both"] or (is_granular and flags["ir_only"])
+    lidar_occ = _overlay_lidar_layer(
+        rgb, nav_arr, paths=p, show_lidar=flags["lidar"], show_legs=flags["legs"], load_lidar_occ=need_lidar_ref,
+    )
+    need_ir = any(flags[k] for k in ("ir_both", "ir_only", "glass", "low", "recessed"))
+    ir_arr = _load_ir_array(rgb.shape[:2], paths=p) if need_ir else None
+    if flags["ir_both"] or flags["ir_only"]:
+        _overlay_ir_agreement(
+            rgb, ir_arr, lidar_occ,
+            show_both=flags["ir_both"], show_only=flags["ir_only"],
+            has_lidar_ref=(flags["lidar"] or is_granular),
+        )
     _apply_live_env_tint(rgb, paths=p)
-    if show_ir:
-        _overlay_ir_discrepancies(rgb, ir_arr)
-        if meta:
-            _overlay_sensor_markers(rgb, meta, paths=p)
+    _apply_discrepancy_and_markers(rgb, ir_arr, meta, p, flags)
     Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
     return buf.getvalue()
 
 
 def _render_static_map_png(
-    layer: str = "composite", meta: dict = None, show_lidar: bool = True, show_ir: bool = True, paths: dict = None,
+    layer: str = "composite", meta: dict = None, show_lidar: bool = True, show_ir: bool = True,
+    paths: dict = None, layer_flags: dict = None,
 ) -> bytes:
     p = _resolve_paths(paths)
     if layer == "ir":
         return _render_ir_layer_png(paths=p)
     if layer == "composite" and os.path.exists(p["MAP_PGM"]):
-        return _render_composite_map_png(meta=meta, show_lidar=show_lidar, show_ir=show_ir, paths=p)
+        return _render_composite_map_png(meta=meta, show_lidar=show_lidar, show_ir=show_ir, paths=p, layer_flags=layer_flags)
     buf = io.BytesIO()
     with Image.open(_pick_layer_pgm(layer, paths=p)) as im:
         rgb = np.array(im.convert("RGB"))
     if layer == "composite":
         _apply_live_env_tint(rgb, paths=p)
         if meta:
-            _overlay_sensor_markers(rgb, meta, paths=p)
+            flags = _normalize_layer_flags(show_lidar, show_ir, layer_flags)
+            _overlay_sensor_markers(rgb, meta, paths=p, show_glass=flags["glass"], show_low=flags["low"], show_recessed=flags["recessed"])
     Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
     return buf.getvalue()
