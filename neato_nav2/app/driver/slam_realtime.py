@@ -74,34 +74,75 @@ def _blur_likelihood_coarse(occ: np.ndarray) -> np.ndarray:
     return np.maximum(f, np.minimum(v * 2.5, 0.95))
 
 
-def _extract_local_likelihood(builder, cx: float, cy: float, half_m: float = 4.5):
+def _pool2x2_max_bool(mask: np.ndarray) -> np.ndarray:
+    h, w = (mask.shape[0] // 2) * 2, (mask.shape[1] // 2) * 2
+    sub = mask[:h, :w].reshape(h // 2, 2, w // 2, 2)
+    return sub.any(axis=(1, 3))
+
+
+def _build_coarse_meta(occ: np.ndarray, bh: int, ox: float, oy: float, r0: int, c0: int, inv_res: float) -> dict:
+    occ_c = _pool2x2_max_bool(occ)
+    like_coarse = _blur_likelihood_coarse(occ_c)
+    res_m = 1.0 / inv_res
+    ch = occ_c.shape[0]
+    c_ox = ox + (c0 + 0.5) * res_m
+    c_oy = oy + (bh - 1 - (r0 + 2 * (ch - 1) + 0.5)) * res_m
+    return {
+        "like": like_coarse, "lh": ch, "lw": occ_c.shape[1],
+        "r0": 0, "c0": 0, "bh": ch,
+        "ox": c_ox, "oy": c_oy, "inv_res": inv_res * 0.5,
+    }
+
+
+def _snapshot_lo_patch(builder, cx: float, cy: float, half_m: float):
     with builder.lock:
         if not builder.initialized or builder.log_odds is None or builder.obs_mask is None:
             return None
-        half_px = int(round(half_m * builder.inv_res))
+        res_m = float(builder.res) if hasattr(builder, "res") else (1.0 / float(builder.inv_res))
+        eff_half = min(half_m, 4.0) if res_m < 0.015 else half_m
+        half_px = int(round(eff_half * builder.inv_res))
         cc = int(round((cx - builder.ox) * builder.inv_res))
         cr = (builder.h - 1) - int(round((cy - builder.oy) * builder.inv_res))
         r0, r1 = max(0, cr - half_px), min(builder.h, cr + half_px)
         c0, c1 = max(0, cc - half_px), min(builder.w, cc + half_px)
         if r1 <= r0 or c1 <= c0:
             return None
-        lo_sub = builder.log_odds[r0:r1, c0:c1].copy()
-        obs_sub = builder.obs_mask[r0:r1, c0:c1].copy()
-        bh, ox, oy, inv_res = builder.h, builder.ox, builder.oy, builder.inv_res
+        return (
+            builder.log_odds[r0:r1, c0:c1].copy(),
+            builder.obs_mask[r0:r1, c0:c1].copy(),
+            r0, c0, builder.h, builder.ox, builder.oy, builder.inv_res, res_m,
+        )
+
+
+def _dilate_occ_tol(occ: np.ndarray, res_m: float) -> np.ndarray:
+    dil_r = max(1, int(round(0.02 / max(0.005, res_m))))
+    occ_dil = occ.copy()
+    for _ in range(dil_r):
+        pad_o = np.pad(occ_dil, 1, mode="constant", constant_values=False)
+        occ_dil = (
+            pad_o[:-2, 1:-1] | pad_o[2:, 1:-1] | pad_o[1:-1, :-2] | pad_o[1:-1, 2:]
+            | pad_o[:-2, :-2] | pad_o[:-2, 2:] | pad_o[2:, :-2] | pad_o[2:, 2:] | occ_dil
+        )
+    return occ_dil
+
+
+def _extract_local_likelihood(builder, cx: float, cy: float, half_m: float = 4.5):
+    snap = _snapshot_lo_patch(builder, cx, cy, half_m)
+    if snap is None:
+        return None
+    lo_sub, obs_sub, r0, c0, bh, ox, oy, inv_res, res_m = snap
     occ = lo_sub >= 1.2
     if int(np.count_nonzero(occ)) < 40:
         return None
     like = _blur_likelihood(occ)
-    like_coarse = _blur_likelihood_coarse(occ)
-    pad_o = np.pad(occ, 1, mode="constant", constant_values=False)
-    occ_dil = (
-        pad_o[:-2, 1:-1] | pad_o[2:, 1:-1] | pad_o[1:-1, :-2] | pad_o[1:-1, 2:]
-        | pad_o[:-2, :-2] | pad_o[:-2, 2:] | pad_o[2:, :-2] | pad_o[2:, 2:] | occ
-    )
+    use_coarse = res_m < 0.015 and min(occ.shape) >= 8
+    coarse_meta = _build_coarse_meta(occ, bh, ox, oy, r0, c0, inv_res) if use_coarse else None
+    like_coarse = coarse_meta["like"] if coarse_meta else _blur_likelihood_coarse(occ)
     return {
-        "like": like, "like_coarse": like_coarse, "occ_dil": occ_dil, "obs": obs_sub, "r0": r0, "c0": c0,
+        "like": like, "like_coarse": like_coarse, "coarse_meta": coarse_meta,
+        "occ_dil": _dilate_occ_tol(occ, res_m), "obs": obs_sub, "r0": r0, "c0": c0,
         "lh": like.shape[0], "lw": like.shape[1],
-        "bh": bh, "ox": ox, "oy": oy, "inv_res": inv_res,
+        "bh": bh, "ox": ox, "oy": oy, "inv_res": inv_res, "res_m": res_m,
     }
 
 
@@ -146,7 +187,7 @@ def _observed_hit_stats(patch: dict, lx_s: np.ndarray, ly_s: np.ndarray, ax: flo
     if not np.any(inb):
         return 0.0, 0, 0.0
     ri, ci = rows[inb], cols[inb]
-    hits = float(np.sum(patch["occ_dil"][ri, ci]))
+    hits = float(np.sum(patch["occ_dil"][ri, ci] & patch["obs"][ri, ci]))
     n_obs = int(np.sum(patch["obs"][ri, ci]))
     hf_all = hits / float(lx_s.size)
     hf_obs = (hits / float(n_obs)) if n_obs >= 12 else 1.0
@@ -229,16 +270,18 @@ class RealtimeMappingTracker:
         return best_pose
 
     def _coarse_search(self, patch: dict, lx_s: np.ndarray, ly_s: np.ndarray, pred: tuple, wide: bool) -> tuple:
+        c_patch = patch.get("coarse_meta") or patch
+        c_key = "like" if patch.get("coarse_meta") else "like_coarse"
         c_yaws_w = tuple(float(y) for y in range(-24, 25, 2))
         c_offs_w = (-0.24, -0.16, -0.08, 0.0, 0.08, 0.16, 0.24)
         if wide:
-            return self._search_stage(patch, lx_s, ly_s, pred, c_yaws_w, c_offs_w, like_key="like_coarse")
+            return self._search_stage(c_patch, lx_s, ly_s, pred, c_yaws_w, c_offs_w, like_key=c_key)
         c_yaws = (-8.0, -4.0, 0.0, 4.0, 8.0)
         c_offs = (-0.12, -0.06, 0.0, 0.06, 0.12)
-        c_pose = self._search_stage(patch, lx_s, ly_s, pred, c_yaws, c_offs, like_key="like_coarse")
+        c_pose = self._search_stage(c_patch, lx_s, ly_s, pred, c_yaws, c_offs, like_key=c_key)
         hf_obs, _n_obs, _hf_all = _observed_hit_stats(patch, lx_s, ly_s, *c_pose)
         if hf_obs < 0.45:
-            return self._search_stage(patch, lx_s, ly_s, pred, c_yaws_w, c_offs_w, like_key="like_coarse")
+            return self._search_stage(c_patch, lx_s, ly_s, pred, c_yaws_w, c_offs_w, like_key=c_key)
         return c_pose
 
     def align_and_score(self, builder, lx_r: np.ndarray, ly_r: np.ndarray, pred_pose: tuple, wide: bool = False) -> dict:
@@ -251,7 +294,12 @@ class RealtimeMappingTracker:
         sub = _subsample(lx_r.size, 72)
         c_pose = self._coarse_search(patch, lx_r[sub], ly_r[sub], (px, py, pth), wide)
         f_sub = _subsample(lx_r.size, 120)
-        ax, ay, ath = self._search_stage(patch, lx_r[f_sub], ly_r[f_sub], c_pose, (-2.0, -1.0, 0.0, 1.0, 2.0), (-0.04, -0.02, 0.0, 0.02, 0.04))
+        if patch.get("res_m", 0.02) < 0.015:
+            c_meta = patch.get("coarse_meta") or patch
+            m_pose = self._search_stage(c_meta, lx_r[f_sub], ly_r[f_sub], c_pose, (-2.0, -1.0, 0.0, 1.0, 2.0), (-0.04, -0.02, 0.0, 0.02, 0.04))
+            ax, ay, ath = self._search_stage(patch, lx_r[f_sub], ly_r[f_sub], m_pose, (-0.5, 0.0, 0.5), (-0.02, -0.01, 0.0, 0.01, 0.02))
+        else:
+            ax, ay, ath = self._search_stage(patch, lx_r[f_sub], ly_r[f_sub], c_pose, (-2.0, -1.0, 0.0, 1.0, 2.0), (-0.04, -0.02, 0.0, 0.02, 0.04))
         hf_obs, n_obs, hf_all = _observed_hit_stats(patch, lx_r[f_sub], ly_r[f_sub], ax, ay, ath)
         novel_room = n_obs < 12
         return {

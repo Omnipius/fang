@@ -173,6 +173,20 @@ def _keep_stage_a_comp(cm: np.ndarray, sl: tuple, area_m2: float, support: float
     return area_m2 >= 0.20 and support >= 0.55
 
 
+def _restore_safe_bridges(free: np.ndarray, closed_occ: np.ndarray, kept: np.ndarray, pruned_mask: np.ndarray) -> np.ndarray:
+    """Restore narrow free gaps connecting only to kept floor, never bleed stems or trapped pockets."""
+    bridges = free & closed_occ
+    if not np.any(bridges):
+        return kept
+    kept_dil = _cross_op(kept, 1, True)
+    pruned_dil = _cross_op(pruned_mask, 1, True)
+    out = kept.copy()
+    for cm, sl in _iter_components(bridges):
+        if np.any(cm & kept_dil[sl]) and not np.any(cm & pruned_dil[sl]):
+            out[sl] |= cm
+    return out
+
+
 def _stage_a_specular_fans(free: np.ndarray, occ: np.ndarray, occ_near: np.ndarray, res: float, visited_mask) -> tuple:
     r_bar = max(1, int(round(0.06 / res)))
     r_1d = max(r_bar, int(round(0.08 / res)))
@@ -197,8 +211,7 @@ def _stage_a_specular_fans(free: np.ndarray, occ: np.ndarray, occ_near: np.ndarr
         else:
             pruned_mask[sl] |= cm
             pruned_lobes += 1
-    kept_dil = _cross_op(kept, r_bar, True)
-    kept |= free & closed_occ & kept_dil & (~_cross_op(pruned_mask, 1, True))
+    kept = _restore_safe_bridges(free, closed_occ, kept, pruned_mask)
     spec_bar = _cross_op(pruned_mask, r_bar + 1, True) & closed_occ & _cross_op(kept, r_bar + 1, True)
     return kept, spec_bar, int(np.count_nonzero(pruned_mask)), pruned_lobes
 

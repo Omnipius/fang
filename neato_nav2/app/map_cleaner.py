@@ -11,7 +11,7 @@ import shutil
 import numpy as np
 from PIL import Image, ImageDraw
 
-from grid_ops import area_cells_for_m2
+from grid_ops import _ndi, area_cells_for_m2
 from map_furniture_layers import regularize_interior_island
 from map_ray_prune import prune_ray_bleed_lobes
 from poly_regularize import (  # noqa: F401
@@ -21,21 +21,36 @@ from poly_regularize import (  # noqa: F401
 )
 
 
-def _morph(mask: np.ndarray, radius: int, cross: bool, dilate_op: bool) -> np.ndarray:
-    r = int(radius)
-    if r <= 0:
-        return mask.copy()
+def _morph_np(mask: np.ndarray, r: int, cross: bool, dilate_op: bool) -> np.ndarray:
     h, w = mask.shape
-    padded = np.pad(mask, r, mode="constant", constant_values=(False if dilate_op else True))
+    cval = False if dilate_op else True
+    if cross:
+        out = mask.copy()
+        for _ in range(r):
+            p = np.pad(out, 1, mode="constant", constant_values=cval)
+            a, b, c, d = p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]
+            out = (out | a | b | c | d) if dilate_op else (out & a & b & c & d)
+        return out
+    padded = np.pad(mask, r, mode="constant", constant_values=cval)
     out = np.zeros((h, w), dtype=bool) if dilate_op else np.ones((h, w), dtype=bool)
     r2 = r * r
     for dy in range(-r, r + 1):
         for dx in range(-r, r + 1):
-            if (cross and abs(dx) + abs(dy) > r) or ((not cross) and dx * dx + dy * dy > r2):
-                continue
-            sl = padded[r + dy : r + dy + h, r + dx : r + dx + w]
-            out = (out | sl) if dilate_op else (out & sl)
+            if dx * dx + dy * dy <= r2:
+                sl = padded[r + dy : r + dy + h, r + dx : r + dx + w]
+                out = (out | sl) if dilate_op else (out & sl)
     return out
+
+
+def _morph(mask: np.ndarray, radius: int, cross: bool, dilate_op: bool) -> np.ndarray:
+    r = int(radius)
+    if r <= 0:
+        return mask.copy()
+    if _ndi is not None:
+        yy, xx = np.ogrid[-r : r + 1, -r : r + 1]
+        st = (np.abs(xx) + np.abs(yy) <= r) if cross else (xx * xx + yy * yy <= r * r)
+        return _ndi.binary_dilation(mask, structure=st, border_value=0) if dilate_op else _ndi.binary_erosion(mask, structure=st, border_value=1)
+    return _morph_np(mask, r, cross, dilate_op)
 
 
 def _is_diagonal_edge(ax: float, ay: float, bx: float, by: float) -> bool:
@@ -205,8 +220,8 @@ def _stamp_nested_blob(nested_mask: np.ndarray, pts: list, resolution: float = 0
 
 def _stamp_leg_cluster(legs_mask: np.ndarray, inner_occ: list, resolution: float = 0.05):
     oys, oxs = zip(*inner_occ)
-    if len(inner_occ) == 1:
-        legs_mask[oys[0], oxs[0]] = True
+    if len(inner_occ) == 1 or float(resolution) < 0.035:
+        legs_mask[list(oys), list(oxs)] = True
         return
     by0, by1, bx0, bx1 = int(min(oys)), int(max(oys)), int(min(oxs)), int(max(oxs))
     max_bbox = area_cells_for_m2(0.025, resolution, min_cells=4)
@@ -222,15 +237,17 @@ def _blob_has_close_occ(occ_pts: list, close_occ) -> bool:
 
 def _classify_single_blob(raw_arr: np.ndarray, unk_pts: list, occ_pts: list, near_ext: np.ndarray, nested_mask: np.ndarray, legs_mask: np.ndarray, islands_out: list, resolution: float = 0.05, close_occ=None, visited_mask=None) -> tuple:
     all_pts = unk_pts + occ_pts
-    min_nested = area_cells_for_m2(0.03, resolution, min_cells=12)
+    min_nested = area_cells_for_m2(0.04, resolution, min_cells=16)
     if len(unk_pts) >= min_nested or len(all_pts) >= min_nested:
         info = regularize_interior_island(raw_arr, unk_pts, occ_pts, resolution=resolution, visited_mask=visited_mask)
         nested_mask |= info["nav_mask"]
         islands_out.append(info)
         return 1, 0
-    min_leg_occ = 1 if (float(resolution) >= 0.035 or _blob_has_close_occ(occ_pts, close_occ)) else 2
+    has_close = _blob_has_close_occ(occ_pts, close_occ)
+    min_leg_occ = 1 if (float(resolution) >= 0.035 or has_close) else 2
     if len(occ_pts) >= min_leg_occ:
-        inner_occ = [(cy, cx) for cy, cx in occ_pts if not near_ext[cy, cx]]
+        # Preserve rear barstool/couch/bookshelf legs near walls; only filter 1-px non-close speckles.
+        inner_occ = [(cy, cx) for cy, cx in occ_pts if not near_ext[cy, cx]] if (len(occ_pts) == 1 and not has_close) else occ_pts
         if len(inner_occ) >= min_leg_occ:
             _stamp_leg_cluster(legs_mask, inner_occ, resolution=resolution)
             return 0, 1
@@ -239,10 +256,11 @@ def _classify_single_blob(raw_arr: np.ndarray, unk_pts: list, occ_pts: list, nea
 
 def _classify_interior_components(raw_arr: np.ndarray, main_free: np.ndarray, ext: np.ndarray, unk: np.ndarray, occ: np.ndarray, resolution: float = 0.05, close_occ=None, visited_mask=None):
     h, w = main_free.shape
-    near_r = max(1, int(round(0.04 / max(0.01, float(resolution)))))
-    near_ext = _morph(ext, near_r, False, True)
+    near_ext = _morph(ext, 2, True, True)
     interior_obs = (~main_free) & (~ext)
-    group_obs = _morph(_morph(interior_obs, 1, True, True), 1, True, False) if float(resolution) < 0.035 else interior_obs
+    # At 1 cm/px, close 1-px LiDAR dropout gaps (<=2 cm) when grouping sparse furniture perimeters;
+    # at >=2 cm/px, avoid fusing distinct close legs/features separated by a 1-px free gap.
+    group_obs = _morph(_morph(interior_obs, 1, True, True), 1, True, False) if resolution < 0.015 else interior_obs
     vis = np.zeros((h, w), dtype=bool)
     nested_mask = np.zeros((h, w), dtype=bool)
     legs_mask = np.zeros((h, w), dtype=bool)
@@ -292,8 +310,17 @@ def _denoise_preserve_corners(mask: np.ndarray) -> np.ndarray:
     return mask & (n4 >= 2)
 
 
-def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, resolution: float = 0.05) -> np.ndarray:
-    """Restore wall-attached thin raw occupied protrusions without undoing straightened walls."""
+def _keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thick: float, has_close: bool, res: float) -> bool:
+    if min(ds) != 1 or len(comp) < 2:
+        return False
+    thick = len(comp) / float(max(1, span))
+    if thick > max_thick:
+        return False
+    return (has_close and max(ds) <= max(min_proj, int(round(0.25 / res)))) or max(ds) >= min_proj
+
+
+def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, resolution: float = 0.05, close_occ=None) -> np.ndarray:
+    """Restore wall-attached thin raw occupied protrusions (incl. 4x1 cm cabinet ends)."""
     clipped = raw_occ & nav_free
     if not np.any(clipped):
         return np.zeros_like(raw_occ, dtype=bool)
@@ -308,23 +335,40 @@ def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, reso
         dist[(~cur) & nxt] = step
         cur = nxt
     dist[nav_free & (~cur)] = min_proj + 3
-    h, w = raw_occ.shape
-    vis = np.zeros((h, w), dtype=bool)
-    keep = np.zeros((h, w), dtype=bool)
+    vis = np.zeros(raw_occ.shape, dtype=bool)
+    keep = np.zeros(raw_occ.shape, dtype=bool)
     rs, cs = np.where(clipped)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if vis[y0, x0]:
             continue
         comp = _bfs_4conn(clipped, vis, y0, x0)
-        ds = [int(dist[y, x]) for y, x in comp]
         ys, xs = zip(*comp)
         span = max(max(ys) - min(ys) + 1, max(xs) - min(xs) + 1)
-        if len(comp) >= 2 and min(ds) == 1 and max(ds) >= min_proj and (len(comp) / float(max(1, span))) <= max_thick:
+        has_close = close_occ is not None and any(bool(close_occ[y, x]) for y, x in comp)
+        if _keep_thin_wall_comp(comp, [int(dist[y, x]) for y, x in comp], span, min_proj, max_thick, has_close, res):
             keep[list(ys), list(xs)] = True
     return keep
 
 
-def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05, raw_occ: np.ndarray = None) -> tuple:
+def _build_denoised_lidar_layer(arr: np.ndarray, nav_arr: np.ndarray, legs_mask: np.ndarray, raw_occ_clean: np.ndarray, close_occ, resolution: float) -> np.ndarray:
+    """Build true denoised LiDAR layer keeping legs, shelf hits, and near-wall reflections."""
+    res = max(0.01, float(resolution))
+    lidar = np.full(arr.shape, 205, dtype=np.uint8)
+    nav_free = nav_arr == 254
+    lidar[nav_free] = 254
+    near_r = max(1, int(round(0.06 / res)))
+    near_nav = _morph(nav_free, near_r, True, True)
+    occ = raw_occ_clean & near_nav
+    p = np.pad(occ.astype(np.uint8), 1, mode="constant", constant_values=0)
+    n8 = p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:] + p[1:-1, :-2] + p[1:-1, 2:] + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    keep_occ = occ & (n8 > 0)
+    if close_occ is not None:
+        keep_occ |= occ & close_occ
+    lidar[keep_occ | (legs_mask & near_nav)] = 0
+    return lidar
+
+
+def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05, raw_occ: np.ndarray = None, close_occ=None) -> tuple:
     # Rasterize pixel-corner polygons at 2x scale and sample odd indices (cell centers) to avoid +1 px SE shift/bloat.
     clean_im = Image.new("L", (w * 2, h * 2), 205)
     draw = ImageDraw.Draw(clean_im)
@@ -343,7 +387,7 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
     )
     nav_arr[(~nav_free) & dil8] = 0
     if raw_occ is not None:
-        thin_keep = _preserve_thin_wall_features(raw_occ, nav_free, resolution=resolution)
+        thin_keep = _preserve_thin_wall_features(raw_occ, nav_free, resolution=resolution, close_occ=close_occ)
         nav_arr[thin_keep] = 0
         nav_free = nav_arr == 254
     display_arr = nav_arr.copy()
@@ -361,8 +405,7 @@ def _diag_or_base(outer_poly: list) -> int:
 
 def _finalize_reconstruct(arr, res, free, occ, unk, free_before, prune_stats, spec_bar, pruned_out, main_free, ext, valid_close, valid_vis):
     h, w = arr.shape
-    floor_env = _fill_1px_pinholes(~ext) if res >= 0.035 else _morph(_morph(~ext, 1, False, True), 1, False, False)
-    floor_env = _denoise_preserve_corners(floor_env)
+    floor_env = _denoise_preserve_corners(_fill_1px_pinholes(~ext))
     env_polys0 = _trace_boundary_polygons(floor_env)
     if not env_polys0:
         base_stats = {
@@ -378,14 +421,15 @@ def _finalize_reconstruct(arr, res, free, occ, unk, free_before, prune_stats, sp
     nested_mask, legs_mask, nested_count, leg_clusters, islands = _classify_interior_components(arr, main_free, ext, unk, occ, resolution=res, close_occ=valid_close, visited_mask=valid_vis)
     prune_r = max(1, int(round(0.04 / max(0.01, res))))
     raw_occ_clean = occ & (~wedge_mask) & (~_morph(pruned_out, prune_r, True, True)) if (np.any(wedge_mask) or np.any(pruned_out)) else occ
-    nav_arr, display_arr, free_after = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask, resolution=res, raw_occ=raw_occ_clean)
+    nav_arr, display_arr, free_after = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask, resolution=res, raw_occ=raw_occ_clean, close_occ=valid_close)
+    lidar_arr = _build_denoised_lidar_layer(arr, nav_arr, legs_mask, raw_occ_clean, valid_close, res)
     stats = {
         "nested_furniture_count": nested_count, "leg_clusters": leg_clusters,
         "ajar_doors_opened": doors_opened, "outer_verts": len(outer_poly),
         "diag_edges": _diag_or_base(outer_poly), "free_cells_before": free_before, "free_cells_after": free_after,
         **prune_stats,
     }
-    return {"nav": nav_arr, "display": display_arr, "lidar": nav_arr.copy(), "islands": islands, "specular_mask": spec_bar, "stats": stats}
+    return {"nav": nav_arr, "display": display_arr, "lidar": lidar_arr, "islands": islands, "specular_mask": spec_bar, "stats": stats}
 
 
 def _run_reconstruct(arr: np.ndarray, resolution: float = 0.05, close_occ=None, visited_mask=None) -> dict:

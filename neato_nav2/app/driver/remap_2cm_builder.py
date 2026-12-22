@@ -75,11 +75,25 @@ class Remap2cmBuilder:
         self.initialized = True
         return True
 
+    @staticmethod
+    def _clamp_pads(cur: int, p_lo: int, p_hi: int, max_dim: int) -> tuple:
+        avail = max(0, max_dim - cur)
+        tot = p_lo + p_hi
+        if tot <= avail:
+            return p_lo, p_hi
+        if avail == 0:
+            return 0, 0
+        c_lo = min(p_lo, (avail * p_lo) // max(1, tot))
+        return c_lo, min(p_hi, avail - c_lo)
+
     def _expand_arrays(self, pad_n: int, pad_s: int, pad_w: int, pad_e: int):
+        max_dim = max(1600, int(round(32.0 * self.inv_res)))
+        pad_s, pad_n = self._clamp_pads(self.h, pad_s, pad_n, max_dim)
+        pad_w, pad_e = self._clamp_pads(self.w, pad_w, pad_e, max_dim)
+        if not (pad_n or pad_s or pad_w or pad_e):
+            return False
         new_h = self.h + pad_n + pad_s
         new_w = self.w + pad_w + pad_e
-        if new_h > 1600 or new_w > 1600:
-            return False
         r_sl = slice(pad_n, pad_n + self.h)
         c_sl = slice(pad_w, pad_w + self.w)
         for name in ("log_odds", "obs_mask", "close_hits", "barrier_contra", "visited_mask", "ir_recessed_hits", "ir_passthrough_hits", "ir_closer_hits"):
@@ -96,25 +110,32 @@ class Remap2cmBuilder:
     def _in_world_bounds(self, x: float, y: float) -> bool:
         return (self.ox <= float(x) <= (self.ox + self.w * self.res)) and (self.oy <= float(y) <= (self.oy + self.h * self.res))
 
-    def ensure_dynamic_bounds(self, x: float, y: float, reach_m: float = 4.2) -> bool:
-        """Initialize or expand the 2 cm grid dynamically around robot pose (zero prior map)."""
-        if not self.initialized:
-            half = 6.0
-            self.ox = round(float(x) - half, 3)
-            self.oy = round(float(y) - half, 3)
-            side = max(16, int(round((2.0 * half) * self.inv_res)))
-            self._alloc_grids(side, side)
-            self.scan_count = 0
-            self.initialized = True
-            return True
+    def _alloc_initial_dynamic(self, x: float, y: float):
+        half = 5.0 if self.res < 0.015 else 6.0
+        self.ox = round(float(x) - half, 3)
+        self.oy = round(float(y) - half, 3)
+        side = max(16, int(round((2.0 * half) * self.inv_res)))
+        self._alloc_grids(side, side)
+        self.scan_count = 0
+        self.initialized = True
+
+    def _needed_pads(self, x: float, y: float, reach_m: float) -> tuple:
         margin = 0.50
-        step_px = max(16, int(round(4.0 * self.inv_res)))
+        step_px = max(16, int(round((2.5 if self.res < 0.015 else 4.0) * self.inv_res)))
         pad_w = step_px if (float(x) - reach_m) < (self.ox + margin) else 0
         pad_e = step_px if (float(x) + reach_m) > (self.ox + self.w * self.res - margin) else 0
         pad_s = step_px if (float(y) - reach_m) < (self.oy + margin) else 0
         pad_n = step_px if (float(y) + reach_m) > (self.oy + self.h * self.res - margin) else 0
-        if pad_n or pad_s or pad_w or pad_e:
-            return True if self._expand_arrays(pad_n, pad_s, pad_w, pad_e) else self._in_world_bounds(x, y)
+        return pad_n, pad_s, pad_w, pad_e
+
+    def ensure_dynamic_bounds(self, x: float, y: float, reach_m: float = 4.2) -> bool:
+        """Initialize or expand the fine grid dynamically around robot pose (zero prior map)."""
+        if not self.initialized:
+            self._alloc_initial_dynamic(x, y)
+            return True
+        pads = self._needed_pads(x, y, reach_m)
+        if any(pads):
+            return True if self._expand_arrays(*pads) else self._in_world_bounds(x, y)
         return True
 
     def _polish_pose_2cm(self, rx: float, ry: float, rth: float, rs: np.ndarray, degs: np.ndarray, laser_x: float, laser_y: float) -> tuple:
@@ -142,8 +163,9 @@ class Remap2cmBuilder:
             ca, sa = math.cos(ty), math.sin(ty)
             px = ca * lx_r - sa * ly_r
             py = sa * lx_r + ca * ly_r
-            for dx in (-0.02, 0.0, 0.02):
-                for dy in (-0.02, 0.0, 0.02):
+            step = self.res
+            for dx in (-step, 0.0, step):
+                for dy in (-step, 0.0, step):
                     cols = np.rint((rx + dx + px - self.ox) * self.inv_res).astype(np.int32)
                     rows = (self.h - 1) - np.rint((ry + dy + py - self.oy) * self.inv_res).astype(np.int32)
                     inb = (rows >= 0) & (rows < self.h) & (cols >= 0) & (cols < self.w)
@@ -258,7 +280,8 @@ class Remap2cmBuilder:
     def _carve_rays(self, tx: float, ty: float, reaches: np.ndarray, cs: np.ndarray, ss: np.ndarray, stop_at_occ: bool = False):
         if reaches.size == 0 or float(np.max(reaches)) < 0.16:
             return
-        steps = np.arange(0.14, float(np.max(reaches)), 0.015, dtype=np.float32)
+        step_m = max(0.008, min(0.015, self.res * 0.85))
+        steps = np.arange(0.14, float(np.max(reaches)), step_m, dtype=np.float32)
         if steps.size == 0:
             return
         mask = steps[None, :] <= reaches[:, None]

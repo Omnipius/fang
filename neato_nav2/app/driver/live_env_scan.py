@@ -13,8 +13,11 @@ from PIL import Image
 from furniture_map import commit_furniture_updates_to_static
 from grid_ops import area_cells_for_m2
 from map_layers import (
+    _mark_nav_lidar_discrepancies,
+    _overlay_aux_ir_layers,
     apply_features_to_nav_map,
     build_ir_layer_array,
+    load_aux_layers,
     load_sensor_features,
     merge_session_observations,
     save_sensor_features,
@@ -399,6 +402,8 @@ class LiveEnvScanMixin:
             res, ox, oy = float(base_smap["res"]), float(base_smap["ox"]), float(base_smap["oy"])
             ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lidar_arr)
             nav_arr = apply_features_to_nav_map(nav_base_arr, feats, res, ox, oy)
+            _overlay_aux_ir_layers(ir_arr, load_aux_layers(maps_dir, (h, w)) or {}, None)
+            _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lidar_arr, res)
             ir_p, nav_p = os.path.join(maps_dir, "map_ir.pgm"), os.path.join(maps_dir, "map.pgm")
             _atomic_save_pgm(ir_p, ir_arr)
             _atomic_save_pgm(nav_p, nav_arr)

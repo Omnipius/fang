@@ -439,7 +439,7 @@ class MappingControllerMixin:
         sf_stats = self._persist_remap_sensor_features("/data/maps") if use_2cm else {}
         # rebuild_layers_from_clean writes synchronized layers to /data/maps AND mirrors them to /homeassistant/neato_nav2.
         rebuild_layers_from_clean(
-            cleaned_arr, display_arr, "/data/maps", res, ox, oy,
+            rec["lidar"], display_arr, "/data/maps", res, ox, oy,
             raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"],
         )
         if use_2cm or aligned_rot:

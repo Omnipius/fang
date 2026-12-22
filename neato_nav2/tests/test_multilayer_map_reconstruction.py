@@ -241,9 +241,12 @@ class MultilayerMapReconstructionTests(unittest.TestCase):
         self.assertTrue(bool(np.all(pruned[65:105, 136:176])))
 
     def test_collapse_short_cardinal_blips_preserves_straight_walls_and_corners(self):
-        # Rectangle with a pure-cardinal 20 cm wide x 4 cm deep blip on the top horizontal wall
-        poly = [[0, 0], [40, 0], [40, 2], [50, 2], [50, 0], [100, 0], [100, 80], [0, 80]]
-        out = _collapse_short_cardinal_blips(poly, resolution=0.02)
+        # 20 cm wide x 4 cm deep cardinal protrusion (cabinet end / wall jog) must be preserved,
+        # while a 1-px (2 cm) x 1-px (2 cm) speckle collapses.
+        poly_keep = [[0, 0], [40, 0], [40, 2], [50, 2], [50, 0], [100, 0], [100, 80], [0, 80]]
+        self.assertEqual(len(_collapse_short_cardinal_blips(poly_keep, resolution=0.02)), 8)
+        poly_noise = [[0, 0], [40, 0], [40, 1], [41, 1], [41, 0], [100, 0], [100, 80], [0, 80]]
+        out = _collapse_short_cardinal_blips(poly_noise, resolution=0.02)
         ys = [pt[1] for pt in out]
         self.assertEqual(len(out), 4)
         self.assertEqual(sorted(set(ys)), [0, 80])
@@ -316,11 +319,11 @@ class MultilayerMapReconstructionTests(unittest.TestCase):
         ys_top = sorted({pt[1] for pt in out_step if pt[1] < 50})
         self.assertNotIn(29, ys_top)
         self.assertEqual(ys_top, [24, 27, 30])
-        # Diagonal (6 px = 12 cm at 2 cm) squares cleanly, and >64 blips collapse completely
+        # 12 cm x 4 cm cardinal steps must be preserved; 2 cm x 2 cm speckles collapse completely
         many = [[0, 120], [0, 0]]
         for k in range(70):
             x = 20 + k * 20
-            many.extend([[x, 0], [x, 2], [x + 6, 2], [x + 6, 0]])
+            many.extend([[x, 0], [x, 1], [x + 1, 1], [x + 1, 0]])
         many.extend([[1450, 0], [1450, 120]])
         out_many = _regularize_poly(many, tol_deg=15.0, resolution=0.02)
         self.assertEqual(len(out_many), 4)
@@ -338,7 +341,9 @@ class MultilayerMapReconstructionTests(unittest.TestCase):
         raw[51:54, 89:93] = 0  # detached corner cap separated by 1-px free row 54
         rec = map_cleaner.reconstruct_multilayer_maps(raw, resolution=res)
         self.assertEqual(len([i for i in rec["islands"] if i["snapped_rect"]]), 1)
-        self.assertEqual(rec["stats"]["leg_clusters"], 0)
+        # Without morphological leg-fusion, the detached 6x8 cm corner cap is kept as its own
+        # non-fused feature instead of becoming a tab on the ottoman island.
+        self.assertEqual(rec["stats"]["leg_clusters"], 1)
 
     def test_flush_ir_contact_and_clear_aux_layers(self):
         import math

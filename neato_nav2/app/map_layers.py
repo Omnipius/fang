@@ -340,6 +340,23 @@ def nearest_feature(features: list, x: float, y: float, kind: str, max_dist_m: f
     return _find_matching_feature(features or [], kind, float(x), float(y), float(max_dist_m))
 
 
+def _mark_nav_lidar_discrepancies(ir_arr: np.ndarray, nav_arr: np.ndarray, lid_arr: np.ndarray, res: float):
+    """Mark IR_CLOSER_LOW where nav barrier has no nearby LiDAR return (overhang/recess/bench)."""
+    tol = max(1, int(round(0.03 / max(0.005, float(res)))))
+    lid_occ = lid_arr < 100
+    h, w = lid_occ.shape
+    px = np.pad(lid_occ, ((0, 0), (tol, tol)), mode="constant", constant_values=False)
+    row_dil = np.zeros_like(lid_occ)
+    for dc in range(-tol, tol + 1):
+        row_dil |= px[:, tol + dc : tol + dc + w]
+    py = np.pad(row_dil, ((tol, tol), (0, 0)), mode="constant", constant_values=False)
+    near_lid = np.zeros_like(lid_occ)
+    for dr in range(-tol, tol + 1):
+        near_lid |= py[tol + dr : tol + dr + h, :]
+    missing = (nav_arr < 100) & (~near_lid)
+    ir_arr[missing & ((ir_arr == IR_UNOBSERVED) | (ir_arr == IR_AGREES))] = IR_CLOSER_LOW
+
+
 def _overlay_aux_ir_layers(ir_arr: np.ndarray, aux_layers: dict, specular_mask):
     if aux_layers:
         for key, val in (("ir_closer", IR_CLOSER_LOW), ("ir_recessed", IR_RECESSED), ("ir_passthrough", IR_PASSTHROUGH_BARRIER)):
@@ -420,6 +437,7 @@ def rebuild_layers_from_clean(
         from map_furniture_layers import apply_furniture_sensor_layers
         apply_furniture_sensor_layers(raw_arr, nav_arr, lid_out, ir_arr, islands, res, display_arr=disp_out)
     _overlay_aux_ir_layers(ir_arr, eff_aux or {}, specular_mask)
+    _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lid_out, res)
     lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
     lidar_yml = os.path.join(maps_dir, "map_lidar.yaml")
     ir_pgm = os.path.join(maps_dir, "map_ir.pgm")

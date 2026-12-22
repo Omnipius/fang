@@ -127,16 +127,18 @@ def _has_rect_support(fill: float, corners: int, edge_cov: dict) -> bool:
 
 
 def _is_snapped_rect(area_m2: float, aspect: float, fill: float, vis_in: bool, corners: int, edge_cov: dict) -> bool:
-    if not (area_m2 >= 0.22 and aspect <= 3.5 and fill >= 0.52 and not vis_in):
+    if not (area_m2 >= 0.05 and aspect <= 3.5 and fill >= 0.52 and not vis_in):
         return False
     return _has_rect_support(fill, corners, edge_cov)
 
 
 def _is_open_shelf(snapped: bool, inner_free_frac: float, rec_occ: int, aspect: float, corners: int, res: float) -> bool:
-    min_rec_occ = max(6, int(round(0.004 / (res * res))))
-    if not (snapped and inner_free_frac >= 0.10 and rec_occ >= min_rec_occ):
+    min_rec_occ = max(4, int(round(0.002 / (res * res))))
+    if not snapped or rec_occ < min_rec_occ:
         return False
-    return aspect >= 1.30 or (corners >= 3 and inner_free_frac >= 0.20) or (corners == 4 and inner_free_frac >= 0.18)
+    if inner_free_frac >= 0.03:
+        return True
+    return aspect >= 1.15 or corners >= 3
 
 
 def regularize_interior_island(
@@ -157,7 +159,8 @@ def regularize_interior_island(
     fill = float(np.count_nonzero(core[by0 : by1 + 1, bx0 : bx1 + 1])) / float(max(1, (by1 - by0 + 1) * (bx1 - bx0 + 1)))
     raw_occ = raw_arr < 100
     edge_cov = _edge_coverage(raw_occ | core, bbox, max(1, int(round(0.04 / res))))
-    corners = _corner_hits(raw_occ, bbox, max(2, int(round(0.14 / res))))
+    q_max = max(1, min(by1 - by0 + 1, bx1 - bx0 + 1) // 3)
+    corners = _corner_hits(raw_occ, bbox, max(1, min(q_max, int(round(0.14 / res)))))
     inner_free_frac, rec_occ, vis_in = _inner_metrics(raw_arr, bbox, res, visited_mask)
     snapped = _is_snapped_rect(h_m * w_m, aspect, fill, vis_in, corners, edge_cov)
     if snapped:
@@ -241,10 +244,24 @@ def _layers_valid(raw_arr, nav_arr, lidar_arr, ir_arr) -> bool:
     return raw_arr.shape == sh and nav_arr.shape == sh and ir_arr.shape == sh
 
 
+def _has_interior_raw_occ(raw_arr: np.ndarray, bbox: tuple, res: float) -> bool:
+    by0, by1, bx0, bx1 = bbox
+    inset = max(2, int(round(0.06 / res)))
+    if (by1 - by0) <= 2 * inset or (bx1 - bx0) <= 2 * inset:
+        return False
+    sub_occ = raw_arr[by0 + inset : by1 - inset + 1, bx0 + inset : bx1 - inset + 1] < 100
+    if not np.any(sub_occ):
+        return False
+    p = np.pad(sub_occ.astype(np.uint8), 1, mode="constant", constant_values=0)
+    n8 = p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:] + p[1:-1, :-2] + p[1:-1, 2:] + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    min_occ = max(4, int(round(0.002 / (res * res))))
+    return int(np.count_nonzero(sub_occ & (n8 > 0))) >= min_occ
+
+
 def _apply_single_island(info: dict, raw_arr: np.ndarray, nav_arr: np.ndarray, lidar_arr: np.ndarray, ir_arr: np.ndarray, disp, res: float):
     bbox = info["bbox"]
     by0, by1, bx0, bx1 = bbox
-    if info.get("is_overhang_shelf"):
+    if info.get("is_overhang_shelf") or _has_interior_raw_occ(raw_arr, bbox, res):
         _update_shelf_layers(raw_arr, lidar_arr, ir_arr, bbox, res)
     else:
         _stamp_solid_rect_layers(lidar_arr, ir_arr, bbox)

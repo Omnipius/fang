@@ -195,7 +195,7 @@ def _is_axis_ripple(a, b, mids: list, along: int, perp: int, resolution: float =
     res = max(0.01, float(resolution))
     d_perp_max = 1.05 if res >= 0.035 else 0.65
     along_lo, along_hi = 0.20 / res, (1.20 if res >= 0.035 else 0.70) / res
-    span_max = max(1.5, 0.15 / res)
+    span_max = 3.0 if res >= 0.035 else max(1.0, 0.025 / res)
     d_along = abs(b[along] - a[along])
     d_perp = abs(b[perp] - a[perp])
     mid_perp = 0.5 * (a[perp] + b[perp])
@@ -301,8 +301,8 @@ def _square_diagonals_pass(pts: list, resolution: float = 0.05):
 
 
 def _is_short_blip(a, b, mids: list, along: int, perp: int, res: float) -> bool:
-    max_span = 0.28 / res
-    max_exc = 0.08 / res
+    max_span = max(1.0, 0.025 / res)
+    max_exc = max(1.0, 0.02 / res)
     if abs(b[perp] - a[perp]) > 0.5:
         return False
     base_p = 0.5 * (a[perp] + b[perp])
@@ -344,7 +344,7 @@ def _collapse_blip_pass(p: list, res: float):
 
 
 def _collapse_short_cardinal_blips(p_in: list, resolution: float = 0.05) -> list:
-    """Collapse short (<=28 cm wide, <=8 cm deep) collinear cardinal jitter blips at fine resolution."""
+    """Collapse short (<=2.5 cm wide, <=2 cm deep) collinear cardinal jitter blips at fine resolution."""
     res = max(0.01, float(resolution))
     if res >= 0.035 or len(p_in) < 6:
         return p_in
@@ -367,7 +367,7 @@ def _try_flatten_1px_step(p: list, i: int, res: float) -> bool:
     if abs(p_c[perp] - p_b[perp]) > 1.05 or abs(p_c[along] - p_b[along]) > 0.5:
         return False
     len1, len2 = abs(p_b[along] - p_a[along]), abs(p_d[along] - p_c[along])
-    if min(len1, len2) < 2.0 or (len1 + len2) < (0.28 / res):
+    if min(len1, len2) < max(8.0, 0.40 / res) or (len1 + len2) < (0.80 / res):
         return False
     if len1 >= len2:
         p_c[perp] = p_d[perp] = p_b[perp]
@@ -377,7 +377,7 @@ def _try_flatten_1px_step(p: list, i: int, res: float) -> bool:
 
 
 def _flatten_1px_wall_steps(p_in: list, resolution: float = 0.05) -> list:
-    """Flatten strictly 1-px (2 cm) cardinal wall wobbles while preserving all >=4 cm steps."""
+    """Flatten strictly 1-px cardinal wall wobbles on long walls (>=40 cm each side, >=80 cm combined)."""
     res = max(0.01, float(resolution))
     if res >= 0.035 or len(p_in) < 6:
         return p_in
