@@ -55,6 +55,7 @@ class EspTransportMixin:
                 return False
 
     def _handle_disconnect(self):
+        was_passive = bool(getattr(self, "passive_mapping", False))
         self._last_disconnect_ts = time.monotonic()
         self.engaged = False
         self.auto_mode = False
@@ -67,6 +68,25 @@ class EspTransportMixin:
             except OSError:
                 pass
             self.sock = None
+        if was_passive and not self.rx_stop_ev.is_set() and not getattr(self, "_passive_reconnecting", False):
+            self._spawn_passive_reconnect()
+
+    def _spawn_passive_reconnect(self):
+        self._passive_reconnecting = True
+        def _loop():
+            try:
+                for attempt in range(1, 6):
+                    if self.rx_stop_ev.is_set():
+                        return
+                    time.sleep(1.5 if attempt == 1 else 2.5)
+                    if self.rx_stop_ev.is_set():
+                        return
+                    if hasattr(self, "_reconnect_passive_mapping_once") and self._reconnect_passive_mapping_once():
+                        self.get_logger().info(f"[PASSIVE_RECONNECT] Resumed passive mapping stream on attempt {attempt}/5")
+                        return
+            finally:
+                self._passive_reconnecting = False
+        threading.Thread(target=_loop, daemon=True).start()
 
     def _clear_handshake_q(self):
         while not self.handshake_q.empty():
@@ -142,6 +162,21 @@ class EspTransportMixin:
                 self._rx_fail(f"TCP recv error: {exc}")
                 break
 
+    def _roam_hint_eligible(self) -> bool:
+        active = bool((self.engaged and self.auto_mode) or getattr(self, "passive_mapping", False))
+        return active and bool(self.sock) and not self.uart_fault_ev.is_set()
+
+    def _maybe_keepalive_roam_hint(self):
+        if not self._roam_hint_eligible():
+            return
+        now = time.monotonic()
+        last_t = float(getattr(self, "_last_telem_ts", 0.0) or 0.0)
+        last_h = float(getattr(self, "_last_keepalive_roam_hint_ts", 0.0) or 0.0)
+        if last_t > 0.0 and (now - last_t) > 6.5 and (last_h == 0.0 or (now - last_h) >= 30.0):
+            self._last_keepalive_roam_hint_ts = now
+            self._send_line("#ROAM_CHECK")
+            self.get_logger().info(f"[WIFI_HINT] Telemetry silent for {now - last_t:.1f}s -> sent #ROAM_CHECK")
+
     def _keepalive_loop(self):
         """Dedicated heartbeat so synchronous ROS/Nav2 waits never trip ESP32 deadman watchdog."""
         while True:
@@ -149,6 +184,7 @@ class EspTransportMixin:
             try:
                 if self.engaged and self.auto_mode and self.sock:
                     self._send_line("#KEEPALIVE")
+                self._maybe_keepalive_roam_hint()
             except Exception:
                 pass
 

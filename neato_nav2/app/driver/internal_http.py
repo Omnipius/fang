@@ -100,6 +100,7 @@ def _handle_post(node, path: str, body: dict):
         "/internal/diagnostics/segment_start": lambda: (node.motion_tracker.start_segment(str(body.get("kind", "stripes")), str(body.get("label", ""))), {"success": True})[1],
         "/internal/diagnostics/segment_end": lambda: _segment_end_resp(node),
         "/internal/mapping/start": lambda: node.start_mapping(str(body.get("mode", "stock_clean")), bool(body.get("dry_run", False))),
+        "/internal/mapping/checkpoint": lambda: node.checkpoint_mapping(str(body.get("tag", ""))),
         "/internal/mapping/save": lambda: node.save_mapping(),
         "/internal/mapping/stop": lambda: node.stop_mapping(),
         "/internal/live_env/reset": lambda: node._reset_live_env(),

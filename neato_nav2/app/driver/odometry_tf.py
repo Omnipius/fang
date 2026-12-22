@@ -53,6 +53,15 @@ class OdometryTfMixin:
         else:
             self.odom_x, self.odom_y, self.odom_th, self.vx, self.vth = ox, oy, oth, vx, vth
 
+    @staticmethod
+    def _compose_slam_odom(ox: float, oy: float, oth: float, slam_off: tuple) -> tuple:
+        bx, by, bth = slam_off
+        cb, sb = math.cos(bth), math.sin(bth)
+        return bx + cb * ox - sb * oy, by + sb * ox + cb * oy, wrap_angle(bth + oth)
+
+    def _effective_tf_odom(self, ox: float, oy: float, oth: float, slam_off: tuple) -> tuple:
+        return self._compose_slam_odom(ox, oy, oth, slam_off) if self.mode == "mapping" else (ox, oy, oth)
+
     def _broadcast_odom_tf(self, stamp=None):
         now = stamp if stamp is not None else self.get_clock().now().to_msg()
         if self.mode == "nav":
@@ -68,14 +77,15 @@ class OdometryTfMixin:
             tf_map.transform.rotation = yaw_to_quat(float(tyaw))
             self.tf_broadcaster.sendTransform(tf_map)
         ox, oy, oth, slam_off = self._get_odom_and_slam_offset()
+        tf_ox, tf_oy, tf_oth = self._effective_tf_odom(ox, oy, oth, slam_off)
         tf = TransformStamped()
         tf.header.stamp = now
         tf.header.frame_id = "odom"
         tf.child_frame_id = "base_link"
-        tf.transform.translation.x = ox
-        tf.transform.translation.y = oy
+        tf.transform.translation.x = float(tf_ox)
+        tf.transform.translation.y = float(tf_oy)
         tf.transform.translation.z = 0.0
-        tf.transform.rotation = yaw_to_quat(oth)
+        tf.transform.rotation = yaw_to_quat(tf_oth)
         self.tf_broadcaster.sendTransform(tf)
         self._publish_slam_odom_tf(now, ox, oy, oth, slam_off=slam_off)
         return now
@@ -84,11 +94,8 @@ class OdometryTfMixin:
         pub = getattr(self, "pub_slam_tf", None)
         if pub is None:
             return
-        bx, by, bth = slam_off if slam_off is not None else self._get_odom_and_slam_offset()[3]
-        cb, sb = math.cos(bth), math.sin(bth)
-        sx = bx + cb * ox - sb * oy
-        sy = by + sb * ox + cb * oy
-        sth = wrap_angle(bth + oth)
+        off = slam_off if slam_off is not None else self._get_odom_and_slam_offset()[3]
+        sx, sy, sth = self._compose_slam_odom(ox, oy, oth, off)
         tf_slam = TransformStamped()
         tf_slam.header.stamp = now
         tf_slam.header.frame_id = "odom"
@@ -117,6 +124,8 @@ class OdometryTfMixin:
         with self._tf_lock:
             tx, ty, tyaw = self.tf_map_odom
             ox, oy, oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
+            slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+        ox, oy, oth = self._effective_tf_odom(ox, oy, oth, slam_off)
         c, s = math.cos(tyaw), math.sin(tyaw)
         mx = tx + c * ox - s * oy
         my = ty + s * ox + c * oy
@@ -133,6 +142,8 @@ class OdometryTfMixin:
         self._odom_idle_div = 0
         now = self._broadcast_odom_tf()
         ox, oy, oth, vx_s, vth_s = self._get_odom_snapshot()
+        slam_off = self._get_odom_and_slam_offset()[3]
+        ox, oy, oth = self._effective_tf_odom(ox, oy, oth, slam_off)
         od = Odometry()
         od.header.stamp = now
         od.header.frame_id = "odom"

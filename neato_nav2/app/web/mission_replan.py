@@ -210,8 +210,8 @@ class MissionReplanMixin:
         new_zp = self._replan_single_zone(zid, c_xy)
         if not new_zp:
             return None, None, cur_env_ver
-        edge_arcs = filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
-        new_floops = edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy)
+        edge_arcs = [] if getattr(self, "_active_skip_furniture_loops", False) else filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
+        new_floops = [] if getattr(self, "_active_skip_furniture_loops", False) else (edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy))
         new_stripes = new_zp.get("stripe_waypoints") or []
         kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
         new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([new_stripes], "stripe", zid)
@@ -229,8 +229,8 @@ class MissionReplanMixin:
         if not new_zp:
             return None, [], cur_env_ver
         rem_stripes = filter_uncleaned_stripes(new_zp.get("stripe_waypoints") or [], tracker, c_xy)
-        edge_arcs = filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
-        new_floops = edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy, cleaned_thresh=0.55)
+        edge_arcs = [] if getattr(self, "_active_skip_furniture_loops", False) else filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
+        new_floops = [] if getattr(self, "_active_skip_furniture_loops", False) else (edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy, cleaned_thresh=0.55))
         kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
         new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([rem_stripes], "stripe", zid)
         self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
@@ -239,17 +239,26 @@ class MissionReplanMixin:
         self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Mid-sweep greedy replan for {zname} (env_v={cur_env_ver}, prev_v={planned_env_ver}, rem_stripes={len(rem_stripes)}, new_floops={len(new_floops)})")
         return rem_stripes, new_floops, cur_env_ver
 
+    def _filter_replan_zone_segs(self, plan: dict, zid: str) -> list:
+        segs = [s for s in (plan.get("segments") or []) if self._is_zone_seg(s, zid)]
+        if getattr(self, "_active_skip_furniture_loops", False):
+            return [s for s in segs if not (len(s) >= 3 and "furniture" in str(s[2]))]
+        return segs
+
     def _replan_single_zone(self, zid: str, cur_xy: tuple):
         try:
             all_z = self.mgr.zones_mgr.get_all().get("cleaning_zones") or []
             target = [z for z in all_z if z.get("id") == zid]
             if not target:
                 return None
-            plan = plan_coverage(target, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=MAP_DISPLAY_PGM, live_env_pgm=LIVE_ENV_PGM, all_zones=all_z)
+            lane_sp = float(getattr(self, "_active_lane_spacing_m", 0.25))
+            plan = plan_coverage(target, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, lane_spacing_m=lane_sp, start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=MAP_DISPLAY_PGM, live_env_pgm=LIVE_ENV_PGM, all_zones=all_z)
             zps = plan.get("zone_plans") or []
             if not zps:
                 return None
-            zps[0]["_segments"] = [s for s in (plan.get("segments") or []) if self._is_zone_seg(s, zid)]
+            if getattr(self, "_active_skip_furniture_loops", False):
+                zps[0]["furniture_edge_waypoints"] = []
+            zps[0]["_segments"] = self._filter_replan_zone_segs(plan, zid)
             return zps[0]
         except Exception as exc:
             self.mgr.get_logger().warning(f"Live zone replan failed ({zid}): {exc}")

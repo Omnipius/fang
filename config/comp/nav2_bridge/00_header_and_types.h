@@ -99,6 +99,7 @@ enum UartWait {
 inline int listen_fd = -1;
 inline int client_fd = -1;
 inline uint32_t client_connected_ms = 0;
+inline uint32_t last_host_rx_ms = 0;
 inline bool motors_active = false;
 inline bool wheels_moving = false;
 inline uint32_t last_motion_ms = 0;
@@ -162,16 +163,16 @@ inline uint32_t uart_recover_next_ms = 0;
 inline bool uart_dead = false;
 
 // Proactive Wi-Fi AP scanning & anti-flap roaming (no YAML changes required)
-static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 20000;
-static constexpr uint32_t WIFI_ROAM_URGENT_SCAN_INTERVAL_MS = 8000;
-static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 180000;
+static constexpr uint32_t WIFI_ROAM_SCAN_INTERVAL_MS = 12000;
+static constexpr uint32_t WIFI_ROAM_URGENT_SCAN_INTERVAL_MS = 6000;
+static constexpr uint32_t WIFI_ROAM_COOLDOWN_MS = 60000;
 static constexpr uint32_t WIFI_ROAM_SCAN_WAIT_MS = 2800;
 static constexpr uint32_t WIFI_ROAM_HANDOFF_DELAY_MS = 400;
-static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -66;
-static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -60;
-static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 12;
-static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -72;
-static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 12;
+static constexpr int8_t WIFI_ROAM_TRIGGER_RSSI = -64;
+static constexpr int8_t WIFI_ROAM_MIN_TARGET_RSSI = -62;
+static constexpr int8_t WIFI_ROAM_HYSTERESIS_DB = 10;
+static constexpr int8_t WIFI_ROAM_URGENT_RSSI = -70;
+static constexpr int8_t WIFI_ROAM_URGENT_GAIN_DB = 8;
 static constexpr uint32_t WIFI_ROAM_HANDOFF_TIMEOUT_MS = 10000;
 static constexpr uint32_t WIFI_DISCONN_RECONNECT_MS = 45000;
 static constexpr uint32_t WIFI_DISCONN_REBOOT_MS = 90000;

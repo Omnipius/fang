@@ -301,7 +301,12 @@ def _validate_quiet_remap_req(mission, data: dict):
         return None, "lane_spacing_m must be a finite number"
     if not math.isfinite(lane_spacing_m) or not (0.15 <= lane_spacing_m <= 1.50):
         return None, "lane_spacing_m must be between 0.15 and 1.50"
-    return {"zone_ids": zone_ids, "lane_spacing_m": lane_spacing_m, "auto_save": bool(data.get("auto_save", True))}, None
+    return {
+        "zone_ids": zone_ids,
+        "lane_spacing_m": lane_spacing_m,
+        "auto_save": bool(data.get("auto_save", True)),
+        "skip_furniture_loops": bool(data.get("skip_furniture_loops", True)),
+    }, None
 
 
 def _start_quiet_remap_sync(mgr, mission, data: dict) -> dict:
@@ -323,6 +328,7 @@ def _start_quiet_remap_sync(mgr, mission, data: dict) -> dict:
                 lane_spacing_m=opts["lane_spacing_m"],
                 remap_mode=True,
                 remap_auto_save=opts["auto_save"],
+                skip_furniture_loops=opts["skip_furniture_loops"],
             )
         except Exception as exc:
             mgr.stop_stack()

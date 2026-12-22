@@ -286,6 +286,30 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   }
 }
 
+inline void clear_pinned_bssid_and_reconnect() {
+  esp_err_t d_err = esp_wifi_disconnect();
+  if (d_err != ESP_OK) {
+    ESP_LOGW(TAG, "esp_wifi_disconnect failed: %d", (int) d_err);
+  }
+  wifi_config_t conf {};
+  esp_err_t g_err = esp_wifi_get_config(WIFI_IF_STA, &conf);
+  if (g_err == ESP_OK) {
+    conf.sta.bssid_set = false;
+    memset(conf.sta.bssid, 0, sizeof(conf.sta.bssid));
+    conf.sta.channel = 0;
+    esp_err_t s_err = esp_wifi_set_config(WIFI_IF_STA, &conf);
+    if (s_err != ESP_OK) {
+      ESP_LOGW(TAG, "esp_wifi_set_config clear BSSID failed: %d", (int) s_err);
+    }
+  } else {
+    ESP_LOGW(TAG, "esp_wifi_get_config failed: %d", (int) g_err);
+  }
+  esp_err_t c_err = esp_wifi_connect();
+  if (c_err != ESP_OK) {
+    ESP_LOGW(TAG, "esp_wifi_connect failed: %d", (int) c_err);
+  }
+}
+
 inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   auto *wf = esphome::wifi::global_wifi_component;
   if (!wf) {
@@ -324,17 +348,15 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     if (wifi_roam_handoff_active && (now_ms - wifi_roam_handoff_start_ms) >= WIFI_ROAM_HANDOFF_TIMEOUT_MS) {
       wifi_roam_handoff_active = false;
       ESP_LOGW(TAG, "WiFi roam handoff stalled (>10s) - clearing pinned BSSID and reconnecting");
-      esp_wifi_disconnect();
-      esp_wifi_connect();
+      clear_pinned_bssid_and_reconnect();
     } else if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_REBOOT_MS && !wheels_moving && !motors_active) {
       ESP_LOGE(TAG, "WiFi disconnected >=90s while stationary - triggering safe_reboot()");
       esphome::App.safe_reboot();
     } else if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_RECONNECT_MS &&
                (wifi_last_kick_ms == 0 || (now_ms - wifi_last_kick_ms) >= 15000)) {
       wifi_last_kick_ms = now_ms;
-      ESP_LOGW(TAG, "WiFi disconnected >=45s - kicking esp_wifi_disconnect/connect");
-      esp_wifi_disconnect();
-      esp_wifi_connect();
+      ESP_LOGW(TAG, "WiFi disconnected >=45s - clearing pinned BSSID and kicking reconnect");
+      clear_pinned_bssid_and_reconnect();
     }
     return;
   }
@@ -424,8 +446,8 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
       return;
     }
 
-    // Confirmed upgrade: pause wheels cleanly, notify driver, schedule two-phase AP switch
-    if (wheels_moving || motors_active) {
+    // Confirmed upgrade: pause wheels cleanly (TestMode only), notify driver, schedule two-phase AP switch
+    if (!passive_mode && (wheels_moving || motors_active)) {
       stop_wheels_only(uart);
     }
     last_motion_ms = now_ms;
@@ -450,13 +472,8 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   }
 
   // Phase B: Respect switch cooldown and periodic scan interval
-  bool hint_cd_ok = wifi_roam_host_hint && (wifi_roam_last_switch_ms == 0 || (now_ms - wifi_roam_last_switch_ms) >= 90000);
+  bool hint_cd_ok = wifi_roam_host_hint && (wifi_roam_last_switch_ms == 0 || (now_ms - wifi_roam_last_switch_ms) >= 30000);
   if (wifi_roam_last_switch_ms != 0 && (now_ms - wifi_roam_last_switch_ms) < WIFI_ROAM_COOLDOWN_MS && !hint_cd_ok) {
-    return;
-  }
-
-  if ((client_fd >= 0 && client_connected_ms > 0 && (now_ms - client_connected_ms) < 10000) ||
-      wait_state == WAIT_LDS || !tx_tcp_buf.empty()) {
     return;
   }
 
@@ -466,6 +483,14 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     wifi_roam_cand_bssid = {};
     wifi_roam_last_scan_ms = now_ms;
     wifi_roam_host_hint = false;
+    return;
+  }
+
+  if (client_fd >= 0 && client_connected_ms > 0 && (now_ms - client_connected_ms) < 10000) {
+    return;
+  }
+  bool silent_host = (client_fd >= 0 && last_host_rx_ms > 0 && (now_ms - last_host_rx_ms) >= 15000);
+  if (wait_state == WAIT_LDS || (!tx_tcp_buf.empty() && !silent_host && tx_tcp_buf.size() < 8192)) {
     return;
   }
 
@@ -597,6 +622,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
 #endif
       client_fd = nfd;
       client_connected_ms = esphome::millis();
+      last_host_rx_ms = client_connected_ms;
       last_motion_ms = client_connected_ms;
       auto_mode = false;
       passive_mode = false;
@@ -612,6 +638,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
     while (true) {
       int n = ::recv(client_fd, buf, sizeof(buf), MSG_DONTWAIT);
       if (n > 0) {
+        last_host_rx_ms = esphome::millis();
         rx_cmd_buf.append(buf, static_cast<size_t>(n));
         if (rx_cmd_buf.size() > 4096) {
           ESP_LOGW(TAG, "RX cmd buffer overflow, resetting");

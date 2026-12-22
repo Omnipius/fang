@@ -77,6 +77,11 @@ class MappingManagerMixin:
         if getattr(self, "mqtt_bridge", None):
             self.mqtt_bridge.publish_discovery()
 
+    def checkpoint_mapping(self, tag: str = "") -> dict:
+        if not self.is_running() or self.stack_mode not in ("mapping", "remap"):
+            return {"success": False, "message": "Mapping is not running"}
+        return self.call_driver("POST", "/internal/mapping/checkpoint", {"tag": str(tag or "")}, timeout=30.0)
+
     def save_mapping(self) -> dict:
         if not self.is_running() or self.stack_mode not in ("mapping", "remap"):
             return {"success": False, "message": "Mapping is not running"}

@@ -75,14 +75,14 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             for zp in zone_plans
         )
 
-    def _launch_mission_thread(self, zone_plans: list, total_wps: int, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False):
+    def _launch_mission_thread(self, zone_plans: list, total_wps: int, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False):
         with self.lock:
             self.cancel_ev.clear()
             self.state = "running"
             self.active_zones = [zp["zone_name"] for zp in zone_plans]
             self.wp_index, self.wp_total = 0, total_wps
             self.message = f"Starting clean ({len(zone_plans)} zone(s), {total_wps} steps)"
-            self.thread = threading.Thread(target=self._run, args=(zone_plans, bool(vacuum), bool(brush), bool(dock_after), bool(remap_mode), bool(remap_auto_save)), daemon=True)
+            self.thread = threading.Thread(target=self._run, args=(zone_plans, bool(vacuum), bool(brush), bool(dock_after), bool(remap_mode), bool(remap_auto_save), bool(skip_furniture_loops)), daemon=True)
             self.thread.start()
 
     def _select_zones(self, zone_ids):
@@ -92,38 +92,50 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         wanted = set(zone_ids)
         return all_zones, [z for z in all_zones if z["id"] in wanted]
 
-    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False) -> dict:
+    def _strip_furniture_from_plan(self, plan: dict, zone_plans: list):
+        for zp in zone_plans:
+            zp["furniture_edge_waypoints"] = []
+        if "segments" in plan:
+            plan["segments"] = [s for s in (plan.get("segments") or []) if not (len(s) >= 3 and "furniture" in str(s[2]))]
+        if isinstance(plan.get("stats"), dict):
+            plan["stats"]["furniture_loop_count"] = 0
+
+    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
         sync_info = self.mgr.sync_keepout_mask()
         all_zones, selected = self._select_zones(zone_ids)
         if not selected:
             return {"success": False, "message": "No matching cleaning zones selected"}
         self._clear_ephemeral_live_env()
+        self._active_lane_spacing_m = float(lane_spacing_m)
+        self._active_skip_furniture_loops = bool(skip_furniture_loops)
         amcl = self.mgr.last_amcl or [0.0, 0.0, 0.0]
         plan = plan_coverage(selected, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, lane_spacing_m=float(lane_spacing_m), start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=MAP_DISPLAY_PGM, all_zones=all_zones)
-        self.mgr.last_preview = plan
         zone_plans = plan.get("zone_plans") or []
+        if skip_furniture_loops:
+            self._strip_furniture_from_plan(plan, zone_plans)
+        self.mgr.last_preview = plan
         total_wps = self._count_plan_wps(zone_plans)
         if total_wps == 0:
             return {"success": False, "message": "No reachable cleanable cells in selected zones"}
         if self.mgr.error_state:
             self.mgr.clear_error()
-        self._launch_mission_thread(zone_plans, total_wps, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save)
+        self._launch_mission_thread(zone_plans, total_wps, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save, skip_furniture_loops=skip_furniture_loops)
         if self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
-    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False) -> dict:
+    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
         with self.lock:
             if self._starting or (self.thread and self.thread.is_alive()):
                 return {"success": False, "message": "Cleaning mission already running"}
             self._starting = True
         try:
-            return self._start_locked(zone_ids, vacuum, brush, dock_after, lane_spacing_m=lane_spacing_m, remap_mode=remap_mode, remap_auto_save=remap_auto_save)
+            return self._start_locked(zone_ids, vacuum, brush, dock_after, lane_spacing_m=lane_spacing_m, remap_mode=remap_mode, remap_auto_save=remap_auto_save, skip_furniture_loops=skip_furniture_loops)
         finally:
             with self.lock:
                 self._starting = False
 
-    def _init_run_state(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False) -> dict:
+    def _init_run_state(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
         tracker = CleanedAreaTracker(self.mgr.meta)
         with self.lock:
             self.active_tracker, self.completed_zones = tracker, set()
@@ -134,6 +146,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         return {
             "zone_plans": zone_plans, "vacuum": vacuum, "brush": brush, "dock_after": dock_after,
             "remap_mode": bool(remap_mode), "remap_auto_save": bool(remap_auto_save),
+            "skip_furniture_loops": bool(skip_furniture_loops),
             "final_state": "done", "final_msg": "Remap completed" if remap_mode else "Clean completed",
             "run_id": datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
             "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -160,17 +173,28 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
                 self.wp_index = rs["step_done"]
         return entered, None, stripes, ok
 
+    def _checkpoint_after_zone(self, rs: dict, zid: str):
+        if rs.get("remap_mode") and hasattr(self.mgr, "checkpoint_mapping"):
+            try:
+                self.mgr.checkpoint_mapping(tag=zid)
+            except Exception as exc:
+                self.mgr.get_logger().warning(f"[SLAM_CHECKPOINT] Room checkpoint failed ({zid}): {exc}")
+
+    @staticmethod
+    def _effective_floops(rs: dict, raw_floops) -> list:
+        return [] if rs.get("skip_furniture_loops") else list(raw_floops or [])
+
     def _run_single_zone(self, rs: dict, zp: dict, z_idx: int) -> bool:
         zp, ok = self._pre_zone_prepare(rs, zp, z_idx)
         if not ok:
             return False
         zid, zname = zp["zone_id"], zp["zone_name"]
-        edge_wps, floops, stripes = zp.get("edge_waypoints") or [], zp.get("furniture_edge_waypoints") or [], zp.get("stripe_waypoints") or []
+        edge_wps, floops, stripes = zp.get("edge_waypoints") or [], self._effective_floops(rs, zp.get("furniture_edge_waypoints")), zp.get("stripe_waypoints") or []
         entered, fl_upd, st_upd, ok = self._try_enter_zone(rs, edge_wps, stripes, zname, zp, z_idx)
         if not ok:
             return False
         if fl_upd is not None:
-            floops, stripes = fl_upd, st_upd
+            floops, stripes = self._effective_floops(rs, fl_upd), st_upd
         if not entered:
             self.mgr.get_logger().warning(f"Skipping unreachable room {zname} (failed room entry)")
             rs["step_done"] += len(edge_wps) + sum(len(fl) for fl in floops) + len(stripes)
@@ -184,6 +208,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         with self.lock:
             self.completed_zones.add(zid)
             self.active_phase = "done"
+        self._checkpoint_after_zone(rs, zid)
         return True
 
     def _undock_if_needed(self):
@@ -210,8 +235,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         rs["planned_env_ver"] = int(cur_init.get("live_env_version") or 0)
         return True
 
-    def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False):
-        rs = self._init_run_state(zone_plans, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save)
+    def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False):
+        rs = self._init_run_state(zone_plans, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save, skip_furniture_loops=skip_furniture_loops)
         try:
             if not self._prepare_mission_start(rs):
                 return

@@ -37,7 +37,7 @@ class DriverServicesMixin:
             self.ext_pwr = int(kv["ExtPwrPresent"])
 
     def _accumulate_slam_odom_before_reset(self, zero_odom: bool = False):
-        if not getattr(self, "parallel_slam", False):
+        if not getattr(self, "parallel_slam", False) and getattr(self, "mode", "") != "mapping":
             if zero_odom:
                 self._zero_odom_locked()
             return
@@ -59,6 +59,7 @@ class DriverServicesMixin:
 
     def _reset_engage_state(self):
         self._accumulate_slam_odom_before_reset(zero_odom=True)
+        self._last_telem_ts = 0.0
         self.wheel_drops = False
         self.uart_fault_active = False
         for ev in (self.uart_fault_ev, self.uart_dead_ev, self.uart_recovered_ev):

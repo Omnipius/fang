@@ -327,7 +327,12 @@ class Nav2Manager(MappingManagerMixin):
             "active_segment_live": None, "recent_events": [], "recent_telemetry": [],
         }
 
-    def latch_error(self, fault_code: str, message: str, mission_info: dict = None, room_metrics: list = None, snapshot: dict = None) -> dict:
+    def latch_error(self, fault_code: str, message: str, mission_info: dict = None, room_metrics: list = None, snapshot: dict = None, already_checkpointed: bool = False) -> dict:
+        if not already_checkpointed and self.stack_mode in ("mapping", "remap") and self.is_running():
+            try:
+                self.checkpoint_mapping(tag=f"fault_{fault_code}")
+            except Exception as exc:
+                self.logger.warning(f"[SLAM_CHECKPOINT] Pre-fault checkpoint failed: {exc}")
         snap = snapshot if snapshot is not None else self.capture_snapshot()
         rec = self.diag.latch_fault(fault_code, message, ADDON_VERSION, mission_info, snap, room_metrics)
         self.error_state = self.diag.compact_error_summary(rec)

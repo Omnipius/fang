@@ -208,6 +208,7 @@ class NeatoDriver(
         self.uart_fault_ev, self.uart_recovered_ev, self.uart_dead_ev = threading.Event(), threading.Event(), threading.Event()
         self.uart_fault_active, self.uart_recoveries = False, 0
         self._last_wifi_roam_ts = self._last_disconnect_ts = self._last_engage_ok_ts = 0.0
+        self._last_keepalive_roam_hint_ts = 0.0
         self.lds_stalled_ev = threading.Event()
         self._slam_odom_offset = [0.0, 0.0, 0.0]
         self._slam_odom_started = False
@@ -215,6 +216,7 @@ class NeatoDriver(
     def _init_localization_state(self):
         self._tf_lock, self._loc_lock, self._chamfer_lock, self._env_lock = threading.Lock(), threading.Lock(), threading.Lock(), threading.Lock()
         self._handshake_lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._motion_cond = threading.Condition()
         self._shutdown_ev = threading.Event()
         self._pending_nav2_map_sync = None

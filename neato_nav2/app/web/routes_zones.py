@@ -33,6 +33,32 @@ def _compute_simulation(mgr, zone_ids: list) -> dict:
     return {"preview": plan, **sim}
 
 
+def _parse_remap_clean_opts(data: dict):
+    import math
+    try:
+        lane_sp = float(data.get("lane_spacing_m", 0.50))
+    except (TypeError, ValueError):
+        return None, "lane_spacing_m must be a finite number"
+    if not math.isfinite(lane_sp) or not (0.15 <= lane_sp <= 1.50):
+        return None, "lane_spacing_m must be between 0.15 and 1.50"
+    return lane_sp, None
+
+
+def _start_clean_in_remap(mission, zone_ids, data: dict, lane_sp: float) -> dict:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"success": False, "message": "Another mapping operation is already in progress"}
+    try:
+        return mission.start(
+            zone_ids,
+            bool(data.get("vacuum", False)), bool(data.get("brush", False)),
+            bool(data.get("dock_after", False)), lane_sp,
+            True, bool(data.get("auto_save", False)), bool(data.get("skip_furniture_loops", True)),
+        )
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
 def register_zone_routes(app, mgr, mission):
     """Register room/keep-out/divider management, preview, simulation, and clean mission endpoints."""
 
@@ -107,6 +133,11 @@ def register_zone_routes(app, mgr, mission):
         zone_ids = data.get("zone_ids")
         if isinstance(zone_ids, list) and len(zone_ids) == 0:
             return web.json_response({"success": False, "message": "Select at least one room to clean"})
+        if getattr(mgr, "stack_mode", "") == "remap":
+            lane_sp, err = _parse_remap_clean_opts(data)
+            if err is not None:
+                return web.json_response({"success": False, "message": err}, status=400)
+            return web.json_response(await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp))
         return web.json_response(await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True))))
 
     async def h_zones_get(_):

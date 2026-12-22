@@ -104,6 +104,9 @@ class MappingControllerMixin:
 
     def _reset_mapping_session_state(self):
         self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+        self._slam_odom_offset = [0.0, 0.0, 0.0]
+        self._slam_odom_started = True
+        self._last_telem_ts = 0.0
         with self.map_lock:
             self.latest_map = None
         self.dock_calib_ranges = None
@@ -120,6 +123,37 @@ class MappingControllerMixin:
         self.auto_mode = True
         self.engaged = True
         return {"success": True, "mode": "manual", "slam_active": self.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
+
+    def _finish_passive_handshake(self) -> bool:
+        pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
+        if "#PONG" not in pong or self.rx_stop_ev.is_set():
+            return False
+        ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
+        return "PASSIVE_ON" in ack and not self.rx_stop_ev.is_set()
+
+    def _reconnect_passive_mapping_once(self) -> bool:
+        with self.ctrl_lock:
+            if self.rx_stop_ev.is_set():
+                return False
+            try:
+                if hasattr(self, "_accumulate_slam_odom_before_reset"):
+                    self._accumulate_slam_odom_before_reset(zero_odom=True)
+                s = self._open_bridge_socket(hot_reconnect=True)
+                if self.rx_stop_ev.is_set():
+                    s.close()
+                    return False
+                self.sock = s
+                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
+                self.rx_thread.start()
+                if not self._finish_passive_handshake():
+                    raise RuntimeError("Passive reconnect aborted or handshake failed")
+                self._last_telem_ts = 0.0
+                self.passive_mapping = True
+                return True
+            except Exception as exc:
+                self.get_logger().warning(f"[PASSIVE_RECONNECT] Attempt failed: {exc}")
+                self._close_sock_quiet()
+                return False
 
     def _start_stock_mapping(self) -> dict:
         ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
@@ -186,34 +220,39 @@ class MappingControllerMixin:
             f.write(yaml_text)
         os.replace(tmp_y, yml_p)
 
-    def _copy_posegraph_mirrors(self, targets: list):
+    def _copy_posegraph_mirrors(self, src_dir: str, base_name: str, targets: list):
+        tok = f"{os.getpid()}.{threading.get_ident()}"
         for d in targets:
-            if d == "/data/maps":
+            if d == src_dir:
                 continue
             for ext in (".posegraph", ".data"):
-                src = f"/data/maps/map{ext}"
+                src = os.path.join(src_dir, f"{base_name}{ext}")
                 if os.path.exists(src):
                     os.makedirs(d, exist_ok=True)
-                    tmp = os.path.join(d, f"map{ext}.tmp.{os.getpid()}")
+                    tmp = os.path.join(d, f"{base_name}{ext}.tmp.{tok}")
                     with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
                         dfp.write(sfp.read())
-                    os.replace(tmp, os.path.join(d, f"map{ext}"))
+                    os.replace(tmp, os.path.join(d, f"{base_name}{ext}"))
 
-    def _serialize_slam_posegraph(self, targets: list):
+    def _serialize_posegraph_to(self, src_dir: str, base_name: str, targets: list) -> bool:
         cli = None
         try:
             from slam_toolbox.srv import SerializePoseGraph
             cli = self.create_client(SerializePoseGraph, "/slam_toolbox/serialize_map")
             if not cli.wait_for_service(timeout_sec=1.5):
                 return False
+            os.makedirs(src_dir, exist_ok=True)
             req = SerializePoseGraph.Request()
-            req.filename = "/data/maps/map"
+            req.filename = os.path.join(src_dir, base_name)
             fut = cli.call_async(req)
             ev = threading.Event()
             fut.add_done_callback(lambda _: ev.set())
             if not ev.wait(timeout=10.0) or fut.result() is None:
                 return False
-            self._copy_posegraph_mirrors(targets)
+            res_obj = fut.result()
+            if hasattr(res_obj, "result") and int(res_obj.result) != 0:
+                return False
+            self._copy_posegraph_mirrors(src_dir, base_name, targets)
             return True
         except Exception as exc:
             self.get_logger().warning(f"SLAM posegraph serialization skipped: {exc}")
@@ -224,6 +263,70 @@ class MappingControllerMixin:
                     self.destroy_client(cli)
                 except Exception:
                     pass
+
+    def _serialize_slam_posegraph(self, targets: list):
+        return self._serialize_posegraph_to("/data/maps", "map", targets)
+
+    @staticmethod
+    def _build_raw_map_from_msg(msg) -> tuple:
+        w, h = int(msg.info.width), int(msg.info.height)
+        res = round(float(msg.info.resolution), 4)
+        ox, oy = round(float(msg.info.origin.position.x), 3), round(float(msg.info.origin.position.y), 3)
+        raw = np.array(msg.data, dtype=np.int16).reshape((h, w))
+        grid = np.full((h, w), 205, dtype=np.uint8)
+        grid[raw >= 65] = 0
+        grid[(raw >= 0) & (raw <= 25)] = 254
+        return np.flipud(grid), w, h, res, ox, oy
+
+    @staticmethod
+    def _write_checkpoint_dir(d: str, raw_img, yaml_text: str):
+        os.makedirs(d, exist_ok=True)
+        tok = f"{os.getpid()}.{threading.get_ident()}"
+        p = os.path.join(d, "map_checkpoint.raw.pgm")
+        tmp_p = f"{p}.tmp.{tok}.pgm"
+        raw_img.save(tmp_p, format="PPM")
+        os.replace(tmp_p, p)
+        y = os.path.join(d, "map_checkpoint.yaml")
+        tmp_y = f"{y}.tmp.{tok}"
+        with open(tmp_y, "w", encoding="utf-8", newline="\n") as f:
+            f.write(yaml_text)
+        os.replace(tmp_y, y)
+
+    def _get_save_lock(self):
+        lock = getattr(self, "_save_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._save_lock = lock
+        return lock
+
+    def checkpoint_mapping(self, tag: str = "") -> dict:
+        """Atomically save a non-destructive SLAM checkpoint without overwriting active map files."""
+        with self._get_save_lock():
+            with self.map_lock:
+                msg = self.latest_map
+            if msg is None or msg.info.width == 0 or msg.info.height == 0:
+                return {"success": False, "message": "No SLAM map received yet"}
+            raw_arr, w, h, res, ox, oy = self._build_raw_map_from_msg(msg)
+            yaml_text = (
+                f"image: map_checkpoint.raw.pgm\nmode: trinary\nresolution: {res}\n"
+                f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
+                f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
+            )
+            raw_img = Image.fromarray(raw_arr, mode="L")
+            ckpt_dir = "/data/maps/checkpoint"
+            targets = [ckpt_dir]
+            ha_ckpt = "/homeassistant/neato_nav2/checkpoint"
+            if os.path.isdir("/homeassistant"):
+                targets.append(ha_ckpt)
+            pg_ok = self._serialize_posegraph_to(ckpt_dir, "map_checkpoint", targets)
+            self._write_checkpoint_dir(ckpt_dir, raw_img, yaml_text)
+            if ha_ckpt in targets:
+                try:
+                    self._write_checkpoint_dir(ha_ckpt, raw_img, yaml_text)
+                except Exception as exc:
+                    self.get_logger().warning(f"HA checkpoint mirror skipped: {exc}")
+            self.get_logger().info(f"[SLAM_CHECKPOINT] tag={tag or 'auto'} {w}x{h}@{res} origin=({ox},{oy}) posegraph={pg_ok}")
+            return {"success": True, "tag": tag, "posegraph_saved": pg_ok, "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}}
 
     def _persist_dock_calibration(self, cal_path: str = "/data/dock_calibration.json") -> dict:
         if self.dock_calib_ranges is None and os.path.exists(cal_path):
@@ -248,18 +351,15 @@ class MappingControllerMixin:
             self.get_logger().warning(f"HA map mirror skipped ({ha_dir}): {exc}")
 
     def save_mapping(self) -> dict:
+        with self._get_save_lock():
+            return self._save_mapping_locked()
+
+    def _save_mapping_locked(self) -> dict:
         with self.map_lock:
             msg = self.latest_map
         if msg is None or msg.info.width == 0 or msg.info.height == 0:
             return {"success": False, "message": "No SLAM map received yet — let the robot scan more before saving"}
-        w, h = int(msg.info.width), int(msg.info.height)
-        res = round(float(msg.info.resolution), 4)
-        ox, oy = round(float(msg.info.origin.position.x), 3), round(float(msg.info.origin.position.y), 3)
-        raw = np.array(msg.data, dtype=np.int16).reshape((h, w))
-        grid = np.full((h, w), 205, dtype=np.uint8)
-        grid[raw >= 65] = 0
-        grid[(raw >= 0) & (raw <= 25)] = 254
-        raw_arr = np.flipud(grid)
+        raw_arr, w, h, res, ox, oy = self._build_raw_map_from_msg(msg)
         cleaned_arr, display_arr, clean_stats = clean_occupancy_map_layers(raw_arr, resolution=res)
         yaml_text = (
             f"image: map.pgm\nmode: trinary\nresolution: {res}\n"

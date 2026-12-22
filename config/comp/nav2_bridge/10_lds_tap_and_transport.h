@@ -708,6 +708,7 @@ inline void close_client(esphome::uart::UARTComponent *uart) {
     client_fd = -1;
   }
   client_connected_ms = 0;
+  last_host_rx_ms = 0;
   wifi_roam_host_hint = false;
   wifi_roam_scan_was_hint = false;
   rx_cmd_buf.clear();

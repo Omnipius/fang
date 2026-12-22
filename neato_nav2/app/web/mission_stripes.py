@@ -258,6 +258,19 @@ class MissionStripesMixin:
         ctx["idx"] = min(adv, total_len)
         return True
 
+    def _checkpoint_and_handle_fault(self, rs: dict, fault_code, mission_info: dict):
+        did_ckpt = False
+        if (rs.get("remap_mode") or getattr(self.mgr, "stack_mode", "") == "remap") and self.mgr.is_running() and hasattr(self.mgr, "checkpoint_mapping"):
+            did_ckpt = True
+            try:
+                self.mgr.checkpoint_mapping(tag="pre_fault")
+            except Exception as exc:
+                self.mgr.get_logger().warning(f"[SLAM_CHECKPOINT] Pre-fault checkpoint failed: {exc}")
+        if rs.get("preserve_remap_stack"):
+            self.mgr.get_logger().error(f"[REMAP_PRESERVED] {rs['final_msg']}")
+        else:
+            self.mgr.latch_error(fault_code, rs["final_msg"], mission_info=mission_info, room_metrics=rs["room_metrics"], snapshot=rs["fault_snapshot"], already_checkpointed=did_ckpt)
+
     def _finalize_mission_run(self, rs: dict):
         try:
             if self.mgr.is_running():
@@ -293,10 +306,7 @@ class MissionStripesMixin:
         with self.lock:
             self.state, self.message = rs["final_state"], rs["final_msg"]
         if rs["final_state"] in ("fault", "error"):
-            if rs.get("preserve_remap_stack"):
-                self.mgr.get_logger().error(f"[REMAP_PRESERVED] {rs['final_msg']}")
-            else:
-                self.mgr.latch_error(fault_code, rs["final_msg"], mission_info=self.get_status(), room_metrics=rs["room_metrics"], snapshot=rs["fault_snapshot"])
+            self._checkpoint_and_handle_fault(rs, fault_code, self.get_status())
         elif self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
 
