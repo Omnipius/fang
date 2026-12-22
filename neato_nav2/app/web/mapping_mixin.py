@@ -101,15 +101,20 @@ class MappingManagerMixin:
                 self.stop_stack()
         return res
 
+    def _explore_saved_flag(self) -> bool:
+        if self.stack_mode != "mapping":
+            return False
+        try:
+            ex = self.call_driver("GET", "/internal/mapping/explore_status", None, 3.0) or {}
+            st_ex = ex.get("state")
+            return st_ex in ("completed", "low_battery", "timeout") or (st_ex == "disconnected" and int(ex.get("frontiers_visited", 0)) >= 1)
+        except Exception:
+            return False
+
     def stop_mapping(self) -> dict:
         saved_explore = False
         if self.is_running() and self.stack_mode in ("mapping", "remap"):
-            if self.stack_mode == "mapping":
-                try:
-                    ex = self.call_driver("GET", "/internal/mapping/explore_status", None, 3.0)
-                    saved_explore = (ex or {}).get("state") in ("completed", "low_battery", "timeout")
-                except Exception:
-                    pass
+            saved_explore = self._explore_saved_flag()
             try:
                 self._http_json("POST", "/internal/mapping/stop", timeout=25.0)
             except Exception as exc:

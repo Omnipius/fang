@@ -129,6 +129,66 @@ class MappingControllerMixin:
                 self._close_sock_quiet()
                 return False
 
+    def _finish_manual_handshake(self) -> bool:
+        pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
+        if "#PONG" not in pong or self.rx_stop_ev.is_set():
+            return False
+        self._handshake_cmd("TestMode On", wait_s=2.5)
+        self._handshake_cmd("SetLDSRotation On", wait_s=2.0)
+        self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.0)
+        time.sleep(1.0)
+        ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+        return "AUTO_ON" in ack and not self.rx_stop_ev.is_set()
+
+    def _reconnect_safe_to_engage(self) -> bool:
+        if self.rx_stop_ev.is_set() or getattr(self, "wheel_drops", False):
+            return False
+        exp = getattr(self, "_frontier_explorer", None)
+        if exp is not None and exp._stop_ev.is_set():
+            return False
+        err = (getattr(self, "last_error", "") or "").lower()
+        return ("watchdog" not in err) and (not err.startswith("wheel extended"))
+
+    def _finalize_manual_reconnect(self) -> bool:
+        self._send_geom_config()
+        if hasattr(self, "_push_initial_tf_line"):
+            self._push_initial_tf_line()
+        if not self._reconnect_safe_to_engage():
+            return False
+        if hasattr(self, "goal_cancel_ev"):
+            self.goal_cancel_ev.clear()
+        self.last_error = ""
+        self.valid_rays = 0
+        self._last_scan_ts = self._last_telem_ts = 0.0
+        self.auto_mode = self.engaged = True
+        self.get_logger().info("[MANUAL_RECONNECT] Resumed manual mapping bridge cleanly")
+        return True
+
+    def _reconnect_manual_mapping_once(self) -> bool:
+        with self.ctrl_lock:
+            if not self._reconnect_safe_to_engage():
+                return False
+            self._engage_handshake_active = True
+            try:
+                if hasattr(self, "_accumulate_slam_odom_before_reset"):
+                    self._accumulate_slam_odom_before_reset(zero_odom=True)
+                s = self._open_bridge_socket(hot_reconnect=True)
+                if not self._reconnect_safe_to_engage():
+                    s.close()
+                    return False
+                self.sock = s
+                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
+                self.rx_thread.start()
+                if not self._finish_manual_handshake() or not self._finalize_manual_reconnect():
+                    raise RuntimeError("Manual reconnect aborted or handshake failed")
+                return True
+            except Exception as exc:
+                self.get_logger().warning(f"[MANUAL_RECONNECT] Attempt failed: {exc}")
+                self._close_sock_quiet()
+                return False
+            finally:
+                self._engage_handshake_active = False
+
     def _start_stock_mapping(self) -> dict:
         ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
         if "PASSIVE_ON" not in ack:
@@ -400,6 +460,7 @@ class MappingControllerMixin:
         return out
 
     def stop_mapping(self) -> dict:
+        self.rx_stop_ev.set()
         exp = getattr(self, "_frontier_explorer", None)
         if exp is not None:
             exp.stop(timeout_s=10.0)

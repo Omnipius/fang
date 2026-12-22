@@ -54,6 +54,8 @@ class FrontierExplorer:
         self.message = "Idle"
         self.frontiers_visited = 0
         self.failed_goals = []
+        self._goal_attempts = []
+        self._reconnect_count = 0
         self.start_pose = (0.0, 0.0, 0.0)
 
     def _set_status(self, state: str, msg: str):
@@ -79,6 +81,8 @@ class FrontierExplorer:
             if cancel_ev is not None:
                 cancel_ev.clear()
             self.failed_goals = []
+            self._goal_attempts = []
+            self._reconnect_count = 0
             self.frontiers_visited = 0
             self.state = "starting"
             self.message = "Starting zero-prior exploration"
@@ -88,6 +92,8 @@ class FrontierExplorer:
 
     def stop(self, timeout_s: float = 5.0):
         self._stop_ev.set()
+        if hasattr(self.driver, "rx_stop_ev"):
+            self.driver.rx_stop_ev.set()
         cancel_ev = getattr(self.driver, "goal_cancel_ev", None)
         if cancel_ev is not None:
             cancel_ev.set()
@@ -125,6 +131,26 @@ class FrontierExplorer:
         if rear_min >= 0.28:
             self.driver.execute_move_primitive(-0.08, 0.08, stop_on_obstacle=False)
 
+    def _reconnect_allowed(self) -> bool:
+        if self._stop_ev.is_set() or getattr(self.driver, "wheel_drops", False):
+            return False
+        return self._reconnect_count < 6 and hasattr(self.driver, "_reconnect_manual_mapping_once")
+
+    def _try_hot_reconnect(self) -> bool:
+        if not self._reconnect_allowed():
+            return False
+        for attempt in range(1, 4):
+            if self._stop_ev.is_set() or getattr(self.driver, "wheel_drops", False):
+                return False
+            if attempt > 1 and self._stop_ev.wait(2.0):
+                return False
+            _log(self.driver, f"Hot reconnect attempt {attempt}/3 (total={self._reconnect_count + 1}/6)")
+            if self.driver._reconnect_manual_mapping_once():
+                self._reconnect_count += 1
+                self._wait_initial_sensors(timeout_s=4.0)
+                return not self._stop_ev.is_set() and not getattr(self.driver, "wheel_drops", False) and bool(getattr(self.driver, "engaged", False) and getattr(self.driver, "sock", None) is not None)
+        return False
+
     def _drive_leg_to(self, wx: float, wy: float) -> bool:
         for _ in range(12):
             if self._stop_ev.is_set() or not getattr(self.driver, "engaged", True):
@@ -149,7 +175,8 @@ class FrontierExplorer:
         if self._stop_ev.is_set():
             return "cancelled"
         if not getattr(self.driver, "engaged", False) or getattr(self.driver, "sock", None) is None:
-            return "disconnected"
+            if not self._try_hot_reconnect():
+                return "disconnected"
         if (time.monotonic() - t0) >= self.max_duration_s:
             return "timeout"
         if getattr(self.driver, "wheel_drops", False) or getattr(self.driver, "last_error", ""):
@@ -197,22 +224,20 @@ class FrontierExplorer:
 
     def _disengage_after_explore(self):
         drv = self.driver
-        if getattr(drv, "sock", None) is None:
-            return
         drv.engaged = drv.auto_mode = drv.vacuum_on = drv.brush_on = False
-        with (getattr(drv, "ctrl_lock", None) or nullcontext()):
-            if getattr(drv, "sock", None) is None:
-                return
-            _send_explore_teardown_cmds(drv)
-            if hasattr(drv, "rx_stop_ev"):
-                drv.rx_stop_ev.set()
-            if hasattr(drv, "_handle_disconnect"):
-                drv._handle_disconnect()
-            if hasattr(drv, "ha_switch"):
-                try:
-                    drv.ha_switch(False)
-                except Exception:
-                    pass
+        if getattr(drv, "sock", None) is not None:
+            with (getattr(drv, "ctrl_lock", None) or nullcontext()):
+                if getattr(drv, "sock", None) is not None:
+                    _send_explore_teardown_cmds(drv)
+                    if hasattr(drv, "rx_stop_ev"):
+                        drv.rx_stop_ev.set()
+                    if hasattr(drv, "_handle_disconnect"):
+                        drv._handle_disconnect()
+        if hasattr(drv, "ha_switch"):
+            try:
+                drv.ha_switch(False)
+            except Exception:
+                pass
 
     def _at_start_dock_area(self) -> bool:
         rx, ry, _rth = self._current_pose()
@@ -245,13 +270,17 @@ class FrontierExplorer:
             if self._can_return_drive(reason):
                 self._drive_return_and_dock(reason)
         finally:
-            if auto_save and reason in ("complete", "low_battery", "timeout"):
+            should_save = auto_save and (
+                reason in ("complete", "low_battery", "timeout")
+                or (reason == "disconnected" and self.frontiers_visited >= 1)
+            )
+            if should_save:
                 self._set_status("saving", "Saving auto-aligned 2 cm map")
                 _log(self.driver, f"Saving 2 cm map ({reason})")
                 res = self.driver.save_mapping()
                 saved_ok = bool((res or {}).get("success", False))
                 _log(self.driver, f"Save result: {res}")
-            if reason in ("complete", "low_battery", "timeout"):
+            if reason in ("complete", "low_battery", "timeout", "disconnected"):
                 self._disengage_after_explore()
         self._set_status("completed" if reason == "complete" else reason, f"Exploration finished ({reason})")
         _log(self.driver, f"Finished ({reason}, frontiers_visited={self.frontiers_visited}, saved={saved_ok})")
@@ -291,6 +320,21 @@ class FrontierExplorer:
             cal_res = cal.run_sync(self.driver, clear_stop=False)
             _log(self.driver, f"Autonomous calibration result: success={cal_res.get('success')} msg={cal_res.get('message', '')}")
 
+    def _record_interrupted_goal(self, gx: float, gy: float, moved_m: float):
+        if not getattr(self.driver, "engaged", False) or getattr(self.driver, "sock", None) is None:
+            _log(self.driver, f"Frontier ({gx}, {gy}) interrupted by disconnect; deferring to reconnect")
+            return
+        with self._lock:
+            hit = next((e for e in self._goal_attempts if math.hypot(gx - e[0], gy - e[1]) < 0.35), None)
+            if hit is None:
+                hit = [gx, gy, 0]
+                self._goal_attempts.append(hit)
+            hit[2] += 1
+            tries = hit[2]
+            if moved_m < 0.25 or tries >= 2:
+                self.failed_goals.append((gx, gy))
+        _log(self.driver, f"Frontier ({gx}, {gy}) interrupted (moved={moved_m:.2f}m, tries={tries})")
+
     def _explore_step(self, empty_streak: int) -> int:
         grid = self._export_grid()
         if grid is None:
@@ -304,12 +348,18 @@ class FrontierExplorer:
             time.sleep(1.0)
             return empty_streak + 1
         goal = fronts[0]
-        _log(self.driver, f"Navigating to frontier ({goal['x']}, {goal['y']}) dist={goal['dist_m']}m cells={goal['cells']}")
-        path = plan_frontier_path(raw, res, ox, oy, self._current_pose()[:2], (goal["x"], goal["y"]))
-        if not path or not self._drive_waypoints(path):
+        gx, gy = float(goal["x"]), float(goal["y"])
+        _log(self.driver, f"Navigating to frontier ({gx}, {gy}) dist={goal['dist_m']}m cells={goal['cells']}")
+        start_xy = self._current_pose()[:2]
+        path = plan_frontier_path(raw, res, ox, oy, start_xy, (gx, gy))
+        if not path:
             with self._lock:
-                self.failed_goals.append((goal["x"], goal["y"]))
-            _log(self.driver, f"Frontier ({goal['x']}, {goal['y']}) unreachable/failed")
+                self.failed_goals.append((gx, gy))
+            _log(self.driver, f"Frontier ({gx}, {gy}) unreachable")
+            return 0
+        if not self._drive_waypoints(path):
+            cx, cy = self._current_pose()[:2]
+            self._record_interrupted_goal(gx, gy, math.hypot(cx - start_xy[0], cy - start_xy[1]))
             return 0
         self.frontiers_visited += 1
         if goal.get("near_wall") and hasattr(self.driver, "execute_rotate_primitive"):

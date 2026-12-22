@@ -175,7 +175,7 @@ def _idle_watchdog_tick(mgr, mission):
             mgr.stop_stack()
     elif mgr.stack_mode == "mapping":
         ex = mgr.call_driver("GET", "/internal/mapping/explore_status", None, 3.0) or {}
-        if ex.get("state") in ("completed", "low_battery", "timeout") and not ex.get("running"):
+        if ex.get("state") in ("completed", "low_battery", "timeout", "disconnected") and not ex.get("running"):
             mgr.get_logger().info(f"Frontier exploration ended ({ex.get('state')}); refreshing map & returning to standby")
             mgr.stop_mapping()
 

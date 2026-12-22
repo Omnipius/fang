@@ -182,6 +182,9 @@ class DriverServicesMixin:
         if hasattr(self, "tf_map_odom") and hasattr(self, "_send_line"):
             with (getattr(self, "_tf_lock", None) or nullcontext()):
                 tx0, ty0, tyaw0 = self.tf_map_odom
+                slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+            if hasattr(self, "_effective_map_odom_tf"):
+                tx0, ty0, tyaw0 = self._effective_map_odom_tf(tx0, ty0, tyaw0, slam_off=slam_off)
             self._send_line(f"#TF {tx0:.4f} {ty0:.4f} {tyaw0:.4f}")
 
     def srv_engage(self, req, res):

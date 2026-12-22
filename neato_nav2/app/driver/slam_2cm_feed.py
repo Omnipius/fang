@@ -12,10 +12,16 @@ def _scan_pose_in_map(driver, scan_odom: tuple) -> tuple:
     if tf_lock is not None:
         with tf_lock:
             tx, ty, tyaw = driver.tf_map_odom
+            slam_off = tuple(getattr(driver, "_slam_odom_offset", (0.0, 0.0, 0.0)))
     else:
         tx, ty, tyaw = driver.tf_map_odom
-    ct, st = math.cos(tyaw), math.sin(tyaw)
+        slam_off = tuple(getattr(driver, "_slam_odom_offset", (0.0, 0.0, 0.0)))
     sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
+    if getattr(driver, "mode", "") == "mapping":
+        bx, by, bth = slam_off
+        cb, sb = math.cos(bth), math.sin(bth)
+        sox, soy, soth = bx + cb * sox - sb * soy, by + sb * sox + cb * soy, wrap_angle(bth + soth)
+    ct, st = math.cos(tyaw), math.sin(tyaw)
     rx = float(tx) + ct * sox - st * soy
     ry = float(ty) + st * sox + ct * soy
     rth = wrap_angle(float(tyaw) + soth)

@@ -163,9 +163,18 @@ class OdometryTfMixin:
         self._update_amcl_from_tf()
         return tx, ty, tyaw
 
+    def _effective_map_odom_tf(self, tx: float, ty: float, tyaw: float, slam_off: tuple = None) -> tuple:
+        if getattr(self, "mode", "") != "mapping":
+            return float(tx), float(ty), float(tyaw)
+        off = slam_off if slam_off is not None else tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+        bx, by, bth = float(off[0]), float(off[1]), float(off[2])
+        c, s = math.cos(float(tyaw)), math.sin(float(tyaw))
+        return float(tx) + c * bx - s * by, float(ty) + s * bx + c * by, wrap_angle(float(tyaw) + bth)
+
     def _send_tf_if_auto(self, tx: float, ty: float, tyaw: float):
         if self.auto_mode and self.sock:
-            self._send_line(f"#TF {tx:.4f} {ty:.4f} {tyaw:.4f}")
+            etx, ety, etyaw = self._effective_map_odom_tf(tx, ty, tyaw)
+            self._send_line(f"#TF {etx:.4f} {ety:.4f} {etyaw:.4f}")
 
     def _sync_idle_tick(self):
         do_sync = (self._idle_tick % 4 == 0)
