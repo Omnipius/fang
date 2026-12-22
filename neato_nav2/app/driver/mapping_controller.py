@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 
 from driver.dock_geometry import ols_y_of_x
-from map_cleaner import clean_occupancy_map_layers
+from map_cleaner import reconstruct_multilayer_maps
 from map_layers import (
     _mirror_to_ha,
     load_sensor_features,
@@ -403,18 +403,28 @@ class MappingControllerMixin:
         with self._get_save_lock():
             return self._save_mapping_locked()
 
-    def _save_mapping_locked(self) -> dict:
+    def _export_mapping_source(self) -> tuple:
         builder = getattr(self, "_remap_2cm", None)
+        if builder is not None and hasattr(builder, "export_snapshot"):
+            snap = builder.export_snapshot()
+            if not snap:
+                return None, None, None, "No 2 cm Chamfer-locked scans integrated yet"
+            return snap["exported"], snap["close_occ"], snap["aux_layers"], ""
         if builder is not None and hasattr(builder, "export_raw_map_and_close_occ"):
             exported, close_occ = builder.export_raw_map_and_close_occ()
-            err = "No 2 cm Chamfer-locked scans integrated yet"
-        else:
-            exported, err = self._extract_active_slam_raw()
-            close_occ = builder.export_close_occ_mask() if (builder is not None and hasattr(builder, "export_close_occ_mask")) else None
+            aux = builder.export_aux_layers() if hasattr(builder, "export_aux_layers") else None
+            return exported, close_occ, aux, "No 2 cm Chamfer-locked scans integrated yet"
+        exported, err = self._extract_active_slam_raw()
+        close_occ = builder.export_close_occ_mask() if (builder is not None and hasattr(builder, "export_close_occ_mask")) else None
+        return exported, close_occ, None, err
+
+    def _save_mapping_locked(self) -> dict:
+        exported, close_occ, aux_layers, err = self._export_mapping_source()
         if exported is None:
             return {"success": False, "message": f"{err} — let the robot scan more before saving"}
         raw_arr, w, h, res, ox, oy = exported
-        cleaned_arr, display_arr, clean_stats = clean_occupancy_map_layers(raw_arr, resolution=res, close_occ=close_occ)
+        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=aux_layers)
+        cleaned_arr, display_arr, clean_stats = rec["nav"], rec["display"], rec["stats"]
         yaml_text = (
             f"image: map.pgm\nmode: trinary\nresolution: {res}\n"
             f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
@@ -430,7 +440,10 @@ class MappingControllerMixin:
         use_chamfer = getattr(self, "_remap_2cm", None) is not None
         sf_stats = self._persist_remap_sensor_features("/data/maps") if use_chamfer else {}
         # rebuild_layers_from_clean writes synchronized layers to /data/maps AND mirrors them to /homeassistant/neato_nav2.
-        rebuild_layers_from_clean(cleaned_arr, display_arr, "/data/maps", res, ox, oy)
+        rebuild_layers_from_clean(
+            cleaned_arr, display_arr, "/data/maps", res, ox, oy,
+            raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"],
+        )
         if use_chamfer:
             self._remove_stale_posegraphs(targets)
             posegraph_saved = False

@@ -254,15 +254,44 @@ def _world_to_rc(x: float, y: float, h: int, res: float, ox: float, oy: float) -
     return (h - 1) - int(round((float(y) - oy) / res)), int(round((float(x) - ox) / res))
 
 
-def rasterize_bumper_overhangs(features: list, h: int, w: int, res: float, ox: float, oy: float, min_hits: int = 2) -> np.ndarray:
+def _near_lidar_occ(lidar_arr, row: int, col: int, res: float, dist_m: float = 0.20) -> bool:
+    if lidar_arr is None:
+        return True
+    h, w = lidar_arr.shape
+    rad = max(1, int(round(dist_m / max(1e-4, float(res)))))
+    patch = lidar_arr[max(0, row - rad) : min(h, row + rad + 1), max(0, col - rad) : min(w, col + rad + 1)]
+    return bool(np.any(patch < 100))
+
+
+def _overhang_confirmed(f: dict, row: int, col: int, res: float, min_hits: int, lidar_arr, require_multi_run_far: bool) -> bool:
+    runs = int(f.get("runs_seen", 0))
+    hits = int(f.get("hits", 0))
+    if runs >= 2:
+        return True
+    if not require_multi_run_far:
+        return hits >= min_hits
+    return hits >= max(3, min_hits) and _near_lidar_occ(lidar_arr, row, col, res, 0.20)
+
+
+def rasterize_bumper_overhangs(
+    features: list,
+    h: int,
+    w: int,
+    res: float,
+    ox: float,
+    oy: float,
+    min_hits: int = 2,
+    lidar_arr: np.ndarray = None,
+    require_multi_run_far: bool = False,
+) -> np.ndarray:
     """Return boolean mask of confirmed bumper_overhang features for planning and live_env."""
     mask = np.zeros((h, w), dtype=bool)
     for f in features or []:
         if f.get("kind") != "bumper_overhang":
             continue
-        if int(f.get("hits", 0)) < min_hits and int(f.get("runs_seen", 0)) < 2:
-            continue
         row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
+        if not _overhang_confirmed(f, row, col, res, min_hits, lidar_arr, require_multi_run_far):
+            continue
         rad = max(0, int(round(float(f.get("radius_m", 0.045)) / max(1e-4, float(res)))))
         r2 = rad * rad
         for dr in range(-rad, rad + 1):
@@ -292,11 +321,12 @@ def build_ir_layer_array(features: list, h: int, w: int, res: float, ox: float, 
     return ir_arr
 
 
-def apply_features_to_nav_map(lidar_arr: np.ndarray, features: list, res: float, ox: float, oy: float) -> np.ndarray:
+def apply_features_to_nav_map(lidar_arr: np.ndarray, features: list, res: float, ox: float, oy: float, require_multi_run_far: bool = False, ref_lidar: np.ndarray = None) -> np.ndarray:
     """Derive Navigation Layer (map.pgm) by layering confirmed overhangs & IR-only glass onto LIDAR layer."""
     nav = np.array(lidar_arr, dtype=np.uint8, copy=True)
     h, w = nav.shape
-    ovh = rasterize_bumper_overhangs(features, h, w, res, ox, oy, min_hits=2)
+    lref = ref_lidar if ref_lidar is not None else lidar_arr
+    ovh = rasterize_bumper_overhangs(features, h, w, res, ox, oy, min_hits=2, lidar_arr=lref, require_multi_run_far=require_multi_run_far)
     nav[ovh] = 0
     for f in features or []:
         if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2:
@@ -310,27 +340,84 @@ def nearest_feature(features: list, x: float, y: float, kind: str, max_dist_m: f
     return _find_matching_feature(features or [], kind, float(x), float(y), float(max_dist_m))
 
 
-def rebuild_layers_from_clean(lidar_arr: np.ndarray, display_arr: np.ndarray, maps_dir: str, res: float, ox: float, oy: float) -> dict:
+def _overlay_aux_ir_layers(ir_arr: np.ndarray, aux_layers: dict, specular_mask):
+    if aux_layers:
+        for key, val in (("ir_closer", IR_CLOSER_LOW), ("ir_recessed", IR_RECESSED), ("ir_passthrough", IR_PASSTHROUGH_BARRIER)):
+            grid = aux_layers.get(key)
+            if grid is not None and grid.shape == ir_arr.shape:
+                ir_arr[grid >= 2] = val
+    if specular_mask is not None and specular_mask.shape == ir_arr.shape and np.any(specular_mask):
+        mask = specular_mask & (ir_arr == IR_AGREES)
+        ir_arr[mask] = IR_RECESSED
+
+
+def _save_aux_layers(aux_path: str, aux_layers: dict, shape: tuple) -> bool:
+    payload = {}
+    for k, v in (aux_layers or {}).items():
+        if v is not None and getattr(v, "shape", None) == shape:
+            payload[k] = np.asarray(v)
+    if not payload:
+        return False
+    tmp = f"{aux_path}.tmp.{os.getpid()}.npz"
+    np.savez_compressed(tmp, **payload)
+    os.replace(tmp, aux_path)
+    return True
+
+
+def _load_aux_layers(aux_path: str, shape: tuple):
+    if not os.path.exists(aux_path):
+        return None
+    try:
+        with np.load(aux_path) as data:
+            out = {k: np.array(data[k]) for k in data.files if data[k].shape == shape}
+        return out or None
+    except Exception:
+        return None
+
+
+def rebuild_layers_from_clean(
+    lidar_arr: np.ndarray,
+    display_arr: np.ndarray,
+    maps_dir: str,
+    res: float,
+    ox: float,
+    oy: float,
+    raw_arr: np.ndarray = None,
+    aux_layers: dict = None,
+    islands: list = None,
+    specular_mask: np.ndarray = None,
+) -> dict:
     """Write pure LIDAR, IR, Navigation, and display map layers from clean LIDAR reconstruction."""
     os.makedirs(maps_dir, exist_ok=True)
     sf_path = os.path.join(maps_dir, "sensor_features.json")
+    aux_path = os.path.join(maps_dir, "map_aux.npz")
     feats = load_sensor_features(sf_path)
     h, w = lidar_arr.shape
-    ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lidar_arr)
-    nav_arr = apply_features_to_nav_map(display_arr, feats, res, ox, oy)
+    eff_aux = aux_layers if aux_layers is not None else _load_aux_layers(aux_path, (h, w))
+    aux_saved = _save_aux_layers(aux_path, aux_layers, (h, w)) if aux_layers is not None else False
+    lid_out = np.array(lidar_arr, dtype=np.uint8, copy=True)
+    disp_out = np.array(display_arr, dtype=np.uint8, copy=True)
+    ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lid_out)
+    multi_far = (raw_arr is not None) or (eff_aux is not None)
+    nav_arr = apply_features_to_nav_map(disp_out, feats, res, ox, oy, require_multi_run_far=multi_far, ref_lidar=lid_out)
+    if raw_arr is not None and islands:
+        from map_furniture_layers import apply_furniture_sensor_layers
+        apply_furniture_sensor_layers(raw_arr, nav_arr, lid_out, ir_arr, islands, res, display_arr=disp_out)
+    _overlay_aux_ir_layers(ir_arr, eff_aux or {}, specular_mask)
     lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
     lidar_yml = os.path.join(maps_dir, "map_lidar.yaml")
     ir_pgm = os.path.join(maps_dir, "map_ir.pgm")
     ir_yml = os.path.join(maps_dir, "map_ir.yaml")
     nav_pgm = os.path.join(maps_dir, "map.pgm")
     disp_pgm = os.path.join(maps_dir, "map_display.pgm")
-    _atomic_save_pgm(lidar_pgm, lidar_arr)
+    _atomic_save_pgm(lidar_pgm, lid_out)
     _atomic_write_bytes(lidar_yml, _yaml_for("map_lidar.pgm", res, ox, oy).encode("utf-8"))
     _atomic_save_pgm(ir_pgm, ir_arr)
     _atomic_write_bytes(ir_yml, _yaml_for("map_ir.pgm", res, ox, oy).encode("utf-8"))
     _atomic_save_pgm(nav_pgm, nav_arr)
-    _atomic_save_pgm(disp_pgm, display_arr)
-    for p in (lidar_pgm, lidar_yml, ir_pgm, ir_yml, nav_pgm, disp_pgm):
+    _atomic_save_pgm(disp_pgm, disp_out)
+    mirror_list = [lidar_pgm, lidar_yml, ir_pgm, ir_yml, nav_pgm, disp_pgm] + ([aux_path] if aux_saved else [])
+    for p in mirror_list:
         _mirror_to_ha(p, maps_dir)
     return {"features": len(feats), "shape": [h, w], "resolution": float(res)}
 

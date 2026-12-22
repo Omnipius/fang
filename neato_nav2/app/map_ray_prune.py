@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Physics-based pruning of specular/glass ray-bleed fans and unwalled window-escape cones."""
+
+from collections import deque
+
+import numpy as np
+
+from grid_ops import _ndi, disk_dilation, disk_erosion
+
+
+def _coerce_bool_mask(mask, shape: tuple):
+    if mask is None:
+        return None
+    arr = np.asarray(mask, dtype=bool)
+    return arr if arr.shape == shape else None
+
+
+def _cross_struct(radius: int) -> np.ndarray:
+    r = int(radius)
+    yy, xx = np.ogrid[-r : r + 1, -r : r + 1]
+    return (np.abs(xx) + np.abs(yy)) <= r
+
+
+def _cross_op_np(mask: np.ndarray, r: int, dilate_op: bool) -> np.ndarray:
+    h, w = mask.shape
+    padded = np.pad(mask, r, mode="constant", constant_values=False)
+    out = np.zeros((h, w), dtype=bool) if dilate_op else np.ones((h, w), dtype=bool)
+    for dy in range(-r, r + 1):
+        rem = r - abs(dy)
+        for dx in range(-rem, rem + 1):
+            sl = padded[r + dy : r + dy + h, r + dx : r + dx + w]
+            if dilate_op:
+                out |= sl
+            else:
+                out &= sl
+    return out
+
+
+def _cross_op(mask: np.ndarray, radius: int, dilate_op: bool) -> np.ndarray:
+    r = int(radius)
+    if r <= 0:
+        return mask.copy()
+    if _ndi is not None:
+        st = _cross_struct(r)
+        return _ndi.binary_dilation(mask, structure=st, border_value=0) if dilate_op else _ndi.binary_erosion(mask, structure=st, border_value=0)
+    return _cross_op_np(mask, r, dilate_op)
+
+
+def _morph_close_cross(mask: np.ndarray, radius: int) -> np.ndarray:
+    return _cross_op(_cross_op(mask, radius, True), radius, False)
+
+
+def _morph_open_disk(mask: np.ndarray, radius: int) -> np.ndarray:
+    r = float(radius)
+    return disk_dilation(disk_erosion(mask, r), r)
+
+
+def _bfs_comp(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
+    h, w = mask.shape
+    q = deque([(y0, x0)])
+    vis[y0, x0] = True
+    comp = []
+    while q:
+        cy, cx = q.popleft()
+        comp.append((cy, cx))
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
+                vis[ny, nx] = True
+                q.append((ny, nx))
+    return comp
+
+
+def _iter_components(mask: np.ndarray) -> list:
+    if not np.any(mask):
+        return []
+    if _ndi is not None:
+        lbl, _n = _ndi.label(mask, structure=_cross_struct(1))
+        slices = _ndi.find_objects(lbl)
+        return [(lbl[sl] == idx, sl) for idx, sl in enumerate(slices, 1) if sl is not None]
+    vis = np.zeros(mask.shape, dtype=bool)
+    comps = []
+    rs, cs = np.where(mask)
+    for y0, x0 in zip(rs.tolist(), cs.tolist()):
+        if not vis[y0, x0]:
+            pts = _bfs_comp(mask, vis, y0, x0)
+            ys, xs = zip(*pts)
+            y_lo, y_hi = min(ys), max(ys) + 1
+            x_lo, x_hi = min(xs), max(xs) + 1
+            cm = np.zeros((y_hi - y_lo, x_hi - x_lo), dtype=bool)
+            cm[np.asarray(ys) - y_lo, np.asarray(xs) - x_lo] = True
+            comps.append((cm, (slice(y_lo, y_hi), slice(x_lo, x_hi))))
+    return comps
+
+
+def _pad_slice(sl: tuple, shape: tuple, pad: int = 1) -> tuple:
+    h, w = shape
+    return slice(max(0, sl[0].start - pad), min(h, sl[0].stop + pad)), slice(max(0, sl[1].start - pad), min(w, sl[1].stop + pad))
+
+
+def _outer_wall_support(cm: np.ndarray, sl: tuple, occ_near: np.ndarray, exclude_m: np.ndarray) -> float:
+    psl = _pad_slice(sl, occ_near.shape, 1)
+    local_cm = np.zeros((psl[0].stop - psl[0].start, psl[1].stop - psl[1].start), dtype=bool)
+    ry0, cx0 = sl[0].start - psl[0].start, sl[1].start - psl[1].start
+    local_cm[ry0 : ry0 + cm.shape[0], cx0 : cx0 + cm.shape[1]] = cm
+    ring = _cross_op(local_cm, 1, True) & (~local_cm) & (~exclude_m[psl])
+    tot = int(np.count_nonzero(ring))
+    if tot == 0:
+        return 1.0
+    return float(np.count_nonzero(ring & occ_near[psl])) / float(tot)
+
+
+def _has_visited(cm: np.ndarray, sl: tuple, visited_mask) -> bool:
+    return visited_mask is not None and bool(np.any(cm & visited_mask[sl]))
+
+
+def _keep_stage_a_comp(cm: np.ndarray, sl: tuple, area_m2: float, support: float, visited_mask) -> bool:
+    if _has_visited(cm, sl, visited_mask):
+        return True
+    if area_m2 >= 0.50 and support >= 0.42:
+        return True
+    return area_m2 >= 0.20 and support >= 0.55
+
+
+def _stage_a_specular_fans(free: np.ndarray, occ: np.ndarray, occ_near: np.ndarray, res: float, visited_mask) -> tuple:
+    r_bar = max(1, int(round(0.06 / res)))
+    closed_occ = _morph_close_cross(occ, r_bar)
+    # Exclude only synthetic closing bridges, never real occupied walls.
+    bridge_only = closed_occ & (~occ)
+    split_free = free & (~closed_occ)
+    comps = _iter_components(split_free)
+    if len(comps) <= 1:
+        return free.copy(), np.zeros_like(free, dtype=bool), 0, 0
+    comps.sort(key=lambda item: int(np.count_nonzero(item[0])), reverse=True)
+    main_cm, main_sl = comps[0]
+    kept = np.zeros_like(free, dtype=bool)
+    kept[main_sl] |= main_cm
+    pruned_mask = np.zeros_like(free, dtype=bool)
+    pruned_lobes = 0
+    for cm, sl in comps[1:]:
+        area_m2 = int(np.count_nonzero(cm)) * res * res
+        support = _outer_wall_support(cm, sl, occ_near, bridge_only)
+        if _keep_stage_a_comp(cm, sl, area_m2, support, visited_mask):
+            kept[sl] |= cm
+        else:
+            pruned_mask[sl] |= cm
+            pruned_lobes += 1
+    kept_dil = _cross_op(kept, r_bar, True)
+    kept |= free & closed_occ & kept_dil & (~_cross_op(pruned_mask, 1, True))
+    spec_bar = _cross_op(pruned_mask, r_bar + 1, True) & closed_occ & _cross_op(kept, r_bar + 1, True)
+    return kept, spec_bar, int(np.count_nonzero(pruned_mask)), pruned_lobes
+
+
+def _stage_b_horn_pass(main_free: np.ndarray, occ_near: np.ndarray, radius_m: float, min_support: float, res: float, visited_mask) -> tuple:
+    r_px = max(2, int(round(radius_m / res)))
+    opened = _morph_open_disk(main_free, r_px)
+    if not np.any(opened):
+        return main_free, 0, 0
+    protrusions = main_free & (~opened)
+    out = main_free.copy()
+    pruned_cells = pruned_lobes = 0
+    for cm, sl in _iter_components(protrusions):
+        if _has_visited(cm, sl, visited_mask):
+            continue
+        support = _outer_wall_support(cm, sl, occ_near, opened)
+        if support < min_support:
+            out[sl][cm] = False
+            pruned_cells += int(np.count_nonzero(cm))
+            pruned_lobes += 1
+    return out, pruned_cells, pruned_lobes
+
+
+def prune_ray_bleed_lobes(raw_arr: np.ndarray, resolution: float = 0.05, visited_mask: np.ndarray = None) -> tuple:
+    """Prune specular/glass bleed fans and unwalled window-escape cones from raw occupancy grids."""
+    res = max(0.01, float(resolution))
+    free = raw_arr >= 230
+    occ = raw_arr < 100
+    vis = _coerce_bool_mask(visited_mask, raw_arr.shape)
+    if not np.any(free):
+        return free, np.zeros_like(free, dtype=bool), {"pruned_bleed_cells": 0, "pruned_lobes": 0}
+    occ_near = _cross_op(occ, max(1, int(round(0.04 / res))), True)
+    kept_a, spec_bar, c_a, l_a = _stage_a_specular_fans(free, occ, occ_near, res, vis)
+    cur, c_b1, l_b1 = _stage_b_horn_pass(kept_a, occ_near, 0.22, 0.42, res, vis)
+    cur, c_b2, l_b2 = _stage_b_horn_pass(cur, occ_near, 0.34, 0.16, res, vis)
+    if vis is not None:
+        cur |= free & vis
+    return cur, spec_bar, {"pruned_bleed_cells": c_a + c_b1 + c_b2, "pruned_lobes": l_a + l_b1 + l_b2}

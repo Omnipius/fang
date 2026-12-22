@@ -26,6 +26,11 @@ class Remap2cmBuilder:
         self.log_odds = None
         self.obs_mask = None
         self.close_hits = None
+        self.barrier_contra = None
+        self.visited_mask = None
+        self.ir_recessed_hits = None
+        self.ir_passthrough_hits = None
+        self.ir_closer_hits = None
         self.scan_count = 0
 
     def ensure_initialized(self, smap: dict) -> bool:
@@ -46,6 +51,11 @@ class Remap2cmBuilder:
         self.log_odds = np.zeros((self.h, self.w), dtype=np.float32)
         self.obs_mask = np.zeros((self.h, self.w), dtype=bool)
         self.close_hits = np.zeros((self.h, self.w), dtype=np.int32)
+        self.barrier_contra = np.zeros((self.h, self.w), dtype=np.uint8)
+        self.visited_mask = np.zeros((self.h, self.w), dtype=bool)
+        self.ir_recessed_hits = np.zeros((self.h, self.w), dtype=np.uint16)
+        self.ir_passthrough_hits = np.zeros((self.h, self.w), dtype=np.uint16)
+        self.ir_closer_hits = np.zeros((self.h, self.w), dtype=np.uint16)
         self.scan_count = 0
         self.initialized = True
         return True
@@ -99,15 +109,84 @@ class Remap2cmBuilder:
         close_sel = rs_i <= 1.50
         if np.any(close_sel):
             flat_c = np.unique(hr_i[close_sel] * self.w + hc_i[close_sel])
-            np.add.at(self.close_hits, (flat_c // self.w, flat_c % self.w), 1)
+            c_r, c_c = flat_c // self.w, flat_c % self.w
+            np.add.at(self.close_hits, (c_r, c_c), 1)
+            if self.barrier_contra is not None:
+                self.barrier_contra[c_r, c_c] = 0
         self.obs_mask[hr_i, hc_i] = True
 
-    def _mask_carve_cells(self, fr: np.ndarray, fc: np.ndarray, inb: np.ndarray, mask: np.ndarray, steps: np.ndarray, stop_at_occ: bool):
+    def _stamp_visited(self, rx: float, ry: float, radius_m: float = 0.14):
+        if self.visited_mask is None:
+            return
+        cr = int(round((rx - self.ox) * self.inv_res))
+        rr = (self.h - 1) - int(round((ry - self.oy) * self.inv_res))
+        rad = max(1, int(round(radius_m * self.inv_res)))
+        r2 = rad * rad
+        r0, r1 = max(0, rr - rad), min(self.h, rr + rad + 1)
+        c0, c1 = max(0, cr - rad), min(self.w, cr + rad + 1)
+        if r0 >= r1 or c0 >= c1:
+            return
+        yy, xx = np.ogrid[r0 - rr : r1 - rr, c0 - cr : c1 - cr]
+        self.visited_mask[r0:r1, c0:c1] |= (yy * yy + xx * xx) <= r2
+
+    def _inc_ir_cell(self, grid: np.ndarray, wx: float, wy: float):
+        cc = int(round((wx - self.ox) * self.inv_res))
+        rr = (self.h - 1) - int(round((wy - self.oy) * self.inv_res))
+        if 0 <= rr < self.h and 0 <= cc < self.w:
+            grid[rr, cc] = min(65535, int(grid[rr, cc]) + 1)
+
+    def _record_ir_hit(self, rx: float, ry: float, rth: float, ir_gap_mm: float, lds_mm: float, right_range_m: float, d_half_w: float):
+        sin_t, cos_t = math.sin(rth), math.cos(rth)
+        if 0.0 < ir_gap_mm <= 40.0 and math.isfinite(right_range_m) and right_range_m >= 0.45:
+            wx = rx + (d_half_w + ir_gap_mm * 0.001) * sin_t
+            wy = ry - (d_half_w + ir_gap_mm * 0.001) * cos_t
+            self._inc_ir_cell(self.ir_passthrough_hits, wx, wy)
+        elif 0.0 <= lds_mm < 150.0 and ir_gap_mm > (lds_mm + 25.0):
+            dist = d_half_w + lds_mm * 0.001
+            self._inc_ir_cell(self.ir_recessed_hits, rx + dist * sin_t, ry - dist * cos_t)
+        elif 0.0 < ir_gap_mm < 150.0 and lds_mm >= 0.0 and ir_gap_mm < (lds_mm - 25.0):
+            dist = d_half_w + ir_gap_mm * 0.001
+            self._inc_ir_cell(self.ir_closer_hits, rx + dist * sin_t, ry - dist * cos_t)
+
+    def record_ir_sample(
+        self, rx: float, ry: float, rth: float, ir_mm: float, lds_mm: float,
+        right_range_m: float = -1.0, wall_zero_mm: float = 0.0, d_half_w: float = 0.168,
+    ):
+        """Record zero-referenced right-side IR vs LIDAR discrepancies onto 2 cm grids."""
+        if not math.isfinite(ir_mm) or ir_mm <= 0.0 or ir_mm >= 250.0:
+            return
+        ir_gap_mm = max(0.0, float(ir_mm) - float(wall_zero_mm))
+        with self.lock:
+            if not self.initialized or self.ir_recessed_hits is None:
+                return
+            self._record_ir_hit(float(rx), float(ry), float(rth), ir_gap_mm, float(lds_mm), float(right_range_m), float(d_half_w))
+
+    def _barrier_stop_mask(self, fr_c: np.ndarray, fc_c: np.ndarray, inb: np.ndarray, steps: np.ndarray, reaches: np.ndarray) -> np.ndarray:
+        close_bar = (self.close_hits[fr_c, fc_c] >= 2) & (self.log_odds[fr_c, fc_c] >= 1.8)
+        pt_bar = (self.ir_passthrough_hits[fr_c, fc_c] >= 2) if self.ir_passthrough_hits is not None else False
+        jump_past = (reaches[:, None] - steps[None, :]) > 0.35
+        raw_bar = inb & (close_bar | pt_bar) & jump_past
+        if self.barrier_contra is None or not np.any(raw_bar):
+            return raw_bar
+        # Decayable barrier guard: after 6 clear-through contradictions, allow dynamic obstacle clearing.
+        br, bc = fr_c[raw_bar], fc_c[raw_bar]
+        flat = np.unique(br * self.w + bc)
+        ur, uc = flat // self.w, flat % self.w
+        self.barrier_contra[ur, uc] = np.minimum(255, self.barrier_contra[ur, uc].astype(np.int32) + 1).astype(np.uint8)
+        released = self.barrier_contra[ur, uc] >= 6
+        if np.any(released) and self.ir_passthrough_hits is not None:
+            self.ir_passthrough_hits[ur[released], uc[released]] = 0
+        return raw_bar & (self.barrier_contra[fr_c, fc_c] < 6)
+
+    def _mask_carve_cells(self, fr: np.ndarray, fc: np.ndarray, inb: np.ndarray, mask: np.ndarray, steps: np.ndarray, stop_at_occ: bool, reaches: np.ndarray = None):
+        fr_c = np.clip(fr, 0, self.h - 1)
+        fc_c = np.clip(fc, 0, self.w - 1)
         if stop_at_occ:
-            fr_c = np.clip(fr, 0, self.h - 1)
-            fc_c = np.clip(fc, 0, self.w - 1)
             hit_occ = inb & (self.log_odds[fr_c, fc_c] >= 0.8)
             mask &= np.cumsum(hit_occ, axis=1) == 0
+        elif reaches is not None:
+            bar_hit = self._barrier_stop_mask(fr_c, fc_c, inb, steps, reaches)
+            mask &= np.cumsum(bar_hit, axis=1) == 0
         sel = mask & inb
         if not np.any(sel):
             return np.empty(0, dtype=np.int32)
@@ -129,7 +208,7 @@ class Remap2cmBuilder:
         fc = np.rint((tx + steps[None, :] * cs[:, None] - self.ox) * self.inv_res).astype(np.int32)
         fr = (self.h - 1) - np.rint((ty + steps[None, :] * ss[:, None] - self.oy) * self.inv_res).astype(np.int32)
         inb = (fr >= 0) & (fr < self.h) & (fc >= 0) & (fc < self.w)
-        flat = self._mask_carve_cells(fr, fc, inb, mask, steps, stop_at_occ)
+        flat = self._mask_carve_cells(fr, fc, inb, mask, steps, stop_at_occ, reaches=reaches)
         if flat.size == 0:
             return
         ru, cu = flat // self.w, flat % self.w
@@ -155,6 +234,7 @@ class Remap2cmBuilder:
             rs = r_arr[valid]
             degs_v = degs[valid]
             px, py, pth = self._polish_pose_2cm(float(rx), float(ry), float(rth), rs, degs_v, laser_x, laser_y)
+            self._stamp_visited(px, py)
             ca, sa = math.cos(pth), math.sin(pth)
             tx = px + ca * laser_x - sa * laser_y
             ty = py + sa * laser_x + ca * laser_y
@@ -221,6 +301,31 @@ class Remap2cmBuilder:
             if not self.initialized or self.close_hits is None or not np.any(self.obs_mask):
                 return None
             return self._export_close_unlocked(self._crop_bounds())
+
+    def _export_aux_unlocked(self, bounds: tuple) -> dict:
+        r0, r1, c0, c1 = bounds
+        return {
+            "close_occ": self._export_close_unlocked(bounds),
+            "visited": self.visited_mask[r0:r1, c0:c1].copy() if self.visited_mask is not None else None,
+            "ir_recessed": self.ir_recessed_hits[r0:r1, c0:c1].copy() if self.ir_recessed_hits is not None else None,
+            "ir_passthrough": self.ir_passthrough_hits[r0:r1, c0:c1].copy() if self.ir_passthrough_hits is not None else None,
+            "ir_closer": self.ir_closer_hits[r0:r1, c0:c1].copy() if self.ir_closer_hits is not None else None,
+        }
+
+    def export_snapshot(self):
+        """Atomically export cropped raw map, close_occ, and aux multi-sensor grids under lock."""
+        with self.lock:
+            if not self.initialized or not np.any(self.obs_mask):
+                return None
+            bounds = self._crop_bounds()
+            aux = self._export_aux_unlocked(bounds)
+            return {"exported": self._export_raw_unlocked(bounds), "close_occ": aux["close_occ"], "aux_layers": aux}
+
+    def export_aux_layers(self):
+        with self.lock:
+            if not self.initialized or not np.any(self.obs_mask):
+                return None
+            return self._export_aux_unlocked(self._crop_bounds())
 
     def export_raw_map(self):
         with self.lock:

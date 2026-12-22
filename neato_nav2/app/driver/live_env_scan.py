@@ -215,6 +215,15 @@ class LiveEnvScanMixin:
         if not clean_poses or math.hypot(rx - clean_poses[-1][0], ry - clean_poses[-1][1]) >= 0.15:
             clean_poses.append((float(rx), float(ry)))
 
+    def _forward_ir_to_2cm(self, ranges: list, rx: float, ry: float, rth: float, ir_mm: float, lds_mm: float):
+        builder = getattr(self, "_remap_2cm", None)
+        if builder is not None and hasattr(builder, "record_ir_sample"):
+            r_right = float(ranges[270]) if (ranges is not None and len(ranges) >= 360) else -1.0
+            kin = getattr(self, "kinematics", None) or {}
+            zero_mm = float(kin.get("wall_sensor_zero_mm", 0.0))
+            d_half_w = float(kin.get("d_half_w", 0.168))
+            builder.record_ir_sample(rx, ry, rth, ir_mm, lds_mm, r_right, wall_zero_mm=zero_mm, d_half_w=d_half_w)
+
     def _record_ir_discrepancies(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, tilt_dropped=None):
         if getattr(self, "motion_profile", "") != "edge" and not getattr(self, "parallel_slam", False):
             return
@@ -227,6 +236,7 @@ class LiveEnvScanMixin:
             if 0.0 < ir_mm < 150.0 and lds_mm >= 0.0 and abs(ir_mm - lds_mm) >= 18.0:
                 self._session_ir_bias_obs.append({"x": wx, "y": wy, "yaw": rth, "ir_minus_lds_mm": ir_mm - lds_mm})
             self._check_lidar_passthrough_obs(smap, ranges, ir_mm, wx, wy, rth)
+            self._forward_ir_to_2cm(ranges, rx, ry, rth, ir_mm, lds_mm)
         self._record_clean_pose(rx, ry)
 
     def _resolve_tilt_clear_rays(self, degs: np.ndarray, rth: float, tilt_dropped, clear_reach):

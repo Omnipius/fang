@@ -12,7 +12,7 @@ from aiohttp import web
 import numpy as np
 from PIL import Image
 
-from map_cleaner import clean_map_file
+from map_cleaner import reconstruct_multilayer_maps
 from map_layers import (
     IR_AGREES,
     IR_CLOSER_LOW,
@@ -226,16 +226,27 @@ def _refresh_after_map_change(mgr):
 
 
 def _do_map_clean(mgr) -> dict:
-    res_m = float(mgr.meta.get("resolution", 0.05))
-    ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
-    res = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=res_m, display_pgm=MAP_DISPLAY_PGM)
-    if res.get("success") and os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM):
-        with Image.open(MAP_PGM) as lim, Image.open(MAP_DISPLAY_PGM) as dim:
-            lidar_arr = np.array(lim.convert("L"), dtype=np.uint8)
-            disp_arr = np.array(dim.convert("L"), dtype=np.uint8)
-        res["layers"] = rebuild_layers_from_clean(lidar_arr, disp_arr, os.path.dirname(MAP_PGM), res_m, ox, oy)
-    _refresh_after_map_change(mgr)
-    return res
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"success": False, "message": "Another mapping operation is already in progress"}
+    try:
+        res_m = float(mgr.meta.get("resolution", 0.05))
+        ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
+        src_path = MAP_RAW_PGM if os.path.exists(MAP_RAW_PGM) else MAP_PGM
+        if not os.path.exists(src_path):
+            return {"success": False, "message": "No map file found"}
+        if not os.path.exists(MAP_RAW_PGM) and os.path.exists(MAP_PGM):
+            _copy_map_atomic(MAP_PGM, MAP_RAW_PGM)
+        with Image.open(src_path) as im:
+            raw_arr = np.array(im.convert("L"), dtype=np.uint8)
+        rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m)
+        layers = rebuild_layers_from_clean(
+            rec["nav"], rec["display"], os.path.dirname(MAP_PGM), res_m, ox, oy,
+            raw_arr=raw_arr, islands=rec["islands"], specular_mask=rec["specular_mask"],
+        )
+        _refresh_after_map_change(mgr)
+        return {"success": True, **rec["stats"], "layers": layers}
+    finally:
+        _MAPPING_OP_LOCK.release()
 
 
 def _do_map_restore_raw(mgr) -> dict:

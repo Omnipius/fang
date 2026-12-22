@@ -300,6 +300,63 @@ def _square_diagonals_pass(pts: list, resolution: float = 0.05):
     return (out if changed else pts), changed
 
 
+def _is_short_blip(a, b, mids: list, along: int, perp: int, res: float) -> bool:
+    max_span = 0.28 / res
+    max_exc = 0.06 / res
+    if abs(b[perp] - a[perp]) > 0.5:
+        return False
+    base_p = 0.5 * (a[perp] + b[perp])
+    xs = [a[along], b[along]] + [m[along] for m in mids]
+    if (max(xs) - min(xs)) > max_span:
+        return False
+    excs = [abs(m[perp] - base_p) for m in mids]
+    return bool(excs) and max(excs) <= max_exc
+
+
+def _try_collapse_blip_at(p: list, i: int, span: int, res: float):
+    n = len(p)
+    p_prev, a = p[(i - 2) % n], p[(i - 1) % n]
+    b, p_next = p[(i + span) % n], p[(i + span + 1) % n]
+    ax_prev, ax_next = _edge_axis(p_prev, a), _edge_axis(b, p_next)
+    if ax_prev != ax_next or ax_prev not in ("H", "V"):
+        return None
+    along, perp = (0, 1) if ax_prev == "H" else (1, 0)
+    mids = [p[(i + k) % n] for k in range(span)]
+    if not _is_short_blip(a, b, mids, along, perp, res):
+        return None
+    a[perp] = b[perp] = 0.5 * (a[perp] + b[perp])
+    drop = {(i + k) % n for k in range(span)}
+    return [pt for idx, pt in enumerate(p) if idx not in drop]
+
+
+def _collapse_blip_pass(p: list, res: float):
+    n = len(p)
+    for span in (2, 1):
+        if n - span < 4:
+            continue
+        for i in range(n):
+            if any(_is_smooth_arc_edge(p, (i + d) % n, res) for d in (-1, 0, 1)):
+                continue
+            nxt = _try_collapse_blip_at(p, i, span, res)
+            if nxt is not None:
+                return nxt, True
+    return p, False
+
+
+def _collapse_short_cardinal_blips(p_in: list, resolution: float = 0.05) -> list:
+    """Collapse short (<=28 cm wide, <=6 cm deep) collinear cardinal jitter blips at fine resolution."""
+    res = max(0.01, float(resolution))
+    if res >= 0.035 or len(p_in) < 6:
+        return p_in
+    p = [list(pt) for pt in p_in]
+    max_iters = max(8, min(64, len(p)))
+    for _ in range(max_iters):
+        p, changed = _collapse_blip_pass(p, res)
+        if not changed:
+            break
+    return _clean_collinear(p)
+
+
 def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, resolution: float = 0.05) -> list:
     """Clean wall jitter while preserving real cabinet steps, long diagonals, and curves."""
     res = max(0.01, float(resolution))
@@ -308,15 +365,13 @@ def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, r
     if len(pts) < 4:
         return [(int(round(x)), int(round(y))) for x, y in pts]
     pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
-    any_changed = False
     for _ in range(24):
         if len(pts) < 4:
             break
         pts, changed = _square_diagonals_pass(pts, res)
         if not changed:
             break
-        any_changed = True
         pts = _clean_collinear(pts)
-    if any_changed and len(pts) >= 4:
-        pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
+    if len(pts) >= 4:
+        pts = _snap_hv(_collapse_short_cardinal_blips(_collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res), res), tol_deg, res)
     return [(int(round(x)), int(round(y))) for x, y in pts]

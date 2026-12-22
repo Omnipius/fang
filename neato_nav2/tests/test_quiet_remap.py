@@ -140,8 +140,8 @@ class QuietRemapTests(unittest.TestCase):
             clean_arr = np.full((10, 10), 254, dtype=np.uint8)
             with (
                 mock.patch("driver.mapping_controller.os.path.isdir", return_value=True),
-                mock.patch("driver.mapping_controller.clean_occupancy_map_layers", return_value=(clean_arr, clean_arr, {})),
-                mock.patch("driver.mapping_controller.rebuild_layers_from_clean", side_effect=lambda *_a: rebuilt_dirs.append(_a[2])),
+                mock.patch("driver.mapping_controller.reconstruct_multilayer_maps", return_value={"nav": clean_arr, "display": clean_arr, "lidar": clean_arr, "islands": [], "specular_mask": None, "stats": {}}),
+                mock.patch("driver.mapping_controller.rebuild_layers_from_clean", side_effect=lambda *_a, **_k: rebuilt_dirs.append(_a[2])),
                 mock.patch.object(_DummyMapper, "_write_map_dir"),
                 mock.patch("builtins.open", mock.mock_open()),
                 mock.patch("driver.mapping_controller.os.replace"),
