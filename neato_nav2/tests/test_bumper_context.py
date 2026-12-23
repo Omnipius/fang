@@ -31,6 +31,7 @@ from driver.bumper_context import (
 )
 from driver.bumper_recovery import BumperRecoveryMixin
 from driver.live_env_scan import LiveEnvScanMixin
+from driver.live_env_store import LiveEnvStoreMixin
 from grid_ops import distance_transform_m
 
 
@@ -249,7 +250,7 @@ class BumperContextTests(unittest.TestCase):
             ranges = _simulate_leg_scan(rx, ry, rth, new_chair, default_r=3.0, cone_deg=1)
             tap_x, tap_y = new_chair[0]
 
-            class _FullLiveStub(_StubBumperDriver, LiveEnvScanMixin):
+            class _FullLiveStub(_StubBumperDriver, LiveEnvScanMixin, LiveEnvStoreMixin):
                 def _env_paths(self):
                     return (os.path.join(td, "live.yaml"), os.path.join(td, "map_live_plan.pgm"))
 
@@ -261,9 +262,6 @@ class BumperContextTests(unittest.TestCase):
 
                 def _sync_nav2_live_map_async(self, path, force=False):
                     pass
-
-                def _clear_ephemeral_moved_legs(self, leg_xys):
-                    return BumperRecoveryMixin._clear_ephemeral_moved_legs(self, leg_xys)
 
             drv = _FullLiveStub(smap, pose=(rx, ry, rth))
             drv.last_ranges = ranges

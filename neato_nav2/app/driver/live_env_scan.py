@@ -303,7 +303,7 @@ class LiveEnvScanMixin:
             return self._maybe_persist_live_env(smap, free, force_save)
 
     def _stamp_single_pt(self, row: int, col: int, delta: float, pin_bumper: bool, pinned, h: int, w: int):
-        self._env_log_odds[row, col] = min(6.0, float(self._env_log_odds[row, col]) + delta)
+        self._env_log_odds[row, col] = min(6.0, max(0.0, float(self._env_log_odds[row, col])) + delta)
         leg_clr = getattr(self, "_env_leg_cleared_mask", None)
         if leg_clr is not None and leg_clr.shape == (h, w):
             leg_clr[row, col] = False

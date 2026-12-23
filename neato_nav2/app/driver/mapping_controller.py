@@ -446,7 +446,7 @@ class MappingControllerMixin:
         # rebuild_layers_from_clean writes synchronized layers to /data/maps AND mirrors them to /homeassistant/neato_nav2.
         rebuild_layers_from_clean(
             rec["lidar"], display_arr, "/data/maps", res, ox, oy,
-            raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"],
+            raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"], nav_arr=cleaned_arr, bake_features_to_nav=False,
         )
         if use_2cm or aligned_rot:
             self._remove_stale_posegraphs(targets)

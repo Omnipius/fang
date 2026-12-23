@@ -9,11 +9,11 @@ import time
 from action_msgs.msg import GoalStatus
 
 from driver.bumper_context import (
-    clear_leg_patch,
     compute_wall_nudge_candidate,
     expand_leg_stamp_points,
     filter_clearable_old_corners,
     fit_rigid_furniture_pose,
+    known_legs_cache_key,
     lidar_hits_near_point,
     load_known_leg_points,
     nearest_known_leg_info,
@@ -208,12 +208,7 @@ class BumperRecoveryMixin:
             return None, []
         map_pgm = smap.get("pgm_path") or getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
         disp_pgm = os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
-        try:
-            mt_m = os.path.getmtime(map_pgm) if os.path.exists(map_pgm) else 0.0
-            mt_d = os.path.getmtime(disp_pgm) if os.path.exists(disp_pgm) else 0.0
-        except OSError:
-            mt_m = mt_d = 0.0
-        key = (map_pgm, mt_m, mt_d)
+        key = known_legs_cache_key(map_pgm, disp_pgm)
         if getattr(self, "_known_legs_cache_key", None) == key:
             return self._known_legs_cache
         data = load_known_leg_points(map_pgm, disp_pgm, smap)
@@ -293,35 +288,21 @@ class BumperRecoveryMixin:
         self._apply_wall_nudge_pose(cur_x, cur_y, cur_yaw, cand[0], cand[1], scan_odom, wall_dist_m, cur_err, new_err)
         return True
 
-    def _ensure_leg_cleared_mask(self, h: int, w: int):
-        import numpy as np
-        leg_clr = getattr(self, "_env_leg_cleared_mask", None)
-        if leg_clr is None or leg_clr.shape != (h, w):
-            leg_clr = np.zeros((h, w), dtype=bool)
-            self._env_leg_cleared_mask = leg_clr
-        return leg_clr
-
-    def _sync_live_env_now(self):
-        yml_p = self._env_yaml_path() if hasattr(self, "_env_yaml_path") else None
-        if yml_p and os.path.exists(yml_p) and hasattr(self, "_sync_nav2_live_map_async"):
-            self._sync_nav2_live_map_async(yml_p, force=True)
-
-    def _clear_ephemeral_moved_legs(self, leg_xys: list):
-        smap = self._load_static_map()
-        lo = getattr(self, "_env_log_odds", None)
-        if smap is None or lo is None or not leg_xys:
-            return
-        from contextlib import nullcontext
-        with (getattr(self, "_env_lock", None) or nullcontext()):
-            leg_clr = self._ensure_leg_cleared_mask(int(smap["h"]), int(smap["w"]))
-            for lxy in leg_xys:
-                clear_leg_patch(lo, leg_clr, getattr(self, "_env_bumper_pinned", None), getattr(self, "_env_structural_mask", None), smap, lxy)
-            if hasattr(self, "_compute_live_env_masks"):
-                self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(smap["free"])
-            if hasattr(self, "_persist_live_env_unlocked"):
-                self._persist_live_env_unlocked(smap)
-            self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
-        self._sync_live_env_now()
+    def _commit_ephemeral_leg_shift(self, clear_pts: list, stamp_pts: list) -> bool:
+        if hasattr(self, "_apply_ephemeral_leg_delta"):
+            return bool(self._apply_ephemeral_leg_delta(clear_pts, stamp_pts))
+        ran = False
+        if clear_pts and hasattr(self, "_clear_ephemeral_moved_legs"):
+            self._clear_ephemeral_moved_legs(clear_pts)
+            ran = True
+        if stamp_pts:
+            if hasattr(self, "_stamp_confirmed_obstacle_to_live_env"):
+                self._stamp_confirmed_obstacle_to_live_env(stamp_pts)
+                ran = True
+            elif hasattr(self, "_stamp_live_env_obstacle"):
+                self._stamp_live_env_obstacle(stamp_pts)
+                ran = True
+        return ran
 
     def _update_session_outline_pose(self, outline_idx: int, old_corners: list, new_corners: list):
         self._known_legs_cache = update_session_legs_cache(getattr(self, "_known_legs_cache", None), outline_idx, old_corners, new_corners)
@@ -349,12 +330,6 @@ class BumperRecoveryMixin:
         old_cleared, moved_hit = self._eval_single_leg_shift(cx, cy, leg_info, rx, ry, rth, lx_off, ly_off, ranges)
         return leg_info, bool(rigid_fit is not None or old_cleared or moved_hit), old_cleared
 
-    def _stamp_shifted_pts(self, pts: list):
-        if hasattr(self, "_stamp_confirmed_obstacle_to_live_env"):
-            self._stamp_confirmed_obstacle_to_live_env(pts)
-        elif hasattr(self, "_stamp_live_env_obstacle"):
-            self._stamp_live_env_obstacle(pts)
-
     def _apply_furniture_shift(self, cx: float, cy: float, leg_info: dict, old_cleared: bool):
         rf = leg_info.get("rigid_fit")
         if rf is not None:
@@ -362,9 +337,8 @@ class BumperRecoveryMixin:
             _, outlines = self._get_known_legs_and_outlines(smap)
             clear_pts = filter_clearable_old_corners(rf["old_corners"], rf["new_corners"], outlines, rf["outline_idx"], self._resolve_struct_dmap(smap), smap)
             stamp_pts = expand_leg_stamp_points(rf["new_corners"], float(smap["res"]), float(self.amcl_pose[0]), float(self.amcl_pose[1]))
-            self._clear_ephemeral_moved_legs(clear_pts)
-            self._stamp_shifted_pts(stamp_pts)
-            self._update_session_outline_pose(rf["outline_idx"], rf["old_corners"], rf["new_corners"])
+            if self._commit_ephemeral_leg_shift(clear_pts, stamp_pts):
+                self._update_session_outline_pose(rf["outline_idx"], rf["old_corners"], rf["new_corners"])
             self.get_logger().info(
                 f"[BUMPER_FURNITURE_SHIFT] Rigid {rf['kind']} moved d={rf['dpos_m']:.2f}m yaw={rf['dyaw_deg']:+.1f}deg "
                 f"other_legs={rf['other_hits']}/{rf['total_other']} -> updated all {len(rf['new_corners'])} legs ephemerally"
@@ -374,9 +348,8 @@ class BumperRecoveryMixin:
             f"[BUMPER_FURNITURE_SHIFT] Tap at ({cx:.2f},{cy:.2f}) near leg {leg_info['leg_xy']} "
             f"(d={leg_info['leg_dist_m']:.2f}m, old_cleared={old_cleared}) -> ephemeral live update"
         )
-        if old_cleared and leg_info["leg_xy"] is not None:
-            self._clear_ephemeral_moved_legs([leg_info["leg_xy"]])
-        self._stamp_shifted_pts([(cx, cy)])
+        clear_pts = [leg_info["leg_xy"]] if (old_cleared and leg_info["leg_xy"] is not None) else []
+        self._commit_ephemeral_leg_shift(clear_pts, [(cx, cy)])
 
     def _maybe_record_overhang_obs(self, ctx: dict, cx: float, cy: float):
         if ctx.get("loc_fixed_on_tap") or ctx.get("near_wall") or ctx.get("furniture_shifted"):
@@ -446,7 +419,7 @@ class BumperRecoveryMixin:
         lidar_over = self._is_lidar_overshot(is_snag, on_wall, bmask, bl, t_front, is_center)
         smap = self._load_static_map()
         wall_d, _ = self._contact_wall_info(bmask, smap)
-        near_wall = wall_d <= 0.14
+        near_wall = wall_d <= 0.15
         cxy = self._contact_centroid(bmask)
         leg_info, furn_shift, old_cleared = self._classify_leg_context(cxy[0], cxy[1], smap, loc_fixed_on_tap, near_wall, is_snag=is_snag) if cxy else ({"near_leg": False, "leg_dist_m": 9.9, "leg_xy": None, "outline_kind": None}, False, False)
         ctx = {

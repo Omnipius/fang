@@ -423,6 +423,8 @@ def rebuild_layers_from_clean(
     aux_layers: dict = None,
     islands: list = None,
     specular_mask: np.ndarray = None,
+    nav_arr: np.ndarray = None,
+    bake_features_to_nav: bool = True,
 ) -> dict:
     """Write pure LIDAR, IR, Navigation, and display map layers from clean LIDAR reconstruction."""
     os.makedirs(maps_dir, exist_ok=True)
@@ -436,12 +438,15 @@ def rebuild_layers_from_clean(
     disp_out = np.array(display_arr, dtype=np.uint8, copy=True)
     ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lid_out)
     multi_far = (raw_arr is not None) or (eff_aux is not None)
-    nav_arr = apply_features_to_nav_map(disp_out, feats, res, ox, oy, require_multi_run_far=multi_far, ref_lidar=lid_out)
+    if bake_features_to_nav:
+        nav_out = apply_features_to_nav_map(disp_out, feats, res, ox, oy, require_multi_run_far=multi_far, ref_lidar=lid_out)
+    else:
+        nav_out = np.array(nav_arr if nav_arr is not None else lidar_arr, dtype=np.uint8, copy=True)
     if raw_arr is not None and islands:
         from map_furniture_layers import apply_furniture_sensor_layers
-        apply_furniture_sensor_layers(raw_arr, nav_arr, lid_out, ir_arr, islands, res, display_arr=disp_out)
+        apply_furniture_sensor_layers(raw_arr, nav_out, lid_out, ir_arr, islands, res, display_arr=disp_out)
     _overlay_aux_ir_layers(ir_arr, eff_aux or {}, specular_mask)
-    _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lid_out, res)
+    _mark_nav_lidar_discrepancies(ir_arr, nav_out, lid_out, res)
     lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
     lidar_yml = os.path.join(maps_dir, "map_lidar.yaml")
     ir_pgm = os.path.join(maps_dir, "map_ir.pgm")
@@ -452,7 +457,7 @@ def rebuild_layers_from_clean(
     _atomic_write_bytes(lidar_yml, _yaml_for("map_lidar.pgm", res, ox, oy).encode("utf-8"))
     _atomic_save_pgm(ir_pgm, ir_arr)
     _atomic_write_bytes(ir_yml, _yaml_for("map_ir.pgm", res, ox, oy).encode("utf-8"))
-    _atomic_save_pgm(nav_pgm, nav_arr)
+    _atomic_save_pgm(nav_pgm, nav_out)
     _atomic_save_pgm(disp_pgm, disp_out)
     mirror_list = [lidar_pgm, lidar_yml, ir_pgm, ir_yml, nav_pgm, disp_pgm] + ([aux_path] if aux_saved else [])
     for p in mirror_list:

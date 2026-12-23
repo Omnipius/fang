@@ -427,6 +427,53 @@ class FurnitureMapAndLiveReplanTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_rebuild_layers_without_baking_features_and_delete_feature_preserves_nav_map(self):
+        tmp = tempfile.mkdtemp(prefix="reb_nobake_")
+        try:
+            import types
+            from unittest import mock
+            import map_layers
+            from web import routes_map
+            h, w, res = 60, 60, 0.05
+            clean_nav = np.full((h, w), 254, dtype=np.uint8)
+            clean_nav[:2, :] = clean_nav[-2:, :] = clean_nav[:, :2] = clean_nav[:, -2:] = 0
+            lid_arr = clean_nav.copy()
+            disp_arr = clean_nav.copy()
+            disp_arr[35, 35] = 0  # interior furniture leg only on display layer
+            sf_path = os.path.join(tmp, "sensor_features.json")
+            feats = [
+                {"id": "ovh_1", "kind": "bumper_overhang", "x": 1.0, "y": 1.0, "hits": 3},
+                {"id": "pt_1", "kind": "lidar_passthrough", "x": 0.5, "y": 0.5, "hits": 3},
+            ]
+            map_layers.save_sensor_features(feats, sf_path)
+            map_layers.rebuild_layers_from_clean(
+                lid_arr, disp_arr, tmp, res, 0.0, 0.0, nav_arr=clean_nav, bake_features_to_nav=False,
+            )
+            nav_out = np.array(Image.open(os.path.join(tmp, "map.pgm")).convert("L"), dtype=np.uint8)
+            ir_out = np.array(Image.open(os.path.join(tmp, "map_ir.pgm")).convert("L"), dtype=np.uint8)
+            np.testing.assert_array_equal(nav_out, clean_nav)
+            self.assertGreaterEqual(int(nav_out[35, 35]), 230)
+            self.assertEqual(int(ir_out[(h - 1) - 10, 10]), map_layers.IR_PASSTHROUGH_BARRIER)
+
+            # Deleting a feature updates sensor_features.json + map_ir.pgm without mutating map.pgm.
+            mgr = types.SimpleNamespace(meta={"resolution": res, "origin": [0.0, 0.0, 0.0]})
+            with mock.patch.multiple(
+                routes_map,
+                MAP_PGM=os.path.join(tmp, "map.pgm"),
+                MAP_LIDAR_PGM=os.path.join(tmp, "map_lidar.pgm"),
+                MAP_IR_PGM=os.path.join(tmp, "map_ir.pgm"),
+                SENSOR_FEATURES_JSON=sf_path,
+            ):
+                dres = routes_map._delete_sensor_feature_sync(mgr, "pt_1")
+            self.assertTrue(dres["success"])
+            self.assertEqual(dres["remaining"], 1)
+            nav_after = np.array(Image.open(os.path.join(tmp, "map.pgm")).convert("L"), dtype=np.uint8)
+            ir_after = np.array(Image.open(os.path.join(tmp, "map_ir.pgm")).convert("L"), dtype=np.uint8)
+            np.testing.assert_array_equal(nav_after, clean_nav)
+            self.assertNotEqual(int(ir_after[(h - 1) - 10, 10]), map_layers.IR_PASSTHROUGH_BARRIER)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

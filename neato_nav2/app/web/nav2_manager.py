@@ -88,7 +88,7 @@ class Nav2Manager(MappingManagerMixin):
             cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=res_m, display_pgm=MAP_DISPLAY_PGM)
             if cres.get("success") and os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM):
                 ox, oy = (self.meta.get("origin") or [0.0, 0.0])[:2]
-                rebuild_layers_from_clean(np.array(Image.open(MAP_PGM).convert("L"), np.uint8), np.array(Image.open(MAP_DISPLAY_PGM).convert("L"), np.uint8), "/data/maps", res_m, float(ox), float(oy))
+                rebuild_layers_from_clean(np.array(Image.open(MAP_PGM).convert("L"), np.uint8), np.array(Image.open(MAP_DISPLAY_PGM).convert("L"), np.uint8), "/data/maps", res_m, float(ox), float(oy), bake_features_to_nav=False)
             ensure_map_layers("/data/maps"); self.meta = load_map_meta(); self.logger.info(f"[MAP_CLEAN] {cres}")
         except Exception as exc:
             self.logger.warning(f"[MAP_CLEAN] Startup clean skipped: {exc}")

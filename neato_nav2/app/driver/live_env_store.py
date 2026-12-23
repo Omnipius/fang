@@ -3,15 +3,18 @@
 """Static map loading, distance transform, live plan map cache, and Nav2 map sync."""
 
 from collections import deque
+from contextlib import nullcontext
 import json
 import math
 import os
 import threading
+import time
 
 from nav2_msgs.srv import ClearEntireCostmap, LoadMap
 import numpy as np
 from PIL import Image
 
+from driver.furniture_pose_fit import clear_leg_patch
 from furniture_map import extract_furniture_islands, reconcile_furniture_map
 from grid_ops import area_cells_for_m2, cells_for_m, distance_transform_m
 from map_layers import load_sensor_features, rasterize_bumper_overhangs
@@ -442,4 +445,49 @@ class LiveEnvStoreMixin:
         self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(free)
         self._live_env_added_cells = int(np.sum(self._env_added_mask))
         self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
+        return True
+
+    def _finalize_ephemeral_delta_unlocked(self, smap: dict):
+        self._env_dirty = True
+        self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(smap["free"])
+        self._live_env_added_cells = int(np.sum(self._env_added_mask))
+        self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
+        self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+        self._env_last_save_ts = time.monotonic()
+        if hasattr(self, "_persist_live_env_unlocked"):
+            self._persist_live_env_unlocked(smap)
+
+    def _get_or_alloc_leg_clr(self, h: int, w: int):
+        leg_clr = getattr(self, "_env_leg_cleared_mask", None)
+        if leg_clr is None or leg_clr.shape != (h, w):
+            leg_clr = np.zeros((h, w), dtype=bool)
+            self._env_leg_cleared_mask = leg_clr
+        return leg_clr
+
+    def _sync_live_env_yaml_force(self):
+        yml_p = self._env_yaml_path() if hasattr(self, "_env_yaml_path") else None
+        if yml_p and os.path.exists(yml_p) and hasattr(self, "_sync_nav2_live_map_async"):
+            self._sync_nav2_live_map_async(yml_p, force=True)
+
+    def _apply_leg_pts_unlocked(self, smap: dict, lo, clear_pts: list, stamp_pts: list):
+        leg_clr = self._get_or_alloc_leg_clr(int(smap["h"]), int(smap["w"]))
+        for lxy in clear_pts or ():
+            clear_leg_patch(lo, leg_clr, getattr(self, "_env_bumper_pinned", None), getattr(self, "_env_structural_mask", None), smap, lxy)
+        if stamp_pts and hasattr(self, "_stamp_pts_unlocked"):
+            self._stamp_pts_unlocked(smap, stamp_pts, 2.5, pin_bumper=True)
+
+    def _apply_ephemeral_leg_delta(self, clear_pts: list, stamp_pts: list) -> bool:
+        """Atomically clear old furniture legs and stamp new positions under a single _env_lock."""
+        smap = self._load_static_map() if (clear_pts or stamp_pts) else None
+        if smap is None:
+            return False
+        with (getattr(self, "_env_lock", None) or nullcontext()):
+            if hasattr(self, "_ensure_live_env_grid") and not self._ensure_live_env_grid(smap):
+                return False
+            lo = getattr(self, "_env_log_odds", None)
+            if lo is None:
+                return False
+            self._apply_leg_pts_unlocked(smap, lo, clear_pts, stamp_pts)
+            self._finalize_ephemeral_delta_unlocked(smap)
+        self._sync_live_env_yaml_force()
         return True

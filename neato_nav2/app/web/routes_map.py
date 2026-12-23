@@ -16,7 +16,8 @@ from map_cleaner import reconstruct_multilayer_maps
 from map_furniture_recognition import persist_furniture_outlines
 from map_layers import (
     MAP_IR_PGM, MAP_LIDAR_PGM, SENSOR_FEATURES_JSON,
-    clear_aux_layers, load_aux_layers, load_sensor_features,
+    _atomic_save_pgm, _mark_nav_lidar_discrepancies, _mirror_to_ha, _overlay_aux_ir_layers,
+    build_ir_layer_array, clear_aux_layers, load_aux_layers, load_sensor_features,
     rasterize_bumper_overhangs, rebuild_layers_from_clean, save_sensor_features,
 )
 from web.config import (
@@ -134,8 +135,9 @@ def _do_map_clean(mgr) -> dict:
         rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m, aux_layers=aux, bumper_mask=bumper_mask, meta=mgr.meta)
         persist_furniture_outlines(rec.get("furniture_outlines", []), (maps_dir, "/homeassistant/neato_nav2"))
         layers = rebuild_layers_from_clean(
-            rec["nav"], rec["display"], maps_dir, res_m, ox, oy,
+            rec["lidar"], rec["display"], maps_dir, res_m, ox, oy,
             raw_arr=raw_arr, aux_layers=aux, islands=rec["islands"], specular_mask=rec["specular_mask"],
+            nav_arr=rec["nav"], bake_features_to_nav=False,
         )
         _refresh_after_map_change(mgr)
         return {"success": True, **rec["stats"], "layers": layers}
@@ -195,17 +197,20 @@ def _map_layers_payload(mgr) -> dict:
 def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
     feats = load_sensor_features(SENSOR_FEATURES_JSON)
     new_feats = [f for f in feats if f.get("id") != fid] if fid else []
+    maps_dir = os.path.dirname(MAP_PGM)
     save_sensor_features(new_feats, SENSOR_FEATURES_JSON)
-    if os.path.exists(MAP_LIDAR_PGM) and os.path.exists(MAP_DISPLAY_PGM):
-        with Image.open(MAP_LIDAR_PGM) as lim, Image.open(MAP_DISPLAY_PGM) as dim:
-            rebuild_layers_from_clean(
-                np.array(lim.convert("L"), dtype=np.uint8),
-                np.array(dim.convert("L"), dtype=np.uint8),
-                os.path.dirname(MAP_PGM),
-                float(mgr.meta.get("resolution", 0.05)),
-                float((mgr.meta.get("origin") or [0.0, 0.0])[0]),
-                float((mgr.meta.get("origin") or [0.0, 0.0])[1]),
-            )
+    _mirror_to_ha(SENSOR_FEATURES_JSON, maps_dir)
+    if os.path.exists(MAP_LIDAR_PGM) and os.path.exists(MAP_PGM):
+        with Image.open(MAP_LIDAR_PGM) as lim, Image.open(MAP_PGM) as nim:
+            lid_arr = np.array(lim.convert("L"), dtype=np.uint8)
+            nav_arr = np.array(nim.convert("L"), dtype=np.uint8)
+        res = float(mgr.meta.get("resolution", 0.05))
+        ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
+        ir_arr = build_ir_layer_array(new_feats, lid_arr.shape[0], lid_arr.shape[1], res, ox, oy, lidar_arr=lid_arr)
+        _overlay_aux_ir_layers(ir_arr, load_aux_layers(maps_dir, lid_arr.shape) or {}, None)
+        _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lid_arr, res)
+        _atomic_save_pgm(MAP_IR_PGM, ir_arr)
+        _mirror_to_ha(MAP_IR_PGM, maps_dir)
     return {"success": True, "remaining": len(new_feats)}
 
 
