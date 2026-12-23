@@ -15,7 +15,6 @@ from grid_ops import area_cells_for_m2
 from map_layers import (
     _mark_nav_lidar_discrepancies,
     _overlay_aux_ir_layers,
-    apply_features_to_nav_map,
     build_ir_layer_array,
     load_aux_layers,
     load_sensor_features,
@@ -41,6 +40,9 @@ class LiveEnvScanMixin:
         out_arr[self._env_added_mask] = 0
         # Write 255 for explicitly ray-cleared cells so untouched static free (254) never erases legs.
         out_arr[self._env_cleared_mask] = 255
+        leg_clr = getattr(self, "_env_leg_cleared_mask", None)
+        if leg_clr is not None and leg_clr.shape == out_arr.shape:
+            out_arr[leg_clr & (~self._env_added_mask)] = 255
         tmp_pgm = f"{pgm_p}.tmp.{os.getpid()}.pgm"
         Image.fromarray(out_arr, mode="L").save(tmp_pgm, format="PPM")
         os.replace(tmp_pgm, pgm_p)
@@ -302,6 +304,9 @@ class LiveEnvScanMixin:
 
     def _stamp_single_pt(self, row: int, col: int, delta: float, pin_bumper: bool, pinned, h: int, w: int):
         self._env_log_odds[row, col] = min(6.0, float(self._env_log_odds[row, col]) + delta)
+        leg_clr = getattr(self, "_env_leg_cleared_mask", None)
+        if leg_clr is not None and leg_clr.shape == (h, w):
+            leg_clr[row, col] = False
         if pin_bumper and pinned is not None and pinned.shape == (h, w):
             pinned[row, col] = True
 
@@ -390,55 +395,38 @@ class LiveEnvScanMixin:
         sf_path = os.path.join(maps_dir, "sensor_features.json")
         feats, stats = merge_session_observations(load_sensor_features(sf_path), obs, clear_pts=clear_pts)
         save_sensor_features(feats, sf_path)
-        lidar_pgm, disp_pgm = os.path.join(maps_dir, "map_lidar.pgm"), os.path.join(maps_dir, "map_display.pgm")
+        _mirror_to_ha(sf_path, maps_dir)
+        lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
         src_lidar = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
-        src_nav = disp_pgm if os.path.exists(disp_pgm) else src_lidar
         if os.path.exists(src_lidar):
             with Image.open(src_lidar) as im:
                 lidar_arr = np.array(im.convert("L"), dtype=np.uint8)
+            src_nav = map_pgm if os.path.exists(map_pgm) else src_lidar
             with Image.open(src_nav) as nim:
-                nav_base_arr = np.array(nim.convert("L"), dtype=np.uint8)
+                nav_arr = np.array(nim.convert("L"), dtype=np.uint8)
             h, w = lidar_arr.shape
             res, ox, oy = float(base_smap["res"]), float(base_smap["ox"]), float(base_smap["oy"])
             ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lidar_arr)
-            nav_arr = apply_features_to_nav_map(nav_base_arr, feats, res, ox, oy)
             _overlay_aux_ir_layers(ir_arr, load_aux_layers(maps_dir, (h, w)) or {}, None)
             _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lidar_arr, res)
-            ir_p, nav_p = os.path.join(maps_dir, "map_ir.pgm"), os.path.join(maps_dir, "map.pgm")
+            ir_p = os.path.join(maps_dir, "map_ir.pgm")
             _atomic_save_pgm(ir_p, ir_arr)
-            _atomic_save_pgm(nav_p, nav_arr)
             _mirror_to_ha(ir_p, maps_dir)
-            _mirror_to_ha(nav_p, maps_dir)
         return stats
-
-    def _refresh_nav_map_from_display_unlocked(self, map_pgm: str, base_smap: dict):
-        maps_dir = os.path.dirname(map_pgm)
-        disp_pgm = os.path.join(maps_dir, "map_display.pgm")
-        if not os.path.exists(disp_pgm):
-            return
-        feats = load_sensor_features(os.path.join(maps_dir, "sensor_features.json"))
-        with Image.open(disp_pgm) as nim:
-            nav_base = np.array(nim.convert("L"), dtype=np.uint8)
-        nav_arr = apply_features_to_nav_map(nav_base, feats, float(base_smap["res"]), float(base_smap["ox"]), float(base_smap["oy"]))
-        nav_p = os.path.join(maps_dir, "map.pgm")
-        _atomic_save_pgm(nav_p, nav_arr)
-        _mirror_to_ha(nav_p, maps_dir)
 
     def _run_furniture_commit_unlocked(self, base_smap: dict, islands: list, log_odds) -> dict:
         map_pgm = getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
         maps_dir = os.path.dirname(map_pgm)
         disp_pgm, lidar_pgm = os.path.join(maps_dir, "map_display.pgm"), os.path.join(maps_dir, "map_lidar.pgm")
-        target_pgm = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
         res = commit_furniture_updates_to_static(
-            target_pgm, disp_pgm, base_smap, islands, log_odds, self._env_structural_mask,
+            map_pgm, disp_pgm, base_smap, islands, log_odds, self._env_structural_mask,
             getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
             wall_clearable=getattr(self, "_env_wall_clearable", None),
             wall_unk=getattr(self, "_env_wall_unk", None),
             static_hit_counts=getattr(self, "_env_static_hit_counts", None),
+            lidar_pgm=(lidar_pgm if os.path.exists(lidar_pgm) else None),
         )
         res["sensor_features"] = self._commit_sensor_features_unlocked(map_pgm, base_smap)
-        if res.get("committed") and not res.get("sensor_features"):
-            self._refresh_nav_map_from_display_unlocked(map_pgm, base_smap)
         return res
 
     def commit_furniture_updates(self) -> dict:
@@ -477,7 +465,8 @@ class LiveEnvScanMixin:
         env_lock = getattr(self, "_env_lock", None)
         with (env_lock if env_lock is not None else nullcontext()):
             self._env_log_odds = self._env_added_mask = self._env_cleared_mask = None
-            self._env_bumper_pinned = self._env_static_hit_counts = self._env_close_hit_counts = self._env_struct_dist_map = None
+            self._env_bumper_pinned = self._env_leg_cleared_mask = self._env_static_hit_counts = self._env_close_hit_counts = self._env_struct_dist_map = None
+            self._known_legs_cache_key = None
             self._env_reconciled_arr = self._env_shifted_occ = None
             self._env_base_smap = self._env_furniture_islands = None
             self._env_shifted_islands, self._env_removed_islands = [], []

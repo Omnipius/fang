@@ -3,10 +3,24 @@
 """LIDAR-validated bumper contact analysis, detour acceptance, and bumper tap handler."""
 
 import math
+import os
 import time
 
 from action_msgs.msg import GoalStatus
 
+from driver.bumper_context import (
+    clear_leg_patch,
+    compute_wall_nudge_candidate,
+    expand_leg_stamp_points,
+    filter_clearable_old_corners,
+    fit_rigid_furniture_pose,
+    lidar_hits_near_point,
+    load_known_leg_points,
+    nearest_known_leg_info,
+    nearest_wall_info,
+    ray_clears_point,
+    update_session_legs_cache,
+)
 from driver.geom_utils import wrap_angle
 from map_layers import nearest_feature
 
@@ -189,7 +203,184 @@ class BumperRecoveryMixin:
         force_count = ctx["front_min"] > (ctx["t_front"] + 0.07) or ctx["consec"] >= 3
         return sum(1 for _, tx, ty, ifr in log if math.hypot(tx - cx, ty - cy) <= prox_r and (force_count or ifr))
 
+    def _get_known_legs_and_outlines(self, smap: dict) -> tuple:
+        if smap is None:
+            return None, []
+        map_pgm = smap.get("pgm_path") or getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
+        disp_pgm = os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
+        try:
+            mt_m = os.path.getmtime(map_pgm) if os.path.exists(map_pgm) else 0.0
+            mt_d = os.path.getmtime(disp_pgm) if os.path.exists(disp_pgm) else 0.0
+        except OSError:
+            mt_m = mt_d = 0.0
+        key = (map_pgm, mt_m, mt_d)
+        if getattr(self, "_known_legs_cache_key", None) == key:
+            return self._known_legs_cache
+        data = load_known_leg_points(map_pgm, disp_pgm, smap)
+        self._known_legs_cache_key = key
+        self._known_legs_cache = data
+        return data
+
+    def _contact_centroid(self, bmask: int):
+        cpts = self._bumper_contact_points(bmask)
+        if not cpts:
+            return None
+        return (sum(p[0] for p in cpts) / len(cpts), sum(p[1] for p in cpts) / len(cpts))
+
+    def _contact_wall_info(self, bmask: int, smap: dict) -> tuple:
+        if smap is None or bmask == 0:
+            return 9.9, None
+        cxy = self._contact_centroid(bmask)
+        if cxy is None:
+            return 9.9, None
+        return nearest_wall_info(cxy[0], cxy[1], self._resolve_struct_dmap(smap), smap)
+
+    def _nudge_pose_free_and_valid(self, smap: dict, lidar_smap: dict, rel_x, rel_y, cur_x, cur_y, cur_yaw, nx, ny) -> tuple:
+        hb, wb = int(smap["h"]), int(smap["w"])
+        res, ox, oy = float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+        rr, cc = (hb - 1) - int(round((ny - oy) / res)), int(round((nx - ox) / res))
+        if not (0 <= rr < hb and 0 <= cc < wb and bool(smap["free"][rr, cc]) and float(smap["dist_map"][rr, cc]) >= 0.14):
+            return False, 0.0, 0.0
+        cur_err, _, cur_inl = self._chamfer_eval_stats(lidar_smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
+        new_err, _, new_inl = self._chamfer_eval_stats(lidar_smap, rel_x, rel_y, nx, ny, cur_yaw)
+        err_ok = (new_err <= cur_err) if cur_err <= 0.04 else (new_err <= cur_err + 0.002)
+        ok = err_ok and new_err <= 0.065 and new_inl >= max(0.45, cur_inl - 0.02)
+        return ok, cur_err, new_err
+
+    def _snapshot_nudge_scan(self):
+        from contextlib import nullcontext
+        with (getattr(self, "_loc_lock", None) or nullcontext()):
+            with (getattr(self, "_chamfer_lock", None) or nullcontext()):
+                ranges = list(getattr(self, "last_ranges", []) or [])
+                raw_odom = getattr(self, "_last_scan_odom", None)
+        if raw_odom is not None and hasattr(self, "_validated_scan_odom"):
+            valid_odom = self._validated_scan_odom(raw_odom)
+            if valid_odom is None:
+                return None, None
+            return ranges, valid_odom
+        return ranges, raw_odom
+
+    def _nudge_ready(self, smap: dict) -> bool:
+        if smap is None or not (hasattr(self, "_extract_chamfer_pts") and hasattr(self, "_chamfer_eval_stats")):
+            return False
+        return not (hasattr(self, "_scan_too_stale_for_reloc") and self._scan_too_stale_for_reloc(False))
+
+    def _apply_wall_nudge_pose(self, cur_x, cur_y, cur_yaw, nx, ny, scan_odom, wall_dist_m, cur_err, new_err):
+        kw = {"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if (scan_odom is not None and len(scan_odom) >= 3) else {}
+        self._set_map_pose(nx, ny, cur_yaw, is_pose_fix=True, **kw)
+        if hasattr(self, "_clear_costmaps"):
+            self._clear_costmaps()
+        self.get_logger().info(f"[BUMPER_LOC_FIX] Wall tap nudge ({cur_x:.3f},{cur_y:.3f})->({nx:.3f},{ny:.3f}) wall_d={wall_dist_m*100:.1f}cm err={cur_err:.3f}->{new_err:.3f}m")
+
+    def _try_wall_bumper_pose_nudge(self, smap: dict, wall_vec, wall_dist_m: float) -> bool:
+        if not self._nudge_ready(smap):
+            return False
+        cur_x, cur_y, cur_yaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        cand = compute_wall_nudge_candidate(cur_x, cur_y, cur_yaw, wall_vec, wall_dist_m)
+        if cand is None:
+            return False
+        ranges, scan_odom = self._snapshot_nudge_scan()
+        if not ranges:
+            return False
+        lx_off, ly_off = self._laser_offset()
+        rel_x, rel_y = self._extract_chamfer_pts(ranges, laser_x=lx_off, laser_y=ly_off)
+        if len(rel_x) < 15:
+            return False
+        lidar_smap = self._load_lidar_map() if hasattr(self, "_load_lidar_map") else smap
+        ok, cur_err, new_err = self._nudge_pose_free_and_valid(smap, lidar_smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, cand[0], cand[1])
+        if not ok:
+            return False
+        self._apply_wall_nudge_pose(cur_x, cur_y, cur_yaw, cand[0], cand[1], scan_odom, wall_dist_m, cur_err, new_err)
+        return True
+
+    def _ensure_leg_cleared_mask(self, h: int, w: int):
+        import numpy as np
+        leg_clr = getattr(self, "_env_leg_cleared_mask", None)
+        if leg_clr is None or leg_clr.shape != (h, w):
+            leg_clr = np.zeros((h, w), dtype=bool)
+            self._env_leg_cleared_mask = leg_clr
+        return leg_clr
+
+    def _sync_live_env_now(self):
+        yml_p = self._env_yaml_path() if hasattr(self, "_env_yaml_path") else None
+        if yml_p and os.path.exists(yml_p) and hasattr(self, "_sync_nav2_live_map_async"):
+            self._sync_nav2_live_map_async(yml_p, force=True)
+
+    def _clear_ephemeral_moved_legs(self, leg_xys: list):
+        smap = self._load_static_map()
+        lo = getattr(self, "_env_log_odds", None)
+        if smap is None or lo is None or not leg_xys:
+            return
+        from contextlib import nullcontext
+        with (getattr(self, "_env_lock", None) or nullcontext()):
+            leg_clr = self._ensure_leg_cleared_mask(int(smap["h"]), int(smap["w"]))
+            for lxy in leg_xys:
+                clear_leg_patch(lo, leg_clr, getattr(self, "_env_bumper_pinned", None), getattr(self, "_env_structural_mask", None), smap, lxy)
+            if hasattr(self, "_compute_live_env_masks"):
+                self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(smap["free"])
+            if hasattr(self, "_persist_live_env_unlocked"):
+                self._persist_live_env_unlocked(smap)
+            self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+        self._sync_live_env_now()
+
+    def _update_session_outline_pose(self, outline_idx: int, old_corners: list, new_corners: list):
+        self._known_legs_cache = update_session_legs_cache(getattr(self, "_known_legs_cache", None), outline_idx, old_corners, new_corners)
+
+    def _eval_single_leg_shift(self, cx, cy, leg_info, rx, ry, rth, lx_off, ly_off, ranges) -> tuple:
+        lxy = leg_info["leg_xy"]
+        old_cleared = lxy is not None and ray_clears_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1])
+        hit_near = lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, cx, cy, radius_m=0.12)
+        old_leg_hit = lxy is not None and lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], radius_m=0.06)
+        return old_cleared, bool(hit_near and leg_info["leg_dist_m"] >= 0.06 and not old_leg_hit)
+
+    def _classify_leg_context(self, cx: float, cy: float, smap: dict, loc_fixed: bool, near_wall: bool, is_snag: bool = False) -> tuple:
+        empty = {"near_leg": False, "leg_dist_m": 9.9, "leg_xy": None, "outline_kind": None}
+        if loc_fixed or near_wall or is_snag or smap is None or (hasattr(self, "_scan_too_stale_for_reloc") and self._scan_too_stale_for_reloc(False)):
+            return empty, False, False
+        legs_arr, outlines = self._get_known_legs_and_outlines(smap)
+        leg_info = nearest_known_leg_info(cx, cy, legs_arr, outlines, max_leg_dist_m=0.22)
+        ranges, _ = self._snapshot_nudge_scan()
+        if not leg_info["near_leg"] or not ranges:
+            return leg_info, False, False
+        rx, ry, rth = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
+        lx_off, ly_off = self._laser_offset()
+        rigid_fit = fit_rigid_furniture_pose(cx, cy, outlines, rx, ry, rth, lx_off, ly_off, ranges, self._resolve_struct_dmap(smap), smap, max_leg_dist_m=0.25)
+        leg_info["rigid_fit"] = rigid_fit
+        old_cleared, moved_hit = self._eval_single_leg_shift(cx, cy, leg_info, rx, ry, rth, lx_off, ly_off, ranges)
+        return leg_info, bool(rigid_fit is not None or old_cleared or moved_hit), old_cleared
+
+    def _stamp_shifted_pts(self, pts: list):
+        if hasattr(self, "_stamp_confirmed_obstacle_to_live_env"):
+            self._stamp_confirmed_obstacle_to_live_env(pts)
+        elif hasattr(self, "_stamp_live_env_obstacle"):
+            self._stamp_live_env_obstacle(pts)
+
+    def _apply_furniture_shift(self, cx: float, cy: float, leg_info: dict, old_cleared: bool):
+        rf = leg_info.get("rigid_fit")
+        if rf is not None:
+            smap = self._load_static_map()
+            _, outlines = self._get_known_legs_and_outlines(smap)
+            clear_pts = filter_clearable_old_corners(rf["old_corners"], rf["new_corners"], outlines, rf["outline_idx"], self._resolve_struct_dmap(smap), smap)
+            stamp_pts = expand_leg_stamp_points(rf["new_corners"], float(smap["res"]), float(self.amcl_pose[0]), float(self.amcl_pose[1]))
+            self._clear_ephemeral_moved_legs(clear_pts)
+            self._stamp_shifted_pts(stamp_pts)
+            self._update_session_outline_pose(rf["outline_idx"], rf["old_corners"], rf["new_corners"])
+            self.get_logger().info(
+                f"[BUMPER_FURNITURE_SHIFT] Rigid {rf['kind']} moved d={rf['dpos_m']:.2f}m yaw={rf['dyaw_deg']:+.1f}deg "
+                f"other_legs={rf['other_hits']}/{rf['total_other']} -> updated all {len(rf['new_corners'])} legs ephemerally"
+            )
+            return
+        self.get_logger().info(
+            f"[BUMPER_FURNITURE_SHIFT] Tap at ({cx:.2f},{cy:.2f}) near leg {leg_info['leg_xy']} "
+            f"(d={leg_info['leg_dist_m']:.2f}m, old_cleared={old_cleared}) -> ephemeral live update"
+        )
+        if old_cleared and leg_info["leg_xy"] is not None:
+            self._clear_ephemeral_moved_legs([leg_info["leg_xy"]])
+        self._stamp_shifted_pts([(cx, cy)])
+
     def _maybe_record_overhang_obs(self, ctx: dict, cx: float, cy: float):
+        if ctx.get("loc_fixed_on_tap") or ctx.get("near_wall") or ctx.get("furniture_shifted"):
+            return
         is_overhang = ctx["lidar_overshot"] or (ctx["on_mapped_wall"] and ctx["front_min"] > (ctx["t_front"] + 0.12))
         ovh_buf = getattr(self, "_session_overhang_obs", None)
         if is_overhang and ovh_buf is not None and float(getattr(self, "_last_chamfer_inlier", 1.0)) >= 0.45:
@@ -197,12 +388,16 @@ class BumperRecoveryMixin:
 
     def _update_tap_confirmation(self, ctx: dict):
         bmask = ctx["bmask"]
+        cxy = self._contact_centroid(bmask)
+        if ctx.get("furniture_shifted") and cxy is not None:
+            self._apply_furniture_shift(cxy[0], cxy[1], ctx["leg_info"], ctx["old_leg_cleared"])
         if not self._tap_qualifies_for_confirm(ctx):
             if ctx["lidar_overshot"]:
                 self._record_bumper_obstacle(bmask, confirmed=False)
             return False, 0, None, None
-        cpts = self._bumper_contact_points(bmask)
-        cx, cy = sum(p[0] for p in cpts) / len(cpts), sum(p[1] for p in cpts) / len(cpts)
+        if cxy is None:
+            return False, 0, None, None
+        cx, cy = cxy
         self._maybe_record_overhang_obs(ctx, cx, cy)
         local_n = self._count_local_taps(cx, cy, bmask, ctx)
         if local_n >= self._tap_recurring_threshold(ctx):
@@ -240,7 +435,7 @@ class BumperRecoveryMixin:
         wall_prot = (not lidar_over) and (not on_wall) and bl["has_wall"] and bl["protrusion"]
         return {"wall_low_protrusion": wall_low_prot, "is_flat_wall": bool(flat_wall), "is_wall_prot": bool(wall_prot)}
 
-    def _build_bumper_ctx(self, x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw) -> dict:
+    def _build_bumper_ctx(self, x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw, loc_fixed_on_tap: bool = False) -> dict:
         t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
         bmask = int(self.last_bump_event_mask)
         bl = self._analyze_bumper_lidar(list(self.last_ranges), bmask)
@@ -249,6 +444,11 @@ class BumperRecoveryMixin:
         is_center = bool(fb["is_center_frontal"])
         on_wall = self._bumper_on_mapped_wall(bmask, is_snag, is_center)
         lidar_over = self._is_lidar_overshot(is_snag, on_wall, bmask, bl, t_front, is_center)
+        smap = self._load_static_map()
+        wall_d, _ = self._contact_wall_info(bmask, smap)
+        near_wall = wall_d <= 0.14
+        cxy = self._contact_centroid(bmask)
+        leg_info, furn_shift, old_cleared = self._classify_leg_context(cxy[0], cxy[1], smap, loc_fixed_on_tap, near_wall, is_snag=is_snag) if cxy else ({"near_leg": False, "leg_dist_m": 9.9, "leg_xy": None, "outline_kind": None}, False, False)
         ctx = {
             "x": x, "y": y, "yaw": yaw, "ls_xy": ls_xy, "allow_goal_nudge": allow_goal_nudge,
             "consec": consec_collisions, "is_snag": is_snag, "has_yaw": has_yaw,
@@ -259,6 +459,8 @@ class BumperRecoveryMixin:
             "dist_goal": math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]),
             "edge_corner_stop_d": 0.28 if (self.motion_profile == "edge" and is_diff) else 0.35,
             "on_mapped_wall": on_wall, "lidar_overshot": lidar_over,
+            "loc_fixed_on_tap": bool(loc_fixed_on_tap), "near_wall": near_wall,
+            "leg_info": leg_info, "furniture_shifted": furn_shift, "old_leg_cleared": old_cleared,
         }
         conf, local_n, conf_cx, conf_cy = self._update_tap_confirmation(ctx)
         ctx.update({"is_confirmed_obs": conf, "local_tap_count": local_n, "conf_cx": conf_cx, "conf_cy": conf_cy})
@@ -275,8 +477,14 @@ class BumperRecoveryMixin:
             self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
             return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
         self._wait_fresh_scan(timeout=2.5)
-        self._auto_relocalize_if_drifted(force_global=False)
-        ctx = self._build_bumper_ctx(x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw)
+        reloc = self._auto_relocalize_if_drifted(force_global=False) or {}
+        loc_fixed = bool(reloc.get("reseeded"))
+        if not loc_fixed:
+            smap = self._load_static_map()
+            wall_d, wall_vec = self._contact_wall_info(int(self.last_bump_event_mask), smap)
+            if 0.015 <= wall_d <= 0.12:
+                loc_fixed = self._try_wall_bumper_pose_nudge(smap, wall_vec, wall_d)
+        ctx = self._build_bumper_ctx(x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw, loc_fixed_on_tap=loc_fixed)
         dyaw, into_wall = self._compute_grazing_trim(ctx)
         if dyaw != 0.0:
             return self._exec_grazing_nudge(ctx, dyaw, into_wall, abort_check)

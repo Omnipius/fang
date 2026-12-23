@@ -432,6 +432,7 @@ class LiveEnvStoreMixin:
         self._env_interior_clearable, self._env_near_static_free = interior_clearable, near_static_free
         self._env_log_odds, self._env_base_smap = np.zeros((h, w), dtype=np.float32), smap
         self._env_bumper_pinned = np.zeros((h, w), dtype=bool)
+        self._env_leg_cleared_mask = np.zeros((h, w), dtype=bool)
         self._env_static_hit_counts = np.zeros((h, w), dtype=np.int32)
         self._env_close_hit_counts = np.zeros((h, w), dtype=np.int32)
         self._seed_sensor_features(smap, h, w, res)

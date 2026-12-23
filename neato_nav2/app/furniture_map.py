@@ -423,11 +423,16 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
     return True
 
 
-def _commit_target_paths(map_pgm: str, display_pgm: str) -> list:
+def _commit_target_paths(map_pgm: str, display_pgm: str, lidar_pgm: str = None) -> list:
     targets = [p for p in (map_pgm, display_pgm) if p]
+    if lidar_pgm and os.path.exists(lidar_pgm):
+        targets.append(lidar_pgm)
     dedup = list(dict.fromkeys(targets))
     if map_pgm == "/data/maps/map.pgm" and os.path.isdir("/homeassistant/neato_nav2"):
-        for name in ("map.pgm", "map_display.pgm"):
+        names = ["map.pgm", "map_display.pgm"]
+        if lidar_pgm and os.path.exists(lidar_pgm):
+            names.append("map_lidar.pgm")
+        for name in names:
             mirror = os.path.join("/homeassistant/neato_nav2", name)
             if mirror not in dedup:
                 dedup.append(mirror)
@@ -459,6 +464,7 @@ def commit_furniture_updates_to_static(
     wall_clearable=None,
     wall_unk=None,
     static_hit_counts: np.ndarray = None,
+    lidar_pgm: str = None,
 ) -> dict:
     """Commit verified rigid shifts of existing furniture islands to canonical static maps."""
     rec = reconcile_furniture_map(
@@ -473,7 +479,7 @@ def commit_furniture_updates_to_static(
 
     expected_shape = (int(smap["h"]), int(smap["w"]))
     changed_any = False
-    for path in _commit_target_paths(map_pgm, display_pgm):
+    for path in _commit_target_paths(map_pgm, display_pgm, lidar_pgm=lidar_pgm):
         if _commit_single_target(path, map_pgm, expected_shape, shifted):
             changed_any = True
 

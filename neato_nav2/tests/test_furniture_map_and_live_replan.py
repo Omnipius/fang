@@ -389,6 +389,44 @@ class FurnitureMapAndLiveReplanTests(unittest.TestCase):
         self.assertTrue(r_dg.get("ok"))
         self.assertTrue(r_dg.get("accept"))
 
+    def test_commit_sensor_features_updates_ir_and_json_without_mutating_nav_map(self):
+        tmp = tempfile.mkdtemp(prefix="sf_nomut_")
+        try:
+            smap = _make_room_with_ottoman(r0=30, r1=40, c0=30, c1=40)
+            map_pgm = os.path.join(tmp, "map.pgm")
+            disp_pgm = os.path.join(tmp, "map_display.pgm")
+            lidar_pgm = os.path.join(tmp, "map_lidar.pgm")
+            nav_before = np.array(smap["arr"], dtype=np.uint8, copy=True)
+            disp_arr = np.array(smap["arr"], dtype=np.uint8, copy=True)
+            disp_arr[55, 55] = 0  # interior furniture leg only on display layer
+            Image.fromarray(nav_before, mode="L").save(map_pgm, format="PPM")
+            Image.fromarray(disp_arr, mode="L").save(disp_pgm, format="PPM")
+            Image.fromarray(nav_before, mode="L").save(lidar_pgm, format="PPM")
+
+            drv = _make_driver(map_pgm)
+            drv._load_static_map = lambda: smap
+            self.assertTrue(drv._ensure_live_env_grid(smap))
+            drv._session_overhang_obs = [(1.00, 1.00), (1.01, 1.00)]
+            drv._session_passthrough_obs = [{"x": 1.25, "y": 1.25, "yaw": 0.0}, {"x": 1.25, "y": 1.25, "yaw": 0.0}]
+            drv.commit_furniture_updates()
+
+            sf_path = os.path.join(tmp, "sensor_features.json")
+            ir_path = os.path.join(tmp, "map_ir.pgm")
+            self.assertTrue(os.path.exists(sf_path))
+            self.assertTrue(os.path.exists(ir_path))
+            import map_layers
+            feats = map_layers.load_sensor_features(sf_path)
+            kinds = {f.get("kind") for f in feats}
+            self.assertIn("bumper_overhang", kinds)
+            self.assertIn("lidar_passthrough", kinds)
+
+            with Image.open(map_pgm) as im:
+                nav_after = np.array(im.convert("L"), dtype=np.uint8)
+            np.testing.assert_array_equal(nav_after, nav_before)
+            self.assertGreaterEqual(int(nav_after[55, 55]), 230)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
