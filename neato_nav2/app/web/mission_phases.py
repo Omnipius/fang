@@ -58,7 +58,7 @@ class MissionPhasesMixin:
     def _run_one_quick_edge_loop(self, fl: list, zname: str, tracker, vacuum: bool, brush: bool, rs: dict = None) -> str:
         if rs is not None:
             cur = self.mgr.get_live_state()["status"]
-            ok, _, _ = self._check_recharge_and_resume(rs, cur, fl[0] if fl else None, zname, "edge", f"{zname}_reopened", "edge")
+            ok, _, _ = self._check_recharge_and_resume(rs, cur, fl[0] if fl else None, zname, "stripes", zname, "edge")
             if not ok:
                 return rs.get("final_state") or "cancelled"
         wi = 0
@@ -85,7 +85,7 @@ class MissionPhasesMixin:
                 return st
         return "ok"
 
-    def _run_quick_edge_loops(self, floops: list, zname: str, tracker, vacuum: bool, brush: bool, rs: dict = None) -> str:
+    def _run_quick_edge_loops(self, floops: list, zname: str, tracker, vacuum: bool, brush: bool, rs: dict = None, on_loop_done=None) -> str:
         with self.lock:
             prev_phase = self.active_phase
             self.active_phase = "furniture"
@@ -95,6 +95,8 @@ class MissionPhasesMixin:
                 st = self._run_one_quick_edge_loop(fl, zname, tracker, vacuum, brush, rs=rs)
                 if st != "ok":
                     return st
+                if on_loop_done is not None:
+                    on_loop_done(fl)
             return "ok"
         finally:
             with self.lock:

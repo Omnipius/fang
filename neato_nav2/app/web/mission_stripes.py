@@ -184,14 +184,17 @@ class MissionStripesMixin:
         return wp.get("action", "drive") == "drive" and guard.has_new_env(cur_env)
 
     def _run_reopened_loops(self, rs: dict, ctx: dict, guard: ReplanGuard, new_fl: list, zname: str) -> bool:
-        for fl in (new_fl or []):
-            q_st = self._run_quick_edge_loops([fl], zname, rs["tracker"], rs["vacuum"], rs["brush"], rs=rs)
-            if q_st in ("cancelled", "fault", "partial_low_batt", "error"):
-                ctx["abort_state"] = q_st
-                if not rs.get("final_state") or rs["final_state"] == "done":
-                    self._abort(rs, q_st, f"Stopped during reopened edge loop in {zname} ({q_st})", capture_snap=(q_st == "fault"))
-                return False
-            guard.mark_extra_loop_done(fl)
+        if not new_fl:
+            return True
+        q_st = self._run_quick_edge_loops(
+            new_fl, zname, rs["tracker"], rs["vacuum"], rs["brush"],
+            rs=rs, on_loop_done=guard.mark_extra_loop_done,
+        )
+        if q_st in ("cancelled", "fault", "partial_low_batt", "error"):
+            ctx["abort_state"] = q_st
+            if not rs.get("final_state") or rs["final_state"] == "done":
+                self._abort(rs, q_st, f"Stopped during reopened edge loop in {zname} ({q_st})", capture_snap=(q_st == "fault"))
+            return False
         return True
 
     def _maybe_stripe_replan(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly, cur: dict):

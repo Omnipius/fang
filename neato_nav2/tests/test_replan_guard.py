@@ -15,6 +15,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from web.mission_runner import CleanMissionRunner
+from web.mission_stripes import _stripe_lookahead_wps
 from web.replan_guard import ReplanGuard, _find_nearest
 
 
@@ -261,6 +262,116 @@ class TestReplanGuardV2(unittest.TestCase):
         runner._should_prepend_ring_start = lambda *_a, **_k: False
         runner._update_zone_preview_and_total = lambda *_a, **_k: None
         self.assertEqual(runner._try_mid_edge_splice(rs, ring, 2, "z0", 0, (5.0, 0.0), (1.0, 0.0), cur_env=2, max_ring_len=10), (None, None))
+
+    def test_polyline_overlap_and_intra_batch_dedupe(self):
+        guard = ReplanGuard("stripe", plan_env_ver=0)
+        # Sparse 2-point segment vs dense 10-point collinear segment along same line.
+        sparse = [{"x": 0.0, "y": 0.0, "action": "drive"}, {"x": 2.0, "y": 0.0, "action": "drive"}]
+        dense = [{"x": i * 0.2, "y": 0.0, "action": "drive"} for i in range(11)]
+        # Overlapping loops inside the SAME batch dedupe to 1.
+        self.assertEqual(len(guard.filter_new_extra_loops([sparse, dense])), 1)
+        # Marking sparse done also drops dense (invariant to vertex density).
+        guard.mark_extra_loop_done(sparse)
+        self.assertEqual(guard.filter_new_extra_loops([dense]), [])
+        # Two distinct loops offset by 0.30 m in the same batch both survive.
+        l1 = [{"x": 1.0, "y": 2.0, "action": "drive"}, {"x": 1.5, "y": 2.0, "action": "drive"}, {"x": 1.5, "y": 2.5, "action": "drive"}]
+        l2 = [{"x": 1.0, "y": 2.3, "action": "drive"}, {"x": 1.5, "y": 2.3, "action": "drive"}, {"x": 1.5, "y": 2.8, "action": "drive"}]
+        self.assertEqual(len(guard.filter_new_extra_loops([l1, l2])), 2)
+
+    def test_reopened_loop_recharge_abort_segment_and_single_profile_switch(self):
+        runner = _make_runner()
+        profiles = []
+        seg_calls = []
+        runner.mgr.call_driver = lambda _m, path, body=None, **_k: (profiles.append(body.get("profile")) if path == "/internal/profile" and body else None, {"success": True})[1]
+        runner._chain_straight_drive_run = lambda fl, wi, **_k: (len(fl) - 1, None, False)
+        runner._waypoint_blocked_by_live_env = lambda *_a, **_k: True
+
+        def fake_recharge(rs, _cur, _wp, zname, seg_kind, seg_label, restore_profile):
+            seg_calls.append((seg_kind, seg_label, restore_profile))
+            return True, False, runner.mgr._status
+
+        runner._check_recharge_and_resume = fake_recharge
+        l1 = [{"x": 0.0, "y": 0.0, "yaw": 0.0, "action": "drive"}]
+        l2 = [{"x": 2.0, "y": 0.0, "yaw": 0.0, "action": "drive"}]
+        g = ReplanGuard("stripe", plan_env_ver=0)
+        rs = {"tracker": None, "vacuum": True, "brush": True, "final_state": "done", "final_msg": ""}
+        sctx = {}
+        self.assertTrue(runner._run_reopened_loops(rs, sctx, g, [l1, l2], "Living"))
+        # Profile toggled once to edge and once back to clean across both loops.
+        self.assertEqual(profiles, ["edge", "clean"])
+        # Recharge inside reopened loop preserves zone's "stripes" segment label.
+        self.assertEqual(seg_calls, [("stripes", "Living", "edge"), ("stripes", "Living", "edge")])
+        # Both loops marked done after completing.
+        self.assertEqual(g.filter_new_extra_loops([l1, l2]), [])
+
+        # Recharge abort ("partial_low_batt") preserves rs["final_msg"] and does NOT mark loop done.
+        g2 = ReplanGuard("stripe", plan_env_ver=0)
+        rs2 = {"tracker": None, "vacuum": True, "brush": True, "final_state": "done", "final_msg": ""}
+        sctx2 = {}
+        l3 = [{"x": 4.0, "y": 0.0, "yaw": 0.0, "action": "drive"}]
+
+        def abort_recharge(rs_i, *_a, **_k):
+            rs_i["final_state"] = "partial_low_batt"
+            rs_i["final_msg"] = "Remap paused on low battery"
+            return False, False, {}
+
+        runner._check_recharge_and_resume = abort_recharge
+        self.assertFalse(runner._run_reopened_loops(rs2, sctx2, g2, [l3], "Living"))
+        self.assertEqual(sctx2["abort_state"], "partial_low_batt")
+        self.assertEqual(rs2["final_msg"], "Remap paused on low battery")
+        self.assertEqual(len(g2.filter_new_extra_loops([l3])), 1)
+
+    def test_edge_window_opened_not_globally_latched(self):
+        runner = _make_runner()
+        guard = ReplanGuard("edge", plan_env_ver=0)
+        ring = [{"x": float(i), "y": 0.0, "phase": "edge", "action": "drive"} for i in range(6)]
+        runner._first_blocked_wp = lambda *_a, **_k: None
+        window_state = {"open": False}
+        runner._edge_waypoints_opened_by_live_env = lambda _wps: window_state["open"]
+        with patch("web.mission_phases.zone_has_newly_opened_floor", return_value=False):
+            # At ei=0, both window-local and zone-wide return False.
+            self.assertEqual(runner._eval_edge_replan_trigger(guard, 1, (0.0, 0.0), ring, 0, [], None), (None, None))
+            # Later at ei=2, EXACT same cur_env=1 triggers when window-local becomes True!
+            window_state["open"] = True
+            blocked, target_xy = runner._eval_edge_replan_trigger(guard, 1, (2.0, 0.0), ring, 2, [], None)
+        self.assertIs(blocked, False)
+        self.assertEqual(target_xy, (2.0, 0.0))
+
+    def test_end_to_end_stripe_replan_wp_total_and_run_id_none_lookahead(self):
+        runner = _make_runner()
+        g = ReplanGuard("stripe", plan_env_ver=0)
+        fl1 = [{"x": 1.0, "y": 1.0, "action": "drive"}, {"x": 1.5, "y": 1.0, "action": "drive"}]
+        fl2 = [{"x": 4.0, "y": 4.0, "action": "drive"}, {"x": 4.5, "y": 4.0, "action": "drive"}]
+        g.mark_extra_loop_done(fl1)
+        stripes = [{"x": 0.0, "y": 0.0, "action": "drive", "phase": "stripe"}, {"x": 0.5, "y": 0.0, "action": "drive", "phase": "stripe"}]
+        zp = {"zone_id": "z0", "zone_name": "Living", "polygon": [], "_planned_env_ver": 0, "edge_waypoints": [], "furniture_edge_waypoints": [fl1, fl2], "stripe_waypoints": stripes, "_segments": []}
+        rs = {"zone_plans": [zp], "planned_env_ver": 0, "tracker": None, "step_done": 0, "total_steps": 10, "vacuum": True, "brush": True}
+        runner._first_blocked_wp = lambda wps, clearance_m=0.18: wps[0]
+        runner._replan_single_zone = lambda _z, _xy: dict(zp)
+        runner._run_quick_edge_loops = lambda *_a, **_k: "ok"
+        with patch("web.mission_replan.filter_uncleaned_stripes", return_value=stripes), \
+             patch("web.mission_replan.filter_uncleaned_edge_arcs", return_value=[]), \
+             patch("web.mission_replan.filter_uncleaned_furniture_loops", return_value=[fl1, fl2]):
+            sctx = {"idx": 0, "guard": g}
+            rem = runner._maybe_stripe_replan(rs, sctx, stripes, "z0", "Living", 0, [], {"live_env_version": 5, "amcl": [0.0, 0.0, 0.0]})
+        self.assertEqual(rem, stripes)
+        # wp_total must count only stripes (2) + filtered fl2 (2) = 4, excluding already-done fl1!
+        self.assertEqual(runner.wp_total, 4)
+        self.assertEqual(rs["total_steps"], 4)
+        # _segments must contain only fl2 furniture segments, not fl1.
+        furn_segs = [s for s in rs["zone_plans"][0]["_segments"] if s[2] == "furniture"]
+        self.assertEqual(len(furn_segs), 1)
+        self.assertEqual(furn_segs[0][0], [4.0, 4.0])
+
+        # _stripe_lookahead_wps with run_id=None skips rotate without crashing and stops at transit_stripe.
+        seq = [
+            {"x": 0.0, "y": 0.0, "action": "drive", "phase": "stripe"},
+            {"x": 0.0, "y": 0.0, "action": "rotate", "phase": "stripe_turn"},
+            {"x": 1.0, "y": 0.0, "action": "drive", "phase": "stripe"},
+            {"x": 2.0, "y": 0.0, "action": "drive", "phase": "transit_stripe"},
+            {"x": 3.0, "y": 0.0, "action": "drive", "phase": "stripe"},
+        ]
+        self.assertEqual([w["x"] for w in _stripe_lookahead_wps(seq, 0, max_wps=6)], [0.0, 1.0])
 
 
 if __name__ == "__main__":

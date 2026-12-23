@@ -31,12 +31,23 @@ def _file_sig(path: str):
         return None
 
 
-def _loop_drive_pts(fl: list) -> list:
-    return [
+def _sample_loop_pts(fl: list, step_m: float = 0.10) -> list:
+    drives = [
         (float(w["x"]), float(w["y"]))
         for w in (fl or [])
         if w.get("action", "drive") == "drive"
     ]
+    if not drives:
+        return []
+    pts = [drives[0]]
+    eff_step = max(1e-3, float(step_m))
+    for (x0, y0), (x1, y1) in zip(drives[:-1], drives[1:]):
+        dist = math.hypot(x1 - x0, y1 - y0)
+        steps = max(1, int(math.ceil(dist / eff_step)))
+        for k in range(1, steps + 1):
+            t = k / float(steps)
+            pts.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+    return pts
 
 
 def _touch_rec(records: list, xy: tuple, cur_env: int, radius_m: float):
@@ -162,17 +173,19 @@ class ReplanGuard:
     def filter_new_extra_loops(
         self, floops: list, overlap_radius_m: float = 0.20, overlap_thresh: float = 0.70
     ) -> list:
-        """Read-only spatial overlap filter dropping empty/non-drive and already-run loops."""
+        """Read-only polyline overlap filter dropping empty, intra-batch duplicate, and done loops."""
         kept = []
+        ref_pts = list(self._done_extra_pts)
         for fl in (floops or []):
-            pts = _loop_drive_pts(fl)
+            pts = _sample_loop_pts(fl)
             if not pts:
                 continue
-            if self._done_extra_pts and _point_overlap_fraction(pts, self._done_extra_pts, overlap_radius_m) >= overlap_thresh:
+            if ref_pts and _point_overlap_fraction(pts, ref_pts, overlap_radius_m) >= overlap_thresh:
                 continue
             kept.append(fl)
+            ref_pts.extend(pts)
         return kept
 
     def mark_extra_loop_done(self, fl: list):
-        """Record drive points of a reopened extra loop after it has executed."""
-        self._done_extra_pts.extend(_loop_drive_pts(fl))
+        """Record sampled drive points of a reopened extra loop after it has executed."""
+        self._done_extra_pts.extend(_sample_loop_pts(fl))
