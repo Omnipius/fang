@@ -12,6 +12,7 @@ from planner.cell_order import order_blocks_hk_multi
 from planner.grid_routing import (
     _dijkstra_dist_map,
     _distance_from_obstacles,
+    _line_clear_on_mask,
     _route_on_mask,
 )
 from planner.stripe_planner import _endpoint_dist, _extract_runs
@@ -69,13 +70,22 @@ def _clamp_rc(ep: tuple, h: int, w: int) -> tuple:
     return (min(h - 1, max(0, int(round(ep[0])))), min(w - 1, max(0, int(round(ep[1])))))
 
 
+def _polyline_len(pts: tuple) -> float:
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:]))
+
+
+def _stamp_polyline(covered: np.ndarray, pts: tuple, brush_r: float = 2.5):
+    for a, b in zip(pts[:-1], pts[1:]):
+        _stamp_segment(covered, a, b, brush_r=brush_r)
+
+
 def _pick_closest_pair(rem: list, dmap, cur_rc: tuple, h: int, w: int) -> tuple:
     best, best_d = None, 1e12
-    for idx, (p0, p1) in enumerate(rem):
+    for idx, run in enumerate(rem):
         for rev in (False, True):
-            gd = _endpoint_dist(dmap, h, w, p1 if rev else p0, cur_rc)
+            gd = _endpoint_dist(dmap, h, w, run[-1] if rev else run[0], cur_rc)
             if gd < best_d:
-                best_d, best = gd, (idx, (p1, p0) if rev else (p0, p1))
+                best_d, best = gd, (idx, tuple(reversed(run)) if rev else run)
     return best
 
 
@@ -84,12 +94,12 @@ def _order_pairs_dijkstra(picked: list, nav_mask: np.ndarray, start_rc: tuple, r
     rem = list(picked)
     ordered, cur_rc = [], (float(start_rc[0]), float(start_rc[1]))
     while rem:
-        targets = {pt for pair in rem for ep in pair if nav_mask[(pt := _clamp_rc(ep, h, w))]}
+        targets = {pt for run in rem for ep in (run[0], run[-1]) if nav_mask[(pt := _clamp_rc(ep, h, w))]}
         dmap = _dijkstra_dist_map(nav_mask, cur_rc, bound_box=roi, targets=targets or None, res=res)
-        idx, pair = _pick_closest_pair(rem, dmap, cur_rc, h, w)
+        idx, run = _pick_closest_pair(rem, dmap, cur_rc, h, w)
         rem.pop(idx)
-        ordered.append(pair)
-        cur_rc = pair[1]
+        ordered.append(run)
+        cur_rc = run[-1]
     return ordered
 
 
@@ -241,14 +251,53 @@ def _group_uncovered_subruns(unc_idx, max_gap: int) -> list:
 def _eval_leg_subrun(rr_seg, cc_seg, i0_raw, i1_raw, uncovered, leg_dist, min_unc, min_leg_d, pad_cells: int = 2):
     rr_raw, cc_raw = rr_seg[i0_raw : i1_raw + 1], cc_seg[i0_raw : i1_raw + 1]
     raw_unc = int(np.count_nonzero(uncovered[rr_raw, cc_raw]))
-    if raw_unc < min_unc or (raw_unc / float(max(1, len(rr_raw)))) < 0.50:
+    if raw_unc < min_unc or (raw_unc / float(max(1, len(rr_raw)))) < 0.30:
         return None
     i0, i1 = max(0, i0_raw - pad_cells), min(len(rr_seg) - 1, i1_raw + pad_cells)
     rr_sub, cc_sub = rr_seg[i0 : i1 + 1], cc_seg[i0 : i1 + 1]
     if i1 - i0 < min_unc or float(np.min(leg_dist[rr_sub, cc_sub])) < min_leg_d:
         return None
-    score = raw_unc * (1.0 + 0.30 * min(6.0, float(np.mean(leg_dist[rr_sub, cc_sub])))) + 0.15 * len(rr_sub)
-    return {"score": score, "p0": (float(rr_sub[0]), float(cc_sub[0])), "p1": (float(rr_sub[-1]), float(cc_sub[-1])), "rr": rr_sub, "cc": cc_sub}
+    p0, p1 = (float(rr_sub[0]), float(cc_sub[0])), (float(rr_sub[-1]), float(cc_sub[-1]))
+    straight = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+    if straight < min_unc:
+        return None
+    score = raw_unc * (1.0 + 0.30 * min(6.0, float(np.mean(leg_dist[rr_sub, cc_sub])))) + 0.35 * len(rr_sub)
+    return {"score": score, "p0": p0, "p1": p1, "rr": rr_sub, "cc": cc_sub, "straight": straight}
+
+
+def _step_drift_v(ts_g, ld_g, ui: int, cur_v: int, vi0: int, v_lo: int, v_hi: int) -> int:
+    best_v, best_sc = -1, -1.0
+    for vv in range(max(v_lo, cur_v - 1), min(v_hi, cur_v + 1) + 1):
+        if ts_g[vv, ui]:
+            sc = float(ld_g[vv, ui]) - 0.08 * abs(vv - vi0)
+            if sc > best_sc:
+                best_sc, best_v = sc, vv
+    return best_v
+
+
+def _trace_drift_line(ts_g, ld_g, rs_g, cs_g, vi0: int, max_drift: int) -> tuple:
+    nv, n_u = ts_g.shape
+    v_lo, v_hi = max(0, vi0 - max_drift), min(nv - 1, vi0 + max_drift)
+    cur_v = vi0
+    line = np.zeros(n_u, dtype=bool)
+    r_tr = np.zeros(n_u, dtype=int)
+    c_tr = np.zeros(n_u, dtype=int)
+    for ui in range(n_u):
+        nv_pick = _step_drift_v(ts_g, ld_g, ui, cur_v, vi0, v_lo, v_hi) if (ui > 0 and line[ui - 1]) else (vi0 if ts_g[vi0, ui] else -1)
+        if nv_pick >= 0:
+            cur_v = nv_pick
+            line[ui] = True
+            r_tr[ui], c_tr[ui] = int(rs_g[cur_v, ui]), int(cs_g[cur_v, ui])
+    return line, r_tr, c_tr
+
+
+def _resolve_probe_polyline(safe_leg: np.ndarray, cand: dict):
+    if _line_clear_on_mask(safe_leg, cand["p0"], cand["p1"]):
+        return (cand["p0"], cand["p1"])
+    chain = _route_on_mask(safe_leg, cand["p0"], cand["p1"])
+    if len(chain) < 2 or _polyline_len(chain) > 1.12 * cand["straight"] + 2.0:
+        return None
+    return tuple((float(p[0]), float(p[1])) for p in chain)
 
 
 def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_dist: np.ndarray, th: float, res: float = 0.05) -> list:
@@ -260,20 +309,26 @@ def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_di
     min_run = max(3, cells_for_m(0.20, r_f))
     min_unc = max(2, cells_for_m(0.15, r_f))
     min_leg_d = max(2.2, 0.165 / r_f)
-    max_gap = cells_for_m(0.06, r_f, min_cells=1)
-    pad_cells = cells_for_m(0.04, r_f, min_cells=1)
+    max_gap = cells_for_m(0.10, r_f, min_cells=2)
+    pad_cells = cells_for_m(0.06, r_f, min_cells=1)
+    max_drift = cells_for_m(0.08, r_f, min_cells=2)
     ux, uy = math.cos(th), math.sin(th)
     vx, vy = -uy, ux
     u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
-    u_samples = np.arange(int(math.floor(float(u_proj.min()))), int(math.ceil(float(u_proj.max()))) + 1, 1.0)
+    u_s = np.arange(int(math.floor(float(u_proj.min()))), int(math.ceil(float(u_proj.max()))) + 1, 1.0)
+    v_s = np.arange(int(math.floor(float(v_proj.min()))), int(math.ceil(float(v_proj.max()))) + 1, 1.0)
+    cs_g = np.rint(u_s[None, :] * ux + v_s[:, None] * vx).astype(int)
+    rs_g = np.rint(u_s[None, :] * uy + v_s[:, None] * vy).astype(int)
+    inb_g = (rs_g >= 0) & (rs_g < h) & (cs_g >= 0) & (cs_g < w)
+    ts_g = np.zeros_like(inb_g, dtype=bool)
+    ts_g[inb_g] = target_space[rs_g[inb_g], cs_g[inb_g]]
+    ld_g = np.zeros(inb_g.shape, dtype=np.float32)
+    ld_g[inb_g] = leg_dist[rs_g[inb_g], cs_g[inb_g]]
     cands = []
-    for v0 in range(int(math.floor(float(v_proj.min()))), int(math.ceil(float(v_proj.max()))) + 1):
-        cs, rs = np.rint(u_samples * ux + float(v0) * vx).astype(int), np.rint(u_samples * uy + float(v0) * vy).astype(int)
-        inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
-        line = np.zeros(len(u_samples), dtype=bool)
-        line[inb] = target_space[rs[inb], cs[inb]]
+    for vi0 in range(len(v_s)):
+        line, r_tr, c_tr = _trace_drift_line(ts_g, ld_g, rs_g, cs_g, vi0, max_drift)
         for a, b in _extract_runs(line, min_cells=min_run):
-            rr_seg, cc_seg = rs[a : b + 1], cs[a : b + 1]
+            rr_seg, cc_seg = r_tr[a : b + 1], c_tr[a : b + 1]
             unc_idx = np.where(uncovered[rr_seg, cc_seg])[0]
             for g0, g1 in _group_uncovered_subruns(unc_idx, max_gap):
                 cand = _eval_leg_subrun(rr_seg, cc_seg, g0, g1, uncovered, leg_dist, min_unc, min_leg_d, pad_cells=pad_cells)
@@ -311,12 +366,15 @@ def _plan_leg_maze_probes(
     cur_covered, picked = covered.copy(), []
     min_gain = cells_for_m(0.24, r_f, min_cells=5)
     for c in cands:
-        if len(picked) >= 6:
+        if len(picked) >= 10:
             break
         if int(np.count_nonzero(uncovered[c["rr"], c["cc"]] & (~cur_covered[c["rr"], c["cc"]]))) < min_gain:
             continue
-        _stamp_segment(cur_covered, c["p0"], c["p1"], brush_r=0.21 / r_f)
-        picked.append((c["p0"], c["p1"]))
+        pr = _resolve_probe_polyline(safe_leg, c)
+        if pr is None:
+            continue
+        _stamp_polyline(cur_covered, pr, brush_r=0.140 / r_f)
+        picked.append(pr)
     return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi, res=r_f)
 
 
@@ -328,12 +386,12 @@ def _cluster_probe_indices(kept: list, res: float, radius_m: float = 1.10) -> li
         cl, used[i], queue = [i], True, [i]
         while queue:
             pu = kept[queue.pop()][0]
-            mu = (0.5 * (pu[0][0] + pu[1][0]), 0.5 * (pu[0][1] + pu[1][1]))
+            mu = (0.5 * (pu[0][0] + pu[-1][0]), 0.5 * (pu[0][1] + pu[-1][1]))
             for v in range(len(kept)):
                 if used[v]:
                     continue
                 pv = kept[v][0]
-                mv = (0.5 * (pv[0][0] + pv[1][0]), 0.5 * (pv[0][1] + pv[1][1]))
+                mv = (0.5 * (pv[0][0] + pv[-1][0]), 0.5 * (pv[0][1] + pv[-1][1]))
                 if math.hypot(mu[0] - mv[0], mu[1] - mv[1]) * res <= radius_m:
                     used[v] = True
                     cl.append(v)
@@ -347,9 +405,9 @@ def _keep_high_value_probes(raw_probes: list, safe_leg: np.ndarray, z_mask: np.n
     br, cur_cov, kept = 0.140 / res, covered.copy(), []
     for pr in raw_probes:
         tmp = np.zeros((h, w), dtype=bool)
-        _stamp_segment(tmp, pr[0], pr[1], brush_r=br)
+        _stamp_polyline(tmp, pr, brush_r=br)
         gain_m2 = int(np.count_nonzero(tmp & safe_leg & z_mask & (~cur_cov))) * res * res
-        plen_m = math.hypot(pr[1][0] - pr[0][0], pr[1][1] - pr[0][1]) * res
+        plen_m = _polyline_len(pr) * res
         if gain_m2 >= 0.055 or (gain_m2 >= 0.038 and plen_m >= 0.35):
             cur_cov |= tmp
             kept.append((pr, gain_m2, plen_m))
@@ -375,7 +433,7 @@ def filter_and_cluster_leg_probes(
         if sum(kept[k][1] for k in cl) < 0.16 and max(kept[k][2] for k in cl) < 0.48:
             continue
         cl_runs = [kept[k][0] for k in cl]
-        if len(cl_runs) <= 7:
+        if len(cl_runs) <= 8:
             bvs = [[[p], [tuple(reversed(p))]] for p in cl_runs]
             ord_cl = order_blocks_hk_multi(bvs, safe_leg, start_rc, None, roi, r_f)[0]
         else:

@@ -327,7 +327,7 @@ def _emit_zone_paths(z: dict, z_mask, z_edge, floops, z_stripe_pts, state: dict,
     ]
     stripe_world = _subdivide_waypoints_max_step(
         _expand_kinematic_stripe_waypoints(_to_world_wps(z_stripe_pts, h, res, ox, oy)),
-        max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=ctx["safe"], res=res, ox=ox, oy=oy, h=h, w=w, d_half_w=ctx["d_half_w"],
+        max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=(ctx["safe_leg"] if ctx.get("has_leg_probes") else ctx["safe"]), res=res, ox=ox, oy=oy, h=h, w=w, d_half_w=ctx["d_half_w"],
     )
     _emit_kin_loop_segments(state, edge_world, "edge", 0, z["id"], ctx)
     f_seq = 0
@@ -412,6 +412,7 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     edge_safe_walls = _keep_reachable_component(_box_erosion(free_solid, edge_box_r), start_rc)
     leg_blocked = _disk_dilation(small_obs, leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
     tight_leg_blocked = _disk_dilation(small_obs, tight_leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
+    probe_leg_blocked = _disk_dilation(small_obs, max(1.0, (d_half_w + 0.008) / res)) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
     edge_leg_blocked = _cluster_dense_legs(small_obs & (wall_occ | legs_occ), max(1, int(math.ceil(leg_cells))), res=res)
     return {
         "h": h, "w": w, "res": res, "ox": ox, "oy": oy, "kin": kin, "d_half_w": d_half_w,
@@ -426,7 +427,7 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
         "edge_safe_rect": _keep_reachable_component(edge_safe_walls & (~edge_leg_blocked), start_rc),
         "edge_safe_tight": _keep_reachable_component(edge_safe_walls & (~tight_leg_blocked), start_rc),
         "edge_tighten": {"solid_edge_mask": edge_safe_walls, "solid_dist_m": _distance_from_obstacles(~free_solid, max_dist=0.80 / res) * res, "leg_dist_m": (_distance_from_obstacles(small_obs, max_dist=0.80 / res) * res if np.any(small_obs) else np.full((h, w), 9.9)), "wall_offset_m": wall_offset_m, "tight_leg_m": d_half_w + 0.015},
-        "safe_leg": _keep_reachable_component(safe_walls & (~tight_leg_blocked), start_rc),
+        "safe_leg": _keep_reachable_component(safe_walls & (~probe_leg_blocked), start_rc),
         "alcove_by_zid": alcove_by_zid, "zone_masks": {}, "has_leg_probes": False,
     }
 
