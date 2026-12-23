@@ -303,6 +303,26 @@ class PlanCleanlinessTests(unittest.TestCase):
         d_br = downsample_dijkstra_grid(br, (0, 0), res=0.02)
         self.assertTrue(all(math.isfinite(float(d_br[0, c])) for c in range(7)))
 
+        # Narrow 2-px doorway in _zone_pairwise_costs (dm0_edge) and _extract_edge_loops (nav_mask).
+        from planner.zone_order import _zone_pairwise_costs
+        door = np.zeros((60, 80), dtype=bool)
+        door[10:50, 5:35] = True    # west room with start_rc at south
+        door[10:50, 39:75] = True   # east room
+        door[11:13, 34:40] = True   # off-center north 2-px doorway (k=2 at res=0.02)
+        dzs = [
+            {"id": "west", "name": "West", "polygon": [[0.1, 0.2], [0.7, 0.2], [0.7, 1.0], [0.1, 1.0]]},
+            {"id": "east", "name": "East", "polygon": [[0.78, 0.2], [1.5, 0.2], [1.5, 1.0], [0.78, 1.0]]},
+        ]
+        dctx = {"h": 60, "w": 80, "res": 0.02, "ox": 0.0, "oy": 0.0, "alcove_by_zid": {}, "zone_masks": {}}
+        _reps_d, d_start_d, _dist_d = _zone_pairwise_costs(dzs, door, door, dctx, start_rc=(45, 15))
+        self.assertLess(d_start_d[1], 100.0, f"dm0_edge failed to cross 2-px doorway: {d_start_d[1]}")
+        east_mask = np.zeros_like(door)
+        east_mask[10:50, 39:75] = True
+        loops = _extract_edge_loops(east_mask, start_rc=(45, 15), inside_shift_cells=0.26, res=0.02, nav_mask=door)
+        self.assertEqual(len(loops), 1)
+        # Entry must rotate to the north doorway corner (~10.3, 39.3), NOT Euclidean-nearest south corner (~48.7, 39.3).
+        self.assertLess(loops[0][0][0], 20.0, f"Loop did not rotate to north doorway: {loops[0][0]}")
+
     def test_orient_stripe_run_preserves_mid_run_rotates(self):
         run = [
             {"x": 0.0, "y": 0.0, "yaw": 0.0, "phase": "stripe_turn", "action": "rotate", "zone_id": "z", "zone_name": "Z"},

@@ -237,8 +237,7 @@ def _plan_zone_loops(z: dict, z_mask, edge_cleanable, cur_rc: tuple, ctx: dict) 
     if not (ctx["perimeter_pass"] and np.any(edge_cleanable)):
         return [], None, [], cur_rc
     h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
-    dmap = _dijkstra_dist_map(ctx["edge_safe_rect"], cur_rc, res=ctx["res"])
-    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], dist_map=dmap, res=res)
+    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], res=res, nav_mask=ctx["edge_safe_rect"])
     z_edge, edge_entry, extra_pockets = [], None, []
     if edge_loops:
         edge_loop = edge_loops[0]

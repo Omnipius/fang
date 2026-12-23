@@ -8,7 +8,7 @@ import math
 import numpy as np
 
 from map_cleaner import _dp_simplify_closed, _trace_boundary_polygons
-from planner.grid_routing import _line_clear_on_mask, _nearest_true_rc
+from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _nearest_true_rc
 
 
 def _grid_edge_adjacent_free(mask: np.ndarray, p0: tuple, p1: tuple) -> bool:
@@ -289,7 +289,16 @@ def _rotate_closed_loop(loop_rc: list, ref_rc: tuple, dist_map: np.ndarray = Non
     return rot
 
 
-def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05) -> list:
+def _loop_dmap(raw_loops: list, nav_mask: np.ndarray, start_rc: tuple, res: float):
+    nh, nw = nav_mask.shape
+    targets = {
+        (ir, ic) for loop in raw_loops for r, c in loop
+        if 0 <= (ir := int(round(r))) < nh and 0 <= (ic := int(round(c))) < nw and nav_mask[ir, ic]
+    }
+    return _dijkstra_dist_map(nav_mask, start_rc, targets=targets or None, res=res)
+
+
+def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None) -> list:
     """Trace all crisp world-CCW orthogonal outer perimeter contours of mask, sorted longest first."""
     polys = _trace_boundary_polygons(mask)
     if not polys:
@@ -298,17 +307,15 @@ def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: f
     outer_polys = [p for p in polys if _signed_world_area2(p, is_rc=False) < 0.0]
     polys = outer_polys if outer_polys else polys
     polys.sort(key=len, reverse=True)
-    loops = []
-    for poly in polys:
-        loop = _clean_orthogonal_ring_rc(poly, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res)
-        if loop:
-            loops.append(_rotate_closed_loop(loop, start_rc, dist_map=dist_map, mask=mask))
-    return loops
+    raw_loops = [lp for poly in polys if (lp := _clean_orthogonal_ring_rc(poly, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res))]
+    if dist_map is None and nav_mask is not None and raw_loops:
+        dist_map = _loop_dmap(raw_loops, nav_mask, start_rc, res)
+    return [_rotate_closed_loop(loop, start_rc, dist_map=dist_map, mask=mask) for loop in raw_loops]
 
 
-def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05) -> list:
+def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None) -> list:
     """Trace the primary world-CCW orthogonal perimeter contour of mask."""
-    loops = _extract_edge_loops(mask, start_rc, inside_shift_cells=inside_shift_cells, dist_map=dist_map, res=res)
+    loops = _extract_edge_loops(mask, start_rc, inside_shift_cells=inside_shift_cells, dist_map=dist_map, res=res, nav_mask=nav_mask)
     return loops[0] if loops else []
 
 

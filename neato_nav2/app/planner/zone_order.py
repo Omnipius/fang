@@ -78,8 +78,8 @@ def _zone_pairwise_costs(selected_zones: list, edge_safe: np.ndarray, safe_leg: 
     res = ctx["res"]
     leg_only = [not np.any(edge_safe & _zone_mask(z, ctx)) for z in selected_zones]
     reps = [_zone_nav_medoid(z, edge_safe, safe_leg, ctx) for z in selected_zones]
-    dm0_edge = _dijkstra_dist_map(edge_safe, start_rc, res=res)
-    dm0_leg = _dijkstra_dist_map(safe_leg, start_rc, res=res) if any(leg_only) else None
+    dm0_edge = _dijkstra_dist_map(edge_safe, start_rc, targets=_row_targets(-1, reps, edge_safe, leg_only), res=res)
+    dm0_leg = _dijkstra_dist_map(safe_leg, start_rc, targets=_row_targets(-1, reps, safe_leg), res=res) if any(leg_only) else None
     d_start = [
         _zone_start_cost(z, dm0_edge, dm0_leg, edge_safe, safe_leg, ctx, start_rc, reps[i])
         for i, z in enumerate(selected_zones)
