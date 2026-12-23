@@ -109,6 +109,72 @@ class EdgeTightenTests(unittest.TestCase):
         # Real 90-deg corners must still emit reverse backups.
         self.assertGreaterEqual(len(revs), 3)
 
+    def test_divider_edging_offset_into_each_room_at_sweep_spacing(self):
+        with tempfile.TemporaryDirectory() as td:
+            h, w, res = 120, 180, 0.02
+            nav = np.full((h, w), 205, dtype=np.uint8)
+            nav[10:110, 10:170] = 254
+            nav[9, 10:170] = nav[110, 10:170] = nav[10:110, 9] = nav[10:110, 170] = 0
+            p_nav = os.path.join(td, "map.pgm")
+            self._write_pgm(p_nav, nav)
+            meta = {"resolution": res, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
+            # Open-floor room divider straight down x = 1.80 m.
+            zones = [
+                {"id": "left", "name": "Left", "polygon": [[0.2, 0.2], [1.80, 0.2], [1.80, 2.2], [0.2, 2.2]]},
+                {"id": "right", "name": "Right", "polygon": [[1.80, 0.2], [3.4, 0.2], [3.4, 2.2], [1.80, 2.2]]},
+            ]
+            plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), lane_spacing_m=0.25, start_xy=(0.5, 0.5), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
+            by_id = {zp["zone_id"]: zp["edge_waypoints"] for zp in plan["zone_plans"]}
+            left_x = max(wp["x"] for wp in by_id["left"] if 0.6 <= wp["y"] <= 1.8)
+            right_x = min(wp["x"] for wp in by_id["right"] if 0.6 <= wp["y"] <= 1.8)
+            self.assertLess(left_x, 1.74, f"Left divider edge too close to divider center: {left_x}")
+            self.assertGreater(right_x, 1.86, f"Right divider edge too close to divider center: {right_x}")
+            self.assertAlmostEqual(right_x - left_x, 0.25, delta=0.04)
+
+    def test_architectural_wall_steps_preserve_inside_and_outside_corners(self):
+        with tempfile.TemporaryDirectory() as td:
+            h, w, res = 140, 140, 0.02
+            nav = np.full((h, w), 205, dtype=np.uint8)
+            nav[10:130, 10:130] = 254
+            nav[9, 10:130] = nav[130, 10:130] = nav[10:130, 9] = nav[10:130, 130] = 0
+            # 10 cm range bump-out on west wall (cols 10..14 -> 5 px) and 10 cm step near north wall (rows 10..14 -> 5 px).
+            nav[60:95, 10:15] = 0
+            nav[10:15, 10:45] = 0
+            p_nav = os.path.join(td, "map.pgm")
+            self._write_pgm(p_nav, nav)
+            meta = {"resolution": res, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
+            zones = [{"id": "k", "name": "Kitchen", "polygon": [[0.2, 0.2], [2.6, 0.2], [2.6, 2.6], [0.2, 2.6]]}]
+            plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), start_xy=(1.4, 1.4), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
+            ew = plan["zone_plans"][0]["edge_waypoints"]
+            # Zero long angled bevels outside edge_reengage arcs.
+            for a, b in zip(ew[:-1], ew[1:]):
+                if a.get("phase") == "edge_reengage" or b.get("phase") == "edge_reengage":
+                    continue
+                L = math.hypot(b["x"] - a["x"], b["y"] - a["y"])
+                if L < 0.06:
+                    continue
+                ang = math.degrees(math.atan2(b["y"] - a["y"], b["x"] - a["x"])) % 90.0
+                self.assertLessEqual(min(ang, 90.0 - ang), 10.0, f"Unexpected bevel {a} -> {b}")
+            # Both inside and outside corners must be present for the bump-out and step.
+            self.assertGreaterEqual(plan["zone_plans"][0]["inside_corners"], 6)
+            self.assertGreaterEqual(plan["zone_plans"][0]["outside_corners"], 3)
+
+    def test_rubber_band_preserves_wall_corner_and_divider_near_legs(self):
+        h, w, res = 120, 120, 0.02
+        edge_mask = np.ones((h, w), dtype=bool)
+        solid_dist_m = np.full((h, w), 0.165, dtype=np.float32)
+        solid_dist_m[20:100, 20:100] = 0.60
+        leg_dist_m = np.full((h, w), 0.18, dtype=np.float32)
+        div_band = np.zeros((h, w), dtype=bool)
+        div_band[10:25, 58:63] = True
+        ring = [(10.0, 10.0), (10.0, 60.0), (22.0, 60.0), (22.0, 90.0), (10.0, 90.0), (10.0, 110.0), (110.0, 110.0), (110.0, 10.0), (10.0, 10.0)]
+        tctx = {"solid_dist_m": solid_dist_m, "leg_dist_m": leg_dist_m, "wall_offset_m": 0.165, "tight_leg_m": 0.183, "div_band": div_band}
+        out = tighten_edge_ring(ring, edge_mask, tctx, res=res)
+        # Wall corner (10, 10) and divider-band corners (10, 60), (22, 60) must be preserved.
+        self.assertIn((10.0, 10.0), out)
+        self.assertIn((10.0, 60.0), out)
+        self.assertIn((22.0, 60.0), out)
+
 
 if __name__ == "__main__":
     unittest.main()

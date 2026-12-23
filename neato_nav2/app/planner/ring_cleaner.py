@@ -7,8 +7,8 @@ import math
 
 import numpy as np
 
-from map_cleaner import _dp_simplify_closed, _trace_boundary_polygons
-from planner.edge_tighten import build_wall_aware_inward_lines, tighten_edge_ring
+from map_cleaner import _trace_boundary_polygons
+from planner.edge_tighten import build_wall_aware_inward_lines, simplify_preserving_ortho, tighten_edge_ring
 from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _nearest_true_rc
 
 
@@ -73,7 +73,7 @@ def _should_collapse_step(merged: list, idx: int, mask: np.ndarray, mode: str, r
         if not (geom_ok and _line_clear_on_mask(mask, (p0[1] - 0.5, p0[0] - 0.5), (p3[1] - 0.5, p3[0] - 0.5))):
             return False
         return _grid_edge_adjacent_free(mask, p0, p3)
-    geom_ok = e_short <= 1.05 * s and dot > 0
+    geom_ok = e_short <= 0.65 * s and dot > 0
     return geom_ok and _grid_edge_adjacent_free(mask, p0, p3)
 
 
@@ -243,7 +243,7 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
     merged = _merge_collinear_corners(corner_xy_pts)
     _collapse_stairsteps(merged, mask, "ubump", passes=3, res=r_f)
     _collapse_stairsteps(merged, mask, "zstep", passes=4, res=r_f)
-    simp = _dp_simplify_closed(merged, eps=max(0.65, 0.035 / r_f))
+    simp = simplify_preserving_ortho(merged, eps=max(0.65, 0.025 / r_f), min_ortho_cells=max(2.0, 0.055 / r_f))
     if len(simp) >= 2 and simp[0] == simp[-1]:
         simp = simp[:-1]
     simp = simp if len(simp) >= 3 else merged
@@ -255,7 +255,7 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
     if len(lines) < 3:
         return []
     raw_ring = _enforce_ring_winding(_intersect_shifted_lines(lines, mask, total_in=0.5 + inside_shift_cells, res=r_f), want_ccw)
-    sm = _smooth_micro_ledges(raw_ring, mask, max_step=0.12 / r_f, res=r_f)
+    sm = _smooth_micro_ledges(raw_ring, mask, max_step=0.025 / r_f, res=r_f)
     return sm if is_hole else tighten_edge_ring(sm, mask, edge_tighten_ctx, r_f)
 
 

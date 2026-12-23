@@ -16,6 +16,7 @@ from planner.edge_planner import (
     _expand_kinematic_stripe_waypoints,
     _subdivide_waypoints_max_step,
 )
+from planner.edge_tighten import compute_divider_inset_mask
 from planner.grid_routing import (
     NEATO_FRONT_X,
     NEATO_HALF_W,
@@ -213,12 +214,14 @@ def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict, ref
 def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
     z_mask = _get_zone_mask(z, ctx)
     cleanable = ctx["safe"] & z_mask
-    # Use globally eroded edge masks so virtual zone dividers never create fake seams; keep stripes on edge_safe_rect.
-    ec_tight = ctx["edge_safe_tight"] & z_mask
-    edge_cleanable = ec_tight if np.any(ec_tight) else (ctx["edge_safe_walls"] & z_mask)
-    ec_stripe = ctx["edge_safe_rect"] & z_mask
+    z_inset, div_band = compute_divider_inset_mask(z_mask, ctx["edge_safe_walls"], ctx["lane_spacing_m"], ctx["res"])
+    ctx["edge_tighten"] = {**ctx["edge_tighten"], "div_band": div_band}
+    # Inset open-floor dividers into each zone at half sweep spacing while keeping transits on z_mask.
+    ec_tight = ctx["edge_safe_tight"] & z_inset
+    edge_cleanable = ec_tight if np.any(ec_tight) else (ctx["edge_safe_walls"] & z_inset)
+    ec_stripe = ctx["edge_safe_rect"] & z_inset
     if not np.any(ec_stripe):
-        ec_stripe = ctx["edge_safe_walls"] & z_mask
+        ec_stripe = ctx["edge_safe_walls"] & z_inset
     inset = max(1, int(round(ctx["lane_spacing_m"] / ctx["res"])) - 1)
     stripe_cleanable = (_box_erosion(ec_stripe, inset) & cleanable) if (ctx["perimeter_pass"] and np.any(ec_stripe)) else cleanable
     return z_mask, cleanable, edge_cleanable, stripe_cleanable
@@ -370,8 +373,8 @@ def _build_single_zone(z: dict, state: dict, ctx: dict, next_rc=None):
 
 
 def _load_keepout_and_legs(arr, static_free, keepout_pgm: str, display_pgm: str) -> tuple:
-    # map.pgm is the single source of truth for confirmed sensor_features.json overhangs;
-    # planning reads only map.pgm (base navigation) and map_display.pgm (furniture legs layer).
+    # Confirmed overhang/passthrough features stay in sensor_features.json / map_ir.pgm;
+    # planning reads map.pgm (base navigation) and map_display.pgm (furniture legs layer).
     keepout_obs = np.zeros_like(static_free, dtype=bool)
     legs_occ = np.zeros_like(static_free, dtype=bool)
     if keepout_pgm and os.path.exists(keepout_pgm):
