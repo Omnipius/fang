@@ -221,6 +221,13 @@ class MissionReplanMixin:
         )
         return max(1, step_done + rem_edge + fl_cnt + st_cnt + later_cnt)
 
+    def _collect_replan_floops(self, new_zp: dict, tracker, c_xy: tuple, cleaned_thresh: float = 0.70, filter_floops_fn=None) -> list:
+        if getattr(self, "_active_skip_furniture_loops", False):
+            return []
+        edge_arcs = filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
+        floops = edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy, cleaned_thresh=cleaned_thresh)
+        return filter_floops_fn(floops) if (filter_floops_fn is not None and floops) else floops
+
     def _maybe_replan_furniture_live(
         self, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int,
         c_xy: tuple, tracker, zone_plans: list, z_idx: int, step_done: int,
@@ -228,11 +235,11 @@ class MissionReplanMixin:
         new_zp = self._replan_single_zone(zid, c_xy)
         if not new_zp:
             return None, None, cur_env_ver
-        edge_arcs = [] if getattr(self, "_active_skip_furniture_loops", False) else filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
-        new_floops = [] if getattr(self, "_active_skip_furniture_loops", False) else (edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy))
+        new_floops = self._collect_replan_floops(new_zp, tracker, c_xy, cleaned_thresh=0.70)
         new_stripes = new_zp.get("stripe_waypoints") or []
         kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
         new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([new_stripes], "stripe", zid)
+        new_zp["_planned_env_ver"] = int(cur_env_ver)
         self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
         with self.lock:
             self.wp_total = self._recompute_total_steps(step_done, zone_plans, z_idx, floops=new_floops, stripes=new_stripes)
@@ -242,15 +249,16 @@ class MissionReplanMixin:
     def _maybe_replan_stripes_live(
         self, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int,
         c_xy: tuple, tracker, zone_plans: list, z_idx: int, step_done: int,
+        filter_floops_fn=None,
     ):
         new_zp = self._replan_single_zone(zid, c_xy)
         if not new_zp:
             return None, [], cur_env_ver
         rem_stripes = filter_uncleaned_stripes(new_zp.get("stripe_waypoints") or [], tracker, c_xy)
-        edge_arcs = [] if getattr(self, "_active_skip_furniture_loops", False) else filter_uncleaned_edge_arcs(new_zp.get("edge_waypoints") or [], tracker, c_xy)
-        new_floops = [] if getattr(self, "_active_skip_furniture_loops", False) else (edge_arcs + filter_uncleaned_furniture_loops(new_zp.get("furniture_edge_waypoints") or [], tracker, c_xy, cleaned_thresh=0.55))
+        new_floops = self._collect_replan_floops(new_zp, tracker, c_xy, cleaned_thresh=0.55, filter_floops_fn=filter_floops_fn)
         kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
         new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([rem_stripes], "stripe", zid)
+        new_zp["_planned_env_ver"] = int(cur_env_ver)
         self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
         with self.lock:
             self.wp_total = self._recompute_total_steps(step_done, zone_plans, z_idx, floops=new_floops, stripes=rem_stripes)
@@ -429,6 +437,12 @@ class MissionReplanMixin:
 
     def _waypoint_blocked_by_live_env(self, wp: dict, clearance_m: float = 0.18) -> bool:
         return bool(wp) and self._wp_hits_diff([wp], "added", float(clearance_m), 1)
+
+    def _first_blocked_wp(self, wps: list, clearance_m: float = 0.18):
+        for wp in (wps or []):
+            if wp.get("action", "drive") == "drive" and self._wp_hits_diff([wp], "added", float(clearance_m), 1):
+                return wp
+        return None
 
     def _should_retry_edge_waypoint_via_live_map(self, target_wp: dict, nav_status: str, driver_last_error: str) -> bool:
         if not target_wp or nav_status in ("done:4", "cancelled", "fault"):

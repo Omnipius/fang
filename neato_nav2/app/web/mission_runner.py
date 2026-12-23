@@ -225,6 +225,11 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self.mgr.clear_error()
         if not self._ensure_engaged(max_tries=3):
             raise RuntimeError("Unable to engage robot")
+        cur_pre = self.mgr.get_live_state(force=True)["status"]
+        init_ver = int(cur_pre.get("live_env_version") or 0)
+        rs["planned_env_ver"] = init_ver
+        for zp in rs["zone_plans"]:
+            zp["_planned_env_ver"] = init_ver
         self._undock_if_needed()
         if self.cancel_ev.is_set():
             rs["final_state"], rs["final_msg"] = "cancelled", "Cancelled before clean"
@@ -233,7 +238,6 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         fuel_pct = float(cur_init.get("fuel_pct") or 0.0)
         if cur_init.get("fuel_valid") or fuel_pct > 0.0:
             rs["battery_start_pct"] = fuel_pct
-        rs["planned_env_ver"] = int(cur_init.get("live_env_version") or 0)
         return True
 
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False):

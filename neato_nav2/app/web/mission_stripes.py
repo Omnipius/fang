@@ -10,6 +10,26 @@ from diagnostics import summarize_run_motion
 from live_replan import zone_has_newly_opened_floor
 from web.config import ADDON_VERSION, LIVE_ENV_PGM, MAP_PGM
 from web.mission_phases import _line_start_for_wp
+from web.replan_guard import ReplanGuard
+
+
+def _zone_plan_env_ver(rs: dict, z_idx: int) -> int:
+    return int(rs["zone_plans"][z_idx].get("_planned_env_ver", rs.get("planned_env_ver", 0)))
+
+
+def _stripe_lookahead_wps(stripes: list, idx: int, max_wps: int = 6) -> list:
+    out = []
+    run_id = stripes[idx].get("run_id") if idx < len(stripes) else None
+    for wp in stripes[idx:]:
+        if wp.get("phase") == "transit_stripe":
+            break
+        if run_id is not None and wp.get("run_id") is not None and wp.get("run_id") != run_id:
+            break
+        if wp.get("action", "drive") == "drive":
+            out.append(wp)
+            if len(out) >= max_wps:
+                break
+    return out
 
 
 def _classify_fault_code(final_state: str, final_msg: str, wheel_drops: bool):
@@ -27,24 +47,36 @@ def _classify_fault_code(final_state: str, final_msg: str, wheel_drops: bool):
 class MissionStripesMixin:
     """Furniture edging, stripe sweep execution, and mission finalization."""
 
+    def _eval_replan_trigger(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, wps: list, clearance_m: float, zone_poly, tracker):
+        if not wps:
+            return None, None
+        blk_wp = self._first_blocked_wp(wps, clearance_m=clearance_m)
+        if blk_wp is not None:
+            txy = (float(blk_wp["x"]), float(blk_wp["y"]))
+            return (True, txy) if guard.can_replan_blocked(cur_env, pose_xy, txy) else (None, None)
+        opened = guard.eval_zone_opened(
+            cur_env, pose_xy, MAP_PGM, LIVE_ENV_PGM,
+            lambda: zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta, tracker=tracker),
+        )
+        return (False, (float(wps[0]["x"]), float(wps[0]["y"]))) if opened else (None, None)
+
     def _maybe_replan_fl_step(self, rs: dict, fctx: dict, fl: list, w_idx: int, cur: dict, zid: str, zname: str, z_idx: int, zone_poly):
         cur_env = int(cur.get("live_env_version") or 0)
-        if fl[w_idx].get("action", "drive") != "drive" or cur_env <= rs["planned_env_ver"] or fctx["replans"] >= 8 or fctx["since_rp"] < 2:
-            fctx["since_rp"] += 1
-            return None, None
-        triggered = self._edge_waypoints_blocked_by_live_env(fl[w_idx : w_idx + 8]) or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta, tracker=rs["tracker"])
-        if not triggered:
-            rs["planned_env_ver"] = cur_env
-            fctx["since_rp"] += 1
+        guard = fctx["guard"]
+        if fl[w_idx].get("action", "drive") != "drive" or not guard.has_new_env(cur_env):
             return None, None
         cp = cur.get("amcl") or cur.get("odom") or [fl[w_idx]["x"], fl[w_idx]["y"], 0.0]
-        new_fl, new_st, new_ver = self._maybe_replan_furniture_live(zid, zname, cur_env, rs["planned_env_ver"], (float(cp[0]), float(cp[1])), rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
-        if new_fl is None:
-            fctx["since_rp"] += 1
+        pose_xy = (float(cp[0]), float(cp[1]))
+        blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, fl[w_idx : w_idx + 8], 0.10, zone_poly, rs.get("tracker"))
+        if blocked is None:
             return None, None
-        rs["planned_env_ver"] = new_ver
-        rs["total_steps"] = self.wp_total
-        fctx.update({"replans": fctx["replans"] + 1, "since_rp": 0, "fl_idx": 0, "f_base": 0})
+        new_fl, new_st, _new_ver = self._maybe_replan_furniture_live(zid, zname, cur_env, guard.plan_env_ver, pose_xy, rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
+        guard.record_result(cur_env, pose_xy, target_xy, accepted=(new_fl is not None), blocked=blocked)
+        if new_fl is None:
+            return None, None
+        with self.lock:
+            rs["total_steps"] = self.wp_total
+        fctx.update({"fl_idx": 0, "f_base": 0})
         return new_fl, new_st
 
     def _run_furniture_loops(self, rs: dict, zp: dict, z_idx: int, floops: list, stripes: list) -> tuple:
@@ -54,7 +86,7 @@ class MissionStripesMixin:
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
         self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": "edge", "label": f"{zname}_furniture"}, timeout=4.0)
         try:
-            fctx = {"f_base": 0, "fl_idx": 0, "replans": 0, "since_rp": 2}
+            fctx = {"f_base": 0, "fl_idx": 0, "guard": ReplanGuard("furniture", plan_env_ver=_zone_plan_env_ver(rs, z_idx))}
             while fctx["fl_idx"] < len(floops):
                 floops, stripes, ok = self._run_one_furniture_loop(rs, fctx, floops, stripes, zid, zname, z_idx, zone_poly)
                 if not ok:
@@ -70,12 +102,12 @@ class MissionStripesMixin:
             if self.cancel_ev.is_set():
                 return floops, stripes, self._abort(rs, "cancelled", f"Cancelled edging furniture in {zname}")
             cur = self.mgr.get_live_state()["status"]
-            new_fl, new_st = self._maybe_replan_fl_step(rs, fctx, fl, w_idx, cur, zid, zname, z_idx, zone_poly)
-            if new_fl is not None:
-                return new_fl, new_st, True
             ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, fl[w_idx], zname, "edge", f"{zname}_furniture", "edge")
             if not ok:
                 return floops, stripes, False
+            new_fl, new_st = self._maybe_replan_fl_step(rs, fctx, fl, w_idx, cur, zid, zname, z_idx, zone_poly)
+            if new_fl is not None:
+                return new_fl, new_st, True
             w_idx, ok = self._exec_furniture_wp(rs, fl, w_idx, fctx["f_base"], cur, did_rc, zname)
             if not ok:
                 return floops, stripes, False
@@ -128,53 +160,64 @@ class MissionStripesMixin:
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
         self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": "stripes", "label": zname}, timeout=4.0)
         try:
-            ctx = {"consec_fail": 0, "rec_tries": 0, "replans": 0, "since_rp": 2, "extra_edge": 0, "idx": 0}
+            ctx = {"consec_fail": 0, "rec_tries": 0, "idx": 0, "guard": ReplanGuard("stripe", plan_env_ver=_zone_plan_env_ver(rs, z_idx))}
             while ctx["idx"] < len(stripes):
                 if self.cancel_ev.is_set():
                     return self._abort(rs, "cancelled", f"Cancelled in {zname} ({rs['step_done']}/{rs['total_steps']})")
                 cur = self.mgr.get_live_state()["status"]
+                ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, stripes[ctx["idx"]], zname, "stripes", zname, "clean")
+                if not ok:
+                    return False
                 new_st = self._maybe_stripe_replan(rs, ctx, stripes, zid, zname, z_idx, zone_poly, cur)
                 if ctx.get("abort_state"):
                     return False
                 if new_st is not None:
                     stripes = new_st
                     continue
-                ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, stripes[ctx["idx"]], zname, "stripes", zname, "clean")
-                if not ok or not self._exec_stripe_step(rs, ctx, stripes, z_idx, zname, cur, did_rc):
+                if not self._exec_stripe_step(rs, ctx, stripes, z_idx, zname, cur, did_rc):
                     return False
             return True
         finally:
             self._end_segment_record(rs["room_metrics"])
 
-    def _stripe_replan_due(self, wp: dict, cur_env: int, planned_env: int, ctx: dict) -> bool:
-        return wp.get("action", "drive") == "drive" and cur_env > planned_env and ctx["replans"] < 8 and ctx["since_rp"] >= 2
+    def _stripe_replan_due(self, wp: dict, cur_env: int, guard: ReplanGuard) -> bool:
+        return wp.get("action", "drive") == "drive" and guard.has_new_env(cur_env)
+
+    def _run_reopened_loops(self, rs: dict, ctx: dict, guard: ReplanGuard, new_fl: list, zname: str) -> bool:
+        for fl in (new_fl or []):
+            q_st = self._run_quick_edge_loops([fl], zname, rs["tracker"], rs["vacuum"], rs["brush"], rs=rs)
+            if q_st in ("cancelled", "fault", "partial_low_batt", "error"):
+                ctx["abort_state"] = q_st
+                if not rs.get("final_state") or rs["final_state"] == "done":
+                    self._abort(rs, q_st, f"Stopped during reopened edge loop in {zname} ({q_st})", capture_snap=(q_st == "fault"))
+                return False
+            guard.mark_extra_loop_done(fl)
+        return True
 
     def _maybe_stripe_replan(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly, cur: dict):
         wp = stripes[ctx["idx"]]
         cur_env = int(cur.get("live_env_version") or 0)
-        if not self._stripe_replan_due(wp, cur_env, rs["planned_env_ver"], ctx):
-            ctx["since_rp"] += 1
-            return None
-        if not (self._waypoint_blocked_by_live_env(wp, clearance_m=0.18) or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta, tracker=rs["tracker"])):
-            rs["planned_env_ver"] = cur_env
-            ctx["since_rp"] += 1
+        guard = ctx["guard"]
+        if not self._stripe_replan_due(wp, cur_env, guard):
             return None
         cp = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
-        rem_st, new_fl, new_ver = self._maybe_replan_stripes_live(zid, zname, cur_env, rs["planned_env_ver"], (float(cp[0]), float(cp[1])), rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
-        if rem_st is None:
-            ctx["since_rp"] += 1
+        pose_xy = (float(cp[0]), float(cp[1]))
+        la_wps = _stripe_lookahead_wps(stripes, ctx["idx"], max_wps=6)
+        blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, la_wps, 0.18, zone_poly, rs.get("tracker"))
+        if blocked is None:
             return None
-        rs["planned_env_ver"] = new_ver
-        ctx.update({"idx": 0, "since_rp": 0, "replans": ctx["replans"] + 1})
-        rs["total_steps"] = self.wp_total
-        if new_fl and ctx["extra_edge"] < 2:
-            ctx["extra_edge"] += 1
-            q_st = self._run_quick_edge_loops(new_fl, zname, rs["tracker"], rs["vacuum"], rs["brush"])
-            if q_st in ("cancelled", "fault"):
-                ctx["abort_state"] = q_st
-                self._abort(rs, q_st, f"Stopped during reopened edge loop in {zname} ({q_st})", capture_snap=(q_st == "fault"))
-                return None
-        return rem_st
+        rem_st, new_fl, _new_ver = self._maybe_replan_stripes_live(
+            zid, zname, cur_env, guard.plan_env_ver, pose_xy,
+            rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"],
+            filter_floops_fn=guard.filter_new_extra_loops,
+        )
+        guard.record_result(cur_env, pose_xy, target_xy, accepted=(rem_st is not None), blocked=blocked)
+        if rem_st is None:
+            return None
+        ctx["idx"] = 0
+        with self.lock:
+            rs["total_steps"] = self.wp_total
+        return rem_st if self._run_reopened_loops(rs, ctx, guard, new_fl, zname) else None
 
     def _prep_stripe_motors_and_idx(self, rs: dict, ctx: dict, wp: dict, z_idx: int, zname: str, cur: dict):
         cp = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]

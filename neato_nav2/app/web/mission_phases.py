@@ -6,6 +6,7 @@ import math
 
 from live_replan import zone_has_newly_opened_floor
 from web.config import LIVE_ENV_PGM, MAP_PGM
+from web.replan_guard import ReplanGuard
 
 
 def _rotate_ring_to_entry(edge_wps: list, entry_idx: int) -> list:
@@ -54,35 +55,46 @@ def _line_start_for_wp(ring: list, idx: int, target_wp: dict, did_rc: bool):
 class MissionPhasesMixin:
     """Modular edge and furniture phase execution mixed into CleanMissionRunner."""
 
-    def _run_quick_edge_loops(self, floops: list, zname: str, tracker, vacuum: bool, brush: bool) -> str:
+    def _run_one_quick_edge_loop(self, fl: list, zname: str, tracker, vacuum: bool, brush: bool, rs: dict = None) -> str:
+        if rs is not None:
+            cur = self.mgr.get_live_state()["status"]
+            ok, _, _ = self._check_recharge_and_resume(rs, cur, fl[0] if fl else None, zname, "edge", f"{zname}_reopened", "edge")
+            if not ok:
+                return rs.get("final_state") or "cancelled"
+        wi = 0
+        while wi < len(fl):
+            if self.cancel_ev.is_set():
+                return "cancelled"
+            wpt = fl[wi]
+            if wpt.get("action") in ("rotate", "reverse"):
+                st = self._exec_quick_edge_wp(wpt, tracker, vacuum, brush)
+                wi += 1
+            else:
+                t_idx, via, end_corner = self._chain_straight_drive_run(fl, wi, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.15))
+                tw = fl[t_idx]
+                line_s = _line_start_for_wp(fl, wi, tw, False)
+                if not self._waypoint_blocked_by_live_env(tw, clearance_m=0.15):
+                    self.mgr.send_nav_goal(tw["x"], tw["y"], tw["yaw"], has_yaw=False, line_start=line_s, via_points=via, mid_goal=(not end_corner))
+                    st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=True, vacuum=vacuum, brush=brush, goal_xy=(tw["x"], tw["y"]), chain_wps=fl[wi : t_idx + 1])
+                    if st == "done:4":
+                        self._finish_corner_after_drive(fl, t_idx, tw, zname)
+                else:
+                    st = "ok"
+                wi = t_idx + 1
+            if st in ("cancelled", "fault"):
+                return st
+        return "ok"
+
+    def _run_quick_edge_loops(self, floops: list, zname: str, tracker, vacuum: bool, brush: bool, rs: dict = None) -> str:
         with self.lock:
             prev_phase = self.active_phase
             self.active_phase = "furniture"
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
         try:
             for fl in floops:
-                wi = 0
-                while wi < len(fl):
-                    if self.cancel_ev.is_set():
-                        return "cancelled"
-                    wpt = fl[wi]
-                    if wpt.get("action") in ("rotate", "reverse"):
-                        st = self._exec_quick_edge_wp(wpt, tracker, vacuum, brush)
-                        wi += 1
-                    else:
-                        t_idx, via, end_corner = self._chain_straight_drive_run(fl, wi, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.15))
-                        tw = fl[t_idx]
-                        line_s = _line_start_for_wp(fl, wi, tw, False)
-                        if not self._waypoint_blocked_by_live_env(tw, clearance_m=0.15):
-                            self.mgr.send_nav_goal(tw["x"], tw["y"], tw["yaw"], has_yaw=False, line_start=line_s, via_points=via, mid_goal=(not end_corner))
-                            st = self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=True, vacuum=vacuum, brush=brush, goal_xy=(tw["x"], tw["y"]), chain_wps=fl[wi : t_idx + 1])
-                            if st == "done:4":
-                                self._finish_corner_after_drive(fl, t_idx, tw, zname)
-                        else:
-                            st = "ok"
-                        wi = t_idx + 1
-                    if st in ("cancelled", "fault"):
-                        return st
+                st = self._run_one_quick_edge_loop(fl, zname, tracker, vacuum, brush, rs=rs)
+                if st != "ok":
+                    return st
             return "ok"
         finally:
             with self.lock:
@@ -131,23 +143,23 @@ class MissionPhasesMixin:
                 msg = f"Cancelled resuming {zname}" if res_st == "cancelled" else f"Robot offline / disconnected resuming {zname}"
                 return False, True, self._abort(rs, res_st, msg, capture_snap=(res_st == "fault"))
         fresh_cur = self.mgr.get_live_state(force=True)["status"]
-        rs["planned_env_ver"] = int(fresh_cur.get("live_env_version") or 0)
         return True, True, fresh_cur
 
     def _maybe_pre_zone_replan(self, rs: dict, zp: dict, z_idx: int, cur: dict) -> dict:
         zid, zname = zp["zone_id"], zp["zone_name"]
         cur_env_ver = int(cur.get("live_env_version") or 0)
-        if cur_env_ver <= rs["planned_env_ver"]:
+        zone_env_ver = int(zp.get("_planned_env_ver", rs["planned_env_ver"]))
+        if cur_env_ver <= zone_env_ver:
             return zp
         c_p = cur.get("amcl") or cur.get("odom") or [0.0, 0.0, 0.0]
         new_zp = self._replan_single_zone(zid, (float(c_p[0]), float(c_p[1])))
         if not new_zp:
             return zp
+        new_zp["_planned_env_ver"] = cur_env_ver
         self._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp)
         with self.lock:
             rs["total_steps"] = self._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=len(new_zp.get("edge_waypoints") or []), floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"))
             self.wp_total = rs["total_steps"]
-        rs["planned_env_ver"] = cur_env_ver
         self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Pre-zone replan for {zname} (env_v={cur_env_ver})")
         return new_zp
 
@@ -293,7 +305,7 @@ class MissionPhasesMixin:
             return (cands[0]["x"], cands[0]["y"])
         return None if recent_corners else c_xy
 
-    def _try_mid_edge_splice(self, rs: dict, ring: list, ei: int, zid: str, z_idx: int, ring_end_xy: tuple, c_xy: tuple, max_extra_wps: int = 65):
+    def _try_mid_edge_splice(self, rs: dict, ring: list, ei: int, zid: str, z_idx: int, ring_end_xy: tuple, c_xy: tuple, max_extra_wps: int = 65, cur_env: int = None, max_ring_len: int = None):
         new_zp = self._replan_single_zone(zid, c_xy)
         if not new_zp or not (new_zp.get("edge_waypoints") or []):
             return None, None
@@ -307,6 +319,10 @@ class MissionPhasesMixin:
         if self._should_prepend_ring_start(ring[ei], tail[0]):
             tail = [ring[ei]] + tail
         new_ring = ring[:ei] + tail
+        if max_ring_len is not None and len(new_ring) > max_ring_len:
+            return None, None
+        prev_ver = rs["zone_plans"][z_idx].get("_planned_env_ver", rs.get("planned_env_ver", 0))
+        new_zp["_planned_env_ver"] = int(cur_env) if cur_env is not None else int(prev_ver)
         self._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp, ring_override=new_ring)
         with self.lock:
             rs["total_steps"] = self._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=(len(new_ring) - ei), floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"))
@@ -319,32 +335,41 @@ class MissionPhasesMixin:
             if er.get("motion"):
                 room_metrics.append(er["motion"])
 
-    def _edge_replan_eligible(self, wp: dict, cur_env: int, planned_env: int, replans: int, ei: int, last_rp: int, rem_len: int, prev_wp: dict = None) -> bool:
+    def _edge_replan_eligible(self, wp: dict, cur_env: int, planned_env: int, rem_len: int, prev_wp: dict = None) -> bool:
         if wp.get("action", "drive") != "drive" or wp.get("phase") != "edge":
             return False
         if prev_wp is not None and prev_wp.get("action") in ("rotate", "reverse"):
             return False
-        return cur_env > planned_env and replans < 12 and ei >= last_rp + 6 and rem_len >= 2
+        return cur_env > planned_env and rem_len >= 2
+
+    def _eval_edge_replan_trigger(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, ring: list, ei: int, zone_poly, tracker):
+        blk_wp = self._first_blocked_wp(ring[ei : ei + 8], clearance_m=0.10)
+        if blk_wp is not None:
+            txy = (float(blk_wp["x"]), float(blk_wp["y"]))
+            return (True, txy) if guard.can_replan_blocked(cur_env, pose_xy, txy) else (None, None)
+        if not guard.can_replan_proactive(cur_env, pose_xy):
+            return None, None
+        opened = self._edge_waypoints_opened_by_live_env(ring[ei : ei + 16]) or guard.eval_zone_opened(
+            cur_env, pose_xy, MAP_PGM, LIVE_ENV_PGM,
+            lambda: zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta, tracker=tracker),
+        )
+        return (False, (float(ring[ei]["x"]), float(ring[ei]["y"]))) if opened else (None, None)
 
     def _maybe_replan_edge_step(self, rs: dict, ectx: dict, ring: list, ei: int, cur: dict, zid: str, z_idx: int, zone_poly, c_pose):
         cur_env = int(cur.get("live_env_version") or 0)
+        guard = ectx["guard"]
         prev_wp = ring[ei - 1] if ei > 0 else None
-        if not self._edge_replan_eligible(ring[ei], cur_env, rs["planned_env_ver"], ectx["replans"], ei, ectx["last_rp"], len(ring) - ei, prev_wp=prev_wp):
+        if not self._edge_replan_eligible(ring[ei], cur_env, guard.plan_env_ver, len(ring) - ei, prev_wp=prev_wp):
             return ring, None
-        triggered = (
-            self._edge_waypoints_blocked_by_live_env(ring[ei : ei + 8])
-            or self._edge_waypoints_opened_by_live_env(ring[ei : ei + 16])
-            or zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta, tracker=rs["tracker"])
-        )
-        if not triggered:
-            rs["planned_env_ver"] = cur_env
+        pose_xy = (float(c_pose[0]), float(c_pose[1]))
+        blocked, target_xy = self._eval_edge_replan_trigger(guard, cur_env, pose_xy, ring, ei, zone_poly, rs.get("tracker"))
+        if blocked is None:
             return ring, None
-        new_ring, new_zp = self._try_mid_edge_splice(rs, ring, ei, zid, z_idx, ectx["ring_end_xy"], (float(c_pose[0]), float(c_pose[1])))
-        if new_ring is None:
-            return ring, None
-        rs["planned_env_ver"] = cur_env
-        ectx["replans"], ectx["last_rp"] = ectx["replans"] + 1, ei
-        return new_ring, new_zp
+        orig_len = int(ectx.get("orig_ring_len", len(ring)))
+        max_ring = max(int(orig_len * 2.5), orig_len + 100)
+        new_ring, new_zp = self._try_mid_edge_splice(rs, ring, ei, zid, z_idx, ectx["ring_end_xy"], pose_xy, cur_env=cur_env, max_ring_len=max_ring)
+        guard.record_result(cur_env, pose_xy, target_xy, accepted=(new_ring is not None), blocked=blocked)
+        return (ring, None) if new_ring is None else (new_ring, new_zp)
 
     def _run_corner_action_with_recovery(self, rs: dict, act: str, wp: dict, label: str, zname: str, profile: str = "edge") -> str:
         res = self._exec_corner_action(rs, act, wp, label)
@@ -434,7 +459,8 @@ class MissionPhasesMixin:
             self._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp, ring_override=ring)
         self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": "edge", "label": zname}, timeout=4.0)
         try:
-            ectx = {"ring_end_xy": (float(ring[-1]["x"]), float(ring[-1]["y"])), "replans": 0, "consec_skips": 0, "last_rp": -99}
+            plan_ver = int(rs["zone_plans"][z_idx].get("_planned_env_ver", rs.get("planned_env_ver", 0)))
+            ectx = {"ring_end_xy": (float(ring[-1]["x"]), float(ring[-1]["y"])), "orig_ring_len": len(ring), "consec_skips": 0, "guard": ReplanGuard("edge", plan_env_ver=plan_ver)}
             return self._edge_ring_loop(rs, ectx, ring, zid, z_idx, zname, zone_poly, floops, stripes)
         finally:
             self._end_segment_record(rs["room_metrics"])
