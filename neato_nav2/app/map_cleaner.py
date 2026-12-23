@@ -15,6 +15,7 @@ from grid_ops import _ndi, area_cells_for_m2
 from map_furniture_layers import harmonize_twin_solid_islands, regularize_interior_island
 from map_furniture_fit import wall_dist_8
 from map_furniture_recognition import apply_unclaimed_wall_tabs, recognize_legged_furniture, split_thin_wall_keep
+from map_glass_panels import align_glass_door_panels
 from map_leg_cleanup import _extract_components_8conn, clean_leg_clusters
 from map_polish import (
     _denoise_preserve_corners,
@@ -410,6 +411,9 @@ def _finalize_reconstruct(arr, res, free, occ, unk, free_before, prune_stats, sp
         occ = occ & (~trimmed)
     ext = ext2
     floor_env = _denoise_preserve_corners(_fill_1px_pinholes(~ext))
+    if occ is occ_for_lidar:
+        occ = occ.copy()
+    align_glass_door_panels(floor_env, pruned_out, valid_close, valid_vis, occ, res)
     env_polys0 = _trace_boundary_polygons(floor_env)
     if not env_polys0:
         base_stats = {"nested_furniture_count": 0, "leg_clusters": 0, "ajar_doors_opened": 0, "outer_verts": 0, "diag_edges": 0, "free_cells_before": free_before, "free_cells_after": free_before, **prune_stats}

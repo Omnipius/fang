@@ -351,6 +351,95 @@ class TestMapPolish(unittest.TestCase):
         pts_edge = [[0.0, 88.0], [45.0, 88.0], [45.0, 89.76], [90.0, 89.76]]
         self.assertFalse(_flatten_stepped_panes(pts_edge, segs_edge, "H", 0.02))
 
+    def test_v156_gradual_drift_flattens_and_jamb_wobble_cleans(self):
+        # Kitchen-style north wall with gradual 1.0-1.5 px SLAM drift ending in a reversing 3x2 px cabinet end tab
+        kit = [
+            [86, 480], [86, 416.5], [102, 416.5], [102, 414.5],
+            [151, 414.5], [151, 413.0], [156, 413.0], [156, 412.0],
+            [179, 412.0], [179, 413.0], [201, 413.0], [201, 416.0],
+            [204, 416.0], [204, 410.0], [220, 410.0], [220, 480],
+        ]
+        out_k = straighten_cardinal_wall_runs(kit, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        mid_ys = sorted({round(y, 1) for x, y in out_k if 86 <= x < 201 and y < 440})
+        self.assertEqual(len(mid_ys), 1)
+        self.assertIn((204.0, 416.0), {(round(x, 1), round(y, 1)) for x, y in out_k})
+        # 1-px wobble immediately after a door jamb flattens when adjacent wall continues
+        jamb = [[20, 140], [20, 85], [60, 85], [60, 94], [66, 94], [66, 93], [96, 93], [96, 140]]
+        out_j = straighten_cardinal_wall_runs(jamb, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        east_ys = sorted({round(y, 1) for x, y in out_j if x > 60 and y < 110})
+        self.assertEqual(east_ys, [93.0])
+
+    def test_v156_glass_door_panel_alignment_and_negative_cases(self):
+        from map_glass_panels import align_glass_door_panels
+        h, w, res = 140, 260, 0.02
+        fe = np.zeros((h, w), dtype=bool)
+        fe[52:120, 20:240] = True
+        fe[48:52, 40:220] = True  # merged glass opening (180 px = 3.60 m)
+        fe[48:50, 99:102] = False  # mullion 1
+        fe[48:50, 159:162] = False  # mullion 2
+        pruned_out = np.zeros((h, w), dtype=bool)
+        pruned_out[30:48, 55:110] = True  # large bleed lobe over west/mid pane
+        pruned_out[28:48, 155:210] = True  # large bleed lobe over east pane (gap <= 1.30 m)
+        co = np.zeros((h, w), dtype=bool)
+        co[48, 44:96] = True  # west pane rail -> fy = 49
+        co[46, 104:156] = True  # mid pane rail -> fy = 47
+        co[44, 164:216] = True  # east pane rail -> fy = 45
+        co[47:50, 99:102] = True  # mullion 1 close hits
+        co[45:49, 159:162] = True  # mullion 2 close hits
+        occ = co.copy()
+        occ_lidar = occ.copy()
+        vis = np.zeros((h, w), dtype=bool)
+        vis[55:115, 25:235] = True
+        ok = align_glass_door_panels(fe, pruned_out, co, vis, occ, res)
+        self.assertTrue(ok)
+        # Verify 3 flat stepped panels: y=49, y=47, y=45
+        def top_y(c):
+            return int(np.where(fe[40:60, c])[0][0] + 40)
+        self.assertEqual(top_y(70), 49)
+        self.assertEqual(top_y(130), 47)
+        self.assertEqual(top_y(190), 45)
+        # Mullion nub cleared from nav occ copy, untouched in occ_lidar
+        self.assertFalse(bool(np.any(occ[49:52, 99:102])))
+        self.assertTrue(bool(np.any(occ_lidar[49:50, 99:102])))
+        # Visited-floor safety guard: visited pixel inside west pane prevents pushing wall over it
+        fe2 = np.zeros((h, w), dtype=bool)
+        fe2[52:120, 20:240] = True
+        fe2[48:52, 40:220] = True
+        fe2[48:50, 99:102] = False
+        fe2[48:50, 159:162] = False
+        vis2 = vis.copy()
+        vis2[47, 65] = True
+        co2 = co.copy()
+        occ2 = co.copy()
+        self.assertTrue(align_glass_door_panels(fe2, pruned_out, co2, vis2, occ2, res))
+        self.assertTrue(bool(fe2[47, 65]))
+        # Negative case: flat single-level glass window (step span < 2 px) stays untouched
+        fe3 = np.zeros((h, w), dtype=bool)
+        fe3[52:120, 20:240] = True
+        fe3[48:52, 40:220] = True
+        co3 = np.zeros((h, w), dtype=bool)
+        co3[47, 44:96] = True
+        co3[47, 104:156] = True
+        co3[47, 164:216] = True
+        co3[48:50, 99:102] = True
+        co3[48:50, 159:162] = True
+        self.assertFalse(align_glass_door_panels(fe3, pruned_out, co3, vis, co3.copy(), res))
+
+    def test_v156_diagonal_corner_noise_off_island_not_restored(self):
+        h, w = 80, 80
+        nav_free = np.ones((h, w), dtype=bool)
+        nav_free[20:41, 20:41] = False  # interior island (coffee table) r=20..40, c=20..40
+        isl_nav = np.zeros((h, w), dtype=bool)
+        isl_nav[20:41, 20:41] = True
+        island_mask = build_island_mask([{"snapped_rect": True, "nav_mask": isl_nav}], (h, w), pad=1, snapped_only=False)
+        raw_occ = np.zeros((h, w), dtype=bool)
+        close_occ = np.zeros((h, w), dtype=bool)
+        # 2-px streak diagonally touching SE corner (40, 40) at (41, 41..42)
+        raw_occ[41, 41:43] = True
+        close_occ[41, 41:43] = True
+        tk = mc._preserve_thin_wall_features(raw_occ, nav_free, resolution=0.02, close_occ=close_occ, exclude_mask=island_mask)
+        self.assertFalse(bool(np.any(tk[41, 41:43])))
+
 
 if __name__ == "__main__":
     unittest.main()

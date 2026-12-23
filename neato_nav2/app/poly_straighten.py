@@ -36,8 +36,14 @@ def _is_run_interior(p: list, i: int, ax: str, max_step: float, arc_flags: list,
     return d_cur == d_prv and abs(jb[perp] - ja[perp]) <= max_step
 
 
-def _is_reversing_end_tab(p: list, pe: int, ax: str, jog_ax: str, jog: float, seg_len: float, res: float, edge_axis_fn) -> bool:
+def _is_reversing_tab_dims(seg_len: float, jog: float, res: float) -> bool:
     if seg_len > max(5.0, 0.12 / res):
+        return False
+    return seg_len <= max(4.0, 0.085 / res) or abs(jog) >= 1.5
+
+
+def _is_reversing_end_tab(p: list, pe: int, ax: str, jog_ax: str, jog: float, seg_len: float, res: float, edge_axis_fn) -> bool:
+    if not _is_reversing_tab_dims(seg_len, jog, res):
         return False
     n = len(p)
     perp = 1 if ax == "H" else 0
@@ -49,7 +55,7 @@ def _is_reversing_end_tab(p: list, pe: int, ax: str, jog_ax: str, jog: float, se
 
 
 def _is_reversing_start_tab(p: list, start: int, ax: str, jog_ax: str, segs: list, res: float, edge_axis_fn) -> bool:
-    if len(segs) < 2 or segs[0][2] > max(5.0, 0.12 / res):
+    if len(segs) < 2 or not _is_reversing_tab_dims(segs[0][2], segs[1][4], res):
         return False
     n = len(p)
     perp = 1 if ax == "H" else 0
@@ -134,13 +140,26 @@ def _pane_step(res: float) -> float:
     return max(1.6, 0.035 / res)
 
 
+def _count_discrete_pane_levels(segs: list, longs: list, pane_step: float) -> int:
+    distinct = 1
+    prev_end, prev_pv = longs[0][1], longs[0][3]
+    for st_i, en_i, _ln, pv in longs[1:]:
+        max_jog = max((abs(segs[k][4]) for k in range(prev_end + 1, st_i + 1)), default=0.0)
+        if abs(pv - prev_pv) >= pane_step and max_jog >= pane_step:
+            distinct += 1
+            prev_end, prev_pv = en_i, pv
+    return distinct
+
+
 def _cluster_long_panes(segs: list, res: float) -> list:
     pane_len, pane_step = max(10.0, 0.55 / res), _pane_step(res)
     longs = []
+    idx = 0
     for grp in _group_pane_clusters(segs, pane_step):
         clen = sum(s[2] for s in grp)
         if clen >= pane_len:
-            longs.append((clen, _weighted_median_perp(grp)))
+            longs.append((idx, idx + len(grp) - 1, clen, _weighted_median_perp(grp)))
+        idx += len(grp)
     return longs
 
 
@@ -149,10 +168,10 @@ def _is_stepped_multi_pane(segs: list, res: float) -> bool:
     longs = _cluster_long_panes(segs, res)
     if len(longs) < 2:
         return False
-    distinct = _count_distinct_levels([pv for _, pv in longs], pane_step)
+    distinct = _count_discrete_pane_levels(segs, longs, pane_step)
     if distinct >= 3:
         return True
-    big_panes = sum(1 for ln, _ in longs if ln >= max(16.0, 0.70 / res))
+    big_panes = sum(1 for _st, _en, ln, _pv in longs if ln >= max(16.0, 0.70 / res))
     return distinct >= 2 and sum(s[2] for s in segs) >= max(30.0, 1.50 / res) and big_panes >= 2
 
 

@@ -11,6 +11,7 @@ import threading
 import numpy as np
 
 from grid_ops import _ndi
+from map_furniture_fit import dilate_8
 
 
 def _dilate_4(mask: np.ndarray, steps: int) -> np.ndarray:
@@ -408,7 +409,10 @@ def build_island_mask(islands: list, shape: tuple, pad: int = 1, snapped_only: b
     for info in (islands or []):
         if (not snapped_only or info.get("snapped_rect")) and info.get("nav_mask") is not None and info["nav_mask"].shape == shape:
             mask |= info["nav_mask"]
-    return _dilate_4(mask, pad) if (pad > 0 and np.any(mask)) else mask
+    if pad > 0 and np.any(mask):
+        for _ in range(int(pad)):
+            mask = dilate_8(mask)
+    return mask
 
 
 def keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thick: float, has_close: bool, res: float) -> bool:
