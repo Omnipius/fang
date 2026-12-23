@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Unit tests for map polish helpers: doors, short walls, legs, twins, ghosts, console, and dock."""
+
+import os
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app")))
+
+import map_cleaner as mc  # noqa: E402
+from map_furniture_layers import harmonize_twin_solid_islands  # noqa: E402
+from map_polish import (  # noqa: E402
+    build_island_mask,
+    compute_dock_meta,
+    extract_wall_adjacent_legs,
+    preserve_dock_bumpout,
+)
+from map_ray_prune import prune_ray_bleed_lobes  # noqa: E402
+from map_wall_features import (  # noqa: E402
+    close_unvisited_wall_recesses,
+    prune_wall_ghost_lines,
+)
+from poly_regularize import _clean_collinear, _edge_axis, _is_smooth_arc_edge  # noqa: E402
+from poly_straighten import straighten_cardinal_wall_runs  # noqa: E402
+
+
+class TestMapPolish(unittest.TestCase):
+    def test_stepped_multi_pane_door_preserves_step_and_flattens_notches_and_hooks(self):
+        # 3-pane sliding door at 2 cm/px: west y=88, center y=88 (with 1-px dip and micro-hook), east y=85 (with 1-px dip)
+        poly = [
+            [94, 88],
+            [151, 88], [151, 90], [154, 90], [154, 86], [155, 86], [155, 88],  # micro-hook at mullion
+            [176, 88], [176, 89], [182, 89], [182, 88],  # 1-px interior dip
+            [212, 88], [212, 90], [213, 90], [213, 88],  # 1-px spike
+            [214, 88], [214, 85],
+            [228, 85], [228, 86], [233, 86], [233, 85],  # 1-px dip in east pane
+            [272, 85], [272, 160], [94, 160],
+        ]
+        out = straighten_cardinal_wall_runs(poly, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        north_ys = {round(pt[1], 1) for pt in out if 94 < pt[0] < 272 and pt[1] < 100}
+        self.assertIn(85.0, north_ys)
+        self.assertIn(88.0, north_ys)
+        self.assertNotIn(90.0, north_ys)
+        self.assertNotIn(89.0, north_ys)
+        self.assertNotIn(86.0, north_ys)
+
+    def test_short_mantle_wall_one_px_step_straightened(self):
+        # 60 cm wall (30 px at 2 cm/px) with a tiny 1-px step in the middle
+        poly = [
+            [20, 20], [32, 20], [32, 21], [38, 21], [38, 20], [50, 20],
+            [50, 60], [20, 60],
+        ]
+        out = straighten_cardinal_wall_runs(poly, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        top_ys = {round(pt[1], 1) for pt in out if pt[1] < 40}
+        self.assertEqual(top_ys, {20.0})
+
+    def test_isolated_barstool_legs_near_wall_do_not_bridge_into_bump(self):
+        h, w = 100, 100
+        arr = np.full((h, w), 205, dtype=np.uint8)
+        arr[15:85, 15:85] = 254
+        arr[14, 14:86] = 0
+        arr[85, 14:86] = 0
+        arr[14:86, 14] = 0
+        arr[14:86, 85] = 0
+        # Two isolated 1-px barstool rear legs near the south wall (r=82, c=40 & c=43)
+        arr[82, 40] = 0
+        arr[82, 43] = 0
+        vis = np.zeros_like(arr, dtype=bool)
+        vis[20:75, 20:80] = True
+        pruned_free, _spec, _stats = prune_ray_bleed_lobes(arr, resolution=0.02, visited_mask=vis)
+        # Gap between the two isolated legs and the wall must remain free (not bridged into a solid bump)
+        self.assertTrue(bool(pruned_free[83, 41]))
+        self.assertTrue(bool(pruned_free[82, 41]))
+
+    def test_wall_adjacent_legs_preserved_and_island_perimeter_excluded(self):
+        h, w = 80, 80
+        nav_free = np.zeros((h, w), dtype=bool)
+        nav_free[10:70, 10:70] = True
+        # Interior island at r=30..45, c=30..45
+        nav_free[30:46, 30:46] = False
+        raw_occ = np.zeros((h, w), dtype=bool)
+        close_occ = np.zeros((h, w), dtype=bool)
+        # Compact leg right next to outer west wall (r=20..21, c=10)
+        raw_occ[20:22, 10] = True
+        close_occ[20:22, 10] = True
+        # Spurious perimeter hit right against the interior island (r=29, c=35)
+        raw_occ[29, 35] = True
+        close_occ[29, 35] = True
+        isl_nav = np.zeros((h, w), dtype=bool)
+        isl_nav[30:46, 30:46] = True
+        island_mask = build_island_mask([{"snapped_rect": True, "nav_mask": isl_nav}], (h, w), pad=1)
+        legs = extract_wall_adjacent_legs(raw_occ, nav_free, close_occ, island_mask, None, resolution=0.02)
+        self.assertTrue(bool(np.all(legs[20:22, 10])))
+        self.assertFalse(bool(legs[29, 35]))
+
+    def test_harmonize_twin_solid_islands_matches_dimensions(self):
+        h, w = 120, 120
+        raw = np.full((h, w), 254, dtype=np.uint8)
+        m1 = np.zeros((h, w), dtype=bool)
+        m1[20:58, 40:78] = True  # 38x38
+        m2 = np.zeros((h, w), dtype=bool)
+        m2[70:110, 40:79] = True  # 40x39
+        raw[m1] = 205
+        raw[m2] = 205
+        # Stamp scanned occupied perimeter on the larger reference twin (realistic ottoman)
+        raw[70, 40:79] = 0
+        raw[109, 40:79] = 0
+        raw[70:110, 40] = 0
+        raw[70:110, 78] = 0
+        islands = [
+            {"nav_mask": m1, "bbox": (20, 57, 40, 77), "snapped_rect": True, "is_overhang_shelf": False},
+            {"nav_mask": m2, "bbox": (70, 109, 40, 78), "snapped_rect": True, "is_overhang_shelf": False},
+        ]
+        changed = harmonize_twin_solid_islands(islands, raw, resolution=0.02)
+        self.assertTrue(changed)
+        b0, b1 = islands[0]["bbox"], islands[1]["bbox"]
+        self.assertEqual((b0[1] - b0[0] + 1, b0[3] - b0[2] + 1), (b1[1] - b1[0] + 1, b1[3] - b1[2] + 1))
+
+    def test_single_corner_ghost_pruned_while_two_ended_recess_protected(self):
+        h, w = 120, 100
+        free = np.ones((h, w), dtype=bool)
+        free[:, :15] = False
+        ext = ~free
+        occ = np.zeros((h, w), dtype=bool)
+        # Single-corner ghost line at c=18, r=20..40 (return wall only at top r=20, open at bottom r=40)
+        occ[20:41, 18] = True
+        occ[20, 15:19] = True
+        # Two-ended recess wall at c=18, r=70..90 (solid returns at BOTH r=70 and r=90)
+        occ[70:91, 18] = True
+        occ[70, 15:19] = True
+        occ[90, 15:19] = True
+        ghost = prune_wall_ghost_lines(occ, free, ext, res=0.02)
+        self.assertTrue(bool(np.any(ghost[22:39, 18])))
+        self.assertFalse(bool(np.any(ghost[70:91, 18])))
+
+    def test_entryway_console_aligns_to_close_leg_and_trims_shallow_overhang(self):
+        h, w, res = 140, 120, 0.02
+        free = np.ones((h, w), dtype=bool)
+        ext = np.zeros((h, w), dtype=bool)
+        ext[:, :15] = True
+        # Console r=40..90: ragged overhang sticks out to c=35 at r=40..55, recessed to c=30 at r=56..90
+        ext[40:56, 15:36] = True
+        ext[56:91, 15:30] = True
+        free &= ~ext
+        occ = np.zeros((h, w), dtype=bool)
+        close_occ = np.zeros((h, w), dtype=bool)
+        # SE corner leg close hit at c=32, r=89..90
+        occ[89:91, 32] = True
+        close_occ[89:91, 32] = True
+        # Bumper event centered at r=90, c=34
+        bm = np.zeros((h, w), dtype=bool)
+        bm[89:92, 33:36] = True
+        vis = np.zeros((h, w), dtype=bool)
+        vis[:, 42:] = True
+        mf2, ext2, closed = close_unvisited_wall_recesses(free, ext, occ, close_occ, vis, res, bumper_mask=bm)
+        # Recess filled cleanly out to SE leg column c=32
+        self.assertTrue(bool(np.all(closed[56:91, 30:33])))
+        # Shallow ragged overhang at c=33..35 (r=40..55) trimmed back cleanly to c=32
+        self.assertFalse(bool(np.any(ext2[40:56, 33:36])))
+        self.assertTrue(bool(np.all(mf2[40:56, 33:36])))
+
+    def test_keep_thin_wall_comp_preserves_cabinet_end_and_rejects_noise(self):
+        # 4 cm x 1 cm close-range cabinet end tab (max(ds)==1) must be kept
+        self.assertTrue(mc._keep_thin_wall_comp([(0, 0), (1, 0)], [1, 1], 2, 4, 5.0, True, 0.02))
+        # Non-close stub shorter than min_proj must be rejected
+        self.assertFalse(mc._keep_thin_wall_comp([(0, 0), (1, 0)], [1, 1], 2, 4, 5.0, False, 0.02))
+        # Thick blob exceeding max_thick must be rejected
+        self.assertFalse(mc._keep_thin_wall_comp([(r, c) for r in range(3) for c in range(3)], [1] * 9, 3, 2, 2.0, True, 0.02))
+
+    def test_dock_bumpout_preservation_and_meta(self):
+        h, w, res = 100, 100, 0.02
+        ox, oy = -0.60, -1.00
+        meta = {"resolution": res, "origin": [ox, oy, 0.0], "width": w, "height": h}
+        dm = compute_dock_meta(meta, dock_pose=(0.0, 0.0, 0.0), rear_wall_m=0.28)
+        self.assertAlmostEqual(dm["wall_x"], -0.28, places=3)
+        self.assertAlmostEqual(dm["wall_y"], 0.0, places=3)
+        self.assertAlmostEqual(dm["width_m"], 0.25, places=3)
+        # Missing/out-of-bounds meta returns None instead of fabricating a dock at origin
+        self.assertIsNone(compute_dock_meta({"resolution": 0.02, "origin": [5.0, 5.0, 0.0], "width": 50, "height": 50}))
+
+        dr = (h - 1) - int(round((0.0 - oy) / res))
+        dc = int(round((0.0 - ox) / res))
+        wc = dc - int(round(0.28 / res))
+        raw = np.full((h, w), 205, dtype=np.uint8)
+        raw[dr - 20 : dr + 20, wc + 1 : 80] = 254
+        raw[dr - 20 : dr + 20, wc] = 0
+        # Dock tower proud by 3 px (6 cm) centered on dr, width 13 px (26 cm)
+        raw[dr - 6 : dr + 7, wc - 0 : wc + 4] = 0
+        # Perpendicular south wall at dr + 10
+        raw[dr + 10, wc : wc + 20] = 0
+        # 1-px raw obstacle stub at dr - 9 must stop upward reopening
+        raw[dr - 9, wc + 2] = 0
+        close_occ = raw < 100
+        nav = np.full((h, w), 205, dtype=np.uint8)
+        nav[dr - 18 : dr + 10, wc + 1 : 78] = 254
+        nav[dr - 11 : dr - 7, wc + 1 : wc + 4] = 205
+        disp = nav.copy()
+        ok = preserve_dock_bumpout(nav, disp, raw, close_occ, meta, dock_pose=(0.0, 0.0, 0.0))
+        self.assertTrue(ok)
+        # Dock front face is marked occupied; south wall & raw stub block reopening into 205 behind stub
+        self.assertEqual(int(nav[dr, wc + 3]), 0)
+        self.assertEqual(int(nav[dr + 12, wc + 2]), 205)
+        self.assertEqual(int(nav[dr - 10, wc + 2]), 205)
+
+    def test_pro_review_regression_guards(self):
+        # 1. extract_wall_adjacent_legs(None, ...) must not crash
+        self.assertEqual(extract_wall_adjacent_legs(None, None).size, 0)
+        # 2. build_island_mask(..., snapped_only=False) keeps non-rectangular islands
+        m = np.zeros((20, 20), dtype=bool)
+        m[5:10, 5:10] = True
+        self.assertFalse(bool(np.any(build_island_mask([{"snapped_rect": False, "nav_mask": m}], (20, 20), pad=0, snapped_only=True))))
+        self.assertTrue(bool(np.all(build_island_mask([{"snapped_rect": False, "nav_mask": m}], (20, 20), pad=0, snapped_only=False)[5:10, 5:10])))
+        # 3. Narrow stepped door pane (26 cm) must NOT collapse into neighboring pane
+        narrow_door = [[50, 88], [110, 88], [110, 86], [123, 86], [123, 84], [183, 84], [183, 160], [50, 160]]
+        out_nd = straighten_cardinal_wall_runs(narrow_door, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertEqual(sorted({round(pt[1], 1) for pt in out_nd if pt[1] < 100}), [84.0, 86.0, 88.0])
+        # 4. Micro-hook collapse must NOT inject diagonal edges
+        hook_poly = [[0, 10], [40, 10], [40, 12], [42, 12], [42, 9], [44, 9], [46, 9], [46, 50], [0, 50]]
+        out_hk = straighten_cardinal_wall_runs(hook_poly, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        for i in range(len(out_hk)):
+            a, b = out_hk[i], out_hk[(i + 1) % len(out_hk)]
+            self.assertIn(_edge_axis(a, b), ("H", "V"), f"Unexpected diagonal edge {a}->{b}")
+
+
+if __name__ == "__main__":
+    unittest.main()

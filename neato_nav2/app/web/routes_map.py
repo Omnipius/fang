@@ -13,10 +13,11 @@ import numpy as np
 from PIL import Image
 
 from map_cleaner import reconstruct_multilayer_maps
+from map_furniture_recognition import persist_furniture_outlines
 from map_layers import (
     MAP_IR_PGM, MAP_LIDAR_PGM, SENSOR_FEATURES_JSON,
     clear_aux_layers, load_aux_layers, load_sensor_features,
-    rebuild_layers_from_clean, save_sensor_features,
+    rasterize_bumper_overhangs, rebuild_layers_from_clean, save_sensor_features,
 )
 from web.config import (
     LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML,
@@ -129,7 +130,9 @@ def _do_map_clean(mgr) -> dict:
             raw_arr = np.array(im.convert("L"), dtype=np.uint8)
         maps_dir = os.path.dirname(MAP_PGM)
         aux = load_aux_layers(maps_dir, raw_arr.shape)
-        rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m, aux_layers=aux)
+        bumper_mask = rasterize_bumper_overhangs(load_sensor_features(SENSOR_FEATURES_JSON), raw_arr.shape[0], raw_arr.shape[1], res_m, ox, oy, min_hits=2)
+        rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m, aux_layers=aux, bumper_mask=bumper_mask, meta=mgr.meta)
+        persist_furniture_outlines(rec.get("furniture_outlines", []), (maps_dir, "/homeassistant/neato_nav2"))
         layers = rebuild_layers_from_clean(
             rec["nav"], rec["display"], maps_dir, res_m, ox, oy,
             raw_arr=raw_arr, aux_layers=aux, islands=rec["islands"], specular_mask=rec["specular_mask"],
@@ -144,6 +147,13 @@ def _do_map_restore_raw(mgr) -> dict:
     if not os.path.exists(MAP_RAW_PGM):
         return {"success": False, "message": "No raw backup map found"}
     clear_aux_layers(os.path.dirname(MAP_PGM))
+    for d in (os.path.dirname(MAP_PGM), "/homeassistant/neato_nav2"):
+        fp = os.path.join(d, "furniture_outlines.json")
+        if os.path.exists(fp):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
     _copy_map_atomic(MAP_RAW_PGM, MAP_PGM)
     _copy_map_atomic(MAP_RAW_PGM, MAP_DISPLAY_PGM)
     _refresh_after_map_change(mgr)

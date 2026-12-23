@@ -173,13 +173,15 @@ def regularize_interior_island(
     aspect = max(h_m, w_m) / max(1e-3, min(h_m, w_m))
     fill = float(np.count_nonzero(core[by0 : by1 + 1, bx0 : bx1 + 1])) / float(max(1, (by1 - by0 + 1) * (bx1 - bx0 + 1)))
     raw_occ = raw_arr < 100
-    edge_cov = _edge_coverage(raw_occ | core, bbox, max(1, int(round(0.04 / res))))
+    band = max(1, int(round(0.04 / res)))
+    edge_cov = _edge_coverage(raw_occ | core, bbox, band)
+    occ_edge_cov = _edge_coverage(raw_occ, bbox, band)
     q_max = max(1, min(by1 - by0 + 1, bx1 - bx0 + 1) // 3)
     corners = _corner_hits(raw_occ, bbox, max(1, min(q_max, int(round(0.14 / res)))))
     _inner_free_frac, _rec_occ, vis_in = _inner_metrics(raw_arr, bbox, res, visited_mask)
     snapped = _is_snapped_rect(h_m * w_m, aspect, fill, vis_in, corners, edge_cov)
     if snapped:
-        bbox = _extend_grazed_side(bbox, edge_cov, raw_occ & (~core), res, visited_mask)
+        bbox = _extend_grazed_side(bbox, occ_edge_cov, raw_occ & (~core), res, visited_mask)
         by0, by1, bx0, bx1 = bbox
         nav_mask = np.zeros_like(core)
         nav_mask[by0 : by1 + 1, bx0 : bx1 + 1] = True
@@ -278,6 +280,98 @@ def _apply_single_island(info: dict, raw_arr: np.ndarray, nav_arr: np.ndarray, l
     if disp is not None:
         disp[by0 : by1 + 1, bx0 : bx1 + 1] = 205
         _stamp_rect_perim(disp, bbox, 0)
+
+
+def _twin_perim_score(raw_occ: np.ndarray, bbox: tuple, band: int) -> float:
+    cov = _edge_coverage(raw_occ, bbox, band)
+    return sum(cov.values())
+
+
+def _side_free_expand(bbox: tuple, side: str, raw_occ: np.ndarray, vis, min_block_px: int = 4):
+    by0, by1, bx0, bx1 = bbox
+    h, w = raw_occ.shape
+    deltas = {
+        "N": (by0 > 0, (by0 - 1, by0, bx0, bx1 + 1), (by0 - 1, by1, bx0, bx1)),
+        "S": (by1 + 1 < h, (by1 + 1, by1 + 2, bx0, bx1 + 1), (by0, by1 + 1, bx0, bx1)),
+        "W": (bx0 > 0, (by0, by1 + 1, bx0 - 1, bx0), (by0, by1, bx0 - 1, bx1)),
+        "E": (bx1 + 1 < w, (by0, by1 + 1, bx1 + 1, bx1 + 2), (by0, by1, bx0, bx1 + 1)),
+    }
+    in_b, sl, nxt = deltas[side]
+    if not in_b or _slice_any(vis, *sl, raw_occ.shape):
+        return None
+    if int(np.count_nonzero(raw_occ[sl[0] : sl[1], sl[2] : sl[3]])) >= min_block_px:
+        return None
+    return nxt
+
+
+def _harmonize_axis(bbox: tuple, target_len: int, sides: tuple, occ_cov: dict, raw_occ: np.ndarray, vis, is_height: bool, res: float = 0.02) -> tuple:
+    cur = bbox
+    min_block = max(4, int(round(0.08 / max(0.01, float(res)))))
+    for _ in range(target_len):
+        cur_len = (cur[1] - cur[0] + 1) if is_height else (cur[3] - cur[2] + 1)
+        if cur_len >= target_len:
+            break
+        pref = sorted(sides, key=lambda s: occ_cov[s])
+        nxt = _side_free_expand(cur, pref[0], raw_occ, vis, min_block) or _side_free_expand(cur, pref[1], raw_occ, vis, min_block)
+        if nxt is None:
+            break
+        cur = nxt
+    return cur
+
+
+def _fit_island_to_twin(isl: dict, ref_h: int, ref_w: int, raw_occ: np.ndarray, band: int, vis, res: float = 0.02) -> bool:
+    bbox = isl["bbox"]
+    by0, by1, bx0, bx1 = bbox
+    occ_cov = _edge_coverage(raw_occ, bbox, band)
+    cur = _harmonize_axis(bbox, ref_h, ("N", "S"), occ_cov, raw_occ, vis, True, res)
+    cur = _harmonize_axis(cur, ref_w, ("W", "E"), occ_cov, raw_occ, vis, False, res)
+    if cur == bbox:
+        return False
+    isl["bbox"] = cur
+    mask = np.zeros_like(isl["nav_mask"], dtype=bool)
+    mask[cur[0] : cur[1] + 1, cur[2] : cur[3] + 1] = True
+    isl["nav_mask"] = mask
+    return True
+
+
+def _twins_match(a: dict, b: dict, res: float) -> bool:
+    ay0, ay1, ax0, ax1 = a["bbox"]
+    by0, by1, bx0, bx1 = b["bbox"]
+    ah, aw = (ay1 - ay0 + 1) * res, (ax1 - ax0 + 1) * res
+    bh, bw = (by1 - by0 + 1) * res, (bx1 - bx0 + 1) * res
+    dist = np.hypot(0.5 * (ay0 + ay1) - 0.5 * (by0 + by1), 0.5 * (ax0 + ax1) - 0.5 * (bx0 + bx1)) * res
+    dh, dw = abs(ah - bh), abs(aw - bw)
+    return dist <= 2.0 and max(dh, dw) <= 0.16 and min(dh, dw) <= 0.06
+
+
+def _harmonize_twin_pair(a: dict, b: dict, raw_occ: np.ndarray, band: int, res: float, vis) -> bool:
+    if not _twins_match(a, b, res):
+        return False
+    sa = (_twin_perim_score(raw_occ, a["bbox"], band), (a["bbox"][1] - a["bbox"][0] + 1) * (a["bbox"][3] - a["bbox"][2] + 1))
+    sb = (_twin_perim_score(raw_occ, b["bbox"], band), (b["bbox"][1] - b["bbox"][0] + 1) * (b["bbox"][3] - b["bbox"][2] + 1))
+    ref, tgt = (a, b) if sa >= sb else (b, a)
+    ry0, ry1, rx0, rx1 = ref["bbox"]
+    return _fit_island_to_twin(tgt, ry1 - ry0 + 1, rx1 - rx0 + 1, raw_occ, band, vis, res)
+
+
+def _harmonize_all_twins(solids: list, raw_occ: np.ndarray, band: int, res: float, vis) -> bool:
+    changed = False
+    for idx in range(len(solids)):
+        for jdx in range(idx + 1, len(solids)):
+            changed = _harmonize_twin_pair(solids[idx], solids[jdx], raw_occ, band, res, vis) or changed
+    return changed
+
+
+def harmonize_twin_solid_islands(islands: list, raw_arr: np.ndarray, resolution: float, visited_mask=None) -> bool:
+    """Equalize matching nearby solid furniture twins (e.g., identical ottomans) along grazed sides."""
+    if raw_arr is None:
+        return False
+    solids = [i for i in (islands or []) if i.get("snapped_rect") and not i.get("is_overhang_shelf")]
+    if len(solids) < 2:
+        return False
+    res = max(0.01, float(resolution))
+    vis = visited_mask if (visited_mask is not None and getattr(visited_mask, "shape", None) == raw_arr.shape) else None
+    return _harmonize_all_twins(solids, raw_arr < 100, max(1, int(round(0.04 / res))), res, vis)
 
 
 def apply_furniture_sensor_layers(

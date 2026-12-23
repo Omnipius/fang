@@ -421,7 +421,8 @@ class MappingControllerMixin:
         raw_arr, w, h, res, ox, oy = exported
         raw_arr, res, ox, oy, w, h, close_occ, aux_layers, cardinal_deg, aligned_rot, aligned_dock = self._align_if_mapping(raw_arr, res, ox, oy, w, h, close_occ, aux_layers)
         aux_rec = self._with_bumper_aux(aux_layers, h, w, res, ox, oy, aligned_rot)
-        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=aux_rec)
+        save_meta = {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}
+        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=aux_rec, meta=save_meta, dock_pose=aligned_dock)
         cleaned_arr, display_arr, clean_stats = rec["nav"], rec["display"], rec["stats"]
         yaml_text = (
             f"image: map.pgm\nmode: trinary\nresolution: {res}\n"
@@ -435,6 +436,8 @@ class MappingControllerMixin:
             # Mirror raw/yaml first so rebuild_layers_from_clean writes featured map.pgm/display/lidar/ir last.
             self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
             targets.append("/homeassistant/neato_nav2")
+        from map_furniture_recognition import persist_furniture_outlines
+        persist_furniture_outlines(rec.get("furniture_outlines", []), targets)
         use_2cm = getattr(self, "_remap_2cm", None) is not None
         use_chamfer = use_2cm and getattr(self, "mode", "") != "mapping"
         if not use_2cm and aux_layers is None:

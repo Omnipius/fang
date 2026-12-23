@@ -10,6 +10,8 @@ import time
 
 from aiohttp import web
 
+from map_furniture_recognition import load_furniture_outlines
+from map_polish import compute_dock_meta
 from web.config import ADDON_VERSION, ROBOT_NAME
 
 STATIC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static"))
@@ -302,11 +304,18 @@ def _read_index_html() -> str:
 
 
 def _live_or_static_meta(mgr):
+    m = mgr.meta
     if mgr.stack_mode == "mapping":
         live_meta = (mgr.get_live_state().get("status") or {}).get("live_map_meta")
         if isinstance(live_meta, dict) and live_meta.get("width") and live_meta.get("height"):
-            return live_meta
-    return mgr.meta
+            m = live_meta
+    if not isinstance(m, dict):
+        return m
+    out = {**m, "furniture_outlines": [] if mgr.stack_mode == "mapping" else load_furniture_outlines()}
+    dock = compute_dock_meta(m)
+    if dock is not None:
+        out["dock"] = dock
+    return out
 
 
 def register_control_routes(app, mgr, mission, calibrator):
@@ -366,7 +375,7 @@ def register_control_routes(app, mgr, mission, calibrator):
         return web.json_response(await run_bg(mgr.call_driver, "POST", "/internal/relocalize", {"force_global": bool((data or {}).get("force_global", False))}, 20.0))
 
     async def h_meta(_):
-        return web.json_response(_live_or_static_meta(mgr))
+        return web.json_response(await run_bg(_live_or_static_meta, mgr))
 
     app.router.add_static("/static", STATIC_DIR)
     app.router.add_get("/", h_index)

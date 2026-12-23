@@ -180,3 +180,61 @@ test('index.html layer checkboxes match app.js defaults and swatches', () => {
     assert.match(m[1], /onchange="toggleMapLayers\(\)"/);
   }
 });
+
+test('drawDockMarker renders dock footprint and index.html includes Dock legend', () => {
+  const htmlPath = path.resolve(path.dirname(appJsPath), 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.match(html, /class="lswatch" style="background:#10b981;border:1px solid #fde047"><\/span>Dock/);
+
+  const { sandbox } = loadAppSandbox();
+  const labels = [];
+  vm.runInContext(
+    `meta = { width: 100, height: 100, resolution: 0.05, origin: [-1, -1, 0] };
+     Object.assign(ctx, {
+       save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+       fill() { globalThis.__filled = (globalThis.__filled || 0) + 1; },
+       stroke() { globalThis.__stroked = (globalThis.__stroked || 0) + 1; },
+       fillText(t) { globalThis.__labels.push(t); },
+       strokeText() {},
+       setLineDash() {},
+       arc() {},
+     });`,
+    sandbox,
+  );
+  sandbox.__labels = labels;
+  sandbox.__filled = 0;
+  sandbox.__stroked = 0;
+  sandbox.drawDockMarker({ x: 0, y: 0, yaw: 0, wall_x: -0.28, wall_y: 0, width_m: 0.25, depth_m: 0.065 });
+  assert.ok(sandbox.__filled >= 1);
+  assert.ok(sandbox.__stroked >= 1);
+  assert.deepEqual(sandbox.__labels, ['DOCK']);
+});
+
+test('drawFurnitureOutlines renders rects/tripods and index.html includes Outlines toggle', () => {
+  const htmlPath = path.resolve(path.dirname(appJsPath), 'index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.match(html, /id="layer_outlines_cb"\s+onchange="draw\(\)"/);
+
+  const { sandbox } = loadAppSandbox();
+  vm.runInContext(
+    `meta = { width: 100, height: 100, resolution: 0.05, origin: [-1, -1, 0] };
+     Object.assign(ctx, {
+       save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+       fill() { globalThis.__oFilled = (globalThis.__oFilled || 0) + 1; },
+       stroke() { globalThis.__oStroked = (globalThis.__oStroked || 0) + 1; },
+       setLineDash() {},
+       arc() { globalThis.__oArcs = (globalThis.__oArcs || 0) + 1; },
+     });`,
+    sandbox,
+  );
+  sandbox.__oFilled = 0;
+  sandbox.__oStroked = 0;
+  sandbox.__oArcs = 0;
+  sandbox.drawFurnitureOutlines([
+    { kind: 'rect3', corners: [[0, 0], [0.4, 0], [0.4, 0.4], [0, 0.4]], inferred_corner: [0, 0.4] },
+    { kind: 'tripod', corners: [[1, 1], [1.4, 1], [1.2, 1.35]] },
+  ]);
+  assert.equal(sandbox.__oFilled, 2);
+  assert.equal(sandbox.__oStroked, 3);
+  assert.equal(sandbox.__oArcs, 1);
+});

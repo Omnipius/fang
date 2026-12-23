@@ -190,7 +190,10 @@ def _restore_safe_bridges(free: np.ndarray, closed_occ: np.ndarray, kept: np.nda
 def _stage_a_specular_fans(free: np.ndarray, occ: np.ndarray, occ_near: np.ndarray, res: float, visited_mask) -> tuple:
     r_bar = max(1, int(round(0.06 / res)))
     r_1d = max(r_bar, int(round(0.08 / res)))
-    closed_occ = _morph_close_cross(occ, r_bar) | (_close_1d(occ, r_1d, 1) & (~occ)) | (_close_1d(occ, r_1d, 0) & (~occ))
+    p8 = np.pad(occ.astype(np.uint8), 1, mode="constant", constant_values=0)
+    n8 = p8[:-2, :-2] + p8[:-2, 1:-1] + p8[:-2, 2:] + p8[1:-1, :-2] + p8[1:-1, 2:] + p8[2:, :-2] + p8[2:, 1:-1] + p8[2:, 2:]
+    occ_wall = occ & (n8 > 0)
+    closed_occ = _morph_close_cross(occ_wall, r_bar) | (_close_1d(occ_wall, r_1d, 1) & (~occ_wall)) | (_close_1d(occ_wall, r_1d, 0) & (~occ_wall))
     # Exclude only synthetic closing bridges, never real occupied walls.
     bridge_only = closed_occ & (~occ)
     split_free = free & (~closed_occ)

@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Geometric recognition of legged furniture (rect4, wall-occluded rect3, tripod) and ghost outlines."""
+
+from itertools import combinations
+import json
+import math
+import os
+
+import numpy as np
+
+from map_leg_cleanup import _comp_centroid, _extract_components_8conn, _is_preserved_bar
+from map_polish import _dilate_4, _load_json_cached
+
+FURNITURE_OUTLINES_JSON = "/homeassistant/neato_nav2/furniture_outlines.json"
+_OUTLINE_CACHE_PATHS = (
+    "/data/maps/furniture_outlines.json",
+    FURNITURE_OUTLINES_JSON,
+)
+
+
+def _extract_leg_nodes(legs_mask: np.ndarray, nav_free: np.ndarray, res: float, close_occ=None) -> tuple:
+    wall = ~nav_free
+    w1, w2, w3 = _dilate_4(wall, 1), _dilate_4(wall, 2), _dilate_4(wall, 3)
+    has_close = close_occ is not None and getattr(close_occ, "shape", None) == legs_mask.shape
+    nodes = []
+    comp_pts = {}
+    for idx, pts in enumerate(_extract_components_8conn(legs_mask)):
+        cy, cx = _comp_centroid(pts)
+        ys, xs = zip(*pts)
+        bh, bw = max(ys) - min(ys) + 1, max(xs) - min(xs) + 1
+        d = _wall_dist_bucket(pts, w1, w2, w3)
+        is_bar = _is_preserved_bar(len(pts) * res * res, bh, bw, res)
+        is_close = has_close and any(bool(close_occ[y, x]) for y, x in pts)
+        nodes.append({"i": idx, "y": cy, "x": cx, "n": len(pts), "d": d, "bar": is_bar, "close": is_close})
+        comp_pts[idx] = pts
+    return nodes, comp_pts
+
+
+def _wall_dist_bucket(pts: list, w1: np.ndarray, w2: np.ndarray, w3: np.ndarray) -> int:
+    if any(w1[y, x] for y, x in pts):
+        return 1
+    if any(w2[y, x] for y, x in pts):
+        return 2
+    return 3 if any(w3[y, x] for y, x in pts) else 4
+
+
+def _seg_clear(nav_arr: np.ndarray, a: dict, b: dict) -> bool:
+    steps = max(4, int(math.hypot(b["y"] - a["y"], b["x"] - a["x"])))
+    bad = 0
+    h, w = nav_arr.shape
+    for k in range(2, steps - 1):
+        t = k / float(steps)
+        ry = max(0, min(h - 1, int(round(a["y"] + t * (b["y"] - a["y"])))))
+        rx = max(0, min(w - 1, int(round(a["x"] + t * (b["x"] - a["x"])))))
+        if nav_arr[ry, rx] == 205:
+            bad += 1
+            if bad > 1:
+                return False
+    return True
+
+
+def _point_on_seg(p: dict, a: dict, b: dict, vx: float, vy: float, length: float, margin: float, perp_tol: float) -> bool:
+    px, py = p["x"] - a["x"], p["y"] - a["y"]
+    proj = (px * vx + py * vy) / length
+    return margin <= proj <= length - margin and (abs(px * vy - py * vx) / length) <= perp_tol
+
+
+def _edge_has_interior_node(a: dict, b: dict, excl_ids: set, active_nodes: list, res: float) -> bool:
+    vx, vy = b["x"] - a["x"], b["y"] - a["y"]
+    length = math.hypot(vx, vy)
+    if length < 1e-3:
+        return False
+    margin, perp_tol = max(3.5, 0.08 / res), max(2.2, 0.05 / res)
+    for p in active_nodes:
+        if p["i"] in excl_ids or p["d"] <= 1 or p["n"] < 2:
+            continue
+        if _point_on_seg(p, a, b, vx, vy, length, margin, perp_tol):
+            return True
+    return False
+
+
+def _corner_angle_deg(p0: dict, p1: dict, p2: dict) -> float:
+    v1x, v1y = p0["x"] - p1["x"], p0["y"] - p1["y"]
+    v2x, v2y = p2["x"] - p1["x"], p2["y"] - p1["y"]
+    den = max(1e-9, math.hypot(v1x, v1y) * math.hypot(v2x, v2y))
+    return math.degrees(math.acos(max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / den))))
+
+
+def _quad_angles_ok(pts: list, max_err: float = 9.0):
+    err = 0.0
+    for k in range(4):
+        d = abs(_corner_angle_deg(pts[(k - 1) % 4], pts[k], pts[(k + 1) % 4]) - 90.0)
+        if d > max_err:
+            return None
+        err += d
+    return err
+
+
+def _quad_edges_valid(pts: list, nav_arr: np.ndarray, active_nodes: list, res: float) -> bool:
+    excl = {p["i"] for p in pts}
+    for k in range(4):
+        a, b = pts[k], pts[(k + 1) % 4]
+        if not _seg_clear(nav_arr, a, b) or _edge_has_interior_node(a, b, excl, active_nodes, res):
+            return False
+    return True
+
+
+def _quad_dimensions_ok(pts: list, res: float):
+    sides = [math.hypot(pts[(k + 1) % 4]["y"] - pts[k]["y"], pts[(k + 1) % 4]["x"] - pts[k]["x"]) * res for k in range(4)]
+    if min(sides) < 0.22 or max(sides) > 1.55 or max(sides) / min(sides) > 3.0:
+        return None
+    e02 = abs(sides[0] - sides[2]) / max(sides[0], sides[2])
+    e13 = abs(sides[1] - sides[3]) / max(sides[1], sides[3])
+    if max(e02, e13) > 0.14 and max(abs(sides[0] - sides[2]), abs(sides[1] - sides[3])) > 0.06:
+        return None
+    d0 = math.hypot(pts[2]["y"] - pts[0]["y"], pts[2]["x"] - pts[0]["x"]) * res
+    d1 = math.hypot(pts[3]["y"] - pts[1]["y"], pts[3]["x"] - pts[1]["x"]) * res
+    if abs(d0 - d1) > max(0.06, 0.09 * max(d0, d1)):
+        return None
+    return sides, e02 + e13, abs(d0 - d1) / max(d0, d1)
+
+
+def _quad_score(pts: list, dims: tuple, ang_err: float) -> float:
+    sides, opp_err, diag_err = dims
+    ns = [p["n"] for p in pts]
+    area = 0.5 * (sides[0] + sides[2]) * 0.5 * (sides[1] + sides[3])
+    ang_mod = math.degrees(math.atan2(pts[1]["y"] - pts[0]["y"], pts[1]["x"] - pts[0]["x"])) % 90.0
+    oblique_pen = 0.25 * min(ang_mod, 90.0 - ang_mod) if area > 0.40 else 0.0
+    return ang_err + 30.0 * opp_err + 25.0 * diag_err + 0.4 * (max(ns) - min(ns)) + 3.0 * ns.count(1) + 1.5 * area + oblique_pen
+
+
+def _quad_legs_valid(pts: list) -> bool:
+    return sum(1 for p in pts if p["d"] >= 2) >= 2 and not any(p["d"] == 1 and p["n"] < 2 for p in pts)
+
+
+def _check_rect4(quad: list, nav_arr: np.ndarray, active_nodes: list, res: float):
+    my, mx = sum(p["y"] for p in quad) / 4.0, sum(p["x"] for p in quad) / 4.0
+    pts = sorted(quad, key=lambda p: math.atan2(p["y"] - my, p["x"] - mx))
+    dims = _quad_dimensions_ok(pts, res) if _quad_legs_valid(pts) else None
+    if dims is None:
+        return None
+    ang_err = _quad_angles_ok(pts, 9.0)
+    if ang_err is None or not _quad_edges_valid(pts, nav_arr, active_nodes, res):
+        return None
+    score = _quad_score(pts, dims, ang_err)
+    if score > 24.0:
+        return None
+    sides = dims[0]
+    w_len, l_len = 0.5 * (sides[0] + sides[2]), 0.5 * (sides[1] + sides[3])
+    ang = math.degrees(math.atan2(pts[1]["y"] - pts[0]["y"], pts[1]["x"] - pts[0]["x"]))
+    return (score, "rect4", pts, None, w_len, l_len, ang)
+
+
+def _collect_rect4_cands(active: list, nav_arr: np.ndarray, res: float) -> list:
+    quad_pool = [n for n in active if not (n["d"] == 1 and n["n"] < 2)]
+    cands = []
+    for a in quad_pool:
+        nbrs = [b for b in quad_pool if b["i"] > a["i"] and 0.22 <= math.hypot(b["y"] - a["y"], b["x"] - a["x"]) * res <= 1.85]
+        for b, c, d in combinations(nbrs, 3):
+            item = _check_rect4([a, b, c, d], nav_arr, active, res)
+            if item is not None:
+                cands.append(item)
+    return cands
+
+
+def _detect_rect4_passes(cand_nodes: list, nav_arr: np.ndarray, res: float, used: set) -> list:
+    found = []
+    for _pass in range(2):
+        active = [n for n in cand_nodes if n["i"] not in used]
+        cands = _collect_rect4_cands(active, nav_arr, res)
+        cands.sort(key=lambda t: t[0])
+        if _claim_greedy(cands, used, found) == 0:
+            break
+    return found
+
+
+def _claim_greedy(cands: list, used: set, out: list) -> int:
+    added = 0
+    for item in cands:
+        ids = {p["i"] for p in item[2]}
+        if ids & used:
+            continue
+        used |= ids
+        out.append(item)
+        added += 1
+    return added
+
+
+def _on_wall_boundary(nav_free: np.ndarray, iy: int, ix: int, res: float) -> bool:
+    h, w = nav_free.shape
+    if not (0 <= iy < h and 0 <= ix < w):
+        return False
+    rad = max(2, int(round(0.08 / res)))
+    patch = nav_free[max(0, iy - rad) : min(h, iy + rad + 1), max(0, ix - rad) : min(w, ix + rad + 1)]
+    return bool(np.any(patch) and np.any(~patch))
+
+
+def _triple_support_ok(pts: tuple) -> bool:
+    return sum(1 for p in pts if p["d"] >= 2) >= 2 and sum(1 for p in pts if p["d"] >= 3 or p["n"] >= 4) >= 2
+
+
+def _triple_edges_clear(edges: tuple, excl: set, nav_arr: np.ndarray, rem: list, res: float) -> bool:
+    return all(_seg_clear(nav_arr, u, v) and not _edge_has_interior_node(u, v, excl, rem, res) for u, v in edges)
+
+
+def _check_rect3(a: dict, b: dict, c: dict, nav_arr: np.ndarray, nav_free: np.ndarray, rem: list, res: float):
+    if not _triple_support_ok((a, b, c)):
+        return None
+    l1 = math.hypot(a["y"] - b["y"], a["x"] - b["x"]) * res
+    l2 = math.hypot(c["y"] - b["y"], c["x"] - b["x"]) * res
+    ang_err = abs(_corner_angle_deg(a, b, c) - 90.0)
+    if max(l1, l2) / min(l1, l2) > 2.6 or ang_err > 8.0:
+        return None
+    dy, dx = a["y"] + c["y"] - b["y"], a["x"] + c["x"] - b["x"]
+    if not _on_wall_boundary(nav_free, int(round(dy)), int(round(dx)), res):
+        return None
+    if not _triple_edges_clear(((a, b), (b, c)), {a["i"], b["i"], c["i"]}, nav_arr, rem, res):
+        return None
+    n_weak = sum(1 for p in (a, b, c) if p["n"] == 1)
+    return (ang_err + 3.5 * n_weak + 1.5 * (l1 * l2), "rect3", [a, b, c], (dy, dx), l1, l2, math.degrees(math.atan2(c["y"] - b["y"], c["x"] - b["x"])))
+
+
+def _detect_rect3(cand_nodes: list, nav_arr: np.ndarray, nav_free: np.ndarray, res: float, used: set) -> list:
+    rem = [n for n in cand_nodes if n["i"] not in used]
+    cands = []
+    for b in rem:
+        nbrs = [p for p in rem if p["i"] != b["i"] and 0.22 <= math.hypot(p["y"] - b["y"], p["x"] - b["x"]) * res <= 1.35]
+        for a, c in combinations(nbrs, 2):
+            item = _check_rect3(a, b, c, nav_arr, nav_free, rem, res)
+            if item is not None:
+                cands.append(item)
+    cands.sort(key=lambda t: t[0])
+    out = []
+    _claim_greedy(cands, used, out)
+    return out
+
+
+def _check_tripod(a: dict, b: dict, c: dict, nav_arr: np.ndarray, rem: list, res: float):
+    if not _triple_support_ok((a, b, c)):
+        return None
+    s1 = math.hypot(a["y"] - b["y"], a["x"] - b["x"]) * res
+    s2 = math.hypot(b["y"] - c["y"], b["x"] - c["x"]) * res
+    s3 = math.hypot(c["y"] - a["y"], c["x"] - a["x"]) * res
+    lo, hi = min(s1, s2, s3), max(s1, s2, s3)
+    if lo < 0.22 or hi > 0.85 or (hi / lo) > 1.25:
+        return None
+    if not _triple_edges_clear(((a, b), (b, c), (c, a)), {a["i"], b["i"], c["i"]}, nav_arr, rem, res):
+        return None
+    mean_s = (s1 + s2 + s3) / 3.0
+    n_weak = sum(1 for p in (a, b, c) if p["n"] == 1)
+    return ((hi / lo - 1.0) * 20.0 + 3.5 * n_weak + 1.5 * mean_s, "tripod", [a, b, c], None, mean_s, mean_s, 0.0)
+
+
+def _detect_tripods(cand_nodes: list, nav_arr: np.ndarray, res: float, used: set) -> list:
+    rem = [n for n in cand_nodes if n["i"] not in used]
+    cands = []
+    for a, b, c in combinations(rem, 3):
+        item = _check_tripod(a, b, c, nav_arr, rem, res)
+        if item is not None:
+            cands.append(item)
+    cands.sort(key=lambda t: t[0])
+    out = []
+    _claim_greedy(cands, used, out)
+    return out
+
+
+def _px_to_world(ry: float, cx: float, h: int, res: float, ox: float, oy: float) -> list:
+    return [round(ox + cx * res, 4), round(oy + ((h - 1) - ry) * res, 4)]
+
+
+def _format_outline(item: tuple, shape: tuple, meta) -> dict:
+    _score, kind, pts, inf_pt, w_len, l_len, ang = item
+    ordered = [(p["y"], p["x"]) for p in pts]
+    if inf_pt is not None:
+        ordered = [(pts[0]["y"], pts[0]["x"]), (pts[1]["y"], pts[1]["x"]), (pts[2]["y"], pts[2]["x"]), inf_pt]
+    corners_px = [[round(cx, 2), round(ry, 2)] for ry, cx in ordered]
+    out = {
+        "kind": kind,
+        "corners_px": corners_px,
+        "matched_legs": len(pts),
+        "width_m": round(min(w_len, l_len), 3),
+        "length_m": round(max(w_len, l_len), 3),
+        "angle_deg": round(ang, 1),
+        "inferred_corner": None,
+        "corners": None,
+    }
+    if meta:
+        res = float(meta.get("resolution", 0.02))
+        origin = meta.get("origin") or [0.0, 0.0]
+        ox, oy = float(origin[0]), float(origin[1])
+        out["corners"] = [_px_to_world(ry, cx, shape[0], res, ox, oy) for ry, cx in ordered]
+        if inf_pt is not None:
+            out["inferred_corner"] = _px_to_world(inf_pt[0], inf_pt[1], shape[0], res, ox, oy)
+    return out
+
+
+def _stamp_kept_legs(nodes: list, comp_pts: dict, used: set, shape: tuple) -> np.ndarray:
+    out = np.zeros(shape, dtype=bool)
+    for n in nodes:
+        keep = n["i"] in used or n["bar"] or n["n"] >= 8 or (n["d"] >= 3 and n["n"] >= 4) or (n["d"] >= 4 and n["close"])
+        if keep:
+            ys, xs = zip(*comp_pts[n["i"]])
+            out[list(ys), list(xs)] = True
+    return out
+
+
+def recognize_legged_furniture(legs_mask: np.ndarray, nav_arr: np.ndarray, resolution: float, meta=None, close_occ=None) -> tuple:
+    """Group real furniture legs into rect4/rect3/tripod outlines and drop unmatched noise dots."""
+    res = max(0.01, float(resolution))
+    if legs_mask is None or nav_arr is None or getattr(legs_mask, "shape", None) != getattr(nav_arr, "shape", None) or not np.any(legs_mask) or res >= 0.035:
+        return (legs_mask.copy() if legs_mask is not None else np.zeros((0, 0), dtype=bool)), []
+    nav_free = nav_arr == 254
+    active_legs = np.asarray(legs_mask, dtype=bool) & nav_free
+    if not np.any(active_legs):
+        return np.zeros_like(active_legs), []
+    nodes, comp_pts = _extract_leg_nodes(active_legs, nav_free, res, close_occ=close_occ)
+    cand_nodes = [n for n in nodes if not n["bar"]]
+    used = set()
+    matched = _detect_rect4_passes(cand_nodes, nav_arr, res, used)
+    matched.extend(_detect_rect3(cand_nodes, nav_arr, nav_free, res, used))
+    matched.extend(_detect_tripods(cand_nodes, nav_arr, res, used))
+    kept = _stamp_kept_legs(nodes, comp_pts, used, active_legs.shape)
+    outlines = [_format_outline(item, active_legs.shape, meta) for item in matched]
+    return kept, outlines
+
+
+def save_furniture_outlines(outlines: list, path: str = None) -> None:
+    target = path or FURNITURE_OUTLINES_JSON
+    tmp = f"{target}.tmp.{os.getpid()}.json"
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(outlines if isinstance(outlines, list) else [], fp)
+        os.replace(tmp, target)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def persist_furniture_outlines(outlines: list, dirs) -> None:
+    for d in dirs:
+        if d and os.path.isdir(d):
+            save_furniture_outlines(outlines, os.path.join(d, "furniture_outlines.json"))
+
+
+def load_furniture_outlines(paths=None) -> list:
+    data = _load_json_cached(tuple(paths) if paths else _OUTLINE_CACHE_PATHS)
+    return data if isinstance(data, list) else []

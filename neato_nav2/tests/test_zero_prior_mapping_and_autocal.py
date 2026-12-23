@@ -175,7 +175,7 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
         with patch("driver.mapping_controller.MappingControllerMixin._write_map_dir"), \
              patch("driver.mapping_controller.MappingControllerMixin._safe_write_ha_mirror"), \
              patch("driver.mapping_controller.rebuild_layers_from_clean"), \
-             patch("driver.mapping_controller.reconstruct_multilayer_maps", side_effect=lambda arr, resolution, close_occ=None, aux_layers=None: {"nav": arr, "display": arr, "lidar": arr, "stats": {}, "islands": [], "specular_mask": np.zeros_like(arr, dtype=bool)} if (close_occ is not None and close_occ.shape == arr.shape) else (_ for _ in ()).throw(AssertionError("close_occ shape mismatch"))):
+             patch("driver.mapping_controller.reconstruct_multilayer_maps", side_effect=lambda arr, resolution, close_occ=None, aux_layers=None, **_kw: {"nav": arr, "display": arr, "lidar": arr, "stats": {}, "islands": [], "furniture_outlines": [], "specular_mask": np.zeros_like(arr, dtype=bool)} if (close_occ is not None and close_occ.shape == arr.shape) else (_ for _ in ()).throw(AssertionError("close_occ shape mismatch"))):
             res_d = node._save_mapping_locked()
         self.assertTrue(res_d["success"])
         self.assertGreater(abs(res_d["cardinal_align_deg"]), 15.0)

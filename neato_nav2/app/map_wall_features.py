@@ -102,14 +102,18 @@ def _row_is_solid_return(occ_v: np.ndarray, ext_v: np.ndarray, rr: int, c: int, 
     return False
 
 
-def _has_wide_return_end(occ_v, ext_v, r0: int, r1: int, c: int, wdir: int, max_gap: int) -> bool:
+def _end_has_return(occ_v, ext_v, r_end: int, c: int, wdir: int, max_gap: int) -> bool:
     h = occ_v.shape[0]
-    for r in (r0, r1):
-        for dr in (-2, -1, 0, 1, 2):
-            rr = r + dr
-            if 0 <= rr < h and _row_is_solid_return(occ_v, ext_v, rr, c, wdir, max_gap):
-                return True
+    for dr in (-2, -1, 0, 1, 2):
+        rr = r_end + dr
+        if 0 <= rr < h and _row_is_solid_return(occ_v, ext_v, rr, c, wdir, max_gap):
+            return True
     return False
+
+
+def _has_wide_return_end(occ_v, ext_v, r0: int, r1: int, c: int, wdir: int, max_gap: int) -> bool:
+    """Require solid return walls at BOTH ends so single-corner ghost lines are still pruned."""
+    return _end_has_return(occ_v, ext_v, r0, c, wdir, max_gap) and _end_has_return(occ_v, ext_v, r1, c, wdir, max_gap)
 
 
 def _ghost_run_scores(occ_v, free_v, ext_v, vis_v, rs: list, c: int, wdir: int, params: tuple) -> tuple:
@@ -208,13 +212,39 @@ def _stamp_recess_rows(fill_v, g0: int, c: int, wdir: int, depths: np.ndarray):
         fill_v[g0 + off, max(0, a) : min(w, b)] = True
 
 
+def _has_contiguous_run(mask: np.ndarray, min_run: int) -> bool:
+    run = 0
+    for v in mask.tolist():
+        run = (run + 1) if v else 0
+        if run >= min_run:
+            return True
+    return False
+
+
+def _has_dense_deep_hits(anchor_col: np.ndarray, depths: np.ndarray) -> bool:
+    deep = depths >= 2
+    n_deep = int(np.count_nonzero(deep))
+    if n_deep == 0:
+        return False
+    hits = anchor_col & deep
+    n_hits = int(np.count_nonzero(hits))
+    if n_hits >= 4 and (n_hits / float(n_deep)) >= 0.25:
+        return True
+    if _has_contiguous_run(hits, 3):
+        return True
+    deep_idx = np.where(deep)[0]
+    d0, d1 = int(deep_idx[0]), int(deep_idx[-1])
+    wall_hits = anchor_col & (depths >= 0) & (depths <= 1)
+    return int(np.count_nonzero(wall_hits[:d0])) >= 4 and int(np.count_nonzero(wall_hits[d1 + 1 :])) >= 4
+
+
 def _fill_gap_if_valid(fill_v, anchor_v, free_v, dist_col: np.ndarray, vis_v, g0: int, g1: int, c: int, wdir: int) -> bool:
     if vis_v is not None and np.any(vis_v[g0 : g1 + 1, c]):
         return False
     if int(np.count_nonzero(anchor_v[g0 : g1 + 1, c])) < 2:
         return False
     depths = dist_col[g0 : g1 + 1]
-    if not bool(np.any(depths >= 2)):
+    if not _has_dense_deep_hits(anchor_v[g0 : g1 + 1, c], depths):
         return False
     w = fill_v.shape[1]
     rc = c - wdir
@@ -346,30 +376,80 @@ def _bumpout_bounds(ext_v, vis_v, br: int, bc: int, wdir: int, res: float):
     return min(min(hits), br), max(max(hits), br), max_depth
 
 
-def _square_one_bumpout(fill_v, ext_v, vis_v, br: int, bc: int, wdir: int, res: float):
+def _pick_bumpout_face_c(close_v, s0: int, s1: int, br: int, bc: int, wdir: int) -> int:
+    """Snap a bumper-anchored bump-out to the close-range corner leg hit near the bumper tap."""
+    if close_v is None:
+        return bc
+    w = close_v.shape[1]
+    hits = [
+        bc + wdir * d
+        for r in range(max(s0, br - 2), min(s1, br + 2) + 1)
+        for d in range(0, 4)
+        if 0 <= bc + wdir * d < w and close_v[r, bc + wdir * d]
+    ]
+    if not hits:
+        return bc
+    return max(hits) if wdir < 0 else min(hits)
+
+
+def _trim_overhang_row(trim_v, ext_v, r: int, s0: int, s1: int, face_c: int, wdir: int, max_trim: int):
+    h_v, w_v = ext_v.shape
+    for d in range(1, max_trim + 1):
+        c = face_c - wdir * d
+        if not (0 <= c < w_v) or not ext_v[r, c]:
+            continue
+        cont_lo = s0 > 0 and bool(ext_v[s0 - 1, c])
+        cont_hi = s1 + 1 < h_v and bool(ext_v[s1 + 1, c])
+        if not (cont_lo or cont_hi):
+            trim_v[r, c] = True
+
+
+def _mark_shallow_overhang_trim(trim_v, ext_v, s0: int, s1: int, face_c: int, bc: int, wdir: int, res: float):
+    # Trim shallow overhanging tabletop/shadow cells inside a standalone corner-leg-anchored bump-out
+    # while never carving into walls that continue past s0/s1 or deeper into the room side.
+    max_trim = max(2, int(round(0.08 / res)))
+    if face_c == bc or abs(face_c - bc) > max_trim:
+        return
+    c_room = face_c - wdir * (max_trim + 1)
+    if not (0 <= c_room < ext_v.shape[1]):
+        return
+    for r in range(s0, s1 + 1):
+        if not ext_v[r, c_room]:
+            _trim_overhang_row(trim_v, ext_v, r, s0, s1, face_c, wdir, max_trim)
+
+
+def _square_one_bumpout(fill_v, trim_v, ext_v, vis_v, close_v, br: int, bc: int, wdir: int, res: float) -> bool:
     bounds = _bumpout_bounds(ext_v, vis_v, br, bc, wdir, res)
     if bounds is None:
-        return
+        return False
     s0, s1, max_depth = bounds
     if (s1 - s0 + 1) < max(4, int(round(0.16 / res))):
-        return
+        return False
     win, min_ret = max(2, int(round(0.16 / res))), max(3, int(round(0.12 / res)))
     if not (_retreats_deeper(ext_v, s0, -1, bc, wdir, win, min_ret) and _retreats_deeper(ext_v, s1, 1, bc, wdir, win, min_ret)):
-        return
-    ds = [_wall_dist_at(ext_v, vis_v, r, bc, wdir, max_depth) for r in range(s0, s1 + 1)]
+        return False
+    face_c = _pick_bumpout_face_c(close_v, s0, s1, br, bc, wdir)
+    ds = [_wall_dist_at(ext_v, vis_v, r, face_c, wdir, max_depth) for r in range(s0, s1 + 1)]
     depths = np.array([-1 if d is None else d for d in ds], dtype=np.int16)
-    _stamp_recess_rows(fill_v, s0, bc, wdir, depths)
+    if int(np.count_nonzero(depths >= 2)) == 0:
+        return False
+    _stamp_recess_rows(fill_v, s0, face_c, wdir, depths)
+    _mark_shallow_overhang_trim(trim_v, ext_v, s0, s1, face_c, bc, wdir, res)
+    return True
 
 
-def _square_bumper_anchored_bumpouts(fill_mask, ext, vis, bm: np.ndarray, res: float):
+def _square_bumper_anchored_bumpouts(fill_mask, trim_mask, ext, vis, close_anchor, bm: np.ndarray, res: float):
     for pts in _bumper_components(bm):
         ys, xs = zip(*pts)
+        # Only square the primary wall-facing axis (skip perpendicular side-wall false matches).
         for horiz, wdir in ((False, -1), (False, 1), (True, -1), (True, 1)):
-            fv, ev = _axis_view(fill_mask, horiz), _axis_view(ext, horiz)
+            fv, tv, ev = _axis_view(fill_mask, horiz), _axis_view(trim_mask, horiz), _axis_view(ext, horiz)
             vv = _axis_view(vis, horiz) if vis is not None else None
+            cv = _axis_view(close_anchor, horiz) if close_anchor is not None else None
             r0 = int(round(np.mean(xs if horiz else ys)))
             c0 = int(round(np.mean(ys if horiz else xs)))
-            _square_one_bumpout(fv, ev, vv, r0, c0, wdir, res)
+            if _square_one_bumpout(fv, tv, ev, vv, cv, r0, c0, wdir, res):
+                break
 
 
 def _coerce_bool_grid(mask, shape: tuple):
@@ -383,16 +463,19 @@ def close_unvisited_wall_recesses(main_free: np.ndarray, ext: np.ndarray, occ: n
     r = max(0.01, float(res))
     vis = _coerce_bool_grid(visited_mask, occ.shape)
     c_occ = _coerce_bool_grid(close_occ, occ.shape)
-    anchor = (occ & c_occ) if c_occ is not None else occ.copy()
+    close_anchor = (occ & c_occ) if c_occ is not None else occ.copy()
+    anchor = close_anchor
     bm = _coerce_bool_grid(bumper_mask, occ.shape)
     has_bumper = bm is not None and bool(np.any(bm))
     if has_bumper:
-        anchor = anchor | bm
+        anchor = close_anchor | bm
     fill_mask = np.zeros_like(main_free, dtype=bool)
+    trim_mask = np.zeros_like(main_free, dtype=bool)
     if r < 0.035:
         _bridge_specular_axis(fill_mask, anchor, main_free, ext, vis, r)
         vis_t = _axis_view(vis, True) if vis is not None else None
         _bridge_specular_axis(_axis_view(fill_mask, True), _axis_view(anchor, True), _axis_view(main_free, True), _axis_view(ext, True), vis_t, r)
     if has_bumper:
-        _square_bumper_anchored_bumpouts(fill_mask, ext, vis, bm, r)
-    return main_free & (~fill_mask), ext | fill_mask, fill_mask
+        _square_bumper_anchored_bumpouts(fill_mask, trim_mask, ext, vis, close_anchor, bm, r)
+    trim_only = trim_mask & (~fill_mask)
+    return (main_free & (~fill_mask)) | trim_only, (ext | fill_mask) & (~trim_only), fill_mask
