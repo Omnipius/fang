@@ -8,10 +8,12 @@ import math
 import numpy as np
 
 from grid_ops import area_cells_for_m2, cells_for_m
+from planner.cell_order import order_blocks_hk_multi
 from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _route_on_mask
 from planner.stripe_planner import _brush_covered_cells, _choose_min_turn_stripes, _endpoint_dist, count_diversion_turns
 
-_TURN_WEIGHT = 2.4
+_TURN_WEIGHT = 1.3
+_DIV_WEIGHT = 0.12
 
 
 def _run_len_cells(run) -> float:
@@ -207,39 +209,43 @@ def _partition_by_splits(mask: np.ndarray, splits: list, axis: int, lane_step: i
 def _split_improves_subzone(base: dict, non_e: list) -> bool:
     if len(non_e) < 2:
         return False
-    base_eff = base["u_turns"] + 0.35 * base.get("diversion_turns", 0)
-    parts_eff = sum(r["u_turns"] + 0.35 * r.get("diversion_turns", 0) for r in non_e) + len(non_e) - 1
+    base_eff = base["u_turns"] + _DIV_WEIGHT * base.get("diversion_turns", 0)
+    parts_eff = sum(r["u_turns"] + _DIV_WEIGHT * r.get("diversion_turns", 0) for r in non_e) + len(non_e) - 1
     return parts_eff < base_eff and sum(r["covered_cells"] for r in non_e) >= 0.96 * base["covered_cells"]
 
 
 def _cached_stripes(sz: np.ndarray, sz_cache: dict, planner_args: tuple) -> dict:
     rs, cs = np.where(sz)
     if len(rs) == 0:
-        return {"runs": [], "u_turns": 0, "diversion_turns": 0, "covered_cells": 0}
+        return {"runs": [], "variants": [], "u_turns": 0, "diversion_turns": 0, "covered_cells": 0}
     r0, r1, c0, c1 = int(rs.min()), int(rs.max()) + 1, int(cs.min()), int(cs.max()) + 1
     key = (r0, r1, c0, c1, sz[r0:r1, c0:c1].tobytes())
     if key not in sz_cache:
-        safe_nav, safe_walls, poly, lane_step, start_rc, res, ox, oy, h, leg_blocked = planner_args
-        sz_cache[key] = _choose_min_turn_stripes(sz, safe_nav, poly, lane_step, start_rc, res, ox, oy, h, leg_blocked=leg_blocked, safe_walls=safe_walls)
+        safe_nav, safe_walls, poly, lane_step, start_rc, res, ox, oy, h, leg_blocked, exit_rc = planner_args
+        sz_cache[key] = _choose_min_turn_stripes(sz, safe_nav, poly, lane_step, start_rc, res, ox, oy, h, leg_blocked=leg_blocked, safe_walls=safe_walls, exit_rc=exit_rc)
     return sz_cache[key]
 
 
-def _try_refine_subzone(sz: np.ndarray, perp_axis: int, max_parts: int, planner_args: tuple, sz_cache: dict):
+def _try_refine_subzone(sz: np.ndarray, axis: int, max_parts: int, planner_args: tuple, sz_cache: dict):
     res, lane_step, leg_blocked, safe_walls = planner_args[5], planner_args[3], planner_args[9], planner_args[1]
     if int(np.count_nonzero(sz)) * res * res < 0.70 or max_parts < 2:
         return None
-    parts = _partition_by_splits(sz, _find_critical_splits(_structural_split_mask(sz, leg_blocked, safe_walls, res=res), perp_axis, res), perp_axis, lane_step, res)
-    if not (2 <= len(parts) <= max_parts):
-        return None
+    sm_sz = _structural_split_mask(sz, leg_blocked, safe_walls, res=res)
     base = _cached_stripes(sz, sz_cache, planner_args)
-    non_e = [r for p in parts if (r := _cached_stripes(p, sz_cache, planner_args))["runs"]]
-    return parts if _split_improves_subzone(base, non_e) else None
+    for try_axis in (1 - axis, axis):
+        parts = _partition_by_splits(sz, _find_critical_splits(sm_sz, try_axis, res), try_axis, lane_step, res)
+        if not (2 <= len(parts) <= max_parts):
+            continue
+        non_e = [r for p in parts if (r := _cached_stripes(p, sz_cache, planner_args))["runs"]]
+        if _split_improves_subzone(base, non_e):
+            return parts
+    return None
 
 
 def _refine_subzones_perp(subzones: list, axis: int, planner_args: tuple, sz_cache: dict) -> list:
     refined, changed = [], False
     for idx, sz in enumerate(subzones):
-        parts = _try_refine_subzone(sz, 1 - axis, 8 - len(refined) - (len(subzones) - idx - 1), planner_args, sz_cache)
+        parts = _try_refine_subzone(sz, axis, 8 - len(refined) - (len(subzones) - idx - 1), planner_args, sz_cache)
         if parts is not None:
             refined.extend(parts)
             changed = True
@@ -311,111 +317,15 @@ def _greedy_subzone_order(rem: list, safe_nav: np.ndarray, start_rc: tuple, roi:
     return all_runs, (run_cells + jump_cells) * res, jump_cells
 
 
-def _hk_fill_pairs(d_pair: dict, ep_in: list, i: int, ri: int, dm: np.ndarray, h: int, w: int) -> None:
-    ex_pt = ep_in[i][1 - ri]
-    for j in range(len(ep_in)):
-        if i == j:
-            continue
-        for rj in (0, 1):
-            d_pair[(i, ri, j, rj)] = _endpoint_dist(dm, h, w, ep_in[j][rj], ex_pt)
-
-
-def _hk_exit_costs(ep_in: list, safe_nav: np.ndarray, exit_rc, roi: tuple, targets, res: float, h: int, w: int) -> list:
-    if exit_rc is None:
-        return [[0.0, 0.0] for _ in ep_in]
-    dm_ex = _subzone_dmap(safe_nav, exit_rc, roi, targets, res=res)
-    return [[_endpoint_dist(dm_ex, h, w, ep[1 - rev], exit_rc) for rev in (0, 1)] for ep in ep_in]
-
-
-def _hk_cached_dmap(dmap_cache: dict, safe_nav: np.ndarray, pt: tuple, roi: tuple, targets, res: float):
-    key = (int(round(pt[0])), int(round(pt[1])))
-    if key not in dmap_cache:
-        dmap_cache[key] = _subzone_dmap(safe_nav, pt, roi, targets, res=res)
-    return dmap_cache[key]
-
-
-def _hk_sub_tables(run_lists: list, safe_nav: np.ndarray, start_rc: tuple, exit_rc, roi: tuple, res: float) -> tuple:
-    h, w, m = safe_nav.shape[0], safe_nav.shape[1], len(run_lists)
-    raw_targets = _build_subzone_targets(run_lists, safe_nav, h, w)
-    d_st_map = _subzone_dmap(safe_nav, start_rc, roi, raw_targets, res=res)
-    targets = {pt for pt in raw_targets if math.isfinite(float(d_st_map[pt]))} if raw_targets else None
-    dmap_cache = {(int(round(start_rc[0])), int(round(start_rc[1]))): d_st_map}
-    ep_in = [(rl[0][0], rl[-1][-1]) for rl in run_lists]
-    d_start = [[_endpoint_dist(d_st_map, h, w, ep_in[i][rev], start_rc) for rev in (0, 1)] for i in range(m)]
-    d_pair = {}
-    for i in range(m):
-        for ri in (0, 1):
-            _hk_fill_pairs(d_pair, ep_in, i, ri, _hk_cached_dmap(dmap_cache, safe_nav, ep_in[i][1 - ri], roi, targets, res), h, w)
-    return d_start, d_pair, _hk_exit_costs(ep_in, safe_nav, exit_rc, roi, targets, res, h, w)
-
-
-def _hk_sub_relax(dp: list, par: list, mask: int, m: int, d_pair: dict) -> None:
-    for i in range(m):
-        if not (mask & (1 << i)):
-            continue
-        for ri in (0, 1):
-            cur = dp[mask][i][ri]
-            if cur >= 1e17:
-                continue
-            for j in range(m):
-                if mask & (1 << j):
-                    continue
-                nm = mask | (1 << j)
-                for rj in (0, 1):
-                    nd = cur + d_pair[(i, ri, j, rj)]
-                    if nd < dp[nm][j][rj]:
-                        dp[nm][j][rj] = nd
-                        par[nm][j][rj] = (i, ri)
-
-
-def _hk_sub_reconstruct(par: list, full: int, best_i: int, best_r: int) -> list:
-    seq_idx, mask, ci, cr = [], full, best_i, best_r
-    while True:
-        seq_idx.append((ci, cr))
-        p = par[mask][ci][cr]
-        if p is None:
-            break
-        mask ^= 1 << ci
-        ci, cr = p
-    seq_idx.reverse()
-    return seq_idx
-
-
-def _hk_collect_runs(run_lists: list, seq_idx: list, safe_nav: np.ndarray) -> tuple:
-    all_runs, run_cells = [], 0.0
-    for idx, rev in seq_idx:
-        for run in (_reverse_runs(run_lists[idx]) if rev else list(run_lists[idx])):
-            run_cells += _run_len_cells(run)
-            all_runs.append(run)
-    intra = sum(_routed_jump_cells(safe_nav, rl[ri][-1], rl[ri + 1][0]) for rl in run_lists for ri in range(len(rl) - 1))
-    return all_runs, run_cells, intra
-
-
 def _held_karp_subzone_order(run_lists: list, safe_nav: np.ndarray, start_rc: tuple, exit_rc, roi: tuple, res: float) -> tuple:
-    m = len(run_lists)
-    d_start, d_pair, d_exit = _hk_sub_tables(run_lists, safe_nav, start_rc, exit_rc, roi, res)
-    size = 1 << m
-    dp = [[[1e18, 1e18] for _ in range(m)] for _ in range(size)]
-    par = [[[None, None] for _ in range(m)] for _ in range(size)]
-    for i in range(m):
-        dp[1 << i][i][0], dp[1 << i][i][1] = d_start[i][0], d_start[i][1]
-    for mask in range(1, size):
-        _hk_sub_relax(dp, par, mask, m, d_pair)
-    full = size - 1
-    best_i, best_r = min(((i, r) for i in range(m) for r in (0, 1)), key=lambda ir: dp[full][ir[0]][ir[1]] + 0.5 * d_exit[ir[0]][ir[1]])
-    seq_idx = _hk_sub_reconstruct(par, full, best_i, best_r)
-    all_runs, run_cells, intra = _hk_collect_runs(run_lists, seq_idx, safe_nav)
-    # Exclude d_start[first] from jump_len to match whole-room & greedy ordering cost parity.
-    first_i, first_r = seq_idx[0]
-    tot_jump = max(0.0, dp[full][best_i][best_r] - d_start[first_i][first_r]) + intra
-    return all_runs, (run_cells + tot_jump) * res, tot_jump
+    bvs = [[rl, _reverse_runs(rl)] for rl in run_lists]
+    all_runs, total_dist_m, tot_jump, _ds, _de = order_blocks_hk_multi(bvs, safe_nav, start_rc, exit_rc, roi, res)
+    return all_runs, total_dist_m, tot_jump
 
 
-def _order_subzone_runs(run_lists: list, safe_nav: np.ndarray, start_rc: tuple, roi: tuple, res: float, exit_rc=None) -> tuple:
-    rem = [rl for rl in run_lists if rl]
-    if 2 <= len(rem) <= 8:
-        return _held_karp_subzone_order(rem, safe_nav, start_rc, exit_rc, roi, res)
-    return _greedy_subzone_order(rem, safe_nav, start_rc, roi, res)
+def _partition_cost(total_dist_m: float, jump_cells: float, d_start_cells: float, d_exit_cells: float, turns: int, div_turns: int, subzone_count: int, res: float) -> float:
+    deadhead_m = max(0.0, jump_cells * res - turns * 0.25) + (d_start_cells + d_exit_cells) * res
+    return total_dist_m + 3.0 * deadhead_m + _TURN_WEIGHT * (turns + _DIV_WEIGHT * div_turns) + 0.4 * max(0, subzone_count - 1)
 
 
 def _evaluate_partition(subzones: list, stripe_cleanable, planner_args: tuple, sz_cache: dict, exit_rc=None):
@@ -426,14 +336,32 @@ def _evaluate_partition(subzones: list, stripe_cleanable, planner_args: tuple, s
     rows, cols = np.where(stripe_cleanable)
     pad = cells_for_m(0.70, res, min_cells=14)
     roi = (max(0, int(rows.min()) - pad), min(h - 1, int(rows.max()) + pad), max(0, int(cols.min()) - pad), min(stripe_cleanable.shape[1] - 1, int(cols.max()) + pad))
-    all_runs, total_dist_m, jump_cells = _order_subzone_runs([r["runs"] for r in non_empty], safe_nav, planner_args[4], roi, res, exit_rc=exit_rc)
+    bvs = [r.get("variants") or [r["runs"], _reverse_runs(r["runs"])] for r in non_empty]
+    all_runs, total_dist_m, jump_cells, d_start, d_exit = order_blocks_hk_multi(bvs, safe_nav, planner_args[4], exit_rc, roi, res)
     turns, div_turns = max(0, len(all_runs) - 1), count_diversion_turns(all_runs)
     return {
-        "runs": all_runs, "pts": [p for run in all_runs for p in run], "num_runs": len(all_runs),
+        "runs": all_runs, "block_variants": bvs, "pts": [p for run in all_runs for p in run], "num_runs": len(all_runs),
         "u_turns": turns, "diversion_turns": div_turns, "num_cells": sum(int(r.get("num_cells", 1)) for r in non_empty),
         "total_len": total_dist_m / max(1e-6, res), "jump_len": jump_cells, "covered_cells": _brush_covered_cells(stripe_cleanable, all_runs, res),
         "angle_deg": non_empty[0]["angle_deg"], "angles": non_empty[0].get("angles", 0.0),
-        "subzone_count": len(non_empty), "_cost": total_dist_m + _TURN_WEIGHT * (turns + 0.35 * div_turns),
+        "subzone_count": len(non_empty), "_cost": _partition_cost(total_dist_m, jump_cells, d_start, d_exit, turns, div_turns, len(non_empty), res),
+    }
+
+
+def _score_whole_candidate(whole: dict, stripe_cleanable, planner_args: tuple, exit_rc):
+    safe_nav, res, h = planner_args[0], planner_args[5], planner_args[8]
+    rows, cols = np.where(stripe_cleanable)
+    pad = cells_for_m(0.70, res, min_cells=14)
+    roi = (max(0, int(rows.min()) - pad), min(h - 1, int(rows.max()) + pad), max(0, int(cols.min()) - pad), min(stripe_cleanable.shape[1] - 1, int(cols.max()) + pad))
+    bvs = [whole.get("variants") or [whole["runs"], _reverse_runs(whole["runs"])]]
+    all_runs, total_dist_m, jump_cells, d_start, d_exit = order_blocks_hk_multi(bvs, safe_nav, planner_args[4], exit_rc, roi, res)
+    turns, div_turns = max(0, len(all_runs) - 1), count_diversion_turns(all_runs)
+    return {
+        **whole, "runs": all_runs, "block_variants": bvs, "pts": [p for run in all_runs for p in run],
+        "num_runs": len(all_runs), "u_turns": turns, "diversion_turns": div_turns,
+        "total_len": total_dist_m / max(1e-6, res), "jump_len": jump_cells,
+        "covered_cells": _brush_covered_cells(stripe_cleanable, all_runs, res),
+        "subzone_count": 1, "_cost": _partition_cost(total_dist_m, jump_cells, d_start, d_exit, turns, div_turns, 1, res),
     }
 
 
@@ -452,15 +380,15 @@ def plan_subdivided_stripes(
     stripe_cleanable: np.ndarray, safe_nav: np.ndarray, poly: list, lane_step: int, start_rc: tuple,
     res: float, ox: float, oy: float, h: int, leg_blocked: np.ndarray = None, safe_walls: np.ndarray = None, exit_rc: tuple = None,
 ) -> dict:
-    """Subdivide a room into 1- or 2-level critical-line sweep zones minimizing turns and distance."""
+    """Subdivide a room into 1- or 2-level critical-line sweep zones minimizing turns and deadhead."""
     r_f = max(0.01, float(res))
-    planner_args = (safe_nav, safe_walls, poly, lane_step, start_rc, r_f, ox, oy, h, leg_blocked)
+    planner_args = (safe_nav, safe_walls, poly, lane_step, start_rc, r_f, ox, oy, h, leg_blocked, exit_rc)
     sz_cache = {}
     whole = _cached_stripes(stripe_cleanable, sz_cache, planner_args)
     if not whole["runs"] or int(np.count_nonzero(stripe_cleanable)) * r_f * r_f < 1.2:
-        return {**whole, "subzone_count": 1}
-    whole_cost = whole["total_len"] * r_f + _TURN_WEIGHT * (whole["u_turns"] + 0.35 * whole.get("diversion_turns", 0))
-    whole_cand = {**whole, "subzone_count": 1, "_cost": whole_cost}
+        bvs = [whole.get("variants") or [whole["runs"]]] if whole["runs"] else []
+        return {**whole, "subzone_count": 1, "block_variants": bvs}
+    whole_cand = _score_whole_candidate(whole, stripe_cleanable, planner_args, exit_rc)
     cands, struct_mask = [whole_cand], _structural_split_mask(stripe_cleanable, leg_blocked, safe_walls, res=r_f)
     for axis in (0, 1):
         subzones = _partition_by_splits(stripe_cleanable, _find_critical_splits(struct_mask, axis, r_f), axis, lane_step, r_f)
@@ -472,4 +400,4 @@ def plan_subdivided_stripes(
         refined = _refine_subzones_perp(subzones, axis, planner_args, sz_cache)
         if refined and (ev2 := _evaluate_partition(refined, stripe_cleanable, planner_args, sz_cache, exit_rc=exit_rc)) is not None:
             cands.append(ev2)
-    return _select_best_partition(cands, whole_cand, whole_cost)
+    return _select_best_partition(cands, whole_cand, whole_cand["_cost"])

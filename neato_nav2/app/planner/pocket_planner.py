@@ -8,6 +8,7 @@ import math
 import numpy as np
 
 from grid_ops import area_cells_for_m2, cells_for_m
+from planner.cell_order import order_blocks_hk_multi
 from planner.grid_routing import (
     _dijkstra_dist_map,
     _distance_from_obstacles,
@@ -317,3 +318,67 @@ def _plan_leg_maze_probes(
         _stamp_segment(cur_covered, c["p0"], c["p1"], brush_r=0.21 / r_f)
         picked.append((c["p0"], c["p1"]))
     return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi, res=r_f)
+
+
+def _cluster_probe_indices(kept: list, res: float, radius_m: float = 1.10) -> list:
+    clusters, used = [], [False] * len(kept)
+    for i in range(len(kept)):
+        if used[i]:
+            continue
+        cl, used[i], queue = [i], True, [i]
+        while queue:
+            pu = kept[queue.pop()][0]
+            mu = (0.5 * (pu[0][0] + pu[1][0]), 0.5 * (pu[0][1] + pu[1][1]))
+            for v in range(len(kept)):
+                if used[v]:
+                    continue
+                pv = kept[v][0]
+                mv = (0.5 * (pv[0][0] + pv[1][0]), 0.5 * (pv[0][1] + pv[1][1]))
+                if math.hypot(mu[0] - mv[0], mu[1] - mv[1]) * res <= radius_m:
+                    used[v] = True
+                    cl.append(v)
+                    queue.append(v)
+        clusters.append(cl)
+    return clusters
+
+
+def _keep_high_value_probes(raw_probes: list, safe_leg: np.ndarray, z_mask: np.ndarray, covered: np.ndarray, res: float) -> list:
+    h, w = covered.shape
+    br, cur_cov, kept = 0.140 / res, covered.copy(), []
+    for pr in raw_probes:
+        tmp = np.zeros((h, w), dtype=bool)
+        _stamp_segment(tmp, pr[0], pr[1], brush_r=br)
+        gain_m2 = int(np.count_nonzero(tmp & safe_leg & z_mask & (~cur_cov))) * res * res
+        plen_m = math.hypot(pr[1][0] - pr[0][0], pr[1][1] - pr[0][1]) * res
+        if gain_m2 >= 0.055 or (gain_m2 >= 0.038 and plen_m >= 0.35):
+            cur_cov |= tmp
+            kept.append((pr, gain_m2, plen_m))
+    return kept
+
+
+def filter_and_cluster_leg_probes(
+    raw_probes: list, safe_leg: np.ndarray, z_mask: np.ndarray, covered: np.ndarray, start_rc: tuple, res: float = 0.05
+) -> list:
+    """Filter micro-sliver leg probes by uncovered area and group survivors into spatial clusters."""
+    if not raw_probes:
+        return []
+    r_f = max(0.01, float(res))
+    kept = _keep_high_value_probes(raw_probes, safe_leg, z_mask, covered, r_f)
+    if not kept:
+        return []
+    h, w = covered.shape
+    zr, zc = np.where(z_mask)
+    pad = cells_for_m(0.70, r_f, min_cells=14)
+    roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
+    out = []
+    for cl in _cluster_probe_indices(kept, r_f):
+        if sum(kept[k][1] for k in cl) < 0.16 and max(kept[k][2] for k in cl) < 0.48:
+            continue
+        cl_runs = [kept[k][0] for k in cl]
+        if len(cl_runs) <= 7:
+            bvs = [[[p], [tuple(reversed(p))]] for p in cl_runs]
+            ord_cl = order_blocks_hk_multi(bvs, safe_leg, start_rc, None, roi, r_f)[0]
+        else:
+            ord_cl = _order_pairs_dijkstra(cl_runs, safe_leg, start_rc, roi, res=r_f)
+        out.append(ord_cl)
+    return out

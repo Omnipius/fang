@@ -389,6 +389,83 @@ class PlanCleanlinessTests(unittest.TestCase):
         jd = _routed_jump_cells(wmask, (30.0, 15.0), (30.0, 45.0))
         self.assertGreater(jd, math.hypot(0.0, 30.0) + 10.0)
 
+    def test_cell_order_closest_endpoint_and_multi_variant_hk(self):
+        from planner.cell_order import build_cell_seq, cell_variants, order_blocks_hk_multi
+        cell = [
+            {"lane_idx": 0, "p0": (10.0, 10.0), "p1": (50.0, 10.0), "pts": [(10.0, 10.0), (50.0, 10.0)]},
+            {"lane_idx": 1, "p0": (55.0, 22.0), "p1": (100.0, 22.0), "pts": [(55.0, 22.0), (100.0, 22.0)]},
+        ]
+        runs, intra = build_cell_seq(cell, rev_order=False, init_rev=False, res=0.02)
+        self.assertEqual(runs[1][0], (55.0, 22.0))
+        self.assertLess(intra, 20.0)
+        self.assertGreaterEqual(len(cell_variants(cell, res=0.02)), 2)
+        nav = np.ones((120, 120), dtype=bool)
+        b0 = [[((20.0, 20.0), (80.0, 20.0))], [((80.0, 20.0), (20.0, 20.0))]]
+        b1 = [[((20.0, 60.0), (80.0, 60.0))], [((80.0, 60.0), (20.0, 60.0))]]
+        ordered, _dm, _jc, _ds, de = order_blocks_hk_multi([b0, b1], nav, (20, 15), (80, 65), (0, 119, 0, 119), 0.02)
+        self.assertEqual((ordered[0][0], ordered[-1][-1]), ((20.0, 20.0), (80.0, 60.0)))
+        self.assertLess(de, 10.0)
+
+    def test_odd_parity_corridor_eliminates_deadhead(self):
+        import math
+        from planner.stripe_planner import _plan_stripes_for_angle
+        res, h, w = 0.02, 220, 80
+        cleanable = np.zeros((h, w), dtype=bool)
+        cleanable[20:190, 30:48] = True
+        safe_nav = np.zeros((h, w), dtype=bool)
+        safe_nav[10:205, 15:65] = True
+        r = _plan_stripes_for_angle(cleanable, safe_nav, math.pi * 0.5, 12, (195, 39), res=res, safe_walls=safe_nav, exit_rc=(15, 39))
+        self.assertEqual(r["num_runs"], 3)
+        d_se = (math.hypot(r["runs"][0][0][0] - 195, r["runs"][0][0][1] - 39) + math.hypot(r["runs"][-1][-1][0] - 15, r["runs"][-1][-1][1] - 39)) * res
+        self.assertLess(d_se, 0.6)
+
+    def test_insert_pockets_min_cost_and_parity_propagation(self):
+        from planner.cell_order import insert_pockets_min_cost
+        nav = np.ones((120, 120), dtype=bool)
+        runs = [((10.0, 10.0), (80.0, 10.0)), ((80.0, 30.0), (10.0, 30.0)), ((10.0, 50.0), (80.0, 50.0)), ((80.0, 70.0), (10.0, 70.0))]
+        pocket = ((80.0, 20.0), (10.0, 20.0))
+        out = insert_pockets_min_cost(runs, [pocket], nav, res=0.02)
+        self.assertEqual((len(out), out[1]), (5, pocket))
+        for a, b in zip(out[:-1], out[1:]):
+            self.assertLess(((b[0][0] - a[-1][0]) ** 2 + (b[0][1] - a[-1][1]) ** 2) ** 0.5 * 0.02, 0.45)
+        # With start_rc at (0,0) and exit_rc at (0,100), a distant pocket must append (idx=1), not prepend (idx=0).
+        pk_far = ((50.0, 60.0), (50.0, 80.0))
+        out_s = insert_pockets_min_cost([((0.0, 0.0), (0.0, 100.0))], [pk_far], nav, res=0.02, exit_rc=(0.0, 100.0), start_rc=(0.0, 0.0))
+        self.assertEqual(out_s[0], ((0.0, 0.0), (0.0, 100.0)))
+
+    def test_filter_and_cluster_leg_probes_drops_micro_slivers_keeps_real_clusters(self):
+        from planner.pocket_planner import filter_and_cluster_leg_probes
+        z_mask = np.zeros((220, 220), dtype=bool)
+        z_mask[10:210, 10:210] = True
+        probes = [((20.0, 20.0), (20.0, 26.0)), ((140.0, 120.0), (180.0, 120.0)), ((140.0, 134.0), (180.0, 134.0))]
+        clusters = filter_and_cluster_leg_probes(probes, z_mask, z_mask, np.zeros_like(z_mask), (100, 100), res=0.02)
+        self.assertEqual([len(c) for c in clusters], [2])
+
+    def test_order_furniture_loops_opt_snaps_touching_islands_to_junction(self):
+        import math
+        from planner.cell_order import order_furniture_loops_opt
+        from planner.plan_builder import _floop_pt_dist, _snap_floop_pts
+        h, w, res = 140, 140, 0.02
+        edge_safe = np.ones((h, w), dtype=bool)
+        z_mask = np.zeros((h, w), dtype=bool)
+        z_mask[10:130, 10:130] = True
+        l1 = [(20.0, 20.0), (20.0, 60.0), (70.0, 60.0), (70.0, 20.0), (20.0, 20.0)]
+        l2 = [(72.0, 20.0), (72.0, 60.0), (120.0, 60.0), (120.0, 20.0), (72.0, 20.0)]
+        ctx = {"h": h, "w": w, "res": res, "edge_safe": edge_safe, "leg_blocked": np.zeros((h, w), dtype=bool)}
+        floops, _end = order_furniture_loops_opt([l1, l2], {"id": "z", "name": "Z"}, z_mask, (20, 40), ctx, _snap_floop_pts, _floop_pt_dist)
+        self.assertEqual(len(floops), 2)
+        self.assertLessEqual(math.hypot(floops[1][0][0] - floops[0][-1][0], floops[1][0][1] - floops[0][-1][1]) * res, 0.12)
+
+    def test_find_zone_doorway_rc_returns_boundary_not_far_medoid(self):
+        from planner.zone_order import find_zone_doorway_rc
+        nav = np.zeros((100, 120), dtype=bool)
+        nav[10:90, 5:45] = nav[10:90, 55:115] = nav[12:18, 44:56] = True
+        za = {"id": "a", "name": "A", "polygon": [[0.25, 0.5], [2.25, 0.5], [2.25, 4.5], [0.25, 4.5]]}
+        zb = {"id": "b", "name": "B", "polygon": [[2.75, 0.5], [5.75, 0.5], [5.75, 4.5], [2.75, 4.5]]}
+        ctx = {"h": 100, "w": 120, "res": 0.05, "ox": 0.0, "oy": 0.0, "alcove_by_zid": {}, "zone_masks": {}}
+        dr = find_zone_doorway_rc(za, zb, nav, nav, ctx)
+        self.assertTrue(dr[1] < 65 and dr[0] < 35)
+
 
 if __name__ == "__main__":
     unittest.main()

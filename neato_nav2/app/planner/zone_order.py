@@ -163,6 +163,27 @@ def _greedy_2opt_open_path(d_start: list, dist: list) -> list:
     return order
 
 
+def find_zone_doorway_rc(z_a: dict, z_b: dict, edge_safe: np.ndarray, safe_leg: np.ndarray, ctx: dict) -> tuple:
+    """Return the navigable boundary cell of z_b closest to z_a (the inter-zone doorway)."""
+    ma = edge_safe & _zone_mask(z_a, ctx)
+    if not np.any(ma):
+        ma = safe_leg & _zone_mask(z_a, ctx)
+    mb = edge_safe & _zone_mask(z_b, ctx)
+    if not np.any(mb):
+        mb = safe_leg & _zone_mask(z_b, ctx)
+    ra, ca = np.where(ma)
+    rb, cb = np.where(mb)
+    if len(ra) == 0 or len(rb) == 0:
+        return _zone_nav_medoid(z_b, edge_safe, safe_leg, ctx)
+    sa = (len(ra) + 399) // 400
+    sb = (len(rb) + 399) // 400
+    ra_s, ca_s = ra[::sa], ca[::sa]
+    rb_s, cb_s = rb[::sb], cb[::sb]
+    d2 = (ra_s[:, None] - rb_s[None, :]) ** 2 + (ca_s[:, None] - cb_s[None, :]) ** 2
+    ib = int(np.argmin(d2)) % len(rb_s)
+    return (int(rb_s[ib]), int(cb_s[ib]))
+
+
 def order_zones_optimal(selected_zones: list, edge_safe: np.ndarray, safe_leg: np.ndarray, ctx: dict, start_rc: tuple) -> tuple:
     """Return (ordered_zones, ordered_reps) minimizing open-path inter-zone Dijkstra transit."""
     if len(selected_zones) <= 1:
