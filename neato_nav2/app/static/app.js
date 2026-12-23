@@ -278,25 +278,38 @@ function drawDockMarker(dock) {
 
 function drawFurnitureOutlines(outlines) {
   if (!Array.isArray(outlines) || !outlines.length) return;
-  ctx.save();
-  for (const item of outlines) {
+  const valid = outlines.filter(item => {
     const pts = item && item.corners;
-    if (!Array.isArray(pts) || pts.length < 3 || !pts.every(p => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))) continue;
-    const isTripod = item.kind === 'tripod';
+    return Array.isArray(pts) && pts.length >= 3 && pts.every(p => Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+  });
+  if (!valid.length) return;
+  ctx.save();
+  // Pass 1: translucent fills so overlapping outlines blend evenly
+  for (const item of valid) {
     ctx.beginPath();
-    pts.forEach((p, i) => {
+    item.corners.forEach((p, i) => {
       const [cx, cy] = worldToCanvas(p[0], p[1]);
       if (i === 0) ctx.moveTo(cx, cy);
       else ctx.lineTo(cx, cy);
     });
     ctx.closePath();
-    ctx.fillStyle = isTripod ? 'rgba(168, 85, 247, 0.14)' : 'rgba(56, 189, 248, 0.14)';
+    ctx.fillStyle = item.kind === 'tripod' ? 'rgba(168, 85, 247, 0.14)' : 'rgba(56, 189, 248, 0.14)';
     ctx.fill();
-    ctx.strokeStyle = isTripod ? 'rgba(126, 34, 206, 0.72)' : 'rgba(2, 132, 199, 0.72)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([4, 3]);
+  }
+  // Pass 2: crisp uninterrupted dashed borders connecting all detected legs even when overlapping
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([4, 3]);
+  for (const item of valid) {
+    ctx.beginPath();
+    item.corners.forEach((p, i) => {
+      const [cx, cy] = worldToCanvas(p[0], p[1]);
+      if (i === 0) ctx.moveTo(cx, cy);
+      else ctx.lineTo(cx, cy);
+    });
+    ctx.closePath();
+    ctx.strokeStyle = item.kind === 'tripod' ? 'rgba(126, 34, 206, 0.78)' : 'rgba(2, 132, 199, 0.78)';
     ctx.stroke();
-    if (Array.isArray(item.inferred_corner) && item.inferred_corner.length >= 2) {
+    if (Array.isArray(item.inferred_corner) && item.inferred_corner.length >= 2 && Number.isFinite(item.inferred_corner[0]) && Number.isFinite(item.inferred_corner[1])) {
       const [ix, iy] = worldToCanvas(item.inferred_corner[0], item.inferred_corner[1]);
       ctx.beginPath();
       ctx.arc(ix, iy, 3.5, 0, Math.PI * 2);

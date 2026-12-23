@@ -20,6 +20,8 @@ from map_polish import (
     _fill_1px_pinholes,
     build_island_mask,
     extract_wall_adjacent_legs,
+    filter_thin_wall_smears,
+    keep_thin_wall_comp,
     preserve_dock_bumpout,
 )
 from map_ray_prune import prune_ray_bleed_lobes
@@ -277,12 +279,18 @@ def _scale_poly_2x(poly: list) -> list:
 
 
 def _keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thick: float, has_close: bool, res: float) -> bool:
-    if min(ds) != 1 or len(comp) < 2:
-        return False
-    thick = len(comp) / float(max(1, span))
-    if thick > max_thick:
-        return False
-    return (has_close and max(ds) <= max(min_proj, int(round(0.25 / res)))) or max(ds) >= min_proj
+    return keep_thin_wall_comp(comp, ds, span, min_proj, max_thick, has_close, res)
+
+
+def _thin_wall_dist(nav_free: np.ndarray, min_proj: int) -> np.ndarray:
+    dist = np.zeros(nav_free.shape, dtype=np.int32)
+    cur = ~nav_free
+    for step in range(1, min_proj + 3):
+        nxt = _morph(cur, 1, True, True)
+        dist[(~cur) & nxt] = step
+        cur = nxt
+    dist[nav_free & (~cur)] = min_proj + 3
+    return dist
 
 
 def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, resolution: float = 0.05, close_occ=None, exclude_mask=None) -> np.ndarray:
@@ -291,28 +299,23 @@ def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, reso
     if not np.any(clipped):
         return np.zeros_like(raw_occ, dtype=bool)
     res = max(0.01, float(resolution))
-    min_proj = max(2, int(round(0.08 / res)))
-    max_thick = max(2.2, 0.10 / res)
-    wall = ~nav_free
-    dist = np.zeros(raw_occ.shape, dtype=np.int32)
-    cur = wall.copy()
-    for step in range(1, min_proj + 3):
-        nxt = _morph(cur, 1, True, True)
-        dist[(~cur) & nxt] = step
-        cur = nxt
-    dist[nav_free & (~cur)] = min_proj + 3
-    vis = np.zeros(raw_occ.shape, dtype=bool)
-    keep = np.zeros(raw_occ.shape, dtype=bool)
+    min_proj, max_thick = max(2, int(round(0.08 / res))), max(2.2, 0.10 / res)
+    dist = _thin_wall_dist(nav_free, min_proj)
+    vis, keep = np.zeros(raw_occ.shape, dtype=bool), np.zeros(raw_occ.shape, dtype=bool)
+    kept_comps = []
     rs, cs = np.where(clipped)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if vis[y0, x0]:
             continue
         comp = _bfs_4conn(clipped, vis, y0, x0)
         ys, xs = zip(*comp)
+        ds = [int(dist[y, x]) for y, x in comp]
         span = max(max(ys) - min(ys) + 1, max(xs) - min(xs) + 1)
         has_close = close_occ is not None and any(bool(close_occ[y, x]) for y, x in comp)
-        if _keep_thin_wall_comp(comp, [int(dist[y, x]) for y, x in comp], span, min_proj, max_thick, has_close, res):
-            keep[list(ys), list(xs)] = True
+        if keep_thin_wall_comp(comp, ds, span, min_proj, max_thick, has_close, res):
+            kept_comps.append((ys, xs, max(ds)))
+    for ys, xs, _md in filter_thin_wall_smears(kept_comps, res):
+        keep[list(ys), list(xs)] = True
     return keep
 
 
@@ -379,8 +382,7 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
         legs_mask = legs_mask | extract_wall_adjacent_legs(raw_occ, nav_free, close_occ, island_mask, thin_keep, resolution)
     display_arr = nav_arr.copy()
     clean_legs, removed_leg_noise, _lc = clean_leg_clusters(legs_mask, nav_free, resolution, close_occ=close_occ)
-    kept_legs, outlines = recognize_legged_furniture(clean_legs, nav_arr, resolution, meta=meta, close_occ=close_occ)
-    dropped_recog = clean_legs & (~kept_legs)
+    kept_legs, outlines, dropped_recog = recognize_legged_furniture(clean_legs, nav_arr, resolution, meta=meta, close_occ=close_occ, return_dropped=True)
     removed_leg_noise |= dropped_recog
     raw_kept_legs = legs_mask & (~dropped_recog)
     display_arr[kept_legs] = 0

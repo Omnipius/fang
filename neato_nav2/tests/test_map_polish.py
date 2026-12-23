@@ -224,6 +224,33 @@ class TestMapPolish(unittest.TestCase):
             a, b = out_hk[i], out_hk[(i + 1) % len(out_hk)]
             self.assertIn(_edge_axis(a, b), ("H", "V"), f"Unexpected diagonal edge {a}->{b}")
 
+    def test_wall_smear_and_chatter_filtered_while_cabinet_ends_kept(self):
+        from map_polish import filter_thin_wall_smears, keep_thin_wall_comp
+        # Long shallow wall smear (3x39 px, max_d=3 < min_proj=4) rejected
+        smear = [(r, c) for r in range(3) for c in range(39)]
+        self.assertFalse(keep_thin_wall_comp(smear, [1, 2, 3] * 39, 39, 4, 5.0, True, 0.02))
+        # Compact 4x1 cm close-range cabinet end tab kept
+        self.assertTrue(keep_thin_wall_comp([(0, 0), (1, 0)], [1, 1], 2, 4, 5.0, True, 0.02))
+        # Collinear 1-px wall chatter (>=3 fragments along same row) dropped; isolated tab kept
+        chatter = [
+            ((10, 10), (10, 11), 1),
+            ((10, 10), (14, 15), 1),
+            ((10, 10), (18, 19), 1),
+            ((40, 41), (80, 81), 1),  # isolated cabinet tab far away
+        ]
+        filtered = filter_thin_wall_smears([(list(y), list(x), d) for y, x, d in chatter], 0.02)
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0][0], [40, 41])
+
+    def test_residual_1x2_diagonal_squared_and_straightened(self):
+        from poly_regularize import _regularize_poly
+        # Long north wall with a tiny 1x2 residual diagonal step (like kitchen north wall)
+        poly = [[10, 100], [10, 20], [100, 20], [101, 18], [130, 18], [130, 100]]
+        out = _regularize_poly(poly, tol_deg=15.0, resolution=0.02)
+        for i in range(len(out)):
+            a, b = out[i], out[(i + 1) % len(out)]
+            self.assertIn(_edge_axis(a, b), ("H", "V"), f"Residual diagonal {a}->{b}")
+
 
 if __name__ == "__main__":
     unittest.main()

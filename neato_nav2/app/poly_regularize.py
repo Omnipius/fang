@@ -400,6 +400,17 @@ def _flatten_1px_wall_steps(p_in: list, resolution: float = 0.05) -> list:
     return p
 
 
+def _square_diags_repeat(pts: list, res: float, max_iters: int) -> list:
+    for _ in range(max_iters):
+        if len(pts) < 4:
+            break
+        pts, changed = _square_diagonals_pass(pts, res)
+        if not changed:
+            break
+        pts = _clean_collinear(pts)
+    return pts
+
+
 def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, resolution: float = 0.05) -> list:
     """Clean wall jitter while preserving real cabinet steps, long diagonals, and curves."""
     res = max(0.01, float(resolution))
@@ -407,18 +418,10 @@ def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, r
     pts = [[float(x), float(y)] for x, y in _dp_simplify_closed(orig_pts, eps=eff_eps)]
     if len(pts) < 4:
         return [(int(round(x)), int(round(y))) for x, y in pts]
-    pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
-    for _ in range(24):
-        if len(pts) < 4:
-            break
-        pts, changed = _square_diagonals_pass(pts, res)
-        if not changed:
-            break
-        pts = _clean_collinear(pts)
+    pts = _square_diags_repeat(_collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res), res, 24)
     if len(pts) >= 4:
         pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
-        pts = _collapse_short_cardinal_blips(pts, res)
-        pts = _flatten_1px_wall_steps(pts, res)
+        pts = _square_diags_repeat(_flatten_1px_wall_steps(_collapse_short_cardinal_blips(pts, res), res), res, 4)
         pts = straighten_cardinal_wall_runs(pts, res, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        pts = _snap_hv(_collapse_short_cardinal_blips(pts, res), tol_deg, res)
+        pts = _square_diags_repeat(_snap_hv(_collapse_short_cardinal_blips(pts, res), tol_deg, res), res, 4)
     return [(int(round(x)), int(round(y))) for x, y in pts]

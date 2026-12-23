@@ -6,6 +6,7 @@ from collections import deque
 import json
 import math
 import os
+import threading
 
 import numpy as np
 
@@ -41,8 +42,6 @@ def _bfs_4_pts(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
                 q.append((ny, nx))
     return pts
 
-
-import threading
 
 _JSON_CACHE = {}
 _JSON_CACHE_LOCK = threading.Lock()
@@ -410,6 +409,49 @@ def build_island_mask(islands: list, shape: tuple, pad: int = 1, snapped_only: b
         if (not snapped_only or info.get("snapped_rect")) and info.get("nav_mask") is not None and info["nav_mask"].shape == shape:
             mask |= info["nav_mask"]
     return _dilate_4(mask, pad) if (pad > 0 and np.any(mask)) else mask
+
+
+def keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thick: float, has_close: bool, res: float) -> bool:
+    """Keep compact close-range cabinet end tabs and deep narrow partition stubs; drop shallow smears."""
+    if min(ds) != 1 or len(comp) < 2:
+        return False
+    thick = len(comp) / float(max(1, span))
+    if thick > max_thick:
+        return False
+    max_d = max(ds)
+    if max_d >= min_proj:
+        return (span / float(max(1, max_d))) <= 3.5
+    max_tab_span = max(4, int(round(0.06 / max(0.01, float(res)))))
+    return bool(has_close) and span <= max_tab_span
+
+
+def _same_chatter_h(r0: int, r1: int, c0: int, c1: int, m: tuple, lim: int) -> bool:
+    return m[4] == 1 and abs(m[0] - r0) <= 1 and abs(m[1] - r1) <= 1 and max(0, max(c0, m[2]) - min(c1, m[3])) <= lim
+
+
+def _same_chatter_v(r0: int, r1: int, c0: int, c1: int, m: tuple, lim: int) -> bool:
+    return m[4] == 1 and abs(m[2] - c0) <= 1 and abs(m[3] - c1) <= 1 and max(0, max(r0, m[0]) - min(r1, m[1])) <= lim
+
+
+def _is_collinear_chatter(meta_i: tuple, items: list, along_lim: int) -> bool:
+    r0, r1, c0, c1, max_d = meta_i
+    if max_d != 1:
+        return False
+    return (
+        sum(1 for m in items if _same_chatter_h(r0, r1, c0, c1, m, along_lim)) >= 3
+        or sum(1 for m in items if _same_chatter_v(r0, r1, c0, c1, m, along_lim)) >= 3
+    )
+
+
+def filter_thin_wall_smears(kept_comps: list, res: float) -> list:
+    """Drop runs of >=3 collinear 1-px wall-chatter stubs while preserving isolated cabinet end tabs."""
+    if len(kept_comps) < 3:
+        return kept_comps
+    along_lim = max(12, int(round(0.28 / max(0.01, float(res)))))
+    metas = []
+    for ys, xs, max_d in kept_comps:
+        metas.append((min(ys), max(ys), min(xs), max(xs), max_d))
+    return [kept_comps[i] for i, m in enumerate(metas) if not _is_collinear_chatter(m, metas, along_lim)]
 
 
 def _fill_1px_pinholes(mask: np.ndarray) -> np.ndarray:

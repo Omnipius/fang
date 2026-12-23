@@ -9,6 +9,12 @@ import os
 
 import numpy as np
 
+from map_furniture_fit import (
+    detect_l_corner_sections,
+    fit_exact_rect3,
+    fit_exact_rect4,
+    fit_exact_tripod,
+)
 from map_leg_cleanup import _comp_centroid, _extract_components_8conn, _is_preserved_bar
 from map_polish import _dilate_4, _load_json_cached
 
@@ -146,10 +152,8 @@ def _check_rect4(quad: list, nav_arr: np.ndarray, active_nodes: list, res: float
     score = _quad_score(pts, dims, ang_err)
     if score > 24.0:
         return None
-    sides = dims[0]
-    w_len, l_len = 0.5 * (sides[0] + sides[2]), 0.5 * (sides[1] + sides[3])
-    ang = math.degrees(math.atan2(pts[1]["y"] - pts[0]["y"], pts[1]["x"] - pts[0]["x"]))
-    return (score, "rect4", pts, None, w_len, l_len, ang)
+    corners, w_len, l_len, ang = fit_exact_rect4(pts, res)
+    return (score, "rect4", pts, None, w_len, l_len, ang, corners, list(corners))
 
 
 def _collect_rect4_cands(active: list, nav_arr: np.ndarray, res: float) -> list:
@@ -218,7 +222,8 @@ def _check_rect3(a: dict, b: dict, c: dict, nav_arr: np.ndarray, nav_free: np.nd
     if not _triple_edges_clear(((a, b), (b, c)), {a["i"], b["i"], c["i"]}, nav_arr, rem, res):
         return None
     n_weak = sum(1 for p in (a, b, c) if p["n"] == 1)
-    return (ang_err + 3.5 * n_weak + 1.5 * (l1 * l2), "rect3", [a, b, c], (dy, dx), l1, l2, math.degrees(math.atan2(c["y"] - b["y"], c["x"] - b["x"])))
+    corners, inf_d, lu, lv, ang = fit_exact_rect3(a, b, c, res)
+    return (ang_err + 3.5 * n_weak + 1.5 * (l1 * l2), "rect3", [a, b, c], inf_d, lu, lv, ang, list(corners) + [inf_d], corners)
 
 
 def _detect_rect3(cand_nodes: list, nav_arr: np.ndarray, nav_free: np.ndarray, res: float, used: set) -> list:
@@ -247,9 +252,10 @@ def _check_tripod(a: dict, b: dict, c: dict, nav_arr: np.ndarray, rem: list, res
         return None
     if not _triple_edges_clear(((a, b), (b, c), (c, a)), {a["i"], b["i"], c["i"]}, nav_arr, rem, res):
         return None
+    ordered, corners, side_m, ang = fit_exact_tripod([a, b, c], res)
     mean_s = (s1 + s2 + s3) / 3.0
     n_weak = sum(1 for p in (a, b, c) if p["n"] == 1)
-    return ((hi / lo - 1.0) * 20.0 + 3.5 * n_weak + 1.5 * mean_s, "tripod", [a, b, c], None, mean_s, mean_s, 0.0)
+    return ((hi / lo - 1.0) * 20.0 + 3.5 * n_weak + 1.5 * mean_s, "tripod", ordered, None, side_m, side_m, ang, corners, list(corners))
 
 
 def _detect_tripods(cand_nodes: list, nav_arr: np.ndarray, res: float, used: set) -> list:
@@ -270,10 +276,7 @@ def _px_to_world(ry: float, cx: float, h: int, res: float, ox: float, oy: float)
 
 
 def _format_outline(item: tuple, shape: tuple, meta) -> dict:
-    _score, kind, pts, inf_pt, w_len, l_len, ang = item
-    ordered = [(p["y"], p["x"]) for p in pts]
-    if inf_pt is not None:
-        ordered = [(pts[0]["y"], pts[0]["x"]), (pts[1]["y"], pts[1]["x"]), (pts[2]["y"], pts[2]["x"]), inf_pt]
+    _score, kind, pts, inf_pt, w_len, l_len, ang, ordered, _leg_targets = item
     corners_px = [[round(cx, 2), round(ry, 2)] for ry, cx in ordered]
     out = {
         "kind": kind,
@@ -295,34 +298,90 @@ def _format_outline(item: tuple, shape: tuple, meta) -> dict:
     return out
 
 
-def _stamp_kept_legs(nodes: list, comp_pts: dict, used: set, shape: tuple) -> np.ndarray:
-    out = np.zeros(shape, dtype=bool)
+def _nearest_free_shift(pts: list, dy: int, dx: int, nav_free: np.ndarray) -> list:
+    h, w = nav_free.shape
+    for r_off, c_off in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+        shifted = [(y + dy + r_off, x + dx + c_off) for y, x in pts]
+        if all(0 <= y < h and 0 <= x < w and nav_free[y, x] for y, x in shifted):
+            return shifted
+    return pts
+
+
+def _build_leg_targets(matched: list) -> dict:
+    targets = {}
+    for item in matched:
+        for p, tgt in zip(item[2], item[8]):
+            targets[p["i"]] = tgt
+    return targets
+
+
+def _near_any_point(n: dict, ref_pts: list, max_dist: float) -> bool:
+    return any(math.hypot(n["y"] - ry, n["x"] - rx) <= max_dist for ry, rx in ref_pts)
+
+
+def _stamp_pts(out: np.ndarray, pts: list):
+    ys, xs = zip(*pts)
+    out[list(ys), list(xs)] = True
+
+
+def _keep_unmatched_node(n: dict, matched_pts: list, bar_pts: list, near_leg_px: float, near_bar_px: float) -> bool:
+    is_splinter = n["n"] <= 3 or (n["n"] <= 4 and not n["close"])
+    if is_splinter and _near_any_point(n, matched_pts, near_leg_px):
+        return False
+    if n["n"] <= 2 and _near_any_point(n, bar_pts, near_bar_px):
+        return False
+    return n["n"] >= 8 or (n["d"] >= 3 and n["n"] >= 4) or (n["d"] >= 4 and n["close"])
+
+
+def _collect_leg_ref_pts(nodes: list, matched: list) -> tuple:
+    matched_pts = [(p["y"], p["x"]) for item in matched for p in item[2]] + [t for item in matched for t in item[8]]
+    bar_pts = [(n["y"], n["x"]) for n in nodes if n["bar"]]
+    return matched_pts, bar_pts
+
+
+def _stamp_adjusted_legs(nodes: list, comp_pts: dict, used: set, matched: list, nav_free: np.ndarray, res: float) -> tuple:
+    out = np.zeros(nav_free.shape, dtype=bool)
+    dropped = np.zeros(nav_free.shape, dtype=bool)
+    targets = _build_leg_targets(matched)
+    matched_pts, bar_pts = _collect_leg_ref_pts(nodes, matched)
+    near_leg_px, near_bar_px = max(7.0, 0.18 / res), max(4.0, 0.12 / res)
     for n in nodes:
-        keep = n["i"] in used or n["bar"] or n["n"] >= 8 or (n["d"] >= 3 and n["n"] >= 4) or (n["d"] >= 4 and n["close"])
-        if keep:
-            ys, xs = zip(*comp_pts[n["i"]])
-            out[list(ys), list(xs)] = True
-    return out
+        pts = comp_pts[n["i"]]
+        if n["i"] in targets:
+            ty, tx = targets[n["i"]]
+            _stamp_pts(out, _nearest_free_shift(pts, int(round(ty - n["y"])), int(round(tx - n["x"])), nav_free))
+        elif n["i"] in used or n["bar"] or _keep_unmatched_node(n, matched_pts, bar_pts, near_leg_px, near_bar_px):
+            _stamp_pts(out, pts)
+        else:
+            _stamp_pts(dropped, pts)
+    return out, dropped
 
 
-def recognize_legged_furniture(legs_mask: np.ndarray, nav_arr: np.ndarray, resolution: float, meta=None, close_occ=None) -> tuple:
-    """Group real furniture legs into rect4/rect3/tripod outlines and drop unmatched noise dots."""
+def _pack_recog_out(kept: np.ndarray, outlines: list, dropped: np.ndarray, return_dropped: bool) -> tuple:
+    return (kept, outlines, dropped) if return_dropped else (kept, outlines)
+
+
+def recognize_legged_furniture(
+    legs_mask: np.ndarray, nav_arr: np.ndarray, resolution: float, meta=None, close_occ=None, return_dropped: bool = False,
+) -> tuple:
+    """Group real furniture legs into exact rect4/rect3/tripod/L-corner outlines and drop noise."""
     res = max(0.01, float(resolution))
     if legs_mask is None or nav_arr is None or getattr(legs_mask, "shape", None) != getattr(nav_arr, "shape", None) or not np.any(legs_mask) or res >= 0.035:
-        return (legs_mask.copy() if legs_mask is not None else np.zeros((0, 0), dtype=bool)), []
+        kept_e = legs_mask.copy() if legs_mask is not None else np.zeros((0, 0), dtype=bool)
+        return _pack_recog_out(kept_e, [], np.zeros_like(kept_e, dtype=bool), return_dropped)
     nav_free = nav_arr == 254
     active_legs = np.asarray(legs_mask, dtype=bool) & nav_free
     if not np.any(active_legs):
-        return np.zeros_like(active_legs), []
+        return _pack_recog_out(np.zeros_like(active_legs), [], np.zeros_like(active_legs), return_dropped)
     nodes, comp_pts = _extract_leg_nodes(active_legs, nav_free, res, close_occ=close_occ)
     cand_nodes = [n for n in nodes if not n["bar"]]
     used = set()
     matched = _detect_rect4_passes(cand_nodes, nav_arr, res, used)
     matched.extend(_detect_rect3(cand_nodes, nav_arr, nav_free, res, used))
     matched.extend(_detect_tripods(cand_nodes, nav_arr, res, used))
-    kept = _stamp_kept_legs(nodes, comp_pts, used, active_legs.shape)
-    outlines = [_format_outline(item, active_legs.shape, meta) for item in matched]
-    return kept, outlines
+    matched.extend(detect_l_corner_sections(matched, nodes, used, nav_free, res))
+    kept, dropped = _stamp_adjusted_legs(nodes, comp_pts, used, matched, nav_free, res)
+    return _pack_recog_out(kept, [_format_outline(item, active_legs.shape, meta) for item in matched], dropped, return_dropped)
 
 
 def save_furniture_outlines(outlines: list, path: str = None) -> None:
