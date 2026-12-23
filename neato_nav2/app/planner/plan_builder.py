@@ -205,7 +205,7 @@ def _compute_pocket_nav(perimeter_pass: bool, edge_cleanable: np.ndarray, cleana
 
 def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict, ref_xy: tuple = None) -> list:
     raw_world = _annotate_edge_corners(_to_world_wps(pts, ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]), ctx["inside_backup_m"], ctx["outside_backup_max_m"])
-    nav_mask = ctx["edge_safe_rect"]
+    nav_mask = ctx["edge_safe_tight"]
     expanded = _expand_kinematic_edge_waypoints(raw_world, z_obs_dist, ctx["solid_obs"], nav_mask, ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["kin"], ref_xy=ref_xy)
     return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=nav_mask, res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"])
 
@@ -213,11 +213,14 @@ def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict, ref
 def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
     z_mask = _get_zone_mask(z, ctx)
     cleanable = ctx["safe"] & z_mask
-    # Use globally eroded edge masks so virtual zone dividers never create fake 10-12 cm seams or drop halves.
-    ec_raw = ctx["edge_safe_rect"] & z_mask
-    edge_cleanable = ec_raw if np.any(ec_raw) else (ctx["edge_safe_walls"] & z_mask)
+    # Use globally eroded edge masks so virtual zone dividers never create fake seams; keep stripes on edge_safe_rect.
+    ec_tight = ctx["edge_safe_tight"] & z_mask
+    edge_cleanable = ec_tight if np.any(ec_tight) else (ctx["edge_safe_walls"] & z_mask)
+    ec_stripe = ctx["edge_safe_rect"] & z_mask
+    if not np.any(ec_stripe):
+        ec_stripe = ctx["edge_safe_walls"] & z_mask
     inset = max(1, int(round(ctx["lane_spacing_m"] / ctx["res"])) - 1)
-    stripe_cleanable = (_box_erosion(edge_cleanable, inset) & cleanable) if (ctx["perimeter_pass"] and np.any(edge_cleanable)) else cleanable
+    stripe_cleanable = (_box_erosion(ec_stripe, inset) & cleanable) if (ctx["perimeter_pass"] and np.any(ec_stripe)) else cleanable
     return z_mask, cleanable, edge_cleanable, stripe_cleanable
 
 
@@ -225,7 +228,7 @@ def _plan_zone_loops(z: dict, z_mask, edge_cleanable, cur_rc: tuple, ctx: dict) 
     if not (ctx["perimeter_pass"] and np.any(edge_cleanable)):
         return [], None, [], cur_rc
     h, res, ox, oy = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]
-    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], res=res, nav_mask=ctx["edge_safe_rect"])
+    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], res=res, nav_mask=ctx["edge_safe_tight"], edge_tighten_ctx=ctx["edge_tighten"])
     z_edge, edge_entry, extra_pockets = [], None, []
     if edge_loops:
         edge_loop = edge_loops[0]
@@ -235,7 +238,7 @@ def _plan_zone_loops(z: dict, z_mask, edge_cleanable, cur_rc: tuple, ctx: dict) 
         for sec in edge_loops[1:]:
             if len(sec) >= 4 and _loop_perimeter_m(sec, res) >= 0.8:
                 extra_pockets.append(sec)
-    raw_fl = extra_pockets + _extract_furniture_loops(edge_cleanable, z_mask, res, inside_shift_cells=ctx["inside_shift_cells"], min_area_m2=0.10)
+    raw_fl = extra_pockets + _extract_furniture_loops(ctx["edge_safe_walls"] & z_mask, z_mask, res, inside_shift_cells=ctx["inside_shift_cells"], min_area_m2=0.10)
     floops, cur_rc = _order_furniture_loops(raw_fl, z, z_mask, cur_rc, ctx)
     return z_edge, edge_entry, floops, cur_rc
 
@@ -295,7 +298,7 @@ def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanab
         if np.any(stripe_cleanable) else {"runs": [], "block_variants": [], "angle_deg": 0.0, "num_runs": 0, "u_turns": 0, "subzone_count": 0}
     )
     _stamp_loops_and_runs(covered, chosen.get("runs") or [], [z_edge] + floops, res=res)
-    pocket_nav = _compute_pocket_nav(ctx["perimeter_pass"], edge_cleanable, cleanable, ctx["lane_spacing_m"], res)
+    pocket_nav = _compute_pocket_nav(ctx["perimeter_pass"], edge_cleanable & ctx["edge_safe_rect"], cleanable, ctx["lane_spacing_m"], res)
     last_rc = chosen["runs"][-1][-1] if chosen.get("runs") else cur_rc
     pocket_runs = _plan_pocket_stripes(pocket_nav & (~covered), pocket_nav, ctx["safe"], angles, ctx["lane_step"], last_rc, res=res)
     if pocket_runs:
@@ -421,6 +424,8 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
         "safe": _keep_reachable_component(safe_walls & (~leg_blocked), start_rc), "edge_safe_walls": edge_safe_walls,
         "edge_safe": _keep_reachable_component(edge_safe_walls & (~leg_blocked), start_rc),
         "edge_safe_rect": _keep_reachable_component(edge_safe_walls & (~edge_leg_blocked), start_rc),
+        "edge_safe_tight": _keep_reachable_component(edge_safe_walls & (~tight_leg_blocked), start_rc),
+        "edge_tighten": {"solid_edge_mask": edge_safe_walls, "solid_dist_m": _distance_from_obstacles(~free_solid, max_dist=0.80 / res) * res, "leg_dist_m": (_distance_from_obstacles(small_obs, max_dist=0.80 / res) * res if np.any(small_obs) else np.full((h, w), 9.9)), "wall_offset_m": wall_offset_m, "tight_leg_m": d_half_w + 0.015},
         "safe_leg": _keep_reachable_component(safe_walls & (~tight_leg_blocked), start_rc),
         "alcove_by_zid": alcove_by_zid, "zone_masks": {}, "has_leg_probes": False,
     }

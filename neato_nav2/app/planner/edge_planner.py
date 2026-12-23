@@ -258,18 +258,21 @@ def _close_expanded_loop(expanded: list, p_close: dict, yaw0: float, ctx: dict):
     expanded.append(_mk_edge_wp(p_close, p_close["x"], p_close["y"], close_yaw, "edge", "drive", ctx))
 
 
+def _expand_corner_wp(expanded: list, work_wps: list, i: int, end_idx: int, ctx: dict) -> None:
+    p_cur = work_wps[i]
+    yaw_in, yaw_out, l_in, l_out = _corner_yaws(work_wps, i)
+    kind = p_cur.get("corner") if abs(_wrap_angle(yaw_out - yaw_in)) >= 1.05 else None
+    if kind == "inside":
+        _expand_inside_corner(expanded, work_wps, i, end_idx, yaw_in, yaw_out, l_in, l_out, ctx)
+    elif kind == "outside":
+        _expand_outside_corner(expanded, p_cur, yaw_in, yaw_out, ctx)
+    else:
+        expanded.append(_mk_edge_wp(p_cur, p_cur["x"], p_cur["y"], yaw_in, "edge", "drive", ctx))
+
+
 def _expand_kinematic_edge_waypoints(
-    raw_wps: list,
-    obs_dist_m: np.ndarray,
-    solid_obs: np.ndarray,
-    edge_safe: np.ndarray,
-    res: float,
-    ox: float,
-    oy: float,
-    h: int,
-    w: int,
-    kin: dict,
-    ref_xy: tuple = None,
+    raw_wps: list, obs_dist_m: np.ndarray, solid_obs: np.ndarray, edge_safe: np.ndarray,
+    res: float, ox: float, oy: float, h: int, w: int, kin: dict, ref_xy: tuple = None,
 ) -> list:
     """Expand an edge corner ring into explicit drive/reverse/rotate/reengage kinematic waypoints."""
     if len(raw_wps) < 2:
@@ -287,15 +290,7 @@ def _expand_kinematic_edge_waypoints(
     expanded = [_mk_edge_wp(work_wps[0], work_wps[0]["x"], work_wps[0]["y"], yaw0, "edge", "drive", ctx)]
     end_idx = len(work_wps) - 1 if closed else len(work_wps)
     for i in range(1, end_idx):
-        p_cur = work_wps[i]
-        yaw_in, yaw_out, l_in, l_out = _corner_yaws(work_wps, i)
-        kind = p_cur.get("corner")
-        if kind == "inside":
-            _expand_inside_corner(expanded, work_wps, i, end_idx, yaw_in, yaw_out, l_in, l_out, ctx)
-        elif kind == "outside":
-            _expand_outside_corner(expanded, p_cur, yaw_in, yaw_out, ctx)
-        else:
-            expanded.append(_mk_edge_wp(p_cur, p_cur["x"], p_cur["y"], yaw_in, "edge", "drive", ctx))
+        _expand_corner_wp(expanded, work_wps, i, end_idx, ctx)
     if closed and expanded:
         _close_expanded_loop(expanded, work_wps[-1], yaw0, ctx)
     return expanded

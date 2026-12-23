@@ -293,37 +293,37 @@ def _reorient_suffix(suffix: list, start_pt: tuple, hyst_cells: float) -> list:
     return out
 
 
-def _tail_jump_cost(prefix_end, cand, tail: list, safe_nav: np.ndarray) -> float:
-    cost = _routed_jump_cells(safe_nav, prefix_end, cand[0]) if prefix_end is not None else 0.0
+def _tail_jump_cost(prefix_end, cand, tail: list, jdist) -> float:
+    cost = jdist(prefix_end, cand[0]) if prefix_end is not None else 0.0
     prev = cand[-1]
     for run in tail:
-        cost += _routed_jump_cells(safe_nav, prev, run[0])
+        cost += jdist(prev, run[0])
         prev = run[-1]
     return cost
 
 
-def _eval_pocket_option(pref_end, cand, suf: list, base_total: float, safe_nav: np.ndarray, exit_rc) -> float:
-    ex_add = _routed_jump_cells(safe_nav, (suf[-1] if suf else cand)[-1], exit_rc) if exit_rc is not None else 0.0
-    return _tail_jump_cost(pref_end, cand, suf, safe_nav) + ex_add - base_total
+def _eval_pocket_option(pref_end, cand, suf: list, base_total: float, jdist, exit_rc) -> float:
+    ex_add = jdist((suf[-1] if suf else cand)[-1], exit_rc) if exit_rc is not None else 0.0
+    return _tail_jump_cost(pref_end, cand, suf, jdist) + ex_add - base_total
 
 
-def _pocket_base_cost(prefix: list, raw_suffix: list, safe_nav: np.ndarray, exit_rc, start_rc=None) -> tuple:
+def _pocket_base_cost(prefix: list, raw_suffix: list, jdist, exit_rc, start_rc=None) -> tuple:
     pref_end = prefix[-1][-1] if prefix else start_rc
-    base_tail = sum(_routed_jump_cells(safe_nav, raw_suffix[k][-1], raw_suffix[k + 1][0]) for k in range(len(raw_suffix) - 1))
-    base_bridge = _routed_jump_cells(safe_nav, pref_end, raw_suffix[0][0]) if (pref_end is not None and raw_suffix) else 0.0
-    base_exit = _routed_jump_cells(safe_nav, (raw_suffix[-1] if raw_suffix else prefix[-1])[-1], exit_rc) if exit_rc is not None else 0.0
+    base_tail = sum(jdist(raw_suffix[k][-1], raw_suffix[k + 1][0]) for k in range(len(raw_suffix) - 1))
+    base_bridge = jdist(pref_end, raw_suffix[0][0]) if (pref_end is not None and raw_suffix) else 0.0
+    base_exit = jdist((raw_suffix[-1] if raw_suffix else prefix[-1])[-1], exit_rc) if exit_rc is not None else 0.0
     return pref_end, base_bridge + base_tail + base_exit
 
 
-def _best_pocket_insertion(out: list, pk: tuple, safe_nav: np.ndarray, hyst: float, exit_rc=None, start_rc=None) -> list:
+def _best_pocket_insertion(out: list, pk: tuple, jdist, hyst: float, exit_rc=None, start_rc=None) -> list:
     best_cost, best_seq = 1e18, None
     for idx in range(len(out) + 1):
         prefix, raw_suffix = out[:idx], out[idx:]
-        pref_end, base_total = _pocket_base_cost(prefix, raw_suffix, safe_nav, exit_rc, start_rc=start_rc)
+        pref_end, base_total = _pocket_base_cost(prefix, raw_suffix, jdist, exit_rc, start_rc=start_rc)
         for cand in (pk, tuple(reversed(pk))):
             suf_opts = [raw_suffix, _reorient_suffix(raw_suffix, cand[-1], hyst)] if raw_suffix else [raw_suffix]
             for suf in suf_opts:
-                cost = _eval_pocket_option(pref_end, cand, suf, base_total, safe_nav, exit_rc)
+                cost = _eval_pocket_option(pref_end, cand, suf, base_total, jdist, exit_rc)
                 if cost < best_cost - 1e-3:
                     best_cost, best_seq = cost, prefix + [cand] + suf
     return best_seq if best_seq is not None else (out + [pk])
@@ -333,11 +333,19 @@ def insert_pockets_min_cost(runs: list, pocket_runs: list, safe_nav: np.ndarray,
     """Insert each pocket run at its lowest-jump position with optional downstream parity reorientation."""
     out = list(runs)
     hyst = 0.15 / max(0.01, float(res))
+    jcache = {}
+
+    def jdist(a, b) -> float:
+        key = (round(a[0], 1), round(a[1], 1), round(b[0], 1), round(b[1], 1))
+        if key not in jcache:
+            jcache[key] = _routed_jump_cells(safe_nav, a, b)
+        return jcache[key]
+
     for pk in pocket_runs:
         if not out:
             out.append(pk)
             continue
-        out = _best_pocket_insertion(out, pk, safe_nav, hyst, exit_rc=exit_rc, start_rc=start_rc)
+        out = _best_pocket_insertion(out, pk, jdist, hyst, exit_rc=exit_rc, start_rc=start_rc)
     return out
 
 

@@ -8,6 +8,7 @@ import math
 import numpy as np
 
 from map_cleaner import _dp_simplify_closed, _trace_boundary_polygons
+from planner.edge_tighten import build_wall_aware_inward_lines, tighten_edge_ring
 from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _nearest_true_rc
 
 
@@ -228,7 +229,13 @@ def _enforce_ring_winding(out_rc: list, want_ccw: bool) -> list:
     return res
 
 
-def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False, res: float = 0.05) -> list:
+def _build_ring_lines(simp: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool, edge_tighten_ctx: dict) -> list:
+    if edge_tighten_ctx is not None and not is_hole:
+        return build_wall_aware_inward_lines(simp, inside_shift_cells, mask, edge_tighten_ctx["solid_edge_mask"])
+    return _build_inward_lines(simp, inside_shift_cells, mask)
+
+
+def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False, res: float = 0.05, edge_tighten_ctx: dict = None) -> list:
     """Convert an axis-aligned pixel-corner loop into clean intersections at exact inward offset."""
     if len(corner_xy_pts) < 4:
         return []
@@ -239,17 +246,17 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
     simp = _dp_simplify_closed(merged, eps=max(0.65, 0.035 / r_f))
     if len(simp) >= 2 and simp[0] == simp[-1]:
         simp = simp[:-1]
-    if len(simp) < 3:
-        simp = merged
+    simp = simp if len(simp) >= 3 else merged
     want_ccw = not is_hole
     a2_w = _signed_world_area2(simp, is_rc=False)
     if (want_ccw and a2_w < 0.0) or ((not want_ccw) and a2_w > 0.0):
         simp.reverse()
-    lines = _build_inward_lines(simp, inside_shift_cells, mask)
+    lines = _build_ring_lines(simp, inside_shift_cells, mask, is_hole, edge_tighten_ctx)
     if len(lines) < 3:
         return []
     raw_ring = _enforce_ring_winding(_intersect_shifted_lines(lines, mask, total_in=0.5 + inside_shift_cells, res=r_f), want_ccw)
-    return _smooth_micro_ledges(raw_ring, mask, max_step=0.12 / r_f, res=r_f)
+    sm = _smooth_micro_ledges(raw_ring, mask, max_step=0.12 / r_f, res=r_f)
+    return sm if is_hole else tighten_edge_ring(sm, mask, edge_tighten_ctx, r_f)
 
 
 def _best_dmap_neighborhood(dist_map: np.ndarray, ri: int, ci: int, mask: np.ndarray = None) -> float:
@@ -298,7 +305,7 @@ def _loop_dmap(raw_loops: list, nav_mask: np.ndarray, start_rc: tuple, res: floa
     return _dijkstra_dist_map(nav_mask, start_rc, targets=targets or None, res=res)
 
 
-def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None) -> list:
+def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None, edge_tighten_ctx: dict = None) -> list:
     """Trace all crisp world-CCW orthogonal outer perimeter contours of mask, sorted longest first."""
     polys = _trace_boundary_polygons(mask)
     if not polys:
@@ -307,7 +314,7 @@ def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: f
     outer_polys = [p for p in polys if _signed_world_area2(p, is_rc=False) < 0.0]
     polys = outer_polys if outer_polys else polys
     polys.sort(key=len, reverse=True)
-    raw_loops = [lp for poly in polys if (lp := _clean_orthogonal_ring_rc(poly, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res))]
+    raw_loops = [lp for poly in polys if (lp := _clean_orthogonal_ring_rc(poly, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res, edge_tighten_ctx=edge_tighten_ctx))]
     if dist_map is None and nav_mask is not None and raw_loops:
         dist_map = _loop_dmap(raw_loops, nav_mask, start_rc, res)
     return [_rotate_closed_loop(loop, start_rc, dist_map=dist_map, mask=mask) for loop in raw_loops]
