@@ -11,9 +11,25 @@ from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _route
 
 def _empty_stripes_result() -> dict:
     return {
-        "runs": [], "pts": [], "num_runs": 0, "u_turns": 0, "num_cells": 0,
+        "runs": [], "pts": [], "num_runs": 0, "u_turns": 0, "diversion_turns": 0, "num_cells": 0,
         "total_len": 0.0, "jump_len": 0.0, "covered_cells": 0, "angle_deg": 0.0,
     }
+
+
+def count_diversion_turns(runs: list, min_angle_deg: float = 20.0) -> int:
+    """Count interior vertices along polyline runs whose heading changes by more than min_angle_deg."""
+    thr, total = math.radians(min_angle_deg), 0
+    for run in runs:
+        prev_ang = None
+        for a, b in zip(run[:-1], run[1:]):
+            dr, dc = b[0] - a[0], b[1] - a[1]
+            if dr * dr + dc * dc <= 1e-12:
+                continue
+            ang = math.atan2(dr, dc)
+            if prev_ang is not None and abs((ang - prev_ang + math.pi) % (2.0 * math.pi) - math.pi) > thr:
+                total += 1
+            prev_ang = ang
+    return total
 
 
 def _room_orthogonal_angles(poly: list, res: float, ox: float, oy: float, h: int) -> list:
@@ -252,7 +268,7 @@ def _decompose_boustrophedon_cells(lane_runs: list, safe_nav: np.ndarray, safe_w
     return done_cells
 
 
-def _cell_dijkstra_map(remaining: list, cur_rc: tuple, safe_nav: np.ndarray, roi: tuple):
+def _cell_dijkstra_map(remaining: list, cur_rc: tuple, safe_nav: np.ndarray, roi: tuple, res: float = 0.05):
     h, w = safe_nav.shape
     endpoints = [ep for cell in remaining for ep in (cell[0]["p0"], cell[0]["p1"], cell[-1]["p0"], cell[-1]["p1"])]
     if len(remaining) <= 1 and all(_line_clear_on_mask(safe_nav, cur_rc, ep) for ep in endpoints):
@@ -262,7 +278,7 @@ def _cell_dijkstra_map(remaining: list, cur_rc: tuple, safe_nav: np.ndarray, roi
         for ep in endpoints
     }
     ep_targets = {pt for pt in ep_targets if safe_nav[pt]}
-    return _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=ep_targets or None)
+    return _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=ep_targets or None, res=res)
 
 
 def _endpoint_dist(dmap, h: int, w: int, ep: tuple, cur_rc: tuple) -> float:
@@ -286,13 +302,13 @@ def _pick_next_cell(remaining: list, dmap, h: int, w: int, cur_rc: tuple, cur_la
     return best_choice
 
 
-def _order_boustrophedon_cells(done_cells: list, safe_nav: np.ndarray, start_rc: tuple, roi: tuple) -> tuple:
+def _order_boustrophedon_cells(done_cells: list, safe_nav: np.ndarray, start_rc: tuple, roi: tuple, res: float = 0.05) -> tuple:
     h, w = safe_nav.shape
     remaining = list(done_cells)
     cur_rc, cur_lane_idx = (float(start_rc[0]), float(start_rc[1])), None
     ordered_runs, jump_len = [], 0.0
     while remaining:
-        dmap = _cell_dijkstra_map(remaining, cur_rc, safe_nav, roi)
+        dmap = _cell_dijkstra_map(remaining, cur_rc, safe_nav, roi, res=res)
         ci, seq, cur_rev = _pick_next_cell(remaining, dmap, h, w, cur_rc, cur_lane_idx)
         remaining.pop(ci)
         for ri_in_seq, run in enumerate(seq):
@@ -371,12 +387,12 @@ def _plan_stripes_for_angle(
         return _empty_stripes_result()
     done_cells = _decompose_boustrophedon_cells(lane_runs, safe_nav, safe_walls=safe_walls)
     roi = (max(0, int(rows.min()) - pad), min(h - 1, int(rows.max()) + pad), max(0, int(cols.min()) - pad), min(w - 1, int(cols.max()) + pad))
-    ordered_runs, jump_len = _order_boustrophedon_cells(done_cells, safe_nav, start_rc, roi)
+    ordered_runs, jump_len = _order_boustrophedon_cells(done_cells, safe_nav, start_rc, roi, res=r_f)
     swept_cells = _brush_covered_cells(cleanable, ordered_runs, r_f)
     return {
         "runs": ordered_runs, "pts": [p for run in ordered_runs for p in run],
-        "num_runs": num_runs, "u_turns": max(0, num_runs - 1), "num_cells": len(done_cells),
-        "total_len": run_len_sum + jump_len, "jump_len": jump_len,
+        "num_runs": num_runs, "u_turns": max(0, num_runs - 1), "diversion_turns": count_diversion_turns(ordered_runs),
+        "num_cells": len(done_cells), "total_len": run_len_sum + jump_len, "jump_len": jump_len,
         "covered_cells": swept_cells if swept_cells > 0 else covered_cells,
         "angle_deg": round(math.degrees(math.atan2(-uy, ux)) % 180.0, 1),
         "angles": theta,
@@ -406,4 +422,4 @@ def _choose_min_turn_stripes(
         return _empty_stripes_result()
     max_cov = max(c["covered_cells"] for c in cands)
     viable = [c for c in cands if c["covered_cells"] >= 0.85 * max_cov]
-    return min(viable, key=lambda c: (c["u_turns"], c["num_cells"], round(c["jump_len"] + 0.10 * c["total_len"], 2)))
+    return min(viable, key=lambda c: (round(c["u_turns"] + 0.35 * c.get("diversion_turns", 0), 2), c["num_cells"], round(c["jump_len"] + 0.10 * c["total_len"], 2)))

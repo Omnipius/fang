@@ -78,13 +78,13 @@ def _pick_closest_pair(rem: list, dmap, cur_rc: tuple, h: int, w: int) -> tuple:
     return best
 
 
-def _order_pairs_dijkstra(picked: list, nav_mask: np.ndarray, start_rc: tuple, roi: tuple) -> list:
+def _order_pairs_dijkstra(picked: list, nav_mask: np.ndarray, start_rc: tuple, roi: tuple, res: float = 0.05) -> list:
     h, w = nav_mask.shape
     rem = list(picked)
     ordered, cur_rc = [], (float(start_rc[0]), float(start_rc[1]))
     while rem:
         targets = {pt for pair in rem for ep in pair if nav_mask[(pt := _clamp_rc(ep, h, w))]}
-        dmap = _dijkstra_dist_map(nav_mask, cur_rc, bound_box=roi, targets=targets or None)
+        dmap = _dijkstra_dist_map(nav_mask, cur_rc, bound_box=roi, targets=targets or None, res=res)
         idx, pair = _pick_closest_pair(rem, dmap, cur_rc, h, w)
         rem.pop(idx)
         ordered.append(pair)
@@ -217,7 +217,7 @@ def _plan_pocket_stripes(
     if not picked:
         return []
     roi = _roi_for_pairs(picked, start_rc, h, w, pad=cells_for_m(0.70, res, min_cells=14))
-    return _order_pairs_dijkstra(picked, safe_nav, start_rc, roi)
+    return _order_pairs_dijkstra(picked, safe_nav, start_rc, roi, res=res)
 
 
 def _group_uncovered_subruns(unc_idx, max_gap: int) -> list:
@@ -316,4 +316,4 @@ def _plan_leg_maze_probes(
             continue
         _stamp_segment(cur_covered, c["p0"], c["p1"], brush_r=0.21 / r_f)
         picked.append((c["p0"], c["p1"]))
-    return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi)
+    return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi, res=r_f)

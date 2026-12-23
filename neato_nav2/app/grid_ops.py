@@ -150,48 +150,156 @@ def erode_8(mask: np.ndarray, steps: int = 1) -> np.ndarray:
     return cur
 
 
-def _pool_mask_any(mask: np.ndarray, k: int) -> np.ndarray:
+def _pool_mask_all(mask: np.ndarray, k: int) -> np.ndarray:
     h, w = mask.shape
     hc, wc = int(math.ceil(h / float(k))), int(math.ceil(w / float(k)))
     ph, pw = hc * k - h, wc * k - w
     padded = np.pad(mask, ((0, ph), (0, pw)), mode="constant", constant_values=False) if (ph or pw) else mask
-    return padded.reshape(hc, k, wc, k).any(axis=(1, 3))
+    return padded.reshape(hc, k, wc, k).all(axis=(1, 3))
 
 
-def _relax_coarse_nbrs(cmask: np.ndarray, dist_c: np.ndarray, pq: list, cr: int, cc: int, d: float):
-    hc, wc = cmask.shape
-    for dr, dc, cost in _NBRS_8:
-        nr, nc = cr + dr, cc + dc
-        if not (0 <= nr < hc and 0 <= nc < wc and cmask[nr, nc]):
-            continue
-        if dr != 0 and dc != 0 and not (cmask[cr + dr, cc] and cmask[cr, cc + dc]):
-            continue
-        nd = d + cost
-        if nd < dist_c[nr, nc] - 1e-9:
-            dist_c[nr, nc] = nd
-            heapq.heappush(pq, (nd, nr, nc))
+def _seed_flat_pq(m: bytearray, dist: list, h: int, w: int, w1: int, seeds: list) -> list:
+    pq = []
+    for d0, sr, sc in seeds:
+        if 0 <= sr < h and 0 <= sc < w:
+            si = (sr + 1) * w1 + (sc + 1)
+            if m[si] and d0 < dist[si]:
+                dist[si] = d0
+                heapq.heappush(pq, (d0, si))
+    return pq
 
 
-def downsample_dijkstra_grid(mask: np.ndarray, start_rc: tuple, res: float, coarse_res: float = 0.05) -> np.ndarray:
-    """Run full-map 8-connected Dijkstra on a coarse pooled grid and upsample distances (in cells)."""
-    h, w = mask.shape
-    k = max(1, int(round(float(coarse_res) / max(1e-4, float(res)))))
-    cmask = _pool_mask_any(mask, k)
-    hc, wc = cmask.shape
-    sr = min(hc - 1, max(0, int(round(start_rc[0] / float(k)))))
-    sc = min(wc - 1, max(0, int(round(start_rc[1] / float(k)))))
-    rows, cols = np.where(cmask)
-    if len(rows) == 0:
-        return np.full((h, w), np.inf, dtype=np.float64)
-    if not cmask[sr, sc]:
-        idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
-        sr, sc = int(rows[idx]), int(cols[idx])
-    dist_c = np.full((hc, wc), np.inf, dtype=np.float64)
-    dist_c[sr, sc] = 0.0
-    pq = [(0.0, sr, sc)]
+def _flat_dijkstra_8(mask_2d: np.ndarray, seeds: list, targets: set = None) -> np.ndarray:
+    """Fast 8-connected Dijkstra on a 2D bool mask using a 1-cell False-padded flat bytearray."""
+    h, w = mask_2d.shape
+    w1 = w + 2
+    padded = np.zeros((h + 2, w1), dtype=np.uint8)
+    padded[1 : h + 1, 1 : w + 1] = mask_2d
+    m = bytearray(padded.ravel())
+    dist = [float("inf")] * ((h + 2) * w1)
+    pq = _seed_flat_pq(m, dist, h, w, w1, seeds)
+    rem = None
+    if targets:
+        rem = {(tr + 1) * w1 + (tc + 1) for tr, tc in targets if 0 <= tr < h and 0 <= tc < w and m[(tr + 1) * w1 + (tc + 1)]}
+        if not rem:
+            return np.full((h, w), np.inf, dtype=np.float64)
+    nbrs = (
+        (-w1, 0, 0, 1.0), (w1, 0, 0, 1.0), (-1, 0, 0, 1.0), (1, 0, 0, 1.0),
+        (-w1 - 1, -w1, -1, _RT2), (-w1 + 1, -w1, 1, _RT2),
+        (w1 - 1, w1, -1, _RT2), (w1 + 1, w1, 1, _RT2),
+    )
+    _run_flat_heap(m, dist, pq, rem, nbrs)
+    return np.array(dist, dtype=np.float64).reshape(h + 2, w1)[1 : h + 1, 1 : w + 1].copy()
+
+
+def _run_flat_heap(m: bytearray, dist: list, pq: list, rem, nbrs: tuple) -> None:
+    heappop, heappush = heapq.heappop, heapq.heappush
     while pq:
-        d, cr, cc = heapq.heappop(pq)
-        if d <= dist_c[cr, cc] + 1e-9:
-            _relax_coarse_nbrs(cmask, dist_c, pq, cr, cc, d)
-    up = np.repeat(np.repeat(dist_c, k, axis=0), k, axis=1)[:h, :w] * float(k)
-    return np.where(mask, up, np.inf)
+        d, idx = heappop(pq)
+        if d > dist[idx] + 1e-9:
+            continue
+        if rem is not None:
+            rem.discard(idx)
+            if not rem:
+                return
+        for didx, c1, c2, step in nbrs:
+            ni = idx + didx
+            if m[ni] and (c1 == 0 or (m[idx + c1] and m[idx + c2])):
+                nd = d + step
+                if nd < dist[ni] - 1e-9:
+                    dist[ni] = nd
+                    heappush(pq, (nd, ni))
+
+
+def _push_bfs_4(q: deque, vis: set, sub_mask: np.ndarray, d: int, cr: int, cc: int, sh: int, sw: int) -> None:
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        nr, nc = cr + dr, cc + dc
+        if 0 <= nr < sh and 0 <= nc < sw and sub_mask[nr, nc] and (nr, nc) not in vis:
+            vis.add((nr, nc))
+            q.append((d + 1, nr, nc))
+
+
+def _seed_coarse_from_fine(sub_mask: np.ndarray, cmask: np.ndarray, s_local: tuple, k: int) -> list:
+    sr, sc = s_local
+    if cmask[sr // k, sc // k]:
+        return [(0.0, sr // k, sc // k)]
+    sh, sw = sub_mask.shape
+    max_d, q, vis, found = 3 * k, deque([(0, sr, sc)]), {(sr, sc)}, {}
+    while q:
+        d, cr, cc = q.popleft()
+        key = (cr // k, cc // k)
+        if cmask[key]:
+            found.setdefault(key, d / float(k))
+            continue
+        if d < max_d:
+            _push_bfs_4(q, vis, sub_mask, d, cr, cc, sh, sw)
+    return [(val, kr, kc) for (kr, kc), val in found.items()]
+
+
+def _coarse_targets_for(sub_mask: np.ndarray, cmask: np.ndarray, local_targets, k: int):
+    if not local_targets:
+        return None
+    sh, sw = sub_mask.shape
+    out = set()
+    for tr, tc in local_targets:
+        if 0 <= tr < sh and 0 <= tc < sw and sub_mask[tr, tc]:
+            for _d, kr, kc in _seed_coarse_from_fine(sub_mask, cmask, (tr, tc), k):
+                out.add((kr, kc))
+    return out or None
+
+
+def _propagate_boundary_dists(up: np.ndarray, sub_mask: np.ndarray, steps: int) -> np.ndarray:
+    cur = np.where(sub_mask, up, np.inf)
+    for _ in range(steps):
+        p = np.pad(cur, 1, constant_values=np.inf)
+        nd = np.minimum(cur, np.minimum(np.minimum(p[:-2, 1:-1], p[2:, 1:-1]), np.minimum(p[1:-1, :-2], p[1:-1, 2:])) + 1.0)
+        nxt = np.where(sub_mask, nd, np.inf)
+        if np.array_equal(nxt, cur):
+            break
+        cur = nxt
+    return cur
+
+
+def _snap_start_in_mask(mask: np.ndarray, start_rc: tuple):
+    h, w = mask.shape
+    sr, sc = int(round(start_rc[0])), int(round(start_rc[1]))
+    if 0 <= sr < h and 0 <= sc < w and mask[sr, sc]:
+        return (sr, sc)
+    rows, cols = np.where(mask)
+    if len(rows) == 0:
+        return None
+    idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
+    return (int(rows[idx]), int(cols[idx]))
+
+
+def downsample_dijkstra_grid(
+    mask: np.ndarray, start_rc: tuple, res: float, coarse_res: float = 0.05,
+    bound_box: tuple = None, targets: set = None,
+) -> np.ndarray:
+    """Barrier-safe coarse (.all()-pooled) 8-connected Dijkstra with fine boundary propagation."""
+    h, w = mask.shape
+    out = np.full((h, w), np.inf, dtype=np.float64)
+    s = _snap_start_in_mask(mask, start_rc)
+    if s is None:
+        return out
+    r_lo, r_hi, c_lo, c_hi = bound_box if bound_box is not None else (0, h - 1, 0, w - 1)
+    r_lo, r_hi, c_lo, c_hi = max(0, min(r_lo, s[0])), min(h - 1, max(r_hi, s[0])), max(0, min(c_lo, s[1])), min(w - 1, max(c_hi, s[1]))
+    sub_mask = mask[r_lo : r_hi + 1, c_lo : c_hi + 1]
+    s_loc = (s[0] - r_lo, s[1] - c_lo)
+    loc_t = {(tr - r_lo, tc - c_lo) for tr, tc in targets if r_lo <= tr <= r_hi and c_lo <= tc <= c_hi} if targets else None
+    k = max(1, int(round(float(coarse_res) / max(1e-4, float(res)))))
+    if k <= 1:
+        out[r_lo : r_hi + 1, c_lo : c_hi + 1] = _flat_dijkstra_8(sub_mask, [(0.0, s_loc[0], s_loc[1])], targets=loc_t)
+        return out
+    cmask = _pool_mask_all(sub_mask, k)
+    seeds = _seed_coarse_from_fine(sub_mask, cmask, s_loc, k)
+    if not seeds:
+        out[r_lo : r_hi + 1, c_lo : c_hi + 1] = _flat_dijkstra_8(sub_mask, [(0.0, s_loc[0], s_loc[1])], targets=loc_t)
+        return out
+    dist_c = _flat_dijkstra_8(cmask, seeds, targets=_coarse_targets_for(sub_mask, cmask, loc_t, k))
+    sh, sw = sub_mask.shape
+    up = np.repeat(np.repeat(dist_c, k, axis=0), k, axis=1)[:sh, :sw] * float(k)
+    if sub_mask[s_loc]:
+        up[s_loc] = 0.0
+    out[r_lo : r_hi + 1, c_lo : c_hi + 1] = _propagate_boundary_dists(up, sub_mask, 3 * k)
+    return out

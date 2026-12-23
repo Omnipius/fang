@@ -56,7 +56,7 @@ def _empty_plan() -> dict:
         "zone_plans": [],
         "segments": [],
         "stats": {
-            "waypoint_count": 0, "edge_waypoint_count": 0,
+            "waypoint_count": 0, "edge_waypoint_count": 0, "diversion_turns": 0,
             "est_length_m": 0.0, "cleanable_area_m2": 0.0, "zone_count": 0,
         },
     }
@@ -177,7 +177,7 @@ def _order_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc
     rem, floops = list(raw_floops), []
     while rem:
         ft = {(min(h - 1, max(0, int(round(pt[0])))), min(w - 1, max(0, int(round(pt[1]))))) for fl in rem for pt in fl[:-1]}
-        dmap = _dijkstra_dist_map(edge_safe, cur_rc, bound_box=z_roi, targets={p for p in ft if edge_safe[p]} or None)
+        dmap = _dijkstra_dist_map(edge_safe, cur_rc, bound_box=z_roi, targets={p for p in ft if edge_safe[p]} or None, res=ctx["res"])
         best_fi = min(range(len(rem)), key=lambda fi: min(_floop_pt_dist(dmap, pt, cur_rc, h, w) for pt in rem[fi][:-1]))
         clean_fl = _snap_floop_pts(_rotate_closed_loop(rem.pop(best_fi), cur_rc, dist_map=dmap), z, ctx)
         if len(clean_fl) >= 4:
@@ -189,10 +189,16 @@ def _order_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc
 def _compute_pocket_nav(perimeter_pass: bool, edge_cleanable: np.ndarray, cleanable: np.ndarray, lane_spacing_m: float, res: float) -> np.ndarray:
     if not (perimeter_pass and np.any(edge_cleanable)):
         return cleanable
+    inset = max(3, int(round(lane_spacing_m / res)) - 1)
     h, w = edge_cleanable.shape
-    ec_obs = ~edge_cleanable
+    er, ec = np.where(edge_cleanable)
+    pad = inset + 2
+    r0, r1 = max(0, int(er.min()) - pad), min(h, int(er.max()) + pad + 1)
+    c0, c1 = max(0, int(ec.min()) - pad), min(w, int(ec.max()) + pad + 1)
+    ec_obs = ~edge_cleanable[r0:r1, c0:c1]
+    sh, sw = ec_obs.shape
     ext_obs = np.zeros_like(ec_obs, dtype=bool)
-    border = (np.arange(h)[:, None] == 0) | (np.arange(h)[:, None] == h - 1) | (np.arange(w)[None, :] == 0) | (np.arange(w)[None, :] == w - 1)
+    border = (np.arange(sh)[:, None] == 0) | (np.arange(sh)[:, None] == sh - 1) | (np.arange(sw)[None, :] == 0) | (np.arange(sw)[None, :] == sw - 1)
     by, bx = np.where(ec_obs & border)
     if len(by) > 0:
         q = deque(zip(by.tolist(), bx.tolist()))
@@ -201,10 +207,12 @@ def _compute_pocket_nav(perimeter_pass: bool, edge_cleanable: np.ndarray, cleana
             cr, cc = q.popleft()
             for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
                 nr, nc = cr + dr, cc + dc
-                if 0 <= nr < h and 0 <= nc < w and ec_obs[nr, nc] and not ext_obs[nr, nc]:
+                if 0 <= nr < sh and 0 <= nc < sw and ec_obs[nr, nc] and not ext_obs[nr, nc]:
                     ext_obs[nr, nc] = True
                     q.append((nr, nc))
-    return cleanable & _box_erosion(~ext_obs, max(3, int(round(lane_spacing_m / res)) - 1))
+    out = np.zeros_like(cleanable, dtype=bool)
+    out[r0:r1, c0:c1] = cleanable[r0:r1, c0:c1] & _box_erosion(~ext_obs, inset)
+    return out
 
 
 def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict, ref_xy: tuple = None) -> list:
@@ -293,7 +301,7 @@ def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanab
     if leg_probes:
         ordered_runs.extend(leg_probes)
     ctx["has_leg_probes"] = bool(leg_probes)
-    sweep_info = {"angle_deg": chosen["angle_deg"], "num_runs": chosen["num_runs"] + len(pocket_runs) + len(leg_probes), "u_turns": chosen["u_turns"] + len(pocket_runs) + len(leg_probes), "leg_probe_count": len(leg_probes), "subzone_count": int(chosen.get("subzone_count", 1))}
+    sweep_info = {"angle_deg": chosen["angle_deg"], "num_runs": chosen["num_runs"] + len(pocket_runs) + len(leg_probes), "u_turns": chosen["u_turns"] + len(pocket_runs) + len(leg_probes), "diversion_turns": int(chosen.get("diversion_turns", 0)), "leg_probe_count": len(leg_probes), "subzone_count": int(chosen.get("subzone_count", 1))}
     z_stripe_pts = _build_stripe_pts(ordered_runs, z, ctx)
     return z_stripe_pts, sweep_info, (z_stripe_pts[-1][:2] if z_stripe_pts else cur_rc)
 
@@ -336,6 +344,7 @@ def _build_single_zone(z: dict, state: dict, ctx: dict, next_rc=None):
     state["stripe_wps_all"].extend(stripe_world)
     state["total_runs"] += int(sweep_info["num_runs"])
     state["total_turns"] += int(sweep_info["u_turns"])
+    state["total_diversion_turns"] += int(sweep_info.get("diversion_turns", 0))
     state["total_furniture_loops"] += len(floop_world)
     all_edge = edge_world + [wp for fl in floop_world for wp in fl]
     return {
@@ -437,8 +446,8 @@ def plan_coverage(
     ]
     state = {
         "segments": [], "stripe_wps_all": [], "edge_count_all": 0, "total_runs": 0, "total_turns": 0,
-        "total_furniture_loops": 0, "total_cleanable_cells": 0, "est_len": 0.0, "transit_len": 0.0,
-        "prev_rc": None, "cur_rc": ctx["start_rc"],
+        "total_diversion_turns": 0, "total_furniture_loops": 0, "total_cleanable_cells": 0,
+        "est_len": 0.0, "transit_len": 0.0, "prev_rc": None, "cur_rc": ctx["start_rc"],
     }
     zone_plans = [
         zp for i, (z, _rep) in enumerate(active)
@@ -455,6 +464,7 @@ def plan_coverage(
             "furniture_loop_count": state["total_furniture_loops"],
             "total_runs": state["total_runs"],
             "total_turns": state["total_turns"],
+            "diversion_turns": state["total_diversion_turns"],
             "leg_probe_runs": sum(zp.get("leg_probe_count", 0) for zp in zone_plans),
             "est_length_m": round(state["est_len"], 2),
             "transit_length_m": round(state["transit_len"], 2),

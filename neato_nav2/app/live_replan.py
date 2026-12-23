@@ -199,27 +199,43 @@ def filter_uncleaned_edge_arcs(
     return _greedy_order_sequences(kept, cur_xy)
 
 
+def _reinsert_mid_rotates(drives: list) -> list:
+    out, prev_yaw = [dict(drives[0])], None
+    for idx in range(1, len(drives)):
+        prev, cur = drives[idx - 1], drives[idx]
+        dx, dy = float(cur["x"]) - float(prev["x"]), float(cur["y"]) - float(prev["y"])
+        if math.hypot(dx, dy) < 0.08:
+            out.append({**cur, "yaw": prev_yaw if prev_yaw is not None else cur.get("yaw", 0.0)})
+            continue
+        seg_yaw = round(math.atan2(dy, dx), 3)
+        if prev_yaw is None:
+            for w in out:
+                w["yaw"] = seg_yaw
+        elif abs((seg_yaw - prev_yaw + math.pi) % (2.0 * math.pi) - math.pi) > math.radians(20.0):
+            out.append({
+                "x": prev["x"], "y": prev["y"], "yaw": seg_yaw,
+                "zone_id": cur.get("zone_id"), "zone_name": cur.get("zone_name"),
+                "phase": "stripe_turn", "action": "rotate",
+            })
+        out.append({**cur, "yaw": seg_yaw})
+        prev_yaw = seg_yaw
+    return out
+
+
 def _orient_stripe_run(run: list, cur_xy: tuple) -> list:
-    """Strip stale leading stripe_turn rotate and orient run from its nearest endpoint."""
+    """Strip stale leading/trailing rotates, preserve mid-run rotates, and orient from nearest end."""
     while run and run[0].get("action") == "rotate":
         run = run[1:]
+    while run and run[-1].get("action") == "rotate":
+        run = run[:-1]
     drives = [w for w in run if w.get("action", "drive") == "drive"]
     if len(drives) < 2:
-        return run
+        return list(run)
     d_start = math.hypot(float(drives[0]["x"]) - cur_xy[0], float(drives[0]["y"]) - cur_xy[1])
     d_end = math.hypot(float(drives[-1]["x"]) - cur_xy[0], float(drives[-1]["y"]) - cur_xy[1])
     if d_end + 0.15 < d_start:
-        rev = list(reversed(drives))
-        out = []
-        for i, wp in enumerate(rev):
-            nw = dict(wp)
-            if i + 1 < len(rev):
-                nw["yaw"] = round(math.atan2(float(rev[i + 1]["y"]) - float(wp["y"]), float(rev[i + 1]["x"]) - float(wp["x"])), 3)
-            elif i > 0:
-                nw["yaw"] = out[-1]["yaw"]
-            out.append(nw)
-        return out
-    return drives
+        return _reinsert_mid_rotates(list(reversed(drives)))
+    return list(run)
 
 
 def filter_uncleaned_stripes(

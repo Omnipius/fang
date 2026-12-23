@@ -56,9 +56,18 @@ def _pair_dist_m(dm_edge: np.ndarray, dm_leg: np.ndarray, src_rc: tuple, dst_rc:
     return 1e6 + math.hypot(dst_rc[0] - src_rc[0], dst_rc[1] - src_rc[1]) * res
 
 
+def _row_targets(i: int, reps: list, mask: np.ndarray, skip_flags: list = None):
+    pts = {
+        reps[j] for j in range(len(reps))
+        if j != i and (skip_flags is None or not skip_flags[j]) and mask[reps[j]]
+    }
+    return pts or None
+
+
 def _zone_dist_row(i: int, reps: list, leg_only: list, edge_safe: np.ndarray, safe_leg: np.ndarray, res: float) -> list:
-    dmi_edge = _dijkstra_dist_map(edge_safe, reps[i], res=res)
-    dmi_leg = _dijkstra_dist_map(safe_leg, reps[i], res=res) if (any(leg_only) or leg_only[i]) else None
+    dmi_edge = None if leg_only[i] else _dijkstra_dist_map(edge_safe, reps[i], targets=_row_targets(i, reps, edge_safe, leg_only), res=res)
+    need_leg = any(leg_only) or leg_only[i]
+    dmi_leg = _dijkstra_dist_map(safe_leg, reps[i], targets=_row_targets(i, reps, safe_leg), res=res) if need_leg else None
     return [
         0.0 if i == j else _pair_dist_m(dmi_edge, dmi_leg, reps[i], reps[j], leg_only[i] or leg_only[j], res)
         for j in range(len(reps))

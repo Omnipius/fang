@@ -17,12 +17,14 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from coverage_planner import plan_coverage
+from grid_ops import downsample_dijkstra_grid
+from live_replan import _orient_stripe_run
 from planner.edge_planner import _annotate_edge_corners, _start_closed_loop_mid_edge
 from planner.grid_routing import _line_clear_on_mask
 from planner.plan_builder import _emit_stripe_segments
 from planner.pocket_planner import _plan_leg_maze_probes
 from planner.ring_cleaner import _extract_edge_loops
-from planner.stripe_planner import _choose_min_turn_stripes, _compute_lane_v_vals
+from planner.stripe_planner import _choose_min_turn_stripes, _compute_lane_v_vals, count_diversion_turns
 from planner.sweep_subdivider import _held_karp_subzone_order, _routed_jump_cells, _structural_split_mask, _subzone_dmap, plan_subdivided_stripes
 from planner.zone_order import order_zones_optimal
 
@@ -246,31 +248,110 @@ class PlanCleanlinessTests(unittest.TestCase):
         self.assertEqual(len(_compute_lane_v_vals(0.0, 11.4, lane_step=12)), 1)
         self.assertEqual(len(_compute_lane_v_vals(0.0, 16.0, lane_step=12)), 2)
 
-        # 3. _structural_split_mask plugs enclosed interior holes, NOT wall-adjacent perimeter legs.
+        # 3. _structural_split_mask plugs enclosed interior holes, NOT bbox-edge notches.
         sc = np.zeros((60, 60), dtype=bool)
         sc[10:50, 10:50] = True
         sc[26:32, 26:32] = False  # enclosed interior hole
+        sc[10:14, 10:12] = False  # notch touching sc bbox edge
         sw = np.zeros((60, 60), dtype=bool)
         sw[4:56, 4:56] = True
         lb = np.zeros((60, 60), dtype=bool)
         lb[26:32, 26:32] = True
-        lb[10:14, 6:12] = True    # touches perimeter exterior
+        lb[10:14, 10:12] = True
         sm = _structural_split_mask(sc, lb, sw, res=0.02)
         self.assertTrue(bool(sm[29, 29]))
-        self.assertFalse(bool(sm[12, 8]))
+        self.assertFalse(bool(sm[12, 11]))
 
-        # 4. zone_order falls back to safe_leg when a zone has no edge_safe cells.
-        edge_safe = np.zeros((60, 80), dtype=bool)
-        edge_safe[10:50, 5:35] = True
-        safe_leg = np.zeros((60, 80), dtype=bool)
-        safe_leg[10:50, 5:75] = True
+        # 4. zone_order falls back to safe_leg for a middle leg_only zone between two edge_safe zones.
+        edge_safe = np.zeros((60, 110), dtype=bool)
+        edge_safe[10:50, 5:30] = True
+        edge_safe[10:50, 75:105] = True
+        safe_leg = np.zeros((60, 110), dtype=bool)
+        safe_leg[10:50, 5:105] = True
         zs = [
-            {"id": "a", "name": "A", "polygon": [[0.2, 0.2], [1.6, 0.2], [1.6, 2.2], [0.2, 2.2]]},
-            {"id": "b", "name": "B", "polygon": [[2.0, 0.2], [3.6, 0.2], [3.6, 2.2], [2.0, 2.2]]},
+            {"id": "a", "name": "A", "polygon": [[0.2, 0.2], [1.5, 0.2], [1.5, 2.2], [0.2, 2.2]]},
+            {"id": "c", "name": "C", "polygon": [[3.75, 0.2], [5.25, 0.2], [5.25, 2.2], [3.75, 2.2]]},
+            {"id": "mid", "name": "Mid", "polygon": [[1.7, 0.2], [3.55, 0.2], [3.55, 2.2], [1.7, 2.2]]},
         ]
-        ctx = {"h": 60, "w": 80, "res": 0.05, "ox": 0.0, "oy": 0.0, "alcove_by_zid": {}, "zone_masks": {}}
+        ctx = {"h": 60, "w": 110, "res": 0.05, "ox": 0.0, "oy": 0.0, "alcove_by_zid": {}, "zone_masks": {}}
         ordered, _reps = order_zones_optimal(zs, edge_safe, safe_leg, ctx, start_rc=(30, 15))
-        self.assertEqual([z["id"] for z in ordered], ["a", "b"])
+        self.assertEqual([z["id"] for z in ordered], ["a", "mid", "c"])
+
+    def test_downsample_dijkstra_does_not_bridge_thin_barrier_at_1cm(self):
+        import math
+        from planner.grid_routing import _dijkstra_dist_map
+        m = np.ones((100, 100), dtype=bool)
+        m[:, 49:51] = False  # 2 cm solid wall at 1 cm/px
+        dist = downsample_dijkstra_grid(m, (50, 20), res=0.01)
+        self.assertTrue(math.isfinite(float(dist[50, 40])))
+        self.assertFalse(math.isfinite(float(dist[50, 60])))
+        self.assertFalse(math.isfinite(float(dist[20, 80])))
+
+        # Narrow 2 px doorway straddling coarse boundary must remain reachable via fine fallback.
+        sq = np.zeros((40, 40), dtype=bool)
+        sq[5:35, 2:19] = True
+        sq[5:35, 21:38] = True
+        sq[19:21, 18:22] = True  # 2-px doorway straddling row 20 (k=2 at res=0.02)
+        d_sq = _dijkstra_dist_map(sq, (20, 10), bound_box=None, targets={(20, 30)}, res=0.02)
+        self.assertTrue(math.isfinite(float(d_sq[20, 30])))
+
+        # Fine-only bridge of length 3*k (6 cells at k=2) must have zero interior inf holes.
+        br = np.zeros((20, 20), dtype=bool)
+        br[0:2, 0:2] = True
+        br[0, 0:7] = True
+        br[0:2, 6:8] = True
+        d_br = downsample_dijkstra_grid(br, (0, 0), res=0.02)
+        self.assertTrue(all(math.isfinite(float(d_br[0, c])) for c in range(7)))
+
+    def test_orient_stripe_run_preserves_mid_run_rotates(self):
+        run = [
+            {"x": 0.0, "y": 0.0, "yaw": 0.0, "phase": "stripe_turn", "action": "rotate", "zone_id": "z", "zone_name": "Z"},
+            {"x": 0.0, "y": 0.0, "yaw": 0.0, "phase": "stripe", "action": "drive", "zone_id": "z", "zone_name": "Z"},
+            {"x": 0.5, "y": 0.0, "yaw": 0.0, "phase": "stripe", "action": "drive", "zone_id": "z", "zone_name": "Z"},
+            {"x": 0.5, "y": 0.0, "yaw": 0.78, "phase": "stripe_turn", "action": "rotate", "zone_id": "z", "zone_name": "Z"},
+            {"x": 0.8, "y": 0.3, "yaw": 0.78, "phase": "stripe", "action": "drive", "zone_id": "z", "zone_name": "Z"},
+            {"x": 1.3, "y": 0.3, "yaw": 0.0, "phase": "stripe_turn", "action": "rotate", "zone_id": "z", "zone_name": "Z"},
+            {"x": 1.3, "y": 0.3, "yaw": 0.0, "phase": "stripe", "action": "drive", "zone_id": "z", "zone_name": "Z"},
+            {"x": 1.3, "y": 0.3, "yaw": 1.57, "phase": "stripe_turn", "action": "rotate", "zone_id": "z", "zone_name": "Z"},
+        ]
+        fwd = _orient_stripe_run(run, (0.0, 0.0))
+        self.assertEqual(fwd[0]["action"], "drive")
+        self.assertEqual(fwd[-1]["action"], "drive")
+        self.assertEqual(sum(1 for w in fwd if w["action"] == "rotate"), 2)
+
+        rev = _orient_stripe_run(run, (1.4, 0.3))
+        self.assertEqual(rev[0]["action"], "drive")
+        self.assertEqual(rev[-1]["action"], "drive")
+        self.assertAlmostEqual(rev[0]["x"], 1.3, places=2)
+        self.assertAlmostEqual(abs(rev[0]["yaw"]), 3.142, places=2)
+        self.assertGreaterEqual(sum(1 for w in rev if w["action"] == "rotate"), 2)
+
+        # Reversed run starting with a < 0.08 m step still backfills leading yaw accurately.
+        short_lead = [
+            {"x": 0.50, "y": 0.30, "yaw": 0.0, "phase": "stripe", "action": "drive", "zone_id": "z", "zone_name": "Z"},
+            {"x": 1.25, "y": 0.30, "yaw": 0.0, "phase": "stripe", "action": "drive", "zone_id": "z", "zone_name": "Z"},
+            {"x": 1.30, "y": 0.30, "yaw": 0.0, "phase": "stripe", "action": "drive", "zone_id": "z", "zone_name": "Z"},
+        ]
+        rev_s = _orient_stripe_run(short_lead, (1.40, 0.30))
+        self.assertAlmostEqual(abs(rev_s[0]["yaw"]), 3.142, places=2)
+        self.assertAlmostEqual(abs(rev_s[1]["yaw"]), 3.142, places=2)
+
+    def test_diversion_turns_counted_on_bridged_runs(self):
+        self.assertEqual(count_diversion_turns([((0.0, 0.0), (0.0, 20.0))]), 0)
+        # Duplicate consecutive vertices must never count as phantom 90-deg turns.
+        self.assertEqual(count_diversion_turns([((0.0, 10.0), (0.0, 0.0), (0.0, 0.0), (0.0, -10.0))]), 0)
+        self.assertEqual(count_diversion_turns([((0.0, 0.0), (0.0, 10.0), (6.0, 15.0), (0.0, 20.0), (0.0, 30.0))]), 3)
+        with tempfile.TemporaryDirectory() as td:
+            h, w = 80, 80
+            nav = np.full((h, w), 205, dtype=np.uint8)
+            nav[10:70, 10:70] = 254
+            nav[9, 10:70] = nav[70, 10:70] = nav[10:70, 9] = nav[10:70, 70] = 0
+            p_nav = os.path.join(td, "map.pgm")
+            Image.fromarray(nav, "L").save(p_nav, format="PPM")
+            meta = {"resolution": 0.02, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
+            zones = [{"id": "r1", "name": "Room", "polygon": [[0.2, 0.2], [1.4, 0.2], [1.4, 1.4], [0.2, 1.4]]}]
+            plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
+            self.assertEqual(plan["stats"]["diversion_turns"], 0)
 
     def test_subzone_dmap_fast_fallback_and_routed_jump_cells(self):
         import math

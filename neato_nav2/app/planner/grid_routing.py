@@ -17,6 +17,7 @@ from grid_ops import (
     distance_transform_m as _distance_transform_m,
     downsample_dijkstra_grid as _downsample_dijkstra_grid,
     erode_8 as _erode8,
+    _flat_dijkstra_8,
 )
 
 NEATO_FRONT_X = 0.1525
@@ -112,15 +113,13 @@ def _can_step_8(mask: np.ndarray, cr: int, cc: int, dr: int, dc: int) -> bool:
     return bool(mask[cr + dr, cc] and mask[cr, cc + dc])
 
 
-def _dijkstra_relax(mask: np.ndarray, dist: np.ndarray, pq: list, cr: int, cc: int, d: float, box: tuple):
-    r_lo, r_hi, c_lo, c_hi = box
-    for dr, dc, cost in _NBRS_8:
-        nr, nc = cr + dr, cc + dc
-        if r_lo <= nr <= r_hi and c_lo <= nc <= c_hi and mask[nr, nc] and _can_step_8(mask, cr, cc, dr, dc):
-            nd = d + cost
-            if nd < dist[nr, nc] - 1e-9:
-                dist[nr, nc] = nd
-                heapq.heappush(pq, (nd, nr, nc))
+def _try_coarse_dist(mask: np.ndarray, start_rc: tuple, bound_box, targets, r_f: float):
+    if bound_box is not None and not targets:
+        return None
+    dist = _downsample_dijkstra_grid(mask, start_rc, r_f, bound_box=bound_box, targets=targets)
+    if not targets or all(math.isfinite(float(dist[pt])) for pt in targets):
+        return dist
+    return None
 
 
 def _dijkstra_dist_map(
@@ -130,28 +129,20 @@ def _dijkstra_dist_map(
     targets: set = None,
     res: float = 0.05,
 ) -> np.ndarray:
-    """8-connected Euclidean grid distance field from start_rc on mask, optionally clipped to ROI and target set."""
-    if bound_box is None and targets is None and float(res) < 0.04:
-        return _downsample_dijkstra_grid(mask, start_rc, float(res))
+    """8-connected Euclidean grid distance field from start_rc on mask, using barrier-safe coarse accel."""
+    if float(res) < 0.04:
+        coarse = _try_coarse_dist(mask, start_rc, bound_box, targets, float(res))
+        if coarse is not None:
+            return coarse
     h, w = mask.shape
     dist = np.full((h, w), np.inf, dtype=np.float64)
     s = _nearest_true_rc(mask, start_rc)
     if s is None:
         return dist
     r_lo, r_hi, c_lo, c_hi = bound_box if bound_box is not None else (0, h - 1, 0, w - 1)
-    box = (min(r_lo, s[0]), max(r_hi, s[0]), min(c_lo, s[1]), max(c_hi, s[1]))
-    rem_targets = set(targets) if targets else None
-    dist[s] = 0.0
-    pq = [(0.0, s[0], s[1])]
-    while pq:
-        d, cr, cc = heapq.heappop(pq)
-        if d > dist[cr, cc] + 1e-9:
-            continue
-        if rem_targets is not None:
-            rem_targets.discard((cr, cc))
-            if not rem_targets:
-                break
-        _dijkstra_relax(mask, dist, pq, cr, cc, d, box)
+    r_lo, r_hi, c_lo, c_hi = max(0, min(r_lo, s[0])), min(h - 1, max(r_hi, s[0])), max(0, min(c_lo, s[1])), min(w - 1, max(c_hi, s[1]))
+    loc_t = {(tr - r_lo, tc - c_lo) for tr, tc in targets if r_lo <= tr <= r_hi and c_lo <= tc <= c_hi} if targets else None
+    dist[r_lo : r_hi + 1, c_lo : c_hi + 1] = _flat_dijkstra_8(mask[r_lo : r_hi + 1, c_lo : c_hi + 1], [(0.0, s[0] - r_lo, s[1] - c_lo)], targets=loc_t)
     return dist
 
 
