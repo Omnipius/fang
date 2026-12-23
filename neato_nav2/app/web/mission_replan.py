@@ -249,13 +249,15 @@ class MissionReplanMixin:
     def _maybe_replan_stripes_live(
         self, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int,
         c_xy: tuple, tracker, zone_plans: list, z_idx: int, step_done: int,
-        filter_floops_fn=None,
+        filter_floops_fn=None, reject_fn=None,
     ):
         new_zp = self._replan_single_zone(zid, c_xy)
         if not new_zp:
             return None, [], cur_env_ver
         rem_stripes = filter_uncleaned_stripes(new_zp.get("stripe_waypoints") or [], tracker, c_xy)
         new_floops = self._collect_replan_floops(new_zp, tracker, c_xy, cleaned_thresh=0.55, filter_floops_fn=filter_floops_fn)
+        if reject_fn is not None and reject_fn(rem_stripes, new_floops):
+            return None, [], cur_env_ver
         kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
         new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([rem_stripes], "stripe", zid)
         new_zp["_planned_env_ver"] = int(cur_env_ver)

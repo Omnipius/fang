@@ -7,7 +7,7 @@ import math
 import time
 
 from diagnostics import summarize_run_motion
-from live_replan import zone_has_newly_opened_floor
+from live_replan import filter_uncleaned_stripes, zone_has_newly_opened_floor
 from web.config import ADDON_VERSION, LIVE_ENV_PGM, MAP_PGM
 from web.mission_phases import _line_start_for_wp
 from web.replan_guard import ReplanGuard
@@ -197,6 +197,14 @@ class MissionStripesMixin:
             return False
         return True
 
+    def _reject_empty_proactive_replan(self, blocked: bool, rem_st, new_fl, stripes: list, idx: int, tracker, pose_xy: tuple, zname: str) -> bool:
+        if blocked or rem_st is None or len(rem_st) > 0 or new_fl:
+            return False
+        if not filter_uncleaned_stripes(stripes[idx:], tracker, pose_xy):
+            return False
+        self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Ignoring empty proactive stripe replan for {zname}; keeping remaining uncleaned stripes")
+        return True
+
     def _maybe_stripe_replan(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly, cur: dict):
         wp = stripes[ctx["idx"]]
         cur_env = int(cur.get("live_env_version") or 0)
@@ -213,6 +221,7 @@ class MissionStripesMixin:
             zid, zname, cur_env, guard.plan_env_ver, pose_xy,
             rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"],
             filter_floops_fn=guard.filter_new_extra_loops,
+            reject_fn=lambda rs_l, nf_l: self._reject_empty_proactive_replan(blocked, rs_l, nf_l, stripes, ctx["idx"], rs["tracker"], pose_xy, zname),
         )
         guard.record_result(cur_env, pose_xy, target_xy, accepted=(rem_st is not None), blocked=blocked)
         if rem_st is None:

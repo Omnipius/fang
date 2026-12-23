@@ -131,16 +131,61 @@ def _should_break_run(wp: dict, last_drive, last_run_id, jump_m: float) -> bool:
     return math.hypot(float(wp["x"]) - float(last_drive["x"]), float(wp["y"]) - float(last_drive["y"])) > jump_m
 
 
+def _swath_sample_counts(tracker, x0: float, y0: float, x1: float, y1: float, half_w: float) -> tuple:
+    dist = math.hypot(x1 - x0, y1 - y0)
+    if dist < 1e-4:
+        return 0, 0
+    tx, ty = (x1 - x0) / dist, (y1 - y0) / dist
+    nx, ny = -ty, tx
+    steps = max(2, int(math.ceil(dist / 0.08)))
+    total = cleaned = 0
+    offsets = (-half_w, -0.5 * half_w, 0.0, 0.5 * half_w, half_w)
+    for k in range(steps + 1):
+        t = k / float(steps)
+        bx, by = x0 + t * (x1 - x0), y0 + t * (y1 - y0)
+        for lat in offsets:
+            r, c = tracker._w2rc(bx + lat * nx, by + lat * ny)
+            if 0 <= r < tracker.h and 0 <= c < tracker.w:
+                total += 1
+                cleaned += int(bool(tracker.grid[r, c]))
+    return cleaned, total
+
+
+def stripe_swath_cleaned_fraction(pts: list, tracker, half_w: float = 0.11) -> float:
+    """Exact fraction of a polyline's brush swath (-half_w..+half_w) already cleaned in tracker.grid."""
+    if tracker is None or not pts:
+        return 0.0
+    if len(pts) == 1:
+        return 1.0 if _point_is_cleaned(tracker, float(pts[0]["x"]), float(pts[0]["y"]), 0) else 0.0
+    total = cleaned = 0
+    for i in range(1, len(pts)):
+        c_seg, t_seg = _swath_sample_counts(
+            tracker,
+            float(pts[i - 1]["x"]), float(pts[i - 1]["y"]),
+            float(pts[i]["x"]), float(pts[i]["y"]),
+            half_w,
+        )
+        cleaned += c_seg
+        total += t_seg
+    return (cleaned / float(total)) if total > 0 else 0.0
+
+
+def _handle_transit_wp(runs: list, cur: list, wp: dict) -> tuple:
+    if cur:
+        runs.append(cur)
+    if wp.get("run_id") is not None:
+        start_wp = {**wp, "phase": "stripe"}
+        return [start_wp], start_wp, wp["run_id"]
+    runs.append([wp])
+    return [], None, None
+
+
 def _split_stripe_runs(stripes: list, jump_m: float = 1.20) -> list:
     runs, cur = [], []
     last_drive = last_run_id = None
     for wp in stripes:
         if wp.get("phase") == "transit_stripe":
-            if cur:
-                runs.append(cur)
-                cur = []
-            runs.append([wp])
-            last_drive = last_run_id = None
+            cur, last_drive, last_run_id = _handle_transit_wp(runs, cur, wp)
             continue
         if _should_break_run(wp, last_drive, last_run_id, jump_m):
             cur = _flush_on_jump(runs, cur)
@@ -238,22 +283,22 @@ def _orient_stripe_run(run: list, cur_xy: tuple) -> list:
     return list(run)
 
 
+def _stripe_run_needs_clean(run: list, tracker, cleaned_thresh: float) -> bool:
+    drives = [w for w in run if w.get("action", "drive") == "drive"]
+    if not drives or any(w.get("phase") == "transit_stripe" for w in run):
+        return False
+    swath_clean = stripe_swath_cleaned_fraction(drives, tracker) >= cleaned_thresh
+    center_clean = segment_cleaned_fraction(drives, tracker, radius_cells=0) >= cleaned_thresh
+    return not (swath_clean and center_clean)
+
+
 def filter_uncleaned_stripes(
-    stripes: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.75
+    stripes: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.85
 ) -> list:
-    """Drop already-cleaned stripe runs and greedily order remaining runs nearest-first."""
+    """Drop already-cleaned stripe runs (exact center & brush swath) and order remaining nearest-first."""
     if not stripes:
         return []
-    runs = _split_stripe_runs(stripes)
-    kept = []
-    for run in runs:
-        drives = [w for w in run if w.get("action", "drive") == "drive"]
-        if not drives:
-            continue
-        if any(w.get("phase") == "transit_stripe" for w in run):
-            continue
-        if segment_cleaned_fraction(drives, tracker) < cleaned_thresh:
-            kept.append(run)
+    kept = [run for run in _split_stripe_runs(stripes) if _stripe_run_needs_clean(run, tracker, cleaned_thresh)]
     ordered = _greedy_order_sequences(kept, cur_xy)
     out = []
     cx, cy = float(cur_xy[0]), float(cur_xy[1])
@@ -320,7 +365,7 @@ def zone_has_newly_opened_floor(
         return False
     try:
         res = float(meta.get("resolution", 0.05))
-        eff_min = area_cells_for_m2(0.01, res, min_cells=4) if min_cells is None else int(min_cells)
+        eff_min = area_cells_for_m2(0.06, res, min_cells=12) if min_cells is None else int(min_cells)
         with open(map_pgm, "rb") as _bfp:
             with Image.open(_bfp) as bim:
                 base_arr = np.array(bim.convert("L"))
