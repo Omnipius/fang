@@ -202,6 +202,112 @@ class TestFurnitureRecognition(unittest.TestCase):
         # Narrow close-range 6 cm deep (max_d=3) tab must NOT be dropped at 2 cm/px (min_proj=4)
         self.assertTrue(keep_thin_wall_comp([(0, 0), (0, 1), (0, 2)], [1, 2, 3], 3, 4, 5.0, True, 0.02))
 
+    def _stamp_rect_legs(self, legs, corners):
+        for r, c in corners:
+            _stamp(legs, r, c, 2)
+
+    def test_satellite_leg_merged_and_same_room_furniture_harmonized(self):
+        nav = _room_nav(240, 280, m=15)
+        legs = np.zeros_like(nav, dtype=bool)
+        self._stamp_rect_legs(legs, ((50, 40), (50, 56), (67, 40), (67, 56)))
+        self._stamp_rect_legs(legs, ((50, 100), (50, 115), (68, 100), (68, 115)))
+        self._stamp_rect_legs(legs, ((50, 160), (50, 176), (67, 160), (67, 176)))
+        _stamp(legs, 47, 158, 2)  # split satellite leg 3 px NW of barstool 3 NW corner
+        self._stamp_rect_legs(legs, ((130, 60), (130, 120), (170, 60), (170, 120)))
+        nav[:, 208:212] = 0
+        self._stamp_rect_legs(legs, ((50, 225), (50, 242), (68, 225), (68, 242)))
+
+        kept, outlines = recognize_legged_furniture(legs, nav, 0.02, close_occ=legs)
+        stools = [o for o in outlines if o["length_m"] < 0.50 and o["corners_px"][0][0] < 200]
+        self.assertEqual(len(stools), 3)
+        self.assertEqual(len({(o["width_m"], o["length_m"]) for o in stools}), 1)
+        self.assertFalse(bool(np.any(kept[47:49, 158:160])))
+        tables = [o for o in outlines if o["length_m"] >= 1.0]
+        self.assertEqual(len(tables), 1)
+        self.assertGreater(tables[0]["width_m"], 0.70)
+        other_room = [o for o in outlines if o["corners_px"][0][0] > 210]
+        self.assertEqual(len(other_room), 1)
+        self.assertNotEqual(other_room[0]["width_m"], stools[0]["width_m"])
+
+    def test_unclaimed_wall_tab_stamped_while_claimed_leg_stays_free(self):
+        from map_furniture_recognition import apply_unclaimed_wall_tabs
+        nav = _room_nav(60, 60, m=10)
+        disp = nav.copy()
+        tabs = np.zeros_like(nav, dtype=bool)
+        tabs[20, 10:12] = True  # unclaimed cabinet tab
+        tabs[40, 10:12] = True  # claimed by leg
+        legs = np.zeros_like(nav, dtype=bool)
+        legs[40, 12] = True
+        apply_unclaimed_wall_tabs(nav, disp, tabs, legs, [])
+        self.assertEqual(int(nav[20, 11]), 0)
+        self.assertEqual(int(nav[40, 11]), 254)
+
+    def test_pro_review_v154_harmonize_and_jitter_guards(self):
+        from map_furniture_fit import wall_dist_8
+        from map_furniture_harmonize import _in_same_room, _cluster_similar_items
+        # 1. Shared 8-conn Chebyshev distance gives d=3 on diagonal stub (matches split_thin_wall_keep)
+        nf = np.ones((8, 8), dtype=bool)
+        nf[0, 0] = nf[0, 1] = nf[1, 0] = False
+        self.assertEqual(int(wall_dist_8(nf, 4)[2, 4]), 3)
+        # 2. _in_same_room must NOT cross a 1-px cardinal or diagonal wall
+        rm = np.ones((40, 40), dtype=bool)
+        rm[:, 20] = False
+        self.assertFalse(_in_same_room((10, 10), (10, 30), rm, 0.02))
+        rm2 = np.ones((40, 40), dtype=bool)
+        for k in range(40):
+            rm2[k, 39 - k] = False
+        self.assertFalse(_in_same_room((5, 5), (35, 35), rm2, 0.02))
+        # 3. No median chaining on [0.35, 0.41, 0.47]
+        def _fake_rect(cx, s):
+            return (0.0, "rect4", [], None, s, s, 0.0, [(10, cx), (10, cx + 10), (20, cx + 10), (20, cx)], [(10, cx)])
+        items = [_fake_rect(5, 0.35), _fake_rect(25, 0.41), _fake_rect(45, 0.47)]
+        groups = _cluster_similar_items(items, np.ones((40, 80), dtype=bool), 0.02)
+        self.assertGreaterEqual(len(groups), 2)
+        # 4. 1-px solid wall prevents cross-wall harmonization
+        nav = _room_nav(120, 160, m=15)
+        nav[:, 80] = 0
+        legs = np.zeros_like(nav, dtype=bool)
+        self._stamp_rect_legs(legs, ((40, 40), (40, 56), (57, 40), (57, 56)))
+        self._stamp_rect_legs(legs, ((40, 100), (40, 118), (58, 100), (58, 118)))
+        _, outlines = recognize_legged_furniture(legs, nav, 0.02, close_occ=legs)
+        self.assertEqual(len(outlines), 2)
+        self.assertNotEqual(outlines[0]["width_m"], outlines[1]["width_m"])
+
+    def test_jittered_rect4_and_satellite_wall_and_neighbor_guards(self):
+        from map_furniture_harmonize import detect_jittered_rect4, refine_satellite_legs
+        from map_furniture_recognition import _on_wall_boundary, _quad_angles_ok, _quad_edges_valid, _seg_clear
+        nav = _room_nav(120, 120, m=10)
+        # 1. detect_jittered_rect4 recovers split corner without stealing a >5 cm neighbor leg
+        nodes = [
+            {"i": 0, "y": 40.0, "x": 40.0, "n": 4, "d": 4, "bar": False, "close": True},
+            {"i": 1, "y": 40.0, "x": 56.0, "n": 4, "d": 4, "bar": False, "close": True},
+            {"i": 2, "y": 56.0, "x": 56.0, "n": 4, "d": 4, "bar": False, "close": True},
+            {"i": 3, "y": 56.0, "x": 40.0, "n": 4, "d": 4, "bar": False, "close": True},
+            {"i": 4, "y": 59.5, "x": 40.0, "n": 4, "d": 4, "bar": False, "close": True},  # neighbor 7 cm away
+        ]
+        used = set()
+        out, absorbed = detect_jittered_rect4(nodes, nav, 0.02, used, _quad_edges_valid, _quad_angles_ok)
+        self.assertEqual(len(out), 1)
+        self.assertNotIn(4, used)
+        self.assertNotIn(4, absorbed)
+        # 2. refine_satellite_legs blocks cross-wall rect3->rect4 upgrade (0-valued 1-px & 2-px wall) and keeps n=6, close=True blob
+        nav_w = _room_nav(120, 120, m=10)
+        nav_w[:, 60] = 0
+        r3_pts = [
+            {"i": 10, "y": 30.0, "x": 58.0, "n": 4, "d": 2, "bar": False, "close": True},
+            {"i": 11, "y": 30.0, "x": 42.0, "n": 4, "d": 4, "bar": False, "close": True},
+            {"i": 12, "y": 46.0, "x": 42.0, "n": 4, "d": 4, "bar": False, "close": True},
+        ]
+        r3_item = (0.0, "rect3", r3_pts, (46.0, 58.0), 0.32, 0.32, 0.0, [(30, 58), (30, 42), (46, 42), (46, 58)], [(30, 58), (30, 42), (46, 42)])
+        cross_wall_node = {"i": 13, "y": 46.0, "x": 63.0, "n": 4, "d": 2, "bar": False, "close": True}
+        cross_wall_splinter = {"i": 15, "y": 46.0, "x": 62.0, "n": 1, "d": 2, "bar": False, "close": False}
+        big_close_blob = {"i": 14, "y": 48.0, "x": 40.0, "n": 6, "d": 4, "bar": False, "close": True}
+        m_list = [r3_item]
+        abs_ids = refine_satellite_legs(m_list, r3_pts + [cross_wall_node, cross_wall_splinter, big_close_blob], {10, 11, 12}, nav_w, nav_w == 254, nav_w == 254, 0.02, _seg_clear, _on_wall_boundary)
+        self.assertEqual(m_list[0][1], "rect3")
+        self.assertNotIn(14, abs_ids)
+        self.assertNotIn(15, abs_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

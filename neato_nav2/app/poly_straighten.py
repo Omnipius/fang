@@ -111,7 +111,7 @@ def _run_dims_straightenable(segs: list, res: float) -> float:
     perps = [s[3] for s in segs]
     perp_span = max(perps) - min(perps)
     is_tiny_step = perp_span <= max(1.2, 0.025 / res)
-    min_along = max(6.0, 0.18 / res) if is_tiny_step else max(10.0, 0.55 / res)
+    min_along = max(4.5, 0.11 / res) if is_tiny_step else max(10.0, 0.55 / res)
     if perp_span < 0.5 or total_along < min_along:
         return -1.0
     if perp_span > max(5.0, 0.105 / res) or (perp_span / max(1e-6, total_along)) > 0.14:
@@ -187,6 +187,19 @@ def _find_hook_end(out: list, i: int, ax: str, max_hook: float, max_dep: float, 
     return None
 
 
+def _hook_snap_ok(out: list, i: int, hit: tuple, ax: str, perp: int, drop: set, edge_axis_fn) -> bool:
+    n = len(out)
+    steps, j, base_p = hit
+    j_next = (j + 1) % n
+    if any((i + k) % n in drop for k in range(1, steps + 3)) or j_next in drop:
+        return False
+    return (
+        abs(out[j][perp] - base_p) <= 0.25
+        and abs(out[j_next][perp] - base_p) <= 0.25
+        and edge_axis_fn(out[j_next], out[(j + 2) % n]) != ax
+    )
+
+
 def _maybe_collapse_hook_at(out: list, i: int, drop: set, min_lead: float, max_hook: float, max_dep: float, edge_axis_fn):
     if i in drop:
         return
@@ -199,15 +212,11 @@ def _maybe_collapse_hook_at(out: list, i: int, drop: set, min_lead: float, max_h
     if abs(b[along] - a[along]) < min_lead:
         return
     hit = _find_hook_end(out, i, ax, max_hook, max_dep, edge_axis_fn)
-    if hit is None:
+    if hit is None or not _hook_snap_ok(out, i, hit, ax, perp, drop, edge_axis_fn):
         return
     steps, j, base_p = hit
-    if any((i + k) % n in drop for k in range(1, steps + 3)):
-        return
-    if abs(out[j][perp] - base_p) > 0.05:
-        return
     drop.update((i + k) % n for k in range(1, steps + 2))
-    out[j][perp] = base_p
+    out[j][perp] = out[(j + 1) % n][perp] = base_p
 
 
 def _collapse_micro_hooks(p: list, res: float, edge_axis_fn) -> list:
@@ -222,6 +231,191 @@ def _collapse_micro_hooks(p: list, res: float, edge_axis_fn) -> list:
     for i in range(len(out)):
         _maybe_collapse_hook_at(out, i, drop, min_lead, max_hook, max_dep, edge_axis_fn)
     return [pt for idx, pt in enumerate(out) if idx not in drop] if drop else p
+
+
+def _bevel_match(a, b, c, d, e, max_step: float, min_wall: float, edge_axis_fn):
+    ax1, ax2 = edge_axis_fn(a, b), edge_axis_fn(d, e)
+    if {ax1, ax2} != {"H", "V"}:
+        return None
+    if edge_axis_fn(b, c) != ax2 or edge_axis_fn(c, d) != ax1:
+        return None
+    al1, al2 = (0, 1) if ax1 == "H" else (1, 0)
+    l_ab, l_de = abs(b[al1] - a[al1]), abs(e[al2] - d[al2])
+    l_bc, l_cd = abs(c[al2] - b[al2]), abs(d[al1] - c[al1])
+    if min(l_ab, l_de) < min_wall or max(l_bc, l_cd) > max_step:
+        return None
+    if (c[al2] - b[al2]) * (e[al2] - d[al2]) <= 0 or (d[al1] - c[al1]) * (b[al1] - a[al1]) <= 0:
+        return None
+    return [d[0], b[1]] if ax1 == "H" else [b[0], d[1]]
+
+
+def _bevel_pass(cur: list, res: float, arc_flags: list, max_step: float, min_wall: float, edge_axis_fn, clean_collinear_fn):
+    n = len(cur)
+    for i in range(n):
+        if any(arc_flags[(i + d) % n] for d in range(-1, 3)):
+            continue
+        pt = _bevel_match(cur[(i - 1) % n], cur[i], cur[(i + 1) % n], cur[(i + 2) % n], cur[(i + 3) % n], max_step, min_wall, edge_axis_fn)
+        if pt is None:
+            continue
+        cur[i] = pt
+        drop = {(i + 1) % n, (i + 2) % n}
+        return clean_collinear_fn([q for idx, q in enumerate(cur) if idx not in drop]), True
+    return cur, False
+
+
+def _square_corner_bevels(p: list, res: float, arc_edge_fn, edge_axis_fn, clean_collinear_fn) -> list:
+    """Square tiny monotone 90-deg corner bevels without touching reversing cabinet end tabs."""
+    max_step = max(2.0, min(3.1, 0.062 / res))
+    min_wall = max(8.0, 0.20 / res)
+    cur = [list(pt) for pt in p]
+    for _ in range(12):
+        if len(cur) < 6:
+            break
+        arc_flags = [arc_edge_fn(cur, k, res) for k in range(len(cur))]
+        cur, replaced = _bevel_pass(cur, res, arc_flags, max_step, min_wall, edge_axis_fn, clean_collinear_fn)
+        if not replaced:
+            break
+    return cur
+
+
+def _jamb_dims_ok(l_ab: float, l_cd: float, l_bc: float, l_de: float, res: float) -> bool:
+    if l_ab < max(20.0, 0.70 / res) or l_cd > max(12.0, 0.24 / res):
+        return False
+    # Cap step below stepped-door pane threshold (3.6 cm) so end door panes are never flattened.
+    if not (0.5 <= l_bc <= max(1.8, 0.035 / res)) or l_de < max(16.0, 0.40 / res):
+        return False
+    return l_bc / max(1e-6, l_ab + l_cd) <= 0.08
+
+
+def _try_jamb_step(a, b, c, d, e, res: float, edge_axis_fn) -> bool:
+    ax = edge_axis_fn(a, b)
+    if ax not in ("H", "V") or edge_axis_fn(c, d) != ax:
+        return False
+    perp_ax = "V" if ax == "H" else "H"
+    if edge_axis_fn(b, c) != perp_ax or edge_axis_fn(d, e) != perp_ax:
+        return False
+    along, perp = (0, 1) if ax == "H" else (1, 0)
+    if (b[along] - a[along]) * (d[along] - c[along]) <= 0:
+        return False
+    if not _jamb_dims_ok(abs(b[along] - a[along]), abs(d[along] - c[along]), abs(c[perp] - b[perp]), abs(e[perp] - d[perp]), res):
+        return False
+    c[perp] = d[perp] = b[perp]
+    return True
+
+
+def _jamb_pass(cur: list, res: float, arc_flags: list, edge_axis_fn) -> bool:
+    n = len(cur)
+    for i in range(n):
+        if any(arc_flags[(i + d) % n] for d in range(-1, 3)):
+            continue
+        fwd = _try_jamb_step(cur[(i - 1) % n], cur[i], cur[(i + 1) % n], cur[(i + 2) % n], cur[(i + 3) % n], res, edge_axis_fn)
+        if fwd or _try_jamb_step(cur[(i + 3) % n], cur[(i + 2) % n], cur[(i + 1) % n], cur[i], cur[(i - 1) % n], res, edge_axis_fn):
+            return True
+    return False
+
+
+def _flatten_end_jamb_steps(p: list, res: float, arc_edge_fn, edge_axis_fn, clean_collinear_fn) -> list:
+    """Flatten short end-stub steps on long walls turning sharply into perpendicular walls."""
+    cur = [list(pt) for pt in p]
+    for _ in range(8):
+        if len(cur) < 6:
+            break
+        arc_flags = [arc_edge_fn(cur, k, res) for k in range(len(cur))]
+        if not _jamb_pass(cur, res, arc_flags, edge_axis_fn):
+            break
+        cur = clean_collinear_fn(cur)
+    return cur
+
+
+def _bumpout_devs_ok(p: list, i: int, gap: int, perp: int, b_p: float, c_p: float, res: float) -> bool:
+    n = len(p)
+    lo_p, hi_p = min(b_p, c_p), max(b_p, c_p)
+    devs = [p[(i + k) % n][perp] for k in range(2, gap)]
+    if not devs or (min(devs) < lo_p - 0.5 and max(devs) > hi_p + 0.5):
+        return False
+    return 1.5 <= max(abs(v - b_p) for v in devs) <= max(12.0, 0.50 / res)
+
+
+def _bumpout_valid(p: list, i: int, gap: int, ax: str, res: float, edge_axis_fn) -> bool:
+    n = len(p)
+    along, perp = (0, 1) if ax == "H" else (1, 0)
+    a, b, c, d = p[i], p[(i + 1) % n], p[(i + gap) % n], p[(i + gap + 1) % n]
+    if edge_axis_fn(c, d) != ax or (b[along] - a[along]) * (d[along] - c[along]) <= 0:
+        return False
+    span = (c[along] - b[along]) * (1 if b[along] >= a[along] else -1)
+    if span <= 0 or span > max(20.0, 1.15 / res):
+        return False
+    if min(abs(b[along] - a[along]), abs(d[along] - c[along])) < max(12.0, 0.30 / res):
+        return False
+    if not (0.5 <= abs(b[perp] - c[perp]) <= max(2.1, 0.042 / res)):
+        return False
+    return _bumpout_devs_ok(p, i, gap, perp, b[perp], c[perp], res)
+
+
+def _seg_cross_hv(a, b, c, d) -> bool:
+    x0, x1 = min(a[0], b[0]), max(a[0], b[0])
+    y0, y1 = min(a[1], b[1]), max(a[1], b[1])
+    u0, u1 = min(c[0], d[0]), max(c[0], d[0])
+    v0, v1 = min(c[1], d[1]), max(c[1], d[1])
+    return x0 < u1 and u0 < x1 and y0 < v1 and v0 < y1
+
+
+def _align_would_cross(p: list, move_i: int, perp: int, ref_p: float) -> bool:
+    n = len(p)
+    pm, m2, m3 = (move_i - 1) % n, (move_i + 1) % n, (move_i + 2) % n
+    new_a, new_b = list(p[move_i]), list(p[m2])
+    new_a[perp] = new_b[perp] = ref_p
+    # Reject if either adjacent perp edge collapses/inverts or any moved segment crosses another edge.
+    if (p[move_i][perp] - p[pm][perp]) * (new_a[perp] - p[pm][perp]) <= 0:
+        return True
+    if (p[m3][perp] - p[m2][perp]) * (p[m3][perp] - new_b[perp]) <= 0:
+        return True
+    skip = {pm, move_i, m2}
+    for k in range(n):
+        if k not in skip and _seg_cross_hv(new_a, new_b, p[k], p[(k + 1) % n]):
+            return True
+    return False
+
+
+def _try_align_bumpout_at(p: list, i: int, gap: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
+    n = len(p)
+    ax = edge_axis_fn(p[i], p[(i + 1) % n])
+    if ax not in ("H", "V") or any(arc_flags[(i + k) % n] for k in range(-1, gap + 2)):
+        return False
+    if not _bumpout_valid(p, i, gap, ax, res, edge_axis_fn):
+        return False
+    along, perp = (0, 1) if ax == "H" else (1, 0)
+    perp_ax = "V" if ax == "H" else "H"
+    l1 = abs(p[(i + 1) % n][along] - p[i][along])
+    l2 = abs(p[(i + gap + 1) % n][along] - p[(i + gap) % n][along])
+    move_i, ref_p = ((i + gap) % n, p[i][perp]) if l1 >= l2 else (i, p[(i + gap) % n][perp])
+    pm, m2, m3 = (move_i - 1) % n, (move_i + 1) % n, (move_i + 2) % n
+    if edge_axis_fn(p[pm], p[move_i]) != perp_ax or edge_axis_fn(p[m2], p[m3]) != perp_ax:
+        return False
+    if _align_would_cross(p, move_i, perp, ref_p):
+        return False
+    p[move_i][perp] = p[m2][perp] = ref_p
+    return True
+
+
+def _align_walls_across_bumpouts(p: list, res: float, arc_edge_fn, edge_axis_fn, clean_collinear_fn) -> list:
+    """Align collinear cardinal wall segments separated by a single compact bump-out."""
+    cur = [list(pt) for pt in p]
+    for _ in range(12):
+        n = len(cur)
+        if n < 8:
+            break
+        arc_flags = [arc_edge_fn(cur, k, res) for k in range(n)]
+        hit = any(
+            _try_align_bumpout_at(cur, i, gap, res, arc_flags, edge_axis_fn)
+            for gap in (4, 5, 6)
+            for i in range(n)
+            if gap + 2 < n
+        )
+        if not hit:
+            break
+        cur = clean_collinear_fn(cur)
+    return cur
 
 
 def _try_straighten_at(p: list, i: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
@@ -249,12 +443,7 @@ def _try_straighten_at(p: list, i: int, res: float, arc_flags: list, edge_axis_f
     return True
 
 
-def straighten_cardinal_wall_runs(p_in: list, resolution: float, edge_axis_fn, arc_edge_fn, clean_collinear_fn) -> list:
-    """Flatten shallow multi-step cardinal wall bows and monotone corner staircases."""
-    res = max(0.01, float(resolution))
-    if res >= 0.035 or len(p_in) < 6:
-        return p_in
-    p = clean_collinear_fn(_collapse_micro_hooks([list(pt) for pt in p_in], res, edge_axis_fn))
+def _run_straighten_loop(p: list, res: float, edge_axis_fn, arc_edge_fn, clean_collinear_fn) -> list:
     for _ in range(120):
         if len(p) < 6:
             break
@@ -263,3 +452,24 @@ def straighten_cardinal_wall_runs(p_in: list, resolution: float, edge_axis_fn, a
             break
         p = clean_collinear_fn(p)
     return p
+
+
+def straighten_cardinal_wall_runs(p_in: list, resolution: float, edge_axis_fn, arc_edge_fn, clean_collinear_fn) -> list:
+    """Flatten shallow multi-step cardinal wall bows and monotone corner staircases."""
+    res = max(0.01, float(resolution))
+    if res >= 0.035 or len(p_in) < 6:
+        return p_in
+    p = clean_collinear_fn([list(pt) for pt in p_in])
+    for _hook_round in range(6):
+        hooked = _collapse_micro_hooks(p, res, edge_axis_fn)
+        if len(hooked) < len(p):
+            p = clean_collinear_fn(hooked)
+        p = _run_straighten_loop(p, res, edge_axis_fn, arc_edge_fn, clean_collinear_fn)
+        hooked2 = _collapse_micro_hooks(p, res, edge_axis_fn)
+        if len(hooked2) >= len(p):
+            break
+        p = clean_collinear_fn(hooked2)
+    p = _square_corner_bevels(p, res, arc_edge_fn, edge_axis_fn, clean_collinear_fn)
+    p = _flatten_end_jamb_steps(p, res, arc_edge_fn, edge_axis_fn, clean_collinear_fn)
+    p = _align_walls_across_bumpouts(p, res, arc_edge_fn, edge_axis_fn, clean_collinear_fn)
+    return _run_straighten_loop(p, res, edge_axis_fn, arc_edge_fn, clean_collinear_fn)

@@ -413,16 +413,16 @@ def build_island_mask(islands: list, shape: tuple, pad: int = 1, snapped_only: b
 
 def keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thick: float, has_close: bool, res: float) -> bool:
     """Keep compact close-range cabinet end tabs and deep narrow partition stubs; drop shallow smears."""
-    if min(ds) != 1 or len(comp) < 2:
-        return False
-    thick = len(comp) / float(max(1, span))
-    if thick > max_thick:
+    if min(ds) != 1 or len(comp) < 2 or (len(comp) / float(max(1, span))) > max_thick:
         return False
     max_d = max(ds)
     if max_d >= min_proj:
         return (span / float(max(1, max_d))) <= 3.5
-    max_tab_span = max(4, int(round(0.06 / max(0.01, float(res)))))
-    return bool(has_close) and span <= max_tab_span
+    eff_res = max(0.01, float(res))
+    max_tab_span = max(4, int(round(0.06 / eff_res)))
+    if eff_res < 0.015:
+        return bool(has_close) and span <= max_tab_span
+    return bool(has_close) and max_d >= 2 and span <= max_tab_span and (len(comp) / float(max_d)) <= 2.2
 
 
 def _same_chatter_h(r0: int, r1: int, c0: int, c1: int, m: tuple, lim: int) -> bool:

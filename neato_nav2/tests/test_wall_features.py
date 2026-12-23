@@ -111,11 +111,12 @@ class WallFeaturesTests(unittest.TestCase):
         arr2[30:42, 23] = 0
         arr2[43:53, 23] = 0
         close2[30:53, 23] = True
-        arr2[90:92, 21] = 0
-        close2[90:92, 21] = True
+        # 2 cm/px perpendicular 4 cm cabinet end tab protruding from west wall (r=90, c=21..22)
+        arr2[90, 21:23] = 0
+        close2[90, 21:23] = True
         rec2 = reconstruct_multilayer_maps(arr2, resolution=0.02, close_occ=close2)
         self.assertTrue(bool(np.all(rec2["nav"][32:52, 23] >= 230)))
-        self.assertEqual(int(np.sum(rec2["nav"][90:92, 21] < 100)), 2)
+        self.assertEqual(int(np.sum(rec2["nav"][90, 21:23] < 100)), 2)
 
         # 1 cm/px: ghost line removed, 4x1 cm (r=90..93) cabinet end kept, sparse 3-hit line kept.
         arr1 = _make_room(220, 220, margin=20)

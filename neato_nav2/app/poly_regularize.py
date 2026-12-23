@@ -98,13 +98,22 @@ def _dp_simplify_closed(pts: list, eps: float) -> list:
     return a[:-1] + b[:-1]
 
 
-def _clean_collinear(pts: list) -> list:
+def _dedup_close_pts(pts: list) -> list:
+    out = []
+    for pc in pts:
+        if out and math.hypot(pc[0] - out[-1][0], pc[1] - out[-1][1]) < 0.7:
+            continue
+        out.append(pc)
+    while len(out) > 2 and math.hypot(out[-1][0] - out[0][0], out[-1][1] - out[0][1]) < 0.7:
+        out.pop()
+    return out
+
+
+def _drop_collinear_once(pts: list) -> list:
     cleaned = []
     n = len(pts)
     for k in range(n):
         pp, pc, pn = pts[(k - 1) % n], pts[k], pts[(k + 1) % n]
-        if math.hypot(pc[0] - pp[0], pc[1] - pp[1]) < 0.7:
-            continue
         v1x, v1y = pc[0] - pp[0], pc[1] - pp[1]
         v2x, v2y = pn[0] - pc[0], pn[1] - pc[1]
         l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
@@ -115,6 +124,18 @@ def _clean_collinear(pts: list) -> list:
                 continue
         cleaned.append(pc)
     return cleaned
+
+
+def _clean_collinear(pts: list) -> list:
+    cur = list(pts)
+    for _ in range(4):
+        prev_len = len(cur)
+        cur = _dedup_close_pts(cur)
+        if len(cur) >= 3:
+            cur = _drop_collinear_once(cur)
+        if len(cur) == prev_len or len(cur) < 3:
+            break
+    return cur
 
 
 def _signed_turn_deg(pts: list, i: int) -> float:
@@ -422,6 +443,8 @@ def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, r
     if len(pts) >= 4:
         pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
         pts = _square_diags_repeat(_flatten_1px_wall_steps(_collapse_short_cardinal_blips(pts, res), res), res, 4)
+        pts = straighten_cardinal_wall_runs(pts, res, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        pts = _square_diags_repeat(_snap_hv(_collapse_short_cardinal_blips(pts, res), tol_deg, res), res, 4)
         pts = straighten_cardinal_wall_runs(pts, res, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
         pts = _square_diags_repeat(_snap_hv(_collapse_short_cardinal_blips(pts, res), tol_deg, res), res, 4)
     return [(int(round(x)), int(round(y))) for x, y in pts]

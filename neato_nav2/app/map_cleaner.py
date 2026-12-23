@@ -13,7 +13,8 @@ from PIL import Image, ImageDraw
 
 from grid_ops import _ndi, area_cells_for_m2
 from map_furniture_layers import harmonize_twin_solid_islands, regularize_interior_island
-from map_furniture_recognition import recognize_legged_furniture
+from map_furniture_fit import wall_dist_8
+from map_furniture_recognition import apply_unclaimed_wall_tabs, recognize_legged_furniture, split_thin_wall_keep
 from map_leg_cleanup import _extract_components_8conn, clean_leg_clusters
 from map_polish import (
     _denoise_preserve_corners,
@@ -282,25 +283,14 @@ def _keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thi
     return keep_thin_wall_comp(comp, ds, span, min_proj, max_thick, has_close, res)
 
 
-def _thin_wall_dist(nav_free: np.ndarray, min_proj: int) -> np.ndarray:
-    dist = np.zeros(nav_free.shape, dtype=np.int32)
-    cur = ~nav_free
-    for step in range(1, min_proj + 3):
-        nxt = _morph(cur, 1, True, True)
-        dist[(~cur) & nxt] = step
-        cur = nxt
-    dist[nav_free & (~cur)] = min_proj + 3
-    return dist
-
-
 def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, resolution: float = 0.05, close_occ=None, exclude_mask=None) -> np.ndarray:
     """Restore wall-attached thin raw occupied protrusions (incl. 4x1 cm cabinet ends)."""
     clipped = raw_occ & nav_free & (~exclude_mask) if (exclude_mask is not None and exclude_mask.shape == raw_occ.shape) else (raw_occ & nav_free)
     if not np.any(clipped):
         return np.zeros_like(raw_occ, dtype=bool)
     res = max(0.01, float(resolution))
-    min_proj, max_thick = max(2, int(round(0.08 / res))), max(2.2, 0.10 / res)
-    dist = _thin_wall_dist(nav_free, min_proj)
+    min_proj, max_thick = max(2, int(round(0.08 / res))), max(2.2, 0.045 / res)
+    dist = wall_dist_8(nav_free, min_proj)
     vis, keep = np.zeros(raw_occ.shape, dtype=bool), np.zeros(raw_occ.shape, dtype=bool)
     kept_comps = []
     rs, cs = np.where(clipped)
@@ -374,20 +364,20 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
         | p8[:-2, :-2] | p8[:-2, 2:] | p8[2:, :-2] | p8[2:, 2:]
     )
     nav_arr[(~nav_free) & dil8] = 0
-    thin_keep = np.zeros_like(nav_free)
+    tab_keep = np.zeros_like(nav_free)
     if raw_occ is not None:
-        thin_keep = _preserve_thin_wall_features(raw_occ, nav_free, resolution=resolution, close_occ=close_occ, exclude_mask=island_mask)
-        nav_arr[thin_keep] = 0
+        deep_keep, tab_keep = split_thin_wall_keep(_preserve_thin_wall_features(raw_occ, nav_free, resolution=resolution, close_occ=close_occ, exclude_mask=island_mask), nav_free, resolution)
+        nav_arr[deep_keep] = 0
         nav_free = nav_arr == 254
-        legs_mask = legs_mask | extract_wall_adjacent_legs(raw_occ, nav_free, close_occ, island_mask, thin_keep, resolution)
+        legs_mask = legs_mask | extract_wall_adjacent_legs(raw_occ, nav_free, close_occ, island_mask, deep_keep, resolution)
     display_arr = nav_arr.copy()
     clean_legs, removed_leg_noise, _lc = clean_leg_clusters(legs_mask, nav_free, resolution, close_occ=close_occ)
-    kept_legs, outlines, dropped_recog = recognize_legged_furniture(clean_legs, nav_arr, resolution, meta=meta, close_occ=close_occ, return_dropped=True)
+    kept_legs, outlines, dropped_recog = recognize_legged_furniture(clean_legs, nav_arr, resolution, meta=meta, close_occ=close_occ, return_dropped=True, island_mask=island_mask)
+    apply_unclaimed_wall_tabs(nav_arr, display_arr, tab_keep, kept_legs | (legs_mask & (~dropped_recog)), outlines)
     removed_leg_noise |= dropped_recog
-    raw_kept_legs = legs_mask & (~dropped_recog)
     display_arr[kept_legs] = 0
     leg_count = int(sum(o["matched_legs"] for o in outlines)) if outlines else len(_extract_components_8conn(kept_legs))
-    return nav_arr, display_arr, int(np.count_nonzero(nav_free)), raw_kept_legs, removed_leg_noise, leg_count, outlines
+    return nav_arr, display_arr, int(np.count_nonzero(nav_arr == 254)), legs_mask & (~dropped_recog), removed_leg_noise, leg_count, outlines
 
 
 def _diag_or_base(outer_poly: list) -> int:

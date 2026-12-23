@@ -163,10 +163,13 @@ class TestMapPolish(unittest.TestCase):
         self.assertTrue(bool(np.all(mf2[40:56, 33:36])))
 
     def test_keep_thin_wall_comp_preserves_cabinet_end_and_rejects_noise(self):
-        # 4 cm x 1 cm close-range cabinet end tab (max(ds)==1) must be kept
-        self.assertTrue(mc._keep_thin_wall_comp([(0, 0), (1, 0)], [1, 1], 2, 4, 5.0, True, 0.02))
+        # At 1 cm/px, 4 cm x 1 cm close-range cabinet end tab (max(ds)==1) must be kept
+        self.assertTrue(mc._keep_thin_wall_comp([(0, 0), (1, 0), (2, 0), (3, 0)], [1, 1, 1, 1], 4, 8, 5.0, True, 0.01))
+        # At 2 cm/px, flat wall-jitter sliver (max(ds)==1) is dropped; perpendicular tab (max(ds)==2) is kept
+        self.assertFalse(mc._keep_thin_wall_comp([(0, 0), (1, 0)], [1, 1], 2, 4, 5.0, True, 0.02))
+        self.assertTrue(mc._keep_thin_wall_comp([(0, 0), (0, 1)], [1, 2], 2, 4, 5.0, True, 0.02))
         # Non-close stub shorter than min_proj must be rejected
-        self.assertFalse(mc._keep_thin_wall_comp([(0, 0), (1, 0)], [1, 1], 2, 4, 5.0, False, 0.02))
+        self.assertFalse(mc._keep_thin_wall_comp([(0, 0), (0, 1)], [1, 2], 2, 4, 5.0, False, 0.02))
         # Thick blob exceeding max_thick must be rejected
         self.assertFalse(mc._keep_thin_wall_comp([(r, c) for r in range(3) for c in range(3)], [1] * 9, 3, 2, 2.0, True, 0.02))
 
@@ -229,8 +232,9 @@ class TestMapPolish(unittest.TestCase):
         # Long shallow wall smear (3x39 px, max_d=3 < min_proj=4) rejected
         smear = [(r, c) for r in range(3) for c in range(39)]
         self.assertFalse(keep_thin_wall_comp(smear, [1, 2, 3] * 39, 39, 4, 5.0, True, 0.02))
-        # Compact 4x1 cm close-range cabinet end tab kept
-        self.assertTrue(keep_thin_wall_comp([(0, 0), (1, 0)], [1, 1], 2, 4, 5.0, True, 0.02))
+        # Perpendicular close-range cabinet end tab kept at 2 cm/px; flat 1-px jitter dropped
+        self.assertFalse(keep_thin_wall_comp([(0, 0), (1, 0)], [1, 1], 2, 4, 5.0, True, 0.02))
+        self.assertTrue(keep_thin_wall_comp([(0, 0), (0, 1)], [1, 2], 2, 4, 5.0, True, 0.02))
         # Collinear 1-px wall chatter (>=3 fragments along same row) dropped; isolated tab kept
         chatter = [
             ((10, 10), (10, 11), 1),
@@ -250,6 +254,50 @@ class TestMapPolish(unittest.TestCase):
         for i in range(len(out)):
             a, b = out[i], out[(i + 1) % len(out)]
             self.assertIn(_edge_axis(a, b), ("H", "V"), f"Residual diagonal {a}->{b}")
+
+    def test_clean_collinear_multipass_and_bevel_and_bumpout_align(self):
+        from poly_regularize import _clean_collinear
+        # Duplicate + collinear triple collapses cleanly in multi-pass
+        pts = [[0, 0], [10, 0], [10, 0], [20, 0], [20, 20], [0, 20]]
+        self.assertEqual(len(_clean_collinear(pts)), 4)
+        # Monotone 90-deg corner bevel squared to single exact corner
+        bevel = [[0, 0], [50, 0], [50, 2], [52, 2], [52, 50], [0, 50]]
+        out_b = straighten_cardinal_wall_runs(bevel, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertEqual(len(out_b), 4)
+        # Reversing U-shaped cabinet tab preserved (NOT squared away by _square_corner_bevels)
+        from poly_straighten import _square_corner_bevels
+        tab = [[0, 0], [50, 0], [50, 2], [48, 2], [48, 4], [50, 4], [50, 50], [0, 50]]
+        out_t = _square_corner_bevels(tab, 0.02, _is_smooth_arc_edge, _edge_axis, _clean_collinear)
+        self.assertEqual(len(out_t), 8)
+        # Collinear walls across compact bump-out align; across large offset (>4.2 cm) stay separate
+        bump = [[10, 100], [10, 60], [16, 60], [16, 30], [11, 30], [11, 0], [80, 0], [80, 100]]
+        out_a = straighten_cardinal_wall_runs(bump, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        xs_vert = sorted({round(p[0], 1) for p in out_a if p[0] < 20})
+        self.assertEqual(xs_vert, [10.0, 16.0])
+        big_off = [[10, 100], [10, 60], [18, 60], [18, 30], [14, 30], [14, 0], [80, 0], [80, 100]]
+        out_bo = straighten_cardinal_wall_runs(big_off, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertIn(10.0, {round(p[0], 1) for p in out_bo})
+        self.assertIn(14.0, {round(p[0], 1) for p in out_bo})
+
+    def test_pro_review_v154_poly_safety_guards(self):
+        from poly_straighten import _square_corner_bevels
+        # 1. _square_corner_bevels must NOT mutate caller input in place
+        bevel = [[0, 0], [50, 0], [50, 2], [52, 2], [52, 50], [0, 50]]
+        snap = [list(pt) for pt in bevel]
+        _square_corner_bevels(bevel, 0.02, _is_smooth_arc_edge, _edge_axis, _clean_collinear)
+        self.assertEqual(bevel, snap)
+        # 2. 5 cm x 24 cm stepped end door pane must NOT be flattened
+        pane = [[0, 0], [50, 0], [50, 2.5], [62, 2.5], [62, 42.5], [0, 42.5]]
+        out_p = straighten_cardinal_wall_runs(pane, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertIn(2.5, {round(pt[1], 1) for pt in out_p})
+        # 3. Pocket bump-out alignment must NOT self-intersect
+        pocket = [[12, 100], [12, 70], [20, 70], [20, 40], [10, 40], [10, 0], [80, 0], [80, 110], [9, 110], [9, 95], [11, 95], [11, 100]]
+        out_pk = straighten_cardinal_wall_runs(pocket, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertIn(12.0, {round(pt[0], 1) for pt in out_pk if pt[1] >= 70})
+        # 4. 1.60 m x 0.70 m doorway/alcove must NOT be aligned across
+        alcove = [[10, 120], [10, 90], [45, 90], [45, 10], [12, 10], [12, 0], [90, 0], [90, 120]]
+        out_al = straighten_cardinal_wall_runs(alcove, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertEqual(sorted({round(pt[0], 1) for pt in out_al if pt[0] < 20}), [10.0, 12.0])
 
 
 if __name__ == "__main__":

@@ -243,6 +243,27 @@ def _try_make_l_corner(ba: tuple, bb: tuple, matched: list, added: list, nodes: 
     return (0.0, "rect4", leg_hits, None, (sx1 - sx0) * res, (sy1 - sy0) * res, 0.0, corners, [])
 
 
+def dilate_8(mask: np.ndarray) -> np.ndarray:
+    """Single-step 8-connected (Chebyshev) binary dilation with False border."""
+    p = np.pad(mask, 1, mode="constant", constant_values=False)
+    return (
+        p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+        | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+    )
+
+
+def wall_dist_8(nav_free: np.ndarray, min_proj: int) -> np.ndarray:
+    """8-connected Chebyshev distance (in cells) from ~nav_free, clamped at min_proj + 3."""
+    dist = np.zeros(nav_free.shape, dtype=np.int32)
+    cur = ~nav_free
+    for step in range(1, min_proj + 3):
+        nxt = dilate_8(cur)
+        dist[(~cur) & nxt] = step
+        cur = nxt
+    dist[nav_free & (~cur)] = min_proj + 3
+    return dist
+
+
 def detect_l_corner_sections(matched: list, nodes: list, used: set, nav_free: np.ndarray, res: float) -> list:
     """Complete modular L-corner sections (e.g., corner couch unit) backed by sensor hits."""
     eff_res = max(0.01, float(res))
