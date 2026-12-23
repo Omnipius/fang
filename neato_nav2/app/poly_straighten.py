@@ -36,6 +36,30 @@ def _is_run_interior(p: list, i: int, ax: str, max_step: float, arc_flags: list,
     return d_cur == d_prv and abs(jb[perp] - ja[perp]) <= max_step
 
 
+def _is_reversing_end_tab(p: list, pe: int, ax: str, jog_ax: str, jog: float, seg_len: float, res: float, edge_axis_fn) -> bool:
+    if seg_len > max(5.0, 0.12 / res):
+        return False
+    n = len(p)
+    perp = 1 if ax == "H" else 0
+    pb, p_nxt = p[(pe + 1) % n], p[(pe + 2) % n]
+    if edge_axis_fn(pb, p_nxt) != jog_ax:
+        return False
+    next_jog = p_nxt[perp] - pb[perp]
+    return (next_jog * jog) < 0 and abs(next_jog) >= max(3.0, 0.06 / res)
+
+
+def _is_reversing_start_tab(p: list, start: int, ax: str, jog_ax: str, segs: list, res: float, edge_axis_fn) -> bool:
+    if len(segs) < 2 or segs[0][2] > max(5.0, 0.12 / res):
+        return False
+    n = len(p)
+    perp = 1 if ax == "H" else 0
+    prev_pt, cur_pt = p[(start - 1) % n], p[start % n]
+    if edge_axis_fn(prev_pt, cur_pt) != jog_ax:
+        return False
+    prev_jog = cur_pt[perp] - prev_pt[perp]
+    return (prev_jog * segs[1][4]) < 0 and abs(prev_jog) >= max(3.0, 0.06 / res)
+
+
 def _collect_wall_run(p: list, start: int, ax: str, res: float, arc_flags: list, edge_axis_fn) -> list:
     n = len(p)
     along, perp = (0, 1) if ax == "H" else (1, 0)
@@ -47,11 +71,11 @@ def _collect_wall_run(p: list, start: int, ax: str, res: float, arc_flags: list,
     idx = start + 1
     while len(segs) * 2 < n:
         nxt = _step_wall_seg(p, idx, ax, jog_ax, dir0, max_step, arc_flags, edge_axis_fn)
-        if nxt is None:
+        if nxt is None or _is_reversing_end_tab(p, nxt[0], ax, jog_ax, nxt[4], nxt[2], res, edge_axis_fn):
             break
         segs.append(nxt)
         idx += 2
-    return segs
+    return segs[1:] if _is_reversing_start_tab(p, start, ax, jog_ax, segs, res, edge_axis_fn) else segs
 
 
 def _weighted_median_perp(segs: list):
@@ -92,15 +116,43 @@ def _count_distinct_levels(levels: list, pane_step: float) -> int:
     return distinct
 
 
+def _group_pane_clusters(segs: list, pane_step: float) -> list:
+    groups = []
+    cur = [segs[0]]
+    for seg in segs[1:]:
+        # Never absorb a real narrow pane whose step is >= pane_step.
+        if abs(seg[3] - _weighted_median_perp(cur)) < pane_step:
+            cur.append(seg)
+        else:
+            groups.append(cur)
+            cur = [seg]
+    groups.append(cur)
+    return groups
+
+
+def _pane_step(res: float) -> float:
+    return max(1.6, 0.035 / res)
+
+
+def _cluster_long_panes(segs: list, res: float) -> list:
+    pane_len, pane_step = max(10.0, 0.55 / res), _pane_step(res)
+    longs = []
+    for grp in _group_pane_clusters(segs, pane_step):
+        clen = sum(s[2] for s in grp)
+        if clen >= pane_len:
+            longs.append((clen, _weighted_median_perp(grp)))
+    return longs
+
+
 def _is_stepped_multi_pane(segs: list, res: float) -> bool:
-    pane_len, pane_step = max(10.0, 0.55 / res), max(2.0, 0.035 / res)
-    longs = [(s[2], s[3]) for s in segs if s[2] >= pane_len]
+    pane_step = _pane_step(res)
+    longs = _cluster_long_panes(segs, res)
     if len(longs) < 2:
         return False
     distinct = _count_distinct_levels([pv for _, pv in longs], pane_step)
     if distinct >= 3:
         return True
-    big_panes = sum(1 for ln, _ in longs if ln >= max(20.0, 0.90 / res))
+    big_panes = sum(1 for ln, _ in longs if ln >= max(16.0, 0.70 / res))
     return distinct >= 2 and sum(s[2] for s in segs) >= max(30.0, 1.50 / res) and big_panes >= 2
 
 
@@ -140,19 +192,9 @@ def _flatten_short_notches(p: list, segs: list, ax: str, res: float) -> bool:
 
 def _flatten_stepped_panes(p: list, segs: list, ax: str, res: float) -> bool:
     """Flatten 1-2 px micro-notches inside each panel of a stepped multi-pane door."""
-    pane_step = max(1.8, 0.036 / res)
+    pane_step = _pane_step(res)
     min_pane_len = max(10.0, 0.48 / res)
-    groups = []
-    cur = [segs[0]]
-    for seg in segs[1:]:
-        cur_med = _weighted_median_perp(cur)
-        # Never absorb a real narrow pane whose step is >= pane_step.
-        if abs(seg[3] - cur_med) < pane_step:
-            cur.append(seg)
-        else:
-            groups.append(cur)
-            cur = [seg]
-    groups.append(cur)
+    groups = _group_pane_clusters(segs, pane_step)
     perp = 1 if ax == "H" else 0
     changed = False
     for grp in groups:
@@ -275,55 +317,6 @@ def _square_corner_bevels(p: list, res: float, arc_edge_fn, edge_axis_fn, clean_
         cur, replaced = _bevel_pass(cur, res, arc_flags, max_step, min_wall, edge_axis_fn, clean_collinear_fn)
         if not replaced:
             break
-    return cur
-
-
-def _jamb_dims_ok(l_ab: float, l_cd: float, l_bc: float, l_de: float, res: float) -> bool:
-    if l_ab < max(20.0, 0.70 / res) or l_cd > max(12.0, 0.24 / res):
-        return False
-    # Cap step below stepped-door pane threshold (3.6 cm) so end door panes are never flattened.
-    if not (0.5 <= l_bc <= max(1.8, 0.035 / res)) or l_de < max(16.0, 0.40 / res):
-        return False
-    return l_bc / max(1e-6, l_ab + l_cd) <= 0.08
-
-
-def _try_jamb_step(a, b, c, d, e, res: float, edge_axis_fn) -> bool:
-    ax = edge_axis_fn(a, b)
-    if ax not in ("H", "V") or edge_axis_fn(c, d) != ax:
-        return False
-    perp_ax = "V" if ax == "H" else "H"
-    if edge_axis_fn(b, c) != perp_ax or edge_axis_fn(d, e) != perp_ax:
-        return False
-    along, perp = (0, 1) if ax == "H" else (1, 0)
-    if (b[along] - a[along]) * (d[along] - c[along]) <= 0:
-        return False
-    if not _jamb_dims_ok(abs(b[along] - a[along]), abs(d[along] - c[along]), abs(c[perp] - b[perp]), abs(e[perp] - d[perp]), res):
-        return False
-    c[perp] = d[perp] = b[perp]
-    return True
-
-
-def _jamb_pass(cur: list, res: float, arc_flags: list, edge_axis_fn) -> bool:
-    n = len(cur)
-    for i in range(n):
-        if any(arc_flags[(i + d) % n] for d in range(-1, 3)):
-            continue
-        fwd = _try_jamb_step(cur[(i - 1) % n], cur[i], cur[(i + 1) % n], cur[(i + 2) % n], cur[(i + 3) % n], res, edge_axis_fn)
-        if fwd or _try_jamb_step(cur[(i + 3) % n], cur[(i + 2) % n], cur[(i + 1) % n], cur[i], cur[(i - 1) % n], res, edge_axis_fn):
-            return True
-    return False
-
-
-def _flatten_end_jamb_steps(p: list, res: float, arc_edge_fn, edge_axis_fn, clean_collinear_fn) -> list:
-    """Flatten short end-stub steps on long walls turning sharply into perpendicular walls."""
-    cur = [list(pt) for pt in p]
-    for _ in range(8):
-        if len(cur) < 6:
-            break
-        arc_flags = [arc_edge_fn(cur, k, res) for k in range(len(cur))]
-        if not _jamb_pass(cur, res, arc_flags, edge_axis_fn):
-            break
-        cur = clean_collinear_fn(cur)
     return cur
 
 
@@ -470,6 +463,5 @@ def straighten_cardinal_wall_runs(p_in: list, resolution: float, edge_axis_fn, a
             break
         p = clean_collinear_fn(hooked2)
     p = _square_corner_bevels(p, res, arc_edge_fn, edge_axis_fn, clean_collinear_fn)
-    p = _flatten_end_jamb_steps(p, res, arc_edge_fn, edge_axis_fn, clean_collinear_fn)
     p = _align_walls_across_bumpouts(p, res, arc_edge_fn, edge_axis_fn, clean_collinear_fn)
     return _run_straighten_loop(p, res, edge_axis_fn, arc_edge_fn, clean_collinear_fn)

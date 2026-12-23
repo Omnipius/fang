@@ -299,6 +299,58 @@ class TestMapPolish(unittest.TestCase):
         out_al = straighten_cardinal_wall_runs(alcove, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
         self.assertEqual(sorted({round(pt[0], 1) for pt in out_al if pt[0] < 20}), [10.0, 12.0])
 
+    def test_v155_preserves_cabinet_tabs_noisy_sliding_door_and_stair_post(self):
+        # 1. Kitchen-style reversing terminal cabinet end tab preserved while wall flattens
+        cab = [[10, 480], [10, 415], [60, 415], [60, 414], [100, 414], [100, 416], [103, 416], [103, 410], [115, 410], [115, 480]]
+        out_cab = straighten_cardinal_wall_runs(cab, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertIn((103.0, 416.0), {(round(x, 1), round(y, 1)) for x, y in out_cab})
+        # 2. Noisy stepped multi-pane sliding glass door keeps distinct panes (y=88 and y=85)
+        noisy_door = [
+            [70, 140], [70, 92], [90, 92], [90, 88],
+            [115, 88], [115, 89], [135, 89], [135, 87], [155, 87], [155, 88], [180, 88],
+            [180, 85], [205, 85], [205, 86], [228, 86], [228, 85], [250, 85], [250, 140],
+        ]
+        out_nd = straighten_cardinal_wall_runs(noisy_door, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        ys_top = sorted({round(y, 0) for x, y in out_nd if y < 100})
+        self.assertGreaterEqual(len(ys_top), 2)
+        self.assertEqual(min(ys_top), 85.0)
+        # 3. Stair post bump-out (6 cm x 20 cm) at end of long wall preserved
+        stair_post = [[45, 1000], [45, 934], [88, 934], [88, 937], [98, 937], [98, 860], [140, 860], [140, 1000]]
+        out_sp = straighten_cardinal_wall_runs(stair_post, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertIn(937.0, {round(y, 1) for x, y in out_sp})
+        # 4. 6 cm thick (max_d=4, thick=2.75) cabinet end protrusion preserved while flat max_d=1 dots dropped
+        arr = np.full((60, 60), 205, dtype=np.uint8)
+        arr[10:50, 10:50] = 254
+        close = np.zeros_like(arr, dtype=bool)
+        arr[25:29, 10:14] = 0
+        arr[25, 10] = 254  # 11 px / span 4 = thick 2.75, max_d=4
+        arr[40:42, 10] = 0  # flat max_d=1 noise
+        close[25:29, 10:14] = True
+        close[40:42, 10] = True
+        raw_occ = arr < 100
+        nav_free = arr == 254
+        raw_occ[25:29, 10:14] = True
+        raw_occ[40:42, 10] = True
+        nav_free[25:29, 10:14] = True
+        nav_free[40:42, 10] = True
+        nav_free[25, 10] = True
+        raw_occ[25, 10] = False
+        tk = mc._preserve_thin_wall_features(raw_occ, nav_free, resolution=0.02, close_occ=close)
+        self.assertTrue(bool(np.any(tk[25:29, 10:14])))
+        self.assertFalse(bool(np.any(tk[40:42, 10])))
+        # 5. Reversed (leading) cabinet end tab and CCW leading tab must both survive
+        out_rev = straighten_cardinal_wall_runs(list(reversed(cab)), 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertIn((103.0, 416.0), {(round(x, 1), round(y, 1)) for x, y in out_rev})
+        ccw = [[0, 0], [10, 0], [10, 6], [13, 6], [13, 4], [53, 4], [53, 5], [103, 5], [103, 60], [0, 60]]
+        out_ccw = straighten_cardinal_wall_runs(ccw, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+        self.assertIn((10.0, 6.0), {(round(x, 1), round(y, 1)) for x, y in out_ccw})
+        # 6. Shared _pane_step prevents merging a 1.76 px (3.52 cm) stepped pane
+        from poly_straighten import _flatten_stepped_panes, _is_stepped_multi_pane
+        segs_edge = [(0, 1, 45.0, 88.0, 0.0), (2, 3, 45.0, 89.76, 1.76)]
+        self.assertTrue(_is_stepped_multi_pane(segs_edge, 0.02))
+        pts_edge = [[0.0, 88.0], [45.0, 88.0], [45.0, 89.76], [90.0, 89.76]]
+        self.assertFalse(_flatten_stepped_panes(pts_edge, segs_edge, "H", 0.02))
+
 
 if __name__ == "__main__":
     unittest.main()

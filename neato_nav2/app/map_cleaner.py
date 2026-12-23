@@ -289,7 +289,7 @@ def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, reso
     if not np.any(clipped):
         return np.zeros_like(raw_occ, dtype=bool)
     res = max(0.01, float(resolution))
-    min_proj, max_thick = max(2, int(round(0.08 / res))), max(2.2, 0.045 / res)
+    min_proj, max_thick = max(2, int(round(0.08 / res))), max(2.2, 0.08 / res)
     dist = wall_dist_8(nav_free, min_proj)
     vis, keep = np.zeros(raw_occ.shape, dtype=bool), np.zeros(raw_occ.shape, dtype=bool)
     kept_comps = []
