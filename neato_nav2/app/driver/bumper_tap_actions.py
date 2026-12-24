@@ -158,21 +158,18 @@ class BumperTapActionsMixin:
         pts2 = self._build_stripe_line_path(ctx["ls_xy"], (ctx["x"], ctx["y"]), *self._grazing_hold_params(ctx, dyaw)) if ctx["ls_xy"] else []
         return self._replan_after_bump(ctx, pts2, "Bumper grazing detour exceeds ideal corridor for edge wp")
 
+    @staticmethod
+    def _clean_wall_stop_reached(ctx: dict) -> bool:
+        bmask = int(ctx.get("bmask", 0))
+        front_hit = bool(bmask & 6) and not bool(bmask & 48)
+        return bool(ctx.get("ls_xy") is not None and front_hit and (not ctx.get("lidar_overshot")) and ctx["dist_goal"] < 0.18 and ctx["front_min"] <= (ctx["t_front"] + 0.12))
+
     def _bumper_wall_stop_reached(self, ctx: dict) -> bool:
         if ctx["is_snag"] or ctx["has_yaw"]:
             return False
         if self.motion_profile == "clean":
-            bmask = int(ctx.get("bmask", 0))
-            front_hit = bool(bmask & 6) and not bool(bmask & 48)
-            return bool(
-                ctx.get("ls_xy") is not None and front_hit and (not ctx.get("lidar_overshot"))
-                and ctx["dist_goal"] < 0.18 and ctx["front_min"] <= (ctx["t_front"] + 0.12)
-            )
-        return bool(
-            self.motion_profile == "edge"
-            and ctx["dist_goal"] < min(0.15, ctx["edge_corner_stop_d"])
-            and ctx["front_min"] <= (ctx["t_front"] + 0.08)
-        )
+            return self._clean_wall_stop_reached(ctx)
+        return bool(self.motion_profile == "edge" and ctx["dist_goal"] < min(0.15, ctx["edge_corner_stop_d"]) and ctx["front_min"] <= (ctx["t_front"] + 0.08))
 
     def _send_back_wait(self, dist_m: float, timeout_s: float = 3.5):
         if dist_m >= 0.010:

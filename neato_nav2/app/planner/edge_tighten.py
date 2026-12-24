@@ -127,22 +127,22 @@ def _pick_clear_elbow(a, b, p_prev, edge_mask: np.ndarray):
     return None
 
 
+def _is_angled_leg_seg(dr: float, dc: float, res: float) -> bool:
+    if math.hypot(dr, dc) * res < 0.14 or min(abs(dr), abs(dc)) * res < 0.045:
+        return False
+    ang = math.degrees(math.atan2(dr, dc)) % 90.0
+    return min(ang, 90.0 - ang) >= 14.0
+
+
 def _square_angled_leg_segments(pts: list, edge_mask: np.ndarray, res: float, closed: bool = True) -> list:
     """Replace significant angled segments with clean orthogonal L-elbows when clear on edge_mask."""
-    out = []
-    n = len(pts)
-    limit = n if closed else max(0, n - 1)
-    for i in range(limit):
+    out, n = [], len(pts)
+    for i in range(n if closed else max(0, n - 1)):
         a, b = pts[i], pts[(i + 1) % n]
         out.append(a)
-        dr, dc = b[0] - a[0], b[1] - a[1]
-        if math.hypot(dr, dc) * res < 0.14 or min(abs(dr), abs(dc)) * res < 0.045:
+        if not _is_angled_leg_seg(b[0] - a[0], b[1] - a[1], res):
             continue
-        ang = math.degrees(math.atan2(dr, dc)) % 90.0
-        if min(ang, 90.0 - ang) < 14.0:
-            continue
-        p_prev = pts[(i - 1) % n] if (closed or i > 0) else a
-        elbow = _pick_clear_elbow(a, b, p_prev, edge_mask)
+        elbow = _pick_clear_elbow(a, b, pts[(i - 1) % n] if (closed or i > 0) else a, edge_mask)
         if elbow is not None:
             out.append(elbow)
     if not closed and n > 0:
@@ -182,25 +182,23 @@ def _pt_leg_flags(
     return non_wall, float(leg_dist_m[pr, pc]) <= tight_leg_m + 0.22
 
 
+def _lollipop_candidate_ok(step: int, tot_arc: float, leg_cnt: int, neck: float, best_arc: float, edge_mask, p0, p1) -> bool:
+    return step >= 3 and tot_arc >= 0.45 and leg_cnt >= 0.5 * (step - 1) and neck <= 0.20 and tot_arc > best_arc and _line_clear_on_mask(edge_mask, p0, p1)
+
+
 def _find_best_lollipop_at(pts: list, pf: list, i: int, edge_mask: np.ndarray, res: float, best_arc: float):
-    n = len(pts)
-    arc = 0.0
-    non_wall_leg = 0
-    best_span = None
+    n, arc, non_wall_leg, best_span = len(pts), 0.0, 0, None
     for step in range(2, min(n - 2, 24)):
         pk, ck = (i + step - 1) % n, (i + step) % n
         if not pf[pk][0]:
             break
         arc += math.hypot(pts[pk][0] - pts[(pk - 1) % n][0], pts[pk][1] - pts[(pk - 1) % n][1])
-        if pf[pk][1]:
-            non_wall_leg += 1
+        non_wall_leg += int(bool(pf[pk][1]))
         tot_arc = (arc + math.hypot(pts[ck][0] - pts[pk][0], pts[ck][1] - pts[pk][1])) * res
         if tot_arc > 2.4:
             break
-        if step >= 3 and tot_arc >= 0.45 and non_wall_leg >= 0.5 * (step - 1):
-            neck = math.hypot(pts[ck][0] - pts[i][0], pts[ck][1] - pts[i][1]) * res
-            if neck <= 0.20 and tot_arc > best_arc and _line_clear_on_mask(edge_mask, pts[i], pts[ck]):
-                best_arc, best_span = tot_arc, (i, step)
+        if _lollipop_candidate_ok(step, tot_arc, non_wall_leg, math.hypot(pts[ck][0] - pts[i][0], pts[ck][1] - pts[i][1]) * res, best_arc, edge_mask, pts[i], pts[ck]):
+            best_arc, best_span = tot_arc, (i, step)
     return best_arc, best_span
 
 

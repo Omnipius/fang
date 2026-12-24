@@ -227,23 +227,19 @@ def _flatten_stepped_panes(p: list, segs: list, ax: str, res: float) -> bool:
     return changed
 
 
+def _hook_aligned_next(cand: list, nxt: list, ax: str, along: int, perp: int, base_p: float, dir0: int, edge_axis_fn) -> bool:
+    return abs(cand[perp] - base_p) <= 1.2 and edge_axis_fn(cand, nxt) == ax and (nxt[along] - cand[along]) * dir0 >= 2.0
+
+
 def _find_hook_end(out: list, i: int, ax: str, max_hook: float, max_dep: float, edge_axis_fn):
-    n = len(out)
-    along, perp = (0, 1) if ax == "H" else (1, 0)
-    a, b = out[i], out[(i + 1) % n]
-    dir0 = 1 if b[along] >= a[along] else -1
+    n, (along, perp) = len(out), (0, 1) if ax == "H" else (1, 0)
+    b, dir0, j = out[(i + 1) % n], (1 if out[(i + 1) % n][along] >= out[i][along] else -1), (i + 2) % n
     base_p = b[perp]
-    j = (i + 2) % n
     for steps in range(12):
-        if j == i:
+        if j == i or abs(out[j][along] - b[along]) > max_hook or abs(out[j][perp] - base_p) > max_dep:
             return None
-        cand = out[j]
-        if abs(cand[along] - b[along]) > max_hook or abs(cand[perp] - base_p) > max_dep:
-            return None
-        nxt = out[(j + 1) % n]
-        if steps >= 2 and abs(cand[perp] - base_p) <= 1.2 and edge_axis_fn(cand, nxt) == ax:
-            if (nxt[along] - cand[along]) * dir0 >= 2.0:
-                return steps, j, base_p
+        if steps >= 2 and _hook_aligned_next(out[j], out[(j + 1) % n], ax, along, perp, base_p, dir0, edge_axis_fn):
+            return steps, j, base_p
         j = (j + 1) % n
     return None
 
@@ -389,24 +385,24 @@ def _align_would_cross(p: list, move_i: int, perp: int, ref_p: float) -> bool:
     return False
 
 
-def _try_align_bumpout_at(p: list, i: int, gap: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
+def _bumpout_arms_perp(p: list, move_i: int, perp_ax: str, edge_axis_fn) -> bool:
     n = len(p)
-    ax = edge_axis_fn(p[i], p[(i + 1) % n])
+    return edge_axis_fn(p[(move_i - 1) % n], p[move_i]) == perp_ax and edge_axis_fn(p[(move_i + 1) % n], p[(move_i + 2) % n]) == perp_ax
+
+
+def _try_align_bumpout_at(p: list, i: int, gap: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
+    n, ax = len(p), edge_axis_fn(p[i], p[(i + 1) % len(p)])
     if ax not in ("H", "V") or any(arc_flags[(i + k) % n] for k in range(-1, gap + 2)):
         return False
     if not _bumpout_valid(p, i, gap, ax, res, edge_axis_fn):
         return False
     along, perp = (0, 1) if ax == "H" else (1, 0)
-    perp_ax = "V" if ax == "H" else "H"
     l1 = abs(p[(i + 1) % n][along] - p[i][along])
     l2 = abs(p[(i + gap + 1) % n][along] - p[(i + gap) % n][along])
     move_i, ref_p = ((i + gap) % n, p[i][perp]) if l1 >= l2 else (i, p[(i + gap) % n][perp])
-    pm, m2, m3 = (move_i - 1) % n, (move_i + 1) % n, (move_i + 2) % n
-    if edge_axis_fn(p[pm], p[move_i]) != perp_ax or edge_axis_fn(p[m2], p[m3]) != perp_ax:
+    if not _bumpout_arms_perp(p, move_i, "V" if ax == "H" else "H", edge_axis_fn) or _align_would_cross(p, move_i, perp, ref_p):
         return False
-    if _align_would_cross(p, move_i, perp, ref_p):
-        return False
-    p[move_i][perp] = p[m2][perp] = ref_p
+    p[move_i][perp] = p[(move_i + 1) % n][perp] = ref_p
     return True
 
 
@@ -430,29 +426,27 @@ def _align_walls_across_bumpouts(p: list, res: float, arc_edge_fn, edge_axis_fn,
     return cur
 
 
-def _try_straighten_at(p: list, i: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
-    ax = edge_axis_fn(p[i], p[(i + 1) % len(p)])
-    if ax not in ("H", "V") or arc_flags[i]:
-        return False
-    if _is_run_interior(p, i, ax, max(2.0, 0.045 / res), arc_flags, edge_axis_fn):
-        return False
-    segs = _collect_wall_run(p, i, ax, res, arc_flags, edge_axis_fn)
-    if len(segs) < 2:
-        return False
-    if _flatten_short_notches(p, segs, ax, res):
-        return True
+def _apply_straight_run(p: list, segs: list, ax: str, res: float) -> bool:
     dims = _run_dims_straightenable(segs, res)
     if dims == -2.0:
         return _flatten_stepped_panes(p, segs, ax, res)
-    if dims < 0.0:
-        return False
-    target = _pick_straight_target(segs, res)
+    target = None if dims < 0.0 else _pick_straight_target(segs, res)
     if target is None:
         return False
     perp = 1 if ax == "H" else 0
     for ia, ib, _, _, _ in segs:
         p[ia][perp] = p[ib][perp] = target
     return True
+
+
+def _try_straighten_at(p: list, i: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
+    ax = edge_axis_fn(p[i], p[(i + 1) % len(p)])
+    if ax not in ("H", "V") or arc_flags[i] or _is_run_interior(p, i, ax, max(2.0, 0.045 / res), arc_flags, edge_axis_fn):
+        return False
+    segs = _collect_wall_run(p, i, ax, res, arc_flags, edge_axis_fn)
+    if len(segs) < 2:
+        return False
+    return True if _flatten_short_notches(p, segs, ax, res) else _apply_straight_run(p, segs, ax, res)
 
 
 def _run_straighten_loop(p: list, res: float, edge_axis_fn, arc_edge_fn, clean_collinear_fn) -> list:

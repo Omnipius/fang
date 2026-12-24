@@ -16,21 +16,21 @@ def _fuse_gap(ir_valid: bool, ir_gap: float, lds_valid: bool, lds_gap: float, mi
     return lds_gap if lds_valid else ir_gap
 
 
-def _apply_peel_guard(fit: dict, gap_m: float, gap_err: float, w_wall: float, vt: float, wt: float, params: dict) -> tuple:
-    base_w = wt if params["suppress"] else w_wall
-    if fit["fr_intrude"]:
-        return min(vt, 0.075), max(base_w, params["w_intr"])
-    if fit["fr_step_ahead"]:
-        return min(vt, 0.080), max(base_w, params["w_step"])
-    if gap_m < params["close_peel"]:
-        return min(vt, 0.08), max(base_w, params["peel_w"])
-    if params["suppress"]:
-        if gap_err < 0.0 and gap_m < 0.010:
-            return (min(vt, 0.095) if gap_m < params["close_slow"] else vt), max(wt, w_wall)
-        return vt, wt
+def _peel_guard_default(gap_m: float, w_wall: float, vt: float, wt: float, params: dict) -> tuple:
     vt_out = min(vt, 0.095) if gap_m < params["close_slow"] else vt
     wt_out = w_wall if params["cte"] <= 0.25 else clamp(0.55 * wt + 0.45 * w_wall, -0.34, 0.34)
     return vt_out, wt_out
+
+
+def _apply_peel_guard(fit: dict, gap_m: float, gap_err: float, w_wall: float, vt: float, wt: float, params: dict) -> tuple:
+    base_w = wt if params["suppress"] else w_wall
+    if fit["fr_intrude"] or fit["fr_step_ahead"]:
+        return (min(vt, 0.075), max(base_w, params["w_intr"])) if fit["fr_intrude"] else (min(vt, 0.080), max(base_w, params["w_step"]))
+    if gap_m < params["close_peel"]:
+        return min(vt, 0.08), max(base_w, params["peel_w"])
+    if not params["suppress"]:
+        return _peel_guard_default(gap_m, w_wall, vt, wt, params)
+    return ((min(vt, 0.095) if gap_m < params["close_slow"] else vt), max(wt, w_wall)) if (gap_err < 0.0 and gap_m < 0.010) else (vt, wt)
 
 
 def _corner_psi_des(esp, fit: dict, gap_m: float, along_rem: float, use_cushion: bool) -> float:

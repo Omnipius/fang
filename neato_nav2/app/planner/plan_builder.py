@@ -130,28 +130,33 @@ def _emit_kin_loop_segments(state: dict, loop_wps: list, phase_prefix: str, seq_
             state["prev_rc"] = ((h - 1) - (ny - oy) / res, (nx - ox) / res)
 
 
+def _stripe_seg_phase(wpt: dict, prev_rc: tuple, w_rc: tuple, safe_m, res: float, lane_step: int) -> str:
+    if str(wpt.get("phase") or "") == "transit_stripe":
+        return "transit_stripe"
+    jump = math.hypot(w_rc[0] - prev_rc[0], w_rc[1] - prev_rc[1])
+    if jump > max(1.10 / max(0.01, res), 1.85 * lane_step) or not _line_clear_on_mask(safe_m, prev_rc, w_rc):
+        return "transit_stripe"
+    return "stripe"
+
+
 def _emit_stripe_segments(state: dict, stripe_world: list, zid: str, ctx: dict):
     if not stripe_world:
         return
-    h, res, ox, oy, safe, lane_step = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"], ctx["safe"], ctx["lane_step"]
+    h, res, ox, oy, lane_step = ctx["h"], ctx["res"], ctx["ox"], ctx["oy"], ctx["lane_step"]
     safe_m = ctx["safe_leg"] if ctx.get("has_leg_probes") else ctx["safe"]
     s0_rc = ((h - 1) - (float(stripe_world[0]["y"]) - oy) / res, (float(stripe_world[0]["x"]) - ox) / res)
     if state["prev_rc"] is not None:
         _emit_segment(state, state["prev_rc"], s0_rc, safe_m, "transit_stripe", zid, 0, ctx)
     else:
         state["prev_rc"] = s0_rc
-    for wi in range(1, len(stripe_world)):
-        wpt = stripe_world[wi]
+    for wi, wpt in enumerate(stripe_world[1:], 1):
         if wpt.get("action") == "rotate":
             continue
         w_rc = ((h - 1) - (float(wpt["y"]) - oy) / res, (float(wpt["x"]) - ox) / res)
-        jump_cells = math.hypot(w_rc[0] - state["prev_rc"][0], w_rc[1] - state["prev_rc"][1])
-        if jump_cells <= 0.25:
+        if math.hypot(w_rc[0] - state["prev_rc"][0], w_rc[1] - state["prev_rc"][1]) <= 0.25:
             state["prev_rc"] = w_rc
             continue
-        is_transit_wp = str(wpt.get("phase") or "") == "transit_stripe"
-        s_ph = "transit_stripe" if (is_transit_wp or jump_cells > max(1.10 / max(0.01, res), 1.85 * lane_step) or not _line_clear_on_mask(safe_m, state["prev_rc"], w_rc)) else "stripe"
-        _emit_segment(state, state["prev_rc"], w_rc, safe_m, s_ph, zid, wi, ctx)
+        _emit_segment(state, state["prev_rc"], w_rc, safe_m, _stripe_seg_phase(wpt, state["prev_rc"], w_rc, safe_m, res, lane_step), zid, wi, ctx)
 
 
 def _floop_pt_dist(dmap, pt, cur_rc, h: int, w: int) -> float:
@@ -314,6 +319,10 @@ def _emit_zone_paths(z: dict, z_mask, z_edge, floops, z_stripe_pts, state: dict,
     return edge_world, floop_world, stripe_world
 
 
+def _count_corner_kind(wps: list, kind: str) -> int:
+    return sum(1 for wp in wps if wp.get("corner") == kind)
+
+
 def _build_single_zone(z: dict, state: dict, ctx: dict, next_rc=None):
     z_mask, cleanable, edge_cleanable, stripe_cleanable = _zone_edge_masks(z, ctx)
     cells = int(np.count_nonzero(cleanable | edge_cleanable | (ctx["safe_leg"] & z_mask)))
@@ -327,20 +336,20 @@ def _build_single_zone(z: dict, state: dict, ctx: dict, next_rc=None):
     edge_world, floop_world, stripe_world = _emit_zone_paths(z, z_mask, z_edge, floops, z_stripe_pts, state, ctx, ref_xy=ref_xy)
     if edge_entry is not None and edge_world:
         edge_entry = {**edge_entry, "x": edge_world[0]["x"], "y": edge_world[0]["y"], "yaw": edge_world[0]["yaw"]}
-    state["edge_count_all"] += len(edge_world) + sum(len(fl) for fl in floop_world)
+    all_edge = edge_world + [wp for fl in floop_world for wp in fl]
+    state["edge_count_all"] += len(all_edge)
     state["stripe_wps_all"].extend(stripe_world)
     state["total_runs"] += int(sweep_info["num_runs"])
     state["total_turns"] += int(sweep_info["u_turns"])
     state["total_diversion_turns"] += int(sweep_info.get("diversion_turns", 0))
     state["total_furniture_loops"] += len(floop_world)
-    all_edge = edge_world + [wp for fl in floop_world for wp in fl]
     return {
         "zone_id": z["id"], "zone_name": z["name"], "polygon": z["polygon"], "edge_entry": edge_entry,
         "edge_waypoints": edge_world, "furniture_edge_waypoints": floop_world,
         "sweep_angle_deg": sweep_info["angle_deg"], "run_count": sweep_info["num_runs"],
         "turn_count": sweep_info["u_turns"], "leg_probe_count": int(sweep_info.get("leg_probe_count", 0)),
-        "inside_corners": sum(1 for wp in all_edge if wp.get("corner") == "inside"),
-        "outside_corners": sum(1 for wp in all_edge if wp.get("corner") == "outside"),
+        "inside_corners": _count_corner_kind(all_edge, "inside"),
+        "outside_corners": _count_corner_kind(all_edge, "outside"),
         "stripe_waypoints": stripe_world,
     }
 
@@ -408,60 +417,39 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     }
 
 
+def _assemble_plan_stats(state: dict, zone_plans: list, res: float) -> dict:
+    return {
+        "waypoint_count": len(state["stripe_wps_all"]),
+        "edge_waypoint_count": state["edge_count_all"],
+        "edge_entry_count": sum(1 for zp in zone_plans if zp["edge_entry"] is not None),
+        "furniture_loop_count": state["total_furniture_loops"],
+        "total_runs": state["total_runs"],
+        "total_turns": state["total_turns"],
+        "diversion_turns": state["total_diversion_turns"],
+        "leg_probe_runs": sum(zp.get("leg_probe_count", 0) for zp in zone_plans),
+        "est_length_m": round(state["est_len"], 2),
+        "transit_length_m": round(state["transit_len"], 2),
+        "cleanable_area_m2": round(state["total_cleanable_cells"] * res * res, 2),
+        "zone_count": len(zone_plans),
+    }
+
+
 def plan_coverage(
-    selected_zones: list,
-    meta: dict,
-    map_pgm: str = "/data/maps/map.pgm",
-    keepout_pgm: str = "/data/maps/keepout_mask.pgm",
-    lane_spacing_m: float = 0.25,
-    wall_clearance_m: float = 0.20,
-    start_xy: tuple = (0.0, 0.0),
-    perimeter_pass: bool = True,
-    edge_clearance_m: float = 0.165,
-    display_pgm: str = None,
-    leg_clearance_m: float = 0.175,
-    live_env_pgm: str = None,
-    all_zones: list = None,
-    kin_loader=None,
+    selected_zones: list, meta: dict, map_pgm: str = "/data/maps/map.pgm", keepout_pgm: str = "/data/maps/keepout_mask.pgm",
+    lane_spacing_m: float = 0.25, wall_clearance_m: float = 0.20, start_xy: tuple = (0.0, 0.0), perimeter_pass: bool = True,
+    edge_clearance_m: float = 0.165, display_pgm: str = None, leg_clearance_m: float = 0.175, live_env_pgm: str = None,
+    all_zones: list = None, kin_loader=None,
 ) -> dict:
     """Compute kinematic perimeter, boustrophedon stripes, shortest transits, and leg-maze probes."""
     if not selected_zones:
         return _empty_plan()
-    kin = kin_loader() if kin_loader else {}
-    ctx = _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, edge_clearance_m, display_pgm, leg_clearance_m, live_env_pgm, all_zones, kin)
+    ctx = _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, edge_clearance_m, display_pgm, leg_clearance_m, live_env_pgm, all_zones, kin_loader() if kin_loader else {})
     ordered_zones, ordered_reps = order_zones_optimal(selected_zones, ctx["edge_safe"], ctx["safe_leg"], ctx, ctx["start_rc"])
-    active = [
-        (z, rep) for z, rep in zip(ordered_zones, ordered_reps)
-        if np.any((ctx["safe"] | ctx["edge_safe_walls"] | ctx["safe_leg"]) & _get_zone_mask(z, ctx))
-    ]
-    state = {
-        "segments": [], "stripe_wps_all": [], "edge_count_all": 0, "total_runs": 0, "total_turns": 0,
-        "total_diversion_turns": 0, "total_furniture_loops": 0, "total_cleanable_cells": 0,
-        "est_len": 0.0, "transit_len": 0.0, "prev_rc": None, "cur_rc": ctx["start_rc"],
-    }
+    nav_any = ctx["safe"] | ctx["edge_safe_walls"] | ctx["safe_leg"]
+    active = [(z, rep) for z, rep in zip(ordered_zones, ordered_reps) if np.any(nav_any & _get_zone_mask(z, ctx))]
+    state = {"segments": [], "stripe_wps_all": [], "edge_count_all": 0, "total_runs": 0, "total_turns": 0, "total_diversion_turns": 0, "total_furniture_loops": 0, "total_cleanable_cells": 0, "est_len": 0.0, "transit_len": 0.0, "prev_rc": None, "cur_rc": ctx["start_rc"]}
     zone_plans = [
         zp for i, (z, _rep) in enumerate(active)
-        if (zp := _build_single_zone(
-            z, state, ctx,
-            next_rc=(find_zone_doorway_rc(z, active[i + 1][0], ctx["edge_safe"], ctx["safe_leg"], ctx) if i + 1 < len(active) else None),
-        )) is not None
+        if (zp := _build_single_zone(z, state, ctx, next_rc=(find_zone_doorway_rc(z, active[i + 1][0], ctx["edge_safe"], ctx["safe_leg"], ctx) if i + 1 < len(active) else None))) is not None
     ]
-    return {
-        "waypoints": state["stripe_wps_all"],
-        "zone_plans": zone_plans,
-        "segments": state["segments"],
-        "stats": {
-            "waypoint_count": len(state["stripe_wps_all"]),
-            "edge_waypoint_count": state["edge_count_all"],
-            "edge_entry_count": sum(1 for zp in zone_plans if zp["edge_entry"] is not None),
-            "furniture_loop_count": state["total_furniture_loops"],
-            "total_runs": state["total_runs"],
-            "total_turns": state["total_turns"],
-            "diversion_turns": state["total_diversion_turns"],
-            "leg_probe_runs": sum(zp.get("leg_probe_count", 0) for zp in zone_plans),
-            "est_length_m": round(state["est_len"], 2),
-            "transit_length_m": round(state["transit_len"], 2),
-            "cleanable_area_m2": round(state["total_cleanable_cells"] * ctx["res"] * ctx["res"], 2),
-            "zone_count": len(zone_plans),
-        },
-    }
+    return {"waypoints": state["stripe_wps_all"], "zone_plans": zone_plans, "segments": state["segments"], "stats": _assemble_plan_stats(state, zone_plans, ctx["res"])}

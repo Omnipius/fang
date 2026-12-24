@@ -112,21 +112,24 @@ def _near_failed(gx: float, gy: float, failed_goals: list) -> bool:
     return any(math.hypot(gx - fx, gy - fy) < 0.35 for fx, fy in (failed_goals or ()))
 
 
+def _frontier_info_gain(n_pts: int, reach: list, gr: int, gc: int, occ_c: np.ndarray, vis_c) -> tuple:
+    hc, wc = occ_c.shape
+    near_wall = bool(np.any(occ_c[max(0, gr - 6) : min(hc, gr + 7), max(0, gc - 6) : min(wc, gc + 7)]))
+    unvisited = vis_c is not None and not bool(any(vis_c[r, c] for r, c, _ in reach))
+    return float(n_pts) * (1.25 if near_wall else 1.0) * (1.35 if unvisited else 1.0), near_wall
+
+
 def _score_frontier(pts: list, dist_c: np.ndarray, occ_c: np.ndarray, vis_c, h: int, k: int, res: float, c_res: float, ox: float, oy: float, failed_goals: list):
     reach = [(r, c, float(dist_c[r, c])) for r, c in pts if math.isfinite(float(dist_c[r, c]))]
     if not reach:
         return None
-    mr = sum(r for r, _, _ in reach) / len(reach)
-    mc = sum(c for _, c, _ in reach) / len(reach)
+    mr, mc = sum(r for r, _, _ in reach) / len(reach), sum(c for _, c, _ in reach) / len(reach)
     gr, gc, gd = min(reach, key=lambda item: (item[0] - mr) ** 2 + (item[1] - mc) ** 2)
     gx, gy = _cell_to_world(gr, gc, h, k, res, ox, oy)
     if _near_failed(gx, gy, failed_goals):
         return None
-    hc, wc = occ_c.shape
-    near_wall = bool(np.any(occ_c[max(0, gr - 6) : min(hc, gr + 7), max(0, gc - 6) : min(wc, gc + 7)]))
-    unvisited = vis_c is not None and not bool(any(vis_c[r, c] for r, c, _ in reach))
+    info_gain, near_wall = _frontier_info_gain(len(pts), reach, gr, gc, occ_c, vis_c)
     dist_m = gd * c_res
-    info_gain = float(len(pts)) * (1.25 if near_wall else 1.0) * (1.35 if unvisited else 1.0)
     return {"x": round(gx, 3), "y": round(gy, 3), "dist_m": round(dist_m, 3), "cells": len(pts), "score": round(info_gain / (dist_m + 0.6), 4), "near_wall": near_wall}
 
 

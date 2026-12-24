@@ -235,18 +235,22 @@ def _build_ring_lines(simp: list, inside_shift_cells: float, mask: np.ndarray, i
     return _build_inward_lines(simp, inside_shift_cells, mask)
 
 
-def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False, res: float = 0.05, edge_tighten_ctx: dict = None) -> list:
-    """Convert an axis-aligned pixel-corner loop into clean intersections at exact inward offset."""
-    if len(corner_xy_pts) < 4:
-        return []
-    r_f = max(0.01, float(res))
+def _simplify_ring_corners(corner_xy_pts: list, mask: np.ndarray, r_f: float) -> list:
     merged = _merge_collinear_corners(corner_xy_pts)
     _collapse_stairsteps(merged, mask, "ubump", passes=3, res=r_f)
     _collapse_stairsteps(merged, mask, "zstep", passes=4, res=r_f)
     simp = simplify_preserving_ortho(merged, eps=max(0.65, 0.025 / r_f), min_ortho_cells=max(2.0, 0.055 / r_f))
     if len(simp) >= 2 and simp[0] == simp[-1]:
         simp = simp[:-1]
-    simp = simp if len(simp) >= 3 else merged
+    return simp if len(simp) >= 3 else merged
+
+
+def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False, res: float = 0.05, edge_tighten_ctx: dict = None) -> list:
+    """Convert an axis-aligned pixel-corner loop into clean intersections at exact inward offset."""
+    if len(corner_xy_pts) < 4:
+        return []
+    r_f = max(0.01, float(res))
+    simp = _simplify_ring_corners(corner_xy_pts, mask, r_f)
     want_ccw = not is_hole
     a2_w = _signed_world_area2(simp, is_rc=False)
     if (want_ccw and a2_w < 0.0) or ((not want_ccw) and a2_w > 0.0):
@@ -254,8 +258,7 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
     lines = _build_ring_lines(simp, inside_shift_cells, mask, is_hole, edge_tighten_ctx)
     if len(lines) < 3:
         return []
-    raw_ring = _enforce_ring_winding(_intersect_shifted_lines(lines, mask, total_in=0.5 + inside_shift_cells, res=r_f), want_ccw)
-    sm = _smooth_micro_ledges(raw_ring, mask, max_step=0.025 / r_f, res=r_f)
+    sm = _smooth_micro_ledges(_enforce_ring_winding(_intersect_shifted_lines(lines, mask, total_in=0.5 + inside_shift_cells, res=r_f), want_ccw), mask, max_step=0.025 / r_f, res=r_f)
     return sm if is_hole else tighten_edge_ring(sm, mask, edge_tighten_ctx, r_f)
 
 
@@ -305,16 +308,16 @@ def _loop_dmap(raw_loops: list, nav_mask: np.ndarray, start_rc: tuple, res: floa
     return _dijkstra_dist_map(nav_mask, start_rc, targets=targets or None, res=res)
 
 
+def _outer_polys_sorted(polys: list) -> list:
+    return sorted([p for p in polys if _signed_world_area2(p, is_rc=False) < 0.0] or polys, key=len, reverse=True)
+
+
 def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None, edge_tighten_ctx: dict = None) -> list:
     """Trace all crisp world-CCW orthogonal outer perimeter contours of mask, sorted longest first."""
     polys = _trace_boundary_polygons(mask)
     if not polys:
         return []
-    # _trace_boundary_polygons emits outer contours with negative signed world area2 and inner holes positive.
-    outer_polys = [p for p in polys if _signed_world_area2(p, is_rc=False) < 0.0]
-    polys = outer_polys if outer_polys else polys
-    polys.sort(key=len, reverse=True)
-    raw_loops = [lp for poly in polys if (lp := _clean_orthogonal_ring_rc(poly, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res, edge_tighten_ctx=edge_tighten_ctx))]
+    raw_loops = [lp for poly in _outer_polys_sorted(polys) if (lp := _clean_orthogonal_ring_rc(poly, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res, edge_tighten_ctx=edge_tighten_ctx))]
     if dist_map is None and nav_mask is not None and raw_loops:
         dist_map = _loop_dmap(raw_loops, nav_mask, start_rc, res)
     return [_rotate_closed_loop(loop, start_rc, dist_map=dist_map, mask=mask) for loop in raw_loops]
@@ -397,6 +400,14 @@ def _extract_furniture_loops(
     return loops
 
 
+def _edge_sample_ts(length: float, off: float) -> list:
+    span = max(0.0, length - 2.0 * off)
+    if length <= 0.56 or span <= 1e-6:
+        return [0.5]
+    n_s = max(1, int(math.ceil(span / 0.25)))
+    return [(off + span * k / float(n_s)) / length for k in range(n_s + 1)]
+
+
 def _sample_single_edge(ring: list, idx: int, n: int, edge_safe, res: float, ox: float, oy: float, h: int, w: int) -> list:
     a, b = ring[idx], ring[(idx + 1) % n]
     dx, dy = float(b["x"]) - float(a["x"]), float(b["y"]) - float(a["y"])
@@ -407,14 +418,8 @@ def _sample_single_edge(ring: list, idx: int, n: int, edge_safe, res: float, ox:
     if edge_safe is None:
         t = (off / length) if idx == 0 else (1.0 - off / length)
         return [(idx, round(float(a["x"]) + t * dx, 3), round(float(a["y"]) + t * dy, 3), yaw, length, 0, 0)]
-    span = max(0.0, length - 2.0 * off)
-    if length <= 0.56 or span <= 1e-6:
-        ts = [0.5]
-    else:
-        n_s = max(1, int(math.ceil(span / 0.25)))
-        ts = [(off + span * k / float(n_s)) / length for k in range(n_s + 1)]
     out = []
-    for t in ts:
+    for t in _edge_sample_ts(length, off):
         mx, my = round(float(a["x"]) + t * dx, 3), round(float(a["y"]) + t * dy, 3)
         cr, cc = int(round((h - 1) - (my - oy) / res)), int(round((mx - ox) / res))
         if 0 <= cr < h and 0 <= cc < w and bool(edge_safe[cr, cc]):

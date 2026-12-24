@@ -144,44 +144,46 @@ def _apply_dock_pose_fields(dock_cal: dict, dock_pose, staging_dist_m: float):
     dock_cal["dock_staging_yaw"] = round(dth, 4)
 
 
+def _copy_existing_dock_pose(existing: dict, dock_cal: dict):
+    for k in ("dock_pose", "dock_staging_x", "dock_staging_y", "dock_staging_yaw"):
+        if k in existing and k not in dock_cal:
+            dock_cal[k] = existing[k]
+
+
 def persist_dock_calibration(
-    dock_calib_ranges,
-    compute_fn,
-    cal_path: str = "/data/dock_calibration.json",
-    dock_pose=None,
-    staging_dist_m: float = 0.48,
+    dock_calib_ranges, compute_fn, cal_path: str = "/data/dock_calibration.json", dock_pose=None, staging_dist_m: float = 0.48,
 ) -> dict:
     existing = load_dock_calibration(cal_path)
     dock_cal = dict(existing) if (dock_calib_ranges is None and existing) else compute_fn(dock_calib_ranges)
     if dock_pose is not None:
         _apply_dock_pose_fields(dock_cal, dock_pose, staging_dist_m)
     elif existing:
-        for k in ("dock_pose", "dock_staging_x", "dock_staging_y", "dock_staging_yaw"):
-            if k in existing and k not in dock_cal:
-                dock_cal[k] = existing[k]
+        _copy_existing_dock_pose(existing, dock_cal)
     if (dock_calib_ranges is not None) or (dock_pose is not None) or (not os.path.exists(cal_path)):
         _atomic_write_json(cal_path, dock_cal)
         _mirror_dock_cal_to_ha(cal_path)
     return dock_cal
 
 
-def persist_remap_sensor_features(node, maps_dir: str = "/data/maps", load_fn=None, save_fn=None, mirror_fn=None) -> dict:
-    load_fn = load_fn or load_sensor_features
-    save_fn = save_fn or save_sensor_features
-    mirror_fn = mirror_fn or _mirror_to_ha
+def _node_session_obs(node) -> tuple:
     obs = {
         "bumper_overhang": list(getattr(node, "_session_overhang_obs", []) or []),
         "ir_bias": list(getattr(node, "_session_ir_bias_obs", []) or []),
         "lidar_passthrough": list(getattr(node, "_session_passthrough_obs", []) or []),
     }
-    clear_pts = list(getattr(node, "_session_clean_poses", []) or [])
+    return obs, list(getattr(node, "_session_clean_poses", []) or [])
+
+
+def persist_remap_sensor_features(node, maps_dir: str = "/data/maps", load_fn=None, save_fn=None, mirror_fn=None) -> dict:
+    load_fn, save_fn, mirror_fn = load_fn or load_sensor_features, save_fn or save_sensor_features, mirror_fn or _mirror_to_ha
+    obs, clear_pts = _node_session_obs(node)
     if not any(obs.values()) and not clear_pts:
         return {}
     sf_path = os.path.join(maps_dir, "sensor_features.json")
     feats, stats = merge_session_observations(load_fn(sf_path), obs, clear_pts=clear_pts)
-    if save_fn(feats, sf_path):
-        mirror_fn(sf_path, maps_dir)
-        node._session_overhang_obs, node._session_ir_bias_obs = [], []
-        node._session_passthrough_obs, node._session_clean_poses = [], []
-        return stats
-    return {}
+    if not save_fn(feats, sf_path):
+        return {}
+    mirror_fn(sf_path, maps_dir)
+    node._session_overhang_obs, node._session_ir_bias_obs = [], []
+    node._session_passthrough_obs, node._session_clean_poses = [], []
+    return stats

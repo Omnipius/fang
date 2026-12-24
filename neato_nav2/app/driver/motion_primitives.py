@@ -53,19 +53,22 @@ class MotionPrimitivesMixin:
             return "touch"
         return None
 
+    def _poll_motion_abort(self, stop_on_obstacle: bool, stop_on_bumper: bool):
+        if not self.engaged or self.wheel_drops:
+            return "fault"
+        if self.goal_cancel_ev.is_set():
+            self._send_line("#STOP_WHEELS")
+            return "cancelled"
+        if self.uart_fault_ev.is_set():
+            return self._wait_uart_during_motion()
+        return self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
+
     def _wait_motion_ev(self, ev: threading.Event, timeout_s: float, stop_on_obstacle: bool = False, stop_on_bumper: bool = False) -> str:
         deadline = time.monotonic() + float(timeout_s)
         while time.monotonic() < deadline:
-            if not self.engaged or self.wheel_drops:
-                return "fault"
-            if self.goal_cancel_ev.is_set():
-                self._send_line("#STOP_WHEELS")
-                return "cancelled"
-            if self.uart_fault_ev.is_set():
-                return self._wait_uart_during_motion()
-            hit = self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
-            if hit is not None:
-                return hit
+            res = self._poll_motion_abort(stop_on_obstacle, stop_on_bumper)
+            if res is not None:
+                return res
             if ev.is_set():
                 return "done"
             rem = deadline - time.monotonic()
@@ -73,10 +76,8 @@ class MotionPrimitivesMixin:
                 break
             self._wait_motion_cond(min(0.08, rem))
         hit = self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
-        if hit is not None:
-            return hit
-        if ev.is_set():
-            return "done"
+        if hit is not None or ev.is_set():
+            return hit if hit is not None else "done"
         self._send_line("#STOP_WHEELS")
         return "timeout"
 

@@ -23,6 +23,16 @@ class FrameEventsMixin:
             pose = getattr(self, "amcl_pose", None)
             self._recent_bump_pose = (float(pose[0]), float(pose[1]), float(pose[2])) if pose and len(pose) >= 3 else None
 
+    def _parse_bump_lead(self, parts: list, bmask_ev: int) -> tuple:
+        if len(parts) >= 4:
+            try:
+                return int(parts[2]), float(parts[3])
+            except ValueError:
+                return 0, None
+        if (bmask_ev & 6) == 6:
+            return self._compute_bump_diff_from_onsets()
+        return (bmask_ev & 6, None) if (bmask_ev & 6) in (2, 4) else (0, None)
+
     def _handle_bumper_event(self, ev: str):
         parts = ev.split()
         if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
@@ -32,17 +42,7 @@ class FrameEventsMixin:
             bits = (("LSIDE", 1), ("LFRONT", 2), ("RFRONT", 4), ("RSIDE", 8), ("LLDS", 16), ("RLDS", 32))
             self.last_bump_event_mask = sum(bit for name, bit in bits if b.get(name))
         bmask_ev = int(getattr(self, "last_bump_event_mask", 0) or 0)
-        if len(parts) >= 4:
-            try:
-                self.last_bump_lead_bit, self.last_bump_diff_ms = int(parts[2]), float(parts[3])
-            except ValueError:
-                self.last_bump_lead_bit, self.last_bump_diff_ms = 0, None
-        elif (bmask_ev & 6) == 6:
-            self.last_bump_lead_bit, self.last_bump_diff_ms = self._compute_bump_diff_from_onsets()
-        elif (bmask_ev & 6) in (2, 4):
-            self.last_bump_lead_bit, self.last_bump_diff_ms = bmask_ev & 6, None
-        else:
-            self.last_bump_lead_bit, self.last_bump_diff_ms = 0, None
+        self.last_bump_lead_bit, self.last_bump_diff_ms = self._parse_bump_lead(parts, bmask_ev)
         self._record_recent_bump(bmask_ev)
         self.bumper_ev.set()
         self.move_done_ev.set()

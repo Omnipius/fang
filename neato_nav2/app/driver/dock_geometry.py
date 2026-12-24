@@ -311,19 +311,18 @@ def collect_dock_side_pts(ranges: list) -> list:
     return pts
 
 
+def _side_wall_fit_ok(m: float, b: float, inliers: list) -> tuple:
+    rms = math.sqrt(sum((p[1] - (m * p[0] + b)) ** 2 for p in inliers) / len(inliers))
+    d_wall = abs(b) / math.hypot(1.0, m)
+    return (round(d_wall, 3), round(-math.atan(m), 3)) if (rms <= 0.015 and abs(m) < 0.45 and 0.18 <= d_wall <= 0.65) else None
+
+
 def estimate_side_dock_wall(ranges: list):
     pts = collect_dock_side_pts(ranges)
     fit1 = ols_y_of_x(pts) if len(pts) >= 12 else None
     inliers = [p for p in pts if abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015] if fit1 is not None else []
     fit2 = ols_y_of_x(inliers) if len(inliers) >= 10 else None
-    if fit2 is None:
-        return None
-    m, b = fit2
-    rms = math.sqrt(sum((p[1] - (m * p[0] + b)) ** 2 for p in inliers) / len(inliers))
-    d_wall = abs(b) / math.hypot(1.0, m)
-    if rms <= 0.015 and abs(m) < 0.45 and 0.18 <= d_wall <= 0.65:
-        return (round(d_wall, 3), round(-math.atan(m), 3))
-    return None
+    return None if fit2 is None else _side_wall_fit_ok(fit2[0], fit2[1], inliers)
 
 
 def measure_dock_from_scan(

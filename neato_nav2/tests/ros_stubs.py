@@ -68,17 +68,16 @@ _ATTR_BINDINGS = (
 )
 
 
+def _stub_pkg_group(root_pkg: str, mods: tuple):
+    if root_pkg not in sys.modules and importlib.util.find_spec(root_pkg) is not None:
+        return
+    for mod_name in mods:
+        sys.modules.setdefault(mod_name, types.ModuleType(mod_name))
+
+
 def _install_optional_stubs():
-    for root_pkg, mods in (
-        ("aiohttp", ("aiohttp", "aiohttp.web")),
-        ("yaml", ("yaml",)),
-        ("paho", ("paho", "paho.mqtt", "paho.mqtt.client")),
-    ):
-        if root_pkg not in sys.modules and importlib.util.find_spec(root_pkg) is not None:
-            continue
-        for mod_name in mods:
-            if mod_name not in sys.modules:
-                sys.modules[mod_name] = types.ModuleType(mod_name)
+    for root_pkg, mods in (("aiohttp", ("aiohttp", "aiohttp.web")), ("yaml", ("yaml",)), ("paho", ("paho", "paho.mqtt", "paho.mqtt.client"))):
+        _stub_pkg_group(root_pkg, mods)
     aiohttp_mod = sys.modules.get("aiohttp")
     if isinstance(aiohttp_mod, types.ModuleType) and "aiohttp.web" in sys.modules and not hasattr(aiohttp_mod, "web"):
         aiohttp_mod.web = sys.modules["aiohttp.web"]

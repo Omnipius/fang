@@ -395,6 +395,22 @@ class LiveEnvScanMixin:
                 self._sync_nav2_live_map_async(self._env_yaml_path())
             return ok
 
+    def _rebuild_ir_from_features(self, maps_dir: str, map_pgm: str, feats: dict, base_smap: dict):
+        lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
+        src_lidar = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
+        if not os.path.exists(src_lidar):
+            return
+        with Image.open(src_lidar) as im:
+            lidar_arr = np.array(im.convert("L"), dtype=np.uint8)
+        with Image.open(map_pgm if os.path.exists(map_pgm) else src_lidar) as nim:
+            nav_arr = np.array(nim.convert("L"), dtype=np.uint8)
+        ir_arr = build_ir_layer_array(feats, lidar_arr.shape[0], lidar_arr.shape[1], float(base_smap["res"]), float(base_smap["ox"]), float(base_smap["oy"]), lidar_arr=lidar_arr)
+        _overlay_aux_ir_layers(ir_arr, load_aux_layers(maps_dir, lidar_arr.shape) or {}, None)
+        _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lidar_arr, float(base_smap["res"]))
+        ir_p = os.path.join(maps_dir, "map_ir.pgm")
+        _atomic_save_pgm(ir_p, ir_arr)
+        _mirror_to_ha(ir_p, maps_dir)
+
     def _commit_sensor_features_unlocked(self, map_pgm: str, base_smap: dict) -> dict:
         obs = {"bumper_overhang": list(getattr(self, "_session_overhang_obs", []) or []), "ir_bias": list(getattr(self, "_session_ir_bias_obs", []) or []), "lidar_passthrough": list(getattr(self, "_session_passthrough_obs", []) or [])}
         clear_pts = list(getattr(self, "_session_clean_poses", []) or [])
@@ -405,22 +421,7 @@ class LiveEnvScanMixin:
         feats, stats = merge_session_observations(load_sensor_features(sf_path), obs, clear_pts=clear_pts)
         save_sensor_features(feats, sf_path)
         _mirror_to_ha(sf_path, maps_dir)
-        lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
-        src_lidar = lidar_pgm if os.path.exists(lidar_pgm) else map_pgm
-        if os.path.exists(src_lidar):
-            with Image.open(src_lidar) as im:
-                lidar_arr = np.array(im.convert("L"), dtype=np.uint8)
-            src_nav = map_pgm if os.path.exists(map_pgm) else src_lidar
-            with Image.open(src_nav) as nim:
-                nav_arr = np.array(nim.convert("L"), dtype=np.uint8)
-            h, w = lidar_arr.shape
-            res, ox, oy = float(base_smap["res"]), float(base_smap["ox"]), float(base_smap["oy"])
-            ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lidar_arr)
-            _overlay_aux_ir_layers(ir_arr, load_aux_layers(maps_dir, (h, w)) or {}, None)
-            _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lidar_arr, res)
-            ir_p = os.path.join(maps_dir, "map_ir.pgm")
-            _atomic_save_pgm(ir_p, ir_arr)
-            _mirror_to_ha(ir_p, maps_dir)
+        self._rebuild_ir_from_features(maps_dir, map_pgm, feats, base_smap)
         return stats
 
     def _run_furniture_commit_unlocked(self, base_smap: dict, islands: list, log_odds) -> dict:

@@ -69,29 +69,28 @@ def _open_floor_bnd_blocked(sbr, sbc, open_floor_unhit, len_rbnd: int) -> bool:
     return of_bnd > max(3, int(0.18 * len_rbnd))
 
 
+def _shifted_in_bounds(srs, scs, h: int, w: int, blocked_mask) -> bool:
+    if np.any((srs < 0) | (srs >= h) | (scs < 0) | (scs >= w)):
+        return False
+    return not np.any(blocked_mask[srs, scs])
+
+
 def _eval_island_pose(
     dr: int, dc: int, deg: float, r_cells: np.ndarray, r_bnd: np.ndarray,
     hit_mask, hit_near, free_mask, blocked_mask, min_nh: int, max_fc: int,
     orig_bnd_n: int = 0, open_floor_unhit=None,
 ):
-    h, w = hit_mask.shape
     srs, scs = r_cells[:, 0] + dr, r_cells[:, 1] + dc
     sbr, sbc = r_bnd[:, 0] + dr, r_bnd[:, 1] + dc
-    if np.any(srs < 0) or np.any(srs >= h) or np.any(scs < 0) or np.any(scs >= w) or np.any(blocked_mask[srs, scs]):
-        return None
-    if _open_floor_bnd_blocked(sbr, sbc, open_floor_unhit, len(r_bnd)):
+    if not _shifted_in_bounds(srs, scs, *hit_mask.shape, blocked_mask) or _open_floor_bnd_blocked(sbr, sbc, open_floor_unhit, len(r_bnd)):
         return None
     fc = int(np.sum(free_mask[srs, scs]))
-    if fc > max_fc:
-        return None
-    # Normalize boundary hits by orig_bnd_n so rotated stairstep boundaries don't get free points.
     scale = (float(orig_bnd_n) / max(1, len(r_bnd))) if orig_bnd_n > 0 else 1.0
     nh = int(np.sum(hit_near[sbr, sbc]))
-    if nh * scale < min_nh:
+    if fc > max_fc or nh * scale < min_nh:
         return None
     eh = int(np.sum(hit_mask[sbr, sbc]))
-    rot_pen = 4.0 if abs(deg) > 1e-3 else 0.0
-    score = (1.5 * nh + 0.5 * eh) * scale - 2.5 * fc - 0.15 * (abs(dr) + abs(dc)) - rot_pen
+    score = (1.5 * nh + 0.5 * eh) * scale - 2.5 * fc - 0.15 * (abs(dr) + abs(dc)) - (4.0 if abs(deg) > 1e-3 else 0.0)
     return (dr, dc, deg, score, nh, fc, np.column_stack([srs, scs]), np.column_stack([sbr, sbc]))
 
 

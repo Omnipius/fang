@@ -284,6 +284,16 @@ class RealtimeMappingTracker:
             return self._search_stage(c_patch, lx_s, ly_s, pred, c_yaws_w, c_offs_w, like_key=c_key)
         return c_pose
 
+    def _format_align_result(self, px, py, pth, ax, ay, ath, hf_obs, hf_all, n_obs) -> dict:
+        novel = n_obs < 12
+        return {
+            "x": px if novel else ax, "y": py if novel else ay, "th": pth if novel else ath,
+            "hit_frac": round(hf_obs, 3), "hit_frac_all": round(hf_all, 3), "n_obs": n_obs,
+            "dpos": round(0.0 if novel else math.hypot(ax - px, ay - py), 3),
+            "dyaw_deg": round(0.0 if novel else math.degrees(wrap_angle(ath - pth)), 2),
+            "accepted": novel or hf_obs >= 0.30,
+        }
+
     def align_and_score(self, builder, lx_r: np.ndarray, ly_r: np.ndarray, pred_pose: tuple, wide: bool = False) -> dict:
         px, py, pth = float(pred_pose[0]), float(pred_pose[1]), wrap_angle(float(pred_pose[2]))
         if lx_r.size < 20:
@@ -291,25 +301,12 @@ class RealtimeMappingTracker:
         patch = _extract_local_likelihood(builder, px, py, half_m=4.5)
         if patch is None:
             return {"x": px, "y": py, "th": pth, "hit_frac": 1.0, "n_obs": 0, "dpos": 0.0, "dyaw_deg": 0.0, "accepted": True}
-        sub = _subsample(lx_r.size, 72)
+        sub, f_sub = _subsample(lx_r.size, 72), _subsample(lx_r.size, 120)
         c_pose = self._coarse_search(patch, lx_r[sub], ly_r[sub], (px, py, pth), wide)
-        f_sub = _subsample(lx_r.size, 120)
         if patch.get("res_m", 0.02) < 0.015:
-            c_meta = patch.get("coarse_meta") or patch
-            m_pose = self._search_stage(c_meta, lx_r[f_sub], ly_r[f_sub], c_pose, (-2.0, -1.0, 0.0, 1.0, 2.0), (-0.04, -0.02, 0.0, 0.02, 0.04))
+            m_pose = self._search_stage(patch.get("coarse_meta") or patch, lx_r[f_sub], ly_r[f_sub], c_pose, (-2.0, -1.0, 0.0, 1.0, 2.0), (-0.04, -0.02, 0.0, 0.02, 0.04))
             ax, ay, ath = self._search_stage(patch, lx_r[f_sub], ly_r[f_sub], m_pose, (-0.5, 0.0, 0.5), (-0.02, -0.01, 0.0, 0.01, 0.02))
         else:
             ax, ay, ath = self._search_stage(patch, lx_r[f_sub], ly_r[f_sub], c_pose, (-2.0, -1.0, 0.0, 1.0, 2.0), (-0.04, -0.02, 0.0, 0.02, 0.04))
         hf_obs, n_obs, hf_all = _observed_hit_stats(patch, lx_r[f_sub], ly_r[f_sub], ax, ay, ath)
-        novel_room = n_obs < 12
-        return {
-            "x": px if novel_room else ax,
-            "y": py if novel_room else ay,
-            "th": pth if novel_room else ath,
-            "hit_frac": round(hf_obs, 3),
-            "hit_frac_all": round(hf_all, 3),
-            "n_obs": n_obs,
-            "dpos": round(0.0 if novel_room else math.hypot(ax - px, ay - py), 3),
-            "dyaw_deg": round(0.0 if novel_room else math.degrees(wrap_angle(ath - pth)), 2),
-            "accepted": novel_room or hf_obs >= 0.30,
-        }
+        return self._format_align_result(px, py, pth, ax, ay, ath, hf_obs, hf_all, n_obs)

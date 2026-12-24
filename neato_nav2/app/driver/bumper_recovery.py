@@ -126,23 +126,26 @@ class BumperRecoveryMixin:
             "wall_gap_m": wall_gap, "protrusion": protrusion,
         }
 
+    def _edge_ls_perp_ok(self, pts2: list, cur_xy: tuple, goal_xy: tuple, ls_xy: tuple, max_dev_m: float) -> bool:
+        seg_dx, seg_dy = float(goal_xy[0]) - float(ls_xy[0]), float(goal_xy[1]) - float(ls_xy[1])
+        seg_l = math.hypot(seg_dx, seg_dy)
+        if seg_l <= 0.05:
+            return True
+        ux, uy = seg_dx / seg_l, seg_dy / seg_l
+        perp = lambda pt: abs((float(pt[0]) - float(ls_xy[0])) * (-uy) + (float(pt[1]) - float(ls_xy[1])) * ux)
+        cur_perp = perp(cur_xy)
+        extra = 0.45 if (cur_perp > 0.25 and perp(pts2[-1]) <= 0.15) else 0.25
+        return max(perp(p) for p in pts2) <= max(float(max_dev_m), cur_perp + extra)
+
     def _edge_detour_acceptable(self, pts2: list, cur_xy: tuple, goal_xy: tuple, ls_xy: tuple = None, max_dev_m: float = 1.15, max_len_floor: float = 2.60) -> bool:
         """Keep edge-mode Nav2 detours tightly bounded near the wall line; skip single <=1m wp instead of wandering."""
         if not pts2:
             return False
         straight_d = math.hypot(goal_xy[0] - cur_xy[0], goal_xy[1] - cur_xy[1])
         detour_len = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1])) for a, b in zip(pts2[:-1], pts2[1:]))
-        max_chord_dev = max((self._point_to_polyline_dist(float(px), float(py), [cur_xy, goal_xy]) for px, py in pts2), default=0.0)
-        dev_ok = max_chord_dev <= float(max_dev_m)
-        if ls_xy is not None:
-            seg_dx, seg_dy = float(goal_xy[0]) - float(ls_xy[0]), float(goal_xy[1]) - float(ls_xy[1])
-            seg_l = math.hypot(seg_dx, seg_dy)
-            if seg_l > 0.05:
-                ux, uy = seg_dx / seg_l, seg_dy / seg_l
-                perp = lambda pt: abs((float(pt[0]) - float(ls_xy[0])) * (-uy) + (float(pt[1]) - float(ls_xy[1])) * ux)
-                cur_perp, end_perp = perp(cur_xy), perp(pts2[-1])
-                extra = 0.45 if (cur_perp > 0.25 and end_perp <= 0.15) else 0.25
-                dev_ok = dev_ok and (max((perp(p) for p in pts2), default=0.0) <= max(float(max_dev_m), cur_perp + extra))
+        dev_ok = max((self._point_to_polyline_dist(float(px), float(py), [cur_xy, goal_xy]) for px, py in pts2), default=0.0) <= float(max_dev_m)
+        if dev_ok and ls_xy is not None:
+            dev_ok = self._edge_ls_perp_ok(pts2, cur_xy, goal_xy, ls_xy, max_dev_m)
         return detour_len <= max(float(max_len_floor), 1.65 * straight_d + 0.45) and dev_ok
 
     def _resolve_struct_dmap(self, smap: dict):
@@ -151,20 +154,20 @@ class BumperRecoveryMixin:
             return dm
         return smap.get("dist_map")
 
+    @staticmethod
+    def _pt_near_wall_dm(cpx: float, cpy: float, dm, hb: int, wb: int, res: float, ox: float, oy: float) -> bool:
+        rr, cc = (hb - 1) - int(round((cpy - oy) / res)), int(round((cpx - ox) / res))
+        return 0 <= rr < hb and 0 <= cc < wb and float(dm[rr, cc]) <= 0.15
+
     def _bumper_on_mapped_wall(self, bmask: int, is_snag: bool, is_center_frontal: bool) -> bool:
-        if is_snag or bmask == 0 or is_center_frontal or self.motion_profile != "edge":
+        if is_snag or not bmask or is_center_frontal or self.motion_profile != "edge":
             return False
         smap = self._load_static_map()
-        dm = self._resolve_struct_dmap(smap) if smap is not None else None
+        dm = None if smap is None else self._resolve_struct_dmap(smap)
         if dm is None:
             return False
-        hb, wb = int(smap["h"]), int(smap["w"])
-        res, ox, oy = float(smap["res"]), float(smap["ox"]), float(smap["oy"])
-        for cpx, cpy in self._bumper_contact_points(bmask):
-            rr, cc = (hb - 1) - int(round((cpy - oy) / res)), int(round((cpx - ox) / res))
-            if 0 <= rr < hb and 0 <= cc < wb and float(dm[rr, cc]) <= 0.15:
-                return True
-        return False
+        args = (dm, int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"]))
+        return any(self._pt_near_wall_dm(cpx, cpy, *args) for cpx, cpy in self._bumper_contact_points(bmask))
 
     def _tap_qualifies_for_confirm(self, ctx: dict) -> bool:
         bmask = ctx["bmask"]
@@ -303,10 +306,12 @@ class BumperRecoveryMixin:
         old_leg_hit = lxy is not None and lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], radius_m=0.06)
         return old_cleared, bool(hit_near and leg_info["leg_dist_m"] >= 0.06 and not old_leg_hit)
 
+    def _leg_scan_unavailable(self, loc_fixed: bool, near_wall: bool, is_snag: bool, smap) -> bool:
+        return loc_fixed or near_wall or is_snag or smap is None or (hasattr(self, "_scan_too_stale_for_reloc") and self._scan_too_stale_for_reloc(False))
+
     def _classify_leg_context(self, cx: float, cy: float, smap: dict, loc_fixed: bool, near_wall: bool, is_snag: bool = False) -> tuple:
-        empty = {"near_leg": False, "leg_dist_m": 9.9, "leg_xy": None, "outline_kind": None}
-        if loc_fixed or near_wall or is_snag or smap is None or (hasattr(self, "_scan_too_stale_for_reloc") and self._scan_too_stale_for_reloc(False)):
-            return empty, False, False
+        if self._leg_scan_unavailable(loc_fixed, near_wall, is_snag, smap):
+            return {"near_leg": False, "leg_dist_m": 9.9, "leg_xy": None, "outline_kind": None}, False, False
         legs_arr, outlines = self._get_known_legs_and_outlines(smap)
         leg_info = nearest_known_leg_info(cx, cy, legs_arr, outlines, max_leg_dist_m=0.22)
         ranges, _ = self._snapshot_nudge_scan()

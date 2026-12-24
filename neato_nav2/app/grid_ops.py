@@ -279,6 +279,16 @@ def _flat_dijkstra_8(mask_2d: np.ndarray, seeds: list, targets: set = None) -> n
     return np.min(dm + offsets[:, None], axis=0).reshape(h, w).copy()
 
 
+def _relax_flat_nbrs(m: bytearray, dist: list, pq: list, idx: int, d: float, nbrs: tuple, heappush) -> None:
+    for didx, c1, c2, step in nbrs:
+        ni = idx + didx
+        if m[ni] and (c1 == 0 or (m[idx + c1] and m[idx + c2])):
+            nd = d + step
+            if nd < dist[ni] - 1e-9:
+                dist[ni] = nd
+                heappush(pq, (nd, ni))
+
+
 def _run_flat_heap(m: bytearray, dist: list, pq: list, rem, nbrs: tuple) -> None:
     heappop, heappush = heapq.heappop, heapq.heappush
     while pq:
@@ -289,13 +299,7 @@ def _run_flat_heap(m: bytearray, dist: list, pq: list, rem, nbrs: tuple) -> None
             rem.discard(idx)
             if not rem:
                 return
-        for didx, c1, c2, step in nbrs:
-            ni = idx + didx
-            if m[ni] and (c1 == 0 or (m[idx + c1] and m[idx + c2])):
-                nd = d + step
-                if nd < dist[ni] - 1e-9:
-                    dist[ni] = nd
-                    heappush(pq, (nd, ni))
+        _relax_flat_nbrs(m, dist, pq, idx, d, nbrs, heappush)
 
 
 def _push_bfs_4(q: deque, vis: set, sub_mask: np.ndarray, d: int, cr: int, cc: int, sh: int, sw: int) -> None:

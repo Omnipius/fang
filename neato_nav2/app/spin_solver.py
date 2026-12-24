@@ -257,21 +257,21 @@ def _align_spin_scans(scans):
     return thetas, ts
 
 
+def _icp_leave_one_out(k: int, scans: list, scans_world: list, scan_normals: list, scan_valid: list, th_k: float, t_k):
+    others = [j for j in range(len(scans)) if j != k]
+    cloud = np.vstack([scans_world[j] for j in others])
+    normals = np.vstack([scan_normals[j] for j in others])
+    valid = np.concatenate([scan_valid[j] for j in others])
+    return _icp_point_to_line_2d(scans[k], cloud, normals, valid, th_k, t_k)
+
+
 def _refine_single_pose_pass(scans, thetas, ts):
     scans_world = [(scans[j] @ _rot2d(thetas[j]).T) + ts[j] for j in range(len(scans))]
     scan_normals, scan_valid = _estimate_normals_per_scan(scans_world)
-    new_thetas, new_ts, scan_rms = [], [], []
-    for k in range(len(scans)):
-        cloud = np.vstack([scans_world[j] for j in range(len(scans)) if j != k])
-        normals = np.vstack([scan_normals[j] for j in range(len(scans)) if j != k])
-        valid = np.concatenate([scan_valid[j] for j in range(len(scans)) if j != k])
-        th_k, t_k, rms_k, inl_k = _icp_point_to_line_2d(scans[k], cloud, normals, valid, thetas[k], ts[k])
-        new_thetas.append(th_k)
-        new_ts.append(t_k)
-        scan_rms.append((rms_k, inl_k))
-    th0, t0 = new_thetas[0], new_ts[0]
+    res = [_icp_leave_one_out(k, scans, scans_world, scan_normals, scan_valid, thetas[k], ts[k]) for k in range(len(scans))]
+    th0, t0 = res[0][0], res[0][1]
     R0_inv = _rot2d(-th0)
-    return [th - th0 for th in new_thetas], [R0_inv @ (t - t0) for t in new_ts], scan_rms
+    return [r[0] - th0 for r in res], [R0_inv @ (r[1] - t0) for r in res], [(r[2], r[3]) for r in res]
 
 
 def _refine_spin_poses(scans, thetas, ts):

@@ -102,39 +102,33 @@ def try_local_edge_replan(runner, rs: dict, ring: list, ei: int, z_idx: int, zon
     return new_ring
 
 
-def try_local_fl_replan(runner, rs: dict, fl: list, w_idx: int, fl_idx: int, z_idx: int, zone_poly, pose_xy: tuple, blocked: bool = True, cur_env: int = 0, guard=None, target_xy=None, active_floops: list = None) -> bool:
-    """Patch only the blocked arc of the active furniture loop in place; returns True if patched."""
-    if not blocked:
-        return False
-    zp = rs["zone_plans"][z_idx]
-    zid, zname = zp.get("zone_id", ""), zp.get("zone_name", "")
-    res = patch_edge_ring_local(
-        fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), MAP_PGM, LIVE_ENV_PGM,
-        keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
-        zid=zid, zname=zname, phase="furniture",
-    )
-    if res is None:
-        return False
-    new_fl, info = res
+def _apply_local_fl_patch(runner, rs: dict, zp: dict, fl: list, w_idx: int, fl_idx: int, z_idx: int, new_fl: list, active_floops):
     fl[w_idx:] = new_fl[w_idx:]
     floops = active_floops if isinstance(active_floops, list) else list(zp.get("furniture_edge_waypoints") or [])
     if 0 <= fl_idx < len(floops):
         floops[fl_idx] = list(fl)
     zp["furniture_edge_waypoints"] = list(floops)
-    stripes = zp.get("stripe_waypoints") or []
+    zid, stripes = zp.get("zone_id", ""), zp.get("stripe_waypoints") or []
     kept_edge = [s for s in (zp.get("_segments") or []) if not runner._is_non_edge_seg(s)]
     zp["_segments"] = kept_edge + _segs_from_wps(floops, "furniture", zid) + _segs_from_wps([stripes], "stripe", zid)
     runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp)
     rem_floops = [fl[w_idx:]] + list(floops[fl_idx + 1 :])
     with runner.lock:
-        rs["total_steps"] = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, floops=rem_floops, stripes=stripes)
-        runner.wp_total = rs["total_steps"]
+        rs["total_steps"] = runner.wp_total = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, floops=rem_floops, stripes=stripes)
+
+
+def try_local_fl_replan(runner, rs: dict, fl: list, w_idx: int, fl_idx: int, z_idx: int, zone_poly, pose_xy: tuple, blocked: bool = True, cur_env: int = 0, guard=None, target_xy=None, active_floops: list = None) -> bool:
+    """Patch only the blocked arc of the active furniture loop in place; returns True if patched."""
+    if not blocked:
+        return False
+    zp = rs["zone_plans"][z_idx]
+    res = patch_edge_ring_local(fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), MAP_PGM, LIVE_ENV_PGM, keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM, zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="furniture")
+    if res is None:
+        return False
+    _apply_local_fl_patch(runner, rs, zp, fl, w_idx, fl_idx, z_idx, res[0], active_floops)
     if guard is not None:
         guard.record_result(cur_env, pose_xy, target_xy, accepted=True, blocked=True, local_only=True)
-    runner.mgr.get_logger().info(
-        f"[LIVE_REMAP_REPLAN] Local furniture patch for {zname} "
-        f"(loop {fl_idx}, arc {info['a_idx']}->{info['b_idx']}, +{info['patch_len']} wps)"
-    )
+    runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Local furniture patch for {zp.get('zone_name', '')} (loop {fl_idx}, arc {res[1]['a_idx']}->{res[1]['b_idx']}, +{res[1]['patch_len']} wps)")
     return True
 
 

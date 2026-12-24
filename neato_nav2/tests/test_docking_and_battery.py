@@ -306,53 +306,49 @@ class DockingAndBatteryTests(unittest.TestCase):
         drv._dock_align_to_walls(dict(bump_m, d_back=0.58), 1, 0.0, True, 0.282)
         self.assertEqual(sent, [])
 
+    def _step_dock_sim_tick(self, drv, rx, ry, rth, dt):
+        drv.amcl_pose, drv.odom_th = [rx, ry, rth], rth
+        drv.last_ranges = _synth_dock_scan(rx, ry, rth, True, laser_x_offset=-0.0929)
+        m = drv._measure_dock_walls(drv.last_ranges)
+        if (rx - 0.0929) >= 0.30:
+            self.assertIsNotNone(m, f"rx={rx:.3f} ry={ry:.3f} rth={rth:.3f}")
+        if m is not None and m.get("back_fit_ok") and float(m.get("d_back", 1.0)) < 0.26:
+            cmd = drv._close_range_square_steer(m)
+            last_w, last_spd = (max(-0.22, min(0.22, 1.8 * cmd[0])), cmd[1]) if cmd is not None else (0.0, 18)
+        elif m is not None:
+            drv._dock_target_odom_th = rth - (float(m["wall_yaw"]) - float(m.get("wall_yaw_ref", 0.0)))
+            dyaw, last_spd, _ = drv._compute_dock_steer_cmd(m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
+            last_w = max(-0.22, min(0.22, 1.8 * dyaw))
+        else:
+            last_w, last_spd = 0.0, 24
+        v = -last_spd * 0.001
+        rth += last_w * dt
+        return rx + v * math.cos(rth) * dt, ry + v * math.sin(rth) * dt, rth
+
     def test_dock_bumpout_open_wall_corner_shelf_and_closed_loop_reverse(self):
         from driver.dock_geometry import measure_dock_from_scan
 
-        # 1. Open flat wall (no side wall at all!)
         m_open = measure_dock_from_scan(_synth_dock_scan(0.55, 0.08, 0.0, False))
         self.assertIsNotNone(m_open)
-        self.assertTrue(m_open["back_fit_ok"])
-        self.assertTrue(m_open["dock_bumpout"])
+        self.assertTrue(m_open["back_fit_ok"] and m_open["dock_bumpout"])
         self.assertAlmostEqual(m_open["bump_y_err"], 0.08, delta=0.015)
         self.assertAlmostEqual(m_open["wall_yaw"], 0.0, delta=0.03)
         self.assertAlmostEqual(m_open["wall_yaw_ref"], 0.0, places=4)
 
-        # 2. Corner + adjacent black shelf matching photo, laterally offset +12cm and yawed +/-10deg
         for yaw_deg in (-10.0, 0.0, 10.0):
-            y_r = 0.12
-            m_cs = measure_dock_from_scan(_synth_dock_scan(0.55, y_r, math.radians(yaw_deg), True), dock_wall_target=0.282, dock_wall_yaw_ref=-0.117)
+            m_cs = measure_dock_from_scan(_synth_dock_scan(0.55, 0.12, math.radians(yaw_deg), True), dock_wall_target=0.282, dock_wall_yaw_ref=-0.117)
             self.assertIsNotNone(m_cs, f"yaw={yaw_deg}")
             self.assertTrue(m_cs["dock_bumpout"], f"yaw={yaw_deg} m={m_cs}")
-            self.assertAlmostEqual(m_cs["bump_y_err"], y_r, delta=0.018, msg=f"yaw={yaw_deg} m={m_cs}")
+            self.assertAlmostEqual(m_cs["bump_y_err"], 0.12, delta=0.018, msg=f"yaw={yaw_deg} m={m_cs}")
             self.assertAlmostEqual(m_cs["wall_yaw"], math.radians(yaw_deg), delta=0.035)
             self.assertAlmostEqual(m_cs["wall_yaw_ref"], 0.0, places=4)
 
-        # 3. Closed-loop kinematic reverse backup simulation with real LDS turret offset (-0.0929m) & 0.20s scan cadence
         drv = make_stub_driver()
         drv.dock_wall_target, drv.dock_wall_yaw_ref, drv.dock_staging_yaw, drv.dock_rear_angle_deg = 0.282, -0.117, 0.0, 180.0
         drv._dock_target_odom_th = None
-        rx, ry, rth, dt, last_spd, last_w = 0.64, 0.12, -0.15, 0.20, 24, 0.0
+        rx, ry, rth = 0.64, 0.12, -0.15
         for _ in range(160):
-            drv.amcl_pose, drv.odom_th = [rx, ry, rth], rth
-            drv.last_ranges = _synth_dock_scan(rx, ry, rth, True, laser_x_offset=-0.0929)
-            m = drv._measure_dock_walls(drv.last_ranges)
-            if (rx - 0.0929) >= 0.30:
-                self.assertIsNotNone(m, f"rx={rx:.3f} ry={ry:.3f} rth={rth:.3f}")
-            if m is not None and m.get("back_fit_ok") and float(m.get("d_back", 1.0)) < 0.26:
-                cmd = drv._close_range_square_steer(m)
-                last_w = max(-0.22, min(0.22, 1.8 * cmd[0])) if cmd is not None else 0.0
-                last_spd = cmd[1] if cmd is not None else 18
-            elif m is not None:
-                drv._dock_target_odom_th = rth - (float(m["wall_yaw"]) - float(m.get("wall_yaw_ref", 0.0)))
-                dyaw, last_spd, _ = drv._compute_dock_steer_cmd(m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
-                last_w = max(-0.22, min(0.22, 1.8 * dyaw))
-            else:
-                last_w = 0.0
-            v = -last_spd * 0.001
-            rth += last_w * dt
-            rx += v * math.cos(rth) * dt
-            ry += v * math.sin(rth) * dt
+            rx, ry, rth = self._step_dock_sim_tick(drv, rx, ry, rth, 0.20)
             if (rx - 0.0929) <= 0.143:
                 break
         self.assertLess(abs(ry), 0.035, f"final y={ry:.3f}m th={rth:.3f}")

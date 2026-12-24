@@ -305,31 +305,35 @@ class MissionStripesMixin:
         px, py = float(cp[0]), float(cp[1])
         return math.hypot(float(tw["x"]) - px, float(tw["y"]) - py) <= 0.45 and tracker.is_short_segment_cleaned(px, py, float(tw["x"]), float(tw["y"]), min_ratio=0.92)
 
+    def _advance_stripe_skip(self, ctx: dict, next_i: int, log_msg: str = "") -> bool:
+        if log_msg:
+            self.mgr.get_logger().info(log_msg)
+        ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, next_i
+        return True
+
+    def _bump_stripe_chain_step(self, rs: dict, ctx: dict, idx: int, t_idx: int, zname: str):
+        if t_idx > idx and _is_first_try(ctx):
+            rs["step_done"] += t_idx - idx
+            with self.lock:
+                self.wp_index, self.message = rs["step_done"], f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
+
     def _exec_stripe_step(self, rs: dict, ctx: dict, stripes: list, z_idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
-        idx = ctx["idx"]
-        wp = stripes[idx]
+        idx, wp = ctx["idx"], stripes[ctx["idx"]]
         if not cur.get("engaged") and not self._recover_disconnect(f"cleaning {zname} stripe {idx + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
             return self._abort(rs, "fault", f"Stopped during {zname} (fault)", capture_snap=True)
         self._prep_stripe_motors_and_idx(rs, ctx, wp, z_idx, zname, cur)
         if wp.get("action") == "rotate":
             return self._exec_stripe_rotate(rs, ctx, wp, zname)
         if self._waypoint_blocked_by_live_env(wp, clearance_m=0.18):
-            ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, idx + 1
-            return True
+            return self._advance_stripe_skip(ctx, idx + 1)
         t_idx, via, _ = self._chain_straight_drive_run(stripes, idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.18))
         tw = stripes[t_idx]
-        if t_idx > idx and _is_first_try(ctx):
-            rs["step_done"] += t_idx - idx
-            with self.lock:
-                self.wp_index, self.message = rs["step_done"], f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
+        self._bump_stripe_chain_step(rs, ctx, idx, t_idx, zname)
         if self._short_stripe_stub_cleaned(cur, tw, rs["tracker"]):
-            self.mgr.get_logger().info(f"[STRIPE_SKIP_CLEANED] Skipping short already-cleaned stub in {zname} ({idx + 1}..{t_idx + 1})")
-            ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, t_idx + 1
-            return True
+            return self._advance_stripe_skip(ctx, t_idx + 1, f"[STRIPE_SKIP_CLEANED] Skipping short already-cleaned stub in {zname} ({idx + 1}..{t_idx + 1})")
         line_s = None if (did_rc or idx == 0) else (stripes[idx - 1]["x"], stripes[idx - 1]["y"])
         sd = math.hypot(tw["x"] - line_s[0], tw["y"] - line_s[1]) if line_s else 2.0
-        timeout_s = max(75.0, min(240.0, sd * 18.0 + 35.0))
-        st = self._send_stripe_goal_with_live_retry(rs, tw, line_s, via, timeout_s, zname, t_idx, mid_goal=False, chain_wps=stripes[idx : t_idx + 1])
+        st = self._send_stripe_goal_with_live_retry(rs, tw, line_s, via, max(75.0, min(240.0, sd * 18.0 + 35.0)), zname, t_idx, mid_goal=False, chain_wps=stripes[idx : t_idx + 1])
         return self._handle_stripe_result(rs, ctx, st, len(stripes), zname, next_idx=t_idx + 1)
 
     def _exec_stripe_rotate(self, rs: dict, ctx: dict, wp: dict, zname: str) -> bool:
@@ -347,29 +351,29 @@ class MissionStripesMixin:
         ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, ctx["idx"] + 1
         return True
 
+    def _handle_stripe_fault(self, rs: dict, ctx: dict, zname: str) -> bool:
+        if self.mgr.latest_status.get("wheel_drops"):
+            return self._abort(rs, "fault", f"Stopped during {zname} (wheel_drop)", capture_snap=True)
+        pre_snap = self.mgr.capture_snapshot()
+        if ctx["rec_tries"] < 2 and self._recover_disconnect(f"cleaning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
+            ctx["rec_tries"] += 1
+            return True
+        rs["fault_snapshot"] = pre_snap
+        return self._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
+
     def _handle_stripe_result(self, rs: dict, ctx: dict, st: str, total_len: int, zname: str, next_idx: int = None) -> bool:
-        adv = next_idx if next_idx is not None else (ctx["idx"] + 1)
+        adv = min(next_idx if next_idx is not None else (ctx["idx"] + 1), total_len)
         if st == "done:4":
-            ctx.update({"consec_fail": 0, "rec_tries": 0, "snag_tries": 0, "idx": min(adv, total_len)})
+            ctx.update({"consec_fail": 0, "rec_tries": 0, "snag_tries": 0, "idx": adv})
             return True
         if st == "brush_snag" and int(ctx.get("snag_tries", 0)) < 1:
             ctx["snag_tries"] = int(ctx.get("snag_tries", 0)) + 1
             self.mgr.get_logger().warning(f"[BRUSH_STALL] Retrying {zname} stripe {ctx['idx'] + 1} with brush suppressed (vacuum ON)")
             return True
-        if st == "cancelled":
-            return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
-        if st == "fault" and self.mgr.latest_status.get("wheel_drops"):
-            return self._abort(rs, "fault", f"Stopped during {zname} (wheel_drop)", capture_snap=True)
-        if st == "fault":
-            pre_snap = self.mgr.capture_snapshot()
-            if ctx["rec_tries"] < 2 and self._recover_disconnect(f"cleaning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
-                ctx["rec_tries"] += 1
-                return True
-            rs["fault_snapshot"] = pre_snap
-            return self._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
-        ctx["rec_tries"], ctx["snag_tries"], ctx["consec_fail"] = 0, 0, ctx["consec_fail"] + 1
+        if st in ("cancelled", "fault"):
+            return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)") if st == "cancelled" else self._handle_stripe_fault(rs, ctx, zname)
+        ctx["rec_tries"], ctx["snag_tries"], ctx["consec_fail"], ctx["idx"] = 0, 0, ctx["consec_fail"] + 1, adv
         self.mgr.get_logger().warning(f"Skipping {zname} stripe {ctx['idx'] + 1} ({st}, consec={ctx['consec_fail']})")
-        ctx["idx"] = min(adv, total_len)
         return True
 
     def _checkpoint_and_handle_fault(self, rs: dict, fault_code, mission_info: dict):
@@ -406,15 +410,10 @@ class MissionStripesMixin:
             self._eco_off_s += max(0.0, time.monotonic() - self._eco_off_since)
             self._eco_off_since = None
         self.mgr.diag.save_run({
-            "run_id": rs["run_id"], "started_at": rs["started_at"],
-            "ended_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "version": ADDON_VERSION, "outcome": rs["final_state"], "fault_code": fault_code,
-            "message": rs["final_msg"], "zones": list(self.active_zones),
-            "wp_done": rs["step_done"], "wp_total": rs["total_steps"],
-            "battery_start_pct": rs["battery_start_pct"],
-            "battery_end_pct": battery_end_pct,
-            "recharge_cycles": rs["recharge_cycles"], "cleaned_area_m2": rs["tracker"].cleaned_area_m2(),
-            "eco_motor_off_s": round(self._eco_off_s, 1), "room_metrics": rs["room_metrics"], "overall_motion": overall,
+            "run_id": rs["run_id"], "started_at": rs["started_at"], "ended_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "version": ADDON_VERSION, "outcome": rs["final_state"],
+            "fault_code": fault_code, "message": rs["final_msg"], "zones": list(self.active_zones), "wp_done": rs["step_done"], "wp_total": rs["total_steps"],
+            "battery_start_pct": rs["battery_start_pct"], "battery_end_pct": battery_end_pct, "recharge_cycles": rs["recharge_cycles"], "cleaned_area_m2": rs["tracker"].cleaned_area_m2(), "eco_motor_off_s": round(self._eco_off_s, 1),
+            "room_metrics": rs["room_metrics"], "overall_motion": overall,
         })
         self.mgr.get_logger().info(f"[MOTION_MISSION] run_id={rs['run_id']} outcome={rs['final_state']} dist={overall['distance_m']}m stops={overall['stop_count']} ({overall['stops_per_min']}/min) stopped={overall['stopped_pct']}% grade={overall['smoothness_grade']}")
         with self.lock:
@@ -423,7 +422,6 @@ class MissionStripesMixin:
             self._checkpoint_and_handle_fault(rs, fault_code, self.get_status())
         elif self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
-
     def _commit_or_clear_live_env(self, rs: dict):
         # Preserve live obstacles for docking and _session_*_obs for remap save_mapping().
         if rs.get("remap_mode"):
@@ -467,7 +465,6 @@ class MissionStripesMixin:
             return
         rs["preserve_remap_stack"] = True
         rs["final_msg"] = f"Remap finished (not saved) and dock failed: {dock_msg}"
-
     def _finish_dock_outcome(self, rs: dict, dr: dict):
         if dr.get("success"):
             if rs.get("remap_mode"):

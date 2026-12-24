@@ -400,20 +400,16 @@ class Nav2Manager(MappingManagerMixin):
     def _store_state_snapshot(self, d: dict, now: float) -> dict:
         with self._state_lock:
             st = d.get("status") or dict(self.latest_status)
-            self.latest_status = st
-            self.latest_scan = d.get("scan") or []
+            self.latest_status, self.latest_scan = st, d.get("scan") or []
             self.nav_state = "mapping" if self.stack_mode == "mapping" else (d.get("nav_state") or st.get("nav_state") or "idle")
             if st.get("amcl"):
                 self.last_amcl = list(st["amcl"])
             if st.get("engaged"):
                 self.last_activity_ts = now
-            ks = d.get("keepout_sync") or {}
-            if ks:
-                self.keepout_sync_ok = bool(ks.get("ok"))
-                self.keepout_sync_msg = ks.get("message") or self.keepout_sync_msg
+            if ks := d.get("keepout_sync"):
+                self.keepout_sync_ok, self.keepout_sync_msg = bool(ks.get("ok")), ks.get("message") or self.keepout_sync_msg
             val = {"status": self.latest_status, "scan": self.latest_scan, "nav_state": self.nav_state, "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
-            self._state_cache_val = val
-            self._state_cache_ts = now
+            self._state_cache_val, self._state_cache_ts = val, now
             return val
 
     def _refresh_state_from_driver(self, now: float) -> dict:

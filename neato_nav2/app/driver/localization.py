@@ -17,22 +17,25 @@ from driver.loc_guards import (
 
 
 class LocalizationMixin:
+    def _try_back_for_spin(self) -> bool:
+        rear_vals = [self.last_ranges[d] for d in range(155, 206) if 0.16 <= self.last_ranges[d] <= 5.05]
+        if not (rear_vals and min(rear_vals) > 0.28):
+            self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
+            self._clear_costmaps()
+            return False
+        self.get_logger().info("D-corner tight before spin relocalize -> backing 90mm first")
+        self.move_done_ev.clear()
+        self._send_line("#MOVE -90 70")
+        self.move_done_ev.wait(timeout=4.0)
+        self._wait_fresh_scan(timeout=2.0)
+        return True
+
     def _spin_relocalize(self):
         """Perform small +/-0.60 rad sweeps with fresh scans to refresh AMCL and clear costmaps."""
-        if not self.engaged or not self.auto_mode or not self.sock or self.wheel_drops:
+        if not (self.engaged and self.auto_mode and self.sock and not self.wheel_drops):
             return
-        if self._front_corner_tight(0.245):
-            rear_vals = [self.last_ranges[d] for d in range(155, 206) if 0.16 <= self.last_ranges[d] <= 5.05]
-            if rear_vals and min(rear_vals) > 0.28:
-                self.get_logger().info("D-corner tight before spin relocalize -> backing 90mm first")
-                self.move_done_ev.clear()
-                self._send_line("#MOVE -90 70")
-                self.move_done_ev.wait(timeout=4.0)
-                self._wait_fresh_scan(timeout=2.0)
-            else:
-                self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
-                self._clear_costmaps()
-                return
+        if self._front_corner_tight(0.245) and not self._try_back_for_spin():
+            return
         self.get_logger().info("Recovery spin relocalization (+/-0.60 rad)")
         for ang in (0.60, -0.60):
             self.rotate_done_ev.clear()
@@ -59,21 +62,23 @@ class LocalizationMixin:
         blk = self._chamfer_ray_blocked_frac(smap, pts_dg[0], pts_dg[1], float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"]), laser_x=lx_off, laser_y=ly_off)
         return blk <= 0.18
 
+    def _log_turn_fix(self, label: str, res: dict, bx: float, by: float, byaw: float):
+        if float(res.get("dpos", 0.0)) >= 0.015 or abs(float(res.get("dyaw_deg", 0.0))) >= 1.0:
+            self.get_logger().info(f"[TURN_FIX:{label}] tier={res.get('tier', 1)} err={res['cur_err']:.3f}->{res['best_err']:.3f}m dpos={res['dpos']:.3f}m dyaw={res['dyaw_deg']:+.1f}deg pose=({bx:.2f},{by:.2f},{math.degrees(byaw):+.1f}deg)")
+
     def _apply_accepted_stationary_fix(self, label: str, res: dict, smap: dict, ranges: list, scan_odom, scan_seq: int, lx_off: float, ly_off: float):
         if self.wheel_drops or self.snag_ev.is_set():
             return {"ok": False, "reason": "wheel_drop_or_snag"}
-        big_jump = int(res.get("tier", 1)) >= 2 and (float(res.get("dpos", 0.0)) > 0.45 or abs(float(res.get("dyaw_deg", 0.0))) > 45.0)
+        tier = int(res.get("tier", 1))
+        big_jump = tier >= 2 and (float(res.get("dpos", 0.0)) > 0.45 or abs(float(res.get("dyaw_deg", 0.0))) > 45.0)
         if big_jump and not self._allow_drift_guard_tier2_jump(label, res, smap, ranges, lx_off, ly_off):
-            self.get_logger().warning(f"[TURN_FIX:{label}] Rejected excessive tier={int(res.get('tier', 2))} jump (dpos={float(res.get('dpos', 0.0)):.3f}m, dyaw={float(res.get('dyaw_deg', 0.0)):+.1f}deg)")
+            self.get_logger().warning(f"[TURN_FIX:{label}] Rejected excessive tier={tier} jump (dpos={float(res.get('dpos', 0.0)):.3f}m, dyaw={float(res.get('dyaw_deg', 0.0)):+.1f}deg)")
             return {"ok": False, "reason": "excessive_tier2_jump"}
         bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
-        kw = {"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if scan_odom is not None else {}
-        self._set_map_pose(bx, by, byaw, reproject_scan=True, is_pose_fix=True, **kw)
+        self._set_map_pose(bx, by, byaw, reproject_scan=True, is_pose_fix=True, **({"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if scan_odom is not None else {}))
         self._last_localized_scan_seq, self._high_err_streak, self._drift_fix_needed = scan_seq, 0, False
-        if int(res.get("tier", 1)) >= 2:
-            self._clear_costmaps()
-        if float(res.get("dpos", 0.0)) >= 0.015 or abs(float(res.get("dyaw_deg", 0.0))) >= 1.0:
-            self.get_logger().info(f"[TURN_FIX:{label}] tier={res.get('tier', 1)} err={res['cur_err']:.3f}->{res['best_err']:.3f}m dpos={res['dpos']:.3f}m dyaw={res['dyaw_deg']:+.1f}deg pose=({bx:.2f},{by:.2f},{math.degrees(byaw):+.1f}deg)")
+        self._clear_costmaps() if tier >= 2 else None
+        self._log_turn_fix(label, res, bx, by, byaw)
         return None
 
     def _apply_stationary_fix_result(self, label: str, res: dict, smap: dict, ranges: list, scan_odom, scan_seq: int, cur_pose: tuple, lx_off: float, ly_off: float):
@@ -180,13 +185,16 @@ class LocalizationMixin:
             return False
         return True
 
+    def _snapshot_scan_and_map(self):
+        with (getattr(self, "_chamfer_lock", None) or nullcontext()):
+            return list(self.last_ranges), getattr(self, "_last_scan_odom", None), int(getattr(self, "_last_scan_seq", 0))
+
     def _stationary_pose_fix(self, label: str = "turn", wait_timeout: float = 3.8, force_rescan: bool = True) -> dict:
         """Wait for a fresh stationary LIDAR scan and run synchronous Chamfer pose fix."""
         if self._fix_aborted():
             return {"ok": False, "reason": "aborted"}
         if getattr(self, "mode", "nav") == "mapping":
-            if force_rescan:
-                self._prepare_stationary_scan(label, wait_timeout, force_rescan)
+            self._prepare_stationary_scan(label, wait_timeout, force_rescan) if force_rescan else None
             return {"ok": False, "reason": "mapping_mode"}
         self._stationary_fix_active = True
         try:
@@ -194,16 +202,13 @@ class LocalizationMixin:
                 return {"ok": False, "reason": "stale_scan_timeout"}
             if self._fix_aborted(include_snag=True):
                 return {"ok": False, "reason": "aborted"}
-            smap = self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
+            smap = self._guard_load_map()
             if smap is None:
                 return {"ok": False, "reason": "no_static_map"}
             with (getattr(self, "_loc_lock", None) or nullcontext()):
-                with (getattr(self, "_chamfer_lock", None) or nullcontext()):
-                    ranges, scan_odom, scan_seq = list(self.last_ranges), getattr(self, "_last_scan_odom", None), int(getattr(self, "_last_scan_seq", 0))
-                cur_pose = self._pose_from_scan_odom(scan_odom)
-                lx_off, ly_off = self._laser_offset()
-                aux = self._build_chamfer_aux(scan_seq=scan_seq)
-                res = self._chamfer_track_step(smap, ranges, *cur_pose, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, aux=aux)
+                ranges, scan_odom, scan_seq = self._snapshot_scan_and_map()
+                cur_pose, (lx_off, ly_off) = self._pose_from_scan_odom(scan_odom), self._laser_offset()
+                res = self._chamfer_track_step(smap, ranges, *cur_pose, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, aux=self._build_chamfer_aux(scan_seq=scan_seq))
                 return self._apply_stationary_fix_result(label, res, smap, ranges, scan_odom, scan_seq, cur_pose, lx_off, ly_off) if res.get("ok") else res
         finally:
             self._stationary_fix_active = False
@@ -229,26 +234,20 @@ class LocalizationMixin:
 
     def _auto_relocalize_if_drifted(self, force_global: bool = False) -> dict:
         """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
-        if self._scan_too_stale_for_reloc(force_global):
-            return {"reseeded": False, "reason": "stale_or_frozen_scan"}
-        smap = self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
+        smap = None if self._scan_too_stale_for_reloc(force_global) else self._guard_load_map()
         if smap is None:
-            return {"reseeded": False, "reason": "no_static_map"}
+            return {"reseeded": False, "reason": "stale_or_frozen_scan" if self._scan_too_stale_for_reloc(force_global) else "no_static_map"}
         with (getattr(self, "_loc_lock", None) or nullcontext()):
-            with (getattr(self, "_chamfer_lock", None) or nullcontext()):
-                ranges, scan_odom, scan_seq = list(self.last_ranges), getattr(self, "_last_scan_odom", None), int(getattr(self, "_last_scan_seq", 0))
+            ranges, scan_odom, scan_seq = self._snapshot_scan_and_map()
             scan_odom = self._validated_scan_odom(scan_odom)
             cur_x, cur_y, cur_yaw = self._pose_from_scan_odom(scan_odom)
-            aux = self._build_chamfer_aux(scan_seq=scan_seq)
-            res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset(), aux=aux)
+            res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset(), aux=self._build_chamfer_aux(scan_seq=scan_seq))
             if not res.get("ok"):
                 return {"reseeded": False, **res}
             if not res.get("accept"):
-                reason = "pose_ok" if (not force_global and res["cur_err"] <= 0.10) else "no_confident_match"
-                return {"reseeded": False, "cur_err": res["cur_err"], "best_err": res["best_err"], "reason": reason}
+                return {"reseeded": False, "cur_err": res["cur_err"], "best_err": res["best_err"], "reason": "pose_ok" if (not force_global and res["cur_err"] <= 0.10) else "no_confident_match"}
             bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
-            kw = {"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if scan_odom is not None else {}
-            self._set_map_pose(bx, by, byaw, is_pose_fix=True, **kw)
+            self._set_map_pose(bx, by, byaw, is_pose_fix=True, **({"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if scan_odom is not None else {}))
             self._last_localized_scan_seq, self._high_err_streak, self._drift_fix_needed = scan_seq, 0, False
             self.get_logger().warning(f"[LOC_RECOVER] tier={res.get('tier', 0)} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
         self._clear_costmaps()
@@ -315,18 +314,18 @@ class LocalizationMixin:
         self._pending_rec_tf = new_pending
         return (bx, by, byaw, False) if confirmed else (cur_x, cur_y, cur_yaw, True)
 
+    def _rear_impact_eligible(self, skip_pose_fix: bool, tier: int, now: float) -> bool:
+        return (not skip_pose_fix) and tier == 1 and self.vx < -0.015 and not self._in_corner_maneuver and (now - self._last_corner_maneuver_end_ts) > 4.0 and (now - self._last_bump_ts) > 4.0
+
     def _check_rear_impact_from_guard(self, res: dict, skip_pose_fix: bool, tier: int):
-        err_drop = float(res["cur_err"]) - float(res["best_err"])
-        dpos, dyaw = float(res["dpos"]), abs(float(res["dyaw_deg"]))
-        if (
-            (not skip_pose_fix) and tier == 1 and self.vx < -0.015 and not self._in_corner_maneuver
-            and (time.monotonic() - self._last_corner_maneuver_end_ts) > 4.0
-            and (time.monotonic() - self._last_bump_ts) > 4.0
-            and float(res["best_err"]) < 0.080 and err_drop >= 0.035 and (dpos >= 0.09 or dyaw >= 15.0)
-        ):
+        now = time.monotonic()
+        if not self._rear_impact_eligible(skip_pose_fix, tier, now):
+            return
+        err_drop, dpos, dyaw = float(res["cur_err"]) - float(res["best_err"]), float(res["dpos"]), abs(float(res["dyaw_deg"]))
+        if float(res["best_err"]) < 0.080 and err_drop >= 0.035 and (dpos >= 0.09 or dyaw >= 15.0):
             self._send_line("#STOP_WHEELS")
             self._record_rear_obstacle()
-            self._last_rear_collision_ts = time.monotonic()
+            self._last_rear_collision_ts = now
             self.move_done_ev.set()
             self.bumper_ev.set()
             self.get_logger().warning(f"[REAR_IMPACT] Sudden odom-vs-LIDAR mismatch while backing (dpos={dpos:.2f}m, dyaw={dyaw:.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels & marked rear obstacle")

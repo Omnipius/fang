@@ -205,29 +205,23 @@ def _is_boundary_cell(cy: int, cx: int, main_free: np.ndarray, label_grid: np.nd
     return False
 
 
-def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray, res: float = 0.05) -> tuple:
-    h, w = main_free.shape
-    vis = np.zeros((h, w), dtype=bool)
-    raw_comps = []
+def _collect_room_components(part_floor: np.ndarray, min_comp: int) -> list:
+    vis = np.zeros(part_floor.shape, dtype=bool)
     rs, cs = np.where(part_floor)
-    for y0, x0 in zip(rs.tolist(), cs.tolist()):
-        if not vis[y0, x0]:
-            raw_comps.append(_bfs_4conn(part_floor, vis, y0, x0))
-    label_grid = np.full((h, w), -1, dtype=np.int32)
-    min_comp = area_cells_for_m2(0.25, res, min_cells=100)
-    large_comps = [c for c in raw_comps if len(c) >= min_comp]
+    raw = [_bfs_4conn(part_floor, vis, y0, x0) for y0, x0 in zip(rs.tolist(), cs.tolist()) if not vis[y0, x0]]
+    return [c for c in raw if len(c) >= min_comp]
+
+
+def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray, res: float = 0.05) -> tuple:
+    label_grid = np.full(main_free.shape, -1, dtype=np.int32)
+    large_comps = _collect_room_components(part_floor, area_cells_for_m2(0.25, res, min_cells=100))
     if not large_comps:
         label_grid[main_free] = 0
         return label_grid, 1
     for cid, comp in enumerate(large_comps):
         for cy, cx in comp:
             label_grid[cy, cx] = cid
-    seeds = deque(
-        (cy, cx)
-        for comp in large_comps
-        for cy, cx in comp
-        if _is_boundary_cell(cy, cx, main_free, label_grid)
-    )
+    seeds = deque((cy, cx) for comp in large_comps for cy, cx in comp if _is_boundary_cell(cy, cx, main_free, label_grid))
     _expand_room_labels(label_grid, seeds, main_free)
     return label_grid, len(large_comps)
 

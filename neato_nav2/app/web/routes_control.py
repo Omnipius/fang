@@ -318,8 +318,26 @@ def _live_or_static_meta(mgr):
     return out
 
 
-def register_control_routes(app, mgr, mission, calibrator):
-    """Register UI, control, diagnostics, and kinematics calibration endpoints."""
+def _sleep_stack(mgr) -> dict:
+    if not mgr.is_running():
+        return {"success": True, "message": "Already in standby"}
+    if mgr.get_live_state(force=True)["status"].get("engaged"):
+        return {"success": False, "message": "Disengage robot first"}
+    return mgr.stop_stack()
+
+
+def _build_state_payload(mgr, mission) -> dict:
+    live, ms = mgr.get_live_state(), mission.get_status()
+    show_prev = ms["state"] in ("running", "recharging", "stopping") or bool(ms.get("actual_path"))
+    return {
+        "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
+        "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode, "mission": ms,
+        "keepout_sync": live["keepout_sync"], "error_state": mgr.error_state,
+        "last_motion": mgr.last_motion_summary, "preview": mgr.last_preview if show_prev else None,
+    }
+
+
+def _make_control_handlers(mgr, mission) -> dict:
     async def h_wake(_):
         return web.json_response(await run_bg(mgr.ensure_started, 45.0))
 
@@ -327,24 +345,10 @@ def register_control_routes(app, mgr, mission, calibrator):
         return web.Response(text=await run_bg(_read_index_html), content_type="text/html")
 
     async def h_state(_):
-        live = await run_bg(mgr.get_live_state)
-        ms = mission.get_status()
-        show_prev = ms["state"] in ("running", "recharging", "stopping") or bool(ms.get("actual_path"))
-        return web.json_response({
-            "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
-            "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode, "mission": ms,
-            "keepout_sync": live["keepout_sync"], "error_state": mgr.error_state,
-            "last_motion": mgr.last_motion_summary, "preview": mgr.last_preview if show_prev else None,
-        })
+        return web.json_response(await run_bg(_build_state_payload, mgr, mission))
 
     async def h_sleep(_):
-        def _do():
-            if not mgr.is_running():
-                return {"success": True, "message": "Already in standby"}
-            if mgr.get_live_state(force=True)["status"].get("engaged"):
-                return {"success": False, "message": "Disengage robot first"}
-            return mgr.stop_stack()
-        return web.json_response(await run_bg(_do))
+        return web.json_response(await run_bg(_sleep_stack, mgr))
 
     async def h_stop(request):
         try:
@@ -377,14 +381,15 @@ def register_control_routes(app, mgr, mission, calibrator):
     async def h_meta(_):
         return web.json_response(await run_bg(_live_or_static_meta, mgr))
 
+    return {"index": h_index, "meta": h_meta, "state": h_state, "wake": h_wake, "sleep": h_sleep, "stop": h_stop, "nav": h_nav, "initialpose": h_initialpose, "relocalize": h_relocalize}
+
+
+def register_control_routes(app, mgr, mission, calibrator):
+    """Register UI, control, diagnostics, and kinematics calibration endpoints."""
+    hs = _make_control_handlers(mgr, mission)
     app.router.add_static("/static", STATIC_DIR)
-    app.router.add_get("/", h_index)
-    app.router.add_get("/api/meta", h_meta)
-    app.router.add_get("/api/state", h_state)
-    app.router.add_post("/api/nav2/wake", h_wake)
-    app.router.add_post("/api/nav2/sleep", h_sleep)
-    app.router.add_post("/api/stop", h_stop)
-    app.router.add_post("/api/navigate", h_nav)
-    app.router.add_post("/api/initialpose", h_initialpose)
-    app.router.add_post("/api/relocalize", h_relocalize)
+    for path, key in (("/", "index"), ("/api/meta", "meta"), ("/api/state", "state")):
+        app.router.add_get(path, hs[key])
+    for path, key in (("/api/nav2/wake", "wake"), ("/api/nav2/sleep", "sleep"), ("/api/stop", "stop"), ("/api/navigate", "nav"), ("/api/initialpose", "initialpose"), ("/api/relocalize", "relocalize")):
+        app.router.add_post(path, hs[key])
     _register_motor_and_diag_routes(app, mgr, mission, calibrator)

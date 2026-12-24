@@ -142,37 +142,26 @@ class _KinematicRunner:
         self.vx = 0.0
         self.vth = 0.0
 
+    def _ir_wall_lost(self, stop_on_ir_falloff: bool, dist_m: float) -> bool:
+        return stop_on_ir_falloff and dist_m < 0.0 and not has_right_wall_on_map(self.x, self.y, self.th, self.solid_obs, self.res, self.ox, self.oy, self.h, self.w, self.d_half_w)
+
     def move_linear(
-        self,
-        dist_m: float,
-        speed_mps: float,
-        phase: str,
-        zid: str,
-        planned_seg: tuple,
-        stop_on_ir_falloff: bool = False,
-        active_clean: bool = True,
+        self, dist_m: float, speed_mps: float, phase: str, zid: str, planned_seg: tuple,
+        stop_on_ir_falloff: bool = False, active_clean: bool = True,
     ):
-        if abs(dist_m) < 0.015:
+        if abs(dist_m) < 0.015 or self._ir_wall_lost(stop_on_ir_falloff, dist_m):
             return
-        if stop_on_ir_falloff and dist_m < 0.0:
-            if not has_right_wall_on_map(self.x, self.y, self.th, self.solid_obs, self.res, self.ox, self.oy, self.h, self.w, self.d_half_w):
-                return
-        direction = 1.0 if dist_m >= 0.0 else -1.0
-        target = abs(float(dist_m))
-        traveled = 0.0
-        sx, sy = self.x, self.y
+        direction, target, sx, sy = (1.0 if dist_m >= 0.0 else -1.0), abs(float(dist_m)), self.x, self.y
         self.vth = 0.0
         for _ in range(150):
-            traveled = math.hypot(self.x - sx, self.y - sy)
-            rem = target - traveled
+            rem = target - math.hypot(self.x - sx, self.y - sy)
             if rem <= 0.015:
                 break
             spd = min(float(speed_mps), max(0.030, 0.45 * rem + 0.020))
             self._step_dynamics(direction * spd, 0.0, dt=0.10)
             self._record_step(phase, zid, planned_seg, active_clean)
-            if stop_on_ir_falloff and dist_m < 0.0:
-                if not has_right_wall_on_map(self.x, self.y, self.th, self.solid_obs, self.res, self.ox, self.oy, self.h, self.w, self.d_half_w):
-                    break
+            if self._ir_wall_lost(stop_on_ir_falloff, dist_m):
+                break
         self.vx = 0.0
         self.vth = 0.0
 
@@ -299,28 +288,21 @@ def _run_zone_stripes(runner: _KinematicRunner, maps: dict, stripes: list, zid: 
         prev_xy = (wx, wy)
 
 
+def _zone_edge_loops(zp: dict) -> list:
+    base = [zp["edge_waypoints"]] if zp.get("edge_waypoints") else []
+    return base + [fl for fl in (zp.get("furniture_edge_waypoints") or []) if fl]
+
+
 def simulate_plan(
-    plan: dict,
-    map_pgm: str,
-    meta: dict,
-    keepout_pgm: str = "",
-    start_xy: tuple = (0.0, 0.0),
-    start_yaw: float = 0.0,
-    kinematics: dict = None,
+    plan: dict, map_pgm: str, meta: dict, keepout_pgm: str = "", start_xy: tuple = (0.0, 0.0), start_yaw: float = 0.0, kinematics: dict = None,
 ) -> dict:
     """Deterministically simulate a coverage plan with static-map D-shape collision & deviation checks."""
     maps = load_sim_maps(map_pgm, meta, keepout_pgm=keepout_pgm)
-    runner = _KinematicRunner(
-        maps["obs_dist_m"], maps["solid_obs"], maps["safe_cells"],
-        maps["res"], maps["ox"], maps["oy"], maps["h"], maps["w"], kinematics or {},
-    )
+    runner = _KinematicRunner(maps["obs_dist_m"], maps["solid_obs"], maps["safe_cells"], maps["res"], maps["ox"], maps["oy"], maps["h"], maps["w"], kinematics or {})
     runner.set_pose(float(start_xy[0]), float(start_xy[1]), float(start_yaw))
     for zp in plan.get("zone_plans") or []:
         zid = str(zp.get("zone_id") or "")
-        edge_loops = ([zp["edge_waypoints"]] if zp.get("edge_waypoints") else []) + [
-            fl for fl in (zp.get("furniture_edge_waypoints") or []) if fl
-        ]
-        for loop_wps in edge_loops:
+        for loop_wps in _zone_edge_loops(zp):
             _run_edge_loop(runner, maps, loop_wps, zid)
         _run_zone_stripes(runner, maps, zp.get("stripe_waypoints") or [], zid)
     return build_sim_report(runner)

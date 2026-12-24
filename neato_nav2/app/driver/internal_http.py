@@ -37,25 +37,22 @@ def _wait_nav_and_state(node, query: str) -> dict:
     return _state_payload(node)
 
 
+_GET_SIMPLE_PATHS = {
+    "/internal/ready": lambda node, _q: ({"ready": True, "nav2_active": node.is_nav2_ready(), "mode": node.mode}, 200, None),
+    "/internal/state": lambda node, _q: (_state_payload(node), 200, None),
+    "/internal/nav_wait": lambda node, q: (_wait_nav_and_state(node, q), 200, None),
+    "/internal/diagnostics/snapshot": lambda node, _q: (node.motion_tracker.get_snapshot(node.get_status_dict(), node.last_ranges), 200, None),
+    "/internal/mapping/explore_status": lambda node, _q: (getattr(node, "_frontier_explorer", None).get_status() if getattr(node, "_frontier_explorer", None) is not None else {"state": "idle", "running": False}, 200, None),
+    "/internal/calibration/auto_status": lambda node, _q: (getattr(node, "_auto_calibrator", None).get_status() if getattr(node, "_auto_calibrator", None) is not None else {"active": False, "phase": "idle"}, 200, None),
+}
+
+
 def _handle_get(node, path: str, query: str = ""):
-    if path == "/internal/ready":
-        return {"ready": True, "nav2_active": node.is_nav2_ready(), "mode": node.mode}, 200, None
-    if path == "/internal/state":
-        return _state_payload(node), 200, None
-    if path == "/internal/nav_wait":
-        return _wait_nav_and_state(node, query), 200, None
-    if path == "/internal/diagnostics/snapshot":
-        return node.motion_tracker.get_snapshot(node.get_status_dict(), node.last_ranges), 200, None
     if path == "/internal/live_map.png":
         png = node.render_live_map_png()
         return ({"error": "No map yet"}, 404, None) if png is None else (None, 200, png)
-    if path == "/internal/mapping/explore_status":
-        exp = getattr(node, "_frontier_explorer", None)
-        return (exp.get_status() if exp is not None else {"state": "idle", "running": False}), 200, None
-    if path == "/internal/calibration/auto_status":
-        cal = getattr(node, "_auto_calibrator", None)
-        return (cal.get_status() if cal is not None else {"active": False, "phase": "idle"}), 200, None
-    return {"error": "Not found"}, 404, None
+    fn = _GET_SIMPLE_PATHS.get(path)
+    return fn(node, query) if fn is not None else ({"error": "Not found"}, 404, None)
 
 
 def _uart_recover_resp(node) -> dict:
@@ -121,64 +118,68 @@ def _handle_post(node, path: str, body: dict):
     return (fn(), 200) if fn is not None else ({"error": "Not found"}, 404)
 
 
+class _BaseInternalHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def _send_json(self, obj: dict, status: int = 200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        try:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            n = 0
+        raw = self.rfile.read(n).decode("utf-8", errors="replace") if n > 0 else ""
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _make_handler_cls(node):
+    class Handler(_BaseInternalHandler):
+        def do_GET(self):
+            try:
+                parts = self.path.split("?", 1)
+                obj, status, png = _handle_get(node, parts[0], parts[1] if len(parts) > 1 else "")
+                if png is not None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                else:
+                    self._send_json(obj, status=status)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+
+        def do_POST(self):
+            try:
+                path, body = self.path.split("?", 1)[0], self._read_json()
+            except (json.JSONDecodeError, ValueError) as exc:
+                self._send_json({"error": f"Bad JSON: {exc}"}, status=400)
+                return
+            try:
+                obj, status = _handle_post(node, path, body)
+                self._send_json(obj, status=status)
+            except KeyError as exc:
+                self._send_json({"error": f"Missing field: {exc}"}, status=400)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+
+    return Handler
+
+
+class _ReusableHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class InternalHttpMixin:
     def start_internal_http(self, port: int = 8098):
-        node = self
-
-        class _ReusableHTTPServer(ThreadingHTTPServer):
-            daemon_threads = True
-            allow_reuse_address = True
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                return
-
-            def _send_json(self, obj: dict, status: int = 200):
-                body = json.dumps(obj).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _read_json(self) -> dict:
-                try:
-                    n = int(self.headers.get("Content-Length", "0") or "0")
-                except ValueError:
-                    n = 0
-                raw = self.rfile.read(n).decode("utf-8", errors="replace") if n > 0 else ""
-                return json.loads(raw) if raw.strip() else {}
-
-            def do_GET(self):
-                try:
-                    parts = self.path.split("?", 1)
-                    obj, status, png = _handle_get(node, parts[0], parts[1] if len(parts) > 1 else "")
-                    if png is not None:
-                        self.send_response(200)
-                        self.send_header("Content-Type", "image/png")
-                        self.send_header("Content-Length", str(len(png)))
-                        self.end_headers()
-                        self.wfile.write(png)
-                    else:
-                        self._send_json(obj, status=status)
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, status=500)
-
-            def do_POST(self):
-                try:
-                    path = self.path.split("?", 1)[0]
-                    body = self._read_json()
-                except (json.JSONDecodeError, ValueError) as exc:
-                    self._send_json({"error": f"Bad JSON: {exc}"}, status=400)
-                    return
-                try:
-                    obj, status = _handle_post(node, path, body)
-                    self._send_json(obj, status=status)
-                except KeyError as exc:
-                    self._send_json({"error": f"Missing field: {exc}"}, status=400)
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, status=500)
-
-        srv = _ReusableHTTPServer(("127.0.0.1", port), Handler)
+        srv = _ReusableHTTPServer(("127.0.0.1", port), _make_handler_cls(self))
         self._internal_http = srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()

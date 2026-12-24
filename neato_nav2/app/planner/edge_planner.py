@@ -325,42 +325,36 @@ def _emit_subdiv_leg(out: list, p0, p1, cur: dict, max_step_m: float, add_end: b
     return leg_yaw
 
 
+def _subdivide_drive_step(out: list, cur: dict, max_step_m: float, nav_mask, res, ox, oy, h, w, grid_args: tuple):
+    px, py, cx, cy = float(out[-1]["x"]), float(out[-1]["y"]), float(cur["x"]), float(cur["y"])
+    pts_xy = _route_subdiv_points(px, py, cx, cy, nav_mask, res, ox, oy, h, w)
+    if len(pts_xy) <= 2 and math.hypot(cx - px, cy - py) <= max_step_m + 1e-4:
+        out.append(cur)
+        return
+    last_yaw = float(cur.get("yaw", 0.0))
+    for li in range(len(pts_xy) - 1):
+        leg_yaw = _emit_subdiv_leg(out, pts_xy[li], pts_xy[li + 1], cur, max_step_m, li < len(pts_xy) - 2, grid_args)
+        if leg_yaw is not None:
+            last_yaw = leg_yaw
+    if len(pts_xy) > 2 and cur.get("corner") not in ("inside", "outside"):
+        cur["yaw"] = round(float(_wrap_angle(last_yaw)), 3)
+    out.append(cur)
+
+
 def _subdivide_waypoints_max_step(
-    wps: list,
-    max_step_m: float = 1.0,
-    solid_obs: np.ndarray = None,
-    nav_mask: np.ndarray = None,
-    res: float = 0.05,
-    ox: float = 0.0,
-    oy: float = 0.0,
-    h: int = 0,
-    w: int = 0,
-    d_half_w: float = NEATO_HALF_W,
+    wps: list, max_step_m: float = 1.0, solid_obs: np.ndarray = None, nav_mask: np.ndarray = None,
+    res: float = 0.05, ox: float = 0.0, oy: float = 0.0, h: int = 0, w: int = 0, d_half_w: float = NEATO_HALF_W,
 ) -> list:
     """Enforce maximum spacing between consecutive waypoints (routing around obstacles when nav_mask is given)."""
     if len(wps) < 2 or max_step_m <= 0.05:
         return list(wps)
-    grid_args = (solid_obs, res, ox, oy, h, w, d_half_w)
-    out = [dict(wps[0])]
+    grid_args, out = (solid_obs, res, ox, oy, h, w, d_half_w), [dict(wps[0])]
     for raw_cur in wps[1:]:
         cur = dict(raw_cur)
         if cur.get("action", "drive") in ("rotate", "reverse"):
             out.append(cur)
-            continue
-        px, py = float(out[-1]["x"]), float(out[-1]["y"])
-        cx, cy = float(cur["x"]), float(cur["y"])
-        pts_xy = _route_subdiv_points(px, py, cx, cy, nav_mask, res, ox, oy, h, w)
-        if len(pts_xy) <= 2 and math.hypot(cx - px, cy - py) <= max_step_m + 1e-4:
-            out.append(cur)
-            continue
-        last_yaw = float(cur.get("yaw", 0.0))
-        for li in range(len(pts_xy) - 1):
-            leg_yaw = _emit_subdiv_leg(out, pts_xy[li], pts_xy[li + 1], cur, max_step_m, li < len(pts_xy) - 2, grid_args)
-            if leg_yaw is not None:
-                last_yaw = leg_yaw
-        if len(pts_xy) > 2 and cur.get("corner") not in ("inside", "outside"):
-            cur["yaw"] = round(float(_wrap_angle(last_yaw)), 3)
-        out.append(cur)
+        else:
+            _subdivide_drive_step(out, cur, max_step_m, nav_mask, res, ox, oy, h, w, grid_args)
     return out
 
 
@@ -419,11 +413,19 @@ def _is_micro_z_jog(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool) 
     return not _far_side_alternates(wps, d_yaws, adj_i, step_dir, n_ring, closed)
 
 
-def _annotate_edge_corners(
-    wps: list,
-    inside_backup_m: float,
-    outside_backup_max_m: float,
-) -> list:
+def _tag_corner_entry(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float):
+    d_yaw, yaw_out = d_yaws[i]
+    if abs(d_yaw) > 0.55 and _is_micro_z_jog(wps, d_yaws, i, n_ring, closed):
+        return
+    if d_yaw > 0.55:
+        wps[i].update({"corner": "inside", "next_yaw": round(yaw_out, 3), "backup_m": float(inside_backup_m)})
+    elif d_yaw < -0.55:
+        wps[i].update({"corner": "outside", "next_yaw": round(yaw_out, 3), "backup_max_m": float(outside_backup_max_m)})
+    else:
+        _maybe_tag_bevel_corner(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m)
+
+
+def _annotate_edge_corners(wps: list, inside_backup_m: float, outside_backup_max_m: float) -> list:
     """Tag inside (+yaw turn) & outside (-yaw turn) corners on closed or open edge loops."""
     if len(wps) < 4:
         return wps
@@ -431,35 +433,24 @@ def _annotate_edge_corners(
     n_ring = (len(wps) - 1) if closed else len(wps)
     if n_ring < 3:
         return wps
-    d_yaws = []
-    for i in range(n_ring):
-        p_prev, p_cur, p_next = wps[(i - 1) % n_ring], wps[i], wps[(i + 1) % n_ring]
-        yaw_in = math.atan2(p_cur["y"] - p_prev["y"], p_cur["x"] - p_prev["x"])
-        yaw_out = math.atan2(p_next["y"] - p_cur["y"], p_next["x"] - p_cur["x"])
-        d_yaws.append((_wrap_angle(yaw_out - yaw_in), yaw_out))
+    d_yaws = [
+        (_wrap_angle(math.atan2(wps[(i + 1) % n_ring]["y"] - wps[i]["y"], wps[(i + 1) % n_ring]["x"] - wps[i]["x"]) - math.atan2(wps[i]["y"] - wps[(i - 1) % n_ring]["y"], wps[i]["x"] - wps[(i - 1) % n_ring]["x"])), math.atan2(wps[(i + 1) % n_ring]["y"] - wps[i]["y"], wps[(i + 1) % n_ring]["x"] - wps[i]["x"]))
+        for i in range(n_ring)
+    ]
     for i in range(0 if closed else 1, n_ring):
-        d_yaw, yaw_out = d_yaws[i]
-        p_cur = wps[i]
-        if abs(d_yaw) > 0.55 and _is_micro_z_jog(wps, d_yaws, i, n_ring, closed):
-            continue
-        if d_yaw > 0.55:
-            p_cur.update({"corner": "inside", "next_yaw": round(yaw_out, 3), "backup_m": float(inside_backup_m)})
-        elif d_yaw < -0.55:
-            p_cur.update({"corner": "outside", "next_yaw": round(yaw_out, 3), "backup_max_m": float(outside_backup_max_m)})
-        else:
-            _maybe_tag_bevel_corner(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m)
+        _tag_corner_entry(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m)
     return wps
+
+
+def _bevel_pair_ok(d_prev: float, d_cur: float) -> bool:
+    return 0.35 <= abs(d_prev) < 0.55 and 0.35 <= abs(d_cur) < 0.55 and d_prev * d_cur > 0 and abs(d_prev + d_cur) >= 0.70
 
 
 def _maybe_tag_bevel_corner(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float):
     if not closed and i < 2:
         return
     prev_i = (i - 1) % n_ring
-    d_prev = d_yaws[prev_i][0]
-    d_cur, yaw_out = d_yaws[i]
-    if 0.35 <= abs(d_prev) < 0.55 and 0.35 <= abs(d_cur) < 0.55 and d_prev * d_cur > 0:
-        if math.hypot(wps[i]["x"] - wps[prev_i]["x"], wps[i]["y"] - wps[prev_i]["y"]) <= 0.18 and abs(d_prev + d_cur) >= 0.70:
-            kind = "inside" if d_cur > 0 else "outside"
-            key = "backup_m" if d_cur > 0 else "backup_max_m"
-            val = float(inside_backup_m if d_cur > 0 else outside_backup_max_m)
-            wps[i].update({"corner": kind, "next_yaw": round(yaw_out, 3), key: val})
+    d_prev, (d_cur, yaw_out) = d_yaws[prev_i][0], d_yaws[i]
+    if _bevel_pair_ok(d_prev, d_cur) and math.hypot(wps[i]["x"] - wps[prev_i]["x"], wps[i]["y"] - wps[prev_i]["y"]) <= 0.18:
+        is_in = d_cur > 0
+        wps[i].update({"corner": "inside" if is_in else "outside", "next_yaw": round(yaw_out, 3), ("backup_m" if is_in else "backup_max_m"): float(inside_backup_m if is_in else outside_backup_max_m)})

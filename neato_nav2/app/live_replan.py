@@ -414,6 +414,23 @@ def _zone_diff_digest(added: np.ndarray, cleared: np.ndarray):
     return (int(np.count_nonzero(added)), int(np.count_nonzero(cleared)), digest)
 
 
+def _zone_diff_masks(base_arr: np.ndarray, live_arr: np.ndarray, zone_poly: list, meta: dict, pad_m: float):
+    res, ox, oy = float(meta.get("resolution", 0.05)), float(meta["origin"][0]), float(meta["origin"][1])
+    h, w = base_arr.shape
+    pad = cells_for_m(pad_m, res, min_cells=4)
+    r0, r1, c0, c1 = _zone_bbox_rc(zone_poly, h, w, ox, oy, res, pad)
+    if r0 >= r1 or c0 >= c1:
+        return None
+    bsub, lsub = base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1]
+    added_raw = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
+    cleared_raw = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
+    if not (np.any(added_raw) or np.any(cleared_raw)):
+        return None
+    rs_g, cs_g = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
+    near_poly = _dilate_4_steps(_point_in_poly_mask(ox + cs_g * res, oy + (h - 1 - rs_g) * res, zone_poly), pad)
+    return added_raw & near_poly, cleared_raw & near_poly
+
+
 def zone_live_env_sig(
     map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, pad_m: float = 0.25
 ):
@@ -424,20 +441,7 @@ def zone_live_env_sig(
         base_arr, live_arr = _load_pgm_pair_gray(map_pgm, live_env_pgm)
         if base_arr is None:
             return ENV_SIG_UNAVAILABLE
-        res, ox, oy = float(meta.get("resolution", 0.05)), float(meta["origin"][0]), float(meta["origin"][1])
-        h, w = base_arr.shape
-        pad = cells_for_m(pad_m, res, min_cells=4)
-        r0, r1, c0, c1 = _zone_bbox_rc(zone_poly, h, w, ox, oy, res, pad)
-        if r0 >= r1 or c0 >= c1:
-            return None
-        bsub, lsub = base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1]
-        # Match live_map_prep: include free->occ and revealed unknown->occ transitions.
-        added_raw = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
-        cleared_raw = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
-        if not (np.any(added_raw) or np.any(cleared_raw)):
-            return None
-        rs_g, cs_g = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
-        near_poly = _dilate_4_steps(_point_in_poly_mask(ox + cs_g * res, oy + (h - 1 - rs_g) * res, zone_poly), pad)
-        return _zone_diff_digest(added_raw & near_poly, cleared_raw & near_poly)
+        masks = _zone_diff_masks(base_arr, live_arr, zone_poly, meta, pad_m)
+        return None if masks is None else _zone_diff_digest(*masks)
     except Exception:
         return ENV_SIG_UNAVAILABLE

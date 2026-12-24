@@ -72,6 +72,18 @@ class FrameParserMixin(FrameEventsMixin):
             with cond:
                 cond.notify_all()
 
+    def _apply_fuel_sample(self, raw_fuel: float):
+        if hasattr(self, "_record_raw_fuel"):
+            self._record_raw_fuel(raw_fuel)
+        elif raw_fuel > 0.0:
+            self.raw_fuel_pct, self.fuel_valid, self.fuel_pct = raw_fuel, True, calibrate_battery_pct(raw_fuel)
+
+    def _apply_telem_pose(self, ox: float, oy: float, oth: float, vx_s: float, vth_s: float):
+        if hasattr(self, "_set_odom_snapshot"):
+            self._set_odom_snapshot(ox, oy, oth, vx_s, vth_s)
+        else:
+            self.odom_x, self.odom_y, self.odom_th, self.vx, self.vth = ox, oy, oth, vx_s, vth_s
+
     def _dispatch_telem_frame(self, frame: str):
         if getattr(self, "_engage_handshake_active", False):
             return
@@ -79,40 +91,22 @@ class FrameParserMixin(FrameEventsMixin):
         if len(parts) < 12:
             return
         try:
-            ox, oy, oth = float(parts[1]), float(parts[2]), float(parts[3])
-            vx_s, vth_s = float(parts[4]), float(parts[5])
-            if hasattr(self, "_set_odom_snapshot"):
-                self._set_odom_snapshot(ox, oy, oth, vx_s, vth_s)
-            else:
-                self.odom_x, self.odom_y, self.odom_th, self.vx, self.vth = ox, oy, oth, vx_s, vth_s
+            ox, oy, oth, vx_s, vth_s = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]), float(parts[5])
+            self._apply_telem_pose(ox, oy, oth, vx_s, vth_s)
             self._last_telem_ts = time.monotonic()
             if vx_s < -0.015:
                 self._last_reverse_ts = self._last_telem_ts
             bmask = int(parts[6])
             self._update_front_bumper_onsets(bmask, self._last_telem_ts)
-            self.bumpers = {
-                "LSIDE": bool(bmask & 1), "LFRONT": bool(bmask & 2), "RFRONT": bool(bmask & 4),
-                "RSIDE": bool(bmask & 8), "LLDS": bool(bmask & 16), "RLDS": bool(bmask & 32),
-            }
+            self.bumpers = {"LSIDE": bool(bmask & 1), "LFRONT": bool(bmask & 2), "RFRONT": bool(bmask & 4), "RSIDE": bool(bmask & 8), "LLDS": bool(bmask & 16), "RLDS": bool(bmask & 32)}
             self.wheel_drops, self.ext_pwr = bool(int(parts[7])), int(parts[8])
-            raw_fuel = float(parts[9])
-            if hasattr(self, "_record_raw_fuel"):
-                self._record_raw_fuel(raw_fuel)
-            elif raw_fuel > 0.0:
-                self.raw_fuel_pct, self.fuel_valid = raw_fuel, True
-                self.fuel_pct = calibrate_battery_pct(raw_fuel)
+            self._apply_fuel_sample(float(parts[9]))
             self.esp_mode, self.esp_wp_idx = int(parts[10]), int(parts[11])
             self._apply_optional_telem_fields(parts)
-            recent_rev = (self._last_telem_ts - float(getattr(self, "_last_reverse_ts", 0.0))) < 3.0
-            if self.wheel_drops and not self.last_error and not recent_rev:
+            if self.wheel_drops and not self.last_error and (self._last_telem_ts - float(getattr(self, "_last_reverse_ts", 0.0))) >= 3.0:
                 self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
             self._update_amcl_from_tf()
-            self.motion_tracker.record_telemetry(
-                ox, oy, oth, self.amcl_pose,
-                vx_s, vth_s, bmask, self.wheel_drops, self.esp_mode,
-                self.vac_rpm, self.brush_rpm, self.wall_sensor_mm, self.lds_hz,
-                lds_wall_gap_mm=self.lds_wall_gap_mm,
-            )
+            self.motion_tracker.record_telemetry(ox, oy, oth, self.amcl_pose, vx_s, vth_s, bmask, self.wheel_drops, self.esp_mode, self.vac_rpm, self.brush_rpm, self.wall_sensor_mm, self.lds_hz, lds_wall_gap_mm=self.lds_wall_gap_mm)
         except ValueError:
             pass
 

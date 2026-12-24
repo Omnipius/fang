@@ -330,19 +330,12 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
 
 
 def _commit_target_paths(map_pgm: str, display_pgm: str, lidar_pgm: str = None) -> list:
-    targets = [p for p in (map_pgm, display_pgm) if p]
-    if lidar_pgm and os.path.exists(lidar_pgm):
-        targets.append(lidar_pgm)
-    dedup = list(dict.fromkeys(targets))
+    has_lidar = bool(lidar_pgm and os.path.exists(lidar_pgm))
+    targets = [p for p in (map_pgm, display_pgm, lidar_pgm if has_lidar else None) if p]
     if map_pgm == "/data/maps/map.pgm" and os.path.isdir("/homeassistant/neato_nav2"):
-        names = ["map.pgm", "map_display.pgm"]
-        if lidar_pgm and os.path.exists(lidar_pgm):
-            names.append("map_lidar.pgm")
-        for name in names:
-            mirror = os.path.join("/homeassistant/neato_nav2", name)
-            if mirror not in dedup:
-                dedup.append(mirror)
-    return dedup
+        names = ("map.pgm", "map_display.pgm", "map_lidar.pgm") if has_lidar else ("map.pgm", "map_display.pgm")
+        targets.extend(os.path.join("/homeassistant/neato_nav2", name) for name in names)
+    return list(dict.fromkeys(targets))
 
 
 def _commit_single_target(path: str, map_pgm: str, expected_shape: tuple, shifted: list) -> bool:

@@ -139,17 +139,21 @@ def _subrun_to_wps(pts: list, zid: str, zname: str, rid: int) -> list:
     return _reinsert_mid_rotates(drives) if len(drives) >= 2 else drives
 
 
+def _last_drive_xy(cur: list, fallback):
+    drives = [w for w in cur if w.get("action", "drive") == "drive"]
+    return (float(drives[-1]["x"]), float(drives[-1]["y"])) if drives else fallback
+
+
 def _tag_run_transit(cur: list, prev_end):
     d_idx = next((i for i, w in enumerate(cur) if w.get("action", "drive") == "drive"), None)
     if d_idx is None:
         return prev_end
-    sx, sy = float(cur[d_idx]["x"]), float(cur[d_idx]["y"])
-    if prev_end is not None and math.hypot(sx - prev_end[0], sy - prev_end[1]) > 1.10:
-        cur[d_idx]["phase"] = "transit_stripe"
-    elif prev_end is None and cur[d_idx].get("phase") == "transit_stripe":
-        cur[d_idx]["phase"] = "stripe"
-    drives = [w for w in cur if w.get("action", "drive") == "drive"]
-    return (float(drives[-1]["x"]), float(drives[-1]["y"])) if drives else prev_end
+    wp = cur[d_idx]
+    if prev_end is not None and math.hypot(float(wp["x"]) - prev_end[0], float(wp["y"]) - prev_end[1]) > 1.10:
+        wp["phase"] = "transit_stripe"
+    elif prev_end is None and wp.get("phase") == "transit_stripe":
+        wp["phase"] = "stripe"
+    return _last_drive_xy(cur, prev_end)
 
 
 def _flatten_with_transits(runs: list) -> list:

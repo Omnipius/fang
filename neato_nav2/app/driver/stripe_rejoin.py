@@ -25,17 +25,18 @@ class StripeRejoinMixin:
         rad = max(1, int(round(float(live_obs_clearance_m) / max(1e-6, res))))
         return self._mask_has_within_radius(added_mask, row, col, h, w, rad)
 
-    def _rejoin_point_clear(self, wx: float, wy: float, smap: dict, seg_min_wall_d: float, bhits: list, chits: list, hold_offset_m: float, live_obs_clearance_m: float) -> bool:
-        dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
-        ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
-        col, row = int(round((wx - ox) / res)), int(round((h - 1) - (wy - oy) / res))
-        if not (0 <= row < h and 0 <= col < w) or not free[row, col]:
-            return False
-        if float(dmap[row, col]) < seg_min_wall_d or self._is_world_keepout(wx, wy):
-            return False
+    @staticmethod
+    def _rejoin_hit_blocked(wx: float, wy: float, bhits: list, chits: list, hold_offset_m: float) -> bool:
         if hold_offset_m <= 0.0 and any(math.hypot(wx - hx, wy - hy) < 0.22 for hx, hy in bhits):
+            return True
+        return any(math.hypot(wx - cx_o, wy - cy_o) < 0.20 for cx_o, cy_o in chits)
+
+    def _rejoin_point_clear(self, wx: float, wy: float, smap: dict, seg_min_wall_d: float, bhits: list, chits: list, hold_offset_m: float, live_obs_clearance_m: float) -> bool:
+        dmap, free, res, h, w = smap["dist_map"], smap["free"], smap["res"], smap["h"], smap["w"]
+        col, row = int(round((wx - smap["ox"]) / res)), int(round((h - 1) - (wy - smap["oy"]) / res))
+        if not (0 <= row < h and 0 <= col < w and free[row, col] and float(dmap[row, col]) >= seg_min_wall_d and not self._is_world_keepout(wx, wy)):
             return False
-        if any(math.hypot(wx - cx_o, wy - cy_o) < 0.20 for cx_o, cy_o in chits):
+        if self._rejoin_hit_blocked(wx, wy, bhits, chits, hold_offset_m):
             return False
         return not self._hits_live_added_mask(row, col, h, w, res, live_obs_clearance_m)
 
@@ -89,19 +90,20 @@ class StripeRejoinMixin:
             pts.append((sx + s_k * ux + d_k * nx, sy + s_k * uy + d_k * ny))
         return pts
 
+    @staticmethod
+    def _target_hold_lat(cur_lat: float, lateral_shift_m: float) -> float:
+        if lateral_shift_m > 0.0:
+            return cur_lat if cur_lat >= 0.12 else min(0.12, cur_lat + float(lateral_shift_m))
+        if lateral_shift_m < 0.0:
+            return cur_lat if cur_lat <= -0.12 else max(-0.12, cur_lat + float(lateral_shift_m))
+        return cur_lat
+
     def _build_hold_offset_cand(self, ctx: dict, hold_offset_m: float, lateral_shift_m: float):
         sx, sy, ux, uy = ctx["sx"], ctx["sy"], ctx["ux"], ctx["uy"]
         rx, ry, gx, gy = ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"]
-        px, py, proj_s, seg_len = ctx["px"], ctx["py"], ctx["proj_s"], ctx["seg_len"]
+        proj_s, seg_len, nx, ny = ctx["proj_s"], ctx["seg_len"], -uy, ux
         hold_s = min(seg_len - proj_s, float(hold_offset_m))
-        nx, ny = -uy, ux
-        cur_lat = (rx - px) * nx + (ry - py) * ny
-        if lateral_shift_m > 0.0:
-            hold_lat = cur_lat if cur_lat >= 0.12 else min(0.12, cur_lat + float(lateral_shift_m))
-        elif lateral_shift_m < 0.0:
-            hold_lat = cur_lat if cur_lat <= -0.12 else max(-0.12, cur_lat + float(lateral_shift_m))
-        else:
-            hold_lat = cur_lat
+        hold_lat = self._target_hold_lat((rx - ctx["px"]) * nx + (ry - ctx["py"]) * ny, lateral_shift_m)
         hx, hy = sx + (proj_s + hold_s) * ux + hold_lat * nx, sy + (proj_s + hold_s) * uy + hold_lat * ny
         if self.motion_profile == "edge" and abs(hold_lat) >= 0.04:
             rejoin_s = proj_s + hold_s + max(0.28, min(0.55, 2.4 * abs(hold_lat)))
@@ -173,23 +175,20 @@ class StripeRejoinMixin:
             "rx": rx, "ry": ry, "px": px, "py": py, "proj_s": proj_s, "seg_len": seg_len, "cte": cte,
         }
 
+    def _try_via_rejoin(self, ctx: dict, via_points: list):
+        vias = self._filter_via_points(via_points, ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"], ctx["ux"], ctx["uy"])
+        return self._validate_and_densify_rejoin([(ctx["rx"], ctx["ry"])] + vias + [(ctx["gx"], ctx["gy"])], ctx, step_m=0.08) if vias else []
+
     def _build_stripe_line_path(
-        self, line_start: tuple, goal_xy: tuple,
-        hold_offset_m: float = 0.0, lateral_shift_m: float = 0.0,
-        via_points: list = None, min_wall_d: float = None,
-        live_obs_clearance_m: float = 0.0,
+        self, line_start: tuple, goal_xy: tuple, hold_offset_m: float = 0.0, lateral_shift_m: float = 0.0,
+        via_points: list = None, min_wall_d: float = None, live_obs_clearance_m: float = 0.0,
     ) -> list:
         """Build collision-checked rejoin polyline back onto intended stripe line (line_start -> goal_xy)."""
         ctx = self._build_rejoin_ctx(line_start, goal_xy, min_wall_d, hold_offset_m, live_obs_clearance_m)
         if ctx is None:
             return []
-        rx, ry, gx, gy = ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"]
-        if via_points and hold_offset_m <= 0.0:
-            vias = self._filter_via_points(via_points, rx, ry, gx, gy, ctx["ux"], ctx["uy"])
-            if vias:
-                via_dense = self._validate_and_densify_rejoin([(rx, ry)] + vias + [(gx, gy)], ctx, step_m=0.08)
-                if via_dense:
-                    return via_dense
+        if via_points and hold_offset_m <= 0.0 and (via_dense := self._try_via_rejoin(ctx, via_points)):
+            return via_dense
         if hold_offset_m > 0.0:
             cand, already_dense = self._build_hold_offset_cand(ctx, hold_offset_m, lateral_shift_m)
             return cand if already_dense else self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)
@@ -198,5 +197,5 @@ class StripeRejoinMixin:
         else:
             rejoin_s = min(ctx["seg_len"], ctx["proj_s"] + max(0.25, min(0.45, 1.5 * ctx["cte"])))
             mid = [(ctx["sx"] + rejoin_s * ctx["ux"], ctx["sy"] + rejoin_s * ctx["uy"])] if (ctx["cte"] >= 0.04 and (ctx["seg_len"] - rejoin_s) > 0.05) else []
-            cand = [(rx, ry)] + mid + [(gx, gy)]
+            cand = [(ctx["rx"], ctx["ry"])] + mid + [(ctx["gx"], ctx["gy"])]
         return self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)

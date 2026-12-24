@@ -142,26 +142,26 @@ class DriverServicesMixin:
         if loc_err > 0.065:
             self._auto_relocalize_if_drifted(force_global=True)
 
+    def _capture_dock_calib_if_docked(self, got_fresh: bool):
+        if getattr(self, "parallel_slam", False) and got_fresh and (self.ext_pwr == 1 or self.vext_v >= 10.0) and getattr(self, "dock_calib_ranges", None) is None:
+            self.dock_calib_ranges = list(self.last_ranges)
+
     def _start_engage_handshake(self, saved_last_amcl):
         import threading
         hot = self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 60.0
         s = self._open_bridge_socket(hot)
         self.rx_stop_ev.clear()
-        self.auto_mode = False
-        self._engage_handshake_active = True
-        self.sock = s
+        self.auto_mode, self._engage_handshake_active, self.sock = False, True, s
         self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
         self.rx_thread.start()
         pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
         if "#PONG" not in pong:
             raise RuntimeError(f"Unexpected PING response: {pong!r}")
-        self._handshake_cmd("TestMode On", wait_s=3.0)
-        self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
-        self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
+        for cmd, ws in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)):
+            self._handshake_cmd(cmd, wait_s=ws)
         self._read_charger_kv()
         self._reset_engage_state()
-        fast_lds = self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 30.0
-        time.sleep(0.6 if fast_lds else 2.5)
+        time.sleep(0.6 if (self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 30.0) else 2.5)
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         if "AUTO_ON" not in ack:
             raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
@@ -174,8 +174,7 @@ class DriverServicesMixin:
             self.auto_mode = self.engaged = True
             self._push_initial_tf_line()
             got_fresh = self._wait_engage_initial_scan(pre_seq)
-            if getattr(self, "parallel_slam", False) and got_fresh and (self.ext_pwr == 1 or self.vext_v >= 10.0) and getattr(self, "dock_calib_ranges", None) is None:
-                self.dock_calib_ranges = list(self.last_ranges)
+            self._capture_dock_calib_if_docked(got_fresh)
             self._seed_engage_pose(saved_last_amcl, got_fresh_scan=got_fresh, relocalize=True)
         finally:
             self._stationary_fix_active = False

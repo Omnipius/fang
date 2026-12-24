@@ -113,13 +113,16 @@ def compute_imu_zero_bias(samples: list) -> tuple:
     return round(pb, 3), round(rb, 3)
 
 
+def _valid_ir_pairs(samples: list, d_half_w_mm: float) -> list:
+    return [(float(lds) - float(d_half_w_mm), float(ir)) for lds, ir in (samples or []) if math.isfinite(lds) and math.isfinite(ir) and 0.0 < ir < 240.0]
+
+
 def solve_ir_linear_fit(samples: list, d_half_w_mm: float) -> dict:
     """Fit ir_mm = ir_scale * (d_lds_mm - d_half_w_mm) + wall_sensor_zero_mm across standoffs."""
-    valid = [(float(lds) - float(d_half_w_mm), float(ir)) for lds, ir in (samples or []) if math.isfinite(lds) and math.isfinite(ir) and 0.0 < ir < 240.0]
+    valid = _valid_ir_pairs(samples, d_half_w_mm)
     if not valid:
         return {"ir_scale": 1.0, "wall_sensor_zero_mm": 0.0}
-    xs = np.asarray([p[0] for p in valid], dtype=np.float64)
-    ys = np.asarray([p[1] for p in valid], dtype=np.float64)
+    xs, ys = np.asarray([p[0] for p in valid], dtype=np.float64), np.asarray([p[1] for p in valid], dtype=np.float64)
     if xs.size < 2 or float(np.ptp(xs)) < 15.0:
         return {"ir_scale": 1.0, "wall_sensor_zero_mm": round(float(np.clip(np.median(ys - xs), -40.0, 120.0)), 2)}
     slope, intercept = np.polyfit(xs, ys, 1)
@@ -134,17 +137,10 @@ def compute_linear_odom_scale(d_odom_m: float, d_lidar_m: float) -> float:
 
 
 _PARAM_BOUNDS = {
-    "wheel_base_m": (0.18, 0.35),
-    "d_front_x": (0.10, 0.25),
-    "d_half_w": (0.12, 0.22),
-    "d_rear_r": (0.12, 0.25),
-    "turret_to_front_m": (0.16, 0.35),
-    "turret_to_rear_m": (0.05, 0.20),
-    "laser_x_offset": (-0.18, 0.05),
-    "laser_y_offset": (-0.08, 0.08),
-    "wall_sensor_zero_mm": (-40.0, 120.0),
-    "imu_pitch_zero_deg": (-10.0, 10.0),
-    "imu_roll_zero_deg": (-10.0, 10.0),
+    "wheel_base_m": (0.18, 0.35), "d_front_x": (0.10, 0.25), "d_half_w": (0.12, 0.22),
+    "d_rear_r": (0.12, 0.25), "turret_to_front_m": (0.16, 0.35), "turret_to_rear_m": (0.05, 0.20),
+    "laser_x_offset": (-0.18, 0.05), "laser_y_offset": (-0.08, 0.08),
+    "wall_sensor_zero_mm": (-40.0, 120.0), "imu_pitch_zero_deg": (-10.0, 10.0), "imu_roll_zero_deg": (-10.0, 10.0),
 }
 
 

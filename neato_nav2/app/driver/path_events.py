@@ -77,24 +77,23 @@ class PathEventsMixin:
         ps[key] = (ps[key] + 1) if math.hypot(here[0] - ps["last_evt_xy"][0], here[1] - ps["last_evt_xy"][1]) < 0.35 else 1
         ps["last_evt_xy"] = here
 
+    def _edge_obstacle_sidestep(self, ps: dict, rear_ok_back: float) -> tuple:
+        turn_sign = 1.0 if self._min_lidar_sector(self.last_ranges, 20, 75) >= self._min_lidar_sector(self.last_ranges, 285, 340) else -1.0
+        obs_hold, obs_lat = (0.35, 0.045 * turn_sign) if ps["consec_obstacles"] == 1 else (0.55, 0.080 * turn_sign)
+        self._send_back_wait(min(0.035, rear_ok_back), 3.0)
+        self.rotate_done_ev.clear()
+        self.stalled_ev.clear()
+        self._send_line(f"#ROTATE_REL {0.1047 * turn_sign:.4f}")
+        self._wait_motion_ev(self.rotate_done_ev, 4.0)
+        self._wait_fresh_scan(timeout=1.5)
+        pts2 = self._build_stripe_line_path(ps["ls_xy"], (ps["x"], ps["y"]), hold_offset_m=obs_hold, lateral_shift_m=obs_lat)
+        self._edge_hold_next_m = obs_hold
+        return (pts2, True) if pts2 else (self._plan_with_recovery(ps["x"], ps["y"], ps["yaw"], allow_goal_nudge=ps["allow_goal_nudge"]), False)
+
     def _obstacle_bypass_path(self, ps: dict, front_min: float, t_front: float, rear_ok_back: float) -> tuple:
-        x, y, yaw, ls_xy, consec = ps["x"], ps["y"], ps["yaw"], ps["ls_xy"], ps["consec_obstacles"]
-        if self.motion_profile == "edge" and (not ps["has_yaw"]) and front_min > (t_front + 0.12) and consec <= 2 and ls_xy:
-            l_clr = self._min_lidar_sector(self.last_ranges, 20, 75)
-            r_clr = self._min_lidar_sector(self.last_ranges, 285, 340)
-            turn_sign = 1.0 if l_clr >= r_clr else -1.0
-            obs_hold, obs_lat = (0.35, 0.045 * turn_sign) if consec == 1 else (0.55, 0.080 * turn_sign)
-            self._send_back_wait(min(0.035, rear_ok_back), 3.0)
-            self.rotate_done_ev.clear()
-            self.stalled_ev.clear()
-            self._send_line(f"#ROTATE_REL {0.1047 * turn_sign:.4f}")
-            self._wait_motion_ev(self.rotate_done_ev, 4.0)
-            self._wait_fresh_scan(timeout=1.5)
-            pts2 = self._build_stripe_line_path(ls_xy, (x, y), hold_offset_m=obs_hold, lateral_shift_m=obs_lat)
-            self._edge_hold_next_m = obs_hold
-            if pts2:
-                return pts2, True
-            return self._plan_with_recovery(x, y, yaw, allow_goal_nudge=ps["allow_goal_nudge"]), False
+        consec = ps["consec_obstacles"]
+        if self.motion_profile == "edge" and (not ps["has_yaw"]) and front_min > (t_front + 0.12) and consec <= 2 and ps["ls_xy"]:
+            return self._edge_obstacle_sidestep(ps, rear_ok_back)
         if consec == 1:
             self._send_back_wait(min(0.045, rear_ok_back), 3.0)
         elif consec == 2:
@@ -104,7 +103,7 @@ class PathEventsMixin:
             self._escape_open_space(prefer_back=True)
             self._clear_costmaps()
         self._wait_fresh_scan(timeout=2.0)
-        return self._plan_with_recovery(x, y, yaw, allow_goal_nudge=ps["allow_goal_nudge"]), False
+        return self._plan_with_recovery(ps["x"], ps["y"], ps["yaw"], allow_goal_nudge=ps["allow_goal_nudge"]), False
 
     def _obstacle_wall_stop_reached(self, ps: dict, dist_goal: float, front_min: float, t_front: float) -> bool:
         if ps["has_yaw"]:

@@ -130,23 +130,21 @@ def _chain_clear_on_mask(mask: np.ndarray, chain: list) -> bool:
     return all(_line_clear_on_mask(mask, a, b) for a, b in zip(chain[:-1], chain[1:]))
 
 
+def _bridge_chain_valid(chain: list, safe_nav, safe_walls, vx: float, vy: float, v0: float, gap_m: float, r_f: float) -> bool:
+    if len(chain) < 3 or not (_chain_clear_on_mask(safe_nav, chain) and _chain_clear_on_mask(safe_walls, chain)):
+        return False
+    return _polyline_len(chain) * r_f <= gap_m + 0.55 and max(abs(pt[1] * vx + pt[0] * vy - v0) for pt in chain) * r_f <= 0.48
+
+
 def _try_bridge_leg_gap(run_a: dict, run_b: dict, safe_nav, safe_walls, leg_blocked, vx: float, vy: float, v0: float, res: float):
     r_f = max(0.01, float(res))
     gap_m = (run_b["u_a"] - run_a["u_b"]) * r_f
     if not (0.02 <= gap_m <= 0.70) or (run_a["rlen"] + run_b["rlen"]) * r_f < 0.75:
         return None
-    if not _line_clear_on_mask(safe_walls, run_a["p1"], run_b["p0"]):
-        return None
-    if not _line_hits_mask(leg_blocked, run_a["p1"], run_b["p0"]):
+    if not (_line_clear_on_mask(safe_walls, run_a["p1"], run_b["p0"]) and _line_hits_mask(leg_blocked, run_a["p1"], run_b["p0"])):
         return None
     chain = _route_on_mask(safe_nav, run_a["p1"], run_b["p0"])
-    if len(chain) < 3 or not _chain_clear_on_mask(safe_nav, chain) or not _chain_clear_on_mask(safe_walls, chain):
-        return None
-    if _polyline_len(chain) * r_f > gap_m + 0.55:
-        return None
-    if max(abs(pt[1] * vx + pt[0] * vy - v0) for pt in chain) * r_f > 0.48:
-        return None
-    return chain
+    return chain if _bridge_chain_valid(chain, safe_nav, safe_walls, vx, vy, v0, gap_m, r_f) else None
 
 
 def _bridge_leg_gaps_in_lane(cur_lane: list, safe_nav, safe_walls, leg_blocked, vx: float, vy: float, v0: float, res: float) -> list:

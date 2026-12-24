@@ -82,31 +82,22 @@ class MultiSensorRemapTests(unittest.TestCase):
         b_cost = float(ChamferMatchMixin._eval_aux_cost(aux_b, np.array([2.0], dtype=np.float32), np.array([2.0], dtype=np.float32), 1.0, 0.0)[0])
         self.assertAlmostEqual(b_cost, 0.015, places=4)
 
+    @staticmethod
+    def _synth_box_ray(rx: float, ry: float, rth: float) -> list:
+        out = []
+        for d in range(360):
+            a = rth + math.radians(d)
+            ca, sa = math.cos(a), math.sin(a)
+            ts = [((3.95 - rx) / ca if ca > 1e-4 else -rx / ca) if abs(ca) > 1e-4 else 99.0, ((3.95 - ry) / sa if sa > 1e-4 else -ry / sa) if abs(sa) > 1e-4 else 99.0]
+            out.append(min(3.5, min(t for t in ts if t > 0.0)))
+        return out
+
     def test_remap_2cm_builder_integrates_cardinal_scans_and_persists_ir_features(self):
         smap = _make_box_smap(w=80, h=80, res=0.05)
         builder = Remap2cmBuilder(resolution=0.02, pad_m=0.50)
-
-        def _ray_to_box(rx, ry, rth):
-            out = []
-            for d in range(360):
-                a = rth + math.radians(d)
-                ca, sa = math.cos(a), math.sin(a)
-                ts = []
-                if ca > 1e-4:
-                    ts.append((3.95 - rx) / ca)
-                elif ca < -1e-4:
-                    ts.append((0.0 - rx) / ca)
-                if sa > 1e-4:
-                    ts.append((3.95 - ry) / sa)
-                elif sa < -1e-4:
-                    ts.append((0.0 - ry) / sa)
-                r = min(t for t in ts if t > 0.0)
-                out.append(min(3.5, r))
-            return out
-
         for rx, ry, rth in ((1.0, 1.0, 0.0), (1.0, 2.0, math.pi / 2), (2.0, 2.0, 0.0), (2.0, 1.0, -math.pi / 2)):
             for _ in range(3):
-                self.assertTrue(builder.integrate_scan(smap, _ray_to_box(rx, ry, rth), rx, ry, rth, laser_x=0.0, laser_y=0.0))
+                self.assertTrue(builder.integrate_scan(smap, self._synth_box_ray(rx, ry, rth), rx, ry, rth, laser_x=0.0, laser_y=0.0))
 
         exp = builder.export_raw_map()
         self.assertIsNotNone(exp)

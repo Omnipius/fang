@@ -204,17 +204,21 @@ class DockControllerMixin:
             return self._dock_step_and_remeasure(f"#ROTATE_REL {-yaw_err:.4f}", self.rotate_done_ev, 6.0)
         return m, False
 
+    @staticmethod
+    def _side_wall_err(m: dict, use_side_wall: bool, eff_target: float):
+        if use_side_wall and m.get("d_wall") is not None and 0.16 <= float(m["d_wall"]) <= 1.00:
+            return float(m["d_wall"]) - eff_target
+        return None
+
     def _select_dock_lateral_err(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
         if m.get("dock_bumpout") and m.get("bump_y_err") is not None:
             return float(m["bump_y_err"]) - lat_off
         if (not m.get("dock_bumpout")) and m.get("back_fit_ok") and float(m.get("dist_to_contacts", 1.0)) <= 0.14:
             return 0.0
-        has_wall = use_side_wall and m.get("d_wall") is not None and 0.16 <= float(m["d_wall"]) <= 1.00
-        if has_wall:
-            return float(m["d_wall"]) - eff_target
-        if m.get("dock_notch") and m.get("notch_y_err") is not None:
-            return float(m["notch_y_err"]) - lat_off
-        return None
+        w_err = self._side_wall_err(m, use_side_wall, eff_target)
+        if w_err is not None:
+            return w_err
+        return (float(m["notch_y_err"]) - lat_off) if (m.get("dock_notch") and m.get("notch_y_err") is not None) else None
 
     def _log_dock_walls(self, tag: str, m: dict, eff_target: float, use_side_wall: bool):
         dw = f"{m['d_wall']:.3f}m" if m.get("d_wall") is not None else "None"
@@ -235,6 +239,9 @@ class DockControllerMixin:
         moved = math.hypot(float(self.odom_x) - odom_before[0], float(self.odom_y) - odom_before[1]) + 0.2 * abs(wrap_angle(float(self.odom_th) - odom_before[2]))
         return moved < 0.01
 
+    def _dock_contacts_made(self) -> bool:
+        return self.dock_result == "DOCKED" or self.ext_pwr == 1 or self.vext_v >= 10.0
+
     def _eval_dock_backup_result(self, attempt_num: int, has_more: bool, odom_before: tuple) -> str:
         if self._dock_no_motion_detected(odom_before):
             self.get_logger().warning("[DOCK_NO_MOTION] ESP32 unresponsive during dock backup -> aborting for reconnect")
@@ -245,15 +252,14 @@ class DockControllerMixin:
         if self.dock_result == "WHEEL_DROP" or self.wheel_drops:
             self.get_logger().error(f"Dock attempt {attempt_num} hit WHEEL_DROP; aborting dock")
             return "fail"
-        if self.dock_result == "DOCKED" or self.ext_pwr == 1 or self.vext_v >= 10.0:
+        if self._dock_contacts_made():
             self.get_logger().info(f"Docked cleanly via LIDAR + wiggle servo on attempt {attempt_num} (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)")
             return "docked"
-        if has_more and not self.wheel_drops:
+        if has_more:
             self.get_logger().warning(f"Dock attempt {attempt_num} missed contacts; pulling forward 320mm")
             if not self._send_wait_dock_step("#MOVE 320 75", self.move_done_ev, 7.0):
                 return "fail"
             self._dock_recover_lost(f"dock_miss_fix_{attempt_num}")
-            return "retry"
         return "retry"
 
     def _recover_dock_rear_bump(self, attempt_num: int, has_more: bool) -> str:
@@ -385,8 +391,25 @@ class DockControllerMixin:
         if st != GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().warning(f"Dock re-staging returned status={st}: {self.last_error}")
 
+    def _run_dock_sequence(self) -> tuple:
+        self._send_line("#VAC 0")
+        self._send_line("#BRUSH 0")
+        self.vacuum_on = self.brush_on = False
+        if self.ext_pwr == 1 or self.vext_v >= 10.0:
+            self.dock_result = "DOCKED"
+            return True, f"Already docked (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
+        pre_m = self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))
+        if not self._in_dock_staging(pre_m):
+            st = self._navigate_to_dock_staging()
+            if st != GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.goal_cancel_ev.is_set():
+                return False, f"Failed to reach dock staging pose (status={st}): {self.last_error}"
+        self._maybe_restage_after_drift()
+        self.busy_maneuver = "dock_backup"
+        docked, attempts_used = self._lidar_dock_servo()
+        return docked, f"Dock contact ext_pwr={self.ext_pwr} vext={self.vext_v:.2f}V ({self.dock_result}), attempts={attempts_used}, amcl={self.amcl_pose}, odom=({self.odom_x:.2f},{self.odom_y:.2f})"
+
     def srv_dock(self, req, res):
-        if not self.engaged or not self.auto_mode or not self.sock:
+        if not (self.engaged and self.auto_mode and self.sock):
             res.success, res.message = False, "Engage robot first"
             return res
         self.cancel_active_goal()
@@ -394,27 +417,9 @@ class DockControllerMixin:
         with self.ctrl_lock:
             self.busy_maneuver = "dock_nav"
             try:
-                self._send_line("#VAC 0")
-                self._send_line("#BRUSH 0")
-                self.vacuum_on = self.brush_on = False
-                if self.ext_pwr == 1 or self.vext_v >= 10.0:
-                    self.dock_result = "DOCKED"
-                    res.success, res.message = True, f"Already docked (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
-                    return res
-                pre_m = self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))
-                if not self._in_dock_staging(pre_m):
-                    st = self._navigate_to_dock_staging()
-                    if st != GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.goal_cancel_ev.is_set():
-                        res.success, res.message = False, f"Failed to reach dock staging pose (status={st}): {self.last_error}"
-                        return res
-                self._maybe_restage_after_drift()
-                self.busy_maneuver = "dock_backup"
-                docked, attempts_used = self._lidar_dock_servo()
-                res.success = docked
-                res.message = f"Dock contact ext_pwr={self.ext_pwr} vext={self.vext_v:.2f}V ({self.dock_result}), attempts={attempts_used}, amcl={self.amcl_pose}, odom=({self.odom_x:.2f},{self.odom_y:.2f})"
+                res.success, res.message = self._run_dock_sequence()
             except Exception as exc:
-                self.last_error = str(exc)
-                res.success, res.message = False, f"Dock error: {exc}"
+                self.last_error, res.success, res.message = str(exc), False, f"Dock error: {exc}"
             finally:
                 self.busy_maneuver = None
         return res

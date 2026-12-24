@@ -220,27 +220,28 @@ def _snap_l_box_to_hits(box: tuple, hits: list, res: float) -> tuple:
     return y0, y1, x0, x1
 
 
+def _eval_l_box_cand(box: tuple, matched: list, added: list, nodes: list, used: set, nav_free: np.ndarray, res: float):
+    if not _l_box_available(box, matched, added):
+        return None
+    ok, hits, n_corners = _box_hits_and_free(box, nodes, used, nav_free, res)
+    snapped = _snap_l_box_to_hits(box, hits, res) if ok else None
+    if snapped is None or not _l_box_available(snapped, matched, added):
+        return None
+    return (n_corners, len(hits)), snapped, hits
+
+
 def _try_make_l_corner(ba: tuple, bb: tuple, matched: list, added: list, nodes: list, used: set, nav_free: np.ndarray, res: float):
     best = None
     for box in _l_junction_boxes(ba, bb, res):
-        if not _l_box_available(box, matched, added):
-            continue
-        ok, hits, n_corners = _box_hits_and_free(box, nodes, used, nav_free, res)
-        if not ok:
-            continue
-        snapped = _snap_l_box_to_hits(box, hits, res)
-        if not _l_box_available(snapped, matched, added):
-            continue
-        key = (n_corners, len(hits))
-        if best is None or key > best[0]:
-            best = (key, snapped, hits)
+        cand = _eval_l_box_cand(box, matched, added, nodes, used, nav_free, res)
+        if cand is not None and (best is None or cand[0] > best[0]):
+            best = cand
     if best is None:
         return None
     (sy0, sy1, sx0, sx1), hits = best[1], best[2]
-    corners = [(sy0, sx0), (sy0, sx1), (sy1, sx1), (sy1, sx0)]
     leg_hits = [n for n in hits if not n["bar"]]
     used.update(n["i"] for n in leg_hits)
-    return (0.0, "rect4", leg_hits, None, (sx1 - sx0) * res, (sy1 - sy0) * res, 0.0, corners, [])
+    return (0.0, "rect4", leg_hits, None, (sx1 - sx0) * res, (sy1 - sy0) * res, 0.0, [(sy0, sx0), (sy0, sx1), (sy1, sx1), (sy1, sx0)], [])
 
 
 def dilate_8(mask: np.ndarray) -> np.ndarray:

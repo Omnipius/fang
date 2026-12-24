@@ -277,6 +277,15 @@ class OdometryTfMixin:
                 scan_xy.append([round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)])
         self.latest_scan_xy = scan_xy
 
+    def _resolve_tf_odom_triple(self, ox, oy, oth) -> tuple:
+        if ox is not None and oy is not None and oth is not None:
+            return float(ox), float(oy), float(oth)
+        with self._tf_lock:
+            raw_ox, raw_oy, raw_oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
+            slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+        eff_ox, eff_oy, eff_oth = self._effective_tf_odom(raw_ox, raw_oy, raw_oth, slam_off)
+        return (eff_ox if ox is None else float(ox), eff_oy if oy is None else float(oy), eff_oth if oth is None else float(oth))
+
     def _set_map_pose(
         self, x: float, y: float, yaw: float,
         ox: float = None, oy: float = None, oth: float = None,
@@ -284,20 +293,10 @@ class OdometryTfMixin:
     ):
         """Authoritatively set map->odom TF from (x, y, yaw) and broadcast TF + #TF + scan overlay."""
         x, y, yaw = float(x), float(y), wrap_angle(float(yaw))
-        if ox is None or oy is None or oth is None:
-            with self._tf_lock:
-                raw_ox, raw_oy, raw_oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
-                slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
-            eff_ox, eff_oy, eff_oth = self._effective_tf_odom(raw_ox, raw_oy, raw_oth, slam_off)
-            use_ox = eff_ox if ox is None else float(ox)
-            use_oy = eff_oy if oy is None else float(oy)
-            use_oth = eff_oth if oth is None else float(oth)
-        else:
-            use_ox, use_oy, use_oth = float(ox), float(oy), float(oth)
+        use_ox, use_oy, use_oth = self._resolve_tf_odom_triple(ox, oy, oth)
         new_tyaw = wrap_angle(yaw - use_oth)
         ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
-        new_tx = x - (ct * use_ox - st * use_oy)
-        new_ty = y - (st * use_ox + ct * use_oy)
+        new_tx, new_ty = x - (ct * use_ox - st * use_oy), y - (st * use_ox + ct * use_oy)
         with self._tf_lock:
             self.tf_map_odom = [new_tx, new_ty, new_tyaw]
             if is_pose_fix:

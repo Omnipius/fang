@@ -111,6 +111,14 @@ class CleanedAreaTracker:
         self._last_fix_idx = max(0, len(self.actual_path) - 1)
         self._last_fix_tf = tf_t
 
+    def _apply_tail_warp(self, i0: int, n: int, dx: float, dy: float, dyaw: float, raw_x: float, raw_y: float):
+        s0_arc = self._path_meta[i0][2]
+        total_s = (self._path_meta[-1][2] - s0_arc) + math.hypot(raw_x - self.actual_path[-1][0], raw_y - self.actual_path[-1][1])
+        for j in range(i0 + 1, n):
+            u = max(0.0, min(1.0, ((self._path_meta[j][2] - s0_arc) / total_s) if total_s > 1e-4 else ((j - i0) / float(n - i0))))
+            self.actual_path[j][0], self.actual_path[j][1] = round(self.actual_path[j][0] + u * dx, 3), round(self.actual_path[j][1] + u * dy, 3)
+            self._path_meta[j][3] = self._wrap_angle(self._path_meta[j][3] + u * dyaw)
+
     def _warp_path_tail(self, i0: int, px_f: float, py_f: float, ox, oy, tf_t):
         if self._last_fix_tf is None or ox is None or oy is None or not self.actual_path:
             return
@@ -120,16 +128,8 @@ class CleanedAreaTracker:
         dx, dy = px_f - raw_x, py_f - raw_y
         dyaw = self._wrap_angle(tf_t[2] - tyaw0) if tf_t is not None else 0.0
         n = len(self.actual_path)
-        if (math.hypot(dx, dy) < 0.004 and abs(dyaw) < 0.01) or n <= i0 + 1:
-            return
-        s0_arc = self._path_meta[i0][2]
-        total_s = (self._path_meta[-1][2] - s0_arc) + math.hypot(raw_x - self.actual_path[-1][0], raw_y - self.actual_path[-1][1])
-        for j in range(i0 + 1, n):
-            u = ((self._path_meta[j][2] - s0_arc) / total_s) if total_s > 1e-4 else ((j - i0) / float(n - i0))
-            u = max(0.0, min(1.0, u))
-            self.actual_path[j][0] = round(self.actual_path[j][0] + u * dx, 3)
-            self.actual_path[j][1] = round(self.actual_path[j][1] + u * dy, 3)
-            self._path_meta[j][3] = self._wrap_angle(self._path_meta[j][3] + u * dyaw)
+        if not ((math.hypot(dx, dy) < 0.004 and abs(dyaw) < 0.01) or n <= i0 + 1):
+            self._apply_tail_warp(i0, n, dx, dy, dyaw, raw_x, raw_y)
 
     def _append_or_update_fix_pt(self, px, py, c_flag, ox, oy, cur_th):
         if not self.actual_path:

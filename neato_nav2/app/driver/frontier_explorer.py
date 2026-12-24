@@ -90,16 +90,18 @@ class FrontierExplorer:
             self._thread.start()
             return True
 
-    def stop(self, timeout_s: float = 5.0):
-        self._stop_ev.set()
-        if hasattr(self.driver, "rx_stop_ev"):
-            self.driver.rx_stop_ev.set()
-        cancel_ev = getattr(self.driver, "goal_cancel_ev", None)
-        if cancel_ev is not None:
-            cancel_ev.set()
+    def _signal_stop_driver(self):
+        for attr in ("rx_stop_ev", "goal_cancel_ev"):
+            ev = getattr(self.driver, attr, None)
+            if ev is not None:
+                ev.set()
         cal = getattr(self.driver, "_auto_calibrator", None)
         if cal is not None and hasattr(cal, "stop"):
             cal.stop()
+
+    def stop(self, timeout_s: float = 5.0):
+        self._stop_ev.set()
+        self._signal_stop_driver()
         if getattr(self.driver, "sock", None) is not None and hasattr(self.driver, "_send_line"):
             try:
                 self.driver._send_line("#STOP_WHEELS")
@@ -141,37 +143,43 @@ class FrontierExplorer:
         if tr is not None:
             tr.mark_wide_search()
 
+    def _driver_ready_after_reconnect(self) -> bool:
+        return not self._stop_ev.is_set() and not getattr(self.driver, "wheel_drops", False) and bool(getattr(self.driver, "engaged", False) and getattr(self.driver, "sock", None) is not None)
+
     def _try_hot_reconnect(self) -> bool:
         if not self._reconnect_allowed():
             return False
         for attempt in range(1, 4):
-            if self._stop_ev.is_set() or getattr(self.driver, "wheel_drops", False):
-                return False
-            if attempt > 1 and self._stop_ev.wait(2.0):
+            if self._stop_ev.is_set() or getattr(self.driver, "wheel_drops", False) or (attempt > 1 and self._stop_ev.wait(2.0)):
                 return False
             _log(self.driver, f"Hot reconnect attempt {attempt}/3 (total={self._reconnect_count + 1}/6)")
             if self.driver._reconnect_manual_mapping_once():
                 self._reconnect_count += 1
                 self._mark_tracker_wide()
                 self._wait_initial_sensors(timeout_s=4.0)
-                return not self._stop_ev.is_set() and not getattr(self.driver, "wheel_drops", False) and bool(getattr(self.driver, "engaged", False) and getattr(self.driver, "sock", None) is not None)
+                return self._driver_ready_after_reconnect()
         return False
+
+    def _step_leg_toward(self, wx: float, wy: float) -> str:
+        rx, ry, _ = self._current_pose()
+        dist = math.hypot(wx - rx, wy - ry)
+        if dist < 0.10:
+            return "done"
+        if not (self.driver.execute_rotate_primitive(math.atan2(wy - ry, wx - rx), wait_scan=True) or {}).get("success", False):
+            return "fail"
+        mv = self.driver.execute_move_primitive(min(dist, 1.0), 0.14, stop_on_obstacle=True)
+        if not (mv or {}).get("success", False) or (mv or {}).get("status", "done") != "done":
+            self._safe_backoff()
+            return "fail"
+        return "step"
 
     def _drive_leg_to(self, wx: float, wy: float) -> bool:
         for _ in range(12):
             if self._stop_ev.is_set() or not getattr(self.driver, "engaged", True):
                 return False
-            rx, ry, _rth = self._current_pose()
-            dist = math.hypot(wx - rx, wy - ry)
-            if dist < 0.10:
-                return True
-            rot = self.driver.execute_rotate_primitive(math.atan2(wy - ry, wx - rx), wait_scan=True)
-            if not (rot or {}).get("success", False):
-                return False
-            mv = self.driver.execute_move_primitive(min(dist, 1.0), 0.14, stop_on_obstacle=True)
-            if not (mv or {}).get("success", False) or (mv or {}).get("status", "done") != "done":
-                self._safe_backoff()
-                return False
+            res = self._step_leg_toward(wx, wy)
+            if res != "step":
+                return res == "done"
         return False
 
     def _drive_waypoints(self, wps: list) -> bool:

@@ -28,30 +28,33 @@ _DIFF_CACHE_LOCK = threading.Lock()
 _DIFF_CACHE = {}
 
 
+def _bfs_cluster(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, rad: int) -> list:
+    h, w = mask.shape
+    comp, q = [], deque([(r0, c0)])
+    vis[r0, c0] = True
+    while q:
+        cr, cc = q.popleft()
+        comp.append((cr, cc))
+        for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
+            for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
+                if mask[nr, nc] and not vis[nr, nc]:
+                    vis[nr, nc] = True
+                    q.append((nr, nc))
+    return comp
+
+
 def _filter_added_clusters(mask: np.ndarray, min_cells: int = 6, rad: int = 2) -> np.ndarray:
     """Drop isolated <min_cells speckles using neighborhood BFS, matching live_env_store."""
     if not np.any(mask):
         return mask
-    h, w = mask.shape
-    out = np.zeros((h, w), dtype=bool)
-    vis = np.zeros((h, w), dtype=bool)
+    out, vis = np.zeros(mask.shape, dtype=bool), np.zeros(mask.shape, dtype=bool)
     ys, xs = np.where(mask)
     for r0, c0 in zip(ys.tolist(), xs.tolist()):
-        if vis[r0, c0]:
-            continue
-        comp, q = [], deque([(r0, c0)])
-        vis[r0, c0] = True
-        while q:
-            cr, cc = q.popleft()
-            comp.append((cr, cc))
-            for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
-                for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
-                    if mask[nr, nc] and not vis[nr, nc]:
-                        vis[nr, nc] = True
-                        q.append((nr, nc))
-        if len(comp) >= min_cells:
-            for rr, cc in comp:
-                out[rr, cc] = True
+        if not vis[r0, c0]:
+            comp = _bfs_cluster(mask, vis, r0, c0, rad)
+            if len(comp) >= min_cells:
+                for rr, cc in comp:
+                    out[rr, cc] = True
     return out
 
 
@@ -470,22 +473,26 @@ class MissionReplanMixin:
         return (not tail) or (rem_old >= 8 and len(tail) < max(6, int(rem_old * 0.35)))
 
     @staticmethod
+    def _rotate_splice_candidate(new_edge: list, closed: bool, anchor: tuple):
+        open_new = list(new_edge[:-1] if (closed and len(new_edge) > 2) else new_edge)
+        start_k = _pick_splice_start(open_new, anchor)
+        cyc = (open_new[start_k:] + open_new[:start_k] + [open_new[start_k]]) if closed else list(open_new[start_k:])
+        if closed and math.hypot(cyc[0]["x"] - anchor[0], cyc[0]["y"] - anchor[1]) > 0.80:
+            return None, None
+        return open_new, cyc
+
+    @staticmethod
     def _splice_mid_edge_replan(ring: list, ei: int, new_edge: list, anchor: tuple, ring_end_xy: tuple, max_extra_wps: int = 35) -> list:
         """Slice a mid-edge replanned loop from anchor to the original loop end without restarting or truncating."""
         if not new_edge or ei >= len(ring):
             return []
         closed = MissionReplanMixin._is_closed_ring(new_edge)
-        open_new = list(new_edge[:-1]) if (closed and len(new_edge) > 2) else list(new_edge)
-        start_k = _pick_splice_start(open_new, anchor)
-        cyc = (open_new[start_k:] + open_new[:start_k] + [open_new[start_k]]) if closed else list(open_new[start_k:])
-        if closed and math.hypot(cyc[0]["x"] - anchor[0], cyc[0]["y"] - anchor[1]) > 0.80:
+        open_new, cyc = MissionReplanMixin._rotate_splice_candidate(new_edge, closed, anchor)
+        if cyc is None:
             return []
-        rem_old = max(1, len(ring) - ei)
-        rem_frac = rem_old / max(1, len(ring))
+        rem_old, rem_frac = max(1, len(ring) - ei), max(1, len(ring) - ei) / max(1, len(ring))
         tail = _slice_splice_tail(cyc, open_new, rem_frac, closed, ring_end_xy)
+        max_tail = rem_old + max(0, int(max_extra_wps))
         if MissionReplanMixin._tail_too_short(tail, rem_old):
             return []
-        max_tail = rem_old + max(0, int(max_extra_wps))
-        if closed:
-            return tail if _closed_tail_valid(tail, ring[ei:], len(open_new), rem_frac, max_tail) else []
-        return tail[:max_tail]
+        return (tail if _closed_tail_valid(tail, ring[ei:], len(open_new), rem_frac, max_tail) else []) if closed else tail[:max_tail]

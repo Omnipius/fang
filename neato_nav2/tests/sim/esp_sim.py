@@ -193,18 +193,19 @@ class VirtualEspController:
                         min_clr = d
         return min_clr
 
+    @staticmethod
+    def _seg_ref_yaw(pts: list, final_yaw: float) -> float:
+        if len(pts) >= 2 and math.hypot(float(pts[1][0]) - float(pts[0][0]), float(pts[1][1]) - float(pts[0][1])) > 0.05:
+            return math.atan2(float(pts[1][1]) - float(pts[0][1]), float(pts[1][0]) - float(pts[0][0]))
+        return final_yaw
+
     def compute_path_cmd(self, pts: list, final_yaw: float, has_yaw: bool, mid_goal: bool = False) -> tuple:
         """Compute one ESP32 MODE_PATH tick (reached, vt, wt)."""
         mx, my, mth = self.est_pose()
         gx, gy = float(pts[-1][0]), float(pts[-1][1])
         d_goal = math.hypot(gx - mx, gy - my)
         edge_wall_leg = self.motion_profile == "edge" and not has_yaw
-        seg_ref_yaw = final_yaw
-        if len(pts) >= 2:
-            dx_s, dy_s = float(pts[1][0]) - float(pts[0][0]), float(pts[1][1]) - float(pts[0][1])
-            if math.hypot(dx_s, dy_s) > 0.05:
-                seg_ref_yaw = math.atan2(dy_s, dx_s)
-        psi_wall = _wrap_angle(mth - seg_ref_yaw)
+        psi_wall = _wrap_angle(mth - self._seg_ref_yaw(pts, final_yaw))
         wall_aligned = abs(psi_wall) < 0.55
         fx_w, fy_w = math.cos(final_yaw), math.sin(final_yaw)
         along_rem, lat_err = (gx - mx) * fx_w + (gy - my) * fy_w, -(gx - mx) * fy_w + (gy - my) * fx_w
@@ -215,17 +216,15 @@ class VirtualEspController:
         base_la = clamp(0.22 + 0.25 * abs(self.plant.vx), 0.22, 0.30) if is_clean else clamp(0.36 + 0.45 * abs(self.plant.vx), 0.34, 0.48)
         cx, cy, cte = _find_carrot(pts, mx, my, gx, gy, d_goal, base_la)
         c, s = math.cos(mth), math.sin(mth)
-        lx, ly = c * (cx - mx) + s * (cy - my), -s * (cx - mx) + c * (cy - my)
-        herr = math.atan2(ly, lx)
+        herr = math.atan2(-s * (cx - mx) + c * (cy - my), c * (cx - mx) + s * (cy - my))
         self._update_rotate_state(edge_wall_leg and wall_aligned and -0.05 < along_rem <= 0.22 and abs(lat_err) <= 0.22, herr)
         if self.rotating_in_place:
             return self._rotate_in_place_cmd(herr, is_clean)
-        vt, wt = self._compute_drive_cmd(lx, ly, d_goal, cte, is_clean, mid_goal=mid_goal)
+        vt, wt = self._compute_drive_cmd(c * (cx - mx) + s * (cy - my), -s * (cx - mx) + c * (cy - my), d_goal, cte, is_clean, mid_goal=mid_goal)
         if self.motion_profile == "edge":
             self._tick_edge_hold()
             vt, wt = self._edge_wall_control(psi_wall, wall_aligned, along_rem, d_goal, herr, cte, vt, wt, mid_goal=mid_goal)
-        vt, wt = self._apply_graze_override(vt, wt)
-        return False, vt, wt
+        return (False, *self._apply_graze_override(vt, wt))
 
     def _rotate_in_place_cmd(self, herr: float, is_clean: bool) -> tuple:
         if abs(self.plant.vx) > 0.03:

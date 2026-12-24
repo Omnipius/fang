@@ -141,29 +141,33 @@ class PathFollowerMixin:
             return self._handle_goal_bumper_ev(ps, abort_check), True
         return None, False
 
+    def _abort_unrecoverable_drift(self, ps: dict):
+        self._send_line("#STOP_WHEELS")
+        self.last_error = "Localization drift unrecoverable"
+        self.get_logger().warning(f"[LOC_DRIFT_ABORT] Unrecoverable drift (streak={int(getattr(self, '_high_err_streak', 0))}, err={float(getattr(self, '_last_chamfer_err', 0.0)):.3f}m, pauses={ps['drift_fixes']}) -> aborting safely")
+        return GoalStatus.STATUS_ABORTED, True
+
+    def _step_post_event_rejoin(self, ps: dict, dist_goal: float, now: float):
+        if ps["pts"] and (now - ps["last_replan_ts"] > 2.0) and dist_goal > 0.25:
+            self._maybe_rejoin_ideal_line(ps, now)
+
     def _step_path_loop(self, ps: dict, abort_check):
         now_m = time.monotonic()
         self._maybe_send_roam_check(ps, now_m)
         st, handled = self._step_path_events(ps, now_m, abort_check)
         if handled:
             return st, True
-        now = time.monotonic()
-        dist_goal = math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
+        now, dist_goal = time.monotonic(), math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
         if self._update_progress_reset(ps, dist_goal, now):
             return self._handle_goal_stall(ps, dist_goal, abort_check), True
         if self._drift_pause_due(ps, now):
             return self._handle_goal_drift_pause(ps, now, abort_check), True
         if self._drift_abort_due(ps):
-            self._send_line("#STOP_WHEELS")
-            self.last_error = "Localization drift unrecoverable"
-            self.get_logger().warning(f"[LOC_DRIFT_ABORT] Unrecoverable drift (streak={int(getattr(self, '_high_err_streak', 0))}, err={float(getattr(self, '_last_chamfer_err', 0.0)):.3f}m, pauses={ps['drift_fixes']}) -> aborting safely")
-            return GoalStatus.STATUS_ABORTED, True
+            return self._abort_unrecoverable_drift(ps)
         if self._proactive_check_due(ps, dist_goal, now):
             st, cont = self._proactive_replan_if_blocked(ps, now, abort_check)
-            if st is not None or cont:
-                return st, True
-        if ps["pts"] and (now - ps["last_replan_ts"] > 2.0) and dist_goal > 0.25:
-            self._maybe_rejoin_ideal_line(ps, now)
+            return (st, True) if (st is not None or cont) else (None, False)
+        self._step_post_event_rejoin(ps, dist_goal, now)
         return None, False
 
     def _path_wake_ready(self) -> bool:
@@ -173,27 +177,27 @@ class PathFollowerMixin:
             or self.stalled_ev.is_set() or self.uart_fault_ev.is_set()
         )
 
+    def _wait_path_wake(self, cond):
+        if self._path_wake_ready():
+            return
+        if cond is not None:
+            with cond:
+                if not self._path_wake_ready():
+                    cond.wait(timeout=0.35)
+        else:
+            self.reached_ev.wait(timeout=0.35)
+
     def _run_path_wait_loop(self, ps: dict, abort_check) -> int:
         cond = getattr(self, "_motion_cond", None)
         while time.monotonic() < ps["deadline"]:
             if time.monotonic() - ps["last_ka_ts"] >= 1.5:
                 self._send_line("#KEEPALIVE")
                 ps["last_ka_ts"] = time.monotonic()
-            if abort_check():
-                return self._ev_abort_status()
-            if self.reached_ev.is_set():
-                return GoalStatus.STATUS_SUCCEEDED
-            if not self._path_wake_ready():
-                if cond is not None:
-                    with cond:
-                        if not self._path_wake_ready():
-                            cond.wait(timeout=0.35)
-                else:
-                    self.reached_ev.wait(timeout=0.35)
-            if abort_check():
-                return self._ev_abort_status()
-            if self.reached_ev.is_set():
-                return GoalStatus.STATUS_SUCCEEDED
+            if abort_check() or self.reached_ev.is_set():
+                return self._ev_abort_status() if abort_check() else GoalStatus.STATUS_SUCCEEDED
+            self._wait_path_wake(cond)
+            if abort_check() or self.reached_ev.is_set():
+                return self._ev_abort_status() if abort_check() else GoalStatus.STATUS_SUCCEEDED
             st, _ = self._step_path_loop(ps, abort_check)
             if st is not None:
                 return st
@@ -212,11 +216,13 @@ class PathFollowerMixin:
         else:
             self._send_path_to_esp(pts, yaw, has_yaw)
 
+    def _goal_aborted_or_stale(self, goal_gen) -> bool:
+        return goal_gen is not None and int(getattr(self, "_goal_gen", 0)) != goal_gen
+
     def execute_path_goal(
         self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False,
         timeout_s: float = 120.0, allow_goal_nudge: bool = True,
-        line_start: list = None, via_points: list = None, mid_goal: bool = False,
-        goal_gen: int = None,
+        line_start: list = None, via_points: list = None, mid_goal: bool = False, goal_gen: int = None,
     ) -> int:
         if not (self.engaged and self.auto_mode and self.sock):
             return GoalStatus.STATUS_ABORTED
@@ -224,7 +230,7 @@ class PathFollowerMixin:
         self._clear_goal_events((self.goal_cancel_ev, self.reached_ev, self.bumper_ev, self.obstacle_ev, self.snag_ev, self.stalled_ev))
         ls_xy = (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
         pts, pts_is_ideal = self._plan_initial_goal_pts(x, y, yaw, allow_goal_nudge, ls_xy, via_points)
-        if goal_gen is not None and int(getattr(self, "_goal_gen", 0)) != goal_gen:
+        if self._goal_aborted_or_stale(goal_gen):
             return GoalStatus.STATUS_CANCELED
         if not pts:
             self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"

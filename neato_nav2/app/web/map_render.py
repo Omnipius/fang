@@ -51,15 +51,16 @@ def _resolve_paths(paths: dict = None) -> dict:
     return base
 
 
+_MARKER_SPECS = {
+    "bumper_overhang": lambda f, _g, lo, _r: (1, (234, 88, 12)) if (lo and max(int(f.get("hits", 0)), int(f.get("runs_seen", 0))) >= 2) else None,
+    "lidar_passthrough": lambda f, g, _lo, _r: (1, (20, 184, 166)) if (g and int(f.get("hits", 0)) >= 2) else None,
+    "ir_bias": lambda f, _g, _lo, r: (0, (202, 138, 4)) if (r and int(f.get("samples", 0)) >= 6 and f.get("mode") == "lds_closer") else None,
+}
+
+
 def _feature_marker_style(f: dict, show_glass: bool, show_low: bool, show_recessed: bool):
-    kind = f.get("kind")
-    if kind == "bumper_overhang" and show_low:
-        return (1, (234, 88, 12)) if max(int(f.get("hits", 0)), int(f.get("runs_seen", 0))) >= 2 else None
-    if kind == "lidar_passthrough" and show_glass:
-        return (1, (20, 184, 166)) if int(f.get("hits", 0)) >= 2 else None
-    if kind == "ir_bias" and show_recessed:
-        return (0, (202, 138, 4)) if (int(f.get("samples", 0)) >= 6 and f.get("mode") == "lds_closer") else None
-    return None
+    fn = _MARKER_SPECS.get(f.get("kind"))
+    return fn(f, show_glass, show_low, show_recessed) if fn is not None else None
 
 
 def _paint_feature_marker(

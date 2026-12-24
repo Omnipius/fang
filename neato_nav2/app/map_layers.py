@@ -308,20 +308,23 @@ def rasterize_bumper_overhangs(
     return mask
 
 
+def _stamp_ir_feature(ir_arr: np.ndarray, f: dict, h: int, res: float, ox: float, oy: float):
+    kind = f.get("kind")
+    if kind == "ir_bias" and int(f.get("samples", 0)) >= 6 and abs(float(f.get("median_ir_minus_lds_mm", 0.0))) >= 18.0:
+        row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
+        _stamp_disk_val(ir_arr, row, col, max(1, int(round(0.06 / max(1e-4, res)))), IR_CLOSER_LOW if f.get("mode") == "ir_closer" else IR_RECESSED)
+    elif kind == "lidar_passthrough" and int(f.get("hits", 0)) >= 2:
+        row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
+        _stamp_disk_val(ir_arr, row, col, max(1, int(round(0.08 / max(1e-4, res)))), IR_PASSTHROUGH_BARRIER)
+
+
 def build_ir_layer_array(features: list, h: int, w: int, res: float, ox: float, oy: float, lidar_arr: np.ndarray = None) -> np.ndarray:
     """Build grayscale IR discrepancy layer (205=unobserved, 254=agrees, 10=glass, 40=IR closer, 160=IR recessed)."""
     ir_arr = np.full((h, w), IR_UNOBSERVED, dtype=np.uint8)
     if lidar_arr is not None and lidar_arr.shape == (h, w):
         ir_arr[lidar_arr < 100] = IR_AGREES
     for f in features or []:
-        kind = f.get("kind")
-        if kind == "ir_bias" and int(f.get("samples", 0)) >= 6 and abs(float(f.get("median_ir_minus_lds_mm", 0.0))) >= 18.0:
-            row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
-            val = IR_CLOSER_LOW if f.get("mode") == "ir_closer" else IR_RECESSED
-            _stamp_disk_val(ir_arr, row, col, max(1, int(round(0.06 / max(1e-4, res)))), val)
-        elif kind == "lidar_passthrough" and int(f.get("hits", 0)) >= 2:
-            row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
-            _stamp_disk_val(ir_arr, row, col, max(1, int(round(0.08 / max(1e-4, res)))), IR_PASSTHROUGH_BARRIER)
+        _stamp_ir_feature(ir_arr, f, h, res, ox, oy)
     return ir_arr
 
 
@@ -412,47 +415,35 @@ def clear_aux_layers(maps_dir: str):
                 pass
 
 
+def _build_nav_layer_out(bake: bool, disp_out, nav_arr, lidar_arr, feats, res, ox, oy, multi_far: bool) -> np.ndarray:
+    if bake:
+        return apply_features_to_nav_map(disp_out, feats, res, ox, oy, require_multi_run_far=multi_far, ref_lidar=lidar_arr)
+    return np.array(nav_arr if nav_arr is not None else lidar_arr, dtype=np.uint8, copy=True)
+
+
 def rebuild_layers_from_clean(
-    lidar_arr: np.ndarray,
-    display_arr: np.ndarray,
-    maps_dir: str,
-    res: float,
-    ox: float,
-    oy: float,
-    raw_arr: np.ndarray = None,
-    aux_layers: dict = None,
-    islands: list = None,
-    specular_mask: np.ndarray = None,
-    nav_arr: np.ndarray = None,
-    bake_features_to_nav: bool = True,
+    lidar_arr: np.ndarray, display_arr: np.ndarray, maps_dir: str, res: float, ox: float, oy: float,
+    raw_arr: np.ndarray = None, aux_layers: dict = None, islands: list = None,
+    specular_mask: np.ndarray = None, nav_arr: np.ndarray = None, bake_features_to_nav: bool = True,
 ) -> dict:
     """Write pure LIDAR, IR, Navigation, and display map layers from clean LIDAR reconstruction."""
     os.makedirs(maps_dir, exist_ok=True)
-    sf_path = os.path.join(maps_dir, "sensor_features.json")
     aux_path = os.path.join(maps_dir, "map_aux.npz")
-    feats = load_sensor_features(sf_path)
+    feats = load_sensor_features(os.path.join(maps_dir, "sensor_features.json"))
     h, w = lidar_arr.shape
     eff_aux = aux_layers if aux_layers is not None else _load_aux_layers(aux_path, (h, w))
     aux_saved = _save_aux_layers(aux_path, aux_layers, (h, w)) if aux_layers is not None else False
-    lid_out = np.array(lidar_arr, dtype=np.uint8, copy=True)
-    disp_out = np.array(display_arr, dtype=np.uint8, copy=True)
+    lid_out, disp_out = np.array(lidar_arr, dtype=np.uint8, copy=True), np.array(display_arr, dtype=np.uint8, copy=True)
     ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lid_out)
-    multi_far = (raw_arr is not None) or (eff_aux is not None)
-    if bake_features_to_nav:
-        nav_out = apply_features_to_nav_map(disp_out, feats, res, ox, oy, require_multi_run_far=multi_far, ref_lidar=lid_out)
-    else:
-        nav_out = np.array(nav_arr if nav_arr is not None else lidar_arr, dtype=np.uint8, copy=True)
+    nav_out = _build_nav_layer_out(bake_features_to_nav, disp_out, nav_arr, lid_out, feats, res, ox, oy, (raw_arr is not None) or (eff_aux is not None))
     if raw_arr is not None and islands:
         from map_furniture_layers import apply_furniture_sensor_layers
         apply_furniture_sensor_layers(raw_arr, nav_out, lid_out, ir_arr, islands, res, display_arr=disp_out)
     _overlay_aux_ir_layers(ir_arr, eff_aux or {}, specular_mask)
     _mark_nav_lidar_discrepancies(ir_arr, nav_out, lid_out, res)
-    lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
-    lidar_yml = os.path.join(maps_dir, "map_lidar.yaml")
-    ir_pgm = os.path.join(maps_dir, "map_ir.pgm")
-    ir_yml = os.path.join(maps_dir, "map_ir.yaml")
-    nav_pgm = os.path.join(maps_dir, "map.pgm")
-    disp_pgm = os.path.join(maps_dir, "map_display.pgm")
+    lidar_pgm, lidar_yml = os.path.join(maps_dir, "map_lidar.pgm"), os.path.join(maps_dir, "map_lidar.yaml")
+    ir_pgm, ir_yml = os.path.join(maps_dir, "map_ir.pgm"), os.path.join(maps_dir, "map_ir.yaml")
+    nav_pgm, disp_pgm = os.path.join(maps_dir, "map.pgm"), os.path.join(maps_dir, "map_display.pgm")
     _atomic_save_pgm(lidar_pgm, lid_out)
     _atomic_write_bytes(lidar_yml, _yaml_for("map_lidar.pgm", res, ox, oy).encode("utf-8"))
     _atomic_save_pgm(ir_pgm, ir_arr)

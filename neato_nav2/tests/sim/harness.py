@@ -290,17 +290,19 @@ class VirtualSlugoHarness:
         self.follow_goal((twx, twy), twyaw, False, "edge", str(twp.get("phase") or ph), zid, (float(prev_wp["x"]), float(prev_wp["y"]), twx, twy), line_start=line_s, active_clean=True, via_points=via_pts)
         return target_idx + 1
 
+    @staticmethod
+    def _is_wp_phase_drive(wp: dict, phase: str) -> bool:
+        return wp.get("phase") == phase and wp.get("action", "drive") == "drive"
+
     def _merge_reengage_via(self, ring: list, ei: int, ph: str) -> tuple:
         if ph != "edge_reengage":
             return ei, None
         j = ei
-        while j < len(ring) and ring[j].get("phase") == "edge_reengage" and ring[j].get("action", "drive") == "drive":
+        while j < len(ring) and self._is_wp_phase_drive(ring[j], "edge_reengage"):
             j += 1
-        if j < len(ring) and ring[j].get("phase") == "edge" and ring[j].get("action", "drive") == "drive":
+        if j < len(ring) and self._is_wp_phase_drive(ring[j], "edge"):
             return j, [(float(w["x"]), float(w["y"])) for w in ring[ei:j]]
-        if j - 1 > ei:
-            return j - 1, [(float(w["x"]), float(w["y"])) for w in ring[ei : j - 1]]
-        return ei, None
+        return (j - 1, [(float(w["x"]), float(w["y"])) for w in ring[ei : j - 1]]) if (j - 1 > ei) else (ei, None)
 
     def _edge_line_start(self, ei: int, prev_wp: dict, twx: float, twy: float, twyaw: float):
         if ei == 0:

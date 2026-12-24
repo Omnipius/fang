@@ -268,19 +268,21 @@ def _collapse_ripples(p_in: list, tol_deg: float, resolution: float = 0.05) -> l
     return p
 
 
+def _diag_mid_step(a, b, ax_prev: str):
+    if ax_prev == "H":
+        mid = [0.5 * (a[0] + b[0]), a[1]]
+        return [mid, [mid[0], b[1]]], True
+    mid = [a[0], 0.5 * (a[1] + b[1])]
+    return [mid, [b[0], mid[1]]], True
+
+
 def _diag_replacement(a, b, ax_prev: str, ax_next: str, seg_len: float, max_diag: float):
     if {ax_prev, ax_next} == {"H", "V"}:
-        corner = [b[0], a[1]] if ax_prev == "H" else [a[0], b[1]]
-        return [corner], True
+        return [[b[0], a[1]] if ax_prev == "H" else [a[0], b[1]]], True
     if ax_prev == ax_next and ax_prev in ("H", "V"):
-        if ax_prev == "H":
-            mid = [0.5 * (a[0] + b[0]), a[1]]
-            return [mid, [mid[0], b[1]]], True
-        mid = [a[0], 0.5 * (a[1] + b[1])]
-        return [mid, [b[0], mid[1]]], True
+        return _diag_mid_step(a, b, ax_prev)
     if seg_len <= max_diag * 0.85 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
-        c = [b[0], a[1]] if (ax_prev == "H" or ax_next == "V") else [a[0], b[1]]
-        return [a, c], False
+        return [a, [b[0], a[1]] if (ax_prev == "H" or ax_next == "V") else [a[0], b[1]]], False
     return None
 
 
@@ -399,6 +401,14 @@ def _try_flatten_1px_step(p: list, i: int, res: float) -> bool:
     return True
 
 
+def _flatten_1px_pass(p: list, res: float) -> bool:
+    n, changed = len(p), False
+    for i in range(n):
+        if not any(_is_smooth_arc_edge(p, (i + d) % n, res) for d in (-1, 0, 1)) and _try_flatten_1px_step(p, i, res):
+            changed = True
+    return changed
+
+
 def _flatten_1px_wall_steps(p_in: list, resolution: float = 0.05) -> list:
     """Flatten strictly 1-px cardinal wall wobbles on long walls (>=40 cm each side, >=80 cm combined)."""
     res = max(0.01, float(resolution))
@@ -406,15 +416,9 @@ def _flatten_1px_wall_steps(p_in: list, resolution: float = 0.05) -> list:
         return p_in
     p = [list(pt) for pt in p_in]
     for _ in range(2):
-        n = len(p)
-        if n < 6:
+        if len(p) < 6:
             break
-        changed = False
-        for i in range(n):
-            if any(_is_smooth_arc_edge(p, (i + d) % n, res) for d in (-1, 0, 1)):
-                continue
-            if _try_flatten_1px_step(p, i, res):
-                changed = True
+        changed = _flatten_1px_pass(p, res)
         p = _clean_collinear(p)
         if not changed:
             break

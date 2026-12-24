@@ -58,15 +58,17 @@ def _pick_jitter_best(a: dict, b: dict, c: dict, hits: list, res: float, angles_
     return merged if (solo is None or merged[0] < solo[0] - 0.1) else solo
 
 
+def _triple_nodes_valid(pts: tuple) -> bool:
+    return not any(p["d"] == 1 and p["n"] < 2 for p in pts) and sum(1 for p in pts if p["d"] >= 2) >= 2
+
+
 def _jitter_triple_ok(a: dict, b: dict, c: dict, res: float):
-    if any(p["d"] == 1 and p["n"] < 2 for p in (a, b, c)) or sum(1 for p in (a, b, c) if p["d"] >= 2) < 2:
+    if not _triple_nodes_valid((a, b, c)):
         return None
-    l1 = math.hypot(a["y"] - b["y"], a["x"] - b["x"]) * res
-    l2 = math.hypot(c["y"] - b["y"], c["x"] - b["x"]) * res
+    l1, l2 = math.hypot(a["y"] - b["y"], a["x"] - b["x"]) * res, math.hypot(c["y"] - b["y"], c["x"] - b["x"]) * res
     if min(l1, l2) < 0.22 or max(l1, l2) > 1.35 or max(l1, l2) / min(l1, l2) > 2.6:
         return None
-    v1x, v1y = a["x"] - b["x"], a["y"] - b["y"]
-    v2x, v2y = c["x"] - b["x"], c["y"] - b["y"]
+    v1x, v1y, v2x, v2y = a["x"] - b["x"], a["y"] - b["y"], c["x"] - b["x"], c["y"] - b["y"]
     den = max(1e-9, math.hypot(v1x, v1y) * math.hypot(v2x, v2y))
     ang_err = abs(math.degrees(math.acos(max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / den)))) - 90.0)
     return (a["y"] + c["y"] - b["y"], a["x"] + c["x"] - b["x"], ang_err) if ang_err <= 6.0 else None
@@ -177,16 +179,18 @@ def _pts_edges_clear(pts: list, nav_free: np.ndarray) -> bool:
     return all(_line_free(nav_free, (pts[k]["y"], pts[k]["x"]), (pts[(k + 1) % n]["y"], pts[(k + 1) % n]["x"])) for k in range(n))
 
 
+def _rect_dims_disp_ok(w_len: float, l_len: float, max_ratio: float, pts: list, corners: list, res: float) -> bool:
+    lo, hi = min(w_len, l_len), max(w_len, l_len)
+    return lo >= 0.22 and hi <= 1.55 and (hi / lo) <= max_ratio and _max_disp(pts, corners) * res <= 0.06
+
+
 def _build_rect4_cand(pts4: list, drop_ids: set, add_ids: set, nav_free: np.ndarray, res: float):
     if any(p["d"] == 1 and p["n"] < 2 for p in pts4):
         return None
     my, mx = sum(p["y"] for p in pts4) / 4.0, sum(p["x"] for p in pts4) / 4.0
     ordered = sorted(pts4, key=lambda p: math.atan2(p["y"] - my, p["x"] - mx))
     corners, w_len, l_len, ang = fit_exact_rect4(ordered, res)
-    lo, hi = min(w_len, l_len), max(w_len, l_len)
-    if lo < 0.22 or hi > 1.55 or (hi / lo) > 3.0 or _max_disp(ordered, corners) * res > 0.06:
-        return None
-    if not _pts_edges_clear(ordered, nav_free):
+    if not _rect_dims_disp_ok(w_len, l_len, 3.0, ordered, corners, res) or not _pts_edges_clear(ordered, nav_free):
         return None
     return (0.0, "rect4", ordered, None, w_len, l_len, ang, corners, list(corners)), True, drop_ids, add_ids
 
@@ -195,10 +199,7 @@ def _build_rect3_cand(pts3: list, drop_ids: set, add_ids: set, nav_free: np.ndar
     if any(p["d"] == 1 and p["n"] < 2 for p in pts3):
         return None
     corners, inf_d, lu, lv, ang = fit_exact_rect3(pts3[0], pts3[1], pts3[2], res)
-    lo, hi = min(lu, lv), max(lu, lv)
-    if lo < 0.22 or hi > 1.55 or (hi / lo) > 2.6 or _max_disp(pts3, corners) * res > 0.06:
-        return None
-    if not on_wall_fn(nav_free, int(round(inf_d[0])), int(round(inf_d[1])), res):
+    if not _rect_dims_disp_ok(lu, lv, 2.6, pts3, corners, res) or not on_wall_fn(nav_free, int(round(inf_d[0])), int(round(inf_d[1])), res):
         return None
     p0, p1, p2 = (pts3[0]["y"], pts3[0]["x"]), (pts3[1]["y"], pts3[1]["x"]), (pts3[2]["y"], pts3[2]["x"])
     if not (_line_free(nav_free, p0, p1) and _line_free(nav_free, p1, p2)):

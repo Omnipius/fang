@@ -95,6 +95,9 @@ class MissionHelpersMixin:
             self.mgr.cancel_nav()
         return True
 
+    def _poll_done_reason(self, live: dict, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool):
+        return "brush_snag" if self._brush_step_snagged(s, pose, allow_eco, vacuum, brush) else self._done_nav_state(live["nav_state"])
+
     def _poll_nav_step(
         self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float,
         chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None,
@@ -112,11 +115,8 @@ class MissionHelpersMixin:
             self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
         self._track_nav_pose(tracker, s, pose, allow_eco, vacuum, brush, goal_xy, chain_wps=chain_wps)
         update_stationary_pause_eco(self, s, pose, tracker, allow_eco, vacuum, brush, goal_xy)
-        if self._early_clean_done(tracker, pose, goal_xy, early_clean_ok, goal_yaw):
-            return "done:4", last_xy, last_ts
-        if self._brush_step_snagged(s, pose, allow_eco, vacuum, brush):
-            return "brush_snag", last_xy, last_ts
-        return self._done_nav_state(live["nav_state"]), last_xy, last_ts
+        done_ev = "done:4" if self._early_clean_done(tracker, pose, goal_xy, early_clean_ok, goal_yaw) else self._poll_done_reason(live, s, pose, allow_eco, vacuum, brush)
+        return done_ev, last_xy, last_ts
 
     @staticmethod
     def _done_nav_state(nav_state):
@@ -235,19 +235,21 @@ class MissionHelpersMixin:
     def _motors_reading_low(self, cur: dict, vacuum: bool, brush: bool) -> bool:
         return (vacuum and int(cur.get("vac_rpm") or 0) < 300) or (self._brush_wanted(brush) and int(cur.get("brush_rpm") or 0) < 100)
 
+    def _rearm_due(self, at_wp_start: bool, now_r: float) -> bool:
+        return at_wp_start or (self._motor_zero_since > 0.0 and (now_r - self._motor_zero_since) >= 4.0)
+
     def _check_rearm_clean_motors(self, cur: dict, vacuum: bool, brush: bool, at_wp_start: bool = False):
         """Ensure vacuum/brush stay running whenever desired ON (recover after WATCHDOG or transient stops)."""
-        if not self._motors_desired_on or not (vacuum or brush) or not self._motors_reading_low(cur, vacuum, brush):
+        if not (self._motors_desired_on and (vacuum or brush) and self._motors_reading_low(cur, vacuum, brush)):
             self._motor_zero_since = 0.0
             return
         now_r = time.monotonic()
         if (now_r - self._motors_last_change_ts) < 4.0:
             return
-        if at_wp_start or (self._motor_zero_since > 0.0 and (now_r - self._motor_zero_since) >= 4.0):
+        if self._rearm_due(at_wp_start, now_r):
             self._ensure_clean_motors(vacuum, brush, force=True, is_rearm=True)
             self._motor_zero_since = now_r
-            tag = "at waypoint start" if at_wp_start else "while desired ON"
-            self.mgr.get_logger().warning(f"[CLEAN_ECO] Re-arming motors ({tag}: vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')})")
+            self.mgr.get_logger().warning(f"[CLEAN_ECO] Re-arming motors ({'at waypoint start' if at_wp_start else 'while desired ON'}: vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')})")
         elif self._motor_zero_since == 0.0:
             self._motor_zero_since = now_r
 
@@ -430,25 +432,24 @@ class MissionHelpersMixin:
             return False, ""
         return True, reason
 
+    def _close_seg_for_recharge(self, seg_kind, room_metrics: list):
+        if seg_kind is not None and self.mgr.is_running():
+            sr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
+            if sr.get("motion"):
+                room_metrics.append(sr["motion"])
+
     def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None, remap_mode: bool = False) -> tuple:
         """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
-        if not dock_after:
-            return ("ok", leg_start_ts, False)
-        need, reason = self._check_recharge_needed(cur, leg_start_ts)
+        need, reason = self._check_recharge_needed(cur, leg_start_ts) if dock_after else (False, "")
         if not need:
             return ("ok", leg_start_ts, False)
         if remap_mode:
             self.mgr.get_logger().warning(f"Low battery during quiet remap ({reason}); docking & saving partial 2cm map instead of killing SLAM")
             return ("remap_stop_save", reason, False)
-        if seg_kind is not None and self.mgr.is_running():
-            sr = self.mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
-            if sr.get("motion"):
-                room_metrics.append(sr["motion"])
+        self._close_seg_for_recharge(seg_kind, room_metrics)
         ok = self._recharge_and_resume(reason)
-        if self.cancel_ev.is_set():
-            return ("cancelled", leg_start_ts, False)
-        if not ok:
-            return ("error", reason, False)
+        if self.cancel_ev.is_set() or not ok:
+            return ("cancelled", leg_start_ts, False) if self.cancel_ev.is_set() else ("error", reason, False)
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
         self._motors_desired_on, self._eco_off_since = False, None
         if seg_kind is not None:

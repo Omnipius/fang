@@ -218,22 +218,25 @@ def _blob_has_close_occ(occ_pts: list, close_occ) -> bool:
     return close_occ is not None and any(bool(close_occ[cy, cx]) for cy, cx in occ_pts)
 
 
+def _keep_inner_leg_occ(occ_pts: list, near_ext: np.ndarray, has_close: bool) -> list:
+    if len(occ_pts) == 1 and not has_close:
+        return [(cy, cx) for cy, cx in occ_pts if not near_ext[cy, cx]]
+    return occ_pts
+
+
 def _classify_single_blob(raw_arr: np.ndarray, unk_pts: list, occ_pts: list, near_ext: np.ndarray, nested_mask: np.ndarray, legs_mask: np.ndarray, islands_out: list, resolution: float = 0.05, close_occ=None, visited_mask=None) -> tuple:
-    all_pts = unk_pts + occ_pts
     min_nested = area_cells_for_m2(0.04, resolution, min_cells=16)
-    if len(unk_pts) >= min_nested or len(all_pts) >= min_nested:
+    if len(unk_pts) >= min_nested or len(unk_pts) + len(occ_pts) >= min_nested:
         info = regularize_interior_island(raw_arr, unk_pts, occ_pts, resolution=resolution, visited_mask=visited_mask)
         nested_mask |= info["nav_mask"]
         islands_out.append(info)
         return 1, 0
     has_close = _blob_has_close_occ(occ_pts, close_occ)
     min_leg_occ = 1 if (float(resolution) >= 0.035 or has_close) else 2
-    if len(occ_pts) >= min_leg_occ:
-        # Preserve rear barstool/couch/bookshelf legs near walls; only filter 1-px non-close speckles.
-        inner_occ = [(cy, cx) for cy, cx in occ_pts if not near_ext[cy, cx]] if (len(occ_pts) == 1 and not has_close) else occ_pts
-        if len(inner_occ) >= min_leg_occ:
-            _stamp_leg_cluster(legs_mask, inner_occ, resolution=resolution)
-            return 0, 1
+    inner_occ = _keep_inner_leg_occ(occ_pts, near_ext, has_close) if len(occ_pts) >= min_leg_occ else []
+    if len(inner_occ) >= min_leg_occ:
+        _stamp_leg_cluster(legs_mask, inner_occ, resolution=resolution)
+        return 0, 1
     return 0, 0
 
 
@@ -284,6 +287,14 @@ def _keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thi
     return keep_thin_wall_comp(comp, ds, span, min_proj, max_thick, has_close, res)
 
 
+def _eval_thin_wall_comp(comp: list, dist: np.ndarray, close_occ, min_proj: int, max_thick: float, res: float):
+    ys, xs = zip(*comp)
+    ds = [int(dist[y, x]) for y, x in comp]
+    span = max(max(ys) - min(ys) + 1, max(xs) - min(xs) + 1)
+    has_close = _blob_has_close_occ(comp, close_occ)
+    return (ys, xs, max(ds)) if keep_thin_wall_comp(comp, ds, span, min_proj, max_thick, has_close, res) else None
+
+
 def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, resolution: float = 0.05, close_occ=None, exclude_mask=None) -> np.ndarray:
     """Restore wall-attached thin raw occupied protrusions (incl. 4x1 cm cabinet ends)."""
     clipped = raw_occ & nav_free & (~exclude_mask) if (exclude_mask is not None and exclude_mask.shape == raw_occ.shape) else (raw_occ & nav_free)
@@ -291,20 +302,12 @@ def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, reso
         return np.zeros_like(raw_occ, dtype=bool)
     res = max(0.01, float(resolution))
     min_proj, max_thick = max(2, int(round(0.08 / res))), max(2.2, 0.08 / res)
-    dist = wall_dist_8(nav_free, min_proj)
-    vis, keep = np.zeros(raw_occ.shape, dtype=bool), np.zeros(raw_occ.shape, dtype=bool)
+    dist, vis, keep = wall_dist_8(nav_free, min_proj), np.zeros(raw_occ.shape, dtype=bool), np.zeros(raw_occ.shape, dtype=bool)
     kept_comps = []
     rs, cs = np.where(clipped)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
-        if vis[y0, x0]:
-            continue
-        comp = _bfs_4conn(clipped, vis, y0, x0)
-        ys, xs = zip(*comp)
-        ds = [int(dist[y, x]) for y, x in comp]
-        span = max(max(ys) - min(ys) + 1, max(xs) - min(xs) + 1)
-        has_close = close_occ is not None and any(bool(close_occ[y, x]) for y, x in comp)
-        if keep_thin_wall_comp(comp, ds, span, min_proj, max_thick, has_close, res):
-            kept_comps.append((ys, xs, max(ds)))
+        if not vis[y0, x0] and (ev := _eval_thin_wall_comp(_bfs_4conn(clipped, vis, y0, x0), dist, close_occ, min_proj, max_thick, res)) is not None:
+            kept_comps.append(ev)
     for ys, xs, _md in filter_thin_wall_smears(kept_comps, res):
         keep[list(ys), list(xs)] = True
     return keep

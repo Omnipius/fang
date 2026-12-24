@@ -414,32 +414,29 @@ def _keep_high_value_probes(raw_probes: list, safe_leg: np.ndarray, z_mask: np.n
     return kept
 
 
+def _order_probe_cluster(cl_runs: list, safe_leg, start_rc: tuple, roi: tuple, r_f: float) -> list:
+    if len(cl_runs) <= 8:
+        return order_blocks_hk_multi([[[p], [tuple(reversed(p))]] for p in cl_runs], safe_leg, start_rc, None, roi, r_f)[0]
+    return _order_pairs_dijkstra(cl_runs, safe_leg, start_rc, roi, res=r_f)
+
+
 def filter_and_cluster_leg_probes(
     raw_probes: list, safe_leg: np.ndarray, z_mask: np.ndarray, covered: np.ndarray, start_rc: tuple, res: float = 0.05
 ) -> list:
     """Filter micro-sliver leg probes by uncovered area and group survivors into spatial clusters."""
-    if not raw_probes:
-        return []
     r_f = max(0.01, float(res))
-    kept = _keep_high_value_probes(raw_probes, safe_leg, z_mask, covered, r_f)
+    kept = _keep_high_value_probes(raw_probes, safe_leg, z_mask, covered, r_f) if raw_probes else []
     if not kept:
         return []
     h, w = covered.shape
     zr, zc = np.where(z_mask)
     pad = cells_for_m(0.70, r_f, min_cells=14)
     roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
-    out = []
-    for cl in _cluster_probe_indices(kept, r_f):
-        if sum(kept[k][1] for k in cl) < 0.16 and max(kept[k][2] for k in cl) < 0.48:
-            continue
-        cl_runs = [kept[k][0] for k in cl]
-        if len(cl_runs) <= 8:
-            bvs = [[[p], [tuple(reversed(p))]] for p in cl_runs]
-            ord_cl = order_blocks_hk_multi(bvs, safe_leg, start_rc, None, roi, r_f)[0]
-        else:
-            ord_cl = _order_pairs_dijkstra(cl_runs, safe_leg, start_rc, roi, res=r_f)
-        out.append(ord_cl)
-    return out
+    return [
+        _order_probe_cluster([kept[k][0] for k in cl], safe_leg, start_rc, roi, r_f)
+        for cl in _cluster_probe_indices(kept, r_f)
+        if sum(kept[k][1] for k in cl) >= 0.16 or max(kept[k][2] for k in cl) >= 0.48
+    ]
 
 
 def _flood_ext_obs(ec_obs: np.ndarray) -> np.ndarray:

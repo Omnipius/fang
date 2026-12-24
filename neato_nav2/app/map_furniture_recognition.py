@@ -330,11 +330,14 @@ def _stamp_pts(out: np.ndarray, pts: list):
     out[list(ys), list(xs)] = True
 
 
+def _node_near_matched(n: dict, matched_pts: list, bar_pts: list, near_leg_px: float, near_bar_px: float) -> bool:
+    if (n["n"] <= 3 or (n["n"] <= 4 and not n["close"])) and _near_any_point(n, matched_pts, near_leg_px):
+        return True
+    return n["n"] <= 2 and _near_any_point(n, bar_pts, near_bar_px)
+
+
 def _keep_unmatched_node(n: dict, matched_pts: list, bar_pts: list, near_leg_px: float, near_bar_px: float) -> bool:
-    is_splinter = n["n"] <= 3 or (n["n"] <= 4 and not n["close"])
-    if is_splinter and _near_any_point(n, matched_pts, near_leg_px):
-        return False
-    if n["n"] <= 2 and _near_any_point(n, bar_pts, near_bar_px):
+    if _node_near_matched(n, matched_pts, bar_pts, near_leg_px, near_bar_px):
         return False
     return n["n"] >= 8 or (n["d"] >= 3 and n["n"] >= 4) or (n["d"] >= 4 and n["close"])
 
@@ -406,14 +409,16 @@ def _stamp_unclaimed_tab_comp(nav_arr, display_arr, pts: list, leg_near, corners
     display_arr[list(ys), list(xs)] = 0
 
 
+def _outline_corners_rc(outlines: list) -> list:
+    return [(p[1], p[0]) for o in (outlines or ()) for p in (o.get("corners_px") or ())]
+
+
 def apply_unclaimed_wall_tabs(nav_arr: np.ndarray, display_arr: np.ndarray, tab_keep: np.ndarray, kept_legs: np.ndarray, outlines: list) -> None:
     """Stamp compact protruding wall tabs onto nav/display only when unclaimed by furniture legs/outlines."""
     if tab_keep is None or not np.any(tab_keep):
         return
-    has_legs = kept_legs is not None and np.any(kept_legs)
-    leg_near = _dilate_4(kept_legs, 2) if has_legs else np.zeros_like(tab_keep, dtype=bool)
-    corners = [(p[1], p[0]) for o in (outlines or ()) for p in (o.get("corners_px") or ())]
-    vis = np.zeros_like(tab_keep, dtype=bool)
+    leg_near = _dilate_4(kept_legs, 2) if (kept_legs is not None and np.any(kept_legs)) else np.zeros_like(tab_keep, dtype=bool)
+    corners, vis = _outline_corners_rc(outlines), np.zeros_like(tab_keep, dtype=bool)
     rs, cs = np.where(tab_keep)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if not vis[y0, x0]:

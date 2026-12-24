@@ -17,7 +17,8 @@ LEGACY_CC_ALLOWLIST = set()
 
 HARD_LINE_CAP = 1000
 TARGET_LINE_CAP = 500
-MAX_CC = 12
+MAX_CC = 10
+TARGET_CC = 5
 
 
 def _iter_python_files():
@@ -49,7 +50,7 @@ def _find_cc_violations(path: str) -> list:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             cc = _cyclomatic_complexity(node)
-            if cc >= MAX_CC:
+            if cc > MAX_CC:
                 bad.append(f"{node.name}@L{node.lineno} (cc={cc})")
     return bad
 
@@ -85,7 +86,7 @@ class CodeQualityGateTests(unittest.TestCase):
             bad = _find_cc_violations(full)
             if bad:
                 violations.append(f"{rel}: {', '.join(bad)}")
-        self.assertEqual(violations, [], "Complexity violations (must be < 12):\n" + "\n".join(violations))
+        self.assertEqual(violations, [], "Complexity violations (must be <= 10; target <= 5):\n" + "\n".join(violations))
 
     def test_no_version_assertions_in_tests(self):
         violations = []

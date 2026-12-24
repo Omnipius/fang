@@ -65,50 +65,35 @@ def _measure_bbox_coverage(plan: dict, bbox_rc: tuple, h: int, res: float = 0.02
     return float(np.count_nonzero(sub)) / float(max(1, sub.size))
 
 
+def _count_table_axis_passes(plan: dict, bbox: tuple, h: int, res: float) -> tuple:
+    r0, r1, c0, c1 = bbox
+    ns_cnt = ew_cnt = 0
+    for (x0, y0), (x1, y1), ph in (s[:3] for s in plan["segments"]):
+        if ph != "stripe":
+            continue
+        mr, mc = (h - 1) - 0.5 * (y0 + y1) / res, 0.5 * (x0 + x1) / res
+        if not (r0 <= mr <= r1 and c0 <= mc <= c1):
+            continue
+        dx, dy = abs(x1 - x0), abs(y1 - y0)
+        ns_cnt += int(dy > 2.0 * dx and dy >= 0.40)
+        ew_cnt += int(dx > 2.0 * dy and dx >= 0.40)
+    return ns_cnt, ew_cnt
+
+
 class LegProbeTests(unittest.TestCase):
     def test_dining_grid_discovers_ns_and_ew_straight_through_corridors(self):
-        # Realistic dining-table footprint on 2 cm grid (3x3 px legs, edge offset = 1 px):
-        # - West & east side-chair pairs each have a 20 px center gap (18 px edge-to-edge = 36 cm clear).
-        # - Middle N-S aisle between west pair (c=75) and east pair (c=110) has 3 px drift on row 1.
-        # - North pair east side is slanted -2 px (4 cm) to test gentle-drift E-W tracing.
-        legs = []
-        row_pairs = [
-            (52, 52, 50, 50),
-            (72, 72, 70, 70),
-            (94, 94, 94, 94),
-            (114, 114, 114, 114),
+        row_pairs = [(52, 52, 50, 50), (72, 72, 70, 70), (94, 94, 94, 94), (114, 114, 114, 114)]
+        legs = [
+            pt
+            for idx, (rw0, rw1, re0, re1) in enumerate(row_pairs)
+            for drift in (-3 if idx == 1 else 0,)
+            for pt in ((rw0, 55), (rw1, 75 + drift), (re0, 110 + drift), (re1, 130))
         ]
-        for idx, (rw0, rw1, re0, re1) in enumerate(row_pairs):
-            drift = -3 if idx == 1 else 0
-            legs.extend([
-                (rw0, 55),
-                (rw1, 75 + drift),
-                (re0, 110 + drift),
-                (re1, 130),
-            ])
         with tempfile.TemporaryDirectory() as td:
             p_nav, p_disp, meta, zones = _write_room_with_legs(td, legs, h=180, w=180, res=0.02)
-            plan = plan_coverage(
-                zones, meta, p_nav, os.path.join(td, "no_ko.pgm"),
-                display_pgm=p_disp, live_env_pgm=os.path.join(td, "no_live.pgm"),
-                start_xy=(0.5, 0.5), all_zones=zones,
-            )
+            plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), display_pgm=p_disp, live_env_pgm=os.path.join(td, "no_live.pgm"), start_xy=(0.5, 0.5), all_zones=zones)
             self.assertGreaterEqual(plan["stats"]["leg_probe_runs"], 3)
-            # Check that non-transit stripe segments actually traverse BOTH N-S and E-W inside the table bbox.
-            ns_inside, ew_inside = 0, 0
-            for seg in plan["segments"]:
-                (x0, y0), (x1, y1), ph = seg[0], seg[1], seg[2]
-                if ph != "stripe":
-                    continue
-                mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
-                mr = (180 - 1) - my / 0.02
-                mc = mx / 0.02
-                if 50 <= mr <= 116 and 54 <= mc <= 131:
-                    dx, dy = abs(x1 - x0), abs(y1 - y0)
-                    if dy > 2.0 * dx and dy >= 0.40:
-                        ns_inside += 1
-                    elif dx > 2.0 * dy and dx >= 0.40:
-                        ew_inside += 1
+            ns_inside, ew_inside = _count_table_axis_passes(plan, (50, 116, 54, 131), 180, 0.02)
             self.assertGreaterEqual(ns_inside, 1, "Expected N-S straight-through pass inside table grid")
             self.assertGreaterEqual(ew_inside, 2, "Expected E-W straight-through passes inside table grid")
             cov_frac = _measure_bbox_coverage(plan, (50, 116, 54, 131), h=180, res=0.02)
