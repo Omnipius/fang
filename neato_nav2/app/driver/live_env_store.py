@@ -15,6 +15,15 @@ import numpy as np
 from PIL import Image
 
 from driver.furniture_pose_fit import clear_leg_patch
+from driver.live_env_helpers import (
+    assemble_live_smap,
+    build_border_and_free_halo,
+    copy_comp_cells,
+    enqueue_env_unk_nbrs,
+    env_delta_ready,
+    load_disk_live_tuple,
+    mark_solid_comp,
+)
 from furniture_map import apply_locked_islands_to_lidar_smap, extract_furniture_islands, locked_shift_sig, mask_clearable_by_lidar_layer, reconcile_furniture_map
 from grid_ops import area_cells_for_m2, cells_for_m, distance_transform_m
 from map_layers import load_sensor_features
@@ -150,8 +159,7 @@ class LiveEnvStoreMixin:
                 continue
             comp = cls._bfs_5x5_component(added_mask, vis, r0, c0, h, w, rad=rad)
             if len(comp) >= min_cells:
-                for rr, cc in comp:
-                    out[rr, cc] = True
+                copy_comp_cells(out, comp)
         return out
 
     def _close_confirmed_mask(self, free: np.ndarray, h: int, w: int) -> np.ndarray:
@@ -185,26 +193,8 @@ class LiveEnvStoreMixin:
         return (smap["occ"] | added_solid) & (~clr_ok), (smap["free"] & (~added_solid)) | clr_ok, arr_live
 
     def _build_live_from_disk(self, smap: dict, pgm_p: str, h: int, w: int):
-        try:
-            with open(pgm_p, "rb") as lfp:
-                with Image.open(lfp) as lim:
-                    arr_live = np.array(lim.convert("L"))
-            if arr_live.shape != (h, w):
-                return None
-            base_arr = smap.get("arr")
-            added_raw = smap["free"] & (arr_live < 100)
-            added_unk = (~smap["free"]) & (~smap["occ"]) & (arr_live < 100)
-            # map_live_plan.pgm is already cluster/close-range validated upstream; preserve thin legs.
-            added_solid = added_raw | added_unk
-            cleared_d = ((base_arr < 230) if (base_arr is not None and base_arr.shape == (h, w)) else (~smap["free"])) & (arr_live >= 230)
-            if not (np.any(added_solid) or np.any(cleared_d)):
-                return None
-            src_arr = base_arr if base_arr is not None else np.where(smap["occ"], 0, np.where(smap["free"], 254, 205))
-            out_arr = np.array(src_arr, dtype=np.uint8, copy=True)
-            out_arr[added_solid], out_arr[cleared_d] = 0, 254
-            return (smap["occ"] | added_solid) & (~cleared_d), (smap["free"] & (~added_solid)) | cleared_d, out_arr
-        except Exception:
-            return None
+        # map_live_plan.pgm is already cluster/close-range validated upstream; preserve thin legs.
+        return load_disk_live_tuple(smap, pgm_p, h, w)
 
     def _has_mem_env_masks(self, h: int, w: int):
         a, c = getattr(self, "_env_added_mask", None), getattr(self, "_env_cleared_mask", None)
@@ -233,8 +223,7 @@ class LiveEnvStoreMixin:
         built = self._build_live_from_mem(smap, added_m, cleared_m, h, w) if has_mem else self._build_live_from_disk(smap, pgm_p, h, w)
         if built is None:
             return smap
-        res = float(smap["res"])
-        live_smap = {"arr": built[2], "pgm_path": pgm_p if has_disk else smap.get("pgm_path", "/data/maps/map.pgm"), "occ": built[0], "free": built[1], "dist_map": self._compute_dist_map(built[0], res), "res": res, "ox": float(smap["ox"]), "oy": float(smap["oy"]), "h": h, "w": w}
+        live_smap = assemble_live_smap(smap, built, pgm_p, has_disk, self._compute_dist_map, h, w)
         self._live_plan_map_cache, self._live_plan_map_ver = live_smap, cache_key
         return live_smap
 
@@ -309,37 +298,37 @@ class LiveEnvStoreMixin:
             self._env_reconciled_arr[close_m] = 0
         return new_added, new_cleared
 
+    def _reconcile_store_islands(self, base_smap: dict, islands: list, free: np.ndarray, pinned):
+        frc = getattr(self, "_env_free_ray_counts", None)
+        open_floor_free = (frc >= 3) if (frc is not None and frc.shape == free.shape) else None
+        mu = self._get_lidar_locks_mu()
+        with mu:
+            locked = dict(getattr(self, "_env_locked_islands", None) or {})
+            cands = dict(getattr(self, "_env_lock_candidates", None) or {})
+        prev_lk = set(locked)
+        rec = reconcile_furniture_map(
+            base_smap, islands, self._env_log_odds, self._env_structural_mask,
+            getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
+            wall_clearable=getattr(self, "_env_wall_clearable", None),
+            wall_unk=getattr(self, "_env_wall_unk", None),
+            static_hit_counts=getattr(self, "_env_static_hit_counts", None),
+            live_clear_unmatched=True, open_floor_free=open_floor_free,
+            locked_islands=locked, lock_candidates=cands,
+        )
+        with mu:
+            self._env_locked_islands, self._env_lock_candidates = locked, cands
+        for iid in sorted(set(locked) - prev_lk):
+            self.get_logger().info(f"[LIVE_ENV] Locked furniture landmark #{iid} (dr={locked[iid]['dr']}, dc={locked[iid]['dc']}, deg={locked[iid]['deg']:.1f}, shifted={locked[iid]['shifted']})")
+        self._env_reconciled_arr, self._env_shifted_occ = rec["arr"], rec["shifted_occ"]
+        self._env_shifted_islands, self._env_removed_islands = rec["shifted_islands"], rec["removed_islands"]
+        return self._apply_reconciled_pins(rec["added_mask"], rec["cleared_mask"], pinned, free)
+
     def _compute_live_env_masks(self, free: np.ndarray) -> tuple:
         """Compute live added/cleared masks using rigid island reconciliation when available."""
         base_smap, islands = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None)
-        pinned = getattr(self, "_env_bumper_pinned", None)
         if base_smap is not None and islands is not None:
-            frc = getattr(self, "_env_free_ray_counts", None)
-            open_floor_free = (frc >= 3) if (frc is not None and frc.shape == free.shape) else None
-            mu = self._get_lidar_locks_mu()
-            with mu:
-                locked = dict(getattr(self, "_env_locked_islands", None) or {})
-                cands = dict(getattr(self, "_env_lock_candidates", None) or {})
-            prev_lk = set(locked)
-            rec = reconcile_furniture_map(
-                base_smap, islands, self._env_log_odds, self._env_structural_mask,
-                getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
-                wall_clearable=getattr(self, "_env_wall_clearable", None),
-                wall_unk=getattr(self, "_env_wall_unk", None),
-                static_hit_counts=getattr(self, "_env_static_hit_counts", None),
-                live_clear_unmatched=True, open_floor_free=open_floor_free,
-                locked_islands=locked, lock_candidates=cands,
-            )
-            with mu:
-                self._env_locked_islands, self._env_lock_candidates = locked, cands
-            for iid in sorted(set(locked) - prev_lk):
-                self.get_logger().info(f"[LIVE_ENV] Locked furniture landmark #{iid} (dr={locked[iid]['dr']}, dc={locked[iid]['dc']}, deg={locked[iid]['deg']:.1f}, shifted={locked[iid]['shifted']})")
-            self._env_reconciled_arr, self._env_shifted_occ = rec["arr"], rec["shifted_occ"]
-            self._env_shifted_islands, self._env_removed_islands = rec["shifted_islands"], rec["removed_islands"]
-            return self._apply_reconciled_pins(rec["added_mask"], rec["cleared_mask"], pinned, free)
-        new_cleared = self._env_interior_clearable & (self._env_log_odds <= -2.0)
-        new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
-        return new_added, new_cleared
+            return self._reconcile_store_islands(base_smap, islands, free, getattr(self, "_env_bumper_pinned", None))
+        return (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2), self._env_interior_clearable & (self._env_log_odds <= -2.0)
 
     @staticmethod
     def _flood_exterior_unknown(unknown: np.ndarray, border_mask: np.ndarray, h: int, w: int) -> np.ndarray:
@@ -351,11 +340,7 @@ class LiveEnvStoreMixin:
         ext_unk[sy_list, sx_list] = True
         while q_ext:
             cr, cc = q_ext.popleft()
-            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                nr, nc = cr + dr, cc + dc
-                if 0 <= nr < h and 0 <= nc < w and unknown[nr, nc] and not ext_unk[nr, nc]:
-                    ext_unk[nr, nc] = True
-                    q_ext.append((nr, nc))
+            enqueue_env_unk_nbrs(unknown, ext_unk, q_ext, cr, cc, h, w)
         return ext_unk
 
     @staticmethod
@@ -381,12 +366,7 @@ class LiveEnvStoreMixin:
             if vis[r0, c0]:
                 continue
             comp, touches_ext = cls._bfs_8_component(solid_or_int, near_ext, vis, r0, c0, h, w)
-            is_struct = touches_ext or len(comp) > max_struct
-            for cr, cc in comp:
-                if is_struct and occ[cr, cc]:
-                    occ_structural[cr, cc] = True
-                elif not is_struct:
-                    occ_clearable[cr, cc] = True
+            mark_solid_comp(occ_structural, occ_clearable, occ, comp, touches_ext or len(comp) > max_struct)
         return occ_structural, occ_clearable
 
     def _merge_display_clearable(self, interior_clearable: np.ndarray, free: np.ndarray, structural: np.ndarray, h: int, w: int) -> np.ndarray:
@@ -421,24 +401,13 @@ class LiveEnvStoreMixin:
         occ, free, dmap = smap.get("occ"), smap.get("free"), smap.get("dist_map")
         if occ is None or free is None or dmap is None:
             return False
-        res = float(smap.get("res", 0.05))
-        unknown = (~occ) & (~free)
-        border_mask = np.zeros((h, w), dtype=bool)
-        border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
+        res, unknown = float(smap.get("res", 0.05)), (~occ) & (~free)
+        border_mask, border2, near_static_free = build_border_and_free_halo(free, h, w, res)
         ext_unk = self._flood_exterior_unknown(unknown, border_mask, h, w)
         near_ext = self._dilate_8(ext_unk | border_mask, cells_for_m(0.15, res, min_cells=3))
-        max_struct = area_cells_for_m2(1.75, res, min_cells=700)
-        occ_structural, occ_clearable = self._classify_solid_components(occ | (unknown & (~ext_unk)), occ, near_ext, h, w, max_struct=max_struct)
+        occ_structural, occ_clearable = self._classify_solid_components(occ | (unknown & (~ext_unk)), occ, near_ext, h, w, max_struct=area_cells_for_m2(1.75, res, min_cells=700))
         structural = self._dilate_8(occ_structural, cells_for_m(0.08, res, min_cells=2))
-        interior_clearable = self._merge_display_clearable(occ_clearable & (~structural), free, structural, h, w)
-        interior_clearable = mask_clearable_by_lidar_layer(interior_clearable, os.path.dirname(self._env_paths()[1]))
-        border2 = np.zeros((h, w), dtype=bool)
-        b_n = cells_for_m(0.10, res, min_cells=2)
-        border2[:min(b_n, h), :] = border2[max(0, h - b_n):, :] = border2[:, :min(b_n, w)] = border2[:, max(0, w - b_n):] = True
-        near_static_free = free.copy()
-        for _ in range(cells_for_m(1.25, res, min_cells=25)):
-            pf = np.pad(near_static_free, 1, constant_values=False)
-            near_static_free = pf[:-2, 1:-1] | pf[2:, 1:-1] | pf[1:-1, :-2] | pf[1:-1, 2:] | near_static_free
+        interior_clearable = mask_clearable_by_lidar_layer(self._merge_display_clearable(occ_clearable & (~structural), free, structural, h, w), os.path.dirname(self._env_paths()[1]))
         self._env_structural_mask, self._env_occ_structural, self._env_wall_unk = structural, occ_structural, unknown & (~interior_clearable)
         self._env_struct_dist_map = self._compute_dist_map(occ_structural, res) if np.any(occ_structural) else None
         self._env_wall_clearable = (occ_structural | unknown) & near_static_free & (~border2) & (~interior_clearable)
@@ -490,7 +459,7 @@ class LiveEnvStoreMixin:
         if smap is None:
             return False
         with (getattr(self, "_env_lock", None) or nullcontext()):
-            if (hasattr(self, "_ensure_live_env_grid") and not self._ensure_live_env_grid(smap)) or getattr(self, "_env_log_odds", None) is None:
+            if not env_delta_ready(self, smap):
                 return False
             self._apply_leg_pts_unlocked(smap, self._env_log_odds, clear_pts, stamp_pts)
             self._finalize_ephemeral_delta_unlocked(smap)

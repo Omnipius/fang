@@ -18,6 +18,14 @@ from live_replan import (
     filter_uncleaned_stripes,
 )
 from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
+from web.mission_replan_helpers import (
+    drive_xy_points,
+    is_furniture_seg,
+    nearest_drive_idx,
+    reengage_target_and_via,
+    sync_preview_zone_entry,
+    zone_wp_total,
+)
 
 _EDGE_PHS = ("edge", "edge_rev", "edge_reengage", "transit")
 _UNREACHABLE_MARKERS = (
@@ -104,12 +112,11 @@ def _count_disk_hits(mask: np.ndarray, row: int, col: int, rad: int, limit: int 
 def _pick_splice_start(open_new: list, anchor: tuple) -> int:
     drive_idxs = [k for k, w in enumerate(open_new) if w.get("action", "drive") == "drive"]
     edge_drive = [k for k in drive_idxs if open_new[k].get("phase") == "edge"]
-    dist_fn = lambda k: math.hypot(open_new[k]["x"] - anchor[0], open_new[k]["y"] - anchor[1])
     if edge_drive:
-        best_e = min(edge_drive, key=dist_fn)
-        if dist_fn(best_e) <= 0.35:
+        best_e = nearest_drive_idx(open_new, edge_drive, anchor)
+        if math.hypot(open_new[best_e]["x"] - anchor[0], open_new[best_e]["y"] - anchor[1]) <= 0.35:
             return best_e
-    return min(drive_idxs or list(range(len(open_new))), key=dist_fn)
+    return nearest_drive_idx(open_new, drive_idxs or list(range(len(open_new))), anchor)
 
 
 def _polyline_len(pts: list) -> float:
@@ -139,8 +146,7 @@ def _axis_extent_preserved(rem_xy: list, tail_xy: list, axis: int, max_shrink_m:
 
 
 def _tail_preserves_remaining_extent(tail: list, ring_rem: list, max_shrink_m: float = 0.85) -> bool:
-    rem_xy = [(float(w["x"]), float(w["y"])) for w in ring_rem if w.get("action", "drive") == "drive"]
-    tail_xy = [(float(w["x"]), float(w["y"])) for w in tail if w.get("action", "drive") == "drive"]
+    rem_xy, tail_xy = drive_xy_points(ring_rem), drive_xy_points(tail)
     if len(rem_xy) < 4 or not tail_xy:
         return True
     return _axis_extent_preserved(rem_xy, tail_xy, 0, max_shrink_m) and _axis_extent_preserved(rem_xy, tail_xy, 1, max_shrink_m)
@@ -203,15 +209,8 @@ class MissionReplanMixin:
         self, step_done: int, zone_plans: list, z_idx: int,
         rem_edge: int = 0, floops: list = None, stripes: list = None,
     ) -> int:
-        fl_cnt = sum(len(fl_i) for fl_i in (floops or []))
-        st_cnt = len(stripes or [])
-        later_cnt = sum(
-            len(z2.get("stripe_waypoints", []))
-            + sum(len(fl2) for fl2 in (z2.get("furniture_edge_waypoints") or []))
-            + len(z2.get("edge_waypoints") or [])
-            for z2 in zone_plans[z_idx + 1 :]
-        )
-        return max(1, step_done + rem_edge + fl_cnt + st_cnt + later_cnt)
+        later_cnt = sum(zone_wp_total(z2) for z2 in zone_plans[z_idx + 1 :])
+        return max(1, step_done + rem_edge + sum(len(fl_i) for fl_i in (floops or [])) + len(stripes or []) + later_cnt)
 
     def _collect_replan_floops(self, new_zp: dict, tracker, c_xy: tuple, cleaned_thresh: float = 0.70, filter_floops_fn=None) -> list:
         if getattr(self, "_active_skip_furniture_loops", False):
@@ -238,6 +237,15 @@ class MissionReplanMixin:
         self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Mid-furniture greedy replan for {zname} (env_v={cur_env_ver}, prev_v={planned_env_ver}, floops={len(new_floops)}, stripes={len(new_stripes)})")
         return new_floops, new_stripes, cur_env_ver
 
+    def _commit_stripe_replan(self, new_zp: dict, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int, rem_stripes: list, new_floops: list, zone_plans: list, z_idx: int, step_done: int):
+        kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
+        new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([rem_stripes], "stripe", zid)
+        new_zp["_planned_env_ver"] = int(cur_env_ver)
+        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
+        with self.lock:
+            self.wp_total = self._recompute_total_steps(step_done, zone_plans, z_idx, floops=new_floops, stripes=rem_stripes)
+        self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Mid-sweep greedy replan for {zname} (env_v={cur_env_ver}, prev_v={planned_env_ver}, rem_stripes={len(rem_stripes)}, new_floops={len(new_floops)})")
+
     def _maybe_replan_stripes_live(
         self, zid: str, zname: str, cur_env_ver: int, planned_env_ver: int,
         c_xy: tuple, tracker, zone_plans: list, z_idx: int, step_done: int,
@@ -250,20 +258,12 @@ class MissionReplanMixin:
         new_floops = self._collect_replan_floops(new_zp, tracker, c_xy, cleaned_thresh=0.55, filter_floops_fn=filter_floops_fn)
         if reject_fn is not None and reject_fn(rem_stripes, new_floops):
             return None, [], cur_env_ver
-        kept_edge_segs = [s for s in (new_zp.get("_segments") or []) if not self._is_non_edge_seg(s)]
-        new_zp["_segments"] = kept_edge_segs + _segments_from_wps(new_floops, "furniture", zid) + _segments_from_wps([rem_stripes], "stripe", zid)
-        new_zp["_planned_env_ver"] = int(cur_env_ver)
-        self._update_zone_preview_and_total(zone_plans, z_idx, new_zp)
-        with self.lock:
-            self.wp_total = self._recompute_total_steps(step_done, zone_plans, z_idx, floops=new_floops, stripes=rem_stripes)
-        self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Mid-sweep greedy replan for {zname} (env_v={cur_env_ver}, prev_v={planned_env_ver}, rem_stripes={len(rem_stripes)}, new_floops={len(new_floops)})")
+        self._commit_stripe_replan(new_zp, zid, zname, cur_env_ver, planned_env_ver, rem_stripes, new_floops, zone_plans, z_idx, step_done)
         return rem_stripes, new_floops, cur_env_ver
 
     def _filter_replan_zone_segs(self, plan: dict, zid: str) -> list:
         segs = [s for s in (plan.get("segments") or []) if self._is_zone_seg(s, zid)]
-        if getattr(self, "_active_skip_furniture_loops", False):
-            return [s for s in segs if not (len(s) >= 3 and "furniture" in str(s[2]))]
-        return segs
+        return [s for s in segs if not is_furniture_seg(s)] if getattr(self, "_active_skip_furniture_loops", False) else segs
 
     def _build_single_zone_plan(self, target: list, all_z: list, zid: str, cur_xy: tuple):
         lane_sp = float(getattr(self, "_active_lane_spacing_m", 0.25))
@@ -315,8 +315,7 @@ class MissionReplanMixin:
         lp = self.mgr.last_preview
         if not isinstance(lp, dict):
             return
-        if isinstance(lp.get("zone_plans"), list) and len(lp["zone_plans"]) == len(zone_plans):
-            lp["zone_plans"][z_idx] = new_zp
+        sync_preview_zone_entry(lp, zone_plans, z_idx, new_zp)
         zid = new_zp.get("zone_id")
         if zid and isinstance(lp.get("segments"), list):
             lp["segments"] = self._merge_zone_segments(lp["segments"], list(new_zp.get("_segments") or []), zid, ring_override)
@@ -338,9 +337,9 @@ class MissionReplanMixin:
         if not MissionReplanMixin._is_phase_drive(ring[idx], "edge_reengage"):
             return idx, None
         j = idx
-        while j < len(ring) and MissionReplanMixin._is_phase_drive(ring[j], "edge_reengage"): j += 1
-        target_idx = j if (j < len(ring) and MissionReplanMixin._is_phase_drive(ring[j], "edge")) else (j - 1)
-        return target_idx, ([(float(w["x"]), float(w["y"])) for w in ring[idx:target_idx]] or None)
+        while j < len(ring) and MissionReplanMixin._is_phase_drive(ring[j], "edge_reengage"):
+            j += 1
+        return reengage_target_and_via(ring, idx, j, MissionReplanMixin._is_phase_drive)
 
     @staticmethod
     def _compatible_chain_phase(start_ph: str, next_ph: str) -> bool:

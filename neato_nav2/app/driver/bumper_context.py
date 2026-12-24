@@ -258,3 +258,14 @@ def nudge_cell_free(smap: dict, nx: float, ny: float) -> bool:
 def nudge_err_ok(cur_err: float, new_err: float, cur_inl: float, new_inl: float) -> bool:
     err_ok = (new_err <= cur_err) if cur_err <= 0.04 else (new_err <= cur_err + 0.002)
     return err_ok and new_err <= 0.065 and new_inl >= max(0.45, cur_inl - 0.02)
+
+
+def ols_line_fit(inliers: list):
+    n = len(inliers)
+    mx, my = sum(p[0] for p in inliers) / n, sum(p[1] for p in inliers) / n
+    sxx = sum((p[0] - mx) ** 2 for p in inliers)
+    if sxx <= 0.004:
+        return None
+    slope = sum((p[0] - mx) * (p[1] - my) for p in inliers) / sxx
+    ry0 = my - slope * mx
+    return slope, ry0, math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / n)

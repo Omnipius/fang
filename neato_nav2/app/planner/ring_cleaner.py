@@ -10,6 +10,18 @@ import numpy as np
 from map_cleaner import _trace_boundary_polygons
 from planner.edge_tighten import build_wall_aware_inward_lines, simplify_preserving_ortho, tighten_edge_ring
 from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _nearest_true_rc
+from planner.ring_cleaner_helpers import (
+    build_hole_loop,
+    dmap_cell_val,
+    enqueue_hole_nbrs,
+    intersect_line_pair,
+    ledge_step_in_range,
+    ledge_turns_opposite,
+    pop_step_pair,
+    ring_needs_reverse,
+    sample_edge_on_mask,
+    smooth_ring_open_pts,
+)
 
 
 def _grid_edge_adjacent_free(mask: np.ndarray, p0: tuple, p1: tuple) -> bool:
@@ -76,18 +88,13 @@ def _should_collapse_step(merged: list, idx: int, mask: np.ndarray, mode: str, r
 
 def _collapse_stairsteps(merged: list, mask: np.ndarray, mode: str, passes: int, res: float = 0.05):
     for _ in range(passes):
-        changed = False
-        idx = 0
+        changed, idx = False, 0
         while idx < len(merged) and len(merged) >= 6:
             if _should_collapse_step(merged, idx, mask, mode, res=res):
-                i1, i2 = idx, (idx + 1) % len(merged)
-                for j in sorted((i1, i2), reverse=True):
-                    merged.pop(j)
-                if i2 < i1:
-                    idx = max(0, idx - 1)
+                idx = pop_step_pair(merged, idx)
                 changed = True
-                continue
-            idx += 1
+            else:
+                idx += 1
         if not changed:
             break
 
@@ -141,22 +148,11 @@ def _project_into_mask(cr: float, cc: float, mask: np.ndarray, max_snap: float =
 
 
 def _intersect_shifted_lines(lines: list, mask: np.ndarray, total_in: float = 0.76, res: float = 0.05) -> list:
-    ln = len(lines)
-    miter_lim = min(3.5 * (0.05 / max(0.01, float(res))), 2.2 * max(0.5, float(total_in)))
-    dedup_d = max(0.4, 0.02 / max(0.01, float(res)))
-    max_snap = max(2.0, 0.10 / max(0.01, float(res)))
-    out_rc = []
+    ln, r_f = len(lines), max(0.01, float(res))
+    miter_lim = min(3.5 * (0.05 / r_f), 2.2 * max(0.5, float(total_in)))
+    dedup_d, max_snap, out_rc = max(0.4, 0.02 / r_f), max(2.0, 0.10 / r_f), []
     for i in range(ln):
-        p1x, p1y, u1x, u1y = lines[i][:4]
-        p2x, p2y, u2x, u2y, st2x, st2y = lines[(i + 1) % ln][:6]
-        det = u1x * (-u2y) - u1y * (-u2x)
-        cr, cc = round(p2y - 0.5, 3), round(p2x - 0.5, 3)
-        if abs(det) > 0.35:
-            t1 = ((p2x - p1x) * (-u2y) - (p2y - p1y) * (-u2x)) / det
-            ix, iy = p1x + t1 * u1x, p1y + t1 * u1y
-            if math.hypot(ix - st2x, iy - st2y) <= miter_lim:
-                cr, cc = round(iy - 0.5, 3), round(ix - 0.5, 3)
-        cr, cc = _project_into_mask(cr, cc, mask, max_snap=max_snap)
+        cr, cc = _project_into_mask(*intersect_line_pair(lines[i], lines[(i + 1) % ln], miter_lim), mask, max_snap=max_snap)
         if not out_rc or math.hypot(cr - out_rc[-1][0], cc - out_rc[-1][1]) >= dedup_d:
             out_rc.append((cr, cc))
     while len(out_rc) >= 3 and math.hypot(out_rc[-1][0] - out_rc[0][0], out_rc[-1][1] - out_rc[0][1]) < dedup_d:
@@ -167,48 +163,22 @@ def _intersect_shifted_lines(lines: list, mask: np.ndarray, total_in: float = 0.
 def _try_smooth_ledge(pts: list, i: int, mask: np.ndarray, max_step: float = 2.4, min_l: float = 3.0, max_lead: float = 3.2):
     n = len(pts)
     p0, p1, p2, p3 = pts[(i - 1) % n], pts[i], pts[(i + 1) % n], pts[(i + 2) % n]
-    step_l = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-    if step_l <= 0.4 or step_l > max_step:
-        return None
-    l_in = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-    l_out = math.hypot(p3[0] - p2[0], p3[1] - p2[1])
-    if min(l_in, l_out) < min_l:
-        return None
-    a0 = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
-    a1 = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
-    a2 = math.atan2(p3[1] - p2[1], p3[0] - p2[0])
-    t1 = math.atan2(math.sin(a1 - a0), math.cos(a1 - a0))
-    t2 = math.atan2(math.sin(a2 - a1), math.cos(a2 - a1))
-    if abs(t1) < 0.55 or abs(t2) < 0.55 or t1 * t2 >= 0.0:
+    step_l, l_in, l_out = math.hypot(p2[0] - p1[0], p2[1] - p1[1]), math.hypot(p1[0] - p0[0], p1[1] - p0[1]), math.hypot(p3[0] - p2[0], p3[1] - p2[1])
+    if not ledge_step_in_range(step_l, max_step, l_in, l_out, min_l) or not ledge_turns_opposite(p0, p1, p2, p3):
         return None
     lead = min(max_lead, l_out * 0.45)
-    dx2, dy2 = (p3[0] - p2[0]) / l_out, (p3[1] - p2[1]) / l_out
-    tgt = (round(p2[0] + lead * dx2, 3), round(p2[1] + lead * dy2, 3))
-    if _line_clear_on_mask(mask, p1, tgt):
-        return tgt
-    return None
+    tgt = (round(p2[0] + lead * (p3[0] - p2[0]) / l_out, 3), round(p2[1] + lead * (p3[1] - p2[1]) / l_out, 3))
+    return tgt if _line_clear_on_mask(mask, p1, tgt) else None
 
 
 def _smooth_micro_ledges(ring_rc: list, mask: np.ndarray, max_step: float = 2.4, res: float = 0.05) -> list:
     if len(ring_rc) < 5:
         return ring_rc
     r_f = max(0.01, float(res))
-    min_l = 0.15 / r_f
-    max_lead = 0.16 / r_f
     closed = math.hypot(ring_rc[0][0] - ring_rc[-1][0], ring_rc[0][1] - ring_rc[-1][1]) < max(0.4, 0.02 / r_f)
     pts = list(ring_rc[:-1]) if closed else list(ring_rc)
-    i = 0
-    while i < len(pts) and len(pts) >= 5:
-        tgt = _try_smooth_ledge(pts, i, mask, max_step=max_step, min_l=min_l, max_lead=max_lead)
-        if tgt is not None:
-            j = (i + 1) % len(pts)
-            pts[j] = tgt
-            i += 2
-            continue
-        i += 1
-    if closed and len(pts) >= 3:
-        pts.append(pts[0])
-    return pts
+    smooth_ring_open_pts(pts, mask, max_step, 0.15 / r_f, 0.16 / r_f, _try_smooth_ledge)
+    return pts + [pts[0]] if (closed and len(pts) >= 3) else pts
 
 
 def _enforce_ring_winding(out_rc: list, want_ccw: bool) -> list:
@@ -216,14 +186,8 @@ def _enforce_ring_winding(out_rc: list, want_ccw: bool) -> list:
         return out_rc
     closed = math.hypot(out_rc[0][0] - out_rc[-1][0], out_rc[0][1] - out_rc[-1][1]) < 0.4
     ring_chk = out_rc[:-1] if closed else out_rc
-    a2_out = _signed_world_area2(ring_chk, is_rc=True)
-    if (want_ccw and a2_out < 0.0) or ((not want_ccw) and a2_out > 0.0):
-        res = list(reversed(ring_chk))
-    else:
-        res = list(ring_chk)
-    if len(res) >= 3:
-        res.append(res[0])
-    return res
+    res = list(reversed(ring_chk)) if ring_needs_reverse(_signed_world_area2(ring_chk, is_rc=True), want_ccw) else list(ring_chk)
+    return res + [res[0]] if len(res) >= 3 else res
 
 
 def _build_ring_lines(simp: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool, edge_tighten_ctx: dict) -> list:
@@ -246,11 +210,9 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
     """Convert an axis-aligned pixel-corner loop into clean intersections at exact inward offset."""
     if len(corner_xy_pts) < 4:
         return []
-    r_f = max(0.01, float(res))
+    r_f, want_ccw = max(0.01, float(res)), not is_hole
     simp = _simplify_ring_corners(corner_xy_pts, mask, r_f)
-    want_ccw = not is_hole
-    a2_w = _signed_world_area2(simp, is_rc=False)
-    if (want_ccw and a2_w < 0.0) or ((not want_ccw) and a2_w > 0.0):
+    if ring_needs_reverse(_signed_world_area2(simp, is_rc=False), want_ccw):
         simp.reverse()
     lines = _build_ring_lines(simp, inside_shift_cells, mask, is_hole, edge_tighten_ctx)
     if len(lines) < 3:
@@ -261,17 +223,11 @@ def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, ma
 
 def _best_dmap_neighborhood(dist_map: np.ndarray, ri: int, ci: int, mask: np.ndarray = None) -> float:
     dh, dw = dist_map.shape
-    best_g = float("inf")
-    for dr in (-1, 0, 1):
-        nr = ri + dr
-        if 0 <= nr < dh:
-            for dc in (-1, 0, 1):
-                nc = ci + dc
-                if 0 <= nc < dw and (mask is None or bool(mask[nr, nc])):
-                    val = float(dist_map[nr, nc])
-                    if val < best_g:
-                        best_g = val
-    return best_g
+    vals = [
+        dmap_cell_val(dist_map, mask, ri + dr, ci + dc, dw)
+        for dr in (-1, 0, 1) if 0 <= ri + dr < dh for dc in (-1, 0, 1)
+    ]
+    return min(vals) if vals else float("inf")
 
 
 def _rotate_closed_loop(loop_rc: list, ref_rc: tuple, dist_map: np.ndarray = None, mask: np.ndarray = None) -> list:
@@ -309,15 +265,20 @@ def _outer_polys_sorted(polys: list) -> list:
     return sorted([p for p in polys if _signed_world_area2(p, is_rc=False) < 0.0] or polys, key=len, reverse=True)
 
 
+def _resolve_edge_dmap(raw_loops: list, dist_map, nav_mask, start_rc: tuple, res: float):
+    if dist_map is None and nav_mask is not None and raw_loops:
+        return _loop_dmap(raw_loops, nav_mask, start_rc, res)
+    return dist_map
+
+
 def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None, edge_tighten_ctx: dict = None) -> list:
     """Trace all crisp world-CCW orthogonal outer perimeter contours of mask, sorted longest first."""
     polys = _trace_boundary_polygons(mask)
     if not polys:
         return []
     raw_loops = [lp for poly in _outer_polys_sorted(polys) if (lp := _clean_orthogonal_ring_rc(poly, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res, edge_tighten_ctx=edge_tighten_ctx))]
-    if dist_map is None and nav_mask is not None and raw_loops:
-        dist_map = _loop_dmap(raw_loops, nav_mask, start_rc, res)
-    return [_rotate_closed_loop(loop, start_rc, dist_map=dist_map, mask=mask) for loop in raw_loops]
+    dmap = _resolve_edge_dmap(raw_loops, dist_map, nav_mask, start_rc, res)
+    return [_rotate_closed_loop(loop, start_rc, dist_map=dmap, mask=mask) for loop in raw_loops]
 
 
 def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None) -> list:
@@ -336,11 +297,7 @@ def _flood_holes_from_seeds(holes: np.ndarray, seeds_mask: np.ndarray) -> np.nda
         q.append((r, c))
     while q:
         r, c = q.popleft()
-        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nr, nc = r + dr, c + dc
-            if 0 <= nr < hh and 0 <= nc < ww and holes[nr, nc] and not vis[nr, nc]:
-                vis[nr, nc] = True
-                q.append((nr, nc))
+        enqueue_hole_nbrs(holes, vis, q, r, c, hh, ww)
     return vis
 
 
@@ -361,11 +318,8 @@ def _extract_hole_comp(interior: np.ndarray, comp_vis: np.ndarray, r0: int, c0: 
 
 
 def _extract_furniture_loops(
-    edge_cleanable: np.ndarray,
-    z_mask: np.ndarray,
-    res: float,
-    inside_shift_cells: float = 0.26,
-    min_area_m2: float = 0.18,
+    edge_cleanable: np.ndarray, z_mask: np.ndarray, res: float,
+    inside_shift_cells: float = 0.26, min_area_m2: float = 0.18,
 ) -> list:
     """Extract crisp world-CW perimeter edging loops around interior furniture obstacles."""
     holes = (~edge_cleanable) & z_mask
@@ -376,23 +330,12 @@ def _extract_furniture_loops(
     on_edge = holes & ((~pzm[0:hh, 1 : ww + 1]) | (~pzm[2 : hh + 2, 1 : ww + 1]) | (~pzm[1 : hh + 1, 0:ww]) | (~pzm[1 : hh + 1, 2 : ww + 2]))
     interior = holes & (~_flood_holes_from_seeds(holes, on_edge))
     ir, ic = np.nonzero(interior)
-    comp_vis = np.zeros_like(interior, dtype=bool)
-    loops = []
+    comp_vis, loops = np.zeros_like(interior, dtype=bool), []
     for r0, c0 in zip(ir.tolist(), ic.tolist()):
         if comp_vis[r0, c0]:
             continue
-        comp = _extract_hole_comp(interior, comp_vis, r0, c0)
-        if len(comp) * res * res < min_area_m2:
-            continue
-        hole_mask = np.zeros_like(interior, dtype=bool)
-        for r, c in comp:
-            hole_mask[r, c] = True
-        polys = _trace_boundary_polygons(hole_mask)
-        if not polys:
-            continue
-        polys.sort(key=len, reverse=True)
-        loop = _clean_orthogonal_ring_rc(polys[0], inside_shift_cells=inside_shift_cells, mask=edge_cleanable, is_hole=True, res=res)
-        if len(loop) >= 4:
+        loop = build_hole_loop(_extract_hole_comp(interior, comp_vis, r0, c0), interior.shape, edge_cleanable, inside_shift_cells, min_area_m2, res, _clean_orthogonal_ring_rc)
+        if loop is not None:
             loops.append(loop)
     return loops
 
@@ -415,13 +358,7 @@ def _sample_single_edge(ring: list, idx: int, n: int, edge_safe, res: float, ox:
     if edge_safe is None:
         t = (off / length) if idx == 0 else (1.0 - off / length)
         return [(idx, round(float(a["x"]) + t * dx, 3), round(float(a["y"]) + t * dy, 3), yaw, length, 0, 0)]
-    out = []
-    for t in _edge_sample_ts(length, off):
-        mx, my = round(float(a["x"]) + t * dx, 3), round(float(a["y"]) + t * dy, 3)
-        cr, cc = int(round((h - 1) - (my - oy) / res)), int(round((mx - ox) / res))
-        if 0 <= cr < h and 0 <= cc < w and bool(edge_safe[cr, cc]):
-            out.append((idx, mx, my, yaw, length, cr, cc))
-    return out
+    return sample_edge_on_mask(a, b, dx, dy, length, off, idx, yaw, edge_safe, res, ox, oy, h, w, _edge_sample_ts)
 
 
 def _sample_edge_entry_points(ring: list, n: int, edge_safe, res: float, ox: float, oy: float, h: int, w: int, idxs) -> list:

@@ -24,6 +24,7 @@ from driver.bumper_context import (
     nearest_wall_info,
     nudge_cell_free,
     nudge_err_ok,
+    ols_line_fit,
     ray_clears_point,
     side_ray_to_pt,
     update_session_legs_cache,
@@ -58,15 +59,8 @@ class BumperRecoveryMixin:
 
     @staticmethod
     def _fit_line_slope_rms(inliers: list):
-        n = len(inliers)
-        mx, my = sum(p[0] for p in inliers) / n, sum(p[1] for p in inliers) / n
-        sxx = sum((p[0] - mx) ** 2 for p in inliers)
-        if sxx <= 0.004:
-            return None
-        slope = sum((p[0] - mx) * (p[1] - my) for p in inliers) / sxx
-        ry0 = my - slope * mx
-        rms = math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / n)
-        return None if rms > 0.028 else (slope, ry0)
+        fit = ols_line_fit(inliers)
+        return None if (fit is None or fit[2] > 0.028) else (fit[0], fit[1])
 
     @classmethod
     def _ols_side_wall(cls, pts_side: list):
