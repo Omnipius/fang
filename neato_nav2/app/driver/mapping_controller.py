@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from driver.dock_geometry import estimate_rear_dock_angle, estimate_side_dock_wall
+from driver.mapping_lifecycle_helpers import dispatch_mapping_mode, open_and_ping_mapping, send_mapping_teardown
 from driver.map_persistence import (
     build_raw_map_from_msg,
     copy_posegraph_mirrors,
@@ -218,26 +219,19 @@ class MappingControllerMixin:
             cal.stop()
         return {"success": True}
 
+    def _dry_run_mapping_status(self) -> dict:
+        slam_ok = bool(self.is_slam_active())
+        return {"success": slam_ok, "slam_active": slam_ok, "message": "Mapping stack active (dry run)" if slam_ok else "slam_toolbox not active yet"}
+
     def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, auto_save: bool = True, auto_calibrate: bool = False) -> dict:
         if dry_run:
-            slam_ok = self.is_slam_active()
-            return {"success": bool(slam_ok), "slam_active": bool(slam_ok), "message": "Mapping stack active (dry run)" if slam_ok else "slam_toolbox not active yet"}
+            return self._dry_run_mapping_status()
         with self.ctrl_lock:
             try:
                 hot_reconnect = self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 60.0
-                s = self._open_bridge_socket(hot_reconnect)
-                self.rx_stop_ev.clear()
-                self.auto_mode = self.passive_mapping = self.engaged = False
-                self.sock = s
-                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
-                self.rx_thread.start()
-                pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
-                if "#PONG" not in pong:
-                    raise RuntimeError(f"Unexpected PING response: {pong!r}")
+                open_and_ping_mapping(self, hot_reconnect)
                 self._reset_mapping_session_state()
-                if mode == "frontier_explore":
-                    return self._start_frontier_mapping(auto_save, auto_calibrate)
-                return self._start_manual_mapping() if mode == "manual" else self._start_stock_mapping()
+                return dispatch_mapping_mode(self, mode, auto_save, auto_calibrate)
             except Exception as exc:
                 self.last_error = str(exc)
                 self._handle_disconnect()
@@ -469,17 +463,7 @@ class MappingControllerMixin:
         with self._get_save_lock():
             with self.ctrl_lock:
                 try:
-                    if self.sock:
-                        if self.passive_mapping:
-                            if self.ext_pwr == 0 and self.vext_v < 5.0:
-                                self._send_line("Clean Stop")
-                                time.sleep(0.3)
-                            self._handshake_cmd("#PASSIVE OFF", wait_s=1.5, expect="#ACK PASSIVE_OFF")
-                        elif self.auto_mode:
-                            self._send_line("#STOP")
-                            self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
-                            self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
-                            self._handshake_cmd("TestMode Off", wait_s=1.5)
+                    send_mapping_teardown(self)
                     self.rx_stop_ev.set()
                     self._handle_disconnect()
                     self.ha_switch(False)

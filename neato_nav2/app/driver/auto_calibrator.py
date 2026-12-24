@@ -9,6 +9,18 @@ import time
 
 import numpy as np
 
+from driver.auto_calibrator_helpers import (
+    apply_right_wall_ir,
+    back_off_front_wall,
+    compute_odom_scale,
+    finite_col,
+    front_bumper_hit,
+    median_clamped,
+    odom_check_ready,
+    right_ir_in_range,
+    rotate_ok,
+    wait_fresh_scan,
+)
 from driver.dock_geometry import ols_y_of_x
 from driver.geom_utils import wrap_angle
 from kinematics_calibrator import (
@@ -107,11 +119,7 @@ def compute_imu_zero_bias(samples: list) -> tuple:
     """Return median (imu_pitch_zero_deg, imu_roll_zero_deg) clamped to [-10, 10] deg."""
     if not samples:
         return 0.0, 0.0
-    pitches = [float(p) for p, _r in samples if math.isfinite(float(p))]
-    rolls = [float(r) for _p, r in samples if math.isfinite(float(r))]
-    pb = float(np.clip(np.median(pitches), -10.0, 10.0)) if pitches else 0.0
-    rb = float(np.clip(np.median(rolls), -10.0, 10.0)) if rolls else 0.0
-    return round(pb, 3), round(rb, 3)
+    return median_clamped(finite_col(samples, 0), -10.0, 10.0), median_clamped(finite_col(samples, 1), -10.0, 10.0)
 
 
 def _valid_ir_pairs(samples: list, d_half_w_mm: float) -> list:
@@ -335,28 +343,22 @@ class AutoCalibrator:
             _log(driver, f"Phase 2 front wall skipped: {exc}")
 
     def _cal_front_wall(self, driver, wall: dict, world_yaw: float, cand: dict):
-        if not (driver.execute_rotate_primitive(world_yaw, wait_scan=True) or {}).get("success", False):
+        if not rotate_ok(driver.execute_rotate_primitive(world_yaw, wait_scan=True)):
             return
         driver.execute_move_primitive(wall["dist_m"] + 0.05, 0.05, stop_on_obstacle=True)
         b = getattr(driver, "bumpers", None) or {}
-        if b.get("LFRONT") or b.get("RFRONT"):
+        if front_bumper_hit(b):
             self._record_front_touch(driver, b, cand)
-        if not self._aborted(driver) and _arc_min(getattr(driver, "last_ranges", []), 155, 205) >= 0.28:
-            driver.execute_move_primitive(-0.10, 0.08, stop_on_obstacle=True)
+        back_off_front_wall(driver, self._aborted(driver), _arc_min)
 
     def _cal_right_wall(self, driver, world_yaw: float, cand: dict):
-        if not (driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi * 0.5), wait_scan=True) or {}).get("success", False):
+        if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi * 0.5), wait_scan=True)):
             return
         d_right_m = _arc_median(getattr(driver, "last_ranges", []), 265, 276)
         b = getattr(driver, "bumpers", None) or {}
         ir_mm = float(getattr(driver, "wall_sensor_mm", 255.0))
-        if d_right_m is not None and 0.15 <= d_right_m <= 0.42 and 0.0 < ir_mm < 230.0:
-            if b.get("RSIDE"):
-                rw = analyze_right_wall([ir_mm], scan_pts=_ranges_to_lds_pts(driver.last_ranges))
-                cand["d_half_w"] = float(rw.get("d_half_w_est_m", cand["d_half_w"]))
-            fit = solve_ir_linear_fit([(d_right_m * 1000.0, ir_mm)], float(cand["d_half_w"]) * 1000.0)
-            cand["wall_sensor_zero_mm"] = float(fit["wall_sensor_zero_mm"])
-            _log(driver, f"Phase 2 right wall IR: d_right={d_right_m:.3f}m ir={ir_mm:.1f}mm zero={cand['wall_sensor_zero_mm']:.2f}mm")
+        if right_ir_in_range(d_right_m, ir_mm):
+            apply_right_wall_ir(driver, d_right_m, ir_mm, b, cand, analyze_right_wall, solve_ir_linear_fit, _ranges_to_lds_pts, _log)
 
     def _measure_rear_wall_if_touched(self, driver, mv: dict, cand: dict):
         if mv.get("status") not in ("stalled", "touch"):
@@ -399,19 +401,14 @@ class AutoCalibrator:
     def _phase3_odom_check(self, driver):
         self._set_state("odom_check", "Checking linear wheel odometry scale")
         r0 = _arc_median(getattr(driver, "last_ranges", []), -5, 5)
-        if r0 is None or r0 < 0.70 or self._aborted(driver):
+        if not odom_check_ready(r0, self._aborted(driver)):
             return None
         ox0, oy0 = float(getattr(driver, "odom_x", 0.0)), float(getattr(driver, "odom_y", 0.0))
         mv = driver.execute_move_primitive(0.45, 0.12, stop_on_obstacle=True) or {}
         if mv.get("status") != "done":
             return None
-        if hasattr(driver, "_wait_fresh_scan"):
-            driver._wait_fresh_scan(timeout=1.5)
-        r1 = _arc_median(getattr(driver, "last_ranges", []), -5, 5)
-        d_odom = math.hypot(float(getattr(driver, "odom_x", 0.0)) - ox0, float(getattr(driver, "odom_y", 0.0)) - oy0)
-        scale = compute_linear_odom_scale(d_odom, abs(r0 - r1)) if r1 is not None else None
-        _log(driver, f"Phase 3 odom check: d_odom={d_odom:.3f}m r0={r0:.3f}m r1={r1} scale={scale}")
-        return scale
+        wait_fresh_scan(driver, timeout=1.5)
+        return compute_odom_scale(driver, r0, ox0, oy0, _arc_median, compute_linear_odom_scale, _log)
 
     def _run_phases_locked(self, driver, base: dict) -> tuple:
         cand = dict(base)

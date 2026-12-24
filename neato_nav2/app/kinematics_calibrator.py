@@ -175,17 +175,22 @@ def _parse_kv(text: str) -> dict:
     return out
 
 
+def _parse_lds_line(line: str):
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 4 or not parts[0].isdigit():
+        return None
+    try:
+        deg, dist, intensity, err = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+    except ValueError:
+        return None
+    return [deg, dist, intensity] if (err == 0 and 140 <= dist <= 5000) else None
+
+
 def _parse_lds(text: str) -> list:
     pts = []
     for line in text.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 4 and parts[0].isdigit():
-            try:
-                deg, dist, intensity, err = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
-            except ValueError:
-                continue
-            if err == 0 and 140 <= dist <= 5000:
-                pts.append([deg, dist, intensity])
+        if (pt := _parse_lds_line(line)) is not None:
+            pts.append(pt)
     return pts
 
 
@@ -279,27 +284,25 @@ class KinematicsCalibrator:
             self._send_cmd(sock, buf, "GetLDSScan")
         return sock, buf
 
+    @staticmethod
+    def _close_raw_cmds(with_lds: bool, with_motors: bool) -> list:
+        cmds = ["SetMotor LWheelDist 1 RWheelDist 1 Speed 20"] if with_motors else []
+        if with_lds: cmds.append("SetLDSRotation Off")
+        cmds.append("TestMode Off")
+        return cmds
+
+    def _send_close_cmds(self, sock, buf, cmds: list):
+        for cmd in cmds:
+            try: self._send_cmd(sock, buf, cmd, timeout=2.0)
+            except Exception: pass
+        try: sock.close()
+        except Exception: pass
+
     def _close_raw(self, sock, buf, with_lds: bool = True, with_motors: bool = False):
         if sock is not None:
-            cmds = []
-            if with_motors:
-                cmds.append("SetMotor LWheelDist 1 RWheelDist 1 Speed 20")
-            if with_lds:
-                cmds.append("SetLDSRotation Off")
-            cmds.append("TestMode Off")
-            for cmd in cmds:
-                try:
-                    self._send_cmd(sock, buf, cmd, timeout=2.0)
-                except Exception:
-                    pass
-            try:
-                sock.close()
-            except Exception:
-                pass
-        try:
-            self._ha_switch("turn_off")
-        except Exception:
-            pass
+            self._send_close_cmds(sock, buf, self._close_raw_cmds(with_lds, with_motors))
+        try: self._ha_switch("turn_off")
+        except Exception: pass
 
     @staticmethod
     def _apply_rw_preview(cand: dict, rw):

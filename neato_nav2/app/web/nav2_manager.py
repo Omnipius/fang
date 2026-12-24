@@ -33,6 +33,7 @@ from web.config import (
     load_map_meta,
 )
 from web.mapping_mixin import MappingManagerMixin
+from web.nav2_manager_helpers import do_http_once, encode_json_req, is_dock_retry_stop, mark_nav_idle, nav2_startup_error_msg, stop_if_mapping
 from zones_manager import ZonesManager
 
 
@@ -136,18 +137,11 @@ class Nav2Manager(MappingManagerMixin):
         return conn
 
     def _http_json(self, method: str, path: str, body: dict = None, timeout: float = 10.0) -> dict:
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json", "Connection": "keep-alive"} if data is not None else {"Connection": "keep-alive"}
+        data, headers = encode_json_req(body)
         max_tries = 2 if method == "GET" else 1
         for attempt in range(max_tries):
-            conn = self._get_http_conn(timeout)
             try:
-                conn.request(method, path, body=data, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read().decode("utf-8")
-                if resp.status >= 400:
-                    raise RuntimeError(f"HTTP {resp.status}: {raw[:160]}")
-                return json.loads(raw)
+                return do_http_once(self._get_http_conn(timeout), method, path, data, headers)
             except (http.client.HTTPException, OSError):
                 self._reset_http_conn()
                 if attempt + 1 >= max_tries:
@@ -196,23 +190,16 @@ class Nav2Manager(MappingManagerMixin):
     def ensure_started(self, timeout_s: float = 45.0) -> dict:
         if self._hot_nav_ready(timeout_s):
             return {"success": True, "message": "Nav2 stack active"}
-        running = self.is_running()
-        with self._state_lock:
-            was_mapping = running and self.stack_mode == "mapping"
-        if was_mapping:
-            self.stop_stack()
+        stop_if_mapping(self)
         self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
         self._launch_nav_stack_locked()
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
             if reason == "timeout":
                 self.stop_stack()
-            return {"success": False, "message": (f"Nav2 stack timed out becoming active ({timeout_s:.0f}s)" if reason == "timeout" else "Nav2 stack exited during startup")}
+            return {"success": False, "message": nav2_startup_error_msg(timeout_s, reason)}
         self.sync_keepout_mask()
-        with self._state_lock:
-            self.last_activity_ts = time.monotonic()
-            if self.nav_state == "standby":
-                self.nav_state = "idle"
+        mark_nav_idle(self, time.monotonic())
         return {"success": True, "message": "Nav2 stack active"}
 
     @staticmethod
@@ -296,16 +283,22 @@ class Nav2Manager(MappingManagerMixin):
         msg_low = str(dr.get("message") or "").lower()
         return (not live.get("engaged")) or any(k in msg_low for k in ("tcp", "connection", "disconnected", "engage robot first"))
 
+    def _try_reengage_step(self, r_try: int, cancel_ev):
+        if self._dock_cancelled(cancel_ev):
+            return False
+        if self.engage(keep_stack_on_fail=True).get("success"):
+            return True
+        if r_try < 4 and _wait_or_sleep(cancel_ev, 2.0):
+            return False
+        return None
+
     def _reengage_for_dock(self, cancel_ev) -> bool:
         if _wait_or_sleep(cancel_ev, 1.5):
             return False
         for r_try in range(5):
-            if cancel_ev is not None and cancel_ev.is_set():
-                return False
-            if self.engage(keep_stack_on_fail=True).get("success"):
-                return True
-            if r_try < 4 and _wait_or_sleep(cancel_ev, 2.0):
-                return False
+            res = self._try_reengage_step(r_try, cancel_ev)
+            if res is not None:
+                return res
         return False
 
     def _try_dock_once(self) -> dict:
@@ -325,7 +318,7 @@ class Nav2Manager(MappingManagerMixin):
             if self._dock_cancelled(cancel_ev):
                 return {"success": False, "message": "Cancelled during dock"}
             dr = self._try_dock_once()
-            if dr.get("success") or self._dock_cancelled(cancel_ev) or attempt >= max_disconnect_retries or not self._is_dock_disconnect(dr):
+            if is_dock_retry_stop(dr, self._dock_cancelled(cancel_ev), attempt, max_disconnect_retries, self._is_dock_disconnect):
                 return dr
             self.logger.warning(f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} (attempt {attempt + 1}/{max_disconnect_retries}, msg={dr.get('message')}) — re-engaging...")
             if not self._reengage_for_dock(cancel_ev):

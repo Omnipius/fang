@@ -12,6 +12,15 @@ import numpy as np
 
 from grid_ops import _ndi
 from map_furniture_fit import dilate_8
+from map_polish_helpers import (
+    find_rear_wall_m,
+    finite_grid_tuple,
+    outer_wall_mask,
+    resolve_close_occ_view,
+    resolve_dock_context,
+    shape_matches,
+    strip_thin_keep,
+)
 
 
 def _dilate_4(mask: np.ndarray, steps: int) -> np.ndarray:
@@ -72,15 +81,11 @@ def _load_json_cached(paths: tuple):
 
 def _wall_leg_candidates(raw_occ, nav_free, close_occ, island_mask, thin_keep, res: float):
     cand = np.asarray(raw_occ, dtype=bool) & np.asarray(nav_free, dtype=bool)
-    if thin_keep is not None and getattr(thin_keep, "shape", None) == cand.shape:
-        cand &= ~np.asarray(thin_keep, dtype=bool)
-    if close_occ is None or getattr(close_occ, "shape", None) != cand.shape:
+    strip_thin_keep(cand, thin_keep)
+    if not shape_matches(close_occ, cand.shape):
         return np.zeros_like(cand)
     cand &= np.asarray(close_occ, dtype=bool)
-    has_isl = island_mask is not None and getattr(island_mask, "shape", None) == cand.shape
-    outer_wall = (~nav_free) & (~island_mask) if has_isl else (~nav_free)
-    if has_isl:
-        cand &= ~island_mask
+    outer_wall = outer_wall_mask(nav_free, island_mask, cand)
     return cand & _dilate_4(outer_wall, max(1, int(round(0.04 / res))))
 
 
@@ -160,21 +165,12 @@ def _parse_meta_grid(meta):
         ox, oy = float(orig[0]), float(orig[1])
     except (TypeError, ValueError, IndexError):
         return None
-    return (res, ox, oy) if (math.isfinite(res) and res > 0 and math.isfinite(ox) and math.isfinite(oy)) else None
+    return finite_grid_tuple(res, ox, oy)
 
 
 def _measure_rear_wall_m(nav_arr, meta: dict, pose: tuple):
     grid = _parse_meta_grid(meta) if nav_arr is not None else None
-    if grid is None:
-        return None
-    res, ox, oy = grid
-    h, w = nav_arr.shape
-    for step_m in (0.14 + 0.01 * k for k in range(32)):
-        rr = (h - 1) - int(round((pose[1] - step_m * math.sin(pose[2]) - oy) / res))
-        cc = int(round((pose[0] - step_m * math.cos(pose[2]) - ox) / res))
-        if 0 <= rr < h and 0 <= cc < w and nav_arr[rr, cc] != 254:
-            return step_m
-    return None
+    return find_rear_wall_m(nav_arr, pose, grid) if grid is not None else None
 
 
 def _resolve_rear_m(cal: dict, nav_arr, meta, pose: tuple, rear_wall_m):
@@ -397,17 +393,14 @@ def preserve_dock_bumpout(
     """Restore the charging-dock bump-out and re-open flanking unvisited shadow pockets."""
     if not _dock_arrays_valid(nav_arr, display_arr, raw_arr, meta):
         return False
-    pose = _resolve_dock_pose(meta, dock_pose)
-    if pose is None:
-        return False
-    axis_p = _dock_axis_params(meta, nav_arr.shape, pose)
+    axis_p = resolve_dock_context(meta, nav_arr.shape, dock_pose, _resolve_dock_pose, _dock_axis_params)
     if axis_p is None:
         return False
     horiz, wdir, r_d, c_d, res = axis_p
     nv = _dock_axis_views(nav_arr, horiz)
     dv = _dock_axis_views(display_arr if display_arr is not None else nav_arr, horiz)
     rv = _dock_axis_views(raw_arr, horiz)
-    cv = _dock_axis_views(close_occ if (close_occ is not None and getattr(close_occ, "shape", None) == raw_arr.shape) else None, horiz)
+    cv = resolve_close_occ_view(close_occ, raw_arr.shape, horiz)
     span = _find_dock_tower_span(rv, cv, r_d, c_d, wdir, res)
     if span is None:
         return False
