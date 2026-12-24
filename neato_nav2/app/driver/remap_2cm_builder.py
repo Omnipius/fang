@@ -187,7 +187,7 @@ class Remap2cmBuilder:
     def _search_bounded_2cm(self, rx: float, ry: float, rth: float, lx_r: np.ndarray, ly_r: np.ndarray) -> tuple:
         step = self.res
         deltas = [(a, b) for a in (-step, 0.0, step) for b in (-step, 0.0, step)]
-        results = [self._search_yaw_slice(rx, ry, rth + math.radians(dyaw_d), lx_r, ly_r, deltas, dyaw_d == 0.0) for dyaw_d in (-1.0, 0.0, 1.0)]
+        results = [self._search_yaw_slice(rx, ry, rth + math.radians(dyaw_d), lx_r, ly_r, deltas, dyaw_d == 0) for dyaw_d in (-1, 0, 1)]
         base_sc, best = results[1][1], self._best_yaw_slice(results)
         return best[2] if (best[0] >= base_sc + 0.5) else (rx, ry, rth)
 
