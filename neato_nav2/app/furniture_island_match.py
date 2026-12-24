@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Rigid furniture island pose matching with overlap blocking and hit-stealing guards."""
 
+import itertools
 import math
 
 import numpy as np
@@ -34,18 +35,21 @@ def _min_cleared_for_shift(island: dict) -> int:
     return max(3, int(0.08 * n_bnd), int(0.06 * area))
 
 
+def _is_nonzero_shift(bdr: int, bdc: int, bangle: float) -> bool:
+    return (bdr, bdc) != (0, 0) or abs(bangle) >= 1e-3
+
+
+def _req_fc_for_shift(n_bnd: int, min_fc) -> int:
+    return max(3, int(0.08 * n_bnd)) if min_fc is None else int(min_fc)
+
+
 def _accept_shift(
     bdr: int, bdc: int, bangle: float, gain: float, min_gain: float,
     fc_0: int, n_bnd: int, bnh: int, near_0: int, min_fc: int = None,
 ) -> bool:
-    if (bdr, bdc) == (0, 0) and abs(bangle) < 1e-3:
+    if not _is_nonzero_shift(bdr, bdc, bangle) or gain < float(min_gain):
         return False
-    if gain < float(min_gain):
-        return False
-    req_fc = max(3, int(0.08 * n_bnd)) if min_fc is None else int(min_fc)
-    if fc_0 < req_fc:
-        return False
-    return not (fc_0 < 2 and bnh < near_0 + 5)
+    return fc_0 >= _req_fc_for_shift(n_bnd, min_fc) and not (fc_0 < 2 and bnh < near_0 + 5)
 
 
 def _rotate_rc_cells(cells: np.ndarray, cr: float, cc: float, deg: float, h: int, w: int) -> np.ndarray:
@@ -75,6 +79,15 @@ def _shifted_in_bounds(srs, scs, h: int, w: int, blocked_mask) -> bool:
     return not np.any(blocked_mask[srs, scs])
 
 
+def _pose_score(nh: int, eh: int, fc: int, scale: float, dr: int, dc: int, deg: float) -> float:
+    rot_pen = 4.0 if abs(deg) > 1e-3 else 0.0
+    return (1.5 * nh + 0.5 * eh) * scale - 2.5 * fc - 0.15 * (abs(dr) + abs(dc)) - rot_pen
+
+
+def _bnd_scale(orig_bnd_n: int, cur_bnd_n: int) -> float:
+    return (float(orig_bnd_n) / max(1, cur_bnd_n)) if orig_bnd_n > 0 else 1.0
+
+
 def _eval_island_pose(
     dr: int, dc: int, deg: float, r_cells: np.ndarray, r_bnd: np.ndarray,
     hit_mask, hit_near, free_mask, blocked_mask, min_nh: int, max_fc: int,
@@ -85,12 +98,11 @@ def _eval_island_pose(
     if not _shifted_in_bounds(srs, scs, *hit_mask.shape, blocked_mask) or _open_floor_bnd_blocked(sbr, sbc, open_floor_unhit, len(r_bnd)):
         return None
     fc = int(np.sum(free_mask[srs, scs]))
-    scale = (float(orig_bnd_n) / max(1, len(r_bnd))) if orig_bnd_n > 0 else 1.0
+    scale = _bnd_scale(orig_bnd_n, len(r_bnd))
     nh = int(np.sum(hit_near[sbr, sbc]))
     if fc > max_fc or nh * scale < min_nh:
         return None
-    eh = int(np.sum(hit_mask[sbr, sbc]))
-    score = (1.5 * nh + 0.5 * eh) * scale - 2.5 * fc - 0.15 * (abs(dr) + abs(dc)) - (4.0 if abs(deg) > 1e-3 else 0.0)
+    score = _pose_score(nh, int(np.sum(hit_mask[sbr, sbc])), fc, scale, dr, dc, deg)
     return (dr, dc, deg, score, nh, fc, np.column_stack([srs, scs]), np.column_stack([sbr, sbc]))
 
 
@@ -98,20 +110,29 @@ def _pick_better_cand(cand, best):
     return cand if (cand is not None and (best is None or cand[3] > best[3])) else best
 
 
+def _eval_shift_if_valid(
+    skip_origin: bool, dr: int, dc: int, deg: float, r_cells, r_bnd,
+    hit_mask, hit_near, free_mask, blocked_mask, min_nh: int, max_fc: int, orig_bnd_n: int, open_floor_unhit, best,
+):
+    if skip_origin and dr == 0 and dc == 0:
+        return best
+    cand = _eval_island_pose(
+        dr, dc, deg, r_cells, r_bnd, hit_mask, hit_near, free_mask,
+        blocked_mask, min_nh, max_fc, orig_bnd_n=orig_bnd_n, open_floor_unhit=open_floor_unhit,
+    )
+    return _pick_better_cand(cand, best)
+
+
 def _scan_shift_window(
     r_lo, r_hi, c_lo, c_hi, step, deg, r_cells, r_bnd,
     hit_mask, hit_near, free_mask, blocked_mask, min_nh, max_fc, orig_bnd_n, best=None, open_floor_unhit=None,
 ):
     skip_origin = abs(deg) < 1e-3
-    for dr in range(r_lo, r_hi + 1, step):
-        for dc in range(c_lo, c_hi + 1, step):
-            if skip_origin and dr == 0 and dc == 0:
-                continue
-            cand = _eval_island_pose(
-                dr, dc, deg, r_cells, r_bnd, hit_mask, hit_near, free_mask,
-                blocked_mask, min_nh, max_fc, orig_bnd_n=orig_bnd_n, open_floor_unhit=open_floor_unhit,
-            )
-            best = _pick_better_cand(cand, best)
+    for dr, dc in itertools.product(range(r_lo, r_hi + 1, step), range(c_lo, c_hi + 1, step)):
+        best = _eval_shift_if_valid(
+            skip_origin, dr, dc, deg, r_cells, r_bnd, hit_mask, hit_near, free_mask,
+            blocked_mask, min_nh, max_fc, orig_bnd_n, open_floor_unhit, best,
+        )
     return best
 
 
@@ -162,8 +183,7 @@ def _pick_best_island_cand(angles, cells, orig_bnd, cr, cc, hit_mask, hit_near, 
             deg, cells, orig_bnd, cr, cc, hit_mask, hit_near, free_mask,
             structural_mask, max_shift, min_nh, max_fc, res=res, open_floor_unhit=open_floor_unhit,
         )
-        if cand is not None and cand[3] > best[3]:
-            best = cand
+        best = _pick_better_cand(cand, best)
     return best
 
 
@@ -279,12 +299,16 @@ def _bump_lock_candidate(lock_candidates, locked_islands: dict, entry: dict, min
         lock_candidates[iid] = {"dr": entry["dr"], "dc": entry["dc"], "deg": entry["deg"], "shifted": shifted, "count": cnt}
 
 
+def _clear_lock_candidate(lock_candidates, iid):
+    if lock_candidates is not None:
+        lock_candidates.pop(iid, None)
+
+
 def _maybe_lock_unmoved(island: dict, locked_islands: dict, lock_candidates, hit_near, free_mask, res: float):
     cells, orig_bnd = island["cells"], island["boundary"]
     rs, cs, br, bc = cells[:, 0], cells[:, 1], orig_bnd[:, 0], orig_bnd[:, 1]
     if int(np.sum(free_mask[rs, cs])) >= _min_cleared_for_shift(island):
-        if lock_candidates is not None:
-            lock_candidates.pop(island["id"], None)
+        _clear_lock_candidate(lock_candidates, island["id"])
         return
     # Require live multi-side boundary hits across multiple frames (never static_hit_counts alone).
     if _boundary_hits_multi_side(orig_bnd, hit_near[br, bc], res, min_hits=8, min_frac=0.25):
@@ -295,17 +319,33 @@ def _maybe_lock_unmoved(island: dict, locked_islands: dict, lock_candidates, hit
         _bump_lock_candidate(lock_candidates, locked_islands, entry, min_confirm=3)
 
 
+def _seed_one_island(island: dict, lk, cur_islands_occ, protected, shifted_occ, absorbed, shifted: list, unlocked: list):
+    if lk is None:
+        unlocked.append(island)
+    elif lk.get("shifted"):
+        _apply_shifted_to_state(lk, cur_islands_occ, protected, shifted_occ, absorbed, shifted)
+    else:
+        protected[lk["cells"][:, 0], lk["cells"][:, 1]] = True
+
+
+def _lookup_locked(locked_islands, iid):
+    return locked_islands.get(iid) if locked_islands is not None else None
+
+
 def _seed_locked_islands(islands: list, locked_islands, cur_islands_occ, protected, shifted_occ, absorbed, shifted: list) -> list:
     unlocked = []
     for island in islands:
-        lk = locked_islands.get(island["id"]) if locked_islands is not None else None
-        if lk is None:
-            unlocked.append(island)
-        elif lk.get("shifted"):
-            _apply_shifted_to_state(lk, cur_islands_occ, protected, shifted_occ, absorbed, shifted)
-        else:
-            protected[lk["cells"][:, 0], lk["cells"][:, 1]] = True
+        _seed_one_island(island, _lookup_locked(locked_islands, island["id"]), cur_islands_occ, protected, shifted_occ, absorbed, shifted, unlocked)
     return unlocked
+
+
+def _is_valid_shift_match(dr: int, dc: int, deg: float, new_cells) -> bool:
+    return ((dr, dc) != (0, 0) or abs(deg) > 1e-3) and len(new_cells) > 0
+
+
+def _maybe_lock_shifted(locked_islands, lock_candidates, entry: dict, new_bnd, hit_near, res: float):
+    if locked_islands is not None and _boundary_hits_multi_side(new_bnd, hit_near[new_bnd[:, 0], new_bnd[:, 1]], res, min_hits=10, min_frac=0.28):
+        _bump_lock_candidate(lock_candidates, locked_islands, entry, min_confirm=3)
 
 
 def _record_island_outcome(
@@ -313,15 +353,14 @@ def _record_island_outcome(
     shifted: list, locked_islands, lock_candidates, hit_near, free_mask, res: float,
 ):
     dr, dc, deg, gain, _, _, new_cells, new_bnd = match_res
-    if ((dr, dc) != (0, 0) or abs(deg) > 1e-3) and len(new_cells) > 0:
+    if _is_valid_shift_match(dr, dc, deg, new_cells):
         entry = {
             "id": island["id"], "dr": int(dr), "dc": int(dc), "deg": float(deg),
             "gain": float(gain), "shifted": True, "old_cells": island["cells"],
             "cells": new_cells, "boundary": new_bnd,
         }
         _apply_shifted_to_state(entry, cur_islands_occ, protected, shifted_occ, absorbed, shifted)
-        if locked_islands is not None and _boundary_hits_multi_side(new_bnd, hit_near[new_bnd[:, 0], new_bnd[:, 1]], res, min_hits=10, min_frac=0.28):
-            _bump_lock_candidate(lock_candidates, locked_islands, entry, min_confirm=3)
+        _maybe_lock_shifted(locked_islands, lock_candidates, entry, new_bnd, hit_near, res)
         return
     protected[island["cells"][:, 0], island["cells"][:, 1]] = True
     if locked_islands is not None:

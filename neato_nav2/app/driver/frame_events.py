@@ -5,42 +5,62 @@
 import time
 
 
+def _pose_triple(pose):
+    if pose and len(pose) >= 3:
+        return (float(pose[0]), float(pose[1]), float(pose[2]))
+    return None
+
+
+def _bump_lead_from_times(lf_ts: float, rf_ts: float) -> tuple:
+    dt_ms = abs(lf_ts - rf_ts) * 1000.0
+    if dt_ms < 5.0:
+        return 0, 0.0
+    return (2 if lf_ts < rf_ts else 4), dt_ms
+
+
+def _try_parse_lead_pair(parts: list) -> tuple:
+    try:
+        return int(parts[2]), float(parts[3])
+    except ValueError:
+        return 0, None
+
+
+def _is_int_token(tok: str) -> bool:
+    return tok.lstrip("-").isdigit()
+
+
 class FrameEventsMixin:
     def _compute_bump_diff_from_onsets(self):
         lf_ts = float(getattr(self, "_lfront_onset_ts", 0.0) or 0.0)
         rf_ts = float(getattr(self, "_rfront_onset_ts", 0.0) or 0.0)
-        if lf_ts <= 0.0 or rf_ts <= 0.0:
-            return 0, 0.0
-        dt_ms = abs(lf_ts - rf_ts) * 1000.0
-        return (2 if lf_ts < rf_ts else 4, dt_ms) if dt_ms >= 5.0 else (0, 0.0)
+        return (0, 0.0) if (lf_ts <= 0.0 or rf_ts <= 0.0) else _bump_lead_from_times(lf_ts, rf_ts)
 
     def _record_recent_bump(self, bmask_ev: int):
         self._last_bump_ts = time.monotonic()
         low_mask = bmask_ev & 15
-        if low_mask and getattr(self, "busy_maneuver", None) != "dock_backup":
-            self._recent_bump_mask = low_mask
-            self._recent_bump_ts = self._last_bump_ts
-            pose = getattr(self, "amcl_pose", None)
-            self._recent_bump_pose = (float(pose[0]), float(pose[1]), float(pose[2])) if pose and len(pose) >= 3 else None
+        if not low_mask or getattr(self, "busy_maneuver", None) == "dock_backup":
+            return
+        self._recent_bump_mask = low_mask
+        self._recent_bump_ts = self._last_bump_ts
+        self._recent_bump_pose = _pose_triple(getattr(self, "amcl_pose", None))
 
     def _parse_bump_lead(self, parts: list, bmask_ev: int) -> tuple:
         if len(parts) >= 4:
-            try:
-                return int(parts[2]), float(parts[3])
-            except ValueError:
-                return 0, None
-        if (bmask_ev & 6) == 6:
+            return _try_parse_lead_pair(parts)
+        front_bits = bmask_ev & 6
+        if front_bits == 6:
             return self._compute_bump_diff_from_onsets()
-        return (bmask_ev & 6, None) if (bmask_ev & 6) in (2, 4) else (0, None)
+        return (front_bits, None) if front_bits in (2, 4) else (0, None)
+
+    def _bumper_mask_from_state(self) -> int:
+        b = getattr(self, "bumpers", None) or {}
+        bits = (("LSIDE", 1), ("LFRONT", 2), ("RFRONT", 4), ("RSIDE", 8), ("LLDS", 16), ("RLDS", 32))
+        return sum(bit for name, bit in bits if b.get(name))
 
     def _handle_bumper_event(self, ev: str):
         parts = ev.split()
-        if len(parts) >= 2 and parts[1].lstrip("-").isdigit():
-            self.last_bump_event_mask = int(parts[1])
-        else:
-            b = getattr(self, "bumpers", None) or {}
-            bits = (("LSIDE", 1), ("LFRONT", 2), ("RFRONT", 4), ("RSIDE", 8), ("LLDS", 16), ("RLDS", 32))
-            self.last_bump_event_mask = sum(bit for name, bit in bits if b.get(name))
+        has_mask = len(parts) >= 2 and _is_int_token(parts[1])
+        self.last_bump_event_mask = int(parts[1]) if has_mask else self._bumper_mask_from_state()
         bmask_ev = int(getattr(self, "last_bump_event_mask", 0) or 0)
         self.last_bump_lead_bit, self.last_bump_diff_ms = self._parse_bump_lead(parts, bmask_ev)
         self._record_recent_bump(bmask_ev)
@@ -48,34 +68,36 @@ class FrameEventsMixin:
         self.move_done_ev.set()
         self._notify_motion()
 
+    def _on_dock_ev(self, ev: str):
+        self.dock_result = ev
+        self.dock_ev.set()
+        self._notify_motion()
+
+    def _on_reached_ev(self, _ev: str):
+        self.active_nav_path = []
+        self.reached_ev.set()
+        self._notify_motion()
+
+    def _signal_event_attr(self, attr: str):
+        getattr(self, attr).set()
+        self._notify_motion()
+
     def _handle_simple_event(self, ev: str) -> bool:
-        if ev in ("DOCKED", "DOCK_MISS", "DOCK_REAR_BUMP"):
-            self.dock_result = ev
-            self.dock_ev.set()
-            self._notify_motion()
-            return True
-        if ev == "REACHED":
-            self.active_nav_path = []
-            self.reached_ev.set()
-            self._notify_motion()
-            return True
-        if ev == "MOVE_DONE":
-            self.move_done_ev.set()
-            self._notify_motion()
-            return True
-        if ev == "ROTATE_DONE":
-            self.rotate_done_ev.set()
-            self._notify_motion()
-            return True
-        if ev == "EDGE_DONE":
-            self.edge_done_ev.set()
-            self._notify_motion()
-            return True
-        if ev == "OBSTACLE":
-            self.obstacle_ev.set()
-            self._notify_motion()
-            return True
-        return self._handle_fault_or_misc_event(ev)
+        simple = {
+            "DOCKED": lambda: self._on_dock_ev(ev),
+            "DOCK_MISS": lambda: self._on_dock_ev(ev),
+            "DOCK_REAR_BUMP": lambda: self._on_dock_ev(ev),
+            "REACHED": lambda: self._on_reached_ev(ev),
+            "MOVE_DONE": lambda: self._signal_event_attr("move_done_ev"),
+            "ROTATE_DONE": lambda: self._signal_event_attr("rotate_done_ev"),
+            "EDGE_DONE": lambda: self._signal_event_attr("edge_done_ev"),
+            "OBSTACLE": lambda: self._signal_event_attr("obstacle_ev"),
+        }
+        fn = simple.get(ev)
+        if fn is None:
+            return self._handle_fault_or_misc_event(ev)
+        fn()
+        return True
 
     def _handle_fault_or_misc_event(self, ev: str) -> bool:
         if ev == "WHEEL_SNAG":
@@ -102,15 +124,19 @@ class FrameEventsMixin:
         fn()
         return True
 
+    def _safe_record_rear_obstacle(self):
+        if not hasattr(self, "_record_rear_obstacle"):
+            return
+        try:
+            self._record_rear_obstacle()
+        except Exception:
+            pass
+
     def _on_rear_collision_ev(self):
         now_m = time.monotonic()
         self._last_rear_collision_ts = now_m
         self._rear_clear_until_ts = now_m + 1.5
-        if hasattr(self, "_record_rear_obstacle"):
-            try:
-                self._record_rear_obstacle()
-            except Exception:
-                pass
+        self._safe_record_rear_obstacle()
         self.get_logger().warning("Rear wheel-drop while backing cleared by driving forward")
         self.move_done_ev.set()
         self._notify_motion()
@@ -141,43 +167,61 @@ class FrameEventsMixin:
             self.lds_stalled_ev.set()
         self.get_logger().warning("[LDS_STALLED] ESP32 reported LDS rotation stalled -> awaiting LDS restart")
 
+    def _on_uart_fault_ev(self, ev: str):
+        self.uart_fault_active = True
+        self.uart_recovered_ev.clear()
+        self.uart_fault_ev.set()
+        self.get_logger().warning(f"[UART_FAULT] ESP32 bridge reported mainboard UART fault ({ev})")
+
+    def _on_uart_retry_ev(self):
+        self.uart_fault_active = True
+        self.get_logger().info("[UART_RETRY] ESP32 bridge attempting in-band UART resync")
+
+    def _on_uart_recovered_ev(self):
+        self.uart_fault_active = False
+        self.uart_dead_ev.clear()
+        self.uart_fault_ev.clear()
+        self.uart_recovered_ev.set()
+        self.uart_recoveries += 1
+        self.get_logger().info(f"[UART_RECOVERED] ESP32 bridge resynced mainboard UART (total={self.uart_recoveries})")
+
+    def _on_uart_dead_ev(self):
+        self.uart_fault_active = True
+        self.uart_dead_ev.set()
+        self.uart_fault_ev.set()
+        self.get_logger().error("[UART_DEAD] ESP32 bridge exhausted in-band UART retries")
+
     def _handle_uart_event(self, ev: str) -> bool:
-        if ev == "UART_FAULT" or ev.startswith("UART_FAULT "):
-            self.uart_fault_active = True
-            self.uart_recovered_ev.clear()
-            self.uart_fault_ev.set()
-            self.get_logger().warning(f"[UART_FAULT] ESP32 bridge reported mainboard UART fault ({ev})")
-            return True
-        if ev == "UART_RETRY":
-            self.uart_fault_active = True
-            self.get_logger().info("[UART_RETRY] ESP32 bridge attempting in-band UART resync")
-            return True
-        if ev == "UART_RECOVERED":
-            self.uart_fault_active = False
-            self.uart_dead_ev.clear()
-            self.uart_fault_ev.clear()
-            self.uart_recovered_ev.set()
-            self.uart_recoveries += 1
-            self.get_logger().info(f"[UART_RECOVERED] ESP32 bridge resynced mainboard UART (total={self.uart_recoveries})")
-            return True
-        if ev == "UART_DEAD":
-            self.uart_fault_active = True
-            self.uart_dead_ev.set()
-            self.uart_fault_ev.set()
-            self.get_logger().error("[UART_DEAD] ESP32 bridge exhausted in-band UART retries")
-            return True
-        return False
+        key = "UART_FAULT" if ev.startswith("UART_FAULT ") else ev
+        handlers = {
+            "UART_FAULT": lambda: self._on_uart_fault_ev(ev),
+            "UART_RETRY": self._on_uart_retry_ev,
+            "UART_RECOVERED": self._on_uart_recovered_ev,
+            "UART_DEAD": self._on_uart_dead_ev,
+        }
+        fn = handlers.get(key)
+        if fn is None:
+            return False
+        fn()
+        return True
+
+    def _handle_side_graze_ev(self, ev: str):
+        parts = ev.split()
+        gmask = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        self.get_logger().info(f"[SIDE_GRAZE] Smooth onboard side deflection (mask={gmask})")
+
+    def _handle_lds_source_ev(self, ev: str):
+        src = ev.split(None, 1)[1].strip()
+        if not src:
+            return
+        self.lds_source = src
+        self.get_logger().info(f"[LDS_SOURCE] Active LIDAR source: {self.lds_source}")
 
     def _handle_meta_event(self, ev: str):
         if ev.startswith("SIDE_GRAZE"):
-            parts = ev.split()
-            gmask = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-            self.get_logger().info(f"[SIDE_GRAZE] Smooth onboard side deflection (mask={gmask})")
+            self._handle_side_graze_ev(ev)
         elif ev.startswith("LDS_SOURCE "):
-            src = ev.split(None, 1)[1].strip()
-            if src:
-                self.lds_source = src
-                self.get_logger().info(f"[LDS_SOURCE] Active LIDAR source: {self.lds_source}")
+            self._handle_lds_source_ev(ev)
 
     def _dispatch_event_frame(self, ev: str):
         self.last_event = ev

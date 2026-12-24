@@ -17,6 +17,42 @@ from std_msgs.msg import String
 from driver.geom_utils import dist_to_poly_edges, point_in_poly, quat_to_yaw, wrap_angle, yaw_to_quat
 
 
+def _map_origin_pair(smap: dict) -> tuple:
+    return smap.get("ox", smap.get("origin_x")), smap.get("oy", smap.get("origin_y"))
+
+
+def _has_map_dims(smap: dict) -> bool:
+    return all(k in smap for k in ("w", "h", "res"))
+
+
+def _ray_xy_if_valid(ranges: list, deg: int, tx_s: float, ty_s: float, ath: float):
+    r = ranges[deg]
+    if not (0.16 <= r <= 5.05):
+        return None
+    ang = ath + math.radians(deg)
+    return [round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)]
+
+
+def _extract_state_id(fut) -> int:
+    try:
+        r = fut.result()
+        return int(r.current_state.id) if r is not None else 0
+    except Exception:
+        return 0
+
+
+def _interpret_load_mask_result(ev, fut) -> tuple:
+    if not (ev.wait(timeout=6.0) and fut.result() is not None):
+        return False, -1, "filter_mask_server/load_map timed out"
+    code = int(fut.result().result)
+    ok = code == 0
+    return ok, code, ("KeepoutFilter synced" if ok else f"load_map returned result={code}")
+
+
+def _pick_axis(val, fallback: float) -> float:
+    return float(fallback if val is None else val)
+
+
 def _get_tf_message_cls():
     global _TF_MSG_CLS
     if _TF_MSG_CLS is None:
@@ -108,10 +144,10 @@ class OdometryTfMixin:
 
     @staticmethod
     def _static_map_bounds(smap):
-        if not isinstance(smap, dict):
+        if not isinstance(smap, dict) or not _has_map_dims(smap):
             return None
-        ox, oy = smap.get("ox", smap.get("origin_x")), smap.get("oy", smap.get("origin_y"))
-        if ox is None or oy is None or not all(k in smap for k in ("w", "h", "res")):
+        ox, oy = _map_origin_pair(smap)
+        if ox is None or oy is None:
             return None
         ox_f, oy_f, res = float(ox), float(oy), float(smap["res"])
         return (ox_f - 1.0, ox_f + float(smap["w"]) * res + 1.0, oy_f - 1.0, oy_f + float(smap["h"]) * res + 1.0)
@@ -136,11 +172,15 @@ class OdometryTfMixin:
         if (self.engaged or self.passive_mapping) and self._pose_in_static_bounds(mx, my):
             self.last_known_amcl = list(self.amcl_pose)
 
+    def _idle_odom_skip(self) -> bool:
+        if self.engaged or self.passive_mapping:
+            return False
+        self._odom_idle_div += 1
+        return self._odom_idle_div < 20
+
     def publish_odom(self):
-        if not (self.engaged or self.passive_mapping):
-            self._odom_idle_div += 1
-            if self._odom_idle_div < 20:
-                return
+        if self._idle_odom_skip():
+            return
         self._odom_idle_div = 0
         now = self._broadcast_odom_tf()
         ox, oy, oth, vx_s, vth_s = self._get_odom_snapshot()
@@ -201,12 +241,15 @@ class OdometryTfMixin:
             self._send_tf_if_auto(*tf)
         self.publish_status()
 
+    def _keepalive_if_auto(self):
+        if self.auto_mode and self.sock:
+            self._send_line("#KEEPALIVE")
+
     def _sync_active_tf_tick(self):
         try:
             self._send_tf_if_auto(*self._sync_tf_from_buffer())
         except Exception:
-            if self.auto_mode and self.sock:
-                self._send_line("#KEEPALIVE")
+            self._keepalive_if_auto()
         self.publish_status()
 
     def tf_sync_and_idle_tick(self):
@@ -218,6 +261,15 @@ class OdometryTfMixin:
             self._sync_idle_tick()
             return
         self._sync_active_tf_tick()
+
+    def _scan_age_s(self) -> float:
+        return round(time.monotonic() - self._last_scan_ts, 1) if self._last_scan_ts > 0 else -1.0
+
+    def _live_map_meta_dict(self):
+        remap = getattr(self, "_remap_2cm", None)
+        if self.mode == "mapping" and remap is not None and hasattr(remap, "export_live_meta"):
+            return remap.export_live_meta()
+        return None
 
     def get_status_dict(self) -> dict:
         return {
@@ -235,7 +287,7 @@ class OdometryTfMixin:
             "ext_pwr": self.ext_pwr, "vext_v": round(self.vext_v, 2),
             "valid_rays": self.valid_rays, "lds_hz": self.lds_hz,
             "lds_source": getattr(self, "lds_source", "unknown"),
-            "scan_age_s": round(time.monotonic() - self._last_scan_ts, 1) if self._last_scan_ts > 0 else -1.0,
+            "scan_age_s": self._scan_age_s(),
             "vacuum_on": self.vacuum_on, "brush_on": self.brush_on,
             "vac_rpm": self.vac_rpm, "brush_rpm": self.brush_rpm,
             "wall_sensor_mm": round(self.wall_sensor_mm, 1),
@@ -251,7 +303,7 @@ class OdometryTfMixin:
             "live_env_added_cells": int(getattr(self, "_live_env_added_cells", 0)),
             "live_env_cleared_cells": int(getattr(self, "_live_env_cleared_cells", 0)),
             "active_nav_path": list(getattr(self, "active_nav_path", [])),
-            "live_map_meta": self._remap_2cm.export_live_meta() if (self.mode == "mapping" and getattr(self, "_remap_2cm", None) is not None and hasattr(self._remap_2cm, "export_live_meta")) else None,
+            "live_map_meta": self._live_map_meta_dict(),
         }
 
     def publish_status(self):
@@ -264,38 +316,39 @@ class OdometryTfMixin:
         kin = getattr(self, "kinematics", None) or {}
         return (float(kin.get("laser_x_offset", -0.0929)), float(kin.get("laser_y_offset", -0.0007)))
 
+    def _effective_scan_odom(self, scan_odom) -> tuple:
+        sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
+        if self.mode != "mapping":
+            return sox, soy, soth
+        return self._compose_slam_odom(sox, soy, soth, self._get_odom_and_slam_offset()[3])
+
     def _reproject_last_scan(self, x: float, y: float, yaw: float, new_tx: float, new_ty: float, new_tyaw: float):
         scan_odom = getattr(self, "_last_scan_odom", None)
         if scan_odom is None:
             self.latest_scan_xy = []
             return
         ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
-        sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])
-        if self.mode == "mapping":
-            slam_off = self._get_odom_and_slam_offset()[3]
-            sox, soy, soth = self._compose_slam_odom(sox, soy, soth, slam_off)
+        sox, soy, soth = self._effective_scan_odom(scan_odom)
         ax, ay = new_tx + ct * sox - st * soy, new_ty + st * sox + ct * soy
         ath = wrap_angle(new_tyaw + soth)
         lx_off, ly_off = self._laser_offset()
         ca_s, sa_s = math.cos(ath), math.sin(ath)
         tx_s, ty_s = ax + ca_s * lx_off - sa_s * ly_off, ay + sa_s * lx_off + ca_s * ly_off
         ranges = list(self.last_ranges)
-        scan_xy = []
-        for deg in range(0, 360, 3):
-            r = ranges[deg]
-            if 0.16 <= r <= 5.05:
-                ang = ath + math.radians(deg)
-                scan_xy.append([round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)])
-        self.latest_scan_xy = scan_xy
+        pts = map(lambda deg: _ray_xy_if_valid(ranges, deg, tx_s, ty_s, ath), range(0, 360, 3))
+        self.latest_scan_xy = list(filter(None, pts))
+
+    def _default_odom_triple(self) -> tuple:
+        with self._tf_lock:
+            raw_ox, raw_oy, raw_oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
+            slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+        return self._effective_tf_odom(raw_ox, raw_oy, raw_oth, slam_off)
 
     def _resolve_tf_odom_triple(self, ox, oy, oth) -> tuple:
         if ox is not None and oy is not None and oth is not None:
             return float(ox), float(oy), float(oth)
-        with self._tf_lock:
-            raw_ox, raw_oy, raw_oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
-            slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
-        eff_ox, eff_oy, eff_oth = self._effective_tf_odom(raw_ox, raw_oy, raw_oth, slam_off)
-        return (eff_ox if ox is None else float(ox), eff_oy if oy is None else float(oy), eff_oth if oth is None else float(oth))
+        eff_ox, eff_oy, eff_oth = self._default_odom_triple()
+        return (_pick_axis(ox, eff_ox), _pick_axis(oy, eff_oy), _pick_axis(oth, eff_oth))
 
     def _set_map_pose(
         self, x: float, y: float, yaw: float,
@@ -328,52 +381,48 @@ class OdometryTfMixin:
         self._set_map_pose(x, y, yaw)
         return {"success": True, "message": f"Pose set to ({float(x):.2f}, {float(y):.2f}, {float(yaw):.2f})"}
 
+    def _call_load_mask_sync(self, yaml_path: str) -> tuple:
+        req = LoadMap.Request()
+        req.map_url = str(yaml_path)
+        fut = self.cli_load_mask.call_async(req)
+        ev = threading.Event()
+        fut.add_done_callback(lambda _: ev.set())
+        return _interpret_load_mask_result(ev, fut)
+
     def reload_keepout_mask(self, yaml_path: str = "/data/maps/keepout_mask.yaml") -> dict:
-        ok, result_code, msg_txt = False, -1, "filter_mask_server unavailable"
-        if self.cli_load_mask.wait_for_service(timeout_sec=3.0):
-            req = LoadMap.Request()
-            req.map_url = str(yaml_path)
-            fut = self.cli_load_mask.call_async(req)
-            ev = threading.Event()
-            fut.add_done_callback(lambda _: ev.set())
-            if ev.wait(timeout=6.0) and fut.result() is not None:
-                result_code = int(fut.result().result)
-                ok = (result_code == 0)
-                msg_txt = "KeepoutFilter synced" if ok else f"load_map returned result={result_code}"
-            else:
-                msg_txt = "filter_mask_server/load_map timed out"
+        ok, result_code, msg_txt = (
+            self._call_load_mask_sync(yaml_path)
+            if self.cli_load_mask.wait_for_service(timeout_sec=3.0)
+            else (False, -1, "filter_mask_server unavailable")
+        )
         self.keepout_sync_ok = ok
         self.keepout_sync_msg = msg_txt
         return {"nav2_reload_ok": ok, "result": result_code, "message": msg_txt}
+
+    def _query_slam_state_id(self) -> int:
+        if not self.cli_slam_state.service_is_ready():
+            return 0
+        ev, holder = threading.Event(), {"id": 0}
+        fut = self.cli_slam_state.call_async(GetState.Request())
+        fut.add_done_callback(lambda f: (holder.__setitem__("id", _extract_state_id(f)), ev.set()))
+        ev.wait(timeout=2.0)
+        return holder["id"]
 
     def is_slam_active(self) -> bool:
         if getattr(self, "_remap_2cm", None) is not None:
             return True
         try:
-            if not self.cli_slam_state.service_is_ready():
-                return False
-            ev, holder = threading.Event(), {"id": 0}
-            fut = self.cli_slam_state.call_async(GetState.Request())
-
-            def _done(f):
-                try:
-                    r = f.result()
-                    if r is not None:
-                        holder["id"] = int(r.current_state.id)
-                except Exception:
-                    pass
-                ev.set()
-
-            fut.add_done_callback(_done)
-            ev.wait(timeout=2.0)
-            return holder["id"] == 3
+            return self._query_slam_state_id() == 3
         except Exception:
             return False
+
+    def _nav2_base_ready(self) -> bool:
+        return bool(self.plan_client.server_is_ready() and self.cli_load_mask.service_is_ready() and self._init_pose_sent)
 
     def is_nav2_ready(self) -> bool:
         if self.mode == "mapping":
             return self.is_slam_active()
-        base_ok = bool(self.plan_client.server_is_ready() and self.cli_load_mask.service_is_ready() and self._init_pose_sent)
+        base_ok = self._nav2_base_ready()
         return (base_ok and self.is_slam_active()) if getattr(self, "parallel_slam", False) else base_ok
 
     def on_map(self, msg: OccupancyGrid):
@@ -381,10 +430,14 @@ class OdometryTfMixin:
             self.latest_map = msg
             self.latest_map_ts = time.monotonic()
 
+    def _cmd_vel_conn_ok(self) -> bool:
+        return bool(self.engaged and self.auto_mode and self.sock)
+
+    def _goal_thread_alive(self) -> bool:
+        return bool(self.goal_thread and self.goal_thread.is_alive())
+
     def on_cmd_vel(self, msg: Twist):
-        if not self.engaged or not self.auto_mode or not self.sock:
-            return
-        if self.busy_maneuver or (self.goal_thread and self.goal_thread.is_alive()):
+        if not self._cmd_vel_conn_ok() or self.busy_maneuver or self._goal_thread_alive():
             return
         v = max(-0.22, min(0.22, float(msg.linear.x)))
         w = max(-0.75, min(0.75, float(msg.angular.z)))

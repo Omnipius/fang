@@ -10,17 +10,24 @@ import time
 import numpy as np
 
 from driver.auto_calibrator_helpers import (
+    append_spin_step,
     apply_right_wall_ir,
     arc_vals,
     assign_validated_kin,
     back_off_for_spin,
     back_off_front_wall,
     back_off_rear_wall,
+    bumper_dict_to_bits,
     compute_odom_scale,
     copy_spin_fields,
     corner_split_ready,
+    driver_ready_for_cal,
     finite_col,
+    flush_run_if_long,
     front_bumper_hit,
+    imu_moving,
+    ir_fit_from_arrays,
+    ir_pair_arrays,
     median_clamped,
     odom_check_ready,
     ranges_short,
@@ -29,6 +36,10 @@ from driver.auto_calibrator_helpers import (
     run_fit_pts,
     run_side_and_rear_cal,
     run_step_continues,
+    run_to_xy_pts,
+    safe_driver_log,
+    stop_driver_motion,
+    valid_ir_pair,
     valid_range_in,
     wait_fresh_scan,
     wall_cands_from_run,
@@ -53,21 +64,22 @@ def _merge_wrap_run(runs: list) -> list:
     return runs
 
 
-def _flush_run(runs: list, cur: list):
-    if len(cur) >= 12: runs.append(cur)
+def _step_segment_run(runs: list, cur: list, d: int, r: float, min_dist_m: float, max_dist_m: float) -> list:
+    ok = valid_range_in(r, min_dist_m, max_dist_m)
+    if run_step_continues(cur, r, ok):
+        cur.append((d, r))
+        return cur
+    flush_run_if_long(runs, cur)
+    return [(d, r)] if ok else []
+
 
 def _segment_runs(ranges: list, min_dist_m: float, max_dist_m: float) -> list:
     runs, cur = [], []
     for d in range(min(360, len(ranges))):
-        r = float(ranges[d])
-        ok = valid_range_in(r, min_dist_m, max_dist_m)
-        if run_step_continues(cur, r, ok):
-            cur.append((d, r))
-            continue
-        _flush_run(runs, cur)
-        cur = [(d, r)] if ok else []
-    _flush_run(runs, cur)
+        cur = _step_segment_run(runs, cur, d, float(ranges[d]), min_dist_m, max_dist_m)
+    flush_run_if_long(runs, cur)
     return _merge_wrap_run(runs)
+
 
 def _corner_turn_deg(pts: list, i: int, step: int) -> float:
     v1x, v1y = pts[i][0] - pts[i - step][0], pts[i][1] - pts[i - step][1]
@@ -75,14 +87,20 @@ def _corner_turn_deg(pts: list, i: int, step: int) -> float:
     l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
     return math.degrees(math.acos(max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2))))) if (l1 > 1e-4 and l2 > 1e-4) else 0.0
 
+
+def _split_corner_step(run: list, pts: list, segs: list, i: int, start: int, step: int, max_turn_deg: float) -> int:
+    if not corner_split_ready(pts, i, start, step, max_turn_deg, _corner_turn_deg):
+        return start
+    segs.append(run[start:i])
+    return i
+
+
 def _split_corners(run: list, step: int = 4, max_turn_deg: float = 22.0) -> list:
     if len(run) < 16: return [run]
-    pts, segs, start = [(r * math.cos(math.radians(d)), r * math.sin(math.radians(d))) for d, r in run], [], 0
+    pts, segs, start = run_to_xy_pts(run), [], 0
     for i in range(step, len(pts) - step):
-        if corner_split_ready(pts, i, start, step, max_turn_deg, _corner_turn_deg):
-            segs.append(run[start:i])
-            start = i
-    if len(run) - start >= 12: segs.append(run[start:])
+        start = _split_corner_step(run, pts, segs, i, start, step, max_turn_deg)
+    flush_run_if_long(segs, run[start:])
     return segs
 
 
@@ -131,7 +149,7 @@ def compute_imu_zero_bias(samples: list) -> tuple:
 
 
 def _valid_ir_pairs(samples: list, d_half_w_mm: float) -> list:
-    return [(float(lds) - float(d_half_w_mm), float(ir)) for lds, ir in (samples or []) if math.isfinite(lds) and math.isfinite(ir) and 0.0 < ir < 240.0]
+    return [(float(lds) - float(d_half_w_mm), float(ir)) for lds, ir in (samples or []) if valid_ir_pair(lds, ir)]
 
 
 def solve_ir_linear_fit(samples: list, d_half_w_mm: float) -> dict:
@@ -139,11 +157,7 @@ def solve_ir_linear_fit(samples: list, d_half_w_mm: float) -> dict:
     valid = _valid_ir_pairs(samples, d_half_w_mm)
     if not valid:
         return {"ir_scale": 1.0, "wall_sensor_zero_mm": 0.0}
-    xs, ys = np.asarray([p[0] for p in valid], dtype=np.float64), np.asarray([p[1] for p in valid], dtype=np.float64)
-    if xs.size < 2 or float(np.ptp(xs)) < 15.0:
-        return {"ir_scale": 1.0, "wall_sensor_zero_mm": round(float(np.clip(np.median(ys - xs), -40.0, 120.0)), 2)}
-    slope, intercept = np.polyfit(xs, ys, 1)
-    return {"ir_scale": round(float(np.clip(slope, 0.5, 1.5)), 4), "wall_sensor_zero_mm": round(float(np.clip(intercept, -40.0, 120.0)), 2)}
+    return ir_fit_from_arrays(*ir_pair_arrays(valid))
 
 
 def compute_linear_odom_scale(d_odom_m: float, d_lidar_m: float) -> float:
@@ -195,30 +209,9 @@ def _arc_min(ranges: list, lo_deg: int, hi_deg: int) -> float:
     return min(vals) if vals else 0.0
 
 
-def _driver_ready_for_cal(driver) -> tuple:
-    if not (getattr(driver, "engaged", False) and getattr(driver, "auto_mode", False) and getattr(driver, "sock", None)):
-        return False, "Engage robot first"
-    if getattr(driver, "wheel_drops", False):
-        return False, "Wheel drop active"
-    return True, ""
-
-
 def _log(driver, msg: str):
     if hasattr(driver, "get_logger"):
-        try:
-            driver.get_logger().info(f"[AUTO_CAL] {msg}")
-        except Exception:
-            pass
-
-
-def _bumper_dict_to_bits(bumpers: dict) -> dict:
-    b = bumpers or {}
-    return {
-        "LFRONTBIT": int(bool(b.get("LFRONT"))),
-        "RFRONTBIT": int(bool(b.get("RFRONT"))),
-        "LSIDEBIT": int(bool(b.get("LSIDE"))),
-        "RSIDEBIT": int(bool(b.get("RSIDE"))),
-    }
+        safe_driver_log(driver, msg)
 
 
 class AutoCalibrator:
@@ -251,16 +244,8 @@ class AutoCalibrator:
         with self._lock:
             self._stop_ev.set()
             drv = self._driver
-        if drv is None:
-            return
-        cancel_ev = getattr(drv, "goal_cancel_ev", None)
-        if cancel_ev is not None:
-            cancel_ev.set()
-        if getattr(drv, "sock", None) is not None and hasattr(drv, "_send_line"):
-            try:
-                drv._send_line("#STOP_WHEELS")
-            except Exception:
-                pass
+        if drv is not None:
+            stop_driver_motion(drv)
 
     def start(self, driver):
         with self._lock:
@@ -284,17 +269,24 @@ class AutoCalibrator:
         cancelled = bool(cancel_ev is not None and cancel_ev.is_set())
         return self._stop_ev.is_set() or cancelled or not getattr(driver, "engaged", False) or bool(getattr(driver, "wheel_drops", False))
 
+    def _collect_imu_sample(self, driver, samples: list) -> bool:
+        if self._aborted(driver):
+            return False
+        samples.append((float(getattr(driver, "tilt_pitch_deg", 0.0)), float(getattr(driver, "tilt_roll_deg", 0.0))))
+        time.sleep(0.05)
+        return True
+
     def _phase0_imu_zero(self, driver):
         self._set_state("imu_zero", "Zeroing stationary IMU level bias")
-        if abs(float(getattr(driver, "vx", 0.0))) >= 0.015 or abs(float(getattr(driver, "vth", 0.0))) >= 0.025:
+        if imu_moving(driver):
             _log(driver, "Phase 0 IMU skipped: robot moving")
             return None
-        samples = []
-        for _ in range(15):
-            if self._aborted(driver):
-                return None
-            samples.append((float(getattr(driver, "tilt_pitch_deg", 0.0)), float(getattr(driver, "tilt_roll_deg", 0.0))))
-            time.sleep(0.05)
+        samples, ok, idx = [], True, 0
+        while ok and idx < 15:
+            ok = self._collect_imu_sample(driver, samples)
+            idx += 1
+        if not ok:
+            return None
         bias = compute_imu_zero_bias(samples)
         _log(driver, f"Phase 0 IMU zero bias: pitch={bias[0]:+.3f}deg roll={bias[1]:+.3f}deg")
         return bias
@@ -313,17 +305,23 @@ class AutoCalibrator:
         dth = wrap_angle(now_th - prev_th)
         return (None, prev_th) if abs(dth) < 0.20 else (dth, now_th)
 
+    def _step_spin_collect(self, driver, i: int, prev_th: float, cum_th: float, wb_mm: float, steps: list):
+        if self._aborted(driver):
+            return None, prev_th
+        dth, new_th = self._advance_spin_step(driver, prev_th) if i > 0 else (0.0, prev_th)
+        if dth is None:
+            return None, prev_th
+        new_cum = cum_th + dth
+        append_spin_step(steps, i, new_cum, wb_mm, _ranges_to_lds_pts(getattr(driver, "last_ranges", [])))
+        return new_cum, new_th
+
     def _collect_and_solve_spin(self, driver, base: dict) -> dict:
         steps, cum_th, prev_th = [], 0.0, float(getattr(driver, "odom_th", 0.0))
-        wb_mm = float(base.get("wheel_base_m", 0.2555)) * 1000.0
-        for i in range(13):
-            if self._aborted(driver): return {}
-            if i > 0:
-                dth, prev_th = self._advance_spin_step(driver, prev_th)
-                if dth is None: return {}
-                cum_th += dth
-            d_mm = int(round(cum_th * 0.5 * wb_mm))
-            steps.append({"step": i, "left_mm": -d_mm, "right_mm": d_mm, "scan": _ranges_to_lds_pts(getattr(driver, "last_ranges", []))})
+        wb_mm, i = float(base.get("wheel_base_m", 0.2555)) * 1000.0, 0
+        while cum_th is not None and i < 13:
+            cum_th, prev_th = self._step_spin_collect(driver, i, prev_th, cum_th, wb_mm, steps)
+            i += 1
+        if cum_th is None: return {}
         res = solve_spin_kinematics(steps, turret_to_front_mm=float(base["turret_to_front_m"]) * 1000.0, turret_to_rear_mm=float(base["turret_to_rear_m"]) * 1000.0, d_half_w_mm=float(base["d_half_w"]) * 1000.0)
         rms = float(res.get("rms_residual_mm", 999.0))
         _log(driver, f"Phase 1 spin solve: wb={res.get('wheel_base_m')}m lx={res.get('laser_x_offset')}m ly={res.get('laser_y_offset')}m cw={res.get('lds_is_cw')} rms={rms:.2f}mm")
@@ -333,7 +331,7 @@ class AutoCalibrator:
         if hasattr(driver, "_wait_fresh_scan"):
             driver._wait_fresh_scan(timeout=1.5)
         try:
-            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges), _bumper_dict_to_bits(b))
+            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges), bumper_dict_to_bits(b))
             cand["turret_to_front_m"] = round(float(fw["turret_to_front_mm"]) / 1000.0, 4)
             cand["d_front_x"] = round(cand["turret_to_front_m"] + float(cand["laser_x_offset"]), 4)
             _log(driver, f"Phase 2 front wall: turret_to_front={cand['turret_to_front_m']:.4f}m d_front_x={cand['d_front_x']:.4f}m")
@@ -434,22 +432,32 @@ class AutoCalibrator:
     def _cal_cancelled(self, cancel_ev, clear_stop: bool, stopped: bool) -> bool:
         return stopped or (not clear_stop and cancel_ev is not None and cancel_ev.is_set())
 
+    def _bind_driver_stop_flag(self, driver, clear_stop: bool) -> bool:
+        with self._lock:
+            self._driver = driver
+            if clear_stop: self._stop_ev.clear()
+            return self._stop_ev.is_set()
+
     def _prepare_run_sync(self, driver, clear_stop: bool):
-        ok, msg = _driver_ready_for_cal(driver)
+        ok, msg = driver_ready_for_cal(driver)
         if not ok:
             with self._lock: self.error = msg
             self._set_state("error", msg, active=False)
             return False, msg
-        with self._lock:
-            self._driver = driver
-            if clear_stop: self._stop_ev.clear()
-            stopped = self._stop_ev.is_set()
+        stopped = self._bind_driver_stop_flag(driver, clear_stop)
         cancel_ev = getattr(driver, "goal_cancel_ev", None)
         if self._cal_cancelled(cancel_ev, clear_stop, stopped):
             self._set_state("cancelled", "Autonomous calibration cancelled", active=False)
             return False, "Cancelled"
         if clear_stop and cancel_ev is not None: cancel_ev.clear()
         return True, ""
+
+    def _exec_run_phases(self, driver, base: dict) -> dict:
+        cand, odom_chk = self._run_phases_locked(driver, base)
+        if cand is None or self._aborted(driver):
+            self._set_state("cancelled", "Autonomous calibration cancelled", active=False)
+            return {"success": False, "message": "Cancelled"}
+        return self._apply_and_persist_cal(driver, cand, base, odom_chk)
 
     @staticmethod
     def _cleanup_after_cal(driver):
@@ -468,11 +476,7 @@ class AutoCalibrator:
         with (getattr(driver, "ctrl_lock", None) or nullcontext()):
             driver.busy_maneuver = "auto_cal"
             try:
-                cand, odom_chk = self._run_phases_locked(driver, base)
-                if cand is None or self._aborted(driver):
-                    self._set_state("cancelled", "Autonomous calibration cancelled", active=False)
-                    return {"success": False, "message": "Cancelled"}
-                return self._apply_and_persist_cal(driver, cand, base, odom_chk)
+                return self._exec_run_phases(driver, base)
             except Exception as exc:
                 with self._lock: self.error = str(exc)
                 self._set_state("error", f"Auto-calibration failed: {exc}", active=False)

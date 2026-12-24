@@ -8,12 +8,7 @@ import numpy as np
 
 
 def finite_col(samples: list, idx: int) -> list:
-    out = []
-    for row in samples:
-        v = float(row[idx])
-        if math.isfinite(v):
-            out.append(v)
-    return out
+    return list(filter(math.isfinite, map(lambda row: float(row[idx]), samples)))
 
 
 def median_clamped(vals: list, lo: float, hi: float) -> float:
@@ -87,39 +82,45 @@ def wall_rms_and_span(fit_pts: list, m: float, b: float, denom: float, pts: list
 
 
 def wall_cands_from_run(run: list, split_fn, fit_fn, min_width_m: float, max_rms_m: float) -> list:
-    out = []
-    for seg in split_fn(run):
-        info = fit_fn(seg, min_width_m, max_rms_m)
-        if info is not None:
-            out.append(info)
-    return out
+    fitted = map(lambda seg: fit_fn(seg, min_width_m, max_rms_m), split_fn(run))
+    return list(filter(lambda info: info is not None, fitted))
+
+
+def _assign_if_bound(out: dict, k: str, v, bound_fn) -> None:
+    fv = bound_fn(k, v)
+    if fv is not None:
+        out[k] = fv
 
 
 def assign_validated_kin(out: dict, k: str, v, bounds: dict, bound_fn) -> None:
     if k in bounds:
-        if (fv := bound_fn(k, v)) is not None:
-            out[k] = fv
+        _assign_if_bound(out, k, v, bound_fn)
     elif k in ("lds_is_cw", "rms_residual_mm", "calibrated_at") and v is not None:
         out[k] = v
 
 
+def _arc_val_if_valid(ranges: list, d: int, lo_m: float, hi_m: float):
+    r = float(ranges[d % 360])
+    return r if valid_range_in(r, lo_m, hi_m) else None
+
+
 def arc_vals(ranges: list, lo_deg: int, hi_deg: int, lo_m: float, hi_m: float) -> list:
-    vals = []
-    for d in range(lo_deg, hi_deg + 1):
-        r = float(ranges[d % 360])
-        if valid_range_in(r, lo_m, hi_m):
-            vals.append(r)
-    return vals
+    vals = map(lambda d: _arc_val_if_valid(ranges, d, lo_m, hi_m), range(lo_deg, hi_deg + 1))
+    return list(filter(lambda v: v is not None, vals))
 
 
 def ranges_short(ranges: list) -> bool:
     return not ranges or len(ranges) < 360
 
 
+def _copy_if_present(dst: dict, src: dict, k: str) -> None:
+    if k in src:
+        dst[k] = src[k]
+
+
 def copy_spin_fields(cand: dict, sp: dict) -> None:
     for k in ("wheel_base_m", "laser_x_offset", "laser_y_offset", "lds_is_cw", "rms_residual_mm"):
-        if k in sp:
-            cand[k] = sp[k]
+        _copy_if_present(cand, sp, k)
 
 
 def back_off_for_spin(driver, ranges: list, arc_min_fn) -> bool:
@@ -142,4 +143,77 @@ def run_side_and_rear_cal(cal, driver, world_yaw: float, cand: dict) -> None:
         cal._cal_right_wall(driver, world_yaw, cand)
     if not cal._aborted(driver):
         cal._cal_rear_wall(driver, world_yaw, cand)
+
+
+def run_to_xy_pts(run: list) -> list:
+    return [(r * math.cos(math.radians(d)), r * math.sin(math.radians(d))) for d, r in run]
+
+
+def valid_ir_pair(lds: float, ir: float) -> bool:
+    return math.isfinite(lds) and math.isfinite(ir) and 0.0 < ir < 240.0
+
+
+def ir_pair_arrays(valid: list):
+    return np.asarray([p[0] for p in valid], dtype=np.float64), np.asarray([p[1] for p in valid], dtype=np.float64)
+
+
+def ir_fit_from_arrays(xs, ys) -> dict:
+    if xs.size < 2 or float(np.ptp(xs)) < 15.0:
+        return {"ir_scale": 1.0, "wall_sensor_zero_mm": round(float(np.clip(np.median(ys - xs), -40.0, 120.0)), 2)}
+    slope, intercept = np.polyfit(xs, ys, 1)
+    return {"ir_scale": round(float(np.clip(slope, 0.5, 1.5)), 4), "wall_sensor_zero_mm": round(float(np.clip(intercept, -40.0, 120.0)), 2)}
+
+
+def safe_driver_log(driver, msg: str) -> None:
+    try:
+        driver.get_logger().info(f"[AUTO_CAL] {msg}")
+    except Exception:
+        pass
+
+
+def _send_stop_wheels_safe(drv) -> None:
+    try:
+        drv._send_line("#STOP_WHEELS")
+    except Exception:
+        pass
+
+
+def stop_driver_motion(drv) -> None:
+    cancel_ev = getattr(drv, "goal_cancel_ev", None)
+    if cancel_ev is not None:
+        cancel_ev.set()
+    if getattr(drv, "sock", None) is not None and hasattr(drv, "_send_line"):
+        _send_stop_wheels_safe(drv)
+
+
+def imu_moving(driver) -> bool:
+    return abs(float(getattr(driver, "vx", 0.0))) >= 0.015 or abs(float(getattr(driver, "vth", 0.0))) >= 0.025
+
+
+def flush_run_if_long(runs: list, cur: list) -> None:
+    if len(cur) >= 12:
+        runs.append(cur)
+
+
+def append_spin_step(steps: list, i: int, cum_th: float, wb_mm: float, scan_pts: list) -> None:
+    d_mm = int(round(cum_th * 0.5 * wb_mm))
+    steps.append({"step": i, "left_mm": -d_mm, "right_mm": d_mm, "scan": scan_pts})
+
+
+def driver_ready_for_cal(driver) -> tuple:
+    if not (getattr(driver, "engaged", False) and getattr(driver, "auto_mode", False) and getattr(driver, "sock", None)):
+        return False, "Engage robot first"
+    if getattr(driver, "wheel_drops", False):
+        return False, "Wheel drop active"
+    return True, ""
+
+
+def bumper_dict_to_bits(bumpers: dict) -> dict:
+    b = bumpers or {}
+    return {
+        "LFRONTBIT": int(bool(b.get("LFRONT"))),
+        "RFRONTBIT": int(bool(b.get("RFRONT"))),
+        "LSIDEBIT": int(bool(b.get("LSIDE"))),
+        "RSIDEBIT": int(bool(b.get("RSIDE"))),
+    }
 

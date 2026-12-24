@@ -23,35 +23,51 @@ def _zone_sig_key(map_pgm: str, live_env_pgm: str, poly: list, meta: dict):
     return (map_pgm, live_env_pgm, ms.st_mtime_ns, ms.st_size, ls.st_mtime_ns, ls.st_size, pkey, mkey)
 
 
+def _cache_lookup_sig(key):
+    with _SIG_CACHE_LOCK:
+        return _SIG_CACHE.get(key)
+
+
+def _cache_store_sig(key, sig):
+    if sig == ENV_SIG_UNAVAILABLE:
+        return
+    with _SIG_CACHE_LOCK:
+        if len(_SIG_CACHE) >= 16:
+            _SIG_CACHE.clear()
+        _SIG_CACHE[key] = sig
+
+
 def _cached_zone_sig(map_pgm: str, live_env_pgm: str, poly: list, meta: dict):
     try:
         key = _zone_sig_key(map_pgm, live_env_pgm, poly, meta)
     except OSError:
         return zone_live_env_sig(map_pgm, live_env_pgm, poly, meta)
-    with _SIG_CACHE_LOCK:
-        if key in _SIG_CACHE:
-            return _SIG_CACHE[key]
+    cached = _cache_lookup_sig(key)
+    if cached is not None:
+        return cached
     sig = zone_live_env_sig(map_pgm, live_env_pgm, poly, meta)
-    if sig != ENV_SIG_UNAVAILABLE:
-        with _SIG_CACHE_LOCK:
-            if len(_SIG_CACHE) >= 16:
-                _SIG_CACHE.clear()
-            _SIG_CACHE[key] = sig
+    _cache_store_sig(key, sig)
     return sig
+
+
+def _sig_matches_prev(sig, prev_sig) -> bool:
+    return sig != ENV_SIG_UNAVAILABLE and sig == prev_sig
+
+
+def _zp_field(zp, key: str, default):
+    return zp.get(key) if isinstance(zp, dict) else default
 
 
 def zone_needs_live_replan(
     zp: dict, cur_env_ver: int, zone_env_ver: int, map_pgm: str, live_env_pgm: str, meta: dict
 ) -> tuple:
     """Return (needs_replan, sig). Skips replanning when live_env changed only outside this zone."""
-    prev_sig = zp.get("_planned_env_sig") if isinstance(zp, dict) else None
+    prev_sig = _zp_field(zp, "_planned_env_sig", None)
     if int(cur_env_ver) <= int(zone_env_ver):
         return False, prev_sig
-    poly = (zp.get("polygon") or []) if isinstance(zp, dict) else []
+    poly = _zp_field(zp, "polygon", None) or []
     sig = _cached_zone_sig(map_pgm, live_env_pgm, poly, meta)
-    if sig != ENV_SIG_UNAVAILABLE and sig == prev_sig:
-        return False, sig
-    return True, sig
+    return (False, sig) if _sig_matches_prev(sig, prev_sig) else (True, sig)
 
 
 def _runner_lane_spacing(runner) -> float:
@@ -62,6 +78,17 @@ def _runner_meta(runner):
     return getattr(runner.mgr, "meta", None)
 
 
+def _is_non_furniture_seg(s) -> bool:
+    return not (len(s) >= 3 and "furniture" in str(s[2]))
+
+
+def _strip_furniture_loops_if_active(runner, patched: dict):
+    if not getattr(runner, "_active_skip_furniture_loops", False):
+        return
+    patched["furniture_edge_waypoints"] = []
+    patched["_segments"] = list(filter(_is_non_furniture_seg, patched.get("_segments") or []))
+
+
 def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
     """Try surgical local-patch replan on an existing zone plan before falling back to full plan_coverage."""
     meta = _runner_meta(runner)
@@ -70,13 +97,11 @@ def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
         keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
         lane_spacing_m=_runner_lane_spacing(runner),
     )
-    if patched is not None:
-        if getattr(runner, "_active_skip_furniture_loops", False):
-            patched["furniture_edge_waypoints"] = []
-            patched["_segments"] = [s for s in (patched.get("_segments") or []) if not (len(s) >= 3 and "furniture" in str(s[2]))]
-        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Local pre-zone patch for {zp.get('zone_name', zp.get('zone_id'))}")
-        return patched
-    return runner._replan_single_zone(zp["zone_id"], cur_xy)
+    if patched is None:
+        return runner._replan_single_zone(zp["zone_id"], cur_xy)
+    _strip_furniture_loops_if_active(runner, patched)
+    runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Local pre-zone patch for {zp.get('zone_name', zp.get('zone_id'))}")
+    return patched
 
 
 def try_local_edge_replan(runner, rs: dict, ring: list, ei: int, z_idx: int, zone_poly, pose_xy: tuple, max_ring_len: int = None):
@@ -146,11 +171,15 @@ def try_local_fl_replan(runner, rs: dict, fl: list, w_idx: int, fl_idx: int, z_i
     return True
 
 
+def _should_mark_opened(guard, blocked: bool, local_only: bool) -> bool:
+    return (not blocked) and local_only and hasattr(guard, "mark_opened_handled")
+
+
 def _record_local_stripe_result(guard, zp: dict, cur_env: int, pose_xy: tuple, target_xy: tuple, blocked: bool, sig, local_only: bool):
     if not local_only and sig != ENV_SIG_UNAVAILABLE:
         zp["_planned_env_sig"] = sig
     guard.record_result(cur_env, pose_xy, target_xy, accepted=True, blocked=blocked, local_only=local_only)
-    if not blocked and local_only and hasattr(guard, "mark_opened_handled"):
+    if _should_mark_opened(guard, blocked, local_only):
         guard.mark_opened_handled(MAP_PGM, LIVE_ENV_PGM)
 
 
@@ -191,11 +220,25 @@ def _is_straight_edge_wp(w: dict) -> bool:
     return w.get("action", "drive") == "drive" and w.get("phase") == "edge" and w.get("corner") not in ("inside", "outside")
 
 
+def _is_drive_wp(w: dict) -> bool:
+    return w.get("action", "drive") == "drive"
+
+
+def _wp_indices_matching(wps: list, pred) -> list:
+    return [i for i in range(len(wps)) if pred(wps[i])]
+
+
+def _drive_entry_cands(edge_wps: list) -> list:
+    prefix = edge_wps[:-1]
+    cands = _wp_indices_matching(prefix, _is_straight_edge_wp)
+    if cands:
+        return cands
+    return _wp_indices_matching(prefix, _is_drive_wp) or [0]
+
+
 def _nearest_drive_entry(edge_wps: list, cur_xy: tuple) -> int:
     cx, cy = float(cur_xy[0]), float(cur_xy[1])
-    cands = [i for i, w in enumerate(edge_wps[:-1]) if _is_straight_edge_wp(w)]
-    if not cands:
-        cands = [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive"] or [0]
+    cands = _drive_entry_cands(edge_wps)
     return min(cands, key=lambda i: math.hypot(float(edge_wps[i]["x"]) - cx, float(edge_wps[i]["y"]) - cy))
 
 
@@ -219,19 +262,25 @@ class TransitPreReplanner:
     def _env_version_ready(self, cur_env: int) -> bool:
         return cur_env > self._planned_ver and cur_env != self._started_ver and not (self._thread is not None and self._thread.is_alive())
 
+    def _record_unchanged_env(self, cur_env: int, sig) -> tuple:
+        self._planned_ver = cur_env
+        if sig != ENV_SIG_UNAVAILABLE:
+            self._zp["_planned_env_ver"], self._zp["_planned_env_sig"] = cur_env, sig
+        return False, 0, None
+
+    def _cur_env_from_status(self, cur_status) -> int:
+        return int((cur_status or {}).get("live_env_version") or 0)
+
     def _should_start_unlocked(self, cur_status: dict, now: float) -> tuple:
         if (now - self._last_check_ts) < self._poll_interval_s:
             return False, 0, None
         self._last_check_ts = now
-        cur_env = int((cur_status or {}).get("live_env_version") or 0)
+        cur_env = self._cur_env_from_status(cur_status)
         if not self._env_version_ready(cur_env):
             return False, 0, None
         needed, sig = zone_needs_live_replan(self._zp, cur_env, self._planned_ver, MAP_PGM, LIVE_ENV_PGM, self._runner.mgr.meta)
         if not needed:
-            self._planned_ver = cur_env
-            if sig != ENV_SIG_UNAVAILABLE:
-                self._zp["_planned_env_ver"], self._zp["_planned_env_sig"] = cur_env, sig
-            return False, 0, None
+            return self._record_unchanged_env(cur_env, sig)
         self._started_ver = cur_env
         return True, cur_env, sig
 

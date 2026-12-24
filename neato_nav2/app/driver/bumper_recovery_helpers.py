@@ -69,3 +69,27 @@ def overshot_geom_ok(bl: dict, is_center: bool) -> bool:
 
 def wall_prot_flag(on_wall: bool, bl: dict, lidar_over: bool) -> bool:
     return bool((not lidar_over) and (not on_wall) and bl["has_wall"] and bl["protrusion"])
+
+
+def ols_inliers_near_median(pts_side: list, tol: float = 0.05) -> list:
+    med_y = sorted(p[1] for p in pts_side)[len(pts_side) // 2]
+    return [p for p in pts_side if abs(p[1] - med_y) <= tol]
+
+
+def is_single_front_corner(bmask: int) -> bool:
+    return (bmask & 6) in (2, 4)
+
+
+def bump_sector_bounds(bmask: int, side_sign: int):
+    if side_sign == 0:
+        return None
+    lo, hi = (15, 55) if is_single_front_corner(bmask) else (55, 115)
+    return (-hi, -lo) if side_sign < 0 else (lo, hi)
+
+
+def leg_scan_blocked(loc_fixed: bool, near_wall: bool, is_snag: bool) -> bool:
+    return bool(loc_fixed or near_wall or is_snag)
+
+
+def edge_dev_ok(drv, pts2: list, cur_xy: tuple, goal_xy: tuple, max_dev_m: float) -> bool:
+    return max((drv._point_to_polyline_dist(float(px), float(py), [cur_xy, goal_xy]) for px, py in pts2), default=0.0) <= float(max_dev_m)
