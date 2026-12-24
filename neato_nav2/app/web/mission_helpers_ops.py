@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Flat, zero-nesting helpers for web.mission_helpers (CC<=5, NEST_PEN=0)."""
+
+
+def _rpm_low(rpm, min_rpm: int) -> bool:
+    return int(rpm or 0) < min_rpm
+
+
+def is_cleaning_active_status(s: dict, allow_eco: bool, vacuum: bool, brush: bool) -> bool:
+    if not (vacuum or brush):
+        return bool(allow_eco)
+    return (not _rpm_low(s.get("vac_rpm"), 300)) or (not _rpm_low(s.get("brush_rpm"), 100))
+
+
+def should_track_eco(allow_eco: bool, vacuum: bool, brush: bool) -> bool:
+    return bool(allow_eco and (vacuum or brush))
+
+
+def maybe_call_on_poll(on_poll, s: dict) -> None:
+    if on_poll is not None:
+        on_poll(s)
+
+
+def maybe_cancel_nav(mgr) -> None:
+    if hasattr(mgr, "cancel_nav"):
+        mgr.cancel_nav()
+
+
+def safe_call_driver(mgr, path: str, body=None, timeout: float = 6.0) -> None:
+    try:
+        mgr.call_driver("POST", path, body, timeout=timeout)
+    except Exception:
+        pass
+
+
+def send_stop_paths(mgr, paths: tuple) -> None:
+    try:
+        running = bool(mgr.is_running())
+    except Exception:
+        return
+    if not running:
+        return
+    for path, body in paths:
+        safe_call_driver(mgr, path, body, timeout=6.0)
+
+
+def safe_remove_path(os_mod, p: str) -> None:
+    if not os_mod.path.exists(p):
+        return
+    try:
+        os_mod.remove(p)
+    except Exception:
+        pass
+
+
+def maybe_publish_mqtt(mgr) -> None:
+    if mgr.mqtt_bridge:
+        mgr.mqtt_bridge.publish_state()
+
+
+def recharge_chg_txt(charger_ma, chg_s: str) -> str:
+    return f"{charger_ma:.0f}mA" if charger_ma is not None else (chg_s or "unknown")
+
+
+def step_wait_nav_deadline(now_loop: float, deadline: float, hard_deadline: float, goal_xy, last_ts: float, extend_fn):
+    if now_loop < deadline:
+        return deadline
+    return extend_fn(now_loop, deadline, hard_deadline, goal_xy, last_ts)
+
+
+def wait_nav_pause(wait_fn, time_mod) -> None:
+    if wait_fn is not None:
+        wait_fn(0.25)
+    else:
+        time_mod.sleep(0.25)
+
+
+def engage_step_outcome(runner, attempt: int, max_tries: int, keep_stack_on_fail: bool, blocked_fn):
+    if blocked_fn(runner):
+        return False
+    if runner._try_engage_once(attempt, max_tries, keep_stack_on_fail):
+        return True
+    return False if runner.cancel_ev.wait(timeout=2.0) else None
+
+
+def motors_low_flag(cur: dict, vacuum: bool, brush: bool, wanted_fn) -> bool:
+    vac_low = vacuum and _rpm_low(cur.get("vac_rpm"), 300)
+    brush_low = wanted_fn(brush) and _rpm_low(cur.get("brush_rpm"), 100)
+    return vac_low or brush_low
+
+
+def maybe_note_brush_on(bg, is_rearm: bool) -> None:
+    if bg is not None and not is_rearm:
+        bg.note_brush_on()
+
+
+def maybe_sync_brush_zone(bg, brush: bool, pose_fn, cur: dict, runner) -> None:
+    if bg is not None and brush:
+        bg.sync_zone(runner, pose_fn(cur), brush)
+
+
+def close_eco_off_timer(runner, now: float) -> None:
+    if runner._eco_off_since is not None:
+        runner._eco_off_s += max(0.0, now - runner._eco_off_since)
+        runner._eco_off_since = None
+
+
+def log_motors_off_if_was_on(runner, was_on: bool, reason: str) -> None:
+    if was_on:
+        runner.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
+
+
+def fuel_valid_flag(cur: dict, raw_fuel: float) -> bool:
+    if "fuel_valid" in cur:
+        return bool(cur["fuel_valid"])
+    return raw_fuel > 0.0 or float(cur.get("fuel_pct") or 0.0) > 0.0
+
+
+def record_good_fuel(runner, fuel_valid: bool, fuel: float) -> None:
+    if fuel_valid and fuel > 0.0:
+        runner._last_good_fuel_pct, runner._low_batt_streak = fuel, 0
+
+
+def maybe_append_seg_motion(room_metrics: list, sr: dict) -> None:
+    if sr.get("motion"):
+        room_metrics.append(sr["motion"])
+
+
+def transit_dist_or_zero(mgr, tx: float, ty: float, math_mod) -> float:
+    try:
+        st = mgr.get_live_state().get("status") or {}
+        cp = st.get("amcl") or st.get("odom") or [0.0, 0.0]
+        return math_mod.hypot(float(tx) - float(cp[0]), float(ty) - float(cp[1]))
+    except Exception:
+        return 0.0
+
+
+def restore_profile_if_running(mgr, restore_profile: str) -> None:
+    if mgr.is_running():
+        mgr.call_driver("POST", "/internal/profile", {"profile": restore_profile}, timeout=5.0)
