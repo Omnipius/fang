@@ -80,7 +80,7 @@ def _tilt_eval_ray(r: float, deg: int, u_x: float, u_y: float, z_turret: float, 
     if is_inf:
         return (None, True, r_band_h) if r_band_h < 4.5 else None
     z_hit, r_horiz = z_turret + r * s, r * cos_a
-    return (None, True, min(r_horiz, r_band_h)) if (z_hit < z_min or z_hit > z_max) else (r_horiz, False, r_horiz)
+    return (None, True, min(r_horiz, r_band_h)) if not (z_min <= z_hit <= z_max) else (r_horiz, False, r_horiz)
 
 
 def filter_scan_by_tilt(

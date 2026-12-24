@@ -10,42 +10,37 @@ import numpy as np
 from driver.geom_utils import wrap_angle
 
 
-def deskew_scan_points(
-    ranges: list,
-    vx: float,
-    vth: float,
-    lds_hz: float,
-    lds_is_cw: bool,
-    laser_x: float = -0.0929,
-    laser_y: float = -0.0007,
-    tilt_dropped=None,
-    max_range: float = 4.20,
-) -> tuple:
-    """Deskew valid LIDAR rays to base_link midpoint pose using constant-velocity kinematics."""
-    if ranges is None or len(ranges) < 360:
-        empty = np.empty(0, dtype=np.float32)
-        return empty, empty, empty, np.empty(0, dtype=np.int32)
-    r_arr = np.asarray(ranges[:360], dtype=np.float32)
-    degs = np.arange(360, dtype=np.int32)
-    valid = np.isfinite(r_arr) & (r_arr >= 0.16) & (r_arr <= float(max_range))
-    if tilt_dropped is not None and len(tilt_dropped) >= 360:
-        valid &= ~np.asarray(tilt_dropped[:360], dtype=bool)
-    rs = r_arr[valid]
-    degs_v = degs[valid]
-    if rs.size == 0:
-        empty = np.empty(0, dtype=np.float32)
-        return empty, empty, rs, degs_v
-    angs = np.radians(degs_v).astype(np.float32)
-    px = float(laser_x) + rs * np.cos(angs)
-    py = float(laser_y) + rs * np.sin(angs)
+def _empty_deskew_pts() -> tuple:
+    empty = np.empty(0, dtype=np.float32)
+    return empty, empty, empty, np.empty(0, dtype=np.int32)
+
+
+def _apply_ray_deskew(px, py, degs_v, vx: float, vth: float, lds_hz: float, lds_is_cw: bool) -> tuple:
     if abs(float(vth)) <= 0.03 and abs(float(vx)) <= 0.03:
-        return px, py, rs, degs_v
+        return px, py
     dir_sign = -1.0 if lds_is_cw else 1.0
     dt_ray = (dir_sign * ((degs_v.astype(np.float32) - 180.0) / 360.0) / max(1.0, float(lds_hz))).astype(np.float32)
     dth = float(vth) * dt_ray
     cd, sd = np.cos(dth), np.sin(dth)
-    lx_r = (float(vx) * dt_ray + cd * px - sd * py).astype(np.float32)
-    ly_r = (sd * px + cd * py).astype(np.float32)
+    return (float(vx) * dt_ray + cd * px - sd * py).astype(np.float32), (sd * px + cd * py).astype(np.float32)
+
+
+def deskew_scan_points(
+    ranges: list, vx: float, vth: float, lds_hz: float, lds_is_cw: bool,
+    laser_x: float = -0.0929, laser_y: float = -0.0007, tilt_dropped=None, max_range: float = 4.20,
+) -> tuple:
+    """Deskew valid LIDAR rays to base_link midpoint pose using constant-velocity kinematics."""
+    if ranges is None or len(ranges) < 360:
+        return _empty_deskew_pts()
+    r_arr, degs = np.asarray(ranges[:360], dtype=np.float32), np.arange(360, dtype=np.int32)
+    valid = np.isfinite(r_arr) & (r_arr >= 0.16) & (r_arr <= float(max_range))
+    if tilt_dropped is not None and len(tilt_dropped) >= 360:
+        valid &= ~np.asarray(tilt_dropped[:360], dtype=bool)
+    rs, degs_v = r_arr[valid], degs[valid]
+    if rs.size == 0:
+        return _empty_deskew_pts()
+    angs = np.radians(degs_v).astype(np.float32)
+    lx_r, ly_r = _apply_ray_deskew(float(laser_x) + rs * np.cos(angs), float(laser_y) + rs * np.sin(angs), degs_v, vx, vth, lds_hz, lds_is_cw)
     return lx_r, ly_r, rs, degs_v
 
 

@@ -149,22 +149,24 @@ def _boxes_overlap_ratio(a: tuple, b: tuple) -> float:
     return inter / min_area
 
 
+def _box_gap_m(a: tuple, b: tuple, res: float) -> float:
+    return max(0.0, max(a[0] - b[1], b[0] - a[1], a[2] - b[3], b[2] - a[3])) * res
+
+
+def _junction_box_ok(box: tuple, ba: tuple, bb: tuple, res: float) -> bool:
+    bh_m, bw_m = (box[1] - box[0]) * res, (box[3] - box[2]) * res
+    if not (0.55 <= min(bh_m, bw_m) and max(bh_m, bw_m) <= 1.40 and max(bh_m, bw_m) / min(bh_m, bw_m) <= 1.65):
+        return False
+    return _box_gap_m(ba, box, res) <= 0.55 and _box_gap_m(bb, box, res) <= 0.55
+
+
 def _l_junction_boxes(ba: tuple, bb: tuple, res: float) -> list:
     """Return all valid orthogonal L-corner intersection boxes between disjoint rects ba and bb."""
     ay0, ay1, ax0, ax1 = ba
     by0, by1, bx0, bx1 = bb
     if (min(ay1, by1) - max(ay0, by0)) > -0.02 / res or (min(ax1, bx1) - max(ax0, bx0)) > -0.02 / res:
         return []
-    boxes = []
-    for box in ((ay0, ay1, bx0, bx1), (by0, by1, ax0, ax1)):
-        bh_m, bw_m = (box[1] - box[0]) * res, (box[3] - box[2]) * res
-        if not (0.55 <= min(bh_m, bw_m) and max(bh_m, bw_m) <= 1.40 and max(bh_m, bw_m) / min(bh_m, bw_m) <= 1.65):
-            continue
-        gap_a = max(0.0, max(ba[0] - box[1], box[0] - ba[1], ba[2] - box[3], box[2] - ba[3])) * res
-        gap_b = max(0.0, max(bb[0] - box[1], box[0] - bb[1], bb[2] - box[3], box[2] - bb[3])) * res
-        if gap_a <= 0.55 and gap_b <= 0.55:
-            boxes.append(box)
-    return boxes
+    return [box for box in ((ay0, ay1, bx0, bx1), (by0, by1, ax0, ax1)) if _junction_box_ok(box, ba, bb, res)]
 
 
 def _match_box_corners(box: tuple, nodes: list, used: set, res: float) -> tuple:

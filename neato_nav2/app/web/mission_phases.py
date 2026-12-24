@@ -271,6 +271,9 @@ class MissionPhasesMixin:
         self._abort(rs, "fault", f"Stopped during {label} ({'wheel_drop' if self.mgr.latest_status.get('wheel_drops') else 'offline'})", capture_snap=True)
         return False
 
+    def _finish_edge_goal_status(self, rs: dict, target_wp: dict, st: str, timeout_s: float, label: str, line_s, mid_goal: bool):
+        return self._retry_edge_goal_live_map(rs, target_wp, st, timeout_s, label, mid_goal=mid_goal) if (st not in ("done:4", "brush_snag") and line_s is not None) else (st, True)
+
     def _send_edge_goal_with_retry(self, rs: dict, target_wp: dict, line_s, via_pts, edge_d: float, label: str, context: str, mid_goal: bool = False, chain_wps: list = None):
         timeout_s, st = max(90.0, min(240.0, edge_d * 25.0 + 50.0)), ""
         for e_try in range(2):
@@ -280,14 +283,12 @@ class MissionPhasesMixin:
             if st == "brush_snag" and e_try == 0: continue
             if st != "fault": break
             if not self._retry_edge_fault(rs, e_try, label, context): return st, False
-        return self._retry_edge_goal_live_map(rs, target_wp, st, timeout_s, label, mid_goal=mid_goal) if (st not in ("done:4", "brush_snag") and line_s is not None) else (st, True)
+        return self._finish_edge_goal_status(rs, target_wp, st, timeout_s, label, line_s, mid_goal)
 
     def _adjust_inside_reverse(self, next_wp: dict) -> dict:
         cr = self.mgr.call_driver("POST", "/internal/corner_creep", {"target_gap_m": 0.012, "max_creep_m": 0.095}, timeout=8.0)
-        if not cr.get("success"):
-            return next_wp
-        if cr.get("recommended_back_m") is not None:
-            return {**next_wp, "dist_m": round(max(0.035, min(0.090, float(cr["recommended_back_m"]))), 3)}
+        if not cr.get("success"): return next_wp
+        if cr.get("recommended_back_m") is not None: return {**next_wp, "dist_m": round(max(0.035, min(0.090, float(cr["recommended_back_m"]))), 3)}
         crept_m = float(cr.get("crept_m") or 0.0)
         return {**next_wp, "dist_m": round(min(0.095, max(0.060, abs(float(next_wp.get("dist_m", 0.065))) + crept_m * 0.5)), 3)} if crept_m > 0.0 else next_wp
 

@@ -194,20 +194,21 @@ def analyze_front_wall(scan_pts, sensors=None) -> dict:
     return out
 
 
+def _record_rear_ray(deg: int, dist: float, direct_proj: list, oblique_proj: list, valid_rear: set):
+    if 165 <= deg <= 195:
+        valid_rear.add(deg)
+        if 140 <= dist <= 450:
+            direct_proj.append(-dist * math.cos(math.radians(deg)))
+    elif (110 <= deg <= 164 or 196 <= deg <= 250) and 140 <= dist <= 550:
+        val = -dist * math.cos(math.radians(deg))
+        if 40.0 <= val <= 240.0:
+            oblique_proj.append(val)
+
+
 def _collect_rear_rays(scan_pts):
-    direct_proj = []
-    oblique_proj = []
-    valid_rear_angles = set()
+    direct_proj, oblique_proj, valid_rear_angles = [], [], set()
     for p in scan_pts or []:
-        deg, dist = int(p[0]), float(p[1])
-        if 165 <= deg <= 195:
-            valid_rear_angles.add(deg)
-            if 140 <= dist <= 450:
-                direct_proj.append(-dist * math.cos(math.radians(deg)))
-        elif (110 <= deg <= 164 or 196 <= deg <= 250) and 140 <= dist <= 550:
-            val = -dist * math.cos(math.radians(deg))
-            if 40.0 <= val <= 240.0:
-                oblique_proj.append(val)
+        _record_rear_ray(int(p[0]), float(p[1]), direct_proj, oblique_proj, valid_rear_angles)
     return direct_proj, oblique_proj, 31 - len(valid_rear_angles)
 
 

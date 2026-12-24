@@ -70,15 +70,22 @@ class BumperSensorsMixin:
             return {"kind": "side", "side_sign": 1.0 if mask == 1 else -1.0, "diff_ratio": 1.0, "is_center_frontal": False}
         return {"kind": "other", "side_sign": 0.0, "diff_ratio": 0.0, "is_center_frontal": False}
 
+    @classmethod
+    def _front_corner_or_single(cls, lf: bool, rf: bool, ls: bool, rs: bool):
+        if cls._is_outer_corner(lf, rf, ls, rs):
+            return {"kind": "outer_corner", "side_sign": 1.0 if lf else -1.0, "diff_ratio": 1.0, "is_center_frontal": False}
+        if lf != rf:
+            return {"kind": "single_front", "side_sign": 1.0 if lf else -1.0, "diff_ratio": 0.75, "is_center_frontal": False}
+        return None
+
     def _classify_front_bumper_differential(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> dict:
         """Classify bumper switch asymmetry into side_sign, diff_ratio [0..1], and contact kind."""
         lead_bit = int(getattr(self, "last_bump_lead_bit", 0) or 0) if lead_bit is None else lead_bit
         diff_ms = getattr(self, "last_bump_diff_ms", None) if diff_ms is None else diff_ms
         lf, rf, ls, rs = bool(mask & 2), bool(mask & 4), bool(mask & 1), bool(mask & 8)
-        if self._is_outer_corner(lf, rf, ls, rs):
-            return {"kind": "outer_corner", "side_sign": 1.0 if lf else -1.0, "diff_ratio": 1.0, "is_center_frontal": False}
-        if lf != rf:
-            return {"kind": "single_front", "side_sign": 1.0 if lf else -1.0, "diff_ratio": 0.75, "is_center_frontal": False}
+        hit = self._front_corner_or_single(lf, rf, ls, rs)
+        if hit is not None:
+            return hit
         return self._classify_both_front(ls, rs, lead_bit, diff_ms) if lf else self._side_or_other_bumper(mask)
 
     def _side_bumper_local_points(self, mask: int) -> list:

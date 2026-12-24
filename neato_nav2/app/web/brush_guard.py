@@ -219,11 +219,15 @@ class BrushGuard:
         )
 
     @staticmethod
+    def _motors_both_off(vacuum_enabled: bool, v_rpm: int, b_rpm: int) -> bool:
+        return (vacuum_enabled and v_rpm < 300 and b_rpm < 100) or (not vacuum_enabled and b_rpm == 0)
+
+    @staticmethod
     def _rpm_indicates_stall(s: dict, vacuum_enabled: bool, stall_rpm: int) -> tuple:
         if s.get("brush_rpm") is None:
             return False, 0
         b_rpm, v_rpm = int(s.get("brush_rpm") or 0), int(s.get("vac_rpm") or 0)
-        if (vacuum_enabled and v_rpm < 300 and b_rpm < 100) or (not vacuum_enabled and b_rpm == 0):
+        if BrushGuard._motors_both_off(vacuum_enabled, v_rpm, b_rpm):
             return False, b_rpm
         return b_rpm < stall_rpm, b_rpm
 

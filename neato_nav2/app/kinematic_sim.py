@@ -193,10 +193,16 @@ class _KinematicRunner:
         mag = _clamp(0.85 * abs(herr), 0.07, max_r)
         return 0.0, (mag if herr >= 0.0 else -mag)
 
+    @staticmethod
+    def _edge_end_cmd(vt: float, wt: float, d_goal: float, edge_state: tuple) -> tuple:
+        edge_wall_leg, psi_wall, wall_aligned, along_rem = edge_state
+        if edge_wall_leg and wall_aligned and (along_rem <= 0.18 or d_goal <= 0.18):
+            return min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09)), _clamp(2.4 * _wrap_angle(0.0 - psi_wall), -0.14, 0.14)
+        return vt, wt
+
     def _compute_polyline_cmd(self, lx, ly, herr, cte, d_goal, profile, rotating, edge_state):
         if rotating:
             return self._rotate_cmd(herr, profile)
-        edge_wall_leg, psi_wall, wall_aligned, along_rem = edge_state
         prof_max_v = {"edge": 0.12, "clean": 0.14}.get(profile, 0.22)
         l_eff = max(0.18, math.hypot(lx, ly))
         kappa = (2.0 * ly) / (l_eff * l_eff)
@@ -206,11 +212,7 @@ class _KinematicRunner:
             vt = min(vt, max(min_v, 0.34 * d_goal + 0.020))
         vt = _clamp(vt, min_v, prof_max_v)
         max_w = 0.40 if profile in ("edge", "clean") else 0.50
-        wt = _clamp(vt * kappa, -max_w, max_w)
-        if edge_wall_leg and wall_aligned and (along_rem <= 0.18 or d_goal <= 0.18):
-            vt = min(vt, _clamp(0.30 * max(0.0, along_rem) + 0.025, 0.040, 0.09))
-            wt = _clamp(2.4 * _wrap_angle(0.0 - psi_wall), -0.14, 0.14)
-        return vt, wt
+        return self._edge_end_cmd(vt, _clamp(vt * kappa, -max_w, max_w), d_goal, edge_state)
 
     def _step_polyline(self, poly: list, gx: float, gy: float, idx_hint: int, base_la: float, arrive_r: float, profile: str, phase: str, zid: str, planned_seg: tuple, final_yaw, rotating: bool, active_clean: bool):
         d_goal, edge_leg, psi_wall, aligned, along_rem, lat_err, reached = self._edge_plane_state(gx, gy, profile, phase, final_yaw)

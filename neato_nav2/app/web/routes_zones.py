@@ -87,9 +87,7 @@ def _register_brush_off_routes(app, mgr):
     app.router.add_delete("/api/zones/brush_off/{id}", h_brush_off_del)
 
 
-def register_zone_routes(app, mgr, mission):
-    """Register room/keep-out/divider management, preview, simulation, and clean mission endpoints."""
-
+def _make_keepout_handlers(mgr) -> dict:
     async def h_keepout_upsert(request):
         z = mgr.zones_mgr.upsert_keepout(await request.json())
         sync_res = await run_bg(mgr.sync_keepout_mask)
@@ -97,10 +95,8 @@ def register_zone_routes(app, mgr, mission):
         return web.json_response({"success": True, "zone": z, **sync_res})
 
     async def h_keepout_toggle(request):
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
+        try: body = await request.json()
+        except Exception: body = {}
         z = mgr.zones_mgr.toggle_keepout(request.match_info["id"], body.get("enabled") if isinstance(body, dict) else None)
         sync_res = await run_bg(mgr.sync_keepout_mask)
         _publish_discovery(mgr)
@@ -122,6 +118,16 @@ def register_zone_routes(app, mgr, mission):
         _publish_discovery(mgr)
         return web.json_response({"success": deleted})
 
+    async def h_zones_get(_):
+        return web.json_response(mgr.zones_mgr.get_all())
+
+    return {
+        "zones_get": h_zones_get, "keepout_upsert": h_keepout_upsert, "keepout_toggle": h_keepout_toggle,
+        "keepout_del": h_keepout_del, "cleaning_upsert": h_cleaning_upsert, "cleaning_del": h_cleaning_del,
+    }
+
+
+def _make_zone_handlers(mgr, mission) -> dict:
     async def h_dividers_add(request):
         data = await request.json()
         res = await run_bg(mgr.zones_mgr.add_divider, data.get("points"), mgr.meta, MAP_PGM)
@@ -168,20 +174,27 @@ def register_zone_routes(app, mgr, mission):
             return web.json_response(await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp))
         return web.json_response(await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True))))
 
-    async def h_zones_get(_):
-        return web.json_response(mgr.zones_mgr.get_all())
+    return {
+        **_make_keepout_handlers(mgr),
+        "dividers_add": h_dividers_add, "dividers_del": h_dividers_del, "room_rename": h_room_rename,
+        "reset_rooms": h_reset_rooms, "preview": h_preview, "simulate": h_simulate, "clean": h_clean,
+    }
 
-    app.router.add_get("/api/zones", h_zones_get)
-    app.router.add_post("/api/zones/keepout", h_keepout_upsert)
-    app.router.add_post("/api/zones/keepout/{id}/toggle", h_keepout_toggle)
-    app.router.add_delete("/api/zones/keepout/{id}", h_keepout_del)
+
+def register_zone_routes(app, mgr, mission):
+    """Register room/keep-out/divider management, preview, simulation, and clean mission endpoints."""
+    hs = _make_zone_handlers(mgr, mission)
+    app.router.add_get("/api/zones", hs["zones_get"])
+    app.router.add_post("/api/zones/keepout", hs["keepout_upsert"])
+    app.router.add_post("/api/zones/keepout/{id}/toggle", hs["keepout_toggle"])
+    app.router.add_delete("/api/zones/keepout/{id}", hs["keepout_del"])
     _register_brush_off_routes(app, mgr)
-    app.router.add_post("/api/zones/cleaning", h_cleaning_upsert)
-    app.router.add_delete("/api/zones/cleaning/{id}", h_cleaning_del)
-    app.router.add_post("/api/zones/dividers", h_dividers_add)
-    app.router.add_delete("/api/zones/dividers/{id}", h_dividers_del)
-    app.router.add_post("/api/zones/rooms/{id}/rename", h_room_rename)
-    app.router.add_post("/api/zones/reset_rooms", h_reset_rooms)
-    app.router.add_post("/api/preview_coverage", h_preview)
-    app.router.add_post("/api/simulate_plan", h_simulate)
-    app.router.add_post("/api/clean_zones", h_clean)
+    app.router.add_post("/api/zones/cleaning", hs["cleaning_upsert"])
+    app.router.add_delete("/api/zones/cleaning/{id}", hs["cleaning_del"])
+    app.router.add_post("/api/zones/dividers", hs["dividers_add"])
+    app.router.add_delete("/api/zones/dividers/{id}", hs["dividers_del"])
+    app.router.add_post("/api/zones/rooms/{id}/rename", hs["room_rename"])
+    app.router.add_post("/api/zones/reset_rooms", hs["reset_rooms"])
+    app.router.add_post("/api/preview_coverage", hs["preview"])
+    app.router.add_post("/api/simulate_plan", hs["simulate"])
+    app.router.add_post("/api/clean_zones", hs["clean"])

@@ -245,6 +245,11 @@ def _expand_corner_wp(expanded: list, work_wps: list, i: int, end_idx: int, ctx:
         expanded.append(_mk_edge_wp(p_cur, p_cur["x"], p_cur["y"], yaw_in, "edge", "drive", ctx))
 
 
+def _prepare_edge_work_wps(raw_wps: list, closed: bool, ctx: dict, ref_xy) -> list:
+    copied = [dict(wp) for wp in raw_wps]
+    return _start_closed_loop_mid_edge(copied, ctx=ctx, ref_xy=ref_xy) if closed else copied
+
+
 def _expand_kinematic_edge_waypoints(
     raw_wps: list, obs_dist_m: np.ndarray, solid_obs: np.ndarray, edge_safe: np.ndarray,
     res: float, ox: float, oy: float, h: int, w: int, kin: dict, ref_xy: tuple = None,
@@ -260,7 +265,7 @@ def _expand_kinematic_edge_waypoints(
         "d_rear_r": float(kin.get("d_rear_r", NEATO_REAR_R)),
     }
     closed = math.hypot(raw_wps[0]["x"] - raw_wps[-1]["x"], raw_wps[0]["y"] - raw_wps[-1]["y"]) < 0.08
-    work_wps = _start_closed_loop_mid_edge([dict(wp) for wp in raw_wps], ctx=ctx, ref_xy=ref_xy) if closed else [dict(wp) for wp in raw_wps]
+    work_wps = _prepare_edge_work_wps(raw_wps, closed, ctx, ref_xy)
     yaw0 = math.atan2(work_wps[1]["y"] - work_wps[0]["y"], work_wps[1]["x"] - work_wps[0]["x"])
     expanded = [_mk_edge_wp(work_wps[0], work_wps[0]["x"], work_wps[0]["y"], yaw0, "edge", "drive", ctx)]
     end_idx = len(work_wps) - 1 if closed else len(work_wps)

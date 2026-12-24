@@ -40,15 +40,18 @@ def known_legs_cache_key(map_pgm: str, disp_pgm: str) -> tuple:
     )
 
 
+def _append_outline_item_pts(pts: list, item: dict):
+    for key in ("legs", "corners"):
+        for p in item.get(key) or []:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                pts.append((float(p[0]), float(p[1])))
+
+
 def _extract_outline_legs(outlines: list) -> list:
     pts = []
     for item in outlines or []:
-        if not isinstance(item, dict):
-            continue
-        for key in ("legs", "corners"):
-            for p in item.get(key) or []:
-                if isinstance(p, (list, tuple)) and len(p) >= 2:
-                    pts.append((float(p[0]), float(p[1])))
+        if isinstance(item, dict):
+            _append_outline_item_pts(pts, item)
     return pts
 
 

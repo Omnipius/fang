@@ -15,13 +15,17 @@ _SIG_CACHE_LOCK = threading.Lock()
 _SIG_CACHE = {}
 
 
+def _zone_sig_key(map_pgm: str, live_env_pgm: str, poly: list, meta: dict):
+    import os
+    ms, ls = os.stat(map_pgm), os.stat(live_env_pgm)
+    pkey = tuple((round(float(p[0]), 3), round(float(p[1]), 3)) for p in poly)
+    mkey = (float(meta.get("resolution", 0.0)), tuple(float(v) for v in (meta.get("origin") or (0.0, 0.0))[:2])) if isinstance(meta, dict) else ()
+    return (map_pgm, live_env_pgm, ms.st_mtime_ns, ms.st_size, ls.st_mtime_ns, ls.st_size, pkey, mkey)
+
+
 def _cached_zone_sig(map_pgm: str, live_env_pgm: str, poly: list, meta: dict):
     try:
-        import os
-        ms, ls = os.stat(map_pgm), os.stat(live_env_pgm)
-        pkey = tuple((round(float(p[0]), 3), round(float(p[1]), 3)) for p in poly)
-        mkey = (float(meta.get("resolution", 0.0)), tuple(float(v) for v in (meta.get("origin") or (0.0, 0.0))[:2])) if isinstance(meta, dict) else ()
-        key = (map_pgm, live_env_pgm, ms.st_mtime_ns, ms.st_size, ls.st_mtime_ns, ls.st_size, pkey, mkey)
+        key = _zone_sig_key(map_pgm, live_env_pgm, poly, meta)
     except OSError:
         return zone_live_env_sig(map_pgm, live_env_pgm, poly, meta)
     with _SIG_CACHE_LOCK:

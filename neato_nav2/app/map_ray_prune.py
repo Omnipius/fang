@@ -87,14 +87,10 @@ def _box_open(mask: np.ndarray, radius: int) -> np.ndarray:
 def _seed_border_bfs(not_free: np.ndarray) -> np.ndarray:
     h, w = not_free.shape
     ext = np.zeros((h, w), dtype=bool)
-    for x in range(w):
-        for y in (0, h - 1):
-            if not_free[y, x] and not ext[y, x]:
-                _bfs_comp(not_free, ext, y, x)
-    for y in range(h):
-        for x in (0, w - 1):
-            if not_free[y, x] and not ext[y, x]:
-                _bfs_comp(not_free, ext, y, x)
+    border = [(y, x) for x in range(w) for y in (0, h - 1)] + [(y, x) for y in range(1, h - 1) for x in (0, w - 1)]
+    for y, x in border:
+        if not_free[y, x] and not ext[y, x]:
+            _bfs_comp(not_free, ext, y, x)
     return ext
 
 

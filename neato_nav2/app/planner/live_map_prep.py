@@ -80,6 +80,11 @@ def _visit_hole_nbrs(cr: int, cc: int, new_holes, vis, q, static_wall, open_floo
     return dp, df, hw
 
 
+def _hole_fill_ok(touches: bool, has_cleared: bool, hits_wall: bool, perim: int, floor_perim: int) -> bool:
+    floor_ok = (perim == 0) or (floor_perim / float(perim) <= 0.35)
+    return touches and (not has_cleared) and (not hits_wall) and floor_ok
+
+
 def _collect_hole_touch(new_holes: np.ndarray, touch_dil: np.ndarray, cleared_live: np.ndarray, vis: np.ndarray, r0: int, c0: int, static_wall: np.ndarray = None, open_floor: np.ndarray = None):
     comp, touches, has_cleared, hits_wall, perim, floor_perim = [], False, False, False, 0, 0
     q = deque([(r0, c0)])
@@ -91,8 +96,7 @@ def _collect_hole_touch(new_holes: np.ndarray, touch_dil: np.ndarray, cleared_li
         has_cleared = has_cleared or bool(cleared_live[cr, cc])
         dp, df, hw = _visit_hole_nbrs(cr, cc, new_holes, vis, q, static_wall, open_floor)
         perim, floor_perim, hits_wall = perim + dp, floor_perim + df, (hits_wall or hw)
-    floor_ok = (perim == 0) or (floor_perim / float(perim) <= 0.35)
-    return comp, touches and (not has_cleared) and (not hits_wall) and floor_ok
+    return comp, _hole_fill_ok(touches, has_cleared, hits_wall, perim, floor_perim)
 
 
 def _fill_holes_touching_live(wall_occ: np.ndarray, live_touch: np.ndarray, cleared_live: np.ndarray = None, static_wall: np.ndarray = None, open_floor: np.ndarray = None, res: float = 0.05) -> np.ndarray:

@@ -228,19 +228,24 @@ def _resolve_rear_dist(ranges: list, wall_fit, dock_rear_angle_deg: float):
     return None if fb is None else (False, fb[0], fb[1])
 
 
+def _fallback_side_if_needed(ranges: list, dock_wall_target: float, back_fit_ok: bool, bump_found: bool, side_ok: bool, d_wall):
+    if side_ok or (back_fit_ok and bump_found):
+        return d_wall, True
+    d_wall_fb, wall_ok = _fallback_right_wall_d(ranges, dock_wall_target)
+    return d_wall_fb, (back_fit_ok or wall_ok)
+
+
 def _resolve_rear_and_side(ranges: list, wall_fit, bump: dict, dock_wall_target: float, dock_rear_angle_deg: float, default_yaw: float):
     rd = _resolve_rear_dist(ranges, wall_fit, dock_rear_angle_deg)
     if rd is None:
         return None
     back_fit_ok, d_back, back_n = rd
-    d_dock = float(bump["d_dock_face"]) if bump["found"] else d_back
-    dist_to_contacts = max(0.05, (d_dock - 0.068) if bump["found"] else (d_back - 0.155))
+    bump_found = bool(bump["found"])
+    d_dock = float(bump["d_dock_face"]) if bump_found else d_back
+    dist_to_contacts = max(0.05, (d_dock - 0.068) if bump_found else (d_back - 0.155))
     side_ok, d_wall, side_yaw, right_n = _fit_side_wall(ranges, dist_to_contacts, default_yaw)
-    if not side_ok and (not back_fit_ok or not bump["found"]):
-        d_wall, wall_ok = _fallback_right_wall_d(ranges, dock_wall_target)
-        if not back_fit_ok and not wall_ok:
-            return None
-    return back_fit_ok, d_back, back_n, d_dock, dist_to_contacts, side_ok, d_wall, side_yaw, right_n
+    d_wall, ok = _fallback_side_if_needed(ranges, dock_wall_target, back_fit_ok, bump_found, side_ok, d_wall)
+    return (back_fit_ok, d_back, back_n, d_dock, dist_to_contacts, side_ok, d_wall, side_yaw, right_n) if ok else None
 
 
 def _build_dock_measurement(wall_fit, bump: dict, rear_side: tuple, dock_wall_yaw_ref: float) -> dict:

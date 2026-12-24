@@ -48,21 +48,22 @@ def _pts_len_m(pts: list) -> float:
     return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:]))
 
 
-def _split_safe_subruns(drives: list, roi: dict) -> list:
-    samples = _sample_run_pts(drives, step_m=0.04)
-    nav = roi["safe"]
-    subs, cur = [], []
-    for wx, wy in samples:
-        lr, lc = w2roi(roi, wx, wy)
-        ok = 0 <= lr < roi["h"] and 0 <= lc < roi["w"] and bool(nav[lr, lc])
-        if ok:
-            cur.append((wx, wy))
-        elif cur:
-            if _pts_len_m(cur) >= 0.20:
-                subs.append(cur)
-            cur = []
+def _flush_subrun(subs: list, cur: list):
     if cur and _pts_len_m(cur) >= 0.20:
         subs.append(cur)
+
+
+def _split_safe_subruns(drives: list, roi: dict) -> list:
+    nav, h, w = roi["safe"], roi["h"], roi["w"]
+    subs, cur = [], []
+    for wx, wy in _sample_run_pts(drives, step_m=0.04):
+        lr, lc = w2roi(roi, wx, wy)
+        if 0 <= lr < h and 0 <= lc < w and bool(nav[lr, lc]):
+            cur.append((wx, wy))
+        elif cur:
+            _flush_subrun(subs, cur)
+            cur = []
+    _flush_subrun(subs, cur)
     return subs
 
 

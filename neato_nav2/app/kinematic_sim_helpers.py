@@ -37,26 +37,29 @@ def _neighbors_8(cr: int, cc: int, h: int, w: int):
                     yield nr, nc
 
 
+def _bfs_obs_comp(raw_obs: np.ndarray, obs_vis: np.ndarray, r0: int, c0: int) -> list:
+    h, w = raw_obs.shape
+    comp, q_obs = [(r0, c0)], deque([(r0, c0)])
+    obs_vis[r0, c0] = True
+    while q_obs:
+        cr, cc = q_obs.popleft()
+        for nr, nc in _neighbors_8(cr, cc, h, w):
+            if raw_obs[nr, nc] and not obs_vis[nr, nc]:
+                obs_vis[nr, nc] = True
+                comp.append((nr, nc))
+                q_obs.append((nr, nc))
+    return comp
+
+
 def compute_solid_obstacles(raw_obs: np.ndarray, res: float) -> np.ndarray:
     """Return mask of connected obstacle components with area >= 0.14 m^2."""
-    h, w = raw_obs.shape
-    obs_vis = np.zeros_like(raw_obs, dtype=bool)
-    solid_obs = np.zeros_like(raw_obs, dtype=bool)
+    obs_vis, solid_obs = np.zeros_like(raw_obs, dtype=bool), np.zeros_like(raw_obs, dtype=bool)
     min_cells = 0.14 / (res * res)
     ys, xs = np.nonzero(raw_obs)
     for r0, c0 in zip(ys.tolist(), xs.tolist()):
         if obs_vis[r0, c0]:
             continue
-        comp = [(r0, c0)]
-        obs_vis[r0, c0] = True
-        q_obs = deque([(r0, c0)])
-        while q_obs:
-            cr, cc = q_obs.popleft()
-            for nr, nc in _neighbors_8(cr, cc, h, w):
-                if raw_obs[nr, nc] and not obs_vis[nr, nc]:
-                    obs_vis[nr, nc] = True
-                    comp.append((nr, nc))
-                    q_obs.append((nr, nc))
+        comp = _bfs_obs_comp(raw_obs, obs_vis, r0, c0)
         if len(comp) >= min_cells:
             for cr, cc in comp:
                 solid_obs[cr, cc] = True

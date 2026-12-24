@@ -155,36 +155,28 @@ class LiveEnvStoreMixin:
             return np.zeros((h, w), dtype=bool)
         return (chc >= 2) & (lo >= 1.5) & free
 
-    def _build_live_from_mem(self, smap: dict, added_m: np.ndarray, cleared_m: np.ndarray, h: int, w: int):
+    def _merge_added_solid(self, smap: dict, added_m: np.ndarray, keep_m: np.ndarray, h: int, w: int) -> np.ndarray:
         res = float(smap.get("res", 0.05))
         min_c, rad = area_cells_for_m2(0.015, res, min_cells=6), cells_for_m(0.10, res, min_cells=2)
         shifted_occ = getattr(self, "_env_shifted_occ", None)
+        has_shift = shifted_occ is not None and shifted_occ.shape == (h, w)
+        filt_in = added_m & smap["free"] & (~keep_m) & ((~shifted_occ) if has_shift else True)
+        base = self._filter_live_added_clusters(filt_in, min_cells=min_c, rad=rad) | (added_m & (~smap["free"])) | (keep_m & smap["free"])
+        return (base | (added_m & shifted_occ)) if has_shift else base
+
+    def _build_live_from_mem(self, smap: dict, added_m: np.ndarray, cleared_m: np.ndarray, h: int, w: int):
         pinned = getattr(self, "_env_bumper_pinned", None)
-        pin_m = pinned if (pinned is not None and pinned.shape == (h, w)) else np.zeros((h, w), dtype=bool)
-        keep_m = pin_m | self._close_confirmed_mask(smap["free"], h, w)
-        if shifted_occ is not None and shifted_occ.shape == (h, w):
-            non_shifted = added_m & smap["free"] & (~shifted_occ) & (~keep_m)
-            added_solid = (
-                self._filter_live_added_clusters(non_shifted, min_cells=min_c, rad=rad)
-                | (added_m & shifted_occ) | (added_m & (~smap["free"])) | (keep_m & smap["free"])
-            )
-        else:
-            added_solid = self._filter_live_added_clusters(added_m & smap["free"] & (~keep_m), min_cells=min_c, rad=rad) | (added_m & (~smap["free"])) | (keep_m & smap["free"])
-        if not (np.any(added_solid) or np.any(cleared_m)):
-            return None
-        rec_arr = getattr(self, "_env_reconciled_arr", None)
+        keep_m = (pinned if (pinned is not None and pinned.shape == (h, w)) else np.zeros((h, w), dtype=bool)) | self._close_confirmed_mask(smap["free"], h, w)
+        added_solid = self._merge_added_solid(smap, added_m, keep_m, h, w)
+        if not (np.any(added_solid) or np.any(cleared_m)): return None
+        rec_arr, clr_ok = getattr(self, "_env_reconciled_arr", None), cleared_m & (~keep_m)
         if rec_arr is not None and rec_arr.shape == (h, w):
             arr_live = np.array(rec_arr, dtype=np.uint8, copy=True)
-            arr_live[keep_m & smap["free"]] = 0
-            arr_live[cleared_m & (~keep_m)] = 255
-            occ_live = (arr_live < 100)
-            free_live = (arr_live >= 230)
-            return occ_live, free_live, arr_live
-        base_arr = smap.get("arr", np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)))
-        arr_live = np.array(base_arr, dtype=np.uint8, copy=True)
-        arr_live[added_solid] = 0
-        arr_live[cleared_m & (~keep_m)] = 255
-        return (smap["occ"] | added_solid) & (~(cleared_m & (~keep_m))), (smap["free"] & (~added_solid)) | (cleared_m & (~keep_m)), arr_live
+            arr_live[keep_m & smap["free"]], arr_live[clr_ok] = 0, 255
+            return (arr_live < 100), (arr_live >= 230), arr_live
+        arr_live = np.array(smap.get("arr", np.where(smap["occ"], 0, np.where(smap["free"], 254, 205))), dtype=np.uint8, copy=True)
+        arr_live[added_solid], arr_live[clr_ok] = 0, 255
+        return (smap["occ"] | added_solid) & (~clr_ok), (smap["free"] & (~added_solid)) | clr_ok, arr_live
 
     def _build_live_from_disk(self, smap: dict, pgm_p: str, h: int, w: int):
         try:

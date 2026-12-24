@@ -93,27 +93,29 @@ def _collect_component(
     return comp, touches_ext
 
 
+def _border_ext_halo(ext_unk: np.ndarray, h: int, w: int, res: float) -> np.ndarray:
+    border = np.zeros((h, w), dtype=bool)
+    border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
+    return dilate_8(ext_unk | border, cells_for_m(0.15, res, min_cells=3))
+
+
+def _island_area_bounds(res: float, min_cells, max_cells) -> tuple:
+    return (
+        area_cells_for_m2(0.05, res, min_cells=20) if min_cells is None else int(min_cells),
+        area_cells_for_m2(1.75, res, min_cells=700) if max_cells is None else int(max_cells),
+    )
+
+
 def extract_furniture_islands(smap: dict, min_cells: int = None, max_cells: int = None) -> list:
     """Extract interior movable furniture islands from a static map dictionary."""
-    occ = smap.get("occ")
-    free = smap.get("free")
+    occ, free = smap.get("occ"), smap.get("free")
     if occ is None or free is None:
         return []
-    h, w = int(smap["h"]), int(smap["w"])
-    res = float(smap.get("res", 0.05))
-    lo_c = area_cells_for_m2(0.05, res, min_cells=20) if min_cells is None else int(min_cells)
-    hi_c = area_cells_for_m2(1.75, res, min_cells=700) if max_cells is None else int(max_cells)
-    unknown = (~occ) & (~free)
-    ext_unk = _flood_exterior_unknown(unknown)
-    border = np.zeros((h, w), dtype=bool)
-    border[0, :] = True
-    border[-1, :] = True
-    border[:, 0] = True
-    border[:, -1] = True
-    near_ext = dilate_8(ext_unk | border, cells_for_m(0.15, res, min_cells=3))
-    solid = occ | (unknown & (~ext_unk))
-    vis = np.zeros((h, w), dtype=bool)
-    islands = []
+    h, w, res = int(smap["h"]), int(smap["w"]), float(smap.get("res", 0.05))
+    lo_c, hi_c = _island_area_bounds(res, min_cells, max_cells)
+    ext_unk = _flood_exterior_unknown((~occ) & (~free))
+    near_ext, solid = _border_ext_halo(ext_unk, h, w, res), occ | (((~occ) & (~free)) & (~ext_unk))
+    vis, islands = np.zeros((h, w), dtype=bool), []
     ys, xs = np.nonzero(solid)
     for r0, c0 in zip(ys.tolist(), xs.tolist()):
         if vis[r0, c0]:
@@ -121,12 +123,7 @@ def extract_furniture_islands(smap: dict, min_cells: int = None, max_cells: int 
         comp, touches_ext = _collect_component(solid, vis, near_ext, int(r0), int(c0))
         if (not touches_ext) and lo_c <= len(comp) <= hi_c:
             cells = np.asarray(comp, dtype=np.int32)
-            islands.append({
-                "id": len(islands),
-                "cells": cells,
-                "boundary": _extract_boundary_cells(cells, h, w),
-                "area": int(len(comp)),
-            })
+            islands.append({"id": len(islands), "cells": cells, "boundary": _extract_boundary_cells(cells, h, w), "area": int(len(comp))})
     return islands
 
 

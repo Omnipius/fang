@@ -57,30 +57,30 @@ class CornerRotateMixin:
             self._wait_motion_ev(self.move_done_ev, 3.5)
             self._stationary_pose_fix("pre_turn_clear")
 
+    def _back_after_rotate_bump(self, back_m: float, wait_s: float):
+        if back_m < 0.010:
+            return None
+        self.move_done_ev.clear()
+        self.stalled_ev.clear()
+        self._send_move_m(-back_m, 0.06)
+        st_b = self._wait_motion_ev(self.move_done_ev, wait_s)
+        ab = self._abort_status()
+        if ab is not None:
+            return ab
+        return {"success": False, "status": st_b} if st_b in ("cancelled", "fault") else None
+
     def _retry_rotate_after_bump(self, tyaw: float, st_r: str, attempt: int, confirmed: bool, max_back: float, wait_s: float, label: str):
         back_m = self._rear_backup_for_bump(max_back, max_back)
-        if st_r == "bumper":
-            bmask = self._current_bumper_mask()
-            if bmask:
-                self._record_bumper_obstacle(bmask, confirmed=confirmed)
+        if st_r == "bumper" and (bmask := self._current_bumper_mask()):
+            self._record_bumper_obstacle(bmask, confirmed=confirmed)
         tag = "[TURN_BUMP]" if attempt == 1 else "[TURN_BUMP_2]"
         msg = f"Rotate interrupted ({st_r})" if attempt == 1 else "Second rotate bump"
         self.get_logger().info(f"{tag} {msg} -> backing {int(round(back_m * 1000))}mm and retrying")
-        if back_m >= 0.010:
-            self.move_done_ev.clear()
-            self.stalled_ev.clear()
-            self._send_move_m(-back_m, 0.06)
-            st_b = self._wait_motion_ev(self.move_done_ev, wait_s)
-            ab = self._abort_status()
-            if ab is not None:
-                return None, ab
-            if st_b in ("cancelled", "fault"):
-                return None, {"success": False, "status": st_b}
+        if (err := self._back_after_rotate_bump(back_m, wait_s)) is not None:
+            return None, err
         self._stationary_pose_fix(label)
         ab = self._abort_status()
-        if ab is not None:
-            return None, ab
-        return self._send_rotate_and_wait(tyaw, 12.0), None
+        return (None, ab) if ab is not None else (self._send_rotate_and_wait(tyaw, 12.0), None)
 
     def _post_turn_trim(self, tyaw: float):
         time.sleep(0.15)

@@ -326,17 +326,18 @@ def _solidify_live_obstacles(obs_mask: np.ndarray, max_hole_cells: int = 700, cl
     return obs_mask | _erode8(filled, steps=steps)
 
 
+def _clamp_rc_sample(obs_dist_m: np.ndarray, rf: float, cf: float, h: int, w: int) -> float:
+    return float(obs_dist_m[min(h - 1, max(0, int(round(rf)))), min(w - 1, max(0, int(round(cf))))])
+
+
 def _sample_obs_dist_m(obs_dist_m: np.ndarray, res: float, ox: float, oy: float, h: int, w: int, wx: float, wy: float) -> float:
     """Bilinear lookup of distance-to-obstacle (meters) in map world coordinates."""
-    cf = (float(wx) - ox) / res
-    rf = (h - 1) - (float(wy) - oy) / res
+    cf, rf = (float(wx) - ox) / res, (h - 1) - (float(wy) - oy) / res
     r0, c0 = int(math.floor(rf)), int(math.floor(cf))
-    if rf < -0.5 or rf > h - 0.5 or cf < -0.5 or cf > w - 0.5:
+    if not (-0.5 <= rf <= h - 0.5 and -0.5 <= cf <= w - 0.5):
         return 0.0
-    if r0 < 0 or r0 >= h - 1 or c0 < 0 or c0 >= w - 1:
-        rr = min(h - 1, max(0, int(round(rf))))
-        cc = min(w - 1, max(0, int(round(cf))))
-        return float(obs_dist_m[rr, cc])
+    if not (0 <= r0 < h - 1 and 0 <= c0 < w - 1):
+        return _clamp_rc_sample(obs_dist_m, rf, cf, h, w)
     fr, fc = rf - r0, cf - c0
     d00, d01 = float(obs_dist_m[r0, c0]), float(obs_dist_m[r0, c0 + 1])
     d10, d11 = float(obs_dist_m[r0 + 1, c0]), float(obs_dist_m[r0 + 1, c0 + 1])

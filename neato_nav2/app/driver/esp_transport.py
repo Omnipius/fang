@@ -196,6 +196,9 @@ class EspTransportMixin:
                 out[p[0]] = p[1]
         return out
 
+    def _uart_tier1_done(self) -> bool:
+        return bool(self.uart_recovered_ev.is_set() or self.uart_dead_ev.is_set() or self.goal_cancel_ev.is_set() or not self.sock)
+
     def _wait_uart_tier1(self, request_esp: bool) -> bool:
         if request_esp:
             self.uart_recovered_ev.clear()
@@ -203,9 +206,7 @@ class EspTransportMixin:
             if self.sock and self.auto_mode:
                 self._send_line("#UART_RECOVER")
         wait_until = time.monotonic() + 12.0
-        while time.monotonic() < wait_until:
-            if self.uart_recovered_ev.is_set() or self.uart_dead_ev.is_set() or self.goal_cancel_ev.is_set() or not self.sock:
-                break
+        while time.monotonic() < wait_until and not self._uart_tier1_done():
             time.sleep(0.25)
         return self.uart_recovered_ev.is_set()
 

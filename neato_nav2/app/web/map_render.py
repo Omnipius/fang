@@ -255,6 +255,11 @@ def _render_base_nav_rgb(map_pgm: str) -> tuple:
     return nav_arr, rgb
 
 
+def _apply_optional_ir(rgb: np.ndarray, ir_arr, lidar_occ, flags: dict, is_granular: bool):
+    if flags["ir_both"] or flags["ir_only"]:
+        _overlay_ir_agreement(rgb, ir_arr, lidar_occ, show_both=flags["ir_both"], show_only=flags["ir_only"], has_lidar_ref=(flags["lidar"] or is_granular))
+
+
 def _render_composite_map_png(
     meta: dict = None, show_lidar: bool = True, show_ir: bool = True,
     paths: dict = None, layer_flags: dict = None,
@@ -264,10 +269,8 @@ def _render_composite_map_png(
     nav_arr, rgb = _render_base_nav_rgb(p["MAP_PGM"])
     need_lidar_ref = flags["lidar"] or flags["ir_both"] or (is_granular and flags["ir_only"])
     lidar_occ = _overlay_lidar_layer(rgb, nav_arr, paths=p, show_lidar=flags["lidar"], show_legs=flags["legs"], load_lidar_occ=need_lidar_ref)
-    need_ir = any(flags[k] for k in ("ir_both", "ir_only", "glass", "low", "recessed"))
-    ir_arr = _load_ir_array(rgb.shape[:2], paths=p) if need_ir else None
-    if flags["ir_both"] or flags["ir_only"]:
-        _overlay_ir_agreement(rgb, ir_arr, lidar_occ, show_both=flags["ir_both"], show_only=flags["ir_only"], has_lidar_ref=(flags["lidar"] or is_granular))
+    ir_arr = _load_ir_array(rgb.shape[:2], paths=p) if any(flags[k] for k in ("ir_both", "ir_only", "glass", "low", "recessed")) else None
+    _apply_optional_ir(rgb, ir_arr, lidar_occ, flags, is_granular)
     _apply_live_env_tint(rgb, paths=p)
     _apply_discrepancy_and_markers(rgb, ir_arr, meta, p, flags)
     buf = io.BytesIO()

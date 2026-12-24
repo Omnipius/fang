@@ -361,25 +361,22 @@ def _cleared_in_expanded_zone(
     return int(np.sum(sub & _dilate_4_steps(in_poly, cells_for_m(0.10, res, min_cells=2))))
 
 
+def _valid_opened_paths(map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict) -> bool:
+    return bool(zone_poly and meta and os.path.exists(map_pgm) and os.path.exists(live_env_pgm))
+
+
 def zone_has_newly_opened_floor(
     map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, min_cells: int = None, tracker=None
 ) -> bool:
     """True if live_env_pgm has >= min_cells uncleaned newly cleared cells inside zone_poly."""
-    if not zone_poly or not meta or not os.path.exists(map_pgm) or not os.path.exists(live_env_pgm):
+    if not _valid_opened_paths(map_pgm, live_env_pgm, zone_poly, meta):
         return False
     try:
         res = float(meta.get("resolution", 0.05))
         eff_min = area_cells_for_m2(0.06, res, min_cells=12) if min_cells is None else int(min_cells)
-        with open(map_pgm, "rb") as _bfp:
-            with Image.open(_bfp) as bim:
-                base_arr = np.array(bim.convert("L"))
-        with open(live_env_pgm, "rb") as _lfp:
-            with Image.open(_lfp) as lim:
-                live_arr = np.array(lim.convert("L"))
-        if base_arr.shape != live_arr.shape:
-            return False
-        cleared = (base_arr < 230) & (live_arr >= 230)
-        if not np.any(cleared):
+        base_arr, live_arr = _load_pgm_pair_gray(map_pgm, live_env_pgm)
+        cleared = (base_arr < 230) & (live_arr >= 230) if base_arr.shape == live_arr.shape else None
+        if cleared is None or not np.any(cleared):
             return False
         return _cleared_in_expanded_zone(cleared, zone_poly, meta, tracker=tracker) >= eff_min
     except Exception:

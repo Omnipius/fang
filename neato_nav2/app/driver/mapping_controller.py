@@ -382,17 +382,20 @@ class MappingControllerMixin:
         with self._get_save_lock():
             return self._save_mapping_locked()
 
-    def _export_mapping_source(self) -> tuple:
-        builder = getattr(self, "_remap_2cm", None)
-        if builder is not None and hasattr(builder, "export_snapshot"):
+    def _export_from_builder(self, builder):
+        if hasattr(builder, "export_snapshot"):
             snap = builder.export_snapshot()
-            if not snap:
-                return None, None, None, "No 2 cm Chamfer-locked scans integrated yet"
-            return snap["exported"], snap["close_occ"], snap["aux_layers"], ""
-        if builder is not None and hasattr(builder, "export_raw_map_and_close_occ"):
+            return (snap["exported"], snap["close_occ"], snap["aux_layers"], "") if snap else (None, None, None, "No 2 cm Chamfer-locked scans integrated yet")
+        if hasattr(builder, "export_raw_map_and_close_occ"):
             exported, close_occ = builder.export_raw_map_and_close_occ()
             aux = builder.export_aux_layers() if hasattr(builder, "export_aux_layers") else None
             return exported, close_occ, aux, "No 2 cm Chamfer-locked scans integrated yet"
+        return None
+
+    def _export_mapping_source(self) -> tuple:
+        builder = getattr(self, "_remap_2cm", None)
+        if builder is not None and (res := self._export_from_builder(builder)) is not None:
+            return res
         exported, err = self._extract_active_slam_raw()
         close_occ = builder.export_close_occ_mask() if (builder is not None and hasattr(builder, "export_close_occ_mask")) else None
         return exported, close_occ, None, err

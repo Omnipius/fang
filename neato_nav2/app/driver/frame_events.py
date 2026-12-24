@@ -168,15 +168,8 @@ class FrameEventsMixin:
             return True
         return False
 
-    def _dispatch_event_frame(self, ev: str):
-        self.last_event = ev
-        self.motion_tracker.record_event(ev, kind="esp")
-        self.get_logger().info(f"ESP32 event: {ev}")
-        if self._handle_simple_event(ev) or self._handle_uart_event(ev):
-            return
-        if ev.startswith("BUMPER"):
-            self._handle_bumper_event(ev)
-        elif ev.startswith("SIDE_GRAZE"):
+    def _handle_meta_event(self, ev: str):
+        if ev.startswith("SIDE_GRAZE"):
             parts = ev.split()
             gmask = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
             self.get_logger().info(f"[SIDE_GRAZE] Smooth onboard side deflection (mask={gmask})")
@@ -185,3 +178,14 @@ class FrameEventsMixin:
             if src:
                 self.lds_source = src
                 self.get_logger().info(f"[LDS_SOURCE] Active LIDAR source: {self.lds_source}")
+
+    def _dispatch_event_frame(self, ev: str):
+        self.last_event = ev
+        self.motion_tracker.record_event(ev, kind="esp")
+        self.get_logger().info(f"ESP32 event: {ev}")
+        if self._handle_simple_event(ev) or self._handle_uart_event(ev):
+            return
+        if ev.startswith("BUMPER"):
+            self._handle_bumper_event(ev)
+        else:
+            self._handle_meta_event(ev)

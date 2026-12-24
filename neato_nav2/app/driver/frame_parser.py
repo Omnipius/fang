@@ -37,20 +37,22 @@ class FrameParserMixin(FrameEventsMixin):
             except queue.Empty:
                 pass
 
+    def _clear_front_onsets_if_idle(self, now_b: float):
+        if getattr(self, "_front_clear_ts", 0.0) <= 0.0:
+            self._front_clear_ts = now_b
+        if (now_b - getattr(self, "_front_clear_ts", 0.0)) >= 0.35:
+            self._lfront_onset_ts = self._rfront_onset_ts = 0.0
+
     def _update_front_bumper_onsets(self, bmask: int, now_b: float):
         lf_on, rf_on = bool(bmask & 2), bool(bmask & 4)
         if lf_on and getattr(self, "_lfront_onset_ts", 0.0) <= 0.0:
             self._lfront_onset_ts = now_b
         if rf_on and getattr(self, "_rfront_onset_ts", 0.0) <= 0.0:
             self._rfront_onset_ts = now_b
-        if not lf_on and not rf_on:
-            if getattr(self, "_front_clear_ts", 0.0) <= 0.0:
-                self._front_clear_ts = now_b
-            if (now_b - getattr(self, "_front_clear_ts", 0.0)) >= 0.35:
-                self._lfront_onset_ts = 0.0
-                self._rfront_onset_ts = 0.0
-        else:
+        if lf_on or rf_on:
             self._front_clear_ts = 0.0
+        else:
+            self._clear_front_onsets_if_idle(now_b)
 
     def _apply_optional_telem_fields(self, parts: list):
         if len(parts) >= 13:
