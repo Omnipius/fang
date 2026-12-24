@@ -69,9 +69,20 @@ def _tilt_band_range(s: float, z_turret: float, z_min: float, z_max: float) -> f
     return float("inf")
 
 
+def _ray_valid_finite(r: float) -> bool:
+    return math.isfinite(r) and 0.16 <= r <= 5.05
+
+
+def _tilt_hit_outcome(r: float, s: float, cos_a: float, z_turret: float, r_band_h: float, z_min: float, z_max: float):
+    z_hit, r_horiz = z_turret + r * s, r * cos_a
+    if z_min <= z_hit <= z_max:
+        return (r_horiz, False, r_horiz)
+    return (None, True, min(r_horiz, r_band_h))
+
+
 def _tilt_eval_ray(r: float, deg: int, u_x: float, u_y: float, z_turret: float, z_min: float, z_max: float):
     is_inf = math.isinf(r) and r > 0.0
-    if not is_inf and not (math.isfinite(r) and 0.16 <= r <= 5.05):
+    if not is_inf and not _ray_valid_finite(r):
         return None
     ang = math.radians(deg)
     s = u_x * math.cos(ang) + u_y * math.sin(ang)
@@ -79,8 +90,7 @@ def _tilt_eval_ray(r: float, deg: int, u_x: float, u_y: float, z_turret: float, 
     r_band_h = _tilt_band_range(s, z_turret, z_min, z_max) * cos_a
     if is_inf:
         return (None, True, r_band_h) if r_band_h < 4.5 else None
-    z_hit, r_horiz = z_turret + r * s, r * cos_a
-    return (None, True, min(r_horiz, r_band_h)) if not (z_min <= z_hit <= z_max) else (r_horiz, False, r_horiz)
+    return _tilt_hit_outcome(r, s, cos_a, z_turret, r_band_h, z_min, z_max)
 
 
 def filter_scan_by_tilt(

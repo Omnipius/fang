@@ -240,6 +240,15 @@ def _dedup_pulled_pts(fs: tuple, pulled: list, fg: tuple) -> list:
     return out
 
 
+def _raw_route_or_line(mask: np.ndarray, s: tuple, g: tuple):
+    return [s, g] if _line_clear_on_mask(mask, s, g) else _astar_grid_path(mask, s, g)
+
+
+def _pull_twice(mask: np.ndarray, raw: list) -> list:
+    pulled = _string_pull(mask, raw)
+    return list(reversed(_string_pull(mask, list(reversed(pulled))))) if len(pulled) >= 3 else pulled
+
+
 def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
     """Find a shortest Euclidean A* string-pulled polyline in mask connecting start_rc to goal_rc."""
     fs, fg = (float(start_rc[0]), float(start_rc[1])), (float(goal_rc[0]), float(goal_rc[1]))
@@ -250,13 +259,8 @@ def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
         return []
     if s == g:
         return [fs, (float(s[0]), float(s[1])), fg]
-    raw = [s, g] if _line_clear_on_mask(mask, s, g) else _astar_grid_path(mask, s, g)
-    if not raw:
-        return []
-    pulled = _string_pull(mask, raw)
-    if len(pulled) >= 3:
-        pulled = list(reversed(_string_pull(mask, list(reversed(pulled)))))
-    return _dedup_pulled_pts(fs, pulled, fg)
+    raw = _raw_route_or_line(mask, s, g)
+    return _dedup_pulled_pts(fs, _pull_twice(mask, raw), fg) if raw else []
 
 
 def _seed_border_bg(vis: np.ndarray) -> deque:

@@ -47,23 +47,27 @@ def _icp_inlier_rms(src: np.ndarray, dst: np.ndarray, R: np.ndarray, t: np.ndarr
     return float(np.sqrt(np.mean(pool ** 2))), int(np.sum(inliers))
 
 
+def _icp_inlier_mask(nn_d: np.ndarray, it: int, max_dist: float, n_src: int):
+    thresh = max_dist if it < 10 else min(max_dist, max(35.0, float(np.percentile(nn_d, 85)) * 1.8))
+    mask = nn_d <= thresh
+    return mask if np.sum(mask) >= 15 else np.argsort(nn_d)[: max(15, n_src // 3)]
+
+
+def _icp_converged(it: int, dR: np.ndarray, dt: np.ndarray) -> bool:
+    return it >= 10 and abs(math.atan2(dR[1, 0], dR[0, 0])) < 1e-6 and float(np.linalg.norm(dt)) < 1e-3
+
+
 def _icp_2d(src: np.ndarray, dst: np.ndarray, init_theta: float = 0.0, init_t=None, max_dist: float = 150.0, max_iter: int = 60):
     R = _rot2d(init_theta)
     t = np.zeros(2, dtype=np.float64) if init_t is None else np.array(init_t, dtype=np.float64)
     for it in range(max_iter):
         transformed = (src @ R.T) + t
-        diff = transformed[:, None, :] - dst[None, :, :]
-        d2 = np.sum(diff * diff, axis=2)
+        d2 = np.sum((transformed[:, None, :] - dst[None, :, :]) ** 2, axis=2)
         nn_idx = np.argmin(d2, axis=1)
-        nn_d = np.sqrt(d2[np.arange(len(src)), nn_idx])
-        thresh = max_dist if it < 10 else min(max_dist, max(35.0, float(np.percentile(nn_d, 85)) * 1.8))
-        mask = nn_d <= thresh
-        if np.sum(mask) < 15:
-            mask = np.argsort(nn_d)[: max(15, len(src) // 3)]
+        mask = _icp_inlier_mask(np.sqrt(d2[np.arange(len(src)), nn_idx]), it, max_dist, len(src))
         dR, dt = _best_fit_transform_2d(transformed[mask], dst[nn_idx[mask]])
-        R = dR @ R
-        t = dR @ t + dt
-        if it >= 10 and abs(math.atan2(dR[1, 0], dR[0, 0])) < 1e-6 and float(np.linalg.norm(dt)) < 1e-3:
+        R, t = dR @ R, dR @ t + dt
+        if _icp_converged(it, dR, dt):
             break
     rms, inl_count = _icp_inlier_rms(src, dst, R, t, 40.0)
     return math.atan2(R[1, 0], R[0, 0]), t, rms, inl_count

@@ -194,6 +194,13 @@ class BumperSensorsMixin:
             return base - r_fil
         return math.hypot(px - rear_cx, py) - d_half_w
 
+    @staticmethod
+    def _ray_tight_front_corner(r: float, deg: int, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float) -> bool:
+        if not (0.16 <= r <= 1.2):
+            return False
+        px, py = lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg))
+        return px >= 0.06 and abs(py) <= (d_half_w + 0.025) and math.hypot(px, py) < thresh_m
+
     def _front_corner_tight(self, thresh_m: float = 0.260, turn_rad: float = 0.0) -> bool:
         """True if D-corner swing arc will collide (>=2 rays) during rotation or tight front-corner sector."""
         ranges = self.last_ranges
@@ -206,11 +213,7 @@ class BumperSensorsMixin:
             return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad))
         tight = 0
         for deg in range(360):
-            r = ranges[deg]
-            if not (0.16 <= r <= 1.2):
-                continue
-            px, py = lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg))
-            if px >= 0.06 and abs(py) <= (d_half_w + 0.025) and math.hypot(px, py) < thresh_m:
+            if self._ray_tight_front_corner(ranges[deg], deg, lx_off, ly_off, d_half_w, thresh_m):
                 tight += 1
                 if tight >= 2:
                     return True

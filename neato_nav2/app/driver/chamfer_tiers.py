@@ -117,10 +117,14 @@ class ChamferTiersMixin:
         res4["tier"], res4["accept"] = 4, True
         return res4
 
+    @staticmethod
+    def _tier2_beats_tier1(res2: dict, t1_accept: bool, t1_raw: float) -> bool:
+        return bool(res2.get("ok") and res2.get("accept") and ((not t1_accept) or float(res2["best_err"]) <= t1_raw - 0.012 or t1_raw > 0.075))
+
     @classmethod
     def _try_tier2_wide(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, cur_trim, cur_inlier, laser_x, laser_y, t1_accept, t1_raw, aux=None):
         res2 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=False, laser_x=laser_x, laser_y=laser_y, aux=aux)
-        if not (res2.get("ok") and res2.get("accept") and ((not t1_accept) or float(res2["best_err"]) <= t1_raw - 0.012 or t1_raw > 0.075)):
+        if not cls._tier2_beats_tier1(res2, t1_accept, t1_raw):
             return None
         if tier2_wide_jump_needs_proof(cur_trim, cur_inlier, res2):
             blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, float(res2["best_x"]), float(res2["best_y"]), float(res2["best_yaw"]), laser_x=laser_x, laser_y=laser_y)

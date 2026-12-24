@@ -31,6 +31,18 @@ def _file_sig(path: str):
         return None
 
 
+def _env_pair_sig(map_pgm: str, live_env_pgm: str) -> tuple:
+    sig = (_file_sig(map_pgm), _file_sig(live_env_pgm))
+    return sig, (sig[0] is not None and sig[1] is not None)
+
+
+def _run_opened_check(check_fn):
+    try:
+        return bool(check_fn())
+    except Exception:
+        return None
+
+
 def _sample_loop_pts(fl: list, step_m: float = 0.10) -> list:
     drives = [
         (float(w["x"]), float(w["y"]))
@@ -141,13 +153,11 @@ class ReplanGuard:
     ) -> bool:
         if not self.can_replan_proactive(cur_env, pose_xy, now=now):
             return False
-        sig = (_file_sig(map_pgm), _file_sig(live_env_pgm))
-        has_sig = sig[0] is not None and sig[1] is not None
+        sig, has_sig = _env_pair_sig(map_pgm, live_env_pgm)
         if has_sig and sig == self._opened_false_sig:
             return False
-        try:
-            opened = bool(check_fn())
-        except Exception:
+        opened = _run_opened_check(check_fn)
+        if opened is None:
             return False
         if not opened and has_sig:
             self._opened_false_sig = sig

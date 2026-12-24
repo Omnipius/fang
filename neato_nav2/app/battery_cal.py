@@ -31,6 +31,14 @@ def _interp_curve(x: float, pts: tuple) -> float:
     return pts[-1][1]
 
 
+def _battery_inputs_finite(raw: float, eff_empty: float, eff_full: float) -> bool:
+    return math.isfinite(raw) and math.isfinite(eff_empty) and math.isfinite(eff_full)
+
+
+def _is_default_battery_range(eff_empty: float, eff_full: float) -> bool:
+    return math.isclose(eff_empty, 40.0, abs_tol=1e-9) and math.isclose(eff_full, 100.0, abs_tol=1e-9)
+
+
 def calibrate_battery_pct(
     raw_pct: float,
     empty_raw: Optional[float] = None,
@@ -40,9 +48,9 @@ def calibrate_battery_pct(
     raw = float(raw_pct)
     eff_empty = BATT_EMPTY_RAW_PCT if empty_raw is None else float(empty_raw)
     eff_full = BATT_FULL_RAW_PCT if full_raw is None else float(full_raw)
-    if not (math.isfinite(raw) and math.isfinite(eff_empty) and math.isfinite(eff_full)):
+    if not _battery_inputs_finite(raw, eff_empty, eff_full):
         return 0.0
-    if math.isclose(eff_empty, 40.0, abs_tol=1e-9) and math.isclose(eff_full, 100.0, abs_tol=1e-9):
+    if _is_default_battery_range(eff_empty, eff_full):
         return round(max(0.0, min(100.0, _interp_curve(raw, _BATT_RAW_CURVE))), 1)
     span = max(1.0, eff_full - eff_empty)
     return round(max(0.0, min(100.0, ((raw - eff_empty) / span) * 100.0)), 1)

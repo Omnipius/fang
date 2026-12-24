@@ -120,16 +120,20 @@ class NeatoDriver(
         self.dock_staging_yaw = float(os.environ.get("NEATO_DOCK_STAGING_YAW", "0.0"))
         self._apply_saved_dock_calibration()
 
+    def _apply_saved_dock_wall_target(self, cal: dict):
+        if self.dock_wall_target > 0.0:
+            return
+        wt = float(cal.get("dock_wall_target_m", 0.0))
+        wy = float(cal.get("dock_wall_yaw_ref_rad", self.dock_wall_yaw_ref))
+        if math.isfinite(wt) and wt > 0.0 and math.isfinite(wy):
+            self.dock_wall_target, self.dock_wall_yaw_ref = wt, wy
+
     def _apply_saved_dock_wall(self, cal: dict):
         try:
             rear = float(cal.get("dock_rear_angle_deg", self.dock_rear_angle_deg))
             if math.isclose(self.dock_rear_angle_deg, 180.0, abs_tol=1e-6) and math.isfinite(rear):
                 self.dock_rear_angle_deg = rear
-            wt = float(cal.get("dock_wall_target_m", 0.0))
-            wy = float(cal.get("dock_wall_yaw_ref_rad", self.dock_wall_yaw_ref))
-            if self.dock_wall_target <= 0.0 and math.isfinite(wt) and wt > 0.0 and math.isfinite(wy):
-                self.dock_wall_target = wt
-                self.dock_wall_yaw_ref = wy
+            self._apply_saved_dock_wall_target(cal)
         except (TypeError, ValueError):
             pass
 

@@ -405,9 +405,14 @@ def _resize_tripod(item: tuple, s_c: float, nav_free: np.ndarray, res: float):
     return (item[0], "tripod", item[2], None, s_c, s_c, item[6], new_c, list(new_c)) if _tripod_resize_ok(corners, new_c, nav_free, res) else None
 
 
+def _canonical_ref_members(fam: str, matched: list, members: list) -> list:
+    if fam != "rect":
+        return members
+    return [m for m in members if matched[m][1] == "rect4"] or members
+
+
 def _canonical_group_dims(fam: str, matched: list, members: list) -> tuple:
-    ref = [m for m in members if matched[m][1] == "rect4"] if fam == "rect" else members
-    dims = [_item_dims(matched[m]) for m in (ref or members)]
+    dims = [_item_dims(matched[m]) for m in _canonical_ref_members(fam, matched, members)]
     return float(np.median([d[0] for d in dims])), float(np.median([d[1] for d in dims]))
 
 

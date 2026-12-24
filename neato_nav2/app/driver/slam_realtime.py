@@ -89,19 +89,25 @@ def _build_coarse_meta(occ: np.ndarray, bh: int, ox: float, oy: float, r0: int, 
     }
 
 
+def _lo_patch_bounds(builder, cx: float, cy: float, half_m: float):
+    res_m = float(builder.res) if hasattr(builder, "res") else (1.0 / float(builder.inv_res))
+    eff_half = min(half_m, 4.0) if res_m < 0.015 else half_m
+    half_px = int(round(eff_half * builder.inv_res))
+    cc = int(round((cx - builder.ox) * builder.inv_res))
+    cr = (builder.h - 1) - int(round((cy - builder.oy) * builder.inv_res))
+    r0, r1 = max(0, cr - half_px), min(builder.h, cr + half_px)
+    c0, c1 = max(0, cc - half_px), min(builder.w, cc + half_px)
+    return None if (r1 <= r0 or c1 <= c0) else (r0, r1, c0, c1, res_m)
+
+
 def _snapshot_lo_patch(builder, cx: float, cy: float, half_m: float):
     with builder.lock:
         if not builder.initialized or builder.log_odds is None or builder.obs_mask is None:
             return None
-        res_m = float(builder.res) if hasattr(builder, "res") else (1.0 / float(builder.inv_res))
-        eff_half = min(half_m, 4.0) if res_m < 0.015 else half_m
-        half_px = int(round(eff_half * builder.inv_res))
-        cc = int(round((cx - builder.ox) * builder.inv_res))
-        cr = (builder.h - 1) - int(round((cy - builder.oy) * builder.inv_res))
-        r0, r1 = max(0, cr - half_px), min(builder.h, cr + half_px)
-        c0, c1 = max(0, cc - half_px), min(builder.w, cc + half_px)
-        if r1 <= r0 or c1 <= c0:
+        bounds = _lo_patch_bounds(builder, cx, cy, half_m)
+        if bounds is None:
             return None
+        r0, r1, c0, c1, res_m = bounds
         return (
             builder.log_odds[r0:r1, c0:c1].copy(),
             builder.obs_mask[r0:r1, c0:c1].copy(),

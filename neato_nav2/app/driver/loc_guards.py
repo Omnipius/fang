@@ -7,17 +7,27 @@ import math
 from driver.geom_utils import wrap_angle
 
 
-def drift_guard_tier2_metrics_ok(res: dict) -> bool:
-    """Validate Tier-2/3 metrics for synchronous drift-guard stationary recovery."""
-    if abs(float(res.get("dyaw_deg", 0.0))) > 40.0 or float(res.get("cur_trim_err", res.get("cur_err", 0.0))) < 0.10:
-        return False
-    if float(res.get("best_trim_err", res.get("best_err", 9.9))) > 0.065 or float(res.get("cur_inlier", 0.0)) >= 0.50:
-        return False
+def _tier2_drift_bounds_ok(res: dict) -> bool:
     return (
-        float(res.get("dpos", 0.0)) <= 1.50 and float(res.get("best_err", 9.9)) <= 0.085
+        abs(float(res.get("dyaw_deg", 0.0))) <= 40.0
+        and float(res.get("cur_trim_err", res.get("cur_err", 0.0))) >= 0.10
+        and float(res.get("best_trim_err", res.get("best_err", 9.9))) <= 0.065
+        and float(res.get("cur_inlier", 0.0)) < 0.50
+    )
+
+
+def _tier2_inlier_gain_ok(res: dict) -> bool:
+    return (
+        float(res.get("dpos", 0.0)) <= 1.50
+        and float(res.get("best_err", 9.9)) <= 0.085
         and float(res.get("best_inlier", 0.0)) >= 0.55
         and (float(res.get("cur_err", 0.0)) - float(res.get("best_err", 9.9))) >= 0.10
     )
+
+
+def drift_guard_tier2_metrics_ok(res: dict) -> bool:
+    """Validate Tier-2/3 metrics for synchronous drift-guard stationary recovery."""
+    return _tier2_drift_bounds_ok(res) and _tier2_inlier_gain_ok(res)
 
 
 def _reject_tier3_jump(best_err: float, res: dict) -> bool:

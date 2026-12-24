@@ -121,10 +121,14 @@ def _inner_metrics(raw_arr: np.ndarray, bbox: tuple, res: float, visited_mask) -
     return free_frac, rec_occ, vis_in
 
 
+def _strong_edge_count(edge_cov: dict) -> int:
+    return sum(1 for v in edge_cov.values() if v >= 0.50)
+
+
 def _has_rect_support(fill: float, corners: int, edge_cov: dict) -> bool:
-    strong2 = sum(1 for v in edge_cov.values() if v >= 0.50)
     if fill >= 0.85:
         return True
+    strong2 = _strong_edge_count(edge_cov)
     if corners == 4 and strong2 >= 2:
         return True
     return fill >= 0.72 and corners >= 3 and strong2 >= 3

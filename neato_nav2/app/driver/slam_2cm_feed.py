@@ -57,18 +57,25 @@ def _extract_tilt_pair(driver, scan_seq):
     return entry if (entry is not None and len(entry) == 2) else (None, None)
 
 
+def _right_ray_dropped(tilt_dropped) -> bool:
+    return bool(tilt_dropped and len(tilt_dropped) > 270 and tilt_dropped[270])
+
+
+def _ir_sample_right_range(ranges) -> float:
+    return float(ranges[270]) if (ranges is not None and len(ranges) >= 360) else -1.0
+
+
 def _forward_ir_sample(driver, builder, ranges: list, rx: float, ry: float, rth: float, tilt_dropped):
-    if tilt_dropped and len(tilt_dropped) > 270 and tilt_dropped[270]:
-        return
-    if not hasattr(builder, "record_ir_sample"):
+    if _right_ray_dropped(tilt_dropped) or not hasattr(builder, "record_ir_sample"):
         return
     ir_mm = float(getattr(driver, "wall_sensor_mm", 255.0))
     lds_mm = float(getattr(driver, "lds_wall_gap_mm", -1.0))
-    r_right = float(ranges[270]) if (ranges is not None and len(ranges) >= 360) else -1.0
     kin = getattr(driver, "kinematics", None) or {}
-    zero_mm = float(kin.get("wall_sensor_zero_mm", 0.0))
-    d_half_w = float(kin.get("d_half_w", 0.168))
-    builder.record_ir_sample(rx, ry, rth, ir_mm, lds_mm, r_right, wall_zero_mm=zero_mm, d_half_w=d_half_w)
+    builder.record_ir_sample(
+        rx, ry, rth, ir_mm, lds_mm, _ir_sample_right_range(ranges),
+        wall_zero_mm=float(kin.get("wall_sensor_zero_mm", 0.0)),
+        d_half_w=float(kin.get("d_half_w", 0.168)),
+    )
 
 
 def _log_warn(driver, msg: str):

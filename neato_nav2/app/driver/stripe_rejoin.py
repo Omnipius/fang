@@ -124,6 +124,15 @@ class StripeRejoinMixin:
         res = smap["res"]
         return int(round((smap["h"] - 1) - (wy - smap["oy"]) / res)), int(round((wx - smap["ox"]) / res))
 
+    @staticmethod
+    def _in_bounds_free(free: np.ndarray, r: int, c: int, h: int, w: int) -> bool:
+        return 0 <= r < h and 0 <= c < w and bool(free[r, c])
+
+    @classmethod
+    def _goal_wall_dist(cls, dmap, smap: dict, gx: float, gy: float, h: int, w: int) -> float:
+        gr, gc = cls._smap_rc(smap, gx, gy)
+        return float(dmap[gr, gc]) if (0 <= gr < h and 0 <= gc < w) else 0.18
+
     @classmethod
     def _edge_end_offset_pt(cls, ctx: dict, d0: float):
         if d0 < -0.05:
@@ -132,10 +141,9 @@ class StripeRejoinMixin:
         dmap, free, h, w = smap["dist_map"], smap["free"], smap["h"], smap["w"]
         end_x, end_y = ctx["gx"] + (ctx["rx"] - ctx["px"]), ctx["gy"] + (ctx["ry"] - ctx["py"])
         er, ec = cls._smap_rc(smap, end_x, end_y)
-        if not (0 <= er < h and 0 <= ec < w and free[er, ec]):
+        if not cls._in_bounds_free(free, er, ec, h, w):
             return None
-        gr, gc = cls._smap_rc(smap, ctx["gx"], ctx["gy"])
-        g_dist = float(dmap[gr, gc]) if (0 <= gr < h and 0 <= gc < w) else 0.18
+        g_dist = cls._goal_wall_dist(dmap, smap, ctx["gx"], ctx["gy"], h, w)
         return None if float(dmap[er, ec]) < (g_dist - 0.02) else (end_x, end_y)
 
     def _edge_rejoin_arc_pts(self, ctx: dict, d0: float, rem_s: float):

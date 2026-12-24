@@ -19,21 +19,29 @@ def _state_payload(node) -> dict:
     }
 
 
-def _wait_nav_and_state(node, query: str) -> dict:
+def _parse_wait_timeout(query: str) -> float:
     qs = urllib.parse.parse_qs(query or "")
     try:
-        timeout_s = max(0.05, min(2.0, float((qs.get("timeout") or ["0.25"])[0])))
+        return max(0.05, min(2.0, float((qs.get("timeout") or ["0.25"])[0])))
     except ValueError:
-        timeout_s = 0.25
+        return 0.25
+
+
+def _wait_nav_cond(node, cond, timeout_s: float):
+    deadline = time.monotonic() + timeout_s
+    with cond:
+        while node.nav_state == "navigating":
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            cond.wait(timeout=rem)
+
+
+def _wait_nav_and_state(node, query: str) -> dict:
+    timeout_s = _parse_wait_timeout(query)
     cond = getattr(node, "_motion_cond", None)
     if cond is not None and node.nav_state == "navigating":
-        deadline = time.monotonic() + timeout_s
-        with cond:
-            while node.nav_state == "navigating":
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    break
-                cond.wait(timeout=rem)
+        _wait_nav_cond(node, cond, timeout_s)
     return _state_payload(node)
 
 

@@ -150,16 +150,26 @@ def _copy_existing_dock_pose(existing: dict, dock_cal: dict):
             dock_cal[k] = existing[k]
 
 
+def _load_or_compute_dock_cal(existing: dict, dock_calib_ranges, compute_fn) -> dict:
+    if dock_calib_ranges is None and existing:
+        return dict(existing)
+    return compute_fn(dock_calib_ranges)
+
+
+def _should_write_dock_cal(dock_calib_ranges, dock_pose, cal_path: str) -> bool:
+    return (dock_calib_ranges is not None) or (dock_pose is not None) or (not os.path.exists(cal_path))
+
+
 def persist_dock_calibration(
     dock_calib_ranges, compute_fn, cal_path: str = "/data/dock_calibration.json", dock_pose=None, staging_dist_m: float = 0.48,
 ) -> dict:
     existing = load_dock_calibration(cal_path)
-    dock_cal = dict(existing) if (dock_calib_ranges is None and existing) else compute_fn(dock_calib_ranges)
+    dock_cal = _load_or_compute_dock_cal(existing, dock_calib_ranges, compute_fn)
     if dock_pose is not None:
         _apply_dock_pose_fields(dock_cal, dock_pose, staging_dist_m)
     elif existing:
         _copy_existing_dock_pose(existing, dock_cal)
-    if (dock_calib_ranges is not None) or (dock_pose is not None) or (not os.path.exists(cal_path)):
+    if _should_write_dock_cal(dock_calib_ranges, dock_pose, cal_path):
         _atomic_write_json(cal_path, dock_cal)
         _mirror_dock_cal_to_ha(cal_path)
     return dock_cal

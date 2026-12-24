@@ -272,22 +272,17 @@ def _apply_shifted_to_state(entry: dict, cur_islands_occ, protected, shifted_occ
     })
 
 
+def _candidate_matches_prev(prev, entry: dict, shifted: bool) -> bool:
+    if prev is None or bool(prev.get("shifted")) != shifted:
+        return False
+    return abs(prev["dr"] - entry["dr"]) <= 1 and abs(prev["dc"] - entry["dc"]) <= 1 and abs(prev["deg"] - entry["deg"]) <= 5.0
+
+
 def _bump_lock_candidate(lock_candidates, locked_islands: dict, entry: dict, min_confirm: int = 3):
     if lock_candidates is None:
         return
-    iid = entry["id"]
-    prev = lock_candidates.get(iid)
-    shifted = bool(entry.get("shifted"))
-    if (
-        prev is not None
-        and bool(prev.get("shifted")) == shifted
-        and abs(prev["dr"] - entry["dr"]) <= 1
-        and abs(prev["dc"] - entry["dc"]) <= 1
-        and abs(prev["deg"] - entry["deg"]) <= 5.0
-    ):
-        cnt = int(prev.get("count", 1)) + 1
-    else:
-        cnt = 1
+    iid, prev, shifted = entry["id"], lock_candidates.get(entry["id"]), bool(entry.get("shifted"))
+    cnt = (int(prev.get("count", 1)) + 1) if _candidate_matches_prev(prev, entry, shifted) else 1
     if cnt >= min_confirm:
         lock_candidates.pop(iid, None)
         locked_islands[iid] = entry
