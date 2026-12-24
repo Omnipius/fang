@@ -220,7 +220,7 @@ def make_behavior_driver():
     d._is_world_keepout = lambda x, y: False
     d._record_bumper_obstacle = lambda m, confirmed=False: None
     d._clear_costmaps = lambda keep_bumpers=False: None
-    d._auto_relocalize_if_drifted = lambda force_global=False: None
+    d._auto_relocalize_if_drifted = lambda force_global=False, **kw: None
     d._escape_open_space = lambda prefer_back=True: None
     d._build_stripe_line_path = lambda *a, **k: [(0.5, 0.5), (1.0, 0.5)]
     d._plan_with_recovery = lambda *a, **k: [(0.5, 0.5), (1.0, 0.5)]

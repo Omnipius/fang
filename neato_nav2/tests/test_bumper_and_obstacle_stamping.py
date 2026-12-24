@@ -240,6 +240,17 @@ class BumperAndObstacleStampingTests(unittest.TestCase):
         self.assertEqual(res_jmp["reason"], "excessive_tier2_jump")
         self.assertEqual(applied, [])
 
+    def test_bumper_tap_uses_tier1_only_and_suppresses_stamping_when_drifted(self):
+        drv = make_behavior_driver()
+        calls = []
+        drv._auto_relocalize_if_drifted = lambda **kw: (calls.append(kw), {"reseeded": True})[1]
+        self.assertTrue(drv._reloc_or_wall_nudge_on_tap())
+        self.assertEqual(calls, [{"force_global": False, "allow_wide": False, "allow_full_yaw": False}])
+        drv._high_err_streak = 10
+        ctx = {"bmask": 2, "is_snag": False, "front_min": 0.9, "t_front": 0.24, "consec": 4, "on_mapped_wall": False, "x": 1.0, "y": 1.0}
+        self.assertFalse(drv._tap_qualifies_for_confirm(ctx))
+        self.assertTrue(drv._leg_scan_unavailable(False, False, False, {"h": 10, "w": 10}))
+
 
 if __name__ == "__main__":
     unittest.main()

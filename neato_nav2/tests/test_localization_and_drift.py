@@ -263,6 +263,71 @@ class LocalizationAndDriftTests(unittest.TestCase):
         self.assertAlmostEqual(drv.odom_y, 2.50, places=4)
         self.assertAlmostEqual(drv.odom_th, 0.45, places=4)
 
+    def _make_reloc_stub(self, res_dict: dict):
+        drv = make_stub_driver()
+        drv._load_static_map = lambda: self.smap
+        drv.tf_map_odom = [3.87, 18.02, 0.0]
+        drv.amcl_pose = [3.87, 18.02, 0.0]
+        drv.last_known_amcl = [3.87, 18.02, 0.0]
+        drv._last_scan_odom = (0.0, 0.0, 0.0)
+        drv._last_scan_seq = 5
+        drv._last_scan_ts = time.monotonic()
+        drv._broadcast_odom_tf = lambda stamp=None: None
+        drv._update_amcl_from_tf = lambda: neato_driver.NeatoDriver._update_amcl_from_tf(drv)
+        drv._clear_costmaps = lambda: None
+        drv._send_line = lambda *a, **kw: True
+        drv._wait_fresh_scan = lambda timeout=2.5: True
+        drv._chamfer_track_step = lambda *a, **kw: dict(res_dict)
+        return drv
+
+    def test_auto_relocalize_rejects_excessive_non_global_tier2_jump(self):
+        drv = self._make_reloc_stub({
+            "ok": True, "accept": True, "tier": 2, "dpos": 1.28, "dyaw_deg": -68.0,
+            "cur_err": 0.214, "best_err": 0.096, "cur_trim_err": 0.16, "best_trim_err": 0.075,
+            "cur_inlier": 0.30, "best_inlier": 0.60, "best_ray_blocked": 0.0,
+            "best_x": 3.42, "best_y": 16.82, "best_yaw": -1.19,
+        })
+        res = neato_driver.NeatoDriver._auto_relocalize_if_drifted(drv, force_global=False)
+        self.assertIs(res.get("reseeded"), False)
+        self.assertEqual(res.get("reason"), "excessive_jump")
+        self.assertEqual(drv.amcl_pose, [3.87, 18.02, 0.0])
+
+    def test_auto_relocalize_allows_moderate_tier2_and_strict_drift_recovery(self):
+        from driver.loc_guards import reloc_jump_rejected
+        drv = self._make_reloc_stub({
+            "ok": True, "accept": True, "tier": 2, "dpos": 0.43, "dyaw_deg": 3.0,
+            "cur_err": 0.288, "best_err": 0.044, "cur_trim_err": 0.22, "best_trim_err": 0.032,
+            "cur_inlier": 0.20, "best_inlier": 0.72, "best_ray_blocked": 0.02,
+            "best_x": 4.05, "best_y": 14.15, "best_yaw": -0.03,
+        })
+        res = neato_driver.NeatoDriver._auto_relocalize_if_drifted(drv, force_global=False)
+        self.assertIs(res.get("reseeded"), True)
+        self.assertFalse(reloc_jump_rejected({
+            "tier": 2, "dpos": 0.80, "dyaw_deg": 10.0, "best_err": 0.055, "best_trim_err": 0.040,
+            "best_inlier": 0.72, "cur_err": 0.25, "cur_trim_err": 0.18, "cur_inlier": 0.30, "best_ray_blocked": 0.05,
+        }, force_global=False))
+
+    def test_wide_chamfer_rejects_ray_blocked_jump_even_when_raw_err_low(self):
+        pts = neato_driver.NeatoDriver._extract_chamfer_pts(self.scan, step=3)
+        orig_fn = neato_driver.NeatoDriver._chamfer_ray_blocked_frac
+        calls = []
+
+        def _fake_blk(*a, **kw):
+            calls.append(1)
+            return 0.32
+
+        neato_driver.NeatoDriver._chamfer_ray_blocked_frac = classmethod(_fake_blk)
+        try:
+            ok, blk = neato_driver.NeatoDriver._accept_wide_chamfer(
+                self.smap, pts[0], pts[1], 1.8, 1.8, 0.0, -0.0929, -0.0007,
+                0.24, 0.30, 0.085, 0.050, 0.65, 0.12, 0.80, 12.0,
+            )
+        finally:
+            neato_driver.NeatoDriver._chamfer_ray_blocked_frac = orig_fn
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(ok)
+        self.assertGreater(blk, 0.18)
+
 
 if __name__ == "__main__":
     unittest.main()

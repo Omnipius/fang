@@ -162,6 +162,8 @@ class MissionStripesMixin:
         st, ok = self._send_edge_goal_with_retry(rs, tw, fl_line, via, fl_d, f"{zname} furniture", f"edging {zname} furniture", mid_goal=(not end_corner), chain_wps=fl[w_idx : t_idx + 1])
         if not ok:
             return t_idx + 1, False
+        if self._driver_drift_aborted(st):
+            return t_idx + 1, self._abort(rs, "fault", f"Localization lost during {zname} furniture — stopped safely", capture_snap=True)
         if st != "done:4":
             self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
             return self._advance_after_skipped_corner(fl, t_idx), True
@@ -363,6 +365,8 @@ class MissionStripesMixin:
             return True
         if st in ("cancelled", "fault"):
             return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)") if st == "cancelled" else self._handle_stripe_fault(rs, ctx, zname)
+        if self._driver_drift_aborted(st):
+            return self._abort(rs, "fault", f"Localization lost during {zname} stripes — stopped safely", capture_snap=True)
         ctx["rec_tries"], ctx["snag_tries"], ctx["consec_fail"], ctx["idx"] = 0, 0, ctx["consec_fail"] + 1, adv
         self.mgr.get_logger().warning(f"Skipping {zname} stripe {ctx['idx'] + 1} ({st}, consec={ctx['consec_fail']})")
         return True

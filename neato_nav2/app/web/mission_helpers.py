@@ -486,3 +486,9 @@ class MissionHelpersMixin:
                 os.remove(p) if os.path.exists(p) else None
             except Exception:
                 pass
+
+    def _driver_drift_aborted(self, st: str) -> bool:
+        if st in ("done:4", "cancelled", "fault", "brush_snag"):
+            return False
+        err = str((self.mgr.get_live_state()["status"] or {}).get("last_error") or "").lower()
+        return "localization drift unrecoverable" in err

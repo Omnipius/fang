@@ -175,9 +175,12 @@ class BumperRecoveryMixin:
         args = (dm, int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"]))
         return any(self._pt_near_wall_dm(cpx, cpy, *args) for cpx, cpy in self._bumper_contact_points(bmask))
 
+    def _is_localization_drifted(self) -> bool:
+        return int(getattr(self, "_high_err_streak", 0) or 0) >= 4
+
     def _tap_qualifies_for_confirm(self, ctx: dict) -> bool:
         bmask = ctx["bmask"]
-        if ctx["is_snag"] or bmask == 0:
+        if ctx["is_snag"] or bmask == 0 or self._is_localization_drifted():
             return False
         if ctx["front_min"] > (ctx["t_front"] + 0.07) or ctx["consec"] >= 3:
             return True
@@ -317,7 +320,7 @@ class BumperRecoveryMixin:
         return old_cleared, bool(hit_near and leg_info["leg_dist_m"] >= 0.06 and not old_leg_hit)
 
     def _leg_scan_unavailable(self, loc_fixed: bool, near_wall: bool, is_snag: bool, smap) -> bool:
-        return loc_fixed or near_wall or is_snag or smap is None or (hasattr(self, "_scan_too_stale_for_reloc") and self._scan_too_stale_for_reloc(False))
+        return loc_fixed or near_wall or is_snag or self._is_localization_drifted() or smap is None or (hasattr(self, "_scan_too_stale_for_reloc") and self._scan_too_stale_for_reloc(False))
 
     def _classify_leg_context(self, cx: float, cy: float, smap: dict, loc_fixed: bool, near_wall: bool, is_snag: bool = False) -> tuple:
         if self._leg_scan_unavailable(loc_fixed, near_wall, is_snag, smap):
@@ -447,7 +450,7 @@ class BumperRecoveryMixin:
         return ctx
 
     def _reloc_or_wall_nudge_on_tap(self) -> bool:
-        if bool((self._auto_relocalize_if_drifted(force_global=False) or {}).get("reseeded")): return True
+        if bool((self._auto_relocalize_if_drifted(force_global=False, allow_wide=False, allow_full_yaw=False) or {}).get("reseeded")): return True
         smap = self._load_static_map()
         wall_d, wall_vec = self._contact_wall_info(int(self.last_bump_event_mask), smap)
         return self._try_wall_bumper_pose_nudge(smap, wall_vec, wall_d) if (0.015 <= wall_d <= 0.12) else False

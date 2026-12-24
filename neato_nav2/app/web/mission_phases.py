@@ -452,6 +452,8 @@ class MissionPhasesMixin:
         ring, cur, c_pose, floops, stripes, ok = self._apply_edge_replan_if_any(rs, ectx, ring, ei, cur, zid, z_idx, zname, zone_poly, c_pose, floops, stripes)
         if not ok: return ring, ei, floops, stripes, False
         st, target_idx, target_wp, ok = self._step_edge_waypoint(rs, ring, ei, cur, did_rc, c_pose, zname)
+        if ok and self._driver_drift_aborted(st):
+            return ring, ei, floops, stripes, self._abort(rs, "fault", f"Localization lost during {zname} edge — stopped safely", capture_snap=True)
         return ring, (self._advance_edge_index(ectx, ring, ei, st, target_idx, target_wp, zname) if ok else ei), floops, stripes, ok
 
     def _edge_ring_loop(self, rs: dict, ectx: dict, ring: list, zid: str, z_idx: int, zname: str, zone_poly: list, floops: list, stripes: list) -> tuple:

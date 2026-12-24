@@ -83,13 +83,15 @@ class ChamferTiersMixin:
         second_raw3 = refined3[1][0] if len(refined3) >= 2 else 9.9
         if not (cls._tier3_err_ok(best_raw3, raw_cur_err) and (second_raw3 - best_raw3 >= 0.012) and best_inlier3 >= max(0.55, cur_inlier + 0.15)):
             return None
-        if cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, bx3, by3, byaw3, laser_x=laser_x, laser_y=laser_y) > 0.18:
+        blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, bx3, by3, byaw3, laser_x=laser_x, laser_y=laser_y)
+        if blk > 0.18:
             return None
         return {
             "ok": True, "accept": True, "tier": 3,
             "cur_err": round(raw_cur_err, 4), "best_err": round(best_raw3, 4),
             "cur_trim_err": round(cur_trim, 4), "best_trim_err": round(best_trim3, 4),
             "cur_inlier": round(cur_inlier, 3), "best_inlier": round(best_inlier3, 3),
+            "best_ray_blocked": round(blk, 3),
             "second_err": round(second_raw3, 4), "best_x": bx3, "best_y": by3, "best_yaw": byaw3,
             "dpos": round(math.hypot(bx3 - cur_x, by3 - cur_y), 3),
             "dyaw_deg": round(math.degrees(wrap_angle(byaw3 - cur_yaw)), 1),

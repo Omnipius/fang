@@ -253,11 +253,17 @@ class ChamferMatchMixin:
             return True
         return margin >= 0.012 and cls._wide_inlier_ok(cur_inlier, best_inlier)
 
+    @staticmethod
+    def _wide_needs_ray_check(dpos: float, dyaw_deg: float, best_raw: float, raw_cur_err: float) -> bool:
+        return dpos >= 0.30 or abs(dyaw_deg) >= 18.0 or (best_raw >= 0.105 and raw_cur_err >= 0.20)
+
     @classmethod
     def _accept_wide_chamfer(cls, smap, rel_x, rel_y, bx, by, byaw, laser_x, laser_y, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, dpos, dyaw_deg):
-        need_blk = best_raw >= 0.105 and raw_cur_err >= 0.20
+        need_blk = cls._wide_needs_ray_check(dpos, dyaw_deg, best_raw, raw_cur_err)
         best_blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, bx, by, byaw, laser_x=laser_x, laser_y=laser_y) if need_blk else 0.0
         if raw_cur_err <= 0.085 or (dpos < 0.06 and abs(dyaw_deg) < 4.0):
+            return False, best_blk
+        if (dpos >= 0.30 or abs(dyaw_deg) >= 18.0) and best_blk > 0.18:
             return False, best_blk
         if not cls._wide_jump_allowed(dpos, dyaw_deg, cur_inlier, best_inlier, second_raw - best_raw):
             return False, best_blk

@@ -302,7 +302,7 @@ class BumperTapActionsMixin:
         if getattr(self, "sock", None) is not None:
             self._send_line("#STOP_WHEELS")
         self._wait_fresh_scan(timeout=3.5)
-        self._auto_relocalize_if_drifted(force_global=False)
+        self._auto_relocalize_if_drifted(force_global=False, allow_wide=False, allow_full_yaw=False)
         pts2 = self._post_bump_rejoin_pts(ctx, force_nav2, ec_handled, ec_hold, ec_lat)
         pts2_ideal = bool(pts2)
         if not pts2:

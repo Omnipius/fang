@@ -93,3 +93,12 @@ def live_env_scan_trusted(
     if uerr < 0.038 and u_inlier >= 0.58:
         return True
     return uerr < 0.060 and u_trim < 0.032 and u_inlier >= 0.62 and ray_blocked_frac <= 0.15
+
+
+def reloc_jump_rejected(res: dict, force_global: bool) -> bool:
+    """Reject large non-global Tier-2/3 relocalization jumps unless strict drift-guard proof holds."""
+    if force_global or int(res.get("tier", 1)) < 2:
+        return False
+    if float(res.get("dpos", 0.0)) <= 0.45 and abs(float(res.get("dyaw_deg", 0.0))) <= 40.0:
+        return False
+    return not (drift_guard_tier2_metrics_ok(res) and float(res.get("best_ray_blocked", 0.0)) <= 0.18)

@@ -164,6 +164,7 @@ class BrushEntanglementTests(unittest.TestCase):
 
         s = _S()
         s.mgr = MagicMock()
+        s._driver_drift_aborted = lambda st: False
         ctx = {"idx": 2, "consec_fail": 0, "rec_tries": 0}
         self.assertTrue(s._handle_stripe_result({}, ctx, "brush_snag", 10, "Living Room", next_idx=6))
         self.assertEqual(ctx["idx"], 2)

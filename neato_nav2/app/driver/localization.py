@@ -8,11 +8,8 @@ import time
 
 from driver.geom_utils import wrap_angle
 from driver.loc_guards import (
-    confirm_pending_recovery,
-    drift_guard_tier2_metrics_ok,
-    is_local_clutter_only,
-    live_env_scan_trusted,
-    reject_excessive_recovery_jump,
+    confirm_pending_recovery, drift_guard_tier2_metrics_ok, is_local_clutter_only,
+    live_env_scan_trusted, reject_excessive_recovery_jump, reloc_jump_rejected,
 )
 
 
@@ -230,10 +227,9 @@ class LocalizationMixin:
             return True
         return (not force_global) and float(getattr(self, "_last_scan_ts", 0.0)) > 0.0 and (time.monotonic() - float(self._last_scan_ts)) > 8.0
 
-    def _run_reloc_match(self, smap, ranges, cur_x, cur_y, cur_yaw, force_global, lx_off, ly_off, aux=None) -> dict:
-        if force_global:
-            return self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off, aux=aux)
-        return self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, allow_global=False, aux=aux)
+    def _run_reloc_match(self, smap, ranges, cur_x, cur_y, cur_yaw, force_global, lx_off, ly_off, aux=None, allow_wide: bool = True, allow_full_yaw: bool = True) -> dict:
+        if force_global: return self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off, aux=aux)
+        return self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=allow_wide, allow_full_yaw=allow_full_yaw, laser_x=lx_off, laser_y=ly_off, allow_global=False, aux=aux)
 
     def _reloc_apply_accepted(self, res: dict, scan_odom, scan_seq, cur_x: float, cur_y: float, cur_yaw: float) -> dict:
         bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
@@ -248,7 +244,7 @@ class LocalizationMixin:
         if not res.get("ok"): return {"reseeded": False, **res}
         return {"reseeded": False, "cur_err": res["cur_err"], "best_err": res["best_err"], "reason": "pose_ok" if (not force_global and res["cur_err"] <= 0.10) else "no_confident_match"}
 
-    def _auto_relocalize_if_drifted(self, force_global: bool = False) -> dict:
+    def _auto_relocalize_if_drifted(self, force_global: bool = False, allow_wide: bool = True, allow_full_yaw: bool = True) -> dict:
         """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
         stale = self._scan_too_stale_for_reloc(force_global)
         smap = None if stale else self._guard_load_map()
@@ -257,8 +253,11 @@ class LocalizationMixin:
             ranges, scan_odom, scan_seq = self._snapshot_scan_and_map()
             scan_odom = self._validated_scan_odom(scan_odom)
             cur_x, cur_y, cur_yaw = self._pose_from_scan_odom(scan_odom)
-            res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset(), aux=self._build_chamfer_aux(scan_seq=scan_seq))
+            res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset(), aux=self._build_chamfer_aux(scan_seq=scan_seq), allow_wide=allow_wide, allow_full_yaw=allow_full_yaw)
             if not (res.get("ok") and res.get("accept")): return self._reloc_rejected_dict(res, force_global)
+            if reloc_jump_rejected(res, force_global):
+                self.get_logger().warning(f"[LOC_RECOVER] Rejected excessive tier={res.get('tier', 0)} jump (dpos={float(res.get('dpos', 0.0)):.3f}m, dyaw={float(res.get('dyaw_deg', 0.0)):+.1f}deg, err={res.get('best_err', 9.9):.3f}m)")
+                return {"reseeded": False, "cur_err": res.get("cur_err"), "best_err": res.get("best_err"), "reason": "excessive_jump"}
             out = self._reloc_apply_accepted(res, scan_odom, scan_seq, cur_x, cur_y, cur_yaw)
         self._clear_costmaps()
         self._wait_fresh_scan(timeout=2.5)

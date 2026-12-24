@@ -22,7 +22,7 @@ from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
 _EDGE_PHS = ("edge", "edge_rev", "edge_reengage", "transit")
 _UNREACHABLE_MARKERS = (
     "found no path", "no recovery path", "no bypass path",
-    "no path", "unable to recover", "occupied on live map",
+    "no path", "unable to recover", "occupied on live map", "localization drift",
 )
 _DIFF_CACHE_LOCK = threading.Lock()
 _DIFF_CACHE = {}

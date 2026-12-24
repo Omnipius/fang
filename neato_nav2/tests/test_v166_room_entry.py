@@ -215,6 +215,7 @@ class ZoneScopedAndTransitReplanTests(unittest.TestCase):
         rec_called = []
         d._recover_disconnect = lambda ctx, **kw: (rec_called.append(ctx), True)[1]
         d._step_edge_waypoint = lambda rs, ring, ei, cur, did_rc, cp, zname: ("done:4", ei, ring[ei], True)
+        d._driver_drift_aborted = lambda st: False
         d._advance_edge_index = lambda ectx, ring, ei, st, tidx, twp, zname: len(ring)
         ring = [{"x": 1.0, "y": 1.0, "yaw": 0.0, "phase": "edge"}, {"x": 1.5, "y": 1.0, "yaw": 0.0, "phase": "edge"}]
         rs = {"vacuum": True, "brush": True, "final_state": "done", "final_msg": ""}
