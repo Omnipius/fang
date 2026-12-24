@@ -10,6 +10,20 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from driver.frontier_explorer_helpers import (
+    driver_on_ext_power,
+    handle_unreachable_frontier,
+    join_thread_if_other,
+    return_link_lost,
+    return_status_terminal,
+    rotate_near_wall_goal,
+    run_return_step,
+    run_srv_undock,
+    stop_wheels_quiet,
+    timed_out_or_fault,
+    valid_arc_min,
+    wait_scan_or_sleep,
+)
 from driver.frontier_grid import (  # noqa: F401
     detect_frontiers,
     driver_has_fault,
@@ -33,8 +47,7 @@ def _log(driver, msg: str):
 def _arc_min_range(ranges: list, lo_deg: int, hi_deg: int) -> float:
     if not ranges or len(ranges) < 360:
         return 0.0
-    vals = [float(ranges[d % 360]) for d in range(lo_deg, hi_deg + 1) if math.isfinite(float(ranges[d % 360])) and float(ranges[d % 360]) > 0.14]
-    return min(vals) if vals else 0.0
+    return valid_arc_min(ranges, lo_deg, hi_deg)
 
 
 def _send_explore_teardown_cmds(drv):
@@ -111,15 +124,10 @@ class FrontierExplorer:
     def stop(self, timeout_s: float = 5.0):
         self._stop_ev.set()
         self._signal_stop_driver()
-        if getattr(self.driver, "sock", None) is not None and hasattr(self.driver, "_send_line"):
-            try:
-                self.driver._send_line("#STOP_WHEELS")
-            except Exception:
-                pass
+        stop_wheels_quiet(self.driver)
         with self._lock:
             th = self._thread
-        if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=timeout_s)
+        join_thread_if_other(th, timeout_s)
 
     def _current_pose(self) -> tuple:
         p = getattr(self.driver, "amcl_pose", None) or [0.0, 0.0, 0.0]
@@ -204,11 +212,7 @@ class FrontierExplorer:
             return "cancelled"
         if self._link_lost() and not self._try_hot_reconnect():
             return "disconnected"
-        if (time.monotonic() - t0) >= self.max_duration_s:
-            return "timeout"
-        if driver_has_fault(self.driver):
-            return "fault"
-        return "low_battery" if self._low_battery_abort() else ""
+        return timed_out_or_fault(t0, self.max_duration_s, self.driver, driver_has_fault, self._low_battery_abort)
 
     def _anchor_mapping_dock_refs(self):
         drv = self.driver
@@ -279,8 +283,7 @@ class FrontierExplorer:
     def _run_return_attempt(self, attempt: int, max_attempts: int) -> tuple:
         """Return (status, progressed) for one replanned return-to-dock leg."""
         grid = self._export_grid()
-        if grid is None:
-            return "abort", False
+        if grid is None: return "abort", False
         raw, _vis, res, ox, oy = grid
         cur_xy = self._current_pose()[:2]
         d_before = math.hypot(cur_xy[0] - self.start_pose[0], cur_xy[1] - self.start_pose[1])
@@ -288,10 +291,8 @@ class FrontierExplorer:
         if not path:
             self._safe_backoff()
             return "retry_wait", False
-        if self._drive_waypoints(path) or self._at_start_dock_area():
-            return "reached", True
-        if not getattr(self.driver, "engaged", False) or getattr(self.driver, "sock", None) is None:
-            return "disconnect", False
+        if self._drive_waypoints(path) or self._at_start_dock_area(): return "reached", True
+        if return_link_lost(self.driver): return "disconnect", False
         nx_xy = self._current_pose()[:2]
         d_after = math.hypot(nx_xy[0] - self.start_pose[0], nx_xy[1] - self.start_pose[1])
         _log(self.driver, f"Return attempt {attempt}/{max_attempts} interrupted (dist {d_before:.2f}m -> {d_after:.2f}m); replanning")
@@ -313,16 +314,9 @@ class FrontierExplorer:
             return False
         stalls = 0
         for attempt in range(1, max_attempts + 1):
-            if self._at_start_dock_area():
-                return True
-            if not self._return_leg_ready(reason):
-                return False
-            status, progressed = self._run_return_attempt(attempt, max_attempts)
-            if status in ("reached", "abort"):
-                return status == "reached"
-            stalls = self._next_return_stalls(status, progressed, stalls)
-            if self._return_step_stop(status, stalls):
-                return False
+            done, stalls = run_return_step(self, reason, attempt, max_attempts, stalls)
+            if done is not None:
+                return done
         return self._at_start_dock_area()
 
     def _align_return_heading(self) -> bool:
@@ -374,10 +368,7 @@ class FrontierExplorer:
             has_telem, has_scan = driver_sensor_flags(self.driver, track_telem)
             if has_telem and has_scan:
                 return
-            if not has_scan and hasattr(self.driver, "_wait_fresh_scan"):
-                self.driver._wait_fresh_scan(timeout=min(2.5, max(0.2, deadline - time.monotonic())))
-            else:
-                time.sleep(0.1)
+            wait_scan_or_sleep(self.driver, has_scan, deadline)
 
     def _reset_map_after_cal(self):
         if self._stop_ev.is_set():
@@ -392,15 +383,11 @@ class FrontierExplorer:
         _log(self.driver, f"Reset 2 cm map post-calibration; keeping dock start_pose={self.start_pose}")
 
     def _undock_if_on_dock(self):
-        if not (getattr(self.driver, "ext_pwr", 0) == 1 or float(getattr(self.driver, "vext_v", 0.0)) >= 10.0):
+        if not driver_on_ext_power(self.driver):
             return
         if getattr(self.driver, "valid_rays", 0) >= 50:
             self.driver.dock_calib_ranges = list(self.driver.last_ranges)
-        if hasattr(self.driver, "srv_undock"):
-            _log(self.driver, "Undocking from charging dock")
-            res = self.driver.srv_undock(None, SimpleNamespace(success=False, message=""))
-            if res is not None and not getattr(res, "success", True):
-                raise RuntimeError(getattr(res, "message", "Undock failed"))
+        run_srv_undock(self.driver, _log)
 
     def _maybe_prepare_start(self, auto_calibrate: bool):
         _log(self.driver, f"Preparing start (auto_calibrate={auto_calibrate})")
@@ -432,8 +419,7 @@ class FrontierExplorer:
             time.sleep(0.5)
             return empty_streak
         raw, vis, res, ox, oy = grid
-        with self._lock:
-            failed = list(self.failed_goals)
+        with self._lock: failed = list(self.failed_goals)
         fronts = detect_frontiers(raw, vis, res, ox, oy, self._current_pose()[:2], failed_goals=failed)
         if not fronts:
             time.sleep(1.0)
@@ -443,18 +429,13 @@ class FrontierExplorer:
         _log(self.driver, f"Navigating to frontier ({gx}, {gy}) dist={goal['dist_m']}m cells={goal['cells']}")
         start_xy = self._current_pose()[:2]
         path = plan_frontier_path(raw, res, ox, oy, start_xy, (gx, gy))
-        if not path:
-            with self._lock:
-                self.failed_goals.append((gx, gy))
-            _log(self.driver, f"Frontier ({gx}, {gy}) unreachable")
-            return 0
+        if not path: return handle_unreachable_frontier(self, gx, gy, _log)
         if not self._drive_waypoints(path):
             cx, cy = self._current_pose()[:2]
             self._record_interrupted_goal(gx, gy, math.hypot(cx - start_xy[0], cy - start_xy[1]))
             return 0
         self.frontiers_visited += 1
-        if goal.get("near_wall") and hasattr(self.driver, "execute_rotate_primitive"):
-            self.driver.execute_rotate_primitive(self._current_pose()[2] + math.pi * 0.5, wait_scan=True)
+        rotate_near_wall_goal(self.driver, goal, self._current_pose)
         return 0
 
     def _run(self, auto_save: bool, auto_calibrate: bool):

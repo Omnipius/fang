@@ -108,3 +108,60 @@ def should_decay_overhang(f: dict, clear_pts: list, touched_ids: set) -> bool:
 def apply_aux_ir_grid(ir_arr: np.ndarray, grid, val: int) -> None:
     if grid is not None and grid.shape == ir_arr.shape:
         ir_arr[grid >= 2] = val
+
+
+def _cell_unvisited(mask: np.ndarray, vis: np.ndarray, ny: int, nx: int, h: int, w: int) -> bool:
+    return 0 <= ny < h and 0 <= nx < w and bool(mask[ny, nx]) and not bool(vis[ny, nx])
+
+
+def enqueue_4_nbrs(mask: np.ndarray, vis: np.ndarray, q, cy: int, cx: int, h: int, w: int) -> None:
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        ny, nx = cy + dy, cx + dx
+        if _cell_unvisited(mask, vis, ny, nx, h, w):
+            vis[ny, nx] = True
+            q.append((ny, nx))
+
+
+def neighbors_8_row(ny: int, cx: int, dy: int, w: int):
+    for dx in (-1, 0, 1):
+        nx = cx + dx
+        if (dy != 0 or dx != 0) and 0 <= nx < w:
+            yield ny, nx
+
+
+def blob_meets_nested(unk_pts: list, occ_pts: list, min_nested: int) -> bool:
+    return len(unk_pts) >= min_nested or (len(unk_pts) + len(occ_pts)) >= min_nested
+
+
+def drop_wedge_pts(pts: list, i: int, tip_span: int) -> list:
+    n = len(pts)
+    drop = {(i + k) % n for k in range(tip_span)}
+    return [p for idx, p in enumerate(pts) if idx not in drop]
+
+
+def poly_signed_area2(pts: list) -> float:
+    n = len(pts)
+    return sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+
+
+def draw_poly_if_valid(draw, poly: list, fill: int, scale_fn) -> None:
+    if len(poly) >= 3:
+        draw.polygon(scale_fn(poly), fill=fill)
+
+
+def atomic_write_gray(path: str, arr: np.ndarray) -> None:
+    import os
+    from PIL import Image
+    tmp_p = f"{path}.tmp.{os.getpid()}.pgm"
+    Image.fromarray(arr, mode="L").save(tmp_p, format="PPM")
+    os.replace(tmp_p, path)
+
+
+def copy_raw_backup_if_missing(map_pgm: str, raw_backup_pgm: str) -> None:
+    import os
+    import shutil
+    if not os.path.exists(raw_backup_pgm) and os.path.exists(map_pgm):
+        tmp_raw = f"{raw_backup_pgm}.tmp.{os.getpid()}.pgm"
+        shutil.copy2(map_pgm, tmp_raw)
+        os.replace(tmp_raw, raw_backup_pgm)
+

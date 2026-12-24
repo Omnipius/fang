@@ -20,11 +20,19 @@ from live_replan import (
 from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
 from web.mission_phase_helpers import pick_splice_start_idx
 from web.mission_replan_helpers import (
+    append_wps_segs,
     drive_xy_points,
+    edge_retry_status_ok,
+    filter_plan_zone_segs,
+    finalize_splice_tail,
     is_furniture_seg,
     nearest_drive_idx,
     reengage_target_and_via,
+    splice_zone_segs,
     sync_preview_zone_entry,
+    tail_dist_ok,
+    tail_frac_too_large,
+    zone_segs_for_merge,
     zone_wp_total,
 )
 
@@ -140,17 +148,9 @@ def _closed_tail_valid(tail: list, ring_rem: list, open_len: int, rem_frac: floa
     rem_old = max(1, len(ring_rem))
     if len(tail) > min(max_tail, max(rem_old + 8, int(rem_old * 1.6) + 4)):
         return False
-    tail_frac = len(tail) / max(1, open_len)
-    if rem_frac <= 0.65 and tail_frac > min(0.92, rem_frac + 0.35):
+    if tail_frac_too_large(len(tail), open_len, rem_frac) or not _tail_preserves_remaining_extent(tail, ring_rem):
         return False
-    if not _tail_preserves_remaining_extent(tail, ring_rem):
-        return False
-    if rem_frac > 0.85:
-        return True
-    d_old, d_new = _polyline_len(ring_rem), _polyline_len(tail)
-    if d_old < 0.35:
-        return d_new <= 1.20
-    return d_new <= max(d_old * 1.8 + 1.0, d_old + 2.5)
+    return True if rem_frac > 0.85 else tail_dist_ok(_polyline_len(ring_rem), _polyline_len(tail))
 
 
 def _ring_override_segments(ring_override: list, zid: str) -> list:
@@ -170,18 +170,8 @@ def _ring_override_segments(ring_override: list, zid: str) -> list:
 def _segments_from_wps(seqs: list, default_phase: str, zid: str) -> list:
     out, seq = [], 0
     for wps in seqs:
-        if not wps:
-            continue
-        px, py = float(wps[0]["x"]), float(wps[0]["y"])
-        for wi in range(1, len(wps)):
-            wpt = wps[wi]
-            if wpt.get("action") == "rotate":
-                continue
-            nx, ny = float(wpt["x"]), float(wpt["y"])
-            if math.hypot(nx - px, ny - py) > 0.01:
-                ph = str(wpt.get("phase") or default_phase)
-                out.append([[round(px, 3), round(py, 3)], [round(nx, 3), round(ny, 3)], ph, zid, seq + wi])
-                px, py = nx, ny
+        if wps:
+            append_wps_segs(out, wps, seq, default_phase, zid)
         seq += len(wps)
     return out
 
@@ -246,8 +236,7 @@ class MissionReplanMixin:
         return rem_stripes, new_floops, cur_env_ver
 
     def _filter_replan_zone_segs(self, plan: dict, zid: str) -> list:
-        segs = [s for s in (plan.get("segments") or []) if self._is_zone_seg(s, zid)]
-        return [s for s in segs if not is_furniture_seg(s)] if getattr(self, "_active_skip_furniture_loops", False) else segs
+        return filter_plan_zone_segs(plan.get("segments") or [], zid, bool(getattr(self, "_active_skip_furniture_loops", False)), self._is_zone_seg)
 
     def _build_single_zone_plan(self, target: list, all_z: list, zid: str, cur_xy: tuple):
         lane_sp = float(getattr(self, "_active_lane_spacing_m", 0.25))
@@ -276,20 +265,13 @@ class MissionReplanMixin:
         return len(seg) >= 3 and seg[2] not in _EDGE_PHS
 
     def _replace_zone_segs(self, old_segs: list, z_segs: list, zid: str) -> list:
-        insert_at = next((i for i, s in enumerate(old_segs) if self._is_zone_seg(s, zid)), len(old_segs))
-        before = [s for s in old_segs[:insert_at] if not self._is_zone_seg(s, zid)]
-        after = [s for s in old_segs[insert_at:] if not self._is_zone_seg(s, zid)]
-        return before + z_segs + after
+        return splice_zone_segs(old_segs, z_segs, zid, self._is_zone_seg)
 
     def _kept_edge_segs(self, old_segs: list, zid: str) -> list:
         return [s for s in old_segs if self._is_zone_seg(s, zid) and s[2] in _EDGE_PHS]
 
     def _merge_zone_segments(self, old_segs: list, new_segs: list, zid: str, ring_override):
-        rest = [s for s in new_segs if self._is_non_edge_seg(s)]
-        if ring_override is not None:
-            z_segs = _ring_override_segments(ring_override, zid) + rest
-        else:
-            z_segs = (self._kept_edge_segs(old_segs, zid) + rest) if self.active_phase in ("furniture", "stripe", "done") else new_segs
+        z_segs = zone_segs_for_merge(old_segs, new_segs, zid, ring_override, self.active_phase, _ring_override_segments, self._kept_edge_segs, self._is_non_edge_seg)
         return self._replace_zone_segs(old_segs, z_segs, zid) if (z_segs or new_segs) else old_segs
 
     def _update_zone_preview_and_total(self, zone_plans: list, z_idx: int, new_zp: dict, ring_override: list = None):
@@ -380,9 +362,13 @@ class MissionReplanMixin:
         return (not MissionReplanMixin._is_corner_wp(wps[t_idx])) and (t_idx - idx) < max_pts and total_len < 6.0
 
     @staticmethod
+    def _chain_drive_start_invalid(wps: list, idx: int) -> bool:
+        return idx >= len(wps) or wps[idx].get("action", "drive") != "drive"
+
+    @staticmethod
     def _chain_straight_drive_run(wps: list, idx: int, blocked_fn=None, max_angle_deg: float = 12.0, max_pts: int = 14) -> tuple:
         """Chain consecutive collinear/near-straight (<=12 deg) drive waypoints without mid-wall stops."""
-        if idx >= len(wps) or wps[idx].get("action", "drive") != "drive":
+        if MissionReplanMixin._chain_drive_start_invalid(wps, idx):
             return idx, None, False
         start_ph, max_rad, t_idx, cur_yaw, total_len = MissionReplanMixin._wp_phase(wps[idx]), math.radians(float(max_angle_deg)), idx, None, 0.0
         while MissionReplanMixin._can_extend_chain(wps, idx, t_idx, max_pts, total_len):
@@ -422,7 +408,7 @@ class MissionReplanMixin:
         return None
 
     def _should_retry_edge_waypoint_via_live_map(self, target_wp: dict, nav_status: str, driver_last_error: str) -> bool:
-        if not target_wp or nav_status in ("done:4", "cancelled", "fault", "brush_snag"):
+        if not edge_retry_status_ok(target_wp, nav_status):
             return False
         if self._edge_waypoints_blocked_by_live_env([target_wp]) or self._waypoint_blocked_by_live_env(target_wp, clearance_m=0.15):
             return False
@@ -464,7 +450,6 @@ class MissionReplanMixin:
             return []
         rem_old, rem_frac = max(1, len(ring) - ei), max(1, len(ring) - ei) / max(1, len(ring))
         tail = _slice_splice_tail(cyc, open_new, rem_frac, closed, ring_end_xy)
-        max_tail = rem_old + max(0, int(max_extra_wps))
         if MissionReplanMixin._tail_too_short(tail, rem_old):
             return []
-        return (tail if _closed_tail_valid(tail, ring[ei:], len(open_new), rem_frac, max_tail) else []) if closed else tail[:max_tail]
+        return finalize_splice_tail(tail, ring[ei:], len(open_new), rem_frac, rem_old + max(0, int(max_extra_wps)), closed, _closed_tail_valid)

@@ -7,6 +7,15 @@ from collections import deque
 import numpy as np
 
 from map_clean_helpers import bumpout_face_hits, is_overhang_cell_isolated
+from map_wall_helpers import (
+    enqueue_4_mask,
+    expand_thick_bounds,
+    ghost_rs_dense,
+    ratio_match_count,
+    recess_row_flags,
+    slit_loop_end,
+    wall_dist_slice,
+)
 
 
 def _axis_view(arr: np.ndarray, horizontal: bool) -> np.ndarray:
@@ -44,12 +53,7 @@ def _find_1d_runs_bounded(sig: np.ndarray, valid_bg: np.ndarray, max_gap: int) -
 
 
 def _thick_at(occ_v: np.ndarray, r: int, c: int, max_t: int) -> bool:
-    w = occ_v.shape[1]
-    lo = hi = c
-    while lo > 0 and occ_v[r, lo - 1] and (hi - lo + 1) <= max_t:
-        lo -= 1
-    while hi + 1 < w and occ_v[r, hi + 1] and (hi - lo + 1) <= max_t:
-        hi += 1
+    lo, hi = expand_thick_bounds(occ_v, r, c, max_t)
     return (hi - lo + 1) <= max_t
 
 
@@ -73,7 +77,7 @@ def _scan_slit_gap(occ_v, ext_v, vis_v, r: int, p: int, wdir: int, max_gap: int)
         if ext_v[r, p]: return gap >= 1
         if _slit_cell_blocked(occ_v, vis_v, r, p): return False
         gap, p = gap + 1, p + wdir
-    return 0 <= p < w and gap >= 1 and bool(ext_v[r, p])
+    return slit_loop_end(occ_v, ext_v, r, p, gap)
 
 
 def _has_narrow_wall_slit(occ_v, ext_v, vis_v, r: int, c: int, wdir: int, max_gap: int) -> bool:
@@ -118,10 +122,9 @@ def _has_wide_return_end(occ_v, ext_v, r0: int, r1: int, c: int, wdir: int, max_
 
 def _ghost_run_scores(occ_v, free_v, ext_v, vis_v, rs: list, c: int, wdir: int, params: tuple) -> tuple:
     max_t, max_gap, need_room = params
-    n = float(len(rs))
-    thin = sum(1 for r in rs if _thick_at(occ_v, r, c, max_t)) / n
+    thin = ratio_match_count(rs, lambda r: _thick_at(occ_v, r, c, max_t))
     slit_rs = [r for r in rs if _has_narrow_wall_slit(occ_v, ext_v, vis_v, r, c, wdir, max_gap)]
-    room = sum(1 for r in rs if _has_open_room_side(free_v, r, c, -wdir, need_room)) / n
+    room = ratio_match_count(rs, lambda r: _has_open_room_side(free_v, r, c, -wdir, need_room))
     return thin, slit_rs, room
 
 
@@ -131,9 +134,7 @@ def _ghost_thresh_ok(thin: float, slit_rs: list, n_rs: int, room: float) -> bool
 
 def _ghost_run_ok(occ_v, free_v, ext_v, vis_v, r0: int, r1: int, c: int, wdir: int, params: tuple, min_hits: int) -> list:
     rs = [r for r in range(r0, r1 + 1) if occ_v[r, c]]
-    if len(rs) < min_hits or (len(rs) / float(r1 - r0 + 1)) < 0.65:
-        return []
-    if _has_wide_return_end(occ_v, ext_v, r0, r1, c, wdir, params[1]):
+    if not ghost_rs_dense(rs, r0, r1, min_hits) or _has_wide_return_end(occ_v, ext_v, r0, r1, c, wdir, params[1]):
         return []
     thin, slit_rs, room = _ghost_run_scores(occ_v, free_v, ext_v, vis_v, rs, c, wdir, params)
     return slit_rs if _ghost_thresh_ok(thin, slit_rs, len(rs), room) else []
@@ -170,21 +171,11 @@ def prune_wall_ghost_lines(raw_occ: np.ndarray, main_free: np.ndarray, ext: np.n
 def _compute_wall_dist_2d(ext_v: np.ndarray, vis_v, wdir: int, max_depth: int) -> np.ndarray:
     """Vectorized distance (0..max_depth, or -1) to ext_v along wdir; checks vis_v before ext_v."""
     h, w = ext_v.shape
-    dist = np.full((h, w), -1, dtype=np.int16)
-    alive = np.ones((h, w), dtype=bool)
+    dist, alive = np.full((h, w), -1, dtype=np.int16), np.ones((h, w), dtype=bool)
     for d in range(0, max_depth + 1):
-        if d == 0:
-            dst, src = slice(0, w), slice(0, w)
-        elif wdir > 0:
-            if d >= w:
-                break
-            dst, src = slice(0, w - d), slice(d, w)
-            alive[:, w - d :] = False
-        else:
-            if d >= w:
-                break
-            dst, src = slice(d, w), slice(0, w - d)
-            alive[:, :d] = False
+        dst, src = wall_dist_slice(w, d, wdir, alive)
+        if dst is None:
+            break
         if vis_v is not None:
             alive[:, dst] &= ~vis_v[:, src]
         hit = alive[:, dst] & ext_v[:, src]
@@ -322,11 +313,7 @@ def _bfs_bumper_comp(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> lis
     while q:
         cy, cx = q.popleft()
         pts.append((cy, cx))
-        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            ny, nx = cy + dy, cx + dx
-            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
-                vis[ny, nx] = True
-                q.append((ny, nx))
+        enqueue_4_mask(mask, vis, q, cy, cx, h, w)
     return pts
 
 
@@ -417,14 +404,7 @@ def _square_one_bumpout(fill_v, trim_v, ext_v, vis_v, close_v, br: int, bc: int,
     bounds = _bumpout_bounds(ext_v, vis_v, br, bc, wdir, res)
     if bounds is None or not _bumpout_span_valid(ext_v, bounds[0], bounds[1], bc, wdir, res):
         return False
-    s0, s1, max_depth = bounds
-    face_c = _pick_bumpout_face_c(close_v, s0, s1, br, bc, wdir)
-    depths = np.array([-1 if d is None else d for d in (_wall_dist_at(ext_v, vis_v, r, face_c, wdir, max_depth) for r in range(s0, s1 + 1))], dtype=np.int16)
-    if not np.any(depths >= 2):
-        return False
-    _stamp_recess_rows(fill_v, s0, face_c, wdir, depths)
-    _mark_shallow_overhang_trim(trim_v, ext_v, s0, s1, face_c, bc, wdir, res)
-    return True
+    return recess_row_flags(fill_v, trim_v, ext_v, vis_v, close_v, br, bc, wdir, res, bounds, _pick_bumpout_face_c, _wall_dist_at, _stamp_recess_rows, _mark_shallow_overhang_trim)
 
 
 def _square_comp_primary_axis(fill_mask, trim_mask, ext, vis, close_anchor, pts: list, res: float):
@@ -449,23 +429,23 @@ def _coerce_bool_grid(mask, shape: tuple):
     return np.asarray(mask, dtype=bool)
 
 
+def _prepare_recess_anchors(occ: np.ndarray, close_occ, bumper_mask) -> tuple:
+    c_occ = _coerce_bool_grid(close_occ, occ.shape)
+    close_anchor = (occ & c_occ) if c_occ is not None else occ.copy()
+    bm = _coerce_bool_grid(bumper_mask, occ.shape)
+    has_bumper = bm is not None and bool(np.any(bm))
+    return close_anchor, (close_anchor | bm if has_bumper else close_anchor), bm, has_bumper
+
+
 def close_unvisited_wall_recesses(main_free: np.ndarray, ext: np.ndarray, occ: np.ndarray, close_occ, visited_mask, res: float, bumper_mask=None) -> tuple:
     """Close unvisited specular wall-front gaps and bumper-anchored rectangular bump-outs."""
     r = max(0.01, float(res))
     vis = _coerce_bool_grid(visited_mask, occ.shape)
-    c_occ = _coerce_bool_grid(close_occ, occ.shape)
-    close_anchor = (occ & c_occ) if c_occ is not None else occ.copy()
-    anchor = close_anchor
-    bm = _coerce_bool_grid(bumper_mask, occ.shape)
-    has_bumper = bm is not None and bool(np.any(bm))
-    if has_bumper:
-        anchor = close_anchor | bm
-    fill_mask = np.zeros_like(main_free, dtype=bool)
-    trim_mask = np.zeros_like(main_free, dtype=bool)
+    close_anchor, anchor, bm, has_bumper = _prepare_recess_anchors(occ, close_occ, bumper_mask)
+    fill_mask, trim_mask = np.zeros_like(main_free, dtype=bool), np.zeros_like(main_free, dtype=bool)
     if r < 0.035:
         _bridge_specular_axis(fill_mask, anchor, main_free, ext, vis, r)
-        vis_t = _axis_view(vis, True) if vis is not None else None
-        _bridge_specular_axis(_axis_view(fill_mask, True), _axis_view(anchor, True), _axis_view(main_free, True), _axis_view(ext, True), vis_t, r)
+        _bridge_specular_axis(_axis_view(fill_mask, True), _axis_view(anchor, True), _axis_view(main_free, True), _axis_view(ext, True), _axis_view(vis, True) if vis is not None else None, r)
     if has_bumper:
         _square_bumper_anchored_bumpouts(fill_mask, trim_mask, ext, vis, close_anchor, bm, r)
     trim_only = trim_mask & (~fill_mask)

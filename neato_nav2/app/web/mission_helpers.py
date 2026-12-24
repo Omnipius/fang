@@ -13,6 +13,14 @@ from web.mission_eco import (
     update_eco_motors,
     update_stationary_pause_eco,
 )
+from web.mission_ops_helpers import (
+    battery_glitch_hit,
+    engage_blocked,
+    fuel_display_tag,
+    pose3_valid,
+    recharge_ready_eval,
+    status_pose,
+)
 from web.mission_phase_helpers import (
     disconnect_abort_reason,
     resume_goal_outcome,
@@ -57,8 +65,8 @@ class MissionHelpersMixin:
     """Reusable operational helpers mixed into CleanMissionRunner."""
 
     def _record_tracker_from_status(self, tracker, s: dict, cleaning_now: bool):
-        pose = (s or {}).get("amcl") or (s or {}).get("odom")
-        if tracker is not None and pose and len(pose) >= 3:
+        pose = status_pose(s)
+        if tracker is not None and pose3_valid(pose):
             tracker.record_pose(
                 float(pose[0]), float(pose[1]), cleaning_now,
                 odom=s.get("odom"), tf_map_odom=s.get("tf_map_odom"),
@@ -87,7 +95,7 @@ class MissionHelpersMixin:
         return int(s.get("vac_rpm") or 0) >= 300 or int(s.get("brush_rpm") or 0) >= 100
 
     def _track_nav_pose(self, tracker, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, chain_wps: list = None):
-        if tracker is None or not pose or len(pose) < 3:
+        if tracker is None or not pose3_valid(pose):
             return
         self._record_tracker_from_status(tracker, s, self._is_cleaning_active(s, allow_eco, vacuum, brush))
         if allow_eco and (vacuum or brush):
@@ -150,7 +158,7 @@ class MissionHelpersMixin:
     def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:
         if self.mgr.get_live_state(force=True)["status"].get("engaged"): return True
         for attempt in range(1, max_tries + 1):
-            if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"): return False
+            if engage_blocked(self): return False
             if self._try_engage_once(attempt, max_tries, keep_stack_on_fail): return True
             if self.cancel_ev.wait(timeout=2.0): return False
         return bool(self.mgr.get_live_state(force=True)["status"].get("engaged"))
@@ -202,7 +210,7 @@ class MissionHelpersMixin:
 
     def _ensure_brush_motor(self, cur: dict, brush: bool, force: bool, is_rearm: bool = False):
         bg = getattr(self, "_brush_guard", None)
-        if bg is not None and brush: bg.sync_zone(self, cur.get("amcl") or cur.get("odom"), brush)
+        if bg is not None and brush: bg.sync_zone(self, status_pose(cur), brush)
         if self._brush_need_on(cur, brush, force):
             self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
             if bg is not None and not is_rearm: bg.note_brush_on()
@@ -298,21 +306,12 @@ class MissionHelpersMixin:
         est_m = 1.35 * math.hypot(float(amcl[0]), float(amcl[1]))
         ret_pct = min(12.0, max(3.0, 3.0 + 0.25 * est_m))
         thr = 20.0 + ret_pct
-        return (True, f"fuel={fuel:.0f}%{f' (raw {raw_fuel:.0f}%)' if raw_fuel > 0.0 else ''} <= {thr:.0f}% (20%+{ret_pct:.0f}% return est for ~{est_m:.0f}m)") if fuel <= thr else (False, "")
+        return (True, f"fuel={fuel:.0f}%{fuel_display_tag(raw_fuel)} <= {thr:.0f}% (20%+{ret_pct:.0f}% return est for ~{est_m:.0f}m)") if fuel <= thr else (False, "")
 
     @staticmethod
     def _recharge_ready(chg_s: str, charger_ma: Optional[float], fuel: float, target_pct: float, elapsed_s: float = 0.0) -> bool:
         """Return True when dock charging is ready to resume (Charger_mAH reports instantaneous mA)."""
-        if not math.isfinite(fuel):
-            return False
-        state = _norm_state(chg_s)
-        ma = _parse_nonneg_float(charger_ma)
-        if state != "off" and ma is not None and ma > 300.0:
-            return False
-        if elapsed_s < _recharge_min_wait_s(state, ma):
-            return False
-        req = _recharge_min_done(target_pct) if state == "off" else target_pct
-        return fuel >= req
+        return recharge_ready_eval(chg_s, charger_ma, fuel, target_pct, elapsed_s, _norm_state, _parse_nonneg_float, _recharge_min_wait_s, _recharge_min_done)
 
     def _poll_recharge_done(self, target_pct: float, elapsed_s: float) -> bool:
         _ha_press_button("button.neato_vacuum_update_status")
@@ -325,16 +324,17 @@ class MissionHelpersMixin:
         self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%, {chg_txt})...")
         return self._recharge_ready(chg_s, charger_ma, fuel, target_pct, elapsed_s)
 
+    def _recharge_poll_due(self, now_m: float, last_poll_ts: float) -> bool:
+        return (now_m - last_poll_ts) >= 60.0 or last_poll_ts <= 0.0
+
     def _wait_until_recharged(self, target_pct: float, max_wait_s: float) -> bool:
         start_wait, last_poll_ts = time.monotonic(), 0.0
         while not self.cancel_ev.is_set() and (time.monotonic() - start_wait) < max_wait_s:
             now_m = time.monotonic()
-            if (now_m - last_poll_ts) >= 60.0 or last_poll_ts <= 0.0:
+            if self._recharge_poll_due(now_m, last_poll_ts):
                 last_poll_ts = now_m
-                if self._poll_recharge_done(target_pct, now_m - start_wait):
-                    return True
-            if self.cancel_ev.wait(timeout=1.0):
-                return False
+                if self._poll_recharge_done(target_pct, now_m - start_wait): return True
+            if self.cancel_ev.wait(timeout=1.0): return False
         return False
 
     def _prep_dock_for_recharge(self, reason: str, target_pct: float) -> bool:
@@ -383,13 +383,12 @@ class MissionHelpersMixin:
         fuel_valid, fuel = self._fuel_reading(cur)
         if not need:
             if fuel_valid and fuel > 0.0:
-                self._last_good_fuel_pct = fuel
-                self._low_batt_streak = 0
+                self._last_good_fuel_pct, self._low_batt_streak = fuel, 0
             return False
         streak = int(getattr(self, "_low_batt_streak", 0)) + 1
         self._low_batt_streak = streak
         last_good = float(getattr(self, "_last_good_fuel_pct", 0.0))
-        if last_good > 0.0 and (last_good - fuel) > 15.0 and streak < 3:
+        if battery_glitch_hit(last_good, fuel, streak):
             self.mgr.get_logger().warning(f"Ignoring sudden battery drop glitch ({last_good:.1f}% -> {fuel:.1f}%, streak={streak}/3)")
             return True
         return False

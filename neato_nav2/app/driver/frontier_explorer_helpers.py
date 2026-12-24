@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pure helpers for FrontierExplorer to keep cyclomatic complexity <= 5."""
+
+import math
+import time
+from types import SimpleNamespace
+
+
+def valid_arc_min(ranges: list, lo_deg: int, hi_deg: int) -> float:
+    vals = []
+    for d in range(lo_deg, hi_deg + 1):
+        r = float(ranges[d % 360])
+        if math.isfinite(r) and r > 0.14:
+            vals.append(r)
+    return min(vals) if vals else 0.0
+
+
+def stop_wheels_quiet(driver) -> None:
+    if getattr(driver, "sock", None) is not None and hasattr(driver, "_send_line"):
+        try:
+            driver._send_line("#STOP_WHEELS")
+        except Exception:
+            pass
+
+
+def join_thread_if_other(th, timeout_s: float) -> None:
+    import threading
+    if th is not None and th.is_alive() and th is not threading.current_thread():
+        th.join(timeout=timeout_s)
+
+
+def timed_out_or_fault(t0: float, max_dur_s: float, driver, fault_fn, low_batt_fn) -> str:
+    if (time.monotonic() - t0) >= max_dur_s:
+        return "timeout"
+    if fault_fn(driver):
+        return "fault"
+    return "low_battery" if low_batt_fn() else ""
+
+
+def return_link_lost(driver) -> bool:
+    return not getattr(driver, "engaged", False) or getattr(driver, "sock", None) is None
+
+
+def return_status_terminal(status: str) -> bool:
+    return status in ("reached", "abort")
+
+
+def wait_scan_or_sleep(driver, has_scan: bool, deadline: float) -> None:
+    if not has_scan and hasattr(driver, "_wait_fresh_scan"):
+        driver._wait_fresh_scan(timeout=min(2.5, max(0.2, deadline - time.monotonic())))
+    else:
+        time.sleep(0.1)
+
+
+def driver_on_ext_power(driver) -> bool:
+    return getattr(driver, "ext_pwr", 0) == 1 or float(getattr(driver, "vext_v", 0.0)) >= 10.0
+
+
+def run_srv_undock(driver, log_fn) -> None:
+    if not hasattr(driver, "srv_undock"):
+        return
+    log_fn(driver, "Undocking from charging dock")
+    res = driver.srv_undock(None, SimpleNamespace(success=False, message=""))
+    if res is not None and not getattr(res, "success", True):
+        raise RuntimeError(getattr(res, "message", "Undock failed"))
+
+
+def handle_unreachable_frontier(exp, gx: float, gy: float, log_fn) -> int:
+    with exp._lock:
+        exp.failed_goals.append((gx, gy))
+    log_fn(exp.driver, f"Frontier ({gx}, {gy}) unreachable")
+    return 0
+
+
+def rotate_near_wall_goal(driver, goal: dict, pose_fn) -> None:
+    if goal.get("near_wall") and hasattr(driver, "execute_rotate_primitive"):
+        driver.execute_rotate_primitive(pose_fn()[2] + math.pi * 0.5, wait_scan=True)
+
+
+def run_return_step(exp, reason: str, attempt: int, max_attempts: int, stalls: int):
+    if exp._at_start_dock_area():
+        return True, stalls
+    if not exp._return_leg_ready(reason):
+        return False, stalls
+    status, progressed = exp._run_return_attempt(attempt, max_attempts)
+    if return_status_terminal(status):
+        return (status == "reached"), stalls
+    stalls = exp._next_return_stalls(status, progressed, stalls)
+    return (False if exp._return_step_stop(status, stalls) else None), stalls

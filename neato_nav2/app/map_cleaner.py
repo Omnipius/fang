@@ -12,7 +12,20 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from grid_ops import _ndi, area_cells_for_m2
-from map_clean_helpers import border_coords, morph_cross_np, morph_disk_np, wedge_lens_ok
+from map_clean_helpers import (
+    atomic_write_gray,
+    blob_meets_nested,
+    border_coords,
+    copy_raw_backup_if_missing,
+    draw_poly_if_valid,
+    drop_wedge_pts,
+    enqueue_4_nbrs,
+    morph_cross_np,
+    morph_disk_np,
+    neighbors_8_row,
+    poly_signed_area2,
+    wedge_lens_ok,
+)
 from map_furniture_layers import harmonize_twin_solid_islands, regularize_interior_island
 from map_furniture_fit import wall_dist_8
 from map_furniture_recognition import apply_unclaimed_wall_tabs, recognize_legged_furniture, split_thin_wall_keep
@@ -84,8 +97,7 @@ def _find_wedge_pass(pts: list, resolution: float):
         for i in range(n):
             wg = _check_door_wedge(pts, i, tip_span, resolution)
             if wg is not None:
-                drop = {(i + k) % n for k in range(tip_span)}
-                return wg, [p for idx, p in enumerate(pts) if idx not in drop]
+                return wg, drop_wedge_pts(pts, i, tip_span)
     return None, pts
 
 
@@ -94,8 +106,7 @@ def _find_ajar_door_wedges(poly: list, resolution: float = 0.05) -> list:
     pts = [tuple(map(float, p)) for p in poly]
     if len(pts) < 5:
         return []
-    area2 = sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1] for i in range(len(pts)))
-    if area2 < 0:
+    if poly_signed_area2(pts) < 0:
         pts.reverse()
     wedges = []
     while len(pts) >= 5:
@@ -108,17 +119,12 @@ def _find_ajar_door_wedges(poly: list, resolution: float = 0.05) -> list:
 
 def _bfs_4conn(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
     h, w = mask.shape
-    q = deque([(y0, x0)])
+    q, comp = deque([(y0, x0)]), []
     vis[y0, x0] = True
-    comp = []
     while q:
         cy, cx = q.popleft()
         comp.append((cy, cx))
-        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            ny, nx = cy + dy, cx + dx
-            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
-                vis[ny, nx] = True
-                q.append((ny, nx))
+        enqueue_4_nbrs(mask, vis, q, cy, cx, h, w)
     return comp
 
 
@@ -152,10 +158,7 @@ def _neighbors_8(cy: int, cx: int, h: int, w: int):
     for dy in (-1, 0, 1):
         ny = cy + dy
         if 0 <= ny < h:
-            for dx in (-1, 0, 1):
-                nx = cx + dx
-                if (dy != 0 or dx != 0) and 0 <= nx < w:
-                    yield ny, nx
+            yield from neighbors_8_row(ny, cx, dy, w)
 
 
 def _record_interior_pt(interior_obs, unk, occ, cy: int, cx: int, unk_pts: list, occ_pts: list):
@@ -202,8 +205,7 @@ def _keep_inner_leg_occ(occ_pts: list, near_ext: np.ndarray, has_close: bool) ->
 
 
 def _classify_single_blob(raw_arr: np.ndarray, unk_pts: list, occ_pts: list, near_ext: np.ndarray, nested_mask: np.ndarray, legs_mask: np.ndarray, islands_out: list, resolution: float = 0.05, close_occ=None, visited_mask=None) -> tuple:
-    min_nested = area_cells_for_m2(0.04, resolution, min_cells=16)
-    if len(unk_pts) >= min_nested or len(unk_pts) + len(occ_pts) >= min_nested:
+    if blob_meets_nested(unk_pts, occ_pts, area_cells_for_m2(0.04, resolution, min_cells=16)):
         info = regularize_interior_island(raw_arr, unk_pts, occ_pts, resolution=resolution, visited_mask=visited_mask)
         nested_mask |= info["nav_mask"]
         islands_out.append(info)
@@ -334,15 +336,11 @@ def _dilate_8_bool(mask: np.ndarray) -> np.ndarray:
 def _draw_nav_base(h: int, w: int, outer_poly: list, ext_holes, nested_mask: np.ndarray, res: float) -> np.ndarray:
     clean_im = Image.new("L", (w * 2, h * 2), 205)
     draw = ImageDraw.Draw(clean_im)
-    if len(outer_poly) >= 3:
-        draw.polygon(_scale_poly_2x(outer_poly), fill=254)
+    draw_poly_if_valid(draw, outer_poly, 254, _scale_poly_2x)
     for hp in (ext_holes or ()):
-        if len(hp) >= 3:
-            draw.polygon(_scale_poly_2x(hp), fill=205)
+        draw_poly_if_valid(draw, hp, 205, _scale_poly_2x)
     for fp in _trace_boundary_polygons(nested_mask):
-        sfp = _regularize_poly(fp, tol_deg=15.0, resolution=res)
-        if len(sfp) >= 3:
-            draw.polygon(_scale_poly_2x(sfp), fill=205)
+        draw_poly_if_valid(draw, _regularize_poly(fp, tol_deg=15.0, resolution=res), 205, _scale_poly_2x)
     nav_arr = np.array(clean_im, dtype=np.uint8)[1::2, 1::2].copy()
     nav_free = nav_arr == 254
     nav_arr[(~nav_free) & _dilate_8_bool(nav_free)] = 0
@@ -396,24 +394,33 @@ def _prep_floor_envelope(main_free, ext, occ, res, valid_close, valid_vis, valid
     return main_free, ext2, occ, occ_for_lidar, floor_env
 
 
+def _empty_reconstruct_dict(arr, free_before: int, spec_bar, prune_stats: dict) -> dict:
+    return {"nav": arr.copy(), "display": arr.copy(), "lidar": arr.copy(), "islands": [], "furniture_outlines": [], "specular_mask": spec_bar, "stats": {"nested_furniture_count": 0, "leg_clusters": 0, "ajar_doors_opened": 0, "outer_verts": 0, "diag_edges": 0, "free_cells_before": free_before, "free_cells_after": free_before, **prune_stats}}
+
+
+def _reconcile_free_after_dock(nav_arr, display_arr, arr, valid_close, meta, dock_pose, free_after: int) -> int:
+    if meta is not None and preserve_dock_bumpout(nav_arr, display_arr, arr, valid_close, meta, dock_pose=dock_pose):
+        return int(np.count_nonzero(nav_arr == 254))
+    return free_after
+
+
 def _finalize_reconstruct(arr, res, free, occ, unk, free_before, prune_stats, spec_bar, pruned_out, main_free, ext, valid_close, valid_vis, valid_bumper=None, meta=None, dock_pose=None):
     h, w, orig_mf = arr.shape[0], arr.shape[1], main_free
     main_free, ext, occ, occ_for_lidar, floor_env = _prep_floor_envelope(main_free, ext, occ, res, valid_close, valid_vis, valid_bumper, pruned_out)
     env_polys0 = _trace_boundary_polygons(floor_env)
-    if not env_polys0:
-        return {"nav": arr.copy(), "display": arr.copy(), "lidar": arr.copy(), "islands": [], "furniture_outlines": [], "specular_mask": spec_bar, "stats": {"nested_furniture_count": 0, "leg_clusters": 0, "ajar_doors_opened": 0, "outer_verts": 0, "diag_edges": 0, "free_cells_before": free_before, "free_cells_after": free_before, **prune_stats}}
+    if not env_polys0: return _empty_reconstruct_dict(arr, free_before, spec_bar, prune_stats)
     env_polys0.sort(key=len, reverse=True)
     floor_env, doors_opened, wedge_mask = _open_ajar_doors(floor_env, env_polys0[0], res)
     env_polys = sorted(_trace_boundary_polygons(floor_env), key=len, reverse=True)
     outer_poly = _regularize_poly(env_polys[0], tol_deg=15.0, resolution=res)
     ext_holes = [_regularize_poly(hp, tol_deg=15.0, resolution=res) for hp in env_polys[1:] if len(hp) >= 4]
     nested_mask, legs_mask, nested_count, _leg_clusters, islands = _classify_interior_components(arr, main_free, ext, unk, occ, resolution=res, close_occ=valid_close, visited_mask=valid_vis)
-    nested_mask = build_island_mask(islands, arr.shape, pad=0, snapped_only=False) if harmonize_twin_solid_islands(islands, arr, res, visited_mask=valid_vis) else nested_mask
+    if harmonize_twin_solid_islands(islands, arr, res, visited_mask=valid_vis): nested_mask = build_island_mask(islands, arr.shape, pad=0, snapped_only=False)
     island_mask = build_island_mask(islands, arr.shape, pad=1, snapped_only=False)
     raw_occ_clean = _mask_raw_occ_clean(occ, wedge_mask, pruned_out, orig_mf & main_free, valid_close, res)
     raw_lidar_clean = _mask_raw_occ_clean(occ_for_lidar, wedge_mask, pruned_out, orig_mf & main_free, valid_close, res)
     nav_arr, display_arr, free_after, kept_legs, removed_leg_noise, clean_leg_count, outlines = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask, resolution=res, raw_occ=raw_occ_clean, close_occ=valid_close, island_mask=island_mask, ext_holes=ext_holes, meta=meta)
-    free_after = int(np.count_nonzero(nav_arr == 254)) if (meta is not None and preserve_dock_bumpout(nav_arr, display_arr, arr, valid_close, meta, dock_pose=dock_pose)) else free_after
+    free_after = _reconcile_free_after_dock(nav_arr, display_arr, arr, valid_close, meta, dock_pose, free_after)
     lidar_arr = _build_denoised_lidar_layer(arr, nav_arr, kept_legs, raw_lidar_clean, valid_close, res, removed_leg_noise=removed_leg_noise)
     return {"nav": nav_arr, "display": display_arr, "lidar": lidar_arr, "islands": islands, "furniture_outlines": outlines, "specular_mask": spec_bar, "stats": {"nested_furniture_count": nested_count, "leg_clusters": clean_leg_count, "furniture_outlines": len(outlines), "ajar_doors_opened": doors_opened, "outer_verts": len(outer_poly), "diag_edges": _diag_or_base(outer_poly), "free_cells_before": free_before, "free_cells_after": free_after, **prune_stats}}
 
@@ -457,19 +464,11 @@ def clean_map_file(map_pgm: str, raw_backup_pgm: str, resolution: float = 0.05, 
     """Clean map_pgm (and display_pgm) idempotently from raw_backup_pgm."""
     if not os.path.exists(map_pgm) and not os.path.exists(raw_backup_pgm):
         return {"success": False, "message": "No map file found"}
-    if not os.path.exists(raw_backup_pgm) and os.path.exists(map_pgm):
-        tmp_raw = f"{raw_backup_pgm}.tmp.{os.getpid()}.pgm"
-        shutil.copy2(map_pgm, tmp_raw)
-        os.replace(tmp_raw, raw_backup_pgm)
+    copy_raw_backup_if_missing(map_pgm, raw_backup_pgm)
     src_path = raw_backup_pgm if os.path.exists(raw_backup_pgm) else map_pgm
     with Image.open(src_path) as im:
         arr = np.array(im.convert("L"), dtype=np.uint8)
     nav_arr, display_arr, stats = clean_occupancy_map_layers(arr, resolution=float(resolution))
-    tmp_out = f"{map_pgm}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(nav_arr, mode="L").save(tmp_out, format="PPM")
-    os.replace(tmp_out, map_pgm)
-    disp_target = display_pgm or os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
-    tmp_disp = f"{disp_target}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(display_arr, mode="L").save(tmp_disp, format="PPM")
-    os.replace(tmp_disp, disp_target)
+    atomic_write_gray(map_pgm, nav_arr)
+    atomic_write_gray(display_pgm or os.path.join(os.path.dirname(map_pgm), "map_display.pgm"), display_arr)
     return {"success": True, **stats}
