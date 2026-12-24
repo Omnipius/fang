@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from coverage_planner import plan_coverage
-from grid_ops import area_cells_for_m2, cells_for_m
+from grid_ops import area_cells_for_m2, bfs_radius_component, cells_for_m
 from live_replan import (
     filter_uncleaned_edge_arcs,
     filter_uncleaned_furniture_loops,
@@ -38,18 +38,7 @@ _DIFF_CACHE = {}
 
 
 def _bfs_cluster(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, rad: int) -> list:
-    h, w = mask.shape
-    comp, q = [], deque([(r0, c0)])
-    vis[r0, c0] = True
-    while q:
-        cr, cc = q.popleft()
-        comp.append((cr, cc))
-        for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
-            for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
-                if mask[nr, nc] and not vis[nr, nc]:
-                    vis[nr, nc] = True
-                    q.append((nr, nc))
-    return comp
+    return bfs_radius_component(mask, vis, r0, c0, rad=rad)
 
 
 def _filter_added_clusters(mask: np.ndarray, min_cells: int = 6, rad: int = 2) -> np.ndarray:

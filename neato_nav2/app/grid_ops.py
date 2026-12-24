@@ -409,3 +409,39 @@ def downsample_dijkstra_grid(
         if k <= 1 else _solve_coarse_dijkstra(sub_mask, s_loc, loc_t, k)
     )
     return out
+
+
+def extract_boundary_cells(cells: np.ndarray, h: int, w: int) -> np.ndarray:
+    """Return subset of `cells` that have at least one 4-neighbor outside the set."""
+    mask = np.zeros((h, w), dtype=bool)
+    rs, cs = cells[:, 0], cells[:, 1]
+    mask[rs, cs] = True
+    is_bnd = np.zeros(len(cells), dtype=bool)
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        nr, nc = rs + dr, cs + dc
+        oob = (nr < 0) | (nr >= h) | (nc < 0) | (nc >= w)
+        inb = ~oob
+        is_bnd |= oob
+        if np.any(inb):
+            is_bnd[inb] |= ~mask[nr[inb], nc[inb]]
+    return cells[is_bnd]
+
+
+def _enqueue_rad_cells(mask: np.ndarray, vis: np.ndarray, q: deque, cr: int, cc: int, h: int, w: int, rad: int) -> None:
+    for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
+        for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
+            if mask[nr, nc] and not vis[nr, nc]:
+                vis[nr, nc] = True
+                q.append((nr, nc))
+
+
+def bfs_radius_component(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, rad: int = 2) -> list:
+    """Collect a connected component using a Chebyshev radius-`rad` neighborhood BFS."""
+    h, w = mask.shape
+    comp, q = [], deque([(r0, c0)])
+    vis[r0, c0] = True
+    while q:
+        cr, cc = q.popleft()
+        comp.append((cr, cc))
+        _enqueue_rad_cells(mask, vis, q, cr, cc, h, w, rad)
+    return comp

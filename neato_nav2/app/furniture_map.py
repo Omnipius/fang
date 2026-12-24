@@ -20,7 +20,7 @@ from furniture_island_match import (  # noqa: F401
     _search_island_angle,
     _shift_bounds,
 )
-from grid_ops import area_cells_for_m2, cells_for_m, dilate_8
+from grid_ops import area_cells_for_m2, cells_for_m, dilate_8, extract_boundary_cells
 
 
 def _unk_nbr_valid(unknown: np.ndarray, ext_unk: np.ndarray, nr: int, nc: int, h: int, w: int) -> bool:
@@ -54,18 +54,7 @@ def _flood_exterior_unknown(unknown: np.ndarray) -> np.ndarray:
 
 def _extract_boundary_cells(cells: np.ndarray, h: int, w: int) -> np.ndarray:
     """Return subset of `cells` that have at least one 4-neighbor outside the island."""
-    mask = np.zeros((h, w), dtype=bool)
-    rs, cs = cells[:, 0], cells[:, 1]
-    mask[rs, cs] = True
-    is_bnd = np.zeros(len(cells), dtype=bool)
-    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        nr, nc = rs + dr, cs + dc
-        oob = (nr < 0) | (nr >= h) | (nc < 0) | (nc >= w)
-        inb = ~oob
-        is_bnd |= oob
-        if np.any(inb):
-            is_bnd[inb] |= ~mask[nr[inb], nc[inb]]
-    return cells[is_bnd]
+    return extract_boundary_cells(cells, h, w)
 
 
 def _neighbors_8(cr: int, cc: int, h: int, w: int):

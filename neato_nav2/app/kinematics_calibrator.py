@@ -8,8 +8,8 @@ import os
 import socket
 import threading
 import time
-import urllib.request
 
+from ha_supervisor import supervisor_request
 from spin_solver import (
     _best_fit_transform_2d,
     _estimate_normals_per_scan,
@@ -219,14 +219,7 @@ class KinematicsCalibrator:
     def _ha_switch(self, action: str):
         if not self.bridge_switch_entity or not self.sup_token:
             return
-        req = urllib.request.Request(
-            f"http://supervisor/core/api/services/switch/{action}",
-            data=json.dumps({"entity_id": self.bridge_switch_entity}).encode(),
-            headers={"Authorization": f"Bearer {self.sup_token}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=8.0) as r:
-            r.read()
+        supervisor_request("POST", f"/core/api/services/switch/{action}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
 
     def _recv_eom(self, sock: socket.socket, buf: bytearray, timeout: float = 4.0):
         deadline = time.monotonic() + timeout

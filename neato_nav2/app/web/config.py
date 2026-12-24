@@ -2,12 +2,11 @@
 # Copyright (c) 2026 Omnipius
 """Shared environment constants, HA Supervisor helpers, and map metadata loader."""
 
-import json
 import os
-import urllib.request
 
 from PIL import Image
 
+from ha_supervisor import supervisor_json, supervisor_request
 from battery_cal import (  # noqa: F401
     BATT_EMPTY_RAW_PCT,
     BATT_FULL_RAW_PCT,
@@ -17,7 +16,7 @@ from battery_cal import (  # noqa: F401
 )
 
 ROBOT_NAME = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
-ROBOT_HOST = os.environ.get("NEATO_HOST", "192.168.1.100").strip() or "192.168.1.100"
+ROBOT_HOST = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
 ROBOT_PORT = int(os.environ.get("NEATO_PORT", "9100") or "9100")
 MAP_PGM = "/data/maps/map.pgm"
 MAP_RAW_PGM = "/data/maps/map.raw.pgm"
@@ -38,14 +37,7 @@ def _turn_bridge_switch_off(logger):
     if not BRIDGE_SWITCH or not SUPERVISOR_TOKEN:
         return
     try:
-        req = urllib.request.Request(
-            "http://supervisor/core/api/services/switch/turn_off",
-            data=json.dumps({"entity_id": BRIDGE_SWITCH}).encode(),
-            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5.0) as r:
-            r.read()
+        supervisor_request("POST", "/core/api/services/switch/turn_off", SUPERVISOR_TOKEN, {"entity_id": BRIDGE_SWITCH}, timeout=5.0)
     except Exception as exc:
         logger.warning(f"Fail-safe bridge switch off error: {exc}")
 
@@ -55,12 +47,7 @@ def _ha_get_state(entity_id: str) -> str:
     if not SUPERVISOR_TOKEN:
         return ""
     try:
-        req = urllib.request.Request(
-            f"http://supervisor/core/api/states/{entity_id}",
-            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
-        )
-        with urllib.request.urlopen(req, timeout=5.0) as r:
-            return str(json.loads(r.read().decode("utf-8")).get("state") or "")
+        return str(supervisor_json("GET", f"/core/api/states/{entity_id}", SUPERVISOR_TOKEN, timeout=5.0).get("state") or "")
     except Exception:
         return ""
 
@@ -79,15 +66,8 @@ def _ha_press_button(entity_id: str) -> bool:
     if not SUPERVISOR_TOKEN:
         return False
     try:
-        req = urllib.request.Request(
-            "http://supervisor/core/api/services/button/press",
-            data=json.dumps({"entity_id": entity_id}).encode(),
-            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5.0) as r:
-            r.read()
-            return 200 <= getattr(r, "status", 200) < 300
+        status, _raw = supervisor_request("POST", "/core/api/services/button/press", SUPERVISOR_TOKEN, {"entity_id": entity_id}, timeout=5.0)
+        return 200 <= status < 300
     except Exception:
         return False
 
@@ -95,12 +75,7 @@ def _ha_press_button(entity_id: str) -> bool:
 def _detect_addon_version() -> str:
     if SUPERVISOR_TOKEN:
         try:
-            req = urllib.request.Request(
-                "http://supervisor/addons/self/info",
-                headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
-            )
-            with urllib.request.urlopen(req, timeout=3.0) as r:
-                data = json.loads(r.read().decode("utf-8")).get("data", {})
+            data = supervisor_json("GET", "/addons/self/info", SUPERVISOR_TOKEN, timeout=3.0).get("data", {})
             ver = str(data.get("version") or "").strip()
             if ver:
                 return ver

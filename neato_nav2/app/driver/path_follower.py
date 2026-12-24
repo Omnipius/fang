@@ -63,13 +63,7 @@ class PathFollowerMixin:
         finally:
             done_ev.set()
 
-    def execute_navigate_to_pose(self, goal_handle):
-        p = goal_handle.request.pose.pose
-        x, y, yaw = float(p.position.x), float(p.position.y), quat_to_yaw(p.orientation)
-        res = NavigateToPose.Result()
-        if not (self.engaged and self.auto_mode and self.sock):
-            goal_handle.abort()
-            return res
+    def _run_nav_pose_locked(self, goal_handle, x: float, y: float, yaw: float):
         self.cancel_active_goal()
         with self.goal_lock:
             self.nav_state = "navigating"
@@ -85,7 +79,15 @@ class PathFollowerMixin:
             if hasattr(self, "_notify_motion"):
                 self._notify_motion()
         self._finish_goal_handle(goal_handle, st)
-        return res
+
+    def execute_navigate_to_pose(self, goal_handle):
+        p = goal_handle.request.pose.pose
+        x, y, yaw = float(p.position.x), float(p.position.y), quat_to_yaw(p.orientation)
+        if not (self.engaged and self.auto_mode and self.sock):
+            goal_handle.abort()
+        else:
+            self._run_nav_pose_locked(goal_handle, x, y, yaw)
+        return NavigateToPose.Result()
 
     def _path_eff_timeout(self, dist_start: float, pts, timeout_s: float) -> float:
         path_len = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1])) for a, b in zip(pts[:-1], pts[1:])) if (pts and len(pts) >= 2) else dist_start

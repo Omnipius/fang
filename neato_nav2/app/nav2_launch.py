@@ -5,7 +5,7 @@ from launch.actions import ExecuteProcess
 from launch_ros.actions import Node
 
 
-def generate_launch_description():
+def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
     params = "/app/nav2_params.yaml"
     managed_nodes = [
         "map_server",
@@ -39,5 +39,9 @@ def generate_launch_description():
             parameters=[{"use_sim_time": False, "autostart": True, "node_names": managed_nodes}],
             output="screen",
         ),
-        ExecuteProcess(cmd=["python3", "/app/neato_driver.py"], output="screen"),
+        ExecuteProcess(cmd=driver_cmd, output="screen"),
     ])
+
+
+def generate_launch_description():
+    return build_nav2_launch_description(["python3", "/app/neato_driver.py"])

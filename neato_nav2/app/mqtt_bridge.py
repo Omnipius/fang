@@ -7,7 +7,7 @@ import json
 import os
 import threading
 import time
-import urllib.request
+from ha_supervisor import supervisor_json
 
 import paho.mqtt.client as mqtt
 
@@ -63,12 +63,7 @@ class MqttBridge:
     def _fetch_mqtt_creds(self) -> dict:
         if not self.sup_token:
             raise RuntimeError("SUPERVISOR_TOKEN not set")
-        req = urllib.request.Request(
-            "http://supervisor/services/mqtt",
-            headers={"Authorization": f"Bearer {self.sup_token}"},
-        )
-        with urllib.request.urlopen(req, timeout=8) as r:
-            body = json.loads(r.read().decode("utf-8"))
+        body = supervisor_json("GET", "/services/mqtt", self.sup_token, timeout=8.0)
         data = body.get("data", body)
         if not data or not data.get("host"):
             raise RuntimeError(f"Invalid Supervisor MQTT response: {body!r}")

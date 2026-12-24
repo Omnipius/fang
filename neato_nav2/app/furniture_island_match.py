@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from grid_ops import area_cells_for_m2, cells_for_m, dilate_8
+from grid_ops import area_cells_for_m2, cells_for_m, dilate_8, extract_boundary_cells
 
 
 def _has_local_evidence(
@@ -116,18 +116,7 @@ def _scan_shift_window(
 
 
 def _extract_boundary_cells_local(cells: np.ndarray, h: int, w: int) -> np.ndarray:
-    mask = np.zeros((h, w), dtype=bool)
-    rs, cs = cells[:, 0], cells[:, 1]
-    mask[rs, cs] = True
-    is_bnd = np.zeros(len(cells), dtype=bool)
-    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        nr, nc = rs + dr, cs + dc
-        oob = (nr < 0) | (nr >= h) | (nc < 0) | (nc >= w)
-        inb = ~oob
-        is_bnd |= oob
-        if np.any(inb):
-            is_bnd[inb] |= ~mask[nr[inb], nc[inb]]
-    return cells[is_bnd]
+    return extract_boundary_cells(cells, h, w)
 
 
 def _search_island_angle(

@@ -46,11 +46,7 @@ def _collect_comp_radius(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, ra
     return comp
 
 
-def _solid_added_live(added_live: np.ndarray, res: float = 0.05) -> tuple:
-    added_solid = np.zeros_like(added_live, dtype=bool)
-    added_small = np.zeros_like(added_live, dtype=bool)
-    if not np.any(added_live):
-        return added_solid, added_small
+def _fill_solid_or_small(added_live: np.ndarray, added_solid: np.ndarray, added_small: np.ndarray, res: float) -> None:
     vis = np.zeros_like(added_live, dtype=bool)
     rad = cells_for_m(0.10, res, min_cells=2)
     min_solid = area_cells_for_m2(0.015, res, min_cells=6)
@@ -62,6 +58,13 @@ def _solid_added_live(added_live: np.ndarray, res: float = 0.05) -> tuple:
         dst = added_solid if len(comp) >= min_solid else added_small
         for rr, cc in comp:
             dst[rr, cc] = True
+
+
+def _solid_added_live(added_live: np.ndarray, res: float = 0.05) -> tuple:
+    added_solid = np.zeros_like(added_live, dtype=bool)
+    added_small = np.zeros_like(added_live, dtype=bool)
+    if np.any(added_live):
+        _fill_solid_or_small(added_live, added_solid, added_small, res)
     return added_solid, added_small
 
 

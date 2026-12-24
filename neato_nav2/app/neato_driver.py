@@ -108,7 +108,7 @@ class NeatoDriver(
         self.get_logger().info(f"Neato async driver ready. Target ESP32 bridge {self.robot_host}:{self.robot_port}")
 
     def _init_params(self):
-        self.robot_host = os.environ.get("NEATO_HOST", "192.168.1.100")
+        self.robot_host = os.environ.get("NEATO_HOST", "neato-vacuum.local")
         self.robot_port = int(os.environ.get("NEATO_PORT", "9100"))
         self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
         self.bridge_switch_entity = os.environ.get("NEATO_BRIDGE_SWITCH", "switch.neato_vacuum_nav2_bridge").strip()

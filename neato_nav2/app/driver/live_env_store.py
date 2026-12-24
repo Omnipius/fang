@@ -25,7 +25,7 @@ from driver.live_env_helpers import (
     mark_solid_comp,
 )
 from furniture_map import apply_locked_islands_to_lidar_smap, extract_furniture_islands, locked_shift_sig, mask_clearable_by_lidar_layer, reconcile_furniture_map
-from grid_ops import area_cells_for_m2, cells_for_m, distance_transform_m
+from grid_ops import area_cells_for_m2, bfs_radius_component, cells_for_m, distance_transform_m
 from map_layers import load_sensor_features
 
 _LIDAR_LOCKS_INIT_MU = threading.Lock()
@@ -134,17 +134,7 @@ class LiveEnvStoreMixin:
 
     @staticmethod
     def _bfs_5x5_component(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, h: int, w: int, rad: int = 2) -> list:
-        comp, q = [], deque([(r0, c0)])
-        vis[r0, c0] = True
-        while q:
-            cr, cc = q.popleft()
-            comp.append((cr, cc))
-            for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
-                for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
-                    if mask[nr, nc] and not vis[nr, nc]:
-                        vis[nr, nc] = True
-                        q.append((nr, nc))
-        return comp
+        return bfs_radius_component(mask, vis, r0, c0, rad=rad)
 
     @classmethod
     def _filter_live_added_clusters(cls, added_mask: np.ndarray, min_cells: int = 6, rad: int = 2) -> np.ndarray:

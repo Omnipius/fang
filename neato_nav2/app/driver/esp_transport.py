@@ -8,8 +8,8 @@ import select
 import socket
 import threading
 import time
-import urllib.request
 
+from ha_supervisor import supervisor_request
 from kinematics_calibrator import format_geom_command, load_kinematics
 
 
@@ -18,14 +18,7 @@ class EspTransportMixin:
         if not self.sup_token or not self.bridge_switch_entity:
             return
         svc = "turn_on" if turn_on else "turn_off"
-        req = urllib.request.Request(
-            f"http://supervisor/core/api/services/switch/{svc}",
-            data=json.dumps({"entity_id": self.bridge_switch_entity}).encode(),
-            headers={"Authorization": f"Bearer {self.sup_token}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=8) as r:
-            r.read()
+        supervisor_request("POST", f"/core/api/services/switch/{svc}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
 
     def _send_geom_config(self):
         try:
