@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Flat zero-nesting helpers for driver.dock_controller (CC<=5, NEST_PEN=0)."""
+
+import math
+import time
+
+
+def cancel_ev_set(cancel_ev) -> bool:
+    return cancel_ev is not None and cancel_ev.is_set()
+
+
+def wait_scan_step(scan_ev, deadline: float, cancel_ev) -> tuple:
+    if cancel_ev_set(cancel_ev):
+        return False, True
+    rem = min(0.2, max(0.01, deadline - time.monotonic()))
+    if scan_ev.wait(timeout=rem):
+        return True, True
+    return False, False
+
+
+def clear_named_ev(owner, name: str) -> None:
+    if hasattr(owner, name):
+        getattr(owner, name).clear()
+
+
+def steer_speed_mms(d_c: float) -> int:
+    if d_c > 0.22:
+        return 32
+    return 24 if d_c > 0.10 else 18
+
+
+def dock_yaw_err_from_m(owner, m: dict, wrap_fn) -> float:
+    if m.get("fit_ok"):
+        return wrap_fn(float(m["wall_yaw"]) - float(m.get("wall_yaw_ref", owner.dock_wall_yaw_ref)))
+    return wrap_fn(float(owner.amcl_pose[2]) - float(owner.dock_staging_yaw))
+
+
+def bump_or_notch_missing(m: dict) -> bool:
+    return not (m.get("dock_bumpout") or m.get("dock_notch"))
+
+
+def dock_bump_err_val(m: dict, lat_off: float):
+    if m.get("dock_bumpout") and m.get("bump_y_err") is not None:
+        return True, float(m["bump_y_err"]) - lat_off
+    return False, None
+
+
+def dock_close_back_ok(m: dict) -> bool:
+    return (not m.get("dock_bumpout")) and bool(m.get("back_fit_ok")) and float(m.get("dist_to_contacts", 1.0)) <= 0.14
+
+
+def fmt_opt_m(val, signed: bool = False) -> str:
+    if val is None:
+        return "None"
+    return f"{val:+.3f}m" if signed else f"{val:.3f}m"
+
+
+def fmt_wall_err(m: dict, eff_target: float, use_side_wall: bool) -> str:
+    if use_side_wall and m.get("d_wall") is not None:
+        return f"{m['d_wall'] - eff_target:+.3f}m"
+    return "disabled"
+
+
+def valid_fwd_range(r) -> bool:
+    rf = float(r)
+    return math.isfinite(rf) and 0.14 <= rf <= 5.0
+
+
+def steer_loop_step(owner, scan_ev, lat_off: float, use_side_wall: bool, eff_target: float, last_steer_ts: float) -> tuple:
+    scan_ev.clear()
+    got_scan = bool(scan_ev.wait(timeout=0.20))
+    if owner._dock_backup_finished():
+        return last_steer_ts, True
+    if got_scan:
+        return owner._try_send_dock_steer(lat_off, use_side_wall, eff_target, last_steer_ts), False
+    return last_steer_ts, False
+
+
+def dock_staging_xy(owner, offsets: tuple, i: int) -> tuple:
+    off = offsets[i % len(offsets)]
+    return owner.dock_staging_x + off[0], owner.dock_staging_y + off[1]
+
+
+def staging_step_eval(owner, sx: float, sy: float, i: int, d_before: float, st, no_progress: int, stop_fn) -> tuple:
+    if stop_fn(st):
+        return st, no_progress, True
+    d_after = math.hypot(owner.amcl_pose[0] - sx, owner.amcl_pose[1] - sy)
+    if d_after < d_before - 1.5:
+        owner.get_logger().warning(f"Staging ({sx:.2f}, {sy:.2f}) attempt {i+1}/6 made {d_before-d_after:.1f}m progress ({owner.last_error}); continuing")
+        return st, 0, False
+    no_progress += 1
+    owner.get_logger().warning(f"Staging ({sx:.2f}, {sy:.2f}) attempt {i+1}/6 failed (st={st}, no_progress={no_progress}/3): {owner.last_error}")
+    if no_progress >= 3:
+        return st, no_progress, True
+    owner._recover_dock_staging_failure(no_progress)
+    return st, no_progress, False
+
+
+def dock_abort_reason(owner) -> bool:
+    return bool(owner.goal_cancel_ev.is_set() or not owner._dock_alive())
+
+
+def in_staging_pose_err(owner, wrap_fn) -> bool:
+    return (
+        abs(owner.amcl_pose[0] - owner.dock_staging_x) > 0.25
+        or abs(owner.amcl_pose[1] - owner.dock_staging_y) > 0.12
+        or abs(wrap_fn(owner.amcl_pose[2] - owner.dock_staging_yaw)) > 0.35
+    )
+
+
+def in_staging_box_ok(owner, pre_m, wrap_fn) -> bool:
+    near_xy = abs(owner.amcl_pose[0] - owner.dock_staging_x) < 0.45 and abs(owner.amcl_pose[1] - owner.dock_staging_y) < 0.25
+    return pre_m is not None and pre_m["d_back"] < 1.15 and near_xy and abs(wrap_fn(owner.amcl_pose[2] - owner.dock_staging_yaw)) < 0.55
+
+
+def update_dock_odom_target(owner, m: dict, wrap_fn) -> None:
+    if not m.get("fit_ok"):
+        return
+    yaw_err = wrap_fn(float(m["wall_yaw"]) - float(m.get("wall_yaw_ref", owner.dock_wall_yaw_ref)))
+    owner._dock_target_odom_th = wrap_fn(float(getattr(owner, "odom_th", 0.0)) - yaw_err)
+
+
+def dock_abort_if_unengaged(owner, res) -> bool:
+    if owner.engaged and owner.auto_mode and owner.sock:
+        return False
+    res.success, res.message = False, "Engage robot first"
+    return True

@@ -6,6 +6,13 @@ import math
 
 import numpy as np
 
+from driver.furniture_pose_fit_helpers import (
+    append_stamp_pt_if_far, cell_in_bounds_free, clear_leg_row,
+    corners_for_dx, extend_other_legs, has_mean_pts,
+    keep_clearable_old_pt, outline_far_from_old, score_one_rigid_corner,
+    unpin_if_sized, valid_cache_pair, valid_corner_tuple,
+)
+
 
 def _valid_range(rng, lo: float, hi: float):
     if rng is None:
@@ -18,9 +25,7 @@ def _valid_range(rng, lo: float, hi: float):
 
 
 def _world_to_rc(x: float, y: float, smap: dict) -> tuple:
-    h = int(smap["h"])
-    res = float(smap["res"])
-    ox, oy = float(smap["ox"]), float(smap["oy"])
+    h, res, ox, oy = int(smap["h"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
     return (h - 1) - int(round((y - oy) / res)), int(round((x - ox) / res))
 
 
@@ -32,14 +37,19 @@ def _wall_dist_at(x: float, y: float, struct_dmap, smap: dict):
 
 
 def _append_distinct_leg(out: list, p):
-    if not (isinstance(p, (list, tuple)) and len(p) >= 2): return
+    if not valid_corner_tuple(p):
+        return
     xy = (float(p[0]), float(p[1]))
-    if all(math.hypot(xy[0] - q[0], xy[1] - q[1]) >= 0.02 for q in out): out.append(xy)
+    if all(math.hypot(xy[0] - q[0], xy[1] - q[1]) >= 0.02 for q in out):
+        out.append(xy)
+
 
 def _outline_leg_corners(item) -> list:
-    if not isinstance(item, dict): return []
+    if not isinstance(item, dict):
+        return []
     out = []
-    for p in (item.get("legs") or item.get("corners") or []): _append_distinct_leg(out, p)
+    for p in (item.get("legs") or item.get("corners") or []):
+        _append_distinct_leg(out, p)
     return out
 
 
@@ -62,42 +72,41 @@ def extract_nonwall_lidar_hits(
         return np.zeros((0, 2), dtype=np.float64)
     ca, sa = math.cos(rth), math.sin(rth)
     tx, ty = rx + ca * lx_off - sa * ly_off, ry + sa * lx_off + ca * ly_off
-    hits = [h for deg, rng in enumerate(ranges) if (h := _project_nonwall_hit(tx, ty, rth, deg, rng, struct_dmap, smap)) is not None]
+    hits = list(filter(None, (_project_nonwall_hit(tx, ty, rth, deg, rng, struct_dmap, smap) for deg, rng in enumerate(ranges))))
     return np.array(hits, dtype=np.float64) if hits else np.zeros((0, 2), dtype=np.float64)
 
 
 def _other_outline_legs(outlines: list, skip_idx: int) -> np.ndarray:
     pts = []
     for idx, item in enumerate(outlines or []):
-        if idx != skip_idx:
-            pts.extend(_outline_leg_corners(item))
+        extend_other_legs(pts, idx, skip_idx, item, _outline_leg_corners)
     return np.array(pts, dtype=np.float64) if pts else np.zeros((0, 2), dtype=np.float64)
 
 
 def _min_dist_to_arr(px: float, py: float, arr: np.ndarray) -> float:
     if arr is None or len(arr) == 0:
         return 9.9
-    d2 = (arr[:, 0] - px) ** 2 + (arr[:, 1] - py) ** 2
-    return math.sqrt(float(np.min(d2)))
+    return math.sqrt(float(np.min((arr[:, 0] - px) ** 2 + (arr[:, 1] - py) ** 2)))
+
+
+def _corner_clear_wall(cx: float, cy: float, struct_dmap, smap: dict) -> bool:
+    wd = _wall_dist_at(cx, cy, struct_dmap, smap)
+    return wd is not None and wd >= 0.035
 
 
 def _corners_clear_walls(new_corners: list, struct_dmap, smap: dict) -> bool:
-    for cx, cy in new_corners:
-        wd = _wall_dist_at(cx, cy, struct_dmap, smap)
-        if wd is None or wd < 0.035: return False
-    return True
+    return all(_corner_clear_wall(cx, cy, struct_dmap, smap) for cx, cy in new_corners)
+
+
+def _sum_score_parts(parts: list) -> tuple:
+    return sum(p[0] for p in parts), sum(p[1] for p in parts), sum(p[2] for p in parts)
+
 
 def _score_rigid_corners(new_corners: list, pivot_idx: int, nonwall_hits: np.ndarray, other_legs_arr: np.ndarray, struct_dmap, smap: dict):
-    if not _corners_clear_walls(new_corners, struct_dmap, smap): return None
-    prox_score, other_hits, distinct_other_hits = 0.0, 0, 0
-    for j, (cx, cy) in enumerate(new_corners):
-        if j == pivot_idx: continue
-        dj, near_other = _min_dist_to_arr(cx, cy, nonwall_hits), (_min_dist_to_arr(cx, cy, other_legs_arr) <= 0.07)
-        if dj <= 0.06:
-            other_hits += 1
-            distinct_other_hits += 0 if near_other else 1
-        prox_score += (0.35 if near_other else 1.0) * max(0.0, 1.0 - dj / 0.08)
-    return (prox_score, other_hits, distinct_other_hits)
+    if not _corners_clear_walls(new_corners, struct_dmap, smap):
+        return None
+    non_pivots = filter(lambda pair: pair[0] != pivot_idx, enumerate(new_corners))
+    return _sum_score_parts([score_one_rigid_corner(nc[0], nc[1], nonwall_hits, other_legs_arr, _min_dist_to_arr) for _j, nc in non_pivots])
 
 
 def _rigid_transform_corners(corners: list, pivot_idx: int, px: float, py: float, dth_rad: float) -> list:
@@ -109,15 +118,7 @@ def _rigid_transform_corners(corners: list, pivot_idx: int, px: float, py: float
 def _grid_best_pose(cx: float, cy: float, corners: list, pivot_idx: int, dxs, dys, degs, nonwall_hits, other_legs_arr, struct_dmap, smap):
     best = None
     for dx in dxs:
-        for dy in dys:
-            for deg in degs:
-                nc = _rigid_transform_corners(corners, pivot_idx, cx + dx, cy + dy, math.radians(deg))
-                sc = _score_rigid_corners(nc, pivot_idx, nonwall_hits, other_legs_arr, struct_dmap, smap)
-                if sc is None:
-                    continue
-                key = (sc[0], sc[2], sc[1], -abs(deg), -(dx * dx + dy * dy))
-                if best is None or key > best[0]:
-                    best = (key, sc, nc, float(deg), float(dx), float(dy))
+        best = corners_for_dx(best, cx, cy, corners, pivot_idx, dx, dys, degs, nonwall_hits, other_legs_arr, struct_dmap, smap, _rigid_transform_corners, _score_rigid_corners)
     return best
 
 
@@ -125,17 +126,11 @@ def _search_outline_rigid_pose(
     cx: float, cy: float, corners: list, pivot_idx: int,
     nonwall_hits: np.ndarray, other_legs_arr: np.ndarray, struct_dmap, smap: dict,
 ):
-    coarse = _grid_best_pose(
-        cx, cy, corners, pivot_idx, (-0.03, 0.0, 0.03), (-0.03, 0.0, 0.03),
-        range(-36, 37, 3), nonwall_hits, other_legs_arr, struct_dmap, smap,
-    )
+    coarse = _grid_best_pose(cx, cy, corners, pivot_idx, (-0.03, 0.0, 0.03), (-0.03, 0.0, 0.03), range(-36, 37, 3), nonwall_hits, other_legs_arr, struct_dmap, smap)
     if coarse is None:
         return None
     _, _, _, cdeg, cdx, cdy = coarse
-    dxs = (cdx - 0.015, cdx, cdx + 0.015)
-    dys = (cdy - 0.015, cdy, cdy + 0.015)
-    degs = tuple(cdeg + off for off in (-2, -1, 0, 1, 2))
-    fine = _grid_best_pose(cx, cy, corners, pivot_idx, dxs, dys, degs, nonwall_hits, other_legs_arr, struct_dmap, smap)
+    fine = _grid_best_pose(cx, cy, corners, pivot_idx, (cdx - 0.015, cdx, cdx + 0.015), (cdy - 0.015, cdy, cdy + 0.015), tuple(cdeg + off for off in (-2, -1, 0, 1, 2)), nonwall_hits, other_legs_arr, struct_dmap, smap)
     if fine is None:
         return None
     _, sc, nc, deg, _, _ = fine
@@ -143,14 +138,12 @@ def _search_outline_rigid_pose(
 
 
 def _any_pred_leg_cleared(new_corners, pivot_idx, rx, ry, rth, lx_off, ly_off, ranges, ray_clear_fn) -> bool:
-    return any(
-        j != pivot_idx and ray_clear_fn(rx, ry, rth, lx_off, ly_off, ranges, nc[0], nc[1])
-        for j, nc in enumerate(new_corners)
-    )
+    return any(j != pivot_idx and ray_clear_fn(rx, ry, rth, lx_off, ly_off, ranges, nc[0], nc[1]) for j, nc in enumerate(new_corners))
 
 
 def _old_corner_cleared(j: int, oc, pivot_idx: int, new_corners: list, rx, ry, rth, lx_off, ly_off, ranges, ray_clear_fn) -> bool:
     return j != pivot_idx and min(math.hypot(oc[0] - nc[0], oc[1] - nc[1]) for nc in new_corners) > 0.06 and ray_clear_fn(rx, ry, rth, lx_off, ly_off, ranges, oc[0], oc[1])
+
 
 def _compute_rigid_margin(
     prox_score, corners, new_corners, pivot_idx, rx, ry, rth, lx_off, ly_off, ranges,
@@ -161,13 +154,13 @@ def _compute_rigid_margin(
     base_prox = base_sc[0] if base_sc is not None else 0.0
     px, py = corners[pivot_idx]
     old_pivot_hit = hit_near_fn(rx, ry, rth, lx_off, ly_off, ranges, px, py, radius_m=0.06)
-    old_other_clr = sum(1 for j, oc in enumerate(corners) if _old_corner_cleared(j, oc, pivot_idx, new_corners, rx, ry, rth, lx_off, ly_off, ranges, ray_clear_fn))
+    old_other_clr = sum(map(lambda pair: int(_old_corner_cleared(pair[0], pair[1], pivot_idx, new_corners, rx, ry, rth, lx_off, ly_off, ranges, ray_clear_fn)), enumerate(corners)))
     return (prox_score + (0.5 if old_pivot_clr else 0.0) + 0.25 * old_other_clr) - (base_prox + (0.75 if old_pivot_hit else 0.0))
 
 
 def _build_rigid_result(idx, item, corners, new_corners, dyaw_deg, other_hits, margin) -> dict:
-    old_cx, old_cy = sum(p[0] for p in corners) / len(corners), sum(p[1] for p in corners) / len(corners)
-    new_cx, new_cy = sum(p[0] for p in new_corners) / len(new_corners), sum(p[1] for p in new_corners) / len(new_corners)
+    old_cx, old_cy = has_mean_pts(corners)
+    new_cx, new_cy = has_mean_pts(new_corners)
     return {
         "outline_idx": idx, "kind": str(item.get("kind") or "furniture"),
         "old_corners": list(corners), "new_corners": list(new_corners),
@@ -192,24 +185,19 @@ def _rigid_shift_ok(new_corners: list, corners: list, dyaw_deg: float, other_hit
 def _evaluate_rigid_candidate(
     idx: int, item: dict, corners: list, pivot_idx: int, cx: float, cy: float,
     rx: float, ry: float, rth: float, lx_off: float, ly_off: float, ranges: list,
-    nonwall_hits: np.ndarray, outlines: list, struct_dmap, smap: dict,
-    hit_near_fn, ray_clear_fn,
+    nonwall_hits: np.ndarray, outlines: list, struct_dmap, smap: dict, hit_near_fn, ray_clear_fn,
 ):
     other_legs_arr = _other_outline_legs(outlines, idx)
     found = _search_outline_rigid_pose(cx, cy, corners, pivot_idx, nonwall_hits, other_legs_arr, struct_dmap, smap)
     if found is None:
         return None
     prox_score, other_hits, distinct_hits, new_corners, dyaw_deg = found
-    px, py = corners[pivot_idx]
-    old_pivot_clr = ray_clear_fn(rx, ry, rth, lx_off, ly_off, ranges, px, py)
+    old_pivot_clr = ray_clear_fn(rx, ry, rth, lx_off, ly_off, ranges, corners[pivot_idx][0], corners[pivot_idx][1])
     if not _rigid_shift_ok(new_corners, corners, dyaw_deg, other_hits, distinct_hits, old_pivot_clr):
         return None
     if _any_pred_leg_cleared(new_corners, pivot_idx, rx, ry, rth, lx_off, ly_off, ranges, ray_clear_fn):
         return None
-    margin = _compute_rigid_margin(
-        prox_score, corners, new_corners, pivot_idx, rx, ry, rth, lx_off, ly_off, ranges,
-        nonwall_hits, other_legs_arr, struct_dmap, smap, old_pivot_clr, hit_near_fn, ray_clear_fn,
-    )
+    margin = _compute_rigid_margin(prox_score, corners, new_corners, pivot_idx, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, other_legs_arr, struct_dmap, smap, old_pivot_clr, hit_near_fn, ray_clear_fn)
     return _build_rigid_result(idx, item, corners, new_corners, dyaw_deg, other_hits, margin) if margin >= 0.55 else None
 
 
@@ -219,23 +207,15 @@ def _better_rigid_cand(best, cand):
 
 def _best_outline_fit(
     idx: int, item: dict, cx: float, cy: float, max_leg_dist_m: float,
-    rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, outlines, struct_dmap, smap,
-    hit_near_fn, ray_clear_fn,
+    rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, outlines, struct_dmap, smap, hit_near_fn, ray_clear_fn,
 ):
     corners = _outline_leg_corners(item)
     if len(corners) < 3:
         return None
-    near = sorted((math.hypot(p[0] - cx, p[1] - cy), j) for j, p in enumerate(corners))
+    near = list(filter(lambda dj: dj[0] <= max_leg_dist_m, sorted((math.hypot(p[0] - cx, p[1] - cy), j) for j, p in enumerate(corners))[:2]))
     best = None
-    for dist_m, pivot_idx in near[:2]:
-        if dist_m > max_leg_dist_m:
-            break
-        cand = _evaluate_rigid_candidate(
-            idx, item, corners, pivot_idx, cx, cy,
-            rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, outlines, struct_dmap, smap,
-            hit_near_fn, ray_clear_fn,
-        )
-        best = _better_rigid_cand(best, cand)
+    for _dist_m, pivot_idx in near:
+        best = _better_rigid_cand(best, _evaluate_rigid_candidate(idx, item, corners, pivot_idx, cx, cy, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, outlines, struct_dmap, smap, hit_near_fn, ray_clear_fn))
     return best
 
 
@@ -247,54 +227,45 @@ def _resolve_fit_fns(hit_near_fn, ray_clear_fn) -> tuple:
 
 
 def _pick_best_rigid_outline(cx, cy, outlines, max_leg_dist_m, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, struct_dmap, smap, hn_fn, rc_fn):
-    valid = [c for idx, item in enumerate(outlines) if (c := _best_outline_fit(idx, item, cx, cy, max_leg_dist_m, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, outlines, struct_dmap, smap, hn_fn, rc_fn)) is not None]
+    raw = (_best_outline_fit(idx, item, cx, cy, max_leg_dist_m, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, outlines, struct_dmap, smap, hn_fn, rc_fn) for idx, item in enumerate(outlines))
+    valid = list(filter(None, raw))
     return max(valid, key=lambda c: c["margin"]) if valid else None
+
 
 def fit_rigid_furniture_pose(
     cx: float, cy: float, outlines: list, rx: float, ry: float, rth: float, lx_off: float, ly_off: float,
     ranges: list, struct_dmap, smap: dict, max_leg_dist_m: float = 0.25, hit_near_fn=None, ray_clear_fn=None,
 ):
     """Fit a rigid SE(2) pose to a nearby furniture outline confirmed by other legs' LIDAR returns."""
-    if not outlines or smap is None or not ranges: return None
+    if not outlines or smap is None or not ranges:
+        return None
     hn_fn, rc_fn = _resolve_fit_fns(hit_near_fn, ray_clear_fn)
     nonwall_hits = extract_nonwall_lidar_hits(rx, ry, rth, lx_off, ly_off, ranges, struct_dmap, smap)
     return None if len(nonwall_hits) == 0 else _pick_best_rigid_outline(cx, cy, outlines, max_leg_dist_m, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, struct_dmap, smap, hn_fn, rc_fn)
 
 
-def filter_clearable_old_corners(
-    old_corners: list, new_corners: list, outlines: list, outline_idx: int, struct_dmap, smap: dict
-) -> list:
+def filter_clearable_old_corners(old_corners: list, new_corners: list, outlines: list, outline_idx: int, struct_dmap, smap: dict) -> list:
     """Drop old corners near walls, other outlines' legs, or the newly fitted corners."""
     other_legs = _other_outline_legs(outlines, outline_idx)
-    keep = []
-    for ox, oy in old_corners:
-        wd = _wall_dist_at(ox, oy, struct_dmap, smap)
-        if wd is None or wd < 0.07:
-            continue
-        if _min_dist_to_arr(ox, oy, other_legs) <= 0.07:
-            continue
-        if any(math.hypot(ox - nx, oy - ny) <= 0.06 for nx, ny in new_corners):
-            continue
-        keep.append((float(ox), float(oy)))
-    return keep
+    kept = filter(lambda c: keep_clearable_old_pt(c[0], c[1], new_corners, other_legs, struct_dmap, smap, _wall_dist_at, _min_dist_to_arr), old_corners)
+    return [(float(ox), float(oy)) for ox, oy in kept]
 
 
 def expand_leg_stamp_points(corners: list, res_m: float, rx: float, ry: float) -> list:
     """Expand leg centers to a small cross patch on fine grids, skipping points inside the robot footprint."""
     offsets = ((0.0, 0.0), (res_m, 0.0), (-res_m, 0.0), (0.0, res_m), (0.0, -res_m)) if res_m <= 0.03 else ((0.0, 0.0),)
     pts = []
-    for lx, ly in corners:
-        for dx, dy in offsets:
-            px, py = float(lx) + dx, float(ly) + dy
-            if math.hypot(px - rx, py - ry) >= 0.16:
-                pts.append((px, py))
+    for (lx, ly), (dx, dy) in ((c, o) for c in corners for o in offsets):
+        append_stamp_pt_if_far(pts, lx, ly, dx, dy, rx, ry)
     return pts
 
 
 def _clear_single_leg_cell(lo, leg_clr, pinned, struct_mask, h: int, w: int, nr: int, nc: int):
-    if not (0 <= nr < h and 0 <= nc < w) or (struct_mask is not None and struct_mask[nr, nc]): return
+    if not cell_in_bounds_free(nr, nc, h, w, struct_mask):
+        return
     lo[nr, nc], leg_clr[nr, nc] = min(float(lo[nr, nc]), -3.0), True
-    if pinned is not None and pinned.shape == (h, w): pinned[nr, nc] = False
+    unpin_if_sized(pinned, nr, nc, h, w)
+
 
 def clear_leg_patch(lo, leg_clr, pinned, struct_mask, smap: dict, leg_xy: tuple):
     """Mark a small patch around a moved furniture leg as ephemerally cleared in live-env arrays."""
@@ -302,28 +273,24 @@ def clear_leg_patch(lo, leg_clr, pinned, struct_mask, smap: dict, leg_xy: tuple)
     rr, cc = (h - 1) - int(round((float(leg_xy[1]) - oy) / res)), int(round((float(leg_xy[0]) - ox) / res))
     r_px = max(1, min(2, int(round(0.035 / max(1e-4, res)))))
     for dr in range(-r_px, r_px + 1):
-        for dc in range(-r_px, r_px + 1): _clear_single_leg_cell(lo, leg_clr, pinned, struct_mask, h, w, rr + dr, cc + dc)
+        clear_leg_row(lo, leg_clr, pinned, struct_mask, h, w, rr + dr, cc, r_px, _clear_single_leg_cell)
 
 
 def _replace_legs_arr(legs_arr, old_corners: list, new_corners: list) -> np.ndarray:
     new_np = np.array(new_corners, dtype=np.float64)
     if legs_arr is None or len(legs_arr) == 0:
         return new_np
-    keep = np.array([all(math.hypot(p[0] - oc[0], p[1] - oc[1]) > 0.03 for oc in old_corners) for p in legs_arr], dtype=bool)
-    rem = legs_arr[keep]
+    rem = legs_arr[np.array([outline_far_from_old(p, old_corners) for p in legs_arr], dtype=bool)]
     return np.vstack([rem, new_np]) if len(rem) else new_np
 
 
 def update_session_legs_cache(cache, outline_idx: int, old_corners: list, new_corners: list):
     """Return an updated in-memory (legs_arr, outlines) copy without mutating disk files."""
-    if not cache or len(cache) != 2:
+    if not valid_cache_pair(cache, outline_idx):
         return cache
     legs_arr, outlines = cache
-    if not (0 <= outline_idx < len(outlines)):
-        return cache
     new_outlines = list(outlines)
-    updated = dict(new_outlines[outline_idx])
-    pts_list = [[float(c[0]), float(c[1])] for c in new_corners]
+    updated, pts_list = dict(new_outlines[outline_idx]), [[float(c[0]), float(c[1])] for c in new_corners]
     updated["corners"] = pts_list
     if "legs" in updated:
         updated["legs"] = pts_list

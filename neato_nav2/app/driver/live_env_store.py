@@ -5,7 +5,6 @@
 from collections import deque
 from contextlib import nullcontext
 import json
-import math
 import os
 import threading
 import time
@@ -16,13 +15,9 @@ from PIL import Image
 
 from driver.furniture_pose_fit import clear_leg_patch
 from driver.live_env_helpers import (
-    assemble_live_smap,
-    build_border_and_free_halo,
-    copy_comp_cells,
-    enqueue_env_unk_nbrs,
-    env_delta_ready,
-    load_disk_live_tuple,
-    mark_solid_comp,
+    assemble_live_smap, build_border_and_free_halo, classify_solid_seed,
+    enqueue_env_unk_nbrs, env_delta_ready, filter_cluster_seed,
+    load_disk_live_tuple, lock_ready_pending, mark_bfs_8_row,
 )
 from furniture_map import apply_locked_islands_to_lidar_smap, extract_furniture_islands, locked_shift_sig, mask_clearable_by_lidar_layer, reconcile_furniture_map
 from grid_ops import area_cells_for_m2, bfs_radius_component, cells_for_m, distance_transform_m
@@ -32,19 +27,27 @@ _LIDAR_LOCKS_INIT_MU = threading.Lock()
 
 
 class LiveEnvStoreMixin:
-    def _load_pgm_map_pair(self, yaml_p: str, pgm_p: str):
-        res, ox, oy = 0.05, 0.0, 0.0
+    @staticmethod
+    def _parse_yaml_line(ln: str, state: list) -> None:
+        if ln.startswith("resolution:"):
+            state[0] = float(ln.split(":", 1)[1])
+        elif ln.startswith("origin:"):
+            state[1], state[2] = (float(v) for v in json.loads(ln.split(":", 1)[1])[:2])
+
+    @staticmethod
+    def _parse_yaml_meta(yaml_p: str) -> tuple:
+        state = [0.05, 0.0, 0.0]
         with open(yaml_p, "r", encoding="utf-8") as f:
             for ln in f:
-                if ln.startswith("resolution:"):
-                    res = float(ln.split(":", 1)[1])
-                elif ln.startswith("origin:"):
-                    ox, oy = (float(v) for v in json.loads(ln.split(":", 1)[1])[:2])
+                LiveEnvStoreMixin._parse_yaml_line(ln, state)
+        return state[0], state[1], state[2]
+
+    def _load_pgm_map_pair(self, yaml_p: str, pgm_p: str):
+        res, ox, oy = self._parse_yaml_meta(yaml_p)
         with Image.open(pgm_p) as im:
             arr = np.array(im.convert("L"))
         occ = arr < 100
-        return {"arr": arr, "pgm_path": pgm_p, "occ": occ, "free": arr >= 230,
-                "dist_map": self._compute_dist_map(occ, res), "res": res, "ox": ox, "oy": oy, "h": arr.shape[0], "w": arr.shape[1]}
+        return {"arr": arr, "pgm_path": pgm_p, "occ": occ, "free": arr >= 230, "dist_map": self._compute_dist_map(occ, res), "res": res, "ox": ox, "oy": oy, "h": arr.shape[0], "w": arr.shape[1]}
 
     def _get_lidar_locks_mu(self):
         mu = getattr(self, "_lidar_locks_mu", None)
@@ -55,20 +58,22 @@ class LiveEnvStoreMixin:
                 self._lidar_locks_mu = threading.Lock()
             return self._lidar_locks_mu
 
-    def _apply_lidar_locks(self, smap: dict, mtime: float):
-        mu = self._get_lidar_locks_mu()
-        with mu:
+    def _lookup_lidar_lock_snapshot(self, smap: dict, mtime: float):
+        with self._get_lidar_locks_mu():
             locked = dict(getattr(self, "_env_locked_islands", None) or {})
             lsig = locked_shift_sig(locked)
-            if not lsig:
-                return smap
             ck = (mtime, smap["occ"].shape, lsig)
             cached = getattr(self, "_lidar_locked_cache", (None, None))
-            if cached[0] == ck and cached[1] is not None:
-                return cached[1]
-            protect = getattr(self, "_env_occ_structural", None)
+            return lsig, locked, ck, (cached[1] if cached[0] == ck else None), getattr(self, "_env_occ_structural", None)
+
+    def _apply_lidar_locks(self, smap: dict, mtime: float):
+        lsig, locked, ck, hit, protect = self._lookup_lidar_lock_snapshot(smap, mtime)
+        if not lsig:
+            return smap
+        if hit is not None:
+            return hit
         out, _ = apply_locked_islands_to_lidar_smap(smap, locked, self._compute_dist_map, protect_mask=protect)
-        with mu:
+        with self._get_lidar_locks_mu():
             if locked_shift_sig(getattr(self, "_env_locked_islands", None)) == lsig:
                 self._lidar_locked_cache = (ck, out)
         return out
@@ -83,17 +88,9 @@ class LiveEnvStoreMixin:
     @staticmethod
     def _load_passthrough_feats(pgm_p: str) -> list:
         feats = load_sensor_features(os.path.join(os.path.dirname(pgm_p), "sensor_features.json"))
-        return [f for f in feats if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2]
+        return list(filter(lambda f: f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2, feats))
 
-    def _load_lidar_map(self):
-        """Load pure LIDAR map layer (/data/maps/map_lidar.pgm) for AMCL/Chamfer localization."""
-        yaml_p, pgm_p = "/data/maps/map_lidar.yaml", "/data/maps/map_lidar.pgm"
-        if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
-            return self._load_static_map()
-        mtime = self._safe_mtime(pgm_p)
-        cached = getattr(self, "_lidar_map_cache", None)
-        if cached is not None and getattr(self, "_lidar_map_mtime", None) == mtime:
-            return self._apply_lidar_locks(cached, mtime)
+    def _read_lidar_map_fresh(self, yaml_p: str, pgm_p: str, mtime: float):
         try:
             smap = self._load_pgm_map_pair(yaml_p, pgm_p)
             smap["passthrough_features"] = self._load_passthrough_feats(pgm_p)
@@ -103,6 +100,24 @@ class LiveEnvStoreMixin:
             self.get_logger().warning(f"LIDAR map load failed: {exc}")
             return self._load_static_map()
 
+    def _load_lidar_map(self):
+        """Load pure LIDAR map layer (/data/maps/map_lidar.pgm) for AMCL/Chamfer localization."""
+        yaml_p, pgm_p = "/data/maps/map_lidar.yaml", "/data/maps/map_lidar.pgm"
+        if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
+            return self._load_static_map()
+        mtime, cached = self._safe_mtime(pgm_p), getattr(self, "_lidar_map_cache", None)
+        if cached is not None and getattr(self, "_lidar_map_mtime", None) == mtime:
+            return self._apply_lidar_locks(cached, mtime)
+        return self._read_lidar_map_fresh(yaml_p, pgm_p, mtime)
+
+    def _read_static_map_fresh(self, yaml_p: str, pgm_p: str, mtime: float):
+        try:
+            self._static_map_cache, self._static_map_mtime = self._load_pgm_map_pair(yaml_p, pgm_p), mtime
+            return self._static_map_cache
+        except Exception as exc:
+            self.get_logger().warning(f"Static map load failed: {exc}")
+            return None
+
     def _load_static_map(self):
         """Lazily load and cache static house map arrays from /data/maps for planning and live_env."""
         yaml_p, pgm_p = "/data/maps/map.yaml", "/data/maps/map.pgm"
@@ -111,12 +126,7 @@ class LiveEnvStoreMixin:
         mtime = self._safe_mtime(pgm_p)
         if self._static_map_cache is not None and getattr(self, "_static_map_mtime", None) == mtime:
             return self._static_map_cache
-        try:
-            self._static_map_cache, self._static_map_mtime = self._load_pgm_map_pair(yaml_p, pgm_p), mtime
-            return self._static_map_cache
-        except Exception as exc:
-            self.get_logger().warning(f"Static map load failed: {exc}")
-            return None
+        return self._read_static_map_fresh(yaml_p, pgm_p, mtime)
 
     @staticmethod
     def _compute_dist_map(occ: np.ndarray, res: float, d_cap: float = 1.5) -> np.ndarray:
@@ -136,25 +146,23 @@ class LiveEnvStoreMixin:
     def _bfs_5x5_component(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, h: int, w: int, rad: int = 2) -> list:
         return bfs_radius_component(mask, vis, r0, c0, rad=rad)
 
+    @staticmethod
+    def _empty_mask_or_pass(added_mask):
+        return added_mask if added_mask is not None else np.zeros((0, 0), dtype=bool)
+
     @classmethod
     def _filter_live_added_clusters(cls, added_mask: np.ndarray, min_cells: int = 6, rad: int = 2) -> np.ndarray:
         """Drop isolated <min_cells speckles using neighborhood BFS, matching coverage_planner."""
         if added_mask is None or not np.any(added_mask):
-            return added_mask if added_mask is not None else np.zeros((0, 0), dtype=bool)
+            return cls._empty_mask_or_pass(added_mask)
         h, w = added_mask.shape
-        out, vis = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
-        ay_list, ax_list = np.nonzero(added_mask)
-        for r0, c0 in zip(ay_list.tolist(), ax_list.tolist()):
-            if vis[r0, c0]:
-                continue
-            comp = cls._bfs_5x5_component(added_mask, vis, r0, c0, h, w, rad=rad)
-            if len(comp) >= min_cells:
-                copy_comp_cells(out, comp)
+        out, vis, (ay, ax) = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool), np.nonzero(added_mask)
+        for r0, c0 in zip(ay.tolist(), ax.tolist()):
+            filter_cluster_seed(added_mask, vis, out, r0, c0, h, w, min_cells, rad, cls._bfs_5x5_component)
         return out
 
     def _close_confirmed_mask(self, free: np.ndarray, h: int, w: int) -> np.ndarray:
-        chc = getattr(self, "_env_close_hit_counts", None)
-        lo = getattr(self, "_env_log_odds", None)
+        chc, lo = getattr(self, "_env_close_hit_counts", None), getattr(self, "_env_log_odds", None)
         if chc is None or lo is None or chc.shape != (h, w) or lo.shape != (h, w):
             return np.zeros((h, w), dtype=bool)
         return (chc >= 2) & (lo >= 1.5) & free
@@ -168,12 +176,8 @@ class LiveEnvStoreMixin:
         base = self._filter_live_added_clusters(filt_in, min_cells=min_c, rad=rad) | (added_m & (~smap["free"])) | (keep_m & smap["free"])
         return (base | (added_m & shifted_occ)) if has_shift else base
 
-    def _build_live_from_mem(self, smap: dict, added_m: np.ndarray, cleared_m: np.ndarray, h: int, w: int):
-        pinned = getattr(self, "_env_bumper_pinned", None)
-        keep_m = (pinned if (pinned is not None and pinned.shape == (h, w)) else np.zeros((h, w), dtype=bool)) | self._close_confirmed_mask(smap["free"], h, w)
-        added_solid = self._merge_added_solid(smap, added_m, keep_m, h, w)
-        if not (np.any(added_solid) or np.any(cleared_m)): return None
-        rec_arr, clr_ok = getattr(self, "_env_reconciled_arr", None), cleared_m & (~keep_m)
+    def _mem_live_tuple(self, smap: dict, added_solid, keep_m, clr_ok, h: int, w: int):
+        rec_arr = getattr(self, "_env_reconciled_arr", None)
         if rec_arr is not None and rec_arr.shape == (h, w):
             arr_live = np.array(rec_arr, dtype=np.uint8, copy=True)
             arr_live[keep_m & smap["free"]], arr_live[clr_ok] = 0, 255
@@ -182,8 +186,14 @@ class LiveEnvStoreMixin:
         arr_live[added_solid], arr_live[clr_ok] = 0, 255
         return (smap["occ"] | added_solid) & (~clr_ok), (smap["free"] & (~added_solid)) | clr_ok, arr_live
 
+    def _build_live_from_mem(self, smap: dict, added_m: np.ndarray, cleared_m: np.ndarray, h: int, w: int):
+        pinned = getattr(self, "_env_bumper_pinned", None)
+        pin_m = pinned if (pinned is not None and pinned.shape == (h, w)) else np.zeros((h, w), dtype=bool)
+        keep_m = pin_m | self._close_confirmed_mask(smap["free"], h, w)
+        added_solid = self._merge_added_solid(smap, added_m, keep_m, h, w)
+        return self._mem_live_tuple(smap, added_solid, keep_m, cleared_m & (~keep_m), h, w) if (np.any(added_solid) or np.any(cleared_m)) else None
+
     def _build_live_from_disk(self, smap: dict, pgm_p: str, h: int, w: int):
-        # map_live_plan.pgm is already cluster/close-range validated upstream; preserve thin legs.
         return load_disk_live_tuple(smap, pgm_p, h, w)
 
     def _has_mem_env_masks(self, h: int, w: int):
@@ -198,6 +208,14 @@ class LiveEnvStoreMixin:
     def _has_live_delta(self, has_mem: bool, added_m, cleared_m, has_disk: bool) -> bool:
         return bool(np.any(added_m) or np.any(cleared_m)) if has_mem else has_disk
 
+    def _build_and_cache_live_smap(self, smap: dict, has_mem: bool, added_m, cleared_m, pgm_p: str, has_disk: bool, cache_key: tuple, h: int, w: int):
+        built = self._build_live_from_mem(smap, added_m, cleared_m, h, w) if has_mem else self._build_live_from_disk(smap, pgm_p, h, w)
+        if built is None:
+            return smap
+        live_smap = assemble_live_smap(smap, built, pgm_p, has_disk, self._compute_dist_map, h, w)
+        self._live_plan_map_cache, self._live_plan_map_ver = live_smap, cache_key
+        return live_smap
+
     def _get_live_plan_map(self, smap: dict):
         """Return planning map dict incorporating live furniture additions & clearings."""
         if smap is None:
@@ -208,22 +226,22 @@ class LiveEnvStoreMixin:
         if not self._has_live_delta(has_mem, added_m, cleared_m, has_disk):
             return smap
         cache_key, hit = self._live_plan_cache_hit(int(getattr(self, "_live_env_version", 0)), h, w, pgm_p, has_mem, has_disk)
-        if hit is not None:
-            return hit
-        built = self._build_live_from_mem(smap, added_m, cleared_m, h, w) if has_mem else self._build_live_from_disk(smap, pgm_p, h, w)
-        if built is None:
-            return smap
-        live_smap = assemble_live_smap(smap, built, pgm_p, has_disk, self._compute_dist_map, h, w)
-        self._live_plan_map_cache, self._live_plan_map_ver = live_smap, cache_key
-        return live_smap
+        return hit if hit is not None else self._build_and_cache_live_smap(smap, has_mem, added_m, cleared_m, pgm_p, has_disk, cache_key, h, w)
+
+    def _sync_stale(self, force: bool, ver: int) -> bool:
+        return force or ver != int(getattr(self, "_nav2_live_map_ver", -1))
+
+    def _sync_eligible(self, yaml_path: str, force: bool, ver: int):
+        cli_load = getattr(self, "cli_load_map", None)
+        if cli_load is None or not yaml_path or not os.path.exists(yaml_path):
+            return None
+        return cli_load if self._sync_stale(force, ver) else None
 
     def _sync_nav2_live_map_async(self, yaml_path: str, force: bool = False):
         """Non-blocking LoadMap call on /map_server/load_map + clear global costmap."""
-        cli_load = getattr(self, "cli_load_map", None)
-        if cli_load is None or not yaml_path or not os.path.exists(yaml_path):
-            return
         ver = int(getattr(self, "_live_env_version", 0))
-        if (not force) and ver == int(getattr(self, "_nav2_live_map_ver", -1)):
+        cli_load = self._sync_eligible(yaml_path, force, ver)
+        if cli_load is None:
             return
         if getattr(self, "_nav2_live_map_syncing", False):
             self._pending_nav2_map_sync = (yaml_path, ver)
@@ -232,27 +250,32 @@ class LiveEnvStoreMixin:
         threading.Thread(target=self._nav2_live_map_worker, args=(cli_load, yaml_path, ver), daemon=True, name="nav2_live_map_sync").start()
 
     def _nav2_live_map_worker(self, cli_load, yaml_path: str, ver: int):
-        cur_yaml, cur_ver = yaml_path, ver
+        cur = (yaml_path, ver)
         try:
-            while cur_yaml:
-                self._load_nav2_map_once(cli_load, cur_yaml, cur_ver)
+            while cur is not None:
+                self._load_nav2_map_once(cli_load, cur[0], cur[1])
                 pending = getattr(self, "_pending_nav2_map_sync", None)
                 self._pending_nav2_map_sync = None
-                if pending and os.path.exists(pending[0]):
-                    cur_yaml, cur_ver = pending
-                else:
-                    break
+                cur = lock_ready_pending(pending)
         finally:
             self._nav2_live_map_syncing = False
 
+    def _clear_global_and_cloud(self) -> None:
+        cli_clr = getattr(self, "cli_clear_global", None)
+        if cli_clr is None or not cli_clr.service_is_ready():
+            return
+        cli_clr.call_async(ClearEntireCostmap.Request())
+        if hasattr(self, "_publish_bumper_cloud") and getattr(self, "pub_bumper_cloud", None) is not None:
+            self._publish_bumper_cloud()
+
     def _after_nav2_map_loaded(self, yaml_path: str, ver: int):
         self._nav2_live_map_ver = ver
-        cli_clr = getattr(self, "cli_clear_global", None)
-        if cli_clr is not None and cli_clr.service_is_ready():
-            cli_clr.call_async(ClearEntireCostmap.Request())
-            if hasattr(self, "_publish_bumper_cloud") and getattr(self, "pub_bumper_cloud", None) is not None:
-                self._publish_bumper_cloud()
+        self._clear_global_and_cloud()
         self.get_logger().info(f"[LIVE_ENV] Nav2 map_server synced -> {yaml_path} (v{ver})")
+
+    @staticmethod
+    def _load_map_fut_ok(fut, ev) -> bool:
+        return ev.wait(timeout=5.0) and fut.result() is not None and int(fut.result().result) == 0
 
     def _load_nav2_map_once(self, cli_load, yaml_path: str, ver: int):
         try:
@@ -262,7 +285,7 @@ class LiveEnvStoreMixin:
             req.map_url = str(yaml_path)
             fut, ev = cli_load.call_async(req), threading.Event()
             fut.add_done_callback(lambda _: ev.set())
-            if ev.wait(timeout=5.0) and fut.result() is not None and int(fut.result().result) == 0:
+            if self._load_map_fut_ok(fut, ev):
                 self._after_nav2_map_loaded(yaml_path, ver)
         except Exception as exc:
             self.get_logger().warning(f"Nav2 live map sync failed: {exc}")
@@ -278,39 +301,30 @@ class LiveEnvStoreMixin:
 
     def _apply_reconciled_pins(self, new_added, new_cleared, pinned, free):
         if pinned is not None and pinned.shape == new_added.shape and np.any(pinned):
-            new_added = new_added | (pinned & free)
-            new_cleared = new_cleared & (~pinned)
+            new_added, new_cleared = new_added | (pinned & free), new_cleared & (~pinned)
             self._env_reconciled_arr[pinned & free] = 0
         close_m = self._close_confirmed_mask(free, new_added.shape[0], new_added.shape[1])
         if np.any(close_m):
-            new_added = new_added | close_m
-            new_cleared = new_cleared & (~close_m)
+            new_added, new_cleared = new_added | close_m, new_cleared & (~close_m)
             self._env_reconciled_arr[close_m] = 0
         return new_added, new_cleared
+
+    def _log_new_locks(self, locked: dict, prev_lk: set) -> None:
+        for iid in sorted(set(locked) - prev_lk):
+            self.get_logger().info(f"[LIVE_ENV] Locked furniture landmark #{iid} (dr={locked[iid]['dr']}, dc={locked[iid]['dc']}, deg={locked[iid]['deg']:.1f}, shifted={locked[iid]['shifted']})")
 
     def _reconcile_store_islands(self, base_smap: dict, islands: list, free: np.ndarray, pinned):
         frc = getattr(self, "_env_free_ray_counts", None)
         open_floor_free = (frc >= 3) if (frc is not None and frc.shape == free.shape) else None
         mu = self._get_lidar_locks_mu()
         with mu:
-            locked = dict(getattr(self, "_env_locked_islands", None) or {})
-            cands = dict(getattr(self, "_env_lock_candidates", None) or {})
+            locked, cands = dict(getattr(self, "_env_locked_islands", None) or {}), dict(getattr(self, "_env_lock_candidates", None) or {})
         prev_lk = set(locked)
-        rec = reconcile_furniture_map(
-            base_smap, islands, self._env_log_odds, self._env_structural_mask,
-            getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
-            wall_clearable=getattr(self, "_env_wall_clearable", None),
-            wall_unk=getattr(self, "_env_wall_unk", None),
-            static_hit_counts=getattr(self, "_env_static_hit_counts", None),
-            live_clear_unmatched=True, open_floor_free=open_floor_free,
-            locked_islands=locked, lock_candidates=cands,
-        )
+        rec = reconcile_furniture_map(base_smap, islands, self._env_log_odds, self._env_structural_mask, getattr(self, "_env_occ_structural", None), self._env_interior_clearable, wall_clearable=getattr(self, "_env_wall_clearable", None), wall_unk=getattr(self, "_env_wall_unk", None), static_hit_counts=getattr(self, "_env_static_hit_counts", None), live_clear_unmatched=True, open_floor_free=open_floor_free, locked_islands=locked, lock_candidates=cands)
         with mu:
             self._env_locked_islands, self._env_lock_candidates = locked, cands
-        for iid in sorted(set(locked) - prev_lk):
-            self.get_logger().info(f"[LIVE_ENV] Locked furniture landmark #{iid} (dr={locked[iid]['dr']}, dc={locked[iid]['dc']}, deg={locked[iid]['deg']:.1f}, shifted={locked[iid]['shifted']})")
-        self._env_reconciled_arr, self._env_shifted_occ = rec["arr"], rec["shifted_occ"]
-        self._env_shifted_islands, self._env_removed_islands = rec["shifted_islands"], rec["removed_islands"]
+        self._log_new_locks(locked, prev_lk)
+        self._env_reconciled_arr, self._env_shifted_occ, self._env_shifted_islands, self._env_removed_islands = rec["arr"], rec["shifted_occ"], rec["shifted_islands"], rec["removed_islands"]
         return self._apply_reconciled_pins(rec["added_mask"], rec["cleared_mask"], pinned, free)
 
     def _compute_live_env_masks(self, free: np.ndarray) -> tuple:
@@ -322,16 +336,20 @@ class LiveEnvStoreMixin:
 
     @staticmethod
     def _flood_exterior_unknown(unknown: np.ndarray, border_mask: np.ndarray, h: int, w: int) -> np.ndarray:
-        ext_unk = np.zeros((h, w), dtype=bool)
-        sy_list, sx_list = np.nonzero(unknown & border_mask)
-        if len(sy_list) == 0:
+        ext_unk, (sy, sx) = np.zeros((h, w), dtype=bool), np.nonzero(unknown & border_mask)
+        if len(sy) == 0:
             return ext_unk
-        q_ext = deque(zip(sy_list.tolist(), sx_list.tolist()))
-        ext_unk[sy_list, sx_list] = True
+        q_ext = deque(zip(sy.tolist(), sx.tolist()))
+        ext_unk[sy, sx] = True
         while q_ext:
-            cr, cc = q_ext.popleft()
-            enqueue_env_unk_nbrs(unknown, ext_unk, q_ext, cr, cc, h, w)
+            enqueue_env_unk_nbrs(unknown, ext_unk, q_ext, *q_ext.popleft(), h, w)
         return ext_unk
+
+    @staticmethod
+    def _expand_bfs_8_box(solid_or_int, vis, q, cr: int, cc: int, h: int, w: int) -> None:
+        c0_b, c1_b = max(0, cc - 1), min(w, cc + 2)
+        for nr in range(max(0, cr - 1), min(h, cr + 2)):
+            mark_bfs_8_row(solid_or_int, vis, q, nr, c0_b, c1_b)
 
     @staticmethod
     def _bfs_8_component(solid_or_int: np.ndarray, near_ext: np.ndarray, vis: np.ndarray, r0: int, c0: int, h: int, w: int) -> tuple:
@@ -341,22 +359,15 @@ class LiveEnvStoreMixin:
             cr, cc = q.popleft()
             comp.append((cr, cc))
             touches_ext = touches_ext or bool(near_ext[cr, cc])
-            for nr in range(max(0, cr - 1), min(h, cr + 2)):
-                for nc in range(max(0, cc - 1), min(w, cc + 2)):
-                    if solid_or_int[nr, nc] and not vis[nr, nc]:
-                        vis[nr, nc] = True
-                        q.append((nr, nc))
+            LiveEnvStoreMixin._expand_bfs_8_box(solid_or_int, vis, q, cr, cc, h, w)
         return comp, touches_ext
 
     @classmethod
     def _classify_solid_components(cls, solid_or_int: np.ndarray, occ: np.ndarray, near_ext: np.ndarray, h: int, w: int, max_struct: int = 700) -> tuple:
         occ_structural, occ_clearable, vis = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
-        oy_list, ox_list = np.nonzero(solid_or_int)
-        for r0, c0 in zip(oy_list.tolist(), ox_list.tolist()):
-            if vis[r0, c0]:
-                continue
-            comp, touches_ext = cls._bfs_8_component(solid_or_int, near_ext, vis, r0, c0, h, w)
-            mark_solid_comp(occ_structural, occ_clearable, occ, comp, touches_ext or len(comp) > max_struct)
+        oy, ox = np.nonzero(solid_or_int)
+        for r0, c0 in zip(oy.tolist(), ox.tolist()):
+            classify_solid_seed(solid_or_int, occ, occ_structural, occ_clearable, near_ext, vis, r0, c0, h, w, max_struct, cls._bfs_8_component)
         return occ_structural, occ_clearable
 
     def _merge_display_clearable(self, interior_clearable: np.ndarray, free: np.ndarray, structural: np.ndarray, h: int, w: int) -> np.ndarray:
@@ -364,35 +375,20 @@ class LiveEnvStoreMixin:
         if not os.path.exists(disp_p):
             return interior_clearable
         try:
-            with open(disp_p, "rb") as dfp:
-                with Image.open(dfp) as dim:
-                    darr = np.array(dim.convert("L"))
-            if darr.shape == (h, w):
-                return interior_clearable | (free & (darr < 50) & (~structural))
+            with open(disp_p, "rb") as dfp, Image.open(dfp) as dim:
+                darr = np.array(dim.convert("L"))
+            return (interior_clearable | (free & (darr < 50) & (~structural))) if darr.shape == (h, w) else interior_clearable
         except Exception:
-            pass
-        return interior_clearable
+            return interior_clearable
 
     def _seed_sensor_features(self, smap: dict, h: int, w: int, res: float):
         sf_p = os.path.join(os.path.dirname(self._env_paths()[1]), "sensor_features.json")
-        # Historical sensor_features.json bumper taps are UI/IR-layer diagnostics only;
-        # never seed them into live planning/Nav2 obstacles or _confirmed_obstacles.
         self._sensor_features = load_sensor_features(sf_p)
-        self._session_overhang_obs = []
-        self._session_ir_bias_obs = []
-        self._session_passthrough_obs = []
-        self._session_clean_poses = []
+        self._session_overhang_obs, self._session_ir_bias_obs, self._session_passthrough_obs, self._session_clean_poses = [], [], [], []
 
-    def _ensure_live_env_grid(self, smap: dict) -> bool:
-        """Initialize passive remapping log-odds grid separating walls from interior & wall-adjacent furniture."""
-        h, w = int(smap["h"]), int(smap["w"])
-        if self._env_log_odds is not None and self._env_log_odds.shape == (h, w):
-            return True
-        occ, free, dmap = smap.get("occ"), smap.get("free"), smap.get("dist_map")
-        if occ is None or free is None or dmap is None:
-            return False
-        res, unknown = float(smap.get("res", 0.05)), (~occ) & (~free)
+    def _init_live_env_arrays(self, smap: dict, occ, free, h: int, w: int, res: float):
         border_mask, border2, near_static_free = build_border_and_free_halo(free, h, w, res)
+        unknown = (~occ) & (~free)
         ext_unk = self._flood_exterior_unknown(unknown, border_mask, h, w)
         near_ext = self._dilate_8(ext_unk | border_mask, cells_for_m(0.15, res, min_cells=3))
         occ_structural, occ_clearable = self._classify_solid_components(occ | (unknown & (~ext_unk)), occ, near_ext, h, w, max_struct=area_cells_for_m2(1.75, res, min_cells=700))
@@ -404,8 +400,7 @@ class LiveEnvStoreMixin:
         self._env_interior_clearable, self._env_near_static_free = interior_clearable, near_static_free
         self._env_log_odds, self._env_base_smap = np.zeros((h, w), dtype=np.float32), smap
         self._env_bumper_pinned, self._env_leg_cleared_mask = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
-        self._env_static_hit_counts, self._env_close_hit_counts = np.zeros((h, w), dtype=np.int32), np.zeros((h, w), dtype=np.int32)
-        self._env_free_ray_counts = np.zeros((h, w), dtype=np.uint8)
+        self._env_static_hit_counts, self._env_close_hit_counts, self._env_free_ray_counts = np.zeros((h, w), dtype=np.int32), np.zeros((h, w), dtype=np.int32), np.zeros((h, w), dtype=np.uint8)
         self._seed_sensor_features(smap, h, w, res)
         self._env_furniture_islands = extract_furniture_islands(smap)
         with self._get_lidar_locks_mu():
@@ -413,15 +408,25 @@ class LiveEnvStoreMixin:
         self._env_reconciled_arr, self._env_shifted_occ, self._env_shifted_islands, self._env_removed_islands = None, np.zeros((h, w), dtype=bool), [], []
         self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(free)
         self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(self._env_added_mask)), int(np.sum(self._env_cleared_mask))
+
+    def _smap_grid_missing(self, smap: dict) -> bool:
+        return smap.get("occ") is None or smap.get("free") is None or smap.get("dist_map") is None
+
+    def _ensure_live_env_grid(self, smap: dict) -> bool:
+        """Initialize passive remapping log-odds grid separating walls from interior & wall-adjacent furniture."""
+        h, w = int(smap["h"]), int(smap["w"])
+        if self._env_log_odds is not None and self._env_log_odds.shape == (h, w):
+            return True
+        if self._smap_grid_missing(smap):
+            return False
+        self._init_live_env_arrays(smap, smap["occ"], smap["free"], h, w, float(smap.get("res", 0.05)))
         return True
 
     def _finalize_ephemeral_delta_unlocked(self, smap: dict):
         self._env_dirty = True
         self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(smap["free"])
-        self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(self._env_added_mask)), int(np.sum(self._env_cleared_mask))
-        self._env_last_save_ts = time.monotonic()
-        if hasattr(self, "_persist_live_env_unlocked"):
-            self._persist_live_env_unlocked(smap)
+        self._live_env_added_cells, self._live_env_cleared_cells, self._env_last_save_ts = int(np.sum(self._env_added_mask)), int(np.sum(self._env_cleared_mask)), time.monotonic()
+        self._persist_live_env_unlocked(smap) if hasattr(self, "_persist_live_env_unlocked") else None
         self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
 
     def _get_or_alloc_leg_clr(self, h: int, w: int):
@@ -443,15 +448,23 @@ class LiveEnvStoreMixin:
         if stamp_pts and hasattr(self, "_stamp_pts_unlocked"):
             self._stamp_pts_unlocked(smap, stamp_pts, 2.5, pin_bumper=True)
 
+    def _apply_ephemeral_delta_locked(self, smap: dict, clear_pts: list, stamp_pts: list) -> bool:
+        if not env_delta_ready(self, smap):
+            return False
+        self._apply_leg_pts_unlocked(smap, self._env_log_odds, clear_pts, stamp_pts)
+        self._finalize_ephemeral_delta_unlocked(smap)
+        return True
+
+    def _run_ephemeral_delta_locked(self, smap: dict, clear_pts: list, stamp_pts: list) -> bool:
+        with (getattr(self, "_env_lock", None) or nullcontext()):
+            return self._apply_ephemeral_delta_locked(smap, clear_pts, stamp_pts)
+
     def _apply_ephemeral_leg_delta(self, clear_pts: list, stamp_pts: list) -> bool:
         """Atomically clear old furniture legs and stamp new positions under a single _env_lock."""
         smap = self._load_static_map() if (clear_pts or stamp_pts) else None
         if smap is None:
             return False
-        with (getattr(self, "_env_lock", None) or nullcontext()):
-            if not env_delta_ready(self, smap):
-                return False
-            self._apply_leg_pts_unlocked(smap, self._env_log_odds, clear_pts, stamp_pts)
-            self._finalize_ephemeral_delta_unlocked(smap)
-        self._sync_live_env_yaml_force()
-        return True
+        ok = self._run_ephemeral_delta_locked(smap, clear_pts, stamp_pts)
+        if ok:
+            self._sync_live_env_yaml_force()
+        return ok
