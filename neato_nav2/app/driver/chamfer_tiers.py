@@ -17,13 +17,15 @@ class ChamferTiersMixin:
             return False
         return t1_trim <= cur_trim - 0.002 or t1_trim < 0.040
 
+    @staticmethod
+    def _tier1_raw_ok(raw_cur_err, t1_raw) -> bool:
+        return t1_raw < 0.085 and (t1_raw <= raw_cur_err - 0.002 or t1_raw < 0.045)
+
     @classmethod
     def _tier1_accept_flags(cls, raw_cur_err, cur_trim, t1_raw, t1_trim, t1_inlier, t1_dpos, at_edge, allow_wide):
-        raw_ok = t1_raw < 0.085 and (t1_raw <= raw_cur_err - 0.002 or t1_raw < 0.045)
-        trim_ok = cls._tier1_trim_ok(cur_trim, t1_trim, t1_inlier, t1_dpos, at_edge)
         t1_well = t1_inlier >= 0.48 and t1_trim < 0.055 and not at_edge and t1_dpos <= 0.14
         need_wide = bool(allow_wide and not t1_well and cls._tier1_needs_wide(raw_cur_err, t1_raw, at_edge))
-        return (raw_ok or trim_ok), t1_well, need_wide
+        return (cls._tier1_raw_ok(raw_cur_err, t1_raw) or cls._tier1_trim_ok(cur_trim, t1_trim, t1_inlier, t1_dpos, at_edge)), t1_well, need_wide
 
     @staticmethod
     def _tier1_needs_wide(raw_cur_err: float, t1_raw: float, at_edge: bool) -> bool:
@@ -42,6 +44,10 @@ class ChamferTiersMixin:
             "dyaw_deg": round(t1_dyaw_deg, 1),
         }
 
+    @staticmethod
+    def _tier1_at_edge(t1x, t1y, cur_x, cur_y, t1_dyaw_deg) -> bool:
+        return abs(t1x - cur_x) >= 0.175 or abs(t1y - cur_y) >= 0.175 or abs(t1_dyaw_deg) >= 13.5
+
     @classmethod
     def _eval_tier1_track(cls, smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, aux=None):
         offs1 = np.arange(-0.20, 0.201, 0.05, dtype=np.float32)
@@ -55,7 +61,7 @@ class ChamferTiersMixin:
         _, t1_raw, t1x, t1y, t1yaw = cls._fine_refine_peaks(smap, rel_x, rel_y, [cands1[0]], cur_x, cur_y, cur_yaw, xy_half_m=0.05, prior_pos_w=0.015, prior_yaw_w=0.008, aux=aux)
         _, t1_trim, t1_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, t1x, t1y, t1yaw)
         t1_dpos, t1_dyaw_deg = math.hypot(t1x - cur_x, t1y - cur_y), math.degrees(wrap_angle(t1yaw - cur_yaw))
-        at_edge = abs(t1x - cur_x) >= 0.175 or abs(t1y - cur_y) >= 0.175 or abs(t1_dyaw_deg) >= 13.5
+        at_edge = cls._tier1_at_edge(t1x, t1y, cur_x, cur_y, t1_dyaw_deg)
         t1_accept, t1_well, need_wide = cls._tier1_accept_flags(raw_cur_err, cur_trim, t1_raw, t1_trim, t1_inlier, t1_dpos, at_edge, allow_wide)
         t1_res = cls._build_tier1_result(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, t1x, t1y, t1yaw, raw_cur_err, cur_trim, cur_inlier, t1_raw, t1_dpos, t1_dyaw_deg) if t1_accept else None
         return t1_res, t1_accept, t1_raw, t1_well, (cur_well and not at_edge), need_wide
@@ -67,25 +73,25 @@ class ChamferTiersMixin:
         return best_raw3 < 0.095 and best_raw3 <= raw_cur_err - 0.085 and best_raw3 <= raw_cur_err * 0.55
 
     @classmethod
+    def _tier3_cand_ok(cls, best_raw3, raw_cur_err, second_raw3, best_inlier3, cur_inlier) -> bool:
+        return cls._tier3_err_ok(best_raw3, raw_cur_err) and (second_raw3 - best_raw3 >= 0.012) and best_inlier3 >= max(0.55, cur_inlier + 0.15)
+
+    @classmethod
     def _eval_tier3_full_yaw(cls, smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, laser_x, laser_y, aux=None):
         offs3 = np.arange(-1.50, 1.51, 0.15, dtype=np.float32)
         gx3, gy3 = np.meshgrid(cur_x + offs3, cur_y + offs3, indexing="ij")
         cx3, cy3 = cls._filter_free_cands(smap, gx3.ravel(), gy3.ravel(), require_strict_free=True)
-        if cx3.size == 0:
-            return None
+        if cx3.size == 0: return None
         yaws3 = cur_yaw + np.radians(np.arange(-180, 180, 10, dtype=np.float32))
         peaks3 = cls._select_distinct_peaks(cls._eval_pose_grid(smap, rel_x, rel_y, cx3, cy3, yaws3, cur_x, cur_y, cur_yaw, prior_pos_w=0.008, top_k=6, aux=aux), 3)
-        if not peaks3:
-            return None
+        if not peaks3: return None
         refined3 = sorted((cls._fine_refine_peaks(smap, rel_x, rel_y, [pk], cur_x, cur_y, cur_yaw, yaw_half_deg=8, aux=aux)[1:] for pk in peaks3), key=lambda t: t[0])
         best_raw3, bx3, by3, byaw3 = refined3[0]
         _, best_trim3, best_inlier3 = cls._chamfer_eval_stats(smap, rel_x, rel_y, bx3, by3, byaw3)
         second_raw3 = refined3[1][0] if len(refined3) >= 2 else 9.9
-        if not (cls._tier3_err_ok(best_raw3, raw_cur_err) and (second_raw3 - best_raw3 >= 0.012) and best_inlier3 >= max(0.55, cur_inlier + 0.15)):
-            return None
+        if not cls._tier3_cand_ok(best_raw3, raw_cur_err, second_raw3, best_inlier3, cur_inlier): return None
         blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, bx3, by3, byaw3, laser_x=laser_x, laser_y=laser_y)
-        if blk > 0.18:
-            return None
+        if blk > 0.18: return None
         return {
             "ok": True, "accept": True, "tier": 3,
             "cur_err": round(raw_cur_err, 4), "best_err": round(best_raw3, 4),
@@ -136,12 +142,15 @@ class ChamferTiersMixin:
             return t1_res
         return cls._try_tiers_3_and_4(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_full_yaw, allow_global, cur_well, laser_x, laser_y, aux=aux)
 
+    @staticmethod
+    def _tier3_eligible(allow_full_yaw, raw_cur_err, cur_well, cur_inlier) -> bool:
+        return bool(allow_full_yaw and raw_cur_err > 0.13 and not cur_well and cur_inlier < 0.50)
+
     @classmethod
     def _try_tiers_3_and_4(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_full_yaw, allow_global, cur_well, laser_x, laser_y, aux=None):
-        if allow_full_yaw and raw_cur_err > 0.13 and not cur_well and cur_inlier < 0.50:
+        if cls._tier3_eligible(allow_full_yaw, raw_cur_err, cur_well, cur_inlier):
             res3 = cls._eval_tier3_full_yaw(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, laser_x, laser_y, aux=aux)
-            if res3 is not None:
-                return res3
+            if res3 is not None: return res3
         if allow_global and raw_cur_err > 0.16 and cur_inlier < 0.35:
             return cls._eval_tier4_global(smap, ranges, cur_x, cur_y, cur_yaw, raw_cur_err, laser_x, laser_y, aux=aux)
         return None

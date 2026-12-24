@@ -25,31 +25,33 @@ class BumperTapActionsMixin:
             return wrap_angle(float(self.amcl_pose[2]) - math.atan2(ctx["y"] - ls_xy[1], ctx["x"] - ls_xy[0]))
         return 0.0
 
+    @staticmethod
+    def _side_bumper_trim(bmask: int, bl: dict, ctx: dict, eff_rel: float) -> tuple:
+        if bmask not in (1, 8): return 0.0, 0.0
+        s_min = math.radians(5.0 if (bl["protrusion"] or ctx["lidar_overshot"]) else 3.0)
+        into = max(0.0, -eff_rel if bmask == 8 else eff_rel)
+        return (max(s_min, min(math.radians(12.0), into + s_min)) * (1.0 if bmask == 8 else -1.0)), into
+
     def _compute_grazing_trim(self, ctx: dict) -> tuple:
-        if not self._grazing_eligible(ctx):
-            return 0.0, 0.0
-        bmask, bl = ctx["bmask"], ctx["bl"]
+        if not self._grazing_eligible(ctx): return 0.0, 0.0
         eff_rel = self._grazing_rel_yaw(ctx)
         if ctx["is_diff"] and ctx["fb_side_sign"] != 0.0:
             c_min, c_max = self._diff_trim_bounds(ctx)
             into = max(0.0, ctx["fb_side_sign"] * eff_rel)
             return -ctx["fb_side_sign"] * max(c_min, min(c_max, into + c_min)), into
-        if bmask in (1, 8):
-            s_min = math.radians(5.0 if (bl["protrusion"] or ctx["lidar_overshot"]) else 3.0)
-            into = max(0.0, -eff_rel if bmask == 8 else eff_rel)
-            mag = max(s_min, min(math.radians(12.0), into + s_min))
-            return (mag if bmask == 8 else -mag), into
-        return 0.0, 0.0
+        return self._side_bumper_trim(ctx["bmask"], ctx["bl"], ctx, eff_rel)
+
+    @staticmethod
+    def _single_front_trim_bounds(ctx: dict) -> tuple:
+        if ctx["is_flat_wall"] or ctx["is_wall_prot"] or ctx["wall_low_protrusion"]:
+            return math.radians(6.0), math.radians(14.0 if ctx["on_mapped_wall"] else 12.0)
+        return math.radians(8.0 if ctx["consec"] == 1 else 11.0), math.radians(12.0 if ctx["consec"] == 1 else 16.0)
 
     @staticmethod
     def _diff_trim_bounds(ctx: dict) -> tuple:
-        fb = ctx["fb"]
-        if fb["kind"] == "outer_corner":
-            return math.radians(6.0), math.radians(10.0)
-        if fb["kind"] == "single_front":
-            if ctx["is_flat_wall"] or ctx["is_wall_prot"] or ctx["wall_low_protrusion"]:
-                return math.radians(6.0), math.radians(14.0 if ctx["on_mapped_wall"] else 12.0)
-            return math.radians(8.0 if ctx["consec"] == 1 else 11.0), math.radians(12.0 if ctx["consec"] == 1 else 16.0)
+        kind = ctx["fb"]["kind"]
+        if kind == "outer_corner": return math.radians(6.0), math.radians(10.0)
+        if kind == "single_front": return BumperTapActionsMixin._single_front_trim_bounds(ctx)
         inv = 1.0 - min(1.0, ctx["diff_ratio"])
         return math.radians(6.0 + 10.0 * inv), math.radians(10.0 + 12.0 * inv)
 
@@ -105,17 +107,17 @@ class BumperTapActionsMixin:
             hold_m, lat_mag = self._lead_lag_hold(ctx)
         return hold_m, (lat_mag if dyaw > 0.0 else -lat_mag)
 
+    def _single_front_low_prot_hold(self, consec: int, bl: dict) -> tuple:
+        gap_lat = (bl["wall_gap_m"] + 0.020) if bl["has_wall"] else 0.045
+        hold_m, lat_mag = (0.32 if consec == 1 else 0.45), min(0.075, max(0.035, gap_lat))
+        self._maybe_set_edge_hold(hold_m, True)
+        return hold_m, lat_mag
+
     def _single_front_hold(self, ctx: dict) -> tuple:
-        consec, bl = ctx["consec"], ctx["bl"]
-        if ctx["wall_low_protrusion"]:
-            gap_lat = (bl["wall_gap_m"] + 0.020) if bl["has_wall"] else 0.045
-            hold_m, lat_mag = (0.32 if consec == 1 else 0.45), min(0.075, max(0.035, gap_lat))
-            self._maybe_set_edge_hold(hold_m, True)
-            return hold_m, lat_mag
-        if ctx["is_flat_wall"]:
-            return (0.18, 0.018) if consec == 1 else (0.26, 0.030)
-        if ctx["is_wall_prot"]:
-            return (0.22, 0.022) if consec == 1 else (0.32, 0.040)
+        consec = ctx["consec"]
+        if ctx["wall_low_protrusion"]: return self._single_front_low_prot_hold(consec, ctx["bl"])
+        if ctx["is_flat_wall"]: return (0.18, 0.018) if consec == 1 else (0.26, 0.030)
+        if ctx["is_wall_prot"]: return (0.22, 0.022) if consec == 1 else (0.32, 0.040)
         hold_m, lat_mag = (0.22, 0.035) if consec == 1 else (0.34, 0.060)
         self._maybe_set_edge_hold(hold_m, ctx["lidar_overshot"])
         return hold_m, lat_mag
@@ -223,22 +225,19 @@ class BumperTapActionsMixin:
         if ctx["front_min"] > (ctx["t_front"] + 0.06):
             self._record_bumper_obstacle(ctx["bmask"])
 
-    def _exec_non_grazing_action(self, ctx: dict) -> tuple:
-        is_turret, is_headon = self._non_grazing_kinds(ctx)
-        self._maybe_record_non_grazing(ctx, ctx["is_confirmed_obs"] or is_turret or is_headon)
-        if is_turret:
-            return self._exec_turret_action(ctx)
-        if is_headon:
-            return self._exec_headon_action(ctx)
-        if ctx["is_confirmed_obs"]:
-            return self._exec_confirmed_obs_action(ctx)
-        if ctx["consec"] <= 2:
-            return self._exec_minor_corner_or_back(ctx)
-        if (not ctx["is_snag"]) and self.motion_profile == "edge":
-            self._record_bumper_obstacle(ctx["bmask"])
+    def _fallback_non_grazing_escape(self, ctx: dict) -> tuple:
+        if (not ctx["is_snag"]) and self.motion_profile == "edge": self._record_bumper_obstacle(ctx["bmask"])
         self._escape_open_space(prefer_back=True)
         self._clear_costmaps(keep_bumpers=True)
         return True, False, 0.0, 0.0
+
+    def _exec_non_grazing_action(self, ctx: dict) -> tuple:
+        is_turret, is_headon = self._non_grazing_kinds(ctx)
+        self._maybe_record_non_grazing(ctx, ctx["is_confirmed_obs"] or is_turret or is_headon)
+        if is_turret: return self._exec_turret_action(ctx)
+        if is_headon: return self._exec_headon_action(ctx)
+        if ctx["is_confirmed_obs"]: return self._exec_confirmed_obs_action(ctx)
+        return self._exec_minor_corner_or_back(ctx) if ctx["consec"] <= 2 else self._fallback_non_grazing_escape(ctx)
 
     def _exec_confirmed_obs_action(self, ctx: dict) -> tuple:
         bmask, consec = ctx["bmask"], ctx["consec"]

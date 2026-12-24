@@ -101,18 +101,16 @@ def _claim_jitter_cands(cands: list, used: set) -> tuple:
     return out, absorbed
 
 
+def _jitter_nbrs(b: dict, rem: list, eff_res: float) -> list:
+    return [p for p in rem if p["i"] != b["i"] and 0.22 <= math.hypot(p["y"] - b["y"], p["x"] - b["x"]) * eff_res <= 1.35]
+
 def detect_jittered_rect4(cand_nodes: list, nav_arr: np.ndarray, res: float, used: set, edge_clear_fn, angles_ok_fn) -> tuple:
     """Recover 4-leg rectangles where one corner split/jittered slightly past strict rect4 angle tolerance."""
-    eff_res = max(0.01, float(res))
-    rem = [n for n in cand_nodes if n["i"] not in used]
-    tol = max(4.5, 0.09 / eff_res)
-    cands = []
+    eff_res, rem, tol, cands = max(0.01, float(res)), [n for n in cand_nodes if n["i"] not in used], max(4.5, 0.09 / max(0.01, float(res))), []
     for b in rem:
-        nbrs = [p for p in rem if p["i"] != b["i"] and 0.22 <= math.hypot(p["y"] - b["y"], p["x"] - b["x"]) * eff_res <= 1.35]
-        for a, c in combinations(nbrs, 2):
+        for a, c in combinations(_jitter_nbrs(b, rem, eff_res), 2):
             cand = _jitter_cand_for_triple(a, b, c, rem, nav_arr, tol, eff_res, edge_clear_fn, angles_ok_fn)
-            if cand is not None:
-                cands.append(cand)
+            if cand is not None: cands.append(cand)
     cands.sort(key=lambda t: t[0])
     return _claim_jitter_cands(cands, used)
 
@@ -207,23 +205,21 @@ def _build_rect3_cand(pts3: list, drop_ids: set, add_ids: set, nav_free: np.ndar
     return (0.0, "rect3", pts3, inf_d, lu, lv, ang, list(corners) + [inf_d], corners), False, drop_ids, add_ids
 
 
+def _build_swap_cand(is_r4: bool, nxt: list, drops: set, u_id: int, nav_free, res: float, on_wall_fn):
+    return _build_rect4_cand(nxt, drops, {u_id}, nav_free, res) if is_r4 else _build_rect3_cand(nxt, drops, {u_id}, nav_free, res, on_wall_fn)
+
+def _swap_node_ok(pk: dict, u: dict, tol: float) -> bool:
+    return math.hypot(u["y"] - pk["y"], u["x"] - pk["x"]) <= tol and not (pk["n"] >= 4 and u["n"] < 2)
+
 def _corner_swap_cands(item: tuple, free_nodes: list, nav_free, tol: float, res: float, on_wall_fn) -> list:
-    pts, is_r4 = item[2], item[1] == "rect4"
-    out = []
+    pts, is_r4, out = item[2], item[1] == "rect4", []
     for k, pk in enumerate(pts):
         for u in free_nodes:
-            if math.hypot(u["y"] - pk["y"], u["x"] - pk["x"]) > tol or (pk["n"] >= 4 and u["n"] < 2):
-                continue
+            if not _swap_node_ok(pk, u, tol): continue
             for repl, drops in ((_merged_node(pk, u), {u["i"]}), (u, {pk["i"]})):
-                nxt = list(pts)
-                nxt[k] = repl
-                cand = (
-                    _build_rect4_cand(nxt, drops, {u["i"]}, nav_free, res)
-                    if is_r4
-                    else _build_rect3_cand(nxt, drops, {u["i"]}, nav_free, res, on_wall_fn)
-                )
-                if cand is not None:
-                    out.append(cand)
+                nxt = list(pts); nxt[k] = repl
+                cand = _build_swap_cand(is_r4, nxt, drops, u["i"], nav_free, res, on_wall_fn)
+                if cand is not None: out.append(cand)
     return out
 
 
@@ -240,14 +236,15 @@ def _rect3_upgrade_cands(item: tuple, free_nodes: list, nav_free, tol: float, re
     return out
 
 
+def _sat_peer_ok(is_up: bool, cd: tuple, cur_peer: float, nd: float, peer_d) -> bool:
+    if is_up and (cur_peer >= 900.0 or nd <= cur_peer + 0.04): return True
+    return peer_d is not None and _dims_similar(cd, peer_d) and (cur_peer - nd) >= 0.025
+
 def _score_satellite_cand(entry: tuple, idx: int, cur_peer: float, matched: list, room_free: np.ndarray, res: float):
     cand, is_up, drops, adds = entry
     cd = _item_dims(cand)
     nd, peer_d = _best_peer_dist(cd, idx, matched, room_free, res)
-    up_ok = is_up and (cur_peer >= 900.0 or nd <= cur_peer + 0.04)
-    swap_ok = peer_d is not None and _dims_similar(cd, peer_d) and (cur_peer - nd) >= 0.025
-    if not (up_ok or swap_ok):
-        return None
+    if not _sat_peer_ok(is_up, cd, cur_peer, nd, peer_d): return None
     return ((1 if is_up else 0, -(nd if nd < 900.0 else 9.0)), cand, drops, adds)
 
 
@@ -373,19 +370,17 @@ def _resize_rect3(item: tuple, w_c: float, l_c: float, nav_free: np.ndarray, res
     return (item[0], "rect3", item[2], qdn, w_c, l_c, item[6], new3 + [qdn], new3)
 
 
+def _tripod_resize_ok(corners: list, new_c: list, nav_free: np.ndarray, res: float) -> bool:
+    return max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(corners, new_c)) * res <= 0.08 and _corners_in_free(new_c, nav_free)
+
 def _resize_tripod(item: tuple, s_c: float, nav_free: np.ndarray, res: float):
     corners = item[7]
     cy, cx = sum(p[0] for p in corners) / 3.0, sum(p[1] for p in corners) / 3.0
     cur_r = sum(math.hypot(p[0] - cy, p[1] - cx) for p in corners) / 3.0
-    if cur_r < 1e-6:
-        return None
+    if cur_r < 1e-6: return None
     scale = (s_c / (math.sqrt(3.0) * res)) / cur_r
     new_c = [(cy + (p[0] - cy) * scale, cx + (p[1] - cx) * scale) for p in corners]
-    if max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(corners, new_c)) * res > 0.08:
-        return None
-    if not _corners_in_free(new_c, nav_free):
-        return None
-    return (item[0], "tripod", item[2], None, s_c, s_c, item[6], new_c, list(new_c))
+    return (item[0], "tripod", item[2], None, s_c, s_c, item[6], new_c, list(new_c)) if _tripod_resize_ok(corners, new_c, nav_free, res) else None
 
 
 def _canonical_group_dims(fam: str, matched: list, members: list) -> tuple:

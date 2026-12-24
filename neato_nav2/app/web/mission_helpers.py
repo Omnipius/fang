@@ -119,6 +119,12 @@ class MissionHelpersMixin:
         st = str(nav_state)
         return st if (st.startswith("done:") or st == "cancelled") else None
 
+    def _extend_deadline(self, now_loop: float, deadline: float, hard_deadline: float, goal_xy, last_ts: float):
+        if goal_xy is not None and deadline < hard_deadline and (now_loop - last_ts) < 15.0:
+            return min(hard_deadline, now_loop + 15.0)
+        if hasattr(self.mgr, "cancel_nav"): self.mgr.cancel_nav()
+        return None
+
     def _wait_nav_done(self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False, vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None) -> str:
         start_ts = time.monotonic()
         deadline, hard_deadline = start_ts + timeout_s, start_ts + timeout_s + max(0.0, float(max_progress_ext_s))
@@ -126,11 +132,8 @@ class MissionHelpersMixin:
         while True:
             now_loop = time.monotonic()
             if now_loop >= deadline:
-                if (goal_xy is not None) and (deadline < hard_deadline) and ((now_loop - last_ts) < 15.0):
-                    deadline = min(hard_deadline, now_loop + 15.0)
-                else:
-                    if hasattr(self.mgr, "cancel_nav"): self.mgr.cancel_nav()
-                    return "timeout"
+                deadline = self._extend_deadline(now_loop, deadline, hard_deadline, goal_xy, last_ts)
+                if deadline is None: return "timeout"
             done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts, chain_wps=chain_wps, early_clean_ok=early_clean_ok, goal_yaw=goal_yaw, on_poll=on_poll)
             if done is not None: return done
             wait_fn(0.25) if wait_fn is not None else time.sleep(0.25)
@@ -174,17 +177,17 @@ class MissionHelpersMixin:
         if rearm_clean:
             self._set_clean_motors(True, vacuum, brush, reason=f"resume {context}", force=True)
 
+    def _amcl_xy(self):
+        p = self.mgr.latest_status.get("amcl") or self.mgr.last_amcl
+        return (float(p[0]), float(p[1])) if isinstance(p, (list, tuple)) and len(p) >= 2 else None
+
     def _recover_disconnect(self, context: str, rearm_clean: bool = False, vacuum: bool = True, brush: bool = True, profile: str = None) -> bool:
         """Re-engage and restore motion profile / cleaning motors after a transient TCP disconnect."""
-        if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
-            return False
-        pre_amcl = self.mgr.latest_status.get("amcl") or self.mgr.last_amcl
-        pre_xy = (float(pre_amcl[0]), float(pre_amcl[1])) if (isinstance(pre_amcl, (list, tuple)) and len(pre_amcl) >= 2) else None
+        if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"): return False
+        pre_xy = self._amcl_xy()
         self.mgr.get_logger().warning(f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} — re-engaging...")
-        if self.cancel_ev.wait(timeout=1.0) or not self._ensure_engaged(max_tries=5, keep_stack_on_fail=True):
-            return False
-        if not self._post_disconnect_safe(context, pre_xy, self.mgr.get_live_state(force=True)["status"], vacuum, brush):
-            return False
+        if self.cancel_ev.wait(timeout=1.0) or not self._ensure_engaged(max_tries=5, keep_stack_on_fail=True): return False
+        if not self._post_disconnect_safe(context, pre_xy, self.mgr.get_live_state(force=True)["status"], vacuum, brush): return False
         self._restore_after_disconnect(context, rearm_clean, vacuum, brush, profile)
         return True
 
@@ -221,18 +224,21 @@ class MissionHelpersMixin:
     def _rearm_due(self, at_wp_start: bool, now_r: float) -> bool:
         return at_wp_start or (self._motor_zero_since > 0.0 and (now_r - self._motor_zero_since) >= 4.0)
 
+    def _rearm_needed(self, cur: dict, vacuum: bool, brush: bool) -> bool:
+        return bool(self._motors_desired_on and (vacuum or brush) and self._motors_reading_low(cur, vacuum, brush))
+
     def _check_rearm_clean_motors(self, cur: dict, vacuum: bool, brush: bool, at_wp_start: bool = False):
         """Ensure vacuum/brush stay running whenever desired ON (recover after WATCHDOG or transient stops)."""
-        if not (self._motors_desired_on and (vacuum or brush) and self._motors_reading_low(cur, vacuum, brush)):
+        if not self._rearm_needed(cur, vacuum, brush):
             self._motor_zero_since = 0.0
             return
         now_r = time.monotonic()
-        if (now_r - self._motors_last_change_ts) < 4.0:
-            return
+        if (now_r - self._motors_last_change_ts) < 4.0: return
         if self._rearm_due(at_wp_start, now_r):
             self._ensure_clean_motors(vacuum, brush, force=True, is_rearm=True)
             self._motor_zero_since = now_r
-            self.mgr.get_logger().warning(f"[CLEAN_ECO] Re-arming motors ({'at waypoint start' if at_wp_start else 'while desired ON'}: vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')})")
+            why = "at waypoint start" if at_wp_start else "while desired ON"
+            self.mgr.get_logger().warning(f"[CLEAN_ECO] Re-arming motors ({why}: vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')})")
         elif self._motor_zero_since == 0.0:
             self._motor_zero_since = now_r
 
@@ -303,20 +309,8 @@ class MissionHelpersMixin:
         return (True, f"fuel={fuel:.0f}%{f' (raw {raw_fuel:.0f}%)' if raw_fuel > 0.0 else ''} <= {thr:.0f}% (20%+{ret_pct:.0f}% return est for ~{est_m:.0f}m)") if fuel <= thr else (False, "")
 
     @staticmethod
-    def _recharge_ready(
-        chg_s: str,
-        charger_ma: Optional[float],
-        fuel: float,
-        target_pct: float,
-        elapsed_s: float = 0.0,
-    ) -> bool:
-        """Return True when dock charging is ready to resume.
-
-        Note: On this Neato D-series/Botvac Connected firmware, GetCharger's `Charger_mAH`
-        (`sensor.neato_vacuum_charger_mah`) empirically reports instantaneous charge current
-        in mA (monotonically tapering ~1995 -> 1424 -> 1002 -> 844 -> 604 -> 434 -> 377 -> 0 mA
-        across CC/CV charging), despite the legacy `mAh` key name.
-        """
+    def _recharge_ready(chg_s: str, charger_ma: Optional[float], fuel: float, target_pct: float, elapsed_s: float = 0.0) -> bool:
+        """Return True when dock charging is ready to resume (Charger_mAH reports instantaneous mA)."""
         if not math.isfinite(fuel):
             return False
         state = _norm_state(chg_s)
@@ -426,22 +420,24 @@ class MissionHelpersMixin:
             if sr.get("motion"):
                 room_metrics.append(sr["motion"])
 
+    def _rearm_after_recharge(self, seg_kind: str, seg_label: str):
+        self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
+        self._motors_desired_on, self._eco_off_since = False, None
+        if seg_kind is not None:
+            self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": seg_kind, "label": seg_label or ""}, timeout=4.0)
+
     def _maybe_recharge(self, cur: dict, leg_start_ts: float, dock_after: bool, room_metrics: list, vacuum: bool, brush: bool, seg_kind: str = None, seg_label: str = None, remap_mode: bool = False) -> tuple:
         """If recharge is needed and dock_after is enabled, cleanly close segment, recharge, and resume."""
         need, reason = self._check_recharge_needed(cur, leg_start_ts) if dock_after else (False, "")
-        if not need:
-            return ("ok", leg_start_ts, False)
+        if not need: return ("ok", leg_start_ts, False)
         if remap_mode:
             self.mgr.get_logger().warning(f"Low battery during quiet remap ({reason}); docking & saving partial 2cm map instead of killing SLAM")
             return ("remap_stop_save", reason, False)
         self._close_seg_for_recharge(seg_kind, room_metrics)
         ok = self._recharge_and_resume(reason)
-        if self.cancel_ev.is_set() or not ok:
-            return ("cancelled", leg_start_ts, False) if self.cancel_ev.is_set() else ("error", reason, False)
-        self.mgr.call_driver("POST", "/internal/profile", {"profile": "transit"}, timeout=5.0)
-        self._motors_desired_on, self._eco_off_since = False, None
-        if seg_kind is not None:
-            self.mgr.call_driver("POST", "/internal/diagnostics/segment_start", {"kind": seg_kind, "label": seg_label or ""}, timeout=4.0)
+        if self.cancel_ev.is_set(): return ("cancelled", leg_start_ts, False)
+        if not ok: return ("error", reason, False)
+        self._rearm_after_recharge(seg_kind, seg_label)
         return ("ok", time.monotonic(), True)
 
     def _transit_timeout_for(self, tx: float, ty: float, floor_s: float = 120.0) -> float:

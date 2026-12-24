@@ -66,50 +66,39 @@ def _seg_yaw(a: dict, b: dict) -> float:
     return math.atan2(float(b["y"]) - float(a["y"]), float(b["x"]) - float(a["x"]))
 
 
+def _read_gray(path: str) -> np.ndarray:
+    with open(path, "rb") as fp, Image.open(fp) as im:
+        return np.array(im.convert("L"))
+
+
+def _compute_live_diff(mode: str):
+    base_arr, live_arr = _read_gray(MAP_PGM), _read_gray(LIVE_ENV_PGM)
+    if base_arr.shape != live_arr.shape: return None
+    raw = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else (((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255))
+    # Preserve validated 1-cell bumper hits and close-range legs emitted by live_env_store.
+    return raw if np.any(raw) else None
+
+
 def _load_live_diff(mode: str = "added", res: float = 0.05):
-    if not os.path.exists(LIVE_ENV_PGM) or not os.path.exists(MAP_PGM):
-        return None
-    try:
-        key = (mode, round(float(res), 4), os.path.getmtime(MAP_PGM), os.path.getmtime(LIVE_ENV_PGM))
-    except OSError:
-        return None
+    if not (os.path.exists(LIVE_ENV_PGM) and os.path.exists(MAP_PGM)): return None
+    try: key = (mode, round(float(res), 4), os.path.getmtime(MAP_PGM), os.path.getmtime(LIVE_ENV_PGM))
+    except OSError: return None
     with _DIFF_CACHE_LOCK:
-        if key in _DIFF_CACHE:
-            return _DIFF_CACHE[key]
-    with open(MAP_PGM, "rb") as bfp:
-        with Image.open(bfp) as bim:
-            base_arr = np.array(bim.convert("L"))
-    with open(LIVE_ENV_PGM, "rb") as lfp:
-        with Image.open(lfp) as lim:
-            live_arr = np.array(lim.convert("L"))
-    if base_arr.shape != live_arr.shape:
-        diff = None
-    else:
-        raw = ((base_arr >= 230) & (live_arr < 100)) if mode == "added" else (((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255))
-        # Preserve validated 1-cell bumper hits and close-range legs emitted by live_env_store.
-        diff = raw if np.any(raw) else None
+        if key in _DIFF_CACHE: return _DIFF_CACHE[key]
+    diff = _compute_live_diff(mode)
     with _DIFF_CACHE_LOCK:
-        if len(_DIFF_CACHE) > 8:
-            _DIFF_CACHE.clear()
+        if len(_DIFF_CACHE) > 8: _DIFF_CACHE.clear()
         _DIFF_CACHE[key] = diff
     return diff
 
 
 def _count_disk_hits(mask: np.ndarray, row: int, col: int, rad: int, limit: int = 1) -> int:
     h, w = mask.shape
-    rad2 = rad * rad
-    cnt = 0
-    for dr in range(-rad, rad + 1):
-        rr = row + dr
-        if rr < 0 or rr >= h:
-            continue
-        for dc in range(-rad, rad + 1):
-            cc = col + dc
-            if dr * dr + dc * dc <= rad2 and 0 <= cc < w and mask[rr, cc]:
-                cnt += 1
-                if cnt >= limit:
-                    return cnt
-    return cnt
+    r0, r1 = max(0, row - rad), min(h, row + rad + 1)
+    c0, c1 = max(0, col - rad), min(w, col + rad + 1)
+    if r0 >= r1 or c0 >= c1: return 0
+    yy, xx = np.ogrid[r0 - row : r1 - row, c0 - col : c1 - col]
+    return min(int(np.count_nonzero(mask[r0:r1, c0:c1] & (yy * yy + xx * xx <= rad * rad))), limit)
 
 
 def _pick_splice_start(open_new: list, anchor: tuple) -> int:
@@ -276,21 +265,20 @@ class MissionReplanMixin:
             return [s for s in segs if not (len(s) >= 3 and "furniture" in str(s[2]))]
         return segs
 
+    def _build_single_zone_plan(self, target: list, all_z: list, zid: str, cur_xy: tuple):
+        lane_sp = float(getattr(self, "_active_lane_spacing_m", 0.25))
+        plan = plan_coverage(target, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, lane_spacing_m=lane_sp, start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=MAP_DISPLAY_PGM, live_env_pgm=LIVE_ENV_PGM, all_zones=all_z)
+        zps = plan.get("zone_plans") or []
+        if not zps: return None
+        if getattr(self, "_active_skip_furniture_loops", False): zps[0]["furniture_edge_waypoints"] = []
+        zps[0]["_segments"] = self._filter_replan_zone_segs(plan, zid)
+        return zps[0]
+
     def _replan_single_zone(self, zid: str, cur_xy: tuple):
         try:
             all_z = self.mgr.zones_mgr.get_all().get("cleaning_zones") or []
             target = [z for z in all_z if z.get("id") == zid]
-            if not target:
-                return None
-            lane_sp = float(getattr(self, "_active_lane_spacing_m", 0.25))
-            plan = plan_coverage(target, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, lane_spacing_m=lane_sp, start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=MAP_DISPLAY_PGM, live_env_pgm=LIVE_ENV_PGM, all_zones=all_z)
-            zps = plan.get("zone_plans") or []
-            if not zps:
-                return None
-            if getattr(self, "_active_skip_furniture_loops", False):
-                zps[0]["furniture_edge_waypoints"] = []
-            zps[0]["_segments"] = self._filter_replan_zone_segs(plan, zid)
-            return zps[0]
+            return self._build_single_zone_plan(target, all_z, zid, cur_xy) if target else None
         except Exception as exc:
             self.mgr.get_logger().warning(f"Live zone replan failed ({zid}): {exc}")
             return None
@@ -342,18 +330,16 @@ class MissionReplanMixin:
         return nxt
 
     @staticmethod
-    def _is_reengage_drive(wp: dict) -> bool:
-        return wp.get("phase") == "edge_reengage" and wp.get("action", "drive") == "drive"
+    def _is_phase_drive(wp: dict, phase: str) -> bool:
+        return wp.get("phase") == phase and wp.get("action", "drive") == "drive"
 
     @staticmethod
     def _merge_reengage_goal(ring: list, idx: int) -> tuple:
-        if not MissionReplanMixin._is_reengage_drive(ring[idx]):
+        if not MissionReplanMixin._is_phase_drive(ring[idx], "edge_reengage"):
             return idx, None
         j = idx
-        while j < len(ring) and MissionReplanMixin._is_reengage_drive(ring[j]):
-            j += 1
-        end_ok = j < len(ring) and ring[j].get("phase") == "edge" and ring[j].get("action", "drive") == "drive"
-        target_idx = j if end_ok else (j - 1)
+        while j < len(ring) and MissionReplanMixin._is_phase_drive(ring[j], "edge_reengage"): j += 1
+        target_idx = j if (j < len(ring) and MissionReplanMixin._is_phase_drive(ring[j], "edge")) else (j - 1)
         return target_idx, ([(float(w["x"]), float(w["y"])) for w in ring[idx:target_idx]] or None)
 
     @staticmethod

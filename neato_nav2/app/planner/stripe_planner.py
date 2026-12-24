@@ -33,18 +33,24 @@ def count_diversion_turns(runs: list, min_angle_deg: float = 20.0) -> int:
     return total
 
 
-def _room_orthogonal_angles(poly: list, res: float, ox: float, oy: float, h: int) -> list:
+def _poly_orientation_sum(poly: list, res: float, ox: float, oy: float, h: int) -> tuple:
     sx = sy = 0.0
-    if poly and len(poly) >= 2:
-        grid_v = [((float(wx) - ox) / res, (h - 1) - (float(wy) - oy) / res) for wx, wy in poly]
-        for i in range(len(grid_v)):
-            c1, r1 = grid_v[i]
-            c2, r2 = grid_v[(i + 1) % len(grid_v)]
-            el = math.hypot(c2 - c1, r2 - r1)
-            if el >= 2.0:
-                ang = math.atan2(r2 - r1, c2 - c1)
-                sx += el * math.cos(4.0 * ang)
-                sy += el * math.sin(4.0 * ang)
+    if not poly or len(poly) < 2:
+        return sx, sy
+    grid_v = [((float(wx) - ox) / res, (h - 1) - (float(wy) - oy) / res) for wx, wy in poly]
+    for i in range(len(grid_v)):
+        c1, r1 = grid_v[i]
+        c2, r2 = grid_v[(i + 1) % len(grid_v)]
+        el = math.hypot(c2 - c1, r2 - r1)
+        if el >= 2.0:
+            ang = math.atan2(r2 - r1, c2 - c1)
+            sx += el * math.cos(4.0 * ang)
+            sy += el * math.sin(4.0 * ang)
+    return sx, sy
+
+
+def _room_orthogonal_angles(poly: list, res: float, ox: float, oy: float, h: int) -> list:
+    sx, sy = _poly_orientation_sum(poly, res, ox, oy, h)
     base_th = (0.25 * math.atan2(sy, sx)) % (0.5 * math.pi) if (sx * sx + sy * sy) > 1e-6 else 0.0
     if base_th > 0.25 * math.pi:
         base_th -= 0.5 * math.pi
@@ -53,15 +59,18 @@ def _room_orthogonal_angles(poly: list, res: float, ox: float, oy: float, h: int
     return [base_th % math.pi, (base_th + 0.5 * math.pi) % math.pi]
 
 
+def _step_run_state(runs: list, start, idx: int, val: bool, min_cells: int):
+    if val:
+        return idx if start is None else start
+    if start is not None and idx - start >= min_cells:
+        runs.append((start, idx - 1))
+    return None
+
+
 def _extract_runs(line: np.ndarray, min_cells: int = 3) -> list:
     runs, start = [], None
     for idx, val in enumerate(line):
-        if val and start is None:
-            start = idx
-        elif not val and start is not None:
-            if idx - start >= min_cells:
-                runs.append((start, idx - 1))
-            start = None
+        start = _step_run_state(runs, start, idx, bool(val), min_cells)
     if start is not None and len(line) - start >= min_cells:
         runs.append((start, len(line) - 1))
     return runs
@@ -191,14 +200,20 @@ def _extract_runs_for_min_cells(cleanable, ux, uy, vx, vy, v_vals, u_samples, mi
     return lane_runs, sum(len(ln) for ln in lane_runs), covered_cells, run_len_sum
 
 
+def _is_multi_stub(ln: list, tot: float, max_len: float, res: float) -> bool:
+    return len(ln) >= 2 and tot < 0.25 * max_len and max(r["rlen"] for r in ln) * res < 0.25
+
+
 def _is_stub_outer_lane(ln: list, max_len: float, res: float = 0.05) -> bool:
     if not ln:
         return False
     tot = sum(r["rlen"] for r in ln)
-    max_r = max(r["rlen"] for r in ln)
-    is_multi_stub = len(ln) >= 2 and tot < 0.25 * max_len and max_r * res < 0.25
-    is_single_stub = len(ln) == 1 and tot * res <= 0.28 and tot < 0.12 * max_len
-    return is_multi_stub or is_single_stub
+    return _is_multi_stub(ln, tot, max_len, res) or (len(ln) == 1 and tot * res <= 0.28 and tot < 0.12 * max_len)
+
+
+def _active_lane_max_len(lane_runs: list) -> float:
+    lens = [sum(r["rlen"] for r in ln) for ln in lane_runs if ln]
+    return max(lens) if lens else 0.0
 
 
 def _summarize_lane_runs(lane_runs: list) -> tuple:
@@ -214,7 +229,7 @@ def _summarize_lane_runs(lane_runs: list) -> tuple:
 
 def _prune_stub_outer_lanes(lane_runs: list, res: float = 0.05) -> tuple:
     if len(lane_runs) >= 3:
-        max_len = max((sum(r["rlen"] for r in ln) for ln in lane_runs if ln), default=0.0)
+        max_len = _active_lane_max_len(lane_runs)
         for edge_idx in (0, len(lane_runs) - 1):
             if _is_stub_outer_lane(lane_runs[edge_idx], max_len, res=res):
                 lane_runs[edge_idx] = []
