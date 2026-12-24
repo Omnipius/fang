@@ -402,6 +402,39 @@ class BumperContextTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_seed_sensor_features_does_not_pin_prior_bumper_overhangs_to_live_env(self):
+        import json
+
+        class _EnvStub(LiveEnvStoreMixin, LiveEnvScanMixin):
+            def __init__(self, pgm_path: str):
+                self.map_pgm_path = pgm_path
+                self._env_lock = threading.Lock()
+                self._env_log_odds = None
+                self._confirmed_obstacles = []
+                self._recent_tap_log = []
+                self._live_env_version = 0
+
+        td = tempfile.mkdtemp(prefix="bctx_noseed_")
+        try:
+            smap = _make_smap(td)
+            sf_path = os.path.join(td, "sensor_features.json")
+            with open(sf_path, "w", encoding="utf-8") as fh:
+                json.dump([{"id": "ovh_1", "kind": "bumper_overhang", "x": 1.0, "y": 1.0, "hits": 5, "runs_seen": 2}], fh)
+            env = _EnvStub(smap["pgm_path"])
+            self.assertTrue(env._ensure_live_env_grid(smap))
+            self.assertFalse(np.any(env._env_bumper_pinned))
+            self.assertEqual(env._confirmed_obstacles, [])
+            self.assertEqual(env._live_env_added_cells, 0)
+            self.assertEqual(len(env._sensor_features), 1)
+            # _reset_live_env clears runtime bumper confirmations and tap log.
+            env._confirmed_obstacles = [(1.0, 1.0, 1.0)]
+            env._recent_tap_log = [(1.0, 1.0, 1.0, True)]
+            env._reset_live_env()
+            self.assertEqual(env._confirmed_obstacles, [])
+            self.assertEqual(env._recent_tap_log, [])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -159,11 +159,11 @@ class MapDetailAndSensorLayersTests(unittest.TestCase):
             self.assertGreater(blk_without, 0.5)
             self.assertEqual(blk_with, 0.0)
 
-            # Bumper recovery recognizes known overhang on the very first touch (threshold == 1).
+            # Historical sensor_features.json bumper overhangs must NOT drop the mapped-wall threshold to 1.
             drv._sensor_features = feats
             drv.amcl_pose = [1.33, 1.625, 0.0]
             ctx = {"bmask": 4, "on_mapped_wall": True, "bl": {"has_wall": True, "protrusion": False}, "lidar_overshot": False}
-            self.assertEqual(drv._tap_recurring_threshold(ctx), 1)
+            self.assertEqual(drv._tap_recurring_threshold(ctx), 5)
 
             # Two clean pass-throughs decay moved bumper_overhang automatically.
             feats, s1 = map_layers.merge_session_observations(feats, {}, clear_pts=[(1.50, 1.50)])

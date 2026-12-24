@@ -17,6 +17,7 @@ from planner.grid_routing import (
     d_shape_min_clearance_m,
     has_right_wall_on_map,
 )
+from planner.ring_cleaner import choose_loop_entry_mid_edge
 
 
 def _mk_edge_wp(base: dict, x: float, y: float, yaw: float, phase: str, action: str, ctx: dict, **extra) -> dict:
@@ -220,35 +221,13 @@ def _corner_yaws(work_wps: list, i: int) -> tuple:
     return yaw_in, yaw_out, l_in, l_out
 
 
-def _edge_entry_cand(ring: list, idx: int, n: int, ctx: dict, ref_xy: tuple):
-    a, b = ring[idx], ring[(idx + 1) % n]
-    dx, dy = float(b["x"]) - float(a["x"]), float(b["y"]) - float(a["y"])
-    length = math.hypot(dx, dy)
-    if length < 0.12:
-        return None
-    off = min(0.5 * length, 0.28)
-    t = (off / length) if idx == 0 else (1.0 - off / length)
-    mx, my = round(float(a["x"]) + t * dx, 3), round(float(a["y"]) + t * dy, 3)
-    if ctx is not None and not _in_edge_safe(mx, my, ctx):
-        return None
-    if ref_xy is not None:
-        score = math.hypot(mx - ref_xy[0], my - ref_xy[1]) + (0.5 if length < 0.36 else 0.0)
-    else:
-        score = -length
-    return (score, idx, mx, my, round(math.atan2(dy, dx), 3))
-
-
 def _start_closed_loop_mid_edge(work_wps: list, ctx: dict = None, ref_xy: tuple = None) -> list:
-    if len(work_wps) < 4 or not work_wps[0].get("corner"):
-        return work_wps
-    ring, n = work_wps[:-1], len(work_wps) - 1
-    cands = [c for idx in (n - 1, 0) if (c := _edge_entry_cand(ring, idx, n, ctx, ref_xy)) is not None]
-    if not cands:
-        return work_wps
-    _score, best_i, mx, my, yaw_ab = min(cands, key=lambda c: c[0])
-    a = ring[best_i]
-    mid = {"x": mx, "y": my, "yaw": yaw_ab, "zone_id": a["zone_id"], "zone_name": a["zone_name"], "phase": a.get("phase", "edge"), "action": "drive"}
-    return [mid] + ring[best_i + 1 :] + ring[: best_i + 1] + [dict(mid)]
+    if ctx is None:
+        return choose_loop_entry_mid_edge(work_wps, edge_safe=None, ref_xy=ref_xy)
+    return choose_loop_entry_mid_edge(
+        work_wps, edge_safe=ctx["edge_safe"], ref_xy=ref_xy,
+        res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"],
+    )
 
 
 def _close_expanded_loop(expanded: list, p_close: dict, yaw0: float, ctx: dict):

@@ -17,7 +17,7 @@ from PIL import Image
 from driver.furniture_pose_fit import clear_leg_patch
 from furniture_map import extract_furniture_islands, reconcile_furniture_map
 from grid_ops import area_cells_for_m2, cells_for_m, distance_transform_m
-from map_layers import load_sensor_features, rasterize_bumper_overhangs
+from map_layers import load_sensor_features
 
 
 class LiveEnvStoreMixin:
@@ -386,22 +386,13 @@ class LiveEnvStoreMixin:
 
     def _seed_sensor_features(self, smap: dict, h: int, w: int, res: float):
         sf_p = os.path.join(os.path.dirname(self._env_paths()[1]), "sensor_features.json")
-        feats = load_sensor_features(sf_p)
-        self._sensor_features = feats
+        # Historical sensor_features.json bumper taps are UI/IR-layer diagnostics only;
+        # never seed them into live planning/Nav2 obstacles or _confirmed_obstacles.
+        self._sensor_features = load_sensor_features(sf_p)
         self._session_overhang_obs = []
         self._session_ir_bias_obs = []
         self._session_passthrough_obs = []
         self._session_clean_poses = []
-        if feats:
-            ox, oy = float(smap.get("ox", 0.0)), float(smap.get("oy", 0.0))
-            ovh = rasterize_bumper_overhangs(feats, h, w, res, ox, oy, min_hits=2)
-            self._env_bumper_pinned = self._env_bumper_pinned | ovh
-            if hasattr(self, "_confirmed_obstacles"):
-                import time as _t
-                now_ts = _t.monotonic()
-                for f in feats:
-                    if f.get("kind") == "bumper_overhang" and (int(f.get("hits", 0)) >= 2 or int(f.get("runs_seen", 0)) >= 2):
-                        self._confirmed_obstacles.append((now_ts, float(f["x"]), float(f["y"])))
 
     def _ensure_live_env_grid(self, smap: dict) -> bool:
         """Initialize passive remapping log-odds grid separating walls from interior & wall-adjacent furniture."""

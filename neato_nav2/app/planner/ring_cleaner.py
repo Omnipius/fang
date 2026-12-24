@@ -397,6 +397,79 @@ def _extract_furniture_loops(
     return loops
 
 
+def _sample_single_edge(ring: list, idx: int, n: int, edge_safe, res: float, ox: float, oy: float, h: int, w: int) -> list:
+    a, b = ring[idx], ring[(idx + 1) % n]
+    dx, dy = float(b["x"]) - float(a["x"]), float(b["y"]) - float(a["y"])
+    length = math.hypot(dx, dy)
+    if length < 0.12:
+        return []
+    off, yaw = min(0.5 * length, 0.28), round(math.atan2(dy, dx), 3)
+    if edge_safe is None:
+        t = (off / length) if idx == 0 else (1.0 - off / length)
+        return [(idx, round(float(a["x"]) + t * dx, 3), round(float(a["y"]) + t * dy, 3), yaw, length, 0, 0)]
+    span = max(0.0, length - 2.0 * off)
+    if length <= 0.56 or span <= 1e-6:
+        ts = [0.5]
+    else:
+        n_s = max(1, int(math.ceil(span / 0.25)))
+        ts = [(off + span * k / float(n_s)) / length for k in range(n_s + 1)]
+    out = []
+    for t in ts:
+        mx, my = round(float(a["x"]) + t * dx, 3), round(float(a["y"]) + t * dy, 3)
+        cr, cc = int(round((h - 1) - (my - oy) / res)), int(round((mx - ox) / res))
+        if 0 <= cr < h and 0 <= cc < w and bool(edge_safe[cr, cc]):
+            out.append((idx, mx, my, yaw, length, cr, cc))
+    return out
+
+
+def _sample_edge_entry_points(ring: list, n: int, edge_safe, res: float, ox: float, oy: float, h: int, w: int, idxs) -> list:
+    out = []
+    for idx in idxs:
+        out.extend(_sample_single_edge(ring, idx, n, edge_safe, res, ox, oy, h, w))
+    return out
+
+
+def _score_geodesic_entries(samples: list, edge_safe, ref_xy: tuple, res: float, ox: float, oy: float, h: int) -> tuple:
+    rx, ry = float(ref_xy[0]), float(ref_xy[1])
+    ref_rc = ((h - 1) - (ry - oy) / res, (rx - ox) / res)
+    targets = {(s[5], s[6]) for s in samples}
+    dmap = _dijkstra_dist_map(edge_safe, ref_rc, targets=targets or None, res=res)
+    def _key(s):
+        geo_m = _best_dmap_neighborhood(dmap, s[5], s[6], mask=edge_safe) * res
+        euc_m = math.hypot(s[1] - rx, s[2] - ry)
+        if math.isfinite(geo_m):
+            return geo_m + (0.12 if s[4] < 0.36 else 0.0) + 1e-3 * euc_m
+        return 1e6 + euc_m + (0.5 if s[4] < 0.36 else 0.0)
+    return min(samples, key=_key)
+
+
+def _score_legacy_entries(samples: list, ref_xy) -> tuple:
+    if ref_xy is None:
+        return min(samples, key=lambda s: -s[4])
+    rx, ry = float(ref_xy[0]), float(ref_xy[1])
+    return min(samples, key=lambda s: math.hypot(s[1] - rx, s[2] - ry) + (0.5 if s[4] < 0.36 else 0.0))
+
+
+def choose_loop_entry_mid_edge(
+    work_wps: list, edge_safe=None, ref_xy: tuple = None,
+    res: float = 0.05, ox: float = 0.0, oy: float = 0.0, h: int = 0, w: int = 0,
+) -> list:
+    """Rotate a closed edge ring to start mid-edge at the shortest-path point from ref_xy."""
+    if len(work_wps) < 4 or (edge_safe is None and not work_wps[0].get("corner")):
+        return work_wps
+    ring, n = work_wps[:-1], len(work_wps) - 1
+    use_geo = edge_safe is not None and ref_xy is not None and h > 0 and w > 0
+    idxs = range(n) if use_geo else (n - 1, 0)
+    samples = _sample_edge_entry_points(ring, n, edge_safe, res, ox, oy, h, w, idxs)
+    if not samples:
+        return work_wps
+    pick = _score_geodesic_entries(samples, edge_safe, ref_xy, res, ox, oy, h) if use_geo else _score_legacy_entries(samples, ref_xy)
+    best_i, mx, my, yaw_ab = pick[0], pick[1], pick[2], pick[3]
+    a = ring[best_i]
+    mid = {"x": mx, "y": my, "yaw": yaw_ab, "zone_id": a["zone_id"], "zone_name": a["zone_name"], "phase": a.get("phase", "edge"), "action": "drive"}
+    return [mid] + ring[best_i + 1 :] + ring[: best_i + 1] + [dict(mid)]
+
+
 def _find_edge_entry(edge_loop: list, wall_occ: np.ndarray, ref_xy: tuple, res: float, ox: float, oy: float, h: int, w: int):
     if len(edge_loop) < 3:
         return None

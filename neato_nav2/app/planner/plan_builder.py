@@ -2,7 +2,6 @@
 # Copyright (c) 2026 Omnipius
 """High-level coverage plan builder combining live map overlays, edge loops, and sweeps."""
 
-from collections import deque
 import math
 import os
 
@@ -39,7 +38,7 @@ from planner.live_map_prep import (
     _split_solid_and_small_obs,
 )
 from planner.cell_order import insert_pockets_min_cost, order_blocks_hk_multi, order_furniture_loops_opt
-from planner.pocket_planner import _plan_leg_maze_probes, _plan_pocket_stripes, _stamp_segment, filter_and_cluster_leg_probes
+from planner.pocket_planner import _plan_leg_maze_probes, _plan_pocket_stripes, _stamp_segment, compute_pocket_nav, filter_and_cluster_leg_probes
 from planner.ring_cleaner import (
     _extract_edge_loop,
     _extract_edge_loops,
@@ -50,6 +49,9 @@ from planner.ring_cleaner import (
 from planner.stripe_planner import _room_orthogonal_angles
 from planner.sweep_subdivider import _reverse_runs, plan_subdivided_stripes
 from planner.zone_order import _zone_mask as _get_zone_mask, find_zone_doorway_rc, order_zones_optimal
+
+# Sweep/pocket inset from edging centerline; accounts for _compute_lane_v_vals's 0.38*lane_step side inset.
+EDGE_SWEEP_INSET_FRAC = 0.60
 
 
 def _empty_plan() -> dict:
@@ -175,35 +177,6 @@ def _order_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc
     return order_furniture_loops_opt(raw_floops, z, z_mask, cur_rc, ctx, _snap_floop_pts, _floop_pt_dist, rot_fn=_rotate_closed_loop)
 
 
-def _compute_pocket_nav(perimeter_pass: bool, edge_cleanable: np.ndarray, cleanable: np.ndarray, lane_spacing_m: float, res: float) -> np.ndarray:
-    if not (perimeter_pass and np.any(edge_cleanable)):
-        return cleanable
-    inset = max(3, int(round(lane_spacing_m / res)) - 1)
-    h, w = edge_cleanable.shape
-    er, ec = np.where(edge_cleanable)
-    pad = inset + 2
-    r0, r1 = max(0, int(er.min()) - pad), min(h, int(er.max()) + pad + 1)
-    c0, c1 = max(0, int(ec.min()) - pad), min(w, int(ec.max()) + pad + 1)
-    ec_obs = ~edge_cleanable[r0:r1, c0:c1]
-    sh, sw = ec_obs.shape
-    ext_obs = np.zeros_like(ec_obs, dtype=bool)
-    border = (np.arange(sh)[:, None] == 0) | (np.arange(sh)[:, None] == sh - 1) | (np.arange(sw)[None, :] == 0) | (np.arange(sw)[None, :] == sw - 1)
-    by, bx = np.where(ec_obs & border)
-    if len(by) > 0:
-        q = deque(zip(by.tolist(), bx.tolist()))
-        ext_obs[by, bx] = True
-        while q:
-            cr, cc = q.popleft()
-            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                nr, nc = cr + dr, cc + dc
-                if 0 <= nr < sh and 0 <= nc < sw and ec_obs[nr, nc] and not ext_obs[nr, nc]:
-                    ext_obs[nr, nc] = True
-                    q.append((nr, nc))
-    out = np.zeros_like(cleanable, dtype=bool)
-    out[r0:r1, c0:c1] = cleanable[r0:r1, c0:c1] & _box_erosion(~ext_obs, inset)
-    return out
-
-
 def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict, ref_xy: tuple = None) -> list:
     raw_world = _annotate_edge_corners(_to_world_wps(pts, ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]), ctx["inside_backup_m"], ctx["outside_backup_max_m"])
     nav_mask = ctx["edge_safe_tight"]
@@ -222,7 +195,7 @@ def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
     ec_stripe = ctx["edge_safe_rect"] & z_inset
     if not np.any(ec_stripe):
         ec_stripe = ctx["edge_safe_walls"] & z_inset
-    inset = max(1, int(round(ctx["lane_spacing_m"] / ctx["res"])) - 1)
+    inset = max(1, int(round(EDGE_SWEEP_INSET_FRAC * ctx["lane_spacing_m"] / ctx["res"])) - 1)
     stripe_cleanable = (_box_erosion(ec_stripe, inset) & cleanable) if (ctx["perimeter_pass"] and np.any(ec_stripe)) else cleanable
     return z_mask, cleanable, edge_cleanable, stripe_cleanable
 
@@ -301,7 +274,7 @@ def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanab
         if np.any(stripe_cleanable) else {"runs": [], "block_variants": [], "angle_deg": 0.0, "num_runs": 0, "u_turns": 0, "subzone_count": 0}
     )
     _stamp_loops_and_runs(covered, chosen.get("runs") or [], [z_edge] + floops, res=res)
-    pocket_nav = _compute_pocket_nav(ctx["perimeter_pass"], edge_cleanable & ctx["edge_safe_rect"], cleanable, ctx["lane_spacing_m"], res)
+    pocket_nav = compute_pocket_nav(ctx["perimeter_pass"], edge_cleanable & ctx["edge_safe_rect"], cleanable, ctx["lane_spacing_m"], res, inset_frac=EDGE_SWEEP_INSET_FRAC, small_obs=ctx["small_obs"])
     last_rc = chosen["runs"][-1][-1] if chosen.get("runs") else cur_rc
     pocket_runs = _plan_pocket_stripes(pocket_nav & (~covered), pocket_nav, ctx["safe"], angles, ctx["lane_step"], last_rc, res=res)
     if pocket_runs:

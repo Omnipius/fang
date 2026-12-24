@@ -472,6 +472,7 @@ class LiveEnvScanMixin:
             self._env_shifted_islands, self._env_removed_islands = [], []
             self._session_overhang_obs, self._session_ir_bias_obs = [], []
             self._session_passthrough_obs, self._session_clean_poses = [], []
+            self._confirmed_obstacles, self._recent_tap_log = [], []
             self._live_env_added_cells = self._live_env_cleared_cells = 0
             self._run_max_drift_streak = self._run_drift_pauses = 0
             self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1

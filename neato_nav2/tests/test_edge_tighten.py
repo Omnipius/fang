@@ -175,6 +175,88 @@ class EdgeTightenTests(unittest.TestCase):
         self.assertIn((10.0, 60.0), out)
         self.assertIn((22.0, 60.0), out)
 
+    def test_pocket_planner_cleans_alcove_between_edging_passes(self):
+        with tempfile.TemporaryDirectory() as td:
+            h, w, res = 150, 140, 0.02
+            nav = np.full((h, w), 205, dtype=np.uint8)
+            # Main room (x: 0.2..1.6, y: 0.2..2.8) + SE alcove (x: 1.6..2.6, y: 0.2..1.04 -> 0.84 m tall).
+            nav[10:140, 10:80] = 254
+            nav[98:140, 80:130] = 254
+            # Solid perimeter walls around main room + alcove.
+            nav[9, 10:80] = nav[140, 10:130] = nav[10:140, 9] = 0
+            nav[10:98, 80] = nav[97, 80:130] = nav[98:140, 130] = 0
+            p_nav = os.path.join(td, "map.pgm")
+            self._write_pgm(p_nav, nav)
+            meta = {"resolution": res, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
+            zones = [{"id": "e", "name": "Entryway", "polygon": [[0.2, 0.2], [2.6, 0.2], [2.6, 1.04], [1.6, 1.04], [1.6, 2.8], [0.2, 2.8]]}]
+            plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), lane_spacing_m=0.25, start_xy=(0.6, 0.6), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
+            sw = plan["zone_plans"][0]["stripe_waypoints"]
+            self.assertTrue(
+                any(wp["x"] >= 1.95 and 0.45 <= wp["y"] <= 0.78 for wp in sw),
+                f"Expected a pocket/stripe pass inside the SE alcove, got: {[(w['x'], w['y']) for w in sw]}",
+            )
+
+    @staticmethod
+    def _bbox_xy(wps: list) -> tuple:
+        xs = [wp["x"] for wp in wps if wp.get("action", "drive") == "drive"]
+        ys = [wp["y"] for wp in wps if wp.get("action", "drive") == "drive"]
+        return (min(xs), max(xs)), (min(ys), max(ys))
+
+    @staticmethod
+    def _sweep_edge_gaps(plan: dict) -> tuple:
+        zp = plan["zone_plans"][0]
+        e_xs, e_ys = EdgeTightenTests._bbox_xy(zp["edge_waypoints"])
+        s_xs, s_ys = EdgeTightenTests._bbox_xy(zp["stripe_waypoints"])
+        dx_sum = sum(abs(s[1][0] - s[0][0]) for s in plan["segments"] if s[2] == "stripe")
+        dy_sum = sum(abs(s[1][1] - s[0][1]) for s in plan["segments"] if s[2] == "stripe")
+        if dy_sum >= dx_sum:
+            return (s_xs[0] - e_xs[0], e_xs[1] - s_xs[1]), (s_ys[0] - e_ys[0], e_ys[1] - s_ys[1])
+        return (s_ys[0] - e_ys[0], e_ys[1] - s_ys[1]), (s_xs[0] - e_xs[0], e_xs[1] - s_xs[1])
+
+    def test_sweeps_overlap_edging_without_wide_perimeter_gap(self):
+        from planner.pocket_planner import _stamp_segment
+
+        with tempfile.TemporaryDirectory() as td:
+            h, w, res = 120, 120, 0.02
+            nav = np.full((h, w), 205, dtype=np.uint8)
+            nav[10:110, 10:110] = 254
+            nav[9, 10:110] = nav[110, 10:110] = nav[10:110, 9] = nav[10:110, 110] = 0
+            p_nav = os.path.join(td, "map.pgm")
+            self._write_pgm(p_nav, nav)
+            meta = {"resolution": res, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
+            zones = [{"id": "r", "name": "Room", "polygon": [[0.2, 0.2], [2.2, 0.2], [2.2, 2.2], [0.2, 2.2]]}]
+            plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), lane_spacing_m=0.25, start_xy=(0.5, 0.5), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
+            side_gaps, end_gaps = self._sweep_edge_gaps(plan)
+            self.assertLessEqual(max(side_gaps), 0.25, f"Parallel sweep gap too wide: {side_gaps}")
+            self.assertLessEqual(max(end_gaps), 0.16, f"Perpendicular sweep endpoint gap too wide: {end_gaps}")
+            cov = np.zeros((h, w), dtype=bool)
+            for seg in (s for s in plan["segments"] if not s[2].startswith("transit")):
+                p0 = ((h - 1) - seg[0][1] / res, seg[0][0] / res)
+                p1 = ((h - 1) - seg[1][1] / res, seg[1][0] / res)
+                _stamp_segment(cov, p0, p1, brush_r=0.140 / res)
+            safe_interior = np.zeros((h, w), dtype=bool)
+            safe_interior[20:100, 20:100] = True
+            self.assertEqual(int(np.count_nonzero(safe_interior & (~cov))), 0)
+
+    def test_edge_start_uses_shortest_path_around_wall_not_euclidean(self):
+        with tempfile.TemporaryDirectory() as td:
+            h, w, res = 140, 140, 0.02
+            nav = np.full((h, w), 205, dtype=np.uint8)
+            nav[10:130, 10:130] = 254
+            nav[9, 10:130] = nav[130, 10:130] = nav[10:130, 9] = nav[10:130, 130] = 0
+            # Solid dividing wall at x=1.40m (cols 69..71) from north down to y=0.90m (row 95).
+            # Only doorway is at the south end (rows 95..130 => y in 0.20..0.90 m).
+            nav[10:95, 69:72] = 0
+            p_nav = os.path.join(td, "map.pgm")
+            self._write_pgm(p_nav, nav)
+            meta = {"resolution": res, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
+            # Start in west room right across the north wall from east room's NW corner (x=1.2, y=2.2).
+            zones = [{"id": "east", "name": "East", "polygon": [[1.42, 0.2], [2.6, 0.2], [2.6, 2.6], [1.42, 2.6]]}]
+            plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), lane_spacing_m=0.25, start_xy=(1.2, 2.2), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
+            e0 = plan["zone_plans"][0]["edge_waypoints"][0]
+            # Shortest path from (1.2, 2.2) must go through the south doorway (y < 1.1), not behind the north wall.
+            self.assertLess(e0["y"], 1.10, f"Expected south-doorway entry, got ({e0['x']}, {e0['y']})")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ import math
 
 import numpy as np
 
-from grid_ops import area_cells_for_m2, cells_for_m
+from grid_ops import area_cells_for_m2, box_erosion, cells_for_m, disk_dilation
 from planner.cell_order import order_blocks_hk_multi
 from planner.grid_routing import (
     _dijkstra_dist_map,
@@ -439,4 +439,55 @@ def filter_and_cluster_leg_probes(
         else:
             ord_cl = _order_pairs_dijkstra(cl_runs, safe_leg, start_rc, roi, res=r_f)
         out.append(ord_cl)
+    return out
+
+
+def _flood_ext_obs(ec_obs: np.ndarray) -> np.ndarray:
+    sh, sw = ec_obs.shape
+    ext_obs = np.zeros_like(ec_obs, dtype=bool)
+    border = (np.arange(sh)[:, None] == 0) | (np.arange(sh)[:, None] == sh - 1) | (np.arange(sw)[None, :] == 0) | (np.arange(sw)[None, :] == sw - 1)
+    by, bx = np.where(ec_obs & border)
+    if len(by) == 0:
+        return ext_obs
+    q = deque(zip(by.tolist(), bx.tolist()))
+    ext_obs[by, bx] = True
+    while q:
+        cr, cc = q.popleft()
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = cr + dr, cc + dc
+            if 0 <= nr < sh and 0 <= nc < sw and ec_obs[nr, nc] and not ext_obs[nr, nc]:
+                ext_obs[nr, nc] = True
+                q.append((nr, nc))
+    return ext_obs
+
+
+def compute_pocket_nav(
+    perimeter_pass: bool,
+    edge_cleanable: np.ndarray,
+    cleanable: np.ndarray,
+    lane_spacing_m: float,
+    res: float,
+    inset_frac: float = 0.60,
+    small_obs: np.ndarray = None,
+) -> np.ndarray:
+    """Build pocket-sweep mask inset from edging perimeter, excluding deep leg-cluster interiors."""
+    if not (perimeter_pass and np.any(edge_cleanable)):
+        return cleanable
+    inset = max(1, int(round(inset_frac * lane_spacing_m / res)) - 1)
+    h, w = edge_cleanable.shape
+    er, ec = np.where(edge_cleanable)
+    pad = inset + 2
+    r0, r1 = max(0, int(er.min()) - pad), min(h, int(er.max()) + pad + 1)
+    c0, c1 = max(0, int(ec.min()) - pad), min(w, int(ec.max()) + pad + 1)
+    ec_obs = ~edge_cleanable[r0:r1, c0:c1]
+    ext_obs = _flood_ext_obs(ec_obs)
+    deep_int = box_erosion(ec_obs & (~ext_obs), cells_for_m(0.20, res, min_cells=2))
+    if small_obs is not None:
+        sub_small = small_obs[r0:r1, c0:c1]
+        if np.any(sub_small):
+            deep_int &= disk_dilation(sub_small, cells_for_m(0.45, res, min_cells=2))
+        else:
+            deep_int[:] = False
+    out = np.zeros_like(cleanable, dtype=bool)
+    out[r0:r1, c0:c1] = cleanable[r0:r1, c0:c1] & box_erosion(~ext_obs, inset) & (~deep_int)
     return out

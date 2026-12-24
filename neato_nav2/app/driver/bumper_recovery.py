@@ -22,7 +22,6 @@ from driver.bumper_context import (
     update_session_legs_cache,
 )
 from driver.geom_utils import wrap_angle
-from map_layers import nearest_feature
 
 
 class BumperRecoveryMixin:
@@ -175,17 +174,7 @@ class BumperRecoveryMixin:
             return True
         return (not ctx["on_mapped_wall"]) and bool(bmask & 6) and math.hypot(ctx["x"] - self.amcl_pose[0], ctx["y"] - self.amcl_pose[1]) >= 0.28
 
-    def _known_overhang_near_tap(self, bmask: int) -> bool:
-        feats = getattr(self, "_sensor_features", None)
-        cpts = self._bumper_contact_points(bmask) if feats else []
-        if not cpts:
-            return False
-        cx, cy = sum(p[0] for p in cpts) / len(cpts), sum(p[1] for p in cpts) / len(cpts)
-        return nearest_feature(feats, cx, cy, "bumper_overhang", 0.15) is not None
-
     def _tap_recurring_threshold(self, ctx: dict) -> int:
-        if self._known_overhang_near_tap(ctx["bmask"]):
-            return 1
         if ctx["on_mapped_wall"]:
             return 5
         bl, lidar_over = ctx["bl"], ctx["lidar_overshot"]
