@@ -64,16 +64,17 @@ class CleanedAreaTracker:
                 changed = True
         return changed
 
+    def _meta_yaw(self, idx: int, default: float) -> float:
+        return float(self._path_meta[idx][3]) if len(self._path_meta[idx]) >= 4 else default
+
     def _paint_tail_onto(self, grid: np.ndarray, start_idx: int) -> bool:
         changed = False
         for j in range(max(0, start_idx), len(self.actual_path)):
             if self.actual_path[j][2] != 1:
                 continue
-            th_j = float(self._path_meta[j][3]) if len(self._path_meta[j]) >= 4 else 0.0
-            px_j, py_j = self.actual_path[j][0], self.actual_path[j][1]
+            th_j, px_j, py_j = self._meta_yaw(j, 0.0), self.actual_path[j][0], self.actual_path[j][1]
             if j > 0 and self.actual_path[j - 1][2] == 1:
-                th_p = float(self._path_meta[j - 1][3]) if len(self._path_meta[j - 1]) >= 4 else th_j
-                changed = self._paint_brush_segment(grid, self.actual_path[j - 1][0], self.actual_path[j - 1][1], th_p, px_j, py_j, th_j) or changed
+                changed = self._paint_brush_segment(grid, self.actual_path[j - 1][0], self.actual_path[j - 1][1], self._meta_yaw(j - 1, th_j), px_j, py_j, th_j) or changed
             else:
                 changed = self._paint_brush_at(grid, px_j, py_j, th_j) or changed
         return changed
@@ -119,8 +120,11 @@ class CleanedAreaTracker:
             self.actual_path[j][0], self.actual_path[j][1] = round(self.actual_path[j][0] + u * dx, 3), round(self.actual_path[j][1] + u * dy, 3)
             self._path_meta[j][3] = self._wrap_angle(self._path_meta[j][3] + u * dyaw)
 
+    def _can_warp_tail(self, ox, oy) -> bool:
+        return self._last_fix_tf is not None and ox is not None and oy is not None and bool(self.actual_path)
+
     def _warp_path_tail(self, i0: int, px_f: float, py_f: float, ox, oy, tf_t):
-        if self._last_fix_tf is None or ox is None or oy is None or not self.actual_path:
+        if not self._can_warp_tail(ox, oy):
             return
         tx0, ty0, tyaw0 = self._last_fix_tf
         c0, s0 = math.cos(tyaw0), math.sin(tyaw0)
@@ -128,7 +132,7 @@ class CleanedAreaTracker:
         dx, dy = px_f - raw_x, py_f - raw_y
         dyaw = self._wrap_angle(tf_t[2] - tyaw0) if tf_t is not None else 0.0
         n = len(self.actual_path)
-        if not ((math.hypot(dx, dy) < 0.004 and abs(dyaw) < 0.01) or n <= i0 + 1):
+        if n > i0 + 1 and (math.hypot(dx, dy) >= 0.004 or abs(dyaw) >= 0.01):
             self._apply_tail_warp(i0, n, dx, dy, dyaw, raw_x, raw_y)
 
     def _append_or_update_fix_pt(self, px, py, c_flag, ox, oy, cur_th):

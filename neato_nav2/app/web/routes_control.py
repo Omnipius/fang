@@ -26,9 +26,13 @@ def _is_returning_state(mgr, ms: dict) -> bool:
     return bool(mgr.docking_active) or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower())
 
 
+def _is_error_top_state(mgr, s: dict, ms_st: str) -> bool:
+    return bool(mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"))
+
+
 def _derive_top_state(mgr, live: dict, ms: dict) -> str:
     s, ms_st = live["status"], ms["state"]
-    if mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"):
+    if _is_error_top_state(mgr, s, ms_st):
         return "error"
     if _is_returning_state(mgr, ms):
         return "returning"
@@ -327,12 +331,15 @@ async def _on_static_response_prepare(request, response):
         response.headers["Cache-Control"] = "no-cache"
 
 
+def _pick_active_meta(mgr):
+    if mgr.stack_mode != "mapping":
+        return mgr.meta
+    live_meta = (mgr.get_live_state().get("status") or {}).get("live_map_meta")
+    return live_meta if (isinstance(live_meta, dict) and live_meta.get("width") and live_meta.get("height")) else mgr.meta
+
+
 def _live_or_static_meta(mgr):
-    m = mgr.meta
-    if mgr.stack_mode == "mapping":
-        live_meta = (mgr.get_live_state().get("status") or {}).get("live_map_meta")
-        if isinstance(live_meta, dict) and live_meta.get("width") and live_meta.get("height"):
-            m = live_meta
+    m = _pick_active_meta(mgr)
     if not isinstance(m, dict):
         return m
     out = {**m, "furniture_outlines": [] if mgr.stack_mode == "mapping" else load_furniture_outlines()}

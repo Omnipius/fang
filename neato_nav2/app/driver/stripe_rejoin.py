@@ -51,14 +51,16 @@ class StripeRejoinMixin:
                     return False
         return True
 
+    def _rejoin_lookahead_m(self, hold_offset_m: float) -> float:
+        return 1.5 if hold_offset_m > 0.0 else (1.40 if self.motion_profile == "edge" else 2.0)
+
     def _validate_and_densify_rejoin(self, cand_pts: list, ctx: dict, step_m: float = 0.15) -> list:
         if len(cand_pts) < 2 or not self._rejoin_segments_clear(cand_pts, ctx):
             return []
         dense_pts = self._densify_path(cand_pts, max_step=step_m, max_pts=90)
         if len(dense_pts) >= 3 and math.hypot(dense_pts[0][0] - ctx["rx"], dense_pts[0][1] - ctx["ry"]) < 0.08:
             dense_pts = dense_pts[1:]
-        look_m = 1.5 if ctx["hold_offset_m"] > 0.0 else (1.40 if self.motion_profile == "edge" else 2.0)
-        return [] if (dense_pts and self._path_blocked_by_scan(dense_pts, lookahead_m=look_m)[0]) else dense_pts
+        return [] if (dense_pts and self._path_blocked_by_scan(dense_pts, lookahead_m=self._rejoin_lookahead_m(ctx["hold_offset_m"]))[0]) else dense_pts
 
     @staticmethod
     def _filter_via_points(via_points: list, rx: float, ry: float, gx: float, gy: float, ux: float, uy: float) -> list:
@@ -151,9 +153,7 @@ class StripeRejoinMixin:
         arc = self._edge_rejoin_arc_pts(ctx, d0, rem_s)
         return [] if arc is None else ([(ctx["rx"], ctx["ry"])] + arc + [(ctx["gx"], ctx["gy"])])
 
-    def _build_rejoin_ctx(self, line_start: tuple, goal_xy: tuple, min_wall_d, hold_offset_m: float, live_obs_clearance_m: float):
-        if self.motion_profile not in ("clean", "edge") or not line_start:
-            return None
+    def _rejoin_geom(self, line_start: tuple, goal_xy: tuple):
         sx, sy, gx, gy = float(line_start[0]), float(line_start[1]), float(goal_xy[0]), float(goal_xy[1])
         seg_len = math.hypot(gx - sx, gy - sy)
         if seg_len < (0.12 if self.motion_profile == "edge" else 0.22):
@@ -165,16 +165,17 @@ class StripeRejoinMixin:
         cte = math.hypot(rx - px, ry - py)
         if cte > 0.75 or (seg_len - proj_s) < (0.08 if self.motion_profile == "edge" else 0.15):
             return None
-        smap = self._get_live_plan_map(self._load_static_map())
+        return {"sx": sx, "sy": sy, "gx": gx, "gy": gy, "ux": ux, "uy": uy, "rx": rx, "ry": ry, "px": px, "py": py, "proj_s": proj_s, "seg_len": seg_len, "cte": cte}
+
+    def _build_rejoin_ctx(self, line_start: tuple, goal_xy: tuple, min_wall_d, hold_offset_m: float, live_obs_clearance_m: float):
+        if self.motion_profile not in ("clean", "edge") or not line_start:
+            return None
+        geom = self._rejoin_geom(line_start, goal_xy)
+        smap = self._get_live_plan_map(self._load_static_map()) if geom is not None else None
         if smap is None:
             return None
         bhits, chits = self._stripe_rejoin_hits()
-        return {
-            "smap": smap, "bhits": bhits, "chits": chits, "min_wall_d": min_wall_d,
-            "hold_offset_m": hold_offset_m, "live_obs_clearance_m": live_obs_clearance_m,
-            "sx": sx, "sy": sy, "gx": gx, "gy": gy, "ux": ux, "uy": uy,
-            "rx": rx, "ry": ry, "px": px, "py": py, "proj_s": proj_s, "seg_len": seg_len, "cte": cte,
-        }
+        return {"smap": smap, "bhits": bhits, "chits": chits, "min_wall_d": min_wall_d, "hold_offset_m": hold_offset_m, "live_obs_clearance_m": live_obs_clearance_m, **geom}
 
     def _try_via_rejoin(self, ctx: dict, via_points: list):
         vias = self._filter_via_points(via_points, ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"], ctx["ux"], ctx["uy"])

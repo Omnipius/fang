@@ -80,21 +80,21 @@ def cell_variants(cell: list, res: float) -> list:
     return list(seen.values())
 
 
+def _dedup_single_block(bv: list, safe_nav: np.ndarray) -> list:
+    dedup = {}
+    for runs in bv:
+        if not runs:
+            continue
+        intra = sum(_routed_jump_cells(safe_nav, runs[k][-1], runs[k + 1][0]) for k in range(len(runs) - 1))
+        rlen = sum(_run_len_cells(r) for r in runs)
+        key = (round(runs[0][0][0], 1), round(runs[0][0][1], 1), round(runs[-1][-1][0], 1), round(runs[-1][-1][1], 1))
+        if key not in dedup or intra < dedup[key][1]:
+            dedup[key] = (runs, intra, rlen)
+    return list(dedup.values())
+
+
 def _dedup_block_variants(block_variants: list, safe_nav: np.ndarray) -> list:
-    clean_bv = []
-    for bv in block_variants:
-        dedup = {}
-        for runs in bv:
-            if not runs:
-                continue
-            intra = sum(_routed_jump_cells(safe_nav, runs[k][-1], runs[k + 1][0]) for k in range(len(runs) - 1))
-            rlen = sum(_run_len_cells(r) for r in runs)
-            key = (round(runs[0][0][0], 1), round(runs[0][0][1], 1), round(runs[-1][-1][0], 1), round(runs[-1][-1][1], 1))
-            if key not in dedup or intra < dedup[key][1]:
-                dedup[key] = (runs, intra, rlen)
-        if dedup:
-            clean_bv.append(list(dedup.values()))
-    return clean_bv
+    return [vals for bv in block_variants if (vals := _dedup_single_block(bv, safe_nav))]
 
 
 def _block_targets(clean_bv: list, safe_nav: np.ndarray):
@@ -214,16 +214,23 @@ def _all_dp_indices(counts: list) -> list:
     return [(i, vi) for i, cnt in enumerate(counts) for vi in range(cnt)]
 
 
-def _solve_hk_multi_dp(clean_bv: list, d_st: list, d_ex: list, d_pair: dict) -> tuple:
-    m, size = len(clean_bv), 1 << len(clean_bv)
+def _empty_hk_tables(clean_bv: list, size: int) -> tuple:
+    m = len(clean_bv)
     dp = [[[1e18] * len(clean_bv[i]) for i in range(m)] for _ in range(size)]
     par = [[[None] * len(clean_bv[i]) for i in range(m)] for _ in range(size)]
-    for i, vi in _all_dp_indices([len(b) for b in clean_bv]):
+    return dp, par
+
+
+def _solve_hk_multi_dp(clean_bv: list, d_st: list, d_ex: list, d_pair: dict) -> tuple:
+    m, size = len(clean_bv), 1 << len(clean_bv)
+    dp, par = _empty_hk_tables(clean_bv, size)
+    idxs = _all_dp_indices([len(b) for b in clean_bv])
+    for i, vi in idxs:
         dp[1 << i][i][vi] = d_st[i][vi] + clean_bv[i][vi][1]
     for mask in range(1, size):
         _hk_multi_relax_mask(dp, par, mask, m, clean_bv, d_pair)
     full = size - 1
-    best_i, best_v = min(_all_dp_indices([len(b) for b in clean_bv]), key=lambda iv: dp[full][iv[0]][iv[1]] + d_ex[iv[0]][iv[1]])
+    best_i, best_v = min(idxs, key=lambda iv: dp[full][iv[0]][iv[1]] + d_ex[iv[0]][iv[1]])
     return _hk_multi_reconstruct(par, full, best_i, best_v), dp[full][best_i][best_v]
 
 

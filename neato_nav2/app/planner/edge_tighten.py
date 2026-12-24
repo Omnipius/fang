@@ -137,6 +137,10 @@ def _is_angled_leg_seg(dr: float, dc: float, res: float) -> bool:
     return min(ang, 90.0 - ang) >= 14.0
 
 
+def _prev_elbow_ref(pts: list, i: int, closed: bool):
+    return pts[(i - 1) % len(pts)] if (closed or i > 0) else pts[i]
+
+
 def _square_angled_leg_segments(pts: list, edge_mask: np.ndarray, res: float, closed: bool = True) -> list:
     """Replace significant angled segments with clean orthogonal L-elbows when clear on edge_mask."""
     out, n = [], len(pts)
@@ -145,7 +149,7 @@ def _square_angled_leg_segments(pts: list, edge_mask: np.ndarray, res: float, cl
         out.append(a)
         if not _is_angled_leg_seg(b[0] - a[0], b[1] - a[1], res):
             continue
-        elbow = _pick_clear_elbow(a, b, pts[(i - 1) % n] if (closed or i > 0) else a, edge_mask)
+        elbow = _pick_clear_elbow(a, b, _prev_elbow_ref(pts, i, closed), edge_mask)
         if elbow is not None:
             out.append(elbow)
     if not closed and n > 0:
@@ -253,20 +257,23 @@ def _find_best_shortcut_at(pts: list, can_skip: list, i: int, edge_mask: np.ndar
     return best_gain, best_span
 
 
+def _best_shortcut_span(pts: list, can_skip: list, edge_mask: np.ndarray, res: float):
+    best_gain, best_span = 0.0, None
+    for i in range(len(pts)):
+        cand_gain, cand_span = _find_best_shortcut_at(pts, can_skip, i, edge_mask, res, best_gain)
+        if cand_span is not None:
+            best_gain, best_span = cand_gain, cand_span
+    return best_span
+
+
 def _rubber_band_leg_detours(
     pts: list, edge_mask: np.ndarray, solid_dist_m, leg_dist_m, wall_offset_m: float, tight_leg_m: float, res: float, div_band=None,
 ) -> list:
     for _ in range(len(pts) + 2):
-        n = len(pts)
-        if n < 4:
+        if len(pts) < 4:
             break
         pf = [_pt_leg_flags(p, solid_dist_m, leg_dist_m, wall_offset_m, tight_leg_m, div_band=div_band) for p in pts]
-        can_skip = [pf[k][0] and pf[k][1] for k in range(n)]
-        best_gain, best_span = 0.0, None
-        for i in range(n):
-            cand_gain, cand_span = _find_best_shortcut_at(pts, can_skip, i, edge_mask, res, best_gain)
-            if cand_span is not None:
-                best_gain, best_span = cand_gain, cand_span
+        best_span = _best_shortcut_span(pts, [a and b for a, b in pf], edge_mask, res)
         if best_span is None:
             break
         pts = _drop_span(pts, best_span)

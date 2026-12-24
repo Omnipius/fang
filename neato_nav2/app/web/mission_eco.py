@@ -116,6 +116,10 @@ def update_stationary_pause_eco(runner, s: dict, pose, tracker, allow_eco: bool,
         _update_idle_pause_timer(runner, pose, vacuum, brush)
 
 
+def _eco_streak_ready(runner, px: float, py: float, now_m: float) -> bool:
+    return (now_m - runner._cleaned_streak_ts) >= 4.0 and math.hypot(px - runner._cleaned_streak_xy[0], py - runner._cleaned_streak_xy[1]) >= 0.50
+
+
 def _check_eco_turn_off(runner, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool):
     dist_goal = math.hypot(goal_xy[0] - px, goal_xy[1] - py) if goal_xy else 9.9
     cleaned_span = tracker.cleaned_run_ahead_m(px, py, pth, max_m=2.0, goal_xy=goal_xy) if dist_goal >= 1.60 else 0.0
@@ -125,21 +129,22 @@ def _check_eco_turn_off(runner, tracker, px: float, py: float, pth: float, goal_
     now_m = time.monotonic()
     if runner._cleaned_streak_ts <= 0.0 or runner._cleaned_streak_xy is None:
         runner._cleaned_streak_ts, runner._cleaned_streak_xy = now_m, (px, py)
-        return
-    if (now_m - runner._cleaned_streak_ts) >= 4.0 and math.hypot(px - runner._cleaned_streak_xy[0], py - runner._cleaned_streak_xy[1]) >= 0.50:
+    elif _eco_streak_ready(runner, px, py, now_m):
         runner._set_clean_motors(False, vacuum, brush, reason="traversing already-cleaned floor")
+
+
+def _ahead_cleaned_for_chain(tracker, px: float, py: float, pth: float, goal_xy, chain_wps: list) -> bool:
+    ahead = tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy)
+    if not (ahead and chain_wps and len(chain_wps) > 1):
+        return ahead
+    return all(tracker.is_segment_cleaned(float(a["x"]), float(a["y"]), float(b["x"]), float(b["y"])) for a, b in zip(chain_wps[:-1], chain_wps[1:]))
 
 
 def update_eco_motors(runner, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool, chain_wps: list = None):
     """Toggle eco motors off over long cleaned stretches and back on before uncleaned floor."""
     if getattr(runner, "_eco_paused_stationary", False):
         return
-    if chain_wps and len(chain_wps) > 1:
-        rem_cleaned = all(tracker.is_segment_cleaned(float(a["x"]), float(a["y"]), float(b["x"]), float(b["y"])) for a, b in zip(chain_wps[:-1], chain_wps[1:]))
-        ahead_cleaned = rem_cleaned and tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy)
-    else:
-        ahead_cleaned = tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy)
-    if not ahead_cleaned:
+    if not _ahead_cleaned_for_chain(tracker, px, py, pth, goal_xy, chain_wps):
         runner._reset_cleaned_streak()
         if not runner._motors_desired_on:
             runner._set_clean_motors(True, vacuum, brush, reason="approaching uncleaned floor")

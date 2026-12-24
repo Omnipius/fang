@@ -81,9 +81,11 @@ class Nav2Manager(MappingManagerMixin):
         ox, oy = (self.meta.get("origin") or [0.0, 0.0])[:2]
         rebuild_layers_from_clean(np.array(Image.open(MAP_PGM).convert("L"), np.uint8), np.array(Image.open(MAP_DISPLAY_PGM).convert("L"), np.uint8), "/data/maps", res_m, float(ox), float(oy), bake_features_to_nav=False)
 
+    def _needs_initial_map_clean(self) -> bool:
+        return (os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM)) and not (os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM))
+
     def _maybe_initial_map_clean(self):
-        has_any = os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM)
-        if not has_any or (os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM)):
+        if not self._needs_initial_map_clean():
             ensure_map_layers("/data/maps")
             return
         try:
@@ -122,17 +124,21 @@ class Nav2Manager(MappingManagerMixin):
                 pass
         self._http_local.conn = None
 
+    def _get_http_conn(self, timeout: float):
+        conn = getattr(self._http_local, "conn", None)
+        if conn is None:
+            conn = http.client.HTTPConnection(self._drv_host, self._drv_port, timeout=timeout)
+            self._http_local.conn = conn
+        else:
+            conn.timeout = timeout
+        return conn
+
     def _http_json(self, method: str, path: str, body: dict = None, timeout: float = 10.0) -> dict:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json", "Connection": "keep-alive"} if data is not None else {"Connection": "keep-alive"}
         max_tries = 2 if method == "GET" else 1
         for attempt in range(max_tries):
-            conn = getattr(self._http_local, "conn", None)
-            if conn is None:
-                conn = http.client.HTTPConnection(self._drv_host, self._drv_port, timeout=timeout)
-                self._http_local.conn = conn
-            else:
-                conn.timeout = timeout
+            conn = self._get_http_conn(timeout)
             try:
                 conn.request(method, path, body=data, headers=headers)
                 resp = conn.getresponse()
