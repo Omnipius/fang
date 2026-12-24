@@ -95,6 +95,18 @@ class EspTransportMixin:
             except queue.Empty:
                 break
 
+    def _await_handshake_reply(self, exp: str, wait_s: float) -> str:
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                txt = self.handshake_q.get(timeout=rem)
+            except queue.Empty:
+                break
+            if exp in txt:
+                return txt
+        return ""
+
     def _handshake_cmd(self, cmd_str: str, wait_s: float = 2.5, expect: str = None) -> str:
         from contextlib import nullcontext
         lock = getattr(self, "_handshake_lock", None)
@@ -103,16 +115,7 @@ class EspTransportMixin:
             if not self._send_line(cmd_str):
                 raise RuntimeError("TCP bridge not connected")
             exp = expect or ("#PONG" if cmd_str.strip() == "#PING" else cmd_str.strip().split()[0])
-            deadline = time.monotonic() + wait_s
-            while time.monotonic() < deadline:
-                rem = max(0.05, deadline - time.monotonic())
-                try:
-                    txt = self.handshake_q.get(timeout=rem)
-                except queue.Empty:
-                    break
-                if exp in txt:
-                    return txt
-            return ""
+            return self._await_handshake_reply(exp, wait_s)
 
     def _rx_active(self) -> bool:
         return bool(not self.rx_stop_ev.is_set() and (self.engaged or self.passive_mapping))
@@ -140,18 +143,24 @@ class EspTransportMixin:
             return True
         return False
 
+    def _recv_rx_chunk(self, sock):
+        ready, _, _ = select.select([sock], [], [], 0.5)
+        if not ready:
+            raise socket.timeout("rx poll")
+        chunk = sock.recv(8192)
+        if not chunk:
+            self._rx_fail("TCP bridge closed by ESP32")
+            return None
+        return chunk
+
     def _rx_loop(self, sock):
         buf = b""
         sock.settimeout(4.0)
         last_rx_ts = time.monotonic()
         while not self.rx_stop_ev.is_set() and self.sock is sock:
             try:
-                ready, _, _ = select.select([sock], [], [], 0.5)
-                if not ready:
-                    raise socket.timeout("rx poll")
-                chunk = sock.recv(8192)
-                if not chunk:
-                    self._rx_fail("TCP bridge closed by ESP32")
+                chunk = self._recv_rx_chunk(sock)
+                if chunk is None:
                     break
                 last_rx_ts = time.monotonic()
                 buf = self._drain_rx_frames(buf + chunk)
@@ -166,13 +175,17 @@ class EspTransportMixin:
         active = bool((self.engaged and self.auto_mode) or getattr(self, "passive_mapping", False))
         return active and bool(self.sock) and not self.uart_fault_ev.is_set()
 
+    @staticmethod
+    def _roam_hint_due(now: float, last_t: float, last_h: float) -> bool:
+        return last_t > 0.0 and (now - last_t) > 6.5 and (last_h <= 0.0 or (now - last_h) >= 30.0)
+
     def _maybe_keepalive_roam_hint(self):
         if not self._roam_hint_eligible():
             return
         now = time.monotonic()
         last_t = float(getattr(self, "_last_telem_ts", 0.0) or 0.0)
         last_h = float(getattr(self, "_last_keepalive_roam_hint_ts", 0.0) or 0.0)
-        if last_t > 0.0 and (now - last_t) > 6.5 and (last_h <= 0.0 or (now - last_h) >= 30.0):
+        if self._roam_hint_due(now, last_t, last_h):
             self._last_keepalive_roam_hint_ts = now
             self._send_line("#ROAM_CHECK")
             self.get_logger().info(f"[WIFI_HINT] Telemetry silent for {now - last_t:.1f}s -> sent #ROAM_CHECK")

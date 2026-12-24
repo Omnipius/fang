@@ -217,8 +217,9 @@ class CleanedAreaTracker:
 
     @staticmethod
     def _unpack_odom_tf(odom, tf_map_odom) -> tuple:
-        ox = float(odom[0]) if (odom and len(odom) >= 2) else None
-        oy = float(odom[1]) if (odom and len(odom) >= 2) else None
+        has_odom = bool(odom and len(odom) >= 2)
+        ox = float(odom[0]) if has_odom else None
+        oy = float(odom[1]) if has_odom else None
         tf_t = tuple(float(v) for v in tf_map_odom[:3]) if (tf_map_odom and len(tf_map_odom) >= 3) else None
         return ox, oy, tf_t
 
@@ -254,6 +255,20 @@ class CleanedAreaTracker:
         with self.lock:
             return [[p[0], p[1], p[2]] for p in self.actual_path]
 
+    def _tally_brush_sample(self, wx: float, wy: float) -> tuple:
+        r, c = self._w2rc(wx, wy)
+        if 0 <= r < self.h and 0 <= c < self.w:
+            return (1, int(bool(self.grid[r, c])))
+        return (0, 0)
+
+    def _brush_swath_counts(self, bx: float, by: float, nx: float, ny: float, offsets: tuple) -> tuple:
+        tot = cln = 0
+        for lat in offsets:
+            t_i, c_i = self._tally_brush_sample(bx + lat * nx, by + lat * ny)
+            tot += t_i
+            cln += c_i
+        return cln, tot
+
     def is_brush_ahead_cleaned(
         self, x: float, y: float, th: float, lookahead_m: float = 0.55, goal_xy: tuple = None, min_ratio: float = 0.95
     ) -> bool:
@@ -264,11 +279,9 @@ class CleanedAreaTracker:
         with self.lock:
             for i in range(max(2, int(round(lookahead_m / 0.05))) + 1):
                 lx = 0.08 + i * 0.05
-                for ly in (-0.12, 0.0, 0.12):
-                    r, c = self._w2rc(x + lx * ct - ly * st, y + lx * st + ly * ct)
-                    if 0 <= r < self.h and 0 <= c < self.w:
-                        total += 1
-                        cleaned += int(bool(self.grid[r, c]))
+                c_i, t_i = self._brush_swath_counts(x + lx * ct, y + lx * st, -st, ct, (-0.12, 0.0, 0.12))
+                cleaned += c_i
+                total += t_i
         return total >= 6 and (cleaned / float(total)) >= float(min_ratio)
 
     def _strip_all_cleaned(self, bx: float, by: float, nx: float, ny: float) -> bool:
@@ -315,6 +328,18 @@ class CleanedAreaTracker:
                         cleaned += int(bool(self.grid[r, c]))
         return cleaned, total
 
+    def _segment_swath_ratio(self, x0: float, y0: float, dx: float, dy: float, dist: float, half_w: float) -> tuple:
+        tx, ty = dx / dist, dy / dist
+        steps = max(2, int(math.ceil(dist / 0.04)))
+        offsets = (-half_w, -0.5 * half_w, 0.0, 0.5 * half_w, half_w)
+        total = cleaned = 0
+        for k in range(steps + 1):
+            s = (k / float(steps)) * dist
+            c_i, t_i = self._brush_swath_counts(x0 + s * tx, y0 + s * ty, -ty, tx, offsets)
+            cleaned += c_i
+            total += t_i
+        return cleaned, total
+
     def is_short_segment_cleaned(
         self, x0: float, y0: float, x1: float, y1: float, half_w: float = 0.11, min_ratio: float = 0.90
     ) -> bool:
@@ -324,21 +349,9 @@ class CleanedAreaTracker:
         with self.lock:
             if dist < 0.03:
                 cleaned, total = self._disk_cleaned_ratio(float(x1), float(y1), half_w)
-                return total >= 5 and (cleaned / float(total)) >= float(min_ratio)
-            tx, ty = dx / dist, dy / dist
-            nx, ny = -ty, tx
-            steps = max(2, int(math.ceil(dist / 0.04)))
-            total = cleaned = 0
-            offsets = (-half_w, -0.5 * half_w, 0.0, 0.5 * half_w, half_w)
-            for k in range(steps + 1):
-                s = (k / float(steps)) * dist
-                bx, by = float(x0) + s * tx, float(y0) + s * ty
-                for lat in offsets:
-                    r, c = self._w2rc(bx + lat * nx, by + lat * ny)
-                    if 0 <= r < self.h and 0 <= c < self.w:
-                        total += 1
-                        cleaned += int(bool(self.grid[r, c]))
-            return total >= 5 and (cleaned / float(total)) >= float(min_ratio)
+            else:
+                cleaned, total = self._segment_swath_ratio(float(x0), float(y0), dx, dy, dist, half_w)
+        return total >= 5 and (cleaned / float(total)) >= float(min_ratio)
 
     def is_segment_cleaned(self, x0: float, y0: float, x1: float, y1: float) -> bool:
         dist = math.hypot(x1 - x0, y1 - y0)

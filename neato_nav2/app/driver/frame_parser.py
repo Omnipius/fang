@@ -86,6 +86,27 @@ class FrameParserMixin(FrameEventsMixin):
         else:
             self.odom_x, self.odom_y, self.odom_th, self.vx, self.vth = ox, oy, oth, vx_s, vth_s
 
+    def _maybe_latch_wheel_drop_err(self):
+        if self.wheel_drops and not self.last_error and (self._last_telem_ts - float(getattr(self, "_last_reverse_ts", 0.0))) >= 3.0:
+            self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
+
+    def _apply_telem_parts(self, parts: list):
+        ox, oy, oth, vx_s, vth_s = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]), float(parts[5])
+        self._apply_telem_pose(ox, oy, oth, vx_s, vth_s)
+        self._last_telem_ts = time.monotonic()
+        if vx_s < -0.015:
+            self._last_reverse_ts = self._last_telem_ts
+        bmask = int(parts[6])
+        self._update_front_bumper_onsets(bmask, self._last_telem_ts)
+        self.bumpers = {"LSIDE": bool(bmask & 1), "LFRONT": bool(bmask & 2), "RFRONT": bool(bmask & 4), "RSIDE": bool(bmask & 8), "LLDS": bool(bmask & 16), "RLDS": bool(bmask & 32)}
+        self.wheel_drops, self.ext_pwr = bool(int(parts[7])), int(parts[8])
+        self._apply_fuel_sample(float(parts[9]))
+        self.esp_mode, self.esp_wp_idx = int(parts[10]), int(parts[11])
+        self._apply_optional_telem_fields(parts)
+        self._maybe_latch_wheel_drop_err()
+        self._update_amcl_from_tf()
+        self.motion_tracker.record_telemetry(ox, oy, oth, self.amcl_pose, vx_s, vth_s, bmask, self.wheel_drops, self.esp_mode, self.vac_rpm, self.brush_rpm, self.wall_sensor_mm, self.lds_hz, lds_wall_gap_mm=self.lds_wall_gap_mm)
+
     def _dispatch_telem_frame(self, frame: str):
         if getattr(self, "_engage_handshake_active", False):
             return
@@ -93,22 +114,7 @@ class FrameParserMixin(FrameEventsMixin):
         if len(parts) < 12:
             return
         try:
-            ox, oy, oth, vx_s, vth_s = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]), float(parts[5])
-            self._apply_telem_pose(ox, oy, oth, vx_s, vth_s)
-            self._last_telem_ts = time.monotonic()
-            if vx_s < -0.015:
-                self._last_reverse_ts = self._last_telem_ts
-            bmask = int(parts[6])
-            self._update_front_bumper_onsets(bmask, self._last_telem_ts)
-            self.bumpers = {"LSIDE": bool(bmask & 1), "LFRONT": bool(bmask & 2), "RFRONT": bool(bmask & 4), "RSIDE": bool(bmask & 8), "LLDS": bool(bmask & 16), "RLDS": bool(bmask & 32)}
-            self.wheel_drops, self.ext_pwr = bool(int(parts[7])), int(parts[8])
-            self._apply_fuel_sample(float(parts[9]))
-            self.esp_mode, self.esp_wp_idx = int(parts[10]), int(parts[11])
-            self._apply_optional_telem_fields(parts)
-            if self.wheel_drops and not self.last_error and (self._last_telem_ts - float(getattr(self, "_last_reverse_ts", 0.0))) >= 3.0:
-                self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
-            self._update_amcl_from_tf()
-            self.motion_tracker.record_telemetry(ox, oy, oth, self.amcl_pose, vx_s, vth_s, bmask, self.wheel_drops, self.esp_mode, self.vac_rpm, self.brush_rpm, self.wall_sensor_mm, self.lds_hz, lds_wall_gap_mm=self.lds_wall_gap_mm)
+            self._apply_telem_parts(parts)
         except ValueError:
             pass
 
@@ -149,9 +155,13 @@ class FrameParserMixin(FrameEventsMixin):
             return False
         return abs(float(getattr(self, "vx", 0.0))) > 0.015 or abs(float(getattr(self, "vth", 0.0))) > 0.05
 
+    @staticmethod
+    def _scan_sig_comparable(sig: list, prev_sig, valid: int) -> bool:
+        return valid >= 30 and prev_sig is not None and len(sig) == len(prev_sig)
+
     def _is_frozen_scan(self, sig: list, valid: int, scan_odom: tuple, now_m: float) -> bool:
         prev_sig = getattr(self, "_prev_scan_sig", None)
-        if valid < 30 or prev_sig is None or len(sig) != len(prev_sig):
+        if not self._scan_sig_comparable(sig, prev_sig, valid):
             return False
         same = sum(1 for a, b in zip(sig, prev_sig) if a == b)
         if same < int(0.98 * len(sig)):
@@ -175,6 +185,12 @@ class FrameParserMixin(FrameEventsMixin):
                     self._send_line("#STOP_WHEELS")
                 self._send_line("SetLDSRotation On")
 
+    def _scan_deskew_params(self) -> tuple:
+        vth_s = float(getattr(self, "vth", 0.0))
+        hz_s = max(2.0, float(getattr(self, "lds_hz", 5.0)))
+        dir_sign = -1.0 if bool((getattr(self, "kinematics", None) or {}).get("lds_is_cw", False)) else 1.0
+        return (dir_sign * vth_s / hz_s) if abs(vth_s) > 0.03 else 0.0
+
     def _project_scan_xy(self, ranges: list, scan_ox: float, scan_oy: float, scan_oth: float) -> list:
         with self._tf_lock:
             tx, ty, tyaw = self.tf_map_odom
@@ -182,23 +198,17 @@ class FrameParserMixin(FrameEventsMixin):
         if getattr(self, "mode", "") == "mapping" and hasattr(self, "_compose_slam_odom"):
             scan_ox, scan_oy, scan_oth = self._compose_slam_odom(scan_ox, scan_oy, scan_oth, slam_off)
         ct_tf, st_tf = math.cos(tyaw), math.sin(tyaw)
-        ax = tx + ct_tf * scan_ox - st_tf * scan_oy
-        ay = ty + st_tf * scan_ox + ct_tf * scan_oy
-        ath = wrap_angle(tyaw + scan_oth)
+        ax, ay, ath = tx + ct_tf * scan_ox - st_tf * scan_oy, ty + st_tf * scan_ox + ct_tf * scan_oy, wrap_angle(tyaw + scan_oth)
         lx_off, ly_off = self._laser_offset()
-        vth_s = float(getattr(self, "vth", 0.0))
-        hz_s = max(2.0, float(getattr(self, "lds_hz", 5.0)))
-        dir_sign = -1.0 if bool((getattr(self, "kinematics", None) or {}).get("lds_is_cw", False)) else 1.0
-        do_deskew = abs(vth_s) > 0.03
+        deskew_k = self._scan_deskew_params()
         scan_xy = []
         for deg in range(0, 360, 3):
             r = ranges[deg]
             if not (0.16 <= r <= 5.05):
                 continue
-            ath_d = ath + (dir_sign * vth_s * ((deg - 180.0) / 360.0) / hz_s if do_deskew else 0.0)
+            ath_d = ath + deskew_k * ((deg - 180.0) / 360.0)
             cd, sd = math.cos(ath_d), math.sin(ath_d)
-            tx_d, ty_d = ax + cd * lx_off - sd * ly_off, ay + sd * lx_off + cd * ly_off
-            ang = ath_d + math.radians(deg)
+            tx_d, ty_d, ang = ax + cd * lx_off - sd * ly_off, ay + sd * lx_off + cd * ly_off, ath_d + math.radians(deg)
             scan_xy.append([round(tx_d + r * math.cos(ang), 3), round(ty_d + r * math.sin(ang), 3)])
         return scan_xy
 

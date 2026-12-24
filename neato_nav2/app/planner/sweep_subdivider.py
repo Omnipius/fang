@@ -92,6 +92,13 @@ def _structural_split_mask(stripe_cleanable: np.ndarray, leg_blocked: np.ndarray
     return out
 
 
+def _slice_split_score(prev_w: int, prev_n: int, w_cur: int, n_cur: int, min_dw: int):
+    if not (w_cur > 0 and prev_w > 0):
+        return None
+    dw, dn = abs(w_cur - prev_w), abs(n_cur - prev_n)
+    return (1000.0 * dn + dw) if (dn > 0 or dw >= max(min_dw, int(round(0.30 * max(w_cur, prev_w))))) else None
+
+
 def _find_critical_splits(mask: np.ndarray, axis: int, res: float) -> list:
     """Detect horizontal (axis=0) or vertical (axis=1) critical cut lines in mask."""
     arr = mask if axis == 0 else mask.T
@@ -106,10 +113,9 @@ def _find_critical_splits(mask: np.ndarray, axis: int, res: float) -> list:
     raw = []
     for k in range(lo + 1, hi + 1):
         w_cur, n_cur = _slice_stats_1d(arr[k], max_gap=max_gap)
-        if w_cur > 0 and prev_w > 0:
-            dw, dn = abs(w_cur - prev_w), abs(n_cur - prev_n)
-            if dn > 0 or dw >= max(min_dw, int(round(0.30 * max(w_cur, prev_w)))):
-                raw.append((1000.0 * dn + dw, k))
+        sc = _slice_split_score(prev_w, prev_n, w_cur, n_cur, min_dw)
+        if sc is not None:
+            raw.append((sc, k))
         prev_w, prev_n = w_cur, n_cur
     return _dedup_splits(raw, min_sep=min_sep, max_splits=4)
 
@@ -153,16 +159,18 @@ def _label_sliced_bands(mask: np.ndarray, splits: list, axis: int) -> tuple:
     return labels, comps
 
 
+def _bump_neighbor_label(labels: np.ndarray, counts: dict, nr: int, nc: int, self_id: int):
+    if 0 <= nr < labels.shape[0] and 0 <= nc < labels.shape[1]:
+        nl = int(labels[nr, nc])
+        if nl > 0 and nl != self_id:
+            counts[nl] = counts.get(nl, 0) + 1
+
+
 def _best_neighbor_label(labels: np.ndarray, pts: list, self_id: int) -> int:
-    h, w = labels.shape
     counts = {}
     for r, c in pts:
         for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nr, nc = r + dr, c + dc
-            if 0 <= nr < h and 0 <= nc < w:
-                nl = int(labels[nr, nc])
-                if nl > 0 and nl != self_id:
-                    counts[nl] = counts.get(nl, 0) + 1
+            _bump_neighbor_label(labels, counts, r + dr, c + dc, self_id)
     return max(counts, key=lambda key: counts[key]) if counts else 0
 
 
@@ -233,19 +241,25 @@ def _cached_stripes(sz: np.ndarray, sz_cache: dict, planner_args: tuple) -> dict
     return sz_cache[key]
 
 
+def _eval_axis_refinement(sz: np.ndarray, sm_sz: np.ndarray, base: dict, try_axis: int, max_parts: int, planner_args: tuple, sz_cache: dict):
+    res, lane_step = planner_args[5], planner_args[3]
+    parts = _partition_by_splits(sz, _find_critical_splits(sm_sz, try_axis, res), try_axis, lane_step, res)
+    if not (2 <= len(parts) <= max_parts):
+        return None
+    non_e = _collect_non_empty_subzones(parts, planner_args, sz_cache)
+    return parts if _split_improves_subzone(base, non_e) else None
+
+
 def _try_refine_subzone(sz: np.ndarray, axis: int, max_parts: int, planner_args: tuple, sz_cache: dict):
-    res, lane_step, leg_blocked, safe_walls = planner_args[5], planner_args[3], planner_args[9], planner_args[1]
+    res, leg_blocked, safe_walls = planner_args[5], planner_args[9], planner_args[1]
     if int(np.count_nonzero(sz)) * res * res < 0.70 or max_parts < 2:
         return None
     sm_sz = _structural_split_mask(sz, leg_blocked, safe_walls, res=res)
     base = _cached_stripes(sz, sz_cache, planner_args)
     for try_axis in (1 - axis, axis):
-        parts = _partition_by_splits(sz, _find_critical_splits(sm_sz, try_axis, res), try_axis, lane_step, res)
-        if not (2 <= len(parts) <= max_parts):
-            continue
-        non_e = [r for p in parts if (r := _cached_stripes(p, sz_cache, planner_args))["runs"]]
-        if _split_improves_subzone(base, non_e):
-            return parts
+        res_p = _eval_axis_refinement(sz, sm_sz, base, try_axis, max_parts, planner_args, sz_cache)
+        if res_p is not None:
+            return res_p
     return None
 
 
@@ -381,11 +395,15 @@ def _score_whole_candidate(whole: dict, stripe_cleanable, planner_args: tuple, e
     }
 
 
+def _whole_beats_best(viable: list, best: dict, whole_cand: dict, whole_cost: float) -> bool:
+    return best is not whole_cand and whole_cost - best["_cost"] < 0.5 and any(c is whole_cand for c in viable)
+
+
 def _select_best_partition(cands: list, whole_cand: dict, whole_cost: float) -> dict:
     max_cov = max(c["covered_cells"] for c in cands)
     viable = [c for c in cands if c["covered_cells"] >= 0.96 * max_cov]
     best = min(viable, key=lambda c: c["_cost"])
-    if any(c is whole_cand for c in viable) and best is not whole_cand and whole_cost - best["_cost"] < 0.5:
+    if _whole_beats_best(viable, best, whole_cand, whole_cost):
         best = whole_cand
     out = dict(best)
     out.pop("_cost", None)

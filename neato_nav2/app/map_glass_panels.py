@@ -111,18 +111,19 @@ def _panel_sample_bounds(k: int, a: int, b: int, mullions: list, pad: int) -> tu
     return s_a, s_b
 
 
+def _clamp_panel_floor_vis(fy: int, vis_v, r_lo: int, r_hi: int, a: int, b: int) -> int:
+    if vis_v is None:
+        return fy
+    vys = np.nonzero(vis_v[r_lo : r_hi + 1, a:b])[0]
+    return min(fy, int(r_lo + vys.min())) if len(vys) else fy
+
+
 def _panel_floor_row(co_max: list, c0: int, s_a: int, s_b: int, a: int, b: int, vis_v, r_lo: int, r_hi: int, r_ref: int, res: float):
     vals = [co_max[c - c0] for c in range(s_a, s_b) if 0 <= c - c0 < len(co_max) and co_max[c - c0] > 0]
     if len(vals) < max(5, int(round(0.10 / res))):
         return None
-    fy = int(math.floor(float(np.median(vals)))) + 1
-    if vis_v is not None:
-        vys = np.nonzero(vis_v[r_lo : r_hi + 1, a:b])[0]
-        if len(vys):
-            fy = min(fy, int(r_lo + vys.min()))
-    if abs(fy - r_ref) > max(4, int(round(0.08 / res))):
-        return None
-    return fy
+    fy = _clamp_panel_floor_vis(int(math.floor(float(np.median(vals)))) + 1, vis_v, r_lo, r_hi, a, b)
+    return None if abs(fy - r_ref) > max(4, int(round(0.08 / res))) else fy
 
 
 def _panel_spans_ok(p_ranges: list, res: float) -> bool:
@@ -185,6 +186,19 @@ def _align_span_view(fe: np.ndarray, co_v: np.ndarray, vis_v, occ_v: np.ndarray,
     return True
 
 
+def _align_glass_rotation(floor_env, pruned_out, close_occ, visited_mask, occ, rot: int, res: float) -> bool:
+    po_r = np.rot90(pruned_out, rot)
+    big = _large_bleed_mask(po_r, res)
+    if not np.any(big):
+        return False
+    fe_r, co_r, occ_r = np.rot90(floor_env, rot), np.rot90(close_occ, rot), np.rot90(occ, rot)
+    vis_r = np.rot90(visited_mask, rot) if visited_mask is not None else None
+    changed = False
+    for sp in _bleed_backed_spans(fe_r, big, res):
+        changed |= _align_span_view(fe_r, co_r, vis_r, occ_r, sp, res)
+    return changed
+
+
 def align_glass_door_panels(
     floor_env: np.ndarray,
     pruned_out: np.ndarray,
@@ -196,17 +210,7 @@ def align_glass_door_panels(
     """Align stepped multi-pane glass doors across all 4 cardinal sides using ray-bleed and close hits."""
     if close_occ is None or not np.any(pruned_out) or not np.any(close_occ):
         return False
-    res = max(0.01, float(resolution))
-    changed = False
+    res, changed = max(0.01, float(resolution)), False
     for rot in range(4):
-        fe_r = np.rot90(floor_env, rot)
-        po_r = np.rot90(pruned_out, rot)
-        co_r = np.rot90(close_occ, rot)
-        vis_r = np.rot90(visited_mask, rot) if visited_mask is not None else None
-        occ_r = np.rot90(occ, rot)
-        big = _large_bleed_mask(po_r, res)
-        if not np.any(big):
-            continue
-        for sp in _bleed_backed_spans(fe_r, big, res):
-            changed |= _align_span_view(fe_r, co_r, vis_r, occ_r, sp, res)
+        changed |= _align_glass_rotation(floor_env, pruned_out, close_occ, visited_mask, occ, rot, res)
     return changed

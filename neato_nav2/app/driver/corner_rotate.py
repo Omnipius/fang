@@ -82,6 +82,13 @@ class CornerRotateMixin:
         ab = self._abort_status()
         return (None, ab) if ab is not None else (self._send_rotate_and_wait(tyaw, 12.0), None)
 
+    def _send_rotate_uart_retry(self, tyaw: float, timeout_s: float, tag: str) -> str:
+        st = self._send_rotate_and_wait(tyaw, timeout_s)
+        if st == "uart_recovered":
+            self.get_logger().info(f"[TURN_UART_RETRY] {tag}")
+            st = self._send_rotate_and_wait(tyaw, timeout_s)
+        return st
+
     def _post_turn_trim(self, tyaw: float):
         time.sleep(0.15)
         self._stationary_pose_fix("post_turn")
@@ -90,18 +97,13 @@ class CornerRotateMixin:
             return ab
         post_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
         is_clean = getattr(self, "motion_profile", "") == "clean"
-        trim_tol_deg = 4.5 if is_clean else 2.5
-        if abs(post_err) <= math.radians(trim_tol_deg):
+        if abs(post_err) <= math.radians(4.5 if is_clean else 2.5):
             return None
         self.get_logger().info(f"[TURN_TRIM] post_err={math.degrees(post_err):+.1f}deg -> fine rotate to {math.degrees(tyaw):+.1f}deg")
-        st_t = self._send_rotate_and_wait(tyaw, 5.0)
-        if st_t == "uart_recovered":
-            self.get_logger().info("[TURN_UART_RETRY] Re-issuing fine trim after UART recovery")
-            st_t = self._send_rotate_and_wait(tyaw, 5.0)
+        st_t = self._send_rotate_uart_retry(tyaw, 5.0, "Re-issuing fine trim after UART recovery")
         if st_t in ("cancelled", "fault", "bumper", "stalled", "timeout"):
             return {"success": False, "status": st_t}
-        skip_post_trim_deg = 6.0 if is_clean else 4.0
-        if abs(post_err) > math.radians(skip_post_trim_deg):
+        if abs(post_err) > math.radians(6.0 if is_clean else 4.0):
             time.sleep(0.12)
             self._stationary_pose_fix("post_trim")
         return None
@@ -127,17 +129,16 @@ class CornerRotateMixin:
         if wait_scan and not self._can_skip_pre_turn_fix():
             self._stationary_pose_fix("pre_turn")
 
+    def _yaw_far(self, tyaw: float) -> bool:
+        return abs(wrap_angle(tyaw - float(self.amcl_pose[2]))) > math.radians(15.0)
+
     def _run_rotate_with_retries(self, tyaw: float):
-        st_r = self._send_rotate_and_wait(tyaw, 12.0)
-        if st_r == "uart_recovered":
-            self.get_logger().info("[TURN_UART_RETRY] Re-issuing rotate after UART recovery")
-            st_r = self._send_rotate_and_wait(tyaw, 12.0)
-        far = lambda: abs(wrap_angle(tyaw - float(self.amcl_pose[2]))) > math.radians(15.0)
-        if st_r in ("bumper", "stalled", "timeout") and far():
+        st_r = self._send_rotate_uart_retry(tyaw, 12.0, "Re-issuing rotate after UART recovery")
+        if st_r in ("bumper", "stalled", "timeout") and self._yaw_far(tyaw):
             st_r, ab = self._retry_rotate_after_bump(tyaw, st_r, 1, False, 0.090, 3.5, "turn_retry")
             if ab is not None:
                 return None, ab
-            if st_r == "bumper" and far():
+            if st_r == "bumper" and self._yaw_far(tyaw):
                 st_r, ab = self._retry_rotate_after_bump(tyaw, st_r, 2, True, 0.150, 4.0, "turn_retry2")
                 if ab is not None:
                     return None, ab

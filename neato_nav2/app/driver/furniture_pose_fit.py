@@ -43,6 +43,16 @@ def _outline_leg_corners(item) -> list:
     return out
 
 
+def _project_nonwall_hit(tx: float, ty: float, rth: float, deg: int, rng, struct_dmap, smap: dict):
+    r = _valid_range(rng, 0.16, 3.5)
+    if r is None:
+        return None
+    ang = rth + math.radians(deg)
+    hx, hy = tx + r * math.cos(ang), ty + r * math.sin(ang)
+    wd = _wall_dist_at(hx, hy, struct_dmap, smap)
+    return (hx, hy) if (wd is not None and wd >= 0.08) else None
+
+
 def extract_nonwall_lidar_hits(
     rx: float, ry: float, rth: float, lx_off: float, ly_off: float,
     ranges: list, struct_dmap, smap: dict,
@@ -52,16 +62,7 @@ def extract_nonwall_lidar_hits(
         return np.zeros((0, 2), dtype=np.float64)
     ca, sa = math.cos(rth), math.sin(rth)
     tx, ty = rx + ca * lx_off - sa * ly_off, ry + sa * lx_off + ca * ly_off
-    hits = []
-    for deg, rng in enumerate(ranges):
-        r = _valid_range(rng, 0.16, 3.5)
-        if r is None:
-            continue
-        ang = rth + math.radians(deg)
-        hx, hy = tx + r * math.cos(ang), ty + r * math.sin(ang)
-        wd = _wall_dist_at(hx, hy, struct_dmap, smap)
-        if wd is not None and wd >= 0.08:
-            hits.append((hx, hy))
+    hits = [h for deg, rng in enumerate(ranges) if (h := _project_nonwall_hit(tx, ty, rth, deg, rng, struct_dmap, smap)) is not None]
     return np.array(hits, dtype=np.float64) if hits else np.zeros((0, 2), dtype=np.float64)
 
 
@@ -181,6 +182,13 @@ def _has_sufficient_leg_hits(n_corners: int, other_hits: int, distinct_hits: int
     return (other_hits >= 2 or old_pivot_clr) if n_corners >= 4 else True
 
 
+def _rigid_shift_ok(new_corners: list, corners: list, dyaw_deg: float, other_hits: int, distinct_hits: int, old_pivot_clr: bool) -> bool:
+    max_shift = max(math.hypot(n[0] - o[0], n[1] - o[1]) for n, o in zip(new_corners, corners))
+    if max_shift < 0.035 and abs(dyaw_deg) < 4.0:
+        return False
+    return _has_sufficient_leg_hits(len(corners), other_hits, distinct_hits, old_pivot_clr)
+
+
 def _evaluate_rigid_candidate(
     idx: int, item: dict, corners: list, pivot_idx: int, cx: float, cy: float,
     rx: float, ry: float, rth: float, lx_off: float, ly_off: float, ranges: list,
@@ -192,10 +200,9 @@ def _evaluate_rigid_candidate(
     if found is None:
         return None
     prox_score, other_hits, distinct_hits, new_corners, dyaw_deg = found
-    max_shift = max(math.hypot(n[0] - o[0], n[1] - o[1]) for n, o in zip(new_corners, corners))
     px, py = corners[pivot_idx]
     old_pivot_clr = ray_clear_fn(rx, ry, rth, lx_off, ly_off, ranges, px, py)
-    if (max_shift < 0.035 and abs(dyaw_deg) < 4.0) or not _has_sufficient_leg_hits(len(corners), other_hits, distinct_hits, old_pivot_clr):
+    if not _rigid_shift_ok(new_corners, corners, dyaw_deg, other_hits, distinct_hits, old_pivot_clr):
         return None
     if _any_pred_leg_cleared(new_corners, pivot_idx, rx, ry, rth, lx_off, ly_off, ranges, ray_clear_fn):
         return None
@@ -203,9 +210,11 @@ def _evaluate_rigid_candidate(
         prox_score, corners, new_corners, pivot_idx, rx, ry, rth, lx_off, ly_off, ranges,
         nonwall_hits, other_legs_arr, struct_dmap, smap, old_pivot_clr, hit_near_fn, ray_clear_fn,
     )
-    if margin < 0.55:
-        return None
-    return _build_rigid_result(idx, item, corners, new_corners, dyaw_deg, other_hits, margin)
+    return _build_rigid_result(idx, item, corners, new_corners, dyaw_deg, other_hits, margin) if margin >= 0.55 else None
+
+
+def _better_rigid_cand(best, cand):
+    return cand if (cand is not None and (best is None or cand["margin"] > best["margin"])) else best
 
 
 def _best_outline_fit(
@@ -226,8 +235,7 @@ def _best_outline_fit(
             rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, outlines, struct_dmap, smap,
             hit_near_fn, ray_clear_fn,
         )
-        if cand is not None and (best is None or cand["margin"] > best["margin"]):
-            best = cand
+        best = _better_rigid_cand(best, cand)
     return best
 
 

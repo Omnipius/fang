@@ -116,17 +116,24 @@ def _refresh_after_map_change(mgr):
         mgr.stop_stack()
 
 
+def _ensure_raw_map_src():
+    src_path = MAP_RAW_PGM if os.path.exists(MAP_RAW_PGM) else MAP_PGM
+    if not os.path.exists(src_path):
+        return None
+    if not os.path.exists(MAP_RAW_PGM) and os.path.exists(MAP_PGM):
+        _copy_map_atomic(MAP_PGM, MAP_RAW_PGM)
+    return src_path
+
+
 def _do_map_clean(mgr) -> dict:
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
         return {"success": False, "message": "Another mapping operation is already in progress"}
     try:
+        src_path = _ensure_raw_map_src()
+        if src_path is None:
+            return {"success": False, "message": "No map file found"}
         res_m = float(mgr.meta.get("resolution", 0.05))
         ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
-        src_path = MAP_RAW_PGM if os.path.exists(MAP_RAW_PGM) else MAP_PGM
-        if not os.path.exists(src_path):
-            return {"success": False, "message": "No map file found"}
-        if not os.path.exists(MAP_RAW_PGM) and os.path.exists(MAP_PGM):
-            _copy_map_atomic(MAP_PGM, MAP_RAW_PGM)
         with Image.open(src_path) as im:
             raw_arr = np.array(im.convert("L"), dtype=np.uint8)
         maps_dir = os.path.dirname(MAP_PGM)
@@ -218,11 +225,12 @@ def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
     return {"success": True, "remaining": len(new_feats)}
 
 
+def _should_use_live_map(layer: str, stack_mode: str) -> bool:
+    return (layer == "slam" and stack_mode in ("mapping", "remap")) or (layer == "composite" and stack_mode == "mapping")
+
+
 def _map_png_response_sync(mgr, layer: str, show_lidar: bool, show_ir: bool, layer_flags: dict = None):
-    use_live = (layer == "slam" and mgr.stack_mode in ("mapping", "remap")) or (
-        layer == "composite" and mgr.stack_mode == "mapping"
-    )
-    live_png = mgr.get_live_map_png() if use_live else None
+    live_png = mgr.get_live_map_png() if _should_use_live_map(layer, mgr.stack_mode) else None
     if layer == "slam":
         return live_png, (200 if live_png is not None else 404)
     body = live_png if live_png is not None else _render_static_map_png(layer, mgr.meta, show_lidar, show_ir, layer_flags=layer_flags)
@@ -240,6 +248,10 @@ def _parse_lane_spacing_opt(data: dict):
     return (ls, None) if (math.isfinite(ls) and 0.15 <= ls <= 1.50) else (None, "lane_spacing_m must be between 0.15 and 1.50")
 
 
+def _invalid_zone_ids(zone_ids) -> bool:
+    return zone_ids is not None and (not isinstance(zone_ids, list) or len(zone_ids) == 0)
+
+
 def _validate_quiet_remap_req(mission, data: dict):
     if not isinstance(data, dict):
         return None, "Request body must be a JSON object"
@@ -247,7 +259,7 @@ def _validate_quiet_remap_req(mission, data: dict):
     if ms_state in ("running", "recharging", "stopping"):
         return None, f"Cannot start quiet remap while mission is {ms_state}"
     zone_ids = data.get("zone_ids")
-    if zone_ids is not None and (not isinstance(zone_ids, list) or len(zone_ids) == 0):
+    if _invalid_zone_ids(zone_ids):
         return None, "zone_ids must be a non-empty list when provided"
     lane_spacing_m, err = _parse_lane_spacing_opt(data)
     if err is not None:

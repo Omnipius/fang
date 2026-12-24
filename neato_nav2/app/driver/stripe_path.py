@@ -76,28 +76,34 @@ class StripePathMixin:
         return self._densify_path(sampled, max_step=0.15, max_pts=90)
 
     @staticmethod
-    def _densify_path(pts: list, max_step: float = 0.15, max_pts: int = 90) -> list:
+    def _cap_path_pts(out: list, max_pts: int) -> list:
+        if len(out) <= max_pts:
+            return out
+        stride = int(math.ceil((len(out) - 1) / float(max(1, max_pts - 2))))
+        trimmed = out[:-1:stride]
+        if trimmed[-1] != out[-1]:
+            trimmed.append(out[-1])
+        return trimmed[:max_pts]
+
+    @staticmethod
+    def _append_dense_seg(out: list, bx: float, by: float, step: float):
+        ax, ay = out[-1]
+        seg = math.hypot(bx - ax, by - ay)
+        if seg > step:
+            n = int(math.ceil(seg / step))
+            out.extend((ax + (k / float(n)) * (bx - ax), ay + (k / float(n)) * (by - ay)) for k in range(1, n))
+        if math.hypot(bx - out[-1][0], by - out[-1][1]) > 1e-4:
+            out.append((bx, by))
+
+    @classmethod
+    def _densify_path(cls, pts: list, max_step: float = 0.15, max_pts: int = 90) -> list:
         """Subdivide path segments so adjacent waypoints never exceed max_step (within max_pts cap)."""
         if len(pts) < 2:
             return list(pts)
-        out = [(float(pts[0][0]), float(pts[0][1]))]
-        step = max(0.05, float(max_step))
+        out, step = [(float(pts[0][0]), float(pts[0][1]))], max(0.05, float(max_step))
         for bx, by in pts[1:]:
-            ax, ay = out[-1]
-            bx, by = float(bx), float(by)
-            seg = math.hypot(bx - ax, by - ay)
-            if seg > step:
-                n = int(math.ceil(seg / step))
-                out.extend((ax + (k / float(n)) * (bx - ax), ay + (k / float(n)) * (by - ay)) for k in range(1, n))
-            if math.hypot(bx - out[-1][0], by - out[-1][1]) > 1e-4:
-                out.append((bx, by))
-        if len(out) > max_pts:
-            stride = int(math.ceil((len(out) - 1) / float(max(1, max_pts - 2))))
-            trimmed = out[:-1:stride]
-            if trimmed[-1] != out[-1]:
-                trimmed.append(out[-1])
-            out = trimmed[:max_pts]
-        return out
+            cls._append_dense_seg(out, float(bx), float(by), step)
+        return cls._cap_path_pts(out, max_pts)
 
     @staticmethod
     def _point_to_polyline_dist(rx: float, ry: float, pts: list) -> float:
@@ -130,16 +136,19 @@ class StripePathMixin:
         self._keepout_mask_cache = (arr, res, ox, oy, h, w)
         self._keepout_mask_mtime = mt
 
+    def _ensure_keepout_cache(self, yaml_p: str, pgm_p: str):
+        mt = os.path.getmtime(pgm_p)
+        if self._keepout_mask_cache is None or mt != self._keepout_mask_mtime:
+            self._load_keepout_mask_cache(yaml_p, pgm_p, mt)
+        return self._keepout_mask_cache
+
     def _is_world_keepout(self, x: float, y: float) -> bool:
         """Return True if world point (x, y) falls inside an enabled keepout zone."""
         yaml_p, pgm_p = "/data/maps/keepout_mask.yaml", "/data/maps/keepout_mask.pgm"
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return False
         try:
-            mt = os.path.getmtime(pgm_p)
-            if self._keepout_mask_cache is None or mt != self._keepout_mask_mtime:
-                self._load_keepout_mask_cache(yaml_p, pgm_p, mt)
-            arr, res, ox, oy, h, w = self._keepout_mask_cache
+            arr, res, ox, oy, h, w = self._ensure_keepout_cache(yaml_p, pgm_p)
             col, row = int(round((x - ox) / res)), int(round((h - 1) - (y - oy) / res))
             return True if not (0 <= row < h and 0 <= col < w) else (int(arr[row, col]) < 200)
         except Exception:
@@ -339,16 +348,18 @@ class StripePathMixin:
         vals = [self.last_ranges[d % 360] for d in range(-18, 19) if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14]
         return min(vals) if vals else 9.9
 
+    def _is_start_tight(self, rob_clr: float, goal_clr: float, goal_live_obs: bool, fwd_min: float, bumped_front: bool) -> bool:
+        start_trapped = (not goal_live_obs) and goal_clr >= 0.22 and rob_clr < 0.35
+        return rob_clr < 0.26 or fwd_min < 0.28 or bumped_front or start_trapped
+
     def _recovery_context(self, x: float, y: float, allow_goal_nudge: bool) -> dict:
         rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
         rob_clr, _ = self._point_live_clearance(rx, ry)
         goal_clr, goal_live_obs = self._point_live_clearance(x, y)
         fwd_min = self._recovery_front_min()
         bumped_front = bool(int(getattr(self, "last_bump_event_mask", 0)) & 15)
-        start_trapped = (not goal_live_obs) and goal_clr >= 0.22 and rob_clr < 0.35
-        tight = rob_clr < 0.26 or fwd_min < 0.28 or bumped_front or start_trapped
-        nudged_early = allow_goal_nudge and (goal_clr < 0.14 or goal_live_obs)
-        return {"rx": rx, "ry": ry, "fwd_min": fwd_min, "bumped_front": bumped_front, "tight": tight, "nudged_early": nudged_early}
+        tight = self._is_start_tight(rob_clr, goal_clr, goal_live_obs, fwd_min, bumped_front)
+        return {"rx": rx, "ry": ry, "fwd_min": fwd_min, "bumped_front": bumped_front, "tight": tight, "nudged_early": allow_goal_nudge and (goal_clr < 0.14 or goal_live_obs)}
 
     def _plan_recovery_tiers(self, x: float, y: float, yaw: float, allow_goal_nudge: bool) -> list:
         rc = self._recovery_context(x, y, allow_goal_nudge)
@@ -366,20 +377,24 @@ class StripePathMixin:
                 return pts
         return []
 
+    def _try_direct_plan(self, x: float, y: float, yaw: float):
+        pts = self._compute_global_path(x, y, yaw)
+        return (True, pts) if (pts or self._plan_aborted()) else (False, [])
+
     def _plan_with_recovery(self, x: float, y: float, yaw: float, allow_goal_nudge: bool = True) -> list:
         """Tiered global planner: direct -> clear costmaps -> local relocalize -> escape -> spin -> nudge."""
-        pts = self._compute_global_path(x, y, yaw)
-        if pts or self._plan_aborted():
+        done, pts = self._try_direct_plan(x, y, yaw)
+        if done:
             return pts
         self.get_logger().info("Plan recovery tier 1: clearing costmaps & refreshing scan")
         self._clear_costmaps(keep_bumpers=True, drop_nearby_confirmed_m=0.0)
         self._wait_fresh_scan(timeout=2.5)
-        pts = self._compute_global_path(x, y, yaw)
-        if pts or self._plan_aborted():
+        done, pts = self._try_direct_plan(x, y, yaw)
+        if done:
             return pts
         if self._auto_relocalize_if_drifted(force_global=False).get("reseeded"):
-            pts = self._compute_global_path(x, y, yaw)
-            if pts or self._plan_aborted():
+            done, pts = self._try_direct_plan(x, y, yaw)
+            if done:
                 return pts
         return self._plan_recovery_tiers(x, y, yaw, allow_goal_nudge)
 

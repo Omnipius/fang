@@ -25,9 +25,13 @@ def _goal_seg_covered(tracker, px: float, py: float, gx: float, gy: float, dist_
     return bool(dist_goal <= 0.14 and hasattr(tracker, "is_short_segment_cleaned") and tracker.is_short_segment_cleaned(px, py, gx, gy, min_ratio=0.90))
 
 
+def _valid_goal_pose(tracker, pose, goal_xy) -> bool:
+    return tracker is not None and bool(pose) and len(pose) >= 2 and goal_xy is not None
+
+
 def stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=None) -> bool:
     """True when robot is close to a clean-stripe goal that is already covered or crossed."""
-    if tracker is None or not pose or len(pose) < 2 or goal_xy is None:
+    if not _valid_goal_pose(tracker, pose, goal_xy):
         return False
     px, py, gx, gy = float(pose[0]), float(pose[1]), float(goal_xy[0]), float(goal_xy[1])
     pth = float(pose[2]) if len(pose) >= 3 else None
@@ -120,10 +124,15 @@ def _eco_streak_ready(runner, px: float, py: float, now_m: float) -> bool:
     return (now_m - runner._cleaned_streak_ts) >= 4.0 and math.hypot(px - runner._cleaned_streak_xy[0], py - runner._cleaned_streak_xy[1]) >= 0.50
 
 
-def _check_eco_turn_off(runner, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool):
+def _long_cleaned_span(tracker, px: float, py: float, pth: float, goal_xy) -> bool:
     dist_goal = math.hypot(goal_xy[0] - px, goal_xy[1] - py) if goal_xy else 9.9
-    cleaned_span = tracker.cleaned_run_ahead_m(px, py, pth, max_m=2.0, goal_xy=goal_xy) if dist_goal >= 1.60 else 0.0
-    if cleaned_span < 1.60 or dist_goal < 1.60:
+    if dist_goal < 1.60:
+        return False
+    return tracker.cleaned_run_ahead_m(px, py, pth, max_m=2.0, goal_xy=goal_xy) >= 1.60
+
+
+def _check_eco_turn_off(runner, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool):
+    if not _long_cleaned_span(tracker, px, py, pth, goal_xy):
         runner._reset_cleaned_streak()
         return
     now_m = time.monotonic()

@@ -53,14 +53,16 @@ def _gap_bucket_stats(vals: list) -> dict:
     }
 
 
+def _grade_within(stops_per_min: float, stopped_pct: float, accel_rms: float, limits: tuple) -> bool:
+    return stops_per_min <= limits[0] and stopped_pct <= limits[1] and accel_rms <= limits[2]
+
+
 def _smoothness_grade(active_s: float, stops_per_min: float, stopped_pct: float, accel_rms: float) -> str:
     if active_s < 1.0:
         return "NO_DATA"
-    if stops_per_min <= 2.0 and stopped_pct <= 15.0 and accel_rms <= 0.18:
+    if _grade_within(stops_per_min, stopped_pct, accel_rms, (2.0, 15.0, 0.18)):
         return "SMOOTH"
-    if stops_per_min <= 6.0 and stopped_pct <= 35.0 and accel_rms <= 0.32:
-        return "MODERATE"
-    return "JERKY"
+    return "MODERATE" if _grade_within(stops_per_min, stopped_pct, accel_rms, (6.0, 35.0, 0.32)) else "JERKY"
 
 
 def format_segment_log(metrics: dict) -> str:
@@ -106,9 +108,13 @@ def _sector_summary(vals: list) -> dict:
 def _round_min_or_none(vals: list):
     return round(min(vals), 3) if vals else None
 
+def _valid_scan_ranges(ranges) -> bool:
+    return bool(ranges) and len(ranges) >= 360
+
+
 def summarize_scan(ranges: list) -> dict:
     """Compute 4-quadrant min distances and 30-degree sector stats from a 360-ray scan."""
-    if not ranges or len(ranges) < 360:
+    if not _valid_scan_ranges(ranges):
         return {"quads": {"fwd": None, "left": None, "rear": None, "right": None}, "sectors_30deg": {}}
     quads = {"fwd": [], "left": [], "rear": [], "right": []}
     sectors = {d: [] for d in range(0, 360, 30)}
@@ -308,6 +314,17 @@ class MotionQualityTracker:
         seg["last_odom"] = cur_xy
         _update_stop_counter(seg, esp_mode, vx, vth, t)
 
+    @staticmethod
+    def _pose3(amcl_pose) -> list:
+        if amcl_pose and len(amcl_pose) >= 3:
+            return [round(float(amcl_pose[i]), 3) for i in range(3)]
+        return [0.0, 0.0, 0.0]
+
+    def _step_dt(self, t: float) -> float:
+        raw_dt = (t - self._last_t) if (self._last_t is not None and t > self._last_t) else 0.10
+        self._last_t = t
+        return max(0.02, min(1.0, raw_dt))
+
     def record_telemetry(
         self, odom_x: float, odom_y: float, odom_th: float, amcl_pose: list,
         vx: float, vth: float, bmask: int, wheel_drops: bool, esp_mode: int,
@@ -315,11 +332,9 @@ class MotionQualityTracker:
         now_t: float = None, lds_wall_gap_mm: float = -1.0,
     ):
         t = float(now_t) if now_t is not None else time.monotonic()
-        pose = [round(float(amcl_pose[i]), 3) for i in range(3)] if (amcl_pose and len(amcl_pose) >= 3) else [0.0, 0.0, 0.0]
+        pose = self._pose3(amcl_pose)
         with self.lock:
-            raw_dt = (t - self._last_t) if (self._last_t is not None and t > self._last_t) else 0.10
-            self._last_t = t
-            row = self._build_telemetry_row(t, max(0.02, min(1.0, raw_dt)), esp_mode, pose, odom_x, odom_y, odom_th, vx, vth, wall_sensor_mm, lds_wall_gap_mm, bmask, wheel_drops, vac_rpm, brush_rpm, lds_hz)
+            row = self._build_telemetry_row(t, self._step_dt(t), esp_mode, pose, odom_x, odom_y, odom_th, vx, vth, wall_sensor_mm, lds_wall_gap_mm, bmask, wheel_drops, vac_rpm, brush_rpm, lds_hz)
             self.telemetry.append(row)
             if self.active is not None:
                 self._advance_seg_telemetry(self.active, row, (float(odom_x), float(odom_y)), esp_mode, vx, vth, t)

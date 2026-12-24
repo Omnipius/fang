@@ -120,17 +120,21 @@ class StripeRejoinMixin:
         return cand, False
 
     @staticmethod
-    def _edge_end_offset_pt(ctx: dict, d0: float):
+    def _smap_rc(smap: dict, wx: float, wy: float) -> tuple:
+        res = smap["res"]
+        return int(round((smap["h"] - 1) - (wy - smap["oy"]) / res)), int(round((wx - smap["ox"]) / res))
+
+    @classmethod
+    def _edge_end_offset_pt(cls, ctx: dict, d0: float):
         if d0 < -0.05:
             return None
         smap = ctx["smap"]
-        dmap, free, res = smap["dist_map"], smap["free"], smap["res"]
-        ox, oy, h, w = smap["ox"], smap["oy"], smap["h"], smap["w"]
+        dmap, free, h, w = smap["dist_map"], smap["free"], smap["h"], smap["w"]
         end_x, end_y = ctx["gx"] + (ctx["rx"] - ctx["px"]), ctx["gy"] + (ctx["ry"] - ctx["py"])
-        ec, er = int(round((end_x - ox) / res)), int(round((h - 1) - (end_y - oy) / res))
-        gc, gr = int(round((ctx["gx"] - ox) / res)), int(round((h - 1) - (ctx["gy"] - oy) / res))
-        if not (0 <= er < h and 0 <= ec < w) or not free[er, ec]:
+        er, ec = cls._smap_rc(smap, end_x, end_y)
+        if not (0 <= er < h and 0 <= ec < w and free[er, ec]):
             return None
+        gr, gc = cls._smap_rc(smap, ctx["gx"], ctx["gy"])
         g_dist = float(dmap[gr, gc]) if (0 <= gr < h and 0 <= gc < w) else 0.18
         return None if float(dmap[er, ec]) < (g_dist - 0.02) else (end_x, end_y)
 
@@ -186,6 +190,13 @@ class StripeRejoinMixin:
         mid = [(ctx["sx"] + rejoin_s * ctx["ux"], ctx["sy"] + rejoin_s * ctx["uy"])] if (ctx["cte"] >= 0.04 and (ctx["seg_len"] - rejoin_s) > 0.05) else []
         return [(ctx["rx"], ctx["ry"])] + mid + [(ctx["gx"], ctx["gy"])]
 
+    def _finalize_stripe_line(self, ctx: dict, hold_offset_m: float, lateral_shift_m: float) -> list:
+        if hold_offset_m > 0.0:
+            cand, already_dense = self._build_hold_offset_cand(ctx, hold_offset_m, lateral_shift_m)
+            return cand if already_dense else self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)
+        cand = self._build_edge_rejoin_cand(ctx) if self.motion_profile == "edge" else self._build_clean_rejoin_cand(ctx)
+        return self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)
+
     def _build_stripe_line_path(
         self, line_start: tuple, goal_xy: tuple, hold_offset_m: float = 0.0, lateral_shift_m: float = 0.0,
         via_points: list = None, min_wall_d: float = None, live_obs_clearance_m: float = 0.0,
@@ -196,8 +207,4 @@ class StripeRejoinMixin:
             return []
         if via_points and hold_offset_m <= 0.0 and (via_dense := self._try_via_rejoin(ctx, via_points)):
             return via_dense
-        if hold_offset_m > 0.0:
-            cand, already_dense = self._build_hold_offset_cand(ctx, hold_offset_m, lateral_shift_m)
-            return cand if already_dense else self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)
-        cand = self._build_edge_rejoin_cand(ctx) if self.motion_profile == "edge" else self._build_clean_rejoin_cand(ctx)
-        return self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)
+        return self._finalize_stripe_line(ctx, hold_offset_m, lateral_shift_m)
