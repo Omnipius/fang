@@ -10,6 +10,18 @@ import threading
 import time
 
 from ha_supervisor import supervisor_request
+from kinematics_calibrator_helpers import (
+    coerce_value,
+    drain_socket_once,
+    lds_tuple_valid,
+    mirror_json_atomic,
+    parse_kv_entry,
+    read_wall_sensor_sample,
+    recv_chunk_into,
+    safe_send_close_cmd,
+    try_connect_once,
+    try_load_json_file,
+)
 from spin_solver import (
     _best_fit_transform_2d,
     _estimate_normals_per_scan,
@@ -77,16 +89,12 @@ SENSOR_FLAGS = (
 
 
 def _coerce_value(val, default_val):
-    if isinstance(default_val, bool):
-        return bool(val)
-    if isinstance(default_val, float):
-        try:
-            return float(val)
-        except (TypeError, ValueError):
-            return default_val
-    if isinstance(default_val, str):
-        return str(val)
-    return default_val
+    return coerce_value(val, default_val)
+
+
+def _apply_norm_field(out: dict, raw: dict, k: str, default_val):
+    if k in raw and raw[k] is not None:
+        out[k] = _coerce_value(raw[k], default_val)
 
 
 def _normalize_kinematics(raw: dict | None) -> dict:
@@ -94,22 +102,15 @@ def _normalize_kinematics(raw: dict | None) -> dict:
     if not isinstance(raw, dict):
         return out
     for k, default_val in DEFAULT_KINEMATICS.items():
-        if k in raw and raw[k] is not None:
-            out[k] = _coerce_value(raw[k], default_val)
+        _apply_norm_field(out, raw, k, default_val)
     return out
 
 
 def load_kinematics(path: str = KINEMATICS_PATH) -> dict:
     """Load persisted robot kinematics JSON, falling back to Botvac D3 defaults."""
-    for candidate in (path, MIRROR_KINEMATICS_PATH):
-        if candidate and os.path.isfile(candidate):
-            try:
-                with open(candidate, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                return _normalize_kinematics(data)
-            except Exception:
-                pass
-    return dict(DEFAULT_KINEMATICS)
+    loaded = (try_load_json_file(c) for c in (path, MIRROR_KINEMATICS_PATH))
+    hit = next((d for d in loaded if d is not None), None)
+    return _normalize_kinematics(hit) if hit is not None else dict(DEFAULT_KINEMATICS)
 
 
 def save_kinematics(data: dict, path: str = KINEMATICS_PATH, mirror_path: str = MIRROR_KINEMATICS_PATH) -> dict:
@@ -121,13 +122,7 @@ def save_kinematics(data: dict, path: str = KINEMATICS_PATH, mirror_path: str = 
         json.dump(norm, f, indent=2)
     os.replace(tmp_p, path)
     if mirror_path and os.path.isdir(os.path.dirname(mirror_path)):
-        try:
-            mtmp = f"{mirror_path}.tmp.{os.getpid()}"
-            with open(mtmp, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(norm, f, indent=2)
-            os.replace(mtmp, mirror_path)
-        except Exception:
-            pass
+        mirror_json_atomic(mirror_path, norm)
     return norm
 
 
@@ -164,34 +159,30 @@ def format_cpp_snippet(k: dict) -> str:
 def _parse_kv(text: str) -> dict:
     out = {}
     for line in text.splitlines():
-        line = line.strip()
-        if "," not in line:
-            continue
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 3 and parts[1].lower() in ("mv", "mm", "degc", "ma", "pct", "v"):
-            out[parts[0]] = parts[-1]
-        elif len(parts) >= 2:
-            out[parts[0]] = parts[1]
+        parse_kv_entry(out, line)
     return out
 
 
-def _parse_lds_line(line: str):
-    parts = [p.strip() for p in line.split(",")]
+def _parse_lds_ints(parts: list):
     if len(parts) < 4 or not parts[0].isdigit():
         return None
     try:
-        deg, dist, intensity, err = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+        return int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
     except ValueError:
         return None
-    return [deg, dist, intensity] if (err == 0 and 140 <= dist <= 5000) else None
+
+
+def _parse_lds_line(line: str):
+    tup = _parse_lds_ints([p.strip() for p in line.split(",")])
+    if tup is None:
+        return None
+    deg, dist, intensity, err = tup
+    return [deg, dist, intensity] if lds_tuple_valid(err, dist) else None
 
 
 def _parse_lds(text: str) -> list:
-    pts = []
-    for line in text.splitlines():
-        if (pt := _parse_lds_line(line)) is not None:
-            pts.append(pt)
-    return pts
+    parsed = (_parse_lds_line(line) for line in text.splitlines())
+    return [pt for pt in parsed if pt is not None]
 
 
 class KinematicsCalibrator:
@@ -221,19 +212,16 @@ class KinematicsCalibrator:
             return
         supervisor_request("POST", f"/core/api/services/switch/{action}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
 
+    def _parse_kv_fn(self, text: str) -> dict:
+        return _parse_kv(text)
+
     def _recv_eom(self, sock: socket.socket, buf: bytearray, timeout: float = 4.0):
         deadline = time.monotonic() + timeout
         sock.settimeout(0.4)
-        while b"\x1a" not in buf:
-            if time.monotonic() > deadline:
-                raise TimeoutError("Timeout waiting for UART response")
-            try:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    raise ConnectionError("TCP connection closed by ESP32 bridge")
-                buf.extend(chunk)
-            except socket.timeout:
-                continue
+        while b"\x1a" not in buf and time.monotonic() <= deadline:
+            recv_chunk_into(sock, buf)
+        if b"\x1a" not in buf:
+            raise TimeoutError("Timeout waiting for UART response")
         idx = buf.index(b"\x1a")
         msg = bytes(buf[:idx]).decode("utf-8", errors="replace")
         del buf[: idx + 1]
@@ -245,21 +233,17 @@ class KinematicsCalibrator:
 
     def _drain_socket(self, sock: socket.socket):
         sock.settimeout(0.1)
-        while True:
-            try:
-                if not sock.recv(4096):
-                    break
-            except socket.timeout:
-                break
+        while drain_socket_once(sock):
+            pass
 
     def _wait_tcp_connect(self, timeout: float = 20.0) -> socket.socket:
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                return socket.create_connection((self.robot_host, self.robot_port), timeout=2.0)
-            except OSError:
-                time.sleep(0.4)
-        raise RuntimeError(f"Could not connect to {self.robot_host}:{self.robot_port}")
+        sock = None
+        while sock is None and time.monotonic() < deadline:
+            sock = try_connect_once(self.robot_host, self.robot_port)
+        if sock is None:
+            raise RuntimeError(f"Could not connect to {self.robot_host}:{self.robot_port}")
+        return sock
 
     def _connect_raw(self, with_lds: bool = True, with_motors: bool = False):
         self._ha_switch("turn_on")
@@ -286,8 +270,7 @@ class KinematicsCalibrator:
 
     def _send_close_cmds(self, sock, buf, cmds: list):
         for cmd in cmds:
-            try: self._send_cmd(sock, buf, cmd, timeout=2.0)
-            except Exception: pass
+            safe_send_close_cmd(self, sock, buf, cmd)
         try: sock.close()
         except Exception: pass
 
@@ -299,10 +282,11 @@ class KinematicsCalibrator:
 
     @staticmethod
     def _apply_rw_preview(cand: dict, rw):
-        if rw:
-            cand["wall_sensor_zero_mm"] = float(rw["wall_sensor_zero_mm"])
-            if "d_half_w_est_m" in rw:
-                cand["d_half_w"] = float(rw["d_half_w_est_m"])
+        if not rw:
+            return
+        cand["wall_sensor_zero_mm"] = float(rw["wall_sensor_zero_mm"])
+        if "d_half_w_est_m" in rw:
+            cand["d_half_w"] = float(rw["d_half_w_est_m"])
 
     @staticmethod
     def _apply_spin_preview(cand: dict, sp) -> float:
@@ -340,14 +324,14 @@ class KinematicsCalibrator:
             self.message = f"Running {step_name}..."
         threading.Thread(target=self._run_worker, args=(step_name,), daemon=True).start()
 
+    def _sample_right_wall_once(self, sock, buf):
+        val = read_wall_sensor_sample(self, sock, buf)
+        time.sleep(0.12)
+        return val
+
     def _capture_right_wall(self, sock, buf) -> tuple[dict, str]:
-        samples = []
-        for _ in range(5):
-            analog = _parse_kv(self._send_cmd(sock, buf, "GetAnalogSensors"))
-            val = analog.get("WallSensorInMM") or analog.get("WallSensor")
-            if val is not None:
-                samples.append(float(val))
-            time.sleep(0.12)
+        raw = [self._sample_right_wall_once(sock, buf) for _ in range(5)]
+        samples = [v for v in raw if v is not None]
         pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
         try:
             step_res = analyze_right_wall(samples, scan_pts=pts)
@@ -367,28 +351,27 @@ class KinematicsCalibrator:
         msg = f"Turret -> rear edge = {step_res['turret_to_rear_mm']:.1f} mm ({step_res['method']}, {step_res['n_rays']} rays)"
         return step_res, msg
 
+    def _capture_one_spin_step(self, sock, buf, step: int) -> dict:
+        dig = _parse_kv(self._send_cmd(sock, buf, "GetDigitalSensors"))
+        tripped = [k for k in SENSOR_FLAGS if dig.get(k, "0") == "1"]
+        if tripped:
+            raise RuntimeError(f"Aborted at step {step}: tripped {tripped}")
+        mot = _parse_kv(self._send_cmd(sock, buf, "GetMotors"))
+        item = {"step": step, "left_mm": int(mot.get("LeftWheel_PositionInMM", "0")), "right_mm": int(mot.get("RightWheel_PositionInMM", "0")), "scan": _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))}
+        with self.lock:
+            self.progress, self.message = step + 1, f"Spin capture {step + 1}/13 (L={item['left_mm']} R={item['right_mm']} mm)"
+        return item
+
+    def _advance_spin_if_more(self, sock, buf, step: int):
+        if step < 12:
+            self._send_cmd(sock, buf, "SetMotor LWheelDist -67 RWheelDist 67 Speed 55")
+            time.sleep(2.4)
+
     def _capture_spin_steps(self, sock, buf) -> list:
         steps_data = []
         for step in range(13):
-            dig = _parse_kv(self._send_cmd(sock, buf, "GetDigitalSensors"))
-            tripped = [k for k in SENSOR_FLAGS if dig.get(k, "0") == "1"]
-            if tripped:
-                raise RuntimeError(f"Aborted at step {step}: tripped {tripped}")
-            mot = _parse_kv(self._send_cmd(sock, buf, "GetMotors"))
-            pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
-            item = {
-                "step": step,
-                "left_mm": int(mot.get("LeftWheel_PositionInMM", "0")),
-                "right_mm": int(mot.get("RightWheel_PositionInMM", "0")),
-                "scan": pts,
-            }
-            steps_data.append(item)
-            with self.lock:
-                self.progress = step + 1
-                self.message = f"Spin capture {step + 1}/13 (L={item['left_mm']} R={item['right_mm']} mm)"
-            if step < 12:
-                self._send_cmd(sock, buf, "SetMotor LWheelDist -67 RWheelDist 67 Speed 55")
-                time.sleep(2.4)
+            steps_data.append(self._capture_one_spin_step(sock, buf, step))
+            self._advance_spin_if_more(sock, buf, step)
         return steps_data
 
     def _solve_draft_spin(self, steps_data: list) -> tuple[dict, str]:

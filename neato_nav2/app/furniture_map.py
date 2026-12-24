@@ -27,12 +27,15 @@ def _unk_nbr_valid(unknown: np.ndarray, ext_unk: np.ndarray, nr: int, nc: int, h
     return 0 <= nr < h and 0 <= nc < w and bool(unknown[nr, nc]) and not bool(ext_unk[nr, nc])
 
 
+def _maybe_enqueue_unk(unknown: np.ndarray, ext_unk: np.ndarray, q: deque, nr: int, nc: int, h: int, w: int):
+    if _unk_nbr_valid(unknown, ext_unk, nr, nc, h, w):
+        ext_unk[nr, nc] = True
+        q.append((nr, nc))
+
+
 def _enqueue_unk_nbrs(unknown: np.ndarray, ext_unk: np.ndarray, q: deque, cr: int, cc: int, h: int, w: int):
     for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        nr, nc = cr + dr, cc + dc
-        if _unk_nbr_valid(unknown, ext_unk, nr, nc, h, w):
-            ext_unk[nr, nc] = True
-            q.append((nr, nc))
+        _maybe_enqueue_unk(unknown, ext_unk, q, cr + dr, cc + dc, h, w)
 
 
 def _flood_exterior_unknown(unknown: np.ndarray) -> np.ndarray:
@@ -57,14 +60,22 @@ def _extract_boundary_cells(cells: np.ndarray, h: int, w: int) -> np.ndarray:
     return extract_boundary_cells(cells, h, w)
 
 
+_OFFS_8 = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+
+
 def _neighbors_8(cr: int, cc: int, h: int, w: int):
-    for dr in (-1, 0, 1):
-        nr = cr + dr
-        if 0 <= nr < h:
-            for dc in (-1, 0, 1):
-                nc = cc + dc
-                if (dr != 0 or dc != 0) and 0 <= nc < w:
-                    yield nr, nc
+    return [(cr + dr, cc + dc) for dr, dc in _OFFS_8 if 0 <= cr + dr < h and 0 <= cc + dc < w]
+
+
+def _maybe_enqueue_solid(solid: np.ndarray, vis: np.ndarray, q: deque, nr: int, nc: int):
+    if solid[nr, nc] and not vis[nr, nc]:
+        vis[nr, nc] = True
+        q.append((nr, nc))
+
+
+def _enqueue_solid_nbrs(solid: np.ndarray, vis: np.ndarray, q: deque, cr: int, cc: int, h: int, w: int):
+    for nr, nc in _neighbors_8(cr, cc, h, w):
+        _maybe_enqueue_solid(solid, vis, q, nr, nc)
 
 
 def _collect_component(
@@ -72,18 +83,13 @@ def _collect_component(
 ) -> tuple:
     """8-connected BFS component collector returning (cells, touches_ext)."""
     h, w = solid.shape
-    comp = []
-    touches_ext = False
-    q = deque([(r0, c0)])
+    comp, touches_ext, q = [], False, deque([(r0, c0)])
     vis[r0, c0] = True
     while q:
         cr, cc = q.popleft()
         comp.append((cr, cc))
         touches_ext = touches_ext or bool(near_ext[cr, cc])
-        for nr, nc in _neighbors_8(cr, cc, h, w):
-            if solid[nr, nc] and not vis[nr, nc]:
-                vis[nr, nc] = True
-                q.append((nr, nc))
+        _enqueue_solid_nbrs(solid, vis, q, cr, cc, h, w)
     return comp, touches_ext
 
 
@@ -100,6 +106,15 @@ def _island_area_bounds(res: float, min_cells, max_cells) -> tuple:
     )
 
 
+def _maybe_append_island(islands: list, solid: np.ndarray, vis: np.ndarray, near_ext: np.ndarray, r0: int, c0: int, h: int, w: int, lo_c: int, hi_c: int):
+    if vis[r0, c0]:
+        return
+    comp, touches_ext = _collect_component(solid, vis, near_ext, int(r0), int(c0))
+    if (not touches_ext) and lo_c <= len(comp) <= hi_c:
+        cells = np.asarray(comp, dtype=np.int32)
+        islands.append({"id": len(islands), "cells": cells, "boundary": _extract_boundary_cells(cells, h, w), "area": int(len(comp))})
+
+
 def extract_furniture_islands(smap: dict, min_cells: int = None, max_cells: int = None) -> list:
     """Extract interior movable furniture islands from a static map dictionary."""
     occ, free = smap.get("occ"), smap.get("free")
@@ -112,12 +127,7 @@ def extract_furniture_islands(smap: dict, min_cells: int = None, max_cells: int 
     vis, islands = np.zeros((h, w), dtype=bool), []
     ys, xs = np.nonzero(solid)
     for r0, c0 in zip(ys.tolist(), xs.tolist()):
-        if vis[r0, c0]:
-            continue
-        comp, touches_ext = _collect_component(solid, vis, near_ext, int(r0), int(c0))
-        if (not touches_ext) and lo_c <= len(comp) <= hi_c:
-            cells = np.asarray(comp, dtype=np.int32)
-            islands.append({"id": len(islands), "cells": cells, "boundary": _extract_boundary_cells(cells, h, w), "area": int(len(comp))})
+        _maybe_append_island(islands, solid, vis, near_ext, r0, c0, h, w, lo_c, hi_c)
     return islands
 
 
@@ -194,26 +204,34 @@ def locked_shift_sig(locked_islands: dict) -> tuple:
     ))
 
 
+def _clear_one_lidar_old(occ, free, arr, e: dict, pm, h: int, w: int):
+    ro, co = e["old_cells"][:, 0], e["old_cells"][:, 1]
+    inb = (ro >= 0) & (ro < h) & (co >= 0) & (co < w)
+    ro, co = ro[inb], co[inb]
+    keep = (~pm[ro, co]) if pm is not None else slice(None)
+    occ[ro[keep], co[keep]], free[ro[keep], co[keep]] = False, True
+    if arr is not None:
+        arr[ro[keep], co[keep]] = 254
+
+
 def _clear_lidar_old_cells(occ, free, arr, shifted_entries: list, pm):
     h, w = occ.shape
     for e in shifted_entries:
-        ro, co = e["old_cells"][:, 0], e["old_cells"][:, 1]
-        inb = (ro >= 0) & (ro < h) & (co >= 0) & (co < w)
-        ro, co = ro[inb], co[inb]
-        keep = (~pm[ro, co]) if pm is not None else slice(None)
-        occ[ro[keep], co[keep]], free[ro[keep], co[keep]] = False, True
-        if arr is not None:
-            arr[ro[keep], co[keep]] = 254
+        _clear_one_lidar_old(occ, free, arr, e, pm, h, w)
+
+
+def _paint_one_lidar_bnd(occ, free, arr, e: dict, h: int, w: int):
+    br, bc = e["boundary"][:, 0], e["boundary"][:, 1]
+    inb = (br >= 0) & (br < h) & (bc >= 0) & (bc < w)
+    occ[br[inb], bc[inb]], free[br[inb], bc[inb]] = True, False
+    if arr is not None:
+        arr[br[inb], bc[inb]] = 0
 
 
 def _paint_lidar_new_bnds(occ, free, arr, shifted_entries: list):
     h, w = occ.shape
     for e in shifted_entries:
-        br, bc = e["boundary"][:, 0], e["boundary"][:, 1]
-        inb = (br >= 0) & (br < h) & (bc >= 0) & (bc < w)
-        occ[br[inb], bc[inb]], free[br[inb], bc[inb]] = True, False
-        if arr is not None:
-            arr[br[inb], bc[inb]] = 0
+        _paint_one_lidar_bnd(occ, free, arr, e, h, w)
 
 
 def _copy_lidar_smap_arrays(base_lidar_smap: dict, protect_mask: np.ndarray) -> tuple:
@@ -331,8 +349,14 @@ def _commit_target_paths(map_pgm: str, display_pgm: str, lidar_pgm: str = None) 
     return list(dict.fromkeys(targets))
 
 
+def _pick_existing_src(path: str, map_pgm: str):
+    if os.path.exists(path):
+        return path
+    return map_pgm if os.path.exists(map_pgm) else None
+
+
 def _commit_single_target(path: str, map_pgm: str, expected_shape: tuple, shifted: list) -> bool:
-    src = path if os.path.exists(path) else (map_pgm if os.path.exists(map_pgm) else None)
+    src = _pick_existing_src(path, map_pgm)
     if not src:
         return False
     with open(src, "rb") as _fp:
@@ -370,17 +394,7 @@ def commit_furniture_updates_to_static(
     shifted = rec["shifted_islands"]
     if not shifted:
         return {"committed": False, "shifted": 0, "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}
-
     expected_shape = (int(smap["h"]), int(smap["w"]))
-    changed_any = False
-    for path in _commit_target_paths(map_pgm, display_pgm, lidar_pgm=lidar_pgm):
-        if _commit_single_target(path, map_pgm, expected_shape, shifted):
-            changed_any = True
-
-    return {
-        "committed": changed_any,
-        "shifted": len(shifted),
-        "removed": 0,
-        "added_clusters": 0,
-        "cleared_alcove_cells": 0,
-    }
+    targets = _commit_target_paths(map_pgm, display_pgm, lidar_pgm=lidar_pgm)
+    changed_any = any([_commit_single_target(path, map_pgm, expected_shape, shifted) for path in targets])
+    return {"committed": changed_any, "shifted": len(shifted), "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}

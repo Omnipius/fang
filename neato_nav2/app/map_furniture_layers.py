@@ -78,10 +78,13 @@ def _grazed_ratio_ok(h_px: int, w_px: int) -> bool:
     return 0.68 <= (float(min(h_px, w_px)) / float(max(1, max(h_px, w_px)))) <= 0.98
 
 
+def _strong_65_count(edge_cov: dict) -> int:
+    return sum(1 for v in edge_cov.values() if v >= 0.65)
+
+
 def _grazed_side_from_cov(edge_cov: dict):
-    strong = [k for k, v in edge_cov.items() if v >= 0.65]
     weak = [k for k, v in edge_cov.items() if v < 0.50]
-    return weak[0] if (len(strong) == 3 and len(weak) == 1) else None
+    return weak[0] if (_strong_65_count(edge_cov) == 3 and len(weak) == 1) else None
 
 
 def _find_grazed_side(bbox: tuple, edge_cov: dict):
@@ -92,20 +95,24 @@ def _find_grazed_side(bbox: tuple, edge_cov: dict):
     return None if ((h_px >= w_px) if side in ("N", "S") else (w_px >= h_px)) else side
 
 
+def _step_grazed_once(cur: tuple, side: str, raw_occ: np.ndarray, visited_mask):
+    return _step_side(cur, side, raw_occ.shape, raw_occ, visited_mask)
+
+
+def _vis_matches_shape(visited_mask, shape: tuple) -> bool:
+    return visited_mask is not None and getattr(visited_mask, "shape", None) == shape
+
+
 def _extend_grazed_side(bbox: tuple, edge_cov: dict, raw_occ: np.ndarray, res: float, visited_mask) -> tuple:
-    if visited_mask is None or getattr(visited_mask, "shape", None) != raw_occ.shape:
-        return bbox
-    side = _find_grazed_side(bbox, edge_cov)
+    side = _find_grazed_side(bbox, edge_cov) if _vis_matches_shape(visited_mask, raw_occ.shape) else None
     if side is None:
         return bbox
-    by0, by1, bx0, bx1 = bbox
-    max_ext = min(abs((by1 - by0) - (bx1 - bx0)), max(1, int(round(0.22 / res))))
-    cur = bbox
-    for _ in range(max_ext):
-        nxt = _step_side(cur, side, raw_occ.shape, raw_occ, visited_mask)
-        if nxt is None:
-            break
+    max_ext = min(abs((bbox[1] - bbox[0]) - (bbox[3] - bbox[2])), max(1, int(round(0.22 / res))))
+    cur, step, nxt = bbox, 0, bbox
+    while nxt is not None and step < max_ext:
         cur = nxt
+        nxt = _step_grazed_once(cur, side, raw_occ, visited_mask)
+        step += 1
     return cur
 
 
@@ -125,13 +132,12 @@ def _strong_edge_count(edge_cov: dict) -> int:
     return sum(1 for v in edge_cov.values() if v >= 0.50)
 
 
+def _partial_rect_support(fill: float, corners: int, strong2: int) -> bool:
+    return (corners == 4 and strong2 >= 2) or (fill >= 0.72 and corners >= 3 and strong2 >= 3)
+
+
 def _has_rect_support(fill: float, corners: int, edge_cov: dict) -> bool:
-    if fill >= 0.85:
-        return True
-    strong2 = _strong_edge_count(edge_cov)
-    if corners == 4 and strong2 >= 2:
-        return True
-    return fill >= 0.72 and corners >= 3 and strong2 >= 3
+    return fill >= 0.85 or _partial_rect_support(fill, corners, _strong_edge_count(edge_cov))
 
 
 def _is_snapped_rect(area_m2: float, aspect: float, fill: float, vis_in: bool, corners: int, edge_cov: dict) -> bool:
@@ -233,24 +239,31 @@ def _clear_ir_agrees(ir_arr: np.ndarray, bbox: tuple):
     ir_sub[ir_sub == IR_AGREES] = IR_UNOBSERVED
 
 
+def _update_shelf_ir_px(ir_arr: np.ndarray, lidar_arr: np.ndarray, rr: int, cc: int, h: int, w: int, tol: int):
+    if ir_arr[rr, cc] not in (IR_UNOBSERVED, IR_AGREES):
+        return
+    patch = lidar_arr[max(0, rr - tol) : min(h, rr + tol + 1), max(0, cc - tol) : min(w, cc + tol + 1)]
+    ir_arr[rr, cc] = IR_AGREES if np.any(patch < 100) else IR_CLOSER_LOW
+
+
 def _update_shelf_layers(raw_arr: np.ndarray, lidar_arr: np.ndarray, ir_arr: np.ndarray, bbox: tuple, res: float):
     by0, by1, bx0, bx1 = bbox
     h, w = lidar_arr.shape
-    r0, r1 = max(0, by0 - 1), min(h, by1 + 2)
-    c0, c1 = max(0, bx0 - 1), min(w, bx1 + 2)
+    r0, r1, c0, c1 = max(0, by0 - 1), min(h, by1 + 2), max(0, bx0 - 1), min(w, bx1 + 2)
     sub_ctx = raw_arr[r0:r1, c0:c1]
     tri_ctx = np.full(sub_ctx.shape, 205, dtype=np.uint8)
-    tri_ctx[sub_ctx >= 230] = 254
-    tri_ctx[sub_ctx < 100] = 0
+    tri_ctx[sub_ctx >= 230], tri_ctx[sub_ctx < 100] = 254, 0
     den = _denoise_isolated_occ(tri_ctx)
     lidar_arr[by0 : by1 + 1, bx0 : bx1 + 1] = den[by0 - r0 : by1 - r0 + 1, bx0 - c0 : bx1 - c0 + 1]
     _clear_ir_agrees(ir_arr, bbox)
     tol = max(1, int(round(0.02 / res)))
     for rr, cc in _bbox_perim(bbox):
-        if ir_arr[rr, cc] not in (IR_UNOBSERVED, IR_AGREES):
-            continue
-        patch = lidar_arr[max(0, rr - tol) : min(h, rr + tol + 1), max(0, cc - tol) : min(w, cc + tol + 1)]
-        ir_arr[rr, cc] = IR_AGREES if np.any(patch < 100) else IR_CLOSER_LOW
+        _update_shelf_ir_px(ir_arr, lidar_arr, rr, cc, h, w, tol)
+
+
+def _stamp_solid_ir_px(ir_arr: np.ndarray, rr: int, cc: int):
+    if ir_arr[rr, cc] in (IR_UNOBSERVED, IR_CLOSER_LOW):
+        ir_arr[rr, cc] = IR_AGREES
 
 
 def _stamp_solid_rect_layers(lidar_arr: np.ndarray, ir_arr: np.ndarray, bbox: tuple):
@@ -259,12 +272,11 @@ def _stamp_solid_rect_layers(lidar_arr: np.ndarray, ir_arr: np.ndarray, bbox: tu
     _stamp_rect_perim(lidar_arr, bbox, 0)
     _clear_ir_agrees(ir_arr, bbox)
     for rr, cc in _bbox_perim(bbox):
-        if ir_arr[rr, cc] in (IR_UNOBSERVED, IR_CLOSER_LOW):
-            ir_arr[rr, cc] = IR_AGREES
+        _stamp_solid_ir_px(ir_arr, rr, cc)
 
 
 def _layers_valid(raw_arr, nav_arr, lidar_arr, ir_arr) -> bool:
-    if raw_arr is None or nav_arr is None or lidar_arr is None or ir_arr is None:
+    if any(a is None for a in (raw_arr, nav_arr, lidar_arr, ir_arr)):
         return False
     sh = lidar_arr.shape
     return raw_arr.shape == sh and nav_arr.shape == sh and ir_arr.shape == sh
@@ -312,18 +324,21 @@ def _side_free_expand(bbox: tuple, side: str, raw_occ: np.ndarray, vis, min_bloc
     return nxt
 
 
+def _try_expand_axis_once(cur: tuple, target_len: int, pref: list, raw_occ: np.ndarray, vis, is_height: bool, min_block: int):
+    cur_len = (cur[1] - cur[0] + 1) if is_height else (cur[3] - cur[2] + 1)
+    if cur_len >= target_len:
+        return None
+    return _side_free_expand(cur, pref[0], raw_occ, vis, min_block) or _side_free_expand(cur, pref[1], raw_occ, vis, min_block)
+
+
 def _harmonize_axis(bbox: tuple, target_len: int, sides: tuple, occ_cov: dict, raw_occ: np.ndarray, vis, is_height: bool, res: float = 0.02) -> tuple:
-    cur = bbox
+    cur, step, nxt = bbox, 0, bbox
     min_block = max(4, int(round(0.08 / max(0.01, float(res)))))
-    for _ in range(target_len):
-        cur_len = (cur[1] - cur[0] + 1) if is_height else (cur[3] - cur[2] + 1)
-        if cur_len >= target_len:
-            break
-        pref = sorted(sides, key=lambda s: occ_cov[s])
-        nxt = _side_free_expand(cur, pref[0], raw_occ, vis, min_block) or _side_free_expand(cur, pref[1], raw_occ, vis, min_block)
-        if nxt is None:
-            break
+    pref = sorted(sides, key=lambda s: occ_cov[s])
+    while nxt is not None and step < target_len:
         cur = nxt
+        nxt = _try_expand_axis_once(cur, target_len, pref, raw_occ, vis, is_height, min_block)
+        step += 1
     return cur
 
 
@@ -363,26 +378,37 @@ def _harmonize_twin_pair(a: dict, b: dict, raw_occ: np.ndarray, band: int, res: 
 
 
 def _harmonize_all_twins(solids: list, raw_occ: np.ndarray, band: int, res: float, vis) -> bool:
-    changed = False
-    for idx in range(len(solids)):
-        for jdx in range(idx + 1, len(solids)):
-            changed = _harmonize_twin_pair(solids[idx], solids[jdx], raw_occ, band, res, vis) or changed
-    return changed
+    n = len(solids)
+    pairs = ((solids[i], solids[j]) for i in range(n) for j in range(i + 1, n))
+    return any([_harmonize_twin_pair(a, b, raw_occ, band, res, vis) for a, b in pairs])
 
 
 def _match_vis_mask(visited_mask, shape: tuple):
     return visited_mask if (visited_mask is not None and getattr(visited_mask, "shape", None) == shape) else None
 
 
+def _is_solid_snapped_island(info: dict) -> bool:
+    return bool(info.get("snapped_rect")) and not info.get("is_overhang_shelf")
+
+
 def harmonize_twin_solid_islands(islands: list, raw_arr: np.ndarray, resolution: float, visited_mask=None) -> bool:
     """Equalize matching nearby solid furniture twins (e.g., identical ottomans) along grazed sides."""
     if raw_arr is None:
         return False
-    solids = [i for i in (islands or []) if i.get("snapped_rect") and not i.get("is_overhang_shelf")]
+    solids = list(filter(_is_solid_snapped_island, islands or ()))
     if len(solids) < 2:
         return False
     res = max(0.01, float(resolution))
     return _harmonize_all_twins(solids, raw_arr < 100, max(1, int(round(0.04 / res))), res, _match_vis_mask(visited_mask, raw_arr.shape))
+
+
+def _maybe_apply_island(info: dict, raw_arr, nav_arr, lidar_arr, ir_arr, disp, res: float):
+    if info.get("snapped_rect"):
+        _apply_single_island(info, raw_arr, nav_arr, lidar_arr, ir_arr, disp, res)
+
+
+def _matching_display_arr(display_arr, shape: tuple):
+    return display_arr if (display_arr is not None and display_arr.shape == shape) else None
 
 
 def apply_furniture_sensor_layers(
@@ -397,8 +423,7 @@ def apply_furniture_sensor_layers(
     """Apply clean solid-vs-overhang furniture geometry across Nav, LIDAR, IR, and display layers."""
     if not islands or not _layers_valid(raw_arr, nav_arr, lidar_arr, ir_arr):
         return
-    disp = display_arr if (display_arr is not None and display_arr.shape == lidar_arr.shape) else None
+    disp = _matching_display_arr(display_arr, lidar_arr.shape)
     res = max(0.01, float(resolution))
     for info in islands:
-        if info.get("snapped_rect"):
-            _apply_single_island(info, raw_arr, nav_arr, lidar_arr, ir_arr, disp, res)
+        _maybe_apply_island(info, raw_arr, nav_arr, lidar_arr, ir_arr, disp, res)
