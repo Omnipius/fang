@@ -12,10 +12,16 @@ from driver.geom_utils import wrap_angle
 
 class BumperTapActionsMixin:
     @staticmethod
-    def _grazing_eligible(ctx: dict) -> bool:
+    def _grazing_front_ok(ctx: dict) -> bool:
+        if ctx["front_min"] > (ctx["t_front"] + 0.07):
+            return True
+        return bool(ctx["is_diff"] and ctx["consec"] <= 2 and ctx["dist_goal"] >= ctx["edge_corner_stop_d"])
+
+    @classmethod
+    def _grazing_eligible(cls, ctx: dict) -> bool:
         if ctx["is_snag"] or ctx["is_confirmed_obs"] or (ctx["bmask"] & 48) != 0 or ctx["consec"] > 3:
             return False
-        return ctx["front_min"] > (ctx["t_front"] + 0.07) or (ctx["is_diff"] and ctx["consec"] <= 2 and ctx["dist_goal"] >= ctx["edge_corner_stop_d"])
+        return cls._grazing_front_ok(ctx)
 
     def _grazing_rel_yaw(self, ctx: dict) -> float:
         bl, ls_xy = ctx["bl"], ctx["ls_xy"]
@@ -82,8 +88,7 @@ class BumperTapActionsMixin:
             lat_mag = min(0.055, max(0.030, (bl["wall_gap_m"] + 0.012) if bl["has_wall"] else 0.040))
         else:
             hold_m, lat_mag = (0.18, 0.025) if consec == 1 else (0.26, 0.040)
-        if self.motion_profile == "edge" and (ctx["wall_low_protrusion"] or ctx["lidar_overshot"]):
-            self._edge_hold_next_m = hold_m
+        self._maybe_set_edge_hold(hold_m, ctx["wall_low_protrusion"] or ctx["lidar_overshot"])
         return hold_m, lat_mag
 
     def _lead_lag_hold(self, ctx: dict) -> tuple:
@@ -239,21 +244,23 @@ class BumperTapActionsMixin:
         if ctx["is_confirmed_obs"]: return self._exec_confirmed_obs_action(ctx)
         return self._exec_minor_corner_or_back(ctx) if ctx["consec"] <= 2 else self._fallback_non_grazing_escape(ctx)
 
+    def _rotate_away_front_bump(self, bmask: int):
+        if (bmask & 6) in (2, 4):
+            self.rotate_done_ev.clear()
+            self.stalled_ev.clear()
+            self._send_line(f"#ROTATE_REL {math.radians(14.0 if (bmask & 4) else -14.0):.4f}")
+            self._wait_motion_ev(self.rotate_done_ev, 4.5)
+
     def _exec_confirmed_obs_action(self, ctx: dict) -> tuple:
         bmask, consec = ctx["bmask"], ctx["consec"]
         b_dist = min(0.065 if consec == 1 else 0.095, ctx["max_back"])
-        if self.motion_profile == "edge":
-            self._edge_hold_next_m = 0.38
+        self._maybe_set_edge_hold(0.38, True)
         if consec >= 3 or (ctx["local_tap_count"] >= 3 and self.motion_profile != "edge"):
             self.get_logger().info(f"[CONFIRMED_OBSTACLE_DETOUR] Persistent confirmed obstacle (consec={consec}) -> escaping & replanning to ({ctx['x']:.2f},{ctx['y']:.2f})")
             self._escape_open_space(prefer_back=True)
         else:
             self._send_back_wait(b_dist)
-            if (bmask & 6) in (2, 4):
-                self.rotate_done_ev.clear()
-                self.stalled_ev.clear()
-                self._send_line(f"#ROTATE_REL {math.radians(14.0 if (bmask & 4) else -14.0):.4f}")
-                self._wait_motion_ev(self.rotate_done_ev, 4.5)
+            self._rotate_away_front_bump(bmask)
         self._clear_costmaps(keep_bumpers=True)
         return True, False, 0.0, 0.0
 
@@ -293,6 +300,16 @@ class BumperTapActionsMixin:
             return self._build_stripe_line_path(ls_xy, (x, y), hold_offset_m=ec_hold, lateral_shift_m=ec_lat)
         return self._build_stripe_line_path(ls_xy, (x, y)) if (ls_xy and self.motion_profile == "edge" and not force_nav2) else []
 
+    def _resolve_post_bump_pts(self, ctx: dict, pts2: list, pts2_ideal: bool) -> tuple:
+        if not pts2:
+            pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
+        if not self._pts_hit_confirmed_obs(ctx, pts2):
+            return pts2, pts2_ideal
+        if pts2_ideal:
+            return self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"]), False
+        self.get_logger().info(f"[CONFIRMED_OBSTACLE_RETRY] Nav2 path passes near confirmed obstacle ({ctx['conf_cx']:.2f},{ctx['conf_cy']:.2f}); keeping original wp ({ctx['x']:.2f},{ctx['y']:.2f})")
+        return pts2, False
+
     def _exec_non_grazing_recovery(self, ctx: dict, abort_check) -> tuple:
         force_nav2, ec_handled, ec_hold, ec_lat = self._exec_non_grazing_action(ctx)
         if abort_check():
@@ -302,14 +319,6 @@ class BumperTapActionsMixin:
             self._send_line("#STOP_WHEELS")
         self._wait_fresh_scan(timeout=3.5)
         self._auto_relocalize_if_drifted(force_global=False, allow_wide=False, allow_full_yaw=False)
-        pts2 = self._post_bump_rejoin_pts(ctx, force_nav2, ec_handled, ec_hold, ec_lat)
-        pts2_ideal = bool(pts2)
-        if not pts2:
-            pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
-        if self._pts_hit_confirmed_obs(ctx, pts2):
-            if pts2_ideal:
-                pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
-                pts2_ideal = False
-            else:
-                self.get_logger().info(f"[CONFIRMED_OBSTACLE_RETRY] Nav2 path passes near confirmed obstacle ({ctx['conf_cx']:.2f},{ctx['conf_cy']:.2f}); keeping original wp ({ctx['x']:.2f},{ctx['y']:.2f})")
+        rejoin_pts = self._post_bump_rejoin_pts(ctx, force_nav2, ec_handled, ec_hold, ec_lat)
+        pts2, pts2_ideal = self._resolve_post_bump_pts(ctx, rejoin_pts, bool(rejoin_pts))
         return self._replan_after_bump(ctx, pts2, "Collision detour exceeds ideal corridor for edge wp", pts2_ideal=pts2_ideal)

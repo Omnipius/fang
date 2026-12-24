@@ -9,28 +9,29 @@ import math
 import numpy as np
 
 
-def _extract_components_8conn(mask: np.ndarray) -> list:
+def _bfs_component_8(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
     h, w = mask.shape
-    vis = np.zeros((h, w), dtype=bool)
+    q = deque([(y0, x0)])
+    vis[y0, x0] = True
+    pts = []
+    while q:
+        cy, cx = q.popleft()
+        pts.append((cy, cx))
+        for ny in range(max(0, cy - 1), min(h, cy + 2)):
+            for nx in range(max(0, cx - 1), min(w, cx + 2)):
+                if mask[ny, nx] and not vis[ny, nx]:
+                    vis[ny, nx] = True
+                    q.append((ny, nx))
+    return pts
+
+
+def _extract_components_8conn(mask: np.ndarray) -> list:
+    vis = np.zeros(mask.shape, dtype=bool)
     comps = []
     rs, cs = np.nonzero(mask)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
-        if vis[y0, x0]:
-            continue
-        q = deque([(y0, x0)])
-        vis[y0, x0] = True
-        pts = []
-        while q:
-            cy, cx = q.popleft()
-            pts.append((cy, cx))
-            y_lo, y_hi = max(0, cy - 1), min(h, cy + 2)
-            x_lo, x_hi = max(0, cx - 1), min(w, cx + 2)
-            for ny in range(y_lo, y_hi):
-                for nx in range(x_lo, x_hi):
-                    if mask[ny, nx] and not vis[ny, nx]:
-                        vis[ny, nx] = True
-                        q.append((ny, nx))
-        comps.append(pts)
+        if not vis[y0, x0]:
+            comps.append(_bfs_component_8(mask, vis, y0, x0))
     return comps
 
 
@@ -62,6 +63,14 @@ def _build_anchor_mask(comps: list, shape: tuple, cell_area: float) -> tuple:
     return anchor_mask, has_anchor
 
 
+def _is_splinter(pts: list, max_px: int, close_occ, anchor_mask: np.ndarray, rad: int) -> bool:
+    if len(pts) > max_px:
+        return False
+    if close_occ is not None and any(bool(close_occ[y, x]) for y, x in pts):
+        return False
+    return _is_near_anchor_mask(pts, anchor_mask, rad)
+
+
 def _prune_splinters(comps: list, shape: tuple, res: float, close_occ=None) -> list:
     """Drop tiny non-close grazing splinters within <=10 cm of any larger leg/bar pixel."""
     anchor_mask, has_anchor = _build_anchor_mask(comps, shape, res * res)
@@ -69,13 +78,7 @@ def _prune_splinters(comps: list, shape: tuple, res: float, close_occ=None) -> l
         return comps
     max_splinter_px = max(1, int(round(0.02 / res)))
     rad = max(1, int(round(0.10 / res)))
-    kept = []
-    for pts in comps:
-        is_close = close_occ is not None and any(bool(close_occ[y, x]) for y, x in pts)
-        if len(pts) <= max_splinter_px and not is_close and _is_near_anchor_mask(pts, anchor_mask, rad):
-            continue
-        kept.append(pts)
-    return kept
+    return [pts for pts in comps if not _is_splinter(pts, max_splinter_px, close_occ, anchor_mask, rad)]
 
 
 def _pts_to_local_mask(pts: list) -> tuple:
@@ -106,12 +109,7 @@ def _trim_whiskers(sub: np.ndarray) -> np.ndarray:
     return core if int(np.count_nonzero(core)) >= 2 else sub
 
 
-def _is_hollow_ring(sub: np.ndarray) -> bool:
-    """Return True if sub encloses any interior empty hole."""
-    if min(sub.shape) < 3:
-        return False
-    padded = np.pad(sub, 1, mode="constant", constant_values=False)
-    empty = ~padded
+def _flood_outside_empty(empty: np.ndarray) -> np.ndarray:
     h, w = empty.shape
     vis = np.zeros((h, w), dtype=bool)
     q = deque([(0, 0)])
@@ -123,7 +121,15 @@ def _is_hollow_ring(sub: np.ndarray) -> bool:
             if 0 <= ny < h and 0 <= nx < w and empty[ny, nx] and not vis[ny, nx]:
                 vis[ny, nx] = True
                 q.append((ny, nx))
-    return bool(np.any(empty & (~vis)))
+    return vis
+
+
+def _is_hollow_ring(sub: np.ndarray) -> bool:
+    """Return True if sub encloses any interior empty hole."""
+    if min(sub.shape) < 3:
+        return False
+    empty = ~np.pad(sub, 1, mode="constant", constant_values=False)
+    return bool(np.any(empty & (~_flood_outside_empty(empty))))
 
 
 def _core_bbox_fill(core: np.ndarray) -> float:
@@ -140,6 +146,15 @@ def _seam_ratio_at(cut: list, k: int, max_bridge: int):
     return (cut[k] / float(pk)) if (cut[k] <= max_bridge and cut[k] < pk) else None
 
 
+def _best_cut_candidate(cut: list, max_bridge: int, axis: int, kind: str):
+    best = None
+    for k in range(1, len(cut) - 1):
+        ratio = _seam_ratio_at(cut, k, max_bridge)
+        if ratio is not None and (best is None or ratio < best[0]):
+            best = (ratio, k, axis, kind)
+    return best
+
+
 def _find_seam_split(core: np.ndarray, axis: int, res: float):
     """Find a thin adjacent-slice overlap bridge between two merged legs along axis."""
     arr = core if axis == 0 else core.T
@@ -147,12 +162,7 @@ def _find_seam_split(core: np.ndarray, axis: int, res: float):
     if length < 4:
         return None
     cut = [int(np.count_nonzero(arr[k] & arr[k + 1])) for k in range(length - 1)]
-    max_bridge, best = max(1, int(round(0.02 / res))), None
-    for k in range(1, length - 2):
-        ratio = _seam_ratio_at(cut, k, max_bridge)
-        if ratio is not None and (best is None or ratio < best[0]):
-            best = (ratio, k, axis, "seam")
-    return best
+    return _best_cut_candidate(cut, max(1, int(round(0.02 / res))), axis, "seam")
 
 
 def _slice_widths(mask: np.ndarray, axis: int) -> list:
@@ -214,6 +224,20 @@ def _is_preserved_bar(area_m2: float, bh: int, bw: int, res: float) -> bool:
     return area_m2 > 0.009 or major_m > 0.18 or (major_m >= 0.12 and aspect >= 2.2)
 
 
+def _blob_splittable(sub: np.ndarray, area_m2: float, res: float) -> bool:
+    bh, bw = sub.shape
+    major_m = max(bh, bw) * res
+    return (0.10 <= major_m <= 0.18) and not (_is_preserved_bar(area_m2, bh, bw, res) or _is_hollow_ring(sub))
+
+
+def _split_halves_valid(pts_a: list, pts_b: list, cell_area: float, res: float) -> bool:
+    if min(len(pts_a), len(pts_b)) * cell_area < 0.0012:
+        return False
+    cya, cxa = _comp_centroid(pts_a)
+    cyb, cxb = _comp_centroid(pts_b)
+    return math.hypot(cya - cyb, cxa - cxb) * res >= 0.045
+
+
 def _maybe_split_blob(pts: list, res: float) -> list:
     """Split pinched or L-touched 2-leg blobs without splitting solid legs, rings, or bars."""
     cell_area = res * res
@@ -221,23 +245,13 @@ def _maybe_split_blob(pts: list, res: float) -> list:
     if not (0.0040 <= area_m2 <= 0.0090):
         return [pts]
     sub, r0, c0 = _pts_to_local_mask(pts)
-    bh, bw = sub.shape
-    major_m = max(bh, bw) * res
-    if not (0.10 <= major_m <= 0.18) or _is_preserved_bar(area_m2, bh, bw, res) or _is_hollow_ring(sub):
+    if not _blob_splittable(sub, area_m2, res):
         return [pts]
-    core = _trim_whiskers(sub)
-    cand, src_mask = _pick_split_candidate(core, sub, res)
+    cand, src_mask = _pick_split_candidate(_trim_whiskers(sub), sub, res)
     if cand is None:
         return [pts]
-    _ratio, k, axis, kind = cand
-    pts_a, pts_b = _apply_split(src_mask, k, axis, kind, r0, c0)
-    if min(len(pts_a), len(pts_b)) * cell_area < 0.0012:
-        return [pts]
-    cya, cxa = _comp_centroid(pts_a)
-    cyb, cxb = _comp_centroid(pts_b)
-    if math.hypot(cya - cyb, cxa - cxb) * res < 0.045:
-        return [pts]
-    return [pts_a, pts_b]
+    pts_a, pts_b = _apply_split(src_mask, cand[1], cand[2], cand[3], r0, c0)
+    return [pts_a, pts_b] if _split_halves_valid(pts_a, pts_b, cell_area, res) else [pts]
 
 
 def _copy_pts(dst: np.ndarray, pts: list) -> None:

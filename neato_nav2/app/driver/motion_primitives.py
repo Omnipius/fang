@@ -39,13 +39,7 @@ class MotionPrimitivesMixin:
                 break
         return self._post_uart_wait_status()
 
-    def _check_motion_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
-        if self.stalled_ev.is_set():
-            self.stalled_ev.clear()
-            return "stalled"
-        if self.snag_ev.is_set():
-            self.snag_ev.clear()
-            return "snag"
+    def _check_obstacle_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
         if stop_on_bumper and self.bumper_ev.is_set():
             self.bumper_ev.clear()
             return "bumper"
@@ -56,6 +50,15 @@ class MotionPrimitivesMixin:
             return "touch"
         return None
 
+    def _check_motion_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
+        if self.stalled_ev.is_set():
+            self.stalled_ev.clear()
+            return "stalled"
+        if self.snag_ev.is_set():
+            self.snag_ev.clear()
+            return "snag"
+        return self._check_obstacle_interrupt(stop_on_obstacle, stop_on_bumper)
+
     def _poll_motion_abort(self, stop_on_obstacle: bool, stop_on_bumper: bool):
         if not self.engaged or self.wheel_drops:
             return "fault"
@@ -65,6 +68,15 @@ class MotionPrimitivesMixin:
         if self.uart_fault_ev.is_set():
             return self._wait_uart_during_motion()
         return self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
+
+    def _finish_motion_wait(self, ev: threading.Event, stop_on_obstacle: bool, stop_on_bumper: bool) -> str:
+        hit = self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
+        if hit is not None:
+            return hit
+        if ev.is_set():
+            return "done"
+        self._send_line("#STOP_WHEELS")
+        return "timeout"
 
     def _wait_motion_ev(self, ev: threading.Event, timeout_s: float, stop_on_obstacle: bool = False, stop_on_bumper: bool = False) -> str:
         deadline = time.monotonic() + float(timeout_s)
@@ -78,11 +90,7 @@ class MotionPrimitivesMixin:
             if rem <= 0.0:
                 break
             self._wait_motion_cond(min(0.08, rem))
-        hit = self._check_motion_interrupt(stop_on_obstacle, stop_on_bumper)
-        if hit is not None or ev.is_set():
-            return hit if hit is not None else "done"
-        self._send_line("#STOP_WHEELS")
-        return "timeout"
+        return self._finish_motion_wait(ev, stop_on_obstacle, stop_on_bumper)
 
     def _send_move_m(self, dist_m: float, speed_mps: float = 0.06):
         """Send #MOVE with firmware units (millimeters and mm/s)."""
@@ -102,12 +110,7 @@ class MotionPrimitivesMixin:
         res_st = self._wait_ir_falloff_loop(max(3.5, abs(d_m) / spd + 2.5), zero + 125.0)
         return {"success": res_st not in ("cancelled", "fault"), "status": res_st}
 
-    def _ir_falloff_poll(self, max_ws_mm: float):
-        if not self.engaged or self.wheel_drops:
-            return "fault"
-        if self.goal_cancel_ev.is_set():
-            self._send_line("#STOP_WHEELS")
-            return "cancelled"
+    def _ir_wall_abort(self, max_ws_mm: float):
         if self.stalled_ev.is_set():
             self.stalled_ev.clear()
             return "stalled"
@@ -118,6 +121,14 @@ class MotionPrimitivesMixin:
             self._send_line("#STOP_WHEELS")
             return "corner_falloff"
         return None
+
+    def _ir_falloff_poll(self, max_ws_mm: float):
+        if not self.engaged or self.wheel_drops:
+            return "fault"
+        if self.goal_cancel_ev.is_set():
+            self._send_line("#STOP_WHEELS")
+            return "cancelled"
+        return self._ir_wall_abort(max_ws_mm)
 
     def _wait_ir_falloff_loop(self, timeout_s: float, max_ws_mm: float) -> str:
         deadline = time.monotonic() + timeout_s
@@ -165,34 +176,53 @@ class MotionPrimitivesMixin:
         ]
         return min(vals) if vals else 9.9
 
+    @staticmethod
+    def _recommended_corner_back(corner_r: float, d_front_x: float, front_gap: float) -> float:
+        raw_back = (corner_r + 0.008) - (d_front_x + front_gap)
+        return 0.0 if raw_back <= 0.0 else max(0.035, min(0.088, raw_back))
+
+    def _ready_for_motion(self) -> bool:
+        return bool(self.engaged and self.auto_mode and self.sock)
+
+    def _corner_creep_dims(self) -> tuple:
+        t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+        d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
+        d_half_w = float(self.kinematics.get("d_half_w", 0.1680))
+        corner_r = math.hypot(d_front_x - 0.018, d_half_w - 0.018) + 0.018
+        return t_front, d_front_x, corner_r
+
     def execute_corner_creep(self, target_gap_m: float = 0.012, max_creep_m: float = 0.095) -> dict:
         """Creep smoothly into an inside corner until front bumper sits ~12mm from the physical end wall."""
-        if not self.engaged or not self.auto_mode or not self.sock:
+        if not self._ready_for_motion():
             return {"success": False, "crept_m": 0.0, "recommended_back_m": 0.065, "message": "Engage robot first"}
         self._in_corner_maneuver = True
         try:
             self._wait_fresh_scan(timeout=1.2)
-            t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
-            d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
-            d_half_w = float(self.kinematics.get("d_half_w", 0.1680))
-            corner_r = math.hypot(d_front_x - 0.018, d_half_w - 0.018) + 0.018
+            t_front, d_front_x, corner_r = self._corner_creep_dims()
             front_min = self._front_min_lidar()
             pre_front_gap = max(0.0, front_min - t_front) if front_min < 5.0 else 0.020
             creep = front_min - (t_front + max(0.008, float(target_gap_m)))
             if creep < 0.012:
-                raw_back = (corner_r + 0.008) - (d_front_x + pre_front_gap)
-                rec_back_m = 0.0 if raw_back <= 0.0 else max(0.035, min(0.088, raw_back))
+                rec_back_m = self._recommended_corner_back(corner_r, d_front_x, pre_front_gap)
                 return {
                     "success": True, "crept_m": 0.0, "front_min": round(front_min, 3),
                     "front_gap_m": round(pre_front_gap, 4), "recommended_back_m": round(rec_back_m, 3),
                     "status": "already_close",
                 }
             # When >10cm short (e.g. early wall-stop), creep safely up to 16cm instead of returning already_close.
-            eff_cap = min(0.160, creep) if creep > 0.100 else min(float(max_creep_m), creep)
+            eff_cap = min(0.160 if creep > 0.100 else float(max_creep_m), creep)
             return self._do_corner_creep_drive(eff_cap, pre_front_gap, t_front, d_front_x, corner_r)
         finally:
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False
+
+    def _measure_post_creep_gap(self, crept_m: float, pre_front_gap: float, t_front: float) -> float:
+        gap = max(0.0, pre_front_gap - crept_m)
+        if crept_m <= 0.0:
+            return gap
+        self._wait_fresh_scan(timeout=0.9)
+        post_min = self._front_min_lidar()
+        return max(0.0, post_min - t_front) if post_min < 9.0 else gap
 
     def _do_corner_creep_drive(self, dist_cmd: float, pre_front_gap: float, t_front: float, d_front_x: float, corner_r: float) -> dict:
         ox0, oy0 = float(self.odom_x), float(self.odom_y)
@@ -203,16 +233,10 @@ class MotionPrimitivesMixin:
         self._send_move_m(dist_cmd, 0.05)
         st_c = self._wait_motion_ev(self.move_done_ev, 3.5, stop_on_obstacle=True)
         crept_m = min(dist_cmd, math.hypot(float(self.odom_x) - ox0, float(self.odom_y) - oy0))
-        if st_c == "done" and not self.stalled_ev.is_set() and not self.bumper_ev.is_set() and crept_m < 0.005:
+        if st_c == "done" and crept_m < 0.005 and not (self.stalled_ev.is_set() or self.bumper_ev.is_set()):
             crept_m = dist_cmd
-        post_front_gap = max(0.0, pre_front_gap - crept_m)
-        if crept_m > 0.0:
-            self._wait_fresh_scan(timeout=0.9)
-            post_min = self._front_min_lidar()
-            if post_min < 9.0:
-                post_front_gap = max(0.0, post_min - t_front)
-        raw_back = (corner_r + 0.008) - (d_front_x + post_front_gap)
-        rec_back_m = 0.0 if raw_back <= 0.0 else max(0.035, min(0.088, raw_back))
+        post_front_gap = self._measure_post_creep_gap(crept_m, pre_front_gap, t_front)
+        rec_back_m = self._recommended_corner_back(corner_r, d_front_x, post_front_gap)
         return {
             "success": st_c not in ("cancelled", "fault"), "crept_m": round(crept_m, 3),
             "front_gap_m": round(post_front_gap, 4), "recommended_back_m": round(rec_back_m, 3),

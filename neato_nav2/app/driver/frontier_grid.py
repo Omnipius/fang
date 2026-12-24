@@ -54,29 +54,31 @@ def _step_ok(safe_c: np.ndarray, cr: int, cc: int, dr: int, dc: int) -> bool:
     return (dr == 0 or dc == 0) or bool(safe_c[cr + dr, cc] and safe_c[cr, cc + dc])
 
 
+_NBRS_8 = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414))
+
+
+def _relax_dijkstra_cell(safe_c: np.ndarray, dist: np.ndarray, pq: list, d: float, cr: int, cc: int):
+    for dr, dc, step in _NBRS_8:
+        if _step_ok(safe_c, cr, cc, dr, dc):
+            nr, nc, nd = cr + dr, cc + dc, d + step
+            if nd < dist[nr, nc] - 1e-9:
+                dist[nr, nc] = nd
+                heapq.heappush(pq, (nd, nr, nc))
+
+
 def _dijkstra_coarse(safe_c: np.ndarray, start_rc: tuple) -> np.ndarray:
     hc, wc = safe_c.shape
-    sr, sc = start_rc
     rows, cols = np.nonzero(safe_c)
     if rows.size == 0:
         return np.full((hc, wc), np.inf, dtype=np.float64)
-    if not safe_c[sr, sc]:
-        idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
-        sr, sc = int(rows[idx]), int(cols[idx])
+    sr, sc = _snap_coarse_rc(safe_c, rows, cols, start_rc)
     dist = np.full((hc, wc), np.inf, dtype=np.float64)
     dist[sr, sc] = 0.0
     pq = [(0.0, sr, sc)]
-    nbrs = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414))
     while pq:
         d, cr, cc = heapq.heappop(pq)
-        if d > dist[cr, cc] + 1e-9:
-            continue
-        for dr, dc, step in nbrs:
-            if _step_ok(safe_c, cr, cc, dr, dc):
-                nr, nc, nd = cr + dr, cc + dc, d + step
-                if nd < dist[nr, nc] - 1e-9:
-                    dist[nr, nc] = nd
-                    heapq.heappush(pq, (nd, nr, nc))
+        if d <= dist[cr, cc] + 1e-9:
+            _relax_dijkstra_cell(safe_c, dist, pq, d, cr, cc)
     return dist
 
 
@@ -190,29 +192,34 @@ def _prune_path_los(safe_c: np.ndarray, path_rc: list) -> list:
     return out
 
 
+def _reconstruct_path(came: dict, end_rc: tuple) -> list:
+    path = [end_rc]
+    while path[-1] in came:
+        path.append(came[path[-1]])
+    return list(reversed(path))
+
+
+def _relax_astar_cell(safe_c: np.ndarray, g_score: dict, came: dict, pq: list, g: float, cr: int, cc: int, goal_rc: tuple):
+    gr, gc = goal_rc
+    for dr, dc, step in _NBRS_8:
+        if _step_ok(safe_c, cr, cc, dr, dc):
+            nr, nc, ng = cr + dr, cc + dc, g + step
+            if ng < g_score.get((nr, nc), np.inf) - 1e-9:
+                g_score[(nr, nc)] = ng
+                came[(nr, nc)] = (cr, cc)
+                heapq.heappush(pq, (ng + math.hypot(gr - nr, gc - nc), ng, nr, nc))
+
+
 def _astar_coarse(safe_c: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
     sr, sc = start_rc
-    gr, gc = goal_rc
-    g_score = {start_rc: 0.0}
-    came = {}
-    pq = [(math.hypot(gr - sr, gc - sc), 0.0, sr, sc)]
-    nbrs = ((-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (1, 1, 1.414))
+    g_score, came = {start_rc: 0.0}, {}
+    pq = [(math.hypot(goal_rc[0] - sr, goal_rc[1] - sc), 0.0, sr, sc)]
     while pq:
         _f, g, cr, cc = heapq.heappop(pq)
         if (cr, cc) == goal_rc:
-            path = [(cr, cc)]
-            while path[-1] in came:
-                path.append(came[path[-1]])
-            return list(reversed(path))
-        if g > g_score.get((cr, cc), np.inf) + 1e-9:
-            continue
-        for dr, dc, step in nbrs:
-            if _step_ok(safe_c, cr, cc, dr, dc):
-                nr, nc, ng = cr + dr, cc + dc, g + step
-                if ng < g_score.get((nr, nc), np.inf) - 1e-9:
-                    g_score[(nr, nc)] = ng
-                    came[(nr, nc)] = (cr, cc)
-                    heapq.heappush(pq, (ng + math.hypot(gr - nr, gc - nc), ng, nr, nc))
+            return _reconstruct_path(came, goal_rc)
+        if g <= g_score.get((cr, cc), np.inf) + 1e-9:
+            _relax_astar_cell(safe_c, g_score, came, pq, g, cr, cc, goal_rc)
     return []
 
 
@@ -224,12 +231,16 @@ def _snap_coarse_rc(safe_c: np.ndarray, rows: np.ndarray, cols: np.ndarray, rc: 
     return int(rows[idx]), int(cols[idx])
 
 
+def _valid_raw_grid(raw_grid) -> bool:
+    return raw_grid is not None and raw_grid.ndim == 2 and raw_grid.size > 0
+
+
 def plan_frontier_path(
     raw_grid: np.ndarray, res: float, ox: float, oy: float,
     start_xy: tuple, goal_xy: tuple, robot_radius_m: float = 0.18,
 ) -> list:
     """Plan an obstacle-safe world waypoint list from start_xy to goal_xy on raw_grid."""
-    if raw_grid is None or raw_grid.ndim != 2 or raw_grid.size == 0:
+    if not _valid_raw_grid(raw_grid):
         return []
     free_c, occ_c, _unk_c, k, c_res = _pool_coarse(raw_grid, res, coarse_res=0.06)
     safe_c = free_c & (~disk_dilation(occ_c, max(1.0, (robot_radius_m + 0.04) / c_res)))

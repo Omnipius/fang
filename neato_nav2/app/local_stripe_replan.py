@@ -92,20 +92,22 @@ def _bridge_detour_valid(wchain: list, pa: tuple, pb: tuple, gap_m: float) -> bo
     return _pts_len_m(wchain) <= gap_m + 0.55 and max(_perp_dev_m(wp, pa, pb) for wp in wchain) <= 0.48
 
 
-def _try_bridge_gap_roi(pts_a: list, pts_b: list, roi: dict):
-    pa, pb = pts_a[-1], pts_b[0]
-    gap_m = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
-    if not (0.02 <= gap_m <= 0.70):
-        return None
+def _bridge_chain_from_roi(pa: tuple, pb: tuple, roi: dict):
     ra, rb = w2roi(roi, pa[0], pa[1]), w2roi(roi, pb[0], pb[1])
     nav = _bridge_nav_mask(roi, ra, rb)
     if not (_rc_in_mask(nav, ra) and _rc_in_mask(nav, rb)):
         return None
     chain = _route_on_mask(nav, ra, rb)
-    if not _bridge_chain_ok(nav, chain):
+    return [roi2w(roi, p[0], p[1]) for p in chain] if _bridge_chain_ok(nav, chain) else None
+
+
+def _try_bridge_gap_roi(pts_a: list, pts_b: list, roi: dict):
+    pa, pb = pts_a[-1], pts_b[0]
+    gap_m = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+    if not (0.02 <= gap_m <= 0.70):
         return None
-    wchain = [roi2w(roi, p[0], p[1]) for p in chain]
-    if not _bridge_detour_valid(wchain, pa, pb, gap_m):
+    wchain = _bridge_chain_from_roi(pa, pb, roi)
+    if wchain is None or not _bridge_detour_valid(wchain, pa, pb, gap_m):
         return None
     return wchain[1:-1] if len(wchain) > 2 else []
 
@@ -149,15 +151,19 @@ def _last_drive_xy(cur: list, fallback):
     return (float(drives[-1]["x"]), float(drives[-1]["y"])) if drives else fallback
 
 
+def _apply_transit_phase(wp: dict, prev_end):
+    if prev_end is not None:
+        if math.hypot(float(wp["x"]) - prev_end[0], float(wp["y"]) - prev_end[1]) > 1.10:
+            wp["phase"] = "transit_stripe"
+    elif wp.get("phase") == "transit_stripe":
+        wp["phase"] = "stripe"
+
+
 def _tag_run_transit(cur: list, prev_end):
     d_idx = next((i for i, w in enumerate(cur) if w.get("action", "drive") == "drive"), None)
     if d_idx is None:
         return prev_end
-    wp = cur[d_idx]
-    if prev_end is not None and math.hypot(float(wp["x"]) - prev_end[0], float(wp["y"]) - prev_end[1]) > 1.10:
-        wp["phase"] = "transit_stripe"
-    elif prev_end is None and wp.get("phase") == "transit_stripe":
-        wp["phase"] = "stripe"
+    _apply_transit_phase(cur[d_idx], prev_end)
     return _last_drive_xy(cur, prev_end)
 
 
@@ -251,16 +257,20 @@ def _cleared_world_pts(cleared: np.ndarray, tracker, h: int, w: int, r0: int, c0
     return cleared, pts
 
 
+def _pts_to_drive_wps(pts: list, zid: str, zname: str, rid: int) -> list:
+    drives = []
+    for idx, (wx, wy) in enumerate(pts):
+        nx, ny = pts[idx + 1] if idx + 1 < len(pts) else (wx, wy)
+        fallback = drives[-1]["yaw"] if drives else 0.0
+        yaw = round(math.atan2(ny - wy, nx - wx), 3) if math.hypot(nx - wx, ny - wy) > 1e-4 else fallback
+        drives.append({"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": "stripe", "action": "drive", "run_id": rid})
+    return drives
+
+
 def _local_runs_to_wps(runs: list, roi: dict, zid: str, zname: str, next_rid: int) -> list:
     out_runs = []
     for r_i, run in enumerate(runs):
-        pts = [roi2w(roi, p[0], p[1]) for p in run]
-        drives = []
-        for idx, (wx, wy) in enumerate(pts):
-            nx, ny = pts[idx + 1] if idx + 1 < len(pts) else (wx, wy)
-            yaw = round(math.atan2(ny - wy, nx - wx), 3) if math.hypot(nx - wx, ny - wy) > 1e-4 else (drives[-1]["yaw"] if drives else 0.0)
-            drives.append({"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": "stripe", "action": "drive", "run_id": next_rid + r_i})
-        exp = _expand_kinematic_stripe_waypoints(drives)
+        exp = _expand_kinematic_stripe_waypoints(_pts_to_drive_wps([roi2w(roi, p[0], p[1]) for p in run], zid, zname, next_rid + r_i))
         sub = _subdivide_waypoints_max_step(exp, max_step_m=1.0, solid_obs=roi["solid_obs"], nav_mask=roi["safe"], res=roi["res"], ox=roi["ox"], oy=roi["oy"], h=roi["h"], w=roi["w"], d_half_w=roi["d_half_w"])
         if sub:
             out_runs.append(sub)
@@ -278,6 +288,10 @@ def _insert_local_runs(existing: list, new_runs: list, pose_xy: tuple) -> list:
     return _flatten_with_transits(existing[: best_i + 1] + new_runs + existing[best_i + 1 :])
 
 
+def _opened_area_valid(bbox_pts: list, n_clr: int, n_zone: int, res: float) -> bool:
+    return bool(bbox_pts) and area_cells_for_m2(0.06, res, min_cells=12) <= n_clr <= 0.35 * max(1, n_zone)
+
+
 def _find_opened_bbox(map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, tracker):
     loaded = _load_map_meta(map_pgm, live_env_pgm, meta) if zone_poly else None
     if loaded is None:
@@ -289,8 +303,7 @@ def _find_opened_bbox(map_pgm: str, live_env_pgm: str, zone_poly: list, meta: di
         return None, None
     zmask = _compute_zone_sub(zone_poly, c1 - c0, r1 - r0, res, roi_ox, roi_oy)
     cleared_full, bbox_pts = _cleared_world_pts((base_arr[r0:r1, c0:c1] < 230) & (live_arr[r0:r1, c0:c1] >= 230) & zmask, tracker, h, w, r0, c0, ox, oy, res)
-    n_clr, n_zone = int(np.count_nonzero(cleared_full)), max(1, int(np.count_nonzero(zmask)))
-    if not bbox_pts or n_clr < area_cells_for_m2(0.06, res, min_cells=12) or n_clr > 0.35 * n_zone:
+    if not _opened_area_valid(bbox_pts, int(np.count_nonzero(cleared_full)), int(np.count_nonzero(zmask)), res):
         return None, None
     return bbox_pts, (h, w)
 
@@ -301,11 +314,15 @@ def _filter_local_runs_tracker(local_runs: list, tracker, pose_xy: tuple) -> lis
     return [fr for r in local_runs for fr in _split_stripe_runs(filter_uncleaned_stripes(r, tracker, pose_xy)) if fr]
 
 
-def _plan_local_opened_runs(roi: dict, full_shape: tuple, sweep_angle_deg: float, lane_spacing_m: float, pose_xy: tuple, tracker, zid: str, zname: str, next_rid: int) -> list:
+def _uncleaned_opened_mask(roi: dict, full_shape: tuple, tracker) -> np.ndarray:
     clr_local = roi["live_cleared"] & roi["zone_sub"]
     if tracker is not None and getattr(tracker, "grid", None) is not None and tracker.grid.shape == full_shape:
         clr_local = clr_local & (~tracker.grid[roi["r0"] : roi["r1"], roi["c0"] : roi["c1"]])
-    opened_clean = _disk_dilation(clr_local, max(1.0, 0.20 / roi["res"])) & roi["safe"] & roi["zone_sub"]
+    return _disk_dilation(clr_local, max(1.0, 0.20 / roi["res"])) & roi["safe"] & roi["zone_sub"]
+
+
+def _plan_local_opened_runs(roi: dict, full_shape: tuple, sweep_angle_deg: float, lane_spacing_m: float, pose_xy: tuple, tracker, zid: str, zname: str, next_rid: int) -> list:
+    opened_clean = _uncleaned_opened_mask(roi, full_shape, tracker)
     if not np.any(opened_clean):
         return []
     theta0 = (-math.radians(float(sweep_angle_deg))) % math.pi

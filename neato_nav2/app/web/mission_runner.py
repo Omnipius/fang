@@ -101,19 +101,19 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         wanted = set(zone_ids)
         return all_zones, [z for z in all_zones if z["id"] in wanted]
 
+    @staticmethod
+    def _is_furniture_seg(seg) -> bool:
+        return len(seg) >= 3 and "furniture" in str(seg[2])
+
     def _strip_furniture_from_plan(self, plan: dict, zone_plans: list):
         for zp in zone_plans:
             zp["furniture_edge_waypoints"] = []
         if "segments" in plan:
-            plan["segments"] = [s for s in (plan.get("segments") or []) if not (len(s) >= 3 and "furniture" in str(s[2]))]
+            plan["segments"] = [s for s in (plan.get("segments") or []) if not self._is_furniture_seg(s)]
         if isinstance(plan.get("stats"), dict):
             plan["stats"]["furniture_loop_count"] = 0
 
-    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
-        sync_info = self.mgr.sync_keepout_mask()
-        all_zones, selected = self._select_zones(zone_ids)
-        if not selected:
-            return {"success": False, "message": "No matching cleaning zones selected"}
+    def _build_start_plan(self, selected: list, all_zones: list, lane_spacing_m: float, skip_furniture_loops: bool) -> tuple:
         self._clear_ephemeral_live_env()
         self._active_lane_spacing_m = float(lane_spacing_m)
         self._active_skip_furniture_loops = bool(skip_furniture_loops)
@@ -122,6 +122,14 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         zone_plans = plan.get("zone_plans") or []
         if skip_furniture_loops:
             self._strip_furniture_from_plan(plan, zone_plans)
+        return plan, zone_plans
+
+    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
+        sync_info = self.mgr.sync_keepout_mask()
+        all_zones, selected = self._select_zones(zone_ids)
+        if not selected:
+            return {"success": False, "message": "No matching cleaning zones selected"}
+        plan, zone_plans = self._build_start_plan(selected, all_zones, lane_spacing_m, skip_furniture_loops)
         self.mgr.last_preview = plan
         total_wps = self._count_plan_wps(zone_plans)
         if total_wps == 0:
@@ -249,6 +257,12 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
                 if has_live else None
             )
 
+    def _record_initial_battery(self, rs: dict):
+        cur_init = self.mgr.get_live_state(force=True)["status"]
+        fuel_pct = float(cur_init.get("fuel_pct") or 0.0)
+        if cur_init.get("fuel_valid") or fuel_pct > 0.0:
+            rs["battery_start_pct"] = fuel_pct
+
     def _prepare_mission_start(self, rs: dict) -> bool:
         if self.mgr.error_state:
             self.mgr.clear_error()
@@ -260,10 +274,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         if self.cancel_ev.is_set():
             rs["final_state"], rs["final_msg"] = "cancelled", "Cancelled before clean"
             return False
-        cur_init = self.mgr.get_live_state(force=True)["status"]
-        fuel_pct = float(cur_init.get("fuel_pct") or 0.0)
-        if cur_init.get("fuel_valid") or fuel_pct > 0.0:
-            rs["battery_start_pct"] = fuel_pct
+        self._record_initial_battery(rs)
         return True
 
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False):
