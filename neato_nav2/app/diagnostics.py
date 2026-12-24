@@ -87,6 +87,27 @@ class DiagnosticsStore:
             return None
         return self.compact_error_summary(rec)
 
+    @staticmethod
+    def _str_or(val, default: str = "") -> str:
+        return str(val or default)
+
+    @staticmethod
+    def _dict_or_empty(val) -> dict:
+        return dict(val or {})
+
+    @classmethod
+    def _fault_record(cls, fault_code, message, version, mission_info, snapshot, room_metrics) -> dict:
+        return {
+            "code": cls._str_or(fault_code, "FAULT"),
+            "message": cls._str_or(message, "Unknown fault"),
+            "time": _utc_iso(),
+            "version": cls._str_or(version),
+            "acknowledged": False,
+            "mission": cls._dict_or_empty(mission_info),
+            "snapshot": cls._dict_or_empty(snapshot),
+            "room_metrics": list(room_metrics or []),
+        }
+
     def latch_fault(
         self,
         fault_code: str,
@@ -96,16 +117,7 @@ class DiagnosticsStore:
         snapshot: dict,
         room_metrics: list = None,
     ) -> dict:
-        rec = {
-            "code": str(fault_code or "FAULT"),
-            "message": str(message or "Unknown fault"),
-            "time": _utc_iso(),
-            "version": str(version or ""),
-            "acknowledged": False,
-            "mission": dict(mission_info or {}),
-            "snapshot": dict(snapshot or {}),
-            "room_metrics": list(room_metrics or []),
-        }
+        rec = self._fault_record(fault_code, message, version, mission_info, snapshot, room_metrics)
         with self.lock:
             self._write_json_atomic(self.fault_path, rec)
         return rec
@@ -124,6 +136,20 @@ class DiagnosticsStore:
             except Exception:
                 return False
 
+    def _remove_run_file_quiet(self, fn: str):
+        try:
+            os.remove(os.path.join(self.runs_dir, fn))
+        except OSError:
+            pass
+
+    def _prune_old_runs(self, keep: int = 20):
+        files = sorted(
+            filter(lambda f: f.endswith(".json"), os.listdir(self.runs_dir)),
+            key=lambda fn: os.path.getmtime(os.path.join(self.runs_dir, fn)),
+        )
+        while len(files) > keep:
+            self._remove_run_file_quiet(files.pop(0))
+
     def save_run(self, run_rec: dict) -> str:
         raw_id = str(run_rec.get("run_id") or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"))
         run_id = re.sub(r"[^A-Za-z0-9_-]", "_", raw_id)
@@ -132,50 +158,36 @@ class DiagnosticsStore:
         path = os.path.join(self.runs_dir, f"{run_id}.json")
         with self.lock:
             self._write_json_atomic(path, rec)
-            files = sorted(
-                (f for f in os.listdir(self.runs_dir) if f.endswith(".json")),
-                key=lambda fn: os.path.getmtime(os.path.join(self.runs_dir, fn)),
-            )
-            while len(files) > 20:
-                oldest = files.pop(0)
-                try:
-                    os.remove(os.path.join(self.runs_dir, oldest))
-                except OSError:
-                    pass
+            self._prune_old_runs(20)
         return run_id
+
+    def _load_run_summary(self, fn: str):
+        try:
+            with open(os.path.join(self.runs_dir, fn), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return {
+                "run_id": d.get("run_id", fn[:-5]), "started_at": d.get("started_at"),
+                "ended_at": d.get("ended_at"), "version": d.get("version"),
+                "outcome": d.get("outcome"), "fault_code": d.get("fault_code"),
+                "message": d.get("message"), "zones": d.get("zones"),
+                "wp_done": d.get("wp_done"), "wp_total": d.get("wp_total"),
+                "battery_start_pct": d.get("battery_start_pct"),
+                "battery_end_pct": d.get("battery_end_pct"),
+                "overall_motion": d.get("overall_motion"),
+            }
+        except Exception:
+            return None
 
     def list_runs(self, limit: int = 15) -> list:
         with self.lock:
             if not os.path.isdir(self.runs_dir):
                 return []
             files = sorted(
-                (f for f in os.listdir(self.runs_dir) if f.endswith(".json")),
+                filter(lambda f: f.endswith(".json"), os.listdir(self.runs_dir)),
                 key=lambda fn: os.path.getmtime(os.path.join(self.runs_dir, fn)),
                 reverse=True,
             )[: max(1, int(limit))]
-            out = []
-            for fn in files:
-                try:
-                    with open(os.path.join(self.runs_dir, fn), "r", encoding="utf-8") as f:
-                        d = json.load(f)
-                    out.append({
-                        "run_id": d.get("run_id", fn[:-5]),
-                        "started_at": d.get("started_at"),
-                        "ended_at": d.get("ended_at"),
-                        "version": d.get("version"),
-                        "outcome": d.get("outcome"),
-                        "fault_code": d.get("fault_code"),
-                        "message": d.get("message"),
-                        "zones": d.get("zones"),
-                        "wp_done": d.get("wp_done"),
-                        "wp_total": d.get("wp_total"),
-                        "battery_start_pct": d.get("battery_start_pct"),
-                        "battery_end_pct": d.get("battery_end_pct"),
-                        "overall_motion": d.get("overall_motion"),
-                    })
-                except Exception:
-                    continue
-            return out
+            return list(filter(None, map(self._load_run_summary, files)))
 
     def load_run(self, run_id: str):
         if not run_id or not re.fullmatch(r"[A-Za-z0-9_-]+", str(run_id)):

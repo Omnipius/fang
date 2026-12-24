@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Shared environment constants, HA Supervisor helpers, and map metadata loader."""
 
+import json
 import os
 
 from PIL import Image
@@ -52,13 +53,16 @@ def _ha_get_state(entity_id: str) -> str:
         return ""
 
 
+def _bridge_entity_prefix():
+    if not (BRIDGE_SWITCH.startswith("switch.") and BRIDGE_SWITCH.endswith("_nav2_bridge")):
+        return ""
+    return BRIDGE_SWITCH[len("switch."):-len("_nav2_bridge")]
+
+
 def _ha_button_for(suffix: str) -> str:
     """Derive a Neato ESPHome button entity ID from BRIDGE_SWITCH (defaults to neato_vacuum)."""
-    if BRIDGE_SWITCH.startswith("switch.") and BRIDGE_SWITCH.endswith("_nav2_bridge"):
-        prefix = BRIDGE_SWITCH[len("switch."):-len("_nav2_bridge")]
-        if prefix:
-            return f"button.{prefix}_{suffix}"
-    return f"button.neato_vacuum_{suffix}"
+    prefix = _bridge_entity_prefix()
+    return f"button.{prefix}_{suffix}" if prefix else f"button.neato_vacuum_{suffix}"
 
 
 def _ha_press_button(entity_id: str) -> bool:
@@ -72,30 +76,40 @@ def _ha_press_button(entity_id: str) -> bool:
         return False
 
 
+def _fetch_supervisor_addon_ver() -> str:
+    try:
+        data = supervisor_json("GET", "/addons/self/info", SUPERVISOR_TOKEN, timeout=3.0).get("data", {})
+        return str(data.get("version") or "").strip()
+    except Exception:
+        return ""
+
+
 def _detect_addon_version() -> str:
-    if SUPERVISOR_TOKEN:
-        try:
-            data = supervisor_json("GET", "/addons/self/info", SUPERVISOR_TOKEN, timeout=3.0).get("data", {})
-            ver = str(data.get("version") or "").strip()
-            if ver:
-                return ver
-        except Exception:
-            pass
-    return "0.0.1-alpha.1"
+    ver = _fetch_supervisor_addon_ver() if SUPERVISOR_TOKEN else ""
+    return ver or "0.0.1-alpha.1"
 
 
 ADDON_VERSION = _detect_addon_version()
 
 
+def _apply_yaml_meta_line(meta: dict, ln: str):
+    if ln.startswith("resolution:"):
+        meta["resolution"] = float(ln.split(":", 1)[1])
+    elif ln.startswith("origin:"):
+        meta["origin"] = json.loads(ln.split(":", 1)[1])
+
+
+def _load_yaml_meta(meta: dict):
+    if not os.path.exists(MAP_YAML):
+        return
+    with open(MAP_YAML, "r", encoding="utf-8") as f:
+        for ln in f:
+            _apply_yaml_meta_line(meta, ln)
+
+
 def load_map_meta() -> dict:
     meta = {"resolution": 0.05, "origin": [-4.0, -4.0, 0.0], "width": 160, "height": 160}
-    if os.path.exists(MAP_YAML):
-        with open(MAP_YAML, "r", encoding="utf-8") as f:
-            for ln in f:
-                if ln.startswith("resolution:"):
-                    meta["resolution"] = float(ln.split(":", 1)[1])
-                elif ln.startswith("origin:"):
-                    meta["origin"] = json.loads(ln.split(":", 1)[1])
+    _load_yaml_meta(meta)
     if os.path.exists(MAP_PGM):
         with Image.open(MAP_PGM) as im:
             meta["width"], meta["height"] = im.size

@@ -27,23 +27,34 @@ class MotionPrimitivesMixin:
             return "uart_recovered"
         return "fault"
 
+    def _uart_abort_check(self):
+        if not self.engaged or self.wheel_drops:
+            return "fault"
+        if self.goal_cancel_ev.is_set():
+            self._send_line("#STOP_WHEELS")
+            return "cancelled"
+        return None
+
+    def _uart_poll_step(self):
+        st = self._uart_abort_check()
+        if st is not None:
+            return st
+        return "recovered" if self.uart_recovered_ev.wait(timeout=0.10) else None
+
     def _wait_uart_during_motion(self) -> str:
-        rec_deadline = time.monotonic() + 5.5
-        while time.monotonic() < rec_deadline:
-            if not self.engaged or self.wheel_drops:
-                return "fault"
-            if self.goal_cancel_ev.is_set():
-                self._send_line("#STOP_WHEELS")
-                return "cancelled"
-            if self.uart_recovered_ev.wait(timeout=0.10):
-                break
+        rec_deadline, st = time.monotonic() + 5.5, None
+        while st is None and time.monotonic() < rec_deadline:
+            st = self._uart_poll_step()
         return self._post_uart_wait_status()
+
+    def _obstacle_or_bumper_set(self) -> bool:
+        return self.obstacle_ev.is_set() or self.bumper_ev.is_set()
 
     def _check_obstacle_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
         if stop_on_bumper and self.bumper_ev.is_set():
             self.bumper_ev.clear()
             return "bumper"
-        if stop_on_obstacle and (self.obstacle_ev.is_set() or self.bumper_ev.is_set()):
+        if stop_on_obstacle and self._obstacle_or_bumper_set():
             self.obstacle_ev.clear()
             self.bumper_ev.clear()
             self._send_line("#STOP_WHEELS")
@@ -78,19 +89,23 @@ class MotionPrimitivesMixin:
         self._send_line("#STOP_WHEELS")
         return "timeout"
 
+    def _motion_wait_step(self, ev: threading.Event, deadline: float, stop_on_obstacle: bool, stop_on_bumper: bool):
+        res = self._poll_motion_abort(stop_on_obstacle, stop_on_bumper)
+        if res is not None:
+            return res
+        if ev.is_set():
+            return "done"
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return "expired"
+        self._wait_motion_cond(min(0.08, rem))
+        return None
+
     def _wait_motion_ev(self, ev: threading.Event, timeout_s: float, stop_on_obstacle: bool = False, stop_on_bumper: bool = False) -> str:
-        deadline = time.monotonic() + float(timeout_s)
-        while time.monotonic() < deadline:
-            res = self._poll_motion_abort(stop_on_obstacle, stop_on_bumper)
-            if res is not None:
-                return res
-            if ev.is_set():
-                return "done"
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                break
-            self._wait_motion_cond(min(0.08, rem))
-        return self._finish_motion_wait(ev, stop_on_obstacle, stop_on_bumper)
+        deadline, res = time.monotonic() + float(timeout_s), None
+        while res is None and time.monotonic() < deadline:
+            res = self._motion_wait_step(ev, deadline, stop_on_obstacle, stop_on_bumper)
+        return self._finish_motion_wait(ev, stop_on_obstacle, stop_on_bumper) if res in (None, "expired") else res
 
     def _send_move_m(self, dist_m: float, speed_mps: float = 0.06):
         """Send #MOVE with firmware units (millimeters and mm/s)."""
@@ -130,40 +145,49 @@ class MotionPrimitivesMixin:
             return "cancelled"
         return self._ir_wall_abort(max_ws_mm)
 
+    def _ir_falloff_step(self, deadline: float, max_ws_mm: float):
+        res = self._ir_falloff_poll(max_ws_mm)
+        if res is not None:
+            return res
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return "expired"
+        self._wait_motion_cond(min(0.04, rem))
+        return None
+
     def _wait_ir_falloff_loop(self, timeout_s: float, max_ws_mm: float) -> str:
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            res = self._ir_falloff_poll(max_ws_mm)
-            if res is not None:
-                return res
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                break
-            self._wait_motion_cond(min(0.04, rem))
+        deadline, res = time.monotonic() + timeout_s, None
+        while res is None and time.monotonic() < deadline:
+            res = self._ir_falloff_step(deadline, max_ws_mm)
+        if res not in (None, "expired"):
+            return res
         res = self._ir_falloff_poll(max_ws_mm)
         return res if res is not None else "done"
+
+    def _run_move_primitive_body(self, dist_m: float, speed_mps: float, stop_on_ir_falloff: bool, stop_on_obstacle: bool) -> dict:
+        d_m, spd = float(dist_m), max(0.05, float(speed_mps))
+        zero = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
+        if stop_on_ir_falloff and d_m < 0.0:
+            return self._move_reverse_with_ir_falloff(d_m, spd, zero)
+        self.move_done_ev.clear()
+        self.stalled_ev.clear()
+        self.obstacle_ev.clear()
+        self.bumper_ev.clear()
+        self._send_move_m(d_m, spd)
+        tout = max(3.5, abs(d_m) / spd + 2.5)
+        st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle))
+        return {"success": st_m not in ("cancelled", "fault"), "status": st_m}
 
     def execute_move_primitive(
         self, dist_m: float, speed_mps: float = 0.06,
         stop_on_ir_falloff: bool = False, stop_on_obstacle: bool = False,
     ) -> dict:
         """Execute an explicit linear move (m) with optional right-IR corner-falloff stop."""
-        if not self.engaged or not self.auto_mode or not self.sock:
+        if not self._ready_for_motion():
             return {"success": False, "message": "Engage robot first"}
         self._in_corner_maneuver = True
         try:
-            d_m, spd = float(dist_m), max(0.05, float(speed_mps))
-            zero = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
-            if stop_on_ir_falloff and d_m < 0.0:
-                return self._move_reverse_with_ir_falloff(d_m, spd, zero)
-            self.move_done_ev.clear()
-            self.stalled_ev.clear()
-            self.obstacle_ev.clear()
-            self.bumper_ev.clear()
-            self._send_move_m(d_m, spd)
-            tout = max(3.5, abs(d_m) / spd + 2.5)
-            st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle))
-            return {"success": st_m not in ("cancelled", "fault"), "status": st_m}
+            return self._run_move_primitive_body(dist_m, speed_mps, stop_on_ir_falloff, stop_on_obstacle)
         finally:
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False

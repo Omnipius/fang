@@ -252,6 +252,13 @@ class NeatoDriver(
         self._slam_odom_offset = [0.0, 0.0, 0.0]
         self._slam_odom_started = False
 
+    def _init_remap_builder(self):
+        try:
+            map_res = max(0.01, min(0.05, float(os.environ.get("NEATO_MAP_RESOLUTION", "0.01"))))
+        except ValueError:
+            map_res = 0.01
+        self._remap_2cm = Remap2cmBuilder(resolution=map_res) if (self.parallel_slam or self.mode == "mapping") else None
+
     def _init_localization_state(self):
         self._tf_lock, self._loc_lock, self._chamfer_lock, self._env_lock = threading.Lock(), threading.Lock(), threading.Lock(), threading.Lock()
         self._handshake_lock = threading.Lock()
@@ -274,11 +281,7 @@ class NeatoDriver(
         self.kinematics = load_kinematics()
         self.motion_tracker = MotionQualityTracker(wall_sensor_zero_mm=float(self.kinematics.get("wall_sensor_zero_mm", 0.0)))
         self._static_map_cache = self._live_plan_map_cache = self.active_goal_id = self.goal_thread = None
-        try:
-            map_res = max(0.01, min(0.05, float(os.environ.get("NEATO_MAP_RESOLUTION", "0.01"))))
-        except ValueError:
-            map_res = 0.01
-        self._remap_2cm = Remap2cmBuilder(resolution=map_res) if (self.parallel_slam or self.mode == "mapping") else None
+        self._init_remap_builder()
         self._realtime_tracker = None
         self._frontier_explorer = self._auto_calibrator = None
         self._live_plan_map_ver = self._nav2_live_map_ver = -1

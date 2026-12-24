@@ -14,12 +14,20 @@ def _plane_bounds(is_corner: bool) -> tuple:
     return (0.09, 0.025, 0.09, 40.0) if is_corner else (0.24, 0.04, 0.16, 50.0)
 
 
+def _yaw_within_plane(pth: float, goal_yaw: float, max_ang: float) -> bool:
+    return abs(_wrap_angle(float(pth) - float(goal_yaw))) <= math.radians(max_ang)
+
+
+def _plane_proj_within(px: float, py: float, gx: float, gy: float, goal_yaw: float, max_along: float, max_lat: float) -> bool:
+    fx, fy = math.cos(float(goal_yaw)), math.sin(float(goal_yaw))
+    return ((gx - px) * fx + (gy - py) * fy) <= max_along and abs(-(gx - px) * fy + (gy - py) * fx) <= max_lat
+
+
 def _crossed_end_plane(px: float, py: float, pth, gx: float, gy: float, goal_yaw, dist_goal: float, is_corner: bool) -> bool:
     if goal_yaw is None or pth is None: return False
     max_d, max_along, max_lat, max_ang = _plane_bounds(is_corner)
-    if dist_goal > max_d or abs(_wrap_angle(float(pth) - float(goal_yaw))) > math.radians(max_ang): return False
-    fx, fy = math.cos(float(goal_yaw)), math.sin(float(goal_yaw))
-    return ((gx - px) * fx + (gy - py) * fy) <= max_along and abs(-(gx - px) * fy + (gy - py) * fx) <= max_lat
+    if dist_goal > max_d or not _yaw_within_plane(pth, goal_yaw, max_ang): return False
+    return _plane_proj_within(px, py, gx, gy, goal_yaw, max_along, max_lat)
 
 
 def _goal_seg_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float, max_d: float = 0.22, min_ratio: float = 0.85) -> bool:
@@ -104,21 +112,29 @@ def _record_anchor(runner, pose, since: float):
     runner._stationary_pause_yaw = float(pose[2]) if (pose and len(pose) >= 3) else None
 
 
+def _ahead_clean_on_resume(tracker, pose, goal_xy) -> bool:
+    if tracker is None or not (pose and len(pose) >= 3):
+        return False
+    return bool(tracker.is_brush_ahead_cleaned(float(pose[0]), float(pose[1]), float(pose[2]), lookahead_m=0.55, goal_xy=goal_xy))
+
+
 def _rearm_after_pause(runner, pose, tracker, vacuum: bool, brush: bool, goal_xy):
     runner._eco_paused_stationary = False
     if runner._motors_desired_on:
         return
-    ahead_clean = (
-        tracker is not None and bool(pose and len(pose) >= 3)
-        and tracker.is_brush_ahead_cleaned(float(pose[0]), float(pose[1]), float(pose[2]), lookahead_m=0.55, goal_xy=goal_xy)
-    )
-    if not ahead_clean:
+    if not _ahead_clean_on_resume(tracker, pose, goal_xy):
         runner._set_clean_motors(True, vacuum, brush, reason="resumed motion")
+
+
+def _moved_since_anchor(pose, runner) -> tuple:
+    if not (pose and len(pose) >= 2):
+        return 0.0, 0.0
+    return _pose_deltas(pose, getattr(runner, "_stationary_pause_xy", None), getattr(runner, "_stationary_pause_yaw", None))
 
 
 def _is_moving(s: dict, pose, runner, v_lim: float, w_lim: float, d_lim: float, a_lim: float) -> bool:
     vx, vth = _vel_pair(s)
-    moved, turned = _pose_deltas(pose, getattr(runner, "_stationary_pause_xy", None), getattr(runner, "_stationary_pause_yaw", None)) if (pose and len(pose) >= 2) else (0.0, 0.0)
+    moved, turned = _moved_since_anchor(pose, runner)
     return vx > v_lim or vth > w_lim or moved >= d_lim or turned >= a_lim
 
 
@@ -137,16 +153,20 @@ def _update_idle_pause_timer(runner, pose, vacuum: bool, brush: bool):
         runner._set_clean_motors(False, vacuum, brush, reason="stationary pause", force=True)
 
 
-def update_stationary_pause_eco(runner, s: dict, pose, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy):
-    """Spin down motors after >=5s truly stationary wait; keep anchor fixed until motion resumes."""
-    if not allow_eco or not (vacuum or brush):
-        return
+def _update_active_pause_eco(runner, s: dict, pose, tracker, vacuum: bool, brush: bool, goal_xy):
     if getattr(runner, "_eco_paused_stationary", False):
         _handle_paused_state(runner, s, pose, tracker, vacuum, brush, goal_xy)
     elif _is_moving(s, pose, runner, 0.015, 0.03, 0.03, 0.08):
         _record_anchor(runner, pose, 0.0)
     else:
         _update_idle_pause_timer(runner, pose, vacuum, brush)
+
+
+def update_stationary_pause_eco(runner, s: dict, pose, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy):
+    """Spin down motors after >=5s truly stationary wait; keep anchor fixed until motion resumes."""
+    if not allow_eco or not (vacuum or brush):
+        return
+    _update_active_pause_eco(runner, s, pose, tracker, vacuum, brush, goal_xy)
 
 
 def _eco_streak_ready(runner, px: float, py: float, now_m: float) -> bool:
@@ -178,14 +198,18 @@ def _ahead_cleaned_for_chain(tracker, px: float, py: float, pth: float, goal_xy,
     return all(tracker.is_segment_cleaned(float(a["x"]), float(a["y"]), float(b["x"]), float(b["y"])) for a, b in zip(chain_wps[:-1], chain_wps[1:]))
 
 
+def _rearm_for_uncleaned(runner, vacuum: bool, brush: bool):
+    runner._reset_cleaned_streak()
+    if not runner._motors_desired_on:
+        runner._set_clean_motors(True, vacuum, brush, reason="approaching uncleaned floor")
+
+
 def update_eco_motors(runner, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool, chain_wps: list = None):
     """Toggle eco motors off over long cleaned stretches and back on before uncleaned floor."""
     if getattr(runner, "_eco_paused_stationary", False):
         return
     if not _ahead_cleaned_for_chain(tracker, px, py, pth, goal_xy, chain_wps):
-        runner._reset_cleaned_streak()
-        if not runner._motors_desired_on:
-            runner._set_clean_motors(True, vacuum, brush, reason="approaching uncleaned floor")
+        _rearm_for_uncleaned(runner, vacuum, brush)
         return
     if runner._motors_desired_on:
         _check_eco_turn_off(runner, tracker, px, py, pth, goal_xy, vacuum, brush)

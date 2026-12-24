@@ -14,13 +14,23 @@ def drive_phase_indices(wps: list, phase: str) -> list:
     return [k for k, w in enumerate(wps) if w.get("action", "drive") == "drive" and w.get("phase") == phase]
 
 
-def pick_splice_start_idx(open_new: list, anchor: tuple, nearest_fn) -> int:
+def _is_drive_wp(w: dict) -> bool:
+    return w.get("action", "drive") == "drive"
+
+
+def _nearest_edge_splice(open_new: list, anchor: tuple, nearest_fn):
     edge_drive = drive_phase_indices(open_new, "edge")
-    if edge_drive:
-        best_e = nearest_fn(open_new, edge_drive, anchor)
-        if dist_xy(open_new[best_e], anchor) <= 0.35:
-            return best_e
-    drive_idxs = [k for k, w in enumerate(open_new) if w.get("action", "drive") == "drive"]
+    if not edge_drive:
+        return None
+    best_e = nearest_fn(open_new, edge_drive, anchor)
+    return best_e if dist_xy(open_new[best_e], anchor) <= 0.35 else None
+
+
+def pick_splice_start_idx(open_new: list, anchor: tuple, nearest_fn) -> int:
+    best_e = _nearest_edge_splice(open_new, anchor, nearest_fn)
+    if best_e is not None:
+        return best_e
+    drive_idxs = [k for k in range(len(open_new)) if _is_drive_wp(open_new[k])]
     return nearest_fn(open_new, drive_idxs or list(range(len(open_new))), anchor)
 
 
@@ -111,13 +121,14 @@ def is_near_any(wp: dict, pts: list, tol_m: float = 0.15) -> bool:
     return any(math.hypot(wx - px, wy - py) <= tol_m for px, py in pts)
 
 
+def _tail_starts_corner(tail: list) -> bool:
+    return tail[0].get("corner") in ("inside", "outside") or (len(tail) > 1 and tail[1].get("action") == "reverse")
+
+
 def tail_repeats_recent_corner(tail: list, recent_corners: list, tol_m: float = 0.15) -> bool:
     if not tail or not recent_corners:
         return False
-    starts_corner = tail[0].get("corner") in ("inside", "outside") or (
-        len(tail) > 1 and tail[1].get("action") == "reverse"
-    )
-    return starts_corner and is_near_any(tail[0], recent_corners, tol_m=tol_m)
+    return _tail_starts_corner(tail) and is_near_any(tail[0], recent_corners, tol_m=tol_m)
 
 
 def line_start_for_wp(ring: list, idx: int, target_wp: dict, did_rc: bool):
@@ -131,16 +142,15 @@ def line_start_for_wp(ring: list, idx: int, target_wp: dict, did_rc: bool):
 
 
 def next_drive_wp(wps: list, start_idx: int):
-    for w in wps[start_idx:]:
-        if w.get("action", "drive") == "drive":
-            return w
-    return None
+    return next(filter(_is_drive_wp, wps[start_idx:]), None)
+
+
+def _line_yaw_if_far(target_wp: dict, line_s):
+    dx, dy = float(target_wp["x"]) - float(line_s[0]), float(target_wp["y"]) - float(line_s[1])
+    return math.atan2(dy, dx) if math.hypot(dx, dy) >= 0.05 else None
 
 
 def edge_goal_yaw(target_wp: dict, line_s):
-    if line_s is not None:
-        dx, dy = float(target_wp["x"]) - float(line_s[0]), float(target_wp["y"]) - float(line_s[1])
-        if math.hypot(dx, dy) >= 0.05:
-            return math.atan2(dy, dx)
-    return target_wp.get("yaw")
+    lyaw = _line_yaw_if_far(target_wp, line_s) if line_s is not None else None
+    return target_wp.get("yaw") if lyaw is None else lyaw
 

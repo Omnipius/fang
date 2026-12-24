@@ -49,6 +49,12 @@ from web.routes_zones import register_zone_routes
 logging.basicConfig(level=logging.INFO, format="[%(name)s] %(levelname)s: %(message)s")
 
 
+async def _shutdown_manager(mgr):
+    mgr.stop_stack()
+    if mgr.mqtt_bridge:
+        mgr.mqtt_bridge.stop()
+
+
 def create_app():
     meta = load_map_meta()
     mgr = Nav2Manager(meta)
@@ -73,13 +79,7 @@ def create_app():
     start_idle_watchdog(mgr, mission)
 
     app = web.Application()
-
-    async def on_shutdown(_app):
-        mgr.stop_stack()
-        if mgr.mqtt_bridge:
-            mgr.mqtt_bridge.stop()
-
-    app.on_shutdown.append(on_shutdown)
+    app.on_shutdown.append(lambda _app: _shutdown_manager(mgr))
     register_control_routes(app, mgr, mission, calibrator)
     register_map_routes(app, mgr, mission)
     register_zone_routes(app, mgr, mission)

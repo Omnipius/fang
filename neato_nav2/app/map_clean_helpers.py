@@ -2,16 +2,21 @@
 # Copyright (c) 2026 Omnipius
 """Pure helpers for map cleaning, furniture recognition, wall features, and layers."""
 
+import itertools
 import math
 import numpy as np
+
+
+def _morph_cross_step(out: np.ndarray, cval: bool, dilate_op: bool) -> np.ndarray:
+    p = np.pad(out, 1, mode="constant", constant_values=cval)
+    nb = (out, p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:])
+    return np.logical_or.reduce(nb) if dilate_op else np.logical_and.reduce(nb)
 
 
 def morph_cross_np(mask: np.ndarray, r: int, cval: bool, dilate_op: bool) -> np.ndarray:
     out = mask.copy()
     for _ in range(r):
-        p = np.pad(out, 1, mode="constant", constant_values=cval)
-        nb = (out, p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:])
-        out = np.logical_or.reduce(nb) if dilate_op else np.logical_and.reduce(nb)
+        out = _morph_cross_step(out, cval, dilate_op)
     return out
 
 
@@ -52,15 +57,17 @@ def quad_diag_err(pts: list, res: float):
     return abs(d0 - d1) / hi
 
 
+def _opp_err_bad(e02: float, e13: float, sides: list) -> bool:
+    return max(e02, e13) > 0.14 and max(abs(sides[0] - sides[2]), abs(sides[1] - sides[3])) > 0.06
+
+
 def quad_opp_err(sides: list):
     lo, hi = min(sides), max(sides)
     if lo < 0.22 or hi > 1.55 or hi / lo > 3.0:
         return None
     e02 = abs(sides[0] - sides[2]) / max(sides[0], sides[2])
     e13 = abs(sides[1] - sides[3]) / max(sides[1], sides[3])
-    if max(e02, e13) > 0.14 and max(abs(sides[0] - sides[2]), abs(sides[1] - sides[3])) > 0.06:
-        return None
-    return e02 + e13
+    return None if _opp_err_bad(e02, e13, sides) else (e02 + e13)
 
 
 def tripod_sides(a: dict, b: dict, c: dict, res: float) -> tuple:
@@ -79,19 +86,25 @@ def tripod_score(lo: float, hi: float, s1: float, s2: float, s3: float, pts: tup
     return (hi / lo - 1.0) * 20.0 + 3.5 * n_weak + 1.5 * ((s1 + s2 + s3) / 3.0)
 
 
+def _append_face_hit(out: list, close_v, r: int, bc: int, wdir: int, d: int, w: int) -> None:
+    c = bc + wdir * d
+    if 0 <= c < w and close_v[r, c]:
+        out.append(c)
+
+
 def bumpout_face_hits(close_v, s0: int, s1: int, br: int, bc: int, wdir: int) -> list:
-    w = close_v.shape[1]
-    out = []
-    for r in range(max(s0, br - 2), min(s1, br + 2) + 1):
-        for d in range(0, 4):
-            c = bc + wdir * d
-            if 0 <= c < w and close_v[r, c]:
-                out.append(c)
+    w, out = close_v.shape[1], []
+    for r, d in itertools.product(range(max(s0, br - 2), min(s1, br + 2) + 1), range(0, 4)):
+        _append_face_hit(out, close_v, r, bc, wdir, d, w)
     return out
 
 
+def _col_in_ext(ext_v, r: int, c: int, w_v: int) -> bool:
+    return (0 <= c < w_v) and bool(ext_v[r, c])
+
+
 def is_overhang_cell_isolated(ext_v, s0: int, s1: int, r: int, c: int, h_v: int, w_v: int) -> bool:
-    if not (0 <= c < w_v) or not ext_v[r, c]:
+    if not _col_in_ext(ext_v, r, c, w_v):
         return False
     cont_lo = s0 > 0 and bool(ext_v[s0 - 1, c])
     cont_hi = s1 + 1 < h_v and bool(ext_v[s1 + 1, c])
@@ -114,19 +127,23 @@ def _cell_unvisited(mask: np.ndarray, vis: np.ndarray, ny: int, nx: int, h: int,
     return 0 <= ny < h and 0 <= nx < w and bool(mask[ny, nx]) and not bool(vis[ny, nx])
 
 
+def _enqueue_if_unvisited(mask: np.ndarray, vis: np.ndarray, q, ny: int, nx: int, h: int, w: int) -> None:
+    if _cell_unvisited(mask, vis, ny, nx, h, w):
+        vis[ny, nx] = True
+        q.append((ny, nx))
+
+
 def enqueue_4_nbrs(mask: np.ndarray, vis: np.ndarray, q, cy: int, cx: int, h: int, w: int) -> None:
     for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        ny, nx = cy + dy, cx + dx
-        if _cell_unvisited(mask, vis, ny, nx, h, w):
-            vis[ny, nx] = True
-            q.append((ny, nx))
+        _enqueue_if_unvisited(mask, vis, q, cy + dy, cx + dx, h, w)
+
+
+def _nbr8_col_ok(dy: int, dx: int, nx: int, w: int) -> bool:
+    return (dy != 0 or dx != 0) and 0 <= nx < w
 
 
 def neighbors_8_row(ny: int, cx: int, dy: int, w: int):
-    for dx in (-1, 0, 1):
-        nx = cx + dx
-        if (dy != 0 or dx != 0) and 0 <= nx < w:
-            yield ny, nx
+    return map(lambda dx: (ny, cx + dx), filter(lambda dx: _nbr8_col_ok(dy, dx, cx + dx, w), (-1, 0, 1)))
 
 
 def blob_meets_nested(unk_pts: list, occ_pts: list, min_nested: int) -> bool:

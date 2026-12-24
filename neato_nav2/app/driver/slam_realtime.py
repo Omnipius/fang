@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Per-ray motion deskew and fast 2-stage correlative 2 cm realtime scan-to-map aligner."""
 
+import itertools
 import math
 import threading
 
@@ -25,6 +26,13 @@ def _apply_ray_deskew(px, py, degs_v, vx: float, vth: float, lds_hz: float, lds_
     return (float(vx) * dt_ray + cd * px - sd * py).astype(np.float32), (sd * px + cd * py).astype(np.float32)
 
 
+def _valid_scan_mask(r_arr: np.ndarray, max_range: float, tilt_dropped) -> np.ndarray:
+    valid = np.isfinite(r_arr) & (r_arr >= 0.16) & (r_arr <= float(max_range))
+    if tilt_dropped is not None and len(tilt_dropped) >= 360:
+        valid &= ~np.asarray(tilt_dropped[:360], dtype=bool)
+    return valid
+
+
 def deskew_scan_points(
     ranges: list, vx: float, vth: float, lds_hz: float, lds_is_cw: bool,
     laser_x: float = -0.0929, laser_y: float = -0.0007, tilt_dropped=None, max_range: float = 4.20,
@@ -33,9 +41,7 @@ def deskew_scan_points(
     if ranges is None or len(ranges) < 360:
         return _empty_deskew_pts()
     r_arr, degs = np.asarray(ranges[:360], dtype=np.float32), np.arange(360, dtype=np.int32)
-    valid = np.isfinite(r_arr) & (r_arr >= 0.16) & (r_arr <= float(max_range))
-    if tilt_dropped is not None and len(tilt_dropped) >= 360:
-        valid &= ~np.asarray(tilt_dropped[:360], dtype=bool)
+    valid = _valid_scan_mask(r_arr, max_range, tilt_dropped)
     rs, degs_v = r_arr[valid], degs[valid]
     if rs.size == 0:
         return _empty_deskew_pts()
@@ -127,6 +133,13 @@ def _dilate_occ_tol(occ: np.ndarray, res_m: float) -> np.ndarray:
     return occ_dil
 
 
+def _coarse_like_pair(occ: np.ndarray, bh: int, ox: float, oy: float, r0: int, c0: int, inv_res: float, res_m: float) -> tuple:
+    if res_m < 0.015 and min(occ.shape) >= 8:
+        coarse_meta = _build_coarse_meta(occ, bh, ox, oy, r0, c0, inv_res)
+        return coarse_meta, coarse_meta["like"]
+    return None, _blur_likelihood_coarse(occ)
+
+
 def _extract_local_likelihood(builder, cx: float, cy: float, half_m: float = 4.5):
     snap = _snapshot_lo_patch(builder, cx, cy, half_m)
     if snap is None:
@@ -136,15 +149,28 @@ def _extract_local_likelihood(builder, cx: float, cy: float, half_m: float = 4.5
     if int(np.count_nonzero(occ)) < 40:
         return None
     like = _blur_likelihood(occ)
-    use_coarse = res_m < 0.015 and min(occ.shape) >= 8
-    coarse_meta = _build_coarse_meta(occ, bh, ox, oy, r0, c0, inv_res) if use_coarse else None
-    like_coarse = coarse_meta["like"] if coarse_meta else _blur_likelihood_coarse(occ)
+    coarse_meta, like_coarse = _coarse_like_pair(occ, bh, ox, oy, r0, c0, inv_res, res_m)
     return {
         "like": like, "like_coarse": like_coarse, "coarse_meta": coarse_meta,
         "occ_dil": _dilate_occ_tol(occ, res_m), "obs": obs_sub, "r0": r0, "c0": c0,
         "lh": like.shape[0], "lw": like.shape[1],
         "bh": bh, "ox": ox, "oy": oy, "inv_res": inv_res, "res_m": res_m,
     }
+
+
+def _eval_single_offset(
+    like: np.ndarray, base_c: np.ndarray, base_r: np.ndarray, lh: int, lw: int,
+    inv_res: float, px: float, py: float, ty: float, dx: float, dy: float,
+    n_pts: int, yaw_pen: float, best_sc: float, best_pose: tuple,
+) -> tuple:
+    cs = base_c + int(round(dx * inv_res))
+    rs = base_r - int(round(dy * inv_res))
+    inb = (rs >= 0) & (rs < lh) & (cs >= 0) & (cs < lw)
+    if not np.any(inb):
+        return best_sc, best_pose
+    sc = float(np.sum(like[rs[inb], cs[inb]]))
+    sc -= 0.03 * ((dx * dx + dy * dy) / (0.08 * 0.08)) * (n_pts * 0.04) + yaw_pen
+    return (sc, (px + dx, py + dy, ty)) if sc > best_sc else (best_sc, best_pose)
 
 
 def _eval_candidates_for_yaw(
@@ -163,17 +189,10 @@ def _eval_candidates_for_yaw(
     base_r = (bh - 1) - np.rint((py + ry_p - oy) * inv_res).astype(np.int32) - r0
     best_sc, best_pose = -1e9, (px, py, ty)
     yaw_pen = 0.02 * ((yaw_deg / 6.0) ** 2) * (n_pts * 0.04)
-    for dx in offs_m:
-        cs = base_c + int(round(dx * inv_res))
-        for dy in offs_m:
-            rs = base_r - int(round(dy * inv_res))
-            inb = (rs >= 0) & (rs < lh) & (cs >= 0) & (cs < lw)
-            if not np.any(inb):
-                continue
-            sc = float(np.sum(like[rs[inb], cs[inb]]))
-            sc -= 0.03 * ((dx * dx + dy * dy) / (0.08 * 0.08)) * (n_pts * 0.04) + yaw_pen
-            if sc > best_sc:
-                best_sc, best_pose = sc, (px + dx, py + dy, ty)
+    for dx, dy in itertools.product(offs_m, offs_m):
+        best_sc, best_pose = _eval_single_offset(
+            like, base_c, base_r, lh, lw, inv_res, px, py, ty, dx, dy, n_pts, yaw_pen, best_sc, best_pose
+        )
     return best_sc, best_pose
 
 
@@ -256,6 +275,10 @@ class RealtimeMappingTracker:
             self.reject_streak = 0
 
     @staticmethod
+    def _pick_better_pose(sc: float, pose: tuple, best_sc: float, best_pose: tuple) -> tuple:
+        return (sc, pose) if sc > best_sc else (best_sc, best_pose)
+
+    @staticmethod
     def _search_stage(
         patch: dict, lx_s: np.ndarray, ly_s: np.ndarray,
         pred: tuple, yaw_range, offs_m: tuple, like_key: str = "like",
@@ -266,32 +289,37 @@ class RealtimeMappingTracker:
             sc, pose = _eval_candidates_for_yaw(
                 patch, lx_s, ly_s, pred[0], pred[1], pred[2], yd, offs_m, n_pts, like_key=like_key
             )
-            if sc > best_sc:
-                best_sc, best_pose = sc, pose
+            best_sc, best_pose = RealtimeMappingTracker._pick_better_pose(sc, pose, best_sc, best_pose)
         return best_pose
 
+    @staticmethod
+    def _coarse_patch_and_key(patch: dict) -> tuple:
+        cm = patch.get("coarse_meta")
+        return (cm, "like") if cm else (patch, "like_coarse")
+
     def _coarse_search(self, patch: dict, lx_s: np.ndarray, ly_s: np.ndarray, pred: tuple, wide: bool) -> tuple:
-        c_patch = patch.get("coarse_meta") or patch
-        c_key = "like" if patch.get("coarse_meta") else "like_coarse"
+        c_patch, c_key = self._coarse_patch_and_key(patch)
         c_yaws_w = tuple(float(y) for y in range(-24, 25, 2))
         c_offs_w = (-0.24, -0.16, -0.08, 0.0, 0.08, 0.16, 0.24)
         if wide:
             return self._search_stage(c_patch, lx_s, ly_s, pred, c_yaws_w, c_offs_w, like_key=c_key)
-        c_yaws = (-8.0, -4.0, 0.0, 4.0, 8.0)
-        c_offs = (-0.12, -0.06, 0.0, 0.06, 0.12)
-        c_pose = self._search_stage(c_patch, lx_s, ly_s, pred, c_yaws, c_offs, like_key=c_key)
+        c_pose = self._search_stage(c_patch, lx_s, ly_s, pred, (-8.0, -4.0, 0.0, 4.0, 8.0), (-0.12, -0.06, 0.0, 0.06, 0.12), like_key=c_key)
         hf_obs, _n_obs, _hf_all = _observed_hit_stats(patch, lx_s, ly_s, *c_pose)
         if hf_obs < 0.45:
             return self._search_stage(c_patch, lx_s, ly_s, pred, c_yaws_w, c_offs_w, like_key=c_key)
         return c_pose
 
+    @staticmethod
+    def _novel_or(novel: bool, pred_val: float, aligned_val: float) -> float:
+        return pred_val if novel else aligned_val
+
     def _format_align_result(self, px, py, pth, ax, ay, ath, hf_obs, hf_all, n_obs) -> dict:
         novel = n_obs < 12
         return {
-            "x": px if novel else ax, "y": py if novel else ay, "th": pth if novel else ath,
+            "x": self._novel_or(novel, px, ax), "y": self._novel_or(novel, py, ay), "th": self._novel_or(novel, pth, ath),
             "hit_frac": round(hf_obs, 3), "hit_frac_all": round(hf_all, 3), "n_obs": n_obs,
-            "dpos": round(0.0 if novel else math.hypot(ax - px, ay - py), 3),
-            "dyaw_deg": round(0.0 if novel else math.degrees(wrap_angle(ath - pth)), 2),
+            "dpos": round(self._novel_or(novel, 0.0, math.hypot(ax - px, ay - py)), 3),
+            "dyaw_deg": round(self._novel_or(novel, 0.0, math.degrees(wrap_angle(ath - pth))), 2),
             "accepted": novel or hf_obs >= 0.30,
         }
 

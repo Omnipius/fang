@@ -32,33 +32,30 @@ def wrap_angle(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
 
 
+def _ray_crosses_poly_edge(x: float, y: float, p_i, p_j) -> bool:
+    xi, yi = float(p_i[0]), float(p_i[1])
+    xj, yj = float(p_j[0]), float(p_j[1])
+    return ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi)
+
+
 def point_in_poly(x: float, y: float, poly: list) -> bool:
-    inside = False
-    n = len(poly)
-    j = n - 1
+    inside, n = False, len(poly)
     for i in range(n):
-        xi, yi = float(poly[i][0]), float(poly[i][1])
-        xj, yj = float(poly[j][0]), float(poly[j][1])
-        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi):
-            inside = not inside
-        j = i
+        inside = inside ^ _ray_crosses_poly_edge(x, y, poly[i], poly[(i - 1) % n])
     return inside
 
 
+def _point_to_seg_dist2(x: float, y: float, p_a, p_b) -> float:
+    ax, ay = float(p_a[0]), float(p_a[1])
+    vx, vy = float(p_b[0]) - ax, float(p_b[1]) - ay
+    v2 = vx * vx + vy * vy
+    t = 0.0 if v2 < 1e-9 else max(0.0, min(1.0, ((x - ax) * vx + (y - ay) * vy) / v2))
+    return (x - (ax + t * vx)) ** 2 + (y - (ay + t * vy)) ** 2
+
+
 def dist_to_poly_edges(x: float, y: float, poly: list) -> float:
-    best2 = 1e9
     n = len(poly)
-    for i in range(n):
-        ax, ay = float(poly[i][0]), float(poly[i][1])
-        bx, by = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
-        vx, vy = bx - ax, by - ay
-        v2 = vx * vx + vy * vy
-        t = 0.0 if v2 < 1e-9 else max(0.0, min(1.0, ((x - ax) * vx + (y - ay) * vy) / v2))
-        qx, qy = ax + t * vx, ay + t * vy
-        d2 = (x - qx) ** 2 + (y - qy) ** 2
-        if d2 < best2:
-            best2 = d2
-    return math.sqrt(best2)
+    return math.sqrt(min((_point_to_seg_dist2(x, y, poly[i], poly[(i + 1) % n]) for i in range(n)), default=1e9))
 
 
 def _tilt_band_range(s: float, z_turret: float, z_min: float, z_max: float) -> float:
@@ -80,17 +77,36 @@ def _tilt_hit_outcome(r: float, s: float, cos_a: float, z_turret: float, r_band_
     return (None, True, min(r_horiz, r_band_h))
 
 
+def _is_pos_inf(r: float) -> bool:
+    return math.isinf(r) and r > 0.0
+
+
+def _inf_tilt_outcome(r_band_h: float):
+    return (None, True, r_band_h) if r_band_h < 4.5 else None
+
+
 def _tilt_eval_ray(r: float, deg: int, u_x: float, u_y: float, z_turret: float, z_min: float, z_max: float):
-    is_inf = math.isinf(r) and r > 0.0
+    is_inf = _is_pos_inf(r)
     if not is_inf and not _ray_valid_finite(r):
         return None
     ang = math.radians(deg)
     s = u_x * math.cos(ang) + u_y * math.sin(ang)
     cos_a = math.sqrt(max(0.0, 1.0 - s * s))
     r_band_h = _tilt_band_range(s, z_turret, z_min, z_max) * cos_a
-    if is_inf:
-        return (None, True, r_band_h) if r_band_h < 4.5 else None
-    return _tilt_hit_outcome(r, s, cos_a, z_turret, r_band_h, z_min, z_max)
+    return _inf_tilt_outcome(r_band_h) if is_inf else _tilt_hit_outcome(r, s, cos_a, z_turret, r_band_h, z_min, z_max)
+
+
+def _apply_tilt_ray_ev(ev, deg: int, filtered: list, dropped: list, clear_reach: list, dropped_cnt: int) -> int:
+    if ev is None:
+        return dropped_cnt
+    fval, is_drop, cr = ev
+    clear_reach[deg] = cr
+    if is_drop:
+        dropped[deg] = True
+        return dropped_cnt + 1
+    if fval is not None:
+        filtered[deg] = fval
+    return dropped_cnt
 
 
 def filter_scan_by_tilt(
@@ -106,12 +122,5 @@ def filter_scan_by_tilt(
     filtered, dropped, clear_reach, dropped_cnt = [float("inf")] * n, [False] * n, [float("nan")] * n, 0
     for deg in range(n):
         ev = _tilt_eval_ray(float(ranges[deg]), deg, u_x, u_y, z_turret, z_min, z_max)
-        if ev is None:
-            continue
-        fval, is_drop, cr = ev
-        clear_reach[deg] = cr
-        if is_drop:
-            dropped[deg], dropped_cnt = True, dropped_cnt + 1
-        elif fval is not None:
-            filtered[deg] = fval
+        dropped_cnt = _apply_tilt_ray_ev(ev, deg, filtered, dropped, clear_reach, dropped_cnt)
     return filtered, dropped, clear_reach, dropped_cnt

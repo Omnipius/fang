@@ -18,22 +18,32 @@ def _box_smooth_3x3(arr: np.ndarray) -> np.ndarray:
     ) / 9.0
 
 
-def estimate_dominant_wall_angle(raw_arr: np.ndarray, resolution: float = 0.02) -> tuple:
-    """Estimate dominant wall orientation in [-pi/4, pi/4) using 4-fold circular gradient resultant."""
+def _extract_wall_occ(raw_arr, resolution: float):
     if raw_arr is None or raw_arr.ndim != 2 or min(raw_arr.shape) < 8:
-        return 0.0, 0.0
+        return None
     occ = (raw_arr < 100).astype(np.float32)
-    if int(np.count_nonzero(occ)) < max(16, int(round(0.30 / max(0.01, float(resolution))))):
-        return 0.0, 0.0
+    min_cells = max(16, int(round(0.30 / max(0.01, float(resolution)))))
+    return occ if int(np.count_nonzero(occ)) >= min_cells else None
+
+
+def _wall_grad_sel(occ: np.ndarray):
     sm = _box_smooth_3x3(_box_smooth_3x3(_box_smooth_3x3(occ)))
-    gx = np.zeros_like(sm)
-    gy = np.zeros_like(sm)
+    gx, gy = np.zeros_like(sm), np.zeros_like(sm)
     gx[:, 1:-1] = 0.5 * (sm[:, 2:] - sm[:, :-2])
     gy[1:-1, :] = 0.5 * (sm[2:, :] - sm[:-2, :])
-    mag = np.hypot(gx, gy)
-    sel = mag >= 0.08
-    if int(np.count_nonzero(sel)) < 16:
+    sel = np.hypot(gx, gy) >= 0.08
+    return (gx, gy, sel, np.hypot(gx, gy)) if int(np.count_nonzero(sel)) >= 16 else None
+
+
+def estimate_dominant_wall_angle(raw_arr: np.ndarray, resolution: float = 0.02) -> tuple:
+    """Estimate dominant wall orientation in [-pi/4, pi/4) using 4-fold circular gradient resultant."""
+    occ = _extract_wall_occ(raw_arr, resolution)
+    if occ is None:
         return 0.0, 0.0
+    grad = _wall_grad_sel(occ)
+    if grad is None:
+        return 0.0, 0.0
+    gx, gy, sel, mag = grad
     w = mag[sel].astype(np.float64)
     w_sum = float(np.sum(w))
     if w_sum <= 1e-9:
@@ -42,9 +52,7 @@ def estimate_dominant_wall_angle(raw_arr: np.ndarray, resolution: float = 0.02) 
     theta = np.arctan2(-gy[sel], gx[sel]).astype(np.float64)
     re = float(np.sum(w * np.cos(4.0 * theta))) / w_sum
     im = float(np.sum(w * np.sin(4.0 * theta))) / w_sum
-    conf = math.hypot(re, im)
-    ang = 0.25 * math.atan2(im, re)
-    return float(ang), float(conf)
+    return float(0.25 * math.atan2(im, re)), float(math.hypot(re, im))
 
 
 def _rotated_grid_geometry(h: int, w: int, angle_rad: float) -> tuple:
@@ -78,15 +86,19 @@ def _rotate_world_pt(wx: float, wy: float, cw_x: float, cw_y: float, angle_rad: 
     return cw_x + ca * dx - sa * dy, cw_y + sa * dx + ca * dy
 
 
+def _rotate_aux_if_match(out: dict, k: str, v, src_shape: tuple, rot_rad: float):
+    if v is None or getattr(v, "shape", None) != src_shape:
+        return
+    fill = False if v.dtype == np.bool_ else 0
+    out[k], _, _ = rotate_grid_nearest(np.asarray(v), rot_rad, fill)
+
+
 def _rotate_aux_layers(aux_layers: dict, src_shape: tuple, rot_rad: float) -> dict:
     if not aux_layers:
         return None
     out = {}
     for k, v in aux_layers.items():
-        if v is None or getattr(v, "shape", None) != src_shape:
-            continue
-        fill = False if v.dtype == np.bool_ else 0
-        out[k], _, _ = rotate_grid_nearest(np.asarray(v), rot_rad, fill)
+        _rotate_aux_if_match(out, k, v, src_shape, rot_rad)
     return out or None
 
 

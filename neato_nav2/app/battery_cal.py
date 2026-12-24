@@ -18,6 +18,11 @@ _BATT_RAW_CURVE = (
 )
 
 
+def _interp_seg(x: float, pts: tuple) -> float:
+    p0, p1 = next((a, b) for a, b in zip(pts, pts[1:]) if x <= b[0])
+    return p0[1] + (x - p0[0]) * (p1[1] - p0[1]) / (p1[0] - p0[0])
+
+
 def _interp_curve(x: float, pts: tuple) -> float:
     if not math.isfinite(x):
         return 0.0
@@ -25,10 +30,7 @@ def _interp_curve(x: float, pts: tuple) -> float:
         return pts[0][1]
     if x >= pts[-1][0]:
         return pts[-1][1]
-    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
-        if x <= x1:
-            return y0 + (x - x0) * (y1 - y0) / (x1 - x0)
-    return pts[-1][1]
+    return _interp_seg(x, pts)
 
 
 def _battery_inputs_finite(raw: float, eff_empty: float, eff_full: float) -> bool:
