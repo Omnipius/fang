@@ -94,8 +94,12 @@ class UiAndMissionSyncTests(unittest.TestCase):
         with open(os.path.join(APP_DIR, "static", "app.js"), encoding="utf-8") as fh:
             src = fh.read()
         self.assertIn("function segPhaseRank(ph)", src)
-        self.assertIn("if (ph === 'furniture' || ph === 'furniture_rev' || ph === 'furniture_reengage' || ph === 'transit_furniture') return 1;", src)
-        self.assertIn("if (ph === 'stripe' || ph === 'transit_stripe') return 2;", src)
+        for token in (
+            "edge: 0", "edge_rev: 0", "edge_reengage: 0", "transit: 0",
+            "furniture: 1", "furniture_rev: 1", "furniture_reengage: 1", "transit_furniture: 1",
+            "stripe: 2", "transit_stripe: 2",
+        ):
+            self.assertIn(token, src)
         self.assertIn("s.active_nav_path", src)
 
     def test_reproject_scan_uses_capture_odom_not_newer_live_yaw(self):
