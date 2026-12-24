@@ -7,10 +7,10 @@ import math
 import time
 
 from driver.geom_utils import wrap_angle
-from driver.localization_helpers import can_spin_relocalize, chamfer_deskew_kwargs, format_guard_accepted_log, guard_scan_too_fast, recent_bumper_mask_if_fresh, tier1_gains
+from driver.localization_helpers import can_spin_relocalize, chamfer_deskew_kwargs, eval_terrain_hazard, format_guard_accepted_log, guard_env_ready, guard_scan_too_fast, live_env_mode_for, recent_bumper_mask_if_fresh, terrain_hazard_eligible, tier1_gains
 from driver.loc_guards import (
     confirm_pending_recovery, drift_guard_tier2_metrics_ok, is_local_clutter_only,
-    live_env_scan_trusted, reject_excessive_recovery_jump, reloc_jump_rejected,
+    live_env_close_hits_trusted, live_env_scan_trusted, reject_excessive_recovery_jump, reloc_jump_rejected,
 )
 
 
@@ -90,23 +90,28 @@ class LocalizationMixin:
         self._maybe_update_env_after_fix(res, smap, ranges, cur_pose, scan_seq=scan_seq)
         return res
 
-    def _live_env_gate_ok(self, smap, ranges, ux: float, uy: float, uyaw: float, uerr: float, u_trim: float, u_inlier: float, abs_vth: float, now_c: float, lx_off: float, ly_off: float) -> bool:
+    def _live_env_trust_mode(self, smap, ranges, ux: float, uy: float, uyaw: float, uerr: float, u_trim: float, u_inlier: float, abs_vth: float, now_c: float, lx_off: float, ly_off: float) -> str:
         rbf = 0.0
         if 0.038 <= uerr < 0.060 and hasattr(self, "_extract_chamfer_pts"):
             pts_le = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
-            if pts_le is not None:
-                rbf = self._chamfer_ray_blocked_frac(smap, pts_le[0], pts_le[1], ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off)
+            if pts_le is not None: rbf = self._chamfer_ray_blocked_frac(smap, pts_le[0], pts_le[1], ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off)
         self._last_chamfer_trim_err, self._last_chamfer_snapshot = u_trim, (now_c, uerr, u_trim, u_inlier, rbf)
-        return live_env_scan_trusted(uerr, u_trim, u_inlier, abs_vth=abs_vth, drift_streak=int(getattr(self, "_high_err_streak", 0) or 0), since_bump_s=now_c - float(getattr(self, "_last_bump_ts", 0.0) or 0.0), ray_blocked_frac=rbf)
+        ds, sb = int(getattr(self, "_high_err_streak", 0) or 0), now_c - float(getattr(self, "_last_bump_ts", 0.0) or 0.0)
+        return live_env_mode_for(uerr, u_trim, u_inlier, abs_vth, ds, sb, rbf, live_env_scan_trusted, live_env_close_hits_trusted)
+
+    def _live_env_gate_ok(self, *args) -> bool:
+        return self._live_env_trust_mode(*args) == "full"
+
+    def _commit_env_by_mode(self, mode: str, smap, ranges, ux, uy, uyaw, scan_seq, allow_persist: bool):
+        nav_smap = (self._load_static_map() if hasattr(self, "_load_static_map") else None) or smap
+        self._update_live_env_from_scan(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq, allow_persist=allow_persist, close_hits_only=(mode == "close_only"))
+        if mode == "full": self._maybe_integrate_remap_2cm(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
 
     def _maybe_update_env_after_fix(self, res: dict, smap: dict, ranges: list, cur_pose: tuple, scan_seq=None):
         ux, uy, uyaw, uerr, u_trim, u_inlier = self._extract_env_pose_stats(res, *cur_pose)
         self._last_chamfer_inlier = u_inlier
-        lx_off, ly_off = self._laser_offset()
-        if self._live_env_gate_ok(smap, ranges, ux, uy, uyaw, uerr, u_trim, u_inlier, abs(float(getattr(self, "vth", 0.0) or 0.0)), time.monotonic(), lx_off, ly_off):
-            nav_smap = (self._load_static_map() if hasattr(self, "_load_static_map") else None) or smap
-            self._update_live_env_from_scan(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq, allow_persist=False)
-            self._maybe_integrate_remap_2cm(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+        mode = self._live_env_trust_mode(smap, ranges, ux, uy, uyaw, uerr, u_trim, u_inlier, abs(float(getattr(self, "vth", 0.0) or 0.0)), time.monotonic(), *self._laser_offset())
+        if mode != "none": self._commit_env_by_mode(mode, smap, ranges, ux, uy, uyaw, scan_seq, allow_persist=False)
 
     def _maybe_integrate_remap_2cm(self, smap: dict, ranges: list, ux: float, uy: float, uyaw: float, scan_seq=None):
         builder = getattr(self, "_remap_2cm", None)
@@ -341,6 +346,16 @@ class LocalizationMixin:
             self.bumper_ev.set()
             self.get_logger().warning(f"[REAR_IMPACT] Sudden odom-vs-LIDAR mismatch while backing (dpos={dpos:.2f}m, dyaw={dyaw:.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels & marked rear obstacle")
 
+    def _check_terrain_hazard_from_guard(self, res: dict, now_c: float):
+        if not terrain_hazard_eligible(int(getattr(self, "esp_mode", 0)), getattr(self, "busy_maneuver", None), bool(getattr(self, "_in_corner_maneuver", False)), now_c, float(getattr(self, "_last_corner_maneuver_end_ts", 0.0)), float(getattr(self, "_last_terrain_hazard_ts", 0.0))): return
+        tilt = max(abs(float(getattr(self, "tilt_pitch_deg", 0.0))), abs(float(getattr(self, "tilt_roll_deg", 0.0))))
+        tripped, reason, self._terrain_slip_win = eval_terrain_hazard(res, list(getattr(self, "_terrain_slip_win", [])), now_c, float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0)), tilt)
+        if not tripped: return
+        self._last_terrain_hazard_ts = self._last_bump_ts = now_c; self._send_line("#STOP_WHEELS")
+        self.snag_ev.set(); self.move_done_ev.set()
+        if hasattr(self, "_notify_motion"): self._notify_motion()
+        self.get_logger().warning(f"[TERRAIN_HAZARD] Odom-vs-LIDAR mismatch ({reason}) -> stopped wheels & escaping hazard")
+
     def _handle_guard_accepted(self, cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c):
         tier = int(res.get("tier", 1))
         nx, ny, nyaw, skip = self._resolve_guard_step(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c)
@@ -350,6 +365,7 @@ class LocalizationMixin:
         elif float(res.get("cur_err", 0.0)) < 0.22:
             self._drift_fix_needed = False
         self._check_rear_impact_from_guard(res, skip, tier)
+        self._check_terrain_hazard_from_guard(res, now_c)
         lvl, msg, set_reseed = format_guard_accepted_log(cur_x, cur_y, cur_yaw, res, tier, skip)
         if set_reseed: self._last_reseed_ts = time.monotonic()
         if lvl is not None: getattr(self.get_logger(), lvl)(msg)
@@ -377,11 +393,7 @@ class LocalizationMixin:
         self._log_drift_guard_state(streak, cur_err, float(res.get("cur_trim_err", cur_err)), pending_rec_active)
 
     def _guard_env_update_ready(self, res: dict, abs_vth: float, now_c: float) -> bool:
-        if not res.get("ok") or getattr(self, "_in_corner_maneuver", False) or int(getattr(self, "esp_mode", 0)) in (3, 4):
-            return False
-        if abs_vth >= 0.05 or abs(float(getattr(self, "vth", 0.0))) >= 0.05 or abs(float(res.get("dyaw_deg", 0.0))) >= 2.5:
-            return False
-        return (now_c - float(getattr(self, "_last_live_env_ts", 0.0))) >= 1.0
+        return guard_env_ready(res, bool(getattr(self, "_in_corner_maneuver", False)), int(getattr(self, "esp_mode", 0)), abs_vth, float(getattr(self, "vth", 0.0)), float(res.get("dyaw_deg", 0.0)), now_c - float(getattr(self, "_last_live_env_ts", 0.0)))
 
     def _extract_env_pose_stats(self, res: dict, cur_x: float, cur_y: float, cur_yaw: float):
         if res.get("accept"):
@@ -391,15 +403,13 @@ class LocalizationMixin:
         return cur_x, cur_y, cur_yaw, uerr, float(res.get("cur_trim_err", uerr)), float(res.get("cur_inlier", 1.0))
 
     def _maybe_guard_update_live_env(self, smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c, scan_seq=None):
-        if not self._guard_env_update_ready(res, abs_vth, now_c):
-            return
+        if not self._guard_env_update_ready(res, abs_vth, now_c): return
         ux, uy, uyaw, uerr, u_trim, u_inlier = self._extract_env_pose_stats(res, cur_x, cur_y, cur_yaw)
         self._last_chamfer_inlier = u_inlier
-        if self._live_env_gate_ok(smap, ranges, ux, uy, uyaw, uerr, u_trim, u_inlier, max(abs_vth, abs(float(getattr(self, "vth", 0.0) or 0.0))), now_c, lx_off, ly_off):
+        mode = self._live_env_trust_mode(smap, ranges, ux, uy, uyaw, uerr, u_trim, u_inlier, max(abs_vth, abs(float(getattr(self, "vth", 0.0) or 0.0))), now_c, lx_off, ly_off)
+        if mode != "none":
             self._last_live_env_ts = now_c
-            nav_smap = (self._load_static_map() if hasattr(self, "_load_static_map") else None) or smap
-            self._update_live_env_from_scan(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
-            self._maybe_integrate_remap_2cm(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+            self._commit_env_by_mode(mode, smap, ranges, ux, uy, uyaw, scan_seq, allow_persist=True)
 
     def _guard_skip_stationary(self, ox: float, oy: float, oth: float, is_stationary: bool, now_c: float) -> bool:
         last_odom = getattr(self, "_last_chamfer_odom", None)

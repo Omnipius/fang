@@ -10,6 +10,7 @@ import time
 import numpy as np
 from PIL import Image
 
+from driver.live_env_helpers import close_hit_flags, lookup_tilt_meta, project_scan_hits
 from furniture_map import commit_furniture_updates_to_static
 from grid_ops import area_cells_for_m2
 from map_layers import (
@@ -77,7 +78,9 @@ class LiveEnvScanMixin:
         self._record_close_hits(hr, hc, inb_h, rs, free, h, w)
         occ_st, rev_unk, wall_clr, cur_cleared = getattr(self, "_env_occ_structural", None), getattr(self, "_env_wall_unk", None), getattr(self, "_env_wall_clearable", None), self._env_cleared_mask
         near_cleared_2 = self._dilate_8(cur_cleared, 2) if np.any(cur_cleared) else np.zeros((h, w), dtype=bool)
-        h_flat = np.unique(hr[inb_h] * w + hc[inb_h])
+        hr_i, hc_i = hr[inb_h], hc[inb_h]
+        h_flat, inv_idx = np.unique(hr_i * w + hc_i, return_inverse=True)
+        is_close_u = close_hit_flags(h_flat.size, inv_idx, rs, inb_h)
         hr_u, hc_u = h_flat // w, h_flat % w
         free_ok = free[hr_u, hc_u] & (~self._wall_add_guard_mask(occ_st, cur_cleared)[hr_u, hc_u])
         ic_ok = self._env_interior_clearable[hr_u, hc_u] & (~self._env_structural_mask[hr_u, hc_u])
@@ -85,17 +88,18 @@ class LiveEnvScanMixin:
         revealed_wall_ok = (rev_unk[hr_u, hc_u] & near_cleared_2[hr_u, hc_u]) if rev_unk is not None else np.zeros_like(free_ok)
         keep_h = free_ok | ic_ok | wall_restore_ok | revealed_wall_ok
         if np.any(keep_h):
-            self._commit_scan_hit_cells(hr_u[keep_h], hc_u[keep_h], (ic_ok[keep_h] & (~free[hr_u[keep_h], hc_u[keep_h]])) | wall_restore_ok[keep_h], h, w)
+            self._commit_scan_hit_cells(hr_u[keep_h], hc_u[keep_h], (ic_ok[keep_h] & (~free[hr_u[keep_h], hc_u[keep_h]])) | wall_restore_ok[keep_h], h, w, is_close=is_close_u[keep_h])
 
-    def _commit_scan_hit_cells(self, hr_k: np.ndarray, hc_k: np.ndarray, static_ic: np.ndarray, h: int, w: int):
-        nv = self._env_log_odds[hr_k, hc_k] + 0.85
+    def _commit_scan_hit_cells(self, hr_k: np.ndarray, hc_k: np.ndarray, static_ic: np.ndarray, h: int, w: int, is_close=None):
+        nv = self._env_log_odds[hr_k, hc_k] + (np.where(is_close, 1.15, 0.85) if is_close is not None else 0.85)
         self._env_log_odds[hr_k, hc_k] = np.where(static_ic, np.minimum(0.0, nv), nv)
+        self._bump_static_and_clear_free(hr_k, hc_k, static_ic, h, w)
+
+    def _bump_static_and_clear_free(self, hr_k, hc_k, static_ic, h: int, w: int):
         shc = getattr(self, "_env_static_hit_counts", None)
-        if shc is not None and np.any(static_ic):
-            shc[hr_k[static_ic], hc_k[static_ic]] += 1
+        if shc is not None and np.any(static_ic): shc[hr_k[static_ic], hc_k[static_ic]] += 1
         frc = getattr(self, "_env_free_ray_counts", None)
-        if frc is not None and frc.shape == (h, w):
-            frc[hr_k, hc_k] = 0
+        if frc is not None and frc.shape == (h, w): frc[hr_k, hc_k] = 0
 
     def _ray_cells_inb(self, tx_s: float, ty_s: float, steps: np.ndarray, cs: np.ndarray, ss: np.ndarray, mask: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
         if not np.any(mask):
@@ -160,23 +164,18 @@ class LiveEnvScanMixin:
         return
 
     def _nav2_live_sync_due(self, now_m: float, last_sync: float) -> bool:
-        return (
-            int(getattr(self, "_live_env_version", 0)) > int(getattr(self, "_nav2_live_map_ver", -1))
-            and (now_m - last_sync) >= 15.0
-            and os.path.exists(self._env_yaml_path())
-        )
+        return int(getattr(self, "_live_env_version", 0)) > int(getattr(self, "_nav2_live_map_ver", -1)) and (now_m - last_sync) >= 3.5 and os.path.exists(self._env_yaml_path())
 
-    def _reconcile_throttle_skip(self, now_m: float, force_save: bool) -> bool:
-        if force_save:
-            return False
-        if (now_m - float(getattr(self, "_env_last_save_ts", 0.0))) < 15.0:
-            return True
+    def _reconcile_sig_unchanged(self, now_m: float) -> bool:
         lo = getattr(self, "_env_log_odds", None)
         sig = (int(np.count_nonzero(lo >= 2.2)), int(np.count_nonzero(lo <= -1.8))) if lo is not None else None
-        if sig == getattr(self, "_env_last_reconcile_sig", None) and (now_m - float(getattr(self, "_env_last_reconcile_ts", 0.0))) < 15.0:
-            return True
+        if sig == getattr(self, "_env_last_reconcile_sig", None) and (now_m - float(getattr(self, "_env_last_reconcile_ts", 0.0))) < 3.5: return True
         self._env_last_reconcile_ts, self._env_last_reconcile_sig = now_m, sig
         return False
+
+    def _reconcile_throttle_skip(self, now_m: float, force_save: bool) -> bool:
+        if force_save: return False
+        return True if (now_m - float(getattr(self, "_env_last_save_ts", 0.0))) < 3.5 else self._reconcile_sig_unchanged(now_m)
 
     def _save_live_env_masks(self, smap, new_added, new_cleared, now_m, force_save, last_sync) -> bool:
         prev_add, prev_clr = self._env_added_mask, getattr(self, "_env_cleared_mask", None)
@@ -189,7 +188,7 @@ class LiveEnvScanMixin:
             return False
         self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(new_added)), int(np.sum(new_cleared))
         self._live_env_version, self._env_last_save_ts = int(getattr(self, "_live_env_version", 0)) + 1, now_m
-        if force_save or (now_m - last_sync) >= 15.0:
+        if force_save or (now_m - last_sync) >= 3.5:
             self._env_last_nav2_sync_ts = now_m
             self._sync_nav2_live_map_async(self._env_yaml_path())
         self.get_logger().info(f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: +{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells")
@@ -263,45 +262,47 @@ class LiveEnvScanMixin:
     def _extract_scan_tilt_meta(self, tilt_dropped, clear_reach, scan_seq=None) -> tuple:
         if tilt_dropped is not None and clear_reach is not None:
             return tilt_dropped, clear_reach
-        if scan_seq is None:
-            return None, None
-        tmap = getattr(self, "_scan_tilt_by_seq", None)
-        if not tmap:
-            return None, None
-        lock = getattr(self, "_chamfer_lock", None)
-        with (lock if lock is not None else nullcontext()):
-            entry = tmap.get(int(scan_seq))
-        return entry if (entry is not None and len(entry) == 2) else (None, None)
+        return lookup_tilt_meta(getattr(self, "_scan_tilt_by_seq", None), getattr(self, "_chamfer_lock", None), scan_seq)
 
-    def _integrate_scan_locked(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool, tilt_dropped, clear_reach, scan_seq, allow_persist: bool) -> bool:
-        if not self._ensure_live_env_grid(smap):
-            return False
-        tilt_dropped, clear_reach = self._extract_scan_tilt_meta(tilt_dropped, clear_reach, scan_seq=scan_seq)
-        h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
-        degs = np.arange(0, 360, 2)
-        r_sub = np.asarray(ranges, dtype=np.float32)[degs]
-        valid = np.isfinite(r_sub) & (r_sub >= 0.16) & (r_sub <= 3.80)
-        extra_clear = self._resolve_tilt_clear_rays(degs, rth, tilt_dropped, clear_reach)
-        if int(np.sum(valid)) < 10 and (extra_clear is None or extra_clear[0].size < 4):
-            return False
+    def _project_scan_hits(self, ranges: list, rx: float, ry: float, rth: float, smap: dict, max_r: float, degs: np.ndarray):
         lx_off, ly_off = self._laser_offset()
-        ca_s, sa_s, rs, angs = math.cos(rth), math.sin(rth), r_sub[valid], float(rth) + np.radians(degs[valid]).astype(np.float32)
-        tx_s, ty_s, cs, ss = float(rx) + ca_s * lx_off - sa_s * ly_off, float(ry) + sa_s * lx_off + ca_s * ly_off, np.cos(angs), np.sin(angs)
-        hc, hr = np.rint((tx_s + rs * cs - ox) / res).astype(np.int32), (h - 1) - np.rint((ty_s + rs * ss - oy) / res).astype(np.int32)
-        inb_h = (hr >= 0) & (hr < h) & (hc >= 0) & (hc < w)
+        return project_scan_hits(ranges, rx, ry, rth, lx_off, ly_off, smap, max_r, degs)
+
+    def _integrate_close_hits_only(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool, allow_persist: bool) -> bool:
+        degs = np.arange(0, min(360, len(ranges)))
+        rs, _cs, _ss, _tx, _ty, hr, hc, inb_h = self._project_scan_hits(ranges, rx, ry, rth, smap, 1.50, degs)
+        if rs.size < 4: return False
+        self._apply_scan_hit_log_odds(hr, hc, inb_h, smap["free"], int(smap["h"]), int(smap["w"]), rs=rs)
+        np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
+        return self._maybe_persist_live_env(smap, smap["free"], force_save) if allow_persist else False
+
+    def _full_scan_hit_backs(self, hr, hc, inb_h, h: int, w: int):
         near_sf = getattr(self, "_env_near_static_free", None)
+        return (inb_h & near_sf[np.clip(hr, 0, h - 1), np.clip(hc, 0, w - 1)]) if near_sf is not None else inb_h
+
+    def _integrate_full_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool, tilt_dropped, clear_reach, allow_persist: bool) -> bool:
+        h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+        degs = np.arange(0, min(360, len(ranges)))
+        rs, cs, ss, tx_s, ty_s, hr, hc, inb_h = self._project_scan_hits(ranges, rx, ry, rth, smap, 3.80, degs)
+        extra_clear = self._resolve_tilt_clear_rays(degs[::2], rth, tilt_dropped, clear_reach)
+        if rs.size < 10 and (extra_clear is None or extra_clear[0].size < 4): return False
         self._apply_scan_hit_log_odds(hr, hc, inb_h, smap["free"], h, w, rs=rs)
-        self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, (inb_h & near_sf[np.clip(hr, 0, h - 1), np.clip(hc, 0, w - 1)]) if near_sf is not None else inb_h, ox, oy, 1.0 / res, h, w, extra_clear=extra_clear)
+        self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, self._full_scan_hit_backs(hr, hc, inb_h, h, w), ox, oy, 1.0 / res, h, w, extra_clear=extra_clear)
         np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
         self._record_ir_discrepancies(smap, ranges, rx, ry, rth, tilt_dropped=tilt_dropped)
         return self._maybe_persist_live_env(smap, smap["free"], force_save) if allow_persist else False
 
-    def _update_live_env_from_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool = False, tilt_dropped=None, clear_reach=None, scan_seq=None, allow_persist: bool = True) -> bool:
-        """Passively accumulate localized LIDAR hits & free rays into live furniture overlay."""
-        if smap is None or ranges is None:
-            return False
+    def _integrate_scan_locked(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool, tilt_dropped, clear_reach, scan_seq, allow_persist: bool, close_hits_only: bool = False) -> bool:
+        if not self._ensure_live_env_grid(smap): return False
+        if close_hits_only: return self._integrate_close_hits_only(smap, ranges, rx, ry, rth, force_save, allow_persist)
+        td, cr = self._extract_scan_tilt_meta(tilt_dropped, clear_reach, scan_seq=scan_seq)
+        return self._integrate_full_scan(smap, ranges, rx, ry, rth, force_save, td, cr, allow_persist)
+
+    def _update_live_env_from_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool = False, tilt_dropped=None, clear_reach=None, scan_seq=None, allow_persist: bool = True, close_hits_only: bool = False) -> bool:
+        """Passively accumulate localized LIDAR hits (& free rays unless close_hits_only) into live overlay."""
+        if smap is None or ranges is None: return False
         with (getattr(self, "_env_lock", None) or nullcontext()):
-            return self._integrate_scan_locked(smap, ranges, rx, ry, rth, force_save, tilt_dropped, clear_reach, scan_seq, allow_persist)
+            return self._integrate_scan_locked(smap, ranges, rx, ry, rth, force_save, tilt_dropped, clear_reach, scan_seq, allow_persist, close_hits_only=close_hits_only)
 
     def _stamp_single_pt(self, row: int, col: int, delta: float, pin_bumper: bool, pinned, h: int, w: int):
         self._env_log_odds[row, col] = min(6.0, max(0.0, float(self._env_log_odds[row, col])) + delta)

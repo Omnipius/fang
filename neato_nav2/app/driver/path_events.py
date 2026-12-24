@@ -9,7 +9,8 @@ import time
 from action_msgs.msg import GoalStatus
 
 from driver.geom_utils import wrap_angle
-from driver.loc_guards import live_env_scan_trusted
+from driver.loc_guards import live_env_close_hits_trusted, live_env_scan_trusted
+from driver.localization_helpers import live_env_mode_for
 
 
 class PathEventsMixin:
@@ -264,32 +265,28 @@ class PathEventsMixin:
             0.0,
         )
 
-    def _proactive_scan_trusted(self, now: float) -> bool:
+    def _proactive_scan_trust_mode(self, now: float) -> str:
         ts, err, trim, inl, rbf = self._chamfer_snapshot_metrics()
-        if (now - float(ts)) > 3.0:
-            return False
-        return live_env_scan_trusted(
-            float(err), float(trim), float(inl),
-            abs_vth=abs(float(getattr(self, "vth", 0.0) or 0.0)),
-            drift_streak=int(getattr(self, "_high_err_streak", 0) or 0),
-            since_bump_s=now - float(getattr(self, "_last_bump_ts", 0.0) or 0.0),
-            ray_blocked_frac=float(rbf),
-        )
+        if (now - float(ts)) > 3.0: return "none"
+        av, ds, sb = abs(float(getattr(self, "vth", 0.0) or 0.0)), int(getattr(self, "_high_err_streak", 0) or 0), now - float(getattr(self, "_last_bump_ts", 0.0) or 0.0)
+        return live_env_mode_for(float(err), float(trim), float(inl), av, ds, sb, float(rbf), live_env_scan_trusted, live_env_close_hits_trusted)
+
+    def _proactive_scan_trusted(self, now: float) -> bool:
+        return self._proactive_scan_trust_mode(now) == "full"
+
+    def _wait_nav2_live_map_sync(self, now: float):
+        if int(getattr(self, "_live_env_version", 0)) <= int(getattr(self, "_nav2_live_map_ver", -1)) or not os.path.exists(self._env_yaml_path()): return
+        self._env_last_nav2_sync_ts = now
+        self._sync_nav2_live_map_async(self._env_yaml_path())
+        wait_end = time.monotonic() + 1.5
+        while getattr(self, "_nav2_live_map_syncing", False) and time.monotonic() < wait_end: time.sleep(0.05)
 
     def _sync_live_env_on_proactive(self, now: float):
         smap_pr = self._load_static_map()
-        if smap_pr is not None and self._proactive_scan_trusted(now):
-            self._update_live_env_from_scan(
-                smap_pr, list(self.last_ranges),
-                float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2]),
-                force_save=True, scan_seq=int(getattr(self, "_last_scan_seq", 0)),
-            )
-        if int(getattr(self, "_live_env_version", 0)) > int(getattr(self, "_nav2_live_map_ver", -1)) and os.path.exists(self._env_yaml_path()):
-            self._env_last_nav2_sync_ts = now
-            self._sync_nav2_live_map_async(self._env_yaml_path())
-            wait_end = time.monotonic() + 1.5
-            while getattr(self, "_nav2_live_map_syncing", False) and time.monotonic() < wait_end:
-                time.sleep(0.05)
+        mode = self._proactive_scan_trust_mode(now) if smap_pr is not None else "none"
+        if mode != "none":
+            self._update_live_env_from_scan(smap_pr, list(self.last_ranges), float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2]), force_save=True, scan_seq=int(getattr(self, "_last_scan_seq", 0)), close_hits_only=(mode == "close_only"))
+        self._wait_nav2_live_map_sync(now)
 
     def _should_proactive_replan(self, ps: dict, blocked: bool, blk_d: float, n_hits: int) -> bool:
         if not blocked:

@@ -9,8 +9,8 @@ import time
 from diagnostics import summarize_run_motion
 from live_replan import ENV_SIG_UNAVAILABLE, filter_uncleaned_stripes, zone_has_newly_opened_floor
 from web.config import ADDON_VERSION, LIVE_ENV_PGM, MAP_PGM
-from web.mission_eco import pause_motors_for_replan
-from web.mission_phase_helpers import can_final_dock
+from web.mission_eco import pause_motors_for_replan, wp_already_passed_or_covered
+from web.mission_phase_helpers import can_final_dock, next_drive_wp
 from web.mission_phases import _line_start_for_wp
 from web.replan_guard import ReplanGuard
 from web.transit_replan import try_local_fl_replan, try_local_stripe_replan, zone_needs_live_replan
@@ -145,27 +145,35 @@ class MissionStripesMixin:
         with self.lock: self.wp_index, self.active_phase, self.phase_wp_seq, self.message = rs["step_done"], "furniture", f_base + w_idx, f"Edging {zname} furniture ({rs['step_done']}/{rs['total_steps']})"
         return self._exec_furniture_corner(rs, wpt, w_idx, zname) if wpt.get("action") in ("rotate", "reverse") else self._exec_furniture_drive(rs, fl, w_idx, c_pose, did_rc, zname)
 
-    def _exec_furniture_drive(self, rs: dict, fl: list, w_idx: int, c_pose, did_rc: bool, zname: str):
-        t_idx, via, end_corner = self._chain_straight_drive_run(fl, w_idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.15))
-        tw = fl[t_idx]
-        if t_idx > w_idx:
-            rs["step_done"] += t_idx - w_idx
-            with self.lock:
-                self.wp_index, self.message = rs["step_done"], f"Edging {zname} furniture ({rs['step_done']}/{rs['total_steps']})"
+    def _furn_drive_pre_skip(self, fl: list, t_idx: int, tw: dict, end_corner: bool, c_pose, tracker, zname: str):
         if self._waypoint_blocked_by_live_env(tw, clearance_m=0.15):
-            return self._advance_after_skipped_corner(fl, t_idx), True
-        fl_line = _line_start_for_wp(fl, w_idx, tw, did_rc)
-        fl_d = max(math.hypot(tw["x"] - fl_line[0], tw["y"] - fl_line[1]) if fl_line else 1.5, math.hypot(tw["x"] - float(c_pose[0]), tw["y"] - float(c_pose[1])))
-        st, ok = self._send_edge_goal_with_retry(rs, tw, fl_line, via, fl_d, f"{zname} furniture", f"edging {zname} furniture", mid_goal=(not end_corner), chain_wps=fl[w_idx : t_idx + 1])
-        if not ok:
-            return t_idx + 1, False
-        if self._driver_drift_aborted(st):
-            return t_idx + 1, self._abort(rs, "fault", f"Localization lost during {zname} furniture — stopped safely", capture_snap=True)
+            return self._advance_after_skipped_corner(fl, t_idx)
+        if (not end_corner) and wp_already_passed_or_covered(c_pose, tw, next_drive_wp(fl, t_idx + 1), tracker, is_corner=False):
+            self.mgr.get_logger().info(f"[EDGE_WP_SKIP_PASSED] Skipping passed/covered {zname} furniture wp ({tw['x']:.2f},{tw['y']:.2f})")
+            return t_idx + 1
+        return None
+
+    def _finish_furn_drive(self, rs: dict, fl: list, t_idx: int, tw: dict, st: str, ok: bool, zname: str):
+        if not ok: return t_idx + 1, False
+        if self._driver_drift_aborted(st): return t_idx + 1, self._abort(rs, "fault", f"Localization lost during {zname} furniture — stopped safely", capture_snap=True)
         if st != "done:4":
             self.mgr.get_logger().warning(f"Skipping {zname} furniture corner ({st})")
             return self._advance_after_skipped_corner(fl, t_idx), True
         self._finish_corner_after_drive(fl, t_idx, tw, f"{zname} furniture")
         return t_idx + 1, True
+
+    def _exec_furniture_drive(self, rs: dict, fl: list, w_idx: int, c_pose, did_rc: bool, zname: str):
+        t_idx, via, end_corner = self._chain_straight_drive_run(fl, w_idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.15))
+        tw = fl[t_idx]
+        if t_idx > w_idx:
+            rs["step_done"] += t_idx - w_idx
+            with self.lock: self.wp_index, self.message = rs["step_done"], f"Edging {zname} furniture ({rs['step_done']}/{rs['total_steps']})"
+        skip_to = self._furn_drive_pre_skip(fl, t_idx, tw, end_corner, c_pose, rs["tracker"], zname)
+        if skip_to is not None: return skip_to, True
+        fl_line = _line_start_for_wp(fl, w_idx, tw, did_rc)
+        fl_d = max(math.hypot(tw["x"] - fl_line[0], tw["y"] - fl_line[1]) if fl_line else 1.5, math.hypot(tw["x"] - float(c_pose[0]), tw["y"] - float(c_pose[1])))
+        st, ok = self._send_edge_goal_with_retry(rs, tw, fl_line, via, fl_d, f"{zname} furniture", f"edging {zname} furniture", mid_goal=(not end_corner), chain_wps=fl[w_idx : t_idx + 1])
+        return self._finish_furn_drive(rs, fl, t_idx, tw, st, ok, zname)
 
     def _step_stripe_loop_iter(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly):
         if self.cancel_ev.is_set(): return None, self._abort(rs, "cancelled", f"Cancelled in {zname} ({rs['step_done']}/{rs['total_steps']})")

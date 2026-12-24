@@ -100,7 +100,8 @@ class CoverageAndCleaningTests(unittest.TestCase):
             {"x": 1.0, "y": 0.4, "action": "drive", "phase": "edge_reengage"},
             {"x": 1.0, "y": 1.4, "action": "drive", "phase": "edge"},
         ]
-        self.assertEqual(web_status.CleanMissionRunner._advance_after_skipped_corner(ring, 1), 6)
+        # Fix C: preserve edge_reengage drive waypoints (idx 4) after a skipped corner; only skip reverse/rotate.
+        self.assertEqual(web_status.CleanMissionRunner._advance_after_skipped_corner(ring, 1), 4)
         self.assertEqual(web_status.CleanMissionRunner._advance_after_skipped_corner(ring, 0), 1)
 
     def test_mqtt_bridge_parses_multizone_command_formats(self):

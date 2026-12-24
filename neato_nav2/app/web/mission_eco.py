@@ -10,33 +10,62 @@ def _wrap_angle(a: float) -> float:
     return (a + math.pi) % (2.0 * math.pi) - math.pi
 
 
-def _crossed_stripe_end_plane(px: float, py: float, pth, gx: float, gy: float, goal_yaw) -> bool:
-    if goal_yaw is None or pth is None:
-        return False
-    if abs(_wrap_angle(float(pth) - float(goal_yaw))) > math.radians(35.0):
-        return False
+def _plane_bounds(is_corner: bool) -> tuple:
+    return (0.09, 0.025, 0.09, 40.0) if is_corner else (0.24, 0.04, 0.16, 50.0)
+
+
+def _crossed_end_plane(px: float, py: float, pth, gx: float, gy: float, goal_yaw, dist_goal: float, is_corner: bool) -> bool:
+    if goal_yaw is None or pth is None: return False
+    max_d, max_along, max_lat, max_ang = _plane_bounds(is_corner)
+    if dist_goal > max_d or abs(_wrap_angle(float(pth) - float(goal_yaw))) > math.radians(max_ang): return False
     fx, fy = math.cos(float(goal_yaw)), math.sin(float(goal_yaw))
-    along_rem = (gx - px) * fx + (gy - py) * fy
-    lat_err = abs(-(gx - px) * fy + (gy - py) * fx)
-    return along_rem <= 0.02 and lat_err <= 0.09
+    return ((gx - px) * fx + (gy - py) * fy) <= max_along and abs(-(gx - px) * fy + (gy - py) * fx) <= max_lat
 
 
-def _goal_seg_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float) -> bool:
-    return bool(dist_goal <= 0.14 and hasattr(tracker, "is_short_segment_cleaned") and tracker.is_short_segment_cleaned(px, py, gx, gy, min_ratio=0.90))
+def _goal_seg_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float, max_d: float = 0.22, min_ratio: float = 0.85) -> bool:
+    return bool(dist_goal <= max_d and tracker is not None and hasattr(tracker, "is_short_segment_cleaned") and tracker.is_short_segment_cleaned(px, py, gx, gy, min_ratio=min_ratio))
 
 
-def _valid_goal_pose(tracker, pose, goal_xy) -> bool:
-    return tracker is not None and bool(pose) and len(pose) >= 2 and goal_xy is not None
+def _valid_goal_pose(pose, goal_xy) -> bool:
+    return bool(pose) and len(pose) >= 2 and goal_xy is not None
 
 
-def stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=None) -> bool:
-    """True when robot is close to a clean-stripe goal that is already covered or crossed."""
-    if not _valid_goal_pose(tracker, pose, goal_xy):
+def _wp_xy(wp):
+    return (float(wp["x"]), float(wp["y"])) if (isinstance(wp, dict) and "x" in wp and "y" in wp) else None
+
+
+def _passed_toward_next(px: float, py: float, wx: float, wy: float, next_drive_wp, d: float) -> bool:
+    nxy = _wp_xy(next_drive_wp)
+    if nxy is None or d > 0.45:
         return False
+    nx, ny = nxy
+    return math.hypot(px - nx, py - ny) < (math.hypot(wx - nx, wy - ny) - 0.03) and ((px - wx) * (nx - wx) + (py - wy) * (ny - wy)) > 0.0
+
+
+def wp_already_passed_or_covered(pose_xy, wp, next_drive_wp, tracker, is_corner: bool = False) -> bool:
+    """True when robot is already on/covered/past wp so issuing a drive goal would double back."""
+    wxy = _wp_xy(wp)
+    if not _valid_goal_pose(pose_xy, wxy):
+        return False
+    px, py = float(pose_xy[0]), float(pose_xy[1])
+    wx, wy = wxy
+    d = math.hypot(wx - px, wy - py)
+    if is_corner:
+        return d <= 0.08
+    return d <= 0.14 or _goal_seg_covered(tracker, px, py, wx, wy, d, 0.24, 0.85) or _passed_toward_next(px, py, wx, wy, next_drive_wp, d)
+
+
+def _non_corner_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float) -> bool:
+    return dist_goal <= 0.12 or _goal_seg_covered(tracker, px, py, gx, gy, dist_goal, 0.22, 0.85)
+
+
+def stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=None, is_corner: bool = False) -> bool:
+    """True when robot is close to a clean/edge goal that is already covered or crossed."""
+    if not _valid_goal_pose(pose, goal_xy): return False
     px, py, gx, gy = float(pose[0]), float(pose[1]), float(goal_xy[0]), float(goal_xy[1])
-    pth = float(pose[2]) if len(pose) >= 3 else None
-    dist_goal = math.hypot(gx - px, gy - py)
-    return _goal_seg_covered(tracker, px, py, gx, gy, dist_goal) or (dist_goal <= 0.15 and _crossed_stripe_end_plane(px, py, pth, gx, gy, goal_yaw))
+    pth, dist_goal = (float(pose[2]) if len(pose) >= 3 else None), math.hypot(gx - px, gy - py)
+    if (not is_corner) and _non_corner_covered(tracker, px, py, gx, gy, dist_goal): return True
+    return _crossed_end_plane(px, py, pth, gx, gy, goal_yaw, dist_goal, is_corner)
 
 
 def pause_motors_for_replan(runner, rs: dict):

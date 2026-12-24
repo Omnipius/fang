@@ -107,7 +107,7 @@ class PathFollowerMixin:
             "pts": pts, "pts_is_ideal_line": pts_is_ideal, "eff_timeout": eff_timeout,
             "deadline": now + eff_timeout, "last_ka_ts": now, "last_roam_hint_ts": 0.0,
             "recoveries": 0, "max_recoveries": 12 if self.motion_profile in ("edge", "clean") else 10,
-            "last_rec_dist_goal": dist_start, "consec_obstacles": 0, "consec_collisions": 0, "stall_count": 0,
+            "last_rec_dist_goal": dist_start, "min_dist_goal": dist_start, "consec_obstacles": 0, "consec_collisions": 0, "stall_count": 0,
             "last_evt_xy": (self.amcl_pose[0], self.amcl_pose[1]), "last_replan_ts": now,
             "last_evt_rejoin_guard": self._rejoin_guard_ts(now, ls_xy, pts_is_ideal),
             "detour_anchor_xy": (float(self.amcl_pose[0]), float(self.amcl_pose[1])),
@@ -188,7 +188,21 @@ class PathFollowerMixin:
         if ps["pts"] and (now - ps["last_replan_ts"] > 2.0) and dist_goal > 0.25:
             self._maybe_rejoin_ideal_line(ps, now)
 
+    def _goal_overshot_or_close(self, ps: dict, dist_goal: float) -> bool:
+        if self.motion_profile not in ("clean", "edge") or ps["has_yaw"]: return False
+        min_d = min(float(ps.get("min_dist_goal", dist_goal)), dist_goal)
+        ps["min_dist_goal"] = min_d
+        if ps["mid_goal"] and dist_goal <= 0.11: return True
+        return min_d <= (0.20 if ps["mid_goal"] else 0.11) and dist_goal >= (min_d + 0.045)
+
+    def _finish_early_arrive(self, ps: dict, dist_goal: float):
+        self._send_line("#STOP_WHEELS")
+        self.get_logger().info(f"[PATH_EARLY_ARRIVE] Accepting ({ps['x']:.2f},{ps['y']:.2f}) at d={dist_goal:.3f}m (min={ps['min_dist_goal']:.3f}m, mid={ps['mid_goal']})")
+        return GoalStatus.STATUS_SUCCEEDED, True
+
     def _step_path_checks(self, ps: dict, now: float, dist_goal: float, abort_check):
+        if self._goal_overshot_or_close(ps, dist_goal):
+            return self._finish_early_arrive(ps, dist_goal)
         if self._update_progress_reset(ps, dist_goal, now):
             return self._handle_goal_stall(ps, dist_goal, abort_check), True
         if self._drift_pause_due(ps, now):

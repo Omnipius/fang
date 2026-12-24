@@ -109,6 +109,24 @@ def live_env_scan_trusted(
     return _live_env_err_ok(uerr, u_trim, u_inlier, ray_blocked_frac)
 
 
+def _close_hits_err_ok(uerr: float, u_trim: float, u_inlier: float) -> bool:
+    return u_trim <= 0.038 and u_inlier >= 0.35 and uerr < 0.25
+
+
+def live_env_close_hits_trusted(
+    uerr: float,
+    u_trim: float,
+    u_inlier: float,
+    abs_vth: float = 0.0,
+    drift_streak: int = 0,
+    since_bump_s: float = 99.0,
+) -> bool:
+    """Gate hit-only close-range obstacle updates (no free-ray clearing) when occluded by unmapped clutter."""
+    if abs_vth > 0.12 or drift_streak > 1 or since_bump_s < 0.8:
+        return False
+    return _close_hits_err_ok(uerr, u_trim, u_inlier)
+
+
 def reloc_jump_rejected(res: dict, force_global: bool) -> bool:
     """Reject large non-global Tier-2/3 relocalization jumps unless strict drift-guard proof holds."""
     if force_global or int(res.get("tier", 1)) < 2:

@@ -319,7 +319,7 @@ class MissionReplanMixin:
     def _advance_after_skipped_corner(ring: list, target_idx: int) -> int:
         nxt = target_idx + 1
         if target_idx < len(ring) and ring[target_idx].get("corner") in ("inside", "outside"):
-            while nxt < len(ring) and (ring[nxt].get("action") in ("reverse", "rotate") or ring[nxt].get("phase") == "edge_reengage"):
+            while nxt < len(ring) and ring[nxt].get("action") in ("reverse", "rotate"):
                 nxt += 1
         return nxt
 
@@ -353,13 +353,17 @@ class MissionReplanMixin:
         return MissionReplanMixin._compatible_chain_phase(start_ph, MissionReplanMixin._wp_phase(nxt)) and not (blocked_fn is not None and blocked_fn(nxt))
 
     @staticmethod
+    def _is_micro_chain_step(prev: dict, nxt: dict) -> bool:
+        step_d = math.hypot(float(nxt["x"]) - float(prev["x"]), float(nxt["y"]) - float(prev["y"]))
+        return step_d < 0.02 or (step_d < 0.08 and not MissionReplanMixin._is_corner_wp(nxt))
+
+    @staticmethod
     def _chain_step_ok(wps: list, j: int, start_ph: str, cur_yaw, max_rad: float, blocked_fn) -> tuple:
         if j >= len(wps) or not MissionReplanMixin._is_chainable_drive(wps[j], start_ph, blocked_fn):
             return False, cur_yaw
-        nxt, prev = wps[j], wps[j - 1]
-        if math.hypot(float(nxt["x"]) - float(prev["x"]), float(nxt["y"]) - float(prev["y"])) < 0.02:
+        if MissionReplanMixin._is_micro_chain_step(wps[j - 1], wps[j]):
             return True, cur_yaw
-        nyaw = _seg_yaw(prev, nxt)
+        nyaw = _seg_yaw(wps[j - 1], wps[j])
         return (False, cur_yaw) if (cur_yaw is not None and abs(_wrap_diff(nyaw, cur_yaw)) > max_rad) else (True, nyaw)
 
     @staticmethod

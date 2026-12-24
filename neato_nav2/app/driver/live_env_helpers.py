@@ -81,3 +81,38 @@ def env_delta_ready(store, smap: dict) -> bool:
     if hasattr(store, "_ensure_live_env_grid") and not store._ensure_live_env_grid(smap):
         return False
     return getattr(store, "_env_log_odds", None) is not None
+
+
+def project_scan_hits(ranges: list, rx: float, ry: float, rth: float, lx_off: float, ly_off: float, smap: dict, max_r: float, degs: np.ndarray):
+    import math
+    h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+    r_sub = np.asarray(ranges, dtype=np.float32)[degs]
+    valid = np.isfinite(r_sub) & (r_sub >= 0.16) & (r_sub <= max_r)
+    ca_s, sa_s, rs = math.cos(rth), math.sin(rth), r_sub[valid]
+    angs = float(rth) + np.radians(degs[valid]).astype(np.float32)
+    tx_s, ty_s = float(rx) + ca_s * lx_off - sa_s * ly_off, float(ry) + sa_s * lx_off + ca_s * ly_off
+    cs, ss = np.cos(angs), np.sin(angs)
+    hc, hr = np.rint((tx_s + rs * cs - ox) / res).astype(np.int32), (h - 1) - np.rint((ty_s + rs * ss - oy) / res).astype(np.int32)
+    return rs, cs, ss, tx_s, ty_s, hr, hc, (hr >= 0) & (hr < h) & (hc >= 0) & (hc < w)
+
+
+def lookup_tilt_meta(tmap, lock, scan_seq) -> tuple:
+    from contextlib import nullcontext
+    if scan_seq is None or not tmap:
+        return None, None
+    with (lock if lock is not None else nullcontext()):
+        entry = tmap.get(int(scan_seq))
+    return _pair_or_none(entry)
+
+
+def _pair_or_none(entry) -> tuple:
+    return entry if (entry is not None and len(entry) == 2) else (None, None)
+
+
+def close_hit_flags(n_u: int, inv_idx: np.ndarray, rs, inb_h: np.ndarray) -> np.ndarray:
+    flags = np.zeros(n_u, dtype=bool)
+    if rs is not None:
+        cm = rs[inb_h] <= 1.50
+        if np.any(cm):
+            flags[inv_idx[cm]] = True
+    return flags

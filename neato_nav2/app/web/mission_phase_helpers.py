@@ -129,3 +129,18 @@ def line_start_for_wp(ring: list, idx: int, target_wp: dict, did_rc: bool):
         return (target_wp["x"] - seg_d * math.cos(target_wp["yaw"]), target_wp["y"] - seg_d * math.sin(target_wp["yaw"]))
     return (prev_wp["x"], prev_wp["y"])
 
+
+def next_drive_wp(wps: list, start_idx: int):
+    for w in wps[start_idx:]:
+        if w.get("action", "drive") == "drive":
+            return w
+    return None
+
+
+def edge_goal_yaw(target_wp: dict, line_s):
+    if line_s is not None:
+        dx, dy = float(target_wp["x"]) - float(line_s[0]), float(target_wp["y"]) - float(line_s[1])
+        if math.hypot(dx, dy) >= 0.05:
+            return math.atan2(dy, dx)
+    return target_wp.get("yaw")
+

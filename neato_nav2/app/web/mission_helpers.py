@@ -93,12 +93,11 @@ class MissionHelpersMixin:
         if allow_eco and (vacuum or brush):
             self._update_eco_motors(tracker, float(pose[0]), float(pose[1]), float(pose[2]), goal_xy, vacuum, brush, chain_wps=chain_wps)
 
-    def _early_clean_done(self, tracker, pose, goal_xy, early_clean_ok: bool, goal_yaw) -> bool:
-        if not (early_clean_ok and stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=goal_yaw)):
+    def _early_clean_done(self, tracker, pose, goal_xy, early_clean_ok: bool, goal_yaw, is_corner: bool = False) -> bool:
+        if not (early_clean_ok and stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=goal_yaw, is_corner=is_corner)):
             return False
         self.mgr.get_logger().info(f"[STRIPE_EARLY_DONE] Goal ({goal_xy[0]:.2f},{goal_xy[1]:.2f}) already covered/crossed -> advancing")
-        if hasattr(self.mgr, "cancel_nav"):
-            self.mgr.cancel_nav()
+        if hasattr(self.mgr, "cancel_nav"): self.mgr.cancel_nav()
         return True
 
     def _poll_done_reason(self, live: dict, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool):
@@ -109,7 +108,7 @@ class MissionHelpersMixin:
         if self._motors_desired_on and (vacuum or brush): self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
         return s.get("amcl") or s.get("odom")
 
-    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None):
+    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None, is_corner: bool = False):
         if self.cancel_ev.is_set(): return "cancelled", last_xy, last_ts
         live = self.mgr.get_live_state(force=True)
         s = live["status"]
@@ -118,7 +117,7 @@ class MissionHelpersMixin:
         last_xy, last_ts = self._update_progress_xy(pose, last_xy, last_ts)
         self._track_nav_pose(tracker, s, pose, allow_eco, vacuum, brush, goal_xy, chain_wps=chain_wps)
         update_stationary_pause_eco(self, s, pose, tracker, allow_eco, vacuum, brush, goal_xy)
-        return ("done:4" if self._early_clean_done(tracker, pose, goal_xy, early_clean_ok, goal_yaw) else self._poll_done_reason(live, s, pose, allow_eco, vacuum, brush)), last_xy, last_ts
+        return ("done:4" if self._early_clean_done(tracker, pose, goal_xy, early_clean_ok, goal_yaw, is_corner=is_corner) else self._poll_done_reason(live, s, pose, allow_eco, vacuum, brush)), last_xy, last_ts
 
     @staticmethod
     def _done_nav_state(nav_state):
@@ -131,16 +130,15 @@ class MissionHelpersMixin:
         if hasattr(self.mgr, "cancel_nav"): self.mgr.cancel_nav()
         return None
 
-    def _wait_nav_done(self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False, vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None) -> str:
+    def _wait_nav_done(self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False, vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None, is_corner: bool = False) -> str:
         start_ts = time.monotonic()
         deadline, hard_deadline = start_ts + timeout_s, start_ts + timeout_s + max(0.0, float(max_progress_ext_s))
         last_xy, last_ts, wait_fn = None, start_ts, getattr(self.mgr, "wait_nav_state", None)
         while True:
-            now_loop = time.monotonic()
-            if now_loop >= deadline:
+            if (now_loop := time.monotonic()) >= deadline:
                 deadline = self._extend_deadline(now_loop, deadline, hard_deadline, goal_xy, last_ts)
                 if deadline is None: return "timeout"
-            done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts, chain_wps=chain_wps, early_clean_ok=early_clean_ok, goal_yaw=goal_yaw, on_poll=on_poll)
+            done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts, chain_wps=chain_wps, early_clean_ok=early_clean_ok, goal_yaw=goal_yaw, on_poll=on_poll, is_corner=is_corner)
             if done is not None: return done
             wait_fn(0.25) if wait_fn is not None else time.sleep(0.25)
 

@@ -7,6 +7,7 @@ import time
 
 from action_msgs.msg import GoalStatus
 
+from driver.bumper_context import terrain_hazard_points
 from driver.geom_utils import wrap_angle
 
 
@@ -236,13 +237,49 @@ class BumperTapActionsMixin:
         self._clear_costmaps(keep_bumpers=True)
         return True, False, 0.0, 0.0
 
-    def _exec_non_grazing_action(self, ctx: dict) -> tuple:
-        is_turret, is_headon = self._non_grazing_kinds(ctx)
-        self._maybe_record_non_grazing(ctx, ctx["is_confirmed_obs"] or is_turret or is_headon)
+    def _record_terrain_hazard_obs(self):
+        pts = terrain_hazard_points(float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2]))
+        now_h = time.monotonic()
+        lock = getattr(self, "_bumper_lock", None)
+        if lock is not None:
+            with lock: self._append_hazard_pts(now_h, pts)
+        else: self._append_hazard_pts(now_h, pts)
+        if hasattr(self, "_stamp_confirmed_obstacle_to_live_env"): self._stamp_confirmed_obstacle_to_live_env(pts)
+        if hasattr(self, "_publish_bumper_cloud"): self._publish_bumper_cloud()
+
+    def _append_hazard_pts(self, now_h: float, pts: list):
+        conf = list(getattr(self, "_confirmed_obstacles", []))
+        hits = list(getattr(self, "_bumper_hits", []))
+        for px, py in pts:
+            conf.append((now_h, px, py)); hits.append((now_h, px, py))
+        self._confirmed_obstacles, self._bumper_hits = conf, hits
+
+    def _exec_terrain_hazard_action(self, ctx: dict) -> tuple:
+        self.get_logger().info(f"[TERRAIN_HAZARD_ESCAPE] Backing off terrain hazard/snag (consec={ctx['consec']}) & marking obstacle")
+        self._record_terrain_hazard_obs()
+        self._maybe_set_edge_hold(0.40, True)
+        if ctx["consec"] >= 2: self._escape_open_space(prefer_back=True)
+        else:
+            b_dist = min(0.16, ctx["max_back"])
+            if b_dist >= 0.02: self._send_back_wait(b_dist, 4.0)
+            turn_sign = 1.0 if self._min_lidar_sector(self.last_ranges, 20, 75) >= self._min_lidar_sector(self.last_ranges, 285, 340) else -1.0
+            self.rotate_done_ev.clear(); self.stalled_ev.clear()
+            self._send_line(f"#ROTATE_REL {math.radians(25.0 * turn_sign):.4f}")
+            self._wait_motion_ev(self.rotate_done_ev, 4.5)
+        self._clear_costmaps(keep_bumpers=True)
+        return True, False, 0.0, 0.0
+
+    def _dispatch_non_grazing(self, ctx: dict, is_turret: bool, is_headon: bool) -> tuple:
         if is_turret: return self._exec_turret_action(ctx)
         if is_headon: return self._exec_headon_action(ctx)
         if ctx["is_confirmed_obs"]: return self._exec_confirmed_obs_action(ctx)
         return self._exec_minor_corner_or_back(ctx) if ctx["consec"] <= 2 else self._fallback_non_grazing_escape(ctx)
+
+    def _exec_non_grazing_action(self, ctx: dict) -> tuple:
+        if ctx["is_snag"]: return self._exec_terrain_hazard_action(ctx)
+        is_turret, is_headon = self._non_grazing_kinds(ctx)
+        self._maybe_record_non_grazing(ctx, ctx["is_confirmed_obs"] or is_turret or is_headon)
+        return self._dispatch_non_grazing(ctx, is_turret, is_headon)
 
     def _rotate_away_front_bump(self, bmask: int):
         if (bmask & 6) in (2, 4):

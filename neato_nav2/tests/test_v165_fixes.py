@@ -325,8 +325,11 @@ class V165FixesTests(unittest.TestCase):
 
         # Heading guard prevents premature crossed-end-plane when approaching opposite/curved
         tr_empty = CleanedAreaTracker({"width": 80, "height": 80, "resolution": 0.05, "origin": [0.0, 0.0, 0.0]})
+        # Fix A: <=0.12m non-corner is already covered; verify heading guard prevents cross-plane skip at 0.18m.
         self.assertTrue(stripe_goal_already_covered(tr_empty, [1.26, 1.06, 0.0], (1.25, 1.00), goal_yaw=0.0))
-        self.assertFalse(stripe_goal_already_covered(tr_empty, [1.26, 1.06, math.pi], (1.25, 1.00), goal_yaw=0.0))
+        self.assertTrue(stripe_goal_already_covered(tr_empty, [1.42, 1.06, 0.0], (1.25, 1.00), goal_yaw=0.0))
+        self.assertFalse(stripe_goal_already_covered(tr_empty, [1.42, 1.06, math.pi], (1.25, 1.00), goal_yaw=0.0))
+        self.assertFalse(stripe_goal_already_covered(tr_empty, [1.26, 1.06, math.pi], (1.25, 1.00), goal_yaw=0.0, is_corner=True))
 
         # _exec_stripe_step skips already-cleaned short stub
         runner2, events2 = _make_mock_runner()

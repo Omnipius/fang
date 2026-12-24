@@ -269,3 +269,11 @@ def ols_line_fit(inliers: list):
     slope = sum((p[0] - mx) * (p[1] - my) for p in inliers) / sxx
     ry0 = my - slope * mx
     return slope, ry0, math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / n)
+
+
+def terrain_hazard_points(rx: float, ry: float, rth: float, ahead_m: float = 0.16) -> list:
+    """Return 3 world points forming an ~18 cm transverse hazard bar ahead of (rx, ry, rth)."""
+    c, s = math.cos(rth), math.sin(rth)
+    cx, cy = rx + ahead_m * c, ry + ahead_m * s
+    px, py = -s * 0.08, c * 0.08
+    return [(round(cx, 3), round(cy, 3)), (round(cx + px, 3), round(cy + py, 3)), (round(cx - px, 3), round(cy - py, 3))]
