@@ -63,24 +63,25 @@ class LiveEnvScanMixin:
         if np.any(ok):
             chc[cr[ok], cc[ok]] += 1
 
+    def _wall_add_guard_mask(self, occ_st, cur_cleared):
+        if occ_st is not None and np.any(cur_cleared & occ_st):
+            return self._dilate_8(occ_st & (~cur_cleared), 2)
+        return self._env_structural_mask
+
+    def _wall_restore_mask(self, wall_clr, occ_st, hr_u, hc_u, free_ok):
+        if wall_clr is None or occ_st is None: return np.zeros_like(free_ok)
+        return wall_clr[hr_u, hc_u] & occ_st[hr_u, hc_u] & (self._env_log_odds[hr_u, hc_u] < 0.0)
+
     def _apply_scan_hit_log_odds(self, hr: np.ndarray, hc: np.ndarray, inb_h: np.ndarray, free: np.ndarray, h: int, w: int, rs=None):
-        if not np.any(inb_h):
-            return
+        if not np.any(inb_h): return
         self._record_close_hits(hr, hc, inb_h, rs, free, h, w)
-        occ_st = getattr(self, "_env_occ_structural", None)
-        rev_unk = getattr(self, "_env_wall_unk", None)
-        wall_clr = getattr(self, "_env_wall_clearable", None)
-        cur_cleared = self._env_cleared_mask
-        wall_add_guard = self._dilate_8(occ_st & (~cur_cleared), 2) if (occ_st is not None and np.any(cur_cleared & occ_st)) else self._env_structural_mask
+        occ_st, rev_unk, wall_clr, cur_cleared = getattr(self, "_env_occ_structural", None), getattr(self, "_env_wall_unk", None), getattr(self, "_env_wall_clearable", None), self._env_cleared_mask
         near_cleared_2 = self._dilate_8(cur_cleared, 2) if np.any(cur_cleared) else np.zeros((h, w), dtype=bool)
         h_flat = np.unique(hr[inb_h] * w + hc[inb_h])
         hr_u, hc_u = h_flat // w, h_flat % w
-        free_ok = free[hr_u, hc_u] & (~wall_add_guard[hr_u, hc_u])
+        free_ok = free[hr_u, hc_u] & (~self._wall_add_guard_mask(occ_st, cur_cleared)[hr_u, hc_u])
         ic_ok = self._env_interior_clearable[hr_u, hc_u] & (~self._env_structural_mask[hr_u, hc_u])
-        wall_restore_ok = (
-            (wall_clr[hr_u, hc_u] & occ_st[hr_u, hc_u] & (self._env_log_odds[hr_u, hc_u] < 0.0))
-            if (wall_clr is not None and occ_st is not None) else np.zeros_like(free_ok)
-        )
+        wall_restore_ok = self._wall_restore_mask(wall_clr, occ_st, hr_u, hc_u, free_ok)
         revealed_wall_ok = (rev_unk[hr_u, hc_u] & near_cleared_2[hr_u, hc_u]) if rev_unk is not None else np.zeros_like(free_ok)
         keep_h = free_ok | ic_ok | wall_restore_ok | revealed_wall_ok
         if np.any(keep_h):
@@ -206,16 +207,17 @@ class LiveEnvScanMixin:
             self._sync_nav2_live_map_async(self._env_yaml_path())
         return False
 
-    def _check_lidar_passthrough_obs(self, smap: dict, ranges: list, ir_mm: float, wx: float, wy: float, rth: float):
-        sdm = getattr(self, "_env_struct_dist_map", None)
-        if not (0.0 < ir_mm <= 65.0 and len(ranges) >= 360 and sdm is not None):
-            return
-        r_right = float(ranges[270])
-        if not (math.isfinite(r_right) and r_right >= 0.45):
-            return
+    @staticmethod
+    def _near_struct_dist_cell(smap: dict, sdm, wx: float, wy: float, max_d: float = 0.15) -> bool:
         h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
         rr, cc = (h - 1) - int(round((wy - oy) / res)), int(round((wx - ox) / res))
-        if 0 <= rr < h and 0 <= cc < w and float(sdm[rr, cc]) <= 0.15:
+        return 0 <= rr < h and 0 <= cc < w and float(sdm[rr, cc]) <= max_d
+
+    def _check_lidar_passthrough_obs(self, smap: dict, ranges: list, ir_mm: float, wx: float, wy: float, rth: float):
+        sdm = getattr(self, "_env_struct_dist_map", None)
+        if not (0.0 < ir_mm <= 65.0 and len(ranges) >= 360 and sdm is not None): return
+        r_right = float(ranges[270])
+        if math.isfinite(r_right) and r_right >= 0.45 and self._near_struct_dist_cell(smap, sdm, wx, wy):
             self._session_passthrough_obs.append({"x": wx, "y": wy, "yaw": rth})
 
     def _record_clean_pose(self, rx: float, ry: float):
@@ -234,19 +236,17 @@ class LiveEnvScanMixin:
             d_half_w = float(kin.get("d_half_w", 0.168))
             builder.record_ir_sample(rx, ry, rth, ir_mm, lds_mm, r_right, wall_zero_mm=zero_mm, d_half_w=d_half_w)
 
+    def _record_ir_bias_and_forward(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, ir_mm: float, lds_mm: float, wx: float, wy: float):
+        if 0.0 < ir_mm < 150.0 and lds_mm >= 0.0 and abs(ir_mm - lds_mm) >= 18.0:
+            self._session_ir_bias_obs.append({"x": wx, "y": wy, "yaw": rth, "ir_minus_lds_mm": ir_mm - lds_mm})
+        self._check_lidar_passthrough_obs(smap, ranges, ir_mm, wx, wy, rth)
+        self._forward_ir_to_2cm(ranges, rx, ry, rth, ir_mm, lds_mm)
+
     def _record_ir_discrepancies(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, tilt_dropped=None):
-        if getattr(self, "motion_profile", "") != "edge" and not getattr(self, "parallel_slam", False):
-            return
-        ir_mm = float(getattr(self, "wall_sensor_mm", 255.0))
-        lds_mm = float(getattr(self, "lds_wall_gap_mm", -1.0))
-        wx = float(rx) + 0.168 * math.sin(rth)
-        wy = float(ry) - 0.168 * math.cos(rth)
-        right_tilted = bool(tilt_dropped and len(tilt_dropped) > 270 and tilt_dropped[270])
-        if not right_tilted:
-            if 0.0 < ir_mm < 150.0 and lds_mm >= 0.0 and abs(ir_mm - lds_mm) >= 18.0:
-                self._session_ir_bias_obs.append({"x": wx, "y": wy, "yaw": rth, "ir_minus_lds_mm": ir_mm - lds_mm})
-            self._check_lidar_passthrough_obs(smap, ranges, ir_mm, wx, wy, rth)
-            self._forward_ir_to_2cm(ranges, rx, ry, rth, ir_mm, lds_mm)
+        if getattr(self, "motion_profile", "") != "edge" and not getattr(self, "parallel_slam", False): return
+        ir_mm, lds_mm = float(getattr(self, "wall_sensor_mm", 255.0)), float(getattr(self, "lds_wall_gap_mm", -1.0))
+        if not bool(tilt_dropped and len(tilt_dropped) > 270 and tilt_dropped[270]):
+            self._record_ir_bias_and_forward(smap, ranges, rx, ry, rth, ir_mm, lds_mm, float(rx) + 0.168 * math.sin(rth), float(ry) - 0.168 * math.cos(rth))
         self._record_clean_pose(rx, ry)
 
     def _resolve_tilt_clear_rays(self, degs: np.ndarray, rth: float, tilt_dropped, clear_reach):
@@ -311,33 +311,37 @@ class LiveEnvScanMixin:
         if pin_bumper and pinned is not None and pinned.shape == (h, w):
             pinned[row, col] = True
 
+    @staticmethod
+    def _stamp_cell_ok(row: int, col: int, h: int, w: int, free, struct_mask) -> bool:
+        return 0 <= row < h and 0 <= col < w and bool(free[row, col]) and not bool(struct_mask[row, col])
+
     def _stamp_pts_unlocked(self, smap: dict, pts: list, delta: float, min_dist_robot: float = 0.0, pin_bumper: bool = False) -> int:
         h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
-        free, struct_mask = smap["free"], getattr(self, "_env_structural_mask", np.zeros((h, w), dtype=bool))
-        pinned = getattr(self, "_env_bumper_pinned", None)
+        free, struct_mask, pinned = smap["free"], getattr(self, "_env_structural_mask", np.zeros((h, w), dtype=bool)), getattr(self, "_env_bumper_pinned", None)
         rx, ry = (float(self.amcl_pose[0]), float(self.amcl_pose[1])) if min_dist_robot > 0.0 else (0.0, 0.0)
         stamped = 0
         for mx, my in pts:
-            if min_dist_robot > 0.0 and math.hypot(float(mx) - rx, float(my) - ry) < min_dist_robot:
-                continue
+            if min_dist_robot > 0.0 and math.hypot(float(mx) - rx, float(my) - ry) < min_dist_robot: continue
             col, row = int(round((float(mx) - ox) / res)), (h - 1) - int(round((float(my) - oy) / res))
-            if 0 <= row < h and 0 <= col < w and free[row, col] and not struct_mask[row, col]:
+            if self._stamp_cell_ok(row, col, h, w, free, struct_mask):
                 self._stamp_single_pt(row, col, delta, pin_bumper, pinned, h, w)
                 stamped += 1
+        return stamped
+
+    def _stamp_confirmed_pts_locked(self, smap: dict, pts: list) -> int:
+        if not self._ensure_live_env_grid(smap): return 0
+        stamped = self._stamp_pts_unlocked(smap, pts, 2.5, pin_bumper=True)
+        if stamped > 0:
+            sm = getattr(self, "_env_structural_mask", np.zeros((int(smap["h"]), int(smap["w"])), dtype=bool))
+            self._commit_bumper_stamp_unlocked(smap, smap["free"], sm, "[LIVE_ENV] Stamped confirmed bumper obstacle")
         return stamped
 
     def _stamp_confirmed_obstacle_to_live_env(self, pts: list):
         """Stamp confirmed low/soft bumper obstacles into live_env log-odds so Nav2 persists them."""
         smap = self._load_static_map() if pts else None
-        if smap is None:
-            return
-        stamped = 0
+        if smap is None: return
         with (getattr(self, "_env_lock", None) or nullcontext()):
-            if not self._ensure_live_env_grid(smap):
-                return
-            stamped = self._stamp_pts_unlocked(smap, pts, 2.5, pin_bumper=True)
-            if stamped > 0:
-                self._commit_bumper_stamp_unlocked(smap, smap["free"], getattr(self, "_env_structural_mask", np.zeros((int(smap["h"]), int(smap["w"])), dtype=bool)), "[LIVE_ENV] Stamped confirmed bumper obstacle")
+            stamped = self._stamp_confirmed_pts_locked(smap, pts)
         yml_p = self._env_yaml_path()
         if stamped > 0 and yml_p and os.path.exists(yml_p):
             self._sync_nav2_live_map_async(yml_p, force=True)
@@ -431,25 +435,31 @@ class LiveEnvScanMixin:
         res["sensor_features"] = self._commit_sensor_features_unlocked(map_pgm, base_smap)
         return res
 
+    def _clear_commit_caches(self):
+        self._static_map_cache = self._lidar_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
+
+    def _try_run_commit_unlocked(self, res: dict) -> dict:
+        base_smap, islands, log_odds = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None), getattr(self, "_env_log_odds", None)
+        if log_odds is not None and base_smap is not None and islands is not None:
+            try:
+                res = self._run_furniture_commit_unlocked(base_smap, islands, log_odds)
+                if res.get("committed"): self.get_logger().info(f"[STATIC_FURNITURE_COMMIT] {res}")
+            except Exception as exc:
+                self.get_logger().warning(f"Static furniture commit failed: {exc}")
+        self._clear_commit_caches()
+        return res
+
     def commit_furniture_updates(self) -> dict:
         """Commit verified session furniture updates and sensor discrepancies to static map layers."""
         res = {"committed": False, "shifted": 0, "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}
         max_streak, drift_pauses = int(getattr(self, "_run_max_drift_streak", 0)), int(getattr(self, "_run_drift_pauses", 0))
         if max_streak >= 20 or drift_pauses >= 2:
             self.get_logger().warning(f"[STATIC_FURNITURE_COMMIT] Skipped due to localization drift (max_streak={max_streak}, drift_pauses={drift_pauses})")
-            self._static_map_cache = self._lidar_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
+            self._clear_commit_caches()
             self._reset_live_env()
             return {**res, "skipped_reason": "localization_drift"}
         with (getattr(self, "_env_lock", None) or nullcontext()):
-            base_smap, islands, log_odds = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None), getattr(self, "_env_log_odds", None)
-            if log_odds is not None and base_smap is not None and islands is not None:
-                try:
-                    res = self._run_furniture_commit_unlocked(base_smap, islands, log_odds)
-                    if res.get("committed"):
-                        self.get_logger().info(f"[STATIC_FURNITURE_COMMIT] {res}")
-                except Exception as exc:
-                    self.get_logger().warning(f"Static furniture commit failed: {exc}")
-            self._static_map_cache = self._lidar_map_cache = self._env_base_smap = self._env_furniture_islands = self._env_reconciled_arr = None
+            res = self._try_run_commit_unlocked(res)
         self._reset_live_env()
         return res
 

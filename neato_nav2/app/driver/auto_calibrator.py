@@ -28,6 +28,9 @@ def _merge_wrap_run(runs: list) -> list:
     return runs
 
 
+def _flush_run(runs: list, cur: list):
+    if len(cur) >= 12: runs.append(cur)
+
 def _segment_runs(ranges: list, min_dist_m: float, max_dist_m: float) -> list:
     runs, cur = [], []
     for d in range(min(360, len(ranges))):
@@ -36,30 +39,25 @@ def _segment_runs(ranges: list, min_dist_m: float, max_dist_m: float) -> list:
         if ok and (not cur or abs(r - cur[-1][1]) <= 0.12):
             cur.append((d, r))
             continue
-        if len(cur) >= 12:
-            runs.append(cur)
+        _flush_run(runs, cur)
         cur = [(d, r)] if ok else []
-    if len(cur) >= 12:
-        runs.append(cur)
+    _flush_run(runs, cur)
     return _merge_wrap_run(runs)
 
+def _corner_turn_deg(pts: list, i: int, step: int) -> float:
+    v1x, v1y = pts[i][0] - pts[i - step][0], pts[i][1] - pts[i - step][1]
+    v2x, v2y = pts[i + step][0] - pts[i][0], pts[i + step][1] - pts[i][1]
+    l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+    return math.degrees(math.acos(max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2))))) if (l1 > 1e-4 and l2 > 1e-4) else 0.0
 
 def _split_corners(run: list, step: int = 4, max_turn_deg: float = 22.0) -> list:
-    if len(run) < 16:
-        return [run]
-    pts = [(r * math.cos(math.radians(d)), r * math.sin(math.radians(d))) for d, r in run]
-    segs, start = [], 0
+    if len(run) < 16: return [run]
+    pts, segs, start = [(r * math.cos(math.radians(d)), r * math.sin(math.radians(d))) for d, r in run], [], 0
     for i in range(step, len(pts) - step):
-        v1x, v1y = pts[i][0] - pts[i - step][0], pts[i][1] - pts[i - step][1]
-        v2x, v2y = pts[i + step][0] - pts[i][0], pts[i + step][1] - pts[i][1]
-        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
-        if l1 > 1e-4 and l2 > 1e-4:
-            ang = math.degrees(math.acos(max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))))
-            if ang > max_turn_deg and (i - start) >= 12:
-                segs.append(run[start:i])
-                start = i
-    if len(run) - start >= 12:
-        segs.append(run[start:])
+        if _corner_turn_deg(pts, i, step) > max_turn_deg and (i - start) >= 12:
+            segs.append(run[start:i])
+            start = i
+    if len(run) - start >= 12: segs.append(run[start:])
     return segs
 
 
@@ -147,18 +145,20 @@ _PARAM_BOUNDS = {
 }
 
 
+def _validated_bound_value(k: str, v):
+    lo, hi = _PARAM_BOUNDS[k]
+    try:
+        fv = float(v)
+        return fv if (math.isfinite(fv) and lo <= fv <= hi) else None
+    except (TypeError, ValueError):
+        return None
+
 def validate_calibrated_kinematics(cand: dict, base: dict) -> dict:
     """Keep validated calibrated parameters within physical bounds, falling back to base otherwise."""
     out = dict(base)
     for k, v in (cand or {}).items():
         if k in _PARAM_BOUNDS:
-            lo, hi = _PARAM_BOUNDS[k]
-            try:
-                fv = float(v)
-                if math.isfinite(fv) and lo <= fv <= hi:
-                    out[k] = fv
-            except (TypeError, ValueError):
-                continue
+            if (fv := _validated_bound_value(k, v)) is not None: out[k] = fv
         elif k in ("lds_is_cw", "rms_residual_mm", "calibrated_at") and v is not None:
             out[k] = v
     return out
@@ -300,24 +300,22 @@ class AutoCalibrator:
                 driver._wait_fresh_scan(timeout=1.5)
         return self._collect_and_solve_spin(driver, base)
 
+    def _advance_spin_step(self, driver, prev_th: float):
+        cur_yaw = float((getattr(driver, "amcl_pose", None) or [0.0, 0.0, 0.0])[2])
+        if not (driver.execute_rotate_primitive(cur_yaw + math.pi / 6.0, wait_scan=True) or {}).get("success", False): return None, prev_th
+        now_th = float(getattr(driver, "odom_th", prev_th))
+        dth = wrap_angle(now_th - prev_th)
+        return (None, prev_th) if abs(dth) < 0.20 else (dth, now_th)
+
     def _collect_and_solve_spin(self, driver, base: dict) -> dict:
-        steps, cum_th = [], 0.0
-        prev_th = float(getattr(driver, "odom_th", 0.0))
+        steps, cum_th, prev_th = [], 0.0, float(getattr(driver, "odom_th", 0.0))
         wb_mm = float(base.get("wheel_base_m", 0.2555)) * 1000.0
         for i in range(13):
-            if self._aborted(driver):
-                return {}
+            if self._aborted(driver): return {}
             if i > 0:
-                cur_yaw = float((getattr(driver, "amcl_pose", None) or [0.0, 0.0, 0.0])[2])
-                rot = driver.execute_rotate_primitive(cur_yaw + math.pi / 6.0, wait_scan=True)
-                if not (rot or {}).get("success", False):
-                    return {}
-                now_th = float(getattr(driver, "odom_th", prev_th))
-                dth = wrap_angle(now_th - prev_th)
-                if abs(dth) < 0.20:
-                    return {}
+                dth, prev_th = self._advance_spin_step(driver, prev_th)
+                if dth is None: return {}
                 cum_th += dth
-                prev_th = now_th
             d_mm = int(round(cum_th * 0.5 * wb_mm))
             steps.append({"step": i, "left_mm": -d_mm, "right_mm": d_mm, "scan": _ranges_to_lds_pts(getattr(driver, "last_ranges", []))})
         res = solve_spin_kinematics(steps, turret_to_front_mm=float(base["turret_to_front_m"]) * 1000.0, turret_to_rear_mm=float(base["turret_to_rear_m"]) * 1000.0, d_half_w_mm=float(base["d_half_w"]) * 1000.0)
@@ -447,31 +445,39 @@ class AutoCalibrator:
         _log(driver, f"Saved kinematics: {saved} odom_scale_check={odom_chk}")
         return {"success": True, "saved": saved, "odom_scale_check": odom_chk}
 
+    def _cal_cancelled(self, cancel_ev, clear_stop: bool, stopped: bool) -> bool:
+        return stopped or (not clear_stop and cancel_ev is not None and cancel_ev.is_set())
+
     def _prepare_run_sync(self, driver, clear_stop: bool):
         ok, msg = _driver_ready_for_cal(driver)
         if not ok:
-            with self._lock:
-                self.error = msg
+            with self._lock: self.error = msg
             self._set_state("error", msg, active=False)
             return False, msg
         with self._lock:
             self._driver = driver
-            if clear_stop:
-                self._stop_ev.clear()
+            if clear_stop: self._stop_ev.clear()
             stopped = self._stop_ev.is_set()
         cancel_ev = getattr(driver, "goal_cancel_ev", None)
-        if stopped or (not clear_stop and cancel_ev is not None and cancel_ev.is_set()):
+        if self._cal_cancelled(cancel_ev, clear_stop, stopped):
             self._set_state("cancelled", "Autonomous calibration cancelled", active=False)
             return False, "Cancelled"
-        if clear_stop and cancel_ev is not None:
-            cancel_ev.clear()
+        if clear_stop and cancel_ev is not None: cancel_ev.clear()
         return True, ""
+
+    @staticmethod
+    def _cleanup_after_cal(driver):
+        ch_lock = getattr(driver, "_chamfer_lock", None)
+        if ch_lock is not None:
+            with ch_lock: driver._chamfer_scan = None
+        tr = getattr(driver, "_realtime_tracker", None)
+        if tr is not None and hasattr(tr, "reset"): tr.reset()
+        driver.busy_maneuver = None
 
     def run_sync(self, driver, clear_stop: bool = True) -> dict:
         """Execute full 4-phase calibration safely under ctrl_lock, persist, and push #GEOM."""
         ok, msg = self._prepare_run_sync(driver, clear_stop)
-        if not ok:
-            return {"success": False, "message": msg}
+        if not ok: return {"success": False, "message": msg}
         base = load_kinematics()
         with (getattr(driver, "ctrl_lock", None) or nullcontext()):
             driver.busy_maneuver = "auto_cal"
@@ -482,16 +488,8 @@ class AutoCalibrator:
                     return {"success": False, "message": "Cancelled"}
                 return self._apply_and_persist_cal(driver, cand, base, odom_chk)
             except Exception as exc:
-                with self._lock:
-                    self.error = str(exc)
+                with self._lock: self.error = str(exc)
                 self._set_state("error", f"Auto-calibration failed: {exc}", active=False)
                 return {"success": False, "message": str(exc)}
             finally:
-                ch_lock = getattr(driver, "_chamfer_lock", None)
-                if ch_lock is not None:
-                    with ch_lock:
-                        driver._chamfer_scan = None
-                tr = getattr(driver, "_realtime_tracker", None)
-                if tr is not None and hasattr(tr, "reset"):
-                    tr.reset()
-                driver.busy_maneuver = None
+                self._cleanup_after_cal(driver)

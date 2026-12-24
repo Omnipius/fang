@@ -24,15 +24,16 @@ def _run_prev_axes_ok(p: list, pe: int, je: int, ax: str, jog_ax: str, edge_axis
     return edge_axis_fn(p[pe], p[(pe + 1) % len(p)]) == ax and edge_axis_fn(p[je], p[(je + 1) % len(p)]) == jog_ax
 
 
+def _edge_dir(p: list, idx: int, along: int) -> int:
+    return 1 if p[(idx + 1) % len(p)][along] >= p[idx][along] else -1
+
 def _is_run_interior(p: list, i: int, ax: str, max_step: float, arc_flags: list, edge_axis_fn) -> bool:
     """True when edge i is preceded by a compatible jog+parallel edge in the same wall run."""
     n, (along, perp) = len(p), (0, 1) if ax == "H" else (1, 0)
     je, pe = (i - 1) % n, (i - 2) % n
     if arc_flags[je] or arc_flags[pe] or not _run_prev_axes_ok(p, pe, je, ax, "V" if ax == "H" else "H", edge_axis_fn):
         return False
-    d_cur = 1 if p[(i + 1) % n][along] >= p[i][along] else -1
-    d_prv = 1 if p[(pe + 1) % n][along] >= p[pe][along] else -1
-    return d_cur == d_prv and abs(p[(je + 1) % n][perp] - p[je][perp]) <= max_step
+    return _edge_dir(p, i, along) == _edge_dir(p, pe, along) and abs(p[(je + 1) % n][perp] - p[je][perp]) <= max_step
 
 
 def _is_reversing_tab_dims(seg_len: float, jog: float, res: float) -> bool:
@@ -99,16 +100,14 @@ def _is_strict_monotone(segs: list) -> bool:
     return bool(jogs) and (all(j > 0 for j in jogs) or all(j < 0 for j in jogs))
 
 
+def _mono_long_ok(segs: list, longest, res: float, total_len: float) -> bool:
+    return longest[2] >= 0.35 * total_len or (longest in (segs[0], segs[-1]) and longest[2] >= max(6.0, 0.30 / res))
+
 def _pick_straight_target(segs: list, res: float):
-    total_len = sum(s[2] for s in segs)
-    longest = max(segs, key=lambda s: s[2])
-    end_long = longest in (segs[0], segs[-1]) and longest[2] >= max(6.0, 0.30 / res)
-    if _is_strict_monotone(segs) and (longest[2] >= 0.35 * total_len or end_long):
-        return longest[3]
-    med = _weighted_median_perp(segs)
-    tol = max(2.5, 0.05 / res)
-    in_band = sum(s[2] for s in segs if abs(s[3] - med) <= tol)
-    return med if (in_band / max(1e-6, total_len)) >= 0.80 else None
+    total_len, longest = sum(s[2] for s in segs), max(segs, key=lambda s: s[2])
+    if _is_strict_monotone(segs) and _mono_long_ok(segs, longest, res, total_len): return longest[3]
+    med, tol = _weighted_median_perp(segs), max(2.5, 0.05 / res)
+    return med if (sum(s[2] for s in segs if abs(s[3] - med) <= tol) / max(1e-6, total_len)) >= 0.80 else None
 
 
 def _count_distinct_levels(levels: list, pane_step: float) -> int:
@@ -174,19 +173,15 @@ def _is_stepped_multi_pane(segs: list, res: float) -> bool:
     return distinct >= 2 and sum(s[2] for s in segs) >= max(30.0, 1.50 / res) and big_panes >= 2
 
 
+def _span_in_bounds(perp_span: float, total_along: float, res: float) -> bool:
+    min_along = max(4.5, 0.11 / res) if perp_span <= max(1.2, 0.025 / res) else max(10.0, 0.55 / res)
+    return 0.5 <= perp_span <= max(5.0, 0.105 / res) and total_along >= min_along and (perp_span / max(1e-6, total_along)) <= 0.14
+
 def _run_dims_straightenable(segs: list, res: float) -> float:
-    if _is_stepped_multi_pane(segs, res):
-        return -2.0
-    total_along = sum(s[2] for s in segs)
+    if _is_stepped_multi_pane(segs, res): return -2.0
     perps = [s[3] for s in segs]
     perp_span = max(perps) - min(perps)
-    is_tiny_step = perp_span <= max(1.2, 0.025 / res)
-    min_along = max(4.5, 0.11 / res) if is_tiny_step else max(10.0, 0.55 / res)
-    if perp_span < 0.5 or total_along < min_along:
-        return -1.0
-    if perp_span > max(5.0, 0.105 / res) or (perp_span / max(1e-6, total_along)) > 0.14:
-        return -1.0
-    return perp_span
+    return perp_span if _span_in_bounds(perp_span, sum(s[2] for s in segs), res) else -1.0
 
 
 def _flatten_short_notches(p: list, segs: list, ax: str, res: float) -> bool:
@@ -230,15 +225,16 @@ def _hook_aligned_next(cand: list, nxt: list, ax: str, along: int, perp: int, ba
     return abs(cand[perp] - base_p) <= 1.2 and edge_axis_fn(cand, nxt) == ax and (nxt[along] - cand[along]) * dir0 >= 2.0
 
 
+def _hook_step_oob(pt, b, along: int, perp: int, base_p: float, max_hook: float, max_dep: float) -> bool:
+    return abs(pt[along] - b[along]) > max_hook or abs(pt[perp] - base_p) > max_dep
+
 def _find_hook_end(out: list, i: int, ax: str, max_hook: float, max_dep: float, edge_axis_fn):
     n, (along, perp) = len(out), (0, 1) if ax == "H" else (1, 0)
-    b, dir0, j = out[(i + 1) % n], (1 if out[(i + 1) % n][along] >= out[i][along] else -1), (i + 2) % n
+    b, dir0, j = out[(i + 1) % n], _edge_dir(out, i, along), (i + 2) % n
     base_p = b[perp]
     for steps in range(12):
-        if j == i or abs(out[j][along] - b[along]) > max_hook or abs(out[j][perp] - base_p) > max_dep:
-            return None
-        if steps >= 2 and _hook_aligned_next(out[j], out[(j + 1) % n], ax, along, perp, base_p, dir0, edge_axis_fn):
-            return steps, j, base_p
+        if j == i or _hook_step_oob(out[j], b, along, perp, base_p, max_hook, max_dep): return None
+        if steps >= 2 and _hook_aligned_next(out[j], out[(j + 1) % n], ax, along, perp, base_p, dir0, edge_axis_fn): return steps, j, base_p
         j = (j + 1) % n
     return None
 
@@ -346,18 +342,14 @@ def _bumpout_devs_ok(p: list, i: int, gap: int, perp: int, b_p: float, c_p: floa
     return 1.5 <= max(abs(v - b_p) for v in devs) <= max(12.0, 0.50 / res)
 
 
-def _bumpout_valid(p: list, i: int, gap: int, ax: str, res: float, edge_axis_fn) -> bool:
-    n = len(p)
-    along, perp = (0, 1) if ax == "H" else (1, 0)
-    a, b, c, d = p[i], p[(i + 1) % n], p[(i + gap) % n], p[(i + gap + 1) % n]
-    if edge_axis_fn(c, d) != ax or (b[along] - a[along]) * (d[along] - c[along]) <= 0:
-        return False
+def _bumpout_arms_ok(a, b, c, d, along: int, perp: int, res: float) -> bool:
     span = (c[along] - b[along]) * (1 if b[along] >= a[along] else -1)
-    if span <= 0 or span > max(20.0, 1.15 / res):
-        return False
-    if min(abs(b[along] - a[along]), abs(d[along] - c[along])) < max(12.0, 0.30 / res):
-        return False
-    if not (0.5 <= abs(b[perp] - c[perp]) <= max(2.1, 0.042 / res)):
+    return 0 < span <= max(20.0, 1.15 / res) and min(abs(b[along] - a[along]), abs(d[along] - c[along])) >= max(12.0, 0.30 / res) and 0.5 <= abs(b[perp] - c[perp]) <= max(2.1, 0.042 / res)
+
+def _bumpout_valid(p: list, i: int, gap: int, ax: str, res: float, edge_axis_fn) -> bool:
+    n, (along, perp) = len(p), (0, 1) if ax == "H" else (1, 0)
+    a, b, c, d = p[i], p[(i + 1) % n], p[(i + gap) % n], p[(i + gap + 1) % n]
+    if edge_axis_fn(c, d) != ax or (b[along] - a[along]) * (d[along] - c[along]) <= 0 or not _bumpout_arms_ok(a, b, c, d, along, perp, res):
         return False
     return _bumpout_devs_ok(p, i, gap, perp, b[perp], c[perp], res)
 
@@ -399,9 +391,12 @@ def _pick_bumpout_move(p: list, i: int, gap: int, along: int, perp: int) -> tupl
     return ((i + gap) % n, p[i][perp]) if l1 >= l2 else (i, p[(i + gap) % n][perp])
 
 
+def _bumpout_has_arc(arc_flags: list, i: int, gap: int, n: int) -> bool:
+    return any(arc_flags[(i + k) % n] for k in range(-1, gap + 2))
+
 def _try_align_bumpout_at(p: list, i: int, gap: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
     n, ax = len(p), edge_axis_fn(p[i], p[(i + 1) % len(p)])
-    if ax not in ("H", "V") or any(arc_flags[(i + k) % n] for k in range(-1, gap + 2)) or not _bumpout_valid(p, i, gap, ax, res, edge_axis_fn):
+    if ax not in ("H", "V") or _bumpout_has_arc(arc_flags, i, gap, n) or not _bumpout_valid(p, i, gap, ax, res, edge_axis_fn):
         return False
     along, perp = (0, 1) if ax == "H" else (1, 0)
     move_i, ref_p = _pick_bumpout_move(p, i, gap, along, perp)
@@ -410,22 +405,15 @@ def _try_align_bumpout_at(p: list, i: int, gap: int, res: float, arc_flags: list
     p[move_i][perp] = p[(move_i + 1) % n][perp] = ref_p
     return True
 
+def _align_bumpouts_step(cur: list, res: float, arc_flags: list, edge_axis_fn) -> bool:
+    n = len(cur)
+    return any(_try_align_bumpout_at(cur, i, gap, res, arc_flags, edge_axis_fn) for gap in (4, 5, 6) if gap + 2 < n for i in range(n))
 
 def _align_walls_across_bumpouts(p: list, res: float, arc_edge_fn, edge_axis_fn, clean_collinear_fn) -> list:
     """Align collinear cardinal wall segments separated by a single compact bump-out."""
     cur = [list(pt) for pt in p]
     for _ in range(12):
-        n = len(cur)
-        if n < 8:
-            break
-        arc_flags = [arc_edge_fn(cur, k, res) for k in range(n)]
-        hit = any(
-            _try_align_bumpout_at(cur, i, gap, res, arc_flags, edge_axis_fn)
-            for gap in (4, 5, 6)
-            for i in range(n)
-            if gap + 2 < n
-        )
-        if not hit:
+        if len(cur) < 8 or not _align_bumpouts_step(cur, res, [arc_edge_fn(cur, k, res) for k in range(len(cur))], edge_axis_fn):
             break
         cur = clean_collinear_fn(cur)
     return cur

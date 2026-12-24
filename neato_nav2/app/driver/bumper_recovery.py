@@ -47,26 +47,26 @@ class BumperRecoveryMixin:
 
     @staticmethod
     def _ols_inliers(pts_side: list):
-        if len(pts_side) < 4:
-            return []
+        if len(pts_side) < 4: return []
         med_y = sorted(p[1] for p in pts_side)[len(pts_side) // 2]
         inliers = [p for p in pts_side if abs(p[1] - med_y) <= 0.05]
         return inliers if (len(inliers) >= 4 and (max(p[0] for p in inliers) - min(p[0] for p in inliers)) >= 0.14) else []
 
+    @staticmethod
+    def _fit_line_slope_rms(inliers: list):
+        n = len(inliers)
+        mx, my = sum(p[0] for p in inliers) / n, sum(p[1] for p in inliers) / n
+        sxx = sum((p[0] - mx) ** 2 for p in inliers)
+        if sxx <= 0.004: return None
+        slope = sum((p[0] - mx) * (p[1] - my) for p in inliers) / sxx
+        ry0 = my - slope * mx
+        rms = math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / n)
+        return None if rms > 0.028 else (slope, ry0)
+
     @classmethod
     def _ols_side_wall(cls, pts_side: list):
         inliers = cls._ols_inliers(pts_side)
-        if not inliers:
-            return None
-        mean_x = sum(p[0] for p in inliers) / len(inliers)
-        mean_y = sum(p[1] for p in inliers) / len(inliers)
-        sxx = sum((p[0] - mean_x) ** 2 for p in inliers)
-        if sxx <= 0.004:
-            return None
-        slope = sum((p[0] - mean_x) * (p[1] - mean_y) for p in inliers) / sxx
-        ry0 = mean_y - slope * mean_x
-        rms = math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / len(inliers))
-        return None if rms > 0.028 else (slope, ry0)
+        return cls._fit_line_slope_rms(inliers) if inliers else None
 
     @staticmethod
     def _fit_side_wall_line(ranges: list, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, t_front: float):
@@ -81,16 +81,22 @@ class BumperRecoveryMixin:
         return True, (fit_th if side_sign < 0 else -fit_th), wall_gap, protrusion
 
     @staticmethod
+    def _valid_side_ray(ranges: list, d: int):
+        dd = d % 360
+        if (248 <= dd <= 258) or (294 <= dd <= 302): return None
+        r = ranges[dd]
+        return r if (math.isfinite(r) and 0.14 < r <= 5.05) else None
+
+    @staticmethod
+    def _ray_is_protrusion(r: float, d: int, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float) -> bool:
+        px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
+        return 0.08 <= px <= (d_front_x + 0.14) and (d_half_w - 0.055) <= s_py <= (d_half_w + 0.030) and s_py < (ry0 + slope * px) - 0.018
+
+    @staticmethod
     def _has_side_protrusion(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float) -> bool:
         for d in deg_range:
-            dd = d % 360
-            if (248 <= dd <= 258) or (294 <= dd <= 302):
-                continue
-            r = ranges[dd]
-            if not (math.isfinite(r) and 0.14 < r <= 5.05):
-                continue
-            px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
-            if 0.08 <= px <= (d_front_x + 0.14) and (d_half_w - 0.055) <= s_py <= (d_half_w + 0.030) and s_py < (ry0 + slope * px) - 0.018:
+            r = BumperRecoveryMixin._valid_side_ray(ranges, d)
+            if r is not None and BumperRecoveryMixin._ray_is_protrusion(r, d, side_sign, lx_off, d_half_w, d_front_x, ry0, slope):
                 return True
         return False
 
@@ -177,14 +183,18 @@ class BumperRecoveryMixin:
             return True
         return (not ctx["on_mapped_wall"]) and bool(bmask & 6) and math.hypot(ctx["x"] - self.amcl_pose[0], ctx["y"] - self.amcl_pose[1]) >= 0.28
 
+    def _is_flat_edge_wall_tap(self, ctx: dict) -> bool:
+        bl = ctx["bl"]
+        return (not ctx["lidar_overshot"]) and self.motion_profile == "edge" and bl["has_wall"] and (not bl["protrusion"]) and (ctx["bmask"] & 6) != 6
+
     def _tap_recurring_threshold(self, ctx: dict) -> int:
-        if ctx["on_mapped_wall"]:
-            return 5
-        bl, lidar_over = ctx["bl"], ctx["lidar_overshot"]
-        wall_like = bl["has_wall"] and not bl["protrusion"]
-        if (not lidar_over) and self.motion_profile == "edge" and wall_like and (ctx["bmask"] & 6) != 6:
-            return 4
-        return 2 if (lidar_over or (ctx["bmask"] & 6)) else 3
+        if ctx["on_mapped_wall"]: return 5
+        if self._is_flat_edge_wall_tap(ctx): return 4
+        return 2 if (ctx["lidar_overshot"] or (ctx["bmask"] & 6)) else 3
+
+    @staticmethod
+    def _tap_matches(tx: float, ty: float, ifr: bool, cx: float, cy: float, prox_r: float, force_count: bool) -> bool:
+        return math.hypot(tx - cx, ty - cy) <= prox_r and (force_count or ifr)
 
     def _count_local_taps(self, cx: float, cy: float, bmask: int, ctx: dict) -> int:
         now_tap = time.monotonic()
@@ -193,7 +203,7 @@ class BumperRecoveryMixin:
         self._recent_tap_log = log
         prox_r = 0.55 if ctx["lidar_overshot"] else 0.28
         force_count = ctx["front_min"] > (ctx["t_front"] + 0.07) or ctx["consec"] >= 3
-        return sum(1 for _, tx, ty, ifr in log if math.hypot(tx - cx, ty - cy) <= prox_r and (force_count or ifr))
+        return sum(1 for _, tx, ty, ifr in log if self._tap_matches(tx, ty, ifr, cx, cy, prox_r, force_count))
 
     def _get_known_legs_and_outlines(self, smap: dict) -> tuple:
         if smap is None:
@@ -345,35 +355,34 @@ class BumperRecoveryMixin:
         clear_pts = [leg_info["leg_xy"]] if (old_cleared and leg_info["leg_xy"] is not None) else []
         self._commit_ephemeral_leg_shift(clear_pts, [(cx, cy)])
 
+    @staticmethod
+    def _is_overhang_tap(ctx: dict) -> bool:
+        return bool(ctx["lidar_overshot"] or (ctx["on_mapped_wall"] and ctx["front_min"] > (ctx["t_front"] + 0.12)))
+
     def _maybe_record_overhang_obs(self, ctx: dict, cx: float, cy: float):
-        if ctx.get("loc_fixed_on_tap") or ctx.get("near_wall") or ctx.get("furniture_shifted"):
-            return
-        is_overhang = ctx["lidar_overshot"] or (ctx["on_mapped_wall"] and ctx["front_min"] > (ctx["t_front"] + 0.12))
+        if ctx.get("loc_fixed_on_tap") or ctx.get("near_wall") or ctx.get("furniture_shifted"): return
         ovh_buf = getattr(self, "_session_overhang_obs", None)
-        if is_overhang and ovh_buf is not None and float(getattr(self, "_last_chamfer_inlier", 1.0)) >= 0.45:
+        if ovh_buf is not None and self._is_overhang_tap(ctx) and float(getattr(self, "_last_chamfer_inlier", 1.0)) >= 0.45:
             ovh_buf.append((cx, cy))
 
+    def _note_unconfirmed_tap(self, ctx: dict, bmask: int):
+        if ctx["lidar_overshot"]: self._record_bumper_obstacle(bmask, confirmed=False)
+
     def _update_tap_confirmation(self, ctx: dict):
-        bmask = ctx["bmask"]
-        cxy = self._contact_centroid(bmask)
+        bmask, cxy = ctx["bmask"], self._contact_centroid(ctx["bmask"])
         if ctx.get("furniture_shifted") and cxy is not None:
             self._apply_furniture_shift(cxy[0], cxy[1], ctx["leg_info"], ctx["old_leg_cleared"])
-        if not self._tap_qualifies_for_confirm(ctx):
-            if ctx["lidar_overshot"]:
-                self._record_bumper_obstacle(bmask, confirmed=False)
-            return False, 0, None, None
-        if cxy is None:
+        if cxy is None or not self._tap_qualifies_for_confirm(ctx):
+            if not self._tap_qualifies_for_confirm(ctx): self._note_unconfirmed_tap(ctx, bmask)
             return False, 0, None, None
         cx, cy = cxy
         self._maybe_record_overhang_obs(ctx, cx, cy)
         local_n = self._count_local_taps(cx, cy, bmask, ctx)
         if local_n >= self._tap_recurring_threshold(ctx):
-            if not ctx["on_mapped_wall"]:
-                self._record_bumper_obstacle(bmask, confirmed=True)
+            if not ctx["on_mapped_wall"]: self._record_bumper_obstacle(bmask, confirmed=True)
             self.get_logger().warning(f"[CONFIRMED_OBSTACLE] Recurring bumper tap (#{local_n}) at ({cx:.2f},{cy:.2f}) mask={bmask} {ctx['lds_summary']} -> marked obstacle & routing around via Nav2")
             return True, local_n, cx, cy
-        if ctx["lidar_overshot"]:
-            self._record_bumper_obstacle(bmask, confirmed=False)
+        self._note_unconfirmed_tap(ctx, bmask)
         return False, local_n, cx, cy
 
     @staticmethod
@@ -394,11 +403,14 @@ class BumperRecoveryMixin:
     def _has_wall_low_prot(on_wall: bool, is_diff: bool, bl: dict) -> bool:
         return bool(on_wall and is_diff and bl["has_wall"] and (bl["wall_gap_m"] > 0.028 or bl["protrusion"]))
 
+    @staticmethod
+    def _is_clean_wall_bl(bl: dict) -> bool:
+        return bool(bl["has_wall"] and not bl["protrusion"] and bl["wall_gap_m"] <= 0.028)
+
     @classmethod
     def _wall_contact_flags(cls, on_wall: bool, is_diff: bool, bl: dict, lidar_over: bool) -> dict:
         wall_low_prot = cls._has_wall_low_prot(on_wall, is_diff, bl)
-        clean_wall = bl["has_wall"] and not bl["protrusion"] and bl["wall_gap_m"] <= 0.028
-        flat_wall = (not lidar_over) and ((on_wall and not wall_low_prot) or clean_wall)
+        flat_wall = (not lidar_over) and ((on_wall and not wall_low_prot) or cls._is_clean_wall_bl(bl))
         wall_prot = (not lidar_over) and (not on_wall) and bl["has_wall"] and bl["protrusion"]
         return {"wall_low_protrusion": wall_low_prot, "is_flat_wall": bool(flat_wall), "is_wall_prot": bool(wall_prot)}
 
@@ -434,27 +446,22 @@ class BumperRecoveryMixin:
         ctx.update(self._wall_contact_flags(on_wall, is_diff, bl, lidar_over))
         return ctx
 
-    def _handle_bumper_tap(
-        self, x: float, y: float, yaw: float, ls_xy: tuple, allow_goal_nudge: bool,
-        consec_collisions: int, is_snag: bool, abort_check, has_yaw: bool = False,
-    ) -> tuple:
+    def _reloc_or_wall_nudge_on_tap(self) -> bool:
+        if bool((self._auto_relocalize_if_drifted(force_global=False) or {}).get("reseeded")): return True
+        smap = self._load_static_map()
+        wall_d, wall_vec = self._contact_wall_info(int(self.last_bump_event_mask), smap)
+        return self._try_wall_bumper_pose_nudge(smap, wall_vec, wall_d) if (0.015 <= wall_d <= 0.12) else False
+
+    def _handle_bumper_tap(self, x: float, y: float, yaw: float, ls_xy: tuple, allow_goal_nudge: bool, consec_collisions: int, is_snag: bool, abort_check, has_yaw: bool = False) -> tuple:
         """Stop -> fresh LIDAR scan -> LIDAR-validated minimal trim + proportionate backup -> replan."""
         time.sleep(0.12)
         if abort_check():
             self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
             return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
         self._wait_fresh_scan(timeout=2.5)
-        reloc = self._auto_relocalize_if_drifted(force_global=False) or {}
-        loc_fixed = bool(reloc.get("reseeded"))
-        if not loc_fixed:
-            smap = self._load_static_map()
-            wall_d, wall_vec = self._contact_wall_info(int(self.last_bump_event_mask), smap)
-            if 0.015 <= wall_d <= 0.12:
-                loc_fixed = self._try_wall_bumper_pose_nudge(smap, wall_vec, wall_d)
-        ctx = self._build_bumper_ctx(x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw, loc_fixed_on_tap=loc_fixed)
+        ctx = self._build_bumper_ctx(x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw, loc_fixed_on_tap=self._reloc_or_wall_nudge_on_tap())
         dyaw, into_wall = self._compute_grazing_trim(ctx)
-        if dyaw != 0.0:
-            return self._exec_grazing_nudge(ctx, dyaw, into_wall, abort_check)
+        if dyaw != 0.0: return self._exec_grazing_nudge(ctx, dyaw, into_wall, abort_check)
         if self._bumper_wall_stop_reached(ctx):
             self.get_logger().info("Clean/edge bumper wall-stop reached")
             time.sleep(0.25)

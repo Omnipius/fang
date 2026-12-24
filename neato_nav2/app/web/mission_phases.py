@@ -71,21 +71,19 @@ class MissionPhasesMixin:
             self._finish_corner_after_drive(fl, t_idx, tw, zname)
         return st, t_idx + 1
 
+    def _quick_edge_precheck(self, rs, fl: list, zname: str):
+        if rs is None: return "ok"
+        ok, _, _ = self._check_recharge_and_resume(rs, self.mgr.get_live_state()["status"], fl[0] if fl else None, zname, "stripes", zname, "edge")
+        return "ok" if ok else (rs.get("final_state") or "cancelled")
+
     def _run_one_quick_edge_loop(self, fl: list, zname: str, tracker, vacuum: bool, brush: bool, rs: dict = None) -> str:
-        if rs is not None:
-            ok, _, _ = self._check_recharge_and_resume(rs, self.mgr.get_live_state()["status"], fl[0] if fl else None, zname, "stripes", zname, "edge")
-            if not ok:
-                return rs.get("final_state") or "cancelled"
+        pre = self._quick_edge_precheck(rs, fl, zname)
+        if pre != "ok": return pre
         wi = 0
         while wi < len(fl):
-            if self.cancel_ev.is_set():
-                return "cancelled"
-            if fl[wi].get("action") in ("rotate", "reverse"):
-                st, wi = self._exec_quick_edge_wp(fl[wi], tracker, vacuum, brush), wi + 1
-            else:
-                st, wi = self._exec_quick_edge_drive(fl, wi, zname, tracker, vacuum, brush)
-            if st in ("cancelled", "fault"):
-                return st
+            if self.cancel_ev.is_set(): return "cancelled"
+            st, wi = (self._exec_quick_edge_wp(fl[wi], tracker, vacuum, brush), wi + 1) if fl[wi].get("action") in ("rotate", "reverse") else self._exec_quick_edge_drive(fl, wi, zname, tracker, vacuum, brush)
+            if st in ("cancelled", "fault"): return st
         return "ok"
 
     def _run_quick_edge_loops(self, floops: list, zname: str, tracker, vacuum: bool, brush: bool, rs: dict = None, on_loop_done=None) -> str:
@@ -214,10 +212,14 @@ class MissionPhasesMixin:
         return "fault"
 
     @staticmethod
+    def _is_plain_edge_drive(w: dict) -> bool:
+        return w.get("action", "drive") == "drive" and w.get("phase") == "edge" and w.get("corner") not in ("inside", "outside")
+
+    @staticmethod
     def _edge_entry_candidates(edge_wps: list) -> list:
-        plain = [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive" and w.get("phase") == "edge" and w.get("corner") not in ("inside", "outside")]
-        drive_idxs = plain or [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive"] or [0]
-        return list(dict.fromkeys([drive_idxs[0], drive_idxs[len(drive_idxs) // 4], drive_idxs[(3 * len(drive_idxs)) // 4], drive_idxs[len(drive_idxs) // 2]]))
+        plain = [i for i, w in enumerate(edge_wps[:-1]) if MissionPhasesMixin._is_plain_edge_drive(w)]
+        di = plain or [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive"] or [0]
+        return list(dict.fromkeys([di[0], di[len(di) // 4], di[(3 * len(di)) // 4], di[len(di) // 2]]))
 
     def _enter_zone_edge(self, rs: dict, edge_wps: list, zname: str, on_poll=None):
         for cand in self._edge_entry_candidates(edge_wps):
@@ -274,16 +276,10 @@ class MissionPhasesMixin:
         for e_try in range(2):
             self.mgr.send_nav_goal(target_wp["x"], target_wp["y"], target_wp["yaw"], has_yaw=False, line_start=line_s, via_points=via_pts, mid_goal=mid_goal)
             st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(target_wp["x"], target_wp["y"]), chain_wps=chain_wps)
-            if st == "cancelled":
-                return st, self._abort(rs, "cancelled", f"Cancelled {context}")
-            if st == "brush_snag":
-                if e_try == 0:
-                    continue
-                break
-            if st != "fault":
-                break
-            if not self._retry_edge_fault(rs, e_try, label, context):
-                return st, False
+            if st == "cancelled": return st, self._abort(rs, "cancelled", f"Cancelled {context}")
+            if st == "brush_snag" and e_try == 0: continue
+            if st != "fault": break
+            if not self._retry_edge_fault(rs, e_try, label, context): return st, False
         return self._retry_edge_goal_live_map(rs, target_wp, st, timeout_s, label, mid_goal=mid_goal) if (st not in ("done:4", "brush_snag") and line_s is not None) else (st, True)
 
     def _adjust_inside_reverse(self, next_wp: dict) -> dict:
@@ -306,13 +302,15 @@ class MissionPhasesMixin:
         cands = [w for w in ring[ei : min(len(ring) - 1, ei + 10)] if w.get("action", "drive") == "drive" and w.get("phase") == "edge" and not self._edge_waypoints_blocked_by_live_env([w]) and not _is_near_any(w, recent_corners, tol_m=0.15)]
         return (cands[0]["x"], cands[0]["y"]) if cands else (None if recent_corners else c_xy)
 
+    def _assemble_spliced_ring(self, ring: list, ei: int, tail: list, max_ring_len):
+        new_ring = ring[:ei] + (([ring[ei]] + tail) if self._should_prepend_ring_start(ring[ei], tail[0]) else tail)
+        return None if (max_ring_len is not None and len(new_ring) > max_ring_len) else new_ring
+
     def _build_spliced_ring(self, ring: list, ei: int, new_zp, recent_corners: list, c_xy: tuple, ring_end_xy: tuple, max_extra_wps: int, max_ring_len):
         ewps = new_zp.get("edge_waypoints") if new_zp else None
         anchor = self._splice_anchor_xy(ring, ei, recent_corners, c_xy) if ewps else None
         tail = self._splice_mid_edge_replan(ring, ei, ewps, anchor, ring_end_xy, max_extra_wps=max_extra_wps) if anchor is not None else None
-        if not tail or _tail_repeats_recent_corner(tail, recent_corners): return None
-        new_ring = ring[:ei] + (([ring[ei]] + tail) if self._should_prepend_ring_start(ring[ei], tail[0]) else tail)
-        return None if (max_ring_len is not None and len(new_ring) > max_ring_len) else new_ring
+        return None if (not tail or _tail_repeats_recent_corner(tail, recent_corners)) else self._assemble_spliced_ring(ring, ei, tail, max_ring_len)
 
     def _try_mid_edge_splice(self, rs: dict, ring: list, ei: int, zid: str, z_idx: int, ring_end_xy: tuple, c_xy: tuple, max_extra_wps: int = 65, cur_env: int = None, max_ring_len: int = None):
         new_zp = self._replan_single_zone(zid, c_xy)
@@ -394,34 +392,30 @@ class MissionPhasesMixin:
             return "fault"
         return "ok"
 
+    def _step_edge_drive(self, rs: dict, ring: list, ei: int, did_rc: bool, c_pose, zname: str):
+        target_idx, via_pts, end_corner = self._chain_straight_drive_run(ring, ei, blocked_fn=self._edge_waypoints_blocked_by_live_env_single)
+        target_wp = ring[target_idx]
+        if target_idx > ei:
+            rs["step_done"] += target_idx - ei
+            with self.lock: self.wp_index, self.message = rs["step_done"], f"Edging {zname} ({rs['step_done']}/{rs['total_steps']})"
+        line_s = _line_start_for_wp(ring, ei, target_wp, did_rc)
+        edge_d = max(math.hypot(target_wp["x"] - line_s[0], target_wp["y"] - line_s[1]) if line_s else 1.5, math.hypot(target_wp["x"] - float(c_pose[0]), target_wp["y"] - float(c_pose[1])))
+        st, ok = self._send_edge_goal_with_retry(rs, target_wp, line_s, via_pts, edge_d, f"{zname} edge", f"edging {zname}", mid_goal=(not end_corner), chain_wps=ring[ei : target_idx + 1])
+        return st, target_idx, target_wp, ok
+
     def _step_edge_waypoint(self, rs: dict, ring: list, ei: int, cur: dict, did_rc: bool, c_pose, zname: str):
         ewp = ring[ei]
         if not self._motors_desired_on and not rs["tracker"].is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), ewp["x"], ewp["y"]):
             self._set_clean_motors(True, rs["vacuum"], rs["brush"], reason=f"edge {zname}")
         self._check_rearm_clean_motors(cur, rs["vacuum"], rs["brush"], at_wp_start=True)
         rs["step_done"] += 1
-        with self.lock:
-            self.wp_index, self.active_phase, self.phase_wp_seq = rs["step_done"], "edge", ei
-            self.message = f"Edging {zname} ({rs['step_done']}/{rs['total_steps']})"
-        act = ewp.get("action")
-        if act in ("rotate", "reverse"):
+        with self.lock: self.wp_index, self.active_phase, self.phase_wp_seq, self.message = rs["step_done"], "edge", ei, f"Edging {zname} ({rs['step_done']}/{rs['total_steps']})"
+        if (act := ewp.get("action")) in ("rotate", "reverse"):
             rc_st = self._run_corner_action_with_recovery(rs, act, ewp, f"Edge {ei}/{len(ring) - 1}", zname, profile="edge")
             if rc_st in ("cancelled", "fault"):
-                msg = f"Cancelled edging {zname}" if rc_st == "cancelled" else f"Fault during {zname} edge {act}"
-                return rc_st, ei + 1, None, self._abort(rs, rc_st, msg, capture_snap=(rc_st == "fault"))
+                return rc_st, ei + 1, None, self._abort(rs, rc_st, f"Cancelled edging {zname}" if rc_st == "cancelled" else f"Fault during {zname} edge {act}", capture_snap=(rc_st == "fault"))
             return "next", ei + 1, None, True
-        if self._waypoint_blocked_by_live_env(ewp, clearance_m=0.14):
-            return "blocked", ei, ewp, True
-        target_idx, via_pts, end_corner = self._chain_straight_drive_run(ring, ei, blocked_fn=self._edge_waypoints_blocked_by_live_env_single)
-        target_wp = ring[target_idx]
-        if target_idx > ei:
-            rs["step_done"] += target_idx - ei
-            with self.lock:
-                self.wp_index, self.message = rs["step_done"], f"Edging {zname} ({rs['step_done']}/{rs['total_steps']})"
-        line_s = _line_start_for_wp(ring, ei, target_wp, did_rc)
-        edge_d = max(math.hypot(target_wp["x"] - line_s[0], target_wp["y"] - line_s[1]) if line_s else 1.5, math.hypot(target_wp["x"] - float(c_pose[0]), target_wp["y"] - float(c_pose[1])))
-        st, ok = self._send_edge_goal_with_retry(rs, target_wp, line_s, via_pts, edge_d, f"{zname} edge", f"edging {zname}", mid_goal=(not end_corner), chain_wps=ring[ei : target_idx + 1])
-        return st, target_idx, target_wp, ok
+        return ("blocked", ei, ewp, True) if self._waypoint_blocked_by_live_env(ewp, clearance_m=0.14) else self._step_edge_drive(rs, ring, ei, did_rc, c_pose, zname)
 
     def _edge_waypoints_blocked_by_live_env_single(self, wp: dict) -> bool:
         return self._edge_waypoints_blocked_by_live_env([wp])
@@ -444,17 +438,19 @@ class MissionPhasesMixin:
         cur = self.mgr.get_live_state(force=True)["status"] if not cur.get("engaged") else cur
         return cur, (cur.get("amcl") or cur.get("odom") or c_pose), True
 
+    def _apply_edge_replan_if_any(self, rs: dict, ectx: dict, ring: list, ei: int, cur: dict, zid: str, z_idx: int, zname: str, zone_poly: list, c_pose, floops: list, stripes: list):
+        ring, new_zp = self._maybe_replan_edge_step(rs, ectx, ring, ei, cur, zid, z_idx, zone_poly, c_pose)
+        if new_zp is None: return ring, cur, c_pose, floops, stripes, True
+        floops, stripes = new_zp.get("furniture_edge_waypoints") or [], new_zp.get("stripe_waypoints") or []
+        cur, c_pose, ok = self._refresh_after_edge_replan(rs, zname, c_pose)
+        return ring, cur, c_pose, floops, stripes, ok
+
     def _edge_ring_step(self, rs: dict, ectx: dict, ring: list, ei: int, zid: str, z_idx: int, zname: str, zone_poly: list, floops: list, stripes: list):
         cur, did_rc, ok = self._prepare_edge_step(rs, ring, ei, zname)
-        if not ok:
-            return ring, ei, floops, stripes, False
+        if not ok: return ring, ei, floops, stripes, False
         c_pose = cur.get("amcl") or cur.get("odom") or [ring[ei]["x"], ring[ei]["y"], 0.0]
-        ring, new_zp = self._maybe_replan_edge_step(rs, ectx, ring, ei, cur, zid, z_idx, zone_poly, c_pose)
-        if new_zp is not None:
-            floops, stripes = new_zp.get("furniture_edge_waypoints") or [], new_zp.get("stripe_waypoints") or []
-            cur, c_pose, ok = self._refresh_after_edge_replan(rs, zname, c_pose)
-            if not ok:
-                return ring, ei, floops, stripes, False
+        ring, cur, c_pose, floops, stripes, ok = self._apply_edge_replan_if_any(rs, ectx, ring, ei, cur, zid, z_idx, zname, zone_poly, c_pose, floops, stripes)
+        if not ok: return ring, ei, floops, stripes, False
         st, target_idx, target_wp, ok = self._step_edge_waypoint(rs, ring, ei, cur, did_rc, c_pose, zname)
         return ring, (self._advance_edge_index(ectx, ring, ei, st, target_idx, target_wp, zname) if ok else ei), floops, stripes, ok
 
