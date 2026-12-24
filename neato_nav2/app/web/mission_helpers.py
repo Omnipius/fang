@@ -13,6 +13,12 @@ from web.mission_eco import (
     update_eco_motors,
     update_stationary_pause_eco,
 )
+from web.mission_phase_helpers import (
+    disconnect_abort_reason,
+    resume_goal_outcome,
+    should_skip_motor_off,
+    valid_fuel_percent,
+)
 from web.config import (
     LIVE_ENV_DELTA,
     LIVE_ENV_PGM,
@@ -138,35 +144,26 @@ class MissionHelpersMixin:
             if done is not None: return done
             wait_fn(0.25) if wait_fn is not None else time.sleep(0.25)
 
+    def _try_engage_once(self, attempt: int, max_tries: int, keep_stack_on_fail: bool) -> bool:
+        self._set_msg(f"Starting Nav2 & engaging robot (attempt {attempt}/{max_tries})...")
+        r = self.mgr.engage(keep_stack_on_fail=keep_stack_on_fail)
+        return bool(r.get("success") and self.mgr.get_live_state(force=True)["status"].get("engaged"))
+
     def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:
-        if self.mgr.get_live_state(force=True)["status"].get("engaged"):
-            return True
+        if self.mgr.get_live_state(force=True)["status"].get("engaged"): return True
         for attempt in range(1, max_tries + 1):
-            if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"):
-                return False
-            self._set_msg(f"Starting Nav2 & engaging robot (attempt {attempt}/{max_tries})...")
-            r = self.mgr.engage(keep_stack_on_fail=keep_stack_on_fail)
-            if r.get("success") and self.mgr.get_live_state(force=True)["status"].get("engaged"):
-                return True
-            if self.cancel_ev.wait(timeout=2.0):
-                return False
+            if self.cancel_ev.is_set() or self.mgr.latest_status.get("wheel_drops"): return False
+            if self._try_engage_once(attempt, max_tries, keep_stack_on_fail): return True
+            if self.cancel_ev.wait(timeout=2.0): return False
         return bool(self.mgr.get_live_state(force=True)["status"].get("engaged"))
 
     def _post_disconnect_safe(self, context: str, pre_xy, live_st: dict, vacuum: bool, brush: bool) -> bool:
-        if int(live_st.get("ext_pwr") or 0) == 1 or bool(live_st.get("wheel_drops")):
-            self.mgr.get_logger().warning("[RECOVER_DISCONNECT] Robot is back on dock / wheel drop after disconnect — aborting mission cleanly")
-            self._set_clean_motors(False, vacuum, brush, reason=f"abort {context} on dock", force=True)
-            self.mgr.disengage()
-            return False
-        new_amcl = live_st.get("amcl")
-        if pre_xy is not None and isinstance(new_amcl, (list, tuple)) and len(new_amcl) >= 2:
-            jump_m = math.hypot(float(new_amcl[0]) - pre_xy[0], float(new_amcl[1]) - pre_xy[1])
-            if jump_m > 1.0:
-                self.mgr.get_logger().warning(f"[RECOVER_DISCONNECT] Robot pose jumped {jump_m:.2f}m after disconnect — aborting mission cleanly")
-                self._set_clean_motors(False, vacuum, brush, reason=f"abort {context} moved", force=True)
-                self.mgr.disengage()
-                return False
-        return True
+        reason = disconnect_abort_reason(pre_xy, live_st)
+        if reason is None: return True
+        self.mgr.get_logger().warning(reason[0])
+        self._set_clean_motors(False, vacuum, brush, reason=f"abort {context} {reason[1]}", force=True)
+        self.mgr.disengage()
+        return False
 
     def _restore_after_disconnect(self, context: str, rearm_clean: bool, vacuum: bool, brush: bool, profile: str):
         for path, body, tout in ((("/internal/profile", {"profile": profile}, 5.0),) if profile else ()) + (("/internal/relocalize", {"force_global": False}, 10.0),):
@@ -271,17 +268,14 @@ class MissionHelpersMixin:
             pass
 
     def _motors_turn_off(self, reason: str, force: bool, now: float, count_eco: bool = True):
-        if not force and (not self._motors_desired_on or (0.0 < self._motors_last_change_ts and (now - self._motors_last_change_ts) < 15.0)):
-            return
+        if should_skip_motor_off(force, self._motors_desired_on, self._motors_last_change_ts, now): return
         was_on = self._motors_desired_on
         self._send_motors_off_cmds()
-        if not (was_on or force):
-            return
+        if not (was_on or force): return
         self._update_eco_timer_off(now, count_eco)
         self._motors_desired_on, self._motors_last_change_ts = False, now
         self._reset_cleaned_streak()
-        if was_on:
-            self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
+        if was_on: self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
 
     def _set_clean_motors(self, want_on: bool, vacuum: bool, brush: bool, reason: str = "", force: bool = False, count_eco: bool = True):
         if not vacuum and not brush:
@@ -324,14 +318,11 @@ class MissionHelpersMixin:
 
     def _poll_recharge_done(self, target_pct: float, elapsed_s: float) -> bool:
         _ha_press_button("button.neato_vacuum_update_status")
-        if any(self.cancel_ev.wait(timeout=1.0) for _ in range(3)):
-            return False
-        raw_fuel = _parse_nonneg_float(_ha_get_state("sensor.neato_vacuum_fuel_percent"))
-        if raw_fuel is None or raw_fuel <= 0.0 or raw_fuel > 100.0:
-            return False
+        if any(self.cancel_ev.wait(timeout=1.0) for _ in range(3)): return False
+        raw_fuel = valid_fuel_percent(_parse_nonneg_float(_ha_get_state("sensor.neato_vacuum_fuel_percent")))
+        if raw_fuel is None: return False
         charger_ma = _parse_nonneg_float(_ha_get_state("sensor.neato_vacuum_charger_mah"))
-        fuel = calibrate_battery_pct(raw_fuel)
-        chg_s = _norm_state(_ha_get_state("binary_sensor.neato_vacuum_charging_active"))
+        fuel, chg_s = calibrate_battery_pct(raw_fuel), _norm_state(_ha_get_state("binary_sensor.neato_vacuum_charging_active"))
         chg_txt = f"{charger_ma:.0f}mA" if charger_ma is not None else (chg_s or "unknown")
         self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%, {chg_txt})...")
         return self._recharge_ready(chg_s, charger_ma, fuel, target_pct, elapsed_s)
@@ -449,11 +440,13 @@ class MissionHelpersMixin:
         return max(float(floor_s), min(420.0, dist * 20.0 + 90.0))
 
     def _try_resume_goal(self, tx: float, ty: float, tyaw: float, zname: str, tracker, attempt: int) -> str:
-        if self.cancel_ev.is_set():
-            return "cancelled"
+        if self.cancel_ev.is_set(): return "cancelled"
         self.mgr.send_nav_goal(tx, ty, tyaw, has_yaw=False, line_start=None)
         st = self._wait_nav_done(timeout_s=self._transit_timeout_for(tx, ty, floor_s=120.0), tracker=tracker, allow_eco=False)
-        return "cancelled" if (st == "cancelled" or self.cancel_ev.is_set()) else ("ok" if st == "done:4" else ("retry" if (attempt == 0 and (st != "fault" or self._recover_disconnect(f"resuming {zname}", profile="transit"))) else "fault"))
+        out = resume_goal_outcome(st, self.cancel_ev.is_set())
+        if out is not None: return out
+        if attempt == 0 and (st != "fault" or self._recover_disconnect(f"resuming {zname}", profile="transit")): return "retry"
+        return "fault"
 
     def _resume_to_waypoint(self, tx: float, ty: float, tyaw: float, zname: str, tracker, vacuum: bool, brush: bool, restore_profile: str = "clean") -> str:
         """Transit in motors-off transit profile back to the paused zone waypoint after recharging."""

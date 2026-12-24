@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pure helpers for mission phase/stripe/replan control flow."""
+
+import math
+from typing import Optional
+
+
+def dist_xy(wp: dict, xy: tuple) -> float:
+    return math.hypot(float(wp["x"]) - float(xy[0]), float(wp["y"]) - float(xy[1]))
+
+
+def drive_phase_indices(wps: list, phase: str) -> list:
+    return [k for k, w in enumerate(wps) if w.get("action", "drive") == "drive" and w.get("phase") == phase]
+
+
+def pick_splice_start_idx(open_new: list, anchor: tuple, nearest_fn) -> int:
+    edge_drive = drive_phase_indices(open_new, "edge")
+    if edge_drive:
+        best_e = nearest_fn(open_new, edge_drive, anchor)
+        if dist_xy(open_new[best_e], anchor) <= 0.35:
+            return best_e
+    drive_idxs = [k for k, w in enumerate(open_new) if w.get("action", "drive") == "drive"]
+    return nearest_fn(open_new, drive_idxs or list(range(len(open_new))), anchor)
+
+
+def recharge_abort_info(rc_st: str, rc_val, zname: str) -> Optional[tuple]:
+    if rc_st == "remap_stop_save":
+        return ("partial_low_batt", f"Remap paused on low battery ({rc_val})", False)
+    if rc_st == "cancelled":
+        return ("cancelled", f"Cancelled during recharge in {zname}", False)
+    if rc_st == "error":
+        return ("error", f"Recharge-and-resume failed ({rc_val})", True)
+    return None
+
+
+def is_safe_splice_anchor(wp: dict, blocked_fn, is_near_fn, recent_corners: list) -> bool:
+    if wp.get("action", "drive") != "drive" or wp.get("phase") != "edge":
+        return False
+    return (not blocked_fn([wp])) and (not is_near_fn(wp, recent_corners, tol_m=0.15))
+
+
+def edge_replan_max_len(ectx: dict, ring_len: int) -> int:
+    base = int(ectx.get("orig_ring_len", ring_len))
+    return max(int(base * 2.5), base + 100)
+
+
+def can_final_dock(rs: dict, cancelled: bool, wheel_drops: bool) -> bool:
+    if rs["final_state"] not in ("done", "partial_low_batt"):
+        return False
+    return bool(rs["dock_after"]) and (not cancelled) and (not wheel_drops)
+
+
+def _pose_jump_m(pre_xy, live_st: dict) -> float:
+    new_amcl = live_st.get("amcl")
+    if pre_xy is None or not isinstance(new_amcl, (list, tuple)) or len(new_amcl) < 2:
+        return 0.0
+    return math.hypot(float(new_amcl[0]) - pre_xy[0], float(new_amcl[1]) - pre_xy[1])
+
+
+def disconnect_abort_reason(pre_xy, live_st: dict) -> Optional[tuple]:
+    if int(live_st.get("ext_pwr") or 0) == 1 or bool(live_st.get("wheel_drops")):
+        return ("[RECOVER_DISCONNECT] Robot is back on dock / wheel drop after disconnect — aborting mission cleanly", "on dock")
+    jump_m = _pose_jump_m(pre_xy, live_st)
+    if jump_m > 1.0:
+        return (f"[RECOVER_DISCONNECT] Robot pose jumped {jump_m:.2f}m after disconnect — aborting mission cleanly", "moved")
+    return None
+
+
+def should_skip_motor_off(force: bool, desired_on: bool, last_ts: float, now: float) -> bool:
+    if force:
+        return False
+    if not desired_on:
+        return True
+    return 0.0 < last_ts and (now - last_ts) < 15.0
+
+
+def valid_fuel_percent(raw_fuel: Optional[float]) -> Optional[float]:
+    if raw_fuel is None or raw_fuel <= 0.0 or raw_fuel > 100.0:
+        return None
+    return raw_fuel
+
+
+def resume_goal_outcome(st: str, cancelled: bool) -> Optional[str]:
+    if st == "cancelled" or cancelled:
+        return "cancelled"
+    return "ok" if st == "done:4" else None
+
+
+def rotate_ring_to_entry(edge_wps: list, entry_idx: int) -> list:
+    closed = len(edge_wps) >= 2 and math.hypot(edge_wps[0]["x"] - edge_wps[-1]["x"], edge_wps[0]["y"] - edge_wps[-1]["y"]) < 0.20
+    if not closed:
+        return edge_wps[entry_idx:] + edge_wps[:entry_idx]
+    if entry_idx == 0:
+        return list(edge_wps)
+    open_ring = edge_wps[:-1]
+    k0 = entry_idx % len(open_ring)
+    return open_ring[k0:] + open_ring[:k0] + [open_ring[k0]]
+
+
+def recent_corner_xys(ring: list, ei: int, lookback: int = 5) -> list:
+    return [
+        (float(w["x"]), float(w["y"]))
+        for w in ring[max(0, ei - lookback) : ei]
+        if w.get("corner") in ("inside", "outside")
+    ]
+
+
+def is_near_any(wp: dict, pts: list, tol_m: float = 0.15) -> bool:
+    wx, wy = float(wp["x"]), float(wp["y"])
+    return any(math.hypot(wx - px, wy - py) <= tol_m for px, py in pts)
+
+
+def tail_repeats_recent_corner(tail: list, recent_corners: list, tol_m: float = 0.15) -> bool:
+    if not tail or not recent_corners:
+        return False
+    starts_corner = tail[0].get("corner") in ("inside", "outside") or (
+        len(tail) > 1 and tail[1].get("action") == "reverse"
+    )
+    return starts_corner and is_near_any(tail[0], recent_corners, tol_m=tol_m)
+
+
+def line_start_for_wp(ring: list, idx: int, target_wp: dict, did_rc: bool):
+    if did_rc or idx <= 0:
+        return None
+    prev_wp = ring[idx - 1]
+    if prev_wp.get("action") in ("rotate", "reverse"):
+        seg_d = max(0.35, math.hypot(target_wp["x"] - prev_wp["x"], target_wp["y"] - prev_wp["y"]))
+        return (target_wp["x"] - seg_d * math.cos(target_wp["yaw"]), target_wp["y"] - seg_d * math.sin(target_wp["yaw"]))
+    return (prev_wp["x"], prev_wp["y"])
+

@@ -7,6 +7,7 @@ import math
 import time
 
 from driver.geom_utils import wrap_angle
+from driver.localization_helpers import can_spin_relocalize, chamfer_deskew_kwargs, format_guard_accepted_log, guard_scan_too_fast, recent_bumper_mask_if_fresh, tier1_gains
 from driver.loc_guards import (
     confirm_pending_recovery, drift_guard_tier2_metrics_ok, is_local_clutter_only,
     live_env_scan_trusted, reject_excessive_recovery_jump, reloc_jump_rejected,
@@ -29,7 +30,7 @@ class LocalizationMixin:
 
     def _spin_relocalize(self):
         """Perform small +/-0.60 rad sweeps with fresh scans to refresh AMCL and clear costmaps."""
-        if not (self.engaged and self.auto_mode and self.sock and not self.wheel_drops):
+        if not can_spin_relocalize(self.engaged, self.auto_mode, self.sock, self.wheel_drops):
             return
         if self._front_corner_tight(0.245) and not self._try_back_for_spin():
             return
@@ -116,13 +117,12 @@ class LocalizationMixin:
         builder.integrate_scan(smap, ranges, ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off, tilt_dropped=td, clear_reach=cr)
 
     def _recent_bumper_mask_ok(self) -> int:
-        recent = int(getattr(self, "_recent_bump_mask", 0) or 0)
-        if not recent:
-            return 0
-        last_ts = float(getattr(self, "_last_bump_ts", 0.0) or 0.0)
-        last_rev = float(getattr(self, "_last_reverse_ts", 0.0) or 0.0)
-        fresh = last_ts > last_rev and (time.monotonic() - last_ts) <= 1.2
-        return recent if (fresh and abs(float(getattr(self, "vx", 0.0))) < 0.05) else 0
+        return recent_bumper_mask_if_fresh(
+            int(getattr(self, "_recent_bump_mask", 0) or 0),
+            float(getattr(self, "_last_bump_ts", 0.0) or 0.0),
+            float(getattr(self, "_last_reverse_ts", 0.0) or 0.0),
+            time.monotonic(), float(getattr(self, "vx", 0.0)),
+        )
 
     def _active_bumper_mask_for_aux(self) -> int:
         bm = getattr(self, "bumpers", None) or {}
@@ -244,29 +244,31 @@ class LocalizationMixin:
         if not res.get("ok"): return {"reseeded": False, **res}
         return {"reseeded": False, "cur_err": res["cur_err"], "best_err": res["best_err"], "reason": "pose_ok" if (not force_global and res["cur_err"] <= 0.10) else "no_confident_match"}
 
+    def _reloc_locked(self, smap, force_global: bool, allow_wide: bool, allow_full_yaw: bool):
+        ranges, scan_odom, scan_seq = self._snapshot_scan_and_map()
+        scan_odom = self._validated_scan_odom(scan_odom)
+        cur_x, cur_y, cur_yaw = self._pose_from_scan_odom(scan_odom)
+        res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset(), aux=self._build_chamfer_aux(scan_seq=scan_seq), allow_wide=allow_wide, allow_full_yaw=allow_full_yaw)
+        if not (res.get("ok") and res.get("accept")): return self._reloc_rejected_dict(res, force_global), False
+        if reloc_jump_rejected(res, force_global):
+            self.get_logger().warning(f"[LOC_RECOVER] Rejected excessive tier={res.get('tier', 0)} jump (dpos={float(res.get('dpos', 0.0)):.3f}m, dyaw={float(res.get('dyaw_deg', 0.0)):+.1f}deg, err={res.get('best_err', 9.9):.3f}m)")
+            return {"reseeded": False, "cur_err": res.get("cur_err"), "best_err": res.get("best_err"), "reason": "excessive_jump"}, False
+        return self._reloc_apply_accepted(res, scan_odom, scan_seq, cur_x, cur_y, cur_yaw), True
+
     def _auto_relocalize_if_drifted(self, force_global: bool = False, allow_wide: bool = True, allow_full_yaw: bool = True) -> dict:
         """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
         stale = self._scan_too_stale_for_reloc(force_global)
         smap = None if stale else self._guard_load_map()
         if smap is None: return {"reseeded": False, "reason": "stale_or_frozen_scan" if stale else "no_static_map"}
         with (getattr(self, "_loc_lock", None) or nullcontext()):
-            ranges, scan_odom, scan_seq = self._snapshot_scan_and_map()
-            scan_odom = self._validated_scan_odom(scan_odom)
-            cur_x, cur_y, cur_yaw = self._pose_from_scan_odom(scan_odom)
-            res = self._run_reloc_match(smap, ranges, cur_x, cur_y, cur_yaw, force_global, *self._laser_offset(), aux=self._build_chamfer_aux(scan_seq=scan_seq), allow_wide=allow_wide, allow_full_yaw=allow_full_yaw)
-            if not (res.get("ok") and res.get("accept")): return self._reloc_rejected_dict(res, force_global)
-            if reloc_jump_rejected(res, force_global):
-                self.get_logger().warning(f"[LOC_RECOVER] Rejected excessive tier={res.get('tier', 0)} jump (dpos={float(res.get('dpos', 0.0)):.3f}m, dyaw={float(res.get('dyaw_deg', 0.0)):+.1f}deg, err={res.get('best_err', 9.9):.3f}m)")
-                return {"reseeded": False, "cur_err": res.get("cur_err"), "best_err": res.get("best_err"), "reason": "excessive_jump"}
-            out = self._reloc_apply_accepted(res, scan_odom, scan_seq, cur_x, cur_y, cur_yaw)
-        self._clear_costmaps()
-        self._wait_fresh_scan(timeout=2.5)
+            out, applied = self._reloc_locked(smap, force_global, allow_wide, allow_full_yaw)
+        if applied:
+            self._clear_costmaps()
+            self._wait_fresh_scan(timeout=2.5)
         return out
 
     def _tier1_gains(self, is_clean: bool, best_err: float, best_inlier: float) -> tuple:
-        if not is_clean:
-            return 0.65, 0.06, 0.75, 6.0
-        return (0.80, 0.08, 0.90, 8.0) if (best_err < 0.055 and best_inlier >= 0.45) else (0.65, 0.06, 0.80, 7.0)
+        return tier1_gains(is_clean, best_err, best_inlier)
 
     def _confirm_large_yaw_step(self, raw_dyaw_deg: float, best_err: float, is_clean: bool, now_c: float) -> bool:
         if abs(raw_dyaw_deg) < 8.0 or (best_err < 0.050 and is_clean):
@@ -348,15 +350,9 @@ class LocalizationMixin:
         elif float(res.get("cur_err", 0.0)) < 0.22:
             self._drift_fix_needed = False
         self._check_rear_impact_from_guard(res, skip, tier)
-        bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
-        if tier in (2, 3, 4):
-            if skip:
-                self.get_logger().info(f"[LOC_CANDIDATE] tier={tier} awaiting 2nd scan old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> cand=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
-            else:
-                self._last_reseed_ts = time.monotonic()
-                self.get_logger().warning(f"[LOC_RECOVER] tier={tier} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
-        elif not skip and (res["dpos"] >= 0.06 or abs(res["dyaw_deg"]) >= 4.0):
-            self.get_logger().info(f"[LOC_TRACK] err={res['cur_err']:.3f}->{res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
+        lvl, msg, set_reseed = format_guard_accepted_log(cur_x, cur_y, cur_yaw, res, tier, skip)
+        if set_reseed: self._last_reseed_ts = time.monotonic()
+        if lvl is not None: getattr(self.get_logger(), lvl)(msg)
         return skip
 
     def _log_drift_guard_state(self, streak: int, cur_err: float, cur_trim: float, pending_rec_active: bool):
@@ -424,16 +420,10 @@ class LocalizationMixin:
         return pending_rec, allow_rec, self._global_reloc_allowed(allow_rec)
 
     def _guard_scan_too_fast(self, abs_vth: float, valid: int) -> bool:
-        return abs_vth >= 0.25 or abs(float(getattr(self, "vth", 0.0))) >= 0.25 or valid < 60
+        return guard_scan_too_fast(abs_vth, float(getattr(self, "vth", 0.0)), valid)
 
     def _chamfer_deskew_kwargs(self) -> dict:
-        kin = getattr(self, "kinematics", None) or {}
-        return {
-            "vx": float(getattr(self, "vx", 0.0)),
-            "vth": float(getattr(self, "vth", 0.0)),
-            "lds_hz": float(getattr(self, "lds_hz", 5.0)),
-            "lds_is_cw": bool(kin.get("lds_is_cw", False)),
-        }
+        return chamfer_deskew_kwargs(float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0)), float(getattr(self, "lds_hz", 5.0)), getattr(self, "kinematics", None) or {})
 
     def _guard_load_map(self):
         return self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
@@ -474,24 +464,27 @@ class LocalizationMixin:
             except Exception as exc:
                 self.get_logger().warning(f"Mapping 2cm scan feed failed: {exc}")
 
+    def _pop_chamfer_item(self):
+        with self._chamfer_lock:
+            item, self._chamfer_scan = self._chamfer_scan, None
+            return item
+
+    def _run_chamfer_item_safe(self, item):
+        if not item: return
+        try:
+            self._run_chamfer_guard_once(item, time.monotonic())
+        except Exception as exc:
+            self.get_logger().warning(f"Chamfer guard check failed: {exc}")
+
     def _chamfer_guard_loop(self):
         """Continuous Chamfer scan-to-map tracker woken on each incoming #S scan."""
         stop_ev = getattr(self, "_shutdown_ev", None)
         while stop_ev is None or not stop_ev.is_set():
             self._chamfer_ev.wait(timeout=2.0)
             self._chamfer_ev.clear()
-            if stop_ev is not None and stop_ev.is_set():
-                break
+            if stop_ev is not None and stop_ev.is_set(): break
+            item = self._pop_chamfer_item()
             if not self._guard_should_run():
-                with self._chamfer_lock:
-                    item, self._chamfer_scan = self._chamfer_scan, None
                 self._maybe_feed_mapping_scan(item)
                 continue
-            with self._chamfer_lock:
-                item, self._chamfer_scan = self._chamfer_scan, None
-            if not item:
-                continue
-            try:
-                self._run_chamfer_guard_once(item, time.monotonic())
-            except Exception as exc:
-                self.get_logger().warning(f"Chamfer guard check failed: {exc}")
+            self._run_chamfer_item_safe(item)

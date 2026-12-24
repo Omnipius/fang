@@ -18,6 +18,7 @@ from live_replan import (
     filter_uncleaned_stripes,
 )
 from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
+from web.mission_phase_helpers import pick_splice_start_idx
 from web.mission_replan_helpers import (
     drive_xy_points,
     is_furniture_seg,
@@ -110,13 +111,7 @@ def _count_disk_hits(mask: np.ndarray, row: int, col: int, rad: int, limit: int 
 
 
 def _pick_splice_start(open_new: list, anchor: tuple) -> int:
-    drive_idxs = [k for k, w in enumerate(open_new) if w.get("action", "drive") == "drive"]
-    edge_drive = [k for k in drive_idxs if open_new[k].get("phase") == "edge"]
-    if edge_drive:
-        best_e = nearest_drive_idx(open_new, edge_drive, anchor)
-        if math.hypot(open_new[best_e]["x"] - anchor[0], open_new[best_e]["y"] - anchor[1]) <= 0.35:
-            return best_e
-    return nearest_drive_idx(open_new, drive_idxs or list(range(len(open_new))), anchor)
+    return pick_splice_start_idx(open_new, anchor, nearest_drive_idx)
 
 
 def _polyline_len(pts: list) -> float:
