@@ -332,22 +332,25 @@ def _corners_in_free(corners: list, nav_free: np.ndarray) -> bool:
     return True
 
 
+def _rect4_scaled_corners(corners: list, cy: float, cx: float, ux: float, uy: float, ha: float, hb: float) -> list:
+    vx, vy = -uy, ux
+    out = []
+    for qy, qx in corners:
+        su = 1.0 if ((qx - cx) * ux + (qy - cy) * uy) >= 0 else -1.0
+        sv = 1.0 if ((qx - cx) * vx + (qy - cy) * vy) >= 0 else -1.0
+        out.append((cy + su * ha * uy + sv * hb * vy, cx + su * ha * ux + sv * hb * vx))
+    return out
+
+
 def _resize_rect4(item: tuple, w_c: float, l_c: float, nav_free: np.ndarray, res: float):
     corners = item[7]
     cy, cx = sum(p[0] for p in corners) / 4.0, sum(p[1] for p in corners) / 4.0
     ux, uy = _unit(corners[1][1] - corners[0][1], corners[1][0] - corners[0][0])
-    vx, vy = -uy, ux
     l0 = math.hypot(corners[1][1] - corners[0][1], corners[1][0] - corners[0][0])
     l1 = math.hypot(corners[3][1] - corners[0][1], corners[3][0] - corners[0][0])
     ha, hb = (0.5 * w_c / res, 0.5 * l_c / res) if l0 <= l1 else (0.5 * l_c / res, 0.5 * w_c / res)
-    new_c = []
-    for qy, qx in corners:
-        su = 1.0 if ((qx - cx) * ux + (qy - cy) * uy) >= 0 else -1.0
-        sv = 1.0 if ((qx - cx) * vx + (qy - cy) * vy) >= 0 else -1.0
-        new_c.append((cy + su * ha * uy + sv * hb * vy, cx + su * ha * ux + sv * hb * vx))
-    if max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(corners, new_c)) * res > 0.08:
-        return None
-    if not _corners_in_free(new_c, nav_free):
+    new_c = _rect4_scaled_corners(corners, cy, cx, ux, uy, ha, hb)
+    if max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(corners, new_c)) * res > 0.08 or not _corners_in_free(new_c, nav_free):
         return None
     return (item[0], "rect4", item[2], None, w_c, l_c, item[6], new_c, list(new_c))
 
@@ -392,21 +395,23 @@ def _canonical_group_dims(fam: str, matched: list, members: list) -> tuple:
     return float(np.median([d[0] for d in dims])), float(np.median([d[1] for d in dims]))
 
 
+def _resize_member(item: tuple, w_c: float, l_c: float, nav_free: np.ndarray, eff_res: float):
+    w_old, l_old = _item_dims(item)
+    if abs(w_c - w_old) <= 1e-4 and abs(l_c - l_old) <= 1e-4:
+        return None
+    fn = _resize_rect4 if item[1] == "rect4" else (_resize_rect3 if item[1] == "rect3" else None)
+    return fn(item, w_c, l_c, nav_free, eff_res) if fn is not None else _resize_tripod(item, w_c, nav_free, eff_res)
+
+
 def harmonize_similar_furniture(matched: list, nav_free: np.ndarray, room_free: np.ndarray, res: float) -> int:
     """Resize clusters of very similar furniture in the same room to identical canonical dimensions."""
-    eff_res = max(0.01, float(res))
-    changed = 0
+    eff_res, changed = max(0.01, float(res)), 0
     for fam, members in _cluster_similar_items(matched, room_free, eff_res):
         if len(members) < 2:
             continue
         w_c, l_c = _canonical_group_dims(fam, matched, members)
         for m in members:
-            item = matched[m]
-            w_old, l_old = _item_dims(item)
-            if abs(w_c - w_old) <= 1e-4 and abs(l_c - l_old) <= 1e-4:
-                continue
-            fn = _resize_rect4 if item[1] == "rect4" else (_resize_rect3 if item[1] == "rect3" else None)
-            nxt = fn(item, w_c, l_c, nav_free, eff_res) if fn is not None else _resize_tripod(item, w_c, nav_free, eff_res)
+            nxt = _resize_member(matched[m], w_c, l_c, nav_free, eff_res)
             if nxt is not None:
                 matched[m] = nxt
                 changed += 1

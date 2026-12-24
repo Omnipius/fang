@@ -33,20 +33,21 @@ def _stamp_segment(covered: np.ndarray, p0: tuple, p1: tuple, brush_r: float = 2
                 covered[rr, cc2] = True
 
 
+def _enqueue_8nbrs(mask: np.ndarray, vis: np.ndarray, cr: int, cc: int, h: int, w: int, comp: list, q: deque):
+    for dr, dc in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+        nr, nc = cr + dr, cc + dc
+        if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and not vis[nr, nc]:
+            vis[nr, nc] = True
+            comp.append((nr, nc))
+            q.append((nr, nc))
+
+
 def _collect_8conn_comp(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int) -> list:
-    h, w = mask.shape
-    comp = [(r0, c0)]
+    h, w, comp, q = mask.shape[0], mask.shape[1], [(r0, c0)], deque([(r0, c0)])
     vis[r0, c0] = True
-    q = deque([(r0, c0)])
     while q:
         cr, cc = q.popleft()
-        for dr in (-1, 0, 1):
-            for dc in (-1, 0, 1):
-                nr, nc = cr + dr, cc + dc
-                if (dr != 0 or dc != 0) and 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and not vis[nr, nc]:
-                    vis[nr, nc] = True
-                    comp.append((nr, nc))
-                    q.append((nr, nc))
+        _enqueue_8nbrs(mask, vis, cr, cc, h, w, comp, q)
     return comp
 
 
@@ -337,45 +338,35 @@ def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_di
     return cands
 
 
-def _plan_leg_maze_probes(
-    safe_leg: np.ndarray,
-    z_mask: np.ndarray,
-    legs_occ: np.ndarray,
-    covered: np.ndarray,
-    angles: list,
-    start_rc: tuple,
-    res: float = 0.05,
-) -> list:
-    """Find clear centerline corridors through dense chair-leg grids reaching uncovered pockets."""
-    r_f = max(0.01, float(res))
-    if int(np.count_nonzero(legs_occ & z_mask)) < area_cells_for_m2(0.02, r_f, min_cells=8):
-        return []
-    h, w = safe_leg.shape
-    zr, zc = np.where(z_mask)
-    pad = cells_for_m(0.70, r_f, min_cells=14)
-    roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
-    leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=0.55 / r_f)
-    target_space = safe_leg & z_mask & (leg_dist < 0.50 / r_f)
-    uncovered = target_space & (leg_dist <= 0.35 / r_f) & (~covered)
-    if int(np.count_nonzero(uncovered)) < area_cells_for_m2(0.025, r_f, min_cells=10):
-        return []
-    cands = [c for th in angles for c in _score_leg_corridors(target_space, uncovered, leg_dist, th, res=r_f)]
-    if not cands:
-        return []
+def _pick_leg_probes(cands: list, safe_leg: np.ndarray, uncovered: np.ndarray, covered: np.ndarray, r_f: float) -> list:
     cands.sort(key=lambda c: c["score"], reverse=True)
-    cur_covered, picked = covered.copy(), []
-    min_gain = cells_for_m(0.24, r_f, min_cells=5)
+    cur_covered, picked, min_gain = covered.copy(), [], cells_for_m(0.24, r_f, min_cells=5)
     for c in cands:
         if len(picked) >= 10:
             break
         if int(np.count_nonzero(uncovered[c["rr"], c["cc"]] & (~cur_covered[c["rr"], c["cc"]]))) < min_gain:
             continue
         pr = _resolve_probe_polyline(safe_leg, c)
-        if pr is None:
-            continue
-        _stamp_polyline(cur_covered, pr, brush_r=0.140 / r_f)
-        picked.append(pr)
-    return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi, res=r_f)
+        if pr is not None:
+            _stamp_polyline(cur_covered, pr, brush_r=0.140 / r_f)
+            picked.append(pr)
+    return picked
+
+
+def _plan_leg_maze_probes(safe_leg: np.ndarray, z_mask: np.ndarray, legs_occ: np.ndarray, covered: np.ndarray, angles: list, start_rc: tuple, res: float = 0.05) -> list:
+    """Find clear centerline corridors through dense chair-leg grids reaching uncovered pockets."""
+    r_f = max(0.01, float(res))
+    if int(np.count_nonzero(legs_occ & z_mask)) < area_cells_for_m2(0.02, r_f, min_cells=8):
+        return []
+    h, w, (zr, zc), pad = safe_leg.shape[0], safe_leg.shape[1], np.where(z_mask), cells_for_m(0.70, r_f, min_cells=14)
+    roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
+    leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=0.55 / r_f)
+    uncovered = safe_leg & z_mask & (leg_dist <= 0.35 / r_f) & (~covered)
+    if int(np.count_nonzero(uncovered)) < area_cells_for_m2(0.025, r_f, min_cells=10):
+        return []
+    cands = [c for th in angles for c in _score_leg_corridors(safe_leg & z_mask & (leg_dist < 0.50 / r_f), uncovered, leg_dist, th, res=r_f)]
+    picked = _pick_leg_probes(cands, safe_leg, uncovered, covered, r_f) if cands else []
+    return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi, res=r_f) if picked else []
 
 
 def _cluster_probe_indices(kept: list, res: float, radius_m: float = 1.10) -> list:

@@ -277,6 +277,17 @@ def _overhang_confirmed(f: dict, row: int, col: int, res: float, min_hits: int, 
     return hits >= max(3, min_hits) and _near_lidar_occ(lidar_arr, row, col, res, 0.20)
 
 
+def _stamp_disk_bool(mask: np.ndarray, row: int, col: int, rad: int):
+    h, w, r2 = mask.shape[0], mask.shape[1], rad * rad
+    for dr in range(-rad, rad + 1):
+        rr = row + dr
+        if 0 <= rr < h:
+            for dc in range(-rad, rad + 1):
+                cc = col + dc
+                if dr * dr + dc * dc <= r2 and 0 <= cc < w:
+                    mask[rr, cc] = True
+
+
 def rasterize_bumper_overhangs(
     features: list,
     h: int,
@@ -289,22 +300,13 @@ def rasterize_bumper_overhangs(
     require_multi_run_far: bool = False,
 ) -> np.ndarray:
     """Return boolean mask of confirmed bumper_overhang features for planning and live_env."""
-    mask = np.zeros((h, w), dtype=bool)
+    mask, inv_res = np.zeros((h, w), dtype=bool), 1.0 / max(1e-4, float(res))
     for f in features or []:
         if f.get("kind") != "bumper_overhang":
             continue
         row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
-        if not _overhang_confirmed(f, row, col, res, min_hits, lidar_arr, require_multi_run_far):
-            continue
-        rad = max(0, int(round(float(f.get("radius_m", 0.045)) / max(1e-4, float(res)))))
-        r2 = rad * rad
-        for dr in range(-rad, rad + 1):
-            rr = row + dr
-            if 0 <= rr < h:
-                for dc in range(-rad, rad + 1):
-                    cc = col + dc
-                    if dr * dr + dc * dc <= r2 and 0 <= cc < w:
-                        mask[rr, cc] = True
+        if _overhang_confirmed(f, row, col, res, min_hits, lidar_arr, require_multi_run_far):
+            _stamp_disk_bool(mask, row, col, max(0, int(round(float(f.get("radius_m", 0.045)) * inv_res))))
     return mask
 
 

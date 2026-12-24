@@ -9,20 +9,23 @@ import numpy as np
 from poly_straighten import straighten_cardinal_wall_runs
 
 
+def _add_pixel_edges(edges: dict, mask: np.ndarray, y: int, x: int, h: int, w: int):
+    for ny, nx, p0, p1 in (
+        (y - 1, x, (x, y), (x + 1, y)),
+        (y, x + 1, (x + 1, y), (x + 1, y + 1)),
+        (y + 1, x, (x + 1, y + 1), (x, y + 1)),
+        (y, x - 1, (x, y + 1), (x, y)),
+    ):
+        if not (0 <= ny < h and 0 <= nx < w) or not mask[ny, nx]:
+            edges.setdefault(p0, []).append(p1)
+
+
 def _collect_boundary_edges(mask: np.ndarray) -> dict:
     h, w = mask.shape
     edges = {}
     ys, xs = np.where(mask)
     for y_np, x_np in zip(ys.tolist(), xs.tolist()):
-        y, x = int(y_np), int(x_np)
-        if y == 0 or not mask[y - 1, x]:
-            edges.setdefault((x, y), []).append((x + 1, y))
-        if x == w - 1 or not mask[y, x + 1]:
-            edges.setdefault((x + 1, y), []).append((x + 1, y + 1))
-        if y == h - 1 or not mask[y + 1, x]:
-            edges.setdefault((x + 1, y + 1), []).append((x, y + 1))
-        if x == 0 or not mask[y, x - 1]:
-            edges.setdefault((x, y + 1), []).append((x, y))
+        _add_pixel_edges(edges, mask, int(y_np), int(x_np), h, w)
     return edges
 
 
@@ -179,17 +182,24 @@ def _edge_axis(p, q) -> str:
     return "D"
 
 
+def _is_near_horiz(ang: float, adx: float, ady: float, tol_deg: float, step_lim: float) -> bool:
+    return ang <= tol_deg or abs(ang - 180.0) <= tol_deg or (ady <= step_lim and adx >= 2.2 * ady)
+
+
+def _is_near_vert(ang: float, adx: float, ady: float, tol_deg: float, step_lim: float) -> bool:
+    return abs(ang - 90.0) <= tol_deg or (adx <= step_lim and ady >= 2.2 * adx)
+
+
 def _snap_edge_hv(p: list, i: int, tol_deg: float, resolution: float = 0.05):
     j = (i + 1) % len(p)
     dx, dy = p[j][0] - p[i][0], p[j][1] - p[i][1]
     if math.hypot(dx, dy) < 1.0:
         return
-    adx, ady = abs(dx), abs(dy)
-    ang = abs(math.degrees(math.atan2(dy, dx)))
+    adx, ady, ang = abs(dx), abs(dy), abs(math.degrees(math.atan2(dy, dx)))
     step_lim = 1.05 if float(resolution) >= 0.035 else 0.65
-    if ang <= tol_deg or abs(ang - 180.0) <= tol_deg or (ady <= step_lim and adx >= 2.2 * ady):
+    if _is_near_horiz(ang, adx, ady, tol_deg, step_lim):
         p[i][1] = p[j][1] = 0.5 * (p[i][1] + p[j][1])
-    elif abs(ang - 90.0) <= tol_deg or (adx <= step_lim and ady >= 2.2 * adx):
+    elif _is_near_vert(ang, adx, ady, tol_deg, step_lim):
         p[i][0] = p[j][0] = 0.5 * (p[i][0] + p[j][0])
 
 
@@ -276,13 +286,18 @@ def _diag_mid_step(a, b, ax_prev: str):
     return [mid, [b[0], mid[1]]], True
 
 
+def _diag_corner_pt(a, b, use_b_x: bool) -> list:
+    return [b[0], a[1]] if use_b_x else [a[0], b[1]]
+
+
 def _diag_replacement(a, b, ax_prev: str, ax_next: str, seg_len: float, max_diag: float):
+    axes = (ax_prev, ax_next)
     if {ax_prev, ax_next} == {"H", "V"}:
-        return [[b[0], a[1]] if ax_prev == "H" else [a[0], b[1]]], True
+        return [_diag_corner_pt(a, b, ax_prev == "H")], True
     if ax_prev == ax_next and ax_prev in ("H", "V"):
         return _diag_mid_step(a, b, ax_prev)
-    if seg_len <= max_diag * 0.85 and (ax_prev in ("H", "V") or ax_next in ("H", "V")):
-        return [a, [b[0], a[1]] if (ax_prev == "H" or ax_next == "V") else [a[0], b[1]]], False
+    if seg_len <= max_diag * 0.85 and ("H" in axes or "V" in axes):
+        return [a, _diag_corner_pt(a, b, ax_prev == "H" or ax_next == "V")], False
     return None
 
 
@@ -304,24 +319,25 @@ def _apply_wrap_diag(out: list, repl: list, is_last: bool, consume_next: bool):
     out.extend(repl)
 
 
+def _diag_action_at(pts: list, arc_flags: list, i: int, n: int, touched_zero: bool, res: float):
+    if arc_flags[i] or (i == n - 1 and touched_zero):
+        return None
+    return _batch_diag_action(pts, i, res)
+
+
 def _square_diagonals_pass(pts: list, resolution: float = 0.05):
     n = len(pts)
     arc_flags = [_is_smooth_arc_edge(pts, i, resolution) for i in range(n)]
-    out = []
-    changed = False
-    i = 0
-    touched_zero = False
+    out, changed, i, touched_zero = [], False, 0, False
     while i < n:
-        act = None if (arc_flags[i] or (i == n - 1 and touched_zero)) else _batch_diag_action(pts, i, resolution)
+        act = _diag_action_at(pts, arc_flags, i, n, touched_zero, resolution)
         if act is None:
             out.append(pts[i])
             i += 1
             continue
-        repl, consume_next = act
-        _apply_wrap_diag(out, repl, i == n - 1, consume_next)
-        changed = True
-        touched_zero = touched_zero or (i == 0)
-        i += 2 if consume_next else 1
+        _apply_wrap_diag(out, act[0], i == n - 1, act[1])
+        changed, touched_zero = True, touched_zero or (i == 0)
+        i += 2 if act[1] else 1
     return (out if changed else pts), changed
 
 

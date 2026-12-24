@@ -77,18 +77,20 @@ class Nav2Manager(MappingManagerMixin):
         self.keepout_sync_ok = True
         self.keepout_sync_msg = f"Standby ({compiled['enabled_keepouts']} active)"
 
+    def _rebuild_clean_layers(self, res_m: float):
+        ox, oy = (self.meta.get("origin") or [0.0, 0.0])[:2]
+        rebuild_layers_from_clean(np.array(Image.open(MAP_PGM).convert("L"), np.uint8), np.array(Image.open(MAP_DISPLAY_PGM).convert("L"), np.uint8), "/data/maps", res_m, float(ox), float(oy), bake_features_to_nav=False)
+
     def _maybe_initial_map_clean(self):
         has_any = os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM)
-        has_both = os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM)
-        if not has_any or has_both:
+        if not has_any or (os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM)):
             ensure_map_layers("/data/maps")
             return
         try:
             res_m = float(self.meta.get("resolution", 0.05))
             cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=res_m, display_pgm=MAP_DISPLAY_PGM)
             if cres.get("success") and os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM):
-                ox, oy = (self.meta.get("origin") or [0.0, 0.0])[:2]
-                rebuild_layers_from_clean(np.array(Image.open(MAP_PGM).convert("L"), np.uint8), np.array(Image.open(MAP_DISPLAY_PGM).convert("L"), np.uint8), "/data/maps", res_m, float(ox), float(oy), bake_features_to_nav=False)
+                self._rebuild_clean_layers(res_m)
             ensure_map_layers("/data/maps"); self.meta = load_map_meta(); self.logger.info(f"[MAP_CLEAN] {cres}")
         except Exception as exc:
             self.logger.warning(f"[MAP_CLEAN] Startup clean skipped: {exc}")
@@ -172,6 +174,17 @@ class Nav2Manager(MappingManagerMixin):
                 self.nav_state = "idle"
         return True
 
+    def _launch_nav_stack_locked(self):
+        with self._proc_lock:
+            if self.proc is not None and self.proc.poll() is not None:
+                self.proc = None
+            if self.proc is None:
+                self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
+                self.proc = subprocess.Popen(["ros2", "launch", "/app/nav2_launch.py"], start_new_session=True)
+                with self._state_lock:
+                    self.last_activity_ts, self.stack_mode = time.monotonic(), "nav"
+                    self._state_cache_val, self._state_cache_ts = None, 0.0
+
     def ensure_started(self, timeout_s: float = 45.0) -> dict:
         if self._hot_nav_ready(timeout_s):
             return {"success": True, "message": "Nav2 stack active"}
@@ -181,23 +194,12 @@ class Nav2Manager(MappingManagerMixin):
         if was_mapping:
             self.stop_stack()
         self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
-        with self._proc_lock:
-            if self.proc is not None and self.proc.poll() is not None:
-                self.proc = None
-            if self.proc is None:
-                self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
-                self.proc = subprocess.Popen(["ros2", "launch", "/app/nav2_launch.py"], start_new_session=True)
-                with self._state_lock:
-                    self.last_activity_ts = time.monotonic()
-                    self.stack_mode = "nav"
-                    self._state_cache_val = None
-                    self._state_cache_ts = 0.0
+        self._launch_nav_stack_locked()
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
             if reason == "timeout":
                 self.stop_stack()
-                return {"success": False, "message": f"Nav2 stack timed out becoming active ({timeout_s:.0f}s)"}
-            return {"success": False, "message": "Nav2 stack exited during startup"}
+            return {"success": False, "message": (f"Nav2 stack timed out becoming active ({timeout_s:.0f}s)" if reason == "timeout" else "Nav2 stack exited during startup")}
         self.sync_keepout_mask()
         with self._state_lock:
             self.last_activity_ts = time.monotonic()
@@ -305,15 +307,17 @@ class Nav2Manager(MappingManagerMixin):
             pass
         return self.call_driver("POST", "/internal/dock", timeout=720.0)
 
+    @staticmethod
+    def _dock_cancelled(cancel_ev) -> bool:
+        return cancel_ev is not None and cancel_ev.is_set()
+
     def _dock_attempt_loop(self, context: str, cancel_ev, max_disconnect_retries: int) -> dict:
         dr = {"success": False, "message": "Dock not attempted"}
         for attempt in range(max_disconnect_retries + 1):
-            if cancel_ev is not None and cancel_ev.is_set():
+            if self._dock_cancelled(cancel_ev):
                 return {"success": False, "message": "Cancelled during dock"}
             dr = self._try_dock_once()
-            if dr.get("success") or (cancel_ev is not None and cancel_ev.is_set()):
-                return dr
-            if attempt >= max_disconnect_retries or not self._is_dock_disconnect(dr):
+            if dr.get("success") or self._dock_cancelled(cancel_ev) or attempt >= max_disconnect_retries or not self._is_dock_disconnect(dr):
                 return dr
             self.logger.warning(f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} (attempt {attempt + 1}/{max_disconnect_retries}, msg={dr.get('message')}) — re-engaging...")
             if not self._reengage_for_dock(cancel_ev):
@@ -397,11 +401,14 @@ class Nav2Manager(MappingManagerMixin):
             self.call_driver("POST", "/internal/cancel_nav", {}, timeout=5.0)
             self.nav_state = "cancelled"
 
+    def _resolve_nav_state(self, d: dict, st: dict) -> str:
+        return "mapping" if self.stack_mode == "mapping" else (d.get("nav_state") or st.get("nav_state") or "idle")
+
     def _store_state_snapshot(self, d: dict, now: float) -> dict:
         with self._state_lock:
             st = d.get("status") or dict(self.latest_status)
             self.latest_status, self.latest_scan = st, d.get("scan") or []
-            self.nav_state = "mapping" if self.stack_mode == "mapping" else (d.get("nav_state") or st.get("nav_state") or "idle")
+            self.nav_state = self._resolve_nav_state(d, st)
             if st.get("amcl"):
                 self.last_amcl = list(st["amcl"])
             if st.get("engaged"):

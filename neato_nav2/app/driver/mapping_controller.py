@@ -269,6 +269,13 @@ class MappingControllerMixin:
     def _copy_posegraph_mirrors(self, src_dir: str, base_name: str, targets: list):
         copy_posegraph_mirrors(src_dir, base_name, targets)
 
+    def _destroy_client_quiet(self, cli):
+        if cli is not None and hasattr(self, "destroy_client"):
+            try:
+                self.destroy_client(cli)
+            except Exception:
+                pass
+
     def _serialize_posegraph_to(self, src_dir: str, base_name: str, targets: list) -> bool:
         cli = None
         try:
@@ -279,13 +286,10 @@ class MappingControllerMixin:
             os.makedirs(src_dir, exist_ok=True)
             req = SerializePoseGraph.Request()
             req.filename = os.path.join(src_dir, base_name)
-            fut = cli.call_async(req)
-            ev = threading.Event()
+            fut, ev = cli.call_async(req), threading.Event()
             fut.add_done_callback(lambda _: ev.set())
-            if not ev.wait(timeout=10.0) or fut.result() is None:
-                return False
-            res_obj = fut.result()
-            if hasattr(res_obj, "result") and int(res_obj.result) != 0:
+            res_obj = fut.result() if ev.wait(timeout=10.0) else None
+            if res_obj is None or (hasattr(res_obj, "result") and int(res_obj.result) != 0):
                 return False
             self._copy_posegraph_mirrors(src_dir, base_name, targets)
             return True
@@ -293,11 +297,7 @@ class MappingControllerMixin:
             self.get_logger().warning(f"SLAM posegraph serialization skipped: {exc}")
             return False
         finally:
-            if cli is not None and hasattr(self, "destroy_client"):
-                try:
-                    self.destroy_client(cli)
-                except Exception:
-                    pass
+            self._destroy_client_quiet(cli)
 
     def _serialize_slam_posegraph(self, targets: list):
         return self._serialize_posegraph_to("/data/maps", "map", targets)
@@ -414,45 +414,34 @@ class MappingControllerMixin:
             return aux_layers
         return {**(aux_layers or {}), "bumper_mask": rasterize_bumper_overhangs(feats, h, w, res, ox, oy, min_hits=2)}
 
+    def _finalize_save_layers(self, raw_arr, cleaned_arr, display_arr, rec, res, ox, oy, aux_layers, targets, aligned_rot):
+        use_2cm = getattr(self, "_remap_2cm", None) is not None
+        if not use_2cm and aux_layers is None:
+            clear_aux_layers("/data/maps")
+        sf_stats = self._persist_remap_sensor_features("/data/maps") if use_2cm else {}
+        rebuild_layers_from_clean(rec["lidar"], display_arr, "/data/maps", res, ox, oy, raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"], nav_arr=cleaned_arr, bake_features_to_nav=False)
+        pg_saved = (self._remove_stale_posegraphs(targets), False)[1] if (use_2cm or aligned_rot) else self._serialize_slam_posegraph(targets)
+        return use_2cm, sf_stats, pg_saved
+
     def _save_mapping_locked(self) -> dict:
         exported, close_occ, aux_layers, err = self._export_mapping_source()
         if exported is None:
             return {"success": False, "message": f"{err} — let the robot scan more before saving"}
         raw_arr, w, h, res, ox, oy = exported
         raw_arr, res, ox, oy, w, h, close_occ, aux_layers, cardinal_deg, aligned_rot, aligned_dock = self._align_if_mapping(raw_arr, res, ox, oy, w, h, close_occ, aux_layers)
-        aux_rec = self._with_bumper_aux(aux_layers, h, w, res, ox, oy, aligned_rot)
         save_meta = {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}
-        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=aux_rec, meta=save_meta, dock_pose=aligned_dock)
+        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=self._with_bumper_aux(aux_layers, h, w, res, ox, oy, aligned_rot), meta=save_meta, dock_pose=aligned_dock)
         cleaned_arr, display_arr, clean_stats = rec["nav"], rec["display"], rec["stats"]
-        yaml_text = (
-            f"image: map.pgm\nmode: trinary\nresolution: {res}\n"
-            f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
-            f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
-        )
+        yaml_text = f"image: map.pgm\nmode: trinary\nresolution: {res}\norigin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
         raw_img, img, disp_img = Image.fromarray(raw_arr, mode="L"), Image.fromarray(cleaned_arr, mode="L"), Image.fromarray(display_arr, mode="L")
         self._write_map_dir("/data/maps", raw_img, img, disp_img, yaml_text)
-        targets = ["/data/maps"]
-        if os.path.isdir("/homeassistant"):
-            # Mirror raw/yaml first so rebuild_layers_from_clean writes featured map.pgm/display/lidar/ir last.
+        targets = ["/data/maps"] + (["/homeassistant/neato_nav2"] if os.path.isdir("/homeassistant") else [])
+        if "/homeassistant/neato_nav2" in targets:
             self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
-            targets.append("/homeassistant/neato_nav2")
         from map_furniture_recognition import persist_furniture_outlines
         persist_furniture_outlines(rec.get("furniture_outlines", []), targets)
-        use_2cm = getattr(self, "_remap_2cm", None) is not None
+        use_2cm, sf_stats, posegraph_saved = self._finalize_save_layers(raw_arr, cleaned_arr, display_arr, rec, res, ox, oy, aux_layers, targets, aligned_rot)
         use_chamfer = use_2cm and getattr(self, "mode", "") != "mapping"
-        if not use_2cm and aux_layers is None:
-            clear_aux_layers("/data/maps")
-        sf_stats = self._persist_remap_sensor_features("/data/maps") if use_2cm else {}
-        # rebuild_layers_from_clean writes synchronized layers to /data/maps AND mirrors them to /homeassistant/neato_nav2.
-        rebuild_layers_from_clean(
-            rec["lidar"], display_arr, "/data/maps", res, ox, oy,
-            raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"], nav_arr=cleaned_arr, bake_features_to_nav=False,
-        )
-        if use_2cm or aligned_rot:
-            self._remove_stale_posegraphs(targets)
-            posegraph_saved = False
-        else:
-            posegraph_saved = self._serialize_slam_posegraph(targets)
         self._static_map_cache = self._lidar_map_cache = self._live_plan_map_cache = None
         self._live_plan_map_ver = self._nav2_live_map_ver = -1
         self._nav2_live_map_syncing = False

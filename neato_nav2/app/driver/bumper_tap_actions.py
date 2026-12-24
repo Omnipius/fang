@@ -53,6 +53,12 @@ class BumperTapActionsMixin:
         inv = 1.0 - min(1.0, ctx["diff_ratio"])
         return math.radians(6.0 + 10.0 * inv), math.radians(10.0 + 12.0 * inv)
 
+    @staticmethod
+    def _single_front_back_m(ctx: dict, into_wall: float) -> float:
+        if ctx["is_flat_wall"] or ctx["is_wall_prot"] or ctx["wall_low_protrusion"]:
+            return 0.035 if into_wall > 0.12 else 0.030
+        return 0.030 if ctx["consec"] == 1 else 0.045
+
     def _grazing_backup_dist(self, ctx: dict, into_wall: float) -> tuple:
         if not ctx["is_diff"]:
             back_m = -min(0.025, ctx["max_back"])
@@ -61,7 +67,7 @@ class BumperTapActionsMixin:
         if kind == "outer_corner":
             raw_back = 0.022
         elif kind == "single_front":
-            raw_back = (0.035 if into_wall > 0.12 else 0.030) if (ctx["is_flat_wall"] or ctx["is_wall_prot"] or ctx["wall_low_protrusion"]) else (0.030 if ctx["consec"] == 1 else 0.045)
+            raw_back = self._single_front_back_m(ctx, into_wall)
         else:
             raw_back = round(0.022 + 0.038 * (1.0 - min(1.0, ctx["diff_ratio"])), 3)
         back_m = -min(raw_back, ctx["max_back"])
@@ -130,28 +136,34 @@ class BumperTapActionsMixin:
         self._wait_motion_ev(self.rotate_done_ev, rot_timeout)
         self.bumper_ev.clear()
 
+    def _check_edge_detour(self, pts2: list, ctx: dict, tag: str):
+        if self.motion_profile == "edge" and not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (ctx["x"], ctx["y"]), ctx["ls_xy"]):
+            self.get_logger().info(f"[EDGE_DETOUR_WIDE] {tag} ({ctx['x']:.2f},{ctx['y']:.2f}); keeping original wp")
+
     def _replan_after_bump(self, ctx: dict, pts2: list, tag: str, pts2_ideal: bool = None) -> tuple:
         ideal = bool(pts2) if pts2_ideal is None else bool(pts2_ideal and pts2)
-        if not pts2:
-            pts2 = self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
-        if (not ideal) and pts2 and self.motion_profile == "edge":
-            if not self._edge_detour_acceptable(pts2, (self.amcl_pose[0], self.amcl_pose[1]), (ctx["x"], ctx["y"]), ctx["ls_xy"]):
-                self.get_logger().info(f"[EDGE_DETOUR_WIDE] {tag} ({ctx['x']:.2f},{ctx['y']:.2f}); keeping original wp")
+        pts2 = pts2 or self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
         if not pts2:
             self._send_line("#STOP_WHEELS")
             self.last_error = "No recovery path after grazing bumper nudge" if "grazing" in tag.lower() else "No recovery path after collision"
             return (GoalStatus.STATUS_ABORTED, None, False)
+        if not ideal:
+            self._check_edge_detour(pts2, ctx, tag)
         return (None, pts2, ideal)
+
+    def _grazing_tag(self, ctx: dict) -> str:
+        if not ctx["is_diff"]:
+            return "[BUMPER_SIDE]"
+        return "[BUMPER_LOW_OBS]" if ctx["lidar_overshot"] else "[BUMPER_CORNER]"
 
     def _exec_grazing_nudge(self, ctx: dict, dyaw: float, into_wall: float, abort_check) -> tuple:
         back_m, do_backup = self._grazing_backup_dist(ctx, into_wall)
         back_txt = f"back {int(round(abs(back_m) * 1000))}mm & " if do_backup else ""
-        tag = "[BUMPER_LOW_OBS]" if (ctx["is_diff"] and ctx["lidar_overshot"]) else ("[BUMPER_CORNER]" if ctx["is_diff"] else "[BUMPER_SIDE]")
-        self.get_logger().info(f"{tag} mask={ctx['bmask']} consec={ctx['consec']} front={ctx['front_min']:.2f}m {ctx['lds_summary']} -> {back_txt}trim {math.degrees(dyaw):+.1f}deg")
+        self.get_logger().info(f"{self._grazing_tag(ctx)} mask={ctx['bmask']} consec={ctx['consec']} front={ctx['front_min']:.2f}m {ctx['lds_summary']} -> {back_txt}trim {math.degrees(dyaw):+.1f}deg")
         self._back_and_rotate(back_m, do_backup, dyaw)
         if abort_check():
             self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
-            return (GoalStatus.STATUS_CANCELED if not self.wheel_drops else GoalStatus.STATUS_ABORTED, None, False)
+            return (GoalStatus.STATUS_ABORTED if self.wheel_drops else GoalStatus.STATUS_CANCELED, None, False)
         self._wait_fresh_scan(timeout=1.5)
         if ctx["lidar_overshot"]:
             time.sleep(0.35)

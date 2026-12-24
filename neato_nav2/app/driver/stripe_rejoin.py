@@ -132,23 +132,24 @@ class StripeRejoinMixin:
         g_dist = float(dmap[gr, gc]) if (0 <= gr < h and 0 <= gc < w) else 0.18
         return None if float(dmap[er, ec]) < (g_dist - 0.02) else (end_x, end_y)
 
+    def _edge_rejoin_arc_pts(self, ctx: dict, d0: float, rem_s: float):
+        if ctx["cte"] < 0.04:
+            return []
+        if d0 < -0.12 or (d0 >= 0.04 and rem_s < 1.10 * ctx["cte"]):
+            return None
+        rejoin_s = min(ctx["seg_len"], ctx["proj_s"] + max(0.24, min(0.38, 3.6 * ctx["cte"])))
+        if (ctx["seg_len"] - rejoin_s) <= 0.05 and ctx["cte"] < 0.12:
+            return []
+        return self._tangent_arc_pts(ctx["sx"], ctx["sy"], ctx["ux"], ctx["uy"], -ctx["uy"], ctx["ux"], rejoin_s, rejoin_s - ctx["proj_s"], d0, 4)
+
     def _build_edge_rejoin_cand(self, ctx: dict):
-        sx, sy, ux, uy = ctx["sx"], ctx["sy"], ctx["ux"], ctx["uy"]
-        rx, ry, gx, gy = ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"]
-        proj_s, seg_len, cte = ctx["proj_s"], ctx["seg_len"], ctx["cte"]
-        rem_s = seg_len - proj_s
-        d0 = (rx - ctx["px"]) * (-uy) + (ry - ctx["py"]) * ux
-        if cte >= 0.05 and rem_s <= 0.20:
+        rem_s = ctx["seg_len"] - ctx["proj_s"]
+        d0 = (ctx["rx"] - ctx["px"]) * (-ctx["uy"]) + (ctx["ry"] - ctx["py"]) * ctx["ux"]
+        if ctx["cte"] >= 0.05 and rem_s <= 0.20:
             end_pt = self._edge_end_offset_pt(ctx, d0)
-            return [(rx, ry), end_pt] if end_pt is not None else []
-        cand = [(rx, ry)]
-        if cte >= 0.04:
-            if d0 < -0.12 or (d0 >= 0.04 and rem_s < 1.10 * cte):
-                return []
-            rejoin_s = min(seg_len, proj_s + max(0.24, min(0.38, 3.6 * cte)))
-            if (seg_len - rejoin_s) > 0.05 or cte >= 0.12:
-                cand.extend(self._tangent_arc_pts(sx, sy, ux, uy, -uy, ux, rejoin_s, rejoin_s - proj_s, d0, 4))
-        return cand + [(gx, gy)]
+            return [(ctx["rx"], ctx["ry"]), end_pt] if end_pt is not None else []
+        arc = self._edge_rejoin_arc_pts(ctx, d0, rem_s)
+        return [] if arc is None else ([(ctx["rx"], ctx["ry"])] + arc + [(ctx["gx"], ctx["gy"])])
 
     def _build_rejoin_ctx(self, line_start: tuple, goal_xy: tuple, min_wall_d, hold_offset_m: float, live_obs_clearance_m: float):
         if self.motion_profile not in ("clean", "edge") or not line_start:
@@ -179,6 +180,11 @@ class StripeRejoinMixin:
         vias = self._filter_via_points(via_points, ctx["rx"], ctx["ry"], ctx["gx"], ctx["gy"], ctx["ux"], ctx["uy"])
         return self._validate_and_densify_rejoin([(ctx["rx"], ctx["ry"])] + vias + [(ctx["gx"], ctx["gy"])], ctx, step_m=0.08) if vias else []
 
+    def _build_clean_rejoin_cand(self, ctx: dict) -> list:
+        rejoin_s = min(ctx["seg_len"], ctx["proj_s"] + max(0.25, min(0.45, 1.5 * ctx["cte"])))
+        mid = [(ctx["sx"] + rejoin_s * ctx["ux"], ctx["sy"] + rejoin_s * ctx["uy"])] if (ctx["cte"] >= 0.04 and (ctx["seg_len"] - rejoin_s) > 0.05) else []
+        return [(ctx["rx"], ctx["ry"])] + mid + [(ctx["gx"], ctx["gy"])]
+
     def _build_stripe_line_path(
         self, line_start: tuple, goal_xy: tuple, hold_offset_m: float = 0.0, lateral_shift_m: float = 0.0,
         via_points: list = None, min_wall_d: float = None, live_obs_clearance_m: float = 0.0,
@@ -192,10 +198,5 @@ class StripeRejoinMixin:
         if hold_offset_m > 0.0:
             cand, already_dense = self._build_hold_offset_cand(ctx, hold_offset_m, lateral_shift_m)
             return cand if already_dense else self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)
-        if self.motion_profile == "edge":
-            cand = self._build_edge_rejoin_cand(ctx)
-        else:
-            rejoin_s = min(ctx["seg_len"], ctx["proj_s"] + max(0.25, min(0.45, 1.5 * ctx["cte"])))
-            mid = [(ctx["sx"] + rejoin_s * ctx["ux"], ctx["sy"] + rejoin_s * ctx["uy"])] if (ctx["cte"] >= 0.04 and (ctx["seg_len"] - rejoin_s) > 0.05) else []
-            cand = [(ctx["rx"], ctx["ry"])] + mid + [(ctx["gx"], ctx["gy"])]
+        cand = self._build_edge_rejoin_cand(ctx) if self.motion_profile == "edge" else self._build_clean_rejoin_cand(ctx)
         return self._validate_and_densify_rejoin(cand, ctx, step_m=0.15)

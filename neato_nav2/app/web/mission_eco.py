@@ -21,18 +21,18 @@ def _crossed_stripe_end_plane(px: float, py: float, pth, gx: float, gy: float, g
     return along_rem <= 0.02 and lat_err <= 0.09
 
 
+def _goal_seg_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float) -> bool:
+    return bool(dist_goal <= 0.14 and hasattr(tracker, "is_short_segment_cleaned") and tracker.is_short_segment_cleaned(px, py, gx, gy, min_ratio=0.90))
+
+
 def stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=None) -> bool:
     """True when robot is close to a clean-stripe goal that is already covered or crossed."""
     if tracker is None or not pose or len(pose) < 2 or goal_xy is None:
         return False
-    px, py = float(pose[0]), float(pose[1])
+    px, py, gx, gy = float(pose[0]), float(pose[1]), float(goal_xy[0]), float(goal_xy[1])
     pth = float(pose[2]) if len(pose) >= 3 else None
-    gx, gy = float(goal_xy[0]), float(goal_xy[1])
     dist_goal = math.hypot(gx - px, gy - py)
-    if dist_goal <= 0.14 and hasattr(tracker, "is_short_segment_cleaned"):
-        if tracker.is_short_segment_cleaned(px, py, gx, gy, min_ratio=0.90):
-            return True
-    return dist_goal <= 0.15 and _crossed_stripe_end_plane(px, py, pth, gx, gy, goal_yaw)
+    return _goal_seg_covered(tracker, px, py, gx, gy, dist_goal) or (dist_goal <= 0.15 and _crossed_stripe_end_plane(px, py, pth, gx, gy, goal_yaw))
 
 
 def pause_motors_for_replan(runner, rs: dict):
@@ -95,23 +95,25 @@ def _handle_paused_state(runner, s: dict, pose, tracker, vacuum: bool, brush: bo
         _rearm_after_pause(runner, pose, tracker, vacuum, brush, goal_xy)
 
 
+def _update_idle_pause_timer(runner, pose, vacuum: bool, brush: bool):
+    since, now = float(getattr(runner, "_stationary_pause_since", 0.0) or 0.0), time.monotonic()
+    if since == 0.0:
+        _record_anchor(runner, pose, now)
+    elif runner._motors_desired_on and (now - since) >= 5.0:
+        runner._eco_paused_stationary = True
+        runner._set_clean_motors(False, vacuum, brush, reason="stationary pause", force=True)
+
+
 def update_stationary_pause_eco(runner, s: dict, pose, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy):
     """Spin down motors after >=5s truly stationary wait; keep anchor fixed until motion resumes."""
     if not allow_eco or not (vacuum or brush):
         return
     if getattr(runner, "_eco_paused_stationary", False):
         _handle_paused_state(runner, s, pose, tracker, vacuum, brush, goal_xy)
-        return
-    if _is_moving(s, pose, runner, 0.015, 0.03, 0.03, 0.08):
+    elif _is_moving(s, pose, runner, 0.015, 0.03, 0.03, 0.08):
         _record_anchor(runner, pose, 0.0)
-        return
-    since = float(getattr(runner, "_stationary_pause_since", 0.0) or 0.0)
-    now = time.monotonic()
-    if since == 0.0:
-        _record_anchor(runner, pose, now)
-    elif runner._motors_desired_on and (now - since) >= 5.0:
-        runner._eco_paused_stationary = True
-        runner._set_clean_motors(False, vacuum, brush, reason="stationary pause", force=True)
+    else:
+        _update_idle_pause_timer(runner, pose, vacuum, brush)
 
 
 def _check_eco_turn_off(runner, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool):

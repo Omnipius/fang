@@ -16,6 +16,17 @@ class MotionPrimitivesMixin:
         else:
             time.sleep(min(0.04, max(0.005, float(timeout_s))))
 
+    def _post_uart_wait_status(self) -> str:
+        if not self.engaged or self.wheel_drops:
+            return "fault"
+        if self.goal_cancel_ev.is_set():
+            self._send_line("#STOP_WHEELS")
+            return "cancelled"
+        if self.uart_recovered_ev.is_set():
+            self.uart_fault_ev.clear()
+            return "uart_recovered"
+        return "fault"
+
     def _wait_uart_during_motion(self) -> str:
         rec_deadline = time.monotonic() + 5.5
         while time.monotonic() < rec_deadline:
@@ -26,15 +37,7 @@ class MotionPrimitivesMixin:
                 return "cancelled"
             if self.uart_recovered_ev.wait(timeout=0.10):
                 break
-        if not self.engaged or self.wheel_drops:
-            return "fault"
-        if self.goal_cancel_ev.is_set():
-            self._send_line("#STOP_WHEELS")
-            return "cancelled"
-        if self.uart_recovered_ev.is_set():
-            self.uart_fault_ev.clear()
-            return "uart_recovered"
-        return "fault"
+        return self._post_uart_wait_status()
 
     def _check_motion_interrupt(self, stop_on_obstacle: bool, stop_on_bumper: bool):
         if self.stalled_ev.is_set():

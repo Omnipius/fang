@@ -98,60 +98,42 @@ class MissionHelpersMixin:
     def _poll_done_reason(self, live: dict, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool):
         return "brush_snag" if self._brush_step_snagged(s, pose, allow_eco, vacuum, brush) else self._done_nav_state(live["nav_state"])
 
-    def _poll_nav_step(
-        self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float,
-        chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None,
-    ):
-        if self.cancel_ev.is_set():
-            return "cancelled", last_xy, last_ts
+    def _poll_pre_track(self, s: dict, vacuum: bool, brush: bool, on_poll):
+        if on_poll is not None: on_poll(s)
+        if self._motors_desired_on and (vacuum or brush): self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
+        return s.get("amcl") or s.get("odom")
+
+    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None):
+        if self.cancel_ev.is_set(): return "cancelled", last_xy, last_ts
         live = self.mgr.get_live_state(force=True)
         s = live["status"]
-        if not s.get("engaged") or s.get("wheel_drops"):
-            return "fault", last_xy, last_ts
-        on_poll(s) if on_poll is not None else None
-        pose = s.get("amcl") or s.get("odom")
+        if not s.get("engaged") or s.get("wheel_drops"): return "fault", last_xy, last_ts
+        pose = self._poll_pre_track(s, vacuum, brush, on_poll)
         last_xy, last_ts = self._update_progress_xy(pose, last_xy, last_ts)
-        if self._motors_desired_on and (vacuum or brush):
-            self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
         self._track_nav_pose(tracker, s, pose, allow_eco, vacuum, brush, goal_xy, chain_wps=chain_wps)
         update_stationary_pause_eco(self, s, pose, tracker, allow_eco, vacuum, brush, goal_xy)
-        done_ev = "done:4" if self._early_clean_done(tracker, pose, goal_xy, early_clean_ok, goal_yaw) else self._poll_done_reason(live, s, pose, allow_eco, vacuum, brush)
-        return done_ev, last_xy, last_ts
+        return ("done:4" if self._early_clean_done(tracker, pose, goal_xy, early_clean_ok, goal_yaw) else self._poll_done_reason(live, s, pose, allow_eco, vacuum, brush)), last_xy, last_ts
 
     @staticmethod
     def _done_nav_state(nav_state):
         st = str(nav_state)
         return st if (st.startswith("done:") or st == "cancelled") else None
 
-    def _wait_nav_done(
-        self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False,
-        vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0,
-        chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None,
-    ) -> str:
+    def _wait_nav_done(self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False, vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None) -> str:
         start_ts = time.monotonic()
-        deadline = start_ts + timeout_s
-        hard_deadline = start_ts + timeout_s + max(0.0, float(max_progress_ext_s))
-        last_xy, last_ts = None, start_ts
-        wait_fn = getattr(self.mgr, "wait_nav_state", None)
+        deadline, hard_deadline = start_ts + timeout_s, start_ts + timeout_s + max(0.0, float(max_progress_ext_s))
+        last_xy, last_ts, wait_fn = None, start_ts, getattr(self.mgr, "wait_nav_state", None)
         while True:
             now_loop = time.monotonic()
             if now_loop >= deadline:
                 if (goal_xy is not None) and (deadline < hard_deadline) and ((now_loop - last_ts) < 15.0):
                     deadline = min(hard_deadline, now_loop + 15.0)
                 else:
-                    if hasattr(self.mgr, "cancel_nav"):
-                        self.mgr.cancel_nav()
+                    if hasattr(self.mgr, "cancel_nav"): self.mgr.cancel_nav()
                     return "timeout"
-            done, last_xy, last_ts = self._poll_nav_step(
-                tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts,
-                chain_wps=chain_wps, early_clean_ok=early_clean_ok, goal_yaw=goal_yaw, on_poll=on_poll,
-            )
-            if done is not None:
-                return done
-            if wait_fn is not None:
-                wait_fn(0.25)
-            else:
-                time.sleep(0.25)
+            done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts, chain_wps=chain_wps, early_clean_ok=early_clean_ok, goal_yaw=goal_yaw, on_poll=on_poll)
+            if done is not None: return done
+            wait_fn(0.25) if wait_fn is not None else time.sleep(0.25)
 
     def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:
         if self.mgr.get_live_state(force=True)["status"].get("engaged"):
@@ -217,14 +199,15 @@ class MissionHelpersMixin:
         bg.sync_zone(self, pose, brush)
         return bg.check_entanglement(self, s, pose, vacuum, brush)
 
+    def _brush_need_on(self, cur: dict, brush: bool, force: bool) -> bool:
+        return self._brush_wanted(brush) and (force or int(cur.get("brush_rpm") or 0) < 100)
+
     def _ensure_brush_motor(self, cur: dict, brush: bool, force: bool, is_rearm: bool = False):
         bg = getattr(self, "_brush_guard", None)
-        if bg is not None and brush:
-            bg.sync_zone(self, cur.get("amcl") or cur.get("odom"), brush)
-        if self._brush_wanted(brush) and (force or int(cur.get("brush_rpm", 0) or 0) < 100):
+        if bg is not None and brush: bg.sync_zone(self, cur.get("amcl") or cur.get("odom"), brush)
+        if self._brush_need_on(cur, brush, force):
             self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
-            if bg is not None and not is_rearm:
-                bg.note_brush_on()
+            if bg is not None and not is_rearm: bg.note_brush_on()
 
     def _ensure_clean_motors(self, vacuum: bool, brush: bool, force: bool = False, is_rearm: bool = False):
         cur = self.mgr.get_live_state()["status"]
@@ -273,22 +256,26 @@ class MissionHelpersMixin:
             self._eco_off_s += max(0.0, now - self._eco_off_since)
             self._eco_off_since = None
 
-    def _motors_turn_off(self, reason: str, force: bool, now: float, count_eco: bool = True):
-        if not force and (not self._motors_desired_on or (self._motors_last_change_ts > 0.0 and (now - self._motors_last_change_ts) < 15.0)):
-            return
-        was_on = self._motors_desired_on
+    def _send_motors_off_cmds(self):
         try:
             if self.mgr.is_running():
                 self.mgr.call_driver("POST", "/internal/vacuum_off", timeout=6.0)
                 self.mgr.call_driver("POST", "/internal/brush_off", timeout=6.0)
         except Exception:
             pass
-        if was_on or force:
-            self._update_eco_timer_off(now, count_eco)
-            self._motors_desired_on, self._motors_last_change_ts = False, now
-            self._reset_cleaned_streak()
-            if was_on:
-                self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
+
+    def _motors_turn_off(self, reason: str, force: bool, now: float, count_eco: bool = True):
+        if not force and (not self._motors_desired_on or (0.0 < self._motors_last_change_ts and (now - self._motors_last_change_ts) < 15.0)):
+            return
+        was_on = self._motors_desired_on
+        self._send_motors_off_cmds()
+        if not (was_on or force):
+            return
+        self._update_eco_timer_off(now, count_eco)
+        self._motors_desired_on, self._motors_last_change_ts = False, now
+        self._reset_cleaned_streak()
+        if was_on:
+            self.mgr.get_logger().info(f"[CLEAN_ECO] Motors OFF ({reason})")
 
     def _set_clean_motors(self, want_on: bool, vacuum: bool, brush: bool, reason: str = "", force: bool = False, count_eco: bool = True):
         if not vacuum and not brush:
@@ -300,21 +287,20 @@ class MissionHelpersMixin:
         else:
             self._motors_turn_off(reason, force, now, count_eco=count_eco)
 
+    @staticmethod
+    def _fuel_is_valid(cur: dict, raw_fuel: float) -> bool:
+        return bool(cur["fuel_valid"]) if "fuel_valid" in cur else (raw_fuel > 0.0 or float(cur.get("fuel_pct") or 0.0) > 0.0)
+
     def _needs_recharge(self, cur: dict, leg_start_ts: float) -> tuple:
-        """Check whether calibrated battery drops to 20% plus estimated return-to-dock budget."""
         raw_fuel = float(cur.get("raw_fuel_pct") or 0.0)
-        fuel_valid = bool(cur.get("fuel_valid")) if "fuel_valid" in cur else (raw_fuel > 0.0 or float(cur.get("fuel_pct") or 0.0) > 0.0)
-        if not fuel_valid:
+        if not self._fuel_is_valid(cur, raw_fuel):
             return (False, "")
-        fuel = float(cur.get("fuel_pct")) if cur.get("fuel_pct") is not None else calibrate_battery_pct(raw_fuel)
+        fuel = float(cur["fuel_pct"]) if cur.get("fuel_pct") is not None else calibrate_battery_pct(raw_fuel)
         amcl = cur.get("amcl") or [0.0, 0.0, 0.0]
-        est_return_m = 1.35 * math.hypot(float(amcl[0]), float(amcl[1]))
-        return_est_pct = min(12.0, max(3.0, 3.0 + 0.25 * est_return_m))
-        threshold = 20.0 + return_est_pct
-        if fuel <= threshold:
-            raw_tag = f" (raw {raw_fuel:.0f}%)" if raw_fuel > 0.0 else ""
-            return (True, f"fuel={fuel:.0f}%{raw_tag} <= {threshold:.0f}% (20%+{return_est_pct:.0f}% return est for ~{est_return_m:.0f}m)")
-        return (False, "")
+        est_m = 1.35 * math.hypot(float(amcl[0]), float(amcl[1]))
+        ret_pct = min(12.0, max(3.0, 3.0 + 0.25 * est_m))
+        thr = 20.0 + ret_pct
+        return (True, f"fuel={fuel:.0f}%{f' (raw {raw_fuel:.0f}%)' if raw_fuel > 0.0 else ''} <= {thr:.0f}% (20%+{ret_pct:.0f}% return est for ~{est_m:.0f}m)") if fuel <= thr else (False, "")
 
     @staticmethod
     def _recharge_ready(
@@ -368,9 +354,7 @@ class MissionHelpersMixin:
                 return False
         return False
 
-    def _recharge_and_resume(self, reason: str, target_pct: float = 80.0, max_wait_s: float = 9000.0) -> bool:
-        """Dock, fast-charge in standby until target_pct (or complete), then undock to resume mission."""
-        self.mgr.get_logger().warning(f"Starting automatic Recharge & Resume ({reason})")
+    def _prep_dock_for_recharge(self, reason: str, target_pct: float) -> bool:
         try:
             if self.mgr.is_running():
                 for path, body in (("/internal/vacuum_off", None), ("/internal/brush_off", None), ("/internal/profile", {"profile": "transit"})):
@@ -385,9 +369,13 @@ class MissionHelpersMixin:
         self.mgr.disengage()
         with self.lock:
             self.state, self.message = "recharging", f"Recharging on dock (resuming at {target_pct:.0f}%)..."
-        if self.mgr.mqtt_bridge:
-            self.mgr.mqtt_bridge.publish_state()
-        if not self._wait_until_recharged(target_pct, max_wait_s):
+        self.mgr.mqtt_bridge.publish_state() if self.mgr.mqtt_bridge else None
+        return True
+
+    def _recharge_and_resume(self, reason: str, target_pct: float = 80.0, max_wait_s: float = 9000.0) -> bool:
+        """Dock, fast-charge in standby until target_pct (or complete), then undock to resume mission."""
+        self.mgr.get_logger().warning(f"Starting automatic Recharge & Resume ({reason})")
+        if not self._prep_dock_for_recharge(reason, target_pct) or not self._wait_until_recharged(target_pct, max_wait_s):
             return False
         with self.lock:
             self.state, self.message = "running", "Recharged — undocking to resume clean..."

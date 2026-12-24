@@ -70,8 +70,7 @@ def _wall_normal_yaw(m: float, swap: bool, mx: float, my: float) -> float:
     return round(math.atan2(ny, nx), 4)
 
 
-def _fit_wall_run(run: list, min_width_m: float, max_rms_m: float):
-    pts = [(r * math.cos(math.radians(d)), r * math.sin(math.radians(d))) for d, r in run]
+def _wall_line_metrics(pts: list):
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
     swap = (max(ys) - min(ys)) > (max(xs) - min(xs))
     fit_pts = [(y, x) for x, y in pts] if swap else pts
@@ -81,10 +80,14 @@ def _fit_wall_run(run: list, min_width_m: float, max_rms_m: float):
     m, b = fit
     denom = math.hypot(1.0, m)
     rms = math.sqrt(sum((y - (m * x + b)) ** 2 for x, y in fit_pts) / len(fit_pts)) / denom
-    width = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
-    if rms > max_rms_m or width < min_width_m:
+    return m, b, denom, swap, rms, float(np.mean(xs)), float(np.mean(ys)), math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+
+
+def _fit_wall_run(run: list, min_width_m: float, max_rms_m: float):
+    res = _wall_line_metrics([(r * math.cos(math.radians(d)), r * math.sin(math.radians(d))) for d, r in run])
+    if res is None or res[4] > max_rms_m or res[7] < min_width_m:
         return None
-    mx, my = float(np.mean(xs)), float(np.mean(ys))
+    m, b, denom, swap, rms, mx, my, width = res
     return {"dist_m": round(abs(b) / denom, 4), "normal_yaw_rad": _wall_normal_yaw(m, swap, mx, my), "width_m": round(width, 3), "rms_m": round(rms, 4), "mid_xy": (round(mx, 3), round(my, 3))}
 
 
@@ -322,21 +325,24 @@ class AutoCalibrator:
         _log(driver, f"Phase 1 spin solve: wb={res.get('wheel_base_m')}m lx={res.get('laser_x_offset')}m ly={res.get('laser_y_offset')}m cw={res.get('lds_is_cw')} rms={rms:.2f}mm")
         return res if rms <= 10.0 else {}
 
+    def _record_front_touch(self, driver, b: dict, cand: dict):
+        if hasattr(driver, "_wait_fresh_scan"):
+            driver._wait_fresh_scan(timeout=1.5)
+        try:
+            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges), _bumper_dict_to_bits(b))
+            cand["turret_to_front_m"] = round(float(fw["turret_to_front_mm"]) / 1000.0, 4)
+            cand["d_front_x"] = round(cand["turret_to_front_m"] + float(cand["laser_x_offset"]), 4)
+            _log(driver, f"Phase 2 front wall: turret_to_front={cand['turret_to_front_m']:.4f}m d_front_x={cand['d_front_x']:.4f}m")
+        except ValueError as exc:
+            _log(driver, f"Phase 2 front wall skipped: {exc}")
+
     def _cal_front_wall(self, driver, wall: dict, world_yaw: float, cand: dict):
         if not (driver.execute_rotate_primitive(world_yaw, wait_scan=True) or {}).get("success", False):
             return
         driver.execute_move_primitive(wall["dist_m"] + 0.05, 0.05, stop_on_obstacle=True)
         b = getattr(driver, "bumpers", None) or {}
         if b.get("LFRONT") or b.get("RFRONT"):
-            if hasattr(driver, "_wait_fresh_scan"):
-                driver._wait_fresh_scan(timeout=1.5)
-            try:
-                fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges), _bumper_dict_to_bits(b))
-                cand["turret_to_front_m"] = round(float(fw["turret_to_front_mm"]) / 1000.0, 4)
-                cand["d_front_x"] = round(cand["turret_to_front_m"] + float(cand["laser_x_offset"]), 4)
-                _log(driver, f"Phase 2 front wall: turret_to_front={cand['turret_to_front_m']:.4f}m d_front_x={cand['d_front_x']:.4f}m")
-            except ValueError as exc:
-                _log(driver, f"Phase 2 front wall skipped: {exc}")
+            self._record_front_touch(driver, b, cand)
         if not self._aborted(driver) and _arc_min(getattr(driver, "last_ranges", []), 155, 205) >= 0.28:
             driver.execute_move_primitive(-0.10, 0.08, stop_on_obstacle=True)
 

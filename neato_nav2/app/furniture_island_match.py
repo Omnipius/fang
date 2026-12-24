@@ -154,6 +154,26 @@ def _search_island_angle(
     return best
 
 
+def _island_baseline_scores(cells, orig_bnd, hit_mask, hit_near, free_mask, static_hit_counts):
+    rs, cs, br, bc = cells[:, 0], cells[:, 1], orig_bnd[:, 0], orig_bnd[:, 1]
+    h, w = hit_mask.shape
+    static_ok = (static_hit_counts[br, bc] >= 2) if (static_hit_counts is not None and static_hit_counts.shape == (h, w)) else False
+    near_0, exact_0 = int(np.sum(hit_near[br, bc] | static_ok)), int(np.sum(hit_mask[br, bc] | static_ok))
+    fc_0 = int(np.sum(free_mask[rs, cs]))
+    return near_0, fc_0, 1.5 * near_0 + 0.5 * exact_0 - 2.5 * fc_0, float(np.mean(rs)), float(np.mean(cs))
+
+
+def _pick_best_island_cand(angles, cells, orig_bnd, cr, cc, hit_mask, hit_near, free_mask, structural_mask, max_shift, min_nh, max_fc, res, open_floor_unhit, best):
+    for deg in angles:
+        cand = _search_island_angle(
+            deg, cells, orig_bnd, cr, cc, hit_mask, hit_near, free_mask,
+            structural_mask, max_shift, min_nh, max_fc, res=res, open_floor_unhit=open_floor_unhit,
+        )
+        if cand is not None and cand[3] > best[3]:
+            best = cand
+    return best
+
+
 def _match_island_pose(
     island: dict,
     hit_mask: np.ndarray,
@@ -167,34 +187,20 @@ def _match_island_pose(
     open_floor_unhit: np.ndarray = None,
 ) -> tuple:
     """Find best rigid translation + small rotation; returns (dr, dc, deg, gain, nh, fc, new_cells, new_bnd)."""
-    cells = island["cells"]
-    orig_bnd = island["boundary"]
-    rs, cs, br, bc = cells[:, 0], cells[:, 1], orig_bnd[:, 0], orig_bnd[:, 1]
-    h, w = hit_mask.shape
-    static_ok = (static_hit_counts[br, bc] >= 2) if (static_hit_counts is not None and static_hit_counts.shape == (h, w)) else False
-    near_0 = int(np.sum(hit_near[br, bc] | static_ok))
-    fc_0 = int(np.sum(free_mask[rs, cs]))
+    cells, orig_bnd = island["cells"], island["boundary"]
+    near_0, fc_0, score_0, cr, cc = _island_baseline_scores(cells, orig_bnd, hit_mask, hit_near, free_mask, static_hit_counts)
     min_fc = _min_cleared_for_shift(island)
     if fc_0 < min_fc or not _has_local_evidence(cells, hit_mask, free_mask, max_shift):
         return (0, 0, 0.0, 0.0, near_0, fc_0, cells, orig_bnd)
-    scale = float(res) / 0.05
-    exact_0 = int(np.sum(hit_mask[br, bc] | static_ok))
-    score_0 = 1.5 * near_0 + 0.5 * exact_0 - 2.5 * fc_0
-    min_nh, max_fc = max(6, int(0.18 * len(br))), max(2, int(0.08 * int(island["area"])))
-    best = (0, 0, 0.0, score_0, near_0, fc_0, cells, orig_bnd)
-    rot_cap = area_cells_for_m2(0.625, res, min_cells=250)
-    angles = (0.0, -15.0, -7.5, 7.5, 15.0) if int(island["area"]) <= rot_cap else (0.0,)
-    cr, cc = float(np.mean(rs)), float(np.mean(cs))
-    for deg in angles:
-        cand = _search_island_angle(
-            deg, cells, orig_bnd, cr, cc, hit_mask, hit_near, free_mask,
-            structural_mask, max_shift, min_nh, max_fc, res=res, open_floor_unhit=open_floor_unhit,
-        )
-        if cand is not None and cand[3] > best[3]:
-            best = cand
+    min_nh, max_fc = max(6, int(0.18 * len(orig_bnd))), max(2, int(0.08 * int(island["area"])))
+    angles = (0.0, -15.0, -7.5, 7.5, 15.0) if int(island["area"]) <= area_cells_for_m2(0.625, res, min_cells=250) else (0.0,)
+    best = _pick_best_island_cand(
+        angles, cells, orig_bnd, cr, cc, hit_mask, hit_near, free_mask, structural_mask,
+        max_shift, min_nh, max_fc, res, open_floor_unhit, (0, 0, 0.0, score_0, near_0, fc_0, cells, orig_bnd),
+    )
     bdr, bdc, bang, bscore, bnh, bfc, bcells, bbnd = best
-    gain = float(bscore - score_0) * scale
-    if not _accept_shift(bdr, bdc, bang, gain, min_gain, fc_0, len(br), bnh, near_0, min_fc=min_fc):
+    gain = float(bscore - score_0) * (float(res) / 0.05)
+    if not _accept_shift(bdr, bdc, bang, gain, min_gain, fc_0, len(orig_bnd), bnh, near_0, min_fc=min_fc):
         return (0, 0, 0.0, 0.0, near_0, fc_0, cells, orig_bnd)
     return (int(bdr), int(bdc), float(bang), gain, int(bnh), int(bfc), bcells, bbnd)
 

@@ -85,11 +85,11 @@ class MissionStripesMixin:
             return None, None
         pause_motors_for_replan(self, rs)
         new_fl, new_st, _ = self._maybe_replan_furniture_live(zid, zname, cur_env, guard.plan_env_ver, pose_xy, rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
-        if new_fl is not None and sig != ENV_SIG_UNAVAILABLE:
-            rs["zone_plans"][z_idx]["_planned_env_sig"] = sig
         guard.record_result(cur_env, pose_xy, target_xy, accepted=(new_fl is not None), blocked=blocked)
         if new_fl is None:
             return None, None
+        if sig != ENV_SIG_UNAVAILABLE:
+            rs["zone_plans"][z_idx]["_planned_env_sig"] = sig
         with self.lock:
             rs["total_steps"] = self.wp_total
         fctx.update({"fl_idx": 0, "f_base": 0})
@@ -278,32 +278,30 @@ class MissionStripesMixin:
         px, py = float(c_pose[0]), float(c_pose[1])
         return math.hypot(float(wp["x"]) - px, float(wp["y"]) - py) <= max_dist_m and tracker.is_short_segment_cleaned(px, py, float(wp["x"]), float(wp["y"]), min_ratio=min_ratio)
 
+    @staticmethod
+    def _stripe_seg_yaw(wp: dict, line_s):
+        if wp.get("phase") != "stripe" or line_s is None:
+            return None
+        dx, dy = float(wp["x"]) - float(line_s[0]), float(wp["y"]) - float(line_s[1])
+        return math.atan2(dy, dx) if math.hypot(dx, dy) >= 0.05 else None
+
     def _send_stripe_goal_with_live_retry(self, rs: dict, wp: dict, line_s, via, timeout_s: float, zname: str, idx: int, mid_goal: bool = False, chain_wps: list = None) -> str:
-        is_stripe_drive = wp.get("phase") == "stripe" and line_s is not None
-        seg_yaw = math.atan2(float(wp["y"]) - float(line_s[1]), float(wp["x"]) - float(line_s[0])) if (is_stripe_drive and math.hypot(float(wp["x"]) - float(line_s[0]), float(wp["y"]) - float(line_s[1])) >= 0.05) else None
+        is_sd = wp.get("phase") == "stripe" and line_s is not None
         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s, via_points=via, mid_goal=mid_goal)
-        st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), chain_wps=chain_wps, early_clean_ok=is_stripe_drive, goal_yaw=seg_yaw)
+        st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), chain_wps=chain_wps, early_clean_ok=is_sd, goal_yaw=self._stripe_seg_yaw(wp, line_s))
         if st in ("done:4", "cancelled", "fault", "brush_snag") or line_s is None:
             return st
         if self._stripe_wp_cleaned_near(rs["tracker"], wp, 0.22, 0.88):
             self.mgr.get_logger().info(f"[STRIPE_ALREADY_CLEANED] Skipping retry for {zname} stripe {idx + 1} (area already covered)")
             return "done:4"
-        fail_err = str((self.mgr.get_live_state()["status"] or {}).get("last_error") or "")
-        if not self._should_retry_edge_waypoint_via_live_map(wp, st, fail_err):
+        if not self._should_retry_edge_waypoint_via_live_map(wp, st, str((self.mgr.get_live_state()["status"] or {}).get("last_error") or "")):
             return st
         self.mgr.get_logger().info(f"[STRIPE_REPLAN_ORIGINAL] Retrying {zname} stripe {idx + 1} via live map")
         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=None, mid_goal=mid_goal)
         return self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), early_clean_ok=False)
 
-    @staticmethod
-    def _short_stripe_stub_cleaned(cur: dict, tw: dict, tracker) -> bool:
-        if tracker is None or tw.get("phase") != "stripe" or not hasattr(tracker, "is_short_segment_cleaned"):
-            return False
-        cp = (cur or {}).get("amcl") or (cur or {}).get("odom")
-        if not cp or len(cp) < 2:
-            return False
-        px, py = float(cp[0]), float(cp[1])
-        return math.hypot(float(tw["x"]) - px, float(tw["y"]) - py) <= 0.45 and tracker.is_short_segment_cleaned(px, py, float(tw["x"]), float(tw["y"]), min_ratio=0.92)
+    def _short_stripe_stub_cleaned(self, cur: dict, tw: dict, tracker) -> bool:
+        return self._stripe_wp_cleaned_near(tracker, tw, 0.45, 0.92)
 
     def _advance_stripe_skip(self, ctx: dict, next_i: int, log_msg: str = "") -> bool:
         if log_msg:

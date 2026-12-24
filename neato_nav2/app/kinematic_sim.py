@@ -212,33 +212,34 @@ class _KinematicRunner:
             wt = _clamp(2.4 * _wrap_angle(0.0 - psi_wall), -0.14, 0.14)
         return vt, wt
 
+    def _step_polyline(self, poly: list, gx: float, gy: float, idx_hint: int, base_la: float, arrive_r: float, profile: str, phase: str, zid: str, planned_seg: tuple, final_yaw, rotating: bool, active_clean: bool):
+        d_goal, edge_leg, psi_wall, aligned, along_rem, lat_err, reached = self._edge_plane_state(gx, gy, profile, phase, final_yaw)
+        if d_goal < arrive_r or reached:
+            return None
+        cx, cy, cte, idx_hint = find_carrot_point(poly, self.x, self.y, idx_hint, base_la)
+        dx, dy, c, s = cx - self.x, cy - self.y, math.cos(self.th), math.sin(self.th)
+        lx, ly = c * dx + s * dy, -s * dx + c * dy
+        herr = math.atan2(ly, lx)
+        near_plane = edge_leg and aligned and -0.05 < along_rem <= 0.22 and abs(lat_err) <= 0.22
+        rotating = self._update_rotate_flag(rotating, herr, near_plane)
+        vt, wt = self._compute_polyline_cmd(lx, ly, herr, cte, d_goal, profile, rotating, (edge_leg, psi_wall, aligned, along_rem))
+        self._step_dynamics(vt, wt, dt=0.10)
+        self._record_step(phase, zid, planned_seg, active_clean)
+        return rotating, idx_hint
+
     def follow_polyline(self, poly: list, profile: str, phase: str, zid: str, planned_seg: tuple, active_clean: bool = True, final_yaw: float = None):
         if not poly:
             return
         gx, gy = float(poly[-1][0]), float(poly[-1][1])
-        arrive_r = 0.045 if profile in ("edge", "clean") else 0.080
-        base_la = 0.26 if profile in ("edge", "clean") else 0.40
+        is_fine = profile in ("edge", "clean")
+        arrive_r, base_la = (0.045 if is_fine else 0.080), (0.26 if is_fine else 0.40)
         rotating, idx_hint = False, 0
         for _ in range(1200):
-            d_goal, edge_leg, psi_wall, aligned, along_rem, lat_err, reached = self._edge_plane_state(
-                gx, gy, profile, phase, final_yaw
-            )
-            if d_goal < arrive_r or reached:
+            nxt = self._step_polyline(poly, gx, gy, idx_hint, base_la, arrive_r, profile, phase, zid, planned_seg, final_yaw, rotating, active_clean)
+            if nxt is None:
                 break
-            cx, cy, cte, idx_hint = find_carrot_point(poly, self.x, self.y, idx_hint, base_la)
-            dx, dy = cx - self.x, cy - self.y
-            c, s = math.cos(self.th), math.sin(self.th)
-            lx, ly = c * dx + s * dy, -s * dx + c * dy
-            herr = math.atan2(ly, lx)
-            near_plane = edge_leg and aligned and -0.05 < along_rem <= 0.22 and abs(lat_err) <= 0.22
-            rotating = self._update_rotate_flag(rotating, herr, near_plane)
-            vt, wt = self._compute_polyline_cmd(
-                lx, ly, herr, cte, d_goal, profile, rotating, (edge_leg, psi_wall, aligned, along_rem)
-            )
-            self._step_dynamics(vt, wt, dt=0.10)
-            self._record_step(phase, zid, planned_seg, active_clean)
-        self.vx = 0.0
-        self.vth = 0.0
+            rotating, idx_hint = nxt
+        self.vx = self.vth = 0.0
 
 
 def _run_edge_loop(runner: _KinematicRunner, maps: dict, loop_wps: list, zid: str):

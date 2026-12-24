@@ -321,6 +321,21 @@ def _solve_laser_offsets(thetas, ts_corr):
     return lx4, ly4, float(np.sqrt(np.mean(res4 ** 2))), float(np.max(res4))
 
 
+def _build_spin_summary(steps, lds_is_cw, total_dtheta, wb_median, wb_std, wb_total, lx4, ly4, rms4, max4, scan_rms, turret_to_front_mm, turret_to_rear_mm, d_half_w_mm) -> dict:
+    d_front_x_mm, d_rear_r_mm = float(turret_to_front_mm) + lx4, float(turret_to_rear_mm) - lx4
+    return {
+        "ok": bool(rms4 <= 10.0 and len(steps) >= 10), "n_steps": len(steps), "lds_is_cw": lds_is_cw,
+        "total_rotation_deg": round(float(math.degrees(total_dtheta)), 2),
+        "wheel_base_median_mm": round(wb_median, 2), "wheel_base_std_mm": round(wb_std, 2), "wheel_base_total_mm": round(float(wb_total), 2),
+        "laser_x_offset_mm": round(lx4, 2), "laser_y_offset_mm": round(ly4, 2), "circle_radius_mm": round(math.hypot(lx4, ly4), 2),
+        "rms_residual_mm": round(rms4, 2), "max_residual_mm": round(max4, 2),
+        "scan_rms_max_mm": round(max((r[0] for r in scan_rms), default=0.0), 2),
+        "wheel_base_m": round(wb_total / 1000.0, 4), "laser_x_offset": round(lx4 / 1000.0, 4), "laser_y_offset": round(ly4 / 1000.0, 4),
+        "d_front_x": round(d_front_x_mm / 1000.0, 4), "d_rear_r": round(d_rear_r_mm / 1000.0, 4),
+        "d_corner_swing_r": round(math.hypot(d_front_x_mm, float(d_half_w_mm)) / 1000.0, 4),
+    }
+
+
 def solve_spin_kinematics(
     steps,
     turret_to_front_mm: float = 245.4,
@@ -334,35 +349,9 @@ def solve_spin_kinematics(
     scans = [_scan_to_xy(s["scan"], flip_y=lds_is_cw) for s in steps]
     left_mm = np.array([s["left_mm"] for s in steps], dtype=np.float64)
     right_mm = np.array([s["right_mm"] for s in steps], dtype=np.float64)
-
     init_thetas, init_ts = _align_spin_scans(scans)
     thetas, ts, scan_rms = _refine_spin_poses(scans, init_thetas, init_ts)
     ts_corr = _integrate_axle_odometry(left_mm, right_mm, thetas, ts)
     wb_total, wb_median, wb_std, total_dtheta = _estimate_wheelbase(left_mm, right_mm, thetas)
     lx4, ly4, rms4, max4 = _solve_laser_offsets(thetas, ts_corr)
-
-    d_front_x_mm = float(turret_to_front_mm) + lx4
-    d_rear_r_mm = float(turret_to_rear_mm) - lx4
-    d_corner_swing_mm = math.hypot(d_front_x_mm, float(d_half_w_mm))
-
-    return {
-        "ok": bool(rms4 <= 10.0 and len(steps) >= 10),
-        "n_steps": len(steps),
-        "lds_is_cw": lds_is_cw,
-        "total_rotation_deg": round(float(math.degrees(total_dtheta)), 2),
-        "wheel_base_median_mm": round(wb_median, 2),
-        "wheel_base_std_mm": round(wb_std, 2),
-        "wheel_base_total_mm": round(float(wb_total), 2),
-        "laser_x_offset_mm": round(lx4, 2),
-        "laser_y_offset_mm": round(ly4, 2),
-        "circle_radius_mm": round(math.hypot(lx4, ly4), 2),
-        "rms_residual_mm": round(rms4, 2),
-        "max_residual_mm": round(max4, 2),
-        "scan_rms_max_mm": round(max(r[0] for r in scan_rms), 2) if scan_rms else 0.0,
-        "wheel_base_m": round(wb_total / 1000.0, 4),
-        "laser_x_offset": round(lx4 / 1000.0, 4),
-        "laser_y_offset": round(ly4 / 1000.0, 4),
-        "d_front_x": round(d_front_x_mm / 1000.0, 4),
-        "d_rear_r": round(d_rear_r_mm / 1000.0, 4),
-        "d_corner_swing_r": round(d_corner_swing_mm / 1000.0, 4),
-    }
+    return _build_spin_summary(steps, lds_is_cw, total_dtheta, wb_median, wb_std, wb_total, lx4, ly4, rms4, max4, scan_rms, turret_to_front_mm, turret_to_rear_mm, d_half_w_mm)

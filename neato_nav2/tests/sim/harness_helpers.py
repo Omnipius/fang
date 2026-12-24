@@ -156,6 +156,10 @@ def _score_hits(hits: list, samples: list, corr2: float) -> tuple:
     return hc, ms, dcc
 
 
+def _legacy_corr_r(prof: str) -> float:
+    return 0.150 if prof == "edge" else (0.165 if prof == "clean" else 0.180)
+
+
 def legacy_path_blocked(harness, pts: list, lookahead_m: float = 1.65) -> tuple:
     """Reproduces legacy _path_blocked_by_scan (wall_ignore_m=0.13, symmetric corridor=0.15)."""
     if not pts or len(pts) < 2:
@@ -164,8 +168,7 @@ def legacy_path_blocked(harness, pts: list, lookahead_m: float = 1.65) -> tuple:
     samples = _sample_rem_path(pts, harness.drv.amcl_pose[0], harness.drv.amcl_pose[1], lookahead_m) if hits else []
     if not samples:
         return (False, 0.0, 0)
-    prof = harness.drv.motion_profile
-    corr = 0.150 if prof == "edge" else (0.165 if prof == "clean" else 0.180)
+    corr = _legacy_corr_r(harness.drv.motion_profile)
     hc, ms, dcc = _score_hits(hits, samples, corr * corr)
     return (True, ms, hc) if (hc >= 4 or (dcc and hc >= 2)) else (False, 0.0, 0)
 

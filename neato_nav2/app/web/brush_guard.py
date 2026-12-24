@@ -56,18 +56,19 @@ def _brush_sample_points(pose) -> list:
     ]
 
 
+def _zone_matches_pts(z: dict, pts: list, pad_m: float) -> bool:
+    if z.get("enabled", True) is False:
+        return False
+    poly = z.get("polygon") or []
+    return len(poly) >= 3 and any(_point_near_poly(x, y, poly, pad_m) for x, y in pts)
+
+
 def brush_in_brush_off_zones(pose, zones: list, pad_m: float = 0.08) -> bool:
     """True if robot center or front brush bar lies inside or within pad_m of an enabled Brush-Off zone."""
     if not pose or len(pose) < 2 or not zones:
         return False
     pts = _brush_sample_points(pose)
-    for z in zones:
-        if z.get("enabled", True) is False:
-            continue
-        poly = z.get("polygon") or []
-        if len(poly) >= 3 and any(_point_near_poly(x, y, poly, pad_m) for x, y in pts):
-            return True
-    return False
+    return any(_zone_matches_pts(z, pts, pad_m) for z in zones)
 
 
 def _get_brush_off_zones(runner) -> list:

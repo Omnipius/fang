@@ -177,35 +177,30 @@ class LiveEnvScanMixin:
         self._env_last_reconcile_ts, self._env_last_reconcile_sig = now_m, sig
         return False
 
+    def _save_live_env_masks(self, smap, new_added, new_cleared, now_m, force_save, last_sync) -> bool:
+        prev_add, prev_clr = self._env_added_mask, getattr(self, "_env_cleared_mask", None)
+        self._env_added_mask, self._env_cleared_mask = new_added, new_cleared
+        try:
+            self._persist_live_env_unlocked(smap)
+        except Exception as exc:
+            self._env_added_mask, self._env_cleared_mask = prev_add, prev_clr
+            self.get_logger().warning(f"Live env save failed: {exc}")
+            return False
+        self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(new_added)), int(np.sum(new_cleared))
+        self._live_env_version, self._env_last_save_ts = int(getattr(self, "_live_env_version", 0)) + 1, now_m
+        if force_save or (now_m - last_sync) >= 15.0:
+            self._env_last_nav2_sync_ts = now_m
+            self._sync_nav2_live_map_async(self._env_yaml_path())
+        self.get_logger().info(f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: +{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells")
+        return True
+
     def _maybe_persist_live_env(self, smap: dict, free: np.ndarray, force_save: bool) -> bool:
         now_m, last_sync = time.monotonic(), float(getattr(self, "_env_last_nav2_sync_ts", 0.0))
-        if self._reconcile_throttle_skip(now_m, force_save):
-            if self._nav2_live_sync_due(now_m, last_sync):
-                self._env_last_nav2_sync_ts = now_m
-                self._sync_nav2_live_map_async(self._env_yaml_path())
-            return False
-        new_added, new_cleared = self._compute_live_env_masks(free)
-        diff_n = int(np.sum(new_added != self._env_added_mask) + np.sum(new_cleared != self._env_cleared_mask))
-        res_m = float(smap.get("res", 0.05))
-        min_diff = area_cells_for_m2(0.015, res_m, min_cells=6)
-        want_save = (diff_n >= min_diff) or (force_save and diff_n >= 1)
-        if want_save:
-            prev_add, prev_clr = self._env_added_mask, getattr(self, "_env_cleared_mask", None)
-            self._env_added_mask, self._env_cleared_mask = new_added, new_cleared
-            try:
-                self._persist_live_env_unlocked(smap)
-            except Exception as exc:
-                self._env_added_mask, self._env_cleared_mask = prev_add, prev_clr
-                self.get_logger().warning(f"Live env save failed: {exc}")
-                return False
-            self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(new_added)), int(np.sum(new_cleared))
-            self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
-            self._env_last_save_ts = now_m
-            if force_save or (now_m - last_sync) >= 15.0:
-                self._env_last_nav2_sync_ts = now_m
-                self._sync_nav2_live_map_async(self._env_yaml_path())
-            self.get_logger().info(f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: +{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells")
-            return True
+        if not self._reconcile_throttle_skip(now_m, force_save):
+            new_added, new_cleared = self._compute_live_env_masks(free)
+            diff_n = int(np.sum(new_added != self._env_added_mask) + np.sum(new_cleared != self._env_cleared_mask))
+            if diff_n >= area_cells_for_m2(0.015, float(smap.get("res", 0.05)), min_cells=6) or (force_save and diff_n >= 1):
+                return self._save_live_env_masks(smap, new_added, new_cleared, now_m, force_save, last_sync)
         if self._nav2_live_sync_due(now_m, last_sync):
             self._env_last_nav2_sync_ts = now_m
             self._sync_nav2_live_map_async(self._env_yaml_path())
@@ -278,39 +273,35 @@ class LiveEnvScanMixin:
             entry = tmap.get(int(scan_seq))
         return entry if (entry is not None and len(entry) == 2) else (None, None)
 
+    def _integrate_scan_locked(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool, tilt_dropped, clear_reach, scan_seq, allow_persist: bool) -> bool:
+        if not self._ensure_live_env_grid(smap):
+            return False
+        tilt_dropped, clear_reach = self._extract_scan_tilt_meta(tilt_dropped, clear_reach, scan_seq=scan_seq)
+        h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+        degs = np.arange(0, 360, 2)
+        r_sub = np.asarray(ranges, dtype=np.float32)[degs]
+        valid = np.isfinite(r_sub) & (r_sub >= 0.16) & (r_sub <= 3.80)
+        extra_clear = self._resolve_tilt_clear_rays(degs, rth, tilt_dropped, clear_reach)
+        if int(np.sum(valid)) < 10 and (extra_clear is None or extra_clear[0].size < 4):
+            return False
+        lx_off, ly_off = self._laser_offset()
+        ca_s, sa_s, rs, angs = math.cos(rth), math.sin(rth), r_sub[valid], float(rth) + np.radians(degs[valid]).astype(np.float32)
+        tx_s, ty_s, cs, ss = float(rx) + ca_s * lx_off - sa_s * ly_off, float(ry) + sa_s * lx_off + ca_s * ly_off, np.cos(angs), np.sin(angs)
+        hc, hr = np.rint((tx_s + rs * cs - ox) / res).astype(np.int32), (h - 1) - np.rint((ty_s + rs * ss - oy) / res).astype(np.int32)
+        inb_h = (hr >= 0) & (hr < h) & (hc >= 0) & (hc < w)
+        near_sf = getattr(self, "_env_near_static_free", None)
+        self._apply_scan_hit_log_odds(hr, hc, inb_h, smap["free"], h, w, rs=rs)
+        self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, (inb_h & near_sf[np.clip(hr, 0, h - 1), np.clip(hc, 0, w - 1)]) if near_sf is not None else inb_h, ox, oy, 1.0 / res, h, w, extra_clear=extra_clear)
+        np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
+        self._record_ir_discrepancies(smap, ranges, rx, ry, rth, tilt_dropped=tilt_dropped)
+        return self._maybe_persist_live_env(smap, smap["free"], force_save) if allow_persist else False
+
     def _update_live_env_from_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool = False, tilt_dropped=None, clear_reach=None, scan_seq=None, allow_persist: bool = True) -> bool:
         """Passively accumulate localized LIDAR hits & free rays into live furniture overlay."""
         if smap is None or ranges is None:
             return False
-        env_lock = getattr(self, "_env_lock", None)
-        with (env_lock if env_lock is not None else nullcontext()):
-            if not self._ensure_live_env_grid(smap):
-                return False
-            tilt_dropped, clear_reach = self._extract_scan_tilt_meta(tilt_dropped, clear_reach, scan_seq=scan_seq)
-            h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
-            inv_res, free = 1.0 / res, smap["free"]
-            degs = np.arange(0, 360, 2)
-            r_sub = np.asarray(ranges, dtype=np.float32)[degs]
-            valid = np.isfinite(r_sub) & (r_sub >= 0.16) & (r_sub <= 3.80)
-            extra_clear = self._resolve_tilt_clear_rays(degs, rth, tilt_dropped, clear_reach)
-            if int(np.sum(valid)) < 10 and (extra_clear is None or extra_clear[0].size < 4):
-                return False
-            lx_off, ly_off = self._laser_offset()
-            ca_s, sa_s = math.cos(rth), math.sin(rth)
-            tx_s, ty_s = float(rx) + ca_s * lx_off - sa_s * ly_off, float(ry) + sa_s * lx_off + ca_s * ly_off
-            rs = r_sub[valid]
-            angs = float(rth) + np.radians(degs[valid]).astype(np.float32)
-            cs, ss = np.cos(angs), np.sin(angs)
-            hc = np.rint((tx_s + rs * cs - ox) * inv_res).astype(np.int32)
-            hr = (h - 1) - np.rint((ty_s + rs * ss - oy) * inv_res).astype(np.int32)
-            inb_h = (hr >= 0) & (hr < h) & (hc >= 0) & (hc < w)
-            near_sf = getattr(self, "_env_near_static_free", None)
-            hit_backs_alcove = (inb_h & near_sf[np.clip(hr, 0, h - 1), np.clip(hc, 0, w - 1)]) if near_sf is not None else inb_h
-            self._apply_scan_hit_log_odds(hr, hc, inb_h, free, h, w, rs=rs)
-            self._apply_scan_free_rays(tx_s, ty_s, rs, cs, ss, hit_backs_alcove, ox, oy, inv_res, h, w, extra_clear=extra_clear)
-            np.clip(self._env_log_odds, -4.0, 6.0, out=self._env_log_odds)
-            self._record_ir_discrepancies(smap, ranges, rx, ry, rth, tilt_dropped=tilt_dropped)
-            return self._maybe_persist_live_env(smap, free, force_save) if allow_persist else False
+        with (getattr(self, "_env_lock", None) or nullcontext()):
+            return self._integrate_scan_locked(smap, ranges, rx, ry, rth, force_save, tilt_dropped, clear_reach, scan_seq, allow_persist)
 
     def _stamp_single_pt(self, row: int, col: int, delta: float, pin_bumper: bool, pinned, h: int, w: int):
         self._env_log_odds[row, col] = min(6.0, max(0.0, float(self._env_log_odds[row, col])) + delta)
@@ -351,17 +342,7 @@ class LiveEnvScanMixin:
         if stamped > 0 and yml_p and os.path.exists(yml_p):
             self._sync_nav2_live_map_async(yml_p, force=True)
 
-    def _commit_bumper_stamp_unlocked(self, smap: dict, free: np.ndarray, struct_mask: np.ndarray, log_prefix: str) -> bool:
-        self._env_dirty = True
-        self._live_plan_map_ver = -1
-        if getattr(self, "_env_interior_clearable", None) is not None:
-            new_added, new_cleared = self._compute_live_env_masks(free)
-        else:
-            new_added, new_cleared = (~struct_mask) & free & (self._env_log_odds >= 2.2), getattr(self, "_env_cleared_mask", None)
-        changed_add = self._env_added_mask is None or int(np.sum(new_added != self._env_added_mask)) >= 1
-        changed_clr = new_cleared is not None and (self._env_cleared_mask is None or int(np.sum(new_cleared != self._env_cleared_mask)) >= 1)
-        if not (changed_add or changed_clr):
-            return False
+    def _save_bumper_stamp_masks(self, smap, new_added, new_cleared, log_prefix: str) -> bool:
         prev_add, prev_clr = self._env_added_mask, getattr(self, "_env_cleared_mask", None)
         self._env_added_mask = new_added
         if new_cleared is not None:
@@ -375,10 +356,17 @@ class LiveEnvScanMixin:
         self._live_env_added_cells = int(np.sum(new_added))
         if new_cleared is not None:
             self._live_env_cleared_cells = int(np.sum(new_cleared))
-        self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
-        self._env_last_save_ts = time.monotonic()
+        self._live_env_version, self._env_last_save_ts = int(getattr(self, "_live_env_version", 0)) + 1, time.monotonic()
         self.get_logger().info(f"{log_prefix} v{self._live_env_version}: +{self._live_env_added_cells} occ cells")
         return True
+
+    def _commit_bumper_stamp_unlocked(self, smap: dict, free: np.ndarray, struct_mask: np.ndarray, log_prefix: str) -> bool:
+        self._env_dirty, self._live_plan_map_ver = True, -1
+        has_ic = getattr(self, "_env_interior_clearable", None) is not None
+        new_added, new_cleared = self._compute_live_env_masks(free) if has_ic else ((~struct_mask) & free & (self._env_log_odds >= 2.2), getattr(self, "_env_cleared_mask", None))
+        ch_add = self._env_added_mask is None or int(np.sum(new_added != self._env_added_mask)) >= 1
+        ch_clr = new_cleared is not None and (self._env_cleared_mask is None or int(np.sum(new_cleared != self._env_cleared_mask)) >= 1)
+        return self._save_bumper_stamp_masks(smap, new_added, new_cleared, log_prefix) if (ch_add or ch_clr) else False
 
     def _stamp_live_env_obstacle(self, pts: list) -> bool:
         """Stamp confirmed recurring bumper obstacle points into the live furniture overlay."""

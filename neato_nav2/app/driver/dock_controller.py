@@ -309,28 +309,27 @@ class DockControllerMixin:
         self._steer_dock_backup_loop(lat_off, use_side_wall, eff_target, timeout_s=35.0)
         return self._eval_dock_backup_result(attempt_num, has_more, odom_before)
 
-    def _lidar_dock_servo(self) -> tuple:
-        use_side_wall = self.dock_wall_target > 0.0
-        lateral_offsets = (0.0, -0.04, 0.04)
-        attempts_used = 0
-        if self._dock_aborted():
-            return False, attempts_used
-        self._stationary_pose_fix(label="dock_pre", wait_timeout=5.5)
-        if self._dock_aborted():
-            return False, attempts_used
+    def _run_dock_servo_offsets(self, use_side_wall: bool):
+        lateral_offsets, attempts_used = (0.0, -0.04, 0.04), 0
         for attempt, lat_off in enumerate(lateral_offsets):
             if self._dock_aborted():
                 return False, attempts_used
             attempts_used = attempt + 1
             out = self._run_dock_servo_attempt(attempts_used, lat_off, use_side_wall, attempt < len(lateral_offsets) - 1)
-            if out == "docked":
-                return True, attempts_used
-            if out == "fail":
-                return False, attempts_used
+            if out in ("docked", "fail"):
+                return (out == "docked"), attempts_used
         docked = bool(self.ext_pwr == 1 or self.dock_result == "DOCKED")
         if not docked and getattr(self, "sock", None) is not None:
             self._send_line("#STOP_WHEELS")
         return docked, attempts_used
+
+    def _lidar_dock_servo(self) -> tuple:
+        if self._dock_aborted():
+            return False, 0
+        self._stationary_pose_fix(label="dock_pre", wait_timeout=5.5)
+        if self._dock_aborted():
+            return False, 0
+        return self._run_dock_servo_offsets(self.dock_wall_target > 0.0)
 
     def _in_dock_staging(self, pre_m) -> bool:
         return (

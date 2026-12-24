@@ -187,9 +187,12 @@ class OdometryTfMixin:
             pass
         self.publish_status()
 
+    def _is_tf_nav_or_2cm_mapping(self) -> bool:
+        return self.mode == "nav" or (self.mode == "mapping" and getattr(self, "_remap_2cm", None) is not None)
+
     def tf_sync_and_idle_tick(self):
         active_conn = self.engaged or self.passive_mapping
-        if self.mode == "nav" or (self.mode == "mapping" and getattr(self, "_remap_2cm", None) is not None):
+        if self._is_tf_nav_or_2cm_mapping():
             self._init_pose_sent = True
             self._update_amcl_from_tf()
             with self._tf_lock:

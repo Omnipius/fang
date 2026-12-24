@@ -154,26 +154,33 @@ class Remap2cmBuilder:
             return rx, ry, rth
         return self._search_bounded_2cm(rx, ry, rth, lx_r, ly_r)
 
+    def _score_pose_2cm(self, rx: float, ry: float, px: np.ndarray, py: np.ndarray) -> float:
+        cols = np.rint((rx + px - self.ox) * self.inv_res).astype(np.int32)
+        rows = (self.h - 1) - np.rint((ry + py - self.oy) * self.inv_res).astype(np.int32)
+        inb = (rows >= 0) & (rows < self.h) & (cols >= 0) & (cols < self.w)
+        return float(np.sum(np.clip(self.log_odds[rows[inb], cols[inb]], 0.0, 4.0))) if np.any(inb) else 0.0
+
+    def _search_yaw_slice(self, rx: float, ry: float, ty: float, lx_r: np.ndarray, ly_r: np.ndarray, deltas: list, is_zero_yaw: bool):
+        ca, sa = math.cos(ty), math.sin(ty)
+        px, py = ca * lx_r - sa * ly_r, sa * lx_r + ca * ly_r
+        best_sc, base_sc, best_pose = -1.0, 0.0, (rx, ry, ty)
+        for dx, dy in deltas:
+            sc = self._score_pose_2cm(rx + dx, ry + dy, px, py)
+            if is_zero_yaw and dx == 0.0 and dy == 0.0:
+                base_sc = sc
+            if sc > best_sc:
+                best_sc, best_pose = sc, (rx + dx, ry + dy, ty)
+        return best_sc, base_sc, best_pose
+
     def _search_bounded_2cm(self, rx: float, ry: float, rth: float, lx_r: np.ndarray, ly_r: np.ndarray) -> tuple:
-        best_sc = -1.0
-        base_sc = 0.0
-        best_pose = (rx, ry, rth)
+        step = self.res
+        deltas = [(a, b) for a in (-step, 0.0, step) for b in (-step, 0.0, step)]
+        best_sc, base_sc, best_pose = -1.0, 0.0, (rx, ry, rth)
         for dyaw_d in (-1.0, 0.0, 1.0):
-            ty = rth + math.radians(dyaw_d)
-            ca, sa = math.cos(ty), math.sin(ty)
-            px = ca * lx_r - sa * ly_r
-            py = sa * lx_r + ca * ly_r
-            step = self.res
-            for dx in (-step, 0.0, step):
-                for dy in (-step, 0.0, step):
-                    cols = np.rint((rx + dx + px - self.ox) * self.inv_res).astype(np.int32)
-                    rows = (self.h - 1) - np.rint((ry + dy + py - self.oy) * self.inv_res).astype(np.int32)
-                    inb = (rows >= 0) & (rows < self.h) & (cols >= 0) & (cols < self.w)
-                    sc = float(np.sum(np.clip(self.log_odds[rows[inb], cols[inb]], 0.0, 4.0))) if np.any(inb) else 0.0
-                    if dx == 0.0 and dy == 0.0 and dyaw_d == 0.0:
-                        base_sc = sc
-                    if sc > best_sc:
-                        best_sc, best_pose = sc, (rx + dx, ry + dy, ty)
+            sc, bsc, pose = self._search_yaw_slice(rx, ry, rth + math.radians(dyaw_d), lx_r, ly_r, deltas, dyaw_d == 0.0)
+            base_sc = bsc if dyaw_d == 0.0 else base_sc
+            if sc > best_sc:
+                best_sc, best_pose = sc, pose
         return best_pose if (best_sc >= base_sc + 0.5) else (rx, ry, rth)
 
     def _apply_hits(self, tx: float, ty: float, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray):
@@ -332,39 +339,33 @@ class Remap2cmBuilder:
             self._integrate_deskewed_unlocked(float(rx), float(ry), float(rth), lx_r, ly_r, laser_x, laser_y, td_reaches, td_cs, td_ss)
             return True
 
-    def integrate_scan(
-        self, smap: dict, ranges: list, rx: float, ry: float, rth: float,
-        laser_x: float = -0.0929, laser_y: float = -0.0007,
-        tilt_dropped=None, clear_reach=None,
-    ) -> bool:
+    def _integrate_polar_unlocked(self, smap, rx: float, ry: float, rth: float, rs: np.ndarray, degs_v: np.ndarray, laser_x: float, laser_y: float, td_reaches, td_cs, td_ss):
+        px, py, pth = (rx, ry, rth) if smap is None else self._polish_pose_2cm(rx, ry, rth, rs, degs_v, laser_x, laser_y)
+        self._stamp_visited(px, py)
+        ca, sa = math.cos(pth), math.sin(pth)
+        tx, ty = px + ca * laser_x - sa * laser_y, py + sa * laser_x + ca * laser_y
+        angs = pth + np.radians(degs_v).astype(np.float32)
+        cs, ss = np.cos(angs), np.sin(angs)
+        if rs.size > 0:
+            self._carve_rays(tx, ty, np.maximum(0.14, rs - 0.03), cs, ss)
+            self._apply_hits(tx, ty, rs, cs, ss)
+        if td_reaches.size > 0:
+            self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True)
+        np.clip(self.log_odds, -5.0, 8.0, out=self.log_odds)
+        self.scan_count += 1
+
+    def integrate_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, laser_x: float = -0.0929, laser_y: float = -0.0007, tilt_dropped=None, clear_reach=None) -> bool:
         if ranges is None or len(ranges) < 360:
             return False
-        degs = np.arange(360, dtype=np.int32)
-        r_arr = np.asarray(ranges[:360], dtype=np.float32)
+        degs, r_arr = np.arange(360, dtype=np.int32), np.asarray(ranges[:360], dtype=np.float32)
         valid = np.isfinite(r_arr) & (r_arr >= 0.16) & (r_arr <= 3.80)
         td_reaches, td_cs, td_ss = self._tilt_clear_arrays(degs, rth, tilt_dropped, clear_reach)
         if int(np.sum(valid)) < 12 and td_reaches.size < 4:
             return False
         with self.lock:
-            init_ok = self.ensure_dynamic_bounds(float(rx), float(ry)) if smap is None else self.ensure_initialized(smap)
-            if not init_ok:
+            if not (self.ensure_dynamic_bounds(float(rx), float(ry)) if smap is None else self.ensure_initialized(smap)):
                 return False
-            rs = r_arr[valid]
-            degs_v = degs[valid]
-            px, py, pth = (float(rx), float(ry), float(rth)) if smap is None else self._polish_pose_2cm(float(rx), float(ry), float(rth), rs, degs_v, laser_x, laser_y)
-            self._stamp_visited(px, py)
-            ca, sa = math.cos(pth), math.sin(pth)
-            tx = px + ca * laser_x - sa * laser_y
-            ty = py + sa * laser_x + ca * laser_y
-            angs = pth + np.radians(degs_v).astype(np.float32)
-            cs, ss = np.cos(angs), np.sin(angs)
-            if rs.size > 0:
-                self._carve_rays(tx, ty, np.maximum(0.14, rs - 0.03), cs, ss)
-                self._apply_hits(tx, ty, rs, cs, ss)
-            if td_reaches.size > 0:
-                self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True)
-            np.clip(self.log_odds, -5.0, 8.0, out=self.log_odds)
-            self.scan_count += 1
+            self._integrate_polar_unlocked(smap, float(rx), float(ry), float(rth), r_arr[valid], degs[valid], laser_x, laser_y, td_reaches, td_cs, td_ss)
             return True
 
     @staticmethod

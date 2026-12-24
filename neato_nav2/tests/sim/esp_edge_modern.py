@@ -22,15 +22,21 @@ def _peel_guard_default(gap_m: float, w_wall: float, vt: float, wt: float, param
     return vt_out, wt_out
 
 
+def _peel_suppress_guard(gap_m: float, gap_err: float, w_wall: float, vt: float, wt: float, params: dict) -> tuple:
+    if gap_err < 0.0 and gap_m < 0.010:
+        return (min(vt, 0.095) if gap_m < params["close_slow"] else vt), max(wt, w_wall)
+    return vt, wt
+
+
 def _apply_peel_guard(fit: dict, gap_m: float, gap_err: float, w_wall: float, vt: float, wt: float, params: dict) -> tuple:
     base_w = wt if params["suppress"] else w_wall
-    if fit["fr_intrude"] or fit["fr_step_ahead"]:
-        return (min(vt, 0.075), max(base_w, params["w_intr"])) if fit["fr_intrude"] else (min(vt, 0.080), max(base_w, params["w_step"]))
+    if fit["fr_intrude"]:
+        return min(vt, 0.075), max(base_w, params["w_intr"])
+    if fit["fr_step_ahead"]:
+        return min(vt, 0.080), max(base_w, params["w_step"])
     if gap_m < params["close_peel"]:
         return min(vt, 0.08), max(base_w, params["peel_w"])
-    if not params["suppress"]:
-        return _peel_guard_default(gap_m, w_wall, vt, wt, params)
-    return ((min(vt, 0.095) if gap_m < params["close_slow"] else vt), max(wt, w_wall)) if (gap_err < 0.0 and gap_m < 0.010) else (vt, wt)
+    return _peel_suppress_guard(gap_m, gap_err, w_wall, vt, wt, params) if params["suppress"] else _peel_guard_default(gap_m, w_wall, vt, wt, params)
 
 
 def _corner_psi_des(esp, fit: dict, gap_m: float, along_rem: float, use_cushion: bool) -> float:
@@ -86,13 +92,16 @@ def _update_trim(esp, fit: dict, gap_m: float, gap_err: float, target_gap: float
         esp.edge_psi_trim *= 0.60
 
 
+def _psi_arc_ok(fit: dict, gap_m: float, eff_cg: float, use_cushion: bool) -> bool:
+    thr_g, thr_c = (0.024, 0.022) if use_cushion else (0.028, 0.026)
+    return (not fit["fr_step_ahead"]) and (not fit["fr_intrude"]) and gap_m > thr_g and eff_cg > thr_c
+
+
 def _psi_des_pos(esp, fit: dict, gap_m: float, gap_err: float, use_cushion: bool) -> tuple:
     eff_cg = min(fit["lds_center_gap_m"], gap_m) if fit["has_lds_wall"] else gap_m
     base_p = clamp(math.atan2((7.5 if use_cushion else 5.5) * gap_err, 1.0), 0.0, 0.28)
     psi_cap = math.asin(clamp((eff_cg - 0.008) / ((1.15 if use_cushion else 1.35) * float(esp.cfg.d_front_x)), 0.0, 0.22))
-    thr_g, thr_c = (0.024, 0.022) if use_cushion else (0.028, 0.026)
-    arc_ok = (not fit["fr_step_ahead"]) and (not fit["fr_intrude"]) and gap_m > thr_g and eff_cg > thr_c
-    psi_arc = ((0.80 if use_cushion else 0.75) * psi_cap) if arc_ok else 0.0
+    psi_arc = ((0.80 if use_cushion else 0.75) * psi_cap) if _psi_arc_ok(fit, gap_m, eff_cg, use_cushion) else 0.0
     return -min(max(base_p, psi_arc), psi_cap), psi_cap
 
 
@@ -123,21 +132,24 @@ def _update_graze_cushion(esp, use_cushion: bool, dt_e: float) -> bool:
     return graze
 
 
-def _straight_control(esp, fit: dict, ctx: dict, eff_psi: float, ir_valid: bool, vt: float, wt: float, opts: dict) -> tuple:
-    min_fusion, use_cushion, dt_e = opts["min_fusion"], opts["use_cushion"], opts["dt_e"]
-    lds_valid = fit["has_lds_wall"] and fit["lds_center_gap_m"] <= 0.22
-    if not (ir_valid or lds_valid):
-        return _no_sensor_fallback(esp, fit, vt, wt, 0.26, 0.24)
+def _fused_smoothed_gap(esp, fit: dict, ir_valid: bool, lds_valid: bool, min_fusion: bool) -> float:
     ir_gap = max(0.0, (esp.wall_sensor_mm - esp.cfg.ir_zero_mm) * 0.001)
     raw_gap = _fuse_gap(ir_valid, ir_gap, lds_valid, fit["lds_center_gap_m"], min_fusion)
     gap_m = (0.55 * raw_gap + 0.45 * esp.prev_edge_gap_m) if esp.prev_edge_gap_m >= 0.0 else raw_gap
     esp.prev_edge_gap_m = gap_m
+    return gap_m
+
+
+def _straight_control(esp, fit: dict, ctx: dict, eff_psi: float, ir_valid: bool, vt: float, wt: float, opts: dict) -> tuple:
+    use_cushion, lds_valid = opts["use_cushion"], fit["has_lds_wall"] and fit["lds_center_gap_m"] <= 0.22
+    if not (ir_valid or lds_valid):
+        return _no_sensor_fallback(esp, fit, vt, wt, 0.26, 0.24)
+    gap_m = _fused_smoothed_gap(esp, fit, ir_valid, lds_valid, opts["min_fusion"])
     target_gap = 0.011 + (esp.edge_graze_cushion_m if use_cushion else 0.0)
     gap_err = _deadband(gap_m - target_gap, 0.0010)
     psi_des, psi_cap = _psi_des_straight(esp, fit, gap_m, gap_err, use_cushion)
     no_lds = esp.has_lds and not fit["has_lds_wall"]
-    blocked = opts["graze"] or no_lds or fit["fr_intrude"] or fit["fr_step_ahead"]
-    _update_trim(esp, fit, gap_m, gap_err, target_gap, dt_e, blocked)
+    _update_trim(esp, fit, gap_m, gap_err, target_gap, opts["dt_e"], opts["graze"] or no_lds or fit["fr_intrude"] or fit["fr_step_ahead"])
     w_wall = _straight_wall_omega(fit, gap_m, psi_des, psi_cap, esp.edge_psi_trim, eff_psi, use_cushion)
     params = {"suppress": no_lds, "w_intr": 0.26, "w_step": 0.24, "peel_w": 0.14, "close_peel": 0.007, "close_slow": 0.010, "cte": ctx["cte"]}
     vt, wt = _apply_peel_guard(fit, gap_m, gap_err, w_wall, vt, wt, params)

@@ -127,6 +127,12 @@ def _hk_pair_dists(clean_bv: list, safe_nav: np.ndarray, cache: dict, roi: tuple
     return d_pair
 
 
+def _hk_exit_table(clean_bv: list, dm_e, h: int, w: int, exit_rc) -> list:
+    if dm_e is None:
+        return [[0.0] * len(clean_bv[i]) for i in range(len(clean_bv))]
+    return [[_ep_dist(dm_e, h, w, v[0][-1][-1], exit_rc) for v in clean_bv[i]] for i in range(len(clean_bv))]
+
+
 def _hk_multi_tables(clean_bv: list, safe_nav: np.ndarray, start_rc: tuple, exit_rc, roi: tuple, res: float) -> tuple:
     h, w, m = safe_nav.shape[0], safe_nav.shape[1], len(clean_bv)
     raw_t = _block_targets(clean_bv, safe_nav)
@@ -134,10 +140,9 @@ def _hk_multi_tables(clean_bv: list, safe_nav: np.ndarray, start_rc: tuple, exit
     targets = {p for p in raw_t if math.isfinite(float(dm_s[p]))} if raw_t else None
     dm_e = _sub_dmap(safe_nav, exit_rc, roi, targets, res=res) if exit_rc is not None else None
     d_st = [[_ep_dist(dm_s, h, w, v[0][0][0], start_rc) for v in clean_bv[i]] for i in range(m)]
-    d_ex = [[(_ep_dist(dm_e, h, w, v[0][-1][-1], exit_rc) if dm_e is not None else 0.0) for v in clean_bv[i]] for i in range(m)]
+    d_ex = _hk_exit_table(clean_bv, dm_e, h, w, exit_rc)
     cache = {(int(round(start_rc[0])), int(round(start_rc[1]))): dm_s}
-    d_pair = _hk_pair_dists(clean_bv, safe_nav, cache, roi, targets, res)
-    return d_st, d_ex, d_pair
+    return d_st, d_ex, _hk_pair_dists(clean_bv, safe_nav, cache, roi, targets, res)
 
 
 def _hk_multi_relax_node(dp: list, par: list, mask: int, i: int, vi: int, m: int, clean_bv: list, d_pair: dict) -> None:
@@ -205,23 +210,21 @@ def _hk_multi_relax_mask(dp: list, par: list, mask: int, m: int, clean_bv: list,
                 _hk_multi_relax_node(dp, par, mask, i, vi, m, clean_bv, d_pair)
 
 
+def _all_dp_indices(counts: list) -> list:
+    return [(i, vi) for i, cnt in enumerate(counts) for vi in range(cnt)]
+
+
 def _solve_hk_multi_dp(clean_bv: list, d_st: list, d_ex: list, d_pair: dict) -> tuple:
-    m = len(clean_bv)
-    size = 1 << m
+    m, size = len(clean_bv), 1 << len(clean_bv)
     dp = [[[1e18] * len(clean_bv[i]) for i in range(m)] for _ in range(size)]
     par = [[[None] * len(clean_bv[i]) for i in range(m)] for _ in range(size)]
-    for i in range(m):
-        for vi, (_, intra, _) in enumerate(clean_bv[i]):
-            dp[1 << i][i][vi] = d_st[i][vi] + intra
+    for i, vi in _all_dp_indices([len(b) for b in clean_bv]):
+        dp[1 << i][i][vi] = d_st[i][vi] + clean_bv[i][vi][1]
     for mask in range(1, size):
         _hk_multi_relax_mask(dp, par, mask, m, clean_bv, d_pair)
     full = size - 1
-    best_i, best_v = min(
-        ((i, vi) for i in range(m) for vi in range(len(clean_bv[i]))),
-        key=lambda iv: dp[full][iv[0]][iv[1]] + d_ex[iv[0]][iv[1]],
-    )
-    seq = _hk_multi_reconstruct(par, full, best_i, best_v)
-    return seq, dp[full][best_i][best_v]
+    best_i, best_v = min(_all_dp_indices([len(b) for b in clean_bv]), key=lambda iv: dp[full][iv[0]][iv[1]] + d_ex[iv[0]][iv[1]])
+    return _hk_multi_reconstruct(par, full, best_i, best_v), dp[full][best_i][best_v]
 
 
 def order_blocks_hk_multi(block_variants: list, safe_nav: np.ndarray, start_rc: tuple, exit_rc, roi: tuple, res: float) -> tuple:
@@ -413,22 +416,17 @@ def _floop_targets(loop_cands: list, edge_safe: np.ndarray):
 
 
 def _solve_floop_dp(loop_cands: list, dm_st, edge_safe: np.ndarray, z_roi: tuple, targets, cur_rc: tuple, res: float, dist_fn) -> list:
-    h, w = edge_safe.shape
-    m = len(loop_cands)
-    size = 1 << m
+    h, w, m = edge_safe.shape[0], edge_safe.shape[1], len(loop_cands)
+    size, idxs = 1 << m, _all_dp_indices([len(c[1]) for c in loop_cands])
     dp = [[[(1e18, 1e18)] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
     par = [[[None] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
-    for i in range(m):
-        for vi, (_, _, pt) in enumerate(loop_cands[i][1]):
-            dp[1 << i][i][vi] = (dist_fn(dm_st, pt, cur_rc, h, w), 0.0)
+    for i, vi in idxs:
+        dp[1 << i][i][vi] = (dist_fn(dm_st, loop_cands[i][1][vi][2], cur_rc, h, w), 0.0)
     dm_cache = {}
     for mask in range(1, size):
         _hk_floop_relax_mask(dp, par, mask, loop_cands, dm_cache, edge_safe, z_roi, targets, res, dist_fn)
     full = size - 1
-    best_i, best_v = min(
-        ((i, vi) for i in range(m) for vi in range(len(loop_cands[i][1]))),
-        key=lambda iv: (round(dp[full][iv[0]][iv[1]][0], 6), round(dp[full][iv[0]][iv[1]][1], 6)),
-    )
+    best_i, best_v = min(idxs, key=lambda iv: (round(dp[full][iv[0]][iv[1]][0], 6), round(dp[full][iv[0]][iv[1]][1], 6)))
     return _hk_multi_reconstruct(par, full, best_i, best_v)
 
 

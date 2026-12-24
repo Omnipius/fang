@@ -36,17 +36,21 @@ def _make_suppressed_rejoin_driver():
     return drv
 
 
+def _mark_rejoin_pose(drv, flags: dict, key: str, pose: list):
+    if not flags[key]:
+        flags[key], drv.amcl_pose = True, pose
+
+
 def _advance_rejoin_state(drv, sent: list, elapsed: float, flags: dict):
     drv._last_telem_ts = time.monotonic()
-    if len(sent) == 1 and not flags["moved"]:
-        flags["moved"] = True
-        drv.amcl_pose = [0.70, 18.60, -1.57]
-    if len(sent) == 2 and elapsed >= 3.0:
+    n = len(sent)
+    if n == 1:
+        _mark_rejoin_pose(drv, flags, "moved", [0.70, 18.60, -1.57])
+    elif n == 2 and elapsed >= 3.0:
         drv._last_scan_ts += 1.0
-    if len(sent) == 3 and not flags["cleared"] and elapsed >= 6.0:
-        flags["cleared"] = True
-        drv.amcl_pose = [0.70, 17.70, -1.57]
-    if len(sent) >= 4 and elapsed >= 8.0:
+    elif n == 3 and elapsed >= 6.0:
+        _mark_rejoin_pose(drv, flags, "cleared", [0.70, 17.70, -1.57])
+    elif n >= 4 and elapsed >= 8.0:
         drv.reached_ev.set()
 
 

@@ -120,9 +120,13 @@ class ChamferTiersMixin:
                 return None
         return res2
 
+    @staticmethod
+    def _need_wide_tier(allow_wide: bool, raw_cur_err: float, t1_accept: bool, t1_well: bool, cur_well: bool) -> bool:
+        return bool(allow_wide and raw_cur_err > 0.085 and not (t1_accept and (t1_well or cur_well)))
+
     @classmethod
     def _try_recovery_tiers(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, allow_full_yaw, allow_global, laser_x, laser_y, t1_res, t1_accept, t1_raw, t1_well, cur_well, aux=None):
-        if allow_wide and raw_cur_err > 0.085 and not (t1_accept and (t1_well or cur_well)):
+        if cls._need_wide_tier(allow_wide, raw_cur_err, t1_accept, t1_well, cur_well):
             res2 = cls._try_tier2_wide(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, cur_trim, cur_inlier, laser_x, laser_y, t1_accept, t1_raw, aux=aux)
             if res2 is not None:
                 return res2

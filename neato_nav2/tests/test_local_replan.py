@@ -95,29 +95,28 @@ class TestLocalReplan(unittest.TestCase):
             res = patch_edge_ring_local(ring, ei=0, pose_xy=(0.5, 1.5), zone_poly=poly, meta=meta, map_pgm=bp, live_env_pgm=lp, zid="lr", zname="Living Room")
             self.assertIsNone(res)
 
+    def _assert_no_wp_in_rect(self, wps: list, x0: float, y0: float, x1: float, y1: float):
+        for wp in wps:
+            if wp.get("action") == "drive":
+                self.assertFalse(x0 <= wp["x"] <= x1 and y0 <= wp["y"] <= y1, f"Stripe wp hits obstacle: {wp}")
+
     def test_stripes_blocked_leaves_unaffected_runs_verbatim_and_clips_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bp, lp, base, live, meta, poly = _make_room(tmp, h=100, w=140, res=0.05)
+            bp, lp, _base, live, meta, poly = _make_room(tmp, h=100, w=140, res=0.05)
             _paint_world_rect(live, meta, 3.0, 1.25, 3.8, 1.75, 0)
             _save_pgm(lp, live)
             r0 = _line_wps(0.6, 0.8, 6.0, 0.8, n=10, phase="stripe", run_id=0)
             r1 = _line_wps(6.0, 1.5, 0.6, 1.5, n=10, phase="stripe", run_id=1)
             r2 = _line_wps(0.6, 3.8, 6.0, 3.8, n=10, phase="stripe", run_id=2)
-            stripes = r0 + r1 + r2
-            res = patch_stripes_local(stripes, 0, (0.6, 0.8), poly, 0.0, 0.25, meta, bp, lp, zid="lr", zname="Living Room", blocked=True)
+            res = patch_stripes_local(r0 + r1 + r2, 0, (0.6, 0.8), poly, 0.0, 0.25, meta, bp, lp, zid="lr", zname="Living Room", blocked=True)
             self.assertIsNotNone(res)
             new_rem, info = res
-            self.assertEqual(info["mode"], "blocked")
-            self.assertEqual(info["affected_runs"], 1)
-            self.assertEqual(info["kept_runs"], 2)
+            self.assertEqual((info["mode"], info["affected_runs"], info["kept_runs"]), ("blocked", 1, 2))
             r0_out = [w for w in new_rem if w.get("run_id") == 0]
             r2_out = [w for w in new_rem if w.get("run_id") == 2]
-            self.assertEqual(len(r0_out), len(r0))
-            self.assertEqual(len(r2_out), len(r2))
+            self.assertEqual((len(r0_out), len(r2_out)), (len(r0), len(r2)))
             self.assertEqual([(w["x"], w["y"]) for w in r2_out], [(w["x"], w["y"]) for w in r2])
-            for wp in new_rem:
-                if wp.get("action") == "drive":
-                    self.assertFalse(3.0 <= wp["x"] <= 3.8 and 1.25 <= wp["y"] <= 1.75, f"Stripe wp hits obstacle: {wp}")
+            self._assert_no_wp_in_rect(new_rem, 3.0, 1.25, 3.8, 1.75)
 
     def test_stripes_blocked_bridges_small_leg_obstacle(self):
         with tempfile.TemporaryDirectory() as tmp:

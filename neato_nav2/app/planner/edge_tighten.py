@@ -47,30 +47,33 @@ def compute_divider_inset_mask(
     return out, div_band
 
 
+def _farthest_perp_idx(pts: list, lo: int, hi: int) -> tuple:
+    a, b = pts[lo], pts[hi]
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    best_d, best_i = -1.0, lo
+    for i in range(lo + 1, hi):
+        px, py = pts[i]
+        d = abs((px - a[0]) * dy - (py - a[1]) * dx) / length if length > 1e-9 else math.hypot(px - a[0], py - a[1])
+        if d > best_d:
+            best_d, best_i = d, i
+    return best_d, best_i
+
+
 def _dp_open(pts: list, eps: float) -> list:
     n = len(pts)
     if n <= 2:
         return list(pts)
-    keep = [False] * n
+    keep, stack = [False] * n, [(0, n - 1)]
     keep[0] = keep[-1] = True
-    stack = [(0, n - 1)]
     while stack:
         lo, hi = stack.pop()
         if hi - lo <= 1:
             continue
-        a, b = pts[lo], pts[hi]
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        length = math.hypot(dx, dy)
-        best_d, best_i = -1.0, lo
-        for i in range(lo + 1, hi):
-            px, py = pts[i]
-            d = abs((px - a[0]) * dy - (py - a[1]) * dx) / length if length > 1e-9 else math.hypot(px - a[0], py - a[1])
-            if d > best_d:
-                best_d, best_i = d, i
+        best_d, best_i = _farthest_perp_idx(pts, lo, hi)
         if best_d > eps:
             keep[best_i] = True
-            stack.append((lo, best_i))
-            stack.append((best_i, hi))
+            stack.extend(((lo, best_i), (best_i, hi)))
     return [pts[i] for i in range(n) if keep[i]]
 
 

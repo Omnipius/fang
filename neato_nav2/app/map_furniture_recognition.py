@@ -159,15 +159,16 @@ def _check_rect4(quad: list, nav_arr: np.ndarray, active_nodes: list, res: float
     return (score, "rect4", pts, None, w_len, l_len, ang, corners, list(corners))
 
 
+def _quad_nbrs(quad_pool: list, a: dict, res: float) -> list:
+    return [b for b in quad_pool if b["i"] > a["i"] and 0.22 <= math.hypot(b["y"] - a["y"], b["x"] - a["x"]) * res <= 1.85]
+
+
 def _collect_rect4_cands(active: list, nav_arr: np.ndarray, res: float) -> list:
     quad_pool = [n for n in active if not (n["d"] == 1 and n["n"] < 2)]
     cands = []
     for a in quad_pool:
-        nbrs = [b for b in quad_pool if b["i"] > a["i"] and 0.22 <= math.hypot(b["y"] - a["y"], b["x"] - a["x"]) * res <= 1.85]
-        for b, c, d in combinations(nbrs, 3):
-            item = _check_rect4([a, b, c, d], nav_arr, active, res)
-            if item is not None:
-                cands.append(item)
+        items = (_check_rect4([a, b, c, d], nav_arr, active, res) for b, c, d in combinations(_quad_nbrs(quad_pool, a, res), 3))
+        cands.extend(it for it in items if it is not None)
     return cands
 
 
@@ -203,33 +204,37 @@ def _on_wall_boundary(nav_free: np.ndarray, iy: int, ix: int, res: float) -> boo
     return bool(np.any(patch) and np.any(~patch))
 
 
+def _is_weak_wall_pt(p: dict) -> bool:
+    return p["d"] == 1 and p["n"] < 2
+
+
 def _triple_support_ok(pts: tuple) -> bool:
-    if any(p["d"] == 1 and p["n"] < 2 for p in pts):
-        return False
-    return sum(1 for p in pts if p["d"] >= 2) >= 2 and sum(1 for p in pts if p["d"] >= 3 or p["n"] >= 4) >= 2
+    return (
+        not any(_is_weak_wall_pt(p) for p in pts)
+        and sum(p["d"] >= 2 for p in pts) >= 2
+        and sum((p["d"] >= 3 or p["n"] >= 4) for p in pts) >= 2
+    )
 
 
 def _triple_edges_clear(edges: tuple, excl: set, nav_arr: np.ndarray, rem: list, res: float) -> bool:
     return all(_seg_clear(nav_arr, u, v) and not _edge_has_interior_node(u, v, excl, rem, res) for u, v in edges)
 
 
+def _rect3_score(pts: tuple, l1: float, l2: float, ang_err: float) -> float:
+    return ang_err + 3.5 * sum(1 for p in pts if p["n"] == 1) + 1.5 * (l1 * l2) + 4.0 * sum(1 for p in pts if p["d"] == 1)
+
+
 def _check_rect3(a: dict, b: dict, c: dict, nav_arr: np.ndarray, nav_free: np.ndarray, rem: list, res: float):
     if not _triple_support_ok((a, b, c)):
         return None
-    l1 = math.hypot(a["y"] - b["y"], a["x"] - b["x"]) * res
-    l2 = math.hypot(c["y"] - b["y"], c["x"] - b["x"]) * res
+    l1, l2 = math.hypot(a["y"] - b["y"], a["x"] - b["x"]) * res, math.hypot(c["y"] - b["y"], c["x"] - b["x"]) * res
     ang_err = abs(_corner_angle_deg(a, b, c) - 90.0)
-    if max(l1, l2) / min(l1, l2) > 2.6 or ang_err > 8.0:
-        return None
-    dy, dx = a["y"] + c["y"] - b["y"], a["x"] + c["x"] - b["x"]
-    if not _on_wall_boundary(nav_free, int(round(dy)), int(round(dx)), res):
+    if max(l1, l2) / min(l1, l2) > 2.6 or ang_err > 8.0 or not _on_wall_boundary(nav_free, int(round(a["y"] + c["y"] - b["y"])), int(round(a["x"] + c["x"] - b["x"])), res):
         return None
     if not _triple_edges_clear(((a, b), (b, c)), {a["i"], b["i"], c["i"]}, nav_arr, rem, res):
         return None
-    n_weak = sum(1 for p in (a, b, c) if p["n"] == 1)
-    wall_pen = 4.0 * sum(1 for p in (a, b, c) if p["d"] == 1)
     corners, inf_d, lu, lv, ang = fit_exact_rect3(a, b, c, res)
-    return (ang_err + 3.5 * n_weak + 1.5 * (l1 * l2) + wall_pen, "rect3", [a, b, c], inf_d, lu, lv, ang, list(corners) + [inf_d], corners)
+    return (_rect3_score((a, b, c), l1, l2, ang_err), "rect3", [a, b, c], inf_d, lu, lv, ang, list(corners) + [inf_d], corners)
 
 
 def _detect_rect3(cand_nodes: list, nav_arr: np.ndarray, nav_free: np.ndarray, res: float, used: set) -> list:

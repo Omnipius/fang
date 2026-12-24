@@ -119,6 +119,12 @@ class VirtualSlugoHarness:
             "err": res["best_err"],
         })
 
+    def _maybe_save_env_from_chamfer(self, res: dict, ranges: list):
+        if self.cfg.save_live_env and res.get("ok") and abs(self.plant.vth) < 0.12:
+            uerr = float(res.get("best_err", 9.9) if res.get("accept") else res.get("cur_err", 9.9))
+            if uerr < 0.085:
+                self.drv._update_live_env_from_scan(self.world.smap, ranges, *self.drv.amcl_pose, force_save=True)
+
     def _run_chamfer_and_env(self, ranges: list, moving: bool, save_env: bool):
         cur_x, cur_y, cur_yaw = self.drv.amcl_pose
         allow_rec = abs(self.plant.vth) < 0.12 and (self.plant.t_s - self.drv._last_reseed_ts) >= 2.0
@@ -129,10 +135,8 @@ class VirtualSlugoHarness:
         )
         if res.get("ok") and res.get("accept"):
             self._apply_chamfer_fix(res, cur_x, cur_y, cur_yaw, moving)
-        if self.cfg.save_live_env and save_env and res.get("ok") and abs(self.plant.vth) < 0.12:
-            uerr = float(res.get("best_err", 9.9) if res.get("accept") else res.get("cur_err", 9.9))
-            if uerr < 0.085:
-                self.drv._update_live_env_from_scan(self.world.smap, ranges, *self.drv.amcl_pose, force_save=True)
+        if save_env:
+            self._maybe_save_env_from_chamfer(res, ranges)
 
     def _deliver_scan_and_localize(self, force: bool = False, save_env: bool = True):
         moving = abs(self.plant.vx) > 0.02 or abs(self.plant.vth) > 0.02
@@ -312,6 +316,9 @@ class VirtualSlugoHarness:
             return (twx - seg_d * math.cos(twyaw), twy - seg_d * math.sin(twyaw))
         return (float(prev_wp["x"]), float(prev_wp["y"]))
 
+    def _stripe_line_start(self, si: int, prev_act: str, prev_xy: tuple, wx: float, wy: float):
+        return None if (si <= 1 or prev_act == "rotate" or math.hypot(wx - prev_xy[0], wy - prev_xy[1]) < 0.25) else prev_xy
+
     def _run_stripes(self, stripes: list, zid: str):
         if not stripes:
             return
@@ -322,20 +329,21 @@ class VirtualSlugoHarness:
             if str(sw.get("action") or "drive") == "rotate":
                 self.rotate_to(float(sw["yaw"]), str(sw.get("phase") or "stripe_turn"), zid, (*prev_xy, *prev_xy), active_clean=True)
                 continue
-            wx, wy, wyaw = float(sw["x"]), float(sw["y"]), float(sw["yaw"])
-            prev_act = str(stripes[si - 1].get("action") or "drive")
-            line_s = None if (si <= 1 or prev_act == "rotate" or math.hypot(wx - prev_xy[0], wy - prev_xy[1]) < 0.25) else prev_xy
-            self.follow_goal((wx, wy), wyaw, False, "clean", "stripe", zid, (*prev_xy, wx, wy), line_start=line_s, active_clean=True)
+            wx, wy = float(sw["x"]), float(sw["y"])
+            line_s = self._stripe_line_start(si, str(stripes[si - 1].get("action") or "drive"), prev_xy, wx, wy)
+            self.follow_goal((wx, wy), float(sw["yaw"]), False, "clean", "stripe", zid, (*prev_xy, wx, wy), line_start=line_s, active_clean=True)
             prev_xy = (wx, wy)
+
+    @staticmethod
+    def _zone_edge_loops(zp: dict) -> list:
+        loops = [zp["edge_waypoints"]] if zp.get("edge_waypoints") else []
+        return loops + [fl for fl in zp.get("furniture_edge_waypoints") or [] if fl]
 
     def _run_zone_plan(self, zp: dict, zones: list, meta: dict):
         zid = str(zp.get("zone_id") or "")
-        zdef = [z for z in zones if z.get("id") == zid]
-        edge_loops = ([zp["edge_waypoints"]] if zp.get("edge_waypoints") else [])
-        edge_loops.extend(fl for fl in zp.get("furniture_edge_waypoints") or [] if fl)
-        for ring in edge_loops:
+        for ring in self._zone_edge_loops(zp):
             self._run_edge_ring(ring, zid)
-        replan_zone_stripes(self, zdef, meta, zp)
+        replan_zone_stripes(self, [z for z in zones if z.get("id") == zid], meta, zp)
         self._run_stripes(zp.get("stripe_waypoints") or [], zid)
 
     def run_mission(self, zones: list, start_xy: tuple = (0.25, 0.0), start_yaw: float = 0.0) -> dict:
@@ -358,30 +366,29 @@ def simulate_virtual_mission(zones: list, map_pgm: str, meta: dict, keepout_pgm:
         harness.cleanup()
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Virtual Slugo SITL Simulator")
-    ap.add_argument("--map", required=True)
-    ap.add_argument("--yaml", default="")
-    ap.add_argument("--keepout", default="")
-    ap.add_argument("--zones-json", required=True)
-    ap.add_argument("--zones", default="entryway")
-    ap.add_argument("--fw", default="alpha91", choices=["alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86", "alpha87", "alpha88", "alpha90", "alpha91"])
-    ap.add_argument("--legacy-proactive", action="store_true")
-    ap.add_argument("--door-offset", action="store_true")
-    ap.add_argument("--tree", action="store_true")
-    ap.add_argument("--start-x", type=float, default=0.25)
-    ap.add_argument("--start-y", type=float, default=0.0)
-    ap.add_argument("--out", required=True)
-    args = ap.parse_args()
-    meta = load_yaml_meta(args.yaml)
-    with open(args.zones_json, "r", encoding="utf-8") as zf:
+def _load_cli_zones(zones_json: str, zones_csv: str) -> list:
+    with open(zones_json, "r", encoding="utf-8") as zf:
         z_raw = json.load(zf)
     all_z = z_raw if isinstance(z_raw, list) else (z_raw.get("cleaning_zones") or z_raw.get("zones") or [])
-    zones = [next(z for z in all_z if z.get("id") == wid.strip()) for wid in args.zones.split(",") if wid.strip()]
-    extra_rects = ((0.40, -0.35, 1.18, -0.23, "entryway_front_door"),) if args.door_offset else ()
-    extra_circles = ((0.30, 16.50, 0.22, "christmas_tree_stand"),) if args.tree else ()
-    cfg = SimConfig(firmware_version=args.fw, driver_legacy_proactive=args.legacy_proactive, extra_rects=extra_rects, extra_circles=extra_circles)
-    res = simulate_virtual_mission(zones, args.map, meta, keepout_pgm=args.keepout, cfg=cfg, start_xy=(args.start_x, args.start_y), start_yaw=0.0)
+    return [next(z for z in all_z if z.get("id") == wid.strip()) for wid in zones_csv.split(",") if wid.strip()]
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Virtual Slugo SITL Simulator")
+    for flag, kw in (("--map", {"required": True}), ("--yaml", {"default": ""}), ("--keepout", {"default": ""}), ("--zones-json", {"required": True}), ("--zones", {"default": "entryway"}), ("--out", {"required": True})):
+        ap.add_argument(flag, **kw)
+    ap.add_argument("--fw", default="alpha91", choices=["alpha68", "alpha69", "alpha71", "alpha80", "alpha83", "alpha86", "alpha87", "alpha88", "alpha90", "alpha91"])
+    for flag in ("--legacy-proactive", "--door-offset", "--tree"):
+        ap.add_argument(flag, action="store_true")
+    ap.add_argument("--start-x", type=float, default=0.25)
+    ap.add_argument("--start-y", type=float, default=0.0)
+    args = ap.parse_args()
+    cfg = SimConfig(
+        firmware_version=args.fw, driver_legacy_proactive=args.legacy_proactive,
+        extra_rects=((0.40, -0.35, 1.18, -0.23, "entryway_front_door"),) if args.door_offset else (),
+        extra_circles=((0.30, 16.50, 0.22, "christmas_tree_stand"),) if args.tree else (),
+    )
+    res = simulate_virtual_mission(_load_cli_zones(args.zones_json, args.zones), args.map, load_yaml_meta(args.yaml), keepout_pgm=args.keepout, cfg=cfg, start_xy=(args.start_x, args.start_y), start_yaw=0.0)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(res, f)
     print(json.dumps(res["summary"], indent=2))

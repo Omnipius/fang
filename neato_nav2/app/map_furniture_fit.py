@@ -21,21 +21,19 @@ def _snap_cardinal_frame(ux: float, uy: float, max_snap_deg: float = 4.5):
     return math.cos(rad), math.sin(rad)
 
 
+def _quad_corner_from_uv(cx: float, cy: float, a: float, b: float, ux: float, uy: float, vx: float, vy: float, u: float, v: float) -> tuple:
+    su = 1.0 if u >= 0.0 else -1.0
+    sv = 1.0 if v >= 0.0 else -1.0
+    return (cy + su * a * uy + sv * b * vy, cx + su * a * ux + sv * b * vx)
+
+
 def _build_rect4_corners(pts: list, ux: float, uy: float):
     vx, vy = -uy, ux
-    cy = sum(p["y"] for p in pts) / 4.0
-    cx = sum(p["x"] for p in pts) / 4.0
+    cy, cx = sum(p["y"] for p in pts) / 4.0, sum(p["x"] for p in pts) / 4.0
     us = [(p["x"] - cx) * ux + (p["y"] - cy) * uy for p in pts]
     vs = [(p["x"] - cx) * vx + (p["y"] - cy) * vy for p in pts]
-    a = sum(abs(u) for u in us) / 4.0
-    b = sum(abs(v) for v in vs) / 4.0
-    corners = []
-    for u, v in zip(us, vs):
-        su = 1.0 if u >= 0.0 else -1.0
-        sv = 1.0 if v >= 0.0 else -1.0
-        qx = cx + su * a * ux + sv * b * vx
-        qy = cy + su * a * uy + sv * b * vy
-        corners.append((qy, qx))
+    a, b = sum(abs(u) for u in us) / 4.0, sum(abs(v) for v in vs) / 4.0
+    corners = [_quad_corner_from_uv(cx, cy, a, b, ux, uy, vx, vy, u, v) for u, v in zip(us, vs)]
     return corners, a, b
 
 

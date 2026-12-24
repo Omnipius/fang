@@ -52,28 +52,26 @@ def _extract_outline_legs(outlines: list) -> list:
     return pts
 
 
-def load_known_leg_points(
-    map_pgm: str, display_pgm: str, smap: dict, outlines_paths=None
-) -> tuple:
+def _load_leg_pixels(map_pgm: str, display_pgm: str, smap: dict) -> list:
+    if not (map_pgm and display_pgm and os.path.exists(map_pgm) and os.path.exists(display_pgm)):
+        return []
+    with Image.open(map_pgm) as nim, Image.open(display_pgm) as dim:
+        nav_arr, disp_arr = np.array(nim.convert("L")), np.array(dim.convert("L"))
+    if nav_arr.shape != disp_arr.shape:
+        return []
+    rs, cs = np.where((nav_arr >= 230) & (disp_arr < 100))
+    if not len(rs):
+        return []
+    res, ox, oy, h = float(smap.get("res", 0.05)), float(smap.get("ox", 0.0)), float(smap.get("oy", 0.0)), nav_arr.shape[0]
+    return list(zip((ox + cs.astype(np.float64) * res).tolist(), (oy + ((h - 1) - rs.astype(np.float64)) * res).tolist()))
+
+
+def load_known_leg_points(map_pgm: str, display_pgm: str, smap: dict, outlines_paths=None) -> tuple:
     """Return ((N, 2) float world leg coordinates, outlines list) from nav/display maps & outlines."""
-    pts = []
-    if map_pgm and display_pgm and os.path.exists(map_pgm) and os.path.exists(display_pgm):
-        with Image.open(map_pgm) as nim, Image.open(display_pgm) as dim:
-            nav_arr = np.array(nim.convert("L"))
-            disp_arr = np.array(dim.convert("L"))
-        if nav_arr.shape == disp_arr.shape:
-            rs, cs = np.where((nav_arr >= 230) & (disp_arr < 100))
-            res = float(smap.get("res", 0.05))
-            ox, oy = float(smap.get("ox", 0.0)), float(smap.get("oy", 0.0))
-            h = nav_arr.shape[0]
-            if len(rs):
-                xs = ox + cs.astype(np.float64) * res
-                ys = oy + ((h - 1) - rs.astype(np.float64)) * res
-                pts.extend(zip(xs.tolist(), ys.tolist()))
+    pts = _load_leg_pixels(map_pgm, display_pgm, smap)
     outlines = load_furniture_outlines(outlines_paths) if outlines_paths is not None else load_furniture_outlines()
     pts.extend(_extract_outline_legs(outlines))
-    arr = np.array(pts, dtype=np.float64) if pts else np.zeros((0, 2), dtype=np.float64)
-    return arr, (outlines or [])
+    return (np.array(pts, dtype=np.float64) if pts else np.zeros((0, 2), dtype=np.float64)), (outlines or [])
 
 
 def nearest_wall_info(cx: float, cy: float, struct_dmap: np.ndarray, smap: dict) -> tuple:

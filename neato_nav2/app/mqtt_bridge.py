@@ -107,7 +107,7 @@ class MqttBridge:
     def _parse_zone_ids(raw_ids) -> list:
         if isinstance(raw_ids, list):
             return [str(z).strip() for z in raw_ids if str(z).strip()] or None
-        if isinstance(raw_ids, str) and raw_ids.strip():
+        if isinstance(raw_ids, str):
             return [z.strip() for z in raw_ids.split(",") if z.strip()] or None
         return None
 
@@ -183,84 +183,54 @@ class MqttBridge:
             "sw_version": self.sw_version,
         }
 
+    def _build_discovery_map(self, zones: dict) -> dict:
+        device, avail = self._device_block(), [{"topic": f"{self.prefix}/availability"}]
+        desired = {
+            f"homeassistant/sensor/{self.prefix}/state/config": {
+                "name": "State", "default_entity_id": f"sensor.{self.prefix}_state", "unique_id": f"{self.prefix}_state",
+                "state_topic": f"{self.prefix}/state", "value_template": "{{ value_json.state }}",
+                "json_attributes_topic": f"{self.prefix}/state", "icon": "mdi:robot-vacuum", "availability": avail, "device": device,
+            }
+        }
+        for oid, name, icon, cmd in (
+            ("clean_all", "Clean All Zones", "mdi:broom", f"{self.prefix}/cmd/clean_all"),
+            ("stop", "Stop", "mdi:stop-circle-outline", f"{self.prefix}/cmd/stop"),
+            ("dock", "Return to Dock", "mdi:home-import-outline", f"{self.prefix}/cmd/dock"),
+            ("clear_error", "Clear Error", "mdi:alert-remove-outline", f"{self.prefix}/cmd/clear_error"),
+        ):
+            desired[f"homeassistant/button/{self.prefix}/{oid}/config"] = {
+                "name": name, "default_entity_id": f"button.{self.prefix}_{oid}", "unique_id": f"{self.prefix}_{oid}",
+                "command_topic": cmd, "icon": icon, "availability": avail, "device": device,
+            }
+        for z in zones.get("cleaning_zones", []):
+            zid = z["id"]
+            desired[f"homeassistant/button/{self.prefix}/clean_{zid}/config"] = {
+                "name": f"Clean {z['name']}", "default_entity_id": f"button.{self.prefix}_clean_{zid}", "unique_id": f"{self.prefix}_clean_{zid}",
+                "command_topic": f"{self.prefix}/cmd/clean/{zid}", "icon": "mdi:robot-vacuum-variant", "availability": avail, "device": device,
+            }
+        for ko in zones.get("keepout_zones", []):
+            kid = ko["id"]
+            desired[f"homeassistant/switch/{self.prefix}/keepout_{kid}/config"] = {
+                "name": f"Keep-Out: {ko['name']}", "default_entity_id": f"switch.{self.prefix}_keepout_{kid}", "unique_id": f"{self.prefix}_keepout_{kid}",
+                "command_topic": f"{self.prefix}/cmd/keepout/{kid}", "state_topic": f"{self.prefix}/keepout/{kid}/state",
+                "payload_on": "ON", "payload_off": "OFF", "state_on": "ON", "state_off": "OFF", "icon": "mdi:cancel", "availability": avail, "device": device,
+            }
+        return desired
+
     def publish_discovery(self):
         if not self.client or not self.connected:
             return
         with self.pub_lock:
             zones = self.zones_mgr.get_all()
-            device = self._device_block()
-            avail = [{"topic": f"{self.prefix}/availability"}]
-            desired = {}
-
-            desired[f"homeassistant/sensor/{self.prefix}/state/config"] = {
-                "name": "State",
-                "default_entity_id": f"sensor.{self.prefix}_state",
-                "unique_id": f"{self.prefix}_state",
-                "state_topic": f"{self.prefix}/state",
-                "value_template": "{{ value_json.state }}",
-                "json_attributes_topic": f"{self.prefix}/state",
-                "icon": "mdi:robot-vacuum",
-                "availability": avail,
-                "device": device,
-            }
-
-            for oid, name, icon, cmd in [
-                ("clean_all", "Clean All Zones", "mdi:broom", f"{self.prefix}/cmd/clean_all"),
-                ("stop", "Stop", "mdi:stop-circle-outline", f"{self.prefix}/cmd/stop"),
-                ("dock", "Return to Dock", "mdi:home-import-outline", f"{self.prefix}/cmd/dock"),
-                ("clear_error", "Clear Error", "mdi:alert-remove-outline", f"{self.prefix}/cmd/clear_error"),
-            ]:
-                desired[f"homeassistant/button/{self.prefix}/{oid}/config"] = {
-                    "name": name,
-                    "default_entity_id": f"button.{self.prefix}_{oid}",
-                    "unique_id": f"{self.prefix}_{oid}",
-                    "command_topic": cmd,
-                    "icon": icon,
-                    "availability": avail,
-                    "device": device,
-                }
-
-            for z in zones.get("cleaning_zones", []):
-                zid = z["id"]
-                desired[f"homeassistant/button/{self.prefix}/clean_{zid}/config"] = {
-                    "name": f"Clean {z['name']}",
-                    "default_entity_id": f"button.{self.prefix}_clean_{zid}",
-                    "unique_id": f"{self.prefix}_clean_{zid}",
-                    "command_topic": f"{self.prefix}/cmd/clean/{zid}",
-                    "icon": "mdi:robot-vacuum-variant",
-                    "availability": avail,
-                    "device": device,
-                }
-
-            for ko in zones.get("keepout_zones", []):
-                kid = ko["id"]
-                desired[f"homeassistant/switch/{self.prefix}/keepout_{kid}/config"] = {
-                    "name": f"Keep-Out: {ko['name']}",
-                    "default_entity_id": f"switch.{self.prefix}_keepout_{kid}",
-                    "unique_id": f"{self.prefix}_keepout_{kid}",
-                    "command_topic": f"{self.prefix}/cmd/keepout/{kid}",
-                    "state_topic": f"{self.prefix}/keepout/{kid}/state",
-                    "payload_on": "ON",
-                    "payload_off": "OFF",
-                    "state_on": "ON",
-                    "state_off": "OFF",
-                    "icon": "mdi:cancel",
-                    "availability": avail,
-                    "device": device,
-                }
-
+            desired = self._build_discovery_map(zones)
             for stale_topic in list(self.published_discovery_topics - set(desired.keys())):
                 self.client.publish(stale_topic, payload="", qos=1, retain=True)
                 self.published_discovery_topics.discard(stale_topic)
-
             for topic, cfg in desired.items():
                 self.client.publish(topic, payload=json.dumps(cfg), qos=1, retain=True)
                 self.published_discovery_topics.add(topic)
-
             for ko in zones.get("keepout_zones", []):
-                kid = ko["id"]
-                st = "ON" if ko.get("enabled", True) else "OFF"
-                self.client.publish(f"{self.prefix}/keepout/{kid}/state", payload=st, qos=1, retain=True)
+                self.client.publish(f"{self.prefix}/keepout/{ko['id']}/state", payload=("ON" if ko.get("enabled", True) else "OFF"), qos=1, retain=True)
 
     def publish_state(self):
         if not self.client or not self.connected:

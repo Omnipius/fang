@@ -225,10 +225,18 @@ def _string_pull(mask: np.ndarray, path: list) -> list:
     return pulled
 
 
+def _dedup_pulled_pts(fs: tuple, pulled: list, fg: tuple) -> list:
+    out = [fs]
+    for p in pulled + [fg]:
+        fp = (float(p[0]), float(p[1]))
+        if math.hypot(fp[0] - out[-1][0], fp[1] - out[-1][1]) > 0.25:
+            out.append(fp)
+    return out
+
+
 def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
     """Find a shortest Euclidean A* string-pulled polyline in mask connecting start_rc to goal_rc."""
-    fs = (float(start_rc[0]), float(start_rc[1]))
-    fg = (float(goal_rc[0]), float(goal_rc[1]))
+    fs, fg = (float(start_rc[0]), float(start_rc[1])), (float(goal_rc[0]), float(goal_rc[1]))
     if _line_clear_on_mask(mask, start_rc, goal_rc):
         return [fs, fg]
     s, g = _nearest_true_rc(mask, start_rc), _nearest_true_rc(mask, goal_rc)
@@ -242,12 +250,7 @@ def _route_on_mask(mask: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
     pulled = _string_pull(mask, raw)
     if len(pulled) >= 3:
         pulled = list(reversed(_string_pull(mask, list(reversed(pulled)))))
-    out = [fs]
-    for p in pulled + [fg]:
-        fp = (float(p[0]), float(p[1]))
-        if math.hypot(fp[0] - out[-1][0], fp[1] - out[-1][1]) > 0.25:
-            out.append(fp)
-    return out
+    return _dedup_pulled_pts(fs, pulled, fg)
 
 
 def _seed_border_bg(vis: np.ndarray) -> deque:

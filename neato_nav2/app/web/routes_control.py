@@ -82,6 +82,17 @@ def _wait_idle_for_stop_dock(mgr, mission, timeout_s: float = 15.0):
         time.sleep(0.3)
 
 
+def _finalize_dock_job(mgr, res: dict, result_holder):
+    try:
+        mgr.disengage()
+    except Exception:
+        pass
+    if mgr.mqtt_bridge:
+        mgr.mqtt_bridge.publish_state()
+    if result_holder is not None:
+        result_holder.append(res)
+
+
 def _run_dock_job(mgr, mission, context: str, result_holder: list = None):
     res = {"success": False, "message": "Dock failed"}
     try:
@@ -93,22 +104,13 @@ def _run_dock_job(mgr, mission, context: str, result_holder: list = None):
                 return
         dr = mgr.dock_with_reconnect(context=context)
         res = dr if isinstance(dr, dict) else {"success": bool(dr), "message": str(dr)}
-        if res.get("success"):
-            mgr.logger.info(f"[{context.upper()}] Dock completed: {res.get('message', '')}")
-        else:
-            mgr.logger.warning(f"[{context.upper()}] Dock failed: {res}")
+        log_fn = mgr.logger.info if res.get("success") else mgr.logger.warning
+        log_fn(f"[{context.upper()}] Dock {'completed: ' + str(res.get('message', '')) if res.get('success') else 'failed: ' + str(res)}")
     except Exception as exc:
         res = {"success": False, "message": f"Dock exception: {exc}"}
         mgr.logger.warning(f"[{context.upper()}] Dock exception: {exc}")
     finally:
-        try:
-            mgr.disengage()
-        except Exception:
-            pass
-        if mgr.mqtt_bridge:
-            mgr.mqtt_bridge.publish_state()
-        if result_holder is not None:
-            result_holder.append(res)
+        _finalize_dock_job(mgr, res, result_holder)
 
 
 def _start_dock_job(mgr, mission, context: str, blocking: bool = False):
@@ -165,21 +167,23 @@ def make_mqtt_handlers(mgr, mission):
     return on_toggle_keepout, on_stop, on_dock
 
 
+def _mapping_explore_done(mgr) -> tuple:
+    ex = mgr.call_driver("GET", "/internal/mapping/explore_status", None, 3.0) or {}
+    done = ex.get("state") in ("completed", "low_battery", "timeout", "disconnected") and not ex.get("running")
+    return done, ex.get("state")
+
+
 def _idle_watchdog_tick(mgr, mission):
-    if not mgr.is_running():
-        return
-    live = mgr.get_live_state(force=True)
-    if live["status"].get("engaged"):
+    if not mgr.is_running() or mgr.get_live_state(force=True)["status"].get("engaged"):
         return
     if mgr.stack_mode == "nav":
-        ms = mission.get_status()
-        if ms["state"] != "running" and (time.monotonic() - mgr.last_activity_ts) > 120.0:
+        if mission.get_status()["state"] != "running" and (time.monotonic() - mgr.last_activity_ts) > 120.0:
             mgr.get_logger().info("Nav2 idle timeout (120s disengaged); returning to standby")
             mgr.stop_stack()
     elif mgr.stack_mode == "mapping":
-        ex = mgr.call_driver("GET", "/internal/mapping/explore_status", None, 3.0) or {}
-        if ex.get("state") in ("completed", "low_battery", "timeout", "disconnected") and not ex.get("running"):
-            mgr.get_logger().info(f"Frontier exploration ended ({ex.get('state')}); refreshing map & returning to standby")
+        done, state = _mapping_explore_done(mgr)
+        if done:
+            mgr.get_logger().info(f"Frontier exploration ended ({state}); refreshing map & returning to standby")
             mgr.stop_mapping()
 
 
@@ -199,32 +203,7 @@ async def _json_bg(fn, *args):
     return web.json_response(await run_bg(fn, *args))
 
 
-def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
-    async def h_disengage(_):
-        mission.cancel()
-        return web.json_response(await run_bg(mgr.disengage))
-
-    async def h_estop(_):
-        return web.json_response(await run_bg(_do_estop, mgr, mission))
-
-    async def h_dock(_):
-        return web.json_response(await run_bg(_start_dock_job, mgr, mission, "api dock", True))
-
-    async def h_diag(_):
-        def _build():
-            live_snap = mgr.capture_snapshot() if mgr.is_running() else None
-            return {
-                "version": ADDON_VERSION, "error_state": mgr.error_state,
-                "last_fault": mgr.diag.load_last_fault_full(),
-                "live_snapshot": live_snap, "runs": mgr.diag.list_runs(limit=15),
-            }
-        return web.json_response(await run_bg(_build))
-
-    async def h_diag_run(request):
-        run_id = request.match_info["id"]
-        rec = await run_bg(mgr.diag.load_run, run_id)
-        return web.json_response({"error": "Run not found"}, status=404) if rec is None else web.json_response(rec)
-
+def _register_calib_routes(app, mgr, mission, calibrator):
     async def h_calib_step(request):
         if mgr.is_running() or mission.get_status()["state"] in ("running", "recharging"):
             return web.json_response({"error": "Disengage / stop Nav2 & cleaning mission before running hardware calibration."}, status=409)
@@ -250,6 +229,37 @@ def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
         saved = await run_bg(calibrator.reset_defaults)
         return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
 
+    app.router.add_post("/api/calibration/step", h_calib_step)
+    app.router.add_post("/api/calibration/apply", h_calib_apply)
+    app.router.add_post("/api/calibration/reset", h_calib_reset)
+
+
+def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
+    async def h_disengage(_):
+        mission.cancel()
+        return web.json_response(await run_bg(mgr.disengage))
+
+    async def h_estop(_):
+        return web.json_response(await run_bg(_do_estop, mgr, mission))
+
+    async def h_dock(_):
+        return web.json_response(await run_bg(_start_dock_job, mgr, mission, "api dock", True))
+
+    async def h_diag(_):
+        def _build():
+            return {
+                "version": ADDON_VERSION, "error_state": mgr.error_state,
+                "last_fault": mgr.diag.load_last_fault_full(),
+                "live_snapshot": mgr.capture_snapshot() if mgr.is_running() else None,
+                "runs": mgr.diag.list_runs(limit=15),
+            }
+        return web.json_response(await run_bg(_build))
+
+    async def h_diag_run(request):
+        rec = await run_bg(mgr.diag.load_run, request.match_info["id"])
+        return web.json_response({"error": "Run not found"}, status=404) if rec is None else web.json_response(rec)
+
+    _register_calib_routes(app, mgr, mission, calibrator)
     app.router.add_post("/api/engage", lambda _: _json_bg(mgr.engage))
     app.router.add_post("/api/disengage", h_disengage)
     app.router.add_post("/api/estop", h_estop)

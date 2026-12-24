@@ -135,6 +135,13 @@ def _step_hit(px: float, py: float, step_x_max: float, close_x_max: float, d_hal
     return px <= close_x_max and py >= -(d_half_w - 0.004)
 
 
+def _finalize_protrusions(fit: dict, along_rem: float, d_goal: float, t_front: float, fr_intrude_hits: int):
+    near_end = along_rem <= 0.52 or d_goal <= 0.52 or fit["front_box_x"] <= (t_front + 0.32)
+    fit["fr_intrude"] = (not near_end) and (fr_intrude_hits >= 2)
+    if near_end:
+        fit["fr_step_ahead"] = False
+
+
 def _scan_protrusions(esp, use_full: bool, along_rem: float, d_goal: float, fit: dict):
     d_half_w, t_front = esp.cfg.d_half_w, esp.cfg.turret_to_front_m
     step_x_max, close_x_max = t_front + 0.28, t_front + 0.14
@@ -145,16 +152,11 @@ def _scan_protrusions(esp, use_full: bool, along_rem: float, d_goal: float, fit:
             continue
         ang_w = ang - math.atan2(0.0135, r)
         px, py = r * math.cos(ang_w), r * math.sin(ang_w)
-        if _intrude_hit(px, -py, t_front, d_half_w, fit):
-            fr_intrude_hits += 1
+        fr_intrude_hits += int(_intrude_hit(px, -py, t_front, d_half_w, fit))
         if _step_hit(px, py, step_x_max, close_x_max, d_half_w, fit):
             fr_step_hits += 1
-            if fr_step_hits >= 2:
-                fit["fr_step_ahead"] = True
-    near_end = along_rem <= 0.52 or d_goal <= 0.52 or fit["front_box_x"] <= (t_front + 0.32)
-    fit["fr_intrude"] = (not near_end) and (fr_intrude_hits >= 2)
-    if near_end:
-        fit["fr_step_ahead"] = False
+            fit["fr_step_ahead"] = fit["fr_step_ahead"] or (fr_step_hits >= 2)
+    _finalize_protrusions(fit, along_rem, d_goal, t_front, fr_intrude_hits)
 
 
 def analyze_lds_wall(esp, psi_wall: float, along_rem: float, d_goal: float) -> dict:

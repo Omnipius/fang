@@ -150,27 +150,36 @@ def _proactive_accept(harness, pts_old: list, pts_new: list, profile: str) -> bo
     return old_len <= 0.05 or new_len <= max(old_len * 3.0 + 1.0, 2.5)
 
 
+def _record_proactive_replan(harness, st: dict, blk_d: float, n_hits: int, pts2: list) -> tuple:
+    harness.proactive_replans.append({
+        "t": round(harness.plant.t_s, 1), "x": round(harness.plant.true_x, 3), "y": round(harness.plant.true_y, 3),
+        "blk_d": round(blk_d, 2), "n_hits": n_hits, "phase": st["phase"], "zone": st["zid"],
+    })
+    st["last_replan_t"], st["proactive_blk_streak"] = harness.plant.t_s, 0
+    return "continue", pts2
+
+
+def _proactive_lookahead(harness, profile: str) -> float:
+    return 1.65 if (harness.cfg.driver_legacy_proactive or profile != "edge") else 1.35
+
+
+def _proactive_reject_action(d_goal_now: float, profile: str) -> str:
+    return "break" if (d_goal_now < 1.15 and profile in ("clean", "edge")) else "keep"
+
+
 def _maybe_proactive_replan(harness, st: dict) -> tuple:
     d_goal_now = math.hypot(st["goal_xy"][0] - harness.drv.amcl_pose[0], st["goal_xy"][1] - harness.drv.amcl_pose[1])
     if not _proactive_scan_due(harness, st, d_goal_now):
         return "keep", st["pts"]
-    st["last_scan_seq"] = harness.drv._last_scan_seq
-    harness._last_proactive_t = harness.plant.t_s
-    look = 1.65 if (harness.cfg.driver_legacy_proactive or st["profile"] != "edge") else 1.35
-    blocked, blk_d, n_hits = harness._check_blocked(st["pts"], lookahead_m=look)
+    st["last_scan_seq"], harness._last_proactive_t = harness.drv._last_scan_seq, harness.plant.t_s
+    blocked, blk_d, n_hits = harness._check_blocked(st["pts"], lookahead_m=_proactive_lookahead(harness, st["profile"]))
     st["proactive_blk_streak"] = (st["proactive_blk_streak"] + 1) if blocked else 0
     if not _proactive_triggered(harness, blocked, blk_d, n_hits, st["proactive_blk_streak"]):
         return "keep", st["pts"]
     pts2 = harness.planner.compute_path(harness.drv.amcl_pose[0], harness.drv.amcl_pose[1], st["goal_xy"][0], st["goal_xy"][1])
     if pts2 and _proactive_accept(harness, st["pts"], pts2, st["profile"]):
-        harness.proactive_replans.append({
-            "t": round(harness.plant.t_s, 1), "x": round(harness.plant.true_x, 3), "y": round(harness.plant.true_y, 3),
-            "blk_d": round(blk_d, 2), "n_hits": n_hits, "phase": st["phase"], "zone": st["zid"],
-        })
-        st["last_replan_t"] = harness.plant.t_s
-        st["proactive_blk_streak"] = 0
-        return "continue", pts2
-    return ("break" if (d_goal_now < 1.15 and st["profile"] in ("clean", "edge")) else "keep"), st["pts"]
+        return _record_proactive_replan(harness, st, blk_d, n_hits, pts2)
+    return _proactive_reject_action(d_goal_now, st["profile"]), st["pts"]
 
 
 def _is_active_side_graze(harness, bmask: int) -> bool:

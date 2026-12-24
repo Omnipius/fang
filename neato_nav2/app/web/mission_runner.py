@@ -199,32 +199,35 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
     def _effective_floops(rs: dict, raw_floops) -> list:
         return [] if rs.get("skip_furniture_loops") else list(raw_floops or [])
 
-    def _run_single_zone(self, rs: dict, zp: dict, z_idx: int) -> bool:
-        zp, ok = self._pre_zone_prepare(rs, zp, z_idx)
-        if not ok:
-            return False
-        zid, zname = zp["zone_id"], zp["zone_name"]
-        edge_wps, floops, stripes = zp.get("edge_waypoints") or [], self._effective_floops(rs, zp.get("furniture_edge_waypoints")), zp.get("stripe_waypoints") or []
-        entered, fl_upd, st_upd, ok = self._try_enter_zone(rs, edge_wps, stripes, zname, zp, z_idx)
-        if not ok:
-            return False
-        if fl_upd is not None:
-            floops, stripes = self._effective_floops(rs, fl_upd), st_upd
-        if not entered:
-            self.mgr.get_logger().warning(f"Skipping unreachable room {zname} (failed room entry)")
-            rs["step_done"] += len(edge_wps) + sum(len(fl) for fl in floops) + len(stripes)
-            with self.lock:
-                self.wp_index = rs["step_done"]
-            return True
-        rs["entered_any_zone"] = True
-        stripes, ok = self._run_furniture_loops(rs, zp, z_idx, floops, stripes)
-        if not ok or not self._run_zone_stripes(rs, zp, z_idx, stripes):
-            return False
+    def _finish_single_zone(self, rs: dict, zid: str) -> bool:
         with self.lock:
             self.completed_zones.add(zid)
             self.active_phase = "done"
         self._checkpoint_after_zone(rs, zid)
         return True
+
+    def _skip_unreachable_zone(self, rs: dict, zname: str, edge_wps: list, floops: list, stripes: list) -> bool:
+        self.mgr.get_logger().warning(f"Skipping unreachable room {zname} (failed room entry)")
+        rs["step_done"] += len(edge_wps) + sum(len(fl) for fl in floops) + len(stripes)
+        with self.lock:
+            self.wp_index = rs["step_done"]
+        return True
+
+    def _run_single_zone(self, rs: dict, zp: dict, z_idx: int) -> bool:
+        zp, ok = self._pre_zone_prepare(rs, zp, z_idx)
+        if not ok:
+            return False
+        zid, zname = zp["zone_id"], zp["zone_name"]
+        edge_wps, floops, stripes = list(zp.get("edge_waypoints") or []), self._effective_floops(rs, zp.get("furniture_edge_waypoints")), list(zp.get("stripe_waypoints") or [])
+        entered, fl_upd, st_upd, ok = self._try_enter_zone(rs, edge_wps, stripes, zname, zp, z_idx)
+        if not ok:
+            return False
+        floops, stripes = (self._effective_floops(rs, fl_upd), st_upd) if fl_upd is not None else (floops, stripes)
+        if not entered:
+            return self._skip_unreachable_zone(rs, zname, edge_wps, floops, stripes)
+        rs["entered_any_zone"] = True
+        stripes, ok = self._run_furniture_loops(rs, zp, z_idx, floops, stripes)
+        return self._finish_single_zone(rs, zid) if (ok and self._run_zone_stripes(rs, zp, z_idx, stripes)) else False
 
     def _undock_if_needed(self):
         if self.mgr.latest_status.get("ext_pwr", 0) != 1:

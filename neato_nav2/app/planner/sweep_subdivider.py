@@ -38,18 +38,21 @@ def _dedup_splits(raw_cands: list, min_sep: int, max_splits: int = 4) -> list:
     return sorted(chosen)
 
 
+def _visit_hole_nbr(nr: int, nc: int, sub_c: np.ndarray, sub_sc: np.ndarray, vis: np.ndarray, q: deque, sh: int, sw: int) -> bool:
+    if not (0 <= nr < sh and 0 <= nc < sw):
+        return False
+    if sub_c[nr, nc]:
+        if not vis[nr, nc]:
+            vis[nr, nc] = True
+            q.append((nr, nc))
+        return True
+    return bool(sub_sc[nr, nc])
+
+
 def _hole_neighbor_step(cr: int, cc: int, sub_c: np.ndarray, sub_sc: np.ndarray, vis: np.ndarray, q: deque, sh: int, sw: int) -> bool:
     enclosed = not (cr == 0 or cr == sh - 1 or cc == 0 or cc == sw - 1)
     for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        nr, nc = cr + dr, cc + dc
-        if not (0 <= nr < sh and 0 <= nc < sw):
-            enclosed = False
-        elif sub_c[nr, nc]:
-            if not vis[nr, nc]:
-                vis[nr, nc] = True
-                q.append((nr, nc))
-        elif not sub_sc[nr, nc]:
-            enclosed = False
+        enclosed = _visit_hole_nbr(cr + dr, cc + dc, sub_c, sub_sc, vis, q, sh, sw) and enclosed
     return enclosed
 
 
@@ -64,17 +67,8 @@ def _collect_enclosed_hole(sub_c: np.ndarray, sub_sc: np.ndarray, vis: np.ndarra
     return comp, enclosed
 
 
-def _structural_split_mask(stripe_cleanable: np.ndarray, leg_blocked: np.ndarray, safe_walls: np.ndarray, res: float = 0.05) -> np.ndarray:
-    """Plug strictly enclosed interior leg-cutout holes inside stripe_cleanable (safe_walls should be zone-masked)."""
-    if leg_blocked is None or safe_walls is None:
-        return stripe_cleanable
-    cand = leg_blocked & safe_walls & (~stripe_cleanable)
-    rs, cs = np.where(stripe_cleanable)
-    if len(rs) == 0 or not np.any(cand):
-        return stripe_cleanable
-    r0, r1, c0, c1 = int(rs.min()), int(rs.max()) + 1, int(cs.min()), int(cs.max()) + 1
-    out, sub_sc, sub_c = stripe_cleanable.copy(), stripe_cleanable[r0:r1, c0:c1], cand[r0:r1, c0:c1]
-    sh, sw, max_hole = sub_c.shape[0], sub_c.shape[1], area_cells_for_m2(0.35, res, min_cells=16)
+def _fill_enclosed_holes(out: np.ndarray, sub_c: np.ndarray, sub_sc: np.ndarray, r0: int, c0: int, max_hole: int):
+    sh, sw = sub_c.shape
     vis = np.zeros_like(sub_c, dtype=bool)
     cy, cx = np.where(sub_c)
     for sr, sc in zip(cy.tolist(), cx.tolist()):
@@ -84,6 +78,17 @@ def _structural_split_mask(stripe_cleanable: np.ndarray, leg_blocked: np.ndarray
         if enclosed and len(comp) <= max_hole:
             for pr, pc in comp:
                 out[r0 + pr, c0 + pc] = True
+
+
+def _structural_split_mask(stripe_cleanable: np.ndarray, leg_blocked: np.ndarray, safe_walls: np.ndarray, res: float = 0.05) -> np.ndarray:
+    """Plug strictly enclosed interior leg-cutout holes inside stripe_cleanable (safe_walls should be zone-masked)."""
+    cand = (leg_blocked & safe_walls & (~stripe_cleanable)) if (leg_blocked is not None and safe_walls is not None) else None
+    rs, cs = np.where(stripe_cleanable) if (cand is not None and np.any(cand)) else ((), ())
+    if len(rs) == 0:
+        return stripe_cleanable
+    r0, r1, c0, c1 = int(rs.min()), int(rs.max()) + 1, int(cs.min()), int(cs.max()) + 1
+    out = stripe_cleanable.copy()
+    _fill_enclosed_holes(out, cand[r0:r1, c0:c1], stripe_cleanable[r0:r1, c0:c1], r0, c0, area_cells_for_m2(0.35, res, min_cells=16))
     return out
 
 
@@ -376,28 +381,29 @@ def _select_best_partition(cands: list, whole_cand: dict, whole_cost: float) -> 
     return out
 
 
+def _eval_axis_partitions(cands: list, stripe_cleanable, struct_mask, planner_args, sz_cache, lane_step, r_f, exit_rc):
+    for axis in (0, 1):
+        subzones = _partition_by_splits(stripe_cleanable, _find_critical_splits(struct_mask, axis, r_f), axis, lane_step, r_f)
+        if not subzones:
+            continue
+        if (ev := _evaluate_partition(subzones, stripe_cleanable, planner_args, sz_cache, exit_rc=exit_rc)) is not None:
+            cands.append(ev)
+        refined = _refine_subzones_perp(subzones, axis, planner_args, sz_cache)
+        if refined and (ev2 := _evaluate_partition(refined, stripe_cleanable, planner_args, sz_cache, exit_rc=exit_rc)) is not None:
+            cands.append(ev2)
+
+
 def plan_subdivided_stripes(
     stripe_cleanable: np.ndarray, safe_nav: np.ndarray, poly: list, lane_step: int, start_rc: tuple,
     res: float, ox: float, oy: float, h: int, leg_blocked: np.ndarray = None, safe_walls: np.ndarray = None, exit_rc: tuple = None,
 ) -> dict:
     """Subdivide a room into 1- or 2-level critical-line sweep zones minimizing turns and deadhead."""
-    r_f = max(0.01, float(res))
+    r_f, sz_cache = max(0.01, float(res)), {}
     planner_args = (safe_nav, safe_walls, poly, lane_step, start_rc, r_f, ox, oy, h, leg_blocked, exit_rc)
-    sz_cache = {}
     whole = _cached_stripes(stripe_cleanable, sz_cache, planner_args)
     if not whole["runs"] or int(np.count_nonzero(stripe_cleanable)) * r_f * r_f < 1.2:
-        bvs = [whole.get("variants") or [whole["runs"]]] if whole["runs"] else []
-        return {**whole, "subzone_count": 1, "block_variants": bvs}
+        return {**whole, "subzone_count": 1, "block_variants": ([whole.get("variants") or [whole["runs"]]] if whole["runs"] else [])}
     whole_cand = _score_whole_candidate(whole, stripe_cleanable, planner_args, exit_rc)
-    cands, struct_mask = [whole_cand], _structural_split_mask(stripe_cleanable, leg_blocked, safe_walls, res=r_f)
-    for axis in (0, 1):
-        subzones = _partition_by_splits(stripe_cleanable, _find_critical_splits(struct_mask, axis, r_f), axis, lane_step, r_f)
-        if not subzones:
-            continue
-        ev = _evaluate_partition(subzones, stripe_cleanable, planner_args, sz_cache, exit_rc=exit_rc)
-        if ev is not None:
-            cands.append(ev)
-        refined = _refine_subzones_perp(subzones, axis, planner_args, sz_cache)
-        if refined and (ev2 := _evaluate_partition(refined, stripe_cleanable, planner_args, sz_cache, exit_rc=exit_rc)) is not None:
-            cands.append(ev2)
+    cands = [whole_cand]
+    _eval_axis_partitions(cands, stripe_cleanable, _structural_split_mask(stripe_cleanable, leg_blocked, safe_walls, res=r_f), planner_args, sz_cache, lane_step, r_f, exit_rc)
     return _select_best_partition(cands, whole_cand, whole_cand["_cost"])

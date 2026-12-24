@@ -20,20 +20,19 @@ def _step_wall_seg(p: list, idx: int, ax: str, jog_ax: str, dir0: int, max_step:
     return (pe, (pe + 1) % n, abs(pb[along] - jb[along]), 0.5 * (jb[perp] + pb[perp]), jog)
 
 
+def _run_prev_axes_ok(p: list, pe: int, je: int, ax: str, jog_ax: str, edge_axis_fn) -> bool:
+    return edge_axis_fn(p[pe], p[(pe + 1) % len(p)]) == ax and edge_axis_fn(p[je], p[(je + 1) % len(p)]) == jog_ax
+
+
 def _is_run_interior(p: list, i: int, ax: str, max_step: float, arc_flags: list, edge_axis_fn) -> bool:
     """True when edge i is preceded by a compatible jog+parallel edge in the same wall run."""
-    n = len(p)
-    along, perp = (0, 1) if ax == "H" else (1, 0)
-    jog_ax = "V" if ax == "H" else "H"
+    n, (along, perp) = len(p), (0, 1) if ax == "H" else (1, 0)
     je, pe = (i - 1) % n, (i - 2) % n
-    if arc_flags[je] or arc_flags[pe]:
-        return False
-    pa, pb, ja, jb = p[pe], p[(pe + 1) % n], p[je], p[(je + 1) % n]
-    if edge_axis_fn(pa, pb) != ax or edge_axis_fn(ja, jb) != jog_ax:
+    if arc_flags[je] or arc_flags[pe] or not _run_prev_axes_ok(p, pe, je, ax, "V" if ax == "H" else "H", edge_axis_fn):
         return False
     d_cur = 1 if p[(i + 1) % n][along] >= p[i][along] else -1
-    d_prv = 1 if pb[along] >= pa[along] else -1
-    return d_cur == d_prv and abs(jb[perp] - ja[perp]) <= max_step
+    d_prv = 1 if p[(pe + 1) % n][along] >= p[pe][along] else -1
+    return d_cur == d_prv and abs(p[(je + 1) % n][perp] - p[je][perp]) <= max_step
 
 
 def _is_reversing_tab_dims(seg_len: float, jog: float, res: float) -> bool:
@@ -290,16 +289,19 @@ def _collapse_micro_hooks(p: list, res: float, edge_axis_fn) -> list:
     return [pt for idx, pt in enumerate(out) if idx not in drop] if drop else p
 
 
-def _bevel_match(a, b, c, d, e, max_step: float, min_wall: float, edge_axis_fn):
+def _bevel_axes_ok(a, b, c, d, e, edge_axis_fn):
     ax1, ax2 = edge_axis_fn(a, b), edge_axis_fn(d, e)
-    if {ax1, ax2} != {"H", "V"}:
-        return None
-    if edge_axis_fn(b, c) != ax2 or edge_axis_fn(c, d) != ax1:
+    if {ax1, ax2} == {"H", "V"} and edge_axis_fn(b, c) == ax2 and edge_axis_fn(c, d) == ax1:
+        return ax1
+    return None
+
+
+def _bevel_match(a, b, c, d, e, max_step: float, min_wall: float, edge_axis_fn):
+    ax1 = _bevel_axes_ok(a, b, c, d, e, edge_axis_fn)
+    if ax1 is None:
         return None
     al1, al2 = (0, 1) if ax1 == "H" else (1, 0)
-    l_ab, l_de = abs(b[al1] - a[al1]), abs(e[al2] - d[al2])
-    l_bc, l_cd = abs(c[al2] - b[al2]), abs(d[al1] - c[al1])
-    if min(l_ab, l_de) < min_wall or max(l_bc, l_cd) > max_step:
+    if min(abs(b[al1] - a[al1]), abs(e[al2] - d[al2])) < min_wall or max(abs(c[al2] - b[al2]), abs(d[al1] - c[al1])) > max_step:
         return None
     if (c[al2] - b[al2]) * (e[al2] - d[al2]) <= 0 or (d[al1] - c[al1]) * (b[al1] - a[al1]) <= 0:
         return None
@@ -390,16 +392,19 @@ def _bumpout_arms_perp(p: list, move_i: int, perp_ax: str, edge_axis_fn) -> bool
     return edge_axis_fn(p[(move_i - 1) % n], p[move_i]) == perp_ax and edge_axis_fn(p[(move_i + 1) % n], p[(move_i + 2) % n]) == perp_ax
 
 
-def _try_align_bumpout_at(p: list, i: int, gap: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
-    n, ax = len(p), edge_axis_fn(p[i], p[(i + 1) % len(p)])
-    if ax not in ("H", "V") or any(arc_flags[(i + k) % n] for k in range(-1, gap + 2)):
-        return False
-    if not _bumpout_valid(p, i, gap, ax, res, edge_axis_fn):
-        return False
-    along, perp = (0, 1) if ax == "H" else (1, 0)
+def _pick_bumpout_move(p: list, i: int, gap: int, along: int, perp: int) -> tuple:
+    n = len(p)
     l1 = abs(p[(i + 1) % n][along] - p[i][along])
     l2 = abs(p[(i + gap + 1) % n][along] - p[(i + gap) % n][along])
-    move_i, ref_p = ((i + gap) % n, p[i][perp]) if l1 >= l2 else (i, p[(i + gap) % n][perp])
+    return ((i + gap) % n, p[i][perp]) if l1 >= l2 else (i, p[(i + gap) % n][perp])
+
+
+def _try_align_bumpout_at(p: list, i: int, gap: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
+    n, ax = len(p), edge_axis_fn(p[i], p[(i + 1) % len(p)])
+    if ax not in ("H", "V") or any(arc_flags[(i + k) % n] for k in range(-1, gap + 2)) or not _bumpout_valid(p, i, gap, ax, res, edge_axis_fn):
+        return False
+    along, perp = (0, 1) if ax == "H" else (1, 0)
+    move_i, ref_p = _pick_bumpout_move(p, i, gap, along, perp)
     if not _bumpout_arms_perp(p, move_i, "V" if ax == "H" else "H", edge_axis_fn) or _align_would_cross(p, move_i, perp, ref_p):
         return False
     p[move_i][perp] = p[(move_i + 1) % n][perp] = ref_p

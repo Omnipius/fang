@@ -97,6 +97,12 @@ def _bin_scan_ray(deg: int, r: float, quads: dict, sectors: dict):
     sectors[(int(((deg + 15) % 360) // 30) * 30) % 360].append(r)
 
 
+def _sector_summary(vals: list) -> dict:
+    if not vals:
+        return {"min": None, "med": None, "n": 0}
+    return {"min": round(min(vals), 3), "med": round(_quantile(sorted(vals), 0.5), 3), "n": len(vals)}
+
+
 def summarize_scan(ranges: list) -> dict:
     """Compute 4-quadrant min distances and 30-degree sector stats from a 360-ray scan."""
     if not ranges or len(ranges) < 360:
@@ -107,17 +113,9 @@ def summarize_scan(ranges: list) -> dict:
         r = float(ranges[deg])
         if 0.16 <= r <= 5.05:
             _bin_scan_ray(deg, r, quads, sectors)
-    sec_out = {
-        str(deg): (
-            {"min": round(min(vals), 3), "med": round(_quantile(sorted(vals), 0.5), 3), "n": len(vals)}
-            if vals
-            else {"min": None, "med": None, "n": 0}
-        )
-        for deg, vals in sectors.items()
-    }
     return {
         "quads": {k: round(min(v), 3) if v else None for k, v in quads.items()},
-        "sectors_30deg": sec_out,
+        "sectors_30deg": {str(deg): _sector_summary(vals) for deg, vals in sectors.items()},
     }
 
 
@@ -294,6 +292,27 @@ class MotionQualityTracker:
                 "_stop_enter_ts": None, "_stop_counted": False,
             }
 
+    @staticmethod
+    def _build_telemetry_row(t, dt, esp_mode, pose, odom_x, odom_y, odom_th, vx, vth, wall_sensor_mm, lds_wall_gap_mm, bmask, wheel_drops, vac_rpm, brush_rpm, lds_hz) -> dict:
+        return {
+            "t": round(t, 3), "dt": round(dt, 3), "mode": int(esp_mode), "amcl": pose,
+            "odom": [round(float(odom_x), 3), round(float(odom_y), 3), round(float(odom_th), 3)],
+            "vx": round(float(vx), 3), "vth": round(float(vth), 3),
+            "wall_mm": round(float(wall_sensor_mm), 1), "lds_wall_mm": round(float(lds_wall_gap_mm), 1),
+            "bmask": int(bmask), "drop": bool(wheel_drops),
+            "vac_rpm": int(vac_rpm), "brush_rpm": int(brush_rpm), "lds_hz": round(float(lds_hz), 2),
+        }
+
+    @staticmethod
+    def _advance_seg_telemetry(seg: dict, row: dict, cur_xy: tuple, esp_mode: int, vx: float, vth: float, t: float):
+        seg["samples"].append(row)
+        if seg["last_odom"] is not None:
+            step = math.hypot(cur_xy[0] - seg["last_odom"][0], cur_xy[1] - seg["last_odom"][1])
+            if step < 0.5:
+                seg["distance_m"] += step
+        seg["last_odom"] = cur_xy
+        _update_stop_counter(seg, esp_mode, vx, vth, t)
+
     def record_telemetry(
         self, odom_x: float, odom_y: float, odom_th: float, amcl_pose: list,
         vx: float, vth: float, bmask: int, wheel_drops: bool, esp_mode: int,
@@ -304,28 +323,11 @@ class MotionQualityTracker:
         pose = [round(float(amcl_pose[i]), 3) for i in range(3)] if (amcl_pose and len(amcl_pose) >= 3) else [0.0, 0.0, 0.0]
         with self.lock:
             raw_dt = (t - self._last_t) if (self._last_t is not None and t > self._last_t) else 0.10
-            dt = max(0.02, min(1.0, raw_dt))
             self._last_t = t
-            row = {
-                "t": round(t, 3), "dt": round(dt, 3), "mode": int(esp_mode), "amcl": pose,
-                "odom": [round(float(odom_x), 3), round(float(odom_y), 3), round(float(odom_th), 3)],
-                "vx": round(float(vx), 3), "vth": round(float(vth), 3),
-                "wall_mm": round(float(wall_sensor_mm), 1), "lds_wall_mm": round(float(lds_wall_gap_mm), 1),
-                "bmask": int(bmask), "drop": bool(wheel_drops),
-                "vac_rpm": int(vac_rpm), "brush_rpm": int(brush_rpm), "lds_hz": round(float(lds_hz), 2),
-            }
+            row = self._build_telemetry_row(t, max(0.02, min(1.0, raw_dt)), esp_mode, pose, odom_x, odom_y, odom_th, vx, vth, wall_sensor_mm, lds_wall_gap_mm, bmask, wheel_drops, vac_rpm, brush_rpm, lds_hz)
             self.telemetry.append(row)
-            seg = self.active
-            if seg is None:
-                return
-            seg["samples"].append(row)
-            cur_xy = (float(odom_x), float(odom_y))
-            if seg["last_odom"] is not None:
-                step = math.hypot(cur_xy[0] - seg["last_odom"][0], cur_xy[1] - seg["last_odom"][1])
-                if step < 0.5:
-                    seg["distance_m"] += step
-            seg["last_odom"] = cur_xy
-            _update_stop_counter(seg, esp_mode, vx, vth, t)
+            if self.active is not None:
+                self._advance_seg_telemetry(self.active, row, (float(odom_x), float(odom_y)), esp_mode, vx, vth, t)
 
     def record_event(self, event: str, kind: str = "esp", now_t: float = None):
         t = float(now_t) if now_t is not None else time.monotonic()

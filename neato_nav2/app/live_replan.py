@@ -334,30 +334,31 @@ def _dilate_4_steps(mask: np.ndarray, steps: int) -> np.ndarray:
     return near
 
 
+def _poly_bbox_rc(poly: list, h: int, w: int, ox: float, oy: float, res: float, pad: int) -> tuple:
+    xs_p = [float(p[0]) for p in poly]
+    ys_p = [float(p[1]) for p in poly]
+    c0, c1 = max(0, int(math.floor((min(xs_p) - ox) / res)) - pad), min(w, int(math.ceil((max(xs_p) - ox) / res)) + pad + 1)
+    r0, r1 = max(0, (h - 1) - int(math.ceil((max(ys_p) - oy) / res)) - pad), min(h, (h - 1) - int(math.floor((min(ys_p) - oy) / res)) + pad + 1)
+    return r0, r1, c0, c1
+
+
 def _cleared_in_expanded_zone(
     cleared: np.ndarray, poly: list, meta: dict, pad_cells: int = None, tracker=None
 ) -> int:
-    h, w = cleared.shape
-    res = float(meta["resolution"])
+    h, w, res = cleared.shape[0], cleared.shape[1], float(meta["resolution"])
     pad = cells_for_m(0.40, res, min_cells=8) if pad_cells is None else int(pad_cells)
     ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
-    xs_p = [float(p[0]) for p in poly]
-    ys_p = [float(p[1]) for p in poly]
-    c0 = max(0, int(math.floor((min(xs_p) - ox) / res)) - pad)
-    c1 = min(w, int(math.ceil((max(xs_p) - ox) / res)) + pad + 1)
-    r0 = max(0, (h - 1) - int(math.ceil((max(ys_p) - oy) / res)) - pad)
-    r1 = min(h, (h - 1) - int(math.floor((min(ys_p) - oy) / res)) + pad + 1)
+    r0, r1, c0, c1 = _poly_bbox_rc(poly, h, w, ox, oy, res, pad)
     if r0 >= r1 or c0 >= c1:
         return 0
     sub = cleared[r0:r1, c0:c1]
-    if tracker is not None and getattr(tracker, "grid", None) is not None and tracker.grid.shape == cleared.shape:
-        sub = sub & (~tracker.grid[r0:r1, c0:c1])
+    tgrid = getattr(tracker, "grid", None) if tracker is not None else None
+    sub = (sub & (~tgrid[r0:r1, c0:c1])) if (tgrid is not None and tgrid.shape == cleared.shape) else sub
     if not np.any(sub):
         return 0
     rs_g, cs_g = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
     in_poly = _point_in_poly_mask(ox + cs_g * res, oy + (h - 1 - rs_g) * res, poly)
-    near_poly = _dilate_4_steps(in_poly, cells_for_m(0.10, res, min_cells=2))
-    return int(np.sum(sub & near_poly))
+    return int(np.sum(sub & _dilate_4_steps(in_poly, cells_for_m(0.10, res, min_cells=2))))
 
 
 def zone_has_newly_opened_floor(

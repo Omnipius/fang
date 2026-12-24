@@ -152,28 +152,27 @@ class MissionPhasesMixin:
         fresh_cur = self.mgr.get_live_state(force=True)["status"]
         return True, True, fresh_cur
 
+    def _stamp_zone_env(self, zp: dict, cur_env_ver: int, sig: str):
+        zp["_planned_env_ver"] = cur_env_ver
+        if sig != ENV_SIG_UNAVAILABLE:
+            zp["_planned_env_sig"] = sig
+
     def _maybe_pre_zone_replan(self, rs: dict, zp: dict, z_idx: int, cur: dict) -> dict:
-        zname, cur_env_ver = zp["zone_name"], int(cur.get("live_env_version") or 0)
-        zone_env_ver = int(zp.get("_planned_env_ver", rs["planned_env_ver"]))
+        zname, cur_env_ver, zone_env_ver = zp["zone_name"], int(cur.get("live_env_version") or 0), int(zp.get("_planned_env_ver", rs["planned_env_ver"]))
         needed, sig = zone_needs_live_replan(zp, cur_env_ver, zone_env_ver, MAP_PGM, LIVE_ENV_PGM, self.mgr.meta)
         if not needed:
             if cur_env_ver > zone_env_ver:
-                zp["_planned_env_ver"] = cur_env_ver
-                if sig != ENV_SIG_UNAVAILABLE:
-                    zp["_planned_env_sig"] = sig
+                self._stamp_zone_env(zp, cur_env_ver, sig)
                 self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Skipped pre-zone replan for {zname} (no live diff in zone, env_v={cur_env_ver})")
             return zp
         c_p = cur.get("amcl") or cur.get("odom") or [0.0, 0.0, 0.0]
         new_zp = replan_or_patch_zone(self, zp, (float(c_p[0]), float(c_p[1])))
         if not new_zp:
             return zp
-        new_zp["_planned_env_ver"] = cur_env_ver
-        if sig != ENV_SIG_UNAVAILABLE:
-            new_zp["_planned_env_sig"] = sig
+        self._stamp_zone_env(new_zp, cur_env_ver, sig)
         self._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp)
         with self.lock:
-            rs["total_steps"] = self._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=len(new_zp.get("edge_waypoints") or []), floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"))
-            self.wp_total = rs["total_steps"]
+            rs["total_steps"] = self.wp_total = self._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=len(new_zp.get("edge_waypoints") or []), floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"))
         self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Pre-zone replan for {zname} (env_v={cur_env_ver})")
         return new_zp
 
@@ -307,17 +306,18 @@ class MissionPhasesMixin:
         cands = [w for w in ring[ei : min(len(ring) - 1, ei + 10)] if w.get("action", "drive") == "drive" and w.get("phase") == "edge" and not self._edge_waypoints_blocked_by_live_env([w]) and not _is_near_any(w, recent_corners, tol_m=0.15)]
         return (cands[0]["x"], cands[0]["y"]) if cands else (None if recent_corners else c_xy)
 
+    def _build_spliced_ring(self, ring: list, ei: int, new_zp, recent_corners: list, c_xy: tuple, ring_end_xy: tuple, max_extra_wps: int, max_ring_len):
+        ewps = new_zp.get("edge_waypoints") if new_zp else None
+        anchor = self._splice_anchor_xy(ring, ei, recent_corners, c_xy) if ewps else None
+        tail = self._splice_mid_edge_replan(ring, ei, ewps, anchor, ring_end_xy, max_extra_wps=max_extra_wps) if anchor is not None else None
+        if not tail or _tail_repeats_recent_corner(tail, recent_corners): return None
+        new_ring = ring[:ei] + (([ring[ei]] + tail) if self._should_prepend_ring_start(ring[ei], tail[0]) else tail)
+        return None if (max_ring_len is not None and len(new_ring) > max_ring_len) else new_ring
+
     def _try_mid_edge_splice(self, rs: dict, ring: list, ei: int, zid: str, z_idx: int, ring_end_xy: tuple, c_xy: tuple, max_extra_wps: int = 65, cur_env: int = None, max_ring_len: int = None):
         new_zp = self._replan_single_zone(zid, c_xy)
-        recent_corners = _recent_corner_xys(ring, ei, lookback=5)
-        anchor = self._splice_anchor_xy(ring, ei, recent_corners, c_xy) if (new_zp and new_zp.get("edge_waypoints")) else None
-        tail = self._splice_mid_edge_replan(ring, ei, new_zp["edge_waypoints"], anchor, ring_end_xy, max_extra_wps=max_extra_wps) if anchor is not None else None
-        if not tail or _tail_repeats_recent_corner(tail, recent_corners):
-            return None, None
-        tail = ([ring[ei]] + tail) if self._should_prepend_ring_start(ring[ei], tail[0]) else tail
-        new_ring = ring[:ei] + tail
-        if max_ring_len is not None and len(new_ring) > max_ring_len:
-            return None, None
+        new_ring = self._build_spliced_ring(ring, ei, new_zp, _recent_corner_xys(ring, ei, lookback=5), c_xy, ring_end_xy, max_extra_wps, max_ring_len)
+        if new_ring is None: return None, None
         new_zp["_planned_env_ver"] = int(cur_env if cur_env is not None else rs["zone_plans"][z_idx].get("_planned_env_ver", rs.get("planned_env_ver", 0)))
         self._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp, ring_override=new_ring)
         with self.lock:

@@ -20,21 +20,16 @@ def drift_guard_tier2_metrics_ok(res: dict) -> bool:
     )
 
 
-def reject_excessive_recovery_jump(
-    tier: int, raw_dpos: float, raw_dyaw_deg: float, res: dict, motion_profile: str
-) -> bool:
+def _reject_tier3_jump(best_err: float, res: dict) -> bool:
+    return not (best_err <= 0.065 and float(res.get("best_inlier", 0.0)) >= 0.62 and float(res.get("cur_inlier", 1.0)) < 0.35 and float(res.get("cur_trim_err", 0.0)) >= 0.14)
+
+
+def reject_excessive_recovery_jump(tier: int, raw_dpos: float, raw_dyaw_deg: float, res: dict, motion_profile: str) -> bool:
     """Reject large Tier-2/3 pose teleports that risk locking onto symmetric clutter."""
-    best_err = float(res.get("best_err", 9.9))
+    best_err, is_fine = float(res.get("best_err", 9.9)), motion_profile in ("edge", "clean")
     if tier == 2:
-        if abs(raw_dyaw_deg) > 45.0:
-            return True
-        return raw_dpos > 0.45 and (best_err > 0.060 or motion_profile in ("edge", "clean"))
-    if tier == 3 and motion_profile in ("edge", "clean"):
-        best_inl = float(res.get("best_inlier", 0.0))
-        cur_inl = float(res.get("cur_inlier", 1.0))
-        cur_trim = float(res.get("cur_trim_err", 0.0))
-        return not (best_err <= 0.065 and best_inl >= 0.62 and cur_inl < 0.35 and cur_trim >= 0.14)
-    return False
+        return abs(raw_dyaw_deg) > 45.0 or (raw_dpos > 0.45 and (best_err > 0.060 or is_fine))
+    return _reject_tier3_jump(best_err, res) if (tier == 3 and is_fine) else False
 
 
 def is_local_clutter_only(res: dict) -> bool:

@@ -403,11 +403,16 @@ def preserve_dock_bumpout(
     return True
 
 
+def _island_nav_mask_ok(info: dict, shape: tuple, snapped_only: bool) -> bool:
+    nm = info.get("nav_mask")
+    return (not snapped_only or bool(info.get("snapped_rect"))) and nm is not None and nm.shape == shape
+
+
 def build_island_mask(islands: list, shape: tuple, pad: int = 1, snapped_only: bool = True) -> np.ndarray:
     """Union of interior furniture island nav masks, optionally restricted to snapped rects."""
     mask = np.zeros(shape, dtype=bool)
     for info in (islands or []):
-        if (not snapped_only or info.get("snapped_rect")) and info.get("nav_mask") is not None and info["nav_mask"].shape == shape:
+        if _island_nav_mask_ok(info, shape, snapped_only):
             mask |= info["nav_mask"]
     if pad > 0 and np.any(mask):
         for _ in range(int(pad)):
@@ -423,10 +428,8 @@ def keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thic
     if max_d >= min_proj:
         return (span / float(max(1, max_d))) <= 3.5
     eff_res = max(0.01, float(res))
-    max_tab_span = max(4, int(round(0.06 / eff_res)))
-    if eff_res < 0.015:
-        return bool(has_close) and span <= max_tab_span
-    return bool(has_close) and max_d >= 2 and span <= max_tab_span and (len(comp) / float(max_d)) <= 2.2
+    tab_ok = bool(has_close) and span <= max(4, int(round(0.06 / eff_res)))
+    return tab_ok if eff_res < 0.015 else (tab_ok and max_d >= 2 and (len(comp) / float(max_d)) <= 2.2)
 
 
 def _same_chatter_h(r0: int, r1: int, c0: int, c1: int, m: tuple, lim: int) -> bool:

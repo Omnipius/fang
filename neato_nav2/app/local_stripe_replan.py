@@ -87,6 +87,10 @@ def _bridge_chain_ok(nav: np.ndarray, chain: list) -> bool:
     return len(chain) >= 2 and all(_line_clear_on_mask(nav, a, b) for a, b in zip(chain[:-1], chain[1:]))
 
 
+def _bridge_detour_valid(wchain: list, pa: tuple, pb: tuple, gap_m: float) -> bool:
+    return _pts_len_m(wchain) <= gap_m + 0.55 and max(_perp_dev_m(wp, pa, pb) for wp in wchain) <= 0.48
+
+
 def _try_bridge_gap_roi(pts_a: list, pts_b: list, roi: dict):
     pa, pb = pts_a[-1], pts_b[0]
     gap_m = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
@@ -100,7 +104,7 @@ def _try_bridge_gap_roi(pts_a: list, pts_b: list, roi: dict):
     if not _bridge_chain_ok(nav, chain):
         return None
     wchain = [roi2w(roi, p[0], p[1]) for p in chain]
-    if _pts_len_m(wchain) > gap_m + 0.55 or max(_perp_dev_m(wp, pa, pb) for wp in wchain) > 0.48:
+    if not _bridge_detour_valid(wchain, pa, pb, gap_m):
         return None
     return wchain[1:-1] if len(wchain) > 2 else []
 

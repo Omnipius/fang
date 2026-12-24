@@ -36,24 +36,17 @@ from poly_regularize import (  # noqa: F401
 
 
 def _morph_np(mask: np.ndarray, r: int, cross: bool, dilate_op: bool) -> np.ndarray:
-    h, w = mask.shape
-    cval = False if dilate_op else True
+    h, w, cval = mask.shape[0], mask.shape[1], (not dilate_op)
     if cross:
         out = mask.copy()
         for _ in range(r):
             p = np.pad(out, 1, mode="constant", constant_values=cval)
-            a, b, c, d = p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]
-            out = (out | a | b | c | d) if dilate_op else (out & a & b & c & d)
+            nb = (out, p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:])
+            out = np.logical_or.reduce(nb) if dilate_op else np.logical_and.reduce(nb)
         return out
-    padded = np.pad(mask, r, mode="constant", constant_values=cval)
-    out = np.zeros((h, w), dtype=bool) if dilate_op else np.ones((h, w), dtype=bool)
-    r2 = r * r
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            if dx * dx + dy * dy <= r2:
-                sl = padded[r + dy : r + dy + h, r + dx : r + dx + w]
-                out = (out | sl) if dilate_op else (out & sl)
-    return out
+    padded, r2 = np.pad(mask, r, mode="constant", constant_values=cval), r * r
+    sls = [padded[r + dy : r + dy + h, r + dx : r + dx + w] for dy in range(-r, r + 1) for dx in range(-r, r + 1) if dx * dx + dy * dy <= r2]
+    return np.logical_or.reduce(sls) if dilate_op else np.logical_and.reduce(sls)
 
 
 def _morph(mask: np.ndarray, radius: int, cross: bool, dilate_op: bool) -> np.ndarray:
@@ -347,8 +340,12 @@ def _build_denoised_lidar_layer(arr: np.ndarray, nav_arr: np.ndarray, legs_mask:
     return lidar
 
 
-def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05, raw_occ: np.ndarray = None, close_occ=None, island_mask=None, ext_holes=None, meta=None) -> tuple:
-    # Rasterize pixel-corner polygons at 2x scale and sample odd indices (cell centers) to avoid +1 px SE shift/bloat.
+def _dilate_8_bool(mask: np.ndarray) -> np.ndarray:
+    p8 = np.pad(mask, 1, mode="constant", constant_values=False)
+    return p8[:-2, 1:-1] | p8[2:, 1:-1] | p8[1:-1, :-2] | p8[1:-1, 2:] | p8[:-2, :-2] | p8[:-2, 2:] | p8[2:, :-2] | p8[2:, 2:]
+
+
+def _draw_nav_base(h: int, w: int, outer_poly: list, ext_holes, nested_mask: np.ndarray, res: float) -> np.ndarray:
     clean_im = Image.new("L", (w * 2, h * 2), 205)
     draw = ImageDraw.Draw(clean_im)
     if len(outer_poly) >= 3:
@@ -357,18 +354,18 @@ def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.nd
         if len(hp) >= 3:
             draw.polygon(_scale_poly_2x(hp), fill=205)
     for fp in _trace_boundary_polygons(nested_mask):
-        sfp = _regularize_poly(fp, tol_deg=15.0, resolution=resolution)
+        sfp = _regularize_poly(fp, tol_deg=15.0, resolution=res)
         if len(sfp) >= 3:
             draw.polygon(_scale_poly_2x(sfp), fill=205)
     nav_arr = np.array(clean_im, dtype=np.uint8)[1::2, 1::2].copy()
     nav_free = nav_arr == 254
-    p8 = np.pad(nav_free, 1, mode="constant", constant_values=False)
-    dil8 = (
-        p8[:-2, 1:-1] | p8[2:, 1:-1] | p8[1:-1, :-2] | p8[1:-1, 2:]
-        | p8[:-2, :-2] | p8[:-2, 2:] | p8[2:, :-2] | p8[2:, 2:]
-    )
-    nav_arr[(~nav_free) & dil8] = 0
-    tab_keep = np.zeros_like(nav_free)
+    nav_arr[(~nav_free) & _dilate_8_bool(nav_free)] = 0
+    return nav_arr
+
+
+def _rasterize_clean_layers(h: int, w: int, outer_poly: list, nested_mask: np.ndarray, legs_mask: np.ndarray, resolution: float = 0.05, raw_occ: np.ndarray = None, close_occ=None, island_mask=None, ext_holes=None, meta=None) -> tuple:
+    nav_arr = _draw_nav_base(h, w, outer_poly, ext_holes, nested_mask, resolution)
+    nav_free, tab_keep = (nav_arr == 254), np.zeros((h, w), dtype=bool)
     if raw_occ is not None:
         deep_keep, tab_keep = split_thin_wall_keep(_preserve_thin_wall_features(raw_occ, nav_free, resolution=resolution, close_occ=close_occ, exclude_mask=island_mask), nav_free, resolution)
         nav_arr[deep_keep] = 0
@@ -401,43 +398,38 @@ def _mask_raw_occ_clean(occ, wedge_mask, pruned_out, main_free, valid_close, res
     return occ & (~wedge_mask) & (~pruned_blk)
 
 
-def _finalize_reconstruct(arr, res, free, occ, unk, free_before, prune_stats, spec_bar, pruned_out, main_free, ext, valid_close, valid_vis, valid_bumper=None, meta=None, dock_pose=None):
-    h, w = arr.shape
-    orig_mf = main_free
+def _prep_floor_envelope(main_free, ext, occ, res, valid_close, valid_vis, valid_bumper, pruned_out):
     ghost = prune_wall_ghost_lines(occ, main_free, ext, res, valid_vis)
-    if np.any(ghost):
-        ext, main_free, occ = ext & (~ghost), main_free | ghost, occ & (~ghost)
+    ext, main_free, occ = (ext & (~ghost), main_free | ghost, occ & (~ghost)) if np.any(ghost) else (ext, main_free, occ)
     main_free, ext2, _closed = close_unvisited_wall_recesses(main_free, ext, occ, valid_close, valid_vis, res, bumper_mask=valid_bumper)
     occ_for_lidar = occ
     trimmed = ext & (~ext2)
-    if np.any(trimmed):
-        occ = occ & (~trimmed)
-    ext = ext2
-    floor_env = _denoise_preserve_corners(_fill_1px_pinholes(~ext))
-    if occ is occ_for_lidar:
-        occ = occ.copy()
+    occ = (occ & (~trimmed)) if np.any(trimmed) else occ.copy()
+    floor_env = _denoise_preserve_corners(_fill_1px_pinholes(~ext2))
     align_glass_door_panels(floor_env, pruned_out, valid_close, valid_vis, occ, res)
+    return main_free, ext2, occ, occ_for_lidar, floor_env
+
+
+def _finalize_reconstruct(arr, res, free, occ, unk, free_before, prune_stats, spec_bar, pruned_out, main_free, ext, valid_close, valid_vis, valid_bumper=None, meta=None, dock_pose=None):
+    h, w, orig_mf = arr.shape[0], arr.shape[1], main_free
+    main_free, ext, occ, occ_for_lidar, floor_env = _prep_floor_envelope(main_free, ext, occ, res, valid_close, valid_vis, valid_bumper, pruned_out)
     env_polys0 = _trace_boundary_polygons(floor_env)
     if not env_polys0:
-        base_stats = {"nested_furniture_count": 0, "leg_clusters": 0, "ajar_doors_opened": 0, "outer_verts": 0, "diag_edges": 0, "free_cells_before": free_before, "free_cells_after": free_before, **prune_stats}
-        return {"nav": arr.copy(), "display": arr.copy(), "lidar": arr.copy(), "islands": [], "furniture_outlines": [], "specular_mask": spec_bar, "stats": base_stats}
+        return {"nav": arr.copy(), "display": arr.copy(), "lidar": arr.copy(), "islands": [], "furniture_outlines": [], "specular_mask": spec_bar, "stats": {"nested_furniture_count": 0, "leg_clusters": 0, "ajar_doors_opened": 0, "outer_verts": 0, "diag_edges": 0, "free_cells_before": free_before, "free_cells_after": free_before, **prune_stats}}
     env_polys0.sort(key=len, reverse=True)
     floor_env, doors_opened, wedge_mask = _open_ajar_doors(floor_env, env_polys0[0], res)
     env_polys = sorted(_trace_boundary_polygons(floor_env), key=len, reverse=True)
     outer_poly = _regularize_poly(env_polys[0], tol_deg=15.0, resolution=res)
     ext_holes = [_regularize_poly(hp, tol_deg=15.0, resolution=res) for hp in env_polys[1:] if len(hp) >= 4]
     nested_mask, legs_mask, nested_count, _leg_clusters, islands = _classify_interior_components(arr, main_free, ext, unk, occ, resolution=res, close_occ=valid_close, visited_mask=valid_vis)
-    if harmonize_twin_solid_islands(islands, arr, res, visited_mask=valid_vis):
-        nested_mask = build_island_mask(islands, arr.shape, pad=0, snapped_only=False)
+    nested_mask = build_island_mask(islands, arr.shape, pad=0, snapped_only=False) if harmonize_twin_solid_islands(islands, arr, res, visited_mask=valid_vis) else nested_mask
     island_mask = build_island_mask(islands, arr.shape, pad=1, snapped_only=False)
     raw_occ_clean = _mask_raw_occ_clean(occ, wedge_mask, pruned_out, orig_mf & main_free, valid_close, res)
     raw_lidar_clean = _mask_raw_occ_clean(occ_for_lidar, wedge_mask, pruned_out, orig_mf & main_free, valid_close, res)
     nav_arr, display_arr, free_after, kept_legs, removed_leg_noise, clean_leg_count, outlines = _rasterize_clean_layers(h, w, outer_poly, nested_mask, legs_mask, resolution=res, raw_occ=raw_occ_clean, close_occ=valid_close, island_mask=island_mask, ext_holes=ext_holes, meta=meta)
-    if meta is not None and preserve_dock_bumpout(nav_arr, display_arr, arr, valid_close, meta, dock_pose=dock_pose):
-        free_after = int(np.count_nonzero(nav_arr == 254))
+    free_after = int(np.count_nonzero(nav_arr == 254)) if (meta is not None and preserve_dock_bumpout(nav_arr, display_arr, arr, valid_close, meta, dock_pose=dock_pose)) else free_after
     lidar_arr = _build_denoised_lidar_layer(arr, nav_arr, kept_legs, raw_lidar_clean, valid_close, res, removed_leg_noise=removed_leg_noise)
-    stats = {"nested_furniture_count": nested_count, "leg_clusters": clean_leg_count, "furniture_outlines": len(outlines), "ajar_doors_opened": doors_opened, "outer_verts": len(outer_poly), "diag_edges": _diag_or_base(outer_poly), "free_cells_before": free_before, "free_cells_after": free_after, **prune_stats}
-    return {"nav": nav_arr, "display": display_arr, "lidar": lidar_arr, "islands": islands, "furniture_outlines": outlines, "specular_mask": spec_bar, "stats": stats}
+    return {"nav": nav_arr, "display": display_arr, "lidar": lidar_arr, "islands": islands, "furniture_outlines": outlines, "specular_mask": spec_bar, "stats": {"nested_furniture_count": nested_count, "leg_clusters": clean_leg_count, "furniture_outlines": len(outlines), "ajar_doors_opened": doors_opened, "outer_verts": len(outer_poly), "diag_edges": _diag_or_base(outer_poly), "free_cells_before": free_before, "free_cells_after": free_after, **prune_stats}}
 
 
 def _run_reconstruct(arr: np.ndarray, resolution: float = 0.05, close_occ=None, visited_mask=None, bumper_mask=None, meta=None, dock_pose=None) -> dict:

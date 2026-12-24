@@ -211,20 +211,24 @@ class CleanedAreaTracker:
             return True
         return False
 
+    @staticmethod
+    def _unpack_odom_tf(odom, tf_map_odom) -> tuple:
+        ox = float(odom[0]) if (odom and len(odom) >= 2) else None
+        oy = float(odom[1]) if (odom and len(odom) >= 2) else None
+        tf_t = tuple(float(v) for v in tf_map_odom[:3]) if (tf_map_odom and len(tf_map_odom) >= 3) else None
+        return ox, oy, tf_t
+
     def record_pose(
         self, x: float, y: float, cleaning: bool, odom: list = None,
         tf_map_odom: list = None, pose_fix_seq: int = None, th: float = None,
     ):
         px_f, py_f = float(x), float(y)
         px, py, c_flag = round(px_f, 3), round(py_f, 3), (1 if cleaning else 0)
-        ox = float(odom[0]) if (odom and len(odom) >= 2) else None
-        oy = float(odom[1]) if (odom and len(odom) >= 2) else None
-        tf_t = tuple(float(v) for v in tf_map_odom[:3]) if (tf_map_odom and len(tf_map_odom) >= 3) else None
+        ox, oy, tf_t = self._unpack_odom_tf(odom, tf_map_odom)
         with self.lock:
             cur_th = self._resolve_heading(px, py, th)
-            if self._handle_pose_fix_seq(pose_fix_seq, px, py, px_f, py_f, c_flag, ox, oy, cur_th, cleaning, tf_t):
-                return
-            self._record_regular_pose(px, py, px_f, py_f, c_flag, ox, oy, cur_th, cleaning)
+            if not self._handle_pose_fix_seq(pose_fix_seq, px, py, px_f, py_f, c_flag, ox, oy, cur_th, cleaning, tf_t):
+                self._record_regular_pose(px, py, px_f, py_f, c_flag, ox, oy, cur_th, cleaning)
 
     def _record_regular_pose(self, px, py, px_f, py_f, c_flag, ox, oy, cur_th, cleaning: bool):
         prev_pose = self._prev_clean_pose(px_f, py_f, cur_th) if cleaning else None

@@ -300,29 +300,32 @@ class PathEventsMixin:
         st, cont = self._apply_proactive_replan_result(ps, blk_d, n_hits, abort_check)
         return self._proactive_resume_if_needed(ps, st, cont, was_moving)
 
-    def _apply_proactive_replan_result(self, ps: dict, blk_d: float, n_hits: int, abort_check):
+    def _proactive_recovery_route(self, ps: dict, blk_d: float, n_hits: int, abort_check):
         x, y, yaw = ps["x"], ps["y"], ps["yaw"]
-        pts2 = self._compute_global_path(x, y, yaw)
-        clear = bool(pts2) and not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
-        detour = bool(pts2) and any(self._point_to_polyline_dist(px, py, ps["pts"]) >= 0.08 for px, py in pts2[:14])
-        if not self._edge_detour_ok_or_reject(pts2, x, y, ps["ls_xy"], "Proactive detour exceeds ideal corridor for"):
+        pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=ps["allow_goal_nudge"])
+        if pts2:
+            self._suppress_rejoin_if_needed(ps)
+            self.get_logger().info(f"[PROACTIVE_REPLAN] Recovery route around live LIDAR obstacle to ({x:.2f},{y:.2f}) ({len(pts2)} pts)")
+            return self._send_proactive_pts(ps, pts2, abort_check)
+        self.get_logger().warning(f"[PROACTIVE_UNREACHABLE] No live-map route to ({x:.2f},{y:.2f}) ({blk_d:.2f}m ahead, {n_hits} hits)")
+        self._send_line("#STOP_WHEELS")
+        self.last_error = "ComputePathToPose found no path around live LIDAR obstacle"
+        return GoalStatus.STATUS_ABORTED, True
+
+    def _apply_proactive_replan_result(self, ps: dict, blk_d: float, n_hits: int, abort_check):
+        pts2 = self._compute_global_path(ps["x"], ps["y"], ps["yaw"])
+        if not self._edge_detour_ok_or_reject(pts2, ps["x"], ps["y"], ps["ls_xy"], "Proactive detour exceeds ideal corridor for"):
             self._send_line("#STOP_WHEELS")
             self.last_error = "Edge detour too wide; replanning"
             return GoalStatus.STATUS_ABORTED, True
-        if pts2 and (clear or detour):
+        if not pts2:
+            return self._proactive_recovery_route(ps, blk_d, n_hits, abort_check)
+        clear = not self._path_blocked_by_scan(pts2, lookahead_m=1.1)[0]
+        detour = any(self._point_to_polyline_dist(px, py, ps["pts"]) >= 0.08 for px, py in pts2[:14])
+        if clear or detour:
             self._suppress_rejoin_if_needed(ps)
             self.get_logger().info(f"[PROACTIVE_REPLAN] Live LIDAR obstacle ({blk_d:.2f}m ahead, {n_hits} hits) -> curving around ({len(pts2)} pts)")
             return self._send_proactive_pts(ps, pts2, abort_check)
-        if not pts2:
-            pts2 = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=ps["allow_goal_nudge"])
-            if pts2:
-                self._suppress_rejoin_if_needed(ps)
-                self.get_logger().info(f"[PROACTIVE_REPLAN] Recovery route around live LIDAR obstacle to ({x:.2f},{y:.2f}) ({len(pts2)} pts)")
-                return self._send_proactive_pts(ps, pts2, abort_check)
-            self.get_logger().warning(f"[PROACTIVE_UNREACHABLE] No live-map route to ({x:.2f},{y:.2f}) ({blk_d:.2f}m ahead, {n_hits} hits)")
-            self._send_line("#STOP_WHEELS")
-            self.last_error = "ComputePathToPose found no path around live LIDAR obstacle"
-            return GoalStatus.STATUS_ABORTED, True
         return None, False
 
     def _send_proactive_pts(self, ps: dict, pts2: list, abort_check):
@@ -374,9 +377,12 @@ class PathEventsMixin:
         goal_xy = (ps["x"], ps["y"])
         return self._point_to_polyline_dist(rx, ry, [ps["ls_xy"], goal_xy]) > 0.08 and not self._detour_still_widening(ps["pts"], rx, ry, ps["ls_xy"], goal_xy)
 
+    def _rejoin_suppressed(self, sup, rx: float, ry: float) -> bool:
+        return sup is not None and math.hypot(rx - sup[0], ry - sup[1]) < 0.35
+
     def _eligible_for_line_rejoin(self, ps: dict, rx: float, ry: float, dist_goal: float, thresh: float, now: float) -> bool:
-        ls_xy, sup = ps["ls_xy"], ps["rejoin_suppress_xy"]
-        if not ls_xy or ps["pts_is_ideal_line"] or (sup is not None and math.hypot(rx - sup[0], ry - sup[1]) < 0.35):
+        ls_xy = ps["ls_xy"]
+        if not ls_xy or ps["pts_is_ideal_line"] or self._rejoin_suppressed(ps["rejoin_suppress_xy"], rx, ry):
             return False
         if self.motion_profile == "edge":
             return self._edge_line_rejoin_due(ps, rx, ry, dist_goal, now)

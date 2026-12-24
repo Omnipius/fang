@@ -118,17 +118,7 @@ def _deskew_for_driver(driver, ranges: list, vx: float, vth: float, scan_seq):
     return lx_r, ly_r, lx_off, ly_off, td, cr
 
 
-def feed_zero_prior_2cm_scan(driver, ranges: list, scan_odom: tuple, scan_seq=None, scan_vx=None, scan_vth=None) -> bool:
-    """Deskew, correlatively align onto live 2 cm map, update TF, and integrate scan + IR."""
-    builder = getattr(driver, "_remap_2cm", None)
-    if builder is None or ranges is None or len(ranges) < 360:
-        return False
-    tracker = _get_tracker(driver)
-    eff_odom = _effective_odom(driver, scan_odom)
-    # Never paint AutoCalibrator's 13-step spins or wall touches into the floor map.
-    if getattr(driver, "busy_maneuver", None) == "auto_cal":
-        tracker.set_odom_baseline(eff_odom)
-        return False
+def _feed_2cm_active(driver, builder, tracker, ranges, scan_odom, eff_odom, scan_seq, scan_vx, scan_vth) -> bool:
     pred_pose = tracker.predict_pose(eff_odom) if tracker.last_pose is not None else _scan_pose_in_map(driver, scan_odom)
     vx, vth = _scan_vel_pair(driver, scan_vx, scan_vth)
     if abs(vth) > 0.35:
@@ -136,13 +126,22 @@ def feed_zero_prior_2cm_scan(driver, ranges: list, scan_odom: tuple, scan_seq=No
         tracker.mark_wide_search()
         return False
     lx_r, ly_r, lx_off, ly_off, td, cr = _deskew_for_driver(driver, ranges, vx, vth, scan_seq)
-    if lx_r.size < 16:
-        return False
-    aligned = _align_and_commit_pose(driver, builder, tracker, lx_r, ly_r, pred_pose, eff_odom, vth)
+    aligned = _align_and_commit_pose(driver, builder, tracker, lx_r, ly_r, pred_pose, eff_odom, vth) if lx_r.size >= 16 else None
     if aligned is None:
         return False
-    ax, ay, ath = aligned
-    ok = builder.integrate_deskewed_scan(ax, ay, ath, lx_r, ly_r, laser_x=lx_off, laser_y=ly_off, tilt_dropped=td, clear_reach=cr)
+    ok = builder.integrate_deskewed_scan(*aligned, lx_r, ly_r, laser_x=lx_off, laser_y=ly_off, tilt_dropped=td, clear_reach=cr)
     if ok:
-        _forward_ir_sample(driver, builder, ranges, ax, ay, ath, td)
+        _forward_ir_sample(driver, builder, ranges, *aligned, td)
     return bool(ok)
+
+
+def feed_zero_prior_2cm_scan(driver, ranges: list, scan_odom: tuple, scan_seq=None, scan_vx=None, scan_vth=None) -> bool:
+    """Deskew, correlatively align onto live 2 cm map, update TF, and integrate scan + IR."""
+    builder = getattr(driver, "_remap_2cm", None)
+    if builder is None or ranges is None or len(ranges) < 360:
+        return False
+    tracker, eff_odom = _get_tracker(driver), _effective_odom(driver, scan_odom)
+    if getattr(driver, "busy_maneuver", None) == "auto_cal":
+        tracker.set_odom_baseline(eff_odom)
+        return False
+    return _feed_2cm_active(driver, builder, tracker, ranges, scan_odom, eff_odom, scan_seq, scan_vx, scan_vth)

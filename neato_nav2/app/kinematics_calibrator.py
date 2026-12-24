@@ -301,30 +301,33 @@ class KinematicsCalibrator:
         except Exception:
             pass
 
-    def _compute_preview(self, draft: dict, saved: dict) -> dict | None:
-        rw, fw, bw, sp = draft.get("right_wall"), draft.get("front_wall"), draft.get("rear_wall"), draft.get("spin")
-        if not (rw or fw or bw or sp):
-            return None
-        cand = dict(saved)
+    @staticmethod
+    def _apply_rw_preview(cand: dict, rw):
         if rw:
             cand["wall_sensor_zero_mm"] = float(rw["wall_sensor_zero_mm"])
             if "d_half_w_est_m" in rw:
                 cand["d_half_w"] = float(rw["d_half_w_est_m"])
+
+    @staticmethod
+    def _apply_spin_preview(cand: dict, sp) -> float:
+        if not sp:
+            return cand["laser_x_offset"] * 1000.0
+        for k in ("wheel_base_m", "laser_x_offset", "laser_y_offset", "rms_residual_mm"):
+            cand[k] = float(sp[k])
+        cand["lds_is_cw"] = bool(sp["lds_is_cw"])
+        return float(sp["laser_x_offset_mm"])
+
+    def _compute_preview(self, draft: dict, saved: dict) -> dict | None:
+        rw, fw, bw, sp = draft.get("right_wall"), draft.get("front_wall"), draft.get("rear_wall"), draft.get("spin")
+        if not any((rw, fw, bw, sp)):
+            return None
+        cand = dict(saved)
+        self._apply_rw_preview(cand, rw)
         t_front_mm = float(fw["turret_to_front_mm"]) if fw else round(cand["turret_to_front_m"] * 1000.0, 1)
         t_rear_mm = float(bw["turret_to_rear_mm"]) if bw else round(cand["turret_to_rear_m"] * 1000.0, 1)
-        cand["turret_to_front_m"] = round(t_front_mm / 1000.0, 4)
-        cand["turret_to_rear_m"] = round(t_rear_mm / 1000.0, 4)
-        if sp:
-            lx_mm = float(sp["laser_x_offset_mm"])
-            cand["wheel_base_m"] = float(sp["wheel_base_m"])
-            cand["laser_x_offset"] = float(sp["laser_x_offset"])
-            cand["laser_y_offset"] = float(sp["laser_y_offset"])
-            cand["lds_is_cw"] = bool(sp["lds_is_cw"])
-            cand["rms_residual_mm"] = float(sp["rms_residual_mm"])
-        else:
-            lx_mm = cand["laser_x_offset"] * 1000.0
-        cand["d_front_x"] = round((t_front_mm + lx_mm) / 1000.0, 4)
-        cand["d_rear_r"] = round((t_rear_mm - lx_mm) / 1000.0, 4)
+        cand["turret_to_front_m"], cand["turret_to_rear_m"] = round(t_front_mm / 1000.0, 4), round(t_rear_mm / 1000.0, 4)
+        lx_mm = self._apply_spin_preview(cand, sp)
+        cand["d_front_x"], cand["d_rear_r"] = round((t_front_mm + lx_mm) / 1000.0, 4), round((t_rear_mm - lx_mm) / 1000.0, 4)
         return cand
 
     def start_step(self, step_name: str):

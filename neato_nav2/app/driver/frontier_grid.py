@@ -216,34 +216,30 @@ def _astar_coarse(safe_c: np.ndarray, start_rc: tuple, goal_rc: tuple) -> list:
     return []
 
 
+def _snap_coarse_rc(safe_c: np.ndarray, rows: np.ndarray, cols: np.ndarray, rc: tuple) -> tuple:
+    r, c = rc
+    if safe_c[r, c]:
+        return r, c
+    idx = int(np.argmin((rows - r) ** 2 + (cols - c) ** 2))
+    return int(rows[idx]), int(cols[idx])
+
+
 def plan_frontier_path(
-    raw_grid: np.ndarray,
-    res: float,
-    ox: float,
-    oy: float,
-    start_xy: tuple,
-    goal_xy: tuple,
-    robot_radius_m: float = 0.18,
+    raw_grid: np.ndarray, res: float, ox: float, oy: float,
+    start_xy: tuple, goal_xy: tuple, robot_radius_m: float = 0.18,
 ) -> list:
     """Plan an obstacle-safe world waypoint list from start_xy to goal_xy on raw_grid."""
     if raw_grid is None or raw_grid.ndim != 2 or raw_grid.size == 0:
         return []
     free_c, occ_c, _unk_c, k, c_res = _pool_coarse(raw_grid, res, coarse_res=0.06)
     safe_c = free_c & (~disk_dilation(occ_c, max(1.0, (robot_radius_m + 0.04) / c_res)))
-    h = raw_grid.shape[0]
-    hc, wc = safe_c.shape
     rows, cols = np.where(safe_c)
     if rows.size == 0:
         return []
-    sr, sc = _world_to_coarse(start_xy, h, hc, wc, k, res, ox, oy)
-    gr, gc = _world_to_coarse(goal_xy, h, hc, wc, k, res, ox, oy)
-    if not safe_c[sr, sc]:
-        idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
-        sr, sc = int(rows[idx]), int(cols[idx])
-    if not safe_c[gr, gc]:
-        idx = int(np.argmin((rows - gr) ** 2 + (cols - gc) ** 2))
-        gr, gc = int(rows[idx]), int(cols[idx])
-    raw_path = _astar_coarse(safe_c, (sr, sc), (gr, gc))
+    h, (hc, wc) = raw_grid.shape[0], safe_c.shape
+    src = _snap_coarse_rc(safe_c, rows, cols, _world_to_coarse(start_xy, h, hc, wc, k, res, ox, oy))
+    dst = _snap_coarse_rc(safe_c, rows, cols, _world_to_coarse(goal_xy, h, hc, wc, k, res, ox, oy))
+    raw_path = _astar_coarse(safe_c, src, dst)
     if not raw_path:
         return []
     pruned = _prune_path_los(safe_c, raw_path)

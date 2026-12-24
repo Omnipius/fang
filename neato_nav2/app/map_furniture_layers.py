@@ -74,18 +74,22 @@ def _step_side(bbox: tuple, side: str, shape: tuple, raw_occ: np.ndarray, visite
     return None
 
 
-def _find_grazed_side(bbox: tuple, edge_cov: dict):
-    by0, by1, bx0, bx1 = bbox
-    h_px, w_px = by1 - by0 + 1, bx1 - bx0 + 1
-    if not (0.68 <= (float(min(h_px, w_px)) / float(max(1, max(h_px, w_px)))) <= 0.98):
-        return None
+def _grazed_ratio_ok(h_px: int, w_px: int) -> bool:
+    return 0.68 <= (float(min(h_px, w_px)) / float(max(1, max(h_px, w_px)))) <= 0.98
+
+
+def _grazed_side_from_cov(edge_cov: dict):
     strong = [k for k, v in edge_cov.items() if v >= 0.65]
     weak = [k for k, v in edge_cov.items() if v < 0.50]
-    if len(strong) != 3 or len(weak) != 1:
+    return weak[0] if (len(strong) == 3 and len(weak) == 1) else None
+
+
+def _find_grazed_side(bbox: tuple, edge_cov: dict):
+    h_px, w_px = bbox[1] - bbox[0] + 1, bbox[3] - bbox[2] + 1
+    side = _grazed_side_from_cov(edge_cov) if _grazed_ratio_ok(h_px, w_px) else None
+    if side is None:
         return None
-    side = weak[0]
-    too_long = (h_px >= w_px) if side in ("N", "S") else (w_px >= h_px)
-    return None if too_long else side
+    return None if ((h_px >= w_px) if side in ("N", "S") else (w_px >= h_px)) else side
 
 
 def _extend_grazed_side(bbox: tuple, edge_cov: dict, raw_occ: np.ndarray, res: float, visited_mask) -> tuple:

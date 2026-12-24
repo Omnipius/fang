@@ -232,11 +232,20 @@ class LocalizationMixin:
             return self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off, aux=aux)
         return self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, allow_global=False, aux=aux)
 
+    def _reloc_apply_accepted(self, res: dict, scan_odom, scan_seq, cur_x: float, cur_y: float, cur_yaw: float) -> dict:
+        bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
+        kw = {"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if scan_odom is not None else {}
+        self._set_map_pose(bx, by, byaw, is_pose_fix=True, **kw)
+        self._last_localized_scan_seq, self._high_err_streak, self._drift_fix_needed = scan_seq, 0, False
+        self.get_logger().warning(f"[LOC_RECOVER] tier={res.get('tier', 0)} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
+        return {"reseeded": True, "old_amcl": [round(cur_x, 3), round(cur_y, 3), round(cur_yaw, 3)], "old_err": res["cur_err"], "new_amcl": list(self.amcl_pose), "new_err": res["best_err"]}
+
     def _auto_relocalize_if_drifted(self, force_global: bool = False) -> dict:
         """Detect pose drift via Chamfer scan-to-map matcher and update map->odom TF directly."""
-        smap = None if self._scan_too_stale_for_reloc(force_global) else self._guard_load_map()
+        stale = self._scan_too_stale_for_reloc(force_global)
+        smap = None if stale else self._guard_load_map()
         if smap is None:
-            return {"reseeded": False, "reason": "stale_or_frozen_scan" if self._scan_too_stale_for_reloc(force_global) else "no_static_map"}
+            return {"reseeded": False, "reason": "stale_or_frozen_scan" if stale else "no_static_map"}
         with (getattr(self, "_loc_lock", None) or nullcontext()):
             ranges, scan_odom, scan_seq = self._snapshot_scan_and_map()
             scan_odom = self._validated_scan_odom(scan_odom)
@@ -246,13 +255,10 @@ class LocalizationMixin:
                 return {"reseeded": False, **res}
             if not res.get("accept"):
                 return {"reseeded": False, "cur_err": res["cur_err"], "best_err": res["best_err"], "reason": "pose_ok" if (not force_global and res["cur_err"] <= 0.10) else "no_confident_match"}
-            bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]
-            self._set_map_pose(bx, by, byaw, is_pose_fix=True, **({"ox": scan_odom[0], "oy": scan_odom[1], "oth": scan_odom[2]} if scan_odom is not None else {}))
-            self._last_localized_scan_seq, self._high_err_streak, self._drift_fix_needed = scan_seq, 0, False
-            self.get_logger().warning(f"[LOC_RECOVER] tier={res.get('tier', 0)} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
+            out = self._reloc_apply_accepted(res, scan_odom, scan_seq, cur_x, cur_y, cur_yaw)
         self._clear_costmaps()
         self._wait_fresh_scan(timeout=2.5)
-        return {"reseeded": True, "old_amcl": [round(cur_x, 3), round(cur_y, 3), round(cur_yaw, 3)], "old_err": res["cur_err"], "new_amcl": list(self.amcl_pose), "new_err": res["best_err"]}
+        return out
 
     def _tier1_gains(self, is_clean: bool, best_err: float, best_inlier: float) -> tuple:
         if not is_clean:
@@ -283,12 +289,12 @@ class LocalizationMixin:
         lim = math.radians(max_dyaw_deg)
         return (cur_x + sx, cur_y + sy, wrap_angle(cur_yaw + max(-lim, min(lim, alpha_yaw * wrap_angle(byaw - cur_yaw)))), raw_dpos < 0.012 and abs(raw_dyaw_deg) < 0.4)
 
+    def _guard_blocked(self) -> bool:
+        stalled = getattr(self, "lds_stalled_ev", None)
+        return bool(self.busy_maneuver in ("dock_backup", "undock") or self.wheel_drops or (stalled is not None and stalled.is_set()))
+
     def _guard_should_run(self) -> bool:
-        if not (self.engaged and self.auto_mode and self.mode == "nav"):
-            return False
-        if self.busy_maneuver in ("dock_backup", "undock") or self.wheel_drops:
-            return False
-        if getattr(self, "lds_stalled_ev", None) is not None and self.lds_stalled_ev.is_set():
+        if not (self.engaged and self.auto_mode and self.mode == "nav") or self._guard_blocked():
             return False
         return not (getattr(self, "_stationary_fix_active", False) or getattr(self, "_in_corner_maneuver", False) or int(getattr(self, "esp_mode", 0)) in (3, 4))
 

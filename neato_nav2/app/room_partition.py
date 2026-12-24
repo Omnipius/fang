@@ -61,6 +61,15 @@ def _append_run_if_long(runs: list, p0: tuple, p1: tuple):
         runs.append(([round(p0[0], 3), round(p0[1], 3)], [round(p1[0], 3), round(p1[1], 3)]))
 
 
+def _step_inside_state(inside: bool, run_start, wx: float, wy: float, prev_xy: tuple, runs: list):
+    if inside and run_start is None:
+        return (wx, wy)
+    if (not inside) and run_start is not None:
+        _append_run_if_long(runs, run_start, prev_xy)
+        return None
+    return run_start
+
+
 def _sample_edge_inside_runs(ax: float, ay: float, bx: float, by: float, main_free: np.ndarray, meta: dict) -> list:
     h, w = main_free.shape
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
@@ -74,12 +83,8 @@ def _sample_edge_inside_runs(ax: float, ay: float, bx: float, by: float, main_fr
         wx, wy = ax + t * (bx - ax), ay + t * (by - ay)
         r, c = _w2rc(wx, wy, h, ox, oy, res)
         inside = 0 <= r < h and 0 <= c < w and bool(main_free[r, c])
-        if inside and run_start is None:
-            run_start = (wx, wy)
-        elif (not inside) and run_start is not None:
-            p1 = (ax + (k - 1) / float(steps) * (bx - ax), ay + (k - 1) / float(steps) * (by - ay))
-            _append_run_if_long(runs, run_start, p1)
-            run_start = None
+        prev_xy = (ax + (k - 1) / float(steps) * (bx - ax), ay + (k - 1) / float(steps) * (by - ay))
+        run_start = _step_inside_state(inside, run_start, wx, wy, prev_xy, runs)
     if run_start is not None:
         _append_run_if_long(runs, run_start, (bx, by))
     return runs
@@ -133,40 +138,49 @@ def migrate_legacy_dividers(data: dict, main_free: np.ndarray, meta: dict, slugi
     data["room_dividers"] = [{"id": f"div_{idx + 1}", "points": seg} for idx, seg in enumerate(_dedup_segments(raw_segs))]
 
 
+def _hits_other_divider(rr: int, cc: int, div_bases: list, skip_idx: int) -> bool:
+    return any(j != skip_idx and b is not None and b[rr, cc] for j, b in enumerate(div_bases))
+
+
 def _extend_endpoint(pt: tuple, prev_pt: tuple, main_free: np.ndarray, div_bases: list, skip_idx: int, max_steps: int = 30) -> tuple:
     h, w = main_free.shape
     dr, dc = pt[0] - prev_pt[0], pt[1] - prev_pt[1]
     ll = math.hypot(dr, dc)
     if ll <= 1e-6:
         return pt
-    ur, uc = dr / ll, dc / ll
-    sr, sc = float(pt[0]), float(pt[1])
+    ur, uc, sr, sc = dr / ll, dc / ll, float(pt[0]), float(pt[1])
     for _ in range(max_steps):
         rr, cc = int(round(sr)), int(round(sc))
-        if not (0 <= rr < h and 0 <= cc < w) or not main_free[rr, cc]:
-            break
-        if any(j != skip_idx and b is not None and b[rr, cc] for j, b in enumerate(div_bases)):
+        if not (0 <= rr < h and 0 <= cc < w and main_free[rr, cc]) or _hits_other_divider(rr, cc, div_bases, skip_idx):
             break
         sr += ur
         sc += uc
     return (int(round(sr)), int(round(sc)))
 
 
-def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -> np.ndarray:
-    h, w = main_free.shape
-    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
-    div_w = max(2, cells_for_m(0.06, res))
-    max_ext = cells_for_m(1.5, res, min_cells=30)
-    div_bases = []
+def _draw_line_mask(w: int, h: int, pts: list, width: int) -> np.ndarray:
+    img = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(img).line(pts, fill=255, width=width)
+    return np.array(img, dtype=np.uint8) > 0
+
+
+def _divider_base_masks(dividers: list, h: int, w: int, ox: float, oy: float, res: float, div_w: int) -> list:
+    bases = []
     for d in dividers:
         pts = d.get("points") or []
         if len(pts) < 2:
-            div_bases.append(None)
+            bases.append(None)
             continue
-        di = Image.new("L", (w, h), 0)
-        pxs = [(_w2rc(p[0], p[1], h, ox, oy, res)[1], _w2rc(p[0], p[1], h, ox, oy, res)[0]) for p in pts]
-        ImageDraw.Draw(di).line(pxs, fill=255, width=div_w)
-        div_bases.append(np.array(di, dtype=np.uint8) > 0)
+        rcs = [_w2rc(p[0], p[1], h, ox, oy, res) for p in pts]
+        bases.append(_draw_line_mask(w, h, [(c, r) for r, c in rcs], div_w))
+    return bases
+
+
+def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -> np.ndarray:
+    h, w = main_free.shape
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    div_w, max_ext = max(2, cells_for_m(0.06, res)), cells_for_m(1.5, res, min_cells=30)
+    div_bases = _divider_base_masks(dividers, h, w, ox, oy, res, div_w)
     div_img = Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(div_img)
     for idx, d in enumerate(dividers):
@@ -178,9 +192,7 @@ def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -
         px_pts[-1] = _extend_endpoint(px_pts[-1], px_pts[-2], main_free, div_bases, idx, max_steps=max_ext)
         ext_pts = [(c, r) for r, c in px_pts]
         draw.line(ext_pts, fill=255, width=div_w)
-        ext_img = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(ext_img).line(ext_pts, fill=255, width=div_w)
-        div_bases[idx] = np.array(ext_img, dtype=np.uint8) > 0
+        div_bases[idx] = _draw_line_mask(w, h, ext_pts, div_w)
     return np.array(div_img, dtype=np.uint8) > 0
 
 
@@ -278,43 +290,40 @@ def _next_default_room_name(used_names: set, single_undivided: bool) -> str:
     return f"Room {n_num}"
 
 
+def _assign_room_identity(ro: dict, r_idx: int, existing_labels: list, used_idx: set, used_ids: set, used_names: set, single_undivided: bool, meta: dict, slugify_fn, unique_id_fn) -> tuple:
+    matched = _match_room_label(ro["mask"], existing_labels, used_idx, meta)
+    if matched:
+        rname = (matched.get("name") or f"Room {r_idx + 1}").strip()
+        rcolor = matched.get("color") or ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
+        rid = unique_id_fn(matched.get("id") or slugify_fn(rname, "room"), used_ids)
+    else:
+        rname = _next_default_room_name(used_names, single_undivided)
+        rcolor = ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
+        rid = unique_id_fn(slugify_fn(rname, "room"), used_ids)
+    used_ids.add(rid)
+    used_names.add(rname)
+    return rid, rname, rcolor
+
+
 def partition_rooms_data(data: dict, meta: dict, map_pgm: str, slugify_fn, unique_id_fn) -> list:
     """Compute wall-hugging rooms from map_pgm and update data['cleaning_zones'] / ['room_labels']."""
     if not os.path.exists(map_pgm):
         return []
     with Image.open(map_pgm) as im:
-        arr = np.array(im.convert("L"), dtype=np.uint8)
-    free = arr >= 230
+        free = np.array(im.convert("L"), dtype=np.uint8) >= 230
     if not np.any(free):
         return []
     main_free = _largest_free_component(free)
     if "room_dividers" not in data:
         migrate_legacy_dividers(data, main_free, meta, slugify_fn)
-    dividers = list(data.setdefault("room_dividers", []))
-    existing_labels = list(data.setdefault("room_labels", []))
+    dividers, existing_labels = list(data.setdefault("room_dividers", [])), list(data.setdefault("room_labels", []))
     part_floor = main_free & (~_rasterize_divider_mask(main_free, dividers, meta))
     label_grid, large_count = _label_and_expand_rooms(main_free, part_floor, res=float(meta["resolution"]))
     room_objs = _build_room_objects(label_grid, large_count, meta)
-
-    used_idx, used_ids, used_names = set(), set(), set()
-    new_zones, new_labels = [], []
+    used_idx, used_ids, used_names, new_zones, new_labels = set(), set(), set(), [], []
     for r_idx, ro in enumerate(room_objs):
-        matched = _match_room_label(ro["mask"], existing_labels, used_idx, meta)
-        if matched:
-            rname = (matched.get("name") or f"Room {r_idx + 1}").strip()
-            rcolor = matched.get("color") or ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
-            rid = unique_id_fn(matched.get("id") or slugify_fn(rname, "room"), used_ids)
-        else:
-            rname = _next_default_room_name(used_names, len(room_objs) == 1 and not dividers)
-            rcolor = ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
-            rid = unique_id_fn(slugify_fn(rname, "room"), used_ids)
-        used_ids.add(rid)
-        used_names.add(rname)
-        new_zones.append({
-            "id": rid, "name": rname, "color": rcolor,
-            "polygon": ro["polygon"], "label_xy": ro["label_xy"], "area_m2": ro["area_m2"],
-        })
+        rid, rname, rcolor = _assign_room_identity(ro, r_idx, existing_labels, used_idx, used_ids, used_names, len(room_objs) == 1 and not dividers, meta, slugify_fn, unique_id_fn)
+        new_zones.append({"id": rid, "name": rname, "color": rcolor, "polygon": ro["polygon"], "label_xy": ro["label_xy"], "area_m2": ro["area_m2"]})
         new_labels.append({"id": rid, "name": rname, "color": rcolor, "anchor": ro["label_xy"]})
-    data["cleaning_zones"] = new_zones
-    data["room_labels"] = new_labels
+    data["cleaning_zones"], data["room_labels"] = new_zones, new_labels
     return new_zones

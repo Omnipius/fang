@@ -185,19 +185,22 @@ class FrontierExplorer:
     def _drive_waypoints(self, wps: list) -> bool:
         return all(self._drive_leg_to(wx, wy) for wx, wy in wps)
 
+    def _link_lost(self) -> bool:
+        return not getattr(self.driver, "engaged", False) or getattr(self.driver, "sock", None) is None
+
+    def _low_battery_abort(self) -> bool:
+        return bool(getattr(self.driver, "fuel_valid", False) and float(getattr(self.driver, "fuel_pct", 100.0)) <= self.min_battery_pct)
+
     def _should_abort_safety(self, t0: float) -> str:
         if self._stop_ev.is_set():
             return "cancelled"
-        if not getattr(self.driver, "engaged", False) or getattr(self.driver, "sock", None) is None:
-            if not self._try_hot_reconnect():
-                return "disconnected"
+        if self._link_lost() and not self._try_hot_reconnect():
+            return "disconnected"
         if (time.monotonic() - t0) >= self.max_duration_s:
             return "timeout"
         if getattr(self.driver, "wheel_drops", False) or getattr(self.driver, "last_error", ""):
             return "fault"
-        if getattr(self.driver, "fuel_valid", False) and float(getattr(self.driver, "fuel_pct", 100.0)) <= self.min_battery_pct:
-            return "low_battery"
-        return ""
+        return "low_battery" if self._low_battery_abort() else ""
 
     def _anchor_mapping_dock_refs(self):
         drv = self.driver
@@ -290,6 +293,9 @@ class FrontierExplorer:
             return stalls
         return 0 if progressed else stalls + 1
 
+    def _return_step_stop(self, status: str, stalls: int) -> bool:
+        return stalls >= 2 or (status == "retry_wait" and self._stop_ev.wait(0.5))
+
     def _navigate_to_start_dock(self, reason: str, max_attempts: int = 6) -> bool:
         if reason not in ("complete", "low_battery", "timeout"):
             return False
@@ -297,13 +303,13 @@ class FrontierExplorer:
         for attempt in range(1, max_attempts + 1):
             if self._at_start_dock_area():
                 return True
-            if not self._ensure_return_link() or not self._can_return_drive(reason):
+            if not (self._ensure_return_link() and self._can_return_drive(reason)):
                 return False
             status, progressed = self._run_return_attempt(attempt, max_attempts)
             if status in ("reached", "abort"):
                 return status == "reached"
             stalls = self._next_return_stalls(status, progressed, stalls)
-            if stalls >= 2 or (status == "retry_wait" and self._stop_ev.wait(0.5)):
+            if self._return_step_stop(status, stalls):
                 return False
         return self._at_start_dock_area()
 

@@ -228,6 +228,14 @@ def _map_png_response_sync(mgr, layer: str, show_lidar: bool, show_ir: bool, lay
 _MAPPING_OP_LOCK = threading.Lock()
 
 
+def _parse_lane_spacing_opt(data: dict):
+    try:
+        ls = float(data.get("lane_spacing_m", 0.50))
+    except (TypeError, ValueError):
+        return None, "lane_spacing_m must be a finite number"
+    return (ls, None) if (math.isfinite(ls) and 0.15 <= ls <= 1.50) else (None, "lane_spacing_m must be between 0.15 and 1.50")
+
+
 def _validate_quiet_remap_req(mission, data: dict):
     if not isinstance(data, dict):
         return None, "Request body must be a JSON object"
@@ -237,18 +245,10 @@ def _validate_quiet_remap_req(mission, data: dict):
     zone_ids = data.get("zone_ids")
     if zone_ids is not None and (not isinstance(zone_ids, list) or len(zone_ids) == 0):
         return None, "zone_ids must be a non-empty list when provided"
-    try:
-        lane_spacing_m = float(data.get("lane_spacing_m", 0.50))
-    except (TypeError, ValueError):
-        return None, "lane_spacing_m must be a finite number"
-    if not math.isfinite(lane_spacing_m) or not (0.15 <= lane_spacing_m <= 1.50):
-        return None, "lane_spacing_m must be between 0.15 and 1.50"
-    return {
-        "zone_ids": zone_ids,
-        "lane_spacing_m": lane_spacing_m,
-        "auto_save": bool(data.get("auto_save", True)),
-        "skip_furniture_loops": bool(data.get("skip_furniture_loops", True)),
-    }, None
+    lane_spacing_m, err = _parse_lane_spacing_opt(data)
+    if err is not None:
+        return None, err
+    return {"zone_ids": zone_ids, "lane_spacing_m": lane_spacing_m, "auto_save": bool(data.get("auto_save", True)), "skip_furniture_loops": bool(data.get("skip_furniture_loops", True))}, None
 
 
 def _start_quiet_remap_sync(mgr, mission, data: dict) -> dict:
@@ -341,19 +341,30 @@ def _register_layer_routes(app, mgr):
     app.router.add_delete("/api/map/sensor_features", h_sensor_features_del)
 
 
+def _render_cleaned_png(mgr, mission) -> bytes:
+    tr = mission.active_tracker
+    if tr is not None:
+        return tr.render_png()
+    buf = io.BytesIO()
+    Image.new("RGBA", (int(mgr.meta.get("width", 160)), int(mgr.meta.get("height", 160))), (0, 0, 0, 0)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _reset_live_env_sync(mgr) -> dict:
+    if mgr.is_running():
+        res = mgr.call_driver("POST", "/internal/live_env/reset", {}, timeout=5.0)
+        if res.get("success"):
+            return res
+    _remove_live_env_files()
+    return {"success": True, "message": "Live environment overlay cleared"}
+
+
 def register_map_routes(app, mgr, mission):
     """Register map image, live-env, cleanup, and SLAM mapping endpoints."""
     _register_layer_routes(app, mgr)
 
     async def h_cleaned(_):
-        def _render():
-            tr = mission.active_tracker
-            if tr is not None:
-                return tr.render_png()
-            buf = io.BytesIO()
-            Image.new("RGBA", (int(mgr.meta.get("width", 160)), int(mgr.meta.get("height", 160))), (0, 0, 0, 0)).save(buf, format="PNG")
-            return buf.getvalue()
-        return web.Response(body=await run_bg(_render), content_type="image/png")
+        return web.Response(body=await run_bg(_render_cleaned_png, mgr, mission), content_type="image/png")
 
     async def h_map_start(request):
         try:
@@ -363,16 +374,6 @@ def register_map_routes(app, mgr, mission):
         if not isinstance(data, dict):
             return web.json_response({"success": False, "message": "JSON object required"}, status=400)
         return web.json_response(await run_bg(_start_mapping_mode_sync, mgr, mission, data))
-
-    async def h_map_reset_live_env(_):
-        def _do():
-            if mgr.is_running():
-                res = mgr.call_driver("POST", "/internal/live_env/reset", {}, timeout=5.0)
-                if res.get("success"):
-                    return res
-            _remove_live_env_files()
-            return {"success": True, "message": "Live environment overlay cleared"}
-        return web.json_response(await run_bg(_do))
 
     async def h_map_patch_cells(request):
         try:
@@ -384,23 +385,11 @@ def register_map_routes(app, mgr, mission):
             return web.json_response({"error": "patches list required"}, status=400)
         return web.json_response(await run_bg(_do_map_patch_cells, mgr, patches, bool(data.get("include_raw", False))))
 
-    async def h_map_save(_):
-        return web.json_response(await run_bg(_save_mapping_sync, mgr))
-
-    async def h_map_stop(_):
-        return web.json_response(await run_bg(_stop_mapping_sync, mgr, mission))
-
-    async def h_map_clean(_):
-        return web.json_response(await run_bg(_do_map_clean, mgr))
-
-    async def h_map_restore(_):
-        return web.json_response(await run_bg(_do_map_restore_raw, mgr))
-
     app.router.add_get("/api/cleaned.png", h_cleaned)
-    app.router.add_post("/api/map/clean", h_map_clean)
-    app.router.add_post("/api/map/reset_live_env", h_map_reset_live_env)
+    app.router.add_post("/api/map/clean", lambda _: _json_bg(_do_map_clean, mgr))
+    app.router.add_post("/api/map/reset_live_env", lambda _: _json_bg(_reset_live_env_sync, mgr))
     app.router.add_post("/api/map/patch_cells", h_map_patch_cells)
-    app.router.add_post("/api/map/restore_raw", h_map_restore)
+    app.router.add_post("/api/map/restore_raw", lambda _: _json_bg(_do_map_restore_raw, mgr))
     app.router.add_post("/api/mapping/start", h_map_start)
-    app.router.add_post("/api/mapping/save", h_map_save)
-    app.router.add_post("/api/mapping/stop", h_map_stop)
+    app.router.add_post("/api/mapping/save", lambda _: _json_bg(_save_mapping_sync, mgr))
+    app.router.add_post("/api/mapping/stop", lambda _: _json_bg(_stop_mapping_sync, mgr, mission))

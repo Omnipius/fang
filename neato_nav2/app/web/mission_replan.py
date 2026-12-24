@@ -309,14 +309,15 @@ class MissionReplanMixin:
         after = [s for s in old_segs[insert_at:] if not self._is_zone_seg(s, zid)]
         return before + z_segs + after
 
+    def _kept_edge_segs(self, old_segs: list, zid: str) -> list:
+        return [s for s in old_segs if self._is_zone_seg(s, zid) and s[2] in _EDGE_PHS]
+
     def _merge_zone_segments(self, old_segs: list, new_segs: list, zid: str, ring_override):
         rest = [s for s in new_segs if self._is_non_edge_seg(s)]
         if ring_override is not None:
             z_segs = _ring_override_segments(ring_override, zid) + rest
-        elif self.active_phase in ("furniture", "stripe", "done"):
-            z_segs = [s for s in old_segs if self._is_zone_seg(s, zid) and s[2] in _EDGE_PHS] + rest
         else:
-            z_segs = new_segs
+            z_segs = (self._kept_edge_segs(old_segs, zid) + rest) if self.active_phase in ("furniture", "stripe", "done") else new_segs
         return self._replace_zone_segs(old_segs, z_segs, zid) if (z_segs or new_segs) else old_segs
 
     def _update_zone_preview_and_total(self, zone_plans: list, z_idx: int, new_zp: dict, ring_override: list = None):
@@ -351,9 +352,8 @@ class MissionReplanMixin:
         j = idx
         while j < len(ring) and MissionReplanMixin._is_reengage_drive(ring[j]):
             j += 1
-        if j < len(ring) and ring[j].get("phase") == "edge" and ring[j].get("action", "drive") == "drive":
-            return j, [(float(w["x"]), float(w["y"])) for w in ring[idx:j]]
-        target_idx = j - 1
+        end_ok = j < len(ring) and ring[j].get("phase") == "edge" and ring[j].get("action", "drive") == "drive"
+        target_idx = j if end_ok else (j - 1)
         return target_idx, ([(float(w["x"]), float(w["y"])) for w in ring[idx:target_idx]] or None)
 
     @staticmethod
@@ -363,23 +363,24 @@ class MissionReplanMixin:
         return next_ph == start_ph
 
     @staticmethod
-    def _chain_step_ok(wps: list, j: int, start_ph: str, cur_yaw, max_rad: float, blocked_fn) -> tuple:
-        if j >= len(wps):
-            return False, cur_yaw
-        nxt = wps[j]
+    def _wp_phase(wp: dict) -> str:
+        return str(wp.get("phase") or "edge")
+
+    @staticmethod
+    def _is_chainable_drive(nxt: dict, start_ph: str, blocked_fn) -> bool:
         if nxt.get("action", "drive") != "drive":
+            return False
+        return MissionReplanMixin._compatible_chain_phase(start_ph, MissionReplanMixin._wp_phase(nxt)) and not (blocked_fn is not None and blocked_fn(nxt))
+
+    @staticmethod
+    def _chain_step_ok(wps: list, j: int, start_ph: str, cur_yaw, max_rad: float, blocked_fn) -> tuple:
+        if j >= len(wps) or not MissionReplanMixin._is_chainable_drive(wps[j], start_ph, blocked_fn):
             return False, cur_yaw
-        if not MissionReplanMixin._compatible_chain_phase(start_ph, str(nxt.get("phase") or "edge")):
-            return False, cur_yaw
-        if blocked_fn is not None and blocked_fn(nxt):
-            return False, cur_yaw
-        prev = wps[j - 1]
+        nxt, prev = wps[j], wps[j - 1]
         if math.hypot(float(nxt["x"]) - float(prev["x"]), float(nxt["y"]) - float(prev["y"])) < 0.02:
             return True, cur_yaw
         nyaw = _seg_yaw(prev, nxt)
-        if cur_yaw is not None and abs(_wrap_diff(nyaw, cur_yaw)) > max_rad:
-            return False, cur_yaw
-        return True, nyaw
+        return (False, cur_yaw) if (cur_yaw is not None and abs(_wrap_diff(nyaw, cur_yaw)) > max_rad) else (True, nyaw)
 
     @staticmethod
     def _build_chain_via(wps: list, idx: int, target_idx: int) -> list:
@@ -398,29 +399,27 @@ class MissionReplanMixin:
         return via
 
     @staticmethod
+    def _is_corner_wp(wp: dict) -> bool:
+        return wp.get("corner") in ("inside", "outside")
+
+    @staticmethod
+    def _can_extend_chain(wps: list, idx: int, t_idx: int, max_pts: int, total_len: float) -> bool:
+        return (not MissionReplanMixin._is_corner_wp(wps[t_idx])) and (t_idx - idx) < max_pts and total_len < 6.0
+
+    @staticmethod
     def _chain_straight_drive_run(wps: list, idx: int, blocked_fn=None, max_angle_deg: float = 12.0, max_pts: int = 14) -> tuple:
         """Chain consecutive collinear/near-straight (<=12 deg) drive waypoints without mid-wall stops."""
         if idx >= len(wps) or wps[idx].get("action", "drive") != "drive":
             return idx, None, False
-        start_ph = str(wps[idx].get("phase") or "edge")
-        max_rad = math.radians(float(max_angle_deg))
-        t_idx = idx
-        cur_yaw = None
-        total_len = 0.0
-        while not (wps[t_idx].get("corner") in ("inside", "outside")):
-            if (t_idx - idx) >= max_pts or total_len >= 6.0:
-                break
+        start_ph, max_rad, t_idx, cur_yaw, total_len = MissionReplanMixin._wp_phase(wps[idx]), math.radians(float(max_angle_deg)), idx, None, 0.0
+        while MissionReplanMixin._can_extend_chain(wps, idx, t_idx, max_pts, total_len):
             ok, nyaw = MissionReplanMixin._chain_step_ok(wps, t_idx + 1, start_ph, cur_yaw, max_rad, blocked_fn)
             if not ok:
                 break
             total_len += math.hypot(float(wps[t_idx + 1]["x"]) - float(wps[t_idx]["x"]), float(wps[t_idx + 1]["y"]) - float(wps[t_idx]["y"]))
-            cur_yaw = nyaw
-            t_idx += 1
-        end_is_corner = wps[t_idx].get("corner") in ("inside", "outside")
-        if t_idx == idx:
-            return idx, None, end_is_corner
-        via = MissionReplanMixin._build_chain_via(wps, idx, t_idx)
-        return t_idx, (via or None), end_is_corner
+            cur_yaw, t_idx = nyaw, t_idx + 1
+        via = None if t_idx == idx else (MissionReplanMixin._build_chain_via(wps, idx, t_idx) or None)
+        return t_idx, via, MissionReplanMixin._is_corner_wp(wps[t_idx])
 
     def _wp_hits_diff(self, wps: list, mode: str, rad_m: float, min_hits: int) -> bool:
         try:

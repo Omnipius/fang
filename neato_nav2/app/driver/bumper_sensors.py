@@ -15,35 +15,31 @@ from driver.geom_utils import wrap_angle
 
 
 class BumperSensorsMixin:
-    def _publish_bumper_cloud(self):
-        """Publish active transient + confirmed low-obstacle bumper hits to /bumper_obstacles."""
-        now = time.monotonic()
-        with self._bumper_lock:
-            self._bumper_hits = [(ts, mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0][-120:]
-            self._confirmed_obstacles = [
-                (ts, mx, my) for ts, mx, my in getattr(self, "_confirmed_obstacles", []) if (now - ts) <= 900.0
-            ][-240:]
-            pts = list(self._bumper_hits) + [(0.0, mx, my) for _, mx, my in getattr(self, "_confirmed_obstacles", [])]
-        if not pts:
-            return
-        nd_mod = sys.modules.get("neato_driver")
-        pc_cls = getattr(nd_mod, "PointCloud2", PointCloud2)
-        pf_cls = getattr(nd_mod, "PointField", PointField)
+    @staticmethod
+    def _build_pc2_msg(pts: list, stamp, pc_cls, pf_cls):
         pc = pc_cls()
-        pc.header.stamp = self.get_clock().now().to_msg()
-        pc.header.frame_id = "map"
+        pc.header.stamp, pc.header.frame_id = stamp, "map"
         pc.height, pc.width = 1, len(pts)
-        pc.fields = [
-            pf_cls(name="x", offset=0, datatype=pf_cls.FLOAT32, count=1),
-            pf_cls(name="y", offset=4, datatype=pf_cls.FLOAT32, count=1),
-            pf_cls(name="z", offset=8, datatype=pf_cls.FLOAT32, count=1),
-        ]
+        pc.fields = [pf_cls(name=n, offset=o, datatype=pf_cls.FLOAT32, count=1) for n, o in (("x", 0), ("y", 4), ("z", 8))]
         pc.is_bigendian, pc.point_step, pc.row_step, pc.is_dense = False, 12, 12 * len(pts), True
         buf = bytearray()
         for _, mx, my in pts:
             buf.extend(struct.pack("<fff", float(mx), float(my), 0.05))
         pc.data = bytes(buf)
-        self.pub_bumper_cloud.publish(pc)
+        return pc
+
+    def _publish_bumper_cloud(self):
+        """Publish active transient + confirmed low-obstacle bumper hits to /bumper_obstacles."""
+        now = time.monotonic()
+        with self._bumper_lock:
+            self._bumper_hits = [(ts, mx, my) for ts, mx, my in self._bumper_hits if (now - ts) <= 180.0][-120:]
+            self._confirmed_obstacles = [(ts, mx, my) for ts, mx, my in getattr(self, "_confirmed_obstacles", []) if (now - ts) <= 900.0][-240:]
+            pts = list(self._bumper_hits) + [(0.0, mx, my) for _, mx, my in getattr(self, "_confirmed_obstacles", [])]
+        if not pts:
+            return
+        nd_mod = sys.modules.get("neato_driver")
+        msg = self._build_pc2_msg(pts, self.get_clock().now().to_msg(), getattr(nd_mod, "PointCloud2", PointCloud2), getattr(nd_mod, "PointField", PointField))
+        self.pub_bumper_cloud.publish(msg)
 
     @staticmethod
     def _both_front_side_sign(ls: bool, rs: bool, lead_bit: int) -> float:
@@ -84,22 +80,22 @@ class BumperSensorsMixin:
             return {"kind": "single_front", "side_sign": 1.0 if lf else -1.0, "diff_ratio": 0.75, "is_center_frontal": False}
         return self._classify_both_front(ls, rs, lead_bit, diff_ms) if lf else self._side_or_other_bumper(mask)
 
+    def _side_bumper_local_points(self, mask: int) -> list:
+        pts = [(0.08, 0.18)] if (mask & 1) else []
+        if mask & 8:
+            pts.append((0.08, -0.22 if (self.motion_profile == "edge" and mask == 8) else -0.18))
+        return pts or [(0.18, 0.0)]
+
     def _bumper_local_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
         """Return robot-frame bumper contact points (lx, ly) for active bitmask."""
         fb = self._classify_front_bumper_differential(mask, lead_bit=lead_bit, diff_ms=diff_ms)
-        kind, sgn = fb["kind"], fb["side_sign"]
-        if kind == "outer_corner":
-            return [(0.155, sgn * 0.155)]
-        if kind == "single_front":
-            return [(0.175, sgn * 0.125)]
-        if kind == "lead_lag_front":
-            return [(0.180, sgn * round(0.03 + 0.11 * fb["diff_ratio"], 3))]
-        if kind == "center_frontal":
-            return [(0.18, -0.07), (0.18, 0.0), (0.18, 0.07)]
-        local_pts = ([(0.08, 0.18)] if (mask & 1) else []) + (
-            [(0.08, -0.22 if (self.motion_profile == "edge" and mask == 8) else -0.18)] if (mask & 8) else []
-        )
-        return local_pts or [(0.18, 0.0)]
+        fixed = {
+            "outer_corner": [(0.155, fb["side_sign"] * 0.155)],
+            "single_front": [(0.175, fb["side_sign"] * 0.125)],
+            "lead_lag_front": [(0.180, fb["side_sign"] * round(0.03 + 0.11 * fb["diff_ratio"], 3))],
+            "center_frontal": [(0.18, -0.07), (0.18, 0.0), (0.18, 0.07)],
+        }
+        return fixed.get(fb["kind"]) or self._side_bumper_local_points(mask)
 
     def _bumper_contact_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
         """Compute map-frame bumper contact points for bitmask at current pose."""
@@ -146,18 +142,19 @@ class BumperSensorsMixin:
                 self._bumper_hits.append((now, rx + lx * ca - ly * sa, ry + lx * sa + ly * ca))
         self._publish_bumper_cloud()
 
+    def _prune_bumper_lists(self, keep_bumpers: bool, drop_nearby_confirmed_m: float):
+        rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
+        with self._bumper_lock:
+            if not keep_bumpers:
+                self._bumper_hits.clear()
+            if drop_nearby_confirmed_m > 0.0 and hasattr(self, "_confirmed_obstacles"):
+                d_lim = float(drop_nearby_confirmed_m)
+                self._confirmed_obstacles = [(ts, mx, my) for ts, mx, my in self._confirmed_obstacles if math.hypot(mx - rx, my - ry) >= d_lim]
+
     def _clear_costmaps(self, keep_bumpers: bool = False, drop_nearby_confirmed_m: float = 0.0):
         """Clear global costmap to recover from stale transient obstacles."""
         if not keep_bumpers or drop_nearby_confirmed_m > 0.0:
-            rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
-            with self._bumper_lock:
-                if not keep_bumpers:
-                    self._bumper_hits.clear()
-                if drop_nearby_confirmed_m > 0.0 and hasattr(self, "_confirmed_obstacles"):
-                    self._confirmed_obstacles = [
-                        (ts, mx, my) for ts, mx, my in self._confirmed_obstacles
-                        if math.hypot(mx - rx, my - ry) >= float(drop_nearby_confirmed_m)
-                    ]
+            self._prune_bumper_lists(keep_bumpers, drop_nearby_confirmed_m)
         self._invoke_clear_global_srv()
         if keep_bumpers or bool(getattr(self, "_confirmed_obstacles", [])):
             self._publish_bumper_cloud()
@@ -208,20 +205,20 @@ class BumperSensorsMixin:
                     return True
         return False
 
+    def _ray_hits_rotation_arc(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list) -> bool:
+        clr0 = self._d_chassis_clr(px, py, d_front_x, d_half_w, rear_cx)
+        min_clr = min(self._d_chassis_clr(c * px + s * py, -s * px + c * py, d_front_x, d_half_w, rear_cx) for c, s in rot_cs)
+        if clr0 < 0.025 and min_clr >= (clr0 - 0.002) and min_clr > 0.0:
+            return False
+        return min_clr < 0.006
+
     def _rotation_arc_hits(self, ranges: list, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, turn_rad: float) -> bool:
         n_steps = max(2, int(math.ceil(abs(turn_rad) / math.radians(12.0))))
         rot_cs = [(math.cos(turn_rad * k / float(n_steps)), math.sin(turn_rad * k / float(n_steps))) for k in range(1, n_steps + 1)]
         hits = 0
         for deg in range(360):
             r = ranges[deg]
-            if not (0.16 <= r <= 0.70):
-                continue
-            px, py = lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg))
-            clr0 = self._d_chassis_clr(px, py, d_front_x, d_half_w, rear_cx)
-            min_clr = min(self._d_chassis_clr(c * px + s * py, -s * px + c * py, d_front_x, d_half_w, rear_cx) for c, s in rot_cs)
-            if clr0 < 0.025 and min_clr >= (clr0 - 0.002) and min_clr > 0.0:
-                continue
-            if min_clr < 0.006:
+            if 0.16 <= r <= 0.70 and self._ray_hits_rotation_arc(lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg)), d_front_x, d_half_w, rear_cx, rot_cs):
                 hits += 1
                 if hits >= 2:
                     return True
@@ -265,16 +262,19 @@ class BumperSensorsMixin:
             if eff_bump & bit:
                 scores[sec] -= pen
 
-    def _score_escape_sectors(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> dict:
-        scores = {c: 0.6 * sector_min[c] + 0.4 * sector_clear[c] for c in sector_min}
-        eff_bump = self._effective_bump_mask()
-        scores[0] -= 2.0 if (bumped_front or prefer_back or bool(eff_bump & 6)) else 0.0
-        self._apply_bumper_sector_penalties(scores, eff_bump)
+    def _apply_confirmed_sector_penalties(self, scores: dict):
         rth_o = float(self.amcl_pose[2])
         near_conf = self._near_confirmed_angles(float(self.amcl_pose[0]), float(self.amcl_pose[1]))
         for c in list(scores):
             if any(abs(wrap_angle(wrap_angle(rth_o + math.radians(c)) - ca)) <= math.radians(45.0) for ca in near_conf):
                 scores[c] -= 1.5
+
+    def _score_escape_sectors(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> dict:
+        scores = {c: 0.6 * sector_min[c] + 0.4 * sector_clear[c] for c in sector_min}
+        eff_bump = self._effective_bump_mask()
+        scores[0] -= 2.0 if (bumped_front or prefer_back or bool(eff_bump & 6)) else 0.0
+        self._apply_bumper_sector_penalties(scores, eff_bump)
+        self._apply_confirmed_sector_penalties(scores)
         if sector_min.get(180, 0.0) <= 0.30 or recent_rear:
             scores[180] = -1.0
         return scores
@@ -312,19 +312,7 @@ class BumperSensorsMixin:
         move_mm = (110 if wide else 80) if self.motion_profile == "edge" else (220 if wide else 120)
         return move_mm, (80 if wide else 70)
 
-    def _escape_open_space(self, prefer_back: bool = True) -> bool:
-        """Scan 8 LIDAR sectors and drive toward the clearest direction."""
-        if not (self.engaged and self.auto_mode and self.sock) or self.wheel_drops:
-            return False
-        sector_min, sector_clear = self._scan_sector_stats(list(self.last_ranges))
-        bumped_front = bool(self.last_bump_event_mask & 15)
-        recent_rear = (time.monotonic() - self._last_rear_collision_ts) < 30.0
-        tight_profile = self.motion_profile in ("edge", "clean")
-        if self._can_escape_back(prefer_back, recent_rear, sector_min, tight_profile, bumped_front):
-            bk_mm, bk_spd = (55, 60) if tight_profile else (120, 70)
-            self.get_logger().info(f"Recovery escape: backing {bk_mm}mm (rear_min={sector_min[180]:.2f}m, fwd_min={sector_min.get(0, 0.0):.2f}m, bump_mask={self.last_bump_event_mask})")
-            self._drive_escape_move(f"#MOVE -{bk_mm} {bk_spd}", 4.5, 2.0)
-            return True
+    def _execute_escape_direction(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> bool:
         scores = self._score_escape_sectors(sector_min, sector_clear, bumped_front, prefer_back, recent_rear)
         best_sec = max(scores, key=lambda k: scores[k])
         if sector_min.get(best_sec, 0.0) <= 0.22:
@@ -339,3 +327,17 @@ class BumperSensorsMixin:
             self.rotate_done_ev.wait(timeout=5.0)
         self._drive_escape_move(f"#MOVE {move_mm} {move_spd}", 5.5, 2.5)
         return True
+
+    def _escape_open_space(self, prefer_back: bool = True) -> bool:
+        """Scan 8 LIDAR sectors and drive toward the clearest direction."""
+        if not (self.engaged and self.auto_mode and self.sock) or self.wheel_drops:
+            return False
+        sector_min, sector_clear = self._scan_sector_stats(list(self.last_ranges))
+        bumped_front, recent_rear = bool(self.last_bump_event_mask & 15), (time.monotonic() - self._last_rear_collision_ts) < 30.0
+        tight_profile = self.motion_profile in ("edge", "clean")
+        if self._can_escape_back(prefer_back, recent_rear, sector_min, tight_profile, bumped_front):
+            bk_mm, bk_spd = (55, 60) if tight_profile else (120, 70)
+            self.get_logger().info(f"Recovery escape: backing {bk_mm}mm (rear_min={sector_min[180]:.2f}m, fwd_min={sector_min.get(0, 0.0):.2f}m, bump_mask={self.last_bump_event_mask})")
+            self._drive_escape_move(f"#MOVE -{bk_mm} {bk_spd}", 4.5, 2.0)
+            return True
+        return self._execute_escape_direction(sector_min, sector_clear, bumped_front, prefer_back, recent_rear)

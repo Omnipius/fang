@@ -72,26 +72,26 @@ def _adj_leg_cell(leg_blocked: np.ndarray, rr: int, cc: int) -> bool:
     return bool(np.any(leg_blocked[max(0, rr - 1) : min(h, rr + 2), max(0, cc - 1) : min(w, cc + 2)]))
 
 
-def _trim_run_endpoints(rs, cs, a: int, b: int, leg_blocked):
-    leg_trim_a = leg_trim_b = False
+def _trim_leg_ends(rs, cs, a: int, b: int, leg_blocked):
+    trim_a = trim_b = False
     if leg_blocked is not None and (b - a) >= 5:
         if _adj_leg_cell(leg_blocked, int(rs[a]), int(cs[a])):
-            a += 1
-            leg_trim_a = True
+            a, trim_a = a + 1, True
         if (b - a) >= 4 and _adj_leg_cell(leg_blocked, int(rs[b]), int(cs[b])):
-            b -= 1
-            leg_trim_b = True
+            b, trim_b = b - 1, True
+    return a, b, trim_a, trim_b
+
+
+def _trim_run_endpoints(rs, cs, a: int, b: int, leg_blocked):
+    a, b, leg_trim_a, leg_trim_b = _trim_leg_ends(rs, cs, a, b, leg_blocked)
     p0, p1 = (float(rs[a]), float(cs[a])), (float(rs[b]), float(cs[b]))
     rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
     if rlen < 0.5:
         return None
     if rlen >= 4.0:
-        t_trim = 0.3 / rlen
-        dr_t, dc_t = p1[0] - p0[0], p1[1] - p0[1]
-        if not leg_trim_a:
-            p0 = (p0[0] + t_trim * dr_t, p0[1] + t_trim * dc_t)
-        if not leg_trim_b:
-            p1 = (p1[0] - t_trim * dr_t, p1[1] - t_trim * dc_t)
+        t_trim, dr_t, dc_t = 0.3 / rlen, p1[0] - p0[0], p1[1] - p0[1]
+        p0 = p0 if leg_trim_a else (p0[0] + t_trim * dr_t, p0[1] + t_trim * dc_t)
+        p1 = p1 if leg_trim_b else (p1[0] - t_trim * dr_t, p1[1] - t_trim * dc_t)
         rlen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
     return a, b, p0, p1, rlen
 
@@ -273,16 +273,19 @@ def _decompose_boustrophedon_cells(lane_runs: list, safe_nav: np.ndarray, safe_w
     return done_cells
 
 
+def _clamp_ep(ep: tuple, h: int, w: int) -> tuple:
+    return (min(h - 1, max(0, int(round(ep[0])))), min(w - 1, max(0, int(round(ep[1])))))
+
+
+def _cell_endpoints(remaining: list) -> list:
+    return [ep for cell in remaining for ep in (cell[0]["p0"], cell[0]["p1"], cell[-1]["p0"], cell[-1]["p1"])]
+
+
 def _cell_dijkstra_map(remaining: list, cur_rc: tuple, safe_nav: np.ndarray, roi: tuple, res: float = 0.05):
-    h, w = safe_nav.shape
-    endpoints = [ep for cell in remaining for ep in (cell[0]["p0"], cell[0]["p1"], cell[-1]["p0"], cell[-1]["p1"])]
+    h, w, endpoints = safe_nav.shape[0], safe_nav.shape[1], _cell_endpoints(remaining)
     if len(remaining) <= 1 and all(_line_clear_on_mask(safe_nav, cur_rc, ep) for ep in endpoints):
         return None
-    ep_targets = {
-        (min(h - 1, max(0, int(round(ep[0])))), min(w - 1, max(0, int(round(ep[1])))))
-        for ep in endpoints
-    }
-    ep_targets = {pt for pt in ep_targets if safe_nav[pt]}
+    ep_targets = {pt for pt in (_clamp_ep(ep, h, w) for ep in endpoints) if safe_nav[pt]}
     return _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=ep_targets or None, res=res)
 
 
@@ -377,25 +380,29 @@ def _corridor_deadhead_m(rcand: dict, start_rc: tuple, exit_rc: tuple, res: floa
     return _end_deadhead_m(rcand["runs"], start_rc, exit_rc, res) + max(0.0, rcand["jump_len"] * res - rcand["u_turns"] * 0.25)
 
 
+def _maybe_odd_corridor(res_base: dict, cleanable, safe_nav, theta, ux, uy, vx, vy, v_proj, u_proj, u_samples, min_run, roi, start_rc, exit_rc, leg_blocked, safe_walls, r_f):
+    if res_base["num_runs"] not in (2, 3) or exit_rc is None:
+        return res_base
+    odd_v = corridor_odd_v_vals(cleanable, ux, uy, vx, vy, v_proj, u_proj, r_f)
+    d_base = _corridor_deadhead_m(res_base, start_rc, exit_rc, r_f) if odd_v is not None else 0.0
+    if d_base < 1.8:
+        return res_base
+    res_odd = _eval_lane_v_vals(cleanable, safe_nav, theta, ux, uy, vx, vy, odd_v, u_samples, min_run, roi, start_rc, exit_rc, leg_blocked, safe_walls, r_f)
+    if res_odd is not None and res_odd["covered_cells"] >= 0.90 * res_base["covered_cells"] and d_base - _corridor_deadhead_m(res_odd, start_rc, exit_rc, r_f) >= 1.5:
+        return res_odd
+    return res_base
+
+
 def _plan_stripes_for_angle(
-    cleanable: np.ndarray,
-    safe_nav: np.ndarray,
-    theta: float,
-    lane_step: int,
-    start_rc: tuple,
-    leg_blocked: np.ndarray = None,
-    res: float = 0.05,
-    safe_walls: np.ndarray = None,
-    exit_rc: tuple = None,
+    cleanable: np.ndarray, safe_nav: np.ndarray, theta: float, lane_step: int, start_rc: tuple,
+    leg_blocked: np.ndarray = None, res: float = 0.05, safe_walls: np.ndarray = None, exit_rc: tuple = None,
 ) -> dict:
     """Boustrophedon cellular decomposition & Held-Karp monotonic stripe routing."""
     rows, cols = np.where(cleanable)
     if len(rows) == 0:
         return _empty_stripes_result()
-    h, w = cleanable.shape
-    r_f = max(0.01, float(res))
-    min_run = max(3, int(round(0.15 / r_f)))
-    pad = max(14, int(round(0.70 / r_f)))
+    h, w, r_f = cleanable.shape[0], cleanable.shape[1], max(0.01, float(res))
+    min_run, pad = max(3, int(round(0.15 / r_f))), max(14, int(round(0.70 / r_f)))
     ux, uy = math.cos(theta), math.sin(theta)
     vx, vy = -uy, ux
     u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
@@ -403,16 +410,7 @@ def _plan_stripes_for_angle(
     u_samples = np.arange(int(math.floor(float(u_proj.min()))), int(math.ceil(float(u_proj.max()))) + 1, 1.0)
     roi = (max(0, int(rows.min()) - pad), min(h - 1, int(rows.max()) + pad), max(0, int(cols.min()) - pad), min(w - 1, int(cols.max()) + pad))
     res_base = _eval_lane_v_vals(cleanable, safe_nav, theta, ux, uy, vx, vy, v_vals, u_samples, min_run, roi, start_rc, exit_rc, leg_blocked, safe_walls, r_f)
-    if res_base is None:
-        return _empty_stripes_result()
-    odd_v = corridor_odd_v_vals(cleanable, ux, uy, vx, vy, v_proj, u_proj, r_f)
-    if odd_v is not None and res_base["num_runs"] in (2, 3) and exit_rc is not None:
-        d_base = _corridor_deadhead_m(res_base, start_rc, exit_rc, r_f)
-        if d_base >= 1.8:
-            res_odd = _eval_lane_v_vals(cleanable, safe_nav, theta, ux, uy, vx, vy, odd_v, u_samples, min_run, roi, start_rc, exit_rc, leg_blocked, safe_walls, r_f)
-            if res_odd is not None and res_odd["covered_cells"] >= 0.90 * res_base["covered_cells"] and d_base - _corridor_deadhead_m(res_odd, start_rc, exit_rc, r_f) >= 1.5:
-                return res_odd
-    return res_base
+    return _empty_stripes_result() if res_base is None else _maybe_odd_corridor(res_base, cleanable, safe_nav, theta, ux, uy, vx, vy, v_proj, u_proj, u_samples, min_run, roi, start_rc, exit_rc, leg_blocked, safe_walls, r_f)
 
 
 def _choose_min_turn_stripes(

@@ -201,6 +201,10 @@ def _overlay_lidar_layer(
     return lidar_occ
 
 
+def _ir_only_mask(agrees, lidar_occ, has_ref: bool):
+    return agrees & (~lidar_occ) if (has_ref and lidar_occ is not None) else agrees
+
+
 def _overlay_ir_agreement(
     rgb: np.ndarray, ir_arr, lidar_occ,
     show_both: bool = True, show_only: bool = True, has_lidar_ref: bool = True,
@@ -211,10 +215,7 @@ def _overlay_ir_agreement(
     if show_both and lidar_occ is not None:
         rgb[agrees & lidar_occ] = (109, 40, 217)
     if show_only:
-        if (has_lidar_ref or show_both) and lidar_occ is not None:
-            rgb[agrees & (~lidar_occ)] = (219, 39, 119)
-        else:
-            rgb[agrees] = (219, 39, 119)
+        rgb[_ir_only_mask(agrees, lidar_occ, has_lidar_ref or show_both)] = (219, 39, 119)
 
 
 def _overlay_ir_discrepancies(

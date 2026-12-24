@@ -27,11 +27,28 @@ class PathFollowerMixin:
     def on_ros_goal_pose(self, msg: PoseStamped):
         self.start_goal(float(msg.pose.position.x), float(msg.pose.position.y), yaw=quat_to_yaw(msg.pose.orientation), has_yaw=True)
 
+    def _finish_goal_handle(self, goal_handle, st: int):
+        if goal_handle.is_cancel_requested or st == GoalStatus.STATUS_CANCELED:
+            goal_handle.canceled()
+        elif st == GoalStatus.STATUS_SUCCEEDED:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+
+    def _wait_nav_goal_thread(self, goal_handle, x: float, y: float, done_ev: threading.Event):
+        while not done_ev.wait(timeout=0.5):
+            if goal_handle.is_cancel_requested:
+                self.goal_cancel_ev.set()
+                break
+            fb = NavigateToPose.Feedback()
+            fb.distance_remaining = float(math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]))
+            goal_handle.publish_feedback(fb)
+
     def execute_navigate_to_pose(self, goal_handle):
         p = goal_handle.request.pose.pose
         x, y, yaw = float(p.position.x), float(p.position.y), quat_to_yaw(p.orientation)
         res = NavigateToPose.Result()
-        if not self.engaged or not self.auto_mode or not self.sock:
+        if not (self.engaged and self.auto_mode and self.sock):
             goal_handle.abort()
             return res
         self.cancel_active_goal()
@@ -42,24 +59,13 @@ class PathFollowerMixin:
             t = threading.Thread(target=lambda: (st_holder.update({"st": self.execute_path_goal(x, y, yaw=yaw, has_yaw=True, timeout_s=180.0)}), done_ev.set()), daemon=True)
             self.goal_thread = t
             t.start()
-            while not done_ev.wait(timeout=0.5):
-                if goal_handle.is_cancel_requested:
-                    self.goal_cancel_ev.set()
-                    break
-                fb = NavigateToPose.Feedback()
-                fb.distance_remaining = float(math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]))
-                goal_handle.publish_feedback(fb)
+            self._wait_nav_goal_thread(goal_handle, x, y, done_ev)
             t.join(timeout=3.0)
             st = st_holder["st"]
             self.nav_state = f"done:{st}"
             if hasattr(self, "_notify_motion"):
                 self._notify_motion()
-        if goal_handle.is_cancel_requested or st == GoalStatus.STATUS_CANCELED:
-            goal_handle.canceled()
-        elif st == GoalStatus.STATUS_SUCCEEDED:
-            goal_handle.succeed()
-        else:
-            goal_handle.abort()
+        self._finish_goal_handle(goal_handle, st)
         return res
 
     def _init_path_state(self, x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal: bool = False):
@@ -187,17 +193,24 @@ class PathFollowerMixin:
         else:
             self.reached_ev.wait(timeout=0.35)
 
+    def _poll_wait_exit(self, abort_check):
+        if abort_check():
+            return self._ev_abort_status()
+        return GoalStatus.STATUS_SUCCEEDED if self.reached_ev.is_set() else None
+
     def _run_path_wait_loop(self, ps: dict, abort_check) -> int:
         cond = getattr(self, "_motion_cond", None)
         while time.monotonic() < ps["deadline"]:
             if time.monotonic() - ps["last_ka_ts"] >= 1.5:
                 self._send_line("#KEEPALIVE")
                 ps["last_ka_ts"] = time.monotonic()
-            if abort_check() or self.reached_ev.is_set():
-                return self._ev_abort_status() if abort_check() else GoalStatus.STATUS_SUCCEEDED
+            done = self._poll_wait_exit(abort_check)
+            if done is not None:
+                return done
             self._wait_path_wake(cond)
-            if abort_check() or self.reached_ev.is_set():
-                return self._ev_abort_status() if abort_check() else GoalStatus.STATUS_SUCCEEDED
+            done = self._poll_wait_exit(abort_check)
+            if done is not None:
+                return done
             st, _ = self._step_path_loop(ps, abort_check)
             if st is not None:
                 return st
@@ -219,6 +232,10 @@ class PathFollowerMixin:
     def _goal_aborted_or_stale(self, goal_gen) -> bool:
         return goal_gen is not None and int(getattr(self, "_goal_gen", 0)) != goal_gen
 
+    @staticmethod
+    def _to_line_start_xy(line_start):
+        return (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
+
     def execute_path_goal(
         self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False,
         timeout_s: float = 120.0, allow_goal_nudge: bool = True,
@@ -228,7 +245,7 @@ class PathFollowerMixin:
             return GoalStatus.STATUS_ABORTED
         self.last_error, self._edge_hold_next_m = "", 0.0
         self._clear_goal_events((self.goal_cancel_ev, self.reached_ev, self.bumper_ev, self.obstacle_ev, self.snag_ev, self.stalled_ev))
-        ls_xy = (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
+        ls_xy = self._to_line_start_xy(line_start)
         pts, pts_is_ideal = self._plan_initial_goal_pts(x, y, yaw, allow_goal_nudge, ls_xy, via_points)
         if self._goal_aborted_or_stale(goal_gen):
             return GoalStatus.STATUS_CANCELED
@@ -241,8 +258,22 @@ class PathFollowerMixin:
         ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal=mid_goal)
         return self._run_path_wait_loop(ps, lambda: self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
 
+    def _launch_goal_thread(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
+        def runner():
+            st = self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen)
+            if int(getattr(self, "_goal_gen", 0)) != gen:
+                return
+            self.active_nav_path = []
+            if self.active_goal_id == gid:
+                self.nav_state = f"done:{st}"
+                if hasattr(self, "_notify_motion"):
+                    self._notify_motion()
+
+        self.goal_thread = threading.Thread(target=runner, daemon=True)
+        self.goal_thread.start()
+
     def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None, mid_goal: bool = False) -> dict:
-        if not self.engaged or not self.auto_mode or not self.sock:
+        if not (self.engaged and self.auto_mode and self.sock):
             return {"success": False, "message": "Engage robot first"}
         gid = goal_id or f"g_{int(time.monotonic() * 1000)}"
         t_prev = getattr(self, "goal_thread", None)
@@ -250,21 +281,9 @@ class PathFollowerMixin:
             self.cancel_active_goal()
         with self.goal_lock:
             gen = int(getattr(self, "_goal_gen", 0)) + 1
-            self._goal_gen = gen
-            self.active_goal_id, self.nav_state = gid, "navigating"
+            self._goal_gen, self.active_goal_id, self.nav_state = gen, gid, "navigating"
             self.goal_cancel_ev.clear()
-
-            def runner():
-                st = self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen)
-                if int(getattr(self, "_goal_gen", 0)) == gen:
-                    self.active_nav_path = []
-                    if self.active_goal_id == gid:
-                        self.nav_state = f"done:{st}"
-                        if hasattr(self, "_notify_motion"):
-                            self._notify_motion()
-
-            self.goal_thread = threading.Thread(target=runner, daemon=True)
-            self.goal_thread.start()
+            self._launch_goal_thread(gid, gen, x, y, yaw, has_yaw, line_start, via_points, mid_goal)
         return {"success": True, "message": f"Goal ({x:.2f}, {y:.2f}) accepted"}
 
     def on_goal_cmd(self, msg: String):

@@ -42,12 +42,15 @@ class DiagnosticsStore:
         return zones[0] if ms.get("wp_index") == 0 else ms.get("message", "")
 
     @staticmethod
+    def _recent_event_names(snap: dict, limit: int = 8) -> list:
+        return [f"{e.get('event')}" for e in (snap.get("recent_events") or [])[-limit:]]
+
+    @staticmethod
     def compact_error_summary(fault_rec: dict) -> dict:
         if not fault_rec:
             return None
         snap = fault_rec.get("snapshot") or {}
-        st = snap.get("status") or {}
-        ms = fault_rec.get("mission") or {}
+        st, ms = (snap.get("status") or {}), (fault_rec.get("mission") or {})
         return {
             "code": fault_rec.get("code", "ERROR"),
             "message": fault_rec.get("message", "Robot entered error state"),
@@ -57,7 +60,7 @@ class DiagnosticsStore:
             "step": f"{ms.get('wp_index', 0)}/{ms.get('wp_total', 0)}",
             "pose": st.get("amcl") or [0.0, 0.0, 0.0],
             "clearances": (snap.get("clearances") or {}).get("quads") or {},
-            "last_events": [f"{e.get('event')}" for e in (snap.get("recent_events") or [])[-8:]],
+            "last_events": DiagnosticsStore._recent_event_names(snap),
         }
 
     def load_last_fault_full(self):

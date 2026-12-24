@@ -90,36 +90,32 @@ def _sample_inside_arc(px, py, bx, by, yaw_out, l_out, ctx: dict) -> list:
     return cand_arc
 
 
+def _nudge_pos_valid(nx_eff: float, ny_eff: float, bx: float, by: float, yaw_out: float, work_wps: list, i: int, ctx: dict) -> bool:
+    if not _in_edge_safe(nx_eff, ny_eff, ctx) or _pose_clr(nx_eff, ny_eff, yaw_out, ctx) < 0.008:
+        return False
+    if math.hypot(nx_eff - bx, ny_eff - by) < 0.04:
+        return False
+    return i + 2 >= len(work_wps) or math.hypot(float(work_wps[i + 2]["x"]) - nx_eff, float(work_wps[i + 2]["y"]) - ny_eff) >= 0.04
+
+
 def _nudge_next_wp_fallback(expanded: list, work_wps: list, i: int, px, py, bx, by, yaw_out, l_out, ctx: dict):
     ux_out, uy_out = math.cos(yaw_out), math.sin(yaw_out)
-    lat_x, lat_y = bx - px, by - py
-    par = lat_x * ux_out + lat_y * uy_out
-    lat_x -= par * ux_out
-    lat_y -= par * uy_out
+    par = (bx - px) * ux_out + (by - py) * uy_out
+    lat_x, lat_y = (bx - px) - par * ux_out, (by - py) - par * uy_out
     lat_d = math.hypot(lat_x, lat_y)
     if lat_d < 0.04:
         return
-    max_close = max(0.0, (l_out - 0.18) * 0.32)
-    keep = max(0.0, (lat_d - max_close) / lat_d)
-    nx_eff = float(work_wps[i + 1]["x"]) + lat_x * keep
-    ny_eff = float(work_wps[i + 1]["y"]) + lat_y * keep
-    if not _in_edge_safe(nx_eff, ny_eff, ctx) or _pose_clr(nx_eff, ny_eff, yaw_out, ctx) < 0.008:
-        return
-    if math.hypot(nx_eff - bx, ny_eff - by) < 0.04:
-        return
-    if i + 2 < len(work_wps) and math.hypot(float(work_wps[i + 2]["x"]) - nx_eff, float(work_wps[i + 2]["y"]) - ny_eff) < 0.04:
+    keep = max(0.0, (lat_d - max(0.0, (l_out - 0.18) * 0.32)) / lat_d)
+    nx_eff, ny_eff = float(work_wps[i + 1]["x"]) + lat_x * keep, float(work_wps[i + 1]["y"]) + lat_y * keep
+    if not _nudge_pos_valid(nx_eff, ny_eff, bx, by, yaw_out, work_wps, i, ctx):
         return
     if work_wps[i + 1].get("corner"):
-        # Never shift a true corner off the wall; insert an intermediate re-engage waypoint instead.
-        mx = 0.5 * (bx + nx_eff)
-        my = 0.5 * (by + ny_eff)
+        mx, my = 0.5 * (bx + nx_eff), 0.5 * (by + ny_eff)
         if _in_edge_safe(mx, my, ctx) and _pose_clr(mx, my, yaw_out, ctx) >= 0.008:
             expanded.append(_mk_edge_wp(work_wps[i], mx, my, yaw_out, "edge_reengage", "drive", ctx))
         return
-    work_wps[i + 1]["x"] = round(nx_eff, 3)
-    work_wps[i + 1]["y"] = round(ny_eff, 3)
-    work_wps[i + 1]["_in_start"] = (bx, by)
-    work_wps[i + 1]["_in_yaw"] = yaw_out
+    work_wps[i + 1]["x"], work_wps[i + 1]["y"] = round(nx_eff, 3), round(ny_eff, 3)
+    work_wps[i + 1]["_in_start"], work_wps[i + 1]["_in_yaw"] = (bx, by), yaw_out
 
 
 def _pick_inside_corner_pose(px: float, py: float, ux_in: float, uy_in: float, yaw_in: float, yaw_out: float, l_in: float, ctx: dict, pref_back: float = 0.065):

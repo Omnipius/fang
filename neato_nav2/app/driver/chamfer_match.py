@@ -248,14 +248,19 @@ class ChamferMatchMixin:
         return cur_inlier < 0.58 or best_inlier >= cur_inlier + 0.15
 
     @classmethod
+    def _wide_jump_allowed(cls, dpos: float, dyaw_deg: float, cur_inlier: float, best_inlier: float, margin: float) -> bool:
+        if dpos < 0.30 and abs(dyaw_deg) < 18.0:
+            return True
+        return margin >= 0.012 and cls._wide_inlier_ok(cur_inlier, best_inlier)
+
+    @classmethod
     def _accept_wide_chamfer(cls, smap, rel_x, rel_y, bx, by, byaw, laser_x, laser_y, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, dpos, dyaw_deg):
         need_blk = best_raw >= 0.105 and raw_cur_err >= 0.20
         best_blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, bx, by, byaw, laser_x=laser_x, laser_y=laser_y) if need_blk else 0.0
         if raw_cur_err <= 0.085 or (dpos < 0.06 and abs(dyaw_deg) < 4.0):
             return False, best_blk
-        if not (dpos < 0.30 and abs(dyaw_deg) < 18.0):
-            if (second_raw - best_raw) < 0.012 or not cls._wide_inlier_ok(cur_inlier, best_inlier):
-                return False, best_blk
+        if not cls._wide_jump_allowed(dpos, dyaw_deg, cur_inlier, best_inlier, second_raw - best_raw):
+            return False, best_blk
         return cls._wide_tiers_ok(raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, best_blk), best_blk
 
     @classmethod
@@ -286,6 +291,18 @@ class ChamferMatchMixin:
             return best_eff <= cur_eff - 0.035 and best_blk <= 0.10
         return True
 
+    @staticmethod
+    def _pack_chamfer_result(force_global, accept, raw_cur_err, best_raw, cur_trim, best_trim, cur_inlier, best_inlier, cur_blk, best_blk, second_raw, bx, by, byaw, dpos, dyaw_deg) -> dict:
+        return {
+            "ok": True, "accept": bool(accept), "tier": 0 if force_global else 2,
+            "cur_err": round(raw_cur_err, 4), "best_err": round(best_raw, 4),
+            "cur_trim_err": round(cur_trim, 4), "best_trim_err": round(best_trim, 4),
+            "cur_inlier": round(cur_inlier, 3), "best_inlier": round(best_inlier, 3),
+            "cur_ray_blocked": round(cur_blk, 3), "best_ray_blocked": round(best_blk, 3),
+            "second_err": round(second_raw, 4), "best_x": bx, "best_y": by, "best_yaw": byaw,
+            "dpos": round(dpos, 3), "dyaw_deg": round(dyaw_deg, 1),
+        }
+
     @classmethod
     def _match_scan_chamfer(
         cls, smap: dict, ranges: list, cur_x: float, cur_y: float, cur_yaw: float,
@@ -315,12 +332,4 @@ class ChamferMatchMixin:
             accept = cls._accept_global_chamfer(best_raw, best_blk, best_eff, raw_cur_err + 0.30 * cur_blk, raw_cur_err, cur_inlier, cur_blk, dpos)
         else:
             accept, best_blk = cls._accept_wide_chamfer(smap, rel_x, rel_y, bx, by, byaw, laser_x, laser_y, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, dpos, dyaw_deg)
-        return {
-            "ok": True, "accept": bool(accept), "tier": 0 if force_global else 2,
-            "cur_err": round(raw_cur_err, 4), "best_err": round(best_raw, 4),
-            "cur_trim_err": round(cur_trim, 4), "best_trim_err": round(best_trim, 4),
-            "cur_inlier": round(cur_inlier, 3), "best_inlier": round(best_inlier, 3),
-            "cur_ray_blocked": round(cur_blk, 3), "best_ray_blocked": round(best_blk, 3),
-            "second_err": round(second_raw, 4), "best_x": bx, "best_y": by, "best_yaw": byaw,
-            "dpos": round(dpos, 3), "dyaw_deg": round(dyaw_deg, 1),
-        }
+        return cls._pack_chamfer_result(force_global, accept, raw_cur_err, best_raw, cur_trim, best_trim, cur_inlier, best_inlier, cur_blk, best_blk, second_raw, bx, by, byaw, dpos, dyaw_deg)

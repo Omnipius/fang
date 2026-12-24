@@ -58,12 +58,15 @@ class StripePathMixin:
             self.get_logger().warning("ComputePathToPose returned 0 poses")
         return poses
 
-    def _downsample_global_poses(self, poses: list) -> list:
-        raw = [(p.pose.position.x, p.pose.position.y) for p in poses]
+    def _trim_raw_ends(self, raw: list) -> list:
         if len(raw) == 1 and math.hypot(raw[0][0] - self.amcl_pose[0], raw[0][1] - self.amcl_pose[1]) > 0.25:
             return []
-        if len(raw) >= 2 and math.hypot(raw[0][0] - self.amcl_pose[0], raw[0][1] - self.amcl_pose[1]) < 0.12:
-            raw = raw[1:]
+        return raw[1:] if (len(raw) >= 2 and math.hypot(raw[0][0] - self.amcl_pose[0], raw[0][1] - self.amcl_pose[1]) < 0.12) else raw
+
+    def _downsample_global_poses(self, poses: list) -> list:
+        raw = self._trim_raw_ends([(p.pose.position.x, p.pose.position.y) for p in poses])
+        if not raw:
+            return []
         sampled = [raw[0]]
         for px, py in raw[1:-1]:
             if math.hypot(px - sampled[-1][0], py - sampled[-1][1]) >= 0.15:
@@ -154,6 +157,13 @@ class StripePathMixin:
                     return True
         return False
 
+    def _in_live_added_obs(self, row: int, col: int, h: int, w: int, res: float) -> bool:
+        added = getattr(self, "_env_added_mask", None)
+        if added is None or added.shape != (h, w) or not np.any(added):
+            return False
+        filt = self._filter_live_added_clusters(added, min_cells=6) if hasattr(self, "_filter_live_added_clusters") else added
+        return bool(np.any(filt)) and self._mask_has_within_radius(filt, row, col, h, w, max(1, int(round(0.15 / max(1e-6, res)))))
+
     def _point_live_clearance(self, wx: float, wy: float) -> tuple:
         """Return (clearance_m, in_live_obs) for world point (wx, wy) on the live plan map."""
         smap = self._get_live_plan_map(self._load_static_map())
@@ -164,14 +174,7 @@ class StripePathMixin:
         if not (0 <= row < h and 0 <= col < w):
             return (0.0, False)
         d_m = float(smap["dist_map"][row, col]) if smap["free"][row, col] else 0.0
-        added = getattr(self, "_env_added_mask", None)
-        in_live_obs = False
-        if added is not None and added.shape == (h, w) and np.any(added):
-            filt = self._filter_live_added_clusters(added, min_cells=6) if hasattr(self, "_filter_live_added_clusters") else added
-            if np.any(filt):
-                rad = max(1, int(round(0.15 / max(1e-6, res))))
-                in_live_obs = self._mask_has_within_radius(filt, row, col, h, w, rad)
-        return (d_m, in_live_obs)
+        return (d_m, self._in_live_added_obs(row, col, h, w, res))
 
     def _hit_is_static_wall(self, smap, hx: float, hy: float, wall_ignore_m: float) -> bool:
         if smap is None:
@@ -234,22 +237,24 @@ class StripePathMixin:
             samples.extend((ax + (k / float(n_sub)) * (bx - ax), ay + (k / float(n_sub)) * (by - ay), sa + (k / float(n_sub)) * seg_l, ux, uy) for k in range(n_sub + 1) if 0.20 <= sa + (k / float(n_sub)) * seg_l <= s_end)
         return samples
 
-    def _hit_blocks_corridor(self, hx: float, hy: float, samples: list, is_edge: bool, corridor_r2: float):
+    @staticmethod
+    def _nearest_corridor_sample(hx: float, hy: float, samples: list, corridor_r2: float):
         best_sample, d2_min = None, 1e9
         for smp in samples:
             d2 = (hx - smp[0]) ** 2 + (hy - smp[1]) ** 2
             if d2 < d2_min:
                 d2_min, best_sample = d2, smp
-        if best_sample is None or d2_min > corridor_r2:
+        return None if (best_sample is None or d2_min > corridor_r2) else (best_sample, d2_min)
+
+    def _hit_blocks_corridor(self, hx: float, hy: float, samples: list, is_edge: bool, corridor_r2: float):
+        found = self._nearest_corridor_sample(hx, hy, samples, corridor_r2)
+        if found is None:
             return None
-        sx, sy, s_val, ux, uy = best_sample
-        if is_edge:
-            along = (hx - sx) * ux + (hy - sy) * uy
-            lat = (hx - sx) * (-uy) + (hy - sy) * ux
-            if not (abs(along) <= 0.11 and -0.110 <= lat <= 0.150):
-                return None
-            return (s_val, abs(lat) <= 0.105 and s_val <= 0.85)
-        return (s_val, d2_min <= 0.175 * 0.175 and s_val <= 1.25)
+        (sx, sy, s_val, ux, uy), d2_min = found
+        if not is_edge:
+            return (s_val, d2_min <= 0.175 * 0.175 and s_val <= 1.25)
+        along, lat = (hx - sx) * ux + (hy - sy) * uy, (hx - sx) * (-uy) + (hy - sy) * ux
+        return (s_val, abs(lat) <= 0.105 and s_val <= 0.85) if (abs(along) <= 0.11 and -0.110 <= lat <= 0.150) else None
 
     def _scan_blocked_ready(self, pts: list) -> bool:
         return bool(pts and len(pts) >= 2 and self._last_scan_ts > 0 and (time.monotonic() - self._last_scan_ts) <= 4.0)
@@ -258,6 +263,14 @@ class StripePathMixin:
         if self.motion_profile == "edge":
             return 0.155
         return 0.165 if self.motion_profile == "clean" else 0.180
+
+    def _tally_corridor_hits(self, hits: list, samples: list, is_edge: bool, r2: float) -> tuple:
+        hit_count, min_s, dead_center = 0, 1e9, False
+        for hx, hy in hits:
+            res = self._hit_blocks_corridor(hx, hy, samples, is_edge, r2)
+            if res is not None:
+                hit_count, min_s, dead_center = hit_count + 1, min(min_s, res[0]), dead_center or res[1]
+        return hit_count, min_s, dead_center
 
     def _path_blocked_by_scan(self, pts: list, lookahead_m: float = 1.25) -> tuple:
         """Check whether live non-wall LIDAR hits block upcoming points along pts."""
@@ -268,14 +281,7 @@ class StripePathMixin:
         samples = self._sample_ahead_corridor(pts, rx, ry, lookahead_m) if hits else []
         if not samples:
             return (False, 0.0, 0)
-        is_edge, r2 = self.motion_profile == "edge", self._corridor_radius() ** 2
-        hit_count, min_s, dead_center = 0, 1e9, False
-        for hx, hy in hits:
-            res = self._hit_blocks_corridor(hx, hy, samples, is_edge, r2)
-            if res is not None:
-                hit_count += 1
-                min_s = min(min_s, res[0])
-                dead_center = dead_center or res[1]
+        hit_count, min_s, dead_center = self._tally_corridor_hits(hits, samples, self.motion_profile == "edge", self._corridor_radius() ** 2)
         return (True, min_s, hit_count) if (hit_count >= 4 or (dead_center and hit_count >= 2)) else (False, 0.0, 0)
 
     def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool, mid_goal: bool = False):

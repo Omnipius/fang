@@ -64,21 +64,24 @@ class LiveEnvStoreMixin:
                 self._lidar_locked_cache = (ck, out)
         return out
 
+    @staticmethod
+    def _safe_mtime(path: str) -> float:
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0.0
+
     def _load_lidar_map(self):
         """Load pure LIDAR map layer (/data/maps/map_lidar.pgm) for AMCL/Chamfer localization."""
         yaml_p, pgm_p = "/data/maps/map_lidar.yaml", "/data/maps/map_lidar.pgm"
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return self._load_static_map()
-        try:
-            mtime = os.path.getmtime(pgm_p)
-        except OSError:
-            mtime = 0.0
+        mtime = self._safe_mtime(pgm_p)
         if getattr(self, "_lidar_map_cache", None) is not None and getattr(self, "_lidar_map_mtime", None) == mtime:
             return self._apply_lidar_locks(self._lidar_map_cache, mtime)
         try:
             smap = self._load_pgm_map_pair(yaml_p, pgm_p)
-            sf_p = os.path.join(os.path.dirname(pgm_p), "sensor_features.json")
-            smap["passthrough_features"] = [f for f in load_sensor_features(sf_p) if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2]
+            smap["passthrough_features"] = [f for f in load_sensor_features(os.path.join(os.path.dirname(pgm_p), "sensor_features.json")) if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2]
             self._lidar_map_cache, self._lidar_map_mtime = smap, mtime
             return self._apply_lidar_locks(smap, mtime)
         except Exception as exc:
@@ -90,15 +93,11 @@ class LiveEnvStoreMixin:
         yaml_p, pgm_p = "/data/maps/map.yaml", "/data/maps/map.pgm"
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return self._static_map_cache
-        try:
-            mtime = os.path.getmtime(pgm_p)
-        except OSError:
-            mtime = 0.0
+        mtime = self._safe_mtime(pgm_p)
         if self._static_map_cache is not None and getattr(self, "_static_map_mtime", None) == mtime:
             return self._static_map_cache
         try:
-            self._static_map_cache = self._load_pgm_map_pair(yaml_p, pgm_p)
-            self._static_map_mtime = mtime
+            self._static_map_cache, self._static_map_mtime = self._load_pgm_map_pair(yaml_p, pgm_p), mtime
             return self._static_map_cache
         except Exception as exc:
             self.get_logger().warning(f"Static map load failed: {exc}")
@@ -218,15 +217,17 @@ class LiveEnvStoreMixin:
         cached = getattr(self, "_live_plan_map_cache", None)
         return key, (cached if (cached is not None and getattr(self, "_live_plan_map_ver", None) == key) else None)
 
+    def _has_live_delta(self, has_mem: bool, added_m, cleared_m, has_disk: bool) -> bool:
+        return bool(np.any(added_m) or np.any(cleared_m)) if has_mem else has_disk
+
     def _get_live_plan_map(self, smap: dict):
         """Return planning map dict incorporating live furniture additions & clearings."""
         if smap is None:
             return None
-        h, w = int(smap["h"]), int(smap["w"])
+        h, w, (_, pgm_p) = int(smap["h"]), int(smap["w"]), self._env_paths()
         has_mem, added_m, cleared_m = self._has_mem_env_masks(h, w)
-        _, pgm_p = self._env_paths()
         has_disk = bool(pgm_p and os.path.exists(pgm_p))
-        if (not (np.any(added_m) or np.any(cleared_m))) if has_mem else (not has_disk):
+        if not self._has_live_delta(has_mem, added_m, cleared_m, has_disk):
             return smap
         cache_key, hit = self._live_plan_cache_hit(int(getattr(self, "_live_env_version", 0)), h, w, pgm_p, has_mem, has_disk)
         if hit is not None:
@@ -234,8 +235,8 @@ class LiveEnvStoreMixin:
         built = self._build_live_from_mem(smap, added_m, cleared_m, h, w) if has_mem else self._build_live_from_disk(smap, pgm_p, h, w)
         if built is None:
             return smap
-        occ_live, free_live, arr_live = built
-        live_smap = {"arr": arr_live, "pgm_path": pgm_p if has_disk else smap.get("pgm_path", "/data/maps/map.pgm"), "occ": occ_live, "free": free_live, "dist_map": self._compute_dist_map(occ_live, float(smap["res"])), "res": float(smap["res"]), "ox": float(smap["ox"]), "oy": float(smap["oy"]), "h": h, "w": w}
+        res = float(smap["res"])
+        live_smap = {"arr": built[2], "pgm_path": pgm_p if has_disk else smap.get("pgm_path", "/data/maps/map.pgm"), "occ": built[0], "free": built[1], "dist_map": self._compute_dist_map(built[0], res), "res": res, "ox": float(smap["ox"]), "oy": float(smap["oy"]), "h": h, "w": w}
         self._live_plan_map_cache, self._live_plan_map_ver = live_smap, cache_key
         return live_smap
 
@@ -267,23 +268,25 @@ class LiveEnvStoreMixin:
         finally:
             self._nav2_live_map_syncing = False
 
+    def _after_nav2_map_loaded(self, yaml_path: str, ver: int):
+        self._nav2_live_map_ver = ver
+        cli_clr = getattr(self, "cli_clear_global", None)
+        if cli_clr is not None and cli_clr.service_is_ready():
+            cli_clr.call_async(ClearEntireCostmap.Request())
+            if hasattr(self, "_publish_bumper_cloud") and getattr(self, "pub_bumper_cloud", None) is not None:
+                self._publish_bumper_cloud()
+        self.get_logger().info(f"[LIVE_ENV] Nav2 map_server synced -> {yaml_path} (v{ver})")
+
     def _load_nav2_map_once(self, cli_load, yaml_path: str, ver: int):
         try:
             if not cli_load.wait_for_service(timeout_sec=1.5):
                 return
             req = LoadMap.Request()
             req.map_url = str(yaml_path)
-            fut = cli_load.call_async(req)
-            ev = threading.Event()
+            fut, ev = cli_load.call_async(req), threading.Event()
             fut.add_done_callback(lambda _: ev.set())
             if ev.wait(timeout=5.0) and fut.result() is not None and int(fut.result().result) == 0:
-                self._nav2_live_map_ver = ver
-                cli_clr = getattr(self, "cli_clear_global", None)
-                if cli_clr is not None and cli_clr.service_is_ready():
-                    cli_clr.call_async(ClearEntireCostmap.Request())
-                    if hasattr(self, "_publish_bumper_cloud") and getattr(self, "pub_bumper_cloud", None) is not None:
-                        self._publish_bumper_cloud()
-                self.get_logger().info(f"[LIVE_ENV] Nav2 map_server synced -> {yaml_path} (v{ver})")
+                self._after_nav2_map_loaded(yaml_path, ver)
         except Exception as exc:
             self.get_logger().warning(f"Nav2 live map sync failed: {exc}")
 

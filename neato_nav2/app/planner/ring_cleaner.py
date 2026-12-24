@@ -56,25 +56,22 @@ def _merge_collinear_corners(corner_xy_pts: list) -> list:
     return merged
 
 
+def _ubump_collapse_ok(mask: np.ndarray, p0, p3, e_short: float, l1: float, l2: float, dot: float, s: float) -> bool:
+    if not (e_short <= 2.4 * s and dot < 0 and min(l1, l2) <= 1.6 * s):
+        return False
+    return _line_clear_on_mask(mask, (p0[1] - 0.5, p0[0] - 0.5), (p3[1] - 0.5, p3[0] - 0.5)) and _grid_edge_adjacent_free(mask, p0, p3)
+
+
 def _should_collapse_step(merged: list, idx: int, mask: np.ndarray, mode: str, res: float = 0.05) -> bool:
-    m = len(merged)
-    s = 0.05 / max(0.01, float(res))
+    m, s = len(merged), 0.05 / max(0.01, float(res))
     p0, p1, p2, p3 = merged[(idx - 1) % m], merged[idx], merged[(idx + 1) % m], merged[(idx + 2) % m]
-    e_short = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-    d1 = (p1[0] - p0[0], p1[1] - p0[1])
-    d2 = (p3[0] - p2[0], p3[1] - p2[1])
-    l1, l2 = math.hypot(*d1), math.hypot(*d2)
-    dot = d1[0] * d2[0] + d1[1] * d2[1]
+    d1, d2 = (p1[0] - p0[0], p1[1] - p0[1]), (p3[0] - p2[0], p3[1] - p2[1])
+    l1, l2, dot, e_short = math.hypot(*d1), math.hypot(*d2), d1[0] * d2[0] + d1[1] * d2[1], math.hypot(p2[0] - p1[0], p2[1] - p1[1])
     if l1 < s or l2 < s:
         return False
     if mode == "ubump":
-        # Preserve genuine recessed cabinet/appliance corners; collapse only <=~12 cm wide / 8 cm deep notches.
-        geom_ok = e_short <= 2.4 * s and dot < 0 and min(l1, l2) <= 1.6 * s
-        if not (geom_ok and _line_clear_on_mask(mask, (p0[1] - 0.5, p0[0] - 0.5), (p3[1] - 0.5, p3[0] - 0.5))):
-            return False
-        return _grid_edge_adjacent_free(mask, p0, p3)
-    geom_ok = e_short <= 0.65 * s and dot > 0
-    return geom_ok and _grid_edge_adjacent_free(mask, p0, p3)
+        return _ubump_collapse_ok(mask, p0, p3, e_short, l1, l2, dot, s)
+    return e_short <= 0.65 * s and dot > 0 and _grid_edge_adjacent_free(mask, p0, p3)
 
 
 def _collapse_stairsteps(merged: list, mask: np.ndarray, mode: str, passes: int, res: float = 0.05):
@@ -455,6 +452,10 @@ def _score_legacy_entries(samples: list, ref_xy) -> tuple:
     return min(samples, key=lambda s: math.hypot(s[1] - rx, s[2] - ry) + (0.5 if s[4] < 0.36 else 0.0))
 
 
+def _can_use_geodesic_entry(edge_safe, ref_xy, h: int, w: int) -> bool:
+    return edge_safe is not None and ref_xy is not None and h > 0 and w > 0
+
+
 def choose_loop_entry_mid_edge(
     work_wps: list, edge_safe=None, ref_xy: tuple = None,
     res: float = 0.05, ox: float = 0.0, oy: float = 0.0, h: int = 0, w: int = 0,
@@ -462,14 +463,11 @@ def choose_loop_entry_mid_edge(
     """Rotate a closed edge ring to start mid-edge at the shortest-path point from ref_xy."""
     if len(work_wps) < 4 or (edge_safe is None and not work_wps[0].get("corner")):
         return work_wps
-    ring, n = work_wps[:-1], len(work_wps) - 1
-    use_geo = edge_safe is not None and ref_xy is not None and h > 0 and w > 0
-    idxs = range(n) if use_geo else (n - 1, 0)
-    samples = _sample_edge_entry_points(ring, n, edge_safe, res, ox, oy, h, w, idxs)
+    ring, n, use_geo = work_wps[:-1], len(work_wps) - 1, _can_use_geodesic_entry(edge_safe, ref_xy, h, w)
+    samples = _sample_edge_entry_points(ring, n, edge_safe, res, ox, oy, h, w, range(n) if use_geo else (n - 1, 0))
     if not samples:
         return work_wps
-    pick = _score_geodesic_entries(samples, edge_safe, ref_xy, res, ox, oy, h) if use_geo else _score_legacy_entries(samples, ref_xy)
-    best_i, mx, my, yaw_ab = pick[0], pick[1], pick[2], pick[3]
+    best_i, mx, my, yaw_ab = (_score_geodesic_entries(samples, edge_safe, ref_xy, res, ox, oy, h) if use_geo else _score_legacy_entries(samples, ref_xy))[:4]
     a = ring[best_i]
     mid = {"x": mx, "y": my, "yaw": yaw_ab, "zone_id": a["zone_id"], "zone_name": a["zone_name"], "phase": a.get("phase", "edge"), "action": "drive"}
     return [mid] + ring[best_i + 1 :] + ring[: best_i + 1] + [dict(mid)]

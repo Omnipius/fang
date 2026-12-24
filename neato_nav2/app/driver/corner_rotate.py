@@ -143,32 +143,33 @@ class CornerRotateMixin:
                     return None, ab
         return st_r, None
 
+    def _execute_rotate_body(self, target_yaw: float, wait_scan: bool) -> dict:
+        tyaw = wrap_angle(float(target_yaw))
+        self._stop_and_pre_fix(wait_scan)
+        ab = self._abort_status()
+        if ab is not None:
+            return ab
+        pre_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
+        if abs(pre_err) <= math.radians(2.5):
+            return {"success": True, "status": "already_aligned", "err_deg": round(math.degrees(pre_err), 1)}
+        self._maybe_back_before_rotate(pre_err)
+        st_r, ab = self._run_rotate_with_retries(tyaw)
+        if ab is not None:
+            return ab
+        if st_r in ("cancelled", "fault", "snag", "stalled", "bumper", "timeout"):
+            return {"success": False, "status": st_r}
+        ab = self._post_turn_trim(tyaw) if wait_scan else None
+        if ab is not None:
+            return ab
+        return {"success": True, "status": st_r, "final_err_deg": round(math.degrees(wrap_angle(tyaw - float(self.amcl_pose[2]))), 1)}
+
     def execute_rotate_primitive(self, target_yaw: float, wait_scan: bool = True) -> dict:
         """Stop, scan & fix pose -> rotate to target_yaw -> stop, scan & fix pose -> fine heading trim."""
-        if not self.engaged or not self.auto_mode or not self.sock:
+        if not (self.engaged and self.auto_mode and self.sock):
             return {"success": False, "message": "Engage robot first"}
         self._in_corner_maneuver = True
         try:
-            tyaw = wrap_angle(float(target_yaw))
-            self._stop_and_pre_fix(wait_scan)
-            ab = self._abort_status()
-            if ab is not None:
-                return ab
-            pre_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
-            if abs(pre_err) <= math.radians(2.5):
-                return {"success": True, "status": "already_aligned", "err_deg": round(math.degrees(pre_err), 1)}
-            self._maybe_back_before_rotate(pre_err)
-            st_r, ab = self._run_rotate_with_retries(tyaw)
-            if ab is not None:
-                return ab
-            if st_r in ("cancelled", "fault", "snag", "stalled", "bumper", "timeout"):
-                return {"success": False, "status": st_r}
-            if wait_scan:
-                ab = self._post_turn_trim(tyaw)
-                if ab is not None:
-                    return ab
-            final_err_deg = round(math.degrees(wrap_angle(tyaw - float(self.amcl_pose[2]))), 1)
-            return {"success": True, "status": st_r, "final_err_deg": final_err_deg}
+            return self._execute_rotate_body(target_yaw, wait_scan)
         finally:
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False

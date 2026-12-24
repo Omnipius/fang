@@ -244,6 +244,22 @@ def apply_locked_islands_to_lidar_smap(base_lidar_smap: dict, locked_islands: di
     return out, lsig
 
 
+def _apply_shifted_and_free(out_arr, shifted, clr_val, free_int, protected):
+    for sh in shifted:
+        out_arr[sh["old_cells"][:, 0], sh["old_cells"][:, 1]] = clr_val
+    for sh in shifted:
+        _paint_canonical_island(out_arr, sh["new_cells"], sh["new_boundary"])
+    out_arr[free_int & (~protected)] = clr_val
+
+
+def _apply_extra_hits(out_arr, smap, structural_mask, occ_structural, free_wall, protected, hit_mask, absorbed_hits, wall_unk, res):
+    guard = _wall_add_guard(structural_mask, occ_structural, free_wall)
+    protected_halo = dilate_8(protected, cells_for_m(0.08, res, min_cells=2)) if np.any(protected) else protected
+    out_arr[(~guard) & (~protected_halo) & smap["free"] & hit_mask & (~absorbed_hits)] = 0
+    if wall_unk is not None and np.any(free_wall):
+        out_arr[wall_unk & dilate_8(free_wall, 2) & hit_mask] = 0
+
+
 def reconcile_furniture_map(
     smap: dict,
     islands: list,
@@ -262,52 +278,24 @@ def reconcile_furniture_map(
     lock_candidates: dict = None,
 ) -> dict:
     """Reconcile static furniture islands against live log-odds without deleting or bloating."""
-    h, w = int(smap["h"]), int(smap["w"])
-    res = float(smap.get("res", 0.05))
+    h, w, res = int(smap["h"]), int(smap["w"]), float(smap.get("res", 0.05))
     eff_shift = cells_for_m(0.45, res, min_cells=9) if max_shift is None else int(max_shift)
     hit_mask = log_odds >= 2.2
     hit_near = dilate_8(hit_mask, cells_for_m(0.05, res, min_cells=1))
-    free_int = interior_clearable & (log_odds <= -1.8)
-    # Never punch holes through static structural walls via LIDAR penetration.
-    free_wall = np.zeros((h, w), dtype=bool)
-    free_mask = free_int
+    free_int, free_wall = (interior_clearable & (log_odds <= -1.8)), np.zeros((h, w), dtype=bool)
     open_floor_unhit = (open_floor_free & smap["free"] & (~hit_near)) if (open_floor_free is not None and open_floor_free.shape == (h, w)) else None
-
     out_arr = _base_array(smap)
     shifted, protected, shifted_occ, absorbed_hits = _collect_shifted_islands(
-        islands, hit_mask, hit_near, free_mask, structural_mask, h, w,
+        islands, hit_mask, hit_near, free_int, structural_mask, h, w,
         max_shift=eff_shift, min_gain=min_gain, static_hit_counts=static_hit_counts, res=res,
         open_floor_unhit=open_floor_unhit, locked_islands=locked_islands, lock_candidates=lock_candidates,
     )
-
-    # Two-pass canonical update: clear all vacated footprints first, then paint shifted islands
-    clr_val = 255 if live_clear_unmatched else 254
-    for sh in shifted:
-        ro, co = sh["old_cells"][:, 0], sh["old_cells"][:, 1]
-        out_arr[ro, co] = clr_val
-    for sh in shifted:
-        _paint_canonical_island(out_arr, sh["new_cells"], sh["new_boundary"])
-
-    out_arr[free_int & (~protected)] = clr_val
-    # Protected static furniture islands are moved rigidly, never eroded cell-by-cell by LIDAR rays.
-    guard = _wall_add_guard(structural_mask, occ_structural, free_wall)
-    # Quantizes to 2 cells (10 cm) on 5 cm maps and 4 cells (8 cm) on 2 cm maps; close/bumper hits still bypass.
-    protected_halo = dilate_8(protected, cells_for_m(0.08, res, min_cells=2)) if np.any(protected) else protected
-    extra_added = (~guard) & (~protected_halo) & smap["free"] & hit_mask & (~absorbed_hits)
-    out_arr[extra_added] = 0
-    if wall_unk is not None and np.any(free_wall):
-        rev_hits = wall_unk & dilate_8(free_wall, 2) & hit_mask
-        out_arr[rev_hits] = 0
-
-    added_mask = (~smap["occ"]) & (out_arr < 100)
-    cleared_mask = (~smap["free"]) & (out_arr >= 230)
+    _apply_shifted_and_free(out_arr, shifted, 255 if live_clear_unmatched else 254, free_int, protected)
+    _apply_extra_hits(out_arr, smap, structural_mask, occ_structural, free_wall, protected, hit_mask, absorbed_hits, wall_unk, res)
     return {
-        "arr": out_arr,
-        "added_mask": added_mask,
-        "cleared_mask": cleared_mask,
-        "shifted_occ": shifted_occ,
-        "shifted_islands": shifted,
-        "removed_islands": [],
+        "arr": out_arr, "added_mask": (~smap["occ"]) & (out_arr < 100),
+        "cleared_mask": (~smap["free"]) & (out_arr >= 230),
+        "shifted_occ": shifted_occ, "shifted_islands": shifted, "removed_islands": [],
         "absorbed_hits": absorbed_hits,
     }
 

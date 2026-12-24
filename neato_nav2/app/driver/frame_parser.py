@@ -242,40 +242,10 @@ class FrameParserMixin(FrameEventsMixin):
     def _count_finite_ranges(ranges: list) -> int:
         return sum(1 for r in ranges if math.isfinite(r))
 
-    def _dispatch_scan_frame(self, frame: str):
-        if getattr(self, "_engage_handshake_active", False) or "|" not in frame:
-            return
-        hdr, pts_str = frame[3:].split("|", 1)
-        hp = hdr.split()
-        scan_odom = self._scan_hdr_odom(hp)
-        scan_pitch, scan_roll = self._scan_hdr_tilt(hp)
-        now_m = time.monotonic()
-        raw_ranges, valid = self._parse_scan_ranges(pts_str)
-        sig = [(d, int(round(raw_ranges[d] * 1000.0))) for d in range(360) if math.isfinite(raw_ranges[d])]
-        if self._is_frozen_scan(sig, valid, scan_odom, now_m):
-            return
-        self._frozen_scan_streak = 0
-        if hasattr(self, "lds_stalled_ev"):
-            self.lds_stalled_ev.clear()
-        self._prev_scan_sig, self._prev_scan_odom = sig, scan_odom
-        dt = self._record_scan_rate(now_m)
-        lx_off, ly_off = self._laser_offset()
-        ranges, tilt_dropped, clear_reach, dropped_cnt = filter_scan_by_tilt(
-            raw_ranges, scan_pitch, scan_roll, lx_off=lx_off, ly_off=ly_off,
-        )
-        self._log_tilt_filtered(scan_pitch, scan_roll, dropped_cnt, valid, now_m)
-        self.valid_rays, self.last_ranges = self._count_finite_ranges(ranges), ranges
-        if not (getattr(self, "init_pose_sent", False) or getattr(self, "_init_pose_sent", False)):
-            self._update_amcl_from_tf()
-        self.latest_scan_xy = self._project_scan_xy(ranges, *scan_odom)
-        if dropped_cnt > 0:
-            self._publish_scan_msg(ranges, dt, tilt_dropped=tilt_dropped, clear_reach=clear_reach)
-        else:
-            self._publish_scan_msg(ranges, dt)
+    def _queue_chamfer_scan(self, ranges: list, scan_odom: tuple, tilt_dropped, clear_reach):
         with self._chamfer_lock:
             next_seq = int(getattr(self, "_last_scan_seq", 0)) + 1
-            self._last_scan_seq = next_seq
-            self._last_scan_odom = scan_odom
+            self._last_scan_seq, self._last_scan_odom = next_seq, scan_odom
             self._store_scan_tilt_by_seq(next_seq, tilt_dropped, clear_reach)
             self._chamfer_scan = (
                 list(ranges), scan_odom[0], scan_odom[1], scan_odom[2],
@@ -284,6 +254,36 @@ class FrameParserMixin(FrameEventsMixin):
             )
         self._chamfer_ev.set()
         self.scan_ev.set()
+
+    def _reset_frozen_scan(self, sig, scan_odom):
+        self._frozen_scan_streak = 0
+        if hasattr(self, "lds_stalled_ev"):
+            self.lds_stalled_ev.clear()
+        self._prev_scan_sig, self._prev_scan_odom = sig, scan_odom
+
+    def _dispatch_scan_frame(self, frame: str):
+        if getattr(self, "_engage_handshake_active", False) or "|" not in frame:
+            return
+        hdr, pts_str = frame[3:].split("|", 1)
+        hp = hdr.split()
+        scan_odom, (scan_pitch, scan_roll) = self._scan_hdr_odom(hp), self._scan_hdr_tilt(hp)
+        now_m = time.monotonic()
+        raw_ranges, valid = self._parse_scan_ranges(pts_str)
+        sig = [(d, int(round(raw_ranges[d] * 1000.0))) for d in range(360) if math.isfinite(raw_ranges[d])]
+        if self._is_frozen_scan(sig, valid, scan_odom, now_m):
+            return
+        self._reset_frozen_scan(sig, scan_odom)
+        dt = self._record_scan_rate(now_m)
+        lx_off, ly_off = self._laser_offset()
+        ranges, tilt_dropped, clear_reach, dropped_cnt = filter_scan_by_tilt(raw_ranges, scan_pitch, scan_roll, lx_off=lx_off, ly_off=ly_off)
+        self._log_tilt_filtered(scan_pitch, scan_roll, dropped_cnt, valid, now_m)
+        self.valid_rays, self.last_ranges = self._count_finite_ranges(ranges), ranges
+        if not (getattr(self, "init_pose_sent", False) or getattr(self, "_init_pose_sent", False)):
+            self._update_amcl_from_tf()
+        self.latest_scan_xy = self._project_scan_xy(ranges, *scan_odom)
+        kw = {"tilt_dropped": tilt_dropped, "clear_reach": clear_reach} if dropped_cnt > 0 else {}
+        self._publish_scan_msg(ranges, dt, **kw)
+        self._queue_chamfer_scan(ranges, scan_odom, tilt_dropped, clear_reach)
 
     def _build_scan_msg(self, ranges: list, dt: float, stamp) -> LaserScan:
         msg = LaserScan()
