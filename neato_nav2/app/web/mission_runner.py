@@ -112,13 +112,23 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
     def _is_furniture_seg(seg) -> bool:
         return len(seg) >= 3 and "furniture" in str(seg[2])
 
+    @classmethod
+    def _keep_non_furniture_segs(cls, segs) -> list:
+        return list(filter(lambda s: not cls._is_furniture_seg(s), segs or []))
+
+    def _strip_plan_segments(self, plan: dict):
+        if "segments" in plan:
+            plan["segments"] = self._keep_non_furniture_segs(plan.get("segments"))
+
+    def _strip_plan_stats(self, plan: dict):
+        if isinstance(plan.get("stats"), dict):
+            plan["stats"]["furniture_loop_count"] = 0
+
     def _strip_furniture_from_plan(self, plan: dict, zone_plans: list):
         for zp in zone_plans:
             zp["furniture_edge_waypoints"] = []
-        if "segments" in plan:
-            plan["segments"] = [s for s in (plan.get("segments") or []) if not self._is_furniture_seg(s)]
-        if isinstance(plan.get("stats"), dict):
-            plan["stats"]["furniture_loop_count"] = 0
+        self._strip_plan_segments(plan)
+        self._strip_plan_stats(plan)
 
     def _build_start_plan(self, selected: list, all_zones: list, lane_spacing_m: float, skip_furniture_loops: bool) -> tuple:
         self._clear_ephemeral_live_env()
@@ -184,16 +194,18 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             "recharge_cycles": 0, "planned_env_ver": 0, "tracker": tracker, "entered_any_zone": False,
         }
 
-    def _try_enter_zone(self, rs: dict, edge_wps: list, stripes: list, zname: str, zp: dict, z_idx: int):
-        if edge_wps:
-            pre = TransitPreReplanner(self, zp, (float(edge_wps[0]["x"]), float(edge_wps[0]["y"])))
-            entry_idx, ok = self._enter_zone_edge(rs, edge_wps, zname, on_poll=pre.maybe_start)
-            if not ok:
-                return False, None, None, False
-            if entry_idx is not None:
-                zp, edge_wps, entry_idx = pre.adopt_if_ready(self, rs, zp, z_idx, entry_idx, edge_wps)
-                floops, stripes, ok = self._run_edge_ring(rs, zp, z_idx, edge_wps, entry_idx)
-                return True, floops, stripes, ok
+    def _try_enter_edge_zone(self, rs: dict, edge_wps: list, zname: str, zp: dict, z_idx: int):
+        pre = TransitPreReplanner(self, zp, (float(edge_wps[0]["x"]), float(edge_wps[0]["y"])))
+        entry_idx, ok = self._enter_zone_edge(rs, edge_wps, zname, on_poll=pre.maybe_start)
+        if not ok:
+            return False, None, None, False
+        if entry_idx is None:
+            return None, None, None, True
+        zp, edge_wps, entry_idx = pre.adopt_if_ready(self, rs, zp, z_idx, entry_idx, edge_wps)
+        floops, stripes, ok = self._run_edge_ring(rs, zp, z_idx, edge_wps, entry_idx)
+        return True, floops, stripes, ok
+
+    def _enter_stripes_or_skip(self, rs: dict, edge_wps: list, stripes: list, zname: str):
         if not stripes:
             return False, None, stripes, True
         entered, ok = self._enter_zone_stripes_fallback(rs, stripes, zname)
@@ -203,12 +215,17 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
                 self.wp_index = rs["step_done"]
         return entered, None, stripes, ok
 
+    def _try_enter_zone(self, rs: dict, edge_wps: list, stripes: list, zname: str, zp: dict, z_idx: int):
+        res = self._try_enter_edge_zone(rs, edge_wps, zname, zp, z_idx) if edge_wps else (None, None, None, True)
+        return res if res[0] is not None else self._enter_stripes_or_skip(rs, edge_wps, stripes, zname)
+
     def _checkpoint_after_zone(self, rs: dict, zid: str):
-        if rs.get("remap_mode") and hasattr(self.mgr, "checkpoint_mapping"):
-            try:
-                self.mgr.checkpoint_mapping(tag=zid)
-            except Exception as exc:
-                self.mgr.get_logger().warning(f"[SLAM_CHECKPOINT] Room checkpoint failed ({zid}): {exc}")
+        if not (rs.get("remap_mode") and hasattr(self.mgr, "checkpoint_mapping")):
+            return
+        try:
+            self.mgr.checkpoint_mapping(tag=zid)
+        except Exception as exc:
+            self.mgr.get_logger().warning(f"[SLAM_CHECKPOINT] Room checkpoint failed ({zid}): {exc}")
 
     @staticmethod
     def _effective_floops(rs: dict, raw_floops) -> list:
@@ -233,12 +250,15 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         stripes, ok = self._run_furniture_loops(rs, zp, z_idx, floops, stripes)
         return self._finish_single_zone(rs, zp["zone_id"]) if (ok and self._run_zone_stripes(rs, zp, z_idx, stripes)) else False
 
+    def _zone_inputs(self, rs: dict, zp: dict) -> tuple:
+        return list(zp.get("edge_waypoints") or []), self._effective_floops(rs, zp.get("furniture_edge_waypoints")), list(zp.get("stripe_waypoints") or [])
+
     def _run_single_zone(self, rs: dict, zp: dict, z_idx: int) -> bool:
         zp, ok = self._pre_zone_prepare(rs, zp, z_idx)
         if not ok:
             return False
         zname = zp["zone_name"]
-        edge_wps, floops, stripes = list(zp.get("edge_waypoints") or []), self._effective_floops(rs, zp.get("furniture_edge_waypoints")), list(zp.get("stripe_waypoints") or [])
+        edge_wps, floops, stripes = self._zone_inputs(rs, zp)
         entered, fl_upd, st_upd, ok = self._try_enter_zone(rs, edge_wps, stripes, zname, zp, z_idx)
         if not ok:
             return False
@@ -254,15 +274,18 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         if not r.get("success"):
             raise RuntimeError(r.get("message") or "Undock failed")
 
+    def _seed_one_zone_env_sig(self, zp: dict, init_ver: int, has_live: bool):
+        zp["_planned_env_ver"] = init_ver
+        zp["_planned_env_sig"] = (
+            zone_live_env_sig(MAP_PGM, LIVE_ENV_PGM, zp.get("polygon") or [], self.mgr.meta)
+            if has_live else None
+        )
+
     def _seed_planned_env_sigs(self, rs: dict, init_ver: int):
         rs["planned_env_ver"] = init_ver
         has_live = init_ver > 0 and os.path.exists(LIVE_ENV_PGM)
         for zp in rs["zone_plans"]:
-            zp["_planned_env_ver"] = init_ver
-            zp["_planned_env_sig"] = (
-                zone_live_env_sig(MAP_PGM, LIVE_ENV_PGM, zp.get("polygon") or [], self.mgr.meta)
-                if has_live else None
-            )
+            self._seed_one_zone_env_sig(zp, init_ver, has_live)
 
     def _record_initial_battery(self, rs: dict):
         cur_init = self.mgr.get_live_state(force=True)["status"]
@@ -284,14 +307,18 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._record_initial_battery(rs)
         return True
 
+    def _exec_zone_sequence(self, rs: dict, zone_plans: list):
+        if not self._prepare_mission_start(rs):
+            return
+        idx, ok = 0, True
+        while ok and idx < len(zone_plans):
+            ok = self._run_single_zone(rs, zone_plans[idx], idx)
+            idx += 1
+
     def _run(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False):
         rs = self._init_run_state(zone_plans, vacuum, brush, dock_after, remap_mode=remap_mode, remap_auto_save=remap_auto_save, skip_furniture_loops=skip_furniture_loops)
         try:
-            if not self._prepare_mission_start(rs):
-                return
-            for z_idx, zp in enumerate(zone_plans):
-                if not self._run_single_zone(rs, zp, z_idx):
-                    return
+            self._exec_zone_sequence(rs, zone_plans)
         except Exception as exc:
             rs["fault_snapshot"] = self.mgr.capture_snapshot()
             rs["final_state"], rs["final_msg"] = "error", f"Clean mission error: {exc}"

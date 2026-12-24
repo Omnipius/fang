@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Atomic map, checkpoint, posegraph, dock calibration, and sensor-feature persistence helpers."""
 
+import itertools
 import json
 import os
 import shutil
@@ -32,19 +33,32 @@ def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
     os.replace(tmp_y, yml_p)
 
 
+def _remove_if_exists(path: str):
+    if not os.path.exists(path):
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _copy_pg_ext(src_dir: str, dst_dir: str, base_name: str, ext: str, tok: str):
+    if dst_dir == src_dir:
+        return
+    src = os.path.join(src_dir, f"{base_name}{ext}")
+    if not os.path.exists(src):
+        return
+    os.makedirs(dst_dir, exist_ok=True)
+    tmp = os.path.join(dst_dir, f"{base_name}{ext}.tmp.{tok}")
+    with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
+        dfp.write(sfp.read())
+    os.replace(tmp, os.path.join(dst_dir, f"{base_name}{ext}"))
+
+
 def copy_posegraph_mirrors(src_dir: str, base_name: str, targets: list):
     tok = f"{os.getpid()}.{threading.get_ident()}"
-    for d in targets:
-        if d == src_dir:
-            continue
-        for ext in (".posegraph", ".data"):
-            src = os.path.join(src_dir, f"{base_name}{ext}")
-            if os.path.exists(src):
-                os.makedirs(d, exist_ok=True)
-                tmp = os.path.join(d, f"{base_name}{ext}.tmp.{tok}")
-                with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
-                    dfp.write(sfp.read())
-                os.replace(tmp, os.path.join(d, f"{base_name}{ext}"))
+    for dst_dir, ext in itertools.product(targets, (".posegraph", ".data")):
+        _copy_pg_ext(src_dir, dst_dir, base_name, ext, tok)
 
 
 def build_raw_map_from_msg(msg) -> tuple:
@@ -79,14 +93,8 @@ def remove_stale_posegraphs(targets: list):
         os.path.join("checkpoint", "map_checkpoint.posegraph"),
         os.path.join("checkpoint", "map_checkpoint.data"),
     )
-    for d in targets:
-        for rel in rels:
-            p = os.path.join(d, rel)
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+    for d, rel in itertools.product(targets, rels):
+        _remove_if_exists(os.path.join(d, rel))
 
 
 def load_dock_calibration(cal_path: str = "/data/dock_calibration.json") -> dict:
@@ -108,17 +116,15 @@ def _atomic_write_json(path: str, payload: dict):
             f.write("\n")
         os.replace(tmp, path)
     finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        _remove_if_exists(tmp)
+
+
+def _dock_mirror_needed(cal_path: str) -> bool:
+    return os.path.abspath(cal_path) == "/data/dock_calibration.json" and os.path.isdir("/homeassistant/neato_nav2")
 
 
 def _mirror_dock_cal_to_ha(cal_path: str):
-    if os.path.abspath(cal_path) != "/data/dock_calibration.json":
-        return
-    if not os.path.isdir("/homeassistant/neato_nav2"):
+    if not _dock_mirror_needed(cal_path):
         return
     ha_cal = "/homeassistant/neato_nav2/dock_calibration.json"
     tmp_h = f"{ha_cal}.tmp.{os.getpid()}.{threading.get_ident()}"
@@ -128,11 +134,7 @@ def _mirror_dock_cal_to_ha(cal_path: str):
     except OSError as exc:
         print(f"[map_persistence] WARNING: failed to mirror dock_calibration.json: {exc}")
     finally:
-        if os.path.exists(tmp_h):
-            try:
-                os.remove(tmp_h)
-            except OSError:
-                pass
+        _remove_if_exists(tmp_h)
 
 
 def _apply_dock_pose_fields(dock_cal: dict, dock_pose, staging_dist_m: float):
@@ -144,10 +146,14 @@ def _apply_dock_pose_fields(dock_cal: dict, dock_pose, staging_dist_m: float):
     dock_cal["dock_staging_yaw"] = round(dth, 4)
 
 
+def _copy_key_if_missing(existing: dict, dock_cal: dict, k: str):
+    if k in existing and k not in dock_cal:
+        dock_cal[k] = existing[k]
+
+
 def _copy_existing_dock_pose(existing: dict, dock_cal: dict):
     for k in ("dock_pose", "dock_staging_x", "dock_staging_y", "dock_staging_yaw"):
-        if k in existing and k not in dock_cal:
-            dock_cal[k] = existing[k]
+        _copy_key_if_missing(existing, dock_cal, k)
 
 
 def _load_or_compute_dock_cal(existing: dict, dock_calib_ranges, compute_fn) -> dict:
@@ -184,8 +190,17 @@ def _node_session_obs(node) -> tuple:
     return obs, list(getattr(node, "_session_clean_poses", []) or [])
 
 
+def _clear_session_obs(node):
+    node._session_overhang_obs, node._session_ir_bias_obs = [], []
+    node._session_passthrough_obs, node._session_clean_poses = [], []
+
+
+def _resolve_sf_fns(load_fn, save_fn, mirror_fn) -> tuple:
+    return (load_fn or load_sensor_features, save_fn or save_sensor_features, mirror_fn or _mirror_to_ha)
+
+
 def persist_remap_sensor_features(node, maps_dir: str = "/data/maps", load_fn=None, save_fn=None, mirror_fn=None) -> dict:
-    load_fn, save_fn, mirror_fn = load_fn or load_sensor_features, save_fn or save_sensor_features, mirror_fn or _mirror_to_ha
+    load_fn, save_fn, mirror_fn = _resolve_sf_fns(load_fn, save_fn, mirror_fn)
     obs, clear_pts = _node_session_obs(node)
     if not any(obs.values()) and not clear_pts:
         return {}
@@ -194,6 +209,5 @@ def persist_remap_sensor_features(node, maps_dir: str = "/data/maps", load_fn=No
     if not save_fn(feats, sf_path):
         return {}
     mirror_fn(sf_path, maps_dir)
-    node._session_overhang_obs, node._session_ir_bias_obs = [], []
-    node._session_passthrough_obs, node._session_clean_poses = [], []
+    _clear_session_obs(node)
     return stats

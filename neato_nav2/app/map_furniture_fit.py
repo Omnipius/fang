@@ -46,6 +46,14 @@ def _max_disp(pts: list, corners: list) -> float:
     return max(math.hypot(p["y"] - q[0], p["x"] - q[1]) for p, q in zip(pts, corners))
 
 
+def _snap_rect4_cardinal(pts: list, ux: float, uy: float, corners: list, a: float, b: float):
+    card = _snap_cardinal_frame(ux, uy, 4.5)
+    if card is None:
+        return ux, uy, corners, a, b
+    c_corners, ca, cb = _build_rect4_corners(pts, card[0], card[1])
+    return (card[0], card[1], c_corners, ca, cb) if _max_disp(pts, c_corners) <= 2.5 else (ux, uy, corners, a, b)
+
+
 def fit_exact_rect4(pts: list, res: float) -> tuple:
     """Least-squares exact rectangle (90.0 deg corners, equal opposite sides) for 4 ordered legs."""
     # Opposite-side averages aligned to same frame direction
@@ -57,12 +65,7 @@ def fit_exact_rect4(pts: list, res: float) -> tuple:
     rx, ry = (-evy, evx) if (eux * (-evy) + euy * evx) >= 0 else (evy, -evx)
     ux, uy = _unit(eux + rx, euy + ry)
     corners, a, b = _build_rect4_corners(pts, ux, uy)
-    card = _snap_cardinal_frame(ux, uy, 4.5)
-    if card is not None:
-        c_corners, ca, cb = _build_rect4_corners(pts, card[0], card[1])
-        if _max_disp(pts, c_corners) <= 2.5:
-            ux, uy = card
-            corners, a, b = c_corners, ca, cb
+    ux, uy, corners, a, b = _snap_rect4_cardinal(pts, ux, uy, corners, a, b)
     ang = math.degrees(math.atan2(uy, ux))
     return corners, 2.0 * a * res, 2.0 * b * res, ang
 
@@ -88,6 +91,14 @@ def _build_rect3_corners(a: dict, b: dict, c: dict, ux: float, uy: float):
     return [(qay, qax), (qby, qbx), (qcy, qcx)], (qdy, qdx), abs(lu), abs(lv)
 
 
+def _snap_rect3_cardinal(a: dict, b: dict, c: dict, ux: float, uy: float, corners, inf_d, lu: float, lv: float):
+    card = _snap_cardinal_frame(ux, uy, 4.5)
+    if card is None:
+        return ux, uy, corners, inf_d, lu, lv
+    cc, cd, clu, clv = _build_rect3_corners(a, b, c, card[0], card[1])
+    return (card[0], card[1], cc, cd, clu, clv) if _max_disp([a, b, c], cc) <= 2.5 else (ux, uy, corners, inf_d, lu, lv)
+
+
 def fit_exact_rect3(a: dict, b: dict, c: dict, res: float) -> tuple:
     """Least-squares exact right-angle rectangle from 3 legs (a, corner b, c) plus inferred 4th d."""
     u0x, u0y = _unit(a["x"] - b["x"], a["y"] - b["y"])
@@ -95,12 +106,7 @@ def fit_exact_rect3(a: dict, b: dict, c: dict, res: float) -> tuple:
     rx, ry = (-v0y, v0x) if (u0x * (-v0y) + u0y * v0x) >= 0 else (v0y, -v0x)
     ux, uy = _unit(u0x + rx, u0y + ry)
     corners, inf_d, lu, lv = _build_rect3_corners(a, b, c, ux, uy)
-    card = _snap_cardinal_frame(ux, uy, 4.5)
-    if card is not None:
-        cc, cd, clu, clv = _build_rect3_corners(a, b, c, card[0], card[1])
-        if _max_disp([a, b, c], cc) <= 2.5:
-            ux, uy = card
-            corners, inf_d, lu, lv = cc, cd, clu, clv
+    ux, uy, corners, inf_d, lu, lv = _snap_rect3_cardinal(a, b, c, ux, uy, corners, inf_d, lu, lv)
     ang = math.degrees(math.atan2(uy, ux))
     return corners, inf_d, lu * res, lv * res, ang
 
@@ -174,40 +180,53 @@ def _l_junction_boxes(ba: tuple, bb: tuple, res: float) -> list:
     return [box for box in ((ay0, ay1, bx0, bx1), (by0, by1, ax0, ax1)) if _junction_box_ok(box, ba, bb, res)]
 
 
+def _matched_corner_ids(n: dict, corners: list, tol: float) -> list:
+    return [k for k, (cy, cx) in enumerate(corners) if math.hypot(n["y"] - cy, n["x"] - cx) <= tol]
+
+
+def _record_node_corner_hit(n: dict, used: set, corners: list, tol: float, hits: list, corner_ids: set):
+    if n["i"] in used:
+        return
+    matched_c = _matched_corner_ids(n, corners, tol)
+    if matched_c:
+        hits.append(n)
+        corner_ids.update(matched_c)
+
+
 def _match_box_corners(box: tuple, nodes: list, used: set, res: float) -> tuple:
     y0, y1, x0, x1 = box
     tol = max(4.0, 0.18 / res)
     corners = [(y0, x0), (y0, x1), (y1, x1), (y1, x0)]
     hits, corner_ids = [], set()
     for n in nodes:
-        if n["i"] in used:
-            continue
-        matched_c = [k for k, (cy, cx) in enumerate(corners) if math.hypot(n["y"] - cy, n["x"] - cx) <= tol]
-        if matched_c:
-            hits.append(n)
-            corner_ids.update(matched_c)
+        _record_node_corner_hit(n, used, corners, tol, hits, corner_ids)
     return hits, corner_ids
 
 
-def _box_hits_and_free(box: tuple, nodes: list, used: set, nav_free: np.ndarray, res: float):
+def _box_free_frac(nav_free: np.ndarray, iy0: int, iy1: int, ix0: int, ix1: int) -> float:
+    return float(np.count_nonzero(nav_free[iy0:iy1, ix0:ix1])) / float((iy1 - iy0) * (ix1 - ix0))
+
+
+def _box_bounds_clipped(box: tuple, shape: tuple) -> tuple:
     y0, y1, x0, x1 = box
-    h, w = nav_free.shape
-    iy0, iy1 = max(0, int(round(y0))), min(h, int(round(y1)) + 1)
-    ix0, ix1 = max(0, int(round(x0))), min(w, int(round(x1)) + 1)
-    if iy1 <= iy0 or ix1 <= ix0:
-        return False, [], 0
-    if float(np.count_nonzero(nav_free[iy0:iy1, ix0:ix1])) / float((iy1 - iy0) * (ix1 - ix0)) < 0.85:
+    h, w = shape
+    return max(0, int(round(y0))), min(h, int(round(y1)) + 1), max(0, int(round(x0))), min(w, int(round(x1)) + 1)
+
+
+def _has_interior_leg(hits: list) -> bool:
+    return any(_is_interior_leg(n) for n in hits)
+
+
+def _box_hits_and_free(box: tuple, nodes: list, used: set, nav_free: np.ndarray, res: float):
+    iy0, iy1, ix0, ix1 = _box_bounds_clipped(box, nav_free.shape)
+    if iy1 <= iy0 or ix1 <= ix0 or _box_free_frac(nav_free, iy0, iy1, ix0, ix1) < 0.85:
         return False, [], 0
     hits, corner_ids = _match_box_corners(box, nodes, used, res)
-    has_int_leg = any(not n["bar"] and n["d"] >= 2 for n in hits)
-    return (len(corner_ids) >= 2 and has_int_leg), hits, len(corner_ids)
+    return (len(corner_ids) >= 2 and _has_interior_leg(hits)), hits, len(corner_ids)
 
 
 def _l_box_available(box: tuple, matched: list, added: list) -> bool:
-    for item in matched + added:
-        if _boxes_overlap_ratio(box, _bbox_from_corners(item[7])) > 0.15:
-            return False
-    return True
+    return not any(_boxes_overlap_ratio(box, _bbox_from_corners(item[7])) > 0.15 for item in matched + added)
 
 
 def _snap_node_to_box(n: dict, y0: float, y1: float, x0: float, x1: float, tol: float) -> tuple:
@@ -222,12 +241,15 @@ def _snap_node_to_box(n: dict, y0: float, y1: float, x0: float, x1: float, tol: 
     return y0, y1, x0, x1
 
 
+def _is_interior_leg(n: dict) -> bool:
+    return (not n["bar"]) and n["d"] >= 2
+
+
 def _snap_l_box_to_hits(box: tuple, hits: list, res: float) -> tuple:
     y0, y1, x0, x1 = box
     tol = max(3.0, 0.16 / res)
-    for n in hits:
-        if not n["bar"] and n["d"] >= 2:
-            y0, y1, x0, x1 = _snap_node_to_box(n, y0, y1, x0, x1, tol)
+    for n in filter(_is_interior_leg, hits):
+        y0, y1, x0, x1 = _snap_node_to_box(n, y0, y1, x0, x1, tol)
     return y0, y1, x0, x1
 
 
@@ -241,12 +263,14 @@ def _eval_l_box_cand(box: tuple, matched: list, added: list, nodes: list, used: 
     return (n_corners, len(hits)), snapped, hits
 
 
+def _pick_better_l_box(cand, best):
+    return cand if (cand is not None and (best is None or cand[0] > best[0])) else best
+
+
 def _best_l_box_cand(ba: tuple, bb: tuple, matched: list, added: list, nodes: list, used: set, nav_free: np.ndarray, res: float):
     best = None
     for box in _l_junction_boxes(ba, bb, res):
-        cand = _eval_l_box_cand(box, matched, added, nodes, used, nav_free, res)
-        if cand is not None and (best is None or cand[0] > best[0]):
-            best = cand
+        best = _pick_better_l_box(_eval_l_box_cand(box, matched, added, nodes, used, nav_free, res), best)
     return best
 
 
@@ -284,14 +308,22 @@ def wall_dist_8(nav_free: np.ndarray, min_proj: int) -> np.ndarray:
 def _append_l_corners_for(ba: tuple, rest: list, matched: list, added: list, nodes: list, used: set, nav_free: np.ndarray, res: float):
     for other in rest:
         item = _try_make_l_corner(ba, _bbox_from_corners(other[7]), matched, added, nodes, used, nav_free, res)
-        if item is not None:
-            added.append(item)
+        _append_if_not_none(added, item)
+
+
+def _append_if_not_none(lst: list, item):
+    if item is not None:
+        lst.append(item)
+
+
+def _is_large_cardinal_with_corners(m) -> bool:
+    return bool(m[7]) and _is_large_cardinal_rect(m)
 
 
 def detect_l_corner_sections(matched: list, nodes: list, used: set, nav_free: np.ndarray, res: float) -> list:
     """Complete modular L-corner sections (e.g., corner couch unit) backed by sensor hits."""
     eff_res = max(0.01, float(res))
-    large = [m for m in matched if _is_large_cardinal_rect(m) and m[7]]
+    large = list(filter(_is_large_cardinal_with_corners, matched))
     if len(large) < 2:
         return []
     added = []

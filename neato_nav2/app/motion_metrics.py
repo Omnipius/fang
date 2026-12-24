@@ -87,16 +87,22 @@ def format_segment_log(metrics: dict) -> str:
     )
 
 
+def _append_if_in(bucket: list, r: float, cond: bool):
+    if cond:
+        bucket.append(r)
+
+
 def _bin_scan_ray(deg: int, r: float, quads: dict, sectors: dict):
-    if deg <= 20 or deg >= 340:
-        quads["fwd"].append(r)
-    if 70 <= deg <= 110:
-        quads["left"].append(r)
-    if 160 <= deg <= 200:
-        quads["rear"].append(r)
-    if 250 <= deg <= 290:
-        quads["right"].append(r)
+    _append_if_in(quads["fwd"], r, deg <= 20 or deg >= 340)
+    _append_if_in(quads["left"], r, 70 <= deg <= 110)
+    _append_if_in(quads["rear"], r, 160 <= deg <= 200)
+    _append_if_in(quads["right"], r, 250 <= deg <= 290)
     sectors[(int(((deg + 15) % 360) // 30) * 30) % 360].append(r)
+
+
+def _maybe_bin_scan_ray(deg: int, r: float, quads: dict, sectors: dict):
+    if 0.16 <= r <= 5.05:
+        _bin_scan_ray(deg, r, quads, sectors)
 
 
 def _sector_summary(vals: list) -> dict:
@@ -112,6 +118,13 @@ def _valid_scan_ranges(ranges) -> bool:
     return bool(ranges) and len(ranges) >= 360
 
 
+def _build_scan_summary(quads: dict, sectors: dict) -> dict:
+    return {
+        "quads": {k: _round_min_or_none(v) for k, v in quads.items()},
+        "sectors_30deg": {str(deg): _sector_summary(vals) for deg, vals in sectors.items()},
+    }
+
+
 def summarize_scan(ranges: list) -> dict:
     """Compute 4-quadrant min distances and 30-degree sector stats from a 360-ray scan."""
     if not _valid_scan_ranges(ranges):
@@ -119,12 +132,8 @@ def summarize_scan(ranges: list) -> dict:
     quads = {"fwd": [], "left": [], "rear": [], "right": []}
     sectors = {d: [] for d in range(0, 360, 30)}
     for deg in range(360):
-        r = float(ranges[deg])
-        if 0.16 <= r <= 5.05: _bin_scan_ray(deg, r, quads, sectors)
-    return {
-        "quads": {k: _round_min_or_none(v) for k, v in quads.items()},
-        "sectors_30deg": {str(deg): _sector_summary(vals) for deg, vals in sectors.items()},
-    }
+        _maybe_bin_scan_ray(deg, float(ranges[deg]), quads, sectors)
+    return _build_scan_summary(quads, sectors)
 
 
 def _seg_weight(m: dict) -> float:
@@ -204,32 +213,52 @@ def _record_lds_wall_match(lm: float, gap_val, out: dict):
         out["agreed"].append(lm)
         out["delta"].append(gap_val - lm)
 
+def _record_wall_gap(gap_val, steady: bool, out: dict):
+    if gap_val is None:
+        return
+    out["wall"].append(gap_val)
+    if steady:
+        out["steady"].append(gap_val)
+
+
+def _wall_gap_or_none(wm: float, zero: float):
+    lo = max(0.0, zero - 10.0)
+    return max(0.0, wm - zero) if (lo <= wm <= zero + 120.0) else None
+
+
 def _collect_wall_gaps(s: dict, zero: float, out: dict):
-    wm, steady = float(s["wall_mm"]), (int(s.get("mode", 0)) == 1 and float(s["vx"]) >= 0.035)
-    gap_val = max(0.0, wm - zero) if (max(0.0, zero - 10.0) <= wm <= zero + 120.0) else None
-    if gap_val is not None:
-        out["wall"].append(gap_val)
-        if steady: out["steady"].append(gap_val)
+    steady = int(s.get("mode", 0)) == 1 and float(s["vx"]) >= 0.035
+    gap_val = _wall_gap_or_none(float(s["wall_mm"]), zero)
+    _record_wall_gap(gap_val, steady, out)
     lm = float(s.get("lds_wall_mm", -1.0))
-    if steady and 0.0 <= lm <= 120.0: _record_lds_wall_match(lm, gap_val, out)
+    if steady and 0.0 <= lm <= 120.0:
+        _record_lds_wall_match(lm, gap_val, out)
+
+
+def _append_deriv_step(prev: dict, cur: dict, ax_list: list, ax_times: list, wz_list: list):
+    dt_pair = cur["t"] - prev["t"]
+    if not (0.02 <= dt_pair <= 0.6):
+        return
+    ax_list.append((float(cur["vx"]) - float(prev["vx"])) / dt_pair)
+    ax_times.append(cur["t"])
+    wz_list.append((float(cur["vth"]) - float(prev["vth"])) / dt_pair)
+
+
+def _jerk_val_if_valid(ax_list: list, ax_times: list, k: int):
+    dt = ax_times[k] - ax_times[k - 1]
+    return (ax_list[k] - ax_list[k - 1]) / dt if (0.02 <= dt <= 0.6) else None
+
+
+def _rms_arr(arr: list) -> float:
+    return math.sqrt(sum(v * v for v in arr) / len(arr)) if arr else 0.0
 
 
 def _compute_deriv_stats(samples: list) -> tuple:
     ax_list, ax_times, wz_list = [], [], []
     for idx in range(1, len(samples)):
-        cur, prev = samples[idx], samples[idx - 1]
-        dt_pair = cur["t"] - prev["t"]
-        if 0.02 <= dt_pair <= 0.6:
-            ax_list.append((float(cur["vx"]) - float(prev["vx"])) / dt_pair)
-            ax_times.append(cur["t"])
-            wz_list.append((float(cur["vth"]) - float(prev["vth"])) / dt_pair)
-    jerk = [
-        (ax_list[k] - ax_list[k - 1]) / (ax_times[k] - ax_times[k - 1])
-        for k in range(1, len(ax_list))
-        if 0.02 <= (ax_times[k] - ax_times[k - 1]) <= 0.6
-    ]
-    rms = lambda arr: math.sqrt(sum(v * v for v in arr) / len(arr)) if arr else 0.0
-    return rms(ax_list), rms(jerk), rms(wz_list)
+        _append_deriv_step(samples[idx - 1], samples[idx], ax_list, ax_times, wz_list)
+    jerk = list(filter(lambda v: v is not None, map(lambda k: _jerk_val_if_valid(ax_list, ax_times, k), range(1, len(ax_list)))))
+    return _rms_arr(ax_list), _rms_arr(jerk), _rms_arr(wz_list)
 
 
 def _bucket_sample_motion(acc: dict, dt: float, vx: float, vth: float):
@@ -305,12 +334,17 @@ class MotionQualityTracker:
         }
 
     @staticmethod
+    def _accum_seg_dist(seg: dict, cur_xy: tuple):
+        if seg["last_odom"] is None:
+            return
+        step = math.hypot(cur_xy[0] - seg["last_odom"][0], cur_xy[1] - seg["last_odom"][1])
+        if step < 0.5:
+            seg["distance_m"] += step
+
+    @staticmethod
     def _advance_seg_telemetry(seg: dict, row: dict, cur_xy: tuple, esp_mode: int, vx: float, vth: float, t: float):
         seg["samples"].append(row)
-        if seg["last_odom"] is not None:
-            step = math.hypot(cur_xy[0] - seg["last_odom"][0], cur_xy[1] - seg["last_odom"][1])
-            if step < 0.5:
-                seg["distance_m"] += step
+        MotionQualityTracker._accum_seg_dist(seg, cur_xy)
         seg["last_odom"] = cur_xy
         _update_stop_counter(seg, esp_mode, vx, vth, t)
 
@@ -339,6 +373,14 @@ class MotionQualityTracker:
             if self.active is not None:
                 self._advance_seg_telemetry(self.active, row, (float(odom_x), float(odom_y)), esp_mode, vx, vth, t)
 
+    @staticmethod
+    def _inc_seg_event(seg, ev: str):
+        if seg is None:
+            return
+        key = ev.split()[0]
+        if key in seg["events"]:
+            seg["events"][key] += 1
+
     def record_event(self, event: str, kind: str = "esp", now_t: float = None):
         t = float(now_t) if now_t is not None else time.monotonic()
         ev = str(event or "").strip()
@@ -346,9 +388,7 @@ class MotionQualityTracker:
             return
         with self.lock:
             self.events.append({"t": round(t, 3), "kind": str(kind), "event": ev})
-            seg = self.active
-            if seg is not None and ev.split()[0] in seg["events"]:
-                seg["events"][ev.split()[0]] += 1
+            self._inc_seg_event(self.active, ev)
 
     @staticmethod
     def _median_or_zero(vals: list) -> float:

@@ -111,22 +111,27 @@ class MqttBridge:
             return cls._clean_str_list(raw_ids.split(","))
         return None
 
+    @staticmethod
+    def _is_json_payload(payload: str) -> bool:
+        return payload.startswith("{") or payload.startswith("[")
+
     @classmethod
     def _parse_clean_zones_payload(cls, payload: str) -> tuple:
-        zone_ids, vacuum, brush, dock_after = None, True, True, True
         if not payload:
-            return zone_ids, vacuum, brush, dock_after
-        if not (payload.startswith("{") or payload.startswith("[")):
-            return cls._parse_zone_ids(payload), vacuum, brush, dock_after
+            return None, True, True, True
+        if not cls._is_json_payload(payload):
+            return cls._parse_zone_ids(payload), True, True, True
         parsed = json.loads(payload)
         if isinstance(parsed, list):
-            return cls._parse_zone_ids(parsed), vacuum, brush, dock_after
+            return cls._parse_zone_ids(parsed), True, True, True
         if isinstance(parsed, dict):
-            zone_ids = cls._parse_zone_ids(parsed.get("zone_ids"))
-            vacuum = bool(parsed.get("vacuum", True))
-            brush = bool(parsed.get("brush", True))
-            dock_after = bool(parsed.get("dock_after", True))
-        return zone_ids, vacuum, brush, dock_after
+            return (
+                cls._parse_zone_ids(parsed.get("zone_ids")),
+                bool(parsed.get("vacuum", True)),
+                bool(parsed.get("brush", True)),
+                bool(parsed.get("dock_after", True)),
+            )
+        return None, True, True, True
 
     def _handle_clean_zones(self, payload: str):
         zone_ids, vacuum, brush, dock_after = self._parse_clean_zones_payload(payload)
@@ -217,20 +222,27 @@ class MqttBridge:
             }
         return desired
 
+    @staticmethod
+    def _ko_state_payload(ko: dict) -> str:
+        return "ON" if ko.get("enabled", True) else "OFF"
+
+    def _publish_discovery_locked(self):
+        zones = self.zones_mgr.get_all()
+        desired = self._build_discovery_map(zones)
+        for stale_topic in list(self.published_discovery_topics - set(desired.keys())):
+            self.client.publish(stale_topic, payload="", qos=1, retain=True)
+            self.published_discovery_topics.discard(stale_topic)
+        for topic, cfg in desired.items():
+            self.client.publish(topic, payload=json.dumps(cfg), qos=1, retain=True)
+            self.published_discovery_topics.add(topic)
+        for ko in zones.get("keepout_zones", []):
+            self.client.publish(f"{self.prefix}/keepout/{ko['id']}/state", payload=self._ko_state_payload(ko), qos=1, retain=True)
+
     def publish_discovery(self):
         if not self.client or not self.connected:
             return
         with self.pub_lock:
-            zones = self.zones_mgr.get_all()
-            desired = self._build_discovery_map(zones)
-            for stale_topic in list(self.published_discovery_topics - set(desired.keys())):
-                self.client.publish(stale_topic, payload="", qos=1, retain=True)
-                self.published_discovery_topics.discard(stale_topic)
-            for topic, cfg in desired.items():
-                self.client.publish(topic, payload=json.dumps(cfg), qos=1, retain=True)
-                self.published_discovery_topics.add(topic)
-            for ko in zones.get("keepout_zones", []):
-                self.client.publish(f"{self.prefix}/keepout/{ko['id']}/state", payload=("ON" if ko.get("enabled", True) else "OFF"), qos=1, retain=True)
+            self._publish_discovery_locked()
 
     def publish_state(self):
         if not self.client or not self.connected:
@@ -241,32 +253,47 @@ class MqttBridge:
         except Exception as exc:
             self._log("debug", f"publish_state error: {exc}")
 
+    def _apply_mqtt_auth(self, client, creds: dict):
+        if creds.get("username"):
+            client.username_pw_set(creds["username"], creds.get("password") or "")
+
+    def _poll_connected_state(self):
+        time.sleep(5.0)
+        if self.connected:
+            self.publish_state()
+
+    def _run_mqtt_session(self):
+        creds = self._fetch_mqtt_creds()
+        client = self._make_client()
+        self._apply_mqtt_auth(client, creds)
+        self.client = client
+        client.connect(creds["host"], int(creds.get("port", 1883)), keepalive=30)
+        client.loop_start()
+        while not self.stop_ev.is_set():
+            self._poll_connected_state()
+        client.loop_stop()
+        client.disconnect()
+
+    def _run_mqtt_step(self):
+        try:
+            self._run_mqtt_session()
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.connected = False
+            self._log("warning", f"MQTT loop retry in 5s: {exc}")
+            time.sleep(5.0)
+
     def _run(self):
         while not self.stop_ev.is_set():
-            try:
-                creds = self._fetch_mqtt_creds()
-                client = self._make_client()
-                if creds.get("username"):
-                    client.username_pw_set(creds["username"], creds.get("password") or "")
-                self.client = client
-                client.connect(creds["host"], int(creds.get("port", 1883)), keepalive=30)
-                client.loop_start()
-                while not self.stop_ev.is_set():
-                    time.sleep(5.0)
-                    if self.connected:
-                        self.publish_state()
-                client.loop_stop()
-                client.disconnect()
-            except Exception as exc:
-                self.last_error = str(exc)
-                self.connected = False
-                self._log("warning", f"MQTT loop retry in 5s: {exc}")
-                time.sleep(5.0)
+            self._run_mqtt_step()
+
+    def _publish_offline_safe(self):
+        try:
+            self.client.publish(f"{self.prefix}/availability", payload="offline", qos=1, retain=True)
+        except Exception:
+            pass
 
     def stop(self):
         self.stop_ev.set()
         if self.client and self.connected:
-            try:
-                self.client.publish(f"{self.prefix}/availability", payload="offline", qos=1, retain=True)
-            except Exception:
-                pass
+            self._publish_offline_safe()

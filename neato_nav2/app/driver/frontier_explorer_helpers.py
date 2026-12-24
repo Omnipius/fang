@@ -7,21 +7,26 @@ import time
 from types import SimpleNamespace
 
 
+def _arc_val_gt(ranges: list, d: int):
+    r = float(ranges[d % 360])
+    return r if (math.isfinite(r) and r > 0.14) else None
+
+
 def valid_arc_min(ranges: list, lo_deg: int, hi_deg: int) -> float:
-    vals = []
-    for d in range(lo_deg, hi_deg + 1):
-        r = float(ranges[d % 360])
-        if math.isfinite(r) and r > 0.14:
-            vals.append(r)
+    vals = list(filter(lambda v: v is not None, map(lambda d: _arc_val_gt(ranges, d), range(lo_deg, hi_deg + 1))))
     return min(vals) if vals else 0.0
+
+
+def _send_stop_wheels_quiet(driver) -> None:
+    try:
+        driver._send_line("#STOP_WHEELS")
+    except Exception:
+        pass
 
 
 def stop_wheels_quiet(driver) -> None:
     if getattr(driver, "sock", None) is not None and hasattr(driver, "_send_line"):
-        try:
-            driver._send_line("#STOP_WHEELS")
-        except Exception:
-            pass
+        _send_stop_wheels_quiet(driver)
 
 
 def join_thread_if_other(th, timeout_s: float) -> None:
@@ -88,3 +93,31 @@ def run_return_step(exp, reason: str, attempt: int, max_attempts: int, stalls: i
         return (status == "reached"), stalls
     stalls = exp._next_return_stalls(status, progressed, stalls)
     return (False if exp._return_step_stop(status, stalls) else None), stalls
+
+
+def safe_explore_log(driver, msg: str) -> None:
+    try:
+        driver.get_logger().info(f"[FRONTIER_EXPLORE] {msg}")
+    except Exception:
+        pass
+
+
+def set_attr_event(obj, attr: str) -> None:
+    ev = getattr(obj, attr, None)
+    if ev is not None:
+        ev.set()
+
+
+def ha_switch_off_quiet(drv) -> None:
+    try:
+        drv.ha_switch(False)
+    except Exception:
+        pass
+
+
+def return_nav_ready(exp, reason: str) -> bool:
+    return exp._navigate_to_start_dock(reason) and exp._at_start_dock_area() and exp._can_return_drive(reason)
+
+
+def driver_slam_raw(driver):
+    return driver._extract_active_slam_raw()[0] if hasattr(driver, "_extract_active_slam_raw") else None

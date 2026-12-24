@@ -2,6 +2,8 @@
 # Copyright (c) 2026 Omnipius
 """Zone/keep-out CRUD, coverage preview, kinematic simulation, and clean-start routes."""
 
+from functools import partial
+
 from aiohttp import web
 
 from coverage_planner import plan_coverage
@@ -16,10 +18,15 @@ def _publish_discovery(mgr):
         mgr.mqtt_bridge.publish_discovery()
 
 
+def _select_zones(all_z: list, zone_ids: list) -> list:
+    wanted = set(zone_ids)
+    return [z for z in all_z if z["id"] in wanted]
+
+
 def _compute_preview(mgr, zone_ids: list) -> dict:
     mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
     all_z = mgr.zones_mgr.get_all()["cleaning_zones"]
-    sel = [z for z in all_z if z["id"] in set(zone_ids)] if zone_ids else list(all_z)
+    sel = _select_zones(all_z, zone_ids) if zone_ids else list(all_z)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     return plan_coverage(sel, mgr.meta, MAP_PGM, KEEPOUT_PGM, start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=MAP_DISPLAY_PGM, all_zones=all_z)
 
@@ -59,125 +66,158 @@ def _start_clean_in_remap(mission, zone_ids, data: dict, lane_sp: float) -> dict
         _MAPPING_OP_LOCK.release()
 
 
+async def _read_json_dict(request) -> dict:
+    try:
+        body = await request.json()
+        return body if isinstance(body, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _h_brush_off_upsert(mgr, request):
+    try:
+        z = mgr.zones_mgr.upsert_brush_off(await _read_json_dict(request))
+        return web.json_response({"success": True, "zone": z})
+    except (ValueError, TypeError) as exc:
+        return web.json_response({"success": False, "message": str(exc)}, status=400)
+
+
+async def _h_brush_off_toggle(mgr, request):
+    body = await _read_json_dict(request)
+    try:
+        z = mgr.zones_mgr.toggle_brush_off(request.match_info["id"], body.get("enabled"))
+        return web.json_response({"success": True, "zone": z})
+    except KeyError as exc:
+        return web.json_response({"success": False, "message": str(exc)}, status=404)
+
+
+async def _h_brush_off_del(mgr, request):
+    return web.json_response({"success": mgr.zones_mgr.delete_brush_off(request.match_info["id"])})
+
+
 def _register_brush_off_routes(app, mgr):
-    async def h_brush_off_upsert(request):
-        try:
-            body = await request.json()
-            z = mgr.zones_mgr.upsert_brush_off(body if isinstance(body, dict) else {})
-            return web.json_response({"success": True, "zone": z})
-        except (ValueError, TypeError) as exc:
-            return web.json_response({"success": False, "message": str(exc)}, status=400)
+    app.router.add_post("/api/zones/brush_off", partial(_h_brush_off_upsert, mgr))
+    app.router.add_post("/api/zones/brush_off/{id}/toggle", partial(_h_brush_off_toggle, mgr))
+    app.router.add_delete("/api/zones/brush_off/{id}", partial(_h_brush_off_del, mgr))
 
-    async def h_brush_off_toggle(request):
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        try:
-            z = mgr.zones_mgr.toggle_brush_off(request.match_info["id"], body.get("enabled") if isinstance(body, dict) else None)
-            return web.json_response({"success": True, "zone": z})
-        except KeyError as exc:
-            return web.json_response({"success": False, "message": str(exc)}, status=404)
 
-    async def h_brush_off_del(request):
-        return web.json_response({"success": mgr.zones_mgr.delete_brush_off(request.match_info["id"])})
+async def _h_keepout_upsert(mgr, request):
+    z = mgr.zones_mgr.upsert_keepout(await request.json())
+    sync_res = await run_bg(mgr.sync_keepout_mask)
+    _publish_discovery(mgr)
+    return web.json_response({"success": True, "zone": z, **sync_res})
 
-    app.router.add_post("/api/zones/brush_off", h_brush_off_upsert)
-    app.router.add_post("/api/zones/brush_off/{id}/toggle", h_brush_off_toggle)
-    app.router.add_delete("/api/zones/brush_off/{id}", h_brush_off_del)
+
+async def _h_keepout_toggle(mgr, request):
+    body = await _read_json_dict(request)
+    z = mgr.zones_mgr.toggle_keepout(request.match_info["id"], body.get("enabled"))
+    sync_res = await run_bg(mgr.sync_keepout_mask)
+    _publish_discovery(mgr)
+    return web.json_response({"success": True, "zone": z, **sync_res})
+
+
+async def _h_keepout_del(mgr, request):
+    deleted = mgr.zones_mgr.delete_keepout(request.match_info["id"])
+    sync_res = await run_bg(mgr.sync_keepout_mask)
+    _publish_discovery(mgr)
+    return web.json_response({"success": deleted, **sync_res})
+
+
+async def _h_cleaning_upsert(mgr, request):
+    z = mgr.zones_mgr.upsert_cleaning_zone(await request.json())
+    _publish_discovery(mgr)
+    return web.json_response({"success": True, "zone": z})
+
+
+async def _h_cleaning_del(mgr, request):
+    deleted = mgr.zones_mgr.delete_cleaning_zone(request.match_info["id"])
+    _publish_discovery(mgr)
+    return web.json_response({"success": deleted})
+
+
+async def _h_zones_get(mgr, _request):
+    return web.json_response(mgr.zones_mgr.get_all())
 
 
 def _make_keepout_handlers(mgr) -> dict:
-    async def h_keepout_upsert(request):
-        z = mgr.zones_mgr.upsert_keepout(await request.json())
-        sync_res = await run_bg(mgr.sync_keepout_mask)
-        _publish_discovery(mgr)
-        return web.json_response({"success": True, "zone": z, **sync_res})
-
-    async def h_keepout_toggle(request):
-        try: body = await request.json()
-        except Exception: body = {}
-        z = mgr.zones_mgr.toggle_keepout(request.match_info["id"], body.get("enabled") if isinstance(body, dict) else None)
-        sync_res = await run_bg(mgr.sync_keepout_mask)
-        _publish_discovery(mgr)
-        return web.json_response({"success": True, "zone": z, **sync_res})
-
-    async def h_keepout_del(request):
-        deleted = mgr.zones_mgr.delete_keepout(request.match_info["id"])
-        sync_res = await run_bg(mgr.sync_keepout_mask)
-        _publish_discovery(mgr)
-        return web.json_response({"success": deleted, **sync_res})
-
-    async def h_cleaning_upsert(request):
-        z = mgr.zones_mgr.upsert_cleaning_zone(await request.json())
-        _publish_discovery(mgr)
-        return web.json_response({"success": True, "zone": z})
-
-    async def h_cleaning_del(request):
-        deleted = mgr.zones_mgr.delete_cleaning_zone(request.match_info["id"])
-        _publish_discovery(mgr)
-        return web.json_response({"success": deleted})
-
-    async def h_zones_get(_):
-        return web.json_response(mgr.zones_mgr.get_all())
-
     return {
-        "zones_get": h_zones_get, "keepout_upsert": h_keepout_upsert, "keepout_toggle": h_keepout_toggle,
-        "keepout_del": h_keepout_del, "cleaning_upsert": h_cleaning_upsert, "cleaning_del": h_cleaning_del,
+        "zones_get": partial(_h_zones_get, mgr),
+        "keepout_upsert": partial(_h_keepout_upsert, mgr),
+        "keepout_toggle": partial(_h_keepout_toggle, mgr),
+        "keepout_del": partial(_h_keepout_del, mgr),
+        "cleaning_upsert": partial(_h_cleaning_upsert, mgr),
+        "cleaning_del": partial(_h_cleaning_del, mgr),
     }
 
 
+async def _h_dividers_add(mgr, request):
+    data = await request.json()
+    res = await run_bg(mgr.zones_mgr.add_divider, data.get("points"), mgr.meta, MAP_PGM)
+    _publish_discovery(mgr)
+    return web.json_response({"success": True, **res})
+
+
+async def _h_dividers_del(mgr, request):
+    deleted, zones = await run_bg(mgr.zones_mgr.delete_divider, request.match_info["id"], mgr.meta, MAP_PGM)
+    _publish_discovery(mgr)
+    return web.json_response({"success": deleted, "cleaning_zones": zones})
+
+
+async def _h_room_rename(mgr, request):
+    data = await request.json()
+    z = mgr.zones_mgr.rename_room(request.match_info["id"], data.get("name", ""), data.get("color"))
+    _publish_discovery(mgr)
+    return web.json_response({"success": True, "room": z})
+
+
+async def _h_reset_rooms(mgr, _request):
+    zones = await run_bg(mgr.zones_mgr.clear_dividers, mgr.meta, MAP_PGM)
+    _publish_discovery(mgr)
+    return web.json_response({"success": True, "message": "Merged into Whole Floor", "cleaning_zones": zones})
+
+
+async def _h_preview(mgr, request):
+    data = await request.json()
+    res = await run_bg(_compute_preview, mgr, data.get("zone_ids") or [])
+    mgr.last_preview = res
+    return web.json_response(res)
+
+
+async def _h_simulate(mgr, request):
+    data = await request.json()
+    res = await run_bg(_compute_simulation, mgr, data.get("zone_ids") or [])
+    mgr.last_preview = res["preview"]
+    return web.json_response(res)
+
+
+async def _h_clean_remap(mission, zone_ids, data: dict):
+    lane_sp, err = _parse_remap_clean_opts(data)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
+    return web.json_response(await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp))
+
+
+async def _h_clean(mgr, mission, request):
+    data = await request.json()
+    zone_ids = data.get("zone_ids")
+    if isinstance(zone_ids, list) and not zone_ids:
+        return web.json_response({"success": False, "message": "Select at least one room to clean"})
+    if getattr(mgr, "stack_mode", "") == "remap":
+        return await _h_clean_remap(mission, zone_ids, data)
+    res = await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True)))
+    return web.json_response(res)
+
+
 def _make_zone_handlers(mgr, mission) -> dict:
-    async def h_dividers_add(request):
-        data = await request.json()
-        res = await run_bg(mgr.zones_mgr.add_divider, data.get("points"), mgr.meta, MAP_PGM)
-        _publish_discovery(mgr)
-        return web.json_response({"success": True, **res})
-
-    async def h_dividers_del(request):
-        deleted, zones = await run_bg(mgr.zones_mgr.delete_divider, request.match_info["id"], mgr.meta, MAP_PGM)
-        _publish_discovery(mgr)
-        return web.json_response({"success": deleted, "cleaning_zones": zones})
-
-    async def h_room_rename(request):
-        data = await request.json()
-        z = mgr.zones_mgr.rename_room(request.match_info["id"], data.get("name", ""), data.get("color"))
-        _publish_discovery(mgr)
-        return web.json_response({"success": True, "room": z})
-
-    async def h_reset_rooms(_):
-        zones = await run_bg(mgr.zones_mgr.clear_dividers, mgr.meta, MAP_PGM)
-        _publish_discovery(mgr)
-        return web.json_response({"success": True, "message": "Merged into Whole Floor", "cleaning_zones": zones})
-
-    async def h_preview(request):
-        data = await request.json()
-        res = await run_bg(_compute_preview, mgr, data.get("zone_ids") or [])
-        mgr.last_preview = res
-        return web.json_response(res)
-
-    async def h_simulate(request):
-        data = await request.json()
-        res = await run_bg(_compute_simulation, mgr, data.get("zone_ids") or [])
-        mgr.last_preview = res["preview"]
-        return web.json_response(res)
-
-    async def h_clean(request):
-        data = await request.json()
-        zone_ids = data.get("zone_ids")
-        if isinstance(zone_ids, list) and len(zone_ids) == 0:
-            return web.json_response({"success": False, "message": "Select at least one room to clean"})
-        if getattr(mgr, "stack_mode", "") == "remap":
-            lane_sp, err = _parse_remap_clean_opts(data)
-            if err is not None:
-                return web.json_response({"success": False, "message": err}, status=400)
-            return web.json_response(await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp))
-        return web.json_response(await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True))))
-
     return {
         **_make_keepout_handlers(mgr),
-        "dividers_add": h_dividers_add, "dividers_del": h_dividers_del, "room_rename": h_room_rename,
-        "reset_rooms": h_reset_rooms, "preview": h_preview, "simulate": h_simulate, "clean": h_clean,
+        "dividers_add": partial(_h_dividers_add, mgr),
+        "dividers_del": partial(_h_dividers_del, mgr),
+        "room_rename": partial(_h_room_rename, mgr),
+        "reset_rooms": partial(_h_reset_rooms, mgr),
+        "preview": partial(_h_preview, mgr),
+        "simulate": partial(_h_simulate, mgr),
+        "clean": partial(_h_clean, mgr, mission),
     }
 
 

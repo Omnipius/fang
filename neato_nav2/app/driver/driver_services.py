@@ -11,14 +11,20 @@ from driver.geom_utils import calibrate_battery_pct, wrap_angle
 
 
 class DriverServicesMixin:
-    def _read_charger_kv(self):
-        for _ in range(3):
-            chg = self._handshake_cmd("GetCharger", wait_s=2.0, expect="FuelPercent")
-            kv = self._parse_kv(chg)
-            if any(k in kv for k in ("ExtPwrPresent", "FuelPercent", "VExtV")):
-                self._apply_charger_kv(kv)
-                return
+    def _try_read_charger_once(self) -> bool:
+        chg = self._handshake_cmd("GetCharger", wait_s=2.0, expect="FuelPercent")
+        kv = self._parse_kv(chg)
+        if not any(k in kv for k in ("ExtPwrPresent", "FuelPercent", "VExtV")):
             time.sleep(0.25)
+            return False
+        self._apply_charger_kv(kv)
+        return True
+
+    def _read_charger_kv(self):
+        done, idx = False, 0
+        while (not done) and idx < 3:
+            done = self._try_read_charger_once()
+            idx += 1
 
     def _get_fuel_samples(self):
         buf = getattr(self, "_fuel_samples", None)
@@ -62,35 +68,49 @@ class DriverServicesMixin:
         ordered = sorted(buf)
         self._set_fuel_value(ordered[len(ordered) // 2] if len(ordered) >= 3 else raw_fuel)
 
+    def _ext_pwr_from_vext(self, vext_v: float, kv: dict):
+        if vext_v >= 10.0:
+            return 1
+        if vext_v < 5.0:
+            return 0
+        return int(kv["ExtPwrPresent"]) if "ExtPwrPresent" in kv else getattr(self, "ext_pwr", 0)
+
     def _apply_charger_kv(self, kv: dict):
         if "FuelPercent" in kv:
             self._record_raw_fuel(float(kv["FuelPercent"]))
         if "VExtV" in kv:
             self.vext_v = float(kv["VExtV"])
-            if self.vext_v >= 10.0:
-                self.ext_pwr = 1
-            elif self.vext_v < 5.0:
-                self.ext_pwr = 0
-            elif "ExtPwrPresent" in kv:
-                self.ext_pwr = int(kv["ExtPwrPresent"])
+            self.ext_pwr = self._ext_pwr_from_vext(self.vext_v, kv)
         elif "ExtPwrPresent" in kv:
             self.ext_pwr = int(kv["ExtPwrPresent"])
 
-    def _accumulate_slam_odom_before_reset(self, zero_odom: bool = False):
-        if not getattr(self, "parallel_slam", False) and getattr(self, "mode", "") != "mapping":
-            if zero_odom:
-                self._zero_odom_locked()
+    def _compose_slam_offset_fields(self):
+        if not getattr(self, "_slam_odom_started", False):
             return
-        lock = getattr(self, "_tf_lock", None) or nullcontext()
-        with lock:
-            if getattr(self, "_slam_odom_started", False):
-                bx, by, bth = getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0))
-                cb, sb = math.cos(bth), math.sin(bth)
-                ox, oy, oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
-                self._slam_odom_offset = [bx + cb * ox - sb * oy, by + sb * ox + cb * oy, wrap_angle(bth + oth)]
+        bx, by, bth = getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0))
+        cb, sb = math.cos(bth), math.sin(bth)
+        ox, oy, oth = float(self.odom_x), float(self.odom_y), float(self.odom_th)
+        self._slam_odom_offset = [bx + cb * ox - sb * oy, by + sb * ox + cb * oy, wrap_angle(bth + oth)]
+
+    def _zero_odom_fields(self, zero_odom: bool):
+        if zero_odom:
+            self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+
+    def _is_slam_odom_mode(self) -> bool:
+        return bool(getattr(self, "parallel_slam", False) or getattr(self, "mode", "") == "mapping")
+
+    def _accumulate_slam_odom_before_reset(self, zero_odom: bool = False):
+        if not self._is_slam_odom_mode():
+            self._zero_odom_if_needed(zero_odom)
+            return
+        with (getattr(self, "_tf_lock", None) or nullcontext()):
+            self._compose_slam_offset_fields()
             self._slam_odom_started = True
-            if zero_odom:
-                self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
+            self._zero_odom_fields(zero_odom)
+
+    def _zero_odom_if_needed(self, zero_odom: bool):
+        if zero_odom:
+            self._zero_odom_locked()
 
     def _zero_odom_locked(self):
         lock = getattr(self, "_tf_lock", None) or nullcontext()
@@ -121,15 +141,19 @@ class DriverServicesMixin:
             self._last_scan_odom = self._chamfer_scan = None
             return int(getattr(self, "_last_scan_seq", 0))
 
+    def _wait_auto_scan_once(self, pre_auto_scan_seq: int) -> bool:
+        if self._fresh_auto_scan_ready(pre_auto_scan_seq):
+            return True
+        self.scan_ev.clear()
+        self.scan_ev.wait(timeout=4.0)
+        return self._fresh_auto_scan_ready(pre_auto_scan_seq)
+
     def _wait_engage_initial_scan(self, pre_auto_scan_seq: int) -> bool:
-        for _ in range(3):
-            if self._fresh_auto_scan_ready(pre_auto_scan_seq):
-                return True
-            self.scan_ev.clear()
-            self.scan_ev.wait(timeout=4.0)
-            if self._fresh_auto_scan_ready(pre_auto_scan_seq):
-                return True
-        return False
+        ready, idx = False, 0
+        while (not ready) and idx < 3:
+            ready = self._wait_auto_scan_once(pre_auto_scan_seq)
+            idx += 1
+        return ready
 
     def _fresh_auto_scan_ready(self, pre_auto_scan_seq: int) -> bool:
         if not self.engaged or not self.sock:
@@ -165,11 +189,17 @@ class DriverServicesMixin:
         if relocalize:
             self._relocalize_engage_pose(got_fresh_scan)
 
+    def _on_dock_power(self) -> bool:
+        return self.ext_pwr == 1 or self.vext_v >= 10.0
+
     def _capture_dock_calib_if_docked(self, got_fresh: bool):
-        if getattr(self, "parallel_slam", False) and got_fresh and (self.ext_pwr == 1 or self.vext_v >= 10.0) and getattr(self, "dock_calib_ranges", None) is None:
+        if getattr(self, "parallel_slam", False) and got_fresh and self._on_dock_power() and getattr(self, "dock_calib_ranges", None) is None:
             self.dock_calib_ranges = list(self.last_ranges)
 
-    def _start_engage_handshake(self, saved_last_amcl):
+    def _engage_settle_delay(self) -> float:
+        return 0.6 if (self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 30.0) else 2.5
+
+    def _open_and_spawn_rx(self):
         import threading
         hot = self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 60.0
         s = self._open_bridge_socket(hot)
@@ -177,21 +207,8 @@ class DriverServicesMixin:
         self.auto_mode, self._engage_handshake_active, self.sock = False, True, s
         self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
         self.rx_thread.start()
-        pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
-        if "#PONG" not in pong:
-            raise RuntimeError(f"Unexpected PING response: {pong!r}")
-        for cmd, ws in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)):
-            self._handshake_cmd(cmd, wait_s=ws)
-        self._read_charger_kv()
-        self._reset_engage_state()
-        time.sleep(0.6 if (self._last_disconnect_ts > 0.0 and (time.monotonic() - self._last_disconnect_ts) < 30.0) else 2.5)
-        ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
-        if "AUTO_ON" not in ack:
-            raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
-        pre_seq = self._reset_post_auto_scan_state()
-        self._engage_handshake_active = False
-        self._send_geom_config()
-        self._seed_engage_pose(saved_last_amcl)
+
+    def _run_engaged_initial_fix(self, saved_last_amcl, pre_seq: int):
         self._stationary_fix_active = True
         try:
             self.auto_mode = self.engaged = True
@@ -202,18 +219,45 @@ class DriverServicesMixin:
         finally:
             self._stationary_fix_active = False
 
+    def _start_engage_handshake(self, saved_last_amcl):
+        self._open_and_spawn_rx()
+        pong = self._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
+        if "#PONG" not in pong:
+            raise RuntimeError(f"Unexpected PING response: {pong!r}")
+        for cmd, ws in (("TestMode On", 3.0), ("SetLDSRotation On", 2.5), ("SetMotor LWheelEnable RWheelEnable", 2.5)):
+            self._handshake_cmd(cmd, wait_s=ws)
+        self._read_charger_kv()
+        self._reset_engage_state()
+        time.sleep(self._engage_settle_delay())
+        ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
+        if "AUTO_ON" not in ack:
+            raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
+        pre_seq = self._reset_post_auto_scan_state()
+        self._engage_handshake_active = False
+        self._send_geom_config()
+        self._seed_engage_pose(saved_last_amcl)
+        self._run_engaged_initial_fix(saved_last_amcl, pre_seq)
+
+    def _apply_eff_map_odom_tf(self, tx0, ty0, tyaw0, slam_off):
+        if hasattr(self, "_effective_map_odom_tf"):
+            return self._effective_map_odom_tf(tx0, ty0, tyaw0, slam_off=slam_off)
+        return tx0, ty0, tyaw0
+
     def _push_initial_tf_line(self):
-        if hasattr(self, "tf_map_odom") and hasattr(self, "_send_line"):
-            with (getattr(self, "_tf_lock", None) or nullcontext()):
-                tx0, ty0, tyaw0 = self.tf_map_odom
-                slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
-            if hasattr(self, "_effective_map_odom_tf"):
-                tx0, ty0, tyaw0 = self._effective_map_odom_tf(tx0, ty0, tyaw0, slam_off=slam_off)
-            self._send_line(f"#TF {tx0:.4f} {ty0:.4f} {tyaw0:.4f}")
+        if not (hasattr(self, "tf_map_odom") and hasattr(self, "_send_line")):
+            return
+        with (getattr(self, "_tf_lock", None) or nullcontext()):
+            tx0, ty0, tyaw0 = self.tf_map_odom
+            slam_off = tuple(getattr(self, "_slam_odom_offset", (0.0, 0.0, 0.0)))
+        tx0, ty0, tyaw0 = self._apply_eff_map_odom_tf(tx0, ty0, tyaw0, slam_off)
+        self._send_line(f"#TF {tx0:.4f} {ty0:.4f} {tyaw0:.4f}")
+
+    def _engage_already_active(self) -> bool:
+        return bool(self.engaged and self.sock and self.auto_mode)
 
     def srv_engage(self, req, res):
         with self.ctrl_lock:
-            if self.engaged and self.sock and self.auto_mode:
+            if self._engage_already_active():
                 self._last_engage_ok_ts = time.monotonic()
                 res.success, res.message = True, "Already engaged"
                 return res
