@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Pure helper functions for MissionReplanMixin."""
+"""Pure zero-nesting helper functions for MissionReplanMixin."""
 
 import math
 
@@ -10,7 +10,7 @@ def nearest_drive_idx(open_new: list, idxs: list, anchor: tuple) -> int:
 
 
 def drive_xy_points(wps: list) -> list:
-    return [(float(w["x"]), float(w["y"])) for w in wps if w.get("action", "drive") == "drive"]
+    return [(float(w["x"]), float(w["y"])) for w in filter(lambda w: w.get("action", "drive") == "drive", wps)]
 
 
 def zone_wp_total(z2: dict) -> int:
@@ -45,20 +45,24 @@ def tail_frac_too_large(tail_len: int, open_len: int, rem_frac: float) -> bool:
     return rem_frac <= 0.65 and (tail_len / max(1, open_len)) > min(0.92, rem_frac + 0.35)
 
 
+def _append_one_wp_seg(out: list, prev_xy: tuple, wpt: dict, seq_i: int, default_phase: str, zid: str) -> tuple:
+    if wpt.get("action") == "rotate":
+        return prev_xy
+    nx, ny = float(wpt["x"]), float(wpt["y"])
+    if math.hypot(nx - prev_xy[0], ny - prev_xy[1]) <= 0.01:
+        return prev_xy
+    out.append([[round(prev_xy[0], 3), round(prev_xy[1], 3)], [round(nx, 3), round(ny, 3)], str(wpt.get("phase") or default_phase), zid, seq_i])
+    return (nx, ny)
+
+
 def append_wps_segs(out: list, wps: list, seq: int, default_phase: str, zid: str) -> None:
-    px, py = float(wps[0]["x"]), float(wps[0]["y"])
-    for wi in range(1, len(wps)):
-        wpt = wps[wi]
-        if wpt.get("action") == "rotate":
-            continue
-        nx, ny = float(wpt["x"]), float(wpt["y"])
-        if math.hypot(nx - px, ny - py) > 0.01:
-            out.append([[round(px, 3), round(py, 3)], [round(nx, 3), round(ny, 3)], str(wpt.get("phase") or default_phase), zid, seq + wi])
-            px, py = nx, ny
+    prev_xy = (float(wps[0]["x"]), float(wps[0]["y"]))
+    for wi, wpt in enumerate(wps[1:], 1):
+        prev_xy = _append_one_wp_seg(out, prev_xy, wpt, seq + wi, default_phase, zid)
 
 
 def zone_segs_for_merge(old_segs: list, new_segs: list, zid: str, ring_override, active_phase: str, ring_fn, kept_fn, non_edge_fn) -> list:
-    rest = [s for s in new_segs if non_edge_fn(s)]
+    rest = list(filter(non_edge_fn, new_segs))
     if ring_override is not None:
         return ring_fn(ring_override, zid) + rest
     if active_phase in ("furniture", "stripe", "done"):
@@ -77,28 +81,70 @@ def finalize_splice_tail(tail: list, ring_rem: list, open_len: int, rem_frac: fl
 
 
 def _drop_zone_segs(segs: list, zid: str, is_zone_fn) -> list:
-    return [s for s in segs if not is_zone_fn(s, zid)]
+    return list(filter(lambda s: not is_zone_fn(s, zid), segs))
 
 
 def _first_zone_seg_idx(old_segs: list, zid: str, is_zone_fn) -> int:
-    for i, s in enumerate(old_segs):
-        if is_zone_fn(s, zid):
-            return i
-    return len(old_segs)
+    hit = next(filter(lambda pair: is_zone_fn(pair[1], zid), enumerate(old_segs)), None)
+    return hit[0] if hit is not None else len(old_segs)
 
 
 def _only_zone_segs(segs: list, zid: str, is_zone_fn) -> list:
-    return [s for s in segs if is_zone_fn(s, zid)]
+    return list(filter(lambda s: is_zone_fn(s, zid), segs))
 
 
 def filter_plan_zone_segs(segs_raw: list, zid: str, skip_furn: bool, is_zone_fn) -> list:
     segs = _only_zone_segs(segs_raw, zid, is_zone_fn)
     if not skip_furn:
         return segs
-    return [s for s in segs if not is_furniture_seg(s)]
+    return list(filter(lambda s: not is_furniture_seg(s), segs))
 
 
 def splice_zone_segs(old_segs: list, z_segs: list, zid: str, is_zone_fn) -> list:
     insert_at = _first_zone_seg_idx(old_segs, zid, is_zone_fn)
     return _drop_zone_segs(old_segs[:insert_at], zid, is_zone_fn) + z_segs + _drop_zone_segs(old_segs[insert_at:], zid, is_zone_fn)
 
+
+def stamp_cluster_if_new(mask, vis, out, r0: int, c0: int, rad: int, min_cells: int, bfs_fn) -> None:
+    if vis[r0, c0]:
+        return
+    comp = bfs_fn(mask, vis, r0, c0, rad)
+    if len(comp) < min_cells:
+        return
+    for rr, cc in comp:
+        out[rr, cc] = True
+
+
+def _mid_seg_straight(wps: list, k: int, idx: int, seg_yaw_fn, wrap_fn) -> bool:
+    return k > idx and bool(wps[k].get("mid_segment")) and abs(wrap_fn(seg_yaw_fn(wps[k], wps[k + 1]), seg_yaw_fn(wps[k - 1], wps[k]))) <= math.radians(2.0)
+
+
+def append_chain_via_pt(via: list, wps: list, k: int, idx: int, seg_yaw_fn, wrap_fn) -> None:
+    wk = wps[k]
+    if _mid_seg_straight(wps, k, idx, seg_yaw_fn, wrap_fn):
+        return
+    via.append((float(wk["x"]), float(wk["y"])))
+
+
+def diff_hit_at_wp(wp: dict, diff, h: int, ox: float, oy: float, res: float, rad: int, min_hits: int, disk_fn) -> bool:
+    col = int(round((float(wp["x"]) - ox) / res))
+    row = (h - 1) - int(round((float(wp["y"]) - oy) / res))
+    return disk_fn(diff, row, col, rad, limit=min_hits) >= min_hits
+
+
+def live_diff_raw(base_arr, live_arr, mode: str):
+    if mode == "added":
+        return (base_arr >= 230) & (live_arr < 100)
+    return ((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255)
+
+
+def store_diff_cache(cache: dict, lock, key: tuple, diff) -> None:
+    with lock:
+        if len(cache) > 8:
+            cache.clear()
+        cache[key] = diff
+
+
+def get_diff_cache(cache: dict, lock, key: tuple):
+    with lock:
+        return (True, cache[key]) if key in cache else (False, None)

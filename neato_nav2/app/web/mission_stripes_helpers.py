@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Flat zero-nesting helpers for web.mission_stripes (CC<=5, NEST_PEN=0)."""
+
+from datetime import datetime, timezone
+import math
+
+
+def fault_code_from_msg(low: str):
+    pairs = (("uart", "UART_OFFLINE"), ("offline", "ROBOT_OFFLINE"), ("disconnected", "ROBOT_OFFLINE"), ("dock", "DOCK_FAILED"))
+    return next(filter(lambda p: p[0] in low, pairs), (None, None))[1]
+
+
+def stripe_lookahead_step(out: list, wp: dict, run_id, max_wps: int, same_fn) -> bool:
+    if not same_fn(wp, run_id):
+        return False
+    if wp.get("action", "drive") == "drive":
+        out.append(wp)
+    return len(out) < max_wps
+
+
+def is_remap_stack(rs: dict, mgr) -> bool:
+    return bool(rs.get("remap_mode") or getattr(mgr, "stack_mode", "") == "remap")
+
+
+def try_checkpoint_mapping(mgr) -> bool:
+    try:
+        mgr.checkpoint_mapping(tag="pre_fault")
+        return True
+    except Exception as exc:
+        mgr.get_logger().warning(f"[SLAM_CHECKPOINT] Pre-fault checkpoint failed: {exc}")
+        return False
+
+
+def build_mission_run_record(runner, rs: dict, battery_end_pct: float, overall: dict, fault_code, version: str) -> dict:
+    return {
+        "run_id": rs["run_id"], "started_at": rs["started_at"],
+        "ended_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "version": version, "outcome": rs["final_state"], "fault_code": fault_code,
+        "message": rs["final_msg"], "zones": list(runner.active_zones),
+        "wp_done": rs["step_done"], "wp_total": rs["total_steps"],
+        "battery_start_pct": rs["battery_start_pct"], "battery_end_pct": battery_end_pct,
+        "recharge_cycles": rs["recharge_cycles"], "cleaned_area_m2": rs["tracker"].cleaned_area_m2(),
+        "eco_motor_off_s": round(runner._eco_off_s, 1), "room_metrics": rs["room_metrics"],
+        "overall_motion": overall,
+    }
+
+
+def publish_outcome(runner, rs: dict, fault_code, checkpoint_fn) -> None:
+    if rs["final_state"] in ("fault", "error"):
+        checkpoint_fn(rs, fault_code, runner.get_status())
+    elif runner.mgr.mqtt_bridge:
+        runner.mgr.mqtt_bridge.publish_state()
+
+
+def should_commit_furniture(rs: dict, mgr) -> bool:
+    return bool(rs["entered_any_zone"] and rs["final_state"] == "done" and mgr.is_running())
+
+
+def should_resume_motors(runner, tracker, c_pose, wpt: dict) -> bool:
+    return (not runner._motors_desired_on) and (not tracker.is_segment_cleaned(float(c_pose[0]), float(c_pose[1]), wpt["x"], wpt["y"]))
+
+
+def furn_drive_dist(tw: dict, fl_line, c_pose) -> float:
+    d_line = math.hypot(tw["x"] - fl_line[0], tw["y"] - fl_line[1]) if fl_line else 1.5
+    return max(d_line, math.hypot(tw["x"] - float(c_pose[0]), tw["y"] - float(c_pose[1])))
+
+
+def q_loop_failed(q_st: str) -> bool:
+    return q_st in ("cancelled", "fault", "partial_low_batt", "error")
+
+
+def empty_replan_candidates(blocked: bool, rem_st, new_fl) -> bool:
+    return (not blocked) and rem_st is not None and len(rem_st) == 0 and (not new_fl)
+
+
+def is_clean_stripe_done(st: str) -> bool:
+    return st in ("done:4", "cancelled", "fault", "brush_snag")
+
+
+def is_brush_snag_retry(st: str, ctx: dict) -> bool:
+    return st == "brush_snag" and int(ctx.get("snag_tries", 0)) < 1
+
+
+def save_sig_if_avail(rs: dict, z_idx: int, sig, unavail) -> None:
+    if sig != unavail:
+        rs["zone_plans"][z_idx]["_planned_env_sig"] = sig
+
+
+def live_pose_xy_from_status(st_d: dict):
+    d = st_d or {}
+    c_pose = d.get("amcl") or d.get("odom")
+    if c_pose and len(c_pose) >= 2:
+        return (float(c_pose[0]), float(c_pose[1]))
+    return None
+
+
+def finalize_remap_no_save(mgr, rs: dict) -> None:
+    dis_res = mgr.call_driver("POST", "/internal/disengage", timeout=15.0)
+    note = "ready to save" if dis_res.get("success") else f"disengage warning: {dis_res.get('message')}"
+    rs["final_msg"] = f"{rs['final_msg']} & docked ({note})"
+
+
+def finalize_remap_auto_save(mgr, rs: dict) -> None:
+    if not rs.get("entered_any_zone"):
+        mgr.disengage()
+        rs["final_msg"] = f"{rs['final_msg']} — existing map kept"
+        return
+    sr = mgr.save_mapping()
+    if sr.get("success"):
+        rs["final_msg"] = f"{rs['final_msg']} & docked (2cm map saved)"
+        return
+    rs["final_state"], rs["preserve_remap_stack"] = "error", True
+    rs["final_msg"] = f"Remap docked but auto-save failed: {sr.get('message')} (SLAM map still in memory — click Save Map)"
+
+
+def finalize_remap_undocked_save(mgr, rs: dict, dock_msg: str) -> None:
+    sr = mgr.save_mapping()
+    if sr.get("success"):
+        rs["final_msg"] = f"Remap finished (2cm map saved) but dock failed: {dock_msg}"
+        return
+    rs["preserve_remap_stack"] = True
+    rs["final_msg"] = f"Remap finished but dock & auto-save failed ({dock_msg}; {sr.get('message')}) — SLAM map still in memory"
+
+
+def record_dock_success(mgr, rs: dict, remap_save_fn) -> None:
+    if rs.get("remap_mode"):
+        remap_save_fn(rs, docked_ok=True)
+        return
+    mgr.disengage()
+    rs["final_msg"] = f"{rs['final_msg']} & docked"
+
+
+def record_dock_failure(mgr, rs: dict, dr: dict, remap_save_fn) -> None:
+    rs["fault_snapshot"], rs["final_state"] = mgr.capture_snapshot(), "error"
+    if rs.get("remap_mode"):
+        remap_save_fn(rs, docked_ok=False, dock_msg=str(dr.get("message") or ""))
+        return
+    rs["final_msg"] = f"Clean finished but dock failed: {dr.get('message')}"
+    mgr.disengage()
+
+
+def finalize_remap_save_impl(mgr, rs: dict, docked_ok: bool, dock_msg: str, docked_fn) -> None:
+    auto_save = bool(rs.get("remap_auto_save"))
+    if docked_ok:
+        docked_fn(rs, auto_save)
+        return
+    if auto_save and rs.get("entered_any_zone"):
+        finalize_remap_undocked_save(mgr, rs, dock_msg)
+        return
+    rs["preserve_remap_stack"] = True
+    rs["final_msg"] = f"Remap finished (not saved) and dock failed: {dock_msg}"
+
+
+def ensure_dock_engaged_impl(runner, rs: dict, remap_save_fn) -> bool:
+    if not runner.mgr.get_live_state(force=True)["status"].get("engaged"):
+        runner._ensure_engaged(max_tries=2)
+    if runner.mgr.latest_status.get("engaged"):
+        return True
+    if rs.get("remap_mode"):
+        rs["final_state"] = "error"
+        remap_save_fn(rs, docked_ok=False, dock_msg="unable to re-engage robot")
+    return False
+
+
+def try_commit_furniture_impl(mgr) -> bool:
+    try:
+        mgr.call_driver("POST", "/internal/live_env/commit_furniture", {}, timeout=8.0)
+        return True
+    except Exception as exc:
+        mgr.get_logger().warning(f"Static furniture commit call failed: {exc}")
+        return False
+
+
+def handle_stripe_rotate_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
+    pre_snap = runner.mgr.capture_snapshot()
+    if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"aligning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
+        ctx["rec_tries"] += 1
+        return True
+    rs["fault_snapshot"] = pre_snap
+    return runner._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
+
+
+def handle_stripe_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
+    if runner.mgr.latest_status.get("wheel_drops"):
+        return runner._abort(rs, "fault", f"Stopped during {zname} (wheel_drop)", capture_snap=True)
+    pre_snap = runner.mgr.capture_snapshot()
+    if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"cleaning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):
+        ctx["rec_tries"] += 1
+        return True
+    rs["fault_snapshot"] = pre_snap
+    return runner._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
+
+
+def run_furn_corner_impl(runner, rs: dict, wpt: dict, w_idx: int, zname: str) -> tuple:
+    rc_st = runner._run_corner_action_with_recovery(rs, wpt["action"], wpt, f"{zname} furniture", zname, profile="edge")
+    if rc_st == "cancelled":
+        return w_idx + 1, runner._abort(rs, "cancelled", f"Cancelled edging furniture in {zname}")
+    if rc_st == "fault":
+        return w_idx + 1, runner._abort(rs, "fault", f"Fault during {zname} furniture {wpt['action']}", capture_snap=True)
+    return w_idx + 1, True
+
+
+def prepare_furn_step_impl(runner, rs: dict, wp: dict, zname: str) -> tuple:
+    cur = runner.mgr.get_live_state()["status"]
+    ok, did_rc, cur = runner._check_recharge_and_resume(rs, cur, wp, zname, "edge", f"{zname}_furniture", "edge")
+    if not ok:
+        return None, False, False
+    if cur.get("engaged"):
+        return cur, did_rc, True
+    if not runner._recover_disconnect(f"edging {zname} furniture", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
+        return None, False, runner._abort(rs, "fault", f"Robot offline / disconnected edging {zname} furniture", capture_snap=True)
+    return runner.mgr.get_live_state(force=True)["status"], did_rc, True
