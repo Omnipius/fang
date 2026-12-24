@@ -79,18 +79,22 @@ def _compute_zone_sub(zone_poly, roi_w: int, roi_h: int, res: float, roi_ox: flo
     return _rasterize_polygon(zone_poly, roi_w, roi_h, res, roi_ox, roi_oy)
 
 
+def _meta_has_geom(meta) -> bool:
+    return bool(meta and "resolution" in meta and "origin" in meta)
+
+
+def _pair_compatible(base_arr, live_arr) -> bool:
+    return base_arr is not None and live_arr is not None and base_arr.shape == live_arr.shape
+
+
 def _load_map_meta(map_pgm: str, live_env_pgm: str, meta: dict):
-    if not meta or "resolution" not in meta or "origin" not in meta:
+    if not _meta_has_geom(meta):
         return None
-    base_arr = load_pgm_gray(map_pgm)
-    live_arr = load_pgm_gray(live_env_pgm)
-    if base_arr is None or live_arr is None or base_arr.shape != live_arr.shape:
-        return None
+    base_arr, live_arr = load_pgm_gray(map_pgm), load_pgm_gray(live_env_pgm)
     res = float(meta["resolution"])
-    ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
-    if res <= 0.0:
+    if not _pair_compatible(base_arr, live_arr) or res <= 0.0:
         return None
-    return base_arr, live_arr, res, ox, oy
+    return base_arr, live_arr, res, float(meta["origin"][0]), float(meta["origin"][1])
 
 
 def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w):
@@ -170,14 +174,16 @@ def _find_first_blocked(ring: list, ei: int, roi: dict, nav_mask: np.ndarray, ad
     return None
 
 
+def _next_wp_free(ring: list, k: int, roi: dict, nav_mask: np.ndarray, added_dil: np.ndarray) -> bool:
+    nxt = ring[k + 1] if k < len(ring) - 1 else None
+    return nxt is None or nxt.get("action", "drive") != "drive" or _wp_free_in_roi(roi, nxt, nav_mask, added_dil)
+
+
 def _rejoin_candidate_ok(ring: list, k: int, roi: dict, nav_mask: np.ndarray, added_dil: np.ndarray, allowed: tuple) -> bool:
     wk = ring[k]
     if wk.get("action", "drive") != "drive" or str(wk.get("phase") or allowed[2]) not in allowed:
         return False
-    if not _wp_free_in_roi(roi, wk, nav_mask, added_dil):
-        return False
-    nxt = ring[k + 1] if k < len(ring) - 1 else None
-    return nxt is None or nxt.get("action", "drive") != "drive" or _wp_free_in_roi(roi, nxt, nav_mask, added_dil)
+    return _wp_free_in_roi(roi, wk, nav_mask, added_dil) and _next_wp_free(ring, k, roi, nav_mask, added_dil)
 
 
 def _pick_rejoin_idx(ring: list, first_blk: int, roi: dict, nav_mask: np.ndarray, added_dil: np.ndarray, phase: str, scan_ahead: int):

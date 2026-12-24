@@ -59,32 +59,28 @@ def _in_edge_safe(x: float, y: float, ctx: dict) -> bool:
     return 0 <= r < ctx["h"] and 0 <= c < ctx["w"] and bool(ctx["edge_safe"][r, c])
 
 
+def _arc_pose_safe(ax: float, ay: float, ayaw: float, ctx: dict) -> bool:
+    return _in_edge_safe(ax, ay, ctx) and _pose_clr(ax, ay, ayaw, ctx) >= 0.008
+
+
 def _sample_inside_arc(px, py, bx, by, yaw_out, l_out, ctx: dict) -> list:
     ux_out, uy_out = math.cos(yaw_out), math.sin(yaw_out)
-    dx0, dy0 = bx - px, by - py
-    s0 = dx0 * ux_out + dy0 * uy_out
-    d0 = dx0 * (-uy_out) + dy0 * ux_out
+    s0 = (bx - px) * ux_out + (by - py) * uy_out
+    d0 = (bx - px) * (-uy_out) + (by - py) * ux_out
     lat_d = abs(d0)
     if lat_d < 0.035 or l_out < max(0.28, s0 + 0.28):
         return []
     sign_d = 1.0 if d0 >= 0.0 else -1.0
-    arc_s_full = max(0.24, min(0.40, math.sqrt(max(0.0, 2.0 * lat_d - lat_d * lat_d))))
-    arc_s = min(arc_s_full, max(0.22, l_out - 0.08 - s0))
+    arc_s = min(max(0.24, min(0.40, math.sqrt(max(0.0, 2.0 * lat_d - lat_d * lat_d)))), max(0.22, l_out - 0.08 - s0))
     r_arc = (arc_s * arc_s + lat_d * lat_d) / (2.0 * lat_d)
     if r_arc < 0.80:
         return []
-    alpha0 = 2.0 * math.atan2(lat_d, arc_s)
-    s_end = s0 + arc_s
-    n_arc = max(4, min(7, int(math.ceil(arc_s / 0.065))))
-    cand_arc = []
+    alpha0, s_end, n_arc, cand_arc = 2.0 * math.atan2(lat_d, arc_s), s0 + arc_s, max(4, min(7, int(math.ceil(arc_s / 0.065)))), []
     for k in range(1, n_arc + 1):
         th_k = alpha0 * (1.0 - k / float(n_arc))
-        s_k = s_end - r_arc * math.sin(th_k)
-        d_k = sign_d * r_arc * (1.0 - math.cos(th_k))
-        ax = px + s_k * ux_out + d_k * (-uy_out)
-        ay = py + s_k * uy_out + d_k * ux_out
-        ayaw = _wrap_angle(yaw_out - sign_d * th_k)
-        if not _in_edge_safe(ax, ay, ctx) or _pose_clr(ax, ay, ayaw, ctx) < 0.008:
+        s_k, d_k = s_end - r_arc * math.sin(th_k), sign_d * r_arc * (1.0 - math.cos(th_k))
+        ax, ay, ayaw = px + s_k * ux_out + d_k * (-uy_out), py + s_k * uy_out + d_k * ux_out, _wrap_angle(yaw_out - sign_d * th_k)
+        if not _arc_pose_safe(ax, ay, ayaw, ctx):
             return []
         cand_arc.append((ax, ay, ayaw))
     return cand_arc
@@ -364,27 +360,24 @@ def _subdivide_waypoints_max_step(
     return out
 
 
+def _append_short_stripe_wp(out: list, cur: dict):
+    if not out or math.hypot(float(cur["x"]) - float(out[-1]["x"]), float(cur["y"]) - float(out[-1]["y"])) >= 0.04:
+        out.append({**cur, "action": "drive"})
+
+
 def _expand_kinematic_stripe_waypoints(raw_stripe_wps: list, initial_yaw: float = None) -> list:
     """Insert explicit stop+scan+rotate waypoints before every stripe and >20deg turn/lane-shift."""
     if not raw_stripe_wps:
         return []
-    out = [{**raw_stripe_wps[0], "action": "drive"}]
-    prev_yaw = initial_yaw
-    for idx in range(1, len(raw_stripe_wps)):
-        prev, cur = raw_stripe_wps[idx - 1], raw_stripe_wps[idx]
+    out, prev_yaw = [{**raw_stripe_wps[0], "action": "drive"}], initial_yaw
+    for prev, cur in zip(raw_stripe_wps[:-1], raw_stripe_wps[1:]):
         dx, dy = float(cur["x"]) - float(prev["x"]), float(cur["y"]) - float(prev["y"])
         if math.hypot(dx, dy) < 0.08:
-            if out and math.hypot(float(cur["x"]) - float(out[-1]["x"]), float(cur["y"]) - float(out[-1]["y"])) < 0.04:
-                continue
-            out.append({**cur, "action": "drive"})
+            _append_short_stripe_wp(out, cur)
             continue
         seg_yaw = round(math.atan2(dy, dx), 3)
         if prev_yaw is None or abs(_wrap_angle(seg_yaw - prev_yaw)) > math.radians(20.0):
-            out.append({
-                "x": prev["x"], "y": prev["y"], "yaw": seg_yaw,
-                "zone_id": cur["zone_id"], "zone_name": cur["zone_name"],
-                "phase": "stripe_turn", "action": "rotate",
-            })
+            out.append({"x": prev["x"], "y": prev["y"], "yaw": seg_yaw, "zone_id": cur["zone_id"], "zone_name": cur["zone_name"], "phase": "stripe_turn", "action": "rotate"})
         out.append({**cur, "yaw": seg_yaw, "action": "drive"})
         prev_yaw = seg_yaw
     return out
@@ -403,15 +396,17 @@ def _far_side_alternates(wps: list, d_yaws: list, adj_i: int, step_dir: int, n_r
     return _opposite_turn_short_leg(d_yaws, far_i, d_yaws[adj_i][0], leg_len)
 
 
+def _opp_turn_pair_ok(in_range: bool, d_yaws: list, adj_i: int, d_cur: float, leg_len: float) -> bool:
+    return in_range and _opposite_turn_short_leg(d_yaws, adj_i, d_cur, leg_len)
+
+
 def _is_micro_z_jog(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool) -> bool:
     p_prev, p_cur, p_next = wps[(i - 1) % n_ring], wps[i], wps[(i + 1) % n_ring]
-    l_in = math.hypot(p_cur["x"] - p_prev["x"], p_cur["y"] - p_prev["y"])
-    l_out = math.hypot(p_next["x"] - p_cur["x"], p_next["y"] - p_cur["y"])
+    l_in, l_out = math.hypot(p_cur["x"] - p_prev["x"], p_cur["y"] - p_prev["y"]), math.hypot(p_next["x"] - p_cur["x"], p_next["y"] - p_cur["y"])
     if min(l_in, l_out) > 0.08:
         return False
-    d_cur = d_yaws[i][0]
-    prev_ok = (closed or i >= 2) and _opposite_turn_short_leg(d_yaws, (i - 1) % n_ring, d_cur, l_in)
-    next_ok = (closed or i + 1 < n_ring - 1) and _opposite_turn_short_leg(d_yaws, (i + 1) % n_ring, d_cur, l_out)
+    prev_ok = _opp_turn_pair_ok(closed or i >= 2, d_yaws, (i - 1) % n_ring, d_yaws[i][0], l_in)
+    next_ok = _opp_turn_pair_ok(closed or i + 1 < n_ring - 1, d_yaws, (i + 1) % n_ring, d_yaws[i][0], l_out)
     # Require an isolated opposite-turn pair on BOTH sides; never suppress alternating staircase corners.
     if prev_ok == next_ok:
         return False
@@ -452,11 +447,16 @@ def _bevel_pair_ok(d_prev: float, d_cur: float) -> bool:
     return 0.35 <= abs(d_prev) < 0.55 and 0.35 <= abs(d_cur) < 0.55 and d_prev * d_cur > 0 and abs(d_prev + d_cur) >= 0.70
 
 
+def _bevel_tag_payload(d_cur: float, yaw_out: float, inside_backup_m: float, outside_backup_max_m: float) -> dict:
+    if d_cur > 0:
+        return {"corner": "inside", "next_yaw": round(yaw_out, 3), "backup_m": float(inside_backup_m)}
+    return {"corner": "outside", "next_yaw": round(yaw_out, 3), "backup_max_m": float(outside_backup_max_m)}
+
+
 def _maybe_tag_bevel_corner(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float):
     if not closed and i < 2:
         return
     prev_i = (i - 1) % n_ring
     d_prev, (d_cur, yaw_out) = d_yaws[prev_i][0], d_yaws[i]
     if _bevel_pair_ok(d_prev, d_cur) and math.hypot(wps[i]["x"] - wps[prev_i]["x"], wps[i]["y"] - wps[prev_i]["y"]) <= 0.18:
-        is_in = d_cur > 0
-        wps[i].update({"corner": "inside" if is_in else "outside", "next_yaw": round(yaw_out, 3), ("backup_m" if is_in else "backup_max_m"): float(inside_backup_m if is_in else outside_backup_max_m)})
+        wps[i].update(_bevel_tag_payload(d_cur, yaw_out, inside_backup_m, outside_backup_max_m))

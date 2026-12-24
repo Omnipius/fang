@@ -156,23 +156,29 @@ def _try_bridge_leg_gap(run_a: dict, run_b: dict, safe_nav, safe_walls, leg_bloc
     return chain if _bridge_chain_valid(chain, safe_nav, safe_walls, vx, vy, v0, gap_m, r_f) else None
 
 
+def _bridge_ready(cur_lane: list, safe_nav, safe_walls, leg_blocked) -> bool:
+    return safe_nav is not None and safe_walls is not None and leg_blocked is not None and len(cur_lane) >= 2
+
+
+def _append_bridged_run(a: dict, nxt: dict, chain: list) -> None:
+    a["pts"] = a["pts"] + chain[1:-1] + nxt["pts"]
+    a["p1"], a["u_b"] = nxt["p1"], nxt["u_b"]
+    a["rlen"] += _polyline_len(chain) + nxt["rlen"]
+    a["cells"] += nxt["cells"]
+
+
 def _bridge_leg_gaps_in_lane(cur_lane: list, safe_nav, safe_walls, leg_blocked, vx: float, vy: float, v0: float, res: float) -> list:
     for r in cur_lane:
         r["pts"] = [r["p0"], r["p1"]]
-    if safe_nav is None or safe_walls is None or leg_blocked is None or len(cur_lane) < 2:
+    if not _bridge_ready(cur_lane, safe_nav, safe_walls, leg_blocked):
         return cur_lane
     merged = [cur_lane[0]]
     for nxt in cur_lane[1:]:
         chain = _try_bridge_leg_gap(merged[-1], nxt, safe_nav, safe_walls, leg_blocked, vx, vy, v0, res)
         if chain is None:
             merged.append(nxt)
-            continue
-        a = merged[-1]
-        a["pts"] = a["pts"] + chain[1:-1] + nxt["pts"]
-        a["p1"] = nxt["p1"]
-        a["u_b"] = nxt["u_b"]
-        a["rlen"] += _polyline_len(chain) + nxt["rlen"]
-        a["cells"] += nxt["cells"]
+        else:
+            _append_bridged_run(merged[-1], nxt, chain)
     return merged
 
 
@@ -237,13 +243,18 @@ def _prune_stub_outer_lanes(lane_runs: list, res: float = 0.05) -> tuple:
     return _summarize_lane_runs(lane_runs)
 
 
+def _mid_los_ok(mid_mask, prev: dict, run: dict) -> bool:
+    if mid_mask is None:
+        return True
+    pm = (0.5 * (prev["p0"][0] + prev["p1"][0]), 0.5 * (prev["p0"][1] + prev["p1"][1]))
+    rm = (0.5 * (run["p0"][0] + run["p1"][0]), 0.5 * (run["p0"][1] + run["p1"][1]))
+    return _line_clear_on_mask(mid_mask, pm, rm)
+
+
 def _pair_los_ok(safe_nav: np.ndarray, prev: dict, run: dict, safe_walls: np.ndarray = None) -> bool:
-    mid_mask = safe_nav if (len(prev.get("pts", ())) <= 2 and len(run.get("pts", ())) <= 2) else safe_walls
-    if mid_mask is not None:
-        pm = (0.5 * (prev["p0"][0] + prev["p1"][0]), 0.5 * (prev["p0"][1] + prev["p1"][1]))
-        rm = (0.5 * (run["p0"][0] + run["p1"][0]), 0.5 * (run["p0"][1] + run["p1"][1]))
-        if not _line_clear_on_mask(mid_mask, pm, rm):
-            return False
+    straight = len(prev.get("pts", ())) <= 2 and len(run.get("pts", ())) <= 2
+    if not _mid_los_ok(safe_nav if straight else safe_walls, prev, run):
+        return False
     direct = _line_clear_on_mask(safe_nav, prev["p0"], run["p0"]) and _line_clear_on_mask(safe_nav, prev["p1"], run["p1"])
     crossed = _line_clear_on_mask(safe_nav, prev["p0"], run["p1"]) and _line_clear_on_mask(safe_nav, prev["p1"], run["p0"])
     return direct or crossed
@@ -296,9 +307,13 @@ def _cell_endpoints(remaining: list) -> list:
     return [ep for cell in remaining for ep in (cell[0]["p0"], cell[0]["p1"], cell[-1]["p0"], cell[-1]["p1"])]
 
 
+def _single_cell_all_visible(remaining: list, cur_rc: tuple, safe_nav: np.ndarray, endpoints: list) -> bool:
+    return len(remaining) <= 1 and all(_line_clear_on_mask(safe_nav, cur_rc, ep) for ep in endpoints)
+
+
 def _cell_dijkstra_map(remaining: list, cur_rc: tuple, safe_nav: np.ndarray, roi: tuple, res: float = 0.05):
     h, w, endpoints = safe_nav.shape[0], safe_nav.shape[1], _cell_endpoints(remaining)
-    if len(remaining) <= 1 and all(_line_clear_on_mask(safe_nav, cur_rc, ep) for ep in endpoints):
+    if _single_cell_all_visible(remaining, cur_rc, safe_nav, endpoints):
         return None
     ep_targets = {pt for pt in (_clamp_ep(ep, h, w) for ep in endpoints) if safe_nav[pt]}
     return _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=ep_targets or None, res=res)
@@ -395,6 +410,14 @@ def _corridor_deadhead_m(rcand: dict, start_rc: tuple, exit_rc: tuple, res: floa
     return _end_deadhead_m(rcand["runs"], start_rc, exit_rc, res) + max(0.0, rcand["jump_len"] * res - rcand["u_turns"] * 0.25)
 
 
+def _odd_corridor_better(res_odd, res_base: dict, d_base: float, start_rc: tuple, exit_rc: tuple, r_f: float) -> bool:
+    return (
+        res_odd is not None
+        and res_odd["covered_cells"] >= 0.90 * res_base["covered_cells"]
+        and d_base - _corridor_deadhead_m(res_odd, start_rc, exit_rc, r_f) >= 1.5
+    )
+
+
 def _maybe_odd_corridor(res_base: dict, cleanable, safe_nav, theta, ux, uy, vx, vy, v_proj, u_proj, u_samples, min_run, roi, start_rc, exit_rc, leg_blocked, safe_walls, r_f):
     if res_base["num_runs"] not in (2, 3) or exit_rc is None:
         return res_base
@@ -403,9 +426,7 @@ def _maybe_odd_corridor(res_base: dict, cleanable, safe_nav, theta, ux, uy, vx, 
     if d_base < 1.8:
         return res_base
     res_odd = _eval_lane_v_vals(cleanable, safe_nav, theta, ux, uy, vx, vy, odd_v, u_samples, min_run, roi, start_rc, exit_rc, leg_blocked, safe_walls, r_f)
-    if res_odd is not None and res_odd["covered_cells"] >= 0.90 * res_base["covered_cells"] and d_base - _corridor_deadhead_m(res_odd, start_rc, exit_rc, r_f) >= 1.5:
-        return res_odd
-    return res_base
+    return res_odd if _odd_corridor_better(res_odd, res_base, d_base, start_rc, exit_rc, r_f) else res_base
 
 
 def _plan_stripes_for_angle(
@@ -428,6 +449,10 @@ def _plan_stripes_for_angle(
     return _empty_stripes_result() if res_base is None else _maybe_odd_corridor(res_base, cleanable, safe_nav, theta, ux, uy, vx, vy, v_proj, u_proj, u_samples, min_run, roi, start_rc, exit_rc, leg_blocked, safe_walls, r_f)
 
 
+def _cand_turn_key(c: dict) -> tuple:
+    return (round(c["u_turns"] + 0.12 * c.get("diversion_turns", 0), 2), c["num_cells"], round(c["jump_len"] + 0.10 * c["total_len"], 2))
+
+
 def _choose_min_turn_stripes(
     cleanable: np.ndarray,
     safe_nav: np.ndarray,
@@ -443,13 +468,8 @@ def _choose_min_turn_stripes(
     exit_rc: tuple = None,
 ) -> dict:
     angles = _room_orthogonal_angles(poly, res, ox, oy, h)
-    cands = [
-        _plan_stripes_for_angle(cleanable, safe_nav, th, lane_step, start_rc, leg_blocked=leg_blocked, res=res, safe_walls=safe_walls, exit_rc=exit_rc)
-        for th in angles
-    ]
-    cands = [c for c in cands if c["pts"]]
+    cands = [c for th in angles if (c := _plan_stripes_for_angle(cleanable, safe_nav, th, lane_step, start_rc, leg_blocked=leg_blocked, res=res, safe_walls=safe_walls, exit_rc=exit_rc))["pts"]]
     if not cands:
         return _empty_stripes_result()
     max_cov = max(c["covered_cells"] for c in cands)
-    viable = [c for c in cands if c["covered_cells"] >= 0.85 * max_cov]
-    return min(viable, key=lambda c: (round(c["u_turns"] + 0.12 * c.get("diversion_turns", 0), 2), c["num_cells"], round(c["jump_len"] + 0.10 * c["total_len"], 2)))
+    return min((c for c in cands if c["covered_cells"] >= 0.85 * max_cov), key=_cand_turn_key)

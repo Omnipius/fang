@@ -56,26 +56,22 @@ def segment_cleaned_fraction(pts: list, tracker, radius_cells: int = None) -> fl
     return (cleaned / float(total)) if total > 0 else 0.0
 
 
+def _is_closed_loop(fl: list) -> bool:
+    return len(fl) >= 2 and math.hypot(float(fl[0]["x"]) - float(fl[-1]["x"]), float(fl[0]["y"]) - float(fl[-1]["y"])) < 0.20
+
+
+def _uncleaned_drive_idxs(open_fl: list, tracker, rad: int) -> list:
+    return [i for i, w in enumerate(open_fl) if w.get("action", "drive") == "drive" and not _point_is_cleaned(tracker, float(w["x"]), float(w["y"]), rad)]
+
+
 def _rotate_loop_to_nearest_uncleaned(fl: list, tracker, cur_xy: tuple) -> list:
-    closed = (
-        len(fl) >= 2
-        and math.hypot(float(fl[0]["x"]) - float(fl[-1]["x"]), float(fl[0]["y"]) - float(fl[-1]["y"])) < 0.20
-    )
-    if not closed or len(fl) <= 3:
+    if not _is_closed_loop(fl) or len(fl) <= 3:
         return list(fl)
     open_fl = list(fl[:-1])
-    rad = _tracker_radius_cells(tracker, None)
-    uncleaned_idxs = [
-        i for i, w in enumerate(open_fl)
-        if w.get("action", "drive") == "drive"
-        and not _point_is_cleaned(tracker, float(w["x"]), float(w["y"]), rad)
-    ]
+    uncleaned_idxs = _uncleaned_drive_idxs(open_fl, tracker, _tracker_radius_cells(tracker, None))
     if not uncleaned_idxs:
         return list(fl)
-    k0 = min(
-        uncleaned_idxs,
-        key=lambda i: math.hypot(float(open_fl[i]["x"]) - cur_xy[0], float(open_fl[i]["y"]) - cur_xy[1]),
-    )
+    k0 = min(uncleaned_idxs, key=lambda i: math.hypot(float(open_fl[i]["x"]) - cur_xy[0], float(open_fl[i]["y"]) - cur_xy[1]))
     return open_fl[k0:] + open_fl[:k0] + [open_fl[k0]]
 
 
@@ -349,6 +345,11 @@ def _poly_bbox_rc(poly: list, h: int, w: int, ox: float, oy: float, res: float, 
     return r0, r1, c0, c1
 
 
+def _mask_out_tracker_grid(sub: np.ndarray, tracker, r0: int, r1: int, c0: int, c1: int, full_shape: tuple) -> np.ndarray:
+    tgrid = getattr(tracker, "grid", None) if tracker is not None else None
+    return (sub & (~tgrid[r0:r1, c0:c1])) if (tgrid is not None and tgrid.shape == full_shape) else sub
+
+
 def _cleared_in_expanded_zone(
     cleared: np.ndarray, poly: list, meta: dict, pad_cells: int = None, tracker=None
 ) -> int:
@@ -358,9 +359,7 @@ def _cleared_in_expanded_zone(
     r0, r1, c0, c1 = _poly_bbox_rc(poly, h, w, ox, oy, res, pad)
     if r0 >= r1 or c0 >= c1:
         return 0
-    sub = cleared[r0:r1, c0:c1]
-    tgrid = getattr(tracker, "grid", None) if tracker is not None else None
-    sub = (sub & (~tgrid[r0:r1, c0:c1])) if (tgrid is not None and tgrid.shape == cleared.shape) else sub
+    sub = _mask_out_tracker_grid(cleared[r0:r1, c0:c1], tracker, r0, r1, c0, c1, cleared.shape)
     if not np.any(sub):
         return 0
     rs_g, cs_g = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
@@ -440,7 +439,7 @@ def zone_live_env_sig(
     map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, pad_m: float = 0.25
 ):
     """Return a compact content signature of live_env diffs inside zone_poly (+pad_m), or None if unchanged."""
-    if not (zone_poly and meta and os.path.exists(map_pgm) and os.path.exists(live_env_pgm)):
+    if not _valid_opened_paths(map_pgm, live_env_pgm, zone_poly, meta):
         return ENV_SIG_UNAVAILABLE
     try:
         base_arr, live_arr = _load_pgm_pair_gray(map_pgm, live_env_pgm)
