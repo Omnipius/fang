@@ -330,24 +330,28 @@ class FrontierExplorer:
         if self._can_return_drive(reason):
             self._dock_after_return()
 
+    def _should_save_explore_map(self, auto_save: bool, reason: str) -> bool:
+        return auto_save and (reason in ("complete", "low_battery", "timeout") or (reason == "disconnected" and self.frontiers_visited >= 1))
+
+    def _finalize_explore_save(self, auto_save: bool, reason: str) -> bool:
+        saved_ok = False
+        if self._should_save_explore_map(auto_save, reason):
+            self._set_status("saving", "Saving auto-aligned 2 cm map")
+            _log(self.driver, f"Saving 2 cm map ({reason})")
+            res = self.driver.save_mapping()
+            saved_ok = bool((res or {}).get("success", False))
+            _log(self.driver, f"Save result: {res}")
+        if reason in ("complete", "low_battery", "timeout", "disconnected"):
+            self._disengage_after_explore()
+        return saved_ok
+
     def _return_and_save(self, auto_save: bool, reason: str):
         saved_ok = False
         try:
             if self._can_return_drive(reason):
                 self._drive_return_and_dock(reason)
         finally:
-            should_save = auto_save and (
-                reason in ("complete", "low_battery", "timeout")
-                or (reason == "disconnected" and self.frontiers_visited >= 1)
-            )
-            if should_save:
-                self._set_status("saving", "Saving auto-aligned 2 cm map")
-                _log(self.driver, f"Saving 2 cm map ({reason})")
-                res = self.driver.save_mapping()
-                saved_ok = bool((res or {}).get("success", False))
-                _log(self.driver, f"Save result: {res}")
-            if reason in ("complete", "low_battery", "timeout", "disconnected"):
-                self._disengage_after_explore()
+            saved_ok = self._finalize_explore_save(auto_save, reason)
         self._set_status("completed" if reason == "complete" else reason, f"Exploration finished ({reason})")
         _log(self.driver, f"Finished ({reason}, frontiers_visited={self.frontiers_visited}, saved={saved_ok})")
 
@@ -381,17 +385,21 @@ class FrontierExplorer:
             self.driver._wait_fresh_scan(timeout=2.0)
         _log(self.driver, f"Reset 2 cm map post-calibration; keeping dock start_pose={self.start_pose}")
 
+    def _undock_if_on_dock(self):
+        if not (getattr(self.driver, "ext_pwr", 0) == 1 or float(getattr(self.driver, "vext_v", 0.0)) >= 10.0):
+            return
+        if getattr(self.driver, "valid_rays", 0) >= 50:
+            self.driver.dock_calib_ranges = list(self.driver.last_ranges)
+        if hasattr(self.driver, "srv_undock"):
+            _log(self.driver, "Undocking from charging dock")
+            res = self.driver.srv_undock(None, SimpleNamespace(success=False, message=""))
+            if res is not None and not getattr(res, "success", True):
+                raise RuntimeError(getattr(res, "message", "Undock failed"))
+
     def _maybe_prepare_start(self, auto_calibrate: bool):
         _log(self.driver, f"Preparing start (auto_calibrate={auto_calibrate})")
         self._wait_initial_sensors(timeout_s=4.0)
-        if getattr(self.driver, "ext_pwr", 0) == 1 or float(getattr(self.driver, "vext_v", 0.0)) >= 10.0:
-            if getattr(self.driver, "valid_rays", 0) >= 50:
-                self.driver.dock_calib_ranges = list(self.driver.last_ranges)
-            if hasattr(self.driver, "srv_undock"):
-                _log(self.driver, "Undocking from charging dock")
-                res = self.driver.srv_undock(None, SimpleNamespace(success=False, message=""))
-                if res is not None and not getattr(res, "success", True):
-                    raise RuntimeError(getattr(res, "message", "Undock failed"))
+        self._undock_if_on_dock()
         self.start_pose = self._current_pose()
         _log(self.driver, f"Start pose anchored at {self.start_pose}")
         if auto_calibrate and not self._stop_ev.is_set():

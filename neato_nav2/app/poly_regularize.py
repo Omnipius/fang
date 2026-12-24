@@ -151,12 +151,14 @@ def _signed_turn_deg(pts: list, i: int) -> float:
     return math.degrees(math.atan2(v1x * v2y - v1y * v2x, v1x * v2x + v1y * v2y))
 
 
+def _same_sign_turns(turns: list) -> bool:
+    return all(t > 0 for t in turns) or all(t < 0 for t in turns)
+
+
 def _arc_window_ok(pts: list, start: int, resolution: float = 0.05) -> bool:
     n = len(pts)
     turns = [_signed_turn_deg(pts, start + k) for k in range(3)]
-    if not all(12.0 <= abs(t) <= 62.0 for t in turns):
-        return False
-    if not (all(t > 0 for t in turns) or all(t < 0 for t in turns)):
+    if not all(12.0 <= abs(t) <= 62.0 for t in turns) or not _same_sign_turns(turns):
         return False
     min_len = max(2.2, 0.22 / max(0.01, float(resolution)))
     lens = [
@@ -398,6 +400,11 @@ def _collapse_short_cardinal_blips(p_in: list, resolution: float = 0.05) -> list
     return _clean_collinear(p)
 
 
+def _step_lens_ok(p_a, p_b, p_c, p_d, along: int, res: float) -> tuple:
+    len1, len2 = abs(p_b[along] - p_a[along]), abs(p_d[along] - p_c[along])
+    return (min(len1, len2) >= max(8.0, 0.40 / res) and (len1 + len2) >= (0.80 / res)), len1 >= len2
+
+
 def _try_flatten_1px_step(p: list, i: int, res: float) -> bool:
     n = len(p)
     p_a, p_b, p_c, p_d = p[(i - 1) % n], p[i], p[(i + 1) % n], p[(i + 2) % n]
@@ -407,10 +414,10 @@ def _try_flatten_1px_step(p: list, i: int, res: float) -> bool:
     along, perp = (0, 1) if ax1 == "H" else (1, 0)
     if abs(p_c[perp] - p_b[perp]) > 1.05 or abs(p_c[along] - p_b[along]) > 0.5:
         return False
-    len1, len2 = abs(p_b[along] - p_a[along]), abs(p_d[along] - p_c[along])
-    if min(len1, len2) < max(8.0, 0.40 / res) or (len1 + len2) < (0.80 / res):
+    ok, keep_first = _step_lens_ok(p_a, p_b, p_c, p_d, along, res)
+    if not ok:
         return False
-    if len1 >= len2:
+    if keep_first:
         p_c[perp] = p_d[perp] = p_b[perp]
     else:
         p_a[perp] = p_b[perp] = p_c[perp]

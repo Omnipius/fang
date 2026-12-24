@@ -20,32 +20,36 @@ class DriverServicesMixin:
                 return
             time.sleep(0.25)
 
-    def _record_raw_fuel(self, raw_fuel: float):
-        if not math.isfinite(raw_fuel) or raw_fuel <= 0.0 or raw_fuel > 100.0:
-            return
+    def _get_fuel_samples(self):
         buf = getattr(self, "_fuel_samples", None)
         if buf is None:
             buf = deque(maxlen=5)
             self._fuel_samples = buf
+        return buf
+
+    def _set_fuel_value(self, raw_fuel: float):
+        self.raw_fuel_pct, self.fuel_valid = raw_fuel, True
+        self.fuel_pct = calibrate_battery_pct(raw_fuel)
+
+    def _record_raw_fuel(self, raw_fuel: float):
+        if not math.isfinite(raw_fuel) or raw_fuel <= 0.0 or raw_fuel > 100.0:
+            return
+        buf = self._get_fuel_samples()
         if not getattr(self, "fuel_valid", False):
             buf.clear()
             buf.append(raw_fuel)
             self._fuel_drop_streak = 0
-            self.raw_fuel_pct, self.fuel_valid = raw_fuel, True
-            self.fuel_pct = calibrate_battery_pct(raw_fuel)
+            self._set_fuel_value(raw_fuel)
             return
         if raw_fuel < float(getattr(self, "raw_fuel_pct", raw_fuel)) - 12.0:
-            streak = int(getattr(self, "_fuel_drop_streak", 0)) + 1
-            self._fuel_drop_streak = streak
-            if streak < 3:
+            self._fuel_drop_streak = int(getattr(self, "_fuel_drop_streak", 0)) + 1
+            if self._fuel_drop_streak < 3:
                 return
             buf.clear()
         self._fuel_drop_streak = 0
         buf.append(raw_fuel)
         ordered = sorted(buf)
-        med = ordered[len(ordered) // 2] if len(ordered) >= 3 else raw_fuel
-        self.raw_fuel_pct, self.fuel_valid = med, True
-        self.fuel_pct = calibrate_battery_pct(med)
+        self._set_fuel_value(ordered[len(ordered) // 2] if len(ordered) >= 3 else raw_fuel)
 
     def _apply_charger_kv(self, kv: dict):
         if "FuelPercent" in kv:
@@ -287,6 +291,24 @@ class DriverServicesMixin:
             return wpre["d_back"]
         return None
 
+    def _run_undock_move(self) -> tuple:
+        d_back = self._already_off_dock()
+        if d_back is not None:
+            msg = f"Already off dock (d_back={d_back:.2f}m, ext_pwr=0, vext={self.vext_v:.2f}V)"
+            self.get_logger().info(f"Undock skipped: {msg}")
+            return True, msg
+        self.move_done_ev.clear()
+        self._send_line("#MOVE 340 120")
+        if not self.move_done_ev.wait(timeout=10.0):
+            self._send_line("#STOP")
+            return False, "Undock move timed out"
+        deadline = time.monotonic() + 4.5
+        while time.monotonic() < deadline and self.ext_pwr != 0:
+            time.sleep(0.20)
+        wcheck = self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))
+        self.get_logger().info(f"Post-undock wall check: {wcheck}")
+        return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
+
     def srv_undock(self, req, res):
         if not self.engaged or not self.auto_mode or not self.sock:
             res.success, res.message = False, "Engage robot first"
@@ -294,25 +316,7 @@ class DriverServicesMixin:
         with self.ctrl_lock:
             self.busy_maneuver = "undock"
             try:
-                d_back = self._already_off_dock()
-                if d_back is not None:
-                    msg = f"Already off dock (d_back={d_back:.2f}m, ext_pwr=0, vext={self.vext_v:.2f}V)"
-                    self.get_logger().info(f"Undock skipped: {msg}")
-                    res.success, res.message = True, msg
-                    return res
-                self.move_done_ev.clear()
-                self._send_line("#MOVE 340 120")
-                if not self.move_done_ev.wait(timeout=10.0):
-                    self._send_line("#STOP")
-                    res.success, res.message = False, "Undock move timed out"
-                    return res
-                deadline = time.monotonic() + 4.5
-                while time.monotonic() < deadline and self.ext_pwr != 0:
-                    time.sleep(0.20)
-                wcheck = self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))
-                self.get_logger().info(f"Post-undock wall check: {wcheck}")
-                res.success = True
-                res.message = f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
+                res.success, res.message = self._run_undock_move()
             except Exception as exc:
                 self.last_error = str(exc)
                 res.success, res.message = False, f"Undock error: {exc}"

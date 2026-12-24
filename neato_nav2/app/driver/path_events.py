@@ -105,10 +105,13 @@ class PathEventsMixin:
         self._wait_fresh_scan(timeout=2.0)
         return self._plan_with_recovery(ps["x"], ps["y"], ps["yaw"], allow_goal_nudge=ps["allow_goal_nudge"]), False
 
+    def _clean_wall_stop(self, ps: dict, dist_goal: float, front_min: float, t_front: float) -> bool:
+        return self.motion_profile == "clean" and ps.get("ls_xy") is not None and dist_goal < 0.18 and front_min <= (t_front + 0.12)
+
     def _obstacle_wall_stop_reached(self, ps: dict, dist_goal: float, front_min: float, t_front: float) -> bool:
         if ps["has_yaw"]:
             return False
-        if self.motion_profile == "clean" and ps.get("ls_xy") is not None and dist_goal < 0.18 and front_min <= (t_front + 0.12):
+        if self._clean_wall_stop(ps, dist_goal, front_min, t_front):
             self.get_logger().info("Clean stripe waypoint LIDAR wall-stop reached")
             time.sleep(0.15)
             return True
@@ -380,12 +383,14 @@ class PathEventsMixin:
     def _rejoin_suppressed(self, sup, rx: float, ry: float) -> bool:
         return sup is not None and math.hypot(rx - sup[0], ry - sup[1]) < 0.35
 
+    def _clean_line_rejoin_due(self, ps: dict, rx: float, ry: float, dist_goal: float, thresh: float, now: float) -> bool:
+        if self.motion_profile != "clean" or ps["recoveries"] != 0 or dist_goal <= 0.65:
+            return False
+        return (now - ps["last_evt_rejoin_guard"]) > 12.0 and self._point_to_polyline_dist(rx, ry, [ps["ls_xy"], (ps["x"], ps["y"])]) > thresh
+
     def _eligible_for_line_rejoin(self, ps: dict, rx: float, ry: float, dist_goal: float, thresh: float, now: float) -> bool:
-        ls_xy = ps["ls_xy"]
-        if not ls_xy or ps["pts_is_ideal_line"] or self._rejoin_suppressed(ps["rejoin_suppress_xy"], rx, ry):
+        if not ps["ls_xy"] or ps["pts_is_ideal_line"] or self._rejoin_suppressed(ps["rejoin_suppress_xy"], rx, ry):
             return False
         if self.motion_profile == "edge":
             return self._edge_line_rejoin_due(ps, rx, ry, dist_goal, now)
-        if self.motion_profile != "clean" or ps["recoveries"] != 0 or dist_goal <= 0.65:
-            return False
-        return (now - ps["last_evt_rejoin_guard"]) > 12.0 and self._point_to_polyline_dist(rx, ry, [ls_xy, (ps["x"], ps["y"])]) > thresh
+        return self._clean_line_rejoin_due(ps, rx, ry, dist_goal, thresh, now)

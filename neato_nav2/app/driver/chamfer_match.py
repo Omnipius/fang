@@ -257,13 +257,17 @@ class ChamferMatchMixin:
     def _wide_needs_ray_check(dpos: float, dyaw_deg: float, best_raw: float, raw_cur_err: float) -> bool:
         return dpos >= 0.30 or abs(dyaw_deg) >= 18.0 or (best_raw >= 0.105 and raw_cur_err >= 0.20)
 
+    @staticmethod
+    def _wide_pre_reject(raw_cur_err: float, dpos: float, dyaw_deg: float, best_blk: float) -> bool:
+        if raw_cur_err <= 0.085 or (dpos < 0.06 and abs(dyaw_deg) < 4.0):
+            return True
+        return (dpos >= 0.30 or abs(dyaw_deg) >= 18.0) and best_blk > 0.18
+
     @classmethod
     def _accept_wide_chamfer(cls, smap, rel_x, rel_y, bx, by, byaw, laser_x, laser_y, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, dpos, dyaw_deg):
         need_blk = cls._wide_needs_ray_check(dpos, dyaw_deg, best_raw, raw_cur_err)
         best_blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, bx, by, byaw, laser_x=laser_x, laser_y=laser_y) if need_blk else 0.0
-        if raw_cur_err <= 0.085 or (dpos < 0.06 and abs(dyaw_deg) < 4.0):
-            return False, best_blk
-        if (dpos >= 0.30 or abs(dyaw_deg) >= 18.0) and best_blk > 0.18:
+        if cls._wide_pre_reject(raw_cur_err, dpos, dyaw_deg, best_blk):
             return False, best_blk
         if not cls._wide_jump_allowed(dpos, dyaw_deg, cur_inlier, best_inlier, second_raw - best_raw):
             return False, best_blk
@@ -310,6 +314,18 @@ class ChamferMatchMixin:
         }
 
     @classmethod
+    def _eval_refined_accept(cls, smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, laser_x, laser_y, force_global, raw_cur_err, cur_trim, cur_inlier, cur_blk, refined):
+        best_eff, best_raw, best_blk, bx, by, byaw = refined[0]
+        _, best_trim, best_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, bx, by, byaw)
+        second_raw = refined[1][1] if len(refined) >= 2 else 9.9
+        dpos, dyaw_deg = math.hypot(bx - cur_x, by - cur_y), math.degrees(wrap_angle(byaw - cur_yaw))
+        if force_global:
+            accept = cls._accept_global_chamfer(best_raw, best_blk, best_eff, raw_cur_err + 0.30 * cur_blk, raw_cur_err, cur_inlier, cur_blk, dpos)
+        else:
+            accept, best_blk = cls._accept_wide_chamfer(smap, rel_x, rel_y, bx, by, byaw, laser_x, laser_y, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, dpos, dyaw_deg)
+        return cls._pack_chamfer_result(force_global, accept, raw_cur_err, best_raw, cur_trim, best_trim, cur_inlier, best_inlier, cur_blk, best_blk, second_raw, bx, by, byaw, dpos, dyaw_deg)
+
+    @classmethod
     def _match_scan_chamfer(
         cls, smap: dict, ranges: list, cur_x: float, cur_y: float, cur_yaw: float,
         force_global: bool = False, laser_x: float = -0.0929, laser_y: float = -0.0007,
@@ -330,12 +346,4 @@ class ChamferMatchMixin:
             cls._maybe_append_current_peak(smap, peaks, cur_x, cur_y, cur_yaw, raw_cur_err)
         cur_blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, laser_x=laser_x, laser_y=laser_y)
         refined = cls._refine_chamfer_peaks(smap, rel_x, rel_y, peaks, cur_x, cur_y, cur_yaw, yaw_half, force_global, laser_x, laser_y, aux=aux)
-        best_eff, best_raw, best_blk, bx, by, byaw = refined[0]
-        _, best_trim, best_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, bx, by, byaw)
-        second_raw = refined[1][1] if len(refined) >= 2 else 9.9
-        dpos, dyaw_deg = math.hypot(bx - cur_x, by - cur_y), math.degrees(wrap_angle(byaw - cur_yaw))
-        if force_global:
-            accept = cls._accept_global_chamfer(best_raw, best_blk, best_eff, raw_cur_err + 0.30 * cur_blk, raw_cur_err, cur_inlier, cur_blk, dpos)
-        else:
-            accept, best_blk = cls._accept_wide_chamfer(smap, rel_x, rel_y, bx, by, byaw, laser_x, laser_y, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, dpos, dyaw_deg)
-        return cls._pack_chamfer_result(force_global, accept, raw_cur_err, best_raw, cur_trim, best_trim, cur_inlier, best_inlier, cur_blk, best_blk, second_raw, bx, by, byaw, dpos, dyaw_deg)
+        return cls._eval_refined_accept(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, laser_x, laser_y, force_global, raw_cur_err, cur_trim, cur_inlier, cur_blk, refined)

@@ -315,26 +315,27 @@ def _bridge_specular_axis(fill_v, anchor_v, free_v, ext_v, vis_v, res: float):
             _bridge_specular_col(fill_v, anchor_v, free_v, dist_2d[:, c], vis_v, c, wdir, params)
 
 
-def _bumper_components(mask: np.ndarray) -> list:
+def _bfs_bumper_comp(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
     h, w = mask.shape
-    vis = np.zeros((h, w), dtype=bool)
-    comps = []
+    q, pts = deque([(y0, x0)]), []
+    vis[y0, x0] = True
+    while q:
+        cy, cx = q.popleft()
+        pts.append((cy, cx))
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
+                vis[ny, nx] = True
+                q.append((ny, nx))
+    return pts
+
+
+def _bumper_components(mask: np.ndarray) -> list:
+    vis, comps = np.zeros(mask.shape, dtype=bool), []
     rs, cs = np.nonzero(mask)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
-        if vis[y0, x0]:
-            continue
-        q = deque([(y0, x0)])
-        vis[y0, x0] = True
-        pts = []
-        while q:
-            cy, cx = q.popleft()
-            pts.append((cy, cx))
-            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                ny, nx = cy + dy, cx + dx
-                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
-                    vis[ny, nx] = True
-                    q.append((ny, nx))
-        comps.append(pts)
+        if not vis[y0, x0]:
+            comps.append(_bfs_bumper_comp(mask, vis, y0, x0))
     return comps
 
 
@@ -418,20 +419,21 @@ def _mark_shallow_overhang_trim(trim_v, ext_v, s0: int, s1: int, face_c: int, bc
             _trim_overhang_row(trim_v, ext_v, r, s0, s1, face_c, wdir, max_trim)
 
 
-def _square_one_bumpout(fill_v, trim_v, ext_v, vis_v, close_v, br: int, bc: int, wdir: int, res: float) -> bool:
-    bounds = _bumpout_bounds(ext_v, vis_v, br, bc, wdir, res)
-    if bounds is None:
-        return False
-    s0, s1, max_depth = bounds
+def _bumpout_span_valid(ext_v, s0: int, s1: int, bc: int, wdir: int, res: float) -> bool:
     if (s1 - s0 + 1) < max(4, int(round(0.16 / res))):
         return False
     win, min_ret = max(2, int(round(0.16 / res))), max(3, int(round(0.12 / res)))
-    if not (_retreats_deeper(ext_v, s0, -1, bc, wdir, win, min_ret) and _retreats_deeper(ext_v, s1, 1, bc, wdir, win, min_ret)):
+    return _retreats_deeper(ext_v, s0, -1, bc, wdir, win, min_ret) and _retreats_deeper(ext_v, s1, 1, bc, wdir, win, min_ret)
+
+
+def _square_one_bumpout(fill_v, trim_v, ext_v, vis_v, close_v, br: int, bc: int, wdir: int, res: float) -> bool:
+    bounds = _bumpout_bounds(ext_v, vis_v, br, bc, wdir, res)
+    if bounds is None or not _bumpout_span_valid(ext_v, bounds[0], bounds[1], bc, wdir, res):
         return False
+    s0, s1, max_depth = bounds
     face_c = _pick_bumpout_face_c(close_v, s0, s1, br, bc, wdir)
-    ds = [_wall_dist_at(ext_v, vis_v, r, face_c, wdir, max_depth) for r in range(s0, s1 + 1)]
-    depths = np.array([-1 if d is None else d for d in ds], dtype=np.int16)
-    if int(np.count_nonzero(depths >= 2)) == 0:
+    depths = np.array([-1 if d is None else d for d in (_wall_dist_at(ext_v, vis_v, r, face_c, wdir, max_depth) for r in range(s0, s1 + 1))], dtype=np.int16)
+    if not np.any(depths >= 2):
         return False
     _stamp_recess_rows(fill_v, s0, face_c, wdir, depths)
     _mark_shallow_overhang_trim(trim_v, ext_v, s0, s1, face_c, bc, wdir, res)
