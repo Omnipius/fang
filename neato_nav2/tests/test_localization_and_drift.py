@@ -328,6 +328,31 @@ class LocalizationAndDriftTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertGreater(blk, 0.18)
 
+    def test_start_goal_unhandled_exception_aborts_cleanly(self):
+        from action_msgs.msg import GoalStatus
+        drv = neato_driver.NeatoDriver.__new__(neato_driver.NeatoDriver)
+        drv.engaged, drv.auto_mode, drv.sock = True, True, object()
+        drv.goal_lock = threading.Lock()
+        drv.goal_cancel_ev = threading.Event()
+        drv.goal_thread, drv.active_nav_path = None, [(1.0, 1.0)]
+        sent, notified = [], []
+        drv._send_line = lambda line: sent.append(line)
+        drv._notify_motion = lambda: notified.append(1)
+        drv.get_logger = lambda: neato_driver.logging.getLogger("test_path_err") if hasattr(neato_driver, "logging") else type("L", (), {"error": lambda *a, **k: None})()
+
+        def _boom(*a, **kw):
+            raise RuntimeError("simulated crash")
+
+        drv.execute_path_goal = _boom
+        res = drv.start_goal(1.0, 2.0, goal_id="g_boom")
+        self.assertTrue(res["success"])
+        drv.goal_thread.join(timeout=3.0)
+        self.assertEqual(drv.nav_state, f"done:{GoalStatus.STATUS_ABORTED}")
+        self.assertEqual(drv.active_nav_path, [])
+        self.assertIn("simulated crash", drv.last_error)
+        self.assertIn("#STOP_WHEELS", sent)
+        self.assertEqual(notified, [1])
+
 
 if __name__ == "__main__":
     unittest.main()

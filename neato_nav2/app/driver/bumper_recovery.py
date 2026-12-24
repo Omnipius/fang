@@ -283,9 +283,10 @@ class BumperRecoveryMixin:
         if not ranges:
             return False
         lx_off, ly_off = self._laser_offset()
-        rel_x, rel_y = self._extract_chamfer_pts(ranges, laser_x=lx_off, laser_y=ly_off)
-        if len(rel_x) < 15:
+        pts = self._extract_chamfer_pts(ranges, laser_x=lx_off, laser_y=ly_off)
+        if pts is None or len(pts[0]) < 15:
             return False
+        rel_x, rel_y = pts
         lidar_smap = self._load_lidar_map() if hasattr(self, "_load_lidar_map") else smap
         ok, cur_err, new_err = self._nudge_pose_free_and_valid(smap, lidar_smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, cand[0], cand[1])
         if not ok:

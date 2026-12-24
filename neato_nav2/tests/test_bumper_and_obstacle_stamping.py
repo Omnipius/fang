@@ -251,6 +251,14 @@ class BumperAndObstacleStampingTests(unittest.TestCase):
         self.assertFalse(drv._tap_qualifies_for_confirm(ctx))
         self.assertTrue(drv._leg_scan_unavailable(False, False, False, {"h": 10, "w": 10}))
 
+    def test_wall_bumper_pose_nudge_handles_none_chamfer_pts(self):
+        drv = make_behavior_driver()
+        drv._nudge_ready = lambda _smap: True
+        drv._snapshot_nudge_scan = lambda: ([0.0] * 360, (0.0, 0.0, 0.0))
+        drv._laser_offset = lambda: (-0.0929, -0.0007)
+        drv._extract_chamfer_pts = lambda *a, **kw: None
+        self.assertFalse(drv._try_wall_bumper_pose_nudge({"h": 10, "w": 10}, (1.0, 0.0), 0.05))
+
 
 if __name__ == "__main__":
     unittest.main()

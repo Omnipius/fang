@@ -44,6 +44,25 @@ class PathFollowerMixin:
             fb.distance_remaining = float(math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]))
             goal_handle.publish_feedback(fb)
 
+    def _run_goal_safe(self, fn) -> int:
+        try:
+            return fn()
+        except Exception as exc:
+            self.last_error = f"Path goal error: {exc}"
+            self.get_logger().error(f"[PATH_GOAL_ERROR] Unhandled exception in goal runner: {exc}", exc_info=True)
+            if getattr(self, "sock", None):
+                try:
+                    self._send_line("#STOP_WHEELS")
+                except Exception:
+                    pass
+            return GoalStatus.STATUS_ABORTED
+
+    def _nav_goal_worker(self, x: float, y: float, yaw: float, st_holder: dict, done_ev: threading.Event):
+        try:
+            st_holder["st"] = self._run_goal_safe(lambda: self.execute_path_goal(x, y, yaw=yaw, has_yaw=True, timeout_s=180.0))
+        finally:
+            done_ev.set()
+
     def execute_navigate_to_pose(self, goal_handle):
         p = goal_handle.request.pose.pose
         x, y, yaw = float(p.position.x), float(p.position.y), quat_to_yaw(p.orientation)
@@ -56,7 +75,7 @@ class PathFollowerMixin:
             self.nav_state = "navigating"
             self.goal_cancel_ev.clear()
             done_ev, st_holder = threading.Event(), {"st": GoalStatus.STATUS_ABORTED}
-            t = threading.Thread(target=lambda: (st_holder.update({"st": self.execute_path_goal(x, y, yaw=yaw, has_yaw=True, timeout_s=180.0)}), done_ev.set()), daemon=True)
+            t = threading.Thread(target=self._nav_goal_worker, args=(x, y, yaw, st_holder, done_ev), daemon=True)
             self.goal_thread = t
             t.start()
             self._wait_nav_goal_thread(goal_handle, x, y, done_ev)
@@ -274,7 +293,7 @@ class PathFollowerMixin:
 
     def _launch_goal_thread(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
         def runner():
-            st = self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen)
+            st = self._run_goal_safe(lambda: self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen))
             if int(getattr(self, "_goal_gen", 0)) != gen:
                 return
             self.active_nav_path = []
