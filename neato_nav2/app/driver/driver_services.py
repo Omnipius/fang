@@ -31,8 +31,23 @@ class DriverServicesMixin:
         self.raw_fuel_pct, self.fuel_valid = raw_fuel, True
         self.fuel_pct = calibrate_battery_pct(raw_fuel)
 
+    @staticmethod
+    def _fuel_value_valid(raw_fuel: float) -> bool:
+        return math.isfinite(raw_fuel) and 0.0 < raw_fuel <= 100.0
+
+    def _handle_fuel_drop(self, buf: deque, raw_fuel: float) -> bool:
+        if raw_fuel >= float(getattr(self, "raw_fuel_pct", raw_fuel)) - 12.0:
+            self._fuel_drop_streak = 0
+            return False
+        self._fuel_drop_streak = int(getattr(self, "_fuel_drop_streak", 0)) + 1
+        if self._fuel_drop_streak < 3:
+            return True
+        buf.clear()
+        self._fuel_drop_streak = 0
+        return False
+
     def _record_raw_fuel(self, raw_fuel: float):
-        if not math.isfinite(raw_fuel) or raw_fuel <= 0.0 or raw_fuel > 100.0:
+        if not self._fuel_value_valid(raw_fuel):
             return
         buf = self._get_fuel_samples()
         if not getattr(self, "fuel_valid", False):
@@ -41,12 +56,8 @@ class DriverServicesMixin:
             self._fuel_drop_streak = 0
             self._set_fuel_value(raw_fuel)
             return
-        if raw_fuel < float(getattr(self, "raw_fuel_pct", raw_fuel)) - 12.0:
-            self._fuel_drop_streak = int(getattr(self, "_fuel_drop_streak", 0)) + 1
-            if self._fuel_drop_streak < 3:
-                return
-            buf.clear()
-        self._fuel_drop_streak = 0
+        if self._handle_fuel_drop(buf, raw_fuel):
+            return
         buf.append(raw_fuel)
         ordered = sorted(buf)
         self._set_fuel_value(ordered[len(ordered) // 2] if len(ordered) >= 3 else raw_fuel)
@@ -125,19 +136,19 @@ class DriverServicesMixin:
             raise RuntimeError(self.last_error or "TCP bridge disconnected waiting for initial scan")
         return int(getattr(self, "_last_scan_seq", 0)) > pre_auto_scan_seq and self.valid_rays >= 50
 
-    def _seed_engage_pose(self, saved_last_amcl, got_fresh_scan: bool = False, relocalize: bool = False):
-        if self.ext_pwr == 1:
-            lx_off, ly_off = self._laser_offset()
-            dth = float(getattr(self, "dock_staging_yaw", 0.0))
-            ca, sa = math.cos(dth), math.sin(dth)
-            self._set_map_pose(-(ca * lx_off - sa * ly_off), -(sa * lx_off + ca * ly_off), dth)
-            return
+    def _set_docked_seed_pose(self):
+        lx_off, ly_off = self._laser_offset()
+        dth = float(getattr(self, "dock_staging_yaw", 0.0))
+        ca, sa = math.cos(dth), math.sin(dth)
+        self._set_map_pose(-(ca * lx_off - sa * ly_off), -(sa * lx_off + ca * ly_off), dth)
+
+    def _set_undocked_seed_pose(self, saved_last_amcl):
         if saved_last_amcl and math.hypot(saved_last_amcl[0], saved_last_amcl[1]) > 0.6:
             self._set_map_pose(float(saved_last_amcl[0]), float(saved_last_amcl[1]), float(saved_last_amcl[2]))
         else:
             self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)
-        if not relocalize:
-            return
+
+    def _relocalize_engage_pose(self, got_fresh_scan: bool):
         if not got_fresh_scan:
             self.get_logger().warning("[ENGAGE] No fresh post-#AUTO ON scan received; skipping initial relocalization")
             return
@@ -145,6 +156,14 @@ class DriverServicesMixin:
         loc_err = float(r_loc.get("new_err", r_loc.get("cur_err", 9.9))) if isinstance(r_loc, dict) else 9.9
         if loc_err > 0.065:
             self._auto_relocalize_if_drifted(force_global=True)
+
+    def _seed_engage_pose(self, saved_last_amcl, got_fresh_scan: bool = False, relocalize: bool = False):
+        if self.ext_pwr == 1:
+            self._set_docked_seed_pose()
+            return
+        self._set_undocked_seed_pose(saved_last_amcl)
+        if relocalize:
+            self._relocalize_engage_pose(got_fresh_scan)
 
     def _capture_dock_calib_if_docked(self, got_fresh: bool):
         if getattr(self, "parallel_slam", False) and got_fresh and (self.ext_pwr == 1 or self.vext_v >= 10.0) and getattr(self, "dock_calib_ranges", None) is None:

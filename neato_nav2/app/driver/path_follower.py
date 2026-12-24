@@ -188,6 +188,15 @@ class PathFollowerMixin:
         if ps["pts"] and (now - ps["last_replan_ts"] > 2.0) and dist_goal > 0.25:
             self._maybe_rejoin_ideal_line(ps, now)
 
+    def _step_path_checks(self, ps: dict, now: float, dist_goal: float, abort_check):
+        if self._update_progress_reset(ps, dist_goal, now):
+            return self._handle_goal_stall(ps, dist_goal, abort_check), True
+        if self._drift_pause_due(ps, now):
+            return self._handle_goal_drift_pause(ps, now, abort_check), True
+        if self._drift_abort_due(ps):
+            return self._abort_unrecoverable_drift(ps)
+        return None, False
+
     def _step_path_loop(self, ps: dict, abort_check):
         now_m = time.monotonic()
         self._maybe_send_roam_check(ps, now_m)
@@ -195,12 +204,9 @@ class PathFollowerMixin:
         if handled:
             return st, True
         now, dist_goal = time.monotonic(), math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
-        if self._update_progress_reset(ps, dist_goal, now):
-            return self._handle_goal_stall(ps, dist_goal, abort_check), True
-        if self._drift_pause_due(ps, now):
-            return self._handle_goal_drift_pause(ps, now, abort_check), True
-        if self._drift_abort_due(ps):
-            return self._abort_unrecoverable_drift(ps)
+        st, handled = self._step_path_checks(ps, now, dist_goal, abort_check)
+        if handled:
+            return st, True
         if self._proactive_check_due(ps, dist_goal, now):
             st, cont = self._proactive_replan_if_blocked(ps, now, abort_check)
             return (st, True) if (st is not None or cont) else (None, False)
@@ -269,23 +275,32 @@ class PathFollowerMixin:
     def _to_line_start_xy(line_start):
         return (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
 
+    def _goal_conn_ready(self) -> bool:
+        return bool(self.engaged and self.auto_mode and self.sock)
+
+    def _prepare_goal_path(self, x: float, y: float, yaw: float, allow_goal_nudge: bool, line_start, via_points, goal_gen):
+        ls_xy = self._to_line_start_xy(line_start)
+        pts, pts_is_ideal = self._plan_initial_goal_pts(x, y, yaw, allow_goal_nudge, ls_xy, via_points)
+        if self._goal_aborted_or_stale(goal_gen):
+            return ls_xy, [], pts_is_ideal, GoalStatus.STATUS_CANCELED
+        if not pts:
+            self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"
+            self.get_logger().warning(self.last_error)
+            return ls_xy, [], pts_is_ideal, GoalStatus.STATUS_ABORTED
+        return ls_xy, pts, pts_is_ideal, None
+
     def execute_path_goal(
         self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False,
         timeout_s: float = 120.0, allow_goal_nudge: bool = True,
         line_start: list = None, via_points: list = None, mid_goal: bool = False, goal_gen: int = None,
     ) -> int:
-        if not (self.engaged and self.auto_mode and self.sock):
+        if not self._goal_conn_ready():
             return GoalStatus.STATUS_ABORTED
         self.last_error, self._edge_hold_next_m = "", 0.0
         self._clear_goal_events((self.goal_cancel_ev, self.reached_ev, self.bumper_ev, self.obstacle_ev, self.snag_ev, self.stalled_ev))
-        ls_xy = self._to_line_start_xy(line_start)
-        pts, pts_is_ideal = self._plan_initial_goal_pts(x, y, yaw, allow_goal_nudge, ls_xy, via_points)
-        if self._goal_aborted_or_stale(goal_gen):
-            return GoalStatus.STATUS_CANCELED
-        if not pts:
-            self.last_error = f"ComputePathToPose found no path to ({x:.2f}, {y:.2f}) after recovery"
-            self.get_logger().warning(self.last_error)
-            return GoalStatus.STATUS_ABORTED
+        ls_xy, pts, pts_is_ideal, early_st = self._prepare_goal_path(x, y, yaw, allow_goal_nudge, line_start, via_points, goal_gen)
+        if early_st is not None:
+            return early_st
         self._clear_goal_events((self.stalled_ev, self.bumper_ev, self.obstacle_ev))
         self._send_goal_path(pts, yaw, has_yaw, mid_goal)
         ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal=mid_goal)

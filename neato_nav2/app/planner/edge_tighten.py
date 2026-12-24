@@ -118,15 +118,26 @@ def simplify_preserving_ortho(merged: list, eps: float, min_ortho_cells: float) 
     return _simplify_pinned_ring(merged[first:] + merged[:first], pinned[first:] + pinned[:first], eps)
 
 
+def _in_bounds_on_mask(mask: np.ndarray, pt, h: int, w: int) -> bool:
+    cr, cc = int(round(pt[0])), int(round(pt[1]))
+    return 0 <= cr < h and 0 <= cc < w and bool(mask[cr, cc])
+
+
+def _elbow_clear(edge_mask: np.ndarray, a, b, cand, h: int, w: int) -> bool:
+    return (
+        _in_bounds_on_mask(edge_mask, cand, h, w)
+        and _line_clear_on_mask(edge_mask, a, cand)
+        and _line_clear_on_mask(edge_mask, cand, b)
+    )
+
+
 def _pick_clear_elbow(a, b, p_prev, edge_mask: np.ndarray):
     in_horiz = abs(a[1] - p_prev[1]) >= abs(a[0] - p_prev[0])
     cands = ((a[0], b[1]), (b[0], a[1])) if in_horiz else ((b[0], a[1]), (a[0], b[1]))
     h, w = edge_mask.shape
     for cand in cands:
-        cr, cc = int(round(cand[0])), int(round(cand[1]))
-        if 0 <= cr < h and 0 <= cc < w and edge_mask[cr, cc]:
-            if _line_clear_on_mask(edge_mask, a, cand) and _line_clear_on_mask(edge_mask, cand, b):
-                return (round(cand[0], 3), round(cand[1], 3))
+        if _elbow_clear(edge_mask, a, b, cand, h, w):
+            return (round(cand[0], 3), round(cand[1], 3))
     return None
 
 
@@ -235,10 +246,19 @@ def _snip_pinched_leg_loops(
     return pts
 
 
+def _shortcut_gain_if_ok(p0, p1, sd: float, res: float, best_gain: float, edge_mask: np.ndarray):
+    dr_s, dc_s = abs(p1[0] - p0[0]) * res, abs(p1[1] - p0[1]) * res
+    l_sc = math.hypot(dr_s, dc_s)
+    if l_sc > 0.14 and min(dr_s, dc_s) > 0.045:
+        return None
+    gain = sd * res - l_sc
+    if gain > best_gain + 0.02 and _line_clear_on_mask(edge_mask, p0, p1):
+        return gain
+    return None
+
+
 def _find_best_shortcut_at(pts: list, can_skip: list, i: int, edge_mask: np.ndarray, res: float, best_gain: float):
-    n = len(pts)
-    det = 0.0
-    best_span = None
+    n, det, best_span = len(pts), 0.0, None
     for step in range(2, min(n - 1, 24)):
         pk, ck = (i + step - 1) % n, (i + step) % n
         if not can_skip[pk]:
@@ -247,13 +267,9 @@ def _find_best_shortcut_at(pts: list, can_skip: list, i: int, edge_mask: np.ndar
         sd = det + math.hypot(pts[ck][0] - pts[pk][0], pts[ck][1] - pts[pk][1])
         if sd * res > 3.2:
             break
-        dr_s, dc_s = abs(pts[ck][0] - pts[i][0]) * res, abs(pts[ck][1] - pts[i][1]) * res
-        l_sc = math.hypot(dr_s, dc_s)
-        if l_sc > 0.14 and min(dr_s, dc_s) > 0.045:
-            continue
-        gain = sd * res - l_sc
-        if gain > best_gain + 0.02 and _line_clear_on_mask(edge_mask, pts[i], pts[ck]):
-            best_gain, best_span = gain, (i, step)
+        cand_gain = _shortcut_gain_if_ok(pts[i], pts[ck], sd, res, best_gain, edge_mask)
+        if cand_gain is not None:
+            best_gain, best_span = cand_gain, (i, step)
     return best_gain, best_span
 
 

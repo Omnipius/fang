@@ -23,14 +23,23 @@ from furniture_island_match import (  # noqa: F401
 from grid_ops import area_cells_for_m2, cells_for_m, dilate_8
 
 
+def _unk_nbr_valid(unknown: np.ndarray, ext_unk: np.ndarray, nr: int, nc: int, h: int, w: int) -> bool:
+    return 0 <= nr < h and 0 <= nc < w and bool(unknown[nr, nc]) and not bool(ext_unk[nr, nc])
+
+
+def _enqueue_unk_nbrs(unknown: np.ndarray, ext_unk: np.ndarray, q: deque, cr: int, cc: int, h: int, w: int):
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        nr, nc = cr + dr, cc + dc
+        if _unk_nbr_valid(unknown, ext_unk, nr, nc, h, w):
+            ext_unk[nr, nc] = True
+            q.append((nr, nc))
+
+
 def _flood_exterior_unknown(unknown: np.ndarray) -> np.ndarray:
     """Flood-fill unknown cells connected to the map border."""
     h, w = unknown.shape
     border = np.zeros((h, w), dtype=bool)
-    border[0, :] = True
-    border[-1, :] = True
-    border[:, 0] = True
-    border[:, -1] = True
+    border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
     ext_unk = np.zeros((h, w), dtype=bool)
     sy, sx = np.nonzero(unknown & border)
     if sy.size == 0:
@@ -39,11 +48,7 @@ def _flood_exterior_unknown(unknown: np.ndarray) -> np.ndarray:
     ext_unk[sy, sx] = True
     while q:
         cr, cc = q.popleft()
-        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nr, nc = cr + dr, cc + dc
-            if 0 <= nr < h and 0 <= nc < w and unknown[nr, nc] and not ext_unk[nr, nc]:
-                ext_unk[nr, nc] = True
-                q.append((nr, nc))
+        _enqueue_unk_nbrs(unknown, ext_unk, q, cr, cc, h, w)
     return ext_unk
 
 
@@ -222,23 +227,32 @@ def _paint_lidar_new_bnds(occ, free, arr, shifted_entries: list):
             arr[br[inb], bc[inb]] = 0
 
 
-def apply_locked_islands_to_lidar_smap(base_lidar_smap: dict, locked_islands: dict, dist_fn, protect_mask: np.ndarray = None) -> tuple:
-    """Overlay confirmed shifted furniture landmarks onto a copy of the LIDAR localization map."""
-    lsig = locked_shift_sig(locked_islands)
-    if not lsig:
-        return base_lidar_smap, ()
+def _copy_lidar_smap_arrays(base_lidar_smap: dict, protect_mask: np.ndarray) -> tuple:
     occ, free = base_lidar_smap["occ"].copy(), base_lidar_smap["free"].copy()
     arr = base_lidar_smap["arr"].copy() if base_lidar_smap.get("arr") is not None else None
     pm = protect_mask if (protect_mask is not None and protect_mask.shape == occ.shape) else None
-    shifted_entries = [e for e in locked_islands.values() if e.get("shifted")]
-    _clear_lidar_old_cells(occ, free, arr, shifted_entries, pm)
-    _paint_lidar_new_bnds(occ, free, arr, shifted_entries)
+    return occ, free, arr, pm
+
+
+def _assemble_lidar_smap(base_lidar_smap: dict, occ, free, arr, dist_fn) -> dict:
     out = dict(base_lidar_smap)
     out["occ"], out["free"] = occ, free
     if arr is not None:
         out["arr"] = arr
     out["dist_map"] = dist_fn(occ, float(base_lidar_smap["res"]))
-    return out, lsig
+    return out
+
+
+def apply_locked_islands_to_lidar_smap(base_lidar_smap: dict, locked_islands: dict, dist_fn, protect_mask: np.ndarray = None) -> tuple:
+    """Overlay confirmed shifted furniture landmarks onto a copy of the LIDAR localization map."""
+    lsig = locked_shift_sig(locked_islands)
+    if not lsig:
+        return base_lidar_smap, ()
+    occ, free, arr, pm = _copy_lidar_smap_arrays(base_lidar_smap, protect_mask)
+    shifted_entries = [e for e in locked_islands.values() if e.get("shifted")]
+    _clear_lidar_old_cells(occ, free, arr, shifted_entries, pm)
+    _paint_lidar_new_bnds(occ, free, arr, shifted_entries)
+    return _assemble_lidar_smap(base_lidar_smap, occ, free, arr, dist_fn), lsig
 
 
 def _apply_shifted_and_free(out_arr, shifted, clr_val, free_int, protected):

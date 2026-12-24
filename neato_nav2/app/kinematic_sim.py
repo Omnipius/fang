@@ -79,39 +79,38 @@ class _KinematicRunner:
         self.th = _wrap_angle(float(th))
         self.sim_path.append([round(self.x, 3), round(self.y, 3), 0])
 
+    def _should_log_collision(self) -> bool:
+        if self._last_col_xy is None or (self.t_s - self._last_col_t) > 3.0:
+            return True
+        return math.hypot(self.x - self._last_col_xy[0], self.y - self._last_col_xy[1]) > 0.20
+
+    def _maybe_record_collision(self, clr: float, phase: str, zid: str):
+        if clr >= -0.015 or not self._should_log_collision():
+            return
+        self.collisions.append({
+            "x": round(self.x, 3),
+            "y": round(self.y, 3),
+            "yaw_deg": round(math.degrees(self.th), 1),
+            "clearance_cm": round(clr * 100.0, 1),
+            "phase": phase,
+            "zone_id": zid,
+        })
+        self._last_col_xy = (self.x, self.y)
+        self._last_col_t = self.t_s
+
+    def _append_sim_path(self, active_clean: bool):
+        if not self.sim_path or math.hypot(self.x - self.sim_path[-1][0], self.y - self.sim_path[-1][1]) >= 0.05:
+            self.sim_path.append([round(self.x, 3), round(self.y, 3), 1 if active_clean else 0])
+
     def _record_step(self, phase: str, zid: str, planned_seg: tuple, active_clean: bool):
         dev = _point_to_seg_dist(self.x, self.y, planned_seg[0], planned_seg[1], planned_seg[2], planned_seg[3])
         self.samples.append((self.x, self.y, dev * 100.0, phase, zid))
         clr = d_shape_min_clearance_m(
-            self.x,
-            self.y,
-            self.th,
-            self.obs_dist_m,
-            self.res,
-            self.ox,
-            self.oy,
-            self.h,
-            self.w,
-            self.d_front_x,
-            self.d_half_w,
-            self.d_rear_r,
+            self.x, self.y, self.th, self.obs_dist_m, self.res, self.ox, self.oy,
+            self.h, self.w, self.d_front_x, self.d_half_w, self.d_rear_r,
         )
-        if clr < -0.015:
-            far_enough = self._last_col_xy is None or math.hypot(self.x - self._last_col_xy[0], self.y - self._last_col_xy[1]) > 0.20
-            if far_enough or (self.t_s - self._last_col_t) > 3.0:
-                self.collisions.append({
-                    "x": round(self.x, 3),
-                    "y": round(self.y, 3),
-                    "yaw_deg": round(math.degrees(self.th), 1),
-                    "clearance_cm": round(clr * 100.0, 1),
-                    "phase": phase,
-                    "zone_id": zid,
-                })
-                self._last_col_xy = (self.x, self.y)
-                self._last_col_t = self.t_s
-        flag = 1 if active_clean else 0
-        if not self.sim_path or math.hypot(self.x - self.sim_path[-1][0], self.y - self.sim_path[-1][1]) >= 0.05:
-            self.sim_path.append([round(self.x, 3), round(self.y, 3), flag])
+        self._maybe_record_collision(clr, phase, zid)
+        self._append_sim_path(active_clean)
 
     def _step_dynamics(self, vt: float, wt: float, dt: float = 0.10):
         max_dv = 0.14 * dt
@@ -267,28 +266,38 @@ def _run_edge_loop(runner: _KinematicRunner, maps: dict, loop_wps: list, zid: st
             prev_xy = (wx, wy)
 
 
+def _needs_stripe_transit(runner: _KinematicRunner, maps: dict, wx: float, wy: float) -> bool:
+    if math.hypot(wx - runner.x, wy - runner.y) <= 0.45:
+        return False
+    h, res, ox, oy = maps["h"], maps["res"], maps["ox"], maps["oy"]
+    r0, c0 = (h - 1) - (runner.y - oy) / res, (runner.x - ox) / res
+    r1, c1 = (h - 1) - (wy - oy) / res, (wx - ox) / res
+    return not _line_clear_on_mask(maps["safe_cells"], (r0, c0), (r1, c1))
+
+
+def _advance_stripe_wp(runner: _KinematicRunner, maps: dict, prev_xy: tuple, sw: dict, zid: str) -> tuple:
+    if str(sw.get("action") or "drive") == "rotate":
+        runner.rotate_to(
+            float(sw["yaw"]), str(sw.get("phase") or "stripe_turn"), zid,
+            (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]), active_clean=True,
+        )
+        return prev_xy
+    wx, wy = float(sw["x"]), float(sw["y"])
+    if _needs_stripe_transit(runner, maps, wx, wy):
+        transit_between(runner, maps, wx, wy, zid)
+    else:
+        runner.follow_polyline([prev_xy, (wx, wy)], "clean", "stripe", zid, (prev_xy[0], prev_xy[1], wx, wy), active_clean=True)
+    return (wx, wy)
+
+
 def _run_zone_stripes(runner: _KinematicRunner, maps: dict, stripes: list, zid: str):
     if not stripes:
         return
-    h, res, ox, oy, safe_cells = maps["h"], maps["res"], maps["ox"], maps["oy"], maps["safe_cells"]
     sw0 = stripes[0]
     transit_between(runner, maps, float(sw0["x"]), float(sw0["y"]), zid)
     prev_xy = (float(sw0["x"]), float(sw0["y"]))
     for sw in stripes[1:]:
-        if str(sw.get("action") or "drive") == "rotate":
-            runner.rotate_to(
-                float(sw["yaw"]), str(sw.get("phase") or "stripe_turn"), zid,
-                (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]), active_clean=True,
-            )
-            continue
-        wx, wy = float(sw["x"]), float(sw["y"])
-        r0, c0 = (h - 1) - (runner.y - oy) / res, (runner.x - ox) / res
-        r1, c1 = (h - 1) - (wy - oy) / res, (wx - ox) / res
-        if math.hypot(wx - runner.x, wy - runner.y) > 0.45 and not _line_clear_on_mask(safe_cells, (r0, c0), (r1, c1)):
-            transit_between(runner, maps, wx, wy, zid)
-        else:
-            runner.follow_polyline([prev_xy, (wx, wy)], "clean", "stripe", zid, (prev_xy[0], prev_xy[1], wx, wy), active_clean=True)
-        prev_xy = (wx, wy)
+        prev_xy = _advance_stripe_wp(runner, maps, prev_xy, sw, zid)
 
 
 def _zone_edge_loops(zp: dict) -> list:

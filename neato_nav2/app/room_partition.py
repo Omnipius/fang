@@ -120,6 +120,14 @@ def _make_legacy_label(z: dict, idx: int, f_rs, f_cs, main_free: np.ndarray, met
     }
 
 
+def _collect_poly_divider_runs(poly: list, main_free: np.ndarray, meta: dict) -> list:
+    runs = []
+    for i in range(len(poly)):
+        p0, p1 = poly[i], poly[(i + 1) % len(poly)]
+        runs.extend(_sample_edge_inside_runs(float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]), main_free, meta))
+    return runs
+
+
 def migrate_legacy_dividers(data: dict, main_free: np.ndarray, meta: dict, slugify_fn):
     """Convert legacy rectangle zones into initial room labels and wall-to-wall dividers once."""
     f_rs, f_cs = np.nonzero(main_free)
@@ -131,9 +139,7 @@ def migrate_legacy_dividers(data: dict, main_free: np.ndarray, meta: dict, slugi
         if len(poly) < 3:
             continue
         labels.append(_make_legacy_label(z, len(labels), f_rs, f_cs, main_free, meta, slugify_fn))
-        for i in range(len(poly)):
-            p0, p1 = poly[i], poly[(i + 1) % len(poly)]
-            raw_segs.extend(_sample_edge_inside_runs(float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]), main_free, meta))
+        raw_segs.extend(_collect_poly_divider_runs(poly, main_free, meta))
     data["room_labels"] = labels
     data["room_dividers"] = [{"id": f"div_{idx + 1}", "points": seg} for idx, seg in enumerate(_dedup_segments(raw_segs))]
 
@@ -267,15 +273,24 @@ def _build_room_objects(label_grid: np.ndarray, large_count: int, meta: dict) ->
     return objs
 
 
+def _label_anchor_eligible(li: int, lbl: dict, used_idx: set):
+    anc = lbl.get("anchor")
+    if li in used_idx or not anc or len(anc) < 2:
+        return None
+    return anc
+
+
+def _anchor_in_mask(anc, mask: np.ndarray, h: int, w: int, ox: float, oy: float, res: float) -> bool:
+    ar, ac = _w2rc(anc[0], anc[1], h, ox, oy, res)
+    return 0 <= ar < h and 0 <= ac < w and bool(mask[ar, ac])
+
+
 def _match_room_label(mask: np.ndarray, existing: list, used_idx: set, meta: dict):
     h, w = mask.shape
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
     for li, lbl in enumerate(existing):
-        anc = lbl.get("anchor")
-        if li in used_idx or not anc or len(anc) < 2:
-            continue
-        ar, ac = _w2rc(anc[0], anc[1], h, ox, oy, res)
-        if 0 <= ar < h and 0 <= ac < w and mask[ar, ac]:
+        anc = _label_anchor_eligible(li, lbl, used_idx)
+        if anc is not None and _anchor_in_mask(anc, mask, h, w, ox, oy, res):
             used_idx.add(li)
             return lbl
     return None

@@ -81,19 +81,23 @@ def _paint_feature_marker(
         rgb[max(0, rr - rad) : min(h, rr + rad + 1), max(0, cc - rad) : min(w, cc + rad + 1)] = color
 
 
+def _meta_origin_xy(meta: dict) -> tuple:
+    orig = meta.get("origin") or [0.0, 0.0]
+    return float(orig[0]), float(orig[1])
+
+
 def _overlay_sensor_markers(
     rgb: np.ndarray, meta: dict, paths: dict = None,
     show_glass: bool = True, show_low: bool = True, show_recessed: bool = True,
 ):
     if not (show_glass or show_low or show_recessed):
         return
-    p = _resolve_paths(paths)
-    feats = load_sensor_features(p["SENSOR_FEATURES_JSON"])
+    feats = load_sensor_features(_resolve_paths(paths)["SENSOR_FEATURES_JSON"])
     if not feats:
         return
     h, w = rgb.shape[:2]
     res = float(meta.get("resolution", 0.05))
-    ox, oy = float((meta.get("origin") or [0.0, 0.0])[0]), float((meta.get("origin") or [0.0, 0.0])[1])
+    ox, oy = _meta_origin_xy(meta)
     for f in feats:
         _paint_feature_marker(rgb, f, h, w, res, ox, oy, show_glass, show_low, show_recessed)
 
@@ -211,6 +215,11 @@ def _ir_only_mask(agrees, lidar_occ, has_ref: bool):
     return agrees & (~lidar_occ) if (has_ref and lidar_occ is not None) else agrees
 
 
+def _paint_ir_both(rgb: np.ndarray, agrees, lidar_occ, show_both: bool):
+    if show_both and lidar_occ is not None:
+        rgb[agrees & lidar_occ] = (109, 40, 217)
+
+
 def _overlay_ir_agreement(
     rgb: np.ndarray, ir_arr, lidar_occ,
     show_both: bool = True, show_only: bool = True, has_lidar_ref: bool = True,
@@ -218,8 +227,7 @@ def _overlay_ir_agreement(
     if ir_arr is None or not (show_both or show_only):
         return
     agrees = ir_arr == IR_AGREES
-    if show_both and lidar_occ is not None:
-        rgb[agrees & lidar_occ] = (109, 40, 217)
+    _paint_ir_both(rgb, agrees, lidar_occ, show_both)
     if show_only:
         rgb[_ir_only_mask(agrees, lidar_occ, has_lidar_ref or show_both)] = (219, 39, 119)
 

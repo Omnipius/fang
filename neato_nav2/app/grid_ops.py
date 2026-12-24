@@ -261,6 +261,16 @@ def _targets_reachable_in_mask(mask_2d: np.ndarray, targets) -> bool:
     return any(0 <= tr < h and 0 <= tc < w and mask_2d[tr, tc] for tr, tc in targets)
 
 
+def _cs_dijkstra_min(graph, best_seeds: dict, h: int, w: int) -> np.ndarray:
+    indices = list(best_seeds.keys())
+    offsets = np.array([best_seeds[i] for i in indices], dtype=np.float64)
+    if len(indices) == 1:
+        d = _cs_dijkstra(graph, directed=False, indices=indices[0])
+        return (d + offsets[0] if abs(offsets[0]) > 1e-12 else d).reshape(h, w).copy()
+    dm = _cs_dijkstra(graph, directed=False, indices=indices)
+    return np.min(dm + offsets[:, None], axis=0).reshape(h, w).copy()
+
+
 def _flat_dijkstra_8(mask_2d: np.ndarray, seeds: list, targets: set = None) -> np.ndarray:
     """Fast 8-connected Dijkstra on a 2D bool mask (scipy C csgraph when available)."""
     if _cs_dijkstra is None or _coo_matrix is None:
@@ -269,14 +279,7 @@ def _flat_dijkstra_8(mask_2d: np.ndarray, seeds: list, targets: set = None) -> n
     best_seeds = _collect_valid_seeds(mask_2d, seeds)
     if not best_seeds or not _targets_reachable_in_mask(mask_2d, targets):
         return np.full((h, w), np.inf, dtype=np.float64)
-    graph = _cached_8conn_csgraph(mask_2d)
-    indices = list(best_seeds.keys())
-    offsets = np.array([best_seeds[i] for i in indices], dtype=np.float64)
-    if len(indices) == 1:
-        d = _cs_dijkstra(graph, directed=False, indices=indices[0])
-        return (d + offsets[0] if abs(offsets[0]) > 1e-12 else d).reshape(h, w).copy()
-    dm = _cs_dijkstra(graph, directed=False, indices=indices)
-    return np.min(dm + offsets[:, None], axis=0).reshape(h, w).copy()
+    return _cs_dijkstra_min(_cached_8conn_csgraph(mask_2d), best_seeds, h, w)
 
 
 def _relax_flat_nbrs(m: bytearray, dist: list, pq: list, idx: int, d: float, nbrs: tuple, heappush) -> None:
@@ -327,15 +330,18 @@ def _seed_coarse_from_fine(sub_mask: np.ndarray, cmask: np.ndarray, s_local: tup
     return [(val, kr, kc) for (kr, kc), val in found.items()]
 
 
+def _target_in_mask(sub_mask: np.ndarray, tr: int, tc: int, sh: int, sw: int) -> bool:
+    return 0 <= tr < sh and 0 <= tc < sw and bool(sub_mask[tr, tc])
+
+
 def _coarse_targets_for(sub_mask: np.ndarray, cmask: np.ndarray, local_targets, k: int):
     if not local_targets:
         return None
     sh, sw = sub_mask.shape
     out = set()
     for tr, tc in local_targets:
-        if 0 <= tr < sh and 0 <= tc < sw and sub_mask[tr, tc]:
-            for _d, kr, kc in _seed_coarse_from_fine(sub_mask, cmask, (tr, tc), k):
-                out.add((kr, kc))
+        if _target_in_mask(sub_mask, tr, tc, sh, sw):
+            out.update((kr, kc) for _d, kr, kc in _seed_coarse_from_fine(sub_mask, cmask, (tr, tc), k))
     return out or None
 
 

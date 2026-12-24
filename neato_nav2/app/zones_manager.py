@@ -98,18 +98,19 @@ class ZonesManager:
             idx += 1
         return f"{base}_{idx}"
 
+    @staticmethod
+    def _parse_poly_vertex(pt) -> list:
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            raise ValueError("Each polygon vertex must be [x, y]")
+        x, y = float(pt[0]), float(pt[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("Polygon vertices must be finite numbers")
+        return [round(x, 3), round(y, 3)]
+
     def _clean_polygon(self, poly) -> list:
         if not isinstance(poly, list) or len(poly) < 3:
             raise ValueError("Polygon must have at least 3 [x, y] vertices")
-        cleaned = []
-        for pt in poly:
-            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-                raise ValueError("Each polygon vertex must be [x, y]")
-            x, y = float(pt[0]), float(pt[1])
-            if not (math.isfinite(x) and math.isfinite(y)):
-                raise ValueError("Polygon vertices must be finite numbers")
-            cleaned.append([round(x, 3), round(y, 3)])
-        return cleaned
+        return [self._parse_poly_vertex(pt) for pt in poly]
 
     def _clean_divider_points(self, points) -> list:
         if not isinstance(points, list) or len(points) < 2:
@@ -178,26 +179,28 @@ class ZonesManager:
     def delete_brush_off(self, zone_id: str) -> bool:
         return self._delete_poly_zone("brush_off_zones", zone_id)
 
+    def _replace_cleaning_zone_locked(self, existing: list, zid: str, entry: dict):
+        for i, z in enumerate(existing):
+            if z["id"] == zid:
+                existing[i] = entry
+                self._save_locked()
+                return copy.deepcopy(entry)
+        return None
+
     def upsert_cleaning_zone(self, zone: dict) -> dict:
         with self.lock:
             name = (zone.get("name") or "Zone").strip()
             poly = self._clean_polygon(zone.get("polygon"))
             existing = self.data["cleaning_zones"]
             color = zone.get("color") or ROOM_PALETTE[len(existing) % len(ROOM_PALETTE)]
-            zid = (zone.get("id") or "").strip()
-            if zid:
-                for i, z in enumerate(existing):
-                    if z["id"] == zid:
-                        updated = {"id": zid, "name": name, "color": color, "polygon": poly}
-                        existing[i] = updated
-                        self._save_locked()
-                        return copy.deepcopy(updated)
-            else:
-                zid = self._unique_id(_slugify(name, "zone"), {z["id"] for z in existing})
-            created = {"id": zid, "name": name, "color": color, "polygon": poly}
-            existing.append(created)
+            zid = (zone.get("id") or "").strip() or self._unique_id(_slugify(name, "zone"), {z["id"] for z in existing})
+            entry = {"id": zid, "name": name, "color": color, "polygon": poly}
+            replaced = self._replace_cleaning_zone_locked(existing, zid, entry)
+            if replaced is not None:
+                return replaced
+            existing.append(entry)
             self._save_locked()
-            return copy.deepcopy(created)
+            return copy.deepcopy(entry)
 
     def delete_cleaning_zone(self, zone_id: str) -> bool:
         with self.lock:

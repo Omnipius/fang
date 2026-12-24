@@ -27,11 +27,16 @@ def _quad_corner_from_uv(cx: float, cy: float, a: float, b: float, ux: float, uy
     return (cy + su * a * uy + sv * b * vy, cx + su * a * ux + sv * b * vx)
 
 
-def _build_rect4_corners(pts: list, ux: float, uy: float):
+def _project_rect_uv(pts: list, ux: float, uy: float) -> tuple:
     vx, vy = -uy, ux
     cy, cx = sum(p["y"] for p in pts) / 4.0, sum(p["x"] for p in pts) / 4.0
     us = [(p["x"] - cx) * ux + (p["y"] - cy) * uy for p in pts]
     vs = [(p["x"] - cx) * vx + (p["y"] - cy) * vy for p in pts]
+    return cx, cy, vx, vy, us, vs
+
+
+def _build_rect4_corners(pts: list, ux: float, uy: float):
+    cx, cy, vx, vy, us, vs = _project_rect_uv(pts, ux, uy)
     a, b = sum(abs(u) for u in us) / 4.0, sum(abs(v) for v in vs) / 4.0
     corners = [_quad_corner_from_uv(cx, cy, a, b, ux, uy, vx, vy, u, v) for u, v in zip(us, vs)]
     return corners, a, b
@@ -276,6 +281,13 @@ def wall_dist_8(nav_free: np.ndarray, min_proj: int) -> np.ndarray:
     return dist
 
 
+def _append_l_corners_for(ba: tuple, rest: list, matched: list, added: list, nodes: list, used: set, nav_free: np.ndarray, res: float):
+    for other in rest:
+        item = _try_make_l_corner(ba, _bbox_from_corners(other[7]), matched, added, nodes, used, nav_free, res)
+        if item is not None:
+            added.append(item)
+
+
 def detect_l_corner_sections(matched: list, nodes: list, used: set, nav_free: np.ndarray, res: float) -> list:
     """Complete modular L-corner sections (e.g., corner couch unit) backed by sensor hits."""
     eff_res = max(0.01, float(res))
@@ -284,9 +296,5 @@ def detect_l_corner_sections(matched: list, nodes: list, used: set, nav_free: np
         return []
     added = []
     for i in range(len(large)):
-        ba = _bbox_from_corners(large[i][7])
-        for j in range(i + 1, len(large)):
-            item = _try_make_l_corner(ba, _bbox_from_corners(large[j][7]), matched, added, nodes, used, nav_free, eff_res)
-            if item is not None:
-                added.append(item)
+        _append_l_corners_for(_bbox_from_corners(large[i][7]), large[i + 1 :], matched, added, nodes, used, nav_free, eff_res)
     return added

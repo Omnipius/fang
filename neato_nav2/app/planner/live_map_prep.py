@@ -23,6 +23,18 @@ from planner.grid_routing import (
 from planner.pocket_planner import _collect_8conn_comp
 
 
+def _rad_nbr_valid(mask: np.ndarray, vis: np.ndarray, cr: int, cc: int, nr: int, nc: int) -> bool:
+    return (nr != cr or nc != cc) and bool(mask[nr, nc]) and not bool(vis[nr, nc])
+
+
+def _enqueue_rad_nbrs(mask: np.ndarray, vis: np.ndarray, q: deque, cr: int, cc: int, rad: int, h: int, w: int):
+    for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
+        for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
+            if _rad_nbr_valid(mask, vis, cr, cc, nr, nc):
+                vis[nr, nc] = True
+                q.append((nr, nc))
+
+
 def _collect_comp_radius(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, rad: int = 2) -> list:
     h, w = mask.shape
     comp, q = [], deque([(r0, c0)])
@@ -30,11 +42,7 @@ def _collect_comp_radius(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int, ra
     while q:
         cr, cc = q.popleft()
         comp.append((cr, cc))
-        for nr in range(max(0, cr - rad), min(h, cr + rad + 1)):
-            for nc in range(max(0, cc - rad), min(w, cc + rad + 1)):
-                if (nr != cr or nc != cc) and mask[nr, nc] and not vis[nr, nc]:
-                    vis[nr, nc] = True
-                    q.append((nr, nc))
+        _enqueue_rad_nbrs(mask, vis, q, cr, cc, rad, h, w)
     return comp
 
 
@@ -163,17 +171,25 @@ def _seed_zone_alcoves(expandable: np.ndarray, zone_pool: list, owner: np.ndarra
     return q_alc
 
 
+def _can_claim_alcove(expandable: np.ndarray, owner: np.ndarray, nr: int, nc: int, h: int, w: int) -> bool:
+    return 0 <= nr < h and 0 <= nc < w and bool(expandable[nr, nc]) and owner[nr, nc] < 0
+
+
+def _enqueue_alcove_nbrs(expandable: np.ndarray, owner: np.ndarray, q_alc: deque, cr: int, cc: int, depth: int, h: int, w: int):
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        nr, nc = cr + dr, cc + dc
+        if _can_claim_alcove(expandable, owner, nr, nc, h, w):
+            owner[nr, nc] = owner[cr, cc]
+            q_alc.append((nr, nc, depth + 1))
+
+
 def _propagate_alcoves(expandable: np.ndarray, owner: np.ndarray, q_alc: deque, max_depth: int = 60):
     h, w = expandable.shape
     while q_alc:
         cr, cc, depth = q_alc.popleft()
         if depth >= max_depth:
             continue
-        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nr, nc = cr + dr, cc + dc
-            if 0 <= nr < h and 0 <= nc < w and expandable[nr, nc] and owner[nr, nc] < 0:
-                owner[nr, nc] = owner[cr, cc]
-                q_alc.append((nr, nc, depth + 1))
+        _enqueue_alcove_nbrs(expandable, owner, q_alc, cr, cc, depth, h, w)
 
 
 def _expand_alcoves_by_zone(expandable: np.ndarray, zone_pool: list, w: int, h: int, res: float, ox: float, oy: float) -> dict:

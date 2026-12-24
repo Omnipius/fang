@@ -106,19 +106,29 @@ def try_local_edge_replan(runner, rs: dict, ring: list, ei: int, z_idx: int, zon
     return new_ring
 
 
-def _apply_local_fl_patch(runner, rs: dict, zp: dict, fl: list, w_idx: int, fl_idx: int, z_idx: int, new_fl: list, active_floops):
-    fl[w_idx:] = new_fl[w_idx:]
+def _resolve_updated_floops(zp: dict, fl: list, fl_idx: int, active_floops) -> list:
     floops = active_floops if isinstance(active_floops, list) else list(zp.get("furniture_edge_waypoints") or [])
     if 0 <= fl_idx < len(floops):
         floops[fl_idx] = list(fl)
+    return floops
+
+
+def _set_local_fl_total(runner, rs: dict, z_idx: int, rem_floops: list, stripes: list):
+    with runner.lock:
+        rs["total_steps"] = runner.wp_total = runner._recompute_total_steps(
+            rs["step_done"], rs["zone_plans"], z_idx, floops=rem_floops, stripes=stripes
+        )
+
+
+def _apply_local_fl_patch(runner, rs: dict, zp: dict, fl: list, w_idx: int, fl_idx: int, z_idx: int, new_fl: list, active_floops):
+    fl[w_idx:] = new_fl[w_idx:]
+    floops = _resolve_updated_floops(zp, fl, fl_idx, active_floops)
     zp["furniture_edge_waypoints"] = list(floops)
     zid, stripes = zp.get("zone_id", ""), zp.get("stripe_waypoints") or []
     kept_edge = [s for s in (zp.get("_segments") or []) if not runner._is_non_edge_seg(s)]
     zp["_segments"] = kept_edge + _segs_from_wps(floops, "furniture", zid) + _segs_from_wps([stripes], "stripe", zid)
     runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp)
-    rem_floops = [fl[w_idx:]] + list(floops[fl_idx + 1 :])
-    with runner.lock:
-        rs["total_steps"] = runner.wp_total = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, floops=rem_floops, stripes=stripes)
+    _set_local_fl_total(runner, rs, z_idx, [fl[w_idx:]] + list(floops[fl_idx + 1 :]), stripes)
 
 
 def try_local_fl_replan(runner, rs: dict, fl: list, w_idx: int, fl_idx: int, z_idx: int, zone_poly, pose_xy: tuple, blocked: bool = True, cur_env: int = 0, guard=None, target_xy=None, active_floops: list = None) -> bool:
@@ -263,6 +273,20 @@ class TransitPreReplanner:
         if sig != ENV_SIG_UNAVAILABLE:
             new_zp["_planned_env_sig"] = sig
 
+    def _current_xy_for_adopt(self, runner) -> tuple:
+        cur_st = runner.mgr.get_live_state().get("status") or {}
+        cp = cur_st.get("amcl") or cur_st.get("odom") or list(self._entry_xy)
+        return (float(cp[0]), float(cp[1]))
+
+    def _commit_adopted_zp(self, runner, rs: dict, z_idx: int, new_zp: dict, new_edge: list, env_ver: int):
+        runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp)
+        with runner.lock:
+            rs["total_steps"] = runner.wp_total = runner._recompute_total_steps(
+                rs["step_done"], rs["zone_plans"], z_idx, rem_edge=len(new_edge),
+                floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"),
+            )
+        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Adopted transit pre-replan for {self._zname} (env_v={env_ver})")
+
     def adopt_if_ready(self, runner, rs: dict, zp: dict, z_idx: int, entry_idx: int, edge_wps: list) -> tuple:
         """On the mission thread, swap in a completed transit pre-replan without blocking the doorway."""
         env_ver, sig, new_zp = self.collect(join_s=0.5)
@@ -270,14 +294,10 @@ class TransitPreReplanner:
         if not new_edge:
             return zp, edge_wps, entry_idx
         self._stamp_adopted_zp(new_zp, env_ver, sig)
-        cur_st = runner.mgr.get_live_state().get("status") or {}
-        cp = cur_st.get("amcl") or cur_st.get("odom") or list(self._entry_xy)
-        new_entry_idx = _nearest_drive_entry(new_edge, (float(cp[0]), float(cp[1])))
+        cp = self._current_xy_for_adopt(runner)
+        new_entry_idx = _nearest_drive_entry(new_edge, cp)
         ent = new_edge[new_entry_idx]
-        if math.hypot(float(ent["x"]) - float(cp[0]), float(ent["y"]) - float(cp[1])) > 0.50:
+        if math.hypot(float(ent["x"]) - cp[0], float(ent["y"]) - cp[1]) > 0.50:
             return zp, edge_wps, entry_idx
-        runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp)
-        with runner.lock:
-            rs["total_steps"] = runner.wp_total = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=len(new_edge), floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"))
-        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Adopted transit pre-replan for {self._zname} (env_v={env_ver})")
+        self._commit_adopted_zp(runner, rs, z_idx, new_zp, new_edge, env_ver)
         return new_zp, new_edge, new_entry_idx

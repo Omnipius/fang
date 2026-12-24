@@ -97,19 +97,32 @@ def _finalize_dock_job(mgr, res: dict, result_holder):
         result_holder.append(res)
 
 
+def _ensure_engaged_for_dock(mgr):
+    if not mgr.is_running() or not mgr.get_live_state(force=True)["status"].get("engaged"):
+        eng = mgr.engage()
+        if not eng.get("success"):
+            return eng
+    return None
+
+
+def _log_dock_result(mgr, context: str, res: dict):
+    if res.get("success"):
+        mgr.logger.info(f"[{context.upper()}] Dock completed: {res.get('message', '')}")
+    else:
+        mgr.logger.warning(f"[{context.upper()}] Dock failed: {res}")
+
+
 def _run_dock_job(mgr, mission, context: str, result_holder: list = None):
     res = {"success": False, "message": "Dock failed"}
     try:
         _wait_idle_for_stop_dock(mgr, mission)
-        if not mgr.is_running() or not mgr.get_live_state(force=True)["status"].get("engaged"):
-            eng = mgr.engage()
-            if not eng.get("success"):
-                res = eng
-                return
+        eng_err = _ensure_engaged_for_dock(mgr)
+        if eng_err is not None:
+            res = eng_err
+            return
         dr = mgr.dock_with_reconnect(context=context)
         res = dr if isinstance(dr, dict) else {"success": bool(dr), "message": str(dr)}
-        log_fn = mgr.logger.info if res.get("success") else mgr.logger.warning
-        log_fn(f"[{context.upper()}] Dock {'completed: ' + str(res.get('message', '')) if res.get('success') else 'failed: ' + str(res)}")
+        _log_dock_result(mgr, context, res)
     except Exception as exc:
         res = {"success": False, "message": f"Dock exception: {exc}"}
         mgr.logger.warning(f"[{context.upper()}] Dock exception: {exc}")
@@ -177,18 +190,26 @@ def _mapping_explore_done(mgr) -> tuple:
     return done, ex.get("state")
 
 
+def _check_nav_idle_timeout(mgr, mission):
+    if mission.get_status()["state"] != "running" and (time.monotonic() - mgr.last_activity_ts) > 120.0:
+        mgr.get_logger().info("Nav2 idle timeout (120s disengaged); returning to standby")
+        mgr.stop_stack()
+
+
+def _check_mapping_idle_done(mgr):
+    done, state = _mapping_explore_done(mgr)
+    if done:
+        mgr.get_logger().info(f"Frontier exploration ended ({state}); refreshing map & returning to standby")
+        mgr.stop_mapping()
+
+
 def _idle_watchdog_tick(mgr, mission):
     if not mgr.is_running() or mgr.get_live_state(force=True)["status"].get("engaged"):
         return
     if mgr.stack_mode == "nav":
-        if mission.get_status()["state"] != "running" and (time.monotonic() - mgr.last_activity_ts) > 120.0:
-            mgr.get_logger().info("Nav2 idle timeout (120s disengaged); returning to standby")
-            mgr.stop_stack()
+        _check_nav_idle_timeout(mgr, mission)
     elif mgr.stack_mode == "mapping":
-        done, state = _mapping_explore_done(mgr)
-        if done:
-            mgr.get_logger().info(f"Frontier exploration ended ({state}); refreshing map & returning to standby")
-            mgr.stop_mapping()
+        _check_mapping_idle_done(mgr)
 
 
 def start_idle_watchdog(mgr, mission):

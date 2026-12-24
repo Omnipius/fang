@@ -225,12 +225,14 @@ class ChamferMatchMixin:
         return cand_x, cand_y, cur_yaw + np.radians(np.arange(-68, 69, 4, dtype=np.float32)), 0.012, 4
 
     @staticmethod
-    def _wide_tier_c_ok(raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, margin, best_blk) -> bool:
-        if raw_cur_err < 0.20 or best_raw >= 0.145 or best_trim >= 0.055:
+    def _wide_tier_c_bounds_ok(raw_cur_err, best_raw, best_trim, margin, best_blk) -> bool:
+        return raw_cur_err >= 0.20 and best_raw < 0.145 and best_trim < 0.055 and best_blk <= 0.22 and margin >= 0.012
+
+    @classmethod
+    def _wide_tier_c_ok(cls, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, margin, best_blk) -> bool:
+        if not cls._wide_tier_c_bounds_ok(raw_cur_err, best_raw, best_trim, margin, best_blk):
             return False
-        if best_inlier < max(0.55, cur_inlier + 0.10) or best_blk > 0.22 or margin < 0.012:
-            return False
-        return best_raw <= raw_cur_err - 0.080 and best_raw <= raw_cur_err * 0.62
+        return best_inlier >= max(0.55, cur_inlier + 0.10) and best_raw <= raw_cur_err - 0.080 and best_raw <= raw_cur_err * 0.62
 
     @classmethod
     def _wide_tiers_ok(cls, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, best_blk) -> bool:
@@ -294,10 +296,14 @@ class ChamferMatchMixin:
         return refined
 
     @staticmethod
-    def _accept_global_chamfer(best_raw, best_blk, best_eff, cur_eff, raw_cur_err, cur_inlier, cur_blk, dpos) -> bool:
+    def _global_cur_pose_strong(raw_cur_err, cur_inlier, cur_blk, dpos) -> bool:
+        return raw_cur_err < 0.055 and cur_inlier >= 0.70 and cur_blk <= 0.10 and dpos > 0.80
+
+    @classmethod
+    def _accept_global_chamfer(cls, best_raw, best_blk, best_eff, cur_eff, raw_cur_err, cur_inlier, cur_blk, dpos) -> bool:
         if best_raw >= 0.12 or best_blk > 0.25:
             return False
-        if raw_cur_err < 0.055 and cur_inlier >= 0.70 and cur_blk <= 0.10 and dpos > 0.80:
+        if cls._global_cur_pose_strong(raw_cur_err, cur_inlier, cur_blk, dpos):
             return best_eff <= cur_eff - 0.035 and best_blk <= 0.10
         return True
 

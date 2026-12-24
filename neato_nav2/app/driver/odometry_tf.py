@@ -106,19 +106,21 @@ class OdometryTfMixin:
         tf_slam.transform.rotation = yaw_to_quat(sth)
         pub.publish(_get_tf_message_cls()(transforms=[tf_slam]))
 
-    def _pose_in_static_bounds(self, mx: float, my: float) -> bool:
-        smap = getattr(self, "_static_map_cache", None) or getattr(self, "_static_map", None)
+    @staticmethod
+    def _static_map_bounds(smap):
         if not isinstance(smap, dict):
-            return True
-        ox = smap.get("ox", smap.get("origin_x"))
-        oy = smap.get("oy", smap.get("origin_y"))
+            return None
+        ox, oy = smap.get("ox", smap.get("origin_x")), smap.get("oy", smap.get("origin_y"))
         if ox is None or oy is None or not all(k in smap for k in ("w", "h", "res")):
-            return True
+            return None
         ox_f, oy_f, res = float(ox), float(oy), float(smap["res"])
-        return (
-            (ox_f - 1.0) <= mx <= (ox_f + float(smap["w"]) * res + 1.0)
-            and (oy_f - 1.0) <= my <= (oy_f + float(smap["h"]) * res + 1.0)
-        )
+        return (ox_f - 1.0, ox_f + float(smap["w"]) * res + 1.0, oy_f - 1.0, oy_f + float(smap["h"]) * res + 1.0)
+
+    def _pose_in_static_bounds(self, mx: float, my: float) -> bool:
+        bounds = self._static_map_bounds(getattr(self, "_static_map_cache", None) or getattr(self, "_static_map", None))
+        if bounds is None:
+            return True
+        return bounds[0] <= mx <= bounds[1] and bounds[2] <= my <= bounds[3]
 
     def _update_amcl_from_tf(self):
         with self._tf_lock:
@@ -190,26 +192,32 @@ class OdometryTfMixin:
     def _is_tf_nav_or_2cm_mapping(self) -> bool:
         return self.mode == "nav" or (self.mode == "mapping" and getattr(self, "_remap_2cm", None) is not None)
 
-    def tf_sync_and_idle_tick(self):
-        active_conn = self.engaged or self.passive_mapping
-        if self._is_tf_nav_or_2cm_mapping():
-            self._init_pose_sent = True
-            self._update_amcl_from_tf()
-            with self._tf_lock:
-                tf = tuple(self.tf_map_odom)
-            if active_conn:
-                self._send_tf_if_auto(*tf)
-            self.publish_status()
-            return
-        if not active_conn:
-            self._sync_idle_tick()
-            return
+    def _publish_nav_tf_tick(self, active_conn: bool):
+        self._init_pose_sent = True
+        self._update_amcl_from_tf()
+        with self._tf_lock:
+            tf = tuple(self.tf_map_odom)
+        if active_conn:
+            self._send_tf_if_auto(*tf)
+        self.publish_status()
+
+    def _sync_active_tf_tick(self):
         try:
             self._send_tf_if_auto(*self._sync_tf_from_buffer())
         except Exception:
             if self.auto_mode and self.sock:
                 self._send_line("#KEEPALIVE")
         self.publish_status()
+
+    def tf_sync_and_idle_tick(self):
+        active_conn = self.engaged or self.passive_mapping
+        if self._is_tf_nav_or_2cm_mapping():
+            self._publish_nav_tf_tick(active_conn)
+            return
+        if not active_conn:
+            self._sync_idle_tick()
+            return
+        self._sync_active_tf_tick()
 
     def get_status_dict(self) -> dict:
         return {
