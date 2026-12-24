@@ -137,7 +137,7 @@ def _largest_free_component(free: np.ndarray) -> np.ndarray:
     h, w = free.shape
     vis = np.zeros((h, w), dtype=bool)
     best_comp = []
-    rs, cs = np.where(free)
+    rs, cs = np.nonzero(free)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if not vis[y0, x0]:
             comp = _bfs_4conn(free, vis, y0, x0)
@@ -244,7 +244,7 @@ def _classify_interior_components(raw_arr: np.ndarray, main_free: np.ndarray, ex
     legs_mask = np.zeros((h, w), dtype=bool)
     islands_out = []
     nested_count = leg_clusters = 0
-    irs, ics = np.where(interior_obs)
+    irs, ics = np.nonzero(interior_obs)
     for y0, x0 in zip(irs.tolist(), ics.tolist()):
         if vis[y0, x0]:
             continue
@@ -297,7 +297,7 @@ def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, reso
     min_proj, max_thick = max(2, int(round(0.08 / res))), max(2.2, 0.08 / res)
     dist, vis, keep = wall_dist_8(nav_free, min_proj), np.zeros(raw_occ.shape, dtype=bool), np.zeros(raw_occ.shape, dtype=bool)
     kept_comps = []
-    rs, cs = np.where(clipped)
+    rs, cs = np.nonzero(clipped)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if not vis[y0, x0] and (ev := _eval_thin_wall_comp(_bfs_4conn(clipped, vis, y0, x0), dist, close_occ, min_proj, max_thick, res)) is not None:
             kept_comps.append(ev)
@@ -309,7 +309,7 @@ def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, reso
 def _suppress_open_floor_noise(keep_occ: np.ndarray, nav_free: np.ndarray, removed_leg_noise, res: float) -> np.ndarray:
     if removed_leg_noise is None or not np.any(removed_leg_noise):
         return keep_occ
-    rs, cs = np.where(removed_leg_noise)
+    rs, cs = np.nonzero(removed_leg_noise)
     pad = max(1, int(round(0.04 / res)))
     h, w = nav_free.shape
     r0, r1 = max(0, int(rs.min()) - pad), min(h, int(rs.max()) + pad + 1)

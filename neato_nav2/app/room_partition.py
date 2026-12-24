@@ -43,7 +43,7 @@ def _largest_free_component(free: np.ndarray) -> np.ndarray:
     h, w = free.shape
     vis = np.zeros((h, w), dtype=bool)
     best = []
-    rs, cs = np.where(free)
+    rs, cs = np.nonzero(free)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if not vis[y0, x0]:
             comp = _bfs_4conn(free, vis, y0, x0)
@@ -122,7 +122,7 @@ def _make_legacy_label(z: dict, idx: int, f_rs, f_cs, main_free: np.ndarray, met
 
 def migrate_legacy_dividers(data: dict, main_free: np.ndarray, meta: dict, slugify_fn):
     """Convert legacy rectangle zones into initial room labels and wall-to-wall dividers once."""
-    f_rs, f_cs = np.where(main_free)
+    f_rs, f_cs = np.nonzero(main_free)
     if len(f_rs) == 0:
         return
     labels, raw_segs = [], []
@@ -219,7 +219,7 @@ def _is_boundary_cell(cy: int, cx: int, main_free: np.ndarray, label_grid: np.nd
 
 def _collect_room_components(part_floor: np.ndarray, min_comp: int) -> list:
     vis = np.zeros(part_floor.shape, dtype=bool)
-    rs, cs = np.where(part_floor)
+    rs, cs = np.nonzero(part_floor)
     raw = [_bfs_4conn(part_floor, vis, y0, x0) for y0, x0 in zip(rs.tolist(), cs.tolist()) if not vis[y0, x0]]
     return [c for c in raw if len(c) >= min_comp]
 
@@ -244,7 +244,7 @@ def _build_room_objects(label_grid: np.ndarray, large_count: int, meta: dict) ->
     objs = []
     for cid in range(large_count):
         mask = label_grid == cid
-        rys, rxs = np.where(mask)
+        rys, rxs = np.nonzero(mask)
         if len(rys) == 0:
             continue
         cen_r, cen_c = float(rys.mean()), float(rxs.mean())

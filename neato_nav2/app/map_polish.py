@@ -87,7 +87,7 @@ def _wall_leg_candidates(raw_occ, nav_free, close_occ, island_mask, thin_keep, r
 def _filter_compact_wall_legs(cand: np.ndarray, max_px: int, max_span: int) -> np.ndarray:
     vis = np.zeros(cand.shape, dtype=bool)
     out = np.zeros(cand.shape, dtype=bool)
-    rs, cs = np.where(cand)
+    rs, cs = np.nonzero(cand)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if vis[y0, x0]:
             continue

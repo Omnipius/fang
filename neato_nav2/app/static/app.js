@@ -213,7 +213,7 @@ async function callApi(url, body=null, method='POST') {
   const opt = body ? {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {method};
   const r = await (await fetch(url, opt)).json();
   if (r && r.message) document.getElementById('foot').innerText = r.message;
-  poll();
+  void poll();
   return r;
 }
 
@@ -352,7 +352,7 @@ cv.addEventListener('click', async (ev) => {
   const py = (ev.clientY - r.top) * (cv.height / r.height);
   const [wx, wy] = canvasToWorld(px, py);
   if (mode === 'nav') {
-    callApi('api/navigate', {x: wx, y: wy, yaw: 0.0, has_yaw: false});
+    void callApi('api/navigate', {x: wx, y: wy, yaw: 0.0, has_yaw: false});
   } else if (mode === 'draw_ko' || mode === 'draw_bo') {
     polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
     draw();
@@ -769,7 +769,7 @@ function draw() {
 let calibTimer = null;
 function openCalib() {
   document.getElementById('calib_modal').style.display = 'block';
-  refreshCalib();
+  void refreshCalib();
 }
 function closeCalib() {
   document.getElementById('calib_modal').style.display = 'none';
@@ -806,16 +806,16 @@ async function runCalibStep(step) {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({step})
   })).json();
   if (r.error) document.getElementById('calib_status').innerText = 'ERROR: ' + r.error;
-  refreshCalib();
+  void refreshCalib();
 }
 async function applyCalib() {
   const r = await (await fetch('api/calibration/apply', {method:'POST'})).json();
   document.getElementById('calib_status').innerText = r.error ? ('ERROR: ' + r.error) : 'Saved kinematics & queued #GEOM apply on next Engage.';
-  refreshCalib();
+  void refreshCalib();
 }
 async function resetCalib() {
   await fetch('api/calibration/reset', {method:'POST'});
-  refreshCalib();
+  void refreshCalib();
 }
 
-init();
+void init();

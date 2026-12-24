@@ -46,7 +46,7 @@ def _solid_added_live(added_live: np.ndarray, res: float = 0.05) -> tuple:
     vis = np.zeros_like(added_live, dtype=bool)
     rad = cells_for_m(0.10, res, min_cells=2)
     min_solid = area_cells_for_m2(0.015, res, min_cells=6)
-    ay, ax = np.where(added_live)
+    ay, ax = np.nonzero(added_live)
     for r0, c0 in zip(ay.tolist(), ax.tolist()):
         if vis[r0, c0]:
             continue
@@ -105,7 +105,7 @@ def _fill_holes_touching_live(wall_occ: np.ndarray, live_touch: np.ndarray, clea
     touch_dil = _dilate8(live_touch, steps=cells_for_m(0.10, res, min_cells=2))
     clr = cleared_live if cleared_live is not None else np.zeros_like(wall_occ, dtype=bool)
     vis = np.zeros_like(wall_occ, dtype=bool)
-    hy, hx = np.where(new_holes)
+    hy, hx = np.nonzero(new_holes)
     for r0, c0 in zip(hy.tolist(), hx.tolist()):
         if vis[r0, c0]:
             continue
@@ -151,7 +151,7 @@ def _adj_to_mask(mask: np.ndarray, cr: int, cc: int) -> bool:
 def _seed_zone_alcoves(expandable: np.ndarray, zone_pool: list, owner: np.ndarray, w: int, h: int, res: float, ox: float, oy: float) -> deque:
     q_alc = deque()
     for zi, zz in enumerate(zone_pool):
-        yr, xc = np.where(_rasterize_polygon(zz["polygon"], w, h, res, ox, oy))
+        yr, xc = np.nonzero(_rasterize_polygon(zz["polygon"], w, h, res, ox, oy))
         for cr, cc in zip(yr.tolist(), xc.tolist()):
             if owner[cr, cc] < 0 and (expandable[cr, cc] or _adj_to_mask(expandable, cr, cc)):
                 owner[cr, cc] = zi
@@ -197,7 +197,7 @@ def _split_solid_and_small_obs(raw_obs: np.ndarray, legs_occ: np.ndarray, res: f
     vis = np.zeros_like(raw_obs, dtype=bool)
     solid_obs = np.zeros_like(raw_obs, dtype=bool)
     small_obs = legs_occ.copy()
-    oy, ox = np.where(raw_obs)
+    oy, ox = np.nonzero(raw_obs)
     for r0, c0 in zip(oy.tolist(), ox.tolist()):
         if vis[r0, c0]:
             continue
@@ -214,7 +214,7 @@ def _label_leg_ids(real_small_obs: np.ndarray) -> np.ndarray:
     leg_id = np.zeros(real_small_obs.shape, dtype=np.int32)
     vis = np.zeros_like(real_small_obs, dtype=bool)
     lid = 0
-    sr, sc = np.where(real_small_obs)
+    sr, sc = np.nonzero(real_small_obs)
     for r0, c0 in zip(sr.tolist(), sc.tolist()):
         if vis[r0, c0]:
             continue
@@ -262,7 +262,7 @@ def _cluster_dense_legs(real_small_obs: np.ndarray, leg_edge_r: int, res: float 
     smooth_r = cells_for_m(0.16, res, min_cells=3)
     lb_grp = _box_erosion(~_box_erosion(~(~_box_erosion(~real_small_obs, leg_edge_r)), close_r), close_r)
     vis_g = np.zeros_like(lb_grp, dtype=bool)
-    gr, gc = np.where(lb_grp)
+    gr, gc = np.nonzero(lb_grp)
     for r0, c0 in zip(gr.tolist(), gc.tolist()):
         if vis_g[r0, c0]:
             continue

@@ -57,7 +57,7 @@ def _step_ok(safe_c: np.ndarray, cr: int, cc: int, dr: int, dc: int) -> bool:
 def _dijkstra_coarse(safe_c: np.ndarray, start_rc: tuple) -> np.ndarray:
     hc, wc = safe_c.shape
     sr, sc = start_rc
-    rows, cols = np.where(safe_c)
+    rows, cols = np.nonzero(safe_c)
     if rows.size == 0:
         return np.full((hc, wc), np.inf, dtype=np.float64)
     if not safe_c[sr, sc]:
@@ -99,7 +99,7 @@ def _bfs_frontier_cluster(fmask: np.ndarray, vis: np.ndarray, r0: int, c0: int) 
 def _cluster_frontiers(fmask: np.ndarray) -> list:
     vis = np.zeros(fmask.shape, dtype=bool)
     clusters = []
-    rs, cs = np.where(fmask)
+    rs, cs = np.nonzero(fmask)
     for r0, c0 in zip(rs.tolist(), cs.tolist()):
         if not vis[r0, c0]:
             pts = _bfs_frontier_cluster(fmask, vis, r0, c0)
@@ -233,7 +233,7 @@ def plan_frontier_path(
         return []
     free_c, occ_c, _unk_c, k, c_res = _pool_coarse(raw_grid, res, coarse_res=0.06)
     safe_c = free_c & (~disk_dilation(occ_c, max(1.0, (robot_radius_m + 0.04) / c_res)))
-    rows, cols = np.where(safe_c)
+    rows, cols = np.nonzero(safe_c)
     if rows.size == 0:
         return []
     h, (hc, wc) = raw_grid.shape[0], safe_c.shape

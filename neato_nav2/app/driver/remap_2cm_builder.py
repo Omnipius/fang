@@ -383,7 +383,7 @@ class Remap2cmBuilder:
         return np.minimum(cr[sel], 2.20), np.cos(angs), np.sin(angs)
 
     def _crop_bounds(self):
-        rows, cols = np.where(self.obs_mask)
+        rows, cols = np.nonzero(self.obs_mask)
         return (
             max(0, int(rows.min()) - 12),
             min(self.h, int(rows.max()) + 13),

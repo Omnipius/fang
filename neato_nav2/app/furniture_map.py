@@ -32,7 +32,7 @@ def _flood_exterior_unknown(unknown: np.ndarray) -> np.ndarray:
     border[:, 0] = True
     border[:, -1] = True
     ext_unk = np.zeros((h, w), dtype=bool)
-    sy, sx = np.where(unknown & border)
+    sy, sx = np.nonzero(unknown & border)
     if sy.size == 0:
         return ext_unk
     q = deque(zip(sy.tolist(), sx.tolist()))
@@ -114,7 +114,7 @@ def extract_furniture_islands(smap: dict, min_cells: int = None, max_cells: int 
     solid = occ | (unknown & (~ext_unk))
     vis = np.zeros((h, w), dtype=bool)
     islands = []
-    ys, xs = np.where(solid)
+    ys, xs = np.nonzero(solid)
     for r0, c0 in zip(ys.tolist(), xs.tolist()):
         if vis[r0, c0]:
             continue

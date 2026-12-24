@@ -138,7 +138,7 @@ class LiveEnvStoreMixin:
             return added_mask if added_mask is not None else np.zeros((0, 0), dtype=bool)
         h, w = added_mask.shape
         out, vis = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
-        ay_list, ax_list = np.where(added_mask)
+        ay_list, ax_list = np.nonzero(added_mask)
         for r0, c0 in zip(ay_list.tolist(), ax_list.tolist()):
             if vis[r0, c0]:
                 continue
@@ -346,7 +346,7 @@ class LiveEnvStoreMixin:
     @staticmethod
     def _flood_exterior_unknown(unknown: np.ndarray, border_mask: np.ndarray, h: int, w: int) -> np.ndarray:
         ext_unk = np.zeros((h, w), dtype=bool)
-        sy_list, sx_list = np.where(unknown & border_mask)
+        sy_list, sx_list = np.nonzero(unknown & border_mask)
         if len(sy_list) == 0:
             return ext_unk
         q_ext = deque(zip(sy_list.tolist(), sx_list.tolist()))
@@ -378,7 +378,7 @@ class LiveEnvStoreMixin:
     @classmethod
     def _classify_solid_components(cls, solid_or_int: np.ndarray, occ: np.ndarray, near_ext: np.ndarray, h: int, w: int, max_struct: int = 700) -> tuple:
         occ_structural, occ_clearable, vis = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
-        oy_list, ox_list = np.where(solid_or_int)
+        oy_list, ox_list = np.nonzero(solid_or_int)
         for r0, c0 in zip(oy_list.tolist(), ox_list.tolist()):
             if vis[r0, c0]:
                 continue

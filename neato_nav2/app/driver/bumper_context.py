@@ -59,7 +59,7 @@ def _load_leg_pixels(map_pgm: str, display_pgm: str, smap: dict) -> list:
         nav_arr, disp_arr = np.array(nim.convert("L")), np.array(dim.convert("L"))
     if nav_arr.shape != disp_arr.shape:
         return []
-    rs, cs = np.where((nav_arr >= 230) & (disp_arr < 100))
+    rs, cs = np.nonzero((nav_arr >= 230) & (disp_arr < 100))
     if not len(rs):
         return []
     res, ox, oy, h = float(smap.get("res", 0.05)), float(smap.get("ox", 0.0)), float(smap.get("oy", 0.0)), nav_arr.shape[0]
@@ -92,7 +92,7 @@ def nearest_wall_info(cx: float, cy: float, struct_dmap: np.ndarray, smap: dict)
     r0, r1 = max(0, rr - pad), min(h, rr + pad + 1)
     c0, c1 = max(0, cc - pad), min(w, cc + pad + 1)
     sub = struct_dmap[r0:r1, c0:c1]
-    wr_l, wc_l = np.where(sub <= res * 0.75)
+    wr_l, wc_l = np.nonzero(sub <= res * 0.75)
     if len(wr_l) == 0:
         return wd, None
     dr = (wr_l + r0) - rr

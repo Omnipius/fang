@@ -25,7 +25,7 @@ def _zone_nav_medoid(z: dict, edge_safe: np.ndarray, safe_leg: np.ndarray, ctx: 
     zm = edge_safe & z_m
     if not np.any(zm):
         zm = safe_leg & z_m
-    rs, cs = np.where(zm)
+    rs, cs = np.nonzero(zm)
     if len(rs) == 0:
         cx, cy = _poly_centroid(z["polygon"])
         rr = min(h - 1, max(0, int(round(h - 1 - (cy - oy) / res))))
@@ -40,7 +40,7 @@ def _zone_start_cost(z: dict, dm_edge: np.ndarray, dm_leg: np.ndarray, edge_safe
     res = ctx["res"]
     z_m = _zone_mask(z, ctx)
     zm, dm = (edge_safe & z_m, dm_edge) if np.any(edge_safe & z_m) else (safe_leg & z_m, dm_leg)
-    rs, cs = np.where(zm)
+    rs, cs = np.nonzero(zm)
     if len(rs) > 0 and dm is not None:
         d_min = float(np.min(dm[rs, cs]))
         if math.isfinite(d_min):
@@ -171,8 +171,8 @@ def find_zone_doorway_rc(z_a: dict, z_b: dict, edge_safe: np.ndarray, safe_leg: 
     mb = edge_safe & _zone_mask(z_b, ctx)
     if not np.any(mb):
         mb = safe_leg & _zone_mask(z_b, ctx)
-    ra, ca = np.where(ma)
-    rb, cb = np.where(mb)
+    ra, ca = np.nonzero(ma)
+    rb, cb = np.nonzero(mb)
     if len(ra) == 0 or len(rb) == 0:
         return _zone_nav_medoid(z_b, edge_safe, safe_leg, ctx)
     sa = (len(ra) + 399) // 400

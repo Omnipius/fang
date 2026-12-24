@@ -12,7 +12,7 @@ def _axis_view(arr: np.ndarray, horizontal: bool) -> np.ndarray:
 
 
 def _find_1d_runs(sig: np.ndarray, max_gap: int) -> list:
-    idx = np.where(sig)[0]
+    idx = np.nonzero(sig)[0]
     if idx.size == 0:
         return []
     runs = []
@@ -27,7 +27,7 @@ def _find_1d_runs(sig: np.ndarray, max_gap: int) -> list:
 
 
 def _find_1d_runs_bounded(sig: np.ndarray, valid_bg: np.ndarray, max_gap: int) -> list:
-    idx = np.where(sig)[0]
+    idx = np.nonzero(sig)[0]
     if idx.size == 0:
         return []
     runs = []
@@ -232,7 +232,7 @@ def _has_dense_deep_hits(anchor_col: np.ndarray, depths: np.ndarray) -> bool:
         return True
     if _has_contiguous_run(hits, 3):
         return True
-    deep_idx = np.where(deep)[0]
+    deep_idx = np.nonzero(deep)[0]
     d0, d1 = int(deep_idx[0]), int(deep_idx[-1])
     wall_hits = anchor_col & (depths >= 0) & (depths <= 1)
     return int(np.count_nonzero(wall_hits[:d0])) >= 4 and int(np.count_nonzero(wall_hits[d1 + 1 :])) >= 4
@@ -305,7 +305,7 @@ def _bridge_specular_axis(fill_v, anchor_v, free_v, ext_v, vis_v, res: float):
     w = anchor_v.shape[1]
     max_depth = max(3, int(round(0.25 / res)))
     params = (max(4, int(round(0.55 / res))), max(4, int(round(0.20 / res))), max(5, int(round(0.10 / res))), 1)
-    hit_cols = np.where(np.count_nonzero(anchor_v, axis=0) >= 2)[0]
+    hit_cols = np.nonzero(np.count_nonzero(anchor_v, axis=0) >= 2)[0]
     hit_cols = hit_cols[(hit_cols >= 1) & (hit_cols < w - 1)]
     if hit_cols.size == 0:
         return
@@ -319,7 +319,7 @@ def _bumper_components(mask: np.ndarray) -> list:
     h, w = mask.shape
     vis = np.zeros((h, w), dtype=bool)
     comps = []
-    rs, cs = np.where(mask)
+    rs, cs = np.nonzero(mask)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if vis[y0, x0]:
             continue

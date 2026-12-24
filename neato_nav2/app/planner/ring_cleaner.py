@@ -328,7 +328,7 @@ def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: fl
 
 def _flood_holes_from_seeds(holes: np.ndarray, seeds_mask: np.ndarray) -> np.ndarray:
     hh, ww = holes.shape
-    er, ec = np.where(seeds_mask)
+    er, ec = np.nonzero(seeds_mask)
     vis = np.zeros_like(holes, dtype=bool)
     q = deque()
     for r, c in zip(er.tolist(), ec.tolist()):
@@ -375,7 +375,7 @@ def _extract_furniture_loops(
     pzm = np.pad(z_mask, 1, mode="constant", constant_values=False)
     on_edge = holes & ((~pzm[0:hh, 1 : ww + 1]) | (~pzm[2 : hh + 2, 1 : ww + 1]) | (~pzm[1 : hh + 1, 0:ww]) | (~pzm[1 : hh + 1, 2 : ww + 2]))
     interior = holes & (~_flood_holes_from_seeds(holes, on_edge))
-    ir, ic = np.where(interior)
+    ir, ic = np.nonzero(interior)
     comp_vis = np.zeros_like(interior, dtype=bool)
     loops = []
     for r0, c0 in zip(ir.tolist(), ic.tolist()):

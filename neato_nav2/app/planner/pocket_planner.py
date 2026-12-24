@@ -117,7 +117,7 @@ def _pocket_v_vals(v_min: float, v_max: float, step_c: float, res: float = 0.05)
 
 
 def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray, min_gain: int, brush_r: float = 2.5, min_seg_cells: float = 2.5):
-    hits = np.where(comp_mask[rs_s, cc_s] & (~cov_extra[rs_s, cc_s]))[0]
+    hits = np.nonzero(comp_mask[rs_s, cc_s] & (~cov_extra[rs_s, cc_s]))[0]
     if len(hits) < 2:
         return None
     pad = max(2, int(round(brush_r * 0.8)))
@@ -165,7 +165,7 @@ def _pocket_corridor_fallback(comp_mask: np.ndarray, cov_extra: np.ndarray, safe
     comp_rem = comp_mask & (~cov_extra)
     if int(np.count_nonzero(comp_rem)) < area_cells_for_m2(0.03, r_f, min_cells=12):
         return []
-    rr_r, cc_r = np.where(comp_rem)
+    rr_r, cc_r = np.nonzero(comp_rem)
     pts_rem = list(zip(rr_r.tolist(), cc_r.tolist()))
     p_a = max(pts_rem, key=lambda p: (p[0] - pts_rem[0][0]) ** 2 + (p[1] - pts_rem[0][1]) ** 2)
     p_b = max(pts_rem, key=lambda p: (p[0] - p_a[0]) ** 2 + (p[1] - p_a[1]) ** 2)
@@ -214,7 +214,7 @@ def _plan_pocket_stripes(
     vis = np.zeros_like(rem_uncov, dtype=bool)
     cov_extra = np.zeros_like(rem_uncov, dtype=bool)
     picked, step_c = [], max(4.0, float(lane_step))
-    ry, rx = np.where(rem_uncov)
+    ry, rx = np.nonzero(rem_uncov)
     for r0, c0 in zip(ry.tolist(), rx.tolist()):
         if vis[r0, c0]:
             continue
@@ -303,7 +303,7 @@ def _resolve_probe_polyline(safe_leg: np.ndarray, cand: dict):
 
 def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_dist: np.ndarray, th: float, res: float = 0.05) -> list:
     h, w = target_space.shape
-    rows, cols = np.where(target_space)
+    rows, cols = np.nonzero(target_space)
     if len(rows) == 0:
         return []
     r_f = max(0.01, float(res))
@@ -330,7 +330,7 @@ def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_di
         line, r_tr, c_tr = _trace_drift_line(ts_g, ld_g, rs_g, cs_g, vi0, max_drift)
         for a, b in _extract_runs(line, min_cells=min_run):
             rr_seg, cc_seg = r_tr[a : b + 1], c_tr[a : b + 1]
-            unc_idx = np.where(uncovered[rr_seg, cc_seg])[0]
+            unc_idx = np.nonzero(uncovered[rr_seg, cc_seg])[0]
             for g0, g1 in _group_uncovered_subruns(unc_idx, max_gap):
                 cand = _eval_leg_subrun(rr_seg, cc_seg, g0, g1, uncovered, leg_dist, min_unc, min_leg_d, pad_cells=pad_cells)
                 if cand is not None:
@@ -358,7 +358,7 @@ def _plan_leg_maze_probes(safe_leg: np.ndarray, z_mask: np.ndarray, legs_occ: np
     r_f = max(0.01, float(res))
     if int(np.count_nonzero(legs_occ & z_mask)) < area_cells_for_m2(0.02, r_f, min_cells=8):
         return []
-    h, w, (zr, zc), pad = safe_leg.shape[0], safe_leg.shape[1], np.where(z_mask), cells_for_m(0.70, r_f, min_cells=14)
+    h, w, (zr, zc), pad = safe_leg.shape[0], safe_leg.shape[1], np.nonzero(z_mask), cells_for_m(0.70, r_f, min_cells=14)
     roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
     leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=0.55 / r_f)
     uncovered = safe_leg & z_mask & (leg_dist <= 0.35 / r_f) & (~covered)
@@ -420,7 +420,7 @@ def filter_and_cluster_leg_probes(
     if not kept:
         return []
     h, w = covered.shape
-    zr, zc = np.where(z_mask)
+    zr, zc = np.nonzero(z_mask)
     pad = cells_for_m(0.70, r_f, min_cells=14)
     roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
     return [
@@ -434,7 +434,7 @@ def _flood_ext_obs(ec_obs: np.ndarray) -> np.ndarray:
     sh, sw = ec_obs.shape
     ext_obs = np.zeros_like(ec_obs, dtype=bool)
     border = (np.arange(sh)[:, None] == 0) | (np.arange(sh)[:, None] == sh - 1) | (np.arange(sw)[None, :] == 0) | (np.arange(sw)[None, :] == sw - 1)
-    by, bx = np.where(ec_obs & border)
+    by, bx = np.nonzero(ec_obs & border)
     if len(by) == 0:
         return ext_obs
     q = deque(zip(by.tolist(), bx.tolist()))
@@ -463,7 +463,7 @@ def compute_pocket_nav(
         return cleanable
     inset = max(1, int(round(inset_frac * lane_spacing_m / res)) - 1)
     h, w = edge_cleanable.shape
-    er, ec = np.where(edge_cleanable)
+    er, ec = np.nonzero(edge_cleanable)
     pad = inset + 2
     r0, r1 = max(0, int(er.min()) - pad), min(h, int(er.max()) + pad + 1)
     c0, c1 = max(0, int(ec.min()) - pad), min(w, int(ec.max()) + pad + 1)

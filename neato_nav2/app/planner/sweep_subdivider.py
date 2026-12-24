@@ -21,7 +21,7 @@ def _run_len_cells(run) -> float:
 
 
 def _slice_stats_1d(line: np.ndarray, max_gap: int = 2) -> tuple:
-    idx = np.where(line)[0]
+    idx = np.nonzero(line)[0]
     if len(idx) == 0:
         return 0, 0
     return int(len(idx)), 1 + int(np.count_nonzero(np.diff(idx) > max_gap + 1))
@@ -70,7 +70,7 @@ def _collect_enclosed_hole(sub_c: np.ndarray, sub_sc: np.ndarray, vis: np.ndarra
 def _fill_enclosed_holes(out: np.ndarray, sub_c: np.ndarray, sub_sc: np.ndarray, r0: int, c0: int, max_hole: int):
     sh, sw = sub_c.shape
     vis = np.zeros_like(sub_c, dtype=bool)
-    cy, cx = np.where(sub_c)
+    cy, cx = np.nonzero(sub_c)
     for sr, sc in zip(cy.tolist(), cx.tolist()):
         if vis[sr, sc]:
             continue
@@ -83,7 +83,7 @@ def _fill_enclosed_holes(out: np.ndarray, sub_c: np.ndarray, sub_sc: np.ndarray,
 def _structural_split_mask(stripe_cleanable: np.ndarray, leg_blocked: np.ndarray, safe_walls: np.ndarray, res: float = 0.05) -> np.ndarray:
     """Plug strictly enclosed interior leg-cutout holes inside stripe_cleanable (safe_walls should be zone-masked)."""
     cand = (leg_blocked & safe_walls & (~stripe_cleanable)) if (leg_blocked is not None and safe_walls is not None) else None
-    rs, cs = np.where(stripe_cleanable) if (cand is not None and np.any(cand)) else ((), ())
+    rs, cs = np.nonzero(stripe_cleanable) if (cand is not None and np.any(cand)) else ((), ())
     if len(rs) == 0:
         return stripe_cleanable
     r0, r1, c0, c1 = int(rs.min()), int(rs.max()) + 1, int(cs.min()), int(cs.max()) + 1
@@ -95,7 +95,7 @@ def _structural_split_mask(stripe_cleanable: np.ndarray, leg_blocked: np.ndarray
 def _find_critical_splits(mask: np.ndarray, axis: int, res: float) -> list:
     """Detect horizontal (axis=0) or vertical (axis=1) critical cut lines in mask."""
     arr = mask if axis == 0 else mask.T
-    active = np.where(np.any(arr, axis=1))[0]
+    active = np.nonzero(np.any(arr, axis=1))[0]
     if len(active) < 6:
         return []
     lo, hi = int(active[0]), int(active[-1])
@@ -131,7 +131,7 @@ def _collect_strip_comp(strip: np.ndarray, labels: np.ndarray, lid: int, r0: int
 
 
 def _label_single_band(sub_mask: np.ndarray, sub_lbl: np.ndarray, lid: int, a: int, axis: int, comps: dict) -> int:
-    rs, cs = np.where(sub_mask)
+    rs, cs = np.nonzero(sub_mask)
     for r0, c0 in zip(rs.tolist(), cs.tolist()):
         if sub_lbl[r0, c0] != 0:
             continue
@@ -220,7 +220,7 @@ def _split_improves_subzone(base: dict, non_e: list) -> bool:
 
 
 def _cached_stripes(sz: np.ndarray, sz_cache: dict, planner_args: tuple) -> dict:
-    rs, cs = np.where(sz)
+    rs, cs = np.nonzero(sz)
     if len(rs) == 0:
         return {"runs": [], "variants": [], "u_turns": 0, "diversion_turns": 0, "covered_cells": 0}
     r0, r1, c0, c1 = int(rs.min()), int(rs.max()) + 1, int(cs.min()), int(cs.max()) + 1
@@ -338,7 +338,7 @@ def _evaluate_partition(subzones: list, stripe_cleanable, planner_args: tuple, s
     non_empty = [r for sz in subzones if (r := _cached_stripes(sz, sz_cache, planner_args))["runs"]]
     if len(non_empty) < 2:
         return None
-    rows, cols = np.where(stripe_cleanable)
+    rows, cols = np.nonzero(stripe_cleanable)
     pad = cells_for_m(0.70, res, min_cells=14)
     roi = (max(0, int(rows.min()) - pad), min(h - 1, int(rows.max()) + pad), max(0, int(cols.min()) - pad), min(stripe_cleanable.shape[1] - 1, int(cols.max()) + pad))
     bvs = [r.get("variants") or [r["runs"], _reverse_runs(r["runs"])] for r in non_empty]
@@ -355,7 +355,7 @@ def _evaluate_partition(subzones: list, stripe_cleanable, planner_args: tuple, s
 
 def _score_whole_candidate(whole: dict, stripe_cleanable, planner_args: tuple, exit_rc):
     safe_nav, res, h = planner_args[0], planner_args[5], planner_args[8]
-    rows, cols = np.where(stripe_cleanable)
+    rows, cols = np.nonzero(stripe_cleanable)
     pad = cells_for_m(0.70, res, min_cells=14)
     roi = (max(0, int(rows.min()) - pad), min(h - 1, int(rows.max()) + pad), max(0, int(cols.min()) - pad), min(stripe_cleanable.shape[1] - 1, int(cols.max()) + pad))
     bvs = [whole.get("variants") or [whole["runs"], _reverse_runs(whole["runs"])]]

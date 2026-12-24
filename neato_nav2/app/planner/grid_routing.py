@@ -57,7 +57,7 @@ def _bfs_4conn_mask(mask: np.ndarray, visited: np.ndarray, seed_r: int, seed_c: 
 
 def _keep_reachable_component(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
     """Keep only the main 4-connected component reachable from start_rc, dropping isolated pockets."""
-    rows, cols = np.where(mask)
+    rows, cols = np.nonzero(mask)
     if len(rows) == 0:
         return mask.copy()
     sr, sc = int(round(start_rc[0])), int(round(start_rc[1]))
@@ -110,7 +110,7 @@ def _nearest_true_rc(mask: np.ndarray, rc: tuple):
     h, w = mask.shape
     if 0 <= r < h and 0 <= c < w and mask[r, c]:
         return (r, c)
-    rows, cols = np.where(mask)
+    rows, cols = np.nonzero(mask)
     if len(rows) == 0:
         return None
     idx = int(np.argmin((rows - r) ** 2 + (cols - c) ** 2))
@@ -315,7 +315,7 @@ def _solidify_live_obstacles(obs_mask: np.ndarray, max_hole_cells: int = 700, cl
     filled = shell.copy()
     vis = shell.copy()
     _flood_bg_from_border(vis)
-    fy_list, fx_list = np.where(~vis)
+    fy_list, fx_list = np.nonzero(~vis)
     for r0, c0 in zip(fy_list.tolist(), fx_list.tolist()):
         if vis[r0, c0]:
             continue

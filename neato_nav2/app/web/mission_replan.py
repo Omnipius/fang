@@ -48,7 +48,7 @@ def _filter_added_clusters(mask: np.ndarray, min_cells: int = 6, rad: int = 2) -
     if not np.any(mask):
         return mask
     out, vis = np.zeros(mask.shape, dtype=bool), np.zeros(mask.shape, dtype=bool)
-    ys, xs = np.where(mask)
+    ys, xs = np.nonzero(mask)
     for r0, c0 in zip(ys.tolist(), xs.tolist()):
         if not vis[r0, c0]:
             comp = _bfs_cluster(mask, vis, r0, c0, rad)

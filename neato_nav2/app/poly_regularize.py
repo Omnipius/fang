@@ -23,7 +23,7 @@ def _add_pixel_edges(edges: dict, mask: np.ndarray, y: int, x: int, h: int, w: i
 def _collect_boundary_edges(mask: np.ndarray) -> dict:
     h, w = mask.shape
     edges = {}
-    ys, xs = np.where(mask)
+    ys, xs = np.nonzero(mask)
     for y_np, x_np in zip(ys.tolist(), xs.tolist()):
         _add_pixel_edges(edges, mask, int(y_np), int(x_np), h, w)
     return edges

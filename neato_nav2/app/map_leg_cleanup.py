@@ -13,7 +13,7 @@ def _extract_components_8conn(mask: np.ndarray) -> list:
     h, w = mask.shape
     vis = np.zeros((h, w), dtype=bool)
     comps = []
-    rs, cs = np.where(mask)
+    rs, cs = np.nonzero(mask)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if vis[y0, x0]:
             continue
@@ -45,7 +45,7 @@ def _is_near_anchor_mask(pts: list, anchor_mask: np.ndarray, rad: int) -> bool:
     for py, px in pts:
         y0, y1 = max(0, py - rad), min(h, py + rad + 1)
         x0, x1 = max(0, px - rad), min(w, px + rad + 1)
-        ys, xs = np.where(anchor_mask[y0:y1, x0:x1])
+        ys, xs = np.nonzero(anchor_mask[y0:y1, x0:x1])
         for ry, rx in zip((ys + y0 - py).tolist(), (xs + x0 - px).tolist()):
             if ry * ry + rx * rx <= r2:
                 return True
@@ -89,7 +89,7 @@ def _pts_to_local_mask(pts: list) -> tuple:
 
 
 def _local_mask_to_pts(sub: np.ndarray, r0: int, c0: int) -> list:
-    ys, xs = np.where(sub)
+    ys, xs = np.nonzero(sub)
     return [(int(y) + r0, int(x) + c0) for y, x in zip(ys.tolist(), xs.tolist())]
 
 
@@ -127,7 +127,7 @@ def _is_hollow_ring(sub: np.ndarray) -> bool:
 
 
 def _core_bbox_fill(core: np.ndarray) -> float:
-    ys, xs = np.where(core)
+    ys, xs = np.nonzero(core)
     if len(ys) == 0:
         return 1.0
     bh = int(ys.max()) - int(ys.min()) + 1
@@ -260,7 +260,7 @@ def _stamp_clean_leg(clean_legs: np.ndarray, nav_free: np.ndarray, pts: list, re
     sub, r0, c0 = _pts_to_local_mask(pts)
     area_m2 = len(pts) * res * res
     core = _trim_whiskers(sub)
-    cys, cxs = np.where(core)
+    cys, cxs = np.nonzero(core)
     core_area_m2 = int(len(cys)) * res * res
     if _should_preserve_verbatim(sub, core_area_m2, area_m2, res):
         _copy_pts(clean_legs, pts)

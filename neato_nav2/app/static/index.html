@@ -1,5 +1,5 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__ROBOT_NAME__</title>
 <link rel="stylesheet" href="static/styles.css?v=__ASSET_VER__">
 </head><body>
@@ -89,7 +89,7 @@
     </div>
     <div id="drawbar" class="drawbar">
       <span id="draw_hint">Click corners on map (3+ points)</span>
-      <input id="draw_name" type="text" placeholder="Zone name..." />
+      <input id="draw_name" type="text" aria-label="Zone name" placeholder="Zone name..." />
       <button id="draw_save_btn" class="ok sm" onclick="finishPoly()">Save Zone</button>
       <button class="sm" onclick="polyPts.pop();draw()">Undo Point</button>
       <button class="danger sm" onclick="setMode('select')">Cancel</button>

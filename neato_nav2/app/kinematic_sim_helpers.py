@@ -43,7 +43,7 @@ def compute_solid_obstacles(raw_obs: np.ndarray, res: float) -> np.ndarray:
     obs_vis = np.zeros_like(raw_obs, dtype=bool)
     solid_obs = np.zeros_like(raw_obs, dtype=bool)
     min_cells = 0.14 / (res * res)
-    ys, xs = np.where(raw_obs)
+    ys, xs = np.nonzero(raw_obs)
     for r0, c0 in zip(ys.tolist(), xs.tolist()):
         if obs_vis[r0, c0]:
             continue

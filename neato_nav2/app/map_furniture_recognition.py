@@ -388,7 +388,7 @@ def split_thin_wall_keep(thin_keep: np.ndarray, nav_free: np.ndarray, resolution
     deep = np.zeros_like(thin_keep, dtype=bool)
     tabs = np.zeros_like(thin_keep, dtype=bool)
     vis = np.zeros_like(thin_keep, dtype=bool)
-    rs, cs = np.where(thin_keep)
+    rs, cs = np.nonzero(thin_keep)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if vis[y0, x0]:
             continue
@@ -424,7 +424,7 @@ def apply_unclaimed_wall_tabs(nav_arr: np.ndarray, display_arr: np.ndarray, tab_
         return
     leg_near = _dilate_4(kept_legs, 2) if (kept_legs is not None and np.any(kept_legs)) else np.zeros_like(tab_keep, dtype=bool)
     corners, vis = _outline_corners_rc(outlines), np.zeros_like(tab_keep, dtype=bool)
-    rs, cs = np.where(tab_keep)
+    rs, cs = np.nonzero(tab_keep)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if not vis[y0, x0]:
             _stamp_unclaimed_tab_comp(nav_arr, display_arr, _bfs_4_pts(tab_keep, vis, y0, x0), leg_near, corners)

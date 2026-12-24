@@ -395,7 +395,7 @@ def _rotate_floop_to_cand(base: list, cand: tuple) -> list:
 def _greedy_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc: tuple, ctx: dict, snap_fn, dist_fn, rot_fn) -> tuple:
     h, w, edge_safe = ctx["h"], ctx["w"], ctx["edge_safe"]
     pad = cells_for_m(0.60, ctx["res"], min_cells=12)
-    zr, zc = np.where(z_mask)
+    zr, zc = np.nonzero(z_mask)
     z_roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
     rem, floops = list(raw_floops), []
     while rem:
@@ -451,7 +451,7 @@ def order_furniture_loops_opt(raw_floops: list, z: dict, z_mask: np.ndarray, cur
         return _greedy_furniture_loops(raw_floops, z, z_mask, cur_rc, ctx, snap_fn, dist_fn, rot_fn)
     h, w, edge_safe, res = ctx["h"], ctx["w"], ctx["edge_safe"], ctx["res"]
     pad = cells_for_m(0.60, res, min_cells=12)
-    zr, zc = np.where(z_mask)
+    zr, zc = np.nonzero(z_mask)
     z_roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
     loop_cands = [_floop_candidate_pts(fl, edge_safe, res) for fl in raw_floops]
     targets = _floop_targets(loop_cands, edge_safe)

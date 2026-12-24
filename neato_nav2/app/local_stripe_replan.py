@@ -235,7 +235,7 @@ def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta
 def _cleared_world_pts(cleared: np.ndarray, tracker, h: int, w: int, r0: int, c0: int, ox: float, oy: float, res: float):
     if tracker is not None and getattr(tracker, "grid", None) is not None and tracker.grid.shape == (h, w):
         cleared = cleared & (~tracker.grid[r0 : r0 + cleared.shape[0], c0 : c0 + cleared.shape[1]])
-    rs, cs = np.where(cleared)
+    rs, cs = np.nonzero(cleared)
     if len(rs) == 0:
         return cleared, []
     pts = [

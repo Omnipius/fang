@@ -84,7 +84,7 @@ function loadAppSandbox() {
     },
   };
   // Strip trailing init() auto-run so tests control execution cleanly
-  const patched = appJsSrc.replace(/\ninit\(\);\s*$/, '\n');
+  const patched = appJsSrc.replace(/\n(?:void\s+)?init\(\);\s*$/, '\n');
   vm.createContext(sandbox);
   vm.runInContext(patched, sandbox, { filename: 'app.js' });
   return { sandbox, getEl, fetches, createdImages };

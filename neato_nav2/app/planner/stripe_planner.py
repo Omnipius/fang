@@ -318,7 +318,7 @@ def _order_boustrophedon_cells(done_cells: list, safe_nav: np.ndarray, start_rc:
 def _brush_covered_cells(cleanable: np.ndarray, runs: list, res: float) -> int:
     if not runs:
         return 0
-    rows, cols = np.where(cleanable)
+    rows, cols = np.nonzero(cleanable)
     if len(rows) == 0:
         return 0
     from PIL import Image, ImageDraw
@@ -398,7 +398,7 @@ def _plan_stripes_for_angle(
     leg_blocked: np.ndarray = None, res: float = 0.05, safe_walls: np.ndarray = None, exit_rc: tuple = None,
 ) -> dict:
     """Boustrophedon cellular decomposition & Held-Karp monotonic stripe routing."""
-    rows, cols = np.where(cleanable)
+    rows, cols = np.nonzero(cleanable)
     if len(rows) == 0:
         return _empty_stripes_result()
     h, w, r_f = cleanable.shape[0], cleanable.shape[1], max(0.01, float(res))

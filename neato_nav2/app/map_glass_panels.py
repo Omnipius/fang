@@ -25,7 +25,7 @@ def _bleed_backed_spans(fe: np.ndarray, big_bleed: np.ndarray, res: float) -> li
     reach = max(5, int(round(0.14 / res)))
     for d in range(1, reach + 1):
         near[d:, :] |= big_bleed[:-d, :]
-    rs, cs = np.where(top_edge & near)
+    rs, cs = np.nonzero(top_edge & near)
     if len(cs) == 0:
         return []
     gap_lim = max(18, int(round(1.30 / res)))
@@ -48,7 +48,7 @@ def _append_span_pt(spans: list, c: int, r: int, gap_lim: int, row_tol: int):
 
 
 def _col_top_row(fe: np.ndarray, r_lo: int, r_hi: int, col: int) -> int:
-    ys = np.where(fe[r_lo : r_hi + 1, col])[0]
+    ys = np.nonzero(fe[r_lo : r_hi + 1, col])[0]
     return int(r_lo + ys[0]) if len(ys) else -1
 
 
@@ -117,7 +117,7 @@ def _panel_floor_row(co_max: list, c0: int, s_a: int, s_b: int, a: int, b: int, 
         return None
     fy = int(math.floor(float(np.median(vals)))) + 1
     if vis_v is not None:
-        vys = np.where(vis_v[r_lo : r_hi + 1, a:b])[0]
+        vys = np.nonzero(vis_v[r_lo : r_hi + 1, a:b])[0]
         if len(vys):
             fy = min(fy, int(r_lo + vys.min()))
     if abs(fy - r_ref) > max(4, int(round(0.08 / res))):
@@ -167,7 +167,7 @@ def _align_span_view(fe: np.ndarray, co_v: np.ndarray, vis_v, occ_v: np.ndarray,
     fe_y = [_col_top_row(fe, r_lo, r_hi, c) for c in range(c0, c1 + 1)]
     co_hi = min(r_hi, r_ref + max(3, int(round(0.08 / res))))
     co_max = [
-        int(r_lo + np.where(co_v[r_lo : co_hi + 1, c])[0][-1]) if np.any(co_v[r_lo : co_hi + 1, c]) else -1
+        int(r_lo + np.nonzero(co_v[r_lo : co_hi + 1, c])[0][-1]) if np.any(co_v[r_lo : co_hi + 1, c]) else -1
         for c in range(c0, c1 + 1)
     ]
     mullions = _detect_mullions(fe_y, co_max, c0, c1, res)

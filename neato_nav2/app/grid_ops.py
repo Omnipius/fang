@@ -358,7 +358,7 @@ def _snap_start_in_mask(mask: np.ndarray, start_rc: tuple):
     sr, sc = int(round(start_rc[0])), int(round(start_rc[1]))
     if 0 <= sr < h and 0 <= sc < w and mask[sr, sc]:
         return (sr, sc)
-    rows, cols = np.where(mask)
+    rows, cols = np.nonzero(mask)
     if len(rows) == 0:
         return None
     idx = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))

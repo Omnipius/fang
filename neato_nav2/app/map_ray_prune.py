@@ -131,7 +131,7 @@ def _iter_components(mask: np.ndarray) -> list:
         return [(lbl[sl] == idx, sl) for idx, sl in enumerate(slices, 1) if sl is not None]
     vis = np.zeros(mask.shape, dtype=bool)
     comps = []
-    rs, cs = np.where(mask)
+    rs, cs = np.nonzero(mask)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
         if not vis[y0, x0]:
             pts = _bfs_comp(mask, vis, y0, x0)

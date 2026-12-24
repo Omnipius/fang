@@ -252,7 +252,7 @@ def _build_stripe_pts(ordered_runs: list, z: dict, ctx: dict) -> list:
 
 
 def _zone_roi(z_mask: np.ndarray, h: int, w: int, res: float) -> tuple:
-    zr, zc = np.where(z_mask)
+    zr, zc = np.nonzero(z_mask)
     if not len(zr):
         return (0, h - 1, 0, w - 1)
     pad = cells_for_m(0.70, res, min_cells=14)
@@ -295,7 +295,7 @@ def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanab
 def _emit_zone_paths(z: dict, z_mask, z_edge, floops, z_stripe_pts, state: dict, ctx: dict, ref_xy: tuple = None) -> tuple:
     h, w, res, ox, oy = ctx["h"], ctx["w"], ctx["res"], ctx["ox"], ctx["oy"]
     pad = cells_for_m(0.80, res, min_cells=16)
-    zr, zc = np.where(z_mask)
+    zr, zc = np.nonzero(z_mask)
     roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad)) if len(zr) else None
     z_obs_dist = np.maximum(0.0, (_distance_from_obstacles(ctx["raw_obs"], bound_box=roi, max_dist=0.60 / max(0.01, res)) - 0.5) * res)
     edge_world = _expand_and_subdivide_edge(z_edge, z_obs_dist, ctx, ref_xy=ref_xy)
