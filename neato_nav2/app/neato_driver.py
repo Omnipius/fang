@@ -123,11 +123,11 @@ class NeatoDriver(
     def _apply_saved_dock_wall(self, cal: dict):
         try:
             rear = float(cal.get("dock_rear_angle_deg", self.dock_rear_angle_deg))
-            if self.dock_rear_angle_deg == 180.0 and math.isfinite(rear):
+            if math.isclose(self.dock_rear_angle_deg, 180.0, abs_tol=1e-6) and math.isfinite(rear):
                 self.dock_rear_angle_deg = rear
             wt = float(cal.get("dock_wall_target_m", 0.0))
             wy = float(cal.get("dock_wall_yaw_ref_rad", self.dock_wall_yaw_ref))
-            if self.dock_wall_target == 0.0 and math.isfinite(wt) and wt > 0.0 and math.isfinite(wy):
+            if self.dock_wall_target <= 0.0 and math.isfinite(wt) and wt > 0.0 and math.isfinite(wy):
                 self.dock_wall_target = wt
                 self.dock_wall_yaw_ref = wy
         except (TypeError, ValueError):

@@ -97,7 +97,7 @@ def _handle_paused_state(runner, s: dict, pose, tracker, vacuum: bool, brush: bo
 
 def _update_idle_pause_timer(runner, pose, vacuum: bool, brush: bool):
     since, now = float(getattr(runner, "_stationary_pause_since", 0.0) or 0.0), time.monotonic()
-    if since == 0.0:
+    if since <= 0.0:
         _record_anchor(runner, pose, now)
     elif runner._motors_desired_on and (now - since) >= 5.0:
         runner._eco_paused_stationary = True
@@ -123,7 +123,7 @@ def _check_eco_turn_off(runner, tracker, px: float, py: float, pth: float, goal_
         runner._reset_cleaned_streak()
         return
     now_m = time.monotonic()
-    if runner._cleaned_streak_ts == 0.0 or runner._cleaned_streak_xy is None:
+    if runner._cleaned_streak_ts <= 0.0 or runner._cleaned_streak_xy is None:
         runner._cleaned_streak_ts, runner._cleaned_streak_xy = now_m, (px, py)
         return
     if (now_m - runner._cleaned_streak_ts) >= 4.0 and math.hypot(px - runner._cleaned_streak_xy[0], py - runner._cleaned_streak_xy[1]) >= 0.50:

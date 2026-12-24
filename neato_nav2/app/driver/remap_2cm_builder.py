@@ -166,7 +166,7 @@ class Remap2cmBuilder:
         best_sc, base_sc, best_pose = -1.0, 0.0, (rx, ry, ty)
         for dx, dy in deltas:
             sc = self._score_pose_2cm(rx + dx, ry + dy, px, py)
-            if is_zero_yaw and dx == 0.0 and dy == 0.0:
+            if is_zero_yaw and abs(dx) < 1e-9 and abs(dy) < 1e-9:
                 base_sc = sc
             if sc > best_sc:
                 best_sc, best_pose = sc, (rx + dx, ry + dy, ty)
@@ -177,8 +177,9 @@ class Remap2cmBuilder:
         deltas = [(a, b) for a in (-step, 0.0, step) for b in (-step, 0.0, step)]
         best_sc, base_sc, best_pose = -1.0, 0.0, (rx, ry, rth)
         for dyaw_d in (-1.0, 0.0, 1.0):
-            sc, bsc, pose = self._search_yaw_slice(rx, ry, rth + math.radians(dyaw_d), lx_r, ly_r, deltas, dyaw_d == 0.0)
-            base_sc = bsc if dyaw_d == 0.0 else base_sc
+            is_zero_yaw = abs(dyaw_d) < 1e-9
+            sc, bsc, pose = self._search_yaw_slice(rx, ry, rth + math.radians(dyaw_d), lx_r, ly_r, deltas, is_zero_yaw)
+            base_sc = bsc if is_zero_yaw else base_sc
             if sc > best_sc:
                 best_sc, best_pose = sc, pose
         return best_pose if (best_sc >= base_sc + 0.5) else (rx, ry, rth)

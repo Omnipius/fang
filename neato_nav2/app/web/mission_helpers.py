@@ -239,7 +239,7 @@ class MissionHelpersMixin:
             self._motor_zero_since = now_r
             why = "at waypoint start" if at_wp_start else "while desired ON"
             self.mgr.get_logger().warning(f"[CLEAN_ECO] Re-arming motors ({why}: vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')})")
-        elif self._motor_zero_since == 0.0:
+        elif self._motor_zero_since <= 0.0:
             self._motor_zero_since = now_r
 
     def _motors_turn_on(self, vacuum: bool, brush: bool, reason: str, force: bool, now: float):
@@ -340,7 +340,7 @@ class MissionHelpersMixin:
         start_wait, last_poll_ts = time.monotonic(), 0.0
         while not self.cancel_ev.is_set() and (time.monotonic() - start_wait) < max_wait_s:
             now_m = time.monotonic()
-            if (now_m - last_poll_ts) >= 60.0 or last_poll_ts == 0.0:
+            if (now_m - last_poll_ts) >= 60.0 or last_poll_ts <= 0.0:
                 last_poll_ts = now_m
                 if self._poll_recharge_done(target_pct, now_m - start_wait):
                     return True

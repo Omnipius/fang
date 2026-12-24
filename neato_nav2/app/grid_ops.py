@@ -274,7 +274,7 @@ def _flat_dijkstra_8(mask_2d: np.ndarray, seeds: list, targets: set = None) -> n
     offsets = np.array([best_seeds[i] for i in indices], dtype=np.float64)
     if len(indices) == 1:
         d = _cs_dijkstra(graph, directed=False, indices=indices[0])
-        return (d + offsets[0] if offsets[0] != 0.0 else d).reshape(h, w).copy()
+        return (d + offsets[0] if abs(offsets[0]) > 1e-12 else d).reshape(h, w).copy()
     dm = _cs_dijkstra(graph, directed=False, indices=indices)
     return np.min(dm + offsets[:, None], axis=0).reshape(h, w).copy()
 

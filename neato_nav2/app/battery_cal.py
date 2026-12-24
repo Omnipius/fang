@@ -42,7 +42,7 @@ def calibrate_battery_pct(
     eff_full = BATT_FULL_RAW_PCT if full_raw is None else float(full_raw)
     if not (math.isfinite(raw) and math.isfinite(eff_empty) and math.isfinite(eff_full)):
         return 0.0
-    if eff_empty == 40.0 and eff_full == 100.0:
+    if math.isclose(eff_empty, 40.0, abs_tol=1e-9) and math.isclose(eff_full, 100.0, abs_tol=1e-9):
         return round(max(0.0, min(100.0, _interp_curve(raw, _BATT_RAW_CURVE))), 1)
     span = max(1.0, eff_full - eff_empty)
     return round(max(0.0, min(100.0, ((raw - eff_empty) / span) * 100.0)), 1)

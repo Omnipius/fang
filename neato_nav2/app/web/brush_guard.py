@@ -238,7 +238,7 @@ class BrushGuard:
         if not low:
             self.low_rpm_since = 0.0
             return False
-        if self.low_rpm_since == 0.0:
+        if self.low_rpm_since <= 0.0:
             self.low_rpm_since = t
             return False
         return self._trigger_entanglement(runner, pose, b_rpm, t) if (t - self.low_rpm_since) >= self.STALL_HOLD_S else False

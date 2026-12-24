@@ -35,7 +35,7 @@ class BumperTapActionsMixin:
     def _compute_grazing_trim(self, ctx: dict) -> tuple:
         if not self._grazing_eligible(ctx): return 0.0, 0.0
         eff_rel = self._grazing_rel_yaw(ctx)
-        if ctx["is_diff"] and ctx["fb_side_sign"] != 0.0:
+        if ctx["is_diff"] and abs(ctx["fb_side_sign"]) > 1e-9:
             c_min, c_max = self._diff_trim_bounds(ctx)
             into = max(0.0, ctx["fb_side_sign"] * eff_rel)
             return -ctx["fb_side_sign"] * max(c_min, min(c_max, into + c_min)), into

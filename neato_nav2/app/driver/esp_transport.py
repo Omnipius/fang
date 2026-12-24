@@ -172,7 +172,7 @@ class EspTransportMixin:
         now = time.monotonic()
         last_t = float(getattr(self, "_last_telem_ts", 0.0) or 0.0)
         last_h = float(getattr(self, "_last_keepalive_roam_hint_ts", 0.0) or 0.0)
-        if last_t > 0.0 and (now - last_t) > 6.5 and (last_h == 0.0 or (now - last_h) >= 30.0):
+        if last_t > 0.0 and (now - last_t) > 6.5 and (last_h <= 0.0 or (now - last_h) >= 30.0):
             self._last_keepalive_roam_hint_ts = now
             self._send_line("#ROAM_CHECK")
             self.get_logger().info(f"[WIFI_HINT] Telemetry silent for {now - last_t:.1f}s -> sent #ROAM_CHECK")

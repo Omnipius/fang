@@ -52,10 +52,11 @@ class BumperSensorsMixin:
     @classmethod
     def _classify_both_front(cls, ls: bool, rs: bool, lead_bit: int, diff_ms) -> dict:
         side_sign = cls._both_front_side_sign(ls, rs, lead_bit)
-        has_diff = diff_ms is not None and side_sign != 0.0
+        side_nonzero = abs(side_sign) > 1e-9
+        has_diff = diff_ms is not None and side_nonzero
         ratio = min(0.70, max(0.0, float(diff_ms) / 120.0)) if has_diff else 0.0
         ratio = 0.55 if (ls != rs and ratio < 0.55) else ratio
-        if side_sign != 0.0 and ratio >= 0.15:
+        if side_nonzero and ratio >= 0.15:
             return {"kind": "lead_lag_front", "side_sign": side_sign, "diff_ratio": ratio, "is_center_frontal": False}
         return {"kind": "center_frontal", "side_sign": 0.0, "diff_ratio": 0.0, "is_center_frontal": True}
 
