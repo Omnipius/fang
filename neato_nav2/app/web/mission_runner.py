@@ -75,6 +75,13 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         if self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
 
+    def clear_error(self) -> bool:
+        with self.lock:
+            if self.state in ("fault", "error") and not (self.thread and self.thread.is_alive()):
+                self.state, self.message = "idle", "Idle"
+                return True
+        return False
+
     @staticmethod
     def _count_plan_wps(zone_plans: list) -> int:
         return sum(

@@ -113,6 +113,7 @@ def _handle_post(node, path: str, body: dict):
         "/internal/mapping/stop": lambda: node.stop_mapping(),
         "/internal/live_env/reset": lambda: node._reset_live_env(),
         "/internal/live_env/commit_furniture": lambda: node.commit_furniture_updates(),
+        "/internal/clear_error": lambda: node.clear_robot_error(),
     }
     fn = routes.get(path)
     return (fn(), 200) if fn is not None else ({"error": "Not found"}, 404)

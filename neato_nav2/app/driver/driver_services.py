@@ -283,6 +283,16 @@ class DriverServicesMixin:
         res.success, res.message = True, "Brush OFF"
         return res
 
+    def clear_robot_error(self) -> dict:
+        """Clear driver error text and send SetUIError clearall to the robot if connected."""
+        self.last_error = ""
+        sent = bool(self._send_line("SetUIError clearall")) if getattr(self, "sock", None) else False
+        return {
+            "success": True,
+            "robot_cleared": sent,
+            "message": "Robot error cleared via bridge" if sent else "Driver error cleared (bridge not connected)",
+        }
+
     def _already_off_dock(self):
         if not (self.ext_pwr == 0 and self.vext_v < 5.0):
             return None

@@ -38,6 +38,7 @@ from web.mission_runner import CleanMissionRunner
 from web.nav2_manager import Nav2Manager
 from web.routes_control import (
     build_mqtt_state,
+    clear_all_errors,
     make_mqtt_handlers,
     register_control_routes,
     start_idle_watchdog,
@@ -67,7 +68,7 @@ def create_app():
         get_state_fn=lambda: build_mqtt_state(mgr, mission),
         logger=mgr.get_logger(),
         sw_version=ADDON_VERSION,
-        on_clear_error=mgr.clear_error,
+        on_clear_error=lambda: clear_all_errors(mgr, mission),
     )
     start_idle_watchdog(mgr, mission)
 

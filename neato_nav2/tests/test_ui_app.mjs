@@ -277,3 +277,14 @@ test('setMode(draw_bo) activates drawbar and draw() renders first clicked vertex
   );
   assert.ok(sandbox.__arcs >= 1);
 });
+
+test('renderStatus shows err_banner on mission fault even when error_state is null', () => {
+  const { sandbox, getEl } = loadAppSandbox();
+  vm.runInContext(
+    `st = { version: '0.0.1-alpha.172', nav_state: 'standby', error_state: null, status: { engaged: false }, mission: { state: 'fault', message: 'Localization lost' }, keepout_sync: { ok: true } };
+     renderStatus();`,
+    sandbox,
+  );
+  assert.equal(getEl('err_banner').style.display, 'flex');
+  assert.equal(getEl('err_txt').innerText, 'Localization lost');
+});

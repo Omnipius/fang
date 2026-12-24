@@ -238,6 +238,12 @@ def _register_calib_routes(app, mgr, mission, calibrator):
     app.router.add_post("/api/calibration/reset", h_calib_reset)
 
 
+def clear_all_errors(mgr, mission) -> dict:
+    """Clear latched mission fault, add-on error state, and the robot's onboard error."""
+    mission.clear_error()
+    return mgr.clear_error()
+
+
 def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
     async def h_disengage(_):
         mission.cancel()
@@ -274,7 +280,7 @@ def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
         app.router.add_post(f"/api/{path}", lambda _, p=path: _json_bg(mgr.call_driver, "POST", f"/internal/{p}", None, 10.0))
     app.router.add_get("/api/diagnostics", h_diag)
     app.router.add_get("/api/diagnostics/runs/{id}", h_diag_run)
-    app.router.add_post("/api/error/clear", lambda _: _json_bg(mgr.clear_error))
+    app.router.add_post("/api/error/clear", lambda _: _json_bg(clear_all_errors, mgr, mission))
     app.router.add_get("/api/calibration", lambda _: _json_bg(calibrator.get_status))
     _register_auto_cal_routes(app, mgr)
 

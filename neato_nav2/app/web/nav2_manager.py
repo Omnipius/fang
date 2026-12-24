@@ -27,6 +27,8 @@ from web.config import (
     MAP_PGM,
     MAP_RAW_PGM,
     _default_status,
+    _ha_button_for,
+    _ha_press_button,
     _turn_bridge_switch_off,
     load_map_meta,
 )
@@ -372,15 +374,33 @@ class Nav2Manager(MappingManagerMixin):
             self.mqtt_bridge.publish_state()
         return rec
 
+    def _clear_robot_side_error(self) -> tuple:
+        if self.is_running() and (self.latest_status or {}).get("engaged"):
+            res = self.call_driver("POST", "/internal/clear_error", {}, timeout=5.0)
+            if res.get("robot_cleared"):
+                return True, "tcp_bridge"
+        if _ha_press_button(_ha_button_for("clear_errors")):
+            _ha_press_button(_ha_button_for("update_status"))
+            return True, "ha_button"
+        return False, "none"
+
     def clear_error(self) -> dict:
         self.diag.clear_error()
         self.error_state = None
+        if isinstance(self.latest_status, dict):
+            self.latest_status["last_error"] = ""
         if not self.is_running():
             self.stack_mode = "standby"
             self.nav_state = "standby"
+        robot_cleared, via = self._clear_robot_side_error()
         if self.mqtt_bridge:
             self.mqtt_bridge.publish_state()
-        return {"success": True, "message": "Error state cleared"}
+        return {
+            "success": True,
+            "robot_cleared": robot_cleared,
+            "robot_clear_via": via,
+            "message": "Error state and robot error cleared" if robot_cleared else "Error state cleared",
+        }
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
         self.last_amcl = [float(x), float(y), float(yaw)]

@@ -546,6 +546,7 @@ function renderStatus() {
     ? `Motion: ${lm.smoothness_grade} | dist=${lm.distance_m}m | stops=${lm.stop_count} (${lm.stops_per_min}/min) | stopped=${lm.stopped_pct}%`
     : '';
   const eb = document.getElementById('err_banner');
+  const missionFault = !err && (m.state === 'fault' || m.state === 'error');
   if (err) {
     const q = err.clearances || {};
     const p = err.pose || [];
@@ -553,6 +554,9 @@ function renderStatus() {
     document.getElementById('err_txt').innerText =
       `[${err.code}] ${err.message} | pose=[${(p[0]||0).toFixed(2)}, ${(p[1]||0).toFixed(2)}] ` +
       `| clr(f/l/r/b)=${q.fwd??'-'}/${q.left??'-'}/${q.right??'-'}/${q.rear??'-'}m`;
+  } else if (missionFault) {
+    eb.style.display = 'flex';
+    document.getElementById('err_txt').innerText = m.message || 'Mission fault';
   } else {
     eb.style.display = 'none';
   }

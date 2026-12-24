@@ -65,10 +65,19 @@ def _ha_get_state(entity_id: str) -> str:
         return ""
 
 
-def _ha_press_button(entity_id: str):
+def _ha_button_for(suffix: str) -> str:
+    """Derive a Neato ESPHome button entity ID from BRIDGE_SWITCH (defaults to neato_vacuum)."""
+    if BRIDGE_SWITCH.startswith("switch.") and BRIDGE_SWITCH.endswith("_nav2_bridge"):
+        prefix = BRIDGE_SWITCH[len("switch."):-len("_nav2_bridge")]
+        if prefix:
+            return f"button.{prefix}_{suffix}"
+    return f"button.neato_vacuum_{suffix}"
+
+
+def _ha_press_button(entity_id: str) -> bool:
     """Press a Home Assistant button entity via Supervisor REST API."""
     if not SUPERVISOR_TOKEN:
-        return
+        return False
     try:
         req = urllib.request.Request(
             "http://supervisor/core/api/services/button/press",
@@ -78,8 +87,9 @@ def _ha_press_button(entity_id: str):
         )
         with urllib.request.urlopen(req, timeout=5.0) as r:
             r.read()
+            return 200 <= getattr(r, "status", 200) < 300
     except Exception:
-        pass
+        return False
 
 
 def _detect_addon_version() -> str:
