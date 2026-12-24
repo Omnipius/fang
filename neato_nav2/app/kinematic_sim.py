@@ -98,9 +98,15 @@ class _KinematicRunner:
         self._last_col_xy = (self.x, self.y)
         self._last_col_t = self.t_s
 
+    def _far_from_last_path(self) -> bool:
+        return math.hypot(self.x - self.sim_path[-1][0], self.y - self.sim_path[-1][1]) >= 0.05
+
+    def _need_sim_path_pt(self) -> bool:
+        return (not self.sim_path) or self._far_from_last_path()
+
     def _append_sim_path(self, active_clean: bool):
-        if not self.sim_path or math.hypot(self.x - self.sim_path[-1][0], self.y - self.sim_path[-1][1]) >= 0.05:
-            self.sim_path.append([round(self.x, 3), round(self.y, 3), 1 if active_clean else 0])
+        if self._need_sim_path_pt():
+            self.sim_path.append([round(self.x, 3), round(self.y, 3), int(bool(active_clean))])
 
     def _record_step(self, phase: str, zid: str, planned_seg: tuple, active_clean: bool):
         dev = _point_to_seg_dist(self.x, self.y, planned_seg[0], planned_seg[1], planned_seg[2], planned_seg[3])
@@ -126,23 +132,40 @@ class _KinematicRunner:
         self.dist_m += math.hypot(dx, dy)
         self.t_s += dt
 
+    def _rotate_tick(self, ty: float, phase: str, zid: str, planned_seg: tuple, active_clean: bool) -> bool:
+        err = _wrap_angle(ty - self.th)
+        if abs(err) < 0.025:
+            self.vth = 0.0
+            return True
+        mag = _clamp(0.95 * abs(err), 0.07, 0.38)
+        self._step_dynamics(0.0, mag if err >= 0.0 else -mag, dt=0.10)
+        self._record_step(phase, zid, planned_seg, active_clean)
+        return False
+
     def rotate_to(self, target_yaw: float, phase: str, zid: str, planned_seg: tuple, active_clean: bool = True):
-        ty = _wrap_angle(float(target_yaw))
-        self.vx = 0.0
-        for _ in range(160):
-            err = _wrap_angle(ty - self.th)
-            if abs(err) < 0.025:
-                self.vth = 0.0
-                break
-            mag = _clamp(0.95 * abs(err), 0.07, 0.38)
-            wt = mag if err >= 0.0 else -mag
-            self._step_dynamics(0.0, wt, dt=0.10)
-            self._record_step(phase, zid, planned_seg, active_clean)
-        self.vx = 0.0
-        self.vth = 0.0
+        ty, self.vx, step, done = _wrap_angle(float(target_yaw)), 0.0, 0, False
+        while (not done) and step < 160:
+            done = self._rotate_tick(ty, phase, zid, planned_seg, active_clean)
+            step += 1
+        self.vx = self.vth = 0.0
 
     def _ir_wall_lost(self, stop_on_ir_falloff: bool, dist_m: float) -> bool:
         return stop_on_ir_falloff and dist_m < 0.0 and not has_right_wall_on_map(self.x, self.y, self.th, self.solid_obs, self.res, self.ox, self.oy, self.h, self.w, self.d_half_w)
+
+    def _move_linear_tick(self, direction: float, target: float, sx: float, sy: float, speed_mps: float, phase: str, zid: str, planned_seg: tuple, stop_on_ir_falloff: bool, dist_m: float, active_clean: bool) -> bool:
+        rem = target - math.hypot(self.x - sx, self.y - sy)
+        if rem <= 0.015:
+            return True
+        spd = min(float(speed_mps), max(0.030, 0.45 * rem + 0.020))
+        self._step_dynamics(direction * spd, 0.0, dt=0.10)
+        self._record_step(phase, zid, planned_seg, active_clean)
+        return self._ir_wall_lost(stop_on_ir_falloff, dist_m)
+
+    def _move_linear_loop(self, direction: float, target: float, speed_mps: float, phase: str, zid: str, planned_seg: tuple, stop_on_ir_falloff: bool, dist_m: float, active_clean: bool):
+        sx, sy, step, done = self.x, self.y, 0, False
+        while (not done) and step < 150:
+            done = self._move_linear_tick(direction, target, sx, sy, speed_mps, phase, zid, planned_seg, stop_on_ir_falloff, dist_m, active_clean)
+            step += 1
 
     def move_linear(
         self, dist_m: float, speed_mps: float, phase: str, zid: str, planned_seg: tuple,
@@ -150,40 +173,30 @@ class _KinematicRunner:
     ):
         if abs(dist_m) < 0.015 or self._ir_wall_lost(stop_on_ir_falloff, dist_m):
             return
-        direction, target, sx, sy = (1.0 if dist_m >= 0.0 else -1.0), abs(float(dist_m)), self.x, self.y
         self.vth = 0.0
-        for _ in range(150):
-            rem = target - math.hypot(self.x - sx, self.y - sy)
-            if rem <= 0.015:
-                break
-            spd = min(float(speed_mps), max(0.030, 0.45 * rem + 0.020))
-            self._step_dynamics(direction * spd, 0.0, dt=0.10)
-            self._record_step(phase, zid, planned_seg, active_clean)
-            if self._ir_wall_lost(stop_on_ir_falloff, dist_m):
-                break
-        self.vx = 0.0
-        self.vth = 0.0
+        self._move_linear_loop(1.0 if dist_m >= 0.0 else -1.0, abs(float(dist_m)), speed_mps, phase, zid, planned_seg, stop_on_ir_falloff, dist_m, active_clean)
+        self.vx = self.vth = 0.0
+
+    def _is_edge_wall_leg(self, profile: str, phase: str, final_yaw) -> bool:
+        return profile == "edge" and final_yaw is not None and phase != "edge_reengage"
 
     def _edge_plane_state(self, gx: float, gy: float, profile: str, phase: str, final_yaw):
         d_goal = math.hypot(gx - self.x, gy - self.y)
-        if not (profile == "edge" and final_yaw is not None and phase != "edge_reengage"):
+        if not self._is_edge_wall_leg(profile, phase, final_yaw):
             return d_goal, False, 0.0, False, d_goal, 0.0, False
         psi_wall = _wrap_angle(self.th - final_yaw)
         wall_aligned = abs(psi_wall) < 0.55
         fx_w, fy_w = math.cos(final_yaw), math.sin(final_yaw)
-        along_rem = (gx - self.x) * fx_w + (gy - self.y) * fy_w
-        lat_err = -(gx - self.x) * fy_w + (gy - self.y) * fx_w
+        along_rem, lat_err = (gx - self.x) * fx_w + (gy - self.y) * fy_w, -(gx - self.x) * fy_w + (gy - self.y) * fx_w
         reached = wall_aligned and along_rem <= 0.035 and abs(lat_err) <= 0.16 and d_goal <= 0.20
         return d_goal, True, psi_wall, wall_aligned, along_rem, lat_err, reached
 
     def _update_rotate_flag(self, rotating: bool, herr: float, near_edge_plane: bool) -> bool:
         if near_edge_plane:
             return False
-        if not rotating and abs(herr) > 0.90:
-            return True
-        if rotating and abs(herr) < 0.18:
-            return False
-        return rotating
+        if rotating:
+            return abs(herr) >= 0.18
+        return abs(herr) > 0.90
 
     def _rotate_cmd(self, herr: float, profile: str) -> tuple:
         if abs(self.vx) > 0.03:
@@ -213,6 +226,10 @@ class _KinematicRunner:
         max_w = 0.40 if profile in ("edge", "clean") else 0.50
         return self._edge_end_cmd(vt, _clamp(vt * kappa, -max_w, max_w), d_goal, edge_state)
 
+    @staticmethod
+    def _near_edge_plane(edge_leg: bool, aligned: bool, along_rem: float, lat_err: float) -> bool:
+        return edge_leg and aligned and -0.05 < along_rem <= 0.22 and abs(lat_err) <= 0.22
+
     def _step_polyline(self, poly: list, gx: float, gy: float, idx_hint: int, base_la: float, arrive_r: float, profile: str, phase: str, zid: str, planned_seg: tuple, final_yaw, rotating: bool, active_clean: bool):
         d_goal, edge_leg, psi_wall, aligned, along_rem, lat_err, reached = self._edge_plane_state(gx, gy, profile, phase, final_yaw)
         if d_goal < arrive_r or reached:
@@ -221,26 +238,40 @@ class _KinematicRunner:
         dx, dy, c, s = cx - self.x, cy - self.y, math.cos(self.th), math.sin(self.th)
         lx, ly = c * dx + s * dy, -s * dx + c * dy
         herr = math.atan2(ly, lx)
-        near_plane = edge_leg and aligned and -0.05 < along_rem <= 0.22 and abs(lat_err) <= 0.22
-        rotating = self._update_rotate_flag(rotating, herr, near_plane)
+        rotating = self._update_rotate_flag(rotating, herr, self._near_edge_plane(edge_leg, aligned, along_rem, lat_err))
         vt, wt = self._compute_polyline_cmd(lx, ly, herr, cte, d_goal, profile, rotating, (edge_leg, psi_wall, aligned, along_rem))
         self._step_dynamics(vt, wt, dt=0.10)
         self._record_step(phase, zid, planned_seg, active_clean)
         return rotating, idx_hint
 
+    @staticmethod
+    def _polyline_params(profile: str) -> tuple:
+        return (0.045, 0.26) if profile in ("edge", "clean") else (0.080, 0.40)
+
     def follow_polyline(self, poly: list, profile: str, phase: str, zid: str, planned_seg: tuple, active_clean: bool = True, final_yaw: float = None):
         if not poly:
             return
         gx, gy = float(poly[-1][0]), float(poly[-1][1])
-        is_fine = profile in ("edge", "clean")
-        arrive_r, base_la = (0.045 if is_fine else 0.080), (0.26 if is_fine else 0.40)
-        rotating, idx_hint = False, 0
-        for _ in range(1200):
-            nxt = self._step_polyline(poly, gx, gy, idx_hint, base_la, arrive_r, profile, phase, zid, planned_seg, final_yaw, rotating, active_clean)
-            if nxt is None:
-                break
-            rotating, idx_hint = nxt
+        arrive_r, base_la = self._polyline_params(profile)
+        nxt, step = (False, 0), 0
+        while nxt is not None and step < 1200:
+            nxt = self._step_polyline(poly, gx, gy, nxt[1], base_la, arrive_r, profile, phase, zid, planned_seg, final_yaw, nxt[0], active_clean)
+            step += 1
         self.vx = self.vth = 0.0
+
+
+def _step_edge_wp(runner: _KinematicRunner, prev_xy: tuple, wpt: dict, zid: str) -> tuple:
+    act, ph = str(wpt.get("action") or "drive"), str(wpt.get("phase") or "edge")
+    wx, wy, wyaw = float(wpt["x"]), float(wpt["y"]), float(wpt["yaw"])
+    seg = (prev_xy[0], prev_xy[1], wx, wy)
+    if act == "rotate":
+        runner.rotate_to(wyaw, ph, zid, (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]), active_clean=True)
+        return prev_xy
+    if act == "reverse":
+        runner.move_linear(-abs(float(wpt.get("dist_m", 0.10))), 0.06, ph, zid, seg, stop_on_ir_falloff=bool(wpt.get("stop_on_ir_falloff", False)), active_clean=True)
+        return (wx, wy)
+    runner.follow_polyline([prev_xy, (wx, wy)], "edge", ph, zid, seg, active_clean=True, final_yaw=wyaw)
+    return (wx, wy)
 
 
 def _run_edge_loop(runner: _KinematicRunner, maps: dict, loop_wps: list, zid: str):
@@ -248,22 +279,7 @@ def _run_edge_loop(runner: _KinematicRunner, maps: dict, loop_wps: list, zid: st
     transit_between(runner, maps, float(w0["x"]), float(w0["y"]), zid)
     prev_xy = (float(w0["x"]), float(w0["y"]))
     for wpt in loop_wps[1:]:
-        act = str(wpt.get("action") or "drive")
-        ph = str(wpt.get("phase") or "edge")
-        wx, wy, wyaw = float(wpt["x"]), float(wpt["y"]), float(wpt["yaw"])
-        seg = (prev_xy[0], prev_xy[1], wx, wy)
-        if act == "rotate":
-            runner.rotate_to(wyaw, ph, zid, (prev_xy[0], prev_xy[1], prev_xy[0], prev_xy[1]), active_clean=True)
-        elif act == "reverse":
-            d_m = -abs(float(wpt.get("dist_m", 0.10)))
-            runner.move_linear(
-                d_m, 0.06, ph, zid, seg,
-                stop_on_ir_falloff=bool(wpt.get("stop_on_ir_falloff", False)), active_clean=True,
-            )
-            prev_xy = (wx, wy)
-        else:
-            runner.follow_polyline([prev_xy, (wx, wy)], "edge", ph, zid, seg, active_clean=True, final_yaw=wyaw)
-            prev_xy = (wx, wy)
+        prev_xy = _step_edge_wp(runner, prev_xy, wpt, zid)
 
 
 def _needs_stripe_transit(runner: _KinematicRunner, maps: dict, wx: float, wy: float) -> bool:
@@ -305,6 +321,13 @@ def _zone_edge_loops(zp: dict) -> list:
     return base + [fl for fl in (zp.get("furniture_edge_waypoints") or []) if fl]
 
 
+def _simulate_zone(runner: _KinematicRunner, maps: dict, zp: dict):
+    zid = str(zp.get("zone_id") or "")
+    for loop_wps in _zone_edge_loops(zp):
+        _run_edge_loop(runner, maps, loop_wps, zid)
+    _run_zone_stripes(runner, maps, zp.get("stripe_waypoints") or [], zid)
+
+
 def simulate_plan(
     plan: dict, map_pgm: str, meta: dict, keepout_pgm: str = "", start_xy: tuple = (0.0, 0.0), start_yaw: float = 0.0, kinematics: dict = None,
 ) -> dict:
@@ -313,8 +336,5 @@ def simulate_plan(
     runner = _KinematicRunner(maps["obs_dist_m"], maps["solid_obs"], maps["safe_cells"], maps["res"], maps["ox"], maps["oy"], maps["h"], maps["w"], kinematics or {})
     runner.set_pose(float(start_xy[0]), float(start_xy[1]), float(start_yaw))
     for zp in plan.get("zone_plans") or []:
-        zid = str(zp.get("zone_id") or "")
-        for loop_wps in _zone_edge_loops(zp):
-            _run_edge_loop(runner, maps, loop_wps, zid)
-        _run_zone_stripes(runner, maps, zp.get("stripe_waypoints") or [], zid)
+        _simulate_zone(runner, maps, zp)
     return build_sim_report(runner)

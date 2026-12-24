@@ -22,29 +22,42 @@ def _cross_struct(radius: int) -> np.ndarray:
     return (np.abs(xx) + np.abs(yy)) <= r
 
 
+def _apply_morph_slice(out: np.ndarray, sl: np.ndarray, dilate_op: bool):
+    if dilate_op:
+        out |= sl
+    else:
+        out &= sl
+
+
+def _cross_op_row(out: np.ndarray, padded: np.ndarray, r: int, h: int, w: int, dy: int, dilate_op: bool):
+    rem = r - abs(dy)
+    for dx in range(-rem, rem + 1):
+        _apply_morph_slice(out, padded[r + dy : r + dy + h, r + dx : r + dx + w], dilate_op)
+
+
 def _cross_op_np(mask: np.ndarray, r: int, dilate_op: bool) -> np.ndarray:
     h, w = mask.shape
     padded = np.pad(mask, r, mode="constant", constant_values=False)
     out = np.zeros((h, w), dtype=bool) if dilate_op else np.ones((h, w), dtype=bool)
     for dy in range(-r, r + 1):
-        rem = r - abs(dy)
-        for dx in range(-rem, rem + 1):
-            sl = padded[r + dy : r + dy + h, r + dx : r + dx + w]
-            if dilate_op:
-                out |= sl
-            else:
-                out &= sl
+        _cross_op_row(out, padded, r, h, w, dy, dilate_op)
     return out
+
+
+def _cross_op_ndi(mask: np.ndarray, r: int, dilate_op: bool) -> np.ndarray:
+    st = _cross_struct(r)
+    return _ndi.binary_dilation(mask, structure=st, border_value=0) if dilate_op else _ndi.binary_erosion(mask, structure=st, border_value=0)
 
 
 def _cross_op(mask: np.ndarray, radius: int, dilate_op: bool) -> np.ndarray:
     r = int(radius)
     if r <= 0:
         return mask.copy()
-    if _ndi is not None:
-        st = _cross_struct(r)
-        return _ndi.binary_dilation(mask, structure=st, border_value=0) if dilate_op else _ndi.binary_erosion(mask, structure=st, border_value=0)
-    return _cross_op_np(mask, r, dilate_op)
+    return _cross_op_ndi(mask, r, dilate_op) if _ndi is not None else _cross_op_np(mask, r, dilate_op)
+
+
+def _op_1d_slice(padded: np.ndarray, r: int, h: int, w: int, axis: int, d: int) -> np.ndarray:
+    return padded[r + d : r + d + h, :] if axis == 0 else padded[:, r + d : r + d + w]
 
 
 def _op_1d_np(mask: np.ndarray, r: int, axis: int, dilate_op: bool) -> np.ndarray:
@@ -53,22 +66,20 @@ def _op_1d_np(mask: np.ndarray, r: int, axis: int, dilate_op: bool) -> np.ndarra
     padded = np.pad(mask, pad_spec, mode="constant", constant_values=False)
     out = np.zeros((h, w), dtype=bool) if dilate_op else np.ones((h, w), dtype=bool)
     for d in range(-r, r + 1):
-        sl = padded[r + d : r + d + h, :] if axis == 0 else padded[:, r + d : r + d + w]
-        if dilate_op:
-            out |= sl
-        else:
-            out &= sl
+        _apply_morph_slice(out, _op_1d_slice(padded, r, h, w, axis, d), dilate_op)
     return out
+
+
+def _op_1d_ndi(mask: np.ndarray, r: int, axis: int, dilate_op: bool) -> np.ndarray:
+    st = np.ones((1, 2 * r + 1), dtype=bool) if axis == 1 else np.ones((2 * r + 1, 1), dtype=bool)
+    return _ndi.binary_dilation(mask, structure=st, border_value=0) if dilate_op else _ndi.binary_erosion(mask, structure=st, border_value=0)
 
 
 def _op_1d(mask: np.ndarray, radius: int, axis: int, dilate_op: bool) -> np.ndarray:
     r = int(radius)
     if r <= 0:
         return mask.copy()
-    if _ndi is not None:
-        st = np.ones((1, 2 * r + 1), dtype=bool) if axis == 1 else np.ones((2 * r + 1, 1), dtype=bool)
-        return _ndi.binary_dilation(mask, structure=st, border_value=0) if dilate_op else _ndi.binary_erosion(mask, structure=st, border_value=0)
-    return _op_1d_np(mask, r, axis, dilate_op)
+    return _op_1d_ndi(mask, r, axis, dilate_op) if _ndi is not None else _op_1d_np(mask, r, axis, dilate_op)
 
 
 def _close_1d(mask: np.ndarray, radius: int, axis: int) -> np.ndarray:
@@ -90,12 +101,16 @@ def _border_coords(h: int, w: int) -> list:
     return top_bot + sides
 
 
+def _seed_at_if_unvisited(not_free: np.ndarray, ext: np.ndarray, y: int, x: int):
+    if not_free[y, x] and not ext[y, x]:
+        _bfs_comp(not_free, ext, y, x)
+
+
 def _seed_border_bfs(not_free: np.ndarray) -> np.ndarray:
     h, w = not_free.shape
     ext = np.zeros((h, w), dtype=bool)
     for y, x in _border_coords(h, w):
-        if not_free[y, x] and not ext[y, x]:
-            _bfs_comp(not_free, ext, y, x)
+        _seed_at_if_unvisited(not_free, ext, y, x)
     return ext
 
 
@@ -107,6 +122,17 @@ def _fill_interior_holes(mask: np.ndarray) -> np.ndarray:
     return ~_seed_border_bfs(~mask)
 
 
+def _push_4nbr(mask: np.ndarray, vis: np.ndarray, q: deque, h: int, w: int, ny: int, nx: int):
+    if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
+        vis[ny, nx] = True
+        q.append((ny, nx))
+
+
+def _push_4nbrs(mask: np.ndarray, vis: np.ndarray, q: deque, h: int, w: int, cy: int, cx: int):
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        _push_4nbr(mask, vis, q, h, w, cy + dy, cx + dx)
+
+
 def _bfs_comp(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
     h, w = mask.shape
     q = deque([(y0, x0)])
@@ -115,34 +141,40 @@ def _bfs_comp(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
     while q:
         cy, cx = q.popleft()
         comp.append((cy, cx))
-        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            ny, nx = cy + dy, cx + dx
-            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
-                vis[ny, nx] = True
-                q.append((ny, nx))
+        _push_4nbrs(mask, vis, q, h, w, cy, cx)
     return comp
+
+
+def _comp_slice_item(pts: list) -> tuple:
+    ys, xs = zip(*pts)
+    y_lo, y_hi, x_lo, x_hi = min(ys), max(ys) + 1, min(xs), max(xs) + 1
+    cm = np.zeros((y_hi - y_lo, x_hi - x_lo), dtype=bool)
+    cm[np.asarray(ys) - y_lo, np.asarray(xs) - x_lo] = True
+    return cm, (slice(y_lo, y_hi), slice(x_lo, x_hi))
+
+
+def _append_comp_np(mask: np.ndarray, vis: np.ndarray, comps: list, y0: int, x0: int):
+    if not vis[y0, x0]:
+        comps.append(_comp_slice_item(_bfs_comp(mask, vis, y0, x0)))
+
+
+def _iter_components_np(mask: np.ndarray) -> list:
+    vis = np.zeros(mask.shape, dtype=bool)
+    comps = []
+    rs, cs = np.nonzero(mask)
+    for y0, x0 in zip(rs.tolist(), cs.tolist()):
+        _append_comp_np(mask, vis, comps, y0, x0)
+    return comps
 
 
 def _iter_components(mask: np.ndarray) -> list:
     if not np.any(mask):
         return []
-    if _ndi is not None:
-        lbl, _n = _ndi.label(mask, structure=_cross_struct(1))
-        slices = _ndi.find_objects(lbl)
-        return [(lbl[sl] == idx, sl) for idx, sl in enumerate(slices, 1) if sl is not None]
-    vis = np.zeros(mask.shape, dtype=bool)
-    comps = []
-    rs, cs = np.nonzero(mask)
-    for y0, x0 in zip(rs.tolist(), cs.tolist()):
-        if not vis[y0, x0]:
-            pts = _bfs_comp(mask, vis, y0, x0)
-            ys, xs = zip(*pts)
-            y_lo, y_hi = min(ys), max(ys) + 1
-            x_lo, x_hi = min(xs), max(xs) + 1
-            cm = np.zeros((y_hi - y_lo, x_hi - x_lo), dtype=bool)
-            cm[np.asarray(ys) - y_lo, np.asarray(xs) - x_lo] = True
-            comps.append((cm, (slice(y_lo, y_hi), slice(x_lo, x_hi))))
-    return comps
+    if _ndi is None:
+        return _iter_components_np(mask)
+    lbl, _n = _ndi.label(mask, structure=_cross_struct(1))
+    slices = _ndi.find_objects(lbl)
+    return [(lbl[sl] == idx, sl) for idx, sl in enumerate(slices, 1) if sl is not None]
 
 
 def _pad_slice(sl: tuple, shape: tuple, pad: int = 1) -> tuple:
@@ -174,18 +206,30 @@ def _keep_stage_a_comp(cm: np.ndarray, sl: tuple, area_m2: float, support: float
     return area_m2 >= 0.20 and support >= 0.55
 
 
+def _restore_one_bridge(out: np.ndarray, cm: np.ndarray, sl: tuple, kept_dil: np.ndarray, pruned_dil: np.ndarray):
+    if np.any(cm & kept_dil[sl]) and not np.any(cm & pruned_dil[sl]):
+        out[sl] |= cm
+
+
 def _restore_safe_bridges(free: np.ndarray, closed_occ: np.ndarray, kept: np.ndarray, pruned_mask: np.ndarray) -> np.ndarray:
     """Restore narrow free gaps connecting only to kept floor, never bleed stems or trapped pockets."""
     bridges = free & closed_occ
     if not np.any(bridges):
         return kept
-    kept_dil = _cross_op(kept, 1, True)
-    pruned_dil = _cross_op(pruned_mask, 1, True)
-    out = kept.copy()
+    kept_dil, pruned_dil, out = _cross_op(kept, 1, True), _cross_op(pruned_mask, 1, True), kept.copy()
     for cm, sl in _iter_components(bridges):
-        if np.any(cm & kept_dil[sl]) and not np.any(cm & pruned_dil[sl]):
-            out[sl] |= cm
+        _restore_one_bridge(out, cm, sl, kept_dil, pruned_dil)
     return out
+
+
+def _classify_stage_a_comp(kept: np.ndarray, pruned_mask: np.ndarray, cm: np.ndarray, sl: tuple, occ_near: np.ndarray, bridge_only: np.ndarray, res: float, visited_mask) -> int:
+    area_m2 = int(np.count_nonzero(cm)) * res * res
+    support = _outer_wall_support(cm, sl, occ_near, bridge_only)
+    if _keep_stage_a_comp(cm, sl, area_m2, support, visited_mask):
+        kept[sl] |= cm
+        return 0
+    pruned_mask[sl] |= cm
+    return 1
 
 
 def _stage_a_specular_fans(free: np.ndarray, occ: np.ndarray, occ_near: np.ndarray, res: float, visited_mask) -> tuple:
@@ -195,48 +239,33 @@ def _stage_a_specular_fans(free: np.ndarray, occ: np.ndarray, occ_near: np.ndarr
     n8 = p8[:-2, :-2] + p8[:-2, 1:-1] + p8[:-2, 2:] + p8[1:-1, :-2] + p8[1:-1, 2:] + p8[2:, :-2] + p8[2:, 1:-1] + p8[2:, 2:]
     occ_wall = occ & (n8 > 0)
     closed_occ = _morph_close_cross(occ_wall, r_bar) | (_close_1d(occ_wall, r_1d, 1) & (~occ_wall)) | (_close_1d(occ_wall, r_1d, 0) & (~occ_wall))
-    # Exclude only synthetic closing bridges, never real occupied walls.
     bridge_only = closed_occ & (~occ)
-    split_free = free & (~closed_occ)
-    comps = _iter_components(split_free)
+    comps = _iter_components(free & (~closed_occ))
     if len(comps) <= 1:
         return free.copy(), np.zeros_like(free, dtype=bool), 0, 0
     comps.sort(key=lambda item: int(np.count_nonzero(item[0])), reverse=True)
-    main_cm, main_sl = comps[0]
-    kept = np.zeros_like(free, dtype=bool)
-    kept[main_sl] |= main_cm
-    pruned_mask = np.zeros_like(free, dtype=bool)
-    pruned_lobes = 0
-    for cm, sl in comps[1:]:
-        area_m2 = int(np.count_nonzero(cm)) * res * res
-        support = _outer_wall_support(cm, sl, occ_near, bridge_only)
-        if _keep_stage_a_comp(cm, sl, area_m2, support, visited_mask):
-            kept[sl] |= cm
-        else:
-            pruned_mask[sl] |= cm
-            pruned_lobes += 1
+    kept, pruned_mask = np.zeros_like(free, dtype=bool), np.zeros_like(free, dtype=bool)
+    kept[comps[0][1]] |= comps[0][0]
+    pruned_lobes = sum(_classify_stage_a_comp(kept, pruned_mask, cm, sl, occ_near, bridge_only, res, visited_mask) for cm, sl in comps[1:])
     kept = _restore_safe_bridges(free, closed_occ, kept, pruned_mask)
     spec_bar = _cross_op(pruned_mask, r_bar + 1, True) & closed_occ & _cross_op(kept, r_bar + 1, True)
     return kept, spec_bar, int(np.count_nonzero(pruned_mask)), pruned_lobes
 
 
+def _prune_one_horn(out: np.ndarray, cm: np.ndarray, sl: tuple, occ_near: np.ndarray, opened: np.ndarray, min_support: float, visited_mask) -> tuple:
+    if _has_visited(cm, sl, visited_mask) or _outer_wall_support(cm, sl, occ_near, opened) >= min_support:
+        return 0, 0
+    out[sl][cm] = False
+    return int(np.count_nonzero(cm)), 1
+
+
 def _stage_b_horn_pass(main_free: np.ndarray, occ_near: np.ndarray, radius_m: float, min_support: float, res: float, visited_mask) -> tuple:
-    r_px = max(2, int(round(radius_m / res)))
-    opened = _box_open(main_free, r_px)
+    opened = _box_open(main_free, max(2, int(round(radius_m / res))))
     if not np.any(opened):
         return main_free, 0, 0
-    protrusions = main_free & (~opened)
     out = main_free.copy()
-    pruned_cells = pruned_lobes = 0
-    for cm, sl in _iter_components(protrusions):
-        if _has_visited(cm, sl, visited_mask):
-            continue
-        support = _outer_wall_support(cm, sl, occ_near, opened)
-        if support < min_support:
-            out[sl][cm] = False
-            pruned_cells += int(np.count_nonzero(cm))
-            pruned_lobes += 1
-    return out, pruned_cells, pruned_lobes
+    stats = [_prune_one_horn(out, cm, sl, occ_near, opened, min_support, visited_mask) for cm, sl in _iter_components(main_free & (~opened))]
+    return out, sum(c for c, _ in stats), sum(l for _, l in stats)
 
 
 def prune_ray_bleed_lobes(raw_arr: np.ndarray, resolution: float = 0.05, visited_mask: np.ndarray = None) -> tuple:

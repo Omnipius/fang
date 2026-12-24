@@ -36,16 +36,19 @@ def _zone_nav_medoid(z: dict, edge_safe: np.ndarray, safe_leg: np.ndarray, ctx: 
     return (int(rs[mi]), int(cs[mi]))
 
 
+def _dm_min_finite_m(dm, rs: np.ndarray, cs: np.ndarray, res: float):
+    if len(rs) == 0 or dm is None:
+        return None
+    d_min = float(np.min(dm[rs, cs]))
+    return (d_min * res) if math.isfinite(d_min) else None
+
+
 def _zone_start_cost(z: dict, dm_edge: np.ndarray, dm_leg: np.ndarray, edge_safe: np.ndarray, safe_leg: np.ndarray, ctx: dict, start_rc: tuple, rep_rc: tuple) -> float:
-    res = ctx["res"]
-    z_m = _zone_mask(z, ctx)
+    res, z_m = ctx["res"], _zone_mask(z, ctx)
     zm, dm = (edge_safe & z_m, dm_edge) if np.any(edge_safe & z_m) else (safe_leg & z_m, dm_leg)
     rs, cs = np.nonzero(zm)
-    if len(rs) > 0 and dm is not None:
-        d_min = float(np.min(dm[rs, cs]))
-        if math.isfinite(d_min):
-            return d_min * res
-    return 1e6 + math.hypot(rep_rc[0] - start_rc[0], rep_rc[1] - start_rc[1]) * res
+    d_m = _dm_min_finite_m(dm, rs, cs, res)
+    return d_m if d_m is not None else (1e6 + math.hypot(rep_rc[0] - start_rc[0], rep_rc[1] - start_rc[1]) * res)
 
 
 def _pair_dist_m(dm_edge: np.ndarray, dm_leg: np.ndarray, src_rc: tuple, dst_rc: tuple, dst_leg_only: bool, res: float) -> float:
@@ -56,18 +59,24 @@ def _pair_dist_m(dm_edge: np.ndarray, dm_leg: np.ndarray, src_rc: tuple, dst_rc:
     return 1e6 + math.hypot(dst_rc[0] - src_rc[0], dst_rc[1] - src_rc[1]) * res
 
 
+def _row_target_ok(i: int, j: int, reps: list, mask: np.ndarray, skip_flags) -> bool:
+    if j == i or not mask[reps[j]]:
+        return False
+    return skip_flags is None or not skip_flags[j]
+
+
 def _row_targets(i: int, reps: list, mask: np.ndarray, skip_flags: list = None):
-    pts = {
-        reps[j] for j in range(len(reps))
-        if j != i and (skip_flags is None or not skip_flags[j]) and mask[reps[j]]
-    }
+    pts = {reps[j] for j in range(len(reps)) if _row_target_ok(i, j, reps, mask, skip_flags)}
     return pts or None
 
 
+def _dmi_if_needed(flag: bool, mask: np.ndarray, src: tuple, targets, res: float):
+    return _dijkstra_dist_map(mask, src, targets=targets, res=res) if flag else None
+
+
 def _zone_dist_row(i: int, reps: list, leg_only: list, edge_safe: np.ndarray, safe_leg: np.ndarray, res: float) -> list:
-    dmi_edge = None if leg_only[i] else _dijkstra_dist_map(edge_safe, reps[i], targets=_row_targets(i, reps, edge_safe, leg_only), res=res)
-    need_leg = any(leg_only) or leg_only[i]
-    dmi_leg = _dijkstra_dist_map(safe_leg, reps[i], targets=_row_targets(i, reps, safe_leg), res=res) if need_leg else None
+    dmi_edge = _dmi_if_needed(not leg_only[i], edge_safe, reps[i], _row_targets(i, reps, edge_safe, leg_only), res)
+    dmi_leg = _dmi_if_needed(any(leg_only) or leg_only[i], safe_leg, reps[i], _row_targets(i, reps, safe_leg), res)
     return [
         0.0 if i == j else _pair_dist_m(dmi_edge, dmi_leg, reps[i], reps[j], leg_only[i] or leg_only[j], res)
         for j in range(len(reps))
@@ -79,30 +88,32 @@ def _zone_pairwise_costs(selected_zones: list, edge_safe: np.ndarray, safe_leg: 
     leg_only = [not np.any(edge_safe & _zone_mask(z, ctx)) for z in selected_zones]
     reps = [_zone_nav_medoid(z, edge_safe, safe_leg, ctx) for z in selected_zones]
     dm0_edge = _dijkstra_dist_map(edge_safe, start_rc, targets=_row_targets(-1, reps, edge_safe, leg_only), res=res)
-    dm0_leg = _dijkstra_dist_map(safe_leg, start_rc, targets=_row_targets(-1, reps, safe_leg), res=res) if any(leg_only) else None
-    d_start = [
-        _zone_start_cost(z, dm0_edge, dm0_leg, edge_safe, safe_leg, ctx, start_rc, reps[i])
-        for i, z in enumerate(selected_zones)
-    ]
-    dist = [_zone_dist_row(i, reps, leg_only, edge_safe, safe_leg, res) for i in range(len(selected_zones))]
-    return reps, d_start, dist
+    dm0_leg = _dmi_if_needed(any(leg_only), safe_leg, start_rc, _row_targets(-1, reps, safe_leg), res)
+    d_start = [_zone_start_cost(z, dm0_edge, dm0_leg, edge_safe, safe_leg, ctx, start_rc, reps[i]) for i, z in enumerate(selected_zones)]
+    return reps, d_start, [_zone_dist_row(i, reps, leg_only, edge_safe, safe_leg, res) for i in range(len(selected_zones))]
+
+
+def _hk_relax_edge(dp: list, parent: list, mask: int, i: int, j: int, cur: float, dist: list) -> None:
+    if mask & (1 << j):
+        return
+    nm, nd = mask | (1 << j), cur + dist[i][j]
+    if nd < dp[nm][j]:
+        dp[nm][j], parent[nm][j] = nd, i
+
+
+def _hk_relax_from(dp: list, parent: list, mask: int, i: int, n: int, dist: list) -> None:
+    if not (mask & (1 << i)):
+        return
+    cur = dp[mask][i]
+    if cur >= 1e17:
+        return
+    for j in range(n):
+        _hk_relax_edge(dp, parent, mask, i, j, cur, dist)
 
 
 def _hk_relax_mask(dp: list, parent: list, mask: int, n: int, dist: list) -> None:
     for i in range(n):
-        if not (mask & (1 << i)):
-            continue
-        cur = dp[mask][i]
-        if cur >= 1e17:
-            continue
-        for j in range(n):
-            if mask & (1 << j):
-                continue
-            nm = mask | (1 << j)
-            nd = cur + dist[i][j]
-            if nd < dp[nm][j]:
-                dp[nm][j] = nd
-                parent[nm][j] = i
+        _hk_relax_from(dp, parent, mask, i, n, dist)
 
 
 def _hk_reconstruct(parent: list, full: int, last: int) -> list:
@@ -134,15 +145,19 @@ def _open_tour_cost(order: list, d_start: list, dist: list) -> float:
     return d_start[order[0]] + sum(dist[order[k]][order[k + 1]] for k in range(len(order) - 1))
 
 
+def _try_two_opt_pair(order: list, i: int, j: int, d_start: list, dist: list, best_cost: float):
+    cand = order[:i] + list(reversed(order[i : j + 1])) + order[j + 1 :]
+    cc = _open_tour_cost(cand, d_start, dist)
+    return (cand, cc) if cc < best_cost - 1e-6 else None
+
+
+def _two_opt_pairs(n: int):
+    return ((i, j) for i in range(n - 1) for j in range(i + 1, n))
+
+
 def _two_opt_pass(order: list, d_start: list, dist: list, best_cost: float) -> tuple:
-    n = len(order)
-    for i in range(n - 1):
-        for j in range(i + 1, n):
-            cand = order[:i] + list(reversed(order[i : j + 1])) + order[j + 1 :]
-            cc = _open_tour_cost(cand, d_start, dist)
-            if cc < best_cost - 1e-6:
-                return cand, cc, True
-    return order, best_cost, False
+    hit = next((r for i, j in _two_opt_pairs(len(order)) if (r := _try_two_opt_pair(order, i, j, d_start, dist, best_cost)) is not None), None)
+    return (hit[0], hit[1], True) if hit is not None else (order, best_cost, False)
 
 
 def _greedy_2opt_open_path(d_start: list, dist: list) -> list:
@@ -184,11 +199,14 @@ def find_zone_doorway_rc(z_a: dict, z_b: dict, edge_safe: np.ndarray, safe_leg: 
     return (int(rb_s[ib]), int(cb_s[ib]))
 
 
+def _pick_zone_order(n: int, d_start: list, dist: list) -> list:
+    return _held_karp_open_path(d_start, dist) if n <= 12 else _greedy_2opt_open_path(d_start, dist)
+
+
 def order_zones_optimal(selected_zones: list, edge_safe: np.ndarray, safe_leg: np.ndarray, ctx: dict, start_rc: tuple) -> tuple:
     """Return (ordered_zones, ordered_reps) minimizing open-path inter-zone Dijkstra transit."""
     if len(selected_zones) <= 1:
-        reps = [_zone_nav_medoid(z, edge_safe, safe_leg, ctx) for z in selected_zones]
-        return list(selected_zones), reps
+        return list(selected_zones), [_zone_nav_medoid(z, edge_safe, safe_leg, ctx) for z in selected_zones]
     reps, d_start, dist = _zone_pairwise_costs(selected_zones, edge_safe, safe_leg, ctx, start_rc)
-    order = _held_karp_open_path(d_start, dist) if len(selected_zones) <= 12 else _greedy_2opt_open_path(d_start, dist)
+    order = _pick_zone_order(len(selected_zones), d_start, dist)
     return [selected_zones[i] for i in order], [reps[i] for i in order]
