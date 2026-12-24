@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Pure helpers for Held-Karp cell, block, pocket, and furniture-loop ordering."""
+"""Flat, zero-nesting helpers for Held-Karp cell, block, pocket, and furniture-loop ordering."""
 
 import math
 
@@ -15,12 +15,16 @@ def clamp_rc(p: tuple, h: int, w: int) -> tuple:
     return (min(h - 1, max(0, int(round(p[0])))), min(w - 1, max(0, int(round(p[1])))))
 
 
+def _add_vl_endpoints(pts: set, vl: list, h: int, w: int) -> None:
+    for runs, _, _ in vl:
+        pts.add(clamp_rc(runs[0][0], h, w))
+        pts.add(clamp_rc(runs[-1][-1], h, w))
+
+
 def block_endpoint_cells(clean_bv: list, h: int, w: int) -> set:
     pts = set()
     for vl in clean_bv:
-        for runs, _, _ in vl:
-            pts.add(clamp_rc(runs[0][0], h, w))
-            pts.add(clamp_rc(runs[-1][-1], h, w))
+        _add_vl_endpoints(pts, vl, h, w)
     return pts
 
 
@@ -45,13 +49,16 @@ def corridor_span_ok(u_proj: np.ndarray, v_proj: np.ndarray, r_f: float) -> bool
     return (float(v_proj.max()) - float(v_proj.min())) * r_f <= 0.72
 
 
+def _append_slice_bound(lo: list, hi: list, vs: np.ndarray) -> None:
+    if len(vs) >= 3:
+        lo.append(float(vs.min()))
+        hi.append(float(vs.max()))
+
+
 def corridor_slice_bounds(v_proj: np.ndarray, u_int: np.ndarray) -> tuple:
     lo, hi = [], []
     for u_val in np.unique(u_int)[::3]:
-        vs = v_proj[u_int == u_val]
-        if len(vs) >= 3:
-            lo.append(float(vs.min()))
-            hi.append(float(vs.max()))
+        _append_slice_bound(lo, hi, v_proj[u_int == u_val])
     return lo, hi
 
 
@@ -66,15 +73,22 @@ def pocket_exit_cost(prefix: list, raw_suffix: list, exit_rc, jdist) -> float:
     return jdist(end_run[-1], exit_rc)
 
 
+def _eval_pocket_suf(prefix: list, cand, suf, pref_end, base_total: float, jdist, exit_rc, eval_fn) -> tuple:
+    return eval_fn(pref_end, cand, suf, base_total, jdist, exit_rc), prefix + [cand] + suf
+
+
+def _best_pocket_cand(prefix: list, raw_suffix: list, cand, pref_end, base_total: float, jdist, hyst: float, exit_rc, reorient_fn, eval_fn) -> tuple:
+    c0, s0 = _eval_pocket_suf(prefix, cand, raw_suffix, pref_end, base_total, jdist, exit_rc, eval_fn)
+    if not raw_suffix:
+        return c0, s0
+    c1, s1 = _eval_pocket_suf(prefix, cand, reorient_fn(raw_suffix, cand[-1], hyst), pref_end, base_total, jdist, exit_rc, eval_fn)
+    return (c1, s1) if c1 < c0 - 1e-3 else (c0, s0)
+
+
 def eval_pocket_split(prefix: list, raw_suffix: list, pk: tuple, pref_end, base_total: float, jdist, hyst: float, exit_rc, reorient_fn, eval_fn):
-    best_cost, best_seq = 1e18, None
-    for cand in (pk, tuple(reversed(pk))):
-        suf_opts = [raw_suffix, reorient_fn(raw_suffix, cand[-1], hyst)] if raw_suffix else [raw_suffix]
-        for suf in suf_opts:
-            cost = eval_fn(pref_end, cand, suf, base_total, jdist, exit_rc)
-            if cost < best_cost - 1e-3:
-                best_cost, best_seq = cost, prefix + [cand] + suf
-    return best_cost, best_seq
+    c0, s0 = _best_pocket_cand(prefix, raw_suffix, pk, pref_end, base_total, jdist, hyst, exit_rc, reorient_fn, eval_fn)
+    c1, s1 = _best_pocket_cand(prefix, raw_suffix, tuple(reversed(pk)), pref_end, base_total, jdist, hyst, exit_rc, reorient_fn, eval_fn)
+    return (c1, s1) if c1 < c0 - 1e-3 else (c0, s0)
 
 
 def floop_dp_entry(dist_fn, dm_st, pt, cur_rc: tuple, h: int, w: int) -> tuple:
@@ -102,3 +116,143 @@ def store_block_variant(dedup: dict, runs: list, safe_nav: np.ndarray, jump_fn, 
     key = run_endpoints_key(runs)
     if key not in dedup or intra < dedup[key][1]:
         dedup[key] = (runs, intra, rlen)
+
+
+def cell_variant_add(seen: dict, cell: list, ro: bool, ir: bool, res: float, build_fn) -> None:
+    runs, intra = build_fn(cell, ro, ir, res)
+    key = run_endpoints_key(runs)
+    if key not in seen or intra < seen[key][1]:
+        seen[key] = (runs, intra)
+
+
+def fill_pair_dists_for_vj(d_pair: dict, i: int, vi: int, j: int, vj: int, dm, h: int, w: int, rj_runs, rj_intra: float, ex_pt, ep_dist_fn) -> None:
+    d_pair[(i, vi, j, vj)] = ep_dist_fn(dm, h, w, rj_runs[0][0], ex_pt) + rj_intra
+
+
+def fill_pair_dists_for_j(d_pair: dict, clean_bv: list, i: int, vi: int, j: int, dm, h: int, w: int, ex_pt, ep_dist_fn) -> None:
+    if i == j:
+        return
+    for vj, (rj_runs, rj_intra, _) in enumerate(clean_bv[j]):
+        fill_pair_dists_for_vj(d_pair, i, vi, j, vj, dm, h, w, rj_runs, rj_intra, ex_pt, ep_dist_fn)
+
+
+def fill_pair_dists_for_vi(d_pair: dict, clean_bv: list, i: int, vi: int, ex_pt, safe_nav, cache: dict, roi, targets, res: float, dmap_fn, ep_dist_fn) -> None:
+    h, w = safe_nav.shape
+    dm = dmap_fn(cache, safe_nav, ex_pt, roi, targets, res)
+    for j in range(len(clean_bv)):
+        fill_pair_dists_for_j(d_pair, clean_bv, i, vi, j, dm, h, w, ex_pt, ep_dist_fn)
+
+
+def relax_hk_vj(dp: list, par: list, mask: int, nm: int, i: int, vi: int, j: int, vj: int, cur: float, d_pair: dict) -> None:
+    nd = cur + d_pair[(i, vi, j, vj)]
+    if nd < dp[nm][j][vj]:
+        dp[nm][j][vj] = nd
+        par[nm][j][vj] = (i, vi)
+
+
+def relax_hk_j(dp: list, par: list, mask: int, i: int, vi: int, j: int, cur: float, clean_bv: list, d_pair: dict) -> None:
+    if mask & (1 << j):
+        return
+    nm = mask | (1 << j)
+    for vj in range(len(clean_bv[j])):
+        relax_hk_vj(dp, par, mask, nm, i, vi, j, vj, cur, d_pair)
+
+
+def relax_hk_mask_i(dp: list, par: list, mask: int, i: int, m: int, clean_bv: list, d_pair: dict, relax_node_fn) -> None:
+    if not (mask & (1 << i)):
+        return
+    for vi in range(len(clean_bv[i])):
+        relax_node_fn(dp, par, mask, i, vi, m, clean_bv, d_pair)
+
+
+def pick_greedy_for_variant(best_state: list, bi: int, vl_item: tuple, dmap, h: int, w: int, cur_rc: tuple, ep_dist_fn) -> None:
+    runs, intra, rlen = vl_item
+    d_step = ep_dist_fn(dmap, h, w, runs[0][0], cur_rc)
+    if d_step + intra < best_state[0]:
+        best_state[0] = d_step + intra
+        best_state[1] = (bi, runs, intra, rlen, d_step)
+
+
+def pick_greedy_for_block(best_state: list, bi: int, vl: list, dmap, h: int, w: int, cur_rc: tuple, ep_dist_fn) -> None:
+    for vl_item in vl:
+        pick_greedy_for_variant(best_state, bi, vl_item, dmap, h, w, cur_rc, ep_dist_fn)
+
+
+def add_floop_mid_if_safe(pts: list, idx: int, a: tuple, b: tuple, edge_safe: np.ndarray, h: int, w: int, res: float) -> None:
+    if math.hypot(b[0] - a[0], b[1] - a[1]) * res < 0.50:
+        return
+    mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+    mr, mc = clamp_rc(mid, h, w)
+    if edge_safe[mr, mc]:
+        pts.append((idx, True, mid))
+
+
+def relax_floop_vj(dp: list, par: list, mask: int, nm: int, i: int, vi: int, j: int, vj: int, pt_i: tuple, pt_j: tuple, cur_tot: float, cur_inter: float, dm_i, h: int, w: int, dist_fn) -> None:
+    step_d = dist_fn(dm_i, pt_j, pt_i, h, w)
+    cand = (cur_tot + step_d, cur_inter + step_d)
+    old = dp[nm][j][vj]
+    if (round(cand[0], 6), round(cand[1], 6)) < (round(old[0], 6), round(old[1], 6)):
+        dp[nm][j][vj] = cand
+        par[nm][j][vj] = (i, vi)
+
+
+def relax_floop_j(dp: list, par: list, mask: int, i: int, vi: int, j: int, pt_i: tuple, cur_tot: float, cur_inter: float, loop_cands: list, dm_i, h: int, w: int, dist_fn) -> None:
+    if mask & (1 << j):
+        return
+    nm = mask | (1 << j)
+    for vj, (_, _, pt_j) in enumerate(loop_cands[j][1]):
+        relax_floop_vj(dp, par, mask, nm, i, vi, j, vj, pt_i, pt_j, cur_tot, cur_inter, dm_i, h, w, dist_fn)
+
+
+def relax_floop_vi(dp: list, par: list, mask: int, i: int, vi: int, pt_i: tuple, loop_cands: list, dm_cache: dict, edge_safe, z_roi, targets, res: float, dmap_fn, relax_fn, dist_fn) -> None:
+    if dp[mask][i][vi][0] >= 1e17:
+        return
+    h, w = edge_safe.shape
+    dm_i = dmap_fn(dm_cache, edge_safe, pt_i, z_roi, targets, res)
+    relax_fn(dp, par, mask, i, vi, loop_cands, dm_i, h, w, dist_fn)
+
+
+def relax_floop_mask_i(dp: list, par: list, mask: int, i: int, loop_cands: list, dm_cache: dict, edge_safe, z_roi, targets, res: float, dmap_fn, relax_fn, dist_fn) -> None:
+    if not (mask & (1 << i)):
+        return
+    for vi, (_, _, pt_i) in enumerate(loop_cands[i][1]):
+        relax_floop_vi(dp, par, mask, i, vi, pt_i, loop_cands, dm_cache, edge_safe, z_roi, targets, res, dmap_fn, relax_fn, dist_fn)
+
+
+def filter_nav_pts(pts: set, mask: np.ndarray) -> set:
+    return set(filter(mask.__getitem__, pts))
+
+
+def raw_floop_target_pts(rem: list, h: int, w: int) -> set:
+    pts = set()
+    for fl in rem:
+        _add_floop_pts(pts, fl[:-1], h, w)
+    return pts
+
+
+def _add_floop_pts(pts: set, items: list, h: int, w: int) -> None:
+    for pt in items:
+        pts.add(clamp_rc(pt, h, w))
+
+
+def cand_floop_target_pts(loop_cands: list, h: int, w: int) -> set:
+    pts = set()
+    for _, pl in loop_cands:
+        _add_cand_pl_pts(pts, pl, h, w)
+    return pts
+
+
+def _add_cand_pl_pts(pts: set, pl: list, h: int, w: int) -> None:
+    for p in pl:
+        pts.add(clamp_rc(p[2], h, w))
+
+
+def order_boustro_hk(c_vars: list, safe_nav, start_rc: tuple, exit_rc, roi: tuple, res: float, hk_fn, rev_fn) -> tuple:
+    oruns, _dm, jlen, _ds, _de = hk_fn(c_vars, safe_nav, start_rc, exit_rc, roi, res)
+    variants = c_vars[0] if len(c_vars) == 1 else [oruns, rev_fn(oruns)]
+    return oruns, jlen, variants
+
+
+def order_boustro_greedy(c_vars: list, safe_nav, start_rc: tuple, exit_rc, roi: tuple, res: float, dedup_fn, greedy_fn, rev_fn) -> tuple:
+    oruns, _dm, jlen, _ds, _de = greedy_fn(dedup_fn(c_vars, safe_nav), safe_nav, start_rc, exit_rc, roi, res)
+    return oruns, jlen, [oruns, rev_fn(oruns)]

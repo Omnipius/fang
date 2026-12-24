@@ -6,7 +6,26 @@ import math
 
 import numpy as np
 
-from poly_reg_helpers import axis_ripple_bounds, drop_span_indices, is_cardinal_pair, mids_within_perp, step_1px_aligned
+from poly_reg_helpers import (
+    apply_1px_step,
+    arc_turns_ok,
+    axis_ripple_bounds,
+    blip_pass_for_span,
+    close_pt_to_last,
+    diag_single_cardinal_ok,
+    drop_span_indices,
+    is_cardinal_pair,
+    is_collinear_pt,
+    mids_within_perp,
+    pick_unused_next_edge,
+    regularize_fine_passes,
+    ripple_pass_for_span,
+    round_poly_pts,
+    snap_if_not_arc,
+    step_1px_aligned,
+    step_diag_once,
+    trace_start_loops,
+)
 from poly_straighten import straighten_cardinal_wall_runs
 
 
@@ -17,8 +36,12 @@ def _add_pixel_edges(edges: dict, mask: np.ndarray, y: int, x: int, h: int, w: i
         (y + 1, x, (x + 1, y + 1), (x, y + 1)),
         (y, x - 1, (x, y + 1), (x, y)),
     ):
-        if not (0 <= ny < h and 0 <= nx < w) or not mask[ny, nx]:
-            edges.setdefault(p0, []).append(p1)
+        _add_edge_if_exposed(edges, mask, ny, nx, h, w, p0, p1)
+
+
+def _add_edge_if_exposed(edges: dict, mask: np.ndarray, ny: int, nx: int, h: int, w: int, p0: tuple, p1: tuple) -> None:
+    if not (0 <= ny < h and 0 <= nx < w) or not mask[ny, nx]:
+        edges.setdefault(p0, []).append(p1)
 
 
 def _collect_boundary_edges(mask: np.ndarray) -> dict:
@@ -41,32 +64,27 @@ def _pick_sharpest_right(prev: tuple, cur: tuple, cands: list) -> tuple:
     )
 
 
+def _step_edge_loop(edges: dict, used: set, loop: list, prev: tuple, cur: tuple):
+    loop.append(cur)
+    nxt = pick_unused_next_edge(edges, used, prev, cur, _pick_sharpest_right)
+    if nxt is None:
+        return prev, None
+    used.add((cur, nxt))
+    return cur, nxt
+
+
 def _walk_edge_loop(edges: dict, used: set, start: tuple, n0: tuple) -> list:
-    loop = [start]
-    prev, cur = start, n0
+    loop, prev, cur = [start], start, n0
     used.add((start, n0))
-    while cur != start:
-        loop.append(cur)
-        cands = [p for p in edges.get(cur, []) if (cur, p) not in used]
-        if not cands:
-            break
-        nxt = cands[0] if len(cands) == 1 else _pick_sharpest_right(prev, cur, cands)
-        used.add((cur, nxt))
-        prev, cur = cur, nxt
+    while cur is not None and cur != start:
+        prev, cur = _step_edge_loop(edges, used, loop, prev, cur)
     return loop
 
 
 def _trace_boundary_polygons(mask: np.ndarray) -> list:
-    edges = _collect_boundary_edges(mask)
-    polys = []
-    used = set()
+    edges, polys, used = _collect_boundary_edges(mask), [], set()
     for start, nxts in list(edges.items()):
-        for n0 in nxts:
-            if (start, n0) in used:
-                continue
-            loop = _walk_edge_loop(edges, used, start, n0)
-            if len(loop) >= 4:
-                polys.append(loop)
+        trace_start_loops(edges, used, polys, start, nxts, _walk_edge_loop)
     return polys
 
 
@@ -83,14 +101,13 @@ def _dp_open(seg: list, eps: float) -> list:
     ax, ay = seg[0]
     vx, vy = seg[-1][0] - ax, seg[-1][1] - ay
     v2 = vx * vx + vy * vy
-    bi, bd = 0, -1.0
-    for i in range(1, len(seg) - 1):
-        d = _pt_seg_dist(seg[i][0], seg[i][1], ax, ay, vx, vy, v2)
-        if d > bd:
-            bd, bi = d, i
-    if bd > eps:
-        return _dp_open(seg[: bi + 1], eps)[:-1] + _dp_open(seg[bi:], eps)
-    return [seg[0], seg[-1]]
+    bi, bd = _dp_farthest_idx(seg, ax, ay, vx, vy, v2)
+    return (_dp_open(seg[: bi + 1], eps)[:-1] + _dp_open(seg[bi:], eps)) if bd > eps else [seg[0], seg[-1]]
+
+
+def _dp_farthest_idx(seg: list, ax: float, ay: float, vx: float, vy: float, v2: float) -> tuple:
+    bi = max(range(1, len(seg) - 1), key=lambda i: _pt_seg_dist(seg[i][0], seg[i][1], ax, ay, vx, vy, v2))
+    return bi, _pt_seg_dist(seg[bi][0], seg[bi][1], ax, ay, vx, vy, v2)
 
 
 def _dp_simplify_closed(pts: list, eps: float) -> list:
@@ -105,40 +122,39 @@ def _dp_simplify_closed(pts: list, eps: float) -> list:
 def _dedup_close_pts(pts: list) -> list:
     out = []
     for pc in pts:
-        if out and math.hypot(pc[0] - out[-1][0], pc[1] - out[-1][1]) < 0.7:
-            continue
-        out.append(pc)
+        _append_if_far(out, pc)
     while len(out) > 2 and math.hypot(out[-1][0] - out[0][0], out[-1][1] - out[0][1]) < 0.7:
         out.pop()
     return out
 
 
+def _append_if_far(out: list, pc) -> None:
+    if not close_pt_to_last(out, pc):
+        out.append(pc)
+
+
 def _drop_collinear_once(pts: list) -> list:
-    cleaned = []
-    n = len(pts)
+    cleaned, n = [], len(pts)
     for k in range(n):
-        pp, pc, pn = pts[(k - 1) % n], pts[k], pts[(k + 1) % n]
-        v1x, v1y = pc[0] - pp[0], pc[1] - pp[1]
-        v2x, v2y = pn[0] - pc[0], pn[1] - pc[1]
-        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
-        if l1 > 0.1 and l2 > 0.1:
-            cross = abs(v1x * v2y - v1y * v2x) / (l1 * l2)
-            dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
-            if cross < 0.05 and dot > 0.9:
-                continue
-        cleaned.append(pc)
+        _append_if_corner(cleaned, pts[(k - 1) % n], pts[k], pts[(k + 1) % n])
     return cleaned
 
 
+def _append_if_corner(cleaned: list, pp, pc, pn) -> None:
+    if not is_collinear_pt(pp, pc, pn):
+        cleaned.append(pc)
+
+
+def _clean_collinear_step(cur: list) -> list:
+    cur = _dedup_close_pts(cur)
+    return _drop_collinear_once(cur) if len(cur) >= 3 else cur
+
+
 def _clean_collinear(pts: list) -> list:
-    cur = list(pts)
-    for _ in range(4):
-        prev_len = len(cur)
-        cur = _dedup_close_pts(cur)
-        if len(cur) >= 3:
-            cur = _drop_collinear_once(cur)
-        if len(cur) == prev_len or len(cur) < 3:
-            break
+    cur, it, keep = list(pts), 0, True
+    while keep and it < 4:
+        prev_len, cur = len(cur), _clean_collinear_step(cur)
+        keep, it = (len(cur) != prev_len and len(cur) >= 3), it + 1
     return cur
 
 
@@ -158,14 +174,10 @@ def _same_sign_turns(turns: list) -> bool:
 
 def _arc_window_ok(pts: list, start: int, resolution: float = 0.05) -> bool:
     n = len(pts)
-    turns = [_signed_turn_deg(pts, start + k) for k in range(3)]
-    if not all(12.0 <= abs(t) <= 62.0 for t in turns) or not _same_sign_turns(turns):
+    if not arc_turns_ok([_signed_turn_deg(pts, start + k) for k in range(3)], _same_sign_turns):
         return False
     min_len = max(2.2, 0.22 / max(0.01, float(resolution)))
-    lens = [
-        math.hypot(pts[(start + k + 1) % n][0] - pts[(start + k) % n][0], pts[(start + k + 1) % n][1] - pts[(start + k) % n][1])
-        for k in range(-1, 3)
-    ]
+    lens = [math.hypot(pts[(start + k + 1) % n][0] - pts[(start + k) % n][0], pts[(start + k + 1) % n][1] - pts[(start + k) % n][1]) for k in range(-1, 3)]
     return min(lens) >= min_len
 
 
@@ -206,17 +218,18 @@ def _snap_edge_hv(p: list, i: int, tol_deg: float, resolution: float = 0.05):
         p[i][0] = p[j][0] = 0.5 * (p[i][0] + p[j][0])
 
 
+def _snap_hv_pass(p: list, tol_deg: float, resolution: float) -> list:
+    n = len(p)
+    arc_flags = [_is_smooth_arc_edge(p, i, resolution) for i in range(n)]
+    for i in range(n):
+        snap_if_not_arc(p, arc_flags, i, tol_deg, resolution, _snap_edge_hv)
+    return _clean_collinear(p)
+
+
 def _snap_hv(p_in: list, tol_deg: float, resolution: float = 0.05) -> list:
-    p = [list(pt) for pt in p_in]
-    for _ in range(5):
-        n = len(p)
-        if n < 4:
-            break
-        arc_flags = [_is_smooth_arc_edge(p, i, resolution) for i in range(n)]
-        for i in range(n):
-            if not arc_flags[i]:
-                _snap_edge_hv(p, i, tol_deg, resolution)
-        p = _clean_collinear(p)
+    p, it = [list(pt) for pt in p_in], 0
+    while it < 5 and len(p) >= 4:
+        p, it = _snap_hv_pass(p, tol_deg, resolution), it + 1
     return p
 
 
@@ -245,27 +258,28 @@ def _try_collapse_ripple_at(p: list, i: int, span: int, resolution: float = 0.05
 
 
 def _collapse_ripples_pass(p: list, resolution: float = 0.05):
-    n = len(p)
-    for span in (1, 2):
-        for i in range(n):
-            if _is_smooth_arc_edge(p, i, resolution):
-                continue
-            collapsed = _try_collapse_ripple_at(p, i, span, resolution)
-            if collapsed is not None:
-                return collapsed, True
-    return p, False
+    collapsed = ripple_pass_for_span(p, 1, resolution, _is_smooth_arc_edge, _try_collapse_ripple_at)
+    if collapsed is not None:
+        return collapsed, True
+    collapsed = ripple_pass_for_span(p, 2, resolution, _is_smooth_arc_edge, _try_collapse_ripple_at)
+    return (collapsed, True) if collapsed is not None else (p, False)
 
 
 def _collapse_ripples(p_in: list, tol_deg: float, resolution: float = 0.05) -> list:
-    p = [list(pt) for pt in p_in]
-    for _ in range(4):
-        if len(p) < 5:
-            break
-        p, changed = _collapse_ripples_pass(p, resolution)
-        if not changed:
-            break
-        p = _snap_hv(_clean_collinear(p), tol_deg, resolution)
+    p, it, changed = [list(pt) for pt in p_in], 0, True
+    while changed and it < 4:
+        p, changed, it = _collapse_ripple_round(p, tol_deg, resolution), True, it + 1
+        p, changed = p
     return p
+
+
+def _collapse_ripple_round(p: list, tol_deg: float, resolution: float) -> tuple:
+    p, changed = _collapse_ripple_step(p, resolution)
+    return (_snap_hv(_clean_collinear(p), tol_deg, resolution), True) if changed else (p, False)
+
+
+def _collapse_ripple_step(p: list, resolution: float) -> tuple:
+    return (p, False) if len(p) < 5 else _collapse_ripples_pass(p, resolution)
 
 
 def _diag_mid_step(a, b, ax_prev: str):
@@ -283,8 +297,8 @@ def _diag_corner_pt(a, b, use_b_x: bool) -> list:
 def _diag_replacement(a, b, ax_prev: str, ax_next: str, seg_len: float, max_diag: float):
     if {ax_prev, ax_next} == {"H", "V"}: return [_diag_corner_pt(a, b, ax_prev == "H")], True
     if is_cardinal_pair(ax_prev, ax_next): return _diag_mid_step(a, b, ax_prev)
-    if seg_len <= max_diag * 0.85 and ("H" in (ax_prev, ax_next) or "V" in (ax_prev, ax_next)):
-        return [a, _diag_corner_pt(a, b, ax_prev == "H" or ax_next == "V")], False
+    if diag_single_cardinal_ok(ax_prev, ax_next, seg_len, max_diag):
+        return [a, _diag_corner_pt(a, b, "H" in (ax_prev, ax_next))], False
     return None
 
 
@@ -317,26 +331,21 @@ def _square_diagonals_pass(pts: list, resolution: float = 0.05):
     arc_flags = [_is_smooth_arc_edge(pts, i, resolution) for i in range(n)]
     out, changed, i, touched_zero = [], False, 0, False
     while i < n:
-        act = _diag_action_at(pts, arc_flags, i, n, touched_zero, resolution)
-        if act is None:
-            out.append(pts[i])
-            i += 1
-            continue
-        _apply_wrap_diag(out, act[0], i == n - 1, act[1])
-        changed, touched_zero = True, touched_zero or (i == 0)
-        i += 2 if act[1] else 1
+        i, did, touched_zero = step_diag_once(out, pts, arc_flags, i, n, touched_zero, resolution, _diag_action_at, _apply_wrap_diag)
+        changed = changed or did
     return (out if changed else pts), changed
 
 
 def _is_short_blip(a, b, mids: list, along: int, perp: int, res: float) -> bool:
-    max_span = max(1.0, 0.025 / res)
-    max_exc = max(1.0, 0.02 / res)
     if abs(b[perp] - a[perp]) > 0.5:
         return False
-    base_p = 0.5 * (a[perp] + b[perp])
     xs = [a[along], b[along]] + [m[along] for m in mids]
-    if (max(xs) - min(xs)) > max_span:
+    if (max(xs) - min(xs)) > max(1.0, 0.025 / res):
         return False
+    return _blip_exc_ok(mids, perp, 0.5 * (a[perp] + b[perp]), max(1.0, 0.02 / res))
+
+
+def _blip_exc_ok(mids: list, perp: int, base_p: float, max_exc: float) -> bool:
     excs = [abs(m[perp] - base_p) for m in mids]
     return bool(excs) and max(excs) <= max_exc
 
@@ -359,17 +368,11 @@ def _try_collapse_blip_at(p: list, i: int, span: int, res: float):
 
 
 def _collapse_blip_pass(p: list, res: float):
-    n = len(p)
-    for span in (2, 1):
-        if n - span < 4:
-            continue
-        for i in range(n):
-            if any(_is_smooth_arc_edge(p, (i + d) % n, res) for d in (-1, 0, 1)):
-                continue
-            nxt = _try_collapse_blip_at(p, i, span, res)
-            if nxt is not None:
-                return nxt, True
-    return p, False
+    nxt = blip_pass_for_span(p, 2, res, _is_smooth_arc_edge, _try_collapse_blip_at)
+    if nxt is not None:
+        return nxt, True
+    nxt = blip_pass_for_span(p, 1, res, _is_smooth_arc_edge, _try_collapse_blip_at)
+    return (nxt, True) if nxt is not None else (p, False)
 
 
 def _collapse_short_cardinal_blips(p_in: list, resolution: float = 0.05) -> list:
@@ -378,11 +381,14 @@ def _collapse_short_cardinal_blips(p_in: list, resolution: float = 0.05) -> list
     if res >= 0.035 or len(p_in) < 6:
         return p_in
     p = [list(pt) for pt in p_in]
-    max_iters = min(512, max(64, len(p)))
-    for _ in range(max_iters):
+    return _repeat_blip_pass(p, res, min(512, max(64, len(p))))
+
+
+def _repeat_blip_pass(p: list, res: float, max_iters: int) -> list:
+    it, changed = 0, True
+    while changed and it < max_iters:
         p, changed = _collapse_blip_pass(p, res)
-        if not changed:
-            break
+        it += 1
     return _clean_collinear(p)
 
 
@@ -400,17 +406,26 @@ def _try_flatten_1px_step(p: list, i: int, res: float) -> bool:
     if not step_1px_aligned(p_b, p_c, along, perp): return False
     ok, keep_first = _step_lens_ok(p_a, p_b, p_c, p_d, along, res)
     if not ok: return False
-    if keep_first: p_c[perp] = p_d[perp] = p_b[perp]
-    else: p_a[perp] = p_b[perp] = p_c[perp]
+    apply_1px_step(p_a, p_b, p_c, p_d, perp, keep_first)
     return True
+
+
+def _flatten_1px_step_at(p: list, i: int, n: int, res: float) -> bool:
+    return not any(_is_smooth_arc_edge(p, (i + d) % n, res) for d in (-1, 0, 1)) and _try_flatten_1px_step(p, i, res)
 
 
 def _flatten_1px_pass(p: list, res: float) -> bool:
     n, changed = len(p), False
     for i in range(n):
-        if not any(_is_smooth_arc_edge(p, (i + d) % n, res) for d in (-1, 0, 1)) and _try_flatten_1px_step(p, i, res):
-            changed = True
+        changed = _flatten_1px_step_at(p, i, n, res) or changed
     return changed
+
+
+def _flatten_1px_round(p: list, res: float) -> tuple:
+    if len(p) < 6:
+        return p, False
+    changed = _flatten_1px_pass(p, res)
+    return _clean_collinear(p), changed
 
 
 def _flatten_1px_wall_steps(p_in: list, resolution: float = 0.05) -> list:
@@ -418,25 +433,22 @@ def _flatten_1px_wall_steps(p_in: list, resolution: float = 0.05) -> list:
     res = max(0.01, float(resolution))
     if res >= 0.035 or len(p_in) < 6:
         return p_in
-    p = [list(pt) for pt in p_in]
-    for _ in range(2):
-        if len(p) < 6:
-            break
-        changed = _flatten_1px_pass(p, res)
-        p = _clean_collinear(p)
-        if not changed:
-            break
-    return p
+    p, changed = _flatten_1px_round([list(pt) for pt in p_in], res)
+    return _flatten_1px_round(p, res)[0] if changed else p
+
+
+def _square_diags_step(pts: list, res: float) -> tuple:
+    if len(pts) < 4:
+        return pts, False
+    pts, changed = _square_diagonals_pass(pts, res)
+    return (_clean_collinear(pts), True) if changed else (pts, False)
 
 
 def _square_diags_repeat(pts: list, res: float, max_iters: int) -> list:
-    for _ in range(max_iters):
-        if len(pts) < 4:
-            break
-        pts, changed = _square_diagonals_pass(pts, res)
-        if not changed:
-            break
-        pts = _clean_collinear(pts)
+    it, changed = 0, True
+    while changed and it < max_iters:
+        pts, changed = _square_diags_step(pts, res)
+        it += 1
     return pts
 
 
@@ -446,13 +458,8 @@ def _regularize_poly(orig_pts: list, eps: float = None, tol_deg: float = 15.0, r
     eff_eps = max(0.45, min(0.65, 0.024 / res)) if eps is None else float(eps)
     pts = [[float(x), float(y)] for x, y in _dp_simplify_closed(orig_pts, eps=eff_eps)]
     if len(pts) < 4:
-        return [(int(round(x)), int(round(y))) for x, y in pts]
+        return round_poly_pts(pts)
     pts = _square_diags_repeat(_collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res), res, 24)
     if len(pts) >= 4:
-        pts = _collapse_ripples(_snap_hv(pts, tol_deg, res), tol_deg, res)
-        pts = _square_diags_repeat(_flatten_1px_wall_steps(_collapse_short_cardinal_blips(pts, res), res), res, 4)
-        pts = straighten_cardinal_wall_runs(pts, res, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        pts = _square_diags_repeat(_snap_hv(_collapse_short_cardinal_blips(pts, res), tol_deg, res), res, 4)
-        pts = straighten_cardinal_wall_runs(pts, res, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        pts = _square_diags_repeat(_snap_hv(_collapse_short_cardinal_blips(pts, res), tol_deg, res), res, 4)
-    return [(int(round(x)), int(round(y))) for x, y in pts]
+        pts = regularize_fine_passes(pts, res, tol_deg, _snap_hv, _collapse_ripples, _square_diags_repeat, _flatten_1px_wall_steps, _collapse_short_cardinal_blips, straighten_cardinal_wall_runs, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
+    return round_poly_pts(pts)

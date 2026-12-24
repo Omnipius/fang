@@ -15,14 +15,35 @@ from planner.grid_routing import (
     _line_clear_on_mask,
     _route_on_mask,
 )
+from planner.pocket_helpers import (
+    apply_drift_pick,
+    build_corridor_grids,
+    collect_leg_run_cands,
+    collect_pair_targets,
+    enqueue_4nbr_if_obs,
+    enqueue_8nbr_if_open,
+    eval_corridor_v0,
+    eval_drift_v_cand,
+    expand_probe_cluster,
+    gather_angle_corridors,
+    mask_small_obs_deep,
+    maybe_add_pca_angles,
+    pick_best_pair_for_run,
+    pocket_comp_valid,
+    probe_gain_worthy,
+    stamp_cell_if_inb,
+    stamp_corridor_step,
+    step_subrun_group,
+    subrun_geom_ok,
+    trace_drift_step,
+    try_add_leg_probe,
+)
 from planner.stripe_planner import _endpoint_dist, _extract_runs
 
 
 def _stamp_disk_at(covered: np.ndarray, cr: int, cc: int, h: int, w: int, offsets: list):
     for dy, dx in offsets:
-        rr, cc2 = cr + dy, cc + dx
-        if 0 <= rr < h and 0 <= cc2 < w:
-            covered[rr, cc2] = True
+        stamp_cell_if_inb(covered, cr, cc, dy, dx, h, w)
 
 
 def _stamp_segment(covered: np.ndarray, p0: tuple, p1: tuple, brush_r: float = 2.5):
@@ -37,11 +58,7 @@ def _stamp_segment(covered: np.ndarray, p0: tuple, p1: tuple, brush_r: float = 2
 
 def _enqueue_8nbrs(mask: np.ndarray, vis: np.ndarray, cr: int, cc: int, h: int, w: int, comp: list, q: deque):
     for dr, dc in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
-        nr, nc = cr + dr, cc + dc
-        if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and not vis[nr, nc]:
-            vis[nr, nc] = True
-            comp.append((nr, nc))
-            q.append((nr, nc))
+        enqueue_8nbr_if_open(mask, vis, cr, cc, dr, dc, h, w, comp, q)
 
 
 def _collect_8conn_comp(mask: np.ndarray, vis: np.ndarray, r0: int, c0: int) -> list:
@@ -57,15 +74,8 @@ def _best_pocket_angle(comp: list, angles: list) -> float:
     cr_arr = np.array([p[0] for p in comp], dtype=float)
     cc_arr = np.array([p[1] for p in comp], dtype=float)
     dc_m, dr_m = cc_arr - float(np.mean(cc_arr)), cr_arr - float(np.mean(cr_arr))
-    cov_xx, cov_yy, cov_xy = float(np.dot(dc_m, dc_m)), float(np.dot(dr_m, dr_m)), float(np.dot(dc_m, dr_m))
     cand_angles = list(angles)
-    trace = cov_xx + cov_yy
-    if trace > 1e-3:
-        disc = math.sqrt(max(0.0, (cov_xx - cov_yy) ** 2 + 4.0 * cov_xy * cov_xy))
-        lam1, lam2 = 0.5 * (trace + disc), 0.5 * (trace - disc)
-        if lam1 >= 2.5 * max(1e-6, lam2):
-            th_pca = 0.5 * math.atan2(2.0 * cov_xy, cov_xx - cov_yy)
-            cand_angles.extend([th_pca, th_pca + 0.5 * math.pi])
+    maybe_add_pca_angles(cand_angles, float(np.dot(dc_m, dc_m)), float(np.dot(dr_m, dr_m)), float(np.dot(dc_m, dr_m)))
     return max(cand_angles, key=lambda th: float(np.ptp(cc_arr * math.cos(th) + cr_arr * math.sin(th))))
 
 
@@ -82,23 +92,24 @@ def _stamp_polyline(covered: np.ndarray, pts: tuple, brush_r: float = 2.5):
         _stamp_segment(covered, a, b, brush_r=brush_r)
 
 
+def _update_best_pair(best_state: list, idx: int, run, dmap, h: int, w: int, cur_rc: tuple) -> None:
+    gd, idx_b, chosen = pick_best_pair_for_run(idx, run, dmap, h, w, cur_rc, _endpoint_dist)
+    if gd < best_state[0]:
+        best_state[0], best_state[1] = gd, (idx_b, chosen)
+
+
 def _pick_closest_pair(rem: list, dmap, cur_rc: tuple, h: int, w: int) -> tuple:
-    best, best_d = None, 1e12
+    best_state = [1e12, None]
     for idx, run in enumerate(rem):
-        for rev in (False, True):
-            gd = _endpoint_dist(dmap, h, w, run[-1] if rev else run[0], cur_rc)
-            if gd < best_d:
-                best_d, best = gd, (idx, tuple(reversed(run)) if rev else run)
-    return best
+        _update_best_pair(best_state, idx, run, dmap, h, w, cur_rc)
+    return best_state[1]
 
 
 def _order_pairs_dijkstra(picked: list, nav_mask: np.ndarray, start_rc: tuple, roi: tuple, res: float = 0.05) -> list:
-    h, w = nav_mask.shape
-    rem = list(picked)
+    h, w, rem = nav_mask.shape[0], nav_mask.shape[1], list(picked)
     ordered, cur_rc = [], (float(start_rc[0]), float(start_rc[1]))
     while rem:
-        targets = {pt for run in rem for ep in (run[0], run[-1]) if nav_mask[(pt := _clamp_rc(ep, h, w))]}
-        dmap = _dijkstra_dist_map(nav_mask, cur_rc, bound_box=roi, targets=targets or None, res=res)
+        dmap = _dijkstra_dist_map(nav_mask, cur_rc, bound_box=roi, targets=collect_pair_targets(rem, nav_mask, h, w, _clamp_rc), res=res)
         idx, run = _pick_closest_pair(rem, dmap, cur_rc, h, w)
         rem.pop(idx)
         ordered.append(run)
@@ -136,12 +147,9 @@ def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray
 
 
 def _pocket_sweeps_for_comp(comp: list, pocket_nav: np.ndarray, comp_mask: np.ndarray, cov_extra: np.ndarray, angles: list, step_c: float, res: float = 0.05) -> list:
-    h, w = pocket_nav.shape
     r_f = max(0.01, float(res))
-    brush_r = 0.125 / r_f
-    min_run = max(2, cells_for_m(0.12, r_f))
-    cr_arr = np.array([p[0] for p in comp], dtype=float)
-    cc_arr = np.array([p[1] for p in comp], dtype=float)
+    brush_r, min_run = 0.125 / r_f, max(2, cells_for_m(0.12, r_f))
+    cr_arr, cc_arr = np.array([p[0] for p in comp], dtype=float), np.array([p[1] for p in comp], dtype=float)
     best_th = _best_pocket_angle(comp, angles)
     ux, uy = math.cos(best_th), math.sin(best_th)
     vx, vy = -uy, ux
@@ -151,14 +159,7 @@ def _pocket_sweeps_for_comp(comp: list, pocket_nav: np.ndarray, comp_mask: np.nd
     min_gain = min(area_cells_for_m2(0.015, r_f, min_cells=6), max(area_cells_for_m2(0.0075, r_f, min_cells=3), len(comp) // 2))
     picked = []
     for v0 in v_vals:
-        cs, rs = np.rint(u_s * ux + v0 * vx).astype(int), np.rint(u_s * uy + v0 * vy).astype(int)
-        inb = (rs >= 0) & (rs < h) & (cs >= 0) & (cs < w)
-        line = np.zeros(len(u_s), dtype=bool)
-        line[inb] = pocket_nav[rs[inb], cs[inb]]
-        for a, b in _extract_runs(line, min_cells=min_run):
-            seg = _pocket_run_segment(rs[a : b + 1], cs[a : b + 1], comp_mask, cov_extra, min_gain, brush_r=brush_r, min_seg_cells=max(2.5, 0.125 / r_f))
-            if seg is not None:
-                picked.append(seg)
+        eval_corridor_v0(v0, u_s, ux, uy, vx, vy, pocket_nav, comp_mask, cov_extra, min_run, min_gain, brush_r, r_f, picked, _extract_runs, _pocket_run_segment)
     return picked
 
 
@@ -173,18 +174,10 @@ def _pocket_corridor_fallback(comp_mask: np.ndarray, cov_extra: np.ndarray, safe
     p_b = max(pts_rem, key=lambda p: (p[0] - p_a[0]) ** 2 + (p[1] - p_a[1]) ** 2)
     if math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1]) < max(3.0, 0.15 / r_f):
         return []
-    picked = []
-    brush_r = 0.125 / r_f
-    min_gain = area_cells_for_m2(0.015, r_f, min_cells=6)
+    picked, brush_r, min_gain, min_step = [], 0.125 / r_f, area_cells_for_m2(0.015, r_f, min_cells=6), max(2.0, 0.10 / r_f)
     chain = _route_on_mask(safe_nav, p_a, p_b)
     for s0, s1 in zip(chain[:-1], chain[1:]):
-        if math.hypot(s1[0] - s0[0], s1[1] - s0[1]) < max(2.0, 0.10 / r_f):
-            continue
-        tmp = np.zeros_like(comp_mask, dtype=bool)
-        _stamp_segment(tmp, s0, s1, brush_r=brush_r)
-        if int(np.count_nonzero(tmp & comp_mask & (~cov_extra))) >= min_gain:
-            cov_extra |= tmp
-            picked.append(((float(s0[0]), float(s0[1])), (float(s1[0]), float(s1[1]))))
+        stamp_corridor_step(picked, s0, s1, comp_mask, cov_extra, brush_r, min_gain, min_step, _stamp_segment)
     return picked
 
 
@@ -206,6 +199,15 @@ def _comp_mask_from_pts(comp: list, shape: tuple) -> np.ndarray:
     return mask
 
 
+def _plan_comp_sweeps(vis, r0: int, c0: int, rem_uncov, pocket_nav, safe_nav, cov_extra, angles, step_c: float, min_comp: int, picked: list, res: float) -> None:
+    comp = pocket_comp_valid(vis, r0, c0, rem_uncov, min_comp, _collect_8conn_comp)
+    if comp is None:
+        return
+    comp_mask = _comp_mask_from_pts(comp, rem_uncov.shape)
+    picked.extend(_pocket_sweeps_for_comp(comp, pocket_nav, comp_mask, cov_extra, angles, step_c, res=res))
+    picked.extend(_pocket_corridor_fallback(comp_mask, cov_extra, safe_nav, res=res))
+
+
 def _plan_pocket_stripes(
     rem_uncov: np.ndarray, pocket_nav: np.ndarray, safe_nav: np.ndarray,
     angles: list, lane_step: int, start_rc: tuple, res: float = 0.05,
@@ -217,11 +219,7 @@ def _plan_pocket_stripes(
     vis, cov_extra, picked, step_c = np.zeros_like(rem_uncov, dtype=bool), np.zeros_like(rem_uncov, dtype=bool), [], max(4.0, float(lane_step))
     ry, rx = np.nonzero(rem_uncov)
     for r0, c0 in zip(ry.tolist(), rx.tolist()):
-        if vis[r0, c0] or len(comp := _collect_8conn_comp(rem_uncov, vis, r0, c0)) < min_comp:
-            continue
-        comp_mask = _comp_mask_from_pts(comp, rem_uncov.shape)
-        picked.extend(_pocket_sweeps_for_comp(comp, pocket_nav, comp_mask, cov_extra, angles, step_c, res=res))
-        picked.extend(_pocket_corridor_fallback(comp_mask, cov_extra, safe_nav, res=res))
+        _plan_comp_sweeps(vis, r0, c0, rem_uncov, pocket_nav, safe_nav, cov_extra, angles, step_c, min_comp, picked, res)
     if not picked:
         return []
     roi = _roi_for_pairs(picked, start_rc, *rem_uncov.shape, pad=cells_for_m(0.70, res, min_cells=14))
@@ -231,17 +229,10 @@ def _plan_pocket_stripes(
 def _group_uncovered_subruns(unc_idx, max_gap: int) -> list:
     if len(unc_idx) == 0:
         return []
-    groups = []
-    s = int(unc_idx[0])
-    p = s
+    groups, state = [], [int(unc_idx[0]), int(unc_idx[0])]
     for raw_v in unc_idx[1:]:
-        v = int(raw_v)
-        if v - p <= max_gap + 1:
-            p = v
-        else:
-            groups.append((s, p))
-            s = p = v
-    groups.append((s, p))
+        step_subrun_group(groups, state, int(raw_v), max_gap)
+    groups.append((state[0], state[1]))
     return groups
 
 
@@ -252,7 +243,7 @@ def _eval_leg_subrun(rr_seg, cc_seg, i0_raw, i1_raw, uncovered, leg_dist, min_un
         return None
     i0, i1 = max(0, i0_raw - pad_cells), min(len(rr_seg) - 1, i1_raw + pad_cells)
     rr_sub, cc_sub = rr_seg[i0 : i1 + 1], cc_seg[i0 : i1 + 1]
-    if i1 - i0 < min_unc or float(np.min(leg_dist[rr_sub, cc_sub])) < min_leg_d:
+    if not subrun_geom_ok(i0, i1, rr_sub, cc_sub, leg_dist, min_unc, min_leg_d):
         return None
     p0, p1 = (float(rr_sub[0]), float(cc_sub[0])), (float(rr_sub[-1]), float(cc_sub[-1]))
     straight = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
@@ -262,29 +253,26 @@ def _eval_leg_subrun(rr_seg, cc_seg, i0_raw, i1_raw, uncovered, leg_dist, min_un
     return {"score": score, "p0": p0, "p1": p1, "rr": rr_sub, "cc": cc_sub, "straight": straight}
 
 
+def _update_best_drift(best_state: list, vv: int, ui: int, vi0: int, ts_g, ld_g) -> None:
+    sc, cand_v = eval_drift_v_cand(vv, ui, vi0, ts_g, ld_g)
+    if sc > best_state[0]:
+        best_state[0], best_state[1] = sc, cand_v
+
+
 def _step_drift_v(ts_g, ld_g, ui: int, cur_v: int, vi0: int, v_lo: int, v_hi: int) -> int:
-    best_v, best_sc = -1, -1.0
+    best_state = [-1.0, -1]
     for vv in range(max(v_lo, cur_v - 1), min(v_hi, cur_v + 1) + 1):
-        if ts_g[vv, ui]:
-            sc = float(ld_g[vv, ui]) - 0.08 * abs(vv - vi0)
-            if sc > best_sc:
-                best_sc, best_v = sc, vv
-    return best_v
+        _update_best_drift(best_state, vv, ui, vi0, ts_g, ld_g)
+    return best_state[1]
 
 
 def _trace_drift_line(ts_g, ld_g, rs_g, cs_g, vi0: int, max_drift: int) -> tuple:
     nv, n_u = ts_g.shape
     v_lo, v_hi = max(0, vi0 - max_drift), min(nv - 1, vi0 + max_drift)
-    cur_v = vi0
-    line = np.zeros(n_u, dtype=bool)
-    r_tr = np.zeros(n_u, dtype=int)
-    c_tr = np.zeros(n_u, dtype=int)
+    cur_v, line, r_tr, c_tr = vi0, np.zeros(n_u, dtype=bool), np.zeros(n_u, dtype=int), np.zeros(n_u, dtype=int)
     for ui in range(n_u):
-        nv_pick = _step_drift_v(ts_g, ld_g, ui, cur_v, vi0, v_lo, v_hi) if (ui > 0 and line[ui - 1]) else (vi0 if ts_g[vi0, ui] else -1)
-        if nv_pick >= 0:
-            cur_v = nv_pick
-            line[ui] = True
-            r_tr[ui], c_tr[ui] = int(rs_g[cur_v, ui]), int(cs_g[cur_v, ui])
+        nv_pick = trace_drift_step(ui, line, ts_g, ld_g, cur_v, vi0, v_lo, v_hi, _step_drift_v)
+        cur_v = apply_drift_pick(ui, nv_pick, line, r_tr, c_tr, rs_g, cs_g, cur_v)
     return line, r_tr, c_tr
 
 
@@ -298,54 +286,30 @@ def _resolve_probe_polyline(safe_leg: np.ndarray, cand: dict):
 
 
 def _score_leg_corridors(target_space: np.ndarray, uncovered: np.ndarray, leg_dist: np.ndarray, th: float, res: float = 0.05) -> list:
-    h, w = target_space.shape
-    rows, cols = np.nonzero(target_space)
-    if len(rows) == 0:
+    if not np.any(target_space):
         return []
     r_f = max(0.01, float(res))
-    min_run = max(3, cells_for_m(0.20, r_f))
-    min_unc = max(2, cells_for_m(0.15, r_f))
-    min_leg_d = max(2.2, 0.165 / r_f)
-    max_gap = cells_for_m(0.10, r_f, min_cells=2)
-    pad_cells = cells_for_m(0.06, r_f, min_cells=1)
-    max_drift = cells_for_m(0.08, r_f, min_cells=2)
-    ux, uy = math.cos(th), math.sin(th)
-    vx, vy = -uy, ux
-    u_proj, v_proj = cols * ux + rows * uy, cols * vx + rows * vy
-    u_s = np.arange(int(math.floor(float(u_proj.min()))), int(math.ceil(float(u_proj.max()))) + 1, 1.0)
-    v_s = np.arange(int(math.floor(float(v_proj.min()))), int(math.ceil(float(v_proj.max()))) + 1, 1.0)
-    cs_g = np.rint(u_s[None, :] * ux + v_s[:, None] * vx).astype(int)
-    rs_g = np.rint(u_s[None, :] * uy + v_s[:, None] * vy).astype(int)
-    inb_g = (rs_g >= 0) & (rs_g < h) & (cs_g >= 0) & (cs_g < w)
-    ts_g = np.zeros_like(inb_g, dtype=bool)
-    ts_g[inb_g] = target_space[rs_g[inb_g], cs_g[inb_g]]
-    ld_g = np.zeros(inb_g.shape, dtype=np.float32)
-    ld_g[inb_g] = leg_dist[rs_g[inb_g], cs_g[inb_g]]
+    min_run, min_unc, min_leg_d = max(3, cells_for_m(0.20, r_f)), max(2, cells_for_m(0.15, r_f)), max(2.2, 0.165 / r_f)
+    max_gap, pad_cells, max_drift = cells_for_m(0.10, r_f, min_cells=2), cells_for_m(0.06, r_f, min_cells=1), cells_for_m(0.08, r_f, min_cells=2)
+    ts_g, ld_g, rs_g, cs_g, n_v = build_corridor_grids(target_space, leg_dist, th)
     cands = []
-    for vi0 in range(len(v_s)):
-        line, r_tr, c_tr = _trace_drift_line(ts_g, ld_g, rs_g, cs_g, vi0, max_drift)
-        for a, b in _extract_runs(line, min_cells=min_run):
-            rr_seg, cc_seg = r_tr[a : b + 1], c_tr[a : b + 1]
-            unc_idx = np.nonzero(uncovered[rr_seg, cc_seg])[0]
-            for g0, g1 in _group_uncovered_subruns(unc_idx, max_gap):
-                cand = _eval_leg_subrun(rr_seg, cc_seg, g0, g1, uncovered, leg_dist, min_unc, min_leg_d, pad_cells=pad_cells)
-                if cand is not None:
-                    cands.append(cand)
+    for vi0 in range(n_v):
+        _score_leg_vi0(cands, ts_g, ld_g, rs_g, cs_g, vi0, max_drift, min_run, uncovered, leg_dist, max_gap, min_unc, min_leg_d, pad_cells)
     return cands
+
+
+def _score_leg_vi0(cands: list, ts_g, ld_g, rs_g, cs_g, vi0: int, max_drift: int, min_run: int, uncovered, leg_dist, max_gap: int, min_unc: int, min_leg_d: float, pad_cells: int) -> None:
+    line, r_tr, c_tr = _trace_drift_line(ts_g, ld_g, rs_g, cs_g, vi0, max_drift)
+    for a, b in _extract_runs(line, min_cells=min_run):
+        collect_leg_run_cands(cands, r_tr, c_tr, a, b, uncovered, leg_dist, max_gap, min_unc, min_leg_d, pad_cells, _group_uncovered_subruns, _eval_leg_subrun)
 
 
 def _pick_leg_probes(cands: list, safe_leg: np.ndarray, uncovered: np.ndarray, covered: np.ndarray, r_f: float) -> list:
     cands.sort(key=lambda c: c["score"], reverse=True)
-    cur_covered, picked, min_gain = covered.copy(), [], cells_for_m(0.24, r_f, min_cells=5)
-    for c in cands:
-        if len(picked) >= 10:
-            break
-        if int(np.count_nonzero(uncovered[c["rr"], c["cc"]] & (~cur_covered[c["rr"], c["cc"]]))) < min_gain:
-            continue
-        pr = _resolve_probe_polyline(safe_leg, c)
-        if pr is not None:
-            _stamp_polyline(cur_covered, pr, brush_r=0.140 / r_f)
-            picked.append(pr)
+    cur_covered, picked, min_gain, i = covered.copy(), [], cells_for_m(0.24, r_f, min_cells=5), 0
+    while i < len(cands) and len(picked) < 10:
+        try_add_leg_probe(cands[i], picked, cur_covered, safe_leg, uncovered, min_gain, r_f, _resolve_probe_polyline, _stamp_polyline)
+        i += 1
     return picked
 
 
@@ -354,51 +318,48 @@ def _plan_leg_maze_probes(safe_leg: np.ndarray, z_mask: np.ndarray, legs_occ: np
     r_f = max(0.01, float(res))
     if int(np.count_nonzero(legs_occ & z_mask)) < area_cells_for_m2(0.02, r_f, min_cells=8):
         return []
-    h, w, (zr, zc), pad = safe_leg.shape[0], safe_leg.shape[1], np.nonzero(z_mask), cells_for_m(0.70, r_f, min_cells=14)
-    roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
+    roi = _zone_pad_roi(z_mask, safe_leg.shape, cells_for_m(0.70, r_f, min_cells=14))
     leg_dist = _distance_from_obstacles(legs_occ, bound_box=roi, max_dist=0.55 / r_f)
     uncovered = safe_leg & z_mask & (leg_dist <= 0.35 / r_f) & (~covered)
     if int(np.count_nonzero(uncovered)) < area_cells_for_m2(0.025, r_f, min_cells=10):
         return []
-    cands = [c for th in angles for c in _score_leg_corridors(safe_leg & z_mask & (leg_dist < 0.50 / r_f), uncovered, leg_dist, th, res=r_f)]
+    cands = gather_angle_corridors(angles, safe_leg & z_mask & (leg_dist < 0.50 / r_f), uncovered, leg_dist, r_f, _score_leg_corridors)
     picked = _pick_leg_probes(cands, safe_leg, uncovered, covered, r_f) if cands else []
     return _order_pairs_dijkstra(picked, safe_leg, start_rc, roi, res=r_f) if picked else []
+
+
+def _zone_pad_roi(z_mask: np.ndarray, shape: tuple, pad: int) -> tuple:
+    h, w = shape
+    zr, zc = np.nonzero(z_mask)
+    return (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
 
 
 def _cluster_probe_indices(kept: list, res: float, radius_m: float = 1.10) -> list:
     clusters, used = [], [False] * len(kept)
     for i in range(len(kept)):
-        if used[i]:
-            continue
-        cl, used[i], queue = [i], True, [i]
-        while queue:
-            pu = kept[queue.pop()][0]
-            mu = (0.5 * (pu[0][0] + pu[-1][0]), 0.5 * (pu[0][1] + pu[-1][1]))
-            for v in range(len(kept)):
-                if used[v]:
-                    continue
-                pv = kept[v][0]
-                mv = (0.5 * (pv[0][0] + pv[-1][0]), 0.5 * (pv[0][1] + pv[-1][1]))
-                if math.hypot(mu[0] - mv[0], mu[1] - mv[1]) * res <= radius_m:
-                    used[v] = True
-                    cl.append(v)
-                    queue.append(v)
-        clusters.append(cl)
+        _append_probe_cluster(clusters, i, kept, used, res, radius_m)
     return clusters
 
 
+def _append_probe_cluster(clusters: list, i: int, kept: list, used: list, res: float, radius_m: float) -> None:
+    if not used[i]:
+        clusters.append(expand_probe_cluster(i, kept, used, res, radius_m))
+
+
 def _keep_high_value_probes(raw_probes: list, safe_leg: np.ndarray, z_mask: np.ndarray, covered: np.ndarray, res: float) -> list:
-    h, w = covered.shape
     br, cur_cov, kept = 0.140 / res, covered.copy(), []
     for pr in raw_probes:
-        tmp = np.zeros((h, w), dtype=bool)
-        _stamp_polyline(tmp, pr, brush_r=br)
-        gain_m2 = int(np.count_nonzero(tmp & safe_leg & z_mask & (~cur_cov))) * res * res
-        plen_m = _polyline_len(pr) * res
-        if gain_m2 >= 0.055 or (gain_m2 >= 0.038 and plen_m >= 0.35):
-            cur_cov |= tmp
-            kept.append((pr, gain_m2, plen_m))
+        _maybe_keep_probe(kept, cur_cov, pr, safe_leg, z_mask, br, res)
     return kept
+
+
+def _maybe_keep_probe(kept: list, cur_cov: np.ndarray, pr: tuple, safe_leg, z_mask, br: float, res: float) -> None:
+    tmp = np.zeros_like(cur_cov, dtype=bool)
+    _stamp_polyline(tmp, pr, brush_r=br)
+    gain_m2, plen_m = int(np.count_nonzero(tmp & safe_leg & z_mask & (~cur_cov))) * res * res, _polyline_len(pr) * res
+    if probe_gain_worthy(gain_m2, plen_m):
+        cur_cov |= tmp
+        kept.append((pr, gain_m2, plen_m))
 
 
 def _order_probe_cluster(cl_runs: list, safe_leg, start_rc: tuple, roi: tuple, r_f: float) -> list:
@@ -419,19 +380,21 @@ def filter_and_cluster_leg_probes(
     kept = _keep_high_value_probes(raw_probes, safe_leg, z_mask, covered, r_f) if raw_probes else []
     if not kept:
         return []
-    h, w = covered.shape
-    zr, zc = np.nonzero(z_mask)
-    pad = cells_for_m(0.70, r_f, min_cells=14)
-    roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
-    return [_order_probe_cluster([kept[k][0] for k in cl], safe_leg, start_rc, roi, r_f) for cl in _cluster_probe_indices(kept, r_f) if _probe_cluster_worthy(kept, cl)]
+    roi = _zone_pad_roi(z_mask, covered.shape, cells_for_m(0.70, r_f, min_cells=14))
+    out = []
+    for cl in _cluster_probe_indices(kept, r_f):
+        _append_worthy_cluster(out, kept, cl, safe_leg, start_rc, roi, r_f)
+    return out
+
+
+def _append_worthy_cluster(out: list, kept: list, cl: list, safe_leg, start_rc: tuple, roi: tuple, r_f: float) -> None:
+    if _probe_cluster_worthy(kept, cl):
+        out.append(_order_probe_cluster([kept[k][0] for k in cl], safe_leg, start_rc, roi, r_f))
 
 
 def _enqueue_ext_nbrs(ec_obs: np.ndarray, ext_obs: np.ndarray, q: deque, cr: int, cc: int, sh: int, sw: int):
     for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        nr, nc = cr + dr, cc + dc
-        if 0 <= nr < sh and 0 <= nc < sw and ec_obs[nr, nc] and not ext_obs[nr, nc]:
-            ext_obs[nr, nc] = True
-            q.append((nr, nc))
+        enqueue_4nbr_if_obs(ec_obs, ext_obs, q, cr, cc, dr, dc, sh, sw)
 
 
 def _flood_ext_obs(ec_obs: np.ndarray) -> np.ndarray:
@@ -462,20 +425,17 @@ def compute_pocket_nav(
     if not (perimeter_pass and np.any(edge_cleanable)):
         return cleanable
     inset = max(1, int(round(inset_frac * lane_spacing_m / res)) - 1)
-    h, w = edge_cleanable.shape
-    er, ec = np.nonzero(edge_cleanable)
-    pad = inset + 2
-    r0, r1 = max(0, int(er.min()) - pad), min(h, int(er.max()) + pad + 1)
-    c0, c1 = max(0, int(ec.min()) - pad), min(w, int(ec.max()) + pad + 1)
+    r0, r1, c0, c1 = _edge_bbox(edge_cleanable, inset + 2)
     ec_obs = ~edge_cleanable[r0:r1, c0:c1]
     ext_obs = _flood_ext_obs(ec_obs)
     deep_int = box_erosion(ec_obs & (~ext_obs), cells_for_m(0.20, res, min_cells=2))
-    if small_obs is not None:
-        sub_small = small_obs[r0:r1, c0:c1]
-        if np.any(sub_small):
-            deep_int &= disk_dilation(sub_small, cells_for_m(0.45, res, min_cells=2))
-        else:
-            deep_int[:] = False
+    mask_small_obs_deep(deep_int, small_obs, r0, r1, c0, c1, res, disk_dilation, cells_for_m)
     out = np.zeros_like(cleanable, dtype=bool)
     out[r0:r1, c0:c1] = cleanable[r0:r1, c0:c1] & box_erosion(~ext_obs, inset) & (~deep_int)
     return out
+
+
+def _edge_bbox(edge_cleanable: np.ndarray, pad: int) -> tuple:
+    h, w = edge_cleanable.shape
+    er, ec = np.nonzero(edge_cleanable)
+    return max(0, int(er.min()) - pad), min(h, int(er.max()) + pad + 1), max(0, int(ec.min()) - pad), min(w, int(ec.max()) + pad + 1)

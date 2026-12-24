@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Flat, zero-nesting helpers for MissionPhasesMixin (CC<=5, NEST_PEN=0)."""
+
+import math
+
+
+def edge_replan_base_ok(wp: dict, cur_env: int, planned_env: int, rem_len: int) -> bool:
+    return wp.get("action", "drive") == "drive" and wp.get("phase") == "edge" and cur_env > planned_env and rem_len >= 2
+
+
+def prev_wp_allows_replan(prev_wp) -> bool:
+    return prev_wp is None or prev_wp.get("action") not in ("rotate", "reverse")
+
+
+def plain_edge_indices(edge_wps: list) -> list:
+    return [i for i, w in enumerate(edge_wps[:-1]) if _is_plain_drive(w)]
+
+
+def _is_plain_drive(w: dict) -> bool:
+    return w.get("action", "drive") == "drive" and w.get("phase") == "edge" and w.get("corner") not in ("inside", "outside")
+
+
+def drive_edge_indices(edge_wps: list) -> list:
+    return [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive"]
+
+
+def entry_abort_msg(st: str, zname: str) -> str:
+    return f"Cancelled entering {zname}" if st == "cancelled" else f"Robot offline / disconnected entering {zname}"
+
+
+def corner_abort_msg(rc_st: str, zname: str, act: str) -> str:
+    return f"Cancelled edging {zname}" if rc_st == "cancelled" else f"Fault during {zname} edge {act}"
+
+
+def edge_retry_status_needed(st: str, line_s) -> bool:
+    return st not in ("done:4", "brush_snag") and line_s is not None
+
+
+def zone_needs_replan_msg(runner, zp: dict, cur_env_ver: int, zone_env_ver: int, sig: str, zname: str) -> None:
+    if cur_env_ver > zone_env_ver:
+        runner._stamp_zone_env(zp, cur_env_ver, sig)
+        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Skipped pre-zone replan for {zname} (no live diff in zone, env_v={cur_env_ver})")
+
+
+def maybe_call_loop_done(on_loop_done, fl: list) -> None:
+    if on_loop_done is not None:
+        on_loop_done(fl)
+
+
+def restore_clean_profile(mgr) -> None:
+    if mgr.is_running():
+        mgr.call_driver("POST", "/internal/profile", {"profile": "clean"}, timeout=5.0)
+
+
+def handle_quick_loop_result(runner, fl: list, t_idx: int, tw: dict, st: str, zname: str) -> None:
+    if st == "done:4":
+        runner._finish_corner_after_drive(fl, t_idx, tw, zname)
+
+
+def build_edge_retry_ctx(ring: list, ei: int, target_idx: int, target_wp: dict, did_rc: bool, c_pose, line_s_fn) -> tuple:
+    line_s = line_s_fn(ring, ei, target_wp, did_rc)
+    d_goal = math.hypot(target_wp["x"] - float(c_pose[0]), target_wp["y"] - float(c_pose[1]))
+    d_line = math.hypot(target_wp["x"] - line_s[0], target_wp["y"] - line_s[1]) if line_s else 1.5
+    return line_s, max(d_line, d_goal)
+
+
+def is_edge_drive_skip(end_corner: bool, c_pose, target_wp: dict, ring: list, target_idx: int, tracker, passed_fn, next_wp_fn) -> bool:
+    if end_corner:
+        return False
+    return passed_fn(c_pose, target_wp, next_wp_fn(ring, target_idx + 1), tracker, is_corner=False)
+
+
+def edge_fault_reason(mgr) -> str:
+    return "wheel_drop" if mgr.latest_status.get("wheel_drops") else "offline"
+
+
+def cancel_or_ok(cancel_ev) -> str:
+    return "cancelled" if cancel_ev.is_set() else "ok"
+
+
+def reverse_payload(wpt: dict) -> dict:
+    return {"dist_m": -abs(float(wpt.get("dist_m", 0.10))), "speed_mps": 0.06, "stop_on_ir_falloff": bool(wpt.get("stop_on_ir_falloff", False))}
+
+
+def adjust_reverse_wp(cr: dict, next_wp: dict) -> dict:
+    if not cr.get("success"):
+        return next_wp
+    if cr.get("recommended_back_m") is not None:
+        return {**next_wp, "dist_m": round(max(0.035, min(0.090, float(cr["recommended_back_m"]))), 3)}
+    crept_m = float(cr.get("crept_m") or 0.0)
+    return {**next_wp, "dist_m": round(min(0.095, max(0.060, abs(float(next_wp.get("dist_m", 0.065))) + crept_m * 0.5)), 3)} if crept_m > 0.0 else next_wp
+
+
+def stripe_entry_cands(stripes: list, status: dict) -> list:
+    cx, cy = (float(v) for v in (status.get("amcl") or [0.0, 0.0, 0.0])[:2])
+    return sorted({0, len(stripes) // 3, (2 * len(stripes)) // 3, len(stripes) - 1}, key=lambda i: math.hypot(stripes[i]["x"] - cx, stripes[i]["y"] - cy))
+
+
+def non_fault_outcome(runner, rs: dict, st: str, e_try: int, context: str):
+    if st == "cancelled":
+        return False, runner._abort(rs, "cancelled", f"Cancelled {context}")
+    if st == "brush_snag" and e_try == 0:
+        return True, True
+    return None
+
+
+def need_replan_engagement(cur: dict) -> bool:
+    return not cur.get("engaged")
+
+
+def maybe_set_replan_sig(new_zp, sig: str, unavail: str) -> None:
+    if new_zp is not None and sig != unavail:
+        new_zp["_planned_env_sig"] = sig
+
+
+def end_segment_record(mgr, room_metrics: list) -> None:
+    if not mgr.is_running():
+        return
+    er = mgr.call_driver("POST", "/internal/diagnostics/segment_end", {}, timeout=5.0)
+    if er.get("motion"):
+        room_metrics.append(er["motion"])
+
+
+def record_local_edge_patch(guard, cur_env: int, pose_xy: tuple, target_xy: tuple, patched) -> None:
+    if patched is not None:
+        guard.record_result(cur_env, pose_xy, target_xy, accepted=True, blocked=True, local_only=True)
+
+
+def set_wp_index_msg(runner, rs: dict, zname: str) -> None:
+    with runner.lock:
+        runner.wp_index, runner.message = rs["step_done"], f"Edging {zname} ({rs['step_done']}/{rs['total_steps']})"
+
+
+def ring_entry_terminal(st: str) -> bool:
+    return st in ("cancelled", "fault")
+
+
+def edge_timeout_s(edge_d: float) -> float:
+    return max(90.0, min(240.0, edge_d * 25.0 + 50.0))
+
+
+def stamp_env_ver(zp: dict, cur_env_ver: int, sig: str, unavail: str) -> None:
+    zp["_planned_env_ver"] = cur_env_ver
+    if sig != unavail:
+        zp["_planned_env_sig"] = sig
+
+
+def pre_zone_replan_apply(runner, rs: dict, z_idx: int, new_zp, cur_env_ver: int, sig: str, zname: str, zp: dict) -> dict:
+    return runner._apply_pre_zone_replan(rs, z_idx, new_zp, cur_env_ver, sig, zname) if new_zp else zp
+
+
+def corner_action_req(act: str, wp: dict) -> tuple:
+    if act == "rotate":
+        return "/internal/rotate", {"yaw": wp["yaw"], "wait_scan": True}, 28.0
+    return "/internal/move", reverse_payload(wp), 15.0
+
+
+def corner_recovery_status(cancel_ev, res: dict) -> str:
+    if cancel_ev.is_set():
+        return "cancelled"
+    return "fault" if res.get("status") == "fault" else "ok"
+
+
+def fallback_anchor(recent_corners: list, c_xy: tuple):
+    return None if recent_corners else c_xy
+
+
+def spliced_tail_ok(tail, recent_corners: list, repeats_fn) -> bool:
+    return bool(tail) and not repeats_fn(tail, recent_corners)
+
+
+def call_loop_done_if_ok(st: str, on_loop_done, fl: list) -> None:
+    if st == "ok":
+        maybe_call_loop_done(on_loop_done, fl)
+
+
+def step_quick_wp_checked(runner, fl: list, wi: int, zname: str, tracker, vacuum: bool, brush: bool) -> tuple:
+    if runner.cancel_ev.is_set():
+        return "cancelled", wi
+    return runner._step_quick_edge_item(fl, wi, zname, tracker, vacuum, brush)
+
+
+def step_enter_cand(runner, rs: dict, wps: list, cand: int, zname: str, label: str, max_tries: int, on_poll):
+    st = runner._try_enter_candidate(rs, wps[cand], zname, label, max_tries=max_tries, on_poll=on_poll)
+    ok = runner._enter_cand_outcome(rs, st, zname)
+    return st, ok
+
+
+def _cand_terminal_res(st: str, ok: bool, cand: int):
+    if ok:
+        return (cand, True)
+    return (None, False) if ring_entry_terminal(st) else None
+
+
+def enter_first_candidate(runner, rs: dict, wps: list, cands: list, zname: str, label: str, max_tries: int, on_poll=None):
+    i, res = 0, None
+    while i < len(cands) and res is None:
+        st, ok = step_enter_cand(runner, rs, wps, cands[i], zname, label, max_tries, on_poll)
+        res = _cand_terminal_res(st, ok, cands[i])
+        i += 1
+    return (None, True) if res is None else res
+
+
+def run_quick_edge_loop_body(runner, fl: list, zname: str, tracker, vacuum: bool, brush: bool, rs) -> str:
+    st, wi = runner._quick_edge_precheck(rs, fl, zname), 0
+    while wi < len(fl) and st == "ok":
+        st, wi = step_quick_wp_checked(runner, fl, wi, zname, tracker, vacuum, brush)
+    return st
+
+
+def run_quick_loops_iter(runner, floops: list, zname: str, tracker, vacuum: bool, brush: bool, rs, on_loop_done) -> str:
+    i, st = 0, "ok"
+    while i < len(floops) and st == "ok":
+        st = runner._run_one_quick_edge_loop(floops[i], zname, tracker, vacuum, brush, rs=rs)
+        call_loop_done_if_ok(st, on_loop_done, floops[i])
+        i += 1
+    return st
+
+
+def build_edge_replan_ctx(ring: list, zp: dict, rs: dict, z_idx: int, guard_cls) -> dict:
+    plan_ver = int(rs["zone_plans"][z_idx].get("_planned_env_ver", rs.get("planned_env_ver", 0)))
+    return {
+        "ring_end_xy": (float(ring[-1]["x"]), float(ring[-1]["y"])),
+        "orig_ring_len": len(ring),
+        "consec_skips": 0,
+        "guard": guard_cls("edge", plan_env_ver=plan_ver),
+    }
