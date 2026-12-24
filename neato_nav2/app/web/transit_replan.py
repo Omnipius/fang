@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Zone-scoped live-env change checks and async background transit pre-replanning."""
+
+import math
+import threading
+import time
+
+from live_replan import ENV_SIG_UNAVAILABLE, zone_live_env_sig
+from local_replan import _segs_from_wps, patch_edge_ring_local, patch_zone_plan_local
+from local_stripe_replan import patch_stripes_local
+from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
+
+_SIG_CACHE_LOCK = threading.Lock()
+_SIG_CACHE = {}
+
+
+def _cached_zone_sig(map_pgm: str, live_env_pgm: str, poly: list, meta: dict):
+    try:
+        import os
+        ms, ls = os.stat(map_pgm), os.stat(live_env_pgm)
+        pkey = tuple((round(float(p[0]), 3), round(float(p[1]), 3)) for p in poly)
+        mkey = (float(meta.get("resolution", 0.0)), tuple(float(v) for v in (meta.get("origin") or (0.0, 0.0))[:2])) if isinstance(meta, dict) else ()
+        key = (map_pgm, live_env_pgm, ms.st_mtime_ns, ms.st_size, ls.st_mtime_ns, ls.st_size, pkey, mkey)
+    except OSError:
+        return zone_live_env_sig(map_pgm, live_env_pgm, poly, meta)
+    with _SIG_CACHE_LOCK:
+        if key in _SIG_CACHE:
+            return _SIG_CACHE[key]
+    sig = zone_live_env_sig(map_pgm, live_env_pgm, poly, meta)
+    if sig != ENV_SIG_UNAVAILABLE:
+        with _SIG_CACHE_LOCK:
+            if len(_SIG_CACHE) >= 16:
+                _SIG_CACHE.clear()
+            _SIG_CACHE[key] = sig
+    return sig
+
+
+def zone_needs_live_replan(
+    zp: dict, cur_env_ver: int, zone_env_ver: int, map_pgm: str, live_env_pgm: str, meta: dict
+) -> tuple:
+    """Return (needs_replan, sig). Skips replanning when live_env changed only outside this zone."""
+    prev_sig = zp.get("_planned_env_sig") if isinstance(zp, dict) else None
+    if int(cur_env_ver) <= int(zone_env_ver):
+        return False, prev_sig
+    poly = (zp.get("polygon") or []) if isinstance(zp, dict) else []
+    sig = _cached_zone_sig(map_pgm, live_env_pgm, poly, meta)
+    if sig != ENV_SIG_UNAVAILABLE and sig == prev_sig:
+        return False, sig
+    return True, sig
+
+
+def _runner_lane_spacing(runner) -> float:
+    return float(getattr(runner, "_active_lane_spacing_m", 0.25))
+
+
+def _runner_meta(runner):
+    return getattr(runner.mgr, "meta", None)
+
+
+def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
+    """Try surgical local-patch replan on an existing zone plan before falling back to full plan_coverage."""
+    meta = _runner_meta(runner)
+    patched = patch_zone_plan_local(
+        zp, cur_xy, meta, MAP_PGM, LIVE_ENV_PGM,
+        keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
+        lane_spacing_m=_runner_lane_spacing(runner),
+    )
+    if patched is not None:
+        if getattr(runner, "_active_skip_furniture_loops", False):
+            patched["furniture_edge_waypoints"] = []
+            patched["_segments"] = [s for s in (patched.get("_segments") or []) if not (len(s) >= 3 and "furniture" in str(s[2]))]
+        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Local pre-zone patch for {zp.get('zone_name', zp.get('zone_id'))}")
+        return patched
+    return runner._replan_single_zone(zp["zone_id"], cur_xy)
+
+
+def try_local_edge_replan(runner, rs: dict, ring: list, ei: int, z_idx: int, zone_poly, pose_xy: tuple, max_ring_len: int = None):
+    """Patch only the blocked arc of the active edge ring; returns new_ring or None."""
+    zp = rs["zone_plans"][z_idx]
+    res = patch_edge_ring_local(
+        ring, ei, pose_xy, zone_poly, _runner_meta(runner), MAP_PGM, LIVE_ENV_PGM,
+        keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
+        zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="edge", max_ring_len=max_ring_len,
+    )
+    if res is None:
+        return None
+    new_ring, info = res
+    runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp, ring_override=new_ring)
+    with runner.lock:
+        rs["total_steps"] = runner._recompute_total_steps(
+            rs["step_done"], rs["zone_plans"], z_idx,
+            rem_edge=(len(new_ring) - ei),
+            floops=zp.get("furniture_edge_waypoints"),
+            stripes=zp.get("stripe_waypoints"),
+        )
+        runner.wp_total = rs["total_steps"]
+    runner.mgr.get_logger().info(
+        f"[LIVE_REMAP_REPLAN] Local edge patch for {zp.get('zone_name', '')} "
+        f"(arc {info['a_idx']}->{info['b_idx']}, +{info['patch_len']} wps)"
+    )
+    return new_ring
+
+
+def try_local_fl_replan(runner, rs: dict, fl: list, w_idx: int, fl_idx: int, z_idx: int, zone_poly, pose_xy: tuple, blocked: bool = True, cur_env: int = 0, guard=None, target_xy=None, active_floops: list = None) -> bool:
+    """Patch only the blocked arc of the active furniture loop in place; returns True if patched."""
+    if not blocked:
+        return False
+    zp = rs["zone_plans"][z_idx]
+    zid, zname = zp.get("zone_id", ""), zp.get("zone_name", "")
+    res = patch_edge_ring_local(
+        fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), MAP_PGM, LIVE_ENV_PGM,
+        keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
+        zid=zid, zname=zname, phase="furniture",
+    )
+    if res is None:
+        return False
+    new_fl, info = res
+    fl[w_idx:] = new_fl[w_idx:]
+    floops = active_floops if isinstance(active_floops, list) else list(zp.get("furniture_edge_waypoints") or [])
+    if 0 <= fl_idx < len(floops):
+        floops[fl_idx] = list(fl)
+    zp["furniture_edge_waypoints"] = list(floops)
+    stripes = zp.get("stripe_waypoints") or []
+    kept_edge = [s for s in (zp.get("_segments") or []) if not runner._is_non_edge_seg(s)]
+    zp["_segments"] = kept_edge + _segs_from_wps(floops, "furniture", zid) + _segs_from_wps([stripes], "stripe", zid)
+    runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp)
+    rem_floops = [fl[w_idx:]] + list(floops[fl_idx + 1 :])
+    with runner.lock:
+        rs["total_steps"] = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, floops=rem_floops, stripes=stripes)
+        runner.wp_total = rs["total_steps"]
+    if guard is not None:
+        guard.record_result(cur_env, pose_xy, target_xy, accepted=True, blocked=True, local_only=True)
+    runner.mgr.get_logger().info(
+        f"[LIVE_REMAP_REPLAN] Local furniture patch for {zname} "
+        f"(loop {fl_idx}, arc {info['a_idx']}->{info['b_idx']}, +{info['patch_len']} wps)"
+    )
+    return True
+
+
+def _record_local_stripe_result(guard, zp: dict, cur_env: int, pose_xy: tuple, target_xy: tuple, blocked: bool, sig, local_only: bool):
+    if not local_only and sig != ENV_SIG_UNAVAILABLE:
+        zp["_planned_env_sig"] = sig
+    guard.record_result(cur_env, pose_xy, target_xy, accepted=True, blocked=blocked, local_only=local_only)
+    if not blocked and local_only and hasattr(guard, "mark_opened_handled"):
+        guard.mark_opened_handled(MAP_PGM, LIVE_ENV_PGM)
+
+
+def try_local_stripe_replan(runner, rs: dict, ctx: dict, stripes: list, z_idx: int, zone_poly, pose_xy: tuple, cur_env: int, blocked: bool, sig, guard, target_xy: tuple):
+    """Locally clip/bridge blocked stripe runs or insert short opened-floor stripes; returns new_rem or None."""
+    zp = rs["zone_plans"][z_idx]
+    zid, zname = zp.get("zone_id", ""), zp.get("zone_name", "")
+    res = patch_stripes_local(
+        stripes, ctx["idx"], pose_xy, zone_poly,
+        float(zp.get("sweep_angle_deg", 0.0)), _runner_lane_spacing(runner),
+        _runner_meta(runner), MAP_PGM, LIVE_ENV_PGM,
+        keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
+        zid=zid, zname=zname, tracker=rs.get("tracker"), blocked=blocked,
+    )
+    if res is None or (blocked and int(res[1].get("affected_runs", 0)) == 0):
+        return None
+    new_rem, info = res
+    zp["stripe_waypoints"] = list(new_rem)
+    kept_edge = [s for s in (zp.get("_segments") or []) if not runner._is_non_edge_seg(s)]
+    zp["_segments"] = kept_edge + _segs_from_wps(zp.get("furniture_edge_waypoints") or [], "furniture", zid) + _segs_from_wps([new_rem], "stripe", zid)
+    runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp)
+    with runner.lock:
+        rs["total_steps"] = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, stripes=new_rem)
+        runner.wp_total = rs["total_steps"]
+    local_only = blocked or (runner._first_blocked_wp(new_rem, clearance_m=0.18) is not None)
+    _record_local_stripe_result(guard, zp, cur_env, pose_xy, target_xy, blocked, sig, local_only)
+    ctx["idx"] = 0
+    runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Local stripe patch for {zname} ({info})")
+    return new_rem
+
+
+def _nearest_drive_entry(edge_wps: list, cur_xy: tuple) -> int:
+    cx, cy = float(cur_xy[0]), float(cur_xy[1])
+    cands = [
+        i for i, w in enumerate(edge_wps[:-1])
+        if w.get("action", "drive") == "drive" and w.get("phase") == "edge" and w.get("corner") not in ("inside", "outside")
+    ] or [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive"] or [0]
+    return min(cands, key=lambda i: math.hypot(float(edge_wps[i]["x"]) - cx, float(edge_wps[i]["y"]) - cy))
+
+
+class TransitPreReplanner:
+    """Runs a single read-only background zone replan during transit to eliminate doorway stalls."""
+
+    def __init__(self, runner, zp: dict, entry_xy: tuple, poll_interval_s: float = 1.0):
+        self._runner = runner
+        self._zp = zp
+        self._zid = zp["zone_id"]
+        self._zname = zp["zone_name"]
+        self._entry_xy = (float(entry_xy[0]), float(entry_xy[1]))
+        self._poll_interval_s = float(poll_interval_s)
+        self._planned_ver = int(zp.get("_planned_env_ver", 0))
+        self._lock = threading.Lock()
+        self._thread = None
+        self._last_check_ts = 0.0
+        self._started_ver = self._planned_ver
+        self._ready = None
+
+    def _should_start_unlocked(self, cur_status: dict, now: float) -> tuple:
+        if (now - self._last_check_ts) < self._poll_interval_s:
+            return False, 0, None
+        self._last_check_ts = now
+        cur_env = int((cur_status or {}).get("live_env_version") or 0)
+        if cur_env <= self._planned_ver or cur_env == self._started_ver:
+            return False, 0, None
+        if self._thread is not None and self._thread.is_alive():
+            return False, 0, None
+        needed, sig = zone_needs_live_replan(self._zp, cur_env, self._planned_ver, MAP_PGM, LIVE_ENV_PGM, self._runner.mgr.meta)
+        if not needed:
+            self._planned_ver = cur_env
+            if sig != ENV_SIG_UNAVAILABLE:
+                self._zp["_planned_env_ver"], self._zp["_planned_env_sig"] = cur_env, sig
+            return False, 0, None
+        self._started_ver = cur_env
+        return True, cur_env, sig
+
+    def maybe_start(self, cur_status: dict):
+        """Kick off a background replan if live_env changed inside this zone while transiting."""
+        if getattr(self._runner, "cancel_ev", None) is not None and self._runner.cancel_ev.is_set():
+            return
+        with self._lock:
+            go, cur_env, sig = self._should_start_unlocked(cur_status, time.monotonic())
+            if not go:
+                return
+            t = threading.Thread(target=self._worker, args=(cur_env, sig), daemon=True, name=f"pre-replan-{self._zid}")
+            self._thread = t
+        t.start()
+
+    def _worker(self, env_ver: int, sig):
+        try:
+            new_zp = replan_or_patch_zone(self._runner, self._zp, self._entry_xy)
+        except Exception:
+            new_zp = None
+        if new_zp:
+            with self._lock:
+                self._ready = (int(env_ver), sig, new_zp)
+
+    def collect(self, join_s: float = 0.5) -> tuple:
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive() and join_s > 0.0:
+            t.join(timeout=join_s)
+        with self._lock:
+            if self._ready is None:
+                return None, None, None
+            res = self._ready
+            self._ready = None
+            return res
+
+    def adopt_if_ready(self, runner, rs: dict, zp: dict, z_idx: int, entry_idx: int, edge_wps: list) -> tuple:
+        """On the mission thread, swap in a completed transit pre-replan without blocking the doorway."""
+        env_ver, sig, new_zp = self.collect(join_s=0.5)
+        if not new_zp or not (new_zp.get("edge_waypoints") or []):
+            return zp, edge_wps, entry_idx
+        new_zp["_planned_env_ver"] = env_ver
+        if sig != ENV_SIG_UNAVAILABLE:
+            new_zp["_planned_env_sig"] = sig
+        new_edge = list(new_zp.get("edge_waypoints") or [])
+        cur_st = runner.mgr.get_live_state().get("status") or {}
+        cp = cur_st.get("amcl") or cur_st.get("odom") or [self._entry_xy[0], self._entry_xy[1]]
+        new_entry_idx = _nearest_drive_entry(new_edge, (float(cp[0]), float(cp[1])))
+        ent = new_edge[new_entry_idx]
+        if math.hypot(float(ent["x"]) - float(cp[0]), float(ent["y"]) - float(cp[1])) > 0.50:
+            return zp, edge_wps, entry_idx
+        runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp)
+        with runner.lock:
+            rs["total_steps"] = runner._recompute_total_steps(
+                rs["step_done"], rs["zone_plans"], z_idx,
+                rem_edge=len(new_edge),
+                floops=new_zp.get("furniture_edge_waypoints"),
+                stripes=new_zp.get("stripe_waypoints"),
+            )
+            runner.wp_total = rs["total_steps"]
+        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Adopted transit pre-replan for {self._zname} (env_v={env_ver})")
+        return new_zp, new_edge, new_entry_idx

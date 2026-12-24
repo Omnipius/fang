@@ -5,6 +5,7 @@
 
 import copy
 import json
+import math
 import os
 import re
 import threading
@@ -52,6 +53,7 @@ class ZonesManager:
         return {
             "cleaning_zones": copy.deepcopy(DEFAULT_CLEANING_ZONES),
             "keepout_zones": [],
+            "brush_off_zones": [],
             "room_dividers": [],
             "room_labels": [],
         }
@@ -65,6 +67,7 @@ class ZonesManager:
                     if isinstance(loaded, dict):
                         loaded.setdefault("cleaning_zones", copy.deepcopy(DEFAULT_CLEANING_ZONES))
                         loaded.setdefault("keepout_zones", [])
+                        loaded.setdefault("brush_off_zones", [])
                         # Leave absent room_dividers unset until recompute_rooms runs legacy migration
                         loaded.setdefault("room_labels", [])
                         return loaded
@@ -82,6 +85,7 @@ class ZonesManager:
     def get_all(self) -> dict:
         with self.lock:
             out = copy.deepcopy(self.data)
+            out.setdefault("brush_off_zones", [])
             out.setdefault("room_dividers", [])
             out.setdefault("room_labels", [])
             return out
@@ -101,7 +105,10 @@ class ZonesManager:
         for pt in poly:
             if not isinstance(pt, (list, tuple)) or len(pt) < 2:
                 raise ValueError("Each polygon vertex must be [x, y]")
-            cleaned.append([round(float(pt[0]), 3), round(float(pt[1]), 3)])
+            x, y = float(pt[0]), float(pt[1])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise ValueError("Polygon vertices must be finite numbers")
+            cleaned.append([round(x, 3), round(y, 3)])
         return cleaned
 
     def _clean_divider_points(self, points) -> list:
@@ -114,44 +121,62 @@ class ZonesManager:
             cleaned.append([round(float(pt[0]), 3), round(float(pt[1]), 3)])
         return cleaned
 
-    def upsert_keepout(self, zone: dict) -> dict:
+    def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict) -> dict:
         with self.lock:
-            name = (zone.get("name") or "Keep-Out").strip()
+            name = (zone.get("name") or default_name).strip()
             poly = self._clean_polygon(zone.get("polygon"))
             enabled = bool(zone.get("enabled", True))
             zid = (zone.get("id") or "").strip()
-            existing = self.data["keepout_zones"]
+            existing = self.data.setdefault(key, [])
             if zid:
                 for i, z in enumerate(existing):
                     if z["id"] == zid:
-                        updated = {"id": zid, "name": name, "enabled": enabled, "polygon": poly}
-                        existing[i] = updated
+                        existing[i] = {"id": zid, "name": name, "enabled": enabled, "polygon": poly}
                         self._save_locked()
-                        return copy.deepcopy(updated)
+                        return copy.deepcopy(existing[i])
             else:
-                zid = self._unique_id(_slugify(name, "keepout"), {z["id"] for z in existing})
+                zid = self._unique_id(_slugify(name, slug_fb), {z["id"] for z in existing})
             created = {"id": zid, "name": name, "enabled": enabled, "polygon": poly}
             existing.append(created)
             self._save_locked()
             return copy.deepcopy(created)
 
-    def toggle_keepout(self, zone_id: str, enabled=None) -> dict:
+    def _toggle_poly_zone(self, key: str, label: str, zone_id: str, enabled=None) -> dict:
         with self.lock:
-            for z in self.data["keepout_zones"]:
+            for z in self.data.setdefault(key, []):
                 if z["id"] == zone_id:
                     z["enabled"] = (not z.get("enabled", True)) if enabled is None else bool(enabled)
                     self._save_locked()
                     return copy.deepcopy(z)
-        raise KeyError(f"Keep-out zone '{zone_id}' not found")
+        raise KeyError(f"{label} '{zone_id}' not found")
 
-    def delete_keepout(self, zone_id: str) -> bool:
+    def _delete_poly_zone(self, key: str, zone_id: str) -> bool:
         with self.lock:
-            before = len(self.data["keepout_zones"])
-            self.data["keepout_zones"] = [z for z in self.data["keepout_zones"] if z["id"] != zone_id]
-            if len(self.data["keepout_zones"]) == before:
+            existing = self.data.setdefault(key, [])
+            before = len(existing)
+            self.data[key] = [z for z in existing if z["id"] != zone_id]
+            if len(self.data[key]) == before:
                 return False
             self._save_locked()
             return True
+
+    def upsert_keepout(self, zone: dict) -> dict:
+        return self._upsert_poly_zone("keepout_zones", "Keep-Out", "keepout", zone)
+
+    def toggle_keepout(self, zone_id: str, enabled=None) -> dict:
+        return self._toggle_poly_zone("keepout_zones", "Keep-out zone", zone_id, enabled)
+
+    def delete_keepout(self, zone_id: str) -> bool:
+        return self._delete_poly_zone("keepout_zones", zone_id)
+
+    def upsert_brush_off(self, zone: dict) -> dict:
+        return self._upsert_poly_zone("brush_off_zones", "Brush-Off", "brush_off", zone)
+
+    def toggle_brush_off(self, zone_id: str, enabled=None) -> dict:
+        return self._toggle_poly_zone("brush_off_zones", "Brush-off zone", zone_id, enabled)
+
+    def delete_brush_off(self, zone_id: str) -> bool:
+        return self._delete_poly_zone("brush_off_zones", zone_id)
 
     def upsert_cleaning_zone(self, zone: dict) -> dict:
         with self.lock:

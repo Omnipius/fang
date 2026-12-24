@@ -157,9 +157,27 @@ class Nav2Manager(MappingManagerMixin):
             time.sleep(0.5)
         return False, "timeout"
 
-    def ensure_started(self, timeout_s: float = 45.0) -> dict:
+    def _hot_nav_ready(self, timeout_s: float) -> bool:
+        if not self.is_running():
+            return False
         with self._state_lock:
-            was_mapping = self.is_running() and self.stack_mode == "mapping"
+            if self.stack_mode != "nav" or not self.keepout_sync_ok:
+                return False
+        ready, _ = self._wait_driver_ready(min(3.0, timeout_s))
+        if not ready:
+            return False
+        with self._state_lock:
+            self.last_activity_ts = time.monotonic()
+            if self.nav_state == "standby":
+                self.nav_state = "idle"
+        return True
+
+    def ensure_started(self, timeout_s: float = 45.0) -> dict:
+        if self._hot_nav_ready(timeout_s):
+            return {"success": True, "message": "Nav2 stack active"}
+        running = self.is_running()
+        with self._state_lock:
+            was_mapping = running and self.stack_mode == "mapping"
         if was_mapping:
             self.stop_stack()
         self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)

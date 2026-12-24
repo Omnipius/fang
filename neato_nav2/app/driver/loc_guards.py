@@ -81,3 +81,20 @@ def confirm_pending_recovery(pending_rec, bx, by, byaw, ox, oy, oth, now_c: floa
         ):
             return True, None
     return False, (now_c, c_tx, c_ty, c_tyaw)
+
+
+def live_env_scan_trusted(
+    uerr: float,
+    u_trim: float,
+    u_inlier: float,
+    abs_vth: float = 0.0,
+    drift_streak: int = 0,
+    since_bump_s: float = 99.0,
+    ray_blocked_frac: float = 0.0,
+) -> bool:
+    """Gate live_env updates to tightly localized, non-rotating, non-drifted scans."""
+    if abs_vth > 0.12 or drift_streak > 0 or since_bump_s < 1.5:
+        return False
+    if uerr < 0.038 and u_inlier >= 0.58:
+        return True
+    return uerr < 0.060 and u_trim < 0.032 and u_inlier >= 0.62 and ray_blocked_frac <= 0.15

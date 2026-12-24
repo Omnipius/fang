@@ -168,10 +168,80 @@ def _base_array(smap: dict) -> np.ndarray:
     return np.where(smap["occ"], 0, np.where(smap["free"], 254, 205)).astype(np.uint8)
 
 
+def mask_clearable_by_lidar_layer(interior_clearable: np.ndarray, maps_dir: str) -> np.ndarray:
+    """Exclude static passthrough furniture (free in map_lidar.pgm) from LIDAR clearing/shifts."""
+    if not maps_dir:
+        return interior_clearable
+    lidar_pgm = os.path.join(maps_dir, "map_lidar.pgm")
+    if not os.path.exists(lidar_pgm):
+        return interior_clearable
+    try:
+        with open(lidar_pgm, "rb") as lfp:
+            with Image.open(lfp) as lim:
+                larr = np.array(lim.convert("L"))
+        if larr.shape == interior_clearable.shape:
+            return interior_clearable & (larr < 230)
+    except Exception:
+        pass
+    return interior_clearable
+
+
 def _wall_add_guard(structural_mask: np.ndarray, occ_structural, free_wall: np.ndarray) -> np.ndarray:
     if occ_structural is not None and np.any(free_wall & occ_structural):
         return dilate_8(occ_structural & (~free_wall), 2)
     return structural_mask
+
+
+def locked_shift_sig(locked_islands: dict) -> tuple:
+    """Return a hashable signature of confirmed shifted furniture landmarks."""
+    if not locked_islands:
+        return ()
+    return tuple(sorted(
+        (int(e["id"]), int(e["dr"]), int(e["dc"]), round(float(e["deg"]), 1))
+        for e in locked_islands.values()
+        if e.get("shifted")
+    ))
+
+
+def _clear_lidar_old_cells(occ, free, arr, shifted_entries: list, pm):
+    h, w = occ.shape
+    for e in shifted_entries:
+        ro, co = e["old_cells"][:, 0], e["old_cells"][:, 1]
+        inb = (ro >= 0) & (ro < h) & (co >= 0) & (co < w)
+        ro, co = ro[inb], co[inb]
+        keep = (~pm[ro, co]) if pm is not None else slice(None)
+        occ[ro[keep], co[keep]], free[ro[keep], co[keep]] = False, True
+        if arr is not None:
+            arr[ro[keep], co[keep]] = 254
+
+
+def _paint_lidar_new_bnds(occ, free, arr, shifted_entries: list):
+    h, w = occ.shape
+    for e in shifted_entries:
+        br, bc = e["boundary"][:, 0], e["boundary"][:, 1]
+        inb = (br >= 0) & (br < h) & (bc >= 0) & (bc < w)
+        occ[br[inb], bc[inb]], free[br[inb], bc[inb]] = True, False
+        if arr is not None:
+            arr[br[inb], bc[inb]] = 0
+
+
+def apply_locked_islands_to_lidar_smap(base_lidar_smap: dict, locked_islands: dict, dist_fn, protect_mask: np.ndarray = None) -> tuple:
+    """Overlay confirmed shifted furniture landmarks onto a copy of the LIDAR localization map."""
+    lsig = locked_shift_sig(locked_islands)
+    if not lsig:
+        return base_lidar_smap, ()
+    occ, free = base_lidar_smap["occ"].copy(), base_lidar_smap["free"].copy()
+    arr = base_lidar_smap["arr"].copy() if base_lidar_smap.get("arr") is not None else None
+    pm = protect_mask if (protect_mask is not None and protect_mask.shape == occ.shape) else None
+    shifted_entries = [e for e in locked_islands.values() if e.get("shifted")]
+    _clear_lidar_old_cells(occ, free, arr, shifted_entries, pm)
+    _paint_lidar_new_bnds(occ, free, arr, shifted_entries)
+    out = dict(base_lidar_smap)
+    out["occ"], out["free"] = occ, free
+    if arr is not None:
+        out["arr"] = arr
+    out["dist_map"] = dist_fn(occ, float(base_lidar_smap["res"]))
+    return out, lsig
 
 
 def reconcile_furniture_map(
@@ -188,6 +258,8 @@ def reconcile_furniture_map(
     static_hit_counts: np.ndarray = None,
     live_clear_unmatched: bool = False,
     open_floor_free: np.ndarray = None,
+    locked_islands: dict = None,
+    lock_candidates: dict = None,
 ) -> dict:
     """Reconcile static furniture islands against live log-odds without deleting or bloating."""
     h, w = int(smap["h"]), int(smap["w"])
@@ -196,15 +268,16 @@ def reconcile_furniture_map(
     hit_mask = log_odds >= 2.2
     hit_near = dilate_8(hit_mask, cells_for_m(0.05, res, min_cells=1))
     free_int = interior_clearable & (log_odds <= -1.8)
-    free_wall = (wall_clearable & (log_odds <= -2.6)) if wall_clearable is not None else np.zeros((h, w), dtype=bool)
-    free_mask = free_int | free_wall
+    # Never punch holes through static structural walls via LIDAR penetration.
+    free_wall = np.zeros((h, w), dtype=bool)
+    free_mask = free_int
     open_floor_unhit = (open_floor_free & smap["free"] & (~hit_near)) if (open_floor_free is not None and open_floor_free.shape == (h, w)) else None
 
     out_arr = _base_array(smap)
     shifted, protected, shifted_occ, absorbed_hits = _collect_shifted_islands(
         islands, hit_mask, hit_near, free_mask, structural_mask, h, w,
         max_shift=eff_shift, min_gain=min_gain, static_hit_counts=static_hit_counts, res=res,
-        open_floor_unhit=open_floor_unhit,
+        open_floor_unhit=open_floor_unhit, locked_islands=locked_islands, lock_candidates=lock_candidates,
     )
 
     # Two-pass canonical update: clear all vacated footprints first, then paint shifted islands
@@ -216,14 +289,11 @@ def reconcile_furniture_map(
         _paint_canonical_island(out_arr, sh["new_cells"], sh["new_boundary"])
 
     out_arr[free_int & (~protected)] = clr_val
-    out_arr[free_wall & (~protected)] = clr_val
-    if live_clear_unmatched:
-        # Live-only clearing of strongly ray-pierced unmatched furniture avoids double-wide ghosts.
-        pierced = interior_clearable & (~structural_mask) & (log_odds <= -2.5) & (~shifted_occ)
-        out_arr[pierced] = 255
-
+    # Protected static furniture islands are moved rigidly, never eroded cell-by-cell by LIDAR rays.
     guard = _wall_add_guard(structural_mask, occ_structural, free_wall)
-    extra_added = (~guard) & smap["free"] & hit_mask & (~absorbed_hits)
+    # Quantizes to 2 cells (10 cm) on 5 cm maps and 4 cells (8 cm) on 2 cm maps; close/bumper hits still bypass.
+    protected_halo = dilate_8(protected, cells_for_m(0.08, res, min_cells=2)) if np.any(protected) else protected
+    extra_added = (~guard) & (~protected_halo) & smap["free"] & hit_mask & (~absorbed_hits)
     out_arr[extra_added] = 0
     if wall_unk is not None and np.any(free_wall):
         rev_hits = wall_unk & dilate_8(free_wall, 2) & hit_mask
@@ -302,13 +372,14 @@ def commit_furniture_updates_to_static(
     static_hit_counts: np.ndarray = None,
     lidar_pgm: str = None,
     open_floor_free: np.ndarray = None,
+    locked_islands: dict = None,
 ) -> dict:
     """Commit verified rigid shifts of existing furniture islands to canonical static maps."""
     rec = reconcile_furniture_map(
         smap, islands, log_odds, structural_mask, occ_structural,
         interior_clearable, wall_clearable=wall_clearable, wall_unk=wall_unk,
         max_shift=None, min_gain=8.0, static_hit_counts=static_hit_counts,
-        live_clear_unmatched=False, open_floor_free=open_floor_free,
+        live_clear_unmatched=False, open_floor_free=open_floor_free, locked_islands=locked_islands,
     )
     shifted = rec["shifted_islands"]
     if not shifted:

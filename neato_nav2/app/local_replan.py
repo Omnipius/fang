@@ -1,0 +1,418 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Local ROI mask construction and surgical edge/furniture-loop patch replanning."""
+
+import math
+import os
+
+import numpy as np
+from PIL import Image
+
+from grid_ops import area_cells_for_m2, cells_for_m
+from planner.edge_planner import _subdivide_waypoints_max_step
+from planner.grid_routing import (
+    NEATO_FRONT_X,
+    NEATO_HALF_W,
+    _box_erosion,
+    _disk_dilation,
+    _disk_erosion,
+    _line_clear_on_mask,
+    _nearest_true_rc,
+    _rasterize_polygon,
+    _route_on_mask,
+)
+from planner.live_map_prep import _split_solid_and_small_obs
+
+
+def _wrap_angle(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def load_pgm_gray(path: str):
+    """Windows-safe PGM/image loader returning a uint8 grayscale numpy array or None."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "rb") as fp:
+            with Image.open(fp) as im:
+                return np.array(im.convert("L"))
+    except Exception:
+        return None
+
+
+def compute_roi_bounds(pts_xy: list, h: int, w: int, ox: float, oy: float, res: float, pad_m: float = 1.25) -> tuple:
+    """Return clamped (r0, r1, c0, c1, roi_ox, roi_oy) around world pts_xy with pad_m margin."""
+    pad = cells_for_m(pad_m, res, min_cells=16)
+    xs = [float(p[0]) for p in pts_xy]
+    ys = [float(p[1]) for p in pts_xy]
+    c0 = max(0, int(math.floor((min(xs) - ox) / res)) - pad)
+    c1 = min(w, int(math.ceil((max(xs) - ox) / res)) + pad + 1)
+    r0 = max(0, (h - 1) - int(math.ceil((max(ys) - oy) / res)) - pad)
+    r1 = min(h, (h - 1) - int(math.floor((min(ys) - oy) / res)) + pad + 1)
+    return r0, r1, c0, c1, ox + c0 * res, oy + (h - r1) * res
+
+
+def w2roi(roi: dict, x: float, y: float) -> tuple:
+    """Convert world (x, y) into integer local ROI (row, col)."""
+    res = roi["res"]
+    lr = int(round((roi["h"] - 1) - (float(y) - roi["oy"]) / res))
+    lc = int(round((float(x) - roi["ox"]) / res))
+    return lr, lc
+
+
+def roi2w(roi: dict, lr: float, lc: float) -> tuple:
+    """Convert local ROI (row, col) into rounded world (x, y)."""
+    res = roi["res"]
+    return round(roi["ox"] + float(lc) * res, 3), round(roi["oy"] + (roi["h"] - 1 - float(lr)) * res, 3)
+
+
+def _load_opt_crop(path: str, shape: tuple, r0: int, r1: int, c0: int, c1: int, thresh: int) -> np.ndarray:
+    arr = load_pgm_gray(path)
+    if arr is None or arr.shape != shape:
+        return np.zeros((r1 - r0, c1 - c0), dtype=bool)
+    return arr[r0:r1, c0:c1] < thresh
+
+
+def _compute_zone_sub(zone_poly, roi_w: int, roi_h: int, res: float, roi_ox: float, roi_oy: float) -> np.ndarray:
+    if not zone_poly or len(zone_poly) < 3:
+        return np.ones((roi_h, roi_w), dtype=bool)
+    return _rasterize_polygon(zone_poly, roi_w, roi_h, res, roi_ox, roi_oy)
+
+
+def _load_map_meta(map_pgm: str, live_env_pgm: str, meta: dict):
+    if not meta or "resolution" not in meta or "origin" not in meta:
+        return None
+    base_arr = load_pgm_gray(map_pgm)
+    live_arr = load_pgm_gray(live_env_pgm)
+    if base_arr is None or live_arr is None or base_arr.shape != live_arr.shape:
+        return None
+    res = float(meta["resolution"])
+    ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
+    if res <= 0.0:
+        return None
+    return base_arr, live_arr, res, ox, oy
+
+
+def build_local_roi_masks(
+    map_pgm: str,
+    live_env_pgm: str,
+    meta: dict,
+    roi_pts_xy: list,
+    keepout_pgm: str = None,
+    display_pgm: str = None,
+    zone_poly: list = None,
+    pad_m: float = 1.25,
+    wall_clearance_m: float = 0.20,
+    edge_clearance_m: float = 0.165,
+    leg_clearance_m: float = 0.175,
+    kin: dict = None,
+):
+    """Build eroded navigation/edge clearance masks strictly on a cropped ROI around roi_pts_xy."""
+    loaded = _load_map_meta(map_pgm, live_env_pgm, meta) if roi_pts_xy else None
+    if loaded is None:
+        return None
+    base_arr, live_arr, res, ox, oy = loaded
+    h, w = base_arr.shape
+    r0, r1, c0, c1, roi_ox, roi_oy = compute_roi_bounds(roi_pts_xy, h, w, ox, oy, res, pad_m=pad_m)
+    if r0 >= r1 or c0 >= c1:
+        return None
+    bsub, lsub = base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1]
+    keepout_sub = _load_opt_crop(keepout_pgm, (h, w), r0, r1, c0, c1, 230)
+    disp_occ = _load_opt_crop(display_pgm, (h, w), r0, r1, c0, c1, 100)
+    kin = kin or {}
+    d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
+    wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
+    static_free = bsub >= 230
+    live_added = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
+    live_cleared = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
+    free = (static_free | live_cleared) & (~live_added)
+    legs_occ = (static_free & disp_occ) & (~live_cleared)
+    solid_obs, small_obs = _split_solid_and_small_obs(~free, legs_occ, res)
+    free_solid = (~solid_obs) & (~keepout_sub)
+    safe_walls = _disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res))))
+    edge_box_r = max(1, int(math.floor((wall_offset_m / res) - 0.5)))
+    edge_safe_walls = _box_erosion(free_solid, edge_box_r)
+    leg_cells = max(1.0, max(float(leg_clearance_m), d_half_w + 0.025) / res)
+    tight_leg_cells = max(1.0, (d_half_w + 0.015) / res)
+    leg_blocked = _disk_dilation(small_obs, leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
+    tight_blocked = _disk_dilation(small_obs, tight_leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
+    roi_h, roi_w = bsub.shape
+    return {
+        "h": roi_h, "w": roi_w, "res": res, "ox": roi_ox, "oy": roi_oy,
+        "r0": r0, "r1": r1, "c0": c0, "c1": c1, "d_half_w": d_half_w,
+        "d_front_x": float(kin.get("d_front_x", NEATO_FRONT_X)),
+        "free": free, "live_added": live_added, "live_cleared": live_cleared,
+        "solid_obs": solid_obs, "small_obs": small_obs, "leg_blocked": leg_blocked,
+        "safe_walls": safe_walls, "safe": safe_walls & (~leg_blocked),
+        "edge_safe_walls": edge_safe_walls, "edge_safe_tight": edge_safe_walls & (~tight_blocked),
+        "zone_sub": _compute_zone_sub(zone_poly, roi_w, roi_h, res, roi_ox, roi_oy),
+    }
+
+
+def _wp_free_in_roi(roi: dict, wp: dict, nav_mask: np.ndarray, added_dil: np.ndarray) -> bool:
+    lr, lc = w2roi(roi, wp["x"], wp["y"])
+    if not (0 <= lr < roi["h"] and 0 <= lc < roi["w"]):
+        return False
+    return bool(nav_mask[lr, lc]) and not bool(added_dil[lr, lc])
+
+
+def _find_first_blocked(ring: list, ei: int, roi: dict, nav_mask: np.ndarray, added_dil: np.ndarray):
+    hi = min(len(ring), ei + 10)
+    for k in range(ei, hi):
+        if ring[k].get("action", "drive") == "drive" and not _wp_free_in_roi(roi, ring[k], nav_mask, added_dil):
+            return k
+    return None
+
+
+def _pick_rejoin_idx(ring: list, first_blk: int, roi: dict, nav_mask: np.ndarray, added_dil: np.ndarray, phase: str, scan_ahead: int):
+    allowed = ("edge", "furniture", phase)
+    hi = min(len(ring) - 1, first_blk + scan_ahead)
+    bx, by = float(ring[first_blk]["x"]), float(ring[first_blk]["y"])
+    for k in range(first_blk + 1, hi + 1):
+        wk = ring[k]
+        if wk.get("action", "drive") != "drive" or str(wk.get("phase") or phase) not in allowed:
+            continue
+        if math.hypot(float(wk["x"]) - bx, float(wk["y"]) - by) > 3.8:
+            break
+        if not _wp_free_in_roi(roi, wk, nav_mask, added_dil):
+            continue
+        if k < len(ring) - 1 and ring[k + 1].get("action", "drive") == "drive" and not _wp_free_in_roi(roi, ring[k + 1], nav_mask, added_dil):
+            continue
+        return k
+    return None
+
+
+def _route_local_validated(nav_mask: np.ndarray, start_rc: tuple, goal_rc: tuple, res: float, start_xy: tuple, goal_xy: tuple):
+    s_snap = _nearest_true_rc(nav_mask, start_rc)
+    g_snap = _nearest_true_rc(nav_mask, goal_rc)
+    if s_snap is None or g_snap is None:
+        return None
+    if math.hypot(s_snap[0] - start_rc[0], s_snap[1] - start_rc[1]) * res > 0.25:
+        return None
+    if math.hypot(g_snap[0] - goal_rc[0], g_snap[1] - goal_rc[1]) * res > 0.25:
+        return None
+    chain = _route_on_mask(nav_mask, s_snap, g_snap)
+    if len(chain) < 2:
+        return None
+    if not all(_line_clear_on_mask(nav_mask, a, b) for a, b in zip(chain[:-1], chain[1:])):
+        return None
+    plen_m = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(chain[:-1], chain[1:])) * res
+    direct_m = math.hypot(goal_xy[0] - start_xy[0], goal_xy[1] - start_xy[1])
+    if plen_m > max(3.5, 2.8 * direct_m + 1.5):
+        return None
+    return chain
+
+
+def _insert_patch_rotates(drives: list, pts: list, start_xy: tuple, zid: str, zname: str, phase: str) -> list:
+    out = []
+    dx0, dy0 = pts[0][0] - start_xy[0], pts[0][1] - start_xy[1]
+    prev_yaw = math.atan2(dy0, dx0) if math.hypot(dx0, dy0) >= 0.05 else None
+    for idx, wp in enumerate(drives):
+        nyaw = float(wp.get("yaw", 0.0))
+        if prev_yaw is not None and abs(_wrap_angle(nyaw - prev_yaw)) > math.radians(25.0):
+            ref = drives[idx - 1] if idx > 0 else {"x": round(start_xy[0], 3), "y": round(start_xy[1], 3)}
+            out.append({"x": ref["x"], "y": ref["y"], "yaw": round(nyaw, 3), "zone_id": zid, "zone_name": zname, "phase": phase, "action": "rotate"})
+        out.append(wp)
+        prev_yaw = nyaw
+    return out
+
+
+def _pts_to_drives(pts: list, goal_xy: tuple, zid: str, zname: str, phase: str) -> list:
+    drives = []
+    for i, (wx, wy) in enumerate(pts):
+        nx, ny = pts[i + 1] if i + 1 < len(pts) else goal_xy
+        yaw = round(math.atan2(ny - wy, nx - wx), 3) if math.hypot(nx - wx, ny - wy) > 1e-4 else (drives[-1]["yaw"] if drives else 0.0)
+        drives.append({"x": wx, "y": wy, "yaw": yaw, "zone_id": zid, "zone_name": zname, "phase": phase, "action": "drive"})
+    return drives
+
+
+def _chain_to_patch_wps(chain: list, roi: dict, start_xy: tuple, goal_xy: tuple, zid: str, zname: str, phase: str) -> list:
+    pts = [roi2w(roi, p[0], p[1]) for p in chain]
+    if len(pts) >= 2 and math.hypot(pts[0][0] - start_xy[0], pts[0][1] - start_xy[1]) < 0.08:
+        pts = pts[1:]
+    if pts and math.hypot(pts[-1][0] - goal_xy[0], pts[-1][1] - goal_xy[1]) < 0.08:
+        pts = pts[:-1]
+    if not pts:
+        return []
+    drives = _subdivide_waypoints_max_step(
+        _pts_to_drives(pts, goal_xy, zid, zname, phase), max_step_m=1.0,
+        solid_obs=roi["solid_obs"], nav_mask=roi["edge_safe_tight"],
+        res=roi["res"], ox=roi["ox"], oy=roi["oy"], h=roi["h"], w=roi["w"], d_half_w=roi["d_half_w"],
+    )
+    return _insert_patch_rotates(drives, pts, start_xy, zid, zname, phase)
+
+
+def _pick_route_mask(roi: dict, s_rc: tuple, g_rc: tuple) -> np.ndarray:
+    in_zone = roi["edge_safe_tight"] & roi["zone_sub"]
+    sh, sw = roi["h"], roi["w"]
+    s_ok = 0 <= s_rc[0] < sh and 0 <= s_rc[1] < sw and bool(roi["zone_sub"][s_rc[0], s_rc[1]])
+    g_ok = 0 <= g_rc[0] < sh and 0 <= g_rc[1] < sw and bool(roi["zone_sub"][g_rc[0], g_rc[1]])
+    return in_zone if (s_ok and g_ok) else roi["edge_safe_tight"]
+
+
+def _pick_arc_anchor(ring: list, ei: int, first_blk: int, pose_xy: tuple) -> tuple:
+    a_idx = first_blk
+    while a_idx > ei and ring[a_idx - 1].get("action") in ("rotate", "reverse"):
+        a_idx -= 1
+    prev_ok = a_idx > ei and ring[a_idx - 1].get("action", "drive") == "drive"
+    start_xy = (float(ring[a_idx - 1]["x"]), float(ring[a_idx - 1]["y"])) if prev_ok else (float(pose_xy[0]), float(pose_xy[1]))
+    return a_idx, start_xy
+
+
+def _ring_lookahead_pts(ring: list, ei: int, scan_ahead: int, pose_xy: tuple) -> list:
+    look = ring[ei : min(len(ring), ei + scan_ahead + 1)]
+    return [(float(pose_xy[0]), float(pose_xy[1]))] + [(float(w["x"]), float(w["y"])) for w in look if "x" in w and "y" in w]
+
+
+def _ring_len_ok(new_ring: list, ei: int, max_ring_len) -> bool:
+    return len(new_ring) > ei and (max_ring_len is None or len(new_ring) <= max_ring_len)
+
+
+def patch_edge_ring_local(
+    ring: list, ei: int, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str,
+    keepout_pgm: str = None, display_pgm: str = None, zid: str = "", zname: str = "",
+    phase: str = "edge", kin: dict = None, scan_ahead: int = 35, max_ring_len: int = None,
+):
+    """Patch only the blocked arc [a_idx..b_idx] of an edge or furniture loop inside a local ROI."""
+    if not ring or ei < 0 or ei >= len(ring):
+        return None
+    pts_xy = _ring_lookahead_pts(ring, ei, scan_ahead, pose_xy)
+    roi = build_local_roi_masks(map_pgm, live_env_pgm, meta, pts_xy, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, kin=kin)
+    if roi is None or not np.any(roi["live_added"]):
+        return None
+    added_dil = _disk_dilation(roi["live_added"], max(1.0, 0.14 / roi["res"]))
+    first_blk = _find_first_blocked(ring, ei, roi, roi["edge_safe_tight"], added_dil)
+    b_idx = None if first_blk is None else _pick_rejoin_idx(ring, first_blk, roi, roi["edge_safe_tight"], added_dil, phase, scan_ahead)
+    if b_idx is None:
+        return None
+    a_idx, start_xy = _pick_arc_anchor(ring, ei, first_blk, pose_xy)
+    goal_xy = (float(ring[b_idx]["x"]), float(ring[b_idx]["y"]))
+    s_rc, g_rc = w2roi(roi, start_xy[0], start_xy[1]), w2roi(roi, goal_xy[0], goal_xy[1])
+    chain = _route_local_validated(_pick_route_mask(roi, s_rc, g_rc), s_rc, g_rc, roi["res"], start_xy, goal_xy)
+    if chain is None:
+        return None
+    patch_wps = _chain_to_patch_wps(chain, roi, start_xy, goal_xy, zid, zname, phase)
+    new_ring = list(ring[:a_idx]) + patch_wps + list(ring[b_idx:])
+    return (new_ring, {"a_idx": a_idx, "b_idx": b_idx, "patch_len": len(patch_wps)}) if _ring_len_ok(new_ring, ei, max_ring_len) else None
+
+
+def _zone_diff_counts(map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict):
+    loaded = _load_map_meta(map_pgm, live_env_pgm, meta) if zone_poly else None
+    if loaded is None:
+        return None
+    base_arr, live_arr, res, ox, oy = loaded
+    h, w = base_arr.shape
+    r0, r1, c0, c1, roi_ox, roi_oy = compute_roi_bounds(zone_poly, h, w, ox, oy, res, pad_m=0.25)
+    if r0 >= r1 or c0 >= c1:
+        return None
+    bsub, lsub = base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1]
+    zmask = _compute_zone_sub(zone_poly, c1 - c0, r1 - r0, res, roi_ox, roi_oy)
+    added = int(np.count_nonzero((((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)) & zmask))
+    cleared = int(np.count_nonzero((((bsub < 230) & (lsub >= 230)) | (lsub == 255)) & zmask))
+    return added, cleared, int(np.count_nonzero(zmask)), res
+
+
+def _segs_from_wps(wps_list: list, default_phase: str, zid: str) -> list:
+    out, seq = [], 0
+    for wps in wps_list:
+        if not wps:
+            continue
+        px, py = float(wps[0]["x"]), float(wps[0]["y"])
+        for wi in range(1, len(wps)):
+            wpt = wps[wi]
+            if wpt.get("action") == "rotate":
+                continue
+            nx, ny = float(wpt["x"]), float(wpt["y"])
+            if math.hypot(nx - px, ny - py) > 0.01:
+                out.append([[round(px, 3), round(py, 3)], [round(nx, 3), round(ny, 3)], str(wpt.get("phase") or default_phase), zid, seq + wi])
+                px, py = nx, ny
+        seq += len(wps)
+    return out
+
+
+def _first_blocked_in_ring(cur: list, min_i: int, roi_all: dict, added_dil: np.ndarray):
+    for i in range(min_i, len(cur)):
+        if cur[i].get("action", "drive") == "drive" and not _wp_free_in_roi(roi_all, cur[i], roi_all["edge_safe_tight"], added_dil):
+            return i
+    return None
+
+
+def _wp_has_xy(wp: dict) -> bool:
+    return "x" in wp and "y" in wp
+
+
+def _ring_anchor_xy(cur: list, start_ei: int, pose_xy: tuple) -> tuple:
+    if start_ei > 0 and _wp_has_xy(cur[start_ei]):
+        return float(cur[start_ei]["x"]), float(cur[start_ei]["y"])
+    return pose_xy
+
+
+def _patch_one_ring_multi_span(ring: list, pose_xy: tuple, zone_poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, phase, kin):
+    if not ring:
+        return list(ring)
+    cur, min_i = list(ring), 0
+    roi_all = build_local_roi_masks(map_pgm, live_env_pgm, meta, [(float(w["x"]), float(w["y"])) for w in cur if _wp_has_xy(w)], keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=0.5, kin=kin)
+    if roi_all is None or not np.any(roi_all["live_added"]):
+        return cur
+    added_dil = _disk_dilation(roi_all["live_added"], max(1.0, 0.14 / roi_all["res"]))
+    for _ in range(4):
+        blk = _first_blocked_in_ring(cur, min_i, roi_all, added_dil)
+        if blk is None:
+            return cur
+        start_ei = max(min_i, blk - 2)
+        patched = patch_edge_ring_local(cur, start_ei, _ring_anchor_xy(cur, start_ei, pose_xy), zone_poly, meta, map_pgm, live_env_pgm, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zid=zid, zname=zname, phase=phase, kin=kin)
+        if patched is None:
+            return None
+        cur, info = patched
+        min_i = min(len(cur), info["a_idx"] + info["patch_len"] + 1)
+    return None if _first_blocked_in_ring(cur, min_i, roi_all, added_dil) is not None else cur
+
+
+def _patch_floops_list(floops: list, args: tuple):
+    out = []
+    for fl in floops or []:
+        pfl = _patch_one_ring_multi_span(fl, *args)
+        if pfl is None:
+            return None
+        out.append(pfl)
+    return out
+
+
+def _zone_diff_eligible(counts) -> bool:
+    if counts is None:
+        return False
+    n_added, n_cleared, n_zone, res = counts
+    return n_added > 0 and n_cleared < area_cells_for_m2(0.06, res, min_cells=12) and (n_added + n_cleared) <= 0.20 * max(1, n_zone)
+
+
+def _patch_zone_stripes(zp: dict, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin):
+    stripes = zp.get("stripe_waypoints") or []
+    if not stripes:
+        return []
+    from local_stripe_replan import patch_stripes_local
+    st_res = patch_stripes_local(stripes, 0, pose_xy, poly, float(zp.get("sweep_angle_deg", 0.0)), lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zid=zid, zname=zname, blocked=True, kin=kin)
+    return None if st_res is None else st_res[0]
+
+
+def patch_zone_plan_local(
+    zp: dict, pose_xy: tuple, meta: dict, map_pgm: str, live_env_pgm: str,
+    keepout_pgm: str = None, display_pgm: str = None, lane_spacing_m: float = 0.25, kin: dict = None,
+):
+    """Surgically patch an existing zone plan for localized added obstacles without full plan_coverage."""
+    if not isinstance(zp, dict) or not (zp.get("edge_waypoints") or zp.get("stripe_waypoints")):
+        return None
+    poly = zp.get("polygon") or []
+    if not _zone_diff_eligible(_zone_diff_counts(map_pgm, live_env_pgm, poly, meta)):
+        return None
+    zid, zname = zp.get("zone_id", ""), zp.get("zone_name", "")
+    ring_args = (pose_xy, poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, "edge", kin)
+    fl_args = (pose_xy, poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, "furniture", kin)
+    new_edge = _patch_one_ring_multi_span(zp.get("edge_waypoints") or [], *ring_args)
+    new_floops = None if new_edge is None else _patch_floops_list(zp.get("furniture_edge_waypoints"), fl_args)
+    new_stripes = None if new_floops is None else _patch_zone_stripes(zp, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin)
+    if new_stripes is None:
+        return None
+    new_zp = dict(zp)
+    new_zp.update({"edge_waypoints": new_edge, "furniture_edge_waypoints": new_floops, "stripe_waypoints": new_stripes})
+    new_zp["_segments"] = _segs_from_wps([new_edge], "edge", zid) + _segs_from_wps(new_floops, "furniture", zid) + _segs_from_wps([new_stripes], "stripe", zid)
+    return new_zp

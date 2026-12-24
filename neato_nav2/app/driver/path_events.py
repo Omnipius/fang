@@ -9,6 +9,7 @@ import time
 from action_msgs.msg import GoalStatus
 
 from driver.geom_utils import wrap_angle
+from driver.loc_guards import live_env_scan_trusted
 
 
 class PathEventsMixin:
@@ -235,9 +236,29 @@ class PathEventsMixin:
         self._send_path_ps(pts2, ps)
         return None
 
+    def _proactive_scan_trusted(self, now: float) -> bool:
+        snap = getattr(self, "_last_chamfer_snapshot", None)
+        if isinstance(snap, tuple) and len(snap) >= 5:
+            ts, err, trim, inl, rbf = snap[:5]
+        else:
+            ts = float(getattr(self, "_last_chamfer_run_ts", 0.0) or 0.0)
+            err = float(getattr(self, "_last_chamfer_err", 9.9))
+            trim = float(getattr(self, "_last_chamfer_trim_err", err))
+            inl = float(getattr(self, "_last_chamfer_inlier", 0.0))
+            rbf = 0.0
+        if (now - float(ts)) > 3.0:
+            return False
+        return live_env_scan_trusted(
+            float(err), float(trim), float(inl),
+            abs_vth=abs(float(getattr(self, "vth", 0.0) or 0.0)),
+            drift_streak=int(getattr(self, "_high_err_streak", 0) or 0),
+            since_bump_s=now - float(getattr(self, "_last_bump_ts", 0.0) or 0.0),
+            ray_blocked_frac=float(rbf),
+        )
+
     def _sync_live_env_on_proactive(self, now: float):
         smap_pr = self._load_static_map()
-        if smap_pr is not None:
+        if smap_pr is not None and self._proactive_scan_trusted(now):
             self._update_live_env_from_scan(
                 smap_pr, list(self.last_ranges),
                 float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2]),

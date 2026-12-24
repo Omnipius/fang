@@ -19,6 +19,7 @@
       <button id="m_select" class="active" onclick="setMode('select')">Select Rooms</button>
       <button id="m_nav" onclick="setMode('nav')">Navigate Here</button>
       <button id="m_ko" onclick="setMode('draw_ko')">+ Draw Keep-Out</button>
+      <button id="m_bo" onclick="setMode('draw_bo')">+ Draw Brush-Off</button>
       <button id="m_div" onclick="setMode('draw_divider')">+ Add Room Divider</button>
       <span style="flex:1"></span>
       <button class="primary" onclick="callApi('api/mapping/start',{mode:'stock_clean'})">Map Home</button>
@@ -108,6 +109,7 @@
       <span class="lchip"><span class="lswatch" style="background:#dc2626"></span>Live</span>
       <span class="lchip"><span class="lswatch" style="background:#10b981;border:1px solid #fde047"></span>Dock</span>
       <span class="lchip"><span class="lswatch" style="background:#f59e0b"></span>To-Go Edge</span>
+      <span class="lchip"><span class="lswatch" style="background:rgba(245,158,11,0.3);border:1px dashed #f59e0b"></span>Brush-Off</span>
       <span class="lchip"><span class="lswatch" style="background:#22d3ee"></span>To-Go Sweep</span>
       <span class="lchip"><span class="lswatch" style="background:#64748b"></span>Transit</span>
       <span class="lchip"><span class="lswatch" style="background:#fb923c"></span>Simulated Path</span>
@@ -145,6 +147,11 @@
     <details open class="sec" id="sec_ko">
       <summary><span>Keep-Out Zones (<span id="ko_cnt">0</span>)</span><span id="ko_sync" class="badge" style="font-size:10px">--</span></summary>
       <div class="list" id="ko_list" style="margin-top:6px"></div>
+    </details>
+
+    <details open class="sec" id="sec_bo">
+      <summary><span>Brush-Off Zones (<span id="bo_cnt">0</span>)</span><span class="badge" style="font-size:10px">Vac ON</span></summary>
+      <div class="list" id="bo_list" style="margin-top:6px"></div>
     </details>
   </div>
 </div>

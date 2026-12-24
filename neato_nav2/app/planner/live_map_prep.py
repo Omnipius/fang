@@ -8,6 +8,11 @@ import os
 import numpy as np
 from PIL import Image
 
+try:
+    from scipy import ndimage as _ndi
+except ImportError:
+    _ndi = None
+
 from grid_ops import area_cells_for_m2, cells_for_m
 from planner.grid_routing import (
     _box_erosion,
@@ -182,6 +187,13 @@ def _expand_alcoves_by_zone(expandable: np.ndarray, zone_pool: list, w: int, h: 
 
 
 def _split_solid_and_small_obs(raw_obs: np.ndarray, legs_occ: np.ndarray, res: float) -> tuple:
+    if _ndi is not None:
+        labels, _ = _ndi.label(raw_obs, structure=np.ones((3, 3), dtype=int))
+        counts = np.bincount(labels.ravel())
+        is_solid = (counts * (res * res)) >= 0.14
+        is_solid[0] = False
+        solid_obs = is_solid[labels]
+        return solid_obs, legs_occ | (raw_obs & (~solid_obs))
     vis = np.zeros_like(raw_obs, dtype=bool)
     solid_obs = np.zeros_like(raw_obs, dtype=bool)
     small_obs = legs_occ.copy()
@@ -197,6 +209,8 @@ def _split_solid_and_small_obs(raw_obs: np.ndarray, legs_occ: np.ndarray, res: f
 
 
 def _label_leg_ids(real_small_obs: np.ndarray) -> np.ndarray:
+    if _ndi is not None:
+        return _ndi.label(real_small_obs, structure=np.ones((3, 3), dtype=int))[0].astype(np.int32)
     leg_id = np.zeros(real_small_obs.shape, dtype=np.int32)
     vis = np.zeros_like(real_small_obs, dtype=bool)
     lid = 0

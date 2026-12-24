@@ -234,6 +234,87 @@ def _match_single_island_isolated(
     )
 
 
+def _boundary_hits_multi_side(bnd: np.ndarray, hit_bool: np.ndarray, res: float, min_hits: int, min_frac: float) -> bool:
+    if len(bnd) == 0:
+        return False
+    hits = bnd[hit_bool]
+    if len(hits) < max(int(min_hits), int(min_frac * len(bnd))):
+        return False
+    r_span = (int(np.max(hits[:, 0])) - int(np.min(hits[:, 0]))) * float(res)
+    c_span = (int(np.max(hits[:, 1])) - int(np.min(hits[:, 1]))) * float(res)
+    return r_span >= 0.22 and c_span >= 0.22
+
+
+def _apply_shifted_to_state(entry: dict, cur_islands_occ, protected, shifted_occ, absorbed, shifted: list):
+    r0, c0 = entry["old_cells"][:, 0], entry["old_cells"][:, 1]
+    r1, c1 = entry["cells"][:, 0], entry["cells"][:, 1]
+    h, w = protected.shape
+    cur_islands_occ[r0, c0] = False
+    cur_islands_occ[r1, c1] = True
+    protected[r1, c1] = True
+    shifted_occ[r1, c1] = True
+    halo = np.zeros((h, w), dtype=bool)
+    halo[r1, c1] = True
+    absorbed |= dilate_8(halo, 1)
+    shifted.append({
+        "id": entry["id"], "dr": int(entry["dr"]), "dc": int(entry["dc"]),
+        "deg": float(entry["deg"]), "gain": float(entry.get("gain", 0.0)),
+        "old_cells": entry["old_cells"], "new_cells": entry["cells"], "new_boundary": entry["boundary"],
+    })
+
+
+def _bump_lock_candidate(lock_candidates, locked_islands: dict, entry: dict, min_confirm: int = 3):
+    if lock_candidates is None:
+        return
+    iid = entry["id"]
+    prev = lock_candidates.get(iid)
+    shifted = bool(entry.get("shifted"))
+    if (
+        prev is not None
+        and bool(prev.get("shifted")) == shifted
+        and abs(prev["dr"] - entry["dr"]) <= 1
+        and abs(prev["dc"] - entry["dc"]) <= 1
+        and abs(prev["deg"] - entry["deg"]) <= 5.0
+    ):
+        cnt = int(prev.get("count", 1)) + 1
+    else:
+        cnt = 1
+    if cnt >= min_confirm:
+        lock_candidates.pop(iid, None)
+        locked_islands[iid] = entry
+    else:
+        lock_candidates[iid] = {"dr": entry["dr"], "dc": entry["dc"], "deg": entry["deg"], "shifted": shifted, "count": cnt}
+
+
+def _maybe_lock_unmoved(island: dict, locked_islands: dict, lock_candidates, hit_near, free_mask, res: float):
+    cells, orig_bnd = island["cells"], island["boundary"]
+    rs, cs, br, bc = cells[:, 0], cells[:, 1], orig_bnd[:, 0], orig_bnd[:, 1]
+    if int(np.sum(free_mask[rs, cs])) >= _min_cleared_for_shift(island):
+        if lock_candidates is not None:
+            lock_candidates.pop(island["id"], None)
+        return
+    # Require live multi-side boundary hits across multiple frames (never static_hit_counts alone).
+    if _boundary_hits_multi_side(orig_bnd, hit_near[br, bc], res, min_hits=8, min_frac=0.25):
+        entry = {
+            "id": island["id"], "dr": 0, "dc": 0, "deg": 0.0, "shifted": False,
+            "old_cells": cells, "cells": cells, "boundary": orig_bnd,
+        }
+        _bump_lock_candidate(lock_candidates, locked_islands, entry, min_confirm=3)
+
+
+def _seed_locked_islands(islands: list, locked_islands, cur_islands_occ, protected, shifted_occ, absorbed, shifted: list) -> list:
+    unlocked = []
+    for island in islands:
+        lk = locked_islands.get(island["id"]) if locked_islands is not None else None
+        if lk is None:
+            unlocked.append(island)
+        elif lk.get("shifted"):
+            _apply_shifted_to_state(lk, cur_islands_occ, protected, shifted_occ, absorbed, shifted)
+        else:
+            protected[lk["cells"][:, 0], lk["cells"][:, 1]] = True
+    return unlocked
+
+
 def _collect_shifted_islands(
     islands: list,
     hit_mask: np.ndarray,
@@ -247,6 +328,8 @@ def _collect_shifted_islands(
     static_hit_counts: np.ndarray = None,
     res: float = 0.05,
     open_floor_unhit: np.ndarray = None,
+    locked_islands: dict = None,
+    lock_candidates: dict = None,
 ) -> tuple:
     """Match non-overlapping rigid island shifts; returns (shifted, protected, shifted_occ, absorbed)."""
     shifted = []
@@ -257,32 +340,24 @@ def _collect_shifted_islands(
     for island in islands:
         cur_islands_occ[island["cells"][:, 0], island["cells"][:, 1]] = True
 
-    for island in islands:
-        r0, c0 = island["cells"][:, 0], island["cells"][:, 1]
+    unlocked = _seed_locked_islands(islands, locked_islands, cur_islands_occ, protected, shifted_occ, absorbed, shifted)
+    for island in unlocked:
         dr, dc, deg, gain, _, _, new_cells, new_bnd = _match_single_island_isolated(
             island, cur_islands_occ, hit_mask, hit_near, free_mask, structural_mask,
             max_shift, min_gain, static_hit_counts, res, open_floor_unhit=open_floor_unhit,
         )
-        r1, c1 = new_cells[:, 0], new_cells[:, 1]
-        moved = (dr, dc) != (0, 0) or abs(deg) > 1e-3
-        if moved and len(r1) > 0:
-            cur_islands_occ[r0, c0] = False
-            cur_islands_occ[r1, c1] = True
-            protected[r1, c1] = True
-            shifted_occ[r1, c1] = True
-            halo = np.zeros((h, w), dtype=bool)
-            halo[r1, c1] = True
-            absorbed |= dilate_8(halo, 1)
-            shifted.append({
-                "id": island["id"],
-                "dr": int(dr),
-                "dc": int(dc),
-                "deg": float(deg),
-                "gain": float(gain),
-                "old_cells": island["cells"],
-                "new_cells": new_cells,
-                "new_boundary": new_bnd,
-            })
+        moved = ((dr, dc) != (0, 0) or abs(deg) > 1e-3) and len(new_cells) > 0
+        if moved:
+            entry = {
+                "id": island["id"], "dr": int(dr), "dc": int(dc), "deg": float(deg),
+                "gain": float(gain), "shifted": True, "old_cells": island["cells"],
+                "cells": new_cells, "boundary": new_bnd,
+            }
+            _apply_shifted_to_state(entry, cur_islands_occ, protected, shifted_occ, absorbed, shifted)
+            if locked_islands is not None and _boundary_hits_multi_side(new_bnd, hit_near[new_bnd[:, 0], new_bnd[:, 1]], res, min_hits=10, min_frac=0.28):
+                _bump_lock_candidate(lock_candidates, locked_islands, entry, min_confirm=3)
         else:
-            protected[r0, c0] = True
+            protected[island["cells"][:, 0], island["cells"][:, 1]] = True
+            if locked_islands is not None:
+                _maybe_lock_unmoved(island, locked_islands, lock_candidates, hit_near, free_mask, res)
     return shifted, protected, shifted_occ, absorbed

@@ -3,12 +3,16 @@
 """CleanMissionRunner orchestrator combining helpers, replanning, and per-phase mixins."""
 
 from datetime import datetime, timezone
+import os
 import threading
 import time
 
 from coverage_planner import plan_coverage
+from web.brush_guard import BrushGuard
 from web.cleaned_tracker import CleanedAreaTracker
-from web.config import KEEPOUT_PGM, MAP_DISPLAY_PGM, MAP_PGM
+from live_replan import zone_live_env_sig
+from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
+from web.transit_replan import TransitPreReplanner
 from web.mission_helpers import MissionHelpersMixin
 from web.mission_phases import MissionPhasesMixin
 from web.mission_replan import MissionReplanMixin
@@ -46,6 +50,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self.active_zone_id = None
         self.active_phase = ""
         self.phase_wp_seq = 0
+        self._brush_guard = BrushGuard()
 
     def get_status(self) -> dict:
         with self.lock:
@@ -150,6 +155,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._eco_off_s, self._eco_off_since, self._motor_zero_since = 0.0, None, 0.0
         self._eco_paused_stationary, self._stationary_pause_since = False, 0.0
         self._stationary_pause_xy = self._stationary_pause_yaw = None
+        self._brush_guard = BrushGuard()
         return {
             "zone_plans": zone_plans, "vacuum": vacuum, "brush": brush, "dock_after": dock_after,
             "remap_mode": bool(remap_mode), "remap_auto_save": bool(remap_auto_save),
@@ -165,10 +171,12 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
 
     def _try_enter_zone(self, rs: dict, edge_wps: list, stripes: list, zname: str, zp: dict, z_idx: int):
         if edge_wps:
-            entry_idx, ok = self._enter_zone_edge(rs, edge_wps, zname)
+            pre = TransitPreReplanner(self, zp, (float(edge_wps[0]["x"]), float(edge_wps[0]["y"])))
+            entry_idx, ok = self._enter_zone_edge(rs, edge_wps, zname, on_poll=pre.maybe_start)
             if not ok:
                 return False, None, None, False
             if entry_idx is not None:
+                zp, edge_wps, entry_idx = pre.adopt_if_ready(self, rs, zp, z_idx, entry_idx, edge_wps)
                 floops, stripes, ok = self._run_edge_ring(rs, zp, z_idx, edge_wps, entry_idx)
                 return True, floops, stripes, ok
         if not stripes:
@@ -226,16 +234,23 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         if not r.get("success"):
             raise RuntimeError(r.get("message") or "Undock failed")
 
+    def _seed_planned_env_sigs(self, rs: dict, init_ver: int):
+        rs["planned_env_ver"] = init_ver
+        has_live = init_ver > 0 and os.path.exists(LIVE_ENV_PGM)
+        for zp in rs["zone_plans"]:
+            zp["_planned_env_ver"] = init_ver
+            zp["_planned_env_sig"] = (
+                zone_live_env_sig(MAP_PGM, LIVE_ENV_PGM, zp.get("polygon") or [], self.mgr.meta)
+                if has_live else None
+            )
+
     def _prepare_mission_start(self, rs: dict) -> bool:
         if self.mgr.error_state:
             self.mgr.clear_error()
         if not self._ensure_engaged(max_tries=3):
             raise RuntimeError("Unable to engage robot")
         cur_pre = self.mgr.get_live_state(force=True)["status"]
-        init_ver = int(cur_pre.get("live_env_version") or 0)
-        rs["planned_env_ver"] = init_ver
-        for zp in rs["zone_plans"]:
-            zp["_planned_env_ver"] = init_ver
+        self._seed_planned_env_sigs(rs, int(cur_pre.get("live_env_version") or 0))
         self._undock_if_needed()
         if self.cancel_ev.is_set():
             rs["final_state"], rs["final_msg"] = "cancelled", "Cancelled before clean"

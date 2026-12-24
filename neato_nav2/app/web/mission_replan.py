@@ -447,7 +447,7 @@ class MissionReplanMixin:
         return None
 
     def _should_retry_edge_waypoint_via_live_map(self, target_wp: dict, nav_status: str, driver_last_error: str) -> bool:
-        if not target_wp or nav_status in ("done:4", "cancelled", "fault"):
+        if not target_wp or nav_status in ("done:4", "cancelled", "fault", "brush_snag"):
             return False
         if self._edge_waypoints_blocked_by_live_env([target_wp]) or self._waypoint_blocked_by_live_env(target_wp, clearance_m=0.15):
             return False
@@ -459,7 +459,7 @@ class MissionReplanMixin:
 
     def _edge_waypoints_opened_by_live_env(self, wps: list) -> bool:
         res = float(self.mgr.meta.get("resolution", 0.05))
-        return bool(wps) and self._wp_hits_diff(wps, "cleared", 0.35, area_cells_for_m2(0.015, res, min_cells=6))
+        return bool(wps) and self._wp_hits_diff(wps, "cleared", 0.35, area_cells_for_m2(0.04, res, min_cells=12))
 
     @staticmethod
     def _is_closed_ring(wps: list) -> bool:

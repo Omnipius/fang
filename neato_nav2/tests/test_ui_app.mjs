@@ -238,3 +238,20 @@ test('drawFurnitureOutlines renders rects/tripods and index.html includes Outlin
   assert.equal(sandbox.__oStroked, 3);
   assert.equal(sandbox.__oArcs, 1);
 });
+
+test('renderLists escapes brush-off zone names via DOM textContent and finishPoly hits brush_off endpoint', async () => {
+  const { sandbox, getEl, fetches } = loadAppSandbox();
+  vm.runInContext(`zones = { cleaning_zones: [], room_dividers: [], keepout_zones: [], brush_off_zones: [{ id: 'bo1', name: '<b>Rug</b>', enabled: true }] };`, sandbox);
+  sandbox.renderLists();
+  assert.equal(getEl('bo_cnt').innerText, 1);
+  const boList = getEl('bo_list');
+  assert.equal(boList.children.length, 1);
+  assert.equal(boList.children[0].innerHTML, '');
+  assert.equal(boList.children[0].children[0].textContent, '<b>Rug</b>');
+
+  sandbox.setMode('draw_bo');
+  assert.equal(getEl('draw_name').value, 'Brush-Off');
+  vm.runInContext('polyPts = [[0,0],[1,0],[1,1]];', sandbox);
+  await sandbox.finishPoly();
+  assert.ok(fetches.some((f) => f.url === 'api/zones/brush_off'));
+});

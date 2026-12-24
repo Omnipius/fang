@@ -1,5 +1,5 @@
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), mapWrap = document.getElementById('map_wrap');
-let meta = null, mapImg = new Image(), cleanedImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[], room_dividers:[]}, S = 3;
+let meta = null, mapImg = new Image(), cleanedImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[], brush_off_zones:[], room_dividers:[]}, S = 3;
 let mode = 'select', selectedRooms = new Set(), polyPts = [], hoverWorld = null, preview = null, lastMapRefresh = 0, lastStackMode = 'standby';
 let zoomFactor = 1.0, baseDispW = 0, baseDispH = 0, lastCleanedVer = -1, lastLiveEnvVer = -1;
 let manualPreview = false, pollInFlight = false;
@@ -219,19 +219,19 @@ async function callApi(url, body=null, method='POST') {
 
 function setMode(m) {
   mode = m; polyPts = []; hoverWorld = null;
-  ['m_select','m_nav','m_ko','m_div'].forEach(id => document.getElementById(id).classList.remove('active'));
-  const mapBtn = {select:'m_select', nav:'m_nav', draw_ko:'m_ko', draw_divider:'m_div'};
+  ['m_select','m_nav','m_ko','m_bo','m_div'].forEach(id => document.getElementById(id).classList.remove('active'));
+  const mapBtn = {select:'m_select', nav:'m_nav', draw_ko:'m_ko', draw_bo:'m_bo', draw_divider:'m_div'};
   document.getElementById(mapBtn[m]).classList.add('active');
   const db = document.getElementById('drawbar');
-  const isDraw = (m === 'draw_ko' || m === 'draw_divider');
+  const isDraw = (m === 'draw_ko' || m === 'draw_bo' || m === 'draw_divider');
   db.classList.toggle('show', isDraw);
   const isDiv = (m === 'draw_divider');
   document.getElementById('draw_hint').innerText = isDiv
     ? 'Click start & end points between walls to split a room (2 clicks)'
-    : 'Click corners on map (3+ points)';
+    : (m === 'draw_bo' ? 'Click brush-off corners (vacuum & nav stay ON, 3+ points)' : 'Click corners on map (3+ points)');
   document.getElementById('draw_name').style.display = isDiv ? 'none' : '';
   document.getElementById('draw_save_btn').style.display = isDiv ? 'none' : '';
-  if (!isDiv) document.getElementById('draw_name').value = 'Keep-Out';
+  if (!isDiv) document.getElementById('draw_name').value = (m === 'draw_bo') ? 'Brush-Off' : 'Keep-Out';
   draw();
 }
 
@@ -348,7 +348,7 @@ cv.addEventListener('click', async (ev) => {
   const [wx, wy] = canvasToWorld(px, py);
   if (mode === 'nav') {
     callApi('api/navigate', {x: wx, y: wy, yaw: 0.0, has_yaw: false});
-  } else if (mode === 'draw_ko') {
+  } else if (mode === 'draw_ko' || mode === 'draw_bo') {
     polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
     draw();
   } else if (mode === 'draw_divider') {
@@ -373,18 +373,27 @@ cv.addEventListener('click', async (ev) => {
 
 async function finishPoly() {
   if (polyPts.length < 3) { alert('Need at least 3 points'); return; }
-  const name = document.getElementById('draw_name').value.trim() || 'Keep-Out';
-  await callApi('api/zones/keepout', {name, enabled: true, polygon: polyPts});
+  const isBo = (mode === 'draw_bo');
+  const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
+  await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', {name, enabled: true, polygon: polyPts});
   setMode('select');
   await refreshZones();
 }
 
 async function toggleKeepout(id) {
-  await callApi(`api/zones/keepout/${id}/toggle`, {});
+  await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
   await refreshZones();
 }
 async function delKeepout(id) {
-  await callApi(`api/zones/keepout/${id}`, null, 'DELETE');
+  await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE');
+  await refreshZones();
+}
+async function toggleBrushOff(id) {
+  await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {});
+  await refreshZones();
+}
+async function delBrushOff(id) {
+  await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE');
   await refreshZones();
 }
 async function renameRoom(id, curName) {
@@ -496,6 +505,20 @@ function renderLists() {
     dbtn.onclick = () => delKeepout(k.id);
     d.appendChild(nm); d.appendChild(tbtn); d.appendChild(dbtn);
     kl.appendChild(d);
+  }
+  const boZones = zones.brush_off_zones || [];
+  document.getElementById('bo_cnt').innerText = boZones.length;
+  const bl = document.getElementById('bo_list'); bl.innerHTML = '';
+  for (const b of boZones) {
+    const d = document.createElement('div'); d.className = 'item';
+    const on = b.enabled !== false;
+    const nm = document.createElement('span'); nm.style.flex = '1'; nm.textContent = b.name || 'Brush-Off';
+    const tbtn = document.createElement('button'); tbtn.className = (on ? 'ok' : 'sm') + ' sm'; tbtn.textContent = on ? 'ON' : 'OFF';
+    tbtn.onclick = () => toggleBrushOff(b.id);
+    const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = 'X';
+    dbtn.onclick = () => delBrushOff(b.id);
+    d.appendChild(nm); d.appendChild(tbtn); d.appendChild(dbtn);
+    bl.appendChild(d);
   }
 }
 
@@ -611,6 +634,10 @@ function draw() {
     const on = k.enabled !== false;
     drawPoly(k.polygon, on ? 'rgba(239,68,68,0.38)' : 'rgba(148,163,184,0.12)', on ? '#ef4444' : '#64748b', on ? [] : [5,5]);
   }
+  for (const b of (zones.brush_off_zones || [])) {
+    const on = b.enabled !== false;
+    drawPoly(b.polygon, on ? 'rgba(245,158,11,0.30)' : 'rgba(148,163,184,0.12)', on ? '#f59e0b' : '#64748b', on ? [6,4] : [5,5]);
+  }
   const hasActiveNav = st.nav_state === 'navigating' && Array.isArray(s.active_nav_path) && s.active_nav_path.length >= 2;
   if (preview && preview.segments) {
     ctx.save(); ctx.lineWidth = 1.6;
@@ -667,7 +694,8 @@ function draw() {
     }
     ctx.restore();
   } else if (polyPts.length) {
-    drawPoly(polyPts, 'rgba(56,189,248,0.2)', '#38bdf8', [3,3]);
+    if (mode === 'draw_bo') drawPoly(polyPts, 'rgba(245,158,11,0.22)', '#f59e0b', [4,3]);
+    else drawPoly(polyPts, 'rgba(56,189,248,0.2)', '#38bdf8', [3,3]);
   }
 
   const p = animPose || s.amcl || s.odom || [0,0,0];

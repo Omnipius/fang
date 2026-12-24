@@ -59,6 +59,34 @@ def _start_clean_in_remap(mission, zone_ids, data: dict, lane_sp: float) -> dict
         _MAPPING_OP_LOCK.release()
 
 
+def _register_brush_off_routes(app, mgr):
+    async def h_brush_off_upsert(request):
+        try:
+            body = await request.json()
+            z = mgr.zones_mgr.upsert_brush_off(body if isinstance(body, dict) else {})
+            return web.json_response({"success": True, "zone": z})
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"success": False, "message": str(exc)}, status=400)
+
+    async def h_brush_off_toggle(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            z = mgr.zones_mgr.toggle_brush_off(request.match_info["id"], body.get("enabled") if isinstance(body, dict) else None)
+            return web.json_response({"success": True, "zone": z})
+        except KeyError as exc:
+            return web.json_response({"success": False, "message": str(exc)}, status=404)
+
+    async def h_brush_off_del(request):
+        return web.json_response({"success": mgr.zones_mgr.delete_brush_off(request.match_info["id"])})
+
+    app.router.add_post("/api/zones/brush_off", h_brush_off_upsert)
+    app.router.add_post("/api/zones/brush_off/{id}/toggle", h_brush_off_toggle)
+    app.router.add_delete("/api/zones/brush_off/{id}", h_brush_off_del)
+
+
 def register_zone_routes(app, mgr, mission):
     """Register room/keep-out/divider management, preview, simulation, and clean mission endpoints."""
 
@@ -147,6 +175,7 @@ def register_zone_routes(app, mgr, mission):
     app.router.add_post("/api/zones/keepout", h_keepout_upsert)
     app.router.add_post("/api/zones/keepout/{id}/toggle", h_keepout_toggle)
     app.router.add_delete("/api/zones/keepout/{id}", h_keepout_del)
+    _register_brush_off_routes(app, mgr)
     app.router.add_post("/api/zones/cleaning", h_cleaning_upsert)
     app.router.add_delete("/api/zones/cleaning/{id}", h_cleaning_del)
     app.router.add_post("/api/zones/dividers", h_dividers_add)

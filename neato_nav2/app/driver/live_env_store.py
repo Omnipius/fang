@@ -15,9 +15,11 @@ import numpy as np
 from PIL import Image
 
 from driver.furniture_pose_fit import clear_leg_patch
-from furniture_map import extract_furniture_islands, reconcile_furniture_map
+from furniture_map import apply_locked_islands_to_lidar_smap, extract_furniture_islands, locked_shift_sig, mask_clearable_by_lidar_layer, reconcile_furniture_map
 from grid_ops import area_cells_for_m2, cells_for_m, distance_transform_m
 from map_layers import load_sensor_features
+
+_LIDAR_LOCKS_INIT_MU = threading.Lock()
 
 
 class LiveEnvStoreMixin:
@@ -28,17 +30,39 @@ class LiveEnvStoreMixin:
                 if ln.startswith("resolution:"):
                     res = float(ln.split(":", 1)[1])
                 elif ln.startswith("origin:"):
-                    orig = json.loads(ln.split(":", 1)[1])
-                    ox, oy = float(orig[0]), float(orig[1])
+                    ox, oy = (float(v) for v in json.loads(ln.split(":", 1)[1])[:2])
         with Image.open(pgm_p) as im:
             arr = np.array(im.convert("L"))
-        h, w = arr.shape
-        occ, free = arr < 100, arr >= 230
-        return {
-            "arr": arr, "pgm_path": pgm_p, "occ": occ, "free": free,
-            "dist_map": self._compute_dist_map(occ, res),
-            "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
-        }
+        occ = arr < 100
+        return {"arr": arr, "pgm_path": pgm_p, "occ": occ, "free": arr >= 230,
+                "dist_map": self._compute_dist_map(occ, res), "res": res, "ox": ox, "oy": oy, "h": arr.shape[0], "w": arr.shape[1]}
+
+    def _get_lidar_locks_mu(self):
+        mu = getattr(self, "_lidar_locks_mu", None)
+        if mu is not None:
+            return mu
+        with _LIDAR_LOCKS_INIT_MU:
+            if getattr(self, "_lidar_locks_mu", None) is None:
+                self._lidar_locks_mu = threading.Lock()
+            return self._lidar_locks_mu
+
+    def _apply_lidar_locks(self, smap: dict, mtime: float):
+        mu = self._get_lidar_locks_mu()
+        with mu:
+            locked = dict(getattr(self, "_env_locked_islands", None) or {})
+            lsig = locked_shift_sig(locked)
+            if not lsig:
+                return smap
+            ck = (mtime, smap["occ"].shape, lsig)
+            cached = getattr(self, "_lidar_locked_cache", (None, None))
+            if cached[0] == ck and cached[1] is not None:
+                return cached[1]
+            protect = getattr(self, "_env_occ_structural", None)
+        out, _ = apply_locked_islands_to_lidar_smap(smap, locked, self._compute_dist_map, protect_mask=protect)
+        with mu:
+            if locked_shift_sig(getattr(self, "_env_locked_islands", None)) == lsig:
+                self._lidar_locked_cache = (ck, out)
+        return out
 
     def _load_lidar_map(self):
         """Load pure LIDAR map layer (/data/maps/map_lidar.pgm) for AMCL/Chamfer localization."""
@@ -50,14 +74,13 @@ class LiveEnvStoreMixin:
         except OSError:
             mtime = 0.0
         if getattr(self, "_lidar_map_cache", None) is not None and getattr(self, "_lidar_map_mtime", None) == mtime:
-            return self._lidar_map_cache
+            return self._apply_lidar_locks(self._lidar_map_cache, mtime)
         try:
             smap = self._load_pgm_map_pair(yaml_p, pgm_p)
             sf_p = os.path.join(os.path.dirname(pgm_p), "sensor_features.json")
             smap["passthrough_features"] = [f for f in load_sensor_features(sf_p) if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2]
-            self._lidar_map_cache = smap
-            self._lidar_map_mtime = mtime
-            return smap
+            self._lidar_map_cache, self._lidar_map_mtime = smap, mtime
+            return self._apply_lidar_locks(smap, mtime)
         except Exception as exc:
             self.get_logger().warning(f"LIDAR map load failed: {exc}")
             return self._load_static_map()
@@ -181,26 +204,19 @@ class LiveEnvStoreMixin:
                 return None
             src_arr = base_arr if base_arr is not None else np.where(smap["occ"], 0, np.where(smap["free"], 254, 205))
             out_arr = np.array(src_arr, dtype=np.uint8, copy=True)
-            out_arr[added_solid] = 0
-            out_arr[cleared_d] = 254
+            out_arr[added_solid], out_arr[cleared_d] = 0, 254
             return (smap["occ"] | added_solid) & (~cleared_d), (smap["free"] & (~added_solid)) | cleared_d, out_arr
         except Exception:
             return None
 
     def _has_mem_env_masks(self, h: int, w: int):
-        added_m, cleared_m = getattr(self, "_env_added_mask", None), getattr(self, "_env_cleared_mask", None)
-        ok = added_m is not None and cleared_m is not None and added_m.shape == (h, w) and cleared_m.shape == (h, w)
-        return ok, added_m, cleared_m
+        a, c = getattr(self, "_env_added_mask", None), getattr(self, "_env_cleared_mask", None)
+        return (a is not None and c is not None and a.shape == (h, w) and c.shape == (h, w)), a, c
 
     def _live_plan_cache_hit(self, ver: int, h: int, w: int, pgm_p: str, has_mem: bool, has_disk: bool):
         key = (ver, h, w, os.path.getmtime(pgm_p) if (not has_mem and has_disk) else 0.0)
         cached = getattr(self, "_live_plan_map_cache", None)
         return key, (cached if (cached is not None and getattr(self, "_live_plan_map_ver", None) == key) else None)
-
-    def _live_plan_skip(self, has_mem: bool, added_m, cleared_m, has_disk: bool) -> bool:
-        if has_mem:
-            return not (np.any(added_m) or np.any(cleared_m))
-        return not has_disk
 
     def _get_live_plan_map(self, smap: dict):
         """Return planning map dict incorporating live furniture additions & clearings."""
@@ -210,7 +226,7 @@ class LiveEnvStoreMixin:
         has_mem, added_m, cleared_m = self._has_mem_env_masks(h, w)
         _, pgm_p = self._env_paths()
         has_disk = bool(pgm_p and os.path.exists(pgm_p))
-        if self._live_plan_skip(has_mem, added_m, cleared_m, has_disk):
+        if (not (np.any(added_m) or np.any(cleared_m))) if has_mem else (not has_disk):
             return smap
         cache_key, hit = self._live_plan_cache_hit(int(getattr(self, "_live_env_version", 0)), h, w, pgm_p, has_mem, has_disk)
         if hit is not None:
@@ -219,11 +235,7 @@ class LiveEnvStoreMixin:
         if built is None:
             return smap
         occ_live, free_live, arr_live = built
-        live_smap = {
-            "arr": arr_live, "pgm_path": pgm_p if has_disk else smap.get("pgm_path", "/data/maps/map.pgm"),
-            "occ": occ_live, "free": free_live, "dist_map": self._compute_dist_map(occ_live, float(smap["res"])),
-            "res": float(smap["res"]), "ox": float(smap["ox"]), "oy": float(smap["oy"]), "h": h, "w": w,
-        }
+        live_smap = {"arr": arr_live, "pgm_path": pgm_p if has_disk else smap.get("pgm_path", "/data/maps/map.pgm"), "occ": occ_live, "free": free_live, "dist_map": self._compute_dist_map(occ_live, float(smap["res"])), "res": float(smap["res"]), "ox": float(smap["ox"]), "oy": float(smap["oy"]), "h": h, "w": w}
         self._live_plan_map_cache, self._live_plan_map_ver = live_smap, cache_key
         return live_smap
 
@@ -303,26 +315,29 @@ class LiveEnvStoreMixin:
         if base_smap is not None and islands is not None:
             frc = getattr(self, "_env_free_ray_counts", None)
             open_floor_free = (frc >= 3) if (frc is not None and frc.shape == free.shape) else None
+            mu = self._get_lidar_locks_mu()
+            with mu:
+                locked = dict(getattr(self, "_env_locked_islands", None) or {})
+                cands = dict(getattr(self, "_env_lock_candidates", None) or {})
+            prev_lk = set(locked)
             rec = reconcile_furniture_map(
                 base_smap, islands, self._env_log_odds, self._env_structural_mask,
                 getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
                 wall_clearable=getattr(self, "_env_wall_clearable", None),
                 wall_unk=getattr(self, "_env_wall_unk", None),
                 static_hit_counts=getattr(self, "_env_static_hit_counts", None),
-                live_clear_unmatched=True,
-                open_floor_free=open_floor_free,
+                live_clear_unmatched=True, open_floor_free=open_floor_free,
+                locked_islands=locked, lock_candidates=cands,
             )
+            with mu:
+                self._env_locked_islands, self._env_lock_candidates = locked, cands
+            for iid in sorted(set(locked) - prev_lk):
+                self.get_logger().info(f"[LIVE_ENV] Locked furniture landmark #{iid} (dr={locked[iid]['dr']}, dc={locked[iid]['dc']}, deg={locked[iid]['deg']:.1f}, shifted={locked[iid]['shifted']})")
             self._env_reconciled_arr, self._env_shifted_occ = rec["arr"], rec["shifted_occ"]
             self._env_shifted_islands, self._env_removed_islands = rec["shifted_islands"], rec["removed_islands"]
             return self._apply_reconciled_pins(rec["added_mask"], rec["cleared_mask"], pinned, free)
-        log_odds, interior_clr = self._env_log_odds, self._env_interior_clearable
-        wall_clr, occ_st, rev_unk = getattr(self, "_env_wall_clearable", None), getattr(self, "_env_occ_structural", None), getattr(self, "_env_wall_unk", None)
-        cleared_int = interior_clr & (log_odds <= -2.0)
-        new_cleared = (cleared_int | (wall_clr & (log_odds <= -2.6))) if wall_clr is not None else cleared_int
-        wall_add_guard = self._dilate_8(occ_st & (~new_cleared), 2) if (occ_st is not None and np.any(new_cleared & occ_st)) else self._env_structural_mask
-        new_added = (~wall_add_guard) & free & (log_odds >= 2.2)
-        if rev_unk is not None and np.any(new_cleared):
-            new_added = new_added | (rev_unk & self._dilate_8(new_cleared, 2) & (log_odds >= 2.2))
+        new_cleared = self._env_interior_clearable & (self._env_log_odds <= -2.0)
+        new_added = (~self._env_structural_mask) & free & (self._env_log_odds >= 2.2)
         return new_added, new_cleared
 
     @staticmethod
@@ -415,6 +430,7 @@ class LiveEnvStoreMixin:
         occ_structural, occ_clearable = self._classify_solid_components(occ | (unknown & (~ext_unk)), occ, near_ext, h, w, max_struct=max_struct)
         structural = self._dilate_8(occ_structural, cells_for_m(0.08, res, min_cells=2))
         interior_clearable = self._merge_display_clearable(occ_clearable & (~structural), free, structural, h, w)
+        interior_clearable = mask_clearable_by_lidar_layer(interior_clearable, os.path.dirname(self._env_paths()[1]))
         border2 = np.zeros((h, w), dtype=bool)
         b_n = cells_for_m(0.10, res, min_cells=2)
         border2[:min(b_n, h), :] = border2[max(0, h - b_n):, :] = border2[:, :min(b_n, w)] = border2[:, max(0, w - b_n):] = True
@@ -422,35 +438,31 @@ class LiveEnvStoreMixin:
         for _ in range(cells_for_m(1.25, res, min_cells=25)):
             pf = np.pad(near_static_free, 1, constant_values=False)
             near_static_free = pf[:-2, 1:-1] | pf[2:, 1:-1] | pf[1:-1, :-2] | pf[1:-1, 2:] | near_static_free
-        self._env_structural_mask, self._env_occ_structural = structural, occ_structural
+        self._env_structural_mask, self._env_occ_structural, self._env_wall_unk = structural, occ_structural, unknown & (~interior_clearable)
         self._env_struct_dist_map = self._compute_dist_map(occ_structural, res) if np.any(occ_structural) else None
-        self._env_wall_unk = unknown & (~interior_clearable)
         self._env_wall_clearable = (occ_structural | unknown) & near_static_free & (~border2) & (~interior_clearable)
         self._env_interior_clearable, self._env_near_static_free = interior_clearable, near_static_free
         self._env_log_odds, self._env_base_smap = np.zeros((h, w), dtype=np.float32), smap
-        self._env_bumper_pinned = np.zeros((h, w), dtype=bool)
-        self._env_leg_cleared_mask = np.zeros((h, w), dtype=bool)
-        self._env_static_hit_counts = np.zeros((h, w), dtype=np.int32)
-        self._env_close_hit_counts = np.zeros((h, w), dtype=np.int32)
+        self._env_bumper_pinned, self._env_leg_cleared_mask = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
+        self._env_static_hit_counts, self._env_close_hit_counts = np.zeros((h, w), dtype=np.int32), np.zeros((h, w), dtype=np.int32)
         self._env_free_ray_counts = np.zeros((h, w), dtype=np.uint8)
         self._seed_sensor_features(smap, h, w, res)
         self._env_furniture_islands = extract_furniture_islands(smap)
-        self._env_reconciled_arr, self._env_shifted_occ = None, np.zeros((h, w), dtype=bool)
-        self._env_shifted_islands, self._env_removed_islands = [], []
+        with self._get_lidar_locks_mu():
+            self._env_locked_islands, self._env_lock_candidates, self._lidar_locked_cache = {}, {}, (None, None)
+        self._env_reconciled_arr, self._env_shifted_occ, self._env_shifted_islands, self._env_removed_islands = None, np.zeros((h, w), dtype=bool), [], []
         self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(free)
-        self._live_env_added_cells = int(np.sum(self._env_added_mask))
-        self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
+        self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(self._env_added_mask)), int(np.sum(self._env_cleared_mask))
         return True
 
     def _finalize_ephemeral_delta_unlocked(self, smap: dict):
         self._env_dirty = True
         self._env_added_mask, self._env_cleared_mask = self._compute_live_env_masks(smap["free"])
-        self._live_env_added_cells = int(np.sum(self._env_added_mask))
-        self._live_env_cleared_cells = int(np.sum(self._env_cleared_mask))
-        self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+        self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(self._env_added_mask)), int(np.sum(self._env_cleared_mask))
         self._env_last_save_ts = time.monotonic()
         if hasattr(self, "_persist_live_env_unlocked"):
             self._persist_live_env_unlocked(smap)
+        self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
 
     def _get_or_alloc_leg_clr(self, h: int, w: int):
         leg_clr = getattr(self, "_env_leg_cleared_mask", None)
@@ -477,12 +489,9 @@ class LiveEnvStoreMixin:
         if smap is None:
             return False
         with (getattr(self, "_env_lock", None) or nullcontext()):
-            if hasattr(self, "_ensure_live_env_grid") and not self._ensure_live_env_grid(smap):
+            if (hasattr(self, "_ensure_live_env_grid") and not self._ensure_live_env_grid(smap)) or getattr(self, "_env_log_odds", None) is None:
                 return False
-            lo = getattr(self, "_env_log_odds", None)
-            if lo is None:
-                return False
-            self._apply_leg_pts_unlocked(smap, lo, clear_pts, stamp_pts)
+            self._apply_leg_pts_unlocked(smap, self._env_log_odds, clear_pts, stamp_pts)
             self._finalize_ephemeral_delta_unlocked(smap)
         self._sync_live_env_yaml_force()
         return True

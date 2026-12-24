@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Greedy live replanning helpers for uncleaned furniture loops and sweep runs."""
 
+import hashlib
 import math
 import os
 
@@ -9,6 +10,8 @@ import numpy as np
 from PIL import Image
 
 from grid_ops import area_cells_for_m2, cells_for_m
+
+ENV_SIG_UNAVAILABLE = "__UNAVAILABLE__"
 
 
 def _tracker_radius_cells(tracker, radius_cells) -> int:
@@ -380,3 +383,61 @@ def zone_has_newly_opened_floor(
         return _cleared_in_expanded_zone(cleared, zone_poly, meta, tracker=tracker) >= eff_min
     except Exception:
         return False
+
+
+def _zone_bbox_rc(zone_poly: list, h: int, w: int, ox: float, oy: float, res: float, pad: int) -> tuple:
+    xs_p = [float(p[0]) for p in zone_poly]
+    ys_p = [float(p[1]) for p in zone_poly]
+    c0 = max(0, int(math.floor((min(xs_p) - ox) / res)) - pad)
+    c1 = min(w, int(math.ceil((max(xs_p) - ox) / res)) + pad + 1)
+    r0 = max(0, (h - 1) - int(math.ceil((max(ys_p) - oy) / res)) - pad)
+    r1 = min(h, (h - 1) - int(math.floor((min(ys_p) - oy) / res)) + pad + 1)
+    return r0, r1, c0, c1
+
+
+def _load_pgm_pair_gray(map_pgm: str, live_env_pgm: str):
+    with open(map_pgm, "rb") as _bfp:
+        with Image.open(_bfp) as bim:
+            base_arr = np.array(bim.convert("L"))
+    with open(live_env_pgm, "rb") as _lfp:
+        with Image.open(_lfp) as lim:
+            live_arr = np.array(lim.convert("L"))
+    return (base_arr, live_arr) if base_arr.shape == live_arr.shape else (None, None)
+
+
+def _zone_diff_digest(added: np.ndarray, cleared: np.ndarray):
+    if not (np.any(added) or np.any(cleared)):
+        return None
+    digest = hashlib.blake2b(
+        np.packbits(added).tobytes() + b"|" + np.packbits(cleared).tobytes(), digest_size=8
+    ).digest()
+    return (int(np.count_nonzero(added)), int(np.count_nonzero(cleared)), digest)
+
+
+def zone_live_env_sig(
+    map_pgm: str, live_env_pgm: str, zone_poly: list, meta: dict, pad_m: float = 0.25
+):
+    """Return a compact content signature of live_env diffs inside zone_poly (+pad_m), or None if unchanged."""
+    if not (zone_poly and meta and os.path.exists(map_pgm) and os.path.exists(live_env_pgm)):
+        return ENV_SIG_UNAVAILABLE
+    try:
+        base_arr, live_arr = _load_pgm_pair_gray(map_pgm, live_env_pgm)
+        if base_arr is None:
+            return ENV_SIG_UNAVAILABLE
+        res, ox, oy = float(meta.get("resolution", 0.05)), float(meta["origin"][0]), float(meta["origin"][1])
+        h, w = base_arr.shape
+        pad = cells_for_m(pad_m, res, min_cells=4)
+        r0, r1, c0, c1 = _zone_bbox_rc(zone_poly, h, w, ox, oy, res, pad)
+        if r0 >= r1 or c0 >= c1:
+            return None
+        bsub, lsub = base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1]
+        # Match live_map_prep: include free->occ and revealed unknown->occ transitions.
+        added_raw = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
+        cleared_raw = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
+        if not (np.any(added_raw) or np.any(cleared_raw)):
+            return None
+        rs_g, cs_g = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
+        near_poly = _dilate_4_steps(_point_in_poly_mask(ox + cs_g * res, oy + (h - 1 - rs_g) * res, zone_poly), pad)
+        return _zone_diff_digest(added_raw & near_poly, cleared_raw & near_poly)
+    except Exception:
+        return ENV_SIG_UNAVAILABLE

@@ -153,8 +153,14 @@ class ReplanGuard:
             self._opened_false_sig = sig
         return opened
 
+    def mark_opened_handled(self, map_pgm: str, live_env_pgm: str):
+        """Record current map pair signature so proactive opened-floor replans don't duplicate stripes."""
+        sig = (_file_sig(map_pgm), _file_sig(live_env_pgm))
+        if sig[0] is not None and sig[1] is not None:
+            self._opened_false_sig = sig
+
     def record_result(
-        self, cur_env: int, pose_xy: tuple, target_xy: tuple, *, accepted: bool, blocked: bool, now: float = None
+        self, cur_env: int, pose_xy: tuple, target_xy: tuple, *, accepted: bool, blocked: bool, now: float = None, local_only: bool = False
     ):
         env_i = int(cur_env)
         now_t = time.monotonic() if now is None else float(now)
@@ -166,7 +172,8 @@ class ReplanGuard:
             self._last_proactive_ts = now_t
             self._last_proactive_xy = (float(pose_xy[0]), float(pose_xy[1]))
         if accepted:
-            self.plan_env_ver = env_i
+            if not local_only:
+                self.plan_env_ver = env_i
             self.replan_count += 1
             self._opened_false_sig = None
 

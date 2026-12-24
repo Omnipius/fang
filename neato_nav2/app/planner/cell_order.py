@@ -365,8 +365,8 @@ def _floop_candidate_pts(fl: list, edge_safe: np.ndarray, res: float) -> tuple:
 
 
 def _hk_floop_relax(dp: list, par: list, mask: int, i: int, vi: int, loop_cands: list, dm_i, h: int, w: int, dist_fn) -> None:
-    cur = dp[mask][i][vi]
-    if cur >= 1e17:
+    cur_tot, cur_inter = dp[mask][i][vi]
+    if cur_tot >= 1e17:
         return
     pt_i = loop_cands[i][1][vi][2]
     for j in range(len(loop_cands)):
@@ -374,9 +374,11 @@ def _hk_floop_relax(dp: list, par: list, mask: int, i: int, vi: int, loop_cands:
             continue
         nm = mask | (1 << j)
         for vj, (_, _, pt_j) in enumerate(loop_cands[j][1]):
-            nd = cur + dist_fn(dm_i, pt_j, pt_i, h, w)
-            if nd < dp[nm][j][vj]:
-                dp[nm][j][vj] = nd
+            step_d = dist_fn(dm_i, pt_j, pt_i, h, w)
+            cand = (cur_tot + step_d, cur_inter + step_d)
+            old = dp[nm][j][vj]
+            if (round(cand[0], 6), round(cand[1], 6)) < (round(old[0], 6), round(old[1], 6)):
+                dp[nm][j][vj] = cand
                 par[nm][j][vj] = (i, vi)
 
 
@@ -414,16 +416,19 @@ def _solve_floop_dp(loop_cands: list, dm_st, edge_safe: np.ndarray, z_roi: tuple
     h, w = edge_safe.shape
     m = len(loop_cands)
     size = 1 << m
-    dp = [[[1e18] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
+    dp = [[[(1e18, 1e18)] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
     par = [[[None] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
     for i in range(m):
         for vi, (_, _, pt) in enumerate(loop_cands[i][1]):
-            dp[1 << i][i][vi] = dist_fn(dm_st, pt, cur_rc, h, w)
+            dp[1 << i][i][vi] = (dist_fn(dm_st, pt, cur_rc, h, w), 0.0)
     dm_cache = {}
     for mask in range(1, size):
         _hk_floop_relax_mask(dp, par, mask, loop_cands, dm_cache, edge_safe, z_roi, targets, res, dist_fn)
     full = size - 1
-    best_i, best_v = min(((i, vi) for i in range(m) for vi in range(len(loop_cands[i][1]))), key=lambda iv: dp[full][iv[0]][iv[1]])
+    best_i, best_v = min(
+        ((i, vi) for i in range(m) for vi in range(len(loop_cands[i][1]))),
+        key=lambda iv: (round(dp[full][iv[0]][iv[1]][0], 6), round(dp[full][iv[0]][iv[1]][1], 6)),
+    )
     return _hk_multi_reconstruct(par, full, best_i, best_v)
 
 
@@ -433,7 +438,7 @@ def _hk_floop_relax_mask(dp: list, par: list, mask: int, loop_cands: list, dm_ca
         if not (mask & (1 << i)):
             continue
         for vi, (_, _, pt_i) in enumerate(loop_cands[i][1]):
-            if dp[mask][i][vi] >= 1e17:
+            if dp[mask][i][vi][0] >= 1e17:
                 continue
             dm_i = _get_cached_dmap(dm_cache, edge_safe, pt_i, z_roi, targets, res)
             _hk_floop_relax(dp, par, mask, i, vi, loop_cands, dm_i, h, w, dist_fn)

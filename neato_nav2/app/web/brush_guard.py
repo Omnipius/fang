@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Brush-Off zone suppression (vacuum & navigation stay ON) and brush entanglement guard."""
+
+import math
+import time
+
+
+def _point_in_poly(x: float, y: float, poly: list) -> bool:
+    if not poly or len(poly) < 3:
+        return False
+    inside = False
+    j = len(poly) - 1
+    for i in range(len(poly)):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _dist_point_to_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _point_near_poly(x: float, y: float, poly: list, pad_m: float) -> bool:
+    if _point_in_poly(x, y, poly):
+        return True
+    if pad_m <= 0.0 or not poly or len(poly) < 3:
+        return False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = float(poly[i][0]), float(poly[i][1])
+        x2, y2 = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+        if _dist_point_to_seg(x, y, x1, y1, x2, y2) <= pad_m:
+            return True
+    return False
+
+
+def _brush_sample_points(pose) -> list:
+    px, py = float(pose[0]), float(pose[1])
+    pth = float(pose[2]) if len(pose) >= 3 else 0.0
+    c, s = math.cos(pth), math.sin(pth)
+    fx, fy = px + 0.105 * c, py + 0.105 * s
+    return [
+        (px, py),
+        (fx, fy),
+        (fx - 0.13 * s, fy + 0.13 * c),
+        (fx + 0.13 * s, fy - 0.13 * c),
+    ]
+
+
+def brush_in_brush_off_zones(pose, zones: list, pad_m: float = 0.08) -> bool:
+    """True if robot center or front brush bar lies inside or within pad_m of an enabled Brush-Off zone."""
+    if not pose or len(pose) < 2 or not zones:
+        return False
+    pts = _brush_sample_points(pose)
+    for z in zones:
+        if z.get("enabled", True) is False:
+            continue
+        poly = z.get("polygon") or []
+        if len(poly) >= 3 and any(_point_near_poly(x, y, poly, pad_m) for x, y in pts):
+            return True
+    return False
+
+
+def _get_brush_off_zones(runner) -> list:
+    zm = getattr(getattr(runner, "mgr", None), "zones_mgr", None)
+    if zm is None or not hasattr(zm, "get_all"):
+        return []
+    try:
+        return list((zm.get_all() or {}).get("brush_off_zones") or [])
+    except Exception:
+        return []
+
+
+def _call_brush(runner, path: str) -> bool:
+    try:
+        res = runner.mgr.call_driver("POST", path, timeout=6.0)
+        return True if res is None else bool(res.get("success", True)) if isinstance(res, dict) else bool(res)
+    except Exception:
+        return False
+
+
+def _wait_nav_settled(runner, max_s: float = 0.6):
+    deadline = time.monotonic() + max_s
+    while time.monotonic() < deadline:
+        try:
+            try:
+                st = runner.mgr.get_live_state(force=True)
+            except TypeError:
+                st = runner.mgr.get_live_state()
+            if str((st or {}).get("nav_state") or "") != "navigating":
+                return
+        except Exception:
+            return
+        time.sleep(0.10)
+
+
+class BrushGuard:
+    """Per-mission brush-off zone controller and autonomous brush entanglement guard."""
+
+    ENTER_PAD_M = 0.08
+    EXIT_PAD_M = 0.10
+    SPINUP_GRACE_S = 4.0
+    STALL_RPM = 450
+    STALL_HOLD_S = 2.0
+    COOLDOWN_S = 15.0
+    COOLDOWN_DIST_M = 0.45
+    LATCH_WINDOW_S = 90.0
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.suppressed_zone = False
+        self.suppressed_stall = False
+        self.latched_off = False
+        self.spinup_until = 0.0
+        self.low_rpm_since = 0.0
+        self.stall_xy = None
+        self.stall_ts = 0.0
+        self.recent_stall_ts = []
+        self.total_stalls = 0
+
+    def brush_allowed(self, brush_enabled: bool) -> bool:
+        return bool(brush_enabled) and not (self.suppressed_zone or self.suppressed_stall or self.latched_off)
+
+    def note_brush_on(self, now: float = None):
+        t = time.monotonic() if now is None else float(now)
+        self.spinup_until = t + self.SPINUP_GRACE_S
+        self.low_rpm_since = 0.0
+
+    def _enter_brush_off_zone(self, runner, brush_enabled: bool):
+        if not (getattr(runner, "_motors_desired_on", False) and brush_enabled):
+            self.suppressed_zone, self.low_rpm_since = True, 0.0
+        elif _call_brush(runner, "/internal/brush_off"):
+            self.suppressed_zone, self.low_rpm_since = True, 0.0
+            runner.mgr.get_logger().info("[BRUSH_ZONE] Brush OFF (entered Brush-Off zone; vacuum stays ON)")
+
+    def _exit_brush_off_zone(self, runner, brush_enabled: bool):
+        can_rearm = getattr(runner, "_motors_desired_on", False) and brush_enabled and not self.suppressed_stall and not self.latched_off
+        if not can_rearm:
+            self.suppressed_zone = False
+        elif _call_brush(runner, "/internal/brush_on"):
+            self.suppressed_zone = False
+            self.note_brush_on()
+            runner.mgr.get_logger().info("[BRUSH_ZONE] Brush ON (exited Brush-Off zone)")
+
+    def sync_zone(self, runner, pose, brush_enabled: bool) -> bool:
+        """Toggle brush off inside Brush-Off zones (with hysteresis) while leaving vacuum ON."""
+        zones = _get_brush_off_zones(runner)
+        pad = self.EXIT_PAD_M if self.suppressed_zone else self.ENTER_PAD_M
+        in_zone = brush_in_brush_off_zones(pose, zones, pad_m=pad) if zones else False
+        if in_zone and not self.suppressed_zone:
+            self._enter_brush_off_zone(runner, brush_enabled)
+        elif not in_zone and self.suppressed_zone:
+            self._exit_brush_off_zone(runner, brush_enabled)
+        return self.suppressed_zone
+
+    def _stall_cooldown_ready(self, pose, now: float) -> bool:
+        if not (self.suppressed_stall and not self.latched_off and (now - self.stall_ts) >= self.COOLDOWN_S):
+            return False
+        if self.stall_xy is None:
+            return True
+        if not pose or len(pose) < 2:
+            return False
+        return math.hypot(float(pose[0]) - self.stall_xy[0], float(pose[1]) - self.stall_xy[1]) >= self.COOLDOWN_DIST_M
+
+    def _maybe_clear_stall_cooldown(self, runner, pose, brush_enabled: bool, now: float):
+        if not self._stall_cooldown_ready(pose, now):
+            return
+        self.suppressed_stall = False
+        if not self.suppressed_zone and getattr(runner, "_motors_desired_on", False) and brush_enabled:
+            _call_brush(runner, "/internal/brush_on")
+            self.note_brush_on(now)
+            runner.mgr.get_logger().info("[BRUSH_STALL] Cooldown cleared — re-enabling brush")
+
+    def _trigger_entanglement(self, runner, pose, b_rpm: int, now: float) -> bool:
+        _call_brush(runner, "/internal/brush_off")
+        if hasattr(runner.mgr, "cancel_nav"):
+            runner.mgr.cancel_nav()
+        _wait_nav_settled(runner, max_s=0.6)
+        try:
+            runner.mgr.call_driver("POST", "/internal/move", {"dist_m": -0.12, "speed_mps": 0.06, "stop_on_obstacle": True}, timeout=10.0)
+        except Exception:
+            pass
+        self.total_stalls += 1
+        self.recent_stall_ts = [t for t in self.recent_stall_ts if (now - t) <= self.LATCH_WINDOW_S] + [now]
+        self.suppressed_stall = True
+        self.stall_ts = now
+        self.stall_xy = (float(pose[0]), float(pose[1])) if (pose and len(pose) >= 2) else None
+        self.low_rpm_since = 0.0
+        if len(self.recent_stall_ts) >= 2 or self.total_stalls >= 3:
+            self.latched_off = True
+            runner.mgr.get_logger().warning(
+                f"[BRUSH_STALL] Persistent entanglement (rpm={b_rpm}, count={self.total_stalls}) — brush latched OFF for remainder of clean; vacuum continues"
+            )
+        else:
+            runner.mgr.get_logger().warning(
+                f"[BRUSH_STALL] Brush entanglement detected (rpm={b_rpm}) — stopped brush, backed off 12 cm, brush paused for 15s / 0.45m"
+            )
+        return True
+
+    def _stall_check_eligible(self, runner, s: dict, brush_enabled: bool, now: float) -> bool:
+        return (
+            bool(getattr(runner, "_motors_desired_on", False))
+            and self.brush_allowed(brush_enabled)
+            and bool(s.get("engaged"))
+            and int(s.get("ext_pwr") or 0) == 0
+            and now >= self.spinup_until
+        )
+
+    @staticmethod
+    def _rpm_indicates_stall(s: dict, vacuum_enabled: bool, stall_rpm: int) -> tuple:
+        if s.get("brush_rpm") is None:
+            return False, 0
+        b_rpm, v_rpm = int(s.get("brush_rpm") or 0), int(s.get("vac_rpm") or 0)
+        if (vacuum_enabled and v_rpm < 300 and b_rpm < 100) or (not vacuum_enabled and b_rpm == 0):
+            return False, b_rpm
+        return b_rpm < stall_rpm, b_rpm
+
+    def check_entanglement(self, runner, s: dict, pose, vacuum_enabled: bool, brush_enabled: bool, now: float = None) -> bool:
+        """Detect sustained brush RPM drop while vacuum runs; stop brush, cancel nav, back off 12 cm."""
+        t = time.monotonic() if now is None else float(now)
+        self._maybe_clear_stall_cooldown(runner, pose, brush_enabled, t)
+        if not self._stall_check_eligible(runner, s, brush_enabled, t):
+            self.low_rpm_since = 0.0
+            return False
+        low, b_rpm = self._rpm_indicates_stall(s, vacuum_enabled, self.STALL_RPM)
+        if not low:
+            self.low_rpm_since = 0.0
+            return False
+        if self.low_rpm_since == 0.0:
+            self.low_rpm_since = t
+            return False
+        return self._trigger_entanglement(runner, pose, b_rpm, t) if (t - self.low_rpm_since) >= self.STALL_HOLD_S else False

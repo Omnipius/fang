@@ -154,12 +154,12 @@ class ContinuousCornersAndFurnitureTests(unittest.TestCase):
         bdr, bdc, _g, _nh, _fc = furniture_map.match_island_shift(islands[0], lo_s >= 2.2, furniture_map.dilate_8(lo_s >= 2.2, 1), ic & (lo_s <= -1.8), st, static_hit_counts=shc)
         self.assertEqual((bdr, bdc), (0, 0))
 
-        # Strongly ray-pierced unmatched island clears on live map only
+        # Strongly ray-pierced unmatched static island is preserved on both live and static maps
         lo_p = np.zeros((h, w), dtype=np.float32)
         lo_p[30:42, 30:42] = -3.5
         rec_live = furniture_map.reconcile_furniture_map(smap, islands, lo_p, st, smap["occ"] & st, ic, live_clear_unmatched=True)
         rec_stat = furniture_map.reconcile_furniture_map(smap, islands, lo_p, st, smap["occ"] & st, ic, live_clear_unmatched=False)
-        self.assertTrue(np.all(rec_live["arr"][30:42, 30:42] == 255))
+        self.assertTrue(np.all(rec_live["arr"][30:42, 30:42] < 230))
         self.assertTrue(np.all(rec_stat["arr"][30:42, 30:42] < 230))
 
     def test_bumper_pinned_cell_survives_free_ray_decay(self):

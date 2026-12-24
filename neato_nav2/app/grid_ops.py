@@ -2,16 +2,25 @@
 # Copyright (c) 2026 Omnipius
 """Resolution-independent grid morphology, distance transforms, and coarse Dijkstra helpers."""
 
-from collections import deque
+from collections import OrderedDict, deque
 import heapq
 import math
+import threading
 
 import numpy as np
 
 try:
     from scipy import ndimage as _ndi
+    from scipy.sparse import coo_matrix as _coo_matrix
+    from scipy.sparse.csgraph import dijkstra as _cs_dijkstra
 except ImportError:
     _ndi = None
+    _coo_matrix = None
+    _cs_dijkstra = None
+
+_CSGRAPH_CACHE = OrderedDict()
+_CSGRAPH_CACHE_MAX = 8
+_CSGRAPH_CACHE_LOCK = threading.Lock()
 
 _RT2 = math.sqrt(2.0)
 _NBRS_8 = (
@@ -169,8 +178,50 @@ def _seed_flat_pq(m: bytearray, dist: list, h: int, w: int, w1: int, seeds: list
     return pq
 
 
-def _flat_dijkstra_8(mask_2d: np.ndarray, seeds: list, targets: set = None) -> np.ndarray:
-    """Fast 8-connected Dijkstra on a 2D bool mask using a 1-cell False-padded flat bytearray."""
+def _build_8conn_csgraph(mask_2d: np.ndarray):
+    h, w = mask_2d.shape
+    n = h * w
+    m = mask_2d.astype(bool, copy=False)
+    idx = np.arange(n, dtype=np.int32).reshape(h, w)
+    rows, cols, data = [], [], []
+    hm = m[:, :-1] & m[:, 1:]
+    if np.any(hm):
+        rows.append(idx[:, :-1][hm]); cols.append(idx[:, 1:][hm]); data.append(np.ones(int(hm.sum()), dtype=np.float64))
+    vm = m[:-1, :] & m[1:, :]
+    if np.any(vm):
+        rows.append(idx[:-1, :][vm]); cols.append(idx[1:, :][vm]); data.append(np.ones(int(vm.sum()), dtype=np.float64))
+    b2 = m[:-1, :-1] & m[:-1, 1:] & m[1:, :-1] & m[1:, 1:]
+    if np.any(b2):
+        cnt = int(b2.sum())
+        w_d = np.full(cnt, _RT2, dtype=np.float64)
+        rows.extend((idx[:-1, :-1][b2], idx[:-1, 1:][b2]))
+        cols.extend((idx[1:, 1:][b2], idx[1:, :-1][b2]))
+        data.extend((w_d, w_d))
+    if not rows:
+        return _coo_matrix((n, n), dtype=np.float64).tocsr()
+    return _coo_matrix((np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n)).tocsr()
+
+
+def _cached_8conn_csgraph(mask_2d: np.ndarray):
+    key = (mask_2d.shape, np.ascontiguousarray(mask_2d, dtype=bool).tobytes())
+    with _CSGRAPH_CACHE_LOCK:
+        g = _CSGRAPH_CACHE.get(key)
+        if g is not None:
+            _CSGRAPH_CACHE.move_to_end(key)
+            return g
+    g = _build_8conn_csgraph(mask_2d)
+    with _CSGRAPH_CACHE_LOCK:
+        if key not in _CSGRAPH_CACHE:
+            if len(_CSGRAPH_CACHE) >= _CSGRAPH_CACHE_MAX:
+                _CSGRAPH_CACHE.popitem(last=False)
+            _CSGRAPH_CACHE[key] = g
+        else:
+            _CSGRAPH_CACHE.move_to_end(key)
+    return g
+
+
+def _flat_dijkstra_8_py(mask_2d: np.ndarray, seeds: list, targets: set = None) -> np.ndarray:
+    """Pure-Python 8-connected Dijkstra fallback using a 1-cell False-padded flat bytearray."""
     h, w = mask_2d.shape
     w1 = w + 2
     padded = np.zeros((h + 2, w1), dtype=np.uint8)
@@ -190,6 +241,42 @@ def _flat_dijkstra_8(mask_2d: np.ndarray, seeds: list, targets: set = None) -> n
     )
     _run_flat_heap(m, dist, pq, rem, nbrs)
     return np.array(dist, dtype=np.float64).reshape(h + 2, w1)[1 : h + 1, 1 : w + 1].copy()
+
+
+def _collect_valid_seeds(mask_2d: np.ndarray, seeds: list) -> dict:
+    h, w = mask_2d.shape
+    best_seeds = {}
+    for d0, sr, sc in seeds:
+        if 0 <= sr < h and 0 <= sc < w and mask_2d[sr, sc]:
+            fi = sr * w + sc
+            if fi not in best_seeds or float(d0) < best_seeds[fi]:
+                best_seeds[fi] = float(d0)
+    return best_seeds
+
+
+def _targets_reachable_in_mask(mask_2d: np.ndarray, targets) -> bool:
+    if not targets:
+        return True
+    h, w = mask_2d.shape
+    return any(0 <= tr < h and 0 <= tc < w and mask_2d[tr, tc] for tr, tc in targets)
+
+
+def _flat_dijkstra_8(mask_2d: np.ndarray, seeds: list, targets: set = None) -> np.ndarray:
+    """Fast 8-connected Dijkstra on a 2D bool mask (scipy C csgraph when available)."""
+    if _cs_dijkstra is None or _coo_matrix is None:
+        return _flat_dijkstra_8_py(mask_2d, seeds, targets=targets)
+    h, w = mask_2d.shape
+    best_seeds = _collect_valid_seeds(mask_2d, seeds)
+    if not best_seeds or not _targets_reachable_in_mask(mask_2d, targets):
+        return np.full((h, w), np.inf, dtype=np.float64)
+    graph = _cached_8conn_csgraph(mask_2d)
+    indices = list(best_seeds.keys())
+    offsets = np.array([best_seeds[i] for i in indices], dtype=np.float64)
+    if len(indices) == 1:
+        d = _cs_dijkstra(graph, directed=False, indices=indices[0])
+        return (d + offsets[0] if offsets[0] != 0.0 else d).reshape(h, w).copy()
+    dm = _cs_dijkstra(graph, directed=False, indices=indices)
+    return np.min(dm + offsets[:, None], axis=0).reshape(h, w).copy()
 
 
 def _run_flat_heap(m: bytearray, dist: list, pq: list, rem, nbrs: tuple) -> None:
@@ -249,15 +336,17 @@ def _coarse_targets_for(sub_mask: np.ndarray, cmask: np.ndarray, local_targets, 
 
 
 def _propagate_boundary_dists(up: np.ndarray, sub_mask: np.ndarray, steps: int) -> np.ndarray:
-    cur = np.where(sub_mask, up, np.inf)
+    if not np.any(sub_mask & (~np.isfinite(up))):
+        return np.where(sub_mask, up, np.inf)
+    cur = np.where(sub_mask, up, np.inf).astype(np.float32, copy=False)
     for _ in range(steps):
-        p = np.pad(cur, 1, constant_values=np.inf)
-        nd = np.minimum(cur, np.minimum(np.minimum(p[:-2, 1:-1], p[2:, 1:-1]), np.minimum(p[1:-1, :-2], p[1:-1, 2:])) + 1.0)
-        nxt = np.where(sub_mask, nd, np.inf)
+        p = np.pad(cur, 1, constant_values=np.float32(np.inf))
+        nd = np.minimum(cur, np.minimum(np.minimum(p[:-2, 1:-1], p[2:, 1:-1]), np.minimum(p[1:-1, :-2], p[1:-1, 2:])) + np.float32(1.0))
+        nxt = np.where(sub_mask, nd, np.float32(np.inf))
         if np.array_equal(nxt, cur):
             break
         cur = nxt
-    return cur
+    return cur.astype(np.float64)
 
 
 def _snap_start_in_mask(mask: np.ndarray, start_rc: tuple):

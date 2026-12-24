@@ -97,7 +97,7 @@ class MissionHelpersMixin:
 
     def _poll_nav_step(
         self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float,
-        chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None,
+        chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None,
     ):
         if self.cancel_ev.is_set():
             return "cancelled", last_xy, last_ts
@@ -105,6 +105,7 @@ class MissionHelpersMixin:
         s = live["status"]
         if not s.get("engaged") or s.get("wheel_drops"):
             return "fault", last_xy, last_ts
+        on_poll(s) if on_poll is not None else None
         pose = s.get("amcl") or s.get("odom")
         last_xy, last_ts = self._update_progress_xy(pose, last_xy, last_ts)
         if self._motors_desired_on and (vacuum or brush):
@@ -113,13 +114,19 @@ class MissionHelpersMixin:
         update_stationary_pause_eco(self, s, pose, tracker, allow_eco, vacuum, brush, goal_xy)
         if self._early_clean_done(tracker, pose, goal_xy, early_clean_ok, goal_yaw):
             return "done:4", last_xy, last_ts
-        st = str(live["nav_state"])
-        return (st if (st.startswith("done:") or st == "cancelled") else None), last_xy, last_ts
+        if self._brush_step_snagged(s, pose, allow_eco, vacuum, brush):
+            return "brush_snag", last_xy, last_ts
+        return self._done_nav_state(live["nav_state"]), last_xy, last_ts
+
+    @staticmethod
+    def _done_nav_state(nav_state):
+        st = str(nav_state)
+        return st if (st.startswith("done:") or st == "cancelled") else None
 
     def _wait_nav_done(
         self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False,
         vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0,
-        chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None,
+        chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None,
     ) -> str:
         start_ts = time.monotonic()
         deadline = start_ts + timeout_s
@@ -137,7 +144,7 @@ class MissionHelpersMixin:
                     return "timeout"
             done, last_xy, last_ts = self._poll_nav_step(
                 tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts,
-                chain_wps=chain_wps, early_clean_ok=early_clean_ok, goal_yaw=goal_yaw,
+                chain_wps=chain_wps, early_clean_ok=early_clean_ok, goal_yaw=goal_yaw, on_poll=on_poll,
             )
             if done is not None:
                 return done
@@ -177,15 +184,11 @@ class MissionHelpersMixin:
         return True
 
     def _restore_after_disconnect(self, context: str, rearm_clean: bool, vacuum: bool, brush: bool, profile: str):
-        if profile:
+        for path, body, tout in ((("/internal/profile", {"profile": profile}, 5.0),) if profile else ()) + (("/internal/relocalize", {"force_global": False}, 10.0),):
             try:
-                self.mgr.call_driver("POST", "/internal/profile", {"profile": profile}, timeout=5.0)
+                self.mgr.call_driver("POST", path, body, timeout=tout)
             except Exception:
                 pass
-        try:
-            self.mgr.call_driver("POST", "/internal/relocalize", {"force_global": False}, timeout=10.0)
-        except Exception:
-            pass
         if rearm_clean:
             self._set_clean_motors(True, vacuum, brush, reason=f"resume {context}", force=True)
 
@@ -203,15 +206,34 @@ class MissionHelpersMixin:
         self._restore_after_disconnect(context, rearm_clean, vacuum, brush, profile)
         return True
 
-    def _ensure_clean_motors(self, vacuum: bool, brush: bool, force: bool = False):
+    def _brush_wanted(self, brush: bool) -> bool:
+        bg = getattr(self, "_brush_guard", None)
+        return bool(brush) and (bg.brush_allowed(brush) if bg is not None else True)
+
+    def _brush_step_snagged(self, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool) -> bool:
+        bg = getattr(self, "_brush_guard", None)
+        if not (allow_eco and brush and bg is not None):
+            return False
+        bg.sync_zone(self, pose, brush)
+        return bg.check_entanglement(self, s, pose, vacuum, brush)
+
+    def _ensure_brush_motor(self, cur: dict, brush: bool, force: bool, is_rearm: bool = False):
+        bg = getattr(self, "_brush_guard", None)
+        if bg is not None and brush:
+            bg.sync_zone(self, cur.get("amcl") or cur.get("odom"), brush)
+        if self._brush_wanted(brush) and (force or int(cur.get("brush_rpm", 0) or 0) < 100):
+            self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
+            if bg is not None and not is_rearm:
+                bg.note_brush_on()
+
+    def _ensure_clean_motors(self, vacuum: bool, brush: bool, force: bool = False, is_rearm: bool = False):
         cur = self.mgr.get_live_state()["status"]
         if vacuum and (force or int(cur.get("vac_rpm", 0) or 0) < 300):
             self.mgr.call_driver("POST", "/internal/vacuum_on", timeout=8.0)
-        if brush and (force or int(cur.get("brush_rpm", 0) or 0) < 100):
-            self.mgr.call_driver("POST", "/internal/brush_on", timeout=8.0)
+        self._ensure_brush_motor(cur, brush, force, is_rearm=is_rearm)
 
     def _motors_reading_low(self, cur: dict, vacuum: bool, brush: bool) -> bool:
-        return (vacuum and int(cur.get("vac_rpm") or 0) < 300) or (brush and int(cur.get("brush_rpm") or 0) < 100)
+        return (vacuum and int(cur.get("vac_rpm") or 0) < 300) or (self._brush_wanted(brush) and int(cur.get("brush_rpm") or 0) < 100)
 
     def _check_rearm_clean_motors(self, cur: dict, vacuum: bool, brush: bool, at_wp_start: bool = False):
         """Ensure vacuum/brush stay running whenever desired ON (recover after WATCHDOG or transient stops)."""
@@ -222,7 +244,7 @@ class MissionHelpersMixin:
         if (now_r - self._motors_last_change_ts) < 4.0:
             return
         if at_wp_start or (self._motor_zero_since > 0.0 and (now_r - self._motor_zero_since) >= 4.0):
-            self._ensure_clean_motors(vacuum, brush, force=True)
+            self._ensure_clean_motors(vacuum, brush, force=True, is_rearm=True)
             self._motor_zero_since = now_r
             tag = "at waypoint start" if at_wp_start else "while desired ON"
             self.mgr.get_logger().warning(f"[CLEAN_ECO] Re-arming motors ({tag}: vac={cur.get('vac_rpm')} brush={cur.get('brush_rpm')})")
@@ -435,9 +457,8 @@ class MissionHelpersMixin:
 
     def _transit_timeout_for(self, tx: float, ty: float, floor_s: float = 120.0) -> float:
         try:
-            cur = self.mgr.get_live_state().get("status") or {}
-            c_pose = cur.get("amcl") or cur.get("odom") or [0.0, 0.0, 0.0]
-            dist = math.hypot(float(tx) - float(c_pose[0]), float(ty) - float(c_pose[1]))
+            cp = (self.mgr.get_live_state().get("status") or {}).get("amcl") or (self.mgr.get_live_state().get("status") or {}).get("odom") or [0.0, 0.0]
+            dist = math.hypot(float(tx) - float(cp[0]), float(ty) - float(cp[1]))
         except Exception:
             dist = 0.0
         return max(float(floor_s), min(420.0, dist * 20.0 + 90.0))
@@ -447,13 +468,7 @@ class MissionHelpersMixin:
             return "cancelled"
         self.mgr.send_nav_goal(tx, ty, tyaw, has_yaw=False, line_start=None)
         st = self._wait_nav_done(timeout_s=self._transit_timeout_for(tx, ty, floor_s=120.0), tracker=tracker, allow_eco=False)
-        if st == "cancelled" or self.cancel_ev.is_set():
-            return "cancelled"
-        if st == "done:4":
-            return "ok"
-        if attempt == 0 and (st != "fault" or self._recover_disconnect(f"resuming {zname}", profile="transit")):
-            return "retry"
-        return "fault"
+        return "cancelled" if (st == "cancelled" or self.cancel_ev.is_set()) else ("ok" if st == "done:4" else ("retry" if (attempt == 0 and (st != "fault" or self._recover_disconnect(f"resuming {zname}", profile="transit"))) else "fault"))
 
     def _resume_to_waypoint(self, tx: float, ty: float, tyaw: float, zname: str, tracker, vacuum: bool, brush: bool, restore_profile: str = "clean") -> str:
         """Transit in motors-off transit profile back to the paused zone waypoint after recharging."""
@@ -474,13 +489,11 @@ class MissionHelpersMixin:
     def _clear_ephemeral_live_env(self):
         """Clear any ephemeral live map state so runs never inherit prior-run overlays."""
         try:
-            if self.mgr.is_running():
-                self.mgr.call_driver("POST", "/internal/live_env/reset", {}, timeout=5.0)
+            self.mgr.call_driver("POST", "/internal/live_env/reset", {}, timeout=5.0) if self.mgr.is_running() else None
         except Exception:
             pass
         for p in (LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML):
             try:
-                if os.path.exists(p):
-                    os.remove(p)
+                os.remove(p) if os.path.exists(p) else None
             except Exception:
                 pass

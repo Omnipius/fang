@@ -155,20 +155,8 @@ class LiveEnvScanMixin:
             self._apply_free_clear_rays(tx_s, ty_s, extra_clear[0], extra_clear[1], extra_clear[2], ox, oy, inv_res, h, w)
 
     def _apply_wall_alcove_decay(self, tx_s: float, ty_s: float, steps: np.ndarray, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray, hit_backs_alcove: np.ndarray, ox: float, oy: float, inv_res: float, h: int, w: int):
-        wall_clr, occ_st = getattr(self, "_env_wall_clearable", None), getattr(self, "_env_occ_structural", None)
-        if wall_clr is None or occ_st is None:
-            return
-        for r_min, margin, is_occ in ((0.42, 0.20, True), (0.30, 0.08, False)):
-            sel = (rs >= r_min) & (rs <= 2.20) & hit_backs_alcove
-            if not np.any(sel):
-                continue
-            fr_u, fc_u = self._ray_cells_inb(tx_s, ty_s, steps, cs[sel], ss[sel], steps[None, :] <= (rs[sel, None] - margin), ox, oy, inv_res, h, w)
-            if fr_u is None:
-                continue
-            occ_match = occ_st[fr_u, fc_u] if is_occ else (~occ_st[fr_u, fc_u])
-            keep = wall_clr[fr_u, fc_u] & occ_match & (self._env_log_odds[fr_u, fc_u] <= 0.0)
-            if np.any(keep):
-                self._env_log_odds[fr_u[keep], fc_u[keep]] -= 0.30
+        # Static structural walls are never cleared via LIDAR penetration.
+        return
 
     def _nav2_live_sync_due(self, now_m: float, last_sync: float) -> bool:
         return (
@@ -202,18 +190,21 @@ class LiveEnvScanMixin:
         min_diff = area_cells_for_m2(0.015, res_m, min_cells=6)
         want_save = (diff_n >= min_diff) or (force_save and diff_n >= 1)
         if want_save:
+            prev_add, prev_clr = self._env_added_mask, getattr(self, "_env_cleared_mask", None)
             self._env_added_mask, self._env_cleared_mask = new_added, new_cleared
+            try:
+                self._persist_live_env_unlocked(smap)
+            except Exception as exc:
+                self._env_added_mask, self._env_cleared_mask = prev_add, prev_clr
+                self.get_logger().warning(f"Live env save failed: {exc}")
+                return False
             self._live_env_added_cells, self._live_env_cleared_cells = int(np.sum(new_added)), int(np.sum(new_cleared))
             self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
             self._env_last_save_ts = now_m
-            try:
-                self._persist_live_env_unlocked(smap)
-                if force_save or (now_m - last_sync) >= 15.0:
-                    self._env_last_nav2_sync_ts = now_m
-                    self._sync_nav2_live_map_async(self._env_yaml_path())
-                self.get_logger().info(f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: +{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells")
-            except Exception as exc:
-                self.get_logger().warning(f"Live env save failed: {exc}")
+            if force_save or (now_m - last_sync) >= 15.0:
+                self._env_last_nav2_sync_ts = now_m
+                self._sync_nav2_live_map_async(self._env_yaml_path())
+            self.get_logger().info(f"[LIVE_ENV] Updated live furniture map v{self._live_env_version}: +{self._live_env_added_cells} occ / -{self._live_env_cleared_cells} cleared cells")
             return True
         if self._nav2_live_sync_due(now_m, last_sync):
             self._env_last_nav2_sync_ts = now_m
@@ -362,7 +353,6 @@ class LiveEnvScanMixin:
 
     def _commit_bumper_stamp_unlocked(self, smap: dict, free: np.ndarray, struct_mask: np.ndarray, log_prefix: str) -> bool:
         self._env_dirty = True
-        self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
         self._live_plan_map_ver = -1
         if getattr(self, "_env_interior_clearable", None) is not None:
             new_added, new_cleared = self._compute_live_env_masks(free)
@@ -372,19 +362,23 @@ class LiveEnvScanMixin:
         changed_clr = new_cleared is not None and (self._env_cleared_mask is None or int(np.sum(new_cleared != self._env_cleared_mask)) >= 1)
         if not (changed_add or changed_clr):
             return False
+        prev_add, prev_clr = self._env_added_mask, getattr(self, "_env_cleared_mask", None)
         self._env_added_mask = new_added
-        self._live_env_added_cells = int(np.sum(new_added))
         if new_cleared is not None:
             self._env_cleared_mask = new_cleared
-            self._live_env_cleared_cells = int(np.sum(new_cleared))
-        self._env_last_save_ts = time.monotonic()
         try:
             self._persist_live_env_unlocked(smap)
-            self.get_logger().info(f"{log_prefix} v{self._live_env_version}: +{self._live_env_added_cells} occ cells")
-            return True
         except Exception as exc:
+            self._env_added_mask, self._env_cleared_mask = prev_add, prev_clr
             self.get_logger().warning(f"Live env bumper save failed: {exc}")
             return False
+        self._live_env_added_cells = int(np.sum(new_added))
+        if new_cleared is not None:
+            self._live_env_cleared_cells = int(np.sum(new_cleared))
+        self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
+        self._env_last_save_ts = time.monotonic()
+        self.get_logger().info(f"{log_prefix} v{self._live_env_version}: +{self._live_env_added_cells} occ cells")
+        return True
 
     def _stamp_live_env_obstacle(self, pts: list) -> bool:
         """Stamp confirmed recurring bumper obstacle points into the live furniture overlay."""
@@ -443,6 +437,7 @@ class LiveEnvScanMixin:
             static_hit_counts=getattr(self, "_env_static_hit_counts", None),
             lidar_pgm=(lidar_pgm if os.path.exists(lidar_pgm) else None),
             open_floor_free=open_floor_free,
+            locked_islands=getattr(self, "_env_locked_islands", None),
         )
         res["sensor_features"] = self._commit_sensor_features_unlocked(map_pgm, base_smap)
         return res
@@ -483,6 +478,9 @@ class LiveEnvScanMixin:
             self._env_log_odds = self._env_added_mask = self._env_cleared_mask = self._env_reconciled_arr = self._env_shifted_occ = None
             self._env_bumper_pinned = self._env_leg_cleared_mask = self._env_static_hit_counts = self._env_close_hit_counts = self._env_free_ray_counts = self._env_struct_dist_map = None
             self._known_legs_cache_key = self._env_base_smap = self._env_furniture_islands = None
+            mu = self._get_lidar_locks_mu() if hasattr(self, "_get_lidar_locks_mu") else nullcontext()
+            with mu:
+                self._env_locked_islands, self._env_lock_candidates, self._lidar_locked_cache = {}, {}, (None, None)
             self._env_shifted_islands, self._env_removed_islands, self._confirmed_obstacles, self._recent_tap_log = [], [], [], []
             self._session_overhang_obs, self._session_ir_bias_obs, self._session_passthrough_obs, self._session_clean_poses = [], [], [], []
             self._env_last_reconcile_sig, self._env_last_reconcile_ts = None, 0.0

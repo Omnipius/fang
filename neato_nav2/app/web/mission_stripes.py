@@ -7,11 +7,21 @@ import math
 import time
 
 from diagnostics import summarize_run_motion
-from live_replan import filter_uncleaned_stripes, zone_has_newly_opened_floor
+from live_replan import ENV_SIG_UNAVAILABLE, filter_uncleaned_stripes, zone_has_newly_opened_floor
 from web.config import ADDON_VERSION, LIVE_ENV_PGM, MAP_PGM
 from web.mission_eco import pause_motors_for_replan
 from web.mission_phases import _line_start_for_wp
 from web.replan_guard import ReplanGuard
+from web.transit_replan import try_local_fl_replan, try_local_stripe_replan, zone_needs_live_replan
+
+
+def _is_first_try(ctx: dict) -> bool:
+    return ctx["rec_tries"] == 0 and not ctx.get("snag_tries")
+
+
+def _cur_xy(cur: dict, wp: dict) -> tuple:
+    cp = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
+    return float(cp[0]), float(cp[1])
 
 
 def _zone_plan_env_ver(rs: dict, z_idx: int) -> int:
@@ -62,17 +72,21 @@ class MissionStripesMixin:
         return (False, (float(wps[0]["x"]), float(wps[0]["y"]))) if opened else (None, None)
 
     def _maybe_replan_fl_step(self, rs: dict, fctx: dict, fl: list, w_idx: int, cur: dict, zid: str, zname: str, z_idx: int, zone_poly):
-        cur_env = int(cur.get("live_env_version") or 0)
-        guard = fctx["guard"]
+        cur_env, guard = int(cur.get("live_env_version") or 0), fctx["guard"]
         if fl[w_idx].get("action", "drive") != "drive" or not guard.has_new_env(cur_env):
             return None, None
-        cp = cur.get("amcl") or cur.get("odom") or [fl[w_idx]["x"], fl[w_idx]["y"], 0.0]
-        pose_xy = (float(cp[0]), float(cp[1]))
+        needed, sig = zone_needs_live_replan(rs["zone_plans"][z_idx], cur_env, guard.plan_env_ver, MAP_PGM, LIVE_ENV_PGM, getattr(self.mgr, "meta", None))
+        if not needed:
+            guard.plan_env_ver = cur_env
+            return None, None
+        pose_xy = _cur_xy(cur, fl[w_idx])
         blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, fl[w_idx : w_idx + 8], 0.10, zone_poly, rs.get("tracker"))
-        if blocked is None:
+        if blocked is None or try_local_fl_replan(self, rs, fl, w_idx, fctx["fl_idx"], z_idx, zone_poly, pose_xy, blocked=blocked, cur_env=cur_env, guard=guard, target_xy=target_xy, active_floops=fctx.get("floops")):
             return None, None
         pause_motors_for_replan(self, rs)
-        new_fl, new_st, _new_ver = self._maybe_replan_furniture_live(zid, zname, cur_env, guard.plan_env_ver, pose_xy, rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
+        new_fl, new_st, _ = self._maybe_replan_furniture_live(zid, zname, cur_env, guard.plan_env_ver, pose_xy, rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
+        if new_fl is not None and sig != ENV_SIG_UNAVAILABLE:
+            rs["zone_plans"][z_idx]["_planned_env_sig"] = sig
         guard.record_result(cur_env, pose_xy, target_xy, accepted=(new_fl is not None), blocked=blocked)
         if new_fl is None:
             return None, None
@@ -98,7 +112,7 @@ class MissionStripesMixin:
             self._end_segment_record(rs["room_metrics"])
 
     def _run_one_furniture_loop(self, rs: dict, fctx: dict, floops: list, stripes: list, zid: str, zname: str, z_idx: int, zone_poly):
-        fl = floops[fctx["fl_idx"]]
+        fl, fctx["floops"] = floops[fctx["fl_idx"]], floops
         w_idx = 0
         while w_idx < len(fl):
             if self.cancel_ev.is_set():
@@ -107,6 +121,10 @@ class MissionStripesMixin:
             ok, did_rc, cur = self._check_recharge_and_resume(rs, cur, fl[w_idx], zname, "edge", f"{zname}_furniture", "edge")
             if not ok:
                 return floops, stripes, False
+            if not cur.get("engaged"):
+                if not self._recover_disconnect(f"edging {zname} furniture", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
+                    return floops, stripes, self._abort(rs, "fault", f"Robot offline / disconnected edging {zname} furniture", capture_snap=True)
+                cur = self.mgr.get_live_state(force=True)["status"]
             new_fl, new_st = self._maybe_replan_fl_step(rs, fctx, fl, w_idx, cur, zid, zname, z_idx, zone_poly)
             if new_fl is not None:
                 return new_fl, new_st, True
@@ -208,24 +226,29 @@ class MissionStripesMixin:
         return True
 
     def _maybe_stripe_replan(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly, cur: dict):
-        wp = stripes[ctx["idx"]]
-        cur_env = int(cur.get("live_env_version") or 0)
-        guard = ctx["guard"]
+        wp, cur_env, guard = stripes[ctx["idx"]], int(cur.get("live_env_version") or 0), ctx["guard"]
         if not self._stripe_replan_due(wp, cur_env, guard):
             return None
-        cp = cur.get("amcl") or cur.get("odom") or [wp["x"], wp["y"], 0.0]
-        pose_xy = (float(cp[0]), float(cp[1]))
-        la_wps = _stripe_lookahead_wps(stripes, ctx["idx"], max_wps=6)
-        blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, la_wps, 0.18, zone_poly, rs.get("tracker"))
+        needed, sig = zone_needs_live_replan(rs["zone_plans"][z_idx], cur_env, guard.plan_env_ver, MAP_PGM, LIVE_ENV_PGM, getattr(self.mgr, "meta", None))
+        if not needed:
+            guard.plan_env_ver = cur_env
+            return None
+        pose_xy = _cur_xy(cur, wp)
+        blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, _stripe_lookahead_wps(stripes, ctx["idx"], max_wps=6), 0.18, zone_poly, rs.get("tracker"))
         if blocked is None:
             return None
+        patched = try_local_stripe_replan(self, rs, ctx, stripes, z_idx, zone_poly, pose_xy, cur_env, blocked, sig, guard, target_xy)
+        return patched if patched is not None else self._full_stripe_replan(rs, ctx, stripes, zid, zname, z_idx, pose_xy, cur_env, blocked, sig, guard, target_xy)
+
+    def _full_stripe_replan(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, pose_xy: tuple, cur_env: int, blocked: bool, sig, guard, target_xy: tuple):
         pause_motors_for_replan(self, rs)
-        rem_st, new_fl, _new_ver = self._maybe_replan_stripes_live(
-            zid, zname, cur_env, guard.plan_env_ver, pose_xy,
-            rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"],
+        rem_st, new_fl, _ = self._maybe_replan_stripes_live(
+            zid, zname, cur_env, guard.plan_env_ver, pose_xy, rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"],
             filter_floops_fn=guard.filter_new_extra_loops,
             reject_fn=lambda rs_l, nf_l: self._reject_empty_proactive_replan(blocked, rs_l, nf_l, stripes, ctx["idx"], rs["tracker"], pose_xy, zname),
         )
+        if rem_st is not None and sig != ENV_SIG_UNAVAILABLE:
+            rs["zone_plans"][z_idx]["_planned_env_sig"] = sig
         guard.record_result(cur_env, pose_xy, target_xy, accepted=(rem_st is not None), blocked=blocked)
         if rem_st is None:
             return None
@@ -239,7 +262,7 @@ class MissionStripesMixin:
         if not self._motors_desired_on and not rs["tracker"].is_segment_cleaned(float(cp[0]), float(cp[1]), wp["x"], wp["y"]):
             self._set_clean_motors(True, rs["vacuum"], rs["brush"], reason=f"clean {zname}", force=(z_idx == 0 and ctx["idx"] == 0))
         self._check_rearm_clean_motors(cur, rs["vacuum"], rs["brush"], at_wp_start=True)
-        if ctx["rec_tries"] == 0:
+        if _is_first_try(ctx):
             rs["step_done"] += 1
         with self.lock:
             self.wp_index, self.active_phase, self.phase_wp_seq = rs["step_done"], "stripe", ctx["idx"]
@@ -260,7 +283,7 @@ class MissionStripesMixin:
         seg_yaw = math.atan2(float(wp["y"]) - float(line_s[1]), float(wp["x"]) - float(line_s[0])) if (is_stripe_drive and math.hypot(float(wp["x"]) - float(line_s[0]), float(wp["y"]) - float(line_s[1])) >= 0.05) else None
         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s, via_points=via, mid_goal=mid_goal)
         st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), chain_wps=chain_wps, early_clean_ok=is_stripe_drive, goal_yaw=seg_yaw)
-        if st in ("done:4", "cancelled", "fault") or line_s is None:
+        if st in ("done:4", "cancelled", "fault", "brush_snag") or line_s is None:
             return st
         if self._stripe_wp_cleaned_near(rs["tracker"], wp, 0.22, 0.88):
             self.mgr.get_logger().info(f"[STRIPE_ALREADY_CLEANED] Skipping retry for {zname} stripe {idx + 1} (area already covered)")
@@ -291,17 +314,17 @@ class MissionStripesMixin:
         if wp.get("action") == "rotate":
             return self._exec_stripe_rotate(rs, ctx, wp, zname)
         if self._waypoint_blocked_by_live_env(wp, clearance_m=0.18):
-            ctx["rec_tries"], ctx["idx"] = 0, idx + 1
+            ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, idx + 1
             return True
         t_idx, via, _ = self._chain_straight_drive_run(stripes, idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.18))
         tw = stripes[t_idx]
-        if t_idx > idx and ctx["rec_tries"] == 0:
+        if t_idx > idx and _is_first_try(ctx):
             rs["step_done"] += t_idx - idx
             with self.lock:
                 self.wp_index, self.message = rs["step_done"], f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
         if self._short_stripe_stub_cleaned(cur, tw, rs["tracker"]):
             self.mgr.get_logger().info(f"[STRIPE_SKIP_CLEANED] Skipping short already-cleaned stub in {zname} ({idx + 1}..{t_idx + 1})")
-            ctx["rec_tries"], ctx["idx"] = 0, t_idx + 1
+            ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, t_idx + 1
             return True
         line_s = None if (did_rc or idx == 0) else (stripes[idx - 1]["x"], stripes[idx - 1]["y"])
         sd = math.hypot(tw["x"] - line_s[0], tw["y"] - line_s[1]) if line_s else 2.0
@@ -321,13 +344,17 @@ class MissionStripesMixin:
                 return True
             rs["fault_snapshot"] = pre_snap
             return self._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
-        ctx["rec_tries"], ctx["idx"] = 0, ctx["idx"] + 1
+        ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, ctx["idx"] + 1
         return True
 
     def _handle_stripe_result(self, rs: dict, ctx: dict, st: str, total_len: int, zname: str, next_idx: int = None) -> bool:
         adv = next_idx if next_idx is not None else (ctx["idx"] + 1)
         if st == "done:4":
-            ctx.update({"consec_fail": 0, "rec_tries": 0, "idx": min(adv, total_len)})
+            ctx.update({"consec_fail": 0, "rec_tries": 0, "snag_tries": 0, "idx": min(adv, total_len)})
+            return True
+        if st == "brush_snag" and int(ctx.get("snag_tries", 0)) < 1:
+            ctx["snag_tries"] = int(ctx.get("snag_tries", 0)) + 1
+            self.mgr.get_logger().warning(f"[BRUSH_STALL] Retrying {zname} stripe {ctx['idx'] + 1} with brush suppressed (vacuum ON)")
             return True
         if st == "cancelled":
             return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
@@ -340,7 +367,7 @@ class MissionStripesMixin:
                 return True
             rs["fault_snapshot"] = pre_snap
             return self._abort(rs, "fault", f"Robot offline / disconnected during {zname}")
-        ctx["rec_tries"], ctx["consec_fail"] = 0, ctx["consec_fail"] + 1
+        ctx["rec_tries"], ctx["snag_tries"], ctx["consec_fail"] = 0, 0, ctx["consec_fail"] + 1
         self.mgr.get_logger().warning(f"Skipping {zname} stripe {ctx['idx'] + 1} ({st}, consec={ctx['consec_fail']})")
         ctx["idx"] = min(adv, total_len)
         return True

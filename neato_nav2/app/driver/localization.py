@@ -11,6 +11,7 @@ from driver.loc_guards import (
     confirm_pending_recovery,
     drift_guard_tier2_metrics_ok,
     is_local_clutter_only,
+    live_env_scan_trusted,
     reject_excessive_recovery_jump,
 )
 
@@ -83,19 +84,23 @@ class LocalizationMixin:
         self._maybe_update_env_after_fix(res, smap, ranges, cur_pose, scan_seq=scan_seq)
         return res
 
+    def _live_env_gate_ok(self, smap, ranges, ux: float, uy: float, uyaw: float, uerr: float, u_trim: float, u_inlier: float, abs_vth: float, now_c: float, lx_off: float, ly_off: float) -> bool:
+        rbf = 0.0
+        if 0.038 <= uerr < 0.060 and hasattr(self, "_extract_chamfer_pts"):
+            pts_le = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
+            if pts_le is not None:
+                rbf = self._chamfer_ray_blocked_frac(smap, pts_le[0], pts_le[1], ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off)
+        self._last_chamfer_trim_err, self._last_chamfer_snapshot = u_trim, (now_c, uerr, u_trim, u_inlier, rbf)
+        return live_env_scan_trusted(uerr, u_trim, u_inlier, abs_vth=abs_vth, drift_streak=int(getattr(self, "_high_err_streak", 0) or 0), since_bump_s=now_c - float(getattr(self, "_last_bump_ts", 0.0) or 0.0), ray_blocked_frac=rbf)
+
     def _maybe_update_env_after_fix(self, res: dict, smap: dict, ranges: list, cur_pose: tuple, scan_seq=None):
-        if res.get("accept"):
-            ux, uy, uyaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
-            uerr, u_inlier = float(res.get("best_err", 9.9)), float(res.get("best_inlier", 1.0))
-            u_trim = float(res.get("best_trim_err", uerr))
-        else:
-            ux, uy, uyaw = cur_pose
-            uerr, u_inlier = float(res.get("cur_err", 9.9)), float(res.get("cur_inlier", 1.0))
-            u_trim = float(res.get("cur_trim_err", uerr))
+        ux, uy, uyaw, uerr, u_trim, u_inlier = self._extract_env_pose_stats(res, *cur_pose)
         self._last_chamfer_inlier = u_inlier
-        if uerr < 0.085 or (u_trim < 0.055 and u_inlier >= 0.42):
-            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq, allow_persist=False)
-            self._maybe_integrate_remap_2cm(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+        lx_off, ly_off = self._laser_offset()
+        if self._live_env_gate_ok(smap, ranges, ux, uy, uyaw, uerr, u_trim, u_inlier, abs(float(getattr(self, "vth", 0.0) or 0.0)), time.monotonic(), lx_off, ly_off):
+            nav_smap = (self._load_static_map() if hasattr(self, "_load_static_map") else None) or smap
+            self._update_live_env_from_scan(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq, allow_persist=False)
+            self._maybe_integrate_remap_2cm(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
 
     def _maybe_integrate_remap_2cm(self, smap: dict, ranges: list, ux: float, uy: float, uyaw: float, scan_seq=None):
         builder = getattr(self, "_remap_2cm", None)
@@ -327,11 +332,10 @@ class LocalizationMixin:
             self.get_logger().warning(f"[REAR_IMPACT] Sudden odom-vs-LIDAR mismatch while backing (dpos={dpos:.2f}m, dyaw={dyaw:.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels & marked rear obstacle")
 
     def _handle_guard_accepted(self, cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c):
-        self._high_err_streak = 0
         tier = int(res.get("tier", 1))
         nx, ny, nyaw, skip = self._resolve_guard_step(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c)
         if not skip:
-            self._drift_fix_needed = False
+            self._high_err_streak, self._drift_fix_needed = 0, False
             self._set_map_pose(nx, ny, nyaw, ox=ox, oy=oy, oth=oth, reproject_scan=True, is_pose_fix=True)
         elif float(res.get("cur_err", 0.0)) < 0.22:
             self._drift_fix_needed = False
@@ -345,6 +349,7 @@ class LocalizationMixin:
                 self.get_logger().warning(f"[LOC_RECOVER] tier={tier} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
         elif not skip and (res["dpos"] >= 0.06 or abs(res["dyaw_deg"]) >= 4.0):
             self.get_logger().info(f"[LOC_TRACK] err={res['cur_err']:.3f}->{res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
+        return skip
 
     def _log_drift_guard_state(self, streak: int, cur_err: float, cur_trim: float, pending_rec_active: bool):
         if (streak >= 6 or (pending_rec_active and streak >= 4)) and cur_trim >= 0.12:
@@ -386,15 +391,11 @@ class LocalizationMixin:
             return
         ux, uy, uyaw, uerr, u_trim, u_inlier = self._extract_env_pose_stats(res, cur_x, cur_y, cur_yaw)
         self._last_chamfer_inlier = u_inlier
-        ok = (uerr < 0.050) or (uerr < 0.080 and u_trim < 0.042 and u_inlier >= 0.55)
-        if ok and uerr >= 0.050:
-            pts_le = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
-            if pts_le is not None and self._chamfer_ray_blocked_frac(smap, pts_le[0], pts_le[1], ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off) > 0.22:
-                ok = False
-        if ok:
+        if self._live_env_gate_ok(smap, ranges, ux, uy, uyaw, uerr, u_trim, u_inlier, max(abs_vth, abs(float(getattr(self, "vth", 0.0) or 0.0))), now_c, lx_off, ly_off):
             self._last_live_env_ts = now_c
-            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
-            self._maybe_integrate_remap_2cm(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+            nav_smap = (self._load_static_map() if hasattr(self, "_load_static_map") else None) or smap
+            self._update_live_env_from_scan(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+            self._maybe_integrate_remap_2cm(nav_smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
 
     def _guard_skip_stationary(self, ox: float, oy: float, oth: float, is_stationary: bool, now_c: float) -> bool:
         last_odom = getattr(self, "_last_chamfer_odom", None)
@@ -427,6 +428,14 @@ class LocalizationMixin:
     def _guard_load_map(self):
         return self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
 
+    def _apply_guard_result(self, smap, ranges, cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, pending_rec, abs_vth, lx_off, ly_off, now_c, scan_seq):
+        self._last_chamfer_err = float(res["best_err"]) if res.get("accept") else float(res.get("cur_err", 9.9))
+        if not res.get("accept") and float(res.get("cur_err", 9.9)) >= 0.060:
+            self._last_chamfer_snapshot = None
+        skip_env = bool(self._handle_guard_accepted(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c)) if res.get("accept") else bool(self._update_drift_streak(res, pending_rec))
+        if not skip_env:
+            self._maybe_guard_update_live_env(smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c, scan_seq=scan_seq)
+
     def _run_chamfer_guard_once(self, item, now_c: float):
         ranges, ox, oy, oth, abs_vth, valid, scan_seq = item[:7]
         if self._guard_scan_too_fast(abs_vth, valid):
@@ -441,19 +450,15 @@ class LocalizationMixin:
             cur_x, cur_y, cur_yaw = self._pose_from_scan_odom((ox, oy, oth))
             pending_rec, allow_rec, allow_global = self._guard_recovery_flags(abs_vth, is_stationary, now_c)
             lx_off, ly_off = self._laser_offset()
-            aux = self._build_chamfer_aux(scan_seq=scan_seq)
             res = self._chamfer_track_step(
                 smap, ranges, cur_x, cur_y, cur_yaw,
                 allow_wide=allow_rec, allow_full_yaw=is_stationary,
                 laser_x=lx_off, laser_y=ly_off, allow_global=allow_global,
-                aux=aux, **self._chamfer_deskew_kwargs(),
+                aux=self._build_chamfer_aux(scan_seq=scan_seq), **self._chamfer_deskew_kwargs(),
             )
             self._last_localized_scan_seq, self._last_chamfer_run_ts, self._last_chamfer_odom = scan_seq, time.monotonic(), (ox, oy, oth)
-            if not res.get("ok"):
-                return
-            self._last_chamfer_err = float(res["best_err"]) if res.get("accept") else float(res.get("cur_err", 9.9))
-            self._handle_guard_accepted(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c) if res.get("accept") else self._update_drift_streak(res, pending_rec)
-            self._maybe_guard_update_live_env(smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c, scan_seq=scan_seq)
+            if res.get("ok"):
+                self._apply_guard_result(smap, ranges, cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, pending_rec, abs_vth, lx_off, ly_off, now_c, scan_seq)
 
     def _maybe_feed_mapping_scan(self, item):
         if item and getattr(self, "mode", "") == "mapping" and getattr(self, "_remap_2cm", None) is not None:

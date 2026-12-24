@@ -9,6 +9,11 @@ import math
 import numpy as np
 from PIL import Image, ImageDraw
 
+try:
+    from scipy import ndimage as _ndi
+except ImportError:
+    _ndi = None
+
 from grid_ops import (
     box_erosion as _box_erosion,
     dilate_8 as _dilate8,
@@ -57,8 +62,13 @@ def _keep_reachable_component(mask: np.ndarray, start_rc: tuple) -> np.ndarray:
         return mask.copy()
     sr, sc = int(round(start_rc[0])), int(round(start_rc[1]))
     best_i = int(np.argmin((rows - sr) ** 2 + (cols - sc) ** 2))
-    visited = np.zeros_like(mask, dtype=bool)
-    _bfs_4conn_mask(mask, visited, int(rows[best_i]), int(cols[best_i]))
+    r0, c0 = int(rows[best_i]), int(cols[best_i])
+    if _ndi is not None:
+        labels, _ = _ndi.label(mask)
+        visited = labels == int(labels[r0, c0])
+    else:
+        visited = np.zeros_like(mask, dtype=bool)
+        _bfs_4conn_mask(mask, visited, r0, c0)
     if int(np.count_nonzero(visited)) >= 0.45 * int(np.count_nonzero(mask)):
         return visited
     return mask.copy()
@@ -290,6 +300,15 @@ def _solidify_live_obstacles(obs_mask: np.ndarray, max_hole_cells: int = 700, cl
         return obs_mask
     steps = max(1, int(close_steps))
     shell = _dilate8(obs_mask, steps=steps)
+    if _ndi is not None:
+        labels, _ = _ndi.label(~shell)
+        border = np.unique(np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]]))
+        counts = np.bincount(labels.ravel())
+        fill_mask = counts <= max_hole_cells
+        fill_mask[0] = False
+        fill_mask[border] = False
+        filled = shell | fill_mask[labels]
+        return obs_mask | _erode8(filled, steps=steps)
     filled = shell.copy()
     vis = shell.copy()
     _flood_bg_from_border(vis)
