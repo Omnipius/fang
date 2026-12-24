@@ -203,6 +203,24 @@ class WebRoutesAndMissionTests(unittest.TestCase):
         self.assertIsNotNone(re.search(r'static/app\.js\?v=[^"&]+-[0-9a-f]{8}"', rendered))
         self.assertIsNotNone(re.search(r'static/styles\.css\?v=[^"&]+-[0-9a-f]{8}"', rendered))
 
+    def test_register_all_web_routes_smoke(self):
+        from web import routes_map, routes_zones
+        routes = []
+        router = types.SimpleNamespace(
+            add_get=lambda p, h: routes.append(("GET", p, h)),
+            add_post=lambda p, h: routes.append(("POST", p, h)),
+            add_delete=lambda p, h: routes.append(("DELETE", p, h)),
+            add_static=lambda p, d: routes.append(("STATIC", p, d)),
+        )
+        app = types.SimpleNamespace(router=router, on_response_prepare=[])
+        mgr, mission, cal = types.SimpleNamespace(), types.SimpleNamespace(), types.SimpleNamespace(get_status=lambda: {})
+        routes_control.register_control_routes(app, mgr, mission, cal)
+        routes_map.register_map_routes(app, mgr, mission)
+        routes_zones.register_zone_routes(app, mgr, mission)
+        self.assertGreaterEqual(len(routes), 20)
+        for _m, _p, h in routes:
+            self.assertIsNotNone(h)
+
 
 if __name__ == "__main__":
     unittest.main()

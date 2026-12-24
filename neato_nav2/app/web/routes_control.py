@@ -272,9 +272,6 @@ def _register_motor_and_diag_routes(app, mgr, mission, calibrator):
     app.router.add_get("/api/diagnostics/runs/{id}", h_diag_run)
     app.router.add_post("/api/error/clear", lambda _: _json_bg(mgr.clear_error))
     app.router.add_get("/api/calibration", lambda _: _json_bg(calibrator.get_status))
-    app.router.add_post("/api/calibration/step", h_calib_step)
-    app.router.add_post("/api/calibration/apply", h_calib_apply)
-    app.router.add_post("/api/calibration/reset", h_calib_reset)
     _register_auto_cal_routes(app, mgr)
 
 

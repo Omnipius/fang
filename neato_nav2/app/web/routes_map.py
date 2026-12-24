@@ -37,7 +37,7 @@ from web.map_render import (  # noqa: F401
     _render_ir_layer_png,
     _render_static_map_png as _render_static_map_png_impl,
 )
-from web.routes_control import run_bg
+from web.routes_control import _json_bg, run_bg
 
 
 def _render_static_map_png(
