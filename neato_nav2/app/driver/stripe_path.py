@@ -217,6 +217,22 @@ class StripePathMixin:
                 best_d2, best_i, best_proj = d2, i, (px, py)
         return [best_proj] + [(float(p[0]), float(p[1])) for p in pts[best_i + 1 :]]
 
+    @staticmethod
+    def _sample_corridor_seg(a: tuple, b: tuple, sa: float, sb: float, s_end: float) -> list:
+        seg_l = sb - sa
+        if seg_l < 1e-6 or sb < 0.20 or sa > s_end:
+            return []
+        ax, ay, bx, by = a[0], a[1], b[0], b[1]
+        ux, uy = (bx - ax) / seg_l, (by - ay) / seg_l
+        n_sub = max(1, int(math.ceil(seg_l / 0.10)))
+        out = []
+        for k in range(n_sub + 1):
+            frac = k / float(n_sub)
+            s_val = sa + frac * seg_l
+            if 0.20 <= s_val <= s_end:
+                out.append((ax + frac * (bx - ax), ay + frac * (by - ay), s_val, ux, uy))
+        return out
+
     @classmethod
     def _sample_ahead_corridor(cls, pts: list, rx: float, ry: float, lookahead_m: float) -> list:
         rem_poly = cls._closest_poly_projection(pts, rx, ry)
@@ -227,14 +243,8 @@ class StripePathMixin:
         if s_end < 0.20:
             return []
         samples = []
-        for idx_seg, ((ax, ay), (bx, by)) in enumerate(zip(rem_poly[:-1], rem_poly[1:])):
-            sa, sb = cum_s[idx_seg], cum_s[idx_seg + 1]
-            seg_l = sb - sa
-            if seg_l < 1e-6 or sb < 0.20 or sa > s_end:
-                continue
-            ux, uy = (bx - ax) / seg_l, (by - ay) / seg_l
-            n_sub = max(1, int(math.ceil(seg_l / 0.10)))
-            samples.extend((ax + (k / float(n_sub)) * (bx - ax), ay + (k / float(n_sub)) * (by - ay), sa + (k / float(n_sub)) * seg_l, ux, uy) for k in range(n_sub + 1) if 0.20 <= sa + (k / float(n_sub)) * seg_l <= s_end)
+        for idx_seg, (a, b) in enumerate(zip(rem_poly[:-1], rem_poly[1:])):
+            samples.extend(cls._sample_corridor_seg(a, b, cum_s[idx_seg], cum_s[idx_seg + 1], s_end))
         return samples
 
     @staticmethod

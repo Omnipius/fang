@@ -125,6 +125,10 @@ def _ghost_run_scores(occ_v, free_v, ext_v, vis_v, rs: list, c: int, wdir: int, 
     return thin, slit_rs, room
 
 
+def _ghost_thresh_ok(thin: float, slit_rs: list, n_rs: int, room: float) -> bool:
+    return thin >= 0.68 and (len(slit_rs) / float(n_rs)) >= 0.80 and room >= 0.75
+
+
 def _ghost_run_ok(occ_v, free_v, ext_v, vis_v, r0: int, r1: int, c: int, wdir: int, params: tuple, min_hits: int) -> list:
     rs = [r for r in range(r0, r1 + 1) if occ_v[r, c]]
     if len(rs) < min_hits or (len(rs) / float(r1 - r0 + 1)) < 0.65:
@@ -132,8 +136,7 @@ def _ghost_run_ok(occ_v, free_v, ext_v, vis_v, r0: int, r1: int, c: int, wdir: i
     if _has_wide_return_end(occ_v, ext_v, r0, r1, c, wdir, params[1]):
         return []
     thin, slit_rs, room = _ghost_run_scores(occ_v, free_v, ext_v, vis_v, rs, c, wdir, params)
-    ok = thin >= 0.68 and (len(slit_rs) / float(len(rs))) >= 0.80 and room >= 0.75
-    return slit_rs if ok else []
+    return slit_rs if _ghost_thresh_ok(thin, slit_rs, len(rs), room) else []
 
 
 def _prune_ghost_axis(occ_v, free_v, ext_v, vis_v, res: float) -> np.ndarray:

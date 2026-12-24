@@ -132,6 +132,12 @@ def _try_coarse_dist(mask: np.ndarray, start_rc: tuple, bound_box, targets, r_f:
     return None
 
 
+def _shift_box_targets(targets, r_lo: int, r_hi: int, c_lo: int, c_hi: int):
+    if not targets:
+        return None
+    return {(tr - r_lo, tc - c_lo) for tr, tc in targets if r_lo <= tr <= r_hi and c_lo <= tc <= c_hi}
+
+
 def _dijkstra_dist_map(
     mask: np.ndarray,
     start_rc: tuple,
@@ -151,7 +157,7 @@ def _dijkstra_dist_map(
         return dist
     r_lo, r_hi, c_lo, c_hi = bound_box if bound_box is not None else (0, h - 1, 0, w - 1)
     r_lo, r_hi, c_lo, c_hi = max(0, min(r_lo, s[0])), min(h - 1, max(r_hi, s[0])), max(0, min(c_lo, s[1])), min(w - 1, max(c_hi, s[1]))
-    loc_t = {(tr - r_lo, tc - c_lo) for tr, tc in targets if r_lo <= tr <= r_hi and c_lo <= tc <= c_hi} if targets else None
+    loc_t = _shift_box_targets(targets, r_lo, r_hi, c_lo, c_hi)
     dist[r_lo : r_hi + 1, c_lo : c_hi + 1] = _flat_dijkstra_8(mask[r_lo : r_hi + 1, c_lo : c_hi + 1], [(0.0, s[0] - r_lo, s[1] - c_lo)], targets=loc_t)
     return dist
 

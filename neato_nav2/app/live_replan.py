@@ -94,23 +94,25 @@ def _greedy_order_sequences(seqs: list, cur_xy: tuple) -> list:
     return ordered
 
 
+def _keep_uncleaned_floop(fl: list, tracker, cur_xy: tuple, cleaned_thresh: float):
+    drives = [w for w in fl if w.get("action", "drive") == "drive"]
+    if not drives:
+        return None
+    frac = segment_cleaned_fraction(drives, tracker)
+    if frac >= cleaned_thresh:
+        return None
+    if tracker is not None and frac > 0.10:
+        return _rotate_loop_to_nearest_uncleaned(fl, tracker, cur_xy)
+    return fl
+
+
 def filter_uncleaned_furniture_loops(
     floops: list, tracker, cur_xy: tuple, cleaned_thresh: float = 0.70
 ) -> list:
     """Keep uncleaned furniture loops, rotate partially cleaned closed loops, order nearest-first."""
     if not floops:
         return []
-    kept = []
-    for fl in floops:
-        drives = [w for w in fl if w.get("action", "drive") == "drive"]
-        if not drives:
-            continue
-        frac = segment_cleaned_fraction(drives, tracker)
-        if frac >= cleaned_thresh:
-            continue
-        if tracker is not None and frac > 0.10:
-            fl = _rotate_loop_to_nearest_uncleaned(fl, tracker, cur_xy)
-        kept.append(fl)
+    kept = [out for fl in floops for out in (_keep_uncleaned_floop(fl, tracker, cur_xy, cleaned_thresh),) if out is not None]
     return _greedy_order_sequences(kept, cur_xy)
 
 
@@ -270,12 +272,17 @@ def _reinsert_mid_rotates(drives: list) -> list:
     return out
 
 
-def _orient_stripe_run(run: list, cur_xy: tuple) -> list:
-    """Strip stale leading/trailing rotates, preserve mid-run rotates, and orient from nearest end."""
+def _strip_edge_rotates(run: list) -> list:
     while run and run[0].get("action") == "rotate":
         run = run[1:]
     while run and run[-1].get("action") == "rotate":
         run = run[:-1]
+    return run
+
+
+def _orient_stripe_run(run: list, cur_xy: tuple) -> list:
+    """Strip stale leading/trailing rotates, preserve mid-run rotates, and orient from nearest end."""
+    run = _strip_edge_rotates(run)
     drives = [w for w in run if w.get("action", "drive") == "drive"]
     if len(drives) < 2:
         return list(run)

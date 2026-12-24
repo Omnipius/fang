@@ -263,6 +263,14 @@ class FrameParserMixin(FrameEventsMixin):
             self.lds_stalled_ev.clear()
         self._prev_scan_sig, self._prev_scan_odom = sig, scan_odom
 
+    @staticmethod
+    def _scan_signature(raw_ranges: list) -> list:
+        return [(d, int(round(raw_ranges[d] * 1000.0))) for d in range(360) if math.isfinite(raw_ranges[d])]
+
+    def _sync_init_amcl_if_needed(self):
+        if not (getattr(self, "init_pose_sent", False) or getattr(self, "_init_pose_sent", False)):
+            self._update_amcl_from_tf()
+
     def _dispatch_scan_frame(self, frame: str):
         if getattr(self, "_engage_handshake_active", False) or "|" not in frame:
             return
@@ -271,7 +279,7 @@ class FrameParserMixin(FrameEventsMixin):
         scan_odom, (scan_pitch, scan_roll) = self._scan_hdr_odom(hp), self._scan_hdr_tilt(hp)
         now_m = time.monotonic()
         raw_ranges, valid = self._parse_scan_ranges(pts_str)
-        sig = [(d, int(round(raw_ranges[d] * 1000.0))) for d in range(360) if math.isfinite(raw_ranges[d])]
+        sig = self._scan_signature(raw_ranges)
         if self._is_frozen_scan(sig, valid, scan_odom, now_m):
             return
         self._reset_frozen_scan(sig, scan_odom)
@@ -280,8 +288,7 @@ class FrameParserMixin(FrameEventsMixin):
         ranges, tilt_dropped, clear_reach, dropped_cnt = filter_scan_by_tilt(raw_ranges, scan_pitch, scan_roll, lx_off=lx_off, ly_off=ly_off)
         self._log_tilt_filtered(scan_pitch, scan_roll, dropped_cnt, valid, now_m)
         self.valid_rays, self.last_ranges = self._count_finite_ranges(ranges), ranges
-        if not (getattr(self, "init_pose_sent", False) or getattr(self, "_init_pose_sent", False)):
-            self._update_amcl_from_tf()
+        self._sync_init_amcl_if_needed()
         self.latest_scan_xy = self._project_scan_xy(ranges, *scan_odom)
         kw = {"tilt_dropped": tilt_dropped, "clear_reach": clear_reach} if dropped_cnt > 0 else {}
         self._publish_scan_msg(ranges, dt, **kw)

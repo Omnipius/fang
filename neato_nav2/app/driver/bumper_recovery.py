@@ -46,11 +46,19 @@ class BumperRecoveryMixin:
         return pts
 
     @staticmethod
-    def _ols_inliers(pts_side: list):
-        if len(pts_side) < 4: return []
+    def _has_inlier_span(inliers: list) -> bool:
+        if len(inliers) < 4:
+            return False
+        xs = [p[0] for p in inliers]
+        return (max(xs) - min(xs)) >= 0.14
+
+    @classmethod
+    def _ols_inliers(cls, pts_side: list):
+        if len(pts_side) < 4:
+            return []
         med_y = sorted(p[1] for p in pts_side)[len(pts_side) // 2]
         inliers = [p for p in pts_side if abs(p[1] - med_y) <= 0.05]
-        return inliers if (len(inliers) >= 4 and (max(p[0] for p in inliers) - min(p[0] for p in inliers)) >= 0.14) else []
+        return inliers if cls._has_inlier_span(inliers) else []
 
     @staticmethod
     def _fit_line_slope_rms(inliers: list):

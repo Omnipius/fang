@@ -237,17 +237,18 @@ def _check_rect3(a: dict, b: dict, c: dict, nav_arr: np.ndarray, nav_free: np.nd
     return (_rect3_score((a, b, c), l1, l2, ang_err), "rect3", [a, b, c], inf_d, lu, lv, ang, list(corners) + [inf_d], corners)
 
 
+def _rect3_nbrs(rem: list, b: dict, res: float) -> list:
+    return [p for p in rem if p["i"] != b["i"] and 0.22 <= math.hypot(p["y"] - b["y"], p["x"] - b["x"]) * res <= 1.35]
+
+
 def _detect_rect3(cand_nodes: list, nav_arr: np.ndarray, nav_free: np.ndarray, res: float, used: set) -> list:
-    rem = [n for n in cand_nodes if n["i"] not in used]
-    cands = []
+    rem, cands, out = [n for n in cand_nodes if n["i"] not in used], [], []
     for b in rem:
-        nbrs = [p for p in rem if p["i"] != b["i"] and 0.22 <= math.hypot(p["y"] - b["y"], p["x"] - b["x"]) * res <= 1.35]
-        for a, c in combinations(nbrs, 2):
+        for a, c in combinations(_rect3_nbrs(rem, b, res), 2):
             item = _check_rect3(a, b, c, nav_arr, nav_free, rem, res)
             if item is not None:
                 cands.append(item)
     cands.sort(key=lambda t: t[0])
-    out = []
     _claim_greedy(cands, used, out)
     return out
 
@@ -436,29 +437,34 @@ def _inputs_empty(legs_mask, nav_arr, res: float) -> bool:
     return getattr(legs_mask, "shape", None) != getattr(nav_arr, "shape", None) or not np.any(legs_mask)
 
 
+def _room_free_mask(nav_free: np.ndarray, island_mask) -> np.ndarray:
+    has_isl = island_mask is not None and getattr(island_mask, "shape", None) == nav_free.shape
+    return (nav_free | np.asarray(island_mask, dtype=bool)) if has_isl else nav_free
+
+
+def _recog_empty_out(legs_mask, return_dropped: bool) -> tuple:
+    kept_e = legs_mask.copy() if legs_mask is not None else np.zeros((0, 0), dtype=bool)
+    return _pack_recog_out(kept_e, [], np.zeros_like(kept_e, dtype=bool), return_dropped)
+
+
 def recognize_legged_furniture(
     legs_mask: np.ndarray, nav_arr: np.ndarray, resolution: float, meta=None, close_occ=None, return_dropped: bool = False, island_mask=None,
 ) -> tuple:
     """Group real furniture legs into exact rect4/rect3/tripod/L-corner outlines and drop noise."""
     res = max(0.01, float(resolution))
     if _inputs_empty(legs_mask, nav_arr, res):
-        kept_e = legs_mask.copy() if legs_mask is not None else np.zeros((0, 0), dtype=bool)
-        return _pack_recog_out(kept_e, [], np.zeros_like(kept_e, dtype=bool), return_dropped)
+        return _recog_empty_out(legs_mask, return_dropped)
     nav_free = nav_arr == 254
     active_legs = np.asarray(legs_mask, dtype=bool) & nav_free
     if not np.any(active_legs):
         return _pack_recog_out(np.zeros_like(active_legs), [], np.zeros_like(active_legs), return_dropped)
-    has_isl = island_mask is not None and getattr(island_mask, "shape", None) == nav_free.shape
-    room_free = nav_free | np.asarray(island_mask, dtype=bool) if has_isl else nav_free
+    room_free = _room_free_mask(nav_free, island_mask)
     nodes, comp_pts = _extract_leg_nodes(active_legs, nav_free, res, close_occ=close_occ)
-    cand_nodes = [n for n in nodes if not n["bar"]]
-    used = set()
+    cand_nodes, used = [n for n in nodes if not n["bar"]], set()
     matched = _detect_rect4_passes(cand_nodes, nav_arr, res, used)
     matched.extend(_detect_rect3(cand_nodes, nav_arr, nav_free, res, used))
     jit_out, jit_absorbed = detect_jittered_rect4(cand_nodes, nav_arr, res, used, _quad_edges_valid, _quad_angles_ok)
-    matched.extend(jit_out)
-    matched.extend(_detect_tripods(cand_nodes, nav_arr, res, used))
-    matched.extend(detect_l_corner_sections(matched, nodes, used, nav_free, res))
+    matched.extend(jit_out + _detect_tripods(cand_nodes, nav_arr, res, used) + detect_l_corner_sections(matched, nodes, used, nav_free, res))
     absorbed = jit_absorbed | refine_satellite_legs(matched, nodes, used, nav_arr, nav_free, room_free, res, _seg_clear, _on_wall_boundary)
     harmonize_similar_furniture(matched, nav_free, room_free, res)
     kept, dropped = _stamp_adjusted_legs(nodes, comp_pts, used, matched, nav_free, res, absorbed=absorbed)

@@ -173,14 +173,8 @@ def _nudge_outside_corner_pivot(px: float, py: float, yaw_in: float, yaw_out: fl
     return px, py
 
 
-def _expand_outside_corner(expanded: list, p_cur: dict, yaw_in: float, yaw_out: float, ctx: dict):
-    px, py = _nudge_outside_corner_pivot(float(p_cur["x"]), float(p_cur["y"]), yaw_in, yaw_out, ctx)
-    expanded.append(_mk_edge_wp(p_cur, px, py, yaw_in, "edge", "drive", ctx, corner="outside", next_yaw=round(yaw_out, 3)))
-    expanded.append(_mk_edge_wp(p_cur, px, py, yaw_out, "edge", "rotate", ctx))
-    if not has_right_wall_on_map(px, py, yaw_out, ctx["solid_obs"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_half_w"]):
-        return
+def _find_reacq_backup_m(px: float, py: float, yaw_out: float, max_bk: float, ctx: dict) -> float:
     ux_out, uy_out = math.cos(yaw_out), math.sin(yaw_out)
-    max_bk = float(p_cur.get("backup_max_m") or 0.198)
     d_reacq = 0.0
     bk_steps = [round(v, 3) for v in (0.04, 0.06, 0.08, 0.10, 0.12, 0.15, 0.18, max_bk) if v <= max_bk + 1e-4]
     for bk in sorted(set(bk_steps)):
@@ -190,7 +184,18 @@ def _expand_outside_corner(expanded: list, p_cur: dict, yaw_in: float, yaw_out: 
         d_reacq = bk
         if not has_right_wall_on_map(bx, by, yaw_out, ctx["solid_obs"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_half_w"]):
             break
+    return d_reacq
+
+
+def _expand_outside_corner(expanded: list, p_cur: dict, yaw_in: float, yaw_out: float, ctx: dict):
+    px, py = _nudge_outside_corner_pivot(float(p_cur["x"]), float(p_cur["y"]), yaw_in, yaw_out, ctx)
+    expanded.append(_mk_edge_wp(p_cur, px, py, yaw_in, "edge", "drive", ctx, corner="outside", next_yaw=round(yaw_out, 3)))
+    expanded.append(_mk_edge_wp(p_cur, px, py, yaw_out, "edge", "rotate", ctx))
+    if not has_right_wall_on_map(px, py, yaw_out, ctx["solid_obs"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_half_w"]):
+        return
+    d_reacq = _find_reacq_backup_m(px, py, yaw_out, float(p_cur.get("backup_max_m") or 0.198), ctx)
     if d_reacq >= 0.04:
+        ux_out, uy_out = math.cos(yaw_out), math.sin(yaw_out)
         expanded.append(_mk_edge_wp(
             p_cur, px - d_reacq * ux_out, py - d_reacq * uy_out, yaw_out, "edge_rev", "reverse", ctx,
             dist_m=round(d_reacq, 3), stop_on_ir_falloff=True,

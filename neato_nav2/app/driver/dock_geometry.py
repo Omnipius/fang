@@ -83,13 +83,18 @@ def _line_rms(pts: list, m: float, c: float, inv_denom: float, idx_y: int = 2, i
     return math.sqrt(sum(((p[idx_x] - (m * p[idx_y] + c)) * inv_denom) ** 2 for p in pts) / len(pts))
 
 
+def _fit_valid_slope(pts: list):
+    fit = _ols_x_of_y(pts) if len(pts) >= 8 else None
+    return fit if (fit is not None and abs(fit[0]) <= 0.85) else None
+
+
 def _refine_wall_fit(pts: list, fit1):
     if fit1 is None or abs(fit1[0]) > 0.85:
         return None
     nx1 = 1.0 / math.hypot(1.0, fit1[0])
     refined = [p for p in pts if abs((p[1] - (fit1[0] * p[2] + fit1[1])) * nx1) <= 0.015]
-    fit2 = _ols_x_of_y(refined) if len(refined) >= 8 else None
-    if fit2 is None or abs(fit2[0]) > 0.85:
+    fit2 = _fit_valid_slope(refined)
+    if fit2 is None:
         return None
     m, c = fit2
     nx = 1.0 / math.hypot(1.0, m)
@@ -195,11 +200,17 @@ def _collect_right_wall_pts(ranges: list, dist_to_contacts: float) -> list:
     return pts
 
 
+def _refit_side_wall(pts: list):
+    fit1 = _ols_y_of_x(pts) if len(pts) >= 12 else None
+    if fit1 is None:
+        return None, []
+    inliers = [p for p in pts if abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015]
+    return (_ols_y_of_x(inliers) if len(inliers) >= 10 else None), inliers
+
+
 def _fit_side_wall(ranges: list, dist_to_contacts: float, default_yaw: float):
     pts = _collect_right_wall_pts(ranges, dist_to_contacts)
-    fit1 = _ols_y_of_x(pts) if len(pts) >= 12 else None
-    inliers = [p for p in pts if abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015] if fit1 is not None else []
-    fit2 = _ols_y_of_x(inliers) if len(inliers) >= 10 else None
+    fit2, inliers = _refit_side_wall(pts)
     if fit2 is not None and abs(fit2[0]) < 0.6 and _line_rms(inliers, fit2[0], fit2[1], 1.0, 0, 1) <= 0.015:
         return True, abs(fit2[1]) / math.hypot(1.0, fit2[0]), -math.atan(fit2[0]), len(inliers)
     return False, None, default_yaw, len(pts)

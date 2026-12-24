@@ -104,11 +104,16 @@ class MqttBridge:
         self._log("warning", f"Disconnected from MQTT broker (rc={reason_code})")
 
     @staticmethod
-    def _parse_zone_ids(raw_ids) -> list:
+    def _clean_str_list(items) -> list:
+        out = [str(z).strip() for z in items if str(z).strip()]
+        return out or None
+
+    @classmethod
+    def _parse_zone_ids(cls, raw_ids) -> list:
         if isinstance(raw_ids, list):
-            return [str(z).strip() for z in raw_ids if str(z).strip()] or None
+            return cls._clean_str_list(raw_ids)
         if isinstance(raw_ids, str):
-            return [z.strip() for z in raw_ids.split(",") if z.strip()] or None
+            return cls._clean_str_list(raw_ids.split(","))
         return None
 
     @classmethod

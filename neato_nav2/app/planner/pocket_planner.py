@@ -411,6 +411,10 @@ def _order_probe_cluster(cl_runs: list, safe_leg, start_rc: tuple, roi: tuple, r
     return _order_pairs_dijkstra(cl_runs, safe_leg, start_rc, roi, res=r_f)
 
 
+def _probe_cluster_worthy(kept: list, cl: list) -> bool:
+    return sum(kept[k][1] for k in cl) >= 0.16 or max(kept[k][2] for k in cl) >= 0.48
+
+
 def filter_and_cluster_leg_probes(
     raw_probes: list, safe_leg: np.ndarray, z_mask: np.ndarray, covered: np.ndarray, start_rc: tuple, res: float = 0.05
 ) -> list:
@@ -423,11 +427,7 @@ def filter_and_cluster_leg_probes(
     zr, zc = np.nonzero(z_mask)
     pad = cells_for_m(0.70, r_f, min_cells=14)
     roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
-    return [
-        _order_probe_cluster([kept[k][0] for k in cl], safe_leg, start_rc, roi, r_f)
-        for cl in _cluster_probe_indices(kept, r_f)
-        if sum(kept[k][1] for k in cl) >= 0.16 or max(kept[k][2] for k in cl) >= 0.48
-    ]
+    return [_order_probe_cluster([kept[k][0] for k in cl], safe_leg, start_rc, roi, r_f) for cl in _cluster_probe_indices(kept, r_f) if _probe_cluster_worthy(kept, cl)]
 
 
 def _flood_ext_obs(ec_obs: np.ndarray) -> np.ndarray:

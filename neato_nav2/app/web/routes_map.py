@@ -194,6 +194,19 @@ def _map_layers_payload(mgr) -> dict:
     }
 
 
+def _rebuild_ir_after_feature_delete(mgr, new_feats: list, maps_dir: str):
+    with Image.open(MAP_LIDAR_PGM) as lim, Image.open(MAP_PGM) as nim:
+        lid_arr = np.array(lim.convert("L"), dtype=np.uint8)
+        nav_arr = np.array(nim.convert("L"), dtype=np.uint8)
+    res = float(mgr.meta.get("resolution", 0.05))
+    ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
+    ir_arr = build_ir_layer_array(new_feats, lid_arr.shape[0], lid_arr.shape[1], res, ox, oy, lidar_arr=lid_arr)
+    _overlay_aux_ir_layers(ir_arr, load_aux_layers(maps_dir, lid_arr.shape) or {}, None)
+    _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lid_arr, res)
+    _atomic_save_pgm(MAP_IR_PGM, ir_arr)
+    _mirror_to_ha(MAP_IR_PGM, maps_dir)
+
+
 def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
     feats = load_sensor_features(SENSOR_FEATURES_JSON)
     new_feats = [f for f in feats if f.get("id") != fid] if fid else []
@@ -201,16 +214,7 @@ def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
     save_sensor_features(new_feats, SENSOR_FEATURES_JSON)
     _mirror_to_ha(SENSOR_FEATURES_JSON, maps_dir)
     if os.path.exists(MAP_LIDAR_PGM) and os.path.exists(MAP_PGM):
-        with Image.open(MAP_LIDAR_PGM) as lim, Image.open(MAP_PGM) as nim:
-            lid_arr = np.array(lim.convert("L"), dtype=np.uint8)
-            nav_arr = np.array(nim.convert("L"), dtype=np.uint8)
-        res = float(mgr.meta.get("resolution", 0.05))
-        ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
-        ir_arr = build_ir_layer_array(new_feats, lid_arr.shape[0], lid_arr.shape[1], res, ox, oy, lidar_arr=lid_arr)
-        _overlay_aux_ir_layers(ir_arr, load_aux_layers(maps_dir, lid_arr.shape) or {}, None)
-        _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lid_arr, res)
-        _atomic_save_pgm(MAP_IR_PGM, ir_arr)
-        _mirror_to_ha(MAP_IR_PGM, maps_dir)
+        _rebuild_ir_after_feature_delete(mgr, new_feats, maps_dir)
     return {"success": True, "remaining": len(new_feats)}
 
 

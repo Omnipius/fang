@@ -366,6 +366,10 @@ def _harmonize_all_twins(solids: list, raw_occ: np.ndarray, band: int, res: floa
     return changed
 
 
+def _match_vis_mask(visited_mask, shape: tuple):
+    return visited_mask if (visited_mask is not None and getattr(visited_mask, "shape", None) == shape) else None
+
+
 def harmonize_twin_solid_islands(islands: list, raw_arr: np.ndarray, resolution: float, visited_mask=None) -> bool:
     """Equalize matching nearby solid furniture twins (e.g., identical ottomans) along grazed sides."""
     if raw_arr is None:
@@ -374,8 +378,7 @@ def harmonize_twin_solid_islands(islands: list, raw_arr: np.ndarray, resolution:
     if len(solids) < 2:
         return False
     res = max(0.01, float(resolution))
-    vis = visited_mask if (visited_mask is not None and getattr(visited_mask, "shape", None) == raw_arr.shape) else None
-    return _harmonize_all_twins(solids, raw_arr < 100, max(1, int(round(0.04 / res))), res, vis)
+    return _harmonize_all_twins(solids, raw_arr < 100, max(1, int(round(0.04 / res))), res, _match_vis_mask(visited_mask, raw_arr.shape))
 
 
 def apply_furniture_sensor_layers(

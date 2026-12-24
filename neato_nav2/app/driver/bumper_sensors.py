@@ -123,9 +123,12 @@ class BumperSensorsMixin:
         if confirmed and confirmed_pts and float(getattr(self, "_last_chamfer_inlier", 1.0)) >= 0.40:
             self._stamp_confirmed_obstacle_to_live_env(confirmed_pts)
 
+    def _is_active_bumper_mode(self) -> bool:
+        return self.mode == "nav" and bool(self.engaged) and self.busy_maneuver != "dock_backup"
+
     def _record_bumper_obstacle(self, mask: int, confirmed: bool = False):
         """Record low-obstacle contact point(s) in map frame and publish to bumper_layer."""
-        if self.mode != "nav" or not self.engaged or self.busy_maneuver == "dock_backup":
+        if not self._is_active_bumper_mode():
             return
         pts = self._bumper_contact_points(mask)
         rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])

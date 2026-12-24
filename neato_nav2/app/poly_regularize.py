@@ -356,14 +356,20 @@ def _is_short_blip(a, b, mids: list, along: int, perp: int, res: float) -> bool:
     return bool(excs) and max(excs) <= max_exc
 
 
-def _try_collapse_blip_at(p: list, i: int, span: int, res: float):
+def _shared_hv_axis(p: list, i: int, span: int):
     n = len(p)
-    p_prev, a = p[(i - 2) % n], p[(i - 1) % n]
-    b, p_next = p[(i + span) % n], p[(i + span + 1) % n]
-    ax_prev, ax_next = _edge_axis(p_prev, a), _edge_axis(b, p_next)
-    if ax_prev != ax_next or ax_prev not in ("H", "V"):
+    ax_prev = _edge_axis(p[(i - 2) % n], p[(i - 1) % n])
+    ax_next = _edge_axis(p[(i + span) % n], p[(i + span + 1) % n])
+    return ax_prev if (ax_prev == ax_next and ax_prev in ("H", "V")) else None
+
+
+def _try_collapse_blip_at(p: list, i: int, span: int, res: float):
+    ax = _shared_hv_axis(p, i, span)
+    if ax is None:
         return None
-    along, perp = (0, 1) if ax_prev == "H" else (1, 0)
+    n = len(p)
+    a, b = p[(i - 1) % n], p[(i + span) % n]
+    along, perp = (0, 1) if ax == "H" else (1, 0)
     mids = [p[(i + k) % n] for k in range(span)]
     if not _is_short_blip(a, b, mids, along, perp, res):
         return None

@@ -205,18 +205,24 @@ def _l_box_available(box: tuple, matched: list, added: list) -> bool:
     return True
 
 
+def _snap_node_to_box(n: dict, y0: float, y1: float, x0: float, x1: float, tol: float) -> tuple:
+    if abs(n["y"] - y0) <= tol:
+        y0 = n["y"]
+    elif abs(n["y"] - y1) <= tol:
+        y1 = n["y"]
+    if abs(n["x"] - x0) <= tol:
+        x0 = n["x"]
+    elif abs(n["x"] - x1) <= tol:
+        x1 = n["x"]
+    return y0, y1, x0, x1
+
+
 def _snap_l_box_to_hits(box: tuple, hits: list, res: float) -> tuple:
     y0, y1, x0, x1 = box
     tol = max(3.0, 0.16 / res)
-    for n in [h for h in hits if not h["bar"] and h["d"] >= 2]:
-        if abs(n["y"] - y0) <= tol:
-            y0 = n["y"]
-        elif abs(n["y"] - y1) <= tol:
-            y1 = n["y"]
-        if abs(n["x"] - x0) <= tol:
-            x0 = n["x"]
-        elif abs(n["x"] - x1) <= tol:
-            x1 = n["x"]
+    for n in hits:
+        if not n["bar"] and n["d"] >= 2:
+            y0, y1, x0, x1 = _snap_node_to_box(n, y0, y1, x0, x1, tol)
     return y0, y1, x0, x1
 
 
@@ -230,12 +236,17 @@ def _eval_l_box_cand(box: tuple, matched: list, added: list, nodes: list, used: 
     return (n_corners, len(hits)), snapped, hits
 
 
-def _try_make_l_corner(ba: tuple, bb: tuple, matched: list, added: list, nodes: list, used: set, nav_free: np.ndarray, res: float):
+def _best_l_box_cand(ba: tuple, bb: tuple, matched: list, added: list, nodes: list, used: set, nav_free: np.ndarray, res: float):
     best = None
     for box in _l_junction_boxes(ba, bb, res):
         cand = _eval_l_box_cand(box, matched, added, nodes, used, nav_free, res)
         if cand is not None and (best is None or cand[0] > best[0]):
             best = cand
+    return best
+
+
+def _try_make_l_corner(ba: tuple, bb: tuple, matched: list, added: list, nodes: list, used: set, nav_free: np.ndarray, res: float):
+    best = _best_l_box_cand(ba, bb, matched, added, nodes, used, nav_free, res)
     if best is None:
         return None
     (sy0, sy1, sx0, sx1), hits = best[1], best[2]

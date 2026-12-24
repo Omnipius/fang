@@ -144,6 +144,18 @@ def _record_local_stripe_result(guard, zp: dict, cur_env: int, pose_xy: tuple, t
         guard.mark_opened_handled(MAP_PGM, LIVE_ENV_PGM)
 
 
+def _apply_local_stripe_patch(runner, rs: dict, ctx: dict, zp: dict, z_idx: int, new_rem: list):
+    zid = zp.get("zone_id", "")
+    zp["stripe_waypoints"] = list(new_rem)
+    kept_edge = [s for s in (zp.get("_segments") or []) if not runner._is_non_edge_seg(s)]
+    zp["_segments"] = kept_edge + _segs_from_wps(zp.get("furniture_edge_waypoints") or [], "furniture", zid) + _segs_from_wps([new_rem], "stripe", zid)
+    runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp)
+    with runner.lock:
+        rs["total_steps"] = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, stripes=new_rem)
+        runner.wp_total = rs["total_steps"]
+    ctx["idx"] = 0
+
+
 def try_local_stripe_replan(runner, rs: dict, ctx: dict, stripes: list, z_idx: int, zone_poly, pose_xy: tuple, cur_env: int, blocked: bool, sig, guard, target_xy: tuple):
     """Locally clip/bridge blocked stripe runs or insert short opened-floor stripes; returns new_rem or None."""
     zp = rs["zone_plans"][z_idx]
@@ -158,26 +170,22 @@ def try_local_stripe_replan(runner, rs: dict, ctx: dict, stripes: list, z_idx: i
     if res is None or (blocked and int(res[1].get("affected_runs", 0)) == 0):
         return None
     new_rem, info = res
-    zp["stripe_waypoints"] = list(new_rem)
-    kept_edge = [s for s in (zp.get("_segments") or []) if not runner._is_non_edge_seg(s)]
-    zp["_segments"] = kept_edge + _segs_from_wps(zp.get("furniture_edge_waypoints") or [], "furniture", zid) + _segs_from_wps([new_rem], "stripe", zid)
-    runner._update_zone_preview_and_total(rs["zone_plans"], z_idx, zp)
-    with runner.lock:
-        rs["total_steps"] = runner._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, stripes=new_rem)
-        runner.wp_total = rs["total_steps"]
+    _apply_local_stripe_patch(runner, rs, ctx, zp, z_idx, new_rem)
     local_only = blocked or (runner._first_blocked_wp(new_rem, clearance_m=0.18) is not None)
     _record_local_stripe_result(guard, zp, cur_env, pose_xy, target_xy, blocked, sig, local_only)
-    ctx["idx"] = 0
     runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Local stripe patch for {zname} ({info})")
     return new_rem
 
 
+def _is_straight_edge_wp(w: dict) -> bool:
+    return w.get("action", "drive") == "drive" and w.get("phase") == "edge" and w.get("corner") not in ("inside", "outside")
+
+
 def _nearest_drive_entry(edge_wps: list, cur_xy: tuple) -> int:
     cx, cy = float(cur_xy[0]), float(cur_xy[1])
-    cands = [
-        i for i, w in enumerate(edge_wps[:-1])
-        if w.get("action", "drive") == "drive" and w.get("phase") == "edge" and w.get("corner") not in ("inside", "outside")
-    ] or [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive"] or [0]
+    cands = [i for i, w in enumerate(edge_wps[:-1]) if _is_straight_edge_wp(w)]
+    if not cands:
+        cands = [i for i, w in enumerate(edge_wps[:-1]) if w.get("action", "drive") == "drive"] or [0]
     return min(cands, key=lambda i: math.hypot(float(edge_wps[i]["x"]) - cx, float(edge_wps[i]["y"]) - cy))
 
 

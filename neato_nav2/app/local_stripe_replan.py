@@ -214,6 +214,17 @@ def _collect_aff_pts(rem_runs: list, affected_idxs: list) -> list:
     return [(float(w["x"]), float(w["y"])) for i in affected_idxs for w in rem_runs[i] if w.get("action", "drive") == "drive"]
 
 
+def _apply_blocked_patches(rem_runs: list, aff_set: set, roi: dict, zid: str, zname: str, tracker, pose_xy: tuple) -> list:
+    next_rid, out_runs = _next_run_id(rem_runs), []
+    for i, run in enumerate(rem_runs):
+        if i not in aff_set:
+            out_runs.append(run)
+            continue
+        patched_list, next_rid = _patch_affected_run(run, roi, zid, zname, next_rid, tracker, pose_xy)
+        out_runs.extend(patched_list)
+    return out_runs
+
+
 def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, zid: str, zname: str, tracker, kin, wall_clearance_m: float):
     zroi, added_dil = _zone_added_roi(map_pgm, live_env_pgm, zone_poly, meta, wall_clearance_m)
     affected_idxs = [] if zroi is None else [i for i, run in enumerate(rem_runs) if _run_hits_mask(run, zroi, added_dil)]
@@ -223,13 +234,7 @@ def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta
     roi = build_local_roi_masks(map_pgm, live_env_pgm, meta, aff_pts, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, wall_clearance_m=wall_clearance_m, kin=kin) if aff_pts else None
     if roi is None:
         return None
-    aff_set, next_rid, out_runs = set(affected_idxs), _next_run_id(rem_runs), []
-    for i, run in enumerate(rem_runs):
-        if i not in aff_set:
-            out_runs.append(run)
-            continue
-        patched_list, next_rid = _patch_affected_run(run, roi, zid, zname, next_rid, tracker, pose_xy)
-        out_runs.extend(patched_list)
+    out_runs = _apply_blocked_patches(rem_runs, set(affected_idxs), roi, zid, zname, tracker, pose_xy)
     return _flatten_with_transits(out_runs), {"mode": "blocked", "affected_runs": len(affected_idxs), "kept_runs": len(rem_runs) - len(affected_idxs)}
 
 

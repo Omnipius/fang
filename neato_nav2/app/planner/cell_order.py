@@ -399,15 +399,23 @@ def _rotate_floop_to_cand(base: list, cand: tuple) -> list:
     return base[vidx:] + base[:vidx] + [base[vidx]]
 
 
+def _zone_floop_roi(z_mask: np.ndarray, h: int, w: int, res: float) -> tuple:
+    pad = cells_for_m(0.60, res, min_cells=12)
+    zr, zc = np.nonzero(z_mask)
+    return (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
+
+
+def _greedy_ft_targets(rem: list, h: int, w: int, edge_safe: np.ndarray):
+    ft = {(min(h - 1, max(0, int(round(pt[0])))), min(w - 1, max(0, int(round(pt[1]))))) for fl in rem for pt in fl[:-1]}
+    return {p for p in ft if edge_safe[p]} or None
+
+
 def _greedy_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc: tuple, ctx: dict, snap_fn, dist_fn, rot_fn) -> tuple:
     h, w, edge_safe = ctx["h"], ctx["w"], ctx["edge_safe"]
-    pad = cells_for_m(0.60, ctx["res"], min_cells=12)
-    zr, zc = np.nonzero(z_mask)
-    z_roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
+    z_roi = _zone_floop_roi(z_mask, h, w, ctx["res"])
     rem, floops = list(raw_floops), []
     while rem:
-        ft = {(min(h - 1, max(0, int(round(pt[0])))), min(w - 1, max(0, int(round(pt[1]))))) for fl in rem for pt in fl[:-1]}
-        dmap = _dijkstra_dist_map(edge_safe, cur_rc, bound_box=z_roi, targets={p for p in ft if edge_safe[p]} or None, res=ctx["res"])
+        dmap = _dijkstra_dist_map(edge_safe, cur_rc, bound_box=z_roi, targets=_greedy_ft_targets(rem, h, w, edge_safe), res=ctx["res"])
         best_fi = min(range(len(rem)), key=lambda fi: min(dist_fn(dmap, pt, cur_rc, h, w) for pt in rem[fi][:-1]))
         clean_fl = snap_fn(rot_fn(rem.pop(best_fi), cur_rc, dist_map=dmap), z, ctx)
         if len(clean_fl) >= 4:

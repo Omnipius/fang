@@ -71,17 +71,23 @@ class LiveEnvStoreMixin:
         except OSError:
             return 0.0
 
+    @staticmethod
+    def _load_passthrough_feats(pgm_p: str) -> list:
+        feats = load_sensor_features(os.path.join(os.path.dirname(pgm_p), "sensor_features.json"))
+        return [f for f in feats if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2]
+
     def _load_lidar_map(self):
         """Load pure LIDAR map layer (/data/maps/map_lidar.pgm) for AMCL/Chamfer localization."""
         yaml_p, pgm_p = "/data/maps/map_lidar.yaml", "/data/maps/map_lidar.pgm"
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return self._load_static_map()
         mtime = self._safe_mtime(pgm_p)
-        if getattr(self, "_lidar_map_cache", None) is not None and getattr(self, "_lidar_map_mtime", None) == mtime:
-            return self._apply_lidar_locks(self._lidar_map_cache, mtime)
+        cached = getattr(self, "_lidar_map_cache", None)
+        if cached is not None and getattr(self, "_lidar_map_mtime", None) == mtime:
+            return self._apply_lidar_locks(cached, mtime)
         try:
             smap = self._load_pgm_map_pair(yaml_p, pgm_p)
-            smap["passthrough_features"] = [f for f in load_sensor_features(os.path.join(os.path.dirname(pgm_p), "sensor_features.json")) if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2]
+            smap["passthrough_features"] = self._load_passthrough_feats(pgm_p)
             self._lidar_map_cache, self._lidar_map_mtime = smap, mtime
             return self._apply_lidar_locks(smap, mtime)
         except Exception as exc:

@@ -106,11 +106,16 @@ def nearest_wall_info(cx: float, cy: float, struct_dmap: np.ndarray, smap: dict)
     return wd, (wx - cx, wy - cy)
 
 
+def _extract_xy_pts(item: dict) -> list:
+    raw = item.get("legs") or item.get("corners") or []
+    return [(float(p[0]), float(p[1])) for p in raw if isinstance(p, (list, tuple)) and len(p) >= 2]
+
+
 def _valid_outline_xy(item) -> tuple:
     if not isinstance(item, dict):
         return [], []
-    pts = [p for p in (item.get("legs") or item.get("corners") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
-    return [float(p[0]) for p in pts], [float(p[1]) for p in pts]
+    pts = _extract_xy_pts(item)
+    return [p[0] for p in pts], [p[1] for p in pts]
 
 
 def _outline_near_point(cx: float, cy: float, outlines: list, max_dist_m: float = 0.15):

@@ -183,6 +183,14 @@ class BrushGuard:
             self.note_brush_on(now)
             runner.mgr.get_logger().info("[BRUSH_STALL] Cooldown cleared — re-enabling brush")
 
+    def _record_entanglement_state(self, pose, now: float):
+        self.total_stalls += 1
+        self.recent_stall_ts = [t for t in self.recent_stall_ts if (now - t) <= self.LATCH_WINDOW_S] + [now]
+        self.suppressed_stall = True
+        self.stall_ts = now
+        self.stall_xy = (float(pose[0]), float(pose[1])) if (pose and len(pose) >= 2) else None
+        self.low_rpm_since = 0.0
+
     def _trigger_entanglement(self, runner, pose, b_rpm: int, now: float) -> bool:
         _call_brush(runner, "/internal/brush_off")
         if hasattr(runner.mgr, "cancel_nav"):
@@ -192,12 +200,7 @@ class BrushGuard:
             runner.mgr.call_driver("POST", "/internal/move", {"dist_m": -0.12, "speed_mps": 0.06, "stop_on_obstacle": True}, timeout=10.0)
         except Exception:
             pass
-        self.total_stalls += 1
-        self.recent_stall_ts = [t for t in self.recent_stall_ts if (now - t) <= self.LATCH_WINDOW_S] + [now]
-        self.suppressed_stall = True
-        self.stall_ts = now
-        self.stall_xy = (float(pose[0]), float(pose[1])) if (pose and len(pose) >= 2) else None
-        self.low_rpm_since = 0.0
+        self._record_entanglement_state(pose, now)
         if len(self.recent_stall_ts) >= 2 or self.total_stalls >= 3:
             self.latched_off = True
             runner.mgr.get_logger().warning(

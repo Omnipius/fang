@@ -173,23 +173,25 @@ def _is_sliver_comp(pts: list, min_area_px: int, min_span_px: int) -> bool:
     return min(max(rs) - min(rs) + 1, max(cs) - min(cs) + 1) < min_span_px
 
 
+def _try_merge_one_sliver(labels: np.ndarray, comps: dict, min_area_px: int, min_span_px: int) -> bool:
+    for lid in sorted(list(comps.keys()), key=lambda k: len(comps[k])):
+        pts = comps[lid]
+        if not _is_sliver_comp(pts, min_area_px, min_span_px):
+            continue
+        nb = _best_neighbor_label(labels, pts, lid)
+        if nb == 0:
+            continue
+        for r, c in pts:
+            labels[r, c] = nb
+        comps[nb].extend(pts)
+        del comps[lid]
+        return True
+    return False
+
+
 def _merge_slivers(labels: np.ndarray, comps: dict, min_area_px: int, min_span_px: int) -> dict:
     for _ in range(len(comps) + 1):
-        merged = False
-        for lid in sorted(list(comps.keys()), key=lambda k: len(comps[k])):
-            pts = comps[lid]
-            if not _is_sliver_comp(pts, min_area_px, min_span_px):
-                continue
-            nb = _best_neighbor_label(labels, pts, lid)
-            if nb == 0:
-                continue
-            for r, c in pts:
-                labels[r, c] = nb
-            comps[nb].extend(pts)
-            del comps[lid]
-            merged = True
-            break
-        if not merged:
+        if not _try_merge_one_sliver(labels, comps, min_area_px, min_span_px):
             break
     return {k: v for k, v in comps.items() if len(v) >= min_area_px}
 
@@ -333,9 +335,18 @@ def _partition_cost(total_dist_m: float, jump_cells: float, d_start_cells: float
     return total_dist_m + 3.0 * deadhead_m + _TURN_WEIGHT * (turns + _DIV_WEIGHT * div_turns) + 0.4 * max(0, subzone_count - 1)
 
 
+def _collect_non_empty_subzones(subzones: list, planner_args: tuple, sz_cache: dict) -> list:
+    out = []
+    for sz in subzones:
+        r = _cached_stripes(sz, sz_cache, planner_args)
+        if r["runs"]:
+            out.append(r)
+    return out
+
+
 def _evaluate_partition(subzones: list, stripe_cleanable, planner_args: tuple, sz_cache: dict, exit_rc=None):
     safe_nav, res, h = planner_args[0], planner_args[5], planner_args[8]
-    non_empty = [r for sz in subzones if (r := _cached_stripes(sz, sz_cache, planner_args))["runs"]]
+    non_empty = _collect_non_empty_subzones(subzones, planner_args, sz_cache)
     if len(non_empty) < 2:
         return None
     rows, cols = np.nonzero(stripe_cleanable)
