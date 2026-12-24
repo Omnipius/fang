@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pure guard predicates for Chamfer localization jump rejection and clutter filtering."""
+
+import math
+
+from driver.geom_utils import wrap_angle
+
+
+def drift_guard_tier2_metrics_ok(res: dict) -> bool:
+    """Validate Tier-2/3 metrics for synchronous drift-guard stationary recovery."""
+    if abs(float(res.get("dyaw_deg", 0.0))) > 40.0 or float(res.get("cur_trim_err", res.get("cur_err", 0.0))) < 0.10:
+        return False
+    if float(res.get("best_trim_err", res.get("best_err", 9.9))) > 0.065 or float(res.get("cur_inlier", 0.0)) >= 0.50:
+        return False
+    return (
+        float(res.get("dpos", 0.0)) <= 1.50 and float(res.get("best_err", 9.9)) <= 0.085
+        and float(res.get("best_inlier", 0.0)) >= 0.55
+        and (float(res.get("cur_err", 0.0)) - float(res.get("best_err", 9.9))) >= 0.10
+    )
+
+
+def reject_excessive_recovery_jump(
+    tier: int, raw_dpos: float, raw_dyaw_deg: float, res: dict, motion_profile: str
+) -> bool:
+    """Reject large Tier-2/3 pose teleports that risk locking onto symmetric clutter."""
+    best_err = float(res.get("best_err", 9.9))
+    if tier == 2:
+        if abs(raw_dyaw_deg) > 45.0:
+            return True
+        return raw_dpos > 0.45 and (best_err > 0.060 or motion_profile in ("edge", "clean"))
+    if tier == 3 and motion_profile in ("edge", "clean"):
+        best_inl = float(res.get("best_inlier", 0.0))
+        cur_inl = float(res.get("cur_inlier", 1.0))
+        cur_trim = float(res.get("cur_trim_err", 0.0))
+        return not (best_err <= 0.065 and best_inl >= 0.62 and cur_inl < 0.35 and cur_trim >= 0.14)
+    return False
+
+
+def is_local_clutter_only(res: dict) -> bool:
+    """True when slightly elevated mean Chamfer error is driven by local clutter, not pose drift."""
+    cur_err = float(res.get("cur_err", 9.9))
+    cur_trim = float(res.get("cur_trim_err", cur_err))
+    cur_inl = float(res.get("cur_inlier", 0.0))
+    return cur_err < 0.20 and cur_trim < 0.065 and cur_inl >= 0.45
+
+
+def tier2_wide_jump_needs_proof(cur_trim: float, cur_inlier: float, res2: dict) -> bool:
+    """True when current pose has a partial lock and a wide Tier-2 candidate is large."""
+    if not (cur_inlier >= 0.38 and cur_trim < 0.075):
+        return False
+    return float(res2.get("dpos", 0.0)) > 0.45 or abs(float(res2.get("dyaw_deg", 0.0))) > 35.0
+
+
+def tier2_wide_proof_ok(cur_trim: float, cur_inlier: float, res2: dict, best_blk: float) -> bool:
+    """Require realistic inlier/trimmed-error gain and low ray blockage for wide jumps under partial lock."""
+    best_inl = float(res2.get("best_inlier", 0.0))
+    best_trim = float(res2.get("best_trim_err", res2.get("best_err", 9.9)))
+    req_inl = min(0.88, cur_inlier + 0.15)
+    inl_ok = best_inl >= req_inl and best_inl > cur_inlier + 0.05
+    trim_ok = best_trim <= min(0.045, max(0.025, cur_trim - 0.020))
+    return inl_ok and trim_ok and best_blk <= 0.12
+
+
+def confirm_pending_recovery(pending_rec, bx, by, byaw, ox, oy, oth, now_c: float) -> tuple:
+    """Require two consistent scans within 12s before committing a large recovery jump."""
+    c_tyaw = wrap_angle(byaw - oth)
+    ct_c, st_c = math.cos(c_tyaw), math.sin(c_tyaw)
+    c_tx = bx - (ct_c * ox - st_c * oy)
+    c_ty = by - (st_c * ox + ct_c * oy)
+    if pending_rec is not None:
+        p_ts, p_tx, p_ty, p_tyaw = pending_rec
+        ct_p, st_p = math.cos(p_tyaw), math.sin(p_tyaw)
+        exp_x = p_tx + ct_p * ox - st_p * oy
+        exp_y = p_ty + st_p * ox + ct_p * oy
+        exp_yaw = wrap_angle(p_tyaw + oth)
+        if (
+            (now_c - p_ts) <= 12.0
+            and math.hypot(bx - exp_x, by - exp_y) <= 0.28
+            and abs(math.degrees(wrap_angle(byaw - exp_yaw))) <= 10.0
+        ):
+            return True, None
+    return False, (now_c, c_tx, c_ty, c_tyaw)

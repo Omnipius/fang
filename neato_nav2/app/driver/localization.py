@@ -7,6 +7,12 @@ import math
 import time
 
 from driver.geom_utils import wrap_angle
+from driver.loc_guards import (
+    confirm_pending_recovery,
+    drift_guard_tier2_metrics_ok,
+    is_local_clutter_only,
+    reject_excessive_recovery_jump,
+)
 
 
 class LocalizationMixin:
@@ -44,9 +50,7 @@ class LocalizationMixin:
         return tx + c * scan_odom[0] - s * scan_odom[1], ty + s * scan_odom[0] + c * scan_odom[1], wrap_angle(tyaw + scan_odom[2])
 
     def _allow_drift_guard_tier2_jump(self, label: str, res: dict, smap: dict, ranges: list, lx_off: float, ly_off: float) -> bool:
-        if label != "drift_guard" or int(getattr(self, "_high_err_streak", 0)) < 6:
-            return False
-        if not (float(res.get("dpos", 0.0)) <= 1.50 and float(res.get("best_err", 9.9)) <= 0.085 and float(res.get("best_inlier", 0.0)) >= 0.55 and (float(res.get("cur_err", 0.0)) - float(res.get("best_err", 9.9))) >= 0.10):
+        if label != "drift_guard" or int(getattr(self, "_high_err_streak", 0)) < 6 or not drift_guard_tier2_metrics_ok(res):
             return False
         pts_dg = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
         if pts_dg is None:
@@ -90,7 +94,7 @@ class LocalizationMixin:
             u_trim = float(res.get("cur_trim_err", uerr))
         self._last_chamfer_inlier = u_inlier
         if uerr < 0.085 or (u_trim < 0.055 and u_inlier >= 0.42):
-            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
+            self._update_live_env_from_scan(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq, allow_persist=False)
             self._maybe_integrate_remap_2cm(smap, ranges, ux, uy, uyaw, scan_seq=scan_seq)
 
     def _maybe_integrate_remap_2cm(self, smap: dict, ranges: list, ux: float, uy: float, uyaw: float, scan_seq=None):
@@ -290,29 +294,21 @@ class LocalizationMixin:
         if tier == 1 and not is_stationary:
             self._pending_rec_tf = None
             return self._compute_moving_tier1_step(cur_x, cur_y, cur_yaw, res, now_c)
-        if tier in (2, 3) and not is_stationary and (raw_dpos >= 0.30 or abs(raw_dyaw_deg) >= 15.0):
+        if tier in (2, 3, 4) and (raw_dpos >= 0.30 or abs(raw_dyaw_deg) >= 15.0):
             return self._confirm_moving_recovery_step(bx, by, byaw, ox, oy, oth, cur_x, cur_y, cur_yaw, res, tier, raw_dpos, raw_dyaw_deg, now_c)
         self._pending_yaw_sign, self._pending_rec_tf = 0, None
         return (bx, by, byaw, False)
 
     def _confirm_moving_recovery_step(self, bx, by, byaw, ox, oy, oth, cur_x, cur_y, cur_yaw, res, tier, raw_dpos, raw_dyaw_deg, now_c):
-        if tier == 2 and (abs(raw_dyaw_deg) > 45.0 or (raw_dpos > 0.45 and (float(res.get("best_err", 9.0)) > 0.060 or self.motion_profile in ("edge", "clean")))):
+        if reject_excessive_recovery_jump(tier, raw_dpos, raw_dyaw_deg, res, getattr(self, "motion_profile", "")):
             self._pending_rec_tf = None
             return (cur_x, cur_y, cur_yaw, True)
         self._pending_yaw_sign = 0
-        c_tyaw = wrap_angle(byaw - oth)
-        ct_c, st_c = math.cos(c_tyaw), math.sin(c_tyaw)
-        c_tx, c_ty = bx - (ct_c * ox - st_c * oy), by - (st_c * ox + ct_c * oy)
-        p_rec = getattr(self, "_pending_rec_tf", None)
-        if p_rec is not None:
-            p_ts, p_tx, p_ty, p_tyaw = p_rec
-            ct_p, st_p = math.cos(p_tyaw), math.sin(p_tyaw)
-            exp_x, exp_y, exp_yaw = p_tx + ct_p * ox - st_p * oy, p_ty + st_p * ox + ct_p * oy, wrap_angle(p_tyaw + oth)
-            if (now_c - p_ts) <= 12.0 and math.hypot(bx - exp_x, by - exp_y) <= 0.28 and abs(math.degrees(wrap_angle(byaw - exp_yaw))) <= 10.0:
-                self._pending_rec_tf = None
-                return (bx, by, byaw, False)
-        self._pending_rec_tf = (now_c, c_tx, c_ty, c_tyaw)
-        return (cur_x, cur_y, cur_yaw, True)
+        confirmed, new_pending = confirm_pending_recovery(
+            getattr(self, "_pending_rec_tf", None), bx, by, byaw, ox, oy, oth, now_c
+        )
+        self._pending_rec_tf = new_pending
+        return (bx, by, byaw, False) if confirmed else (cur_x, cur_y, cur_yaw, True)
 
     def _check_rear_impact_from_guard(self, res: dict, skip_pose_fix: bool, tier: int):
         err_drop = float(res["cur_err"]) - float(res["best_err"])
@@ -350,21 +346,26 @@ class LocalizationMixin:
         elif not skip and (res["dpos"] >= 0.06 or abs(res["dyaw_deg"]) >= 4.0):
             self.get_logger().info(f"[LOC_TRACK] err={res['cur_err']:.3f}->{res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)")
 
+    def _log_drift_guard_state(self, streak: int, cur_err: float, cur_trim: float, pending_rec_active: bool):
+        if (streak >= 6 or (pending_rec_active and streak >= 4)) and cur_trim >= 0.12:
+            self._drift_fix_needed = True
+        if streak >= 4 and cur_trim >= 0.14:
+            self.get_logger().warning(f"[LOC_DRIFT_GUARD] Persistent drift (streak={streak}, err={cur_err:.3f}m)")
+
     def _update_drift_streak(self, res: dict, pending_rec_active: bool):
         cur_err = float(res.get("cur_err", 0.0))
         if cur_err <= 0.16:
             self._high_err_streak, self._drift_fix_needed = 0, False
             return
+        if is_local_clutter_only(res):
+            self._drift_fix_needed = False
+            return
         streak = int(getattr(self, "_high_err_streak", 0)) + 1
         self._high_err_streak = streak
         self._run_max_drift_streak = max(int(getattr(self, "_run_max_drift_streak", 0)), streak)
-        cur_trim = float(res.get("cur_trim_err", cur_err))
         if self.motion_profile not in ("clean", "edge") or getattr(self, "_in_corner_maneuver", False) or cur_err < 0.22:
             return
-        if (streak >= 6 or (pending_rec_active and streak >= 4)) and cur_trim >= 0.12:
-            self._drift_fix_needed = True
-        if streak >= 4 and cur_trim >= 0.14:
-            self.get_logger().warning(f"[LOC_DRIFT_GUARD] Persistent drift (streak={streak}, err={cur_err:.3f}m)")
+        self._log_drift_guard_state(streak, cur_err, float(res.get("cur_trim_err", cur_err)), pending_rec_active)
 
     def _guard_env_update_ready(self, res: dict, abs_vth: float, now_c: float) -> bool:
         if not res.get("ok") or getattr(self, "_in_corner_maneuver", False) or int(getattr(self, "esp_mode", 0)) in (3, 4):

@@ -6,6 +6,7 @@ import math
 
 from live_replan import zone_has_newly_opened_floor
 from web.config import LIVE_ENV_PGM, MAP_PGM
+from web.mission_eco import pause_motors_for_replan
 from web.replan_guard import ReplanGuard
 
 
@@ -89,6 +90,8 @@ class MissionPhasesMixin:
         with self.lock:
             prev_phase = self.active_phase
             self.active_phase = "furniture"
+        if hasattr(self, "_set_clean_motors") and not getattr(self, "_motors_desired_on", True):
+            self._set_clean_motors(True, vacuum, brush, reason=f"reopened loop {zname}")
         self.mgr.call_driver("POST", "/internal/profile", {"profile": "edge"}, timeout=5.0)
         try:
             for fl in floops:
@@ -369,6 +372,7 @@ class MissionPhasesMixin:
             return ring, None
         orig_len = int(ectx.get("orig_ring_len", len(ring)))
         max_ring = max(int(orig_len * 2.5), orig_len + 100)
+        pause_motors_for_replan(self, rs)
         new_ring, new_zp = self._try_mid_edge_splice(rs, ring, ei, zid, z_idx, ectx["ring_end_xy"], pose_xy, cur_env=cur_env, max_ring_len=max_ring)
         guard.record_result(cur_env, pose_xy, target_xy, accepted=(new_ring is not None), blocked=blocked)
         return (ring, None) if new_ring is None else (new_ring, new_zp)

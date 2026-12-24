@@ -295,6 +295,43 @@ class CleanedAreaTracker:
                     break
         return last_clean_s
 
+    def _disk_cleaned_ratio(self, x: float, y: float, half_w: float) -> tuple:
+        total = cleaned = 0
+        r2_lim = half_w * half_w + 1e-6
+        for ox in (-half_w, -0.5 * half_w, 0.0, 0.5 * half_w, half_w):
+            for oy in (-half_w, -0.5 * half_w, 0.0, 0.5 * half_w, half_w):
+                if ox * ox + oy * oy <= r2_lim:
+                    r, c = self._w2rc(x + ox, y + oy)
+                    if 0 <= r < self.h and 0 <= c < self.w:
+                        total += 1
+                        cleaned += int(bool(self.grid[r, c]))
+        return cleaned, total
+
+    def is_short_segment_cleaned(
+        self, x0: float, y0: float, x1: float, y1: float, half_w: float = 0.11, min_ratio: float = 0.90
+    ) -> bool:
+        """True if brush swath along a short segment (or endpoint disk) is already cleaned."""
+        dx, dy = float(x1) - float(x0), float(y1) - float(y0)
+        dist = math.hypot(dx, dy)
+        with self.lock:
+            if dist < 0.03:
+                cleaned, total = self._disk_cleaned_ratio(float(x1), float(y1), half_w)
+                return total >= 5 and (cleaned / float(total)) >= float(min_ratio)
+            tx, ty = dx / dist, dy / dist
+            nx, ny = -ty, tx
+            steps = max(2, int(math.ceil(dist / 0.04)))
+            total = cleaned = 0
+            offsets = (-half_w, -0.5 * half_w, 0.0, 0.5 * half_w, half_w)
+            for k in range(steps + 1):
+                s = (k / float(steps)) * dist
+                bx, by = float(x0) + s * tx, float(y0) + s * ty
+                for lat in offsets:
+                    r, c = self._w2rc(bx + lat * nx, by + lat * ny)
+                    if 0 <= r < self.h and 0 <= c < self.w:
+                        total += 1
+                        cleaned += int(bool(self.grid[r, c]))
+            return total >= 5 and (cleaned / float(total)) >= float(min_ratio)
+
     def is_segment_cleaned(self, x0: float, y0: float, x1: float, y1: float) -> bool:
         dist = math.hypot(x1 - x0, y1 - y0)
         if dist < 1.60:

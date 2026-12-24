@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 from driver.geom_utils import wrap_angle
+from driver.loc_guards import tier2_wide_jump_needs_proof, tier2_wide_proof_ok
 
 
 class ChamferTiersMixin:
@@ -109,16 +110,20 @@ class ChamferTiersMixin:
         return res4
 
     @classmethod
-    def _try_tier2_wide(cls, smap, ranges, cur_x, cur_y, cur_yaw, laser_x, laser_y, t1_accept, t1_raw, aux=None):
+    def _try_tier2_wide(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, cur_trim, cur_inlier, laser_x, laser_y, t1_accept, t1_raw, aux=None):
         res2 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=False, laser_x=laser_x, laser_y=laser_y, aux=aux)
-        if res2.get("ok") and res2.get("accept") and ((not t1_accept) or float(res2["best_err"]) <= t1_raw - 0.012 or t1_raw > 0.075):
-            return res2
-        return None
+        if not (res2.get("ok") and res2.get("accept") and ((not t1_accept) or float(res2["best_err"]) <= t1_raw - 0.012 or t1_raw > 0.075)):
+            return None
+        if tier2_wide_jump_needs_proof(cur_trim, cur_inlier, res2):
+            blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, float(res2["best_x"]), float(res2["best_y"]), float(res2["best_yaw"]), laser_x=laser_x, laser_y=laser_y)
+            if not tier2_wide_proof_ok(cur_trim, cur_inlier, res2, blk):
+                return None
+        return res2
 
     @classmethod
     def _try_recovery_tiers(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, allow_full_yaw, allow_global, laser_x, laser_y, t1_res, t1_accept, t1_raw, t1_well, cur_well, aux=None):
         if allow_wide and raw_cur_err > 0.085 and not (t1_accept and (t1_well or cur_well)):
-            res2 = cls._try_tier2_wide(smap, ranges, cur_x, cur_y, cur_yaw, laser_x, laser_y, t1_accept, t1_raw, aux=aux)
+            res2 = cls._try_tier2_wide(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, cur_trim, cur_inlier, laser_x, laser_y, t1_accept, t1_raw, aux=aux)
             if res2 is not None:
                 return res2
         if t1_res is not None and (t1_raw < 0.075 or t1_well):

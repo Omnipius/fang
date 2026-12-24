@@ -213,6 +213,8 @@ class OdometryTfMixin:
             "engaged": self.engaged, "auto_mode": self.auto_mode, "busy": self.busy_maneuver,
             "nav_state": self.nav_state,
             "odom": [round(self.odom_x, 3), round(self.odom_y, 3), round(self.odom_th, 3)],
+            "vx": round(float(getattr(self, "vx", 0.0)), 3),
+            "vth": round(float(getattr(self, "vth", 0.0)), 3),
             "amcl": self.amcl_pose,
             "tf_map_odom": [round(float(v), 4) for v in self.tf_map_odom],
             "pose_fix_seq": int(getattr(self, "_pose_fix_seq", 0)),

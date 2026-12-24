@@ -7,6 +7,12 @@ import os
 import time
 from typing import Optional
 
+from web.mission_eco import (
+    reset_stationary_pause_state,
+    stripe_goal_already_covered,
+    update_eco_motors,
+    update_stationary_pause_eco,
+)
 from web.config import (
     LIVE_ENV_DELTA,
     LIVE_ENV_PGM,
@@ -65,32 +71,8 @@ class MissionHelpersMixin:
         self._cleaned_streak_ts = 0.0
         self._cleaned_streak_xy = None
 
-    def _check_eco_turn_off(self, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool):
-        dist_goal = math.hypot(goal_xy[0] - px, goal_xy[1] - py) if goal_xy else 9.9
-        cleaned_span = tracker.cleaned_run_ahead_m(px, py, pth, max_m=2.0, goal_xy=goal_xy) if dist_goal >= 1.60 else 0.0
-        if cleaned_span < 1.60 or dist_goal < 1.60:
-            self._reset_cleaned_streak()
-            return
-        now_m = time.monotonic()
-        if self._cleaned_streak_ts == 0.0 or self._cleaned_streak_xy is None:
-            self._cleaned_streak_ts, self._cleaned_streak_xy = now_m, (px, py)
-            return
-        if (now_m - self._cleaned_streak_ts) >= 4.0 and math.hypot(px - self._cleaned_streak_xy[0], py - self._cleaned_streak_xy[1]) >= 0.50:
-            self._set_clean_motors(False, vacuum, brush, reason="traversing already-cleaned floor")
-
     def _update_eco_motors(self, tracker, px: float, py: float, pth: float, goal_xy, vacuum: bool, brush: bool, chain_wps: list = None):
-        if chain_wps and len(chain_wps) > 1:
-            rem_cleaned = all(tracker.is_segment_cleaned(float(a["x"]), float(a["y"]), float(b["x"]), float(b["y"])) for a, b in zip(chain_wps[:-1], chain_wps[1:]))
-            ahead_cleaned = rem_cleaned and tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy)
-        else:
-            ahead_cleaned = tracker.is_brush_ahead_cleaned(px, py, pth, lookahead_m=0.55, goal_xy=goal_xy)
-        if not ahead_cleaned:
-            self._reset_cleaned_streak()
-            if not self._motors_desired_on:
-                self._set_clean_motors(True, vacuum, brush, reason="approaching uncleaned floor")
-            return
-        if self._motors_desired_on:
-            self._check_eco_turn_off(tracker, px, py, pth, goal_xy, vacuum, brush)
+        update_eco_motors(self, tracker, px, py, pth, goal_xy, vacuum, brush, chain_wps=chain_wps)
 
     @staticmethod
     def _is_cleaning_active(s: dict, allow_eco: bool, vacuum: bool, brush: bool) -> bool:
@@ -105,7 +87,18 @@ class MissionHelpersMixin:
         if allow_eco and (vacuum or brush):
             self._update_eco_motors(tracker, float(pose[0]), float(pose[1]), float(pose[2]), goal_xy, vacuum, brush, chain_wps=chain_wps)
 
-    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float, chain_wps: list = None):
+    def _early_clean_done(self, tracker, pose, goal_xy, early_clean_ok: bool, goal_yaw) -> bool:
+        if not (early_clean_ok and stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=goal_yaw)):
+            return False
+        self.mgr.get_logger().info(f"[STRIPE_EARLY_DONE] Goal ({goal_xy[0]:.2f},{goal_xy[1]:.2f}) already covered/crossed -> advancing")
+        if hasattr(self.mgr, "cancel_nav"):
+            self.mgr.cancel_nav()
+        return True
+
+    def _poll_nav_step(
+        self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float,
+        chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None,
+    ):
         if self.cancel_ev.is_set():
             return "cancelled", last_xy, last_ts
         live = self.mgr.get_live_state(force=True)
@@ -117,13 +110,16 @@ class MissionHelpersMixin:
         if self._motors_desired_on and (vacuum or brush):
             self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
         self._track_nav_pose(tracker, s, pose, allow_eco, vacuum, brush, goal_xy, chain_wps=chain_wps)
+        update_stationary_pause_eco(self, s, pose, tracker, allow_eco, vacuum, brush, goal_xy)
+        if self._early_clean_done(tracker, pose, goal_xy, early_clean_ok, goal_yaw):
+            return "done:4", last_xy, last_ts
         st = str(live["nav_state"])
         return (st if (st.startswith("done:") or st == "cancelled") else None), last_xy, last_ts
 
     def _wait_nav_done(
         self, timeout_s: float = 65.0, tracker=None, allow_eco: bool = False,
         vacuum: bool = True, brush: bool = True, goal_xy: tuple = None, max_progress_ext_s: float = 180.0,
-        chain_wps: list = None,
+        chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None,
     ) -> str:
         start_ts = time.monotonic()
         deadline = start_ts + timeout_s
@@ -139,7 +135,10 @@ class MissionHelpersMixin:
                     if hasattr(self.mgr, "cancel_nav"):
                         self.mgr.cancel_nav()
                     return "timeout"
-            done, last_xy, last_ts = self._poll_nav_step(tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts, chain_wps=chain_wps)
+            done, last_xy, last_ts = self._poll_nav_step(
+                tracker, allow_eco, vacuum, brush, goal_xy, last_xy, last_ts,
+                chain_wps=chain_wps, early_clean_ok=early_clean_ok, goal_yaw=goal_yaw,
+            )
             if done is not None:
                 return done
             if wait_fn is not None:
@@ -233,6 +232,7 @@ class MissionHelpersMixin:
     def _motors_turn_on(self, vacuum: bool, brush: bool, reason: str, force: bool, now: float):
         was_on = self._motors_desired_on
         self._ensure_clean_motors(vacuum, brush, force=(force or not was_on))
+        reset_stationary_pause_state(self)
         if was_on:
             return
         if self._eco_off_since is not None:

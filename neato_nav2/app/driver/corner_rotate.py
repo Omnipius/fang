@@ -89,7 +89,9 @@ class CornerRotateMixin:
         if ab is not None:
             return ab
         post_err = wrap_angle(tyaw - float(self.amcl_pose[2]))
-        if abs(post_err) <= math.radians(2.0):
+        is_clean = getattr(self, "motion_profile", "") == "clean"
+        trim_tol_deg = 4.5 if is_clean else 2.5
+        if abs(post_err) <= math.radians(trim_tol_deg):
             return None
         self.get_logger().info(f"[TURN_TRIM] post_err={math.degrees(post_err):+.1f}deg -> fine rotate to {math.degrees(tyaw):+.1f}deg")
         st_t = self._send_rotate_and_wait(tyaw, 5.0)
@@ -98,16 +100,31 @@ class CornerRotateMixin:
             st_t = self._send_rotate_and_wait(tyaw, 5.0)
         if st_t in ("cancelled", "fault", "bumper", "stalled", "timeout"):
             return {"success": False, "status": st_t}
-        time.sleep(0.12)
-        self._stationary_pose_fix("post_trim")
+        skip_post_trim_deg = 6.0 if is_clean else 4.0
+        if abs(post_err) > math.radians(skip_post_trim_deg):
+            time.sleep(0.12)
+            self._stationary_pose_fix("post_trim")
         return None
+
+    def _can_skip_pre_turn_fix(self) -> bool:
+        if getattr(self, "motion_profile", "") != "clean":
+            return False
+        now_m = time.monotonic()
+        age = now_m - float(getattr(self, "_last_chamfer_run_ts", 0.0))
+        since_bump = now_m - float(getattr(self, "_last_bump_ts", 0.0))
+        return (
+            age <= 1.5
+            and since_bump >= 3.0
+            and float(getattr(self, "_last_chamfer_err", 9.9)) < 0.055
+            and int(getattr(self, "_high_err_streak", 0)) == 0
+        )
 
     def _stop_and_pre_fix(self, wait_scan: bool):
         moving = abs(float(getattr(self, "vx", 0.0))) > 0.015 or abs(float(getattr(self, "vth", 0.0))) > 0.02 or int(getattr(self, "esp_mode", 0)) != 0
         if moving:
             self._send_line("#STOP_WHEELS")
-            time.sleep(0.15)
-        if wait_scan:
+            time.sleep(0.10)
+        if wait_scan and not self._can_skip_pre_turn_fix():
             self._stationary_pose_fix("pre_turn")
 
     def _run_rotate_with_retries(self, tyaw: float):

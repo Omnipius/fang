@@ -301,6 +301,8 @@ class LiveEnvStoreMixin:
         base_smap, islands = getattr(self, "_env_base_smap", None), getattr(self, "_env_furniture_islands", None)
         pinned = getattr(self, "_env_bumper_pinned", None)
         if base_smap is not None and islands is not None:
+            frc = getattr(self, "_env_free_ray_counts", None)
+            open_floor_free = (frc >= 3) if (frc is not None and frc.shape == free.shape) else None
             rec = reconcile_furniture_map(
                 base_smap, islands, self._env_log_odds, self._env_structural_mask,
                 getattr(self, "_env_occ_structural", None), self._env_interior_clearable,
@@ -308,6 +310,7 @@ class LiveEnvStoreMixin:
                 wall_unk=getattr(self, "_env_wall_unk", None),
                 static_hit_counts=getattr(self, "_env_static_hit_counts", None),
                 live_clear_unmatched=True,
+                open_floor_free=open_floor_free,
             )
             self._env_reconciled_arr, self._env_shifted_occ = rec["arr"], rec["shifted_occ"]
             self._env_shifted_islands, self._env_removed_islands = rec["shifted_islands"], rec["removed_islands"]
@@ -429,6 +432,7 @@ class LiveEnvStoreMixin:
         self._env_leg_cleared_mask = np.zeros((h, w), dtype=bool)
         self._env_static_hit_counts = np.zeros((h, w), dtype=np.int32)
         self._env_close_hit_counts = np.zeros((h, w), dtype=np.int32)
+        self._env_free_ray_counts = np.zeros((h, w), dtype=np.uint8)
         self._seed_sensor_features(smap, h, w, res)
         self._env_furniture_islands = extract_furniture_islands(smap)
         self._env_reconciled_arr, self._env_shifted_occ = None, np.zeros((h, w), dtype=bool)

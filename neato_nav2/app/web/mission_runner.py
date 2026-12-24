@@ -37,6 +37,10 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._eco_off_s = 0.0
         self._eco_off_since = None
         self._motor_zero_since = 0.0
+        self._eco_paused_stationary = False
+        self._stationary_pause_since = 0.0
+        self._stationary_pause_xy = None
+        self._stationary_pause_yaw = None
         self.active_tracker = None
         self.completed_zones = set()
         self.active_zone_id = None
@@ -144,6 +148,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._reset_cleaned_streak()
         self._last_good_fuel_pct, self._low_batt_streak = 0.0, 0
         self._eco_off_s, self._eco_off_since, self._motor_zero_since = 0.0, None, 0.0
+        self._eco_paused_stationary, self._stationary_pause_since = False, 0.0
+        self._stationary_pause_xy = self._stationary_pause_yaw = None
         return {
             "zone_plans": zone_plans, "vacuum": vacuum, "brush": brush, "dock_after": dock_after,
             "remap_mode": bool(remap_mode), "remap_auto_save": bool(remap_auto_save),

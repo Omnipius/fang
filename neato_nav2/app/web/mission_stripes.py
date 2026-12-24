@@ -9,6 +9,7 @@ import time
 from diagnostics import summarize_run_motion
 from live_replan import filter_uncleaned_stripes, zone_has_newly_opened_floor
 from web.config import ADDON_VERSION, LIVE_ENV_PGM, MAP_PGM
+from web.mission_eco import pause_motors_for_replan
 from web.mission_phases import _line_start_for_wp
 from web.replan_guard import ReplanGuard
 
@@ -70,6 +71,7 @@ class MissionStripesMixin:
         blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, fl[w_idx : w_idx + 8], 0.10, zone_poly, rs.get("tracker"))
         if blocked is None:
             return None, None
+        pause_motors_for_replan(self, rs)
         new_fl, new_st, _new_ver = self._maybe_replan_furniture_live(zid, zname, cur_env, guard.plan_env_ver, pose_xy, rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"])
         guard.record_result(cur_env, pose_xy, target_xy, accepted=(new_fl is not None), blocked=blocked)
         if new_fl is None:
@@ -217,6 +219,7 @@ class MissionStripesMixin:
         blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, la_wps, 0.18, zone_poly, rs.get("tracker"))
         if blocked is None:
             return None
+        pause_motors_for_replan(self, rs)
         rem_st, new_fl, _new_ver = self._maybe_replan_stripes_live(
             zid, zname, cur_env, guard.plan_env_ver, pose_xy,
             rs["tracker"], rs["zone_plans"], z_idx, rs["step_done"],
@@ -242,17 +245,42 @@ class MissionStripesMixin:
             self.wp_index, self.active_phase, self.phase_wp_seq = rs["step_done"], "stripe", ctx["idx"]
             self.message = f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
 
+    def _stripe_wp_cleaned_near(self, tracker, wp: dict, max_dist_m: float, min_ratio: float) -> bool:
+        if tracker is None or wp.get("phase") != "stripe" or not hasattr(tracker, "is_short_segment_cleaned"):
+            return False
+        st_d = self.mgr.get_live_state()["status"] or {}
+        c_pose = st_d.get("amcl") or st_d.get("odom")
+        if not c_pose or len(c_pose) < 2:
+            return False
+        px, py = float(c_pose[0]), float(c_pose[1])
+        return math.hypot(float(wp["x"]) - px, float(wp["y"]) - py) <= max_dist_m and tracker.is_short_segment_cleaned(px, py, float(wp["x"]), float(wp["y"]), min_ratio=min_ratio)
+
     def _send_stripe_goal_with_live_retry(self, rs: dict, wp: dict, line_s, via, timeout_s: float, zname: str, idx: int, mid_goal: bool = False, chain_wps: list = None) -> str:
+        is_stripe_drive = wp.get("phase") == "stripe" and line_s is not None
+        seg_yaw = math.atan2(float(wp["y"]) - float(line_s[1]), float(wp["x"]) - float(line_s[0])) if (is_stripe_drive and math.hypot(float(wp["x"]) - float(line_s[0]), float(wp["y"]) - float(line_s[1])) >= 0.05) else None
         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s, via_points=via, mid_goal=mid_goal)
-        st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), chain_wps=chain_wps)
+        st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), chain_wps=chain_wps, early_clean_ok=is_stripe_drive, goal_yaw=seg_yaw)
         if st in ("done:4", "cancelled", "fault") or line_s is None:
             return st
+        if self._stripe_wp_cleaned_near(rs["tracker"], wp, 0.22, 0.88):
+            self.mgr.get_logger().info(f"[STRIPE_ALREADY_CLEANED] Skipping retry for {zname} stripe {idx + 1} (area already covered)")
+            return "done:4"
         fail_err = str((self.mgr.get_live_state()["status"] or {}).get("last_error") or "")
         if not self._should_retry_edge_waypoint_via_live_map(wp, st, fail_err):
             return st
         self.mgr.get_logger().info(f"[STRIPE_REPLAN_ORIGINAL] Retrying {zname} stripe {idx + 1} via live map")
         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=None, mid_goal=mid_goal)
-        return self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]))
+        return self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), early_clean_ok=False)
+
+    @staticmethod
+    def _short_stripe_stub_cleaned(cur: dict, tw: dict, tracker) -> bool:
+        if tracker is None or tw.get("phase") != "stripe" or not hasattr(tracker, "is_short_segment_cleaned"):
+            return False
+        cp = (cur or {}).get("amcl") or (cur or {}).get("odom")
+        if not cp or len(cp) < 2:
+            return False
+        px, py = float(cp[0]), float(cp[1])
+        return math.hypot(float(tw["x"]) - px, float(tw["y"]) - py) <= 0.45 and tracker.is_short_segment_cleaned(px, py, float(tw["x"]), float(tw["y"]), min_ratio=0.92)
 
     def _exec_stripe_step(self, rs: dict, ctx: dict, stripes: list, z_idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
         idx = ctx["idx"]
@@ -271,6 +299,10 @@ class MissionStripesMixin:
             rs["step_done"] += t_idx - idx
             with self.lock:
                 self.wp_index, self.message = rs["step_done"], f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
+        if self._short_stripe_stub_cleaned(cur, tw, rs["tracker"]):
+            self.mgr.get_logger().info(f"[STRIPE_SKIP_CLEANED] Skipping short already-cleaned stub in {zname} ({idx + 1}..{t_idx + 1})")
+            ctx["rec_tries"], ctx["idx"] = 0, t_idx + 1
+            return True
         line_s = None if (did_rc or idx == 0) else (stripes[idx - 1]["x"], stripes[idx - 1]["y"])
         sd = math.hypot(tw["x"] - line_s[0], tw["y"] - line_s[1]) if line_s else 2.0
         timeout_s = max(75.0, min(240.0, sd * 18.0 + 35.0))

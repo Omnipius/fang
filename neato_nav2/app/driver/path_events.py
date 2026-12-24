@@ -105,15 +105,26 @@ class PathEventsMixin:
         self._wait_fresh_scan(timeout=2.0)
         return self._plan_with_recovery(x, y, yaw, allow_goal_nudge=ps["allow_goal_nudge"]), False
 
+    def _obstacle_wall_stop_reached(self, ps: dict, dist_goal: float, front_min: float, t_front: float) -> bool:
+        if ps["has_yaw"]:
+            return False
+        if self.motion_profile == "clean" and ps.get("ls_xy") is not None and dist_goal < 0.18 and front_min <= (t_front + 0.12):
+            self.get_logger().info("Clean stripe waypoint LIDAR wall-stop reached")
+            time.sleep(0.15)
+            return True
+        if self.motion_profile == "edge" and dist_goal < 0.15 and front_min <= (t_front + 0.08):
+            self.get_logger().info("Edge waypoint LIDAR wall-stop reached")
+            time.sleep(0.25)
+            return True
+        return False
+
     def _handle_goal_obstacle_ev(self, ps: dict, abort_check):
         self.obstacle_ev.clear()
         self._suppress_rejoin_if_needed(ps)
         front_min = self._min_lidar_sector(self.last_ranges, -18, 18)
         t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
         dist_goal = math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
-        if self.motion_profile in ("clean", "edge") and (not ps["has_yaw"]) and dist_goal < 0.15 and front_min <= (t_front + 0.08):
-            self.get_logger().info("Clean/edge waypoint LIDAR wall-stop reached")
-            time.sleep(0.25)
+        if self._obstacle_wall_stop_reached(ps, dist_goal, front_min, t_front):
             return GoalStatus.STATUS_SUCCEEDED
         ps["recoveries"] += 1
         ps["last_rec_dist_goal"] = min(ps["last_rec_dist_goal"], dist_goal)
