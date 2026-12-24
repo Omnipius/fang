@@ -8,7 +8,6 @@ and live env updates so map.pgm remains the single source of truth for coverage 
 
 from datetime import datetime, timezone
 import json
-import math
 import os
 import shutil
 
@@ -16,6 +15,14 @@ import numpy as np
 from PIL import Image
 
 from map_clean_helpers import apply_aux_ir_grid, should_decay_overhang
+from map_layers_helpers import (
+    add_pre_touched_id, apply_specular_ir, coerce_dict_features, decay_one_overhang,
+    filter_aux_payload, ha_aux_path_if_default, is_valid_ir_bias, is_valid_passthrough,
+    maybe_apply_furniture_layers, maybe_mirror_all, maybe_stamp_overhang,
+    maybe_stamp_passthrough_nav, merge_one_ir_bias, merge_one_overhang,
+    merge_one_passthrough, parse_yaml_meta_line, remove_if_exists, stamp_disk_coords,
+    update_best_feat,
+)
 
 MAP_LIDAR_PGM = "/data/maps/map_lidar.pgm"
 MAP_LIDAR_YAML = "/data/maps/map_lidar.yaml"
@@ -72,23 +79,18 @@ def _mirror_to_ha(path: str, maps_dir: str):
 
 
 def _read_yaml_meta(yaml_p: str) -> tuple:
-    res, ox, oy = 0.05, 0.0, 0.0
+    state = [0.05, 0.0, 0.0]
     if not os.path.exists(yaml_p):
-        return res, ox, oy
+        return tuple(state)
     with open(yaml_p, "r", encoding="utf-8") as fp:
         for ln in fp:
-            if ln.startswith("resolution:"):
-                res = float(ln.split(":", 1)[1])
-            elif ln.startswith("origin:"):
-                orig = json.loads(ln.split(":", 1)[1])
-                ox, oy = float(orig[0]), float(orig[1])
-    return res, ox, oy
+            parse_yaml_meta_line(ln, state)
+    return tuple(state)
 
 
 def _coerce_features_list(data) -> list:
     if isinstance(data, dict):
-        feats = data.get("features") or []
-        return feats if isinstance(feats, list) else []
+        return coerce_dict_features(data)
     return data if isinstance(data, list) else []
 
 
@@ -115,113 +117,53 @@ def save_sensor_features(features: list, path: str = SENSOR_FEATURES_JSON) -> bo
 
 
 def _find_matching_feature(feats: list, kind: str, x: float, y: float, tol_m: float):
-    best, best_d = None, float(tol_m)
+    best_state = [float(tol_m), None]
     for f in feats:
-        if f.get("kind") != kind:
-            continue
-        d = math.hypot(float(f["x"]) - x, float(f["y"]) - y)
-        if d <= best_d:
-            best, best_d = f, d
-    return best
+        update_best_feat(best_state, f, kind, x, y)
+    return best_state[1]
 
 
 def _next_id(feats: list, prefix: str) -> str:
-    used = {f.get("id") for f in feats}
-    idx = 1
+    used, idx = {f.get("id") for f in feats}, 1
     while f"{prefix}_{idx}" in used:
         idx += 1
     return f"{prefix}_{idx}"
 
 
 def _merge_overhangs(feats: list, pts: list, ts: str) -> int:
-    seen_ids, touched = set(), 0
-    for x, y in pts or []:
-        xf, yf = round(float(x), 3), round(float(y), 3)
-        match = _find_matching_feature(feats, "bumper_overhang", xf, yf, 0.10)
-        if match is not None:
-            match["hits"] = int(match.get("hits", 1)) + 1
-            if match["id"] not in seen_ids:
-                match["runs_seen"] = int(match.get("runs_seen", 1)) + 1
-                seen_ids.add(match["id"])
-            match["clear_passes"] = 0
-            match["last_seen"] = ts
-            touched += 1
-        else:
-            fid = _next_id(feats, "ovh")
-            seen_ids.add(fid)
-            feats.append({
-                "id": fid, "kind": "bumper_overhang", "x": xf, "y": yf,
-                "radius_m": 0.045, "hits": 1, "runs_seen": 1, "clear_passes": 0, "last_seen": ts,
-            })
-            touched += 1
-    return touched
+    seen_ids, items = set(), (pts or [])
+    for x, y in items:
+        merge_one_overhang(feats, seen_ids, x, y, ts, _find_matching_feature, _next_id)
+    return len(items)
 
 
 def _merge_ir_bias(feats: list, items: list, ts: str) -> int:
-    touched = 0
-    for item in items or []:
-        x, y, diff_mm = float(item["x"]), float(item["y"]), float(item["ir_minus_lds_mm"])
-        yaw = round(float(item.get("yaw", 0.0)), 3)
-        match = _find_matching_feature(feats, "ir_bias", x, y, 0.30)
-        if match is not None:
-            n = int(match.get("samples", 1))
-            med = (float(match.get("median_ir_minus_lds_mm", diff_mm)) * n + diff_mm) / float(n + 1)
-            match["median_ir_minus_lds_mm"] = round(med, 1)
-            match["mode"] = "ir_closer" if med < 0.0 else "lds_closer"
-            match["samples"] = n + 1
-            match["last_seen"] = ts
-            touched += 1
-        else:
-            feats.append({
-                "id": _next_id(feats, "ir"), "kind": "ir_bias",
-                "x": round(x, 3), "y": round(y, 3), "yaw": yaw, "radius_m": 0.25,
-                "median_ir_minus_lds_mm": round(diff_mm, 1),
-                "mode": "ir_closer" if diff_mm < 0.0 else "lds_closer",
-                "samples": 1, "last_seen": ts,
-            })
-            touched += 1
-    return touched
+    seq = items or []
+    for item in seq:
+        merge_one_ir_bias(feats, item, ts, _find_matching_feature, _next_id)
+    return len(seq)
 
 
 def _merge_passthrough(feats: list, items: list, ts: str) -> int:
-    touched = 0
-    for item in items or []:
-        x, y = float(item["x"]), float(item["y"])
-        yaw = round(float(item.get("yaw", 0.0)), 3)
-        match = _find_matching_feature(feats, "lidar_passthrough", x, y, 0.30)
-        if match is not None:
-            match["hits"] = int(match.get("hits", 1)) + 1
-            match["last_seen"] = ts
-            touched += 1
-        else:
-            feats.append({
-                "id": _next_id(feats, "pt"), "kind": "lidar_passthrough",
-                "x": round(x, 3), "y": round(y, 3), "yaw": yaw, "radius_m": 0.30,
-                "hits": 1, "last_seen": ts,
-            })
-            touched += 1
-    return touched
+    seq = items or []
+    for item in seq:
+        merge_one_passthrough(feats, item, ts, _find_matching_feature, _next_id)
+    return len(seq)
 
 
 def _decay_cleared_overhangs(feats: list, clear_pts: list, touched_ids: set) -> tuple:
-    if not clear_pts: return feats, 0
+    if not clear_pts:
+        return feats, 0
     kept, removed = [], 0
     for f in feats:
-        if should_decay_overhang(f, clear_pts, touched_ids):
-            f["clear_passes"] = int(f.get("clear_passes", 0)) + 1
-            if f["clear_passes"] >= 2:
-                removed += 1
-                continue
-        kept.append(f)
+        removed += decay_one_overhang(f, clear_pts, touched_ids, kept, should_decay_overhang)
     return kept, removed
 
 
 def _pre_touched_overhang_ids(feats: list, ovh_pts: list) -> set:
     out = set()
     for x, y in ovh_pts:
-        m = _find_matching_feature(feats, "bumper_overhang", float(x), float(y), 0.10)
-        if m is not None:
-            out.add(m["id"])
+        add_pre_touched_id(out, feats, x, y, _find_matching_feature)
     return out
 
 
@@ -249,15 +191,11 @@ def merge_session_observations(existing: list, obs: dict, clear_pts: list = None
 
 
 def _stamp_disk_val(arr: np.ndarray, row: int, col: int, rad: int, val: int):
-    h, w = arr.shape
-    r2 = rad * rad
-    for dr in range(-rad, rad + 1):
-        rr = row + dr
-        if 0 <= rr < h:
-            for dc in range(-rad, rad + 1):
-                cc = col + dc
-                if dr * dr + dc * dc <= r2 and 0 <= cc < w:
-                    arr[rr, cc] = val
+    stamp_disk_coords(arr, row, col, rad, val)
+
+
+def _stamp_disk_bool(mask: np.ndarray, row: int, col: int, rad: int):
+    stamp_disk_coords(mask, row, col, rad, True)
 
 
 def _world_to_rc(x: float, y: float, h: int, res: float, ox: float, oy: float) -> tuple:
@@ -274,8 +212,7 @@ def _near_lidar_occ(lidar_arr, row: int, col: int, res: float, dist_m: float = 0
 
 
 def _overhang_confirmed(f: dict, row: int, col: int, res: float, min_hits: int, lidar_arr, require_multi_run_far: bool) -> bool:
-    runs = int(f.get("runs_seen", 0))
-    hits = int(f.get("hits", 0))
+    runs, hits = int(f.get("runs_seen", 0)), int(f.get("hits", 0))
     if runs >= 2:
         return True
     if not require_multi_run_far:
@@ -283,47 +220,28 @@ def _overhang_confirmed(f: dict, row: int, col: int, res: float, min_hits: int, 
     return hits >= max(3, min_hits) and _near_lidar_occ(lidar_arr, row, col, res, 0.20)
 
 
-def _stamp_disk_bool(mask: np.ndarray, row: int, col: int, rad: int):
-    h, w, r2 = mask.shape[0], mask.shape[1], rad * rad
-    for dr in range(-rad, rad + 1):
-        rr = row + dr
-        if 0 <= rr < h:
-            for dc in range(-rad, rad + 1):
-                cc = col + dc
-                if dr * dr + dc * dc <= r2 and 0 <= cc < w:
-                    mask[rr, cc] = True
-
-
 def rasterize_bumper_overhangs(
-    features: list,
-    h: int,
-    w: int,
-    res: float,
-    ox: float,
-    oy: float,
-    min_hits: int = 2,
-    lidar_arr: np.ndarray = None,
-    require_multi_run_far: bool = False,
+    features: list, h: int, w: int, res: float, ox: float, oy: float,
+    min_hits: int = 2, lidar_arr: np.ndarray = None, require_multi_run_far: bool = False,
 ) -> np.ndarray:
     """Return boolean mask of confirmed bumper_overhang features for planning and live_env."""
     mask, inv_res = np.zeros((h, w), dtype=bool), 1.0 / max(1e-4, float(res))
     for f in features or []:
-        if f.get("kind") != "bumper_overhang":
-            continue
-        row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
-        if _overhang_confirmed(f, row, col, res, min_hits, lidar_arr, require_multi_run_far):
-            _stamp_disk_bool(mask, row, col, max(0, int(round(float(f.get("radius_m", 0.045)) * inv_res))))
+        maybe_stamp_overhang(mask, f, h, res, ox, oy, min_hits, lidar_arr, require_multi_run_far, _world_to_rc, _overhang_confirmed, inv_res)
     return mask
 
 
+def _ir_bias_val(f: dict) -> int:
+    return IR_CLOSER_LOW if f.get("mode") == "ir_closer" else IR_RECESSED
+
+
 def _stamp_ir_feature(ir_arr: np.ndarray, f: dict, h: int, res: float, ox: float, oy: float):
-    kind = f.get("kind")
-    if kind == "ir_bias" and int(f.get("samples", 0)) >= 6 and abs(float(f.get("median_ir_minus_lds_mm", 0.0))) >= 18.0:
+    if is_valid_ir_bias(f):
         row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
-        _stamp_disk_val(ir_arr, row, col, max(1, int(round(0.06 / max(1e-4, res)))), IR_CLOSER_LOW if f.get("mode") == "ir_closer" else IR_RECESSED)
-    elif kind == "lidar_passthrough" and int(f.get("hits", 0)) >= 2:
+        stamp_disk_coords(ir_arr, row, col, max(1, int(round(0.06 / max(1e-4, res)))), _ir_bias_val(f))
+    elif is_valid_passthrough(f):
         row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
-        _stamp_disk_val(ir_arr, row, col, max(1, int(round(0.08 / max(1e-4, res)))), IR_PASSTHROUGH_BARRIER)
+        stamp_disk_coords(ir_arr, row, col, max(1, int(round(0.08 / max(1e-4, res)))), IR_PASSTHROUGH_BARRIER)
 
 
 def build_ir_layer_array(features: list, h: int, w: int, res: float, ox: float, oy: float, lidar_arr: np.ndarray = None) -> np.ndarray:
@@ -341,12 +259,9 @@ def apply_features_to_nav_map(lidar_arr: np.ndarray, features: list, res: float,
     nav = np.array(lidar_arr, dtype=np.uint8, copy=True)
     h, w = nav.shape
     lref = ref_lidar if ref_lidar is not None else lidar_arr
-    ovh = rasterize_bumper_overhangs(features, h, w, res, ox, oy, min_hits=2, lidar_arr=lref, require_multi_run_far=require_multi_run_far)
-    nav[ovh] = 0
+    nav[rasterize_bumper_overhangs(features, h, w, res, ox, oy, min_hits=2, lidar_arr=lref, require_multi_run_far=require_multi_run_far)] = 0
     for f in features or []:
-        if f.get("kind") == "lidar_passthrough" and int(f.get("hits", 0)) >= 2:
-            row, col = _world_to_rc(f["x"], f["y"], h, res, ox, oy)
-            _stamp_disk_val(nav, row, col, max(1, int(round(0.05 / max(1e-4, res)))), 0)
+        maybe_stamp_passthrough_nav(nav, f, h, res, ox, oy, _world_to_rc)
     return nav
 
 
@@ -357,8 +272,7 @@ def nearest_feature(features: list, x: float, y: float, kind: str, max_dist_m: f
 
 def _mark_nav_lidar_discrepancies(ir_arr: np.ndarray, nav_arr: np.ndarray, lid_arr: np.ndarray, res: float):
     """Mark IR_CLOSER_LOW where nav barrier has no nearby LiDAR return (overhang/recess/bench)."""
-    tol = max(1, int(round(0.03 / max(0.005, float(res)))))
-    lid_occ = lid_arr < 100
+    tol, lid_occ = max(1, int(round(0.03 / max(0.005, float(res))))), lid_arr < 100
     h, w = lid_occ.shape
     px = np.pad(lid_occ, ((0, 0), (tol, tol)), mode="constant", constant_values=False)
     row_dil = np.zeros_like(lid_occ)
@@ -368,23 +282,17 @@ def _mark_nav_lidar_discrepancies(ir_arr: np.ndarray, nav_arr: np.ndarray, lid_a
     near_lid = np.zeros_like(lid_occ)
     for dr in range(-tol, tol + 1):
         near_lid |= py[tol + dr : tol + dr + h, :]
-    missing = (nav_arr < 100) & (~near_lid)
-    ir_arr[missing & ((ir_arr == IR_UNOBSERVED) | (ir_arr == IR_AGREES))] = IR_CLOSER_LOW
+    ir_arr[((nav_arr < 100) & (~near_lid)) & ((ir_arr == IR_UNOBSERVED) | (ir_arr == IR_AGREES))] = IR_CLOSER_LOW
 
 
 def _overlay_aux_ir_layers(ir_arr: np.ndarray, aux_layers: dict, specular_mask):
-    if aux_layers:
-        for key, val in (("ir_closer", IR_CLOSER_LOW), ("ir_recessed", IR_RECESSED), ("ir_passthrough", IR_PASSTHROUGH_BARRIER)):
-            apply_aux_ir_grid(ir_arr, aux_layers.get(key), val)
-    if specular_mask is not None and specular_mask.shape == ir_arr.shape and np.any(specular_mask):
-        ir_arr[specular_mask & (ir_arr == IR_AGREES)] = IR_RECESSED
+    for key, val in (("ir_closer", IR_CLOSER_LOW), ("ir_recessed", IR_RECESSED), ("ir_passthrough", IR_PASSTHROUGH_BARRIER)):
+        apply_aux_ir_grid(ir_arr, (aux_layers or {}).get(key), val)
+    apply_specular_ir(ir_arr, specular_mask, IR_AGREES, IR_RECESSED)
 
 
 def _save_aux_layers(aux_path: str, aux_layers: dict, shape: tuple) -> bool:
-    payload = {}
-    for k, v in (aux_layers or {}).items():
-        if v is not None and getattr(v, "shape", None) == shape:
-            payload[k] = np.asarray(v)
+    payload = filter_aux_payload(aux_layers, shape)
     if not payload:
         return False
     tmp = f"{aux_path}.tmp.{os.getpid()}.npz"
@@ -393,13 +301,16 @@ def _save_aux_layers(aux_path: str, aux_layers: dict, shape: tuple) -> bool:
     return True
 
 
+def _read_aux_npz(aux_path: str, shape: tuple):
+    with np.load(aux_path) as data:
+        return {k: np.array(data[k]) for k in data.files if data[k].shape == shape} or None
+
+
 def _load_aux_layers(aux_path: str, shape: tuple):
     if not os.path.exists(aux_path):
         return None
     try:
-        with np.load(aux_path) as data:
-            out = {k: np.array(data[k]) for k in data.files if data[k].shape == shape}
-        return out or None
+        return _read_aux_npz(aux_path, shape)
     except Exception:
         return None
 
@@ -411,13 +322,8 @@ def load_aux_layers(maps_dir: str, shape: tuple):
 
 def clear_aux_layers(maps_dir: str):
     """Remove stale map_aux.npz from maps_dir and its HA mirror if present."""
-    aux_path = os.path.join(maps_dir, "map_aux.npz")
-    for p in (aux_path, os.path.join("/homeassistant/neato_nav2", "map_aux.npz") if os.path.abspath(maps_dir) == os.path.abspath("/data/maps") else ""):
-        if p and os.path.exists(p):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+    for p in (os.path.join(maps_dir, "map_aux.npz"), ha_aux_path_if_default(maps_dir)):
+        remove_if_exists(p)
 
 
 def _build_nav_layer_out(bake: bool, disp_out, nav_arr, lidar_arr, feats, res, ox, oy, multi_far: bool) -> np.ndarray:
@@ -434,8 +340,7 @@ def _write_and_mirror_layers(maps_dir: str, res: float, ox: float, oy: float, li
     _atomic_write_bytes(paths[3], _yaml_for("map_ir.pgm", res, ox, oy).encode("utf-8"))
     _atomic_save_pgm(paths[4], nav_out)
     _atomic_save_pgm(paths[5], disp_out)
-    for p in paths + ([aux_path] if aux_saved else []):
-        _mirror_to_ha(p, maps_dir)
+    maybe_mirror_all(paths + ([aux_path] if aux_saved else []), maps_dir, _mirror_to_ha)
 
 
 def rebuild_layers_from_clean(
@@ -451,10 +356,8 @@ def rebuild_layers_from_clean(
     lid_out, disp_out = np.array(lidar_arr, dtype=np.uint8, copy=True), np.array(display_arr, dtype=np.uint8, copy=True)
     ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=lid_out)
     nav_out = _build_nav_layer_out(bake_features_to_nav, disp_out, nav_arr, lid_out, feats, res, ox, oy, (raw_arr is not None) or (eff_aux is not None))
-    if raw_arr is not None and islands:
-        from map_furniture_layers import apply_furniture_sensor_layers
-        apply_furniture_sensor_layers(raw_arr, nav_out, lid_out, ir_arr, islands, res, display_arr=disp_out)
-    _overlay_aux_ir_layers(ir_arr, eff_aux or {}, specular_mask)
+    maybe_apply_furniture_layers(raw_arr, nav_out, lid_out, ir_arr, islands, res, disp_out)
+    _overlay_aux_ir_layers(ir_arr, eff_aux, specular_mask)
     _mark_nav_lidar_discrepancies(ir_arr, nav_out, lid_out, res)
     _write_and_mirror_layers(maps_dir, res, ox, oy, lid_out, ir_arr, nav_out, disp_out, aux_path, aux_saved)
     return {"features": len(feats), "shape": [h, w], "resolution": float(res)}
@@ -468,16 +371,27 @@ def _ensure_layer_pair(pgm_p: str, yml_p: str, img_name: str, res: float, ox: fl
     return True
 
 
+def _build_missing_ir(maps_dir: str, h: int, w: int, res: float, ox: float, oy: float, nav_arr: np.ndarray) -> np.ndarray:
+    feats = load_sensor_features(os.path.join(maps_dir, "sensor_features.json"))
+    return build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=nav_arr)
+
+
+def _mirror_if_changed(changed: bool, paths: list, maps_dir: str) -> None:
+    if changed:
+        maybe_mirror_all(paths, maps_dir, _mirror_to_ha)
+
+
 def ensure_map_layers(maps_dir: str = "/data/maps") -> dict:
     """Ensure map_lidar and map_ir layers exist and match map.pgm shape and metadata."""
     nav_pgm = os.path.join(maps_dir, "map.pgm")
-    if not os.path.exists(nav_pgm): return {"ok": False}
+    if not os.path.exists(nav_pgm):
+        return {"ok": False}
     res, ox, oy = _read_yaml_meta(os.path.join(maps_dir, "map.yaml"))
-    with Image.open(nav_pgm) as im: nav_arr = np.array(im.convert("L"), dtype=np.uint8)
+    with Image.open(nav_pgm) as im:
+        nav_arr = np.array(im.convert("L"), dtype=np.uint8)
     h, w = nav_arr.shape
     paths = [os.path.join(maps_dir, n) for n in ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml")]
     c1 = _ensure_layer_pair(paths[0], paths[1], "map_lidar.pgm", res, ox, oy, lambda: nav_arr)
-    c2 = _ensure_layer_pair(paths[2], paths[3], "map_ir.pgm", res, ox, oy, lambda: build_ir_layer_array(load_sensor_features(os.path.join(maps_dir, "sensor_features.json")), h, w, res, ox, oy, lidar_arr=nav_arr))
-    if c1 or c2:
-        for p in paths: _mirror_to_ha(p, maps_dir)
+    c2 = _ensure_layer_pair(paths[2], paths[3], "map_ir.pgm", res, ox, oy, lambda: _build_missing_ir(maps_dir, h, w, res, ox, oy, nav_arr))
+    _mirror_if_changed(c1 or c2, paths, maps_dir)
     return {"ok": True, "changed": c1 or c2, "shape": [h, w], "resolution": res}

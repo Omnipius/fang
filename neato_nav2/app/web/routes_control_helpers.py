@@ -1,0 +1,365 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Flat, zero-nesting helpers and module-level aiohttp handlers for routes_control."""
+
+import asyncio
+import time
+from aiohttp import web
+
+from map_furniture_recognition import load_furniture_outlines
+from map_polish import compute_dock_meta
+from web.config import ADDON_VERSION
+
+
+async def run_bg(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
+
+
+def is_returning_state(mgr, ms: dict) -> bool:
+    return bool(mgr.docking_active) or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower())
+
+
+def is_error_top_state(mgr, s: dict, ms_st: str) -> bool:
+    return bool(mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"))
+
+
+def derive_top_state(mgr, live: dict, ms: dict) -> str:
+    s, ms_st = live["status"], ms["state"]
+    if is_error_top_state(mgr, s, ms_st):
+        return "error"
+    if is_returning_state(mgr, ms):
+        return "returning"
+    return _derive_non_error_state(live, ms_st, s)
+
+
+def _derive_non_error_state(live: dict, ms_st: str, s: dict) -> str:
+    if ms_st == "running":
+        return "cleaning"
+    if ms_st == "recharging" or s.get("ext_pwr") == 1:
+        return "docked"
+    return "navigating" if live["nav_state"] == "navigating" else "idle"
+
+
+def _idle_nav(live: dict) -> bool:
+    return live.get("nav_state") != "navigating" and (live.get("status") or {}).get("busy") is None
+
+
+def is_idle_for_dock(mgr, mission) -> bool:
+    ms_st = (mission.get_status() or {}).get("state")
+    return ms_st not in ("running", "recharging", "stopping") and _idle_nav(mgr.get_live_state(force=True) or {})
+
+
+def check_idle_once(mgr, mission) -> bool:
+    try:
+        return is_idle_for_dock(mgr, mission)
+    except Exception:
+        return True
+
+
+def estop_call_path(mgr, path: str) -> None:
+    try:
+        mgr.call_driver("POST", path, None, timeout=4.0)
+    except Exception:
+        pass
+
+
+def estop_halt_motors(mgr) -> None:
+    if not mgr.is_running():
+        return
+    for path in ("/internal/stop", "/internal/vacuum_off", "/internal/brush_off"):
+        estop_call_path(mgr, path)
+
+
+def engaged_dock_err(mgr):
+    if mgr.is_running() and mgr.get_live_state(force=True)["status"].get("engaged"):
+        return None
+    eng = mgr.engage()
+    return None if eng.get("success") else eng
+
+
+def mqtt_toggle_keepout(mgr, kid, val) -> None:
+    mgr.zones_mgr.toggle_keepout(kid, val)
+    mgr.sync_keepout_mask()
+    if mgr.mqtt_bridge:
+        mgr.mqtt_bridge.publish_discovery()
+        mgr.mqtt_bridge.publish_state()
+
+
+def mqtt_stop(mgr, mission) -> None:
+    mission.cancel()
+    if mgr.is_running():
+        mgr.call_driver("POST", "/internal/stop", timeout=5.0)
+    if mgr.mqtt_bridge:
+        mgr.mqtt_bridge.publish_state()
+
+
+def idle_watchdog_loop(tick_fn, mgr, mission) -> None:
+    while True:
+        time.sleep(15.0)
+        _safe_watchdog_tick(tick_fn, mgr, mission)
+
+
+def _safe_watchdog_tick(tick_fn, mgr, mission) -> None:
+    try:
+        tick_fn(mgr, mission)
+    except Exception as exc:
+        mgr.get_logger().warning(f"Idle watchdog error: {exc}")
+
+
+def hash_asset_file(h, path: str) -> None:
+    import os
+    if not os.path.exists(path):
+        return
+    with open(path, "rb") as f:
+        h.update(f.read())
+
+
+def _live_meta_valid(live_meta) -> bool:
+    return isinstance(live_meta, dict) and bool(live_meta.get("width")) and bool(live_meta.get("height"))
+
+
+def pick_active_meta(mgr):
+    if mgr.stack_mode != "mapping":
+        return mgr.meta
+    live_meta = (mgr.get_live_state().get("status") or {}).get("live_map_meta")
+    return live_meta if _live_meta_valid(live_meta) else mgr.meta
+
+
+def live_or_static_meta(mgr):
+    m = pick_active_meta(mgr)
+    if not isinstance(m, dict):
+        return m
+    out = {**m, "furniture_outlines": [] if mgr.stack_mode == "mapping" else load_furniture_outlines()}
+    dock = compute_dock_meta(m)
+    if dock is not None:
+        out["dock"] = dock
+    return out
+
+
+def sleep_stack(mgr) -> dict:
+    if not mgr.is_running():
+        return {"success": True, "message": "Already in standby"}
+    if mgr.get_live_state(force=True)["status"].get("engaged"):
+        return {"success": False, "message": "Disengage robot first"}
+    return mgr.stop_stack()
+
+
+def build_state_payload(mgr, mission) -> dict:
+    live, ms = mgr.get_live_state(), mission.get_status()
+    show_prev = ms["state"] in ("running", "recharging", "stopping") or bool(ms.get("actual_path"))
+    return {
+        "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
+        "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode, "mission": ms,
+        "keepout_sync": live["keepout_sync"], "error_state": mgr.error_state,
+        "last_motion": mgr.last_motion_summary, "preview": mgr.last_preview if show_prev else None,
+    }
+
+
+def build_diag_payload(mgr) -> dict:
+    return {
+        "version": ADDON_VERSION, "error_state": mgr.error_state,
+        "last_fault": mgr.diag.load_last_fault_full(),
+        "live_snapshot": mgr.capture_snapshot() if mgr.is_running() else None,
+        "runs": mgr.diag.list_runs(limit=15),
+    }
+
+
+def _ensure_started_for_cal(mgr):
+    if mgr.is_running():
+        return None
+    wake = mgr.ensure_started(45.0)
+    return None if wake.get("success") else wake
+
+
+def _ensure_engaged_for_cal(mgr):
+    if (mgr.get_live_state(force=True).get("status") or {}).get("engaged"):
+        return None
+    eng = mgr.engage()
+    return None if eng.get("success") else eng
+
+
+def do_auto_cal_start(mgr) -> dict:
+    err = _ensure_started_for_cal(mgr) or _ensure_engaged_for_cal(mgr)
+    return err if err is not None else mgr.call_driver("POST", "/internal/calibration/auto_start", {}, timeout=10.0)
+
+
+def do_auto_cal_status(mgr) -> dict:
+    if not mgr.is_running():
+        return {"active": False, "phase": "idle", "message": "Standby"}
+    return mgr.call_driver("GET", "/internal/calibration/auto_status", None, 5.0)
+
+
+async def json_bg(fn, *args):
+    return web.json_response(await run_bg(fn, *args))
+
+
+async def read_json_dict(request) -> dict:
+    try:
+        data = await request.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def calib_busy(mgr, mission) -> bool:
+    return mgr.is_running() or mission.get_status()["state"] in ("running", "recharging")
+
+
+def set_app_ctx(app, ctx: dict) -> None:
+    if hasattr(app, "__setitem__"):
+        app["_rc_ctx"] = ctx
+    else:
+        setattr(app, "_rc_ctx", ctx)
+
+
+def _ctx(request) -> dict:
+    app = request.app
+    return app["_rc_ctx"] if hasattr(app, "__getitem__") else getattr(app, "_rc_ctx")
+
+
+async def h_calib_step(request):
+    c = _ctx(request)
+    if calib_busy(c["mgr"], c["mission"]):
+        return web.json_response({"error": "Disengage / stop Nav2 & cleaning mission before running hardware calibration."}, status=409)
+    step_name = str((await read_json_dict(request)).get("step", "")).strip()
+    return await _start_calib_step(c["calibrator"], step_name)
+
+
+async def _start_calib_step(calibrator, step_name: str):
+    try:
+        await run_bg(calibrator.start_step, step_name)
+    except (ValueError, RuntimeError) as exc:
+        return web.json_response({"error": str(exc)}, status=409)
+    return web.json_response({"started": True, "step": step_name, "status": await run_bg(calibrator.get_status)})
+
+
+async def h_calib_apply(request):
+    calibrator = _ctx(request)["calibrator"]
+    try:
+        saved = await run_bg(calibrator.apply_draft)
+        return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
+    except Exception as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+
+async def h_calib_reset(request):
+    calibrator = _ctx(request)["calibrator"]
+    saved = await run_bg(calibrator.reset_defaults)
+    return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
+
+
+async def h_disengage(request):
+    c = _ctx(request)
+    c["mission"].cancel()
+    return await json_bg(c["mgr"].disengage)
+
+
+async def h_estop(request):
+    c = _ctx(request)
+    return await json_bg(c["estop"], c["mgr"], c["mission"])
+
+
+async def h_dock(request):
+    c = _ctx(request)
+    return await json_bg(c["start_dock"], c["mgr"], c["mission"], "api dock", True)
+
+
+async def h_diag(request):
+    return await json_bg(build_diag_payload, _ctx(request)["mgr"])
+
+
+async def h_diag_run(request):
+    rec = await run_bg(_ctx(request)["mgr"].diag.load_run, request.match_info["id"])
+    return web.json_response({"error": "Run not found"}, status=404) if rec is None else web.json_response(rec)
+
+
+async def h_auto_cal_start(request):
+    return await json_bg(do_auto_cal_start, _ctx(request)["mgr"])
+
+
+async def h_auto_cal_stop(request):
+    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/calibration/auto_stop", {}, 5.0)
+
+
+async def h_auto_cal_status(request):
+    return await json_bg(do_auto_cal_status, _ctx(request)["mgr"])
+
+
+async def h_index(request):
+    return web.Response(text=await run_bg(_ctx(request)["index"]), content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def h_meta(request):
+    return await json_bg(live_or_static_meta, _ctx(request)["mgr"])
+
+
+async def h_state(request):
+    c = _ctx(request)
+    return await json_bg(build_state_payload, c["mgr"], c["mission"])
+
+
+async def h_wake(request):
+    return await json_bg(_ctx(request)["mgr"].ensure_started, 45.0)
+
+
+async def h_sleep(request):
+    return await json_bg(sleep_stack, _ctx(request)["mgr"])
+
+
+async def h_stop(request):
+    c = _ctx(request)
+    mgr, mission = c["mgr"], c["mission"]
+    dock_after = bool((await read_json_dict(request)).get("dock", False))
+    mission.cancel()
+    res = await run_bg(mgr.call_driver, "POST", "/internal/stop", None, 5.0)
+    return web.json_response(_maybe_start_stop_dock(c["start_dock"], mgr, mission, res, dock_after))
+
+
+def _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after: bool) -> dict:
+    if not dock_after:
+        return res
+    start_dock_fn(mgr, mission, "stop dock", blocking=False)
+    base = res if isinstance(res, dict) else {"success": True}
+    return {**base, "docking": True}
+
+
+async def h_nav(request):
+    d = await request.json()
+    return await json_bg(_ctx(request)["mgr"].send_nav_goal, d["x"], d["y"], d.get("yaw", 0.0), d.get("has_yaw", "yaw" in d))
+
+
+async def h_initialpose(request):
+    d = await request.json()
+    return await json_bg(_ctx(request)["mgr"].publish_initial_pose, d.get("x", 0.0), d.get("y", 0.0), d.get("yaw", 0.0))
+
+
+async def h_relocalize(request):
+    data = await read_json_dict(request)
+    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/relocalize", {"force_global": bool(data.get("force_global", False))}, 20.0)
+
+
+async def h_engage(request):
+    return await json_bg(_ctx(request)["mgr"].engage)
+
+
+async def h_undock(request):
+    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/undock", None, 35.0)
+
+
+async def h_uart_recover(request):
+    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/uart_recover", {}, 35.0)
+
+
+async def h_error_clear(request):
+    c = _ctx(request)
+    return await json_bg(c["clear_errors"], c["mgr"], c["mission"])
+
+
+async def h_calibration(request):
+    return await json_bg(_ctx(request)["calibrator"].get_status)
+
+
+def make_driver_post_handler(path: str):
+    async def _handler(request):
+        return await json_bg(_ctx(request)["mgr"].call_driver, "POST", f"/internal/{path}", None, 10.0)
+    return _handler
