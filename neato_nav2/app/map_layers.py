@@ -15,6 +15,8 @@ import shutil
 import numpy as np
 from PIL import Image
 
+from map_clean_helpers import apply_aux_ir_grid, should_decay_overhang
+
 MAP_LIDAR_PGM = "/data/maps/map_lidar.pgm"
 MAP_LIDAR_YAML = "/data/maps/map_lidar.yaml"
 MAP_IR_PGM = "/data/maps/map_ir.pgm"
@@ -83,17 +85,20 @@ def _read_yaml_meta(yaml_p: str) -> tuple:
     return res, ox, oy
 
 
+def _coerce_features_list(data) -> list:
+    if isinstance(data, dict):
+        feats = data.get("features") or []
+        return feats if isinstance(feats, list) else []
+    return data if isinstance(data, list) else []
+
+
 def load_sensor_features(path: str = SENSOR_FEATURES_JSON) -> list:
     """Load persisted multi-sensor discrepancy features from JSON."""
     if not path or not os.path.exists(path):
         return []
     try:
         with open(path, "r", encoding="utf-8") as fp:
-            data = json.load(fp)
-        if isinstance(data, dict):
-            feats = data.get("features") or []
-            return feats if isinstance(feats, list) else []
-        return data if isinstance(data, list) else []
+            return _coerce_features_list(json.load(fp))
     except Exception:
         return []
 
@@ -199,15 +204,10 @@ def _merge_passthrough(feats: list, items: list, ts: str) -> int:
 
 
 def _decay_cleared_overhangs(feats: list, clear_pts: list, touched_ids: set) -> tuple:
-    if not clear_pts:
-        return feats, 0
+    if not clear_pts: return feats, 0
     kept, removed = [], 0
     for f in feats:
-        if f.get("kind") != "bumper_overhang" or f.get("id") in touched_ids:
-            kept.append(f)
-            continue
-        fx, fy = float(f["x"]), float(f["y"])
-        if any(math.hypot(float(cx) - fx, float(cy) - fy) < 0.09 for cx, cy in clear_pts):
+        if should_decay_overhang(f, clear_pts, touched_ids):
             f["clear_passes"] = int(f.get("clear_passes", 0)) + 1
             if f["clear_passes"] >= 2:
                 removed += 1
@@ -232,13 +232,19 @@ def _cap_features(feats: list, max_features: int) -> list:
     return feats[:max_features]
 
 
+def _opt_list(val) -> list:
+    return val if val else []
+
+
 def merge_session_observations(existing: list, obs: dict, clear_pts: list = None, max_features: int = 200) -> tuple:
     """Merge localized session observations into persistent world-meter features and decay stale overhangs."""
-    feats, ts, src = [dict(f) for f in (existing or [])], _now_iso(), (obs or {})
-    ovh_pts = src.get("bumper_overhang") or []
+    feats, ts, src = [dict(f) for f in _opt_list(existing)], _now_iso(), (obs or {})
+    ovh_pts = _opt_list(src.get("bumper_overhang"))
     pre_touched = _pre_touched_overhang_ids(feats, ovh_pts)
-    n_ovh, n_ir, n_pt = _merge_overhangs(feats, ovh_pts, ts), _merge_ir_bias(feats, src.get("ir_bias") or [], ts), _merge_passthrough(feats, src.get("lidar_passthrough") or [], ts)
-    feats, removed = _decay_cleared_overhangs(feats, clear_pts or [], pre_touched)
+    n_ovh = _merge_overhangs(feats, ovh_pts, ts)
+    n_ir = _merge_ir_bias(feats, _opt_list(src.get("ir_bias")), ts)
+    n_pt = _merge_passthrough(feats, _opt_list(src.get("lidar_passthrough")), ts)
+    feats, removed = _decay_cleared_overhangs(feats, _opt_list(clear_pts), pre_touched)
     return _cap_features(feats, max_features), {"overhang_updates": n_ovh, "ir_bias_updates": n_ir, "passthrough_updates": n_pt, "removed": removed}
 
 
@@ -369,12 +375,9 @@ def _mark_nav_lidar_discrepancies(ir_arr: np.ndarray, nav_arr: np.ndarray, lid_a
 def _overlay_aux_ir_layers(ir_arr: np.ndarray, aux_layers: dict, specular_mask):
     if aux_layers:
         for key, val in (("ir_closer", IR_CLOSER_LOW), ("ir_recessed", IR_RECESSED), ("ir_passthrough", IR_PASSTHROUGH_BARRIER)):
-            grid = aux_layers.get(key)
-            if grid is not None and grid.shape == ir_arr.shape:
-                ir_arr[grid >= 2] = val
+            apply_aux_ir_grid(ir_arr, aux_layers.get(key), val)
     if specular_mask is not None and specular_mask.shape == ir_arr.shape and np.any(specular_mask):
-        mask = specular_mask & (ir_arr == IR_AGREES)
-        ir_arr[mask] = IR_RECESSED
+        ir_arr[specular_mask & (ir_arr == IR_AGREES)] = IR_RECESSED
 
 
 def _save_aux_layers(aux_path: str, aux_layers: dict, shape: tuple) -> bool:
@@ -457,30 +460,24 @@ def rebuild_layers_from_clean(
     return {"features": len(feats), "shape": [h, w], "resolution": float(res)}
 
 
+def _ensure_layer_pair(pgm_p: str, yml_p: str, img_name: str, res: float, ox: float, oy: float, arr_fn) -> bool:
+    if os.path.exists(pgm_p) and os.path.exists(yml_p):
+        return False
+    _atomic_save_pgm(pgm_p, arr_fn())
+    _atomic_write_bytes(yml_p, _yaml_for(img_name, res, ox, oy).encode("utf-8"))
+    return True
+
+
 def ensure_map_layers(maps_dir: str = "/data/maps") -> dict:
     """Ensure map_lidar and map_ir layers exist and match map.pgm shape and metadata."""
     nav_pgm = os.path.join(maps_dir, "map.pgm")
-    nav_yml = os.path.join(maps_dir, "map.yaml")
-    if not os.path.exists(nav_pgm):
-        return {"ok": False}
-    res, ox, oy = _read_yaml_meta(nav_yml)
-    with Image.open(nav_pgm) as im:
-        nav_arr = np.array(im.convert("L"), dtype=np.uint8)
+    if not os.path.exists(nav_pgm): return {"ok": False}
+    res, ox, oy = _read_yaml_meta(os.path.join(maps_dir, "map.yaml"))
+    with Image.open(nav_pgm) as im: nav_arr = np.array(im.convert("L"), dtype=np.uint8)
     h, w = nav_arr.shape
-    lidar_pgm, lidar_yml = os.path.join(maps_dir, "map_lidar.pgm"), os.path.join(maps_dir, "map_lidar.yaml")
-    ir_pgm, ir_yml = os.path.join(maps_dir, "map_ir.pgm"), os.path.join(maps_dir, "map_ir.yaml")
-    changed = False
-    if not os.path.exists(lidar_pgm) or not os.path.exists(lidar_yml):
-        _atomic_save_pgm(lidar_pgm, nav_arr)
-        _atomic_write_bytes(lidar_yml, _yaml_for("map_lidar.pgm", res, ox, oy).encode("utf-8"))
-        changed = True
-    if not os.path.exists(ir_pgm) or not os.path.exists(ir_yml):
-        feats = load_sensor_features(os.path.join(maps_dir, "sensor_features.json"))
-        ir_arr = build_ir_layer_array(feats, h, w, res, ox, oy, lidar_arr=nav_arr)
-        _atomic_save_pgm(ir_pgm, ir_arr)
-        _atomic_write_bytes(ir_yml, _yaml_for("map_ir.pgm", res, ox, oy).encode("utf-8"))
-        changed = True
-    if changed:
-        for p in (lidar_pgm, lidar_yml, ir_pgm, ir_yml):
-            _mirror_to_ha(p, maps_dir)
-    return {"ok": True, "changed": changed, "shape": [h, w], "resolution": res}
+    paths = [os.path.join(maps_dir, n) for n in ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml")]
+    c1 = _ensure_layer_pair(paths[0], paths[1], "map_lidar.pgm", res, ox, oy, lambda: nav_arr)
+    c2 = _ensure_layer_pair(paths[2], paths[3], "map_ir.pgm", res, ox, oy, lambda: build_ir_layer_array(load_sensor_features(os.path.join(maps_dir, "sensor_features.json")), h, w, res, ox, oy, lidar_arr=nav_arr))
+    if c1 or c2:
+        for p in paths: _mirror_to_ha(p, maps_dir)
+    return {"ok": True, "changed": c1 or c2, "shape": [h, w], "resolution": res}

@@ -6,6 +6,8 @@ from collections import deque
 
 import numpy as np
 
+from map_clean_helpers import bumpout_face_hits, is_overhang_cell_isolated
+
 
 def _axis_view(arr: np.ndarray, horizontal: bool) -> np.ndarray:
     return arr.T if horizontal else arr
@@ -65,20 +67,18 @@ def _slit_cell_blocked(occ_v, vis_v, r: int, p: int) -> bool:
     return bool(occ_v[r, p]) or (vis_v is not None and bool(vis_v[r, p]))
 
 
-def _has_narrow_wall_slit(occ_v, ext_v, vis_v, r: int, c: int, wdir: int, max_gap: int) -> bool:
-    w = occ_v.shape[1]
-    p = _skip_occ_run(occ_v, r, c, wdir, max_gap)
-    if p is None:
-        return False
-    gap = 0
+def _scan_slit_gap(occ_v, ext_v, vis_v, r: int, p: int, wdir: int, max_gap: int):
+    w, gap = occ_v.shape[1], 0
     while 0 <= p < w and gap < max_gap:
-        if ext_v[r, p]:
-            return gap >= 1
-        if _slit_cell_blocked(occ_v, vis_v, r, p):
-            return False
-        gap += 1
-        p += wdir
+        if ext_v[r, p]: return gap >= 1
+        if _slit_cell_blocked(occ_v, vis_v, r, p): return False
+        gap, p = gap + 1, p + wdir
     return 0 <= p < w and gap >= 1 and bool(ext_v[r, p])
+
+
+def _has_narrow_wall_slit(occ_v, ext_v, vis_v, r: int, c: int, wdir: int, max_gap: int) -> bool:
+    p = _skip_occ_run(occ_v, r, c, wdir, max_gap)
+    return False if p is None else _scan_slit_gap(occ_v, ext_v, vis_v, r, p, wdir, max_gap)
 
 
 def _has_open_room_side(free_v, r: int, c: int, rdir: int, need_px: int) -> bool:
@@ -241,20 +241,17 @@ def _has_dense_deep_hits(anchor_col: np.ndarray, depths: np.ndarray) -> bool:
     return int(np.count_nonzero(wall_hits[:d0])) >= 4 and int(np.count_nonzero(wall_hits[d1 + 1 :])) >= 4
 
 
+def _gap_room_ok(free_v, dist_col: np.ndarray, g0: int, g1: int, c: int, wdir: int) -> bool:
+    rc, n = c - wdir, float(g1 - g0 + 1)
+    room_ok = int(np.count_nonzero(free_v[g0 : g1 + 1, rc])) if 0 <= rc < free_v.shape[1] else 0
+    return (room_ok / n) >= 0.70 and (int(np.count_nonzero(dist_col[g0 : g1 + 1] >= 0)) / n) >= 0.85
+
+
 def _fill_gap_if_valid(fill_v, anchor_v, free_v, dist_col: np.ndarray, vis_v, g0: int, g1: int, c: int, wdir: int) -> bool:
-    if vis_v is not None and np.any(vis_v[g0 : g1 + 1, c]):
-        return False
-    if int(np.count_nonzero(anchor_v[g0 : g1 + 1, c])) < 2:
-        return False
+    if vis_v is not None and np.any(vis_v[g0 : g1 + 1, c]): return False
     depths = dist_col[g0 : g1 + 1]
-    if not _has_dense_deep_hits(anchor_v[g0 : g1 + 1, c], depths):
-        return False
-    w = fill_v.shape[1]
-    rc = c - wdir
-    n = float(g1 - g0 + 1)
-    room_ok = int(np.count_nonzero(free_v[g0 : g1 + 1, rc])) if 0 <= rc < w else 0
-    if (room_ok / n) < 0.70 or (int(np.count_nonzero(depths >= 0)) / n) < 0.85:
-        return False
+    if int(np.count_nonzero(anchor_v[g0 : g1 + 1, c])) < 2 or not _has_dense_deep_hits(anchor_v[g0 : g1 + 1, c], depths): return False
+    if not _gap_room_ok(free_v, dist_col, g0, g1, c, wdir): return False
     _stamp_recess_rows(fill_v, g0, c, wdir, depths)
     return True
 
@@ -382,17 +379,8 @@ def _bumpout_bounds(ext_v, vis_v, br: int, bc: int, wdir: int, res: float):
 
 def _pick_bumpout_face_c(close_v, s0: int, s1: int, br: int, bc: int, wdir: int) -> int:
     """Snap a bumper-anchored bump-out to the close-range corner leg hit near the bumper tap."""
-    if close_v is None:
-        return bc
-    w = close_v.shape[1]
-    hits = [
-        bc + wdir * d
-        for r in range(max(s0, br - 2), min(s1, br + 2) + 1)
-        for d in range(0, 4)
-        if 0 <= bc + wdir * d < w and close_v[r, bc + wdir * d]
-    ]
-    if not hits:
-        return bc
+    hits = bumpout_face_hits(close_v, s0, s1, br, bc, wdir) if close_v is not None else []
+    if not hits: return bc
     return max(hits) if wdir < 0 else min(hits)
 
 
@@ -400,11 +388,7 @@ def _trim_overhang_row(trim_v, ext_v, r: int, s0: int, s1: int, face_c: int, wdi
     h_v, w_v = ext_v.shape
     for d in range(1, max_trim + 1):
         c = face_c - wdir * d
-        if not (0 <= c < w_v) or not ext_v[r, c]:
-            continue
-        cont_lo = s0 > 0 and bool(ext_v[s0 - 1, c])
-        cont_hi = s1 + 1 < h_v and bool(ext_v[s1 + 1, c])
-        if not (cont_lo or cont_hi):
+        if is_overhang_cell_isolated(ext_v, s0, s1, r, c, h_v, w_v):
             trim_v[r, c] = True
 
 
@@ -443,18 +427,20 @@ def _square_one_bumpout(fill_v, trim_v, ext_v, vis_v, close_v, br: int, bc: int,
     return True
 
 
+def _square_comp_primary_axis(fill_mask, trim_mask, ext, vis, close_anchor, pts: list, res: float):
+    ys, xs = zip(*pts)
+    my, mx = int(round(np.mean(ys))), int(round(np.mean(xs)))
+    for horiz, wdir in ((False, -1), (False, 1), (True, -1), (True, 1)):
+        vv = _axis_view(vis, horiz) if vis is not None else None
+        cv = _axis_view(close_anchor, horiz) if close_anchor is not None else None
+        r0, c0 = (mx, my) if horiz else (my, mx)
+        if _square_one_bumpout(_axis_view(fill_mask, horiz), _axis_view(trim_mask, horiz), _axis_view(ext, horiz), vv, cv, r0, c0, wdir, res):
+            return
+
+
 def _square_bumper_anchored_bumpouts(fill_mask, trim_mask, ext, vis, close_anchor, bm: np.ndarray, res: float):
     for pts in _bumper_components(bm):
-        ys, xs = zip(*pts)
-        # Only square the primary wall-facing axis (skip perpendicular side-wall false matches).
-        for horiz, wdir in ((False, -1), (False, 1), (True, -1), (True, 1)):
-            fv, tv, ev = _axis_view(fill_mask, horiz), _axis_view(trim_mask, horiz), _axis_view(ext, horiz)
-            vv = _axis_view(vis, horiz) if vis is not None else None
-            cv = _axis_view(close_anchor, horiz) if close_anchor is not None else None
-            r0 = int(round(np.mean(xs if horiz else ys)))
-            c0 = int(round(np.mean(ys if horiz else xs)))
-            if _square_one_bumpout(fv, tv, ev, vv, cv, r0, c0, wdir, res):
-                break
+        _square_comp_primary_axis(fill_mask, trim_mask, ext, vis, close_anchor, pts, res)
 
 
 def _coerce_bool_grid(mask, shape: tuple):

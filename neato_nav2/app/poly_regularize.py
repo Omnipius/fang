@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 
+from poly_reg_helpers import axis_ripple_bounds, drop_span_indices, is_cardinal_pair, mids_within_perp, step_1px_aligned
 from poly_straighten import straighten_cardinal_wall_runs
 
 
@@ -227,33 +228,20 @@ def _coord_span(mids: list, axis: int) -> float:
 
 
 def _is_axis_ripple(a, b, mids: list, along: int, perp: int, resolution: float = 0.05) -> bool:
-    res = max(0.01, float(resolution))
-    d_perp_max = 1.05 if res >= 0.035 else 0.65
-    along_lo, along_hi = 0.20 / res, (1.20 if res >= 0.035 else 0.70) / res
-    span_max = 3.0 if res >= 0.035 else max(1.0, 0.025 / res)
-    d_along = abs(b[along] - a[along])
-    d_perp = abs(b[perp] - a[perp])
-    mid_perp = 0.5 * (a[perp] + b[perp])
-    return (
-        d_perp <= d_perp_max
-        and along_lo <= d_along <= along_hi
-        and _coord_span(mids, along) <= span_max
-        and all(abs(m[perp] - mid_perp) <= d_perp_max for m in mids)
-    )
+    d_perp_max, along_lo, along_hi, span_max = axis_ripple_bounds(max(0.01, float(resolution)))
+    d_along, d_perp = abs(b[along] - a[along]), abs(b[perp] - a[perp])
+    if d_perp > d_perp_max or not (along_lo <= d_along <= along_hi): return False
+    return _coord_span(mids, along) <= span_max and mids_within_perp(mids, perp, 0.5 * (a[perp] + b[perp]), d_perp_max)
 
 
 def _try_collapse_ripple_at(p: list, i: int, span: int, resolution: float = 0.05):
     n = len(p)
-    a, b = p[(i - 1) % n], p[(i + span) % n]
-    mids = [p[(i + k) % n] for k in range(span)]
+    a, b, mids = p[(i - 1) % n], p[(i + span) % n], [p[(i + k) % n] for k in range(span)]
     horiz = _is_axis_ripple(a, b, mids, 0, 1, resolution)
-    vert = _is_axis_ripple(a, b, mids, 1, 0, resolution)
-    if not (horiz or vert):
-        return None
+    if not (horiz or _is_axis_ripple(a, b, mids, 1, 0, resolution)): return None
     axis = 1 if horiz else 0
     a[axis] = b[axis] = 0.5 * (a[axis] + b[axis])
-    drop = {(i + k) % n for k in range(span)}
-    return [pt for idx, pt in enumerate(p) if idx not in drop]
+    return drop_span_indices(p, i, span)
 
 
 def _collapse_ripples_pass(p: list, resolution: float = 0.05):
@@ -293,12 +281,9 @@ def _diag_corner_pt(a, b, use_b_x: bool) -> list:
 
 
 def _diag_replacement(a, b, ax_prev: str, ax_next: str, seg_len: float, max_diag: float):
-    axes = (ax_prev, ax_next)
-    if {ax_prev, ax_next} == {"H", "V"}:
-        return [_diag_corner_pt(a, b, ax_prev == "H")], True
-    if ax_prev == ax_next and ax_prev in ("H", "V"):
-        return _diag_mid_step(a, b, ax_prev)
-    if seg_len <= max_diag * 0.85 and ("H" in axes or "V" in axes):
+    if {ax_prev, ax_next} == {"H", "V"}: return [_diag_corner_pt(a, b, ax_prev == "H")], True
+    if is_cardinal_pair(ax_prev, ax_next): return _diag_mid_step(a, b, ax_prev)
+    if seg_len <= max_diag * 0.85 and ("H" in (ax_prev, ax_next) or "V" in (ax_prev, ax_next)):
         return [a, _diag_corner_pt(a, b, ax_prev == "H" or ax_next == "V")], False
     return None
 
@@ -365,17 +350,12 @@ def _shared_hv_axis(p: list, i: int, span: int):
 
 def _try_collapse_blip_at(p: list, i: int, span: int, res: float):
     ax = _shared_hv_axis(p, i, span)
-    if ax is None:
-        return None
+    if ax is None: return None
     n = len(p)
-    a, b = p[(i - 1) % n], p[(i + span) % n]
-    along, perp = (0, 1) if ax == "H" else (1, 0)
-    mids = [p[(i + k) % n] for k in range(span)]
-    if not _is_short_blip(a, b, mids, along, perp, res):
-        return None
+    a, b, (along, perp) = p[(i - 1) % n], p[(i + span) % n], ((0, 1) if ax == "H" else (1, 0))
+    if not _is_short_blip(a, b, [p[(i + k) % n] for k in range(span)], along, perp, res): return None
     a[perp] = b[perp] = 0.5 * (a[perp] + b[perp])
-    drop = {(i + k) % n for k in range(span)}
-    return [pt for idx, pt in enumerate(p) if idx not in drop]
+    return drop_span_indices(p, i, span)
 
 
 def _collapse_blip_pass(p: list, res: float):
@@ -414,19 +394,14 @@ def _step_lens_ok(p_a, p_b, p_c, p_d, along: int, res: float) -> tuple:
 def _try_flatten_1px_step(p: list, i: int, res: float) -> bool:
     n = len(p)
     p_a, p_b, p_c, p_d = p[(i - 1) % n], p[i], p[(i + 1) % n], p[(i + 2) % n]
-    ax1, ax2 = _edge_axis(p_a, p_b), _edge_axis(p_c, p_d)
-    if ax1 != ax2 or ax1 not in ("H", "V"):
-        return False
+    ax1 = _edge_axis(p_a, p_b)
+    if not is_cardinal_pair(ax1, _edge_axis(p_c, p_d)): return False
     along, perp = (0, 1) if ax1 == "H" else (1, 0)
-    if abs(p_c[perp] - p_b[perp]) > 1.05 or abs(p_c[along] - p_b[along]) > 0.5:
-        return False
+    if not step_1px_aligned(p_b, p_c, along, perp): return False
     ok, keep_first = _step_lens_ok(p_a, p_b, p_c, p_d, along, res)
-    if not ok:
-        return False
-    if keep_first:
-        p_c[perp] = p_d[perp] = p_b[perp]
-    else:
-        p_a[perp] = p_b[perp] = p_c[perp]
+    if not ok: return False
+    if keep_first: p_c[perp] = p_d[perp] = p_b[perp]
+    else: p_a[perp] = p_b[perp] = p_c[perp]
     return True
 
 

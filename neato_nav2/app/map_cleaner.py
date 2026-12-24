@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from grid_ops import _ndi, area_cells_for_m2
+from map_clean_helpers import border_coords, morph_cross_np, morph_disk_np, wedge_lens_ok
 from map_furniture_layers import harmonize_twin_solid_islands, regularize_interior_island
 from map_furniture_fit import wall_dist_8
 from map_furniture_recognition import apply_unclaimed_wall_tabs, recognize_legged_furniture, split_thin_wall_keep
@@ -36,17 +37,8 @@ from poly_regularize import (  # noqa: F401
 
 
 def _morph_np(mask: np.ndarray, r: int, cross: bool, dilate_op: bool) -> np.ndarray:
-    h, w, cval = mask.shape[0], mask.shape[1], (not dilate_op)
-    if cross:
-        out = mask.copy()
-        for _ in range(r):
-            p = np.pad(out, 1, mode="constant", constant_values=cval)
-            nb = (out, p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:])
-            out = np.logical_or.reduce(nb) if dilate_op else np.logical_and.reduce(nb)
-        return out
-    padded, r2 = np.pad(mask, r, mode="constant", constant_values=cval), r * r
-    sls = [padded[r + dy : r + dy + h, r + dx : r + dx + w] for dy in range(-r, r + 1) for dx in range(-r, r + 1) if dx * dx + dy * dy <= r2]
-    return np.logical_or.reduce(sls) if dilate_op else np.logical_and.reduce(sls)
+    cval = not dilate_op
+    return morph_cross_np(mask, r, cval, dilate_op) if cross else morph_disk_np(mask, r, cval, dilate_op)
 
 
 def _morph(mask: np.ndarray, radius: int, cross: bool, dilate_op: bool) -> np.ndarray:
@@ -66,12 +58,9 @@ def _is_diagonal_edge(ax: float, ay: float, bx: float, by: float) -> bool:
 
 
 def _wedge_geometry_ok(p_prev, t1, t2, p_next, resolution: float) -> bool:
-    v1x, v1y = p_prev[0] - t1[0], p_prev[1] - t1[1]
-    v2x, v2y = p_next[0] - t2[0], p_next[1] - t2[1]
+    v1x, v1y, v2x, v2y = p_prev[0] - t1[0], p_prev[1] - t1[1], p_next[0] - t2[0], p_next[1] - t2[1]
     l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
-    if l1 * resolution < 0.35 or l2 * resolution < 0.35 or max(l1, l2) * resolution > 1.35:
-        return False
-    if (-v1x) * v2y - (-v1y) * v2x >= 0:
+    if not wedge_lens_ok(l1, l2, resolution) or (-v1x) * v2y - (-v1y) * v2x >= 0:
         return False
     cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
     base_w = math.hypot(p_next[0] - p_prev[0], p_next[1] - p_prev[1]) * resolution
@@ -153,8 +142,7 @@ def _largest_free_component(free: np.ndarray) -> np.ndarray:
 def _flood_exterior(main_free: np.ndarray) -> np.ndarray:
     h, w = main_free.shape
     ext, not_free = np.zeros((h, w), dtype=bool), ~main_free
-    border = [(y, x) for y in (0, h - 1) for x in range(w)] + [(y, x) for y in range(1, h - 1) for x in (0, w - 1)]
-    for y, x in border:
+    for y, x in border_coords(h, w):
         if not_free[y, x] and not ext[y, x]:
             _bfs_4conn(not_free, ext, y, x)
     return ext
@@ -170,18 +158,19 @@ def _neighbors_8(cy: int, cx: int, h: int, w: int):
                     yield ny, nx
 
 
+def _record_interior_pt(interior_obs, unk, occ, cy: int, cx: int, unk_pts: list, occ_pts: list):
+    if not interior_obs[cy, cx]: return
+    if unk[cy, cx]: unk_pts.append((cy, cx))
+    if occ[cy, cx]: occ_pts.append((cy, cx))
+
+
 def _collect_interior_blob(group_obs: np.ndarray, interior_obs: np.ndarray, unk: np.ndarray, occ: np.ndarray, vis: np.ndarray, y0: int, x0: int):
-    h, w = group_obs.shape
-    q = deque([(y0, x0)])
+    h, w, q = group_obs.shape[0], group_obs.shape[1], deque([(y0, x0)])
     vis[y0, x0] = True
     unk_pts, occ_pts = [], []
     while q:
         cy, cx = q.popleft()
-        if interior_obs[cy, cx]:
-            if unk[cy, cx]:
-                unk_pts.append((cy, cx))
-            if occ[cy, cx]:
-                occ_pts.append((cy, cx))
+        _record_interior_pt(interior_obs, unk, occ, cy, cx, unk_pts, occ_pts)
         for ny, nx in _neighbors_8(cy, cx, h, w):
             if group_obs[ny, nx] and not vis[ny, nx]:
                 vis[ny, nx] = True
@@ -283,19 +272,21 @@ def _eval_thin_wall_comp(comp: list, dist: np.ndarray, close_occ, min_proj: int,
     return (ys, xs, max(ds)) if keep_thin_wall_comp(comp, ds, span, min_proj, max_thick, has_close, res) else None
 
 
+def _clip_thin_wall_mask(raw_occ: np.ndarray, nav_free: np.ndarray, exclude_mask) -> np.ndarray:
+    if exclude_mask is not None and exclude_mask.shape == raw_occ.shape:
+        return raw_occ & nav_free & (~exclude_mask)
+    return raw_occ & nav_free
+
+
 def _preserve_thin_wall_features(raw_occ: np.ndarray, nav_free: np.ndarray, resolution: float = 0.05, close_occ=None, exclude_mask=None) -> np.ndarray:
     """Restore wall-attached thin raw occupied protrusions (incl. 4x1 cm cabinet ends)."""
-    clipped = raw_occ & nav_free & (~exclude_mask) if (exclude_mask is not None and exclude_mask.shape == raw_occ.shape) else (raw_occ & nav_free)
-    if not np.any(clipped):
-        return np.zeros_like(raw_occ, dtype=bool)
+    clipped = _clip_thin_wall_mask(raw_occ, nav_free, exclude_mask)
+    if not np.any(clipped): return np.zeros_like(raw_occ, dtype=bool)
     res = max(0.01, float(resolution))
     min_proj, max_thick = max(2, int(round(0.08 / res))), max(2.2, 0.08 / res)
     dist, vis, keep = wall_dist_8(nav_free, min_proj), np.zeros(raw_occ.shape, dtype=bool), np.zeros(raw_occ.shape, dtype=bool)
-    kept_comps = []
     rs, cs = np.nonzero(clipped)
-    for y0, x0 in zip(rs.tolist(), cs.tolist()):
-        if not vis[y0, x0] and (ev := _eval_thin_wall_comp(_bfs_4conn(clipped, vis, y0, x0), dist, close_occ, min_proj, max_thick, res)) is not None:
-            kept_comps.append(ev)
+    kept_comps = [ev for y0, x0 in zip(rs.tolist(), cs.tolist()) if not vis[y0, x0] and (ev := _eval_thin_wall_comp(_bfs_4conn(clipped, vis, y0, x0), dist, close_occ, min_proj, max_thick, res)) is not None]
     for ys, xs, _md in filter_thin_wall_smears(kept_comps, res):
         keep[list(ys), list(xs)] = True
     return keep

@@ -9,6 +9,7 @@ import os
 
 import numpy as np
 
+from map_clean_helpers import quad_diag_err, quad_opp_err, quad_side_lengths, tripod_ratio_ok, tripod_score, tripod_sides
 from map_furniture_fit import (
     detect_l_corner_sections,
     fit_exact_rect3,
@@ -115,18 +116,10 @@ def _quad_edges_valid(pts: list, nav_arr: np.ndarray, active_nodes: list, res: f
 
 
 def _quad_dimensions_ok(pts: list, res: float):
-    sides = [math.hypot(pts[(k + 1) % 4]["y"] - pts[k]["y"], pts[(k + 1) % 4]["x"] - pts[k]["x"]) * res for k in range(4)]
-    if min(sides) < 0.22 or max(sides) > 1.55 or max(sides) / min(sides) > 3.0:
-        return None
-    e02 = abs(sides[0] - sides[2]) / max(sides[0], sides[2])
-    e13 = abs(sides[1] - sides[3]) / max(sides[1], sides[3])
-    if max(e02, e13) > 0.14 and max(abs(sides[0] - sides[2]), abs(sides[1] - sides[3])) > 0.06:
-        return None
-    d0 = math.hypot(pts[2]["y"] - pts[0]["y"], pts[2]["x"] - pts[0]["x"]) * res
-    d1 = math.hypot(pts[3]["y"] - pts[1]["y"], pts[3]["x"] - pts[1]["x"]) * res
-    if abs(d0 - d1) > max(0.06, 0.09 * max(d0, d1)):
-        return None
-    return sides, e02 + e13, abs(d0 - d1) / max(d0, d1)
+    sides = quad_side_lengths(pts, res)
+    opp_err = quad_opp_err(sides)
+    diag_err = quad_diag_err(pts, res) if opp_err is not None else None
+    return (sides, opp_err, diag_err) if diag_err is not None else None
 
 
 def _quad_score(pts: list, dims: tuple, ang_err: float) -> float:
@@ -143,18 +136,19 @@ def _quad_legs_valid(pts: list) -> bool:
     return sum(1 for p in pts if p["d"] >= 2) >= 2 and not any(p["d"] == 1 and p["n"] < 2 for p in pts)
 
 
-def _check_rect4(quad: list, nav_arr: np.ndarray, active_nodes: list, res: float):
+def _sort_quad_ccw(quad: list) -> list:
     my, mx = sum(p["y"] for p in quad) / 4.0, sum(p["x"] for p in quad) / 4.0
-    pts = sorted(quad, key=lambda p: math.atan2(p["y"] - my, p["x"] - mx))
+    return sorted(quad, key=lambda p: math.atan2(p["y"] - my, p["x"] - mx))
+
+
+def _check_rect4(quad: list, nav_arr: np.ndarray, active_nodes: list, res: float):
+    pts = _sort_quad_ccw(quad)
     dims = _quad_dimensions_ok(pts, res) if _quad_legs_valid(pts) else None
-    if dims is None:
-        return None
+    if dims is None: return None
     ang_err = _quad_angles_ok(pts, 9.0)
-    if ang_err is None or not _quad_edges_valid(pts, nav_arr, active_nodes, res):
-        return None
+    if ang_err is None or not _quad_edges_valid(pts, nav_arr, active_nodes, res): return None
     score = _quad_score(pts, dims, ang_err)
-    if score > 24.0:
-        return None
+    if score > 24.0: return None
     corners, w_len, l_len, ang = fit_exact_rect4(pts, res)
     return (score, "rect4", pts, None, w_len, l_len, ang, corners, list(corners))
 
@@ -163,12 +157,16 @@ def _quad_nbrs(quad_pool: list, a: dict, res: float) -> list:
     return [b for b in quad_pool if b["i"] > a["i"] and 0.22 <= math.hypot(b["y"] - a["y"], b["x"] - a["x"]) * res <= 1.85]
 
 
+def _cands_for_quad_anchor(a: dict, quad_pool: list, active: list, nav_arr: np.ndarray, res: float) -> list:
+    items = (_check_rect4([a, b, c, d], nav_arr, active, res) for b, c, d in combinations(_quad_nbrs(quad_pool, a, res), 3))
+    return [it for it in items if it is not None]
+
+
 def _collect_rect4_cands(active: list, nav_arr: np.ndarray, res: float) -> list:
     quad_pool = [n for n in active if not (n["d"] == 1 and n["n"] < 2)]
     cands = []
     for a in quad_pool:
-        items = (_check_rect4([a, b, c, d], nav_arr, active, res) for b, c, d in combinations(_quad_nbrs(quad_pool, a, res), 3))
-        cands.extend(it for it in items if it is not None)
+        cands.extend(_cands_for_quad_anchor(a, quad_pool, active, nav_arr, res))
     return cands
 
 
@@ -254,20 +252,12 @@ def _detect_rect3(cand_nodes: list, nav_arr: np.ndarray, nav_free: np.ndarray, r
 
 
 def _check_tripod(a: dict, b: dict, c: dict, nav_arr: np.ndarray, rem: list, res: float):
-    if not _triple_support_ok((a, b, c)):
-        return None
-    s1 = math.hypot(a["y"] - b["y"], a["x"] - b["x"]) * res
-    s2 = math.hypot(b["y"] - c["y"], b["x"] - c["x"]) * res
-    s3 = math.hypot(c["y"] - a["y"], c["x"] - a["x"]) * res
+    if not _triple_support_ok((a, b, c)): return None
+    s1, s2, s3 = tripod_sides(a, b, c, res)
     lo, hi = min(s1, s2, s3), max(s1, s2, s3)
-    if lo < 0.22 or hi > 0.85 or (hi / lo) > 1.25:
-        return None
-    if not _triple_edges_clear(((a, b), (b, c), (c, a)), {a["i"], b["i"], c["i"]}, nav_arr, rem, res):
-        return None
+    if not tripod_ratio_ok(lo, hi) or not _triple_edges_clear(((a, b), (b, c), (c, a)), {a["i"], b["i"], c["i"]}, nav_arr, rem, res): return None
     ordered, corners, side_m, ang = fit_exact_tripod([a, b, c], res)
-    mean_s = (s1 + s2 + s3) / 3.0
-    n_weak = sum(1 for p in (a, b, c) if p["n"] == 1)
-    return ((hi / lo - 1.0) * 20.0 + 3.5 * n_weak + 1.5 * mean_s, "tripod", ordered, None, side_m, side_m, ang, corners, list(corners))
+    return (tripod_score(lo, hi, s1, s2, s3, (a, b, c)), "tripod", ordered, None, side_m, side_m, ang, corners, list(corners))
 
 
 def _detect_tripods(cand_nodes: list, nav_arr: np.ndarray, res: float, used: set) -> list:
@@ -354,24 +344,21 @@ def _collect_leg_ref_pts(nodes: list, matched: list) -> tuple:
     return matched_pts, bar_pts
 
 
+def _stamp_one_node(n: dict, pts: list, out: np.ndarray, dropped: np.ndarray, skip: set, targets: dict, used: set, matched_pts: list, bar_pts: list, nav_free: np.ndarray, near_leg_px: float, near_bar_px: float):
+    if n["i"] in skip: _stamp_pts(dropped, pts)
+    elif n["i"] in targets:
+        ty, tx = targets[n["i"]]
+        _stamp_pts(out, _nearest_free_shift(pts, int(round(ty - n["y"])), int(round(tx - n["x"])), nav_free))
+    elif n["i"] in used or n["bar"] or _keep_unmatched_node(n, matched_pts, bar_pts, near_leg_px, near_bar_px): _stamp_pts(out, pts)
+    else: _stamp_pts(dropped, pts)
+
+
 def _stamp_adjusted_legs(nodes: list, comp_pts: dict, used: set, matched: list, nav_free: np.ndarray, res: float, absorbed=None) -> tuple:
-    out = np.zeros(nav_free.shape, dtype=bool)
-    dropped = np.zeros(nav_free.shape, dtype=bool)
-    targets = _build_leg_targets(matched)
-    matched_pts, bar_pts = _collect_leg_ref_pts(nodes, matched)
-    near_leg_px, near_bar_px = max(7.0, 0.18 / res), max(4.0, 0.12 / res)
-    skip = absorbed or set()
+    out, dropped = np.zeros(nav_free.shape, dtype=bool), np.zeros(nav_free.shape, dtype=bool)
+    targets, (matched_pts, bar_pts) = _build_leg_targets(matched), _collect_leg_ref_pts(nodes, matched)
+    near_leg_px, near_bar_px, skip = max(7.0, 0.18 / res), max(4.0, 0.12 / res), absorbed or set()
     for n in nodes:
-        pts = comp_pts[n["i"]]
-        if n["i"] in skip:
-            _stamp_pts(dropped, pts)
-        elif n["i"] in targets:
-            ty, tx = targets[n["i"]]
-            _stamp_pts(out, _nearest_free_shift(pts, int(round(ty - n["y"])), int(round(tx - n["x"])), nav_free))
-        elif n["i"] in used or n["bar"] or _keep_unmatched_node(n, matched_pts, bar_pts, near_leg_px, near_bar_px):
-            _stamp_pts(out, pts)
-        else:
-            _stamp_pts(dropped, pts)
+        _stamp_one_node(n, comp_pts[n["i"]], out, dropped, skip, targets, used, matched_pts, bar_pts, nav_free, near_leg_px, near_bar_px)
     return out, dropped
 
 
