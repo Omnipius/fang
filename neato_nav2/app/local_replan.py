@@ -93,6 +93,27 @@ def _load_map_meta(map_pgm: str, live_env_pgm: str, meta: dict):
     return base_arr, live_arr, res, ox, oy
 
 
+def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w):
+    static_free = bsub >= 230
+    live_added = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
+    live_cleared = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
+    free = (static_free | live_cleared) & (~live_added)
+    solid_obs, small_obs = _split_solid_and_small_obs(~free, (static_free & disp_occ) & (~live_cleared), res)
+    free_solid = (~solid_obs) & (~keepout_sub)
+    safe_walls = _disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res))))
+    wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
+    edge_safe_walls = _box_erosion(free_solid, max(1, int(math.floor((wall_offset_m / res) - 0.5))))
+    has_small = bool(np.any(small_obs))
+    leg_blocked = _disk_dilation(small_obs, max(1.0, max(float(leg_clearance_m), d_half_w + 0.025) / res)) if has_small else np.zeros_like(free, dtype=bool)
+    tight_blocked = _disk_dilation(small_obs, max(1.0, (d_half_w + 0.015) / res)) if has_small else np.zeros_like(free, dtype=bool)
+    return {
+        "free": free, "live_added": live_added, "live_cleared": live_cleared,
+        "solid_obs": solid_obs, "small_obs": small_obs, "leg_blocked": leg_blocked,
+        "safe_walls": safe_walls, "safe": safe_walls & (~leg_blocked),
+        "edge_safe_walls": edge_safe_walls, "edge_safe_tight": edge_safe_walls & (~tight_blocked),
+    }
+
+
 def build_local_roi_masks(
     map_pgm: str,
     live_env_pgm: str,
@@ -116,35 +137,20 @@ def build_local_roi_masks(
     r0, r1, c0, c1, roi_ox, roi_oy = compute_roi_bounds(roi_pts_xy, h, w, ox, oy, res, pad_m=pad_m)
     if r0 >= r1 or c0 >= c1:
         return None
-    bsub, lsub = base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1]
-    keepout_sub = _load_opt_crop(keepout_pgm, (h, w), r0, r1, c0, c1, 230)
-    disp_occ = _load_opt_crop(display_pgm, (h, w), r0, r1, c0, c1, 100)
     kin = kin or {}
     d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
-    wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
-    static_free = bsub >= 230
-    live_added = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
-    live_cleared = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
-    free = (static_free | live_cleared) & (~live_added)
-    legs_occ = (static_free & disp_occ) & (~live_cleared)
-    solid_obs, small_obs = _split_solid_and_small_obs(~free, legs_occ, res)
-    free_solid = (~solid_obs) & (~keepout_sub)
-    safe_walls = _disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res))))
-    edge_box_r = max(1, int(math.floor((wall_offset_m / res) - 0.5)))
-    edge_safe_walls = _box_erosion(free_solid, edge_box_r)
-    leg_cells = max(1.0, max(float(leg_clearance_m), d_half_w + 0.025) / res)
-    tight_leg_cells = max(1.0, (d_half_w + 0.015) / res)
-    leg_blocked = _disk_dilation(small_obs, leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
-    tight_blocked = _disk_dilation(small_obs, tight_leg_cells) if np.any(small_obs) else np.zeros_like(free, dtype=bool)
-    roi_h, roi_w = bsub.shape
+    masks = _build_roi_mask_dict(
+        base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1],
+        _load_opt_crop(keepout_pgm, (h, w), r0, r1, c0, c1, 230),
+        _load_opt_crop(display_pgm, (h, w), r0, r1, c0, c1, 100),
+        res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w,
+    )
+    roi_h, roi_w = r1 - r0, c1 - c0
     return {
         "h": roi_h, "w": roi_w, "res": res, "ox": roi_ox, "oy": roi_oy,
         "r0": r0, "r1": r1, "c0": c0, "c1": c1, "d_half_w": d_half_w,
         "d_front_x": float(kin.get("d_front_x", NEATO_FRONT_X)),
-        "free": free, "live_added": live_added, "live_cleared": live_cleared,
-        "solid_obs": solid_obs, "small_obs": small_obs, "leg_blocked": leg_blocked,
-        "safe_walls": safe_walls, "safe": safe_walls & (~leg_blocked),
-        "edge_safe_walls": edge_safe_walls, "edge_safe_tight": edge_safe_walls & (~tight_blocked),
+        **masks,
         "zone_sub": _compute_zone_sub(zone_poly, roi_w, roi_h, res, roi_ox, roi_oy),
     }
 
@@ -286,6 +292,18 @@ def _build_local_patch_wps(ring: list, ei: int, pose_xy: tuple, roi: dict, added
     return a_idx, _chain_to_patch_wps(chain, roi, start_xy, goal_xy, zid, zname, phase)
 
 
+def _build_ring_patch_from_roi(ring: list, ei: int, pose_xy: tuple, roi: dict, zid: str, zname: str, phase: str, scan_ahead: int):
+    added_dil = _disk_dilation(roi["live_added"], max(1.0, 0.14 / roi["res"]))
+    first_blk = _find_first_blocked(ring, ei, roi, roi["edge_safe_tight"], added_dil)
+    if first_blk is None:
+        return None
+    b_idx = _pick_rejoin_idx(ring, first_blk, roi, roi["edge_safe_tight"], added_dil, phase, scan_ahead)
+    if b_idx is None:
+        return None
+    built = _build_local_patch_wps(ring, ei, pose_xy, roi, added_dil, first_blk, b_idx, zid, zname, phase)
+    return None if built is None else (built[0], b_idx, built[1])
+
+
 def patch_edge_ring_local(
     ring: list, ei: int, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str,
     keepout_pgm: str = None, display_pgm: str = None, zid: str = "", zname: str = "",
@@ -297,13 +315,10 @@ def patch_edge_ring_local(
     roi = build_local_roi_masks(map_pgm, live_env_pgm, meta, _ring_lookahead_pts(ring, ei, scan_ahead, pose_xy), keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, kin=kin)
     if roi is None or not np.any(roi["live_added"]):
         return None
-    added_dil = _disk_dilation(roi["live_added"], max(1.0, 0.14 / roi["res"]))
-    first_blk = _find_first_blocked(ring, ei, roi, roi["edge_safe_tight"], added_dil)
-    b_idx = None if first_blk is None else _pick_rejoin_idx(ring, first_blk, roi, roi["edge_safe_tight"], added_dil, phase, scan_ahead)
-    built = None if b_idx is None else _build_local_patch_wps(ring, ei, pose_xy, roi, added_dil, first_blk, b_idx, zid, zname, phase)
-    if built is None:
+    res_p = _build_ring_patch_from_roi(ring, ei, pose_xy, roi, zid, zname, phase, scan_ahead)
+    if res_p is None:
         return None
-    a_idx, patch_wps = built
+    a_idx, b_idx, patch_wps = res_p
     new_ring = list(ring[:a_idx]) + patch_wps + list(ring[b_idx:])
     return (new_ring, {"a_idx": a_idx, "b_idx": b_idx, "patch_len": len(patch_wps)}) if _ring_len_ok(new_ring, ei, max_ring_len) else None
 

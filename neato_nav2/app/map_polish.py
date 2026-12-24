@@ -270,9 +270,7 @@ def _find_dock_tower_span(rv: np.ndarray, c_occ_v, r_d: int, c_d: int, wdir: int
     return _pick_best_dock_run(proud, wall_c, r_d, res)
 
 
-def _pick_best_dock_run(proud: dict, wall_c: int, r_d: int, res: float):
-    if not proud:
-        return None
+def _group_dock_runs(proud: dict) -> list:
     rs = sorted(proud.keys())
     runs, cur = [], [rs[0]]
     for r in rs[1:]:
@@ -282,16 +280,24 @@ def _pick_best_dock_run(proud: dict, wall_c: int, r_d: int, res: float):
             runs.append(cur)
             cur = [r]
     runs.append(cur)
+    return runs
+
+
+def _eval_dock_run_cand(grp: list, proud: dict, wall_c: int, r_d: int, w_lo: int, w_hi: int, max_off: int, res: float):
+    s0, s1 = grp[0], grp[-1]
+    if not (w_lo <= (s1 - s0 + 1) <= w_hi and abs(0.5 * (s0 + s1) - r_d) <= max_off):
+        return None
+    face_c = int(round(np.median([proud[r] for r in grp])))
+    score = abs(0.5 * (s0 + s1) - r_d) + abs((s1 - s0 + 1) - round(0.25 / res))
+    return (score, s0, s1, wall_c, face_c)
+
+
+def _pick_best_dock_run(proud: dict, wall_c: int, r_d: int, res: float):
+    if not proud:
+        return None
     w_lo, w_hi = max(5, int(round(0.16 / res))), max(10, int(round(0.36 / res)))
     max_off = max(4, int(round(0.18 / res)))
-    cands = []
-    for grp in runs:
-        s0, s1 = grp[0], grp[-1]
-        if w_lo <= (s1 - s0 + 1) <= w_hi and abs(0.5 * (s0 + s1) - r_d) <= max_off:
-            fronts = [proud[r] for r in grp]
-            face_c = int(round(np.median(fronts)))
-            score = abs(0.5 * (s0 + s1) - r_d) + abs((s1 - s0 + 1) - round(0.25 / res))
-            cands.append((score, s0, s1, wall_c, face_c))
+    cands = [c for grp in _group_dock_runs(proud) if (c := _eval_dock_run_cand(grp, proud, wall_c, r_d, w_lo, w_hi, max_off, res)) is not None]
     if not cands:
         return None
     _, s0, s1, wc, fc = min(cands, key=lambda t: t[0])
@@ -303,13 +309,19 @@ def _flank_row_blocked(rv: np.ndarray, r: int, wall_c: int, wdir: int, depth: in
     return any(0 <= wall_c - wdir * d < w_v and rv[r, wall_c - wdir * d] < 100 for d in range(2, depth + 2))
 
 
+def _wall_col_needs_paint(nv: np.ndarray, rv: np.ndarray, r: int, wall_c: int) -> bool:
+    if not (0 <= wall_c < nv.shape[1]):
+        return False
+    return rv[r, wall_c] < 100 or (nv[r, wall_c] != 254 and rv[r, wall_c] < 230)
+
+
 def _paint_dock_flank_row(nv: np.ndarray, dv: np.ndarray, rv: np.ndarray, r: int, wall_c: int, wdir: int, depth: int):
     w_v = nv.shape[1]
     for d in range(1, depth + 2):
         c = wall_c - wdir * d
         if 0 <= c < w_v and nv[r, c] != 254 and rv[r, c] >= 100:
             nv[r, c] = dv[r, c] = 254
-    if 0 <= wall_c < w_v and (rv[r, wall_c] < 100 or (nv[r, wall_c] != 254 and rv[r, wall_c] < 230)):
+    if _wall_col_needs_paint(nv, rv, r, wall_c):
         nv[r, wall_c] = dv[r, wall_c] = 0
 
 
@@ -420,16 +432,18 @@ def build_island_mask(islands: list, shape: tuple, pad: int = 1, snapped_only: b
     return mask
 
 
+def _thin_wall_tab_ok(comp_len: int, max_d: int, span: int, has_close: bool, res: float) -> bool:
+    eff_res = max(0.01, float(res))
+    tab_ok = bool(has_close) and span <= max(4, int(round(0.06 / eff_res)))
+    return tab_ok if eff_res < 0.015 else (tab_ok and max_d >= 2 and (comp_len / float(max_d)) <= 2.2)
+
+
 def keep_thin_wall_comp(comp: list, ds: list, span: int, min_proj: int, max_thick: float, has_close: bool, res: float) -> bool:
     """Keep compact close-range cabinet end tabs and deep narrow partition stubs; drop shallow smears."""
     if min(ds) != 1 or len(comp) < 2 or (len(comp) / float(max(1, span))) > max_thick:
         return False
     max_d = max(ds)
-    if max_d >= min_proj:
-        return (span / float(max(1, max_d))) <= 3.5
-    eff_res = max(0.01, float(res))
-    tab_ok = bool(has_close) and span <= max(4, int(round(0.06 / eff_res)))
-    return tab_ok if eff_res < 0.015 else (tab_ok and max_d >= 2 and (len(comp) / float(max_d)) <= 2.2)
+    return (span / float(max(1, max_d))) <= 3.5 if max_d >= min_proj else _thin_wall_tab_ok(len(comp), max_d, span, has_close, res)
 
 
 def _same_chatter_h(r0: int, r1: int, c0: int, c1: int, m: tuple, lim: int) -> bool:

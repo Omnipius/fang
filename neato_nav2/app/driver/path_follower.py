@@ -68,12 +68,21 @@ class PathFollowerMixin:
         self._finish_goal_handle(goal_handle, st)
         return res
 
+    def _path_eff_timeout(self, dist_start: float, pts, timeout_s: float) -> float:
+        path_len = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1])) for a, b in zip(pts[:-1], pts[1:])) if (pts and len(pts) >= 2) else dist_start
+        if self.motion_profile in ("clean", "edge"):
+            return max(float(timeout_s), min(300.0, max(45.0, path_len / 0.05 + 30.0)))
+        return max(float(timeout_s), min(420.0, dist_start * 20.0 + 90.0))
+
+    def _rejoin_guard_ts(self, now: float, ls_xy, pts_is_ideal: bool) -> float:
+        if not (ls_xy and not pts_is_ideal):
+            return 0.0
+        return now + (0.0 if self.motion_profile == "edge" else 5.0)
+
     def _init_path_state(self, x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal: bool = False):
         now = time.monotonic()
         dist_start = math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1])
-        path_len = sum(math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1])) for a, b in zip(pts[:-1], pts[1:])) if pts and len(pts) >= 2 else dist_start
-        scaled_t = max(45.0, path_len / 0.05 + 30.0)
-        eff_timeout = max(float(timeout_s), min(420.0, dist_start * 20.0 + 90.0)) if self.motion_profile not in ("clean", "edge") else max(float(timeout_s), min(300.0, scaled_t))
+        eff_timeout = self._path_eff_timeout(dist_start, pts, timeout_s)
         return {
             "x": x, "y": y, "yaw": yaw, "has_yaw": has_yaw, "mid_goal": bool(mid_goal), "allow_goal_nudge": allow_goal_nudge, "ls_xy": ls_xy,
             "pts": pts, "pts_is_ideal_line": pts_is_ideal, "eff_timeout": eff_timeout,
@@ -81,13 +90,16 @@ class PathFollowerMixin:
             "recoveries": 0, "max_recoveries": 12 if self.motion_profile in ("edge", "clean") else 10,
             "last_rec_dist_goal": dist_start, "consec_obstacles": 0, "consec_collisions": 0, "stall_count": 0,
             "last_evt_xy": (self.amcl_pose[0], self.amcl_pose[1]), "last_replan_ts": now,
-            "last_evt_rejoin_guard": (now + (0.0 if self.motion_profile == "edge" else 5.0)) if (ls_xy and not pts_is_ideal) else 0.0,
+            "last_evt_rejoin_guard": self._rejoin_guard_ts(now, ls_xy, pts_is_ideal),
             "detour_anchor_xy": (float(self.amcl_pose[0]), float(self.amcl_pose[1])),
             "rejoin_suppress_xy": None, "last_path_was_rejoin": False,
             "last_scan_check_ts": self._last_scan_ts, "proactive_blk_streak": 0,
             "progress_anchor": (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], now),
             "uart_rec_count": 0, "drift_fixes": 0, "last_drift_fix_ts": 0.0,
         }
+
+    def _progress_moved(self, pa: tuple, dist_goal: float) -> bool:
+        return math.hypot(self.amcl_pose[0] - pa[0], self.amcl_pose[1] - pa[1]) > 0.10 or abs(wrap_angle(self.amcl_pose[2] - pa[2])) > 0.15 or dist_goal < 0.20
 
     def _update_progress_reset(self, ps: dict, dist_goal: float, now: float):
         drop = 2.0 if self.motion_profile not in ("clean", "edge") else 0.40
@@ -97,7 +109,7 @@ class PathFollowerMixin:
             ps["recoveries"] = ps["stall_count"] = 0
             ps["last_rec_dist_goal"] = dist_goal
         pa = ps["progress_anchor"]
-        if math.hypot(self.amcl_pose[0] - pa[0], self.amcl_pose[1] - pa[1]) > 0.10 or abs(wrap_angle(self.amcl_pose[2] - pa[2])) > 0.15 or dist_goal < 0.20:
+        if self._progress_moved(pa, dist_goal):
             ps["progress_anchor"] = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], now)
             ps["consec_obstacles"] = ps["consec_collisions"] = 0
             return False
@@ -176,12 +188,14 @@ class PathFollowerMixin:
         self._step_post_event_rejoin(ps, dist_goal, now)
         return None, False
 
+    def _path_abort_ready(self) -> bool:
+        return bool(self.reached_ev.is_set() or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
+
+    def _path_event_ready(self) -> bool:
+        return bool(self.bumper_ev.is_set() or self.obstacle_ev.is_set() or self.snag_ev.is_set() or self.stalled_ev.is_set() or self.uart_fault_ev.is_set())
+
     def _path_wake_ready(self) -> bool:
-        return bool(
-            self.reached_ev.is_set() or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
-            or self.bumper_ev.is_set() or self.obstacle_ev.is_set() or self.snag_ev.is_set()
-            or self.stalled_ev.is_set() or self.uart_fault_ev.is_set()
-        )
+        return self._path_abort_ready() or self._path_event_ready()
 
     def _wait_path_wake(self, cond):
         if self._path_wake_ready():

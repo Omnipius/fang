@@ -225,21 +225,21 @@ def _pre_touched_overhang_ids(feats: list, ovh_pts: list) -> set:
     return out
 
 
+def _cap_features(feats: list, max_features: int) -> list:
+    if len(feats) <= max_features:
+        return feats
+    feats.sort(key=lambda f: f.get("last_seen", ""), reverse=True)
+    return feats[:max_features]
+
+
 def merge_session_observations(existing: list, obs: dict, clear_pts: list = None, max_features: int = 200) -> tuple:
     """Merge localized session observations into persistent world-meter features and decay stale overhangs."""
-    feats = [dict(f) for f in (existing or [])]
-    ts = _now_iso()
-    src = obs or {}
+    feats, ts, src = [dict(f) for f in (existing or [])], _now_iso(), (obs or {})
     ovh_pts = src.get("bumper_overhang") or []
     pre_touched = _pre_touched_overhang_ids(feats, ovh_pts)
-    n_ovh = _merge_overhangs(feats, ovh_pts, ts)
-    n_ir = _merge_ir_bias(feats, src.get("ir_bias") or [], ts)
-    n_pt = _merge_passthrough(feats, src.get("lidar_passthrough") or [], ts)
+    n_ovh, n_ir, n_pt = _merge_overhangs(feats, ovh_pts, ts), _merge_ir_bias(feats, src.get("ir_bias") or [], ts), _merge_passthrough(feats, src.get("lidar_passthrough") or [], ts)
     feats, removed = _decay_cleared_overhangs(feats, clear_pts or [], pre_touched)
-    if len(feats) > max_features:
-        feats.sort(key=lambda f: f.get("last_seen", ""), reverse=True)
-        feats = feats[:max_features]
-    return feats, {"overhang_updates": n_ovh, "ir_bias_updates": n_ir, "passthrough_updates": n_pt, "removed": removed}
+    return _cap_features(feats, max_features), {"overhang_updates": n_ovh, "ir_bias_updates": n_ir, "passthrough_updates": n_pt, "removed": removed}
 
 
 def _stamp_disk_val(arr: np.ndarray, row: int, col: int, rad: int, val: int):
@@ -423,6 +423,18 @@ def _build_nav_layer_out(bake: bool, disp_out, nav_arr, lidar_arr, feats, res, o
     return np.array(nav_arr if nav_arr is not None else lidar_arr, dtype=np.uint8, copy=True)
 
 
+def _write_and_mirror_layers(maps_dir: str, res: float, ox: float, oy: float, lid_out, ir_arr, nav_out, disp_out, aux_path: str, aux_saved: bool):
+    paths = [os.path.join(maps_dir, n) for n in ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml", "map.pgm", "map_display.pgm")]
+    _atomic_save_pgm(paths[0], lid_out)
+    _atomic_write_bytes(paths[1], _yaml_for("map_lidar.pgm", res, ox, oy).encode("utf-8"))
+    _atomic_save_pgm(paths[2], ir_arr)
+    _atomic_write_bytes(paths[3], _yaml_for("map_ir.pgm", res, ox, oy).encode("utf-8"))
+    _atomic_save_pgm(paths[4], nav_out)
+    _atomic_save_pgm(paths[5], disp_out)
+    for p in paths + ([aux_path] if aux_saved else []):
+        _mirror_to_ha(p, maps_dir)
+
+
 def rebuild_layers_from_clean(
     lidar_arr: np.ndarray, display_arr: np.ndarray, maps_dir: str, res: float, ox: float, oy: float,
     raw_arr: np.ndarray = None, aux_layers: dict = None, islands: list = None,
@@ -430,9 +442,7 @@ def rebuild_layers_from_clean(
 ) -> dict:
     """Write pure LIDAR, IR, Navigation, and display map layers from clean LIDAR reconstruction."""
     os.makedirs(maps_dir, exist_ok=True)
-    aux_path = os.path.join(maps_dir, "map_aux.npz")
-    feats = load_sensor_features(os.path.join(maps_dir, "sensor_features.json"))
-    h, w = lidar_arr.shape
+    aux_path, feats, (h, w) = os.path.join(maps_dir, "map_aux.npz"), load_sensor_features(os.path.join(maps_dir, "sensor_features.json")), lidar_arr.shape
     eff_aux = aux_layers if aux_layers is not None else _load_aux_layers(aux_path, (h, w))
     aux_saved = _save_aux_layers(aux_path, aux_layers, (h, w)) if aux_layers is not None else False
     lid_out, disp_out = np.array(lidar_arr, dtype=np.uint8, copy=True), np.array(display_arr, dtype=np.uint8, copy=True)
@@ -443,18 +453,7 @@ def rebuild_layers_from_clean(
         apply_furniture_sensor_layers(raw_arr, nav_out, lid_out, ir_arr, islands, res, display_arr=disp_out)
     _overlay_aux_ir_layers(ir_arr, eff_aux or {}, specular_mask)
     _mark_nav_lidar_discrepancies(ir_arr, nav_out, lid_out, res)
-    lidar_pgm, lidar_yml = os.path.join(maps_dir, "map_lidar.pgm"), os.path.join(maps_dir, "map_lidar.yaml")
-    ir_pgm, ir_yml = os.path.join(maps_dir, "map_ir.pgm"), os.path.join(maps_dir, "map_ir.yaml")
-    nav_pgm, disp_pgm = os.path.join(maps_dir, "map.pgm"), os.path.join(maps_dir, "map_display.pgm")
-    _atomic_save_pgm(lidar_pgm, lid_out)
-    _atomic_write_bytes(lidar_yml, _yaml_for("map_lidar.pgm", res, ox, oy).encode("utf-8"))
-    _atomic_save_pgm(ir_pgm, ir_arr)
-    _atomic_write_bytes(ir_yml, _yaml_for("map_ir.pgm", res, ox, oy).encode("utf-8"))
-    _atomic_save_pgm(nav_pgm, nav_out)
-    _atomic_save_pgm(disp_pgm, disp_out)
-    mirror_list = [lidar_pgm, lidar_yml, ir_pgm, ir_yml, nav_pgm, disp_pgm] + ([aux_path] if aux_saved else [])
-    for p in mirror_list:
-        _mirror_to_ha(p, maps_dir)
+    _write_and_mirror_layers(maps_dir, res, ox, oy, lid_out, ir_arr, nav_out, disp_out, aux_path, aux_saved)
     return {"features": len(feats), "shape": [h, w], "resolution": float(res)}
 
 

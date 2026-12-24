@@ -152,16 +152,11 @@ def _largest_free_component(free: np.ndarray) -> np.ndarray:
 
 def _flood_exterior(main_free: np.ndarray) -> np.ndarray:
     h, w = main_free.shape
-    ext = np.zeros((h, w), dtype=bool)
-    not_free = ~main_free
-    for y in (0, h - 1):
-        for x in range(w):
-            if not_free[y, x] and not ext[y, x]:
-                _bfs_4conn(not_free, ext, y, x)
-    for y in range(h):
-        for x in (0, w - 1):
-            if not_free[y, x] and not ext[y, x]:
-                _bfs_4conn(not_free, ext, y, x)
+    ext, not_free = np.zeros((h, w), dtype=bool), ~main_free
+    border = [(y, x) for y in (0, h - 1) for x in range(w)] + [(y, x) for y in range(1, h - 1) for x in (0, w - 1)]
+    for y, x in border:
+        if not_free[y, x] and not ext[y, x]:
+            _bfs_4conn(not_free, ext, y, x)
     return ext
 
 
@@ -432,15 +427,17 @@ def _finalize_reconstruct(arr, res, free, occ, unk, free_before, prune_stats, sp
     return {"nav": nav_arr, "display": display_arr, "lidar": lidar_arr, "islands": islands, "furniture_outlines": outlines, "specular_mask": spec_bar, "stats": {"nested_furniture_count": nested_count, "leg_clusters": clean_leg_count, "furniture_outlines": len(outlines), "ajar_doors_opened": doors_opened, "outer_verts": len(outer_poly), "diag_edges": _diag_or_base(outer_poly), "free_cells_before": free_before, "free_cells_after": free_after, **prune_stats}}
 
 
+def _valid_opt_mask(mask, shape: tuple):
+    return mask if (mask is not None and mask.shape == shape) else None
+
+
 def _run_reconstruct(arr: np.ndarray, resolution: float = 0.05, close_occ=None, visited_mask=None, bumper_mask=None, meta=None, dock_pose=None) -> dict:
     res = max(0.01, float(resolution))
     free, occ, unk = arr >= 230, arr < 100, (arr >= 100) & (arr < 230)
     free_before = int(np.count_nonzero(free))
     if free_before == 0:
         return {"nav": arr.copy(), "display": arr.copy(), "lidar": arr.copy(), "islands": [], "furniture_outlines": [], "specular_mask": np.zeros_like(free), "stats": {"nested_furniture_count": 0, "leg_clusters": 0, "ajar_doors_opened": 0, "outer_verts": 0, "diag_edges": 0, "free_cells_before": 0, "free_cells_after": 0, "pruned_bleed_cells": 0, "pruned_lobes": 0}}
-    valid_vis = visited_mask if (visited_mask is not None and visited_mask.shape == arr.shape) else None
-    valid_close = close_occ if (close_occ is not None and close_occ.shape == arr.shape) else None
-    valid_bumper = bumper_mask if (bumper_mask is not None and bumper_mask.shape == arr.shape) else None
+    valid_vis, valid_close, valid_bumper = _valid_opt_mask(visited_mask, arr.shape), _valid_opt_mask(close_occ, arr.shape), _valid_opt_mask(bumper_mask, arr.shape)
     pruned_free, spec_bar, prune_stats = prune_ray_bleed_lobes(arr, resolution=res, visited_mask=valid_vis)
     main_free = pruned_free if np.any(pruned_free) else _largest_free_component(free)
     return _finalize_reconstruct(arr, res, free, occ, unk, free_before, prune_stats, spec_bar, free & (~main_free), main_free, _flood_exterior(main_free), valid_close, valid_vis, valid_bumper, meta=meta, dock_pose=dock_pose)

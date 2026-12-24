@@ -135,6 +135,11 @@ def _core_bbox_fill(core: np.ndarray) -> float:
     return len(ys) / float(max(1, bh * bw))
 
 
+def _seam_ratio_at(cut: list, k: int, max_bridge: int):
+    pk = min(max(cut[:k]), max(cut[k + 1 :]))
+    return (cut[k] / float(pk)) if (cut[k] <= max_bridge and cut[k] < pk) else None
+
+
 def _find_seam_split(core: np.ndarray, axis: int, res: float):
     """Find a thin adjacent-slice overlap bridge between two merged legs along axis."""
     arr = core if axis == 0 else core.T
@@ -142,20 +147,25 @@ def _find_seam_split(core: np.ndarray, axis: int, res: float):
     if length < 4:
         return None
     cut = [int(np.count_nonzero(arr[k] & arr[k + 1])) for k in range(length - 1)]
-    max_bridge = max(1, int(round(0.02 / res)))
-    best = None
+    max_bridge, best = max(1, int(round(0.02 / res))), None
     for k in range(1, length - 2):
-        pk = min(max(cut[:k]), max(cut[k + 1 :]))
-        if cut[k] <= max_bridge and cut[k] < pk:
-            ratio = cut[k] / float(pk)
-            if best is None or ratio < best[0]:
-                best = (ratio, k, axis, "seam")
+        ratio = _seam_ratio_at(cut, k, max_bridge)
+        if ratio is not None and (best is None or ratio < best[0]):
+            best = (ratio, k, axis, "seam")
     return best
 
 
 def _slice_widths(mask: np.ndarray, axis: int) -> list:
     arr = mask if axis == 0 else mask.T
     return [int(np.count_nonzero(arr[k])) for k in range(arr.shape[0])]
+
+
+def _waist_ratio_at(widths: list, c_widths: list, c_max: int, min_drop: int, k: int):
+    peak_lo, peak_hi = max(widths[:k]), max(widths[k + 1 :])
+    pk = min(peak_lo, peak_hi)
+    if widths[k] < pk and c_widths[k] < c_max and max(peak_lo, peak_hi) - widths[k] >= min_drop:
+        return widths[k] / float(pk)
+    return None
 
 
 def _find_waist_split(sub: np.ndarray, core: np.ndarray, axis: int, res: float):
@@ -165,17 +175,12 @@ def _find_waist_split(sub: np.ndarray, core: np.ndarray, axis: int, res: float):
     widths = _slice_widths(sub, axis)
     if len(widths) < 4:
         return None
-    c_widths = _slice_widths(core, axis)
+    c_widths, min_drop, best = _slice_widths(core, axis), max(2, int(round(0.04 / res))), None
     c_max = max(c_widths)
-    min_drop = max(2, int(round(0.04 / res)))
-    best = None
     for k in range(1, len(widths) - 1):
-        peak_lo, peak_hi = max(widths[:k]), max(widths[k + 1 :])
-        pk = min(peak_lo, peak_hi)
-        if widths[k] < pk and c_widths[k] < c_max and max(peak_lo, peak_hi) - widths[k] >= min_drop:
-            ratio = widths[k] / float(pk)
-            if best is None or ratio < best[0]:
-                best = (ratio, k, axis, "waist")
+        ratio = _waist_ratio_at(widths, c_widths, c_max, min_drop, k)
+        if ratio is not None and (best is None or ratio < best[0]):
+            best = (ratio, k, axis, "waist")
     return best
 
 

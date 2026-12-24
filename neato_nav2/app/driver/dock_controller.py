@@ -179,18 +179,18 @@ class DockControllerMixin:
             return pull_mm
         return min(pull_mm, int((min(fwd_vals) - 0.325) * 1000))
 
-    def _dock_pull_forward_if_tight(self, m: dict, y_err):
-        need_d = 0.0
+    @staticmethod
+    def _dock_need_dist(m: dict, y_err) -> float:
         if not (m.get("dock_bumpout") or m.get("dock_notch")) and float(m.get("d_back", 1.0)) < 0.42:
-            need_d = 0.48
-        elif y_err is not None and abs(y_err) > 0.04:
-            need_d = max(0.28, 0.16 + 2.8 * abs(y_err))
+            return 0.48
+        return max(0.28, 0.16 + 2.8 * abs(y_err)) if (y_err is not None and abs(y_err) > 0.04) else 0.0
+
+    def _dock_pull_forward_if_tight(self, m: dict, y_err):
+        need_d = self._dock_need_dist(m, y_err)
         if need_d <= 0.0 or float(m["d_back"]) >= need_d:
             return m, False
         pull_mm = self._cap_pull_forward_mm(int((min(0.60, need_d + 0.16) - float(m["d_back"])) * 1000))
-        if pull_mm <= 25:
-            return m, False
-        return self._dock_step_and_remeasure(f"#MOVE {pull_mm} 90", self.move_done_ev, 7.0)
+        return (m, False) if pull_mm <= 25 else self._dock_step_and_remeasure(f"#MOVE {pull_mm} 90", self.move_done_ev, 7.0)
 
     def _dock_align_to_walls(self, m: dict, attempt_num: int, lat_off: float, use_side_wall: bool, eff_target: float):
         y_err = self._select_dock_lateral_err(m, lat_off, use_side_wall, eff_target)
@@ -210,11 +210,18 @@ class DockControllerMixin:
             return float(m["d_wall"]) - eff_target
         return None
 
-    def _select_dock_lateral_err(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
+    @staticmethod
+    def _dock_bump_or_close_err(m: dict, lat_off: float):
         if m.get("dock_bumpout") and m.get("bump_y_err") is not None:
-            return float(m["bump_y_err"]) - lat_off
+            return True, float(m["bump_y_err"]) - lat_off
         if (not m.get("dock_bumpout")) and m.get("back_fit_ok") and float(m.get("dist_to_contacts", 1.0)) <= 0.14:
-            return 0.0
+            return True, 0.0
+        return False, None
+
+    def _select_dock_lateral_err(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
+        found, val = self._dock_bump_or_close_err(m, lat_off)
+        if found:
+            return val
         w_err = self._side_wall_err(m, use_side_wall, eff_target)
         if w_err is not None:
             return w_err
@@ -281,28 +288,33 @@ class DockControllerMixin:
         yaw_ref = float(m.get("wall_yaw_ref", self.dock_wall_yaw_ref))
         return (not m["fit_ok"]) and abs(wrap_angle(m["wall_yaw"] - yaw_ref)) > 0.30
 
-    def _run_dock_servo_attempt(self, attempt_num: int, lat_off: float, use_side_wall: bool, has_more: bool) -> str:
+    def _prepare_dock_walls(self, attempt_num: int, lat_off: float, use_side_wall: bool):
         if not self._dock_align_staging_yaw():
-            return "fail"
+            return None, 0.0, "fail"
         m = self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0))
         if m is None:
             self.get_logger().warning(f"Dock attempt {attempt_num}: dock walls LIDAR unavailable (amcl={self.amcl_pose})")
             self._dock_recover_lost(f"dock_miss_{attempt_num}")
-            return "fail" if self._dock_aborted() else "retry"
+            return None, 0.0, ("fail" if self._dock_aborted() else "retry")
         eff_target = self.dock_wall_target + lat_off
         self._log_dock_walls(f"Dock attempt {attempt_num} walls", m, eff_target, use_side_wall)
         m, fatal = self._dock_align_to_walls(m, attempt_num, lat_off, use_side_wall, eff_target)
         if fatal or self._dock_aborted():
-            return "fail"
+            return None, eff_target, "fail"
         if self._dock_fit_invalid(m):
             self._dock_recover_lost(f"dock_lost_{attempt_num}")
-            return "fail" if self._dock_aborted() else "retry"
+            return None, eff_target, ("fail" if self._dock_aborted() else "retry")
+        return m, eff_target, "ok"
+
+    def _run_dock_servo_attempt(self, attempt_num: int, lat_off: float, use_side_wall: bool, has_more: bool) -> str:
+        m, eff_target, prep_st = self._prepare_dock_walls(attempt_num, lat_off, use_side_wall)
+        if prep_st != "ok":
+            return prep_st
         d_c = m["dist_to_contacts"]
         wiggle_mm, max_mm = max(0, int((d_c - 0.020) * 1000)), min(650, max(180, int((d_c + 0.080) * 1000)))
         self._log_dock_walls(f"Dock attempt {attempt_num} backup (wiggle={wiggle_mm} max={max_mm})", m, eff_target, use_side_wall)
         odom_before = (float(self.odom_x), float(self.odom_y), float(self.odom_th))
-        self._dock_target_odom_th = None
-        self.dock_result = None
+        self._dock_target_odom_th, self.dock_result = None, None
         self.dock_ev.clear()
         if not self._send_line(f"#DOCK_BACK {max_mm} 25 {wiggle_mm}"):
             return "fail"
