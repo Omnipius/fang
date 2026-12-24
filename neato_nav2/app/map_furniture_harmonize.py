@@ -32,12 +32,16 @@ def _jitter_corner_hits(inf_d: tuple, excl: set, rem: list, tol: float) -> list:
     ]
 
 
+def _jitter_dims_ok(w_len: float, l_len: float, ordered: list, angles_ok_fn) -> bool:
+    lo, hi = min(w_len, l_len), max(w_len, l_len)
+    return lo >= 0.22 and hi <= 1.55 and (hi / lo) <= 3.0 and angles_ok_fn(ordered, 12.0) is not None
+
+
 def _eval_jitter_pts4(pts4: list, drop_ids: set, merged_ids: set, res: float, angles_ok_fn):
     my, mx = sum(p["y"] for p in pts4) / 4.0, sum(p["x"] for p in pts4) / 4.0
     ordered = sorted(pts4, key=lambda p: math.atan2(p["y"] - my, p["x"] - mx))
     corners, w_len, l_len, ang = fit_exact_rect4(ordered, res)
-    lo, hi = min(w_len, l_len), max(w_len, l_len)
-    if lo < 0.22 or hi > 1.55 or (hi / lo) > 3.0 or angles_ok_fn(ordered, 12.0) is None:
+    if not _jitter_dims_ok(w_len, l_len, ordered, angles_ok_fn):
         return None
     disp_px = _max_disp(ordered, corners)
     if disp_px * res > 0.07:
@@ -74,14 +78,21 @@ def _jitter_triple_ok(a: dict, b: dict, c: dict, res: float):
     return (a["y"] + c["y"] - b["y"], a["x"] + c["x"] - b["x"], ang_err) if ang_err <= 6.0 else None
 
 
+def _sorted_jitter_hits(a, b, c, iy: float, ix: float, rem: list, tol: float) -> list:
+    hits = _jitter_corner_hits((iy, ix), {a["i"], b["i"], c["i"]}, rem, tol)
+    hits.sort(key=lambda h: math.hypot(h["y"] - iy, h["x"] - ix))
+    if not hits or sum(1 for p in (a, b, c, hits[0]) if p["n"] >= 4) < 2:
+        return []
+    return hits
+
+
 def _jitter_cand_for_triple(a, b, c, rem: list, nav_arr: np.ndarray, tol: float, res: float, edge_clear_fn, angles_ok_fn):
     chk = _jitter_triple_ok(a, b, c, res)
     if chk is None:
         return None
     iy, ix, ang_err = chk
-    hits = _jitter_corner_hits((iy, ix), {a["i"], b["i"], c["i"]}, rem, tol)
-    hits.sort(key=lambda h: math.hypot(h["y"] - iy, h["x"] - ix))
-    if not hits or sum(1 for p in (a, b, c, hits[0]) if p["n"] >= 4) < 2:
+    hits = _sorted_jitter_hits(a, b, c, iy, ix, rem, tol)
+    if not hits:
         return None
     picked = _pick_jitter_best(a, b, c, hits, res, angles_ok_fn)
     if picked is None or not edge_clear_fn(picked[1][2], nav_arr, rem, res):
@@ -182,8 +193,19 @@ def _rect_dims_disp_ok(w_len: float, l_len: float, max_ratio: float, pts: list, 
     return lo >= 0.22 and hi <= 1.55 and (hi / lo) <= max_ratio and _max_disp(pts, corners) * res <= 0.06
 
 
+def _has_weak_leaf(pts: list) -> bool:
+    return any(p["d"] == 1 and p["n"] < 2 for p in pts)
+
+
+def _rect3_edges_ok(pts3: list, inf_d: tuple, nav_free: np.ndarray, res: float, on_wall_fn) -> bool:
+    if not on_wall_fn(nav_free, int(round(inf_d[0])), int(round(inf_d[1])), res):
+        return False
+    p0, p1, p2 = (pts3[0]["y"], pts3[0]["x"]), (pts3[1]["y"], pts3[1]["x"]), (pts3[2]["y"], pts3[2]["x"])
+    return _line_free(nav_free, p0, p1) and _line_free(nav_free, p1, p2)
+
+
 def _build_rect4_cand(pts4: list, drop_ids: set, add_ids: set, nav_free: np.ndarray, res: float):
-    if any(p["d"] == 1 and p["n"] < 2 for p in pts4):
+    if _has_weak_leaf(pts4):
         return None
     my, mx = sum(p["y"] for p in pts4) / 4.0, sum(p["x"] for p in pts4) / 4.0
     ordered = sorted(pts4, key=lambda p: math.atan2(p["y"] - my, p["x"] - mx))
@@ -194,13 +216,10 @@ def _build_rect4_cand(pts4: list, drop_ids: set, add_ids: set, nav_free: np.ndar
 
 
 def _build_rect3_cand(pts3: list, drop_ids: set, add_ids: set, nav_free: np.ndarray, res: float, on_wall_fn):
-    if any(p["d"] == 1 and p["n"] < 2 for p in pts3):
+    if _has_weak_leaf(pts3):
         return None
     corners, inf_d, lu, lv, ang = fit_exact_rect3(pts3[0], pts3[1], pts3[2], res)
-    if not _rect_dims_disp_ok(lu, lv, 2.6, pts3, corners, res) or not on_wall_fn(nav_free, int(round(inf_d[0])), int(round(inf_d[1])), res):
-        return None
-    p0, p1, p2 = (pts3[0]["y"], pts3[0]["x"]), (pts3[1]["y"], pts3[1]["x"]), (pts3[2]["y"], pts3[2]["x"])
-    if not (_line_free(nav_free, p0, p1) and _line_free(nav_free, p1, p2)):
+    if not _rect_dims_disp_ok(lu, lv, 2.6, pts3, corners, res) or not _rect3_edges_ok(pts3, inf_d, nav_free, res, on_wall_fn):
         return None
     return (0.0, "rect3", pts3, inf_d, lu, lv, ang, list(corners) + [inf_d], corners), False, drop_ids, add_ids
 
@@ -271,13 +290,14 @@ def _is_corner_splinter(n: dict, corner_pts: list, debris_tol: float, nav_free) 
     return any(math.hypot(n["y"] - cy, n["x"] - cx) <= debris_tol and _line_free(nav_free, (n["y"], n["x"]), (cy, cx)) for cy, cx in corner_pts)
 
 
+def _is_unused_nonbar(n: dict, used: set) -> bool:
+    return n["i"] not in used and not n["bar"]
+
+
 def _drop_corner_splinters(matched: list, nodes: list, used: set, nav_free, res: float) -> set:
     corner_pts = [pt for item in matched if item[8] for pt in item[8]]
     debris_tol = max(4.0, 0.09 / res)
-    return {
-        n["i"] for n in nodes
-        if n["i"] not in used and not n["bar"] and _is_corner_splinter(n, corner_pts, debris_tol, nav_free)
-    }
+    return {n["i"] for n in nodes if _is_unused_nonbar(n, used) and _is_corner_splinter(n, corner_pts, debris_tol, nav_free)}
 
 
 def refine_satellite_legs(matched: list, nodes: list, used: set, _nav_arr, nav_free, room_free, res: float, _seg_clear_fn, on_wall_fn) -> set:
@@ -303,19 +323,21 @@ def _group_accepts(matched: list, members: list, idx: int, room_free: np.ndarray
     return True
 
 
+def _try_place_in_group(groups: list, matched: list, idx: int, fam: str, room_free: np.ndarray, res: float) -> bool:
+    for gfam, members in groups:
+        if gfam == fam and _group_accepts(matched, members, idx, room_free, res):
+            members.append(idx)
+            return True
+    return False
+
+
 def _cluster_similar_items(matched: list, room_free: np.ndarray, res: float) -> list:
     groups = []
     for idx, item in enumerate(matched):
         if not item[8]:
             continue
         fam = "tripod" if item[1] == "tripod" else "rect"
-        placed = False
-        for gfam, members in groups:
-            if gfam == fam and _group_accepts(matched, members, idx, room_free, res):
-                members.append(idx)
-                placed = True
-                break
-        if not placed:
+        if not _try_place_in_group(groups, matched, idx, fam, room_free, res):
             groups.append((fam, [idx]))
     return groups
 
@@ -385,8 +407,7 @@ def _resize_tripod(item: tuple, s_c: float, nav_free: np.ndarray, res: float):
 
 def _canonical_group_dims(fam: str, matched: list, members: list) -> tuple:
     ref = [m for m in members if matched[m][1] == "rect4"] if fam == "rect" else members
-    src = ref if len(ref) >= 1 else members
-    dims = [_item_dims(matched[m]) for m in src]
+    dims = [_item_dims(matched[m]) for m in (ref or members)]
     return float(np.median([d[0] for d in dims])), float(np.median([d[1] for d in dims]))
 
 

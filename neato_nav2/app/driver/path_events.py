@@ -90,10 +90,13 @@ class PathEventsMixin:
         self._edge_hold_next_m = obs_hold
         return (pts2, True) if pts2 else (self._plan_with_recovery(ps["x"], ps["y"], ps["yaw"], allow_goal_nudge=ps["allow_goal_nudge"]), False)
 
+    def _edge_sidestep_ready(self, ps: dict, front_min: float, t_front: float) -> bool:
+        return bool(self.motion_profile == "edge" and (not ps["has_yaw"]) and front_min > (t_front + 0.12) and ps["consec_obstacles"] <= 2 and ps["ls_xy"])
+
     def _obstacle_bypass_path(self, ps: dict, front_min: float, t_front: float, rear_ok_back: float) -> tuple:
-        consec = ps["consec_obstacles"]
-        if self.motion_profile == "edge" and (not ps["has_yaw"]) and front_min > (t_front + 0.12) and consec <= 2 and ps["ls_xy"]:
+        if self._edge_sidestep_ready(ps, front_min, t_front):
             return self._edge_obstacle_sidestep(ps, rear_ok_back)
+        consec = ps["consec_obstacles"]
         if consec == 1:
             self._send_back_wait(min(0.045, rear_ok_back), 3.0)
         elif consec == 2:
@@ -121,6 +124,22 @@ class PathEventsMixin:
             return True
         return False
 
+    def _obstacle_rear_ok(self) -> float:
+        if (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) < 8.0:
+            return 0.0
+        return self._analyze_bumper_lidar(list(self.last_ranges), 0)["max_safe_back_m"]
+
+    def _validate_bypass_pts(self, ps: dict, pts2: list, pts2_ideal: bool):
+        if (not pts2_ideal) and (not self._edge_detour_ok_or_reject(pts2, ps["x"], ps["y"], ps["ls_xy"], "Obstacle detour exceeds ideal corridor for edge wp")):
+            self._send_line("#STOP_WHEELS")
+            self.last_error = "Edge detour too wide; replanning"
+            return GoalStatus.STATUS_ABORTED
+        if not pts2:
+            self._send_line("#STOP_WHEELS")
+            self.last_error = "No bypass path around obstacle"
+            return GoalStatus.STATUS_ABORTED
+        return None
+
     def _handle_goal_obstacle_ev(self, ps: dict, abort_check):
         self.obstacle_ev.clear()
         self._suppress_rejoin_if_needed(ps)
@@ -141,16 +160,10 @@ class PathEventsMixin:
         if abort_check():
             return self._ev_abort_status()
         self._wait_fresh_scan(timeout=2.5)
-        rear_ok = 0.0 if (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) < 8.0 else self._analyze_bumper_lidar(list(self.last_ranges), 0)["max_safe_back_m"]
-        pts2, pts2_ideal = self._obstacle_bypass_path(ps, front_min, t_front, rear_ok)
-        if (not pts2_ideal) and (not self._edge_detour_ok_or_reject(pts2, ps["x"], ps["y"], ps["ls_xy"], "Obstacle detour exceeds ideal corridor for edge wp")):
-            self._send_line("#STOP_WHEELS")
-            self.last_error = "Edge detour too wide; replanning"
-            return GoalStatus.STATUS_ABORTED
-        if not pts2:
-            self._send_line("#STOP_WHEELS")
-            self.last_error = "No bypass path around obstacle"
-            return GoalStatus.STATUS_ABORTED
+        pts2, pts2_ideal = self._obstacle_bypass_path(ps, front_min, t_front, self._obstacle_rear_ok())
+        bad = self._validate_bypass_pts(ps, pts2, pts2_ideal)
+        if bad is not None:
+            return bad
         self._reset_after_replan(ps, pts2, pts2_ideal, False, 1.0, 8.5)
         return self._flush_edge_hold_and_send(ps, pts2, abort_check)
 
@@ -238,16 +251,21 @@ class PathEventsMixin:
         self._send_path_ps(pts2, ps)
         return None
 
-    def _proactive_scan_trusted(self, now: float) -> bool:
+    def _chamfer_snapshot_metrics(self) -> tuple:
         snap = getattr(self, "_last_chamfer_snapshot", None)
         if isinstance(snap, tuple) and len(snap) >= 5:
-            ts, err, trim, inl, rbf = snap[:5]
-        else:
-            ts = float(getattr(self, "_last_chamfer_run_ts", 0.0) or 0.0)
-            err = float(getattr(self, "_last_chamfer_err", 9.9))
-            trim = float(getattr(self, "_last_chamfer_trim_err", err))
-            inl = float(getattr(self, "_last_chamfer_inlier", 0.0))
-            rbf = 0.0
+            return snap[:5]
+        err = float(getattr(self, "_last_chamfer_err", 9.9))
+        return (
+            float(getattr(self, "_last_chamfer_run_ts", 0.0) or 0.0),
+            err,
+            float(getattr(self, "_last_chamfer_trim_err", err)),
+            float(getattr(self, "_last_chamfer_inlier", 0.0)),
+            0.0,
+        )
+
+    def _proactive_scan_trusted(self, now: float) -> bool:
+        ts, err, trim, inl, rbf = self._chamfer_snapshot_metrics()
         if (now - float(ts)) > 3.0:
             return False
         return live_env_scan_trusted(
@@ -276,13 +294,22 @@ class PathEventsMixin:
     def _should_proactive_replan(self, ps: dict, blocked: bool, blk_d: float, n_hits: int) -> bool:
         if not blocked:
             return False
-        thin_leg = (self.motion_profile != "edge") and ps["proactive_blk_streak"] >= 2 and blk_d <= 0.85 and n_hits >= 2
-        return ps["proactive_blk_streak"] >= 2 or (blk_d <= 0.65 and n_hits >= 5) or thin_leg
+        if ps["proactive_blk_streak"] >= 2:
+            return True
+        return blk_d <= 0.65 and n_hits >= 5
 
     def _proactive_resume_if_needed(self, ps: dict, st, cont: bool, was_moving: bool):
         if st is None and not cont and was_moving and ps.get("pts"):
             self._send_path_ps(ps["pts"], ps)
         return st, cont
+
+    def _proactive_goal_occupied(self, ps: dict) -> bool:
+        if self.motion_profile not in ("edge", "clean") or not self._point_live_clearance(ps["x"], ps["y"])[1]:
+            return False
+        self.get_logger().warning(f"[PROACTIVE_GOAL_OCCUPIED] Target ({ps['x']:.2f},{ps['y']:.2f}) is occupied on live map -> aborting unreachable wp")
+        self._send_line("#STOP_WHEELS")
+        self.last_error = f"ComputePathToPose found no path: target ({ps['x']:.2f}, {ps['y']:.2f}) occupied on live map"
+        return True
 
     def _proactive_replan_if_blocked(self, ps: dict, now: float, abort_check):
         ps["last_scan_check_ts"] = now
@@ -295,10 +322,7 @@ class PathEventsMixin:
         if was_moving:
             self._send_line("#STOP_WHEELS")
         self._sync_live_env_on_proactive(now)
-        if self.motion_profile in ("edge", "clean") and self._point_live_clearance(ps["x"], ps["y"])[1]:
-            self.get_logger().warning(f"[PROACTIVE_GOAL_OCCUPIED] Target ({ps['x']:.2f},{ps['y']:.2f}) is occupied on live map -> aborting unreachable wp")
-            self._send_line("#STOP_WHEELS")
-            self.last_error = f"ComputePathToPose found no path: target ({ps['x']:.2f}, {ps['y']:.2f}) occupied on live map"
+        if self._proactive_goal_occupied(ps):
             return GoalStatus.STATUS_ABORTED, True
         st, cont = self._apply_proactive_replan_result(ps, blk_d, n_hits, abort_check)
         return self._proactive_resume_if_needed(ps, st, cont, was_moving)
@@ -352,24 +376,26 @@ class PathEventsMixin:
             ps["pts"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, False, now
             self._send_path_to_esp(pts2, yaw, ps["has_yaw"])
 
+    def _apply_ideal_line_rejoin(self, ps: dict, now: float):
+        kw = {"live_obs_clearance_m": 0.18} if self.motion_profile == "edge" else {}
+        pts2 = self._build_stripe_line_path(ps["ls_xy"], (ps["x"], ps["y"]), **kw)
+        if pts2:
+            self.get_logger().info("Rejoining ideal edge wall line" if self.motion_profile == "edge" else "Rejoining ideal stripe line")
+            ps["pts"], ps["pts_is_ideal_line"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, True, True, now
+            self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        else:
+            ps["last_evt_rejoin_guard"] = now
+
     def _maybe_rejoin_ideal_line(self, ps: dict, now: float):
         rx, ry = self.amcl_pose[0], self.amcl_pose[1]
-        x, y, yaw, ls_xy = ps["x"], ps["y"], ps["yaw"], ps["ls_xy"]
-        dist_goal = math.hypot(x - rx, y - ry)
+        dist_goal = math.hypot(ps["x"] - rx, ps["y"] - ry)
         dist_pts = self._point_to_polyline_dist(rx, ry, ps["pts"])
         thresh = 0.16 if (self.motion_profile in ("clean", "edge") and ps["pts_is_ideal_line"]) else 0.28
         if dist_pts > thresh:
             self.get_logger().info(f"Off-path drift ({dist_pts:.2f}m > {thresh:.2f}m); proactive rejoin")
             self._rejoin_after_off_path_drift(ps, now)
         elif self._eligible_for_line_rejoin(ps, rx, ry, dist_goal, thresh, now):
-            kw = {"live_obs_clearance_m": 0.18} if self.motion_profile == "edge" else {}
-            pts2 = self._build_stripe_line_path(ls_xy, (x, y), **kw)
-            if pts2:
-                self.get_logger().info("Rejoining ideal edge wall line" if self.motion_profile == "edge" else "Rejoining ideal stripe line")
-                ps["pts"], ps["pts_is_ideal_line"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, True, True, now
-                self._send_path_to_esp(pts2, yaw, ps["has_yaw"])
-            else:
-                ps["last_evt_rejoin_guard"] = now
+            self._apply_ideal_line_rejoin(ps, now)
 
     def _edge_line_rejoin_due(self, ps: dict, rx: float, ry: float, dist_goal: float, now: float) -> bool:
         anchor = ps["detour_anchor_xy"]

@@ -59,17 +59,18 @@ class DockControllerMixin:
             self.rotate_done_ev.wait(timeout=6.0)
             time.sleep(0.2)
 
-    def _send_wait_dock_step(self, cmd: str, ev, timeout_s: float) -> bool:
+    def _clear_dock_step_events(self, ev):
         ev.clear()
-        if hasattr(self, "stalled_ev"):
-            self.stalled_ev.clear()
-        if hasattr(self, "bumper_ev"):
-            self.bumper_ev.clear()
+        for name in ("stalled_ev", "bumper_ev"):
+            if hasattr(self, name):
+                getattr(self, name).clear()
+
+    def _send_wait_dock_step(self, cmd: str, ev, timeout_s: float) -> bool:
+        self._clear_dock_step_events(ev)
         if not self._send_line(cmd):
             return False
         if hasattr(self, "_wait_motion_ev"):
-            st = self._wait_motion_ev(ev, timeout_s, stop_on_bumper=True)
-            return st == "done" and self._dock_alive()
+            return self._wait_motion_ev(ev, timeout_s, stop_on_bumper=True) == "done" and self._dock_alive()
         ok = bool(ev.wait(timeout=timeout_s))
         if not ok:
             self._send_line("#STOP_WHEELS")
@@ -125,14 +126,17 @@ class DockControllerMixin:
         self._send_line(f"#DOCK_STEER {delta_yaw:.4f} {spd_mms} {rem_mm}")
         return now
 
+    def _stop_wheels_if_undocked(self):
+        if not self.dock_ev.is_set() and getattr(self, "sock", None) is not None:
+            self._send_line("#STOP_WHEELS")
+
     def _steer_dock_backup_loop(self, lat_off: float, use_side_wall: bool, eff_target: float, timeout_s: float = 35.0):
         """Continuously steer reverse docking heading & speed using live LIDAR until dock_ev sets."""
         scan_ev = getattr(self, "scan_ev", None)
         if scan_ev is None:
             self.dock_ev.wait(timeout=timeout_s)
             return
-        deadline = time.monotonic() + timeout_s
-        last_steer_ts = 0.0
+        deadline, last_steer_ts = time.monotonic() + timeout_s, 0.0
         while time.monotonic() < deadline and not self._dock_backup_finished():
             scan_ev.clear()
             got_scan = bool(scan_ev.wait(timeout=0.20))
@@ -140,8 +144,7 @@ class DockControllerMixin:
                 return
             if got_scan:
                 last_steer_ts = self._try_send_dock_steer(lat_off, use_side_wall, eff_target, last_steer_ts)
-        if not self.dock_ev.is_set() and getattr(self, "sock", None) is not None:
-            self._send_line("#STOP_WHEELS")
+        self._stop_wheels_if_undocked()
 
     def _dock_aborted(self) -> bool:
         if self.goal_cancel_ev.is_set() or not self._dock_alive():
@@ -149,9 +152,11 @@ class DockControllerMixin:
             return True
         return False
 
+    def _sector_ranges(self, start_deg: int, end_deg: int) -> list:
+        return [self.last_ranges[d % 360] for d in range(start_deg, end_deg) if 0.14 <= self.last_ranges[d % 360] <= 5.0]
+
     def _rear_tight_fwd_open(self) -> bool:
-        rear_vals = [self.last_ranges[d % 360] for d in range(155, 206) if 0.14 <= self.last_ranges[d % 360] <= 5.0]
-        fwd_vals = [self.last_ranges[d % 360] for d in range(-25, 26) if 0.14 <= self.last_ranges[d % 360] <= 5.0]
+        rear_vals, fwd_vals = self._sector_ranges(155, 206), self._sector_ranges(-25, 26)
         return bool(rear_vals and min(rear_vals) < 0.24 and fwd_vals and min(fwd_vals) > 0.42)
 
     def _dock_align_staging_yaw(self) -> bool:
@@ -249,6 +254,13 @@ class DockControllerMixin:
     def _dock_contacts_made(self) -> bool:
         return self.dock_result == "DOCKED" or self.ext_pwr == 1 or self.vext_v >= 10.0
 
+    def _retry_after_dock_miss(self, attempt_num: int) -> str:
+        self.get_logger().warning(f"Dock attempt {attempt_num} missed contacts; pulling forward 320mm")
+        if not self._send_wait_dock_step("#MOVE 320 75", self.move_done_ev, 7.0):
+            return "fail"
+        self._dock_recover_lost(f"dock_miss_fix_{attempt_num}")
+        return "retry"
+
     def _eval_dock_backup_result(self, attempt_num: int, has_more: bool, odom_before: tuple) -> str:
         if self._dock_no_motion_detected(odom_before):
             self.get_logger().warning("[DOCK_NO_MOTION] ESP32 unresponsive during dock backup -> aborting for reconnect")
@@ -262,12 +274,7 @@ class DockControllerMixin:
         if self._dock_contacts_made():
             self.get_logger().info(f"Docked cleanly via LIDAR + wiggle servo on attempt {attempt_num} (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)")
             return "docked"
-        if has_more:
-            self.get_logger().warning(f"Dock attempt {attempt_num} missed contacts; pulling forward 320mm")
-            if not self._send_wait_dock_step("#MOVE 320 75", self.move_done_ev, 7.0):
-                return "fail"
-            self._dock_recover_lost(f"dock_miss_fix_{attempt_num}")
-        return "retry"
+        return self._retry_after_dock_miss(attempt_num) if has_more else "retry"
 
     def _recover_dock_rear_bump(self, attempt_num: int, has_more: bool) -> str:
         self.get_logger().warning(f"Dock attempt {attempt_num} hit rear wheel-drop; waiting for +80mm forward clear")
@@ -288,22 +295,24 @@ class DockControllerMixin:
         yaw_ref = float(m.get("wall_yaw_ref", self.dock_wall_yaw_ref))
         return (not m["fit_ok"]) and abs(wrap_angle(m["wall_yaw"] - yaw_ref)) > 0.30
 
+    def _recover_dock_wall_miss(self, label: str, eff_target: float):
+        self._dock_recover_lost(label)
+        return None, eff_target, ("fail" if self._dock_aborted() else "retry")
+
     def _prepare_dock_walls(self, attempt_num: int, lat_off: float, use_side_wall: bool):
         if not self._dock_align_staging_yaw():
             return None, 0.0, "fail"
         m = self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0))
         if m is None:
             self.get_logger().warning(f"Dock attempt {attempt_num}: dock walls LIDAR unavailable (amcl={self.amcl_pose})")
-            self._dock_recover_lost(f"dock_miss_{attempt_num}")
-            return None, 0.0, ("fail" if self._dock_aborted() else "retry")
+            return self._recover_dock_wall_miss(f"dock_miss_{attempt_num}", 0.0)
         eff_target = self.dock_wall_target + lat_off
         self._log_dock_walls(f"Dock attempt {attempt_num} walls", m, eff_target, use_side_wall)
         m, fatal = self._dock_align_to_walls(m, attempt_num, lat_off, use_side_wall, eff_target)
         if fatal or self._dock_aborted():
             return None, eff_target, "fail"
         if self._dock_fit_invalid(m):
-            self._dock_recover_lost(f"dock_lost_{attempt_num}")
-            return None, eff_target, ("fail" if self._dock_aborted() else "retry")
+            return self._recover_dock_wall_miss(f"dock_lost_{attempt_num}", eff_target)
         return m, eff_target, "ok"
 
     def _run_dock_servo_attempt(self, attempt_num: int, lat_off: float, use_side_wall: bool, has_more: bool) -> str:
@@ -351,15 +360,16 @@ class DockControllerMixin:
             and abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) < 0.55
         )
 
+    def _staging_stop_now(self, st) -> bool:
+        return st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or bool(self.wheel_drops) or self.goal_cancel_ev.is_set()
+
     def _navigate_to_dock_staging(self):
-        offsets = ((0.0, 0.0), (0.10, 0.05), (0.17, 0.0), (0.07, -0.05))
-        st, no_progress = GoalStatus.STATUS_ABORTED, 0
+        offsets, st, no_progress = ((0.0, 0.0), (0.10, 0.05), (0.17, 0.0), (0.07, -0.05)), GoalStatus.STATUS_ABORTED, 0
         for i in range(6):
-            dx, dy = offsets[i % len(offsets)]
-            sx, sy = self.dock_staging_x + dx, self.dock_staging_y + dy
+            sx, sy = self.dock_staging_x + offsets[i % len(offsets)][0], self.dock_staging_y + offsets[i % len(offsets)][1]
             d_before = math.hypot(self.amcl_pose[0] - sx, self.amcl_pose[1] - sy)
             st = self.execute_path_goal(sx, sy, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=max(150.0, min(420.0, d_before * 20.0 + 90.0)), allow_goal_nudge=True)
-            if st == GoalStatus.STATUS_SUCCEEDED or not self.engaged or self.wheel_drops or self.goal_cancel_ev.is_set():
+            if self._staging_stop_now(st):
                 break
             d_after = math.hypot(self.amcl_pose[0] - sx, self.amcl_pose[1] - sy)
             if d_after < d_before - 1.5:
