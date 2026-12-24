@@ -9,6 +9,22 @@ import threading
 import numpy as np
 from PIL import Image
 
+from driver.remap_2cm_builder_helpers import (
+    GRID_ATTR_NAMES,
+    any_pad,
+    apply_close_hits,
+    barrier_contra_release,
+    cached_meta_matches,
+    carve_deskewed_pts,
+    eval_yaw_delta,
+    expand_single_grid,
+    ir_sample_valid,
+    is_ir_closer,
+    is_ir_recessed,
+    needed_pad,
+    tilt_arrays_provided,
+)
+
 
 class Remap2cmBuilder:
     """Integrates tilt-filtered LiDAR scans into a 0.02 m/px log-odds grid in the map frame."""
@@ -90,20 +106,13 @@ class Remap2cmBuilder:
         max_dim = max(1600, int(round(32.0 * self.inv_res)))
         pad_s, pad_n = self._clamp_pads(self.h, pad_s, pad_n, max_dim)
         pad_w, pad_e = self._clamp_pads(self.w, pad_w, pad_e, max_dim)
-        if not (pad_n or pad_s or pad_w or pad_e):
+        if not any_pad((pad_n, pad_s, pad_w, pad_e)):
             return False
-        new_h = self.h + pad_n + pad_s
-        new_w = self.w + pad_w + pad_e
-        r_sl = slice(pad_n, pad_n + self.h)
-        c_sl = slice(pad_w, pad_w + self.w)
-        for name in ("log_odds", "obs_mask", "close_hits", "barrier_contra", "visited_mask", "ir_recessed_hits", "ir_passthrough_hits", "ir_closer_hits"):
-            old = getattr(self, name)
-            if old is not None:
-                new = np.zeros((new_h, new_w), dtype=old.dtype)
-                new[r_sl, c_sl] = old
-                setattr(self, name, new)
-        self.ox = round(self.ox - pad_w * self.res, 4)
-        self.oy = round(self.oy - pad_s * self.res, 4)
+        new_h, new_w = self.h + pad_n + pad_s, self.w + pad_w + pad_e
+        r_sl, c_sl = slice(pad_n, pad_n + self.h), slice(pad_w, pad_w + self.w)
+        for name in GRID_ATTR_NAMES:
+            expand_single_grid(self, name, new_h, new_w, r_sl, c_sl)
+        self.ox, self.oy = round(self.ox - pad_w * self.res, 4), round(self.oy - pad_s * self.res, 4)
         self.h, self.w = new_h, new_w
         return True
 
@@ -122,11 +131,16 @@ class Remap2cmBuilder:
     def _needed_pads(self, x: float, y: float, reach_m: float) -> tuple:
         margin = 0.50
         step_px = max(16, int(round((2.5 if self.res < 0.015 else 4.0) * self.inv_res)))
-        pad_w = step_px if (float(x) - reach_m) < (self.ox + margin) else 0
-        pad_e = step_px if (float(x) + reach_m) > (self.ox + self.w * self.res - margin) else 0
-        pad_s = step_px if (float(y) - reach_m) < (self.oy + margin) else 0
-        pad_n = step_px if (float(y) + reach_m) > (self.oy + self.h * self.res - margin) else 0
-        return pad_n, pad_s, pad_w, pad_e
+        fx, fy = float(x), float(y)
+        return (
+            needed_pad((fy + reach_m) > (self.oy + self.h * self.res - margin), step_px),
+            needed_pad((fy - reach_m) < (self.oy + margin), step_px),
+            needed_pad((fx - reach_m) < (self.ox + margin), step_px),
+            needed_pad((fx + reach_m) > (self.ox + self.w * self.res - margin), step_px),
+        )
+
+    def _expand_or_in_bounds(self, x: float, y: float, pads: tuple) -> bool:
+        return True if self._expand_arrays(*pads) else self._in_world_bounds(x, y)
 
     def ensure_dynamic_bounds(self, x: float, y: float, reach_m: float = 4.2) -> bool:
         """Initialize or expand the fine grid dynamically around robot pose (zero prior map)."""
@@ -134,9 +148,7 @@ class Remap2cmBuilder:
             self._alloc_initial_dynamic(x, y)
             return True
         pads = self._needed_pads(x, y, reach_m)
-        if any(pads):
-            return True if self._expand_arrays(*pads) else self._in_world_bounds(x, y)
-        return True
+        return self._expand_or_in_bounds(x, y, pads) if any(pads) else True
 
     def _polish_pose_2cm(self, rx: float, ry: float, rth: float, rs: np.ndarray, degs: np.ndarray, laser_x: float, laser_y: float) -> tuple:
         if self.scan_count < 15 or rs.size < 30:
@@ -163,26 +175,21 @@ class Remap2cmBuilder:
     def _search_yaw_slice(self, rx: float, ry: float, ty: float, lx_r: np.ndarray, ly_r: np.ndarray, deltas: list, is_zero_yaw: bool):
         ca, sa = math.cos(ty), math.sin(ty)
         px, py = ca * lx_r - sa * ly_r, sa * lx_r + ca * ly_r
-        best_sc, base_sc, best_pose = -1.0, 0.0, (rx, ry, ty)
-        for dx, dy in deltas:
-            sc = self._score_pose_2cm(rx + dx, ry + dy, px, py)
-            if is_zero_yaw and abs(dx) < 1e-9 and abs(dy) < 1e-9:
-                base_sc = sc
-            if sc > best_sc:
-                best_sc, best_pose = sc, (rx + dx, ry + dy, ty)
-        return best_sc, base_sc, best_pose
+        scored = [eval_yaw_delta(self, rx, ry, ty, px, py, dx, dy, is_zero_yaw) for dx, dy in deltas]
+        base_sc = next((sc for sc, _pose, is_org in scored if is_org), 0.0)
+        best = max(scored, key=lambda item: item[0])
+        return best[0], base_sc, best[1]
+
+    @staticmethod
+    def _best_yaw_slice(results: list):
+        return max(results, key=lambda r: r[0])
 
     def _search_bounded_2cm(self, rx: float, ry: float, rth: float, lx_r: np.ndarray, ly_r: np.ndarray) -> tuple:
         step = self.res
         deltas = [(a, b) for a in (-step, 0.0, step) for b in (-step, 0.0, step)]
-        best_sc, base_sc, best_pose = -1.0, 0.0, (rx, ry, rth)
-        for dyaw_d in (-1.0, 0.0, 1.0):
-            is_zero_yaw = abs(dyaw_d) < 1e-9
-            sc, bsc, pose = self._search_yaw_slice(rx, ry, rth + math.radians(dyaw_d), lx_r, ly_r, deltas, is_zero_yaw)
-            base_sc = bsc if is_zero_yaw else base_sc
-            if sc > best_sc:
-                best_sc, best_pose = sc, pose
-        return best_pose if (best_sc >= base_sc + 0.5) else (rx, ry, rth)
+        results = [self._search_yaw_slice(rx, ry, rth + math.radians(dyaw_d), lx_r, ly_r, deltas, dyaw_d == 0.0) for dyaw_d in (-1.0, 0.0, 1.0)]
+        base_sc, best = results[1][1], self._best_yaw_slice(results)
+        return best[2] if (best[0] >= base_sc + 0.5) else (rx, ry, rth)
 
     def _apply_hits(self, tx: float, ty: float, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray):
         hc = np.rint((tx + rs * cs - self.ox) * self.inv_res).astype(np.int32)
@@ -193,13 +200,7 @@ class Remap2cmBuilder:
         hr_i, hc_i, rs_i = hr[inb], hc[inb], rs[inb]
         w_hit = np.where(rs_i <= 2.20, 1.15, 0.65).astype(np.float32)
         np.add.at(self.log_odds, (hr_i, hc_i), w_hit)
-        close_sel = rs_i <= 1.50
-        if np.any(close_sel):
-            flat_c = np.unique(hr_i[close_sel] * self.w + hc_i[close_sel])
-            c_r, c_c = flat_c // self.w, flat_c % self.w
-            np.add.at(self.close_hits, (c_r, c_c), 1)
-            if self.barrier_contra is not None:
-                self.barrier_contra[c_r, c_c] = 0
+        apply_close_hits(self, hr_i, hc_i, rs_i)
         self.obs_mask[hr_i, hc_i] = True
 
     def _stamp_visited(self, rx: float, ry: float, radius_m: float = 0.14):
@@ -226,9 +227,12 @@ class Remap2cmBuilder:
     def _is_ir_pt(g: float, rr: float) -> bool: return 0.0 <= g <= 40.0 and math.isfinite(rr) and rr >= 0.45
 
     def _classify_ir_hit(self, ir_gap_mm: float, lds_mm: float, right_range_m: float):
-        if self._is_ir_pt(ir_gap_mm, right_range_m): return self.ir_passthrough_hits, ir_gap_mm
-        if 0.0 <= lds_mm < 150.0 and ir_gap_mm > (lds_mm + 25.0): return self.ir_recessed_hits, lds_mm
-        if 0.0 <= ir_gap_mm < 150.0 and 0.0 <= lds_mm and ir_gap_mm < (lds_mm - 25.0): return self.ir_closer_hits, ir_gap_mm
+        if self._is_ir_pt(ir_gap_mm, right_range_m):
+            return self.ir_passthrough_hits, ir_gap_mm
+        if is_ir_recessed(ir_gap_mm, lds_mm):
+            return self.ir_recessed_hits, lds_mm
+        if is_ir_closer(ir_gap_mm, lds_mm):
+            return self.ir_closer_hits, ir_gap_mm
         return None
 
     def _record_ir_hit(self, rx: float, ry: float, rth: float, ir_gap_mm: float, lds_mm: float, right_range_m: float, d_half_w: float):
@@ -241,7 +245,7 @@ class Remap2cmBuilder:
         right_range_m: float = -1.0, wall_zero_mm: float = 0.0, d_half_w: float = 0.168,
     ):
         """Record zero-referenced right-side IR vs LIDAR discrepancies onto 2 cm grids."""
-        if not math.isfinite(ir_mm) or ir_mm <= 0.0 or ir_mm >= 250.0:
+        if not ir_sample_valid(ir_mm):
             return
         ir_gap_mm = max(0.0, float(ir_mm) - float(wall_zero_mm))
         with self.lock:
@@ -252,19 +256,10 @@ class Remap2cmBuilder:
     def _barrier_stop_mask(self, fr_c: np.ndarray, fc_c: np.ndarray, inb: np.ndarray, steps: np.ndarray, reaches: np.ndarray) -> np.ndarray:
         close_bar = (self.close_hits[fr_c, fc_c] >= 2) & (self.log_odds[fr_c, fc_c] >= 1.8)
         pt_bar = (self.ir_passthrough_hits[fr_c, fc_c] >= 2) if self.ir_passthrough_hits is not None else False
-        jump_past = (reaches[:, None] - steps[None, :]) > 0.35
-        raw_bar = inb & (close_bar | pt_bar) & jump_past
+        raw_bar = inb & (close_bar | pt_bar) & ((reaches[:, None] - steps[None, :]) > 0.35)
         if self.barrier_contra is None or not np.any(raw_bar):
             return raw_bar
-        # Decayable barrier guard: after 6 clear-through contradictions, allow dynamic obstacle clearing.
-        br, bc = fr_c[raw_bar], fc_c[raw_bar]
-        flat = np.unique(br * self.w + bc)
-        ur, uc = flat // self.w, flat % self.w
-        self.barrier_contra[ur, uc] = np.minimum(255, self.barrier_contra[ur, uc].astype(np.int32) + 1).astype(np.uint8)
-        released = self.barrier_contra[ur, uc] >= 6
-        if np.any(released) and self.ir_passthrough_hits is not None:
-            self.ir_passthrough_hits[ur[released], uc[released]] = 0
-        return raw_bar & (self.barrier_contra[fr_c, fc_c] < 6)
+        return barrier_contra_release(self, raw_bar, fr_c, fc_c)
 
     def _mask_carve_cells(self, fr: np.ndarray, fc: np.ndarray, inb: np.ndarray, mask: np.ndarray, steps: np.ndarray, stop_at_occ: bool, reaches: np.ndarray = None):
         fr_c = np.clip(fr, 0, self.h - 1)
@@ -307,19 +302,9 @@ class Remap2cmBuilder:
     def _integrate_deskewed_unlocked(self, px: float, py: float, pth: float, lx_r: np.ndarray, ly_r: np.ndarray, laser_x: float, laser_y: float, td_reaches, td_cs, td_ss):
         self._stamp_visited(px, py)
         ca, sa = math.cos(pth), math.sin(pth)
-        tx = px + ca * laser_x - sa * laser_y
-        ty = py + sa * laser_x + ca * laser_y
+        tx, ty = px + ca * laser_x - sa * laser_y, py + sa * laser_x + ca * laser_y
         if lx_r.size > 0:
-            wx = px + ca * lx_r - sa * ly_r
-            wy = py + sa * lx_r + ca * ly_r
-            dx_w, dy_w = wx - tx, wy - ty
-            rs_eff = np.hypot(dx_w, dy_w).astype(np.float32)
-            good = rs_eff >= 0.14
-            if np.any(good):
-                rs_g = rs_eff[good]
-                cs_g, ss_g = (dx_w[good] / rs_g).astype(np.float32), (dy_w[good] / rs_g).astype(np.float32)
-                self._carve_rays(tx, ty, np.maximum(0.14, rs_g - 0.03), cs_g, ss_g)
-                self._apply_hits(tx, ty, rs_g, cs_g, ss_g)
+            carve_deskewed_pts(self, px, py, ca, sa, tx, ty, lx_r, ly_r)
         if td_reaches.size > 0:
             self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True)
         np.clip(self.log_odds, -5.0, 8.0, out=self.log_odds)
@@ -356,30 +341,35 @@ class Remap2cmBuilder:
         np.clip(self.log_odds, -5.0, 8.0, out=self.log_odds)
         self.scan_count += 1
 
+    def _ensure_bounds_for_smap(self, smap, rx: float, ry: float) -> bool:
+        return self.ensure_dynamic_bounds(rx, ry) if smap is None else self.ensure_initialized(smap)
+
+    @staticmethod
+    def _polar_valid_enough(valid: np.ndarray, td_reaches: np.ndarray) -> bool:
+        return int(np.sum(valid)) >= 12 or td_reaches.size >= 4
+
     def integrate_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, laser_x: float = -0.0929, laser_y: float = -0.0007, tilt_dropped=None, clear_reach=None) -> bool:
         if ranges is None or len(ranges) < 360:
             return False
         degs, r_arr = np.arange(360, dtype=np.int32), np.asarray(ranges[:360], dtype=np.float32)
         valid = np.isfinite(r_arr) & (r_arr >= 0.16) & (r_arr <= 3.80)
         td_reaches, td_cs, td_ss = self._tilt_clear_arrays(degs, rth, tilt_dropped, clear_reach)
-        if int(np.sum(valid)) < 12 and td_reaches.size < 4:
+        if not self._polar_valid_enough(valid, td_reaches):
             return False
         with self.lock:
-            if not (self.ensure_dynamic_bounds(float(rx), float(ry)) if smap is None else self.ensure_initialized(smap)):
+            if not self._ensure_bounds_for_smap(smap, float(rx), float(ry)):
                 return False
             self._integrate_polar_unlocked(smap, float(rx), float(ry), float(rth), r_arr[valid], degs[valid], laser_x, laser_y, td_reaches, td_cs, td_ss)
             return True
 
     @staticmethod
     def _tilt_clear_arrays(degs: np.ndarray, rth: float, tilt_dropped, clear_reach) -> tuple:
-        if tilt_dropped is None or clear_reach is None or len(tilt_dropped) < 360 or len(clear_reach) < 360:
-            empty = np.empty(0, dtype=np.float32)
+        empty = np.empty(0, dtype=np.float32)
+        if not tilt_arrays_provided(tilt_dropped, clear_reach):
             return empty, empty, empty
-        td = np.asarray(tilt_dropped[:360], dtype=bool)
-        cr = np.asarray(clear_reach[:360], dtype=np.float32)
+        td, cr = np.asarray(tilt_dropped[:360], dtype=bool), np.asarray(clear_reach[:360], dtype=np.float32)
         sel = td & np.isfinite(cr) & (cr >= 0.18)
         if not np.any(sel):
-            empty = np.empty(0, dtype=np.float32)
             return empty, empty, empty
         angs = float(rth) + np.radians(degs[sel]).astype(np.float32)
         return np.minimum(cr[sel], 2.20), np.cos(angs), np.sin(angs)
@@ -448,25 +438,24 @@ class Remap2cmBuilder:
                 return None
             return self._export_aux_unlocked(self._crop_bounds())
 
+    def _compute_live_meta_unlocked(self):
+        if not np.any(self.obs_mask):
+            return None
+        r0, r1, c0, c1 = self._crop_bounds()
+        meta = {
+            "width": int(c1 - c0), "height": int(r1 - r0), "resolution": round(self.res, 4),
+            "origin": [round(self.ox + c0 * self.res, 3), round(self.oy + (self.h - r1) * self.res, 3), 0.0],
+        }
+        self._cached_live_meta = (self.scan_count, meta)
+        return meta
+
     def export_live_meta(self):
         """Return cached live cropped map metadata dict matching render_png(), or None if empty."""
         with self.lock:
             if not self.initialized or self.obs_mask is None:
                 return None
-            cached = getattr(self, "_cached_live_meta", None)
-            if cached is not None and cached[0] == self.scan_count:
-                return cached[1]
-            if not np.any(self.obs_mask):
-                return None
-            r0, r1, c0, c1 = self._crop_bounds()
-            meta = {
-                "width": int(c1 - c0),
-                "height": int(r1 - r0),
-                "resolution": round(self.res, 4),
-                "origin": [round(self.ox + c0 * self.res, 3), round(self.oy + (self.h - r1) * self.res, 3), 0.0],
-            }
-            self._cached_live_meta = (self.scan_count, meta)
-            return meta
+            hit = cached_meta_matches(self)
+            return hit if hit is not None else self._compute_live_meta_unlocked()
 
     def export_live_grid(self):
         """Return cropped (raw, visited, res, ox, oy) snapshot for frontier exploration."""

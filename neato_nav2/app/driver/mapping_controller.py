@@ -13,7 +13,23 @@ import numpy as np
 from PIL import Image
 
 from driver.dock_geometry import estimate_rear_dock_angle, estimate_side_dock_wall
-from driver.mapping_lifecycle_helpers import dispatch_mapping_mode, open_and_ping_mapping, send_mapping_teardown
+from driver.mapping_lifecycle_helpers import (
+    apply_tcp_keepalive,
+    build_save_response,
+    checkpoint_yaml_text,
+    connect_bridge_tcp,
+    dispatch_mapping_mode,
+    has_bumper_overhang,
+    map_yaml_text,
+    mirror_checkpoint_ha,
+    open_and_ping_mapping,
+    posegraph_ok,
+    reset_mapping_caches,
+    safe_destroy_client,
+    save_mapping_targets,
+    send_mapping_teardown,
+    start_rx_thread,
+)
 from driver.map_persistence import (
     build_raw_map_from_msg,
     copy_posegraph_mirrors,
@@ -39,37 +55,28 @@ class MappingControllerMixin:
             cal["dock_wall_target_m"], cal["dock_wall_yaw_ref_rad"] = side
         return cal
 
-    def _open_bridge_socket(self, hot_reconnect: bool):
+    def _on_wake_switch_err(self, hot_reconnect: bool, exc: Exception):
+        if not hot_reconnect:
+            raise exc
+        self.get_logger().warning(f"Hot reconnect HA switch call skipped: {exc}")
+
+    def _wake_ha_switch_for_socket(self, hot_reconnect: bool):
         try:
             self.ha_switch(True)
         except Exception as exc:
-            if not hot_reconnect:
-                raise
-            self.get_logger().warning(f"Hot reconnect HA switch call skipped: {exc}")
+            self._on_wake_switch_err(hot_reconnect, exc)
+
+    def _open_bridge_socket(self, hot_reconnect: bool):
+        self._wake_ha_switch_for_socket(hot_reconnect)
         time.sleep(0.2 if hot_reconnect else 0.8)
-        s = None
-        for conn_try in range(4):
-            try:
-                s = socket.create_connection((self.robot_host, self.robot_port), timeout=3.5)
-                break
-            except (ConnectionRefusedError, TimeoutError, OSError):
-                if conn_try >= 3:
-                    raise
-                time.sleep(0.8)
+        s = connect_bridge_tcp(self.robot_host, self.robot_port)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._apply_tcp_keepalive(s)
         return s
 
     @staticmethod
     def _apply_tcp_keepalive(s):
-        try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            for opt_name, opt_val in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
-                opt = getattr(socket, opt_name, None)
-                if opt is not None:
-                    s.setsockopt(socket.IPPROTO_TCP, opt, opt_val)
-        except OSError:
-            pass
+        apply_tcp_keepalive(s)
 
     def _reset_mapping_session_state(self):
         self.odom_x = self.odom_y = self.odom_th = self.vx = self.vth = 0.0
@@ -100,25 +107,26 @@ class MappingControllerMixin:
         ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
         return "PASSIVE_ON" in ack and not self.rx_stop_ev.is_set()
 
+    def _try_reconnect_passive_inner(self) -> bool:
+        if hasattr(self, "_accumulate_slam_odom_before_reset"):
+            self._accumulate_slam_odom_before_reset(zero_odom=True)
+        s = self._open_bridge_socket(hot_reconnect=True)
+        if self.rx_stop_ev.is_set():
+            s.close()
+            return False
+        start_rx_thread(self, s)
+        if not self._finish_passive_handshake():
+            raise RuntimeError("Passive reconnect aborted or handshake failed")
+        self._last_telem_ts = 0.0
+        self.passive_mapping = True
+        return True
+
     def _reconnect_passive_mapping_once(self) -> bool:
         with self.ctrl_lock:
             if self.rx_stop_ev.is_set():
                 return False
             try:
-                if hasattr(self, "_accumulate_slam_odom_before_reset"):
-                    self._accumulate_slam_odom_before_reset(zero_odom=True)
-                s = self._open_bridge_socket(hot_reconnect=True)
-                if self.rx_stop_ev.is_set():
-                    s.close()
-                    return False
-                self.sock = s
-                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
-                self.rx_thread.start()
-                if not self._finish_passive_handshake():
-                    raise RuntimeError("Passive reconnect aborted or handshake failed")
-                self._last_telem_ts = 0.0
-                self.passive_mapping = True
-                return True
+                return self._try_reconnect_passive_inner()
             except Exception as exc:
                 self.get_logger().warning(f"[PASSIVE_RECONNECT] Attempt failed: {exc}")
                 self._close_sock_quiet()
@@ -135,31 +143,49 @@ class MappingControllerMixin:
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         return "AUTO_ON" in ack and not self.rx_stop_ev.is_set()
 
+    def _explorer_stopped(self) -> bool:
+        exp = getattr(self, "_frontier_explorer", None)
+        return exp is not None and exp._stop_ev.is_set()
+
+    def _last_error_blocks_reconnect(self) -> bool:
+        err = (getattr(self, "last_error", "") or "").lower()
+        return ("watchdog" in err) or err.startswith("wheel extended")
+
     def _reconnect_safe_to_engage(self) -> bool:
         if self.rx_stop_ev.is_set() or getattr(self, "wheel_drops", False):
             return False
-        exp = getattr(self, "_frontier_explorer", None)
-        if exp is not None and exp._stop_ev.is_set():
-            return False
-        err = (getattr(self, "last_error", "") or "").lower()
-        return ("watchdog" not in err) and (not err.startswith("wheel extended"))
+        return (not self._explorer_stopped()) and (not self._last_error_blocks_reconnect())
+
+    def _reset_tracker_for_reconnect(self):
+        tr = getattr(self, "_realtime_tracker", None)
+        if tr is not None and hasattr(tr, "mark_wide_search"):
+            tr.mark_wide_search()
 
     def _finalize_manual_reconnect(self) -> bool:
         self._send_geom_config()
         if hasattr(self, "_push_initial_tf_line"):
             self._push_initial_tf_line()
-        tr = getattr(self, "_realtime_tracker", None)
-        if tr is not None and hasattr(tr, "mark_wide_search"):
-            tr.mark_wide_search()
+        self._reset_tracker_for_reconnect()
         if not self._reconnect_safe_to_engage():
             return False
         if hasattr(self, "goal_cancel_ev"):
             self.goal_cancel_ev.clear()
-        self.last_error = ""
-        self.valid_rays = 0
+        self.last_error, self.valid_rays = "", 0
         self._last_scan_ts = self._last_telem_ts = 0.0
         self.auto_mode = self.engaged = True
         self.get_logger().info("[MANUAL_RECONNECT] Resumed manual mapping bridge cleanly")
+        return True
+
+    def _try_reconnect_manual_inner(self) -> bool:
+        if hasattr(self, "_accumulate_slam_odom_before_reset"):
+            self._accumulate_slam_odom_before_reset(zero_odom=True)
+        s = self._open_bridge_socket(hot_reconnect=True)
+        if not self._reconnect_safe_to_engage():
+            s.close()
+            return False
+        start_rx_thread(self, s)
+        if not self._finish_manual_handshake() or not self._finalize_manual_reconnect():
+            raise RuntimeError("Manual reconnect aborted or handshake failed")
         return True
 
     def _reconnect_manual_mapping_once(self) -> bool:
@@ -168,18 +194,7 @@ class MappingControllerMixin:
                 return False
             self._engage_handshake_active = True
             try:
-                if hasattr(self, "_accumulate_slam_odom_before_reset"):
-                    self._accumulate_slam_odom_before_reset(zero_odom=True)
-                s = self._open_bridge_socket(hot_reconnect=True)
-                if not self._reconnect_safe_to_engage():
-                    s.close()
-                    return False
-                self.sock = s
-                self.rx_thread = threading.Thread(target=self._rx_loop, args=(s,), daemon=True)
-                self.rx_thread.start()
-                if not self._finish_manual_handshake() or not self._finalize_manual_reconnect():
-                    raise RuntimeError("Manual reconnect aborted or handshake failed")
-                return True
+                return self._try_reconnect_manual_inner()
             except Exception as exc:
                 self.get_logger().warning(f"[MANUAL_RECONNECT] Attempt failed: {exc}")
                 self._close_sock_quiet()
@@ -187,14 +202,19 @@ class MappingControllerMixin:
             finally:
                 self._engage_handshake_active = False
 
+    def _capture_dock_calib_on_start(self):
+        if not self.scan_ev.wait(timeout=3.5):
+            return
+        if (self.ext_pwr == 1 or self.vext_v >= 10.0) and self.valid_rays >= 50:
+            self.dock_calib_ranges = list(self.last_ranges)
+
     def _start_stock_mapping(self) -> dict:
         ack = self._handshake_cmd("#PASSIVE ON", wait_s=2.0, expect="#ACK PASSIVE_ON")
         if "PASSIVE_ON" not in ack:
             raise RuntimeError(f"Failed to enter #PASSIVE ON: {ack!r}")
         self.passive_mapping = True
         self.scan_ev.clear()
-        if self.scan_ev.wait(timeout=3.5) and (self.ext_pwr == 1 or self.vext_v >= 10.0) and self.valid_rays >= 50:
-            self.dock_calib_ranges = list(self.last_ranges)
+        self._capture_dock_calib_on_start()
         self._send_line("Clean House")
         return {"success": True, "mode": "stock_clean", "slam_active": self.is_slam_active(), "message": "Mapping started (stock Clean House + slam_toolbox)"}
 
@@ -265,10 +285,15 @@ class MappingControllerMixin:
 
     def _destroy_client_quiet(self, cli):
         if cli is not None and hasattr(self, "destroy_client"):
-            try:
-                self.destroy_client(cli)
-            except Exception:
-                pass
+            safe_destroy_client(self, cli)
+
+    def _call_serialize_srv(self, cli, src_dir: str, base_name: str, req_cls) -> bool:
+        os.makedirs(src_dir, exist_ok=True)
+        req = req_cls()
+        req.filename = os.path.join(src_dir, base_name)
+        fut, ev = cli.call_async(req), threading.Event()
+        fut.add_done_callback(lambda _: ev.set())
+        return posegraph_ok(fut.result() if ev.wait(timeout=10.0) else None)
 
     def _serialize_posegraph_to(self, src_dir: str, base_name: str, targets: list) -> bool:
         cli = None
@@ -277,13 +302,7 @@ class MappingControllerMixin:
             cli = self.create_client(SerializePoseGraph, "/slam_toolbox/serialize_map")
             if not cli.wait_for_service(timeout_sec=1.5):
                 return False
-            os.makedirs(src_dir, exist_ok=True)
-            req = SerializePoseGraph.Request()
-            req.filename = os.path.join(src_dir, base_name)
-            fut, ev = cli.call_async(req), threading.Event()
-            fut.add_done_callback(lambda _: ev.set())
-            res_obj = fut.result() if ev.wait(timeout=10.0) else None
-            if res_obj is None or (hasattr(res_obj, "result") and int(res_obj.result) != 0):
+            if not self._call_serialize_srv(cli, src_dir, base_name, SerializePoseGraph.Request):
                 return False
             self._copy_posegraph_mirrors(src_dir, base_name, targets)
             return True
@@ -311,16 +330,19 @@ class MappingControllerMixin:
             self._save_lock = lock
         return lock
 
-    def _extract_active_slam_raw(self):
-        builder = getattr(self, "_remap_2cm", None)
-        if builder is not None:
-            exported = builder.export_raw_map()
-            return (exported, None) if exported is not None else (None, "No 2 cm Chamfer-locked scans integrated yet")
+    def _extract_latest_msg_raw(self):
         with self.map_lock:
             msg = self.latest_map
         if msg is None or msg.info.width == 0 or msg.info.height == 0:
             return None, "No SLAM map received yet"
         return self._build_raw_map_from_msg(msg), None
+
+    def _extract_active_slam_raw(self):
+        builder = getattr(self, "_remap_2cm", None)
+        if builder is None:
+            return self._extract_latest_msg_raw()
+        exported = builder.export_raw_map()
+        return (exported, None) if exported is not None else (None, "No 2 cm Chamfer-locked scans integrated yet")
 
     def _persist_remap_sensor_features(self, maps_dir: str = "/data/maps") -> dict:
         return persist_remap_sensor_features(
@@ -334,6 +356,11 @@ class MappingControllerMixin:
     def _remove_stale_posegraphs(targets: list):
         remove_stale_posegraphs(targets)
 
+    def _checkpoint_posegraph(self, ckpt_dir: str, targets: list) -> bool:
+        if getattr(self, "_remap_2cm", None) is not None:
+            return False
+        return self._serialize_posegraph_to(ckpt_dir, "map_checkpoint", targets)
+
     def checkpoint_mapping(self, tag: str = "") -> dict:
         """Atomically save a non-destructive SLAM checkpoint without overwriting active map files."""
         with self._get_save_lock():
@@ -341,24 +368,13 @@ class MappingControllerMixin:
             if exported is None:
                 return {"success": False, "message": err}
             raw_arr, w, h, res, ox, oy = exported
-            yaml_text = (
-                f"image: map_checkpoint.raw.pgm\nmode: trinary\nresolution: {res}\n"
-                f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
-                f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
-            )
-            raw_img = Image.fromarray(raw_arr, mode="L")
-            ckpt_dir = "/data/maps/checkpoint"
-            targets = [ckpt_dir]
-            ha_ckpt = "/homeassistant/neato_nav2/checkpoint"
-            if os.path.isdir("/homeassistant"):
-                targets.append(ha_ckpt)
-            pg_ok = False if getattr(self, "_remap_2cm", None) is not None else self._serialize_posegraph_to(ckpt_dir, "map_checkpoint", targets)
+            yaml_text, raw_img = checkpoint_yaml_text(res, ox, oy), Image.fromarray(raw_arr, mode="L")
+            ckpt_dir, ha_ckpt = "/data/maps/checkpoint", "/homeassistant/neato_nav2/checkpoint"
+            targets = [ckpt_dir] + ([ha_ckpt] if os.path.isdir("/homeassistant") else [])
+            pg_ok = self._checkpoint_posegraph(ckpt_dir, targets)
             self._write_checkpoint_dir(ckpt_dir, raw_img, yaml_text)
             if ha_ckpt in targets:
-                try:
-                    self._write_checkpoint_dir(ha_ckpt, raw_img, yaml_text)
-                except Exception as exc:
-                    self.get_logger().warning(f"HA checkpoint mirror skipped: {exc}")
+                mirror_checkpoint_ha(self, ha_ckpt, raw_img, yaml_text)
             self.get_logger().info(f"[SLAM_CHECKPOINT] tag={tag or 'auto'} {w}x{h}@{res} origin=({ox},{oy}) posegraph={pg_ok}")
             return {"success": True, "tag": tag, "posegraph_saved": pg_ok, "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}}
 
@@ -376,15 +392,21 @@ class MappingControllerMixin:
         with self._get_save_lock():
             return self._save_mapping_locked()
 
+    @staticmethod
+    def _export_snapshot_tuple(snap):
+        if snap:
+            return snap["exported"], snap["close_occ"], snap["aux_layers"], ""
+        return None, None, None, "No 2 cm Chamfer-locked scans integrated yet"
+
+    def _export_legacy_builder(self, builder):
+        exported, close_occ = builder.export_raw_map_and_close_occ()
+        aux = builder.export_aux_layers() if hasattr(builder, "export_aux_layers") else None
+        return exported, close_occ, aux, "No 2 cm Chamfer-locked scans integrated yet"
+
     def _export_from_builder(self, builder):
         if hasattr(builder, "export_snapshot"):
-            snap = builder.export_snapshot()
-            return (snap["exported"], snap["close_occ"], snap["aux_layers"], "") if snap else (None, None, None, "No 2 cm Chamfer-locked scans integrated yet")
-        if hasattr(builder, "export_raw_map_and_close_occ"):
-            exported, close_occ = builder.export_raw_map_and_close_occ()
-            aux = builder.export_aux_layers() if hasattr(builder, "export_aux_layers") else None
-            return exported, close_occ, aux, "No 2 cm Chamfer-locked scans integrated yet"
-        return None
+            return self._export_snapshot_tuple(builder.export_snapshot())
+        return self._export_legacy_builder(builder) if hasattr(builder, "export_raw_map_and_close_occ") else None
 
     def _export_mapping_source(self) -> tuple:
         builder = getattr(self, "_remap_2cm", None)
@@ -407,9 +429,15 @@ class MappingControllerMixin:
         if aligned_rot or getattr(self, "mode", "") == "mapping":
             return aux_layers
         feats = load_sensor_features("/data/maps/sensor_features.json")
-        if not any(f.get("kind") == "bumper_overhang" for f in feats):
+        if not has_bumper_overhang(feats):
             return aux_layers
         return {**(aux_layers or {}), "bumper_mask": rasterize_bumper_overhangs(feats, h, w, res, ox, oy, min_hits=2)}
+
+    def _persist_or_clear_posegraph(self, targets: list, skip_pg: bool) -> bool:
+        if skip_pg:
+            self._remove_stale_posegraphs(targets)
+            return False
+        return self._serialize_slam_posegraph(targets)
 
     def _finalize_save_layers(self, raw_arr, cleaned_arr, display_arr, rec, res, ox, oy, aux_layers, targets, aligned_rot):
         use_2cm = getattr(self, "_remap_2cm", None) is not None
@@ -417,8 +445,16 @@ class MappingControllerMixin:
             clear_aux_layers("/data/maps")
         sf_stats = self._persist_remap_sensor_features("/data/maps") if use_2cm else {}
         rebuild_layers_from_clean(rec["lidar"], display_arr, "/data/maps", res, ox, oy, raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"], nav_arr=cleaned_arr, bake_features_to_nav=False)
-        pg_saved = (self._remove_stale_posegraphs(targets), False)[1] if (use_2cm or aligned_rot) else self._serialize_slam_posegraph(targets)
+        pg_saved = self._persist_or_clear_posegraph(targets, use_2cm or aligned_rot)
         return use_2cm, sf_stats, pg_saved
+
+    def _write_save_targets(self, raw_arr, cleaned_arr, display_arr, yaml_text: str) -> list:
+        raw_img, img, disp_img = Image.fromarray(raw_arr, mode="L"), Image.fromarray(cleaned_arr, mode="L"), Image.fromarray(display_arr, mode="L")
+        self._write_map_dir("/data/maps", raw_img, img, disp_img, yaml_text)
+        targets = save_mapping_targets()
+        if "/homeassistant/neato_nav2" in targets:
+            self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
+        return targets
 
     def _save_mapping_locked(self) -> dict:
         exported, close_occ, aux_layers, err = self._export_mapping_source()
@@ -426,33 +462,15 @@ class MappingControllerMixin:
             return {"success": False, "message": f"{err} — let the robot scan more before saving"}
         raw_arr, w, h, res, ox, oy = exported
         raw_arr, res, ox, oy, w, h, close_occ, aux_layers, cardinal_deg, aligned_rot, aligned_dock = self._align_if_mapping(raw_arr, res, ox, oy, w, h, close_occ, aux_layers)
-        save_meta = {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}
-        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=self._with_bumper_aux(aux_layers, h, w, res, ox, oy, aligned_rot), meta=save_meta, dock_pose=aligned_dock)
-        cleaned_arr, display_arr, clean_stats = rec["nav"], rec["display"], rec["stats"]
-        yaml_text = f"image: map.pgm\nmode: trinary\nresolution: {res}\norigin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
-        raw_img, img, disp_img = Image.fromarray(raw_arr, mode="L"), Image.fromarray(cleaned_arr, mode="L"), Image.fromarray(display_arr, mode="L")
-        self._write_map_dir("/data/maps", raw_img, img, disp_img, yaml_text)
-        targets = ["/data/maps"] + (["/homeassistant/neato_nav2"] if os.path.isdir("/homeassistant") else [])
-        if "/homeassistant/neato_nav2" in targets:
-            self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
+        rec = reconstruct_multilayer_maps(raw_arr, resolution=res, close_occ=close_occ, aux_layers=self._with_bumper_aux(aux_layers, h, w, res, ox, oy, aligned_rot), meta={"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}, dock_pose=aligned_dock)
+        targets = self._write_save_targets(raw_arr, rec["nav"], rec["display"], map_yaml_text(res, ox, oy))
         from map_furniture_recognition import persist_furniture_outlines
         persist_furniture_outlines(rec.get("furniture_outlines", []), targets)
-        use_2cm, sf_stats, posegraph_saved = self._finalize_save_layers(raw_arr, cleaned_arr, display_arr, rec, res, ox, oy, aux_layers, targets, aligned_rot)
-        use_chamfer = use_2cm and getattr(self, "mode", "") != "mapping"
-        self._static_map_cache = self._lidar_map_cache = self._live_plan_map_cache = None
-        self._live_plan_map_ver = self._nav2_live_map_ver = -1
-        self._nav2_live_map_syncing = False
+        _use_2cm, sf_stats, pg_saved = self._finalize_save_layers(raw_arr, rec["nav"], rec["display"], rec, res, ox, oy, aux_layers, targets, aligned_rot)
+        reset_mapping_caches(self)
         dock_cal = self._persist_dock_calibration(dock_pose=aligned_dock)
-        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) rot={cardinal_deg}deg clean={clean_stats} posegraph={posegraph_saved} sf={sf_stats} dock_cal={dock_cal}")
-        out = {
-            "success": True, "message": f"Saved map ({w}x{h} @ {res}m/px)",
-            "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]},
-            "cardinal_align_deg": cardinal_deg,
-            "map_clean": clean_stats, "posegraph_saved": posegraph_saved, "sensor_features": sf_stats, "dock_calibration": dock_cal,
-        }
-        if aligned_dock is not None:
-            out["dock_pose"] = aligned_dock
-        return out
+        self.get_logger().info(f"Saved SLAM map {w}x{h}@{res} origin=({ox},{oy}) rot={cardinal_deg}deg clean={rec['stats']} posegraph={pg_saved} sf={sf_stats} dock_cal={dock_cal}")
+        return build_save_response(w, h, res, ox, oy, cardinal_deg, rec["stats"], pg_saved, sf_stats, dock_cal, aligned_dock)
 
     def stop_mapping(self) -> dict:
         self.rx_stop_ev.set()

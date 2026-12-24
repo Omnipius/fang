@@ -2,17 +2,123 @@
 # Copyright (c) 2026 Omnipius
 """Lifecycle helpers for MappingControllerMixin."""
 
+import os
+import socket
 import threading
 import time
+
+
+def _handle_connect_err(conn_try: int, exc: Exception):
+    if conn_try >= 3:
+        raise exc
+    time.sleep(0.8)
+
+
+def _try_connect_once(host: str, port: int, conn_try: int):
+    try:
+        return socket.create_connection((host, port), timeout=3.5)
+    except (ConnectionRefusedError, TimeoutError, OSError) as exc:
+        _handle_connect_err(conn_try, exc)
+        return None
+
+
+def connect_bridge_tcp(host: str, port: int):
+    s = None
+    conn_try = 0
+    while s is None:
+        s = _try_connect_once(host, port, conn_try)
+        conn_try += 1
+    return s
+
+
+def set_keepalive_opt(s, opt_name: str, opt_val: int):
+    opt = getattr(socket, opt_name, None)
+    if opt is not None:
+        s.setsockopt(socket.IPPROTO_TCP, opt, opt_val)
+
+
+def apply_tcp_keepalive(s):
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt_name, opt_val in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+            set_keepalive_opt(s, opt_name, opt_val)
+    except OSError:
+        pass
+
+
+def start_rx_thread(ctrl, s):
+    ctrl.sock = s
+    ctrl.rx_thread = threading.Thread(target=ctrl._rx_loop, args=(s,), daemon=True)
+    ctrl.rx_thread.start()
+
+
+def safe_destroy_client(ctrl, cli):
+    try:
+        ctrl.destroy_client(cli)
+    except Exception:
+        pass
+
+
+def checkpoint_yaml_text(res: float, ox: float, oy: float) -> str:
+    return (
+        f"image: map_checkpoint.raw.pgm\nmode: trinary\nresolution: {res}\n"
+        f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
+        f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
+    )
+
+
+def map_yaml_text(res: float, ox: float, oy: float) -> str:
+    return (
+        f"image: map.pgm\nmode: trinary\nresolution: {res}\n"
+        f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
+        f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
+    )
+
+
+def posegraph_ok(res_obj) -> bool:
+    if res_obj is None:
+        return False
+    return (not hasattr(res_obj, "result")) or int(res_obj.result) == 0
+
+
+def reset_mapping_caches(ctrl):
+    ctrl._static_map_cache = ctrl._lidar_map_cache = ctrl._live_plan_map_cache = None
+    ctrl._live_plan_map_ver = ctrl._nav2_live_map_ver = -1
+    ctrl._nav2_live_map_syncing = False
+
+
+def has_bumper_overhang(feats: list) -> bool:
+    return any(f.get("kind") == "bumper_overhang" for f in feats)
+
+
+def mirror_checkpoint_ha(ctrl, ha_ckpt: str, raw_img, yaml_text: str):
+    try:
+        ctrl._write_checkpoint_dir(ha_ckpt, raw_img, yaml_text)
+    except Exception as exc:
+        ctrl.get_logger().warning(f"HA checkpoint mirror skipped: {exc}")
+
+
+def save_mapping_targets() -> list:
+    return ["/data/maps"] + (["/homeassistant/neato_nav2"] if os.path.isdir("/homeassistant") else [])
+
+
+def build_save_response(w: int, h: int, res: float, ox: float, oy: float, cardinal_deg: float, clean_stats, pg_saved: bool, sf_stats: dict, dock_cal: dict, aligned_dock) -> dict:
+    out = {
+        "success": True, "message": f"Saved map ({w}x{h} @ {res}m/px)",
+        "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]},
+        "cardinal_align_deg": cardinal_deg, "map_clean": clean_stats,
+        "posegraph_saved": pg_saved, "sensor_features": sf_stats, "dock_calibration": dock_cal,
+    }
+    if aligned_dock is not None:
+        out["dock_pose"] = aligned_dock
+    return out
 
 
 def open_and_ping_mapping(ctrl, hot_reconnect: bool) -> None:
     s = ctrl._open_bridge_socket(hot_reconnect)
     ctrl.rx_stop_ev.clear()
     ctrl.auto_mode = ctrl.passive_mapping = ctrl.engaged = False
-    ctrl.sock = s
-    ctrl.rx_thread = threading.Thread(target=ctrl._rx_loop, args=(s,), daemon=True)
-    ctrl.rx_thread.start()
+    start_rx_thread(ctrl, s)
     pong = ctrl._handshake_cmd("#PING", wait_s=2.0, expect="#PONG")
     if "#PONG" not in pong:
         raise RuntimeError(f"Unexpected PING response: {pong!r}")

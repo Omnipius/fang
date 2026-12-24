@@ -33,7 +33,13 @@ from web.config import (
     load_map_meta,
 )
 from web.mapping_mixin import MappingManagerMixin
-from web.nav2_manager_helpers import do_http_once, encode_json_req, is_dock_retry_stop, mark_nav_idle, nav2_startup_error_msg, stop_if_mapping
+from web.nav2_manager_helpers import (
+    apply_idle_mode, build_nav_goal_payload, cached_state_fresh, checkpoint_before_fault,
+    clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
+    do_http_once, dock_msg_indicates_disconnect, empty_diag_snapshot, encode_json_req,
+    is_dock_retry_stop, mark_nav_idle, nav2_startup_error_msg, standby_state_snapshot,
+    stop_if_mapping, store_keepout_sync, terminate_proc_group,
+)
 from zones_manager import ZonesManager
 
 
@@ -87,6 +93,9 @@ class Nav2Manager(MappingManagerMixin):
     def _needs_initial_map_clean(self) -> bool:
         return (os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM)) and not (os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM))
 
+    def _default_status_fn(self):
+        return _default_status()
+
     def _maybe_initial_map_clean(self):
         if not self._needs_initial_map_clean():
             ensure_map_layers("/data/maps")
@@ -94,7 +103,7 @@ class Nav2Manager(MappingManagerMixin):
         try:
             res_m = float(self.meta.get("resolution", 0.05))
             cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=res_m, display_pgm=MAP_DISPLAY_PGM)
-            if cres.get("success") and os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM):
+            if cres.get("success") and clean_outputs_exist(MAP_PGM, MAP_DISPLAY_PGM):
                 self._rebuild_clean_layers(res_m)
             ensure_map_layers("/data/maps"); self.meta = load_map_meta(); self.logger.info(f"[MAP_CLEAN] {cres}")
         except Exception as exc:
@@ -121,10 +130,7 @@ class Nav2Manager(MappingManagerMixin):
     def _reset_http_conn(self):
         conn = getattr(self._http_local, "conn", None)
         if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            close_quiet(conn)
         self._http_local.conn = None
 
     def _get_http_conn(self, timeout: float):
@@ -136,56 +142,71 @@ class Nav2Manager(MappingManagerMixin):
             conn.timeout = timeout
         return conn
 
+    def _http_json_attempt(self, method: str, path: str, data, headers: dict, timeout: float):
+        try:
+            return do_http_once(self._get_http_conn(timeout), method, path, data, headers), None
+        except (http.client.HTTPException, OSError) as exc:
+            self._reset_http_conn()
+            return None, exc
+
     def _http_json(self, method: str, path: str, body: dict = None, timeout: float = 10.0) -> dict:
         data, headers = encode_json_req(body)
         max_tries = 2 if method == "GET" else 1
-        for attempt in range(max_tries):
-            try:
-                return do_http_once(self._get_http_conn(timeout), method, path, data, headers)
-            except (http.client.HTTPException, OSError):
-                self._reset_http_conn()
-                if attempt + 1 >= max_tries:
-                    raise
-        raise RuntimeError("HTTP request failed")
+        attempt, res, last_exc = 0, None, RuntimeError("HTTP request failed")
+        while last_exc is not None and attempt < max_tries:
+            res, last_exc = self._http_json_attempt(method, path, data, headers, timeout)
+            attempt += 1
+        if last_exc is not None:
+            raise last_exc
+        return res
+
+    def _probe_driver_ready_once(self) -> bool:
+        try:
+            return bool(self._http_json("GET", "/internal/ready", timeout=2.0).get("nav2_active"))
+        except Exception:
+            return False
+
+    def _ready_poll_step(self):
+        if not self.is_running():
+            return False, "exited"
+        if self._probe_driver_ready_once():
+            return True, ""
+        time.sleep(0.5)
+        return None, ""
 
     def _wait_driver_ready(self, timeout_s: float) -> tuple:
         deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if not self.is_running():
-                return False, "exited"
-            try:
-                if self._http_json("GET", "/internal/ready", timeout=2.0).get("nav2_active"):
-                    return True, ""
-            except Exception:
-                pass
-            time.sleep(0.5)
-        return False, "timeout"
+        ready, reason = None, ""
+        while ready is None and time.monotonic() < deadline:
+            ready, reason = self._ready_poll_step()
+        return (bool(ready), reason) if ready is not None else (False, "timeout")
+
+    def _nav_stack_warm_and_synced(self) -> bool:
+        with self._state_lock:
+            return self.stack_mode == "nav" and bool(self.keepout_sync_ok)
 
     def _hot_nav_ready(self, timeout_s: float) -> bool:
-        if not self.is_running():
+        if not self.is_running() or not self._nav_stack_warm_and_synced():
             return False
-        with self._state_lock:
-            if self.stack_mode != "nav" or not self.keepout_sync_ok:
-                return False
         ready, _ = self._wait_driver_ready(min(3.0, timeout_s))
         if not ready:
             return False
-        with self._state_lock:
-            self.last_activity_ts = time.monotonic()
-            if self.nav_state == "standby":
-                self.nav_state = "idle"
+        mark_nav_idle(self, time.monotonic())
         return True
+
+    def _spawn_nav_proc(self):
+        self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
+        self.proc = subprocess.Popen(["ros2", "launch", "/app/nav2_launch.py"], start_new_session=True)
+        with self._state_lock:
+            self.last_activity_ts, self.stack_mode = time.monotonic(), "nav"
+            self._state_cache_val, self._state_cache_ts = None, 0.0
 
     def _launch_nav_stack_locked(self):
         with self._proc_lock:
             if self.proc is not None and self.proc.poll() is not None:
                 self.proc = None
             if self.proc is None:
-                self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
-                self.proc = subprocess.Popen(["ros2", "launch", "/app/nav2_launch.py"], start_new_session=True)
-                with self._state_lock:
-                    self.last_activity_ts, self.stack_mode = time.monotonic(), "nav"
-                    self._state_cache_val, self._state_cache_ts = None, 0.0
+                self._spawn_nav_proc()
 
     def ensure_started(self, timeout_s: float = 45.0) -> dict:
         if self._hot_nav_ready(timeout_s):
@@ -195,26 +216,19 @@ class Nav2Manager(MappingManagerMixin):
         self._launch_nav_stack_locked()
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
-            if reason == "timeout":
-                self.stop_stack()
+            self._stop_on_timeout(reason)
             return {"success": False, "message": nav2_startup_error_msg(timeout_s, reason)}
         self.sync_keepout_mask()
         mark_nav_idle(self, time.monotonic())
         return {"success": True, "message": "Nav2 stack active"}
 
+    def _stop_on_timeout(self, reason: str):
+        if reason == "timeout":
+            self.stop_stack()
+
     @staticmethod
     def _terminate_proc_group(proc):
-        try:
-            pgid = os.getpgid(proc.pid)
-            for sig, wait_s in ((signal.SIGINT, 8.0), (signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
-                os.killpg(pgid, sig)
-                try:
-                    proc.wait(timeout=wait_s)
-                    return
-                except subprocess.TimeoutExpired:
-                    continue
-        except (ProcessLookupError, OSError):
-            pass
+        terminate_proc_group(proc)
 
     def stop_stack(self) -> dict:
         with self._proc_lock:
@@ -223,18 +237,7 @@ class Nav2Manager(MappingManagerMixin):
         if proc is not None and proc.poll() is None:
             self.logger.info("Stopping ROS 2 + Nav2 stack (entering standby)...")
             self._terminate_proc_group(proc)
-        enabled_cnt = sum(1 for z in self.zones_mgr.get_all()["keepout_zones"] if z.get("enabled", True))
-        with self._state_lock:
-            self._state_cache_val = None
-            self._state_cache_ts = 0.0
-            amcl_saved = list(self.last_amcl)
-            self.latest_status = _default_status()
-            self.latest_status["amcl"] = amcl_saved
-            self.latest_scan = []
-            self.stack_mode = "error" if self.error_state else "standby"
-            self.nav_state = "error" if self.error_state else "standby"
-            self.keepout_sync_ok = True
-            self.keepout_sync_msg = f"Standby ({enabled_cnt} active)"
+        apply_idle_mode(self, count_enabled_keepouts(self.zones_mgr))
         return {"success": True, "message": "Nav2 stack stopped (standby)"}
 
     def call_driver(self, method: str, path: str, body: dict = None, timeout: float = 15.0) -> dict:
@@ -248,29 +251,34 @@ class Nav2Manager(MappingManagerMixin):
         except Exception as exc:
             return {"success": False, "message": f"Driver error: {exc}"}
 
+    def _handle_engage_fail(self, res: dict, keep_stack_on_fail: bool):
+        if keep_stack_on_fail:
+            self.logger.warning(f"[RECOVER_DISCONNECT] Engage attempt failed (keeping ROS2/Nav2 stack warm): {res.get('message')}")
+        else:
+            self.stop_stack()
+
     def engage(self, keep_stack_on_fail: bool = False) -> dict:
         wake = self.ensure_started(timeout_s=45.0)
         if not wake.get("success"):
             return wake
         res = self.call_driver("POST", "/internal/engage", timeout=30.0)
         if not res.get("success"):
-            if keep_stack_on_fail:
-                self.logger.warning(f"[RECOVER_DISCONNECT] Engage attempt failed (keeping ROS2/Nav2 stack warm): {res.get('message')}")
-            else:
-                self.stop_stack()
+            self._handle_engage_fail(res, keep_stack_on_fail)
             return res
         self.last_activity_ts = time.monotonic()
         self.get_live_state(force=True)
         return res
 
+    def _send_disengage_rpc(self) -> bool:
+        try:
+            self._http_json("POST", "/internal/disengage", timeout=15.0)
+            return False
+        except Exception as exc:
+            self.logger.warning(f"Disengage RPC before stop returned: {exc}")
+            return True
+
     def disengage(self) -> dict:
-        need_switch_off = False
-        if self.is_running():
-            try:
-                self._http_json("POST", "/internal/disengage", timeout=15.0)
-            except Exception as exc:
-                self.logger.warning(f"Disengage RPC before stop returned: {exc}")
-                need_switch_off = True
+        need_switch_off = self._send_disengage_rpc() if self.is_running() else False
         self.stop_stack()
         if need_switch_off:
             _turn_bridge_switch_off(self.logger)
@@ -280,8 +288,7 @@ class Nav2Manager(MappingManagerMixin):
         live = self.get_live_state(force=True).get("status") or {}
         if live.get("wheel_drops"):
             return False
-        msg_low = str(dr.get("message") or "").lower()
-        return (not live.get("engaged")) or any(k in msg_low for k in ("tcp", "connection", "disconnected", "engage robot first"))
+        return (not live.get("engaged")) or dock_msg_indicates_disconnect(str(dr.get("message") or "").lower())
 
     def _try_reengage_step(self, r_try: int, cancel_ev):
         if self._dock_cancelled(cancel_ev):
@@ -295,11 +302,12 @@ class Nav2Manager(MappingManagerMixin):
     def _reengage_for_dock(self, cancel_ev) -> bool:
         if _wait_or_sleep(cancel_ev, 1.5):
             return False
-        for r_try in range(5):
+        r_try = 0
+        res = None
+        while r_try < 5 and res is None:
             res = self._try_reengage_step(r_try, cancel_ev)
-            if res is not None:
-                return res
-        return False
+            r_try += 1
+        return bool(res)
 
     def _try_dock_once(self) -> dict:
         try:
@@ -312,17 +320,21 @@ class Nav2Manager(MappingManagerMixin):
     def _dock_cancelled(cancel_ev) -> bool:
         return cancel_ev is not None and cancel_ev.is_set()
 
+    def _dock_attempt_step(self, context: str, cancel_ev, attempt: int, max_retries: int) -> tuple:
+        if self._dock_cancelled(cancel_ev):
+            return True, {"success": False, "message": "Cancelled during dock"}
+        dr = self._try_dock_once()
+        if is_dock_retry_stop(dr, self._dock_cancelled(cancel_ev), attempt, max_retries, self._is_dock_disconnect):
+            return True, dr
+        self.logger.warning(f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} (attempt {attempt + 1}/{max_retries}, msg={dr.get('message')}) — re-engaging...")
+        return (not self._reengage_for_dock(cancel_ev)), dr
+
     def _dock_attempt_loop(self, context: str, cancel_ev, max_disconnect_retries: int) -> dict:
         dr = {"success": False, "message": "Dock not attempted"}
-        for attempt in range(max_disconnect_retries + 1):
-            if self._dock_cancelled(cancel_ev):
-                return {"success": False, "message": "Cancelled during dock"}
-            dr = self._try_dock_once()
-            if is_dock_retry_stop(dr, self._dock_cancelled(cancel_ev), attempt, max_disconnect_retries, self._is_dock_disconnect):
-                return dr
-            self.logger.warning(f"[RECOVER_DISCONNECT] Transient bridge disconnect during {context} (attempt {attempt + 1}/{max_disconnect_retries}, msg={dr.get('message')}) — re-engaging...")
-            if not self._reengage_for_dock(cancel_ev):
-                return dr
+        attempt, done = 0, False
+        while (not done) and attempt <= max_disconnect_retries:
+            done, dr = self._dock_attempt_step(context, cancel_ev, attempt, max_disconnect_retries)
+            attempt += 1
         return dr
 
     def dock_with_reconnect(self, context: str = "docking", cancel_ev=None, max_disconnect_retries: int = 2) -> dict:
@@ -337,25 +349,22 @@ class Nav2Manager(MappingManagerMixin):
             if self.mqtt_bridge:
                 self.mqtt_bridge.publish_state()
 
+    def _fetch_snapshot_rpc(self):
+        try:
+            return self._http_json("GET", "/internal/diagnostics/snapshot", timeout=4.0)
+        except Exception:
+            return None
+
     def capture_snapshot(self) -> dict:
-        if self.is_running():
-            try:
-                return self._http_json("GET", "/internal/diagnostics/snapshot", timeout=4.0)
-            except Exception:
-                pass
-        return {
-            "captured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "status": dict(self.latest_status),
-            "clearances": {"quads": {"fwd": None, "left": None, "rear": None, "right": None}, "sectors_30deg": {}},
-            "active_segment_live": None, "recent_events": [], "recent_telemetry": [],
-        }
+        snap = self._fetch_snapshot_rpc() if self.is_running() else None
+        return snap if snap is not None else empty_diag_snapshot(self.latest_status)
+
+    def _should_checkpoint_fault(self, already_checkpointed: bool) -> bool:
+        return (not already_checkpointed) and self.stack_mode in ("mapping", "remap") and self.is_running()
 
     def latch_error(self, fault_code: str, message: str, mission_info: dict = None, room_metrics: list = None, snapshot: dict = None, already_checkpointed: bool = False) -> dict:
-        if not already_checkpointed and self.stack_mode in ("mapping", "remap") and self.is_running():
-            try:
-                self.checkpoint_mapping(tag=f"fault_{fault_code}")
-            except Exception as exc:
-                self.logger.warning(f"[SLAM_CHECKPOINT] Pre-fault checkpoint failed: {exc}")
+        if self._should_checkpoint_fault(already_checkpointed):
+            checkpoint_before_fault(self, fault_code)
         snap = snapshot if snapshot is not None else self.capture_snapshot()
         rec = self.diag.latch_fault(fault_code, message, ADDON_VERSION, mission_info, snap, room_metrics)
         self.error_state = self.diag.compact_error_summary(rec)
@@ -367,11 +376,14 @@ class Nav2Manager(MappingManagerMixin):
             self.mqtt_bridge.publish_state()
         return rec
 
+    def _clear_via_tcp_bridge(self) -> bool:
+        if not (self.is_running() and (self.latest_status or {}).get("engaged")):
+            return False
+        return bool(self.call_driver("POST", "/internal/clear_error", {}, timeout=5.0).get("robot_cleared"))
+
     def _clear_robot_side_error(self) -> tuple:
-        if self.is_running() and (self.latest_status or {}).get("engaged"):
-            res = self.call_driver("POST", "/internal/clear_error", {}, timeout=5.0)
-            if res.get("robot_cleared"):
-                return True, "tcp_bridge"
+        if self._clear_via_tcp_bridge():
+            return True, "tcp_bridge"
         if _ha_press_button(_ha_button_for("clear_errors")):
             _ha_press_button(_ha_button_for("update_status"))
             return True, "ha_button"
@@ -406,13 +418,7 @@ class Nav2Manager(MappingManagerMixin):
         if not self.is_running():
             return {"success": False, "message": "Engage robot first"}
         self.nav_state = "navigating"
-        payload = {"x": float(x), "y": float(y), "yaw": float(yaw), "has_yaw": bool(has_yaw), "mid_goal": bool(mid_goal)}
-        if goal_id:
-            payload["id"] = goal_id
-        if line_start is not None:
-            payload["line_start"] = [float(line_start[0]), float(line_start[1])]
-        if via_points:
-            payload["via_points"] = [[float(p[0]), float(p[1])] for p in via_points]
+        payload = build_nav_goal_payload(x, y, yaw, has_yaw, mid_goal, goal_id, line_start, via_points)
         return self.call_driver("POST", "/internal/navigate", payload, timeout=10.0)
 
     def cancel_nav(self):
@@ -423,17 +429,19 @@ class Nav2Manager(MappingManagerMixin):
     def _resolve_nav_state(self, d: dict, st: dict) -> str:
         return "mapping" if self.stack_mode == "mapping" else (d.get("nav_state") or st.get("nav_state") or "idle")
 
+    def _apply_status_fields(self, st: dict, now: float):
+        if st.get("amcl"):
+            self.last_amcl = list(st["amcl"])
+        if st.get("engaged"):
+            self.last_activity_ts = now
+
     def _store_state_snapshot(self, d: dict, now: float) -> dict:
         with self._state_lock:
             st = d.get("status") or dict(self.latest_status)
             self.latest_status, self.latest_scan = st, d.get("scan") or []
             self.nav_state = self._resolve_nav_state(d, st)
-            if st.get("amcl"):
-                self.last_amcl = list(st["amcl"])
-            if st.get("engaged"):
-                self.last_activity_ts = now
-            if ks := d.get("keepout_sync"):
-                self.keepout_sync_ok, self.keepout_sync_msg = bool(ks.get("ok")), ks.get("message") or self.keepout_sync_msg
+            self._apply_status_fields(st, now)
+            store_keepout_sync(self, d.get("keepout_sync"))
             val = {"status": self.latest_status, "scan": self.latest_scan, "nav_state": self.nav_state, "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
             self._state_cache_val, self._state_cache_ts = val, now
             return val
@@ -454,19 +462,15 @@ class Nav2Manager(MappingManagerMixin):
 
     def get_live_state(self, force: bool = False) -> dict:
         if not self.is_running():
-            with self._state_lock:
-                st = dict(self.latest_status)
-                st["amcl"] = list(self.last_amcl)
-                return {"status": st, "scan": [], "nav_state": "standby", "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
+            return standby_state_snapshot(self)
         now = time.monotonic()
         with self._state_lock:
-            if not force and self._state_cache_val is not None and (now - self._state_cache_ts) < 0.4:
+            if cached_state_fresh(self, force, now):
                 return self._state_cache_val
         try:
             return self._refresh_state_from_driver(now)
         except Exception:
-            with self._state_lock:
-                return {"status": self.latest_status, "scan": self.latest_scan, "nav_state": self.nav_state, "keepout_sync": {"ok": self.keepout_sync_ok, "message": self.keepout_sync_msg}}
+            return current_state_snapshot(self)
 
     def sync_keepout_mask(self) -> dict:
         with self.sync_lock:
