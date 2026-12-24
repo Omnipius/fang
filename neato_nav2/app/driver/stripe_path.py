@@ -2,7 +2,6 @@
 # Copyright (c) 2026 Omnipius
 """Nav2 global planning, keepout checks, scan blockage detection, and recovery planning."""
 
-import json
 import math
 import os
 import threading
@@ -14,6 +13,13 @@ import numpy as np
 from PIL import Image
 
 from driver.geom_utils import yaw_to_quat
+from driver.stripe_path_helpers import (
+    added_mask_present, append_if_spaced, clear_or_hit_msg, edge_hit_corridor,
+    in_static_wall_cell, keepout_cell_blocked, maybe_add_corridor_smp,
+    nudge_step_try, on_global_goal_cb, parse_yaml_grid_line, proj_dist2_to_seg,
+    recovery_step_run, row_has_mask_rad, scan_hit_world, scan_range_valid,
+    seg_min_dist2, start_tight_flags, tallies_step,
+)
 
 
 class StripePathMixin:
@@ -38,15 +44,7 @@ class StripePathMixin:
     def _await_global_path(self, goal) -> list:
         ev, holder = threading.Event(), {"res": None}
         fut = self.plan_client.send_goal_async(goal)
-
-        def on_goal(f):
-            gh = f.result()
-            if not gh or not gh.accepted:
-                ev.set()
-                return
-            gh.get_result_async().add_done_callback(lambda rf: (holder.update({"res": rf.result().result}), ev.set()))
-
-        fut.add_done_callback(on_goal)
+        fut.add_done_callback(lambda f: on_global_goal_cb(f, holder, ev))
         if not ev.wait(timeout=6.0):
             self.get_logger().warning("ComputePathToPose timed out waiting 6s")
             return []
@@ -63,15 +61,18 @@ class StripePathMixin:
             return []
         return raw[1:] if (len(raw) >= 2 and math.hypot(raw[0][0] - self.amcl_pose[0], raw[0][1] - self.amcl_pose[1]) < 0.12) else raw
 
+    @staticmethod
+    def _needs_final_pt(sampled: list, last_pt: tuple) -> bool:
+        return math.hypot(last_pt[0] - sampled[-1][0], last_pt[1] - sampled[-1][1]) > 0.03 or len(sampled) == 1
+
     def _downsample_global_poses(self, poses: list) -> list:
         raw = self._trim_raw_ends([(p.pose.position.x, p.pose.position.y) for p in poses])
         if not raw:
             return []
         sampled = [raw[0]]
         for px, py in raw[1:-1]:
-            if math.hypot(px - sampled[-1][0], py - sampled[-1][1]) >= 0.15:
-                sampled.append((px, py))
-        if math.hypot(raw[-1][0] - sampled[-1][0], raw[-1][1] - sampled[-1][1]) > 0.03 or len(sampled) == 1:
+            append_if_spaced(sampled, px, py, min_d=0.15)
+        if self._needs_final_pt(sampled, raw[-1]):
             sampled.append(raw[-1])
         return self._densify_path(sampled, max_step=0.15, max_pts=90)
 
@@ -112,28 +113,16 @@ class StripePathMixin:
             return 0.0
         if len(pts) == 1:
             return math.hypot(float(pts[0][0]) - rx, float(pts[0][1]) - ry)
-        best2 = 1e12
-        for (ax, ay), (bx, by) in zip(pts[:-1], pts[1:]):
-            sx, sy = float(bx) - float(ax), float(by) - float(ay)
-            seg2 = sx * sx + sy * sy
-            t = 0.0 if seg2 <= 1e-9 else max(0.0, min(1.0, ((rx - float(ax)) * sx + (ry - float(ay)) * sy) / seg2))
-            qx, qy = float(ax) + t * sx, float(ay) + t * sy
-            best2 = min(best2, (rx - qx) ** 2 + (ry - qy) ** 2)
-        return math.sqrt(best2)
+        return math.sqrt(min(seg_min_dist2(rx, ry, a, b) for a, b in zip(pts[:-1], pts[1:])))
 
     def _load_keepout_mask_cache(self, yaml_p: str, pgm_p: str, mt: float):
-        res, ox, oy = 0.05, 0.0, 0.0
+        state = [0.05, 0.0, 0.0]
         with open(yaml_p, "r", encoding="utf-8") as f:
             for ln in f:
-                if ln.startswith("resolution:"):
-                    res = float(ln.split(":", 1)[1])
-                elif ln.startswith("origin:"):
-                    orig = json.loads(ln.split(":", 1)[1])
-                    ox, oy = float(orig[0]), float(orig[1])
+                parse_yaml_grid_line(ln, state)
         with Image.open(pgm_p) as im:
             arr = np.array(im.convert("L"))
-        h, w = arr.shape
-        self._keepout_mask_cache = (arr, res, ox, oy, h, w)
+        self._keepout_mask_cache = (arr, state[0], state[1], state[2], arr.shape[0], arr.shape[1])
         self._keepout_mask_mtime = mt
 
     def _ensure_keepout_cache(self, yaml_p: str, pgm_p: str):
@@ -149,26 +138,19 @@ class StripePathMixin:
             return False
         try:
             arr, res, ox, oy, h, w = self._ensure_keepout_cache(yaml_p, pgm_p)
-            col, row = int(round((x - ox) / res)), int(round((h - 1) - (y - oy) / res))
-            return True if not (0 <= row < h and 0 <= col < w) else (int(arr[row, col]) < 200)
+            return keepout_cell_blocked(arr, int(round((h - 1) - (y - oy) / res)), int(round((x - ox) / res)), h, w)
         except Exception:
             return False
 
     @staticmethod
     def _mask_has_within_radius(mask, row: int, col: int, h: int, w: int, rad: int) -> bool:
-        rad2 = rad * rad
         r0, r1 = max(0, row - rad), min(h - 1, row + rad)
         c0, c1 = max(0, col - rad), min(w - 1, col + rad)
-        for rr in range(r0, r1 + 1):
-            dr2 = (rr - row) * (rr - row)
-            for cc in range(c0, c1 + 1):
-                if dr2 + (cc - col) * (cc - col) <= rad2 and mask[rr, cc]:
-                    return True
-        return False
+        return any(row_has_mask_rad(mask, row, col, rr, c0, c1, rad * rad) for rr in range(r0, r1 + 1))
 
     def _in_live_added_obs(self, row: int, col: int, h: int, w: int, res: float) -> bool:
         added = getattr(self, "_env_added_mask", None)
-        if added is None or added.shape != (h, w) or not np.any(added):
+        if not added_mask_present(added, h, w):
             return False
         filt = self._filter_live_added_clusters(added, min_cells=6) if hasattr(self, "_filter_live_added_clusters") else added
         return bool(np.any(filt)) and self._mask_has_within_radius(filt, row, col, h, w, max(1, int(round(0.15 / max(1e-6, res)))))
@@ -188,42 +170,32 @@ class StripePathMixin:
     def _hit_is_static_wall(self, smap, hx: float, hy: float, wall_ignore_m: float) -> bool:
         if smap is None:
             return False
-        # Prefer structural wall distance map so shifted movable furniture still triggers avoidance.
         dmap = getattr(self, "_env_struct_dist_map", None)
         if dmap is None or dmap.shape != (smap["h"], smap["w"]):
             dmap = smap["dist_map"]
         col = int(round((hx - smap["ox"]) / float(smap["res"])))
         row = (smap["h"] - 1) - int(round((hy - smap["oy"]) / float(smap["res"])))
-        return 0 <= row < smap["h"] and 0 <= col < smap["w"] and float(dmap[row, col]) < wall_ignore_m
+        return in_static_wall_cell(dmap, row, col, smap["h"], smap["w"], wall_ignore_m)
+
+    def _append_non_wall_hit(self, hits: list, smap, tx_s: float, ty_s: float, rth: float, deg: int, r: float, wall_ignore_m: float) -> None:
+        hx, hy = scan_hit_world(tx_s, ty_s, rth, deg, r)
+        if not self._hit_is_static_wall(smap, hx, hy, wall_ignore_m):
+            hits.append((hx, hy))
 
     def _non_wall_scan_hits(self, rx: float, ry: float, rth: float) -> list:
-        smap = self._load_static_map()
-        wall_ignore_m = 0.18 if self.motion_profile == "edge" else 0.16
+        smap, wall_ignore_m = self._load_static_map(), (0.18 if self.motion_profile == "edge" else 0.16)
         lx_off, ly_off = self._laser_offset()
         ca_s, sa_s = math.cos(rth), math.sin(rth)
         tx_s, ty_s = rx + ca_s * lx_off - sa_s * ly_off, ry + sa_s * lx_off + ca_s * ly_off
         hits = []
-        for deg, r in enumerate(list(self.last_ranges)):
-            if not (0.16 <= r <= 2.20 and math.isfinite(r)):
-                continue
-            ang = rth + math.radians(deg)
-            hx, hy = tx_s + r * math.cos(ang), ty_s + r * math.sin(ang)
-            if not self._hit_is_static_wall(smap, hx, hy, wall_ignore_m):
-                hits.append((hx, hy))
+        for deg, r in filter(lambda dr: scan_range_valid(dr[1]), enumerate(list(self.last_ranges))):
+            self._append_non_wall_hit(hits, smap, tx_s, ty_s, rth, deg, r, wall_ignore_m)
         return hits
 
     @staticmethod
     def _closest_poly_projection(pts: list, rx: float, ry: float) -> list:
-        best_i, best_proj, best_d2 = 0, (float(pts[0][0]), float(pts[0][1])), 1e9
-        for i in range(len(pts) - 1):
-            ax, ay, bx, by = float(pts[i][0]), float(pts[i][1]), float(pts[i + 1][0]), float(pts[i + 1][1])
-            vx, vy = bx - ax, by - ay
-            l2 = vx * vx + vy * vy
-            t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((rx - ax) * vx + (ry - ay) * vy) / l2))
-            px, py = ax + t * vx, ay + t * vy
-            d2 = (rx - px) ** 2 + (ry - py) ** 2
-            if d2 < best_d2:
-                best_d2, best_i, best_proj = d2, i, (px, py)
+        cands = ((proj_dist2_to_seg(rx, ry, pts[i], pts[i + 1]), i) for i in range(len(pts) - 1))
+        (_d2, best_proj), best_i = min(cands, key=lambda item: item[0][0])
         return [best_proj] + [(float(p[0]), float(p[1])) for p in pts[best_i + 1 :]]
 
     @staticmethod
@@ -231,15 +203,9 @@ class StripePathMixin:
         seg_l = sb - sa
         if seg_l < 1e-6 or sb < 0.20 or sa > s_end:
             return []
-        ax, ay, bx, by = a[0], a[1], b[0], b[1]
-        ux, uy = (bx - ax) / seg_l, (by - ay) / seg_l
-        n_sub = max(1, int(math.ceil(seg_l / 0.10)))
-        out = []
+        ux, uy, n_sub, out = (b[0] - a[0]) / seg_l, (b[1] - a[1]) / seg_l, max(1, int(math.ceil(seg_l / 0.10))), []
         for k in range(n_sub + 1):
-            frac = k / float(n_sub)
-            s_val = sa + frac * seg_l
-            if 0.20 <= s_val <= s_end:
-                out.append((ax + frac * (bx - ax), ay + frac * (by - ay), s_val, ux, uy))
+            maybe_add_corridor_smp(out, a[0], a[1], b[0], b[1], sa, seg_l, k / float(n_sub), s_end, ux, uy)
         return out
 
     @classmethod
@@ -258,12 +224,10 @@ class StripePathMixin:
 
     @staticmethod
     def _nearest_corridor_sample(hx: float, hy: float, samples: list, corridor_r2: float):
-        best_sample, d2_min = None, 1e9
-        for smp in samples:
-            d2 = (hx - smp[0]) ** 2 + (hy - smp[1]) ** 2
-            if d2 < d2_min:
-                d2_min, best_sample = d2, smp
-        return None if (best_sample is None or d2_min > corridor_r2) else (best_sample, d2_min)
+        if not samples:
+            return None
+        d2_min, best_sample = min(((hx - s[0]) ** 2 + (hy - s[1]) ** 2, s) for s in samples)
+        return (best_sample, d2_min) if d2_min <= corridor_r2 else None
 
     def _hit_blocks_corridor(self, hx: float, hy: float, samples: list, is_edge: bool, corridor_r2: float):
         found = self._nearest_corridor_sample(hx, hy, samples, corridor_r2)
@@ -272,8 +236,7 @@ class StripePathMixin:
         (sx, sy, s_val, ux, uy), d2_min = found
         if not is_edge:
             return (s_val, d2_min <= 0.175 * 0.175 and s_val <= 1.25)
-        along, lat = (hx - sx) * ux + (hy - sy) * uy, (hx - sx) * (-uy) + (hy - sy) * ux
-        return (s_val, abs(lat) <= 0.105 and s_val <= 0.85) if (abs(along) <= 0.11 and -0.110 <= lat <= 0.150) else None
+        return edge_hit_corridor((hx - sx) * ux + (hy - sy) * uy, (hx - sx) * (-uy) + (hy - sy) * ux, s_val)
 
     def _scan_blocked_ready(self, pts: list) -> bool:
         return bool(pts and len(pts) >= 2 and self._last_scan_ts > 0 and (time.monotonic() - self._last_scan_ts) <= 4.0)
@@ -286,9 +249,7 @@ class StripePathMixin:
     def _tally_corridor_hits(self, hits: list, samples: list, is_edge: bool, r2: float) -> tuple:
         hit_count, min_s, dead_center = 0, 1e9, False
         for hx, hy in hits:
-            res = self._hit_blocks_corridor(hx, hy, samples, is_edge, r2)
-            if res is not None:
-                hit_count, min_s, dead_center = hit_count + 1, min(min_s, res[0]), dead_center or res[1]
+            hit_count, min_s, dead_center = tallies_step(hit_count, min_s, dead_center, self._hit_blocks_corridor(hx, hy, samples, is_edge, r2))
         return hit_count, min_s, dead_center
 
     def _path_blocked_by_scan(self, pts: list, lookahead_m: float = 1.25) -> tuple:
@@ -300,8 +261,7 @@ class StripePathMixin:
         samples = self._sample_ahead_corridor(pts, rx, ry, lookahead_m) if hits else []
         if not samples:
             return (False, 0.0, 0)
-        hit_count, min_s, dead_center = self._tally_corridor_hits(hits, samples, self.motion_profile == "edge", self._corridor_radius() ** 2)
-        return (True, min_s, hit_count) if (hit_count >= 4 or (dead_center and hit_count >= 2)) else (False, 0.0, 0)
+        return clear_or_hit_msg(*self._tally_corridor_hits(hits, samples, self.motion_profile == "edge", self._corridor_radius() ** 2))
 
     def _send_path_to_esp(self, pts: list, final_yaw: float, has_yaw: bool, mid_goal: bool = False):
         self.active_nav_path = [[round(float(px), 3), round(float(py), 3)] for px, py in pts]
@@ -315,20 +275,12 @@ class StripePathMixin:
         return bool(self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
 
     def _try_nudge_goal(self, rx: float, ry: float, x: float, y: float, yaw: float) -> list:
-        cands = sorted(
-            [(x + 0.20, y), (x - 0.20, y), (x, y + 0.20), (x, y - 0.20)],
-            key=lambda c: math.hypot(c[0] - rx, c[1] - ry),
-        )
-        for nx, ny in cands:
-            if self._plan_aborted():
-                return []
-            if hasattr(self, "_is_world_keepout") and self._is_world_keepout(nx, ny):
-                continue
-            p = self._compute_global_path(nx, ny, yaw)
-            if p:
-                self.get_logger().info(f"Plan recovery tier 4: nudged goal to ({nx:.2f}, {ny:.2f})")
-                return p
-        return []
+        cands = sorted([(x + 0.20, y), (x - 0.20, y), (x, y + 0.20), (x, y - 0.20)], key=lambda c: math.hypot(c[0] - rx, c[1] - ry))
+        done, pts, i = False, [], 0
+        while i < len(cands) and not done:
+            done, pts = nudge_step_try(self, cands[i][0], cands[i][1], yaw)
+            i += 1
+        return pts
 
     def _recovery_escape_plan(self, x: float, y: float, yaw: float, bumped_front: bool, fwd_min: float) -> list:
         self.get_logger().info("Plan recovery tier 2: escaping to open LIDAR space")
@@ -345,19 +297,18 @@ class StripePathMixin:
         return self._compute_global_path(x, y, yaw)
 
     def _recovery_front_min(self) -> float:
-        vals = [self.last_ranges[d % 360] for d in range(-18, 19) if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14]
+        raw_vals = (self.last_ranges[d % 360] for d in range(-18, 19))
+        vals = list(filter(lambda v: math.isfinite(v) and v > 0.14, raw_vals))
         return min(vals) if vals else 9.9
 
     def _is_start_tight(self, rob_clr: float, goal_clr: float, goal_live_obs: bool, fwd_min: float, bumped_front: bool) -> bool:
-        start_trapped = (not goal_live_obs) and goal_clr >= 0.22 and rob_clr < 0.35
-        return rob_clr < 0.26 or fwd_min < 0.28 or bumped_front or start_trapped
+        return start_tight_flags(rob_clr, goal_clr, goal_live_obs, fwd_min, bumped_front)
 
     def _recovery_context(self, x: float, y: float, allow_goal_nudge: bool) -> dict:
         rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
         rob_clr, _ = self._point_live_clearance(rx, ry)
         goal_clr, goal_live_obs = self._point_live_clearance(x, y)
-        fwd_min = self._recovery_front_min()
-        bumped_front = bool(int(getattr(self, "last_bump_event_mask", 0)) & 15)
+        fwd_min, bumped_front = self._recovery_front_min(), bool(int(getattr(self, "last_bump_event_mask", 0)) & 15)
         tight = self._is_start_tight(rob_clr, goal_clr, goal_live_obs, fwd_min, bumped_front)
         return {"rx": rx, "ry": ry, "fwd_min": fwd_min, "bumped_front": bumped_front, "tight": tight, "nudged_early": allow_goal_nudge and (goal_clr < 0.14 or goal_live_obs)}
 
@@ -369,17 +320,20 @@ class StripePathMixin:
             (True, lambda: self._recovery_spin_plan(x, y, yaw)),
             (allow_goal_nudge and not rc["nudged_early"], lambda: self._try_nudge_goal(rc["rx"], rc["ry"], x, y, yaw)),
         )
-        for enabled, fn in steps:
-            if not enabled or self._plan_aborted():
-                continue
-            pts = fn()
-            if pts or self._plan_aborted():
-                return pts
-        return []
+        done, pts, i = False, [], 0
+        while i < len(steps) and not done:
+            done, pts = recovery_step_run(self, steps[i][0], steps[i][1])
+            i += 1
+        return pts
 
     def _try_direct_plan(self, x: float, y: float, yaw: float):
         pts = self._compute_global_path(x, y, yaw)
         return (True, pts) if (pts or self._plan_aborted()) else (False, [])
+
+    def _relocalize_and_plan(self, x: float, y: float, yaw: float) -> tuple:
+        if not self._auto_relocalize_if_drifted(force_global=False).get("reseeded"):
+            return (False, [])
+        return self._try_direct_plan(x, y, yaw)
 
     def _plan_with_recovery(self, x: float, y: float, yaw: float, allow_goal_nudge: bool = True) -> list:
         """Tiered global planner: direct -> clear costmaps -> local relocalize -> escape -> spin -> nudge."""
@@ -392,11 +346,8 @@ class StripePathMixin:
         done, pts = self._try_direct_plan(x, y, yaw)
         if done:
             return pts
-        if self._auto_relocalize_if_drifted(force_global=False).get("reseeded"):
-            done, pts = self._try_direct_plan(x, y, yaw)
-            if done:
-                return pts
-        return self._plan_recovery_tiers(x, y, yaw, allow_goal_nudge)
+        done, pts = self._relocalize_and_plan(x, y, yaw)
+        return pts if done else self._plan_recovery_tiers(x, y, yaw, allow_goal_nudge)
 
     def _detour_still_widening(self, pts: list, rx: float, ry: float, ls_xy: tuple, goal_xy: tuple, margin_m: float = 0.12) -> bool:
         """True if the active Nav2 detour ahead still curves further away from the wall line."""
@@ -405,10 +356,7 @@ class StripePathMixin:
         wall_line = [ls_xy, goal_xy]
         ci = min(range(len(pts)), key=lambda i: math.hypot(float(pts[i][0]) - rx, float(pts[i][1]) - ry))
         cur_perp = self._point_to_polyline_dist(rx, ry, wall_line)
-        ahead_max_perp = max(
-            (self._point_to_polyline_dist(float(px), float(py), wall_line) for px, py in pts[ci : ci + 18]),
-            default=cur_perp,
-        )
+        ahead_max_perp = max((self._point_to_polyline_dist(float(px), float(py), wall_line) for px, py in pts[ci : ci + 18]), default=cur_perp)
         return ahead_max_perp > (cur_perp + float(margin_m))
 
     @staticmethod
@@ -416,7 +364,7 @@ class StripePathMixin:
         """Unit heading vector along initial segment of pts starting from (rx, ry)."""
         if not pts:
             return None
-        chosen = next(((float(px), float(py)) for px, py in pts if math.hypot(float(px) - rx, float(py) - ry) >= min_step_m), (float(pts[-1][0]), float(pts[-1][1])))
-        dx, dy = chosen[0] - rx, chosen[1] - ry
+        chosen = next(filter(lambda p: math.hypot(float(p[0]) - rx, float(p[1]) - ry) >= min_step_m, pts), pts[-1])
+        dx, dy = float(chosen[0]) - rx, float(chosen[1]) - ry
         d = math.hypot(dx, dy)
         return None if d < 0.05 else (dx / d, dy / d)

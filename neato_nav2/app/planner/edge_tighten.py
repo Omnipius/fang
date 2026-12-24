@@ -7,6 +7,12 @@ import math
 import numpy as np
 
 from map_cleaner import _dp_simplify_closed
+from planner.edge_tighten_helpers import (
+    append_if_some, closed_ring_trim, dp_step_stack, drop_indices,
+    elbow_candidates, lollipop_step_update, maybe_append_elbow,
+    ortho_seg_pin, perp_dist_pt, shortcut_step_update, step_divider_expand,
+    step_pinned_ring, update_best_span, wall_line_for_seg,
+)
 from planner.grid_routing import _line_clear_on_mask
 
 
@@ -23,6 +29,15 @@ def _neighbors_8(mask: np.ndarray) -> np.ndarray:
     )
 
 
+def _expand_divider_blocked(div_seed: np.ndarray, zone_free: np.ndarray, div_r: int) -> np.ndarray:
+    cur, blocked = div_seed.copy(), np.zeros_like(zone_free, dtype=bool)
+    step, active = 0, True
+    while step < div_r and active:
+        cur, active = step_divider_expand(cur, blocked, zone_free, _neighbors_8)
+        step += 1
+    return blocked
+
+
 def compute_divider_inset_mask(
     z_mask: np.ndarray, edge_safe_walls: np.ndarray, lane_spacing_m: float, res: float,
 ) -> tuple:
@@ -31,33 +46,25 @@ def compute_divider_inset_mask(
     div_seed = (~z_mask) & edge_safe_walls & _dilate_4(z_mask)
     if not np.any(div_seed):
         return z_mask, np.zeros_like(z_mask, dtype=bool)
-    cur = div_seed.copy()
-    blocked = np.zeros_like(z_mask, dtype=bool)
-    zone_free = z_mask & edge_safe_walls
-    for _ in range(div_r):
-        nxt = _neighbors_8(cur) & zone_free
-        blocked |= nxt
-        cur = nxt
-        if not np.any(cur):
-            break
+    blocked = _expand_divider_blocked(div_seed, z_mask & edge_safe_walls, div_r)
     out = z_mask & (~blocked)
     if not np.any(out & edge_safe_walls):
         return z_mask, np.zeros_like(z_mask, dtype=bool)
-    div_band = out & _dilate_4(_dilate_4(blocked))
-    return out, div_band
+    return out, out & _dilate_4(_dilate_4(blocked))
+
+
+def _update_farthest(best: list, i: int, d: float) -> None:
+    if d > best[0]:
+        best[0], best[1] = d, i
 
 
 def _farthest_perp_idx(pts: list, lo: int, hi: int) -> tuple:
     a, b = pts[lo], pts[hi]
     dx, dy = b[0] - a[0], b[1] - a[1]
-    length = math.hypot(dx, dy)
-    best_d, best_i = -1.0, lo
+    length, best = math.hypot(dx, dy), [-1.0, lo]
     for i in range(lo + 1, hi):
-        px, py = pts[i]
-        d = abs((px - a[0]) * dy - (py - a[1]) * dx) / length if length > 1e-9 else math.hypot(px - a[0], py - a[1])
-        if d > best_d:
-            best_d, best_i = d, i
-    return best_d, best_i
+        _update_farthest(best, i, perp_dist_pt(pts[i], a, b, dx, dy, length))
+    return best[0], best[1]
 
 
 def _dp_open(pts: list, eps: float) -> list:
@@ -67,53 +74,33 @@ def _dp_open(pts: list, eps: float) -> list:
     keep, stack = [False] * n, [(0, n - 1)]
     keep[0] = keep[-1] = True
     while stack:
-        lo, hi = stack.pop()
-        if hi - lo <= 1:
-            continue
-        best_d, best_i = _farthest_perp_idx(pts, lo, hi)
-        if best_d > eps:
-            keep[best_i] = True
-            stack.extend(((lo, best_i), (best_i, hi)))
-    return [pts[i] for i in range(n) if keep[i]]
+        dp_step_stack(pts, keep, stack, eps, _farthest_perp_idx)
+    return [pts[i] for i in filter(keep.__getitem__, range(n))]
 
 
 def _ortho_pins(merged: list, min_ortho_cells: float) -> list:
-    n = len(merged)
-    pinned = [False] * n
+    n, pinned = len(merged), [False] * len(merged)
     for i in range(n):
-        a, b = merged[i], merged[(i + 1) % n]
-        if (a[0] == b[0] or a[1] == b[1]) and math.hypot(b[0] - a[0], b[1] - a[1]) >= min_ortho_cells:
-            pinned[i] = pinned[(i + 1) % n] = True
+        ortho_seg_pin(pinned, merged[i], merged[(i + 1) % n], i, n, min_ortho_cells)
     return pinned
 
 
 def _simplify_pinned_ring(ring: list, pins: list, eps: float) -> list:
-    n = len(ring)
-    out = [ring[0]]
-    i = 0
+    n, out, i = len(ring), [ring[0]], 0
     while i < n:
-        j = i + 1
-        while j < n and not pins[j]:
-            j += 1
-        if j - i > 1:
-            out.extend(_dp_open([ring[k % n] for k in range(i, j + 1)], eps)[1:-1])
-        if j < n:
-            out.append(ring[j % n])
-        i = j
+        i = step_pinned_ring(ring, pins, out, i, eps, _dp_open)
     return out
 
 
 def simplify_preserving_ortho(merged: list, eps: float, min_ortho_cells: float) -> list:
     """Simplify only unpinned runs between orthogonal segments >= min_ortho_cells."""
-    n = len(merged)
-    if n < 5:
+    if len(merged) < 5:
         return list(merged)
     pinned = _ortho_pins(merged, min_ortho_cells)
     if all(pinned):
         return list(merged)
     if not any(pinned):
-        s = _dp_simplify_closed(merged, eps=eps)
-        return s[:-1] if (len(s) >= 2 and s[0] == s[-1]) else s
+        return closed_ring_trim(_dp_simplify_closed(merged, eps=eps))
     first = pinned.index(True)
     return _simplify_pinned_ring(merged[first:] + merged[:first], pinned[first:] + pinned[:first], eps)
 
@@ -132,13 +119,9 @@ def _elbow_clear(edge_mask: np.ndarray, a, b, cand, h: int, w: int) -> bool:
 
 
 def _pick_clear_elbow(a, b, p_prev, edge_mask: np.ndarray):
-    in_horiz = abs(a[1] - p_prev[1]) >= abs(a[0] - p_prev[0])
-    cands = ((a[0], b[1]), (b[0], a[1])) if in_horiz else ((b[0], a[1]), (a[0], b[1]))
     h, w = edge_mask.shape
-    for cand in cands:
-        if _elbow_clear(edge_mask, a, b, cand, h, w):
-            return (round(cand[0], 3), round(cand[1], 3))
-    return None
+    hit = next(filter(lambda c: _elbow_clear(edge_mask, a, b, c, h, w), elbow_candidates(a, b, p_prev)), None)
+    return (round(hit[0], 3), round(hit[1], 3)) if hit is not None else None
 
 
 def _is_angled_leg_seg(dr: float, dc: float, res: float) -> bool:
@@ -152,17 +135,18 @@ def _prev_elbow_ref(pts: list, i: int, closed: bool):
     return pts[(i - 1) % len(pts)] if (closed or i > 0) else pts[i]
 
 
+def _append_corner_and_elbow(out: list, pts: list, i: int, n: int, edge_mask: np.ndarray, res: float, closed: bool) -> None:
+    a, b = pts[i], pts[(i + 1) % n]
+    out.append(a)
+    maybe_append_elbow(out, a, b, _prev_elbow_ref(pts, i, closed), edge_mask, res, _is_angled_leg_seg, _pick_clear_elbow)
+
+
 def _square_angled_leg_segments(pts: list, edge_mask: np.ndarray, res: float, closed: bool = True) -> list:
     """Replace significant angled segments with clean orthogonal L-elbows when clear on edge_mask."""
     out, n = [], len(pts)
-    for i in range(n if closed else max(0, n - 1)):
-        a, b = pts[i], pts[(i + 1) % n]
-        out.append(a)
-        if not _is_angled_leg_seg(b[0] - a[0], b[1] - a[1], res):
-            continue
-        elbow = _pick_clear_elbow(a, b, _prev_elbow_ref(pts, i, closed), edge_mask)
-        if elbow is not None:
-            out.append(elbow)
+    limit = n if closed else max(0, n - 1)
+    for i in range(limit):
+        _append_corner_and_elbow(out, pts, i, n, edge_mask, res, closed)
     if not closed and n > 0:
         out.append(pts[-1])
     return out
@@ -170,22 +154,9 @@ def _square_angled_leg_segments(pts: list, edge_mask: np.ndarray, res: float, cl
 
 def build_wall_aware_inward_lines(simp: list, inside_shift_cells: float, mask: np.ndarray, solid_edge_mask: np.ndarray) -> list:
     """Apply full inward wall shift only along solid-wall edges; keep leg arcs at exact erosion radius."""
-    m = len(simp)
-    mh, mw = mask.shape
-    lines = []
+    m, lines = len(simp), []
     for i in range(m):
-        ax, ay = float(simp[i][0]), float(simp[i][1])
-        bx, by = float(simp[(i + 1) % m][0]), float(simp[(i + 1) % m][1])
-        dx, dy = bx - ax, by - ay
-        length = math.hypot(dx, dy)
-        if length < 1e-6:
-            continue
-        nx, ny = dy / length, -dx / length
-        mr = int(math.floor(0.5 * (ay + by) - 0.8 * ny))
-        mc = int(math.floor(0.5 * (ax + bx) - 0.8 * nx))
-        is_wall = not (0 <= mr < mh and 0 <= mc < mw and bool(solid_edge_mask[mr, mc]))
-        total_in = 0.5 + (inside_shift_cells if is_wall else 0.0)
-        lines.append((ax + total_in * nx, ay + total_in * ny, dx / length, dy / length, ax, ay, bx, by))
+        append_if_some(lines, wall_line_for_seg(simp[i], simp[(i + 1) % m], inside_shift_cells, solid_edge_mask))
     return lines
 
 
@@ -200,49 +171,52 @@ def _pt_leg_flags(
     return non_wall, float(leg_dist_m[pr, pc]) <= tight_leg_m + 0.22
 
 
+def _lollipop_dims_ok(step: int, tot_arc: float, leg_cnt: int) -> bool:
+    return step >= 3 and tot_arc >= 0.45 and leg_cnt >= 0.5 * (step - 1)
+
+
 def _lollipop_candidate_ok(step: int, tot_arc: float, leg_cnt: int, neck: float, best_arc: float, edge_mask, p0, p1) -> bool:
-    return step >= 3 and tot_arc >= 0.45 and leg_cnt >= 0.5 * (step - 1) and neck <= 0.20 and tot_arc > best_arc and _line_clear_on_mask(edge_mask, p0, p1)
+    if not _lollipop_dims_ok(step, tot_arc, leg_cnt):
+        return False
+    return neck <= 0.20 and tot_arc > best_arc and _line_clear_on_mask(edge_mask, p0, p1)
 
 
 def _find_best_lollipop_at(pts: list, pf: list, i: int, edge_mask: np.ndarray, res: float, best_arc: float):
-    n, arc, non_wall_leg, best_span = len(pts), 0.0, 0, None
-    for step in range(2, min(n - 2, 24)):
-        pk, ck = (i + step - 1) % n, (i + step) % n
-        if not pf[pk][0]:
-            break
-        arc += math.hypot(pts[pk][0] - pts[(pk - 1) % n][0], pts[pk][1] - pts[(pk - 1) % n][1])
-        non_wall_leg += int(bool(pf[pk][1]))
-        tot_arc = (arc + math.hypot(pts[ck][0] - pts[pk][0], pts[ck][1] - pts[pk][1])) * res
-        if tot_arc > 2.4:
-            break
-        if _lollipop_candidate_ok(step, tot_arc, non_wall_leg, math.hypot(pts[ck][0] - pts[i][0], pts[ck][1] - pts[i][1]) * res, best_arc, edge_mask, pts[i], pts[ck]):
-            best_arc, best_span = tot_arc, (i, step)
-    return best_arc, best_span
+    state, step, limit, ok = [0.0, 0, best_arc, None], 2, min(len(pts) - 2, 24), True
+    while step < limit and ok:
+        ok = lollipop_step_update(pts, pf, i, step, state, edge_mask, res, _lollipop_candidate_ok)
+        step += 1
+    return state[2], state[3]
 
 
 def _drop_span(pts: list, span: tuple) -> list:
-    n = len(pts)
-    i, step = span
-    drop = {(i + k) % n for k in range(1, step)}
-    return [p for idx, p in enumerate(pts) if idx not in drop]
+    n, (i, step) = len(pts), span
+    return drop_indices(pts, {(i + k) % n for k in range(1, step)})
+
+
+def _best_lollipop_span(pts: list, pf: list, edge_mask: np.ndarray, res: float):
+    best_pair = [0.0, None]
+    for i in range(len(pts)):
+        cand_arc, cand_span = _find_best_lollipop_at(pts, pf, i, edge_mask, res, best_pair[0])
+        update_best_span(best_pair, cand_arc, cand_span)
+    return best_pair[1]
+
+
+def _snip_one_lollipop(pts: list, edge_mask: np.ndarray, solid_dist_m, leg_dist_m, wall_offset_m: float, tight_leg_m: float, res: float, div_band):
+    if len(pts) < 6:
+        return pts, False
+    pf = [_pt_leg_flags(p, solid_dist_m, leg_dist_m, wall_offset_m, tight_leg_m, div_band=div_band) for p in pts]
+    best_span = _best_lollipop_span(pts, pf, edge_mask, res)
+    return (_drop_span(pts, best_span), True) if best_span is not None else (pts, False)
 
 
 def _snip_pinched_leg_loops(
     pts: list, edge_mask: np.ndarray, solid_dist_m, leg_dist_m, wall_offset_m: float, tight_leg_m: float, res: float, div_band=None,
 ) -> list:
-    for _ in range(len(pts) + 2):
-        n = len(pts)
-        if n < 6:
-            break
-        pf = [_pt_leg_flags(p, solid_dist_m, leg_dist_m, wall_offset_m, tight_leg_m, div_band=div_band) for p in pts]
-        best_arc, best_span = 0.0, None
-        for i in range(n):
-            cand_arc, cand_span = _find_best_lollipop_at(pts, pf, i, edge_mask, res, best_arc)
-            if cand_span is not None:
-                best_arc, best_span = cand_arc, cand_span
-        if best_span is None:
-            break
-        pts = _drop_span(pts, best_span)
+    it, limit, changed = 0, len(pts) + 2, True
+    while it < limit and changed:
+        pts, changed = _snip_one_lollipop(pts, edge_mask, solid_dist_m, leg_dist_m, wall_offset_m, tight_leg_m, res, div_band)
+        it += 1
     return pts
 
 
@@ -258,42 +232,45 @@ def _shortcut_gain_if_ok(p0, p1, sd: float, res: float, best_gain: float, edge_m
 
 
 def _find_best_shortcut_at(pts: list, can_skip: list, i: int, edge_mask: np.ndarray, res: float, best_gain: float):
-    n, det, best_span = len(pts), 0.0, None
-    for step in range(2, min(n - 1, 24)):
-        pk, ck = (i + step - 1) % n, (i + step) % n
-        if not can_skip[pk]:
-            break
-        det += math.hypot(pts[pk][0] - pts[(pk - 1) % n][0], pts[pk][1] - pts[(pk - 1) % n][1])
-        sd = det + math.hypot(pts[ck][0] - pts[pk][0], pts[ck][1] - pts[pk][1])
-        if sd * res > 3.2:
-            break
-        cand_gain = _shortcut_gain_if_ok(pts[i], pts[ck], sd, res, best_gain, edge_mask)
-        if cand_gain is not None:
-            best_gain, best_span = cand_gain, (i, step)
-    return best_gain, best_span
+    state, step, limit, ok = [0.0, best_gain, None], 2, min(len(pts) - 1, 24), True
+    while step < limit and ok:
+        ok = shortcut_step_update(pts, can_skip, i, step, state, edge_mask, res, _shortcut_gain_if_ok)
+        step += 1
+    return state[1], state[2]
 
 
 def _best_shortcut_span(pts: list, can_skip: list, edge_mask: np.ndarray, res: float):
-    best_gain, best_span = 0.0, None
+    best_pair = [0.0, None]
     for i in range(len(pts)):
-        cand_gain, cand_span = _find_best_shortcut_at(pts, can_skip, i, edge_mask, res, best_gain)
-        if cand_span is not None:
-            best_gain, best_span = cand_gain, cand_span
-    return best_span
+        cand_gain, cand_span = _find_best_shortcut_at(pts, can_skip, i, edge_mask, res, best_pair[0])
+        update_best_span(best_pair, cand_gain, cand_span)
+    return best_pair[1]
+
+
+def _both_flags(pf: list) -> list:
+    return [a and b for a, b in pf]
+
+
+def _rubber_band_one(pts: list, edge_mask: np.ndarray, solid_dist_m, leg_dist_m, wall_offset_m: float, tight_leg_m: float, res: float, div_band):
+    if len(pts) < 4:
+        return pts, False
+    pf = [_pt_leg_flags(p, solid_dist_m, leg_dist_m, wall_offset_m, tight_leg_m, div_band=div_band) for p in pts]
+    best_span = _best_shortcut_span(pts, _both_flags(pf), edge_mask, res)
+    return (_drop_span(pts, best_span), True) if best_span is not None else (pts, False)
 
 
 def _rubber_band_leg_detours(
     pts: list, edge_mask: np.ndarray, solid_dist_m, leg_dist_m, wall_offset_m: float, tight_leg_m: float, res: float, div_band=None,
 ) -> list:
-    for _ in range(len(pts) + 2):
-        if len(pts) < 4:
-            break
-        pf = [_pt_leg_flags(p, solid_dist_m, leg_dist_m, wall_offset_m, tight_leg_m, div_band=div_band) for p in pts]
-        best_span = _best_shortcut_span(pts, [a and b for a, b in pf], edge_mask, res)
-        if best_span is None:
-            break
-        pts = _drop_span(pts, best_span)
+    it, limit, changed = 0, len(pts) + 2, True
+    while it < limit and changed:
+        pts, changed = _rubber_band_one(pts, edge_mask, solid_dist_m, leg_dist_m, wall_offset_m, tight_leg_m, res, div_band)
+        it += 1
     return pts
+
+
+def _tighten_closed_or_open(ring_rc: list, closed: bool) -> list:
+    return list(ring_rc[:-1]) if closed else list(ring_rc)
 
 
 def tighten_edge_ring(ring_rc: list, edge_mask: np.ndarray, tighten_ctx: dict, res: float) -> list:
@@ -302,10 +279,9 @@ def tighten_edge_ring(ring_rc: list, edge_mask: np.ndarray, tighten_ctx: dict, r
         return ring_rc
     r_f = max(0.01, float(res))
     closed = math.hypot(ring_rc[0][0] - ring_rc[-1][0], ring_rc[0][1] - ring_rc[-1][1]) < 1.0
-    pts = list(ring_rc[:-1]) if closed else list(ring_rc)
-    sd, ld = tighten_ctx["solid_dist_m"], tighten_ctx["leg_dist_m"]
+    pts = _tighten_closed_or_open(ring_rc, closed)
+    sd, ld, div_band = tighten_ctx["solid_dist_m"], tighten_ctx["leg_dist_m"], tighten_ctx.get("div_band")
     wo, tl = float(tighten_ctx["wall_offset_m"]), float(tighten_ctx["tight_leg_m"])
-    div_band = tighten_ctx.get("div_band")
     pts = _snip_pinched_leg_loops(pts, edge_mask, sd, ld, wo, tl, r_f, div_band=div_band)
     pts = _rubber_band_leg_detours(pts, edge_mask, sd, ld, wo, tl, r_f, div_band=div_band)
     pts = _square_angled_leg_segments(pts, edge_mask, r_f, closed=closed)
