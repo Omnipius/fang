@@ -219,19 +219,23 @@ async function callApi(url, body=null, method='POST') {
 
 function setMode(m) {
   mode = m; polyPts = []; hoverWorld = null;
-  ['m_select','m_nav','m_ko','m_bo','m_div'].forEach(id => document.getElementById(id).classList.remove('active'));
+  ['m_select','m_nav','m_ko','m_bo','m_div'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.remove('active'); });
   const mapBtn = {select:'m_select', nav:'m_nav', draw_ko:'m_ko', draw_bo:'m_bo', draw_divider:'m_div'};
-  document.getElementById(mapBtn[m]).classList.add('active');
+  const btn = document.getElementById(mapBtn[m]);
+  if (btn) btn.classList.add('active');
   const db = document.getElementById('drawbar');
   const isDraw = (m === 'draw_ko' || m === 'draw_bo' || m === 'draw_divider');
   db.classList.toggle('show', isDraw);
   const isDiv = (m === 'draw_divider');
-  document.getElementById('draw_hint').innerText = isDiv
+  const hint = isDiv
     ? 'Click start & end points between walls to split a room (2 clicks)'
     : (m === 'draw_bo' ? 'Click brush-off corners (vacuum & nav stay ON, 3+ points)' : 'Click corners on map (3+ points)');
+  document.getElementById('draw_hint').innerText = hint;
   document.getElementById('draw_name').style.display = isDiv ? 'none' : '';
   document.getElementById('draw_save_btn').style.display = isDiv ? 'none' : '';
   if (!isDiv) document.getElementById('draw_name').value = (m === 'draw_bo') ? 'Brush-Off' : 'Keep-Out';
+  const foot = document.getElementById('foot');
+  if (foot && isDraw) foot.innerText = hint;
   draw();
 }
 
@@ -329,7 +333,8 @@ function pointInPoly(x, y, poly) {
 }
 
 cv.addEventListener('mousemove', (ev) => {
-  if (!meta || mode !== 'draw_divider' || polyPts.length !== 1) return;
+  const canHover = (mode === 'draw_divider' && polyPts.length === 1) || ((mode === 'draw_ko' || mode === 'draw_bo') && polyPts.length >= 1);
+  if (!meta || !canHover) return;
   const r = cv.getBoundingClientRect();
   const px = (ev.clientX - r.left) * (cv.width / r.width);
   const py = (ev.clientY - r.top) * (cv.height / r.height);
@@ -375,8 +380,8 @@ async function finishPoly() {
   if (polyPts.length < 3) { alert('Need at least 3 points'); return; }
   const isBo = (mode === 'draw_bo');
   const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
-  await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', {name, enabled: true, polygon: polyPts});
-  setMode('select');
+  const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', {name, enabled: true, polygon: polyPts});
+  if (!r || r.success !== false) setMode('select');
   await refreshZones();
 }
 
@@ -694,8 +699,29 @@ function draw() {
     }
     ctx.restore();
   } else if (polyPts.length) {
-    if (mode === 'draw_bo') drawPoly(polyPts, 'rgba(245,158,11,0.22)', '#f59e0b', [4,3]);
-    else drawPoly(polyPts, 'rgba(56,189,248,0.2)', '#38bdf8', [3,3]);
+    const isBo = (mode === 'draw_bo');
+    const strokeCol = isBo ? '#f59e0b' : '#38bdf8';
+    const fillCol = isBo ? 'rgba(245,158,11,0.22)' : 'rgba(56,189,248,0.2)';
+    const dash = isBo ? [4, 3] : [3, 3];
+    drawPoly(polyPts, fillCol, strokeCol, dash);
+    ctx.save();
+    ctx.fillStyle = strokeCol;
+    for (const pt of polyPts) {
+      const [px, py] = worldToCanvas(pt[0], pt[1]);
+      ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
+    }
+    if (hoverWorld && (mode === 'draw_ko' || isBo)) {
+      const [hx, hy] = worldToCanvas(hoverWorld[0], hoverWorld[1]);
+      const [lx, ly] = worldToCanvas(polyPts[polyPts.length - 1][0], polyPts[polyPts.length - 1][1]);
+      ctx.setLineDash(dash); ctx.strokeStyle = strokeCol; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(hx, hy); ctx.stroke();
+      if (polyPts.length >= 2) {
+        const [fx, fy] = worldToCanvas(polyPts[0][0], polyPts[0][1]);
+        ctx.globalAlpha = 0.55;
+        ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(fx, fy); ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   const p = animPose || s.amcl || s.odom || [0,0,0];

@@ -195,6 +195,14 @@ class WebRoutesAndMissionTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_index_html_cache_busts_static_assets(self):
+        import re
+        routes_control._INDEX_HTML_CACHE[0] = None
+        rendered = routes_control._read_index_html()
+        self.assertNotIn("__ASSET_VER__", rendered)
+        self.assertIsNotNone(re.search(r'static/app\.js\?v=[^"&]+-[0-9a-f]{8}"', rendered))
+        self.assertIsNotNone(re.search(r'static/styles\.css\?v=[^"&]+-[0-9a-f]{8}"', rendered))
+
 
 if __name__ == "__main__":
     unittest.main()

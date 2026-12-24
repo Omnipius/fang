@@ -255,3 +255,25 @@ test('renderLists escapes brush-off zone names via DOM textContent and finishPol
   await sandbox.finishPoly();
   assert.ok(fetches.some((f) => f.url === 'api/zones/brush_off'));
 });
+
+test('setMode(draw_bo) activates drawbar and draw() renders first clicked vertex dot', () => {
+  const { sandbox, getEl } = loadAppSandbox();
+  const classOps = { drawbarShow: null, mBoActive: false };
+  getEl('drawbar').classList.toggle = (cls, val) => { if (cls === 'show') classOps.drawbarShow = val; };
+  getEl('m_bo').classList.add = (cls) => { if (cls === 'active') classOps.mBoActive = true; };
+
+  sandbox.setMode('draw_bo');
+  assert.equal(classOps.drawbarShow, true);
+  assert.equal(classOps.mBoActive, true);
+  assert.equal(getEl('draw_name').value, 'Brush-Off');
+
+  vm.runInContext(
+    `meta = { width: 100, height: 100, resolution: 0.05, origin: [-1, -1, 0] };
+     globalThis.__arcs = 0;
+     Object.assign(ctx, { arc() { globalThis.__arcs += 1; } });
+     polyPts = [[1, 1]];
+     draw();`,
+    sandbox,
+  );
+  assert.ok(sandbox.__arcs >= 1);
+});

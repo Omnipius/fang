@@ -3,6 +3,7 @@
 """Control, telemetry, diagnostics, calibration, and MQTT callback wiring for the Web UI."""
 
 import asyncio
+import hashlib
 import html
 import os
 import threading
@@ -296,11 +297,27 @@ def _register_auto_cal_routes(app, mgr):
     app.router.add_get("/api/calibration/auto_status", h_auto_cal_status)
 
 
+def _compute_asset_ver() -> str:
+    h = hashlib.sha256()
+    for fn in ("app.js", "styles.css"):
+        p = os.path.join(STATIC_DIR, fn)
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                h.update(f.read())
+    return f"{ADDON_VERSION}-{h.hexdigest()[:8]}"
+
+
 def _read_index_html() -> str:
     if _INDEX_HTML_CACHE[0] is None:
         with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
-            _INDEX_HTML_CACHE[0] = f.read().replace("__ROBOT_NAME__", html.escape(ROBOT_NAME))
+            raw = f.read().replace("__ROBOT_NAME__", html.escape(ROBOT_NAME))
+            _INDEX_HTML_CACHE[0] = raw.replace("__ASSET_VER__", html.escape(_compute_asset_ver()))
     return _INDEX_HTML_CACHE[0]
+
+
+async def _on_static_response_prepare(request, response):
+    if request.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
 
 
 def _live_or_static_meta(mgr):
@@ -342,7 +359,7 @@ def _make_control_handlers(mgr, mission) -> dict:
         return web.json_response(await run_bg(mgr.ensure_started, 45.0))
 
     async def h_index(_):
-        return web.Response(text=await run_bg(_read_index_html), content_type="text/html")
+        return web.Response(text=await run_bg(_read_index_html), content_type="text/html", headers={"Cache-Control": "no-store"})
 
     async def h_state(_):
         return web.json_response(await run_bg(_build_state_payload, mgr, mission))
@@ -387,6 +404,7 @@ def _make_control_handlers(mgr, mission) -> dict:
 def register_control_routes(app, mgr, mission, calibrator):
     """Register UI, control, diagnostics, and kinematics calibration endpoints."""
     hs = _make_control_handlers(mgr, mission)
+    app.on_response_prepare.append(_on_static_response_prepare)
     app.router.add_static("/static", STATIC_DIR)
     for path, key in (("/", "index"), ("/api/meta", "meta"), ("/api/state", "state")):
         app.router.add_get(path, hs[key])
