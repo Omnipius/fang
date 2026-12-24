@@ -11,15 +11,28 @@ import numpy as np
 
 from driver.auto_calibrator_helpers import (
     apply_right_wall_ir,
+    arc_vals,
+    assign_validated_kin,
+    back_off_for_spin,
     back_off_front_wall,
+    back_off_rear_wall,
     compute_odom_scale,
+    copy_spin_fields,
+    corner_split_ready,
     finite_col,
     front_bumper_hit,
     median_clamped,
     odom_check_ready,
+    ranges_short,
     right_ir_in_range,
     rotate_ok,
+    run_fit_pts,
+    run_side_and_rear_cal,
+    run_step_continues,
+    valid_range_in,
     wait_fresh_scan,
+    wall_cands_from_run,
+    wall_rms_and_span,
 )
 from driver.dock_geometry import ols_y_of_x
 from driver.geom_utils import wrap_angle
@@ -47,8 +60,8 @@ def _segment_runs(ranges: list, min_dist_m: float, max_dist_m: float) -> list:
     runs, cur = [], []
     for d in range(min(360, len(ranges))):
         r = float(ranges[d])
-        ok = math.isfinite(r) and min_dist_m <= r <= max_dist_m
-        if ok and (not cur or abs(r - cur[-1][1]) <= 0.12):
+        ok = valid_range_in(r, min_dist_m, max_dist_m)
+        if run_step_continues(cur, r, ok):
             cur.append((d, r))
             continue
         _flush_run(runs, cur)
@@ -66,7 +79,7 @@ def _split_corners(run: list, step: int = 4, max_turn_deg: float = 22.0) -> list
     if len(run) < 16: return [run]
     pts, segs, start = [(r * math.cos(math.radians(d)), r * math.sin(math.radians(d))) for d, r in run], [], 0
     for i in range(step, len(pts) - step):
-        if _corner_turn_deg(pts, i, step) > max_turn_deg and (i - start) >= 12:
+        if corner_split_ready(pts, i, start, step, max_turn_deg, _corner_turn_deg):
             segs.append(run[start:i])
             start = i
     if len(run) - start >= 12: segs.append(run[start:])
@@ -81,16 +94,14 @@ def _wall_normal_yaw(m: float, swap: bool, mx: float, my: float) -> float:
 
 
 def _wall_line_metrics(pts: list):
-    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-    swap = (max(ys) - min(ys)) > (max(xs) - min(xs))
-    fit_pts = [(y, x) for x, y in pts] if swap else pts
+    xs, ys, swap, fit_pts = run_fit_pts(pts)
     fit = ols_y_of_x(fit_pts)
     if fit is None:
         return None
     m, b = fit
     denom = math.hypot(1.0, m)
-    rms = math.sqrt(sum((y - (m * x + b)) ** 2 for x, y in fit_pts) / len(fit_pts)) / denom
-    return m, b, denom, swap, rms, float(np.mean(xs)), float(np.mean(ys)), math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+    rms, span = wall_rms_and_span(fit_pts, m, b, denom, pts)
+    return m, b, denom, swap, rms, float(np.mean(xs)), float(np.mean(ys)), span
 
 
 def _fit_wall_run(run: list, min_width_m: float, max_rms_m: float):
@@ -107,10 +118,7 @@ def find_best_flat_wall(ranges: list, min_width_m: float = 0.65, max_rms_m: floa
         return None
     cands = []
     for run in _segment_runs(ranges, min_dist_m, max_dist_m):
-        for seg in _split_corners(run):
-            info = _fit_wall_run(seg, min_width_m, max_rms_m)
-            if info is not None:
-                cands.append(info)
+        cands.extend(wall_cands_from_run(run, _split_corners, _fit_wall_run, min_width_m, max_rms_m))
     cands.sort(key=lambda item: item["dist_m"])
     return cands[0] if cands else None
 
@@ -165,10 +173,7 @@ def validate_calibrated_kinematics(cand: dict, base: dict) -> dict:
     """Keep validated calibrated parameters within physical bounds, falling back to base otherwise."""
     out = dict(base)
     for k, v in (cand or {}).items():
-        if k in _PARAM_BOUNDS:
-            if (fv := _validated_bound_value(k, v)) is not None: out[k] = fv
-        elif k in ("lds_is_cw", "rms_residual_mm", "calibrated_at") and v is not None:
-            out[k] = v
+        assign_validated_kin(out, k, v, _PARAM_BOUNDS, _validated_bound_value)
     return out
 
 
@@ -177,16 +182,16 @@ def _ranges_to_lds_pts(ranges: list) -> list:
 
 
 def _arc_median(ranges: list, lo_deg: int, hi_deg: int):
-    if not ranges or len(ranges) < 360:
+    if ranges_short(ranges):
         return None
-    vals = [float(ranges[d % 360]) for d in range(lo_deg, hi_deg + 1) if math.isfinite(float(ranges[d % 360])) and 0.14 <= float(ranges[d % 360]) <= 5.0]
+    vals = arc_vals(ranges, lo_deg, hi_deg, 0.14, 5.0)
     return float(np.median(vals)) if vals else None
 
 
 def _arc_min(ranges: list, lo_deg: int, hi_deg: int) -> float:
-    if not ranges or len(ranges) < 360:
+    if ranges_short(ranges):
         return 0.0
-    vals = [float(ranges[d % 360]) for d in range(lo_deg, hi_deg + 1) if math.isfinite(float(ranges[d % 360])) and float(ranges[d % 360]) > 0.14]
+    vals = arc_vals(ranges, lo_deg, hi_deg, 0.140001, 1e9)
     return min(vals) if vals else 0.0
 
 
@@ -297,15 +302,8 @@ class AutoCalibrator:
     def _phase1_spin(self, driver, base: dict) -> dict:
         self._set_state("spin", "Running 13-step 360-deg spin kinematics solve")
         ranges = list(getattr(driver, "last_ranges", []) or [])
-        near = _arc_min(ranges, 0, 359)
-        if near < 0.30:
-            if _arc_min(ranges, 155, 205) < 0.35:
-                return {}
-            mv = driver.execute_move_primitive(-0.18, 0.08, stop_on_obstacle=True)
-            if not (mv or {}).get("success", False):
-                return {}
-            if hasattr(driver, "_wait_fresh_scan"):
-                driver._wait_fresh_scan(timeout=1.5)
+        if _arc_min(ranges, 0, 359) < 0.30 and not back_off_for_spin(driver, ranges, _arc_min):
+            return {}
         return self._collect_and_solve_spin(driver, base)
 
     def _advance_spin_step(self, driver, prev_th: float):
@@ -374,15 +372,14 @@ class AutoCalibrator:
             _log(driver, f"Phase 2 rear wall skipped: {exc}")
 
     def _cal_rear_wall(self, driver, world_yaw: float, cand: dict):
-        if not (driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True) or {}).get("success", False):
+        if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True)):
             return
         rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190)
         if rear_med is None or rear_med > 0.45:
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
         self._measure_rear_wall_if_touched(driver, mv, cand)
-        if _arc_min(getattr(driver, "last_ranges", []), -10, 10) >= 0.30:
-            driver.execute_move_primitive(0.18, 0.08, stop_on_obstacle=True)
+        back_off_rear_wall(driver, _arc_min)
 
     def _phase2_wall_dims(self, driver, cand: dict) -> dict:
         self._set_state("walls", "Calibrating front, right IR, and rear chassis offsets")
@@ -392,10 +389,7 @@ class AutoCalibrator:
         cur_yaw = float((getattr(driver, "amcl_pose", None) or [0.0, 0.0, 0.0])[2])
         world_yaw = wrap_angle(cur_yaw + float(wall["normal_yaw_rad"]))
         self._cal_front_wall(driver, wall, world_yaw, cand)
-        if not self._aborted(driver):
-            self._cal_right_wall(driver, world_yaw, cand)
-        if not self._aborted(driver):
-            self._cal_rear_wall(driver, world_yaw, cand)
+        run_side_and_rear_cal(self, driver, world_yaw, cand)
         return cand
 
     def _phase3_odom_check(self, driver):
@@ -417,16 +411,11 @@ class AutoCalibrator:
             cand["imu_pitch_zero_deg"], cand["imu_roll_zero_deg"] = imu
         if self._aborted(driver):
             return None, None
-        sp = self._phase1_spin(driver, cand)
-        for k in ("wheel_base_m", "laser_x_offset", "laser_y_offset", "lds_is_cw", "rms_residual_mm"):
-            if k in sp:
-                cand[k] = sp[k]
+        copy_spin_fields(cand, self._phase1_spin(driver, cand))
         if self._aborted(driver):
             return None, None
         cand = self._phase2_wall_dims(driver, cand)
-        if self._aborted(driver):
-            return None, None
-        return cand, self._phase3_odom_check(driver)
+        return (None, None) if self._aborted(driver) else (cand, self._phase3_odom_check(driver))
 
     def _apply_and_persist_cal(self, driver, cand: dict, base: dict, odom_chk) -> dict:
         cand["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

@@ -61,3 +61,85 @@ def compute_odom_scale(driver, r0: float, ox0: float, oy0: float, arc_median_fn,
     scale = scale_fn(d_odom, abs(r0 - r1)) if r1 is not None else None
     log_fn(driver, f"Phase 3 odom check: d_odom={d_odom:.3f}m r0={r0:.3f}m r1={r1} scale={scale}")
     return scale
+
+
+def valid_range_in(r: float, lo: float, hi: float) -> bool:
+    return math.isfinite(r) and lo <= r <= hi
+
+
+def run_step_continues(cur: list, r: float, ok: bool) -> bool:
+    return ok and (not cur or abs(r - cur[-1][1]) <= 0.12)
+
+
+def corner_split_ready(pts: list, i: int, start: int, step: int, max_turn_deg: float, turn_fn) -> bool:
+    return turn_fn(pts, i, step) > max_turn_deg and (i - start) >= 12
+
+
+def run_fit_pts(pts: list):
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    swap = (max(ys) - min(ys)) > (max(xs) - min(xs))
+    return xs, ys, swap, ([(y, x) for x, y in pts] if swap else pts)
+
+
+def wall_rms_and_span(fit_pts: list, m: float, b: float, denom: float, pts: list) -> tuple:
+    rms = math.sqrt(sum((y - (m * x + b)) ** 2 for x, y in fit_pts) / len(fit_pts)) / denom
+    return rms, math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+
+
+def wall_cands_from_run(run: list, split_fn, fit_fn, min_width_m: float, max_rms_m: float) -> list:
+    out = []
+    for seg in split_fn(run):
+        info = fit_fn(seg, min_width_m, max_rms_m)
+        if info is not None:
+            out.append(info)
+    return out
+
+
+def assign_validated_kin(out: dict, k: str, v, bounds: dict, bound_fn) -> None:
+    if k in bounds:
+        if (fv := bound_fn(k, v)) is not None:
+            out[k] = fv
+    elif k in ("lds_is_cw", "rms_residual_mm", "calibrated_at") and v is not None:
+        out[k] = v
+
+
+def arc_vals(ranges: list, lo_deg: int, hi_deg: int, lo_m: float, hi_m: float) -> list:
+    vals = []
+    for d in range(lo_deg, hi_deg + 1):
+        r = float(ranges[d % 360])
+        if valid_range_in(r, lo_m, hi_m):
+            vals.append(r)
+    return vals
+
+
+def ranges_short(ranges: list) -> bool:
+    return not ranges or len(ranges) < 360
+
+
+def copy_spin_fields(cand: dict, sp: dict) -> None:
+    for k in ("wheel_base_m", "laser_x_offset", "laser_y_offset", "lds_is_cw", "rms_residual_mm"):
+        if k in sp:
+            cand[k] = sp[k]
+
+
+def back_off_for_spin(driver, ranges: list, arc_min_fn) -> bool:
+    if arc_min_fn(ranges, 155, 205) < 0.35:
+        return False
+    mv = driver.execute_move_primitive(-0.18, 0.08, stop_on_obstacle=True)
+    if not (mv or {}).get("success", False):
+        return False
+    wait_fresh_scan(driver, timeout=1.5)
+    return True
+
+
+def back_off_rear_wall(driver, arc_min_fn) -> None:
+    if arc_min_fn(getattr(driver, "last_ranges", []), -10, 10) >= 0.30:
+        driver.execute_move_primitive(0.18, 0.08, stop_on_obstacle=True)
+
+
+def run_side_and_rear_cal(cal, driver, world_yaw: float, cand: dict) -> None:
+    if not cal._aborted(driver):
+        cal._cal_right_wall(driver, world_yaw, cand)
+    if not cal._aborted(driver):
+        cal._cal_rear_wall(driver, world_yaw, cand)
+

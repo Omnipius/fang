@@ -3,6 +3,20 @@
 """Cardinal wall-bow and monotone corner-staircase straightening with multi-pane door protection."""
 
 
+from poly_straighten_helpers import (
+    clean_if_shorter,
+    filter_dropped,
+    flatten_notch_at,
+    flatten_pane_group,
+    hook_hit_at,
+    init_wall_run_seg,
+    jogs_all_same_sign,
+    run_interior_skip,
+    wall_run_step_axes,
+    weighted_inlier_ratio,
+)
+
+
 def _step_axes_ok(ja, jb, pb, ax: str, jog_ax: str, edge_axis_fn) -> bool:
     return edge_axis_fn(ja, jb) == jog_ax and edge_axis_fn(jb, pb) == ax
 
@@ -31,7 +45,7 @@ def _is_run_interior(p: list, i: int, ax: str, max_step: float, arc_flags: list,
     """True when edge i is preceded by a compatible jog+parallel edge in the same wall run."""
     n, (along, perp) = len(p), (0, 1) if ax == "H" else (1, 0)
     je, pe = (i - 1) % n, (i - 2) % n
-    if arc_flags[je] or arc_flags[pe] or not _run_prev_axes_ok(p, pe, je, ax, "V" if ax == "H" else "H", edge_axis_fn):
+    if run_interior_skip(p, je, pe, ax, arc_flags, _run_prev_axes_ok, edge_axis_fn):
         return False
     return _edge_dir(p, i, along) == _edge_dir(p, pe, along) and abs(p[(je + 1) % n][perp] - p[je][perp]) <= max_step
 
@@ -72,10 +86,10 @@ def _next_wall_seg(p, idx, ax, jog_ax, dir0, max_step, arc_flags, res, edge_axis
 
 
 def _collect_wall_run(p: list, start: int, ax: str, res: float, arc_flags: list, edge_axis_fn) -> list:
-    n, (along, perp), jog_ax = len(p), (0, 1) if ax == "H" else (1, 0), "V" if ax == "H" else "H"
-    a0, b0, max_step = p[start % n], p[(start + 1) % n], max(2.0, 0.045 / res)
-    dir0, idx = (1 if b0[along] >= a0[along] else -1), start + 1
-    segs = [(start % n, (start + 1) % n, abs(b0[along] - a0[along]), 0.5 * (a0[perp] + b0[perp]), 0.0)]
+    n = len(p)
+    along, perp, jog_ax = wall_run_step_axes(ax)
+    first_seg, dir0 = init_wall_run_seg(p, start, along, perp)
+    max_step, idx, segs = max(2.0, 0.045 / res), start + 1, [first_seg]
     while len(segs) * 2 < n and (nxt := _next_wall_seg(p, idx, ax, jog_ax, dir0, max_step, arc_flags, res, edge_axis_fn)) is not None:
         segs.append(nxt)
         idx += 2
@@ -95,7 +109,7 @@ def _weighted_median_perp(segs: list):
 
 def _is_strict_monotone(segs: list) -> bool:
     jogs = [s[4] for s in segs[1:] if abs(s[4]) > 0.1]
-    return bool(jogs) and (all(j > 0 for j in jogs) or all(j < 0 for j in jogs))
+    return bool(jogs) and jogs_all_same_sign(jogs)
 
 
 def _mono_long_ok(segs: list, longest, res: float, total_len: float) -> bool:
@@ -105,7 +119,7 @@ def _pick_straight_target(segs: list, res: float):
     total_len, longest = sum(s[2] for s in segs), max(segs, key=lambda s: s[2])
     if _is_strict_monotone(segs) and _mono_long_ok(segs, longest, res, total_len): return longest[3]
     med, tol = _weighted_median_perp(segs), max(2.5, 0.05 / res)
-    return med if (sum(s[2] for s in segs if abs(s[3] - med) <= tol) / max(1e-6, total_len)) >= 0.80 else None
+    return med if weighted_inlier_ratio(segs, med, tol, total_len) >= 0.80 else None
 
 
 def _count_distinct_levels(levels: list, pane_step: float) -> int:
@@ -189,34 +203,19 @@ def _flatten_short_notches(p: list, segs: list, ax: str, res: float) -> bool:
     max_step = max(2.2, 0.045 / res)
     perp = 1 if ax == "H" else 0
     for k in range(1, len(segs) - 1):
-        ia, ib, seg_len, pv, _ = segs[k]
-        if seg_len > max_len:
-            continue
-        p_prev, p_next = segs[k - 1][3], segs[k + 1][3]
-        if (pv - p_prev) * (pv - p_next) <= 0:
-            continue
-        d_prev, d_next = abs(pv - p_prev), abs(pv - p_next)
-        if min(d_prev, d_next) <= max_step:
-            p[ia][perp] = p[ib][perp] = p_prev if d_prev <= d_next else p_next
+        if flatten_notch_at(p, segs, k, perp, max_len, max_step):
             return True
     return False
 
 
 def _flatten_stepped_panes(p: list, segs: list, ax: str, res: float) -> bool:
     """Flatten 1-2 px micro-notches inside each panel of a stepped multi-pane door."""
-    pane_step = _pane_step(res)
     min_pane_len = max(10.0, 0.48 / res)
-    groups = _group_pane_clusters(segs, pane_step)
     perp = 1 if ax == "H" else 0
     changed = False
-    for grp in groups:
-        if sum(s[2] for s in grp) < min_pane_len:
-            continue
-        target = _weighted_median_perp(grp)
-        for ia, ib, _, pv, _ in grp:
-            if abs(pv - target) > 0.05:
-                p[ia][perp] = p[ib][perp] = target
-                changed = True
+    for grp in _group_pane_clusters(segs, _pane_step(res)):
+        if sum(s[2] for s in grp) >= min_pane_len:
+            changed = flatten_pane_group(p, grp, perp, _weighted_median_perp(grp)) or changed
     return changed
 
 
@@ -233,7 +232,7 @@ def _find_hook_end(out: list, i: int, ax: str, max_hook: float, max_dep: float, 
     base_p = b[perp]
     for steps in range(12):
         if j == i or _hook_step_oob(out[j], b, along, perp, base_p, max_hook, max_dep): return None
-        if steps >= 2 and _hook_aligned_next(out[j], out[(j + 1) % n], ax, along, perp, base_p, dir0, edge_axis_fn): return steps, j, base_p
+        if hook_hit_at(out, j, steps, ax, along, perp, base_p, dir0, edge_axis_fn, _hook_aligned_next): return steps, j, base_p
         j = (j + 1) % n
     return None
 
@@ -275,16 +274,13 @@ def _maybe_collapse_hook_at(out: list, i: int, drop: set, min_lead: float, max_h
 
 def _collapse_micro_hooks(p: list, res: float, edge_axis_fn) -> list:
     """Remove tiny <= 8 cm back-and-forth glass-reflection hooks on long cardinal walls."""
-    max_hook = max(3.0, 0.085 / res)
-    max_dep = max(3.0, 0.065 / res)
-    min_lead = max(10.0, 0.40 / res)
     if len(p) < 8:
         return p
-    out = [list(pt) for pt in p]
-    drop = set()
+    max_hook, max_dep, min_lead = max(3.0, 0.085 / res), max(3.0, 0.065 / res), max(10.0, 0.40 / res)
+    out, drop = [list(pt) for pt in p], set()
     for i in range(len(out)):
         _maybe_collapse_hook_at(out, i, drop, min_lead, max_hook, max_dep, edge_axis_fn)
-    return [pt for idx, pt in enumerate(out) if idx not in drop] if drop else p
+    return filter_dropped(p, out, drop)
 
 
 def _bevel_axes_ok(a, b, c, d, e, edge_axis_fn):
@@ -312,17 +308,21 @@ def _bevel_match(a, b, c, d, e, max_step: float, min_wall: float, edge_axis_fn):
     return [d[0], b[1]] if ax1 == "H" else [b[0], d[1]]
 
 
+def _bevel_drop_pt(cur: list, i: int, pt: list, clean_collinear_fn) -> list:
+    n = len(cur)
+    cur[i] = pt
+    drop = {(i + 1) % n, (i + 2) % n}
+    return clean_collinear_fn([q for idx, q in enumerate(cur) if idx not in drop])
+
+
 def _bevel_pass(cur: list, res: float, arc_flags: list, max_step: float, min_wall: float, edge_axis_fn, clean_collinear_fn):
     n = len(cur)
     for i in range(n):
         if any(arc_flags[(i + d) % n] for d in range(-1, 3)):
             continue
         pt = _bevel_match(cur[(i - 1) % n], cur[i], cur[(i + 1) % n], cur[(i + 2) % n], cur[(i + 3) % n], max_step, min_wall, edge_axis_fn)
-        if pt is None:
-            continue
-        cur[i] = pt
-        drop = {(i + 1) % n, (i + 2) % n}
-        return clean_collinear_fn([q for idx, q in enumerate(cur) if idx not in drop]), True
+        if pt is not None:
+            return _bevel_drop_pt(cur, i, pt, clean_collinear_fn), True
     return cur, False
 
 
@@ -472,14 +472,11 @@ def straighten_cardinal_wall_runs(p_in: list, resolution: float, edge_axis_fn, a
         return p_in
     p = clean_collinear_fn([list(pt) for pt in p_in])
     for _hook_round in range(6):
-        hooked = _collapse_micro_hooks(p, res, edge_axis_fn)
-        if len(hooked) < len(p):
-            p = clean_collinear_fn(hooked)
+        p, _ = clean_if_shorter(p, _collapse_micro_hooks(p, res, edge_axis_fn), clean_collinear_fn)
         p = _run_straighten_loop(p, res, edge_axis_fn, arc_edge_fn, clean_collinear_fn)
-        hooked2 = _collapse_micro_hooks(p, res, edge_axis_fn)
-        if len(hooked2) >= len(p):
+        p, shrunk = clean_if_shorter(p, _collapse_micro_hooks(p, res, edge_axis_fn), clean_collinear_fn)
+        if not shrunk:
             break
-        p = clean_collinear_fn(hooked2)
     p = _square_corner_bevels(p, res, arc_edge_fn, edge_axis_fn, clean_collinear_fn)
     p = _align_walls_across_bumpouts(p, res, arc_edge_fn, edge_axis_fn, clean_collinear_fn)
     return _run_straighten_loop(p, res, edge_axis_fn, arc_edge_fn, clean_collinear_fn)

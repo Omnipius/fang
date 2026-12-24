@@ -8,6 +8,20 @@ import math
 import numpy as np
 
 from grid_ops import cells_for_m
+from planner.cell_order_helpers import (
+    block_endpoint_cells,
+    corridor_slice_bounds,
+    corridor_span_ok,
+    eval_pocket_split,
+    hk_seq_result,
+    pocket_bridge_cost,
+    pocket_exit_cost,
+    run_endpoints_key,
+    seed_floop_dp,
+    single_block_best,
+    step_cell_seq_run,
+    store_block_variant,
+)
 from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _route_on_mask
 
 
@@ -54,17 +68,11 @@ def _pick_closest_rev(prev_end: tuple, pts: tuple, cur_rev: bool, hyst_cells: fl
 def build_cell_seq(cell: list, rev_order: bool, init_rev: bool, res: float) -> tuple:
     """Order runs inside one boustrophedon cell using closest-endpoint orientation with hysteresis."""
     seq = list(reversed(cell)) if rev_order else list(cell)
-    runs, intra = [], 0.0
+    runs, intra, cur_rev = [], 0.0, init_rev
     hyst = 0.15 / max(0.01, float(res))
-    cur_rev = init_rev
-    for ri, run in enumerate(seq):
-        pts = tuple(run.get("pts") or (run["p0"], run["p1"]))
-        if ri > 0:
-            cur_rev = _pick_closest_rev(runs[-1][-1], pts, cur_rev, hyst)
-        pts_ord = tuple(reversed(pts)) if cur_rev else pts
-        if ri > 0:
-            intra += math.hypot(pts_ord[0][0] - runs[-1][-1][0], pts_ord[0][1] - runs[-1][-1][1])
-        runs.append(pts_ord)
+    for run in seq:
+        cur_rev, gap = step_cell_seq_run(runs, run, cur_rev, hyst, _pick_closest_rev)
+        intra += gap
     return runs, intra
 
 
@@ -83,13 +91,8 @@ def cell_variants(cell: list, res: float) -> list:
 def _dedup_single_block(bv: list, safe_nav: np.ndarray) -> list:
     dedup = {}
     for runs in bv:
-        if not runs:
-            continue
-        intra = sum(_routed_jump_cells(safe_nav, runs[k][-1], runs[k + 1][0]) for k in range(len(runs) - 1))
-        rlen = sum(_run_len_cells(r) for r in runs)
-        key = (round(runs[0][0][0], 1), round(runs[0][0][1], 1), round(runs[-1][-1][0], 1), round(runs[-1][-1][1], 1))
-        if key not in dedup or intra < dedup[key][1]:
-            dedup[key] = (runs, intra, rlen)
+        if runs:
+            store_block_variant(dedup, runs, safe_nav, _routed_jump_cells, _run_len_cells)
     return list(dedup.values())
 
 
@@ -98,11 +101,7 @@ def _dedup_block_variants(block_variants: list, safe_nav: np.ndarray) -> list:
 
 
 def _block_targets(clean_bv: list, safe_nav: np.ndarray):
-    h, w = safe_nav.shape
-    pts = {
-        (min(h - 1, max(0, int(round(p[0])))), min(w - 1, max(0, int(round(p[1])))))
-        for vl in clean_bv for runs, _, _ in vl for p in (runs[0][0], runs[-1][-1])
-    }
+    pts = block_endpoint_cells(clean_bv, safe_nav.shape[0], safe_nav.shape[1])
     return {p for p in pts if safe_nav[p]} or None
 
 
@@ -133,13 +132,17 @@ def _hk_exit_table(clean_bv: list, dm_e, h: int, w: int, exit_rc) -> list:
     return [[_ep_dist(dm_e, h, w, v[0][-1][-1], exit_rc) for v in clean_bv[i]] for i in range(len(clean_bv))]
 
 
+def _hk_start_dists(clean_bv: list, dm_s, h: int, w: int, start_rc: tuple) -> list:
+    return [[_ep_dist(dm_s, h, w, v[0][0][0], start_rc) for v in clean_bv[i]] for i in range(len(clean_bv))]
+
+
 def _hk_multi_tables(clean_bv: list, safe_nav: np.ndarray, start_rc: tuple, exit_rc, roi: tuple, res: float) -> tuple:
-    h, w, m = safe_nav.shape[0], safe_nav.shape[1], len(clean_bv)
+    h, w = safe_nav.shape
     raw_t = _block_targets(clean_bv, safe_nav)
     dm_s = _sub_dmap(safe_nav, start_rc, roi, raw_t, res=res)
     targets = {p for p in raw_t if math.isfinite(float(dm_s[p]))} if raw_t else None
     dm_e = _sub_dmap(safe_nav, exit_rc, roi, targets, res=res) if exit_rc is not None else None
-    d_st = [[_ep_dist(dm_s, h, w, v[0][0][0], start_rc) for v in clean_bv[i]] for i in range(m)]
+    d_st = _hk_start_dists(clean_bv, dm_s, h, w, start_rc)
     d_ex = _hk_exit_table(clean_bv, dm_e, h, w, exit_rc)
     cache = {(int(round(start_rc[0])), int(round(start_rc[1]))): dm_s}
     return d_st, d_ex, _hk_pair_dists(clean_bv, safe_nav, cache, roi, targets, res)
@@ -246,16 +249,9 @@ def order_blocks_hk_multi(block_variants: list, safe_nav: np.ndarray, start_rc: 
         return _greedy_multi_blocks(clean_bv, safe_nav, start_rc, exit_rc, roi, res)
     d_st, d_ex, d_pair = _hk_multi_tables(clean_bv, safe_nav, start_rc, exit_rc, roi, res)
     if m == 1:
-        vi = min(range(len(clean_bv[0])), key=lambda k: d_st[0][k] + d_ex[0][k] + clean_bv[0][k][1])
-        runs, intra, rlen = clean_bv[0][vi]
-        return runs, (rlen + intra) * res, intra, d_st[0][vi], d_ex[0][vi]
+        return single_block_best(clean_bv[0], d_st[0], d_ex[0], res)
     seq, best_dp = _solve_hk_multi_dp(clean_bv, d_st, d_ex, d_pair)
-    all_runs = [r for ci, cv in seq for r in clean_bv[ci][cv][0]]
-    run_cells = sum(clean_bv[ci][cv][2] for ci, cv in seq)
-    fi, fv = seq[0]
-    best_i, best_v = seq[-1]
-    jump_cells = max(0.0, best_dp - d_st[fi][fv])
-    return all_runs, (run_cells + jump_cells) * res, jump_cells, d_st[fi][fv], d_ex[best_i][best_v]
+    return hk_seq_result(clean_bv, seq, best_dp, d_st, d_ex, res)
 
 
 def order_boustrophedon_cells_opt(done_cells: list, safe_nav: np.ndarray, start_rc: tuple, roi: tuple, res: float = 0.05, exit_rc=None) -> tuple:
@@ -274,20 +270,13 @@ def order_boustrophedon_cells_opt(done_cells: list, safe_nav: np.ndarray, start_
 def corridor_odd_v_vals(cleanable: np.ndarray, ux: float, uy: float, vx: float, vy: float, v_proj: np.ndarray, u_proj: np.ndarray, res: float):
     """Return 3 evenly spaced lanes for a long narrow corridor (0.22-0.55 m median width) to fix parity."""
     r_f = max(0.01, float(res))
-    if (float(u_proj.max()) - float(u_proj.min())) * r_f < 2.0 or (float(v_proj.max()) - float(v_proj.min())) * r_f > 0.72:
+    if not corridor_span_ok(u_proj, v_proj, r_f):
         return None
-    u_int = np.rint(u_proj).astype(int)
-    lo, hi = [], []
-    for u_val in np.unique(u_int)[::3]:
-        vs = v_proj[u_int == u_val]
-        if len(vs) >= 3:
-            lo.append(float(vs.min()))
-            hi.append(float(vs.max()))
+    lo, hi = corridor_slice_bounds(v_proj, np.rint(u_proj).astype(int))
     if len(lo) < 10:
         return None
     med_lo, med_hi = float(np.median(lo)), float(np.median(hi))
-    med_w = (med_hi - med_lo) * r_f
-    if not (0.22 <= med_w <= 0.55):
+    if not (0.22 <= (med_hi - med_lo) * r_f <= 0.55):
         return None
     inset = min(0.22 * (med_hi - med_lo), 0.06 / r_f)
     va, vb = med_lo + inset, med_hi - inset
@@ -322,9 +311,7 @@ def _eval_pocket_option(pref_end, cand, suf: list, base_total: float, jdist, exi
 def _pocket_base_cost(prefix: list, raw_suffix: list, jdist, exit_rc, start_rc=None) -> tuple:
     pref_end = prefix[-1][-1] if prefix else start_rc
     base_tail = sum(jdist(raw_suffix[k][-1], raw_suffix[k + 1][0]) for k in range(len(raw_suffix) - 1))
-    base_bridge = jdist(pref_end, raw_suffix[0][0]) if (pref_end is not None and raw_suffix) else 0.0
-    base_exit = jdist((raw_suffix[-1] if raw_suffix else prefix[-1])[-1], exit_rc) if exit_rc is not None else 0.0
-    return pref_end, base_bridge + base_tail + base_exit
+    return pref_end, pocket_bridge_cost(pref_end, raw_suffix, jdist) + base_tail + pocket_exit_cost(prefix, raw_suffix, exit_rc, jdist)
 
 
 def _best_pocket_insertion(out: list, pk: tuple, jdist, hyst: float, exit_rc=None, start_rc=None) -> list:
@@ -332,12 +319,9 @@ def _best_pocket_insertion(out: list, pk: tuple, jdist, hyst: float, exit_rc=Non
     for idx in range(len(out) + 1):
         prefix, raw_suffix = out[:idx], out[idx:]
         pref_end, base_total = _pocket_base_cost(prefix, raw_suffix, jdist, exit_rc, start_rc=start_rc)
-        for cand in (pk, tuple(reversed(pk))):
-            suf_opts = [raw_suffix, _reorient_suffix(raw_suffix, cand[-1], hyst)] if raw_suffix else [raw_suffix]
-            for suf in suf_opts:
-                cost = _eval_pocket_option(pref_end, cand, suf, base_total, jdist, exit_rc)
-                if cost < best_cost - 1e-3:
-                    best_cost, best_seq = cost, prefix + [cand] + suf
+        cost, seq = eval_pocket_split(prefix, raw_suffix, pk, pref_end, base_total, jdist, hyst, exit_rc, _reorient_suffix, _eval_pocket_option)
+        if cost < best_cost - 1e-3:
+            best_cost, best_seq = cost, seq
     return best_seq if best_seq is not None else (out + [pk])
 
 
@@ -437,8 +421,7 @@ def _init_floop_dp(loop_cands: list, dm_st, cur_rc: tuple, h: int, w: int, dist_
     dp = [[[(1e18, 1e18)] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
     par = [[[None] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
     idxs = _all_dp_indices([len(c[1]) for c in loop_cands])
-    for i, vi in idxs:
-        dp[1 << i][i][vi] = (dist_fn(dm_st, loop_cands[i][1][vi][2], cur_rc, h, w), 0.0)
+    seed_floop_dp(dp, idxs, loop_cands, dm_st, cur_rc, h, w, dist_fn)
     return dp, par, idxs, size
 
 
