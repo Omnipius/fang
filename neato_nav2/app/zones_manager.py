@@ -58,21 +58,26 @@ class ZonesManager:
             "room_labels": [],
         }
 
+    def _try_load_existing(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except Exception:
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        loaded.setdefault("cleaning_zones", copy.deepcopy(DEFAULT_CLEANING_ZONES))
+        loaded.setdefault("keepout_zones", [])
+        loaded.setdefault("brush_off_zones", [])
+        # Leave absent room_dividers unset until recompute_rooms runs legacy migration
+        loaded.setdefault("room_labels", [])
+        return loaded
+
     def _load_or_init(self) -> dict:
         with self.lock:
-            if os.path.exists(self.path):
-                try:
-                    with open(self.path, "r", encoding="utf-8") as f:
-                        loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        loaded.setdefault("cleaning_zones", copy.deepcopy(DEFAULT_CLEANING_ZONES))
-                        loaded.setdefault("keepout_zones", [])
-                        loaded.setdefault("brush_off_zones", [])
-                        # Leave absent room_dividers unset until recompute_rooms runs legacy migration
-                        loaded.setdefault("room_labels", [])
-                        return loaded
-                except Exception:
-                    pass
+            loaded = self._try_load_existing() if os.path.exists(self.path) else None
+            if loaded is not None:
+                return loaded
             data = self._default_data()
             self._save_locked(data)
             return data
@@ -112,44 +117,60 @@ class ZonesManager:
             raise ValueError("Polygon must have at least 3 [x, y] vertices")
         return [self._parse_poly_vertex(pt) for pt in poly]
 
+    @staticmethod
+    def _parse_divider_pt(pt) -> list:
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            raise ValueError("Each divider vertex must be [x, y]")
+        return [round(float(pt[0]), 3), round(float(pt[1]), 3)]
+
     def _clean_divider_points(self, points) -> list:
         if not isinstance(points, list) or len(points) < 2:
             raise ValueError("Divider must have at least 2 [x, y] points")
-        cleaned = []
-        for pt in points:
-            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-                raise ValueError("Each divider vertex must be [x, y]")
-            cleaned.append([round(float(pt[0]), 3), round(float(pt[1]), 3)])
-        return cleaned
+        return [self._parse_divider_pt(pt) for pt in points]
+
+    @staticmethod
+    def _find_idx_by_id(entries: list, item_id: str) -> int:
+        return next((i for i, z in enumerate(entries) if z["id"] == item_id), -1)
+
+    def _replace_zone_by_id(self, existing: list, zid: str, entry: dict):
+        idx = self._find_idx_by_id(existing, zid)
+        if idx < 0:
+            return None
+        existing[idx] = entry
+        self._save_locked()
+        return copy.deepcopy(entry)
+
+    def _build_poly_zone_entry(self, default_name: str, slug_fb: str, zone: dict, existing: list) -> tuple:
+        name = (zone.get("name") or default_name).strip()
+        raw_id = (zone.get("id") or "").strip()
+        zid = raw_id or self._unique_id(_slugify(name, slug_fb), {z["id"] for z in existing})
+        return raw_id, {"id": zid, "name": name, "enabled": bool(zone.get("enabled", True)), "polygon": self._clean_polygon(zone.get("polygon"))}
 
     def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict) -> dict:
         with self.lock:
-            name = (zone.get("name") or default_name).strip()
-            poly = self._clean_polygon(zone.get("polygon"))
-            enabled = bool(zone.get("enabled", True))
-            zid = (zone.get("id") or "").strip()
             existing = self.data.setdefault(key, [])
-            if zid:
-                for i, z in enumerate(existing):
-                    if z["id"] == zid:
-                        existing[i] = {"id": zid, "name": name, "enabled": enabled, "polygon": poly}
-                        self._save_locked()
-                        return copy.deepcopy(existing[i])
-            else:
-                zid = self._unique_id(_slugify(name, slug_fb), {z["id"] for z in existing})
-            created = {"id": zid, "name": name, "enabled": enabled, "polygon": poly}
-            existing.append(created)
+            raw_id, entry = self._build_poly_zone_entry(default_name, slug_fb, zone, existing)
+            replaced = self._replace_zone_by_id(existing, entry["id"], entry) if raw_id else None
+            if replaced is not None:
+                return replaced
+            existing.append(entry)
             self._save_locked()
-            return copy.deepcopy(created)
+            return copy.deepcopy(entry)
+
+    def _toggle_poly_locked(self, key: str, zone_id: str, enabled):
+        z = self._find_by_id(self.data.setdefault(key, []), zone_id)
+        if z is None:
+            return None
+        z["enabled"] = (not z.get("enabled", True)) if enabled is None else bool(enabled)
+        self._save_locked()
+        return copy.deepcopy(z)
 
     def _toggle_poly_zone(self, key: str, label: str, zone_id: str, enabled=None) -> dict:
         with self.lock:
-            for z in self.data.setdefault(key, []):
-                if z["id"] == zone_id:
-                    z["enabled"] = (not z.get("enabled", True)) if enabled is None else bool(enabled)
-                    self._save_locked()
-                    return copy.deepcopy(z)
-        raise KeyError(f"{label} '{zone_id}' not found")
+            toggled = self._toggle_poly_locked(key, zone_id, enabled)
+        if toggled is None:
+            raise KeyError(f"{label} '{zone_id}' not found")
+        return toggled
 
     def _delete_poly_zone(self, key: str, zone_id: str) -> bool:
         with self.lock:
@@ -180,22 +201,22 @@ class ZonesManager:
         return self._delete_poly_zone("brush_off_zones", zone_id)
 
     def _replace_cleaning_zone_locked(self, existing: list, zid: str, entry: dict):
-        for i, z in enumerate(existing):
-            if z["id"] == zid:
-                existing[i] = entry
-                self._save_locked()
-                return copy.deepcopy(entry)
-        return None
+        return self._replace_zone_by_id(existing, zid, entry)
+
+    def _resolve_cleaning_zone_id(self, zone: dict, name: str, existing: list) -> str:
+        raw_id = (zone.get("id") or "").strip()
+        return raw_id or self._unique_id(_slugify(name, "zone"), {z["id"] for z in existing})
+
+    def _new_cleaning_zone_entry(self, zone: dict, existing: list) -> dict:
+        name = (zone.get("name") or "Zone").strip()
+        color = zone.get("color") or ROOM_PALETTE[len(existing) % len(ROOM_PALETTE)]
+        return {"id": self._resolve_cleaning_zone_id(zone, name, existing), "name": name, "color": color, "polygon": self._clean_polygon(zone.get("polygon"))}
 
     def upsert_cleaning_zone(self, zone: dict) -> dict:
         with self.lock:
-            name = (zone.get("name") or "Zone").strip()
-            poly = self._clean_polygon(zone.get("polygon"))
             existing = self.data["cleaning_zones"]
-            color = zone.get("color") or ROOM_PALETTE[len(existing) % len(ROOM_PALETTE)]
-            zid = (zone.get("id") or "").strip() or self._unique_id(_slugify(name, "zone"), {z["id"] for z in existing})
-            entry = {"id": zid, "name": name, "color": color, "polygon": poly}
-            replaced = self._replace_cleaning_zone_locked(existing, zid, entry)
+            entry = self._new_cleaning_zone_entry(zone, existing)
+            replaced = self._replace_cleaning_zone_locked(existing, entry["id"], entry)
             if replaced is not None:
                 return replaced
             existing.append(entry)
@@ -266,19 +287,19 @@ class ZonesManager:
 
     @staticmethod
     def _find_by_id(entries: list, item_id: str):
-        for entry in entries:
-            if entry.get("id") == item_id:
-                return entry
-        return None
+        return next((entry for entry in entries if entry.get("id") == item_id), None)
 
     @staticmethod
-    def _default_room_anchor(target: dict) -> list:
+    def _poly_centroid(poly: list) -> list:
+        n = len(poly)
+        return [round(sum(p[0] for p in poly) / n, 3), round(sum(p[1] for p in poly) / n, 3)]
+
+    @classmethod
+    def _default_room_anchor(cls, target: dict) -> list:
         if target.get("label_xy"):
             return target["label_xy"]
         poly = target.get("polygon") or []
-        if not poly:
-            return [0.0, 0.0]
-        return [round(sum(p[0] for p in poly) / len(poly), 3), round(sum(p[1] for p in poly) / len(poly), 3)]
+        return cls._poly_centroid(poly) if poly else [0.0, 0.0]
 
     def _sync_renamed_label(self, room_id: str, new_id: str, clean_name: str, color: str, target: dict):
         labels = self.data.setdefault("room_labels", [])
@@ -287,27 +308,39 @@ class ZonesManager:
             self._apply_rename_entry(lbl, new_id, clean_name, color)
             return
         labels.append({
-            "id": new_id,
-            "name": clean_name,
+            "id": new_id, "name": clean_name,
             "color": target.get("color") or ROOM_PALETTE[0],
             "anchor": self._default_room_anchor(target),
         })
+
+    def _rename_room_locked(self, room_id: str, clean_name: str, color: str) -> dict:
+        zones_list = self.data.get("cleaning_zones") or []
+        other_ids = {z["id"] for z in zones_list if z["id"] != room_id}
+        target = self._find_by_id(zones_list, room_id)
+        if target is None:
+            raise KeyError(f"Room '{room_id}' not found")
+        new_id = self._unique_id(_slugify(clean_name, "room"), other_ids)
+        self._apply_rename_entry(target, new_id, clean_name, color)
+        self._sync_renamed_label(room_id, new_id, clean_name, color, target)
+        self._save_locked()
+        return copy.deepcopy(target)
 
     def rename_room(self, room_id: str, new_name: str, color: str = None) -> dict:
         clean_name = (new_name or "").strip()
         if not clean_name:
             raise ValueError("Room name cannot be empty")
         with self.lock:
-            zones_list = self.data.get("cleaning_zones") or []
-            other_ids = {z["id"] for z in zones_list if z["id"] != room_id}
-            new_id = self._unique_id(_slugify(clean_name, "room"), other_ids)
-            target = self._find_by_id(zones_list, room_id)
-            if target is None:
-                raise KeyError(f"Room '{room_id}' not found")
-            self._apply_rename_entry(target, new_id, clean_name, color)
-            self._sync_renamed_label(room_id, new_id, clean_name, color, target)
-            self._save_locked()
-            return copy.deepcopy(target)
+            return self._rename_room_locked(room_id, clean_name, color)
+
+    @staticmethod
+    def _draw_keepout_poly(draw, z: dict, h: int, res: float, ox: float, oy: float) -> int:
+        if not z.get("enabled", True):
+            return 0
+        pts = [(int(round((float(wx) - ox) / res)), h - 1 - int(round((float(wy) - oy) / res))) for wx, wy in z["polygon"]]
+        if len(pts) < 3:
+            return 0
+        draw.polygon(pts, fill=0, outline=0)
+        return 1
 
     def compile_keepout_mask(
         self,
@@ -317,41 +350,20 @@ class ZonesManager:
     ) -> dict:
         """Rasterize enabled keep-out polygons into a trinary Nav2 KeepoutFilter PGM/YAML."""
         with self.lock:
-            w = int(meta["width"])
-            h = int(meta["height"])
-            res = float(meta["resolution"])
+            w, h, res = int(meta["width"]), int(meta["height"]), float(meta["resolution"])
             ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
-
             img = Image.new("L", (w, h), 254)
             draw = ImageDraw.Draw(img)
-            enabled_count = 0
-            for z in self.data["keepout_zones"]:
-                if not z.get("enabled", True):
-                    continue
-                pts = []
-                for wx, wy in z["polygon"]:
-                    c = int(round((float(wx) - ox) / res))
-                    r = h - 1 - int(round((float(wy) - oy) / res))
-                    pts.append((c, r))
-                if len(pts) >= 3:
-                    draw.polygon(pts, fill=0, outline=0)
-                    enabled_count += 1
-
+            enabled_count = sum(self._draw_keepout_poly(draw, z, h, res, ox, oy) for z in self.data["keepout_zones"])
             parent = os.path.dirname(pgm_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
             tmp_pgm = f"{pgm_path}.tmp.{os.getpid()}.{threading.get_ident()}.pgm"
             img.save(tmp_pgm, format="PPM")
             os.replace(tmp_pgm, pgm_path)
-
             yaml_text = (
-                f"image: {os.path.basename(pgm_path)}\n"
-                f"mode: trinary\n"
-                f"resolution: {res}\n"
-                f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\n"
-                f"negate: 0\n"
-                f"occupied_thresh: 0.65\n"
-                f"free_thresh: 0.196\n"
+                f"image: {os.path.basename(pgm_path)}\nmode: trinary\nresolution: {res}\n"
+                f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
             )
             _atomic_write_text(yaml_path, yaml_text)
             return {"enabled_keepouts": enabled_count, "pgm_path": pgm_path, "yaml_path": yaml_path}

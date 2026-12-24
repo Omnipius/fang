@@ -6,18 +6,22 @@ import math
 import time
 
 
+def _ray_crosses_edge(x: float, y: float, xi: float, yi: float, xj: float, yj: float) -> bool:
+    if (yi > y) == (yj > y):
+        return False
+    return x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi
+
+
+def _count_poly_crossings(x: float, y: float, poly: list) -> int:
+    n = len(poly)
+    pairs = ((poly[i], poly[(i - 1) % n]) for i in range(n))
+    return sum(1 for a, b in pairs if _ray_crosses_edge(x, y, float(a[0]), float(a[1]), float(b[0]), float(b[1])))
+
+
 def _point_in_poly(x: float, y: float, poly: list) -> bool:
     if not poly or len(poly) < 3:
         return False
-    inside = False
-    j = len(poly) - 1
-    for i in range(len(poly)):
-        xi, yi = float(poly[i][0]), float(poly[i][1])
-        xj, yj = float(poly[j][0]), float(poly[j][1])
-        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi):
-            inside = not inside
-        j = i
-    return inside
+    return bool(_count_poly_crossings(x, y, poly) % 2)
 
 
 def _dist_point_to_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
@@ -29,18 +33,17 @@ def _dist_point_to_seg(px: float, py: float, x1: float, y1: float, x2: float, y2
     return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
+def _poly_edge_near(x: float, y: float, poly: list, pad_m: float) -> bool:
+    n = len(poly)
+    return any(_dist_point_to_seg(x, y, float(poly[i][0]), float(poly[i][1]), float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])) <= pad_m for i in range(n))
+
+
 def _point_near_poly(x: float, y: float, poly: list, pad_m: float) -> bool:
     if _point_in_poly(x, y, poly):
         return True
     if pad_m <= 0.0 or not poly or len(poly) < 3:
         return False
-    n = len(poly)
-    for i in range(n):
-        x1, y1 = float(poly[i][0]), float(poly[i][1])
-        x2, y2 = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
-        if _dist_point_to_seg(x, y, x1, y1, x2, y2) <= pad_m:
-            return True
-    return False
+    return _poly_edge_near(x, y, poly, pad_m)
 
 
 def _brush_sample_points(pose) -> list:
@@ -71,37 +74,57 @@ def brush_in_brush_off_zones(pose, zones: list, pad_m: float = 0.08) -> bool:
     return any(_zone_matches_pts(z, pts, pad_m) for z in zones)
 
 
-def _get_brush_off_zones(runner) -> list:
-    zm = getattr(getattr(runner, "mgr", None), "zones_mgr", None)
-    if zm is None or not hasattr(zm, "get_all"):
-        return []
+def _read_zones_dict(zm) -> list:
     try:
         return list((zm.get_all() or {}).get("brush_off_zones") or [])
     except Exception:
         return []
 
 
+def _get_brush_off_zones(runner) -> list:
+    zm = getattr(getattr(runner, "mgr", None), "zones_mgr", None)
+    return _read_zones_dict(zm) if (zm is not None and hasattr(zm, "get_all")) else []
+
+
+def _brush_call_ok(res) -> bool:
+    if res is None:
+        return True
+    return bool(res.get("success", True)) if isinstance(res, dict) else bool(res)
+
+
 def _call_brush(runner, path: str) -> bool:
     try:
-        res = runner.mgr.call_driver("POST", path, timeout=6.0)
-        return True if res is None else bool(res.get("success", True)) if isinstance(res, dict) else bool(res)
+        return _brush_call_ok(runner.mgr.call_driver("POST", path, timeout=6.0))
     except Exception:
         return False
 
 
+def _poll_live_state_safe(runner):
+    try:
+        return runner.mgr.get_live_state(force=True)
+    except TypeError:
+        return runner.mgr.get_live_state()
+
+
+def _nav_settled_once(runner) -> bool:
+    try:
+        return str((_poll_live_state_safe(runner) or {}).get("nav_state") or "") != "navigating"
+    except Exception:
+        return True
+
+
+def _wait_nav_settled_step(runner) -> bool:
+    if _nav_settled_once(runner):
+        return True
+    time.sleep(0.10)
+    return False
+
+
 def _wait_nav_settled(runner, max_s: float = 0.6):
     deadline = time.monotonic() + max_s
-    while time.monotonic() < deadline:
-        try:
-            try:
-                st = runner.mgr.get_live_state(force=True)
-            except TypeError:
-                st = runner.mgr.get_live_state()
-            if str((st or {}).get("nav_state") or "") != "navigating":
-                return
-        except Exception:
-            return
-        time.sleep(0.10)
+    settled = False
+    while (not settled) and time.monotonic() < deadline:
+        settled = _wait_nav_settled_step(runner)
 
 
 class BrushGuard:
@@ -145,28 +168,36 @@ class BrushGuard:
             self.suppressed_zone, self.low_rpm_since = True, 0.0
             runner.mgr.get_logger().info("[BRUSH_ZONE] Brush OFF (entered Brush-Off zone; vacuum stays ON)")
 
+    def _can_rearm_brush(self, runner, brush_enabled: bool) -> bool:
+        return bool(getattr(runner, "_motors_desired_on", False) and brush_enabled) and not (self.suppressed_stall or self.latched_off)
+
     def _exit_brush_off_zone(self, runner, brush_enabled: bool):
-        can_rearm = getattr(runner, "_motors_desired_on", False) and brush_enabled and not self.suppressed_stall and not self.latched_off
-        if not can_rearm:
+        if not self._can_rearm_brush(runner, brush_enabled):
             self.suppressed_zone = False
         elif _call_brush(runner, "/internal/brush_on"):
             self.suppressed_zone = False
             self.note_brush_on()
             runner.mgr.get_logger().info("[BRUSH_ZONE] Brush ON (exited Brush-Off zone)")
 
+    def _apply_zone_transition(self, runner, in_zone: bool, brush_enabled: bool):
+        if in_zone and not self.suppressed_zone:
+            self._enter_brush_off_zone(runner, brush_enabled)
+        elif not in_zone and self.suppressed_zone:
+            self._exit_brush_off_zone(runner, brush_enabled)
+
     def sync_zone(self, runner, pose, brush_enabled: bool) -> bool:
         """Toggle brush off inside Brush-Off zones (with hysteresis) while leaving vacuum ON."""
         zones = _get_brush_off_zones(runner)
         pad = self.EXIT_PAD_M if self.suppressed_zone else self.ENTER_PAD_M
         in_zone = brush_in_brush_off_zones(pose, zones, pad_m=pad) if zones else False
-        if in_zone and not self.suppressed_zone:
-            self._enter_brush_off_zone(runner, brush_enabled)
-        elif not in_zone and self.suppressed_zone:
-            self._exit_brush_off_zone(runner, brush_enabled)
+        self._apply_zone_transition(runner, in_zone, brush_enabled)
         return self.suppressed_zone
 
+    def _cooldown_elapsed(self, now: float) -> bool:
+        return self.suppressed_stall and not self.latched_off and (now - self.stall_ts) >= self.COOLDOWN_S
+
     def _stall_cooldown_ready(self, pose, now: float) -> bool:
-        if not (self.suppressed_stall and not self.latched_off and (now - self.stall_ts) >= self.COOLDOWN_S):
+        if not self._cooldown_elapsed(now):
             return False
         if self.stall_xy is None:
             return True
@@ -212,14 +243,11 @@ class BrushGuard:
             )
         return True
 
+    def _brush_active_and_engaged(self, runner, s: dict, brush_enabled: bool) -> bool:
+        return bool(getattr(runner, "_motors_desired_on", False)) and self.brush_allowed(brush_enabled) and bool(s.get("engaged"))
+
     def _stall_check_eligible(self, runner, s: dict, brush_enabled: bool, now: float) -> bool:
-        return (
-            bool(getattr(runner, "_motors_desired_on", False))
-            and self.brush_allowed(brush_enabled)
-            and bool(s.get("engaged"))
-            and int(s.get("ext_pwr") or 0) == 0
-            and now >= self.spinup_until
-        )
+        return self._brush_active_and_engaged(runner, s, brush_enabled) and int(s.get("ext_pwr") or 0) == 0 and now >= self.spinup_until
 
     @staticmethod
     def _motors_both_off(vacuum_enabled: bool, v_rpm: int, b_rpm: int) -> bool:
@@ -234,6 +262,12 @@ class BrushGuard:
             return False, b_rpm
         return b_rpm < stall_rpm, b_rpm
 
+    def _eval_low_rpm_hold(self, runner, pose, b_rpm: int, t: float) -> bool:
+        if self.low_rpm_since <= 0.0:
+            self.low_rpm_since = t
+            return False
+        return self._trigger_entanglement(runner, pose, b_rpm, t) if (t - self.low_rpm_since) >= self.STALL_HOLD_S else False
+
     def check_entanglement(self, runner, s: dict, pose, vacuum_enabled: bool, brush_enabled: bool, now: float = None) -> bool:
         """Detect sustained brush RPM drop while vacuum runs; stop brush, cancel nav, back off 12 cm."""
         t = time.monotonic() if now is None else float(now)
@@ -245,7 +279,4 @@ class BrushGuard:
         if not low:
             self.low_rpm_since = 0.0
             return False
-        if self.low_rpm_since <= 0.0:
-            self.low_rpm_since = t
-            return False
-        return self._trigger_entanglement(runner, pose, b_rpm, t) if (t - self.low_rpm_since) >= self.STALL_HOLD_S else False
+        return self._eval_low_rpm_hold(runner, pose, b_rpm, t)

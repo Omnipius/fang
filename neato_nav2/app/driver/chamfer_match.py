@@ -23,21 +23,17 @@ class ChamferMatchMixin:
         py = laser_y + r * math.sin(math.radians(deg))
         return vx * dt_ray + cd * px - sd * py, sd * px + cd * py
 
+    @staticmethod
+    def _pts_pair_arrays(pts: list):
+        return np.asarray([p[0] for p in pts], dtype=np.float32), np.asarray([p[1] for p in pts], dtype=np.float32)
+
     @classmethod
     def _extract_chamfer_pts(
         cls, ranges: list, step: int = 3, laser_x: float = -0.0929, laser_y: float = -0.0007,
         vx: float = 0.0, vth: float = 0.0, lds_hz: float = 5.0, lds_is_cw: bool = False,
     ):
-        rx_l, ry_l = [], []
-        for deg in range(0, 360, step):
-            r = ranges[deg]
-            if 0.20 <= r <= 4.80:
-                px, py = cls._deskew_ray_xy(r, deg, laser_x, laser_y, vx, vth, lds_hz, lds_is_cw)
-                rx_l.append(px)
-                ry_l.append(py)
-        if len(rx_l) < 30:
-            return None
-        return np.asarray(rx_l, dtype=np.float32), np.asarray(ry_l, dtype=np.float32)
+        pts = [cls._deskew_ray_xy(ranges[d], d, laser_x, laser_y, vx, vth, lds_hz, lds_is_cw) for d in range(0, 360, step) if 0.20 <= ranges[d] <= 4.80]
+        return None if len(pts) < 30 else cls._pts_pair_arrays(pts)
 
     @staticmethod
     def _chamfer_eval_single(smap: dict, rel_x: np.ndarray, rel_y: np.ndarray, x: float, y: float, yaw: float) -> float:
@@ -85,6 +81,21 @@ class ChamferMatchMixin:
         return errs @ aw
 
     @classmethod
+    def _eval_yaw_slice(cls, smap: dict, rel_x: np.ndarray, rel_y: np.ndarray, cand_x: np.ndarray, cand_y: np.ndarray, tyaw_f: float, cur_yaw: float, dpos_vec, prior_pos_w: float, prior_yaw_w: float, top_k: int, aux) -> list:
+        dist_map, h, w, res, ox, oy = smap["dist_map"], smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
+        inv_res, ca, sa = 1.0 / res, math.cos(tyaw_f), math.sin(tyaw_f)
+        wx, wy = cand_x[:, None] + (ca * rel_x - sa * rel_y)[None, :], cand_y[:, None] + (sa * rel_x + ca * rel_y)[None, :]
+        cols, rows = np.rint((wx - ox) * inv_res).astype(np.int32), (h - 1) - np.rint((wy - oy) * inv_res).astype(np.int32)
+        inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+        errs = np.full(wx.shape, 0.40, dtype=np.float32)
+        if np.any(inb):
+            errs[inb] = np.minimum(dist_map[rows[inb], cols[inb]], 0.40)
+        raw_sc = np.mean(errs, axis=1)
+        tot_sc = raw_sc + cls._eval_aux_cost(aux, cand_x, cand_y, ca, sa) + (prior_pos_w * dpos_vec if dpos_vec is not None else 0.0) + (prior_yaw_w * abs(wrap_angle(tyaw_f - cur_yaw)) if prior_yaw_w > 0.0 else 0.0)
+        k = min(top_k, int(tot_sc.size))
+        return [(float(tot_sc[i]), float(raw_sc[i]), float(cand_x[i]), float(cand_y[i]), tyaw_f) for i in np.argpartition(tot_sc, k - 1)[:k]]
+
+    @classmethod
     def _eval_pose_grid(
         cls, smap: dict, rel_x: np.ndarray, rel_y: np.ndarray,
         cand_x: np.ndarray, cand_y: np.ndarray, yaws: np.ndarray,
@@ -93,32 +104,19 @@ class ChamferMatchMixin:
         aux: dict = None,
     ) -> list:
         """Vectorized evaluation over (cand_x/y, yaws), returning top scored tuples."""
-        dist_map, h, w, res, ox, oy = smap["dist_map"], smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
-        inv_res = 1.0 / res
         dpos_vec = np.hypot(cand_x - cur_x, cand_y - cur_y) if prior_pos_w > 0.0 else None
         out = []
         for tyaw in yaws:
-            tyaw_f = float(tyaw)
-            ca, sa = math.cos(tyaw_f), math.sin(tyaw_f)
-            wx = cand_x[:, None] + (ca * rel_x - sa * rel_y)[None, :]
-            wy = cand_y[:, None] + (sa * rel_x + ca * rel_y)[None, :]
-            cols = np.rint((wx - ox) * inv_res).astype(np.int32)
-            rows = (h - 1) - np.rint((wy - oy) * inv_res).astype(np.int32)
-            inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
-            errs = np.full(wx.shape, 0.40, dtype=np.float32)
-            if np.any(inb):
-                errs[inb] = np.minimum(dist_map[rows[inb], cols[inb]], 0.40)
-            raw_sc = np.mean(errs, axis=1)
-            tot_sc = raw_sc + cls._eval_aux_cost(aux, cand_x, cand_y, ca, sa)
-            if dpos_vec is not None:
-                tot_sc = tot_sc + prior_pos_w * dpos_vec
-            if prior_yaw_w > 0.0:
-                tot_sc = tot_sc + prior_yaw_w * abs(wrap_angle(tyaw_f - cur_yaw))
-            k = min(top_k, int(tot_sc.size))
-            for idx in np.argpartition(tot_sc, k - 1)[:k]:
-                out.append((float(tot_sc[idx]), float(raw_sc[idx]), float(cand_x[idx]), float(cand_y[idx]), tyaw_f))
+            out.extend(cls._eval_yaw_slice(smap, rel_x, rel_y, cand_x, cand_y, float(tyaw), cur_yaw, dpos_vec, prior_pos_w, prior_yaw_w, top_k, aux))
         out.sort(key=lambda t: t[0])
         return out
+
+    @staticmethod
+    def _pick_better_peak(best: tuple, cand: list) -> tuple:
+        if cand and cand[0][0] < best[0]:
+            t = cand[0]
+            return t[0], t[1], t[2], t[3], wrap_angle(t[4])
+        return best
 
     @classmethod
     def _fine_refine_peaks(
@@ -135,13 +133,8 @@ class ChamferMatchMixin:
         best = (9.9, 9.9, cur_x, cur_y, cur_yaw)
         for _, _, px, py, pyaw in peaks:
             fx, fy = np.meshgrid(px + offs, py + offs, indexing="ij")
-            cand = cls._eval_pose_grid(
-                smap, rel_x, rel_y, fx.ravel(), fy.ravel(), pyaw + dyaws,
-                cur_x, cur_y, cur_yaw, prior_pos_w=prior_pos_w, prior_yaw_w=prior_yaw_w, top_k=1, aux=aux,
-            )
-            if cand and cand[0][0] < best[0]:
-                t = cand[0]
-                best = (t[0], t[1], t[2], t[3], wrap_angle(t[4]))
+            cand = cls._eval_pose_grid(smap, rel_x, rel_y, fx.ravel(), fy.ravel(), pyaw + dyaws, cur_x, cur_y, cur_yaw, prior_pos_w=prior_pos_w, prior_yaw_w=prior_yaw_w, top_k=1, aux=aux)
+            best = cls._pick_better_peak(best, cand)
         return best
 
     @staticmethod
@@ -156,14 +149,31 @@ class ChamferMatchMixin:
         return cand_x[ok], cand_y[ok]
 
     @staticmethod
-    def _passthrough_exempt_mask(wx: np.ndarray, wy: np.ndarray, features: list) -> np.ndarray:
+    def _apply_passthrough_exempt(exempt: np.ndarray, wx: np.ndarray, wy: np.ndarray, f: dict) -> None:
+        if f.get("kind") != "lidar_passthrough":
+            return
+        r2 = float(f.get("radius_m", 0.30)) ** 2
+        exempt |= ((wx - float(f["x"])) ** 2 + (wy - float(f["y"])) ** 2) <= r2
+
+    @classmethod
+    def _passthrough_exempt_mask(cls, wx: np.ndarray, wy: np.ndarray, features: list) -> np.ndarray:
         exempt = np.zeros(wx.shape, dtype=bool)
         for f in features or []:
-            if f.get("kind") != "lidar_passthrough":
-                continue
-            r2 = float(f.get("radius_m", 0.30)) ** 2
-            exempt |= ((wx - float(f["x"])) ** 2 + (wy - float(f["y"])) ** 2) <= r2
+            cls._apply_passthrough_exempt(exempt, wx, wy, f)
         return exempt
+
+    @classmethod
+    def _ray_blocked_matrix(cls, smap: dict, wx: np.ndarray, wy: np.ndarray, passthrough_features):
+        occ, h, w, inv_res, ox, oy = smap["occ"], smap["h"], smap["w"], 1.0 / smap["res"], smap["ox"], smap["oy"]
+        cols, rows = np.rint((wx - ox) * inv_res).astype(np.int32), (h - 1) - np.rint((wy - oy) * inv_res).astype(np.int32)
+        inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+        blocked = ~inb
+        if np.any(inb):
+            blocked[inb] = occ[rows[inb], cols[inb]]
+        pt_feats = passthrough_features if passthrough_features is not None else smap.get("passthrough_features")
+        if pt_feats and np.any(blocked):
+            blocked &= ~cls._passthrough_exempt_mask(wx, wy, pt_feats)
+        return blocked
 
     @classmethod
     def _chamfer_ray_blocked_frac(
@@ -173,8 +183,6 @@ class ChamferMatchMixin:
         passthrough_features: list = None,
     ) -> float:
         """Fraction of interior laser rays (>=0.45m) passing through occupied or OOB static-map cells."""
-        occ, h, w, res, ox, oy = smap["occ"], smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
-        inv_res = 1.0 / res
         ca, sa = math.cos(yaw), math.sin(yaw)
         tx, ty = x + ca * laser_x - sa * laser_y, y + sa * laser_x + ca * laser_y
         dx, dy = (x + ca * rel_x - sa * rel_y) - tx, (y + sa * rel_x + ca * rel_y) - ty
@@ -183,33 +191,25 @@ class ChamferMatchMixin:
         if int(np.sum(keep)) < 5:
             return 0.0
         dx, dy, lengths = dx[keep], dy[keep], lengths[keep]
-        u = np.linspace(0.0, 1.0, 16, dtype=np.float32)[None, :]
-        dists = 0.16 + u * (lengths[:, None] - 0.34)
-        wx = tx + (dx / lengths)[:, None] * dists
-        wy = ty + (dy / lengths)[:, None] * dists
-        cols = np.rint((wx - ox) * inv_res).astype(np.int32)
-        rows = (h - 1) - np.rint((wy - oy) * inv_res).astype(np.int32)
-        inb = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
-        blocked = ~inb
-        if np.any(inb):
-            blocked[inb] = occ[rows[inb], cols[inb]]
-        pt_feats = passthrough_features if passthrough_features is not None else smap.get("passthrough_features")
-        if pt_feats and np.any(blocked):
-            blocked &= ~cls._passthrough_exempt_mask(wx, wy, pt_feats)
-        return float(np.mean(np.any(blocked, axis=1)))
+        dists = 0.16 + np.linspace(0.0, 1.0, 16, dtype=np.float32)[None, :] * (lengths[:, None] - 0.34)
+        wx, wy = tx + (dx / lengths)[:, None] * dists, ty + (dy / lengths)[:, None] * dists
+        return float(np.mean(np.any(cls._ray_blocked_matrix(smap, wx, wy, passthrough_features), axis=1)))
 
     @staticmethod
-    def _select_distinct_peaks(cands: list, max_peaks: int) -> list:
-        peaks = []
-        for item in cands:
-            if all(
-                math.hypot(item[2] - p[2], item[3] - p[3]) > 0.40
-                or abs(wrap_angle(item[4] - p[4])) > math.radians(25.0)
-                for p in peaks
-            ):
-                peaks.append(item)
-                if len(peaks) >= max_peaks:
-                    break
+    def _peak_distinct_from(item: tuple, peaks: list) -> bool:
+        return all(math.hypot(item[2] - p[2], item[3] - p[3]) > 0.40 or abs(wrap_angle(item[4] - p[4])) > math.radians(25.0) for p in peaks)
+
+    @classmethod
+    def _append_if_distinct_peak(cls, peaks: list, item: tuple):
+        if cls._peak_distinct_from(item, peaks):
+            peaks.append(item)
+
+    @classmethod
+    def _select_distinct_peaks(cls, cands: list, max_peaks: int) -> list:
+        peaks, idx = [], 0
+        while idx < len(cands) and len(peaks) < max_peaks:
+            cls._append_if_distinct_peak(peaks, cands[idx])
+            idx += 1
         return peaks
 
     @classmethod
@@ -234,12 +234,16 @@ class ChamferMatchMixin:
             return False
         return best_inlier >= max(0.55, cur_inlier + 0.10) and best_raw <= raw_cur_err - 0.080 and best_raw <= raw_cur_err * 0.62
 
+    @staticmethod
+    def _wide_tier_b_ok(raw_cur_err, best_raw, margin) -> bool:
+        return best_raw < 0.105 and best_raw <= raw_cur_err - 0.055 and best_raw <= raw_cur_err * 0.65 and margin >= 0.010
+
     @classmethod
     def _wide_tiers_ok(cls, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, best_blk) -> bool:
         if best_raw < 0.078 and best_raw <= raw_cur_err - 0.040:
             return True
         margin = second_raw - best_raw
-        if best_raw < 0.105 and best_raw <= raw_cur_err - 0.055 and best_raw <= raw_cur_err * 0.65 and margin >= 0.010:
+        if cls._wide_tier_b_ok(raw_cur_err, best_raw, margin):
             return True
         return cls._wide_tier_c_ok(raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, margin, best_blk)
 
@@ -260,10 +264,18 @@ class ChamferMatchMixin:
         return dpos >= 0.30 or abs(dyaw_deg) >= 18.0 or (best_raw >= 0.105 and raw_cur_err >= 0.20)
 
     @staticmethod
-    def _wide_pre_reject(raw_cur_err: float, dpos: float, dyaw_deg: float, best_blk: float) -> bool:
-        if raw_cur_err <= 0.085 or (dpos < 0.06 and abs(dyaw_deg) < 4.0):
-            return True
+    def _wide_move_small(dpos: float, dyaw_deg: float) -> bool:
+        return dpos < 0.06 and abs(dyaw_deg) < 4.0
+
+    @staticmethod
+    def _wide_large_blocked(dpos: float, dyaw_deg: float, best_blk: float) -> bool:
         return (dpos >= 0.30 or abs(dyaw_deg) >= 18.0) and best_blk > 0.18
+
+    @classmethod
+    def _wide_pre_reject(cls, raw_cur_err: float, dpos: float, dyaw_deg: float, best_blk: float) -> bool:
+        if raw_cur_err <= 0.085 or cls._wide_move_small(dpos, dyaw_deg):
+            return True
+        return cls._wide_large_blocked(dpos, dyaw_deg, best_blk)
 
     @classmethod
     def _accept_wide_chamfer(cls, smap, rel_x, rel_y, bx, by, byaw, laser_x, laser_y, raw_cur_err, cur_inlier, best_raw, best_trim, best_inlier, second_raw, dpos, dyaw_deg):
@@ -281,17 +293,18 @@ class ChamferMatchMixin:
         cur_c, cur_r = int(round((cur_x - ox) / res)), (h - 1) - int(round((cur_y - oy) / res))
         if not (0 <= cur_r < h and 0 <= cur_c < w and bool(smap["free"][cur_r, cur_c])):
             return
-        far_from_all = all(math.hypot(cur_x - p[2], cur_y - p[3]) > 0.40 or abs(wrap_angle(cur_yaw - p[4])) > math.radians(25.0) for p in peaks)
-        if far_from_all:
+        if cls._peak_distinct_from((0.0, raw_cur_err, cur_x, cur_y, cur_yaw), peaks):
             peaks.append((0.0, raw_cur_err, cur_x, cur_y, cur_yaw))
 
     @classmethod
+    def _refine_one_chamfer_peak(cls, smap, rel_x, rel_y, pk, cur_x, cur_y, cur_yaw, yaw_half, force_global, laser_x, laser_y, aux):
+        _, r_raw, rx, ry, ryaw = cls._fine_refine_peaks(smap, rel_x, rel_y, [pk], cur_x, cur_y, cur_yaw, yaw_half_deg=yaw_half, aux=aux)
+        r_blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, rx, ry, ryaw, laser_x=laser_x, laser_y=laser_y) if force_global else 0.0
+        return r_raw + 0.30 * r_blk, r_raw, r_blk, rx, ry, ryaw
+
+    @classmethod
     def _refine_chamfer_peaks(cls, smap, rel_x, rel_y, peaks, cur_x, cur_y, cur_yaw, yaw_half, force_global, laser_x, laser_y, aux=None):
-        refined = []
-        for pk in peaks:
-            _, r_raw, rx, ry, ryaw = cls._fine_refine_peaks(smap, rel_x, rel_y, [pk], cur_x, cur_y, cur_yaw, yaw_half_deg=yaw_half, aux=aux)
-            r_blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, rx, ry, ryaw, laser_x=laser_x, laser_y=laser_y) if force_global else 0.0
-            refined.append((r_raw + 0.30 * r_blk, r_raw, r_blk, rx, ry, ryaw))
+        refined = [cls._refine_one_chamfer_peak(smap, rel_x, rel_y, pk, cur_x, cur_y, cur_yaw, yaw_half, force_global, laser_x, laser_y, aux) for pk in peaks]
         refined.sort(key=lambda t: t[0])
         return refined
 
@@ -332,6 +345,12 @@ class ChamferMatchMixin:
         return cls._pack_chamfer_result(force_global, accept, raw_cur_err, best_raw, cur_trim, best_trim, cur_inlier, best_inlier, cur_blk, best_blk, second_raw, bx, by, byaw, dpos, dyaw_deg)
 
     @classmethod
+    def _eval_coarse_cands(cls, smap, rel_x, rel_y, cand_x, cand_y, yaws, cur_x, cur_y, cur_yaw, prior_pos_w, force_global, aux):
+        if cand_x.size == 0:
+            return []
+        return cls._eval_pose_grid(smap, rel_x, rel_y, cand_x, cand_y, yaws, cur_x, cur_y, cur_yaw, prior_pos_w=prior_pos_w, top_k=16 if force_global else 6, aux=aux)
+
+    @classmethod
     def _match_scan_chamfer(
         cls, smap: dict, ranges: list, cur_x: float, cur_y: float, cur_yaw: float,
         force_global: bool = False, laser_x: float = -0.0929, laser_y: float = -0.0007,
@@ -344,12 +363,11 @@ class ChamferMatchMixin:
         rel_x, rel_y = pts
         raw_cur_err, cur_trim, cur_inlier = cls._chamfer_eval_stats(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw)
         cand_x, cand_y, yaws, prior_pos_w, yaw_half = cls._chamfer_search_grid(smap, cur_x, cur_y, cur_yaw, force_global)
-        cands = cls._eval_pose_grid(smap, rel_x, rel_y, cand_x, cand_y, yaws, cur_x, cur_y, cur_yaw, prior_pos_w=prior_pos_w, top_k=16 if force_global else 6, aux=aux) if cand_x.size > 0 else []
+        cands = cls._eval_coarse_cands(smap, rel_x, rel_y, cand_x, cand_y, yaws, cur_x, cur_y, cur_yaw, prior_pos_w, force_global, aux)
         if not cands:
             return {"ok": False, "cur_err": round(raw_cur_err, 4), "reason": "no_candidates"}
         peaks = cls._select_distinct_peaks(cands, 8 if force_global else 3)
-        if force_global:
-            cls._maybe_append_current_peak(smap, peaks, cur_x, cur_y, cur_yaw, raw_cur_err)
+        cls._maybe_append_current_peak(smap, peaks, cur_x, cur_y, cur_yaw, raw_cur_err) if force_global else None
         cur_blk = cls._chamfer_ray_blocked_frac(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, laser_x=laser_x, laser_y=laser_y)
         refined = cls._refine_chamfer_peaks(smap, rel_x, rel_y, peaks, cur_x, cur_y, cur_yaw, yaw_half, force_global, laser_x, laser_y, aux=aux)
         return cls._eval_refined_accept(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, laser_x, laser_y, force_global, raw_cur_err, cur_trim, cur_inlier, cur_blk, refined)

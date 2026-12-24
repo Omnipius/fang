@@ -57,18 +57,22 @@ def _icp_converged(it: int, dR: np.ndarray, dt: np.ndarray) -> bool:
     return it >= 10 and abs(math.atan2(dR[1, 0], dR[0, 0])) < 1e-6 and float(np.linalg.norm(dt)) < 1e-3
 
 
+def _icp_step_2d(src: np.ndarray, dst: np.ndarray, R: np.ndarray, t: np.ndarray, it: int, max_dist: float):
+    transformed = (src @ R.T) + t
+    d2 = np.sum((transformed[:, None, :] - dst[None, :, :]) ** 2, axis=2)
+    nn_idx = np.argmin(d2, axis=1)
+    mask = _icp_inlier_mask(np.sqrt(d2[np.arange(len(src)), nn_idx]), it, max_dist, len(src))
+    dR, dt = _best_fit_transform_2d(transformed[mask], dst[nn_idx[mask]])
+    return dR @ R, dR @ t + dt, _icp_converged(it, dR, dt)
+
+
 def _icp_2d(src: np.ndarray, dst: np.ndarray, init_theta: float = 0.0, init_t=None, max_dist: float = 150.0, max_iter: int = 60):
     R = _rot2d(init_theta)
     t = np.zeros(2, dtype=np.float64) if init_t is None else np.array(init_t, dtype=np.float64)
-    for it in range(max_iter):
-        transformed = (src @ R.T) + t
-        d2 = np.sum((transformed[:, None, :] - dst[None, :, :]) ** 2, axis=2)
-        nn_idx = np.argmin(d2, axis=1)
-        mask = _icp_inlier_mask(np.sqrt(d2[np.arange(len(src)), nn_idx]), it, max_dist, len(src))
-        dR, dt = _best_fit_transform_2d(transformed[mask], dst[nn_idx[mask]])
-        R, t = dR @ R, dR @ t + dt
-        if _icp_converged(it, dR, dt):
-            break
+    it, done = 0, False
+    while (not done) and it < max_iter:
+        R, t, done = _icp_step_2d(src, dst, R, t, it, max_dist)
+        it += 1
     rms, inl_count = _icp_inlier_rms(src, dst, R, t, 40.0)
     return math.atan2(R[1, 0], R[0, 0]), t, rms, inl_count
 
@@ -86,49 +90,47 @@ def _estimate_point_normal(pts: np.ndarray, idx: int, max_step_sq: float):
     return None
 
 
+def _set_normal_at(n: np.ndarray, v: np.ndarray, pts: np.ndarray, i: int, max_step_sq: float):
+    normal = _estimate_point_normal(pts, i, max_step_sq)
+    if normal is not None:
+        n[i], v[i] = normal, True
+
+
+def _normals_for_scan(pts: np.ndarray, max_step_sq: float) -> tuple:
+    n = np.zeros_like(pts)
+    v = np.zeros(len(pts), dtype=bool)
+    for i in range(len(pts)):
+        _set_normal_at(n, v, pts, i, max_step_sq)
+    return n, v
+
+
 def _estimate_normals_per_scan(scans_world, max_step_mm: float = 180.0):
-    all_n = []
-    all_v = []
     max_step_sq = max_step_mm ** 2
-    for pts in scans_world:
-        n = np.zeros_like(pts)
-        v = np.zeros(len(pts), dtype=bool)
-        for i in range(len(pts)):
-            normal = _estimate_point_normal(pts, i, max_step_sq)
-            if normal is not None:
-                n[i] = normal
-                v[i] = True
-        all_n.append(n)
-        all_v.append(v)
-    return all_n, all_v
+    pairs = [_normals_for_scan(pts, max_step_sq) for pts in scans_world]
+    return [p[0] for p in pairs], [p[1] for p in pairs]
+
+
+def _p2l_step(src, dst, dst_normals, dst_valid, theta: float, t: np.ndarray, max_dist: float):
+    p = (src @ _rot2d(theta).T) + t
+    diff = p[:, None, :] - dst[None, :, :]
+    d2 = np.sum(diff * diff, axis=2)
+    nn_idx = np.argmin(d2, axis=1)
+    mask = (np.sqrt(d2[np.arange(len(src)), nn_idx]) <= max_dist) & dst_valid[nn_idx]
+    if np.sum(mask) < 20:
+        return True, theta, t
+    pm, qm, nm = p[mask], dst[nn_idx[mask]], dst_normals[nn_idx[mask]]
+    A = np.column_stack([pm[:, 0] * nm[:, 1] - pm[:, 1] * nm[:, 0], nm[:, 0], nm[:, 1]])
+    sol, _, _, _ = np.linalg.lstsq(A, -np.sum((pm - qm) * nm, axis=1), rcond=None)
+    dth, dtx, dty = float(sol[0]), float(sol[1]), float(sol[2])
+    return (abs(dth) < 1e-6 and math.hypot(dtx, dty) < 1e-3), theta + dth, t + np.array([dtx, dty])
 
 
 def _icp_point_to_line_2d(src, dst, dst_normals, dst_valid, init_theta, init_t, max_dist: float = 50.0, max_iter: int = 40):
-    theta = float(init_theta)
-    t = np.array(init_t, dtype=np.float64)
-    for _ in range(max_iter):
-        R = _rot2d(theta)
-        p = (src @ R.T) + t
-        diff = p[:, None, :] - dst[None, :, :]
-        d2 = np.sum(diff * diff, axis=2)
-        nn_idx = np.argmin(d2, axis=1)
-        nn_d = np.sqrt(d2[np.arange(len(src)), nn_idx])
-        mask = (nn_d <= max_dist) & dst_valid[nn_idx]
-        if np.sum(mask) < 20:
-            break
-        pm = p[mask]
-        qm = dst[nn_idx[mask]]
-        nm = dst_normals[nn_idx[mask]]
-        cross = pm[:, 0] * nm[:, 1] - pm[:, 1] * nm[:, 0]
-        A = np.column_stack([cross, nm[:, 0], nm[:, 1]])
-        b = -np.sum((pm - qm) * nm, axis=1)
-        sol, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
-        dth, dtx, dty = float(sol[0]), float(sol[1]), float(sol[2])
-        theta += dth
-        t[0] += dtx
-        t[1] += dty
-        if abs(dth) < 1e-6 and math.hypot(dtx, dty) < 1e-3:
-            break
+    theta, t = float(init_theta), np.array(init_t, dtype=np.float64)
+    it, done = 0, False
+    while (not done) and it < max_iter:
+        done, theta, t = _p2l_step(src, dst, dst_normals, dst_valid, theta, t, max_dist)
+        it += 1
     rms, inl_count = _icp_inlier_rms(src, dst, _rot2d(theta), t, 35.0)
     return theta, t, rms, inl_count
 
@@ -149,9 +151,13 @@ def _right_wall_lds_estimate(scan_pts) -> dict:
     }
 
 
+def _valid_wall_sample(x) -> bool:
+    return x is not None and 20.0 <= float(x) <= 180.0
+
+
 def analyze_right_wall(wall_samples_mm, scan_pts=None) -> dict:
     """Measure WallSensor zero-gap IR reading when robot right side is flush to a wall."""
-    vals = [float(x) for x in wall_samples_mm if x is not None and 20.0 <= float(x) <= 180.0]
+    vals = [float(x) for x in filter(_valid_wall_sample, wall_samples_mm)]
     if not vals:
         raise ValueError("No valid WallSensor readings captured against right wall")
     arr = np.asarray(vals, dtype=np.float64)
@@ -167,15 +173,22 @@ def analyze_right_wall(wall_samples_mm, scan_pts=None) -> dict:
     return res
 
 
+def _is_front_ray(deg: int, dist: float) -> bool:
+    return (deg <= 20 or deg >= 340) and 140 <= dist <= 500
+
+
+def _record_front_ray(p, proj: list, at0_mm):
+    deg, dist = int(p[0]), float(p[1])
+    if not _is_front_ray(deg, dist):
+        return at0_mm
+    proj.append(dist * math.cos(math.radians(deg)))
+    return dist if deg == 0 else at0_mm
+
+
 def _collect_front_rays(scan_pts):
-    proj = []
-    at0_mm = None
+    proj, at0_mm = [], None
     for p in scan_pts or []:
-        deg, dist = int(p[0]), float(p[1])
-        if (deg <= 20 or deg >= 340) and 140 <= dist <= 500:
-            proj.append(dist * math.cos(math.radians(deg)))
-            if deg == 0:
-                at0_mm = dist
+        at0_mm = _record_front_ray(p, proj, at0_mm)
     return proj, at0_mm
 
 
@@ -198,15 +211,27 @@ def analyze_front_wall(scan_pts, sensors=None) -> dict:
     return out
 
 
+def _is_oblique_rear(deg: int, dist: float) -> bool:
+    return (110 <= deg <= 164 or 196 <= deg <= 250) and 140 <= dist <= 550
+
+
+def _record_oblique_rear(deg: int, dist: float, oblique_proj: list):
+    val = -dist * math.cos(math.radians(deg))
+    if 40.0 <= val <= 240.0:
+        oblique_proj.append(val)
+
+
+def _record_direct_rear(deg: int, dist: float, direct_proj: list, valid_rear: set):
+    valid_rear.add(deg)
+    if 140 <= dist <= 450:
+        direct_proj.append(-dist * math.cos(math.radians(deg)))
+
+
 def _record_rear_ray(deg: int, dist: float, direct_proj: list, oblique_proj: list, valid_rear: set):
     if 165 <= deg <= 195:
-        valid_rear.add(deg)
-        if 140 <= dist <= 450:
-            direct_proj.append(-dist * math.cos(math.radians(deg)))
-    elif (110 <= deg <= 164 or 196 <= deg <= 250) and 140 <= dist <= 550:
-        val = -dist * math.cos(math.radians(deg))
-        if 40.0 <= val <= 240.0:
-            oblique_proj.append(val)
+        _record_direct_rear(deg, dist, direct_proj, valid_rear)
+    elif _is_oblique_rear(deg, dist):
+        _record_oblique_rear(deg, dist, oblique_proj)
 
 
 def _collect_rear_rays(scan_pts):
@@ -216,22 +241,21 @@ def _collect_rear_rays(scan_pts):
     return direct_proj, oblique_proj, 31 - len(valid_rear_angles)
 
 
+def _cluster_oblique_rear(oblique_proj: list):
+    raw = np.asarray(oblique_proj, dtype=np.float64)
+    cluster = raw[raw <= float(np.percentile(raw, 15)) + 25.0]
+    return cluster if len(cluster) >= 3 else raw
+
+
 def analyze_rear_wall(scan_pts) -> dict:
     """Measure LDS turret-to-rear distance when rear edge is flush to a wall (using oblique rays when blind)."""
     direct_proj, oblique_proj, blind_rear_count = _collect_rear_rays(scan_pts)
     if len(direct_proj) >= 3:
-        arr = np.asarray(direct_proj, dtype=np.float64)
-        method = "direct"
+        arr, method = np.asarray(direct_proj, dtype=np.float64), "direct"
     elif len(oblique_proj) >= 3:
-        raw = np.asarray(oblique_proj, dtype=np.float64)
-        anchor = float(np.percentile(raw, 15))
-        cluster = raw[raw <= anchor + 25.0]
-        arr = cluster if len(cluster) >= 3 else raw
-        method = "oblique"
+        arr, method = _cluster_oblique_rear(oblique_proj), "oblique"
     else:
-        raise ValueError(
-            f"Insufficient rear LIDAR rays (direct={len(direct_proj)}, oblique={len(oblique_proj)})"
-        )
+        raise ValueError(f"Insufficient rear LIDAR rays (direct={len(direct_proj)}, oblique={len(oblique_proj)})")
     return {
         "turret_to_rear_mm": round(float(np.median(arr)), 1),
         "min_mm": round(float(np.min(arr)), 1),
@@ -263,20 +287,25 @@ def _align_spin_scans(scans):
 
 
 def _icp_leave_one_out(k: int, scans: list, scans_world: list, scan_normals: list, scan_valid: list, th_k: float, t_k):
-    others = [j for j in range(len(scans)) if j != k]
+    others = list(filter(lambda j: j != k, range(len(scans))))
     cloud = np.vstack([scans_world[j] for j in others])
     normals = np.vstack([scan_normals[j] for j in others])
     valid = np.concatenate([scan_valid[j] for j in others])
     return _icp_point_to_line_2d(scans[k], cloud, normals, valid, th_k, t_k)
 
 
-def _refine_single_pose_pass(scans, thetas, ts):
-    scans_world = [(scans[j] @ _rot2d(thetas[j]).T) + ts[j] for j in range(len(scans))]
-    scan_normals, scan_valid = _estimate_normals_per_scan(scans_world)
-    res = [_icp_leave_one_out(k, scans, scans_world, scan_normals, scan_valid, thetas[k], ts[k]) for k in range(len(scans))]
+def _rebase_pose_pass(res: list) -> tuple:
     th0, t0 = res[0][0], res[0][1]
     R0_inv = _rot2d(-th0)
     return [r[0] - th0 for r in res], [R0_inv @ (r[1] - t0) for r in res], [(r[2], r[3]) for r in res]
+
+
+def _refine_single_pose_pass(scans, thetas, ts):
+    n = len(scans)
+    scans_world = [(scans[j] @ _rot2d(thetas[j]).T) + ts[j] for j in range(n)]
+    scan_normals, scan_valid = _estimate_normals_per_scan(scans_world)
+    res = [_icp_leave_one_out(k, scans, scans_world, scan_normals, scan_valid, thetas[k], ts[k]) for k in range(n)]
+    return _rebase_pose_pass(res)
 
 
 def _refine_spin_poses(scans, thetas, ts):
@@ -295,17 +324,23 @@ def _integrate_axle_odometry(left_mm, right_mm, thetas, ts):
     return ts - axle_xy
 
 
+def _wb_step_if_turn(left_mm, right_mm, thetas, k: int):
+    dth = thetas[k] - thetas[k - 1]
+    if abs(dth) <= 0.05:
+        return None
+    return ((right_mm[k] - right_mm[k - 1]) - (left_mm[k] - left_mm[k - 1])) / dth
+
+
+def _wb_stats(wb_steps: list, wb_total: float) -> tuple:
+    return (float(np.median(wb_steps)), float(np.std(wb_steps))) if wb_steps else (wb_total, 0.0)
+
+
 def _estimate_wheelbase(left_mm, right_mm, thetas):
-    wb_steps = []
-    for k in range(1, len(thetas)):
-        dth = thetas[k] - thetas[k - 1]
-        if abs(dth) > 0.05:
-            wb_steps.append(((right_mm[k] - right_mm[k - 1]) - (left_mm[k] - left_mm[k - 1])) / dth)
-    total_dR_minus_dL = (right_mm[-1] - right_mm[0]) - (left_mm[-1] - left_mm[0])
+    raw_steps = (_wb_step_if_turn(left_mm, right_mm, thetas, k) for k in range(1, len(thetas)))
+    wb_steps = [v for v in raw_steps if v is not None]
     total_dtheta = thetas[-1] - thetas[0]
-    wb_total = total_dR_minus_dL / total_dtheta
-    wb_median = float(np.median(wb_steps)) if wb_steps else wb_total
-    wb_std = float(np.std(wb_steps)) if wb_steps else 0.0
+    wb_total = ((right_mm[-1] - right_mm[0]) - (left_mm[-1] - left_mm[0])) / total_dtheta
+    wb_median, wb_std = _wb_stats(wb_steps, wb_total)
     return wb_total, wb_median, wb_std, float(total_dtheta)
 
 
@@ -341,6 +376,12 @@ def _build_spin_summary(steps, lds_is_cw, total_dtheta, wb_median, wb_std, wb_to
     }
 
 
+def _validate_spin_steps(steps) -> None:
+    count = len(steps) if steps else 0
+    if count < 10:
+        raise ValueError(f"Insufficient spin steps: {count} (need >= 10)")
+
+
 def solve_spin_kinematics(
     steps,
     turret_to_front_mm: float = 245.4,
@@ -348,8 +389,7 @@ def solve_spin_kinematics(
     d_half_w_mm: float = 168.0,
 ) -> dict:
     """Solve wheelbase and turret-to-axle offsets from a multi-step in-place spin scan set."""
-    if not steps or len(steps) < 10:
-        raise ValueError(f"Insufficient spin steps: {len(steps) if steps else 0} (need >= 10)")
+    _validate_spin_steps(steps)
     lds_is_cw = _detect_spin_direction(steps)
     scans = [_scan_to_xy(s["scan"], flip_y=lds_is_cw) for s in steps]
     left_mm = np.array([s["left_mm"] for s in steps], dtype=np.float64)
