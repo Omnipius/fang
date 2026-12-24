@@ -7,17 +7,17 @@ def _step_axes_ok(ja, jb, pb, ax: str, jog_ax: str, edge_axis_fn) -> bool:
     return edge_axis_fn(ja, jb) == jog_ax and edge_axis_fn(jb, pb) == ax
 
 
+def _jog_step_ok(ja, jb, pb, along: int, perp: int, dir0: int, max_step: float) -> bool:
+    return abs(jb[perp] - ja[perp]) <= max_step and (1 if pb[along] >= jb[along] else -1) == dir0
+
+
 def _step_wall_seg(p: list, idx: int, ax: str, jog_ax: str, dir0: int, max_step: float, arc_flags: list, edge_axis_fn):
-    n = len(p)
-    along, perp = (0, 1) if ax == "H" else (1, 0)
+    n, (along, perp) = len(p), (0, 1) if ax == "H" else (1, 0)
     je, pe = idx % n, (idx + 1) % n
     ja, jb, pb = p[je], p[(je + 1) % n], p[(pe + 1) % n]
-    if arc_flags[je] or arc_flags[pe] or not _step_axes_ok(ja, jb, pb, ax, jog_ax, edge_axis_fn):
+    if arc_flags[je] or arc_flags[pe] or not _step_axes_ok(ja, jb, pb, ax, jog_ax, edge_axis_fn) or not _jog_step_ok(ja, jb, pb, along, perp, dir0, max_step):
         return None
-    jog = jb[perp] - ja[perp]
-    if abs(jog) > max_step or (1 if pb[along] >= jb[along] else -1) != dir0:
-        return None
-    return (pe, (pe + 1) % n, abs(pb[along] - jb[along]), 0.5 * (jb[perp] + pb[perp]), jog)
+    return (pe, (pe + 1) % n, abs(pb[along] - jb[along]), 0.5 * (jb[perp] + pb[perp]), jb[perp] - ja[perp])
 
 
 def _run_prev_axes_ok(p: list, pe: int, je: int, ax: str, jog_ax: str, edge_axis_fn) -> bool:
@@ -66,19 +66,17 @@ def _is_reversing_start_tab(p: list, start: int, ax: str, jog_ax: str, segs: lis
     return (prev_jog * segs[1][4]) < 0 and abs(prev_jog) >= max(3.0, 0.06 / res)
 
 
+def _next_wall_seg(p, idx, ax, jog_ax, dir0, max_step, arc_flags, res, edge_axis_fn):
+    nxt = _step_wall_seg(p, idx, ax, jog_ax, dir0, max_step, arc_flags, edge_axis_fn)
+    return None if (nxt is None or _is_reversing_end_tab(p, nxt[0], ax, jog_ax, nxt[4], nxt[2], res, edge_axis_fn)) else nxt
+
+
 def _collect_wall_run(p: list, start: int, ax: str, res: float, arc_flags: list, edge_axis_fn) -> list:
-    n = len(p)
-    along, perp = (0, 1) if ax == "H" else (1, 0)
-    jog_ax = "V" if ax == "H" else "H"
-    max_step = max(2.0, 0.045 / res)
-    a0, b0 = p[start % n], p[(start + 1) % n]
-    dir0 = 1 if b0[along] >= a0[along] else -1
+    n, (along, perp), jog_ax = len(p), (0, 1) if ax == "H" else (1, 0), "V" if ax == "H" else "H"
+    a0, b0, max_step = p[start % n], p[(start + 1) % n], max(2.0, 0.045 / res)
+    dir0, idx = (1 if b0[along] >= a0[along] else -1), start + 1
     segs = [(start % n, (start + 1) % n, abs(b0[along] - a0[along]), 0.5 * (a0[perp] + b0[perp]), 0.0)]
-    idx = start + 1
-    while len(segs) * 2 < n:
-        nxt = _step_wall_seg(p, idx, ax, jog_ax, dir0, max_step, arc_flags, edge_axis_fn)
-        if nxt is None or _is_reversing_end_tab(p, nxt[0], ax, jog_ax, nxt[4], nxt[2], res, edge_axis_fn):
-            break
+    while len(segs) * 2 < n and (nxt := _next_wall_seg(p, idx, ax, jog_ax, dir0, max_step, arc_flags, res, edge_axis_fn)) is not None:
         segs.append(nxt)
         idx += 2
     return segs[1:] if _is_reversing_start_tab(p, start, ax, jog_ax, segs, res, edge_axis_fn) else segs
@@ -161,16 +159,17 @@ def _cluster_long_panes(segs: list, res: float) -> list:
     return longs
 
 
+def _two_big_panes_ok(segs: list, longs: list, res: float) -> bool:
+    big = sum(1 for _st, _en, ln, _pv in longs if ln >= max(16.0, 0.70 / res))
+    return big >= 2 and sum(s[2] for s in segs) >= max(30.0, 1.50 / res)
+
+
 def _is_stepped_multi_pane(segs: list, res: float) -> bool:
-    pane_step = _pane_step(res)
     longs = _cluster_long_panes(segs, res)
     if len(longs) < 2:
         return False
-    distinct = _count_discrete_pane_levels(segs, longs, pane_step)
-    if distinct >= 3:
-        return True
-    big_panes = sum(1 for _st, _en, ln, _pv in longs if ln >= max(16.0, 0.70 / res))
-    return distinct >= 2 and sum(s[2] for s in segs) >= max(30.0, 1.50 / res) and big_panes >= 2
+    distinct = _count_discrete_pane_levels(segs, longs, _pane_step(res))
+    return distinct >= 3 or (distinct >= 2 and _two_big_panes_ok(segs, longs, res))
 
 
 def _span_in_bounds(perp_span: float, total_along: float, res: float) -> bool:
@@ -252,21 +251,24 @@ def _hook_snap_ok(out: list, i: int, hit: tuple, ax: str, perp: int, drop: set, 
     )
 
 
+def _hook_lead_ax(out: list, i: int, min_lead: float, edge_axis_fn):
+    a, b = out[i], out[(i + 1) % len(out)]
+    ax = edge_axis_fn(a, b)
+    if ax not in ("H", "V"):
+        return None, 0
+    along, perp = (0, 1) if ax == "H" else (1, 0)
+    return (ax, perp) if abs(b[along] - a[along]) >= min_lead else (None, 0)
+
+
 def _maybe_collapse_hook_at(out: list, i: int, drop: set, min_lead: float, max_hook: float, max_dep: float, edge_axis_fn):
     if i in drop:
         return
-    n = len(out)
-    a, b = out[i], out[(i + 1) % n]
-    ax = edge_axis_fn(a, b)
-    if ax not in ("H", "V"):
-        return
-    along, perp = (0, 1) if ax == "H" else (1, 0)
-    if abs(b[along] - a[along]) < min_lead:
-        return
-    hit = _find_hook_end(out, i, ax, max_hook, max_dep, edge_axis_fn)
+    ax, perp = _hook_lead_ax(out, i, min_lead, edge_axis_fn)
+    hit = _find_hook_end(out, i, ax, max_hook, max_dep, edge_axis_fn) if ax is not None else None
     if hit is None or not _hook_snap_ok(out, i, hit, ax, perp, drop, edge_axis_fn):
         return
     steps, j, base_p = hit
+    n = len(out)
     drop.update((i + k) % n for k in range(1, steps + 2))
     out[j][perp] = out[(j + 1) % n][perp] = base_p
 
@@ -292,14 +294,20 @@ def _bevel_axes_ok(a, b, c, d, e, edge_axis_fn):
     return None
 
 
+def _bevel_dims_ok(a, b, c, d, e, al1: int, al2: int, max_step: float, min_wall: float) -> bool:
+    return min(abs(b[al1] - a[al1]), abs(e[al2] - d[al2])) >= min_wall and max(abs(c[al2] - b[al2]), abs(d[al1] - c[al1])) <= max_step
+
+
+def _bevel_dirs_ok(a, b, c, d, e, al1: int, al2: int) -> bool:
+    return (c[al2] - b[al2]) * (e[al2] - d[al2]) > 0 and (d[al1] - c[al1]) * (b[al1] - a[al1]) > 0
+
+
 def _bevel_match(a, b, c, d, e, max_step: float, min_wall: float, edge_axis_fn):
     ax1 = _bevel_axes_ok(a, b, c, d, e, edge_axis_fn)
     if ax1 is None:
         return None
     al1, al2 = (0, 1) if ax1 == "H" else (1, 0)
-    if min(abs(b[al1] - a[al1]), abs(e[al2] - d[al2])) < min_wall or max(abs(c[al2] - b[al2]), abs(d[al1] - c[al1])) > max_step:
-        return None
-    if (c[al2] - b[al2]) * (e[al2] - d[al2]) <= 0 or (d[al1] - c[al1]) * (b[al1] - a[al1]) <= 0:
+    if not (_bevel_dims_ok(a, b, c, d, e, al1, al2, max_step, min_wall) and _bevel_dirs_ok(a, b, c, d, e, al1, al2)):
         return None
     return [d[0], b[1]] if ax1 == "H" else [b[0], d[1]]
 
@@ -394,9 +402,13 @@ def _pick_bumpout_move(p: list, i: int, gap: int, along: int, perp: int) -> tupl
 def _bumpout_has_arc(arc_flags: list, i: int, gap: int, n: int) -> bool:
     return any(arc_flags[(i + k) % n] for k in range(-1, gap + 2))
 
+def _bumpout_ready(p: list, i: int, gap: int, ax: str, res: float, arc_flags: list, edge_axis_fn) -> bool:
+    return ax in ("H", "V") and not _bumpout_has_arc(arc_flags, i, gap, len(p)) and _bumpout_valid(p, i, gap, ax, res, edge_axis_fn)
+
+
 def _try_align_bumpout_at(p: list, i: int, gap: int, res: float, arc_flags: list, edge_axis_fn) -> bool:
     n, ax = len(p), edge_axis_fn(p[i], p[(i + 1) % len(p)])
-    if ax not in ("H", "V") or _bumpout_has_arc(arc_flags, i, gap, n) or not _bumpout_valid(p, i, gap, ax, res, edge_axis_fn):
+    if not _bumpout_ready(p, i, gap, ax, res, arc_flags, edge_axis_fn):
         return False
     along, perp = (0, 1) if ax == "H" else (1, 0)
     move_i, ref_p = _pick_bumpout_move(p, i, gap, along, perp)

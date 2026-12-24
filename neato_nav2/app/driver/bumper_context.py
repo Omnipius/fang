@@ -212,3 +212,49 @@ def ray_clears_point(
             return False
         saw_clear = saw_clear or (st > 0)
     return saw_clear
+
+
+def side_ray_to_pt(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float):
+    dd = d % 360
+    if (248 <= dd <= 258) or (294 <= dd <= 302):
+        return None
+    r = _valid_range(ranges[dd], 0.14, 5.05)
+    if r is None:
+        return None
+    px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
+    return (px, s_py) if (-0.20 <= px <= 0.26 and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28)) else None
+
+
+def bumper_side_sign(bmask: int) -> int:
+    if bool(bmask & 12) and not (bmask & 3):
+        return -1
+    return 1 if (bool(bmask & 3) and not (bmask & 12)) else 0
+
+
+def bumper_kin_params(kin: dict) -> tuple:
+    return (
+        float(kin.get("turret_to_front_m", 0.2454)),
+        float(kin.get("turret_to_rear_m", 0.0907)),
+        float(kin.get("d_half_w", 0.1680)),
+        float(kin.get("d_front_x", 0.1525)),
+        float(kin.get("laser_x_offset", -0.0929)),
+    )
+
+
+def mapped_wall_eligible(profile: str, bmask: int, is_snag: bool, is_center_frontal: bool) -> bool:
+    return (not is_snag) and bool(bmask) and (not is_center_frontal) and profile == "edge"
+
+
+def front_tap_far_from_pose(on_mapped_wall: bool, bmask: int, x: float, y: float, amcl_pose) -> bool:
+    return (not on_mapped_wall) and bool(bmask & 6) and math.hypot(x - amcl_pose[0], y - amcl_pose[1]) >= 0.28
+
+
+def nudge_cell_free(smap: dict, nx: float, ny: float) -> bool:
+    hb, wb = int(smap["h"]), int(smap["w"])
+    rr, cc = (hb - 1) - int(round((ny - float(smap["oy"])) / float(smap["res"]))), int(round((nx - float(smap["ox"])) / float(smap["res"])))
+    return 0 <= rr < hb and 0 <= cc < wb and bool(smap["free"][rr, cc]) and float(smap["dist_map"][rr, cc]) >= 0.14
+
+
+def nudge_err_ok(cur_err: float, new_err: float, cur_inl: float, new_inl: float) -> bool:
+    err_ok = (new_err <= cur_err) if cur_err <= 0.04 else (new_err <= cur_err + 0.002)
+    return err_ok and new_err <= 0.065 and new_inl >= max(0.45, cur_inl - 0.02)

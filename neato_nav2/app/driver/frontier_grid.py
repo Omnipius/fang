@@ -255,3 +255,38 @@ def plan_frontier_path(
         return []
     pruned = _prune_path_los(safe_c, raw_path)
     return [(round(x, 3), round(y, 3)) for x, y in (_cell_to_world(r, c, h, k, res, ox, oy) for r, c in pruned)]
+
+
+def explore_attempt_aborted(stop_ev, drv, attempt: int) -> bool:
+    if stop_ev.is_set() or getattr(drv, "wheel_drops", False):
+        return True
+    return attempt > 1 and stop_ev.wait(2.0)
+
+
+def move_step_succeeded(mv) -> bool:
+    return bool((mv or {}).get("success", False) and (mv or {}).get("status", "done") == "done")
+
+
+def driver_has_fault(drv) -> bool:
+    return bool(getattr(drv, "wheel_drops", False) or getattr(drv, "last_error", ""))
+
+
+def driver_sensor_flags(drv, track_telem: bool) -> tuple:
+    has_telem = (not track_telem) or (float(getattr(drv, "_last_telem_ts", 0.0)) > 0.0)
+    return has_telem, int(getattr(drv, "valid_rays", 0)) >= 50
+
+
+def update_goal_attempt(attempts: list, failed: list, gx: float, gy: float, moved_m: float) -> int:
+    hit = next((e for e in attempts if math.hypot(gx - e[0], gy - e[1]) < 0.35), None)
+    if hit is None:
+        hit = [gx, gy, 0]
+        attempts.append(hit)
+    hit[2] += 1
+    if moved_m < 0.25 or hit[2] >= 2:
+        failed.append((gx, gy))
+    return hit[2]
+
+
+def reset_if_has(obj, method: str):
+    if obj is not None and hasattr(obj, method):
+        getattr(obj, method)()

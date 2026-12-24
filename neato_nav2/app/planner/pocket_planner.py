@@ -18,19 +18,21 @@ from planner.grid_routing import (
 from planner.stripe_planner import _endpoint_dist, _extract_runs
 
 
+def _stamp_disk_at(covered: np.ndarray, cr: int, cc: int, h: int, w: int, offsets: list):
+    for dy, dx in offsets:
+        rr, cc2 = cr + dy, cc + dx
+        if 0 <= rr < h and 0 <= cc2 < w:
+            covered[rr, cc2] = True
+
+
 def _stamp_segment(covered: np.ndarray, p0: tuple, p1: tuple, brush_r: float = 2.5):
-    h, w = covered.shape
-    r0, c0, r1, c1 = float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])
+    h, w, (r0, c0, r1, c1) = covered.shape[0], covered.shape[1], (float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]))
     steps = max(2, int(math.ceil(math.hypot(r1 - r0, c1 - c0) * 2.0)))
     ri, r2 = int(math.ceil(brush_r)), brush_r * brush_r + 1e-6
     offsets = [(dy, dx) for dy in range(-ri, ri + 1) for dx in range(-ri, ri + 1) if dx * dx + dy * dy <= r2]
     for k in range(steps + 1):
         t = k / float(steps)
-        cr, cc = int(round(r0 + t * (r1 - r0))), int(round(c0 + t * (c1 - c0)))
-        for dy, dx in offsets:
-            rr, cc2 = cr + dy, cc + dx
-            if 0 <= rr < h and 0 <= cc2 < w:
-                covered[rr, cc2] = True
+        _stamp_disk_at(covered, int(round(r0 + t * (r1 - r0))), int(round(c0 + t * (c1 - c0))), h, w, offsets)
 
 
 def _enqueue_8nbrs(mask: np.ndarray, vis: np.ndarray, cr: int, cc: int, h: int, w: int, comp: list, q: deque):
@@ -197,38 +199,32 @@ def _roi_for_pairs(picked: list, start_rc: tuple, h: int, w: int, pad: int = 14)
     )
 
 
+def _comp_mask_from_pts(comp: list, shape: tuple) -> np.ndarray:
+    mask = np.zeros(shape, dtype=bool)
+    rs, cs = zip(*comp)
+    mask[list(rs), list(cs)] = True
+    return mask
+
+
 def _plan_pocket_stripes(
-    rem_uncov: np.ndarray,
-    pocket_nav: np.ndarray,
-    safe_nav: np.ndarray,
-    angles: list,
-    lane_step: int,
-    start_rc: tuple,
-    res: float = 0.05,
+    rem_uncov: np.ndarray, pocket_nav: np.ndarray, safe_nav: np.ndarray,
+    angles: list, lane_step: int, start_rc: tuple, res: float = 0.05,
 ) -> list:
     """Add PCA/orthogonal & curved-corridor sweeps for >=0.06 m^2 pockets and between-furniture aisles."""
     min_comp = area_cells_for_m2(0.06, res, min_cells=12)
     if int(np.count_nonzero(rem_uncov)) < min_comp or not angles:
         return []
-    h, w = rem_uncov.shape
-    vis = np.zeros_like(rem_uncov, dtype=bool)
-    cov_extra = np.zeros_like(rem_uncov, dtype=bool)
-    picked, step_c = [], max(4.0, float(lane_step))
+    vis, cov_extra, picked, step_c = np.zeros_like(rem_uncov, dtype=bool), np.zeros_like(rem_uncov, dtype=bool), [], max(4.0, float(lane_step))
     ry, rx = np.nonzero(rem_uncov)
     for r0, c0 in zip(ry.tolist(), rx.tolist()):
-        if vis[r0, c0]:
+        if vis[r0, c0] or len(comp := _collect_8conn_comp(rem_uncov, vis, r0, c0)) < min_comp:
             continue
-        comp = _collect_8conn_comp(rem_uncov, vis, r0, c0)
-        if len(comp) < min_comp:
-            continue
-        comp_mask = np.zeros_like(rem_uncov, dtype=bool)
-        for rr, cc in comp:
-            comp_mask[rr, cc] = True
+        comp_mask = _comp_mask_from_pts(comp, rem_uncov.shape)
         picked.extend(_pocket_sweeps_for_comp(comp, pocket_nav, comp_mask, cov_extra, angles, step_c, res=res))
         picked.extend(_pocket_corridor_fallback(comp_mask, cov_extra, safe_nav, res=res))
     if not picked:
         return []
-    roi = _roi_for_pairs(picked, start_rc, h, w, pad=cells_for_m(0.70, res, min_cells=14))
+    roi = _roi_for_pairs(picked, start_rc, *rem_uncov.shape, pad=cells_for_m(0.70, res, min_cells=14))
     return _order_pairs_dijkstra(picked, safe_nav, start_rc, roi, res=res)
 
 
@@ -430,6 +426,14 @@ def filter_and_cluster_leg_probes(
     return [_order_probe_cluster([kept[k][0] for k in cl], safe_leg, start_rc, roi, r_f) for cl in _cluster_probe_indices(kept, r_f) if _probe_cluster_worthy(kept, cl)]
 
 
+def _enqueue_ext_nbrs(ec_obs: np.ndarray, ext_obs: np.ndarray, q: deque, cr: int, cc: int, sh: int, sw: int):
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        nr, nc = cr + dr, cc + dc
+        if 0 <= nr < sh and 0 <= nc < sw and ec_obs[nr, nc] and not ext_obs[nr, nc]:
+            ext_obs[nr, nc] = True
+            q.append((nr, nc))
+
+
 def _flood_ext_obs(ec_obs: np.ndarray) -> np.ndarray:
     sh, sw = ec_obs.shape
     ext_obs = np.zeros_like(ec_obs, dtype=bool)
@@ -441,11 +445,7 @@ def _flood_ext_obs(ec_obs: np.ndarray) -> np.ndarray:
     ext_obs[by, bx] = True
     while q:
         cr, cc = q.popleft()
-        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nr, nc = cr + dr, cc + dc
-            if 0 <= nr < sh and 0 <= nc < sw and ec_obs[nr, nc] and not ext_obs[nr, nc]:
-                ext_obs[nr, nc] = True
-                q.append((nr, nc))
+        _enqueue_ext_nbrs(ec_obs, ext_obs, q, cr, cc, sh, sw)
     return ext_obs
 
 

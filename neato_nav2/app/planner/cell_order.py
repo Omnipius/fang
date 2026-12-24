@@ -173,34 +173,36 @@ def _hk_multi_reconstruct(par: list, full: int, best_i: int, best_v: int) -> lis
     return seq
 
 
+def _pick_greedy_block(rem: list, dmap, h: int, w: int, cur_rc: tuple) -> tuple:
+    best_c, best_pick = 1e18, None
+    for bi, vl in enumerate(rem):
+        for runs, intra, rlen in vl:
+            d_step = _ep_dist(dmap, h, w, runs[0][0], cur_rc)
+            if d_step + intra < best_c:
+                best_c, best_pick = d_step + intra, (bi, runs, intra, rlen, d_step)
+    return best_pick
+
+
+def _greedy_exit_dist(safe_nav: np.ndarray, all_runs: list, cur_rc: tuple, exit_rc, roi: tuple, res: float) -> float:
+    if exit_rc is None or not all_runs:
+        return 0.0
+    dm_e = _sub_dmap(safe_nav, exit_rc, roi, None, res=res)
+    return _ep_dist(dm_e, *safe_nav.shape, cur_rc, exit_rc)
+
+
 def _greedy_multi_blocks(clean_bv: list, safe_nav: np.ndarray, start_rc: tuple, exit_rc, roi: tuple, res: float) -> tuple:
-    h, w = safe_nav.shape
-    rem = list(clean_bv)
-    cur_rc = (float(start_rc[0]), float(start_rc[1]))
-    all_runs, run_cells, jump_cells, d_start_first = [], 0.0, 0.0, 0.0
+    h, w, rem = safe_nav.shape[0], safe_nav.shape[1], list(clean_bv)
+    cur_rc, all_runs, run_cells, jump_cells, d_start_first = (float(start_rc[0]), float(start_rc[1])), [], 0.0, 0.0, 0.0
     while rem:
         dmap = _sub_dmap(safe_nav, cur_rc, roi, _block_targets(rem, safe_nav), res=res)
-        best_c, best_pick = 1e18, None
-        for bi, vl in enumerate(rem):
-            for vi, (runs, intra, rlen) in enumerate(vl):
-                cost = _ep_dist(dmap, h, w, runs[0][0], cur_rc) + intra
-                if cost < best_c:
-                    best_c, best_pick = cost, (bi, runs, intra, rlen, _ep_dist(dmap, h, w, runs[0][0], cur_rc))
-        bi, runs, intra, rlen, d_step = best_pick
+        bi, runs, intra, rlen, d_step = _pick_greedy_block(rem, dmap, h, w, cur_rc)
         rem.pop(bi)
-        if all_runs:
-            jump_cells += d_step
-        else:
-            d_start_first = d_step
-        jump_cells += intra
+        jump_cells += (d_step if all_runs else 0.0) + intra
+        d_start_first = d_start_first if all_runs else d_step
         run_cells += rlen
         all_runs.extend(runs)
         cur_rc = runs[-1][-1]
-    d_end = 0.0
-    if exit_rc is not None and all_runs:
-        dm_e = _sub_dmap(safe_nav, exit_rc, roi, None, res=res)
-        d_end = _ep_dist(dm_e, h, w, cur_rc, exit_rc)
-    return all_runs, (run_cells + jump_cells) * res, jump_cells, d_start_first, d_end
+    return all_runs, (run_cells + jump_cells) * res, jump_cells, d_start_first, _greedy_exit_dist(safe_nav, all_runs, cur_rc, exit_rc, roi, res)
 
 
 def _hk_multi_relax_mask(dp: list, par: list, mask: int, m: int, clean_bv: list, d_pair: dict) -> None:
@@ -430,13 +432,18 @@ def _floop_targets(loop_cands: list, edge_safe: np.ndarray):
     return {p for p in pts if edge_safe[p]} or None
 
 
-def _solve_floop_dp(loop_cands: list, dm_st, edge_safe: np.ndarray, z_roi: tuple, targets, cur_rc: tuple, res: float, dist_fn) -> list:
-    h, w, m = edge_safe.shape[0], edge_safe.shape[1], len(loop_cands)
-    size, idxs = 1 << m, _all_dp_indices([len(c[1]) for c in loop_cands])
+def _init_floop_dp(loop_cands: list, dm_st, cur_rc: tuple, h: int, w: int, dist_fn) -> tuple:
+    m, size = len(loop_cands), 1 << len(loop_cands)
     dp = [[[(1e18, 1e18)] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
     par = [[[None] * len(loop_cands[i][1]) for i in range(m)] for _ in range(size)]
+    idxs = _all_dp_indices([len(c[1]) for c in loop_cands])
     for i, vi in idxs:
         dp[1 << i][i][vi] = (dist_fn(dm_st, loop_cands[i][1][vi][2], cur_rc, h, w), 0.0)
+    return dp, par, idxs, size
+
+
+def _solve_floop_dp(loop_cands: list, dm_st, edge_safe: np.ndarray, z_roi: tuple, targets, cur_rc: tuple, res: float, dist_fn) -> list:
+    dp, par, idxs, size = _init_floop_dp(loop_cands, dm_st, cur_rc, edge_safe.shape[0], edge_safe.shape[1], dist_fn)
     dm_cache = {}
     for mask in range(1, size):
         _hk_floop_relax_mask(dp, par, mask, loop_cands, dm_cache, edge_safe, z_roi, targets, res, dist_fn)
@@ -457,21 +464,7 @@ def _hk_floop_relax_mask(dp: list, par: list, mask: int, loop_cands: list, dm_ca
             _hk_floop_relax(dp, par, mask, i, vi, loop_cands, dm_i, h, w, dist_fn)
 
 
-def order_furniture_loops_opt(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc: tuple, ctx: dict, snap_fn, dist_fn, rot_fn=None) -> tuple:
-    """Jointly optimize furniture loop visitation order and entry/exit vertex via Held-Karp DP."""
-    raw_floops = [fl for fl in raw_floops if len(fl) >= 3]
-    if not raw_floops:
-        return [], cur_rc
-    if len(raw_floops) > 6:
-        return _greedy_furniture_loops(raw_floops, z, z_mask, cur_rc, ctx, snap_fn, dist_fn, rot_fn)
-    h, w, edge_safe, res = ctx["h"], ctx["w"], ctx["edge_safe"], ctx["res"]
-    pad = cells_for_m(0.60, res, min_cells=12)
-    zr, zc = np.nonzero(z_mask)
-    z_roi = (max(0, int(zr.min()) - pad), min(h - 1, int(zr.max()) + pad), max(0, int(zc.min()) - pad), min(w - 1, int(zc.max()) + pad))
-    loop_cands = [_floop_candidate_pts(fl, edge_safe, res) for fl in raw_floops]
-    targets = _floop_targets(loop_cands, edge_safe)
-    dm_st = _dijkstra_dist_map(edge_safe, cur_rc, bound_box=z_roi, targets=targets, res=res)
-    seq = _solve_floop_dp(loop_cands, dm_st, edge_safe, z_roi, targets, cur_rc, res, dist_fn)
+def _apply_floop_seq(seq: list, loop_cands: list, z: dict, cur_rc: tuple, ctx: dict, snap_fn) -> tuple:
     floops = []
     for ci, cv in seq:
         base, pts = loop_cands[ci]
@@ -480,3 +473,18 @@ def order_furniture_loops_opt(raw_floops: list, z: dict, z_mask: np.ndarray, cur
             floops.append(clean_fl)
             cur_rc = (clean_fl[-1][0], clean_fl[-1][1])
     return floops, cur_rc
+
+
+def order_furniture_loops_opt(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc: tuple, ctx: dict, snap_fn, dist_fn, rot_fn=None) -> tuple:
+    """Jointly optimize furniture loop visitation order and entry/exit vertex via Held-Karp DP."""
+    raw_floops = [fl for fl in raw_floops if len(fl) >= 3]
+    if not raw_floops:
+        return [], cur_rc
+    if len(raw_floops) > 6:
+        return _greedy_furniture_loops(raw_floops, z, z_mask, cur_rc, ctx, snap_fn, dist_fn, rot_fn)
+    edge_safe, res = ctx["edge_safe"], ctx["res"]
+    z_roi = _zone_floop_roi(z_mask, ctx["h"], ctx["w"], res)
+    loop_cands = [_floop_candidate_pts(fl, edge_safe, res) for fl in raw_floops]
+    targets = _floop_targets(loop_cands, edge_safe)
+    dm_st = _dijkstra_dist_map(edge_safe, cur_rc, bound_box=z_roi, targets=targets, res=res)
+    return _apply_floop_seq(_solve_floop_dp(loop_cands, dm_st, edge_safe, z_roi, targets, cur_rc, res, dist_fn), loop_cands, z, cur_rc, ctx, snap_fn)
