@@ -40,33 +40,55 @@ def known_legs_cache_key(map_pgm: str, disp_pgm: str) -> tuple:
     )
 
 
+def _is_xy_pair(p) -> bool:
+    return isinstance(p, (list, tuple)) and len(p) >= 2
+
+
+def _append_xy_pair(pts: list, p) -> None:
+    if _is_xy_pair(p):
+        pts.append((float(p[0]), float(p[1])))
+
+
+def _append_xy_pairs(pts: list, raw) -> None:
+    for p in raw or []:
+        _append_xy_pair(pts, p)
+
+
 def _append_outline_item_pts(pts: list, item: dict):
     for key in ("legs", "corners"):
-        for p in item.get(key) or []:
-            if isinstance(p, (list, tuple)) and len(p) >= 2:
-                pts.append((float(p[0]), float(p[1])))
+        _append_xy_pairs(pts, item.get(key))
+
+
+def _maybe_append_outline_dict(pts: list, item) -> None:
+    if isinstance(item, dict):
+        _append_outline_item_pts(pts, item)
 
 
 def _extract_outline_legs(outlines: list) -> list:
     pts = []
     for item in outlines or []:
-        if isinstance(item, dict):
-            _append_outline_item_pts(pts, item)
+        _maybe_append_outline_dict(pts, item)
     return pts
 
 
-def _load_leg_pixels(map_pgm: str, display_pgm: str, smap: dict) -> list:
-    if not (map_pgm and display_pgm and os.path.exists(map_pgm) and os.path.exists(display_pgm)):
-        return []
-    with Image.open(map_pgm) as nim, Image.open(display_pgm) as dim:
-        nav_arr, disp_arr = np.array(nim.convert("L")), np.array(dim.convert("L"))
-    if nav_arr.shape != disp_arr.shape:
-        return []
+def _both_files_exist(a: str, b: str) -> bool:
+    return bool(a and b and os.path.exists(a) and os.path.exists(b))
+
+
+def _leg_arr_to_world(nav_arr: np.ndarray, disp_arr: np.ndarray, smap: dict) -> list:
     rs, cs = np.nonzero((nav_arr >= 230) & (disp_arr < 100))
     if not len(rs):
         return []
     res, ox, oy, h = float(smap.get("res", 0.05)), float(smap.get("ox", 0.0)), float(smap.get("oy", 0.0)), nav_arr.shape[0]
     return list(zip((ox + cs.astype(np.float64) * res).tolist(), (oy + ((h - 1) - rs.astype(np.float64)) * res).tolist()))
+
+
+def _load_leg_pixels(map_pgm: str, display_pgm: str, smap: dict) -> list:
+    if not _both_files_exist(map_pgm, display_pgm):
+        return []
+    with Image.open(map_pgm) as nim, Image.open(display_pgm) as dim:
+        nav_arr, disp_arr = np.array(nim.convert("L")), np.array(dim.convert("L"))
+    return _leg_arr_to_world(nav_arr, disp_arr, smap) if nav_arr.shape == disp_arr.shape else []
 
 
 def load_known_leg_points(map_pgm: str, display_pgm: str, smap: dict, outlines_paths=None) -> tuple:
@@ -77,38 +99,37 @@ def load_known_leg_points(map_pgm: str, display_pgm: str, smap: dict, outlines_p
     return (np.array(pts, dtype=np.float64) if pts else np.zeros((0, 2), dtype=np.float64)), (outlines or [])
 
 
+def _nearest_wall_vec(struct_dmap: np.ndarray, rr: int, cc: int, h: int, w: int, res: float, ox: float, oy: float, cx: float, cy: float):
+    pad = max(2, min(28, int(math.ceil(0.24 / max(1e-4, res)))))
+    r0, r1 = max(0, rr - pad), min(h, rr + pad + 1)
+    c0, c1 = max(0, cc - pad), min(w, cc + pad + 1)
+    wr_l, wc_l = np.nonzero(struct_dmap[r0:r1, c0:c1] <= res * 0.75)
+    if len(wr_l) == 0:
+        return None
+    dr, dc = (wr_l + r0) - rr, (wc_l + c0) - cc
+    idx = int(np.argmin(dr * dr + dc * dc))
+    return (ox + int(wc_l[idx] + c0) * res - cx, oy + ((h - 1) - int(wr_l[idx] + r0)) * res - cy)
+
+
+def _rc_in_bounds(rr: int, cc: int, h: int, w: int) -> bool:
+    return 0 <= rr < h and 0 <= cc < w
+
+
 def nearest_wall_info(cx: float, cy: float, struct_dmap: np.ndarray, smap: dict) -> tuple:
     """Return (wall_dist_m, (dx, dy) toward nearest occupied wall cell) or (9.9, None)."""
     if struct_dmap is None or smap is None:
         return 9.9, None
-    h, w = int(smap["h"]), int(smap["w"])
-    res = float(smap["res"])
-    ox, oy = float(smap["ox"]), float(smap["oy"])
-    rr = (h - 1) - int(round((cy - oy) / res))
-    cc = int(round((cx - ox) / res))
-    if not (0 <= rr < h and 0 <= cc < w):
+    h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
+    rr, cc = (h - 1) - int(round((cy - oy) / res)), int(round((cx - ox) / res))
+    if not _rc_in_bounds(rr, cc, h, w):
         return 9.9, None
     wd = float(struct_dmap[rr, cc])
-    if wd > 0.22:
-        return wd, None
-    pad = max(2, min(28, int(math.ceil(0.24 / max(1e-4, res)))))
-    r0, r1 = max(0, rr - pad), min(h, rr + pad + 1)
-    c0, c1 = max(0, cc - pad), min(w, cc + pad + 1)
-    sub = struct_dmap[r0:r1, c0:c1]
-    wr_l, wc_l = np.nonzero(sub <= res * 0.75)
-    if len(wr_l) == 0:
-        return wd, None
-    dr = (wr_l + r0) - rr
-    dc = (wc_l + c0) - cc
-    idx = int(np.argmin(dr * dr + dc * dc))
-    wx = ox + int(wc_l[idx] + c0) * res
-    wy = oy + ((h - 1) - int(wr_l[idx] + r0)) * res
-    return wd, (wx - cx, wy - cy)
+    return (wd, None) if wd > 0.22 else (wd, _nearest_wall_vec(struct_dmap, rr, cc, h, w, res, ox, oy, cx, cy))
 
 
 def _extract_xy_pts(item: dict) -> list:
     raw = item.get("legs") or item.get("corners") or []
-    return [(float(p[0]), float(p[1])) for p in raw if isinstance(p, (list, tuple)) and len(p) >= 2]
+    return [(float(p[0]), float(p[1])) for p in filter(_is_xy_pair, raw)]
 
 
 def _valid_outline_xy(item) -> tuple:
@@ -118,12 +139,14 @@ def _valid_outline_xy(item) -> tuple:
     return [p[0] for p in pts], [p[1] for p in pts]
 
 
+def _item_near_point(item, cx: float, cy: float, max_dist_m: float):
+    xs, ys = _valid_outline_xy(item)
+    hit = bool(xs) and any(math.hypot(x - cx, y - cy) <= max_dist_m for x, y in zip(xs, ys))
+    return str(item.get("kind") or "furniture") if hit else None
+
+
 def _outline_near_point(cx: float, cy: float, outlines: list, max_dist_m: float = 0.15):
-    for item in outlines or []:
-        xs, ys = _valid_outline_xy(item)
-        if xs and any(math.hypot(x - cx, y - cy) <= max_dist_m for x, y in zip(xs, ys)):
-            return str(item.get("kind") or "furniture")
-    return None
+    return next((k for item in (outlines or []) if (k := _item_near_point(item, cx, cy, max_dist_m)) is not None), None)
 
 
 def nearest_known_leg_info(
@@ -156,6 +179,15 @@ def compute_wall_nudge_candidate(
     return (cur_x + (vx / norm) * step, cur_y + (vy / norm) * step, cur_yaw)
 
 
+def _ray_hits_near(tx: float, ty: float, rth: float, deg: int, rng, px: float, py: float, r2_lim: float) -> bool:
+    r = _valid_range(rng, 0.16, 3.5)
+    if r is None:
+        return False
+    ang = rth + math.radians(deg)
+    hx, hy = tx + r * math.cos(ang), ty + r * math.sin(ang)
+    return (hx - px) ** 2 + (hy - py) ** 2 <= r2_lim
+
+
 def lidar_hits_near_point(
     rx: float, ry: float, rth: float, lx_off: float, ly_off: float,
     ranges: list, px: float, py: float, radius_m: float = 0.12,
@@ -166,15 +198,11 @@ def lidar_hits_near_point(
     ca, sa = math.cos(rth), math.sin(rth)
     tx, ty = rx + ca * lx_off - sa * ly_off, ry + sa * lx_off + ca * ly_off
     r2_lim = float(radius_m) * float(radius_m)
-    for deg, rng in enumerate(ranges):
-        r = _valid_range(rng, 0.16, 3.5)
-        if r is None:
-            continue
-        ang = rth + math.radians(deg)
-        hx, hy = tx + r * math.cos(ang), ty + r * math.sin(ang)
-        if (hx - px) ** 2 + (hy - py) ** 2 <= r2_lim:
-            return True
-    return False
+    return any(_ray_hits_near(tx, ty, rth, deg, rng, px, py, r2_lim) for deg, rng in enumerate(ranges))
+
+
+def _ray_clear_match(perp: float, r: float, d_pt: float, proj: float, pass_tol_m: float, beyond_m: float) -> bool:
+    return perp <= pass_tol_m and r >= d_pt + beyond_m and proj <= r - beyond_m
 
 
 def _ray_point_status(dx_p: float, dy_p: float, d_pt: float, r: float, ang: float, pass_tol_m: float, beyond_m: float) -> int:
@@ -186,7 +214,18 @@ def _ray_point_status(dx_p: float, dy_p: float, d_pt: float, r: float, ang: floa
     perp = abs(dx_p * (-uy) + dy_p * ux)
     if perp <= 0.03 and (d_pt - 0.06) <= r < (d_pt + beyond_m):
         return -1
-    return 1 if (perp <= pass_tol_m and r >= d_pt + beyond_m and proj <= r - beyond_m) else 0
+    return 1 if _ray_clear_match(perp, r, d_pt, proj, pass_tol_m, beyond_m) else 0
+
+
+def _ray_clear_status_at(dx_p: float, dy_p: float, d_pt: float, rth: float, deg: int, rng, pass_tol_m: float, beyond_m: float) -> int:
+    r = _valid_range(rng, 0.16, 5.0)
+    if r is None:
+        return 0
+    return _ray_point_status(dx_p, dy_p, d_pt, r, rth + math.radians(deg), pass_tol_m, beyond_m)
+
+
+def _ray_statuses_clear(sts: list) -> bool:
+    return (not any(st < 0 for st in sts)) and any(st > 0 for st in sts)
 
 
 def ray_clears_point(
@@ -197,21 +236,16 @@ def ray_clears_point(
     if not ranges:
         return False
     ca, sa = math.cos(rth), math.sin(rth)
-    tx, ty = rx + ca * lx_off - sa * ly_off, ry + sa * lx_off + ca * ly_off
-    dx_p, dy_p = px - tx, py - ty
+    dx_p, dy_p = px - (rx + ca * lx_off - sa * ly_off), py - (ry + sa * lx_off + ca * ly_off)
     d_pt = math.hypot(dx_p, dy_p)
     if d_pt < 0.18:
         return False
-    saw_clear = False
-    for deg, rng in enumerate(ranges):
-        r = _valid_range(rng, 0.16, 5.0)
-        if r is None:
-            continue
-        st = _ray_point_status(dx_p, dy_p, d_pt, r, rth + math.radians(deg), float(pass_tol_m), float(beyond_m))
-        if st < 0:
-            return False
-        saw_clear = saw_clear or (st > 0)
-    return saw_clear
+    ptol, bnd = float(pass_tol_m), float(beyond_m)
+    return _ray_statuses_clear([_ray_clear_status_at(dx_p, dy_p, d_pt, rth, deg, rng, ptol, bnd) for deg, rng in enumerate(ranges)])
+
+
+def _side_pt_in_band(px: float, s_py: float, d_half_w: float) -> bool:
+    return -0.20 <= px <= 0.26 and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28)
 
 
 def side_ray_to_pt(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float):
@@ -222,7 +256,7 @@ def side_ray_to_pt(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w
     if r is None:
         return None
     px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
-    return (px, s_py) if (-0.20 <= px <= 0.26 and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28)) else None
+    return (px, s_py) if _side_pt_in_band(px, s_py, d_half_w) else None
 
 
 def bumper_side_sign(bmask: int) -> int:
@@ -260,15 +294,23 @@ def nudge_err_ok(cur_err: float, new_err: float, cur_inl: float, new_inl: float)
     return err_ok and new_err <= 0.065 and new_inl >= max(0.45, cur_inl - 0.02)
 
 
-def ols_line_fit(inliers: list):
+def _mean_xy(inliers: list) -> tuple:
     n = len(inliers)
-    mx, my = sum(p[0] for p in inliers) / n, sum(p[1] for p in inliers) / n
+    return sum(p[0] for p in inliers) / n, sum(p[1] for p in inliers) / n
+
+
+def _ols_rmse(inliers: list, slope: float, ry0: float) -> float:
+    return math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / len(inliers))
+
+
+def ols_line_fit(inliers: list):
+    mx, my = _mean_xy(inliers)
     sxx = sum((p[0] - mx) ** 2 for p in inliers)
     if sxx <= 0.004:
         return None
     slope = sum((p[0] - mx) * (p[1] - my) for p in inliers) / sxx
     ry0 = my - slope * mx
-    return slope, ry0, math.sqrt(sum((p[1] - (ry0 + slope * p[0])) ** 2 for p in inliers) / n)
+    return slope, ry0, _ols_rmse(inliers, slope, ry0)
 
 
 def terrain_hazard_points(rx: float, ry: float, rth: float, ahead_m: float = 0.16) -> list:

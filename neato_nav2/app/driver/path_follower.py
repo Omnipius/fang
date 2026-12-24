@@ -35,14 +35,27 @@ class PathFollowerMixin:
         else:
             goal_handle.abort()
 
+    def _poll_wait_goal_tick(self, goal_handle, x: float, y: float) -> bool:
+        if goal_handle.is_cancel_requested:
+            self.goal_cancel_ev.set()
+            return False
+        fb = NavigateToPose.Feedback()
+        fb.distance_remaining = float(math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]))
+        goal_handle.publish_feedback(fb)
+        return True
+
     def _wait_nav_goal_thread(self, goal_handle, x: float, y: float, done_ev: threading.Event):
-        while not done_ev.wait(timeout=0.5):
-            if goal_handle.is_cancel_requested:
-                self.goal_cancel_ev.set()
-                break
-            fb = NavigateToPose.Feedback()
-            fb.distance_remaining = float(math.hypot(x - self.amcl_pose[0], y - self.amcl_pose[1]))
-            goal_handle.publish_feedback(fb)
+        active = True
+        while active and not done_ev.wait(timeout=0.5):
+            active = self._poll_wait_goal_tick(goal_handle, x, y)
+
+    def _stop_wheels_quiet(self):
+        if not getattr(self, "sock", None):
+            return
+        try:
+            self._send_line("#STOP_WHEELS")
+        except Exception:
+            pass
 
     def _run_goal_safe(self, fn) -> int:
         try:
@@ -50,11 +63,7 @@ class PathFollowerMixin:
         except Exception as exc:
             self.last_error = f"Path goal error: {exc}"
             self.get_logger().error(f"[PATH_GOAL_ERROR] Unhandled exception in goal runner: {exc}", exc_info=True)
-            if getattr(self, "sock", None):
-                try:
-                    self._send_line("#STOP_WHEELS")
-                except Exception:
-                    pass
+            self._stop_wheels_quiet()
             return GoalStatus.STATUS_ABORTED
 
     def _nav_goal_worker(self, x: float, y: float, yaw: float, st_holder: dict, done_ev: threading.Event):
@@ -122,13 +131,17 @@ class PathFollowerMixin:
     def _progress_moved(self, pa: tuple, dist_goal: float) -> bool:
         return math.hypot(self.amcl_pose[0] - pa[0], self.amcl_pose[1] - pa[1]) > 0.10 or abs(wrap_angle(self.amcl_pose[2] - pa[2])) > 0.15 or dist_goal < 0.20
 
-    def _update_progress_reset(self, ps: dict, dist_goal: float, now: float):
+    def _maybe_reset_recoveries(self, ps: dict, dist_goal: float):
         drop = 2.0 if self.motion_profile not in ("clean", "edge") else 0.40
-        if ps["recoveries"] > 0 and dist_goal <= (ps["last_rec_dist_goal"] - drop):
-            if drop > 1.0:
-                self.get_logger().info(f"Transit progress ({ps['last_rec_dist_goal'] - dist_goal:.1f}m closer to goal); resetting recoveries ({ps['recoveries']}->0)")
-            ps["recoveries"] = ps["stall_count"] = 0
-            ps["last_rec_dist_goal"] = dist_goal
+        if not (ps["recoveries"] > 0 and dist_goal <= (ps["last_rec_dist_goal"] - drop)):
+            return
+        if drop > 1.0:
+            self.get_logger().info(f"Transit progress ({ps['last_rec_dist_goal'] - dist_goal:.1f}m closer to goal); resetting recoveries ({ps['recoveries']}->0)")
+        ps["recoveries"] = ps["stall_count"] = 0
+        ps["last_rec_dist_goal"] = dist_goal
+
+    def _update_progress_reset(self, ps: dict, dist_goal: float, now: float):
+        self._maybe_reset_recoveries(ps, dist_goal)
         pa = ps["progress_anchor"]
         if self._progress_moved(pa, dist_goal):
             ps["progress_anchor"] = (self.amcl_pose[0], self.amcl_pose[1], self.amcl_pose[2], now)
@@ -136,14 +149,22 @@ class PathFollowerMixin:
             return False
         return bool(self.stalled_ev.is_set() or (now - pa[3] > 15.0))
 
+    def _plan_fallback_goal_pts(self, x: float, y: float, yaw: float, allow_goal_nudge: bool, ls_xy):
+        pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
+        # Never skip a reachable original waypoint just because the detour is wide.
+        self._edge_detour_ok_or_reject(pts, x, y, ls_xy, "Initial Nav2 plan exceeds ideal corridor for edge wp")
+        return pts
+
+    def _build_line_pts_if_any(self, ls_xy, x: float, y: float, via_points):
+        if not ls_xy:
+            return []
+        return self._build_stripe_line_path(ls_xy, (x, y), **({"via_points": via_points} if via_points else {}))
+
     def _plan_initial_goal_pts(self, x: float, y: float, yaw: float, allow_goal_nudge: bool, ls_xy, via_points):
-        pts = self._build_stripe_line_path(ls_xy, (x, y), **({"via_points": via_points} if via_points else {})) if ls_xy else []
-        is_ideal = bool(pts)
-        if not pts:
-            pts = self._plan_with_recovery(x, y, yaw, allow_goal_nudge=allow_goal_nudge)
-            # Never skip a reachable original waypoint just because the detour is wide.
-            self._edge_detour_ok_or_reject(pts, x, y, ls_xy, "Initial Nav2 plan exceeds ideal corridor for edge wp")
-        return pts, is_ideal
+        pts = self._build_line_pts_if_any(ls_xy, x, y, via_points)
+        if pts:
+            return pts, True
+        return self._plan_fallback_goal_pts(x, y, yaw, allow_goal_nudge, ls_xy), False
 
     def _uart_fault_due(self, now_m: float) -> bool:
         if self.uart_fault_ev.is_set():
@@ -163,13 +184,12 @@ class PathFollowerMixin:
             and float(getattr(self, "_last_chamfer_err", 0.0)) >= 0.25
         )
 
+    def _proactive_scan_fresh(self, ps: dict, now: float) -> bool:
+        return self._last_scan_ts > ps["last_scan_check_ts"] and (now - ps["last_scan_check_ts"]) >= 0.45
+
     def _proactive_check_due(self, ps: dict, dist_goal: float, now: float) -> bool:
-        return (
-            bool(ps["pts"]) and int(getattr(self, "_high_err_streak", 0)) < 4
-            and self._last_scan_ts > ps["last_scan_check_ts"]
-            and (now - ps["last_scan_check_ts"]) >= 0.45
-            and (now - ps["last_replan_ts"] > 2.5) and dist_goal > 0.28
-        )
+        ready = bool(ps["pts"]) and int(getattr(self, "_high_err_streak", 0)) < 4
+        return ready and self._proactive_scan_fresh(ps, now) and (now - ps["last_replan_ts"] > 2.5) and dist_goal > 0.28
 
     def _step_path_events(self, ps: dict, now_m: float, abort_check):
         if self._uart_fault_due(now_m):
@@ -190,12 +210,21 @@ class PathFollowerMixin:
         if ps["pts"] and (now - ps["last_replan_ts"] > 2.0) and dist_goal > 0.25:
             self._maybe_rejoin_ideal_line(ps, now)
 
+    def _early_arrive_eligible(self, ps: dict) -> bool:
+        return self.motion_profile in ("clean", "edge") and not ps["has_yaw"]
+
+    @staticmethod
+    def _early_dist_match(min_d: float, dist_goal: float, mid_goal: bool) -> bool:
+        if mid_goal and dist_goal <= 0.11:
+            return True
+        return min_d <= (0.20 if mid_goal else 0.11) and dist_goal >= (min_d + 0.045)
+
     def _goal_overshot_or_close(self, ps: dict, dist_goal: float) -> bool:
-        if self.motion_profile not in ("clean", "edge") or ps["has_yaw"]: return False
+        if not self._early_arrive_eligible(ps):
+            return False
         min_d = min(float(ps.get("min_dist_goal", dist_goal)), dist_goal)
         ps["min_dist_goal"] = min_d
-        if ps["mid_goal"] and dist_goal <= 0.11: return True
-        return min_d <= (0.20 if ps["mid_goal"] else 0.11) and dist_goal >= (min_d + 0.045)
+        return self._early_dist_match(min_d, dist_goal, ps["mid_goal"])
 
     def _finish_early_arrive(self, ps: dict, dist_goal: float):
         self._send_line("#STOP_WHEELS")
@@ -213,6 +242,13 @@ class PathFollowerMixin:
             return self._abort_unrecoverable_drift(ps)
         return None, False
 
+    def _step_proactive_or_rejoin(self, ps: dict, dist_goal: float, now: float, abort_check):
+        if not self._proactive_check_due(ps, dist_goal, now):
+            self._step_post_event_rejoin(ps, dist_goal, now)
+            return None, False
+        st, cont = self._proactive_replan_if_blocked(ps, now, abort_check)
+        return (st, True) if (st is not None or cont) else (None, False)
+
     def _step_path_loop(self, ps: dict, abort_check):
         now_m = time.monotonic()
         self._maybe_send_roam_check(ps, now_m)
@@ -221,13 +257,7 @@ class PathFollowerMixin:
             return st, True
         now, dist_goal = time.monotonic(), math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
         st, handled = self._step_path_checks(ps, now, dist_goal, abort_check)
-        if handled:
-            return st, True
-        if self._proactive_check_due(ps, dist_goal, now):
-            st, cont = self._proactive_replan_if_blocked(ps, now, abort_check)
-            return (st, True) if (st is not None or cont) else (None, False)
-        self._step_post_event_rejoin(ps, dist_goal, now)
-        return None, False
+        return (st, True) if handled else self._step_proactive_or_rejoin(ps, dist_goal, now, abort_check)
 
     def _path_abort_ready(self) -> bool:
         return bool(self.reached_ev.is_set() or self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
@@ -238,37 +268,42 @@ class PathFollowerMixin:
     def _path_wake_ready(self) -> bool:
         return self._path_abort_ready() or self._path_event_ready()
 
+    def _wait_on_cond(self, cond):
+        with cond:
+            if not self._path_wake_ready():
+                cond.wait(timeout=0.35)
+
     def _wait_path_wake(self, cond):
         if self._path_wake_ready():
             return
-        if cond is not None:
-            with cond:
-                if not self._path_wake_ready():
-                    cond.wait(timeout=0.35)
-        else:
-            self.reached_ev.wait(timeout=0.35)
+        self._wait_on_cond(cond) if cond is not None else self.reached_ev.wait(timeout=0.35)
 
     def _poll_wait_exit(self, abort_check):
         if abort_check():
             return self._ev_abort_status()
         return GoalStatus.STATUS_SUCCEEDED if self.reached_ev.is_set() else None
 
+    def _maybe_send_path_keepalive(self, ps: dict):
+        if time.monotonic() - ps["last_ka_ts"] >= 1.5:
+            self._send_line("#KEEPALIVE")
+            ps["last_ka_ts"] = time.monotonic()
+
+    def _path_wait_tick(self, ps: dict, cond, abort_check):
+        self._maybe_send_path_keepalive(ps)
+        done = self._poll_wait_exit(abort_check)
+        if done is not None:
+            return done
+        self._wait_path_wake(cond)
+        done = self._poll_wait_exit(abort_check)
+        return done if done is not None else self._step_path_loop(ps, abort_check)[0]
+
     def _run_path_wait_loop(self, ps: dict, abort_check) -> int:
         cond = getattr(self, "_motion_cond", None)
-        while time.monotonic() < ps["deadline"]:
-            if time.monotonic() - ps["last_ka_ts"] >= 1.5:
-                self._send_line("#KEEPALIVE")
-                ps["last_ka_ts"] = time.monotonic()
-            done = self._poll_wait_exit(abort_check)
-            if done is not None:
-                return done
-            self._wait_path_wake(cond)
-            done = self._poll_wait_exit(abort_check)
-            if done is not None:
-                return done
-            st, _ = self._step_path_loop(ps, abort_check)
-            if st is not None:
-                return st
+        st = None
+        while st is None and time.monotonic() < ps["deadline"]:
+            st = self._path_wait_tick(ps, cond, abort_check)
+        if st is not None:
+            return st
         self.last_error = f"Timed out ({ps['eff_timeout']:.0f}s) navigating to ({ps['x']:.2f}, {ps['y']:.2f})"
         self.get_logger().warning(self.last_error)
         self._send_line("#STOP_WHEELS")
@@ -322,22 +357,27 @@ class PathFollowerMixin:
         ps = self._init_path_state(x, y, yaw, has_yaw, timeout_s, allow_goal_nudge, ls_xy, pts, pts_is_ideal, mid_goal=mid_goal)
         return self._run_path_wait_loop(ps, lambda: self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops)
 
-    def _launch_goal_thread(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
-        def runner():
-            st = self._run_goal_safe(lambda: self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen))
-            if int(getattr(self, "_goal_gen", 0)) != gen:
-                return
-            self.active_nav_path = []
-            if self.active_goal_id == gid:
-                self.nav_state = f"done:{st}"
-                if hasattr(self, "_notify_motion"):
-                    self._notify_motion()
+    def _goal_thread_runner(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
+        st = self._run_goal_safe(lambda: self.execute_path_goal(float(x), float(y), yaw=float(yaw), has_yaw=bool(has_yaw), timeout_s=120.0, line_start=line_start, via_points=via_points, mid_goal=bool(mid_goal), goal_gen=gen))
+        if int(getattr(self, "_goal_gen", 0)) != gen:
+            return
+        self.active_nav_path = []
+        self._mark_goal_done(gid, st)
 
-        self.goal_thread = threading.Thread(target=runner, daemon=True)
+    def _mark_goal_done(self, gid: str, st: int):
+        if self.active_goal_id != gid:
+            return
+        self.nav_state = f"done:{st}"
+        if hasattr(self, "_notify_motion"):
+            self._notify_motion()
+
+    def _launch_goal_thread(self, gid: str, gen: int, x: float, y: float, yaw: float, has_yaw: bool, line_start, via_points, mid_goal: bool):
+        args = (gid, gen, x, y, yaw, has_yaw, line_start, via_points, mid_goal)
+        self.goal_thread = threading.Thread(target=self._goal_thread_runner, args=args, daemon=True)
         self.goal_thread.start()
 
     def start_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: list = None, via_points: list = None, mid_goal: bool = False) -> dict:
-        if not (self.engaged and self.auto_mode and self.sock):
+        if not self._goal_conn_ready():
             return {"success": False, "message": "Engage robot first"}
         gid = goal_id or f"g_{int(time.monotonic() * 1000)}"
         t_prev = getattr(self, "goal_thread", None)
@@ -364,6 +404,11 @@ class PathFollowerMixin:
             line_start=data.get("line_start"), via_points=data.get("via_points"),
         )
 
+    def _join_other_goal_thread(self):
+        t = self.goal_thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=4.0)
+
     def cancel_active_goal(self):
         self.goal_cancel_ev.set()
         if hasattr(self, "_notify_motion"):
@@ -371,8 +416,6 @@ class PathFollowerMixin:
         self.active_nav_path = []
         if self.sock and self.auto_mode:
             self._send_line("#STOP_WHEELS")
-        t = self.goal_thread
-        if t and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=4.0)
+        self._join_other_goal_thread()
         with self.goal_lock:
             self.nav_state = "cancelled"

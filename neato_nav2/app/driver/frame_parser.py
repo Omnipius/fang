@@ -27,15 +27,18 @@ class FrameParserMixin(FrameEventsMixin):
             return
         self._enqueue_handshake_frame(frame)
 
+    def _requeue_handshake_frame(self, frame: str):
+        try:
+            self.handshake_q.get_nowait()
+            self.handshake_q.put_nowait(frame)
+        except queue.Empty:
+            pass
+
     def _enqueue_handshake_frame(self, frame: str):
         try:
             self.handshake_q.put_nowait(frame)
         except queue.Full:
-            try:
-                self.handshake_q.get_nowait()
-                self.handshake_q.put_nowait(frame)
-            except queue.Empty:
-                pass
+            self._requeue_handshake_frame(frame)
 
     def _clear_front_onsets_if_idle(self, now_b: float):
         if getattr(self, "_front_clear_ts", 0.0) <= 0.0:
@@ -43,18 +46,20 @@ class FrameParserMixin(FrameEventsMixin):
         if (now_b - getattr(self, "_front_clear_ts", 0.0)) >= 0.35:
             self._lfront_onset_ts = self._rfront_onset_ts = 0.0
 
+    def _note_front_onset(self, attr: str, active: bool, now_b: float):
+        if active and getattr(self, attr, 0.0) <= 0.0:
+            setattr(self, attr, now_b)
+
     def _update_front_bumper_onsets(self, bmask: int, now_b: float):
         lf_on, rf_on = bool(bmask & 2), bool(bmask & 4)
-        if lf_on and getattr(self, "_lfront_onset_ts", 0.0) <= 0.0:
-            self._lfront_onset_ts = now_b
-        if rf_on and getattr(self, "_rfront_onset_ts", 0.0) <= 0.0:
-            self._rfront_onset_ts = now_b
+        self._note_front_onset("_lfront_onset_ts", lf_on, now_b)
+        self._note_front_onset("_rfront_onset_ts", rf_on, now_b)
         if lf_on or rf_on:
             self._front_clear_ts = 0.0
         else:
             self._clear_front_onsets_if_idle(now_b)
 
-    def _apply_optional_telem_fields(self, parts: list):
+    def _apply_telem_rpms_and_wall(self, parts: list):
         if len(parts) >= 13:
             self.vext_v = float(parts[12])
         if len(parts) >= 14:
@@ -63,10 +68,12 @@ class FrameParserMixin(FrameEventsMixin):
             self.brush_rpm = int(parts[14])
         if len(parts) >= 16:
             self.wall_sensor_mm = float(parts[15])
+
+    def _apply_optional_telem_fields(self, parts: list):
+        self._apply_telem_rpms_and_wall(parts)
         self.lds_wall_gap_mm = float(parts[16]) if len(parts) >= 17 else -1.0
         if len(parts) >= 19:
-            self.tilt_pitch_deg = float(parts[17])
-            self.tilt_roll_deg = float(parts[18])
+            self.tilt_pitch_deg, self.tilt_roll_deg = float(parts[17]), float(parts[18])
 
     def _notify_motion(self):
         cond = getattr(self, "_motion_cond", None)
@@ -119,57 +126,84 @@ class FrameParserMixin(FrameEventsMixin):
             pass
 
     @staticmethod
-    def _parse_scan_ranges(pts_str: str) -> tuple:
+    def _scan_tok_valid(deg: int, dist_mm: int) -> bool:
+        return 0 <= deg < 360 and 160 <= dist_mm <= 5050
+
+    @classmethod
+    def _parse_scan_tok(cls, ranges: list, tok: str) -> int:
+        if ":" not in tok:
+            return 0
+        try:
+            deg, dist_mm = (int(x) for x in tok.split(":", 1))
+        except ValueError:
+            return 0
+        if not cls._scan_tok_valid(deg, dist_mm):
+            return 0
+        ranges[deg] = dist_mm / 1000.0
+        return 1
+
+    @classmethod
+    def _parse_scan_ranges(cls, pts_str: str) -> tuple:
         ranges = [float("inf")] * 360
-        valid = 0
         if not pts_str:
-            return ranges, valid
-        for tok in pts_str.split(","):
-            if ":" not in tok:
-                continue
-            try:
-                d_s, mm_s = tok.split(":", 1)
-                deg, dist_mm = int(d_s), int(mm_s)
-                if 0 <= deg < 360 and 160 <= dist_mm <= 5050:
-                    ranges[deg] = dist_mm / 1000.0
-                    valid += 1
-            except ValueError:
-                continue
-        return ranges, valid
+            return ranges, 0
+        return ranges, sum(cls._parse_scan_tok(ranges, tok) for tok in pts_str.split(","))
+
+    @staticmethod
+    def _try_parse_odom_hdr(hp: list):
+        if len(hp) < 4:
+            return None
+        try:
+            return float(hp[1]), float(hp[2]), float(hp[3])
+        except ValueError:
+            return None
 
     def _scan_hdr_odom(self, hp: list) -> tuple:
-        ox = float(getattr(self, "odom_x", 0.0))
-        oy = float(getattr(self, "odom_y", 0.0))
-        oth = float(getattr(self, "odom_th", 0.0))
-        if len(hp) >= 4:
-            try:
-                return float(hp[1]), float(hp[2]), float(hp[3])
-            except ValueError:
-                pass
-        return ox, oy, oth
+        parsed = self._try_parse_odom_hdr(hp)
+        if parsed is not None:
+            return parsed
+        return float(getattr(self, "odom_x", 0.0)), float(getattr(self, "odom_y", 0.0)), float(getattr(self, "odom_th", 0.0))
+
+    @staticmethod
+    def _odom_delta_big(scan_odom: tuple, prev_odom) -> bool:
+        if prev_odom is None:
+            return False
+        return math.hypot(scan_odom[0] - prev_odom[0], scan_odom[1] - prev_odom[1]) >= 0.04 or abs(wrap_angle(scan_odom[2] - prev_odom[2])) >= 0.12
+
+    def _cmd_vel_nonzero(self) -> bool:
+        return abs(float(getattr(self, "vx", 0.0))) > 0.015 or abs(float(getattr(self, "vth", 0.0))) > 0.05
 
     def _frozen_motion_detected(self, scan_odom: tuple, prev_odom) -> bool:
-        if prev_odom is not None and (math.hypot(scan_odom[0] - prev_odom[0], scan_odom[1] - prev_odom[1]) >= 0.04 or abs(wrap_angle(scan_odom[2] - prev_odom[2])) >= 0.12):
+        if self._odom_delta_big(scan_odom, prev_odom):
             return True
         if int(getattr(self, "_frozen_scan_streak", 0)) < 2 or not getattr(self, "auto_mode", False):
             return False
-        return abs(float(getattr(self, "vx", 0.0))) > 0.015 or abs(float(getattr(self, "vth", 0.0))) > 0.05
+        return self._cmd_vel_nonzero()
 
     @staticmethod
     def _scan_sig_comparable(sig: list, prev_sig, valid: int) -> bool:
         return valid >= 30 and prev_sig is not None and len(sig) == len(prev_sig)
 
+    def _scan_matches_prev(self, sig: list, prev_sig) -> int:
+        same = sum(1 for a, b in zip(sig, prev_sig) if a == b)
+        return same if same >= int(0.98 * len(sig)) else -1
+
     def _is_frozen_scan(self, sig: list, valid: int, scan_odom: tuple, now_m: float) -> bool:
         prev_sig = getattr(self, "_prev_scan_sig", None)
         if not self._scan_sig_comparable(sig, prev_sig, valid):
             return False
-        same = sum(1 for a, b in zip(sig, prev_sig) if a == b)
-        if same < int(0.98 * len(sig)):
-            return False
-        if not self._frozen_motion_detected(scan_odom, getattr(self, "_prev_scan_odom", None)):
+        same = self._scan_matches_prev(sig, prev_sig)
+        if same < 0 or not self._frozen_motion_detected(scan_odom, getattr(self, "_prev_scan_odom", None)):
             return False
         self._handle_frozen_scan(same, len(sig), now_m)
         return True
+
+    def _rearm_lds_after_freeze(self):
+        if getattr(self, "sock", None) is None or not getattr(self, "auto_mode", False):
+            return
+        if getattr(self, "nav_state", "") == "navigating":
+            self._send_line("#STOP_WHEELS")
+        self._send_line("SetLDSRotation On")
 
     def _handle_frozen_scan(self, same: int, total: int, now_m: float):
         self._frozen_scan_streak = int(getattr(self, "_frozen_scan_streak", 0)) + 1
@@ -180,16 +214,20 @@ class FrameParserMixin(FrameEventsMixin):
         )
         if (now_m - float(getattr(self, "_last_lds_rearm_ts", 0.0))) >= 5.0:
             self._last_lds_rearm_ts = now_m
-            if getattr(self, "sock", None) is not None and getattr(self, "auto_mode", False):
-                if getattr(self, "nav_state", "") == "navigating":
-                    self._send_line("#STOP_WHEELS")
-                self._send_line("SetLDSRotation On")
+            self._rearm_lds_after_freeze()
 
     def _scan_deskew_params(self) -> tuple:
         vth_s = float(getattr(self, "vth", 0.0))
         hz_s = max(2.0, float(getattr(self, "lds_hz", 5.0)))
         dir_sign = -1.0 if bool((getattr(self, "kinematics", None) or {}).get("lds_is_cw", False)) else 1.0
         return (dir_sign * vth_s / hz_s) if abs(vth_s) > 0.03 else 0.0
+
+    @staticmethod
+    def _project_one_ray(ax: float, ay: float, ath: float, lx_off: float, ly_off: float, deskew_k: float, deg: int, r: float):
+        ath_d = ath + deskew_k * ((deg - 180.0) / 360.0)
+        cd, sd = math.cos(ath_d), math.sin(ath_d)
+        tx_d, ty_d, ang = ax + cd * lx_off - sd * ly_off, ay + sd * lx_off + cd * ly_off, ath_d + math.radians(deg)
+        return [round(tx_d + r * math.cos(ang), 3), round(ty_d + r * math.sin(ang), 3)]
 
     def _project_scan_xy(self, ranges: list, scan_ox: float, scan_oy: float, scan_oth: float) -> list:
         with self._tf_lock:
@@ -201,34 +239,33 @@ class FrameParserMixin(FrameEventsMixin):
         ax, ay, ath = tx + ct_tf * scan_ox - st_tf * scan_oy, ty + st_tf * scan_ox + ct_tf * scan_oy, wrap_angle(tyaw + scan_oth)
         lx_off, ly_off = self._laser_offset()
         deskew_k = self._scan_deskew_params()
-        scan_xy = []
-        for deg in range(0, 360, 3):
-            r = ranges[deg]
-            if not (0.16 <= r <= 5.05):
-                continue
-            ath_d = ath + deskew_k * ((deg - 180.0) / 360.0)
-            cd, sd = math.cos(ath_d), math.sin(ath_d)
-            tx_d, ty_d, ang = ax + cd * lx_off - sd * ly_off, ay + sd * lx_off + cd * ly_off, ath_d + math.radians(deg)
-            scan_xy.append([round(tx_d + r * math.cos(ang), 3), round(ty_d + r * math.sin(ang), 3)])
-        return scan_xy
+        return [self._project_one_ray(ax, ay, ath, lx_off, ly_off, deskew_k, deg, ranges[deg]) for deg in range(0, 360, 3) if 0.16 <= ranges[deg] <= 5.05]
+
+    def _update_lds_hz(self, dt: float):
+        inst = 1.0 / dt
+        self.lds_hz = round(0.35 * inst + 0.65 * self.lds_hz, 2) if self.lds_hz > 0.0 else round(inst, 2)
 
     def _record_scan_rate(self, now_m: float) -> float:
         dt = (now_m - self._last_scan_ts) if self._last_scan_ts > 0 else 1.1
         self._last_scan_ts = now_m
         if 0.05 < dt < 5.0:
-            inst = 1.0 / dt
-            self.lds_hz = round(0.35 * inst + 0.65 * self.lds_hz, 2) if self.lds_hz > 0.0 else round(inst, 2)
+            self._update_lds_hz(dt)
         return dt
+
+    @staticmethod
+    def _try_parse_tilt_hdr(hp: list, pz: float, rz: float):
+        if len(hp) < 6:
+            return None
+        try:
+            return float(hp[4]) - pz, float(hp[5]) - rz
+        except ValueError:
+            return None
 
     def _scan_hdr_tilt(self, hp: list) -> tuple:
         kin = getattr(self, "kinematics", None) or {}
         pz, rz = float(kin.get("imu_pitch_zero_deg", 0.0)), float(kin.get("imu_roll_zero_deg", 0.0))
-        if len(hp) >= 6:
-            try:
-                return float(hp[4]) - pz, float(hp[5]) - rz
-            except ValueError:
-                pass
-        return float(getattr(self, "tilt_pitch_deg", 0.0)) - pz, float(getattr(self, "tilt_roll_deg", 0.0)) - rz
+        parsed = self._try_parse_tilt_hdr(hp, pz, rz)
+        return parsed if parsed is not None else (float(getattr(self, "tilt_pitch_deg", 0.0)) - pz, float(getattr(self, "tilt_roll_deg", 0.0)) - rz)
 
     def _log_tilt_filtered(self, pitch_deg: float, roll_deg: float, dropped_cnt: int, valid: int, now_m: float):
         if dropped_cnt <= 0:
@@ -317,20 +354,27 @@ class FrameParserMixin(FrameEventsMixin):
         msg.ranges = ranges
         return msg
 
+    @staticmethod
+    def _tilt_clear_val(dropped: bool, reach) -> float:
+        if dropped and math.isfinite(reach) and reach >= 0.16:
+            return min(float(reach), 4.5)
+        return float("nan")
+
     def _publish_tilt_clear_msg(self, tilt_dropped, clear_reach, dt: float, stamp):
         pub_clear = getattr(self, "pub_scan_tilt_clear", None)
         if clear_reach is None or pub_clear is None:
             return
-        clr = [
-            min(float(clear_reach[i]), 4.5) if (tilt_dropped[i] and math.isfinite(clear_reach[i]) and clear_reach[i] >= 0.16) else float("nan")
-            for i in range(len(tilt_dropped))
-        ]
+        clr = [self._tilt_clear_val(tilt_dropped[i], clear_reach[i]) for i in range(len(tilt_dropped))]
         pub_clear.publish(self._build_scan_msg(clr, dt, stamp))
+
+    @staticmethod
+    def _mask_dropped_ranges(ranges: list, tilt_dropped) -> list:
+        return [float("nan") if tilt_dropped[i] else ranges[i] for i in range(len(ranges))]
 
     def _publish_scan_msg(self, ranges: list, dt: float, tilt_dropped=None, clear_reach=None):
         stamp = self.get_clock().now().to_msg()
         has_drop = bool(tilt_dropped and any(tilt_dropped))
-        pub_ranges = [float("nan") if tilt_dropped[i] else ranges[i] for i in range(len(ranges))] if has_drop else ranges
+        pub_ranges = self._mask_dropped_ranges(ranges, tilt_dropped) if has_drop else ranges
         self.pub_scan.publish(self._build_scan_msg(pub_ranges, dt, stamp))
         if has_drop:
             self._publish_tilt_clear_msg(tilt_dropped, clear_reach, dt, stamp)

@@ -9,6 +9,23 @@ import math
 import numpy as np
 
 
+def _enqueue_nbr_8(mask: np.ndarray, vis: np.ndarray, q: deque, ny: int, nx: int) -> None:
+    if mask[ny, nx] and not vis[ny, nx]:
+        vis[ny, nx] = True
+        q.append((ny, nx))
+
+
+def _enqueue_row_8(mask: np.ndarray, vis: np.ndarray, q: deque, ny: int, x0: int, x1: int) -> None:
+    for nx in range(x0, x1):
+        _enqueue_nbr_8(mask, vis, q, ny, nx)
+
+
+def _enqueue_patch_8(mask: np.ndarray, vis: np.ndarray, q: deque, cy: int, cx: int, h: int, w: int) -> None:
+    x0, x1 = max(0, cx - 1), min(w, cx + 2)
+    for ny in range(max(0, cy - 1), min(h, cy + 2)):
+        _enqueue_row_8(mask, vis, q, ny, x0, x1)
+
+
 def _bfs_component_8(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
     h, w = mask.shape
     q = deque([(y0, x0)])
@@ -17,12 +34,13 @@ def _bfs_component_8(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> lis
     while q:
         cy, cx = q.popleft()
         pts.append((cy, cx))
-        for ny in range(max(0, cy - 1), min(h, cy + 2)):
-            for nx in range(max(0, cx - 1), min(w, cx + 2)):
-                if mask[ny, nx] and not vis[ny, nx]:
-                    vis[ny, nx] = True
-                    q.append((ny, nx))
+        _enqueue_patch_8(mask, vis, q, cy, cx, h, w)
     return pts
+
+
+def _maybe_append_comp(mask: np.ndarray, vis: np.ndarray, comps: list, y0: int, x0: int) -> None:
+    if not vis[y0, x0]:
+        comps.append(_bfs_component_8(mask, vis, y0, x0))
 
 
 def _extract_components_8conn(mask: np.ndarray) -> list:
@@ -30,8 +48,7 @@ def _extract_components_8conn(mask: np.ndarray) -> list:
     comps = []
     rs, cs = np.nonzero(mask)
     for y0, x0 in zip(rs.tolist(), cs.tolist()):
-        if not vis[y0, x0]:
-            comps.append(_bfs_component_8(mask, vis, y0, x0))
+        _maybe_append_comp(mask, vis, comps, y0, x0)
     return comps
 
 
@@ -40,27 +57,30 @@ def _comp_centroid(pts: list) -> tuple:
     return sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
 
 
+def _pt_near_anchor(py: int, px: int, anchor_mask: np.ndarray, h: int, w: int, rad: int, r2: int) -> bool:
+    y0, y1 = max(0, py - rad), min(h, py + rad + 1)
+    x0, x1 = max(0, px - rad), min(w, px + rad + 1)
+    ys, xs = np.nonzero(anchor_mask[y0:y1, x0:x1])
+    return any((ry * ry + rx * rx) <= r2 for ry, rx in zip((ys + y0 - py).tolist(), (xs + x0 - px).tolist()))
+
+
 def _is_near_anchor_mask(pts: list, anchor_mask: np.ndarray, rad: int) -> bool:
     h, w = anchor_mask.shape
     r2 = rad * rad
-    for py, px in pts:
-        y0, y1 = max(0, py - rad), min(h, py + rad + 1)
-        x0, x1 = max(0, px - rad), min(w, px + rad + 1)
-        ys, xs = np.nonzero(anchor_mask[y0:y1, x0:x1])
-        for ry, rx in zip((ys + y0 - py).tolist(), (xs + x0 - px).tolist()):
-            if ry * ry + rx * rx <= r2:
-                return True
-    return False
+    return any(_pt_near_anchor(py, px, anchor_mask, h, w, rad, r2) for py, px in pts)
+
+
+def _mark_anchor_if_large(anchor_mask: np.ndarray, pts: list, cell_area: float) -> bool:
+    if len(pts) * cell_area < 0.0010:
+        return False
+    _copy_pts(anchor_mask, pts)
+    return True
 
 
 def _build_anchor_mask(comps: list, shape: tuple, cell_area: float) -> tuple:
     anchor_mask = np.zeros(shape, dtype=bool)
-    has_anchor = False
-    for pts in comps:
-        if len(pts) * cell_area >= 0.0010:
-            _copy_pts(anchor_mask, pts)
-            has_anchor = True
-    return anchor_mask, has_anchor
+    flags = [_mark_anchor_if_large(anchor_mask, pts, cell_area) for pts in comps]
+    return anchor_mask, any(flags)
 
 
 def _is_splinter(pts: list, max_px: int, close_occ, anchor_mask: np.ndarray, rad: int) -> bool:
@@ -109,6 +129,16 @@ def _trim_whiskers(sub: np.ndarray) -> np.ndarray:
     return core if int(np.count_nonzero(core)) >= 2 else sub
 
 
+def _try_enqueue_empty(empty: np.ndarray, vis: np.ndarray, q: deque, ny: int, nx: int, h: int, w: int) -> None:
+    if 0 <= ny < h and 0 <= nx < w:
+        _enqueue_nbr_8(empty, vis, q, ny, nx)
+
+
+def _push_empty_nbrs(empty: np.ndarray, vis: np.ndarray, q: deque, cy: int, cx: int, h: int, w: int) -> None:
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        _try_enqueue_empty(empty, vis, q, cy + dy, cx + dx, h, w)
+
+
 def _flood_outside_empty(empty: np.ndarray) -> np.ndarray:
     h, w = empty.shape
     vis = np.zeros((h, w), dtype=bool)
@@ -116,11 +146,7 @@ def _flood_outside_empty(empty: np.ndarray) -> np.ndarray:
     vis[0, 0] = True
     while q:
         cy, cx = q.popleft()
-        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            ny, nx = cy + dy, cx + dx
-            if 0 <= ny < h and 0 <= nx < w and empty[ny, nx] and not vis[ny, nx]:
-                vis[ny, nx] = True
-                q.append((ny, nx))
+        _push_empty_nbrs(empty, vis, q, cy, cx, h, w)
     return vis
 
 
@@ -146,13 +172,14 @@ def _seam_ratio_at(cut: list, k: int, max_bridge: int):
     return (cut[k] / float(pk)) if (cut[k] <= max_bridge and cut[k] < pk) else None
 
 
+def _cut_cand_at(cut: list, k: int, max_bridge: int, axis: int, kind: str):
+    ratio = _seam_ratio_at(cut, k, max_bridge)
+    return None if ratio is None else (ratio, k, axis, kind)
+
+
 def _best_cut_candidate(cut: list, max_bridge: int, axis: int, kind: str):
-    best = None
-    for k in range(1, len(cut) - 1):
-        ratio = _seam_ratio_at(cut, k, max_bridge)
-        if ratio is not None and (best is None or ratio < best[0]):
-            best = (ratio, k, axis, kind)
-    return best
+    cands = [c for k in range(1, len(cut) - 1) if (c := _cut_cand_at(cut, k, max_bridge, axis, kind)) is not None]
+    return min(cands, key=lambda item: item[0]) if cands else None
 
 
 def _find_seam_split(core: np.ndarray, axis: int, res: float):
@@ -178,20 +205,24 @@ def _waist_ratio_at(widths: list, c_widths: list, c_max: int, min_drop: int, k: 
     return None
 
 
+def _waist_cand_at(widths: list, c_widths: list, c_max: int, min_drop: int, k: int, axis: int):
+    ratio = _waist_ratio_at(widths, c_widths, c_max, min_drop, k)
+    return None if ratio is None else (ratio, k, axis, "waist")
+
+
+def _best_waist_candidate(widths: list, core: np.ndarray, axis: int, res: float):
+    c_widths, min_drop = _slice_widths(core, axis), max(2, int(round(0.04 / res)))
+    c_max = max(c_widths)
+    cands = [c for k in range(1, len(widths) - 1) if (c := _waist_cand_at(widths, c_widths, c_max, min_drop, k, axis)) is not None]
+    return min(cands, key=lambda item: item[0]) if cands else None
+
+
 def _find_waist_split(sub: np.ndarray, core: np.ndarray, axis: int, res: float):
     """Find a narrow-waist slice width dip between two paired legs along axis."""
     if _core_bbox_fill(core) >= 0.88:
         return None
     widths = _slice_widths(sub, axis)
-    if len(widths) < 4:
-        return None
-    c_widths, min_drop, best = _slice_widths(core, axis), max(2, int(round(0.04 / res))), None
-    c_max = max(c_widths)
-    for k in range(1, len(widths) - 1):
-        ratio = _waist_ratio_at(widths, c_widths, c_max, min_drop, k)
-        if ratio is not None and (best is None or ratio < best[0]):
-            best = (ratio, k, axis, "waist")
-    return best
+    return None if len(widths) < 4 else _best_waist_candidate(widths, core, axis, res)
 
 
 def _apply_split(mask: np.ndarray, k: int, axis: int, kind: str, r0: int, c0: int) -> tuple:
@@ -206,16 +237,16 @@ def _apply_split(mask: np.ndarray, k: int, axis: int, kind: str, r0: int, c0: in
     return pts_a, pts_b
 
 
+def _non_none_pair(a, b) -> list:
+    return [c for c in (a, b) if c is not None]
+
+
 def _pick_split_candidate(core: np.ndarray, sub: np.ndarray, res: float):
-    seam_cands = [c for c in (_find_seam_split(core, 0, res), _find_seam_split(core, 1, res)) if c is not None]
+    seam_cands = _non_none_pair(_find_seam_split(core, 0, res), _find_seam_split(core, 1, res))
     if seam_cands:
-        seam_cands.sort(key=lambda item: item[0])
-        return seam_cands[0], core
-    waist_cands = [c for c in (_find_waist_split(sub, core, 0, res), _find_waist_split(sub, core, 1, res)) if c is not None]
-    if waist_cands:
-        waist_cands.sort(key=lambda item: item[0])
-        return waist_cands[0], sub
-    return None, None
+        return min(seam_cands, key=lambda item: item[0]), core
+    waist_cands = _non_none_pair(_find_waist_split(sub, core, 0, res), _find_waist_split(sub, core, 1, res))
+    return (min(waist_cands, key=lambda item: item[0]), sub) if waist_cands else (None, None)
 
 
 def _is_preserved_bar(area_m2: float, bh: int, bw: int, res: float) -> bool:
@@ -260,6 +291,10 @@ def _copy_pts(dst: np.ndarray, pts: list) -> None:
     dst[ys, xs] = True
 
 
+def _elongated_or_sparse(major_m: float, fill: float, aspect: float) -> bool:
+    return major_m >= 0.10 and (fill < 0.50 or aspect >= 1.75)
+
+
 def _should_preserve_verbatim(sub: np.ndarray, core_area_m2: float, area_m2: float, res: float) -> bool:
     bh, bw = sub.shape
     major_m = max(bh, bw) * res
@@ -267,9 +302,7 @@ def _should_preserve_verbatim(sub: np.ndarray, core_area_m2: float, area_m2: flo
     fill = area_m2 / float(max(1e-9, bh * bw * res * res))
     if _is_preserved_bar(area_m2, bh, bw, res) or _is_hollow_ring(sub):
         return True
-    if core_area_m2 < 0.0008 or core_area_m2 > 0.0058:
-        return True
-    return major_m >= 0.10 and (fill < 0.50 or aspect >= 1.75)
+    return (core_area_m2 < 0.0008 or core_area_m2 > 0.0058) or _elongated_or_sparse(major_m, fill, aspect)
 
 
 def _stamp_clean_leg(clean_legs: np.ndarray, nav_free: np.ndarray, pts: list, res: float) -> None:
@@ -298,16 +331,7 @@ def _stamp_clean_leg(clean_legs: np.ndarray, nav_free: np.ndarray, pts: list, re
         _copy_pts(clean_legs, _local_mask_to_pts(core, r0, c0))
 
 
-def clean_leg_clusters(legs_mask: np.ndarray, nav_free: np.ndarray, resolution: float, close_occ=None) -> tuple:
-    """Prune leg splinters, split touching leg pairs, and lightly regularize leg footprints."""
-    res = max(0.01, float(resolution))
-    raw_legs = np.asarray(legs_mask, dtype=bool) & np.asarray(nav_free, dtype=bool)
-    empty_noise = np.zeros_like(raw_legs, dtype=bool)
-    if not np.any(raw_legs):
-        return empty_noise.copy(), empty_noise, 0
-    comps = _extract_components_8conn(raw_legs)
-    if res >= 0.025:
-        return raw_legs.copy(), empty_noise, len(comps)
+def _refine_fine_legs(raw_legs: np.ndarray, nav_free: np.ndarray, comps: list, res: float, close_occ) -> tuple:
     valid_close = close_occ if (close_occ is not None and close_occ.shape == raw_legs.shape) else None
     kept = _prune_splinters(comps, raw_legs.shape, res, close_occ=valid_close)
     final_legs = []
@@ -316,5 +340,15 @@ def clean_leg_clusters(legs_mask: np.ndarray, nav_free: np.ndarray, resolution: 
     clean_legs = np.zeros_like(raw_legs, dtype=bool)
     for pts in final_legs:
         _stamp_clean_leg(clean_legs, nav_free, pts, res)
-    removed_leg_noise = raw_legs & (~clean_legs)
-    return clean_legs, removed_leg_noise, len(_extract_components_8conn(clean_legs))
+    return clean_legs, raw_legs & (~clean_legs), len(_extract_components_8conn(clean_legs))
+
+
+def clean_leg_clusters(legs_mask: np.ndarray, nav_free: np.ndarray, resolution: float, close_occ=None) -> tuple:
+    """Prune leg splinters, split touching leg pairs, and lightly regularize leg footprints."""
+    res = max(0.01, float(resolution))
+    raw_legs = np.asarray(legs_mask, dtype=bool) & np.asarray(nav_free, dtype=bool)
+    empty_noise = np.zeros_like(raw_legs, dtype=bool)
+    if not np.any(raw_legs):
+        return empty_noise.copy(), empty_noise, 0
+    comps = _extract_components_8conn(raw_legs)
+    return (raw_legs.copy(), empty_noise, len(comps)) if res >= 0.025 else _refine_fine_legs(raw_legs, nav_free, comps, res, close_occ)
