@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Pure helpers for poly_straighten wall-run flattening and hook collapsing."""
+"""Pure zero-nesting helpers for poly_straighten wall-run flattening and hook collapsing."""
 
 
 def run_interior_skip(p: list, je: int, pe: int, ax: str, arc_flags: list, prev_ok_fn, edge_axis_fn) -> bool:
@@ -46,12 +46,17 @@ def flatten_notch_at(p: list, segs: list, k: int, perp: int, max_len: float, max
     return True
 
 
+def _flatten_one_pane(p: list, ia: int, ib: int, pv: float, perp: int, target: float) -> bool:
+    if abs(pv - target) <= 0.05:
+        return False
+    p[ia][perp] = p[ib][perp] = target
+    return True
+
+
 def flatten_pane_group(p: list, grp: list, perp: int, target: float) -> bool:
     changed = False
     for ia, ib, _, pv, _ in grp:
-        if abs(pv - target) > 0.05:
-            p[ia][perp] = p[ib][perp] = target
-            changed = True
+        changed = _flatten_one_pane(p, ia, ib, pv, perp, target) or changed
     return changed
 
 
@@ -66,4 +71,48 @@ def clean_if_shorter(p: list, cand: list, clean_fn) -> tuple:
 
 
 def filter_dropped(orig: list, out: list, drop: set) -> list:
-    return [pt for idx, pt in enumerate(out) if idx not in drop] if drop else orig
+    if not drop:
+        return orig
+    return [pt for _idx, pt in filter(lambda ip: ip[0] not in drop, enumerate(out))]
+
+
+def step_distinct_level(state: list, pv: float, pane_step: float) -> None:
+    if abs(pv - state[1]) >= pane_step:
+        state[0], state[1] = state[0] + 1, pv
+
+
+def step_pane_group(groups: list, cur: list, seg, pane_step: float, med_fn) -> list:
+    if abs(seg[3] - med_fn(cur)) < pane_step:
+        cur.append(seg)
+        return cur
+    groups.append(cur)
+    return [seg]
+
+
+def step_discrete_pane(segs: list, state: list, st_i: int, en_i: int, pv: float, pane_step: float) -> None:
+    max_jog = max((abs(segs[k][4]) for k in range(state[1] + 1, st_i + 1)), default=0.0)
+    if abs(pv - state[2]) >= pane_step and max_jog >= pane_step:
+        state[0], state[1], state[2] = state[0] + 1, en_i, pv
+
+
+def maybe_add_long_pane(longs: list, idx: int, grp: list, pane_len: float, med_fn) -> int:
+    clen = sum(s[2] for s in grp)
+    if clen >= pane_len:
+        longs.append((idx, idx + len(grp) - 1, clen, med_fn(grp)))
+    return idx + len(grp)
+
+
+def hook_step_check(out: list, j: int, b, steps: int, ax: str, along: int, perp: int, base_p: float, dir0: int, max_hook: float, max_dep: float, edge_axis_fn, oob_fn, aligned_fn):
+    if oob_fn(out[j], b, along, perp, base_p, max_hook, max_dep):
+        return False
+    return (steps, j, base_p) if hook_hit_at(out, j, steps, ax, along, perp, base_p, dir0, edge_axis_fn, aligned_fn) else None
+
+
+def bevel_cand_at(cur: list, i: int, n: int, arc_flags: list, max_step: float, min_wall: float, edge_axis_fn, match_fn):
+    if any(arc_flags[(i + d) % n] for d in range(-1, 3)):
+        return None
+    return match_fn(cur[(i - 1) % n], cur[i], cur[(i + 1) % n], cur[(i + 2) % n], cur[(i + 3) % n], max_step, min_wall, edge_axis_fn)
+
+
+def bumpout_cross_at(p: list, k: int, n: int, skip: set, new_a, new_b, cross_fn) -> bool:
+    return k not in skip and cross_fn(new_a, new_b, p[k], p[(k + 1) % n])
