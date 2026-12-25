@@ -211,3 +211,70 @@ def prepare_furn_step_impl(runner, rs: dict, wp: dict, zname: str) -> tuple:
     if not runner._recover_disconnect(f"edging {zname} furniture", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="edge"):
         return None, False, runner._abort(rs, "fault", f"Robot offline / disconnected edging {zname} furniture", capture_snap=True)
     return runner.mgr.get_live_state(force=True)["status"], did_rc, True
+
+
+def _wrap_angle(a: float) -> float:
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _skip_optional_rotate(stripes: list, idx: int) -> int:
+    return idx + 2 if (idx + 1 < len(stripes) and stripes[idx + 1].get("action") == "rotate") else idx + 1
+
+
+def _next_stripe_drive_after(stripes: list, idx: int):
+    nxt_i = _skip_optional_rotate(stripes, idx)
+    if nxt_i >= len(stripes):
+        return None
+    wp = stripes[nxt_i]
+    return wp if (wp.get("action", "drive") == "drive" and wp.get("phase") == "stripe") else None
+
+
+def _segment_yaw_or_wp(a_wp: dict, b_wp: dict):
+    dx, dy = float(b_wp["x"]) - float(a_wp["x"]), float(b_wp["y"]) - float(a_wp["y"])
+    if math.hypot(dx, dy) >= 0.05:
+        return math.atan2(dy, dx)
+    return float(b_wp["yaw"]) if "yaw" in b_wp else None
+
+
+def segment_brush_cleaned(tracker, x0: float, y0: float, x1: float, y1: float, yaw=None, min_ratio: float = 0.96) -> bool:
+    if tracker is None:
+        return False
+    if hasattr(tracker, "brush_sweep_already_cleaned"):
+        return bool(tracker.brush_sweep_already_cleaned(x0, y0, x1, y1, yaw=yaw, min_ratio=min_ratio))
+    if hasattr(tracker, "is_short_segment_cleaned"):
+        return bool(tracker.is_short_segment_cleaned(x0, y0, x1, y1, min_ratio=min_ratio))
+    return False
+
+
+def _next_leg_needs_alignment(tw: dict, nxt_wp: dict, tracker) -> bool:
+    tx, ty, nx, ny = float(tw["x"]), float(tw["y"]), float(nxt_wp["x"]), float(nxt_wp["y"])
+    if math.hypot(nx - tx, ny - ty) > 0.45 or tracker is None:
+        return True
+    return not segment_brush_cleaned(tracker, tx, ty, nx, ny, yaw=_segment_yaw_or_wp(tw, nxt_wp), min_ratio=0.95)
+
+
+def _stepover_base_ok(tw: dict, line_s, cur_yaw) -> bool:
+    if tw.get("phase") != "stripe" or cur_yaw is None:
+        return False
+    return line_s is None or math.hypot(float(tw["x"]) - float(line_s[0]), float(tw["y"]) - float(line_s[1])) <= 0.65
+
+
+def _stepover_turn_large(tw: dict, nxt_wp: dict, cur_yaw: float) -> bool:
+    nxt_yaw = _segment_yaw_or_wp(tw, nxt_wp)
+    return nxt_yaw is not None and abs(_wrap_angle(nxt_yaw - cur_yaw)) >= 0.70
+
+
+def stripe_yaw_for(tw: dict, ls, seg_yaw_fn):
+    sy = seg_yaw_fn(tw, ls)
+    return tw.get("yaw") if sy is None else sy
+
+
+def is_lane_stepover(stripes: list, t_idx: int, line_s, cur_yaw, tracker=None) -> bool:
+    """True when stripes[t_idx] is a short lane-change connector into an uncleaned turned lane."""
+    tw = stripes[t_idx]
+    if not _stepover_base_ok(tw, line_s, cur_yaw):
+        return False
+    nxt_wp = _next_stripe_drive_after(stripes, t_idx)
+    if nxt_wp is None:
+        return False
+    return _stepover_turn_large(tw, nxt_wp, float(cur_yaw)) and _next_leg_needs_alignment(tw, nxt_wp, tracker)

@@ -34,7 +34,7 @@ from planner.stripe_planner import _room_orthogonal_angles
 from planner.sweep_subdivider import _reverse_runs, plan_subdivided_stripes
 from planner.zone_order import _zone_mask as _get_zone_mask, find_zone_doorway_rc, order_zones_optimal
 
-EDGE_SWEEP_INSET_FRAC = 0.60
+EDGE_SWEEP_INSET_FRAC = 0.76
 
 
 def _empty_plan() -> dict:
@@ -144,7 +144,7 @@ def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
     ctx["edge_tighten"] = {**ctx["edge_tighten"], "div_band": div_band}
     edge_cleanable = resolve_edge_stripe_mask(ctx["edge_safe_tight"] & z_inset, ctx["edge_safe_walls"] & z_inset)
     ec_stripe = resolve_edge_stripe_mask(ctx["edge_safe_rect"] & z_inset, ctx["edge_safe_walls"] & z_inset)
-    inset = max(1, int(round(EDGE_SWEEP_INSET_FRAC * ctx["lane_spacing_m"] / ctx["res"])) - 1)
+    inset = max(1, int(round(EDGE_SWEEP_INSET_FRAC * ctx["lane_spacing_m"] / ctx["res"])))
     return z_mask, cleanable, edge_cleanable, resolve_stripe_cleanable(ec_stripe, cleanable, ctx["perimeter_pass"], inset, _box_erosion)
 
 

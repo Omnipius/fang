@@ -418,7 +418,7 @@ def compute_pocket_nav(
     cleanable: np.ndarray,
     lane_spacing_m: float,
     res: float,
-    inset_frac: float = 0.60,
+    inset_frac: float = 0.76,
     small_obs: np.ndarray = None,
 ) -> np.ndarray:
     """Build pocket-sweep mask inset from edging perimeter, excluding deep leg-cluster interiors."""

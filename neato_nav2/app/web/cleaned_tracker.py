@@ -11,7 +11,7 @@ from PIL import Image
 
 from web.cleaned_tracker_helpers import (
     disk_offsets_for_half_w, init_brush_offsets, paint_cell_if_new,
-    pose_within_jump, regular_pt_due, seg_sample_tally,
+    pose_within_jump, regular_pt_due, seg_sample_tally, sweep_brush_cells,
     tail_step_paint, tail_warp_u, unpack_odom_xy, unpack_tf_tuple,
 )
 
@@ -283,6 +283,21 @@ class CleanedAreaTracker:
         tx, ty, steps = dx / dist, dy / dist, max(2, int(math.ceil(dist / 0.04)))
         offsets = (-half_w, -0.5 * half_w, 0.0, 0.5 * half_w, half_w)
         return self._tally_brush_pairs([self._brush_swath_counts(x0 + (k / float(steps)) * dist * tx, y0 + (k / float(steps)) * dist * ty, -ty, tx, offsets) for k in range(steps + 1)])
+
+    @staticmethod
+    def _sweep_heading(dx: float, dy: float, dist: float, yaw) -> float:
+        if dist >= 0.03:
+            return math.atan2(dy, dx)
+        return float(yaw) if yaw is not None else 0.0
+
+    def brush_sweep_already_cleaned(self, x0: float, y0: float, x1: float, y1: float, yaw=None, min_ratio: float = 0.95) -> bool:
+        """True if unique brush-footprint cells swept from (x0,y0) to (x1,y1) are already cleaned."""
+        dx, dy = float(x1) - float(x0), float(y1) - float(y0)
+        th = self._sweep_heading(dx, dy, math.hypot(dx, dy), yaw)
+        with self.lock:
+            cells = sweep_brush_cells(self, float(x0), float(y0), float(x1), float(y1), th)
+            cleaned = sum(1 for r, c in cells if self.grid[r, c])
+        return len(cells) >= 5 and (cleaned / float(len(cells))) >= float(min_ratio)
 
     def is_short_segment_cleaned(self, x0: float, y0: float, x1: float, y1: float, half_w: float = 0.11, min_ratio: float = 0.90) -> bool:
         """True if brush swath along a short segment (or endpoint disk) is already cleaned."""

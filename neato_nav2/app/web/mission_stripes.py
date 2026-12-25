@@ -16,10 +16,10 @@ from web.mission_stripes_helpers import (
     fault_code_from_msg, finalize_remap_auto_save, finalize_remap_no_save,
     finalize_remap_save_impl, furn_drive_dist, handle_stripe_fault_impl,
     handle_stripe_rotate_fault_impl, is_brush_snag_retry, is_clean_stripe_done,
-    is_remap_stack, live_pose_xy_from_status, prepare_furn_step_impl,
+    is_lane_stepover, is_remap_stack, live_pose_xy_from_status, prepare_furn_step_impl,
     publish_outcome, q_loop_failed, record_dock_failure, record_dock_success,
-    run_furn_corner_impl, save_sig_if_avail, should_commit_furniture,
-    should_resume_motors, stripe_lookahead_step, try_checkpoint_mapping,
+    run_furn_corner_impl, save_sig_if_avail, segment_brush_cleaned, should_commit_furniture,
+    should_resume_motors, stripe_lookahead_step, stripe_yaw_for, try_checkpoint_mapping,
     try_commit_furniture_impl,
 )
 from web.replan_guard import ReplanGuard
@@ -318,10 +318,10 @@ class MissionStripesMixin:
 
     def _stripe_wp_cleaned_ok(self, tracker, wp: dict, max_dist_m: float, min_ratio: float) -> bool:
         xy = self._live_pose_xy()
-        return xy is not None and math.hypot(float(wp["x"]) - xy[0], float(wp["y"]) - xy[1]) <= max_dist_m and tracker.is_short_segment_cleaned(xy[0], xy[1], float(wp["x"]), float(wp["y"]), min_ratio=min_ratio)
+        return xy is not None and math.hypot(float(wp["x"]) - xy[0], float(wp["y"]) - xy[1]) <= max_dist_m and segment_brush_cleaned(tracker, xy[0], xy[1], float(wp["x"]), float(wp["y"]), yaw=wp.get("yaw"), min_ratio=min_ratio)
 
     def _stripe_wp_cleaned_near(self, tracker, wp: dict, max_dist_m: float, min_ratio: float) -> bool:
-        if tracker is None or wp.get("phase") != "stripe" or not hasattr(tracker, "is_short_segment_cleaned"):
+        if tracker is None or wp.get("phase") != "stripe":
             return False
         return self._stripe_wp_cleaned_ok(tracker, wp, max_dist_m, min_ratio)
 
@@ -332,8 +332,10 @@ class MissionStripesMixin:
         dx, dy = float(wp["x"]) - float(line_s[0]), float(wp["y"]) - float(line_s[1])
         return math.atan2(dy, dx) if math.hypot(dx, dy) >= 0.05 else None
 
-    def _retry_stripe_via_live_map(self, rs: dict, wp: dict, st: str, timeout_s: float, zname: str, idx: int, mid_goal: bool) -> str:
-        if self._stripe_wp_cleaned_near(rs["tracker"], wp, 0.22, 0.88):
+    def _stripe_retry_cleaned_ok(self, tracker, wp: dict, is_stepover: bool) -> bool: return (not is_stepover) and self._stripe_wp_cleaned_near(tracker, wp, 0.22, 0.95)
+
+    def _retry_stripe_via_live_map(self, rs: dict, wp: dict, st: str, timeout_s: float, zname: str, idx: int, mid_goal: bool, is_stepover: bool = False) -> str:
+        if self._stripe_retry_cleaned_ok(rs["tracker"], wp, is_stepover):
             self.mgr.get_logger().info(f"[STRIPE_ALREADY_CLEANED] Skipping retry for {zname} stripe {idx + 1} (area already covered)")
             return "done:4"
         if not self._should_retry_edge_waypoint_via_live_map(wp, st, str((self.mgr.get_live_state()["status"] or {}).get("last_error") or "")):
@@ -342,13 +344,22 @@ class MissionStripesMixin:
         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=None, mid_goal=mid_goal)
         return self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), early_clean_ok=False)
 
-    def _send_stripe_goal_with_live_retry(self, rs: dict, wp: dict, line_s, via, timeout_s: float, zname: str, idx: int, mid_goal: bool = False, chain_wps: list = None) -> str:
+    def _send_stripe_goal_with_live_retry(self, rs: dict, wp: dict, line_s, via, timeout_s: float, zname: str, idx: int, mid_goal: bool = False, chain_wps: list = None, is_stepover: bool = False) -> str:
         self.mgr.send_nav_goal(wp["x"], wp["y"], wp["yaw"], has_yaw=False, line_start=line_s, via_points=via, mid_goal=mid_goal)
-        st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), chain_wps=chain_wps, early_clean_ok=(wp.get("phase") == "stripe" and line_s is not None), goal_yaw=self._stripe_seg_yaw(wp, line_s))
-        return st if (is_clean_stripe_done(st) or line_s is None) else self._retry_stripe_via_live_map(rs, wp, st, timeout_s, zname, idx, mid_goal)
+        st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(wp["x"], wp["y"]), chain_wps=chain_wps, early_clean_ok=(wp.get("phase") == "stripe" and line_s is not None), goal_yaw=self._stripe_seg_yaw(wp, line_s), is_corner=is_stepover)
+        return st if (is_clean_stripe_done(st) or line_s is None) else self._retry_stripe_via_live_map(rs, wp, st, timeout_s, zname, idx, mid_goal, is_stepover=is_stepover)
 
-    def _short_stripe_stub_cleaned(self, cur: dict, tw: dict, tracker) -> bool:
-        return self._stripe_wp_cleaned_near(tracker, tw, 0.45, 0.92)
+    def _stripe_stepover_flag(self, stripes: list, t_idx: int, line_s, tracker) -> bool:
+        ls = line_s if line_s is not None else self._live_pose_xy()
+        return is_lane_stepover(stripes, t_idx, ls, stripe_yaw_for(stripes[t_idx], ls, self._stripe_seg_yaw), tracker=tracker)
+
+    def _skip_orphan_stripe_rotate(self, stripes: list, idx: int, cur: dict, tracker) -> bool:
+        if idx + 1 >= len(stripes) or stripes[idx + 1].get("action", "drive") != "drive":
+            return False
+        t_idx, _, _ = self._chain_straight_drive_run(stripes, idx + 1, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.18))
+        return (not self._stripe_stepover_flag(stripes, t_idx, (stripes[idx]["x"], stripes[idx]["y"]), tracker)) and self._short_stripe_stub_cleaned(cur, stripes[t_idx], tracker)
+
+    def _short_stripe_stub_cleaned(self, cur: dict, tw: dict, tracker, is_stepover: bool = False) -> bool: return (not is_stepover) and self._stripe_wp_cleaned_near(tracker, tw, 0.45, 0.96)
 
     def _advance_stripe_skip(self, ctx: dict, next_i: int, log_msg: str = "") -> bool:
         if log_msg:
@@ -366,11 +377,12 @@ class MissionStripesMixin:
         t_idx, via, _ = self._chain_straight_drive_run(stripes, idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.18))
         tw = stripes[t_idx]
         self._bump_stripe_chain_step(rs, ctx, idx, t_idx, zname)
-        if self._short_stripe_stub_cleaned(cur, tw, rs["tracker"]):
-            return self._advance_stripe_skip(ctx, t_idx + 1, f"[STRIPE_SKIP_CLEANED] Skipping short already-cleaned stub in {zname} ({idx + 1}..{t_idx + 1})")
         line_s = None if (did_rc or idx == 0) else (stripes[idx - 1]["x"], stripes[idx - 1]["y"])
+        stepover = self._stripe_stepover_flag(stripes, t_idx, line_s, rs["tracker"])
+        if self._short_stripe_stub_cleaned(cur, tw, rs["tracker"], is_stepover=stepover):
+            return self._advance_stripe_skip(ctx, t_idx + 1, f"[STRIPE_SKIP_CLEANED] Skipping short already-cleaned stub in {zname} ({idx + 1}..{t_idx + 1})")
         sd = math.hypot(tw["x"] - line_s[0], tw["y"] - line_s[1]) if line_s else 2.0
-        st = self._send_stripe_goal_with_live_retry(rs, tw, line_s, via, max(75.0, min(240.0, sd * 18.0 + 35.0)), zname, t_idx, mid_goal=False, chain_wps=stripes[idx : t_idx + 1])
+        st = self._send_stripe_goal_with_live_retry(rs, tw, line_s, via, max(75.0, min(240.0, sd * 18.0 + 35.0)), zname, t_idx, mid_goal=False, chain_wps=stripes[idx : t_idx + 1], is_stepover=stepover)
         return self._handle_stripe_result(rs, ctx, st, len(stripes), zname, next_idx=t_idx + 1)
 
     def _exec_stripe_step(self, rs: dict, ctx: dict, stripes: list, z_idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
@@ -379,18 +391,17 @@ class MissionStripesMixin:
             return self._abort(rs, "fault", f"Stopped during {zname} (fault)", capture_snap=True)
         self._prep_stripe_motors_and_idx(rs, ctx, wp, z_idx, zname, cur)
         if wp.get("action") == "rotate":
-            return self._exec_stripe_rotate(rs, ctx, wp, zname)
+            return self._exec_stripe_rotate(rs, ctx, stripes, wp, cur, zname)
         if self._waypoint_blocked_by_live_env(wp, clearance_m=0.18):
             return self._advance_stripe_skip(ctx, idx + 1)
         return self._exec_stripe_drive_chain(rs, ctx, stripes, idx, zname, cur, did_rc)
 
-    def _handle_stripe_rotate_fault(self, rs: dict, ctx: dict, zname: str) -> bool:
-        return handle_stripe_rotate_fault_impl(self, rs, ctx, zname)
+    def _handle_stripe_rotate_fault(self, rs: dict, ctx: dict, zname: str) -> bool: return handle_stripe_rotate_fault_impl(self, rs, ctx, zname)
+    def _keep_motors_after_rotate(self, rs: dict) -> bool: return self._motors_desired_on or not (rs["vacuum"] or rs["brush"])
 
-    def _keep_motors_after_rotate(self, rs: dict) -> bool:
-        return self._motors_desired_on or not (rs["vacuum"] or rs["brush"])
-
-    def _exec_stripe_rotate(self, rs: dict, ctx: dict, wp: dict, zname: str) -> bool:
+    def _exec_stripe_rotate(self, rs: dict, ctx: dict, stripes: list, wp: dict, cur: dict, zname: str) -> bool:
+        if self._skip_orphan_stripe_rotate(stripes, ctx["idx"], cur, rs["tracker"]):
+            return self._advance_stripe_skip(ctx, ctx["idx"] + 1)
         rr = self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wp["yaw"], "wait_scan": True}, timeout=28.0)
         self._record_tracker_from_status(rs["tracker"], self.mgr.get_live_state(force=True)["status"], self._keep_motors_after_rotate(rs))
         if self.cancel_ev.is_set():

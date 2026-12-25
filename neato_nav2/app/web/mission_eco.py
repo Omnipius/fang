@@ -30,8 +30,18 @@ def _crossed_end_plane(px: float, py: float, pth, gx: float, gy: float, goal_yaw
     return _plane_proj_within(px, py, gx, gy, goal_yaw, max_along, max_lat)
 
 
-def _goal_seg_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float, max_d: float = 0.22, min_ratio: float = 0.85) -> bool:
-    return bool(dist_goal <= max_d and tracker is not None and hasattr(tracker, "is_short_segment_cleaned") and tracker.is_short_segment_cleaned(px, py, gx, gy, min_ratio=min_ratio))
+def _segment_brush_cleaned(tracker, px: float, py: float, gx: float, gy: float, min_ratio: float, goal_yaw=None) -> bool:
+    if tracker is None:
+        return False
+    if hasattr(tracker, "brush_sweep_already_cleaned"):
+        return bool(tracker.brush_sweep_already_cleaned(px, py, gx, gy, yaw=goal_yaw, min_ratio=min_ratio))
+    if hasattr(tracker, "is_short_segment_cleaned"):
+        return bool(tracker.is_short_segment_cleaned(px, py, gx, gy, min_ratio=min_ratio))
+    return False
+
+
+def _goal_seg_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float, max_d: float = 0.22, min_ratio: float = 0.95, goal_yaw=None) -> bool:
+    return bool(dist_goal <= max_d and _segment_brush_cleaned(tracker, px, py, gx, gy, min_ratio, goal_yaw=goal_yaw))
 
 
 def _valid_goal_pose(pose, goal_xy) -> bool:
@@ -60,11 +70,11 @@ def wp_already_passed_or_covered(pose_xy, wp, next_drive_wp, tracker, is_corner:
     d = math.hypot(wx - px, wy - py)
     if is_corner:
         return d <= 0.08
-    return d <= 0.14 or _goal_seg_covered(tracker, px, py, wx, wy, d, 0.24, 0.85) or _passed_toward_next(px, py, wx, wy, next_drive_wp, d)
+    return d <= 0.06 or _goal_seg_covered(tracker, px, py, wx, wy, d, 0.24, 0.95) or _passed_toward_next(px, py, wx, wy, next_drive_wp, d)
 
 
-def _non_corner_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float) -> bool:
-    return dist_goal <= 0.12 or _goal_seg_covered(tracker, px, py, gx, gy, dist_goal, 0.22, 0.85)
+def _non_corner_covered(tracker, px: float, py: float, gx: float, gy: float, dist_goal: float, goal_yaw=None) -> bool:
+    return _goal_seg_covered(tracker, px, py, gx, gy, dist_goal, 0.22, 0.95, goal_yaw=goal_yaw)
 
 
 def stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=None, is_corner: bool = False) -> bool:
@@ -72,7 +82,7 @@ def stripe_goal_already_covered(tracker, pose, goal_xy, goal_yaw=None, is_corner
     if not _valid_goal_pose(pose, goal_xy): return False
     px, py, gx, gy = float(pose[0]), float(pose[1]), float(goal_xy[0]), float(goal_xy[1])
     pth, dist_goal = (float(pose[2]) if len(pose) >= 3 else None), math.hypot(gx - px, gy - py)
-    if (not is_corner) and _non_corner_covered(tracker, px, py, gx, gy, dist_goal): return True
+    if (not is_corner) and _non_corner_covered(tracker, px, py, gx, gy, dist_goal, goal_yaw=goal_yaw): return True
     return _crossed_end_plane(px, py, pth, gx, gy, goal_yaw, dist_goal, is_corner)
 
 

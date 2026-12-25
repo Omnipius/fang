@@ -228,7 +228,8 @@ class EdgeTightenTests(unittest.TestCase):
             plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), lane_spacing_m=0.25, start_xy=(0.5, 0.5), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
             side_gaps, end_gaps = self._sweep_edge_gaps(plan)
             self.assertLessEqual(max(side_gaps), 0.25, f"Parallel sweep gap too wide: {side_gaps}")
-            self.assertLessEqual(max(end_gaps), 0.16, f"Perpendicular sweep endpoint gap too wide: {end_gaps}")
+            self.assertGreaterEqual(min(end_gaps), 0.16, f"Perpendicular sweep endpoint gap too narrow: {end_gaps}")
+            self.assertLessEqual(max(end_gaps), 0.25, f"Perpendicular sweep endpoint gap too wide: {end_gaps}")
             cov = np.zeros((h, w), dtype=bool)
             for seg in (s for s in plan["segments"] if not s[2].startswith("transit")):
                 p0 = ((h - 1) - seg[0][1] / res, seg[0][0] / res)

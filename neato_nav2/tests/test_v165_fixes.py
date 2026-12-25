@@ -329,7 +329,8 @@ class V165FixesTests(unittest.TestCase):
         self.assertFalse(stripe_goal_already_covered(tr_empty, [1.42, 1.06, math.pi], (1.25, 1.00), goal_yaw=0.0))
         self.assertFalse(stripe_goal_already_covered(tr_empty, [1.26, 1.06, math.pi], (1.25, 1.00), goal_yaw=0.0, is_corner=True))
 
-        # _exec_stripe_step skips already-cleaned short stub
+        # _exec_stripe_step skips already-cleaned short stub (stamp through endpoint so full brush sweep is cleaned)
+        tr.stamp_pose(1.25, 1.00, 0.0)
         runner2, events2 = _make_mock_runner()
         runner2.mgr.latest_status["amcl"] = [1.07, 1.00, 0.0]
         runner2._waypoint_blocked_by_live_env = lambda w, clearance_m=0.18: False

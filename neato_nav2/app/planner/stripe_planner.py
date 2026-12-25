@@ -100,7 +100,7 @@ def _compute_lane_v_vals(v_min: float, v_max: float, lane_step: int) -> list:
     span = v_max - v_min
     if span <= 1.0 * float(lane_step):
         return [0.5 * (v_min + v_max)]
-    inset = 0.38 * float(lane_step)
+    inset = 0.18 * float(lane_step)
     va, vb = v_min + inset, v_max - inset
     if vb - va < 0.25 * float(lane_step):
         return [0.5 * (v_min + v_max)]

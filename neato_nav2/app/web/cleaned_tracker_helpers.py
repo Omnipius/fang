@@ -67,3 +67,19 @@ def seg_sample_tally(tracker, wx: float, wy: float) -> tuple:
     if 0 <= r < tracker.h and 0 <= c < tracker.w:
         return 1, int(bool(tracker.grid[r, c]))
     return 0, 0
+
+
+def add_brush_cells_at(tracker, cells: set, x: float, y: float, ct: float, st: float) -> None:
+    for lx, ly in tracker._stamp_offsets:
+        r, c = tracker._w2rc(x + lx * ct - ly * st, y + lx * st + ly * ct)
+        if 0 <= r < tracker.h and 0 <= c < tracker.w:
+            cells.add((r, c))
+
+
+def sweep_brush_cells(tracker, x0: float, y0: float, x1: float, y1: float, th: float) -> set:
+    steps = max(1, int(math.ceil(math.hypot(x1 - x0, y1 - y0) / max(0.03, tracker._stamp_step))))
+    ct, st, cells = math.cos(th), math.sin(th), set()
+    for k in range(steps + 1):
+        t = k / float(steps)
+        add_brush_cells_at(tracker, cells, x0 + t * (x1 - x0), y0 + t * (y1 - y0), ct, st)
+    return cells

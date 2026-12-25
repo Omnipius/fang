@@ -29,8 +29,11 @@ from driver.loc_guards import live_env_close_hits_trusted, live_env_scan_trusted
 from driver.motion_primitives import MotionPrimitivesMixin
 from driver.path_follower import PathFollowerMixin
 from live_replan import zone_live_env_sig
+from planner.plan_builder import plan_coverage
 from web.mission_eco import stripe_goal_already_covered, wp_already_passed_or_covered
 from web.mission_replan import MissionReplanMixin
+from web.mission_runner import CleanMissionRunner
+from web.mission_stripes_helpers import is_lane_stepover
 
 
 class _DummyLogger:
@@ -91,8 +94,10 @@ class TestFixAAndCNavigation(unittest.TestCase):
         self.assertTrue(wp_already_passed_or_covered((1.15, 1.00), wp, nxt, tr, is_corner=True))
         self.assertTrue(wp_already_passed_or_covered((1.40, 1.00), wp, nxt, None, is_corner=False))
         self.assertFalse(wp_already_passed_or_covered((0.85, 1.00), wp, nxt, None, is_corner=False))
-        self.assertTrue(stripe_goal_already_covered(None, [1.20, 1.00, 0.0], (1.28, 1.00), goal_yaw=0.0, is_corner=False))
-        self.assertFalse(stripe_goal_already_covered(None, [1.20, 1.00, 0.0], (1.28, 1.00), goal_yaw=0.0, is_corner=True))
+        self.assertFalse(stripe_goal_already_covered(None, [1.20, 1.00, 0.0], (1.28, 1.00), goal_yaw=0.0, is_corner=False))
+        tr.stamp_pose(1.30, 1.00, 0.0)
+        self.assertTrue(stripe_goal_already_covered(tr, [1.20, 1.00, 0.0], (1.28, 1.00), goal_yaw=0.0, is_corner=False))
+        self.assertFalse(stripe_goal_already_covered(tr, [1.20, 1.00, 0.0], (1.28, 1.00), goal_yaw=0.0, is_corner=True))
 
     def test_chain_absorbs_micro_jogs(self):
         wps = [
@@ -368,6 +373,114 @@ class TestV175LiveRunFixes(unittest.TestCase):
         g._terrain_slip_win = [(9.3, 0.06, 2.0)]
         g._update_drift_streak({"cur_err": 0.02}, False)
         self.assertEqual(g._terrain_slip_win, [])
+
+
+def _make_stripe_runner(pose_xy, calls: list, wait_calls: list):
+    st = {"engaged": True, "wheel_drops": False, "amcl": [pose_xy[0], pose_xy[1], 0.0], "vx": 0.0, "vth": 0.0, "vac_rpm": 8000, "brush_rpm": 1200}
+    mgr = type("Mgr", (), {
+        "is_running": lambda _s: True,
+        "latest_status": st,
+        "get_live_state": lambda _s, force=False: {"status": st, "nav_state": "navigating"},
+        "send_nav_goal": lambda _s, *a, **kw: calls.append(("goal", a, kw)),
+        "cancel_nav": lambda _s: calls.append(("cancel",)),
+        "call_driver": lambda _s, m, p, b=None, **k: (calls.append(("call", p)), {"success": True})[1],
+        "get_logger": lambda _s: _DummyLogger(),
+    })()
+    runner = CleanMissionRunner(mgr)
+    runner._motors_desired_on = True
+    runner._set_clean_motors = lambda *_a, **_k: None
+    runner._waypoint_blocked_by_live_env = lambda _w, clearance_m=0.18: False
+    runner._wait_nav_done = lambda **kw: (wait_calls.append(kw), "done:4")[1]
+    return runner
+
+
+def _drive_xy_bounds(wps: list) -> tuple:
+    pts = [(w["x"], w["y"]) for w in wps if w.get("action", "drive") == "drive"]
+    xs, ys = zip(*pts)
+    return min(xs), max(xs), min(ys), max(ys)
+
+
+class TestStepoverNotSkipped(unittest.TestCase):
+    def test_lane_stepover_helper_and_early_done_guard(self):
+        tr = CleanedAreaTracker({"width": 80, "height": 80, "resolution": 0.05, "origin": [0.0, 0.0, 0.0]})
+        for sx in (1.00, 0.89, 0.78, 0.67, 0.56):
+            tr.stamp_pose(sx, 2.24, math.pi)
+        self.assertTrue(tr.brush_sweep_already_cleaned(0.89, 2.24, 0.67, 2.24, min_ratio=0.96))
+        stripes = [
+            {"x": 0.89, "y": 2.24, "yaw": math.pi / 2, "phase": "stripe", "action": "drive"},
+            {"x": 0.89, "y": 2.24, "yaw": math.pi, "phase": "stripe_turn", "action": "rotate"},
+            {"x": 0.67, "y": 2.24, "yaw": math.pi, "phase": "stripe", "action": "drive"},
+            {"x": 0.67, "y": 2.24, "yaw": -math.pi / 2, "phase": "stripe_turn", "action": "rotate"},
+            {"x": 0.67, "y": 0.04, "yaw": -math.pi / 2, "phase": "stripe", "action": "drive"},
+        ]
+        self.assertTrue(is_lane_stepover(stripes, 2, (0.89, 2.24), math.pi, tracker=tr))
+        self.assertFalse(is_lane_stepover(stripes, 0, (0.89, 0.04), math.pi / 2, tracker=tr))
+        self.assertFalse(is_lane_stepover(stripes, 4, (0.67, 2.24), -math.pi / 2, tracker=tr))
+        tr.stamp_pose(0.67, 2.24, -math.pi / 2)
+        tr.stamp_pose(0.67, 2.10, -math.pi / 2)
+        short_done = stripes[:4] + [{"x": 0.67, "y": 2.10, "yaw": -math.pi / 2, "phase": "stripe", "action": "drive"}]
+        self.assertFalse(is_lane_stepover(short_done, 2, (0.89, 2.24), math.pi, tracker=tr))
+        self.assertFalse(stripe_goal_already_covered(tr, [0.83, 2.14, math.pi], (0.67, 2.24), goal_yaw=math.pi, is_corner=True))
+
+    def test_stripe_stepover_not_skipped_and_orphan_rotate_skipped(self):
+        tr = CleanedAreaTracker({"width": 80, "height": 80, "resolution": 0.05, "origin": [0.0, 0.0, 0.0]})
+        for sx in (1.00, 0.89, 0.78, 0.67, 0.56):
+            tr.stamp_pose(sx, 2.24, math.pi)
+        self.assertTrue(tr.brush_sweep_already_cleaned(0.89, 2.24, 0.67, 2.24, min_ratio=0.96))
+        calls, wait_calls = [], []
+        runner = _make_stripe_runner((0.89, 2.24), calls, wait_calls)
+        rs = {"tracker": tr, "vacuum": True, "brush": True, "step_done": 0, "total_steps": 6}
+        stripes = [
+            {"x": 0.89, "y": 0.04, "yaw": math.pi / 2, "phase": "stripe", "action": "drive"},
+            {"x": 0.89, "y": 2.24, "yaw": math.pi, "phase": "stripe_turn", "action": "rotate"},
+            {"x": 0.67, "y": 2.24, "yaw": math.pi, "phase": "stripe", "action": "drive"},
+            {"x": 0.67, "y": 2.24, "yaw": -math.pi / 2, "phase": "stripe_turn", "action": "rotate"},
+            {"x": 0.67, "y": 0.04, "yaw": -math.pi / 2, "phase": "stripe", "action": "drive"},
+        ]
+        ctx = {"idx": 2, "rec_tries": 0, "consec_fail": 0}
+        self.assertTrue(runner._exec_stripe_step(rs, ctx, stripes, 0, "Entryway", runner.mgr.latest_status, False))
+        self.assertEqual(len(wait_calls), 1)
+        self.assertTrue(wait_calls[0]["is_corner"])
+        self.assertEqual(ctx["idx"], 3)
+        calls2, wait_calls2 = [], []
+        runner2 = _make_stripe_runner((0.89, 2.24), calls2, wait_calls2)
+        end_stub = [
+            {"x": 0.89, "y": 2.24, "yaw": math.pi, "phase": "stripe_turn", "action": "rotate"},
+            {"x": 0.67, "y": 2.24, "yaw": math.pi, "phase": "stripe", "action": "drive"},
+        ]
+        ctx2 = {"idx": 0, "rec_tries": 0, "consec_fail": 0}
+        self.assertTrue(runner2._exec_stripe_step(rs, ctx2, end_stub, 0, "Entryway", runner2.mgr.latest_status, False))
+        self.assertEqual(calls2, [])
+        self.assertEqual(ctx2["idx"], 1)
+
+    def test_uncleaned_brush_sweep_ahead_is_not_skipped_or_cut_short(self):
+        tr = CleanedAreaTracker({"width": 80, "height": 80, "resolution": 0.05, "origin": [0.0, 0.0, 0.0]})
+        tr.stamp_pose(1.00, 1.00, 0.0)
+        self.assertFalse(tr.brush_sweep_already_cleaned(1.00, 1.00, 1.10, 1.00, min_ratio=0.95))
+        self.assertFalse(stripe_goal_already_covered(tr, [1.00, 1.00, 0.0], (1.10, 1.00), goal_yaw=0.0, is_corner=False))
+        calls, wait_calls = [], []
+        runner = _make_stripe_runner((1.00, 1.00), calls, wait_calls)
+        rs = {"tracker": tr, "vacuum": True, "brush": True, "step_done": 0, "total_steps": 1}
+        ctx = {"idx": 0, "rec_tries": 0, "consec_fail": 0}
+        stripes = [{"x": 1.10, "y": 1.00, "yaw": 0.0, "phase": "stripe", "action": "drive"}]
+        self.assertTrue(runner._exec_stripe_step(rs, ctx, stripes, 0, "Entryway", runner.mgr.latest_status, False))
+        self.assertEqual(len(wait_calls), 1)
+        self.assertEqual(ctx["idx"], 1)
+
+    def test_planned_stripes_symmetrically_inset_from_edging(self):
+        arr = np.full((160, 160), 254, dtype=np.uint8)
+        arr[:5, :] = arr[-5:, :] = arr[:, :5] = arr[:, -5:] = 0
+        meta = {"width": 160, "height": 160, "resolution": 0.02, "origin": [0.0, 0.0, 0.0]}
+        zones = [{"id": "r1", "name": "Room", "polygon": [[0.0, 0.0], [3.2, 0.0], [3.2, 3.2], [0.0, 3.2]]}]
+        with tempfile.TemporaryDirectory() as td:
+            mp = os.path.join(td, "map.pgm")
+            Image.fromarray(arr, mode="L").save(mp, format="PPM")
+            zp = plan_coverage(zones, meta, map_pgm=mp, keepout_pgm="", display_pgm="", live_env_pgm="", start_xy=(1.0, 1.0))["zone_plans"][0]
+        ex0, ex1, ey0, ey1 = _drive_xy_bounds(zp["edge_waypoints"])
+        sx0, sx1, sy0, sy1 = _drive_xy_bounds(zp["stripe_waypoints"])
+        for gap in (sx0 - ex0, ex1 - sx1, sy0 - ey0, ey1 - sy1):
+            self.assertGreaterEqual(gap, 0.16)
+            self.assertLessEqual(gap, 0.27)
 
 
 if __name__ == "__main__":
