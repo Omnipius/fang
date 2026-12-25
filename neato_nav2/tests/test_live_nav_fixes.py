@@ -182,46 +182,69 @@ class _DummyHazardActions(BumperTapActionsMixin):
 
 
 class TestFixDTerrainHazard(unittest.TestCase):
-    def test_eval_terrain_hazard_cases(self):
+    def test_transient_spikes_and_converging_relock_do_not_trip(self):
         # Normal flat floor driving
         ok, _, _ = eval_terrain_hazard({"tier": 1, "dpos": 0.02, "dyaw_deg": 1.5, "cur_err": 0.04, "best_err": 0.03}, [], 10.0, 0.05, 0.0, 0.5)
         self.assertFalse(ok)
-        # Sudden spike
-        ok, reason, win = eval_terrain_hazard({"tier": 1, "dpos": 0.09, "dyaw_deg": 2.0, "cur_err": 0.07, "best_err": 0.03}, [], 10.0, 0.05, 0.0, 0.5)
-        self.assertTrue(ok)
-        self.assertIn("spike", reason)
+        # Exact v175 single-scan translational spike followed by clean scan clears window
+        ok_spk, _, win = eval_terrain_hazard({"tier": 1, "dpos": 0.25, "dyaw_deg": 1.0, "cur_err": 0.100, "best_err": 0.012}, [], 10.0, 0.05, 0.0, 0.5)
+        self.assertFalse(ok_spk)
+        self.assertEqual(len(win), 1)
+        ok_clr, _, win = eval_terrain_hazard({"tier": 1, "dpos": 0.01, "dyaw_deg": 0.5, "cur_err": 0.018, "best_err": 0.012}, win, 10.2, 0.05, 0.0, 0.5)
+        self.assertFalse(ok_clr)
         self.assertEqual(win, [])
-        # Cumulative rapid wheel slip over 3 scans within 1.0s
+        # Single-scan tilt blip does not trip
+        ok_tilt, _, _ = eval_terrain_hazard({"tier": 1, "dpos": 0.05, "dyaw_deg": 1.0, "cur_err": 0.05, "best_err": 0.03}, [], 10.0, 0.03, 0.0, 4.5)
+        self.assertFalse(ok_tilt)
+        # Clamped Tier-1 post-undock convergence sequence does not trip
         win = []
-        for t in (10.0, 10.4, 10.8):
-            ok, reason, win = eval_terrain_hazard({"tier": 1, "dpos": 0.05, "dyaw_deg": 2.0, "cur_err": 0.06, "best_err": 0.03}, win, t, 0.05, 0.0, 0.5)
-        self.assertTrue(ok)
-        self.assertIn("slip", reason)
-        # Tilt-assisted climb
-        ok, reason, _ = eval_terrain_hazard({"tier": 1, "dpos": 0.05, "dyaw_deg": 1.0, "cur_err": 0.05, "best_err": 0.03}, [], 10.0, 0.03, 0.0, 4.5)
-        self.assertTrue(ok)
-        self.assertIn("tilt", reason)
+        for t, dpos in ((10.0, 0.25), (10.2, 0.17), (10.4, 0.09), (10.6, 0.01)):
+            ok_conv, _, win = eval_terrain_hazard({"tier": 1, "dpos": dpos, "dyaw_deg": 1.0, "cur_err": 0.09, "best_err": 0.02}, win, t, 0.05, 0.0, 0.0)
+            self.assertFalse(ok_conv)
+        self.assertEqual(win, [])
         # Poor LIDAR match or stationary -> no false positive
         ok_bad, _, _ = eval_terrain_hazard({"tier": 1, "dpos": 0.12, "dyaw_deg": 15.0, "cur_err": 0.25, "best_err": 0.14}, [], 10.0, 0.05, 0.0, 5.0)
         ok_idle, _, _ = eval_terrain_hazard({"tier": 1, "dpos": 0.12, "dyaw_deg": 15.0, "cur_err": 0.08, "best_err": 0.03}, [], 10.0, 0.0, 0.0, 5.0)
-        self.assertFalse(ok_bad)
-        self.assertFalse(ok_idle)
-        # Progressive heading relock during active turn must not trip cumulative yaw slip
+        self.assertFalse(ok_bad or ok_idle)
+
+    def test_sustained_slip_and_tilt_climb_trigger(self):
+        # Sustained translational slip over 3 scans spanning 0.70s
         win = []
-        for t in (10.0, 10.2, 10.4):
+        r1 = eval_terrain_hazard({"tier": 1, "dpos": 0.05, "dyaw_deg": 2.0, "cur_err": 0.06, "best_err": 0.03}, win, 10.0, 0.05, 0.0, 0.5)
+        r2 = eval_terrain_hazard({"tier": 1, "dpos": 0.05, "dyaw_deg": 2.0, "cur_err": 0.06, "best_err": 0.03}, r1[2], 10.35, 0.05, 0.0, 0.5)
+        r3 = eval_terrain_hazard({"tier": 1, "dpos": 0.05, "dyaw_deg": 2.0, "cur_err": 0.06, "best_err": 0.03}, r2[2], 10.7, 0.05, 0.0, 0.5)
+        self.assertFalse(r1[0] or r2[0])
+        self.assertTrue(r3[0])
+        self.assertIn("sustained_slip", r3[1])
+        self.assertEqual(r3[2], [])
+        # Sustained straight-driving yaw slip over 3 scans spanning 0.70s
+        win = []
+        for t in (10.0, 10.35, 10.7):
+            ok_yaw, yaw_reason, win = eval_terrain_hazard({"tier": 1, "dpos": 0.02, "dyaw_deg": 9.0, "cur_err": 0.06, "best_err": 0.03}, win, t, 0.05, 0.0, 0.0)
+        self.assertTrue(ok_yaw)
+        self.assertIn("sustained_slip", yaw_reason)
+        # Sustained tilt-assisted climb over 2 scans spanning 0.35s
+        t1 = eval_terrain_hazard({"tier": 1, "dpos": 0.04, "dyaw_deg": 1.0, "cur_err": 0.05, "best_err": 0.03}, [], 10.0, 0.03, 0.0, 4.5)
+        t2 = eval_terrain_hazard({"tier": 1, "dpos": 0.04, "dyaw_deg": 1.0, "cur_err": 0.05, "best_err": 0.03}, t1[2], 10.35, 0.03, 0.0, 4.5)
+        self.assertFalse(t1[0])
+        self.assertTrue(t2[0])
+        self.assertIn("sustained_tilt", t2[1])
+
+    def test_turning_post_turn_and_capped_spike_do_not_trip(self):
+        # Progressive heading relock during active turn must not trip sustained yaw slip
+        win = []
+        for t in (10.0, 10.35, 10.7):
             ok_turn, _, win = eval_terrain_hazard({"tier": 1, "dpos": 0.02, "dyaw_deg": -12.0, "cur_err": 0.09, "best_err": 0.032}, win, t, 0.08, 0.12, 0.0)
             self.assertFalse(ok_turn)
-        # Straight driving cumulative yaw slip must still trip
-        win = []
-        for t in (10.0, 10.2):
-            ok_yaw, yaw_reason, win = eval_terrain_hazard({"tier": 1, "dpos": 0.02, "dyaw_deg": 10.0, "cur_err": 0.06, "best_err": 0.03}, win, t, 0.05, 0.0, 0.0)
-        self.assertTrue(ok_yaw)
-        self.assertIn("slip", yaw_reason)
         # Zero/tiny translation post-turn yaw relock near dock must not trip
-        win = []
-        ok1, _, win = eval_terrain_hazard({"tier": 1, "dpos": 0.0, "dyaw_deg": -13.0, "cur_err": 0.082, "best_err": 0.010}, win, 10.0, 0.05, 0.10, 0.0)
-        ok2, _, win = eval_terrain_hazard({"tier": 1, "dpos": 0.025, "dyaw_deg": -5.0, "cur_err": 0.040, "best_err": 0.011}, win, 10.25, 0.05, 0.0, 0.0)
+        ok1, _, win = eval_terrain_hazard({"tier": 1, "dpos": 0.0, "dyaw_deg": -13.0, "cur_err": 0.082, "best_err": 0.010}, [], 10.0, 0.05, 0.10, 0.0)
+        ok2, _, _ = eval_terrain_hazard({"tier": 1, "dpos": 0.025, "dyaw_deg": -5.0, "cur_err": 0.040, "best_err": 0.011}, win, 10.25, 0.05, 0.0, 0.0)
         self.assertFalse(ok1 or ok2)
+        # Per-sample cap keeps a single spike + 2 small scans below threshold (0.075 + 0.03 + 0.03 = 0.135 < 0.14)
+        win = []
+        for t, dpos in ((10.0, 0.25), (10.3, 0.03), (10.6, 0.03)):
+            ok_cap, _, win = eval_terrain_hazard({"tier": 1, "dpos": dpos, "dyaw_deg": 1.0, "cur_err": 0.08, "best_err": 0.02}, win, t, 0.05, 0.0, 0.0)
+            self.assertFalse(ok_cap)
 
     def test_snag_escape_marks_3_pts_backs_rotates_and_forces_nav2(self):
         drv = _DummyHazardActions()
@@ -326,13 +349,24 @@ class TestV175LiveRunFixes(unittest.TestCase):
 
     def test_guard_hazard_respects_cancel_and_scan_vth(self):
         g = _GuardHarness()
+        g._terrain_slip_win = [(9.3, 0.02, 10.0), (9.65, 0.02, 10.0)]
         res = {"tier": 1, "dpos": 0.02, "dyaw_deg": 10.0, "cur_err": 0.06, "best_err": 0.03}
         g._check_terrain_hazard_from_guard(res, 10.0, abs_vth=0.12)
         self.assertFalse(g.snag_ev.is_set())
         g.goal_cancel_ev.set()
-        g._terrain_slip_win = [(9.8, 0.05, 10.0)]
-        g._check_terrain_hazard_from_guard({"tier": 1, "dpos": 0.12, "dyaw_deg": 15.0, "cur_err": 0.10, "best_err": 0.02}, 10.0, abs_vth=0.0)
+        g._terrain_slip_win = [(9.3, 0.06, 2.0), (9.65, 0.06, 2.0)]
+        g._check_terrain_hazard_from_guard({"tier": 1, "dpos": 0.06, "dyaw_deg": 2.0, "cur_err": 0.10, "best_err": 0.02}, 10.0, abs_vth=0.0)
         self.assertFalse(g.snag_ev.is_set())
+        self.assertEqual(g._terrain_slip_win, [])
+
+    def test_guard_clears_slip_window_when_ineligible_or_clean(self):
+        g = _GuardHarness()
+        g.esp_mode = 0
+        g._terrain_slip_win = [(9.3, 0.06, 2.0)]
+        g._check_terrain_hazard_from_guard({"tier": 1, "dpos": 0.06, "dyaw_deg": 2.0, "cur_err": 0.08, "best_err": 0.02}, 10.0, abs_vth=0.0)
+        self.assertEqual(g._terrain_slip_win, [])
+        g._terrain_slip_win = [(9.3, 0.06, 2.0)]
+        g._update_drift_streak({"cur_err": 0.02}, False)
         self.assertEqual(g._terrain_slip_win, [])
 
 

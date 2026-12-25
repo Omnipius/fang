@@ -3,7 +3,6 @@
 """Stationary/continuous Chamfer localization loop, drift guard, and spin relocalization."""
 
 from contextlib import nullcontext
-from contextlib import nullcontext
 import math
 import time
 
@@ -330,10 +329,8 @@ class LocalizationMixin:
         return ev is not None and ev.is_set()
 
     def _check_terrain_hazard_from_guard(self, res: dict, now_c: float, abs_vth: float = 0.0):
-        if self._hazard_cancel_set():
+        if self._hazard_cancel_set() or not terrain_hazard_eligible(int(getattr(self, "esp_mode", 0)), getattr(self, "busy_maneuver", None), bool(getattr(self, "_in_corner_maneuver", False)), now_c, float(getattr(self, "_last_corner_maneuver_end_ts", 0.0)), float(getattr(self, "_last_terrain_hazard_ts", 0.0))):
             self._terrain_slip_win = []
-            return
-        if not terrain_hazard_eligible(int(getattr(self, "esp_mode", 0)), getattr(self, "busy_maneuver", None), bool(getattr(self, "_in_corner_maneuver", False)), now_c, float(getattr(self, "_last_corner_maneuver_end_ts", 0.0)), float(getattr(self, "_last_terrain_hazard_ts", 0.0))):
             return
         tilt = max(abs(float(getattr(self, "tilt_pitch_deg", 0.0))), abs(float(getattr(self, "tilt_roll_deg", 0.0))))
         eff_vth = max(abs(float(getattr(self, "vth", 0.0))), abs(float(abs_vth)))
@@ -371,6 +368,8 @@ class LocalizationMixin:
 
     def _update_drift_streak(self, res: dict, pending_rec_active: bool):
         cur_err = float(res.get("cur_err", 0.0))
+        if cur_err <= 0.065:
+            self._terrain_slip_win = []
         if cur_err <= 0.16:
             self._high_err_streak, self._drift_fix_needed = 0, False
             return

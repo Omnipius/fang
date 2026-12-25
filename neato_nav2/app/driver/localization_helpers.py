@@ -46,37 +46,58 @@ def guard_scan_too_fast(abs_vth: float, live_vth: float, valid: int) -> bool:
     return abs_vth >= 0.25 or abs(live_vth) >= 0.25 or valid < 60
 
 
-def prune_slip_window(window: list, now_c: float, horizon_s: float = 1.5) -> list:
+def prune_slip_window(window: list, now_c: float, horizon_s: float = 2.0) -> list:
     return [e for e in (window or ()) if (now_c - float(e[0])) <= horizon_s]
 
 
-def _spike_reason(dpos: float, dyaw: float, err_drop: float, abs_vth: float) -> str:
-    if err_drop < 0.025:
-        return ""
-    yaw_thr = 18.0 if abs_vth >= 0.08 else 11.0
-    if dpos >= 0.075 or dyaw >= yaw_thr:
-        return f"spike dpos={dpos:.3f}m dyaw={dyaw:.1f}deg drop={err_drop:.3f}m"
-    return ""
+def _is_slip_sample(dpos: float, dyaw: float, err_drop: float) -> bool:
+    return err_drop >= 0.015 and (dpos >= 0.025 or dyaw >= 3.0)
+
+
+def _is_converging_dpos(win: list) -> bool:
+    return len(win) >= 2 and all(win[i][1] <= win[i - 1][1] - 0.03 for i in range(1, len(win)))
+
+
+def _slip_window_stats(win: list) -> tuple:
+    n_win = len(win)
+    span_s = (win[-1][0] - win[0][0]) if n_win >= 2 else 0.0
+    cum_dpos = sum(min(e[1], 0.075) for e in win)
+    cum_dyaw = sum(min(e[2], 12.0) for e in win)
+    return n_win, span_s, cum_dpos, cum_dyaw
+
+
+def _sustained_window_ready(n_win: int, span_s: float, min_n: int, min_span: float) -> bool:
+    return n_win >= min_n and span_s >= min_span
 
 
 def _yaw_slip_hit(cum_dpos: float, cum_dyaw: float, abs_vth: float) -> bool:
-    return abs_vth < 0.06 and cum_dyaw >= 20.0 and cum_dpos >= 0.035
+    return abs_vth < 0.06 and cum_dyaw >= 22.0 and cum_dpos >= 0.045
 
 
-def _cum_slip_hit(n_win: int, cum_dpos: float, cum_dyaw: float, abs_vth: float) -> bool:
-    return n_win >= 2 and (cum_dpos >= 0.14 or _yaw_slip_hit(cum_dpos, cum_dyaw, abs_vth))
+def _sustained_slip_hit(n_win: int, span_s: float, cum_dpos: float, cum_dyaw: float, abs_vth: float, converging: bool) -> bool:
+    if converging or not _sustained_window_ready(n_win, span_s, 3, 0.55):
+        return False
+    return cum_dpos >= 0.14 or _yaw_slip_hit(cum_dpos, cum_dyaw, abs_vth)
 
 
-def _slip_or_tilt_reason(dpos: float, dyaw: float, n_win: int, cum_dpos: float, cum_dyaw: float, tilt_deg: float, abs_vth: float = 0.0) -> str:
-    if _cum_slip_hit(n_win, cum_dpos, cum_dyaw, abs_vth):
-        return f"slip n={n_win} cum_dpos={cum_dpos:.3f}m cum_dyaw={cum_dyaw:.1f}deg"
-    if tilt_deg >= 3.5 and (dpos >= 0.045 or dyaw >= 6.0):
-        return f"tilt={tilt_deg:.1f}deg dpos={dpos:.3f}m dyaw={dyaw:.1f}deg"
+def _tilt_motion_hit(cum_dpos: float, cum_dyaw: float, abs_vth: float) -> bool:
+    return cum_dpos >= 0.06 or (abs_vth < 0.06 and cum_dyaw >= 10.0)
+
+
+def _sustained_tilt_hit(n_win: int, span_s: float, cum_dpos: float, cum_dyaw: float, tilt_deg: float, abs_vth: float, converging: bool) -> bool:
+    if tilt_deg < 3.5 or converging:
+        return False
+    return _sustained_window_ready(n_win, span_s, 2, 0.30) and _tilt_motion_hit(cum_dpos, cum_dyaw, abs_vth)
+
+
+def _sustained_hazard_reason(win: list, tilt_deg: float, abs_vth: float) -> str:
+    n_win, span_s, cum_dpos, cum_dyaw = _slip_window_stats(win)
+    conv = _is_converging_dpos(win)
+    if _sustained_slip_hit(n_win, span_s, cum_dpos, cum_dyaw, abs_vth, conv):
+        return f"sustained_slip n={n_win} span={span_s:.2f}s cum_dpos={cum_dpos:.3f}m cum_dyaw={cum_dyaw:.1f}deg"
+    if _sustained_tilt_hit(n_win, span_s, cum_dpos, cum_dyaw, tilt_deg, abs_vth, conv):
+        return f"sustained_tilt={tilt_deg:.1f}deg n={n_win} span={span_s:.2f}s cum_dpos={cum_dpos:.3f}m cum_dyaw={cum_dyaw:.1f}deg"
     return ""
-
-
-def _hazard_reason(dpos: float, dyaw: float, err_drop: float, n_win: int, cum_dpos: float, cum_dyaw: float, tilt_deg: float, abs_vth: float = 0.0) -> str:
-    return _spike_reason(dpos, dyaw, err_drop, abs_vth) or _slip_or_tilt_reason(dpos, dyaw, n_win, cum_dpos, cum_dyaw, tilt_deg, abs_vth)
 
 
 def _hazard_match_eligible(res: dict, vx: float, vth: float) -> bool:
@@ -85,20 +106,17 @@ def _hazard_match_eligible(res: dict, vx: float, vth: float) -> bool:
     return vx >= 0.015 or abs(vth) >= 0.08
 
 
-def _append_slip_if_large(win: list, now_c: float, dpos: float, dyaw: float, err_drop: float) -> None:
-    if err_drop >= 0.015 and (dpos >= 0.025 or dyaw >= 3.0):
-        win.append((now_c, dpos, dyaw))
-
-
 def eval_terrain_hazard(res: dict, window: list, now_c: float, vx: float, vth: float, tilt_deg: float) -> tuple:
-    """Detect sudden odom-vs-LIDAR slip or tilt-assisted climb during forward/turning motion."""
+    """Detect sustained multi-scan odom-vs-LIDAR mismatch or tilt climb during motion."""
     if not _hazard_match_eligible(res, vx, vth):
         return False, "", prune_slip_window(window, now_c)
     dpos, dyaw = float(res.get("dpos", 0.0)), abs(float(res.get("dyaw_deg", 0.0)))
     err_drop = float(res.get("cur_err", 0.0)) - float(res.get("best_err", 9.9))
+    if not _is_slip_sample(dpos, dyaw, err_drop):
+        return False, "", []
     win = prune_slip_window(window, now_c)
-    _append_slip_if_large(win, now_c, dpos, dyaw, err_drop)
-    reason = _hazard_reason(dpos, dyaw, err_drop, len(win), sum(e[1] for e in win), sum(e[2] for e in win), tilt_deg, abs(vth))
+    win.append((now_c, dpos, dyaw))
+    reason = _sustained_hazard_reason(win, tilt_deg, abs(vth))
     return (True, reason, []) if reason else (False, "", win)
 
 
