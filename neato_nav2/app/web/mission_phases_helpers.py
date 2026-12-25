@@ -203,10 +203,13 @@ def enter_first_candidate(runner, rs: dict, wps: list, cands: list, zname: str, 
 
 
 def run_quick_edge_loop_body(runner, fl: list, zname: str, tracker, vacuum: bool, brush: bool, rs) -> str:
-    st, wi = runner._quick_edge_precheck(rs, fl, zname), 0
-    while wi < len(fl) and st == "ok":
+    pre = runner._quick_edge_precheck(rs, fl, zname)
+    if pre != "ok":
+        return pre
+    st, wi = "ok", 0
+    while wi < len(fl) and not ring_entry_terminal(st):
         st, wi = step_quick_wp_checked(runner, fl, wi, zname, tracker, vacuum, brush)
-    return st
+    return st if ring_entry_terminal(st) else "ok"
 
 
 def run_quick_loops_iter(runner, floops: list, zname: str, tracker, vacuum: bool, brush: bool, rs, on_loop_done) -> str:
