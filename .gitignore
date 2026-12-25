@@ -139,4 +139,6 @@ __pycache__/
 *$py.class
 .pytest_cache/
 .coverage
+.coverage.*
+neato_nav2/coverage.xml
 *.tmp.*.pgm
