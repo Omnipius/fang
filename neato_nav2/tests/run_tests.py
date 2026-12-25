@@ -4,6 +4,8 @@
 """Run offline unit tests under coverage.py and emit POSIX-normalized Cobertura XML for SonarQube."""
 
 import os
+import shutil
+import subprocess
 import sys
 import unittest
 import xml.etree.ElementTree as ET
@@ -14,6 +16,8 @@ TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 NEATO_DIR = os.path.dirname(TESTS_DIR)
 APP_DIR = os.path.join(NEATO_DIR, "app")
 XML_OUT = os.path.join(NEATO_DIR, "coverage.xml")
+LCOV_OUT = os.path.join(NEATO_DIR, "lcov.info")
+JS_TEST = os.path.join(TESTS_DIR, "test_ui_app.mjs")
 
 
 def _ensure_paths():
@@ -55,6 +59,41 @@ def _normalize_cobertura_xml(xml_path: str):
     tree.write(xml_path, encoding="utf-8", xml_declaration=True)
 
 
+def _lcov_line_keep(line: str, keeping: bool, out: list) -> bool:
+    if line.startswith("SF:"):
+        matched = line.replace("\\", "/").endswith("neato_nav2/app/static/app.js")
+        if matched:
+            out.append("SF:neato_nav2/app/static/app.js")
+        return matched
+    if not keeping:
+        return False
+    out.append(line)
+    return line != "end_of_record"
+
+
+def _extract_app_js_lcov(lcov_text: str) -> str:
+    keeping = False
+    out = []
+    for line in lcov_text.splitlines():
+        keeping = _lcov_line_keep(line, keeping, out)
+    return ("\n".join(out) + "\n") if out else ""
+
+
+def _run_js_coverage() -> int:
+    node = shutil.which("node")
+    if not node:
+        print("WARN: node not found; skipping app.js LCOV generation")
+        return 0
+    cmd = [node, "--test", "--experimental-test-coverage", "--test-reporter=lcov", JS_TEST]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    app_lcov = _extract_app_js_lcov(proc.stdout)
+    if app_lcov:
+        with open(LCOV_OUT, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(app_lcov)
+    print(f"JS tests exit={proc.returncode}, lcov_bytes={len(app_lcov)}")
+    return proc.returncode
+
+
 def main() -> int:
     _ensure_paths()
     cov = coverage.Coverage(source=[APP_DIR], branch=True, data_file=None, omit=["*/__pycache__/*"])
@@ -67,7 +106,8 @@ def main() -> int:
     cov.report(skip_empty=True, show_missing=False)
     cov.xml_report(outfile=XML_OUT)
     _normalize_cobertura_xml(XML_OUT)
-    return 0 if result.wasSuccessful() else 1
+    js_rc = _run_js_coverage()
+    return 0 if (result.wasSuccessful() and js_rc == 0) else 1
 
 
 if __name__ == "__main__":

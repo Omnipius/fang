@@ -141,4 +141,5 @@ __pycache__/
 .coverage
 .coverage.*
 neato_nav2/coverage.xml
+neato_nav2/lcov.info
 *.tmp.*.pgm
