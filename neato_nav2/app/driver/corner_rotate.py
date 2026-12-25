@@ -179,6 +179,7 @@ class CornerRotateMixin:
         """Stop, scan & fix pose -> rotate to target_yaw -> stop, scan & fix pose -> fine heading trim."""
         if not (self.engaged and self.auto_mode and self.sock):
             return {"success": False, "message": "Engage robot first"}
+        self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
         try:
             return self._execute_rotate_body(target_yaw, wait_scan)

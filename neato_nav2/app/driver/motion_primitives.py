@@ -185,6 +185,7 @@ class MotionPrimitivesMixin:
         """Execute an explicit linear move (m) with optional right-IR corner-falloff stop."""
         if not self._ready_for_motion():
             return {"success": False, "message": "Engage robot first"}
+        self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
         try:
             return self._run_move_primitive_body(dist_m, speed_mps, stop_on_ir_falloff, stop_on_obstacle)
@@ -219,6 +220,7 @@ class MotionPrimitivesMixin:
         """Creep smoothly into an inside corner until front bumper sits ~12mm from the physical end wall."""
         if not self._ready_for_motion():
             return {"success": False, "crept_m": 0.0, "recommended_back_m": 0.065, "message": "Engage robot first"}
+        self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
         try:
             self._wait_fresh_scan(timeout=1.2)

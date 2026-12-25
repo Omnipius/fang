@@ -351,7 +351,7 @@ def _load_pgm_pair_gray(map_pgm: str, live_env_pgm: str):
 def _zone_diff_digest(added: np.ndarray, cleared: np.ndarray):
     if not diff_masks_present(added, cleared):
         return None
-    digest = hashlib.blake2b(np.packbits(added).tobytes() + b"|" + np.packbits(cleared).tobytes(), digest_size=8).digest()
+    digest = hashlib.blake2b(np.packbits(added).tobytes() + b"|" + np.packbits(cleared).tobytes(), digest_size=8).hexdigest()
     return (int(np.count_nonzero(added)), int(np.count_nonzero(cleared)), digest)
 
 

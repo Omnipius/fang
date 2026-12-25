@@ -325,11 +325,19 @@ class LocalizationMixin:
         self.move_done_ev.set(); self.bumper_ev.set()
         self.get_logger().warning(f"[REAR_IMPACT] Sudden odom-vs-LIDAR mismatch while backing (dpos={float(res['dpos']):.2f}m, dyaw={abs(float(res['dyaw_deg'])):.1f}deg, err={res['cur_err']:.3f}->{res['best_err']:.3f}m) -> stopped wheels & marked rear obstacle")
 
-    def _check_terrain_hazard_from_guard(self, res: dict, now_c: float):
+    def _hazard_cancel_set(self) -> bool:
+        ev = getattr(self, "goal_cancel_ev", None)
+        return ev is not None and ev.is_set()
+
+    def _check_terrain_hazard_from_guard(self, res: dict, now_c: float, abs_vth: float = 0.0):
+        if self._hazard_cancel_set():
+            self._terrain_slip_win = []
+            return
         if not terrain_hazard_eligible(int(getattr(self, "esp_mode", 0)), getattr(self, "busy_maneuver", None), bool(getattr(self, "_in_corner_maneuver", False)), now_c, float(getattr(self, "_last_corner_maneuver_end_ts", 0.0)), float(getattr(self, "_last_terrain_hazard_ts", 0.0))):
             return
         tilt = max(abs(float(getattr(self, "tilt_pitch_deg", 0.0))), abs(float(getattr(self, "tilt_roll_deg", 0.0))))
-        tripped, reason, self._terrain_slip_win = eval_terrain_hazard(res, list(getattr(self, "_terrain_slip_win", [])), now_c, float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0)), tilt)
+        eff_vth = max(abs(float(getattr(self, "vth", 0.0))), abs(float(abs_vth)))
+        tripped, reason, self._terrain_slip_win = eval_terrain_hazard(res, list(getattr(self, "_terrain_slip_win", [])), now_c, float(getattr(self, "vx", 0.0)), eff_vth, tilt)
         if not tripped:
             return
         self._last_terrain_hazard_ts = self._last_bump_ts = now_c
@@ -338,7 +346,7 @@ class LocalizationMixin:
             self._notify_motion()
         self.get_logger().warning(f"[TERRAIN_HAZARD] Odom-vs-LIDAR mismatch ({reason}) -> stopped wheels & escaping hazard")
 
-    def _handle_guard_accepted(self, cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c):
+    def _handle_guard_accepted(self, cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c, abs_vth: float = 0.0):
         tier = int(res.get("tier", 1))
         nx, ny, nyaw, skip = self._resolve_guard_step(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c)
         if not skip:
@@ -347,7 +355,7 @@ class LocalizationMixin:
         elif float(res.get("cur_err", 0.0)) < 0.22:
             self._drift_fix_needed = False
         self._check_rear_impact_from_guard(res, skip, tier)
-        self._check_terrain_hazard_from_guard(res, now_c)
+        self._check_terrain_hazard_from_guard(res, now_c, abs_vth=abs_vth)
         lvl, msg, set_reseed = format_guard_accepted_log(cur_x, cur_y, cur_yaw, res, tier, skip)
         if set_reseed:
             self._last_reseed_ts = time.monotonic()
@@ -411,7 +419,7 @@ class LocalizationMixin:
         self._last_chamfer_err = float(res["best_err"]) if res.get("accept") else float(res.get("cur_err", 9.9))
         if guard_env_skip_or_run(res):
             self._last_chamfer_snapshot = None
-        skip_env = bool(self._handle_guard_accepted(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c)) if res.get("accept") else bool(self._update_drift_streak(res, pending_rec))
+        skip_env = bool(self._handle_guard_accepted(cur_x, cur_y, cur_yaw, ox, oy, oth, res, is_stationary, now_c, abs_vth=abs_vth)) if res.get("accept") else bool(self._update_drift_streak(res, pending_rec))
         if not skip_env:
             self._maybe_guard_update_live_env(smap, ranges, cur_x, cur_y, cur_yaw, res, abs_vth, lx_off, ly_off, now_c, scan_seq=scan_seq)
 

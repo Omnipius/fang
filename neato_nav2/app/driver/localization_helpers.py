@@ -59,8 +59,12 @@ def _spike_reason(dpos: float, dyaw: float, err_drop: float, abs_vth: float) -> 
     return ""
 
 
+def _yaw_slip_hit(cum_dpos: float, cum_dyaw: float, abs_vth: float) -> bool:
+    return abs_vth < 0.06 and cum_dyaw >= 20.0 and cum_dpos >= 0.035
+
+
 def _cum_slip_hit(n_win: int, cum_dpos: float, cum_dyaw: float, abs_vth: float) -> bool:
-    return n_win >= 2 and (cum_dpos >= 0.14 or (abs_vth < 0.08 and cum_dyaw >= 18.0))
+    return n_win >= 2 and (cum_dpos >= 0.14 or _yaw_slip_hit(cum_dpos, cum_dyaw, abs_vth))
 
 
 def _slip_or_tilt_reason(dpos: float, dyaw: float, n_win: int, cum_dpos: float, cum_dyaw: float, tilt_deg: float, abs_vth: float = 0.0) -> str:
