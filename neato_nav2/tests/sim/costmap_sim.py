@@ -52,6 +52,13 @@ class Nav2CostmapPlanner:
         if 0 <= r < self.h and 0 <= c < self.w:
             self.dyn_obs[r, c] = True
 
+    def _stamp_scan_rays(self, ranges: list, tx: float, ty: float, rth: float):
+        for deg in range(0, 360, 2):
+            r = ranges[deg]
+            if 0.16 <= r <= 3.80 and math.isfinite(r):
+                a = rth + math.radians(deg)
+                self._stamp_world_pt(tx + r * math.cos(a), ty + r * math.sin(a))
+
     def update_from_scan(
         self,
         ranges: list,
@@ -66,11 +73,7 @@ class Nav2CostmapPlanner:
         c, s = math.cos(rth), math.sin(rth)
         tx = rx + c * lx_off - s * ly_off
         ty = ry + s * lx_off + c * ly_off
-        for deg in range(0, 360, 2):
-            r = ranges[deg]
-            if 0.16 <= r <= 3.80 and math.isfinite(r):
-                a = rth + math.radians(deg)
-                self._stamp_world_pt(tx + r * math.cos(a), ty + r * math.sin(a))
+        self._stamp_scan_rays(ranges, tx, ty, rth)
         for mx, my in bumper_pts or []:
             self._stamp_world_pt(mx, my)
         self._cost_cache = None
@@ -89,20 +92,29 @@ class Nav2CostmapPlanner:
         self._cost_cache = cost
         return cost
 
+    def _in_bounds(self, r: int, c: int) -> bool:
+        return 0 <= r < self.h and 0 <= c < self.w
+
+    def _expand_snap_cell(self, cost: np.ndarray, cr: int, cc: int, vis: set, q: deque):
+        for dr, dc, _ in _NBRS_8:
+            nr, nc = cr + dr, cc + dc
+            if not self._in_bounds(nr, nc) or (nr, nc) in vis:
+                continue
+            if math.isfinite(cost[nr, nc]):
+                return (nr, nc)
+            vis.add((nr, nc))
+            q.append((nr, nc))
+        return None
+
     def _snap_free(self, cost: np.ndarray, r0: int, c0: int) -> tuple:
         if math.isfinite(cost[r0, c0]):
             return r0, c0
         vis = {(r0, c0)}
         q = deque([(r0, c0)])
         while q and len(vis) < 120:
-            cr, cc = q.popleft()
-            for dr, dc, _ in _NBRS_8:
-                nr, nc = cr + dr, cc + dc
-                if 0 <= nr < self.h and 0 <= nc < self.w and (nr, nc) not in vis:
-                    if math.isfinite(cost[nr, nc]):
-                        return nr, nc
-                    vis.add((nr, nc))
-                    q.append((nr, nc))
+            found = self._expand_snap_cell(cost, *q.popleft(), vis, q)
+            if found is not None:
+                return found
         return r0, c0
 
     def _astar(self, cost: np.ndarray, start: tuple, goal: tuple) -> dict:
@@ -124,35 +136,39 @@ class Nav2CostmapPlanner:
             self._expand_neighbors(cost, (cr, cc), cur_g, goal, closed, g_score, came, pq)
         return None
 
+    def _try_relax_neighbor(self, cost, node, nr, nc, step_d, cur_g, goal, closed, g_score, came, pq):
+        if not self._in_bounds(nr, nc) or (nr, nc) in closed:
+            return
+        cval = float(cost[nr, nc])
+        if not math.isfinite(cval):
+            return
+        ng = cur_g + step_d * cval
+        if ng < g_score.get((nr, nc), 1e12):
+            g_score[(nr, nc)] = ng
+            came[(nr, nc)] = node
+            heapq.heappush(pq, (ng + math.hypot(goal[0] - nr, goal[1] - nc), ng, nr, nc))
+
     def _expand_neighbors(self, cost, node, cur_g, goal, closed, g_score, came, pq):
         cr, cc = node
-        gr, gc = goal
         for dr, dc, step_d in _NBRS_8:
-            nr, nc = cr + dr, cc + dc
-            if not (0 <= nr < self.h and 0 <= nc < self.w) or (nr, nc) in closed:
-                continue
-            cval = float(cost[nr, nc])
-            if not math.isfinite(cval):
-                continue
-            ng = cur_g + step_d * cval
-            if ng < g_score.get((nr, nc), 1e12):
-                g_score[(nr, nc)] = ng
-                came[(nr, nc)] = (cr, cc)
-                heapq.heappush(pq, (ng + math.hypot(gr - nr, gc - nc), ng, nr, nc))
+            self._try_relax_neighbor(cost, node, cr + dr, cc + dc, step_d, cur_g, goal, closed, g_score, came, pq)
 
-    def _smooth_and_downsample(self, raw: list, cost: np.ndarray) -> list:
-        inv_res = 1.0 / self.res
-        sm = list(raw)
-        for _ in range(3):
-            nxt = [sm[0]]
-            for k in range(1, len(sm) - 1):
-                nx = 0.25 * sm[k - 1][0] + 0.50 * sm[k][0] + 0.25 * sm[k + 1][0]
-                ny = 0.25 * sm[k - 1][1] + 0.50 * sm[k][1] + 0.25 * sm[k + 1][1]
-                nc = clamp(int(round((nx - self.ox) * inv_res)), 0, self.w - 1)
-                nr = clamp(int(round((self.h - 1) - (ny - self.oy) * inv_res)), 0, self.h - 1)
-                nxt.append((nx, ny) if math.isfinite(cost[nr, nc]) else sm[k])
-            nxt.append(sm[-1])
-            sm = nxt
+    def _smooth_pt(self, sm: list, k: int, cost: np.ndarray, inv_res: float) -> tuple:
+        nx = 0.25 * sm[k - 1][0] + 0.50 * sm[k][0] + 0.25 * sm[k + 1][0]
+        ny = 0.25 * sm[k - 1][1] + 0.50 * sm[k][1] + 0.25 * sm[k + 1][1]
+        nc = clamp(int(round((nx - self.ox) * inv_res)), 0, self.w - 1)
+        nr = clamp(int(round((self.h - 1) - (ny - self.oy) * inv_res)), 0, self.h - 1)
+        return (nx, ny) if math.isfinite(cost[nr, nc]) else sm[k]
+
+    def _smooth_pass(self, sm: list, cost: np.ndarray, inv_res: float) -> list:
+        nxt = [sm[0]]
+        for k in range(1, len(sm) - 1):
+            nxt.append(self._smooth_pt(sm, k, cost, inv_res))
+        nxt.append(sm[-1])
+        return nxt
+
+    @staticmethod
+    def _downsample_pts(sm: list) -> list:
         out = [sm[0]]
         for px, py in sm[1:-1]:
             if math.hypot(px - out[-1][0], py - out[-1][1]) >= 0.085:
@@ -160,6 +176,13 @@ class Nav2CostmapPlanner:
         if math.hypot(sm[-1][0] - out[-1][0], sm[-1][1] - out[-1][1]) > 0.02:
             out.append(sm[-1])
         return out
+
+    def _smooth_and_downsample(self, raw: list, cost: np.ndarray) -> list:
+        inv_res = 1.0 / self.res
+        sm = list(raw)
+        for _ in range(3):
+            sm = self._smooth_pass(sm, cost, inv_res)
+        return self._downsample_pts(sm)
 
     def compute_path(self, sx: float, sy: float, gx: float, gy: float) -> list:
         cost = self._get_cost_grid()

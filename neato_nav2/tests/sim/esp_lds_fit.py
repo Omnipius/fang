@@ -25,30 +25,45 @@ def _empty_fit(psi_wall: float) -> dict:
     }
 
 
+def _iter_full_samples(esp):
+    for deg in range(0, 360, 2):
+        r = float(esp.lds_ranges[deg])
+        if 0.160 <= r <= 5.050:
+            yield deg, r, math.radians(deg)
+
+
+def _iter_ring_samples(esp):
+    for idx_d in range(72):
+        r = float(esp.lds_ring[idx_d])
+        if r < 9.0 and 0.160 <= r <= 5.050:
+            yield idx_d * 5 + 2, r, (idx_d * 5.0 + 2.5) * (math.pi / 180.0)
+
+
 def _iter_samples(esp, use_full: bool):
-    if use_full:
-        for deg in range(0, 360, 2):
-            r = float(esp.lds_ranges[deg])
-            if 0.160 <= r <= 5.050:
-                yield deg, r, math.radians(deg)
-    else:
-        for idx_d in range(72):
-            r = float(esp.lds_ring[idx_d])
-            if r < 9.0 and 0.160 <= r <= 5.050:
-                yield idx_d * 5 + 2, r, (idx_d * 5.0 + 2.5) * (math.pi / 180.0)
+    return _iter_full_samples(esp) if use_full else _iter_ring_samples(esp)
 
 
 def _is_masked_post(deg: int) -> bool:
     return (248 <= deg <= 258) or (294 <= deg <= 302)
 
 
-def _line_fit_stats(inl: list):
-    mean_x = sum(p[0] for p in inl) / len(inl)
-    mean_y = sum(p[1] for p in inl) / len(inl)
+def _mean_pair(inl: list) -> tuple:
+    n = len(inl)
+    return sum(p[0] for p in inl) / n, sum(p[1] for p in inl) / n
+
+
+def _ols_slope(inl: list, mean_x: float, mean_y: float):
     sxx = sum((p[0] - mean_x) ** 2 for p in inl)
     if sxx <= 0.004:
         return None
-    slope = sum((p[0] - mean_x) * (p[1] - mean_y) for p in inl) / sxx
+    return sum((p[0] - mean_x) * (p[1] - mean_y) for p in inl) / sxx
+
+
+def _line_fit_stats(inl: list):
+    mean_x, mean_y = _mean_pair(inl)
+    slope = _ols_slope(inl, mean_x, mean_y)
+    if slope is None:
+        return None
     ry_zero = mean_y - slope * mean_x
     rms_err = math.sqrt(sum((ry_i - (ry_zero + slope * px_i)) ** 2 for px_i, ry_i in inl) / len(inl))
     return slope, ry_zero, rms_err
@@ -72,14 +87,26 @@ def _build_fit_result(esp, slope: float, ry_zero: float, prop_th: float, wall_od
     }
 
 
+def _x_span(inl: list) -> float:
+    xs = [p[0] for p in inl]
+    return max(xs) - min(xs)
+
+
+def _median_ry(rw_pts: list) -> float:
+    return sorted(p[1] for p in rw_pts)[len(rw_pts) // 2]
+
+
+def _filter_ry_band(rw_pts: list, ry_med: float, inlier_tol: float) -> list:
+    return [(px_i, ry_i) for px_i, ry_i in rw_pts if abs(ry_i - ry_med) <= inlier_tol]
+
+
 def _select_wall_inliers(rw_pts: list, inlier_tol: float) -> list:
     if len(rw_pts) < 4:
         return []
-    ry_med = sorted(p[1] for p in rw_pts)[len(rw_pts) // 2]
-    inl = [(px_i, ry_i) for px_i, ry_i in rw_pts if abs(ry_i - ry_med) <= inlier_tol]
-    if len(inl) < 4 or (max(p[0] for p in inl) - min(p[0] for p in inl)) < 0.14:
+    inl = _filter_ry_band(rw_pts, _median_ry(rw_pts), inlier_tol)
+    if len(inl) < 4:
         return []
-    return inl
+    return inl if _x_span(inl) >= 0.14 else []
 
 
 def _ols_fit_right_wall(esp, rw_pts: list, psi_wall: float, inlier_tol: float = 0.05) -> dict:
@@ -95,28 +122,42 @@ def _ols_fit_right_wall(esp, rw_pts: list, psi_wall: float, inlier_tol: float = 
     return _build_fit_result(esp, slope, ry_zero, prop_th, wall_odom_yaw)
 
 
+def _right_wall_pt(d_half_w: float, r: float, ang: float):
+    ang_w = ang - math.atan2(0.0135, r)
+    px_w, ry_w = r * math.cos(ang_w), -(r * math.sin(ang_w))
+    if -0.26 <= px_w <= 0.34 and (d_half_w - 0.02) <= ry_w <= (d_half_w + 0.28):
+        return (px_w, ry_w)
+    return None
+
+
 def _collect_pts(esp, use_full: bool) -> list:
     d_half_w = esp.cfg.d_half_w
     rw_pts = []
     for deg, r, ang in _iter_samples(esp, use_full):
         if _is_masked_post(deg):
             continue
-        ang_w = ang - math.atan2(0.0135, r)
-        px_w, ry_w = r * math.cos(ang_w), -(r * math.sin(ang_w))
-        if -0.26 <= px_w <= 0.34 and (d_half_w - 0.02) <= ry_w <= (d_half_w + 0.28) and len(rw_pts) < 64:
-            rw_pts.append((px_w, ry_w))
+        pt = _right_wall_pt(d_half_w, r, ang)
+        if pt is not None and len(rw_pts) < 64:
+            rw_pts.append(pt)
     return rw_pts
 
 
-def _check_front_box(esp, px_raw: float, py_raw: float, fit: dict):
-    d_half_w = esp.cfg.d_half_w
+def _is_on_right_wall(fit: dict, px_raw: float, py_raw: float) -> bool:
+    if not fit["has_lds_wall"] or py_raw >= -0.05:
+        return False
+    return (-py_raw) >= (fit["fit_ry_zero"] + fit["fit_slope"] * px_raw) - 0.025
+
+
+def _in_front_box_y(d_half_w: float, px_raw: float, py_raw: float) -> bool:
     fb_ry = -(d_half_w - 0.022) if px_raw > 0.14 else -(d_half_w - 0.004)
-    if px_raw > 0.05 and fb_ry <= py_raw <= (d_half_w + 0.010):
-        on_rw = fit["has_lds_wall"] and py_raw < -0.05 and (
-            (-py_raw) >= (fit["fit_ry_zero"] + fit["fit_slope"] * px_raw) - 0.025
-        )
-        if not on_rw and px_raw < fit["front_box_x"]:
-            fit["front_box_x"] = px_raw
+    return fb_ry <= py_raw <= (d_half_w + 0.010)
+
+
+def _check_front_box(esp, px_raw: float, py_raw: float, fit: dict):
+    if px_raw <= 0.05 or not _in_front_box_y(esp.cfg.d_half_w, px_raw, py_raw):
+        return
+    if not _is_on_right_wall(fit, px_raw, py_raw) and px_raw < fit["front_box_x"]:
+        fit["front_box_x"] = px_raw
 
 
 def _intrude_hit(px: float, ry_pt: float, t_front: float, d_half_w: float, fit: dict) -> bool:
@@ -127,8 +168,12 @@ def _intrude_hit(px: float, ry_pt: float, t_front: float, d_half_w: float, fit: 
     return ry_pt <= (d_half_w - 0.004)
 
 
+def _in_step_window(px: float, py: float, step_x_max: float, d_half_w: float) -> bool:
+    return 0.10 <= px <= step_x_max and -(d_half_w + 0.012) <= py <= -(d_half_w - 0.065)
+
+
 def _step_hit(px: float, py: float, step_x_max: float, close_x_max: float, d_half_w: float, fit: dict) -> bool:
-    if fit["fr_step_ahead"] or not (0.10 <= px <= step_x_max and -(d_half_w + 0.012) <= py <= -(d_half_w - 0.065)):
+    if fit["fr_step_ahead"] or not _in_step_window(px, py, step_x_max, d_half_w):
         return False
     if fit["has_lds_wall"]:
         return (-py) < (fit["fit_ry_zero"] + fit["fit_slope"] * px) - 0.022

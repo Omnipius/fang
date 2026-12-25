@@ -176,6 +176,12 @@ class WorldModel:
         rr = int(round((self.wh - 1) - (py - self.oy) / self.w_res))
         return not (0 <= rr < self.wh and 0 <= cc < self.ww) or bool(self.world_occ[rr, cc])
 
+    def _ir_reading_at_gap(self, gap_m: float, rng: np.random.Generator) -> float:
+        if self.cfg.ir_min_dropout_mm > 0.0 and (gap_m * 1000.0) < self.cfg.ir_min_dropout_mm:
+            return 255.0
+        noise = float(rng.normal(0.0, self.cfg.ir_noise_mm)) if self.cfg.ir_noise_mm > 0 else 0.0
+        return clamp(self.cfg.ir_zero_mm + gap_m * 1000.0 + noise, self.cfg.ir_zero_mm - 10.0, 255.0)
+
     def read_wall_ir(self, true_x: float, true_y: float, true_th: float, rng: np.random.Generator) -> float:
         """Simulate Sharp right-side IR sensor (mm) relative to right chassis face."""
         c, s = math.cos(true_th), math.sin(true_th)
@@ -186,10 +192,7 @@ class WorldModel:
         g = 0.0
         while g <= max_g:
             if self._ir_cell_hit(sx + g * nx, sy + g * ny):
-                if self.cfg.ir_min_dropout_mm > 0.0 and (g * 1000.0) < self.cfg.ir_min_dropout_mm:
-                    return 255.0
-                noise = float(rng.normal(0.0, self.cfg.ir_noise_mm)) if self.cfg.ir_noise_mm > 0 else 0.0
-                return clamp(self.cfg.ir_zero_mm + g * 1000.0 + noise, self.cfg.ir_zero_mm - 10.0, 255.0)
+                return self._ir_reading_at_gap(g, rng)
             g += 0.005
         return 255.0
 

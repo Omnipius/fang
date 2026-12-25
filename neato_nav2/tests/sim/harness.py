@@ -119,11 +119,15 @@ class VirtualSlugoHarness:
             "err": res["best_err"],
         })
 
+    def _chamfer_env_ready(self, res: dict) -> bool:
+        return bool(self.cfg.save_live_env and res.get("ok") and abs(self.plant.vth) < 0.12)
+
     def _maybe_save_env_from_chamfer(self, res: dict, ranges: list):
-        if self.cfg.save_live_env and res.get("ok") and abs(self.plant.vth) < 0.12:
-            uerr = float(res.get("best_err", 9.9) if res.get("accept") else res.get("cur_err", 9.9))
-            if uerr < 0.085:
-                self.drv._update_live_env_from_scan(self.world.smap, ranges, *self.drv.amcl_pose, force_save=True)
+        if not self._chamfer_env_ready(res):
+            return
+        key = "best_err" if res.get("accept") else "cur_err"
+        if float(res.get(key, 9.9)) < 0.085:
+            self.drv._update_live_env_from_scan(self.world.smap, ranges, *self.drv.amcl_pose, force_save=True)
 
     def _run_chamfer_and_env(self, ranges: list, moving: bool, save_env: bool):
         cur_x, cur_y, cur_yaw = self.drv.amcl_pose
@@ -138,13 +142,10 @@ class VirtualSlugoHarness:
         if save_env:
             self._maybe_save_env_from_chamfer(res, ranges)
 
-    def _deliver_scan_and_localize(self, force: bool = False, save_env: bool = True):
-        moving = abs(self.plant.vx) > 0.02 or abs(self.plant.vth) > 0.02
-        period = self.cfg.lidar_moving_period_s if moving else self.cfg.lidar_stationary_period_s
-        if not force and self.plant.t_s < self._next_scan_t:
-            return False
-        self._next_scan_t = self.plant.t_s + period
-        ranges, lds_ring = self.world.raycast_lidar(self.plant.true_x, self.plant.true_y, self.plant.true_th, self.rng)
+    def _is_moving(self) -> bool:
+        return abs(self.plant.vx) > 0.02 or abs(self.plant.vth) > 0.02
+
+    def _record_scan(self, ranges: list, lds_ring: list):
         self.esp.lds_ring, self.esp.lds_ranges, self.esp.has_lds = lds_ring, ranges, True
         self.esp.lds_scan_odom_x, self.esp.lds_scan_odom_y, self.esp.lds_scan_odom_th = (
             self.plant.odom_x, self.plant.odom_y, self.plant.odom_th
@@ -153,13 +154,27 @@ class VirtualSlugoHarness:
         self.drv._last_scan_ts = time.monotonic()
         self.drv._last_scan_seq += 1
         self._sync_driver_odom()
+
+    def _scan_period(self, moving: bool) -> float:
+        return self.cfg.lidar_moving_period_s if moving else self.cfg.lidar_stationary_period_s
+
+    def _update_planner_from_scan(self, ranges: list):
+        bumper_pts = [(mx, my) for _, mx, my in self.drv._bumper_hits + self.drv._confirmed_obstacles]
+        ax, ay, ath = self.drv.amcl_pose
+        self.planner.update_from_scan(ranges, ax, ay, ath, self.cfg.laser_x_offset, self.cfg.laser_y_offset, bumper_pts)
+
+    def _deliver_scan_and_localize(self, force: bool = False, save_env: bool = True):
+        if not force and self.plant.t_s < self._next_scan_t:
+            return False
+        moving = self._is_moving()
+        self._next_scan_t = self.plant.t_s + self._scan_period(moving)
+        ranges, lds_ring = self.world.raycast_lidar(self.plant.true_x, self.plant.true_y, self.plant.true_th, self.rng)
+        self._record_scan(ranges, lds_ring)
         if not force and (self.plant.t_s - self._last_chamfer_t) < 0.45:
             return True
         self._last_chamfer_t = self.plant.t_s
         self._run_chamfer_and_env(ranges, moving, save_env)
-        bumper_pts = [(mx, my) for _, mx, my in self.drv._bumper_hits + self.drv._confirmed_obstacles]
-        ax, ay, ath = self.drv.amcl_pose
-        self.planner.update_from_scan(ranges, ax, ay, ath, self.cfg.laser_x_offset, self.cfg.laser_y_offset, bumper_pts)
+        self._update_planner_from_scan(ranges)
         return True
 
     def _check_blocked(self, pts: list, lookahead_m: float) -> tuple:
@@ -167,16 +182,19 @@ class VirtualSlugoHarness:
             return legacy_path_blocked(self, pts, lookahead_m=lookahead_m)
         return self.drv._path_blocked_by_scan(pts, lookahead_m=lookahead_m)
 
+    def _legacy_blocks_stripe(self, pts: list) -> bool:
+        return bool(self.cfg.driver_legacy_proactive and pts and legacy_path_blocked(self, pts, lookahead_m=1.65)[0])
+
+    def _stripe_initial_path(self, ls_xy: tuple, goal_xy: tuple, via_points: list = None) -> list:
+        self._sync_driver_odom()
+        pts = self.drv._build_stripe_line_path(ls_xy, goal_xy, via_points=via_points) if via_points else self.drv._build_stripe_line_path(ls_xy, goal_xy)
+        if self._legacy_blocks_stripe(pts):
+            return []
+        return pts or []
+
     def _build_initial_path(self, ls_xy: tuple, goal_xy: tuple, via_points: list = None) -> list:
         if ls_xy is not None:
-            self._sync_driver_odom()
-            pts = (
-                self.drv._build_stripe_line_path(ls_xy, goal_xy, via_points=via_points)
-                if via_points
-                else self.drv._build_stripe_line_path(ls_xy, goal_xy)
-            )
-            if self.cfg.driver_legacy_proactive and pts and legacy_path_blocked(self, pts, lookahead_m=1.65)[0]:
-                pts = []
+            pts = self._stripe_initial_path(ls_xy, goal_xy, via_points=via_points)
             if pts:
                 return pts
         ax, ay = self.drv.amcl_pose[0], self.drv.amcl_pose[1]
@@ -199,6 +217,11 @@ class VirtualSlugoHarness:
         self._last_col_xy = (tx, ty)
         self._last_col_t = self.plant.t_s
 
+    @staticmethod
+    def _append_path_pt(path: list, x: float, y: float, flag: int):
+        if not path or math.hypot(x - path[-1][0], y - path[-1][1]) >= 0.05:
+            path.append([round(x, 3), round(y, 3), flag])
+
     def _step_and_record(self, vt: float, wt: float, phase: str, zid: str, planned_seg: tuple, active_clean: bool) -> int:
         self.esp.wall_sensor_mm = self.world.read_wall_ir(self.plant.true_x, self.plant.true_y, self.plant.true_th, self.rng)
         bmask, clr = self.plant.step_physics(vt, wt)
@@ -214,11 +237,15 @@ class VirtualSlugoHarness:
         if clr < -0.015:
             self._record_collision(tx, ty, tth, clr, phase, zid)
         flag = 1 if active_clean else 0
-        if not self.true_path or math.hypot(tx - self.true_path[-1][0], ty - self.true_path[-1][1]) >= 0.05:
-            self.true_path.append([round(tx, 3), round(ty, 3), flag])
-        if not self.actual_path or math.hypot(ex - self.actual_path[-1][0], ey - self.actual_path[-1][1]) >= 0.05:
-            self.actual_path.append([round(ex, 3), round(ey, 3), flag])
+        self._append_path_pt(self.true_path, tx, ty, flag)
+        self._append_path_pt(self.actual_path, ex, ey, flag)
         return bmask
+
+    def _handle_rotate_bump(self, bmask: int, phase: str, zid: str, planned_seg: tuple, active_clean: bool):
+        if bmask != 0 and (self.plant.t_s - self._last_bump_t) > 1.2:
+            self._last_bump_t = self.plant.t_s
+            self.bumper_events.append({"t": round(self.plant.t_s, 1), "mask": bmask, "phase": phase, "zone": zid})
+            self.move_linear(-0.070, 0.06, phase, zid, planned_seg, active_clean=active_clean)
 
     def rotate_to(self, target_yaw: float, phase: str, zid: str, planned_seg: tuple, active_clean: bool = True):
         self._deliver_scan_and_localize(force=True, save_env=True)
@@ -230,32 +257,43 @@ class VirtualSlugoHarness:
                 break
             mag = clamp(0.95 * abs(err), 0.07, 0.36)
             bmask = self._step_and_record(0.0, mag if err >= 0.0 else -mag, phase, zid, planned_seg, active_clean)
-            if bmask != 0 and (self.plant.t_s - self._last_bump_t) > 1.2:
-                self._last_bump_t = self.plant.t_s
-                self.bumper_events.append({"t": round(self.plant.t_s, 1), "mask": bmask, "phase": phase, "zone": zid})
-                self.move_linear(-0.070, 0.06, phase, zid, planned_seg, active_clean=active_clean)
+            self._handle_rotate_bump(bmask, phase, zid, planned_seg, active_clean)
         self.plant.vx = self.plant.vth = 0.0
         self._deliver_scan_and_localize(force=True, save_env=True)
 
     def rotate_rel(self, dyaw: float, phase: str, zid: str, planned_seg: tuple, active_clean: bool = True):
         self.rotate_to(_wrap_angle(self.drv.amcl_pose[2] + float(dyaw)), phase, zid, planned_seg, active_clean=active_clean)
 
+    def _ir_falloff_stop(self, stop_on_ir_falloff: bool, dist_m: float) -> bool:
+        if not stop_on_ir_falloff or dist_m >= 0.0:
+            return False
+        return self.esp.wall_sensor_mm > (self.cfg.ir_zero_mm + self.cfg.ir_max_gap_mm)
+
+    def _linear_step(self, direction: float, speed_mps: float, rem: float, phase: str, zid: str, planned_seg: tuple, active_clean: bool):
+        vt = direction * min(float(speed_mps), max(0.030, 0.45 * rem + 0.020))
+        self._step_and_record(vt, 0.0, phase, zid, planned_seg, active_clean)
+
+    def _linear_loop_done(self, sx: float, sy: float, target: float, move_tol: float, stop_on_ir_falloff: bool, dist_m: float) -> tuple:
+        self.esp.wall_sensor_mm = self.world.read_wall_ir(self.plant.true_x, self.plant.true_y, self.plant.true_th, self.rng)
+        rem = target - math.hypot(self.plant.odom_x - sx, self.plant.odom_y - sy)
+        return (self._ir_falloff_stop(stop_on_ir_falloff, dist_m) or rem <= move_tol), rem
+
+    def _move_linear_loop(self, direction: float, speed_mps: float, target: float, move_tol: float, phase: str, zid: str, planned_seg: tuple, stop_on_ir_falloff: bool, dist_m: float, active_clean: bool):
+        sx, sy = self.plant.odom_x, self.plant.odom_y
+        for _ in range(140):
+            done, rem = self._linear_loop_done(sx, sy, target, move_tol, stop_on_ir_falloff, dist_m)
+            if done:
+                break
+            self._linear_step(direction, speed_mps, rem, phase, zid, planned_seg, active_clean)
+
     def move_linear(self, dist_m: float, speed_mps: float, phase: str, zid: str, planned_seg: tuple, stop_on_ir_falloff: bool = False, active_clean: bool = True):
         if abs(dist_m) < 0.015:
             return
         direction = 1.0 if dist_m >= 0.0 else -1.0
         target = abs(float(dist_m))
-        sx, sy = self.plant.odom_x, self.plant.odom_y
         self.plant.vth = 0.0
         move_tol = 0.006 if target <= 0.15 else 0.015
-        for _ in range(140):
-            self.esp.wall_sensor_mm = self.world.read_wall_ir(self.plant.true_x, self.plant.true_y, self.plant.true_th, self.rng)
-            if stop_on_ir_falloff and dist_m < 0.0 and self.esp.wall_sensor_mm > (self.cfg.ir_zero_mm + self.cfg.ir_max_gap_mm):
-                break
-            rem = target - math.hypot(self.plant.odom_x - sx, self.plant.odom_y - sy)
-            if rem <= move_tol:
-                break
-            self._step_and_record(direction * min(float(speed_mps), max(0.030, 0.45 * rem + 0.020)), 0.0, phase, zid, planned_seg, active_clean)
+        self._move_linear_loop(direction, speed_mps, target, move_tol, phase, zid, planned_seg, stop_on_ir_falloff, dist_m, active_clean)
         self.plant.vx = self.plant.vth = 0.0
 
     def follow_goal(self, goal_xy: tuple, final_yaw: float, has_yaw: bool, profile: str, phase: str, zid: str, planned_seg: tuple, line_start: tuple = None, active_clean: bool = True, via_points: list = None):
@@ -274,39 +312,63 @@ class VirtualSlugoHarness:
         while ei < len(ring):
             ei = self._run_edge_step(ring, ei, w0, zid)
 
-    def _run_edge_step(self, ring: list, ei: int, w0: dict, zid: str) -> int:
-        ewp = ring[ei]
-        act = str(ewp.get("action") or "drive")
-        ph = str(ewp.get("phase") or "edge")
-        wx, wy, wyaw = float(ewp["x"]), float(ewp["y"]), float(ewp["yaw"])
-        prev_wp = ring[ei - 1] if ei > 0 else w0
-        seg = (float(prev_wp["x"]), float(prev_wp["y"]), wx, wy)
-        if act == "rotate":
-            self.rotate_to(wyaw, ph, zid, (wx, wy, wx, wy), active_clean=True)
-            return ei + 1
-        if act == "reverse":
-            self.move_linear(-abs(float(ewp.get("dist_m", 0.10))), 0.06, ph, zid, seg, stop_on_ir_falloff=bool(ewp.get("stop_on_ir_falloff", False)), active_clean=True)
-            return ei + 1
+    def _edge_drive_step(self, ring: list, ei: int, prev_wp: dict, ph: str, zid: str) -> int:
         target_idx, via_pts = self._merge_reengage_via(ring, ei, ph)
         twp = ring[target_idx]
         twx, twy, twyaw = float(twp["x"]), float(twp["y"]), float(twp["yaw"])
         line_s = self._edge_line_start(ei, prev_wp, twx, twy, twyaw)
-        self.follow_goal((twx, twy), twyaw, False, "edge", str(twp.get("phase") or ph), zid, (float(prev_wp["x"]), float(prev_wp["y"]), twx, twy), line_start=line_s, active_clean=True, via_points=via_pts)
+        seg = (float(prev_wp["x"]), float(prev_wp["y"]), twx, twy)
+        self.follow_goal((twx, twy), twyaw, False, "edge", str(twp.get("phase") or ph), zid, seg, line_start=line_s, active_clean=True, via_points=via_pts)
         return target_idx + 1
+
+    def _edge_reverse_step(self, ewp: dict, prev_wp: dict, ph: str, zid: str):
+        seg = (float(prev_wp["x"]), float(prev_wp["y"]), float(ewp["x"]), float(ewp["y"]))
+        dist = -abs(float(ewp.get("dist_m", 0.10)))
+        self.move_linear(dist, 0.06, ph, zid, seg, stop_on_ir_falloff=bool(ewp.get("stop_on_ir_falloff", False)), active_clean=True)
+
+    def _edge_rotate_step(self, ewp: dict, ph: str, zid: str):
+        wx, wy = float(ewp["x"]), float(ewp["y"])
+        self.rotate_to(float(ewp["yaw"]), ph, zid, (wx, wy, wx, wy), active_clean=True)
+
+    def _run_edge_step(self, ring: list, ei: int, w0: dict, zid: str) -> int:
+        ewp = ring[ei]
+        act = str(ewp.get("action") or "drive")
+        ph = str(ewp.get("phase") or "edge")
+        prev_wp = ring[max(0, ei - 1)] if ei else w0
+        if act == "rotate":
+            self._edge_rotate_step(ewp, ph, zid)
+            return ei + 1
+        return self._run_edge_non_rotate(ring, ei, ewp, prev_wp, act, ph, zid)
+
+    def _run_edge_non_rotate(self, ring: list, ei: int, ewp: dict, prev_wp: dict, act: str, ph: str, zid: str) -> int:
+        if act == "reverse":
+            self._edge_reverse_step(ewp, prev_wp, ph, zid)
+            return ei + 1
+        return self._edge_drive_step(ring, ei, prev_wp, ph, zid)
 
     @staticmethod
     def _is_wp_phase_drive(wp: dict, phase: str) -> bool:
         return wp.get("phase") == phase and wp.get("action", "drive") == "drive"
 
-    def _merge_reengage_via(self, ring: list, ei: int, ph: str) -> tuple:
-        if ph != "edge_reengage":
-            return ei, None
+    def _reengage_end_idx(self, ring: list, ei: int) -> int:
         j = ei
         while j < len(ring) and self._is_wp_phase_drive(ring[j], "edge_reengage"):
             j += 1
+        return j
+
+    @staticmethod
+    def _via_xy_slice(ring: list, ei: int, end_idx: int) -> list:
+        return [(float(w["x"]), float(w["y"])) for w in ring[ei:end_idx]]
+
+    def _merge_reengage_via(self, ring: list, ei: int, ph: str) -> tuple:
+        if ph != "edge_reengage":
+            return ei, None
+        j = self._reengage_end_idx(ring, ei)
         if j < len(ring) and self._is_wp_phase_drive(ring[j], "edge"):
-            return j, [(float(w["x"]), float(w["y"])) for w in ring[ei:j]]
-        return (j - 1, [(float(w["x"]), float(w["y"])) for w in ring[ei : j - 1]]) if (j - 1 > ei) else (ei, None)
+            return j, self._via_xy_slice(ring, ei, j)
+        if j - 1 > ei:
+            return j - 1, self._via_xy_slice(ring, ei, j - 1)
+        return ei, None
 
     def _edge_line_start(self, ei: int, prev_wp: dict, twx: float, twy: float, twyaw: float):
         if ei == 0:
@@ -319,31 +381,39 @@ class VirtualSlugoHarness:
     def _stripe_line_start(self, si: int, prev_act: str, prev_xy: tuple, wx: float, wy: float):
         return None if (si <= 1 or prev_act == "rotate" or math.hypot(wx - prev_xy[0], wy - prev_xy[1]) < 0.25) else prev_xy
 
+    def _run_stripe_step(self, stripes: list, si: int, prev_xy: tuple, zid: str) -> tuple:
+        sw = stripes[si]
+        if str(sw.get("action") or "drive") == "rotate":
+            self.rotate_to(float(sw["yaw"]), str(sw.get("phase") or "stripe_turn"), zid, (*prev_xy, *prev_xy), active_clean=True)
+            return prev_xy
+        wx, wy = float(sw["x"]), float(sw["y"])
+        prev_act = str(stripes[si - 1].get("action") or "drive")
+        line_s = self._stripe_line_start(si, prev_act, prev_xy, wx, wy)
+        self.follow_goal((wx, wy), float(sw["yaw"]), False, "clean", "stripe", zid, (*prev_xy, wx, wy), line_start=line_s, active_clean=True)
+        return (wx, wy)
+
     def _run_stripes(self, stripes: list, zid: str):
         if not stripes:
             return
-        sw0 = stripes[0]
-        self.transit_to((float(sw0["x"]), float(sw0["y"])), zid)
-        prev_xy = (float(sw0["x"]), float(sw0["y"]))
-        for si, sw in enumerate(stripes[1:], 1):
-            if str(sw.get("action") or "drive") == "rotate":
-                self.rotate_to(float(sw["yaw"]), str(sw.get("phase") or "stripe_turn"), zid, (*prev_xy, *prev_xy), active_clean=True)
-                continue
-            wx, wy = float(sw["x"]), float(sw["y"])
-            line_s = self._stripe_line_start(si, str(stripes[si - 1].get("action") or "drive"), prev_xy, wx, wy)
-            self.follow_goal((wx, wy), float(sw["yaw"]), False, "clean", "stripe", zid, (*prev_xy, wx, wy), line_start=line_s, active_clean=True)
-            prev_xy = (wx, wy)
+        prev_xy = (float(stripes[0]["x"]), float(stripes[0]["y"]))
+        self.transit_to(prev_xy, zid)
+        for si in range(1, len(stripes)):
+            prev_xy = self._run_stripe_step(stripes, si, prev_xy, zid)
 
     @staticmethod
     def _zone_edge_loops(zp: dict) -> list:
         loops = [zp["edge_waypoints"]] if zp.get("edge_waypoints") else []
         return loops + [fl for fl in zp.get("furniture_edge_waypoints") or [] if fl]
 
+    @staticmethod
+    def _zone_def(zones: list, zid: str) -> list:
+        return [z for z in zones if z.get("id") == zid]
+
     def _run_zone_plan(self, zp: dict, zones: list, meta: dict):
         zid = str(zp.get("zone_id") or "")
         for ring in self._zone_edge_loops(zp):
             self._run_edge_ring(ring, zid)
-        replan_zone_stripes(self, [z for z in zones if z.get("id") == zid], meta, zp)
+        replan_zone_stripes(self, self._zone_def(zones, zid), meta, zp)
         self._run_stripes(zp.get("stripe_waypoints") or [], zid)
 
     def run_mission(self, zones: list, start_xy: tuple = (0.25, 0.0), start_yaw: float = 0.0) -> dict:
@@ -366,11 +436,20 @@ def simulate_virtual_mission(zones: list, map_pgm: str, meta: dict, keepout_pgm:
         harness.cleanup()
 
 
+def _extract_zone_list(z_raw) -> list:
+    if isinstance(z_raw, list):
+        return z_raw
+    return z_raw.get("cleaning_zones") or z_raw.get("zones") or []
+
+
+def _find_zone(all_z: list, target_id: str) -> dict:
+    return next(z for z in all_z if z.get("id") == target_id)
+
+
 def _load_cli_zones(zones_json: str, zones_csv: str) -> list:
     with open(zones_json, "r", encoding="utf-8") as zf:
-        z_raw = json.load(zf)
-    all_z = z_raw if isinstance(z_raw, list) else (z_raw.get("cleaning_zones") or z_raw.get("zones") or [])
-    return [next(z for z in all_z if z.get("id") == wid.strip()) for wid in zones_csv.split(",") if wid.strip()]
+        all_z = _extract_zone_list(json.load(zf))
+    return [_find_zone(all_z, wid.strip()) for wid in zones_csv.split(",") if wid.strip()]
 
 
 def main():

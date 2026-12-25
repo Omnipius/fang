@@ -45,18 +45,22 @@ def point_to_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by:
     return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
 
 
+def _parse_yaml_line(meta: dict, line: str):
+    s = line.strip()
+    if s.startswith("resolution:"):
+        meta["resolution"] = float(s.split(":", 1)[1].strip())
+    elif s.startswith("origin:"):
+        vals = s.split(":", 1)[1].strip().strip("[]").split(",")
+        meta["origin"] = [float(v) for v in vals[:3]]
+
+
 def load_yaml_meta(yaml_path: str) -> dict:
     meta = {"resolution": 0.05, "origin": [-1.05, -1.05, 0.0]}
     if not yaml_path or not os.path.exists(yaml_path):
         return meta
     with open(yaml_path, "r", encoding="utf-8") as f:
         for line in f:
-            s = line.strip()
-            if s.startswith("resolution:"):
-                meta["resolution"] = float(s.split(":", 1)[1].strip())
-            elif s.startswith("origin:"):
-                vals = s.split(":", 1)[1].strip().strip("[]").split(",")
-                meta["origin"] = [float(v) for v in vals[:3]]
+            _parse_yaml_line(meta, line)
     return meta
 
 
