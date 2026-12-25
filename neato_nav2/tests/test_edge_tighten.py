@@ -25,6 +25,12 @@ class EdgeTightenTests(unittest.TestCase):
     def _write_pgm(self, path: str, arr: np.ndarray) -> None:
         Image.fromarray(arr, "L").save(path, format="PPM")
 
+    @staticmethod
+    def _stamp_leg_grid(disp: np.ndarray, rows: tuple, cols: tuple):
+        for rr in rows:
+            for cc in cols:
+                disp[rr : rr + 2, cc : cc + 2] = 0
+
     def test_wall_hugging_edge_passes_behind_interior_leg_cluster(self):
         with tempfile.TemporaryDirectory() as td:
             h, w, res = 160, 160, 0.02
@@ -32,10 +38,7 @@ class EdgeTightenTests(unittest.TestCase):
             nav[10:150, 10:150] = 254
             nav[9, 10:150] = nav[150, 10:150] = nav[10:150, 9] = nav[10:150, 150] = 0
             disp = nav.copy()
-            # 12-leg cluster in south-east area leaving a 0.48 m corridor (24 px) behind south & east walls.
-            for rr in (76, 94, 112):
-                for cc in (62, 80, 98, 116):
-                    disp[rr : rr + 2, cc : cc + 2] = 0
+            self._stamp_leg_grid(disp, (76, 94, 112), (62, 80, 98, 116))
             p_nav, p_disp = os.path.join(td, "map.pgm"), os.path.join(td, "map_display.pgm")
             self._write_pgm(p_nav, nav)
             self._write_pgm(p_disp, disp)
@@ -69,44 +72,40 @@ class EdgeTightenTests(unittest.TestCase):
             self.assertTrue(any(wp["x"] <= 0.44 and 1.9 <= wp["y"] <= 2.5 for wp in edge_wps), "Did not duck under bookcase to west wall")
             self.assertTrue(any(wp["x"] <= 0.44 and 0.6 <= wp["y"] <= 1.6 for wp in edge_wps), "Did not return to west wall between bookcase and end table")
 
+    @staticmethod
+    def _stamp_leg_dist(leg_dist_m: np.ndarray, res: float):
+        for r in range(15, 48):
+            for c in range(65, 95):
+                leg_dist_m[r, c] = math.hypot(r - 24, c - 80) * res
+
     def test_tighten_edge_ring_snips_360_leg_lollipop_and_preserves_wall_corners(self):
         h, w, res = 120, 120, 0.02
         edge_mask = np.ones((h, w), dtype=bool)
         solid_dist_m = np.full((h, w), 0.165, dtype=np.float32)
         solid_dist_m[20:100, 20:100] = 0.60
         leg_dist_m = np.full((h, w), 0.90, dtype=np.float32)
-        # Isolated leg near (24, 80) creating a 360-deg lollipop hanging into the room.
-        for r in range(15, 48):
-            for c in range(65, 95):
-                leg_dist_m[r, c] = math.hypot(r - 24, c - 80) * res
-        ring = [
-            (10.0, 10.0), (10.0, 77.0),
-            (22.0, 72.0), (32.0, 72.0), (36.0, 80.0), (32.0, 88.0), (22.0, 88.0),
-            (10.0, 83.0), (10.0, 110.0), (110.0, 110.0), (110.0, 10.0), (10.0, 10.0),
-        ]
+        self._stamp_leg_dist(leg_dist_m, res)
+        ring = [(10.0, 10.0), (10.0, 77.0), (22.0, 72.0), (32.0, 72.0), (36.0, 80.0), (32.0, 88.0), (22.0, 88.0), (10.0, 83.0), (10.0, 110.0), (110.0, 110.0), (110.0, 10.0), (10.0, 10.0)]
         tctx = {"solid_dist_m": solid_dist_m, "leg_dist_m": leg_dist_m, "wall_offset_m": 0.165, "tight_leg_m": 0.183}
         out = tighten_edge_ring(ring, edge_mask, tctx, res=res)
         self.assertLess(len(out), len(ring))
         for corner in ((10.0, 10.0), (10.0, 110.0), (110.0, 110.0), (110.0, 10.0)):
             self.assertIn(corner, out)
-        self.assertFalse(any(p[0] >= 30.0 and p[1] >= 70.0 and p[1] <= 90.0 for p in out))
+        self.assertFalse(any(p[0] >= 30.0 and 70.0 <= p[1] <= 90.0 for p in out))
+
+    @staticmethod
+    def _band_x_vals(wps: list, y_lo: float, y_hi: float) -> list:
+        return [wp["x"] for wp in wps if y_lo <= wp["y"] <= y_hi]
 
     def test_gentle_diagonal_leg_bend_skips_corner_reverse_ticks(self):
         h, w, res = 120, 120, 0.02
         obs_dist = np.full((h, w), 0.50, dtype=np.float32)
-        solid_obs = np.zeros((h, w), dtype=bool)
-        edge_safe = np.ones((h, w), dtype=bool)
-        # Closed loop with 4 real 90-deg corners + one gentle ~40-deg diagonal bend along the bottom edge.
+        solid_obs, edge_safe = np.zeros((h, w), dtype=bool), np.ones((h, w), dtype=bool)
         pts = [(0.2, 0.2), (1.0, 0.2), (1.3, 0.45), (1.6, 0.2), (2.2, 0.2), (2.2, 2.0), (0.2, 2.0), (0.2, 0.2)]
-        wps = _annotate_edge_corners(
-            [{"x": x, "y": y, "yaw": 0.0, "zone_id": "z", "zone_name": "Z", "phase": "edge"} for x, y in pts],
-            inside_backup_m=0.075, outside_backup_max_m=0.19,
-        )
+        wps = _annotate_edge_corners([{"x": x, "y": y, "yaw": 0.0, "zone_id": "z", "zone_name": "Z", "phase": "edge"} for x, y in pts], inside_backup_m=0.075, outside_backup_max_m=0.19)
         exp = _expand_kinematic_edge_waypoints(wps, obs_dist, solid_obs, edge_safe, res, 0.0, 0.0, h, w, {}, ref_xy=(0.6, 0.2))
         revs = [w for w in exp if w.get("phase") == "edge_rev"]
-        # Gentle bend points near (1.0, 0.2), (1.3, 0.45), (1.6, 0.2) must NOT emit reverse ticks.
-        self.assertFalse(any(0.95 <= w["x"] <= 1.65 and w["y"] <= 0.55 for w in revs), f"Unexpected reverse tick on gentle bend: {revs}")
-        # Real 90-deg corners must still emit reverse backups.
+        self.assertFalse(any(0.95 <= x <= 1.65 for x in self._band_x_vals(revs, -9.0, 0.55)), f"Unexpected reverse tick on gentle bend: {revs}")
         self.assertGreaterEqual(len(revs), 3)
 
     def test_divider_edging_offset_into_each_room_at_sweep_spacing(self):
@@ -118,15 +117,11 @@ class EdgeTightenTests(unittest.TestCase):
             p_nav = os.path.join(td, "map.pgm")
             self._write_pgm(p_nav, nav)
             meta = {"resolution": res, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
-            # Open-floor room divider straight down x = 1.80 m.
-            zones = [
-                {"id": "left", "name": "Left", "polygon": [[0.2, 0.2], [1.80, 0.2], [1.80, 2.2], [0.2, 2.2]]},
-                {"id": "right", "name": "Right", "polygon": [[1.80, 0.2], [3.4, 0.2], [3.4, 2.2], [1.80, 2.2]]},
-            ]
+            zones = [{"id": "left", "name": "Left", "polygon": [[0.2, 0.2], [1.80, 0.2], [1.80, 2.2], [0.2, 2.2]]}, {"id": "right", "name": "Right", "polygon": [[1.80, 0.2], [3.4, 0.2], [3.4, 2.2], [1.80, 2.2]]}]
             plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), lane_spacing_m=0.25, start_xy=(0.5, 0.5), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
             by_id = {zp["zone_id"]: zp["edge_waypoints"] for zp in plan["zone_plans"]}
-            left_x = max(wp["x"] for wp in by_id["left"] if 0.6 <= wp["y"] <= 1.8)
-            right_x = min(wp["x"] for wp in by_id["right"] if 0.6 <= wp["y"] <= 1.8)
+            left_x = max(self._band_x_vals(by_id["left"], 0.6, 1.8))
+            right_x = min(self._band_x_vals(by_id["right"], 0.6, 1.8))
             self.assertLess(left_x, 1.74, f"Left divider edge too close to divider center: {left_x}")
             self.assertGreater(right_x, 1.86, f"Right divider edge too close to divider center: {right_x}")
             self.assertAlmostEqual(right_x - left_x, 0.25, delta=0.04)
@@ -203,12 +198,17 @@ class EdgeTightenTests(unittest.TestCase):
         return (min(xs), max(xs)), (min(ys), max(ys))
 
     @staticmethod
+    def _stripe_axis_sums(segments: list) -> tuple:
+        dx_sum = sum(abs(s[1][0] - s[0][0]) for s in segments if s[2] == "stripe")
+        dy_sum = sum(abs(s[1][1] - s[0][1]) for s in segments if s[2] == "stripe")
+        return dx_sum, dy_sum
+
+    @staticmethod
     def _sweep_edge_gaps(plan: dict) -> tuple:
         zp = plan["zone_plans"][0]
         e_xs, e_ys = EdgeTightenTests._bbox_xy(zp["edge_waypoints"])
         s_xs, s_ys = EdgeTightenTests._bbox_xy(zp["stripe_waypoints"])
-        dx_sum = sum(abs(s[1][0] - s[0][0]) for s in plan["segments"] if s[2] == "stripe")
-        dy_sum = sum(abs(s[1][1] - s[0][1]) for s in plan["segments"] if s[2] == "stripe")
+        dx_sum, dy_sum = EdgeTightenTests._stripe_axis_sums(plan["segments"])
         if dy_sum >= dx_sum:
             return (s_xs[0] - e_xs[0], e_xs[1] - s_xs[1]), (s_ys[0] - e_ys[0], e_ys[1] - s_ys[1])
         return (s_ys[0] - e_ys[0], e_ys[1] - s_ys[1]), (s_xs[0] - e_xs[0], e_xs[1] - s_xs[1])

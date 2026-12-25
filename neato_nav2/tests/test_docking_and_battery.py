@@ -29,25 +29,7 @@ def _ray_hits_seg(ox, oy, dx, dy, ax, ay, bx, by):
     return t if (t > 0.0 and 0.0 <= u <= 1.0) else None
 
 
-def _synth_dock_scan(rx, ry, rth, include_corner_shelf=False, laser_x_offset=0.0):
-    # Back wall along x = 0.0, dock tower centered at y = 0.0 (w=0.25m, protrusion=0.075m)
-    ox = rx + laser_x_offset * math.cos(rth)
-    oy = ry + laser_x_offset * math.sin(rth)
-    if include_corner_shelf:
-        segs = [
-            (0.0, -0.30, 0.0, -0.125),
-            (0.0, -0.30, 1.20, -0.30),
-            (0.075, -0.125, 0.075, 0.125),
-            (0.0, 0.125, 0.0, 0.26),
-            (0.38, 0.26, 0.38, 0.68),
-            (0.0, 0.26, 0.38, 0.26),
-        ]
-    else:
-        segs = [
-            (0.0, -0.45, 0.0, -0.125),
-            (0.075, -0.125, 0.075, 0.125),
-            (0.0, 0.125, 0.0, 0.65),
-        ]
+def _raycast_segs(ox: float, oy: float, rth: float, segs: list) -> list:
     ranges = [5.0] * 360
     for deg in range(360):
         ang = rth + math.radians(deg)
@@ -55,6 +37,32 @@ def _synth_dock_scan(rx, ry, rth, include_corner_shelf=False, laser_x_offset=0.0
         best = min((t for seg in segs if (t := _ray_hits_seg(ox, oy, dx, dy, *seg)) is not None), default=5.0)
         ranges[deg] = best if best >= 0.16 else float("nan")
     return ranges
+
+
+def _synth_dock_scan(rx, ry, rth, include_corner_shelf=False, laser_x_offset=0.0):
+    ox = rx + laser_x_offset * math.cos(rth)
+    oy = ry + laser_x_offset * math.sin(rth)
+    if include_corner_shelf:
+        segs = [(0.0, -0.30, 0.0, -0.125), (0.0, -0.30, 1.20, -0.30), (0.075, -0.125, 0.075, 0.125), (0.0, 0.125, 0.0, 0.26), (0.38, 0.26, 0.38, 0.68), (0.0, 0.26, 0.38, 0.26)]
+    else:
+        segs = [(0.0, -0.45, 0.0, -0.125), (0.075, -0.125, 0.075, 0.125), (0.0, 0.125, 0.0, 0.65)]
+    return _raycast_segs(ox, oy, rth, segs)
+
+
+def _recharge_fake_get(eid: str, polls: list, seq: list, chg_ma_seq: list) -> str:
+    if eid == "sensor.neato_vacuum_fuel_percent":
+        i = min(polls[0], len(seq) - 1)
+        polls[0] += 1
+        return seq[i]
+    if eid == "sensor.neato_vacuum_charger_mah":
+        return chg_ma_seq[min(max(0, polls[0] - 1), len(chg_ma_seq) - 1)]
+    return "on" if eid == "binary_sensor.neato_vacuum_charging_active" else ""
+
+
+def _fake_mono_tick(fake_t: list) -> float:
+    val = fake_t[0]
+    fake_t[0] += 65.0
+    return val
 
 
 class _FakeMgr:
@@ -78,31 +86,19 @@ class _FakeMgr:
 
 
 class DockingAndBatteryTests(unittest.TestCase):
+    def _assert_batt_mod(self, mod, expected):
+        for raw, cal in expected:
+            self.assertEqual(mod.calibrate_battery_pct(raw), cal)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(mod.calibrate_battery_pct(bad), 0.0)
+        self.assertEqual(mod.calibrate_battery_pct(64.0, empty_raw=28.0, full_raw=100.0), 50.0)
+
     def test_calibrate_battery_pct_matches_shutdown_floor(self):
-        expected = (
-            (-5.0, 0.0),
-            (0.0, 0.0),
-            (28.0, 0.0),
-            (39.0, 0.0),
-            (40.0, 0.0),
-            (55.0, 14.0),
-            (65.0, 28.0),
-            (74.0, 45.0),
-            (85.0, 72.0),
-            (92.5, 86.0),
-            (100.0, 100.0),
-            (105.0, 100.0),
-        )
+        expected = ((-5.0, 0.0), (0.0, 0.0), (28.0, 0.0), (39.0, 0.0), (40.0, 0.0), (55.0, 14.0), (65.0, 28.0), (74.0, 45.0), (85.0, 72.0), (92.5, 86.0), (100.0, 100.0), (105.0, 100.0))
         for mod in (battery_cal, neato_driver, web_status):
-            for raw, cal in expected:
-                self.assertEqual(mod.calibrate_battery_pct(raw), cal)
-            for bad in (float("nan"), float("inf"), float("-inf")):
-                self.assertEqual(mod.calibrate_battery_pct(bad), 0.0)
-            self.assertEqual(mod.calibrate_battery_pct(64.0, empty_raw=28.0, full_raw=100.0), 50.0)
-        # Strict monotonicity over [-10, 110].
+            self._assert_batt_mod(mod, expected)
         vals = [battery_cal.calibrate_battery_pct(i * 0.5) for i in range(-20, 221)]
         self.assertTrue(all(b >= a for a, b in zip(vals, vals[1:])))
-        # Env override works dynamically and does not break explicit bounds.
         orig_empty = battery_cal.BATT_EMPTY_RAW_PCT
         try:
             battery_cal.BATT_EMPTY_RAW_PCT = 28.0
@@ -150,45 +146,21 @@ class DockingAndBatteryTests(unittest.TestCase):
     def test_recharge_and_resume_targets_80_calibrated_from_ha_raw(self):
         default_target = inspect.signature(web_status.CleanMissionRunner._recharge_and_resume).parameters["target_pct"].default
         self.assertEqual(default_target, 80.0)
-        orig_get = mission_helpers._ha_get_state
-        orig_btn = mission_helpers._ha_press_button
-        orig_mono = mission_helpers.time.monotonic
+        orig_get, orig_btn, orig_mono = mission_helpers._ha_get_state, mission_helpers._ha_press_button, mission_helpers.time.monotonic
         polls, seq, chg_ma_seq, msgs, fake_t = [0], ["92.5", "95", "92.5"], ["1400", "1200", "250"], [], [100.0]
-
-        def _fake_mono():
-            val = fake_t[0]
-            fake_t[0] += 65.0
-            return val
-
-        def _fake_get(eid):
-            if eid == "sensor.neato_vacuum_fuel_percent":
-                i = min(polls[0], len(seq) - 1)
-                polls[0] += 1
-                return seq[i]
-            if eid == "sensor.neato_vacuum_charger_mah":
-                i = min(max(0, polls[0] - 1), len(chg_ma_seq) - 1)
-                return chg_ma_seq[i]
-            return "on" if eid == "binary_sensor.neato_vacuum_charging_active" else ""
-
         with FakeClock() as clk:
             runner = object.__new__(web_status.CleanMissionRunner)
-            runner.mgr = _FakeMgr()
-            runner.lock = threading.Lock()
-            runner.cancel_ev = threading.Event()
+            runner.mgr, runner.lock, runner.cancel_ev = _FakeMgr(), threading.Lock(), threading.Event()
             runner.cancel_ev.wait = clk.make_wait(runner.cancel_ev)
-            runner.state, runner.message = "running", ""
-            runner._set_msg = msgs.append
+            runner.state, runner.message, runner._set_msg = "running", "", msgs.append
             runner._ensure_engaged = lambda max_tries=3: True
-            mission_helpers._ha_get_state = _fake_get
+            mission_helpers._ha_get_state = lambda eid: _recharge_fake_get(eid, polls, seq, chg_ma_seq)
             mission_helpers._ha_press_button = lambda eid: None
-            mission_helpers.time.monotonic = _fake_mono
+            mission_helpers.time.monotonic = lambda: _fake_mono_tick(fake_t)
             try:
                 self.assertTrue(runner._recharge_and_resume("test_reason"))
             finally:
-                mission_helpers._ha_get_state = orig_get
-                mission_helpers._ha_press_button = orig_btn
-                mission_helpers.time.monotonic = orig_mono
-        # Bulk charging (1400 mA, 1200 mA) must block resume even above target SOC until taper <= 300 mA.
+                mission_helpers._ha_get_state, mission_helpers._ha_press_button, mission_helpers.time.monotonic = orig_get, orig_btn, orig_mono
         self.assertEqual(polls[0], 3)
         self.assertTrue(any("86% / 80%, raw 92%, 1400mA" in m for m in msgs), msgs)
         self.assertTrue(any("91% / 80%, raw 95%, 1200mA" in m for m in msgs), msgs)
@@ -306,21 +278,23 @@ class DockingAndBatteryTests(unittest.TestCase):
         drv._dock_align_to_walls(dict(bump_m, d_back=0.58), 1, 0.0, True, 0.282)
         self.assertEqual(sent, [])
 
+    def _dock_sim_cmd(self, drv, m, rth: float) -> tuple:
+        if m is None:
+            return 0.0, 24
+        if m.get("back_fit_ok") and float(m.get("d_back", 1.0)) < 0.26:
+            cmd = drv._close_range_square_steer(m)
+            return (max(-0.22, min(0.22, 1.8 * cmd[0])), cmd[1]) if cmd is not None else (0.0, 18)
+        drv._dock_target_odom_th = rth - (float(m["wall_yaw"]) - float(m.get("wall_yaw_ref", 0.0)))
+        dyaw, spd, _ = drv._compute_dock_steer_cmd(m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
+        return max(-0.22, min(0.22, 1.8 * dyaw)), spd
+
     def _step_dock_sim_tick(self, drv, rx, ry, rth, dt):
         drv.amcl_pose, drv.odom_th = [rx, ry, rth], rth
         drv.last_ranges = _synth_dock_scan(rx, ry, rth, True, laser_x_offset=-0.0929)
         m = drv._measure_dock_walls(drv.last_ranges)
         if (rx - 0.0929) >= 0.30:
             self.assertIsNotNone(m, f"rx={rx:.3f} ry={ry:.3f} rth={rth:.3f}")
-        if m is not None and m.get("back_fit_ok") and float(m.get("d_back", 1.0)) < 0.26:
-            cmd = drv._close_range_square_steer(m)
-            last_w, last_spd = (max(-0.22, min(0.22, 1.8 * cmd[0])), cmd[1]) if cmd is not None else (0.0, 18)
-        elif m is not None:
-            drv._dock_target_odom_th = rth - (float(m["wall_yaw"]) - float(m.get("wall_yaw_ref", 0.0)))
-            dyaw, last_spd, _ = drv._compute_dock_steer_cmd(m, lat_off=0.0, use_side_wall=True, eff_target=0.282)
-            last_w = max(-0.22, min(0.22, 1.8 * dyaw))
-        else:
-            last_w, last_spd = 0.0, 24
+        last_w, last_spd = self._dock_sim_cmd(drv, m, rth)
         v = -last_spd * 0.001
         rth += last_w * dt
         return rx + v * math.cos(rth) * dt, ry + v * math.sin(rth) * dt, rth
@@ -357,39 +331,17 @@ class DockingAndBatteryTests(unittest.TestCase):
     def test_dock_geometry_rejects_recessed_doorway_and_side_bag_and_freezes_close_range(self):
         from driver.dock_geometry import measure_dock_from_scan
 
-        # Recessed doorway behind the dock wall (x=-0.20) must not steal fit_back_wall
-        segs_door = [
-            (0.0, -0.50, 0.0, -0.125),
-            (0.075, -0.125, 0.075, 0.125),
-            (0.0, 0.125, 0.0, 0.30),
-            (-0.20, 0.30, -0.20, 0.90),
-        ]
-        ranges_door = [5.0] * 360
-        for deg in range(360):
-            dx, dy = math.cos(math.radians(deg)), math.sin(math.radians(deg))
-            best = min((t for seg in segs_door if (t := _ray_hits_seg(0.55, 0.0, dx, dy, *seg)) is not None), default=5.0)
-            ranges_door[deg] = best if best >= 0.16 else float("nan")
-        m_door = measure_dock_from_scan(ranges_door)
+        segs_door = [(0.0, -0.50, 0.0, -0.125), (0.075, -0.125, 0.075, 0.125), (0.0, 0.125, 0.0, 0.30), (-0.20, 0.30, -0.20, 0.90)]
+        m_door = measure_dock_from_scan(_raycast_segs(0.55, 0.0, 0.0, segs_door))
         self.assertIsNotNone(m_door)
         self.assertAlmostEqual(m_door["d_back"], 0.55, delta=0.03)
         self.assertTrue(m_door["dock_bumpout"])
 
-        # Side bag at y=+0.42m with no dock must NOT trigger a false bump-out (max_u_m=0.35)
-        segs_bag = [
-            (0.0, -0.50, 0.0, 0.31),
-            (0.08, 0.31, 0.08, 0.53),
-            (0.0, 0.53, 0.0, 0.90),
-        ]
-        ranges_bag = [5.0] * 360
-        for deg in range(360):
-            dx, dy = math.cos(math.radians(deg)), math.sin(math.radians(deg))
-            best = min((t for seg in segs_bag if (t := _ray_hits_seg(0.55, 0.0, dx, dy, *seg)) is not None), default=5.0)
-            ranges_bag[deg] = best if best >= 0.16 else float("nan")
-        m_bag = measure_dock_from_scan(ranges_bag)
+        segs_bag = [(0.0, -0.50, 0.0, 0.31), (0.08, 0.31, 0.08, 0.53), (0.0, 0.53, 0.0, 0.90)]
+        m_bag = measure_dock_from_scan(_raycast_segs(0.55, 0.0, 0.0, segs_bag))
         self.assertIsNotNone(m_bag)
         self.assertFalse(m_bag["dock_bumpout"])
 
-        # Close-range < 0.26m squares using last clean odometry heading, NOT phantom -15.3deg LIDAR yaw
         drv = make_stub_driver()
         drv.dock_wall_target, drv.dock_wall_yaw_ref, drv.dock_staging_yaw, drv.dock_rear_angle_deg = 0.282, -0.117, 0.0, 180.0
         drv.amcl_pose, drv.odom_th, drv._dock_target_odom_th = [0.21, 0.10, 0.0], 0.0, 0.0
@@ -400,25 +352,28 @@ class DockingAndBatteryTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertTrue(sent[0].startswith("#DOCK_STEER 0.0000 18 "), sent)
 
-    def test_measure_dock_walls_on_synthetic_corner_scan(self):
-        drv = make_stub_driver()
-        drv.dock_wall_target = 0.28
-        drv.dock_wall_yaw_ref = 0.0
-        drv.dock_rear_angle_deg = 180.0
-        drv.dock_staging_yaw = 0.0
-        drv.amcl_pose = [0.40, 0.0, 0.0]
+    @staticmethod
+    def _fill_side_wall_arc(ranges: list):
+        for deg in range(225, 330):
+            sa = -math.sin(math.radians(deg))
+            if sa > 0.2 and (r := 0.30 / sa) <= 1.05:
+                ranges[deg] = r
+
+    @staticmethod
+    def _synth_corner_scan() -> list:
         ranges = [2.0] * 360
         for deg in range(155, 220):
             ca = math.cos(math.radians(deg - 180.0))
             if ca > 0.2:
                 ranges[deg] = 0.50 / ca
-        for deg in range(225, 330):
-            sa = -math.sin(math.radians(deg))
-            if sa > 0.2:
-                r = 0.30 / sa
-                if r <= 1.05:
-                    ranges[deg] = r
-        m = drv._measure_dock_walls(ranges)
+        DockingAndBatteryTests._fill_side_wall_arc(ranges)
+        return ranges
+
+    def test_measure_dock_walls_on_synthetic_corner_scan(self):
+        drv = make_stub_driver()
+        drv.dock_wall_target, drv.dock_wall_yaw_ref, drv.dock_rear_angle_deg, drv.dock_staging_yaw = 0.28, 0.0, 180.0, 0.0
+        drv.amcl_pose = [0.40, 0.0, 0.0]
+        m = drv._measure_dock_walls(self._synth_corner_scan())
         self.assertIsNotNone(m)
         self.assertTrue(m["fit_ok"])
         self.assertAlmostEqual(m["d_wall"], 0.30, delta=0.02)

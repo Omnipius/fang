@@ -29,30 +29,22 @@ def _stamp(mask, r, c, sz=2):
 
 
 class TestFurnitureRecognition(unittest.TestCase):
+    @staticmethod
+    def _count_kind(outlines: list, kind: str) -> int:
+        return len([o for o in outlines if o["kind"] == kind])
+
     def test_rect4_cardinal_and_rotated_detected_and_noise_dropped(self):
         nav = _room_nav()
         legs = np.zeros_like(nav, dtype=bool)
-        # Cardinal 40x40 cm chair at (40, 40)
-        for r, c in ((40, 40), (40, 60), (60, 40), (60, 60)):
-            _stamp(legs, r, c, 2)
-        # Rotated ~45 deg 40x40 cm chair
-        for r, c in ((90, 100), (104, 114), (118, 100), (104, 86)):
-            _stamp(legs, r, c, 2)
-        # Unmatched wall-adjacent speckles (must be dropped)
-        legs[15, 50] = True
-        legs[15, 80] = True
-        legs[15, 110] = True
-        # Stray 1-px interior noise dot (must be dropped)
-        legs[120, 40] = True
+        self._stamp_rect_legs(legs, ((40, 40), (40, 60), (60, 40), (60, 60)))
+        self._stamp_rect_legs(legs, ((90, 100), (104, 114), (118, 100), (104, 86)))
+        legs[15, 50] = legs[15, 80] = legs[15, 110] = legs[120, 40] = True
         meta = {"width": 160, "height": 160, "resolution": 0.02, "origin": [0.0, 0.0, 0.0]}
         kept, outlines = recognize_legged_furniture(legs, nav, 0.02, meta=meta)
-        self.assertEqual(len([o for o in outlines if o["kind"] == "rect4"]), 2)
+        self.assertEqual(self._count_kind(outlines, "rect4"), 2)
         self.assertTrue(all(len(o["corners"]) == 4 for o in outlines))
-        self.assertFalse(bool(kept[15, 50]))
-        self.assertFalse(bool(kept[15, 80]))
-        self.assertFalse(bool(kept[120, 40]))
-        self.assertTrue(bool(kept[40, 40]))
-        self.assertTrue(bool(kept[90, 100]))
+        self.assertFalse(bool(kept[15, 50] or kept[15, 80] or kept[120, 40]))
+        self.assertTrue(bool(kept[40, 40] and kept[90, 100]))
 
     def test_two_pass_detects_dining_table_and_tucked_chair(self):
         nav = _room_nav(200, 200, m=15)
@@ -72,21 +64,14 @@ class TestFurnitureRecognition(unittest.TestCase):
     def test_rect3_wall_occluded_detected_only_on_wall_boundary(self):
         nav = _room_nav(140, 140, m=15)
         legs = np.zeros_like(nav, dtype=bool)
-        # 3-leg barstool near south wall (r=125); implied 4th leg lands right on south wall (r=124)
-        for r, c in ((108, 40), (108, 56), (123, 40)):
-            _stamp(legs, r, c, 2)
+        self._stamp_rect_legs(legs, ((108, 40), (108, 56), (123, 40)))
         kept, outlines = recognize_legged_furniture(legs, nav, 0.02)
-        r3 = [o for o in outlines if o["kind"] == "rect3"]
-        self.assertEqual(len(r3), 1)
-        self.assertTrue(bool(kept[108, 40]))
-        self.assertTrue(bool(kept[123, 40]))
-
-        # Same 3 legs floating in the middle of the room (no wall at 4th corner) -> must NOT match rect3
+        self.assertEqual(self._count_kind(outlines, "rect3"), 1)
+        self.assertTrue(bool(kept[108, 40] and kept[123, 40]))
         legs2 = np.zeros_like(nav, dtype=bool)
-        for r, c in ((50, 50), (50, 66), (65, 50)):
-            _stamp(legs2, r, c, 2)
+        self._stamp_rect_legs(legs2, ((50, 50), (50, 66), (65, 50)))
         _kept2, outlines2 = recognize_legged_furniture(legs2, nav, 0.02)
-        self.assertEqual(len([o for o in outlines2 if o["kind"] == "rect3"]), 0)
+        self.assertEqual(self._count_kind(outlines2, "rect3"), 0)
 
     def test_tripod_equilateral_detected(self):
         nav = _room_nav(140, 140, m=15)
@@ -206,26 +191,29 @@ class TestFurnitureRecognition(unittest.TestCase):
         for r, c in corners:
             _stamp(legs, r, c, 2)
 
+    @staticmethod
+    def _of_kind(outlines: list, pred) -> list:
+        return [o for o in outlines if pred(o)]
+
     def test_satellite_leg_merged_and_same_room_furniture_harmonized(self):
         nav = _room_nav(240, 280, m=15)
         legs = np.zeros_like(nav, dtype=bool)
         self._stamp_rect_legs(legs, ((50, 40), (50, 56), (67, 40), (67, 56)))
         self._stamp_rect_legs(legs, ((50, 100), (50, 115), (68, 100), (68, 115)))
         self._stamp_rect_legs(legs, ((50, 160), (50, 176), (67, 160), (67, 176)))
-        _stamp(legs, 47, 158, 2)  # split satellite leg 3 px NW of barstool 3 NW corner
+        _stamp(legs, 47, 158, 2)
         self._stamp_rect_legs(legs, ((130, 60), (130, 120), (170, 60), (170, 120)))
         nav[:, 208:212] = 0
         self._stamp_rect_legs(legs, ((50, 225), (50, 242), (68, 225), (68, 242)))
-
         kept, outlines = recognize_legged_furniture(legs, nav, 0.02, close_occ=legs)
-        stools = [o for o in outlines if o["length_m"] < 0.50 and o["corners_px"][0][0] < 200]
+        stools = self._of_kind(outlines, lambda o: o["length_m"] < 0.50 and o["corners_px"][0][0] < 200)
         self.assertEqual(len(stools), 3)
         self.assertEqual(len({(o["width_m"], o["length_m"]) for o in stools}), 1)
         self.assertFalse(bool(np.any(kept[47:49, 158:160])))
-        tables = [o for o in outlines if o["length_m"] >= 1.0]
+        tables = self._of_kind(outlines, lambda o: o["length_m"] >= 1.0)
         self.assertEqual(len(tables), 1)
         self.assertGreater(tables[0]["width_m"], 0.70)
-        other_room = [o for o in outlines if o["corners_px"][0][0] > 210]
+        other_room = self._of_kind(outlines, lambda o: o["corners_px"][0][0] > 210)
         self.assertEqual(len(other_room), 1)
         self.assertNotEqual(other_room[0]["width_m"], stools[0]["width_m"])
 

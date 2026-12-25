@@ -100,6 +100,10 @@ class TestLocalReplan(unittest.TestCase):
             if wp.get("action") == "drive":
                 self.assertFalse(x0 <= wp["x"] <= x1 and y0 <= wp["y"] <= y1, f"Stripe wp hits obstacle: {wp}")
 
+    @staticmethod
+    def _wps_with_run(wps: list, run_id: int) -> list:
+        return [w for w in wps if w.get("run_id") == run_id]
+
     def test_stripes_blocked_leaves_unaffected_runs_verbatim_and_clips_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
             bp, lp, _base, live, meta, poly = _make_room(tmp, h=100, w=140, res=0.05)
@@ -112,8 +116,7 @@ class TestLocalReplan(unittest.TestCase):
             self.assertIsNotNone(res)
             new_rem, info = res
             self.assertEqual((info["mode"], info["affected_runs"], info["kept_runs"]), ("blocked", 1, 2))
-            r0_out = [w for w in new_rem if w.get("run_id") == 0]
-            r2_out = [w for w in new_rem if w.get("run_id") == 2]
+            r0_out, r2_out = self._wps_with_run(new_rem, 0), self._wps_with_run(new_rem, 2)
             self.assertEqual((len(r0_out), len(r2_out)), (len(r0), len(r2)))
             self.assertEqual([(w["x"], w["y"]) for w in r2_out], [(w["x"], w["y"]) for w in r2])
             self._assert_no_wp_in_rect(new_rem, 3.0, 1.25, 3.8, 1.75)
@@ -133,23 +136,24 @@ class TestLocalReplan(unittest.TestCase):
             self.assertEqual(len(rids), 1)
             self.assertTrue(any(abs(w["y"] - 2.48) > 0.12 for w in new_rem if w.get("action") == "drive"))
 
+    @staticmethod
+    def _added_drive_wps(wps: list, exclude_run_id: int) -> list:
+        return [w for w in wps if w.get("run_id") != exclude_run_id and w.get("action") == "drive"]
+
     def test_stripes_opened_plans_local_patch_and_rejects_large_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bp, lp, base, live, meta, poly = _make_room(tmp, h=100, w=140, res=0.05)
+            bp, lp, base, _live, meta, poly = _make_room(tmp, h=100, w=140, res=0.05)
             _paint_world_rect(base, meta, 1.5, 1.5, 2.2, 2.2, 0)
             _save_pgm(bp, base)
             existing = _line_wps(4.0, 3.8, 6.0, 3.8, n=6, phase="stripe", run_id=5)
             res = patch_stripes_local(existing, 0, (1.8, 1.8), poly, 0.0, 0.25, meta, bp, lp, zid="lr", zname="Living Room", blocked=False)
             self.assertIsNotNone(res)
             new_rem, info = res
-            self.assertEqual(info["mode"], "opened")
+            self.assertEqual((info["mode"], info["kept_runs"]), ("opened", 1))
             self.assertGreaterEqual(info["added_runs"], 1)
-            self.assertEqual(info["kept_runs"], 1)
-            kept = [w for w in new_rem if w.get("run_id") == 5]
-            self.assertEqual(len(kept), len(existing))
-            added = [w for w in new_rem if w.get("run_id") != 5 and w.get("action") == "drive"]
+            self.assertEqual(len(self._wps_with_run(new_rem, 5)), len(existing))
+            added = self._added_drive_wps(new_rem, 5)
             self.assertTrue(all(1.0 <= w["x"] <= 2.7 and 1.0 <= w["y"] <= 2.7 for w in added))
-            # Clearing > 35% of the zone should return None (fall back to full replan).
             _paint_world_rect(base, meta, 0.2, 0.2, 5.8, 4.0, 0)
             _save_pgm(bp, base)
             self.assertIsNone(patch_stripes_local(existing, 0, (1.8, 1.8), poly, 0.0, 0.25, meta, bp, lp, zid="lr", zname="Living Room", blocked=False))
@@ -182,57 +186,53 @@ class TestLocalReplan(unittest.TestCase):
         # Spot 2 on the far side of the room can still trigger on the same env_ver=2!
         self.assertTrue(g.can_replan_blocked(cur_env=2, pose_xy=(4.5, 3.5), target_xy=(5.0, 3.5)))
 
+    @staticmethod
+    def _recompute_fl_total(totals: list, sd: int, floops) -> int:
+        cnt = sum(len(f) for f in (floops or []))
+        totals.append(cnt)
+        return sd + cnt
+
+    @staticmethod
+    def _mock_fl_runner(meta: dict, totals: list):
+        runner = type("_R", (), {})()
+        runner.lock, runner.wp_total = __import__("threading").Lock(), 0
+        runner._is_non_edge_seg = lambda s: len(s) >= 3 and s[2] not in ("edge", "edge_rev", "edge_reengage", "transit")
+        runner._update_zone_preview_and_total = lambda *a, **k: None
+        runner._recompute_total_steps = lambda sd, zps, zi, floops=None, stripes=None: TestLocalReplan._recompute_fl_total(totals, sd, floops)
+        runner.mgr = type("_M", (), {"meta": meta, "get_logger": lambda _s: type("_L", (), {"info": lambda *a: None})()})()
+        return runner
+
+    def _assert_fl_replan_tags(self, bp: str, lp: str, meta: dict, poly: list, g: ReplanGuard):
+        from web.transit_replan import try_local_fl_replan
+        fl = _line_wps(0.5, 2.2, 5.0, 2.2, n=19, phase="furniture")
+        orig_other = _line_wps(0.5, 4.0, 2.0, 4.0, n=4, phase="furniture")
+        zp_fl = {"zone_id": "lr", "zone_name": "Living Room", "polygon": poly, "furniture_edge_waypoints": [orig_other, fl], "stripe_waypoints": [], "_segments": []}
+        totals = []
+        runner = self._mock_fl_runner(meta, totals)
+        rs = {"zone_plans": [zp_fl], "step_done": 3}
+        with patch("web.transit_replan.MAP_PGM", bp), patch("web.transit_replan.LIVE_ENV_PGM", lp), patch("web.transit_replan.KEEPOUT_PGM", ""), patch("web.transit_replan.MAP_DISPLAY_PGM", ""):
+            ok = try_local_fl_replan(runner, rs, fl, w_idx=3, fl_idx=0, z_idx=0, zone_poly=poly, pose_xy=(1.25, 2.2), blocked=True, cur_env=2, guard=g, target_xy=(2.7, 2.2), active_floops=[fl])
+        self.assertTrue(ok)
+        self.assertEqual(zp_fl["furniture_edge_waypoints"][0], fl)
+        self.assertTrue(all(w.get("phase") == "furniture" for w in fl))
+        self.assertEqual(totals[-1], len(fl) - 3)
+        self.assertTrue(any(s[2] == "furniture" for s in zp_fl["_segments"]))
+        self.assertFalse(any(s[2] == "edge" for s in zp_fl["_segments"]))
+
     def test_round3_fixes_opened_dedup_zone_stripe_fail_and_bridge_outside_zone(self):
         from local_stripe_replan import _try_bridge_gap_roi
-        from web.transit_replan import try_local_fl_replan
-
         with tempfile.TemporaryDirectory() as tmp:
-            bp, lp, base, live, meta, poly = _make_room(tmp, h=100, w=140, res=0.05)
-            # ReplanGuard.mark_opened_handled blocks duplicate proactive trigger on same map pair
+            bp, lp, _base, live, meta, poly = _make_room(tmp, h=100, w=140, res=0.05)
             g = ReplanGuard("stripe", plan_env_ver=1)
             g.mark_opened_handled(bp, lp)
             self.assertFalse(g.eval_zone_opened(2, (2.0, 2.0), bp, lp, lambda: True))
-            # While reactive blocked trigger still works!
             self.assertTrue(g.can_replan_blocked(2, (4.0, 3.0), (4.5, 3.0)))
-
-            # patch_zone_plan_local returns None if _patch_zone_stripes fails
             _paint_world_rect(live, meta, 2.5, 2.0, 2.9, 2.4, 0)
             _save_pgm(lp, live)
-            zp = {
-                "zone_id": "lr", "zone_name": "Living Room", "polygon": poly, "sweep_angle_deg": 0.0,
-                "edge_waypoints": _line_wps(0.5, 0.5, 5.5, 0.5, n=15, phase="edge"),
-                "furniture_edge_waypoints": [],
-                "stripe_waypoints": _line_wps(0.5, 2.2, 5.5, 2.2, n=15, phase="stripe", run_id=1),
-            }
+            zp = {"zone_id": "lr", "zone_name": "Living Room", "polygon": poly, "sweep_angle_deg": 0.0, "edge_waypoints": _line_wps(0.5, 0.5, 5.5, 0.5, n=15, phase="edge"), "furniture_edge_waypoints": [], "stripe_waypoints": _line_wps(0.5, 2.2, 5.5, 2.2, n=15, phase="stripe", run_id=1)}
             with patch("local_replan._patch_zone_stripes", return_value=None):
                 self.assertIsNone(patch_zone_plan_local(zp, (0.5, 0.5), meta, bp, lp))
-
-            # _try_bridge_gap_roi must NOT snap endpoints outside zone_sub across an obstacle
             roi = build_local_roi_masks(bp, lp, meta, [(2.0, 2.0), (3.0, 2.0)], zone_poly=[[0, 0], [1, 0], [1, 1], [0, 1]], pad_m=1.25)
             self.assertIsNotNone(roi)
-            # Both points are outside zone_sub, so routing uses roi["safe"] cleanly (not empty zone_sub snap)
-            detour = _try_bridge_gap_roi([(2.0, 2.2)], [(3.2, 2.2)], roi)
-            self.assertIsNone(detour)  # gap > 0.70m
-
-            # try_local_fl_replan tags detour as "furniture", uses active_floops, and avoids double-counting prefix
-            fl = _line_wps(0.5, 2.2, 5.0, 2.2, n=19, phase="furniture")
-            orig_other = _line_wps(0.5, 4.0, 2.0, 4.0, n=4, phase="furniture")
-            zp_fl = {"zone_id": "lr", "zone_name": "Living Room", "polygon": poly, "furniture_edge_waypoints": [orig_other, fl], "stripe_waypoints": [], "_segments": []}
-            runner = type("_R", (), {})()
-            runner.lock = __import__("threading").Lock()
-            runner.wp_total = 0
-            runner._is_non_edge_seg = lambda s: len(s) >= 3 and s[2] not in ("edge", "edge_rev", "edge_reengage", "transit")
-            runner._update_zone_preview_and_total = lambda *a, **k: None
-            totals = []
-            runner._recompute_total_steps = lambda sd, zps, zi, floops=None, stripes=None: (totals.append(sum(len(f) for f in (floops or []))), sd + sum(len(f) for f in (floops or [])))[1]
-            runner.mgr = type("_M", (), {"meta": meta, "get_logger": lambda _s: type("_L", (), {"info": lambda *a: None})()})()
-            rs = {"zone_plans": [zp_fl], "step_done": 3}
-            active_floops = [fl]
-            with patch("web.transit_replan.MAP_PGM", bp), patch("web.transit_replan.LIVE_ENV_PGM", lp), patch("web.transit_replan.KEEPOUT_PGM", ""), patch("web.transit_replan.MAP_DISPLAY_PGM", ""):
-                ok = try_local_fl_replan(runner, rs, fl, w_idx=3, fl_idx=0, z_idx=0, zone_poly=poly, pose_xy=(1.25, 2.2), blocked=True, cur_env=2, guard=g, target_xy=(2.7, 2.2), active_floops=active_floops)
-            self.assertTrue(ok)
-            self.assertEqual(zp_fl["furniture_edge_waypoints"][0], fl)
-            self.assertTrue(all(w.get("phase") == "furniture" for w in fl))
-            self.assertEqual(totals[-1], len(fl) - 3)
-            self.assertTrue(any(s[2] == "furniture" for s in zp_fl["_segments"]))
-            self.assertFalse(any(s[2] == "edge" for s in zp_fl["_segments"]))
+            self.assertIsNone(_try_bridge_gap_roi([(2.0, 2.2)], [(3.2, 2.2)], roi))
+            self._assert_fl_replan_tags(bp, lp, meta, poly, g)

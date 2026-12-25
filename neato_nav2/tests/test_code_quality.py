@@ -21,14 +21,19 @@ MAX_CC = 10
 TARGET_CC = 5
 
 
+def _py_entry(dirpath: str, fn: str) -> tuple:
+    full = os.path.join(dirpath, fn)
+    return os.path.relpath(full, REPO_ROOT).replace("\\", "/"), full
+
+
+def _dir_py_entries(dirpath: str, filenames: list) -> list:
+    return [_py_entry(dirpath, fn) for fn in sorted(filenames) if fn.endswith(".py")]
+
+
 def _iter_python_files():
     for dirpath, dirnames, filenames in os.walk(NEATO_ROOT):
         dirnames[:] = [d for d in dirnames if d != "__pycache__"]
-        for fn in sorted(filenames):
-            if fn.endswith(".py"):
-                full = os.path.join(dirpath, fn)
-                rel = os.path.relpath(full, REPO_ROOT).replace("\\", "/")
-                yield rel, full
+        yield from _dir_py_entries(dirpath, filenames)
 
 
 def _cyclomatic_complexity(node) -> int:
@@ -65,17 +70,28 @@ def _find_version_assertions(path: str) -> list:
     return hits
 
 
+def _line_cap_for(rel: str) -> int:
+    is_target = rel.startswith("neato_nav2/app/") or rel.startswith("neato_nav2/tests/")
+    return TARGET_LINE_CAP if is_target else HARD_LINE_CAP
+
+
+def _check_line_count(rel: str, full: str):
+    if rel in LEGACY_LINE_ALLOWLIST:
+        return None
+    with open(full, encoding="utf-8") as fp:
+        count = sum(1 for _ in fp)
+    cap = _line_cap_for(rel)
+    return f"{rel}: {count} lines (limit {cap})" if count > cap else None
+
+
+def _is_checked_test_file(rel: str, full: str) -> bool:
+    name = os.path.basename(full)
+    return rel.startswith("neato_nav2/tests/") and name.startswith("test_") and name != "test_code_quality.py"
+
+
 class CodeQualityGateTests(unittest.TestCase):
     def test_python_line_counts(self):
-        violations = []
-        for rel, full in _iter_python_files():
-            if rel in LEGACY_LINE_ALLOWLIST:
-                continue
-            with open(full, encoding="utf-8") as fp:
-                count = sum(1 for _ in fp)
-            cap = TARGET_LINE_CAP if rel.startswith("neato_nav2/app/") or rel.startswith("neato_nav2/tests/") else HARD_LINE_CAP
-            if count > cap:
-                violations.append(f"{rel}: {count} lines (limit {cap})")
+        violations = [msg for rel, full in _iter_python_files() if (msg := _check_line_count(rel, full))]
         self.assertEqual(violations, [], "Line-count violations:\n" + "\n".join(violations))
 
     def test_cyclomatic_complexity_under_limit(self):
@@ -89,13 +105,7 @@ class CodeQualityGateTests(unittest.TestCase):
         self.assertEqual(violations, [], "Complexity violations (must be <= 10; target <= 5):\n" + "\n".join(violations))
 
     def test_no_version_assertions_in_tests(self):
-        violations = []
-        for rel, full in _iter_python_files():
-            if rel.startswith("neato_nav2/tests/") and os.path.basename(full).startswith("test_"):
-                if os.path.basename(full) == "test_code_quality.py":
-                    continue
-                for hit in _find_version_assertions(full):
-                    violations.append(f"{rel}:{hit}")
+        violations = [f"{rel}:{hit}" for rel, full in _iter_python_files() if _is_checked_test_file(rel, full) for hit in _find_version_assertions(full)]
         self.assertEqual(violations, [], "Version assertions found in tests:\n" + "\n".join(violations))
 
     def test_no_tracked_pyc_files(self):

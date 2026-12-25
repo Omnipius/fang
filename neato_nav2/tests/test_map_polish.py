@@ -279,95 +279,82 @@ class TestMapPolish(unittest.TestCase):
         self.assertIn(10.0, {round(p[0], 1) for p in out_bo})
         self.assertIn(14.0, {round(p[0], 1) for p in out_bo})
 
+    @staticmethod
+    def _ys_under(poly: list, y_lim: float) -> list:
+        return sorted({round(pt[1], 1) for pt in poly if pt[1] < y_lim})
+
+    @staticmethod
+    def _xs_under(poly: list, x_lim: float) -> list:
+        return sorted({round(pt[0], 1) for pt in poly if pt[0] < x_lim})
+
     def test_pro_review_v154_poly_safety_guards(self):
         from poly_straighten import _square_corner_bevels
-        # 1. _square_corner_bevels must NOT mutate caller input in place
         bevel = [[0, 0], [50, 0], [50, 2], [52, 2], [52, 50], [0, 50]]
         snap = [list(pt) for pt in bevel]
         _square_corner_bevels(bevel, 0.02, _is_smooth_arc_edge, _edge_axis, _clean_collinear)
         self.assertEqual(bevel, snap)
-        # 2. 5 cm x 24 cm stepped end door pane must NOT be flattened
         pane = [[0, 0], [50, 0], [50, 2.5], [62, 2.5], [62, 42.5], [0, 42.5]]
-        out_p = straighten_cardinal_wall_runs(pane, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        self.assertIn(2.5, {round(pt[1], 1) for pt in out_p})
-        # 3. Pocket bump-out alignment must NOT self-intersect
+        self.assertIn(2.5, self._ys_under(straighten_cardinal_wall_runs(pane, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear), 100.0))
         pocket = [[12, 100], [12, 70], [20, 70], [20, 40], [10, 40], [10, 0], [80, 0], [80, 110], [9, 110], [9, 95], [11, 95], [11, 100]]
         out_pk = straighten_cardinal_wall_runs(pocket, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
         self.assertIn(12.0, {round(pt[0], 1) for pt in out_pk if pt[1] >= 70})
-        # 4. 1.60 m x 0.70 m doorway/alcove must NOT be aligned across
         alcove = [[10, 120], [10, 90], [45, 90], [45, 10], [12, 10], [12, 0], [90, 0], [90, 120]]
-        out_al = straighten_cardinal_wall_runs(alcove, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        self.assertEqual(sorted({round(pt[0], 1) for pt in out_al if pt[0] < 20}), [10.0, 12.0])
+        self.assertEqual(self._xs_under(straighten_cardinal_wall_runs(alcove, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear), 20.0), [10.0, 12.0])
 
-    def test_v155_preserves_cabinet_tabs_noisy_sliding_door_and_stair_post(self):
-        # 1. Kitchen-style reversing terminal cabinet end tab preserved while wall flattens
-        cab = [[10, 480], [10, 415], [60, 415], [60, 414], [100, 414], [100, 416], [103, 416], [103, 410], [115, 410], [115, 480]]
-        out_cab = straighten_cardinal_wall_runs(cab, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        self.assertIn((103.0, 416.0), {(round(x, 1), round(y, 1)) for x, y in out_cab})
-        # 2. Noisy stepped multi-pane sliding glass door keeps distinct panes (y=88 and y=85)
-        noisy_door = [
-            [70, 140], [70, 92], [90, 92], [90, 88],
-            [115, 88], [115, 89], [135, 89], [135, 87], [155, 87], [155, 88], [180, 88],
-            [180, 85], [205, 85], [205, 86], [228, 86], [228, 85], [250, 85], [250, 140],
-        ]
-        out_nd = straighten_cardinal_wall_runs(noisy_door, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        ys_top = sorted({round(y, 0) for x, y in out_nd if y < 100})
-        self.assertGreaterEqual(len(ys_top), 2)
-        self.assertEqual(min(ys_top), 85.0)
-        # 3. Stair post bump-out (6 cm x 20 cm) at end of long wall preserved
-        stair_post = [[45, 1000], [45, 934], [88, 934], [88, 937], [98, 937], [98, 860], [140, 860], [140, 1000]]
-        out_sp = straighten_cardinal_wall_runs(stair_post, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        self.assertIn(937.0, {round(y, 1) for x, y in out_sp})
-        # 4. 6 cm thick (max_d=4, thick=2.75) cabinet end protrusion preserved while flat max_d=1 dots dropped
+    @staticmethod
+    def _v155_thin_wall_fixture():
         arr = np.full((60, 60), 205, dtype=np.uint8)
         arr[10:50, 10:50] = 254
         close = np.zeros_like(arr, dtype=bool)
         arr[25:29, 10:14] = 0
-        arr[25, 10] = 254  # 11 px / span 4 = thick 2.75, max_d=4
-        arr[40:42, 10] = 0  # flat max_d=1 noise
+        arr[25, 10] = 254
+        arr[40:42, 10] = 0
         close[25:29, 10:14] = True
         close[40:42, 10] = True
-        raw_occ = arr < 100
-        nav_free = arr == 254
-        raw_occ[25:29, 10:14] = True
-        raw_occ[40:42, 10] = True
-        nav_free[25:29, 10:14] = True
-        nav_free[40:42, 10] = True
+        raw_occ, nav_free = arr < 100, arr == 254
+        raw_occ[25:29, 10:14] = raw_occ[40:42, 10] = True
+        nav_free[25:29, 10:14] = nav_free[40:42, 10] = True
         nav_free[25, 10] = True
         raw_occ[25, 10] = False
+        return raw_occ, nav_free, close
+
+    def test_v155_preserves_cabinet_tabs_noisy_sliding_door_and_stair_post(self):
+        cab = [[10, 480], [10, 415], [60, 415], [60, 414], [100, 414], [100, 416], [103, 416], [103, 410], [115, 410], [115, 480]]
+        self.assertIn((103.0, 416.0), {(round(x, 1), round(y, 1)) for x, y in straighten_cardinal_wall_runs(cab, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)})
+        noisy_door = [[70, 140], [70, 92], [90, 92], [90, 88], [115, 88], [115, 89], [135, 89], [135, 87], [155, 87], [155, 88], [180, 88], [180, 85], [205, 85], [205, 86], [228, 86], [228, 85], [250, 85], [250, 140]]
+        ys_top = self._ys_under(straighten_cardinal_wall_runs(noisy_door, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear), 100.0)
+        self.assertGreaterEqual(len(ys_top), 2)
+        self.assertEqual(min(ys_top), 85.0)
+        stair_post = [[45, 1000], [45, 934], [88, 934], [88, 937], [98, 937], [98, 860], [140, 860], [140, 1000]]
+        self.assertIn(937.0, {round(y, 1) for x, y in straighten_cardinal_wall_runs(stair_post, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)})
+        self._assert_v155_thin_and_ccw(cab)
+
+    def _assert_v155_thin_and_ccw(self, cab: list):
+        raw_occ, nav_free, close = self._v155_thin_wall_fixture()
         tk = mc._preserve_thin_wall_features(raw_occ, nav_free, resolution=0.02, close_occ=close)
         self.assertTrue(bool(np.any(tk[25:29, 10:14])))
         self.assertFalse(bool(np.any(tk[40:42, 10])))
-        # 5. Reversed (leading) cabinet end tab and CCW leading tab must both survive
         out_rev = straighten_cardinal_wall_runs(list(reversed(cab)), 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
         self.assertIn((103.0, 416.0), {(round(x, 1), round(y, 1)) for x, y in out_rev})
         ccw = [[0, 0], [10, 0], [10, 6], [13, 6], [13, 4], [53, 4], [53, 5], [103, 5], [103, 60], [0, 60]]
-        out_ccw = straighten_cardinal_wall_runs(ccw, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        self.assertIn((10.0, 6.0), {(round(x, 1), round(y, 1)) for x, y in out_ccw})
-        # 6. Shared _pane_step prevents merging a 1.76 px (3.52 cm) stepped pane
+        self.assertIn((10.0, 6.0), {(round(x, 1), round(y, 1)) for x, y in straighten_cardinal_wall_runs(ccw, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)})
         from poly_straighten import _flatten_stepped_panes, _is_stepped_multi_pane
         segs_edge = [(0, 1, 45.0, 88.0, 0.0), (2, 3, 45.0, 89.76, 1.76)]
         self.assertTrue(_is_stepped_multi_pane(segs_edge, 0.02))
-        pts_edge = [[0.0, 88.0], [45.0, 88.0], [45.0, 89.76], [90.0, 89.76]]
-        self.assertFalse(_flatten_stepped_panes(pts_edge, segs_edge, "H", 0.02))
+        self.assertFalse(_flatten_stepped_panes([[0.0, 88.0], [45.0, 88.0], [45.0, 89.76], [90.0, 89.76]], segs_edge, "H", 0.02))
+
+    @staticmethod
+    def _mid_ys_below(poly: list, x_lo: float, x_hi: float, y_lim: float) -> list:
+        return sorted({round(y, 1) for x, y in poly if x_lo <= x < x_hi and y < y_lim})
 
     def test_v156_gradual_drift_flattens_and_jamb_wobble_cleans(self):
-        # Kitchen-style north wall with gradual 1.0-1.5 px SLAM drift ending in a reversing 3x2 px cabinet end tab
-        kit = [
-            [86, 480], [86, 416.5], [102, 416.5], [102, 414.5],
-            [151, 414.5], [151, 413.0], [156, 413.0], [156, 412.0],
-            [179, 412.0], [179, 413.0], [201, 413.0], [201, 416.0],
-            [204, 416.0], [204, 410.0], [220, 410.0], [220, 480],
-        ]
+        kit = [[86, 480], [86, 416.5], [102, 416.5], [102, 414.5], [151, 414.5], [151, 413.0], [156, 413.0], [156, 412.0], [179, 412.0], [179, 413.0], [201, 413.0], [201, 416.0], [204, 416.0], [204, 410.0], [220, 410.0], [220, 480]]
         out_k = straighten_cardinal_wall_runs(kit, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        mid_ys = sorted({round(y, 1) for x, y in out_k if 86 <= x < 201 and y < 440})
-        self.assertEqual(len(mid_ys), 1)
+        self.assertEqual(len(self._mid_ys_below(out_k, 86, 201, 440)), 1)
         self.assertIn((204.0, 416.0), {(round(x, 1), round(y, 1)) for x, y in out_k})
-        # 1-px wobble immediately after a door jamb flattens when adjacent wall continues
         jamb = [[20, 140], [20, 85], [60, 85], [60, 94], [66, 94], [66, 93], [96, 93], [96, 140]]
         out_j = straighten_cardinal_wall_runs(jamb, 0.02, _edge_axis, _is_smooth_arc_edge, _clean_collinear)
-        east_ys = sorted({round(y, 1) for x, y in out_j if x > 60 and y < 110})
-        self.assertEqual(east_ys, [93.0])
+        self.assertEqual(self._mid_ys_below(out_j, 60.0001, 9999.0, 110), [93.0])
 
     def test_v156_glass_door_panel_alignment_and_negative_cases(self):
         from map_glass_panels import align_glass_door_panels

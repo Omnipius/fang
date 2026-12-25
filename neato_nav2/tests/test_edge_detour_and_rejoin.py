@@ -17,28 +17,39 @@ import neato_driver  # noqa: E402
 import web_status  # noqa: E402
 
 
+def _suppressed_rejoin_blocked(pts, lookahead_m=1.1):
+    is_bad = bool(pts) and pts[0][0] == 0.70 and len(pts) == 3 and pts[1][0] == 0.16
+    return (True, 0.55, 8) if is_bad else (False, 0.0, 0)
+
+
+def _mock_stripe_pair(stripe_calls: list, second_path: list):
+    stripe_calls[0] += 1
+    return [] if stripe_calls[0] == 1 else second_path
+
+
 def _make_suppressed_rejoin_driver():
     drv = make_behavior_driver()
     drv.amcl_pose = [0.70, 19.00, -1.57]
     drv._last_scan_ts = 1.0
     stripe_calls = [0]
-
-    def _mock_stripe(ls, goal, **k):
-        stripe_calls[0] += 1
-        return [] if stripe_calls[0] == 1 else [(0.70, 18.50), (0.16, 18.10), (0.16, 16.50)]
-
-    drv._build_stripe_line_path = _mock_stripe
+    second = [(0.70, 18.50), (0.16, 18.10), (0.16, 16.50)]
+    drv._build_stripe_line_path = lambda ls, goal, **k: _mock_stripe_pair(stripe_calls, second)
     drv._plan_with_recovery = lambda *a, **k: [(0.70, 19.00), (0.70, 18.20), (0.16, 16.50)]
     drv._compute_global_path = lambda *a, **k: [(0.70, 18.50), (1.10, 18.30), (0.70, 17.70), (0.16, 16.50)]
-    drv._path_blocked_by_scan = lambda pts, lookahead_m=1.1: (
-        (True, 0.55, 8) if pts and pts[0][0] == 0.70 and len(pts) == 3 and pts[1][0] == 0.16 else (False, 0.0, 0)
-    )
+    drv._path_blocked_by_scan = _suppressed_rejoin_blocked
     return drv
 
 
 def _mark_rejoin_pose(drv, flags: dict, key: str, pose: list):
     if not flags[key]:
         flags[key], drv.amcl_pose = True, pose
+
+
+def _advance_rejoin_later(drv, n: int, elapsed: float, flags: dict):
+    if n >= 4 and elapsed >= 8.0:
+        drv.reached_ev.set()
+    elif n == 3 and elapsed >= 6.0:
+        _mark_rejoin_pose(drv, flags, "cleared", [0.70, 17.70, -1.57])
 
 
 def _advance_rejoin_state(drv, sent: list, elapsed: float, flags: dict):
@@ -48,9 +59,54 @@ def _advance_rejoin_state(drv, sent: list, elapsed: float, flags: dict):
         _mark_rejoin_pose(drv, flags, "moved", [0.70, 18.60, -1.57])
     elif n == 2 and elapsed >= 3.0:
         drv._last_scan_ts += 1.0
-    elif n == 3 and elapsed >= 6.0:
-        _mark_rejoin_pose(drv, flags, "cleared", [0.70, 17.70, -1.57])
-    elif n >= 4 and elapsed >= 8.0:
+    else:
+        _advance_rejoin_later(drv, n, elapsed, flags)
+
+
+def _wait_step_and_check(drv, clk, hook, timeout=0.35):
+    hook(clk)
+    if drv.reached_ev.is_set():
+        return True
+    clk.advance(timeout or 0.35)
+    return drv.reached_ev.is_set()
+
+
+def _send_and_set_when_two(drv, sent: list, val):
+    sent.append(val)
+    if len(sent) >= 2:
+        drv.reached_ev.set()
+
+
+def _rejoin_lockout_hook(drv, clk, sent_times: list, moved: list):
+    drv._last_telem_ts = clk.now
+    if sent_times and not moved[0]:
+        moved[0] = True
+        drv.amcl_pose = [0.40, 17.80, -1.57]
+
+
+def _rejoin_clear_wait_hook(drv, clk, sent_times: list, moved: list):
+    drv._last_telem_ts = clk.now
+    if sent_times and not moved[0] and (clk.now - sent_times[0]) >= 4.2:
+        moved[0] = True
+        drv.amcl_pose = [0.60, 18.70, -1.57]
+
+
+def _widening_wait_hook(drv, clk, t0: float):
+    drv._last_telem_ts = clk.now
+    if (clk.now - t0) >= 6.8:
+        drv.reached_ev.set()
+
+
+def _suppressed_send(drv, sent: list, pts):
+    sent.append(pts)
+    if len(sent) == 2:
+        drv.amcl_pose = [0.70, 18.50, -1.57]
+        drv._last_scan_ts = time.monotonic() + 1.0
+
+
+def _proactive_wait_hook(drv, clk, calls: list):
+    drv._last_telem_ts, drv._last_scan_ts = clk.now, clk.now + 1.0
+    if calls[0] >= 6:
         drv.reached_ev.set()
 
 
@@ -105,36 +161,15 @@ class EdgeDetourAndRejoinTests(unittest.TestCase):
 
     def test_edge_mode_rejoins_wall_without_long_post_recovery_lockout(self):
         drv = make_behavior_driver()
-        drv.amcl_pose = [0.40, 18.20, -1.57]
-        drv._last_scan_ts = 0.0
-        stripe_calls = [0]
-
-        def _mock_stripe(ls, goal, **k):
-            stripe_calls[0] += 1
-            return [] if stripe_calls[0] == 1 else [(0.40, 18.20), (0.16, 17.80), (0.16, 16.50)]
-
-        drv._build_stripe_line_path = _mock_stripe
+        drv.amcl_pose, drv._last_scan_ts = [0.40, 18.20, -1.57], 0.0
+        stripe_calls, sent_times, moved = [0], [], [False]
+        second = [(0.40, 18.20), (0.16, 17.80), (0.16, 16.50)]
+        drv._build_stripe_line_path = lambda ls, g, **k: _mock_stripe_pair(stripe_calls, second)
         drv._plan_with_recovery = lambda *a, **k: [(0.40, 18.20), (0.40, 17.50), (0.16, 16.50)]
-        sent_times, moved = [], [False]
-
-        def _mock_send_path(pts, yaw, has_yaw):
-            sent_times.append(time.monotonic())
-            if len(sent_times) >= 2:
-                drv.reached_ev.set()
-
+        drv._send_path_to_esp = lambda pts, yaw, has_yaw: _send_and_set_when_two(drv, sent_times, time.monotonic())
         with FakeClock() as clk:
             drv._last_telem_ts = clk.now
-
-            def _step_wait(timeout=0.35):
-                drv._last_telem_ts = clk.now
-                if sent_times and not moved[0]:
-                    moved[0] = True
-                    drv.amcl_pose = [0.40, 17.80, -1.57]
-                clk.advance(timeout or 0.35)
-                return drv.reached_ev.is_set()
-
-            drv._send_path_to_esp = _mock_send_path
-            drv.reached_ev.wait = _step_wait
+            drv.reached_ev.wait = lambda timeout=0.35: _wait_step_and_check(drv, clk, lambda c: _rejoin_lockout_hook(drv, c, sent_times, moved), timeout)
             st = drv.execute_path_goal(0.16, 16.50, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=10.0)
         self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
         self.assertEqual(len(sent_times), 2)
@@ -169,30 +204,15 @@ class EdgeDetourAndRejoinTests(unittest.TestCase):
 
     def test_edge_rejoin_waits_until_robot_clears_obstacle_detour_start(self):
         drv = make_behavior_driver()
-        drv.amcl_pose = [0.60, 19.10, -1.57]
-        drv._last_scan_ts = 0.0
-        stripe_calls = [0]
-
-        def _mock_stripe(ls, goal, **k):
-            stripe_calls[0] += 1
-            return [] if stripe_calls[0] == 1 else [(0.60, 18.70), (0.16, 18.30), (0.16, 16.85)]
-
-        drv._build_stripe_line_path = _mock_stripe
+        drv.amcl_pose, drv._last_scan_ts = [0.60, 19.10, -1.57], 0.0
+        stripe_calls, sent_times, moved = [0], [], [False]
+        second = [(0.60, 18.70), (0.16, 18.30), (0.16, 16.85)]
+        drv._build_stripe_line_path = lambda ls, g, **k: _mock_stripe_pair(stripe_calls, second)
         drv._plan_with_recovery = lambda *a, **k: [(0.60, 19.10), (0.60, 18.40), (0.16, 16.85)]
-        sent_times, moved = [], [False]
-        drv._send_path_to_esp = lambda pts, yaw, has_yaw: (sent_times.append(time.monotonic()), drv.reached_ev.set() if len(sent_times) >= 2 else None)
+        drv._send_path_to_esp = lambda pts, yaw, has_yaw: _send_and_set_when_two(drv, sent_times, time.monotonic())
         with FakeClock() as clk:
             drv._last_telem_ts = clk.now
-
-            def _step_wait(timeout=0.35):
-                drv._last_telem_ts = clk.now
-                if sent_times and not moved[0] and (clk.now - sent_times[0]) >= 4.2:
-                    moved[0] = True
-                    drv.amcl_pose = [0.60, 18.70, -1.57]
-                clk.advance(timeout or 0.35)
-                return drv.reached_ev.is_set()
-
-            drv.reached_ev.wait = _step_wait
+            drv.reached_ev.wait = lambda timeout=0.35: _wait_step_and_check(drv, clk, lambda c: _rejoin_clear_wait_hook(drv, c, sent_times, moved), timeout)
             st = drv.execute_path_goal(0.16, 16.85, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=10.0)
         self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
         self.assertEqual(len(sent_times), 2)
@@ -256,62 +276,33 @@ class EdgeDetourAndRejoinTests(unittest.TestCase):
 
     def test_edge_rejoin_does_not_interrupt_widening_nav2_detour(self):
         drv = make_behavior_driver()
-        drv.amcl_pose = [0.65, 19.20, -1.57]
-        drv._last_scan_ts = 0.0
+        drv.amcl_pose, drv._last_scan_ts = [0.65, 19.20, -1.57], 0.0
         widening = [(0.65, 19.20), (1.05, 19.19), (1.40, 19.17), (1.35, 18.40), (0.16, 17.78)]
         self.assertTrue(drv._detour_still_widening(widening, 0.65, 19.20, (0.16, 19.05), (0.16, 17.78)))
         self.assertFalse(drv._detour_still_widening(widening, 1.35, 18.40, (0.16, 19.05), (0.16, 17.78)))
-        stripe_calls = [0]
-        drv._build_stripe_line_path = lambda ls, g, **k: (stripe_calls.__setitem__(0, stripe_calls[0] + 1) or ([] if stripe_calls[0] == 1 else [(0.65, 19.20), (0.16, 18.50), (0.16, 17.78)]))
+        stripe_calls, sent = [0], []
+        drv._build_stripe_line_path = lambda ls, g, **k: _mock_stripe_pair(stripe_calls, [(0.65, 19.20), (0.16, 18.50), (0.16, 17.78)])
         drv._plan_with_recovery = lambda *a, **k: widening
-        sent = []
         drv._send_path_to_esp = lambda pts, yaw, has_yaw: sent.append(pts)
         with FakeClock() as clk:
             t0, drv._last_telem_ts = clk.now, clk.now
-
-            def _step_wait(timeout=0.35):
-                drv._last_telem_ts = clk.now
-                if (clk.now - t0) >= 6.8:
-                    drv.reached_ev.set()
-                    return True
-                clk.advance(timeout or 0.35)
-                return False
-
-            drv.reached_ev.wait = _step_wait
+            drv.reached_ev.wait = lambda timeout=0.35: _wait_step_and_check(drv, clk, lambda c: _widening_wait_hook(drv, c, t0), timeout)
             st = drv.execute_path_goal(0.16, 17.78, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=10.0)
         self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
         self.assertEqual(len(sent), 1)
         self.assertFalse(any("Rejoining ideal edge wall line" in m for _, m in drv._logger.msgs))
 
     def test_edge_rejoin_suppressed_after_rejoin_hits_obstacle(self):
-        drv = _make_suppressed_rejoin_driver()
-        sent = []
-
-        def _mock_send(pts, yaw, has_yaw):
-            sent.append(pts)
-            if len(sent) == 2:
-                drv.amcl_pose = [0.70, 18.50, -1.57]
-                drv._last_scan_ts = time.monotonic() + 1.0
-
-        drv._send_path_to_esp = _mock_send
+        drv, sent = _make_suppressed_rejoin_driver(), []
+        drv._send_path_to_esp = lambda pts, yaw, has_yaw: _suppressed_send(drv, sent, pts)
         with FakeClock() as clk:
             t0, flags = clk.now, {"moved": False, "cleared": False}
             drv._last_telem_ts = clk.now
-
-            def _step_wait(timeout=0.35):
-                _advance_rejoin_state(drv, sent, clk.now - t0, flags)
-                if drv.reached_ev.is_set():
-                    return True
-                clk.advance(timeout or 0.35)
-                return False
-
-            drv.reached_ev.wait = _step_wait
+            drv.reached_ev.wait = lambda timeout=0.35: _wait_step_and_check(drv, clk, lambda c: _advance_rejoin_state(drv, sent, c.now - t0, flags), timeout)
             st = drv.execute_path_goal(0.16, 16.50, -1.57, has_yaw=False, line_start=[0.16, 19.05], timeout_s=15.0)
         self.assertEqual(st, GoalStatus.STATUS_SUCCEEDED)
-        rejoin_logs = [m for _, m in drv._logger.msgs if "Rejoining ideal edge wall line" in m]
-        suppress_logs = [m for _, m in drv._logger.msgs if "[EDGE_REJOIN_SUPPRESS]" in m]
-        self.assertGreaterEqual(len(rejoin_logs), 2, rejoin_logs)
-        self.assertTrue(suppress_logs, drv._logger.msgs)
+        self.assertGreaterEqual(sum(1 for _, m in drv._logger.msgs if "Rejoining ideal edge wall line" in m), 2)
+        self.assertTrue(any("[EDGE_REJOIN_SUPPRESS]" in m for _, m in drv._logger.msgs), drv._logger.msgs)
 
     def test_edge_rejoin_requires_footprint_clearance_on_live_map(self):
         drv = make_behavior_driver()
@@ -351,34 +342,27 @@ class EdgeDetourAndRejoinTests(unittest.TestCase):
         drv._path_blocked_by_scan = lambda pts, lookahead_m=1.1: ((True, 0.45, 8) if lookahead_m < 1.0 else (False, 0.0, 0))
         drv._send_path_to_esp = lambda *a, **k: None
         with FakeClock() as clk:
-            drv._last_scan_ts = clk.now + 1.0
-            drv._last_telem_ts = clk.now
-
-            def _step_wait(timeout=0.35):
-                drv._last_telem_ts, drv._last_scan_ts = clk.now, clk.now + 1.0
-                if calls[0] >= 6:
-                    drv.reached_ev.set()
-                    return True
-                clk.advance(timeout or 0.35)
-                return False
-
-            drv.reached_ev.wait = _step_wait
+            drv._last_scan_ts, drv._last_telem_ts = clk.now + 1.0, clk.now
+            drv.reached_ev.wait = lambda timeout=0.35: _wait_step_and_check(drv, clk, lambda c: _proactive_wait_hook(drv, c, calls), timeout)
             self.assertEqual(drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=45.0), GoalStatus.STATUS_SUCCEEDED)
             self.assertGreaterEqual(calls[0], 6)
-            calls[0] = 0
-            drv.reached_ev.clear()
-            drv._point_live_clearance = lambda x, y: (0.05, True)
-            drv._compute_global_path = lambda *a, **k: east
-            self.assertEqual(drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=10.0), GoalStatus.STATUS_ABORTED)
-            self.assertIn("occupied on live map", drv.last_error.lower())
-            calls[0] = 0
-            drv.reached_ev.clear()
-            drv._point_live_clearance = lambda x, y: (0.40, False)
-            drv._compute_global_path = lambda *a, **k: []
-            first_p = [True]
-            drv._plan_with_recovery = lambda *a, **k: (first_p.__setitem__(0, False) or east) if first_p[0] else []
-            self.assertEqual(drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=10.0), GoalStatus.STATUS_ABORTED)
-            self.assertIn("no path", drv.last_error.lower())
+            self._assert_proactive_abort_cases(drv, east, calls)
+
+    def _assert_proactive_abort_cases(self, drv, east: list, calls: list):
+        calls[0] = 0
+        drv.reached_ev.clear()
+        drv._point_live_clearance = lambda x, y: (0.05, True)
+        drv._compute_global_path = lambda *a, **k: east
+        self.assertEqual(drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=10.0), GoalStatus.STATUS_ABORTED)
+        self.assertIn("occupied on live map", drv.last_error.lower())
+        calls[0] = 0
+        drv.reached_ev.clear()
+        drv._point_live_clearance = lambda x, y: (0.40, False)
+        drv._compute_global_path = lambda *a, **k: []
+        first_p = [True]
+        drv._plan_with_recovery = lambda *a, **k: (first_p.__setitem__(0, False) or east) if first_p[0] else []
+        self.assertEqual(drv.execute_path_goal(4.74, 17.26, 0.0, has_yaw=False, line_start=[4.68, 16.50], timeout_s=10.0), GoalStatus.STATUS_ABORTED)
+        self.assertIn("no path", drv.last_error.lower())
 
     def test_plan_with_recovery_nudges_blocked_goal_without_backing_up_when_robot_is_clear(self):
         drv = make_behavior_driver()
