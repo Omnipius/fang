@@ -75,6 +75,15 @@ class MultilayerMapReconstructionTests(unittest.TestCase):
         self.assertTrue(bool(pruned[54, 110]))
         self.assertTrue(bool(pruned[51, 170]))
 
+    @staticmethod
+    def _is_solid_rect_island(item: dict) -> bool:
+        return bool(item["snapped_rect"]) and not item["is_overhang_shelf"]
+
+    @staticmethod
+    def _island_by_kind(islands: list, is_shelf: bool) -> list:
+        pred = (lambda i: bool(i["is_overhang_shelf"])) if is_shelf else MultilayerMapReconstructionTests._is_solid_rect_island
+        return [i for i in islands if pred(i)]
+
     def test_solid_ottoman_and_overhang_coffee_table_multilayer(self):
         tmp = tempfile.mkdtemp(prefix="ml_furn_")
         try:
@@ -82,42 +91,34 @@ class MultilayerMapReconstructionTests(unittest.TestCase):
             raw = np.full((h, w), 205, dtype=np.uint8)
             raw[20:180, 20:220] = 254
             raw[19, 20:220] = raw[180, 20:220] = raw[20:180, 19] = raw[20:180, 220] = 0
-            # Solid ottoman 38x38 cells (76x76 cm) with grazed top rows missing
             raw[65:98, 150:188] = 205
             raw[97, 150:188] = raw[65:98, 150] = raw[65:98, 187] = 0
-            raw[65:70, 155:180] = 254  # grazed partial top edge
-            # Open-shelf coffee table 36x76 cells (72x152 cm): 4 corner legs + irregular shelf object
+            raw[65:70, 155:180] = 254
             raw[60:136, 55:91] = 205
             raw[60:64, 55:59] = raw[60:64, 87:91] = raw[132:136, 55:59] = raw[132:136, 87:91] = 0
             raw[60, 59:87] = raw[135, 59:87] = 0
-            raw[75:120, 57:89] = 254  # open under-table cavity seen by LIDAR
-            raw[90:102, 66:78] = 0    # irregular object sitting on internal shelf
-
+            raw[75:120, 57:89] = 254
+            raw[90:102, 66:78] = 0
             rec = map_cleaner.reconstruct_multilayer_maps(raw, resolution=res)
             map_layers.save_sensor_features([], os.path.join(tmp, "sensor_features.json"))
-            map_layers.rebuild_layers_from_clean(
-                rec["nav"], rec["display"], tmp, res, 0.0, 0.0,
-                raw_arr=raw, islands=rec["islands"], specular_mask=rec["specular_mask"],
-            )
-            nav = np.array(Image.open(os.path.join(tmp, "map.pgm")).convert("L"))
-            lid = np.array(Image.open(os.path.join(tmp, "map_lidar.pgm")).convert("L"))
-            ir = np.array(Image.open(os.path.join(tmp, "map_ir.pgm")).convert("L"))
-
-            shelf_islands = [i for i in rec["islands"] if i["is_overhang_shelf"]]
-            solid_islands = [i for i in rec["islands"] if i["snapped_rect"] and not i["is_overhang_shelf"]]
-            self.assertEqual(len(shelf_islands), 1)
-            self.assertEqual(len(solid_islands), 1)
-            # Coffee table: solid rectangle in Nav, irregular shelf object + free cavity in LIDAR, IR_CLOSER_LOW overhang
-            self.assertNotEqual(int(nav[95, 72]), 254)
-            self.assertEqual(int(lid[80, 72]), 254)
-            self.assertEqual(int(lid[95, 72]), 0)
-            self.assertTrue(bool(np.any(ir[60:136, 55:91] == map_layers.IR_CLOSER_LOW)))
-            # Solid ottoman stays solid on Nav, LIDAR, and IR_AGREES
-            ob0, ob1, oc0, oc1 = solid_islands[0]["bbox"]
-            self.assertEqual(int(lid[ob0, (oc0 + oc1) // 2]), 0)
-            self.assertEqual(int(ir[ob0, (oc0 + oc1) // 2]), map_layers.IR_AGREES)
+            map_layers.rebuild_layers_from_clean(rec["nav"], rec["display"], tmp, res, 0.0, 0.0, raw_arr=raw, islands=rec["islands"], specular_mask=rec["specular_mask"])
+            self._assert_ottoman_and_coffee_table(tmp, rec["islands"])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def _assert_ottoman_and_coffee_table(self, tmp: str, islands: list):
+        nav = np.array(Image.open(os.path.join(tmp, "map.pgm")).convert("L"))
+        lid = np.array(Image.open(os.path.join(tmp, "map_lidar.pgm")).convert("L"))
+        ir = np.array(Image.open(os.path.join(tmp, "map_ir.pgm")).convert("L"))
+        shelf_islands = self._island_by_kind(islands, True)
+        solid_islands = self._island_by_kind(islands, False)
+        self.assertEqual((len(shelf_islands), len(solid_islands)), (1, 1))
+        self.assertNotEqual(int(nav[95, 72]), 254)
+        self.assertEqual((int(lid[80, 72]), int(lid[95, 72])), (254, 0))
+        self.assertTrue(bool(np.any(ir[60:136, 55:91] == map_layers.IR_CLOSER_LOW)))
+        ob0, _ob1, oc0, oc1 = solid_islands[0]["bbox"]
+        self.assertEqual(int(lid[ob0, (oc0 + oc1) // 2]), 0)
+        self.assertEqual(int(ir[ob0, (oc0 + oc1) // 2]), map_layers.IR_AGREES)
 
     def test_single_run_far_overhang_not_stamped_when_multi_run_enabled(self):
         lid = np.full((100, 100), 254, dtype=np.uint8)

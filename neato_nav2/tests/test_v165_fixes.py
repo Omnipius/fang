@@ -265,48 +265,46 @@ class V165FixesTests(unittest.TestCase):
         self.assertEqual(len(rotates), 1)
         self.assertEqual(fixes, ["post_turn", "post_trim"])
 
-    def test_stationary_pause_via_poll_nav_step_no_thrash_and_slow_resume(self):
+    @staticmethod
+    def _make_pause_status_drv():
         drv = make_behavior_driver()
-        drv.busy_maneuver = None
-        drv.nav_state = "navigating"
-        drv.tf_map_odom = [0.0, 0.0, 0.0]
-        drv.fuel_pct = 80.0
-        drv.ext_pwr = 0
-        drv.vext_v = 0.0
-        drv.valid_rays = 200
-        drv.lds_hz = 5.0
-        drv._last_scan_ts = 0.0
-        drv.vacuum_on = drv.brush_on = True
-        drv.vac_rpm, drv.brush_rpm = 8000, 1200
-        drv.wall_sensor_mm = 255.0
-        drv.bumpers = {}
-        drv.esp_wp_idx = 0
-        drv.uart_fault_active = False
-        drv.uart_recoveries = 0
-        drv.last_event = ""
+        drv.busy_maneuver, drv.nav_state, drv.tf_map_odom = None, "navigating", [0.0, 0.0, 0.0]
+        drv.fuel_pct, drv.ext_pwr, drv.vext_v, drv.valid_rays, drv.lds_hz = 80.0, 0, 0.0, 200, 5.0
+        drv._last_scan_ts, drv.vacuum_on, drv.brush_on, drv.vac_rpm, drv.brush_rpm = 0.0, True, True, 8000, 1200
+        drv.wall_sensor_mm, drv.bumpers, drv.esp_wp_idx = 255.0, {}, 0
+        drv.uart_fault_active, drv.uart_recoveries, drv.last_event = False, 0, ""
         drv.vx, drv.vth = 0.05, -0.12
-        st = drv.get_status_dict()
+        return drv
+
+    @staticmethod
+    def _is_motor_evt(evt, state_filter) -> bool:
+        if evt[0] != "motors":
+            return False
+        return state_filter is None or evt[1] is state_filter
+
+    @staticmethod
+    def _motor_events(events: list, state_filter=None) -> int:
+        return sum(1 for e in events if V165FixesTests._is_motor_evt(e, state_filter))
+
+    def test_stationary_pause_via_poll_nav_step_no_thrash_and_slow_resume(self):
+        st = self._make_pause_status_drv().get_status_dict()
         self.assertIn("vx", st)
         self.assertIn("vth", st)
-
         runner, events = _make_mock_runner()
         tr = CleanedAreaTracker({"width": 80, "height": 80, "resolution": 0.05, "origin": [0.0, 0.0, 0.0]})
-        # First poll starts stationary anchor
         runner._poll_nav_step(tr, True, True, True, (2.0, 1.0), None, time.monotonic())
         self.assertTrue(runner._motors_desired_on)
         runner._stationary_pause_since = time.monotonic() - 5.5
-        # Poll triggers pause
         runner._poll_nav_step(tr, True, True, True, (2.0, 1.0), None, time.monotonic())
         self.assertFalse(runner._motors_desired_on)
-        off_count = sum(1 for e in events if e[0] == "motors" and e[1] is False)
-        self.assertEqual(off_count, 1)
-        # Subsequent polls while still stationary must NOT thrash motors back ON!
+        self.assertEqual(self._motor_events(events, False), 1)
         for _ in range(5):
             runner._poll_nav_step(tr, True, True, True, (2.0, 1.0), None, time.monotonic())
         self.assertFalse(runner._motors_desired_on)
-        self.assertEqual(len([e for e in events if e[0] == "motors"]), 1)
+        self.assertEqual(self._motor_events(events), 1)
+        self._assert_slow_resume_from_anchor(runner, tr)
 
-        # Slow steady driving (<0.05m per tick, vx/vth absent) MUST accumulate from fixed anchor and resume!
+    def _assert_slow_resume_from_anchor(self, runner, tr):
         runner.mgr.latest_status.pop("vx", None)
         runner.mgr.latest_status.pop("vth", None)
         runner.mgr.latest_status["amcl"] = [1.035, 1.0, 0.0]

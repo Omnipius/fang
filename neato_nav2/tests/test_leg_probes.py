@@ -65,18 +65,26 @@ def _measure_bbox_coverage(plan: dict, bbox_rc: tuple, h: int, res: float = 0.02
     return float(np.count_nonzero(sub)) / float(max(1, sub.size))
 
 
-def _count_table_axis_passes(plan: dict, bbox: tuple, h: int, res: float) -> tuple:
+def _in_bbox(mr: float, mc: float, bbox: tuple) -> bool:
     r0, r1, c0, c1 = bbox
+    return r0 <= mr <= r1 and c0 <= mc <= c1
+
+
+def _axis_pass_hit(seg: tuple, bbox: tuple, h: int, res: float) -> tuple:
+    (x0, y0), (x1, y1), ph = seg[:3]
+    mr, mc = (h - 1) - 0.5 * (y0 + y1) / res, 0.5 * (x0 + x1) / res
+    if ph != "stripe" or not _in_bbox(mr, mc, bbox):
+        return 0, 0
+    dx, dy = abs(x1 - x0), abs(y1 - y0)
+    return int(dy > 2.0 * dx and dy >= 0.40), int(dx > 2.0 * dy and dx >= 0.40)
+
+
+def _count_table_axis_passes(plan: dict, bbox: tuple, h: int, res: float) -> tuple:
     ns_cnt = ew_cnt = 0
-    for (x0, y0), (x1, y1), ph in (s[:3] for s in plan["segments"]):
-        if ph != "stripe":
-            continue
-        mr, mc = (h - 1) - 0.5 * (y0 + y1) / res, 0.5 * (x0 + x1) / res
-        if not (r0 <= mr <= r1 and c0 <= mc <= c1):
-            continue
-        dx, dy = abs(x1 - x0), abs(y1 - y0)
-        ns_cnt += int(dy > 2.0 * dx and dy >= 0.40)
-        ew_cnt += int(dx > 2.0 * dy and dx >= 0.40)
+    for seg in plan["segments"]:
+        ns_inc, ew_inc = _axis_pass_hit(seg, bbox, h, res)
+        ns_cnt += ns_inc
+        ew_cnt += ew_inc
     return ns_cnt, ew_cnt
 
 
@@ -99,27 +107,20 @@ class LegProbeTests(unittest.TestCase):
             cov_frac = _measure_bbox_coverage(plan, (50, 116, 54, 131), h=180, res=0.02)
             self.assertGreater(cov_frac, 0.70, f"Expected >70% under-table coverage, got {cov_frac:.2%}")
 
+    def _assert_no_seg_in_gap(self, segments: list):
+        for (x0, y0), (x1, y1), ph in (s[:3] for s in segments):
+            if ph.startswith("transit"):
+                continue
+            mr, mc = (180 - 1) - 0.5 * (y0 + y1) / 0.02, 0.5 * (x0 + x1) / 0.02
+            self.assertFalse(62 <= mr <= 112 and 64 <= mc <= 114, f"Segment penetrated 32 cm gap: {((x0, y0), (x1, y1), ph)}")
+
     def test_narrow_32cm_gap_produces_no_corridor_probes(self):
-        # Gap between 3x3 leg centers = 18 px (16 px edge-to-edge => 32 cm < 33.6 cm robot width).
-        legs = []
-        for rr in (60, 78, 96, 114):
-            for cc in (62, 80, 98, 116):
-                legs.append((rr, cc))
+        legs = [(rr, cc) for rr in (60, 78, 96, 114) for cc in (62, 80, 98, 116)]
         with tempfile.TemporaryDirectory() as td:
             p_nav, p_disp, meta, zones = _write_room_with_legs(td, legs, h=180, w=180, res=0.02)
-            plan = plan_coverage(
-                zones, meta, p_nav, os.path.join(td, "no_ko.pgm"),
-                display_pgm=p_disp, live_env_pgm=os.path.join(td, "no_live.pgm"),
-                start_xy=(0.5, 0.5), all_zones=zones,
-            )
+            plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), display_pgm=p_disp, live_env_pgm=os.path.join(td, "no_live.pgm"), start_xy=(0.5, 0.5), all_zones=zones)
             self.assertEqual(plan["stats"]["leg_probe_runs"], 0)
-            for seg in plan["segments"]:
-                (x0, y0), (x1, y1), ph = seg[0], seg[1], seg[2]
-                if ph.startswith("transit"):
-                    continue
-                mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
-                mr, mc = (180 - 1) - my / 0.02, mx / 0.02
-                self.assertFalse(62 <= mr <= 112 and 64 <= mc <= 114, f"Segment penetrated 32 cm gap: {seg}")
+            self._assert_no_seg_in_gap(plan["segments"])
 
     def test_polyline_probes_stamp_cluster_and_order_with_hk8(self):
         res = 0.02

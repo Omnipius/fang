@@ -238,77 +238,74 @@ class BumperContextTests(unittest.TestCase):
         self.assertFalse(ray_clears_point(0.0, 0.0, 0.0, 0.0, 0.0, [0.5] * 360, 0.10, 0.0))
         self.assertEqual(nearest_wall_info(5.0, 5.0, None, None), (9.9, None))
 
+    def _assert_rigid_live_env_pixels(self, td: str, drv, old_chair: list, new_corners: list):
+        live_arr = np.array(Image.open(os.path.join(td, "map_live_plan.pgm")).convert("L"))
+        for ox, oy in old_chair:
+            rr, cc = 149 - int(round(oy / 0.02)), int(round(ox / 0.02))
+            min_new_d = min(math.hypot(ox - nx, oy - ny) for nx, ny in new_corners)
+            if min_new_d > 0.06:
+                self.assertTrue(drv._env_leg_cleared_mask[rr, cc])
+                self.assertEqual(int(live_arr[rr, cc]), 255)
+            else:
+                self.assertFalse(drv._env_leg_cleared_mask[rr, cc])
+        for nx, ny in new_corners:
+            self.assertEqual(int(live_arr[149 - int(round(ny / 0.02)), int(round(nx / 0.02))]), 0)
+
+    def _assert_rigid_sides_and_cache(self, old_chair: list, new_chair: list, rf: dict, updated_outlines: list):
+        for os_, ns_ in zip(_side_lengths(old_chair), _side_lengths(rf["new_corners"])):
+            self.assertAlmostEqual(ns_, os_, places=6)
+        for exp, got in zip(new_chair, rf["new_corners"]):
+            self.assertLessEqual(math.hypot(exp[0] - got[0], exp[1] - got[1]), 0.03)
+        for exp, got in zip(rf["new_corners"], updated_outlines[0]["corners"]):
+            self.assertAlmostEqual(exp[0], got[0], places=6)
+            self.assertAlmostEqual(exp[1], got[1], places=6)
+
+    def _make_full_live_stub(self, td: str, smap: dict, pose: tuple, ranges: list, old_chair: list, outlines: list):
+        class _FullLiveStub(_StubBumperDriver, LiveEnvScanMixin, LiveEnvStoreMixin):
+            def _env_paths(self):
+                return (os.path.join(td, "live.yaml"), os.path.join(td, "map_live_plan.pgm"))
+
+            def _env_yaml_path(self):
+                return os.path.join(td, "live.yaml")
+
+            def _compute_live_env_masks(self, free):
+                return (self._env_log_odds >= 2.2) & free, self._env_log_odds <= -2.0
+
+            def _sync_nav2_live_map_async(self, path, force=False):
+                pass
+
+        drv = _FullLiveStub(smap, pose=pose)
+        drv.last_ranges = ranges
+        drv._known_legs_cache_key = (smap["pgm_path"], 0.0, 0.0)
+        drv._known_legs_cache = (np.array(old_chair, dtype=np.float64), outlines)
+        drv._get_known_legs_and_outlines = lambda sm: drv._known_legs_cache
+        drv._env_log_odds = np.zeros((150, 150), dtype=np.float32)
+        drv._env_leg_cleared_mask = np.zeros((150, 150), dtype=bool)
+        drv._env_bumper_pinned = np.zeros((150, 150), dtype=bool)
+        drv._env_structural_mask = smap["occ"]
+        drv._env_added_mask = np.zeros((150, 150), dtype=bool)
+        drv._env_cleared_mask = np.zeros((150, 150), dtype=bool)
+        drv._ensure_live_env_grid = lambda sm: True
+        return drv
+
     def test_rigid_chair_translation_and_rotation_confirmed_by_other_legs(self):
         td = tempfile.mkdtemp(prefix="bctx_rigid_")
         try:
             smap = _make_smap(td, h=150, w=150, res=0.02)
-            # 0.41 x 0.44 m dining chair centered around (1.50, 1.50)
             old_chair = [(1.295, 1.28), (1.705, 1.28), (1.705, 1.72), (1.295, 1.72)]
             new_chair = _rigid_transform(old_chair, dx=0.12, dy=-0.05, deg=15.0)
             outlines = [{"kind": "rect4", "corners": [list(p) for p in old_chair]}]
-            rx, ry, rth = 0.90, 1.20, 0.0
-            ranges = _simulate_leg_scan(rx, ry, rth, new_chair, default_r=3.0, cone_deg=1)
+            ranges = _simulate_leg_scan(0.90, 1.20, 0.0, new_chair, default_r=3.0, cone_deg=1)
+            drv = self._make_full_live_stub(td, smap, (0.90, 1.20, 0.0), ranges, old_chair, outlines)
             tap_x, tap_y = new_chair[0]
-
-            class _FullLiveStub(_StubBumperDriver, LiveEnvScanMixin, LiveEnvStoreMixin):
-                def _env_paths(self):
-                    return (os.path.join(td, "live.yaml"), os.path.join(td, "map_live_plan.pgm"))
-
-                def _env_yaml_path(self):
-                    return os.path.join(td, "live.yaml")
-
-                def _compute_live_env_masks(self, free):
-                    return (self._env_log_odds >= 2.2) & free, self._env_log_odds <= -2.0
-
-                def _sync_nav2_live_map_async(self, path, force=False):
-                    pass
-
-            drv = _FullLiveStub(smap, pose=(rx, ry, rth))
-            drv.last_ranges = ranges
-            drv._known_legs_cache_key = (smap["pgm_path"], 0.0, 0.0)
-            drv._known_legs_cache = (np.array(old_chair, dtype=np.float64), outlines)
-            drv._get_known_legs_and_outlines = lambda sm: drv._known_legs_cache
-            drv._env_log_odds = np.zeros((150, 150), dtype=np.float32)
-            drv._env_leg_cleared_mask = np.zeros((150, 150), dtype=bool)
-            drv._env_bumper_pinned = np.zeros((150, 150), dtype=bool)
-            drv._env_structural_mask = smap["occ"]
-            drv._env_added_mask = np.zeros((150, 150), dtype=bool)
-            drv._env_cleared_mask = np.zeros((150, 150), dtype=bool)
-            drv._ensure_live_env_grid = lambda sm: True
-
             leg_info, shifted, old_cleared = drv._classify_leg_context(tap_x, tap_y, smap, loc_fixed=False, near_wall=False)
             self.assertTrue(shifted)
             rf = leg_info["rigid_fit"]
             self.assertIsNotNone(rf)
             self.assertGreaterEqual(rf["other_hits"], 2)
-            old_sides = _side_lengths(old_chair)
-            new_sides = _side_lengths(rf["new_corners"])
-            for os_, ns_ in zip(old_sides, new_sides):
-                self.assertAlmostEqual(ns_, os_, places=6)
-            for exp, got in zip(new_chair, rf["new_corners"]):
-                self.assertLessEqual(math.hypot(exp[0] - got[0], exp[1] - got[1]), 0.03)
-
             drv._apply_furniture_shift(tap_x, tap_y, leg_info, old_cleared)
-            # Old legs > 6 cm from every new corner are marked cleared (255); any overlapping old leg stays protected.
-            live_arr = np.array(Image.open(os.path.join(td, "map_live_plan.pgm")).convert("L"))
-            for ox, oy in old_chair:
-                rr, cc = 149 - int(round(oy / 0.02)), int(round(ox / 0.02))
-                min_new_d = min(math.hypot(ox - nx, oy - ny) for nx, ny in rf["new_corners"])
-                if min_new_d > 0.06:
-                    self.assertTrue(drv._env_leg_cleared_mask[rr, cc])
-                    self.assertEqual(int(live_arr[rr, cc]), 255)
-                else:
-                    self.assertFalse(drv._env_leg_cleared_mask[rr, cc])
-            # All 4 new legs stamped as occupied (0) in map_live_plan.pgm.
-            for nx, ny in rf["new_corners"]:
-                rr, cc = 149 - int(round(ny / 0.02)), int(round(nx / 0.02))
-                self.assertEqual(int(live_arr[rr, cc]), 0)
-            # Session outline cache updated in memory.
-            _, updated_outlines = drv._known_legs_cache
-            for exp, got in zip(rf["new_corners"], updated_outlines[0]["corners"]):
-                self.assertAlmostEqual(exp[0], got[0], places=6)
-                self.assertAlmostEqual(exp[1], got[1], places=6)
-            # No bumper_overhang recorded.
+            self._assert_rigid_live_env_pixels(td, drv, old_chair, rf["new_corners"])
+            self._assert_rigid_sides_and_cache(old_chair, new_chair, rf, drv._known_legs_cache[1])
             ctx = {"loc_fixed_on_tap": False, "near_wall": False, "furniture_shifted": True, "lidar_overshot": True, "on_mapped_wall": False, "front_min": 0.9, "t_front": 0.25}
             drv._maybe_record_overhang_obs(ctx, tap_x, tap_y)
             self.assertEqual(drv._session_overhang_obs, [])
@@ -388,17 +385,14 @@ class BumperContextTests(unittest.TestCase):
             smap = _make_smap(td, leg_rc=(50, 59))
             drv = _StubBumperDriver(smap, pose=(0.95, 0.98, 0.0))
             drv.last_ranges[0] = 1.40
-            # Snag short-circuits before leg classification.
             li, sh, cl = drv._classify_leg_context(1.13, 0.92, smap, loc_fixed=False, near_wall=False, is_snag=True)
-            self.assertFalse(li["near_leg"] or sh or cl)
-            # Stale scan short-circuits before leg classification.
+            self.assertFalse(any((li["near_leg"], sh, cl)))
             drv._scan_too_stale_for_reloc = lambda _g: True
             li, sh, cl = drv._classify_leg_context(1.13, 0.92, smap, loc_fixed=False, near_wall=False, is_snag=False)
-            self.assertFalse(li["near_leg"] or sh or cl)
-            # Stamp expansion excludes points inside robot footprint (< 0.16 m).
+            self.assertFalse(any((li["near_leg"], sh, cl)))
             pts = expand_leg_stamp_points([(1.05, 1.00), (1.40, 1.00)], 0.02, 1.00, 1.00)
             self.assertTrue(all(math.hypot(px - 1.00, py - 1.00) >= 0.16 for px, py in pts))
-            self.assertTrue(len(pts) == 5)
+            self.assertEqual(len(pts), 5)
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

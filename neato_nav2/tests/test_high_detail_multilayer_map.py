@@ -15,6 +15,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from ros_stubs import install_ros_stubs  # noqa: E402
+from scan_fixtures import room_scan  # noqa: E402
 
 install_ros_stubs()
 from driver.remap_2cm_builder import Remap2cmBuilder  # noqa: E402
@@ -36,23 +37,7 @@ def _make_room(h: int, w: int, margin: int = 20):
 
 
 def _room_scan(rx: float, ry: float, rth: float, half_w: float = 2.5, half_h: float = 2.0) -> list:
-    out = [float("inf")] * 360
-    for d in range(360):
-        a = rth + math.radians(d)
-        ca, sa = math.cos(a), math.sin(a)
-        cands = []
-        if ca > 1e-5:
-            cands.append((half_w - rx) / ca)
-        elif ca < -1e-5:
-            cands.append((-half_w - rx) / ca)
-        if sa > 1e-5:
-            cands.append((half_h - ry) / sa)
-        elif sa < -1e-5:
-            cands.append((-half_h - ry) / sa)
-        r = min(cands) if cands else float("inf")
-        if 0.16 <= r <= 4.2:
-            out[d] = r
-    return out
+    return room_scan(rx, ry, rth, half_w=half_w, half_h=half_h, lx=0.0, ly=0.0, max_r=4.2)
 
 
 class HighDetailMultilayerMapTests(unittest.TestCase):

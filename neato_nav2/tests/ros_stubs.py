@@ -75,15 +75,33 @@ def _stub_pkg_group(root_pkg: str, mods: tuple):
         sys.modules.setdefault(mod_name, types.ModuleType(mod_name))
 
 
-def _install_optional_stubs():
-    for root_pkg, mods in (("aiohttp", ("aiohttp", "aiohttp.web")), ("yaml", ("yaml",)), ("paho", ("paho", "paho.mqtt", "paho.mqtt.client"))):
-        _stub_pkg_group(root_pkg, mods)
+def _ensure_aiohttp_attr():
     aiohttp_mod = sys.modules.get("aiohttp")
-    if isinstance(aiohttp_mod, types.ModuleType) and "aiohttp.web" in sys.modules and not hasattr(aiohttp_mod, "web"):
+    if aiohttp_mod is None or "aiohttp.web" not in sys.modules:
+        return
+    if not hasattr(aiohttp_mod, "web"):
         aiohttp_mod.web = sys.modules["aiohttp.web"]
+
+
+def _ensure_paho_attr():
     paho_cli = sys.modules.get("paho.mqtt.client")
     if paho_cli is not None and not hasattr(paho_cli, "Client"):
         paho_cli.Client = object
+
+
+def _install_optional_stubs():
+    for root_pkg, mods in (("aiohttp", ("aiohttp", "aiohttp.web")), ("yaml", ("yaml",)), ("paho", ("paho", "paho.mqtt", "paho.mqtt.client"))):
+        _stub_pkg_group(root_pkg, mods)
+    _ensure_aiohttp_attr()
+    _ensure_paho_attr()
+
+
+def _bind_module_attrs():
+    for mod_name, attrs, value in _ATTR_BINDINGS:
+        mod = sys.modules[mod_name]
+        for attr in attrs:
+            if not hasattr(mod, attr):
+                setattr(mod, attr, value)
 
 
 def install_ros_stubs():
@@ -91,12 +109,7 @@ def install_ros_stubs():
     if APP_DIR not in sys.path:
         sys.path.insert(0, APP_DIR)
     for mod_name in _ROS_MODULES:
-        if mod_name not in sys.modules:
-            sys.modules[mod_name] = types.ModuleType(mod_name)
-    for mod_name, attrs, value in _ATTR_BINDINGS:
-        mod = sys.modules[mod_name]
-        for attr in attrs:
-            if not hasattr(mod, attr):
-                setattr(mod, attr, value)
+        sys.modules.setdefault(mod_name, types.ModuleType(mod_name))
+    _bind_module_attrs()
     _install_optional_stubs()
     return sys.modules["action_msgs.msg"].GoalStatus

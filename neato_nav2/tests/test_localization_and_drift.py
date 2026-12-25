@@ -36,44 +36,42 @@ def _seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) 
     return math.hypot(px - (x1 + t * vx), py - (y1 + t * vy))
 
 
-def _build_asym_room_map() -> dict:
-    h, w, res = 120, 120, 0.05
+def _build_seg_map(h: int, w: int, res: float, segs: tuple, inside_fn) -> dict:
     occ = np.zeros((h, w), dtype=bool)
     free = np.ones((h, w), dtype=bool)
     dist = np.full((h, w), 3.0, dtype=np.float32)
     for r_i in range(h):
         wy = (h - 1 - r_i) * res
         for c_i in range(w):
-            wx = c_i * res
-            d_m = min(_seg_dist(wx, wy, *sg) for sg in _ASYM_ROOM_SEGS)
-            dist[r_i, c_i] = d_m
-            inside = (0.40 < wx < 5.20 and 0.40 < wy < 3.10) or (0.40 < wx < 3.40 and 0.40 < wy < 4.90)
-            if d_m < 0.035:
-                occ[r_i, c_i] = True
-                free[r_i, c_i] = False
-            elif not inside:
-                free[r_i, c_i] = False
+            _fill_map_cell(occ, free, dist, r_i, c_i, c_i * res, wy, segs, inside_fn)
     return {"dist_map": dist, "free": free, "occ": occ, "res": res, "ox": 0.0, "oy": 0.0, "h": h, "w": w}
 
 
-def _build_symmetric_square_map() -> dict:
-    h, w, res = 100, 100, 0.05
+def _fill_map_cell(occ, free, dist, r_i: int, c_i: int, wx: float, wy: float, segs: tuple, inside_fn):
+    d_m = min(_seg_dist(wx, wy, *sg) for sg in segs)
+    dist[r_i, c_i] = d_m
+    if d_m < 0.035:
+        occ[r_i, c_i] = True
+        free[r_i, c_i] = False
+    elif not inside_fn(wx, wy):
+        free[r_i, c_i] = False
+
+
+def _in_asym_room(wx: float, wy: float) -> bool:
+    return (0.40 < wx < 5.20 and 0.40 < wy < 3.10) or (0.40 < wx < 3.40 and 0.40 < wy < 4.90)
+
+
+def _in_square_room(wx: float, wy: float) -> bool:
+    return 0.5 < wx < 4.5 and 0.5 < wy < 4.5
+
+
+def _build_asym_room_map() -> dict:
+    return _build_seg_map(120, 120, 0.05, _ASYM_ROOM_SEGS, _in_asym_room)
+
+
+def _build_symmetric_square_map() -> tuple:
     segs = ((0.5, 0.5, 4.5, 0.5), (4.5, 0.5, 4.5, 4.5), (4.5, 4.5, 0.5, 4.5), (0.5, 4.5, 0.5, 0.5))
-    occ = np.zeros((h, w), dtype=bool)
-    free = np.ones((h, w), dtype=bool)
-    dist = np.full((h, w), 3.0, dtype=np.float32)
-    for r_i in range(h):
-        wy = (h - 1 - r_i) * res
-        for c_i in range(w):
-            wx = c_i * res
-            d_m = min(_seg_dist(wx, wy, *sg) for sg in segs)
-            dist[r_i, c_i] = d_m
-            if d_m < 0.035:
-                occ[r_i, c_i] = True
-                free[r_i, c_i] = False
-            elif not (0.5 < wx < 4.5 and 0.5 < wy < 4.5):
-                free[r_i, c_i] = False
-    return {"dist_map": dist, "free": free, "occ": occ, "res": res, "ox": 0.0, "oy": 0.0, "h": h, "w": w}, segs
+    return _build_seg_map(100, 100, 0.05, segs, _in_square_room), segs
 
 
 def _ray_hit_dist(tx: float, ty: float, dx: float, dy: float, segs) -> float:

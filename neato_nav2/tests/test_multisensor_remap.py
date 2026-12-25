@@ -20,6 +20,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from ros_stubs import install_ros_stubs  # noqa: E402
+from scan_fixtures import rect_ray_dist  # noqa: E402
 
 install_ros_stubs()
 
@@ -87,9 +88,7 @@ class MultiSensorRemapTests(unittest.TestCase):
         out = []
         for d in range(360):
             a = rth + math.radians(d)
-            ca, sa = math.cos(a), math.sin(a)
-            ts = [((3.95 - rx) / ca if ca > 1e-4 else -rx / ca) if abs(ca) > 1e-4 else 99.0, ((3.95 - ry) / sa if sa > 1e-4 else -ry / sa) if abs(sa) > 1e-4 else 99.0]
-            out.append(min(3.5, min(t for t in ts if t > 0.0)))
+            out.append(min(3.5, rect_ray_dist(rx, ry, math.cos(a), math.sin(a), 0.0, 3.95, 0.0, 3.95)))
         return out
 
     def test_remap_2cm_builder_integrates_cardinal_scans_and_persists_ir_features(self):
@@ -231,12 +230,14 @@ class MultiSensorRemapTests(unittest.TestCase):
         self.assertTrue(bool(occ_live[10, 10]))
         self.assertFalse(bool(occ_live[30, 30]))
 
+    @staticmethod
+    def _is_chair_interior_wp(w: dict) -> bool:
+        return w.get("action", "drive") == "drive" and 1.15 <= w["x"] <= 2.15 and 1.25 <= w["y"] <= 2.80
+
     def test_dining_room_chair_leg_grid_not_abandoned(self):
         from coverage_planner import plan_coverage
-
-        # 3.5m x 3.5m room at 5cm/px with 4x3 grid of thin chair legs spaced 0.45m apart.
-        arr = np.full((80, 80), 205, dtype=np.uint8)
-        arr[5:75, 5:75] = 254
+        arr = np.full((80, 80), 254, dtype=np.uint8)
+        arr[:5, :] = arr[-5:, :] = arr[:, :5] = arr[:, -5:] = 205
         for rr in (24, 33, 42, 51):
             for cc in (24, 33, 42):
                 arr[rr, cc] = 0
@@ -249,12 +250,7 @@ class MultiSensorRemapTests(unittest.TestCase):
         zp = plan["zone_plans"][0]
         self.assertGreater(plan["stats"]["cleanable_area_m2"], 8.0)
         self.assertGreater(len(zp["stripe_waypoints"]), 20)
-        # Ensure at least one stripe or leg probe actually enters the chair-leg interior [1.2..2.1, 1.2..2.55].
-        entered = [
-            w for w in zp["stripe_waypoints"]
-            if w.get("action", "drive") == "drive" and 1.15 <= w["x"] <= 2.15 and 1.25 <= w["y"] <= 2.80
-        ]
-        self.assertTrue(len(entered) > 0, "Planner abandoned interior between chair legs")
+        self.assertTrue(any(self._is_chair_interior_wp(w) for w in zp["stripe_waypoints"]), "Planner abandoned interior between chair legs")
 
     def test_battery_glitch_filtered_in_driver_and_mission(self):
         import logging

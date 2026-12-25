@@ -17,7 +17,7 @@ LEGACY_CC_ALLOWLIST = set()
 
 HARD_LINE_CAP = 1000
 TARGET_LINE_CAP = 500
-MAX_CC = 10
+MAX_CC = 5
 TARGET_CC = 5
 
 
@@ -102,7 +102,7 @@ class CodeQualityGateTests(unittest.TestCase):
             bad = _find_cc_violations(full)
             if bad:
                 violations.append(f"{rel}: {', '.join(bad)}")
-        self.assertEqual(violations, [], "Complexity violations (must be <= 10; target <= 5):\n" + "\n".join(violations))
+        self.assertEqual(violations, [], "Complexity violations (must be <= 5):\n" + "\n".join(violations))
 
     def test_no_version_assertions_in_tests(self):
         violations = [f"{rel}:{hit}" for rel, full in _iter_python_files() if _is_checked_test_file(rel, full) for hit in _find_version_assertions(full)]

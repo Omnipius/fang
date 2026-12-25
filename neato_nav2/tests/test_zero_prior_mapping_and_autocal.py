@@ -18,6 +18,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from ros_stubs import install_ros_stubs  # noqa: E402
+from scan_fixtures import box_scan as _box_scan  # noqa: E402
 
 install_ros_stubs()
 from driver.auto_calibrator import (  # noqa: E402
@@ -55,26 +56,6 @@ def _make_rotated_room(angle_deg: float, h: int = 240, w: int = 240, res: float 
     raw[border] = 0
     visited[(np.abs(rx) <= 15.0) & (np.abs(ry) <= 10.0)] = True
     return raw, visited, res
-
-
-def _box_scan(dist_front: float = 0.90, dist_back: float = 1.10, dist_left: float = 1.00, dist_right: float = 0.80, yaw_off: float = 0.0) -> list:
-    ranges = [float("inf")] * 360
-    for d in range(360):
-        a = math.radians(d) + yaw_off
-        ca, sa = math.cos(a), math.sin(a)
-        cands = []
-        if ca > 1e-4:
-            cands.append(dist_front / ca)
-        elif ca < -1e-4:
-            cands.append(-dist_back / ca)
-        if sa > 1e-4:
-            cands.append(dist_left / sa)
-        elif sa < -1e-4:
-            cands.append(-dist_right / sa)
-        r = min(cands) if cands else float("inf")
-        if 0.16 <= r <= 5.0:
-            ranges[d] = r
-    return ranges
 
 
 class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):

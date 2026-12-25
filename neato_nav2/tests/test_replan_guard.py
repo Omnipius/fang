@@ -227,6 +227,11 @@ class TestReplanGuardV2(unittest.TestCase):
         runner._run_zone_stripes(rs, {"zone_id": "z0", "zone_name": "Living", "polygon": []}, 0, fl)
         self.assertEqual(order, ["recharge"])
 
+    @staticmethod
+    def _record_blocked_at_x(seen: list, wps: list, target_x: float):
+        seen.append([w["x"] for w in wps])
+        return next((w for w in wps if abs(w["x"] - target_x) < 0.01), None)
+
     def test_stripe_lookahead_boundary_target_attribution_and_cumulative_splice_bound(self):
         runner = _make_runner()
         stripes = [
@@ -238,23 +243,13 @@ class TestReplanGuardV2(unittest.TestCase):
         ]
         rs = {"zone_plans": [{"_planned_env_ver": 0}], "planned_env_ver": 0, "tracker": None, "step_done": 0, "total_steps": 5}
         g = ReplanGuard("stripe", plan_env_ver=0)
-        sctx = {"idx": 0, "guard": g}
         seen = []
-
-        def fake_blocked(wps, clearance_m=0.18):
-            seen.append([w["x"] for w in wps])
-            return next((w for w in wps if abs(w["x"] - 2.0) < 0.01), None)
-
-        runner._first_blocked_wp = fake_blocked
+        runner._first_blocked_wp = lambda wps, clearance_m=0.18: self._record_blocked_at_x(seen, wps, 2.0)
         runner._maybe_replan_stripes_live = lambda *_a, filter_floops_fn=None, **_k: (stripes[1:], [], 5)
-        res = runner._maybe_stripe_replan(rs, sctx, stripes, "z0", "Living", 0, [], {"live_env_version": 5, "amcl": [0.0, 1.0, 0.0]})
+        res = runner._maybe_stripe_replan(rs, {"idx": 0, "guard": g}, stripes, "z0", "Living", 0, [], {"live_env_version": 5, "amcl": [0.0, 1.0, 0.0]})
         self.assertIsNotNone(res)
-        # Lookahead stopped before transit_stripe/run_id=2!
         self.assertEqual(seen[0], [0.0, 1.0, 2.0])
-        # target_xy was attributed to the actual blocked wp (2.0, 1.0), not (0.0, 1.0).
         self.assertEqual(g._blocked_target_recs[0]["xy"], (2.0, 1.0))
-
-        # Cumulative edge splice growth bound rejects oversized ring.
         ring = [{"x": float(i), "y": 0.0, "phase": "edge", "action": "drive"} for i in range(6)]
         runner._replan_single_zone = lambda _z, _xy: {"edge_waypoints": ring}
         runner._splice_anchor_xy = lambda *_a, **_k: (1.0, 0.0)

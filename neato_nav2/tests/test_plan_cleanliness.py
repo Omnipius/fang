@@ -212,29 +212,27 @@ class PlanCleanlinessTests(unittest.TestCase):
         self.assertLess(sub["u_turns"], whole["u_turns"])
         self.assertGreaterEqual(sub["covered_cells"], 0.96 * whole["covered_cells"])
 
-    def test_leg_diversion_bridges_isolated_leg_not_solid_wall(self):
-        res = 0.02
-        h, w = 80, 240
-        safe_walls = np.zeros((h, w), dtype=bool)
-        safe_walls[10:70, 10:230] = True
-        leg_blocked = np.zeros((h, w), dtype=bool)
-        leg_blocked[32:48, 114:126] = True  # isolated leg blocking center lane
-        safe_nav = safe_walls & (~leg_blocked)
-        poly = [[0.2, 0.2], [4.6, 0.2], [4.6, 1.4], [0.2, 1.4]]
-
-        bridged = _choose_min_turn_stripes(safe_nav, safe_nav, poly, 12, (40, 20), res, 0.0, 0.0, h, leg_blocked=leg_blocked, safe_walls=safe_walls)
-        self.assertTrue(any(len(run) >= 3 for run in bridged["runs"]), "Expected polyline diversion around isolated leg")
-        for run in bridged["runs"]:
+    def _assert_runs_clear(self, runs: list, safe_nav: np.ndarray):
+        for run in runs:
             for pr, pc in run:
                 self.assertTrue(bool(safe_nav[int(round(pr)), int(round(pc))]))
             for a_pt, b_pt in zip(run[:-1], run[1:]):
                 self.assertTrue(_line_clear_on_mask(safe_nav, a_pt, b_pt), f"Segment clipped leg_blocked: {a_pt}->{b_pt}")
 
-        # Solid wall across the corridor must NOT be bridged as a leg diversion.
+    def test_leg_diversion_bridges_isolated_leg_not_solid_wall(self):
+        res, h, w = 0.02, 80, 240
+        safe_walls = np.zeros((h, w), dtype=bool)
+        safe_walls[10:70, 10:230] = True
+        leg_blocked = np.zeros((h, w), dtype=bool)
+        leg_blocked[32:48, 114:126] = True
+        safe_nav = safe_walls & (~leg_blocked)
+        poly = [[0.2, 0.2], [4.6, 0.2], [4.6, 1.4], [0.2, 1.4]]
+        bridged = _choose_min_turn_stripes(safe_nav, safe_nav, poly, 12, (40, 20), res, 0.0, 0.0, h, leg_blocked=leg_blocked, safe_walls=safe_walls)
+        self.assertTrue(any(len(run) >= 3 for run in bridged["runs"]), "Expected polyline diversion around isolated leg")
+        self._assert_runs_clear(bridged["runs"], safe_nav)
         solid_walls = safe_walls.copy()
         solid_walls[:, 114:126] = False
-        solid_nav = solid_walls.copy()
-        blocked = _choose_min_turn_stripes(solid_nav, solid_nav, poly, 12, (40, 20), res, 0.0, 0.0, h, leg_blocked=leg_blocked, safe_walls=solid_walls)
+        blocked = _choose_min_turn_stripes(solid_walls.copy(), solid_walls.copy(), poly, 12, (40, 20), res, 0.0, 0.0, h, leg_blocked=leg_blocked, safe_walls=solid_walls)
         self.assertTrue(all(len(run) == 2 for run in blocked["runs"]), "Must not bridge across solid divider/wall")
 
     def test_held_karp_parity_lane_spacing_structural_mask_and_leg_fallback(self):

@@ -31,6 +31,13 @@ from test_bumper_context import _make_smap, _rigid_transform, _simulate_leg_scan
 
 
 class FurniturePoseFitTests(unittest.TestCase):
+    @staticmethod
+    def _blind_out_pts(ranges: list, rx: float, ry: float, rth: float, pts: tuple):
+        for c_pt in pts:
+            ang = int(round(math.degrees(math.atan2(c_pt[1] - ry, c_pt[0] - rx) - rth)))
+            for off in range(-4, 5):
+                ranges[(ang + off) % 360] = 0.12
+
     def test_rigid_4leg_requires_two_hits_when_old_pivot_not_cleared(self):
         td = tempfile.mkdtemp(prefix="fpf_4leg_")
         try:
@@ -39,19 +46,11 @@ class FurniturePoseFitTests(unittest.TestCase):
             new_chair = _rigid_transform(old_chair, dx=0.12, dy=-0.05, deg=15.0)
             outlines = [{"kind": "rect4", "corners": [list(p) for p in old_chair]}]
             rx, ry, rth = 0.90, 1.20, 0.0
-            # Only 1 other leg hit (corner 1); blind-out old pivot & remaining 2 corners (<0.16 m = no hit, no clear).
             ranges = _simulate_leg_scan(rx, ry, rth, [new_chair[1]], default_r=3.0, cone_deg=1)
-            for c_pt in (old_chair[0], new_chair[2], new_chair[3]):
-                ang = int(round(math.degrees(math.atan2(c_pt[1] - ry, c_pt[0] - rx) - rth)))
-                for off in range(-4, 5):
-                    ranges[(ang + off) % 360] = 0.12
+            self._blind_out_pts(ranges, rx, ry, rth, (old_chair[0], new_chair[2], new_chair[3]))
             self.assertIsNone(fit_rigid_furniture_pose(new_chair[0][0], new_chair[0][1], outlines, rx, ry, rth, 0.0, 0.0, ranges, smap["dist_map"], smap))
-            # Leave old pivot ray-cleared -> other_hits == 1 with old_pivot_clr is accepted.
             ranges_clr = _simulate_leg_scan(rx, ry, rth, [new_chair[1]], default_r=3.0, cone_deg=1)
-            for c_pt in (new_chair[2], new_chair[3]):
-                ang = int(round(math.degrees(math.atan2(c_pt[1] - ry, c_pt[0] - rx) - rth)))
-                for off in range(-4, 5):
-                    ranges_clr[(ang + off) % 360] = 0.12
+            self._blind_out_pts(ranges_clr, rx, ry, rth, (new_chair[2], new_chair[3]))
             rf = fit_rigid_furniture_pose(new_chair[0][0], new_chair[0][1], outlines, rx, ry, rth, 0.0, 0.0, ranges_clr, smap["dist_map"], smap)
             self.assertIsNotNone(rf)
             self.assertEqual(rf["other_hits"], 1)

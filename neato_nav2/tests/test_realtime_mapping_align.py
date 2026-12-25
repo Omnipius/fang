@@ -16,6 +16,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from ros_stubs import install_ros_stubs  # noqa: E402
+from scan_fixtures import room_scan as _room_scan, skewed_room_scan as _skewed_room_scan  # noqa: E402
 
 install_ros_stubs()
 from driver.frame_parser import FrameParserMixin  # noqa: E402
@@ -23,54 +24,6 @@ from driver.odometry_tf import OdometryTfMixin  # noqa: E402
 from driver.remap_2cm_builder import Remap2cmBuilder  # noqa: E402
 from driver.slam_2cm_feed import feed_zero_prior_2cm_scan  # noqa: E402
 from driver.slam_realtime import RealtimeMappingTracker, deskew_scan_points  # noqa: E402
-
-
-def _room_scan(rx: float, ry: float, rth: float, half_w: float = 2.0, half_h: float = 1.6, lx: float = -0.0929, ly: float = -0.0007) -> list:
-    ca, sa = math.cos(rth), math.sin(rth)
-    tx, ty = rx + ca * lx - sa * ly, ry + sa * lx + ca * ly
-    ranges = [float("inf")] * 360
-    for deg in range(360):
-        a = rth + math.radians(deg)
-        dx, dy = math.cos(a), math.sin(a)
-        cands = []
-        if dx > 1e-4:
-            cands.append((half_w - tx) / dx)
-        elif dx < -1e-4:
-            cands.append((-half_w - tx) / dx)
-        if dy > 1e-4:
-            cands.append((half_h - ty) / dy)
-        elif dy < -1e-4:
-            cands.append((-half_h - ty) / dy)
-        r = min(cands) if cands else float("inf")
-        if 0.16 <= r <= 5.0:
-            ranges[deg] = r
-    return ranges
-
-
-def _skewed_room_scan(rx: float, ry: float, rth: float, vth: float, lds_hz: float = 5.0, lds_is_cw: bool = False) -> list:
-    """Synthesize a scan where each ray was fired at the rotating turret pose."""
-    dir_sign = -1.0 if lds_is_cw else 1.0
-    ranges = [float("inf")] * 360
-    for deg in range(360):
-        dt = dir_sign * ((deg - 180.0) / 360.0) / lds_hz
-        a_pose = rth + vth * dt
-        ca, sa = math.cos(a_pose), math.sin(a_pose)
-        tx, ty = rx + ca * (-0.0929) - sa * (-0.0007), ry + sa * (-0.0929) + ca * (-0.0007)
-        a_ray = a_pose + math.radians(deg)
-        dx, dy = math.cos(a_ray), math.sin(a_ray)
-        cands = []
-        if dx > 1e-4:
-            cands.append((2.0 - tx) / dx)
-        elif dx < -1e-4:
-            cands.append((-2.0 - tx) / dx)
-        if dy > 1e-4:
-            cands.append((1.6 - ty) / dy)
-        elif dy < -1e-4:
-            cands.append((-1.6 - ty) / dy)
-        r = min(cands) if cands else float("inf")
-        if 0.16 <= r <= 5.0:
-            ranges[deg] = r
-    return ranges
 
 
 class RealtimeMappingAlignTests(unittest.TestCase):

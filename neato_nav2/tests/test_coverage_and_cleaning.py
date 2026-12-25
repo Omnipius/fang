@@ -21,12 +21,16 @@ import mqtt_bridge  # noqa: E402
 import web_status  # noqa: E402
 
 
+def _rect_perimeter_pts() -> list:
+    south = [(round(0.1 * i, 3), 0.0) for i in range(17)]
+    east = [(1.6, round(0.1 * i, 3)) for i in range(1, 23)]
+    north = [(round(1.6 - 0.1 * i, 3), 2.2) for i in range(1, 17)]
+    west = [(0.0, round(2.2 - 0.2 * i, 3)) for i in range(1, 12)]
+    return south + east + north + west
+
+
 def _make_rect_ring() -> list:
-    pts = [(round(0.1 * i, 3), 0.0) for i in range(17)]
-    pts += [(1.6, round(0.1 * i, 3)) for i in range(1, 23)]
-    pts += [(round(1.6 - 0.1 * i, 3), 2.2) for i in range(1, 17)]
-    pts += [(0.0, round(2.2 - 0.2 * i, 3)) for i in range(1, 12)]
-    ring = [{"x": x, "y": y, "phase": "edge", "action": "drive"} for x, y in pts]
+    ring = [{"x": x, "y": y, "phase": "edge", "action": "drive"} for x, y in _rect_perimeter_pts()]
     ring.append(dict(ring[0]))
     return ring
 
@@ -129,27 +133,27 @@ class CoverageAndCleaningTests(unittest.TestCase):
             ("multi", None, True, True, True),
         ])
 
+    @staticmethod
+    def _row_first_free_cols(cleaned: np.ndarray, r0: int, r1: int) -> list:
+        return [int(np.argmax(cleaned[r, :] >= 230)) for r in range(r0, r1)]
+
+    @staticmethod
+    def _col_last_free_rows(cleaned: np.ndarray, c0: int, c1: int) -> list:
+        return [int(np.where(cleaned[15:68, c] >= 230)[0][-1]) + 15 for c in range(c0, c1)]
+
     def test_map_cleaner_preserves_kitchen_appliance_bumpins(self):
-        # Synthetic kitchen: outer room with left-wall range bump-in (15 cm / 3 cells)
-        # and south-wall refrigerator bump-in (10 cm / 2 cells).
         h, w, res = 80, 100, 0.05
         raw = np.full((h, w), 205, dtype=np.uint8)
         raw[10:65, 15:85] = 254
-        # Outer walls
-        raw[9, 14:86] = raw[65, 14:86] = 0
-        raw[9:66, 14] = raw[9:66, 85] = 0
-        # Left-wall range bump-in (protrudes +3 cells east along rows 20..32)
+        raw[9, 14:86] = raw[65, 14:86] = raw[9:66, 14] = raw[9:66, 85] = 0
         raw[20:32, 15:18] = 0
-        # South-wall refrigerator bump-in (protrudes +2 cells north along cols 30..46)
         raw[63:65, 30:46] = 0
         cleaned, _ = map_cleaner.clean_occupancy_map(raw, resolution=res)
-        # Verify range bump-in east face is further east than adjacent cabinet wall
-        cab_left = [c for r in range(38, 52) for c in (int(np.argmax(cleaned[r, :] >= 230)),)]
-        rng_left = [c for r in range(22, 30) for c in (int(np.argmax(cleaned[r, :] >= 230)),)]
+        cab_left = self._row_first_free_cols(cleaned, 38, 52)
+        rng_left = self._row_first_free_cols(cleaned, 22, 30)
         self.assertGreaterEqual(min(rng_left) - max(cab_left), 2, (rng_left, cab_left))
-        # Verify refrigerator bump-in north face is further north (smaller row index) than south cabinet wall
-        frg_rows = [int(np.where(cleaned[15:68, c] >= 230)[0][-1]) + 15 for c in range(32, 44)]
-        cab_rows = [int(np.where(cleaned[15:68, c] >= 230)[0][-1]) + 15 for c in range(54, 72)]
+        frg_rows = self._col_last_free_rows(cleaned, 32, 44)
+        cab_rows = self._col_last_free_rows(cleaned, 54, 72)
         self.assertLessEqual(max(frg_rows), min(cab_rows) - 1, (frg_rows, cab_rows))
 
 

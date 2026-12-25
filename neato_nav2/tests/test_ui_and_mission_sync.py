@@ -25,9 +25,13 @@ import neato_driver  # noqa: E402
 import web_status  # noqa: E402
 
 
+def _segs_by_type(segs: list, seg_type: str) -> list:
+    return [s for s in segs if s[2] == seg_type]
+
+
 def _segs_for(preview: dict, zone_id: str, seg_type: str = None) -> list:
     out = [s for s in preview["segments"] if s[3] == zone_id]
-    return [s for s in out if s[2] == seg_type] if seg_type is not None else out
+    return out if seg_type is None else _segs_by_type(out, seg_type)
 
 
 def _make_catchup_map(tmp: str):
@@ -47,26 +51,33 @@ def _make_catchup_map(tmp: str):
 
 
 class UiAndMissionSyncTests(unittest.TestCase):
+    @staticmethod
+    def _is_furn_seg(seg) -> bool:
+        return str(seg[2]).startswith("furniture") or seg[2] == "transit_furniture"
+
+    @staticmethod
+    def _build_indexed_plan(tmp: str) -> dict:
+        arr = np.full((100, 100), 254, dtype=np.uint8)
+        arr[0, :] = arr[-1, :] = arr[:, 0] = arr[:, -1] = 0
+        arr[40:58, 40:58] = 0
+        map_pgm = os.path.join(tmp, "m.pgm")
+        Image.fromarray(arr, mode="L").save(map_pgm, format="PPM")
+        zones = [{"id": "z1", "name": "Z1", "polygon": [[0.05, 0.05], [4.95, 0.05], [4.95, 4.95], [0.05, 4.95]]}]
+        return coverage_planner.plan_coverage(zones, {"resolution": 0.05, "origin": [0.0, 0.0, 0.0]}, map_pgm=map_pgm, keepout_pgm="", display_pgm="", live_env_pgm="", start_xy=(0.5, 0.5))
+
+    @staticmethod
+    def _stripe_segs(segments: list) -> list:
+        return [sg for sg in segments if sg[2] in ("stripe", "transit_stripe")]
+
     def test_planner_emits_indexed_uturn_and_furniture_segments(self):
         tmp = tempfile.mkdtemp()
         try:
-            arr = np.full((100, 100), 254, dtype=np.uint8)
-            arr[0, :] = arr[-1, :] = arr[:, 0] = arr[:, -1] = 0
-            arr[40:58, 40:58] = 0
-            map_pgm = os.path.join(tmp, "m.pgm")
-            Image.fromarray(arr, mode="L").save(map_pgm, format="PPM")
-            zones = [{"id": "z1", "name": "Z1", "polygon": [[0.05, 0.05], [4.95, 0.05], [4.95, 4.95], [0.05, 4.95]]}]
-            plan = coverage_planner.plan_coverage(
-                zones, {"resolution": 0.05, "origin": [0.0, 0.0, 0.0]},
-                map_pgm=map_pgm, keepout_pgm="", display_pgm="", live_env_pgm="", start_xy=(0.5, 0.5),
-            )
-            stripe_segs = [sg for sg in plan["segments"] if sg[2] in ("stripe", "transit_stripe")]
-            self.assertTrue(stripe_segs)
-            self.assertTrue(all(int(sg[4]) >= 0 for sg in stripe_segs), stripe_segs[:5])
+            plan = self._build_indexed_plan(tmp)
+            stripe_segs = self._stripe_segs(plan["segments"])
             sw_len = len(plan["zone_plans"][0]["stripe_waypoints"])
-            self.assertTrue(all(int(sg[4]) < sw_len for sg in stripe_segs))
-            furn_segs = [sg for sg in plan["segments"] if str(sg[2]).startswith("furniture") or sg[2] == "transit_furniture"]
-            self.assertTrue(furn_segs, {sg[2] for sg in plan["segments"]})
+            self.assertTrue(stripe_segs)
+            self.assertTrue(all(0 <= int(sg[4]) < sw_len for sg in stripe_segs), stripe_segs[:5])
+            self.assertTrue(any(self._is_furn_seg(sg) for sg in plan["segments"]), {sg[2] for sg in plan["segments"]})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

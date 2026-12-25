@@ -19,18 +19,21 @@ install_ros_stubs()
 import neato_driver  # noqa: E402
 
 
+def _first_sent_val(lines: list, prefix: str, parse_fn):
+    vals = [parse_fn(s.split()[1]) for s in lines if s.startswith(prefix)]
+    return vals[0] if vals else 0
+
+
 def _measure_bumper_reaction(mask: int, lead_bit: int = 0, diff_ms=None) -> tuple:
     d = make_behavior_driver()
     d.amcl_pose = [0.50, 0.50, 0.0]
-    d.last_bump_event_mask = mask
-    d.last_bump_lead_bit = lead_bit
-    d.last_bump_diff_ms = diff_ms
+    d.last_bump_event_mask, d.last_bump_lead_bit, d.last_bump_diff_ms = mask, lead_bit, diff_ms
     with FakeClock():
         d._handle_bumper_tap(2.20, 0.50, 0.0, (0.50, 0.50), True, 1, False, lambda: False)
-    mv = [abs(int(s.split()[1])) for s in d._sent_lines if s.startswith("#MOVE -")]
-    rt = [abs(math.degrees(float(s.split()[1]))) for s in d._sent_lines if s.startswith("#ROTATE_REL")]
+    mv = _first_sent_val(d._sent_lines, "#MOVE -", lambda s: abs(int(s)))
+    rt = float(_first_sent_val(d._sent_lines, "#ROTATE_REL", lambda s: abs(math.degrees(float(s)))))
     headon = any("BUMPER_HEADON" in m for _, m in d._logger.msgs)
-    return (mv[0] if mv else 0, rt[0] if rt else 0.0, headon)
+    return (mv, rt, headon)
 
 
 class BumperAndObstacleStampingTests(unittest.TestCase):
@@ -124,11 +127,13 @@ class BumperAndObstacleStampingTests(unittest.TestCase):
         self.assertTrue(moves, drv._sent_lines)
         self.assertLessEqual(abs(float(moves[0].split()[1])), 120.0, moves)
 
+    @staticmethod
+    def _has_confirmed(recorded: list) -> bool:
+        return any(c for _, c in recorded)
+
     def test_mid_segment_close_front_obstacle_confirms_on_second_tap_and_detours(self):
         drv = make_behavior_driver()
-        drv.amcl_pose = [4.10, 19.24, math.pi]
-        drv.last_bump_event_mask = 2
-        drv.last_ranges = [1.5] * 360
+        drv.amcl_pose, drv.last_bump_event_mask, drv.last_ranges = [4.10, 19.24, math.pi], 2, [1.5] * 360
         for dg in range(-18, 19):
             drv.last_ranges[dg % 360] = 0.25
         recorded, planned, striped = [], [], []
@@ -138,15 +143,14 @@ class BumperAndObstacleStampingTests(unittest.TestCase):
         st1, _, _ = drv._handle_bumper_tap(3.57, 19.29, math.pi, (4.31, 19.25), True, 1, False, lambda: False)
         self.assertIsNone(st1)
         self.assertEqual(len(drv._recent_tap_log), 1)
-        self.assertFalse(any(c for _, c in recorded))
+        self.assertFalse(self._has_confirmed(recorded))
         striped.clear()
         st2, pts2, ideal2 = drv._handle_bumper_tap(3.57, 19.29, math.pi, (4.31, 19.25), True, 2, False, lambda: False)
         self.assertIsNone(st2)
         self.assertFalse(ideal2)
-        self.assertTrue(any(c for _, c in recorded), recorded)
+        self.assertTrue(self._has_confirmed(recorded), recorded)
         self.assertTrue(planned)
-        self.assertEqual(len(striped), 0)
-        self.assertEqual(len(pts2), 3)
+        self.assertEqual((len(striped), len(pts2)), (0, 3))
 
     def test_third_consecutive_collision_forces_nav2_detour_after_escape(self):
         drv = make_behavior_driver()
