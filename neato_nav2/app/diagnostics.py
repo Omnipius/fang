@@ -21,8 +21,9 @@ from motion_metrics import (  # noqa: F401
 class DiagnosticsStore:
     """Persists latched fault snapshots and historical run flight logs."""
 
-    def __init__(self, base_dir: str = "/data/diagnostics"):
-        self.base_dir = base_dir
+    def __init__(self, base_dir: str = None):
+        from web.paths import get_data_dir
+        self.base_dir = base_dir or os.path.join(get_data_dir(), "diagnostics")
         self.runs_dir = os.path.join(base_dir, "runs")
         self.fault_path = os.path.join(base_dir, "last_fault.json")
         self.lock = threading.Lock()

@@ -14,8 +14,9 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from room_partition import ROOM_PALETTE, migrate_legacy_dividers, partition_rooms_data
+from web.paths import active_paths
 
-DEFAULT_ZONES_PATH = "/data/zones.json"
+DEFAULT_ZONES_PATH = active_paths()["zones_json"]
 
 DEFAULT_CLEANING_ZONES = []
 

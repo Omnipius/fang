@@ -24,8 +24,10 @@ from map_furniture_recog_helpers import (
 from map_leg_cleanup import _comp_centroid, _extract_components_8conn, _is_preserved_bar
 from map_polish import _bfs_4_pts, _dilate_4, _load_json_cached
 
-FURNITURE_OUTLINES_JSON = "/homeassistant/neato_nav2/furniture_outlines.json"
-_OUTLINE_CACHE_PATHS = ("/data/maps/furniture_outlines.json", FURNITURE_OUTLINES_JSON)
+from web.paths import active_paths as _active_paths, get_ha_mirror_dir as _get_ha_mirror_dir
+
+FURNITURE_OUTLINES_JSON = os.path.join(_get_ha_mirror_dir(), "furniture_outlines.json") if _get_ha_mirror_dir() else _active_paths()["furniture_outlines_json"]
+_OUTLINE_CACHE_PATHS = (_active_paths()["furniture_outlines_json"], FURNITURE_OUTLINES_JSON)
 
 
 def _extract_leg_nodes(legs_mask: np.ndarray, nav_free: np.ndarray, res: float, close_occ=None) -> tuple:

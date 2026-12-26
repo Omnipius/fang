@@ -68,3 +68,12 @@ configuration:
   lds_max_range_m:
     name: LIDAR Max Range (m)
     description: Maximum valid LIDAR range accepted by the bridge, driver, and Nav2 costmap.
+  terrain_tilt_thresh_deg:
+    name: Terrain Tilt Threshold (deg)
+    description: Minimum sustained pitch/roll tilt before hazard recovery triggers (raise for thick rugs or thresholds).
+  cliff_sensor_mm:
+    name: Cliff Sensor Threshold (mm)
+    description: Drop-sensor distance threshold triggering brake/retract and cliff exclusion stamping.
+  timezone:
+    name: Timezone
+    description: IANA timezone name (e.g., America/Los_Angeles or UTC) used for local timestamps.

@@ -110,6 +110,7 @@ class NeatoDriver(
     def _init_params(self):
         self.robot_host = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
         self.robot_port = int(os.environ.get("NEATO_PORT", "9100"))
+        self.driver_port = int(os.environ.get("NEATO_DRIVER_PORT", "8098"))
         self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
         raw_sw = os.environ.get("NEATO_BRIDGE_SWITCH")
         self.bridge_switch_entity = ("switch.neato_vacuum_nav2_bridge" if raw_sw is None else raw_sw).strip()
@@ -117,6 +118,8 @@ class NeatoDriver(
         self.max_angular_vel = max(0.20, min(2.00, float(os.environ.get("NEATO_MAX_ANG", "0.75"))))
         self.lds_min_range_m = max(0.05, min(0.50, float(os.environ.get("NEATO_LDS_MIN_RANGE_M", "0.16"))))
         self.lds_max_range_m = max(1.5, min(15.0, float(os.environ.get("NEATO_LDS_MAX_RANGE_M", "5.05"))))
+        self.terrain_tilt_thresh_deg = max(2.0, min(12.0, float(os.environ.get("NEATO_TERRAIN_TILT_DEG", "3.5"))))
+        self.cliff_sensor_mm = max(30.0, min(300.0, float(os.environ.get("NEATO_CLIFF_THRESH_MM", "80.0"))))
         self.suction_preset = os.environ.get("NEATO_SUCTION_PRESET", "normal").strip().lower() or "normal"
         self.side_brush_enabled = os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
         self.bridge_caps = {"gen": 3, "proto": 1, "tap": False, "accel": True, "analog": True, "wall": True, "side_brush": False, "roam": False}
@@ -158,9 +161,11 @@ class NeatoDriver(
         except (TypeError, ValueError):
             pass
 
-    def _apply_saved_dock_calibration(self, cal_path: str = "/data/dock_calibration.json"):
+    def _apply_saved_dock_calibration(self, cal_path: str = None):
         from driver.map_persistence import load_dock_calibration
-        cal = load_dock_calibration(cal_path)
+        from web.paths import active_paths
+        path = cal_path or active_paths()["dock_cal_json"]
+        cal = load_dock_calibration(path)
         if cal:
             self._apply_saved_dock_wall(cal)
             self._apply_saved_dock_staging(cal)
@@ -306,7 +311,7 @@ class NeatoDriver(
         self.create_timer(0.5, self.tf_sync_and_idle_tick, callback_group=self.cb_group)
         threading.Thread(target=self._chamfer_guard_loop, daemon=True).start()
         threading.Thread(target=self._keepalive_loop, daemon=True).start()
-        self.start_internal_http(8098)
+        self.start_internal_http(int(getattr(self, "driver_port", 8098)))
 
 
 def main():

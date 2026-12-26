@@ -73,13 +73,32 @@ def _replace_yaml_scalar(text: str, key: str, value_str: str) -> str:
     return pat.sub(lambda m: f"{m.group(1)}{value_str}", text)
 
 
-def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float) -> str:
+def _replace_section_yaml_filename(text: str, section: str, yaml_path: str) -> str:
+    pat = re.compile(rf"(^{re.escape(section)}:.*?^\s*yaml_filename:\s*)([^\n]*)", re.MULTILINE | re.DOTALL)
+    return pat.sub(lambda m: f'{m.group(1)}"{yaml_path}"', text, count=1)
+
+
+def _apply_map_path_overrides(text: str, map_paths: dict) -> str:
+    out = text
+    for sec, key in (
+        ("map_server", "map_yaml"),
+        ("lidar_map_server", "map_lidar_yaml"),
+        ("filter_mask_server", "keepout_yaml"),
+    ):
+        val = map_paths.get(key)
+        if val:
+            out = _replace_section_yaml_filename(out, sec, val)
+    return out
+
+
+def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float, map_paths: dict = None) -> str:
     fp_str = json.dumps(build_footprint_polygon(kin))
     out = _replace_yaml_scalar(text, "footprint", f'"{fp_str}"')
     out = _replace_yaml_scalar(out, "laser_min_range", f"{lds_min_m:.2f}")
     out = _replace_yaml_scalar(out, "laser_max_range", f"{lds_max_m:.2f}")
     out = _replace_yaml_scalar(out, "raytrace_min_range", f"{lds_min_m:.2f}")
-    return _replace_yaml_scalar(out, "obstacle_min_range", f"{lds_min_m:.2f}")
+    out = _replace_yaml_scalar(out, "obstacle_min_range", f"{lds_min_m:.2f}")
+    return _apply_map_path_overrides(out, map_paths) if map_paths else out
 
 
 def _resolve_lds_bounds(lds_min_m, lds_max_m) -> tuple:
@@ -93,14 +112,22 @@ def _default_runtime_params_path() -> str:
     return os.path.join(data_dir, "nav2_params_runtime.yaml")
 
 
+def _active_map_paths_if_present(map_paths):
+    if map_paths is not None:
+        return map_paths
+    from web.paths import active_paths, has_floors_index
+    return active_paths() if has_floors_index() else None
+
+
 def write_runtime_nav2_params(
     base_path: str,
     out_path: str = None,
     kin: dict = None,
     lds_min_m: float = None,
     lds_max_m: float = None,
+    map_paths: dict = None,
 ) -> str:
-    """Write a runtime Nav2 params YAML with dynamic footprint and LIDAR ranges."""
+    """Write a runtime Nav2 params YAML with dynamic footprint, LIDAR ranges, and floor map paths."""
     if not os.path.isfile(base_path):
         return base_path
     k = load_kinematics() if kin is None else kin
@@ -108,7 +135,7 @@ def write_runtime_nav2_params(
     target = out_path or _default_runtime_params_path()
     with open(base_path, "r", encoding="utf-8") as f:
         text = f.read()
-    updated = _apply_nav2_overrides(text, k, r_min, r_max)
+    updated = _apply_nav2_overrides(text, k, r_min, r_max, map_paths=_active_map_paths_if_present(map_paths))
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
     with open(target, "w", encoding="utf-8", newline="\n") as f:
         f.write(updated)

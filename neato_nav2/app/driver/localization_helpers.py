@@ -84,18 +84,18 @@ def _tilt_motion_hit(cum_dpos: float, cum_dyaw: float, abs_vth: float) -> bool:
     return cum_dpos >= 0.06 or (abs_vth < 0.06 and cum_dyaw >= 10.0)
 
 
-def _sustained_tilt_hit(n_win: int, span_s: float, cum_dpos: float, cum_dyaw: float, tilt_deg: float, abs_vth: float, converging: bool) -> bool:
-    if tilt_deg < 3.5 or converging:
+def _sustained_tilt_hit(n_win: int, span_s: float, cum_dpos: float, cum_dyaw: float, tilt_deg: float, abs_vth: float, converging: bool, tilt_thresh_deg: float = 3.5) -> bool:
+    if tilt_deg < tilt_thresh_deg or converging:
         return False
     return _sustained_window_ready(n_win, span_s, 2, 0.30) and _tilt_motion_hit(cum_dpos, cum_dyaw, abs_vth)
 
 
-def _sustained_hazard_reason(win: list, tilt_deg: float, abs_vth: float) -> str:
+def _sustained_hazard_reason(win: list, tilt_deg: float, abs_vth: float, tilt_thresh_deg: float = 3.5) -> str:
     n_win, span_s, cum_dpos, cum_dyaw = _slip_window_stats(win)
     conv = _is_converging_dpos(win)
     if _sustained_slip_hit(n_win, span_s, cum_dpos, cum_dyaw, abs_vth, conv):
         return f"sustained_slip n={n_win} span={span_s:.2f}s cum_dpos={cum_dpos:.3f}m cum_dyaw={cum_dyaw:.1f}deg"
-    if _sustained_tilt_hit(n_win, span_s, cum_dpos, cum_dyaw, tilt_deg, abs_vth, conv):
+    if _sustained_tilt_hit(n_win, span_s, cum_dpos, cum_dyaw, tilt_deg, abs_vth, conv, tilt_thresh_deg=tilt_thresh_deg):
         return f"sustained_tilt={tilt_deg:.1f}deg n={n_win} span={span_s:.2f}s cum_dpos={cum_dpos:.3f}m cum_dyaw={cum_dyaw:.1f}deg"
     return ""
 
@@ -106,7 +106,7 @@ def _hazard_match_eligible(res: dict, vx: float, vth: float) -> bool:
     return vx >= 0.015 or abs(vth) >= 0.08
 
 
-def eval_terrain_hazard(res: dict, window: list, now_c: float, vx: float, vth: float, tilt_deg: float) -> tuple:
+def eval_terrain_hazard(res: dict, window: list, now_c: float, vx: float, vth: float, tilt_deg: float, tilt_thresh_deg: float = 3.5) -> tuple:
     """Detect sustained multi-scan odom-vs-LIDAR mismatch or tilt climb during motion."""
     if not _hazard_match_eligible(res, vx, vth):
         return False, "", prune_slip_window(window, now_c)
@@ -116,7 +116,7 @@ def eval_terrain_hazard(res: dict, window: list, now_c: float, vx: float, vth: f
         return False, "", []
     win = prune_slip_window(window, now_c)
     win.append((now_c, dpos, dyaw))
-    reason = _sustained_hazard_reason(win, tilt_deg, abs(vth))
+    reason = _sustained_hazard_reason(win, tilt_deg, abs(vth), tilt_thresh_deg=tilt_thresh_deg)
     return (True, reason, []) if reason else (False, "", win)
 
 

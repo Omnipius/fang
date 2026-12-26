@@ -31,11 +31,13 @@ from web.config import (  # noqa: F401
     ROBOT_NAME,
     ROBOT_PORT,
     SUPERVISOR_TOKEN,
+    WEB_PORT,
     calibrate_battery_pct,
     load_map_meta,
 )
 from web.mission_runner import CleanMissionRunner
 from web.nav2_manager import Nav2Manager
+from web.paths import ensure_floors_migrated
 from web.routes_control import (
     build_mqtt_state,
     clear_all_errors,
@@ -43,6 +45,7 @@ from web.routes_control import (
     register_control_routes,
     start_idle_watchdog,
 )
+from web.routes_floors import register_floor_routes
 from web.routes_map import register_map_routes
 from web.routes_zones import register_zone_routes
 
@@ -56,6 +59,7 @@ async def _shutdown_manager(mgr):
 
 
 def create_app():
+    ensure_floors_migrated()
     meta = load_map_meta()
     mgr = Nav2Manager(meta)
     mission = CleanMissionRunner(mgr)
@@ -81,13 +85,14 @@ def create_app():
     app = web.Application()
     app.on_shutdown.append(lambda _app: _shutdown_manager(mgr))
     register_control_routes(app, mgr, mission, calibrator)
+    register_floor_routes(app, mgr, mission)
     register_map_routes(app, mgr, mission)
     register_zone_routes(app, mgr, mission)
     return app
 
 
 def main():
-    web.run_app(create_app(), host="0.0.0.0", port=8099, handle_signals=True)
+    web.run_app(create_app(), host="0.0.0.0", port=WEB_PORT, handle_signals=True)
 
 
 if __name__ == "__main__":

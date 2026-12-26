@@ -5,13 +5,16 @@
 from collections import deque
 from datetime import datetime, timezone
 import math
+import os
 import threading
 import time
+from zoneinfo import ZoneInfo
 
 _EVENT_KEYS = (
     "WALL_TOUCH",
     "BUMPER",
     "OBSTACLE",
+    "CLIFF",
     "WHEEL_SNAG",
     "STALLED",
     "WATCHDOG",
@@ -26,6 +29,16 @@ _EVENT_KEYS = (
 
 def utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local_iso(tz_name: str = None) -> str:
+    """Return ISO-8601 timestamp in configured timezone (NEATO_TIMEZONE/TZ), falling back to UTC."""
+    name = (tz_name or os.environ.get("NEATO_TIMEZONE") or os.environ.get("TZ") or "UTC").strip()
+    try:
+        tz = ZoneInfo(name)
+    except Exception:
+        tz = timezone.utc
+    return datetime.now(tz).isoformat(timespec="seconds")
 
 
 def _quantile(sorted_vals: list, q: float) -> float:

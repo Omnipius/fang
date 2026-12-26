@@ -334,7 +334,10 @@ class LocalizationMixin:
             return
         tilt = max(abs(float(getattr(self, "tilt_pitch_deg", 0.0))), abs(float(getattr(self, "tilt_roll_deg", 0.0))))
         eff_vth = max(abs(float(getattr(self, "vth", 0.0))), abs(float(abs_vth)))
-        tripped, reason, self._terrain_slip_win = eval_terrain_hazard(res, list(getattr(self, "_terrain_slip_win", [])), now_c, float(getattr(self, "vx", 0.0)), eff_vth, tilt)
+        tripped, reason, self._terrain_slip_win = eval_terrain_hazard(
+            res, list(getattr(self, "_terrain_slip_win", [])), now_c, float(getattr(self, "vx", 0.0)), eff_vth, tilt,
+            tilt_thresh_deg=float(getattr(self, "terrain_tilt_thresh_deg", 3.5)),
+        )
         if not tripped:
             return
         self._last_terrain_hazard_ts = self._last_bump_ts = now_c

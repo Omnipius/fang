@@ -22,32 +22,26 @@ from driver.live_env_helpers import (
 from furniture_map import apply_locked_islands_to_lidar_smap, extract_furniture_islands, locked_shift_sig, mask_clearable_by_lidar_layer, reconcile_furniture_map
 from grid_ops import area_cells_for_m2, bfs_radius_component, cells_for_m, distance_transform_m
 from map_layers import load_sensor_features
+from map_yaml import classify_pgm_occ_free, parse_map_yaml
+from web.paths import active_paths
 
 _LIDAR_LOCKS_INIT_MU = threading.Lock()
 
 
 class LiveEnvStoreMixin:
     @staticmethod
-    def _parse_yaml_line(ln: str, state: list) -> None:
-        if ln.startswith("resolution:"):
-            state[0] = float(ln.split(":", 1)[1])
-        elif ln.startswith("origin:"):
-            state[1], state[2] = (float(v) for v in json.loads(ln.split(":", 1)[1])[:2])
-
-    @staticmethod
     def _parse_yaml_meta(yaml_p: str) -> tuple:
-        state = [0.05, 0.0, 0.0]
-        with open(yaml_p, "r", encoding="utf-8") as f:
-            for ln in f:
-                LiveEnvStoreMixin._parse_yaml_line(ln, state)
-        return state[0], state[1], state[2]
+        meta = parse_map_yaml(yaml_p)
+        ox, oy = meta["origin"][:2]
+        return float(meta["resolution"]), float(ox), float(oy)
 
     def _load_pgm_map_pair(self, yaml_p: str, pgm_p: str):
-        res, ox, oy = self._parse_yaml_meta(yaml_p)
+        meta = parse_map_yaml(yaml_p)
+        res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
         with Image.open(pgm_p) as im:
             arr = np.array(im.convert("L"))
-        occ = arr < 100
-        return {"arr": arr, "pgm_path": pgm_p, "occ": occ, "free": arr >= 230, "dist_map": self._compute_dist_map(occ, res), "res": res, "ox": ox, "oy": oy, "h": arr.shape[0], "w": arr.shape[1]}
+        occ, free = classify_pgm_occ_free(arr, meta)
+        return {"arr": arr, "pgm_path": pgm_p, "occ": occ, "free": free, "dist_map": self._compute_dist_map(occ, res), "res": res, "ox": ox, "oy": oy, "origin_yaw": float(meta.get("origin_yaw", 0.0)), "h": arr.shape[0], "w": arr.shape[1]}
 
     def _get_lidar_locks_mu(self):
         mu = getattr(self, "_lidar_locks_mu", None)
@@ -100,9 +94,14 @@ class LiveEnvStoreMixin:
             self.get_logger().warning(f"LIDAR map load failed: {exc}")
             return self._load_static_map()
 
+    def _maps_base_dir(self) -> str:
+        map_pgm = getattr(self, "map_pgm_path", None)
+        return os.path.dirname(map_pgm) if map_pgm else active_paths()["maps_dir"]
+
     def _load_lidar_map(self):
-        """Load pure LIDAR map layer (/data/maps/map_lidar.pgm) for AMCL/Chamfer localization."""
-        yaml_p, pgm_p = "/data/maps/map_lidar.yaml", "/data/maps/map_lidar.pgm"
+        """Load pure LIDAR map layer for AMCL/Chamfer localization."""
+        base = self._maps_base_dir()
+        yaml_p, pgm_p = os.path.join(base, "map_lidar.yaml"), os.path.join(base, "map_lidar.pgm")
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return self._load_static_map()
         mtime, cached = self._safe_mtime(pgm_p), getattr(self, "_lidar_map_cache", None)
@@ -119,8 +118,9 @@ class LiveEnvStoreMixin:
             return None
 
     def _load_static_map(self):
-        """Lazily load and cache static house map arrays from /data/maps for planning and live_env."""
-        yaml_p, pgm_p = "/data/maps/map.yaml", "/data/maps/map.pgm"
+        """Lazily load and cache static house map arrays for planning and live_env."""
+        base = self._maps_base_dir()
+        yaml_p, pgm_p = os.path.join(base, "map.yaml"), os.path.join(base, "map.pgm")
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return self._static_map_cache
         mtime = self._safe_mtime(pgm_p)
@@ -134,8 +134,7 @@ class LiveEnvStoreMixin:
         return distance_transform_m(occ, res, d_cap=d_cap)
 
     def _env_paths(self) -> tuple:
-        map_pgm = getattr(self, "map_pgm_path", None)
-        base_dir = os.path.dirname(map_pgm) if map_pgm else "/data/maps"
+        base_dir = self._maps_base_dir()
         return (os.path.join(base_dir, "live_env_delta.npy"), os.path.join(base_dir, "map_live_plan.pgm"))
 
     def _env_yaml_path(self) -> str:

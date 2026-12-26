@@ -30,8 +30,10 @@ def _safe_mtime(path: str) -> float:
 
 def known_legs_cache_key(map_pgm: str, disp_pgm: str) -> tuple:
     """Return cache key covering nav map, display map, and furniture_outlines.json mtimes."""
+    from web.paths import get_ha_mirror_dir
     out_local = os.path.join(os.path.dirname(map_pgm), "furniture_outlines.json") if map_pgm else ""
-    out_ha = "/homeassistant/neato_nav2/furniture_outlines.json"
+    ha_dir = get_ha_mirror_dir()
+    out_ha = os.path.join(ha_dir, "furniture_outlines.json") if ha_dir else ""
     return (
         map_pgm,
         _safe_mtime(map_pgm),

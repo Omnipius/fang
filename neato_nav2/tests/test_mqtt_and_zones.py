@@ -112,10 +112,9 @@ class MqttBridgeTests(unittest.TestCase):
         clear_err.assert_called_once()
         toggle_ko.assert_called_once_with("k1", False)
 
-        # Fetch creds error when SUPERVISOR_TOKEN missing
+        # Fetch creds returns None (gracefully disables MQTT) when SUPERVISOR_TOKEN & MQTT_HOST missing
         b.sup_token = ""
-        with self.assertRaises(RuntimeError):
-            b._fetch_mqtt_creds()
+        self.assertIsNone(b._fetch_mqtt_creds())
         b.sup_token = "tok"
         with patch("mqtt_bridge.supervisor_json", return_value={"data": {"host": "broker", "port": 1883}}):
             self.assertEqual(b._fetch_mqtt_creds()["host"], "broker")

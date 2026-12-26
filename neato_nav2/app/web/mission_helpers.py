@@ -19,7 +19,7 @@ from web.mission_helpers_ops import (
     safe_call_driver, safe_remove_path, send_stop_paths, should_track_eco,
     step_wait_nav_deadline, transit_dist_or_zero, wait_nav_pause,
 )
-from web.mission_ops_helpers import battery_glitch_hit, engage_blocked, fuel_display_tag, pose3_valid, recharge_ready_eval, status_pose
+from web.mission_ops_helpers import battery_glitch_hit, engage_blocked, estimate_dock_return_dist_m, fuel_display_tag, pose3_valid, recharge_ready_eval, status_pose
 from web.mission_phase_helpers import disconnect_abort_reason, resume_goal_outcome, should_skip_motor_off, valid_fuel_percent
 
 
@@ -297,7 +297,9 @@ class MissionHelpersMixin:
         return fuel_valid_flag(cur, raw_fuel)
 
     def _recharge_msg(self, raw_fuel: float, fuel: float, amcl) -> str:
-        est_m = 1.35 * math.hypot(float(amcl[0]), float(amcl[1]))
+        from web.paths import active_paths
+        ap = active_paths()
+        est_m = estimate_dock_return_dist_m(amcl, map_pgm=ap["map_pgm"], map_yaml=ap["map_yaml"])
         ret_pct = min(12.0, max(3.0, 3.0 + 0.25 * est_m))
         thr = 20.0 + ret_pct
         return f"fuel={fuel:.0f}%{fuel_display_tag(raw_fuel)} <= {thr:.0f}% (20%+{ret_pct:.0f}% return est for ~{est_m:.0f}m)" if fuel <= thr else ""

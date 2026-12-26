@@ -4,9 +4,16 @@
 
 import http.client
 import json
+import os
 
-_SUPERVISOR_HOST = "supervisor"
-_SUPERVISOR_PORT = 80
+_SUPERVISOR_HOST = os.environ.get("SUPERVISOR_HOST", "supervisor").strip() or "supervisor"
+_SUPERVISOR_PORT = int(os.environ.get("SUPERVISOR_PORT", "80") or "80")
+
+
+def has_supervisor(token: str = None) -> bool:
+    """Return True when a Supervisor API token is available for HAOS calls."""
+    tok = os.environ.get("SUPERVISOR_TOKEN", "") if token is None else token
+    return bool(str(tok or "").strip())
 
 
 def _build_headers(token: str, payload) -> tuple:

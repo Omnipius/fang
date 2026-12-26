@@ -363,6 +363,8 @@ inline int vac_rearm_rpm = 500;
 inline int brush_rearm_rpm = 200;
 inline int pillar_blind_lo[2] = {248, 294};
 inline int pillar_blind_hi[2] = {258, 302};
+inline float cliff_thresh_mm = 80.0f;
+inline uint32_t cliff_cooldown_ms = 0;
 static constexpr int LDS_TAP_BAUD = 115200;
 inline uart_port_t lds_tap_port = UART_NUM_MAX;
 inline bool lds_tap_init_tried = false;
@@ -1734,6 +1736,28 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
       wall_sensor_mm = strtof(lp + 15, nullptr);
       wall_sensor_ms = now_ms;
       cap_wall_sensor = true;
+    } else if ((ll > 18 && strncmp(lp, "DropSensorLeft,mm,", 18) == 0) ||
+               (ll > 19 && strncmp(lp, "DropSensorLeftInMM,", 19) == 0)) {
+      float dm = strtof(lp + (strncmp(lp, "DropSensorLeft,mm,", 18) == 0 ? 18 : 19), nullptr);
+      if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK && v_cmd > 0.01f &&
+          dm > cliff_thresh_mm && (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500)) {
+        cliff_cooldown_ms = now_ms;
+        brake_and_retract(uart, -35, -35, 60);
+        char cb[32];
+        snprintf(cb, sizeof(cb), "#E CLIFF L %.0f\x1A", dm);
+        emit_frame(cb);
+      }
+    } else if ((ll > 19 && strncmp(lp, "DropSensorRight,mm,", 19) == 0) ||
+               (ll > 20 && strncmp(lp, "DropSensorRightInMM,", 20) == 0)) {
+      float dm = strtof(lp + (strncmp(lp, "DropSensorRight,mm,", 19) == 0 ? 19 : 20), nullptr);
+      if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK && v_cmd > 0.01f &&
+          dm > cliff_thresh_mm && (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500)) {
+        cliff_cooldown_ms = now_ms;
+        brake_and_retract(uart, -35, -35, 60);
+        char cb[32];
+        snprintf(cb, sizeof(cb), "#E CLIFF R %.0f\x1A", dm);
+        emit_frame(cb);
+      }
     }
     if (!nl) break;
     p = nl + 1;
@@ -3213,6 +3237,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 7 && memcmp(p, "stop_mm", 7) == 0) stop_dist_mm = (int) clampf(v, 0.0f, 5.0f);
       else if (klen == 9 && memcmp(p, "vac_rearm", 9) == 0) vac_rearm_rpm = (int) clampf(v, 0.0f, 5000.0f);
       else if (klen == 11 && memcmp(p, "brush_rearm", 11) == 0) brush_rearm_rpm = (int) clampf(v, 0.0f, 2000.0f);
+      else if (klen == 8 && memcmp(p, "cliff_mm", 8) == 0) cliff_thresh_mm = clampf(v, 30.0f, 300.0f);
       p = endptr;
     }
     emit_frame("#ACK GEOM2\x1A");

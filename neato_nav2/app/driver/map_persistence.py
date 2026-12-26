@@ -97,15 +97,19 @@ def remove_stale_posegraphs(targets: list):
         _remove_if_exists(os.path.join(d, rel))
 
 
-def load_dock_calibration(cal_path: str = "/data/dock_calibration.json") -> dict:
-    if not cal_path or not os.path.exists(cal_path):
-        return {}
+def _read_dock_json(path: str) -> dict:
     try:
-        with open(cal_path, "r", encoding="utf-8") as fp:
+        with open(path, "r", encoding="utf-8") as fp:
             data = json.load(fp)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def load_dock_calibration(cal_path: str = None) -> dict:
+    from web.paths import active_paths
+    path = cal_path or active_paths()["dock_cal_json"]
+    return _read_dock_json(path) if (path and os.path.exists(path)) else {}
 
 
 def _atomic_write_json(path: str, payload: dict):
@@ -120,13 +124,16 @@ def _atomic_write_json(path: str, payload: dict):
 
 
 def _dock_mirror_needed(cal_path: str) -> bool:
-    return os.path.abspath(cal_path) == "/data/dock_calibration.json" and os.path.isdir("/homeassistant/neato_nav2")
+    from web.paths import active_paths, get_ha_mirror_dir
+    ha_dir = get_ha_mirror_dir()
+    return bool(ha_dir) and os.path.abspath(cal_path) == os.path.abspath(active_paths()["dock_cal_json"]) and os.path.isdir(ha_dir)
 
 
 def _mirror_dock_cal_to_ha(cal_path: str):
     if not _dock_mirror_needed(cal_path):
         return
-    ha_cal = "/homeassistant/neato_nav2/dock_calibration.json"
+    from web.paths import get_ha_mirror_dir
+    ha_cal = os.path.join(get_ha_mirror_dir(), "dock_calibration.json")
     tmp_h = f"{ha_cal}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         shutil.copyfile(cal_path, tmp_h)
@@ -167,17 +174,19 @@ def _should_write_dock_cal(dock_calib_ranges, dock_pose, cal_path: str) -> bool:
 
 
 def persist_dock_calibration(
-    dock_calib_ranges, compute_fn, cal_path: str = "/data/dock_calibration.json", dock_pose=None, staging_dist_m: float = 0.48,
+    dock_calib_ranges, compute_fn, cal_path: str = None, dock_pose=None, staging_dist_m: float = 0.48,
 ) -> dict:
-    existing = load_dock_calibration(cal_path)
+    from web.paths import active_paths
+    path = cal_path or active_paths()["dock_cal_json"]
+    existing = load_dock_calibration(path)
     dock_cal = _load_or_compute_dock_cal(existing, dock_calib_ranges, compute_fn)
     if dock_pose is not None:
         _apply_dock_pose_fields(dock_cal, dock_pose, staging_dist_m)
     elif existing:
         _copy_existing_dock_pose(existing, dock_cal)
-    if _should_write_dock_cal(dock_calib_ranges, dock_pose, cal_path):
-        _atomic_write_json(cal_path, dock_cal)
-        _mirror_dock_cal_to_ha(cal_path)
+    if _should_write_dock_cal(dock_calib_ranges, dock_pose, path):
+        _atomic_write_json(path, dock_cal)
+        _mirror_dock_cal_to_ha(path)
     return dock_cal
 
 
@@ -199,15 +208,17 @@ def _resolve_sf_fns(load_fn, save_fn, mirror_fn) -> tuple:
     return (load_fn or load_sensor_features, save_fn or save_sensor_features, mirror_fn or _mirror_to_ha)
 
 
-def persist_remap_sensor_features(node, maps_dir: str = "/data/maps", load_fn=None, save_fn=None, mirror_fn=None) -> dict:
+def persist_remap_sensor_features(node, maps_dir: str = None, load_fn=None, save_fn=None, mirror_fn=None) -> dict:
+    from web.paths import active_paths
+    mdir = maps_dir or active_paths()["maps_dir"]
     load_fn, save_fn, mirror_fn = _resolve_sf_fns(load_fn, save_fn, mirror_fn)
     obs, clear_pts = _node_session_obs(node)
     if not any(obs.values()) and not clear_pts:
         return {}
-    sf_path = os.path.join(maps_dir, "sensor_features.json")
+    sf_path = os.path.join(mdir, "sensor_features.json")
     feats, stats = merge_session_observations(load_fn(sf_path), obs, clear_pts=clear_pts)
     if not save_fn(feats, sf_path):
         return {}
-    mirror_fn(sf_path, maps_dir)
+    mirror_fn(sf_path, mdir)
     _clear_session_obs(node)
     return stats

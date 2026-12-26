@@ -8,6 +8,8 @@ import os
 from PIL import Image
 
 from ha_supervisor import supervisor_json, supervisor_request
+from map_yaml import parse_map_yaml
+from web.paths import active_paths
 from battery_cal import (  # noqa: F401
     BATT_EMPTY_RAW_PCT,
     BATT_FULL_RAW_PCT,
@@ -19,16 +21,19 @@ from battery_cal import (  # noqa: F401
 ROBOT_NAME = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
 ROBOT_HOST = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
 ROBOT_PORT = int(os.environ.get("NEATO_PORT", "9100") or "9100")
-MAP_PGM = "/data/maps/map.pgm"
-MAP_RAW_PGM = "/data/maps/map.raw.pgm"
-MAP_DISPLAY_PGM = "/data/maps/map_display.pgm"
-LIVE_ENV_PGM = "/data/maps/map_live_plan.pgm"
-LIVE_ENV_YAML = "/data/maps/map_live_plan.yaml"
-LIVE_ENV_DELTA = "/data/maps/live_env_delta.npy"
-MAP_YAML = "/data/maps/map.yaml"
-KEEPOUT_PGM = "/data/maps/keepout_mask.pgm"
-KEEPOUT_YAML = "/data/maps/keepout_mask.yaml"
-DRIVER_URL = "http://127.0.0.1:8098"
+_ACTIVE_PATHS = active_paths()
+MAP_PGM = _ACTIVE_PATHS["map_pgm"]
+MAP_RAW_PGM = _ACTIVE_PATHS["map_raw_pgm"]
+MAP_DISPLAY_PGM = _ACTIVE_PATHS["map_display_pgm"]
+LIVE_ENV_PGM = _ACTIVE_PATHS["live_env_pgm"]
+LIVE_ENV_YAML = _ACTIVE_PATHS["live_env_yaml"]
+LIVE_ENV_DELTA = _ACTIVE_PATHS["live_env_delta"]
+MAP_YAML = _ACTIVE_PATHS["map_yaml"]
+KEEPOUT_PGM = _ACTIVE_PATHS["keepout_pgm"]
+KEEPOUT_YAML = _ACTIVE_PATHS["keepout_yaml"]
+DRIVER_PORT = int(os.environ.get("NEATO_DRIVER_PORT", "8098") or "8098")
+WEB_PORT = int(os.environ.get("NEATO_WEB_PORT", "8099") or "8099")
+DRIVER_URL = f"http://127.0.0.1:{DRIVER_PORT}"
 BRIDGE_SWITCH = os.environ.get("NEATO_BRIDGE_SWITCH", "").strip()
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "").strip()
 
@@ -92,34 +97,40 @@ def _fetch_supervisor_addon_ver() -> str:
         return ""
 
 
+def _read_config_yaml_version() -> str:
+    env_ver = os.environ.get("NEATO_ADDON_VERSION", "").strip()
+    if env_ver:
+        return env_ver
+    base = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "config.yaml"))
+    if not os.path.isfile(base):
+        return ""
+    with open(base, "r", encoding="utf-8") as fp:
+        return _extract_version_line(fp)
+
+
+def _extract_version_line(fp) -> str:
+    for line in fp:
+        if line.startswith("version:"):
+            return line.split(":", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
 def _detect_addon_version() -> str:
     ver = _fetch_supervisor_addon_ver() if SUPERVISOR_TOKEN else ""
-    return ver or "0.0.1-alpha.1"
+    return ver or _read_config_yaml_version() or "0.0.1-dev"
 
 
 ADDON_VERSION = _detect_addon_version()
 
 
-def _apply_yaml_meta_line(meta: dict, ln: str):
-    if ln.startswith("resolution:"):
-        meta["resolution"] = float(ln.split(":", 1)[1])
-    elif ln.startswith("origin:"):
-        meta["origin"] = json.loads(ln.split(":", 1)[1])
-
-
-def _load_yaml_meta(meta: dict):
-    if not os.path.exists(MAP_YAML):
-        return
-    with open(MAP_YAML, "r", encoding="utf-8") as f:
-        for ln in f:
-            _apply_yaml_meta_line(meta, ln)
-
-
-def load_map_meta() -> dict:
-    meta = {"resolution": 0.05, "origin": [-4.0, -4.0, 0.0], "width": 160, "height": 160}
-    _load_yaml_meta(meta)
-    if os.path.exists(MAP_PGM):
-        with Image.open(MAP_PGM) as im:
+def load_map_meta(yaml_path: str = None, pgm_path: str = None) -> dict:
+    ap = active_paths()
+    yp = yaml_path or ap["map_yaml"]
+    pp = pgm_path or ap["map_pgm"]
+    meta = parse_map_yaml(yp)
+    meta["width"], meta["height"] = 160, 160
+    if os.path.exists(pp):
+        with Image.open(pp) as im:
             meta["width"], meta["height"] = im.size
     return meta
 

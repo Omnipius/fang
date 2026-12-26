@@ -60,9 +60,29 @@ class MqttBridge:
         else:
             print(f"[MqttBridge] {msg}", flush=True)
 
-    def _fetch_mqtt_creds(self) -> dict:
+    @staticmethod
+    def _env_pair(primary: str, secondary: str, default: str = "") -> str:
+        val = os.environ.get(primary) or os.environ.get(secondary)
+        return val if val else default
+
+    @classmethod
+    def _direct_mqtt_creds(cls):
+        host = cls._env_pair("MQTT_HOST", "NEATO_MQTT_HOST").strip()
+        if not host:
+            return None
+        return {
+            "host": host,
+            "port": int(cls._env_pair("MQTT_PORT", "NEATO_MQTT_PORT", "1883")),
+            "username": cls._env_pair("MQTT_USERNAME", "NEATO_MQTT_USERNAME"),
+            "password": cls._env_pair("MQTT_PASSWORD", "NEATO_MQTT_PASSWORD"),
+        }
+
+    def _fetch_mqtt_creds(self):
+        direct = self._direct_mqtt_creds()
+        if direct is not None:
+            return direct
         if not self.sup_token:
-            raise RuntimeError("SUPERVISOR_TOKEN not set")
+            return None
         body = supervisor_json("GET", "/services/mqtt", self.sup_token, timeout=8.0)
         data = body.get("data", body)
         if not data or not data.get("host"):
@@ -262,8 +282,11 @@ class MqttBridge:
         if self.connected:
             self.publish_state()
 
-    def _run_mqtt_session(self):
+    def _run_mqtt_session(self) -> bool:
         creds = self._fetch_mqtt_creds()
+        if creds is None:
+            self._log("info", "MQTT disabled (no MQTT_HOST or SUPERVISOR_TOKEN configured)")
+            return False
         client = self._make_client()
         self._apply_mqtt_auth(client, creds)
         self.client = client
@@ -273,19 +296,22 @@ class MqttBridge:
             self._poll_connected_state()
         client.loop_stop()
         client.disconnect()
+        return True
 
-    def _run_mqtt_step(self):
+    def _run_mqtt_step(self) -> bool:
         try:
-            self._run_mqtt_session()
+            return self._run_mqtt_session()
         except Exception as exc:
             self.last_error = str(exc)
             self.connected = False
             self._log("warning", f"MQTT loop retry in 5s: {exc}")
             time.sleep(5.0)
+            return True
 
     def _run(self):
-        while not self.stop_ev.is_set():
-            self._run_mqtt_step()
+        keep_going = True
+        while keep_going and not self.stop_ev.is_set():
+            keep_going = self._run_mqtt_step()
 
     def _publish_offline_safe(self):
         try:

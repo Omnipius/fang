@@ -42,6 +42,9 @@ options:
   brush_stall_rpm: 450
   lds_min_range_m: 0.16
   lds_max_range_m: 5.05
+  terrain_tilt_thresh_deg: 3.5
+  cliff_sensor_mm: 80.0
+  timezone: "UTC"
 schema:
   robot_host: str
   robot_port: "int(1,65535)"
@@ -66,3 +69,6 @@ schema:
   brush_stall_rpm: "int(50,1500)"
   lds_min_range_m: "float(0.05,0.50)"
   lds_max_range_m: "float(1.5,15.0)"
+  terrain_tilt_thresh_deg: "float(2.0,12.0)"
+  cliff_sensor_mm: "float(30.0,300.0)"
+  timezone: str

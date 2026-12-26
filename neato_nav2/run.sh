@@ -76,6 +76,16 @@ if [ -f /data/options.json ]; then
     export NEATO_BRUSH_STALL_RPM="$(jq -r '.brush_stall_rpm // 450' /data/options.json)"
     export NEATO_LDS_MIN_RANGE_M="$(jq -r '.lds_min_range_m // 0.16' /data/options.json)"
     export NEATO_LDS_MAX_RANGE_M="$(jq -r '.lds_max_range_m // 5.05' /data/options.json)"
+    export NEATO_TERRAIN_TILT_DEG="$(jq -r '.terrain_tilt_thresh_deg // 3.5' /data/options.json)"
+    export NEATO_CLIFF_THRESH_MM="$(jq -r '.cliff_sensor_mm // 80.0' /data/options.json)"
+    export NEATO_TIMEZONE="$(jq -r '.timezone // "UTC"' /data/options.json)"
 fi
+
+export NEATO_DATA_DIR="${NEATO_DATA_DIR:-/data}"
+export NEATO_HA_MIRROR_DIR="${NEATO_HA_MIRROR_DIR-/homeassistant/neato_nav2}"
+export NEATO_DRIVER_PORT="${NEATO_DRIVER_PORT:-8098}"
+export NEATO_WEB_PORT="${NEATO_WEB_PORT:-8099}"
+
+python3 -c "import sys; sys.path.insert(0, '/app'); from web.paths import ensure_floors_migrated; ensure_floors_migrated()"
 
 exec python3 /app/web_status.py

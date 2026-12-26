@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Centralized data directory resolution, multi-floor layout, and idempotent legacy migration."""
+
+from datetime import datetime, timezone
+import json
+import os
+import re
+import shutil
+import threading
+
+DEFAULT_FLOOR_ID = "main_floor"
+_DEFAULT_FLOOR_NAME = "Main Floor"
+_PLACEHOLDER_MAPS_DIR = "/app/maps"
+
+
+def get_data_dir() -> str:
+    """Return base writable data directory (NEATO_DATA_DIR or /data)."""
+    return os.environ.get("NEATO_DATA_DIR", "/data").strip() or "/data"
+
+
+def get_ha_mirror_dir() -> str:
+    """Return optional HA config mirror directory (empty string disables mirroring)."""
+    if "NEATO_HA_MIRROR_DIR" in os.environ:
+        return os.environ["NEATO_HA_MIRROR_DIR"].strip()
+    return "/homeassistant/neato_nav2"
+
+
+def slugify_floor_id(name: str, fallback: str = "floor") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", (name or "").strip().lower()).strip("_")
+    return slug or fallback
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _atomic_write_json(path: str, payload: dict) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+        json.dump(payload, fp, indent=2)
+        fp.write("\n")
+    os.replace(tmp, path)
+
+
+def _index_path(data_dir: str = None) -> str:
+    return os.path.join(data_dir or get_data_dir(), "floors.json")
+
+
+def has_floors_index(data_dir: str = None) -> bool:
+    return os.path.isfile(_index_path(data_dir))
+
+
+def _default_index() -> dict:
+    return {
+        "active_floor": DEFAULT_FLOOR_ID,
+        "floors": [{"id": DEFAULT_FLOOR_ID, "name": _DEFAULT_FLOOR_NAME, "created_at": _utc_now()}],
+    }
+
+
+def _read_json_safe(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def load_floors_index(data_dir: str = None) -> dict:
+    path = _index_path(data_dir)
+    data = _read_json_safe(path) if os.path.isfile(path) else None
+    if not data or not isinstance(data.get("floors"), list) or not data["floors"]:
+        return _default_index()
+    return data
+
+
+def save_floors_index(index: dict, data_dir: str = None) -> dict:
+    _atomic_write_json(_index_path(data_dir), index)
+    return index
+
+
+def get_active_floor_id(data_dir: str = None) -> str:
+    idx = load_floors_index(data_dir)
+    return str(idx.get("active_floor") or DEFAULT_FLOOR_ID)
+
+
+def _maps_file_dict(maps_dir: str) -> dict:
+    return {
+        "map_pgm": os.path.join(maps_dir, "map.pgm"),
+        "map_raw_pgm": os.path.join(maps_dir, "map.raw.pgm"),
+        "map_display_pgm": os.path.join(maps_dir, "map_display.pgm"),
+        "map_lidar_pgm": os.path.join(maps_dir, "map_lidar.pgm"),
+        "map_lidar_yaml": os.path.join(maps_dir, "map_lidar.yaml"),
+        "map_ir_pgm": os.path.join(maps_dir, "map_ir.pgm"),
+        "map_ir_yaml": os.path.join(maps_dir, "map_ir.yaml"),
+        "live_env_pgm": os.path.join(maps_dir, "map_live_plan.pgm"),
+        "live_env_yaml": os.path.join(maps_dir, "map_live_plan.yaml"),
+        "live_env_delta": os.path.join(maps_dir, "live_env_delta.npy"),
+        "map_yaml": os.path.join(maps_dir, "map.yaml"),
+        "keepout_pgm": os.path.join(maps_dir, "keepout_mask.pgm"),
+        "keepout_yaml": os.path.join(maps_dir, "keepout_mask.yaml"),
+        "furniture_outlines_json": os.path.join(maps_dir, "furniture_outlines.json"),
+        "sensor_features_json": os.path.join(maps_dir, "sensor_features.json"),
+    }
+
+
+def floor_paths(floor_id: str = None, data_dir: str = None) -> dict:
+    """Return all filesystem paths scoped to a specific floor (or active floor)."""
+    dd = data_dir or get_data_dir()
+    fid = slugify_floor_id(floor_id or get_active_floor_id(dd), DEFAULT_FLOOR_ID)
+    floor_dir = os.path.join(dd, "floors", fid)
+    maps_dir = os.path.join(floor_dir, "maps")
+    return {
+        "floor_id": fid,
+        "data_dir": dd,
+        "floor_dir": floor_dir,
+        "maps_dir": maps_dir,
+        **_maps_file_dict(maps_dir),
+        "zones_json": os.path.join(floor_dir, "zones.json"),
+        "dock_cal_json": os.path.join(floor_dir, "dock_calibration.json"),
+        "diagnostics_dir": os.path.join(dd, "diagnostics"),
+        "kinematics_json": os.path.join(dd, "kinematics.json"),
+        "ha_mirror_dir": get_ha_mirror_dir(),
+    }
+
+
+def legacy_paths(data_dir: str = None) -> dict:
+    """Return legacy singleton paths for unmigrated setups and unit tests."""
+    dd = data_dir or get_data_dir()
+    maps_dir = os.path.join(dd, "maps")
+    return {
+        "floor_id": DEFAULT_FLOOR_ID,
+        "data_dir": dd,
+        "floor_dir": dd,
+        "maps_dir": maps_dir,
+        **_maps_file_dict(maps_dir),
+        "zones_json": os.path.join(dd, "zones.json"),
+        "dock_cal_json": os.path.join(dd, "dock_calibration.json"),
+        "diagnostics_dir": os.path.join(dd, "diagnostics"),
+        "kinematics_json": os.path.join(dd, "kinematics.json"),
+        "ha_mirror_dir": get_ha_mirror_dir(),
+    }
+
+
+def active_paths(data_dir: str = None) -> dict:
+    """Return active multi-floor paths when floors.json exists, else legacy singleton paths."""
+    dd = data_dir or get_data_dir()
+    return floor_paths(None, dd) if has_floors_index(dd) else legacy_paths(dd)
+
+
+def _copy_if_exists(src: str, dst: str) -> None:
+    if os.path.isfile(src) and not os.path.exists(dst):
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def _copy_dir_files(src_dir: str, dst_dir: str) -> None:
+    if not os.path.isdir(src_dir):
+        return
+    os.makedirs(dst_dir, exist_ok=True)
+    for name in os.listdir(src_dir):
+        src = os.path.join(src_dir, name)
+        _copy_if_exists(src, os.path.join(dst_dir, name))
+
+
+def ensure_floors_migrated(data_dir: str = None) -> dict:
+    """Idempotently migrate legacy /data/{maps,zones.json,dock_calibration.json} to main_floor."""
+    dd = data_dir or get_data_dir()
+    if has_floors_index(dd):
+        idx = load_floors_index(dd)
+        os.makedirs(floor_paths(idx.get("active_floor"), dd)["maps_dir"], exist_ok=True)
+        return idx
+    fp = floor_paths(DEFAULT_FLOOR_ID, dd)
+    os.makedirs(fp["maps_dir"], exist_ok=True)
+    _copy_dir_files(os.path.join(dd, "maps"), fp["maps_dir"])
+    _copy_if_exists(os.path.join(dd, "zones.json"), fp["zones_json"])
+    _copy_if_exists(os.path.join(dd, "dock_calibration.json"), fp["dock_cal_json"])
+    return save_floors_index(_default_index(), dd)
+
+
+def list_floors(data_dir: str = None) -> dict:
+    idx = load_floors_index(data_dir)
+    return {"active_floor": idx.get("active_floor", DEFAULT_FLOOR_ID), "floors": list(idx.get("floors", []))}
+
+
+def _seed_new_floor(fp: dict) -> None:
+    os.makedirs(fp["maps_dir"], exist_ok=True)
+    for fname in ("map.pgm", "map.yaml", "keepout_mask.pgm", "keepout_mask.yaml"):
+        _copy_if_exists(os.path.join(_PLACEHOLDER_MAPS_DIR, fname), os.path.join(fp["maps_dir"], fname))
+    empty_zones = {"cleaning_zones": [], "keepout_zones": [], "brush_off_zones": [], "room_dividers": [], "room_labels": []}
+    _atomic_write_json(fp["zones_json"], empty_zones)
+
+
+def _floor_ids_set(idx: dict) -> set:
+    return {str(f.get("id")) for f in idx.get("floors", [])}
+
+
+def _require_nonempty_floor_name(name: str) -> str:
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        raise ValueError("Floor name is required")
+    return clean_name
+
+
+def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
+    clean_name = _require_nonempty_floor_name(name)
+    dd = data_dir or get_data_dir()
+    idx = ensure_floors_migrated(dd)
+    fid = slugify_floor_id(floor_id or clean_name, "floor")
+    if fid in _floor_ids_set(idx):
+        raise ValueError(f"Floor '{fid}' already exists")
+    entry = {"id": fid, "name": clean_name, "created_at": _utc_now()}
+    _seed_new_floor(floor_paths(fid, dd))
+    idx["floors"].append(entry)
+    save_floors_index(idx, dd)
+    return entry
+
+
+def activate_floor(floor_id: str, data_dir: str = None) -> dict:
+    dd = data_dir or get_data_dir()
+    idx = ensure_floors_migrated(dd)
+    fid = str(floor_id or "").strip()
+    if fid not in _floor_ids_set(idx):
+        raise KeyError(f"Unknown floor: {fid}")
+    idx["active_floor"] = fid
+    save_floors_index(idx, dd)
+    os.makedirs(floor_paths(fid, dd)["maps_dir"], exist_ok=True)
+    return {"active_floor": fid, "paths": floor_paths(fid, dd)}
+
+
+def _validate_deletable_floor(idx: dict, fid: str) -> None:
+    if fid not in _floor_ids_set(idx):
+        raise KeyError(f"Unknown floor: {fid}")
+    if len(idx.get("floors", [])) <= 1:
+        raise ValueError("Cannot delete the last remaining floor")
+    if idx.get("active_floor") == fid:
+        raise ValueError("Cannot delete the active floor")
+
+
+def _remove_dir_if_exists(path: str) -> None:
+    if os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def delete_floor(floor_id: str, data_dir: str = None) -> dict:
+    dd = data_dir or get_data_dir()
+    idx = ensure_floors_migrated(dd)
+    fid = str(floor_id or "").strip()
+    _validate_deletable_floor(idx, fid)
+    idx["floors"] = [f for f in idx["floors"] if f.get("id") != fid]
+    save_floors_index(idx, dd)
+    _remove_dir_if_exists(floor_paths(fid, dd)["floor_dir"])
+    return {"deleted": fid, "active_floor": idx["active_floor"]}

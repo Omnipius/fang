@@ -3,6 +3,7 @@
 """Pure helpers for MissionHelpersMixin."""
 
 import math
+import os
 
 from battery_cal import BATT_CHARGE_DONE_MA
 
@@ -41,3 +42,57 @@ def battery_glitch_hit(last_good: float, fuel: float, streak: int) -> bool:
 
 def engage_blocked(runner) -> bool:
     return bool(runner.cancel_ev.is_set() or runner.mgr.latest_status.get("wheel_drops"))
+
+
+def _resolve_dock_xy(dock_xy) -> tuple:
+    if dock_xy is not None and len(dock_xy) >= 2:
+        return float(dock_xy[0]), float(dock_xy[1])
+    from driver.map_persistence import load_dock_calibration
+    from web.paths import active_paths
+    cal = load_dock_calibration(active_paths()["dock_cal_json"])
+    pose = cal.get("dock_pose")
+    if isinstance(pose, (list, tuple)) and len(pose) >= 2:
+        return float(pose[0]), float(pose[1])
+    return 0.0, 0.0
+
+
+def _grid_cell_inb(tr: int, tc: int, h: int, w: int) -> bool:
+    return 0 <= tr < h and 0 <= tc < w
+
+
+def _dijkstra_grid_dist(pgm_p: str, yaml_p: str, ax: float, ay: float, dx: float, dy: float):
+    import numpy as np
+    from PIL import Image
+    from grid_ops import downsample_dijkstra_grid
+    from map_yaml import classify_pgm_occ_free, parse_map_yaml
+    meta = parse_map_yaml(yaml_p)
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    with Image.open(pgm_p) as im:
+        arr = np.array(im.convert("L"))
+    _occ, free = classify_pgm_occ_free(arr, meta)
+    h = arr.shape[0]
+    sr, sc = (h - 1) - int(round((ay - oy) / res)), int(round((ax - ox) / res))
+    tr, tc = (h - 1) - int(round((dy - oy) / res)), int(round((dx - ox) / res))
+    if not _grid_cell_inb(tr, tc, h, arr.shape[1]):
+        return None
+    dmap = downsample_dijkstra_grid(free, (sr, sc), res, coarse_res=max(0.10, res), targets={(tr, tc)})
+    val = float(dmap[tr, tc])
+    return val if math.isfinite(val) else None
+
+
+def _has_map_files(map_pgm: str, map_yaml: str) -> bool:
+    return bool(map_pgm and map_yaml and os.path.isfile(map_pgm) and os.path.isfile(map_yaml))
+
+
+def estimate_dock_return_dist_m(amcl, dock_xy: tuple = None, map_pgm: str = None, map_yaml: str = None) -> float:
+    """Estimate wall-aware return distance from amcl to calibrated dock pose."""
+    ax, ay = float(amcl[0]), float(amcl[1])
+    dx, dy = _resolve_dock_xy(dock_xy)
+    fallback = 1.35 * math.hypot(ax - dx, ay - dy)
+    if not _has_map_files(map_pgm, map_yaml):
+        return fallback
+    try:
+        d = _dijkstra_grid_dist(map_pgm, map_yaml, ax, ay, dx, dy)
+        return d if d is not None else fallback
+    except Exception:
+        return fallback

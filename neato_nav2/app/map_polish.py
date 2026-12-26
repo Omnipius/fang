@@ -115,7 +115,10 @@ def extract_wall_adjacent_legs(raw_occ: np.ndarray, nav_free: np.ndarray, close_
 
 
 def _load_dock_cal_file() -> dict:
-    data = _load_json_cached(("/data/dock_calibration.json", "/homeassistant/neato_nav2/dock_calibration.json"))
+    from web.paths import active_paths, get_ha_mirror_dir
+    ha_dir = get_ha_mirror_dir()
+    cands = (active_paths()["dock_cal_json"], os.path.join(ha_dir, "dock_calibration.json")) if ha_dir else (active_paths()["dock_cal_json"],)
+    data = _load_json_cached(cands)
     return data if isinstance(data, dict) else {}
 
 
