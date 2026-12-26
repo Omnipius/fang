@@ -12,9 +12,9 @@ from web.config import ADDON_VERSION, ROBOT_NAME
 from web.routes_control_helpers import (
     check_idle_once, derive_top_state, engaged_dock_err, estop_halt_motors,
     h_auto_cal_start, h_auto_cal_status, h_auto_cal_stop, h_calib_apply,
-    h_calib_reset, h_calib_step, h_calibration, h_diag, h_diag_run, h_disengage,
+    h_calib_reset, h_calib_step, h_calibration, h_calib_cancel, h_diag, h_diag_run, h_disengage,
     h_dock, h_engage, h_error_clear, h_estop, h_index, h_initialpose, h_meta,
-    h_nav, h_relocalize, h_sleep, h_state, h_stop, h_uart_recover, h_undock,
+    h_nav, h_pause, h_relocalize, h_resume, h_sleep, h_state, h_stop, h_uart_recover, h_undock,
     h_wake, hash_asset_file, idle_watchdog_loop, is_idle_for_dock as _is_idle_for_dock,
     json_bg as _json_bg, make_driver_post_handler, mqtt_stop, mqtt_toggle_keepout, run_bg,
     set_app_ctx,
@@ -187,6 +187,8 @@ def _read_index_html() -> str:
 
 
 async def _on_static_response_prepare(request, response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
     if request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
 
@@ -207,6 +209,7 @@ def _register_calib_routes(app):
     app.router.add_post("/api/calibration/step", h_calib_step)
     app.router.add_post("/api/calibration/apply", h_calib_apply)
     app.router.add_post("/api/calibration/reset", h_calib_reset)
+    app.router.add_post("/api/calibration/cancel", h_calib_cancel)
     app.router.add_post("/api/calibration/auto_start", h_auto_cal_start)
     app.router.add_post("/api/calibration/auto_stop", h_auto_cal_stop)
     app.router.add_get("/api/calibration/auto_status", h_auto_cal_status)
@@ -243,6 +246,7 @@ def register_control_routes(app, mgr, mission, calibrator):
         app.router.add_get(path, handler)
     for path, handler in (
         ("/api/nav2/wake", h_wake), ("/api/nav2/sleep", h_sleep), ("/api/stop", h_stop),
+        ("/api/pause", h_pause), ("/api/resume", h_resume),
         ("/api/navigate", h_nav), ("/api/initialpose", h_initialpose), ("/api/relocalize", h_relocalize),
     ):
         app.router.add_post(path, handler)

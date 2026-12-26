@@ -8,6 +8,13 @@ import os
 import threading
 import time
 from ha_supervisor import supervisor_json
+from mqtt_discovery import (
+    build_discovery_map,
+    build_vacuum_state_payload,
+    device_block,
+    load_persisted_topics,
+    save_persisted_topics,
+)
 
 import paho.mqtt.client as mqtt
 
@@ -28,6 +35,10 @@ class MqttBridge:
         sw_version: str = "0.0.1-alpha.1",
         on_clear_error=None,
         on_clean_zones=None,
+        on_pause=None,
+        on_resume=None,
+        on_toggle_brush_off=None,
+        discovery_store_path: str = None,
     ):
         self.zones_mgr = zones_mgr
         self.on_clean_all = on_clean_all
@@ -36,6 +47,9 @@ class MqttBridge:
         self.on_stop = on_stop
         self.on_dock = on_dock
         self.on_toggle_keepout = on_toggle_keepout
+        self.on_pause = on_pause
+        self.on_resume = on_resume
+        self.on_toggle_brush_off = on_toggle_brush_off
         self.get_state_fn = get_state_fn
         self.logger = logger
         self.sw_version = str(sw_version or "0.0.1-alpha.1")
@@ -48,7 +62,10 @@ class MqttBridge:
         self.connected = False
         self.stop_ev = threading.Event()
         self.pub_lock = threading.Lock()
-        self.published_discovery_topics = set()
+        default_store = os.path.join(os.environ.get("NEATO_DATA_DIR", "/data"), "mqtt_discovery_topics.json")
+        self._discovery_store_path = default_store if discovery_store_path is None else discovery_store_path
+        self.published_discovery_topics = load_persisted_topics(self._discovery_store_path)
+        self._last_state_json = None
         self.last_error = ""
 
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -107,6 +124,7 @@ class MqttBridge:
             self._log("warning", self.last_error)
             return
         self.connected = True
+        self._last_state_json = None
         self.last_error = ""
         self._log("info", "Connected to MQTT broker; publishing HA Discovery")
         client.subscribe(f"{self.prefix}/cmd/#", qos=1)
@@ -168,10 +186,37 @@ class MqttBridge:
         toggle_map = {"ON": True, "TRUE": True, "1": True, "OFF": False, "FALSE": False, "0": False}
         self.on_toggle_keepout(zid, toggle_map.get(payload.upper(), None))
 
+    def _handle_brush_off(self, zid: str, payload: str):
+        if self.on_toggle_brush_off is None:
+            return
+        toggle_map = {"ON": True, "TRUE": True, "1": True, "OFF": False, "FALSE": False, "0": False}
+        self.on_toggle_brush_off(zid, toggle_map.get(payload.upper(), None))
+
+    def _handle_vacuum_cmd(self, payload: str):
+        cmd = payload.strip().lower()
+        actions = {
+            "start": self.on_clean_all,
+            "pause": self.on_pause,
+            "stop": self.on_stop,
+            "return_to_base": self.on_dock,
+        }
+        fn = actions.get(cmd)
+        if fn is not None:
+            fn()
+
+    def _dispatch_prefix_cmd(self, topic: str, payload: str):
+        if topic.startswith(f"{self.prefix}/cmd/clean/"):
+            self.on_clean_zone(topic.split(f"{self.prefix}/cmd/clean/", 1)[1])
+        elif topic.startswith(f"{self.prefix}/cmd/keepout/"):
+            self._handle_keepout(topic.split(f"{self.prefix}/cmd/keepout/", 1)[1], payload)
+        elif topic.startswith(f"{self.prefix}/cmd/brush_off/"):
+            self._handle_brush_off(topic.split(f"{self.prefix}/cmd/brush_off/", 1)[1], payload)
+
     def _dispatch_command(self, topic: str, payload: str):
         exact = {
             f"{self.prefix}/cmd/clean_all": lambda: self.on_clean_all(),
             f"{self.prefix}/cmd/clean_zones": lambda: self._handle_clean_zones(payload),
+            f"{self.prefix}/cmd/vacuum": lambda: self._handle_vacuum_cmd(payload),
             f"{self.prefix}/cmd/stop": lambda: self.on_stop(),
             f"{self.prefix}/cmd/dock": lambda: self.on_dock(),
             f"{self.prefix}/cmd/clear_error": lambda: self.on_clear_error() if self.on_clear_error else None,
@@ -180,10 +225,7 @@ class MqttBridge:
         if handler is not None:
             handler()
             return
-        if topic.startswith(f"{self.prefix}/cmd/clean/"):
-            self.on_clean_zone(topic.split(f"{self.prefix}/cmd/clean/", 1)[1])
-        elif topic.startswith(f"{self.prefix}/cmd/keepout/"):
-            self._handle_keepout(topic.split(f"{self.prefix}/cmd/keepout/", 1)[1], payload)
+        self._dispatch_prefix_cmd(topic, payload)
 
     def _run_command_safe(self, topic: str, payload: str):
         try:
@@ -200,51 +242,18 @@ class MqttBridge:
         threading.Thread(target=self._run_command_safe, args=(topic, payload), daemon=True).start()
 
     def _device_block(self) -> dict:
-        return {
-            "identifiers": [self.prefix],
-            "name": self.robot_name,
-            "manufacturer": "Neato / ROS 2 Jazzy",
-            "model": "Botvac Nav2 Add-on",
-            "sw_version": self.sw_version,
-        }
+        return device_block(self.prefix, self.robot_name, self.sw_version)
 
     def _build_discovery_map(self, zones: dict) -> dict:
-        device, avail = self._device_block(), [{"topic": f"{self.prefix}/availability"}]
-        desired = {
-            f"homeassistant/sensor/{self.prefix}/state/config": {
-                "name": "State", "default_entity_id": f"sensor.{self.prefix}_state", "unique_id": f"{self.prefix}_state",
-                "state_topic": f"{self.prefix}/state", "value_template": "{{ value_json.state }}",
-                "json_attributes_topic": f"{self.prefix}/state", "icon": "mdi:robot-vacuum", "availability": avail, "device": device,
-            }
-        }
-        for oid, name, icon, cmd in (
-            ("clean_all", "Clean All Zones", "mdi:broom", f"{self.prefix}/cmd/clean_all"),
-            ("stop", "Stop", "mdi:stop-circle-outline", f"{self.prefix}/cmd/stop"),
-            ("dock", "Return to Dock", "mdi:home-import-outline", f"{self.prefix}/cmd/dock"),
-            ("clear_error", "Clear Error", "mdi:alert-remove-outline", f"{self.prefix}/cmd/clear_error"),
-        ):
-            desired[f"homeassistant/button/{self.prefix}/{oid}/config"] = {
-                "name": name, "default_entity_id": f"button.{self.prefix}_{oid}", "unique_id": f"{self.prefix}_{oid}",
-                "command_topic": cmd, "icon": icon, "availability": avail, "device": device,
-            }
-        for z in zones.get("cleaning_zones", []):
-            zid = z["id"]
-            desired[f"homeassistant/button/{self.prefix}/clean_{zid}/config"] = {
-                "name": f"Clean {z['name']}", "default_entity_id": f"button.{self.prefix}_clean_{zid}", "unique_id": f"{self.prefix}_clean_{zid}",
-                "command_topic": f"{self.prefix}/cmd/clean/{zid}", "icon": "mdi:robot-vacuum-variant", "availability": avail, "device": device,
-            }
-        for ko in zones.get("keepout_zones", []):
-            kid = ko["id"]
-            desired[f"homeassistant/switch/{self.prefix}/keepout_{kid}/config"] = {
-                "name": f"Keep-Out: {ko['name']}", "default_entity_id": f"switch.{self.prefix}_keepout_{kid}", "unique_id": f"{self.prefix}_keepout_{kid}",
-                "command_topic": f"{self.prefix}/cmd/keepout/{kid}", "state_topic": f"{self.prefix}/keepout/{kid}/state",
-                "payload_on": "ON", "payload_off": "OFF", "state_on": "ON", "state_off": "OFF", "icon": "mdi:cancel", "availability": avail, "device": device,
-            }
-        return desired
+        return build_discovery_map(self.prefix, self.robot_name, self.sw_version, zones)
 
     @staticmethod
     def _ko_state_payload(ko: dict) -> str:
         return "ON" if ko.get("enabled", True) else "OFF"
+
+    def _publish_switch_states(self, items: list, kind: str):
+        for z in items:
+            self.client.publish(f"{self.prefix}/{kind}/{z['id']}/state", payload=self._ko_state_payload(z), qos=1, retain=True)
 
     def _publish_discovery_locked(self):
         zones = self.zones_mgr.get_all()
@@ -255,8 +264,9 @@ class MqttBridge:
         for topic, cfg in desired.items():
             self.client.publish(topic, payload=json.dumps(cfg), qos=1, retain=True)
             self.published_discovery_topics.add(topic)
-        for ko in zones.get("keepout_zones", []):
-            self.client.publish(f"{self.prefix}/keepout/{ko['id']}/state", payload=self._ko_state_payload(ko), qos=1, retain=True)
+        self._publish_switch_states(zones.get("keepout_zones", []), "keepout")
+        self._publish_switch_states(zones.get("brush_off_zones", []), "brush_off")
+        save_persisted_topics(self._discovery_store_path, self.published_discovery_topics)
 
     def publish_discovery(self):
         if not self.client or not self.connected:
@@ -269,7 +279,13 @@ class MqttBridge:
             return
         try:
             payload = self.get_state_fn()
-            self.client.publish(f"{self.prefix}/state", payload=json.dumps(payload), qos=0, retain=False)
+            state_json = json.dumps(payload, sort_keys=True)
+            if state_json == self._last_state_json:
+                return
+            self._last_state_json = state_json
+            vac_json = json.dumps(build_vacuum_state_payload(payload), sort_keys=True)
+            self.client.publish(f"{self.prefix}/state", payload=state_json, qos=0, retain=True)
+            self.client.publish(f"{self.prefix}/vacuum_state", payload=vac_json, qos=0, retain=True)
         except Exception as exc:
             self._log("debug", f"publish_state error: {exc}")
 

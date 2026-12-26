@@ -27,6 +27,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self.mgr = mgr
         self.lock = threading.Lock()
         self.cancel_ev = threading.Event()
+        self.pause_ev = threading.Event()
         self.thread = None
         self._starting = False
         self.state = "idle"
@@ -67,13 +68,49 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             }
 
     def cancel(self):
+        self.pause_ev.clear()
         self.cancel_ev.set()
         self.mgr.cancel_nav()
         with self.lock:
-            if self.state in ("running", "recharging"):
+            if self.state in ("running", "recharging", "paused"):
                 self.state, self.message = "stopping", "Stopping clean mission..."
         if self.mgr.mqtt_bridge:
             self.mgr.mqtt_bridge.publish_state()
+
+    def _halt_motors_for_pause(self):
+        if not self.mgr.is_running():
+            return
+        try:
+            self.mgr.call_driver("POST", "/internal/stop", None, timeout=5.0)
+        except Exception:
+            pass
+
+    def pause(self) -> dict:
+        with self.lock:
+            if self.state != "running":
+                return {"success": False, "message": f"Cannot pause in state '{self.state}'"}
+            self.pause_ev.set()
+            self.state, self.message = "paused", "Cleaning paused"
+        self.mgr.cancel_nav()
+        self._halt_motors_for_pause()
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
+        return {"success": True, "state": "paused", "message": "Cleaning paused"}
+
+    def resume(self) -> dict:
+        with self.lock:
+            if self.state != "paused":
+                return {"success": False, "message": f"Cannot resume in state '{self.state}'"}
+            self.pause_ev.clear()
+            self.state, self.message = "running", "Resuming clean..."
+        if self.mgr.mqtt_bridge:
+            self.mgr.mqtt_bridge.publish_state()
+        return {"success": True, "state": "running", "message": "Cleaning resumed"}
+
+    def wait_if_paused(self) -> bool:
+        while self.pause_ev.is_set() and not self.cancel_ev.is_set():
+            self.cancel_ev.wait(timeout=0.25)
+        return not self.cancel_ev.is_set()
 
     def clear_error(self) -> bool:
         with self.lock:
@@ -93,6 +130,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
 
     def _launch_mission_thread(self, zone_plans: list, total_wps: int, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False):
         with self.lock:
+            self.pause_ev.clear()
             self.cancel_ev.clear()
             self.state = "running"
             self.active_zones = [zp["zone_name"] for zp in zone_plans]
@@ -253,8 +291,13 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
     def _zone_inputs(self, rs: dict, zp: dict) -> tuple:
         return list(zp.get("edge_waypoints") or []), self._effective_floops(rs, zp.get("furniture_edge_waypoints")), list(zp.get("stripe_waypoints") or [])
 
+    def _prepare_single_zone(self, rs: dict, zp: dict, z_idx: int):
+        if not self.wait_if_paused():
+            return zp, False
+        return self._pre_zone_prepare(rs, zp, z_idx)
+
     def _run_single_zone(self, rs: dict, zp: dict, z_idx: int) -> bool:
-        zp, ok = self._pre_zone_prepare(rs, zp, z_idx)
+        zp, ok = self._prepare_single_zone(rs, zp, z_idx)
         if not ok:
             return False
         zname = zp["zone_name"]

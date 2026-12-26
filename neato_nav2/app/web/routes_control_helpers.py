@@ -33,8 +33,9 @@ def derive_top_state(mgr, live: dict, ms: dict) -> str:
 
 
 def _derive_non_error_state(live: dict, ms_st: str, s: dict) -> str:
-    if ms_st == "running":
-        return "cleaning"
+    direct = {"running": "cleaning", "paused": "paused"}.get(ms_st)
+    if direct is not None:
+        return direct
     if ms_st == "recharging" or s.get("ext_pwr") == 1:
         return "docked"
     return "navigating" if live["nav_state"] == "navigating" else "idle"
@@ -144,14 +145,49 @@ def sleep_stack(mgr) -> dict:
     return mgr.stop_stack()
 
 
-def build_state_payload(mgr, mission) -> dict:
+def _slim_preview(preview):
+    if not isinstance(preview, dict):
+        return None
+    return {k: v for k, v in preview.items() if k not in ("waypoints", "zone_plans")}
+
+
+def _update_last_known_fuel(mgr, status: dict):
+    st = status or {}
+    fuel = float(st.get("fuel_pct") or 0.0)
+    if st.get("fuel_valid") and fuel > 0.0:
+        mgr.last_known_fuel_pct = round(fuel, 1)
+    return getattr(mgr, "last_known_fuel_pct", None)
+
+
+def _slice_mission_path(ms: dict, since_path_idx):
+    path = ms.get("actual_path") if isinstance(ms, dict) else None
+    if since_path_idx is None or not isinstance(path, list):
+        return ms
+    idx = max(0, min(len(path), int(since_path_idx)))
+    return {**ms, "actual_path": path[idx:], "actual_path_offset": idx, "actual_path_total": len(path)}
+
+
+def _parse_since_path_idx(query):
+    raw = (query or {}).get("since_path_idx")
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
     live, ms = mgr.get_live_state(), mission.get_status()
-    show_prev = ms["state"] in ("running", "recharging", "stopping") or bool(ms.get("actual_path"))
+    show_prev = ms["state"] in ("running", "recharging", "stopping", "paused") or bool(ms.get("actual_path"))
     return {
         "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
-        "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode, "mission": ms,
+        "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode,
+        "mission": _slice_mission_path(ms, since_path_idx),
         "keepout_sync": live["keepout_sync"], "error_state": mgr.error_state,
-        "last_motion": mgr.last_motion_summary, "preview": mgr.last_preview if show_prev else None,
+        "last_motion": mgr.last_motion_summary,
+        "preview": _slim_preview(mgr.last_preview) if show_prev else None,
+        "last_known_fuel_pct": _update_last_known_fuel(mgr, live["status"]),
     }
 
 
@@ -261,7 +297,19 @@ async def h_estop(request):
 
 async def h_dock(request):
     c = _ctx(request)
-    return await json_bg(c["start_dock"], c["mgr"], c["mission"], "api dock", True)
+    return await json_bg(c["start_dock"], c["mgr"], c["mission"], "api dock", False)
+
+
+async def h_pause(request):
+    return await json_bg(_ctx(request)["mission"].pause)
+
+
+async def h_resume(request):
+    return await json_bg(_ctx(request)["mission"].resume)
+
+
+async def h_calib_cancel(request):
+    return await json_bg(_ctx(request)["calibrator"].cancel)
 
 
 async def h_diag(request):
@@ -295,7 +343,8 @@ async def h_meta(request):
 
 async def h_state(request):
     c = _ctx(request)
-    return await json_bg(build_state_payload, c["mgr"], c["mission"])
+    since = _parse_since_path_idx(getattr(request, "query", None))
+    return await json_bg(build_state_payload, c["mgr"], c["mission"], since)
 
 
 async def h_wake(request):

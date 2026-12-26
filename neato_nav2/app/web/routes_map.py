@@ -237,7 +237,7 @@ def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
 
 
 def _should_use_live_map(layer: str, stack_mode: str) -> bool:
-    return (layer == "slam" and stack_mode in ("mapping", "remap")) or (layer == "composite" and stack_mode == "mapping")
+    return layer in ("slam", "composite") and stack_mode in ("mapping", "remap")
 
 
 def _render_non_slam_map(mgr, live_png, layer: str, show_lidar: bool, show_ir: bool, layer_flags):

@@ -172,16 +172,14 @@ def format_geom2_command(
 def format_cpp_snippet(k: dict) -> str:
     """Generate C++ constexpr defaults matching config/comp/nav2_tcp_bridge.h."""
     nk = _normalize_kinematics(k)
-    return "\n".join(
-        [
-            f"static constexpr float DEFAULT_WHEEL_BASE_M = {nk['wheel_base_m']:.4f}f;",
-            f"static constexpr float DEFAULT_D_FRONT_X = {nk['d_front_x']:.4f}f;",
-            f"static constexpr float DEFAULT_D_HALF_W = {nk['d_half_w']:.4f}f;",
-            f"static constexpr float DEFAULT_D_REAR_R = {nk['d_rear_r']:.4f}f;",
-            f"static constexpr float DEFAULT_LASER_X_OFFSET = {nk['laser_x_offset']:.4f}f;",
-            f"static constexpr float DEFAULT_WALL_SENSOR_ZERO_MM = {nk['wall_sensor_zero_mm']:.1f}f;",
-        ]
-    )
+    return "\n".join([
+        f"static constexpr float DEFAULT_WHEEL_BASE_M = {nk['wheel_base_m']:.4f}f;",
+        f"static constexpr float DEFAULT_D_FRONT_X = {nk['d_front_x']:.4f}f;",
+        f"static constexpr float DEFAULT_D_HALF_W = {nk['d_half_w']:.4f}f;",
+        f"static constexpr float DEFAULT_D_REAR_R = {nk['d_rear_r']:.4f}f;",
+        f"static constexpr float DEFAULT_LASER_X_OFFSET = {nk['laser_x_offset']:.4f}f;",
+        f"static constexpr float DEFAULT_WALL_SENSOR_ZERO_MM = {nk['wall_sensor_zero_mm']:.1f}f;",
+    ])
 
 
 def _parse_kv(text: str) -> dict:
@@ -230,6 +228,7 @@ class KinematicsCalibrator:
         self.message = "Ready"
         self.error = ""
         self.draft = {}
+        self.cancel_ev = threading.Event()
 
     def _log(self, msg: str):
         if self.logger:
@@ -344,13 +343,18 @@ class KinematicsCalibrator:
         with self.lock:
             if self.active:
                 raise RuntimeError(f"Calibration step '{self.current_step}' already running")
-            self.active = True
-            self.current_step = step_name
-            self.progress = 0
+            self.cancel_ev.clear()
+            self.active, self.current_step, self.progress = True, step_name, 0
             self.total_steps = 13 if step_name == "spin" else 1
-            self.error = ""
-            self.message = f"Running {step_name}..."
+            self.error, self.message = "", f"Running {step_name}..."
         threading.Thread(target=self._run_worker, args=(step_name,), daemon=True).start()
+
+    def cancel(self) -> dict:
+        self.cancel_ev.set()
+        with self.lock:
+            if self.active:
+                self.message = "Cancelling calibration..."
+            return {"success": True, "cancelling": True, "active": self.active}
 
     def _sample_right_wall_once(self, sock, buf):
         val = read_wall_sensor_sample(self, sock, buf)
@@ -380,6 +384,8 @@ class KinematicsCalibrator:
         return step_res, msg
 
     def _capture_one_spin_step(self, sock, buf, step: int) -> dict:
+        if self.cancel_ev.is_set():
+            raise RuntimeError("Calibration cancelled by user")
         dig = _parse_kv(self._send_cmd(sock, buf, "GetDigitalSensors"))
         tripped = [k for k in SENSOR_FLAGS if dig.get(k, "0") == "1"]
         if tripped:
@@ -393,7 +399,8 @@ class KinematicsCalibrator:
     def _advance_spin_if_more(self, sock, buf, step: int):
         if step < 12:
             self._send_cmd(sock, buf, "SetMotor LWheelDist -67 RWheelDist 67 Speed 55")
-            time.sleep(2.4)
+            if self.cancel_ev.wait(timeout=2.4):
+                raise RuntimeError("Calibration cancelled by user")
 
     def _capture_spin_steps(self, sock, buf) -> list:
         steps_data = []

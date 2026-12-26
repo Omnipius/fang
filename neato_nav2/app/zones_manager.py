@@ -316,13 +316,11 @@ class ZonesManager:
 
     def _rename_room_locked(self, room_id: str, clean_name: str, color: str) -> dict:
         zones_list = self.data.get("cleaning_zones") or []
-        other_ids = {z["id"] for z in zones_list if z["id"] != room_id}
         target = self._find_by_id(zones_list, room_id)
         if target is None:
             raise KeyError(f"Room '{room_id}' not found")
-        new_id = self._unique_id(_slugify(clean_name, "room"), other_ids)
-        self._apply_rename_entry(target, new_id, clean_name, color)
-        self._sync_renamed_label(room_id, new_id, clean_name, color, target)
+        self._apply_rename_entry(target, room_id, clean_name, color)
+        self._sync_renamed_label(room_id, room_id, clean_name, color, target)
         self._save_locked()
         return copy.deepcopy(target)
 

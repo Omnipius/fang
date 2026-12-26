@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Home Assistant MQTT Discovery payload builders and persisted topic registry."""
+
+import json
+import os
+
+_VACUUM_STATE_MAP = {
+    "cleaning": "cleaning",
+    "navigating": "cleaning",
+    "paused": "paused",
+    "docked": "docked",
+    "returning": "returning",
+    "error": "error",
+}
+
+
+def device_block(prefix: str, robot_name: str, sw_version: str) -> dict:
+    return {
+        "identifiers": [prefix],
+        "name": robot_name,
+        "manufacturer": "Neato / ROS 2 Jazzy",
+        "model": "Botvac Nav2 Add-on",
+        "sw_version": sw_version,
+    }
+
+
+def _base_cfg(prefix: str, avail: list, device: dict, oid: str, name, domain: str) -> dict:
+    return {
+        "has_entity_name": True,
+        "name": name,
+        "default_entity_id": f"{domain}.{prefix}_{oid}" if oid else f"{domain}.{prefix}",
+        "unique_id": f"{prefix}_{oid}" if oid else f"{prefix}_vacuum",
+        "availability": avail,
+        "device": device,
+    }
+
+
+def _add_core_entities(desired: dict, prefix: str, avail: list, device: dict):
+    vac = _base_cfg(prefix, avail, device, "", None, "vacuum")
+    vac.update({
+        "schema": "state",
+        "state_topic": f"{prefix}/vacuum_state",
+        "command_topic": f"{prefix}/cmd/vacuum",
+        "supported_features": ["start", "stop", "pause", "return_home", "battery", "status"],
+    })
+    desired[f"homeassistant/vacuum/{prefix}/vacuum/config"] = vac
+
+    state_cfg = _base_cfg(prefix, avail, device, "state", "State", "sensor")
+    state_cfg.update({
+        "state_topic": f"{prefix}/state",
+        "value_template": "{{ value_json.state }}",
+        "json_attributes_topic": f"{prefix}/state",
+        "icon": "mdi:robot-vacuum",
+    })
+    desired[f"homeassistant/sensor/{prefix}/state/config"] = state_cfg
+
+    batt_cfg = _base_cfg(prefix, avail, device, "battery", "Battery", "sensor")
+    batt_cfg.update({
+        "device_class": "battery",
+        "unit_of_measurement": "%",
+        "state_class": "measurement",
+        "state_topic": f"{prefix}/state",
+        "value_template": "{{ value_json.fuel_pct }}",
+    })
+    desired[f"homeassistant/sensor/{prefix}/battery/config"] = batt_cfg
+
+
+def _add_binary_sensors(desired: dict, prefix: str, avail: list, device: dict):
+    docked = _base_cfg(prefix, avail, device, "docked", "Docked", "binary_sensor")
+    docked.update({
+        "device_class": "plug",
+        "state_topic": f"{prefix}/state",
+        "value_template": "{{ 'ON' if value_json.ext_pwr == 1 else 'OFF' }}",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+    })
+    desired[f"homeassistant/binary_sensor/{prefix}/docked/config"] = docked
+
+    err = _base_cfg(prefix, avail, device, "error", "Fault", "binary_sensor")
+    err.update({
+        "device_class": "problem",
+        "entity_category": "diagnostic",
+        "state_topic": f"{prefix}/state",
+        "value_template": "{{ 'ON' if value_json.error_code else 'OFF' }}",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+    })
+    desired[f"homeassistant/binary_sensor/{prefix}/error/config"] = err
+
+
+def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: dict):
+    for oid, name, icon, cmd, cat in (
+        ("clean_all", "Clean All Zones", "mdi:broom", f"{prefix}/cmd/clean_all", None),
+        ("stop", "Stop", "mdi:stop-circle-outline", f"{prefix}/cmd/stop", None),
+        ("dock", "Return to Dock", "mdi:home-import-outline", f"{prefix}/cmd/dock", None),
+        ("clear_error", "Clear Error", "mdi:alert-remove-outline", f"{prefix}/cmd/clear_error", "diagnostic"),
+    ):
+        cfg = _base_cfg(prefix, avail, device, oid, name, "button")
+        cfg.update({"command_topic": cmd, "icon": icon})
+        if cat:
+            cfg["entity_category"] = cat
+        desired[f"homeassistant/button/{prefix}/{oid}/config"] = cfg
+    for z in zones.get("cleaning_zones", []):
+        zid = z["id"]
+        cfg = _base_cfg(prefix, avail, device, f"clean_{zid}", f"Clean {z['name']}", "button")
+        cfg.update({"command_topic": f"{prefix}/cmd/clean/{zid}", "icon": "mdi:robot-vacuum-variant"})
+        desired[f"homeassistant/button/{prefix}/clean_{zid}/config"] = cfg
+
+
+def _add_zone_switches(desired: dict, prefix: str, avail: list, device: dict, items: list, kind: str, label: str, icon: str):
+    for z in items:
+        zid = z["id"]
+        cfg = _base_cfg(prefix, avail, device, f"{kind}_{zid}", f"{label}: {z['name']}", "switch")
+        cfg.update({
+            "command_topic": f"{prefix}/cmd/{kind}/{zid}",
+            "state_topic": f"{prefix}/{kind}/{zid}/state",
+            "payload_on": "ON", "payload_off": "OFF",
+            "state_on": "ON", "state_off": "OFF",
+            "icon": icon,
+        })
+        desired[f"homeassistant/switch/{prefix}/{kind}_{zid}/config"] = cfg
+
+
+def build_discovery_map(prefix: str, robot_name: str, sw_version: str, zones: dict) -> dict:
+    """Build complete Home Assistant MQTT Discovery topic->payload map."""
+    device = device_block(prefix, robot_name, sw_version)
+    avail = [{"topic": f"{prefix}/availability"}]
+    desired = {}
+    _add_core_entities(desired, prefix, avail, device)
+    _add_binary_sensors(desired, prefix, avail, device)
+    _add_buttons(desired, prefix, avail, device, zones)
+    _add_zone_switches(desired, prefix, avail, device, zones.get("keepout_zones", []), "keepout", "Keep-Out", "mdi:cancel")
+    _add_zone_switches(desired, prefix, avail, device, zones.get("brush_off_zones", []), "brush_off", "Brush-Off", "mdi:brush-off")
+    return desired
+
+
+def build_vacuum_state_payload(state: dict) -> dict:
+    """Build HA MQTT state-schema payload for the native vacuum entity."""
+    raw = str((state or {}).get("state") or "idle").strip().lower()
+    return {
+        "state": _VACUUM_STATE_MAP.get(raw, "idle"),
+        "battery_level": int(round(float((state or {}).get("fuel_pct") or 0))),
+    }
+
+
+def load_persisted_topics(path: str) -> set:
+    """Load previously published discovery topics from JSON (empty set if missing/corrupt)."""
+    if not path or not os.path.isfile(path):
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return set(data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def save_persisted_topics(path: str, topics: set) -> None:
+    """Persist published discovery topics atomically so stale broker configs purge on restart."""
+    if not path:
+        return
+    try:
+        parent = os.path.dirname(path)
+        if parent and not os.path.isdir(parent):
+            return
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(sorted(topics), f)
+        os.replace(tmp, path)
+    except Exception:
+        pass

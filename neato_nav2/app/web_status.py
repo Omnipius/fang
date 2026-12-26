@@ -58,6 +58,13 @@ async def _shutdown_manager(mgr):
         mgr.mqtt_bridge.stop()
 
 
+def _toggle_brush_off_mqtt(mgr, bid: str, val):
+    mgr.zones_mgr.toggle_brush_off(bid, val)
+    if mgr.mqtt_bridge:
+        mgr.mqtt_bridge.publish_discovery()
+        mgr.mqtt_bridge.publish_state()
+
+
 def create_app():
     ensure_floors_migrated()
     meta = load_map_meta()
@@ -79,6 +86,9 @@ def create_app():
         logger=mgr.get_logger(),
         sw_version=ADDON_VERSION,
         on_clear_error=lambda: clear_all_errors(mgr, mission),
+        on_pause=mission.pause,
+        on_resume=mission.resume,
+        on_toggle_brush_off=lambda bid, val: _toggle_brush_off_mqtt(mgr, bid, val),
     )
     start_idle_watchdog(mgr, mission)
 

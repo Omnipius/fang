@@ -191,7 +191,7 @@ class WebRoutesAndMissionTests(unittest.TestCase):
             labels = zm.get_all()["room_labels"]
             self.assertEqual(len(labels), 1)
             self.assertEqual(labels[0]["name"], "Kitchen")
-            self.assertEqual(labels[0]["id"], "kitchen")
+            self.assertEqual(labels[0]["id"], "room_1")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
