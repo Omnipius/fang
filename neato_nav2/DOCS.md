@@ -39,8 +39,8 @@ Companion entities used during auto-recharge (`update_status`, `fuel_percent`, `
 
 ### 3. Map Your Home (or Supply an Existing Map)
 
-- **Option A — Built-in "Map Home" / "Quiet Auto-Map":** Place the Neato on its dock, open the Ingress UI, and start mapping (`POST /api/mapping/start`). Click **Save Map** (`POST /api/mapping/save`) to store `/config/neato_nav2/map.{pgm,yaml}` and compute initial dock calibration.
-- **Option B — Existing ROS Floorplan Map:** Copy `map.pgm` and `map.yaml` (`image: map.pgm`) to `/config/neato_nav2/` and restart the add-on.
+- **Option A — Built-in "Map Home" / "Quiet Auto-Map":** Place the Neato on its dock, open the Ingress UI, and start mapping (`POST /api/mapping/start`). Click **Save Map** (`POST /api/mapping/save`) to store `/config/neato_nav2/map.{pgm,yaml}` (mounted inside the add-on container at `/homeassistant/neato_nav2/`) and compute initial dock calibration.
+- **Option B — Existing ROS Floorplan Map:** Copy `map.pgm` and `map.yaml` (`image: map.pgm`) to `/config/neato_nav2/` (`/homeassistant/neato_nav2/` inside the container) and restart the add-on.
 
 ### 4. Calibrate Robot Kinematics
 
@@ -82,6 +82,15 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 | `brush_stall_rpm` | `450` | Sustained brush RPM below this triggers entanglement pause/back-off |
 | `lds_min_range_m` | `0.16` | Minimum valid LIDAR range (m) |
 | `lds_max_range_m` | `5.05` | Maximum valid LIDAR range (m) |
+| `terrain_tilt_thresh_deg` | `3.5` | Minimum sustained tilt (deg) before terrain hazard recovery triggers |
+| `cliff_sensor_mm` | `80.0` | Drop-sensor threshold (mm) triggering brake/retract and cliff exclusion |
+| `robot_backend` | `fang_esp32` | Transport backend: `fang_esp32` (TCP:9100 bridge) or `ros2_cmd_vel` (generic ROS 2 `/cmd_vel`) |
+| `chassis_shape` | `d_shape` | Footprint shape: `d_shape` or `round` |
+| `chassis_radius_m` | `0.168` | Outer chassis radius (m) when `chassis_shape` is `round` |
+| `brush_offset_x_m` | `0.105` | Forward offset (m) of main brush bar from `base_link` (`0.0` for center brush) |
+| `brush_width_m` | `0.28` | Effective main brush width (m) |
+| `wall_sensor` | `right` | Side wall IR sensor location: `right`, `left`, or `none` |
+| `timezone` | `UTC` | IANA timezone name used for local timestamps |
 
 ## Attribution & License
 
