@@ -78,6 +78,12 @@ if [ -f /data/options.json ]; then
     export NEATO_LDS_MAX_RANGE_M="$(jq -r '.lds_max_range_m // 5.05' /data/options.json)"
     export NEATO_TERRAIN_TILT_DEG="$(jq -r '.terrain_tilt_thresh_deg // 3.5' /data/options.json)"
     export NEATO_CLIFF_THRESH_MM="$(jq -r '.cliff_sensor_mm // 80.0' /data/options.json)"
+    export NEATO_ROBOT_BACKEND="$(jq -r '.robot_backend // "fang_esp32"' /data/options.json)"
+    export NEATO_CHASSIS_SHAPE="$(jq -r '.chassis_shape // "d_shape"' /data/options.json)"
+    export NEATO_CHASSIS_RADIUS_M="$(jq -r '.chassis_radius_m // 0.168' /data/options.json)"
+    export NEATO_BRUSH_OFFSET_X_M="$(jq -r '.brush_offset_x_m // 0.105' /data/options.json)"
+    export NEATO_BRUSH_WIDTH_M="$(jq -r '.brush_width_m // 0.28' /data/options.json)"
+    export NEATO_WALL_SENSOR="$(jq -r '.wall_sensor // "right"' /data/options.json)"
     export NEATO_TIMEZONE="$(jq -r '.timezone // "UTC"' /data/options.json)"
 fi
 

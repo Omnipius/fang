@@ -58,8 +58,8 @@ class BumperRecoveryMixin:
         return min(vals) if vals else 9.9
 
     @staticmethod
-    def _collect_side_pts(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float) -> list:
-        return [pt for d in deg_range if (pt := side_ray_to_pt(ranges, d, side_sign, lx_off, d_half_w)) is not None]
+    def _collect_side_pts(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, blind_sectors=None) -> list:
+        return [pt for d in deg_range if (pt := side_ray_to_pt(ranges, d, side_sign, lx_off, d_half_w, blind_sectors=blind_sectors)) is not None]
 
     @staticmethod
     def _has_inlier_span(inliers: list) -> bool:
@@ -86,15 +86,15 @@ class BumperRecoveryMixin:
         return cls._fit_line_slope_rms(inliers) if inliers else None
 
     @staticmethod
-    def _fit_side_wall_line(ranges: list, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, t_front: float):
+    def _fit_side_wall_line(ranges: list, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, t_front: float, blind_sectors=None):
         deg_range = range(245, 336) if side_sign < 0 else range(25, 116)
-        fit = BumperRecoveryMixin._ols_side_wall(BumperRecoveryMixin._collect_side_pts(ranges, deg_range, side_sign, lx_off, d_half_w))
+        fit = BumperRecoveryMixin._ols_side_wall(BumperRecoveryMixin._collect_side_pts(ranges, deg_range, side_sign, lx_off, d_half_w, blind_sectors=blind_sectors))
         if fit is None:
             return False, 0.0, 9.9, False
         slope, ry0 = fit
         fit_th = math.atan(slope)
         wall_gap = max(0.0, min(ry0, ry0 + slope * d_front_x) * math.cos(fit_th) - d_half_w)
-        protrusion = BumperRecoveryMixin._has_side_protrusion(ranges, deg_range, side_sign, lx_off, d_half_w, d_front_x, ry0, slope)
+        protrusion = BumperRecoveryMixin._has_side_protrusion(ranges, deg_range, side_sign, lx_off, d_half_w, d_front_x, ry0, slope, blind_sectors=blind_sectors)
         return True, (fit_th if side_sign < 0 else -fit_th), wall_gap, protrusion
 
     @staticmethod
@@ -111,13 +111,13 @@ class BumperRecoveryMixin:
         return 0.08 <= px <= (d_front_x + 0.14) and (d_half_w - 0.055) <= s_py <= (d_half_w + 0.030) and s_py < (ry0 + slope * px) - 0.018
 
     @staticmethod
-    def _side_ray_protrudes(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float) -> bool:
-        r = BumperRecoveryMixin._valid_side_ray(ranges, d)
+    def _side_ray_protrudes(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float, blind_sectors=None) -> bool:
+        r = BumperRecoveryMixin._valid_side_ray(ranges, d, blind_sectors=blind_sectors)
         return r is not None and BumperRecoveryMixin._ray_is_protrusion(r, d, side_sign, lx_off, d_half_w, d_front_x, ry0, slope)
 
     @staticmethod
-    def _has_side_protrusion(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float) -> bool:
-        return any(BumperRecoveryMixin._side_ray_protrudes(ranges, d, side_sign, lx_off, d_half_w, d_front_x, ry0, slope) for d in deg_range)
+    def _has_side_protrusion(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float, blind_sectors=None) -> bool:
+        return any(BumperRecoveryMixin._side_ray_protrudes(ranges, d, side_sign, lx_off, d_half_w, d_front_x, ry0, slope, blind_sectors=blind_sectors) for d in deg_range)
 
     @classmethod
     def _bump_sector_min(cls, ranges: list, bmask: int, side_sign: int) -> float:
@@ -130,8 +130,9 @@ class BumperRecoveryMixin:
         front_min, rear_min = self._min_lidar_sector(ranges, -18, 18), self._min_lidar_sector(ranges, 155, 205)
         side_sign = bumper_side_sign(bmask)
         bump_sec = self._bump_sector_min(ranges, bmask, side_sign)
+        blind_sectors = self.kinematics.get("blind_sectors_deg") if isinstance(self.kinematics, dict) else None
         has_wall, wall_ang, wall_gap, protrusion = (
-            self._fit_side_wall_line(ranges, side_sign, lx_off, d_half_w, d_front_x, t_front)
+            self._fit_side_wall_line(ranges, side_sign, lx_off, d_half_w, d_front_x, t_front, blind_sectors=blind_sectors)
             if side_sign != 0 else (False, 0.0, 9.9, False)
         )
         return {

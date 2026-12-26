@@ -28,11 +28,15 @@ def _clean_blind_pairs(val) -> list:
     return [p for item in val if (p := _coerce_blind_pair(item)) is not None]
 
 
+def _nonempty_blind_pairs(val, default_val):
+    clean = _clean_blind_pairs(val)
+    return clean if clean else [list(p) for p in default_val]
+
+
 def _coerce_list(val, default_val):
     if not isinstance(val, (list, tuple)):
         return [list(p) for p in default_val]
-    clean = _clean_blind_pairs(val)
-    return clean if clean else [list(p) for p in default_val]
+    return [] if len(val) == 0 else _nonempty_blind_pairs(val, default_val)
 
 
 def coerce_value(val, default_val):
@@ -57,6 +61,34 @@ def apply_wheel_base_env(out: dict):
         out["wheel_base_m"] = wb
 
 
+def _apply_env_float(out: dict, env_name: str, key: str, lo: float, hi: float):
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return
+    try:
+        val = float(raw)
+    except ValueError:
+        return
+    if lo <= val <= hi:
+        out[key] = val
+
+
+def _apply_env_choice(out: dict, env_name: str, key: str, allowed: tuple):
+    raw = os.environ.get(env_name, "").strip().lower()
+    if raw in allowed:
+        out[key] = raw
+
+
+def apply_env_kinematics_defaults(out: dict):
+    """Apply optional env overrides for wheelbase, chassis shape/radius, brush, and wall sensor."""
+    apply_wheel_base_env(out)
+    _apply_env_choice(out, "NEATO_CHASSIS_SHAPE", "chassis_shape", ("d_shape", "round"))
+    _apply_env_float(out, "NEATO_CHASSIS_RADIUS_M", "chassis_radius_m", 0.08, 0.40)
+    _apply_env_float(out, "NEATO_BRUSH_OFFSET_X_M", "brush_offset_x_m", -0.20, 0.25)
+    _apply_env_float(out, "NEATO_BRUSH_WIDTH_M", "brush_width_m", 0.08, 0.50)
+    _apply_env_choice(out, "NEATO_WALL_SENSOR", "wall_sensor", ("right", "left", "none"))
+
+
 def format_geom2_fields(nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float) -> str:
     cw = 1 if nk.get("lds_is_cw") else 0
     return (
@@ -74,7 +106,8 @@ def format_geom2_fields(nk: dict, max_lin: float, max_ang: float, lds_min_m: flo
 
 def angle_in_blind_sectors(deg: int, sectors) -> bool:
     dd = deg % 360
-    for pair in sectors or ((248, 258), (294, 302)):
+    eff = ((248, 258), (294, 302)) if sectors is None else sectors
+    for pair in eff:
         if len(pair) >= 2 and int(pair[0]) <= dd <= int(pair[1]):
             return True
     return False

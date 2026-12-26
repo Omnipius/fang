@@ -9,6 +9,7 @@ import threading
 import numpy as np
 from PIL import Image
 
+from chassis_geom import brush_geometry
 from web.cleaned_tracker_helpers import (
     disk_offsets_for_half_w, init_brush_offsets, paint_cell_if_new,
     pose_within_jump, regular_pt_due, seg_sample_tally, sweep_brush_cells,
@@ -16,10 +17,20 @@ from web.cleaned_tracker_helpers import (
 )
 
 
+def _safe_load_kin(kin):
+    if kin is not None:
+        return kin
+    try:
+        from kinematics_calibrator import load_kinematics
+        return load_kinematics()
+    except Exception:
+        return {}
+
+
 class CleanedAreaTracker:
     """Tracks cleaned world floor cells, actual path trajectory, and brush swatch overlay."""
 
-    def __init__(self, meta: dict):
+    def __init__(self, meta: dict, kin: dict = None):
         self.lock = threading.Lock()
         self.w, self.h, self.res = int(meta.get("width", 160)), int(meta.get("height", 160)), float(meta.get("resolution", 0.05))
         origin = meta.get("origin") or [0.0, 0.0, 0.0]
@@ -27,7 +38,11 @@ class CleanedAreaTracker:
         self.grid, self._committed_grid = np.zeros((self.h, self.w), dtype=bool), np.zeros((self.h, self.w), dtype=bool)
         self.version, self.actual_path, self._path_meta = 0, [], []
         self._last_fix_seq, self._last_fix_idx, self._last_fix_tf, self._last_stamp_pose = None, 0, None, None
-        self._stamp_step, self._stamp_offsets = init_brush_offsets(self.res)
+        bx, bw, bd = brush_geometry(_safe_load_kin(kin))
+        self._brush_offset_x_m, self._brush_width_m = bx, bw
+        lat = round(0.43 * bw, 3)
+        self._swath_lat = (-lat, 0.0, lat)
+        self._stamp_step, self._stamp_offsets = init_brush_offsets(self.res, bx, bw, bd)
 
     @staticmethod
     def _wrap_angle(a: float) -> float:
@@ -241,11 +256,11 @@ class CleanedAreaTracker:
         eff_th = self._resolve_ahead_yaw(x, y, th, goal_xy)
         ct, st, n_steps = math.cos(eff_th), math.sin(eff_th), max(2, int(round(lookahead_m / 0.05))) + 1
         with self.lock:
-            cleaned, total = self._tally_brush_pairs([self._brush_swath_counts(x + (0.08 + i * 0.05) * ct, y + (0.08 + i * 0.05) * st, -st, ct, (-0.12, 0.0, 0.12)) for i in range(n_steps)])
+            cleaned, total = self._tally_brush_pairs([self._brush_swath_counts(x + (0.08 + i * 0.05) * ct, y + (0.08 + i * 0.05) * st, -st, ct, self._swath_lat) for i in range(n_steps)])
         return total >= 6 and (cleaned / float(total)) >= float(min_ratio)
 
     def _strip_all_cleaned(self, bx: float, by: float, nx: float, ny: float) -> bool:
-        cln, tot = self._brush_swath_counts(bx, by, nx, ny, (-0.12, 0.0, 0.12))
+        cln, tot = self._brush_swath_counts(bx, by, nx, ny, self._swath_lat)
         return tot >= 2 and cln == tot
 
     def _clean_run_vec(self, x: float, y: float, th: float, max_m: float, goal_xy):
@@ -313,7 +328,7 @@ class CleanedAreaTracker:
             return False
         tx, ty, steps = (x1 - x0) / dist, (y1 - y0) / dist, max(3, int(round(dist / 0.05)))
         with self.lock:
-            cleaned, total = self._tally_brush_pairs([self._brush_swath_counts(x0 + (i / float(steps)) * dist * tx, y0 + (i / float(steps)) * dist * ty, -ty, tx, (-0.12, 0.0, 0.12)) for i in range(steps + 1)])
+            cleaned, total = self._tally_brush_pairs([self._brush_swath_counts(x0 + (i / float(steps)) * dist * tx, y0 + (i / float(steps)) * dist * ty, -ty, tx, self._swath_lat) for i in range(steps + 1)])
         return total >= 12 and (cleaned / float(total)) >= 0.95
 
     def cleaned_area_m2(self) -> float:

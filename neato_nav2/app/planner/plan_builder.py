@@ -8,6 +8,7 @@ import os
 import numpy as np
 from PIL import Image
 
+from chassis_geom import chassis_radius_m, normalize_chassis_shape, normalize_wall_sensor
 from grid_ops import cells_for_m
 from planner.cell_order import insert_pockets_min_cost, order_blocks_hk_multi, order_furniture_loops_opt
 from planner.edge_planner import (
@@ -310,9 +311,27 @@ def _small_obs_dist_m(small_obs: np.ndarray, h: int, w: int, res: float) -> np.n
     return _distance_from_obstacles(small_obs, max_dist=0.80 / res) * res if np.any(small_obs) else np.full((h, w), 9.9)
 
 
-def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, edge_clearance_m, display_pgm, leg_clearance_m, live_env_pgm, all_zones, kin):
-    d_front_x, d_half_w = float(kin.get("d_front_x", NEATO_FRONT_X)), float(kin.get("d_half_w", NEATO_HALF_W))
+def _resolve_chassis_dims(kin: dict, edge_clearance_m: float) -> tuple:
+    chassis_shape = normalize_chassis_shape(kin)
+    is_round = chassis_shape == "round"
+    eff_r = chassis_radius_m(kin)
+    d_front_x = eff_r if is_round else float(kin.get("d_front_x", NEATO_FRONT_X))
+    d_half_w = eff_r if is_round else float(kin.get("d_half_w", NEATO_HALF_W))
     wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
+    return chassis_shape, is_round, eff_r, d_front_x, d_half_w, wall_offset_m
+
+
+def _edge_safe_erode(free_solid: np.ndarray, edge_box_r: int, is_round: bool) -> np.ndarray:
+    return _disk_erosion(free_solid, edge_box_r) if is_round else _box_erosion(free_solid, edge_box_r)
+
+
+def _inside_backup_for_shape(d_front_x: float, d_half_w: float, is_round: bool) -> float:
+    return 0.0 if is_round else round(max(0.060, math.hypot(d_front_x, d_half_w) - d_front_x), 3)
+
+
+def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, edge_clearance_m, display_pgm, leg_clearance_m, live_env_pgm, all_zones, kin):
+    chassis_shape, is_round, eff_r, d_front_x, d_half_w, wall_offset_m = _resolve_chassis_dims(kin, edge_clearance_m)
+    wall_sensor = normalize_wall_sensor(kin)
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
     with Image.open(map_pgm) as im:
         arr = np.array(im.convert("L"))
@@ -328,14 +347,16 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     solid_obs, small_obs = _split_solid_and_small_obs(phys_obs, legs_occ, res)
     free_solid = (~solid_obs) & (~keepout_obs)
     safe_walls = _keep_reachable_component(_disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res)))), start_rc)
-    edge_safe_walls = _keep_reachable_component(_box_erosion(free_solid, edge_box_r), start_rc)
+    edge_safe_walls = _keep_reachable_component(_edge_safe_erode(free_solid, edge_box_r, is_round), start_rc)
     leg_blocked = _dilate_small_obs(small_obs, free, leg_cells)
     tight_leg_blocked = _dilate_small_obs(small_obs, free, max(1.0, (d_half_w + 0.015) / res))
     probe_leg_blocked = _dilate_small_obs(small_obs, free, max(1.0, (d_half_w + 0.008) / res))
     edge_leg_blocked = _cluster_dense_legs(small_obs & (wall_occ | legs_occ), max(1, int(math.ceil(leg_cells))), res=res)
+    inside_backup_m = _inside_backup_for_shape(d_front_x, d_half_w, is_round)
     return {
         "h": h, "w": w, "res": res, "ox": ox, "oy": oy, "kin": kin, "d_half_w": d_half_w,
-        "inside_backup_m": round(max(0.060, math.hypot(d_front_x, d_half_w) - d_front_x), 3), "outside_backup_max_m": round(d_front_x + 0.045, 3),
+        "chassis_shape": chassis_shape, "chassis_radius_m": eff_r, "wall_sensor": wall_sensor,
+        "inside_backup_m": inside_backup_m, "outside_backup_max_m": round(d_front_x + 0.045, 3),
         "edge_box_r": edge_box_r, "inside_shift_cells": max(0.0, (wall_offset_m / res) - (edge_box_r + 0.5)),
         "lane_spacing_m": lane_spacing_m, "lane_step": max(4, int(round(lane_spacing_m / res))),
         "perimeter_pass": perimeter_pass, "start_rc": start_rc, "wall_occ": wall_occ, "small_obs": small_obs,

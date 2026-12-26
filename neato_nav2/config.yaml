@@ -44,6 +44,12 @@ options:
   lds_max_range_m: 5.05
   terrain_tilt_thresh_deg: 3.5
   cliff_sensor_mm: 80.0
+  robot_backend: "fang_esp32"
+  chassis_shape: "d_shape"
+  chassis_radius_m: 0.168
+  brush_offset_x_m: 0.105
+  brush_width_m: 0.28
+  wall_sensor: "right"
   timezone: "UTC"
 schema:
   robot_host: str
@@ -71,4 +77,10 @@ schema:
   lds_max_range_m: "float(1.5,15.0)"
   terrain_tilt_thresh_deg: "float(2.0,12.0)"
   cliff_sensor_mm: "float(30.0,300.0)"
+  robot_backend: "list(fang_esp32|ros2_cmd_vel)"
+  chassis_shape: "list(d_shape|round)"
+  chassis_radius_m: "float(0.08,0.40)"
+  brush_offset_x_m: "float(-0.20,0.25)"
+  brush_width_m: "float(0.08,0.50)"
+  wall_sensor: "list(right|left|none)"
   timezone: str

@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Shared chassis shape (D-shape vs round), brush swath, and wall-sensor geometry helpers."""
+
+import math
+
+DEFAULT_D_FRONT_X = 0.1525
+DEFAULT_D_HALF_W = 0.1680
+DEFAULT_D_REAR_R = 0.1836
+DEFAULT_BRUSH_OFFSET_X = 0.105
+DEFAULT_BRUSH_WIDTH = 0.280
+DEFAULT_BRUSH_DEPTH = 0.105
+
+
+def normalize_chassis_shape(kin: dict | None) -> str:
+    """Return 'round' or 'd_shape' from kinematics mapping."""
+    raw = str((kin or {}).get("chassis_shape", "d_shape")).strip().lower()
+    return "round" if raw == "round" else "d_shape"
+
+
+def normalize_wall_sensor(kin: dict | None) -> str:
+    """Return 'right', 'left', or 'none' from kinematics mapping."""
+    raw = str((kin or {}).get("wall_sensor", "right")).strip().lower()
+    return raw if raw in ("left", "none") else "right"
+
+
+def wall_side_sign(wall_sensor: str) -> int:
+    """Return lateral sign for wall sensor (-1 right, +1 left, 0 none)."""
+    norm = str(wall_sensor or "right").strip().lower()
+    if norm == "left":
+        return 1
+    return 0 if norm == "none" else -1
+
+
+def chassis_radius_m(kin: dict | None) -> float:
+    """Return clamped outer chassis radius (m) for round robots."""
+    src = kin or {}
+    raw = src.get("chassis_radius_m", src.get("d_half_w", DEFAULT_D_HALF_W))
+    return max(0.08, float(raw))
+
+
+def brush_geometry(kin: dict | None) -> tuple[float, float, float]:
+    """Return clamped (brush_offset_x_m, brush_width_m, brush_depth_m)."""
+    src = kin or {}
+    off_x = float(src.get("brush_offset_x_m", DEFAULT_BRUSH_OFFSET_X))
+    width = max(0.08, float(src.get("brush_width_m", DEFAULT_BRUSH_WIDTH)))
+    depth = max(0.04, float(src.get("brush_depth_m", DEFAULT_BRUSH_DEPTH)))
+    return off_x, width, depth
+
+
+def _d_box_clearance(px: float, py: float, d_front_x: float, d_half_w: float) -> float:
+    r_fil = 0.018
+    dx, dy = px - (d_front_x - r_fil), abs(py) - (d_half_w - r_fil)
+    base = max(dx, dy) if (dx <= 0.0 and dy <= 0.0) else math.hypot(max(0.0, dx), max(0.0, dy))
+    return base - r_fil
+
+
+def chassis_point_clearance(
+    px: float,
+    py: float,
+    d_front_x: float,
+    d_half_w: float,
+    rear_cx: float,
+    shape: str = "d_shape",
+    radius_m: float = DEFAULT_D_HALF_W,
+) -> float:
+    """Signed clearance (m) from robot-frame point (px, py) to chassis boundary."""
+    if str(shape).strip().lower() == "round":
+        return math.hypot(px, py) - float(radius_m)
+    if px >= rear_cx:
+        return _d_box_clearance(px, py, d_front_x, d_half_w)
+    return math.hypot(px - rear_cx, py) - d_half_w
+
+
+def _round_perimeter_points(radius_m: float, count: int = 16) -> list[tuple[float, float]]:
+    r = max(0.08, float(radius_m))
+    return [(r * math.cos(2.0 * math.pi * i / count), r * math.sin(2.0 * math.pi * i / count)) for i in range(count)]
+
+
+def _d_shape_perimeter_points(d_front_x: float, d_half_w: float, d_rear_r: float) -> list[tuple[float, float]]:
+    rear_cx = min(0.0, -(float(d_rear_r) - float(d_half_w)))
+    pts = [
+        (d_front_x - 0.0053, d_half_w - 0.0053), (d_front_x, 0.5 * d_half_w),
+        (d_front_x, 0.0), (d_front_x, -0.5 * d_half_w), (d_front_x - 0.0053, -(d_half_w - 0.0053)),
+    ]
+    for lx in (0.13, 0.105, 0.08, 0.055, 0.03, 0.0):
+        pts.extend(((lx, d_half_w), (lx, -d_half_w)))
+    for deg in (102, 114, 126, 138, 152, 166, 180, 194, 208, 222, 234, 246, 258):
+        a = math.radians(deg)
+        pts.append((rear_cx + d_half_w * math.cos(a), d_half_w * math.sin(a)))
+    return pts
+
+
+def chassis_perimeter_points(
+    d_front_x: float,
+    d_half_w: float,
+    d_rear_r: float,
+    shape: str = "d_shape",
+    radius_m: float = None,
+) -> list[tuple[float, float]]:
+    """Sample robot-frame perimeter points for D-shape or round chassis clearance checks."""
+    if str(shape).strip().lower() == "round":
+        return _round_perimeter_points(float(d_half_w if radius_m is None else radius_m))
+    return _d_shape_perimeter_points(d_front_x, d_half_w, d_rear_r)

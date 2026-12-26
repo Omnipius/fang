@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pluggable robot hardware backends: Fang ESP32 TCP:9100 bridge vs generic ROS 2 /cmd_vel."""
+
+import math
+import os
+import time
+
+from geometry_msgs.msg import Twist
+
+from driver.geom_utils import quat_to_yaw
+
+
+_DEFAULT_ESP_CAPS = {
+    "gen": 3, "proto": 1, "tap": False, "accel": True,
+    "analog": True, "wall": True, "side_brush": False, "roam": False,
+}
+
+_ROS2_CAPS = {
+    "gen": 0, "proto": 0, "tap": False, "accel": False,
+    "analog": False, "wall": False, "side_brush": True, "roam": False,
+}
+
+
+class RobotBackend:
+    """Abstract interface separating NeatoDriver navigation from robot transport."""
+
+    name = "base"
+    uses_nav2_controller = False
+
+    def __init__(self, driver):
+        self.driver = driver
+
+    def is_connected(self) -> bool:
+        raise NotImplementedError
+
+    def engage(self) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def disengage(self) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def stop(self) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def send_velocity(self, lin_x: float, ang_z: float) -> bool:
+        raise NotImplementedError
+
+    def set_vacuum(self, on: bool, pct: int = 0) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def set_brush(self, on: bool, rpm: int = 0) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def set_side_brush(self, on: bool) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def capabilities(self) -> dict:
+        return dict(_DEFAULT_ESP_CAPS)
+
+
+class FangEsp32Backend(RobotBackend):
+    """Default backend wrapping the Fang ESP32 TCP:9100 serial-bridge protocol."""
+
+    name = "fang_esp32"
+    uses_nav2_controller = False
+
+    def is_connected(self) -> bool:
+        d = self.driver
+        return bool(getattr(d, "engaged", False) and getattr(d, "auto_mode", False) and getattr(d, "sock", None))
+
+    def engage(self) -> tuple[bool, str]:
+        return True, "Handled by Fang ESP32 handshake"
+
+    def disengage(self) -> tuple[bool, str]:
+        return True, "Handled by Fang ESP32 disengage"
+
+    def stop(self) -> tuple[bool, str]:
+        d = self.driver
+        sent = bool(d._send_line("#STOP")) if getattr(d, "sock", None) else False
+        return sent, ("Sent #STOP" if sent else "Bridge disconnected")
+
+    def send_velocity(self, lin_x: float, ang_z: float) -> bool:
+        d = self.driver
+        if not self.is_connected():
+            return False
+        max_v = float(getattr(d, "max_linear_vel", 0.22))
+        max_w = float(getattr(d, "max_angular_vel", 0.75))
+        v = max(-max_v, min(max_v, float(lin_x)))
+        w = max(-max_w, min(max_w, float(ang_z)))
+        return bool(d._send_line(f"#VEL {v:.3f} {w:.3f}"))
+
+    def _send_esp_line_if_active(self, line: str):
+        d = self.driver
+        if getattr(d, "sock", None) and getattr(d, "auto_mode", False):
+            d._send_line(line)
+
+    def _set_esp_tool(self, attr: str, line: str, on: bool, msg_on: str, msg_off: str) -> tuple[bool, str]:
+        if on and not self.is_connected():
+            return False, "Not engaged"
+        self._send_esp_line_if_active(line)
+        setattr(self.driver, attr, bool(on))
+        return True, (msg_on if on else msg_off)
+
+    def set_vacuum(self, on: bool, pct: int = 0) -> tuple[bool, str]:
+        p = int(pct)
+        return self._set_esp_tool("vacuum_on", f"#VAC {p if on else 0}", on, f"Vacuum ON ({p}%)", "Vacuum OFF")
+
+    def set_brush(self, on: bool, rpm: int = 0) -> tuple[bool, str]:
+        r = int(rpm)
+        return self._set_esp_tool("brush_on", f"#BRUSH {r if on else 0}", on, f"Brush ON ({r} RPM)", "Brush OFF")
+
+    def set_side_brush(self, on: bool) -> tuple[bool, str]:
+        if not self.capabilities().get("side_brush"):
+            return True, "Side brush not supported by bridge"
+        return self._set_esp_tool("side_brush_on", "#SIDE_BRUSH 100" if on else "#SIDE_BRUSH 0", on, "Side brush ON", "Side brush OFF")
+
+    def capabilities(self) -> dict:
+        return dict(getattr(self.driver, "bridge_caps", None) or _DEFAULT_ESP_CAPS)
+
+
+def _resample_scan_ray(ranges_in: list, angle_min: float, angle_inc: float, deg: int, r_min: float, r_max: float) -> float:
+    idx = int(round((math.radians(deg) - angle_min) / angle_inc))
+    if not (0 <= idx < len(ranges_in)):
+        return float("inf")
+    val = float(ranges_in[idx])
+    return val if (math.isfinite(val) and r_min <= val <= r_max) else float("inf")
+
+
+def _resample_valid_count(out: list) -> int:
+    return sum(map(math.isfinite, out))
+
+
+def _scan_msg_params(msg) -> tuple:
+    raw = getattr(msg, "ranges", None)
+    inc = getattr(msg, "angle_increment", 0.0)
+    amin = getattr(msg, "angle_min", 0.0)
+    return ([] if raw is None else list(raw)), float(inc), float(amin)
+
+
+def _resample_laser_scan(msg, r_min: float, r_max: float) -> tuple[list, int]:
+    raw, inc, amin = _scan_msg_params(msg)
+    if not raw or abs(inc) < 1e-9:
+        return [float("inf")] * 360, 0
+    out = [_resample_scan_ray(raw, amin, inc, deg, r_min, r_max) for deg in range(360)]
+    return out, _resample_valid_count(out)
+
+
+class StandardRos2Backend(RobotBackend):
+    """Generic ROS 2 backend publishing /cmd_vel and consuming external /odom and /scan."""
+
+    name = "ros2_cmd_vel"
+    uses_nav2_controller = True
+
+    def is_connected(self) -> bool:
+        d = self.driver
+        return bool(getattr(d, "engaged", False) and getattr(d, "auto_mode", False))
+
+    def _publish_twist(self, lin_x: float, ang_z: float) -> bool:
+        pub = getattr(self.driver, "pub_cmd_vel", None)
+        if pub is None:
+            return False
+        msg = Twist()
+        msg.linear.x = float(lin_x)
+        msg.angular.z = float(ang_z)
+        pub.publish(msg)
+        return True
+
+    def engage(self) -> tuple[bool, str]:
+        d = self.driver
+        d.engaged = True
+        d.auto_mode = True
+        d.bridge_caps = self.capabilities()
+        return True, "Engaged standard ROS 2 /cmd_vel backend"
+
+    def disengage(self) -> tuple[bool, str]:
+        d = self.driver
+        self._publish_twist(0.0, 0.0)
+        d.engaged = d.auto_mode = d.vacuum_on = d.brush_on = d.side_brush_on = False
+        return True, "Disengaged ROS 2 backend"
+
+    def stop(self) -> tuple[bool, str]:
+        d = self.driver
+        if hasattr(d, "cancel_active_goal"):
+            d.cancel_active_goal()
+        self._publish_twist(0.0, 0.0)
+        d.vacuum_on = d.brush_on = d.side_brush_on = False
+        return True, "Stopped ROS 2 /cmd_vel robot"
+
+    def send_velocity(self, lin_x: float, ang_z: float) -> bool:
+        if not self.is_connected():
+            return False
+        d = self.driver
+        max_v = float(getattr(d, "max_linear_vel", 0.22))
+        max_w = float(getattr(d, "max_angular_vel", 0.75))
+        return self._publish_twist(max(-max_v, min(max_v, float(lin_x))), max(-max_w, min(max_w, float(ang_z))))
+
+    def _set_flag_tool(self, attr: str, on: bool, label: str) -> tuple[bool, str]:
+        if on and not self.is_connected():
+            return False, "Not engaged"
+        setattr(self.driver, attr, bool(on))
+        return True, (f"{label} ON" if on else f"{label} OFF")
+
+    def set_vacuum(self, on: bool, pct: int = 0) -> tuple[bool, str]:
+        return self._set_flag_tool("vacuum_on", on, "Vacuum")
+
+    def set_brush(self, on: bool, rpm: int = 0) -> tuple[bool, str]:
+        return self._set_flag_tool("brush_on", on, "Brush")
+
+    def set_side_brush(self, on: bool) -> tuple[bool, str]:
+        return self._set_flag_tool("side_brush_on", on, "Side brush")
+
+    def capabilities(self) -> dict:
+        return dict(_ROS2_CAPS)
+
+    def ingest_external_odom(self, msg) -> None:
+        """Unpack external ROS 2 Odometry message into driver telemetry state."""
+        d = self.driver
+        pos = msg.pose.pose.position
+        ori = msg.pose.pose.orientation
+        lin = msg.twist.twist.linear
+        ang = msg.twist.twist.angular
+        d._apply_telem_pose(float(pos.x), float(pos.y), quat_to_yaw(ori), float(lin.x), float(ang.z))
+        d._last_telem_ts = time.monotonic()
+
+    def ingest_external_scan(self, msg) -> None:
+        """Resample external ROS 2 LaserScan into 360-degree array and queue localization."""
+        d = self.driver
+        r_min = float(getattr(d, "lds_min_range_m", 0.16))
+        r_max = float(getattr(d, "lds_max_range_m", 5.05))
+        ranges, valid = _resample_laser_scan(msg, r_min, r_max)
+        d.last_ranges, d.valid_rays = ranges, valid
+        odom = (float(getattr(d, "odom_x", 0.0)), float(getattr(d, "odom_y", 0.0)), float(getattr(d, "odom_th", 0.0)))
+        d.latest_scan_xy = d._project_scan_xy(ranges, *odom)
+        d._queue_chamfer_scan(ranges, odom, None, None)
+
+
+def create_robot_backend(driver, backend_name: str = None) -> RobotBackend:
+    """Instantiate FangEsp32Backend or StandardRos2Backend from name or NEATO_ROBOT_BACKEND."""
+    raw = os.environ.get("NEATO_ROBOT_BACKEND", "fang_esp32") if backend_name is None else backend_name
+    norm = str(raw).strip().lower()
+    return StandardRos2Backend(driver) if norm == "ros2_cmd_vel" else FangEsp32Backend(driver)
+
+
+def dispatch_backend_trigger(driver, action: str) -> tuple[bool, str]:
+    """Dispatch trigger actions to a StandardRos2Backend."""
+    be = driver.backend
+    table = {
+        "engage": be.engage,
+        "disengage": be.disengage,
+        "stop": be.stop,
+        "vacuum_on": lambda: be.set_vacuum(True),
+        "vacuum_off": lambda: be.set_vacuum(False),
+        "brush_on": lambda: be.set_brush(True),
+        "brush_off": lambda: be.set_brush(False),
+        "side_brush_on": lambda: be.set_side_brush(True),
+        "side_brush_off": lambda: be.set_side_brush(False),
+    }
+    return table[action]()
+
+
+def maybe_backend_trigger(driver, action: str, res) -> bool:
+    """Delegate a Trigger service call to driver.backend when using nav2_controller."""
+    be = getattr(driver, "backend", None)
+    if not (be and getattr(be, "uses_nav2_controller", False)):
+        return False
+    res.success, res.message = dispatch_backend_trigger(driver, action)
+    return True

@@ -438,8 +438,14 @@ class OdometryTfMixin:
     def _goal_thread_alive(self) -> bool:
         return bool(self.goal_thread and self.goal_thread.is_alive())
 
+    def _cmd_vel_suppressed(self) -> bool:
+        be = getattr(self, "backend", None)
+        if be is not None and getattr(be, "uses_nav2_controller", False):
+            return True
+        return not self._cmd_vel_conn_ok() or bool(self.busy_maneuver) or self._goal_thread_alive()
+
     def on_cmd_vel(self, msg: Twist):
-        if not self._cmd_vel_conn_ok() or self.busy_maneuver or self._goal_thread_alive():
+        if self._cmd_vel_suppressed():
             return
         max_v = float(getattr(self, "max_linear_vel", 0.22))
         max_w = float(getattr(self, "max_angular_vel", 0.75))

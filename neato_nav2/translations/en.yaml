@@ -74,6 +74,24 @@ configuration:
   cliff_sensor_mm:
     name: Cliff Sensor Threshold (mm)
     description: Drop-sensor distance threshold triggering brake/retract and cliff exclusion stamping.
+  robot_backend:
+    name: Robot Backend
+    description: Hardware transport backend (fang_esp32 for Fang TCP:9100 bridge, or ros2_cmd_vel for generic ROS 2 /cmd_vel robots).
+  chassis_shape:
+    name: Chassis Shape
+    description: Robot footprint geometry used for clearance checks and Nav2 planning (d_shape or round).
+  chassis_radius_m:
+    name: Chassis Radius (m)
+    description: Outer chassis radius in meters used when chassis_shape is round.
+  brush_offset_x_m:
+    name: Brush Offset X (m)
+    description: Forward offset of the main brush bar center relative to base_link (0.0 for center-mounted brushes).
+  brush_width_m:
+    name: Brush Width (m)
+    description: Effective cleaning width of the main brush bar in meters.
+  wall_sensor:
+    name: Wall Sensor Side
+    description: Side wall IR sensor location (right, left, or none for robots without side IR wall sensors).
   timezone:
     name: Timezone
     description: IANA timezone name (e.g., America/Los_Angeles or UTC) used for local timestamps.

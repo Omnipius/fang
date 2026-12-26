@@ -47,12 +47,19 @@ def unpack_odom_xy(odom) -> tuple:
     return None, None
 
 
-def init_brush_offsets(res: float) -> tuple:
+def init_brush_offsets(
+    res: float,
+    brush_offset_x_m: float = 0.105,
+    brush_width_m: float = 0.280,
+    brush_depth_m: float = 0.105,
+) -> tuple:
     sp = min(0.04, max(0.015, res * 0.85))
-    nx = max(2, int(round((0.160 - 0.055) / sp)) + 1)
-    ny = max(2, int(round(0.280 / sp)) + 1)
-    xs_s = [0.055 + i * (0.160 - 0.055) / float(nx - 1) for i in range(nx)]
-    ys_s = [-0.140 + j * 0.280 / float(ny - 1) for j in range(ny)]
+    x0, x1 = brush_offset_x_m - 0.5 * brush_depth_m, brush_offset_x_m + 0.5 * brush_depth_m
+    hw = 0.5 * brush_width_m
+    nx = max(2, int(round(brush_depth_m / sp)) + 1)
+    ny = max(2, int(round(brush_width_m / sp)) + 1)
+    xs_s = [x0 + i * (x1 - x0) / float(nx - 1) for i in range(nx)]
+    ys_s = [-hw + j * brush_width_m / float(ny - 1) for j in range(ny)]
     return sp, [(lx, ly) for lx in xs_s for ly in ys_s]
 
 

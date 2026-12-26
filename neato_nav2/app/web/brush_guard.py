@@ -6,6 +6,8 @@ import math
 import os
 import time
 
+from chassis_geom import brush_geometry
+
 
 def _ray_crosses_edge(x: float, y: float, xi: float, yi: float, xj: float, yj: float) -> bool:
     if (yi > y) == (yj > y):
@@ -47,16 +49,17 @@ def _point_near_poly(x: float, y: float, poly: list, pad_m: float) -> bool:
     return _poly_edge_near(x, y, poly, pad_m)
 
 
-def _brush_sample_points(pose) -> list:
+def _brush_sample_points(pose, brush_offset_x_m: float = 0.105, brush_half_w: float = 0.13) -> list:
     px, py = float(pose[0]), float(pose[1])
     pth = float(pose[2]) if len(pose) >= 3 else 0.0
     c, s = math.cos(pth), math.sin(pth)
-    fx, fy = px + 0.105 * c, py + 0.105 * s
+    fx, fy = px + float(brush_offset_x_m) * c, py + float(brush_offset_x_m) * s
+    hw = float(brush_half_w)
     return [
         (px, py),
         (fx, fy),
-        (fx - 0.13 * s, fy + 0.13 * c),
-        (fx + 0.13 * s, fy - 0.13 * c),
+        (fx - hw * s, fy + hw * c),
+        (fx + hw * s, fy - hw * c),
     ]
 
 
@@ -67,11 +70,14 @@ def _zone_matches_pts(z: dict, pts: list, pad_m: float) -> bool:
     return len(poly) >= 3 and any(_point_near_poly(x, y, poly, pad_m) for x, y in pts)
 
 
-def brush_in_brush_off_zones(pose, zones: list, pad_m: float = 0.08) -> bool:
+def brush_in_brush_off_zones(
+    pose, zones: list, pad_m: float = 0.08,
+    brush_offset_x_m: float = 0.105, brush_half_w: float = 0.13,
+) -> bool:
     """True if robot center or front brush bar lies inside or within pad_m of an enabled Brush-Off zone."""
     if not pose or len(pose) < 2 or not zones:
         return False
-    pts = _brush_sample_points(pose)
+    pts = _brush_sample_points(pose, brush_offset_x_m=brush_offset_x_m, brush_half_w=brush_half_w)
     return any(_zone_matches_pts(z, pts, pad_m) for z in zones)
 
 
@@ -140,8 +146,13 @@ class BrushGuard:
     COOLDOWN_DIST_M = 0.45
     LATCH_WINDOW_S = 90.0
 
-    def __init__(self, stall_rpm: int = None):
+    def __init__(self, stall_rpm: int = None, kin: dict = None):
         self.stall_rpm_limit = int(os.environ.get("NEATO_BRUSH_STALL_RPM", str(self.STALL_RPM))) if stall_rpm is None else int(stall_rpm)
+        if kin is None:
+            self.brush_offset_x_m, self.brush_half_w = 0.105, 0.13
+        else:
+            bx, bw, _bd = brush_geometry(kin)
+            self.brush_offset_x_m, self.brush_half_w = bx, round(0.5 * bw, 4)
         self.reset()
 
     def reset(self):
@@ -191,7 +202,13 @@ class BrushGuard:
         """Toggle brush off inside Brush-Off zones (with hysteresis) while leaving vacuum ON."""
         zones = _get_brush_off_zones(runner)
         pad = self.EXIT_PAD_M if self.suppressed_zone else self.ENTER_PAD_M
-        in_zone = brush_in_brush_off_zones(pose, zones, pad_m=pad) if zones else False
+        in_zone = (
+            brush_in_brush_off_zones(
+                pose, zones, pad_m=pad,
+                brush_offset_x_m=self.brush_offset_x_m,
+                brush_half_w=self.brush_half_w,
+            ) if zones else False
+        )
         self._apply_zone_transition(runner, in_zone, brush_enabled)
         return self.suppressed_zone
 

@@ -1,3 +1,3 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Modular coverage planner package for Slugo Nav2."""
+"""Modular coverage planner package for Fang Nav2."""

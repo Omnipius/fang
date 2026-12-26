@@ -91,6 +91,12 @@ def _apply_map_path_overrides(text: str, map_paths: dict) -> str:
     return out
 
 
+def use_nav2_controller(backend: str = None) -> bool:
+    """Return True when generic ROS 2 /cmd_vel backend requires nav2_controller."""
+    raw = os.environ.get("NEATO_ROBOT_BACKEND", "fang_esp32") if backend is None else backend
+    return str(raw).strip().lower() == "ros2_cmd_vel"
+
+
 def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float, map_paths: dict = None) -> str:
     fp_str = json.dumps(build_footprint_polygon(kin))
     out = _replace_yaml_scalar(text, "footprint", f'"{fp_str}"')
@@ -98,6 +104,9 @@ def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: flo
     out = _replace_yaml_scalar(out, "laser_max_range", f"{lds_max_m:.2f}")
     out = _replace_yaml_scalar(out, "raytrace_min_range", f"{lds_min_m:.2f}")
     out = _replace_yaml_scalar(out, "obstacle_min_range", f"{lds_min_m:.2f}")
+    max_v = _env_float("NEATO_MAX_LIN", 0.0)
+    if max_v > 0.0:
+        out = _replace_yaml_scalar(out, "desired_linear_vel", f"{max_v:.2f}")
     return _apply_map_path_overrides(out, map_paths) if map_paths else out
 
 

@@ -18,7 +18,9 @@ from driver.geom_utils import quat_to_yaw, wrap_angle
 
 class PathFollowerMixin:
     def goal_nav_cb(self, _goal_request):
-        return GoalResponse.ACCEPT if (self.engaged and self.auto_mode and self.sock) else GoalResponse.REJECT
+        be = getattr(self, "backend", None)
+        ok = be.is_connected() if be is not None else (self.engaged and self.auto_mode and self.sock)
+        return GoalResponse.ACCEPT if ok else GoalResponse.REJECT
 
     def cancel_nav_cb(self, _goal_handle):
         self.goal_cancel_ev.set()

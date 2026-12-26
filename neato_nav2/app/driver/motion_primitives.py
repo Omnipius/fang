@@ -114,6 +114,10 @@ class MotionPrimitivesMixin:
         self._send_line(f"#MOVE {dist_mm} {spd_mms}")
 
     def _move_reverse_with_ir_falloff(self, d_m: float, spd: float, zero: float) -> dict:
+        from chassis_geom import normalize_wall_sensor
+        caps = getattr(self, "bridge_caps", None) or {}
+        if normalize_wall_sensor(getattr(self, "kinematics", None)) == "none" or not caps.get("wall", True):
+            return {"success": True, "status": "no_wall_sensor_skip"}
         time.sleep(0.15)
         ws0 = self.wall_sensor_mm
         if not (max(0.0, zero - 12.0) <= ws0 <= (zero + 115.0)):

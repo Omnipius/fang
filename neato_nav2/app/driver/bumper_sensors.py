@@ -11,9 +11,10 @@ import time
 from nav2_msgs.srv import ClearEntireCostmap
 from sensor_msgs.msg import PointCloud2, PointField
 
+from chassis_geom import chassis_point_clearance, chassis_radius_m, normalize_chassis_shape
 from driver.bumper_sensors_helpers import (
     apply_conf_penalty, apply_mask_penalty, both_front_dict, build_bumper_pc2_data,
-    bump_pose_close, chassis_clr_box, clamped_diff_ratio, confirmed_near_angle,
+    bump_pose_close, clamped_diff_ratio, confirmed_near_angle,
     corner_or_single_dict, escape_back_cmd, escape_front_penalty, escape_move_mm,
     filter_confirmed_far, filter_recent_ts, front_side_from_flags, is_outer_corner_flags,
     maybe_append_confirmed, recent_bump_fresh, scan_sector_vals, side_bumper_pts,
@@ -90,11 +91,25 @@ class BumperSensorsMixin:
     def _bumper_local_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
         """Return robot-frame bumper contact points (lx, ly) for active bitmask."""
         fb = self._classify_front_bumper_differential(mask, lead_bit=lead_bit, diff_ms=diff_ms)
+        kin = getattr(self, "kinematics", None)
+        if normalize_chassis_shape(kin) == "round":
+            r = chassis_radius_m(kin)
+            return self._round_bumper_local_points(fb, r, mask)
         fixed = {
             "outer_corner": [(0.155, fb["side_sign"] * 0.155)],
             "single_front": [(0.175, fb["side_sign"] * 0.125)],
             "lead_lag_front": [(0.180, fb["side_sign"] * round(0.03 + 0.11 * fb["diff_ratio"], 3))],
             "center_frontal": [(0.18, -0.07), (0.18, 0.0), (0.18, 0.07)],
+        }
+        return fixed.get(fb["kind"]) or self._side_bumper_local_points(mask)
+
+    def _round_bumper_local_points(self, fb: dict, r: float, mask: int) -> list:
+        diag = round(r * 0.7071, 3)
+        fixed = {
+            "outer_corner": [(diag, fb["side_sign"] * diag)],
+            "single_front": [(round(r * 0.866, 3), fb["side_sign"] * round(r * 0.5, 3))],
+            "lead_lag_front": [(round(r * 0.96, 3), fb["side_sign"] * round(r * (0.15 + 0.45 * fb["diff_ratio"]), 3))],
+            "center_frontal": [(round(r, 3), round(-0.35 * r, 3)), (round(r, 3), 0.0), (round(r, 3), round(0.35 * r, 3))],
         }
         return fixed.get(fb["kind"]) or self._side_bumper_local_points(mask)
 
@@ -183,9 +198,7 @@ class BumperSensorsMixin:
 
     @staticmethod
     def _d_chassis_clr(px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float) -> float:
-        if px >= rear_cx:
-            return chassis_clr_box(px, py, d_front_x, d_half_w)
-        return math.hypot(px - rear_cx, py) - d_half_w
+        return chassis_point_clearance(px, py, d_front_x, d_half_w, rear_cx, shape="d_shape")
 
     @staticmethod
     def _ray_tight_front_corner(r: float, deg: int, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float) -> bool:
@@ -203,6 +216,8 @@ class BumperSensorsMixin:
 
     def _front_corner_tight(self, thresh_m: float = 0.260, turn_rad: float = 0.0) -> bool:
         """True if D-corner swing arc will collide (>=2 rays) during rotation or tight front-corner sector."""
+        if normalize_chassis_shape(getattr(self, "kinematics", None)) == "round":
+            return False
         ranges, (lx_off, ly_off) = self.last_ranges, self._laser_offset()
         d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
         d_half_w = float(self.kinematics.get("d_half_w", 0.1680))

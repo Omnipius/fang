@@ -14,6 +14,7 @@ try:
 except ImportError:
     _ndi = None
 
+from chassis_geom import chassis_perimeter_points, wall_side_sign
 from grid_ops import (
     box_erosion as _box_erosion,
     dilate_8 as _dilate8,
@@ -316,20 +317,27 @@ def _sample_obs_dist_m(obs_dist_m: np.ndarray, res: float, ox: float, oy: float,
 def d_shape_min_clearance_m(
     x: float, y: float, yaw: float, obs_dist_m: np.ndarray, res: float, ox: float, oy: float, h: int, w: int,
     d_front_x: float = NEATO_FRONT_X, d_half_w: float = NEATO_HALF_W, d_rear_r: float = NEATO_REAR_R,
+    chassis_shape: str = "d_shape", chassis_radius_m: float = None,
 ) -> float:
-    """Return minimum static-map clearance (m) over 12 perimeter points of Neato's D-shape."""
+    """Return minimum static-map clearance (m) over sampled perimeter points of D-shape or round chassis."""
     ca, sa = math.cos(yaw), math.sin(yaw)
-    rear_cx = min(0.0, -(float(d_rear_r) - float(d_half_w)))
-    pts_local = [
-        (d_front_x - 0.0053, d_half_w - 0.0053), (d_front_x, 0.5 * d_half_w),
-        (d_front_x, 0.0), (d_front_x, -0.5 * d_half_w), (d_front_x - 0.0053, -(d_half_w - 0.0053)),
-    ]
-    for lx in (0.13, 0.105, 0.08, 0.055, 0.03, 0.0):
-        pts_local.extend(((lx, d_half_w), (lx, -d_half_w)))
-    for deg in (102, 114, 126, 138, 152, 166, 180, 194, 208, 222, 234, 246, 258):
-        a = math.radians(deg)
-        pts_local.append((rear_cx + d_half_w * math.cos(a), d_half_w * math.sin(a)))
+    pts_local = chassis_perimeter_points(d_front_x, d_half_w, d_rear_r, shape=chassis_shape, radius_m=chassis_radius_m)
     return min(_sample_obs_dist_m(obs_dist_m, res, ox, oy, h, w, x + ca * lx - sa * ly, y + sa * lx + ca * ly) for lx, ly in pts_local)
+
+
+def has_wall_on_map(
+    x: float, y: float, yaw: float, solid_obs: np.ndarray, res: float, ox: float, oy: float, h: int, w: int,
+    d_half_w: float = NEATO_HALF_W, wall_sensor: str = "right",
+) -> bool:
+    """Return True if a solid static wall/furniture exists along the robot's active IR wall band."""
+    side = wall_side_sign(wall_sensor)
+    if side == 0:
+        return False
+    ux, uy = math.cos(yaw), math.sin(yaw)
+    rnx, rny = (-side) * uy, side * ux
+    dls, dws = (-0.06, 0.0, 0.06), (0.02, 0.06, 0.10, 0.14)
+    hits = sum(right_wall_hit_at(solid_obs, x, y, ux, uy, rnx, rny, d_half_w, dl, dw, ox, oy, res, h, w) for dl in dls for dw in dws)
+    return hits >= 2
 
 
 def has_right_wall_on_map(
@@ -337,17 +345,16 @@ def has_right_wall_on_map(
     d_half_w: float = NEATO_HALF_W,
 ) -> bool:
     """Return True if a solid static wall/furniture exists along the robot's right IR band."""
-    ux, uy = math.cos(yaw), math.sin(yaw)
-    rnx, rny = uy, -ux
-    dls, dws = (-0.06, 0.0, 0.06), (0.02, 0.06, 0.10, 0.14)
-    hits = sum(right_wall_hit_at(solid_obs, x, y, ux, uy, rnx, rny, d_half_w, dl, dw, ox, oy, res, h, w) for dl in dls for dw in dws)
-    return hits >= 2
+    return has_wall_on_map(x, y, yaw, solid_obs, res, ox, oy, h, w, d_half_w=d_half_w, wall_sensor="right")
 
 
 def _min_rot_clearance_m(
     x: float, y: float, yaw_a: float, yaw_b: float, obs_dist_m: np.ndarray, res: float, ox: float, oy: float, h: int, w: int,
     d_front_x: float, d_half_w: float, d_rear_r: float,
+    chassis_shape: str = "d_shape", chassis_radius_m: float = None,
 ) -> float:
+    if str(chassis_shape).strip().lower() == "round":
+        return d_shape_min_clearance_m(x, y, yaw_a, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r, chassis_shape="round", chassis_radius_m=chassis_radius_m)
     dyaw = _wrap_angle(yaw_b - yaw_a)
     steps = max(2, int(math.ceil(abs(dyaw) / math.radians(15.0))))
     return min(

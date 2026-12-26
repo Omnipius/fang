@@ -8,6 +8,7 @@ import math
 import time
 
 from driver.geom_utils import calibrate_battery_pct, wrap_angle
+from driver.robot_backend import maybe_backend_trigger
 
 
 SUCTION_PRESETS = {
@@ -289,6 +290,8 @@ class DriverServicesMixin:
         return bool(self.engaged and self.sock and self.auto_mode)
 
     def srv_engage(self, req, res):
+        if maybe_backend_trigger(self, "engage", res):
+            return res
         with self.ctrl_lock:
             if self._engage_already_active():
                 self._last_engage_ok_ts = time.monotonic()
@@ -313,6 +316,8 @@ class DriverServicesMixin:
         return res
 
     def srv_disengage(self, req, res):
+        if maybe_backend_trigger(self, "disengage", res):
+            return res
         self.cancel_active_goal()
         with self.ctrl_lock:
             self.engaged = False
@@ -339,6 +344,8 @@ class DriverServicesMixin:
         return res
 
     def srv_stop(self, req, res):
+        if maybe_backend_trigger(self, "stop", res):
+            return res
         self.cancel_active_goal()
         self.busy_maneuver = None
         if self.sock:
@@ -348,6 +355,8 @@ class DriverServicesMixin:
         return res
 
     def srv_vacuum_on(self, req, res):
+        if maybe_backend_trigger(self, "vacuum_on", res):
+            return res
         if not self.engaged or not self.auto_mode:
             res.success, res.message = False, "Not engaged"
             return res
@@ -358,6 +367,8 @@ class DriverServicesMixin:
         return res
 
     def srv_vacuum_off(self, req, res):
+        if maybe_backend_trigger(self, "vacuum_off", res):
+            return res
         if self.sock and self.auto_mode:
             self._send_line("#VAC 0")
         self.vacuum_on = False
@@ -372,6 +383,8 @@ class DriverServicesMixin:
         self.side_brush_on = bool(turn_on)
 
     def srv_brush_on(self, req, res):
+        if maybe_backend_trigger(self, "brush_on", res):
+            return res
         if not self.engaged or not self.auto_mode:
             res.success, res.message = False, "Not engaged"
             return res
@@ -383,6 +396,8 @@ class DriverServicesMixin:
         return res
 
     def srv_brush_off(self, req, res):
+        if maybe_backend_trigger(self, "brush_off", res):
+            return res
         if self.sock and self.auto_mode:
             self._send_line("#BRUSH 0")
             self._maybe_sync_side_brush(False)
@@ -410,10 +425,14 @@ class DriverServicesMixin:
         return True, ("Side brush ON" if turn_on else "Side brush OFF")
 
     def srv_side_brush_on(self, req, res):
+        if maybe_backend_trigger(self, "side_brush_on", res):
+            return res
         res.success, res.message = self._set_side_brush(True)
         return res
 
     def srv_side_brush_off(self, req, res):
+        if maybe_backend_trigger(self, "side_brush_off", res):
+            return res
         res.success, res.message = self._set_side_brush(False)
         return res
 

@@ -11,6 +11,7 @@ import time
 
 from ha_supervisor import supervisor_request
 from kinematics_calibrator_helpers import (
+    apply_env_kinematics_defaults,
     apply_wheel_base_env,
     coerce_value,
     drain_socket_once,
@@ -65,6 +66,12 @@ KINEMATICS_PATH = "/data/kinematics.json"
 MIRROR_KINEMATICS_PATH = "/homeassistant/neato_nav2/kinematics.json"
 
 DEFAULT_KINEMATICS = {
+    "chassis_shape": "d_shape",
+    "chassis_radius_m": 0.1680,
+    "brush_offset_x_m": 0.105,
+    "brush_width_m": 0.280,
+    "brush_depth_m": 0.105,
+    "wall_sensor": "right",
     "wheel_base_m": 0.2555,
     "d_front_x": 0.1525,
     "d_half_w": 0.1680,
@@ -119,7 +126,7 @@ def load_kinematics(path: str = KINEMATICS_PATH) -> dict:
     if hit is not None:
         return _normalize_kinematics(hit)
     out = dict(DEFAULT_KINEMATICS)
-    apply_wheel_base_env(out)
+    apply_env_kinematics_defaults(out)
     return out
 
 

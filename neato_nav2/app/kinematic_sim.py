@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Deterministic pre-run kinematic simulator for Slugo Nav2 coverage plans."""
+"""Deterministic pre-run kinematic simulator for Fang Nav2 coverage plans."""
 
 import math
 

@@ -4,11 +4,12 @@ from launch import LaunchDescription
 from launch.actions import ExecuteProcess
 from launch_ros.actions import Node
 
-from launch_geom import laser_tf_args, write_runtime_nav2_params
+from launch_geom import laser_tf_args, use_nav2_controller, write_runtime_nav2_params
 
 
 def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
     params = write_runtime_nav2_params("/app/nav2_params.yaml")
+    enable_ctrl = use_nav2_controller()
     managed_nodes = [
         "map_server",
         "lidar_map_server",
@@ -17,8 +18,7 @@ def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
         "amcl",
         "planner_server",
     ]
-
-    return LaunchDescription([
+    nodes = [
         Node(
             package="tf2_ros",
             executable="static_transform_publisher",
@@ -32,6 +32,11 @@ def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
         Node(package="nav2_map_server", executable="costmap_filter_info_server", name="costmap_filter_info_server", parameters=[params], output="screen"),
         Node(package="nav2_amcl", executable="amcl", name="amcl", parameters=[params], output="screen"),
         Node(package="nav2_planner", executable="planner_server", name="planner_server", parameters=[params], output="screen"),
+    ]
+    if enable_ctrl:
+        managed_nodes.append("controller_server")
+        nodes.append(Node(package="nav2_controller", executable="controller_server", name="controller_server", parameters=[params], output="screen"))
+    nodes.extend([
         Node(
             package="nav2_lifecycle_manager",
             executable="lifecycle_manager",
@@ -41,6 +46,7 @@ def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
         ),
         ExecuteProcess(cmd=driver_cmd, output="screen"),
     ])
+    return LaunchDescription(nodes)
 
 
 def generate_launch_description():

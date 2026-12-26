@@ -53,6 +53,7 @@ from driver.odometry_tf import OdometryTfMixin
 from driver.path_events import PathEventsMixin
 from driver.path_follower import PathFollowerMixin
 from driver.remap_2cm_builder import Remap2cmBuilder
+from driver.robot_backend import create_robot_backend
 from driver.stripe_path import StripePathMixin
 from driver.stripe_rejoin import StripeRejoinMixin
 from kinematics_calibrator import load_kinematics
@@ -107,6 +108,13 @@ class NeatoDriver(
         self._init_threads()
         self.get_logger().info(f"Neato async driver ready. Target ESP32 bridge {self.robot_host}:{self.robot_port}")
 
+    def _init_backend_params(self):
+        self.robot_backend_name = os.environ.get("NEATO_ROBOT_BACKEND", "fang_esp32").strip().lower() or "fang_esp32"
+        self.backend = create_robot_backend(self, self.robot_backend_name)
+        def_caps = {"gen": 3, "proto": 1, "tap": False, "accel": True, "analog": True, "wall": True, "side_brush": False, "roam": False}
+        self.bridge_caps = self.backend.capabilities() if self.backend.uses_nav2_controller else def_caps
+        self.side_brush_on = False
+
     def _init_params(self):
         self.robot_host = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
         self.robot_port = int(os.environ.get("NEATO_PORT", "9100"))
@@ -122,8 +130,7 @@ class NeatoDriver(
         self.cliff_sensor_mm = max(30.0, min(300.0, float(os.environ.get("NEATO_CLIFF_THRESH_MM", "80.0"))))
         self.suction_preset = os.environ.get("NEATO_SUCTION_PRESET", "normal").strip().lower() or "normal"
         self.side_brush_enabled = os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
-        self.bridge_caps = {"gen": 3, "proto": 1, "tap": False, "accel": True, "analog": True, "wall": True, "side_brush": False, "roam": False}
-        self.side_brush_on = False
+        self._init_backend_params()
         self.dock_wall_target = float(os.environ.get("NEATO_DOCK_WALL_TARGET_M", "0.0"))
         self.dock_wall_yaw_ref = float(os.environ.get("NEATO_DOCK_WALL_YAW_REF", "0.0"))
         self.dock_rear_angle_deg = float(os.environ.get("NEATO_DOCK_REAR_ANGLE_DEG", "180.0"))
@@ -170,6 +177,15 @@ class NeatoDriver(
             self._apply_saved_dock_wall(cal)
             self._apply_saved_dock_staging(cal)
 
+    def _init_cmd_vel_iface(self):
+        if getattr(self, "backend", None) and self.backend.uses_nav2_controller:
+            self.pub_cmd_vel = self.create_publisher(Twist, os.environ.get("NEATO_ROS2_CMD_VEL_TOPIC", "/cmd_vel"), 10)
+            self.sub_ext_odom = self.create_subscription(Odometry, os.environ.get("NEATO_ROS2_ODOM_TOPIC", "/odom_raw"), self.backend.ingest_external_odom, 10, callback_group=self.cb_group)
+            self.sub_ext_scan = self.create_subscription(LaserScan, os.environ.get("NEATO_ROS2_SCAN_TOPIC", "/scan_raw"), self.backend.ingest_external_scan, 10, callback_group=self.cb_group)
+            return
+        self.pub_cmd_vel = None
+        self.sub_cmd_vel = self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10, callback_group=self.cb_group)
+
     def _init_ros_interfaces(self):
         self.pub_scan = self.create_publisher(LaserScan, "/scan", 10)
         self.pub_scan_tilt_clear = self.create_publisher(LaserScan, "/scan_tilt_clear", 10)
@@ -183,7 +199,7 @@ class NeatoDriver(
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.cb_group = ReentrantCallbackGroup()
-        self.sub_cmd_vel = self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10, callback_group=self.cb_group)
+        self._init_cmd_vel_iface()
         self.sub_goal_cmd = self.create_subscription(String, "/neato/goal_cmd", self.on_goal_cmd, 10, callback_group=self.cb_group)
         self.sub_goal_pose = self.create_subscription(PoseStamped, "/goal_pose", self.on_ros_goal_pose, 10, callback_group=self.cb_group)
         if self.parallel_slam:
@@ -310,7 +326,8 @@ class NeatoDriver(
         self.create_timer(0.05, self.publish_odom, callback_group=self.cb_group)
         self.create_timer(0.5, self.tf_sync_and_idle_tick, callback_group=self.cb_group)
         threading.Thread(target=self._chamfer_guard_loop, daemon=True).start()
-        threading.Thread(target=self._keepalive_loop, daemon=True).start()
+        if not (getattr(self, "backend", None) and self.backend.uses_nav2_controller):
+            threading.Thread(target=self._keepalive_loop, daemon=True).start()
         self.start_internal_http(int(getattr(self, "driver_port", 8098)))
 
 
