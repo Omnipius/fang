@@ -355,7 +355,7 @@ test('zoom layout, pointer pan/pinch/vertex drag, and init resilience work', asy
     return {
       ok: true,
       status: 200,
-      json: async () => (url === 'api/meta' ? { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] } : url === 'api/zones' ? { cleaning_zones: [], keepout_zones: [], room_dividers: [] } : url === 'api/floors' ? { active_floor_id: 'f1', floors: [{ id: 'f1', name: 'First' }] } : { status: {}, mission: {} }),
+      json: async () => (url === 'api/meta' ? { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] } : url === 'api/zones' ? { cleaning_zones: [], keepout_zones: [], room_dividers: [] } : url === 'api/floors' ? { active_floor: 'f1', floors: [{ id: 'f1', name: 'First' }, { id: 'f2', name: 'Second' }] } : { status: {}, mission: {} }),
     };
   });
   await sandbox.init();
@@ -365,7 +365,9 @@ test('zoom layout, pointer pan/pinch/vertex drag, and init resilience work', asy
   assert.equal(getEl('api_banner').hidden, true);
   await sandbox.loadMeta();
   await sandbox.loadFloors();
-  assert.equal(getEl('floor_select').children.length, 1);
+  assert.equal(getEl('floor_select').children.length, 2);
+  assert.equal(getEl('floor_select').children[0].selected, true);
+  assert.equal(getEl('floor_select').children[1].selected, false);
   await sandbox.switchFloor('f1');
   assert.equal(getEl('cv').width, 400);
   sandbox.setZoom(1.5);
@@ -472,7 +474,9 @@ test('zone CRUD, dialog confirm/prompt, mapping confirm, and calibration cancel 
   assert.match(getEl('preview_stats').innerText, /Est\. 1m 35s/);
   await sandbox.startClean(true);
   assert.equal(getEl('preview_stats').innerText, 'Cleaning 15 waypoints');
+  getEl('menu_robot').open = true;
   sandbox.openCalib();
+  assert.equal(getEl('menu_robot').open, false);
   await sandbox.refreshCalib();
   assert.equal(getEl('btn_calib_cancel').hidden, false);
   await sandbox.cancelCalib();

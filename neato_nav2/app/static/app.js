@@ -324,17 +324,24 @@ function scheduleNextPoll() {
   const active = !!(st.status?.engaged || st.stack_mode === 'mapping' || st.stack_mode === 'remap' || st.mission?.state === 'running');
   pollTimer = setTimeout(poll, active ? 750 : 2500);
 }
+function closeMenus() {
+  ['menu_mapping', 'menu_robot'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.open = false;
+  });
+}
 async function loadFloors() {
   const sel = document.getElementById('floor_select');
   if (!sel) return;
   try {
     const res = await apiRequest('api/floors', null, 'GET');
     const floors = Array.isArray(res.floors) ? res.floors : [];
+    const activeId = res.active_floor || res.active_floor_id;
     const opts = floors.map((fl) => {
       const opt = document.createElement('option');
       opt.value = fl.id;
       opt.textContent = fl.name || fl.id;
-      opt.selected = fl.id === res.active_floor_id;
+      opt.selected = fl.id === activeId;
       return opt;
     });
     appendChildren(sel, opts);
@@ -342,6 +349,7 @@ async function loadFloors() {
 }
 async function switchFloor(floorId) {
   if (!floorId) return;
+  closeMenus();
   await callApi(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
   await loadMeta();
   await refreshZones();
@@ -474,15 +482,18 @@ async function poll() {
 }
 
 async function startMapping(modeName) {
+  closeMenus();
   const label = modeName === 'quiet_remap' ? 'Quiet Auto-Map' : 'Map Home';
   if (!(await uiConfirm(`Start ${label}? The robot will undock and drive to map your floor.`))) return;
   await callApi('api/mapping/start', { mode: modeName });
 }
 async function stopMapping() {
+  closeMenus();
   if (!(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
   await callApi('api/mapping/stop', {});
 }
 async function saveMap() {
+  closeMenus();
   await withBusy('btn_save_map', async () => {
     const r = await callApi('api/mapping/save', {});
     await loadMeta();
@@ -1184,6 +1195,7 @@ function handlePointerUp(ev) {
 }
 
 function openCalib() {
+  closeMenus();
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
   else if (dlg) dlg.style.display = 'block';
@@ -1287,8 +1299,10 @@ function bindUiEvents() {
     ['btn_map_home', () => startMapping('stock_clean')],
     ['btn_quiet_remap', () => startMapping('quiet_remap')],
     ['btn_save_map', saveMap], ['btn_stop_map', stopMapping],
-    ['btn_engage', () => callApi('api/engage')], ['btn_undock', () => callApi('api/undock')],
-    ['btn_disengage', () => callApi('api/disengage')], ['btn_calib', openCalib],
+    ['btn_engage', () => { closeMenus(); return callApi('api/engage'); }],
+    ['btn_undock', () => { closeMenus(); return callApi('api/undock'); }],
+    ['btn_disengage', () => { closeMenus(); return callApi('api/disengage'); }],
+    ['btn_calib', openCalib],
     ['btn_onboard_calib', openCalib], ['btn_onboard_map', () => startMapping('stock_clean')],
     ['btn_zoom_out', () => setZoom(zoomFactor - 0.25)],
     ['btn_zoom_in', () => setZoom(zoomFactor + 0.25)],
