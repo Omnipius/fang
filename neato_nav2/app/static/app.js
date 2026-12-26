@@ -1,12 +1,16 @@
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d'), mapWrap = document.getElementById('map_wrap');
-let meta = null, mapImg = new Image(), cleanedImg = new Image(), st = {}, zones = {cleaning_zones:[], keepout_zones:[], brush_off_zones:[], room_dividers:[]}, S = 3;
-let mode = 'select', selectedRooms = new Set(), polyPts = [], hoverWorld = null, preview = null, lastMapRefresh = 0, lastStackMode = 'standby';
-let zoomFactor = 1.0, baseDispW = 0, baseDispH = 0, lastCleanedVer = -1, lastLiveEnvVer = -1;
-let manualPreview = false, pollInFlight = false;
+let meta = null, mapImg = new Image(), cleanedImg = new Image(), st = {};
+let zones = { cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] }, S = 3;
+let mode = 'select', selectedRooms = new Set(), polyPts = [], hoverWorld = null, preview = null;
+let lastMapRefresh = 0, lastStackMode = 'standby', zoomFactor = 1.0, baseDispW = 0, baseDispH = 0;
+let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFlight = false;
+let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
-let simPath = null, calibTimer = null;
-const ANIM_DUR_MS = 220;
-let mapLoadSeq = 0, cleanedLoadSeq = 0;
+let mapLoadSeq = 0, cleanedLoadSeq = 0, busyIds = new Set(), activeCalibFlag = false;
+let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, suppressClickOnce = false;
+const activePointers = new Map();
+const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v1';
+const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
 const MAP_LAYER_IDS = [
   ['legs', 'layer_legs_cb', true],
   ['lidar', 'layer_lidar_cb', false],
@@ -27,7 +31,7 @@ const ACTIVE_PHASE_RANKS = { edge: 0, furniture: 1, stripe: 2, done: 3 };
 const MODE_BTN_IDS = { select: 'm_select', nav: 'm_nav', draw_ko: 'm_ko', draw_bo: 'm_bo', draw_divider: 'm_div' };
 const SEG_COLORS = {
   edge: '#f59e0b', furniture: '#f59e0b',
-  edge_rev: '#fb923c', furniture_rev: '#fb923c',
+  edge_rev: '#a855f7', furniture_rev: '#a855f7',
   edge_reengage: '#2dd4bf', furniture_reengage: '#2dd4bf',
 };
 const BOT_HULL_PTS = [
@@ -36,6 +40,66 @@ const BOT_HULL_PTS = [
   [-0.150, 0.062], [-0.115, 0.115], [-0.062, 0.150], [0.0, 0.168], [0.145, 0.168],
 ];
 const BOT_BRUSH_PTS = [[0.085, 0.135], [0.135, 0.135], [0.135, -0.135], [0.085, -0.135]];
+const FAULT_HINTS = [
+  ['LOCALIZATION', 'Move the robot to a recognizable wall or dock and press Clear Error, then re-engage.'],
+  ['UART', 'Wait a moment for serial recovery or power-cycle the vacuum if the fault repeats.'],
+  ['CLIFF', 'Check for dark rugs or drop-offs; add a Keep-Out zone around problem ledges before resuming.'],
+  ['WHEEL', 'Place the robot flat on the floor so both wheels touch, then clear the fault.'],
+  ['BRUSH', 'Inspect the main brush for tangled hair or rug tassels before restarting.'],
+  ['STUCK', 'Free the robot from obstacles, consider adding a Keep-Out zone, then clear the fault.'],
+];
+
+function setFoot(msg) {
+  const foot = document.getElementById('foot');
+  if (foot) foot.innerText = msg;
+}
+function setApiBanner(msg) {
+  const b = document.getElementById('api_banner');
+  if (!b) return;
+  b.hidden = !msg;
+  const txt = document.getElementById('api_err_txt');
+  if (txt && msg) txt.innerText = msg;
+}
+function clearChildren(el) {
+  if (!el) return;
+  if (typeof el.replaceChildren === 'function') el.replaceChildren();
+  else el.children.length = 0;
+}
+function appendChildren(el, nodes) {
+  if (!el) return;
+  if (typeof el.replaceChildren === 'function') { el.replaceChildren(...nodes); return; }
+  clearChildren(el);
+  nodes.forEach(n => el.appendChild(n));
+}
+
+function getStorage() {
+  try { return typeof localStorage !== 'undefined' ? localStorage : null; } catch { return null; }
+}
+function loadLayerPrefs() {
+  const store = getStorage();
+  if (!store) return;
+  try {
+    const saved = JSON.parse(store.getItem(LAYER_PREFS_KEY) || '{}');
+    if (!saved || typeof saved !== 'object') return;
+    for (const [k, id] of MAP_LAYER_IDS) {
+      if (k in saved) {
+        mapLayers[k] = !!saved[k];
+        const el = document.getElementById(id);
+        if (el) el.checked = mapLayers[k];
+      }
+    }
+    const outEl = document.getElementById('layer_outlines_cb');
+    if (outEl && 'outlines' in saved) outEl.checked = !!saved.outlines;
+  } catch { /* ignore corrupt prefs */ }
+}
+function saveLayerPrefs() {
+  const store = getStorage();
+  if (!store) return;
+  try {
+    const outEl = document.getElementById('layer_outlines_cb');
+    store.setItem(LAYER_PREFS_KEY, JSON.stringify({ ...mapLayers, outlines: !!outEl?.checked }));
+  } catch { /* ignore quota/privacy errors */ }
+}
 
 function buildMapUrl(extra) {
   const qs = MAP_LAYER_IDS.map(([k]) => `${k}=${mapLayers[k] ? 1 : 0}`);
@@ -47,6 +111,7 @@ function toggleMapLayers() {
     const el = document.getElementById(id);
     mapLayers[k] = el ? !!el.checked : def;
   }
+  saveLayerPrefs();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
 }
 
@@ -83,9 +148,7 @@ function updateTargetPose(rawPose) {
   if (!rawPose || rawPose.length < 2) return;
   const nx = Number(rawPose[0] || 0), ny = Number(rawPose[1] || 0), nth = Number(rawPose[2] || 0);
   if (shouldSnapPose(nx, ny)) {
-    animPose = [nx, ny, nth];
-    animFrom = [nx, ny, nth];
-    targetPose = [nx, ny, nth];
+    animPose = [nx, ny, nth]; animFrom = [nx, ny, nth]; targetPose = [nx, ny, nth];
     return;
   }
   if (poseUnchanged(nx, ny, nth)) return;
@@ -107,7 +170,6 @@ function stepAnim(now) {
   draw();
   if (u < 1) animRafId = requestAnimationFrame(stepAnim);
 }
-refreshMapImg(buildMapUrl());
 
 function ensureBaseDispSize() {
   if (baseDispW && baseDispH) return;
@@ -138,28 +200,167 @@ function setZoom(z) {
   zoomFactor = Math.max(0.5, Math.min(4.0, Math.round(z * 4) / 4));
   applyZoomLayout();
 }
-mapWrap.addEventListener('wheel', (ev) => {
-  ev.preventDefault();
-  setZoom(zoomFactor + (ev.deltaY < 0 ? 0.25 : -0.25));
-}, { passive: false });
-window.addEventListener('resize', () => { if (Math.abs(zoomFactor - 1.0) < 0.01) applyZoomLayout(); });
 
 function computeScale(m) {
   return Math.max(2, Math.min(4, Math.floor(1400 / Math.max(m.width, m.height))));
 }
+async function apiRequest(url, body = null, method = 'POST') {
+  const opt = body !== null
+    ? { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    : { method };
+  const resp = await fetch(url, opt);
+  let data = null;
+  try { data = await resp.json(); } catch { data = null; }
+  if (!resp.ok) {
+    const errMsg = (data && (data.error || data.message)) || `HTTP ${resp.status}`;
+    throw new Error(errMsg);
+  }
+  setApiBanner('');
+  return data || {};
+}
+async function callApi(url, body = null, method = 'POST') {
+  try {
+    const r = await apiRequest(url, body, method);
+    if (r && r.message) setFoot(r.message);
+    void poll();
+    return r;
+  } catch (e) {
+    const msg = `Request failed (${url}): ${e.message || e}`;
+    setFoot(msg);
+    setApiBanner(msg);
+    return { success: false, error: msg, message: msg };
+  }
+}
+async function withBusy(btnId, fn) {
+  const btn = document.getElementById(btnId);
+  if (busyIds.has(btnId)) return null;
+  busyIds.add(btnId);
+  if (btn) { btn.disabled = true; btn.classList?.add('busy'); }
+  try {
+    return await fn();
+  } finally {
+    busyIds.delete(btnId);
+    if (btn) btn.classList?.remove('busy');
+    syncButtonStates();
+  }
+}
+
+function setBtnDisabled(id, dis) {
+  const el = document.getElementById(id);
+  if (el) el.disabled = !!dis || busyIds.has(id);
+}
+function syncMissionButtons(msState) {
+  const active = msState === 'running' || msState === 'paused' || msState === 'recharging';
+  const pauseBtn = document.getElementById('btn_pause_resume');
+  if (pauseBtn) pauseBtn.innerText = msState === 'paused' ? 'Resume' : 'Pause';
+  setBtnDisabled('btn_pause_resume', !(msState === 'running' || msState === 'paused'));
+  setBtnDisabled('btn_stop_clean', !active && st.nav_state !== 'navigating');
+  setBtnDisabled('btn_clean_sel', active || selectedRooms.size === 0);
+  setBtnDisabled('btn_clean_all', active || (zones.cleaning_zones || []).length === 0);
+  setBtnDisabled('rooms_select_all', (zones.cleaning_zones || []).length === 0);
+}
+function syncButtonStates() {
+  const s = st.status || {}, m = st.mission || {};
+  const inMap = st.stack_mode === 'mapping' || st.stack_mode === 'remap';
+  const engaged = !!s.engaged;
+  syncMissionButtons(m.state || 'idle');
+  setBtnDisabled('btn_save_map', !inMap);
+  setBtnDisabled('btn_stop_map', !inMap);
+  setBtnDisabled('btn_undock', !engaged || !s.ext_pwr);
+  setBtnDisabled('btn_disengage', !engaged);
+  setBtnDisabled('btn_engage', engaged);
+  ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp', 'btn_calib_apply', 'btn_calib_reset'].forEach(id => {
+    setBtnDisabled(id, activeCalibFlag);
+  });
+  const cBtn = document.getElementById('btn_calib_cancel');
+  if (cBtn) { cBtn.hidden = !activeCalibFlag; cBtn.disabled = !activeCalibFlag; }
+}
+
+function showUiDialog(title, msg, opts = {}) {
+  const dlg = document.getElementById('ui_dialog');
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    if (opts.mode === 'prompt') return Promise.resolve(prompt(msg, opts.value || ''));
+    if (opts.mode === 'confirm') return Promise.resolve(confirm(msg));
+    alert(msg);
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const inp = document.getElementById('ui_dlg_input');
+    const cancelBtn = document.getElementById('ui_dlg_cancel');
+    const okBtn = document.getElementById('ui_dlg_ok');
+    document.getElementById('ui_dlg_title').innerText = title;
+    document.getElementById('ui_dlg_msg').innerText = msg;
+    inp.hidden = opts.mode !== 'prompt';
+    inp.value = opts.value || '';
+    cancelBtn.hidden = opts.mode === 'alert';
+    const done = (val) => {
+      okBtn.onclick = null; cancelBtn.onclick = null; dlg.oncancel = null;
+      dlg.close();
+      resolve(val);
+    };
+    okBtn.onclick = () => done(opts.mode === 'prompt' ? inp.value : true);
+    cancelBtn.onclick = () => done(opts.mode === 'prompt' ? null : false);
+    dlg.oncancel = (ev) => { ev.preventDefault(); done(opts.mode === 'prompt' ? null : false); };
+    dlg.showModal();
+    if (!inp.hidden && inp.focus) inp.focus();
+  });
+}
+function uiAlert(msg) { return showUiDialog('Notice', msg, { mode: 'alert' }); }
+function uiConfirm(msg) { return showUiDialog('Please Confirm', msg, { mode: 'confirm' }); }
+function uiPrompt(msg, val) { return showUiDialog('Rename', msg, { mode: 'prompt', value: val }); }
+
 async function loadMeta() {
-  meta = await (await fetch('api/meta')).json();
+  meta = await apiRequest('api/meta', null, 'GET');
   S = computeScale(meta);
   cv.width = meta.width * S; cv.height = meta.height * S;
   cv.style.aspectRatio = `${cv.width} / ${cv.height}`;
   baseDispW = 0; baseDispH = 0;
   setTimeout(applyZoomLayout, 50);
+  renderOnboarding();
 }
-async function init() {
+function scheduleNextPoll() {
+  if (pollTimer) clearTimeout(pollTimer);
+  if (document.hidden) return;
+  const active = !!(st.status?.engaged || st.stack_mode === 'mapping' || st.stack_mode === 'remap' || st.mission?.state === 'running');
+  pollTimer = setTimeout(poll, active ? 750 : 2500);
+}
+async function loadFloors() {
+  const sel = document.getElementById('floor_select');
+  if (!sel) return;
+  try {
+    const res = await apiRequest('api/floors', null, 'GET');
+    const floors = Array.isArray(res.floors) ? res.floors : [];
+    const opts = floors.map((fl) => {
+      const opt = document.createElement('option');
+      opt.value = fl.id;
+      opt.textContent = fl.name || fl.id;
+      opt.selected = fl.id === res.active_floor_id;
+      return opt;
+    });
+    appendChildren(sel, opts);
+  } catch { /* floor API optional in legacy test stubs */ }
+}
+async function switchFloor(floorId) {
+  if (!floorId) return;
+  await callApi(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
   await loadMeta();
   await refreshZones();
+  refreshMapImg(buildMapUrl('t=' + Date.now()));
+}
+async function init() {
+  loadLayerPrefs();
+  bindUiEvents();
+  refreshMapImg(buildMapUrl());
+  try {
+    await loadMeta();
+    await refreshZones();
+    await loadFloors();
+  } catch (e) {
+    const msg = `Startup failed: ${e.message || e}. Retrying...`;
+    setFoot(msg);
+    setApiBanner(msg);
+  }
   await poll();
-  setInterval(poll, 750);
 }
 function pruneSelectedRooms(validIds) {
   for (const id of Array.from(selectedRooms)) {
@@ -167,9 +368,11 @@ function pruneSelectedRooms(validIds) {
   }
 }
 async function refreshZones() {
-  zones = await (await fetch('api/zones')).json();
+  zones = await apiRequest('api/zones', null, 'GET');
   pruneSelectedRooms(new Set((zones.cleaning_zones || []).map(z => z.id)));
   renderLists();
+  renderOnboarding();
+  syncButtonStates();
   draw();
 }
 
@@ -182,12 +385,20 @@ function syncCleanedFromState(m) {
   const cver = Number(m.cleaned_version || 0);
   if (cver === lastCleanedVer) return;
   lastCleanedVer = cver;
-  if (cver > 0) {
-    refreshCleanedImg('api/cleaned.png?v=' + cver + '_' + Date.now());
-    return;
-  }
+  if (cver > 0) { refreshCleanedImg('api/cleaned.png?v=' + cver + '_' + Date.now()); return; }
   cleanedLoadSeq++;
   cleanedImg = new Image();
+}
+function mergeMissionPath(m) {
+  if (!m || !Array.isArray(m.actual_path)) return;
+  if (typeof m.actual_path_offset === 'number') {
+    if (m.actual_path_offset === 0) accumulatedPath = m.actual_path.slice();
+    else if (m.actual_path_offset === accumulatedPath.length) accumulatedPath.push(...m.actual_path);
+    else accumulatedPath = m.actual_path.slice();
+    m.actual_path = accumulatedPath;
+    return;
+  }
+  accumulatedPath = m.actual_path.slice();
 }
 function metaChanged(m) {
   if (!m || !m.width || !m.height) return false;
@@ -200,17 +411,23 @@ function applyPolledMeta(m) {
   S = computeScale(meta);
   const nw = meta.width * S, nh = meta.height * S;
   if (cv.width !== nw || cv.height !== nh) { cv.width = nw; cv.height = nh; }
+  cv.style.aspectRatio = `${nw} / ${nh}`;
+  baseDispW = 0; baseDispH = 0;
+  applyZoomLayout();
 }
 async function refreshMappingMap(now) {
   lastMapRefresh = now;
-  applyPolledMeta(await (await fetch('api/meta')).json());
+  applyPolledMeta(await apiRequest('api/meta', null, 'GET'));
   refreshMapImg(buildMapUrl('t=' + now));
 }
 function exitedMappingStack() {
   return (lastStackMode === 'mapping' || lastStackMode === 'remap') && st.stack_mode !== lastStackMode;
 }
+function isMappingStackMode(sm) {
+  return sm === 'mapping' || sm === 'remap';
+}
 async function syncMapFromPoll(envVer, now) {
-  if (st.stack_mode === 'mapping' && (now - lastMapRefresh) > 2000) {
+  if (isMappingStackMode(st.stack_mode) && (now - lastMapRefresh) > 2000) {
     await refreshMappingMap(now);
   } else if (exitedMappingStack()) {
     await loadMeta();
@@ -221,14 +438,15 @@ async function syncMapFromPoll(envVer, now) {
   }
 }
 function handlePollError(e) {
-  const foot = document.getElementById('foot');
-  if (foot) foot.innerText = `Status poll error: ${e.message || e}`;
+  const msg = `Status poll error: ${e.message || e}`;
+  setFoot(msg);
+  setApiBanner(msg);
 }
 async function fetchAndApplyState() {
-  const resp = await fetch('api/state');
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  st = await resp.json();
+  const qs = accumulatedPath.length > 0 ? `?since_path_idx=${accumulatedPath.length}` : '';
+  st = await apiRequest('api/state' + qs, null, 'GET');
   const m = st.mission || {}, s = st.status || {};
+  mergeMissionPath(m);
   if (m.state === 'running') manualPreview = false;
   if (shouldAdoptServerPreview(m)) preview = st.preview;
   syncCleanedFromState(m);
@@ -238,6 +456,8 @@ async function fetchAndApplyState() {
   lastStackMode = st.stack_mode || 'standby';
   updateTargetPose(s.amcl || s.odom || [0, 0, 0]);
   renderStatus();
+  renderOnboarding();
+  syncButtonStates();
   draw();
 }
 async function poll() {
@@ -249,30 +469,44 @@ async function poll() {
     handlePollError(e);
   } finally {
     pollInFlight = false;
+    scheduleNextPoll();
   }
 }
 
+async function startMapping(modeName) {
+  const label = modeName === 'quiet_remap' ? 'Quiet Auto-Map' : 'Map Home';
+  if (!(await uiConfirm(`Start ${label}? The robot will undock and drive to map your floor.`))) return;
+  await callApi('api/mapping/start', { mode: modeName });
+}
+async function stopMapping() {
+  if (!(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
+  await callApi('api/mapping/stop', {});
+}
 async function saveMap() {
-  const r = await callApi('api/mapping/save', {});
-  await loadMeta();
-  refreshMapImg(buildMapUrl('t=' + Date.now()));
-  if (!r.dock_calibration) return;
-  document.getElementById('foot').innerText = `${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`;
+  await withBusy('btn_save_map', async () => {
+    const r = await callApi('api/mapping/save', {});
+    await loadMeta();
+    refreshMapImg(buildMapUrl('t=' + Date.now()));
+    if (r.dock_calibration) {
+      setFoot(`${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`);
+    }
+  });
+}
+async function pauseOrResumeClean() {
+  const isPaused = st.mission?.state === 'paused';
+  await callApi(isPaused ? 'api/resume' : 'api/pause', {});
+}
+async function stopClean() {
+  setFoot('Stopping cleaning mission...');
+  await callApi('api/stop', {});
 }
 async function eStop() {
-  document.getElementById('foot').innerText = 'E-Stop sent...';
+  setFoot('E-Stop sent...');
   await callApi('api/estop', {});
 }
 async function returnToDock() {
-  document.getElementById('foot').innerText = 'Returning to dock...';
+  setFoot('Returning to dock...');
   await callApi('api/dock', {});
-}
-async function callApi(url, body = null, method = 'POST') {
-  const opt = body ? { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { method };
-  const r = await (await fetch(url, opt)).json();
-  if (r && r.message) document.getElementById('foot').innerText = r.message;
-  void poll();
-  return r;
 }
 
 function clearModeButtons() {
@@ -283,7 +517,8 @@ function clearModeButtons() {
 }
 function modeHintText(m) {
   if (m === 'draw_divider') return 'Click start & end points between walls to split a room (2 clicks)';
-  return m === 'draw_bo' ? 'Click brush-off corners (vacuum & nav stay ON, 3+ points)' : 'Click corners on map (3+ points)';
+  if (m === 'draw_bo') return 'Click brush-off corners (vacuum & nav stay ON, 3+ points; drag vertices to adjust)';
+  return 'Click corners on map (3+ points; drag vertices to adjust)';
 }
 function updateDrawbarUI(m) {
   const isDraw = m === 'draw_ko' || m === 'draw_bo' || m === 'draw_divider';
@@ -294,11 +529,10 @@ function updateDrawbarUI(m) {
   document.getElementById('draw_name').style.display = isDiv ? 'none' : '';
   document.getElementById('draw_save_btn').style.display = isDiv ? 'none' : '';
   if (!isDiv) document.getElementById('draw_name').value = m === 'draw_bo' ? 'Brush-Off' : 'Keep-Out';
-  const foot = document.getElementById('foot');
-  if (foot && isDraw) foot.innerText = hint;
+  if (isDraw) setFoot(hint);
 }
 function setMode(m) {
-  mode = m; polyPts = []; hoverWorld = null;
+  mode = m; polyPts = []; hoverWorld = null; dragVertexIdx = -1;
   clearModeButtons();
   const btn = document.getElementById(MODE_BTN_IDS[m]);
   if (btn) btn.classList.add('active');
@@ -393,18 +627,18 @@ function eventWorldXY(ev) {
   const r = cv.getBoundingClientRect();
   return canvasToWorld((ev.clientX - r.left) * (cv.width / r.width), (ev.clientY - r.top) * (cv.height / r.height));
 }
+function findDraftVertexAt(wx, wy, maxPx = 12) {
+  if ((mode !== 'draw_ko' && mode !== 'draw_bo') || !polyPts.length) return -1;
+  const [cx, cy] = worldToCanvas(wx, wy);
+  for (let i = 0; i < polyPts.length; i++) {
+    const [vx, vy] = worldToCanvas(polyPts[i][0], polyPts[i][1]);
+    if (Math.hypot(vx - cx, vy - cy) <= maxPx) return i;
+  }
+  return -1;
+}
 function canHoverDraft() {
   return (mode === 'draw_divider' && polyPts.length === 1) || ((mode === 'draw_ko' || mode === 'draw_bo') && polyPts.length >= 1);
 }
-cv.addEventListener('mousemove', (ev) => {
-  if (!meta || !canHoverDraft()) return;
-  hoverWorld = eventWorldXY(ev);
-  draw();
-});
-cv.addEventListener('mouseleave', () => {
-  if (!hoverWorld) return;
-  hoverWorld = null; draw();
-});
 
 async function handleDividerClick(wx, wy) {
   polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
@@ -417,92 +651,102 @@ async function handleDividerClick(wx, wy) {
 function toggleRoomSelection(zid) {
   if (selectedRooms.has(zid)) selectedRooms.delete(zid);
   else selectedRooms.add(zid);
-  renderLists(); draw();
+  renderLists(); syncButtonStates(); draw();
 }
 function handleSelectRoomClick(wx, wy) {
   const hit = zones.cleaning_zones.find(z => pointInPoly(wx, wy, z.polygon));
   if (hit) toggleRoomSelection(hit.id);
 }
-cv.addEventListener('click', async (ev) => {
-  if (!meta) return;
-  const [wx, wy] = eventWorldXY(ev);
-  if (mode === 'nav') {
-    void callApi('api/navigate', { x: wx, y: wy, yaw: 0.0, has_yaw: false });
-  } else if (mode === 'draw_ko' || mode === 'draw_bo') {
-    polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]); draw();
-  } else if (mode === 'draw_divider') {
-    await handleDividerClick(wx, wy);
-  } else if (mode === 'select') {
-    handleSelectRoomClick(wx, wy);
-  }
-});
 
+function clearPreviewStats() {
+  const ps = document.getElementById('preview_stats');
+  if (ps) ps.innerText = '';
+}
 async function finishPoly() {
-  if (polyPts.length < 3) { alert('Need at least 3 points'); return; }
+  if (polyPts.length < 3) { await uiAlert('Need at least 3 points to save a zone.'); return; }
   const isBo = mode === 'draw_bo';
   const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
   const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts });
   if (!r || r.success !== false) setMode('select');
+  clearPreviewStats();
   await refreshZones();
 }
 async function toggleKeepout(id) {
   await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
+  clearPreviewStats();
   await refreshZones();
 }
 async function delKeepout(id) {
+  if (!(await uiConfirm('Delete this Keep-Out zone?'))) return;
   await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE');
+  clearPreviewStats();
   await refreshZones();
 }
 async function toggleBrushOff(id) {
   await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {});
+  clearPreviewStats();
   await refreshZones();
 }
 async function delBrushOff(id) {
+  if (!(await uiConfirm('Delete this Brush-Off zone?'))) return;
   await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE');
+  clearPreviewStats();
   await refreshZones();
 }
 async function renameRoom(id, curName) {
-  const nm = prompt('Room name:', curName || '');
+  const nm = await uiPrompt('Room name:', curName || '');
   if (!nm || !nm.trim()) return;
-  await callApi(`api/zones/rooms/${id}/rename`, { name: nm.trim() });
+  await callApi(`api/zones/rooms/${encodeURIComponent(id)}/rename`, { name: nm.trim() });
   await refreshZones();
 }
 async function delDivider(id) {
-  await callApi(`api/zones/dividers/${id}`, null, 'DELETE');
+  if (!(await uiConfirm('Delete this room divider and re-partition rooms?'))) return;
+  await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE');
+  clearPreviewStats();
   await refreshZones();
 }
 async function resetRooms() {
-  if (!confirm('Remove all room dividers and merge into Whole Floor?')) return;
+  if (!(await uiConfirm('Remove all room dividers and merge into Whole Floor?'))) return;
   selectedRooms.clear();
   await callApi('api/zones/reset_rooms', {});
+  clearPreviewStats();
   await refreshZones();
 }
 async function previewClean() {
-  preview = await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) });
-  manualPreview = true; simPath = null;
-  document.getElementById('preview_stats').innerText = '';
-  document.getElementById('foot').innerText = 'Route preview updated on map.';
-  draw();
+  await withBusy('btn_preview', async () => {
+    preview = await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) });
+    manualPreview = true; simPath = null;
+    clearPreviewStats();
+    setFoot('Route preview updated on map.');
+    draw();
+  });
+}
+function formatSimSummary(sm) {
+  const dur = Math.round(Number(sm.dur_s || 0));
+  const mins = Math.floor(dur / 60), secs = dur % 60;
+  return `Est. ${mins}m ${secs}s · ${sm.dist_m || 0} m · ${sm.collisions || 0} collisions · ${sm.sim_mean_cm || 0} cm avg error`;
 }
 async function simClean() {
-  const res = await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) });
-  if (res.preview) { preview = res.preview; manualPreview = true; }
-  simPath = res.sim_path || null;
-  const sm = res.summary || {};
-  document.getElementById('preview_stats').innerText =
-    `Sim: ${sm.dur_s || 0}s, ${sm.dist_m || 0}m, col=${sm.collisions || 0}, mean=${sm.sim_mean_cm || 0}cm, p90=${sm.sim_p90_cm || 0}cm`;
-  document.getElementById('foot').innerText = 'Kinematic simulation overlay rendered on map.';
-  draw();
+  await withBusy('btn_sim', async () => {
+    const res = await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) });
+    if (res.preview) { preview = res.preview; manualPreview = true; }
+    simPath = res.sim_path || null;
+    document.getElementById('preview_stats').innerText = formatSimSummary(res.summary || {});
+    setFoot('Simulation overlay rendered on map.');
+    draw();
+  });
 }
 async function startClean(all) {
   if (!all && selectedRooms.size === 0) {
-    document.getElementById('foot').innerText = 'Select at least one room before starting Clean Selected.';
+    setFoot('Select at least one room before starting Clean Selected.');
     return;
   }
-  manualPreview = false;
-  const quiet = !!document.getElementById('quiet_test_cb')?.checked;
-  const res = await callApi('api/clean_zones', { zone_ids: all ? null : Array.from(selectedRooms), vacuum: !quiet, brush: !quiet, dock_after: true });
-  if (res.stats) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} pts`;
+  await withBusy(all ? 'btn_clean_all' : 'btn_clean_sel', async () => {
+    manualPreview = false;
+    const quiet = !!document.getElementById('quiet_test_cb')?.checked;
+    const res = await callApi('api/clean_zones', { zone_ids: all ? null : Array.from(selectedRooms), vacuum: !quiet, brush: !quiet, dock_after: true });
+    if (res.stats) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
+  });
 }
 
 function syncSelectAllBox() {
@@ -515,15 +759,43 @@ function syncSelectAllBox() {
 function toggleAllRooms(checked) {
   selectedRooms.clear();
   if (checked) (zones.cleaning_zones || []).forEach(z => selectedRooms.add(z.id));
-  renderLists(); draw();
+  renderLists(); syncButtonStates(); draw();
+}
+function distinctRoomColor(z, idx, used) {
+  const raw = (z && z.color ? String(z.color) : '').toLowerCase();
+  if (raw && !used.has(raw)) { used.add(raw); return raw; }
+  const pick = ROOM_PALETTE.find(c => !used.has(c)) || ROOM_PALETTE[idx % ROOM_PALETTE.length];
+  used.add(pick);
+  return pick;
+}
+function nearestRoomToPoint(pt) {
+  const list = zones.cleaning_zones || [];
+  let best = null, bestD = Infinity;
+  for (const z of list) {
+    const c = roomLabelXY(z);
+    const d = Math.hypot(c[0] - pt[0], c[1] - pt[1]);
+    if (d < bestD) { bestD = d; best = z; }
+  }
+  return best;
+}
+function dividerLabel(dv, idx) {
+  const pts = dv.points || [[0, 0]];
+  const p0 = pts[0], p1 = pts[1] || p0;
+  const mx = 0.5 * (p0[0] + p1[0]), my = 0.5 * (p0[1] + p1[1]);
+  const dx = p1[0] - p0[0], dy = p1[1] - p0[1], len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len, ny = dx / len;
+  const a = nearestRoomToPoint([mx + nx * 0.6, my + ny * 0.6]);
+  const b = nearestRoomToPoint([mx - nx * 0.6, my - ny * 0.6]);
+  if (a && b && a.id !== b.id) return `${a.name} \u2194 ${b.name}`;
+  return `Divider ${idx + 1} (${p0[0].toFixed(1)},${p0[1].toFixed(1)}\u2192${p1[0].toFixed(1)},${p1[1].toFixed(1)})`;
 }
 
-function makeRoomRow(z) {
+function makeRoomRow(z, color) {
   const d = document.createElement('div'); d.className = 'item';
   const lbl = document.createElement('label');
   const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = selectedRooms.has(z.id);
   cb.onchange = () => toggleRoomSelection(z.id);
-  const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = z.color || '#38bdf8';
+  const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = color;
   lbl.appendChild(cb); lbl.appendChild(dot);
   lbl.appendChild(document.createTextNode(z.area_m2 ? `${z.name} (${z.area_m2}m\u00b2)` : z.name));
   const btn = document.createElement('button'); btn.className = 'sm'; btn.textContent = 'Rename';
@@ -534,65 +806,84 @@ function makeRoomRow(z) {
 function makeDividerRow(dv, idx) {
   const d = document.createElement('div'); d.className = 'item';
   const sp = document.createElement('span'); sp.style.flex = '1';
-  const p0 = (dv.points || [[0, 0]])[0], p1 = (dv.points || [[0, 0]])[1] || p0;
-  sp.textContent = `Divider ${idx + 1} (${p0[0].toFixed(1)},${p0[1].toFixed(1)}\u2192${p1[0].toFixed(1)},${p1[1].toFixed(1)})`;
+  sp.textContent = dividerLabel(dv, idx);
   const btn = document.createElement('button'); btn.className = 'danger sm'; btn.textContent = 'X';
+  btn.setAttribute('aria-label', `Delete divider ${sp.textContent}`);
   btn.onclick = () => delDivider(dv.id);
   d.appendChild(sp); d.appendChild(btn);
   return d;
 }
 function makeToggleZoneRow(item, fallbackName, onToggle, onDel) {
   const d = document.createElement('div'); d.className = 'item';
-  const on = item.enabled !== false;
-  const nm = document.createElement('span'); nm.style.flex = '1'; nm.textContent = item.name || fallbackName;
-  const tbtn = document.createElement('button'); tbtn.className = (on ? 'ok' : 'sm') + ' sm'; tbtn.textContent = on ? 'ON' : 'OFF';
+  const on = item.enabled !== false, label = item.name || fallbackName;
+  const nm = document.createElement('span'); nm.style.flex = '1'; nm.textContent = label;
+  const tbtn = document.createElement('button'); tbtn.className = on ? 'ok sm' : 'sm'; tbtn.textContent = on ? 'ON' : 'OFF';
+  tbtn.setAttribute('aria-label', `${on ? 'Disable' : 'Enable'} ${label}`);
   tbtn.onclick = () => onToggle(item.id);
   const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = 'X';
+  dbtn.setAttribute('aria-label', `Delete ${label}`);
   dbtn.onclick = () => onDel(item.id);
   d.appendChild(nm); d.appendChild(tbtn); d.appendChild(dbtn);
   return d;
 }
 function renderToggleZoneList(listId, items, fallbackName, onToggle, onDel) {
   const el = document.getElementById(listId);
-  el.innerHTML = '';
-  items.forEach(item => el.appendChild(makeToggleZoneRow(item, fallbackName, onToggle, onDel)));
+  appendChildren(el, items.map(item => makeToggleZoneRow(item, fallbackName, onToggle, onDel)));
 }
 function renderLists() {
   const boZones = zones.brush_off_zones || [];
+  const usedCols = new Set();
   document.getElementById('rooms_cnt').innerText = (zones.cleaning_zones || []).length;
   document.getElementById('div_cnt').innerText = (zones.room_dividers || []).length;
   document.getElementById('ko_cnt').innerText = (zones.keepout_zones || []).length;
   document.getElementById('bo_cnt').innerText = boZones.length;
-  const rl = document.getElementById('rooms_list'); rl.innerHTML = '';
-  zones.cleaning_zones.forEach(z => rl.appendChild(makeRoomRow(z)));
+  const roomRows = (zones.cleaning_zones || []).map((z, idx) => makeRoomRow(z, distinctRoomColor(z, idx, usedCols)));
+  appendChildren(document.getElementById('rooms_list'), roomRows);
   syncSelectAllBox();
-  const dl = document.getElementById('div_list'); dl.innerHTML = '';
-  (zones.room_dividers || []).forEach((dv, idx) => dl.appendChild(makeDividerRow(dv, idx)));
+  appendChildren(document.getElementById('div_list'), (zones.room_dividers || []).map((dv, idx) => makeDividerRow(dv, idx)));
   renderToggleZoneList('ko_list', zones.keepout_zones || [], 'Keep-Out', toggleKeepout, delKeepout);
   renderToggleZoneList('bo_list', boZones, 'Brush-Off', toggleBrushOff, delBrushOff);
 }
 
+function renderOnboarding() {
+  const card = document.getElementById('onboarding_card');
+  if (!card) return;
+  const blank = !!meta && meta.width <= 160 && meta.height <= 160 && (zones.cleaning_zones || []).length === 0;
+  card.hidden = !blank;
+}
 function formatNavLabel(err) {
   if (err) return 'ERROR';
   return (st.nav_state === 'standby' || !st.nav_state) ? 'Standby' : st.nav_state;
 }
 function formatBatteryBadge(s) {
+  if (!s.engaged && !s.fuel_valid) {
+    return st.last_known_fuel_pct != null ? `Battery: Last ${Math.round(st.last_known_fuel_pct)}%` : 'Battery: --';
+  }
   const raw = s.raw_fuel_pct ? ` (raw ${Math.round(s.raw_fuel_pct)}%)` : '';
-  return `Battery: ${Math.round(s.fuel_pct || 0)}%${raw} ${s.ext_pwr ? '(Docked)' : ''}`;
+  return `Battery: ${Math.round(s.fuel_pct || 0)}%${raw}${s.ext_pwr ? ' (Docked)' : ''}`;
 }
 function formatLdsBadge(s) {
   const src = s.lds_source && s.lds_source !== 'unknown' ? ' ' + s.lds_source : '';
   return `LDS: ${s.valid_rays || 0} (${s.lds_hz || 0}Hz${src})`;
 }
-function formatBadgesHtml(s, err) {
-  return (
-    `<span class="badge">v${st.version || '?'}</span>` +
-    `<span class="badge ${s.engaged ? 'ok' : ''}">Engaged: ${!!s.engaged}</span>` +
-    `<span class="badge">${formatBatteryBadge(s)}</span>` +
-    `<span class="badge ${err ? 'warn' : ''}">Nav: ${formatNavLabel(err)}</span>` +
-    `<span class="badge">Vac/Brush: ${s.vac_rpm || 0}/${s.brush_rpm || 0} RPM</span>` +
-    `<span class="badge">${formatLdsBadge(s)}</span>`
-  );
+function makeBadgeSpan(text, cls = '') {
+  const sp = document.createElement('span');
+  sp.className = cls ? `badge ${cls}` : 'badge';
+  sp.textContent = text;
+  return sp;
+}
+function renderBadges(s, err) {
+  const host = document.getElementById('badges');
+  if (!host) return;
+  const nodes = [
+    makeBadgeSpan(`v${st.version || '?'}`),
+    makeBadgeSpan(`Engaged: ${!!s.engaged}`, s.engaged ? 'ok' : ''),
+    makeBadgeSpan(formatBatteryBadge(s)),
+    makeBadgeSpan(`Nav: ${formatNavLabel(err)}`, err ? 'warn' : ''),
+    makeBadgeSpan(`Vac/Brush: ${s.vac_rpm || 0}/${s.brush_rpm || 0} RPM`),
+    makeBadgeSpan(formatLdsBadge(s)),
+  ];
+  appendChildren(host, nodes);
 }
 function formatMotionText(lm) {
   if (!lm) return '';
@@ -603,22 +894,29 @@ function formatErrDetails(err) {
   return `[${err.code}] ${err.message} | pose=[${(p[0] || 0).toFixed(2)}, ${(p[1] || 0).toFixed(2)}] ` +
     `| clr(f/l/r/b)=${q.fwd ?? '-'}/${q.left ?? '-'}/${q.right ?? '-'}/${q.rear ?? '-'}m`;
 }
+function faultRecoveryHint(err, m) {
+  const hay = `${err?.code || ''} ${err?.message || ''} ${m?.message || ''}`.toUpperCase();
+  const hit = FAULT_HINTS.find(([key]) => hay.includes(key));
+  return hit ? hit[1] : 'Inspect the robot, clear any obstruction, then press Clear Error.';
+}
 function renderErrorBanner(err, m) {
   const eb = document.getElementById('err_banner');
   const missionFault = !err && (m.state === 'fault' || m.state === 'error');
   if (!err && !missionFault) { eb.style.display = 'none'; return; }
   eb.style.display = 'flex';
   document.getElementById('err_txt').innerText = err ? formatErrDetails(err) : (m.message || 'Mission fault');
+  const hintEl = document.getElementById('err_hint');
+  if (hintEl) hintEl.innerText = faultRecoveryHint(err, m);
 }
 function renderKeepoutBadge(ks) {
   const kb = document.getElementById('ko_sync');
   const okTxt = st.nav_state === 'standby' ? 'Standby' : 'Nav2 Synced';
   kb.innerText = ks.ok ? okTxt : (ks.message || 'Pending');
-  kb.className = 'badge ' + (ks.ok ? 'ok' : 'warn');
+  kb.className = 'badge badge-xs ' + (ks.ok ? 'ok' : 'warn');
 }
 function renderStatus() {
   const s = st.status || {}, m = st.mission || {}, err = st.error_state || null;
-  document.getElementById('badges').innerHTML = formatBadgesHtml(s, err);
+  renderBadges(s, err);
   document.getElementById('mission_txt').innerText = `${m.state || 'idle'} - ${m.message || ''}`;
   document.getElementById('motion_txt').innerText = formatMotionText(st.last_motion || null);
   renderErrorBanner(err, m);
@@ -655,7 +953,6 @@ function isSegCompleted(seg, m) {
   if (zid && Array.isArray(m.completed_zones) && m.completed_zones.includes(zid)) return true;
   return (zid && zid === m.active_zone_id) ? isActiveZoneSegDone(ph, wseq, m) : false;
 }
-
 function drawCrispImage(img) {
   ctx.save();
   ctx.imageSmoothingEnabled = false;
@@ -671,8 +968,8 @@ function roomLabelXY(z) {
   const n = z.polygon.length;
   return [z.polygon.reduce((a, p) => a + p[0], 0) / n, z.polygon.reduce((a, p) => a + p[1], 0) / n];
 }
-function drawOneRoomZone(z) {
-  const sel = selectedRooms.has(z.id), col = z.color || '#38bdf8';
+function drawOneRoomZone(z, col) {
+  const sel = selectedRooms.has(z.id);
   drawPoly(z.polygon, sel ? col + '55' : col + '22', sel ? '#ffffff' : col, sel ? [] : [4, 4]);
   const [lx, ly] = roomLabelXY(z);
   const [tx, ty] = worldToCanvas(lx, ly);
@@ -696,9 +993,10 @@ function drawOneDivider(dv) {
   ctx.restore();
 }
 function drawZoneOverlays() {
-  zones.cleaning_zones.forEach(drawOneRoomZone);
+  const usedCols = new Set();
+  (zones.cleaning_zones || []).forEach((z, idx) => drawOneRoomZone(z, distinctRoomColor(z, idx, usedCols)));
   (zones.room_dividers || []).forEach(drawOneDivider);
-  zones.keepout_zones.forEach(k => {
+  (zones.keepout_zones || []).forEach(k => {
     const on = k.enabled !== false;
     drawPoly(k.polygon, on ? 'rgba(239,68,68,0.38)' : 'rgba(148,163,184,0.12)', on ? '#ef4444' : '#64748b', on ? [] : [5, 5]);
   });
@@ -719,8 +1017,7 @@ function isSegSupersededByNav(seg, m, hasActiveNav) {
 }
 function drawOnePreviewSeg(seg, m, hasActiveNav) {
   if (isSegCompleted(seg, m) || isSegSupersededByNav(seg, m, hasActiveNav)) return;
-  const [x1, y1] = worldToCanvas(seg[0][0], seg[0][1]);
-  const [x2, y2] = worldToCanvas(seg[1][0], seg[1][1]);
+  const [x1, y1] = worldToCanvas(seg[0][0], seg[0][1]), [x2, y2] = worldToCanvas(seg[1][0], seg[1][1]);
   const ph = seg[2] || '';
   ctx.setLineDash((ph.startsWith('transit') || ph.endsWith('_rev')) ? [3, 3] : []);
   ctx.strokeStyle = segStrokeColor(ph);
@@ -785,7 +1082,7 @@ function drawPolyDraft() {
   const dash = isBo ? [4, 3] : [3, 3];
   drawPoly(polyPts, fillCol, strokeCol, dash);
   ctx.save(); ctx.fillStyle = strokeCol;
-  polyPts.forEach(pt => drawDotAtWorld(pt, 4));
+  polyPts.forEach(pt => drawDotAtWorld(pt, 5));
   drawPolyHover(strokeCol, dash);
   ctx.restore();
 }
@@ -837,12 +1134,65 @@ function draw() {
   drawRobotHull(s);
 }
 
+function handlePointerDown(ev) {
+  if (!meta) return;
+  activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  if (activePointers.size === 2) {
+    const [a, b] = Array.from(activePointers.values());
+    pinchStartDist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    pinchStartZoom = zoomFactor;
+    panState = null;
+    return;
+  }
+  const [wx, wy] = eventWorldXY(ev);
+  const vIdx = findDraftVertexAt(wx, wy);
+  if (vIdx >= 0) { dragVertexIdx = vIdx; return; }
+  if (zoomFactor > 1.01) {
+    panState = { x: ev.clientX, y: ev.clientY, sl: mapWrap.scrollLeft || 0, st: mapWrap.scrollTop || 0, moved: false };
+  }
+}
+function handlePointerMove(ev) {
+  if (activePointers.has(ev.pointerId)) activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  if (activePointers.size === 2 && pinchStartDist > 0) {
+    const [a, b] = Array.from(activePointers.values());
+    setZoom(pinchStartZoom * (Math.hypot(b.x - a.x, b.y - a.y) / pinchStartDist));
+    suppressClickOnce = true;
+    return;
+  }
+  if (dragVertexIdx >= 0 && meta) {
+    const [wx, wy] = eventWorldXY(ev);
+    polyPts[dragVertexIdx] = [Number(wx.toFixed(3)), Number(wy.toFixed(3))];
+    suppressClickOnce = true;
+    draw();
+    return;
+  }
+  if (panState) {
+    const dx = ev.clientX - panState.x, dy = ev.clientY - panState.y;
+    if (Math.hypot(dx, dy) > 6) {
+      panState.moved = true;
+      suppressClickOnce = true;
+      mapWrap.scrollLeft = panState.sl - dx;
+      mapWrap.scrollTop = panState.st - dy;
+    }
+  }
+}
+function handlePointerUp(ev) {
+  activePointers.delete(ev.pointerId);
+  if (activePointers.size < 2) pinchStartDist = 0;
+  dragVertexIdx = -1;
+  panState = null;
+}
+
 function openCalib() {
-  document.getElementById('calib_modal').style.display = 'block';
+  const dlg = document.getElementById('calib_modal');
+  if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
+  else if (dlg) dlg.style.display = 'block';
   void refreshCalib();
 }
 function closeCalib() {
-  document.getElementById('calib_modal').style.display = 'none';
+  const dlg = document.getElementById('calib_modal');
+  if (dlg && typeof dlg.close === 'function') dlg.close();
+  else if (dlg) dlg.style.display = 'none';
   if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
 }
 function toggleCpp() {
@@ -860,8 +1210,14 @@ function formatCalibSummary(k, c) {
     `CMD: ${c.geom_cmd || ''}`
   );
 }
+function calibModalVisible() {
+  const dlg = document.getElementById('calib_modal');
+  if (!dlg) return false;
+  return typeof dlg.open === 'boolean' ? dlg.open : dlg.style.display !== 'none';
+}
 function renderCalibData(c) {
   const d = c.draft || {}, stEl = document.getElementById('calib_status');
+  activeCalibFlag = !!c.active;
   document.getElementById('cal_rw').innerText = d.right_wall ? `${d.right_wall.wall_sensor_zero_mm} mm` : '--';
   document.getElementById('cal_fw').innerText = d.front_wall ? `${d.front_wall.turret_to_front_mm} mm` : '--';
   document.getElementById('cal_bw').innerText = d.rear_wall ? `${d.rear_wall.turret_to_rear_mm} mm` : '--';
@@ -870,28 +1226,121 @@ function renderCalibData(c) {
   stEl.innerText = txt; stEl.style.color = col;
   document.getElementById('calib_summary').innerText = formatCalibSummary(c.preview || c.saved || {}, c);
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
-  if (c.active && document.getElementById('calib_modal').style.display !== 'none') calibTimer = setTimeout(refreshCalib, 800);
+  syncButtonStates();
+  if (c.active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
 }
 async function refreshCalib() {
   try {
-    renderCalibData(await (await fetch('api/calibration')).json());
-  } catch (e) {}
+    renderCalibData(await apiRequest('api/calibration', null, 'GET'));
+  } catch (e) {
+    const stEl = document.getElementById('calib_status');
+    if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = '#fca5a5'; }
+  }
 }
 async function runCalibStep(step) {
-  const r = await (await fetch('api/calibration/step', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ step })
-  })).json();
-  if (r.error) document.getElementById('calib_status').innerText = 'ERROR: ' + r.error;
-  void refreshCalib();
+  try {
+    await apiRequest('api/calibration/step', { step });
+    await refreshCalib();
+  } catch (e) {
+    const stEl = document.getElementById('calib_status');
+    if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = '#fca5a5'; }
+  }
+}
+async function cancelCalib() {
+  try {
+    await apiRequest('api/calibration/cancel', {});
+    document.getElementById('calib_status').innerText = 'Cancelling calibration...';
+  } catch (e) {
+    document.getElementById('calib_status').innerText = `ERROR: ${e.message || e}`;
+  }
 }
 async function applyCalib() {
-  const r = await (await fetch('api/calibration/apply', { method: 'POST' })).json();
-  document.getElementById('calib_status').innerText = r.error ? ('ERROR: ' + r.error) : 'Saved kinematics & queued #GEOM apply on next Engage.';
-  void refreshCalib();
+  try {
+    await apiRequest('api/calibration/apply', {});
+    document.getElementById('calib_status').innerText = 'Calibration saved. It will apply on next Engage.';
+    await refreshCalib();
+  } catch (e) {
+    document.getElementById('calib_status').innerText = `ERROR: ${e.message || e}`;
+  }
 }
 async function resetCalib() {
-  await fetch('api/calibration/reset', { method: 'POST' });
-  void refreshCalib();
+  if (!(await uiConfirm('Reset calibration geometry back to factory defaults?'))) return;
+  try {
+    await apiRequest('api/calibration/reset', {});
+    await refreshCalib();
+  } catch (e) {
+    document.getElementById('calib_status').innerText = `ERROR: ${e.message || e}`;
+  }
 }
+
+function bindClick(id, fn) {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('click', fn);
+}
+function bindUiEvents() {
+  const clicks = [
+    ['btn_api_retry', () => { setApiBanner(''); void poll(); }],
+    ['btn_clear_err', () => callApi('api/error/clear')],
+    ['m_select', () => setMode('select')], ['m_nav', () => setMode('nav')],
+    ['m_ko', () => setMode('draw_ko')], ['m_bo', () => setMode('draw_bo')],
+    ['m_div', () => setMode('draw_divider')],
+    ['btn_map_home', () => startMapping('stock_clean')],
+    ['btn_quiet_remap', () => startMapping('quiet_remap')],
+    ['btn_save_map', saveMap], ['btn_stop_map', stopMapping],
+    ['btn_engage', () => callApi('api/engage')], ['btn_undock', () => callApi('api/undock')],
+    ['btn_disengage', () => callApi('api/disengage')], ['btn_calib', openCalib],
+    ['btn_onboard_calib', openCalib], ['btn_onboard_map', () => startMapping('stock_clean')],
+    ['btn_zoom_out', () => setZoom(zoomFactor - 0.25)],
+    ['btn_zoom_in', () => setZoom(zoomFactor + 0.25)],
+    ['btn_zoom_reset', () => setZoom(1)],
+    ['btn_pause_resume', pauseOrResumeClean], ['btn_stop_clean', stopClean],
+    ['btn_dock', returnToDock], ['btn_estop', eStop],
+    ['draw_save_btn', finishPoly], ['draw_undo_btn', () => { polyPts.pop(); draw(); }],
+    ['draw_cancel_btn', () => setMode('select')],
+    ['btn_reset_rooms', resetRooms], ['btn_preview', previewClean], ['btn_sim', simClean],
+    ['btn_clean_sel', () => startClean(false)], ['btn_clean_all', () => startClean(true)],
+    ['btn_calib_close', closeCalib], ['btn_calib_apply', applyCalib],
+    ['btn_calib_cancel', cancelCalib], ['btn_calib_reset', resetCalib],
+    ['btn_calib_cpp', toggleCpp],
+    ['btn_cal_rw', () => runCalibStep('right_wall')],
+    ['btn_cal_fw', () => runCalibStep('front_wall')],
+    ['btn_cal_bw', () => runCalibStep('rear_wall')],
+    ['btn_cal_sp', () => runCalibStep('spin')],
+  ];
+  clicks.forEach(([id, fn]) => bindClick(id, fn));
+  MAP_LAYER_IDS.forEach(([_k, id]) => document.getElementById(id)?.addEventListener('change', toggleMapLayers));
+  document.getElementById('layer_outlines_cb')?.addEventListener('change', () => { saveLayerPrefs(); draw(); });
+  document.getElementById('rooms_select_all')?.addEventListener('change', (ev) => toggleAllRooms(ev.target.checked));
+  document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
+  document.addEventListener?.('visibilitychange', () => { if (!document.hidden) void poll(); });
+}
+
+mapWrap.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  setZoom(zoomFactor + (ev.deltaY < 0 ? 0.25 : -0.25));
+}, { passive: false });
+window.addEventListener('resize', () => { if (Math.abs(zoomFactor - 1.0) < 0.01) applyZoomLayout(); });
+cv.addEventListener('pointerdown', handlePointerDown);
+cv.addEventListener('pointermove', handlePointerMove);
+cv.addEventListener('pointerup', handlePointerUp);
+cv.addEventListener('pointercancel', handlePointerUp);
+cv.addEventListener('mousemove', (ev) => {
+  if (!meta || !canHoverDraft() || dragVertexIdx >= 0) return;
+  hoverWorld = eventWorldXY(ev);
+  draw();
+});
+cv.addEventListener('mouseleave', () => {
+  if (!hoverWorld) return;
+  hoverWorld = null; draw();
+});
+cv.addEventListener('click', async (ev) => {
+  if (suppressClickOnce) { suppressClickOnce = false; return; }
+  if (!meta) return;
+  const [wx, wy] = eventWorldXY(ev);
+  if (mode === 'nav') void callApi('api/navigate', { x: wx, y: wy, yaw: 0.0, has_yaw: false });
+  else if (mode === 'draw_ko' || mode === 'draw_bo') { polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]); draw(); }
+  else if (mode === 'draw_divider') await handleDividerClick(wx, wy);
+  else if (mode === 'select') handleSelectRoomClick(wx, wy);
+});
 
 void init();

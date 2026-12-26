@@ -1,160 +1,243 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>__ROBOT_NAME__</title>
-<link rel="stylesheet" href="static/styles.css?v=__ASSET_VER__">
-</head><body>
-<div class="top">
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>__ROBOT_NAME__</title>
+  <link rel="stylesheet" href="static/styles.css?v=__ASSET_VER__">
+</head>
+<body>
+<header class="top">
   <h2>__ROBOT_NAME__ Control</h2>
-  <div class="badges" id="badges">Loading...</div>
+  <div class="badges" id="badges" aria-live="polite">Loading...</div>
+</header>
+
+<div id="api_banner" class="banner warn-banner" role="alert" hidden>
+  <span id="api_err_txt"></span>
+  <button id="btn_api_retry" class="sm primary" type="button">Retry</button>
 </div>
 
-<div id="err_banner" style="display:none;background:#450a0a;border:1px solid #ef4444;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12px;justify-content:space-between;align-items:center;gap:10px">
-  <div><strong style="color:#fca5a5">ERROR LATCHED:</strong> <span id="err_txt"></span></div>
-  <button class="danger sm" onclick="callApi('api/error/clear')">Clear Error</button>
+<div id="err_banner" class="banner err-banner" role="alert" style="display:none">
+  <div class="err-body">
+    <strong>FAULT:</strong> <span id="err_txt"></span>
+    <div id="err_hint" class="sub"></div>
+  </div>
+  <button id="btn_clear_err" class="danger sm" type="button">Clear Error</button>
 </div>
 
-<div class="layout">
-  <div class="card">
+<main class="layout">
+  <section class="card map-card" aria-label="Floorplan and robot controls">
     <div class="toolbar">
-      <button id="m_select" class="active" onclick="setMode('select')">Select Rooms</button>
-      <button id="m_nav" onclick="setMode('nav')">Navigate Here</button>
-      <button id="m_ko" onclick="setMode('draw_ko')">+ Draw Keep-Out</button>
-      <button id="m_bo" onclick="setMode('draw_bo')">+ Draw Brush-Off</button>
-      <button id="m_div" onclick="setMode('draw_divider')">+ Add Room Divider</button>
-      <span style="flex:1"></span>
-      <button class="primary" onclick="callApi('api/mapping/start',{mode:'stock_clean'})">Map Home</button>
-      <button class="primary" onclick="callApi('api/mapping/start',{mode:'quiet_remap'})">Quiet Auto-Map</button>
-      <button class="ok" onclick="saveMap()">Save Map</button>
-      <button onclick="callApi('api/mapping/stop',{})">Stop Map</button>
-      <button onclick="callApi('api/engage')">Engage</button>
-      <button onclick="callApi('api/undock')">Undock</button>
-      <button class="primary" onclick="returnToDock()">Return to Dock</button>
-      <button class="danger" onclick="eStop()">E-Stop</button>
-      <button onclick="callApi('api/disengage')">Disengage</button>
-      <button onclick="openCalib()">Calibrate</button>
-      <span style="display:inline-flex;gap:3px;align-items:center;margin-left:4px">
-        <button class="sm" onclick="setZoom(zoomFactor-0.25)" title="Zoom Out">-</button>
-        <span id="zoom_lbl" class="sub" style="margin:0 2px;min-width:34px;text-align:center">100%</span>
-        <button class="sm" onclick="setZoom(zoomFactor+0.25)" title="Zoom In">+</button>
-        <button class="sm" onclick="setZoom(1)" title="Reset Zoom">1:1</button>
-      </span>
+      <div class="btn-group" role="group" aria-label="Map interaction mode">
+        <button id="m_select" class="active" type="button">Select Rooms</button>
+        <button id="m_nav" type="button">Navigate</button>
+        <button id="m_ko" type="button">+ Keep-Out</button>
+        <button id="m_bo" type="button">+ Brush-Off</button>
+        <button id="m_div" type="button">+ Divider</button>
+      </div>
+
+      <span class="spacer"></span>
+
+      <details class="menu-pop" id="menu_mapping">
+        <summary>Mapping</summary>
+        <div class="menu-body">
+          <button id="btn_map_home" class="primary" type="button">Map Home</button>
+          <button id="btn_quiet_remap" class="primary" type="button">Quiet Auto-Map</button>
+          <button id="btn_save_map" class="ok" type="button">Save Map</button>
+          <button id="btn_stop_map" class="danger" type="button">Stop Map</button>
+        </div>
+      </details>
+
+      <details class="menu-pop" id="menu_robot">
+        <summary>Robot</summary>
+        <div class="menu-body">
+          <button id="btn_engage" type="button">Engage</button>
+          <button id="btn_undock" type="button">Undock</button>
+          <button id="btn_disengage" type="button">Disengage</button>
+          <button id="btn_calib" type="button">Calibrate</button>
+          <label class="menu-field">Floor
+            <select id="floor_select" aria-label="Active floor"></select>
+          </label>
+        </div>
+      </details>
+
+      <div class="zoom-group" role="group" aria-label="Map zoom">
+        <button id="btn_zoom_out" class="sm" type="button" aria-label="Zoom out" title="Zoom Out">-</button>
+        <span id="zoom_lbl" class="zoom-lbl" aria-live="polite">100%</span>
+        <button id="btn_zoom_in" class="sm" type="button" aria-label="Zoom in" title="Zoom In">+</button>
+        <button id="btn_zoom_reset" class="sm" type="button" aria-label="Reset zoom" title="Reset Zoom">1:1</button>
+      </div>
     </div>
-    <div id="calib_modal" style="display:none;background:#0f172a;border:1px solid #38bdf8;border-radius:10px;padding:12px;margin-bottom:10px;font-size:12px">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <strong>Robot Kinematics Calibration (4-Step Wizard)</strong>
-        <button class="sm" onclick="closeCalib()">Close</button>
-      </div>
-      <div class="sub" id="calib_status" style="margin-bottom:8px;color:#cbd5e1">Ready</div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-bottom:10px">
-        <div class="item" style="flex-direction:column;align-items:stretch">
-          <strong>1. Right Side Flush</strong>
-          <span class="sub">Place right side flat against wall (0 mm gap).</span>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
-            <span id="cal_rw" class="sub">--</span>
-            <button class="sm primary" onclick="runCalibStep('right_wall')">Measure Right</button>
-          </div>
-        </div>
-        <div class="item" style="flex-direction:column;align-items:stretch">
-          <strong>2. Front Bumper Flush</strong>
-          <span class="sub">Place flat front bumper flush against wall.</span>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
-            <span id="cal_fw" class="sub">--</span>
-            <button class="sm primary" onclick="runCalibStep('front_wall')">Measure Front</button>
-          </div>
-        </div>
-        <div class="item" style="flex-direction:column;align-items:stretch">
-          <strong>3. Back Edge Flush</strong>
-          <span class="sub">Place flat back edge flush against wall.</span>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
-            <span id="cal_bw" class="sub">--</span>
-            <button class="sm primary" onclick="runCalibStep('rear_wall')">Measure Rear</button>
-          </div>
-        </div>
-        <div class="item" style="flex-direction:column;align-items:stretch">
-          <strong>4. 360° Clear-Floor Spin</strong>
-          <span class="sub">Place in clear space near walls; spins in place ~36s.</span>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
-            <span id="cal_sp" class="sub">--</span>
-            <button class="sm primary" onclick="runCalibStep('spin')">Run 360° Spin</button>
-          </div>
-        </div>
-      </div>
-      <div id="calib_summary" style="background:#070d18;border:1px solid #1e293b;border-radius:8px;padding:8px;margin-bottom:8px;font-family:monospace;font-size:11px;white-space:pre-wrap"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <button class="ok sm" onclick="applyCalib()">Save &amp; Apply (#GEOM)</button>
-        <button class="danger sm" onclick="resetCalib()">Reset Defaults</button>
-        <button class="sm" onclick="toggleCpp()">Show C++ Snippet</button>
-      </div>
-      <pre id="calib_cpp" style="display:none;background:#070d18;border:1px solid #1e293b;border-radius:6px;padding:8px;margin-top:8px;font-size:11px;overflow-x:auto"></pre>
+
+    <div class="safety-bar" role="region" aria-label="Active mission and safety controls">
+      <button id="btn_pause_resume" type="button">Pause</button>
+      <button id="btn_stop_clean" class="warn" type="button">Stop Cleaning</button>
+      <button id="btn_dock" class="primary" type="button">Return to Dock</button>
+      <span class="spacer"></span>
+      <button id="btn_estop" class="danger estop-btn" type="button">E-Stop</button>
     </div>
+
+    <div id="onboarding_card" class="onboarding-card" hidden>
+      <strong>Welcome — First-Time Setup</strong>
+      <ol class="onboard-steps">
+        <li>Calibrate wheel &amp; sensor geometry on a flat wall.</li>
+        <li>Map your home so rooms and obstacles appear below.</li>
+        <li>Split rooms if needed, then select rooms to clean.</li>
+      </ol>
+      <div class="toolbar compact">
+        <button id="btn_onboard_calib" type="button">1. Calibrate Robot</button>
+        <button id="btn_onboard_map" class="primary" type="button">2. Map Your Home</button>
+      </div>
+    </div>
+
     <div id="drawbar" class="drawbar">
       <span id="draw_hint">Click corners on map (3+ points)</span>
-      <input id="draw_name" type="text" aria-label="Zone name" placeholder="Zone name..." />
-      <button id="draw_save_btn" class="ok sm" onclick="finishPoly()">Save Zone</button>
-      <button class="sm" onclick="polyPts.pop();draw()">Undo Point</button>
-      <button class="danger sm" onclick="setMode('select')">Cancel</button>
+      <input id="draw_name" type="text" aria-label="Zone name" placeholder="Zone name...">
+      <button id="draw_save_btn" class="ok sm" type="button">Save Zone</button>
+      <button id="draw_undo_btn" class="sm" type="button">Undo Point</button>
+      <button id="draw_cancel_btn" class="danger sm" type="button">Cancel</button>
     </div>
-    <div class="map-wrap" id="map_wrap"><canvas id="cv"></canvas></div>
-    <div class="legend">
+
+    <div class="map-wrap" id="map_wrap">
+      <canvas id="cv" aria-label="Interactive floorplan map"></canvas>
+    </div>
+
+    <div class="legend" aria-label="Map layers and legend">
       <span class="lchip"><span class="lswatch" style="background:#f8fafc;border:1px solid #64748b"></span>Nav Floor</span>
       <span class="lchip"><span class="lswatch" style="background:#475569"></span>Nav Wall</span>
-      <label class="lchip" style="cursor:pointer"><input type="checkbox" id="layer_legs_cb" checked onchange="toggleMapLayers()"> <span class="lswatch" style="background:#0ea5e9"></span>Furniture Legs</label>
-      <label class="lchip" style="cursor:pointer"><input type="checkbox" id="layer_outlines_cb" onchange="draw()"> <span class="lswatch" style="background:rgba(56,189,248,0.28);border:1px dashed #0284c7"></span>Outlines</label>
-      <label class="lchip" style="cursor:pointer"><input type="checkbox" id="layer_lidar_cb" onchange="toggleMapLayers()"> <span class="lswatch" style="background:#1d4ed8"></span>LiDAR</label>
-      <label class="lchip" style="cursor:pointer"><input type="checkbox" id="layer_ir_both_cb" onchange="toggleMapLayers()"> <span class="lswatch" style="background:#6d28d9"></span>IR + LiDAR</label>
-      <label class="lchip" style="cursor:pointer"><input type="checkbox" id="layer_ir_only_cb" onchange="toggleMapLayers()"> <span class="lswatch" style="background:#db2777"></span>IR Only</label>
-      <label class="lchip" style="cursor:pointer"><input type="checkbox" id="layer_glass_cb" onchange="toggleMapLayers()"> <span class="lswatch" style="background:#14b8a6"></span>Glass</label>
-      <label class="lchip" style="cursor:pointer"><input type="checkbox" id="layer_low_cb" onchange="toggleMapLayers()"> <span class="lswatch" style="background:#ea580c"></span>Low / Bump</label>
-      <label class="lchip" style="cursor:pointer"><input type="checkbox" id="layer_recessed_cb" onchange="toggleMapLayers()"> <span class="lswatch" style="background:#ca8a04"></span>Recessed</label>
-      <span class="lchip"><span class="lswatch" style="background:#dc2626"></span>Live</span>
+      <span class="lchip"><span class="lswatch" style="background:#ef4444"></span>Keep-Out</span>
+      <span class="lchip"><span class="lswatch ldash" style="background:#facc15"></span>Divider</span>
+      <span class="lchip"><span class="lswatch ldash" style="background:#f59e0b"></span>Brush-Off</span>
+      <span class="lchip"><span class="lswatch ldash" style="background:#f472b6"></span>Active Nav</span>
+      <span class="lchip"><span class="lswatch" style="background:#f43f5e"></span>Robot</span>
       <span class="lchip"><span class="lswatch" style="background:#10b981;border:1px solid #fde047"></span>Dock</span>
+      <label class="lchip ltoggle"><input type="checkbox" id="layer_legs_cb" checked> <span class="lswatch" style="background:#0ea5e9"></span>Furniture Legs</label>
+      <label class="lchip ltoggle"><input type="checkbox" id="layer_outlines_cb"> <span class="lswatch" style="background:rgba(56,189,248,0.28);border:1px dashed #0284c7"></span>Outlines</label>
+      <label class="lchip ltoggle"><input type="checkbox" id="layer_lidar_cb"> <span class="lswatch" style="background:#1d4ed8"></span>LiDAR</label>
+      <label class="lchip ltoggle"><input type="checkbox" id="layer_ir_both_cb"> <span class="lswatch" style="background:#6d28d9"></span>IR + LiDAR</label>
+      <label class="lchip ltoggle"><input type="checkbox" id="layer_ir_only_cb"> <span class="lswatch" style="background:#db2777"></span>IR Only</label>
+      <label class="lchip ltoggle"><input type="checkbox" id="layer_glass_cb"> <span class="lswatch" style="background:#14b8a6"></span>Glass</label>
+      <label class="lchip ltoggle"><input type="checkbox" id="layer_low_cb"> <span class="lswatch" style="background:#ea580c"></span>Low / Bump</label>
+      <label class="lchip ltoggle"><input type="checkbox" id="layer_recessed_cb"> <span class="lswatch" style="background:#ca8a04"></span>Recessed</label>
+      <span class="lchip"><span class="lswatch" style="background:#dc2626"></span>Live Obstacle</span>
+      <span class="lchip"><span class="lswatch" style="background:#38bdf8"></span>Live Scan</span>
       <span class="lchip"><span class="lswatch" style="background:#f59e0b"></span>To-Go Edge</span>
-      <span class="lchip"><span class="lswatch" style="background:rgba(245,158,11,0.3);border:1px dashed #f59e0b"></span>Brush-Off</span>
+      <span class="lchip"><span class="lswatch ldash" style="background:#a855f7"></span>Reverse / Backup</span>
       <span class="lchip"><span class="lswatch" style="background:#22d3ee"></span>To-Go Sweep</span>
       <span class="lchip"><span class="lswatch" style="background:#64748b"></span>Transit</span>
-      <span class="lchip"><span class="lswatch" style="background:#fb923c"></span>Simulated Path</span>
+      <span class="lchip"><span class="lswatch ldash" style="background:#fb923c"></span>Simulated Path</span>
       <span class="lchip"><span class="lswatch" style="background:#4ade80"></span>Actual Path</span>
-      <span class="lchip"><span class="lswatch" style="background:rgba(34,197,94,0.65);height:10px"></span>Cleaned Brush Area</span>
+      <span class="lchip"><span class="lswatch" style="background:rgba(34,197,94,0.65);height:10px"></span>Cleaned Area</span>
     </div>
-    <div class="sub" id="foot">Click the map to select zones, draw keep-out areas, or set a navigation goal.</div>
-  </div>
+    <div class="sub" id="foot" aria-live="polite">Click the map to select zones, draw keep-out areas, or set a navigation goal.</div>
+  </section>
 
-  <div class="card">
-    <div id="mission_box" style="font-size:12px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px">
+  <aside class="card side-card" aria-label="Mission and zone management">
+    <div id="mission_box" class="mission-box" aria-live="polite">
       <strong>Mission:</strong> <span id="mission_txt">Idle</span>
-      <div class="sub" id="motion_txt" style="margin-top:4px"></div>
+      <div class="sub" id="motion_txt"></div>
     </div>
 
     <details open class="sec" id="sec_rooms">
-      <summary><span>Rooms (<span id="rooms_cnt">0</span>)</span><button class="sm" onclick="event.preventDefault();event.stopPropagation();resetRooms()">Merge All</button></summary>
-      <div class="item" style="margin-top:6px"><label><input type="checkbox" id="rooms_select_all" onchange="toggleAllRooms(this.checked)"><strong>Select / Deselect All</strong></label></div>
-      <div class="list" id="rooms_list" style="margin-top:5px"></div>
-      <div class="sub" style="margin-top:6px"><label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="quiet_test_cb"> Quiet Test (No Vac/Brush)</label></div>
-      <div class="toolbar" style="margin-top:6px;margin-bottom:4px">
-        <button onclick="previewClean()">Preview Path</button>
-        <button onclick="simClean()">Simulate</button>
-        <button class="ok" onclick="startClean(false)">Clean Selected</button>
-        <button class="primary" onclick="startClean(true)">Clean All</button>
+      <summary><span>Rooms (<span id="rooms_cnt">0</span>)</span></summary>
+      <div class="item row-top">
+        <label><input type="checkbox" id="rooms_select_all"><strong>Select / Deselect All</strong></label>
+        <button id="btn_reset_rooms" class="sm" type="button">Merge All</button>
       </div>
-      <div class="sub" id="preview_stats"></div>
+      <div class="list" id="rooms_list"></div>
+      <div class="sub opt-row">
+        <label class="inline-opt"><input type="checkbox" id="quiet_test_cb"> Quiet Test (Vacuum &amp; Brush OFF)</label>
+      </div>
+      <div class="toolbar compact">
+        <button id="btn_preview" type="button">Preview Path</button>
+        <button id="btn_sim" type="button">Simulate</button>
+        <button id="btn_clean_sel" class="ok" type="button">Clean Selected</button>
+        <button id="btn_clean_all" class="primary" type="button">Clean All</button>
+      </div>
+      <div class="sub" id="preview_stats" aria-live="polite"></div>
     </details>
 
     <details open class="sec" id="sec_divs">
       <summary><span>Room Dividers (<span id="div_cnt">0</span>)</span></summary>
-      <div class="list" id="div_list" style="margin-top:6px"></div>
+      <div class="list" id="div_list"></div>
     </details>
 
     <details open class="sec" id="sec_ko">
-      <summary><span>Keep-Out Zones (<span id="ko_cnt">0</span>)</span><span id="ko_sync" class="badge" style="font-size:10px">--</span></summary>
-      <div class="list" id="ko_list" style="margin-top:6px"></div>
+      <summary><span>Keep-Out Zones (<span id="ko_cnt">0</span>)</span><span id="ko_sync" class="badge badge-xs">--</span></summary>
+      <div class="list" id="ko_list"></div>
     </details>
 
     <details open class="sec" id="sec_bo">
-      <summary><span>Brush-Off Zones (<span id="bo_cnt">0</span>)</span><span class="badge" style="font-size:10px">Vac ON</span></summary>
-      <div class="list" id="bo_list" style="margin-top:6px"></div>
+      <summary><span>Brush-Off Zones (<span id="bo_cnt">0</span>)</span><span class="badge badge-xs">Vac ON</span></summary>
+      <div class="list" id="bo_list"></div>
     </details>
+  </aside>
+</main>
+
+<dialog id="calib_modal" class="modal-dlg" aria-labelledby="calib_title">
+  <div class="dlg-head">
+    <strong id="calib_title">Robot Kinematics Calibration</strong>
+    <button id="btn_calib_close" class="sm" type="button" aria-label="Close calibration wizard">Close</button>
   </div>
-</div>
+  <div class="sub" id="calib_status" aria-live="polite">Ready</div>
+  <div class="calib-grid">
+    <div class="item calib-step">
+      <strong>1. Right Side Flush</strong>
+      <span class="sub">Place the robot's right side flat against a wall.</span>
+      <div class="step-foot">
+        <span id="cal_rw" class="sub">--</span>
+        <button id="btn_cal_rw" class="sm primary" type="button">Measure Right</button>
+      </div>
+    </div>
+    <div class="item calib-step">
+      <strong>2. Front Bumper Flush</strong>
+      <span class="sub">Place the flat front bumper flush against a wall.</span>
+      <div class="step-foot">
+        <span id="cal_fw" class="sub">--</span>
+        <button id="btn_cal_fw" class="sm primary" type="button">Measure Front</button>
+      </div>
+    </div>
+    <div class="item calib-step">
+      <strong>3. Back Edge Flush</strong>
+      <span class="sub">Place the flat back edge flush against a wall.</span>
+      <div class="step-foot">
+        <span id="cal_bw" class="sub">--</span>
+        <button id="btn_cal_bw" class="sm primary" type="button">Measure Rear</button>
+      </div>
+    </div>
+    <div class="item calib-step">
+      <strong>4. 360° Clear-Floor Spin</strong>
+      <span class="sub">Clear space around the robot; spins in place ~36s.</span>
+      <div class="step-foot">
+        <span id="cal_sp" class="sub">--</span>
+        <button id="btn_cal_sp" class="sm primary" type="button">Run 360° Spin</button>
+      </div>
+    </div>
+  </div>
+  <div class="toolbar compact">
+    <button id="btn_calib_apply" class="ok sm" type="button">Save Calibration</button>
+    <button id="btn_calib_cancel" class="warn sm" type="button" hidden disabled>Abort Spin</button>
+    <button id="btn_calib_reset" class="danger sm" type="button">Reset to Defaults</button>
+  </div>
+  <details class="adv-box">
+    <summary>Advanced Diagnostics (#GEOM / C++)</summary>
+    <div id="calib_summary" class="mono-box"></div>
+    <button id="btn_calib_cpp" class="sm" type="button">Toggle C++ Snippet</button>
+    <pre id="calib_cpp" class="mono-box" style="display:none"></pre>
+  </details>
+</dialog>
+
+<dialog id="ui_dialog" class="modal-dlg small-dlg" aria-labelledby="ui_dlg_title">
+  <strong id="ui_dlg_title">Confirm</strong>
+  <p id="ui_dlg_msg" class="dlg-msg"></p>
+  <input id="ui_dlg_input" type="text" class="dlg-input" aria-label="Dialog input" hidden>
+  <div class="toolbar compact dlg-actions">
+    <span class="spacer"></span>
+    <button id="ui_dlg_cancel" class="sm" type="button">Cancel</button>
+    <button id="ui_dlg_ok" class="sm primary" type="button">OK</button>
+  </div>
+</dialog>
 
 <script src="static/app.js?v=__ASSET_VER__"></script>
-</body></html>
+</body>
+</html>

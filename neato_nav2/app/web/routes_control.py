@@ -186,9 +186,14 @@ def _read_index_html() -> str:
     return _INDEX_HTML_CACHE[0]
 
 
+_HTML_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'self' *"
+
+
 async def _on_static_response_prepare(request, response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
+    if request.path == "/" or getattr(response, "content_type", "") == "text/html":
+        response.headers["Content-Security-Policy"] = _HTML_CSP
     if request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
 

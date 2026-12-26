@@ -106,11 +106,14 @@ class Wave5aBackendTests(unittest.TestCase):
         cal._send_cmd = lambda *a, **kw: ""
         with self.assertRaises(RuntimeError):
             cal._advance_spin_if_more(None, None, 0)
-        resp = SimpleNamespace(headers={})
-        asyncio.run(rc._on_static_response_prepare(_FakeReq(path="/static/app.js"), resp))
+        resp = SimpleNamespace(headers={}, content_type="text/html")
+        asyncio.run(rc._on_static_response_prepare(_FakeReq(path="/"), resp))
+        self.assertIn("default-src 'self'", resp.headers["Content-Security-Policy"])
         self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(resp.headers["Referrer-Policy"], "no-referrer")
-        self.assertEqual(resp.headers["Cache-Control"], "no-cache")
+        js_resp = SimpleNamespace(headers={}, content_type="application/javascript")
+        asyncio.run(rc._on_static_response_prepare(_FakeReq(path="/static/app.js"), js_resp))
+        self.assertEqual(js_resp.headers["Cache-Control"], "no-cache")
 
     def test_slim_state_async_dock_and_paused_top_state(self):
         mgr = SimpleNamespace(

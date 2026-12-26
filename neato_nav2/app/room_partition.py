@@ -18,7 +18,7 @@ from room_partition_helpers import (
     paint_comp_label, raster_one_divider, room_comp_seed, sample_edge_step,
 )
 
-ROOM_PALETTE = ["#38bdf8", "#818cf8", "#34d399", "#fbbf24", "#f472b6", "#22d3ee", "#fb923c"]
+ROOM_PALETTE = ["#38bdf8", "#a855f7", "#22c55e", "#f59e0b", "#ef4444", "#14b8a6", "#f472b6", "#eab308"]
 
 
 def _w2rc(wx: float, wy: float, h: int, ox: float, oy: float, res: float) -> tuple:
