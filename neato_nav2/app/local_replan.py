@@ -40,14 +40,28 @@ def _wrap_angle(a: float) -> float:
     return wrap_angle(a)
 
 
+def _read_pgm_cached(path: str, mtime: float):
+    from collections import OrderedDict
+    cache = globals().setdefault("_PGM_GRAY_CACHE", OrderedDict())
+    hit = cache.get(path)
+    if hit is not None and hit[0] == mtime:
+        cache.move_to_end(path)
+        return hit[1].copy()
+    with open(path, "rb") as fp:
+        with Image.open(fp) as im:
+            arr = np.array(im.convert("L"))
+    cache[path] = (mtime, arr)
+    if len(cache) > 4:
+        cache.popitem(last=False)
+    return arr.copy()
+
+
 def load_pgm_gray(path: str):
-    """Windows-safe PGM/image loader returning a uint8 grayscale numpy array or None."""
+    """Windows-safe PGM/image loader with 4-entry mtime cache returning a uint8 numpy copy or None."""
     if not path or not os.path.exists(path):
         return None
     try:
-        with open(path, "rb") as fp:
-            with Image.open(fp) as im:
-                return np.array(im.convert("L"))
+        return _read_pgm_cached(path, os.path.getmtime(path))
     except Exception:
         return None
 

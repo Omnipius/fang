@@ -9,7 +9,7 @@ import math
 import numpy as np
 from PIL import Image
 
-from grid_ops import cells_for_m
+from grid_ops import cells_for_m, distance_transform_m
 
 
 def copy_comp_cells(out: np.ndarray, comp: list) -> None:
@@ -87,10 +87,8 @@ def build_border_and_free_halo(free: np.ndarray, h: int, w: int, res: float) -> 
     border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
     border2, b_n = np.zeros((h, w), dtype=bool), cells_for_m(0.10, res, min_cells=2)
     border2[: min(b_n, h), :] = border2[max(0, h - b_n) :, :] = border2[:, : min(b_n, w)] = border2[:, max(0, w - b_n) :] = True
-    near_static_free = free.copy()
-    for _ in range(cells_for_m(1.25, res, min_cells=25)):
-        pf = np.pad(near_static_free, 1, constant_values=False)
-        near_static_free = pf[:-2, 1:-1] | pf[2:, 1:-1] | pf[1:-1, :-2] | pf[1:-1, 2:] | near_static_free
+    halo_m = max(1.25, cells_for_m(1.25, res, min_cells=25) * float(res))
+    near_static_free = (distance_transform_m(free, res, d_cap=halo_m + 0.05) <= halo_m) if np.any(free) else np.zeros((h, w), dtype=bool)
     return border_mask, border2, near_static_free
 
 

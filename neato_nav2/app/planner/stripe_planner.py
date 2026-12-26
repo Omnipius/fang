@@ -42,14 +42,52 @@ def _poly_orientation_sum(poly: list, res: float, ox: float, oy: float, h: int) 
     return sx, sy
 
 
+def _angle_off_ortho(ang: float, base_th: float) -> float:
+    diff = (ang - base_th) % (0.5 * math.pi)
+    return min(diff, 0.5 * math.pi - diff)
+
+
+def _update_best_diag(best_w: float, best_ang, elen: float, ang: float, base_th: float) -> tuple:
+    if _angle_off_ortho(ang, base_th) >= math.radians(12.0) and elen > best_w:
+        return elen, ang
+    return best_w, best_ang
+
+
+def _scan_diag_edge(gv: list, i: int, n: int, base_th: float, state: tuple) -> tuple:
+    dx, dy = gv[(i + 1) % n][0] - gv[i][0], gv[(i + 1) % n][1] - gv[i][1]
+    elen = math.hypot(dx, dy)
+    best_w, best_ang = _update_best_diag(state[1], state[2], elen, math.atan2(dy, dx) % math.pi, base_th)
+    return state[0] + elen, best_w, best_ang
+
+
+def _dominant_diag_state(gv: list, base_th: float) -> tuple:
+    state = (0.0, 0.0, None)
+    for i in range(len(gv)):
+        state = _scan_diag_edge(gv, i, len(gv), base_th, state)
+    return state
+
+
+def _diag_pick(tot: float, best_w: float, best_ang) -> list:
+    if best_ang is None or tot <= 0.0 or best_w < 0.25 * tot:
+        return []
+    return [best_ang]
+
+
+def _diagonal_candidate_angles(poly: list, base_th: float, res: float, ox: float, oy: float, h: int) -> list:
+    if not poly or len(poly) < 3:
+        return []
+    gv = [((float(wx) - ox) / res, (h - 1) - (float(wy) - oy) / res) for wx, wy in poly]
+    return _diag_pick(*_dominant_diag_state(gv, base_th))
+
+
 def _room_orthogonal_angles(poly: list, res: float, ox: float, oy: float, h: int) -> list:
     sx, sy = _poly_orientation_sum(poly, res, ox, oy, h)
     base_th = (0.25 * math.atan2(sy, sx)) % (0.5 * math.pi) if (sx * sx + sy * sy) > 1e-6 else 0.0
     if base_th > 0.25 * math.pi:
         base_th -= 0.5 * math.pi
-    if abs(base_th) <= math.radians(8.0):
+    if abs(base_th) <= math.radians(3.5):
         base_th = 0.0
-    return [base_th % math.pi, (base_th + 0.5 * math.pi) % math.pi]
+    return [base_th % math.pi, (base_th + 0.5 * math.pi) % math.pi] + _diagonal_candidate_angles(poly, base_th, res, ox, oy, h)
 
 
 def _start_or_keep(start, idx: int) -> int:

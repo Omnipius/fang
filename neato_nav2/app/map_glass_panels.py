@@ -23,7 +23,7 @@ def _large_bleed_mask(pruned_out: np.ndarray, res: float) -> np.ndarray:
 
 
 def _filter_wide_spans(spans: list, res: float) -> list:
-    min_w = max(25, int(round(1.50 / res)))
+    min_w = max(20, int(round(1.10 / res)))
     return [sp for sp in spans if sp["c1"] - sp["c0"] + 1 >= min_w]
 
 
@@ -151,11 +151,16 @@ def _panel_floor_row(co_max: list, c0: int, s_a: int, s_b: int, a: int, b: int, 
 
 def _panel_spans_ok(p_ranges: list, res: float) -> bool:
     widths = [b - a for a, b in p_ranges]
-    return min(widths) >= max(10, int(round(0.55 / res))) and (max(widths) / float(min(widths))) <= 2.2
+    return min(widths) >= max(8, int(round(0.45 / res))) and (max(widths) / float(min(widths))) <= 2.2
 
 
 def _diffs_monotone(diffs: list) -> bool:
     return all(d <= 0 for d in diffs) or all(d >= 0 for d in diffs)
+
+
+def is_flush_coplanar_glass(panel_ys: list, res: float) -> bool:
+    """Return True when two or more detected glass panels lie flush on one plane."""
+    return len(panel_ys) >= 2 and (max(panel_ys) - min(panel_ys)) <= max(1, int(round(0.03 / res)))
 
 
 def _panels_monotone_stepped(panel_ys: list, res: float) -> bool:

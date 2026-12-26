@@ -137,7 +137,8 @@ class DockControllerMixin:
         return list(filter(lambda r: 0.14 <= r <= 5.0, raw))
 
     def _rear_tight_fwd_open(self) -> bool:
-        rear_vals, fwd_vals = self._sector_ranges(155, 206), self._sector_ranges(-25, 26)
+        rear_c = int(round(float(getattr(self, "dock_rear_angle_deg", 180.0))))
+        rear_vals, fwd_vals = self._sector_ranges(rear_c - 25, rear_c + 26), self._sector_ranges(-25, 26)
         return bool(rear_vals and min(rear_vals) < 0.24 and fwd_vals and min(fwd_vals) > 0.42)
 
     def _pull_fwd_pre_rotate_ok(self) -> bool:

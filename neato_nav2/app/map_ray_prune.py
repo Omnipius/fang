@@ -198,10 +198,12 @@ def _has_visited(cm: np.ndarray, sl: tuple, visited_mask) -> bool:
     return visited_mask is not None and bool(np.any(cm & visited_mask[sl]))
 
 
+def _stage_a_support_ok(area_m2: float, support: float) -> bool:
+    return (area_m2 >= 0.45 and support >= 0.55) or (area_m2 >= 0.50 and support >= 0.42)
+
+
 def _keep_stage_a_comp(cm: np.ndarray, sl: tuple, area_m2: float, support: float, visited_mask) -> bool:
-    if _has_visited(cm, sl, visited_mask):
-        return True
-    if area_m2 >= 0.50 and support >= 0.42:
+    if _has_visited(cm, sl, visited_mask) or _stage_a_support_ok(area_m2, support):
         return True
     return area_m2 >= 0.20 and support >= 0.55
 

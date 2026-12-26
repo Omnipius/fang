@@ -34,7 +34,7 @@ def _jitter_corner_hits(inf_d: tuple, excl: set, rem: list, tol: float) -> list:
 
 def _jitter_dims_ok(w_len: float, l_len: float, ordered: list, angles_ok_fn) -> bool:
     lo, hi = min(w_len, l_len), max(w_len, l_len)
-    return lo >= 0.22 and hi <= 1.55 and (hi / lo) <= 3.0 and angles_ok_fn(ordered, 12.0) is not None
+    return lo >= 0.22 and hi <= 2.60 and (hi / lo) <= 4.0 and angles_ok_fn(ordered, 12.0) is not None
 
 
 def _eval_jitter_pts4(pts4: list, drop_ids: set, merged_ids: set, res: float, angles_ok_fn):

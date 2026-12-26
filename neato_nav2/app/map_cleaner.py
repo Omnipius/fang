@@ -125,11 +125,13 @@ def _bfs_4conn(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int) -> list:
 
 
 def _largest_free_component(free: np.ndarray) -> np.ndarray:
-    return largest_free_comp(free, _bfs_4conn)
+    from grid_components import largest_component_4
+    return largest_component_4(free)
 
 
 def _flood_exterior(main_free: np.ndarray) -> np.ndarray:
-    return flood_exterior_mask(main_free, _bfs_4conn)
+    from grid_components import exterior_flood_4
+    return exterior_flood_4(main_free)
 
 
 def _neighbors_8(cy: int, cx: int, h: int, w: int):

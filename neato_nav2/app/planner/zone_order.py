@@ -178,6 +178,14 @@ def _greedy_2opt_open_path(d_start: list, dist: list) -> list:
     return order
 
 
+def _boundary_cells_rc(mask: np.ndarray) -> tuple:
+    p = np.pad(mask, 1, mode="constant", constant_values=False)
+    inner = p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+    bmask = mask & (~inner)
+    rs, cs = np.nonzero(bmask if np.any(bmask) else mask)
+    return rs, cs
+
+
 def find_zone_doorway_rc(z_a: dict, z_b: dict, edge_safe: np.ndarray, safe_leg: np.ndarray, ctx: dict) -> tuple:
     """Return the navigable boundary cell of z_b closest to z_a (the inter-zone doorway)."""
     ma = edge_safe & _zone_mask(z_a, ctx)
@@ -186,8 +194,8 @@ def find_zone_doorway_rc(z_a: dict, z_b: dict, edge_safe: np.ndarray, safe_leg: 
     mb = edge_safe & _zone_mask(z_b, ctx)
     if not np.any(mb):
         mb = safe_leg & _zone_mask(z_b, ctx)
-    ra, ca = np.nonzero(ma)
-    rb, cb = np.nonzero(mb)
+    ra, ca = _boundary_cells_rc(ma)
+    rb, cb = _boundary_cells_rc(mb)
     if len(ra) == 0 or len(rb) == 0:
         return _zone_nav_medoid(z_b, edge_safe, safe_leg, ctx)
     sa = (len(ra) + 399) // 400

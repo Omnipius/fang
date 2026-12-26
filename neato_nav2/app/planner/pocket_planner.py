@@ -306,8 +306,10 @@ def _score_leg_vi0(cands: list, ts_g, ld_g, rs_g, cs_g, vi0: int, max_drift: int
 
 def _pick_leg_probes(cands: list, safe_leg: np.ndarray, uncovered: np.ndarray, covered: np.ndarray, r_f: float) -> list:
     cands.sort(key=lambda c: c["score"], reverse=True)
+    uncov_m2 = float(np.count_nonzero(uncovered)) * r_f * r_f
+    max_probes = max(10, min(28, int(round(uncov_m2 / 2.5)) + 8))
     cur_covered, picked, min_gain, i = covered.copy(), [], cells_for_m(0.24, r_f, min_cells=5), 0
-    while i < len(cands) and len(picked) < 10:
+    while i < len(cands) and len(picked) < max_probes:
         try_add_leg_probe(cands[i], picked, cur_covered, safe_leg, uncovered, min_gain, r_f, _resolve_probe_polyline, _stamp_polyline)
         i += 1
     return picked

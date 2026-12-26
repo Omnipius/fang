@@ -45,15 +45,8 @@ def _bfs_4conn(mask: np.ndarray, vis: np.ndarray, y0: int, x0: int, val: bool = 
 
 
 def _largest_free_component(free: np.ndarray) -> np.ndarray:
-    vis, best = np.zeros(free.shape, dtype=bool), []
-    rs, cs = np.nonzero(free)
-    for y0, x0 in zip(rs.tolist(), cs.tolist()):
-        best = maybe_pick_larger_comp(best, free, vis, y0, x0, _bfs_4conn)
-    out = np.zeros(free.shape, dtype=bool)
-    if best:
-        by, bx = zip(*best)
-        out[list(by), list(bx)] = True
-    return out
+    from grid_components import largest_component_4
+    return largest_component_4(free)
 
 
 def _append_run_if_long(runs: list, p0: tuple, p1: tuple):

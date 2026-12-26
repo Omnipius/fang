@@ -60,11 +60,19 @@ def better_min_cand(best, cand):
 
 
 def right_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float):
-    r = float(ranges[d])
+    r = float(ranges[d % 360])
     if not (0.16 <= r <= 1.05):
         return None
     px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
     return (px, py) if (-0.95 <= py <= -0.14 and 0.02 <= (px + dist_to_contacts) <= 1.05) else None
+
+
+def left_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float):
+    r = float(ranges[d % 360])
+    if not (0.16 <= r <= 1.05):
+        return None
+    px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
+    return (px, py) if (0.14 <= py <= 0.95 and 0.02 <= (px + dist_to_contacts) <= 1.05) else None
 
 
 def dock_side_pt_for_deg(ranges: list, d: int):

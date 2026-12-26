@@ -27,10 +27,7 @@ def _fill_core(pts: list, shape: tuple, res: float) -> np.ndarray:
     core[list(ys), list(xs)] = True
     p = np.pad(core, 1, mode="constant", constant_values=False)
     n4 = p[:-2, 1:-1].astype(np.uint8) + p[2:, 1:-1].astype(np.uint8) + p[1:-1, :-2].astype(np.uint8) + p[1:-1, 2:].astype(np.uint8)
-    out = core | (n4 >= 4)
-    if res < 0.035:
-        out |= core
-    return out
+    return core | (n4 >= 4)
 
 
 def _edge_coverage(support: np.ndarray, bbox: tuple, band: int) -> dict:

@@ -63,7 +63,7 @@ def _opp_err_bad(e02: float, e13: float, sides: list) -> bool:
 
 def quad_opp_err(sides: list):
     lo, hi = min(sides), max(sides)
-    if lo < 0.22 or hi > 1.55 or hi / lo > 3.0:
+    if lo < 0.22 or hi > 2.60 or hi / lo > 4.0:
         return None
     e02 = abs(sides[0] - sides[2]) / max(sides[0], sides[2])
     e13 = abs(sides[1] - sides[3]) / max(sides[1], sides[3])

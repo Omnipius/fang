@@ -205,17 +205,28 @@ def _is_near_vert(ang: float, adx: float, ady: float, tol_deg: float, step_lim: 
     return abs(ang - 90.0) <= tol_deg or (adx <= step_lim and ady >= 2.2 * adx)
 
 
-def _snap_edge_hv(p: list, i: int, tol_deg: float, resolution: float = 0.05):
-    j = (i + 1) % len(p)
-    dx, dy = p[j][0] - p[i][0], p[j][1] - p[i][1]
-    if math.hypot(dx, dy) < 1.0:
-        return
-    adx, ady, ang = abs(dx), abs(dy), abs(math.degrees(math.atan2(dy, dx)))
-    step_lim = 1.05 if float(resolution) >= 0.035 else 0.65
+def _is_long_diagonal(edge_len: float, ang: float, resolution: float) -> bool:
+    min_len = max(10.0, 0.55 / max(0.01, float(resolution)))
+    return edge_len >= min_len and (8.0 < ang < 82.0 or 98.0 < ang < 172.0)
+
+
+def _apply_hv_snap(p: list, i: int, j: int, ang: float, adx: float, ady: float, tol_deg: float, step_lim: float):
     if _is_near_horiz(ang, adx, ady, tol_deg, step_lim):
         p[i][1] = p[j][1] = 0.5 * (p[i][1] + p[j][1])
     elif _is_near_vert(ang, adx, ady, tol_deg, step_lim):
         p[i][0] = p[j][0] = 0.5 * (p[i][0] + p[j][0])
+
+
+def _snap_edge_hv(p: list, i: int, tol_deg: float, resolution: float = 0.05):
+    j = (i + 1) % len(p)
+    dx, dy = p[j][0] - p[i][0], p[j][1] - p[i][1]
+    edge_len = math.hypot(dx, dy)
+    if edge_len < 1.0:
+        return
+    ang = abs(math.degrees(math.atan2(dy, dx)))
+    if _is_long_diagonal(edge_len, ang, resolution):
+        return
+    _apply_hv_snap(p, i, j, ang, abs(dx), abs(dy), tol_deg, 1.05 if float(resolution) >= 0.035 else 0.65)
 
 
 def _snap_hv_pass(p: list, tol_deg: float, resolution: float) -> list:

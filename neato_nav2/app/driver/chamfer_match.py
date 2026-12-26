@@ -216,9 +216,12 @@ class ChamferMatchMixin:
     def _chamfer_search_grid(cls, smap: dict, cur_x: float, cur_y: float, cur_yaw: float, force_global: bool):
         h, w, res, ox, oy = smap["h"], smap["w"], smap["res"], smap["ox"], smap["oy"]
         if force_global:
-            r_grid, c_grid = np.meshgrid(np.arange(4, h - 4, 5), np.arange(4, w - 4, 5), indexing="ij")
+            large = (h * w) > 250000
+            step = max(5, int(round(0.20 / max(0.01, res)))) if large else 5
+            yaw_step = 20 if large else 15
+            r_grid, c_grid = np.meshgrid(np.arange(4, h - 4, step), np.arange(4, w - 4, step), indexing="ij")
             mask = smap["free"][r_grid, c_grid]
-            return ox + c_grid[mask].astype(np.float32) * res, oy + ((h - 1) - r_grid[mask]).astype(np.float32) * res, np.radians(np.arange(-180, 180, 15, dtype=np.float32)), 0.0, 7
+            return ox + c_grid[mask].astype(np.float32) * res, oy + ((h - 1) - r_grid[mask]).astype(np.float32) * res, np.radians(np.arange(-180, 180, yaw_step, dtype=np.float32)), 0.0, 7
         offs = np.arange(-1.10, 1.11, 0.10, dtype=np.float32)
         gx, gy = np.meshgrid(cur_x + offs, cur_y + offs, indexing="ij")
         cand_x, cand_y = cls._filter_free_cands(smap, gx.ravel(), gy.ravel(), require_strict_free=True)

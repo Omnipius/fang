@@ -12,6 +12,7 @@ import numpy as np
 from map_clean_helpers import quad_diag_err, quad_opp_err, quad_side_lengths, tripod_ratio_ok, tripod_score, tripod_sides
 from map_furniture_fit import detect_l_corner_sections, fit_exact_rect3, fit_exact_rect4, fit_exact_tripod, wall_dist_8
 from map_furniture_harmonize import detect_jittered_rect4, harmonize_similar_furniture, refine_satellite_legs
+from map_furniture_radial import detect_radial_clusters, near_tripod_nbrs
 from map_furniture_recog_helpers import (
     append_if_some, claim_one_item, collect_rect3_for_b, free_shift_ok,
     inferred_d_rc, is_interior_cand, is_near_matched_leg, is_quad_nbr,
@@ -139,7 +140,9 @@ def _check_rect4(quad: list, nav_arr: np.ndarray, active_nodes: list, res: float
 
 
 def _quad_nbrs(quad_pool: list, a: dict, res: float) -> list:
-    return list(filter(lambda b: is_quad_nbr(b, a, res), quad_pool))
+    nbrs = list(filter(lambda b: is_quad_nbr(b, a, res), quad_pool))
+    nbrs.sort(key=lambda b: math.hypot(b["y"] - a["y"], b["x"] - a["x"]))
+    return nbrs[:16]
 
 
 def _cands_for_quad_anchor(a: dict, quad_pool: list, active: list, nav_arr: np.ndarray, res: float) -> list:
@@ -235,8 +238,9 @@ def _check_tripod(a: dict, b: dict, c: dict, nav_arr: np.ndarray, rem: list, res
 
 def _detect_tripods(cand_nodes: list, nav_arr: np.ndarray, res: float, used: set) -> list:
     rem, cands, out = list(filter(lambda n: n["i"] not in used, cand_nodes)), [], []
-    for a, b, c in combinations(rem, 3):
-        append_if_some(cands, _check_tripod(a, b, c, nav_arr, rem, res))
+    for a in rem:
+        for b, c in combinations(near_tripod_nbrs(rem, a, res), 2):
+            append_if_some(cands, _check_tripod(a, b, c, nav_arr, rem, res))
     cands.sort(key=lambda t: t[0])
     _claim_greedy(cands, used, out)
     return out
@@ -399,7 +403,7 @@ def recognize_legged_furniture(
     cand_nodes, used = list(filter(lambda n: not n["bar"], nodes)), set()
     matched = _detect_rect4_passes(cand_nodes, nav_arr, res, used) + _detect_rect3(cand_nodes, nav_arr, nav_free, res, used)
     jit_out, jit_absorbed = detect_jittered_rect4(cand_nodes, nav_arr, res, used, _quad_edges_valid, _quad_angles_ok)
-    matched.extend(jit_out + _detect_tripods(cand_nodes, nav_arr, res, used) + detect_l_corner_sections(matched, nodes, used, nav_free, res))
+    matched.extend(jit_out + _detect_tripods(cand_nodes, nav_arr, res, used) + detect_radial_clusters(cand_nodes, res, used) + detect_l_corner_sections(matched, nodes, used, nav_free, res))
     absorbed = jit_absorbed | refine_satellite_legs(matched, nodes, used, nav_arr, nav_free, room_free, res, _seg_clear, _on_wall_boundary)
     harmonize_similar_furniture(matched, nav_free, room_free, res)
     kept, dropped = _stamp_adjusted_legs(nodes, comp_pts, used, matched, nav_free, res, absorbed=absorbed)

@@ -116,7 +116,9 @@ def _find_critical_splits(mask: np.ndarray, axis: int, res: float) -> list:
     raw = []
     for k in range(lo + 1, hi + 1):
         prev_w, prev_n = _step_critical_split(raw, prev_w, prev_n, arr[k], k, max_gap, min_dw)
-    return _dedup_splits(raw, min_sep=min_sep, max_splits=4)
+    span_m = (hi - lo + 1) * float(res)
+    max_sp = max(4, min(10, int(round(span_m / 2.5))))
+    return _dedup_splits(raw, min_sep=min_sep, max_splits=max_sp)
 
 
 def _enqueue_strip_4(strip: np.ndarray, labels: np.ndarray, q: deque, lid: int, cr: int, cc: int, h: int, w: int) -> None:
@@ -134,10 +136,22 @@ def _collect_strip_comp(strip: np.ndarray, labels: np.ndarray, lid: int, r0: int
     return pts
 
 
+def _assign_band_label(sub_lbl: np.ndarray, local_lbl: np.ndarray, idx: int, lid: int, a: int, axis: int, comps: dict) -> int:
+    rs, cs = np.nonzero(local_lbl == idx)
+    if len(rs) == 0:
+        return lid
+    lid += 1
+    sub_lbl[rs, cs] = lid
+    r_off, c_off = (a, 0) if axis == 0 else (0, a)
+    comps[lid] = list(zip((rs + r_off).tolist(), (cs + c_off).tolist()))
+    return lid
+
+
 def _label_single_band(sub_mask: np.ndarray, sub_lbl: np.ndarray, lid: int, a: int, axis: int, comps: dict) -> int:
-    rs, cs = np.nonzero(sub_mask)
-    for r0, c0 in zip(rs.tolist(), cs.tolist()):
-        lid = label_strip_seed(sub_mask, sub_lbl, lid, r0, c0, a, axis, comps, _collect_strip_comp)
+    from grid_components import label_components_4
+    local_lbl, count = label_components_4(sub_mask)
+    for idx in range(1, count + 1):
+        lid = _assign_band_label(sub_lbl, local_lbl, idx, lid, a, axis, comps)
     return lid
 
 
@@ -213,7 +227,9 @@ def _partition_by_splits(mask: np.ndarray, splits: list, axis: int, lane_step: i
         return []
     labels, comps = _label_sliced_bands(mask, splits, axis)
     comps = _merge_slivers(labels, comps, area_cells_for_m2(0.20, res, min_cells=12), max(3, int(round(0.75 * lane_step))))
-    if not (2 <= len(comps) <= 8):
+    area_m2 = float(np.count_nonzero(mask)) * float(res) * float(res)
+    max_comps = max(8, min(16, int(round(area_m2 / 6.0)) + 6))
+    if not (2 <= len(comps) <= max_comps):
         return []
     return [_mask_from_pts(mask.shape, pts) for pts in comps.values()]
 
