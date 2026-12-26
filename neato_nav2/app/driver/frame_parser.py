@@ -125,29 +125,35 @@ class FrameParserMixin(FrameEventsMixin):
         except ValueError:
             pass
 
+    def _lds_range_bounds_m(self) -> tuple:
+        return (
+            float(getattr(self, "lds_min_range_m", 0.16)),
+            float(getattr(self, "lds_max_range_m", 5.05)),
+        )
+
     @staticmethod
-    def _scan_tok_valid(deg: int, dist_mm: int) -> bool:
-        return 0 <= deg < 360 and 160 <= dist_mm <= 5050
+    def _scan_tok_valid(deg: int, dist_mm: int, min_mm: int = 160, max_mm: int = 5050) -> bool:
+        return 0 <= deg < 360 and min_mm <= dist_mm <= max_mm
 
     @classmethod
-    def _parse_scan_tok(cls, ranges: list, tok: str) -> int:
+    def _parse_scan_tok(cls, ranges: list, tok: str, min_mm: int = 160, max_mm: int = 5050) -> int:
         if ":" not in tok:
             return 0
         try:
             deg, dist_mm = (int(x) for x in tok.split(":", 1))
         except ValueError:
             return 0
-        if not cls._scan_tok_valid(deg, dist_mm):
+        if not cls._scan_tok_valid(deg, dist_mm, min_mm=min_mm, max_mm=max_mm):
             return 0
         ranges[deg] = dist_mm / 1000.0
         return 1
 
     @classmethod
-    def _parse_scan_ranges(cls, pts_str: str) -> tuple:
+    def _parse_scan_ranges(cls, pts_str: str, min_mm: int = 160, max_mm: int = 5050) -> tuple:
         ranges = [float("inf")] * 360
         if not pts_str:
             return ranges, 0
-        return ranges, sum(cls._parse_scan_tok(ranges, tok) for tok in pts_str.split(","))
+        return ranges, sum(cls._parse_scan_tok(ranges, tok, min_mm=min_mm, max_mm=max_mm) for tok in pts_str.split(","))
 
     @staticmethod
     def _try_parse_odom_hdr(hp: list):
@@ -239,7 +245,8 @@ class FrameParserMixin(FrameEventsMixin):
         ax, ay, ath = tx + ct_tf * scan_ox - st_tf * scan_oy, ty + st_tf * scan_ox + ct_tf * scan_oy, wrap_angle(tyaw + scan_oth)
         lx_off, ly_off = self._laser_offset()
         deskew_k = self._scan_deskew_params()
-        return [self._project_one_ray(ax, ay, ath, lx_off, ly_off, deskew_k, deg, ranges[deg]) for deg in range(0, 360, 3) if 0.16 <= ranges[deg] <= 5.05]
+        r_min, r_max = self._lds_range_bounds_m()
+        return [self._project_one_ray(ax, ay, ath, lx_off, ly_off, deskew_k, deg, ranges[deg]) for deg in range(0, 360, 3) if r_min <= ranges[deg] <= r_max]
 
     def _update_lds_hz(self, dt: float):
         inst = 1.0 / dt
@@ -325,7 +332,8 @@ class FrameParserMixin(FrameEventsMixin):
         hp = hdr.split()
         scan_odom, (scan_pitch, scan_roll) = self._scan_hdr_odom(hp), self._scan_hdr_tilt(hp)
         now_m = time.monotonic()
-        raw_ranges, valid = self._parse_scan_ranges(pts_str)
+        r_min, r_max = self._lds_range_bounds_m()
+        raw_ranges, valid = self._parse_scan_ranges(pts_str, min_mm=int(round(r_min * 1000.0)), max_mm=int(round(r_max * 1000.0)))
         sig = self._scan_signature(raw_ranges)
         if self._is_frozen_scan(sig, valid, scan_odom, now_m):
             return
@@ -349,8 +357,9 @@ class FrameParserMixin(FrameEventsMixin):
         msg.angle_increment = math.pi / 180.0
         msg.angle_max = 359.0 * msg.angle_increment
         msg.scan_time = min(2.0, max(0.2, dt))
-        msg.range_min = 0.16
-        msg.range_max = 5.05
+        r_min, r_max = self._lds_range_bounds_m()
+        msg.range_min = r_min
+        msg.range_max = r_max
         msg.ranges = ranges
         return msg
 

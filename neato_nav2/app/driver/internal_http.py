@@ -97,6 +97,8 @@ def _handle_post(node, path: str, body: dict):
         "/internal/stop": node.srv_stop, "/internal/vacuum_on": node.srv_vacuum_on,
         "/internal/vacuum_off": node.srv_vacuum_off, "/internal/brush_on": node.srv_brush_on,
         "/internal/brush_off": node.srv_brush_off,
+        "/internal/side_brush_on": node.srv_side_brush_on,
+        "/internal/side_brush_off": node.srv_side_brush_off,
     }
     if path in trig_map:
         res = trig_map[path](Trigger.Request(), Trigger.Response())
@@ -130,6 +132,7 @@ def _handle_post(node, path: str, body: dict):
         "/internal/mapping/stop": lambda: node.stop_mapping(),
         "/internal/live_env/reset": lambda: node._reset_live_env(),
         "/internal/live_env/commit_furniture": lambda: node.commit_furniture_updates(),
+        "/internal/suction_preset": lambda: node.set_suction_preset(body.get("preset", "normal")),
         "/internal/clear_error": lambda: node.clear_robot_error(),
     }
     fn = routes.get(path)

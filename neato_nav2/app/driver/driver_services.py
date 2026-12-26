@@ -10,7 +10,40 @@ import time
 from driver.geom_utils import calibrate_battery_pct, wrap_angle
 
 
+SUCTION_PRESETS = {
+    "eco": (45, 900),
+    "normal": (65, 1200),
+    "turbo": (90, 1500),
+}
+
+
 class DriverServicesMixin:
+    def _preset_pair(self) -> tuple:
+        key = str(getattr(self, "suction_preset", "normal") or "normal").strip().lower()
+        return SUCTION_PRESETS.get(key, SUCTION_PRESETS["normal"])
+
+    def _vac_cmd_pct(self) -> int:
+        return int(self._preset_pair()[0])
+
+    def _brush_cmd_rpm(self) -> int:
+        return int(self._preset_pair()[1])
+
+    def _apply_live_preset(self, vac_pct: int, brush_rpm: int):
+        if not (getattr(self, "engaged", False) and getattr(self, "auto_mode", False)):
+            return
+        if getattr(self, "vacuum_on", False):
+            self._send_line(f"#VAC {vac_pct}")
+        if getattr(self, "brush_on", False):
+            self._send_line(f"#BRUSH {brush_rpm}")
+
+    def set_suction_preset(self, preset: str) -> dict:
+        key = str(preset or "normal").strip().lower()
+        if key not in SUCTION_PRESETS:
+            return {"success": False, "message": f"Unknown suction preset: {preset}"}
+        self.suction_preset = key
+        vac_pct, brush_rpm = SUCTION_PRESETS[key]
+        self._apply_live_preset(vac_pct, brush_rpm)
+        return {"success": True, "preset": key, "vac_pct": vac_pct, "brush_rpm": brush_rpm}
     def _try_read_charger_once(self) -> bool:
         chg = self._handshake_cmd("GetCharger", wait_s=2.0, expect="FuelPercent")
         kv = self._parse_kv(chg)
@@ -318,9 +351,10 @@ class DriverServicesMixin:
         if not self.engaged or not self.auto_mode:
             res.success, res.message = False, "Not engaged"
             return res
-        self._send_line("#VAC 65")
+        pct = self._vac_cmd_pct()
+        self._send_line(f"#VAC {pct}")
         self.vacuum_on = True
-        res.success, res.message = True, "Vacuum ON (65%)"
+        res.success, res.message = True, f"Vacuum ON ({pct}%)"
         return res
 
     def srv_vacuum_off(self, req, res):
@@ -330,26 +364,69 @@ class DriverServicesMixin:
         res.success, res.message = True, "Vacuum OFF"
         return res
 
+    def _maybe_sync_side_brush(self, turn_on: bool):
+        caps = getattr(self, "bridge_caps", None) or {}
+        if not (getattr(self, "side_brush_enabled", False) and caps.get("side_brush")):
+            return
+        self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0")
+        self.side_brush_on = bool(turn_on)
+
     def srv_brush_on(self, req, res):
         if not self.engaged or not self.auto_mode:
             res.success, res.message = False, "Not engaged"
             return res
-        self._send_line("#BRUSH 1200")
+        rpm = self._brush_cmd_rpm()
+        self._send_line(f"#BRUSH {rpm}")
         self.brush_on = True
-        res.success, res.message = True, "Brush ON (1200 RPM)"
+        self._maybe_sync_side_brush(True)
+        res.success, res.message = True, f"Brush ON ({rpm} RPM)"
         return res
 
     def srv_brush_off(self, req, res):
         if self.sock and self.auto_mode:
             self._send_line("#BRUSH 0")
+            self._maybe_sync_side_brush(False)
         self.brush_on = False
         res.success, res.message = True, "Brush OFF"
         return res
 
+    def _send_side_brush_if_active(self, turn_on: bool):
+        if self.sock and self.auto_mode:
+            self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0")
+
+    def _side_brush_supported(self) -> bool:
+        return bool((getattr(self, "bridge_caps", None) or {}).get("side_brush"))
+
+    def _side_brush_ready(self, turn_on: bool) -> bool:
+        return (not turn_on) or bool(self.engaged and self.auto_mode)
+
+    def _set_side_brush(self, turn_on: bool) -> tuple:
+        if not self._side_brush_supported():
+            return True, "Side brush not supported by bridge"
+        if not self._side_brush_ready(turn_on):
+            return False, "Not engaged"
+        self._send_side_brush_if_active(turn_on)
+        self.side_brush_on = bool(turn_on)
+        return True, ("Side brush ON" if turn_on else "Side brush OFF")
+
+    def srv_side_brush_on(self, req, res):
+        res.success, res.message = self._set_side_brush(True)
+        return res
+
+    def srv_side_brush_off(self, req, res):
+        res.success, res.message = self._set_side_brush(False)
+        return res
+
+    def _clear_err_cmd(self) -> str:
+        caps = getattr(self, "bridge_caps", None) or {}
+        if caps.get("proto", 1) >= 2:
+            return "#CLEAR_ERR"
+        return "GetErr clear" if caps.get("gen", 3) == 2 else "SetUIError clearall"
+
     def clear_robot_error(self) -> dict:
-        """Clear driver error text and send SetUIError clearall to the robot if connected."""
+        """Clear driver error text and send the generation-appropriate clear command if connected."""
         self.last_error = ""
-        sent = bool(self._send_line("SetUIError clearall")) if getattr(self, "sock", None) else False
+        sent = bool(self._send_line(self._clear_err_cmd())) if getattr(self, "sock", None) else False
         return {
             "success": True,
             "robot_cleared": sent,

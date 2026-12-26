@@ -289,6 +289,8 @@ class OdometryTfMixin:
             "lds_source": getattr(self, "lds_source", "unknown"),
             "scan_age_s": self._scan_age_s(),
             "vacuum_on": self.vacuum_on, "brush_on": self.brush_on,
+            "side_brush_on": bool(getattr(self, "side_brush_on", False)),
+            "bridge_caps": dict(getattr(self, "bridge_caps", {})),
             "vac_rpm": self.vac_rpm, "brush_rpm": self.brush_rpm,
             "wall_sensor_mm": round(self.wall_sensor_mm, 1),
             "lds_wall_gap_mm": round(float(getattr(self, "lds_wall_gap_mm", -1.0)), 1),
@@ -439,8 +441,10 @@ class OdometryTfMixin:
     def on_cmd_vel(self, msg: Twist):
         if not self._cmd_vel_conn_ok() or self.busy_maneuver or self._goal_thread_alive():
             return
-        v = max(-0.22, min(0.22, float(msg.linear.x)))
-        w = max(-0.75, min(0.75, float(msg.angular.z)))
+        max_v = float(getattr(self, "max_linear_vel", 0.22))
+        max_w = float(getattr(self, "max_angular_vel", 0.75))
+        v = max(-max_v, min(max_v, float(msg.linear.x)))
+        w = max(-max_w, min(max_w, float(msg.angular.z)))
         self._send_line(f"#VEL {v:.3f} {w:.3f}")
 
     def set_motion_profile(self, profile: str) -> dict:

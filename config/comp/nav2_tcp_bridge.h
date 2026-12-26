@@ -113,9 +113,9 @@ inline CtrlMode ctrl_mode = MODE_IDLE;
 inline MotionProfile motion_profile = PROFILE_TRANSIT;
 
 inline float profile_max_lin_vel() {
-  if (motion_profile == PROFILE_EDGE) return EDGE_MAX_LIN_VEL;
-  if (motion_profile == PROFILE_CLEAN) return CLEAN_MAX_LIN_VEL;
-  return MAX_LIN_VEL;
+  if (motion_profile == PROFILE_EDGE) return edge_max_lin_vel_cfg;
+  if (motion_profile == PROFILE_CLEAN) return clean_max_lin_vel_cfg;
+  return max_lin_vel_cfg;
 }
 inline UartWait wait_state = WAIT_NONE;
 inline uint32_t wait_sent_ms = 0;
@@ -328,8 +328,41 @@ inline int lds_scan_fr_intrude_nofit = 0;
 inline bool lds_scan_fr_step_fit = false;
 inline bool lds_scan_fr_step_nofit = false;
 
-// Passive hardware UART tap on Neato LDS TX (Seeed XIAO ESP32-C6 D3 / GPIO21 @ 115200 8N1)
-static constexpr gpio_num_t LDS_TAP_RX_PIN = GPIO_NUM_21;
+// Passive hardware UART tap on Neato LDS TX (opt-in via NAV2_LDS_TAP_RX_PIN; default -1 disabled)
+#ifndef NAV2_LDS_TAP_RX_PIN
+#define NAV2_LDS_TAP_RX_PIN (-1)
+#endif
+#ifndef NAV2_BRIDGE_GEN
+#define NAV2_BRIDGE_GEN 3
+#endif
+#ifndef NAV2_WIFI_ROAM_ENABLED
+#define NAV2_WIFI_ROAM_ENABLED 0
+#endif
+#ifndef NAV2_STOP_DIST_MM
+#define NAV2_STOP_DIST_MM ((NAV2_BRIDGE_GEN == 2) ? 0 : 1)
+#endif
+inline int lds_tap_rx_pin = NAV2_LDS_TAP_RX_PIN;
+inline int bridge_gen = NAV2_BRIDGE_GEN;
+inline int stop_dist_mm = NAV2_STOP_DIST_MM;
+inline bool cap_accel = true;
+inline bool cap_analog = true;
+inline bool cap_wall_sensor = true;
+inline bool cap_side_brush = true;
+inline float laser_y_offset = -0.0007f;
+inline bool lds_is_cw = false;
+inline float corner_r = 0.018f;
+inline float max_lin_vel_cfg = MAX_LIN_VEL;
+inline float clean_max_lin_vel_cfg = CLEAN_MAX_LIN_VEL;
+inline float edge_max_lin_vel_cfg = EDGE_MAX_LIN_VEL;
+inline float max_ang_vel_cfg = MAX_ANG_VEL;
+inline uint16_t lds_min_mm = 160;
+inline uint16_t lds_max_mm = 5050;
+inline int desired_side_brush_pct = 0;
+inline int side_brush_rpm = 0;
+inline int vac_rearm_rpm = 500;
+inline int brush_rearm_rpm = 200;
+inline int pillar_blind_lo[2] = {248, 294};
+inline int pillar_blind_hi[2] = {258, 302};
 static constexpr int LDS_TAP_BAUD = 115200;
 inline uart_port_t lds_tap_port = UART_NUM_MAX;
 inline bool lds_tap_init_tried = false;
@@ -418,14 +451,23 @@ inline void init_lds_tap_uart() {
   if (lds_tap_init_tried) return;
   lds_tap_init_tried = true;
 
+  if (lds_tap_rx_pin < 0) {
+    lds_tap_init_err = 0;
+    lds_tap_port = UART_NUM_MAX;
+    ESP_LOGI(TAG, "LDS tap disabled (lds_tap_rx_pin=%d); using CLI GetLDSScan", lds_tap_rx_pin);
+    return;
+  }
+
   uart_port_t port = UART_NUM_MAX;
   if (!uart_is_driver_installed(UART_NUM_1)) {
     port = UART_NUM_1;
-  } else if (!uart_is_driver_installed(UART_NUM_0)) {
-    port = UART_NUM_0;
+#if defined(SOC_UART_HP_NUM) && SOC_UART_HP_NUM > 2
+  } else if (!uart_is_driver_installed(UART_NUM_2)) {
+    port = UART_NUM_2;
+#endif
   } else {
     lds_tap_init_err = -1;
-    ESP_LOGW(TAG, "No free HP UART for LDS tap");
+    ESP_LOGW(TAG, "No free HP UART for LDS tap (refusing to hijack UART0)");
     return;
   }
 
@@ -451,24 +493,25 @@ inline void init_lds_tap_uart() {
     uart_driver_delete(port);
     return;
   }
-  err = uart_set_pin(port, UART_PIN_NO_CHANGE, LDS_TAP_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+  gpio_num_t rx_gpio = (gpio_num_t) lds_tap_rx_pin;
+  err = uart_set_pin(port, UART_PIN_NO_CHANGE, rx_gpio, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
   if (err != ESP_OK) {
     lds_tap_init_err = (int) err;
     ESP_LOGW(TAG, "LDS tap uart_set_pin(%d) failed err=%d", (int) port, (int) err);
     uart_driver_delete(port);
     return;
   }
-  err = gpio_set_pull_mode(LDS_TAP_RX_PIN, GPIO_FLOATING);
+  err = gpio_set_pull_mode(rx_gpio, GPIO_FLOATING);
   if (err != ESP_OK) {
     lds_tap_init_err = (int) err;
-    ESP_LOGW(TAG, "LDS tap gpio_set_pull_mode(%d) failed err=%d", (int) LDS_TAP_RX_PIN, (int) err);
+    ESP_LOGW(TAG, "LDS tap gpio_set_pull_mode(%d) failed err=%d", (int) rx_gpio, (int) err);
     uart_driver_delete(port);
     return;
   }
 
   lds_tap_port = port;
   lds_tap_init_err = 0;
-  ESP_LOGI(TAG, "LDS tap UART%d initialized on GPIO%d @ %d", (int) port, (int) LDS_TAP_RX_PIN, LDS_TAP_BAUD);
+  ESP_LOGI(TAG, "LDS tap UART%d initialized on GPIO%d @ %d", (int) port, (int) rx_gpio, LDS_TAP_BAUD);
 }
 
 inline float wrap_angle(float a) {
@@ -500,7 +543,7 @@ inline bool estimate_lds_wall_axis_rad(
   ensure_trig_luts();
   bool use_deskew = (fabsf(vth) > 0.05f);
   float t_scan = (lds_tap_rpm >= 60.0f) ? (60.0f / lds_tap_rpm) : 0.20f;
-  float k_deskew = vth * (t_scan / 360.0f);
+  float k_deskew = (lds_is_cw ? -1.0f : 1.0f) * vth * (t_scan / 360.0f);
   float hist[90] = {};
   float total_w = 0.0f;
   int pairs = 0;
@@ -669,7 +712,7 @@ inline void poll_lds_tap() {
               for (int a = 0; a < 360; ++a) {
                 uint16_t d = lds_tap_cur_dist_mm[a];
                 lds_tap_scan_dist_mm[a] = d;
-                if (d >= 160 && d <= 5050) vcnt++;
+                if (d >= lds_min_mm && d <= lds_max_mm) vcnt++;
               }
               lds_tap_scan_valid_cnt = vcnt;
               lds_tap_scans_ok++;
@@ -796,15 +839,30 @@ inline void emit_frame(const std::string &msg) {
   queue_tcp_bytes(out.data(), out.size());
 }
 
+inline void write_wheel_stop(esphome::uart::UARTComponent *uart) {
+  if (!uart) return;
+  if (stop_dist_mm <= 0) {
+    uart->write_str("SetMotor LWheelDist 0 RWheelDist 0 Speed 0\n");
+    return;
+  }
+  char cmd[64];
+  snprintf(cmd, sizeof(cmd), "SetMotor LWheelDist %d RWheelDist %d Speed 20\n", stop_dist_mm, stop_dist_mm);
+  uart->write_str(cmd);
+}
+
 inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   if (uart) {
-    uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+    write_wheel_stop(uart);
     uart->write_str("SetMotor VacuumOff\n");
     uart->write_str("SetMotor BrushDisable\n");
+    if (cap_side_brush) {
+      uart->write_str("SetMotor SideBrushDisable\n");
+    }
   }
   clear_aux();
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
+  desired_side_brush_pct = 0;
   motors_active = false;
   wheels_moving = false;
   v_cmd = 0.0f;
@@ -822,7 +880,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   if (uart && wheels_moving) {
     if (wait_state == WAIT_NONE) {
-      uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+      write_wheel_stop(uart);
       wait_state = WAIT_SETMOTOR;
       wait_sent_ms = esphome::millis();
       pending_stop_wheels = false;
@@ -888,7 +946,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   if (!auto_mode || client_fd < 0 || uart_recovering) return;
   ESP_LOGW(TAG, "UART fault (%s) -> starting graceful recovery", reason ? reason : "unknown");
   if (uart) {
-    uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+    write_wheel_stop(uart);
   }
   ctrl_mode = MODE_IDLE;
   edge_hold_rem_m = 0.0f;
@@ -1065,8 +1123,10 @@ inline void reset_auto_state() {
   wall_sensor_ms = 0;
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
+  desired_side_brush_pct = 0;
   vac_rpm = 0;
   brush_rpm = 0;
+  side_brush_rpm = 0;
   clean_motor_rearm_ms = 0;
   move_stall_ms = 0;
   move_last_prog_m = 0.0f;
@@ -1199,6 +1259,8 @@ inline void parse_motors(const std::string &payload) {
       vac_rpm = atoi(lp + 11);
     } else if (ll > 10 && strncmp(lp, "Brush_RPM,", 10) == 0) {
       brush_rpm = atoi(lp + 10);
+    } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
+      side_brush_rpm = atoi(lp + 14);
     }
     if (!nl) break;
     p = nl + 1;
@@ -1667,6 +1729,11 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       wall_sensor_mm = strtof(lp + 14, nullptr);
       wall_sensor_ms = now_ms;
+      cap_wall_sensor = true;
+    } else if (ll > 15 && strncmp(lp, "WallSensorInMM,", 15) == 0) {
+      wall_sensor_mm = strtof(lp + 15, nullptr);
+      wall_sensor_ms = now_ms;
+      cap_wall_sensor = true;
     }
     if (!nl) break;
     p = nl + 1;
@@ -1684,14 +1751,24 @@ inline void clear_lds_scan_cache() {
   lds_scan_fr_step_nofit = false;
 }
 
+inline bool is_pillar_blind_deg(int deg) {
+  for (int i = 0; i < 2; ++i) {
+    if (pillar_blind_hi[i] > pillar_blind_lo[i] &&
+        deg >= pillar_blind_lo[i] && deg <= pillar_blind_hi[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_oth) {
   clear_lds_scan_cache();
   float rw_px[64], rw_ry[64];
   int n_rw = 0;
   for (int deg = 0; deg < 360; deg += 2) {
-    if ((deg >= 248 && deg <= 258) || (deg >= 294 && deg <= 302)) continue;
+    if (is_pillar_blind_deg(deg)) continue;
     uint16_t dm = dist_mm[deg];
-    if (dm < 160 || dm > 5050) continue;
+    if (dm < lds_min_mm || dm > lds_max_mm) continue;
     float r = dm * 0.001f;
     float px_raw = r * lut_cos_deg[deg];
     float py_raw = r * lut_sin_deg[deg];
@@ -1778,7 +1855,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   int step_hits_nofit = 0;
   for (int deg = 0; deg < 360; deg += 2) {
     uint16_t dm = dist_mm[deg];
-    if (dm < 160 || dm > 5050) continue;
+    if (dm < lds_min_mm || dm > lds_max_mm) continue;
     float r = dm * 0.001f;
     float px_raw = r * lut_cos_deg[deg];
     float py_raw = r * lut_sin_deg[deg];
@@ -1789,7 +1866,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
                             ((-py_raw) >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px_raw) - 0.025f));
       if (!on_right_wall && px_raw < lds_scan_front_box_fit) lds_scan_front_box_fit = px_raw;
     }
-    if ((deg >= 248 && deg <= 258) || (deg >= 294 && deg <= 302)) continue;
+    if (is_pillar_blind_deg(deg)) continue;
     float u = lds_lat_offset_m / r;
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px = (px_raw + py_raw * u) * inv_s;
@@ -1841,7 +1918,7 @@ inline void ingest_lds_scan_360(
   for (int deg = 0; deg < 360; ++deg) {
     uint16_t dist = dist_mm[deg];
     lds_dist_mm[deg] = dist;
-    if (dist >= 160 && dist <= 5050) {
+    if (dist >= lds_min_mm && dist <= lds_max_mm) {
       float rm = dist * 0.001f;
       int bin = deg / 5;
       if (bin >= 0 && bin < 72 && rm < lds_ring[bin]) lds_ring[bin] = rm;
@@ -1918,7 +1995,7 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
           if (e3 && *e3 == ',') {
             char *e4 = nullptr;
             long err = strtol(e3 + 1, &e4, 10);
-            if (err == 0 && dist >= 160 && dist <= 5050) {
+            if (err == 0 && dist >= (long) lds_min_mm && dist <= (long) lds_max_mm) {
               tmp_dist[deg] = (uint16_t) dist;
             }
           }
@@ -2022,9 +2099,32 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
   if (auto_mode && !uart_recovering && !uart_dead && wait_state != WAIT_AUX &&
       (payload.find("TestMode must") != std::string::npos ||
        payload.find("test mode") != std::string::npos ||
-       payload.find("Not in TestMode") != std::string::npos ||
-       payload.find("Unknown Cmd") != std::string::npos)) {
+       payload.find("Not in TestMode") != std::string::npos)) {
     trigger_uart_recovery(uart, "testmode_lost");
+    return;
+  }
+
+  if (auto_mode && !uart_recovering && !uart_dead &&
+      (payload.find("Unknown Cmd") != std::string::npos ||
+       payload.find("Unrecognized") != std::string::npos)) {
+    if (wait_state == WAIT_ACCEL) {
+      cap_accel = false;
+      wait_state = WAIT_NONE;
+      uart_bad_resp_streak = 0;
+      emit_frame("#E CAP_DISABLED accel\x1A");
+      return;
+    }
+    if (wait_state == WAIT_ANALOG) {
+      cap_analog = false;
+      cap_wall_sensor = false;
+      wait_state = WAIT_NONE;
+      uart_bad_resp_streak = 0;
+      emit_frame("#E CAP_DISABLED analog\x1A");
+      return;
+    }
+    ESP_LOGW(TAG, "Optional UART cmd unsupported (wait=%d): %.60s", (int) wait_state, payload.c_str());
+    wait_state = WAIT_NONE;
+    uart_bad_resp_streak = 0;
     return;
   }
 
@@ -2243,18 +2343,18 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
   float rear_cx = -(d_rear_r - d_half_w);
   if (rear_cx > 0.0f) rear_cx = 0.0f;
   if (lx >= rear_cx) {
-    constexpr float CORNER_R = 0.018f;
-    float fx_in = fx - CORNER_R;
-    float hw_in = half_w_eff - CORNER_R;
+    float cr = clampf(corner_r, 0.0f, fminf(fx, half_w_eff) * 0.95f);
+    float fx_in = fx - cr;
+    float hw_in = half_w_eff - cr;
     float ay = fabsf(ly);
     float dx = lx - fx_in;
     float dy = ay - hw_in;
     if (dx <= 0.0f && dy <= 0.0f) {
-      return fmaxf(dx, dy) - CORNER_R;
+      return fmaxf(dx, dy) - cr;
     }
     float ox = fmaxf(0.0f, dx);
     float oy = fmaxf(0.0f, dy);
-    return sqrtf(ox * ox + oy * oy) - CORNER_R;
+    return sqrtf(ox * ox + oy * oy) - cr;
   }
   float rx = lx - rear_cx;
   return sqrtf(rx * rx + ly * ly) - half_w_eff;
@@ -2355,8 +2455,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       v_t = 0.0f;
       w_t = 0.0f;
     } else {
-      v_t = clampf(vel_target_v, -MAX_LIN_VEL, MAX_LIN_VEL);
-      w_t = clampf(vel_target_w, -MAX_ANG_VEL, MAX_ANG_VEL);
+      v_t = clampf(vel_target_v, -max_lin_vel_cfg, max_lin_vel_cfg);
+      w_t = clampf(vel_target_w, -max_ang_vel_cfg, max_ang_vel_cfg);
     }
   } else if (ctrl_mode == MODE_MOVE) {
     float traveled = hypotf(odom_x - move_start_ox, odom_y - move_start_oy);
@@ -2992,6 +3092,18 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     emit_frame("#PONG\x1A");
     return;
   }
+  if (line == "#CAPS") {
+    last_motion_ms = esphome::millis();
+    char cb[128];
+    int tap_ok = (lds_tap_rx_pin >= 0) ? 1 : 0;
+    snprintf(cb, sizeof(cb),
+             "#CAPS gen=%d tap=%d accel=%d analog=%d wall=%d side_brush=%d roam=%d proto=2\x1A",
+             bridge_gen, tap_ok, cap_accel ? 1 : 0, cap_analog ? 1 : 0,
+             cap_wall_sensor ? 1 : 0, cap_side_brush ? 1 : 0,
+             NAV2_WIFI_ROAM_ENABLED ? 1 : 0);
+    emit_frame(cb);
+    return;
+  }
   if (line == "#ROAM_CHECK") {
     last_motion_ms = esphome::millis();
     wifi_roam_host_hint = true;
@@ -3071,6 +3183,41 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     return;
   }
+  if (starts_with(line, "#GEOM2 ")) {
+    const char *p = line.c_str() + 7;
+    while (*p) {
+      while (*p == ' ' || *p == '\t') p++;
+      if (!*p) break;
+      const char *eq = strchr(p, '=');
+      if (!eq) break;
+      size_t klen = (size_t) (eq - p);
+      char *endptr = nullptr;
+      float v = strtof(eq + 1, &endptr);
+      if (endptr == eq + 1) break;
+      if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.18f, 0.35f);
+      else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.10f, 0.25f);
+      else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.12f, 0.22f);
+      else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.12f, 0.25f);
+      else if (klen == 2 && memcmp(p, "lx", 2) == 0) laser_x_offset = clampf(v, -0.18f, 0.05f);
+      else if (klen == 2 && memcmp(p, "ly", 2) == 0) laser_y_offset = clampf(v, -0.08f, 0.08f);
+      else if (klen == 7 && memcmp(p, "lds_lat", 7) == 0) lds_lat_offset_m = clampf(v, -0.08f, 0.08f);
+      else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, 0.0f, 120.0f);
+      else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
+      else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.15f);
+      else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
+      else if (klen == 7 && memcmp(p, "clean_v", 7) == 0) clean_max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
+      else if (klen == 6 && memcmp(p, "edge_v", 6) == 0) edge_max_lin_vel_cfg = clampf(v, 0.03f, 0.25f);
+      else if (klen == 5 && memcmp(p, "max_w", 5) == 0) max_ang_vel_cfg = clampf(v, 0.20f, 2.00f);
+      else if (klen == 7 && memcmp(p, "lds_min", 7) == 0) lds_min_mm = (uint16_t) clampf(v, 50.0f, 500.0f);
+      else if (klen == 7 && memcmp(p, "lds_max", 7) == 0) lds_max_mm = (uint16_t) clampf(v, 1500.0f, 15000.0f);
+      else if (klen == 7 && memcmp(p, "stop_mm", 7) == 0) stop_dist_mm = (int) clampf(v, 0.0f, 5.0f);
+      else if (klen == 9 && memcmp(p, "vac_rearm", 9) == 0) vac_rearm_rpm = (int) clampf(v, 0.0f, 5000.0f);
+      else if (klen == 11 && memcmp(p, "brush_rearm", 11) == 0) brush_rearm_rpm = (int) clampf(v, 0.0f, 2000.0f);
+      p = endptr;
+    }
+    emit_frame("#ACK GEOM2\x1A");
+    return;
+  }
   if (starts_with(line, "#GEOM ")) {
     float wb = 0.0f, dfx = 0.0f, dhw = 0.0f, drr = 0.0f, lx = 0.0f, wall0 = 0.0f;
     if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
@@ -3078,7 +3225,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       d_front_x = clampf(dfx, 0.10f, 0.25f);
       d_half_w = clampf(dhw, 0.12f, 0.22f);
       d_rear_r = clampf(drr, 0.12f, 0.25f);
-      laser_x_offset = clampf(lx, -0.15f, 0.05f);
+      laser_x_offset = clampf(lx, -0.18f, 0.05f);
       wall_sensor_zero_mm = clampf(wall0, 0.0f, 120.0f);
       emit_frame("#ACK GEOM\x1A");
     } else {
@@ -3190,7 +3337,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_last_prog_m = 0.0f;
       move_target_m = fabsf(dist_mm) * 0.001f;
       move_dir = (dist_mm >= 0.0f) ? 1.0f : -1.0f;
-      move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, MAX_LIN_VEL);
+      move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, max_lin_vel_cfg);
       ctrl_mode = MODE_MOVE;
       pending_stop_wheels = false;
       last_motion_ms = now;
@@ -3327,6 +3474,34 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     return;
   }
+  if (starts_with(line, "#SIDE_BRUSH ")) {
+    int pct = atoi(line.c_str() + 12);
+    last_motion_ms = esphome::millis();
+    if (pct <= 0) {
+      desired_side_brush_pct = 0;
+      queue_aux("SetMotor SideBrushDisable");
+    } else {
+      if (pct > 100) pct = 100;
+      desired_side_brush_pct = pct;
+      char cmd[48];
+      snprintf(cmd, sizeof(cmd), "SetMotor SideBrushPower %d", pct);
+      queue_aux("SetMotor SideBrushEnable");
+      queue_aux(cmd);
+      motors_active = true;
+    }
+    emit_frame("#ACK SIDE_BRUSH\x1A");
+    return;
+  }
+  if (line == "#CLEAR_ERR") {
+    last_motion_ms = esphome::millis();
+    if (bridge_gen == 2) {
+      queue_aux("GetErr clear");
+    } else {
+      queue_aux("SetUIError clearall");
+    }
+    emit_frame("#ACK CLEAR_ERR\x1A");
+    return;
+  }
   if (line == "#UART_RECOVER") {
     emit_frame("#ACK UART_RECOVER\x1A");
     trigger_uart_recovery(uart, "host_req");
@@ -3371,7 +3546,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     bool first = true;
     for (int deg = 0; deg < 360; ++deg) {
       uint16_t d = lds_tap_scan_dist_mm[deg];
-      if (d >= 160 && d <= 5050) {
+      if (d >= lds_min_mm && d <= lds_max_mm) {
         char pt[16];
         int plen = snprintf(pt, sizeof(pt), "%s%d:%u", first ? "" : ",", deg, (unsigned) d);
         if (plen > 0) {
@@ -3524,7 +3699,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
 
   if (pending_stop_wheels) {
     pending_stop_wheels = false;
-    write_uart_line(uart, "SetMotor LWheelDist 1 RWheelDist 1 Speed 20");
+    write_wheel_stop(uart);
     wait_state = WAIT_SETMOTOR;
     wait_sent_ms = now_ms;
     return;
@@ -3545,14 +3720,14 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   }
 
   if (!wheel_drops && ext_pwr == 0 && (now_ms - clean_motor_rearm_ms >= 500)) {
-    if (desired_vac_pct > 0 && vac_rpm < 500) {
+    if (desired_vac_pct > 0 && vac_rpm < vac_rearm_rpm) {
       clean_motor_rearm_ms = now_ms;
       char vcmd[48];
       snprintf(vcmd, sizeof(vcmd), "SetMotor VacuumOn VacuumSpeed %d", desired_vac_pct);
       queue_aux(vcmd);
       return;
     }
-    if (desired_brush_rpm > 0 && brush_rpm < 200) {
+    if (desired_brush_rpm > 0 && brush_rpm < brush_rearm_rpm) {
       clean_motor_rearm_ms = now_ms;
       char bcmd[48];
       snprintf(bcmd, sizeof(bcmd), "SetMotor Brush RPM %d", desired_brush_rpm);
@@ -3575,8 +3750,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
              ? edge_analog_ms
              : ANALOG_IDLE_INTERVAL_MS);
   int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || motion_profile == PROFILE_EDGE) ? 1 : 2;
-  bool analog_due = (last_analog_ms == 0) ||
-                    (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period));
+  bool analog_due = cap_analog && ((last_analog_ms == 0) ||
+                    (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period)));
   if (analog_due) {
     last_analog_ms = now_ms;
     fast_cycles_since_analog = 0;
@@ -3590,7 +3765,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
                     (wheels_moving || fabsf(v_cmd) > 0.01f));
   bool tilt_nonzero = (fabsf(tilt_pitch_deg) > 0.0f || fabsf(tilt_roll_deg) > 0.0f);
   uint32_t accel_period = is_moving ? ACCEL_MOVING_INTERVAL_MS : 500u;
-  bool accel_due = (is_moving || tilt_nonzero) &&
+  bool accel_due = cap_accel && (is_moving || tilt_nonzero) &&
                    (last_accel_ms == 0 ||
                     (fast_cycles_since_accel >= 1 && (now_ms - last_accel_ms >= accel_period)));
   if (accel_due) {
@@ -3729,6 +3904,26 @@ inline void clear_pinned_bssid_and_reconnect() {
 }
 
 inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
+#if !NAV2_WIFI_ROAM_ENABLED
+  (void) uart;
+  uint32_t now_ms = esphome::millis();
+  wifi_ap_record_t ap_info {};
+  if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+    wifi_disconnected_since_ms = 0;
+    wifi_last_kick_ms = 0;
+    return;
+  }
+  if (wifi_disconnected_since_ms == 0) {
+    wifi_disconnected_since_ms = now_ms;
+    return;
+  }
+  if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_RECONNECT_MS &&
+      (wifi_last_kick_ms == 0 || (now_ms - wifi_last_kick_ms) >= 15000)) {
+    wifi_last_kick_ms = now_ms;
+    clear_pinned_bssid_and_reconnect();
+  }
+  return;
+#else
   auto *wf = esphome::wifi::global_wifi_component;
   if (!wf) {
     return;
@@ -3802,7 +3997,14 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     }
 
     char cur_ssid_buf[esphome::wifi::SSID_BUFFER_SIZE];
+#if defined(ESPHOME_VERSION_CODE) && ESPHOME_VERSION_CODE >= VERSION_CODE(2024, 1, 0)
     const char *cur_ssid = wf->wifi_ssid_to(std::span<char, esphome::wifi::SSID_BUFFER_SIZE>(cur_ssid_buf));
+#else
+    std::string cur_ssid_str = wf->get_sta().get_ssid();
+    strncpy(cur_ssid_buf, cur_ssid_str.c_str(), sizeof(cur_ssid_buf) - 1);
+    cur_ssid_buf[sizeof(cur_ssid_buf) - 1] = '\0';
+    const char *cur_ssid = cur_ssid_buf;
+#endif
     if (!cur_ssid || cur_ssid[0] == '\0') {
       return;
     }
@@ -3935,7 +4137,14 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   }
 
   char cur_ssid_buf[esphome::wifi::SSID_BUFFER_SIZE];
+#if defined(ESPHOME_VERSION_CODE) && ESPHOME_VERSION_CODE >= VERSION_CODE(2024, 1, 0)
   const char *cur_ssid = wf->wifi_ssid_to(std::span<char, esphome::wifi::SSID_BUFFER_SIZE>(cur_ssid_buf));
+#else
+  std::string cur_ssid_str = wf->get_sta().get_ssid();
+  strncpy(cur_ssid_buf, cur_ssid_str.c_str(), sizeof(cur_ssid_buf) - 1);
+  cur_ssid_buf[sizeof(cur_ssid_buf) - 1] = '\0';
+  const char *cur_ssid = cur_ssid_buf;
+#endif
   if (!cur_ssid || cur_ssid[0] == '\0') {
     wifi_roam_last_scan_ms = now_ms;
     return;
@@ -3960,6 +4169,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   } else {
     wifi_roam_last_scan_ms = now_ms;
   }
+#endif
 }
 
 inline void ensure_listener() {

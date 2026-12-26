@@ -67,8 +67,15 @@ if [ -f /data/options.json ]; then
     export NEATO_DOCK_STAGING_X="$(jq -r '.dock_staging_x // 0.48' /data/options.json)"
     export NEATO_DOCK_STAGING_Y="$(jq -r '.dock_staging_y // 0.0' /data/options.json)"
     export NEATO_DOCK_STAGING_YAW="$(jq -r '.dock_staging_yaw // 0.0' /data/options.json)"
+    export NEATO_BATT_PROFILE="$(jq -r '.battery_profile // "neato_d3_liion_degraded"' /data/options.json)"
     export NEATO_BATT_EMPTY_RAW_PCT="$(jq -r '.battery_empty_raw_pct // 40.0' /data/options.json)"
     export NEATO_BATT_FULL_RAW_PCT="$(jq -r '.battery_full_raw_pct // 100.0' /data/options.json)"
+    export NEATO_BATT_CHARGE_DONE_MA="$(jq -r '.battery_charge_done_ma // 300.0' /data/options.json)"
+    export NEATO_SUCTION_PRESET="$(jq -r '.suction_preset // "normal"' /data/options.json)"
+    export NEATO_SIDE_BRUSH_ENABLED="$(jq -r '.side_brush_enabled // false' /data/options.json)"
+    export NEATO_BRUSH_STALL_RPM="$(jq -r '.brush_stall_rpm // 450' /data/options.json)"
+    export NEATO_LDS_MIN_RANGE_M="$(jq -r '.lds_min_range_m // 0.16' /data/options.json)"
+    export NEATO_LDS_MAX_RANGE_M="$(jq -r '.lds_max_range_m // 5.05' /data/options.json)"
 fi
 
 exec python3 /app/web_status.py

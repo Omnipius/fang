@@ -12,14 +12,13 @@ substitutions:
   wifi_password: !secret wifi_password
   ha_encryption_key: !secret neato_vacuum_api
 
+  ### Optional Nav2 bridge hardware flags:
+  lds_tap_pin: "-1"        # Set to "21" on Seeed XIAO ESP32-C6 with hardware LDS TX tap on GPIO21
+  wifi_roam_enabled: "0"   # Set to "1" to enable proactive AP roaming (uses ESPHome Wi-Fi APIs)
+
   ### Optional custom UART pins:
   # uart_tx: 7
   # uart_rx: 6
-
-
-esphome:
-  includes:
-    - comp/nav2_tcp_bridge.h
 
 
 wifi:
@@ -38,3 +37,4 @@ packages:
 
   - !include comp/webserver.yaml
   - !include comp/gen3-nav2.yaml
+  # - !include comp/gen2-nav2.yaml

@@ -98,10 +98,11 @@ class BumperRecoveryMixin:
         return True, (fit_th if side_sign < 0 else -fit_th), wall_gap, protrusion
 
     @staticmethod
-    def _valid_side_ray(ranges: list, d: int):
-        dd = d % 360
-        if (248 <= dd <= 258) or (294 <= dd <= 302): return None
-        r = ranges[dd]
+    def _valid_side_ray(ranges: list, d: int, blind_sectors=None):
+        from kinematics_calibrator_helpers import angle_in_blind_sectors
+        if angle_in_blind_sectors(d, blind_sectors):
+            return None
+        r = ranges[d % 360]
         return r if (math.isfinite(r) and 0.14 < r <= 5.05) else None
 
     @staticmethod

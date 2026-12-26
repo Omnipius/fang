@@ -17,6 +17,7 @@ from driver.furniture_pose_fit import (  # noqa: F401
     fit_rigid_furniture_pose,
     update_session_legs_cache,
 )
+from kinematics_calibrator_helpers import angle_in_blind_sectors
 from map_furniture_recognition import load_furniture_outlines
 
 
@@ -248,11 +249,10 @@ def _side_pt_in_band(px: float, s_py: float, d_half_w: float) -> bool:
     return -0.20 <= px <= 0.26 and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28)
 
 
-def side_ray_to_pt(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float):
-    dd = d % 360
-    if (248 <= dd <= 258) or (294 <= dd <= 302):
+def side_ray_to_pt(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float, blind_sectors=None):
+    if angle_in_blind_sectors(d, blind_sectors):
         return None
-    r = _valid_range(ranges[dd], 0.14, 5.05)
+    r = _valid_range(ranges[d % 360], 0.14, 5.05)
     if r is None:
         return None
     px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))

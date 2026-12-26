@@ -14,6 +14,18 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     emit_frame("#PONG\x1A");
     return;
   }
+  if (line == "#CAPS") {
+    last_motion_ms = esphome::millis();
+    char cb[128];
+    int tap_ok = (lds_tap_rx_pin >= 0) ? 1 : 0;
+    snprintf(cb, sizeof(cb),
+             "#CAPS gen=%d tap=%d accel=%d analog=%d wall=%d side_brush=%d roam=%d proto=2\x1A",
+             bridge_gen, tap_ok, cap_accel ? 1 : 0, cap_analog ? 1 : 0,
+             cap_wall_sensor ? 1 : 0, cap_side_brush ? 1 : 0,
+             NAV2_WIFI_ROAM_ENABLED ? 1 : 0);
+    emit_frame(cb);
+    return;
+  }
   if (line == "#ROAM_CHECK") {
     last_motion_ms = esphome::millis();
     wifi_roam_host_hint = true;
@@ -93,6 +105,41 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     return;
   }
+  if (starts_with(line, "#GEOM2 ")) {
+    const char *p = line.c_str() + 7;
+    while (*p) {
+      while (*p == ' ' || *p == '\t') p++;
+      if (!*p) break;
+      const char *eq = strchr(p, '=');
+      if (!eq) break;
+      size_t klen = (size_t) (eq - p);
+      char *endptr = nullptr;
+      float v = strtof(eq + 1, &endptr);
+      if (endptr == eq + 1) break;
+      if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.18f, 0.35f);
+      else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.10f, 0.25f);
+      else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.12f, 0.22f);
+      else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.12f, 0.25f);
+      else if (klen == 2 && memcmp(p, "lx", 2) == 0) laser_x_offset = clampf(v, -0.18f, 0.05f);
+      else if (klen == 2 && memcmp(p, "ly", 2) == 0) laser_y_offset = clampf(v, -0.08f, 0.08f);
+      else if (klen == 7 && memcmp(p, "lds_lat", 7) == 0) lds_lat_offset_m = clampf(v, -0.08f, 0.08f);
+      else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, 0.0f, 120.0f);
+      else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
+      else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.15f);
+      else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
+      else if (klen == 7 && memcmp(p, "clean_v", 7) == 0) clean_max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
+      else if (klen == 6 && memcmp(p, "edge_v", 6) == 0) edge_max_lin_vel_cfg = clampf(v, 0.03f, 0.25f);
+      else if (klen == 5 && memcmp(p, "max_w", 5) == 0) max_ang_vel_cfg = clampf(v, 0.20f, 2.00f);
+      else if (klen == 7 && memcmp(p, "lds_min", 7) == 0) lds_min_mm = (uint16_t) clampf(v, 50.0f, 500.0f);
+      else if (klen == 7 && memcmp(p, "lds_max", 7) == 0) lds_max_mm = (uint16_t) clampf(v, 1500.0f, 15000.0f);
+      else if (klen == 7 && memcmp(p, "stop_mm", 7) == 0) stop_dist_mm = (int) clampf(v, 0.0f, 5.0f);
+      else if (klen == 9 && memcmp(p, "vac_rearm", 9) == 0) vac_rearm_rpm = (int) clampf(v, 0.0f, 5000.0f);
+      else if (klen == 11 && memcmp(p, "brush_rearm", 11) == 0) brush_rearm_rpm = (int) clampf(v, 0.0f, 2000.0f);
+      p = endptr;
+    }
+    emit_frame("#ACK GEOM2\x1A");
+    return;
+  }
   if (starts_with(line, "#GEOM ")) {
     float wb = 0.0f, dfx = 0.0f, dhw = 0.0f, drr = 0.0f, lx = 0.0f, wall0 = 0.0f;
     if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
@@ -100,7 +147,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       d_front_x = clampf(dfx, 0.10f, 0.25f);
       d_half_w = clampf(dhw, 0.12f, 0.22f);
       d_rear_r = clampf(drr, 0.12f, 0.25f);
-      laser_x_offset = clampf(lx, -0.15f, 0.05f);
+      laser_x_offset = clampf(lx, -0.18f, 0.05f);
       wall_sensor_zero_mm = clampf(wall0, 0.0f, 120.0f);
       emit_frame("#ACK GEOM\x1A");
     } else {
@@ -212,7 +259,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_last_prog_m = 0.0f;
       move_target_m = fabsf(dist_mm) * 0.001f;
       move_dir = (dist_mm >= 0.0f) ? 1.0f : -1.0f;
-      move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, MAX_LIN_VEL);
+      move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, max_lin_vel_cfg);
       ctrl_mode = MODE_MOVE;
       pending_stop_wheels = false;
       last_motion_ms = now;
@@ -349,6 +396,34 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     return;
   }
+  if (starts_with(line, "#SIDE_BRUSH ")) {
+    int pct = atoi(line.c_str() + 12);
+    last_motion_ms = esphome::millis();
+    if (pct <= 0) {
+      desired_side_brush_pct = 0;
+      queue_aux("SetMotor SideBrushDisable");
+    } else {
+      if (pct > 100) pct = 100;
+      desired_side_brush_pct = pct;
+      char cmd[48];
+      snprintf(cmd, sizeof(cmd), "SetMotor SideBrushPower %d", pct);
+      queue_aux("SetMotor SideBrushEnable");
+      queue_aux(cmd);
+      motors_active = true;
+    }
+    emit_frame("#ACK SIDE_BRUSH\x1A");
+    return;
+  }
+  if (line == "#CLEAR_ERR") {
+    last_motion_ms = esphome::millis();
+    if (bridge_gen == 2) {
+      queue_aux("GetErr clear");
+    } else {
+      queue_aux("SetUIError clearall");
+    }
+    emit_frame("#ACK CLEAR_ERR\x1A");
+    return;
+  }
   if (line == "#UART_RECOVER") {
     emit_frame("#ACK UART_RECOVER\x1A");
     trigger_uart_recovery(uart, "host_req");
@@ -393,7 +468,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     bool first = true;
     for (int deg = 0; deg < 360; ++deg) {
       uint16_t d = lds_tap_scan_dist_mm[deg];
-      if (d >= 160 && d <= 5050) {
+      if (d >= lds_min_mm && d <= lds_max_mm) {
         char pt[16];
         int plen = snprintf(pt, sizeof(pt), "%s%d:%u", first ? "" : ",", deg, (unsigned) d);
         if (plen > 0) {

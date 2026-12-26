@@ -1,0 +1,40 @@
+# Composable ESPHome overlay adding the onboard ROS 2 Nav2 TCP:9100 bridge
+# to unmodified gen3.yaml or gen2.yaml packages.
+
+substitutions:
+  lds_tap_pin: "-1"
+  bridge_gen: "3"
+  wifi_roam_enabled: "0"
+  nav2_uart_rx_buffer_size: "8192"
+
+esphome:
+  includes:
+    - comp/nav2_tcp_bridge.h
+  platformio_options:
+    build_flags:
+      - -DNAV2_LDS_TAP_RX_PIN=${lds_tap_pin}
+      - -DNAV2_BRIDGE_GEN=${bridge_gen}
+      - -DNAV2_WIFI_ROAM_ENABLED=${wifi_roam_enabled}
+  on_loop:
+    - lambda: |-
+        nav2_bridge::poll(id(uart_bus), id(g_nav2_bridge_enabled));
+
+globals:
+  - id: g_nav2_bridge_enabled
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+switch:
+  - platform: template
+    name: "Nav2 Bridge"
+    optimistic: true
+    id: switch_nav2_bridge
+    icon: "mdi:robot-industrial"
+    turn_on_action:
+      - lambda: 'id(g_nav2_bridge_enabled) = true;'
+    turn_off_action:
+      - lambda: |-
+          id(g_nav2_bridge_enabled) = false;
+          nav2_bridge::stop_bridge(id(uart_bus));
+    entity_category: "diagnostic"

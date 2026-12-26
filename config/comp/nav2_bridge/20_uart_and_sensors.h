@@ -18,6 +18,8 @@ inline void parse_motors(const std::string &payload) {
       vac_rpm = atoi(lp + 11);
     } else if (ll > 10 && strncmp(lp, "Brush_RPM,", 10) == 0) {
       brush_rpm = atoi(lp + 10);
+    } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
+      side_brush_rpm = atoi(lp + 14);
     }
     if (!nl) break;
     p = nl + 1;
@@ -486,6 +488,11 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       wall_sensor_mm = strtof(lp + 14, nullptr);
       wall_sensor_ms = now_ms;
+      cap_wall_sensor = true;
+    } else if (ll > 15 && strncmp(lp, "WallSensorInMM,", 15) == 0) {
+      wall_sensor_mm = strtof(lp + 15, nullptr);
+      wall_sensor_ms = now_ms;
+      cap_wall_sensor = true;
     }
     if (!nl) break;
     p = nl + 1;
@@ -503,14 +510,24 @@ inline void clear_lds_scan_cache() {
   lds_scan_fr_step_nofit = false;
 }
 
+inline bool is_pillar_blind_deg(int deg) {
+  for (int i = 0; i < 2; ++i) {
+    if (pillar_blind_hi[i] > pillar_blind_lo[i] &&
+        deg >= pillar_blind_lo[i] && deg <= pillar_blind_hi[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_oth) {
   clear_lds_scan_cache();
   float rw_px[64], rw_ry[64];
   int n_rw = 0;
   for (int deg = 0; deg < 360; deg += 2) {
-    if ((deg >= 248 && deg <= 258) || (deg >= 294 && deg <= 302)) continue;
+    if (is_pillar_blind_deg(deg)) continue;
     uint16_t dm = dist_mm[deg];
-    if (dm < 160 || dm > 5050) continue;
+    if (dm < lds_min_mm || dm > lds_max_mm) continue;
     float r = dm * 0.001f;
     float px_raw = r * lut_cos_deg[deg];
     float py_raw = r * lut_sin_deg[deg];
@@ -597,7 +614,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   int step_hits_nofit = 0;
   for (int deg = 0; deg < 360; deg += 2) {
     uint16_t dm = dist_mm[deg];
-    if (dm < 160 || dm > 5050) continue;
+    if (dm < lds_min_mm || dm > lds_max_mm) continue;
     float r = dm * 0.001f;
     float px_raw = r * lut_cos_deg[deg];
     float py_raw = r * lut_sin_deg[deg];
@@ -608,7 +625,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
                             ((-py_raw) >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px_raw) - 0.025f));
       if (!on_right_wall && px_raw < lds_scan_front_box_fit) lds_scan_front_box_fit = px_raw;
     }
-    if ((deg >= 248 && deg <= 258) || (deg >= 294 && deg <= 302)) continue;
+    if (is_pillar_blind_deg(deg)) continue;
     float u = lds_lat_offset_m / r;
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px = (px_raw + py_raw * u) * inv_s;
@@ -660,7 +677,7 @@ inline void ingest_lds_scan_360(
   for (int deg = 0; deg < 360; ++deg) {
     uint16_t dist = dist_mm[deg];
     lds_dist_mm[deg] = dist;
-    if (dist >= 160 && dist <= 5050) {
+    if (dist >= lds_min_mm && dist <= lds_max_mm) {
       float rm = dist * 0.001f;
       int bin = deg / 5;
       if (bin >= 0 && bin < 72 && rm < lds_ring[bin]) lds_ring[bin] = rm;
@@ -737,7 +754,7 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
           if (e3 && *e3 == ',') {
             char *e4 = nullptr;
             long err = strtol(e3 + 1, &e4, 10);
-            if (err == 0 && dist >= 160 && dist <= 5050) {
+            if (err == 0 && dist >= (long) lds_min_mm && dist <= (long) lds_max_mm) {
               tmp_dist[deg] = (uint16_t) dist;
             }
           }
@@ -841,9 +858,32 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
   if (auto_mode && !uart_recovering && !uart_dead && wait_state != WAIT_AUX &&
       (payload.find("TestMode must") != std::string::npos ||
        payload.find("test mode") != std::string::npos ||
-       payload.find("Not in TestMode") != std::string::npos ||
-       payload.find("Unknown Cmd") != std::string::npos)) {
+       payload.find("Not in TestMode") != std::string::npos)) {
     trigger_uart_recovery(uart, "testmode_lost");
+    return;
+  }
+
+  if (auto_mode && !uart_recovering && !uart_dead &&
+      (payload.find("Unknown Cmd") != std::string::npos ||
+       payload.find("Unrecognized") != std::string::npos)) {
+    if (wait_state == WAIT_ACCEL) {
+      cap_accel = false;
+      wait_state = WAIT_NONE;
+      uart_bad_resp_streak = 0;
+      emit_frame("#E CAP_DISABLED accel\x1A");
+      return;
+    }
+    if (wait_state == WAIT_ANALOG) {
+      cap_analog = false;
+      cap_wall_sensor = false;
+      wait_state = WAIT_NONE;
+      uart_bad_resp_streak = 0;
+      emit_frame("#E CAP_DISABLED analog\x1A");
+      return;
+    }
+    ESP_LOGW(TAG, "Optional UART cmd unsupported (wait=%d): %.60s", (int) wait_state, payload.c_str());
+    wait_state = WAIT_NONE;
+    uart_bad_resp_streak = 0;
     return;
   }
 

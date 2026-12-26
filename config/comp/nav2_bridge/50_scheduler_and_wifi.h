@@ -106,7 +106,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
 
   if (pending_stop_wheels) {
     pending_stop_wheels = false;
-    write_uart_line(uart, "SetMotor LWheelDist 1 RWheelDist 1 Speed 20");
+    write_wheel_stop(uart);
     wait_state = WAIT_SETMOTOR;
     wait_sent_ms = now_ms;
     return;
@@ -127,14 +127,14 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   }
 
   if (!wheel_drops && ext_pwr == 0 && (now_ms - clean_motor_rearm_ms >= 500)) {
-    if (desired_vac_pct > 0 && vac_rpm < 500) {
+    if (desired_vac_pct > 0 && vac_rpm < vac_rearm_rpm) {
       clean_motor_rearm_ms = now_ms;
       char vcmd[48];
       snprintf(vcmd, sizeof(vcmd), "SetMotor VacuumOn VacuumSpeed %d", desired_vac_pct);
       queue_aux(vcmd);
       return;
     }
-    if (desired_brush_rpm > 0 && brush_rpm < 200) {
+    if (desired_brush_rpm > 0 && brush_rpm < brush_rearm_rpm) {
       clean_motor_rearm_ms = now_ms;
       char bcmd[48];
       snprintf(bcmd, sizeof(bcmd), "SetMotor Brush RPM %d", desired_brush_rpm);
@@ -157,8 +157,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
              ? edge_analog_ms
              : ANALOG_IDLE_INTERVAL_MS);
   int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || motion_profile == PROFILE_EDGE) ? 1 : 2;
-  bool analog_due = (last_analog_ms == 0) ||
-                    (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period));
+  bool analog_due = cap_analog && ((last_analog_ms == 0) ||
+                    (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period)));
   if (analog_due) {
     last_analog_ms = now_ms;
     fast_cycles_since_analog = 0;
@@ -172,7 +172,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
                     (wheels_moving || fabsf(v_cmd) > 0.01f));
   bool tilt_nonzero = (fabsf(tilt_pitch_deg) > 0.0f || fabsf(tilt_roll_deg) > 0.0f);
   uint32_t accel_period = is_moving ? ACCEL_MOVING_INTERVAL_MS : 500u;
-  bool accel_due = (is_moving || tilt_nonzero) &&
+  bool accel_due = cap_accel && (is_moving || tilt_nonzero) &&
                    (last_accel_ms == 0 ||
                     (fast_cycles_since_accel >= 1 && (now_ms - last_accel_ms >= accel_period)));
   if (accel_due) {
@@ -311,6 +311,26 @@ inline void clear_pinned_bssid_and_reconnect() {
 }
 
 inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
+#if !NAV2_WIFI_ROAM_ENABLED
+  (void) uart;
+  uint32_t now_ms = esphome::millis();
+  wifi_ap_record_t ap_info {};
+  if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+    wifi_disconnected_since_ms = 0;
+    wifi_last_kick_ms = 0;
+    return;
+  }
+  if (wifi_disconnected_since_ms == 0) {
+    wifi_disconnected_since_ms = now_ms;
+    return;
+  }
+  if ((now_ms - wifi_disconnected_since_ms) >= WIFI_DISCONN_RECONNECT_MS &&
+      (wifi_last_kick_ms == 0 || (now_ms - wifi_last_kick_ms) >= 15000)) {
+    wifi_last_kick_ms = now_ms;
+    clear_pinned_bssid_and_reconnect();
+  }
+  return;
+#else
   auto *wf = esphome::wifi::global_wifi_component;
   if (!wf) {
     return;
@@ -384,7 +404,14 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     }
 
     char cur_ssid_buf[esphome::wifi::SSID_BUFFER_SIZE];
+#if defined(ESPHOME_VERSION_CODE) && ESPHOME_VERSION_CODE >= VERSION_CODE(2024, 1, 0)
     const char *cur_ssid = wf->wifi_ssid_to(std::span<char, esphome::wifi::SSID_BUFFER_SIZE>(cur_ssid_buf));
+#else
+    std::string cur_ssid_str = wf->get_sta().get_ssid();
+    strncpy(cur_ssid_buf, cur_ssid_str.c_str(), sizeof(cur_ssid_buf) - 1);
+    cur_ssid_buf[sizeof(cur_ssid_buf) - 1] = '\0';
+    const char *cur_ssid = cur_ssid_buf;
+#endif
     if (!cur_ssid || cur_ssid[0] == '\0') {
       return;
     }
@@ -517,7 +544,14 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   }
 
   char cur_ssid_buf[esphome::wifi::SSID_BUFFER_SIZE];
+#if defined(ESPHOME_VERSION_CODE) && ESPHOME_VERSION_CODE >= VERSION_CODE(2024, 1, 0)
   const char *cur_ssid = wf->wifi_ssid_to(std::span<char, esphome::wifi::SSID_BUFFER_SIZE>(cur_ssid_buf));
+#else
+  std::string cur_ssid_str = wf->get_sta().get_ssid();
+  strncpy(cur_ssid_buf, cur_ssid_str.c_str(), sizeof(cur_ssid_buf) - 1);
+  cur_ssid_buf[sizeof(cur_ssid_buf) - 1] = '\0';
+  const char *cur_ssid = cur_ssid_buf;
+#endif
   if (!cur_ssid || cur_ssid[0] == '\0') {
     wifi_roam_last_scan_ms = now_ms;
     return;
@@ -542,6 +576,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   } else {
     wifi_roam_last_scan_ms = now_ms;
   }
+#endif
 }
 
 inline void ensure_listener() {

@@ -8,7 +8,7 @@ import time
 from typing import Optional
 
 from web.config import (
-    LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML, _ha_get_state, _ha_press_button, calibrate_battery_pct,
+    LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML, _ha_entity_for, _ha_get_state, _ha_press_button, calibrate_battery_pct,
 )
 from web.mission_eco import reset_stationary_pause_state, stripe_goal_already_covered, update_eco_motors, update_stationary_pause_eco
 from web.mission_helpers_ops import (
@@ -318,14 +318,14 @@ class MissionHelpersMixin:
         return recharge_ready_eval(chg_s, charger_ma, fuel, target_pct, elapsed_s, _norm_state, _parse_nonneg_float, _recharge_min_wait_s, _recharge_min_done)
 
     def _poll_recharge_done(self, target_pct: float, elapsed_s: float) -> bool:
-        _ha_press_button("button.neato_vacuum_update_status")
+        _ha_press_button(_ha_entity_for("button", "update_status", "NEATO_ENTITY_UPDATE_BUTTON"))
         if any(self.cancel_ev.wait(timeout=1.0) for _ in range(3)):
             return False
-        raw_fuel = valid_fuel_percent(_parse_nonneg_float(_ha_get_state("sensor.neato_vacuum_fuel_percent")))
+        raw_fuel = valid_fuel_percent(_parse_nonneg_float(_ha_get_state(_ha_entity_for("sensor", "fuel_percent", "NEATO_ENTITY_FUEL_SENSOR"))))
         if raw_fuel is None:
             return False
-        charger_ma = _parse_nonneg_float(_ha_get_state("sensor.neato_vacuum_charger_mah"))
-        fuel, chg_s = calibrate_battery_pct(raw_fuel), _norm_state(_ha_get_state("binary_sensor.neato_vacuum_charging_active"))
+        charger_ma = _parse_nonneg_float(_ha_get_state(_ha_entity_for("sensor", "charger_mah", "NEATO_ENTITY_CHARGER_MA_SENSOR")))
+        fuel, chg_s = calibrate_battery_pct(raw_fuel), _norm_state(_ha_get_state(_ha_entity_for("binary_sensor", "charging_active", "NEATO_ENTITY_CHARGING_BINARY")))
         self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%, {recharge_chg_txt(charger_ma, chg_s)})...")
         return self._recharge_ready(chg_s, charger_ma, fuel, target_pct, elapsed_s)
 

@@ -10,7 +10,36 @@ import threading
 import time
 
 from ha_supervisor import supervisor_request
-from kinematics_calibrator import format_geom_command, load_kinematics
+from kinematics_calibrator import format_geom2_command, format_geom_command, load_kinematics
+
+
+_LEGACY_CAPS = {
+    "gen": 3, "proto": 1, "tap": False, "accel": True,
+    "analog": True, "wall": True, "side_brush": False, "roam": False,
+}
+
+
+def _apply_cap_token(caps: dict, tok: str):
+    if "=" not in tok:
+        return
+    k, v = tok.split("=", 1)
+    if k in ("gen", "proto"):
+        caps[k] = int(v)
+    elif k in ("tap", "accel", "analog", "wall", "side_brush", "roam"):
+        caps[k] = (v == "1")
+
+
+def _parse_caps_reply(reply: str):
+    if not reply or "#CAPS " not in reply:
+        return None
+    tail = reply.split("#CAPS ", 1)[1].strip()
+    caps = dict(_LEGACY_CAPS)
+    for tok in tail.split():
+        try:
+            _apply_cap_token(caps, tok)
+        except ValueError:
+            pass
+    return caps
 
 
 class EspTransportMixin:
@@ -20,13 +49,39 @@ class EspTransportMixin:
         svc = "turn_on" if turn_on else "turn_off"
         supervisor_request("POST", f"/core/api/services/switch/{svc}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
 
+    def _probe_bridge_caps(self) -> dict:
+        try:
+            reply = self._handshake_cmd("#CAPS", wait_s=0.6, expect="#CAPS")
+        except Exception:
+            reply = ""
+        parsed = _parse_caps_reply(reply)
+        self.bridge_caps = parsed if parsed is not None else dict(_LEGACY_CAPS)
+        if parsed is not None:
+            self.get_logger().info(f"Bridge #CAPS detected: {self.bridge_caps}")
+        else:
+            self.get_logger().info("Bridge #CAPS unsupported (legacy firmware); using Gen3 #GEOM defaults")
+        return self.bridge_caps
+
+    def _send_geom2_or_legacy(self, caps: dict):
+        if caps.get("proto", 1) >= 2:
+            cmd2 = format_geom2_command(
+                self.kinematics,
+                max_lin=float(getattr(self, "max_linear_vel", 0.24)),
+                max_ang=float(getattr(self, "max_angular_vel", 0.75)),
+                lds_min_m=float(getattr(self, "lds_min_range_m", 0.16)),
+                lds_max_m=float(getattr(self, "lds_max_range_m", 5.05)),
+            )
+            if "#ACK GEOM2" in self._handshake_cmd(cmd2, wait_s=1.0, expect="#ACK GEOM2"):
+                return
+        ack = self._handshake_cmd(format_geom_command(self.kinematics), wait_s=1.0, expect="#ACK GEOM")
+        if "#ACK GEOM" not in ack:
+            self.get_logger().warning(f"Bridge #GEOM skipped/unsupported: {ack!r}")
+
     def _send_geom_config(self):
         try:
             self.kinematics = load_kinematics()
             self.motion_tracker.wall_sensor_zero_mm = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
-            ack = self._handshake_cmd(format_geom_command(self.kinematics), wait_s=1.0, expect="#ACK GEOM")
-            if "#ACK GEOM" not in ack:
-                self.get_logger().warning(f"Bridge #GEOM skipped/unsupported: {ack!r}")
+            self._send_geom2_or_legacy(self._probe_bridge_caps())
         except Exception as exc:
             self.get_logger().warning(f"Bridge #GEOM send failed: {exc}")
 
@@ -318,10 +373,12 @@ class EspTransportMixin:
         self.uart_recoveries += 1
         self.set_motion_profile(saved_profile)
         if saved_vac:
-            self._send_line("#VAC 65")
+            vac_pct = self._vac_cmd_pct() if hasattr(self, "_vac_cmd_pct") else 65
+            self._send_line(f"#VAC {vac_pct}")
             self.vacuum_on = True
         if saved_brush:
-            self._send_line("#BRUSH 1200")
+            brush_rpm = self._brush_cmd_rpm() if hasattr(self, "_brush_cmd_rpm") else 1200
+            self._send_line(f"#BRUSH {brush_rpm}")
             self.brush_on = True
         self._wait_fresh_scan(timeout=4.0)
         self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])

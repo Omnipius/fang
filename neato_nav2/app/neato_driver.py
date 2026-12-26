@@ -108,10 +108,19 @@ class NeatoDriver(
         self.get_logger().info(f"Neato async driver ready. Target ESP32 bridge {self.robot_host}:{self.robot_port}")
 
     def _init_params(self):
-        self.robot_host = os.environ.get("NEATO_HOST", "neato-vacuum.local")
+        self.robot_host = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
         self.robot_port = int(os.environ.get("NEATO_PORT", "9100"))
         self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
-        self.bridge_switch_entity = os.environ.get("NEATO_BRIDGE_SWITCH", "switch.neato_vacuum_nav2_bridge").strip()
+        raw_sw = os.environ.get("NEATO_BRIDGE_SWITCH")
+        self.bridge_switch_entity = ("switch.neato_vacuum_nav2_bridge" if raw_sw is None else raw_sw).strip()
+        self.max_linear_vel = max(0.05, min(0.50, float(os.environ.get("NEATO_MAX_LIN", "0.22"))))
+        self.max_angular_vel = max(0.20, min(2.00, float(os.environ.get("NEATO_MAX_ANG", "0.75"))))
+        self.lds_min_range_m = max(0.05, min(0.50, float(os.environ.get("NEATO_LDS_MIN_RANGE_M", "0.16"))))
+        self.lds_max_range_m = max(1.5, min(15.0, float(os.environ.get("NEATO_LDS_MAX_RANGE_M", "5.05"))))
+        self.suction_preset = os.environ.get("NEATO_SUCTION_PRESET", "normal").strip().lower() or "normal"
+        self.side_brush_enabled = os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+        self.bridge_caps = {"gen": 3, "proto": 1, "tap": False, "accel": True, "analog": True, "wall": True, "side_brush": False, "roam": False}
+        self.side_brush_on = False
         self.dock_wall_target = float(os.environ.get("NEATO_DOCK_WALL_TARGET_M", "0.0"))
         self.dock_wall_yaw_ref = float(os.environ.get("NEATO_DOCK_WALL_YAW_REF", "0.0"))
         self.dock_rear_angle_deg = float(os.environ.get("NEATO_DOCK_REAR_ANGLE_DEG", "180.0"))
@@ -202,6 +211,8 @@ class NeatoDriver(
             ("/neato/stop", self.srv_stop), ("/neato/vacuum_on", self.srv_vacuum_on),
             ("/neato/vacuum_off", self.srv_vacuum_off), ("/neato/brush_on", self.srv_brush_on),
             ("/neato/brush_off", self.srv_brush_off),
+            ("/neato/side_brush_on", self.srv_side_brush_on),
+            ("/neato/side_brush_off", self.srv_side_brush_off),
         ):
             self.create_service(Trigger, path, cb, callback_group=self.cb_group)
 

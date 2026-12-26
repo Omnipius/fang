@@ -15,12 +15,69 @@ def coerce_float(val, default_val):
         return default_val
 
 
+def _coerce_blind_pair(pair):
+    if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+        return None
+    try:
+        return [int(pair[0]), int(pair[1])]
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_blind_pairs(val) -> list:
+    return [p for item in val if (p := _coerce_blind_pair(item)) is not None]
+
+
+def _coerce_list(val, default_val):
+    if not isinstance(val, (list, tuple)):
+        return [list(p) for p in default_val]
+    clean = _clean_blind_pairs(val)
+    return clean if clean else [list(p) for p in default_val]
+
+
 def coerce_value(val, default_val):
     if isinstance(default_val, bool):
         return bool(val)
     if isinstance(default_val, float):
         return coerce_float(val, default_val)
+    if isinstance(default_val, list):
+        return _coerce_list(val, default_val)
     return str(val) if isinstance(default_val, str) else default_val
+
+
+def apply_wheel_base_env(out: dict):
+    raw = os.environ.get("NEATO_WHEEL_BASE", "").strip()
+    if not raw:
+        return
+    try:
+        wb = float(raw)
+    except ValueError:
+        return
+    if 0.15 <= wb <= 0.45:
+        out["wheel_base_m"] = wb
+
+
+def format_geom2_fields(nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float) -> str:
+    cw = 1 if nk.get("lds_is_cw") else 0
+    return (
+        f"#GEOM2 wb={nk['wheel_base_m']:.4f} dfx={nk['d_front_x']:.4f} "
+        f"dhw={nk['d_half_w']:.4f} drr={nk['d_rear_r']:.4f} "
+        f"lx={nk['laser_x_offset']:.4f} ly={nk['laser_y_offset']:.4f} "
+        f"lds_lat={nk.get('lds_lat_offset_m', 0.0135):.4f} "
+        f"wall0={nk['wall_sensor_zero_mm']:.2f} cw={cw} "
+        f"corner_r={nk.get('corner_r', 0.018):.4f} "
+        f"max_v={float(max_lin):.3f} max_w={float(max_ang):.3f} "
+        f"lds_min={int(round(float(lds_min_m) * 1000.0))} "
+        f"lds_max={int(round(float(lds_max_m) * 1000.0))}"
+    )
+
+
+def angle_in_blind_sectors(deg: int, sectors) -> bool:
+    dd = deg % 360
+    for pair in sectors or ((248, 258), (294, 302)):
+        if len(pair) >= 2 and int(pair[0]) <= dd <= int(pair[1]):
+            return True
+    return False
 
 
 def try_load_json_file(candidate: str):

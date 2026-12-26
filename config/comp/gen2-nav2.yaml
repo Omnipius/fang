@@ -1,0 +1,17 @@
+# Thin composable wrapper extending config/comp/gen2.yaml with the Nav2 TCP:9100 bridge.
+# Targets Neato Botvac Gen2 (70/75/80/85/D80/D85) with smaller UART RX buffer defaults.
+
+substitutions:
+  bridge_gen: "2"
+  nav2_uart_rx_buffer_size: "4096"
+
+packages:
+  base: !include gen2.yaml
+  bridge: !include nav2_bridge.yaml
+
+uart:
+  - id: !extend uart_bus
+    rx_buffer_size: ${nav2_uart_rx_buffer_size}
+    debug:
+      after:
+        timeout: 2s

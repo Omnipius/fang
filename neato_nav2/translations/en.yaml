@@ -1,0 +1,70 @@
+configuration:
+  robot_host:
+    name: Robot Host
+    description: IP address or mDNS hostname of the ESPHome Neato bridge device.
+  robot_port:
+    name: Robot TCP Port
+    description: TCP port exposed by nav2_tcp_bridge.h (default 9100).
+  bridge_switch_entity:
+    name: Nav2 Bridge Switch Entity
+    description: Home Assistant switch entity toggled on Engage/Disengage; also used to derive companion sensor/button entity IDs.
+  robot_name:
+    name: Robot Name
+    description: Friendly display name shown in the Web UI and Home Assistant MQTT Discovery.
+  mqtt_prefix:
+    name: MQTT Prefix
+    description: Topic and entity ID prefix used for Home Assistant MQTT Discovery.
+  wheel_base_m:
+    name: Wheelbase (m)
+    description: Distance between the drive wheel contact patches in meters (used when no saved kinematics.json exists).
+  max_linear_vel:
+    name: Max Linear Velocity (m/s)
+    description: Maximum forward/reverse linear speed cap enforced by the driver and bridge.
+  max_angular_vel:
+    name: Max Angular Velocity (rad/s)
+    description: Maximum rotational speed cap enforced by the driver and bridge.
+  dock_wall_target_m:
+    name: Dock Side Wall Distance (m)
+    description: Optional right-hand reference wall distance for corner docking alignment (0.0 for open-wall docks).
+  dock_wall_yaw_ref_rad:
+    name: Dock Side Wall Angle (rad)
+    description: Expected heading angle of the right-hand reference wall when dock_wall_target_m > 0.
+  dock_rear_angle_deg:
+    name: Dock Rear LIDAR Angle (deg)
+    description: LIDAR beam angle facing the dock back wall (typically 180.0).
+  dock_staging_x:
+    name: Dock Staging X (m)
+    description: Map X coordinate directly in front of the dock where docking approaches begin.
+  dock_staging_y:
+    name: Dock Staging Y (m)
+    description: Map Y coordinate directly in front of the dock where docking approaches begin.
+  dock_staging_yaw:
+    name: Dock Staging Yaw (rad)
+    description: Map heading angle at the staging pose facing away from the dock.
+  battery_profile:
+    name: Battery Profile
+    description: Discharge curve used to map raw FuelPercent to usable 0-100% battery.
+  battery_empty_raw_pct:
+    name: Battery Empty Raw (%)
+    description: Raw FuelPercent treated as 0% when using the custom profile or overriding default bounds.
+  battery_full_raw_pct:
+    name: Battery Full Raw (%)
+    description: Raw FuelPercent treated as 100% when using the custom profile or overriding default bounds.
+  battery_charge_done_ma:
+    name: Charge Complete Threshold (mA)
+    description: Maximum instantaneous charger current considered fully charged before auto-resuming a paused clean.
+  suction_preset:
+    name: Suction Preset
+    description: Default vacuum suction and main brush RPM preset (eco, normal, or turbo).
+  side_brush_enabled:
+    name: Enable Side Brush
+    description: Turn the side brush motor on alongside the main brush when supported by the ESP32 bridge.
+  brush_stall_rpm:
+    name: Brush Stall Threshold (RPM)
+    description: Sustained main brush RPM below this value triggers entanglement back-off and brush pause.
+  lds_min_range_m:
+    name: LIDAR Min Range (m)
+    description: Minimum valid LIDAR range accepted by the bridge, driver, and Nav2 costmap.
+  lds_max_range_m:
+    name: LIDAR Max Range (m)
+    description: Maximum valid LIDAR range accepted by the bridge, driver, and Nav2 costmap.

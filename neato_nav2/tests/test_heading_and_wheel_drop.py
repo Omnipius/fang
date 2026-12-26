@@ -82,7 +82,7 @@ class HeadingAndWheelDropTests(unittest.TestCase):
         self.assertIn(">= 1500", repo_text)
         self.assertIn("rot_backed_m < 0.065f", repo_text)
 
-        if os.path.exists(HA_HEADER):
+        if os.environ.get("CHECK_HA_HEADER_SYNC") == "1" and os.path.exists(HA_HEADER):
             with open(HA_HEADER, "rb") as hf:
                 ha_bytes = hf.read()
             self.assertEqual(

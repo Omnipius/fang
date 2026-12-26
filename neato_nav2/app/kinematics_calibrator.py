@@ -11,8 +11,10 @@ import time
 
 from ha_supervisor import supervisor_request
 from kinematics_calibrator_helpers import (
+    apply_wheel_base_env,
     coerce_value,
     drain_socket_once,
+    format_geom2_fields,
     lds_tuple_valid,
     mirror_json_atomic,
     parse_kv_entry,
@@ -44,6 +46,7 @@ __all__ = [
     "save_kinematics",
     "reset_kinematics",
     "format_geom_command",
+    "format_geom2_command",
     "format_cpp_snippet",
     "analyze_right_wall",
     "analyze_front_wall",
@@ -68,6 +71,9 @@ DEFAULT_KINEMATICS = {
     "d_rear_r": 0.1836,
     "laser_x_offset": -0.0929,
     "laser_y_offset": -0.0007,
+    "lds_lat_offset_m": 0.0135,
+    "corner_r": 0.018,
+    "blind_sectors_deg": [[248, 258], [294, 302]],
     "wall_sensor_zero_mm": 0.0,
     "imu_pitch_zero_deg": 0.0,
     "imu_roll_zero_deg": 0.0,
@@ -107,10 +113,14 @@ def _normalize_kinematics(raw: dict | None) -> dict:
 
 
 def load_kinematics(path: str = KINEMATICS_PATH) -> dict:
-    """Load persisted robot kinematics JSON, falling back to Botvac D3 defaults."""
+    """Load persisted robot kinematics JSON, falling back to Botvac D3 defaults & NEATO_WHEEL_BASE."""
     loaded = (try_load_json_file(c) for c in (path, MIRROR_KINEMATICS_PATH))
     hit = next((d for d in loaded if d is not None), None)
-    return _normalize_kinematics(hit) if hit is not None else dict(DEFAULT_KINEMATICS)
+    if hit is not None:
+        return _normalize_kinematics(hit)
+    out = dict(DEFAULT_KINEMATICS)
+    apply_wheel_base_env(out)
+    return out
 
 
 def save_kinematics(data: dict, path: str = KINEMATICS_PATH, mirror_path: str = MIRROR_KINEMATICS_PATH) -> dict:
@@ -139,6 +149,17 @@ def format_geom_command(k: dict) -> str:
         f"{nk['d_half_w']:.4f} {nk['d_rear_r']:.4f} "
         f"{nk['laser_x_offset']:.4f} {nk['wall_sensor_zero_mm']:.2f}"
     )
+
+
+def format_geom2_command(
+    k: dict,
+    max_lin: float = 0.24,
+    max_ang: float = 0.75,
+    lds_min_m: float = 0.16,
+    lds_max_m: float = 5.05,
+) -> str:
+    """Build extended #GEOM2 key=value command for proto>=2 bridges."""
+    return format_geom2_fields(_normalize_kinematics(k), max_lin, max_ang, lds_min_m, lds_max_m)
 
 
 def format_cpp_snippet(k: dict) -> str:

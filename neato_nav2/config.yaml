@@ -33,22 +33,36 @@ options:
   dock_staging_x: 0.48
   dock_staging_y: 0.0
   dock_staging_yaw: 0.0
+  battery_profile: "neato_d3_liion_degraded"
   battery_empty_raw_pct: 40.0
   battery_full_raw_pct: 100.0
+  battery_charge_done_ma: 300.0
+  suction_preset: "normal"
+  side_brush_enabled: false
+  brush_stall_rpm: 450
+  lds_min_range_m: 0.16
+  lds_max_range_m: 5.05
 schema:
   robot_host: str
-  robot_port: int
+  robot_port: "int(1,65535)"
   bridge_switch_entity: "str?"
   robot_name: str
   mqtt_prefix: str
-  wheel_base_m: float
-  max_linear_vel: float
-  max_angular_vel: float
-  dock_wall_target_m: float
-  dock_wall_yaw_ref_rad: float
-  dock_rear_angle_deg: float
-  dock_staging_x: float
-  dock_staging_y: float
-  dock_staging_yaw: float
-  battery_empty_raw_pct: float
-  battery_full_raw_pct: float
+  wheel_base_m: "float(0.15,0.45)"
+  max_linear_vel: "float(0.05,0.50)"
+  max_angular_vel: "float(0.20,2.00)"
+  dock_wall_target_m: "float(0.0,1.5)"
+  dock_wall_yaw_ref_rad: "float(-3.15,3.15)"
+  dock_rear_angle_deg: "float(0.0,360.0)"
+  dock_staging_x: "float(-1.5,1.5)"
+  dock_staging_y: "float(-1.5,1.5)"
+  dock_staging_yaw: "float(-3.15,3.15)"
+  battery_profile: "list(neato_d3_liion_degraded|liion_standard|nimh_gen2|custom)"
+  battery_empty_raw_pct: "float(0.0,90.0)"
+  battery_full_raw_pct: "float(10.0,100.0)"
+  battery_charge_done_ma: "float(10.0,1500.0)"
+  suction_preset: "list(eco|normal|turbo)"
+  side_brush_enabled: bool
+  brush_stall_rpm: "int(50,1500)"
+  lds_min_range_m: "float(0.05,0.50)"
+  lds_max_range_m: "float(1.5,15.0)"

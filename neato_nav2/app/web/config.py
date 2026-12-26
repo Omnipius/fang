@@ -59,10 +59,18 @@ def _bridge_entity_prefix():
     return BRIDGE_SWITCH[len("switch."):-len("_nav2_bridge")]
 
 
+def _ha_entity_for(domain: str, suffix: str, env_override: str = "") -> str:
+    """Derive a companion HA entity ID from BRIDGE_SWITCH, with optional env override."""
+    override = os.environ.get(env_override, "").strip() if env_override else ""
+    if override:
+        return override
+    prefix = _bridge_entity_prefix() or "neato_vacuum"
+    return f"{domain}.{prefix}_{suffix}"
+
+
 def _ha_button_for(suffix: str) -> str:
     """Derive a Neato ESPHome button entity ID from BRIDGE_SWITCH (defaults to neato_vacuum)."""
-    prefix = _bridge_entity_prefix()
-    return f"button.{prefix}_{suffix}" if prefix else f"button.neato_vacuum_{suffix}"
+    return _ha_entity_for("button", suffix)
 
 
 def _ha_press_button(entity_id: str) -> bool:

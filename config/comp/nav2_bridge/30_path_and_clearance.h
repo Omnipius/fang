@@ -83,18 +83,18 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
   float rear_cx = -(d_rear_r - d_half_w);
   if (rear_cx > 0.0f) rear_cx = 0.0f;
   if (lx >= rear_cx) {
-    constexpr float CORNER_R = 0.018f;
-    float fx_in = fx - CORNER_R;
-    float hw_in = half_w_eff - CORNER_R;
+    float cr = clampf(corner_r, 0.0f, fminf(fx, half_w_eff) * 0.95f);
+    float fx_in = fx - cr;
+    float hw_in = half_w_eff - cr;
     float ay = fabsf(ly);
     float dx = lx - fx_in;
     float dy = ay - hw_in;
     if (dx <= 0.0f && dy <= 0.0f) {
-      return fmaxf(dx, dy) - CORNER_R;
+      return fmaxf(dx, dy) - cr;
     }
     float ox = fmaxf(0.0f, dx);
     float oy = fmaxf(0.0f, dy);
-    return sqrtf(ox * ox + oy * oy) - CORNER_R;
+    return sqrtf(ox * ox + oy * oy) - cr;
   }
   float rx = lx - rear_cx;
   return sqrtf(rx * rx + ly * ly) - half_w_eff;

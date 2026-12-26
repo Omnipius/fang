@@ -10,8 +10,7 @@ captive_portal:
 
 wifi:
   ap:
-    ssid: "neato-brainslug"
-    password: "make-it-suck-again"
+    ssid: "${name}-fallback"
 
 ota:
   - platform: esphome
@@ -199,13 +198,33 @@ globals:
 
 
 interval:
-  - interval: ${infointerval}
+  - id: interval_info
+    interval: ${infointerval}
     then:
-      - uart.write: "GetErr \n"
-      - uart.write: "GetState \n"
-  - interval: ${chargerinterval}
-    then: 
-      - uart.write: "GetCharger \n"
+      - if:
+          condition:
+            lambda: |-
+              #ifdef NAV2_BRIDGE_GEN
+              return !id(g_nav2_bridge_enabled);
+              #else
+              return true;
+              #endif
+          then:
+            - uart.write: "GetErr \n"
+            - uart.write: "GetState \n"
+  - id: interval_charger
+    interval: ${chargerinterval}
+    then:
+      - if:
+          condition:
+            lambda: |-
+              #ifdef NAV2_BRIDGE_GEN
+              return !id(g_nav2_bridge_enabled);
+              #else
+              return true;
+              #endif
+          then:
+            - uart.write: "GetCharger \n"
 
 
 uart:
@@ -222,6 +241,14 @@ uart:
       delimiter: "\x1A"
     sequence:
       - lambda: !lambda |-
+          #ifdef NAV2_BRIDGE_GEN
+          if (id(g_nav2_bridge_enabled)) {
+            std::string str(bytes.begin(), bytes.end());
+            nav2_bridge::on_uart_rx(id(uart_bus), str);
+            return;
+          }
+          #endif
+
           UARTDebug::log_string(direction, bytes);
 
           // convert bytes -> std::string
@@ -783,18 +810,18 @@ text_sensor:
     on_value: 
       then:
         - lambda: !lambda |-
-            // Get the mac address, abort  if the serial is malformed
+            // Get the mac address, warn and skip SKey derivation if serial is malformed
             size_t comma_pos = x.find(',');
             if (comma_pos == std::string::npos) {
-              ESP_LOGE("config", "Serial invalid (no comma): %s", x.c_str());
-              abort();
+              ESP_LOGW("config", "Serial invalid (no comma): %s", x.c_str());
+              return;
             }
 
             std::string mac = x.substr(comma_pos + 1, 12);
 
             if (mac.length() != 12) {
-              ESP_LOGE("config", "Invalid MAC length (%d): %s", mac.length(), mac.c_str());
-              abort();
+              ESP_LOGW("config", "Invalid MAC length (%d): %s", (int) mac.length(), mac.c_str());
+              return;
             }
 
             // Calculate based on mac

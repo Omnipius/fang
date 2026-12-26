@@ -3,6 +3,7 @@
 """Brush-Off zone suppression (vacuum & navigation stay ON) and brush entanglement guard."""
 
 import math
+import os
 import time
 
 
@@ -139,7 +140,8 @@ class BrushGuard:
     COOLDOWN_DIST_M = 0.45
     LATCH_WINDOW_S = 90.0
 
-    def __init__(self):
+    def __init__(self, stall_rpm: int = None):
+        self.stall_rpm_limit = int(os.environ.get("NEATO_BRUSH_STALL_RPM", str(self.STALL_RPM))) if stall_rpm is None else int(stall_rpm)
         self.reset()
 
     def reset(self):
@@ -275,7 +277,7 @@ class BrushGuard:
         if not self._stall_check_eligible(runner, s, brush_enabled, t):
             self.low_rpm_since = 0.0
             return False
-        low, b_rpm = self._rpm_indicates_stall(s, vacuum_enabled, self.STALL_RPM)
+        low, b_rpm = self._rpm_indicates_stall(s, vacuum_enabled, self.stall_rpm_limit)
         if not low:
             self.low_rpm_since = 0.0
             return False

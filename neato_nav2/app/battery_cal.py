@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
-"""Single source of truth for Neato battery calibration (piecewise cliff-safe curve)."""
+"""Single source of truth for Neato battery calibration profiles."""
 
 import math
 import os
@@ -8,6 +8,9 @@ from typing import Optional
 
 BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "40.0"))
 BATT_FULL_RAW_PCT = float(os.environ.get("NEATO_BATT_FULL_RAW_PCT", "100.0"))
+BATT_PROFILE = os.environ.get("NEATO_BATT_PROFILE", "neato_d3_liion_degraded").strip().lower() or "neato_d3_liion_degraded"
+BATT_CHARGE_DONE_MA = float(os.environ.get("NEATO_BATT_CHARGE_DONE_MA", "300.0"))
+
 _BATT_RAW_CURVE = (
     (40.0, 0.0),
     (55.0, 14.0),
@@ -16,6 +19,24 @@ _BATT_RAW_CURVE = (
     (85.0, 72.0),
     (100.0, 100.0),
 )
+
+BATTERY_PROFILES = {
+    "neato_d3_liion_degraded": _BATT_RAW_CURVE,
+    "liion_standard": (
+        (10.0, 0.0),
+        (20.0, 12.0),
+        (50.0, 48.0),
+        (80.0, 82.0),
+        (100.0, 100.0),
+    ),
+    "nimh_gen2": (
+        (15.0, 0.0),
+        (30.0, 18.0),
+        (55.0, 50.0),
+        (80.0, 80.0),
+        (100.0, 100.0),
+    ),
+}
 
 
 def _interp_seg(x: float, pts: tuple) -> float:
@@ -41,18 +62,45 @@ def _is_default_battery_range(eff_empty: float, eff_full: float) -> bool:
     return math.isclose(eff_empty, 40.0, abs_tol=1e-9) and math.isclose(eff_full, 100.0, abs_tol=1e-9)
 
 
+def _selected_curve(profile_name: str, eff_empty: float, eff_full: float):
+    if profile_name == "custom" or profile_name not in BATTERY_PROFILES:
+        return None
+    if profile_name == "neato_d3_liion_degraded" and not _is_default_battery_range(eff_empty, eff_full):
+        return None
+    return BATTERY_PROFILES[profile_name]
+
+
+def _linear_battery_pct(raw: float, eff_empty: float, eff_full: float) -> float:
+    span = max(1.0, eff_full - eff_empty)
+    return round(max(0.0, min(100.0, ((raw - eff_empty) / span) * 100.0)), 1)
+
+
+def _resolve_profile(profile: Optional[str]) -> str:
+    return (BATT_PROFILE if profile is None else str(profile)).strip().lower()
+
+
+def _resolve_batt_bounds(empty_raw: Optional[float], full_raw: Optional[float]) -> tuple:
+    eff_empty = BATT_EMPTY_RAW_PCT if empty_raw is None else float(empty_raw)
+    eff_full = BATT_FULL_RAW_PCT if full_raw is None else float(full_raw)
+    return eff_empty, eff_full
+
+
+def _eval_battery_pct(raw: float, eff_empty: float, eff_full: float, prof: str) -> float:
+    curve = _selected_curve(prof, eff_empty, eff_full)
+    if curve is not None:
+        return round(max(0.0, min(100.0, _interp_curve(raw, curve))), 1)
+    return _linear_battery_pct(raw, eff_empty, eff_full)
+
+
 def calibrate_battery_pct(
     raw_pct: float,
     empty_raw: Optional[float] = None,
     full_raw: Optional[float] = None,
+    profile: Optional[str] = None,
 ) -> float:
-    """Rescale raw Neato FuelPercent to 0-100% using piecewise cliff-safe curve or custom bounds."""
+    """Rescale raw Neato FuelPercent to 0-100% using the selected profile curve or linear bounds."""
     raw = float(raw_pct)
-    eff_empty = BATT_EMPTY_RAW_PCT if empty_raw is None else float(empty_raw)
-    eff_full = BATT_FULL_RAW_PCT if full_raw is None else float(full_raw)
+    eff_empty, eff_full = _resolve_batt_bounds(empty_raw, full_raw)
     if not _battery_inputs_finite(raw, eff_empty, eff_full):
         return 0.0
-    if _is_default_battery_range(eff_empty, eff_full):
-        return round(max(0.0, min(100.0, _interp_curve(raw, _BATT_RAW_CURVE))), 1)
-    span = max(1.0, eff_full - eff_empty)
-    return round(max(0.0, min(100.0, ((raw - eff_empty) / span) * 100.0)), 1)
+    return _eval_battery_pct(raw, eff_empty, eff_full, _resolve_profile(profile))

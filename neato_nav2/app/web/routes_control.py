@@ -197,6 +197,12 @@ def clear_all_errors(mgr, mission) -> dict:
     return mgr.clear_error()
 
 
+async def _h_suction_preset(request):
+    from web.routes_control_helpers import _ctx, read_json_dict
+    preset = str((await read_json_dict(request)).get("preset", "normal"))
+    return await _json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/suction_preset", {"preset": preset}, 10.0)
+
+
 def _register_calib_routes(app):
     app.router.add_post("/api/calibration/step", h_calib_step)
     app.router.add_post("/api/calibration/apply", h_calib_apply)
@@ -215,8 +221,9 @@ def _register_motor_and_diag_routes(app):
     app.router.add_post("/api/undock", h_undock)
     app.router.add_post("/api/dock", h_dock)
     app.router.add_post("/api/uart_recover", h_uart_recover)
-    for path in ("vacuum_on", "vacuum_off", "brush_on", "brush_off"):
+    for path in ("vacuum_on", "vacuum_off", "brush_on", "brush_off", "side_brush_on", "side_brush_off"):
         app.router.add_post(f"/api/{path}", make_driver_post_handler(path))
+    app.router.add_post("/api/suction_preset", _h_suction_preset)
     app.router.add_get("/api/diagnostics", h_diag)
     app.router.add_get("/api/diagnostics/runs/{id}", h_diag_run)
     app.router.add_post("/api/error/clear", h_error_clear)

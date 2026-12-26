@@ -113,9 +113,9 @@ inline CtrlMode ctrl_mode = MODE_IDLE;
 inline MotionProfile motion_profile = PROFILE_TRANSIT;
 
 inline float profile_max_lin_vel() {
-  if (motion_profile == PROFILE_EDGE) return EDGE_MAX_LIN_VEL;
-  if (motion_profile == PROFILE_CLEAN) return CLEAN_MAX_LIN_VEL;
-  return MAX_LIN_VEL;
+  if (motion_profile == PROFILE_EDGE) return edge_max_lin_vel_cfg;
+  if (motion_profile == PROFILE_CLEAN) return clean_max_lin_vel_cfg;
+  return max_lin_vel_cfg;
 }
 inline UartWait wait_state = WAIT_NONE;
 inline uint32_t wait_sent_ms = 0;
@@ -328,8 +328,41 @@ inline int lds_scan_fr_intrude_nofit = 0;
 inline bool lds_scan_fr_step_fit = false;
 inline bool lds_scan_fr_step_nofit = false;
 
-// Passive hardware UART tap on Neato LDS TX (Seeed XIAO ESP32-C6 D3 / GPIO21 @ 115200 8N1)
-static constexpr gpio_num_t LDS_TAP_RX_PIN = GPIO_NUM_21;
+// Passive hardware UART tap on Neato LDS TX (opt-in via NAV2_LDS_TAP_RX_PIN; default -1 disabled)
+#ifndef NAV2_LDS_TAP_RX_PIN
+#define NAV2_LDS_TAP_RX_PIN (-1)
+#endif
+#ifndef NAV2_BRIDGE_GEN
+#define NAV2_BRIDGE_GEN 3
+#endif
+#ifndef NAV2_WIFI_ROAM_ENABLED
+#define NAV2_WIFI_ROAM_ENABLED 0
+#endif
+#ifndef NAV2_STOP_DIST_MM
+#define NAV2_STOP_DIST_MM ((NAV2_BRIDGE_GEN == 2) ? 0 : 1)
+#endif
+inline int lds_tap_rx_pin = NAV2_LDS_TAP_RX_PIN;
+inline int bridge_gen = NAV2_BRIDGE_GEN;
+inline int stop_dist_mm = NAV2_STOP_DIST_MM;
+inline bool cap_accel = true;
+inline bool cap_analog = true;
+inline bool cap_wall_sensor = true;
+inline bool cap_side_brush = true;
+inline float laser_y_offset = -0.0007f;
+inline bool lds_is_cw = false;
+inline float corner_r = 0.018f;
+inline float max_lin_vel_cfg = MAX_LIN_VEL;
+inline float clean_max_lin_vel_cfg = CLEAN_MAX_LIN_VEL;
+inline float edge_max_lin_vel_cfg = EDGE_MAX_LIN_VEL;
+inline float max_ang_vel_cfg = MAX_ANG_VEL;
+inline uint16_t lds_min_mm = 160;
+inline uint16_t lds_max_mm = 5050;
+inline int desired_side_brush_pct = 0;
+inline int side_brush_rpm = 0;
+inline int vac_rearm_rpm = 500;
+inline int brush_rearm_rpm = 200;
+inline int pillar_blind_lo[2] = {248, 294};
+inline int pillar_blind_hi[2] = {258, 302};
 static constexpr int LDS_TAP_BAUD = 115200;
 inline uart_port_t lds_tap_port = UART_NUM_MAX;
 inline bool lds_tap_init_tried = false;

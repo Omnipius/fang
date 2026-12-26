@@ -33,8 +33,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       v_t = 0.0f;
       w_t = 0.0f;
     } else {
-      v_t = clampf(vel_target_v, -MAX_LIN_VEL, MAX_LIN_VEL);
-      w_t = clampf(vel_target_w, -MAX_ANG_VEL, MAX_ANG_VEL);
+      v_t = clampf(vel_target_v, -max_lin_vel_cfg, max_lin_vel_cfg);
+      w_t = clampf(vel_target_w, -max_ang_vel_cfg, max_ang_vel_cfg);
     }
   } else if (ctrl_mode == MODE_MOVE) {
     float traveled = hypotf(odom_x - move_start_ox, odom_y - move_start_oy);

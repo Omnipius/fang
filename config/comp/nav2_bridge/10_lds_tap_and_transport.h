@@ -17,14 +17,23 @@ inline void init_lds_tap_uart() {
   if (lds_tap_init_tried) return;
   lds_tap_init_tried = true;
 
+  if (lds_tap_rx_pin < 0) {
+    lds_tap_init_err = 0;
+    lds_tap_port = UART_NUM_MAX;
+    ESP_LOGI(TAG, "LDS tap disabled (lds_tap_rx_pin=%d); using CLI GetLDSScan", lds_tap_rx_pin);
+    return;
+  }
+
   uart_port_t port = UART_NUM_MAX;
   if (!uart_is_driver_installed(UART_NUM_1)) {
     port = UART_NUM_1;
-  } else if (!uart_is_driver_installed(UART_NUM_0)) {
-    port = UART_NUM_0;
+#if defined(SOC_UART_HP_NUM) && SOC_UART_HP_NUM > 2
+  } else if (!uart_is_driver_installed(UART_NUM_2)) {
+    port = UART_NUM_2;
+#endif
   } else {
     lds_tap_init_err = -1;
-    ESP_LOGW(TAG, "No free HP UART for LDS tap");
+    ESP_LOGW(TAG, "No free HP UART for LDS tap (refusing to hijack UART0)");
     return;
   }
 
@@ -50,24 +59,25 @@ inline void init_lds_tap_uart() {
     uart_driver_delete(port);
     return;
   }
-  err = uart_set_pin(port, UART_PIN_NO_CHANGE, LDS_TAP_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+  gpio_num_t rx_gpio = (gpio_num_t) lds_tap_rx_pin;
+  err = uart_set_pin(port, UART_PIN_NO_CHANGE, rx_gpio, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
   if (err != ESP_OK) {
     lds_tap_init_err = (int) err;
     ESP_LOGW(TAG, "LDS tap uart_set_pin(%d) failed err=%d", (int) port, (int) err);
     uart_driver_delete(port);
     return;
   }
-  err = gpio_set_pull_mode(LDS_TAP_RX_PIN, GPIO_FLOATING);
+  err = gpio_set_pull_mode(rx_gpio, GPIO_FLOATING);
   if (err != ESP_OK) {
     lds_tap_init_err = (int) err;
-    ESP_LOGW(TAG, "LDS tap gpio_set_pull_mode(%d) failed err=%d", (int) LDS_TAP_RX_PIN, (int) err);
+    ESP_LOGW(TAG, "LDS tap gpio_set_pull_mode(%d) failed err=%d", (int) rx_gpio, (int) err);
     uart_driver_delete(port);
     return;
   }
 
   lds_tap_port = port;
   lds_tap_init_err = 0;
-  ESP_LOGI(TAG, "LDS tap UART%d initialized on GPIO%d @ %d", (int) port, (int) LDS_TAP_RX_PIN, LDS_TAP_BAUD);
+  ESP_LOGI(TAG, "LDS tap UART%d initialized on GPIO%d @ %d", (int) port, (int) rx_gpio, LDS_TAP_BAUD);
 }
 
 inline float wrap_angle(float a) {
@@ -99,7 +109,7 @@ inline bool estimate_lds_wall_axis_rad(
   ensure_trig_luts();
   bool use_deskew = (fabsf(vth) > 0.05f);
   float t_scan = (lds_tap_rpm >= 60.0f) ? (60.0f / lds_tap_rpm) : 0.20f;
-  float k_deskew = vth * (t_scan / 360.0f);
+  float k_deskew = (lds_is_cw ? -1.0f : 1.0f) * vth * (t_scan / 360.0f);
   float hist[90] = {};
   float total_w = 0.0f;
   int pairs = 0;
@@ -268,7 +278,7 @@ inline void poll_lds_tap() {
               for (int a = 0; a < 360; ++a) {
                 uint16_t d = lds_tap_cur_dist_mm[a];
                 lds_tap_scan_dist_mm[a] = d;
-                if (d >= 160 && d <= 5050) vcnt++;
+                if (d >= lds_min_mm && d <= lds_max_mm) vcnt++;
               }
               lds_tap_scan_valid_cnt = vcnt;
               lds_tap_scans_ok++;
@@ -395,15 +405,30 @@ inline void emit_frame(const std::string &msg) {
   queue_tcp_bytes(out.data(), out.size());
 }
 
+inline void write_wheel_stop(esphome::uart::UARTComponent *uart) {
+  if (!uart) return;
+  if (stop_dist_mm <= 0) {
+    uart->write_str("SetMotor LWheelDist 0 RWheelDist 0 Speed 0\n");
+    return;
+  }
+  char cmd[64];
+  snprintf(cmd, sizeof(cmd), "SetMotor LWheelDist %d RWheelDist %d Speed 20\n", stop_dist_mm, stop_dist_mm);
+  uart->write_str(cmd);
+}
+
 inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   if (uart) {
-    uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+    write_wheel_stop(uart);
     uart->write_str("SetMotor VacuumOff\n");
     uart->write_str("SetMotor BrushDisable\n");
+    if (cap_side_brush) {
+      uart->write_str("SetMotor SideBrushDisable\n");
+    }
   }
   clear_aux();
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
+  desired_side_brush_pct = 0;
   motors_active = false;
   wheels_moving = false;
   v_cmd = 0.0f;
@@ -421,7 +446,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   if (uart && wheels_moving) {
     if (wait_state == WAIT_NONE) {
-      uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+      write_wheel_stop(uart);
       wait_state = WAIT_SETMOTOR;
       wait_sent_ms = esphome::millis();
       pending_stop_wheels = false;
@@ -487,7 +512,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   if (!auto_mode || client_fd < 0 || uart_recovering) return;
   ESP_LOGW(TAG, "UART fault (%s) -> starting graceful recovery", reason ? reason : "unknown");
   if (uart) {
-    uart->write_str("SetMotor LWheelDist 1 RWheelDist 1 Speed 20\n");
+    write_wheel_stop(uart);
   }
   ctrl_mode = MODE_IDLE;
   edge_hold_rem_m = 0.0f;
@@ -664,8 +689,10 @@ inline void reset_auto_state() {
   wall_sensor_ms = 0;
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
+  desired_side_brush_pct = 0;
   vac_rpm = 0;
   brush_rpm = 0;
+  side_brush_rpm = 0;
   clean_motor_rearm_ms = 0;
   move_stall_ms = 0;
   move_last_prog_m = 0.0f;

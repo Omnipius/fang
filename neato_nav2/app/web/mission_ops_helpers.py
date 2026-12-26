@@ -4,6 +4,8 @@
 
 import math
 
+from battery_cal import BATT_CHARGE_DONE_MA
+
 
 def pose3_valid(pose) -> bool:
     return bool(pose and len(pose) >= 3)
@@ -17,8 +19,9 @@ def fuel_display_tag(raw_fuel: float) -> str:
     return f" (raw {raw_fuel:.0f}%)" if raw_fuel > 0.0 else ""
 
 
-def charger_ma_over_limit(state: str, ma, limit_ma: float = 300.0) -> bool:
-    return state != "off" and ma is not None and ma > limit_ma
+def charger_ma_over_limit(state: str, ma, limit_ma: float = None) -> bool:
+    eff_lim = BATT_CHARGE_DONE_MA if limit_ma is None else float(limit_ma)
+    return state != "off" and ma is not None and ma > eff_lim
 
 
 def recharge_ready_eval(chg_s: str, charger_ma, fuel: float, target_pct: float, elapsed_s: float, norm_fn, parse_fn, wait_fn, done_fn) -> bool:

@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Generate dynamic Nav2 static TF arguments and runtime params YAML from kinematics.json."""
+
+import json
+import math
+import os
+import re
+
+from kinematics_calibrator import load_kinematics
+
+
+def laser_tf_args(kin: dict = None) -> list:
+    """Build static_transform_publisher arguments from calibrated kinematics."""
+    k = load_kinematics() if kin is None else kin
+    lx = float(k.get("laser_x_offset", -0.0929))
+    ly = float(k.get("laser_y_offset", -0.0007))
+    lz = float(k.get("laser_z_offset", 0.08))
+    return [
+        "--x", f"{lx:.4f}", "--y", f"{ly:.4f}", "--z", f"{lz:.4f}",
+        "--yaw", "0", "--pitch", "0", "--roll", "0",
+        "--frame-id", "base_link", "--child-frame-id", "base_laser",
+    ]
+
+
+def _round_footprint(radius_m: float, sides: int = 12) -> list:
+    r = max(0.08, float(radius_m))
+    return [
+        [round(r * math.cos(2.0 * math.pi * i / sides), 4), round(r * math.sin(2.0 * math.pi * i / sides), 4)]
+        for i in range(sides)
+    ]
+
+
+def _d_shape_footprint(fx: float, hw: float, rr: float) -> list:
+    diag = round(rr * math.sqrt(0.5), 4)
+    return [
+        [round(fx, 4), round(hw, 4)],
+        [round(fx, 4), round(-hw, 4)],
+        [0.0, round(-hw, 4)],
+        [round(-0.5 * rr, 4), round(-hw * 0.946, 4)],
+        [-diag, -diag],
+        [round(-rr, 4), 0.0],
+        [-diag, diag],
+        [round(-0.5 * rr, 4), round(hw * 0.946, 4)],
+        [0.0, round(hw, 4)],
+    ]
+
+
+def build_footprint_polygon(kin: dict = None) -> list:
+    """Build Nav2 footprint polygon from kinematics (D-shape or round chassis)."""
+    k = load_kinematics() if kin is None else kin
+    if str(k.get("chassis_shape", "d_shape")).strip().lower() == "round":
+        return _round_footprint(float(k.get("chassis_radius_m", k.get("d_half_w", 0.1680))))
+    return _d_shape_footprint(
+        float(k.get("d_front_x", 0.1525)),
+        float(k.get("d_half_w", 0.1680)),
+        float(k.get("d_rear_r", 0.1836)),
+    )
+
+
+def _env_float(name: str, default_val: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default_val
+    try:
+        return float(raw)
+    except ValueError:
+        return default_val
+
+
+def _replace_yaml_scalar(text: str, key: str, value_str: str) -> str:
+    pat = re.compile(rf"^(\s*{re.escape(key)}:\s*).*$", re.MULTILINE)
+    return pat.sub(lambda m: f"{m.group(1)}{value_str}", text)
+
+
+def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float) -> str:
+    fp_str = json.dumps(build_footprint_polygon(kin))
+    out = _replace_yaml_scalar(text, "footprint", f'"{fp_str}"')
+    out = _replace_yaml_scalar(out, "laser_min_range", f"{lds_min_m:.2f}")
+    out = _replace_yaml_scalar(out, "laser_max_range", f"{lds_max_m:.2f}")
+    out = _replace_yaml_scalar(out, "raytrace_min_range", f"{lds_min_m:.2f}")
+    return _replace_yaml_scalar(out, "obstacle_min_range", f"{lds_min_m:.2f}")
+
+
+def _resolve_lds_bounds(lds_min_m, lds_max_m) -> tuple:
+    r_min = _env_float("NEATO_LDS_MIN_RANGE_M", 0.16) if lds_min_m is None else float(lds_min_m)
+    r_max = _env_float("NEATO_LDS_MAX_RANGE_M", 5.05) if lds_max_m is None else float(lds_max_m)
+    return r_min, r_max
+
+
+def _default_runtime_params_path() -> str:
+    data_dir = os.environ.get("NEATO_DATA_DIR", "/data").strip() or "/data"
+    return os.path.join(data_dir, "nav2_params_runtime.yaml")
+
+
+def write_runtime_nav2_params(
+    base_path: str,
+    out_path: str = None,
+    kin: dict = None,
+    lds_min_m: float = None,
+    lds_max_m: float = None,
+) -> str:
+    """Write a runtime Nav2 params YAML with dynamic footprint and LIDAR ranges."""
+    if not os.path.isfile(base_path):
+        return base_path
+    k = load_kinematics() if kin is None else kin
+    r_min, r_max = _resolve_lds_bounds(lds_min_m, lds_max_m)
+    target = out_path or _default_runtime_params_path()
+    with open(base_path, "r", encoding="utf-8") as f:
+        text = f.read()
+    updated = _apply_nav2_overrides(text, k, r_min, r_max)
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    with open(target, "w", encoding="utf-8", newline="\n") as f:
+        f.write(updated)
+    return target

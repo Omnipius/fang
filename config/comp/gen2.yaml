@@ -10,8 +10,7 @@ captive_portal:
 
 wifi:
   ap:
-    ssid: "neato-brainslug"
-    password: "make-it-suck-again"
+    ssid: "${name}-fallback"
 
 ota:
   - platform: esphome
@@ -146,12 +145,32 @@ globals:
 
 
 interval:
-  - interval: ${infointerval}
+  - id: interval_info
+    interval: ${infointerval}
     then:
-      - uart.write: "GetErr \n"
-  - interval: ${chargerinterval}
-    then: 
-      - uart.write: "GetCharger \n"
+      - if:
+          condition:
+            lambda: |-
+              #ifdef NAV2_BRIDGE_GEN
+              return !id(g_nav2_bridge_enabled);
+              #else
+              return true;
+              #endif
+          then:
+            - uart.write: "GetErr \n"
+  - id: interval_charger
+    interval: ${chargerinterval}
+    then:
+      - if:
+          condition:
+            lambda: |-
+              #ifdef NAV2_BRIDGE_GEN
+              return !id(g_nav2_bridge_enabled);
+              #else
+              return true;
+              #endif
+          then:
+            - uart.write: "GetCharger \n"
 
 
 uart:
@@ -168,6 +187,14 @@ uart:
       delimiter: "\x1A"
     sequence:
       - lambda: !lambda |-
+          #ifdef NAV2_BRIDGE_GEN
+          if (id(g_nav2_bridge_enabled)) {
+            std::string str(bytes.begin(), bytes.end());
+            nav2_bridge::on_uart_rx(id(uart_bus), str);
+            return;
+          }
+          #endif
+
           UARTDebug::log_string(direction, bytes);
 
           // convert bytes -> std::string
