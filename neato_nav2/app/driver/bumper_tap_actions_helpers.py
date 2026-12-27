@@ -77,7 +77,7 @@ def clean_wall_front_hit(bmask: int) -> bool:
 
 
 def edge_wall_stop_ok(ctx: dict) -> bool:
-    return bool(ctx["dist_goal"] < min(0.15, ctx["edge_corner_stop_d"]) and ctx["front_min"] <= (ctx["t_front"] + 0.08))
+    return bool(ctx["dist_goal"] < min(0.15, ctx["edge_corner_stop_d"]) and 0.0 < ctx["front_min"] <= (ctx["t_front"] + 0.08))
 
 
 def minor_corner_hold_lat(consec: int, dyaw_c: float) -> tuple:

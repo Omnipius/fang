@@ -154,6 +154,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       }
       p = endptr;
     }
+    if (lds_max_mm <= lds_min_mm) {
+      lds_max_mm = (uint16_t) ((lds_min_mm + 500 <= 30000) ? (lds_min_mm + 500) : 30000);
+    }
     emit_frame("#ACK GEOM2\x1A");
     return;
   }

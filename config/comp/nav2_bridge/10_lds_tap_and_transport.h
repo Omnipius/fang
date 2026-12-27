@@ -99,7 +99,8 @@ inline float clampf(float v, float lo, float hi) {
 }
 
 inline float lds_ring_max_m() {
-  return fmaxf(1.25f, hypotf(d_front_x - laser_x_offset, d_half_w + fabsf(laser_y_offset)) + 0.35f);
+  const float dx = fmaxf(fabsf(d_front_x - laser_x_offset), fabsf(d_rear_r + laser_x_offset));
+  return fmaxf(1.25f, hypotf(dx, d_half_w + fabsf(laser_y_offset)) + 0.35f);
 }
 
 inline float wrap_quarter_pi(float a) {
@@ -125,15 +126,15 @@ inline bool estimate_lds_wall_axis_rad(
   float hist[90] = {};
   float total_w = 0.0f;
   int pairs = 0;
+  uint16_t min_wall_mm = (lds_min_mm > 350) ? lds_min_mm : 350;
+  uint16_t max_wall_mm = (lds_max_mm < 12000) ? lds_max_mm : 12000;
+  if (max_wall_mm <= min_wall_mm) return false;
   for (int deg = 0; deg <= 352; deg += 2) {
     int deg2 = deg + 6;
     if (is_pillar_blind_deg(deg) || is_pillar_blind_deg(deg + 3) || is_pillar_blind_deg(deg2)) continue;
     uint16_t r1 = dist_mm[deg];
     uint16_t rm = dist_mm[deg + 3];
     uint16_t r2 = dist_mm[deg2];
-    uint16_t min_wall_mm = (lds_min_mm > 350) ? lds_min_mm : 350;
-    uint16_t max_wall_mm = (lds_max_mm < 12000) ? lds_max_mm : 12000;
-    if (max_wall_mm <= min_wall_mm) max_wall_mm = 4500;
     if (r1 < min_wall_mm || r1 > max_wall_mm || rm < min_wall_mm || rm > max_wall_mm || r2 < min_wall_mm || r2 > max_wall_mm) continue;
     int dr = (int) r2 - (int) r1;
     if (dr > 360 || dr < -360) continue;

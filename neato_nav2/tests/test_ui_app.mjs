@@ -2230,9 +2230,66 @@ test('Wave AB review v25: renameToggleZone fresh state, cancel 503 recovery, and
   await sandbox.refreshCalib();
   assert.equal(getEl('calib_status').innerText, 'Cancelling calibration...');
   // 3. Defensive guards on metaChanged, formatErrDetails, roomLabelXY, drawOneRoomZone
-  vm.runInContext('meta = { width: 10, height: 10, resolution: 0.05 };', sandbox);
-  assert.equal(sandbox.metaChanged({ width: 10, height: 10 }), true);
+  vm.runInContext('meta = { width: 10, height: 10, resolution: 0.05, origin: [0, 0, 0] };', sandbox);
+  assert.equal(sandbox.metaChanged({ width: 10, height: 10 }), false);
   assert.match(sandbox.formatErrDetails({ code: 'E1', message: 'bad', pose: ['nope', null] }), /pose=\[0\.00, 0\.00\]/);
   assert.deepEqual(Array.from(sandbox.roomLabelXY({})), [0, 0]);
   sandbox.drawOneRoomZone({ id: 'empty', name: 'Empty', polygon: [] }, '#112233');
+});
+
+test('Wave AC review v26: calibPollErrShown precedence, unified zone lock/epoch/update_only, strict meta & pinch residual', async () => {
+  const posts = [];
+  let calReply = { active: true, draft: {}, progress: 1, total_steps: 4, message: 'Spinning' };
+  const ctx = loadAppSandbox(async (url, opts) => {
+    if (opts?.method === 'POST') posts.push({ url, body: JSON.parse(opts.body) });
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => calReply };
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ status: {}, mission: {} }) };
+  });
+  const { sandbox, getEl } = ctx;
+  getEl('calib_modal').open = true;
+  // 1. Explicit preserveStatus keeps 409 error and okMsg even when calibPollErrShown is true; c.error wins over cancel recovery
+  vm.runInContext('calibPollErrShown = true;', sandbox);
+  sandbox.renderCalibData({ active: true, draft: {}, message: 'Server', progress: 1, total_steps: 4 }, { preserveStatus: true });
+  assert.equal(vm.runInContext('calibPollErrShown', sandbox), false);
+  vm.runInContext('calibPollErrShown = true; calibCancelPending = true;', sandbox);
+  sandbox.renderCalibData({ active: true, draft: {}, error: 'Sensor timeout', message: 'Failed' });
+  assert.match(getEl('calib_status').innerText, /Sensor timeout/);
+  vm.runInContext('calibPollErrShown = true;', sandbox);
+  sandbox.closeCalib();
+  assert.equal(vm.runInContext('calibPollErrShown', sandbox), false);
+  // 2. Rename uses update_only:true, shares zone lock with toggle, aborts on floor switch, and sets foot on missing cur
+  vm.runInContext('zones.keepout_zones = [{ id: "k1", name: "Old", enabled: true, polygon: [[0,0],[1,0],[1,1]] }];', sandbox);
+  sandbox.uiPrompt = async () => 'Renamed';
+  await sandbox.renameToggleZone('keepout', { id: 'k1', name: 'Old' }, 'Keep-Out');
+  assert.equal(posts[0].body.update_only, true);
+  posts.length = 0;
+  vm.runInContext('zoneOpsInFlight.add("zone:keepout:k1");', sandbox);
+  await sandbox.renameToggleZone('keepout', { id: 'k1', name: 'Old' }, 'Keep-Out');
+  assert.equal(posts.length, 0);
+  vm.runInContext('zoneOpsInFlight.delete("zone:keepout:k1");', sandbox);
+  sandbox.uiPrompt = async () => { vm.runInContext('pollEpoch++;', sandbox); return 'WrongFloor'; };
+  await sandbox.renameToggleZone('keepout', { id: 'k1', name: 'Old' }, 'Keep-Out');
+  assert.equal(posts.length, 0);
+  assert.match(getEl('foot').innerText, /Floor changed/);
+  vm.runInContext('zones.keepout_zones = [];', sandbox);
+  sandbox.uiPrompt = async () => 'Missing';
+  await sandbox.renameToggleZone('keepout', { id: 'k1', name: 'Old' }, 'Keep-Out');
+  assert.match(getEl('foot').innerText, /no longer exists/);
+  // 3. applyPolledMeta preserves valid meta against malformed payload; zone renderers ignore null/bad entries
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [1, 2, 0] };', sandbox);
+  sandbox.applyPolledMeta({ width: 10, height: 10 });
+  assert.equal(vm.runInContext('meta.width', sandbox), 100);
+  assert.deepEqual(Array.from(sandbox.roomLabelXY({ label_xy: ['bad', null], polygon: [null, [2, 4]] })), [2, 4]);
+  sandbox.drawOneRoomZone({ id: 'x', polygon: [null, [1, 2]] }, '#112233');
+  sandbox.drawOneDivider(null);
+  sandbox.drawToggleZoneItem(null, 'keepout');
+  // 4. Delayed single-finger release after 2-finger pinch pushes suppressClickUntil forward
+  vm.runInContext('touchPinching = true; suppressClickUntil = 0;', sandbox);
+  await getEl('cv')._emit('touchend', { touches: [{ clientX: 10, clientY: 10 }] });
+  assert.equal(vm.runInContext('pinchResidualTouch', sandbox), true);
+  vm.runInContext('suppressClickUntil = 0;', sandbox);
+  await getEl('cv')._emit('touchend', { touches: [] });
+  assert.equal(vm.runInContext('pinchResidualTouch', sandbox), false);
+  assert.ok(vm.runInContext('suppressClickUntil', sandbox) > Date.now());
 });

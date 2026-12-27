@@ -27,10 +27,15 @@ def _select_zones(all_z: list, zone_ids: list) -> list:
     return [z for z in all_z if isinstance(z, dict) and z.get("id") in wanted]
 
 
+def _valid_cleaning_zones(zones_mgr) -> list:
+    raw = zones_mgr.get_all().get("cleaning_zones")
+    return [z for z in (raw if isinstance(raw, list) else []) if isinstance(z, dict)]
+
+
 def _compute_preview(mgr, zone_ids: list) -> dict:
     ap = active_paths()
     mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
-    all_z = mgr.zones_mgr.get_all()["cleaning_zones"]
+    all_z = _valid_cleaning_zones(mgr.zones_mgr)
     sel = _select_zones(all_z, zone_ids) if zone_ids else list(all_z)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     return plan_coverage(sel, mgr.meta, ap["map_pgm"], ap["keepout_pgm"], start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=ap["map_display_pgm"], all_zones=all_z)
@@ -88,11 +93,11 @@ async def _h_brush_off_upsert(mgr, request):
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
     try:
-        z = mgr.zones_mgr.upsert_brush_off(body)
+        z = mgr.zones_mgr.upsert_brush_off(body, update_only=bool(body.get("update_only")))
         _publish_discovery(mgr)
         return web.json_response({"success": True, "zone": z})
-    except (ValueError, TypeError) as exc:
-        return web.json_response({"success": False, "message": str(exc)}, status=400)
+    except (ValueError, TypeError, KeyError) as exc:
+        return _err_resp(exc)
 
 
 async def _h_brush_off_toggle(mgr, request):
@@ -129,7 +134,7 @@ async def _h_keepout_upsert(mgr, request):
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
     try:
-        z = mgr.zones_mgr.upsert_keepout(body)
+        z = mgr.zones_mgr.upsert_keepout(body, update_only=bool(body.get("update_only")))
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
     sync_res = await run_bg(mgr.sync_keepout_mask)

@@ -109,11 +109,19 @@ def _pop_dead_proc(mgr):
     return dead
 
 
+def _reap_stale_proc_locked(mgr) -> None:
+    dead = _pop_dead_proc(mgr)
+    if dead is None:
+        return
+    if hasattr(mgr, "_reset_http_conn"):
+        mgr._reset_http_conn()
+    if hasattr(mgr, "_terminate_proc_group"):
+        mgr._terminate_proc_group(dead)
+
+
 def reap_stale_proc_for_launch(mgr) -> None:
     with mgr._proc_lock:
-        dead = _pop_dead_proc(mgr)
-    if dead is not None and hasattr(mgr, "_terminate_proc_group"):
-        mgr._terminate_proc_group(dead)
+        _reap_stale_proc_locked(mgr)
 
 
 def reap_dead_proc(mgr, dead_proc) -> None:

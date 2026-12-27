@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 from web.config import DRIVER_URL, load_map_meta
-from web.nav2_manager_helpers import apply_idle_if_stopped, count_enabled_keepouts, reap_stale_proc_for_launch
+from web.nav2_manager_helpers import _reap_stale_proc_locked, apply_idle_if_stopped, count_enabled_keepouts
 from web.paths import active_paths, app_script_path
 
 
@@ -16,16 +16,16 @@ class MappingManagerMixin:
     """Supervises slam_toolbox standalone mapping and parallel quiet remap stacks."""
 
     def _spawn_stack_if_idle(self, launch_script: str, stack_mode: str) -> bool:
-        reap_stale_proc_for_launch(self)
         with self._proc_lock:
+            _reap_stale_proc_locked(self)
             if self.proc is not None:
                 return False
             self.proc = subprocess.Popen(["ros2", "launch", app_script_path(launch_script)], start_new_session=True)
-        with self._state_lock:
-            self.last_activity_ts = time.monotonic()
-            self.stack_mode = stack_mode
-            self._state_cache_val = None
-            self._state_cache_ts = 0.0
+            with self._state_lock:
+                self.last_activity_ts = time.monotonic()
+                self.stack_mode = stack_mode
+                self._state_cache_val = None
+                self._state_cache_ts = 0.0
         return True
 
     def _idle_if_stopped(self) -> None:

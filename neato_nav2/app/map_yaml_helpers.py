@@ -18,7 +18,7 @@ from map_yaml_scalars import (
     _is_top_level_kv,
     _is_wrapped,
     _line_closes_quote as _line_closes_quote_core,
-    _line_opens_quote_state as _line_opens_quote_state_core,
+    _line_opens_quote as _line_opens_quote_core,
     _maybe_strip,
     _multiline_quote_mask_core,
     _needs_yaml_quote,
@@ -30,12 +30,12 @@ from map_yaml_scalars import (
 )
 
 
-_YAML_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+_YAML_SPLIT_RE = re.compile(r"\r\n|\n|\r|\u2028|\u2029")
 
 
 def _split_yaml_lines(text: str) -> list:
     parts = _YAML_SPLIT_RE.split(text)
-    return parts[:-1] if (text.endswith(("\n", "\r")) and parts and parts[-1] == "") else parts
+    return parts[:-1] if (text.endswith(("\n", "\r", "\u2028", "\u2029")) and parts and parts[-1] == "") else parts
 
 
 def _single_quote_step(raw_val: str, i: int, n: int) -> tuple:
@@ -380,16 +380,12 @@ def _is_image_line(ln: str, base_indent: str = "") -> bool:
     return kv is not None and _unquote_key(kv[0]) == "image"
 
 
-def _line_opens_quote_state(ln: str, ind: str) -> tuple:
-    return _line_opens_quote_state_core(ln, ind, _split_yaml_kv, _find_quoted_end)
-
-
 def _line_opens_quote(ln: str, ind: str) -> str:
-    return _line_opens_quote_state(ln, ind)[0]
+    return _line_opens_quote_core(ln, ind, _split_yaml_kv, _find_quoted_end)
 
 
-def _line_closes_quote(ln: str, q: str, esc_carry: bool = False) -> bool:
-    return _line_closes_quote_core(ln, q, esc_carry, _find_quoted_end)
+def _line_closes_quote(ln: str, q: str) -> bool:
+    return _line_closes_quote_core(ln, q, _find_quoted_end)
 
 
 def _multiline_quote_mask(lines: list, ind: str = "") -> list:

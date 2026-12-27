@@ -356,10 +356,11 @@ class MqttBridge:
 
     @staticmethod
     def _valid_zone_id(z) -> str:
-        return str(z.get("id") or "").strip() if isinstance(z, dict) else ""
+        from mqtt_discovery import _safe_zone_id
+        return _safe_zone_id(z)
 
     def _publish_switch_states(self, items: list, kind: str):
-        for z in items:
+        for z in (items if isinstance(items, list) else []):
             if (zid := self._valid_zone_id(z)):
                 self.client.publish(f"{self.prefix}/{kind}/{zid}/state", payload=self._ko_state_payload(z), qos=1, retain=True)
 

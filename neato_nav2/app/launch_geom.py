@@ -158,14 +158,13 @@ def _is_doc_marker_line(ln: str) -> bool:
     return ln.strip() in ("---", "...")
 
 
-def _yaml_fn_multiline_tail(lines: list, start: int, q: str, esc_carry: bool) -> tuple:
-    from map_yaml_scalars import _line_closes_quote, _next_esc_carry
+def _yaml_fn_multiline_tail(lines: list, start: int, q: str) -> tuple:
+    from map_yaml_scalars import _line_closes_quote
     cur = start
     while cur < len(lines) and not _is_doc_marker_line(lines[cur]):
         body, _eol = _split_line_eol(lines[cur])
-        if _line_closes_quote(body, q, esc_carry, _find_closing_q):
-            return cur, _closed_tail(body, q, esc_carry)
-        esc_carry = _next_esc_carry(body, q, esc_carry)
+        if _line_closes_quote(body, q, _find_closing_q):
+            return cur, _closed_tail(body, q)
         cur += 1
     return cur - 1, ""
 
@@ -174,16 +173,13 @@ def _find_closing_q(text: str, _q: str) -> int:
     return _find_quoted_val_end(text)
 
 
-def _closed_tail(body: str, q: str, esc_carry: bool) -> str:
-    prefix = (q + "\\") if (q == '"' and esc_carry) else q
-    end = _find_quoted_val_end(prefix + body)
-    return body[max(0, end - len(prefix)):] if end >= 0 else ""
+def _closed_tail(body: str, q: str) -> str:
+    end = _find_quoted_val_end(q + body)
+    return body[max(0, end - 1):] if end >= 0 else ""
 
 
 def _replace_yaml_fn_multiline(lines: list, i: int, prefix: str, val: str, eol: str) -> None:
-    from map_yaml_scalars import _ends_with_odd_bs
-    q = val[0]
-    last_i, tail = _yaml_fn_multiline_tail(lines, i + 1, q, q == '"' and _ends_with_odd_bs(val))
+    last_i, tail = _yaml_fn_multiline_tail(lines, i + 1, val[0])
     end_eol = _split_line_eol(lines[last_i])[1] if last_i >= i else eol
     lines[i : last_i + 1] = [f"{prefix}{tail}{end_eol}"]
 
@@ -276,8 +272,8 @@ def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: flo
     out = _replace_yaml_scalar(out, "laser_max_range", f"{lds_max_m:.2f}")
     out = _replace_yaml_scalar(out, "raytrace_min_range", f"{lds_min_m:.2f}")
     out = _replace_yaml_scalar_gt(out, "obstacle_min_range", f"{lds_min_m:.2f}", 0.0)
-    rt_max = min(lds_max_m, max(0.8, lds_max_m - 0.5))
-    obs_max = min(rt_max, max(0.6, lds_max_m - 1.0))
+    rt_max = min(lds_max_m, max(lds_min_m + 0.10, lds_max_m - 0.5))
+    obs_max = min(rt_max, max(lds_min_m + 0.05, lds_max_m - 1.0))
     out = _replace_yaml_scalar_lt(out, "raytrace_max_range", f"{rt_max:.2f}", 20.0)
     out = _replace_yaml_scalar_lt(out, "obstacle_max_range", f"{obs_max:.2f}", 20.0)
     half_w = chassis_half_w_m(kin)

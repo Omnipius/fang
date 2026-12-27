@@ -82,17 +82,22 @@ def div_step_free(main_free: np.ndarray, rr: int, cc: int, h: int, w: int) -> bo
     return 0 <= rr < h and 0 <= cc < w and bool(main_free[rr, cc])
 
 
+def _divider_pts_if_valid(d) -> list:
+    pts = d.get("points") if isinstance(d, dict) else None
+    return pts if isinstance(pts, list) and len(pts) >= 2 else []
+
+
 def base_mask_for_divider(d: dict, h: int, w: int, ox: float, oy: float, res: float, div_w: int, w2rc_fn, draw_fn):
-    pts = d.get("points") or []
-    if len(pts) < 2:
+    pts = _divider_pts_if_valid(d)
+    if not pts:
         return None
     rcs = [w2rc_fn(p[0], p[1], h, ox, oy, res) for p in pts]
     return draw_fn(w, h, [(c, r) for r, c in rcs], div_w)
 
 
 def raster_one_divider(idx: int, d: dict, main_free: np.ndarray, div_bases: list, draw, h: int, w: int, ox: float, oy: float, res: float, div_w: int, max_ext: int, w2rc_fn, ext_fn, draw_fn) -> None:
-    pts = d.get("points") or []
-    if len(pts) < 2:
+    pts = _divider_pts_if_valid(d)
+    if not pts:
         return
     px_pts = [w2rc_fn(p[0], p[1], h, ox, oy, res) for p in pts]
     px_pts[0] = ext_fn(px_pts[0], px_pts[1], main_free, div_bases, idx, max_steps=max_ext)
@@ -103,6 +108,8 @@ def raster_one_divider(idx: int, d: dict, main_free: np.ndarray, div_bases: list
 
 
 def migrate_one_zone(z: dict, labels: list, raw_segs: list, f_rs, f_cs, main_free: np.ndarray, meta: dict, slugify_fn, mk_lbl_fn, col_runs_fn) -> None:
+    if not isinstance(z, dict):
+        return
     poly = z.get("polygon") or []
     if len(poly) < 3:
         return

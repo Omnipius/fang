@@ -91,10 +91,24 @@ def _add_binary_sensors(desired: dict, prefix: str, avail: list, device: dict):
     desired[f"homeassistant/binary_sensor/{prefix}/error/config"] = err
 
 
+import os
+import re
+
+
+_VALID_MQTT_ZID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _zone_id_bad(zid: str) -> bool:
+    return (not zid) or zid in (".", "..") or not _VALID_MQTT_ZID_RE.match(zid)
+
+
+def _safe_zone_id(z) -> str:
+    zid = str(z.get("id") or "").strip() if isinstance(z, dict) else ""
+    return "" if _zone_id_bad(zid) else zid
+
+
 def _zone_id_and_name(z):
-    if not isinstance(z, dict):
-        return None, None
-    zid = str(z.get("id") or "").strip()
+    zid = _safe_zone_id(z)
     return (zid, str(z.get("name") or zid).strip()) if zid else (None, None)
 
 
@@ -105,6 +119,11 @@ def _add_clean_zone_button(desired: dict, prefix: str, avail: list, device: dict
     cfg = _base_cfg(prefix, avail, device, f"clean_{zid}", f"Clean {zname}", "button")
     cfg.update({"command_topic": f"{prefix}/cmd/clean/{zid}", "icon": "mdi:robot-vacuum-variant"})
     desired[f"homeassistant/button/{prefix}/clean_{zid}/config"] = cfg
+
+
+def _dict_list(container, key: str) -> list:
+    raw = container.get(key) if isinstance(container, dict) else None
+    return raw if isinstance(raw, list) else []
 
 
 def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: dict):
@@ -119,7 +138,7 @@ def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: d
         if cat:
             cfg["entity_category"] = cat
         desired[f"homeassistant/button/{prefix}/{oid}/config"] = cfg
-    for z in zones.get("cleaning_zones", []):
+    for z in _dict_list(zones, "cleaning_zones"):
         _add_clean_zone_button(desired, prefix, avail, device, z)
 
 
@@ -139,16 +158,17 @@ def _add_one_zone_switch(desired: dict, prefix: str, avail: list, device: dict, 
 
 
 def _add_zone_switches(desired: dict, prefix: str, avail: list, device: dict, items: list, kind: str, label: str, icon: str):
-    for z in items:
+    for z in (items if isinstance(items, list) else []):
         _add_one_zone_switch(desired, prefix, avail, device, z, kind, label, icon)
 
 
-def _floor_option_label(f: dict) -> str:
-    return str(f.get("name") or f.get("id") or "").strip()
+def _floor_option_label(f) -> str:
+    return str(f.get("name") or f.get("id") or "").strip() if isinstance(f, dict) else ""
 
 
 def _add_floor_select(desired: dict, prefix: str, avail: list, device: dict, floors: list):
-    options = [lbl for f in (floors or []) if (lbl := _floor_option_label(f))]
+    raw_opts = [lbl for f in (floors if isinstance(floors, list) else []) if (lbl := _floor_option_label(f))]
+    options = list(dict.fromkeys(raw_opts))
     if not options:
         return
     cfg = _base_cfg(prefix, avail, device, "floor", "Floor", "select")

@@ -59,7 +59,7 @@ class BumperRecoveryMixin:
         from chassis_geom import safe_scan_range; fv = safe_scan_range(r); return fv is not None and lo < fv <= hi
     @staticmethod
     def _is_open_ray(r, lds_max_m: float) -> bool:
-        return (not isinstance(r, bool)) and isinstance(r, (int, float)) and r > lds_max_m
+        return (not isinstance(r, bool)) and isinstance(r, (int, float)) and math.isfinite(r) and r > lds_max_m
     @classmethod
     def _empty_sector_fallback(cls, sector: list, lds_max_m: float) -> float: return 9.9 if any(cls._is_open_ray(r, lds_max_m) for r in sector) else 0.0
     @classmethod

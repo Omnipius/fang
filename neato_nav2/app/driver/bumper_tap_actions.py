@@ -207,7 +207,7 @@ class BumperTapActionsMixin:
     def _clean_wall_stop_reached(ctx: dict) -> bool:
         if ctx.get("ls_xy") is None or ctx.get("lidar_overshot") or not clean_wall_front_hit(int(ctx.get("bmask", 0))):
             return False
-        return bool(ctx["dist_goal"] < 0.18 and ctx["front_min"] <= (ctx["t_front"] + 0.12))
+        return bool(ctx["dist_goal"] < 0.18 and 0.0 < ctx["front_min"] <= (ctx["t_front"] + 0.12))
 
     def _bumper_wall_stop_reached(self, ctx: dict) -> bool:
         if ctx["is_snag"] or ctx["has_yaw"]:

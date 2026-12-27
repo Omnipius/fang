@@ -140,9 +140,9 @@ class VacuumHardwareWaveVTests(unittest.TestCase):
         c_rnd = {"chassis_shape": "round", "d_front_x": 0.195, "d_rear_r": 0.175}
         sync_round_radius(c_rnd, {"chassis_shape": "round", "chassis_radius_m": 0.168, "d_front_x": 0.168, "d_rear_r": 0.168})
         self.assertAlmostEqual(c_rnd["chassis_radius_m"], 0.195)
-        v = ac.validate_calibrated_kinematics({"turret_to_front_m": 0.57, "turret_to_rear_m": 0.04}, {"turret_to_front_m": 0.24, "turret_to_rear_m": 0.09})
+        v = ac.validate_calibrated_kinematics({"turret_to_front_m": 0.57, "turret_to_rear_m": 0.05}, {"turret_to_front_m": 0.24, "turret_to_rear_m": 0.09})
         self.assertAlmostEqual(v["turret_to_front_m"], 0.57)
-        self.assertAlmostEqual(v["turret_to_rear_m"], 0.04)
+        self.assertAlmostEqual(v["turret_to_rear_m"], 0.05)
 
     def test_laser_y_offset_side_wall_and_env_window(self):
         pts = [(270, 200.0, 50), (269, 200.0, 50), (271, 200.0, 50)]

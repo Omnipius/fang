@@ -90,9 +90,7 @@ class EspTransportMixin:
     def _geom2_side_brush_arg(self):
         if bool(getattr(self, "side_brush_enabled", False)):
             return True
-        if getattr(self, "side_brush_explicit", False) or "NEATO_SIDE_BRUSH_ENABLED" in os.environ:
-            return False
-        return None
+        return False if os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "").strip() else None
 
     def _try_send_geom2(self) -> bool:
         sb_arg = self._geom2_side_brush_arg()

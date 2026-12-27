@@ -126,20 +126,31 @@ class NeatoDriver(
             fv = float(default)
         return max(lo, min(hi, fv))
 
+    @staticmethod
+    def _env_port(name: str, default: int) -> int:
+        try:
+            port = int(os.environ.get(name, "").strip() or str(default))
+        except (ValueError, TypeError):
+            return default
+        return port if 1 <= port <= 65535 else default
+
     def _init_params(self):
         self.robot_host = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
-        self.robot_port = int(os.environ.get("NEATO_PORT", "9100"))
-        self.driver_port = int(os.environ.get("NEATO_DRIVER_PORT", "8098"))
+        self.robot_port = self._env_port("NEATO_PORT", 9100)
+        self.driver_port = self._env_port("NEATO_DRIVER_PORT", 8098)
         self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
         self.bridge_switch_entity = str(os.environ.get("NEATO_BRIDGE_SWITCH", "")).strip()
         self.max_linear_vel = self._env_clamped_float("NEATO_MAX_LIN", 0.22, 0.05, 1.00)
         self.max_angular_vel = self._env_clamped_float("NEATO_MAX_ANG", 0.75, 0.20, 3.00)
         self.lds_min_range_m = self._env_clamped_float("NEATO_LDS_MIN_RANGE_M", 0.16, 0.05, 1.00)
-        self.lds_max_range_m = self._env_clamped_float("NEATO_LDS_MAX_RANGE_M", 5.05, 1.00, 30.0)
+        self.lds_max_range_m = max(
+            self._env_clamped_float("NEATO_LDS_MAX_RANGE_M", 5.05, 1.00, 30.0),
+            min(30.0, self.lds_min_range_m + 0.5),
+        )
         self.terrain_tilt_thresh_deg = self._env_clamped_float("NEATO_TERRAIN_TILT_DEG", 3.5, 2.0, 12.0)
         self.cliff_sensor_mm = self._env_clamped_float("NEATO_CLIFF_THRESH_MM", 80.0, 30.0, 300.0)
         self.suction_preset = os.environ.get("NEATO_SUCTION_PRESET", "normal").strip().lower() or "normal"
-        self.side_brush_enabled = os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+        self.side_brush_enabled = os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
         self._init_backend_params()
         self.dock_wall_target = float(os.environ.get("NEATO_DOCK_WALL_TARGET_M", "0.0"))
         self.dock_wall_yaw_ref = float(os.environ.get("NEATO_DOCK_WALL_YAW_REF", "0.0"))

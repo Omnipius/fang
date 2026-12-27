@@ -170,7 +170,7 @@ def compute_linear_odom_scale(d_odom_m: float, d_lidar_m: float) -> float:
 
 _PARAM_BOUNDS = {
     "wheel_base_m": (0.15, 0.45), "d_front_x": (0.08, 0.60), "d_half_w": (0.08, 0.60),
-    "d_rear_r": (0.08, 0.60), "chassis_radius_m": (0.08, 0.60), "turret_to_front_m": (0.02, 1.00), "turret_to_rear_m": (0.02, 1.00),
+    "d_rear_r": (0.08, 0.60), "chassis_radius_m": (0.08, 0.60), "turret_to_front_m": (0.05, 1.00), "turret_to_rear_m": (0.05, 1.00),
     "laser_x_offset": (-0.50, 0.50), "laser_y_offset": (-0.30, 0.30),
     "wall_sensor_zero_mm": (-40.0, 120.0), "imu_pitch_zero_deg": (-15.0, 15.0), "imu_roll_zero_deg": (-15.0, 15.0),
 }

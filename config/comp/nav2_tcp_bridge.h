@@ -5,6 +5,7 @@
 #pragma once
 
 #include <math.h>
+#include <cmath>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -573,7 +574,8 @@ inline float clampf(float v, float lo, float hi) {
 }
 
 inline float lds_ring_max_m() {
-  return fmaxf(1.25f, hypotf(d_front_x - laser_x_offset, d_half_w + fabsf(laser_y_offset)) + 0.35f);
+  const float dx = fmaxf(fabsf(d_front_x - laser_x_offset), fabsf(d_rear_r + laser_x_offset));
+  return fmaxf(1.25f, hypotf(dx, d_half_w + fabsf(laser_y_offset)) + 0.35f);
 }
 
 inline float wrap_quarter_pi(float a) {
@@ -599,15 +601,15 @@ inline bool estimate_lds_wall_axis_rad(
   float hist[90] = {};
   float total_w = 0.0f;
   int pairs = 0;
+  uint16_t min_wall_mm = (lds_min_mm > 350) ? lds_min_mm : 350;
+  uint16_t max_wall_mm = (lds_max_mm < 12000) ? lds_max_mm : 12000;
+  if (max_wall_mm <= min_wall_mm) return false;
   for (int deg = 0; deg <= 352; deg += 2) {
     int deg2 = deg + 6;
     if (is_pillar_blind_deg(deg) || is_pillar_blind_deg(deg + 3) || is_pillar_blind_deg(deg2)) continue;
     uint16_t r1 = dist_mm[deg];
     uint16_t rm = dist_mm[deg + 3];
     uint16_t r2 = dist_mm[deg2];
-    uint16_t min_wall_mm = (lds_min_mm > 350) ? lds_min_mm : 350;
-    uint16_t max_wall_mm = (lds_max_mm < 12000) ? lds_max_mm : 12000;
-    if (max_wall_mm <= min_wall_mm) max_wall_mm = 4500;
     if (r1 < min_wall_mm || r1 > max_wall_mm || rm < min_wall_mm || rm > max_wall_mm || r2 < min_wall_mm || r2 > max_wall_mm) continue;
     int dr = (int) r2 - (int) r1;
     if (dr > 360 || dr < -360) continue;
@@ -1869,8 +1871,8 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float px_w = (px_raw + py_raw * u) * inv_s;
     float py_w = (py_raw - px_raw * u) * inv_s;
     float ry_w = -side_s * (py_w + laser_y_offset);
-    const float x_lo = -(d_rear_r + 0.09f);
-    const float x_hi = d_front_x + 0.17f;
+    const float x_lo = -(d_rear_r + 0.09f) - laser_x_offset;
+    const float x_hi = (d_front_x - laser_x_offset) + 0.08f;
     if (px_w >= x_lo && px_w <= x_hi &&
         ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
         n_rw < 64) {
@@ -3046,9 +3048,11 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             if (!clean_prof) {
               const float nudge_near = d_half_w + 0.072f;
               const float nudge_far = d_half_w + 0.152f;
-              if (lds_left_m < nudge_near && lds_right_m > nudge_far) {
+              const float left_c = lds_left_m + laser_y_offset;
+              const float right_c = lds_right_m - laser_y_offset;
+              if (left_c < nudge_near && right_c > nudge_far) {
                 w_t = clampf(w_t - 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
-              } else if (lds_right_m < nudge_near && lds_left_m > nudge_far) {
+              } else if (right_c < nudge_near && left_c > nudge_far) {
                 w_t = clampf(w_t + 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
               }
             }
@@ -3341,6 +3345,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         else if (memcmp(p + 3, "hi", 2) == 0) pillar_blind_hi[slot] = deg;
       }
       p = endptr;
+    }
+    if (lds_max_mm <= lds_min_mm) {
+      lds_max_mm = (uint16_t) ((lds_min_mm + 500 <= 30000) ? (lds_min_mm + 500) : 30000);
     }
     emit_frame("#ACK GEOM2\x1A");
     return;

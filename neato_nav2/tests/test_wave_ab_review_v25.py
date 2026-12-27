@@ -105,7 +105,7 @@ class TestWaveABFirmwareAndYaml(unittest.TestCase):
         nav = "footprint: \"[]\"\nlaser_min_range: 0.1\nlaser_max_range: 5.0\nraytrace_min_range: 0.1\nobstacle_min_range: 0.1\nraytrace_max_range: 4.5\nobstacle_max_range: 4.0\ninflation_radius: 0.2\n"
         out = lg._apply_nav2_overrides(nav, {"d_half_w": 0.16}, 0.16, 1.50)
         self.assertIn("raytrace_max_range: 1.00", out)
-        self.assertIn("obstacle_max_range: 0.60", out)
+        self.assertIn("obstacle_max_range: 0.50", out)
 
 
 class TestWaveABPortabilityAndControl(unittest.TestCase):
@@ -154,7 +154,8 @@ class TestWaveABPortabilityAndControl(unittest.TestCase):
 
 class TestWaveABVacuumAndDriver(unittest.TestCase):
     def test_scans_calibration_driver_and_backend(self):
-        self.assertEqual(br.BumperRecoveryMixin._min_lidar_sector([float("inf")] * 360, -5, 5), 9.9)
+        self.assertEqual(br.BumperRecoveryMixin._min_lidar_sector([float("inf")] * 360, -5, 5), 0.0)
+        self.assertEqual(br.BumperRecoveryMixin._min_lidar_sector([6.0] * 360, -5, 5), 9.9)
         self.assertEqual(br.BumperRecoveryMixin._min_lidar_sector([float("nan")] * 360, -5, 5), 0.0)
         owner = types.SimpleNamespace(lds_min_range_m=0.10, lds_max_range_m=8.0, _min_lidar_sector=MagicMock(return_value=1.0))
         self.assertEqual(btah.hazard_turn_sign(owner, [1.0] * 360), 1.0)
@@ -177,8 +178,9 @@ class TestWaveABVacuumAndDriver(unittest.TestCase):
         bld._classify_ir_hit = MagicMock()
         bld._record_ir_hit(0.0, 0.0, 0.0, 10.0, 100.0, 1.0, 0.168, wall_sensor="none")
         bld._classify_ir_hit.assert_not_called()
-        esp = types.SimpleNamespace(side_brush_enabled=False, side_brush_explicit=True)
-        self.assertIs(et.EspTransportMixin._geom2_side_brush_arg(esp), False)
+        esp = types.SimpleNamespace(side_brush_enabled=False)
+        with patch.dict(os.environ, {"NEATO_SIDE_BRUSH_ENABLED": "false"}, clear=False):
+            self.assertIs(et.EspTransportMixin._geom2_side_brush_arg(esp), False)
         drv = types.SimpleNamespace(sock=True, auto_mode=True, vacuum_on=False, _send_line=lambda line: False)
         be = rb.FangEsp32Backend(drv)
         ok, _ = be._set_esp_tool("vacuum_on", "#VAC 50", True, "on", "off")

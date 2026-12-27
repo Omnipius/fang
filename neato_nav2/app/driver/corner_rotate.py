@@ -49,7 +49,7 @@ class CornerRotateMixin:
     def _rear_backup_for_bump(self, default_m: float, max_m: float) -> float:
         vals = self._rear_arc_ranges()
         if not vals:
-            return default_m
+            return 0.0
         t_rear = turret_extent_rear_m(getattr(self, "kinematics", None))
         return max(0.0, min(max_m, min(vals) - (t_rear + 0.04)))
 

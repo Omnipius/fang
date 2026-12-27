@@ -172,14 +172,6 @@ def _unquote_key(raw_key: str) -> str:
     return _unquote_raw(raw_key, strip_inner=False)
 
 
-def _ends_with_odd_bs(text: str) -> bool:
-    return (len(text) - len(text.rstrip("\\"))) % 2 == 1
-
-
-def _next_esc_carry(ln: str, open_q: str, esc_carry: bool) -> bool:
-    return open_q == '"' and _ends_with_odd_bs(("\\" if esc_carry else "") + ln)
-
-
 def _is_top_level_kv(line: str, base_indent: str = "") -> bool:
     if not line.startswith(base_indent):
         return False
@@ -192,46 +184,39 @@ def _is_unclosed_quote(val: str, find_end) -> bool:
     return q in ('"', "'") and find_end(val, q) < 0
 
 
-def _line_opens_quote_state(ln: str, ind: str, split_kv, find_end) -> tuple:
+def _line_opens_quote(ln: str, ind: str, split_kv, find_end) -> str:
     if not _is_top_level_kv(ln, ind):
-        return "", False
+        return ""
     kv = split_kv(ln[len(ind):])
     val = kv[1].lstrip() if kv is not None else ""
-    if not _is_unclosed_quote(val, find_end):
-        return "", False
-    q = val[0]
-    return q, (q == '"' and _ends_with_odd_bs(val))
+    return val[0] if _is_unclosed_quote(val, find_end) else ""
 
 
-def _line_closes_quote(ln: str, q: str, esc_carry: bool, find_end) -> bool:
-    prefix = (q + "\\") if (q == '"' and esc_carry) else q
-    return find_end(prefix + ln, q) >= 0
+def _line_closes_quote(ln: str, q: str, find_end) -> bool:
+    return find_end(q + ln, q) >= 0
 
 
-def _quote_mask_step(ln: str, open_q: str, esc_carry: bool, ind: str, split_kv, find_end) -> tuple:
+def _quote_mask_step(ln: str, open_q: str, ind: str, split_kv, find_end) -> tuple:
     if not open_q:
-        nq, nesc = _line_opens_quote_state(ln, ind, split_kv, find_end)
-        return False, nq, nesc
-    if _line_closes_quote(ln, open_q, esc_carry, find_end):
-        return True, "", False
-    return True, open_q, _next_esc_carry(ln, open_q, esc_carry)
+        return False, _line_opens_quote(ln, ind, split_kv, find_end)
+    return True, ("" if _line_closes_quote(ln, open_q, find_end) else open_q)
 
 
 def _multiline_quote_mask_core(lines: list, ind: str, split_kv, find_end) -> list:
-    mask, open_q, esc_carry = [], "", False
+    mask, open_q = [], ""
     for ln in lines:
-        is_cont, open_q, esc_carry = _quote_mask_step(ln, open_q, esc_carry, ind, split_kv, find_end)
+        is_cont, open_q = _quote_mask_step(ln, open_q, ind, split_kv, find_end)
         mask.append(is_cont)
     return mask
 
 
 def _quoted_body_range_core(lines: list, idx: int, end_i: int, ind: str, split_kv, find_end, rem=None):
     first = lines[idx] if rem is None else (ind + rem)
-    open_q, esc_carry = _line_opens_quote_state(first, ind, split_kv, find_end)
+    open_q = _line_opens_quote(first, ind, split_kv, find_end)
     if not open_q:
         return ()
     cur = idx + 1
     while cur < end_i and open_q:
-        _c, open_q, esc_carry = _quote_mask_step(lines[cur], open_q, esc_carry, ind, split_kv, find_end)
+        _c, open_q = _quote_mask_step(lines[cur], open_q, ind, split_kv, find_end)
         cur += 1
     return range(idx + 1, cur)

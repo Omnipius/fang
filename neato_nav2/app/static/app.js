@@ -12,7 +12,7 @@ let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
 let calibPreserveErr = false, calibActionInFlight = false, calibLoading = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
-let calibCancelPending = false, calibPollErrShown = false;
+let calibCancelPending = false, calibPollErrShown = false, pinchResidualTouch = false;
 let dragPointerId = null, panPointerId = null;
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
@@ -957,14 +957,18 @@ function mergeMissionPath(m) {
   accumulatedPath = m.actual_path.slice();
   return false;
 }
+function isValidMeta(m) {
+  if (!m || !Number.isFinite(m.width) || m.width <= 0 || !Number.isFinite(m.height) || m.height <= 0) return false;
+  return Number.isFinite(Number(m.resolution)) && Number(m.resolution) > 0 && isFinitePair(m.origin);
+}
 function originChanged(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b)) return true;
   return a[0] !== b[0] || a[1] !== b[1];
 }
 function metaChanged(m) {
-  if (!m || !m.width || !m.height) return false;
-  if (!meta || m.width !== meta.width || m.height !== meta.height) return true;
-  return originChanged(m.origin, meta.origin);
+  if (!isValidMeta(m)) return false;
+  if (!isValidMeta(meta)) return true;
+  if (m.width !== meta.width || m.height !== meta.height) return true;
+  return Number(m.resolution) !== Number(meta.resolution) || originChanged(m.origin, meta.origin);
 }
 function applyPolledMeta(m) {
   if (!metaChanged(m)) return;
@@ -1497,16 +1501,22 @@ async function finishPoly() {
   if (!ok) restoreSaveBtnFocusIfLost(fromDrawbar);
 }
 async function toggleKeepout(id) {
-  await withZoneOp(`ko_tog:${id}`, async () => {
+  await withZoneOp(`zone:keepout:${id}`, async () => {
     const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
     if (!r || r.success === false) return;
     clearPlanOverlays();
     await refreshZonesSafe();
   });
 }
+function floorChangedAbort(myEp) {
+  if (myEp === pollEpoch) return false;
+  setFoot('Floor changed; action cancelled.');
+  return true;
+}
 async function delKeepout(id) {
-  if (!(await uiConfirm('Delete this Keep-Out zone?'))) return;
-  await withZoneOp(`ko_del:${id}`, async () => {
+  const myEp = pollEpoch;
+  if (!(await uiConfirm('Delete this Keep-Out zone?')) || floorChangedAbort(myEp)) return;
+  await withZoneOp(`zone:keepout:${id}`, async () => {
     const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
     clearPlanOverlays();
@@ -1514,7 +1524,7 @@ async function delKeepout(id) {
   });
 }
 async function toggleBrushOff(id) {
-  await withZoneOp(`bo_tog:${id}`, async () => {
+  await withZoneOp(`zone:brush_off:${id}`, async () => {
     const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {});
     if (!r || r.success === false) return;
     clearPlanOverlays();
@@ -1522,24 +1532,29 @@ async function toggleBrushOff(id) {
   });
 }
 async function delBrushOff(id) {
-  if (!(await uiConfirm('Delete this Brush-Off zone?'))) return;
-  await withZoneOp(`bo_del:${id}`, async () => {
+  const myEp = pollEpoch;
+  if (!(await uiConfirm('Delete this Brush-Off zone?')) || floorChangedAbort(myEp)) return;
+  await withZoneOp(`zone:brush_off:${id}`, async () => {
     const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
     clearPlanOverlays();
     await refreshZonesSafe();
   });
 }
+async function submitRoomRename(id, name) {
+  const r = await callApi(`api/zones/rooms/${encodeURIComponent(id)}/rename`, { name });
+  if (r && r.success !== false) await refreshZonesSafe();
+}
 async function renameRoom(id, curName) {
+  const myEp = pollEpoch;
   const nm = await uiPrompt('Room name:', curName || '');
-  if (!nm || !nm.trim()) return;
-  const r = await callApi(`api/zones/rooms/${encodeURIComponent(id)}/rename`, { name: nm.trim() });
-  if (!r || r.success === false) return;
-  await refreshZonesSafe();
+  if (!nm || !nm.trim() || floorChangedAbort(myEp)) return;
+  await withZoneOp(`zone:room:${id}`, () => submitRoomRename(id, nm.trim()));
 }
 async function delDivider(id) {
-  if (!(await uiConfirm('Delete this room divider and re-partition rooms?'))) return;
-  await withZoneOp(`div_del:${id}`, async () => {
+  const myEp = pollEpoch;
+  if (!(await uiConfirm('Delete this room divider and re-partition rooms?')) || floorChangedAbort(myEp)) return;
+  await withZoneOp(`zone:divider:${id}`, async () => {
     const r = await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
     clearPlanOverlays();
@@ -1748,15 +1763,16 @@ function toggleZoneListKey(kind) {
 }
 async function submitToggleZoneRename(kind, id, name) {
   const cur = (zones[toggleZoneListKey(kind)] || []).find(z => z && z.id === id);
-  if (!cur) return;
+  if (!cur) { setFoot('Zone no longer exists.'); return; }
   const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
-  const r = await callApi(url, { id: cur.id, name, enabled: cur.enabled !== false, polygon: cur.polygon });
+  const r = await callApi(url, { id: cur.id, name, enabled: cur.enabled !== false, polygon: cur.polygon, update_only: true });
   if (r && r.success !== false) await refreshZonesSafe();
 }
 async function renameToggleZone(kind, item, fallbackName) {
+  const myEp = pollEpoch;
   const nm = await uiPrompt(`${fallbackName} name:`, item.name || fallbackName);
-  if (!nm || !nm.trim()) return;
-  await withZoneOp(`rename:${kind}:${item.id}`, () => submitToggleZoneRename(kind, item.id, nm.trim()));
+  if (!nm || !nm.trim() || floorChangedAbort(myEp)) return;
+  await withZoneOp(`zone:${kind}:${item.id}`, () => submitToggleZoneRename(kind, item.id, nm.trim()));
 }
 function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   const d = document.createElement('div');
@@ -1991,10 +2007,14 @@ function renderStatus() {
   renderKeepoutBadge(st.keepout_sync || {});
 }
 
+function finitePts(pts) {
+  return Array.isArray(pts) ? pts.filter(isFinitePair) : [];
+}
 function drawPoly(poly, fill, stroke, dash = [], lineWidth = 2) {
-  if (!poly || poly.length < 2) return;
+  const pts = finitePts(poly);
+  if (pts.length < 2) return;
   ctx.save();
-  tracePathPts(poly, p => worldToCanvas(p[0], p[1]), poly.length >= 3);
+  tracePathPts(pts, p => worldToCanvas(p[0], p[1]), pts.length >= 3);
   if (fill) { ctx.fillStyle = fill; ctx.fill(); }
   ctx.setLineDash(dash); ctx.strokeStyle = stroke; ctx.lineWidth = lineWidth; ctx.stroke();
   ctx.restore();
@@ -2038,25 +2058,27 @@ function drawBackgroundLayers(m) {
   if (cleanedImg.complete && cleanedImg.naturalWidth > 0 && Number(m.cleaned_version || 0) > 0) drawCrispImage(cleanedImg);
 }
 function roomLabelXY(z) {
-  if (z && Array.isArray(z.label_xy) && z.label_xy.length >= 2) return z.label_xy;
-  const poly = Array.isArray(z?.polygon) ? z.polygon : [];
-  if (!poly.length) return [0, 0];
-  return [poly.reduce((a, p) => a + p[0], 0) / poly.length, poly.reduce((a, p) => a + p[1], 0) / poly.length];
+  if (isFinitePair(z?.label_xy)) return z.label_xy;
+  const pts = finitePts(z?.polygon);
+  if (!pts.length) return [0, 0];
+  return [pts.reduce((a, p) => a + p[0], 0) / pts.length, pts.reduce((a, p) => a + p[1], 0) / pts.length];
 }
 function colorWithAlpha(col, hexAlpha, fallback) {
   return (typeof col === 'string' && /^#[0-9a-fA-F]{6}$/.test(col)) ? (col + hexAlpha) : fallback;
 }
 function drawOneRoomZone(z, col) {
-  if (!Array.isArray(z?.polygon) || z.polygon.length === 0) return;
+  const pts = finitePts(z?.polygon);
+  if (pts.length < 3) return;
   const sel = selectedRooms.has(z.id);
-  if (sel) drawPoly(z.polygon, colorWithAlpha(col, '55', 'rgba(96,165,250,0.33)'), 'rgba(15,23,42,0.85)', [], 4.5);
-  drawPoly(z.polygon, sel ? null : colorWithAlpha(col, '22', 'rgba(96,165,250,0.13)'), sel ? '#ffffff' : col, sel ? [] : [4, 4]);
-  const [lx, ly] = roomLabelXY(z);
+  const label = z.name || '';
+  if (sel) drawPoly(pts, colorWithAlpha(col, '55', 'rgba(96,165,250,0.33)'), 'rgba(15,23,42,0.85)', [], 4.5);
+  drawPoly(pts, sel ? null : colorWithAlpha(col, '22', 'rgba(96,165,250,0.13)'), sel ? '#ffffff' : col, sel ? [] : [4, 4]);
+  const [lx, ly] = roomLabelXY({ ...z, polygon: pts });
   const [tx, ty] = worldToCanvas(lx, ly);
   drawUprightText(tx, ty, () => {
     ctx.font = 'bold 12px Inter,sans-serif'; ctx.textAlign = 'center';
-    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 3; ctx.strokeText(z.name, 0, 0);
-    ctx.fillStyle = '#e2e8f0'; ctx.fillText(z.name, 0, 0);
+    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 3; ctx.strokeText(label, 0, 0);
+    ctx.fillStyle = '#e2e8f0'; ctx.fillText(label, 0, 0);
   });
 }
 function drawDotAtWorld(pt, r) {
@@ -2064,7 +2086,8 @@ function drawDotAtWorld(pt, r) {
   ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
 }
 function drawOneDivider(dv) {
-  const pts = dv.points || [];
+  if (!dv || typeof dv !== 'object') return;
+  const pts = finitePts(dv.points);
   if (pts.length < 2) return;
   const hl = isHighlighted('divider', dv.id);
   ctx.save();
@@ -2088,9 +2111,10 @@ function drawOneDivider(dv) {
   ctx.restore();
 }
 function drawPolyLabel(poly, label, color) {
-  if (!label || !Array.isArray(poly) || poly.length < 3) return;
-  const cx = poly.reduce((a, p) => a + p[0], 0) / poly.length;
-  const cy = poly.reduce((a, p) => a + p[1], 0) / poly.length;
+  const pts = finitePts(poly);
+  if (!label || pts.length < 3) return;
+  const cx = pts.reduce((a, p) => a + p[0], 0) / pts.length;
+  const cy = pts.reduce((a, p) => a + p[1], 0) / pts.length;
   const [tx, ty] = worldToCanvas(cx, cy);
   drawUprightText(tx, ty, () => {
     ctx.font = 'bold 10px Inter,sans-serif'; ctx.textAlign = 'center';
@@ -2113,12 +2137,16 @@ function toggleZoneVisualStyle(on, isBo, hl) {
     lbl: hl ? '#ffffff' : base.lbl,
   };
 }
+function renderToggleZonePoly(pts, z, kind) {
+  const on = z.enabled !== false, hl = isHighlighted(kind, z.id);
+  const style = toggleZoneVisualStyle(on, kind === 'brush_off', hl);
+  if (hl) drawPoly(pts, style.fill, 'rgba(15,23,42,0.85)', [], 5.5);
+  drawPoly(pts, hl ? null : style.fill, style.stroke, style.dash, hl ? 3.5 : 2);
+  drawPolyLabel(pts, z.name || '', style.lbl);
+}
 function drawToggleZoneItem(z, kind) {
-  const on = z.enabled !== false, isBo = kind === 'brush_off', hl = isHighlighted(kind, z.id);
-  const style = toggleZoneVisualStyle(on, isBo, hl);
-  if (hl) drawPoly(z.polygon, style.fill, 'rgba(15,23,42,0.85)', [], 5.5);
-  drawPoly(z.polygon, hl ? null : style.fill, style.stroke, style.dash, hl ? 3.5 : 2);
-  drawPolyLabel(z.polygon, z.name, style.lbl);
+  const pts = (z && typeof z === 'object') ? finitePts(z.polygon) : [];
+  if (pts.length >= 3) renderToggleZonePoly(pts, z, kind);
 }
 function drawZoneOverlays() {
   const usedCols = new Set();
@@ -2404,11 +2432,15 @@ function resetCalibDisplay() {
   if (stEl) { stEl.innerText = 'Loading calibration...'; stEl.style.color = 'var(--muted)'; }
   setBtnDisabled('btn_calib_apply', true);
 }
+function clearCalibFlags() {
+  calibCancelPending = false;
+  calibPreserveErr = false;
+  calibPollErrShown = false;
+}
 function openCalib() {
   closeMenus();
   calibModalEpoch++;
-  calibCancelPending = false;
-  calibPreserveErr = false;
+  clearCalibFlags();
   resetCalibDisplay();
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
@@ -2419,8 +2451,7 @@ function openCalib() {
 function closeCalib() {
   calibModalEpoch++;
   calibLoadSeq++;
-  calibCancelPending = false;
-  calibPreserveErr = false;
+  clearCalibFlags();
   calibLoading = false;
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.close === 'function') dlg.close();
@@ -2481,18 +2512,18 @@ function scheduleCalibPoll(active) {
   if (active && calibModalVisible() && !document.hidden) calibTimer = setTimeout(refreshCalib, 800);
 }
 function shouldKeepCalibStatus(c, opts) {
-  if (calibPollErrShown) return false;
-  return Boolean(opts.preserveStatus || ((opts.preserveWhileActive || calibCancelPending || calibPreserveErr) && c.active));
+  if (opts.preserveStatus) return true;
+  if (c.error || calibPollErrShown) return false;
+  return Boolean((opts.preserveWhileActive || calibCancelPending || calibPreserveErr) && c.active);
 }
 function syncCalibStatusIfKept(c, opts) {
-  if (shouldKeepCalibStatus(c, opts)) return;
-  const recoverCancel = calibPollErrShown && calibCancelPending && c.active;
-  calibPreserveErr = false;
+  const wasPollErr = calibPollErrShown;
+  const keep = shouldKeepCalibStatus(c, opts);
   calibPollErrShown = false;
-  if (recoverCancel) {
-    setCalibStatusText('Cancelling calibration...', false);
-    return;
-  }
+  if (keep) return;
+  const recoverCancel = wasPollErr && calibCancelPending && c.active && !c.error;
+  calibPreserveErr = false;
+  if (recoverCancel) { setCalibStatusText('Cancelling calibration...', false); return; }
   const stEl = document.getElementById('calib_status');
   const [txt, col] = formatCalibStatus(c);
   stEl.innerText = txt; stEl.style.color = col;
@@ -2540,6 +2571,7 @@ function handleCalibActionError(e) {
   calibLoadSeq++;
   scheduleCalibPoll(activeCalibFlag);
   calibCancelPending = false;
+  calibPollErrShown = false;
   calibPreserveErr = true;
   setCalibStatusText(`ERROR: ${e.message || e}`, true);
   if (e?.status === 409) { void poll(); void refreshCalib({ preserveStatus: true }); }
@@ -2565,7 +2597,7 @@ function syncCancelPendingFlag(res, onlyWhileActive) {
 async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false) {
   if (calibActionStale(actionEpoch)) return;
   if (res?.success === false) {
-    calibLoadSeq++; scheduleCalibPoll(activeCalibFlag); calibCancelPending = false; calibPreserveErr = true;
+    calibLoadSeq++; scheduleCalibPoll(activeCalibFlag); calibCancelPending = false; calibPollErrShown = false; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
     return;
   }
@@ -2586,7 +2618,7 @@ async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false) {
 }
 async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive = false) {
   if (calibActionInFlight || busyIds.has(btnId)) return;
-  calibActionInFlight = true; calibCancelPending = false; calibPreserveErr = false; syncButtonStates();
+  calibActionInFlight = true; clearCalibFlags(); syncButtonStates();
   try {
     await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive));
   } finally {
@@ -2655,7 +2687,7 @@ function bindMenuDismiss() {
 function onCalibModalClose() {
   if (calibModalVisible()) return;
   calibModalEpoch++;
-  calibLoadSeq++; calibCancelPending = false; calibPreserveErr = false; calibLoading = false;
+  calibLoadSeq++; clearCalibFlags(); calibLoading = false;
   clearCalibTimer();
 }
 function onVisibilityChange() {
@@ -2792,6 +2824,7 @@ cv.addEventListener('touchstart', (ev) => {
     touchPinching = true;
     beginPinch(ev.touches[0].clientX, ev.touches[0].clientY, ev.touches[1].clientX, ev.touches[1].clientY);
   } else if (ev.touches.length === 1) {
+    pinchResidualTouch = false;
     const t = ev.touches[0];
     const [wx, wy] = eventWorldXY({ clientX: t.clientX, clientY: t.clientY });
     if (findDraftVertexAt(wx, wy, 20) >= 0) ev.preventDefault();
@@ -2811,9 +2844,14 @@ cv.addEventListener('touchmove', (ev) => {
   }
 }, { passive: false });
 const onTouchEnd = (ev) => {
-  if (touchPinching && (!ev.touches || ev.touches.length < 2)) {
+  const n = ev.touches ? ev.touches.length : 0;
+  if (touchPinching && n < 2) {
+    pinchResidualTouch = n >= 1;
     activePointers.clear();
     endPinch();
+  } else if (pinchResidualTouch && n === 0) {
+    pinchResidualTouch = false;
+    suppressClickUntil = Date.now() + 400;
   }
 };
 cv.addEventListener('touchend', onTouchEnd);

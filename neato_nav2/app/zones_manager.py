@@ -165,7 +165,7 @@ class ZonesManager:
 
     @staticmethod
     def _find_idx_by_id(entries: list, item_id: str) -> int:
-        return next((i for i, z in enumerate(entries) if z.get("id") == item_id), -1)
+        return next((i for i, z in enumerate(entries) if isinstance(z, dict) and z.get("id") == item_id), -1)
 
     def _replace_zone_by_id(self, existing: list, zid: str, entry: dict):
         idx = self._find_idx_by_id(existing, zid)
@@ -175,19 +175,25 @@ class ZonesManager:
         self._save_locked()
         return copy.deepcopy(entry)
 
+    @staticmethod
+    def _taken_ids(existing: list) -> set:
+        return {z.get("id") for z in existing if isinstance(z, dict) and z.get("id")}
+
     def _build_poly_zone_entry(self, default_name: str, slug_fb: str, zone: dict, existing: list) -> tuple:
         name = _clean_opt_str(zone.get("name"), default_name) or default_name
         raw_id = _validate_zone_id(_clean_opt_str(zone.get("id"), ""))
-        zid = raw_id or self._unique_id(_slugify(name, slug_fb), {z.get("id") for z in existing if z.get("id")})
+        zid = raw_id or self._unique_id(_slugify(name, slug_fb), self._taken_ids(existing))
         return raw_id, {"id": zid, "name": name, "enabled": _parse_enabled(zone.get("enabled"), True), "polygon": self._clean_polygon(zone.get("polygon"))}
 
-    def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict) -> dict:
+    def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict, update_only: bool = False) -> dict:
         with self.lock:
             existing = self.data.setdefault(key, [])
             raw_id, entry = self._build_poly_zone_entry(default_name, slug_fb, zone, existing)
             replaced = self._replace_zone_by_id(existing, entry["id"], entry) if raw_id else None
             if replaced is not None:
                 return replaced
+            if update_only:
+                raise KeyError(f"{default_name} '{raw_id or entry['id']}' not found")
             existing.append(entry)
             self._save_locked()
             return copy.deepcopy(entry)
@@ -211,14 +217,14 @@ class ZonesManager:
         with self.lock:
             existing = self.data.setdefault(key, [])
             before = len(existing)
-            self.data[key] = [z for z in existing if z.get("id") != zone_id]
+            self.data[key] = [z for z in existing if not isinstance(z, dict) or z.get("id") != zone_id]
             if len(self.data[key]) == before:
                 return False
             self._save_locked()
             return True
 
-    def upsert_keepout(self, zone: dict) -> dict:
-        return self._upsert_poly_zone("keepout_zones", "Keep-Out", "keepout", zone)
+    def upsert_keepout(self, zone: dict, update_only: bool = False) -> dict:
+        return self._upsert_poly_zone("keepout_zones", "Keep-Out", "keepout", zone, update_only=update_only)
 
     def toggle_keepout(self, zone_id: str, enabled=None) -> dict:
         return self._toggle_poly_zone("keepout_zones", "Keep-out zone", zone_id, enabled)
@@ -226,8 +232,8 @@ class ZonesManager:
     def delete_keepout(self, zone_id: str) -> bool:
         return self._delete_poly_zone("keepout_zones", zone_id)
 
-    def upsert_brush_off(self, zone: dict) -> dict:
-        return self._upsert_poly_zone("brush_off_zones", "Brush-Off", "brush_off", zone)
+    def upsert_brush_off(self, zone: dict, update_only: bool = False) -> dict:
+        return self._upsert_poly_zone("brush_off_zones", "Brush-Off", "brush_off", zone, update_only=update_only)
 
     def toggle_brush_off(self, zone_id: str, enabled=None) -> dict:
         return self._toggle_poly_zone("brush_off_zones", "Brush-off zone", zone_id, enabled)
@@ -240,7 +246,8 @@ class ZonesManager:
 
     def _resolve_cleaning_zone_id(self, zone: dict, name: str, existing: list) -> str:
         raw_id = _validate_zone_id(_clean_opt_str(zone.get("id"), ""))
-        return raw_id or self._unique_id(_slugify(name, "zone"), {z.get("id") for z in existing if z.get("id")})
+        taken = {z.get("id") for z in existing if isinstance(z, dict) and z.get("id")}
+        return raw_id or self._unique_id(_slugify(name, "zone"), taken)
 
     def _new_cleaning_zone_entry(self, zone: dict, existing: list) -> dict:
         name = _clean_opt_str(zone.get("name"), "Zone") or "Zone"
@@ -261,7 +268,7 @@ class ZonesManager:
     def delete_cleaning_zone(self, zone_id: str) -> bool:
         with self.lock:
             before = len(self.data["cleaning_zones"])
-            self.data["cleaning_zones"] = [z for z in self.data["cleaning_zones"] if z.get("id") != zone_id]
+            self.data["cleaning_zones"] = [z for z in self.data["cleaning_zones"] if not isinstance(z, dict) or z.get("id") != zone_id]
             if len(self.data["cleaning_zones"]) == before:
                 return False
             self._save_locked()
@@ -337,7 +344,7 @@ class ZonesManager:
 
     @staticmethod
     def _find_by_id(entries: list, item_id: str):
-        return next((entry for entry in entries if entry.get("id") == item_id), None)
+        return next((entry for entry in entries if isinstance(entry, dict) and entry.get("id") == item_id), None)
 
     @staticmethod
     def _poly_centroid(poly: list) -> list:
@@ -413,17 +420,32 @@ class ZonesManager:
         ap = active_paths()
         return pgm_path or ap["keepout_pgm"], yaml_path or ap["keepout_yaml"]
 
+    @staticmethod
+    def _keepout_origin(meta: dict) -> tuple:
+        orig = meta.get("origin")
+        if not isinstance(orig, (list, tuple)) or len(orig) < 2:
+            raise ValueError("Invalid map origin for keepout mask")
+        ox, oy = float(orig[0]), float(orig[1])
+        if not (math.isfinite(ox) and math.isfinite(oy)):
+            raise ValueError("Map origin must be finite")
+        return ox, oy
+
+    @classmethod
+    def _keepout_meta_params(cls, meta: dict) -> tuple:
+        w, h, res = int(meta["width"]), int(meta["height"]), float(meta["resolution"])
+        if w <= 0 or h <= 0 or not (math.isfinite(res) and res > 0.0):
+            raise ValueError(f"Invalid map metadata for keepout mask: {w}x{h} res={res!r}")
+        return (w, h, res, *cls._keepout_origin(meta))
+
     def compile_keepout_mask(self, meta: dict, pgm_path: str = None, yaml_path: str = None) -> dict:
         """Rasterize enabled keep-out polygons into a trinary Nav2 KeepoutFilter PGM/YAML."""
         pgm_path, yaml_path = self._resolve_keepout_paths(pgm_path, yaml_path)
         with self.lock:
-            w, h, res = int(meta["width"]), int(meta["height"]), float(meta["resolution"])
-            if not math.isfinite(res) or res <= 0.0:
-                raise ValueError(f"Invalid map resolution: {res!r}")
-            ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
+            w, h, res, ox, oy = self._keepout_meta_params(meta)
             img = Image.new("L", (w, h), 254)
             draw = ImageDraw.Draw(img)
-            enabled_count = sum(self._draw_keepout_poly(draw, z, h, res, ox, oy) for z in self.data["keepout_zones"])
+            ko_list = self.data.get("keepout_zones")
+            enabled_count = sum(self._draw_keepout_poly(draw, z, h, res, ox, oy) for z in (ko_list if isinstance(ko_list, list) else []))
             parent = os.path.dirname(pgm_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
