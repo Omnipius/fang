@@ -91,7 +91,6 @@ def _add_binary_sensors(desired: dict, prefix: str, avail: list, device: dict):
     desired[f"homeassistant/binary_sensor/{prefix}/error/config"] = err
 
 
-import os
 import re
 
 
@@ -137,6 +136,19 @@ def _dict_list(container, key: str) -> list:
     return raw if isinstance(raw, list) else []
 
 
+def _emit_zone_btns(desired: dict, prefix: str, avail: list, device: dict, cz_items: list, match_all: bool, used_oids: set):
+    for z in cz_items:
+        is_all = (_safe_zone_id(z) or "").lower() == "all"
+        if is_all == match_all:
+            _add_clean_zone_button(desired, prefix, avail, device, z, used_oids)
+
+
+def _add_zone_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: dict, used_oids: set):
+    cz_items = _dict_list(zones, "cleaning_zones")
+    _emit_zone_btns(desired, prefix, avail, device, cz_items, False, used_oids)
+    _emit_zone_btns(desired, prefix, avail, device, cz_items, True, used_oids)
+
+
 def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: dict):
     used_oids = set()
     for oid, name, icon, cmd, cat in (
@@ -151,8 +163,7 @@ def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: d
         if cat:
             cfg["entity_category"] = cat
         desired[f"homeassistant/button/{prefix}/{oid}/config"] = cfg
-    for z in _dict_list(zones, "cleaning_zones"):
-        _add_clean_zone_button(desired, prefix, avail, device, z, used_oids)
+    _add_zone_buttons(desired, prefix, avail, device, zones, used_oids)
 
 
 def _add_one_zone_switch(desired: dict, prefix: str, avail: list, device: dict, z, kind: str, label: str, icon: str):

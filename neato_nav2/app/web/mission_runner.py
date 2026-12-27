@@ -188,7 +188,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         if zone_ids is None:
             return all_zones, list(all_zones)
         wanted = set(zone_ids)
-        return all_zones, [z for z in all_zones if z.get("id") in wanted]
+        return all_zones, [z for z in all_zones if isinstance(z.get("id"), str) and z.get("id") in wanted]
 
     @staticmethod
     def _is_furniture_seg(seg) -> bool:

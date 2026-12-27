@@ -73,7 +73,7 @@ class TestWaveABFirmwareAndYaml(unittest.TestCase):
         self.assertIn("lds_ring_max_m()", h30)
         self.assertIn("if (fx < 0.080f) fx = 0.080f;", h30)
         self.assertIn("d_half_w + 0.072f", h35)
-        self.assertIn("d_rear_r + 0.09f", h20)
+        self.assertIn("turret_to_rear_m() + 0.09f", h20)
         self.assertIn("if (!std::isfinite(v))", h40)
         self.assertIn("std::isfinite(wb)", h40)
         self.assertIn("max_wall_mm", h10)

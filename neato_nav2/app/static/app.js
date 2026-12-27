@@ -12,7 +12,7 @@ let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
 let calibPreserveErr = false, calibActionsInFlight = 0, calibActionSeq = 0, calibLoading = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
-let calibCancelPending = false, calibPollErrShown = false, pinchResidualTouch = false;
+let calibCancelPending = false, calibPollErrShown = false, calibReopenedWhileInFlight = false, pinchResidualTouch = false;
 let dragPointerId = null, panPointerId = null;
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
@@ -262,8 +262,11 @@ function wrapAngle(a) {
 function isOriginPose(x, y, th) {
   return Math.abs(x) < 1e-4 && Math.abs(y) < 1e-4 && Math.abs(th) < 1e-4;
 }
+function isFiniteNum(v) {
+  return typeof v === 'number' && Number.isFinite(v);
+}
 function isFinitePose(p) {
-  return Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])) && Number.isFinite(Number(p[2] || 0));
+  return Array.isArray(p) && p.length >= 2 && isFiniteNum(p[0]) && isFiniteNum(p[1]) && (p[2] == null || isFiniteNum(p[2]));
 }
 function parseFinitePose(p) {
   return isFinitePose(p) ? [Number(p[0]), Number(p[1]), Number(p[2] || 0)] : null;
@@ -479,7 +482,7 @@ function restoreBusyBtnFocus(btn, hadFocus) {
   const ae = document.activeElement;
   if (!ae || ae === document.body) focusBtnOrFallback(btn);
 }
-async function withBusy(btnId, fn) {
+async function withBusy(btnId, fn, opts = {}) {
   const btn = document.getElementById(btnId);
   if (busyIds.has(btnId)) return null;
   const hadFocus = !!btn && document.activeElement === btn;
@@ -491,7 +494,7 @@ async function withBusy(btnId, fn) {
     busyIds.delete(btnId);
     if (btn) { btn.classList?.remove('busy'); btn.disabled = false; }
     syncButtonStates();
-    restoreBusyBtnFocus(btn, hadFocus);
+    if (!opts.skipFocusRestore) restoreBusyBtnFocus(btn, hadFocus);
   }
 }
 
@@ -511,7 +514,7 @@ function missionActionFlags(msState) {
     unmapped: meta?.has_real_map === false,
     engaged: !!status.engaged,
     dockedEngaged: !!(status.engaged && status.ext_pwr),
-    zoneCount: (zones.cleaning_zones || []).length,
+    zoneCount: cleanZoneItems(zones.cleaning_zones).length,
   };
 }
 function syncCleanButtons(f) {
@@ -726,8 +729,11 @@ function handleLoadFloorsError(e, quiet = false) {
   showToast(`Floor list refresh failed: ${msg}`);
   return false;
 }
+function isValidFloorsPayload(res) {
+  return Boolean(res && typeof res === 'object' && !Array.isArray(res) && Array.isArray(res.floors));
+}
 function applyFloorsResponse(sel, res) {
-  knownFloors = Array.isArray(res.floors) ? res.floors : [];
+  knownFloors = res.floors;
   activeFloorId = String(res.active_floor || res.active_floor_id || '');
   appendChildren(sel, knownFloors.map((fl) => makeFloorOption(fl, activeFloorId)));
   floorsLoaded = true;
@@ -744,6 +750,7 @@ async function loadFloors(opts = {}) {
   try {
     const res = await apiRequest('api/floors', null, 'GET');
     if (floorLoadStale(mySeq, myEp)) return false;
+    if (!isValidFloorsPayload(res)) throw new Error('Invalid floors payload');
     applyFloorsResponse(sel, res);
     return true;
   } catch (e) {
@@ -1491,7 +1498,7 @@ function clearPlanOverlays() {
   clearPreviewStats();
 }
 async function withZoneOp(key, fn) {
-  const scopedKey = `${activeFloorId || pollEpoch}:${key}`;
+  const scopedKey = `${activeFloorId || '__default__'}:${key}`;
   if (zoneOpsInFlight.has(scopedKey)) {
     const msg = 'Action already in progress for this zone.';
     setFoot(msg);
@@ -1699,7 +1706,7 @@ async function startClean(all) {
 function syncSelectAllBox() {
   const sa = document.getElementById('rooms_select_all');
   if (!sa) return;
-  const total = (zones.cleaning_zones || []).length, sel = selectedRooms.size;
+  const total = cleanZoneItems(zones.cleaning_zones).length, sel = selectedRooms.size;
   sa.checked = total > 0 && sel === total;
   sa.indeterminate = sel > 0 && sel < total;
   sa.parentElement?.classList?.toggle('disabled', total === 0);
@@ -1922,7 +1929,7 @@ function renderLists() {
 function renderOnboarding() {
   const card = document.getElementById('onboarding_card');
   if (!card) return;
-  const unmapped = !!meta && (meta.has_real_map === false || (meta.has_real_map === undefined && meta.width <= 160 && meta.height <= 160 && (zones.cleaning_zones || []).length === 0));
+  const unmapped = !!meta && (meta.has_real_map === false || (meta.has_real_map === undefined && meta.width <= 160 && meta.height <= 160 && cleanZoneItems(zones.cleaning_zones).length === 0));
   card.hidden = !unmapped;
 }
 function formatNavLabel(err) {
@@ -2213,10 +2220,10 @@ function drawToggleZoneItem(z, kind) {
 }
 function drawZoneOverlays() {
   const usedCols = new Set();
-  (zones.cleaning_zones || []).forEach((z, idx) => drawOneRoomZone(z, distinctRoomColor(z, idx, usedCols)));
-  (zones.room_dividers || []).forEach(drawOneDivider);
-  (zones.keepout_zones || []).forEach(k => drawToggleZoneItem(k, 'keepout'));
-  (zones.brush_off_zones || []).forEach(b => drawToggleZoneItem(b, 'brush_off'));
+  cleanZoneItems(zones.cleaning_zones).forEach((z, idx) => drawOneRoomZone(z, distinctRoomColor(z, idx, usedCols)));
+  cleanZoneItems(zones.room_dividers).forEach(drawOneDivider);
+  cleanZoneItems(zones.keepout_zones).forEach(k => drawToggleZoneItem(k, 'keepout'));
+  cleanZoneItems(zones.brush_off_zones).forEach(b => drawToggleZoneItem(b, 'brush_off'));
 }
 function segStrokeColor(ph) {
   return (ph.startsWith('transit') || ph.endsWith('_rev')) ? '#64748b' : '#06b6d4';
@@ -2516,6 +2523,7 @@ function openCalib() {
   closeMenus();
   calibModalEpoch++;
   clearCalibFlags();
+  calibReopenedWhileInFlight = isCalibActionInFlight();
   resetCalibDisplay();
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
@@ -2540,13 +2548,17 @@ function toggleCpp() {
   document.getElementById('btn_calib_cpp')?.setAttribute('aria-expanded', String(open));
 }
 function formatCalibProgress(c) {
-  const hasSteps = Number.isFinite(c.progress) && Number.isFinite(c.total_steps);
+  const hasSteps = Number.isFinite(c.progress) && Number.isFinite(c.total_steps) && c.total_steps > 0 && c.progress >= 0;
   return hasSteps ? ` (${c.progress}/${c.total_steps})` : '';
+}
+function formatCalibIdleOrActive(c) {
+  if (!c.active && calibReopenedWhileInFlight) return ['Waiting for previous request...', 'var(--calib-warn)'];
+  const msg = c.message || (c.active ? 'Running...' : 'Ready');
+  return c.active ? [`${msg}${formatCalibProgress(c)}`, 'var(--calib-warn)'] : [msg, 'var(--calib-ok)'];
 }
 function formatCalibStatus(c) {
   if (c.error) return [`ERROR: ${c.error}`, 'var(--calib-err)'];
-  const msg = c.message || (c.active ? 'Running...' : 'Ready');
-  return c.active ? [`${msg}${formatCalibProgress(c)}`, 'var(--calib-warn)'] : [msg, 'var(--calib-ok)'];
+  return formatCalibIdleOrActive(c);
 }
 function formatCalibUserSummary(k) {
   if (!k || k.wheel_base_m == null) return '';
@@ -2685,8 +2697,14 @@ function applyCalibOkMsg(okMsg, onlyWhileActive, errTxt) {
   }
   if (okMsg && (!onlyWhileActive || activeCalibFlag)) setCalibStatusText(okMsg);
 }
+function maybeRefreshStaleActiveCalib(res, actionEpoch) {
+  if (!calibActionStale(actionEpoch) && (res?.started === true || res?.status?.active === true)) {
+    void refreshCalib();
+  }
+}
 async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq) {
-  if (calibActionStale(actionEpoch) || myActSeq !== calibActionSeq) return;
+  if (myActSeq !== calibActionSeq) { maybeRefreshStaleActiveCalib(res, actionEpoch); return; }
+  if (calibActionStale(actionEpoch)) return;
   if (res?.success === false) {
     calibLoadSeq++; scheduleCalibPoll(activeCalibFlag); calibCancelPending = false; calibPollErrShown = false; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
@@ -2720,9 +2738,10 @@ async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive
   clearCalibFlags();
   syncButtonStates();
   try {
-    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive, myActSeq));
+    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive, myActSeq), { skipFocusRestore: true });
   } finally {
     calibActionsInFlight = Math.max(0, calibActionsInFlight - 1);
+    if (!calibActionsInFlight) calibReopenedWhileInFlight = false;
     syncButtonStates();
     restoreBusyBtnFocus(btn, hadFocus);
   }

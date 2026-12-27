@@ -135,7 +135,8 @@ def reap_dead_proc(mgr, dead_proc) -> None:
 
 
 def _is_enabled_keepout(z) -> bool:
-    return isinstance(z, dict) and bool(z.get("enabled", True))
+    from zones_meta_helpers import zone_is_enabled
+    return zone_is_enabled(z)
 
 
 def count_enabled_keepouts(zones_mgr) -> int:

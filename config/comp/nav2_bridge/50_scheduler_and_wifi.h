@@ -85,7 +85,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       uart_consec_timeouts++;
       ESP_LOGW(TAG, "UART wait %d timed out (%u ms, consec=%d)", (int) wait_state, (unsigned) tout, uart_consec_timeouts);
       if (wait_state == WAIT_LDS) {
-        last_lds_ms = now_ms;
+        last_lds_attempt_ms = now_ms;
         fast_cycles_since_lds = 0;
       } else if (wait_state == WAIT_ANALOG) {
         last_analog_ms = now_ms;
@@ -224,9 +224,10 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
     bool contact_zone = (lds_front_m < (t_front + 0.155f) || (bumper_cooldown_ms > 0 && (now_ms - bumper_cooldown_ms) < 3500));
     uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 2400 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 2200 : 2800);
-    bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
-                   (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= lds_cd));
+    bool lds_due = (last_lds_attempt_ms == 0 && fast_cycles_since_lds >= 1) ||
+                   (last_lds_attempt_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_attempt_ms >= lds_cd));
     if (!suppress_lds && lds_due) {
+      last_lds_attempt_ms = now_ms;
       write_uart_line(uart, "GetLDSScan");
       wait_state = WAIT_LDS;
       wait_sent_ms = now_ms;

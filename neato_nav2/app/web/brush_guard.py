@@ -63,11 +63,17 @@ def _brush_sample_points(pose, brush_offset_x_m: float = 0.105, brush_half_w: fl
     ]
 
 
-def _enabled_poly(z):
-    if not isinstance(z, dict) or z.get("enabled", True) is False:
+def _valid_poly_pts(poly):
+    from zones_meta_helpers import valid_centroid_pt
+    if not isinstance(poly, list):
         return None
-    poly = z.get("polygon")
-    return poly if isinstance(poly, list) and len(poly) >= 3 else None
+    pts = list(filter(lambda p: p is not None, map(valid_centroid_pt, poly)))
+    return pts if len(pts) >= 3 else None
+
+
+def _enabled_poly(z):
+    from zones_meta_helpers import zone_is_enabled
+    return _valid_poly_pts(z.get("polygon")) if zone_is_enabled(z) else None
 
 
 def _zone_matches_pts(z: dict, pts: list, pad_m: float) -> bool:

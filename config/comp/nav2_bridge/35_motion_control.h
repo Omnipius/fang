@@ -50,7 +50,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       last_analog_ms = 0;
       last_chg_ms = 0;
       lds_post_stop_scans = 0;
-      if (!lds_tap_active) last_lds_ms = 0;
+      if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
       emit_frame("#E MOVE_DONE\x1A");
     } else if (move_dir < 0.0f && last_lds_ms > 0 && (now_ms - last_lds_ms < (lds_tap_active ? 1200u : 2500u)) &&
                eval_arc_clearance(-0.07f, 0.0f, d_half_w, 0.35f) < 0.012f) {
@@ -78,7 +78,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     if (fabsf(yaw_err) < tol) {
       ctrl_mode = MODE_IDLE;
       lds_post_stop_scans = 0;
-      if (!lds_tap_active) last_lds_ms = 0;
+      if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
       immediate_stop = true;
       emit_frame("#E ROTATE_DONE\x1A");
     } else if (now_ms - rot_stall_ms > 3000) {
@@ -192,7 +192,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           if (fabsf(yaw_err) < 0.055f) {
             ctrl_mode = MODE_IDLE;
             lds_post_stop_scans = 0;
-            if (!lds_tap_active) last_lds_ms = 0;
+            if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
             immediate_stop = (fabsf(v_cmd) < 0.02f);
             soft_stop = !immediate_stop;
             emit_frame("#E REACHED\x1A");
@@ -215,7 +215,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
         } else {
           ctrl_mode = MODE_IDLE;
           lds_post_stop_scans = 0;
-          if (!lds_tap_active) last_lds_ms = 0;
+          if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
           soft_stop = true;
           emit_frame("#E REACHED\x1A");
         }

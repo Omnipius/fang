@@ -75,15 +75,35 @@ def _env_float(name: str, default_val: float, lo: float = None, hi: float = None
     return _clamp_val(val, lo, hi) if math.isfinite(val) else default_val
 
 
-def _replace_scalar_line(raw: str, pat, value_str: str) -> str:
-    body, eol = _split_line_eol(raw)
+def _scalar_comment_tail(val: str) -> str:
+    if val[:1] in ('"', "'"):
+        end = _find_quoted_val_end(val)
+        return val[end:] if end >= 0 else ""
+    idx = val.find("#")
+    if idx <= 0 or not val[idx - 1].isspace():
+        return ""
+    return val[len(val[:idx].rstrip()):]
+
+
+def _replace_scalar_at(lines: list, i: int, pat, value_str: str) -> int:
+    body, eol = _split_line_eol(lines[i])
     m = pat.match(body)
-    return f"{m.group(1)}{value_str}{eol}" if m else raw
+    if not m:
+        return i + 1
+    val = body[m.end():]
+    if val[:1] in ('"', "'") and _find_quoted_val_end(val) < 0:
+        _replace_yaml_fn_multiline(lines, i, f"{m.group(1)}{value_str}", val, eol)
+        return i + 1
+    lines[i] = f"{m.group(1)}{value_str}{_scalar_comment_tail(val)}{eol}"
+    return i + 1
 
 
 def _replace_yaml_scalar(text: str, key: str, value_str: str) -> str:
     pat = re.compile(rf"^(\s*{re.escape(key)}:\s*)")
-    return "".join(_replace_scalar_line(raw, pat, value_str) for raw in _split_crlf_keepends(text))
+    lines, i = _split_crlf_keepends(text), 0
+    while i < len(lines):
+        i = _replace_scalar_at(lines, i, pat, value_str)
+    return "".join(lines)
 
 
 def _sec_header_match(ln: str, section: str) -> bool:
@@ -161,7 +181,8 @@ def _escape_json_yaml(yaml_path: str) -> str:
 
 
 def _is_doc_marker_line(ln: str) -> bool:
-    return ln.strip() in ("---", "...")
+    body = _split_line_eol(ln)[0]
+    return body in ("---", "...") or body.startswith(("--- ", "... "))
 
 
 def _yaml_fn_multiline_tail(lines: list, start: int, q: str) -> tuple:
@@ -203,10 +224,32 @@ def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
     return True
 
 
+def _line_opens_quote(body: str) -> str:
+    m = re.match(r"^\s*[^:#\s]+:\s*(['\"])", body)
+    if not m:
+        return ""
+    return m.group(1) if _find_quoted_val_end(body[m.end() - 1:]) < 0 else ""
+
+
+def _step_open_quote(body: str, open_q: str) -> str:
+    from map_yaml_scalars import _line_closes_quote
+    return "" if _line_closes_quote(body, open_q, _find_closing_q) else open_q
+
+
+def _step_section_line(lines: list, i: int, open_q: str, escaped: str):
+    body = _split_line_eol(lines[i])[0]
+    if open_q:
+        return False, _step_open_quote(body, open_q)
+    if _is_top_level_key_line(lines[i]) or _replace_yaml_fn_line(lines, i, escaped):
+        return True, ""
+    return False, _line_opens_quote(body)
+
+
 def _replace_in_section(lines: list, start: int, escaped: str) -> None:
-    i = start
-    while i < len(lines) and not _is_top_level_key_line(lines[i]):
-        if _replace_yaml_fn_line(lines, i, escaped):
+    i, open_q = start, ""
+    while i < len(lines):
+        done, open_q = _step_section_line(lines, i, open_q, escaped)
+        if done:
             return
         i += 1
 

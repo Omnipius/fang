@@ -13,7 +13,7 @@ import threading
 import numpy as np
 from PIL import Image, ImageDraw
 
-from zones_meta_helpers import keepout_meta_params, keepout_origin, poly_centroid, valid_centroid_pt
+from zones_meta_helpers import keepout_meta_params, keepout_origin, poly_centroid, valid_centroid_pt, zone_is_enabled
 from room_partition import ROOM_PALETTE, migrate_legacy_dividers, partition_rooms_data, snap_divider_endpoints_to_walls
 from web.paths import active_paths
 
@@ -409,7 +409,12 @@ class ZonesManager:
         pt = valid_centroid_pt(v)
         if pt is None:
             return None
-        return (int(round((pt[0] - ox) / res)), h - 1 - int(round((pt[1] - oy) / res)))
+        try:
+            px = int(round((pt[0] - ox) / res))
+            py = h - 1 - int(round((pt[1] - oy) / res))
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return (px, py) if (abs(px) <= 10_000_000 and abs(py) <= 10_000_000) else None
 
     @classmethod
     def _keepout_px_pts(cls, polygon: list, h: int, res: float, ox: float, oy: float):
@@ -420,7 +425,7 @@ class ZonesManager:
 
     @classmethod
     def _keepout_enabled_poly(cls, z):
-        if not isinstance(z, dict) or not z.get("enabled", True):
+        if not zone_is_enabled(z):
             return None
         poly = z.get("polygon")
         return poly if isinstance(poly, list) else None

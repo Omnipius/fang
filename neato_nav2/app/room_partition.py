@@ -90,14 +90,20 @@ def _poly_centroid(poly: list) -> tuple:
     return sum(float(p[0]) for p in poly) / n, sum(float(p[1]) for p in poly) / n
 
 
+def _clean_item_name_id(item: dict, fallback_name: str, slugify_fn) -> tuple:
+    rname = str(item.get("name") or "").strip() or fallback_name
+    raw_id = item.get("id").strip() if isinstance(item.get("id"), str) else ""
+    return raw_id or slugify_fn(rname, "room"), rname
+
+
 def _make_legacy_label(z: dict, idx: int, f_rs, f_cs, main_free: np.ndarray, meta: dict, slugify_fn) -> dict:
     h = main_free.shape[0]
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
     cx, cy = _poly_centroid(z["polygon"])
     best_i = int(np.argmin((f_rs - (h - 1 - (cy - oy) / res)) ** 2 + (f_cs - ((cx - ox) / res)) ** 2))
-    rname = z.get("name") or "Room"
+    rid, rname = _clean_item_name_id(z, "Room", slugify_fn)
     return {
-        "id": z.get("id") or slugify_fn(rname, "room"), "name": rname,
+        "id": rid, "name": rname,
         "color": z.get("color") or ROOM_PALETTE[idx % len(ROOM_PALETTE)],
         "anchor": _rc2w(int(f_rs[best_i]), int(f_cs[best_i]), h, ox, oy, res),
     }
@@ -339,9 +345,9 @@ def _next_default_room_name(used_names: set, single_undivided: bool) -> str:
 def _assign_room_identity(ro: dict, r_idx: int, existing_labels: list, used_idx: set, used_ids: set, used_names: set, single_undivided: bool, meta: dict, slugify_fn, unique_id_fn) -> tuple:
     matched = _match_room_label(ro["mask"], existing_labels, used_idx, meta)
     if matched:
-        rname = str(matched.get("name") or f"Room {r_idx + 1}").strip()
+        base_id, rname = _clean_item_name_id(matched, f"Room {r_idx + 1}", slugify_fn)
         rcolor = matched.get("color") or ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
-        rid = unique_id_fn(matched.get("id") or slugify_fn(rname, "room"), used_ids)
+        rid = unique_id_fn(base_id, used_ids)
     else:
         rname = _next_default_room_name(used_names, single_undivided)
         rcolor = ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]

@@ -43,7 +43,7 @@ class TestWaveACFirmwareAndYaml(unittest.TestCase):
         self.assertIn("d_rear_r + laser_x_offset", h10)
         self.assertIn("if (max_wall_mm <= min_wall_mm)", h10)
         self.assertIn("return false;", h10)
-        self.assertIn("-(d_rear_r + 0.09f) - laser_x_offset", _rd("20_uart_and_sensors.h"))
+        self.assertIn("-(turret_to_rear_m() + 0.09f)", _rd("20_uart_and_sensors.h"))
         self.assertIn("lds_left_lat_m", _rd("35_motion_control.h"))
         self.assertIn("if (lds_max_mm <= lds_min_mm)", _rd("40_tcp_protocol.h"))
 

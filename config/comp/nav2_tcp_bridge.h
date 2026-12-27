@@ -320,6 +320,7 @@ inline int ext_pwr = 0;
 inline float vext_v = 0.0f;
 inline float fuel_pct = 0.0f;
 inline uint32_t last_lds_ms = 0;
+inline uint32_t last_lds_attempt_ms = 0;
 inline uint32_t last_lds_rearm_ms = 0;
 inline float lds_scan_odom_x = 0.0f;
 inline float lds_scan_odom_y = 0.0f;
@@ -1094,6 +1095,7 @@ inline void reset_auto_state() {
   w_cmd = 0.0f;
   last_ctrl_ms = esphome::millis();
   last_lds_ms = 0;
+  last_lds_attempt_ms = 0;
   last_lds_rearm_ms = 0;
   lds_scan_odom_x = 0.0f;
   lds_scan_odom_y = 0.0f;
@@ -1639,21 +1641,28 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         if (!escape_ok &&
             (v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH ||
              (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE)) {
+          bool rear_tight = (last_lds_ms > 0 && (now_ms - last_lds_ms < 1200) &&
+                             lds_rear_m < (turret_to_rear_m() + 0.10f));
           if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
-            bool rear_tight = (last_lds_ms > 0 && (now_ms - last_lds_ms < 1200) &&
-                               lds_rear_m < (turret_to_rear_m() + 0.10f));
             if (rear_tight) {
               brake_and_retract(uart, 1, 1, 25);
             } else {
               brake_and_retract(uart, -6, -6, 40);
             }
             lds_post_stop_scans = 0;
-            if (!lds_tap_active) last_lds_ms = 0;
+            if (!lds_tap_active) {
+              last_lds_ms = 0;
+              last_lds_attempt_ms = 0;
+            }
             emit_bumper_event(bmask);
           } else if (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f) {
-            brake_and_retract(uart, -2, -2, 35);
+            if (rear_tight) {
+              brake_and_retract(uart, 1, 1, 25);
+            } else {
+              brake_and_retract(uart, -2, -2, 35);
+            }
           }
         }
       }
@@ -1880,8 +1889,8 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float px_w = (px_raw + py_raw * u) * inv_s;
     float py_w = (py_raw - px_raw * u) * inv_s;
     float ry_w = -side_s * (py_w + laser_y_offset);
-    const float x_lo = -(d_rear_r + 0.09f) - laser_x_offset;
-    const float x_hi = (d_front_x - laser_x_offset) + 0.08f;
+    const float x_lo = -(turret_to_rear_m() + 0.09f);
+    const float x_hi = turret_to_front_m() + 0.08f;
     if (px_w >= x_lo && px_w <= x_hi &&
         ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
         n_rw < 64) {
@@ -1947,7 +1956,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
           lds_edge_fit_sin_wy = sinf(lds_edge_fit_wall_odom_yaw);
           lds_edge_fit_cos_wy = cosf(lds_edge_fit_wall_odom_yaw);
           lds_edge_fit_ry_center_proj = (ry_zero - slope * laser_x_offset) * cos_fit;
-          lds_edge_fit_ry_front_proj = (ry_zero + slope * (d_front_x - laser_x_offset)) * cos_fit;
+          lds_edge_fit_ry_front_proj = (ry_zero + slope * turret_to_front_m()) * cos_fit;
         }
       }
     }
@@ -2082,6 +2091,7 @@ inline void ingest_lds_scan_360(
     compute_lds_edge_scan_cache(dist_mm, scan_oth);
   }
   last_lds_ms = now_ms;
+  last_lds_attempt_ms = now_ms;
   lds_scan_odom_x = scan_ox;
   lds_scan_odom_y = scan_oy;
   lds_scan_odom_th = scan_oth;
@@ -2135,9 +2145,12 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
     memset(lds_dist_mm, 0, sizeof(lds_dist_mm));
     lds_front_m = lds_left_m = lds_right_m = lds_rear_m = 9.9f;
     lds_left_lat_m = lds_right_lat_m = 9.9f;
-    if (!lds_tap_active) last_lds_ms = 0;
+    if (!lds_tap_active) {
+      last_lds_ms = 0;
+      last_lds_attempt_ms = 0;
+    }
     clear_lds_scan_cache();
-    if (auto_mode && (wheels_moving || ctrl_mode == MODE_PATH ||
+    if (auto_mode && (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_VEL ||
                       ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE)) {
       stop_wheels_only(uart);
       ctrl_mode = MODE_IDLE;
@@ -2198,8 +2211,9 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
       lds_front_m = lds_left_m = lds_right_m = lds_rear_m = 9.9f;
       lds_left_lat_m = lds_right_lat_m = 9.9f;
       last_lds_ms = 0;
+      last_lds_attempt_ms = 0;
       clear_lds_scan_cache();
-      if (wheels_moving || ctrl_mode == MODE_PATH ||
+      if (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_VEL ||
           ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE) {
         stop_wheels_only(uart);
         ctrl_mode = MODE_IDLE;
@@ -2277,6 +2291,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       uart_recover_step = 0;
       uart_consec_timeouts = 0;
       last_lds_ms = 0;
+      last_lds_attempt_ms = 0;
       last_analog_ms = 0;
       clean_motor_rearm_ms = 0;
       last_motion_ms = esphome::millis();
@@ -2607,7 +2622,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       last_analog_ms = 0;
       last_chg_ms = 0;
       lds_post_stop_scans = 0;
-      if (!lds_tap_active) last_lds_ms = 0;
+      if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
       emit_frame("#E MOVE_DONE\x1A");
     } else if (move_dir < 0.0f && last_lds_ms > 0 && (now_ms - last_lds_ms < (lds_tap_active ? 1200u : 2500u)) &&
                eval_arc_clearance(-0.07f, 0.0f, d_half_w, 0.35f) < 0.012f) {
@@ -2635,7 +2650,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     if (fabsf(yaw_err) < tol) {
       ctrl_mode = MODE_IDLE;
       lds_post_stop_scans = 0;
-      if (!lds_tap_active) last_lds_ms = 0;
+      if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
       immediate_stop = true;
       emit_frame("#E ROTATE_DONE\x1A");
     } else if (now_ms - rot_stall_ms > 3000) {
@@ -2749,7 +2764,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           if (fabsf(yaw_err) < 0.055f) {
             ctrl_mode = MODE_IDLE;
             lds_post_stop_scans = 0;
-            if (!lds_tap_active) last_lds_ms = 0;
+            if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
             immediate_stop = (fabsf(v_cmd) < 0.02f);
             soft_stop = !immediate_stop;
             emit_frame("#E REACHED\x1A");
@@ -2772,7 +2787,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
         } else {
           ctrl_mode = MODE_IDLE;
           lds_post_stop_scans = 0;
-          if (!lds_tap_active) last_lds_ms = 0;
+          if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
           soft_stop = true;
           emit_frame("#E REACHED\x1A");
         }
@@ -3406,7 +3421,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     lds_post_stop_scans = 0;
     lds_axis_prev_valid = false;
     lds_room_axis_valid = false;
-    if (!lds_tap_active) last_lds_ms = 0;
+    if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
     emit_frame("#ACK STOP_WHEELS\x1A");
     return;
   }
@@ -3845,7 +3860,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       uart_consec_timeouts++;
       ESP_LOGW(TAG, "UART wait %d timed out (%u ms, consec=%d)", (int) wait_state, (unsigned) tout, uart_consec_timeouts);
       if (wait_state == WAIT_LDS) {
-        last_lds_ms = now_ms;
+        last_lds_attempt_ms = now_ms;
         fast_cycles_since_lds = 0;
       } else if (wait_state == WAIT_ANALOG) {
         last_analog_ms = now_ms;
@@ -3984,9 +3999,10 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
     bool contact_zone = (lds_front_m < (t_front + 0.155f) || (bumper_cooldown_ms > 0 && (now_ms - bumper_cooldown_ms) < 3500));
     uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 2400 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 2200 : 2800);
-    bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
-                   (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= lds_cd));
+    bool lds_due = (last_lds_attempt_ms == 0 && fast_cycles_since_lds >= 1) ||
+                   (last_lds_attempt_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_attempt_ms >= lds_cd));
     if (!suppress_lds && lds_due) {
+      last_lds_attempt_ms = now_ms;
       write_uart_line(uart, "GetLDSScan");
       wait_state = WAIT_LDS;
       wait_sent_ms = now_ms;

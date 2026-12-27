@@ -282,6 +282,10 @@ class DockControllerMixin:
         return self.dock_result == "DOCKED" or self.ext_pwr == 1 or self.vext_v >= 10.0
 
     def _capped_recovery_pull(self, req_mm: int, label: str) -> bool:
+        self._wait_fresh_scan(timeout=2.0)
+        if not getattr(self, "_last_wait_scan_fresh", True):
+            self.get_logger().warning(f"{label}: fresh forward scan unavailable; aborting recovery pull")
+            return False
         pull_mm = self._cap_pull_forward_mm(req_mm)
         if pull_mm <= 25:
             self.get_logger().warning(f"{label}: forward clearance too tight (capped={pull_mm}mm); aborting recovery")
@@ -317,7 +321,7 @@ class DockControllerMixin:
         return self._eval_dock_backup_post_wait(attempt_num, has_more)
 
     def _recover_dock_rear_bump(self, attempt_num: int, has_more: bool) -> str:
-        self.get_logger().warning(f"Dock attempt {attempt_num} hit rear wheel-drop; waiting for +80mm forward clear")
+        self.get_logger().warning(f"Dock attempt {attempt_num} hit rear wheel-drop; waiting for +70mm forward clear")
         time.sleep(1.3)
         if self.wheel_drops:
             self.get_logger().error(f"Dock attempt {attempt_num}: wheel drop persisted after forward clear; aborting dock")

@@ -68,10 +68,28 @@ def keepout_origin(meta: dict) -> tuple:
     return pt
 
 
+_FALSE_ENABLED_STRS = ("", "0", "false", "no", "off")
+
+
+def _val_is_enabled(val) -> bool:
+    if val is None or isinstance(val, bool):
+        return bool(val)
+    if isinstance(val, (int, float)):
+        return bool(val) and math.isfinite(float(val))
+    return str(val).strip().lower() not in _FALSE_ENABLED_STRS
+
+
+def zone_is_enabled(z) -> bool:
+    """Return True if z is a dict whose enabled flag is truthy (defaults True when omitted)."""
+    return isinstance(z, dict) and _val_is_enabled(z.get("enabled", True))
+
+
 def keepout_meta_params(meta: dict) -> tuple:
     if not isinstance(meta, dict):
         raise ValueError("Invalid map metadata for keepout mask")
     w = pos_nonbool_int(meta.get("width"), "width")
     h = pos_nonbool_int(meta.get("height"), "height")
     res = pos_nonbool_float(meta.get("resolution"), "resolution")
+    if res < 1e-4 or (w * h) > 400_000_000:
+        raise ValueError("Invalid map metadata bounds for keepout mask")
     return (w, h, res, *keepout_origin(meta))

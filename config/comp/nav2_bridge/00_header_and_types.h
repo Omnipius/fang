@@ -320,6 +320,7 @@ inline int ext_pwr = 0;
 inline float vext_v = 0.0f;
 inline float fuel_pct = 0.0f;
 inline uint32_t last_lds_ms = 0;
+inline uint32_t last_lds_attempt_ms = 0;
 inline uint32_t last_lds_rearm_ms = 0;
 inline float lds_scan_odom_x = 0.0f;
 inline float lds_scan_odom_y = 0.0f;

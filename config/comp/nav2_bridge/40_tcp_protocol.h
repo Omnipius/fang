@@ -187,7 +187,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     lds_post_stop_scans = 0;
     lds_axis_prev_valid = false;
     lds_room_axis_valid = false;
-    if (!lds_tap_active) last_lds_ms = 0;
+    if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
     emit_frame("#ACK STOP_WHEELS\x1A");
     return;
   }

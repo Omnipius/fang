@@ -352,7 +352,8 @@ class MqttBridge:
 
     @staticmethod
     def _ko_state_payload(ko: dict) -> str:
-        return "ON" if ko.get("enabled", True) else "OFF"
+        from zones_meta_helpers import zone_is_enabled
+        return "ON" if zone_is_enabled(ko) else "OFF"
 
     @staticmethod
     def _valid_zone_id(z) -> str:

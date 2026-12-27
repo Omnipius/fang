@@ -616,6 +616,7 @@ inline void reset_auto_state() {
   w_cmd = 0.0f;
   last_ctrl_ms = esphome::millis();
   last_lds_ms = 0;
+  last_lds_attempt_ms = 0;
   last_lds_rearm_ms = 0;
   lds_scan_odom_x = 0.0f;
   lds_scan_odom_y = 0.0f;
