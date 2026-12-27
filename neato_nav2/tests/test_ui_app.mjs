@@ -1825,7 +1825,7 @@ test('Wave V UI fixes: retry real withBusy focus, hidden ancestor check, calib 4
   // 4. runCalibStep sets activeCalibFlag even when follow-up refreshCalib fails; closeCalib bumps calibLoadSeq
   getEl('calib_modal').open = true;
   stepRefreshFail = true;
-  vm.runInContext('activeCalibFlag = false; calibActionInFlight = false; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  vm.runInContext('activeCalibFlag = false; calibActionsInFlight = 0; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
   await sandbox.runCalibStep('spin');
   assert.equal(vm.runInContext('activeCalibFlag', sandbox), true);
   stepRefreshFail = false;
@@ -1885,15 +1885,15 @@ test('Wave W UI fixes: normal clicks pass through endPinch, calibApply disabled 
   vm.runInContext('suppressClickUntil = Date.now() + 400;', sandbox);
   sandbox.resetPointerState();
   assert.equal(vm.runInContext('suppressClickUntil', sandbox), 0);
-  // 2. syncCalibButtons keeps btn_calib_apply disabled when calibActionInFlight is true
-  vm.runInContext('hasCalibDraft = true; activeCalibFlag = false; calibActionInFlight = true;', sandbox);
+  // 2. syncCalibButtons keeps btn_calib_apply disabled when calibActionsInFlight > 0
+  vm.runInContext('hasCalibDraft = true; activeCalibFlag = false; calibActionsInFlight = 1;', sandbox);
   sandbox.syncCalibButtons(false);
   assert.equal(getEl('btn_calib_apply').disabled, true);
-  // 3. runCalibAction clears calibActionInFlight before withBusy restores focus to #btn_calib_reset
+  // 3. runCalibAction clears calibActionsInFlight and restores focus to #btn_calib_reset
   let resetFocused = false;
   getEl('btn_calib_reset').focus = () => { resetFocused = true; };
   getEl('calib_modal').open = true;
-  vm.runInContext('calibActionInFlight = false; activeCalibFlag = false; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  vm.runInContext('calibActionsInFlight = 0; activeCalibFlag = false; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
   doc.activeElement = getEl('btn_calib_reset');
   const rp = sandbox.runCalibAction('btn_calib_reset', 'api/calibration/reset', {});
   doc.activeElement = doc.body;
@@ -1960,7 +1960,7 @@ test('Wave X UI fixes: calibModalEpoch survives poll, cancel clears on idle, poi
   const { sandbox, getEl, doc } = ctx;
   // 1. calibTimer/refreshCalib bumping calibLoadSeq mid-action does NOT discard cancelCalib error
   getEl('calib_modal').open = true;
-  vm.runInContext('activeCalibFlag = true; calibActionInFlight = false; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  vm.runInContext('activeCalibFlag = true; calibActionsInFlight = 0; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
   const cp1 = sandbox.cancelCalib();
   cancelGetResp = { active: true, draft: {}, progress: 2, total_steps: 4, message: 'Spinning' };
   await sandbox.refreshCalib();
@@ -2051,13 +2051,13 @@ test('Wave Y UI fixes: pointerId move guard, clearDragPanState, calibTimer clear
   assert.equal(vm.runInContext('panState', sandbox), null);
   // 2. Non-409 calibration action error clears calibTimer when idle, keeps polling when active
   getEl('calib_modal').open = true;
-  vm.runInContext('activeCalibFlag = false; calibActionInFlight = false; calibTimer = 12345; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  vm.runInContext('activeCalibFlag = false; calibActionsInFlight = 0; calibTimer = 12345; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
   const errIdleP = sandbox.cancelCalib();
   rejectCancel(Object.assign(new Error('Boom 500'), { status: 500 }));
   await errIdleP;
   assert.equal(vm.runInContext('calibTimer', sandbox), null);
   assert.match(getEl('calib_status').innerText, /Boom 500/);
-  vm.runInContext('activeCalibFlag = true; calibActionInFlight = false; calibTimer = null;', sandbox);
+  vm.runInContext('activeCalibFlag = true; calibActionsInFlight = 0; calibTimer = null;', sandbox);
   const errP = sandbox.cancelCalib();
   rejectCancel(Object.assign(new Error('Boom 500'), { status: 500 }));
   await errP;
@@ -2101,7 +2101,7 @@ test('Wave Z review v23: active calib error polling, visibility pause, openCalib
   sandbox.bindControlInputs();
   getEl('calib_modal').open = true;
   // 1. {success: false} while active preserves polling
-  vm.runInContext('activeCalibFlag = true; calibActionInFlight = false; calibTimer = null;', sandbox);
+  vm.runInContext('activeCalibFlag = true; calibActionsInFlight = 0; calibTimer = null;', sandbox);
   await sandbox.cancelCalib();
   assert.notEqual(vm.runInContext('calibTimer', sandbox), null);
   assert.match(getEl('calib_status').innerText, /cancel busy/);
@@ -2299,7 +2299,7 @@ test('Wave AC review v26: calibPollErrShown precedence, unified zone lock/epoch/
 test('Wave AD review v27: loadMeta strictness, malformed zones normalization, cancel bypass, resetPointerState, and render guards', async () => {
   let metaResp = { width: 10, height: 10, resolution: true, origin: [0, 0] };
   let cancelCalled = false;
-  let zonesResp = { cleaning_zones: [null, { id: 'r1', name: 'R1', polygon: [[0, 0], [2, 0], [2, 2]] }], keepout_zones: null, brush_off_zones: 'bad', room_dividers: [null] };
+  let zonesResp = { cleaning_zones: [null, { id: 'r1', name: 'R1', polygon: [[0, 0], [2, 0], [2, 2]] }], keepout_zones: [], brush_off_zones: [], room_dividers: [null] };
   const ctx = loadAppSandbox(async (url) => {
     if (url === 'api/meta') return { ok: true, status: 200, json: async () => metaResp };
     if (url === 'api/zones') return { ok: true, status: 200, json: async () => zonesResp };
@@ -2310,21 +2310,25 @@ test('Wave AD review v27: loadMeta strictness, malformed zones normalization, ca
   const { sandbox, getEl } = ctx;
   // 1. loadMeta rejects boolean resolution via isValidMeta
   await assert.rejects(() => sandbox.loadMeta(), /Invalid map metadata/);
-  // 2. refreshZones normalizes non-list and null zone entries safely
+  // 2. refreshZones normalizes null zone entries safely
   await sandbox.refreshZones();
   assert.equal(vm.runInContext('zones.cleaning_zones.length', sandbox), 1);
   assert.equal(vm.runInContext('zones.keepout_zones.length', sandbox), 0);
   assert.equal(vm.runInContext('zones.brush_off_zones.length', sandbox), 0);
   assert.equal(vm.runInContext('zones.room_dividers.length', sandbox), 0);
+  const norm = sandbox.normalizeZonesPayload({ cleaning_zones: [null, { id: 'r1' }], keepout_zones: null, brush_off_zones: 'bad' });
+  assert.equal(norm.cleaning_zones.length, 1);
+  assert.equal(norm.keepout_zones.length, 0);
+  assert.equal(norm.brush_off_zones.length, 0);
   assert.equal(sandbox.findPolyZoneAt([null, { id: 'k', polygon: [[0, 0], [1, 0], [1, 1]] }], 0.2, 0.2).id, 'k');
   vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] };', sandbox);
   assert.equal(sandbox.findDividerAtWorld(0, 0), null);
   vm.runInContext('highlightedItem = { kind: "keepout", id: "missing" };', sandbox);
   sandbox.pruneHighlight();
   assert.equal(vm.runInContext('highlightedItem', sandbox), null);
-  // 3. cancelCalib bypasses calibActionInFlight and does not overwrite res.status.error
+  // 3. cancelCalib bypasses calibActionsInFlight and does not overwrite res.status.error
   getEl('calib_modal').open = true;
-  vm.runInContext('calibActionInFlight = true; activeCalibFlag = true;', sandbox);
+  vm.runInContext('calibActionsInFlight = 1; activeCalibFlag = true;', sandbox);
   await sandbox.cancelCalib();
   assert.equal(cancelCalled, true);
   assert.match(getEl('calib_status').innerText, /Abort err/);
@@ -2332,16 +2336,106 @@ test('Wave AD review v27: loadMeta strictness, malformed zones normalization, ca
   vm.runInContext('pinchResidualTouch = true;', sandbox);
   sandbox.resetPointerState();
   assert.equal(vm.runInContext('pinchResidualTouch', sandbox), false);
-  // 5. withZoneOp gives feedback when locked; post-request floor switch skips clearPlanOverlays
-  vm.runInContext('zoneOpsInFlight.add("zone:keepout:k9");', sandbox);
+  // 5. withZoneOp gives feedback (foot + toast) when locked
+  vm.runInContext('activeFloorId = "f1"; zoneOpsInFlight.add("f1:zone:keepout:k9");', sandbox);
   await sandbox.withZoneOp('zone:keepout:k9', async () => {});
   assert.match(getEl('foot').innerText, /already in progress/);
-  // 6. eventWorldXY and non-zone renderers handle malformed inputs
+  assert.match(getEl('toast_txt').innerText, /already in progress/);
+  // 6. eventWorldXY returns null on 0x0 rect; non-zone renderers handle malformed inputs
   getEl('cv').getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
-  assert.deepEqual(Array.from(sandbox.eventWorldXY({ clientX: 5, clientY: 5 })), [0, 0]);
+  assert.equal(sandbox.eventWorldXY({ clientX: 5, clientY: 5 }), null);
   vm.runInContext('st.scan = [null, [1, 2]];', sandbox);
   sandbox.drawOnePreviewSeg([null, [1, 2]], {}, false);
   sandbox.drawStrokePath([null, [1, 2]], [], 1, '#fff');
   sandbox.drawActualSeg(null, [1, 2]);
   sandbox.drawLiveScan({});
+});
+
+test('Wave AE review v28: calib concurrency refcount, cancel err preservation, eventWorldXY null guards, strict zones/meta, floor switch, and render guards', async () => {
+  let resolveStep, resolveCancel, zonesRefreshCalls = 0, navCalls = 0;
+  let badZonesMode = 'none';
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/calibration/step') return new Promise((r) => { resolveStep = r; });
+    if (url === 'api/calibration/cancel') return new Promise((r) => { resolveCancel = r; });
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => ({ active: false, draft: {}, message: 'Ready' }) };
+    if (url === 'api/navigate') { navCalls++; return { ok: true, status: 200, json: async () => ({ success: true }) }; }
+    if (url === 'api/zones/dividers' || url === 'api/zones/keepout' || url === 'api/zones/keepout/k1/toggle') {
+      vm.runInContext('pollEpoch++;', sandbox);
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    }
+    if (url === 'api/zones') {
+      zonesRefreshCalls++;
+      if (badZonesMode === 'bad_json') return { ok: true, status: 200, json: async () => { throw new SyntaxError('HTML'); } };
+      if (badZonesMode === 'empty') return { ok: true, status: 200, json: async () => ({}) };
+      if (badZonesMode === 'bad_field') return { ok: true, status: 200, json: async () => ({ cleaning_zones: 'bad' }) };
+      return { ok: true, status: 200, json: async () => ({ cleaning_zones: [{ id: 'r1', name: 'R1', polygon: [[0, 0], [2, 0], [2, 2]] }], keepout_zones: [], brush_off_zones: [], room_dividers: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: {}, mission: {} }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. Concurrent runCalibStep + cancelCalib keeps ref-count active & ignores stale step reply
+  getEl('calib_modal').open = true;
+  const pStep = sandbox.runCalibStep('spin');
+  const pCancel = sandbox.cancelCalib();
+  assert.equal(vm.runInContext('calibActionsInFlight', sandbox), 2);
+  resolveCancel({ ok: true, status: 200, json: async () => ({ success: true, active: false, status: { active: false, error: 'Abort err' } }) });
+  await pCancel;
+  assert.equal(vm.runInContext('calibActionsInFlight', sandbox), 1);
+  assert.match(getEl('calib_status').innerText, /Abort err/);
+  resolveStep({ ok: true, status: 200, json: async () => ({ success: true, started: true }) });
+  await pStep;
+  assert.equal(vm.runInContext('calibActionsInFlight', sandbox), 0);
+  assert.equal(vm.runInContext('activeCalibFlag', sandbox), false);
+  // 2. formatCalibStatus omits undefined steps
+  assert.deepEqual(Array.from(sandbox.formatCalibStatus({ active: true })), ['Running...', 'var(--calib-warn)']);
+  // 3. eventWorldXY null guards prevent phantom navigate on 0x0 rect or missing coords
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0] }; mode = "nav";', sandbox);
+  getEl('cv').getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+  assert.equal(sandbox.eventWorldXY({}), null);
+  await getEl('cv')._emit('click', { clientX: 10, clientY: 10 });
+  assert.equal(navCalls, 0);
+  // 4. refreshZones rejects bad JSON / {} / non-array field and preserves last-good state
+  await sandbox.refreshZones();
+  vm.runInContext('selectedRooms.add("r1");', sandbox);
+  for (const m of ['bad_json', 'empty', 'bad_field']) {
+    badZonesMode = m;
+    await assert.rejects(() => sandbox.refreshZones());
+    assert.equal(vm.runInContext('zones.cleaning_zones.length', sandbox), 1);
+    assert.equal(vm.runInContext('selectedRooms.size', sandbox), 1);
+  }
+  badZonesMode = 'none';
+  // 5. Floor switch mid-saveDrawnDivider, saveDrawnZone, toggleKeepout skips clearPlanOverlays & refreshZonesSafe
+  const beforeCalls = zonesRefreshCalls;
+  vm.runInContext('preview = { segments: [[[0,0],[1,1],"edge"]] }; polyPts = [[0,0],[1,0],[1,1]]; mode = "draw_divider";', sandbox);
+  await sandbox.saveDrawnDivider(0, false);
+  assert.ok(vm.runInContext('preview !== null', sandbox));
+  vm.runInContext('mode = "draw_ko";', sandbox);
+  await sandbox.saveDrawnZone(0, false);
+  assert.ok(vm.runInContext('preview !== null', sandbox));
+  await sandbox.toggleKeepout('k1');
+  assert.ok(vm.runInContext('preview !== null', sandbox));
+  assert.equal(zonesRefreshCalls, beforeCalls);
+  // 6. Render, meta, zone ID, nearestRoomToPoint, floor-scoped lock & drawRobotHull guards
+  vm.runInContext('preview = { segments: "bad" };', sandbox);
+  sandbox.drawPreviewSegments({}, false);
+  sandbox.drawOnePreviewSeg([[0, 0], [1, 1], 123], {}, false);
+  assert.equal(sandbox.cleanZoneItems([null, [], { id: '' }, { id: 'ok' }]).length, 1);
+  vm.runInContext('zones.cleaning_zones = [{ name: "NoId", polygon: [[0,0],[1,0],[1,1]] }, { id: "r2", name: "R2", polygon: [[0,0],[1,0],[1,1]] }];', sandbox);
+  sandbox.toggleAllRooms(true);
+  assert.deepEqual(Array.from(vm.runInContext('Array.from(selectedRooms)', sandbox)), ['r2']);
+  vm.runInContext('zones.room_dividers = [{ points: [[1,0],[1,2]] }, { id: "d_ok", points: [[1.05,0],[1.05,2]] }];', sandbox);
+  assert.equal(sandbox.findDividerAtWorld(1.0, 1.0, 20), 'd_ok');
+  assert.equal(sandbox.isValidMeta({ width: '100', height: 100, resolution: 0.05, origin: [0, 0] }), false);
+  assert.equal(sandbox.isValidMeta({ width: 10.5, height: 100, resolution: 0.05, origin: [0, 0] }), false);
+  assert.equal(sandbox.isValidMeta({ width: 2e6, height: 100, resolution: 0.05, origin: [0, 0] }), false);
+  vm.runInContext('zones.cleaning_zones = [{ id: "ghost", polygon: [] }, { id: "real", polygon: [[2,2],[3,2],[3,3]] }];', sandbox);
+  assert.equal(sandbox.nearestRoomToPoint([0.1, 0.1]).id, 'real');
+  vm.runInContext('activeFloorId = "f2"; zoneOpsInFlight.add("f1:zone:keepout:k2");', sandbox);
+  let f2Ran = false;
+  await sandbox.withZoneOp('zone:keepout:k2', async () => { f2Ran = true; });
+  assert.equal(f2Ran, true);
+  vm.runInContext('zones.cleaning_zones = [null, { id: "r3", name: "R3", polygon: [[0,0],[1,0],[1,1]] }];', sandbox);
+  sandbox.renderLists();
+  vm.runInContext('animPose = null;', sandbox);
+  sandbox.drawRobotHull({ amcl: [NaN, 0, 0], odom: [0.5, 0.5, 0] });
 });

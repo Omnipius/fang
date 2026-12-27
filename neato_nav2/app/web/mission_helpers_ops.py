@@ -186,11 +186,24 @@ def _first_nonempty(*vals) -> str:
     return ""
 
 
+def _parse_port_val(val, default: int = 9100) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        port = int(str(val).strip() or str(default))
+    except (ValueError, TypeError):
+        return default
+    return port if 1 <= port <= 65535 else default
+
+
 def _robot_host_port(mgr) -> tuple:
     import os
+    from web.config import _env_port
     host = _first_nonempty(getattr(mgr, "robot_host", ""), os.environ.get("NEATO_HOST"), os.environ.get("NEATO_ROBOT_HOST"))
-    raw_port = _first_nonempty(getattr(mgr, "robot_port", None), os.environ.get("NEATO_PORT"), os.environ.get("NEATO_ROBOT_PORT"), "9100")
-    return host, int(raw_port)
+    attr_port = getattr(mgr, "robot_port", None)
+    if attr_port is not None:
+        return host, _parse_port_val(attr_port, 9100)
+    return host, _env_port("NEATO_PORT", _env_port("NEATO_ROBOT_PORT", 9100))
 
 
 def _tcp_query_charger(host: str, port: int, timeout_s: float) -> dict:

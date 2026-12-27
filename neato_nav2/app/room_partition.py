@@ -117,7 +117,7 @@ def migrate_legacy_dividers(data: dict, main_free: np.ndarray, meta: dict, slugi
     if len(f_rs) == 0:
         return
     labels, raw_segs = [], []
-    for z in data.get("cleaning_zones") or []:
+    for z in _as_list(data.get("cleaning_zones")):
         migrate_one_zone(z, labels, raw_segs, f_rs, f_cs, main_free, meta, slugify_fn, _make_legacy_label, _collect_poly_divider_runs)
     data["room_labels"] = labels
     data["room_dividers"] = [{"id": f"div_{idx + 1}", "points": seg} for idx, seg in enumerate(_dedup_segments(raw_segs))]
@@ -158,19 +158,21 @@ def _snap_max_ext(h: int, w: int, res: float) -> int:
 
 
 def _origin_valid(origin) -> bool:
-    return isinstance(origin, (list, tuple)) and len(origin) >= 2
+    from zones_meta_helpers import valid_centroid_pt
+    return valid_centroid_pt(origin) is not None
 
 
 def _resolution_valid(raw_res) -> bool:
+    from zones_meta_helpers import pos_nonbool_float
     try:
-        r = float(raw_res)
-        return math.isfinite(r) and r > 0.0
-    except (TypeError, ValueError):
+        pos_nonbool_float(raw_res, "resolution")
+        return True
+    except ValueError:
         return False
 
 
 def _has_valid_meta(meta: dict) -> bool:
-    return bool(meta) and _resolution_valid(meta.get("resolution")) and _origin_valid(meta.get("origin"))
+    return isinstance(meta, dict) and _resolution_valid(meta.get("resolution")) and _origin_valid(meta.get("origin"))
 
 
 def _clamp_rc(rc: tuple, h: int, w: int) -> tuple:
@@ -337,7 +339,7 @@ def _next_default_room_name(used_names: set, single_undivided: bool) -> str:
 def _assign_room_identity(ro: dict, r_idx: int, existing_labels: list, used_idx: set, used_ids: set, used_names: set, single_undivided: bool, meta: dict, slugify_fn, unique_id_fn) -> tuple:
     matched = _match_room_label(ro["mask"], existing_labels, used_idx, meta)
     if matched:
-        rname = (matched.get("name") or f"Room {r_idx + 1}").strip()
+        rname = str(matched.get("name") or f"Room {r_idx + 1}").strip()
         rcolor = matched.get("color") or ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
         rid = unique_id_fn(matched.get("id") or slugify_fn(rname, "room"), used_ids)
     else:

@@ -656,6 +656,8 @@ inline void reset_auto_state() {
   lds_left_m = 9.9f;
   lds_right_m = 9.9f;
   lds_rear_m = 9.9f;
+  lds_left_lat_m = 9.9f;
+  lds_right_lat_m = 9.9f;
   for (int i = 0; i < 72; ++i) {
     lds_ring[i] = 9.9f;
     lds_ring_px[i] = 0.0f;

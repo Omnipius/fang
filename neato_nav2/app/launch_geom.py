@@ -75,20 +75,26 @@ def _env_float(name: str, default_val: float, lo: float = None, hi: float = None
     return _clamp_val(val, lo, hi) if math.isfinite(val) else default_val
 
 
+def _replace_scalar_line(raw: str, pat, value_str: str) -> str:
+    body, eol = _split_line_eol(raw)
+    m = pat.match(body)
+    return f"{m.group(1)}{value_str}{eol}" if m else raw
+
+
 def _replace_yaml_scalar(text: str, key: str, value_str: str) -> str:
-    pat = re.compile(rf"^(\s*{re.escape(key)}:\s*).*$", re.MULTILINE)
-    return pat.sub(lambda m: f"{m.group(1)}{value_str}", text)
+    pat = re.compile(rf"^(\s*{re.escape(key)}:\s*)")
+    return "".join(_replace_scalar_line(raw, pat, value_str) for raw in _split_crlf_keepends(text))
 
 
 def _sec_header_match(ln: str, section: str) -> bool:
-    return bool(re.match(rf"^{re.escape(section)}:\s*(?:#.*)?$", ln))
+    return bool(re.match(rf"^{re.escape(section)}:\s*(?:#.*)?$", _split_line_eol(ln)[0]))
 
 
 def _is_top_level_key_line(ln: str) -> bool:
     return bool(ln.strip()) and not ln[0].isspace() and not ln.lstrip().startswith("#")
 
 
-_CRLF_SPLIT_RE = re.compile(r"\r\n|\n|\r|\u2028|\u2029")
+_CRLF_SPLIT_RE = re.compile(r"\r\n|\n|\r|\u2028|\u2029|\x85")
 _UNICODE_LINE_SEPS = ("\u2028", "\u2029", "\x85", "\x0b", "\x0c")
 
 
@@ -105,7 +111,7 @@ def _split_crlf_keepends(text: str) -> list:
 def _split_line_eol(raw: str) -> tuple:
     if raw.endswith("\r\n"):
         return raw[:-2], "\r\n"
-    if raw.endswith(("\n", "\r", "\u2028", "\u2029")):
+    if raw.endswith(("\n", "\r", "\u2028", "\u2029", "\x85")):
         return raw[:-1], raw[-1]
     return raw, ""
 
@@ -240,9 +246,19 @@ def use_nav2_controller(backend: str = None) -> bool:
     return str(raw).strip().lower() == "ros2_cmd_vel"
 
 
+def _scalar_cmp_pat(key: str):
+    return re.compile(rf"^(\s*{re.escape(key)}\s*:\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*(?:#.*)?)$")
+
+
+def _replace_scalar_cmp_line(raw: str, pat, value_str: str, pred) -> str:
+    body, eol = _split_line_eol(raw)
+    m = pat.match(body)
+    return f"{m.group(1)}{value_str}{m.group(3)}{eol}" if (m and pred(float(m.group(2)))) else raw
+
+
 def _replace_yaml_scalar_lt(text: str, key: str, value_str: str, max_existing: float) -> str:
-    pat = re.compile(rf"^(\s*{re.escape(key)}\s*:\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*(?:#.*)?)$", re.MULTILINE)
-    return pat.sub(lambda m: f"{m.group(1)}{value_str}{m.group(3)}" if float(m.group(2)) < max_existing else m.group(0), text)
+    pat = _scalar_cmp_pat(key)
+    return "".join(_replace_scalar_cmp_line(raw, pat, value_str, lambda v: v < max_existing) for raw in _split_crlf_keepends(text))
 
 
 def publish_laser_tf_enabled() -> bool:
@@ -261,8 +277,8 @@ def _apply_vel_overrides(out: str) -> str:
 
 
 def _replace_yaml_scalar_gt(text: str, key: str, value_str: str, min_existing: float) -> str:
-    pat = re.compile(rf"^(\s*{re.escape(key)}\s*:\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*(?:#.*)?)$", re.MULTILINE)
-    return pat.sub(lambda m: f"{m.group(1)}{value_str}{m.group(3)}" if float(m.group(2)) > min_existing else m.group(0), text)
+    pat = _scalar_cmp_pat(key)
+    return "".join(_replace_scalar_cmp_line(raw, pat, value_str, lambda v: v > min_existing) for raw in _split_crlf_keepends(text))
 
 
 def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float, map_paths: dict = None) -> str:

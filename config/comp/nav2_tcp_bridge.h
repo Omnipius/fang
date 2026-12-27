@@ -67,7 +67,8 @@ inline float laser_x_offset = DEFAULT_LASER_X_OFFSET;
 inline float lds_lat_offset_m = DEFAULT_LDS_LAT_OFFSET_M;
 inline float wall_sensor_zero_mm = DEFAULT_WALL_SENSOR_ZERO_MM;
 
-inline float turret_to_front_m() { return d_front_x - laser_x_offset; }
+inline float turret_to_front_m() { return fmaxf(0.05f, d_front_x - laser_x_offset); }
+inline float turret_to_rear_m() { return fmaxf(0.05f, d_rear_r + laser_x_offset); }
 inline float turret_to_fcorner_m() { return hypotf(turret_to_front_m(), d_half_w); }
 static constexpr float MAX_LIN_VEL = 0.24f;
 static constexpr float CLEAN_MAX_LIN_VEL = 0.22f;
@@ -1133,6 +1134,8 @@ inline void reset_auto_state() {
   lds_left_m = 9.9f;
   lds_right_m = 9.9f;
   lds_rear_m = 9.9f;
+  lds_left_lat_m = 9.9f;
+  lds_right_lat_m = 9.9f;
   for (int i = 0; i < 72; ++i) {
     lds_ring[i] = 9.9f;
     lds_ring_px[i] = 0.0f;
@@ -1640,7 +1643,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
             bumper_cooldown_ms = now_ms;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
             bool rear_tight = (last_lds_ms > 0 && (now_ms - last_lds_ms < 1200) &&
-                               lds_rear_m < (d_rear_r + laser_x_offset + 0.10f));
+                               lds_rear_m < (turret_to_rear_m() + 0.10f));
             if (rear_tight) {
               brake_and_retract(uart, 1, 1, 25);
             } else {
@@ -2192,6 +2195,9 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
         lds_ring_py[i] = 0.0f;
       }
       memset(lds_dist_mm, 0, sizeof(lds_dist_mm));
+      lds_front_m = lds_left_m = lds_right_m = lds_rear_m = 9.9f;
+      lds_left_lat_m = lds_right_lat_m = 9.9f;
+      last_lds_ms = 0;
       clear_lds_scan_cache();
       if (wheels_moving || ctrl_mode == MODE_PATH ||
           ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE) {
@@ -2525,10 +2531,10 @@ inline float eval_arc_clearance(
   float max_reach = fabsf(v) * look_s + fmaxf(0.42f, body_r + 0.15f);
   float max_reach2 = max_reach * max_reach;
   for (int b = 0; b < 72; ++b) {
-    if (!full_ring && b > 15 && b < 57) continue;
     float r = lds_ring[b];
     if (r >= r_ring_max || r < r_min_m) continue;
     float px = lds_ring_px[b];
+    if (!full_ring && px < -0.05f) continue;
     float py = lds_ring_py[b];
     if (px * px + py * py > max_reach2) continue;
     if (straight_rev && (px >= 0.0f || fabsf(py) >= (half_w - 0.004f))) continue;

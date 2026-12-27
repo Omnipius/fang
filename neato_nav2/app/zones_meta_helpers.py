@@ -6,7 +6,7 @@ import math
 
 
 def _is_real_num(val) -> bool:
-    return (not isinstance(val, bool)) and val is not None
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
 def _parse_finite_float(val, label: str) -> float:
@@ -23,6 +23,8 @@ def _parse_finite_float(val, label: str) -> float:
 
 def pos_nonbool_int(val, label: str) -> int:
     fv = _parse_finite_float(val, label)
+    if not fv.is_integer():
+        raise ValueError(f"Invalid map {label}")
     iv = int(fv) if abs(fv) <= 1e6 else 0
     if iv <= 0:
         raise ValueError(f"Invalid map {label}")

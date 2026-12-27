@@ -179,12 +179,16 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self.thread = threading.Thread(target=self._run, args=(zone_plans, bool(vacuum), bool(brush), bool(dock_after), bool(remap_mode), bool(remap_auto_save), bool(skip_furniture_loops)), daemon=True)
             self.thread.start()
 
+    def _valid_cleaning_zones(self) -> list:
+        raw = (self.mgr.zones_mgr.get_all() or {}).get("cleaning_zones")
+        return [z for z in raw if isinstance(z, dict)] if isinstance(raw, list) else []
+
     def _select_zones(self, zone_ids):
-        all_zones = self.mgr.zones_mgr.get_all()["cleaning_zones"]
+        all_zones = self._valid_cleaning_zones()
         if zone_ids is None:
             return all_zones, list(all_zones)
         wanted = set(zone_ids)
-        return all_zones, [z for z in all_zones if z["id"] in wanted]
+        return all_zones, [z for z in all_zones if z.get("id") in wanted]
 
     @staticmethod
     def _is_furniture_seg(seg) -> bool:

@@ -327,7 +327,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
             bumper_cooldown_ms = now_ms;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
             bool rear_tight = (last_lds_ms > 0 && (now_ms - last_lds_ms < 1200) &&
-                               lds_rear_m < (d_rear_r + laser_x_offset + 0.10f));
+                               lds_rear_m < (turret_to_rear_m() + 0.10f));
             if (rear_tight) {
               brake_and_retract(uart, 1, 1, 25);
             } else {
@@ -879,6 +879,9 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
         lds_ring_py[i] = 0.0f;
       }
       memset(lds_dist_mm, 0, sizeof(lds_dist_mm));
+      lds_front_m = lds_left_m = lds_right_m = lds_rear_m = 9.9f;
+      lds_left_lat_m = lds_right_lat_m = 9.9f;
+      last_lds_ms = 0;
       clear_lds_scan_cache();
       if (wheels_moving || ctrl_mode == MODE_PATH ||
           ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE) {

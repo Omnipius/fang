@@ -234,9 +234,13 @@ class MissionReplanMixin:
         zps[0]["_segments"] = self._filter_replan_zone_segs(plan, zid)
         return zps[0]
 
+    def _valid_cleaning_zones(self) -> list:
+        raw_z = (self.mgr.zones_mgr.get_all() or {}).get("cleaning_zones")
+        return [z for z in raw_z if isinstance(z, dict)] if isinstance(raw_z, list) else []
+
     def _replan_single_zone(self, zid: str, cur_xy: tuple):
         try:
-            all_z = self.mgr.zones_mgr.get_all().get("cleaning_zones") or []
+            all_z = self._valid_cleaning_zones()
             target = list(filter(lambda z: z.get("id") == zid, all_z))
             return self._build_single_zone_plan(target, all_z, zid, cur_xy) if target else None
         except Exception as exc:

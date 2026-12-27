@@ -131,7 +131,7 @@ class WaveWVacuumTests(unittest.TestCase):
         with patch.dict(os.environ, {"NEATO_LDS_MIN_RANGE_M": "0.50"}):
             lo, hi = kch.wall_lds_mm_window(100.0)
             self.assertLessEqual(lo, hi)
-        self.assertEqual(wall_mm_bounds(0.14, 5.0, 550.0, 0.57), (140.0, 720.0))
+        self.assertEqual(wall_mm_bounds(0.14, 5.0, 550.0, 0.57), (140.0, 820.0))
         self.assertEqual(wall_mm_bounds(0.56, 5.0, 600.0, 0.168), (560.0, 1020.0))
         fit = MagicMock()
         logs = []

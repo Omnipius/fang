@@ -193,7 +193,6 @@ class DockControllerMixin:
         return self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0)), False
 
     def _fwd_pull_vals(self) -> list:
-        from chassis_geom import turret_extent_front_m
         min_r, max_r = float(getattr(self, "lds_min_range_m", 0.14)), float(getattr(self, "lds_max_range_m", 5.0))
         arc = self.last_ranges[335:] + self.last_ranges[:26]
         return [float(r) for r in arc if valid_fwd_range(r, lds_min_m=min_r, lds_max_m=max_r)]
@@ -282,9 +281,16 @@ class DockControllerMixin:
     def _dock_contacts_made(self) -> bool:
         return self.dock_result == "DOCKED" or self.ext_pwr == 1 or self.vext_v >= 10.0
 
+    def _capped_recovery_pull(self, req_mm: int, label: str) -> bool:
+        pull_mm = self._cap_pull_forward_mm(req_mm)
+        if pull_mm <= 25:
+            self.get_logger().warning(f"{label}: forward clearance too tight (capped={pull_mm}mm); aborting recovery")
+            return False
+        return self._send_wait_dock_step(f"#MOVE {pull_mm} 75", self.move_done_ev, 7.0)
+
     def _retry_after_dock_miss(self, attempt_num: int) -> str:
-        self.get_logger().warning(f"Dock attempt {attempt_num} missed contacts; pulling forward 320mm")
-        if not self._send_wait_dock_step("#MOVE 320 75", self.move_done_ev, 7.0):
+        self.get_logger().warning(f"Dock attempt {attempt_num} missed contacts; pulling forward up to 320mm")
+        if not self._capped_recovery_pull(320, f"dock_miss_fix_{attempt_num}"):
             return "fail"
         self._dock_recover_lost(f"dock_miss_fix_{attempt_num}")
         return "retry"
@@ -316,7 +322,7 @@ class DockControllerMixin:
         if self.wheel_drops:
             self.get_logger().error(f"Dock attempt {attempt_num}: wheel drop persisted after forward clear; aborting dock")
             return "fail"
-        if not has_more or not self._send_wait_dock_step("#MOVE 240 75", self.move_done_ev, 7.0):
+        if not has_more or not self._capped_recovery_pull(240, f"dock_bump_{attempt_num}"):
             return "fail"
         self._dock_recover_lost(f"dock_bump_{attempt_num}")
         return "retry"

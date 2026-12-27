@@ -112,11 +112,21 @@ def _zone_id_and_name(z):
     return (zid, str(z.get("name") or zid).strip()) if zid else (None, None)
 
 
-def _add_clean_zone_button(desired: dict, prefix: str, avail: list, device: dict, z):
+def _unique_btn_oid(base: str, used: set) -> str:
+    cand, n = base, 2
+    while cand in used:
+        cand = f"{base}_{n}"
+        n += 1
+    used.add(cand)
+    return cand
+
+
+def _add_clean_zone_button(desired: dict, prefix: str, avail: list, device: dict, z, used_oids: set = None):
     zid, zname = _zone_id_and_name(z)
     if not zid:
         return
-    oid = "clean_zone_all" if zid.lower() == "all" else f"clean_{zid}"
+    base_oid = "clean_zone_all" if zid.lower() == "all" else f"clean_{zid}"
+    oid = _unique_btn_oid(base_oid, used_oids) if used_oids is not None else base_oid
     cfg = _base_cfg(prefix, avail, device, oid, f"Clean {zname}", "button")
     cfg.update({"command_topic": f"{prefix}/cmd/clean/{zid}", "icon": "mdi:robot-vacuum-variant"})
     desired[f"homeassistant/button/{prefix}/{oid}/config"] = cfg
@@ -128,19 +138,21 @@ def _dict_list(container, key: str) -> list:
 
 
 def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: dict):
+    used_oids = set()
     for oid, name, icon, cmd, cat in (
         ("clean_all", "Clean All Zones", "mdi:broom", f"{prefix}/cmd/clean_all", None),
         ("stop", "Stop", "mdi:stop-circle-outline", f"{prefix}/cmd/stop", None),
         ("dock", "Return to Dock", "mdi:home-import-outline", f"{prefix}/cmd/dock", None),
         ("clear_error", "Clear Error", "mdi:alert-remove-outline", f"{prefix}/cmd/clear_error", "diagnostic"),
     ):
+        used_oids.add(oid)
         cfg = _base_cfg(prefix, avail, device, oid, name, "button")
         cfg.update({"command_topic": cmd, "icon": icon})
         if cat:
             cfg["entity_category"] = cat
         desired[f"homeassistant/button/{prefix}/{oid}/config"] = cfg
     for z in _dict_list(zones, "cleaning_zones"):
-        _add_clean_zone_button(desired, prefix, avail, device, z)
+        _add_clean_zone_button(desired, prefix, avail, device, z, used_oids)
 
 
 def _add_one_zone_switch(desired: dict, prefix: str, avail: list, device: dict, z, kind: str, label: str, icon: str):

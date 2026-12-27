@@ -134,8 +134,13 @@ def reap_dead_proc(mgr, dead_proc) -> None:
     apply_idle_if_stopped(mgr, n_ko)
 
 
+def _is_enabled_keepout(z) -> bool:
+    return isinstance(z, dict) and bool(z.get("enabled", True))
+
+
 def count_enabled_keepouts(zones_mgr) -> int:
-    return sum(1 for z in zones_mgr.get_all()["keepout_zones"] if z.get("enabled", True))
+    raw = (zones_mgr.get_all() or {}).get("keepout_zones")
+    return sum(1 for z in raw if _is_enabled_keepout(z)) if isinstance(raw, list) else 0
 
 
 def dock_msg_indicates_disconnect(msg_low: str) -> bool:

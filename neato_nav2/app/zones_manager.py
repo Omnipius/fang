@@ -110,12 +110,15 @@ class ZonesManager:
         return self.data[key]
 
     @staticmethod
-    def _normalize_loaded_lists(loaded: dict) -> dict:
+    def _dict_list_or_empty(raw) -> list:
+        return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+
+    @classmethod
+    def _normalize_loaded_lists(cls, loaded: dict) -> dict:
         for key in ("cleaning_zones", "keepout_zones", "brush_off_zones", "room_labels"):
-            if not isinstance(loaded.get(key), list):
-                loaded[key] = []
-        if "room_dividers" in loaded and not isinstance(loaded.get("room_dividers"), list):
-            loaded["room_dividers"] = []
+            loaded[key] = cls._dict_list_or_empty(loaded.get(key))
+        if "room_dividers" in loaded:
+            loaded["room_dividers"] = cls._dict_list_or_empty(loaded.get("room_dividers"))
         return loaded
 
     def _try_load_existing(self):
@@ -402,12 +405,18 @@ class ZonesManager:
             return self._rename_room_locked(room_id, clean_name, clean_color)
 
     @staticmethod
-    def _keepout_px_pts(polygon: list, h: int, res: float, ox: float, oy: float):
-        try:
-            pts = [(int(round((float(wx) - ox) / res)), h - 1 - int(round((float(wy) - oy) / res))) for wx, wy in polygon]
-        except (ValueError, TypeError, OverflowError):
+    def _keepout_px_pt(v, h: int, res: float, ox: float, oy: float):
+        pt = valid_centroid_pt(v)
+        if pt is None:
+            return None
+        return (int(round((pt[0] - ox) / res)), h - 1 - int(round((pt[1] - oy) / res)))
+
+    @classmethod
+    def _keepout_px_pts(cls, polygon: list, h: int, res: float, ox: float, oy: float):
+        pts = [cls._keepout_px_pt(v, h, res, ox, oy) for v in polygon]
+        if any(p is None for p in pts) or len(pts) < 3:
             return []
-        return pts if len(pts) >= 3 else []
+        return pts
 
     @classmethod
     def _keepout_enabled_poly(cls, z):
@@ -419,8 +428,12 @@ class ZonesManager:
     @classmethod
     def _draw_keepout_poly(cls, draw, z: dict, h: int, res: float, ox: float, oy: float) -> int:
         poly = cls._keepout_enabled_poly(z) if res > 0.0 else None
-        pts = cls._keepout_px_pts(poly, h, res, ox, oy) if poly else None
+        if not poly:
+            return 0
+        pts = cls._keepout_px_pts(poly, h, res, ox, oy)
         if not pts:
+            import logging
+            logging.getLogger("zones_manager").warning("Skipping keep-out zone %r: malformed or insufficient polygon vertices", z.get("id"))
             return 0
         draw.polygon(pts, fill=0, outline=0)
         return 1

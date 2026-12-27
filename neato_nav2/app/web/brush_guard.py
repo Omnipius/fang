@@ -63,11 +63,16 @@ def _brush_sample_points(pose, brush_offset_x_m: float = 0.105, brush_half_w: fl
     ]
 
 
+def _enabled_poly(z):
+    if not isinstance(z, dict) or z.get("enabled", True) is False:
+        return None
+    poly = z.get("polygon")
+    return poly if isinstance(poly, list) and len(poly) >= 3 else None
+
+
 def _zone_matches_pts(z: dict, pts: list, pad_m: float) -> bool:
-    if z.get("enabled", True) is False:
-        return False
-    poly = z.get("polygon") or []
-    return len(poly) >= 3 and any(_point_near_poly(x, y, poly, pad_m) for x, y in pts)
+    poly = _enabled_poly(z)
+    return bool(poly) and any(_point_near_poly(x, y, poly, pad_m) for x, y in pts)
 
 
 def brush_in_brush_off_zones(

@@ -19,9 +19,12 @@ def front_bumper_hit(b: dict) -> bool:
     return bool(b.get("LFRONT") or b.get("RFRONT"))
 
 
+_SIDE_IR_MARGIN_M = 0.25
+
+
 def right_ir_in_range(d_right_m, ir_mm: float, d_half_w: float = 0.168) -> bool:
     lo = max(0.08, float(d_half_w) - 0.02)
-    hi = max(lo + 0.15, float(d_half_w) + 0.25)
+    hi = max(lo + 0.15, float(d_half_w) + _SIDE_IR_MARGIN_M)
     return d_right_m is not None and lo <= d_right_m <= hi and 0.0 < ir_mm < 230.0
 
 
@@ -267,7 +270,7 @@ def sync_round_radius(cand: dict, base: dict) -> None:
 
 def wall_mm_bounds(r_lo: float, r_hi: float, base_max: float = 550.0, ext_m: float = 0.0) -> tuple:
     lo_mm = float(r_lo) * 1000.0
-    target_hi = max(float(base_max), lo_mm + float(base_max) - 140.0, (float(ext_m) + 0.15) * 1000.0)
+    target_hi = max(float(base_max), lo_mm + float(base_max) - 140.0, (float(ext_m) + _SIDE_IR_MARGIN_M) * 1000.0)
     hi_mm = min(float(r_hi) * 1000.0, target_hi)
     return lo_mm, max(lo_mm, hi_mm)
 

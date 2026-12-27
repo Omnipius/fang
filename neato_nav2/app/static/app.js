@@ -11,7 +11,7 @@ let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1,
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
-let calibPreserveErr = false, calibActionInFlight = false, calibLoading = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
+let calibPreserveErr = false, calibActionsInFlight = 0, calibActionSeq = 0, calibLoading = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
 let calibCancelPending = false, calibPollErrShown = false, pinchResidualTouch = false;
 let dragPointerId = null, panPointerId = null;
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
@@ -400,15 +400,19 @@ function buildFetchOptions(body, method) {
 function extractResponseError(data, status) {
   return data?.error || data?.message || `HTTP ${status}`;
 }
+async function parseJsonSafe(resp) {
+  if (typeof resp.json !== 'function') return { data: null, parseErr: false };
+  try { return { data: await resp.json(), parseErr: false }; } catch { return { data: null, parseErr: true }; }
+}
 async function apiRequest(url, body = null, method = 'POST') {
   const resp = await fetch(url, buildFetchOptions(body, method));
-  let data = null;
-  try { data = await resp.json(); } catch { data = null; }
+  const { data, parseErr } = await parseJsonSafe(resp);
   if (!resp.ok) {
     const err = new Error(extractResponseError(data, resp.status));
     err.status = resp.status;
     throw err;
   }
+  if (parseErr) throw new Error('Invalid JSON response');
   if (!startupLoadError && !pollLoadError) setApiBanner('');
   return data || {};
 }
@@ -545,8 +549,11 @@ function syncMissionButtons(msState) {
 function isMissionBusyForCalib(ms) {
   return ms === 'running' || ms === 'recharging' || ms === 'paused' || ms === 'stopping';
 }
+function isCalibActionInFlight() {
+  return calibActionsInFlight > 0;
+}
 function isCalibBlocked(engaged) {
-  return activeCalibFlag || calibActionInFlight || calibLoading || engaged || isMappingStackMode(st.stack_mode) ||
+  return activeCalibFlag || isCalibActionInFlight() || calibLoading || engaged || isMappingStackMode(st.stack_mode) ||
     (!!st.nav_state && st.nav_state !== 'standby') ||
     isMissionBusyForCalib(st.mission?.state) || !!st.docking_active;
 }
@@ -557,14 +564,17 @@ function syncFloorDeleteButton() {
   setBtnDisabled('btn_floor_del', inactiveCount === 0);
   btn.title = inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
 }
+function calibBusyOrLoading() {
+  return activeCalibFlag || isCalibActionInFlight() || calibLoading;
+}
 function syncCalibButtons(engaged) {
-  const blocked = isCalibBlocked(engaged);
+  const blocked = isCalibBlocked(engaged), busy = calibBusyOrLoading();
   ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach(id => {
     const noSideSensor = id === 'btn_cal_rw' && calibWallSensor === 'none';
     setBtnDisabled(id, blocked || noSideSensor);
   });
-  setBtnDisabled('btn_calib_reset', activeCalibFlag || calibActionInFlight || calibLoading);
-  setBtnDisabled('btn_calib_apply', activeCalibFlag || calibActionInFlight || calibLoading || !hasCalibDraft);
+  setBtnDisabled('btn_calib_reset', busy);
+  setBtnDisabled('btn_calib_apply', busy || !hasCalibDraft);
   const cBtn = document.getElementById('btn_calib_cancel');
   if (cBtn) cBtn.hidden = !activeCalibFlag;
   setBtnDisabled('btn_calib_cancel', !activeCalibFlag);
@@ -894,8 +904,17 @@ function toggleHighlight(kind, id) {
   renderLists();
   draw();
 }
+function isValidZoneItem(z) {
+  return Boolean(z && typeof z === 'object' && !Array.isArray(z) && typeof z.id === 'string' && z.id.trim().length > 0);
+}
 function cleanZoneItems(raw) {
-  return Array.isArray(raw) ? raw.filter(z => z && typeof z === 'object') : [];
+  return Array.isArray(raw) ? raw.filter(isValidZoneItem) : [];
+}
+const ZONE_KEYS = ['cleaning_zones', 'keepout_zones', 'brush_off_zones', 'room_dividers'];
+function isValidZonesPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const present = ZONE_KEYS.filter(k => Object.prototype.hasOwnProperty.call(raw, k));
+  return present.length > 0 && present.every(k => Array.isArray(raw[k]));
 }
 function normalizeZonesPayload(raw) {
   return {
@@ -912,6 +931,7 @@ function pruneHighlight() {
 async function refreshZones() {
   const mySeq = ++zonesLoadSeq, myEp = pollEpoch;
   const nextZones = await apiRequest('api/zones', null, 'GET');
+  if (!isValidZonesPayload(nextZones)) throw new Error('Invalid zones payload');
   if (mySeq !== zonesLoadSeq || myEp !== pollEpoch) return false;
   zones = normalizeZonesPayload(nextZones);
   zonesLoaded = true;
@@ -969,10 +989,13 @@ function mergeMissionPath(m) {
   return false;
 }
 function isPosNum(v) {
-  return typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) > 0;
+  return typeof v === 'number' && Number.isFinite(v) && v > 0;
+}
+function isPosIntDim(v) {
+  return isPosNum(v) && Number.isInteger(v) && v <= 1e6;
 }
 function isValidMeta(m) {
-  return Boolean(m && isPosNum(m.width) && isPosNum(m.height) && isPosNum(m.resolution) && isFinitePair(m.origin));
+  return Boolean(m && isPosIntDim(m.width) && isPosIntDim(m.height) && isPosNum(m.resolution) && isFinitePair(m.origin));
 }
 function originChanged(a, b) {
   return a[0] !== b[0] || a[1] !== b[1];
@@ -1370,7 +1393,7 @@ function displayPxToMapPx(dx, dy) {
 }
 function eventWorldXY(ev) {
   const r = cv.getBoundingClientRect();
-  if (!r || !(r.width > 0) || !(r.height > 0)) return [0, 0];
+  if (!r || !(r.width > 0) || !(r.height > 0) || !Number.isFinite(ev?.clientX) || !Number.isFinite(ev?.clientY)) return null;
   const [mx, my] = displayPxToMapPx((ev.clientX - r.left) * (cv.width / r.width), (ev.clientY - r.top) * (cv.height / r.height));
   return canvasToWorld(mx, my);
 }
@@ -1468,9 +1491,23 @@ function clearPlanOverlays() {
   clearPreviewStats();
 }
 async function withZoneOp(key, fn) {
-  if (zoneOpsInFlight.has(key)) { setFoot('Action already in progress for this zone.'); return; }
-  zoneOpsInFlight.add(key);
-  try { await fn(); } finally { zoneOpsInFlight.delete(key); }
+  const scopedKey = `${activeFloorId || pollEpoch}:${key}`;
+  if (zoneOpsInFlight.has(scopedKey)) {
+    const msg = 'Action already in progress for this zone.';
+    setFoot(msg);
+    showToast(msg);
+    return;
+  }
+  zoneOpsInFlight.add(scopedKey);
+  try { await fn(); } finally { zoneOpsInFlight.delete(scopedKey); }
+}
+async function finishZoneMutation(myEp) {
+  if (myEp !== pollEpoch) return;
+  clearPlanOverlays();
+  await refreshZonesSafe();
+}
+async function refreshZonesIfSameFloor(myEp) {
+  if (myEp === pollEpoch) await refreshZonesSafe();
 }
 function isFocusInDrawbar() {
   return !!document.getElementById('drawbar')?.contains?.(document.activeElement);
@@ -1482,11 +1519,11 @@ function restoreSaveBtnFocusIfLost(fromDrawbar) {
   }
 }
 async function saveDrawnDivider(myDrawEp, fromDrawbar) {
+  const myEp = pollEpoch;
   const r = await callApi('api/zones/dividers', { points: polyPts });
   if (!r || r.success === false) return false;
-  if (drawEpoch === myDrawEp) setMode('select', fromDrawbar);
-  clearPlanOverlays();
-  await refreshZonesSafe();
+  if (myEp === pollEpoch && drawEpoch === myDrawEp) setMode('select', fromDrawbar);
+  await finishZoneMutation(myEp);
   return true;
 }
 async function finishDivider() {
@@ -1496,14 +1533,18 @@ async function finishDivider() {
   await withBusy('draw_save_btn', async () => { ok = await saveDrawnDivider(myDrawEp, fromDrawbar); });
   if (!ok) restoreSaveBtnFocusIfLost(fromDrawbar);
 }
-async function saveDrawnZone(myDrawEp, fromDrawbar) {
+function buildDrawnZoneReq() {
   const isBo = mode === 'draw_bo';
   const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
-  const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts });
+  return [isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts }];
+}
+async function saveDrawnZone(myDrawEp, fromDrawbar) {
+  const myEp = pollEpoch;
+  const [url, payload] = buildDrawnZoneReq();
+  const r = await callApi(url, payload);
   if (!r || r.success === false) return false;
-  if (drawEpoch === myDrawEp) setMode('select', fromDrawbar);
-  clearPlanOverlays();
-  await refreshZonesSafe();
+  if (myEp === pollEpoch && drawEpoch === myDrawEp) setMode('select', fromDrawbar);
+  await finishZoneMutation(myEp);
   return true;
 }
 async function finishPoly() {
@@ -1522,8 +1563,7 @@ async function toggleKeepout(id) {
   await withZoneOp(`zone:keepout:${id}`, async () => {
     const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
     if (!r || r.success === false) return;
-    finishZoneOverlayIfSameFloor(myEp);
-    await refreshZonesSafe();
+    await finishZoneMutation(myEp);
   });
 }
 function floorChangedAbort(myEp) {
@@ -1537,8 +1577,7 @@ async function delKeepout(id) {
   await withZoneOp(`zone:keepout:${id}`, async () => {
     const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
-    finishZoneOverlayIfSameFloor(myEp);
-    await refreshZonesSafe();
+    await finishZoneMutation(myEp);
   });
 }
 async function toggleBrushOff(id) {
@@ -1546,8 +1585,7 @@ async function toggleBrushOff(id) {
   await withZoneOp(`zone:brush_off:${id}`, async () => {
     const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {});
     if (!r || r.success === false) return;
-    finishZoneOverlayIfSameFloor(myEp);
-    await refreshZonesSafe();
+    await finishZoneMutation(myEp);
   });
 }
 async function delBrushOff(id) {
@@ -1556,19 +1594,18 @@ async function delBrushOff(id) {
   await withZoneOp(`zone:brush_off:${id}`, async () => {
     const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
-    finishZoneOverlayIfSameFloor(myEp);
-    await refreshZonesSafe();
+    await finishZoneMutation(myEp);
   });
 }
-async function submitRoomRename(id, name) {
+async function submitRoomRename(id, name, myEp = pollEpoch) {
   const r = await callApi(`api/zones/rooms/${encodeURIComponent(id)}/rename`, { name });
-  if (r && r.success !== false) await refreshZonesSafe();
+  if (r && r.success !== false) await refreshZonesIfSameFloor(myEp);
 }
 async function renameRoom(id, curName) {
   const myEp = pollEpoch;
   const nm = await uiPrompt('Room name:', curName || '');
   if (!nm || !nm.trim() || floorChangedAbort(myEp)) return;
-  await withZoneOp(`zone:room:${id}`, () => submitRoomRename(id, nm.trim()));
+  await withZoneOp(`zone:room:${id}`, () => submitRoomRename(id, nm.trim(), myEp));
 }
 async function delDivider(id) {
   const myEp = pollEpoch;
@@ -1576,8 +1613,7 @@ async function delDivider(id) {
   await withZoneOp(`zone:divider:${id}`, async () => {
     const r = await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
-    finishZoneOverlayIfSameFloor(myEp);
-    await refreshZonesSafe();
+    await finishZoneMutation(myEp);
   });
 }
 function applyPreviewResponse(res) {
@@ -1681,14 +1717,21 @@ function distinctRoomColor(z, idx, used) {
   used.add(pick);
   return pick;
 }
+function roomHasAnchor(z) {
+  return isFinitePair(z?.label_xy) || finitePts(z?.polygon).length > 0;
+}
+function roomDistIfAnchored(z, pt) {
+  if (!roomHasAnchor(z)) return Infinity;
+  const c = roomLabelXY(z);
+  return Math.hypot(c[0] - pt[0], c[1] - pt[1]);
+}
 function nearestRoomToPoint(pt) {
   const list = cleanZoneItems(zones.cleaning_zones);
   const inside = list.find(z => { const pts = finitePts(z.polygon); return pts.length >= 3 && pointInPoly(pt[0], pt[1], pts); });
   if (inside) return inside;
   let best = null, bestD = Infinity;
   for (const z of list) {
-    const c = roomLabelXY(z);
-    const d = Math.hypot(c[0] - pt[0], c[1] - pt[1]);
+    const d = roomDistIfAnchored(z, pt);
     if (d < bestD) { bestD = d; best = z; }
   }
   return best;
@@ -1781,18 +1824,18 @@ function makeDividerRow(dv, idx) {
 function toggleZoneListKey(kind) {
   return kind === 'brush_off' ? 'brush_off_zones' : 'keepout_zones';
 }
-async function submitToggleZoneRename(kind, id, name) {
-  const cur = (zones[toggleZoneListKey(kind)] || []).find(z => z && z.id === id);
+async function submitToggleZoneRename(kind, id, name, myEp = pollEpoch) {
+  const cur = cleanZoneItems(zones[toggleZoneListKey(kind)]).find(z => z.id === id);
   if (!cur) { setFoot('Zone no longer exists.'); return; }
   const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
   const r = await callApi(url, { id: cur.id, name, enabled: cur.enabled !== false, polygon: cur.polygon, update_only: true });
-  if (r && r.success !== false) await refreshZonesSafe();
+  if (r && r.success !== false) await refreshZonesIfSameFloor(myEp);
 }
 async function renameToggleZone(kind, item, fallbackName) {
   const myEp = pollEpoch;
   const nm = await uiPrompt(`${fallbackName} name:`, item.name || fallbackName);
   if (!nm || !nm.trim() || floorChangedAbort(myEp)) return;
-  await withZoneOp(`zone:${kind}:${item.id}`, () => submitToggleZoneRename(kind, item.id, nm.trim()));
+  await withZoneOp(`zone:${kind}:${item.id}`, () => submitToggleZoneRename(kind, item.id, nm.trim(), myEp));
 }
 function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   const d = document.createElement('div');
@@ -1865,8 +1908,8 @@ function renderDividerListRows(divList) {
 }
 function renderLists() {
   const prevKey = document.activeElement?.getAttribute?.('data-focus-key') || '';
-  const roomList = zones.cleaning_zones || [], divList = zones.room_dividers || [];
-  const koList = zones.keepout_zones || [], boList = zones.brush_off_zones || [];
+  const roomList = cleanZoneItems(zones.cleaning_zones), divList = cleanZoneItems(zones.room_dividers);
+  const koList = cleanZoneItems(zones.keepout_zones), boList = cleanZoneItems(zones.brush_off_zones);
   updateListCounts(roomList, divList, koList, boList);
   renderRoomListRows(roomList, new Set());
   syncSelectAllBox();
@@ -2190,7 +2233,7 @@ function isValidPreviewSeg(seg) {
 function drawOnePreviewSeg(seg, m, hasActiveNav) {
   if (!isValidPreviewSeg(seg) || isSegCompleted(seg, m) || isSegSupersededByNav(seg, m, hasActiveNav)) return;
   const [x1, y1] = worldToCanvas(seg[0][0], seg[0][1]), [x2, y2] = worldToCanvas(seg[1][0], seg[1][1]);
-  const ph = seg[2] || '';
+  const ph = typeof seg[2] === 'string' ? seg[2] : '';
   ctx.setLineDash((ph.startsWith('transit') || ph.endsWith('_rev')) ? [3, 3] : []);
   ctx.strokeStyle = segStrokeColor(ph);
   ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
@@ -2217,7 +2260,7 @@ function hasActiveNavPath(s) {
   return st.nav_state === 'navigating' && Array.isArray(s.active_nav_path) && s.active_nav_path.length >= 2;
 }
 function drawPreviewSegments(m, hasActiveNav) {
-  if (!preview?.segments) return;
+  if (!Array.isArray(preview?.segments)) return;
   ctx.save(); ctx.lineWidth = 1.6;
   preview.segments.forEach(seg => drawOnePreviewSeg(seg, m, hasActiveNav));
   ctx.restore();
@@ -2295,7 +2338,7 @@ function drawRobotHeading(p, botPt) {
   ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(ax, ay); ctx.stroke();
 }
 function drawRobotHull(s) {
-  const p = animPose || s.amcl || s.odom || [0, 0, 0], th = p[2] || 0;
+  const p = animPose || parseFinitePose(s.amcl) || parseFinitePose(s.odom) || [0, 0, 0], th = p[2] || 0;
   const cth = Math.cos(th), sth = Math.sin(th);
   const botPt = (pt) => worldToCanvas(p[0] + pt[0] * cth - pt[1] * sth, p[1] + pt[0] * sth + pt[1] * cth);
   const isRound = String(meta?.chassis_shape || '').toLowerCase() === 'round';
@@ -2369,14 +2412,16 @@ function isMousePointer(ev) {
 function isSecondaryMouseClick(ev) {
   return isMousePointer(ev) && typeof ev.button === 'number' && ev.button !== 0;
 }
+function tryStartVertexDrag(ev, pt) {
+  const vIdx = findDraftVertexAt(pt[0], pt[1], ev.pointerType === 'touch' ? 20 : 12);
+  if (vIdx < 0) return false;
+  dragVertexIdx = vIdx; dragPointerId = ev.pointerId; suppressClickOnce = true;
+  cv.setPointerCapture?.(ev.pointerId);
+  return true;
+}
 function startSinglePointerAction(ev) {
-  const [wx, wy] = eventWorldXY(ev);
-  const vIdx = findDraftVertexAt(wx, wy, ev.pointerType === 'touch' ? 20 : 12);
-  if (vIdx >= 0) {
-    dragVertexIdx = vIdx; dragPointerId = ev.pointerId; suppressClickOnce = true;
-    cv.setPointerCapture?.(ev.pointerId);
-    return;
-  }
+  const pt = eventWorldXY(ev);
+  if (!pt || tryStartVertexDrag(ev, pt)) return;
   if (zoomFactor > 1.01 && isMousePointer(ev)) {
     panState = { x: ev.clientX, y: ev.clientY, sl: mapWrap.scrollLeft || 0, st: mapWrap.scrollTop || 0, moved: false };
     panPointerId = ev.pointerId;
@@ -2413,6 +2458,14 @@ function applyPanMove(ev) {
   mapWrap.scrollLeft = Math.max(0, panState.sl - dx);
   mapWrap.scrollTop = Math.max(0, panState.st - dy);
 }
+function moveDraggedVertex(ev) {
+  const pt = eventWorldXY(ev);
+  if (!pt) return;
+  polyPts[dragVertexIdx] = [Number(pt[0].toFixed(3)), Number(pt[1].toFixed(3))];
+  drawEpoch++;
+  suppressClickOnce = true;
+  draw();
+}
 function handlePointerMove(ev) {
   if (activePointers.has(ev.pointerId)) activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
   if (touchPinching || activePointers.size >= 2) {
@@ -2420,11 +2473,7 @@ function handlePointerMove(ev) {
     return;
   }
   if (dragVertexIdx >= 0 && ev.pointerId === dragPointerId && dragVertexIdx < polyPts.length && meta) {
-    const [wx, wy] = eventWorldXY(ev);
-    polyPts[dragVertexIdx] = [Number(wx.toFixed(3)), Number(wy.toFixed(3))];
-    drawEpoch++;
-    suppressClickOnce = true;
-    draw();
+    moveDraggedVertex(ev);
     return;
   }
   applyPanMove(ev);
@@ -2490,9 +2539,14 @@ function toggleCpp() {
   el.style.display = open ? 'block' : 'none';
   document.getElementById('btn_calib_cpp')?.setAttribute('aria-expanded', String(open));
 }
+function formatCalibProgress(c) {
+  const hasSteps = Number.isFinite(c.progress) && Number.isFinite(c.total_steps);
+  return hasSteps ? ` (${c.progress}/${c.total_steps})` : '';
+}
 function formatCalibStatus(c) {
   if (c.error) return [`ERROR: ${c.error}`, 'var(--calib-err)'];
-  return c.active ? [`${c.message} (${c.progress}/${c.total_steps})`, 'var(--calib-warn)'] : [c.message, 'var(--calib-ok)'];
+  const msg = c.message || (c.active ? 'Running...' : 'Ready');
+  return c.active ? [`${msg}${formatCalibProgress(c)}`, 'var(--calib-warn)'] : [msg, 'var(--calib-ok)'];
 }
 function formatCalibUserSummary(k) {
   if (!k || k.wheel_base_m == null) return '';
@@ -2569,7 +2623,7 @@ function renderCalibData(c, opts = {}) {
   document.getElementById('calib_summary').innerText = formatCalibSummary(eff, c);
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
   syncButtonStates();
-  setBtnDisabled('btn_calib_apply', activeCalibFlag || calibActionInFlight || !hasCalibDraft);
+  setBtnDisabled('btn_calib_apply', calibBusyOrLoading() || !hasCalibDraft);
   scheduleCalibPoll(c.active);
 }
 async function refreshCalib(opts = {}) {
@@ -2620,41 +2674,57 @@ function syncCancelPendingFlag(res, onlyWhileActive) {
   if (res && res.active === false) { activeCalibFlag = false; calibCancelPending = false; return; }
   if (onlyWhileActive) calibCancelPending = true;
 }
-async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false) {
-  if (calibActionStale(actionEpoch)) return;
+function calibResError(res) {
+  return res?.status?.error || res?.error || '';
+}
+function applyCalibOkMsg(okMsg, onlyWhileActive, errTxt) {
+  if (errTxt) {
+    calibPreserveErr = true;
+    setCalibStatusText(`ERROR: ${errTxt}`, true);
+    return;
+  }
+  if (okMsg && (!onlyWhileActive || activeCalibFlag)) setCalibStatusText(okMsg);
+}
+async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq) {
+  if (calibActionStale(actionEpoch) || myActSeq !== calibActionSeq) return;
   if (res?.success === false) {
     calibLoadSeq++; scheduleCalibPoll(activeCalibFlag); calibCancelPending = false; calibPollErrShown = false; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
     return;
   }
+  const errTxt = calibResError(res);
   syncCancelPendingFlag(res, onlyWhileActive);
   applyImmediateCalibRes(res, okMsg, onlyWhileActive);
-  if (okMsg && !res?.status?.error && (!onlyWhileActive || activeCalibFlag)) setCalibStatusText(okMsg);
-  calibActionInFlight = false;
+  applyCalibOkMsg(okMsg, onlyWhileActive, errTxt);
   syncButtonStates();
-  await refreshCalib(calibRefreshOpts(okMsg, onlyWhileActive));
+  await refreshCalib(errTxt ? { preserveStatus: true } : calibRefreshOpts(okMsg, onlyWhileActive));
 }
-async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false) {
+async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false, myActSeq = calibActionSeq) {
   const actionEpoch = calibModalEpoch;
   try {
-    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive);
+    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive, myActSeq);
   } catch (e) {
-    if (!calibActionStale(actionEpoch)) handleCalibActionError(e);
-  } finally {
-    calibActionInFlight = false;
+    if (!calibActionStale(actionEpoch) && myActSeq === calibActionSeq) handleCalibActionError(e);
   }
 }
 function calibActionBlocked(btnId, onlyWhileActive) {
   if (busyIds.has(btnId)) return true;
-  return calibActionInFlight && !onlyWhileActive;
+  return isCalibActionInFlight() && !onlyWhileActive;
 }
 async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive = false) {
   if (calibActionBlocked(btnId, onlyWhileActive)) return;
-  calibActionInFlight = true; clearCalibFlags(); syncButtonStates();
+  const btn = document.getElementById(btnId);
+  const hadFocus = !!btn && document.activeElement === btn;
+  const myActSeq = ++calibActionSeq;
+  calibActionsInFlight++;
+  clearCalibFlags();
+  syncButtonStates();
   try {
-    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive));
+    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive, myActSeq));
   } finally {
-    calibActionInFlight = false; syncButtonStates();
+    calibActionsInFlight = Math.max(0, calibActionsInFlight - 1);
+    syncButtonStates();
+    restoreBusyBtnFocus(btn, hadFocus);
   }
 }
 async function runCalibStep(step) {
@@ -2858,8 +2928,8 @@ cv.addEventListener('touchstart', (ev) => {
   } else if (ev.touches.length === 1) {
     pinchResidualTouch = false;
     const t = ev.touches[0];
-    const [wx, wy] = eventWorldXY({ clientX: t.clientX, clientY: t.clientY });
-    if (findDraftVertexAt(wx, wy, 20) >= 0) ev.preventDefault();
+    const pt = eventWorldXY({ clientX: t.clientX, clientY: t.clientY });
+    if (pt && findDraftVertexAt(pt[0], pt[1], 20) >= 0) ev.preventDefault();
   }
 }, { passive: false });
 cv.addEventListener('touchmove', (ev) => {
@@ -2901,7 +2971,9 @@ window.addEventListener('pointerup', handlePointerUp);
 window.addEventListener('pointercancel', handlePointerUp);
 cv.addEventListener('mousemove', (ev) => {
   if (!meta || !canHoverDraft() || dragVertexIdx >= 0) return;
-  hoverWorld = eventWorldXY(ev);
+  const pt = eventWorldXY(ev);
+  if (!pt) return;
+  hoverWorld = pt;
   draw();
 });
 cv.addEventListener('mouseleave', () => {
@@ -2911,7 +2983,9 @@ cv.addEventListener('mouseleave', () => {
 cv.addEventListener('click', async (ev) => {
   if (suppressClickOnce || Date.now() < suppressClickUntil) { suppressClickOnce = false; suppressClickUntil = 0; return; }
   if (!meta) return;
-  const [wx, wy] = eventWorldXY(ev);
+  const pt = eventWorldXY(ev);
+  if (!pt) return;
+  const [wx, wy] = pt;
   if (mode === 'nav') void callApi('api/navigate', { x: wx, y: wy, yaw: 0.0, has_yaw: false });
   else if (mode === 'draw_ko' || mode === 'draw_bo') { drawEpoch++; polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]); syncDrawButtons(); draw(); }
   else if (mode === 'draw_divider') await handleDividerClick(wx, wy);

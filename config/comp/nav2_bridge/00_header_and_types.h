@@ -67,7 +67,8 @@ inline float laser_x_offset = DEFAULT_LASER_X_OFFSET;
 inline float lds_lat_offset_m = DEFAULT_LDS_LAT_OFFSET_M;
 inline float wall_sensor_zero_mm = DEFAULT_WALL_SENSOR_ZERO_MM;
 
-inline float turret_to_front_m() { return d_front_x - laser_x_offset; }
+inline float turret_to_front_m() { return fmaxf(0.05f, d_front_x - laser_x_offset); }
+inline float turret_to_rear_m() { return fmaxf(0.05f, d_rear_r + laser_x_offset); }
 inline float turret_to_fcorner_m() { return hypotf(turret_to_front_m(), d_half_w); }
 static constexpr float MAX_LIN_VEL = 0.24f;
 static constexpr float CLEAN_MAX_LIN_VEL = 0.22f;

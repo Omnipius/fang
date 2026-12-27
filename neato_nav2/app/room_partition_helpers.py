@@ -123,7 +123,7 @@ def migrate_one_zone(z: dict, labels: list, raw_segs: list, f_rs, f_cs, main_fre
     poly = _valid_pts_list(z, "polygon", 3)
     if not poly:
         return
-    labels.append(mk_lbl_fn(z, len(labels), f_rs, f_cs, main_free, meta, slugify_fn))
+    labels.append(mk_lbl_fn({**z, "polygon": poly}, len(labels), f_rs, f_cs, main_free, meta, slugify_fn))
     raw_segs.extend(col_runs_fn(poly, main_free, meta))
 
 
