@@ -568,7 +568,12 @@ inline float wrap_angle(float a) {
 }
 
 inline float clampf(float v, float lo, float hi) {
+  if (!std::isfinite(v)) return lo;
   return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline float lds_ring_max_m() {
+  return fmaxf(1.25f, hypotf(d_front_x - laser_x_offset, d_half_w + fabsf(laser_y_offset)) + 0.35f);
 }
 
 inline float wrap_quarter_pi(float a) {
@@ -600,7 +605,10 @@ inline bool estimate_lds_wall_axis_rad(
     uint16_t r1 = dist_mm[deg];
     uint16_t rm = dist_mm[deg + 3];
     uint16_t r2 = dist_mm[deg2];
-    if (r1 < 350 || r1 > 4500 || rm < 350 || rm > 4500 || r2 < 350 || r2 > 4500) continue;
+    uint16_t min_wall_mm = (lds_min_mm > 350) ? lds_min_mm : 350;
+    uint16_t max_wall_mm = (lds_max_mm < 12000) ? lds_max_mm : 12000;
+    if (max_wall_mm <= min_wall_mm) max_wall_mm = 4500;
+    if (r1 < min_wall_mm || r1 > max_wall_mm || rm < min_wall_mm || rm > max_wall_mm || r2 < min_wall_mm || r2 > max_wall_mm) continue;
     int dr = (int) r2 - (int) r1;
     if (dr > 360 || dr < -360) continue;
     int mid_lin = ((int) r1 + (int) r2) >> 1;
@@ -1861,7 +1869,9 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float px_w = (px_raw + py_raw * u) * inv_s;
     float py_w = (py_raw - px_raw * u) * inv_s;
     float ry_w = -side_s * (py_w + laser_y_offset);
-    if (px_w >= -0.26f && px_w <= 0.34f &&
+    const float x_lo = -(d_rear_r + 0.09f);
+    const float x_hi = d_front_x + 0.17f;
+    if (px_w >= x_lo && px_w <= x_hi &&
         ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
         n_rw < 64) {
       rw_px[n_rw] = px_w;
@@ -2032,9 +2042,10 @@ inline void ingest_lds_scan_360(
   lds_right_m = mr;
   lds_rear_m = mrear;
   float r_min_m = lds_min_mm * 0.001f;
+  float r_ring_max = lds_ring_max_m();
   for (int b = 0; b < 72; ++b) {
     float r = lds_ring[b];
-    if (r >= r_min_m && r < 1.25f) {
+    if (r >= r_min_m && r < r_ring_max) {
       lds_ring_px[b] = laser_x_offset + r * lut_cos_ring[b];
       lds_ring_py[b] = laser_y_offset + r * lut_sin_ring[b];
     } else {
@@ -2429,7 +2440,7 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
   }
   // Never shrink front bumper reach inward when half_w_eff < d_half_w.
   float fx = d_front_x + fmaxf(0.0f, half_w_eff - d_half_w);
-  if (fx < 0.120f) fx = 0.120f;
+  if (fx < 0.080f) fx = 0.080f;
   float rear_cx = -(d_rear_r - d_half_w);
   if (rear_cx > 0.0f) rear_cx = 0.0f;
   if (lx >= rear_cx) {
@@ -2484,13 +2495,14 @@ inline float eval_arc_clearance(
   }
   bool full_ring = (fabsf(w) > 0.05f || v < 0.0f);
   float r_min_m = lds_min_mm * 0.001f;
+  float r_ring_max = lds_ring_max_m();
   float body_r = fmaxf(d_rear_r, hypotf(d_front_x, d_half_w));
   float max_reach = fabsf(v) * look_s + fmaxf(0.42f, body_r + 0.15f);
   float max_reach2 = max_reach * max_reach;
   for (int b = 0; b < 72; ++b) {
     if (!full_ring && b > 15 && b < 57) continue;
     float r = lds_ring[b];
-    if (r >= 1.25f || r < r_min_m) continue;
+    if (r >= r_ring_max || r < r_min_m) continue;
     float px = lds_ring_px[b];
     float py = lds_ring_py[b];
     if (px * px + py * py > max_reach2) continue;
@@ -3032,9 +3044,11 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               if (v_t > 0.11f) v_t = 0.11f;
             }
             if (!clean_prof) {
-              if (lds_left_m < 0.24f && lds_right_m > 0.32f) {
+              const float nudge_near = d_half_w + 0.072f;
+              const float nudge_far = d_half_w + 0.152f;
+              if (lds_left_m < nudge_near && lds_right_m > nudge_far) {
                 w_t = clampf(w_t - 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
-              } else if (lds_right_m < 0.24f && lds_left_m > 0.32f) {
+              } else if (lds_right_m < nudge_near && lds_left_m > nudge_far) {
                 w_t = clampf(w_t + 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
               }
             }
@@ -3290,6 +3304,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       char *endptr = nullptr;
       float v = strtof(eq + 1, &endptr);
       if (endptr == eq + 1) break;
+      if (!std::isfinite(v)) {
+        p = endptr;
+        continue;
+      }
       if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.15f, 0.45f);
       else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.08f, 0.60f);
       else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.08f, 0.60f);
@@ -3329,7 +3347,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#GEOM ")) {
     float wb = 0.0f, dfx = 0.0f, dhw = 0.0f, drr = 0.0f, lx = 0.0f, wall0 = 0.0f;
-    if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
+    if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6 &&
+        std::isfinite(wb) && std::isfinite(dfx) && std::isfinite(dhw) &&
+        std::isfinite(drr) && std::isfinite(lx) && std::isfinite(wall0)) {
       wheel_base_m = clampf(wb, 0.15f, 0.45f);
       d_front_x = clampf(dfx, 0.08f, 0.60f);
       d_half_w = clampf(dhw, 0.08f, 0.60f);

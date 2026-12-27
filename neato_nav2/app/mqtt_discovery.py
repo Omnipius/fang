@@ -91,6 +91,22 @@ def _add_binary_sensors(desired: dict, prefix: str, avail: list, device: dict):
     desired[f"homeassistant/binary_sensor/{prefix}/error/config"] = err
 
 
+def _zone_id_and_name(z):
+    if not isinstance(z, dict):
+        return None, None
+    zid = str(z.get("id") or "").strip()
+    return (zid, str(z.get("name") or zid).strip()) if zid else (None, None)
+
+
+def _add_clean_zone_button(desired: dict, prefix: str, avail: list, device: dict, z):
+    zid, zname = _zone_id_and_name(z)
+    if not zid:
+        return
+    cfg = _base_cfg(prefix, avail, device, f"clean_{zid}", f"Clean {zname}", "button")
+    cfg.update({"command_topic": f"{prefix}/cmd/clean/{zid}", "icon": "mdi:robot-vacuum-variant"})
+    desired[f"homeassistant/button/{prefix}/clean_{zid}/config"] = cfg
+
+
 def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: dict):
     for oid, name, icon, cmd, cat in (
         ("clean_all", "Clean All Zones", "mdi:broom", f"{prefix}/cmd/clean_all", None),
@@ -104,24 +120,27 @@ def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: d
             cfg["entity_category"] = cat
         desired[f"homeassistant/button/{prefix}/{oid}/config"] = cfg
     for z in zones.get("cleaning_zones", []):
-        zid = z["id"]
-        cfg = _base_cfg(prefix, avail, device, f"clean_{zid}", f"Clean {z['name']}", "button")
-        cfg.update({"command_topic": f"{prefix}/cmd/clean/{zid}", "icon": "mdi:robot-vacuum-variant"})
-        desired[f"homeassistant/button/{prefix}/clean_{zid}/config"] = cfg
+        _add_clean_zone_button(desired, prefix, avail, device, z)
+
+
+def _add_one_zone_switch(desired: dict, prefix: str, avail: list, device: dict, z, kind: str, label: str, icon: str):
+    zid, zname = _zone_id_and_name(z)
+    if not zid:
+        return
+    cfg = _base_cfg(prefix, avail, device, f"{kind}_{zid}", f"{label}: {zname}", "switch")
+    cfg.update({
+        "command_topic": f"{prefix}/cmd/{kind}/{zid}",
+        "state_topic": f"{prefix}/{kind}/{zid}/state",
+        "payload_on": "ON", "payload_off": "OFF",
+        "state_on": "ON", "state_off": "OFF",
+        "icon": icon,
+    })
+    desired[f"homeassistant/switch/{prefix}/{kind}_{zid}/config"] = cfg
 
 
 def _add_zone_switches(desired: dict, prefix: str, avail: list, device: dict, items: list, kind: str, label: str, icon: str):
     for z in items:
-        zid = z["id"]
-        cfg = _base_cfg(prefix, avail, device, f"{kind}_{zid}", f"{label}: {z['name']}", "switch")
-        cfg.update({
-            "command_topic": f"{prefix}/cmd/{kind}/{zid}",
-            "state_topic": f"{prefix}/{kind}/{zid}/state",
-            "payload_on": "ON", "payload_off": "OFF",
-            "state_on": "ON", "state_off": "OFF",
-            "icon": icon,
-        })
-        desired[f"homeassistant/switch/{prefix}/{kind}_{zid}/config"] = cfg
+        _add_one_zone_switch(desired, prefix, avail, device, z, kind, label, icon)
 
 
 def _floor_option_label(f: dict) -> str:

@@ -8,11 +8,16 @@ from types import SimpleNamespace
 
 
 def _arc_val_gt(ranges: list, d: int, lds_min_m: float = 0.16, lds_max_m: float = 5.05):
-    r = float(ranges[d % 360])
-    return r if (math.isfinite(r) and float(lds_min_m) <= r <= float(lds_max_m)) else None
+    if not ranges or len(ranges) < 360:
+        return None
+    from chassis_geom import safe_scan_range
+    fv = safe_scan_range(ranges[d % 360])
+    return fv if (fv is not None and float(lds_min_m) <= fv <= float(lds_max_m)) else None
 
 
 def valid_arc_min(ranges: list, lo_deg: int, hi_deg: int, lds_min_m: float = 0.16, lds_max_m: float = 5.05) -> float:
+    if not ranges or len(ranges) < 360:
+        return 0.0
     vals = list(filter(lambda v: v is not None, map(lambda d: _arc_val_gt(ranges, d, lds_min_m, lds_max_m), range(lo_deg, hi_deg + 1))))
     return min(vals) if vals else 0.0
 

@@ -87,8 +87,15 @@ class EspTransportMixin:
         raw = os.environ.get(env_name, "").strip()
         return int(raw) if raw.isdigit() else None
 
+    def _geom2_side_brush_arg(self):
+        if bool(getattr(self, "side_brush_enabled", False)):
+            return True
+        if getattr(self, "side_brush_explicit", False) or "NEATO_SIDE_BRUSH_ENABLED" in os.environ:
+            return False
+        return None
+
     def _try_send_geom2(self) -> bool:
-        sb_en = bool(getattr(self, "side_brush_enabled", False))
+        sb_arg = self._geom2_side_brush_arg()
         cmd2 = format_geom2_command(
             self.kinematics,
             max_lin=float(getattr(self, "max_linear_vel", 0.24)),
@@ -99,11 +106,11 @@ class EspTransportMixin:
             stop_mm=self._opt_geom_int("stop_dist_mm", "NEATO_STOP_DIST_MM"),
             vac_rearm=self._opt_geom_int("vac_rearm_rpm", "NEATO_VAC_REARM_RPM"),
             brush_rearm=self._opt_geom_int("brush_rearm_rpm", "NEATO_BRUSH_REARM_RPM"),
-            side_brush=(True if sb_en else None),
+            side_brush=sb_arg,
         )
         ok = "#ACK GEOM2" in self._handshake_cmd(cmd2, wait_s=1.0, expect="#ACK GEOM2")
-        if ok and sb_en:
-            self.bridge_caps["side_brush"] = True
+        if ok and sb_arg is not None:
+            self.bridge_caps["side_brush"] = bool(sb_arg)
         return ok
 
     def _send_geom2_or_legacy(self, caps: dict):

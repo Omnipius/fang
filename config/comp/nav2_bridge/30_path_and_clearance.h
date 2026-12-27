@@ -84,7 +84,7 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
   }
   // Never shrink front bumper reach inward when half_w_eff < d_half_w.
   float fx = d_front_x + fmaxf(0.0f, half_w_eff - d_half_w);
-  if (fx < 0.120f) fx = 0.120f;
+  if (fx < 0.080f) fx = 0.080f;
   float rear_cx = -(d_rear_r - d_half_w);
   if (rear_cx > 0.0f) rear_cx = 0.0f;
   if (lx >= rear_cx) {
@@ -139,13 +139,14 @@ inline float eval_arc_clearance(
   }
   bool full_ring = (fabsf(w) > 0.05f || v < 0.0f);
   float r_min_m = lds_min_mm * 0.001f;
+  float r_ring_max = lds_ring_max_m();
   float body_r = fmaxf(d_rear_r, hypotf(d_front_x, d_half_w));
   float max_reach = fabsf(v) * look_s + fmaxf(0.42f, body_r + 0.15f);
   float max_reach2 = max_reach * max_reach;
   for (int b = 0; b < 72; ++b) {
     if (!full_ring && b > 15 && b < 57) continue;
     float r = lds_ring[b];
-    if (r >= 1.25f || r < r_min_m) continue;
+    if (r >= r_ring_max || r < r_min_m) continue;
     float px = lds_ring_px[b];
     float py = lds_ring_py[b];
     if (px * px + py * py > max_reach2) continue;

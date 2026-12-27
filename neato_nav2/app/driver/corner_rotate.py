@@ -28,8 +28,10 @@ class CornerRotateMixin:
         return bmask or self._live_bumper_mask()
 
     @staticmethod
-    def _rear_arc_valid(r: float, lo: float, hi: float) -> bool:
-        return lo <= r <= hi and math.isfinite(r)
+    def _rear_arc_valid(r, lo: float, hi: float) -> bool:
+        from chassis_geom import safe_scan_range
+        fv = safe_scan_range(r)
+        return fv is not None and lo <= fv <= hi
 
     def _lds_bounds(self) -> tuple:
         return (
@@ -60,9 +62,9 @@ class CornerRotateMixin:
 
     @staticmethod
     def _rear_vals_min(ranges_rot, lo: float, hi: float) -> float:
-        if len(ranges_rot) < 360:
+        if not ranges_rot or len(ranges_rot) < 360:
             return 0.0
-        vals = [ranges_rot[d % 360] for d in range(155, 206) if lo <= ranges_rot[d % 360] <= hi]
+        vals = list(filter(lambda r: CornerRotateMixin._rear_arc_valid(r, lo, hi), (ranges_rot[d % 360] for d in range(155, 206))))
         return min(vals) if vals else 0.0
 
     def _rear_clear_for_turn_back(self) -> bool:

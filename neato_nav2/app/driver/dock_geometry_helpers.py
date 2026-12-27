@@ -75,7 +75,7 @@ def _safe_ray_in(ranges: list, d: int, lo_m: float, hi_m: float):
 
 
 def right_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min_m: float = 0.16):
-    r = _safe_ray_in(ranges, d, lds_min_m, 1.05)
+    r = _safe_ray_in(ranges, d, lds_min_m, 1.45)
     if r is None:
         return None
     px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
@@ -83,7 +83,7 @@ def right_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min
 
 
 def left_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min_m: float = 0.16):
-    r = _safe_ray_in(ranges, d, lds_min_m, 1.05)
+    r = _safe_ray_in(ranges, d, lds_min_m, 1.45)
     if r is None:
         return None
     px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))

@@ -99,8 +99,18 @@ def _refine_wall_fit(pts: list, fit1):
     return build_wall_fit_dict(m, c, len(refined), rms) if rms <= 0.018 else None
 
 
+def _safe_rear_deg(rear_angle_deg) -> float:
+    if isinstance(rear_angle_deg, bool):
+        return 180.0
+    try:
+        fv = float(rear_angle_deg)
+    except (TypeError, ValueError, OverflowError):
+        return 180.0
+    return fv if math.isfinite(fv) else 180.0
+
+
 def _rear_window(rear_angle_deg: float) -> tuple:
-    ctr = int(round(float(rear_angle_deg)))
+    ctr = int(round(_safe_rear_deg(rear_angle_deg)))
     return ctr - 65, ctr + 65
 
 
@@ -229,7 +239,8 @@ def _rear_proj_vals(ranges: list, rear_angle_deg: float, center: int, lds_min_m:
 def _measure_rear_fallback(ranges: list, rear_angle_deg: float, lds_min_m: float = 0.16):
     if not _is_full_scan(ranges):
         return None
-    back_vals = _rear_proj_vals(ranges, rear_angle_deg, int(round(float(rear_angle_deg))), lds_min_m)
+    r_deg = _safe_rear_deg(rear_angle_deg)
+    back_vals = _rear_proj_vals(ranges, r_deg, int(round(r_deg)), lds_min_m)
     return (back_vals[len(back_vals) // 2], len(back_vals)) if len(back_vals) >= 5 else None
 
 

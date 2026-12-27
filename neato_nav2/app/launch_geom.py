@@ -124,13 +124,18 @@ def _quoted_step(val: str, i: int, n: int, q: str) -> tuple:
     return (i + 1, True) if val[i] == q else (i + 1, False)
 
 
-def _quoted_val_end(val: str) -> int:
+def _find_quoted_val_end(val: str) -> int:
     q, i, n = val[0], 1, len(val)
     while i < n:
         i, done = _quoted_step(val, i, n, q)
         if done:
             return i
-    return n
+    return -1
+
+
+def _quoted_val_end(val: str) -> int:
+    end = _find_quoted_val_end(val)
+    return end if end >= 0 else len(val)
 
 
 def _first_unicode_sep(val: str) -> int:
@@ -149,13 +154,50 @@ def _escape_json_yaml(yaml_path: str) -> str:
     return "".join(_escape_ctrl_char(ch) for ch in json.dumps(yaml_path, ensure_ascii=False))
 
 
+def _is_doc_marker_line(ln: str) -> bool:
+    return ln.strip() in ("---", "...")
+
+
+def _yaml_fn_multiline_tail(lines: list, start: int, q: str, esc_carry: bool) -> tuple:
+    from map_yaml_scalars import _line_closes_quote, _next_esc_carry
+    cur = start
+    while cur < len(lines) and not _is_doc_marker_line(lines[cur]):
+        body, _eol = _split_line_eol(lines[cur])
+        if _line_closes_quote(body, q, esc_carry, _find_closing_q):
+            return cur, _closed_tail(body, q, esc_carry)
+        esc_carry = _next_esc_carry(body, q, esc_carry)
+        cur += 1
+    return cur - 1, ""
+
+
+def _find_closing_q(text: str, _q: str) -> int:
+    return _find_quoted_val_end(text)
+
+
+def _closed_tail(body: str, q: str, esc_carry: bool) -> str:
+    prefix = (q + "\\") if (q == '"' and esc_carry) else q
+    end = _find_quoted_val_end(prefix + body)
+    return body[max(0, end - len(prefix)):] if end >= 0 else ""
+
+
+def _replace_yaml_fn_multiline(lines: list, i: int, prefix: str, val: str, eol: str) -> None:
+    from map_yaml_scalars import _ends_with_odd_bs
+    q = val[0]
+    last_i, tail = _yaml_fn_multiline_tail(lines, i + 1, q, q == '"' and _ends_with_odd_bs(val))
+    end_eol = _split_line_eol(lines[last_i])[1] if last_i >= i else eol
+    lines[i : last_i + 1] = [f"{prefix}{tail}{end_eol}"]
+
+
 def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
     body, eol = _split_line_eol(lines[i])
     m = re.match(r"^(\s*yaml_filename:\s*)", body)
     if not m:
         return False
-    tail = _yaml_fn_tail(body[m.end():])
-    lines[i] = f"{m.group(1)}{escaped}{tail}{eol}"
+    val = body[m.end():]
+    if val[:1] in ('"', "'") and _find_quoted_val_end(val) < 0:
+        _replace_yaml_fn_multiline(lines, i, f"{m.group(1)}{escaped}", val, eol)
+    else:
+        lines[i] = f"{m.group(1)}{escaped}{_yaml_fn_tail(val)}{eol}"
     return True
 
 
@@ -203,8 +245,8 @@ def use_nav2_controller(backend: str = None) -> bool:
 
 
 def _replace_yaml_scalar_lt(text: str, key: str, value_str: str, max_existing: float) -> str:
-    pat = re.compile(rf"^(\s*{re.escape(key)}:\s*)([0-9]+(?:\.[0-9]+)?)\s*$", re.MULTILINE)
-    return pat.sub(lambda m: f"{m.group(1)}{value_str}" if float(m.group(2)) < max_existing else m.group(0), text)
+    pat = re.compile(rf"^(\s*{re.escape(key)}\s*:\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*(?:#.*)?)$", re.MULTILINE)
+    return pat.sub(lambda m: f"{m.group(1)}{value_str}{m.group(3)}" if float(m.group(2)) < max_existing else m.group(0), text)
 
 
 def publish_laser_tf_enabled() -> bool:
@@ -223,8 +265,8 @@ def _apply_vel_overrides(out: str) -> str:
 
 
 def _replace_yaml_scalar_gt(text: str, key: str, value_str: str, min_existing: float) -> str:
-    pat = re.compile(rf"(^\s*{re.escape(key)}\s*:\s*)(-?\d+(?:\.\d+)?)", re.MULTILINE)
-    return pat.sub(lambda m: f"{m.group(1)}{value_str}" if float(m.group(2)) > min_existing else m.group(0), text)
+    pat = re.compile(rf"^(\s*{re.escape(key)}\s*:\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*(?:#.*)?)$", re.MULTILINE)
+    return pat.sub(lambda m: f"{m.group(1)}{value_str}{m.group(3)}" if float(m.group(2)) > min_existing else m.group(0), text)
 
 
 def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float, map_paths: dict = None) -> str:
@@ -234,8 +276,10 @@ def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: flo
     out = _replace_yaml_scalar(out, "laser_max_range", f"{lds_max_m:.2f}")
     out = _replace_yaml_scalar(out, "raytrace_min_range", f"{lds_min_m:.2f}")
     out = _replace_yaml_scalar_gt(out, "obstacle_min_range", f"{lds_min_m:.2f}", 0.0)
-    out = _replace_yaml_scalar_lt(out, "raytrace_max_range", f"{max(1.5, lds_max_m - 0.5):.2f}", 20.0)
-    out = _replace_yaml_scalar_lt(out, "obstacle_max_range", f"{max(1.2, lds_max_m - 1.0):.2f}", 20.0)
+    rt_max = min(lds_max_m, max(0.8, lds_max_m - 0.5))
+    obs_max = min(rt_max, max(0.6, lds_max_m - 1.0))
+    out = _replace_yaml_scalar_lt(out, "raytrace_max_range", f"{rt_max:.2f}", 20.0)
+    out = _replace_yaml_scalar_lt(out, "obstacle_max_range", f"{obs_max:.2f}", 20.0)
     half_w = chassis_half_w_m(kin)
     out = _replace_yaml_scalar(out, "inflation_radius", f"{max(0.10, round(half_w + 0.027, 3)):.3f}")
     out = _apply_vel_overrides(out)

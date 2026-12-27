@@ -97,15 +97,17 @@ class FangEsp32Backend(RobotBackend):
         w = max(-max_w, min(max_w, float(ang_z)))
         return bool(d._send_line(f"#VEL {v:.3f} {w:.3f}"))
 
-    def _send_esp_line_if_active(self, line: str):
+    def _send_esp_line_if_active(self, line: str) -> bool:
         d = self.driver
         if getattr(d, "sock", None) and getattr(d, "auto_mode", False):
-            d._send_line(line)
+            return bool(d._send_line(line))
+        return True
 
     def _set_esp_tool(self, attr: str, line: str, on: bool, msg_on: str, msg_off: str) -> tuple[bool, str]:
         if on and not self.is_connected():
             return False, "Not engaged"
-        self._send_esp_line_if_active(line)
+        if not self._send_esp_line_if_active(line):
+            return False, "Failed to send command to bridge"
         setattr(self.driver, attr, bool(on))
         return True, (msg_on if on else msg_off)
 

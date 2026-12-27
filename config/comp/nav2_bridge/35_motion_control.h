@@ -518,9 +518,11 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               if (v_t > 0.11f) v_t = 0.11f;
             }
             if (!clean_prof) {
-              if (lds_left_m < 0.24f && lds_right_m > 0.32f) {
+              const float nudge_near = d_half_w + 0.072f;
+              const float nudge_far = d_half_w + 0.152f;
+              if (lds_left_m < nudge_near && lds_right_m > nudge_far) {
                 w_t = clampf(w_t - 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
-              } else if (lds_right_m < 0.24f && lds_left_m > 0.32f) {
+              } else if (lds_right_m < nudge_near && lds_left_m > nudge_far) {
                 w_t = clampf(w_t + 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
               }
             }

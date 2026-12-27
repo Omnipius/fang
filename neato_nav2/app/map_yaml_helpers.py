@@ -15,9 +15,14 @@ from map_yaml_scalars import (
     _has_unsafe_yaml_text,
     _hex_esc_at,
     _is_ctrl_or_sep,
+    _is_top_level_kv,
     _is_wrapped,
+    _line_closes_quote as _line_closes_quote_core,
+    _line_opens_quote_state as _line_opens_quote_state_core,
     _maybe_strip,
+    _multiline_quote_mask_core,
     _needs_yaml_quote,
+    _quoted_body_range_core,
     _unescape_double,
     _unquote_key,
     _unquote_raw,
@@ -368,13 +373,6 @@ def _doc_base_indent(lines: list) -> str:
     return ln[:n_sp]
 
 
-def _is_top_level_kv(line: str, base_indent: str = "") -> bool:
-    if not line.startswith(base_indent):
-        return False
-    rest = line[len(base_indent):]
-    return bool(rest) and not rest[0].isspace() and not rest.startswith("#") and ":" in rest
-
-
 def _is_image_line(ln: str, base_indent: str = "") -> bool:
     if not _is_top_level_kv(ln, base_indent):
         return False
@@ -382,35 +380,24 @@ def _is_image_line(ln: str, base_indent: str = "") -> bool:
     return kv is not None and _unquote_key(kv[0]) == "image"
 
 
-def _quoted_val_continues(val: str, quote_ch: str) -> bool:
-    return bool(val) and val[0] == quote_ch and _find_quoted_end(val, quote_ch) < 0
+def _line_opens_quote_state(ln: str, ind: str) -> tuple:
+    return _line_opens_quote_state_core(ln, ind, _split_yaml_kv, _find_quoted_end)
 
 
 def _line_opens_quote(ln: str, ind: str) -> str:
-    if not _is_top_level_kv(ln, ind):
-        return ""
-    kv = _split_yaml_kv(ln[len(ind):])
-    val = kv[1].lstrip() if kv is not None else ""
-    q = val[:1]
-    return q if (q in ('"', "'") and _quoted_val_continues(val, q)) else ""
+    return _line_opens_quote_state(ln, ind)[0]
 
 
-def _line_closes_quote(ln: str, q: str) -> bool:
-    return _find_quoted_end(q + ln, q) >= 0
-
-
-def _quote_mask_step(ln: str, open_q: str, ind: str) -> tuple:
-    if open_q:
-        return True, ("" if _line_closes_quote(ln, open_q) else open_q)
-    return False, _line_opens_quote(ln, ind)
+def _line_closes_quote(ln: str, q: str, esc_carry: bool = False) -> bool:
+    return _line_closes_quote_core(ln, q, esc_carry, _find_quoted_end)
 
 
 def _multiline_quote_mask(lines: list, ind: str = "") -> list:
-    mask, open_q = [], ""
-    for ln in lines:
-        is_cont, open_q = _quote_mask_step(ln, open_q, ind)
-        mask.append(is_cont)
-    return mask
+    return _multiline_quote_mask_core(lines, ind, _split_yaml_kv, _find_quoted_end)
+
+
+def _quoted_body_range(lines: list, idx: int, end_i: int, ind: str, rem=None):
+    return _quoted_body_range_core(lines, idx, end_i, ind, _split_yaml_kv, _find_quoted_end, rem=rem)
 
 
 def _find_image_line_idxs(lines: list, ind: str, body_i: int, end_i: int) -> list:
@@ -441,7 +428,9 @@ def _insert_image_by_doc(lines: list, pgm_name: str, dir_i: int, doc_i: int, dk:
 def _block_body_range(lines: list, idx: int, end_i: int, ind: str, rem=None):
     text = lines[idx][len(ind):] if rem is None else rem
     kind = _block_header_kind(text)
-    return range(idx + 1, _block_value_end(lines, idx, end_i, ind, kind)) if kind else ()
+    if kind:
+        return range(idx + 1, _block_value_end(lines, idx, end_i, ind, kind))
+    return _quoted_body_range(lines, idx, end_i, ind, rem=rem)
 
 
 def _collect_image_drops(lines: list, idxs: list, end_i: int, ind: str) -> set:
@@ -466,11 +455,18 @@ def _replace_prefix_image(lines: list, doc_i: int, prefix: str, tail_idxs: list,
     return [entry if i == doc_i else ln for i, ln in enumerate(lines) if i not in drop]
 
 
+def _inline_scan_start(lines: list, doc_i: int, end_i: int, sib_ind: str, rem: str) -> int:
+    kind = _block_header_kind(rem)
+    if kind:
+        return _block_value_end(lines, doc_i, end_i, sib_ind, kind)
+    qbody = _quoted_body_range(lines, doc_i, end_i, sib_ind, rem=rem)
+    return qbody.stop if qbody else doc_i + 1
+
+
 def _replace_inline_image_lines(lines: list, doc_i: int, end_i: int, pgm_name: str) -> list:
     prefix, rem = _strip_inline_doc_prefix(lines[doc_i])
     sib_ind = _inline_base_indent(lines, doc_i, end_i)
-    kind = _block_header_kind(rem)
-    scan_start = _block_value_end(lines, doc_i, end_i, sib_ind, kind) if kind else doc_i + 1
+    scan_start = _inline_scan_start(lines, doc_i, end_i, sib_ind, rem)
     tail_idxs = _find_image_line_idxs(lines, sib_ind, scan_start, end_i)
     if _is_image_line(rem, ""):
         return _replace_prefix_image(lines, doc_i, prefix, tail_idxs, pgm_name, rem, end_i, sib_ind)

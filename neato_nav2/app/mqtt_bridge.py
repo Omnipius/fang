@@ -89,8 +89,11 @@ class MqttBridge:
 
     @staticmethod
     def _env_pair(primary: str, secondary: str, default: str = "") -> str:
-        val = os.environ.get(primary) or os.environ.get(secondary)
-        return val if val else default
+        p = os.environ.get(primary)
+        if p and p.strip():
+            return p
+        s = os.environ.get(secondary)
+        return s if (s and s.strip()) else default
 
     @classmethod
     def _env_bool(cls, primary: str, secondary: str) -> bool:
@@ -182,7 +185,11 @@ class MqttBridge:
 
     @staticmethod
     def _is_json_payload(payload: str) -> bool:
-        return payload.startswith("{") or payload.startswith("[")
+        return payload.startswith(("{", "[", '"')) or payload.lower() in ("null", "true", "false")
+
+    @staticmethod
+    def _bad_plain_zone_token(tok: str) -> bool:
+        return any(ch in tok for ch in ("{", "}", "[", "]", '"', "'"))
 
     @classmethod
     def _parse_clean_zones_dict(cls, parsed: dict) -> tuple:
@@ -196,11 +203,18 @@ class MqttBridge:
         )
 
     @classmethod
+    def _parse_plain_zone_ids(cls, payload: str) -> list:
+        ids = cls._parse_zone_ids(payload)
+        if any(cls._bad_plain_zone_token(z) for z in ids):
+            raise ValueError("Invalid characters in plain zone_ids payload")
+        return ids
+
+    @classmethod
     def _parse_clean_zones_payload(cls, payload: str) -> tuple:
         if not payload:
             return None, True, True, True
         if not cls._is_json_payload(payload):
-            return cls._parse_zone_ids(payload), True, True, True
+            return cls._parse_plain_zone_ids(payload), True, True, True
         parsed = json.loads(payload)
         if isinstance(parsed, list):
             return cls._parse_zone_ids(parsed), True, True, True
@@ -340,9 +354,14 @@ class MqttBridge:
     def _ko_state_payload(ko: dict) -> str:
         return "ON" if ko.get("enabled", True) else "OFF"
 
+    @staticmethod
+    def _valid_zone_id(z) -> str:
+        return str(z.get("id") or "").strip() if isinstance(z, dict) else ""
+
     def _publish_switch_states(self, items: list, kind: str):
         for z in items:
-            self.client.publish(f"{self.prefix}/{kind}/{z['id']}/state", payload=self._ko_state_payload(z), qos=1, retain=True)
+            if (zid := self._valid_zone_id(z)):
+                self.client.publish(f"{self.prefix}/{kind}/{zid}/state", payload=self._ko_state_payload(z), qos=1, retain=True)
 
     def _publish_discovery_locked(self):
         zones = self.zones_mgr.get_all()
@@ -418,7 +437,7 @@ class MqttBridge:
         self._apply_mqtt_auth(client, creds)
         self._apply_mqtt_tls(client, creds)
         self.client = client
-        client.connect(creds["host"], int(creds.get("port", 1883)), keepalive=30)
+        client.connect(creds["host"], self._parse_port(creds.get("port", 1883)), keepalive=30)
         client.loop_start()
         while not self.stop_ev.is_set():
             self._poll_connected_state()

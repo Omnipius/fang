@@ -116,6 +116,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       char *endptr = nullptr;
       float v = strtof(eq + 1, &endptr);
       if (endptr == eq + 1) break;
+      if (!std::isfinite(v)) {
+        p = endptr;
+        continue;
+      }
       if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.15f, 0.45f);
       else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.08f, 0.60f);
       else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.08f, 0.60f);
@@ -155,7 +159,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#GEOM ")) {
     float wb = 0.0f, dfx = 0.0f, dhw = 0.0f, drr = 0.0f, lx = 0.0f, wall0 = 0.0f;
-    if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
+    if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6 &&
+        std::isfinite(wb) && std::isfinite(dfx) && std::isfinite(dhw) &&
+        std::isfinite(drr) && std::isfinite(lx) && std::isfinite(wall0)) {
       wheel_base_m = clampf(wb, 0.15f, 0.45f);
       d_front_x = clampf(dfx, 0.08f, 0.60f);
       d_half_w = clampf(dhw, 0.08f, 0.60f);

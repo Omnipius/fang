@@ -89,7 +89,8 @@ class PathEventsMixin:
         ps["last_evt_xy"] = here
 
     def _edge_obstacle_sidestep(self, ps: dict, rear_ok_back: float) -> tuple:
-        turn_sign = 1.0 if self._min_lidar_sector(self.last_ranges, 20, 75) >= self._min_lidar_sector(self.last_ranges, 285, 340) else -1.0
+        r_min, r_max = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
+        turn_sign = 1.0 if self._min_lidar_sector(self.last_ranges, 20, 75, r_min, r_max) >= self._min_lidar_sector(self.last_ranges, 285, 340, r_min, r_max) else -1.0
         obs_hold, obs_lat = (0.35, 0.045 * turn_sign) if ps["consec_obstacles"] == 1 else (0.55, 0.080 * turn_sign)
         self._send_back_wait(min(0.035, rear_ok_back), 3.0)
         self.rotate_done_ev.clear()
@@ -120,10 +121,10 @@ class PathEventsMixin:
         return self._plan_with_recovery(ps["x"], ps["y"], ps["yaw"], allow_goal_nudge=ps["allow_goal_nudge"]), False
 
     def _clean_wall_stop(self, ps: dict, dist_goal: float, front_min: float, t_front: float) -> bool:
-        return self.motion_profile == "clean" and ps.get("ls_xy") is not None and dist_goal < 0.18 and front_min <= (t_front + 0.12)
+        return self.motion_profile == "clean" and ps.get("ls_xy") is not None and dist_goal < 0.18 and 0.0 < front_min <= (t_front + 0.12)
 
     def _edge_wall_stop(self, dist_goal: float, front_min: float, t_front: float) -> bool:
-        return self.motion_profile == "edge" and dist_goal < 0.15 and front_min <= (t_front + 0.08)
+        return self.motion_profile == "edge" and dist_goal < 0.15 and 0.0 < front_min <= (t_front + 0.08)
 
     def _obstacle_wall_stop_reached(self, ps: dict, dist_goal: float, front_min: float, t_front: float) -> bool:
         if ps["has_yaw"]:
@@ -157,7 +158,8 @@ class PathEventsMixin:
     def _handle_goal_obstacle_ev(self, ps: dict, abort_check):
         self.obstacle_ev.clear()
         self._suppress_rejoin_if_needed(ps)
-        front_min = self._min_lidar_sector(self.last_ranges, -18, 18)
+        r_min, r_max = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
+        front_min = self._min_lidar_sector(self.last_ranges, -18, 18, r_min, r_max)
         from chassis_geom import turret_extent_front_m
         t_front = turret_extent_front_m(getattr(self, "kinematics", None))
         dist_goal = math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])

@@ -241,13 +241,17 @@ def _parse_preset_opt(body: dict) -> tuple:
     return (preset, None) if preset in ("eco", "normal", "turbo") else (None, f"Invalid suction preset: {preset}")
 
 
+def _strip_internal_status(raw: dict) -> dict:
+    return {k: v for k, v in raw.items() if k != "_status"}
+
+
 async def _apply_suction_preset_driver(mgr, preset: str):
     if not mgr.is_running():
         return web.json_response({"success": True, "preset": preset}), None
     raw = await run_bg(mgr.call_driver, "POST", "/internal/suction_preset", {"preset": preset}, 10.0)
     if isinstance(raw, dict) and raw.get("success", False):
-        return web.json_response(raw), None
-    err = raw if isinstance(raw, dict) else {"success": False, "message": "Driver rejected suction preset"}
+        return web.json_response(_strip_internal_status(raw)), None
+    err = _strip_internal_status(raw) if isinstance(raw, dict) else {"success": False, "message": "Driver rejected suction preset"}
     return None, web.json_response(err, status=502)
 
 

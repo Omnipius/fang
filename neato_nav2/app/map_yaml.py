@@ -77,17 +77,20 @@ def _apply_float_field(meta: dict, key: str, raw_val: str) -> None:
 
 def _parse_negate_num(clean: str, raw_val: str) -> int:
     fv = float(clean)
-    if not math.isfinite(fv) or not fv.is_integer():
+    if not math.isfinite(fv) or not fv.is_integer() or abs(fv) > 1.0:
         raise ValueError(f"Invalid negate value: {raw_val!r}")
-    return 1 if bool(fv) else 0
+    iv = int(fv)
+    if iv not in (0, 1):
+        raise ValueError(f"Invalid negate value: {raw_val!r}")
+    return iv
 
 
 def _parse_negate_val(raw_val: str) -> int:
     clean = _unquote_scalar(raw_val)
     low = clean.lower()
-    if low in ("true", "yes", "on"):
+    if low in ("true", "yes", "on", "y"):
         return 1
-    if low in ("false", "no", "off"):
+    if low in ("false", "no", "off", "n"):
         return 0
     return _parse_negate_num(clean, raw_val)
 

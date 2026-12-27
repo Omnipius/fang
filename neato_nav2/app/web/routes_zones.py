@@ -24,7 +24,7 @@ def _publish_discovery(mgr):
 
 def _select_zones(all_z: list, zone_ids: list) -> list:
     wanted = set(zone_ids)
-    return [z for z in all_z if z["id"] in wanted]
+    return [z for z in all_z if isinstance(z, dict) and z.get("id") in wanted]
 
 
 def _compute_preview(mgr, zone_ids: list) -> dict:

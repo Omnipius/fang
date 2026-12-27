@@ -56,6 +56,8 @@ def _atomic_write_text(path: str, text: str):
 
 
 def _validate_zone_id(raw_id: str) -> str:
+    if raw_id in (".", ".."):
+        raise ValueError("Zone id cannot be '.' or '..'")
     if raw_id and not re.fullmatch(r"[A-Za-z0-9._-]+", raw_id):
         raise ValueError("Zone id may only contain letters, digits, '.', '_', and '-'")
     return raw_id
@@ -298,7 +300,7 @@ class ZonesManager:
         with self.lock:
             divs = self.data.setdefault("room_dividers", [])
             pts = snap_divider_endpoints_to_walls(pts, divs, meta, mp)
-            did = self._unique_id("div", {d["id"] for d in divs})
+            did = self._unique_id("div", {d.get("id") for d in divs if isinstance(d, dict) and d.get("id")})
             created = {"id": did, "points": pts}
             divs.append(created)
             zones = self.recompute_rooms(meta, mp)
@@ -310,7 +312,7 @@ class ZonesManager:
         with self.lock:
             divs = self.data.setdefault("room_dividers", [])
             before = len(divs)
-            self.data["room_dividers"] = [d for d in divs if d["id"] != div_id]
+            self.data["room_dividers"] = [d for d in divs if not isinstance(d, dict) or d.get("id") != div_id]
             if len(self.data["room_dividers"]) == before:
                 return False, copy.deepcopy(self.data.get("cleaning_zones", []))
             zones = self.recompute_rooms(meta, mp)
@@ -388,10 +390,16 @@ class ZonesManager:
         return pts if len(pts) >= 3 else []
 
     @classmethod
+    def _keepout_enabled_poly(cls, z):
+        if not isinstance(z, dict) or not z.get("enabled", True):
+            return None
+        poly = z.get("polygon")
+        return poly if isinstance(poly, list) else None
+
+    @classmethod
     def _draw_keepout_poly(cls, draw, z: dict, h: int, res: float, ox: float, oy: float) -> int:
-        if not z.get("enabled", True) or res <= 0.0:
-            return 0
-        pts = cls._keepout_px_pts(z["polygon"], h, res, ox, oy)
+        poly = cls._keepout_enabled_poly(z) if res > 0.0 else None
+        pts = cls._keepout_px_pts(poly, h, res, ox, oy) if poly else None
         if not pts:
             return 0
         draw.polygon(pts, fill=0, outline=0)
@@ -410,6 +418,8 @@ class ZonesManager:
         pgm_path, yaml_path = self._resolve_keepout_paths(pgm_path, yaml_path)
         with self.lock:
             w, h, res = int(meta["width"]), int(meta["height"]), float(meta["resolution"])
+            if not math.isfinite(res) or res <= 0.0:
+                raise ValueError(f"Invalid map resolution: {res!r}")
             ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
             img = Image.new("L", (w, h), 254)
             draw = ImageDraw.Draw(img)

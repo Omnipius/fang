@@ -43,6 +43,10 @@ def zone_needs_replan_msg(runner, zp: dict, cur_env_ver: int, zone_env_ver: int,
         runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Skipped pre-zone replan for {zname} (no live diff in zone, env_v={cur_env_ver})")
 
 
+def scaled_wp_clr(runner, extra_m: float, floor_m: float, default_m: float) -> float:
+    return runner._scaled_wp_clearance(None, extra_m, floor_m) if hasattr(runner, "_scaled_wp_clearance") else default_m
+
+
 def maybe_call_loop_done(on_loop_done, fl: list) -> None:
     if on_loop_done is not None:
         on_loop_done(fl)

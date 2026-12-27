@@ -21,7 +21,7 @@ from web.mission_phases_helpers import (
     handle_quick_loop_result, is_edge_drive_skip, maybe_set_replan_sig, non_fault_outcome,
     plain_edge_indices, pre_zone_replan_apply, prev_wp_allows_replan,
     record_local_edge_patch, restore_clean_profile, reverse_payload, ring_entry_terminal,
-    run_quick_edge_loop_body, run_quick_loops_iter, set_wp_index_msg, spliced_tail_ok,
+    run_quick_edge_loop_body, run_quick_loops_iter, scaled_wp_clr, set_wp_index_msg, spliced_tail_ok,
     stamp_env_ver, stripe_entry_cands, zone_needs_replan_msg,
 )
 from web.replan_guard import ReplanGuard
@@ -32,7 +32,7 @@ class MissionPhasesMixin:
     """Modular edge and furniture phase execution mixed into CleanMissionRunner."""
 
     def _quick_drive_once(self, tw: dict, line_s, via, end_corner: bool, fl_slice: list, tracker, vacuum: bool, brush: bool) -> str:
-        if self._waypoint_blocked_by_live_env(tw, clearance_m=0.15):
+        if self._waypoint_blocked_by_live_env(tw, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15)):
             return "blocked"
         self.mgr.send_nav_goal(tw["x"], tw["y"], tw["yaw"], has_yaw=False, line_start=line_s, via_points=via, mid_goal=(not end_corner))
         return self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=True, vacuum=vacuum, brush=brush, goal_xy=(tw["x"], tw["y"]), chain_wps=fl_slice, early_clean_ok=True, goal_yaw=edge_goal_yaw(tw, line_s), is_corner=end_corner)
@@ -48,7 +48,7 @@ class MissionPhasesMixin:
         return st, t_idx + 1
 
     def _edge_wp_blocked_15(self, w: dict) -> bool:
-        return self._waypoint_blocked_by_live_env(w, clearance_m=0.15)
+        return self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15))
 
     def _quick_edge_precheck(self, rs, fl: list, zname: str):
         if rs is None: return "ok"
@@ -80,7 +80,7 @@ class MissionPhasesMixin:
             restore_clean_profile(self.mgr)
 
     def _exec_quick_edge_drive_wp(self, wpt: dict, tracker, vacuum: bool, brush: bool) -> str:
-        if self._waypoint_blocked_by_live_env(wpt, clearance_m=0.15):
+        if self._waypoint_blocked_by_live_env(wpt, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15)):
             return "ok"
         self.mgr.send_nav_goal(wpt["x"], wpt["y"], wpt["yaw"], has_yaw=False)
         return self._wait_nav_done(timeout_s=90.0, tracker=tracker, allow_eco=True, vacuum=vacuum, brush=brush, goal_xy=(wpt["x"], wpt["y"]))
@@ -410,7 +410,7 @@ class MissionPhasesMixin:
         with self.lock: self.wp_index, self.active_phase, self.phase_wp_seq, self.message = rs["step_done"], "edge", ei, f"Edging {zname} ({rs['step_done']}/{rs['total_steps']})"
         if (act := ewp.get("action")) in ("rotate", "reverse"):
             return self._step_edge_corner_wp(rs, act, ewp, ei, len(ring), zname)
-        return ("blocked", ei, ewp, True) if self._waypoint_blocked_by_live_env(ewp, clearance_m=0.14) else self._step_edge_drive(rs, ring, ei, did_rc, c_pose, zname)
+        return ("blocked", ei, ewp, True) if self._waypoint_blocked_by_live_env(ewp, clearance_m=scaled_wp_clr(self, -0.028, 0.06, 0.14)) else self._step_edge_drive(rs, ring, ei, did_rc, c_pose, zname)
 
     def _edge_waypoints_blocked_by_live_env_single(self, wp: dict) -> bool:
         return self._edge_waypoints_blocked_by_live_env([wp])

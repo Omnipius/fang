@@ -119,7 +119,7 @@ class _FakeNav(PathEventsMixin, PathFollowerMixin, StripePathMixin, DockControll
     def _analyze_bumper_lidar(self, ranges, mask):
         return {"max_safe_back_m": 0.08}
 
-    def _min_lidar_sector(self, ranges, lo, hi):
+    def _min_lidar_sector(self, ranges, lo, hi, lds_min_m=0.14, lds_max_m=5.05):
         return 1.2
 
     def _handle_bumper_tap(self, *a, **kw):

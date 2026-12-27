@@ -564,7 +564,9 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float px_w = (px_raw + py_raw * u) * inv_s;
     float py_w = (py_raw - px_raw * u) * inv_s;
     float ry_w = -side_s * (py_w + laser_y_offset);
-    if (px_w >= -0.26f && px_w <= 0.34f &&
+    const float x_lo = -(d_rear_r + 0.09f);
+    const float x_hi = d_front_x + 0.17f;
+    if (px_w >= x_lo && px_w <= x_hi &&
         ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
         n_rw < 64) {
       rw_px[n_rw] = px_w;
@@ -735,9 +737,10 @@ inline void ingest_lds_scan_360(
   lds_right_m = mr;
   lds_rear_m = mrear;
   float r_min_m = lds_min_mm * 0.001f;
+  float r_ring_max = lds_ring_max_m();
   for (int b = 0; b < 72; ++b) {
     float r = lds_ring[b];
-    if (r >= r_min_m && r < 1.25f) {
+    if (r >= r_min_m && r < r_ring_max) {
       lds_ring_px[b] = laser_x_offset + r * lut_cos_ring[b];
       lds_ring_py[b] = laser_y_offset + r * lut_sin_ring[b];
     } else {

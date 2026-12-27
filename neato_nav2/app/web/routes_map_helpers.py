@@ -11,21 +11,27 @@ import numpy as np
 from PIL import Image
 
 
-def _is_false_flag_str(raw: str) -> bool:
-    if raw in ("0", "false", "no", "off"):
+_TRUE_FLAG_STRS = ("1", "true", "yes", "on")
+_FALSE_FLAG_STRS = ("0", "false", "no", "off", "0x0")
+
+
+def _parse_flag_str(raw: str, default: bool) -> bool:
+    if raw in _TRUE_FLAG_STRS:
         return True
+    if raw in _FALSE_FLAG_STRS:
+        return False
     try:
         fv = float(raw)
-        return math.isfinite(fv) and not bool(fv)
     except (ValueError, OverflowError):
-        return False
+        return default
+    return bool(fv) if math.isfinite(fv) else default
 
 
 def flag_on(query, key: str, default: bool) -> bool:
     if key not in query:
         return default
-    raw = (query.get(key) or "").strip().lower()
-    return default if not raw else (not _is_false_flag_str(raw))
+    raw = str(query.get(key) or "").strip().lower()
+    return default if not raw else _parse_flag_str(raw, default)
 
 
 def parse_layer_flags(query) -> tuple:
@@ -63,10 +69,14 @@ def copy_map_atomic(src: str, dst: str) -> None:
 _INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 
+def _is_finite_bounded_float(val) -> bool:
+    return isinstance(val, float) and math.isfinite(val) and val.is_integer() and abs(val) < 1e18
+
+
 def _is_exact_num_int(val) -> bool:
     if isinstance(val, int) and not isinstance(val, bool):
-        return True
-    return isinstance(val, float) and math.isfinite(val) and val.is_integer()
+        return abs(val) < 10**18
+    return _is_finite_bounded_float(val)
 
 
 def is_int_like(val) -> bool:

@@ -94,7 +94,12 @@ inline float wrap_angle(float a) {
 }
 
 inline float clampf(float v, float lo, float hi) {
+  if (!std::isfinite(v)) return lo;
   return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline float lds_ring_max_m() {
+  return fmaxf(1.25f, hypotf(d_front_x - laser_x_offset, d_half_w + fabsf(laser_y_offset)) + 0.35f);
 }
 
 inline float wrap_quarter_pi(float a) {
@@ -126,7 +131,10 @@ inline bool estimate_lds_wall_axis_rad(
     uint16_t r1 = dist_mm[deg];
     uint16_t rm = dist_mm[deg + 3];
     uint16_t r2 = dist_mm[deg2];
-    if (r1 < 350 || r1 > 4500 || rm < 350 || rm > 4500 || r2 < 350 || r2 > 4500) continue;
+    uint16_t min_wall_mm = (lds_min_mm > 350) ? lds_min_mm : 350;
+    uint16_t max_wall_mm = (lds_max_mm < 12000) ? lds_max_mm : 12000;
+    if (max_wall_mm <= min_wall_mm) max_wall_mm = 4500;
+    if (r1 < min_wall_mm || r1 > max_wall_mm || rm < min_wall_mm || rm > max_wall_mm || r2 < min_wall_mm || r2 > max_wall_mm) continue;
     int dr = (int) r2 - (int) r1;
     if (dr > 360 || dr < -360) continue;
     int mid_lin = ((int) r1 + (int) r2) >> 1;

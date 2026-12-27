@@ -149,7 +149,7 @@ class WaveZLifecycleAndVacuumTests(unittest.TestCase):
         self.assertIsNone(dg._measure_rear_fallback(short, 180.0))
         self.assertIsNone(dgh.dock_side_pt_for_deg(short, 90))
         self.assertIsNone(dgh.rear_dock_pt_for_deg(short, 180))
-        self.assertEqual(br.BumperRecoveryMixin._min_lidar_sector(short, -18, 18), 9.9)
+        self.assertEqual(br.BumperRecoveryMixin._min_lidar_sector(short, -18, 18), 0.0)
         self.assertIsNone(br.BumperRecoveryMixin._valid_side_ray(short, 270))
         env = {
             "NEATO_CHASSIS_SHAPE": "round", "NEATO_CHASSIS_RADIUS_M": "0.45",

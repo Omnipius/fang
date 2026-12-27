@@ -115,18 +115,29 @@ class NeatoDriver(
         self.bridge_caps = self.backend.capabilities() if self.backend.uses_nav2_controller else def_caps
         self.side_brush_on = False
 
+    @staticmethod
+    def _env_clamped_float(name: str, default: float, lo: float, hi: float) -> float:
+        raw = os.environ.get(name, "").strip()
+        try:
+            fv = float(raw) if raw else float(default)
+        except (ValueError, OverflowError):
+            fv = float(default)
+        if not math.isfinite(fv):
+            fv = float(default)
+        return max(lo, min(hi, fv))
+
     def _init_params(self):
         self.robot_host = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
         self.robot_port = int(os.environ.get("NEATO_PORT", "9100"))
         self.driver_port = int(os.environ.get("NEATO_DRIVER_PORT", "8098"))
         self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
         self.bridge_switch_entity = str(os.environ.get("NEATO_BRIDGE_SWITCH", "")).strip()
-        self.max_linear_vel = max(0.05, min(1.00, float(os.environ.get("NEATO_MAX_LIN", "0.22"))))
-        self.max_angular_vel = max(0.20, min(3.00, float(os.environ.get("NEATO_MAX_ANG", "0.75"))))
-        self.lds_min_range_m = max(0.05, min(1.00, float(os.environ.get("NEATO_LDS_MIN_RANGE_M", "0.16"))))
-        self.lds_max_range_m = max(1.00, min(30.0, float(os.environ.get("NEATO_LDS_MAX_RANGE_M", "5.05"))))
-        self.terrain_tilt_thresh_deg = max(2.0, min(12.0, float(os.environ.get("NEATO_TERRAIN_TILT_DEG", "3.5"))))
-        self.cliff_sensor_mm = max(30.0, min(300.0, float(os.environ.get("NEATO_CLIFF_THRESH_MM", "80.0"))))
+        self.max_linear_vel = self._env_clamped_float("NEATO_MAX_LIN", 0.22, 0.05, 1.00)
+        self.max_angular_vel = self._env_clamped_float("NEATO_MAX_ANG", 0.75, 0.20, 3.00)
+        self.lds_min_range_m = self._env_clamped_float("NEATO_LDS_MIN_RANGE_M", 0.16, 0.05, 1.00)
+        self.lds_max_range_m = self._env_clamped_float("NEATO_LDS_MAX_RANGE_M", 5.05, 1.00, 30.0)
+        self.terrain_tilt_thresh_deg = self._env_clamped_float("NEATO_TERRAIN_TILT_DEG", 3.5, 2.0, 12.0)
+        self.cliff_sensor_mm = self._env_clamped_float("NEATO_CLIFF_THRESH_MM", 80.0, 30.0, 300.0)
         self.suction_preset = os.environ.get("NEATO_SUCTION_PRESET", "normal").strip().lower() or "normal"
         self.side_brush_enabled = os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "false").strip().lower() in ("1", "true", "yes")
         self._init_backend_params()

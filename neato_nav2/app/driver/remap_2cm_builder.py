@@ -236,9 +236,12 @@ class Remap2cmBuilder:
         return None
 
     def _record_ir_hit(self, rx: float, ry: float, rth: float, ir_gap_mm: float, lds_mm: float, right_range_m: float, d_half_w: float, wall_sensor: str = "right"):
+        side = str(wall_sensor or "right").strip().lower()
+        if side == "none":
+            return
         if (hit := self._classify_ir_hit(ir_gap_mm, lds_mm, right_range_m)) is not None:
             dist = d_half_w + hit[1] * 0.001
-            sign = -1.0 if str(wall_sensor or "right").strip().lower() == "left" else 1.0
+            sign = -1.0 if side == "left" else 1.0
             self._inc_ir_cell(hit[0], rx + sign * dist * math.sin(rth), ry - sign * dist * math.cos(rth))
 
     def record_ir_sample(

@@ -103,7 +103,11 @@ class WaveAAHomeAndApiTests(unittest.TestCase):
         mgr._terminate_proc_group.assert_called_once()
         mgr._spawn_nav_proc.assert_called_once()
         mixin = mm.MappingManagerMixin()
+        mixin._proc_lock = mgr._proc_lock
         mixin._state_lock = mgr._state_lock
+        mixin.proc = None
+        mixin.last_amcl = [0.0, 0.0, 0.0]
+        mixin._default_status_fn = lambda: {}
         mixin.error_state = {"code": "E1"}
         mixin.stack_mode = "mapping"
         mixin._handle_mapping_not_ready("exited", 35.0)
@@ -170,7 +174,7 @@ class WaveAAVacuumTests(unittest.TestCase):
         self.assertIsNone(dgh.valid_rear_ray([1.0] * 5, 180))
         none_scan, bool_scan = [None] * 360, [True] * 360
         for bad in (none_scan, bool_scan):
-            self.assertEqual(br.BumperRecoveryMixin._min_lidar_sector(bad, -18, 18), 9.9)
+            self.assertEqual(br.BumperRecoveryMixin._min_lidar_sector(bad, -18, 18), 0.0)
             self.assertIsNone(br.BumperRecoveryMixin._valid_side_ray(bad, 270))
             self.assertFalse(bs.BumperSensorsMixin._ray_tight_front_corner(bad[0], 0, 0.0, 0.0, 0.17, 0.25))
             self.assertEqual(bsh.scan_sector_vals(bad, 0), (0.0, 0.0))

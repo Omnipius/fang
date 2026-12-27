@@ -2167,16 +2167,20 @@ test('Wave AA review v24: transient refreshCalib retry, pinch click release, rea
   assert.notEqual(getEl('calib_status').innerText, 'Cancelling calibration...');
   await realCancelP;
   assert.equal(getEl('calib_status').innerText, 'Spin solved');
-  // 3. openCalib disables step buttons while initial GET api/calibration is in flight
+  // 3. openCalib disables step buttons while initial GET api/calibration is in flight, then re-enables them
   sandbox.openCalib();
   assert.equal(getEl('btn_cal_sp').disabled, true);
   assert.equal(getEl('btn_calib_reset').disabled, true);
   await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(getEl('btn_cal_sp').disabled, false);
+  assert.equal(getEl('btn_calib_reset').disabled, false);
   // 4. endPinch leaves suppressClickOnce false so expired pinch never swallows next tap
   vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; zones.cleaning_zones = [{ id: "k", name: "K", color: "red", polygon: [[0,0],[4,0],[4,4],[0,4]] }]; S = 3; mode = "select";', sandbox);
   getEl('cv').width = 300; getEl('cv').height = 300;
   getEl('cv').getBoundingClientRect = () => ({ left: 0, top: 0, width: 300, height: 300 });
   sandbox.beginPinch(10, 10, 50, 50);
+  sandbox.movePinch(10, 10, 70, 70);
   sandbox.endPinch();
   assert.equal(vm.runInContext('suppressClickOnce', sandbox), false);
   vm.runInContext('suppressClickUntil = Date.now() - 10000;', sandbox);
@@ -2185,4 +2189,50 @@ test('Wave AA review v24: transient refreshCalib retry, pinch click release, rea
   // 5. colorWithAlpha guards non-6-digit hex colors
   assert.equal(sandbox.colorWithAlpha('red', '55', 'rgba(96,165,250,0.33)'), 'rgba(96,165,250,0.33)');
   assert.equal(sandbox.colorWithAlpha('#112233', '55', 'fallback'), '#11223355');
+});
+
+test('Wave AB review v25: renameToggleZone fresh state, cancel 503 recovery, and defensive render guards', async () => {
+  const posts = [];
+  let failCal = false;
+  const ctx = loadAppSandbox(async (url, opts) => {
+    if (opts?.method === 'POST') posts.push({ url, body: JSON.parse(opts.body) });
+    if (url === 'api/calibration') {
+      if (failCal) return { ok: false, status: 503, json: async () => ({ error: 'transient 503' }) };
+      return { ok: true, status: 200, json: async () => ({ active: true, draft: {}, message: 'Cancelling...' }) };
+    }
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ status: {}, mission: {} }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. renameToggleZone uses fresh enabled/polygon and skips deleted zone
+  vm.runInContext('zones.keepout_zones = [{ id: "k1", name: "Old", enabled: false, polygon: [[1,1],[2,1],[2,2]] }];', sandbox);
+  sandbox.uiPrompt = async () => {
+    vm.runInContext('zones.keepout_zones = [{ id: "k1", name: "Old", enabled: true, polygon: [[0,0],[3,0],[3,3]] }];', sandbox);
+    return 'NewName';
+  };
+  await sandbox.renameToggleZone('keepout', { id: 'k1', name: 'Old', enabled: false, polygon: [[1,1],[2,1],[2,2]] }, 'Keep-Out');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.enabled, true);
+  assert.deepEqual(posts[0].body.polygon, [[0, 0], [3, 0], [3, 3]]);
+  sandbox.uiPrompt = async () => {
+    vm.runInContext('zones.keepout_zones = [];', sandbox);
+    return 'Ghost';
+  };
+  await sandbox.renameToggleZone('keepout', { id: 'k1', name: 'Old', enabled: true, polygon: [[0,0],[3,0],[3,3]] }, 'Keep-Out');
+  assert.equal(posts.length, 1);
+  // 2. Transient 503 during calibCancelPending recovers status cleanly when GET succeeds again
+  getEl('calib_modal').open = true;
+  vm.runInContext('calibCancelPending = true; activeCalibFlag = true;', sandbox);
+  failCal = true;
+  await sandbox.refreshCalib();
+  assert.match(getEl('calib_status').innerText, /503/);
+  failCal = false;
+  await sandbox.refreshCalib();
+  assert.equal(getEl('calib_status').innerText, 'Cancelling calibration...');
+  // 3. Defensive guards on metaChanged, formatErrDetails, roomLabelXY, drawOneRoomZone
+  vm.runInContext('meta = { width: 10, height: 10, resolution: 0.05 };', sandbox);
+  assert.equal(sandbox.metaChanged({ width: 10, height: 10 }), true);
+  assert.match(sandbox.formatErrDetails({ code: 'E1', message: 'bad', pose: ['nope', null] }), /pose=\[0\.00, 0\.00\]/);
+  assert.deepEqual(Array.from(sandbox.roomLabelXY({})), [0, 0]);
+  sandbox.drawOneRoomZone({ id: 'empty', name: 'Empty', polygon: [] }, '#112233');
 });

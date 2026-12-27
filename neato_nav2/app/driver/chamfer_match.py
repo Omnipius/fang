@@ -28,8 +28,10 @@ class ChamferMatchMixin:
         return np.asarray([p[0] for p in pts], dtype=np.float32), np.asarray([p[1] for p in pts], dtype=np.float32)
 
     @staticmethod
-    def _chamfer_ray_ok(r: float, deg: int, min_range: float, max_range: float, blind_sectors) -> bool:
-        if not (min_range <= r <= max_range):
+    def _chamfer_ray_ok(r, deg: int, min_range: float, max_range: float, blind_sectors) -> bool:
+        from chassis_geom import safe_scan_range
+        fv = safe_scan_range(r)
+        if fv is None or not (min_range <= fv <= max_range):
             return False
         if blind_sectors is None:
             return True

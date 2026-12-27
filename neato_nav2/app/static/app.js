@@ -12,7 +12,7 @@ let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
 let calibPreserveErr = false, calibActionInFlight = false, calibLoading = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
-let calibCancelPending = false;
+let calibCancelPending = false, calibPollErrShown = false;
 let dragPointerId = null, panPointerId = null;
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
@@ -957,10 +957,14 @@ function mergeMissionPath(m) {
   accumulatedPath = m.actual_path.slice();
   return false;
 }
+function originChanged(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return true;
+  return a[0] !== b[0] || a[1] !== b[1];
+}
 function metaChanged(m) {
   if (!m || !m.width || !m.height) return false;
   if (!meta || m.width !== meta.width || m.height !== meta.height) return true;
-  return m.origin[0] !== meta.origin[0] || m.origin[1] !== meta.origin[1];
+  return originChanged(m.origin, meta.origin);
 }
 function applyPolledMeta(m) {
   if (!metaChanged(m)) return;
@@ -1739,13 +1743,20 @@ function makeDividerRow(dv, idx) {
   d.appendChild(sp); d.appendChild(btn);
   return d;
 }
+function toggleZoneListKey(kind) {
+  return kind === 'brush_off' ? 'brush_off_zones' : 'keepout_zones';
+}
+async function submitToggleZoneRename(kind, id, name) {
+  const cur = (zones[toggleZoneListKey(kind)] || []).find(z => z && z.id === id);
+  if (!cur) return;
+  const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
+  const r = await callApi(url, { id: cur.id, name, enabled: cur.enabled !== false, polygon: cur.polygon });
+  if (r && r.success !== false) await refreshZonesSafe();
+}
 async function renameToggleZone(kind, item, fallbackName) {
   const nm = await uiPrompt(`${fallbackName} name:`, item.name || fallbackName);
   if (!nm || !nm.trim()) return;
-  const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
-  const r = await callApi(url, { id: item.id, name: nm.trim(), enabled: item.enabled !== false, polygon: item.polygon });
-  if (!r || r.success === false) return;
-  await refreshZonesSafe();
+  await withZoneOp(`rename:${kind}:${item.id}`, () => submitToggleZoneRename(kind, item.id, nm.trim()));
 }
 function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   const d = document.createElement('div');
@@ -1927,9 +1938,13 @@ function formatMotionText(lm) {
   if (!lm) return '';
   return `Motion: ${lm.smoothness_grade} | dist=${lm.distance_m}m | stops=${lm.stop_count} (${lm.stops_per_min}/min) | stopped=${lm.stopped_pct}%`;
 }
+function finiteOrZero(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
 function formatErrDetails(err) {
-  const q = err.clearances || {}, p = err.pose || [];
-  return `[${err.code}] ${err.message} | pose=[${(p[0] || 0).toFixed(2)}, ${(p[1] || 0).toFixed(2)}] ` +
+  const q = err.clearances || {}, p = Array.isArray(err.pose) ? err.pose : [];
+  return `[${err.code}] ${err.message} | pose=[${finiteOrZero(p[0]).toFixed(2)}, ${finiteOrZero(p[1]).toFixed(2)}] ` +
     `| clr(f/l/r/b)=${q.fwd ?? '-'}/${q.left ?? '-'}/${q.right ?? '-'}/${q.rear ?? '-'}m`;
 }
 function faultRecoveryHint(err, m) {
@@ -2023,14 +2038,16 @@ function drawBackgroundLayers(m) {
   if (cleanedImg.complete && cleanedImg.naturalWidth > 0 && Number(m.cleaned_version || 0) > 0) drawCrispImage(cleanedImg);
 }
 function roomLabelXY(z) {
-  if (z.label_xy && z.label_xy.length >= 2) return z.label_xy;
-  const n = z.polygon.length;
-  return [z.polygon.reduce((a, p) => a + p[0], 0) / n, z.polygon.reduce((a, p) => a + p[1], 0) / n];
+  if (z && Array.isArray(z.label_xy) && z.label_xy.length >= 2) return z.label_xy;
+  const poly = Array.isArray(z?.polygon) ? z.polygon : [];
+  if (!poly.length) return [0, 0];
+  return [poly.reduce((a, p) => a + p[0], 0) / poly.length, poly.reduce((a, p) => a + p[1], 0) / poly.length];
 }
 function colorWithAlpha(col, hexAlpha, fallback) {
   return (typeof col === 'string' && /^#[0-9a-fA-F]{6}$/.test(col)) ? (col + hexAlpha) : fallback;
 }
 function drawOneRoomZone(z, col) {
+  if (!Array.isArray(z?.polygon) || z.polygon.length === 0) return;
   const sel = selectedRooms.has(z.id);
   if (sel) drawPoly(z.polygon, colorWithAlpha(col, '55', 'rgba(96,165,250,0.33)'), 'rgba(15,23,42,0.85)', [], 4.5);
   drawPoly(z.polygon, sel ? null : colorWithAlpha(col, '22', 'rgba(96,165,250,0.13)'), sel ? '#ffffff' : col, sel ? [] : [4, 4]);
@@ -2464,11 +2481,18 @@ function scheduleCalibPoll(active) {
   if (active && calibModalVisible() && !document.hidden) calibTimer = setTimeout(refreshCalib, 800);
 }
 function shouldKeepCalibStatus(c, opts) {
+  if (calibPollErrShown) return false;
   return Boolean(opts.preserveStatus || ((opts.preserveWhileActive || calibCancelPending || calibPreserveErr) && c.active));
 }
 function syncCalibStatusIfKept(c, opts) {
   if (shouldKeepCalibStatus(c, opts)) return;
+  const recoverCancel = calibPollErrShown && calibCancelPending && c.active;
   calibPreserveErr = false;
+  calibPollErrShown = false;
+  if (recoverCancel) {
+    setCalibStatusText('Cancelling calibration...', false);
+    return;
+  }
   const stEl = document.getElementById('calib_status');
   const [txt, col] = formatCalibStatus(c);
   stEl.innerText = txt; stEl.style.color = col;
@@ -2499,6 +2523,7 @@ async function refreshCalib(opts = {}) {
   } catch (e) {
     if (mySeq !== calibLoadSeq) return;
     calibLoading = false;
+    calibPollErrShown = true;
     syncButtonStates();
     setCalibStatusText(`ERROR: ${e.message || e}`, true);
     scheduleCalibPoll(activeCalibFlag);

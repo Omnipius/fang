@@ -12,6 +12,7 @@ from web.paths import active_paths as _ap
 from web.mission_eco import pause_motors_for_replan, wp_already_passed_or_covered
 from web.mission_phase_helpers import can_final_dock, next_drive_wp
 from web.mission_phases import _line_start_for_wp
+from web.mission_phases_helpers import scaled_wp_clr
 from web.mission_stripes_helpers import (
     build_mission_run_record, empty_replan_candidates, ensure_dock_engaged_impl,
     fault_code_from_msg, finalize_remap_auto_save, finalize_remap_no_save,
@@ -182,7 +183,7 @@ class MissionStripesMixin:
         return self._exec_furniture_corner(rs, wpt, w_idx, zname) if wpt.get("action") in ("rotate", "reverse") else self._exec_furniture_drive(rs, fl, w_idx, c_pose, did_rc, zname)
 
     def _furn_drive_pre_skip(self, fl: list, t_idx: int, tw: dict, end_corner: bool, c_pose, tracker, zname: str):
-        if self._waypoint_blocked_by_live_env(tw, clearance_m=0.15):
+        if self._waypoint_blocked_by_live_env(tw, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15)):
             return self._advance_after_skipped_corner(fl, t_idx)
         if (not end_corner) and wp_already_passed_or_covered(c_pose, tw, next_drive_wp(fl, t_idx + 1), tracker, is_corner=False):
             self.mgr.get_logger().info(f"[EDGE_WP_SKIP_PASSED] Skipping passed/covered {zname} furniture wp ({tw['x']:.2f},{tw['y']:.2f})")
@@ -201,7 +202,7 @@ class MissionStripesMixin:
         return t_idx + 1, True
 
     def _exec_furniture_drive(self, rs: dict, fl: list, w_idx: int, c_pose, did_rc: bool, zname: str):
-        t_idx, via, end_corner = self._chain_straight_drive_run(fl, w_idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.15))
+        t_idx, via, end_corner = self._chain_straight_drive_run(fl, w_idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, -0.018, 0.07, 0.15)))
         tw = fl[t_idx]
         if t_idx > w_idx:
             rs["step_done"] += t_idx - w_idx
@@ -272,7 +273,7 @@ class MissionStripesMixin:
         if sig is None:
             return None
         pose_xy = _cur_xy(cur, wp)
-        blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, _stripe_lookahead_wps(stripes, ctx["idx"], max_wps=6), 0.18, zone_poly, rs.get("tracker"))
+        blocked, target_xy = self._eval_replan_trigger(guard, cur_env, pose_xy, _stripe_lookahead_wps(stripes, ctx["idx"], max_wps=6), scaled_wp_clr(self, 0.012, 0.09, 0.18), zone_poly, rs.get("tracker"))
         return (cur_env, sig, guard, pose_xy, blocked, target_xy) if blocked is not None else None
 
     def _maybe_stripe_replan(self, rs: dict, ctx: dict, stripes: list, zid: str, zname: str, z_idx: int, zone_poly, cur: dict):
@@ -357,7 +358,7 @@ class MissionStripesMixin:
     def _skip_orphan_stripe_rotate(self, stripes: list, idx: int, cur: dict, tracker) -> bool:
         if idx + 1 >= len(stripes) or stripes[idx + 1].get("action", "drive") != "drive":
             return False
-        t_idx, _, _ = self._chain_straight_drive_run(stripes, idx + 1, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.18))
+        t_idx, _, _ = self._chain_straight_drive_run(stripes, idx + 1, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, 0.012, 0.09, 0.18)))
         return (not self._stripe_stepover_flag(stripes, t_idx, (stripes[idx]["x"], stripes[idx]["y"]), tracker)) and self._short_stripe_stub_cleaned(cur, stripes[t_idx], tracker)
 
     def _short_stripe_stub_cleaned(self, cur: dict, tw: dict, tracker, is_stepover: bool = False) -> bool: return (not is_stepover) and self._stripe_wp_cleaned_near(tracker, tw, 0.45, 0.96)
@@ -375,7 +376,7 @@ class MissionStripesMixin:
                 self.wp_index, self.message = rs["step_done"], f"Cleaning {zname} ({rs['step_done']}/{rs['total_steps']})"
 
     def _exec_stripe_drive_chain(self, rs: dict, ctx: dict, stripes: list, idx: int, zname: str, cur: dict, did_rc: bool) -> bool:
-        t_idx, via, _ = self._chain_straight_drive_run(stripes, idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.18))
+        t_idx, via, _ = self._chain_straight_drive_run(stripes, idx, blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=scaled_wp_clr(self, 0.012, 0.09, 0.18)))
         tw = stripes[t_idx]
         self._bump_stripe_chain_step(rs, ctx, idx, t_idx, zname)
         line_s = None if (did_rc or idx == 0) else (stripes[idx - 1]["x"], stripes[idx - 1]["y"])
@@ -393,7 +394,7 @@ class MissionStripesMixin:
         self._prep_stripe_motors_and_idx(rs, ctx, wp, z_idx, zname, cur)
         if wp.get("action") == "rotate":
             return self._exec_stripe_rotate(rs, ctx, stripes, wp, cur, zname)
-        if self._waypoint_blocked_by_live_env(wp, clearance_m=0.18):
+        if self._waypoint_blocked_by_live_env(wp, clearance_m=scaled_wp_clr(self, 0.012, 0.09, 0.18)):
             return self._advance_stripe_skip(ctx, idx + 1)
         return self._exec_stripe_drive_chain(rs, ctx, stripes, idx, zname, cur, did_rc)
 

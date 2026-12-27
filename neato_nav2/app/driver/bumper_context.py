@@ -254,22 +254,27 @@ def ray_clears_point(
     return _ray_statuses_clear([_ray_clear_status_at(dx_p, dy_p, d_pt, rth, deg, rng, ptol, bnd, lds_min_m, lds_max_m, blind_sectors) for deg, rng in enumerate(ranges)])
 
 
-def _side_pt_in_band(px: float, s_py: float, d_half_w: float) -> bool:
-    return -0.20 <= px <= 0.26 and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28)
+def _side_pt_in_band(px: float, s_py: float, d_half_w: float, d_front_x: float = 0.17, d_rear_r: float = 0.172) -> bool:
+    return -(d_rear_r + 0.03) <= px <= (d_front_x + 0.09) and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28)
 
 
 def _side_ray_skip(ranges: list, d: int, blind_sectors) -> bool:
     return not ranges or len(ranges) < 360 or angle_in_blind_sectors(d, blind_sectors)
 
 
-def side_ray_to_pt(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05):
+def side_ray_to_pt(
+    ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float,
+    blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05,
+    ly_off: float = 0.0, d_front_x: float = 0.17, d_rear_r: float = 0.172,
+):
     if _side_ray_skip(ranges, d, blind_sectors):
         return None
     r = _valid_range(ranges[d % 360], lds_min_m, lds_max_m)
     if r is None:
         return None
-    px, s_py = r * math.cos(math.radians(d)) + lx_off, side_sign * r * math.sin(math.radians(d))
-    return (px, s_py) if _side_pt_in_band(px, s_py, d_half_w) else None
+    px = r * math.cos(math.radians(d)) + lx_off
+    s_py = side_sign * (r * math.sin(math.radians(d)) + ly_off)
+    return (px, s_py) if _side_pt_in_band(px, s_py, d_half_w, d_front_x, d_rear_r) else None
 
 
 def bumper_side_sign(bmask: int) -> int:

@@ -8,31 +8,43 @@ import time
 import urllib.request
 
 from web.config import DRIVER_URL, load_map_meta
+from web.nav2_manager_helpers import apply_idle_if_stopped, count_enabled_keepouts, reap_stale_proc_for_launch
 from web.paths import active_paths, app_script_path
 
 
 class MappingManagerMixin:
     """Supervises slam_toolbox standalone mapping and parallel quiet remap stacks."""
 
+    def _spawn_stack_if_idle(self, launch_script: str, stack_mode: str) -> bool:
+        reap_stale_proc_for_launch(self)
+        with self._proc_lock:
+            if self.proc is not None:
+                return False
+            self.proc = subprocess.Popen(["ros2", "launch", app_script_path(launch_script)], start_new_session=True)
+        with self._state_lock:
+            self.last_activity_ts = time.monotonic()
+            self.stack_mode = stack_mode
+            self._state_cache_val = None
+            self._state_cache_ts = 0.0
+        return True
+
+    def _idle_if_stopped(self) -> None:
+        zm = getattr(self, "zones_mgr", None)
+        apply_idle_if_stopped(self, count_enabled_keepouts(zm) if zm is not None else 0)
+
     def _handle_mapping_not_ready(self, reason: str, timeout_s: float) -> dict:
         if reason == "timeout":
             self.stop_stack()
             return {"success": False, "message": f"slam_toolbox timed out becoming active ({timeout_s:.0f}s)"}
-        with self._state_lock:
-            self.stack_mode = "error" if self.error_state else "standby"
+        self._idle_if_stopped()
         return {"success": False, "message": "Mapping stack exited during startup"}
 
     def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0, auto_save: bool = True, auto_calibrate: bool = False) -> dict:
         if self.is_running():
             self.stop_stack()
         self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run}, auto_cal={auto_calibrate})...")
-        with self._proc_lock:
-            self.proc = subprocess.Popen(["ros2", "launch", app_script_path("mapping_launch.py")], start_new_session=True)
-        with self._state_lock:
-            self.last_activity_ts = time.monotonic()
-            self.stack_mode = "mapping"
-            self._state_cache_val = None
-            self._state_cache_ts = 0.0
+        if not self._spawn_stack_if_idle("mapping_launch.py", "mapping"):
+            return {"success": False, "message": "Another stack is already running"}
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
             return self._handle_mapping_not_ready(reason, timeout_s)
@@ -51,8 +63,7 @@ class MappingManagerMixin:
         if reason == "timeout":
             self.stop_stack()
             return {"success": False, "message": f"Quiet remap stack timed out becoming active ({timeout_s:.0f}s)"}
-        with self._state_lock:
-            self.stack_mode = "error" if self.error_state else "standby"
+        self._idle_if_stopped()
         return {"success": False, "message": "Quiet remap stack exited during startup"}
 
     def _finish_remap_start(self) -> dict:
@@ -71,13 +82,8 @@ class MappingManagerMixin:
         ap = active_paths()
         self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
         self.logger.info("Launching quiet remap stack (Nav2 + parallel slam_toolbox)...")
-        with self._proc_lock:
-            self.proc = subprocess.Popen(["ros2", "launch", app_script_path("remap_launch.py")], start_new_session=True)
-        with self._state_lock:
-            self.last_activity_ts = time.monotonic()
-            self.stack_mode = "remap"
-            self._state_cache_val = None
-            self._state_cache_ts = 0.0
+        if not self._spawn_stack_if_idle("remap_launch.py", "remap"):
+            return {"success": False, "message": "Another stack is already running"}
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
             return self._handle_remap_not_ready(reason, timeout_s)

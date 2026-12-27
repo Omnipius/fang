@@ -12,7 +12,7 @@ import time
 _KIN_FLOAT_BOUNDS = {
     "wheel_base_m": (0.15, 0.45), "d_front_x": (0.08, 0.60), "d_half_w": (0.08, 0.60),
     "d_rear_r": (0.08, 0.60), "chassis_radius_m": (0.08, 0.60),
-    "turret_to_front_m": (0.02, 1.00), "turret_to_rear_m": (0.02, 1.00),
+    "turret_to_front_m": (0.05, 1.00), "turret_to_rear_m": (0.05, 1.00),
     "laser_x_offset": (-0.50, 0.50), "laser_y_offset": (-0.30, 0.30),
     "laser_z_offset": (0.00, 0.50), "lds_lat_offset_m": (-0.20, 0.20),
     "corner_r": (0.00, 0.50), "brush_offset_x_m": (-0.50, 0.50),
@@ -71,13 +71,21 @@ def coerce_kin_field(key: str, val, default_val):
     return out
 
 
+def _pair_deg_int(val):
+    if isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return int(fv) if math.isfinite(fv) else None
+
+
 def _coerce_blind_pair(pair):
     if not isinstance(pair, (list, tuple)) or len(pair) < 2:
         return None
-    try:
-        return [int(pair[0]), int(pair[1])]
-    except (TypeError, ValueError):
-        return None
+    lo, hi = _pair_deg_int(pair[0]), _pair_deg_int(pair[1])
+    return None if (lo is None or hi is None) else [lo, hi]
 
 
 def _clean_blind_pairs(val) -> list:

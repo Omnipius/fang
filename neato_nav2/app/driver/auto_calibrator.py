@@ -380,10 +380,10 @@ class AutoCalibrator:
     def _cal_rear_wall(self, driver, world_yaw: float, cand: dict):
         if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True)):
             return
-        from chassis_geom import turret_extent_rear_m
+        from chassis_geom import turret_extent_front_m, turret_extent_rear_m
         r_lo, r_hi = self._lds_bounds(driver)
         rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190, r_lo, r_hi)
-        if rear_med is None or rear_med > max(0.45, turret_extent_rear_m(cand) + 0.25):
+        if rear_med is None or rear_med > max(0.45, turret_extent_front_m(cand) + 0.20, turret_extent_rear_m(cand) + 0.25):
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
         self._measure_rear_wall_if_touched(driver, mv, cand)

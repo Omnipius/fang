@@ -116,8 +116,10 @@ def should_build_edge_rejoin(ls_xy, profile: str, force_nav2: bool) -> bool:
 
 
 def hazard_turn_sign(owner, ranges) -> float:
-    left_d = owner._min_lidar_sector(ranges, 20, 75)
-    right_d = owner._min_lidar_sector(ranges, 285, 340)
+    r_min = float(getattr(owner, "lds_min_range_m", 0.16))
+    r_max = float(getattr(owner, "lds_max_range_m", 5.05))
+    left_d = owner._min_lidar_sector(ranges, 20, 75, r_min, r_max)
+    right_d = owner._min_lidar_sector(ranges, 285, 340, r_min, r_max)
     return 1.0 if left_d >= right_d else -1.0
 
 

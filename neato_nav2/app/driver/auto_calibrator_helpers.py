@@ -19,8 +19,10 @@ def front_bumper_hit(b: dict) -> bool:
     return bool(b.get("LFRONT") or b.get("RFRONT"))
 
 
-def right_ir_in_range(d_right_m, ir_mm: float) -> bool:
-    return d_right_m is not None and 0.15 <= d_right_m <= 0.42 and 0.0 < ir_mm < 230.0
+def right_ir_in_range(d_right_m, ir_mm: float, d_half_w: float = 0.168) -> bool:
+    lo = max(0.08, float(d_half_w) - 0.02)
+    hi = max(lo + 0.15, float(d_half_w) + 0.25)
+    return d_right_m is not None and lo <= d_right_m <= hi and 0.0 < ir_mm < 230.0
 
 
 def odom_check_ready(r0, aborted: bool) -> bool:
@@ -278,9 +280,10 @@ def find_wall_for_lds(ranges: list, lds_bounds: tuple, find_fn):
 
 
 def apply_side_ir_if_ready(driver, d_side_m, ir_mm: float, b: dict, cand: dict, r_lo: float, r_hi: float, analyze_fn, fit_fn, pts_fn, log_fn) -> None:
-    if right_ir_in_range(d_side_m, ir_mm):
-        from chassis_geom import chassis_half_w_m
-        lo_mm, hi_mm = wall_mm_bounds(r_lo, r_hi, 600.0, chassis_half_w_m(cand))
+    from chassis_geom import chassis_half_w_m
+    hw = chassis_half_w_m(cand)
+    if right_ir_in_range(d_side_m, ir_mm, d_half_w=hw):
+        lo_mm, hi_mm = wall_mm_bounds(r_lo, r_hi, 600.0, hw)
         apply_right_wall_ir(driver, d_side_m, ir_mm, b, cand, lambda s, scan_pts=None, wall_sensor="right", laser_y_offset_mm=0.0: analyze_fn(s, scan_pts=scan_pts, wall_sensor=wall_sensor, min_mm=lo_mm, max_mm=hi_mm, laser_y_offset_mm=laser_y_offset_mm), fit_fn, lambda r: pts_fn(r, r_lo, r_hi), log_fn)
 
 
