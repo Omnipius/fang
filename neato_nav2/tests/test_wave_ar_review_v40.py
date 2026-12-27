@@ -61,7 +61,7 @@ class TestWaveArLaunchAndFirmware(unittest.TestCase):
         self.assertIn("inline bool side_brush_needs_disable()", bundle)
         self.assertIn("if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE))", bundle)
         self.assertIn("pending_side_brush_disable = false;", bundle)
-        self.assertIn("if (raw_clean_motor_mask == 0 && no_desired_clean)", bundle)
+        self.assertIn("if (!wheels_moving && !pending_stop_wheels && raw_clean_motor_mask == 0 && no_desired_clean)", bundle)
 
 
 class TestWaveArBackendFixes(unittest.TestCase):

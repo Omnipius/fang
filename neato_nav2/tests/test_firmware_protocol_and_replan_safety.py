@@ -49,7 +49,7 @@ class FirmwareProtocolSafetyTests(unittest.TestCase):
         self.assertIn("move_allow_rear_touch = (touch != 0);", bundle)
         self.assertIn('#E REAR_CLEARANCE_STOP', bundle)
         self.assertIn("if (move_allow_rear_touch)", bundle)
-        self.assertIn("motors_active || wheels_moving || auto_mode || pending_side_brush_disable || pending_clean_off_mask != 0", bundle)
+        self.assertIn("motors_active || wheels_moving || pending_stop_wheels ||", bundle)
 
 
 class HardwareAndReplanSafetyTests(unittest.TestCase):
@@ -356,7 +356,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertGreaterEqual(bundle.count("move_allow_rear_touch = false;"), 13)
         self.assertIn('#E MOTOR_INTERLOCK raw\\x1A', bundle)
         self.assertIn("if (managed_mode) {\n      if (!has_wheel_cmd && !activates && final_off_mask != 0)", bundle)
-        self.assertIn("if (!queue_aux(line)) {\n        if (has_wheel_cmd && !wheel_nz) {", bundle)
+        self.assertIn("if (!queue_aux(line)) {\n        if (has_wheel_cmd && !wheel_nz) pending_stop_wheels = true;", bundle)
         self.assertIn("pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;", bundle)
         self.assertIn("pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;", bundle)
         self.assertIn("pending_side_brush_disable = false;", bundle)
@@ -434,14 +434,16 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             "bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving ||",
             "if (!escape_ok &&\n            (wheels_moving ||",
             "if (aux_free_slots() < 2) { emit_frame(\"#E AUX_FULL\\x1A\"); return; }",
-            "if (wheels_moving || raw_clean_motor_mask != 0 || motors_active ||",
+            "if (needs_safe_stop(false, false)) {\n      send_safe_stop(uart);",
         ):
             self.assertIn(needle, bundle)
         p_sched = bundle[bundle.index("inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {"):]
         self.assertLess(p_sched.index("if (pending_stop_wheels)"), p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"))
         tm_off = bundle[bundle.index('if (line == "TestMode Off")'):bundle.index('} else if (starts_with(line, "SetMotor"))')]
         self.assertIn("clear_aux();", tm_off)
-        self.assertIn("queue_aux(line);", tm_off)
+        self.assertIn("write_uart_line(uart, line);", tm_off)
+        self.assertIn("auto_mode = false;", tm_off)
+        self.assertIn("passive_mode = false;", tm_off)
 
     def test_tier2_side_brush_restore_checks_enabled_flag(self):
         from driver.esp_transport import EspTransportMixin

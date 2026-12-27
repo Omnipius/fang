@@ -217,16 +217,24 @@ class StandardRos2Backend(RobotBackend):
         d.bridge_caps = self.capabilities()
         return True, "Engaged standard ROS 2 /cmd_vel backend"
 
+    @staticmethod
+    def _cancel_driver_goal(d) -> None:
+        if hasattr(d, "cancel_active_goal"):
+            d.cancel_active_goal()
+            return
+        from driver.follow_path_helpers import cancel_follow_path_handle
+        cancel_follow_path_handle(d)
+
     def disengage(self) -> tuple[bool, str]:
         d = self.driver
+        self._cancel_driver_goal(d)
         self._publish_twist(0.0, 0.0)
         d.engaged = d.auto_mode = d.vacuum_on = d.brush_on = d.side_brush_on = False
         return True, "Disengaged ROS 2 backend"
 
     def stop(self) -> tuple[bool, str]:
         d = self.driver
-        if hasattr(d, "cancel_active_goal"):
-            d.cancel_active_goal()
+        self._cancel_driver_goal(d)
         self._publish_twist(0.0, 0.0)
         d.vacuum_on = d.brush_on = d.side_brush_on = False
         return True, "Stopped ROS 2 /cmd_vel robot"

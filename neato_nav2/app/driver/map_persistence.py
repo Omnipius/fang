@@ -136,10 +136,10 @@ def _mirror_dock_cal_to_ha(cal_path: str):
         return
     from web.paths import ha_floor_mirror_dir
     ha_dir = ha_floor_mirror_dir()
-    os.makedirs(ha_dir, exist_ok=True)
     ha_cal = os.path.join(ha_dir, "dock_calibration.json")
     tmp_h = f"{ha_cal}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
+        os.makedirs(ha_dir, exist_ok=True)
         shutil.copyfile(cal_path, tmp_h)
         os.replace(tmp_h, ha_cal)
     except OSError as exc:
@@ -167,28 +167,32 @@ def _copy_existing_dock_pose(existing: dict, dock_cal: dict):
         _copy_key_if_missing(existing, dock_cal, k)
 
 
-def _load_or_compute_dock_cal(existing: dict, dock_calib_ranges, compute_fn) -> dict:
-    if dock_calib_ranges is None and existing:
+def _load_or_compute_dock_cal(existing: dict, dock_calib_ranges, compute_fn, fresh_map: bool = False) -> dict:
+    if dock_calib_ranges is None and existing and not fresh_map:
         return dict(existing)
     return compute_fn(dock_calib_ranges)
 
 
-def _should_write_dock_cal(dock_calib_ranges, dock_pose, cal_path: str) -> bool:
-    return (dock_calib_ranges is not None) or (dock_pose is not None) or (not os.path.exists(cal_path))
+def _should_write_dock_cal(dock_calib_ranges, dock_pose, cal_path: str, fresh_map: bool = False) -> bool:
+    return fresh_map or (dock_calib_ranges is not None) or (dock_pose is not None) or (not os.path.exists(cal_path))
+
+
+def _apply_or_copy_dock_pose(dock_cal: dict, existing: dict, dock_pose, staging_dist_m: float, fresh_map: bool) -> None:
+    if dock_pose is not None:
+        _apply_dock_pose_fields(dock_cal, dock_pose, staging_dist_m)
+    elif existing and not fresh_map:
+        _copy_existing_dock_pose(existing, dock_cal)
 
 
 def persist_dock_calibration(
-    dock_calib_ranges, compute_fn, cal_path: str = None, dock_pose=None, staging_dist_m: float = 0.48,
+    dock_calib_ranges, compute_fn, cal_path: str = None, dock_pose=None, staging_dist_m: float = 0.48, fresh_map: bool = False,
 ) -> dict:
     from web.paths import active_paths
     path = cal_path or active_paths()["dock_cal_json"]
     existing = load_dock_calibration(path)
-    dock_cal = _load_or_compute_dock_cal(existing, dock_calib_ranges, compute_fn)
-    if dock_pose is not None:
-        _apply_dock_pose_fields(dock_cal, dock_pose, staging_dist_m)
-    elif existing:
-        _copy_existing_dock_pose(existing, dock_cal)
-    if _should_write_dock_cal(dock_calib_ranges, dock_pose, path):
+    dock_cal = _load_or_compute_dock_cal(existing, dock_calib_ranges, compute_fn, fresh_map=fresh_map)
+    _apply_or_copy_dock_pose(dock_cal, existing, dock_pose, staging_dist_m, fresh_map)
+    if _should_write_dock_cal(dock_calib_ranges, dock_pose, path, fresh_map=fresh_map):
         _atomic_write_json(path, dock_cal)
         _mirror_dock_cal_to_ha(path)
     return dock_cal

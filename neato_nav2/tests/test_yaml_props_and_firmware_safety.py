@@ -121,6 +121,95 @@ class YamlPropsAndFirmwareSafetyTests(unittest.TestCase):
                 StandardRos2Backend(drv).ingest_external_scan(src)
             self.assertEqual(published[-1].header.frame_id, "foreign_lidar")
 
+    def test_multiline_flow_origin_verbatim_tags_and_multiline_quoted_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            yp = pathlib.Path(td) / "map.yaml"
+            for txt in (
+                "image: map.pgm\nresolution: 0.05\norigin: [\n  1.0, !<tag:yaml.org,2002:float> 2.0,\n  0.5\n]\n",
+                "image: map.pgm\nresolution: 0.05\norigin: [1.0,\n  2.0, !<tag:yaml.org,2002:float> 0.5]\n",
+                "image: map.pgm\norigin: [\n  !<tag:yaml.org,2002:float> 1.0, !<tag:yaml.org,2002:float> 2.0,\n  0.5\n]\n",
+                "image: map.pgm\norigin:\n  [\n    1.0, !<tag:yaml.org,2002:float> 2.0,\n    0.5\n  ]\n",
+            ):
+                yp.write_text(txt, encoding="utf-8")
+                self.assertEqual(my.parse_map_yaml(str(yp))["origin"], [1.0, 2.0, 0.5])
+            yp.write_text('image: "first\\\n  second.pgm"\norigin: [1.0, 2.0, 0.5]\n', encoding="utf-8")
+            self.assertEqual(my.parse_map_yaml(str(yp))["image"], "firstsecond.pgm")
+            yp.write_text("image: 'a''\n  b.pgm'\norigin: [1.0, 2.0, 0.5]\n", encoding="utf-8")
+            self.assertEqual(my.parse_map_yaml(str(yp))["image"], "a' b.pgm")
+
+    def test_readonly_mirror_guards_and_empty_aux_layer_cleanup(self):
+        import map_layers as ml
+        from driver import map_persistence as mp
+        with tempfile.TemporaryDirectory() as td:
+            md, mir = pathlib.Path(td) / "maps", pathlib.Path(td) / "mir"
+            md.mkdir(); mir.mkdir()
+            src = md / "map.pgm"
+            src.write_bytes(b"P5\n2 2\n255\n\xfe\xfe\xfe\xfe")
+            cal = md / "dock_calibration.json"
+            cal.write_text("{}", encoding="utf-8")
+            with patch("web.paths.ha_mirror_root_available", return_value=(True, str(mir))), \
+                 patch("web.paths.ha_floor_mirror_dir", return_value=str(mir)), \
+                 patch("web.paths.active_paths", return_value={"maps_dir": str(md), "dock_cal_json": str(cal)}):
+                with patch("os.makedirs", side_effect=PermissionError("ro")):
+                    self.assertFalse(ml._ensure_mirror_subdir(str(mir)))
+                    mp._mirror_dock_cal_to_ha(str(cal))
+                with patch("shutil.copy2", side_effect=PermissionError("ro")):
+                    ml._mirror_to_ha(str(src), str(md), update_hash=False)
+                with patch("map_layers.write_mirror_hash_lazy", side_effect=PermissionError("ro")):
+                    ml._mirror_layer_extras(str(md), [str(src)], str(md / "map_aux.npz"), False)
+            aux_p = md / "map_aux.npz"
+            aux_p.write_bytes(b"stale")
+            with patch("map_layers.ha_aux_path_if_default", return_value=""):
+                self.assertFalse(ml._save_aux_layers(str(aux_p), {}, (2, 2)))
+            self.assertFalse(aux_p.exists())
+
+    def test_quiet_remap_clears_live_env_only_and_fresh_map_resets_dock_cal(self):
+        from driver.mapping_lifecycle_helpers import maybe_clear_fresh_map_artifacts
+        from driver.map_persistence import persist_dock_calibration
+        with tempfile.TemporaryDirectory() as td:
+            md, mir = pathlib.Path(td) / "maps", pathlib.Path(td) / "mir"
+            md.mkdir(); mir.mkdir()
+            for name in ("live_env_delta.npy", "map_live_plan.pgm", "map_live_plan.yaml", "last_pose.json", "sensor_features.json"):
+                (md / name).write_text("x", encoding="utf-8")
+                (mir / name).write_text("x", encoding="utf-8")
+            maybe_clear_fresh_map_artifacts(str(md), [str(md), str(mir)], is_fresh=False)
+            for name in ("live_env_delta.npy", "map_live_plan.pgm", "map_live_plan.yaml"):
+                self.assertFalse((md / name).exists())
+                self.assertFalse((mir / name).exists())
+            for name in ("last_pose.json", "sensor_features.json"):
+                self.assertTrue((md / name).exists())
+                self.assertTrue((mir / name).exists())
+            cal_p = md / "dock_calibration.json"
+            cal_p.write_text('{"dock_wall_side":"left","dock_wall_target_m":0.9}', encoding="utf-8")
+            with patch("driver.map_persistence._mirror_dock_cal_to_ha"):
+                out = persist_dock_calibration(None, lambda _r: {"dock_wall_side": "none", "dock_wall_target_m": 0.0}, str(cal_p), fresh_map=True)
+            self.assertEqual(out["dock_wall_side"], "none")
+
+    def test_firmware_safe_stop_token_strip_dequeue_and_ros2_disengage_cancel(self):
+        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        for needle in (
+            "inline std::string strip_setmotor_tokens(",
+            "inline void clear_wheels_after_stop()",
+            "inline void apply_aux_dequeued_wheel_state(",
+            "inline bool needs_safe_stop(bool include_auto, bool include_passive)",
+            "if (needs_safe_stop(true, true))",
+            "if (needs_safe_stop(false, true))",
+            "if (needs_safe_stop(true, false))",
+            "if (needs_safe_stop(false, false))",
+        ):
+            self.assertIn(needle, bundle)
+        sm_blk = bundle[bundle.index('} else if (starts_with(line, "SetMotor"))'):bundle.index("if (auto_mode || passive_mode) {\n    if (!queue_aux(line))")]
+        self.assertLess(sm_blk.index("pending_clean_off_mask |= final_off_mask;"), sm_blk.index('#E MOTOR_INTERLOCK raw'))
+        self.assertLess(sm_blk.index("pending_clean_off_mask |= final_off_mask;"), sm_blk.index('#E CAP_DISABLED side_brush'))
+
+        cancelled = []
+        drv = SimpleNamespace(engaged=True, auto_mode=True, vacuum_on=True, brush_on=True, side_brush_on=True, cancel_active_goal=lambda: cancelled.append("goal"))
+        be = StandardRos2Backend(drv)
+        be._publish_twist = lambda *_a: True
+        self.assertTrue(be.disengage()[0])
+        self.assertEqual(cancelled, ["goal"])
+        self.assertFalse(drv.engaged)
+
 
 if __name__ == "__main__":
     unittest.main()

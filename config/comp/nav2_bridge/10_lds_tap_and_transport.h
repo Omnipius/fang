@@ -389,15 +389,30 @@ inline bool queue_aux(const std::string &cmd) {
   return true;
 }
 
+inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_clean_mask, bool drop_wheels);
+
+inline uint8_t aux_clean_drop_mask(const char *needle, const char *exclude) {
+  if (!needle) return 0;
+  std::string n(needle);
+  if (n == "Vacuum") return RAW_CLEAN_VAC;
+  if (n == "SideBrush") return RAW_CLEAN_SIDE;
+  if (n == "Brush" && exclude && std::string(exclude) == "SideBrush") return RAW_CLEAN_BRUSH;
+  return 0;
+}
+
 inline void clear_aux_matching(const char *needle, const char *exclude = nullptr) {
+  uint8_t drop_mask = aux_clean_drop_mask(needle, exclude);
   std::string kept[AUX_CAP];
   int n = 0;
   int idx = aux_head;
   while (idx != aux_tail) {
     const std::string &c = aux_queue[idx];
-    bool match = (c.find(needle) != std::string::npos) && (!exclude || c.find(exclude) == std::string::npos);
-    if (!match) {
-      kept[n++] = c;
+    if (drop_mask != 0 && starts_with(c, "SetMotor")) {
+      std::string rem = strip_setmotor_tokens(c, drop_mask, false);
+      if (!rem.empty()) kept[n++] = rem;
+    } else {
+      bool match = (c.find(needle) != std::string::npos) && (!exclude || c.find(exclude) == std::string::npos);
+      if (!match) kept[n++] = c;
     }
     idx = (idx + 1) % AUX_CAP;
   }
@@ -479,6 +494,64 @@ inline bool is_nonzero_wheel_cmd(const std::string &cmd) {
   return false;
 }
 
+inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_clean_mask, bool drop_wheels) {
+  size_t pos = 0;
+  std::string tok, nxt, out;
+  if (!next_ws_token(cmd, pos, tok) || tok != "SetMotor") return cmd;
+  out = "SetMotor";
+  bool kept_any = false;
+  while (next_ws_token(cmd, pos, tok)) {
+    long v = 0;
+    if ((drop_clean_mask & RAW_CLEAN_VAC) && (tok == "VacuumOn" || tok == "VacuumOff")) continue;
+    if ((drop_clean_mask & RAW_CLEAN_VAC) && tok == "VacuumSpeed") { peek_int_token(cmd, pos, v); continue; }
+    if ((drop_clean_mask & RAW_CLEAN_BRUSH) && (tok == "BrushEnable" || tok == "BrushDisable")) continue;
+    if ((drop_clean_mask & RAW_CLEAN_SIDE) && (tok == "SideBrushEnable" || tok == "SideBrushDisable")) continue;
+    if ((drop_clean_mask & RAW_CLEAN_SIDE) && tok == "SideBrushPower") { peek_int_token(cmd, pos, v); continue; }
+    if (((drop_clean_mask & RAW_CLEAN_BRUSH) && tok == "Brush") ||
+        ((drop_clean_mask & RAW_CLEAN_SIDE) && tok == "SideBrush")) {
+      size_t saved = pos;
+      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) { pos = saved; continue; }
+      peek_int_token(cmd, pos, v);
+      continue;
+    }
+    if (drop_wheels && (tok == "LWheelDist" || tok == "RWheelDist" || tok == "Speed" || tok == "Accel")) {
+      peek_int_token(cmd, pos, v);
+      continue;
+    }
+    out.push_back(' ');
+    out.append(tok);
+    kept_any = true;
+  }
+  return kept_any ? out : "";
+}
+
+inline void clear_wheels_after_stop() {
+  wheels_moving = false;
+  if (raw_clean_motor_mask == 0 && desired_vac_pct == 0 &&
+      desired_brush_rpm == 0 && desired_side_brush_pct == 0) {
+    motors_active = false;
+  }
+}
+
+inline void apply_aux_dequeued_wheel_state(const std::string &cmd, uint32_t now_ms) {
+  if (!starts_with(cmd, "SetMotor") || !has_any_wheel_cmd(cmd)) return;
+  if (is_nonzero_wheel_cmd(cmd)) {
+    wheels_moving = true;
+    motors_active = true;
+    last_motion_ms = now_ms;
+  } else {
+    clear_wheels_after_stop();
+  }
+}
+
+inline bool needs_safe_stop(bool include_auto, bool include_passive) {
+  return motors_active || wheels_moving || pending_stop_wheels ||
+         (include_auto && auto_mode) || (include_passive && passive_mode) ||
+         pending_side_brush_disable || pending_clean_off_mask != 0 ||
+         raw_clean_motor_mask != 0 ||
+         desired_vac_pct != 0 || desired_brush_rpm != 0 || desired_side_brush_pct != 0;
+}
+
 inline void set_raw_clean_state(uint8_t bit, bool on, uint8_t &on_mask, uint8_t &off_mask) {
   if (on) {
     on_mask |= bit;
@@ -556,8 +629,10 @@ inline void clear_aux_wheel_cmds() {
   int idx = aux_head;
   while (idx != aux_tail) {
     const std::string &c = aux_queue[idx];
-    if (c.find("LWheelDist") == std::string::npos &&
-        c.find("RWheelDist") == std::string::npos) {
+    if (starts_with(c, "SetMotor") && has_any_wheel_cmd(c)) {
+      std::string rem = strip_setmotor_tokens(c, 0, true);
+      if (!rem.empty()) kept[n++] = rem;
+    } else {
       kept[n++] = c;
     }
     idx = (idx + 1) % AUX_CAP;
@@ -970,7 +1045,7 @@ inline void reset_auto_state() {
 }
 
 inline void close_client(esphome::uart::UARTComponent *uart) {
-  if (motors_active || wheels_moving || auto_mode || pending_side_brush_disable || pending_clean_off_mask != 0) {
+  if (needs_safe_stop(true, true)) {
     send_safe_stop(uart);
   }
   auto_mode = false;
@@ -1006,7 +1081,7 @@ inline void set_wifi_active_ps(bool disable_ps) {
 
 inline void stop_bridge(esphome::uart::UARTComponent *uart) {
   set_wifi_active_ps(false);
-  bool was_active = (motors_active || wheels_moving || auto_mode || pending_side_brush_disable || pending_clean_off_mask != 0);
+  bool was_active = needs_safe_stop(true, true);
   if (was_active) {
     send_safe_stop(uart);
     if (uart) {

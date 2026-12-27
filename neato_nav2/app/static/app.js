@@ -20,10 +20,10 @@ let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = fals
 let planOverlaySeq = 0, activeMissionStatsShown = false, cleanDispatchEpoch = 0, pollPending = false;
 let activePlanReq = null, planBusyKind = '', planElapsedTimer = null, dialogColorDirty = false;
 let poseDraft = null, robotEditId = '', robotsData = { active_robot: '', robots: [], models: [], tuning_schema: [] };
-let calibManualDirty = false, tuningModelDefaults = {}, poseCommitSeq = 0;
+let calibManualDirty = false, calibModelDirty = false, tuningModelDefaults = {}, poseCommitSeq = 0;
 let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
 let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false;
-let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false;
+let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0;
 const MANUAL_KIN_LABELS = {
   wheel_base_m: 'Wheelbase (m)', chassis_radius_m: 'Radius (m)', d_front_x: 'Front Extent (m)',
   d_half_w: 'Half Width (m)', d_rear_r: 'Rear Extent (m)', corner_r: 'Corner Radius (m)',
@@ -88,7 +88,7 @@ function setApiBanner(msg) {
   if (txt && msg && txt.innerText !== msg) txt.innerText = msg;
 }
 function syncApiBanner() {
-  setApiBanner(startupLoadError || pollLoadError);
+  setApiBanner(startupLoadError || pollLoadError || robotsLoadErr);
 }
 function clearToastTimer() {
   if (!toastTimer) return;
@@ -443,7 +443,7 @@ async function apiRequest(url, body = null, method = 'POST', reqOpts = {}) {
     throw err;
   }
   if (parseErr) throw new Error('Invalid JSON response');
-  if (!startupLoadError && !pollLoadError) setApiBanner('');
+  syncApiBanner();
   return data || {};
 }
 function handleCallApiError(url, e, silentToast = false) {
@@ -507,10 +507,17 @@ function openModalFallbackBtn() {
 function fallbackFocusEl() {
   return openModalFallbackBtn();
 }
+function isFocusableEl(el) {
+  return !!el && !isElHidden(el) && !el.disabled;
+}
+function closedDetailsSummary(btn) {
+  return btn?.closest?.('details:not([open])')?.querySelector?.('summary') || null;
+}
 function focusBtnOrFallback(btn) {
-  if (!isElHidden(btn) && !btn.disabled) { btn.focus?.(); return; }
-  const fb = fallbackFocusEl();
-  if (fb && !isElHidden(fb) && !fb.disabled) fb.focus?.();
+  if (isFocusableEl(btn)) { btn.focus?.(); return; }
+  const sum = closedDetailsSummary(btn);
+  const fb = isFocusableEl(sum) ? sum : fallbackFocusEl();
+  if (isFocusableEl(fb)) fb.focus?.();
 }
 function restoreBusyBtnFocus(btn, hadFocus) {
   if (!btn || !hadFocus) return;
@@ -900,10 +907,15 @@ function scheduleNextPoll() {
   const active = !!(st.status?.engaged || st.stack_mode === 'mapping' || st.stack_mode === 'remap' || st.mission?.state === 'running');
   pollTimer = setTimeout(poll, active ? 750 : 2500);
 }
+function menuHadClosingFocus(id, el) {
+  const ae = document.activeElement;
+  if (el.contains?.(ae)) return true;
+  return id === 'menu_robot' && defaultFloorInFlight && (!ae || ae === document.body);
+}
 function closeOneMenu(id) {
   const el = document.getElementById(id);
   if (!el?.open) return false;
-  const hadFocus = el.contains?.(document.activeElement);
+  const hadFocus = menuHadClosingFocus(id, el);
   el.open = false;
   if (hadFocus) el.querySelector?.('summary')?.focus?.();
   return true;
@@ -1304,9 +1316,13 @@ function handlePollError(e) {
 }
 async function ensureOptionalStartupLists() {
   if (!floorsLoaded) await loadFloors();
-  if (!robotsLoaded) await loadRobots();
+  if (!robotsLoaded && Date.now() >= robotsRetryAfter) await loadRobots();
+}
+function resetRobotsBackoffIfRecovered(hadCoreFail) {
+  if (hadCoreFail && metaLoaded && zonesLoaded) robotsRetryAfter = 0;
 }
 async function ensureStartupLoaded() {
+  const hadCoreFail = !metaLoaded || !zonesLoaded;
   try {
     if (!metaLoaded) await loadMeta();
     if (!zonesLoaded && !floorReloadDirty) await refreshZones();
@@ -1314,6 +1330,7 @@ async function ensureStartupLoaded() {
     startupLoadError = `Startup load error: ${e.message || e}`;
     setApiBanner(startupLoadError);
   }
+  resetRobotsBackoffIfRecovered(hadCoreFail);
   await ensureOptionalStartupLists();
   if (startupDataReady()) startupLoadError = '';
 }
@@ -1411,7 +1428,7 @@ async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
 }
 async function syncStartupLists() {
   if (!startupDataReady()) await ensureStartupLoaded();
-  else if (!robotsLoaded) await loadRobots();
+  else if (!robotsLoaded && Date.now() >= robotsRetryAfter) await loadRobots();
 }
 async function fetchAndApplyState() {
   await syncStartupLists();
@@ -3076,6 +3093,7 @@ function resetCalibDisplay() {
   activeCalibFlag = false;
   autoCalActive = false;
   calibManualDirty = false;
+  calibModelDirty = false;
   calibLoading = true;
   setCalibStepTexts({});
   ['calib_user_summary', 'calib_summary', 'calib_cpp', 'cal_auto_msg'].forEach((id) => {
@@ -3196,8 +3214,9 @@ function scheduleCalibPoll(active) {
   if (active && calibModalVisible() && !document.hidden) calibTimer = setTimeout(refreshCalib, 800);
 }
 function shouldKeepCalibStatus(c, opts) {
+  if (c.error) return false;
   if (opts.preserveStatus) return true;
-  if (c.error || calibPollErrShown) return false;
+  if (calibPollErrShown) return false;
   return Boolean((opts.preserveWhileActive || calibCancelPending || calibPreserveErr) && c.active);
 }
 function syncCalibStatusIfKept(c, opts) {
@@ -3206,7 +3225,7 @@ function syncCalibStatusIfKept(c, opts) {
   calibPollErrShown = false;
   if (keep) return;
   const recoverCancel = wasPollErr && calibCancelPending && c.active && !c.error;
-  calibPreserveErr = false;
+  calibPreserveErr = !!c.error;
   if (recoverCancel) { setCalibStatusText('Cancelling calibration...', false); return; }
   const stEl = document.getElementById('calib_status');
   const [txt, col] = formatCalibStatus(c);
@@ -3323,6 +3342,7 @@ async function runCalibModalOp(btnId, fn) {
 }
 function renderFreshCalibSave(res, okMsg) {
   calibManualDirty = false;
+  calibModelDirty = false;
   calibPreserveErr = false;
   if (res.status) renderCalibData(res.status, { forceSync: true });
   setCalibStatusText(okMsg);
@@ -3359,9 +3379,13 @@ async function loadCalibModelPreset() {
     await finishCalibSaveRes(res, `Loaded ${model} defaults.`, 'Failed to load model defaults.', myEp, mySeq, true);
   });
 }
+function autoCalResMsg(res, isErr) {
+  return res?.error || res?.status?.error || res?.message || res?.status?.message || (isErr ? 'Auto-calibration failed.' : 'Auto-calibration started.');
+}
 function applyAutoCalRes(res) {
-  const isErr = !res || res.success === false;
-  const msg = res?.message || res?.error || res?.status?.message || (isErr ? 'Auto-calibration failed.' : 'Auto-calibration started.');
+  const alreadyActive = res?.status?.active === true;
+  const isErr = !alreadyActive && (!res || res.success === false);
+  const msg = autoCalResMsg(res, isErr);
   const el = document.getElementById('cal_auto_msg');
   if (el) el.innerText = msg;
   calibPreserveErr = isErr;
@@ -3384,7 +3408,7 @@ function currentRobotObj() {
   return list.find((r) => r.id === robotsData.active_robot) || list[0] || null;
 }
 function canSyncCalibModelSelect() {
-  return !calibModalVisible() || !calibManualDirty;
+  return !calibModalVisible() || (!calibManualDirty && !calibModelDirty);
 }
 function syncRobotTitle(active) {
   if (!active?.name) return;
@@ -3414,12 +3438,32 @@ function renderRobotControls() {
   syncRobotTitle(active);
   if (canSyncCalibModelSelect()) populateCalibModelSelect();
 }
+function clearRobotsLoadErr() {
+  robotsLoadErr = '';
+  robotsRetryAfter = 0;
+  syncApiBanner();
+}
+function recordRobotsLoadErr(msg) {
+  robotsLoadErr = msg;
+  robotsRetryAfter = Date.now() + 15000;
+  syncApiBanner();
+}
+function applyRobotsPayload(data) {
+  if (!data || !Array.isArray(data.robots)) { robotsLoaded = true; clearRobotsLoadErr(); return; }
+  robotsLoaded = true; robotsData = data; clearRobotsLoadErr(); renderRobotControls();
+}
+function handleRobotsLoadErr(e) {
+  if (e?.status === 404) { robotsLoaded = true; clearRobotsLoadErr(); return; }
+  recordRobotsLoadErr(`Robot list error: ${e.message || e}`);
+}
 async function loadRobots() {
   const mySeq = ++robotsLoadSeq;
   try {
     const data = await apiRequest('api/robots', null, 'GET');
-    if (mySeq === robotsLoadSeq && data && Array.isArray(data.robots)) { robotsLoaded = true; robotsData = data; renderRobotControls(); }
-  } catch (e) { if (e?.status === 404) robotsLoaded = true; }
+    if (mySeq === robotsLoadSeq) applyRobotsPayload(data);
+  } catch (e) {
+    if (mySeq === robotsLoadSeq) handleRobotsLoadErr(e);
+  }
 }
 async function finishSwitchRobotOk(res, robotId) {
   robotsData = res;
@@ -3820,9 +3864,9 @@ async function resetAllTuning() {
   });
 }
 function syncCalibManualSection(eff, forceSync) {
-  if (!forceSync && calibManualDirty) return;
-  populateCalibModelSelect();
-  syncManualCalibInputs(eff);
+  if (forceSync) calibModelDirty = false;
+  if (forceSync || (!calibManualDirty && !calibModelDirty)) populateCalibModelSelect();
+  if (forceSync || !calibManualDirty) syncManualCalibInputs(eff);
 }
 function syncAutoCalFromCalibRes(c) {
   if (c.auto_cal_active !== true) {
@@ -3856,14 +3900,14 @@ function renderCalibData(c, opts = {}) {
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
   syncAutoCalFromCalibRes(c);
 }
+function isAutoCalCancelling(data) {
+  return calibCancelPending && data?.active === true;
+}
 function applyAutoCalStatusText(data, msg, wasPollErr) {
-  if (calibPreserveErr && !data?.error) return;
-  const stillCancelling = calibCancelPending && data?.active === true;
-  if (wasPollErr && stillCancelling && !data?.error) {
-    setCalibStatusText('Cancelling calibration...', false);
-    return;
-  }
-  if (!stillCancelling) setCalibStatusText(msg, !!data?.error);
+  const hasErr = !!data?.error;
+  if (calibPreserveErr && !hasErr) return;
+  if (hasErr || !isAutoCalCancelling(data)) { setCalibStatusText(msg, hasErr); return; }
+  if (wasPollErr) setCalibStatusText('Cancelling calibration...', false);
 }
 function renderAutoCalStatus(data) {
   const msg = data?.error || data?.message || data?.state || (data?.active ? 'Auto-calibration running...' : 'Auto-calibration finished.');
@@ -4148,6 +4192,7 @@ function syncQuietOptSummary() {
 }
 function bindCalibDirtyInputs() {
   const mark = () => { calibManualDirty = true; };
+  document.getElementById('cal_model_select')?.addEventListener('change', () => { calibModelDirty = true; });
   ['cal_shape_select', 'cal_wall_select', 'cm_lds_is_cw'].forEach((id) => {
     document.getElementById(id)?.addEventListener('change', mark);
   });
@@ -4199,6 +4244,7 @@ async function runApiRetry() {
   if (txt) txt.innerText = 'Retrying connection...';
   let hadPending = false;
   try {
+    robotsRetryAfter = 0;
     await ensureStartupLoaded();
     if (!startupLoadError) await fetchAndApplyState();
   } catch (e) {

@@ -209,10 +209,10 @@ def _apply_flow_items(meta: dict, flow_items: list) -> None:
 
 
 def _parse_doc_lines(meta: dict, doc_lines: list, base_indent: str) -> None:
-    qmask = _multiline_quote_mask(doc_lines, base_indent)
+    from map_yaml_scalars import fold_quoted_doc_lines
     seq = None
-    for line, is_cont in zip(doc_lines, qmask):
-        seq = seq if is_cont else _process_yaml_line(meta, seq, line, base_indent)
+    for line in fold_quoted_doc_lines(doc_lines, _multiline_quote_mask(doc_lines, base_indent), base_indent, _split_yaml_kv, _find_quoted_end):
+        seq = _process_yaml_line(meta, seq, line, base_indent)
     _commit_origin_seq(meta, seq)
     _validate_thresh_pair(meta)
 

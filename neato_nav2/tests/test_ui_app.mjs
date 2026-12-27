@@ -3620,6 +3620,7 @@ test('Startup retries robots until loaded or 404, default floor select locks cle
   vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; robotsLoaded = false;', sandbox);
   await sandbox.ensureStartupLoaded();
   assert.equal(vm.runInContext('robotsLoaded', sandbox), false);
+  vm.runInContext('robotsRetryAfter = 0;', sandbox);
   await sandbox.ensureStartupLoaded();
   assert.equal(vm.runInContext('robotsLoaded', sandbox), true);
   assert.equal(robotCalls, 2);
@@ -3702,5 +3703,73 @@ test('Poll retries robots list, calib preserve status resets cleanly, auto-cal s
 
   // styles.css gives mobile tuning modal checkboxes an enlarged touch target
   const css = fs.readFileSync(path.join(path.dirname(appJsPath), 'styles.css'), 'utf8');
-  assert.match(css, /\.tuning-row input\[type="checkbox"\]\{width:28px;height:28px;min-width:28px;min-height:28px;margin:8px 0\}/);
+  assert.match(css, /\.tuning-row input\[type="checkbox"\]\{width:44px;height:44px;min-width:44px;min-height:44px;margin:0\}/);
+  assert.match(css, /\.tuning-row input\[type="number"\],\.tuning-row select\{width:100%\}/);
+});
+
+test('Calibration errors override preserveStatus and cancel state, auto_start handles already active, menu escape keeps focus, model select stays dirty, and robots load backs off', async () => {
+  let robotCalls = 0;
+  let robotShouldFail = false;
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/robots') {
+      robotCalls++;
+      if (robotShouldFail) return { ok: false, status: 500, json: async () => ({ error: 'db down' }) };
+      return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'R1', model: 'neato_d3_d7', default_floor: 'main' }], models: [{ id: 'neato_d3_d7', name: 'Neato' }, { id: 'generic_round', name: 'Round' }], tuning_schema: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+
+  // shouldKeepCalibStatus returns false on c.error even when preserveStatus is true, and preserves calibPreserveErr
+  vm.runInContext('calibPollErrShown = false; calibPreserveErr = false;', sandbox);
+  assert.equal(sandbox.shouldKeepCalibStatus({ error: 'Encoder fault', active: false }, { preserveStatus: true }), false);
+  sandbox.syncCalibStatusIfKept({ error: 'Encoder fault', active: false }, { preserveStatus: true });
+  assert.equal(vm.runInContext('calibPreserveErr', sandbox), true);
+
+  // applyAutoCalStatusText surfaces data.error even while cancel is pending
+  vm.runInContext('calibPreserveErr = false; calibCancelPending = true;', sandbox);
+  sandbox.applyAutoCalStatusText({ active: true, error: 'Bumper fault', message: 'Stopping...' }, 'Bumper fault', false);
+  assert.equal(getEl('calib_status').innerText, 'Bumper fault');
+
+  // applyAutoCalRes prefers res.status.error and polls when already active
+  vm.runInContext('autoCalActive = false; activeCalibFlag = false;', sandbox);
+  sandbox.applyAutoCalRes({ success: false, status: { error: 'Battery low', message: 'Idle' } });
+  assert.equal(getEl('calib_status').innerText, 'Battery low');
+  sandbox.applyAutoCalRes({ success: false, status: { active: true, message: 'Already running' } });
+  assert.equal(vm.runInContext('autoCalActive', sandbox), true);
+  assert.equal(vm.runInContext('calibPreserveErr', sandbox), false);
+
+  // closeOneMenu focuses summary on Escape while robot default floor PATCH is in flight
+  let sumFocused = false;
+  const menu = getEl('menu_robot');
+  menu.open = true;
+  menu.contains = () => false;
+  menu.querySelector = () => ({ focus: () => { sumFocused = true; } });
+  sandbox.document.activeElement = sandbox.document.body;
+  vm.runInContext('defaultFloorInFlight = true;', sandbox);
+  sandbox.closeOneMenu('menu_robot');
+  assert.equal(menu.open, false);
+  assert.equal(sumFocused, true);
+
+  // cal_model_select dirtiness blocks model reset without dirtying manual inputs
+  getEl('calib_modal').open = true;
+  vm.runInContext('calibManualDirty = false; calibModelDirty = true;', sandbox);
+  assert.equal(sandbox.canSyncCalibModelSelect(), false);
+  vm.runInContext('calibModelDirty = false;', sandbox);
+  assert.equal(sandbox.canSyncCalibModelSelect(), true);
+
+  // loadRobots records banner error, backs off poll retries, and resets on retry
+  robotShouldFail = true;
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; robotsLoaded = false; robotsRetryAfter = 0;', sandbox);
+  await sandbox.syncStartupLists();
+  assert.equal(robotCalls, 1);
+  assert.match(vm.runInContext('robotsLoadErr', sandbox), /db down/);
+  await sandbox.syncStartupLists();
+  assert.equal(robotCalls, 1); // backed off
+  robotShouldFail = false;
+  vm.runInContext('robotsRetryAfter = 0;', sandbox);
+  await sandbox.syncStartupLists();
+  assert.equal(robotCalls, 2);
+  assert.equal(vm.runInContext('robotsLoadErr', sandbox), '');
+  assert.equal(vm.runInContext('robotsLoaded', sandbox), true);
 });

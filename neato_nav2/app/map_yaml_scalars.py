@@ -279,9 +279,58 @@ def _safe_apply_origin(meta: dict, text: str, apply_origin_fn) -> None:
         return
 
 
+def _is_key_colon(s: str, i: int) -> bool:
+    return s[i] == ":" and (i + 1 == len(s) or s[i + 1].isspace())
+
+
+def _outside_flow_atom(in_tag: bool, in_q: str) -> bool:
+    return not in_tag and not in_q
+
+
+def _has_unquoted_key_colon(s: str) -> bool:
+    in_tag, in_q = False, ""
+    for i, ch in enumerate(s):
+        if _outside_flow_atom(in_tag, in_q) and _is_key_colon(s, i):
+            return True
+        in_tag, in_q = _step_flow_tag_quote(ch, in_tag, in_q)
+    return False
+
+
+def _ends_with_odd_bs(s: str) -> bool:
+    n = 0
+    for ch in reversed(s):
+        if ch != "\\":
+            break
+        n += 1
+    return (n % 2) == 1
+
+
+def _join_quoted_cont(prev: str, nxt: str, open_q: str) -> str:
+    if open_q == '"' and _ends_with_odd_bs(prev):
+        return prev[:-1] + nxt.lstrip(" \t")
+    if not nxt.strip():
+        return prev + "\n"
+    return prev.rstrip(" \t") + " " + nxt.lstrip(" \t")
+
+
+def _fold_quote_step(out: list, line: str, is_cont: bool, open_q: str, base_indent: str, split_kv, find_end) -> str:
+    if is_cont and out:
+        out[-1] = _join_quoted_cont(out[-1], line, open_q)
+        return open_q
+    out.append(line)
+    return _line_opens_quote(line, base_indent, split_kv, find_end)
+
+
+def fold_quoted_doc_lines(doc_lines: list, qmask: list, base_indent: str, split_kv, find_end) -> list:
+    out, open_q = [], ""
+    for line, is_cont in zip(doc_lines, qmask):
+        open_q = _fold_quote_step(out, line, is_cont, open_q, base_indent, split_kv, find_end)
+    return out
+
+
 def _flow_line_starts_new_key(part: str, strip_props_fn) -> bool:
     check = strip_props_fn(part).strip() if strip_props_fn else part
-    return ":" in check and not check.startswith(("-", "[", "]", ","))
+    return (not check.startswith(("-", "[", "]", ","))) and _has_unquoted_key_colon(check)
 
 
 _TAG_TOGGLE = {"<": True, ">": False}

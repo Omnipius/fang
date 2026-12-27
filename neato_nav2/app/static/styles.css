@@ -229,7 +229,7 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
   .inline-opt{min-height:44px}
   .item>label,.item.selectable>.row-lbl{min-height:44px;display:flex;align-items:center}
   .tuning-row>label{min-height:44px;display:flex;align-items:center}
-  .tuning-row input[type="checkbox"]{width:28px;height:28px;min-width:28px;min-height:28px;margin:8px 0}
+  .tuning-row input[type="checkbox"]{width:44px;height:44px;min-width:44px;min-height:44px;margin:0}
   .menu-pop>summary{min-height:44px;display:inline-flex;align-items:center;padding:8px 12px}
   details.sec>summary,.sec-mini>summary,.legend-sec>summary,.legend-diag>summary,.adv-box>summary{min-height:44px;display:flex;align-items:center}
   .lchip.ltoggle{min-height:44px;display:inline-flex;align-items:center}
@@ -242,6 +242,7 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
 }
 @media(max-width:520px){
   .tuning-row{grid-template-columns:1fr;gap:4px}
+  .tuning-row input[type="number"],.tuning-row select{width:100%}
   .tuning-row .tuning-def{justify-self:start;text-align:left}
   .tuning-row button,.tuning-row input[type="checkbox"]{justify-self:start}
 }

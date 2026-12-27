@@ -107,6 +107,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (pending_stop_wheels) {
     pending_stop_wheels = false;
     write_wheel_stop(uart);
+    clear_wheels_after_stop();
     wait_state = WAIT_SETMOTOR;
     wait_sent_ms = now_ms;
     return;
@@ -138,11 +139,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (aux_head != aux_tail) {
     std::string cmd = aux_queue[aux_head];
     aux_head = (aux_head + 1) % AUX_CAP;
-    if (starts_with(cmd, "SetMotor") && is_nonzero_wheel_cmd(cmd)) {
-      wheels_moving = true;
-      motors_active = true;
-      last_motion_ms = now_ms;
-    }
+    apply_aux_dequeued_wheel_state(cmd, now_ms);
     write_uart_line(uart, cmd);
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;
@@ -355,6 +352,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   if (pending_stop_wheels) {
     pending_stop_wheels = false;
     write_wheel_stop(uart);
+    clear_wheels_after_stop();
     wait_state = WAIT_SETMOTOR;
     wait_sent_ms = now_ms;
     return;
@@ -386,11 +384,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   if (aux_head != aux_tail) {
     std::string cmd = aux_queue[aux_head];
     aux_head = (aux_head + 1) % AUX_CAP;
-    if (starts_with(cmd, "SetMotor") && is_nonzero_wheel_cmd(cmd)) {
-      wheels_moving = true;
-      motors_active = true;
-      last_motion_ms = now_ms;
-    }
+    apply_aux_dequeued_wheel_state(cmd, now_ms);
     write_uart_line(uart, cmd);
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;

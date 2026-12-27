@@ -15,7 +15,7 @@ from PIL import Image
 from driver.dock_geometry import estimate_rear_dock_angle, estimate_side_dock_wall
 from driver.mapping_lifecycle_helpers import (
     apply_tcp_keepalive,
-    build_save_response,
+    build_save_response, capture_dock_calib_if_live,
     checkpoint_targets,
     checkpoint_yaml_text,
     connect_bridge_tcp,
@@ -100,6 +100,7 @@ class MappingControllerMixin:
             raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
         self.auto_mode = True
         self.engaged = True
+        capture_dock_calib_if_live(self)
         return {"success": True, "mode": "manual", "slam_active": self.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
 
     def _finish_passive_handshake(self) -> bool:
@@ -381,7 +382,7 @@ class MappingControllerMixin:
 
     def _persist_dock_calibration(self, cal_path: str = None, dock_pose=None) -> dict:
         from web.paths import active_paths
-        return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path or active_paths()["dock_cal_json"], dock_pose=dock_pose)
+        return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path or active_paths()["dock_cal_json"], dock_pose=dock_pose, fresh_map=(getattr(self, "mode", "") == "mapping"))
 
     def _safe_write_ha_mirror(self, ha_dir: str, raw_img, img, disp_img, yaml_text: str):
         from web.paths import ha_mirror_root_available

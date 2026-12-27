@@ -87,11 +87,13 @@ def reset_mapping_caches(ctrl):
     ctrl._nav2_live_map_syncing = False
 
 
-_STALE_FRESH_MAP_FILES = (
-    "last_pose.json",
+_EPHEMERAL_LIVE_ENV_FILES = (
     "live_env_delta.npy",
     "map_live_plan.pgm",
     "map_live_plan.yaml",
+)
+_FRESH_ONLY_STALE_FILES = (
+    "last_pose.json",
     "sensor_features.json",
 )
 
@@ -103,20 +105,31 @@ def _remove_file_quiet(path: str) -> None:
         pass
 
 
-def _remove_stale_in_dir(directory: str) -> None:
-    for name in _STALE_FRESH_MAP_FILES:
+def _remove_stale_in_dir(directory: str, names: tuple) -> None:
+    for name in names:
         _remove_file_quiet(os.path.join(directory, name))
 
 
-def clear_stale_fresh_map_artifacts(maps_dir: str, targets: list) -> None:
+def _remove_files_in_dirs(maps_dir: str, targets: list, names: tuple) -> None:
     dirs = {d for d in (maps_dir, *(targets or [])) if d}
     for d in dirs:
-        _remove_stale_in_dir(d)
+        _remove_stale_in_dir(d, names)
+
+
+def clear_stale_fresh_map_artifacts(maps_dir: str, targets: list) -> None:
+    _remove_files_in_dirs(maps_dir, targets, _EPHEMERAL_LIVE_ENV_FILES + _FRESH_ONLY_STALE_FILES)
 
 
 def maybe_clear_fresh_map_artifacts(maps_dir: str, targets: list, is_fresh: bool) -> None:
+    _remove_files_in_dirs(maps_dir, targets, _EPHEMERAL_LIVE_ENV_FILES)
     if is_fresh:
-        clear_stale_fresh_map_artifacts(maps_dir, targets)
+        _remove_files_in_dirs(maps_dir, targets, _FRESH_ONLY_STALE_FILES)
+
+
+def capture_dock_calib_if_live(ctrl) -> None:
+    if hasattr(ctrl, "scan_ev") and getattr(ctrl, "rx_thread", None) is not None:
+        ctrl.scan_ev.clear()
+        ctrl._capture_dock_calib_on_start()
 
 
 def has_bumper_overhang(feats: list) -> bool:

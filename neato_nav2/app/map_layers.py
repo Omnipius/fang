@@ -75,8 +75,11 @@ def _ensure_mirror_subdir(mirror_dir: str) -> bool:
     ok, _base = ha_mirror_root_available()
     if not (mirror_dir and ok):
         return False
-    os.makedirs(mirror_dir, exist_ok=True)
-    return True
+    try:
+        os.makedirs(mirror_dir, exist_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 def _maybe_write_mirror_hash(maps_dir: str, mirror_dir: str, path: str, update_hash: bool) -> None:
@@ -89,16 +92,23 @@ def write_mirror_hash_lazy(maps_dir: str, mirror_dir: str) -> None:
     write_mirror_hash(maps_dir, mirror_dir)
 
 
+def _copy_file_to_mirror(path: str, maps_dir: str, mirror_dir: str, update_hash: bool) -> None:
+    dst = os.path.join(mirror_dir, os.path.basename(path))
+    tmp = f"{dst}.tmp.{os.getpid()}"
+    try:
+        shutil.copy2(path, tmp)
+        os.replace(tmp, dst)
+        _maybe_write_mirror_hash(maps_dir, mirror_dir, path, update_hash)
+    except OSError:
+        remove_if_exists(tmp)
+
+
 def _mirror_to_ha(path: str, maps_dir: str, update_hash: bool = True):
     from web.paths import active_paths, ha_floor_mirror_dir
     ap = active_paths()
     mirror_dir = ha_floor_mirror_dir()
     if os.path.abspath(maps_dir) == os.path.abspath(ap["maps_dir"]) and os.path.exists(path) and _ensure_mirror_subdir(mirror_dir):
-        dst = os.path.join(mirror_dir, os.path.basename(path))
-        tmp = f"{dst}.tmp.{os.getpid()}"
-        shutil.copy2(path, tmp)
-        os.replace(tmp, dst)
-        _maybe_write_mirror_hash(maps_dir, mirror_dir, path, update_hash)
+        _copy_file_to_mirror(path, maps_dir, mirror_dir, update_hash)
 
 
 def _read_yaml_meta(yaml_p: str) -> tuple:
@@ -328,6 +338,7 @@ def _overlay_aux_ir_layers(ir_arr: np.ndarray, aux_layers: dict, specular_mask):
 def _save_aux_layers(aux_path: str, aux_layers: dict, shape: tuple) -> bool:
     payload = filter_aux_payload(aux_layers, shape)
     if not payload:
+        clear_aux_layers(os.path.dirname(aux_path))
         return False
     tmp = f"{aux_path}.tmp.{os.getpid()}.npz"
     np.savez_compressed(tmp, **payload)
@@ -366,6 +377,13 @@ def _build_nav_layer_out(bake: bool, disp_out, nav_arr, lidar_arr, feats, res, o
     return np.array(nav_arr if nav_arr is not None else lidar_arr, dtype=np.uint8, copy=True)
 
 
+def _safe_write_mirror_hash(maps_dir: str, ha_dir: str) -> None:
+    try:
+        write_mirror_hash_lazy(maps_dir, ha_dir)
+    except OSError:
+        pass
+
+
 def _mirror_layer_extras(maps_dir: str, paths: list, aux_path: str, aux_saved: bool) -> None:
     from web.paths import active_paths, ha_floor_mirror_dir
     yaml_p = os.path.join(maps_dir, "map.yaml")
@@ -373,7 +391,7 @@ def _mirror_layer_extras(maps_dir: str, paths: list, aux_path: str, aux_saved: b
     maybe_mirror_all(paths + extra, maps_dir, lambda p, md: _mirror_to_ha(p, md, update_hash=False))
     ha_dir = ha_floor_mirror_dir()
     if os.path.abspath(maps_dir) == os.path.abspath(active_paths()["maps_dir"]) and _ensure_mirror_subdir(ha_dir):
-        write_mirror_hash_lazy(maps_dir, ha_dir)
+        _safe_write_mirror_hash(maps_dir, ha_dir)
 
 
 def _write_and_mirror_layers(maps_dir: str, res: float, ox: float, oy: float, lid_out, ir_arr, nav_out, disp_out, aux_path: str, aux_saved: bool):
