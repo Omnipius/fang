@@ -280,13 +280,13 @@ def _affected_run_idxs(rem_runs: list, zroi, added_dil) -> list:
     return [i for i, run in enumerate(rem_runs) if _run_hits_mask(run, zroi, added_dil)]
 
 
-def _build_blocked_roi(map_pgm: str, live_env_pgm: str, meta: dict, aff_pts: list, keepout_pgm, display_pgm, zone_poly: list, wall_clearance_m: float, kin):
+def _build_blocked_roi(map_pgm: str, live_env_pgm: str, meta: dict, aff_pts: list, keepout_pgm, display_pgm, zone_poly: list, wall_clearance_m: float, kin, clrs: tuple = (None, None, None)):
     if not aff_pts:
         return None
-    return build_local_roi_masks(map_pgm, live_env_pgm, meta, aff_pts, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, wall_clearance_m=wall_clearance_m, kin=kin)
+    return build_local_roi_masks(map_pgm, live_env_pgm, meta, aff_pts, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, wall_clearance_m=wall_clearance_m, edge_clearance_m=clrs[1], leg_clearance_m=clrs[2], kin=kin)
 
 
-def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, zid: str, zname: str, tracker, kin, wall_clearance_m):
+def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, zid: str, zname: str, tracker, kin, wall_clearance_m, clrs: tuple = (None, None, None)):
     from chassis_geom import chassis_half_w_m
     hw = chassis_half_w_m(kin or {})
     eff_wall = (hw + 0.032) if wall_clearance_m is None else max(float(wall_clearance_m), hw + 0.010)
@@ -294,7 +294,7 @@ def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta
     affected_idxs = _affected_run_idxs(rem_runs, zroi, added_dil)
     if not affected_idxs:
         return _flatten_with_transits(rem_runs), {"mode": "blocked", "affected_runs": 0, "kept_runs": len(rem_runs)}
-    roi = _build_blocked_roi(map_pgm, live_env_pgm, meta, _collect_aff_pts(rem_runs, affected_idxs), keepout_pgm, display_pgm, zone_poly, eff_wall, kin)
+    roi = _build_blocked_roi(map_pgm, live_env_pgm, meta, _collect_aff_pts(rem_runs, affected_idxs), keepout_pgm, display_pgm, zone_poly, eff_wall, kin, clrs)
     if roi is None:
         return None
     out_runs = _apply_blocked_patches(rem_runs, set(affected_idxs), roi, zid, zname, tracker, pose_xy)
@@ -400,9 +400,9 @@ def _plan_local_opened_runs(roi: dict, full_shape: tuple, sweep_angle_deg: float
     return _filter_local_runs_tracker(local_runs, tracker, pose_xy)
 
 
-def _patch_stripes_opened(rem_runs: list, pose_xy: tuple, zone_poly: list, sweep_angle_deg: float, lane_spacing_m: float, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, zid: str, zname: str, tracker, kin, wall_clearance_m: float):
+def _patch_stripes_opened(rem_runs: list, pose_xy: tuple, zone_poly: list, sweep_angle_deg: float, lane_spacing_m: float, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, zid: str, zname: str, tracker, kin, wall_clearance_m: float, clrs: tuple = (None, None, None)):
     bbox_pts, full_shape = _find_opened_bbox(map_pgm, live_env_pgm, zone_poly, meta, tracker)
-    roi = build_local_roi_masks(map_pgm, live_env_pgm, meta, bbox_pts, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, wall_clearance_m=wall_clearance_m, kin=kin) if bbox_pts else None
+    roi = build_local_roi_masks(map_pgm, live_env_pgm, meta, bbox_pts, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, wall_clearance_m=wall_clearance_m, edge_clearance_m=clrs[1], leg_clearance_m=clrs[2], kin=kin) if bbox_pts else None
     local_runs = _plan_local_opened_runs(roi, full_shape, sweep_angle_deg, lane_spacing_m, pose_xy, tracker, zid, zname, _next_run_id(rem_runs)) if roi is not None else []
     if not local_runs:
         return None
@@ -427,12 +427,15 @@ def patch_stripes_local(
     blocked: bool = True,
     kin: dict = None,
     wall_clearance_m: float = None,
+    edge_clearance_m: float = None,
+    leg_clearance_m: float = None,
 ):
     """Patch only affected stripe runs (blocked) or insert short local stripes (opened)."""
     rem = list(stripes[idx:]) if stripes else []
     rem_runs = _split_stripe_runs(rem) if rem else []
+    clrs = (wall_clearance_m, edge_clearance_m, leg_clearance_m)
     if not blocked:
-        return _patch_stripes_opened(rem_runs, pose_xy, zone_poly, sweep_angle_deg, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, tracker, kin, wall_clearance_m)
+        return _patch_stripes_opened(rem_runs, pose_xy, zone_poly, sweep_angle_deg, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, tracker, kin, wall_clearance_m, clrs)
     if not rem_runs:
         return None
-    return _patch_stripes_blocked(rem_runs, pose_xy, zone_poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, tracker, kin, wall_clearance_m)
+    return _patch_stripes_blocked(rem_runs, pose_xy, zone_poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, tracker, kin, wall_clearance_m, clrs)

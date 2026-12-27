@@ -456,7 +456,7 @@ def _patch_zone_stripes(zp: dict, pose_xy, poly, lane_spacing_m, meta, map_pgm, 
     stripes = zp.get("stripe_waypoints") or []
     if not stripes: return []
     from local_stripe_replan import patch_stripes_local
-    st_res = patch_stripes_local(stripes, 0, pose_xy, poly, float(zp.get("sweep_angle_deg", 0.0)), lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zid=zid, zname=zname, blocked=True, kin=kin, wall_clearance_m=clrs[0])
+    st_res = patch_stripes_local(stripes, 0, pose_xy, poly, float(zp.get("sweep_angle_deg", 0.0)), lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zid=zid, zname=zname, blocked=True, kin=kin, wall_clearance_m=clrs[0], edge_clearance_m=clrs[1], leg_clearance_m=clrs[2])
     return None if st_res is None else st_res[0]
 
 

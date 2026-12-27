@@ -366,8 +366,17 @@ class BumperSensorsMixin:
     def _turret_front_m(self) -> float:
         return turret_extent_front_m(getattr(self, "kinematics", None))
 
+    def _rear_turn_room_clear(self, sector_min: dict) -> bool:
+        if sector_min.get(180, 0.0) <= self._rear_escape_min_m(0.27):
+            return False
+        kin = getattr(self, "kinematics", None) or {}
+        if normalize_chassis_shape(kin) != "rect":
+            return True
+        corner_min = math.hypot(self._turret_rear_m(), chassis_half_w_m(kin)) + 0.07
+        return min(sector_min.get(135, 0.0), sector_min.get(225, 0.0)) > corner_min
+
     def _pick_turn_room_cmd(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
-        if not recent_rear and sector_min.get(180, 0.0) > self._rear_escape_min_m(0.27):
+        if not recent_rear and self._rear_turn_room_clear(sector_min):
             return "D-corner tight before escape rotation -> backing 55mm first", "#MOVE -55 60"
         if not bumped_front and sector_min.get(0, 0.0) >= self._turret_front_m() + 0.110:
             return "D-corner tight before escape rotation -> pulling forward 90mm first", "#MOVE 90 70"

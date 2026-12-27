@@ -3353,3 +3353,76 @@ test('Wave AR: v40 UI/UX fixes (autoCal polling/cancel, switchRobot reload check
   sandbox.applyAutoCalRes({ success: false, error: 'Auto err' });
   assert.equal(getEl('cal_auto_msg').innerText, 'Auto err');
 });
+
+test('Auto-calibration status polling/cancel, robot switch floor unlock, tuning disable, and stale commit refresh', async () => {
+  const hits = [];
+  let autoStatusResp = { active: true, message: 'Phase 2 walls...' };
+  let activateResp = { success: true, active_robot: 'r2', robot: { id: 'r2', name: 'B2', default_floor: 'main' }, robots: [{ id: 'default', name: 'B1' }, { id: 'r2', name: 'B2', default_floor: 'main' }], models: [], tuning_schema: [] };
+  const { sandbox, getEl } = loadAppSandbox(async (url) => {
+    hits.push(url);
+    if (url === 'api/calibration/auto_start') return { ok: true, status: 200, json: async () => ({ success: true, status: { message: 'Started' } }) };
+    if (url === 'api/calibration/auto_stop') return { ok: true, status: 200, json: async () => ({ success: true }) };
+    if (url === 'api/calibration/auto_status') return { ok: true, status: 200, json: async () => autoStatusResp };
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => ({ active: false, saved: { chassis_shape: 'd_shape' }, draft: {} }) };
+    if (url === 'api/meta') return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url === 'api/floors') return { ok: true, status: 200, json: async () => ({ active_floor: 'main', floors: [{ id: 'main', name: 'Main' }] }) };
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url === 'api/robots') return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'B1', tuning: { lane_spacing_m: 0.19 } }, { id: 'r2', name: 'B2', tuning: {} }], models: [], tuning_schema: [{ key: 'lane_spacing_m', label: 'Lane', group: 'planning', type: 'float', unit: 'm', min: 0.1, max: 0.4, step: 0.01, default: 0.19 }] }) };
+    if (url === 'api/robots/r2/activate') return { ok: activateResp.success !== false, status: activateResp.success === false ? 409 : 200, json: async () => activateResp };
+    if (url.endsWith('/tuning')) return { ok: true, status: 200, json: async () => ({ success: true, tuning: { lane_spacing_m: 0.19 }, model_defaults: { lane_spacing_m: 0.19 }, tuning_schema: [{ key: 'lane_spacing_m', label: 'Lane', group: 'planning', type: 'float', unit: 'm', min: 0.1, max: 0.4, step: 0.01, default: 0.19 }] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+
+  // Cancelling auto-cal keeps polling auto_status instead of reverting to idle manual calibration
+  getEl('calib_modal').open = true;
+  await sandbox.startAutoCalAll();
+  hits.length = 0;
+  await sandbox.cancelCalib();
+  assert.equal(vm.runInContext('autoCalActive', sandbox), true);
+  assert.ok(hits.includes('api/calibration/auto_status'));
+  assert.ok(!hits.includes('api/calibration'));
+
+  // Terminal error on active:false is preserved instead of overwritten with Ready
+  autoStatusResp = { active: false, phase: 'error', message: 'Auto-cal failed', error: 'Wall lost' };
+  await sandbox.refreshCalib();
+  assert.equal(vm.runInContext('autoCalActive', sandbox), false);
+  assert.equal(getEl('cal_auto_msg').innerText, 'Wall lost');
+  assert.equal(getEl('calib_status').innerText, 'Wall lost');
+
+  // HTTP 200 driver error clears autoCalActive and renders error color
+  await sandbox.startAutoCalAll();
+  autoStatusResp = { success: false, message: 'Driver error: timeout' };
+  await sandbox.refreshCalib();
+  assert.equal(vm.runInContext('autoCalActive', sandbox), false);
+  assert.equal(getEl('calib_status').style.color, 'var(--calib-err)');
+
+  // Reopening calibration modal adopts active auto-cal state from api/calibration
+  sandbox.renderCalibData({ active: false, auto_cal_active: true, auto_cal: { active: true, message: 'Phase 3 odom' }, saved: {}, draft: {} });
+  assert.equal(vm.runInContext('autoCalActive', sandbox), true);
+  assert.equal(getEl('cal_auto_msg').innerText, 'Phase 3 odom');
+
+  // Switching robots unlocks default floor selector even if a PATCH was in flight
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; robotsData = { active_robot: 'default', robots: [{ id: 'default', name: 'B1' }, { id: 'r2', name: 'B2' }], models: [], tuning_schema: [] };`, sandbox);
+  getEl('robot_default_floor').disabled = true;
+  await sandbox.switchRobot('r2');
+  assert.equal(getEl('robot_default_floor').disabled, false);
+
+  // Failed robot activation preserves pre-existing floorReloadDirty flag
+  vm.runInContext(`robotsData.active_robot = 'default'; floorReloadDirty = true;`, sandbox);
+  activateResp = { success: false, message: 'Busy' };
+  await sandbox.switchRobot('r2');
+  assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
+
+  // syncButtonStates keeps tuning controls disabled while a tuning operation is active
+  await sandbox.openTuningModal();
+  vm.runInContext('tuningBusy = true;', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_tuning_save').disabled, true);
+  assert.equal(getEl('tn_rst_lane_spacing_m').disabled, true);
+  vm.runInContext('tuningBusy = false;', sandbox);
+
+  // Closing robot dialog mid-flight still refreshes robotsData after committed success
+  vm.runInContext('robotModalEpoch = 10;', sandbox);
+  sandbox.applyRobotSaveRes({ success: true, active_robot: 'default', robots: [{ id: 'default', name: 'B1' }, { id: 'r3', name: 'B3' }], models: [], tuning_schema: [] }, '', 9);
+  assert.equal(vm.runInContext('robotsData.robots.length', sandbox), 2);
+});

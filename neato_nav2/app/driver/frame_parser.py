@@ -216,12 +216,16 @@ class FrameParserMixin(FrameEventsMixin):
         self._handle_frozen_scan(same, len(sig), now_m)
         return True
 
+    def _lds_on_cmd(self) -> str:
+        proto = int((getattr(self, "bridge_caps", None) or {}).get("proto", 1))
+        return "#LDS_ON" if proto >= 2 else "SetLDSRotation On"
+
     def _rearm_lds_after_freeze(self):
         if getattr(self, "sock", None) is None or not getattr(self, "auto_mode", False):
             return
         if getattr(self, "nav_state", "") == "navigating":
             self._send_line("#STOP_WHEELS")
-        self._send_line("SetLDSRotation On")
+        self._send_line(self._lds_on_cmd())
 
     def _handle_frozen_scan(self, same: int, total: int, now_m: float):
         self._frozen_scan_streak = int(getattr(self, "_frozen_scan_streak", 0)) + 1

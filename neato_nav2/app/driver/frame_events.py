@@ -117,6 +117,7 @@ class FrameEventsMixin:
             return True
         handlers = {
             "REAR_COLLISION": self._on_rear_collision_ev,
+            "REAR_CLEARANCE_STOP": self._on_rear_clearance_stop_ev,
             "WHEEL_DROP": self._on_wheel_drop_ev,
             "WATCHDOG": self._on_watchdog_ev,
             "WIFI_ROAM": self._on_wifi_roam_ev,
@@ -142,6 +143,16 @@ class FrameEventsMixin:
         self._rear_clear_until_ts = now_m + 1.5
         self._safe_record_rear_obstacle()
         self.get_logger().warning("Rear wheel-drop while backing cleared by driving forward")
+        self.move_done_ev.set()
+        self._notify_motion()
+
+    def _on_rear_clearance_stop_ev(self):
+        now_m = time.monotonic()
+        self._last_rear_collision_ts = now_m
+        self._rear_clear_until_ts = now_m + 1.5
+        self._safe_record_rear_obstacle()
+        self.get_logger().warning("Reverse move stopped by LDS rear-clearance guard")
+        self.obstacle_ev.set()
         self.move_done_ev.set()
         self._notify_motion()
 

@@ -230,12 +230,14 @@ def try_local_stripe_replan(runner, rs: dict, ctx: dict, stripes: list, z_idx: i
     zp, ap, kin = rs["zone_plans"][z_idx], _ap(), _runner_kin(runner)
     zid, zname = zp.get("zone_id", ""), zp.get("zone_name", "")
     wc = _runner_wall_clearance_m(kin, runner)
+    ckw = _runner_clearance_kwargs(runner)
     res = patch_stripes_local(
         stripes, ctx["idx"], pose_xy, zone_poly,
         float(zp.get("sweep_angle_deg", 0.0)), _runner_lane_spacing(runner),
         _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"],
         keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
-        zid=zid, zname=zname, tracker=rs.get("tracker"), blocked=blocked, kin=kin, wall_clearance_m=wc,
+        zid=zid, zname=zname, tracker=rs.get("tracker"), blocked=blocked, kin=kin,
+        wall_clearance_m=wc, edge_clearance_m=ckw.get("edge_clearance_m"), leg_clearance_m=ckw.get("leg_clearance_m"),
     )
     if res is None or (blocked and int(res[1].get("affected_runs", 0)) == 0):
         return None

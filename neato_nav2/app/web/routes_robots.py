@@ -428,6 +428,25 @@ async def _h_calib_preset(mgr, mission, calibrator, request):
         return _err_resp(exc)
 
 
+def _safe_auto_cal_status(mgr):
+    from web.routes_control_helpers import do_auto_cal_status
+    if mgr is None or not _mgr_is_running(mgr):
+        return None
+    try:
+        return do_auto_cal_status(mgr)
+    except Exception:
+        return None
+
+
+def calibration_status_with_auto(mgr, calibrator) -> dict:
+    """Return manual calibrator status plus active driver auto-calibration state if running."""
+    st = calibrator.get_status()
+    auto_st = _safe_auto_cal_status(mgr)
+    if isinstance(auto_st, dict) and auto_st.get("active") is True:
+        return {**st, "auto_cal_active": True, "auto_cal": auto_st}
+    return st
+
+
 def register_robot_routes(app, mgr, mission, calibrator):
     """Register multi-robot profiles, tuning, and manual/preset calibration endpoints."""
     app.router.add_get("/api/robots", partial(_h_robots_list, mgr))

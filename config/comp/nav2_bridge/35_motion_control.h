@@ -55,11 +55,11 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       lds_post_stop_scans = 0;
       if (!lds_tap_active) { last_lds_ms = 0; last_lds_attempt_ms = 0; }
       emit_frame("#E MOVE_DONE\x1A");
-    } else if (move_dir < 0.0f && last_lds_ms > 0 && (now_ms - last_lds_ms < lds_fresh_window_ms()) &&
+    } else if (move_dir < 0.0f && !move_allow_rear_touch && last_lds_ms > 0 && (now_ms - last_lds_ms < lds_fresh_window_ms()) &&
                eval_arc_clearance(-0.07f, 0.0f, d_half_w, 0.35f) < 0.012f) {
       ctrl_mode = MODE_IDLE;
       immediate_stop = true;
-      emit_frame("#E REAR_COLLISION\x1A");
+      emit_frame("#E REAR_CLEARANCE_STOP\x1A");
     } else if (now_ms - move_stall_ms > ((move_dir < 0.0f) ? 1500 : 3000)) {
       ctrl_mode = MODE_IDLE;
       immediate_stop = true;

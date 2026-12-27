@@ -92,6 +92,11 @@ class EspTransportMixin:
             return True
         return False if os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "").strip() else None
 
+    def _effective_stop_mm(self):
+        if int((getattr(self, "bridge_caps", None) or {}).get("gen", 3)) == 2:
+            return 0
+        return self._opt_geom_int("stop_dist_mm", "NEATO_STOP_DIST_MM")
+
     def _try_send_geom2(self) -> bool:
         sb_arg = self._geom2_side_brush_arg()
         cmd2 = format_geom2_command(
@@ -102,7 +107,7 @@ class EspTransportMixin:
             lds_min_m=float(getattr(self, "lds_min_range_m", 0.16)),
             lds_max_m=float(getattr(self, "lds_max_range_m", 5.05)),
             cliff_mm=float(getattr(self, "cliff_sensor_mm", 80.0)),
-            stop_mm=self._opt_geom_int("stop_dist_mm", "NEATO_STOP_DIST_MM"),
+            stop_mm=self._effective_stop_mm(),
             vac_rearm=self._opt_geom_int("vac_rearm_rpm", "NEATO_VAC_REARM_RPM"),
             brush_rearm=self._opt_geom_int("brush_rearm_rpm", "NEATO_BRUSH_REARM_RPM"),
             side_brush=sb_arg,

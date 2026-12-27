@@ -162,9 +162,10 @@ def _append_seq_item(seq: list, s: str):
 
 
 def _step_origin_list(meta: dict, seq: list, s: str):
-    if not seq and s.startswith("["):
+    clean = _strip_yaml_props(_strip_yaml_comment(s)).strip()
+    if not seq and clean.startswith("["):
         from map_yaml_scalars import step_origin_standalone_flow
-        return step_origin_standalone_flow(meta, s, _apply_origin_value)
+        return step_origin_standalone_flow(meta, s, _strip_yaml_comment, _strip_yaml_props, _apply_origin_value)
     if _is_seq_item_line(s):
         return _append_seq_item(seq, s)
     _commit_origin_seq(meta, seq)

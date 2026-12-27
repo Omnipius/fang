@@ -490,7 +490,7 @@ async def h_error_clear(request):
 
 
 async def h_calibration(request):
-    return await json_bg(_ctx(request)["calibrator"].get_status)
+    from web.routes_robots import calibration_status_with_auto; c = _ctx(request); return await json_bg(calibration_status_with_auto, c["mgr"], c["calibrator"])
 
 
 def make_driver_post_handler(path: str):

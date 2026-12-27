@@ -107,11 +107,12 @@ class MotionPrimitivesMixin:
             res = self._motion_wait_step(ev, deadline, stop_on_obstacle, stop_on_bumper)
         return self._finish_motion_wait(ev, stop_on_obstacle, stop_on_bumper) if res in (None, "expired") else res
 
-    def _send_move_m(self, dist_m: float, speed_mps: float = 0.06):
+    def _send_move_m(self, dist_m: float, speed_mps: float = 0.06, allow_rear_touch: bool = False):
         """Send #MOVE with firmware units (millimeters and mm/s)."""
         dist_mm = int(round(float(dist_m) * 1000.0))
         spd_mms = int(round(max(0.05, float(speed_mps)) * 1000.0))
-        self._send_line(f"#MOVE {dist_mm} {spd_mms}")
+        suffix = " 1" if allow_rear_touch else ""
+        self._send_line(f"#MOVE {dist_mm} {spd_mms}{suffix}")
 
     def _move_reverse_with_ir_falloff(self, d_m: float, spd: float, zero: float) -> dict:
         from chassis_geom import normalize_wall_sensor
@@ -168,7 +169,7 @@ class MotionPrimitivesMixin:
         res = self._ir_falloff_poll(max_ws_mm)
         return res if res is not None else "done"
 
-    def _run_move_primitive_body(self, dist_m: float, speed_mps: float, stop_on_ir_falloff: bool, stop_on_obstacle: bool) -> dict:
+    def _run_move_primitive_body(self, dist_m: float, speed_mps: float, stop_on_ir_falloff: bool, stop_on_obstacle: bool, allow_rear_touch: bool = False) -> dict:
         from chassis_geom import _opt_float
         d_m, spd = float(dist_m), max(0.05, float(speed_mps))
         zero = _opt_float(getattr(self, "kinematics", None), "wall_sensor_zero_mm", 0.0, lo=-40.0, hi=120.0)
@@ -178,7 +179,7 @@ class MotionPrimitivesMixin:
         self.stalled_ev.clear()
         self.obstacle_ev.clear()
         self.bumper_ev.clear()
-        self._send_move_m(d_m, spd)
+        self._send_move_m(d_m, spd, allow_rear_touch=allow_rear_touch)
         tout = max(3.5, abs(d_m) / spd + 2.5)
         st_m = self._wait_motion_ev(self.move_done_ev, tout, stop_on_obstacle=bool(stop_on_obstacle))
         return {"success": st_m not in ("cancelled", "fault"), "status": st_m}
@@ -186,6 +187,7 @@ class MotionPrimitivesMixin:
     def execute_move_primitive(
         self, dist_m: float, speed_mps: float = 0.06,
         stop_on_ir_falloff: bool = False, stop_on_obstacle: bool = False,
+        allow_rear_touch: bool = False,
     ) -> dict:
         """Execute an explicit linear move (m) with optional right-IR corner-falloff stop."""
         if (reason := self._motion_abort_reason()):
@@ -193,7 +195,7 @@ class MotionPrimitivesMixin:
         self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
         try:
-            return self._run_move_primitive_body(dist_m, speed_mps, stop_on_ir_falloff, stop_on_obstacle)
+            return self._run_move_primitive_body(dist_m, speed_mps, stop_on_ir_falloff, stop_on_obstacle, allow_rear_touch=allow_rear_touch)
         finally:
             self._last_corner_maneuver_end_ts = time.monotonic()
             self._in_corner_maneuver = False

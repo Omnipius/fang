@@ -55,12 +55,12 @@ class TestWaveArLaunchAndFirmware(unittest.TestCase):
 
     def test_v1_v3_v4_v5_firmware_fixes_in_bundle(self):
         bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
-        self.assertIn("inline bool raw_clean_motor_active = false;", bundle)
+        self.assertIn("inline uint8_t raw_clean_motor_mask = 0;", bundle)
         self.assertIn("inline bool peek_nonzero_int(", bundle)
-        self.assertIn("inline bool has_clean_motor_off_cmd(", bundle)
+        self.assertIn("inline bool update_raw_clean_motor_mask(", bundle)
         self.assertIn("if (cap_side_brush || pending_side_brush_disable)", bundle)
         self.assertIn("pending_side_brush_disable = false;", bundle)
-        self.assertIn("if (!raw_clean_motor_active && no_desired_clean)", bundle)
+        self.assertIn("if (raw_clean_motor_mask == 0 && no_desired_clean)", bundle)
 
 
 class TestWaveArBackendFixes(unittest.TestCase):

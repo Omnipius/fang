@@ -217,7 +217,7 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
                 self.amcl_pose[2] = yaw
                 return {"success": True}
 
-            def execute_move_primitive(self, dist_m, speed_mps, stop_on_obstacle=True):
+            def execute_move_primitive(self, dist_m, speed_mps, stop_on_obstacle=True, allow_rear_touch=False):
                 self.moved = True
                 return {"success": True, "status": "touch"}
 
@@ -308,7 +308,7 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
                 self.amcl_pose[2] = yaw
                 return {"success": True}
 
-            def execute_move_primitive(self, dist_m, speed_mps, stop_on_obstacle=True):
+            def execute_move_primitive(self, dist_m, speed_mps, stop_on_obstacle=True, allow_rear_touch=False):
                 self.odom_x += dist_m
                 return {"success": True, "status": "done"}
 

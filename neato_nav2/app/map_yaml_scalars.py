@@ -239,6 +239,13 @@ def origin_flow_prefix(line: str, base_indent: str, is_top_fn, split_kv_fn, unqu
     return _unclosed_flow_val(kv[1], strip_comment_fn, strip_props_fn)
 
 
+def _safe_apply_origin(meta: dict, text: str, apply_origin_fn) -> None:
+    try:
+        apply_origin_fn(meta, text)
+    except (ValueError, TypeError, OverflowError):
+        return
+
+
 def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_origin_fn):
     part = strip_comment_fn(line).strip()
     if not part:
@@ -248,12 +255,13 @@ def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_or
     joined = f"{buf} {part}"
     if "]" not in part:
         return joined, True
-    apply_origin_fn(meta, joined)
+    _safe_apply_origin(meta, joined, apply_origin_fn)
     return None, True
 
 
-def step_origin_standalone_flow(meta: dict, s: str, apply_origin_fn):
-    if "]" not in s:
-        return s, True
-    apply_origin_fn(meta, s)
+def step_origin_standalone_flow(meta: dict, s: str, strip_comment_fn, strip_props_fn, apply_origin_fn):
+    clean = strip_props_fn(strip_comment_fn(s)).strip()
+    if "]" not in clean:
+        return clean, True
+    _safe_apply_origin(meta, clean, apply_origin_fn)
     return None, True

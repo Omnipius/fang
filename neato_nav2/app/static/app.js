@@ -632,6 +632,9 @@ function syncFloorSelectLock(flags) {
   const rSel = document.getElementById('robot_select');
   if (rSel) rSel.disabled = busy;
 }
+function syncTuningIfOpen() {
+  if (tuningModalOpen()) syncTuningButtons(tuningBusy);
+}
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
   const flags = missionActionFlags(m.state || 'idle');
@@ -646,6 +649,7 @@ function syncButtonStates() {
   syncCalibButtons(engaged);
   syncFloorDeleteButton();
   syncDrawButtons();
+  syncTuningIfOpen();
 }
 function syncDrawButtons() {
   const minPts = mode === 'draw_divider' ? 2 : 3;
@@ -3028,7 +3032,6 @@ function clearCalibFlags() {
   calibCancelPending = false;
   calibPreserveErr = false;
   calibPollErrShown = false;
-  autoCalActive = false;
 }
 function openCalib() {
   closeMenus();
@@ -3046,6 +3049,7 @@ function closeCalib() {
   calibModalEpoch++;
   calibLoadSeq++;
   clearCalibFlags();
+  autoCalActive = false;
   calibPreReopenInFlight = 0;
   calibLoading = false;
   const dlg = document.getElementById('calib_modal');
@@ -3322,6 +3326,8 @@ async function finishSwitchRobotOk(res, robotId) {
   robotsData = res;
   robotsLoadSeq++;
   defaultFloorReqSeq++;
+  const dfSel = document.getElementById('robot_default_floor');
+  if (dfSel) dfSel.disabled = false;
   tuningModalEpoch++;
   pollEpoch++;
   resetFloorUiState();
@@ -3338,19 +3344,20 @@ async function finishSwitchRobotOk(res, robotId) {
   refreshMapImg(buildMapUrl(`t=${Date.now()}`));
   showToast(`Active robot: ${res.robot?.name || robotId}`);
 }
-function handleSwitchRobotErr(e, activated) {
+function handleSwitchRobotErr(e, activated, prevFloorDirty) {
   if (activated) {
     floorReloadDirty = true;
     showToast(`Robot switched, but failed to reload map/zones: ${e.message || e}`);
     return;
   }
-  floorReloadDirty = false;
+  floorReloadDirty = prevFloorDirty;
   renderRobotControls();
   showToast(`Failed to switch robot: ${e.message || e}`);
 }
 async function switchRobot(robotId) {
   if (!robotId || robotId === robotsData.active_robot || floorSwitchInFlight) return;
   closeMenus();
+  const prevFloorDirty = floorReloadDirty;
   floorSwitchInFlight = true;
   floorReloadDirty = true;
   let activated = false;
@@ -3361,7 +3368,7 @@ async function switchRobot(robotId) {
     activated = true;
     await finishSwitchRobotOk(res, robotId);
   } catch (e) {
-    handleSwitchRobotErr(e, activated);
+    handleSwitchRobotErr(e, activated, prevFloorDirty);
   } finally {
     floorSwitchInFlight = false;
     syncButtonStates();
@@ -3432,12 +3439,14 @@ function readRobotModalPayload() {
 function maybeRefreshActiveMeta(res, editId) {
   if (editId && editId === res.active_robot) loadMeta().catch(() => {});
 }
+function handleRobotSaveErr(res, myEp) {
+  if (myEp === robotModalEpoch) setModalStatus('robot_dlg_status', res?.message || res?.error || 'Failed to save robot.', true);
+}
 function applyRobotSaveRes(res, editId, myEp) {
-  if (myEp !== robotModalEpoch) return;
-  if (!res || res.success === false) { setModalStatus('robot_dlg_status', res?.message || res?.error || 'Failed to save robot.', true); return; }
+  if (!res || res.success === false) { handleRobotSaveErr(res, myEp); return; }
   robotsData = res;
   renderRobotControls();
-  closeRobotModal();
+  if (myEp === robotModalEpoch) closeRobotModal();
   maybeRefreshActiveMeta(res, editId);
   showToast(editId ? 'Robot updated.' : 'Robot added.');
 }
@@ -3611,10 +3620,16 @@ async function runTuningOp(btnId, fn) {
   }
 }
 async function finishTuningFullRes(res, myEp, okMsg, failMsg) {
-  if (!isTuningFresh(myEp)) return;
-  if (!res || res.success === false) { setModalStatus('tuning_status', res?.message || res?.error || failMsg, true); return; }
-  renderTuningModal(res.tuning, tuningModelDefaults);
-  setModalStatus('tuning_status', okMsg);
+  const fresh = isTuningFresh(myEp);
+  if (!res || res.success === false) {
+    if (fresh) setModalStatus('tuning_status', res?.message || res?.error || failMsg, true);
+    return;
+  }
+  if (fresh) {
+    renderTuningModal(res.tuning, tuningModelDefaults);
+    syncTuningButtons(tuningBusy);
+    setModalStatus('tuning_status', okMsg);
+  }
   await loadRobots();
 }
 async function saveTuningModal() {
@@ -3635,9 +3650,12 @@ function applySingleTuningReset(key, tuning) {
   setModalStatus('tuning_status', `Restored default for ${spec?.label || key}.`);
 }
 async function finishSingleTuningRes(res, myEp, key) {
-  if (!isTuningFresh(myEp)) return;
-  if (!res || res.success === false) { setModalStatus('tuning_status', res?.message || res?.error || 'Failed to reset value.', true); return; }
-  applySingleTuningReset(key, res.tuning);
+  const fresh = isTuningFresh(myEp);
+  if (!res || res.success === false) {
+    if (fresh) setModalStatus('tuning_status', res?.message || res?.error || 'Failed to reset value.', true);
+    return;
+  }
+  if (fresh) applySingleTuningReset(key, res.tuning);
   await loadRobots();
 }
 async function resetOneTuning(key) {
@@ -3663,6 +3681,17 @@ function syncCalibManualSection(eff, forceSync) {
   populateCalibModelSelect();
   syncManualCalibInputs(eff);
 }
+function syncAutoCalFromCalibRes(c) {
+  if (c.auto_cal_active !== true) {
+    syncButtonStates();
+    setBtnDisabled('btn_calib_apply', calibBusyOrLoading() || !hasCalibDraft);
+    scheduleCalibPoll(c.active);
+    return;
+  }
+  autoCalActive = true;
+  activeCalibFlag = true;
+  renderAutoCalStatus(c.auto_cal || { active: true });
+}
 function renderCalibData(c, opts = {}) {
   const d = c.draft || {};
   calibLoading = false;
@@ -3678,25 +3707,51 @@ function renderCalibData(c, opts = {}) {
   syncCalibManualSection(eff, !!opts.forceSync);
   document.getElementById('calib_summary').innerText = formatCalibSummary(eff, c);
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
-  syncButtonStates();
-  setBtnDisabled('btn_calib_apply', calibBusyOrLoading() || !hasCalibDraft);
-  scheduleCalibPoll(c.active);
+  syncAutoCalFromCalibRes(c);
 }
 function renderAutoCalStatus(data) {
   const msg = data?.message || data?.state || (data?.active ? 'Auto-calibration running...' : 'Auto-calibration finished.');
   const el = document.getElementById('cal_auto_msg');
   if (el) el.innerText = msg;
-  setCalibStatusText(msg, !!data?.error);
+  if (!(calibCancelPending && data?.active === true)) setCalibStatusText(msg, !!data?.error);
   activeCalibFlag = !!data?.active;
   syncButtonStates();
   scheduleCalibPoll(activeCalibFlag);
 }
+function handleAutoCalStatusErr(data) {
+  const errMsg = data?.error || data?.message || 'Auto-calibration status error.';
+  autoCalActive = false;
+  activeCalibFlag = false;
+  calibCancelPending = false;
+  calibPreserveErr = true;
+  const el = document.getElementById('cal_auto_msg');
+  if (el) el.innerText = errMsg;
+  setCalibStatusText(errMsg, true);
+  syncButtonStates();
+  scheduleCalibPoll(false);
+  return { done: false, preserveStatus: true };
+}
+function finishAutoCalStatus(data) {
+  autoCalActive = false;
+  calibCancelPending = false;
+  const msg = data?.error || data?.message || '';
+  const el = document.getElementById('cal_auto_msg');
+  if (el && msg) el.innerText = msg;
+  if (msg) {
+    const isErr = !!data?.error || data?.phase === 'error';
+    calibPreserveErr = isErr;
+    setCalibStatusText(msg, isErr);
+  }
+  loadMeta().catch(() => {});
+  return { done: true, preserveStatus: !!msg };
+}
 async function pollAutoCalStatus(mySeq) {
   const data = await apiRequest('api/calibration/auto_status', null, 'GET');
-  if (mySeq !== calibLoadSeq) return false;
-  if (data?.active === false) { autoCalActive = false; loadMeta().catch(() => {}); return true; }
+  if (mySeq !== calibLoadSeq) return { done: false, preserveStatus: false };
+  if (!data || data.success === false) return handleAutoCalStatusErr(data);
+  if (data.active === false) return finishAutoCalStatus(data);
   renderAutoCalStatus(data);
-  return false;
+  return { done: false, preserveStatus: false };
 }
 function handleRefreshCalibErr(e, mySeq) {
   if (mySeq !== calibLoadSeq) return;
@@ -3706,12 +3761,17 @@ function handleRefreshCalibErr(e, mySeq) {
   setCalibStatusText(`ERROR: ${e.message || e}`, true);
   scheduleCalibPoll(isCalibOn());
 }
+function finishAutoCalNextOpts(r, opts) {
+  if (!r.done) return null;
+  return r.preserveStatus ? { ...opts, preserveStatus: true } : opts;
+}
 async function refreshCalib(opts = {}) {
   const mySeq = ++calibLoadSeq;
   try {
-    if (autoCalActive && !(await pollAutoCalStatus(mySeq))) return;
+    const nextOpts = autoCalActive ? finishAutoCalNextOpts(await pollAutoCalStatus(mySeq), opts) : opts;
+    if (nextOpts === null) return;
     const data = await apiRequest('api/calibration', null, 'GET');
-    if (mySeq === calibLoadSeq) renderCalibData(data, opts);
+    if (mySeq === calibLoadSeq) renderCalibData(data, nextOpts);
   } catch (e) {
     handleRefreshCalibErr(e, mySeq);
   }
@@ -3894,7 +3954,7 @@ function bindMenuDismiss() {
 function onCalibModalClose() {
   if (calibModalVisible()) return;
   calibModalEpoch++;
-  calibLoadSeq++; clearCalibFlags(); calibLoading = false;
+  calibLoadSeq++; clearCalibFlags(); autoCalActive = false; calibLoading = false;
   clearCalibTimer();
 }
 function onTuningModalClose() {

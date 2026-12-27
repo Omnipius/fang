@@ -31,7 +31,7 @@ TUNING_SCHEMA = (
     {"key": "max_linear_vel", "label": "Max Drive Speed", "group": "driving", "type": "float", "unit": "m/s", "min": 0.05, "max": 0.50, "step": 0.01, "default": 0.20},
     {"key": "max_angular_vel", "label": "Max Turn Speed", "group": "driving", "type": "float", "unit": "rad/s", "min": 0.20, "max": 2.00, "step": 0.05, "default": 0.75},
     {"key": "edge_linear_vel", "label": "Edge Follow Speed", "group": "driving", "type": "float", "unit": "m/s", "min": 0.04, "max": 0.30, "step": 0.01, "default": 0.12},
-    {"key": "stop_dist_mm", "label": "Wheel Stop Buffer", "group": "driving", "type": "int", "unit": "mm", "min": 0, "max": 5, "step": 1, "default": 2},
+    {"key": "stop_dist_mm", "label": "Wheel Stop Buffer", "group": "driving", "type": "int", "unit": "mm", "min": 0, "max": 5, "step": 1, "default": 1},
     {"key": "suction_preset", "label": "Suction Preset", "group": "driving", "type": "select", "unit": "", "options": ["eco", "normal", "turbo"], "default": "normal"},
     {"key": "cliff_sensor_mm", "label": "Cliff Threshold", "group": "sensors", "type": "float", "unit": "mm", "min": 30.0, "max": 300.0, "step": 5.0, "default": 80.0},
     {"key": "lds_min_range_m", "label": "LiDAR Min Range", "group": "sensors", "type": "float", "unit": "m", "min": 0.05, "max": 0.50, "step": 0.01, "default": 0.16},
@@ -63,7 +63,7 @@ VACUUM_MODEL_PRESETS = {
     "neato_xv": {
         "id": "neato_xv", "label": "Neato XV Series (D-Shape)", "chassis_shape": "d_shape",
         "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "d_shape", "wall_sensor": "right", "wheel_base_m": 0.2480, "d_front_x": 0.1500, "d_half_w": 0.1650, "d_rear_r": 0.1800, "corner_r": 0.020, "laser_x_offset": -0.0880, "laser_y_offset": 0.0, "brush_width_m": 0.265, "brush_offset_x_m": 0.095},
-        "tuning": {**_BASE_TUNING, "lane_spacing_m": 0.18, "side_brush_enabled": False},
+        "tuning": {**_BASE_TUNING, "lane_spacing_m": 0.18, "stop_dist_mm": 0, "side_brush_enabled": False},
     },
     "generic_round": {
         "id": "generic_round", "label": "Generic Round LiDAR Vacuum", "chassis_shape": "round",
@@ -163,7 +163,7 @@ def _model_from_shape(kin: dict) -> str:
 def _default_robot_from_env(data_dir: str = None) -> dict:
     name = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
     host = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
-    kin = load_kinematics() if data_dir is None else dict(DEFAULT_KINEMATICS)
+    kin = load_kin_for_dir(load_kinematics, data_dir)
     model = _model_from_shape(kin)
     return {
         "id": "default", "name": name, "model": model, "host": host, "port": _safe_port(os.environ.get("NEATO_PORT"), 9100),

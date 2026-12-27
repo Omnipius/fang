@@ -385,7 +385,7 @@ class AutoCalibrator:
         rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190, r_lo, r_hi)
         if rear_med is None or rear_med > max(0.45, turret_extent_front_m(cand) + 0.20, turret_extent_rear_m(cand) + 0.25):
             return
-        mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
+        mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True, allow_rear_touch=True) or {}
         self._measure_rear_wall_if_touched(driver, mv, cand)
         back_off_rear_wall(driver, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi), cand)
 
