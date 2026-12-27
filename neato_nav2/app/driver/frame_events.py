@@ -257,14 +257,43 @@ class FrameEventsMixin:
             caps[cap] = False
         self.get_logger().warning(f"[CAP_DISABLED] Bridge disabled unsupported capability: {cap}")
 
+    _MOTOR_CUTOFF_ATTRS = {
+        "VAC_STALLED": "vacuum_on",
+        "BRUSH_STALLED": "brush_on",
+        "SIDE_BRUSH_STALLED": "side_brush_on",
+    }
+    _INTERLOCK_ATTRS = {"vac": "vacuum_on", "brush": "brush_on", "side_brush": "side_brush_on"}
+
+    def _motor_cutoff_attr(self, ev: str):
+        if ev in self._MOTOR_CUTOFF_ATTRS:
+            return self._MOTOR_CUTOFF_ATTRS[ev]
+        if ev.startswith("MOTOR_INTERLOCK "):
+            return self._INTERLOCK_ATTRS.get(ev.split(None, 1)[1].strip().lower())
+        return None
+
+    def _handle_motor_cutoff_ev(self, ev: str) -> bool:
+        attr = self._motor_cutoff_attr(ev)
+        if not attr:
+            return False
+        setattr(self, attr, False)
+        self.last_error = f"Motor cutoff ({ev})"
+        self.get_logger().warning(f"[MOTOR_CUTOFF] {ev} -> cleared driver motor state")
+        return True
+
     def _handle_meta_event(self, ev: str):
+        if self._handle_motor_cutoff_ev(ev):
+            return
         if ev.startswith("SIDE_GRAZE"):
             self._handle_side_graze_ev(ev)
         elif ev.startswith("LDS_SOURCE "):
             self._handle_lds_source_ev(ev)
         elif ev.startswith("CAP_DISABLED "):
             self._handle_cap_disabled_ev(ev)
-        elif ev.startswith("CLIFF"):
+        else:
+            self._handle_cliff_meta_ev(ev)
+
+    def _handle_cliff_meta_ev(self, ev: str):
+        if ev.startswith("CLIFF"):
             self._stamp_cliff_hazard(ev)
             self._signal_event_attr("obstacle_ev")
 

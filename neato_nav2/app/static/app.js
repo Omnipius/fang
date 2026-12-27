@@ -488,6 +488,7 @@ async function withBusy(btnId, fn, opts = {}) {
   const hadFocus = !!btn && document.activeElement === btn;
   busyIds.add(btnId);
   if (btn) { btn.disabled = true; btn.classList?.add('busy'); }
+  syncButtonStates();
   try {
     return await fn();
   } finally {
@@ -508,9 +509,11 @@ function missionActionFlags(msState) {
   const stopping = msState === 'stopping';
   const inMap = isMappingStackMode(st.stack_mode);
   const docking = !!st.docking_active;
+  const calibOn = activeCalibFlag || !!st.calib_active;
+  const floorPending = floorSwitchInFlight || floorReloadDirty;
   return {
-    msState, active, stopping, inMap, docking,
-    mapBlocked: active || stopping || inMap || docking,
+    msState, active, stopping, inMap, docking, calibOn, floorPending,
+    mapBlocked: active || stopping || inMap || docking || calibOn,
     unmapped: meta?.has_real_map === false,
     engaged: !!status.engaged,
     dockedEngaged: !!(status.engaged && status.ext_pwr),
@@ -518,7 +521,7 @@ function missionActionFlags(msState) {
   };
 }
 function syncCleanButtons(f) {
-  const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking;
+  const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking || f.calibOn || f.floorPending;
   setBtnDisabled('btn_clean_sel', blocked || !selectedRooms.size);
   setBtnDisabled('btn_clean_all', blocked || !f.zoneCount);
   setBtnDisabled('btn_preview', blocked);
@@ -556,7 +559,7 @@ function isCalibActionInFlight() {
   return calibActionsInFlight > 0;
 }
 function isCalibBlocked(engaged) {
-  return activeCalibFlag || isCalibActionInFlight() || calibLoading || engaged || isMappingStackMode(st.stack_mode) ||
+  return activeCalibFlag || !!st.calib_active || isCalibActionInFlight() || calibLoading || engaged || isMappingStackMode(st.stack_mode) ||
     (!!st.nav_state && st.nav_state !== 'standby') ||
     isMissionBusyForCalib(st.mission?.state) || !!st.docking_active;
 }
@@ -583,16 +586,20 @@ function syncCalibButtons(engaged) {
   if (cBtn) cBtn.hidden = !activeCalibFlag;
   setBtnDisabled('btn_calib_cancel', !activeCalibFlag);
 }
+function syncMapStopButtons(inMap) {
+  setBtnDisabled('btn_save_map', !inMap);
+  setBtnDisabled('btn_stop_map', !inMap || busyIds.has('btn_stop_clean'));
+  if (inMap && busyIds.has('btn_stop_map')) setBtnDisabled('btn_stop_clean', true);
+}
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
   const inMap = isMappingStackMode(st.stack_mode);
   const engaged = !!s.engaged;
   syncMissionButtons(m.state || 'idle');
-  setBtnDisabled('btn_save_map', !inMap);
-  setBtnDisabled('btn_stop_map', !inMap);
+  syncMapStopButtons(inMap);
   setBtnDisabled('btn_undock', !engaged || !s.ext_pwr);
   setBtnDisabled('btn_disengage', !engaged);
-  setBtnDisabled('btn_engage', engaged || inMap);
+  setBtnDisabled('btn_engage', engaged || inMap || activeCalibFlag || !!st.calib_active);
   syncCalibButtons(engaged);
   syncFloorDeleteButton();
   syncDrawButtons();
@@ -733,9 +740,12 @@ function handleLoadFloorsError(e, quiet = false) {
 function isValidFloorItem(fl) {
   return Boolean(fl && typeof fl === 'object' && !Array.isArray(fl) && typeof fl.id === 'string' && fl.id.trim().length > 0 && fl.id === fl.id.trim());
 }
+function hasNonEmptyFloorVal(v) {
+  if (v === undefined || v === null) return false;
+  return typeof v !== 'string' || v.trim().length > 0;
+}
 function resolveRawActiveFloor(res) {
-  const hasPrimary = res.active_floor !== undefined && res.active_floor !== null && res.active_floor !== '';
-  const raw = hasPrimary ? res.active_floor : res.active_floor_id;
+  const raw = hasNonEmptyFloorVal(res.active_floor) ? res.active_floor : res.active_floor_id;
   if (raw === undefined || raw === null || raw === '') return '';
   return (typeof raw === 'string' && raw.trim().length > 0) ? raw.trim() : null;
 }
@@ -803,6 +813,8 @@ function resetFloorUiState() {
   pollEpoch++; planOverlaySeq++;
   mapLoadSeq++; cleanedLoadSeq++; metaLoadSeq++; zonesLoadSeq++; floorsLoadSeq++;
   lastLiveEnvVer = -1; dismissedPreviewRunId = null;
+  zones = { cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] };
+  zonesLoaded = false;
   clearStFloorOverlays();
   accumulatedPath = [];
   lastRunId = -1; lastPathRev = -1;
@@ -813,16 +825,18 @@ function resetFloorUiState() {
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
   lastCleanedVer = -1; mapImg = new Image(); cleanedImg = new Image();
   clearPreviewStats();
+  renderLists();
 }
 async function applyActivatedFloor(floorId, res) {
   resetFloorUiState();
   floorReloadDirty = true;
+  activeFloorId = String(res.active_floor || floorId);
+  syncButtonStates();
   if (!(await loadMeta()) || !(await refreshZones())) return;
-  lastActiveFloor = String(res.active_floor || floorId);
-  activeFloorId = lastActiveFloor;
+  lastActiveFloor = activeFloorId;
   floorReloadDirty = false;
   syncFloorSelectVal();
-  syncFloorDeleteButton();
+  syncButtonStates();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
 }
 function reportFloorSwitchErr(msg) {
@@ -884,17 +898,20 @@ function inactiveFloorsList() {
   return knownFloors.some((fl) => fl.id === activeFloorId)
     ? knownFloors.filter((fl) => fl.id !== activeFloorId) : [];
 }
-async function deleteFloor() {
-  closeMenus();
-  const inactive = inactiveFloorsList();
-  if (!inactive.length) { showToast('Switch to another floor before deleting the active floor.'); return; }
-  const fid = await pickInactiveFloorToDelete(inactive);
-  if (!fid) return;
+async function confirmAndDeleteFloor(fid, inactive, myEp) {
   const target = inactive.find((fl) => fl.id === fid) || { id: fid, name: fid };
   const ok = await showUiDialog('Delete Floor', `Delete floor "${target.name || fid}" and its map/zones?`, { mode: 'confirm' });
-  if (!ok) return;
+  if (!ok || floorChangedAbort(myEp)) return;
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, null, 'DELETE');
-  if (res && res.success !== false) await loadFloors();
+  if (res && res.success !== false && !floorChangedAbort(myEp)) await loadFloors();
+}
+async function deleteFloor() {
+  closeMenus();
+  const myEp = pollEpoch, inactive = inactiveFloorsList();
+  if (!inactive.length) { showToast('Switch to another floor before deleting the active floor.'); return; }
+  const fid = await pickInactiveFloorToDelete(inactive);
+  if (!fid || floorChangedAbort(myEp)) return;
+  await confirmAndDeleteFloor(fid, inactive, myEp);
 }
 async function init() {
   loadLayerPrefs();
@@ -1116,10 +1133,12 @@ async function reloadActiveFloorFromPoll() {
   resetFloorUiState();
   const newEpoch = pollEpoch;
   floorReloadDirty = true;
+  syncButtonStates();
   if (!(await loadFloors()) || newEpoch !== pollEpoch) return null;
   if (!(await loadMeta()) || newEpoch !== pollEpoch) return null;
   if (!(await refreshZones()) || newEpoch !== pollEpoch) return null;
   floorReloadDirty = false;
+  syncButtonStates();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
   return newEpoch;
 }
@@ -1353,7 +1372,9 @@ function drawDockMarker(dock) {
   const origin = dockWorldOrigin(dock);
   if (!origin) return;
   const [wx, wy] = origin;
-  const yaw = Number(dock.yaw || 0), hw = Number(dock.width_m || 0.25) / 2.0, dep = Number(dock.depth_m || 0.065);
+  const yaw = isFiniteNum(dock.yaw) ? dock.yaw : 0;
+  const hw = (isFiniteNum(dock.width_m) && dock.width_m > 0 ? dock.width_m : 0.25) / 2.0;
+  const dep = isFiniteNum(dock.depth_m) && dock.depth_m > 0 ? dock.depth_m : 0.065;
   const cth = Math.cos(yaw), sth = Math.sin(yaw);
   const pt = (lx, ly) => worldToCanvas(wx + lx * cth - ly * sth, wy + lx * sth + ly * cth);
   ctx.save();
@@ -1480,6 +1501,7 @@ function clearStalePlanOnRoomChange() {
   else planOverlaySeq++;
 }
 function toggleRoomSelection(zid) {
+  highlightedItem = null;
   clearStalePlanOnRoomChange();
   if (selectedRooms.has(zid)) selectedRooms.delete(zid);
   else selectedRooms.add(zid);
@@ -1518,6 +1540,12 @@ function clearPlanOverlays() {
   clearPreviewStats();
 }
 async function withZoneOp(key, fn) {
+  if (floorSwitchInFlight || floorReloadDirty) {
+    const msg = 'Floor reload in progress; wait before editing zones.';
+    setFoot(msg);
+    showToast(msg);
+    return;
+  }
   const scopedKey = `${activeFloorId || '__default__'}:${key}`;
   if (zoneOpsInFlight.has(scopedKey)) {
     const msg = 'Action already in progress for this zone.';
@@ -1732,6 +1760,7 @@ function syncSelectAllBox() {
   sa.parentElement?.classList?.toggle('disabled', total === 0);
 }
 function toggleAllRooms(checked) {
+  highlightedItem = null;
   clearStalePlanOnRoomChange();
   selectedRooms.clear();
   if (checked) cleanZoneItems(zones.cleaning_zones).forEach(z => selectedRooms.add(z.id));
@@ -2012,11 +2041,16 @@ const MISSION_STATUS_BADGES = {
 function isFaultBadge(ms, err) {
   return Boolean(err || ms === 'fault' || ms === 'error');
 }
+function modeHeaderBadge() {
+  if (activeCalibFlag || st.calib_active) return ['Calibrating', 'warn'];
+  if (isMappingStackMode(st.stack_mode)) return ['Mapping', 'ok'];
+  return st.docking_active ? ['Docking', 'ok'] : null;
+}
 function formatHeaderStatus(s, err) {
   const ms = st.mission?.state;
   if (isFaultBadge(ms, err)) return ['Fault', 'warn'];
-  if (isMappingStackMode(st.stack_mode)) return ['Mapping', 'ok'];
-  if (st.docking_active) return ['Docking', 'ok'];
+  const mb = modeHeaderBadge();
+  if (mb) return mb;
   if (MISSION_STATUS_BADGES[ms]) return MISSION_STATUS_BADGES[ms];
   if (st.nav_state === 'navigating') return ['Navigating', 'ok'];
   return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
@@ -2026,13 +2060,14 @@ function batteryStatusSuffix(s) {
   if (s.ext_pwr || (!s.engaged && st.last_known_ext_pwr === 1)) return ' (Docked)';
   return '';
 }
+function formatCachedFuelBadge(s, suffix) {
+  if (!isFiniteNum(st.last_known_fuel_pct)) return `Battery: --${suffix}`;
+  const pfx = (!s.engaged && st.standby_fuel_live) ? '' : 'Last ';
+  return `Battery: ${pfx}${Math.round(st.last_known_fuel_pct)}%${suffix}`;
+}
 function formatBatteryBadge(s) {
   const suffix = batteryStatusSuffix(s);
-  if (!s.fuel_valid) {
-    if (!isFiniteNum(st.last_known_fuel_pct)) return `Battery: --${suffix}`;
-    const pfx = st.standby_fuel_live ? '' : 'Last ';
-    return `Battery: ${pfx}${Math.round(st.last_known_fuel_pct)}%${suffix}`;
-  }
+  if (!s.fuel_valid) return formatCachedFuelBadge(s, suffix);
   return isFiniteNum(s.fuel_pct) ? `Battery: ${Math.round(s.fuel_pct)}%${suffix}` : `Battery: --${suffix}`;
 }
 function formatLdsBadge(s) {
@@ -2046,15 +2081,19 @@ function makeBadgeSpan(text, cls = '') {
   return sp;
 }
 function resolveRawFuelPct(s) {
-  if (s.fuel_valid && s.raw_fuel_pct != null && Number.isFinite(Number(s.raw_fuel_pct))) return Number(s.raw_fuel_pct);
+  if (s.fuel_valid && isFiniteNum(s.raw_fuel_pct)) return s.raw_fuel_pct;
   const lastRaw = !s.engaged ? st.last_known_raw_fuel_pct : null;
-  return (lastRaw != null && Number.isFinite(Number(lastRaw))) ? Number(lastRaw) : null;
+  return isFiniteNum(lastRaw) ? lastRaw : null;
 }
 function renderHeaderBadges(s, err) {
   const host = document.getElementById('badges');
   if (!host) return;
   const [statusTxt, statusCls] = formatHeaderStatus(s, err);
   appendChildren(host, [makeBadgeSpan(statusTxt, statusCls), makeBadgeSpan(formatBatteryBadge(s))]);
+}
+function rawFuelBadgeText(s, rawPct) {
+  const pfx = (!s.fuel_valid && !s.engaged && !st.standby_fuel_live) ? 'Last Raw Fuel' : 'Raw Fuel';
+  return `${pfx}: ${Math.round(rawPct)}%`;
 }
 function renderDiagnosticBadges(s, err) {
   const diagVer = document.getElementById('diag_ver');
@@ -2066,7 +2105,7 @@ function renderDiagnosticBadges(s, err) {
     makeBadgeSpan(`Nav: ${formatNavLabel(err)}`, err ? 'warn' : ''),
   ];
   const rawPct = resolveRawFuelPct(s);
-  if (rawPct != null) nodes.push(makeBadgeSpan(`Raw Fuel: ${Math.round(rawPct)}%`));
+  if (rawPct != null) nodes.push(makeBadgeSpan(rawFuelBadgeText(s, rawPct)));
   nodes.push(makeBadgeSpan(`Vac/Brush: ${s.vac_rpm || 0}/${s.brush_rpm || 0} RPM`));
   nodes.push(makeBadgeSpan(formatLdsBadge(s)));
   appendChildren(diagHost, nodes);
@@ -2633,9 +2672,10 @@ function formatCalibStatus(c) {
   return formatCalibIdleOrActive(c);
 }
 function formatCalibUserSummary(k) {
-  if (!k || k.wheel_base_m == null) return '';
+  if (!k || !isFiniteNum(k.wheel_base_m)) return '';
   const shape = String(k.chassis_shape || 'd_shape').toLowerCase() === 'round' ? 'Round' : 'D-shape';
-  return `${shape} · Wheelbase ${Number(k.wheel_base_m).toFixed(3)} m · Width ${(Number(k.d_half_w || 0) * 2).toFixed(3)} m`;
+  const widthTxt = isFiniteNum(k.d_half_w) ? ` · Width ${(k.d_half_w * 2).toFixed(3)} m` : '';
+  return `${shape} · Wheelbase ${k.wheel_base_m.toFixed(3)} m${widthTxt}`;
 }
 const CALIB_WALL_COPY = {
   left: ['1. Left Side Flush', "Place the robot's left side flat against a wall.", 'Measure Left'],

@@ -2690,3 +2690,51 @@ test('Wave AI review v32: pre-reopen calib settle order, PEP 515 parity, floor n
   assert.equal(sandbox.formatBatteryBadge({ fuel_valid: true, fuel_pct: 'bad' }), 'Battery: --');
   assert.equal(sandbox.dockWorldOrigin({ x: '', y: false }), null);
 });
+
+test('Wave AJ review v33: floor reset clears zones, calib_active locks, multi-sign radix, whitespace active_floor, battery/raw/dock/calib summary guards', async () => {
+  const calls = [];
+  const ctx = loadAppSandbox(async (url, opts) => {
+    calls.push({ url, method: opts?.method || 'GET' });
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. resetFloorUiState clears zones and zonesLoaded immediately
+  vm.runInContext('zones = { cleaning_zones: [{ id: "r1", name: "R1" }], keepout_zones: [{ id: "rug", name: "Rug" }], brush_off_zones: [], room_dividers: [] }; zonesLoaded = true; floorReloadDirty = true;', sandbox);
+  sandbox.resetFloorUiState();
+  assert.equal(vm.runInContext('zones.keepout_zones.length', sandbox), 0);
+  assert.equal(vm.runInContext('zonesLoaded', sandbox), false);
+  await sandbox.withZoneOp('ko:rug', async () => { calls.push({ url: 'mutated' }); });
+  assert.equal(calls.filter((c) => c.url === 'mutated').length, 0);
+  // 2. calib_active header badge and control locks
+  vm.runInContext('floorReloadDirty = false; st = { calib_active: true, stack_mode: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  assert.deepEqual(Array.from(sandbox.formatHeaderStatus({ engaged: false }, null)), ['Calibrating', 'warn']);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_engage').disabled, true);
+  assert.equal(getEl('btn_clean_all').disabled, true);
+  assert.equal(getEl('btn_map_home').disabled, true);
+  // 3. Multi-sign radix strings return true (matching Python)
+  for (const s of ['++0x0', '--0x0', '+-0b0', '-+0o0', '++0x0_0']) {
+    assert.equal(sandbox.isZoneEnabled({ enabled: s }), true, `expected true for ${s}`);
+  }
+  // 4. resolveRawActiveFloor falls back on whitespace-only active_floor
+  assert.equal(sandbox.resolveRawActiveFloor({ active_floor: '   ', active_floor_id: 'up' }), 'up');
+  // 5. formatBatteryBadge keeps Last prefix when engaged with invalid fuel; resolveRawFuelPct rejects ''/false/[]
+  vm.runInContext('st.standby_fuel_live = true; st.last_known_fuel_pct = 85; st.last_known_raw_fuel_pct = false;', sandbox);
+  assert.equal(sandbox.formatBatteryBadge({ engaged: true, fuel_valid: false }), 'Battery: Last 85%');
+  assert.equal(sandbox.resolveRawFuelPct({ fuel_valid: true, raw_fuel_pct: '' }), null);
+  assert.equal(sandbox.resolveRawFuelPct({ fuel_valid: false, engaged: false }), null);
+  // 6. drawDockMarker and formatCalibUserSummary guard non-numeric values
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0] }; globalThis.__dockPts = []; ctx.lineTo = (x, y) => { globalThis.__dockPts.push([x, y]); };', sandbox);
+  sandbox.drawDockMarker({ wall_x: 1, wall_y: 1, yaw: 'bad', width_m: true, depth_m: true });
+  const dpts = Array.from(vm.runInContext('globalThis.__dockPts', sandbox));
+  assert.ok(dpts.length > 0 && dpts.every((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])));
+  assert.equal(sandbox.formatCalibUserSummary({ wheel_base_m: 'bad' }), '');
+  assert.equal(sandbox.formatCalibUserSummary({ wheel_base_m: 0.25, d_half_w: 'bad' }), 'D-shape · Wheelbase 0.250 m');
+  // 7. toggleRoomSelection and toggleAllRooms clear highlightedItem
+  vm.runInContext('zones.cleaning_zones = [{ id: "r1", name: "R1" }]; highlightedItem = { kind: "keepout", id: "k1" };', sandbox);
+  sandbox.toggleRoomSelection('r1');
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+  vm.runInContext('highlightedItem = { kind: "keepout", id: "k1" };', sandbox);
+  sandbox.toggleAllRooms(true);
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+});

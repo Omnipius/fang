@@ -429,6 +429,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#SIDE_BRUSH ")) {
     int pct = atoi(line.c_str() + 12);
     last_motion_ms = esphome::millis();
+    clean_motor_rearm_ms = last_motion_ms;
     side_brush_rearm_cnt = 0;
     if (pct <= 0) {
       desired_side_brush_pct = 0;

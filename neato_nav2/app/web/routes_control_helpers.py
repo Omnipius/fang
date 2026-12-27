@@ -186,6 +186,7 @@ def _refresh_ha_standby_cache(mgr) -> None:
 def resolve_standby_telemetry(mgr, status: dict) -> tuple:
     st = status or {}
     if st.get("engaged"):
+        mgr.standby_fuel_live = False
         ep = st.get("ext_pwr")
         if ep in (0, 1):
             mgr.last_known_ext_pwr = int(ep)
@@ -229,6 +230,7 @@ def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
         "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
         "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode,
         "docking_active": bool(getattr(mgr, "docking_active", False)),
+        "calib_active": bool(getattr(getattr(mgr, "calibrator", None), "active", False)),
         "zones_version": int(getattr(mgr, "zones_version", 0)),
         "active_floor": _active_floor_safe(),
         "suction_preset": getattr(mgr, "suction_preset", "normal"),

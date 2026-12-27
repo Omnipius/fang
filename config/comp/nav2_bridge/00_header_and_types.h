@@ -423,6 +423,8 @@ inline bool lds_tap_active = false;
 static constexpr uint32_t LDS_TAP_FRESH_MS = 1200;
 static constexpr uint32_t LDS_CLI_FRESH_MS = 3000;
 inline uint32_t lds_fresh_window_ms() { return lds_tap_active ? LDS_TAP_FRESH_MS : LDS_CLI_FRESH_MS; }
+inline bool ms_before(uint32_t now_ms, uint32_t deadline_ms) { return (int32_t) (now_ms - deadline_ms) < 0; }
+inline bool ms_reached(uint32_t now_ms, uint32_t deadline_ms) { return (int32_t) (now_ms - deadline_ms) >= 0; }
 inline bool lds_tap_ever_active = false;
 inline bool lds_tap_new_scan_ready = false;
 inline bool lds_tap_mid_captured = false;

@@ -99,19 +99,23 @@ def _divider_pts_if_valid(d) -> list:
     return _valid_pts_list(d, "points", 2)
 
 
-def base_mask_for_divider(d: dict, h: int, w: int, ox: float, oy: float, res: float, div_w: int, w2rc_fn, draw_fn):
+def _divider_rcs_if_valid(d, h: int, w: int, ox: float, oy: float, res: float, w2rc_fn) -> list:
     pts = _divider_pts_if_valid(d)
     if not pts:
-        return None
+        return []
     rcs = [w2rc_fn(p[0], p[1], h, ox, oy, res) for p in pts]
-    return draw_fn(w, h, [(c, r) for r, c in rcs], div_w)
+    return [] if any(rc == (-1, -1) for rc in rcs) else rcs
+
+
+def base_mask_for_divider(d: dict, h: int, w: int, ox: float, oy: float, res: float, div_w: int, w2rc_fn, draw_fn):
+    rcs = _divider_rcs_if_valid(d, h, w, ox, oy, res, w2rc_fn)
+    return draw_fn(w, h, [(c, r) for r, c in rcs], div_w) if rcs else None
 
 
 def raster_one_divider(idx: int, d: dict, main_free: np.ndarray, div_bases: list, draw, h: int, w: int, ox: float, oy: float, res: float, div_w: int, max_ext: int, w2rc_fn, ext_fn, draw_fn) -> None:
-    pts = _divider_pts_if_valid(d)
-    if not pts:
+    px_pts = _divider_rcs_if_valid(d, h, w, ox, oy, res, w2rc_fn)
+    if not px_pts:
         return
-    px_pts = [w2rc_fn(p[0], p[1], h, ox, oy, res) for p in pts]
     px_pts[0] = ext_fn(px_pts[0], px_pts[1], main_free, div_bases, idx, max_steps=max_ext)
     px_pts[-1] = ext_fn(px_pts[-1], px_pts[-2], main_free, div_bases, idx, max_steps=max_ext)
     ext_pts = [(c, r) for r, c in px_pts]

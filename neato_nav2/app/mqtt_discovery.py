@@ -189,7 +189,9 @@ def _add_zone_switches(desired: dict, prefix: str, avail: list, device: dict, it
 
 
 def _floor_option_label(f) -> str:
-    return str(f.get("name") or f.get("id") or "").strip() if isinstance(f, dict) else ""
+    if not isinstance(f, dict):
+        return ""
+    return str(f.get("name") or "").strip() or str(f.get("id") or "").strip()
 
 
 def _add_floor_select(desired: dict, prefix: str, avail: list, device: dict, floors: list):

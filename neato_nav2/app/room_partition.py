@@ -72,13 +72,19 @@ def _step_inside_state(inside: bool, run_start, wx: float, wy: float, prev_xy: t
     return run_start
 
 
+def _safe_edge_steps(seg_len: float, res: float) -> int:
+    step_m = max(1e-4, res) * 0.5
+    raw = (seg_len / step_m) if math.isfinite(seg_len) else math.inf
+    return 200_000 if not math.isfinite(raw) else max(4, min(200_000, int(math.ceil(raw))))
+
+
 def _sample_edge_inside_runs(ax: float, ay: float, bx: float, by: float, main_free: np.ndarray, meta: dict) -> list:
     h, w = main_free.shape
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
     seg_len = math.hypot(bx - ax, by - ay)
     if seg_len < 0.35:
         return []
-    steps = max(4, min(200_000, int(math.ceil(seg_len / (max(1e-4, res) * 0.5)))))
+    steps = _safe_edge_steps(seg_len, res)
     runs, run_start = [], None
     for k in range(steps + 1):
         run_start = sample_edge_step(k, steps, ax, ay, bx, by, h, w, ox, oy, res, main_free, run_start, runs, _w2rc, _step_inside_state)
@@ -100,13 +106,11 @@ def _poly_centroid(poly: list) -> tuple:
 
 
 _SAFE_ROOM_ID_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+_RESERVED_ROOM_IDS = frozenset(("", "all", "_all", "zone_all"))
 
 
 def _valid_legacy_room_id(raw_id: str) -> bool:
-    return bool(raw_id) and raw_id not in (".", "..") and raw_id.lower() != "all" and bool(_SAFE_ROOM_ID_RE.match(raw_id))
-
-
-_RESERVED_ROOM_IDS = frozenset(("", "all", "_all", "zone_all"))
+    return bool(raw_id) and raw_id not in (".", "..") and raw_id.lower() not in _RESERVED_ROOM_IDS and bool(_SAFE_ROOM_ID_RE.match(raw_id))
 
 
 def _skip_legacy_slug(raw_id: str) -> bool:
@@ -235,19 +239,26 @@ def _copy_pts(pts: list) -> list:
     return [list(p) for p in pts]
 
 
+def _is_valid_rc(rc: tuple) -> bool:
+    return rc != (-1, -1)
+
+
 def _snap_px_endpoints(px_pts: list, main_free: np.ndarray, div_bases: list, max_ext: int, h: int, w: int) -> tuple:
-    s0 = _clamp_rc(_extend_endpoint(px_pts[0], px_pts[1], main_free, div_bases, -1, max_steps=max_ext), h, w)
-    s1 = _clamp_rc(_extend_endpoint(px_pts[-1], px_pts[-2], main_free, div_bases, -1, max_steps=max_ext), h, w)
-    return s0, s1
+    p0 = _clamp_rc(_extend_endpoint(px_pts[0], px_pts[1], main_free, div_bases, -1, max_steps=max_ext), h, w) if _is_valid_rc(px_pts[0]) and _is_valid_rc(px_pts[1]) else None
+    p1 = _clamp_rc(_extend_endpoint(px_pts[-1], px_pts[-2], main_free, div_bases, -1, max_steps=max_ext), h, w) if _is_valid_rc(px_pts[-1]) and _is_valid_rc(px_pts[-2]) else None
+    return p0, p1
 
 
 def _world_pts_to_rc(pts: list, h: int, ox: float, oy: float, res: float) -> list:
     return [_w2rc(p[0], p[1], h, ox, oy, res) for p in pts]
 
 
-def _apply_snapped_ends(pts: list, s0: tuple, s1: tuple, h: int, ox: float, oy: float, res: float) -> list:
+def _apply_snapped_ends(pts: list, s0, s1, h: int, ox: float, oy: float, res: float) -> list:
     out = _copy_pts(pts)
-    out[0], out[-1] = _rc2w(s0[0], s0[1], h, ox, oy, res), _rc2w(s1[0], s1[1], h, ox, oy, res)
+    if s0 is not None:
+        out[0] = _rc2w(s0[0], s0[1], h, ox, oy, res)
+    if s1 is not None:
+        out[-1] = _rc2w(s1[0], s1[1], h, ox, oy, res)
     return out
 
 

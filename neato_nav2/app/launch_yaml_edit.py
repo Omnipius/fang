@@ -11,6 +11,13 @@ _QUOTE_PREV_CH = frozenset((" ", "\t", "[", "{", ",", ":"))
 _FLOW_OPEN = frozenset(("[", "{"))
 _FLOW_CLOSE = frozenset(("]", "}"))
 _YAML_FN_PAT = re.compile(r"^(\s*yaml_filename:(?=[ \t]|$))([ \t]*)")
+_VALID_BLOCK_TAILS = frozenset(
+    ("", "+", "-")
+    + tuple(str(d) for d in range(1, 10))
+    + tuple(f"{c}{d}" for c in "+-" for d in range(1, 10))
+    + tuple(f"{d}{c}" for c in "+-" for d in range(1, 10))
+)
+_INIT_STATE = ("", -1, 0)
 
 
 def _split_crlf_keepends(text: str) -> list:
@@ -133,7 +140,14 @@ def _escape_json_yaml(yaml_path: str) -> str:
     return "".join(_escape_ctrl_char(ch) for ch in json.dumps(yaml_path, ensure_ascii=False))
 
 
-_VALID_BLOCK_TAILS = frozenset(("", "+", "-") + tuple(str(d) for d in range(1, 10)) + tuple(f"{c}{d}" for c in "+-" for d in range(1, 10)) + tuple(f"{d}{c}" for c in "+-" for d in range(1, 10)))
+def _strip_yaml_node_props(head: str) -> str:
+    s = head.lstrip(" \t")
+    while s[:1] in ("&", "!"):
+        ws = next((i for i, ch in enumerate(s) if ch in (" ", "\t")), -1)
+        if ws < 0:
+            return ""
+        s = s[ws:].lstrip(" \t")
+    return s
 
 
 def _valid_block_header_tail(tail: str) -> bool:
@@ -142,7 +156,8 @@ def _valid_block_header_tail(tail: str) -> bool:
 
 def _is_block_scalar_val(val: str) -> bool:
     head, _comment = _strip_unquoted_comment(val.lstrip(" \t"))
-    return head[:1] in ("|", ">") and _valid_block_header_tail(head[1:])
+    clean = _strip_yaml_node_props(head)
+    return clean[:1] in ("|", ">") and _valid_block_header_tail(clean[1:])
 
 
 def _block_comment_tail(val: str, had_ws: bool) -> str:
@@ -203,18 +218,20 @@ def _scan_line_state(body: str, depth: int = 0) -> tuple:
     return "", depth
 
 
-def _step_open_quote(body: str, open_q: str) -> str:
+def _step_open_quote_rem(body: str, open_q: str, depth: int) -> tuple:
     from map_yaml_scalars import _line_closes_quote
-    return "" if _line_closes_quote(body, open_q, _find_closing_q) else open_q
+    if not _line_closes_quote(body, open_q, _find_closing_q):
+        return open_q, depth
+    end = _find_quoted_val_end(open_q + body)
+    rem = body[max(0, end - 1):] if end >= 0 else ""
+    return _scan_line_state(rem, depth)
 
 
-def _skip_block_line(lines: list, i: int, block_indent: int) -> tuple:
+def _skip_block_line(lines: list, i: int, block_indent: int) -> int:
     if _is_doc_marker_line(lines[i]):
-        return True, -1
+        return -1
     body = _split_line_eol(lines[i])[0]
-    if _is_blank_line(body) or _leading_indent(body) > block_indent:
-        return False, block_indent
-    return False, -1
+    return block_indent if (_is_blank_line(body) or _leading_indent(body) > block_indent) else -1
 
 
 def _strip_seq_markers(s: str) -> str:
@@ -251,8 +268,10 @@ def _after_mapping_val(s: str) -> str:
 
 
 def _line_starts_block_scalar(body: str) -> int:
-    val = _after_mapping_val(_strip_seq_markers(body))
-    return _leading_indent(body) if _is_block_scalar_val(val) else -1
+    stripped = _strip_seq_markers(body)
+    val = _after_mapping_val(stripped)
+    hit = _is_block_scalar_val(val) or (not val and _is_block_scalar_val(stripped))
+    return _leading_indent(body) if hit else -1
 
 
 def _yaml_fn_multiline_tail(lines: list, start: int, q: str) -> tuple:
@@ -279,7 +298,7 @@ def _replace_yaml_fn_multiline(lines: list, i: int, prefix: str, val: str, eol: 
 
 def _step_flow_line(body: str, open_q: str, depth: int) -> tuple:
     if open_q:
-        return _step_open_quote(body, open_q), depth
+        return _step_open_quote_rem(body, open_q, depth)
     return _scan_line_state(body, depth)
 
 
@@ -340,41 +359,55 @@ def _match_key_prefix(body: str, pat, value_str: str):
     return f"{m.group(1)}{ws}{value_str}", body[m.end():]
 
 
-def _advance_non_match(body: str) -> tuple:
-    open_q, _depth = _scan_line_state(body, 0)
-    block_ind = -1 if open_q else _line_starts_block_scalar(body)
-    return open_q, block_ind
+def _advance_non_match(body: str, flow_depth: int = 0) -> tuple:
+    open_q, depth = _scan_line_state(body, flow_depth)
+    block_ind = -1 if (open_q or depth > 0) else _line_starts_block_scalar(body)
+    return open_q, block_ind, depth
 
 
 def _step_open_state(lines: list, i: int, state: tuple, body: str):
-    open_q, block_ind = state
+    open_q, block_ind, depth = state
     if open_q:
-        return (_step_open_quote(body, open_q), -1)
+        nq, nd = _step_open_quote_rem(body, open_q, depth)
+        return (nq, -1, nd)
     if block_ind >= 0:
-        _done, nxt_b = _skip_block_line(lines, i, block_ind)
-        return ("", nxt_b) if nxt_b >= 0 else None
+        nxt_b = _skip_block_line(lines, i, block_ind)
+        return ("", nxt_b, depth) if nxt_b >= 0 else None
+    if depth > 0:
+        nq, nd = _scan_line_state(body, depth)
+        return (nq, -1, nd)
     return None
 
 
-def _step_scalar_state(lines: list, i: int, state: tuple, pat, value_str: str) -> tuple:
+def _match_cmp_ok(val: str, pred) -> bool:
+    if pred is None:
+        return True
+    head, _comment = _strip_unquoted_comment(val.lstrip(" \t"))
+    try:
+        return bool(pred(float(head)))
+    except (ValueError, OverflowError):
+        return False
+
+
+def _step_scalar_state(lines: list, i: int, state: tuple, pat, value_str: str, pred=None) -> tuple:
     if _is_doc_marker_line(lines[i]):
-        return i + 1, ("", -1)
+        return i + 1, _INIT_STATE
     body, eol = _split_line_eol(lines[i])
     cont = _step_open_state(lines, i, state, body)
     if cont is not None:
         return i + 1, cont
     hit = _match_key_prefix(body, pat, value_str)
-    if hit is not None:
+    if hit is not None and _match_cmp_ok(hit[1], pred):
         _replace_matched_value(lines, i, hit[0], hit[1], eol, False)
-        return i + 1, ("", -1)
-    return i + 1, _advance_non_match(body)
+        return i + 1, _INIT_STATE
+    return i + 1, _advance_non_match(body, 0)
 
 
-def _replace_yaml_scalar(text: str, key: str, value_str: str) -> str:
+def _replace_yaml_scalar(text: str, key: str, value_str: str, pred=None) -> str:
     pat = re.compile(rf"^(\s*{re.escape(key)}:(?=[ \t]|$))([ \t]*)")
-    lines, i, state = _split_crlf_keepends(text), 0, ("", -1)
+    lines, i, state = _split_crlf_keepends(text), 0, _INIT_STATE
     while i < len(lines):
-        i, state = _step_scalar_state(lines, i, state, pat, value_str)
+        i, state = _step_scalar_state(lines, i, state, pat, value_str, pred)
     return "".join(lines)
 
 
@@ -389,18 +422,18 @@ def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
 
 def _step_section_state(lines: list, i: int, state: tuple, escaped: str) -> tuple:
     if _is_doc_marker_line(lines[i]):
-        return True, ("", -1)
+        return True, _INIT_STATE
     body = _split_line_eol(lines[i])[0]
     cont = _step_open_state(lines, i, state, body)
     if cont is not None:
         return False, cont
     if _is_top_level_key_line(lines[i]) or _replace_yaml_fn_line(lines, i, escaped):
-        return True, ("", -1)
-    return False, _advance_non_match(body)
+        return True, _INIT_STATE
+    return False, _advance_non_match(body, 0)
 
 
 def _replace_in_section(lines: list, start: int, escaped: str) -> None:
-    i, state = start, ("", -1)
+    i, state = start, _INIT_STATE
     while i < len(lines):
         done, state = _step_section_state(lines, i, state, escaped)
         if done:
@@ -408,9 +441,29 @@ def _replace_in_section(lines: list, start: int, escaped: str) -> None:
         i += 1
 
 
+def _step_header_line(lines: list, i: int, state: tuple, section: str) -> tuple:
+    ln = lines[i]
+    if _is_doc_marker_line(ln):
+        return False, _INIT_STATE
+    body = _split_line_eol(ln)[0]
+    cont = _step_open_state(lines, i, state, body)
+    if cont is not None:
+        return False, cont
+    return (_sec_header_match(ln, section), _advance_non_match(body, 0))
+
+
+def _find_section_header_idx(lines: list, section: str) -> int:
+    state = _INIT_STATE
+    for i in range(len(lines)):
+        matched, state = _step_header_line(lines, i, state, section)
+        if matched:
+            return i
+    return -1
+
+
 def _replace_section_yaml_filename(text: str, section: str, yaml_path: str) -> str:
     lines = _split_crlf_keepends(text)
-    idx = next((i for i, ln in enumerate(lines) if _sec_header_match(ln, section)), -1)
+    idx = _find_section_header_idx(lines, section)
     if idx >= 0:
         _replace_in_section(lines, idx + 1, _escape_json_yaml(yaml_path))
     return "".join(lines)

@@ -112,19 +112,8 @@ def use_nav2_controller(backend: str = None) -> bool:
     return str(raw).strip().lower() == "ros2_cmd_vel"
 
 
-def _scalar_cmp_pat(key: str):
-    return re.compile(rf"^(\s*{re.escape(key)}\s*:\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(\s*(?:#.*)?)$")
-
-
-def _replace_scalar_cmp_line(raw: str, pat, value_str: str, pred) -> str:
-    body, eol = _split_line_eol(raw)
-    m = pat.match(body)
-    return f"{m.group(1)}{value_str}{m.group(3)}{eol}" if (m and pred(float(m.group(2)))) else raw
-
-
 def _replace_yaml_scalar_lt(text: str, key: str, value_str: str, max_existing: float) -> str:
-    pat = _scalar_cmp_pat(key)
-    return "".join(_replace_scalar_cmp_line(raw, pat, value_str, lambda v: v < max_existing) for raw in _split_crlf_keepends(text))
+    return _replace_yaml_scalar(text, key, value_str, pred=lambda v: v < max_existing)
 
 
 def publish_laser_tf_enabled() -> bool:
@@ -143,8 +132,7 @@ def _apply_vel_overrides(out: str) -> str:
 
 
 def _replace_yaml_scalar_gt(text: str, key: str, value_str: str, min_existing: float) -> str:
-    pat = _scalar_cmp_pat(key)
-    return "".join(_replace_scalar_cmp_line(raw, pat, value_str, lambda v: v > min_existing) for raw in _split_crlf_keepends(text))
+    return _replace_yaml_scalar(text, key, value_str, pred=lambda v: v > min_existing)
 
 
 def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float, map_paths: dict = None) -> str:

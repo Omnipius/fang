@@ -191,14 +191,20 @@ def _read_json_safe(path: str):
 
 
 def _is_valid_floor_entry(fl) -> bool:
-    return isinstance(fl, dict) and isinstance(fl.get("id"), str) and bool(fl["id"].strip())
+    fid = fl.get("id") if isinstance(fl, dict) else None
+    return isinstance(fid, str) and bool(fid.strip()) and fid == fid.strip()
 
 
 def _valid_floors_list(data) -> list:
     raw = data.get("floors") if isinstance(data, dict) else None
     if not isinstance(raw, list):
         return []
-    return list(filter(_is_valid_floor_entry, raw))
+    seen, out = set(), []
+    for fl in filter(_is_valid_floor_entry, raw):
+        if fl["id"] not in seen:
+            seen.add(fl["id"])
+            out.append(fl)
+    return out
 
 
 def _normalize_floors_index(data) -> dict:

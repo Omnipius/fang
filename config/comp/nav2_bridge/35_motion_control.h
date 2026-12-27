@@ -116,7 +116,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       v_t = 0.0f;
       w_t = 0.0f;
       if (wheels_moving) immediate_stop = true;
-      if (now_ms > dock_seat_until_ms + 3000) {
+      if (ms_reached(now_ms, dock_seat_until_ms + 3000)) {
         dock_seat_stage = 3;
         if (dock_rock_start_ms == 0) dock_rock_start_ms = now_ms;
         dock_pwr_confirm = 0;
@@ -352,7 +352,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             last_lds_wall_gap_mm = (has_lds_wall && lds_center_gap_m <= 0.45f)
                 ? (lds_center_gap_m * 1000.0f)
                 : -1.0f;
-            bool right_graze_active = (side_graze_until_ms > 0 && now_ms < side_graze_until_ms && (side_graze_dir * side_s) > 0.0f);
+            bool right_graze_active = (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms) && (side_graze_dir * side_s) > 0.0f);
             if (edge_graze_cushion_m > 0.0f && !right_graze_active) {
               edge_graze_cushion_m = fmaxf(0.0f, edge_graze_cushion_m - 0.0005f * dt);
             }
@@ -556,7 +556,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 v_t = v_try;
                 w_t = best_w;
               } else if (eff_front <= front_stop &&
-                         !(side_graze_until_ms > 0 && now_ms < side_graze_until_ms && lds_front_m > (t_front + 0.025f)) &&
+                         !(side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms) && lds_front_m > (t_front + 0.025f)) &&
                          (obstacle_cooldown_ms == 0 || (now_ms - obstacle_cooldown_ms > 2000))) {
                 obstacle_cooldown_ms = now_ms;
                 ctrl_mode = MODE_IDLE;
@@ -568,7 +568,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             float stale_cap = (lds_front_m < (turret_to_front_m() + 0.235f)) ? 0.06f : 0.08f;
             if (v_t > stale_cap) v_t = stale_cap;
           }
-          if (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) {
+          if (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms)) {
             v_t = fminf(v_t, 0.068f);
             w_t = (side_graze_dir > 0.0f) ? fmaxf(w_t, 0.28f) : fminf(w_t, -0.28f);
           }
@@ -583,7 +583,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           if (!immediate_stop && d_goal < 0.45f) {
             horizon_s = fminf(horizon_s, fmaxf(0.28f, d_goal / fmaxf(0.06f, v_t)));
           }
-          if (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) {
+          if (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms)) {
             horizon_s = fminf(horizon_s, 0.45f);
           }
         }
@@ -604,9 +604,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   float dv_max = MAX_LIN_ACCEL * dt;
   float dw_max = MAX_ANG_ACCEL * dt;
   bool peel_away = (wall_sensor_side != 0) && ((wall_sensor_side > 0) ? (w_t < w_cmd) : (w_t > w_cmd));
-  if ((side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ||
+  if ((side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms)) ||
       (motion_profile == PROFILE_EDGE && peel_away && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.011f)) {
-    dw_max = (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ? (1.25f * dt) : (1.15f * dt);
+    dw_max = (side_graze_until_ms > 0 && ms_before(now_ms, side_graze_until_ms)) ? (1.25f * dt) : (1.15f * dt);
   }
   v_cmd += clampf(v_t - v_cmd, -dv_max, dv_max);
   w_cmd += clampf(w_t - w_cmd, -dw_max, dw_max);

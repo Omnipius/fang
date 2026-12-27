@@ -82,7 +82,7 @@ _DEC_NUM_RE = re.compile(r"^[+-]?(?:[0-9]+(?:_[0-9]+)*(?:\.(?:[0-9]+(?:_[0-9]+)*
 
 
 def _parse_radix_enabled(norm: str):
-    stripped = norm.lstrip("+-")
+    stripped = norm[1:] if norm[:1] in "+-" else norm
     base = _RADIX_PREFIXES.get(stripped[:2])
     if base is None:
         return None
