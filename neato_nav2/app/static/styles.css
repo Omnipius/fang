@@ -196,6 +196,6 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
   .inline-opt{min-height:44px}
   .menu-pop>summary{min-height:44px;display:inline-flex;align-items:center;padding:8px 12px}
   .calib-grid{grid-template-columns:1fr}
-  .menu-body{left:0;right:auto}
+  .menu-body{left:auto;right:0;max-width:calc(100vw - 24px)}
   .map-wrap{max-height:62vh}
 }

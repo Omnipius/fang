@@ -20,9 +20,12 @@ inline void parse_motors(const std::string &payload) {
       brush_rpm = atoi(lp + 10);
     } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
       side_brush_rpm = atoi(lp + 14);
+      side_brush_rpm_seen = true;
       if (side_brush_rpm > 0) cap_side_brush = true;
     } else if (ll > 13 && strncmp(lp, "SideBrush_mA,", 13) == 0) {
-      if (atoi(lp + 13) > 0) cap_side_brush = true;
+      side_brush_ma = atoi(lp + 13);
+      side_brush_ma_seen = true;
+      if (side_brush_ma > 0) cap_side_brush = true;
     }
     if (!nl) break;
     p = nl + 1;
@@ -546,7 +549,8 @@ inline void clear_lds_scan_cache() {
 
 inline bool is_pillar_blind_deg(int deg) {
   for (int i = 0; i < 2; ++i) {
-    if (pillar_blind_hi[i] > pillar_blind_lo[i] &&
+    if (pillar_blind_lo[i] >= 0 && pillar_blind_hi[i] >= 0 &&
+        pillar_blind_hi[i] > pillar_blind_lo[i] &&
         deg >= pillar_blind_lo[i] && deg <= pillar_blind_hi[i]) {
       return true;
     }
@@ -742,11 +746,12 @@ inline void ingest_lds_scan_360(
   lds_left_m = ml;
   lds_right_m = mr;
   lds_rear_m = mrear;
+  float r_min_m = lds_min_mm * 0.001f;
   for (int b = 0; b < 72; ++b) {
     float r = lds_ring[b];
-    if (r >= 0.15f && r < 1.25f) {
+    if (r >= r_min_m && r < 1.25f) {
       lds_ring_px[b] = laser_x_offset + r * lut_cos_ring[b];
-      lds_ring_py[b] = r * lut_sin_ring[b];
+      lds_ring_py[b] = laser_y_offset + r * lut_sin_ring[b];
     } else {
       lds_ring_px[b] = 0.0f;
       lds_ring_py[b] = 0.0f;

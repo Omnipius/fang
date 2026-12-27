@@ -66,8 +66,8 @@ def _tilt_band_range(s: float, z_turret: float, z_min: float, z_max: float) -> f
     return float("inf")
 
 
-def _ray_valid_finite(r: float) -> bool:
-    return math.isfinite(r) and 0.16 <= r <= 5.05
+def _ray_valid_finite(r: float, r_min: float = 0.16, r_max: float = 5.05) -> bool:
+    return math.isfinite(r) and float(r_min) <= r <= float(r_max)
 
 
 def _tilt_hit_outcome(r: float, s: float, cos_a: float, z_turret: float, r_band_h: float, z_min: float, z_max: float):
@@ -85,9 +85,9 @@ def _inf_tilt_outcome(r_band_h: float):
     return (None, True, r_band_h) if r_band_h < 4.5 else None
 
 
-def _tilt_eval_ray(r: float, deg: int, u_x: float, u_y: float, z_turret: float, z_min: float, z_max: float):
+def _tilt_eval_ray(r: float, deg: int, u_x: float, u_y: float, z_turret: float, z_min: float, z_max: float, r_min: float = 0.16, r_max: float = 5.05):
     is_inf = _is_pos_inf(r)
-    if not is_inf and not _ray_valid_finite(r):
+    if not is_inf and not _ray_valid_finite(r, r_min=r_min, r_max=r_max):
         return None
     ang = math.radians(deg)
     s = u_x * math.cos(ang) + u_y * math.sin(ang)
@@ -112,6 +112,7 @@ def _apply_tilt_ray_ev(ev, deg: int, filtered: list, dropped: list, clear_reach:
 def filter_scan_by_tilt(
     ranges: list, pitch_deg: float, roll_deg: float, lx_off: float = -0.0929, ly_off: float = -0.0007,
     z_lds: float = 0.080, z_min: float = 0.020, z_max: float = 0.110, deadband_deg: float = 0.6,
+    r_min: float = 0.16, r_max: float = 5.05,
 ) -> tuple:
     """Filter individual LIDAR rays outside robot height band [z_min, z_max] under pitch/roll tilt."""
     n = len(ranges)
@@ -121,6 +122,6 @@ def filter_scan_by_tilt(
     z_turret = float(z_lds) + float(lx_off) * u_x + float(ly_off) * u_y
     filtered, dropped, clear_reach, dropped_cnt = [float("inf")] * n, [False] * n, [float("nan")] * n, 0
     for deg in range(n):
-        ev = _tilt_eval_ray(float(ranges[deg]), deg, u_x, u_y, z_turret, z_min, z_max)
+        ev = _tilt_eval_ray(float(ranges[deg]), deg, u_x, u_y, z_turret, z_min, z_max, r_min=r_min, r_max=r_max)
         dropped_cnt = _apply_tilt_ray_ev(ev, deg, filtered, dropped, clear_reach, dropped_cnt)
     return filtered, dropped, clear_reach, dropped_cnt

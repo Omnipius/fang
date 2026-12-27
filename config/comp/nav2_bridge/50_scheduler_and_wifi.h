@@ -142,7 +142,9 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       queue_aux(bcmd);
       return;
     }
-    if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_rpm < 100) {
+    bool side_brush_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||
+                              (!side_brush_rpm_seen && side_brush_ma_seen && side_brush_ma <= 10);
+    if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_stalled) {
       clean_motor_rearm_ms = now_ms;
       char scmd[48];
       snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);

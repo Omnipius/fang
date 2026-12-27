@@ -177,17 +177,38 @@ def _do_map_clean(mgr) -> dict:
         _MAPPING_OP_LOCK.release()
 
 
+_RESTORE_LAYER_FILES = ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml")
+
+
+def _mirror_restored_layers(maps_dir: str, hd: str) -> None:
+    if not (hd and os.path.isdir(hd)):
+        return
+    for name in ("map.pgm", "map_display.pgm", *_RESTORE_LAYER_FILES):
+        src = os.path.join(maps_dir, name)
+        if os.path.isfile(src):
+            _copy_map_atomic(src, os.path.join(hd, name))
+
+
+def _clear_restored_aux(maps_dir: str, hd: str) -> None:
+    clear_aux_layers(maps_dir)
+    for d in ((maps_dir, hd) if hd else (maps_dir,)):
+        _remove_file_quiet(os.path.join(d, "furniture_outlines.json"))
+    for name in _RESTORE_LAYER_FILES:
+        _remove_file_quiet(os.path.join(maps_dir, name))
+
+
 def _do_map_restore_raw(mgr) -> dict:
     ap = _active_map_paths()
     if not os.path.exists(ap["map_raw_pgm"]):
         return {"success": False, "message": "No raw backup map found"}
     from web.paths import ha_floor_mirror_dir
+    from map_layers import ensure_map_layers
     hd = ha_floor_mirror_dir()
-    clear_aux_layers(ap["maps_dir"])
-    for d in ((ap["maps_dir"], hd) if hd else (ap["maps_dir"],)):
-        _remove_file_quiet(os.path.join(d, "furniture_outlines.json"))
+    _clear_restored_aux(ap["maps_dir"], hd)
     _copy_map_atomic(ap["map_raw_pgm"], ap["map_pgm"])
     _copy_map_atomic(ap["map_raw_pgm"], ap["map_display_pgm"])
+    ensure_map_layers(ap["maps_dir"])
+    _mirror_restored_layers(ap["maps_dir"], hd)
     _refresh_after_map_change(mgr)
     return {"success": True, "message": "Restored raw map backup"}
 

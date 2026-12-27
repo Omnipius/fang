@@ -136,6 +136,16 @@ def _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm) -> str:
     return "".join(parts)
 
 
+def _blind_sector_pair(sectors, idx: int) -> str:
+    if idx < len(sectors) and len(sectors[idx]) >= 2:
+        return f" p{idx}_lo={int(sectors[idx][0])} p{idx}_hi={int(sectors[idx][1])}"
+    return f" p{idx}_lo=-1 p{idx}_hi=-1"
+
+
+def _format_blind_sector_fields(sectors) -> str:
+    return "" if sectors is None else "".join(_blind_sector_pair(sectors, i) for i in range(2))
+
+
 def format_geom2_fields(
     nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float,
     cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None,
@@ -147,7 +157,7 @@ def format_geom2_fields(
     mv = float(max_lin)
     cv = min(mv, 0.22) if clean_lin is None else float(clean_lin)
     ev = min(mv, 0.09) if edge_lin is None else float(edge_lin)
-    opt = _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm)
+    opt = _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm) + _format_blind_sector_fields(nk.get("blind_sectors_deg"))
     return (
         f"#GEOM2 wb={nk['wheel_base_m']:.4f} dfx={nk['d_front_x']:.4f} "
         f"dhw={nk['d_half_w']:.4f} drr={nk['d_rear_r']:.4f} "

@@ -5,6 +5,7 @@
 from collections import deque
 import math
 import os
+import re
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -176,11 +177,17 @@ def _clamp_rc(rc: tuple, h: int, w: int) -> tuple:
     return (max(0, min(h - 1, rc[0])), max(0, min(w - 1, rc[1])))
 
 
-def _load_main_free_for_snap(map_pgm: str):
+def _load_free_mask(map_pgm: str, meta: dict) -> np.ndarray:
+    from map_yaml import classify_pgm_occ_free
+    with Image.open(map_pgm) as im:
+        arr = np.array(im.convert("L"), dtype=np.uint8)
+    return classify_pgm_occ_free(arr, meta)[1]
+
+
+def _load_main_free_for_snap(map_pgm: str, meta: dict = None):
     if not map_pgm or not os.path.exists(map_pgm):
         return None
-    with Image.open(map_pgm) as im:
-        free = np.array(im.convert("L"), dtype=np.uint8) >= 230
+    free = _load_free_mask(map_pgm, meta or {})
     return _largest_free_component(free) if np.any(free) else None
 
 
@@ -208,7 +215,7 @@ def snap_divider_endpoints_to_walls(pts: list, existing_dividers: list, meta: di
     """Extend first and last polyline vertices outward to the nearest wall or existing divider."""
     if len(pts) < 2 or not _has_valid_meta(meta):
         return _copy_pts(pts)
-    main_free = _load_main_free_for_snap(map_pgm)
+    main_free = _load_main_free_for_snap(map_pgm, meta)
     if main_free is None:
         return _copy_pts(pts)
     h, w = main_free.shape
@@ -296,12 +303,25 @@ def _label_matches_mask(li: int, lbl: dict, mask: np.ndarray, used_idx: set, h: 
     return anc is not None and _anchor_in_mask(anc, mask, h, w, ox, oy, res)
 
 
+_AUTO_ROOM_NAME_RE = re.compile(r"^(?:Room \d+|Whole Floor)$", re.IGNORECASE)
+
+
+def _is_custom_room_name(lbl: dict) -> bool:
+    name = str(lbl.get("name") or "").strip()
+    return bool(name) and _AUTO_ROOM_NAME_RE.match(name) is None
+
+
+def _pick_preferred_label_hit(hits: list):
+    return next((p for p in hits if _is_custom_room_name(p[1])), hits[0])
+
+
 def _match_room_label(mask: np.ndarray, existing: list, used_idx: set, meta: dict):
     h, w = mask.shape
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
-    hit = next(filter(lambda pair: _label_matches_mask(pair[0], pair[1], mask, used_idx, h, w, ox, oy, res), enumerate(existing)), None)
-    if hit is None:
+    hits = [pair for pair in enumerate(existing) if _label_matches_mask(pair[0], pair[1], mask, used_idx, h, w, ox, oy, res)]
+    if not hits:
         return None
+    hit = _pick_preferred_label_hit(hits)
     used_idx.add(hit[0])
     return hit[1]
 
@@ -340,12 +360,15 @@ def _build_zones_and_labels(room_objs: list, existing_labels: list, dividers: li
     return new_zones, new_labels
 
 
+def _can_partition_map(meta: dict, map_pgm: str) -> bool:
+    return bool(_has_valid_meta(meta) and map_pgm and os.path.exists(map_pgm))
+
+
 def partition_rooms_data(data: dict, meta: dict, map_pgm: str, slugify_fn, unique_id_fn) -> list:
     """Compute wall-hugging rooms from map_pgm and update data['cleaning_zones'] / ['room_labels']."""
-    if not os.path.exists(map_pgm):
+    if not _can_partition_map(meta, map_pgm):
         return []
-    with Image.open(map_pgm) as im:
-        free = np.array(im.convert("L"), dtype=np.uint8) >= 230
+    free = _load_free_mask(map_pgm, meta)
     if not np.any(free):
         return []
     main_free = _largest_free_component(free)

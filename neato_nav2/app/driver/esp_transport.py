@@ -3,6 +3,7 @@
 """TCP socket transport, handshake, keepalive, and UART recovery for NeatoDriver."""
 
 import json
+import os
 import queue
 import select
 import socket
@@ -79,6 +80,13 @@ class EspTransportMixin:
             self.get_logger().info("Bridge #CAPS unsupported (legacy firmware); using Gen3 #GEOM defaults")
         return self.bridge_caps
 
+    def _opt_geom_int(self, attr: str, env_name: str):
+        val = getattr(self, attr, None)
+        if val is not None:
+            return int(val)
+        raw = os.environ.get(env_name, "").strip()
+        return int(raw) if raw.isdigit() else None
+
     def _send_geom2_or_legacy(self, caps: dict):
         if caps.get("proto", 1) >= 2:
             cmd2 = format_geom2_command(
@@ -88,6 +96,9 @@ class EspTransportMixin:
                 lds_min_m=float(getattr(self, "lds_min_range_m", 0.16)),
                 lds_max_m=float(getattr(self, "lds_max_range_m", 5.05)),
                 cliff_mm=float(getattr(self, "cliff_sensor_mm", 80.0)),
+                stop_mm=self._opt_geom_int("stop_dist_mm", "NEATO_STOP_DIST_MM"),
+                vac_rearm=self._opt_geom_int("vac_rearm_rpm", "NEATO_VAC_REARM_RPM"),
+                brush_rearm=self._opt_geom_int("brush_rearm_rpm", "NEATO_BRUSH_REARM_RPM"),
             )
             if "#ACK GEOM2" in self._handshake_cmd(cmd2, wait_s=1.0, expect="#ACK GEOM2"):
                 return
@@ -366,7 +377,7 @@ class EspTransportMixin:
             self._engage_handshake_active = False
             raise RuntimeError(f"Failed to re-enter #AUTO ON: {ack!r}")
 
-    def _reconnect_bridge_tier2(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list):
+    def _reconnect_bridge_tier2(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
         self.auto_mode = False
         self.rx_stop_ev.set()
         self._close_sock_quiet()
@@ -379,7 +390,7 @@ class EspTransportMixin:
         self._reset_odom_after_tier2()
         self._engage_handshake_active = False
         self._send_geom_config()
-        self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl)
+        self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
 
     def _restore_tier2_vac(self):
         vac_pct = self._vac_cmd_pct() if hasattr(self, "_vac_cmd_pct") else 65
@@ -391,13 +402,22 @@ class EspTransportMixin:
         self._send_line(f"#BRUSH {brush_rpm}")
         self.brush_on = True
 
-    def _restore_tier2_motors(self, saved_vac: bool, saved_brush: bool):
+    def _restore_tier2_side_brush(self, saved_side_brush: bool):
+        caps = getattr(self, "bridge_caps", None) or getattr(self, "caps", None) or {}
+        if saved_side_brush and caps.get("side_brush"):
+            self._send_line("#SIDE_BRUSH 100")
+            self.side_brush_on = True
+        else:
+            self.side_brush_on = False
+
+    def _restore_tier2_motors(self, saved_vac: bool, saved_brush: bool, saved_side_brush: bool = False):
         if saved_vac:
             self._restore_tier2_vac()
         if saved_brush:
             self._restore_tier2_brush()
+        self._restore_tier2_side_brush(saved_side_brush)
 
-    def _finish_tier2_restore(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list):
+    def _finish_tier2_restore(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):
         self.auto_mode = True
         self.engaged = True
         self.uart_fault_active = False
@@ -406,7 +426,7 @@ class EspTransportMixin:
         self.stalled_ev.clear()
         self.uart_recoveries += 1
         self.set_motion_profile(saved_profile)
-        self._restore_tier2_motors(saved_vac, saved_brush)
+        self._restore_tier2_motors(saved_vac, saved_brush, saved_side_brush)
         self._wait_fresh_scan(timeout=4.0)
         self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
         self._auto_relocalize_if_drifted(force_global=False)
@@ -430,7 +450,7 @@ class EspTransportMixin:
             self.uart_fault_ev.clear()
             return False
         self.get_logger().warning("[UART_RECOVER] Tier-1 failed; starting Tier-2 bridge reconnect")
-        saved = (bool(self.vacuum_on), bool(self.brush_on), str(self.motion_profile or "transit"), list(self.amcl_pose))
+        saved = (bool(self.vacuum_on), bool(self.brush_on), str(self.motion_profile or "transit"), list(self.amcl_pose), bool(getattr(self, "side_brush_on", False)))
         with self.ctrl_lock:
             try:
                 self._reconnect_bridge_tier2(*saved)

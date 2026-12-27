@@ -375,6 +375,9 @@ inline uint16_t lds_min_mm = 160;
 inline uint16_t lds_max_mm = 5050;
 inline int desired_side_brush_pct = 0;
 inline int side_brush_rpm = 0;
+inline bool side_brush_rpm_seen = false;
+inline int side_brush_ma = 0;
+inline bool side_brush_ma_seen = false;
 inline int vac_rearm_rpm = 500;
 inline int brush_rearm_rpm = 200;
 inline int pillar_blind_lo[2] = {248, 294};
@@ -1300,9 +1303,12 @@ inline void parse_motors(const std::string &payload) {
       brush_rpm = atoi(lp + 10);
     } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
       side_brush_rpm = atoi(lp + 14);
+      side_brush_rpm_seen = true;
       if (side_brush_rpm > 0) cap_side_brush = true;
     } else if (ll > 13 && strncmp(lp, "SideBrush_mA,", 13) == 0) {
-      if (atoi(lp + 13) > 0) cap_side_brush = true;
+      side_brush_ma = atoi(lp + 13);
+      side_brush_ma_seen = true;
+      if (side_brush_ma > 0) cap_side_brush = true;
     }
     if (!nl) break;
     p = nl + 1;
@@ -1826,7 +1832,8 @@ inline void clear_lds_scan_cache() {
 
 inline bool is_pillar_blind_deg(int deg) {
   for (int i = 0; i < 2; ++i) {
-    if (pillar_blind_hi[i] > pillar_blind_lo[i] &&
+    if (pillar_blind_lo[i] >= 0 && pillar_blind_hi[i] >= 0 &&
+        pillar_blind_hi[i] > pillar_blind_lo[i] &&
         deg >= pillar_blind_lo[i] && deg <= pillar_blind_hi[i]) {
       return true;
     }
@@ -2022,11 +2029,12 @@ inline void ingest_lds_scan_360(
   lds_left_m = ml;
   lds_right_m = mr;
   lds_rear_m = mrear;
+  float r_min_m = lds_min_mm * 0.001f;
   for (int b = 0; b < 72; ++b) {
     float r = lds_ring[b];
-    if (r >= 0.15f && r < 1.25f) {
+    if (r >= r_min_m && r < 1.25f) {
       lds_ring_px[b] = laser_x_offset + r * lut_cos_ring[b];
-      lds_ring_py[b] = r * lut_sin_ring[b];
+      lds_ring_py[b] = laser_y_offset + r * lut_sin_ring[b];
     } else {
       lds_ring_px[b] = 0.0f;
       lds_ring_py[b] = 0.0f;
@@ -2472,12 +2480,14 @@ inline float eval_arc_clearance(
     }
   }
   bool full_ring = (fabsf(w) > 0.05f || v < 0.0f);
-  float max_reach = fabsf(v) * look_s + 0.42f;
+  float r_min_m = lds_min_mm * 0.001f;
+  float body_r = fmaxf(d_rear_r, hypotf(d_front_x, d_half_w));
+  float max_reach = fabsf(v) * look_s + fmaxf(0.42f, body_r + 0.15f);
   float max_reach2 = max_reach * max_reach;
   for (int b = 0; b < 72; ++b) {
     if (!full_ring && b > 15 && b < 57) continue;
     float r = lds_ring[b];
-    if (r >= 1.25f || r < 0.15f) continue;
+    if (r >= 1.25f || r < r_min_m) continue;
     float px = lds_ring_px[b];
     float py = lds_ring_py[b];
     if (px * px + py * py > max_reach2) continue;
@@ -3299,6 +3309,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 9 && memcmp(p, "vac_rearm", 9) == 0) vac_rearm_rpm = (int) clampf(v, 0.0f, 5000.0f);
       else if (klen == 11 && memcmp(p, "brush_rearm", 11) == 0) brush_rearm_rpm = (int) clampf(v, 0.0f, 2000.0f);
       else if (klen == 8 && memcmp(p, "cliff_mm", 8) == 0) cliff_thresh_mm = clampf(v, 30.0f, 300.0f);
+      else if (klen == 5 && memcmp(p, "p0_lo", 5) == 0) pillar_blind_lo[0] = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
+      else if (klen == 5 && memcmp(p, "p0_hi", 5) == 0) pillar_blind_hi[0] = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
+      else if (klen == 5 && memcmp(p, "p1_lo", 5) == 0) pillar_blind_lo[1] = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
+      else if (klen == 5 && memcmp(p, "p1_hi", 5) == 0) pillar_blind_hi[1] = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
       p = endptr;
     }
     emit_frame("#ACK GEOM2\x1A");
@@ -3308,9 +3322,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float wb = 0.0f, dfx = 0.0f, dhw = 0.0f, drr = 0.0f, lx = 0.0f, wall0 = 0.0f;
     if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
       wheel_base_m = clampf(wb, 0.18f, 0.35f);
-      d_front_x = clampf(dfx, 0.10f, 0.25f);
-      d_half_w = clampf(dhw, 0.12f, 0.22f);
-      d_rear_r = clampf(drr, 0.12f, 0.25f);
+      d_front_x = clampf(dfx, 0.10f, 0.40f);
+      d_half_w = clampf(dhw, 0.12f, 0.40f);
+      d_rear_r = clampf(drr, 0.12f, 0.40f);
       laser_x_offset = clampf(lx, -0.18f, 0.05f);
       wall_sensor_zero_mm = clampf(wall0, -40.0f, 120.0f);
       emit_frame("#ACK GEOM\x1A");
@@ -3825,7 +3839,9 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       queue_aux(bcmd);
       return;
     }
-    if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_rpm < 100) {
+    bool side_brush_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||
+                              (!side_brush_rpm_seen && side_brush_ma_seen && side_brush_ma <= 10);
+    if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_stalled) {
       clean_motor_rearm_ms = now_ms;
       char scmd[48];
       snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);

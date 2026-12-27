@@ -172,7 +172,7 @@ def compute_linear_odom_scale(d_odom_m: float, d_lidar_m: float) -> float:
 
 _PARAM_BOUNDS = {
     "wheel_base_m": (0.18, 0.35), "d_front_x": (0.10, 0.40), "d_half_w": (0.12, 0.40),
-    "d_rear_r": (0.12, 0.40), "chassis_radius_m": (0.08, 0.40), "turret_to_front_m": (0.16, 0.35), "turret_to_rear_m": (0.05, 0.20),
+    "d_rear_r": (0.12, 0.40), "chassis_radius_m": (0.08, 0.40), "turret_to_front_m": (0.05, 0.55), "turret_to_rear_m": (0.05, 0.55),
     "laser_x_offset": (-0.18, 0.05), "laser_y_offset": (-0.08, 0.08),
     "wall_sensor_zero_mm": (-40.0, 120.0), "imu_pitch_zero_deg": (-10.0, 10.0), "imu_roll_zero_deg": (-10.0, 10.0),
 }
@@ -294,10 +294,15 @@ class AutoCalibrator:
         _log(driver, f"Phase 0 IMU zero bias: pitch={bias[0]:+.3f}deg roll={bias[1]:+.3f}deg")
         return bias
 
+    @staticmethod
+    def _lds_bounds(driver) -> tuple:
+        return float(getattr(driver, "lds_min_range_m", 0.14)), float(getattr(driver, "lds_max_range_m", 5.0))
+
     def _phase1_spin(self, driver, base: dict) -> dict:
         self._set_state("spin", "Running 13-step 360-deg spin kinematics solve")
-        ranges = list(getattr(driver, "last_ranges", []) or [])
-        if _arc_min(ranges, 0, 359) < 0.30 and not back_off_for_spin(driver, ranges, _arc_min):
+        ranges, (r_lo, _r_hi) = list(getattr(driver, "last_ranges", []) or []), self._lds_bounds(driver)
+        arc_min_fn = lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo)
+        if arc_min_fn(ranges, 0, 359) < 0.30 and not back_off_for_spin(driver, ranges, arc_min_fn):
             return {}
         return self._collect_and_solve_spin(driver, base)
 
@@ -315,7 +320,8 @@ class AutoCalibrator:
         if dth is None:
             return None, prev_th
         new_cum = cum_th + dth
-        append_spin_step(steps, i, new_cum, wb_mm, _ranges_to_lds_pts(getattr(driver, "last_ranges", [])))
+        r_lo, r_hi = self._lds_bounds(driver)
+        append_spin_step(steps, i, new_cum, wb_mm, _ranges_to_lds_pts(getattr(driver, "last_ranges", []), r_lo, r_hi))
         return new_cum, new_th
 
     def _collect_and_solve_spin(self, driver, base: dict) -> dict:
@@ -334,7 +340,8 @@ class AutoCalibrator:
         if hasattr(driver, "_wait_fresh_scan"):
             driver._wait_fresh_scan(timeout=1.5)
         try:
-            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges), bumper_dict_to_bits(b))
+            r_lo, r_hi = self._lds_bounds(driver)
+            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi), bumper_dict_to_bits(b))
             cand["turret_to_front_m"] = round(float(fw["turret_to_front_mm"]) / 1000.0, 4)
             cand["d_front_x"] = round(cand["turret_to_front_m"] + float(cand["laser_x_offset"]), 4)
             _log(driver, f"Phase 2 front wall: turret_to_front={cand['turret_to_front_m']:.4f}m d_front_x={cand['d_front_x']:.4f}m")
@@ -367,7 +374,8 @@ class AutoCalibrator:
         if hasattr(driver, "_wait_fresh_scan"):
             driver._wait_fresh_scan(timeout=1.5)
         try:
-            bw = analyze_rear_wall(_ranges_to_lds_pts(driver.last_ranges))
+            r_lo, r_hi = self._lds_bounds(driver)
+            bw = analyze_rear_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi))
             cand["turret_to_rear_m"] = round(float(bw["turret_to_rear_mm"]) / 1000.0, 4)
             cand["d_rear_r"] = round(cand["turret_to_rear_m"] - float(cand["laser_x_offset"]), 4)
             _log(driver, f"Phase 2 rear wall ({bw.get('method')}): turret_to_rear={cand['turret_to_rear_m']:.4f}m d_rear_r={cand['d_rear_r']:.4f}m")
@@ -377,7 +385,8 @@ class AutoCalibrator:
     def _cal_rear_wall(self, driver, world_yaw: float, cand: dict):
         if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True)):
             return
-        rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190, float(getattr(driver, "lds_min_range_m", 0.16)), float(getattr(driver, "lds_max_range_m", 5.05)))
+        r_lo, r_hi = self._lds_bounds(driver)
+        rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190, r_lo, r_hi)
         if rear_med is None or rear_med > 0.45:
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
@@ -397,15 +406,14 @@ class AutoCalibrator:
 
     def _phase3_odom_check(self, driver):
         self._set_state("odom_check", "Checking linear wheel odometry scale")
-        r0 = _arc_median(getattr(driver, "last_ranges", []), -5, 5)
-        if not odom_check_ready(r0, self._aborted(driver)):
-            return None
+        r_lo, r_hi = self._lds_bounds(driver)
+        r0 = _arc_median(getattr(driver, "last_ranges", []), -5, 5, r_lo, r_hi)
+        if not odom_check_ready(r0, self._aborted(driver)): return None
         ox0, oy0 = float(getattr(driver, "odom_x", 0.0)), float(getattr(driver, "odom_y", 0.0))
         mv = driver.execute_move_primitive(0.45, 0.12, stop_on_obstacle=True) or {}
-        if mv.get("status") != "done":
-            return None
+        if mv.get("status") != "done": return None
         wait_fresh_scan(driver, timeout=1.5)
-        return compute_odom_scale(driver, r0, ox0, oy0, _arc_median, compute_linear_odom_scale, _log)
+        return compute_odom_scale(driver, r0, ox0, oy0, lambda rng, lo_d, hi_d: _arc_median(rng, lo_d, hi_d, r_lo, r_hi), compute_linear_odom_scale, _log)
 
     def _run_phases_locked(self, driver, base: dict) -> tuple:
         cand = dict(base)

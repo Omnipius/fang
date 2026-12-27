@@ -36,12 +36,11 @@ def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
         mission.completed_zones = set()
 
 
-def _load_floor_meta(fp: dict, floor_id: str = "") -> dict:
+def _load_floor_meta(fp: dict, floor_id: str = "") -> tuple:
     from PIL import Image
     import os
     from map_layers import ensure_map_layers
-    if floor_id:
-        sync_floor_mirror_if_changed(fp["maps_dir"], fp["floor_dir"], ha_floor_mirror_dir(floor_id))
+    synced = bool(floor_id) and sync_floor_mirror_if_changed(fp["maps_dir"], fp["floor_dir"], ha_floor_mirror_dir(floor_id))
     normalize_ros_map(fp["map_pgm"], fp["map_yaml"])
     ensure_map_layers(fp["maps_dir"])
     meta = {"resolution": 0.05, "origin": [-4.0, -4.0, 0.0], "width": 160, "height": 160}
@@ -51,13 +50,21 @@ def _load_floor_meta(fp: dict, floor_id: str = "") -> dict:
         with Image.open(fp["map_pgm"]) as im:
             meta["width"], meta["height"] = im.size
     meta["has_real_map"] = not is_placeholder_map(fp["map_pgm"], fp["map_yaml"])
-    return meta
+    return meta, synced
+
+
+def _maybe_recompute_floor_rooms(mgr, fp: dict, meta: dict, synced: bool) -> None:
+    if not meta.get("has_real_map"):
+        return
+    if synced or not (mgr.zones_mgr.get_all() or {}).get("cleaning_zones"):
+        mgr.zones_mgr.recompute_rooms(meta, fp["map_pgm"])
 
 
 def _reload_mgr_for_floor(mgr, fp: dict, mission=None, floor_id: str = "") -> dict:
-    meta = _load_floor_meta(fp, floor_id=floor_id)
+    meta, synced = _load_floor_meta(fp, floor_id=floor_id)
     mgr.meta = meta
     mgr.zones_mgr = ZonesManager(fp["zones_json"])
+    _maybe_recompute_floor_rooms(mgr, fp, meta, synced)
     mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
     _reset_floor_overlays(mgr, mission=mission, pose_path=fp["last_pose_json"])
     _refresh_mqtt(mgr)

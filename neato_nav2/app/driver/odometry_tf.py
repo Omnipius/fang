@@ -399,7 +399,9 @@ class OdometryTfMixin:
         fut.add_done_callback(lambda _: ev.set())
         return _interpret_load_mask_result(ev, fut)
 
-    def reload_keepout_mask(self, yaml_path: str = "/data/maps/keepout_mask.yaml") -> dict:
+    def reload_keepout_mask(self, yaml_path: str = None) -> dict:
+        from web.paths import active_paths
+        yaml_path = yaml_path or active_paths()["keepout_yaml"]
         ok, result_code, msg_txt = (
             self._call_load_mask_sync(yaml_path)
             if self.cli_load_mask.wait_for_service(timeout_sec=3.0)

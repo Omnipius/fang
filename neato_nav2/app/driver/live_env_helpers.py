@@ -50,10 +50,11 @@ def load_disk_live_tuple(smap: dict, pgm_p: str, h: int, w: int):
 
 
 def assemble_live_smap(smap: dict, built: tuple, pgm_p: str, has_disk: bool, dist_fn, h: int, w: int) -> dict:
+    from web.paths import active_paths
     res = float(smap["res"])
     return {
         "arr": built[2],
-        "pgm_path": pgm_p if has_disk else smap.get("pgm_path", "/data/maps/map.pgm"),
+        "pgm_path": pgm_p if has_disk else smap.get("pgm_path", active_paths()["map_pgm"]),
         "occ": built[0], "free": built[1], "dist_map": dist_fn(built[0], res),
         "res": res, "ox": float(smap["ox"]), "oy": float(smap["oy"]), "h": h, "w": w,
     }

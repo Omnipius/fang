@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
 import os
+import sys
 
 from launch import LaunchDescription
 from launch.actions import ExecuteProcess
 from launch_ros.actions import Node
 
 from launch_geom import laser_tf_args, use_nav2_controller, write_runtime_nav2_params
+from web.paths import app_script_path
 
 
 def _env_enabled(name: str, default: bool = True) -> bool:
@@ -17,7 +19,7 @@ def _env_enabled(name: str, default: bool = True) -> bool:
 
 
 def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
-    params = write_runtime_nav2_params("/app/nav2_params.yaml")
+    params = write_runtime_nav2_params(app_script_path("nav2_params.yaml"))
     enable_ctrl = use_nav2_controller()
     managed_nodes = [
         "map_server",
@@ -63,4 +65,4 @@ def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
 
 
 def generate_launch_description():
-    return build_nav2_launch_description(["python3", "/app/neato_driver.py"])
+    return build_nav2_launch_description([sys.executable, app_script_path("neato_driver.py")])

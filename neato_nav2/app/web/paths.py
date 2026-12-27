@@ -61,8 +61,15 @@ def _copy_if_exists(src: str, dst: str) -> None:
 
 
 _MIRROR_SYNC_FILES = (
-    "map.pgm", "map.yaml", "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml",
+    "map.pgm", "map.yaml", "map.raw.pgm", "map_display.pgm",
+    "map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml",
+    "furniture_outlines.json", "sensor_features.json", "map_aux.npz",
+    "map.posegraph", "map.data",
+)
+_MIRROR_OPTIONAL_PRUNE = (
+    "map.raw.pgm", "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml",
     "map_ir.pgm", "map_ir.yaml", "furniture_outlines.json",
+    "sensor_features.json", "map_aux.npz",
 )
 
 
@@ -73,12 +80,20 @@ def _mirror_needs_sync(maps_dir: str, mirror_dir: str) -> str:
     return new_hash
 
 
+def _prune_stale_mirror_file(mirror_dir: str, maps_dir: str, name: str) -> None:
+    dst = os.path.join(maps_dir, name)
+    if not os.path.isfile(os.path.join(mirror_dir, name)) and os.path.isfile(dst):
+        os.remove(dst)
+
+
 def sync_floor_mirror_if_changed(maps_dir: str, floor_dir: str, mirror_dir: str) -> bool:
     """Sync custom map files placed in a floor's HA mirror directory when map hash changed."""
     if not _mirror_needs_sync(maps_dir, mirror_dir):
         return False
     for name in _MIRROR_SYNC_FILES:
         _copy_if_exists(os.path.join(mirror_dir, name), os.path.join(maps_dir, name))
+    for name in _MIRROR_OPTIONAL_PRUNE:
+        _prune_stale_mirror_file(mirror_dir, maps_dir, name)
     _copy_if_exists(os.path.join(mirror_dir, "dock_calibration.json"), os.path.join(floor_dir, "dock_calibration.json"))
     lp = os.path.join(maps_dir, "last_pose.json")
     if os.path.exists(lp):
@@ -233,7 +248,7 @@ def active_paths(data_dir: str = None) -> dict:
     return floor_paths(None, dd) if has_floors_index(dd) else legacy_paths(dd)
 
 
-def _copy_if_exists(src: str, dst: str) -> None:
+def _copy_if_missing(src: str, dst: str) -> None:
     if os.path.isfile(src) and not os.path.exists(dst):
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
         shutil.copy2(src, dst)
@@ -245,7 +260,7 @@ def _copy_dir_files(src_dir: str, dst_dir: str) -> None:
     os.makedirs(dst_dir, exist_ok=True)
     for name in os.listdir(src_dir):
         src = os.path.join(src_dir, name)
-        _copy_if_exists(src, os.path.join(dst_dir, name))
+        _copy_if_missing(src, os.path.join(dst_dir, name))
 
 
 def ensure_floors_migrated(data_dir: str = None) -> dict:

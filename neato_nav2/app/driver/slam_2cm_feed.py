@@ -141,9 +141,12 @@ def _deskew_for_driver(driver, ranges: list, vx: float, vth: float, scan_seq):
     lx_off, ly_off = driver._laser_offset() if hasattr(driver, "_laser_offset") else (-0.0929, -0.0007)
     td, cr = _extract_tilt_pair(driver, scan_seq)
     kin = getattr(driver, "kinematics", None) or {}
+    r_min = float(getattr(driver, "lds_min_range_m", 0.16))
+    raw_max = getattr(driver, "lds_max_range_m", None)
+    r_max = min(12.0, float(raw_max)) if raw_max is not None else 4.20
     lx_r, ly_r, _rs, _degs = deskew_scan_points(
         ranges, vx, vth, float(getattr(driver, "lds_hz", 5.0)), bool(kin.get("lds_is_cw", False)),
-        laser_x=lx_off, laser_y=ly_off, tilt_dropped=td,
+        laser_x=lx_off, laser_y=ly_off, tilt_dropped=td, min_range=r_min, max_range=r_max,
     )
     return lx_r, ly_r, lx_off, ly_off, td, cr
 

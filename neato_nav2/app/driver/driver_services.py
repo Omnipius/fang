@@ -347,12 +347,12 @@ class DriverServicesMixin:
         return res
 
     def srv_stop(self, req, res):
-        if maybe_backend_trigger(self, "stop", res):
-            return res
+        if maybe_backend_trigger(self, "stop", res): return res
         self.cancel_active_goal()
+        exp = getattr(self, "_explorer", None)
+        if exp is not None: exp.stop()
         self.busy_maneuver = None
-        if self.sock:
-            self._send_line("#STOP")
+        if self.sock: self._send_line("#STOP")
         self.vacuum_on = self.brush_on = self.side_brush_on = False
         res.success, res.message = True, "Stopped motors, vacuum, and brush"
         return res

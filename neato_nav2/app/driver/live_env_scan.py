@@ -493,7 +493,8 @@ class LiveEnvScanMixin:
             self._live_env_version = int(getattr(self, "_live_env_version", 0)) + 1
             self._live_plan_map_cache, self._live_plan_map_ver = None, -1
             self._remove_live_env_files()
-        static_yml = os.path.join(self._maps_base_dir(), "map.yaml") if hasattr(self, "_maps_base_dir") else "/data/maps/map.yaml"
+        from web.paths import active_paths
+        static_yml = os.path.join(self._maps_base_dir(), "map.yaml") if hasattr(self, "_maps_base_dir") else active_paths()["map_yaml"]
         if os.path.exists(static_yml):
             self._sync_nav2_live_map_async(static_yml, force=True)
         return {"success": True, "live_env_version": self._live_env_version}

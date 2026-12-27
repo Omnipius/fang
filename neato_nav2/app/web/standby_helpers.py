@@ -87,7 +87,7 @@ def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
 
 def _refresh_tcp_standby(mgr, now: float) -> None:
     from web.config import ROBOT_HOST, ROBOT_PORT, calibrate_battery_pct
-    from kinematics_calibrator_helpers import poll_charger_via_tcp
+    from web.mission_helpers_ops import poll_charger_via_tcp
     mgr._tcp_standby_ts = now
     kv = poll_charger_via_tcp(ROBOT_HOST, ROBOT_PORT) or {}
     _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), calibrate_battery_pct)

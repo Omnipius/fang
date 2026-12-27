@@ -141,8 +141,8 @@ def _default_runtime_params_path() -> str:
 def _active_map_paths_if_present(map_paths):
     if map_paths is not None:
         return map_paths
-    from web.paths import active_paths, has_floors_index
-    return active_paths() if has_floors_index() else None
+    from web.paths import active_paths
+    return active_paths()
 
 
 def write_runtime_nav2_params(

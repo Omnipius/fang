@@ -12,6 +12,7 @@ let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
+let startupLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
@@ -376,7 +377,11 @@ async function apiRequest(url, body = null, method = 'POST') {
   const resp = await fetch(url, buildFetchOptions(body, method));
   let data = null;
   try { data = await resp.json(); } catch { data = null; }
-  if (!resp.ok) throw new Error(extractResponseError(data, resp.status));
+  if (!resp.ok) {
+    const err = new Error(extractResponseError(data, resp.status));
+    err.status = resp.status;
+    throw err;
+  }
   setApiBanner('');
   return data || {};
 }
@@ -419,13 +424,14 @@ function setBtnDisabled(id, dis) {
 }
 function missionActionFlags(msState) {
   const status = st.status || {};
+  const active = msState === 'running' || msState === 'paused' || msState === 'recharging';
+  const stopping = msState === 'stopping';
+  const inMap = isMappingStackMode(st.stack_mode);
+  const docking = !!st.docking_active;
   return {
-    msState,
-    active: msState === 'running' || msState === 'paused' || msState === 'recharging',
-    stopping: msState === 'stopping',
-    inMap: isMappingStackMode(st.stack_mode),
+    msState, active, stopping, inMap, docking,
+    mapBlocked: active || stopping || inMap || docking,
     unmapped: meta?.has_real_map === false,
-    docking: !!st.docking_active,
     engaged: !!status.engaged,
     dockedEngaged: !!(status.engaged && status.ext_pwr),
     zoneCount: (zones.cleaning_zones || []).length,
@@ -433,12 +439,14 @@ function missionActionFlags(msState) {
 }
 function syncCleanButtons(f) {
   const blocked = f.active || f.stopping || f.inMap || f.unmapped;
-  setBtnDisabled('btn_clean_sel', blocked || selectedRooms.size === 0);
-  setBtnDisabled('btn_clean_all', blocked || f.zoneCount === 0);
+  setBtnDisabled('btn_clean_sel', blocked || !selectedRooms.size);
+  setBtnDisabled('btn_clean_all', blocked || !f.zoneCount);
   setBtnDisabled('btn_preview', f.unmapped || f.inMap);
   setBtnDisabled('btn_sim', f.unmapped || f.inMap);
-  setBtnDisabled('btn_quiet_remap', f.unmapped || f.active || f.inMap);
-  setBtnDisabled('rooms_select_all', f.zoneCount === 0);
+  setBtnDisabled('btn_quiet_remap', f.unmapped || f.mapBlocked);
+  setBtnDisabled('btn_map_home', f.mapBlocked);
+  setBtnDisabled('btn_onboard_map', f.mapBlocked);
+  setBtnDisabled('rooms_select_all', !f.zoneCount);
 }
 function syncNavControlButtons(f) {
   const pauseBtn = document.getElementById('btn_pause_resume');
@@ -456,7 +464,8 @@ function syncMissionButtons(msState) {
 }
 function syncCalibButtons(engaged) {
   ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach(id => {
-    setBtnDisabled(id, activeCalibFlag || engaged);
+    const noSideSensor = id === 'btn_cal_rw' && calibWallSensor === 'none';
+    setBtnDisabled(id, activeCalibFlag || engaged || noSideSensor);
   });
   setBtnDisabled('btn_calib_reset', activeCalibFlag);
   setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasCalibDraft);
@@ -540,7 +549,7 @@ async function loadMeta() {
   metaLoaded = true;
   S = computeScale(meta);
   syncCanvasDimensions();
-  setTimeout(recomputeZoomLayout, 50);
+  recomputeZoomLayout(true);
   renderOnboarding();
 }
 function scheduleNextPoll() {
@@ -550,29 +559,36 @@ function scheduleNextPoll() {
   pollTimer = setTimeout(poll, active ? 750 : 2500);
 }
 function closeMenus(exceptId = '') {
+  let closed = false;
   ['menu_mapping', 'menu_robot'].forEach((id) => {
     if (id === exceptId) return;
     const el = document.getElementById(id);
-    if (el) el.open = false;
+    if (el?.open) { el.open = false; closed = true; }
   });
+  return closed;
+}
+function makeFloorOption(fl, activeId) {
+  const opt = document.createElement('option');
+  opt.value = fl.id;
+  opt.textContent = fl.name || fl.id;
+  opt.selected = fl.id === activeId;
+  return opt;
+}
+function isMissingFloorsErr(e) {
+  return e?.status === 404 || String(e?.message || '').includes('404');
 }
 async function loadFloors() {
   const sel = document.getElementById('floor_select');
-  if (!sel) return;
+  if (!sel) { floorsLoaded = true; return; }
   try {
     const res = await apiRequest('api/floors', null, 'GET');
     const floors = Array.isArray(res.floors) ? res.floors : [];
     const activeId = res.active_floor || res.active_floor_id;
-    const opts = floors.map((fl) => {
-      const opt = document.createElement('option');
-      opt.value = fl.id;
-      opt.textContent = fl.name || fl.id;
-      opt.selected = fl.id === activeId;
-      return opt;
-    });
-    appendChildren(sel, opts);
+    appendChildren(sel, floors.map((fl) => makeFloorOption(fl, activeId)));
     floorsLoaded = true;
-  } catch { /* floor API optional in legacy test stubs */ }
+  } catch (e) {
+    if (isMissingFloorsErr(e)) floorsLoaded = true;
+  }
 }
 function resetFloorUiState() {
   accumulatedPath = [];
@@ -583,18 +599,28 @@ function resetFloorUiState() {
   lastCleanedVer = -1; cleanedImg = new Image();
   clearPreviewStats();
 }
-async function switchFloor(floorId) {
-  if (!floorId) return;
-  closeMenus();
-  const res = await callApi(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
-  if (!res || res.success === false) {
-    await loadFloors();
-    return;
-  }
+async function applyActivatedFloor(floorId, res) {
+  lastActiveFloor = String(res.active_floor || floorId);
   resetFloorUiState();
   await loadMeta();
   await refreshZones();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
+}
+async function switchFloor(floorId) {
+  if (!floorId || floorSwitchInFlight) return;
+  closeMenus();
+  floorSwitchInFlight = true;
+  try {
+    const res = await apiRequest(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
+    if (res?.success === false) { setFoot(res.message || 'Floor switch failed.'); await loadFloors(); return; }
+    await applyActivatedFloor(floorId, res || {});
+  } catch (e) {
+    setFoot(`Floor switch failed: ${e.message || e}`);
+    await loadFloors();
+  } finally {
+    floorSwitchInFlight = false;
+    void poll();
+  }
 }
 async function createFloor() {
   closeMenus();
@@ -687,12 +713,16 @@ function syncCleanedFromState(m) {
   cleanedLoadSeq++;
   cleanedImg = new Image();
 }
+function appendPathPoints(pts) {
+  for (let i = 0; i < pts.length; i++) accumulatedPath.push(pts[i]);
+}
 function applyPathDelta(m, resetDue) {
   if (resetDue && m.actual_path_offset > 0) {
     accumulatedPath = [];
     return true;
   }
-  if (m.actual_path_offset === accumulatedPath.length) accumulatedPath.push(...m.actual_path);
+  if (m.actual_path_offset === 0) accumulatedPath = m.actual_path.slice();
+  else if (m.actual_path_offset === accumulatedPath.length) appendPathPoints(m.actual_path);
   else accumulatedPath = m.actual_path.slice();
   m.actual_path = accumulatedPath;
   return false;
@@ -750,8 +780,12 @@ async function ensureStartupLoaded() {
   try {
     if (!metaLoaded) await loadMeta();
     if (!zonesLoaded) await refreshZones();
-    if (!floorsLoaded) await loadFloors();
-  } catch { /* will retry on next poll or Retry click */ }
+    startupLoadError = '';
+  } catch (e) {
+    startupLoadError = `Startup load error: ${e.message || e}`;
+    setApiBanner(startupLoadError);
+  }
+  if (!floorsLoaded) await loadFloors();
 }
 async function fetchMissionState() {
   const qs = accumulatedPath.length > 0 ? `?since_path_idx=${accumulatedPath.length}` : '';
@@ -785,9 +819,13 @@ function applyPolledUiState(m, s) {
   syncButtonStates();
   draw();
 }
+function startupDataReady() {
+  return metaLoaded && zonesLoaded && floorsLoaded;
+}
 async function fetchAndApplyState() {
-  if (!metaLoaded || !zonesLoaded || !floorsLoaded) await ensureStartupLoaded();
+  if (!startupDataReady()) await ensureStartupLoaded();
   await fetchMissionState();
+  if (startupLoadError) setApiBanner(startupLoadError);
   await syncZonesVersionFromPoll();
   await syncActiveFloorFromPoll();
   const m = st.mission || {}, s = st.status || {};
@@ -798,7 +836,7 @@ async function fetchAndApplyState() {
   applyPolledUiState(m, s);
 }
 async function poll() {
-  if (pollInFlight) return;
+  if (pollInFlight || floorSwitchInFlight) return;
   pollInFlight = true;
   try {
     await fetchAndApplyState();
@@ -837,8 +875,9 @@ async function pauseOrResumeClean() {
   await withBusy('btn_pause_resume', () => callApi(isPaused ? 'api/resume' : 'api/pause', {}));
 }
 async function stopClean() {
-  setFoot('Stopping cleaning mission...');
-  await withBusy('btn_stop_clean', () => callApi('api/stop', {}));
+  const inMap = isMappingStackMode(st.stack_mode);
+  setFoot(inMap ? 'Stopping mapping run...' : 'Stopping cleaning mission...');
+  await withBusy('btn_stop_clean', () => callApi(inMap ? 'api/mapping/stop' : 'api/stop', {}));
 }
 async function returnToDock() {
   setFoot('Returning to dock...');
@@ -1284,6 +1323,8 @@ function makeRoomRow(z, color) {
   lbl.appendChild(cb); lbl.appendChild(dot);
   lbl.appendChild(document.createTextNode(z.area_m2 ? `${z.name} (${z.area_m2}m\u00b2)` : z.name));
   const btn = document.createElement('button'); btn.className = 'sm'; btn.textContent = 'Rename';
+  btn.setAttribute('aria-label', `Rename ${z.name}`);
+  btn.setAttribute('data-focus-key', `room:${z.id}:rename`);
   btn.onclick = () => renameRoom(z.id, z.name);
   d.appendChild(lbl); d.appendChild(btn);
   return d;
@@ -1295,6 +1336,7 @@ function makeDividerRow(dv, idx) {
   sp.textContent = dividerLabel(dv, idx);
   const btn = document.createElement('button'); btn.className = 'danger sm'; btn.textContent = 'X';
   btn.setAttribute('aria-label', `Delete divider ${sp.textContent}`);
+  btn.setAttribute('data-focus-key', `divider:${dv.id}:del`);
   btn.onclick = () => delDivider(dv.id);
   d.appendChild(sp); d.appendChild(btn);
   return d;
@@ -1313,12 +1355,15 @@ function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   const nm = document.createElement('span'); nm.style.flex = '1'; nm.textContent = label;
   const rbtn = document.createElement('button'); rbtn.className = 'sm'; rbtn.textContent = 'Rename';
   rbtn.setAttribute('aria-label', `Rename ${label}`);
+  rbtn.setAttribute('data-focus-key', `${kind}:${item.id}:rename`);
   rbtn.onclick = () => renameToggleZone(kind, item, fallbackName);
   const tbtn = document.createElement('button'); tbtn.className = on ? 'ok sm' : 'sm'; tbtn.textContent = on ? 'ON' : 'OFF';
   tbtn.setAttribute('aria-label', `${on ? 'Disable' : 'Enable'} ${label}`);
+  tbtn.setAttribute('data-focus-key', `${kind}:${item.id}:toggle`);
   tbtn.onclick = () => onToggle(item.id);
   const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = 'X';
   dbtn.setAttribute('aria-label', `Delete ${label}`);
+  dbtn.setAttribute('data-focus-key', `${kind}:${item.id}:del`);
   dbtn.onclick = () => onDel(item.id);
   d.appendChild(nm); d.appendChild(rbtn); d.appendChild(tbtn); d.appendChild(dbtn);
   return d;
@@ -1334,10 +1379,16 @@ function renderToggleZoneList(listId, items, fallbackName, kind, onToggle, onDel
   const rows = items.length ? items.map(item => makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel)) : [makeEmptyHint(`No ${fallbackName.toLowerCase()} zones`)];
   appendChildren(el, rows);
 }
+function findByFocusKey(key) {
+  if (typeof document.querySelectorAll === 'function') {
+    return Array.from(document.querySelectorAll('[data-focus-key]')).find(e => e.getAttribute?.('data-focus-key') === key) || null;
+  }
+  const safe = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') ? CSS.escape(key) : key.replace(/["\\]/g, '\\$&');
+  return typeof document.querySelector === 'function' ? document.querySelector(`[data-focus-key="${safe}"]`) : null;
+}
 function restoreFocusedKey(key) {
-  if (!key || typeof document.querySelector !== 'function') return;
-  const el = document.querySelector(`[data-focus-key="${key}"]`);
-  el?.focus?.();
+  if (!key) return;
+  findByFocusKey(key)?.focus?.();
 }
 function updateListCounts(roomList, divList, koList, boList) {
   document.getElementById('rooms_cnt').innerText = roomList.length;
@@ -1388,9 +1439,12 @@ const MISSION_STATUS_BADGES = {
   running: ['Cleaning', 'ok'],
   paused: ['Paused', 'warn'],
 };
+function isFaultBadge(ms, err) {
+  return Boolean(err || ms === 'fault' || ms === 'error');
+}
 function formatHeaderStatus(s, err) {
   const ms = st.mission?.state;
-  if (err) return ['Fault', 'warn'];
+  if (isFaultBadge(ms, err)) return ['Fault', 'warn'];
   if (isMappingStackMode(st.stack_mode)) return ['Mapping', 'ok'];
   if (st.docking_active) return ['Docking', 'ok'];
   if (MISSION_STATUS_BADGES[ms]) return MISSION_STATUS_BADGES[ms];
@@ -1560,7 +1614,8 @@ function roomLabelXY(z) {
 }
 function drawOneRoomZone(z, col) {
   const sel = selectedRooms.has(z.id);
-  drawPoly(z.polygon, sel ? col + '55' : col + '22', sel ? '#ffffff' : col, sel ? [] : [4, 4]);
+  if (sel) drawPoly(z.polygon, col + '55', 'rgba(15,23,42,0.85)', [], 4.5);
+  drawPoly(z.polygon, sel ? null : col + '22', sel ? '#ffffff' : col, sel ? [] : [4, 4]);
   const [lx, ly] = roomLabelXY(z);
   const [tx, ty] = worldToCanvas(lx, ly);
   drawUprightText(tx, ty, () => {
@@ -1625,10 +1680,10 @@ function toggleZoneVisualStyle(on, isBo, hl) {
 }
 function drawToggleZoneItem(z, kind) {
   const on = z.enabled !== false, isBo = kind === 'brush_off', hl = isHighlighted(kind, z.id);
-  const st = toggleZoneVisualStyle(on, isBo, hl);
-  if (hl) drawPoly(z.polygon, st.fill, 'rgba(15,23,42,0.85)', [], 5.5);
-  drawPoly(z.polygon, hl ? null : st.fill, st.stroke, st.dash, hl ? 3.5 : 2);
-  drawPolyLabel(z.polygon, z.name, st.lbl);
+  const style = toggleZoneVisualStyle(on, isBo, hl);
+  if (hl) drawPoly(z.polygon, style.fill, 'rgba(15,23,42,0.85)', [], 5.5);
+  drawPoly(z.polygon, hl ? null : style.fill, style.stroke, style.dash, hl ? 3.5 : 2);
+  drawPolyLabel(z.polygon, z.name, style.lbl);
 }
 function drawZoneOverlays() {
   const usedCols = new Set();
@@ -1689,39 +1744,34 @@ function drawRouteLayers(s, m) {
   for (let i = 1; i < m.actual_path.length; i++) drawActualSeg(m.actual_path[i - 1], m.actual_path[i]);
   ctx.restore();
 }
+function strokeCasedPath(pts, dash, lw, color) {
+  tracePathPts(pts, p => worldToCanvas(p[0], p[1]), false);
+  ctx.setLineDash([]); ctx.strokeStyle = 'rgba(15,23,42,0.75)'; ctx.lineWidth = lw + 2; ctx.stroke();
+  tracePathPts(pts, p => worldToCanvas(p[0], p[1]), false);
+  ctx.setLineDash(dash); ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.stroke();
+}
 function drawDividerDraft() {
   ctx.save();
-  if (polyPts.length >= 2) {
-    tracePathPts(polyPts, p => worldToCanvas(p[0], p[1]), false);
-    ctx.setLineDash([6, 4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5; ctx.stroke();
-  }
-  if (hoverWorld) {
-    const [lx, ly] = worldToCanvas(polyPts[polyPts.length - 1][0], polyPts[polyPts.length - 1][1]);
-    const [hx, hy] = worldToCanvas(hoverWorld[0], hoverWorld[1]);
-    ctx.setLineDash([5, 4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5;
-    ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(hx, hy); ctx.stroke();
-  }
+  if (polyPts.length >= 2) strokeCasedPath(polyPts, [6, 4], 2.5, '#facc15');
+  if (hoverWorld) strokeCasedPath([polyPts[polyPts.length - 1], hoverWorld], [5, 4], 2.5, '#facc15');
   ctx.setLineDash([]); ctx.fillStyle = '#facc15';
   polyPts.forEach(pt => drawDotAtWorld(pt, 5));
   ctx.restore();
 }
 function drawPolyHover(strokeCol, dash) {
   if (!hoverWorld || (mode !== 'draw_ko' && mode !== 'draw_bo')) return;
-  const [hx, hy] = worldToCanvas(hoverWorld[0], hoverWorld[1]);
-  const [lx, ly] = worldToCanvas(polyPts[polyPts.length - 1][0], polyPts[polyPts.length - 1][1]);
-  ctx.setLineDash(dash); ctx.strokeStyle = strokeCol; ctx.lineWidth = 1.8;
-  ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(hx, hy); ctx.stroke();
+  strokeCasedPath([polyPts[polyPts.length - 1], hoverWorld], dash, 1.8, strokeCol);
   if (polyPts.length < 2) return;
-  const [fx, fy] = worldToCanvas(polyPts[0][0], polyPts[0][1]);
   ctx.globalAlpha = 0.55;
-  ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(fx, fy); ctx.stroke();
+  strokeCasedPath([hoverWorld, polyPts[0]], dash, 1.8, strokeCol);
 }
 function drawPolyDraft() {
   const isBo = mode === 'draw_bo';
   const strokeCol = isBo ? '#f59e0b' : '#38bdf8';
   const fillCol = isBo ? 'rgba(245,158,11,0.22)' : 'rgba(56,189,248,0.2)';
   const dash = isBo ? [4, 3] : [3, 3];
-  drawPoly(polyPts, fillCol, strokeCol, dash);
+  drawPoly(polyPts, fillCol, 'rgba(15,23,42,0.75)', [], 4);
+  drawPoly(polyPts, null, strokeCol, dash, 2);
   ctx.save(); ctx.fillStyle = strokeCol;
   polyPts.forEach(pt => drawDotAtWorld(pt, 5));
   drawPolyHover(strokeCol, dash);
@@ -1921,6 +1971,7 @@ const CALIB_WALL_COPY = {
 };
 function updateCalibWallCopy(k) {
   const ws = String(k?.wall_sensor || meta?.wall_sensor || 'right').toLowerCase();
+  calibWallSensor = ws;
   const [title, desc, btnLabel] = CALIB_WALL_COPY[ws] || CALIB_WALL_COPY.right;
   const t = document.getElementById('cal_rw_title');
   const d = document.getElementById('cal_rw_desc');
@@ -1981,12 +2032,16 @@ function setCalibStatusText(msg, isErr = false) {
   const stEl = document.getElementById('calib_status');
   if (!stEl) return;
   stEl.innerText = msg;
-  if (isErr) stEl.style.color = 'var(--calib-err)';
+  stEl.style.color = isErr ? 'var(--calib-err)' : 'var(--calib-ok)';
 }
 async function runCalibAction(btnId, url, body = {}, okMsg = '') {
   await withBusy(btnId, async () => {
     try {
-      await apiRequest(url, body);
+      const res = await apiRequest(url, body);
+      if (res?.success === false) {
+        setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
+        return;
+      }
       if (okMsg) setCalibStatusText(okMsg);
       await refreshCalib();
     } catch (e) {
@@ -2075,12 +2130,18 @@ function bindUiEvents() {
   clicks.forEach(([id, fn]) => bindClick(id, fn));
   bindControlInputs();
 }
+function isInteractiveRole(target) {
+  if (!target) return false;
+  if (target.getAttribute?.('role') === 'button') return true;
+  return typeof target.closest === 'function' && !!target.closest('[role="button"]');
+}
 function isInteractiveTarget(target) {
   const tag = String(target?.tagName || '').toUpperCase();
+  if (isInteractiveRole(target)) return true;
   return tag === 'BUTTON' || tag === 'SUMMARY' || tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'A';
 }
 function handleEscapeKey() {
-  closeMenus();
+  if (closeMenus()) return;
   if (mode !== 'select' && mode !== 'nav') { setMode('select'); return; }
   if (mode === 'select' && highlightedItem) { highlightedItem = null; renderLists(); draw(); }
 }

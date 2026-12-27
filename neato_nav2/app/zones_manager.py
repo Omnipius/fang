@@ -248,42 +248,52 @@ class ZonesManager:
     def _migrate_legacy_dividers(self, main_free: np.ndarray, meta: dict):
         migrate_legacy_dividers(self.data, main_free, meta, _slugify)
 
-    def recompute_rooms(self, meta: dict, map_pgm: str = "/data/maps/map.pgm") -> list:
+    @staticmethod
+    def _default_map_pgm(map_pgm: str = None) -> str:
+        if map_pgm:
+            return map_pgm
+        from web.paths import active_paths
+        return active_paths()["map_pgm"]
+
+    def recompute_rooms(self, meta: dict, map_pgm: str = None) -> list:
         """Partition the cleanable floor mask along wall-to-wall dividers into wall-hugging rooms."""
+        mp = self._default_map_pgm(map_pgm)
         with self.lock:
-            new_zones = partition_rooms_data(self.data, meta, map_pgm, _slugify, self._unique_id)
+            new_zones = partition_rooms_data(self.data, meta, mp, _slugify, self._unique_id)
             if new_zones:
                 self._save_locked()
             return copy.deepcopy(new_zones)
 
-    def add_divider(self, points: list, meta: dict, map_pgm: str = "/data/maps/map.pgm") -> dict:
-        pts = self._clean_divider_points(points)
+    def add_divider(self, points: list, meta: dict, map_pgm: str = None) -> dict:
+        pts, mp = self._clean_divider_points(points), self._default_map_pgm(map_pgm)
         with self.lock:
             divs = self.data.setdefault("room_dividers", [])
-            pts = snap_divider_endpoints_to_walls(pts, divs, meta, map_pgm)
+            pts = snap_divider_endpoints_to_walls(pts, divs, meta, mp)
             did = self._unique_id("div", {d["id"] for d in divs})
             created = {"id": did, "points": pts}
             divs.append(created)
-            zones = self.recompute_rooms(meta, map_pgm)
+            zones = self.recompute_rooms(meta, mp)
             self._save_locked()
             return {"divider": copy.deepcopy(created), "cleaning_zones": zones}
 
-    def delete_divider(self, div_id: str, meta: dict, map_pgm: str = "/data/maps/map.pgm") -> tuple:
+    def delete_divider(self, div_id: str, meta: dict, map_pgm: str = None) -> tuple:
+        mp = self._default_map_pgm(map_pgm)
         with self.lock:
             divs = self.data.setdefault("room_dividers", [])
             before = len(divs)
             self.data["room_dividers"] = [d for d in divs if d["id"] != div_id]
             if len(self.data["room_dividers"]) == before:
                 return False, copy.deepcopy(self.data.get("cleaning_zones", []))
-            zones = self.recompute_rooms(meta, map_pgm)
+            zones = self.recompute_rooms(meta, mp)
             self._save_locked()
             return True, zones
 
-    def clear_dividers(self, meta: dict, map_pgm: str = "/data/maps/map.pgm") -> list:
+    def clear_dividers(self, meta: dict, map_pgm: str = None) -> list:
+        mp = self._default_map_pgm(map_pgm)
         with self.lock:
             self.data["room_dividers"] = []
             self.data["room_labels"] = []
-            zones = self.recompute_rooms(meta, map_pgm)
+            zones = self.recompute_rooms(meta, mp)
             self._save_locked()
             return zones
 
@@ -349,13 +359,17 @@ class ZonesManager:
         draw.polygon(pts, fill=0, outline=0)
         return 1
 
-    def compile_keepout_mask(
-        self,
-        meta: dict,
-        pgm_path: str = "/data/maps/keepout_mask.pgm",
-        yaml_path: str = "/data/maps/keepout_mask.yaml",
-    ) -> dict:
+    @staticmethod
+    def _resolve_keepout_paths(pgm_path: str = None, yaml_path: str = None) -> tuple:
+        if pgm_path is not None and yaml_path is not None:
+            return pgm_path, yaml_path
+        from web.paths import active_paths
+        ap = active_paths()
+        return pgm_path or ap["keepout_pgm"], yaml_path or ap["keepout_yaml"]
+
+    def compile_keepout_mask(self, meta: dict, pgm_path: str = None, yaml_path: str = None) -> dict:
         """Rasterize enabled keep-out polygons into a trinary Nav2 KeepoutFilter PGM/YAML."""
+        pgm_path, yaml_path = self._resolve_keepout_paths(pgm_path, yaml_path)
         with self.lock:
             w, h, res = int(meta["width"]), int(meta["height"]), float(meta["resolution"])
             ox, oy = float(meta["origin"][0]), float(meta["origin"][1])

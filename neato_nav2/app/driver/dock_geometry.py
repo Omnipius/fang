@@ -326,9 +326,9 @@ def _fit_one_side_dock_wall(pts: list):
     return None if fit2 is None else _side_wall_fit_ok(fit2[0], fit2[1], inliers)
 
 
-def estimate_side_dock_wall(ranges: list):
-    right_fit = _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(230, 320)))
-    left_fit = _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(40, 130)))
+def estimate_side_dock_wall(ranges: list, lds_min_m: float = 0.16):
+    right_fit = _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(230, 320), lds_min_m=lds_min_m))
+    left_fit = _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(40, 130), lds_min_m=lds_min_m))
     if right_fit is None:
         return (left_fit[0], left_fit[1], "left") if left_fit is not None else None
     if left_fit is None:

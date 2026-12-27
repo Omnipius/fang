@@ -976,3 +976,55 @@ test('bidirectional divider/zone highlight, room .selected, Escape/prune/reset c
   assert.match(css, /\.item\.highlighted\{/);
   assert.match(css, /\.item\.selectable\{/);
 });
+
+test('Wave J UI fixes: role=button Enter guard, mapping Stop, startup banner, large path delta, Escape menu, calib failure, fault priority', async () => {
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/meta')) return { ok: false, status: 503, json: async () => ({ error: 'Meta down' }) };
+    if (url.includes('api/floors')) return { ok: false, status: 404, json: async () => ({ error: 'Not found' }) };
+    if (url.includes('api/state')) return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false }, stack_mode: 'standby' }) };
+    if (url.includes('api/calibration/step')) return { ok: true, status: 200, json: async () => ({ success: false, error: 'Sensor missing' }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, fetches } = ctx;
+  // 1. Startup api/meta 503 stays visible even after api/state 200; 404 api/floors stops retrying
+  await sandbox.fetchAndApplyState();
+  assert.equal(getEl('api_banner').hidden, false);
+  assert.equal(vm.runInContext('floorsLoaded', sandbox), true);
+  // 2. Enter on role="button" row must NOT auto-submit active divider draft
+  sandbox.setMode('draw_divider');
+  vm.runInContext('polyPts = [[0,0],[1,1]];', sandbox);
+  fetches.length = 0;
+  sandbox.handleKeydown({ key: 'Enter', target: { tagName: 'DIV', getAttribute: (k) => (k === 'role' ? 'button' : null) }, preventDefault() {} });
+  assert.equal(fetches.length, 0);
+  // 3. Escape with open popover menu closes menu without wiping polyPts
+  getEl('menu_robot').open = true;
+  sandbox.handleKeydown({ key: 'Escape', target: { tagName: 'DIV' }, preventDefault() {} });
+  assert.equal(getEl('menu_robot').open, false);
+  assert.equal(vm.runInContext('mode', sandbox), 'draw_divider');
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 2);
+  // 4. Stop routes to api/mapping/stop during mapping stack mode
+  vm.runInContext(`st = { stack_mode: 'mapping', mission: { state: 'idle' }, status: { engaged: true } };`, sandbox);
+  fetches.length = 0;
+  await sandbox.stopClean();
+  assert.ok(fetches.some((f) => f.url.includes('api/mapping/stop')));
+  // 5. Large offset=0 full path does not throw RangeError
+  const big = new Array(200000).fill([1, 2, 1]);
+  vm.runInContext('accumulatedPath = [];', sandbox);
+  sandbox.applyPathDelta({ actual_path_offset: 0, actual_path: big }, false);
+  assert.equal(vm.runInContext('accumulatedPath.length', sandbox), 200000);
+  // 6. formatHeaderStatus prioritizes Fault over Docking
+  vm.runInContext(`st = { docking_active: true, mission: { state: 'fault' }, status: { engaged: true } };`, sandbox);
+  assert.equal(sandbox.formatHeaderStatus({ engaged: true }, null)[0], 'Fault');
+  // 7. syncCleanButtons disables btn_map_home during active clean
+  vm.runInContext(`st = { stack_mode: 'standby', status: { engaged: true }, mission: { state: 'running' } };`, sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_map_home').disabled, true);
+  // 8. runCalibAction surfaces HTTP 200 success:false and disables btn_cal_rw for wall_sensor='none'
+  await sandbox.runCalibStep('right_wall');
+  assert.match(getEl('calib_status').innerText, /Sensor missing/);
+  sandbox.updateCalibWallCopy({ wall_sensor: 'none' });
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_cal_rw').disabled, true);
+  // 9. restoreFocusedKey handles quotes without throwing
+  assert.doesNotThrow(() => sandbox.restoreFocusedKey('ko:a"b\\c'));
+});

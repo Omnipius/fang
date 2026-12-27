@@ -135,9 +135,9 @@ def _match_sibling_entity(domain: str, suffix: str) -> str:
 
 def _fallback_entity_id(domain: str, suffix: str) -> str:
     pfx = _bridge_entity_prefix()
-    if BRIDGE_SWITCH and not pfx:
+    if not pfx:
         return ""
-    return f"{domain}.{pfx or 'neato_vacuum'}_{suffix}"
+    return f"{domain}.{pfx}_{suffix}"
 
 
 def _ha_entity_for(domain: str, suffix: str, env_override: str = "") -> str:
@@ -155,7 +155,7 @@ def _ha_button_for(suffix: str) -> str:
 
 def _ha_press_button(entity_id: str) -> bool:
     """Press a Home Assistant button entity via Supervisor REST API."""
-    if not SUPERVISOR_TOKEN:
+    if not (SUPERVISOR_TOKEN and entity_id):
         return False
     try:
         status, _raw = supervisor_request("POST", "/core/api/services/button/press", SUPERVISOR_TOKEN, {"entity_id": entity_id}, timeout=5.0)

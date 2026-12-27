@@ -150,7 +150,7 @@ def _handle_post(node, path: str, body: dict):
         "/internal/initialpose": lambda: node.publish_initial_pose(float(body.get("x", 0.0)), float(body.get("y", 0.0)), float(body.get("yaw", 0.0))),
         "/internal/relocalize": lambda: node._auto_relocalize_if_drifted(force_global=bool(body.get("force_global", False))),
         "/internal/uart_recover": lambda: _uart_recover_resp(node),
-        "/internal/reload_keepout": lambda: node.reload_keepout_mask(body.get("yaml_path", "/data/maps/keepout_mask.yaml")),
+        "/internal/reload_keepout": lambda: node.reload_keepout_mask(body.get("yaml_path")),
         "/internal/profile": lambda: node.set_motion_profile(body.get("profile", "transit")),
         "/internal/corner_creep": lambda: node.execute_corner_creep(target_gap_m=float(body.get("target_gap_m", 0.012)), max_creep_m=float(body.get("max_creep_m", 0.095))),
         "/internal/move": lambda: node.execute_move_primitive(float(body.get("dist_m", 0.0)), float(body.get("speed_mps", 0.06)), stop_on_ir_falloff=bool(body.get("stop_on_ir_falloff", False)), stop_on_obstacle=bool(body.get("stop_on_obstacle", False))),

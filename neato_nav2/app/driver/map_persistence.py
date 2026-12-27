@@ -113,6 +113,7 @@ def load_dock_calibration(cal_path: str = None) -> dict:
 
 
 def _atomic_write_json(path: str, payload: dict):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:

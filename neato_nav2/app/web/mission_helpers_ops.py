@@ -258,11 +258,19 @@ def _ha_recharge_reading(runner, parse_float, norm_state, valid_fuel, ha_entity_
     return raw_fuel, charger_ma, chg_s
 
 
+def _has_ha_fuel_target(os_mod) -> bool:
+    from web.config import BRIDGE_SWITCH
+    from web.standby_helpers import fuel_entity_override_key
+    return bool(BRIDGE_SWITCH or str(os_mod.environ.get(fuel_entity_override_key()) or "").strip())
+
+
 def _should_poll_tcp(runner, os_mod) -> bool:
     mgr = getattr(runner, "mgr", None)
-    if mgr is None or str(os_mod.environ.get("SUPERVISOR_TOKEN") or "").strip():
+    if mgr is None or not _robot_host_port(mgr)[0]:
         return False
-    return bool(_robot_host_port(mgr)[0])
+    if not str(os_mod.environ.get("SUPERVISOR_TOKEN") or "").strip():
+        return True
+    return not _has_ha_fuel_target(os_mod)
 
 
 def poll_recharge_reading(runner, os_mod, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button):

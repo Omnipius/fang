@@ -137,12 +137,14 @@ inline float eval_arc_clearance(
     }
   }
   bool full_ring = (fabsf(w) > 0.05f || v < 0.0f);
-  float max_reach = fabsf(v) * look_s + 0.42f;
+  float r_min_m = lds_min_mm * 0.001f;
+  float body_r = fmaxf(d_rear_r, hypotf(d_front_x, d_half_w));
+  float max_reach = fabsf(v) * look_s + fmaxf(0.42f, body_r + 0.15f);
   float max_reach2 = max_reach * max_reach;
   for (int b = 0; b < 72; ++b) {
     if (!full_ring && b > 15 && b < 57) continue;
     float r = lds_ring[b];
-    if (r >= 1.25f || r < 0.15f) continue;
+    if (r >= 1.25f || r < r_min_m) continue;
     float px = lds_ring_px[b];
     float py = lds_ring_py[b];
     if (px * px + py * py > max_reach2) continue;

@@ -51,13 +51,20 @@ def _strip_yaml_comment(raw_val: str) -> str:
     return raw_val.split("#", 1)[0].strip()
 
 
+def _invoke_yaml_handler(handler, meta: dict, raw_val: str) -> None:
+    try:
+        handler(meta, _strip_yaml_comment(raw_val))
+    except (ValueError, TypeError):
+        return
+
+
 def _apply_line(meta: dict, line: str) -> None:
     if ":" not in line or line.lstrip().startswith("#"):
         return
     key, raw_val = (p.strip() for p in line.split(":", 1))
     handler = _LINE_HANDLERS.get(key)
     if handler is not None:
-        handler(meta, _strip_yaml_comment(raw_val))
+        _invoke_yaml_handler(handler, meta, raw_val)
 
 
 def parse_map_yaml(yaml_path: str) -> dict:
@@ -181,6 +188,12 @@ def _meta_needs_normalize(meta: dict) -> bool:
     return not (_is_standard_trinary(meta) and abs(float(meta.get("origin_yaw", 0.0))) <= 1e-4)
 
 
+def _remove_stale_display_pgm(pgm_path: str) -> None:
+    disp_path = os.path.join(os.path.dirname(pgm_path) or ".", "map_display.pgm")
+    if os.path.isfile(disp_path):
+        os.remove(disp_path)
+
+
 def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
     """Bake non-zero origin yaw, negate, or custom thresholds into canonical trinary PGM/YAML."""
     if not _map_files_exist(pgm_path, yaml_path):
@@ -193,4 +206,5 @@ def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
     if abs(float(meta.get("origin_yaw", 0.0))) > 1e-4:
         tri, ox, oy = _rotate_trinary_grid(tri, meta)
     _write_canonical_map(pgm_path, yaml_path, tri, meta, ox, oy)
+    _remove_stale_display_pgm(pgm_path)
     return True

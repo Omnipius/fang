@@ -236,8 +236,10 @@ class StandardRos2Backend(RobotBackend):
         status = getattr(msg, "power_supply_status", 0)
         if status in (1, 4):
             d.ext_pwr = 1
+            d.charging_active = (status == 1)
         elif status in (2, 3):
             d.ext_pwr = 0
+            d.charging_active = False
 
     def _publish_resampled_scan(self, src_msg, ranges: list, r_min: float, r_max: float) -> None:
         pub = getattr(self.driver, "pub_scan", None)

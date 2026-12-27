@@ -160,7 +160,9 @@ class DockingAndBatteryTests(unittest.TestCase):
             mission_helpers._ha_press_button = lambda eid: None
             mission_helpers.time.monotonic = lambda: _fake_mono_tick(fake_t)
             try:
-                with patch.object(battery_cal, "BATT_PROFILE", "neato_d3_liion_degraded"):
+                from web import config as web_cfg
+                with patch.object(battery_cal, "BATT_PROFILE", "neato_d3_liion_degraded"), \
+                     patch.object(web_cfg, "BRIDGE_SWITCH", "switch.neato_vacuum_nav2_bridge"):
                     self.assertTrue(runner._recharge_and_resume("test_reason"))
             finally:
                 mission_helpers._ha_get_state, mission_helpers._ha_press_button, mission_helpers.time.monotonic = orig_get, orig_btn, orig_mono

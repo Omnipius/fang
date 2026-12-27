@@ -50,7 +50,7 @@ class WaveIFirmwareTests(unittest.TestCase):
         self.assertIn("d_half_w = clampf(v, 0.12f, 0.40f);", src)
         self.assertIn("corner_r = clampf(v, 0.0f, 0.40f);", src)
         self.assertIn("if (side_brush_rpm > 0) cap_side_brush = true;", src)
-        self.assertIn("if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_rpm < 100)", src)
+        self.assertIn("if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_stalled)", src)
 
 
 class WaveIPortabilityTests(unittest.TestCase):

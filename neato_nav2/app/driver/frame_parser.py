@@ -340,7 +340,7 @@ class FrameParserMixin(FrameEventsMixin):
         self._reset_frozen_scan(sig, scan_odom)
         dt = self._record_scan_rate(now_m)
         lx_off, ly_off = self._laser_offset()
-        ranges, tilt_dropped, clear_reach, dropped_cnt = filter_scan_by_tilt(raw_ranges, scan_pitch, scan_roll, lx_off=lx_off, ly_off=ly_off)
+        ranges, tilt_dropped, clear_reach, dropped_cnt = filter_scan_by_tilt(raw_ranges, scan_pitch, scan_roll, lx_off=lx_off, ly_off=ly_off, r_min=r_min, r_max=r_max)
         self._log_tilt_filtered(scan_pitch, scan_roll, dropped_cnt, valid, now_m)
         self.valid_rays, self.last_ranges = self._count_finite_ranges(ranges), ranges
         self._sync_init_amcl_if_needed()

@@ -103,7 +103,7 @@ class ClearErrorTests(unittest.TestCase):
         with patch.object(web_config, "BRIDGE_SWITCH", "switch.slugo_bot_nav2_bridge"):
             self.assertEqual(web_config._ha_button_for("update_status"), "button.slugo_bot_update_status")
         with patch.object(web_config, "BRIDGE_SWITCH", ""):
-            self.assertEqual(web_config._ha_button_for("clear_errors"), "button.neato_vacuum_clear_errors")
+            self.assertEqual(web_config._ha_button_for("clear_errors"), "")
 
     def test_driver_clear_robot_error_connected_and_disconnected(self):
         drv = _FakeDriver(sock=object())
