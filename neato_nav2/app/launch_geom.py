@@ -80,9 +80,36 @@ def _replace_yaml_scalar(text: str, key: str, value_str: str) -> str:
     return pat.sub(lambda m: f"{m.group(1)}{value_str}", text)
 
 
+def _sec_header_match(ln: str, section: str) -> bool:
+    return bool(re.match(rf"^{re.escape(section)}:\s*(?:#.*)?$", ln))
+
+
+def _is_top_level_key_line(ln: str) -> bool:
+    return bool(ln.strip()) and not ln[0].isspace() and not ln.lstrip().startswith("#")
+
+
+def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
+    m = re.match(r"^(\s*yaml_filename:\s*)([^\r\n]*)", lines[i])
+    if not m:
+        return False
+    lines[i] = f"{m.group(1)}{escaped}{lines[i][len(lines[i].rstrip('\r\n')):]}"
+    return True
+
+
+def _replace_in_section(lines: list, start: int, escaped: str) -> None:
+    i = start
+    while i < len(lines) and not _is_top_level_key_line(lines[i]):
+        if _replace_yaml_fn_line(lines, i, escaped):
+            return
+        i += 1
+
+
 def _replace_section_yaml_filename(text: str, section: str, yaml_path: str) -> str:
-    pat = re.compile(rf"(^{re.escape(section)}:.*?^\s*yaml_filename:\s*)([^\n]*)", re.MULTILINE | re.DOTALL)
-    return pat.sub(lambda m: f'{m.group(1)}"{yaml_path}"', text, count=1)
+    lines = text.splitlines(keepends=True)
+    idx = next((i for i, ln in enumerate(lines) if _sec_header_match(ln, section)), -1)
+    if idx >= 0:
+        _replace_in_section(lines, idx + 1, json.dumps(yaml_path, ensure_ascii=False))
+    return "".join(lines)
 
 
 def _lidar_yaml_or_fallback(map_paths: dict):

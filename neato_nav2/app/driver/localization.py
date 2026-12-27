@@ -144,7 +144,7 @@ class LocalizationMixin:
         return mask if mask else self._recent_bumper_mask_ok()
 
     def _rear_spin_clear(self, lo: float, hi: float, t_rear: float) -> bool:
-        rv = [self.last_ranges[d] for d in range(155, 206) if lo <= self.last_ranges[d] <= hi]
+        rv = [self.last_ranges[d] for d in range(155, 206) if lo <= self.last_ranges[d] <= hi] if len(self.last_ranges) >= 360 else []
         return bool(rv) and min(rv) > t_rear
 
     def _ir_tilt_dropped(self, scan_seq) -> bool:

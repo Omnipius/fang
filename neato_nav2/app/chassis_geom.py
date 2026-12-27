@@ -169,7 +169,9 @@ def chassis_point_clearance(
         return math.hypot(px, py) - _safe_finite_float(radius_m, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
     if px >= rear_cx:
         return _d_box_clearance(px, py, d_front_x, d_half_w, corner_r=corner_r)
-    return math.hypot(px - rear_cx, py) - d_half_w
+    rcx = _safe_finite_float(rear_cx, 0.0, lo=-0.6, hi=0.6)
+    hw = _safe_finite_float(d_half_w, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
+    return math.hypot(px - rcx, py) - hw
 
 
 def _round_perimeter_points(radius_m: float, count: int = 16) -> list[tuple[float, float]]:

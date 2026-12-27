@@ -12,6 +12,7 @@ let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
 let calibPreserveErr = false, calibActionInFlight = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
+let calibCancelPending = false;
 let dragPointerId = null, panPointerId = null;
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
@@ -754,6 +755,17 @@ function clearStFloorOverlays() {
   if (st.status) { st.status.active_nav_path = []; st.status.amcl = null; st.status.odom = null; }
   if (st.mission) st.mission.actual_path = [];
 }
+function clearPollTimer() {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  pollPending = false;
+}
+function clearCalibTimer() {
+  if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
+}
+function clearDragPanState() {
+  dragVertexIdx = -1; dragPointerId = null;
+  panState = null; panPointerId = null;
+}
 function resetFloorUiState() {
   pollEpoch++; planOverlaySeq++;
   mapLoadSeq++; cleanedLoadSeq++; metaLoadSeq++; zonesLoadSeq++; floorsLoadSeq++;
@@ -763,7 +775,7 @@ function resetFloorUiState() {
   lastRunId = -1; lastPathRev = -1;
   preview = null; simPath = null; manualPreview = false; selectedRooms.clear();
   highlightedItem = null;
-  polyPts = []; hoverWorld = null; dragVertexIdx = -1;
+  polyPts = []; hoverWorld = null; clearDragPanState();
   if (mode !== 'select') setMode('select');
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
   lastCleanedVer = -1; mapImg = new Image(); cleanedImg = new Image();
@@ -1212,7 +1224,7 @@ function setMode(m, forceFocusReturn = false) {
   const prevMode = mode;
   const fromDrawbar = forceFocusReturn || !!document.getElementById('drawbar')?.contains?.(document.activeElement);
   drawEpoch++;
-  mode = m; polyPts = []; hoverWorld = null; dragVertexIdx = -1;
+  mode = m; polyPts = []; hoverWorld = null; dragVertexIdx = -1; dragPointerId = null;
   clearModeButtons();
   const btn = document.getElementById(MODE_BTN_IDS[m]);
   if (btn) {
@@ -1227,7 +1239,7 @@ function setMode(m, forceFocusReturn = false) {
 }
 function undoDraftPoint() {
   const undoFocused = document.activeElement === document.getElementById('draw_undo_btn');
-  dragVertexIdx = -1;
+  dragVertexIdx = -1; dragPointerId = null;
   polyPts.pop();
   drawEpoch++;
   syncDrawButtons();
@@ -2252,8 +2264,7 @@ function beginPinch(ax, ay, bx, by) {
   pinchStartZoom = zoomFactor;
   pinchPrevMid = { x: midX, y: midY };
   pinchAnchor = captureZoomAnchor(midX, midY);
-  dragVertexIdx = -1;
-  panState = null;
+  clearDragPanState();
   suppressClickUntil = Date.now() + 400;
 }
 function movePinch(ax, ay, bx, by) {
@@ -2276,10 +2287,7 @@ function endPinch() {
 function resetPointerState() {
   activePointers.clear();
   endPinch();
-  dragVertexIdx = -1;
-  dragPointerId = null;
-  panState = null;
-  panPointerId = null;
+  clearDragPanState();
   suppressClickOnce = false;
   suppressClickUntil = 0;
 }
@@ -2326,7 +2334,7 @@ function handlePointerDown(ev) {
   startSinglePointerAction(ev);
 }
 function applyPanMove(ev) {
-  if (!panState) return;
+  if (!panState || ev.pointerId !== panPointerId) return;
   const dx = ev.clientX - panState.x, dy = ev.clientY - panState.y;
   if (Math.hypot(dx, dy) <= 6) return;
   panState.moved = true; suppressClickOnce = true;
@@ -2339,7 +2347,7 @@ function handlePointerMove(ev) {
     maybeMovePointerPinch();
     return;
   }
-  if (dragVertexIdx >= 0 && dragVertexIdx < polyPts.length && meta) {
+  if (dragVertexIdx >= 0 && ev.pointerId === dragPointerId && dragVertexIdx < polyPts.length && meta) {
     const [wx, wy] = eventWorldXY(ev);
     polyPts[dragVertexIdx] = [Number(wx.toFixed(3)), Number(wy.toFixed(3))];
     drawEpoch++;
@@ -2367,7 +2375,9 @@ function handlePointerUp(ev) {
 function openCalib() {
   closeMenus();
   calibModalEpoch++;
+  calibCancelPending = false;
   calibPreserveErr = false;
+  setCalibStatusText('Loading calibration...');
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
   else if (dlg) dlg.style.display = 'block';
@@ -2377,11 +2387,12 @@ function openCalib() {
 function closeCalib() {
   calibModalEpoch++;
   calibLoadSeq++;
+  calibCancelPending = false;
   calibPreserveErr = false;
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.close === 'function') dlg.close();
   else if (dlg) dlg.style.display = 'none';
-  if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
+  clearCalibTimer();
 }
 function toggleCpp() {
   const el = document.getElementById('calib_cpp');
@@ -2437,18 +2448,22 @@ function scheduleCalibPoll(active) {
   if (active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
 }
 function shouldKeepCalibStatus(c, opts) {
-  return Boolean(opts.preserveStatus || ((opts.preserveWhileActive || calibPreserveErr) && c.active));
+  return Boolean(opts.preserveStatus || ((opts.preserveWhileActive || calibCancelPending || calibPreserveErr) && c.active));
+}
+function syncCalibStatusIfKept(c, opts) {
+  if (shouldKeepCalibStatus(c, opts)) return;
+  calibPreserveErr = false;
+  const stEl = document.getElementById('calib_status');
+  const [txt, col] = formatCalibStatus(c);
+  stEl.innerText = txt; stEl.style.color = col;
 }
 function renderCalibData(c, opts = {}) {
-  const d = c.draft || {}, stEl = document.getElementById('calib_status');
+  const d = c.draft || {};
   hasCalibDraft = Object.keys(d).length > 0;
   activeCalibFlag = !!c.active;
+  if (!c.active) calibCancelPending = false;
   setCalibStepTexts(d);
-  if (!shouldKeepCalibStatus(c, opts)) {
-    calibPreserveErr = false;
-    const [txt, col] = formatCalibStatus(c);
-    stEl.innerText = txt; stEl.style.color = col;
-  }
+  syncCalibStatusIfKept(c, opts);
   const eff = c.preview || c.saved || {};
   const us = document.getElementById('calib_user_summary');
   if (us) us.innerText = formatCalibUserSummary(eff);
@@ -2478,6 +2493,8 @@ function setCalibStatusText(msg, isErr = false) {
 }
 function handleCalibActionError(e) {
   calibLoadSeq++;
+  clearCalibTimer();
+  calibCancelPending = false;
   calibPreserveErr = true;
   setCalibStatusText(`ERROR: ${e.message || e}`, true);
   if (e?.status === 409) { void poll(); void refreshCalib({ preserveStatus: true }); }
@@ -2499,10 +2516,11 @@ function calibRefreshOpts(okMsg, onlyWhileActive) {
 async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false) {
   if (calibActionStale(actionEpoch)) return;
   if (res?.success === false) {
-    calibLoadSeq++; calibPreserveErr = true;
+    calibLoadSeq++; clearCalibTimer(); calibCancelPending = false; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
     return;
   }
+  if (onlyWhileActive) calibCancelPending = true;
   applyImmediateCalibRes(res, okMsg);
   if (okMsg) setCalibStatusText(okMsg);
   await refreshCalib(calibRefreshOpts(okMsg, onlyWhileActive));
@@ -2519,7 +2537,7 @@ async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false) {
 }
 async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive = false) {
   if (calibActionInFlight || busyIds.has(btnId)) return;
-  calibActionInFlight = true; calibPreserveErr = false; syncButtonStates();
+  calibActionInFlight = true; calibCancelPending = false; calibPreserveErr = false; syncButtonStates();
   try {
     await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive));
   } finally {
@@ -2588,8 +2606,8 @@ function bindMenuDismiss() {
 function onCalibModalClose() {
   if (calibModalVisible()) return;
   calibModalEpoch++;
-  calibLoadSeq++; calibPreserveErr = false;
-  if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
+  calibLoadSeq++; calibCancelPending = false; calibPreserveErr = false;
+  clearCalibTimer();
 }
 function bindControlInputs() {
   MAP_LAYER_IDS.forEach(([_k, id]) => document.getElementById(id)?.addEventListener('change', toggleMapLayers));
@@ -2598,7 +2616,7 @@ function bindControlInputs() {
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
   document.getElementById('theme_select')?.addEventListener('change', (ev) => { applyTheme(ev.target.value); saveUiPrefs(); });
   document.getElementById('calib_modal')?.addEventListener('close', onCalibModalClose);
-  document.addEventListener?.('visibilitychange', () => { if (document.hidden) resetPointerState(); else void poll(); });
+  document.addEventListener?.('visibilitychange', () => { if (document.hidden) { clearPollTimer(); resetPointerState(); } else void poll(); });
   window.addEventListener?.('blur', resetPointerState);
   bindMenuDismiss();
   document.addEventListener?.('keydown', handleKeydown);

@@ -313,11 +313,12 @@ def _small_obs_dist_m(small_obs: np.ndarray, h: int, w: int, res: float) -> np.n
 
 
 def _resolve_chassis_dims(kin: dict, edge_clearance_m: float) -> tuple:
+    from chassis_geom import chassis_front_x_m, chassis_half_w_m
     chassis_shape = normalize_chassis_shape(kin)
     is_round = chassis_shape == "round"
     eff_r = chassis_radius_m(kin)
-    d_front_x = eff_r if is_round else float(kin.get("d_front_x", NEATO_FRONT_X))
-    d_half_w = eff_r if is_round else float(kin.get("d_half_w", NEATO_HALF_W))
+    d_front_x = eff_r if is_round else chassis_front_x_m(kin)
+    d_half_w = eff_r if is_round else chassis_half_w_m(kin)
     wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
     return chassis_shape, is_round, eff_r, d_front_x, d_half_w, wall_offset_m
 
@@ -356,8 +357,8 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     inside_backup_m = _inside_backup_for_shape(d_front_x, d_half_w, is_round)
     return {
         "h": h, "w": w, "res": res, "ox": ox, "oy": oy, "kin": kin, "d_half_w": d_half_w,
-        "brush_half_w": 0.5 * float(kin.get("brush_width_m", 0.28) or 0.28),
-        "chassis_shape": chassis_shape, "chassis_radius_m": eff_r, "corner_r": float(kin.get("corner_r", 0.018)), "wall_sensor": wall_sensor,
+        "brush_half_w": 0.5 * __import__("chassis_geom").brush_geometry(kin)[1],
+        "chassis_shape": chassis_shape, "chassis_radius_m": eff_r, "corner_r": __import__("chassis_geom")._opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5), "wall_sensor": wall_sensor,
         "inside_backup_m": inside_backup_m, "outside_backup_max_m": round(d_front_x + 0.045, 3),
         "edge_box_r": edge_box_r, "inside_shift_cells": max(0.0, (wall_offset_m / res) - (edge_box_r + 0.5)),
         "lane_spacing_m": lane_spacing_m, "lane_step": max(4, int(round(lane_spacing_m / res))),

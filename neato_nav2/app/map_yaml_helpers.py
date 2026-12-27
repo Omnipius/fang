@@ -8,25 +8,72 @@ import re
 
 _YAML_SPECIAL_CH = ("'", '"', "[", "]", "{", "}", ",", "\n", "\r", "\t")
 _YAML_LEAD_CH = ("#", "&", "*", "!", "|", ">", "%", "@", "`", "-", "?")
+_WS_HASH_RE = re.compile(r"\s#")
+_YAML_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+
+
+def _split_yaml_lines(text: str) -> list:
+    parts = _YAML_SPLIT_RE.split(text)
+    return parts[:-1] if (text.endswith(("\n", "\r")) and parts and parts[-1] == "") else parts
+
+
+def _is_ctrl_or_sep(ch: str) -> bool:
+    o = ord(ch)
+    return o < 0x20 or (0x7F <= o <= 0x9F) or o in (0x2028, 0x2029)
+
+
+def _bad_yaml_token(name: str) -> bool:
+    return name.endswith(":") or ": " in name or bool(_WS_HASH_RE.search(name))
 
 
 def _has_unsafe_yaml_text(name: str) -> bool:
-    return not name or name != name.strip() or " #" in name or ": " in name
+    if not name or name != name.strip():
+        return True
+    return name in ("...", "---") or _bad_yaml_token(name)
 
 
 def _needs_yaml_quote(name: str) -> bool:
     if _has_unsafe_yaml_text(name) or name[0] in _YAML_LEAD_CH:
         return True
-    return any(ch in name for ch in _YAML_SPECIAL_CH)
+    return any(ch in _YAML_SPECIAL_CH or _is_ctrl_or_sep(ch) for ch in name)
 
 
 def _format_yaml_image(name: str) -> str:
-    return json.dumps(name, ensure_ascii=False) if _needs_yaml_quote(name) else name
+    if not _needs_yaml_quote(name):
+        return name
+    raw = json.dumps(name, ensure_ascii=False)
+    return raw.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\x85", "\\u0085")
+
+
+_HEX_DIGITS = set("0123456789abcdefABCDEF")
+
+
+def _hex_esc_at(s: str, i: int) -> bool:
+    return i + 3 < len(s) and s[i + 1] == "x" and s[i + 2] in _HEX_DIGITS and s[i + 3] in _HEX_DIGITS
+
+
+def _expand_hex_step(s: str, i: int, out: list) -> int:
+    if s[i] != "\\":
+        out.append(s[i])
+        return i + 1
+    if _hex_esc_at(s, i):
+        out.append(f"\\u00{s[i + 2 : i + 4]}")
+        return i + 4
+    nxt = s[i : i + 2]
+    out.append(nxt)
+    return i + len(nxt)
+
+
+def _expand_yaml_hex(s: str) -> str:
+    out, i, n = [], 0, len(s)
+    while i < n:
+        i = _expand_hex_step(s, i, out)
+    return "".join(out)
 
 
 def _unescape_double(s: str) -> str:
     try:
-        return json.loads(f'"{s}"')
+        return json.loads(f'"{_expand_yaml_hex(s)}"')
     except (ValueError, TypeError):
         return s.replace('\\"', '"').replace("\\\\", "\\")
 
@@ -167,7 +214,24 @@ def _inline_key_ind(line: str) -> str:
     return " " * len(prefix)
 
 
+def _is_block_header_val(rem: str) -> bool:
+    if ":" not in rem:
+        return False
+    rhs = _strip_yaml_comment(rem.split(":", 1)[1]).strip()
+    return not rhs or rhs[0] in ("|", ">")
+
+
+def _inline_block_end(lines: list, doc_i: int, end_i: int) -> int:
+    i = doc_i + 1
+    while i < end_i and (not lines[i].strip() or lines[i][0] in (" ", "\t")):
+        i += 1
+    return i
+
+
 def _inline_base_indent(lines: list, doc_i: int, end_i: int) -> str:
+    _prefix, rem = _strip_inline_doc_prefix(lines[doc_i])
+    if _is_block_header_val(rem):
+        return ""
     key_ind = _inline_key_ind(lines[doc_i])
     siblings = list(filter(_is_noncomment_line, lines[doc_i + 1 : end_i]))
     if not siblings:
@@ -210,45 +274,46 @@ def _advance_flow_quote(s: str, i: int) -> int:
     return n
 
 
-def _is_colon_sep(text: str, i: int) -> bool:
-    if i + 1 >= len(text):
+def _is_colon_sep(text: str, i: int, after_quote: bool = False) -> bool:
+    if after_quote or i + 1 >= len(text):
         return True
     nxt = text[i + 1]
     return nxt.isspace() or nxt in ("{", "[", ",", "}", "]")
 
 
-def _is_flow_delim(text: str, i: int) -> bool:
+def _is_flow_delim(text: str, i: int, after_quote: bool = False) -> bool:
     ch = text[i]
-    return ch in ("{", "[", ",") or (ch == ":" and _is_colon_sep(text, i))
+    return ch in ("{", "[", ",") or (ch == ":" and _is_colon_sep(text, i, after_quote))
 
 
-def _next_scalar_start(text: str, i: int, at_start: bool) -> bool:
-    if _is_flow_delim(text, i):
-        return True
-    return at_start if text[i].isspace() else False
+def _next_flow_flags(text: str, i: int, at_start: bool, after_quote: bool) -> tuple:
+    if _is_flow_delim(text, i, after_quote):
+        return True, False
+    return (at_start, after_quote) if text[i].isspace() else (False, False)
 
 
 def _is_comment_hash(ln: str, i: int) -> bool:
     return ln[i] == "#" and (i == 0 or ln[i - 1].isspace())
 
 
-def _flow_comment_step(text: str, i: int, at_start: bool, out: list) -> tuple:
+def _flow_comment_step(text: str, i: int, at_start: bool, after_q: bool, out: list) -> tuple:
     ch = text[i]
     if at_start and ch in ("'", '"'):
         end = _advance_flow_quote(text, i)
         out.append(text[i:end])
-        return end, False
+        return end, False, True
     if _is_comment_hash(text, i):
         nl = text.find("\n", i)
-        return (len(text) if nl < 0 else nl), at_start
+        return (len(text) if nl < 0 else nl), at_start, after_q
     out.append(ch)
-    return i + 1, _next_scalar_start(text, i, at_start)
+    ns, nq = _next_flow_flags(text, i, at_start, after_q)
+    return i + 1, ns, nq
 
 
 def _strip_flow_comments(text: str) -> str:
-    out, i, n, at_start = [], 0, len(text), True
+    out, i, n, at_start, after_q = [], 0, len(text), True, False
     while i < n:
-        i, at_start = _flow_comment_step(text, i, at_start, out)
+        i, at_start, after_q = _flow_comment_step(text, i, at_start, after_q, out)
     return "".join(out)
 
 
@@ -258,17 +323,18 @@ def _depth_delta(ch: str) -> int:
     return -1 if ch in ("}", "]") else 0
 
 
-def _skip_quote_or_step(text: str, i: int, at_start: bool) -> tuple:
+def _skip_quote_or_step(text: str, i: int, at_start: bool, after_q: bool = False) -> tuple:
     ch = text[i]
     if at_start and ch in ("'", '"'):
-        return _advance_flow_quote(text, i), False, None
-    return i + 1, _next_scalar_start(text, i, at_start), ch
+        return _advance_flow_quote(text, i), False, True, None
+    ns, nq = _next_flow_flags(text, i, at_start, after_q)
+    return i + 1, ns, nq, ch
 
 
 def _find_matching_brace(text: str, start: int) -> int:
-    depth, i, n, at_start = 0, start, len(text), True
+    depth, i, n, at_start, after_q = 0, start, len(text), True, False
     while i < n:
-        i, at_start, ch = _skip_quote_or_step(text, i, at_start)
+        i, at_start, after_q, ch = _skip_quote_or_step(text, i, at_start, after_q)
         if ch is None:
             continue
         depth += _depth_delta(ch)
@@ -286,30 +352,32 @@ def _extract_flow_inner(lines: list, body_i: int, end_i: int):
     return joined[start + 1 : end] if end > start else None
 
 
-def _flow_split_step(inner: str, i: int, buf_start: int, depth: int, at_start: bool, items: list) -> tuple:
+def _flow_split_step(inner: str, i: int, buf_start: int, depth: int, at_start: bool, after_q: bool, items: list) -> tuple:
     ch = inner[i]
     if at_start and ch in ("'", '"'):
-        return _advance_flow_quote(inner, i), buf_start, depth, False
+        return _advance_flow_quote(inner, i), buf_start, depth, False, True
     depth += _depth_delta(ch)
     if depth == 0 and ch == ",":
         items.append(inner[buf_start:i])
-        return i + 1, i + 1, depth, True
-    return i + 1, buf_start, depth, _next_scalar_start(inner, i, at_start)
+        return i + 1, i + 1, depth, True, False
+    ns, nq = _next_flow_flags(inner, i, at_start, after_q)
+    return i + 1, buf_start, depth, ns, nq
 
 
 def _split_flow_items(inner: str) -> list:
-    items, buf_start, depth, i, n, at_start = [], 0, 0, 0, len(inner), True
+    items, buf_start, depth, i, n, at_start, after_q = [], 0, 0, 0, len(inner), True, False
     while i < n:
-        i, buf_start, depth, at_start = _flow_split_step(inner, i, buf_start, depth, at_start, items)
+        i, buf_start, depth, at_start, after_q = _flow_split_step(inner, i, buf_start, depth, at_start, after_q, items)
     items.append(inner[buf_start:])
     return [it.strip() for it in items if it.strip()]
 
 
 def _split_flow_kv(item: str):
-    i, n, at_start = 0, len(item), True
+    i, n, at_start, after_q = 0, len(item), True, False
     while i < n:
-        i, at_start, ch = _skip_quote_or_step(item, i, at_start)
-        if ch == ":":
+        prev_q = after_q
+        i, at_start, after_q, ch = _skip_quote_or_step(item, i, at_start, after_q)
+        if ch == ":" and _is_colon_sep(item, i - 1, prev_q):
             return item[: i - 1].strip(), item[i:].strip()
     return None
 
@@ -395,12 +463,13 @@ def _replace_prefix_image(lines: list, doc_i: int, prefix: str, tail_idxs: list,
 def _replace_inline_image_lines(lines: list, doc_i: int, end_i: int, pgm_name: str) -> list:
     prefix, rem = _strip_inline_doc_prefix(lines[doc_i])
     sib_ind = _inline_base_indent(lines, doc_i, end_i)
-    tail_idxs = _find_image_line_idxs(lines, sib_ind, doc_i + 1, end_i)
+    scan_start = _inline_block_end(lines, doc_i, end_i) if _is_block_header_val(rem) else doc_i + 1
+    tail_idxs = _find_image_line_idxs(lines, sib_ind, scan_start, end_i)
     if _is_image_line(rem, ""):
         return _replace_prefix_image(lines, doc_i, prefix, tail_idxs, pgm_name)
     if tail_idxs:
         return _replace_image_occurrences(lines, tail_idxs, sib_ind, pgm_name)
-    return [*lines[: doc_i + 1], f"{sib_ind}image: {_format_yaml_image(pgm_name)}", *lines[doc_i + 1 :]]
+    return [*lines[:scan_start], f"{sib_ind}image: {_format_yaml_image(pgm_name)}", *lines[scan_start:]]
 
 
 def _replace_image_lines(lines: list, pgm_name: str) -> list:

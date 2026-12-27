@@ -169,8 +169,9 @@ class MotionPrimitivesMixin:
         return res if res is not None else "done"
 
     def _run_move_primitive_body(self, dist_m: float, speed_mps: float, stop_on_ir_falloff: bool, stop_on_obstacle: bool) -> dict:
+        from chassis_geom import _opt_float
         d_m, spd = float(dist_m), max(0.05, float(speed_mps))
-        zero = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
+        zero = _opt_float(getattr(self, "kinematics", None), "wall_sensor_zero_mm", 0.0, lo=-40.0, hi=120.0)
         if stop_on_ir_falloff and d_m < 0.0:
             return self._move_reverse_with_ir_falloff(d_m, spd, zero)
         self.move_done_ev.clear()

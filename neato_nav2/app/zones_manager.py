@@ -21,6 +21,19 @@ DEFAULT_ZONES_PATH = active_paths()["zones_json"]
 DEFAULT_CLEANING_ZONES = []
 
 
+def _clean_opt_str(val, default: str = "") -> str:
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise TypeError("Expected string")
+    return val.strip()
+
+
+def _parse_enabled(val, default: bool) -> bool:
+    from web.routes_map_helpers import parse_bool_opt
+    return parse_bool_opt({"enabled": val}, "enabled", default)
+
+
 def _slugify(name: str, fallback: str = "zone") -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", (name or "").strip().lower()).strip("_")
     return slug or fallback
@@ -145,10 +158,10 @@ class ZonesManager:
         return copy.deepcopy(entry)
 
     def _build_poly_zone_entry(self, default_name: str, slug_fb: str, zone: dict, existing: list) -> tuple:
-        name = (zone.get("name") or default_name).strip()
-        raw_id = (zone.get("id") or "").strip()
+        name = _clean_opt_str(zone.get("name"), default_name) or default_name
+        raw_id = _clean_opt_str(zone.get("id"), "")
         zid = raw_id or self._unique_id(_slugify(name, slug_fb), {z["id"] for z in existing})
-        return raw_id, {"id": zid, "name": name, "enabled": bool(zone.get("enabled", True)), "polygon": self._clean_polygon(zone.get("polygon"))}
+        return raw_id, {"id": zid, "name": name, "enabled": _parse_enabled(zone.get("enabled"), True), "polygon": self._clean_polygon(zone.get("polygon"))}
 
     def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict) -> dict:
         with self.lock:
@@ -165,7 +178,7 @@ class ZonesManager:
         z = self._find_by_id(self.data.setdefault(key, []), zone_id)
         if z is None:
             return None
-        z["enabled"] = (not z.get("enabled", True)) if enabled is None else bool(enabled)
+        z["enabled"] = (not z.get("enabled", True)) if enabled is None else _parse_enabled(enabled, bool(z.get("enabled", True)))
         self._save_locked()
         return copy.deepcopy(z)
 
@@ -208,12 +221,12 @@ class ZonesManager:
         return self._replace_zone_by_id(existing, zid, entry)
 
     def _resolve_cleaning_zone_id(self, zone: dict, name: str, existing: list) -> str:
-        raw_id = (zone.get("id") or "").strip()
+        raw_id = _clean_opt_str(zone.get("id"), "")
         return raw_id or self._unique_id(_slugify(name, "zone"), {z["id"] for z in existing})
 
     def _new_cleaning_zone_entry(self, zone: dict, existing: list) -> dict:
-        name = (zone.get("name") or "Zone").strip()
-        color = zone.get("color") or ROOM_PALETTE[len(existing) % len(ROOM_PALETTE)]
+        name = _clean_opt_str(zone.get("name"), "Zone") or "Zone"
+        color = _clean_opt_str(zone.get("color"), "") or ROOM_PALETTE[len(existing) % len(ROOM_PALETTE)]
         return {"id": self._resolve_cleaning_zone_id(zone, name, existing), "name": name, "color": color, "polygon": self._clean_polygon(zone.get("polygon"))}
 
     def upsert_cleaning_zone(self, zone: dict) -> dict:
@@ -343,11 +356,12 @@ class ZonesManager:
         return copy.deepcopy(target)
 
     def rename_room(self, room_id: str, new_name: str, color: str = None) -> dict:
-        clean_name = (new_name or "").strip()
+        clean_name = _clean_opt_str(new_name, "")
+        clean_color = _clean_opt_str(color, "") if color is not None else None
         if not clean_name:
             raise ValueError("Room name cannot be empty")
         with self.lock:
-            return self._rename_room_locked(room_id, clean_name, color)
+            return self._rename_room_locked(room_id, clean_name, clean_color)
 
     @staticmethod
     def _draw_keepout_poly(draw, z: dict, h: int, res: float, ox: float, oy: float) -> int:

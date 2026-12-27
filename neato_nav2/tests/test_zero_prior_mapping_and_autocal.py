@@ -275,7 +275,7 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
         self.assertAlmostEqual(fit["ir_scale"], 1.1, delta=0.02)
         self.assertAlmostEqual(compute_linear_odom_scale(0.50, 0.525), 1.05, delta=0.001)
         base = {"wheel_base_m": 0.2555, "d_front_x": 0.1525, "d_half_w": 0.168, "d_rear_r": 0.1836, "turret_to_front_m": 0.2454, "turret_to_rear_m": 0.0907, "laser_x_offset": -0.0929, "laser_y_offset": -0.0007}
-        val = validate_calibrated_kinematics({"wheel_base_m": 0.99, "turret_to_front_m": 0.99, "turret_to_rear_m": 0.01}, base)
+        val = validate_calibrated_kinematics({"wheel_base_m": 0.99, "turret_to_front_m": 1.05, "turret_to_rear_m": 0.01}, base)
         self.assertEqual(val["wheel_base_m"], 0.2555)
         self.assertEqual(val["turret_to_front_m"], 0.2454)
         self.assertEqual(val["turret_to_rear_m"], 0.0907)

@@ -173,13 +173,19 @@ def _delete_floor_locked(mgr, floor_id: str) -> tuple:
 
 
 async def _h_create_floor(mgr, request):
-    body = await _read_json(request)
+    from web.routes_zones import _read_json_obj_strict
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"error": err}, status=400)
     res, status = await run_bg(_with_floor_lock, _create_floor_locked, mgr, body.get("name", ""), body.get("id", ""))
     return web.json_response(res, status=status)
 
 
 async def _h_rename_floor(mgr, request):
-    body = await _read_json(request)
+    from web.routes_zones import _read_json_obj_strict
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"error": err}, status=400)
     res, status = await run_bg(_with_floor_lock, _rename_floor_locked, mgr, request.match_info["id"], body.get("name", ""))
     return web.json_response(res, status=status)
 

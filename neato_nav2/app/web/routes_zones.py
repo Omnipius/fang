@@ -69,14 +69,6 @@ def _start_clean_in_remap(mgr, mission, zone_ids, data: dict, lane_sp: float) ->
         _MAPPING_OP_LOCK.release()
 
 
-async def _read_json_dict(request) -> dict:
-    try:
-        body = await request.json()
-        return body if isinstance(body, dict) else {}
-    except Exception:
-        return {}
-
-
 async def _read_body_bytes(request):
     import inspect
     read_fn = getattr(request, "read", None)
@@ -114,8 +106,8 @@ async def _h_brush_off_toggle(mgr, request):
         z = mgr.zones_mgr.toggle_brush_off(request.match_info["id"], body.get("enabled"))
         _publish_discovery(mgr)
         return web.json_response({"success": True, "zone": z})
-    except KeyError as exc:
-        return web.json_response({"success": False, "message": str(exc)}, status=404)
+    except (ValueError, TypeError, KeyError) as exc:
+        return _err_resp(exc)
 
 
 async def _h_brush_off_del(mgr, request):

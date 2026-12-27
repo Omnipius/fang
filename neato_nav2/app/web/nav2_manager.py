@@ -36,7 +36,7 @@ from web.nav2_manager_helpers import (
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
     do_http_once, dock_msg_indicates_disconnect, empty_diag_snapshot, encode_json_req,
     is_dock_retry_stop, load_persisted_pose, mark_nav_idle, maybe_persist_pose, nav2_startup_error_msg,
-    prepare_or_hot_nav, preserve_or_update_amcl, standby_state_snapshot, stop_if_mapping, store_keepout_sync, terminate_proc_group,
+    prepare_or_hot_nav, preserve_or_update_amcl, standby_state_snapshot, store_keepout_sync, terminate_proc_group,
 )
 from zones_manager import ZonesManager
 
@@ -231,7 +231,7 @@ class Nav2Manager(MappingManagerMixin):
         return {"success": True, "message": "Nav2 stack active"}
 
     def _stop_on_timeout(self, reason: str):
-        if reason == "timeout":
+        if reason in ("timeout", "exited"):
             self.stop_stack()
 
     @staticmethod

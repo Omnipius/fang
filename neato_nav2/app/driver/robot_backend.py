@@ -154,11 +154,20 @@ def _resample_valid_count(out: list) -> int:
     return sum(map(math.isfinite, out))
 
 
+def _safe_scan_float(val) -> float:
+    if val is None or isinstance(val, bool):
+        return float("nan")
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 def _scan_msg_params(msg) -> tuple:
     raw = getattr(msg, "ranges", None)
     inc = getattr(msg, "angle_increment", 0.0)
     amin = getattr(msg, "angle_min", 0.0)
-    return ([] if raw is None else list(raw)), float(inc), float(amin)
+    return ([] if raw is None else list(raw)), _safe_scan_float(inc), _safe_scan_float(amin)
 
 
 def _scan_inc_invalid(raw: list, inc: float, amin: float) -> bool:

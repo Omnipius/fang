@@ -252,7 +252,12 @@ class BumperSensorsMixin:
         if len(ranges) < 360:
             return False
         lo_m = float(getattr(self, "lds_min_range_m", 0.16))
-        hi_m = max(0.70, math.hypot(d_front_x - lx_off, d_half_w + abs(ly_off)) + 0.15)
+        d_rear_r = abs(rear_cx) + d_half_w
+        hi_m = max(
+            0.70,
+            math.hypot(d_front_x - lx_off, d_half_w + abs(ly_off)) + 0.15,
+            math.hypot(d_rear_r + lx_off, d_half_w + abs(ly_off)) + 0.15,
+        )
         n_steps = max(2, int(math.ceil(abs(turn_rad) / math.radians(12.0))))
         rot_cs = [(math.cos(turn_rad * k / float(n_steps)), math.sin(turn_rad * k / float(n_steps))) for k in range(1, n_steps + 1)]
         hits, deg = 0, 0

@@ -57,10 +57,11 @@ class _KinematicRunner:
         self.oy = oy
         self.h = h
         self.w = w
-        from chassis_geom import chassis_front_x_m, chassis_half_w_m, chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape, normalize_wall_sensor
+        from chassis_geom import _opt_float, chassis_front_x_m, chassis_half_w_m, chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape, normalize_wall_sensor
         self.d_front_x = chassis_front_x_m(kin)
         self.d_half_w = chassis_half_w_m(kin)
         self.d_rear_r = chassis_rear_radius_m(kin)
+        self.corner_r = _opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5)
         self.chassis_shape = normalize_chassis_shape(kin)
         self.chassis_radius_m = chassis_radius_m(kin) if self.chassis_shape == "round" else None
         self.wall_sensor = normalize_wall_sensor(kin)
@@ -118,7 +119,7 @@ class _KinematicRunner:
         clr = d_shape_min_clearance_m(
             self.x, self.y, self.th, self.obs_dist_m, self.res, self.ox, self.oy,
             self.h, self.w, self.d_front_x, self.d_half_w, self.d_rear_r,
-            chassis_shape=self.chassis_shape, chassis_radius_m=self.chassis_radius_m,
+            chassis_shape=self.chassis_shape, chassis_radius_m=self.chassis_radius_m, corner_r=self.corner_r,
         )
         self._maybe_record_collision(clr, phase, zid)
         self._append_sim_path(active_clean)

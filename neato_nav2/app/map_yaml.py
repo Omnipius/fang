@@ -14,7 +14,7 @@ from map_yaml_helpers import (  # noqa: F401
     _doc_start_kind, _double_quote_step, _find_image_line_idx, _find_quoted_end,
     _first_doc_line_idx, _first_doc_lines, _flow_mapping_state, _format_yaml_image, _insert_image_by_doc,
     _is_image_line, _is_top_level_kv, _is_wrapped, _last_directive_idx,
-    _parse_flow_mapping_items, _replace_image_lines, _single_quote_step,
+    _parse_flow_mapping_items, _replace_image_lines, _single_quote_step, _split_yaml_lines,
     _strip_yaml_comment, _unescape_double, _unquote_key, _unquote_raw, _unquote_scalar,
 )
 
@@ -185,7 +185,7 @@ def parse_map_yaml(yaml_path: str) -> dict:
     if not (yaml_path and os.path.isfile(yaml_path)):
         return meta
     with open(yaml_path, "r", encoding="utf-8-sig") as fp:
-        lines = fp.read().splitlines()
+        lines = _split_yaml_lines(fp.read())
     is_flow, flow_items = _flow_mapping_state(lines)
     if is_flow:
         return _finish_flow_meta(meta, flow_items, yaml_path)
@@ -433,7 +433,7 @@ def _sync_flow_yaml_image(yaml_path: str, img_name: str, flow_items, meta) -> bo
 
 def _sync_yaml_image_if_needed(pgm_path: str, yaml_path: str, meta: dict = None) -> bool:
     with open(yaml_path, "r", encoding="utf-8-sig") as fp:
-        lines = fp.read().splitlines()
+        lines = _split_yaml_lines(fp.read())
     img_name = os.path.basename(pgm_path)
     is_flow, flow_items = _flow_mapping_state(lines)
     if is_flow:

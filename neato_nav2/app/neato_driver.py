@@ -339,8 +339,9 @@ class NeatoDriver(
         self._env_log_odds = self._env_structural_mask = self._env_occ_structural = self._env_wall_unk = None
         self._env_wall_clearable = self._env_interior_clearable = self._env_added_mask = self._env_cleared_mask = None
         self._live_env_version = self._live_env_added_cells = self._live_env_cleared_cells = 0
+        from chassis_geom import _opt_float
         self.kinematics = load_kinematics()
-        self.motion_tracker = MotionQualityTracker(wall_sensor_zero_mm=float(self.kinematics.get("wall_sensor_zero_mm", 0.0)))
+        self.motion_tracker = MotionQualityTracker(wall_sensor_zero_mm=_opt_float(self.kinematics, "wall_sensor_zero_mm", 0.0, lo=-40.0, hi=120.0))
         self._static_map_cache = self._live_plan_map_cache = self.active_goal_id = self.goal_thread = None
         self._init_remap_builder()
         self._realtime_tracker = None

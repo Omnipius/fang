@@ -119,7 +119,7 @@ class TestWaveMVacuumPortability(unittest.TestCase):
         self.assertIn("cap_wall_sensor = (wall_sensor_side != 0) && cap_analog;", proto)
         sched = _read_repo("config/comp/nav2_bridge/50_scheduler_and_wifi.h")
         self.assertIn("bool edge_wall_close = (wall_sensor_side != 0)", sched)
-        self.assertEqual(auto_calibrator._PARAM_BOUNDS["laser_x_offset"], (-0.25, 0.25))
+        self.assertEqual(auto_calibrator._PARAM_BOUNDS["laser_x_offset"], (-0.50, 0.50))
 
     def test_launch_geom_preserves_bumper_layer_zero_min_range(self):
         sample = "obstacle_layer:\n  scan:\n    obstacle_min_range: 0.16\nbumper_layer:\n  bumper_hits:\n    obstacle_min_range: 0.0\n"

@@ -476,7 +476,7 @@ async def _handle_map_patch_cells_req(request, mgr, mission=None):
     patches = _extract_valid_patches(data)
     if patches is None:
         return web.json_response({"error": "valid patches list required"}, status=400)
-    res = await run_bg(_do_map_patch_cells, mgr, patches, bool(data.get("include_raw", False)), mission)
+    res = await run_bg(_do_map_patch_cells, mgr, patches, _parse_bool_opt(data, "include_raw", False), mission)
     status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
     return web.json_response(res, status=status)
 

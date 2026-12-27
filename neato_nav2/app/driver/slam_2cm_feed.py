@@ -60,8 +60,9 @@ def _extract_tilt_pair(driver, scan_seq):
 
 
 def _side_ray_info(kin: dict):
+    from chassis_geom import normalize_wall_sensor
     from driver.live_env_scan import wall_sensor_ray_idx
-    return str(kin.get("wall_sensor", "right")).strip().lower(), wall_sensor_ray_idx(kin)
+    return normalize_wall_sensor(kin), wall_sensor_ray_idx(kin)
 
 
 def _side_ray_dropped(tilt_dropped, ray: int) -> bool:

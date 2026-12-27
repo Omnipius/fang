@@ -115,8 +115,9 @@ class EspTransportMixin:
 
     def _send_geom_config(self):
         try:
+            from chassis_geom import _opt_float
             self.kinematics = load_kinematics()
-            self.motion_tracker.wall_sensor_zero_mm = float(self.kinematics.get("wall_sensor_zero_mm", 0.0))
+            self.motion_tracker.wall_sensor_zero_mm = _opt_float(self.kinematics, "wall_sensor_zero_mm", 0.0, lo=-40.0, hi=120.0)
             self._send_geom2_or_legacy(self._probe_bridge_caps())
         except Exception as exc:
             self.get_logger().warning(f"Bridge #GEOM send failed: {exc}")

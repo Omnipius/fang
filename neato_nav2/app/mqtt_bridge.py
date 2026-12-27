@@ -19,6 +19,10 @@ from mqtt_discovery import (
 import paho.mqtt.client as mqtt
 
 
+def _default_discovery_store() -> str:
+    return os.path.join(os.environ.get("NEATO_DATA_DIR", "/data").strip() or "/data", "mqtt_discovery_topics.json")
+
+
 class MqttBridge:
     """Connects to Supervisor MQTT broker, publishes HA Discovery, and handles commands."""
 
@@ -68,7 +72,7 @@ class MqttBridge:
         self.connected = False
         self.stop_ev = threading.Event()
         self.pub_lock = threading.Lock()
-        default_store = os.path.join(os.environ.get("NEATO_DATA_DIR", "/data"), "mqtt_discovery_topics.json")
+        default_store = _default_discovery_store()
         self._discovery_store_path = default_store if discovery_store_path is None else discovery_store_path
         self.published_discovery_topics = load_persisted_topics(self._discovery_store_path)
         self._last_state_json = None

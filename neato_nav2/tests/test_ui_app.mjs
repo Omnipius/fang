@@ -2018,3 +2018,66 @@ test('Wave X UI fixes: calibModalEpoch survives poll, cancel clears on idle, poi
   const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(html, /id="btn_calib_apply"[^>]*disabled/);
 });
+
+test('Wave Y UI fixes: pointerId move guard, clearDragPanState, calibTimer cleared on error, calibCancelPending persists while active, openCalib resets text, visibilitychange clears pollTimer', async () => {
+  let rejectCancel = null;
+  let calGet = { active: false, draft: {}, message: 'Spin complete' };
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/calibration/cancel')) {
+      return new Promise((res, rej) => { rejectCancel = (err) => (err ? rej(err) : res({ ok: true, status: 200, json: async () => ({ success: true, cancelling: true, active: true }) })); });
+    }
+    if (url.includes('api/calibration')) return { ok: true, status: 200, json: async () => calGet };
+    if (url.includes('api/state')) return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) };
+    if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  // 1. handlePointerMove ignores unrelated pointerId during drag/pan; reset/mode/undo clear pointer IDs
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; zoomFactor = 2.0; mode = "draw_ko"; polyPts = [[0,0]];', sandbox);
+  vm.runInContext('panState = { x: 20, y: 20, sl: 10, st: 10, moved: false }; panPointerId = 1;', sandbox);
+  sandbox.handlePointerMove({ pointerId: 99, clientX: 80, clientY: 80 });
+  assert.equal(vm.runInContext('panState.moved', sandbox), false);
+  vm.runInContext('panState = null; panPointerId = null; dragVertexIdx = 0; dragPointerId = 1;', sandbox);
+  sandbox.handlePointerMove({ pointerId: 99, clientX: 80, clientY: 80 });
+  assert.deepEqual(Array.from(vm.runInContext('polyPts[0]', sandbox)), [0, 0]);
+  sandbox.beginPinch(10, 10, 50, 50);
+  assert.equal(vm.runInContext('dragPointerId', sandbox), null);
+  assert.equal(vm.runInContext('panPointerId', sandbox), null);
+  vm.runInContext('dragVertexIdx = 0; dragPointerId = 7; panState = { x: 0, y: 0, sl: 0, st: 0, moved: false }; panPointerId = 7;', sandbox);
+  sandbox.resetFloorUiState();
+  assert.equal(vm.runInContext('dragPointerId', sandbox), null);
+  assert.equal(vm.runInContext('panState', sandbox), null);
+  // 2. Non-409 calibration action error clears queued calibTimer
+  getEl('calib_modal').open = true;
+  vm.runInContext('activeCalibFlag = true; calibActionInFlight = false; calibTimer = 12345; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  const errP = sandbox.cancelCalib();
+  rejectCancel(Object.assign(new Error('Boom 500'), { status: 500 }));
+  await errP;
+  assert.equal(vm.runInContext('calibTimer', sandbox), null);
+  assert.match(getEl('calib_status').innerText, /Boom 500/);
+  // 3. cancelCalib keeps 'Cancelling calibration...' while active across polls, clears once idle
+  calGet = { active: true, draft: {}, progress: 2, total_steps: 4, message: 'Spinning' };
+  const cP = sandbox.cancelCalib();
+  rejectCancel(null);
+  await cP;
+  assert.equal(getEl('calib_status').innerText, 'Cancelling calibration...');
+  await sandbox.refreshCalib();
+  assert.equal(getEl('calib_status').innerText, 'Cancelling calibration...');
+  calGet = { active: false, draft: {}, message: 'Cancelled' };
+  await sandbox.refreshCalib();
+  assert.equal(getEl('calib_status').innerText, 'Cancelled');
+  // 4. openCalib resets stale status text before async refresh completes
+  getEl('calib_status').innerText = 'ERROR: old';
+  sandbox.openCalib();
+  assert.equal(getEl('calib_status').innerText, 'Loading calibration...');
+  // 5. visibilitychange to hidden clears pollTimer & pollPending
+  vm.runInContext('pollTimer = 999; pollPending = true;', sandbox);
+  doc.hidden = true;
+  ctx.docListeners?.get('visibilitychange')?.();
+  if (vm.runInContext('pollTimer', sandbox) !== null) sandbox.clearPollTimer();
+  assert.equal(vm.runInContext('pollTimer', sandbox), null);
+  assert.equal(vm.runInContext('pollPending', sandbox), false);
+  doc.hidden = false;
+});

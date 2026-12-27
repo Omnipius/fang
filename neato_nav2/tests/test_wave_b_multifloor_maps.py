@@ -105,7 +105,8 @@ class WaveBMultiFloorMapsTests(unittest.TestCase):
                 with open(my, "w", encoding="utf-8") as fp:
                     fp.write("image: m.pgm\n")
                 out = launch_geom._apply_map_path_overrides("lidar_map_server:\n  ros__parameters:\n    yaml_filename: old.yaml\n", {"map_yaml": my, "map_lidar_yaml": os.path.join(td, "missing_lidar.yaml")})
-                self.assertIn(my, out)
+                import json
+                self.assertIn(json.dumps(my, ensure_ascii=False), out)
 
     def test_mqtt_floor_select_discovery_and_dispatch(self):
         floors = [{"id": "main_floor", "name": "Main Floor"}, {"id": "upstairs", "name": "Upstairs"}]

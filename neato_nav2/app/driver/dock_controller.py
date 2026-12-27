@@ -99,7 +99,9 @@ class DockControllerMixin:
         return dyaw, 18, int(max(65, min(260, (float(m.get("dist_to_contacts", 0.10)) + 0.070) * 1000)))
 
     def _resolve_dock_steer_cmd(self, m: dict, lat_off: float, use_side_wall: bool, eff_target: float):
-        if m.get("back_fit_ok") and float(m.get("d_back", 1.0)) < 0.26:
+        from chassis_geom import turret_extent_rear_m
+        t_rear = turret_extent_rear_m(getattr(self, "kinematics", None))
+        if m.get("back_fit_ok") and float(m.get("d_back", 1.0)) < max(0.26, t_rear + 0.17):
             return self._close_range_square_steer(m)
         update_dock_odom_target(self, m, wrap_angle)
         return self._compute_dock_steer_cmd(m, lat_off, use_side_wall, eff_target)
@@ -148,15 +150,22 @@ class DockControllerMixin:
         return list(filter(lambda r: min_r <= r <= 5.0, raw))
 
     def _rear_tight_fwd_open(self) -> bool:
+        from chassis_geom import turret_extent_front_m, turret_extent_rear_m
+        kin = getattr(self, "kinematics", None)
+        rear_thr = max(0.24, turret_extent_rear_m(kin) + 0.15)
+        fwd_thr = max(0.42, turret_extent_front_m(kin) + 0.24)
         rear_c = int(round(float(getattr(self, "dock_rear_angle_deg", 180.0))))
         rear_vals, fwd_vals = self._sector_ranges(rear_c - 25, rear_c + 26), self._sector_ranges(-25, 26)
-        return bool(rear_vals and min(rear_vals) < 0.24 and fwd_vals and min(fwd_vals) > 0.42)
+        return bool(rear_vals and min(rear_vals) < rear_thr and fwd_vals and min(fwd_vals) > fwd_thr)
 
     def _pull_fwd_pre_rotate_ok(self) -> bool:
         if not self._rear_tight_fwd_open():
             return True
-        self.get_logger().info("Dock pre-rotate: rear tight (<0.24m) -> pulling forward 220mm into open space")
-        if not self._send_wait_dock_step("#MOVE 220 75", self.move_done_ev, 6.0) or self._dock_aborted():
+        pull_mm = self._cap_pull_forward_mm(220)
+        if pull_mm <= 25:
+            return True
+        self.get_logger().info(f"Dock pre-rotate: rear tight -> pulling forward {pull_mm}mm into open space")
+        if not self._send_wait_dock_step(f"#MOVE {pull_mm} 75", self.move_done_ev, 6.0) or self._dock_aborted():
             return False
         time.sleep(0.2)
         return True
@@ -188,16 +197,18 @@ class DockControllerMixin:
         return min(pull_mm, int((min(fwd_vals) - clr_m) * 1000)) if fwd_vals else pull_mm
 
     @staticmethod
-    def _dock_need_dist(m: dict, y_err) -> float:
-        if bump_or_notch_missing(m) and float(m.get("d_back", 1.0)) < 0.42:
-            return 0.48
+    def _dock_need_dist(m: dict, y_err, t_rear: float = 0.09) -> float:
+        if bump_or_notch_missing(m) and float(m.get("d_back", 1.0)) < max(0.42, t_rear + 0.33):
+            return max(0.48, t_rear + 0.39)
         return max(0.28, 0.16 + 2.8 * abs(y_err)) if (y_err is not None and abs(y_err) > 0.04) else 0.0
 
     def _dock_pull_forward_if_tight(self, m: dict, y_err):
-        need_d = self._dock_need_dist(m, y_err)
+        from chassis_geom import turret_extent_rear_m
+        t_rear = turret_extent_rear_m(getattr(self, "kinematics", None))
+        need_d = self._dock_need_dist(m, y_err, t_rear=t_rear)
         if need_d <= 0.0 or float(m["d_back"]) >= need_d:
             return m, False
-        pull_mm = self._cap_pull_forward_mm(int((min(0.60, need_d + 0.16) - float(m["d_back"])) * 1000))
+        pull_mm = self._cap_pull_forward_mm(int((min(max(0.60, t_rear + 0.51), need_d + 0.16) - float(m["d_back"])) * 1000))
         return (m, False) if pull_mm <= 25 else self._dock_step_and_remeasure(f"#MOVE {pull_mm} 90", self.move_done_ev, 7.0)
 
     def _dock_align_to_walls(self, m: dict, attempt_num: int, lat_off: float, use_side_wall: bool, eff_target: float):
@@ -394,8 +405,11 @@ class DockControllerMixin:
     def _pre_restage_pull_fwd(self) -> None:
         if not self._rear_tight_fwd_open():
             return
-        self.get_logger().info("Pre-restage: rear tight (<0.24m) -> pulling forward 220mm into open space")
-        self._send_wait_dock_step("#MOVE 220 75", self.move_done_ev, 6.0)
+        pull_mm = self._cap_pull_forward_mm(220)
+        if pull_mm <= 25:
+            return
+        self.get_logger().info(f"Pre-restage: rear tight -> pulling forward {pull_mm}mm into open space")
+        self._send_wait_dock_step(f"#MOVE {pull_mm} 75", self.move_done_ev, 6.0)
         time.sleep(0.2)
 
     def _maybe_restage_after_drift(self):

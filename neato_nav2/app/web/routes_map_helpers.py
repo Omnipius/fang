@@ -141,13 +141,29 @@ def parse_mapping_mode(data) -> tuple:
     return _normalize_mode_str(raw)
 
 
-_FALSE_STRS = ("0", "false", "no", "off", "")
+_TRUE_STRS = ("1", "true", "yes", "on")
+_FALSE_STRS = ("0", "false", "no", "off", "", "0.0")
+
+
+def _parse_bool_str(raw: str, default: bool) -> bool:
+    norm = raw.strip().lower()
+    if norm in _TRUE_STRS:
+        return True
+    return False if norm in _FALSE_STRS else default
+
+
+def _parse_bool_num(raw, default: bool) -> bool:
+    return bool(raw) if math.isfinite(float(raw)) else default
+
+
+def _parse_bool_val(raw, default: bool) -> bool:
+    if isinstance(raw, str):
+        return _parse_bool_str(raw, default)
+    return _parse_bool_num(raw, default) if isinstance(raw, (int, float)) else default
 
 
 def parse_bool_opt(data: dict, key: str, default: bool) -> bool:
     raw = data.get(key, default) if isinstance(data, dict) else default
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str):
-        return raw.strip().lower() not in _FALSE_STRS
-    return bool(raw)
+    if raw is None:
+        return default
+    return raw if isinstance(raw, bool) else _parse_bool_val(raw, default)

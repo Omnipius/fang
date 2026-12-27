@@ -301,8 +301,10 @@ class StripePathMixin:
         return pts
 
     def _recovery_escape_plan(self, x: float, y: float, yaw: float, bumped_front: bool, fwd_min: float) -> list:
+        from chassis_geom import turret_extent_front_m
         self.get_logger().info("Plan recovery tier 2: escaping to open LIDAR space")
-        if self._escape_open_space(prefer_back=(bumped_front or fwd_min < 0.26)):
+        t_front = turret_extent_front_m(getattr(self, "kinematics", None))
+        if self._escape_open_space(prefer_back=(bumped_front or fwd_min < max(0.26, t_front + 0.02))):
             self._clear_costmaps()
             return self._compute_global_path(x, y, yaw)
         return []
@@ -315,6 +317,8 @@ class StripePathMixin:
         return self._compute_global_path(x, y, yaw)
 
     def _recovery_front_min(self) -> float:
+        if len(self.last_ranges) < 360:
+            return 9.9
         r_min = float(getattr(self, "lds_min_range_m", 0.16))
         raw_vals = (self.last_ranges[d % 360] for d in range(-18, 19))
         vals = list(filter(lambda v: math.isfinite(v) and v >= r_min, raw_vals))

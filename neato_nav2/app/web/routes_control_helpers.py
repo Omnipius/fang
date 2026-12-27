@@ -424,8 +424,9 @@ def _stop_with_failsafe(mgr, mission, start_dock_fn, dock_after: bool) -> dict:
 
 
 async def h_stop(request):
+    from web.routes_map_helpers import parse_bool_opt
     c = _ctx(request)
-    dock_after = bool((await read_json_dict(request)).get("dock", False))
+    dock_after = parse_bool_opt(await read_json_dict(request), "dock", False)
     return web.json_response(await run_bg(_stop_with_failsafe, c["mgr"], c["mission"], c["start_dock"], dock_after))
 
 
@@ -448,7 +449,8 @@ def _parse_pose_req(d, req_xy: bool):
     fallback = None if req_xy else 0.0
     x, y = _finite_coord(d.get("x"), fallback), _finite_coord(d.get("y"), fallback)
     if x is None or y is None: raise ValueError("x and y required")
-    return x, y, _finite_coord(d.get("yaw"), 0.0), bool(d.get("has_yaw", d.get("yaw") is not None))
+    from web.routes_map_helpers import parse_bool_opt
+    return x, y, _finite_coord(d.get("yaw"), 0.0), parse_bool_opt(d, "has_yaw", d.get("yaw") is not None)
 async def h_nav(request):
     try: x, y, yaw, has_yaw = _parse_pose_req(await request.json(), True)
     except Exception as exc: return web.json_response({"error": f"Invalid navigate payload: {exc}"}, status=400)
@@ -460,8 +462,9 @@ async def h_initialpose(request):
 
 
 async def h_relocalize(request):
+    from web.routes_map_helpers import parse_bool_opt
     data = await read_json_dict(request)
-    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/relocalize", {"force_global": bool(data.get("force_global", False))}, 20.0)
+    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/relocalize", {"force_global": parse_bool_opt(data, "force_global", False)}, 20.0)
 
 
 async def h_engage(request):

@@ -38,6 +38,8 @@ class CornerRotateMixin:
         )
 
     def _rear_arc_ranges(self) -> list:
+        if len(self.last_ranges) < 360:
+            return []
         lo, hi = self._lds_bounds()
         raw = (self.last_ranges[deg % 360] for deg in range(155, 206))
         return [r for r in raw if self._rear_arc_valid(r, lo, hi)]
@@ -58,6 +60,8 @@ class CornerRotateMixin:
 
     @staticmethod
     def _rear_vals_min(ranges_rot, lo: float, hi: float) -> float:
+        if len(ranges_rot) < 360:
+            return 0.0
         vals = [ranges_rot[d % 360] for d in range(155, 206) if lo <= ranges_rot[d % 360] <= hi]
         return min(vals) if vals else 0.0
 

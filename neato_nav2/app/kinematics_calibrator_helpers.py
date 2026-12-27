@@ -295,14 +295,17 @@ def zero_unset_round_laser_offsets(out: dict, raw) -> None:
 
 
 def _restore_dshape_laser_offsets(out: dict, raw) -> None:
-    if not isinstance(raw, dict) or str(raw.get("chassis_shape", "")).strip().lower() != "d_shape":
+    from chassis_geom import normalize_chassis_shape
+    if not isinstance(raw, dict) or "chassis_shape" not in raw or normalize_chassis_shape(raw) != "d_shape":
         return
     _restore_offset_if_unset(out, raw, "laser_x_offset", "NEATO_LASER_X_OFFSET", -0.0929)
     _restore_offset_if_unset(out, raw, "laser_y_offset", "NEATO_LASER_Y_OFFSET", -0.0007)
 
 
 def sync_derived_turret_dims(out: dict, raw=None) -> dict:
-    if str(out.get("chassis_shape", "")).strip().lower() == "round":
+    from chassis_geom import normalize_chassis_shape
+    out["chassis_shape"] = normalize_chassis_shape(out)
+    if out["chassis_shape"] == "round":
         r = float(out["chassis_radius_m"])
         out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
         zero_unset_round_laser_offsets(out, raw)
@@ -326,8 +329,8 @@ def _bounded_env_float(env_name: str, default: float, lo: float, hi: float) -> f
 
 
 def _env_lds_mm_bounds() -> tuple:
-    r_min = _bounded_env_float("NEATO_LDS_MIN_RANGE_M", 0.14, 0.05, 0.50)
-    r_max = _bounded_env_float("NEATO_LDS_MAX_RANGE_M", 5.0, 1.5, 15.0)
+    r_min = _bounded_env_float("NEATO_LDS_MIN_RANGE_M", 0.14, 0.05, 1.0)
+    r_max = _bounded_env_float("NEATO_LDS_MAX_RANGE_M", 5.0, max(1.0, r_min + 0.5), 30.0)
     return int(round(r_min * 1000.0)), int(round(r_max * 1000.0))
 
 

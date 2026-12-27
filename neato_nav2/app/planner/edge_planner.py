@@ -227,6 +227,22 @@ def _edge_work_end_idx(work_wps: list, closed: bool) -> int:
     return len(work_wps) - 1 if closed else len(work_wps)
 
 
+def _edge_kin_ctx(obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin: dict) -> dict:
+    from chassis_geom import (
+        _opt_float, chassis_front_x_m, chassis_half_w_m, chassis_radius_m,
+        chassis_rear_radius_m, normalize_chassis_shape, normalize_wall_sensor,
+    )
+    shape = normalize_chassis_shape(kin)
+    return {
+        "obs_dist_m": obs_dist_m, "solid_obs": solid_obs, "edge_safe": edge_safe,
+        "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
+        "d_front_x": chassis_front_x_m(kin), "d_half_w": chassis_half_w_m(kin), "d_rear_r": chassis_rear_radius_m(kin),
+        "chassis_shape": shape, "chassis_radius_m": chassis_radius_m(kin) if shape == "round" else None,
+        "corner_r": _opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5),
+        "wall_sensor": normalize_wall_sensor(kin),
+    }
+
+
 def _expand_kinematic_edge_waypoints(
     raw_wps: list, obs_dist_m: np.ndarray, solid_obs: np.ndarray, edge_safe: np.ndarray,
     res: float, ox: float, oy: float, h: int, w: int, kin: dict, ref_xy: tuple = None,
@@ -234,14 +250,7 @@ def _expand_kinematic_edge_waypoints(
     """Expand an edge corner ring into explicit drive/reverse/rotate/reengage kinematic waypoints."""
     if len(raw_wps) < 2:
         return list(raw_wps)
-    ctx = {
-        "obs_dist_m": obs_dist_m, "solid_obs": solid_obs, "edge_safe": edge_safe,
-        "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
-        "d_front_x": float(kin.get("d_front_x", NEATO_FRONT_X)), "d_half_w": float(kin.get("d_half_w", NEATO_HALF_W)), "d_rear_r": float(kin.get("d_rear_r", NEATO_REAR_R)),
-        "chassis_shape": str(kin.get("chassis_shape", "d_shape")), "chassis_radius_m": kin.get("chassis_radius_m"),
-        "corner_r": float(kin.get("corner_r", 0.018)),
-        "wall_sensor": str(kin.get("wall_sensor", "right")),
-    }
+    ctx = _edge_kin_ctx(obs_dist_m, solid_obs, edge_safe, res, ox, oy, h, w, kin)
     closed = closed_ring_flag(raw_wps)
     work_wps = _prepare_edge_work_wps(raw_wps, closed, ctx, ref_xy)
     yaw0 = math.atan2(work_wps[1]["y"] - work_wps[0]["y"], work_wps[1]["x"] - work_wps[0]["x"])

@@ -165,11 +165,19 @@ def _valid_rms(v) -> bool:
     return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) >= 0.0
 
 
+def _assign_cw_or_meta(out: dict, k: str, v) -> None:
+    if k == "lds_is_cw":
+        from kinematics_calibrator_helpers import coerce_value
+        out[k] = coerce_value(v, False)
+    elif k == "calibrated_at":
+        out[k] = v
+
+
 def _assign_misc_kin(out: dict, k: str, v) -> None:
     if k == "rms_residual_mm" and _valid_rms(v):
         out[k] = float(v)
-    elif k in ("lds_is_cw", "calibrated_at") and v is not None:
-        out[k] = v
+    elif v is not None:
+        _assign_cw_or_meta(out, k, v)
 
 
 def assign_validated_kin(out: dict, k: str, v, bounds: dict, bound_fn) -> None:

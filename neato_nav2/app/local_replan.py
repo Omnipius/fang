@@ -144,6 +144,16 @@ def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_
     }
 
 
+def _roi_kin_fields(kin: dict, d_half_w: float) -> dict:
+    from chassis_geom import _opt_float, chassis_front_x_m, chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape
+    shape = normalize_chassis_shape(kin)
+    return {
+        "d_half_w": d_half_w, "d_front_x": chassis_front_x_m(kin), "d_rear_r": chassis_rear_radius_m(kin),
+        "chassis_shape": shape, "chassis_radius_m": chassis_radius_m(kin) if shape == "round" else None,
+        "corner_r": _opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5),
+    }
+
+
 def build_local_roi_masks(
     map_pgm: str,
     live_env_pgm: str,
@@ -167,8 +177,8 @@ def build_local_roi_masks(
     r0, r1, c0, c1, roi_ox, roi_oy = compute_roi_bounds(roi_pts_xy, h, w, ox, oy, res, pad_m=pad_m)
     if roi_bounds_empty(r0, r1, c0, c1):
         return None
-    from chassis_geom import chassis_front_x_m, chassis_half_w_m
     kin = kin or {}
+    from chassis_geom import chassis_half_w_m
     d_half_w = chassis_half_w_m(kin)
     masks = _build_roi_mask_dict(
         base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1],
@@ -179,8 +189,8 @@ def build_local_roi_masks(
     roi_h, roi_w = r1 - r0, c1 - c0
     return {
         "h": roi_h, "w": roi_w, "res": res, "ox": roi_ox, "oy": roi_oy,
-        "r0": r0, "r1": r1, "c0": c0, "c1": c1, "d_half_w": d_half_w,
-        "d_front_x": chassis_front_x_m(kin),
+        "r0": r0, "r1": r1, "c0": c0, "c1": c1,
+        **_roi_kin_fields(kin, d_half_w),
         **masks,
         "zone_sub": _compute_zone_sub(zone_poly, roi_w, roi_h, res, roi_ox, roi_oy),
     }
