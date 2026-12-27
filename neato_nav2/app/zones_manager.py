@@ -324,8 +324,9 @@ class ZonesManager:
         """Partition the cleanable floor mask along wall-to-wall dividers into wall-hugging rooms."""
         mp = self._default_map_pgm(map_pgm)
         with self.lock:
+            had_prev = bool(self.data.get("cleaning_zones") or self.data.get("room_labels"))
             new_zones = partition_rooms_data(self.data, meta, mp, _slugify, self._unique_id)
-            if new_zones:
+            if new_zones or (had_prev and not self.data.get("cleaning_zones")):
                 self._save_locked()
             return copy.deepcopy(new_zones)
 

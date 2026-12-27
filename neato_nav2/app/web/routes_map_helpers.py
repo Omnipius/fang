@@ -137,6 +137,28 @@ def invalid_zone_ids(zone_ids) -> bool:
     return not isinstance(zone_ids, list) or not zone_ids or not all(is_nonempty_str(z) for z in zone_ids)
 
 
+def ensure_mirror_target_dir(hd: str) -> bool:
+    if not hd:
+        return False
+    if os.path.isdir(hd):
+        return True
+    from web.paths import ha_mirror_root_available
+    if not ha_mirror_root_available()[0]:
+        return False
+    os.makedirs(hd, exist_ok=True)
+    return True
+
+
+def restored_mirror_files(include_raw: bool, layer_files: tuple) -> tuple:
+    base = ("map.pgm", "map.yaml", "map_display.pgm", *layer_files)
+    return (*base, "map.raw.pgm") if include_raw else base
+
+
+def notify_mqtt_discovery(mgr) -> None:
+    if getattr(mgr, "mqtt_bridge", None):
+        mgr.mqtt_bridge.publish_discovery()
+
+
 def all_patches_valid(patches) -> bool:
     return isinstance(patches, list) and bool(patches) and all(valid_patch_item(p) for p in patches)
 

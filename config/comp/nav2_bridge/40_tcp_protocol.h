@@ -223,6 +223,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     last_motion_ms = esphome::millis();
     stop_wheels_only(uart);
     ctrl_mode = MODE_IDLE;
+    move_allow_rear_touch = false;
     edge_hold_rem_m = 0.0f;
     rotating_in_place = false;
     pending_motor_update = false;
@@ -291,6 +292,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         edge_graze_cushion_m = 0.0f;
       }
       ctrl_mode = MODE_PATH;
+      move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -312,6 +314,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       last_vel_ms = esphome::millis();
       last_motion_ms = last_vel_ms;
       ctrl_mode = MODE_VEL;
+      move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -354,6 +357,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_back_ox = odom_x;
       rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
+      move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -374,6 +378,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_back_ox = odom_x;
       rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
+      move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -408,6 +413,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       dock_seat_until_ms = 0;
       dock_rock_start_ms = 0;
       ctrl_mode = MODE_DOCK_BACK;
+      move_allow_rear_touch = false;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
@@ -448,8 +454,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     vac_rearm_cnt = 0;
     if (pct <= 0) {
       desired_vac_pct = 0;
-      raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
-      queue_clean_motor_off(RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
+      stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
     } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
       desired_vac_pct = 0;
       emit_frame("#E MOTOR_INTERLOCK vac\x1A");
@@ -470,8 +475,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     brush_rearm_cnt = 0;
     if (rpm <= 0) {
       desired_brush_rpm = 0;
-      raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
-      queue_clean_motor_off(RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable");
+      stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
     } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
       desired_brush_rpm = 0;
       emit_frame("#E MOTOR_INTERLOCK brush\x1A");
@@ -494,8 +498,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     side_brush_rearm_cnt = 0;
     if (pct <= 0) {
       desired_side_brush_pct = 0;
-      raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
-      queue_clean_motor_off(RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
+      stop_clean_motor(uart, RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
     } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
       desired_side_brush_pct = 0;
       emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
@@ -590,7 +593,14 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     motors_active = false;
     wheels_moving = false;
     pending_side_brush_disable = false;
+    pending_clean_off_mask = 0;
     raw_clean_motor_mask = 0;
+    desired_vac_pct = 0;
+    desired_brush_rpm = 0;
+    desired_side_brush_pct = 0;
+    vac_rearm_cnt = 0;
+    brush_rearm_cnt = 0;
+    side_brush_rearm_cnt = 0;
     rear_clear_until_ms = 0;
     clear_aux_wheel_cmds();
   } else if (starts_with(line, "SetMotor")) {

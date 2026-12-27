@@ -41,6 +41,12 @@ def wait_fresh_scan(driver, timeout: float = 1.5) -> None:
         driver._wait_fresh_scan(timeout=timeout)
 
 
+def sync_saved_kinematics_to_profiles(saved: dict) -> None:
+    from robot_profiles import has_robots_file, sync_active_robot_kinematics
+    if has_robots_file():
+        sync_active_robot_kinematics(saved)
+
+
 def _turret_extent_front(kin: dict) -> float:
     from chassis_geom import turret_extent_front_m
     return turret_extent_front_m(kin)

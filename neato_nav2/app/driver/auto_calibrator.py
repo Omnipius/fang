@@ -27,7 +27,7 @@ from driver.auto_calibrator_helpers import (
     ir_pair_arrays,
     median_clamped,
     odom_check_ready,
-    ranges_short,
+    ranges_short, sync_saved_kinematics_to_profiles,
     right_ir_in_range,
     rotate_ok,
     run_fit_pts,
@@ -429,6 +429,7 @@ class AutoCalibrator:
         sync_round_radius(validated, base)
         validated["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         saved = save_kinematics(validated)
+        sync_saved_kinematics_to_profiles(saved)
         driver.kinematics = saved
         if getattr(driver, "motion_tracker", None) is not None:
             driver.motion_tracker.wall_sensor_zero_mm = float(saved.get("wall_sensor_zero_mm", 0.0))

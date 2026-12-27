@@ -436,7 +436,7 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
         self.assertEqual(docked, [])
         self.assertIn("SetLDSRotation Off", cmds)
         self.assertIn("#AUTO OFF", cmds)
-        self.assertLess(cmds.index("SetLDSRotation Off"), cmds.index("#AUTO OFF"))
+        self.assertLess(cmds.index("#AUTO OFF"), cmds.index("SetLDSRotation Off"))
         self.assertFalse(drv_far.engaged)
         self.assertFalse(drv_far.auto_mode)
 

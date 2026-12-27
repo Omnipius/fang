@@ -317,6 +317,11 @@ def _copy_dir_files(src_dir: str, dst_dir: str) -> None:
         _copy_if_missing(src, os.path.join(dst_dir, name))
 
 
+def _seed_placeholder_if_missing(maps_dir: str) -> None:
+    if os.path.isfile(os.path.join(maps_dir, "map.pgm")): return
+    for fname in ("map.pgm", "map.yaml", "keepout_mask.pgm", "keepout_mask.yaml"):
+        _copy_if_missing(os.path.join(_PLACEHOLDER_MAPS_DIR, fname), os.path.join(maps_dir, fname))
+
 def ensure_floors_migrated(data_dir: str = None) -> dict:
     """Idempotently migrate legacy /data/{maps,zones.json,dock_calibration.json} to main_floor."""
     dd = data_dir or get_data_dir()
@@ -324,11 +329,12 @@ def ensure_floors_migrated(data_dir: str = None) -> dict:
         from web.paths_cleanup import require_valid_floors_index
         require_valid_floors_index(_index_path(dd), _read_json_safe, _valid_floors_list)
         idx = load_floors_index(dd)
-        os.makedirs(floor_paths(idx.get("active_floor"), dd)["maps_dir"], exist_ok=True)
+        md = floor_paths(idx.get("active_floor"), dd)["maps_dir"]
+        os.makedirs(md, exist_ok=True); _seed_placeholder_if_missing(md)
         return idx
     fp = floor_paths(DEFAULT_FLOOR_ID, dd)
     os.makedirs(fp["maps_dir"], exist_ok=True)
-    _copy_dir_files(os.path.join(dd, "maps"), fp["maps_dir"])
+    _copy_dir_files(os.path.join(dd, "maps"), fp["maps_dir"]); _seed_placeholder_if_missing(fp["maps_dir"])
     _copy_if_exists(os.path.join(dd, "zones.json"), fp["zones_json"])
     _copy_if_exists(os.path.join(dd, "dock_calibration.json"), fp["dock_cal_json"])
     return save_floors_index(_default_index(), dd)

@@ -436,6 +436,7 @@ def partition_rooms_data(data: dict, meta: dict, map_pgm: str, slugify_fn, uniqu
         return []
     free = _load_free_mask(map_pgm, meta)
     if not np.any(free):
+        data["cleaning_zones"], data["room_labels"] = [], []
         return []
     main_free = _largest_free_component(free)
     if "room_dividers" not in data:

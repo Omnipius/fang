@@ -209,6 +209,139 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertTrue(np.any(solid_full[0:10, 0:10]))
         self.assertFalse(np.any(small_full[0:10, 0:10]))
 
+    def test_firmware_clean_off_order_brush_exclusion_and_rear_touch_reset(self):
+        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        def_pos = bundle.index("inline void disable_clean_motors_queue()")
+        use_pos = bundle.index("handle_dock_power_check(")
+        self.assertLess(def_pos, use_pos)
+        self.assertIn('clear_aux_matching(const char *needle, const char *exclude = nullptr)', bundle)
+        self.assertIn('queue_clean_motor_off(RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");', bundle)
+        self.assertIn('stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");', bundle)
+        self.assertGreaterEqual(bundle.count("move_allow_rear_touch = false;"), 10)
+        p_sched = bundle[bundle.index("inline void run_passive_scheduler("):]
+        self.assertLess(p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"), p_sched.index("if (aux_head != aux_tail)"))
+        tm_off = bundle[bundle.index('if (line == "TestMode Off")'):bundle.index('} else if (starts_with(line, "SetMotor"))')]
+        self.assertIn("pending_clean_off_mask = 0;", tm_off)
+        self.assertIn("desired_vac_pct = 0;", tm_off)
+
+    def test_frontier_teardown_and_auto_cal_profile_sync(self):
+        from driver.frontier_explorer import _send_explore_teardown_cmds, FrontierExplorer
+        seq = []
+        drv = SimpleNamespace(_send_line=lambda c: seq.append(c), _handshake_cmd=lambda c, **_k: seq.append(c), side_brush_on=True)
+        _send_explore_teardown_cmds(drv)
+        self.assertEqual(seq, ["#STOP", "#AUTO OFF", "SetLDSRotation Off", "TestMode Off"])
+        exp = FrontierExplorer(drv)
+        exp._disengage_after_explore()
+        self.assertFalse(drv.side_brush_on)
+        from driver.auto_calibrator_helpers import sync_saved_kinematics_to_profiles
+        with patch("robot_profiles.has_robots_file", return_value=True), patch("robot_profiles.sync_active_robot_kinematics") as spy:
+            sync_saved_kinematics_to_profiles({"wheel_base_m": 0.26})
+        spy.assert_called_once_with({"wheel_base_m": 0.26})
+
+    def test_motion_proto_default_and_calibrator_bridge_gen(self):
+        from driver.motion_primitives import MotionPrimitivesMixin
+        sent = []
+
+        class _M(MotionPrimitivesMixin):
+            def _send_line(self, line):
+                sent.append(line)
+
+        _M()._send_move_m(-0.1, 0.06, allow_rear_touch=True)
+        self.assertEqual(sent, ["#MOVE -100 60"])
+        from kinematics_calibrator import KinematicsCalibrator
+        cal = KinematicsCalibrator("10.0.0.2", 9100, "", "", bridge_gen=2)
+        self.assertEqual(cal.default_bridge_gen, 2)
+
+    def test_map_yaml_quoted_flow_origin_and_rotated_companion_prune(self):
+        import map_yaml as my
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            yp = p / "map.yaml"
+            yp.write_text('image: map.pgm\nresolution: 0.02\norigin: ["-1.5", "-2.5", "0.0"]\n', encoding="utf-8")
+            meta = my.parse_map_yaml(str(yp))
+            self.assertEqual(meta["origin"], [-1.5, -2.5, 0.0])
+            (p / "sensor_features.json").write_text("[]", encoding="utf-8")
+            (p / "last_pose.json").write_text("{}", encoding="utf-8")
+            (p / "map.pgm").write_bytes(b"P5\n2 2\n255\n\xfe\xfe\xfe\xfe")
+            my._refresh_normalized_companions(str(p / "map.pgm"), rotated=True)
+            self.assertFalse((p / "sensor_features.json").exists())
+            self.assertFalse((p / "last_pose.json").exists())
+
+    def test_standalone_placeholder_seed_and_blank_map_render(self):
+        import web.paths as wp
+        import web.map_render as mr
+        with tempfile.TemporaryDirectory() as td:
+            wp.ensure_floors_migrated(td)
+            mp = pathlib.Path(wp.floor_paths(wp.DEFAULT_FLOOR_ID, td)["map_pgm"])
+            self.assertTrue(mp.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            missing = {"MAP_PGM": str(pathlib.Path(td) / "map.pgm"), "MAP_IR_PGM": str(pathlib.Path(td) / "map_ir.pgm"), "MAP_DISPLAY_PGM": str(pathlib.Path(td) / "map_display.pgm"), "MAP_LIDAR_PGM": str(pathlib.Path(td) / "map_lidar.pgm")}
+            for layer in ("composite", "nav", "ir", "lidar"):
+                png = mr._render_static_map_png(layer=layer, paths=missing)
+                self.assertTrue(png.startswith(b"\x89PNG"))
+
+    def test_floor_switch_resets_and_restores_error_and_mission_overlays(self):
+        import web.routes_floors as rf
+        mgr = SimpleNamespace(error_state={"code": "E1"}, latest_status={"amcl": [1.0, 2.0, 0.0]}, meta={}, zones_mgr=None, last_amcl=[1.0, 2.0, 0.0], has_known_pose=True, last_preview={}, _last_pose_save_ts=1.0, _last_saved_pose=None, zones_version=3)
+        mission = SimpleNamespace(active_tracker="trk", completed_zones={"z1"}, active_zones=["z1"], active_zone_id="z1", active_phase="sweep", wp_index=4, wp_total=10)
+        snap = rf._snapshot_mgr_floor(mgr, mission)
+        rf._reset_floor_overlays(mgr, mission=mission)
+        self.assertIsNone(mgr.error_state)
+        self.assertEqual((mission.active_zones, mission.active_zone_id, mission.active_phase, mission.wp_index, mission.wp_total), ([], None, "", 0, 0))
+        rf._restore_mgr_floor(mgr, snap, mission=mission)
+        self.assertEqual(mgr.error_state, {"code": "E1"})
+        self.assertEqual((mission.active_zones, mission.wp_index, mission.wp_total), (["z1"], 4, 10))
+
+    def test_map_patch_mirror_raw_discovery_and_empty_map_room_clear(self):
+        import web.routes_map_helpers as rmh
+        import room_partition as rpart
+        import numpy as np
+        self.assertIn("map.raw.pgm", rmh.restored_mirror_files(True, ("map_lidar.pgm",)))
+        self.assertNotIn("map.raw.pgm", rmh.restored_mirror_files(False, ("map_lidar.pgm",)))
+        mgr = SimpleNamespace(mqtt_bridge=MagicMock())
+        rmh.notify_mqtt_discovery(mgr)
+        mgr.mqtt_bridge.publish_discovery.assert_called_once()
+        with tempfile.TemporaryDirectory() as td:
+            mp = pathlib.Path(td) / "map.pgm"
+            mp.write_bytes(b"P5\n4 4\n255\n" + b"\x00" * 16)
+            data = {"cleaning_zones": [{"id": "old"}], "room_labels": [{"id": "old"}]}
+            out = rpart.partition_rooms_data(data, {"resolution": 0.05, "origin": [0, 0, 0]}, str(mp), lambda s: s, lambda p, _s: p)
+            self.assertEqual(out, [])
+            self.assertEqual(data["cleaning_zones"], [])
+            self.assertEqual(data["room_labels"], [])
+
+    def test_opened_cells_mask_includes_cleared_255_cells(self):
+        import numpy as np
+        import local_stripe_replan as lsr
+        base = np.array([[254, 254], [0, 254]], dtype=np.uint8)
+        live = np.array([[255, 254], [254, 254]], dtype=np.uint8)
+        mask = lsr._opened_cells_mask(base, live, np.ones((2, 2), dtype=bool))
+        self.assertTrue(bool(mask[0, 0]))
+        self.assertTrue(bool(mask[1, 0]))
+        self.assertFalse(bool(mask[0, 1]))
+
+    def test_supervisor_port_dynamic_index_title_and_per_anchor_cache(self):
+        import ha_supervisor as hs
+        import web.config as wcfg
+        import web.routes_control as rc
+        self.assertEqual(hs._parse_port("bad", 80), 80)
+        self.assertEqual(hs._parse_port("99999", 80), 80)
+        self.assertEqual(hs._parse_port("8080", 80), 8080)
+        rc._INDEX_HTML_CACHE[0] = None
+        with patch("builtins.open", unittest.mock.mock_open(read_data="<title>__ROBOT_NAME__</title>")), \
+             patch("web.routes_control._compute_asset_ver", return_value="1"), \
+             patch("web.routes_control._active_robot_display_name", side_effect=["BotA", "BotB"]):
+            self.assertEqual(rc._read_index_html(), "<title>BotA</title>")
+            self.assertEqual(rc._read_index_html(), "<title>BotB</title>")
+        rc._INDEX_HTML_CACHE[0] = None
+        with patch.object(wcfg, "SUPERVISOR_TOKEN", "tok"), \
+             patch.dict(wcfg._HA_DEV_ENTITIES_CACHE, {}, clear=True), \
+             patch.object(wcfg, "supervisor_request", side_effect=[(200, '["sensor.a_fuel_percent"]'), (200, '["sensor.b_fuel_percent"]')]) as mr:
+            self.assertEqual(wcfg._ha_device_entities("switch.a_nav2_bridge"), ["sensor.a_fuel_percent"])
+            self.assertEqual(wcfg._ha_device_entities("switch.b_nav2_bridge"), ["sensor.b_fuel_percent"])
+            self.assertEqual(wcfg._ha_device_entities("switch.a_nav2_bridge"), ["sensor.a_fuel_percent"])
+            self.assertEqual(mr.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

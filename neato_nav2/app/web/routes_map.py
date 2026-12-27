@@ -33,10 +33,12 @@ from web.map_render import (  # noqa: F401
 from web.routes_control import _json_bg, run_bg
 from web.routes_map_helpers import (
     apply_patches_to_file as _apply_patches_to_file, copy_map_atomic as _copy_map_atomic,
+    ensure_mirror_target_dir as _ensure_mirror_target_dir,
     extract_valid_patches as _extract_valid_patches, invalid_zone_ids as _invalid_zone_ids,
+    notify_mqtt_discovery as _notify_mqtt_discovery,
     parse_bool_fields as _parse_bool_fields, parse_lane_spacing_opt as _parse_lane_spacing_opt,
     parse_layer_flags as _parse_layer_flags, parse_mapping_mode as _parse_mapping_mode,
-    remove_file_quiet as _remove_file_quiet,
+    remove_file_quiet as _remove_file_quiet, restored_mirror_files as _restored_mirror_files,
 )
 
 
@@ -143,11 +145,11 @@ def _do_map_clean_impl(mgr) -> dict:
 _RESTORE_LAYER_FILES = ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml")
 
 
-def _mirror_restored_layers(maps_dir: str, hd: str) -> None:
-    if not (hd and os.path.isdir(hd)):
+def _mirror_restored_layers(maps_dir: str, hd: str, include_raw: bool = False) -> None:
+    if not _ensure_mirror_target_dir(hd):
         return
     from web.paths import write_mirror_hash
-    for name in ("map.pgm", "map.yaml", "map_display.pgm", *_RESTORE_LAYER_FILES):
+    for name in _restored_mirror_files(include_raw, _RESTORE_LAYER_FILES):
         src = os.path.join(maps_dir, name)
         if os.path.isfile(src):
             _copy_map_atomic(src, os.path.join(hd, name))
@@ -199,10 +201,11 @@ def _do_map_patch_cells_impl(mgr, patches: list, include_raw: bool) -> dict:
     from web.paths import ha_floor_mirror_dir
     ap = _active_map_paths()
     changed = {os.path.basename(p): _apply_patches_to_file(p, patches) for p in _patch_targets(include_raw)}
-    _mirror_restored_layers(ap["maps_dir"], ha_floor_mirror_dir())
+    _mirror_restored_layers(ap["maps_dir"], ha_floor_mirror_dir(), include_raw=include_raw)
     _remove_live_env_files()
     rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, ap["map_pgm"])
     mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+    _notify_mqtt_discovery(mgr)
     if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
         mgr.stop_stack()
     return {"success": True, "patched": changed, "room_count": len(rooms)}

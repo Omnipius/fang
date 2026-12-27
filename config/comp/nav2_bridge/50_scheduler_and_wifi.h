@@ -187,7 +187,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         desired_brush_rpm = 0;
         brush_rearm_cnt = 0;
         raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
-        queue_clean_motor_off(RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable");
+        queue_clean_motor_off(RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
         emit_frame("#E BRUSH_STALLED\x1A");
         return;
       }
@@ -352,20 +352,6 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
 
-  if (aux_head != aux_tail) {
-    std::string cmd = aux_queue[aux_head];
-    aux_head = (aux_head + 1) % AUX_CAP;
-    if (starts_with(cmd, "SetMotor") && is_nonzero_wheel_cmd(cmd)) {
-      wheels_moving = true;
-      motors_active = true;
-      last_motion_ms = now_ms;
-    }
-    write_uart_line(uart, cmd);
-    wait_state = WAIT_AUX;
-    wait_sent_ms = now_ms;
-    return;
-  }
-
   if (pending_clean_off_mask & RAW_CLEAN_VAC) {
     pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;
     write_uart_line(uart, "SetMotor VacuumOff");
@@ -384,6 +370,20 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     pending_side_brush_disable = false;
     pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
     write_uart_line(uart, "SetMotor SideBrushDisable");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+
+  if (aux_head != aux_tail) {
+    std::string cmd = aux_queue[aux_head];
+    aux_head = (aux_head + 1) % AUX_CAP;
+    if (starts_with(cmd, "SetMotor") && is_nonzero_wheel_cmd(cmd)) {
+      wheels_moving = true;
+      motors_active = true;
+      last_motion_ms = now_ms;
+    }
+    write_uart_line(uart, cmd);
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;
     return;

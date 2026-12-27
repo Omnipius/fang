@@ -17,17 +17,28 @@ from web.routes_control import run_bg
 from zones_manager import ZonesManager
 
 
+def _reset_mission_overlays(mission) -> None:
+    if mission is None:
+        return
+    mission.active_tracker = None
+    mission.completed_zones = set()
+    mission.active_zones = []
+    mission.active_zone_id = None
+    mission.active_phase = ""
+    mission.wp_index = 0
+    mission.wp_total = 0
+
+
 def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
     mgr.last_preview = {"waypoints": [], "segments": [], "stats": {}}
+    mgr.error_state = None
     pose, known = load_persisted_pose(pose_path) if pose_path else ([0.0, 0.0, 0.0], False)
     mgr.last_amcl, mgr.has_known_pose = pose, known
     mgr._last_pose_save_ts, mgr._last_saved_pose = 0.0, None
     if isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = list(pose)
     mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
-    if mission is not None:
-        mission.active_tracker = None
-        mission.completed_zones = set()
+    _reset_mission_overlays(mission)
 
 
 def _load_floor_meta(fp: dict, floor_id: str = "") -> tuple:
@@ -196,12 +207,21 @@ def _rollback_active_floor(prev_floor: str) -> None:
 def _snapshot_mission(mission):
     if mission is None:
         return None
-    return (getattr(mission, "active_tracker", None), set(getattr(mission, "completed_zones", set()) or set()))
+    return (
+        getattr(mission, "active_tracker", None),
+        set(getattr(mission, "completed_zones", set()) or set()),
+        list(getattr(mission, "active_zones", []) or []),
+        getattr(mission, "active_zone_id", None),
+        getattr(mission, "active_phase", ""),
+        getattr(mission, "wp_index", 0),
+        getattr(mission, "wp_total", 0),
+    )
 
 
 def _restore_mission(mission, msnap) -> None:
     if mission is not None and msnap is not None:
-        mission.active_tracker, mission.completed_zones = msnap
+        (mission.active_tracker, mission.completed_zones, mission.active_zones,
+         mission.active_zone_id, mission.active_phase, mission.wp_index, mission.wp_total) = msnap
 
 
 def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
@@ -212,14 +232,14 @@ def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
         getattr(mgr, "last_amcl", None), getattr(mgr, "has_known_pose", False),
         getattr(mgr, "last_preview", None), getattr(mgr, "_last_pose_save_ts", 0.0),
         getattr(mgr, "_last_saved_pose", None), getattr(mgr, "zones_version", 0),
-        amcl, _snapshot_mission(mission),
+        getattr(mgr, "error_state", None), amcl, _snapshot_mission(mission),
     )
 
 
 def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
     (mgr.meta, mgr.zones_mgr, mgr.last_amcl, mgr.has_known_pose,
      mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
-     mgr.zones_version, amcl, msnap) = snap
+     mgr.zones_version, mgr.error_state, amcl, msnap) = snap
     if amcl is not None and isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = amcl
     _restore_mission(mission, msnap)

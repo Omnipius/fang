@@ -117,11 +117,23 @@ def _overlay_sensor_markers(
         _paint_feature_marker(rgb, f, h, w, res, ox, oy, show_glass, show_low, show_recessed)
 
 
+def _blank_unknown_rgb(w: int = 160, h: int = 160) -> np.ndarray:
+    return np.full((h, w, 3), (148, 163, 184), dtype=np.uint8)
+
+
+def _blank_unknown_png(w: int = 160, h: int = 160) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(_blank_unknown_rgb(w, h), mode="RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _render_ir_layer_png(paths: dict = None) -> bytes:
     p = _resolve_paths(paths)
-    buf = io.BytesIO()
     has_ir = os.path.exists(p["MAP_IR_PGM"])
     src = p["MAP_IR_PGM"] if has_ir else p["MAP_PGM"]
+    if not os.path.exists(src):
+        return _blank_unknown_png()
+    buf = io.BytesIO()
     with Image.open(src) as im:
         arr = np.array(im.convert("L"))
     rgb = np.full((*arr.shape, 3), (148, 163, 184), dtype=np.uint8)
@@ -284,6 +296,8 @@ def _apply_discrepancy_and_markers(rgb: np.ndarray, ir_arr, meta, paths: dict, f
 
 
 def _render_base_nav_rgb(map_pgm: str) -> tuple:
+    if not os.path.exists(map_pgm):
+        return np.full((160, 160), 205, dtype=np.uint8), _blank_unknown_rgb()
     with Image.open(map_pgm) as im:
         nav_arr = np.array(im.convert("L"))
     rgb = np.full((*nav_arr.shape, 3), (148, 163, 184), dtype=np.uint8)
@@ -332,6 +346,19 @@ def _apply_fallback_composite_overlays(rgb: np.ndarray, meta, show_lidar: bool, 
         _overlay_sensor_markers(rgb, meta, paths=paths, show_glass=flags["glass"], show_low=flags["low"], show_recessed=flags["recessed"])
 
 
+def _render_layer_fallback_png(layer: str, meta, show_lidar: bool, show_ir: bool, p: dict, layer_flags) -> bytes:
+    src = _pick_layer_pgm(layer, paths=p)
+    if not os.path.exists(src):
+        return _blank_unknown_png()
+    buf = io.BytesIO()
+    with Image.open(src) as im:
+        rgb = np.array(im.convert("RGB"))
+    if layer == "composite":
+        _apply_fallback_composite_overlays(rgb, meta, show_lidar, show_ir, p, layer_flags)
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _render_static_map_png(
     layer: str = "composite", meta: dict = None, show_lidar: bool = True, show_ir: bool = True,
     paths: dict = None, layer_flags: dict = None,
@@ -341,10 +368,4 @@ def _render_static_map_png(
         return _render_ir_layer_png(paths=p)
     if layer == "composite" and os.path.exists(p["MAP_PGM"]):
         return _render_composite_map_png(meta=meta, show_lidar=show_lidar, show_ir=show_ir, paths=p, layer_flags=layer_flags)
-    buf = io.BytesIO()
-    with Image.open(_pick_layer_pgm(layer, paths=p)) as im:
-        rgb = np.array(im.convert("RGB"))
-    if layer == "composite":
-        _apply_fallback_composite_overlays(rgb, meta, show_lidar, show_ir, p, layer_flags)
-    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
-    return buf.getvalue()
+    return _render_layer_fallback_png(layer, meta, show_lidar, show_ir, p, layer_flags)

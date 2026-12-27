@@ -198,7 +198,7 @@ class KinematicsCalibrator:
         self.robot_port = int(robot_port)
         self.bridge_switch_entity = (bridge_switch_entity or "").strip()
         self.sup_token = (sup_token or "").strip()
-        self.bridge_gen = int(bridge_gen or 3)
+        self.bridge_gen = self.default_bridge_gen = int(bridge_gen or 3)
         self.logger = logger
         self.lock = threading.Lock()
         self.active = False

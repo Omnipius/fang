@@ -59,8 +59,8 @@ def _send_explore_teardown_cmds(drv):
         if hasattr(drv, "_send_line"):
             drv._send_line("#STOP")
         if hasattr(drv, "_handshake_cmd"):
-            drv._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
             drv._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+            drv._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
             drv._handshake_cmd("TestMode Off", wait_s=1.5)
     except Exception as exc:
         _log(drv, f"Post-save disengage command warning: {exc}")
@@ -271,7 +271,7 @@ class FrontierExplorer:
 
     def _disengage_after_explore(self):
         drv = self.driver
-        drv.engaged = drv.auto_mode = drv.vacuum_on = drv.brush_on = False
+        drv.engaged = drv.auto_mode = drv.vacuum_on = drv.brush_on = drv.side_brush_on = False
         if getattr(drv, "sock", None) is not None:
             self._teardown_explore_sock(drv)
         if hasattr(drv, "ha_switch"):

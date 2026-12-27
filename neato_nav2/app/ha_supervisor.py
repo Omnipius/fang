@@ -6,8 +6,16 @@ import http.client
 import json
 import os
 
+def _parse_port(raw: str, default: int = 80) -> int:
+    try:
+        val = int(str(raw or "").strip() or str(default))
+        return val if 1 <= val <= 65535 else default
+    except (TypeError, ValueError):
+        return default
+
+
 _SUPERVISOR_HOST = os.environ.get("SUPERVISOR_HOST", "supervisor").strip() or "supervisor"
-_SUPERVISOR_PORT = int(os.environ.get("SUPERVISOR_PORT", "80") or "80")
+_SUPERVISOR_PORT = _parse_port(os.environ.get("SUPERVISOR_PORT", "80"), 80)
 
 
 def has_supervisor(token: str = None) -> bool:

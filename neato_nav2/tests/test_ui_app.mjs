@@ -2766,7 +2766,7 @@ test('Wave AJ review v33: floor reset clears zones, calib_active locks, multi-si
   const dpts = Array.from(vm.runInContext('globalThis.__dockPts', sandbox));
   assert.ok(dpts.length > 0 && dpts.every((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])));
   assert.equal(sandbox.formatCalibUserSummary({ wheel_base_m: 'bad' }), '');
-  assert.equal(sandbox.formatCalibUserSummary({ wheel_base_m: 0.25, d_half_w: 'bad' }), 'D-shape · Wheelbase 0.250 m');
+  assert.equal(sandbox.formatCalibUserSummary({ wheel_base_m: 0.25, d_half_w: 'bad' }), 'Saved: D-shape · Wheelbase 0.250 m');
   // 7. toggleRoomSelection and toggleAllRooms clear highlightedItem
   vm.runInContext('zones.cleaning_zones = [{ id: "r1", name: "R1" }]; highlightedItem = { kind: "keepout", id: "k1" };', sandbox);
   sandbox.toggleRoomSelection('r1');
@@ -3473,4 +3473,78 @@ test('Calibration modal close unlocks UI, robot mutations guard active robot, ca
   await sandbox.openTuningModal();
   assert.match(getEl('toast_txt').innerText, /Unable to load robot profiles/i);
   void doc;
+});
+
+test('Auto-cal cancel routing, preset reset confirm, robot switch telemetry reset, tuning load guard, and calibration lock hint', async () => {
+  const calls = [];
+  let confirmAns = false;
+  let tuningFail = false;
+  const ctx = loadAppSandbox(async (url, opts) => {
+    calls.push({ url, method: opts?.method || 'GET' });
+    if (url === 'api/robots') return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Slugo', model: 'neato_d3_d7', tuning: {} }, { id: 'r2', name: 'Upstairs', model: 'generic_round', tuning: {} }], models: [], tuning_schema: [{ key: 'lane_spacing_m', label: 'Lane Spacing', group: 'planning', type: 'float', unit: 'm', min: 0.12, max: 0.35, step: 0.005, default: 0.19 }] }) };
+    if (url === 'api/robots/default/tuning' && tuningFail) return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+    return { ok: true, status: 200, json: async () => ({ success: true, status: { active: false } }) };
+  });
+  const { sandbox, getEl } = ctx;
+  sandbox.uiConfirm = async () => confirmAns;
+
+  // cancelCalib routes to auto_stop when driver reports auto_cal busy before hydration
+  vm.runInContext('autoCalActive = false; st = { nav_state: "nav", status: { engaged: true, busy: "auto_cal" }, mission: { state: "idle" } };', sandbox);
+  await sandbox.cancelCalib();
+  assert.ok(calls.some((c) => c.url === 'api/calibration/auto_stop'));
+
+  // Edit robot preset change aborts PATCH when user declines confirmation
+  calls.length = 0;
+  vm.runInContext('robotsData = { active_robot: "default", robots: [{ id: "default", name: "Slugo", model: "neato_d3_d7" }], models: [], tuning_schema: [] }; robotEditId = "default";', sandbox);
+  getEl('rd_model').value = 'generic_round';
+  getEl('rd_name').value = 'Slugo';
+  getEl('rd_host').value = '10.0.0.2';
+  await sandbox.saveRobotModal();
+  assert.equal(calls.filter((c) => c.method === 'PATCH').length, 0);
+  confirmAns = true;
+  await sandbox.saveRobotModal();
+  assert.equal(calls.filter((c) => c.method === 'PATCH').length, 1);
+
+  // resetRobotTelemetryState clears stale fault/battery and syncRobotTitle updates header/title
+  vm.runInContext('st = { error_state: { code: "E1" }, last_known_fuel_pct: 55, nav_state: "nav", status: { engaged: true }, mission: { state: "running" } };', sandbox);
+  sandbox.resetRobotTelemetryState();
+  assert.equal(vm.runInContext('st.error_state', sandbox), null);
+  assert.equal(vm.runInContext('st.last_known_fuel_pct', sandbox), null);
+  assert.equal(vm.runInContext('st.nav_state', sandbox), 'standby');
+  sandbox.syncRobotTitle({ name: 'Upstairs' });
+  assert.equal(sandbox.document.title, 'Upstairs');
+  assert.equal(getEl('app_title').textContent, 'Upstairs Control');
+
+  // openTuningModal disables save/reset on failed fetch and displays neutral default hint
+  tuningFail = true;
+  await sandbox.openTuningModal();
+  assert.equal(getEl('btn_tuning_save').disabled, true);
+  assert.equal(getEl('btn_tuning_reset_all').disabled, true);
+  assert.equal(sandbox.tuningDefLabel({ key: 'lane_spacing_m', default: 0.19 }, {}), 'def: —');
+
+  // syncCalibButtons enables Auto-Calibrate All when engaged & idle and shows explanatory hint
+  getEl('calib_modal').open = true;
+  vm.runInContext('activeCalibFlag = false; autoCalActive = false; calibLoading = false; calibActionsInFlight = 0; calibPreserveErr = false; calibPollErrShown = false; st = { nav_state: "standby", stack_mode: "nav", status: { engaged: true }, mission: { state: "idle" } };', sandbox);
+  sandbox.syncCalibButtons(true);
+  assert.equal(getEl('btn_cal_auto_all').disabled, false);
+  assert.equal(getEl('btn_cal_fw').disabled, true);
+  assert.match(getEl('calib_status').innerText, /Auto-Calibrate All/i);
+
+  // Saved summary prefix and busy robot button locking
+  assert.match(sandbox.formatCalibUserSummary({ chassis_shape: 'd_shape', wheel_base_m: 0.2555, d_half_w: 0.168 }), /^Saved: D-shape/);
+  vm.runInContext('robotsData = { active_robot: "default", robots: [{ id: "default" }, { id: "r2" }], models: [], tuning_schema: [] };', sandbox);
+  sandbox.syncFloorSelectLock({ active: true, stopping: false, inMap: false, docking: false, calibOn: false });
+  assert.equal(getEl('btn_robot_del').disabled, true);
+  assert.equal(getEl('btn_robot_edit').disabled, true);
+
+  // cal_model_select change does not dirty manual calibration; Enter in draw_name saves polygon
+  sandbox.bindCalibDirtyInputs();
+  vm.runInContext('calibManualDirty = false;', sandbox);
+  getEl('cal_model_select')._emit('change');
+  assert.equal(vm.runInContext('calibManualDirty', sandbox), false);
+  let finished = false;
+  sandbox.finishPoly = async () => { finished = true; };
+  vm.runInContext('mode = "draw_ko"; polyPts = [[0,0],[1,0],[1,1]];', sandbox);
+  sandbox.handleDrawKey({ key: 'Enter', target: { id: 'draw_name', tagName: 'INPUT' }, preventDefault() {} });
+  assert.equal(finished, true);
 });

@@ -355,6 +355,10 @@ def _opened_area_valid(bbox_pts: list, n_clr: int, n_zone: int, res: float) -> b
     return bool(bbox_pts) and area_cells_for_m2(0.06, res, min_cells=12) <= n_clr <= 0.35 * max(1, n_zone)
 
 
+def _opened_cells_mask(base_sub: np.ndarray, live_sub: np.ndarray, zmask: np.ndarray) -> np.ndarray:
+    return (((base_sub < 230) & (live_sub >= 230)) | (live_sub == 255)) & zmask
+
+
 def _opened_bbox_from_loaded(loaded: tuple, zone_poly: list, tracker):
     base_arr, live_arr, res, ox, oy = loaded
     h, w = base_arr.shape
@@ -362,7 +366,7 @@ def _opened_bbox_from_loaded(loaded: tuple, zone_poly: list, tracker):
     if r0 >= r1 or c0 >= c1:
         return None, None
     zmask = _compute_zone_sub(zone_poly, c1 - c0, r1 - r0, res, roi_ox, roi_oy)
-    cleared_full, bbox_pts = _cleared_world_pts((base_arr[r0:r1, c0:c1] < 230) & (live_arr[r0:r1, c0:c1] >= 230) & zmask, tracker, h, w, r0, c0, ox, oy, res)
+    cleared_full, bbox_pts = _cleared_world_pts(_opened_cells_mask(base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1], zmask), tracker, h, w, r0, c0, ox, oy, res)
     if not _opened_area_valid(bbox_pts, int(np.count_nonzero(cleared_full)), int(np.count_nonzero(zmask)), res):
         return None, None
     return bbox_pts, (h, w)

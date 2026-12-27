@@ -95,11 +95,18 @@ _HA_DEV_CACHE_LOCK = threading.Lock()
 _ENTITY_ID_RE = re.compile(r"^[a-z_]+\.[a-z0-9_]+\Z")
 
 
+def _cache_entry_for(anchor_entity: str):
+    entry = _HA_DEV_ENTITIES_CACHE.get(anchor_entity)
+    return entry if isinstance(entry, dict) else None
+
+
 def _cache_fresh_for(anchor_entity: str, now: float) -> bool:
-    if _HA_DEV_ENTITIES_CACHE["anchor"] != anchor_entity:
+    entry = _cache_entry_for(anchor_entity)
+    if entry is None:
         return False
-    ttl = 300.0 if _HA_DEV_ENTITIES_CACHE["entities"] else 45.0
-    return _HA_DEV_ENTITIES_CACHE["ts"] > 0.0 and (now - _HA_DEV_ENTITIES_CACHE["ts"]) < ttl
+    ts = float(entry.get("ts") or 0.0)
+    ttl = 300.0 if entry.get("entities") else 45.0
+    return ts > 0.0 and (now - ts) < ttl
 
 
 def _fetch_device_entities_raw(anchor_entity: str) -> list:
@@ -117,7 +124,7 @@ def _ha_device_entities(anchor_entity: str) -> list:
     now = time.monotonic()
     with _HA_DEV_CACHE_LOCK:
         if _cache_fresh_for(anchor_entity, now):
-            return list(_HA_DEV_ENTITIES_CACHE["entities"])
+            return list(_HA_DEV_ENTITIES_CACHE[anchor_entity]["entities"])
     if not _anchor_ready(anchor_entity):
         return []
     try:
@@ -125,7 +132,7 @@ def _ha_device_entities(anchor_entity: str) -> list:
     except Exception:
         ents = []
     with _HA_DEV_CACHE_LOCK:
-        _HA_DEV_ENTITIES_CACHE.update({"anchor": anchor_entity, "ts": now, "entities": ents})
+        _HA_DEV_ENTITIES_CACHE[anchor_entity] = {"ts": now, "entities": ents}
     return list(ents)
 
 

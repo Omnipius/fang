@@ -230,12 +230,25 @@ def _compute_asset_ver() -> str:
     return f"{ADDON_VERSION}-{h.hexdigest()[:8]}"
 
 
+def _lookup_active_robot_name() -> str:
+    from robot_profiles import get_active_robot, has_robots_file
+    if not has_robots_file():
+        return ""
+    return str((get_active_robot() or {}).get("name") or "").strip()
+
+
+def _active_robot_display_name() -> str:
+    try:
+        return _lookup_active_robot_name() or ROBOT_NAME
+    except Exception:
+        return ROBOT_NAME
+
+
 def _read_index_html() -> str:
     if _INDEX_HTML_CACHE[0] is None:
         with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
-            raw = f.read().replace("__ROBOT_NAME__", html.escape(ROBOT_NAME))
-            _INDEX_HTML_CACHE[0] = raw.replace("__ASSET_VER__", html.escape(_compute_asset_ver()))
-    return _INDEX_HTML_CACHE[0]
+            _INDEX_HTML_CACHE[0] = f.read().replace("__ASSET_VER__", html.escape(_compute_asset_ver()))
+    return _INDEX_HTML_CACHE[0].replace("__ROBOT_NAME__", html.escape(_active_robot_display_name()))
 
 
 _HTML_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'self' *"

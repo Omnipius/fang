@@ -389,13 +389,14 @@ inline bool queue_aux(const std::string &cmd) {
   return true;
 }
 
-inline void clear_aux_matching(const char *needle) {
+inline void clear_aux_matching(const char *needle, const char *exclude = nullptr) {
   std::string kept[AUX_CAP];
   int n = 0;
   int idx = aux_head;
   while (idx != aux_tail) {
     const std::string &c = aux_queue[idx];
-    if (c.find(needle) == std::string::npos) {
+    bool match = (c.find(needle) != std::string::npos) && (!exclude || c.find(exclude) == std::string::npos);
+    if (!match) {
       kept[n++] = c;
     }
     idx = (idx + 1) % AUX_CAP;
@@ -415,13 +416,24 @@ inline bool side_brush_needs_disable() {
          ((pending_clean_off_mask & RAW_CLEAN_SIDE) != 0);
 }
 
-inline void queue_clean_motor_off(uint8_t bit, const char *needle, const char *off_cmd) {
-  clear_aux_matching(needle);
+inline void queue_clean_motor_off(uint8_t bit, const char *needle, const char *off_cmd, const char *exclude = nullptr) {
+  clear_aux_matching(needle, exclude);
   if (queue_aux(off_cmd)) {
     pending_clean_off_mask &= (uint8_t) ~bit;
   } else {
     pending_clean_off_mask |= bit;
   }
+}
+
+inline void stop_clean_motor(esphome::uart::UARTComponent *uart, uint8_t bit, const char *needle, const char *off_cmd, const char *exclude = nullptr) {
+  raw_clean_motor_mask &= (uint8_t) ~bit;
+  if (auto_mode || passive_mode) {
+    queue_clean_motor_off(bit, needle, off_cmd, exclude);
+    return;
+  }
+  clear_aux_matching(needle, exclude);
+  pending_clean_off_mask &= (uint8_t) ~bit;
+  if (uart) write_uart_line(uart, off_cmd);
 }
 
 inline bool next_ws_token(const std::string &s, size_t &pos, std::string &tok) {
@@ -603,6 +615,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   raw_clean_motor_mask = 0;
   clear_aux();
   rear_clear_until_ms = 0;
+  move_allow_rear_touch = false;
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
   desired_side_brush_pct = 0;

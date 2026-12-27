@@ -26,7 +26,7 @@ DEFAULT_MAP_META = {
 
 
 def _parse_float_token(tok: str) -> float:
-    clean = _strip_yaml_props(tok).strip()
+    clean = _unquote_scalar(_strip_yaml_props(tok).strip()).strip()
     if not clean: raise ValueError("empty list item")
     return float(clean)
 
@@ -406,9 +406,10 @@ def _write_empty_outlines_local(maps_dir: str) -> None:
         _remove_quiet(tmp)
 
 
-def _refresh_normalized_companions(pgm_path: str) -> None:
+def _refresh_normalized_companions(pgm_path: str, rotated: bool = False) -> None:
     d = os.path.dirname(pgm_path) or "."
-    for name in _STALE_NORM_COMPANIONS:
+    extra = ("sensor_features.json", "last_pose.json") if rotated else ()
+    for name in (*_STALE_NORM_COMPANIONS, *extra):
         _remove_quiet(os.path.join(d, name))
     _write_empty_outlines_local(d)
     raw_p = os.path.join(d, "map.raw.pgm")
@@ -417,7 +418,7 @@ def _refresh_normalized_companions(pgm_path: str) -> None:
         shutil.copy2(pgm_path, raw_p)
 
 
-def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: str) -> None:
+def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: str, rotated: bool = False) -> None:
     import shutil
     from web.paths import write_mirror_hash
     for src in (pgm_path, yaml_path):
@@ -425,7 +426,7 @@ def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: st
         tmp = f"{dst}.tmp.{os.getpid()}"
         shutil.copy2(src, tmp)
         os.replace(tmp, dst)
-    for name in _STALE_MIRROR_COMPANIONS:
+    for name in (*_STALE_MIRROR_COMPANIONS, *(("sensor_features.json",) if rotated else ())):
         _remove_quiet(os.path.join(mir, name))
     write_mirror_hash(maps_dir, mir)
 
@@ -438,13 +439,13 @@ def _active_mirror_dir_for(maps_dir: str) -> str:
     return mir if (mir and os.path.isdir(mir)) else ""
 
 
-def _sync_normalized_to_mirror(pgm_path: str, yaml_path: str) -> None:
+def _sync_normalized_to_mirror(pgm_path: str, yaml_path: str, rotated: bool = False) -> None:
     maps_dir = os.path.dirname(os.path.abspath(pgm_path))
     mir = _active_mirror_dir_for(maps_dir)
     if not mir:
         return
     try:
-        _copy_and_prune_mirror(maps_dir, mir, pgm_path, yaml_path)
+        _copy_and_prune_mirror(maps_dir, mir, pgm_path, yaml_path, rotated=rotated)
     except OSError:
         pass
 
@@ -489,10 +490,11 @@ def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
         return _sync_yaml_image_if_needed(pgm_path, yaml_path, meta)
     tri = _to_trinary_u8(_load_gray_array(pgm_path), meta)
     ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
-    if abs(float(meta.get("origin_yaw", 0.0))) > 1e-4:
+    rotated = abs(float(meta.get("origin_yaw", 0.0))) > 1e-4
+    if rotated:
         tri, ox, oy = _rotate_trinary_grid(tri, meta)
     _write_canonical_map(pgm_path, yaml_path, tri, meta, ox, oy)
     if os.path.basename(pgm_path) == "map.pgm":
-        _refresh_normalized_companions(pgm_path)
-        _sync_normalized_to_mirror(pgm_path, yaml_path)
+        _refresh_normalized_companions(pgm_path, rotated=rotated)
+        _sync_normalized_to_mirror(pgm_path, yaml_path, rotated=rotated)
     return True
