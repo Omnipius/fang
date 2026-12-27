@@ -184,7 +184,10 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  if (ctrl_mode != MODE_DOCK_BACK && (last_chg_ms == 0 || (now_ms - last_chg_ms >= CHARGER_IDLE_INTERVAL_MS))) {
+  uint32_t chg_period = (ctrl_mode == MODE_DOCK_BACK) ? ANALOG_DOCK_INTERVAL_MS : CHARGER_IDLE_INTERVAL_MS;
+  bool chg_due = (ctrl_mode != MODE_DOCK_BACK || !analog_seen) &&
+                 (last_chg_ms == 0 || (now_ms - last_chg_ms >= chg_period));
+  if (chg_due) {
     last_chg_ms = now_ms;
     write_uart_line(uart, "GetCharger");
     wait_state = WAIT_CHARGER;
@@ -404,7 +407,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
     }
 
     char cur_ssid_buf[esphome::wifi::SSID_BUFFER_SIZE];
-#if defined(ESPHOME_VERSION_CODE) && ESPHOME_VERSION_CODE >= VERSION_CODE(2024, 1, 0)
+#if defined(ESPHOME_VERSION_CODE) && ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)
     const char *cur_ssid = wf->wifi_ssid_to(std::span<char, esphome::wifi::SSID_BUFFER_SIZE>(cur_ssid_buf));
 #else
     std::string cur_ssid_str = wf->get_sta().get_ssid();
@@ -544,7 +547,7 @@ inline void poll_wifi_roam(esphome::uart::UARTComponent *uart) {
   }
 
   char cur_ssid_buf[esphome::wifi::SSID_BUFFER_SIZE];
-#if defined(ESPHOME_VERSION_CODE) && ESPHOME_VERSION_CODE >= VERSION_CODE(2024, 1, 0)
+#if defined(ESPHOME_VERSION_CODE) && ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)
   const char *cur_ssid = wf->wifi_ssid_to(std::span<char, esphome::wifi::SSID_BUFFER_SIZE>(cur_ssid_buf));
 #else
   std::string cur_ssid_str = wf->get_sta().get_ssid();

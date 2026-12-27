@@ -326,7 +326,7 @@ class DriverServicesMixin:
                 if self.sock:
                     self._send_line("#STOP")
                     self._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
-                    self.auto_mode = self.vacuum_on = self.brush_on = False
+                    self.auto_mode = self.vacuum_on = self.brush_on = self.side_brush_on = False
                     self._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
                     self._handshake_cmd("TestMode Off", wait_s=1.5)
                 res.success, res.message = True, "Disengaged cleanly"
@@ -350,7 +350,7 @@ class DriverServicesMixin:
         self.busy_maneuver = None
         if self.sock:
             self._send_line("#STOP")
-        self.vacuum_on = self.brush_on = False
+        self.vacuum_on = self.brush_on = self.side_brush_on = False
         res.success, res.message = True, "Stopped motors, vacuum, and brush"
         return res
 

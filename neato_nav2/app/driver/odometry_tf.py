@@ -4,6 +4,7 @@
 
 import json
 import math
+import os
 import threading
 import time
 
@@ -98,6 +99,10 @@ class OdometryTfMixin:
     def _effective_tf_odom(self, ox: float, oy: float, oth: float, slam_off: tuple) -> tuple:
         return self._compose_slam_odom(ox, oy, oth, slam_off) if self.mode == "mapping" else (ox, oy, oth)
 
+    def _publish_odom_tf_enabled(self) -> bool:
+        raw = os.environ.get("NEATO_PUBLISH_ODOM_TF", "").strip().lower()
+        return (not raw) or (raw not in ("0", "false", "no", "off"))
+
     def _broadcast_odom_tf(self, stamp=None):
         now = stamp if stamp is not None else self.get_clock().now().to_msg()
         if self.mode in ("nav", "mapping"):
@@ -113,16 +118,17 @@ class OdometryTfMixin:
             tf_map.transform.rotation = yaw_to_quat(float(tyaw))
             self.tf_broadcaster.sendTransform(tf_map)
         ox, oy, oth, slam_off = self._get_odom_and_slam_offset()
-        tf_ox, tf_oy, tf_oth = self._effective_tf_odom(ox, oy, oth, slam_off)
-        tf = TransformStamped()
-        tf.header.stamp = now
-        tf.header.frame_id = "odom"
-        tf.child_frame_id = "base_link"
-        tf.transform.translation.x = float(tf_ox)
-        tf.transform.translation.y = float(tf_oy)
-        tf.transform.translation.z = 0.0
-        tf.transform.rotation = yaw_to_quat(tf_oth)
-        self.tf_broadcaster.sendTransform(tf)
+        if self._publish_odom_tf_enabled():
+            tf_ox, tf_oy, tf_oth = self._effective_tf_odom(ox, oy, oth, slam_off)
+            tf = TransformStamped()
+            tf.header.stamp = now
+            tf.header.frame_id = "odom"
+            tf.child_frame_id = "base_link"
+            tf.transform.translation.x = float(tf_ox)
+            tf.transform.translation.y = float(tf_oy)
+            tf.transform.translation.z = 0.0
+            tf.transform.rotation = yaw_to_quat(tf_oth)
+            self.tf_broadcaster.sendTransform(tf)
         self._publish_slam_odom_tf(now, ox, oy, oth, slam_off=slam_off)
         return now
 

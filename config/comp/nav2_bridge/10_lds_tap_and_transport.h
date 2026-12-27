@@ -17,6 +17,12 @@ inline void init_lds_tap_uart() {
   if (lds_tap_init_tried) return;
   lds_tap_init_tried = true;
 
+#if NAV2_LDS_TAP_RX_PIN < 0
+  lds_tap_init_err = 0;
+  lds_tap_port = UART_NUM_MAX;
+  ESP_LOGI(TAG, "LDS tap disabled at compile time (NAV2_LDS_TAP_RX_PIN=%d); using CLI GetLDSScan", NAV2_LDS_TAP_RX_PIN);
+  return;
+#else
   if (lds_tap_rx_pin < 0) {
     lds_tap_init_err = 0;
     lds_tap_port = UART_NUM_MAX;
@@ -78,6 +84,7 @@ inline void init_lds_tap_uart() {
   lds_tap_port = port;
   lds_tap_init_err = 0;
   ESP_LOGI(TAG, "LDS tap UART%d initialized on GPIO%d @ %d", (int) port, (int) rx_gpio, LDS_TAP_BAUD);
+#endif
 }
 
 inline float wrap_angle(float a) {
@@ -226,6 +233,10 @@ inline void update_lds_heading_lock(const uint16_t dist_mm[360], float &scan_oth
 }
 
 inline void poll_lds_tap() {
+#if NAV2_LDS_TAP_RX_PIN < 0
+  if (!lds_tap_init_tried) init_lds_tap_uart();
+  return;
+#else
   if (!lds_tap_init_tried) {
     init_lds_tap_uart();
   }
@@ -341,6 +352,7 @@ inline void poll_lds_tap() {
       }
     }
   }
+#endif
 }
 
 inline bool starts_with(const std::string &s, const char *prefix) {

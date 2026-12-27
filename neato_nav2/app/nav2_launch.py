@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Omnipius
+import os
+
 from launch import LaunchDescription
 from launch.actions import ExecuteProcess
 from launch_ros.actions import Node
 
 from launch_geom import laser_tf_args, use_nav2_controller, write_runtime_nav2_params
+
+
+def _env_enabled(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
 
 
 def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
@@ -18,21 +27,25 @@ def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
         "amcl",
         "planner_server",
     ]
-    nodes = [
-        Node(
-            package="tf2_ros",
-            executable="static_transform_publisher",
-            name="base_to_laser_tf",
-            arguments=laser_tf_args(),
-            output="screen",
-        ),
+    nodes = []
+    if _env_enabled("NEATO_PUBLISH_LASER_TF", True):
+        nodes.append(
+            Node(
+                package="tf2_ros",
+                executable="static_transform_publisher",
+                name="base_to_laser_tf",
+                arguments=laser_tf_args(),
+                output="screen",
+            )
+        )
+    nodes.extend([
         Node(package="nav2_map_server", executable="map_server", name="map_server", parameters=[params], output="screen"),
         Node(package="nav2_map_server", executable="map_server", name="lidar_map_server", parameters=[params], output="screen"),
         Node(package="nav2_map_server", executable="map_server", name="filter_mask_server", parameters=[params], output="screen"),
         Node(package="nav2_map_server", executable="costmap_filter_info_server", name="costmap_filter_info_server", parameters=[params], output="screen"),
         Node(package="nav2_amcl", executable="amcl", name="amcl", parameters=[params], output="screen"),
         Node(package="nav2_planner", executable="planner_server", name="planner_server", parameters=[params], output="screen"),
-    ]
+    ])
     if enable_ctrl:
         managed_nodes.append("controller_server")
         nodes.append(Node(package="nav2_controller", executable="controller_server", name="controller_server", parameters=[params], output="screen"))

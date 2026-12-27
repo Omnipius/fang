@@ -94,7 +94,7 @@ class PathFollowerMixin:
     def execute_navigate_to_pose(self, goal_handle):
         p = goal_handle.request.pose.pose
         x, y, yaw = float(p.position.x), float(p.position.y), quat_to_yaw(p.orientation)
-        if not (self.engaged and self.auto_mode and self.sock):
+        if not self._goal_conn_ready():
             goal_handle.abort()
         else:
             self._run_nav_pose_locked(goal_handle, x, y, yaw)
@@ -315,7 +315,35 @@ class PathFollowerMixin:
         for ev in evs:
             ev.clear()
 
+    def _build_follow_path_msg(self, pts: list, yaw: float, has_yaw: bool):
+        from nav_msgs.msg import Path
+        path_msg = Path()
+        path_msg.header.frame_id = "map"
+        last_i = len(pts) - 1
+        for i, pt in enumerate(pts):
+            ps = PoseStamped()
+            ps.header.frame_id = "map"
+            ps.pose.position.x, ps.pose.position.y = float(pt[0]), float(pt[1])
+            if has_yaw and i == last_i:
+                ps.pose.orientation.z, ps.pose.orientation.w = math.sin(yaw * 0.5), math.cos(yaw * 0.5)
+            path_msg.poses.append(ps)
+        return path_msg
+
+    def _send_follow_path(self, pts: list, yaw: float, has_yaw: bool):
+        cli = getattr(self, "follow_path_client", None)
+        if cli is None:
+            return
+        from nav2_msgs.action import FollowPath
+        goal = FollowPath.Goal()
+        goal.path = self._build_follow_path_msg(pts, yaw, has_yaw)
+        self.active_nav_path = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts]
+        cli.send_goal_async(goal)
+
     def _send_goal_path(self, pts: list, yaw: float, has_yaw: bool, mid_goal: bool):
+        be = getattr(self, "backend", None)
+        if be is not None and getattr(be, "uses_nav2_controller", False):
+            self._send_follow_path(pts, yaw, has_yaw)
+            return
         if mid_goal:
             self._send_path_to_esp(pts, yaw, has_yaw, mid_goal=True)
         else:
@@ -329,6 +357,9 @@ class PathFollowerMixin:
         return (float(line_start[0]), float(line_start[1])) if (line_start and len(line_start) >= 2) else None
 
     def _goal_conn_ready(self) -> bool:
+        be = getattr(self, "backend", None)
+        if be is not None:
+            return bool(be.is_connected())
         return bool(self.engaged and self.auto_mode and self.sock)
 
     def _prepare_goal_path(self, x: float, y: float, yaw: float, allow_goal_nudge: bool, line_start, via_points, goal_gen):
@@ -411,13 +442,19 @@ class PathFollowerMixin:
         if t and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=4.0)
 
+    def _stop_motion_for_cancel(self):
+        be = getattr(self, "backend", None)
+        if be is not None and getattr(be, "uses_nav2_controller", False):
+            be.send_velocity(0.0, 0.0)
+        elif self.sock and self.auto_mode:
+            self._send_line("#STOP_WHEELS")
+
     def cancel_active_goal(self):
         self.goal_cancel_ev.set()
         if hasattr(self, "_notify_motion"):
             self._notify_motion()
         self.active_nav_path = []
-        if self.sock and self.auto_mode:
-            self._send_line("#STOP_WHEELS")
+        self._stop_motion_for_cancel()
         self._join_other_goal_thread()
         with self.goal_lock:
             self.nav_state = "cancelled"

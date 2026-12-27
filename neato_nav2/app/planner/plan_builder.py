@@ -346,7 +346,7 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     phys_obs = ~free
     solid_obs, small_obs = _split_solid_and_small_obs(phys_obs, legs_occ, res)
     free_solid = (~solid_obs) & (~keepout_obs)
-    safe_walls = _keep_reachable_component(_disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res)))), start_rc)
+    safe_walls = _keep_reachable_component(_disk_erosion(free_solid, max(1, int(round(max(float(wall_clearance_m), d_half_w + 0.03) / res)))), start_rc)
     edge_safe_walls = _keep_reachable_component(_edge_safe_erode(free_solid, edge_box_r, is_round), start_rc)
     leg_blocked = _dilate_small_obs(small_obs, free, leg_cells)
     tight_leg_blocked = _dilate_small_obs(small_obs, free, max(1.0, (d_half_w + 0.015) / res))
@@ -355,6 +355,7 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     inside_backup_m = _inside_backup_for_shape(d_front_x, d_half_w, is_round)
     return {
         "h": h, "w": w, "res": res, "ox": ox, "oy": oy, "kin": kin, "d_half_w": d_half_w,
+        "brush_half_w": 0.5 * float(kin.get("brush_width_m", 0.28) or 0.28),
         "chassis_shape": chassis_shape, "chassis_radius_m": eff_r, "wall_sensor": wall_sensor,
         "inside_backup_m": inside_backup_m, "outside_backup_max_m": round(d_front_x + 0.045, 3),
         "edge_box_r": edge_box_r, "inside_shift_cells": max(0.0, (wall_offset_m / res) - (edge_box_r + 0.5)),

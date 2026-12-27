@@ -171,7 +171,7 @@ class FirmwareSafetyAndOverlayTests(unittest.TestCase):
     def test_wifi_roam_is_compile_time_gated(self):
         sched = _read_text(os.path.join(BRIDGE_DIR, "50_scheduler_and_wifi.h"))
         self.assertIn("#if !NAV2_WIFI_ROAM_ENABLED", sched)
-        self.assertIn("ESPHOME_VERSION_CODE >= VERSION_CODE(2024, 1, 0)", sched)
+        self.assertIn("ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)", sched)
 
     def test_yaml_safety_and_composable_wrappers(self):
         gen3 = _read_text(os.path.join(REPO_ROOT, "config", "comp", "gen3.yaml"))

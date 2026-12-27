@@ -177,13 +177,37 @@ class NeatoDriver(
             self._apply_saved_dock_wall(cal)
             self._apply_saved_dock_staging(cal)
 
+    def _transport_connected(self) -> bool:
+        be = getattr(self, "backend", None)
+        if be is not None:
+            return bool(be.is_connected())
+        return bool(self.engaged and self.auto_mode and self.sock)
+
+    def _init_ros2_battery_sub(self):
+        try:
+            from sensor_msgs.msg import BatteryState
+            topic = os.environ.get("NEATO_ROS2_BATTERY_TOPIC", "/battery_state")
+            self.sub_ext_battery = self.create_subscription(BatteryState, topic, self.backend.ingest_external_battery, 10, callback_group=self.cb_group)
+        except Exception:
+            self.sub_ext_battery = None
+
+    def _init_follow_path_client(self):
+        try:
+            from nav2_msgs.action import FollowPath
+            self.follow_path_client = ActionClient(self, FollowPath, "follow_path", callback_group=self.cb_group)
+        except Exception:
+            self.follow_path_client = None
+
     def _init_cmd_vel_iface(self):
         if getattr(self, "backend", None) and self.backend.uses_nav2_controller:
             self.pub_cmd_vel = self.create_publisher(Twist, os.environ.get("NEATO_ROS2_CMD_VEL_TOPIC", "/cmd_vel"), 10)
             self.sub_ext_odom = self.create_subscription(Odometry, os.environ.get("NEATO_ROS2_ODOM_TOPIC", "/odom_raw"), self.backend.ingest_external_odom, 10, callback_group=self.cb_group)
             self.sub_ext_scan = self.create_subscription(LaserScan, os.environ.get("NEATO_ROS2_SCAN_TOPIC", "/scan_raw"), self.backend.ingest_external_scan, 10, callback_group=self.cb_group)
+            self._init_ros2_battery_sub()
+            self._init_follow_path_client()
             return
         self.pub_cmd_vel = None
+        self.follow_path_client = None
         self.sub_cmd_vel = self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10, callback_group=self.cb_group)
 
     def _init_ros_interfaces(self):

@@ -100,25 +100,37 @@ def _apply_norm_field(out: dict, raw: dict, k: str, default_val):
         out[k] = _coerce_value(raw[k], default_val)
 
 
+def _sync_round_dims(out: dict) -> dict:
+    if str(out.get("chassis_shape", "")).strip().lower() == "round":
+        r = float(out["chassis_radius_m"])
+        out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = r
+    return out
+
+
 def _normalize_kinematics(raw: dict | None) -> dict:
     out = dict(DEFAULT_KINEMATICS)
     if not isinstance(raw, dict):
         return out
     for k, default_val in DEFAULT_KINEMATICS.items():
         _apply_norm_field(out, raw, k, default_val)
-    return out
+    return _sync_round_dims(out)
+
+
+def _overlay_kin_fields(out: dict, hit) -> dict:
+    if isinstance(hit, dict):
+        for k, default_val in DEFAULT_KINEMATICS.items():
+            _apply_norm_field(out, hit, k, default_val)
+    return _sync_round_dims(out)
 
 
 def load_kinematics(path: str = None) -> dict:
-    """Load persisted robot kinematics JSON, falling back to Botvac D3 defaults & env overrides."""
+    """Load persisted robot kinematics JSON; env overrides apply only to uncalibrated/missing keys."""
     eff_path, eff_mirror = resolved_kin_paths(path, None)
     cands = (eff_path, eff_mirror) if eff_mirror else (eff_path,)
     hit = next((d for c in cands if (d := try_load_json_file(c)) is not None), None)
-    if hit is not None:
-        return _normalize_kinematics(hit)
     out = dict(DEFAULT_KINEMATICS)
     apply_env_kinematics_defaults(out)
-    return out
+    return _overlay_kin_fields(out, hit)
 
 
 def save_kinematics(data: dict, path: str = None, mirror_path: str = None) -> dict:
@@ -275,8 +287,10 @@ class KinematicsCalibrator:
         return sock, buf
 
     @staticmethod
-    def _close_raw_cmds(with_lds: bool, with_motors: bool) -> list:
-        cmds = ["SetMotor LWheelDist 1 RWheelDist 1 Speed 20"] if with_motors else []
+    def _close_raw_cmds(with_lds: bool, with_motors: bool, bridge_gen: int = 3) -> list:
+        stop_d = 0 if int(bridge_gen) == 2 else 1
+        stop_spd = 0 if int(bridge_gen) == 2 else 20
+        cmds = [f"SetMotor LWheelDist {stop_d} RWheelDist {stop_d} Speed {stop_spd}"] if with_motors else []
         if with_lds: cmds.append("SetLDSRotation Off")
         cmds.append("TestMode Off")
         return cmds

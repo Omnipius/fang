@@ -234,11 +234,23 @@ class FrameEventsMixin:
         self.last_error = f"Cliff hazard ({ev})"
         self.get_logger().warning(f"[CLIFF_GUARD] {ev} -> stamped {len(pts)} cliff exclusion points ahead of ({pose[0]:.2f},{pose[1]:.2f})")
 
+    def _handle_cap_disabled_ev(self, ev: str):
+        parts = ev.split()
+        cap = parts[1].strip().lower() if len(parts) >= 2 else ""
+        if cap not in ("accel", "analog", "wall", "side_brush"):
+            return
+        caps = getattr(self, "bridge_caps", None)
+        if isinstance(caps, dict):
+            caps[cap] = False
+        self.get_logger().warning(f"[CAP_DISABLED] Bridge disabled unsupported capability: {cap}")
+
     def _handle_meta_event(self, ev: str):
         if ev.startswith("SIDE_GRAZE"):
             self._handle_side_graze_ev(ev)
         elif ev.startswith("LDS_SOURCE "):
             self._handle_lds_source_ev(ev)
+        elif ev.startswith("CAP_DISABLED "):
+            self._handle_cap_disabled_ev(ev)
         elif ev.startswith("CLIFF"):
             self._stamp_cliff_hazard(ev)
             self._signal_event_attr("obstacle_ev")

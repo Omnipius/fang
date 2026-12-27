@@ -32,7 +32,12 @@ class DockControllerMixin:
     def _measure_dock_walls(self, ranges: list):
         """Measure dock bump-out relative to the flat rear wall (optional side-wall fallback)."""
         default_yaw = self.dock_wall_yaw_ref + wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)
-        m = measure_dock_from_scan(ranges, dock_wall_target=self.dock_wall_target, dock_wall_yaw_ref=self.dock_wall_yaw_ref, dock_rear_angle_deg=self.dock_rear_angle_deg, default_yaw=default_yaw)
+        kin = getattr(self, "kinematics", None) or {}
+        t_rear = kin.get("turret_to_rear_m") if isinstance(kin, dict) else None
+        m = measure_dock_from_scan(
+            ranges, dock_wall_target=self.dock_wall_target, dock_wall_yaw_ref=self.dock_wall_yaw_ref,
+            dock_rear_angle_deg=self.dock_rear_angle_deg, default_yaw=default_yaw, turret_to_rear_m=t_rear,
+        )
         if m is None:
             self.get_logger().warning("Dock measure_walls fail: rear wall / bump-out unavailable")
         return m

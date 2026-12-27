@@ -1,5 +1,14 @@
 # Composable ESPHome overlay adding the onboard ROS 2 Nav2 TCP:9100 bridge
 # to unmodified gen3.yaml or gen2.yaml packages.
+#
+# Compile-time flags (optional, e.g. via a user header `nav2_*_config.h` included
+# before `comp/nav2_tcp_bridge.h` or `-D...` build flags):
+#   NAV2_LDS_TAP_RX_PIN    -1 (disabled) or GPIO pin for passive LDS TX UART tap
+#   NAV2_BRIDGE_GEN         3 (Gen3/Botvac Connected) or 2 (experimental Gen2)
+#   NAV2_WIFI_ROAM_ENABLED  0 (disabled) or 1 (proactive AP roaming)
+#   NAV2_SIDE_BRUSH_ENABLED 0 (default auto-probe) or 1 (force side brush enabled)
+# Note: On 2-UART chips (ESP32-C3/C6/S2), enable USB_SERIAL_JTAG logging so UART1
+# remains free if using the optional hardware LDS TX tap.
 
 substitutions:
   lds_tap_pin: "-1"
@@ -10,11 +19,13 @@ substitutions:
 esphome:
   includes:
     - comp/nav2_tcp_bridge.h
-  platformio_options:
-    build_flags:
-      - -DNAV2_LDS_TAP_RX_PIN=${lds_tap_pin}
-      - -DNAV2_BRIDGE_GEN=${bridge_gen}
-      - -DNAV2_WIFI_ROAM_ENABLED=${wifi_roam_enabled}
+  on_boot:
+    priority: 600
+    then:
+      - lambda: |-
+          nav2_bridge::lds_tap_rx_pin = ${lds_tap_pin};
+          nav2_bridge::bridge_gen = ${bridge_gen};
+          nav2_bridge::stop_dist_mm = (nav2_bridge::bridge_gen == 2) ? 0 : 1;
   on_loop:
     - lambda: |-
         nav2_bridge::poll(id(uart_bus), id(g_nav2_bridge_enabled));

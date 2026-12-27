@@ -7,10 +7,19 @@ def _rpm_low(rpm, min_rpm: int) -> bool:
     return int(rpm or 0) < min_rpm
 
 
-def is_cleaning_active_status(s: dict, allow_eco: bool, vacuum: bool, brush: bool) -> bool:
-    if not (vacuum or brush):
-        return bool(allow_eco)
+def _has_rpm_telemetry(s: dict) -> bool:
+    caps = s.get("bridge_caps")
+    return not (isinstance(caps, dict) and caps.get("proto", 1) == 0)
+
+
+def _cleaning_active_raw(s: dict) -> bool:
+    if not _has_rpm_telemetry(s):
+        return bool(s.get("vacuum_on") or s.get("brush_on"))
     return (not _rpm_low(s.get("vac_rpm"), 300)) or (not _rpm_low(s.get("brush_rpm"), 100))
+
+
+def is_cleaning_active_status(s: dict, allow_eco: bool, vacuum: bool, brush: bool) -> bool:
+    return _cleaning_active_raw(s) if (vacuum or brush) else bool(allow_eco)
 
 
 def should_track_eco(allow_eco: bool, vacuum: bool, brush: bool) -> bool:
@@ -84,10 +93,17 @@ def engage_step_outcome(runner, attempt: int, max_tries: int, keep_stack_on_fail
     return False if runner.cancel_ev.wait(timeout=2.0) else None
 
 
+def _motors_low_by_flag(cur: dict, vacuum: bool, brush: bool, wanted_fn) -> bool:
+    return (vacuum and not cur.get("vacuum_on")) or (wanted_fn(brush) and not cur.get("brush_on"))
+
+
+def _motors_low_by_rpm(cur: dict, vacuum: bool, brush: bool, wanted_fn) -> bool:
+    return (vacuum and _rpm_low(cur.get("vac_rpm"), 300)) or (wanted_fn(brush) and _rpm_low(cur.get("brush_rpm"), 100))
+
+
 def motors_low_flag(cur: dict, vacuum: bool, brush: bool, wanted_fn) -> bool:
-    vac_low = vacuum and _rpm_low(cur.get("vac_rpm"), 300)
-    brush_low = wanted_fn(brush) and _rpm_low(cur.get("brush_rpm"), 100)
-    return vac_low or brush_low
+    fn = _motors_low_by_rpm if _has_rpm_telemetry(cur) else _motors_low_by_flag
+    return fn(cur, vacuum, brush, wanted_fn)
 
 
 def maybe_note_brush_on(bg, is_rearm: bool) -> None:

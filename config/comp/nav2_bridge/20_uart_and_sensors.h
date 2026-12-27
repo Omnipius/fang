@@ -20,6 +20,9 @@ inline void parse_motors(const std::string &payload) {
       brush_rpm = atoi(lp + 10);
     } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
       side_brush_rpm = atoi(lp + 14);
+      cap_side_brush = true;
+    } else if (ll > 13 && strncmp(lp, "SideBrush_mA,", 13) == 0) {
+      cap_side_brush = true;
     }
     if (!nl) break;
     p = nl + 1;
@@ -485,6 +488,11 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
       vext_v = mv * 0.001f;
       ext_pwr = (vext_v >= 10.0f) ? 1 : 0;
       analog_seen = true;
+    } else if (ll > 20 && strncmp(lp, "ExternalVoltageInmV,", 20) == 0) {
+      float mv = strtof(lp + 20, nullptr);
+      vext_v = mv * 0.001f;
+      ext_pwr = (vext_v >= 10.0f) ? 1 : 0;
+      analog_seen = true;
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       wall_sensor_mm = strtof(lp + 14, nullptr);
       wall_sensor_ms = now_ms;
@@ -494,8 +502,10 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
       wall_sensor_ms = now_ms;
       cap_wall_sensor = true;
     } else if ((ll > 18 && strncmp(lp, "DropSensorLeft,mm,", 18) == 0) ||
-               (ll > 19 && strncmp(lp, "DropSensorLeftInMM,", 19) == 0)) {
-      float dm = strtof(lp + (strncmp(lp, "DropSensorLeft,mm,", 18) == 0 ? 18 : 19), nullptr);
+               (ll > 19 && strncmp(lp, "DropSensorLeftInMM,", 19) == 0) ||
+               (ll > 13 && strncmp(lp, "LeftDropInMM,", 13) == 0)) {
+      size_t off = (strncmp(lp, "LeftDropInMM,", 13) == 0) ? 13 : (strncmp(lp, "DropSensorLeft,mm,", 18) == 0 ? 18 : 19);
+      float dm = strtof(lp + off, nullptr);
       if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK && v_cmd > 0.01f &&
           dm > cliff_thresh_mm && (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500)) {
         cliff_cooldown_ms = now_ms;
@@ -505,8 +515,10 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
         emit_frame(cb);
       }
     } else if ((ll > 19 && strncmp(lp, "DropSensorRight,mm,", 19) == 0) ||
-               (ll > 20 && strncmp(lp, "DropSensorRightInMM,", 20) == 0)) {
-      float dm = strtof(lp + (strncmp(lp, "DropSensorRight,mm,", 19) == 0 ? 19 : 20), nullptr);
+               (ll > 20 && strncmp(lp, "DropSensorRightInMM,", 20) == 0) ||
+               (ll > 14 && strncmp(lp, "RightDropInMM,", 14) == 0)) {
+      size_t off = (strncmp(lp, "RightDropInMM,", 14) == 0) ? 14 : (strncmp(lp, "DropSensorRight,mm,", 19) == 0 ? 19 : 20);
+      float dm = strtof(lp + off, nullptr);
       if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK && v_cmd > 0.01f &&
           dm > cliff_thresh_mm && (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500)) {
         cliff_cooldown_ms = now_ms;

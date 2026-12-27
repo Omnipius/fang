@@ -223,13 +223,49 @@ class StandardRos2Backend(RobotBackend):
         d._apply_telem_pose(float(pos.x), float(pos.y), quat_to_yaw(ori), float(lin.x), float(ang.z))
         d._last_telem_ts = time.monotonic()
 
+    def ingest_external_battery(self, msg) -> None:
+        """Populate battery telemetry from external ROS 2 sensor_msgs/BatteryState."""
+        d = self.driver
+        pct = float(getattr(msg, "percentage", float("nan")))
+        if math.isfinite(pct):
+            scaled = pct * 100.0 if 0.0 <= pct <= 1.0 else pct
+            val = max(0.0, min(100.0, scaled))
+            d.raw_fuel_pct = round(val, 1)
+            d.fuel_pct = round(val, 1)
+            d.fuel_valid = True
+        status = getattr(msg, "power_supply_status", 0)
+        if status in (1, 4):
+            d.ext_pwr = 1
+        elif status in (2, 3):
+            d.ext_pwr = 0
+
+    def _publish_resampled_scan(self, src_msg, ranges: list, r_min: float, r_max: float) -> None:
+        pub = getattr(self.driver, "pub_scan", None)
+        if pub is None:
+            return
+        from sensor_msgs.msg import LaserScan
+        out = LaserScan()
+        hdr = getattr(src_msg, "header", None)
+        if hdr is not None and hasattr(out, "header"):
+            out.header = hdr
+        out.angle_min = 0.0
+        out.angle_increment = math.radians(1.0)
+        out.angle_max = out.angle_increment * 359.0
+        out.range_min = float(r_min)
+        out.range_max = float(r_max)
+        out.ranges = list(ranges)
+        pub.publish(out)
+
     def ingest_external_scan(self, msg) -> None:
-        """Resample external ROS 2 LaserScan into 360-degree array and queue localization."""
+        """Resample external ROS 2 LaserScan into 360-degree array, republish /scan, and localize."""
         d = self.driver
         r_min = float(getattr(d, "lds_min_range_m", 0.16))
         r_max = float(getattr(d, "lds_max_range_m", 5.05))
         ranges, valid = _resample_laser_scan(msg, r_min, r_max)
         d.last_ranges, d.valid_rays = ranges, valid
+        self._publish_resampled_scan(msg, ranges, r_min, r_max)
+        if hasattr(d, "_record_scan_rate"):
+            d._record_scan_rate()
         odom = (float(getattr(d, "odom_x", 0.0)), float(getattr(d, "odom_y", 0.0)), float(getattr(d, "odom_th", 0.0)))
         d.latest_scan_xy = d._project_scan_xy(ranges, *odom)
         d._queue_chamfer_scan(ranges, odom, None, None)

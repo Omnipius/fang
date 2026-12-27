@@ -478,7 +478,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     w_t = clampf(0.55f * w_t + 0.45f * w_wall, -0.34f, 0.34f);
                   }
                 }
-                v_t = clampf(v_t, 0.06f, EDGE_MAX_LIN_VEL);
+                v_t = clampf(v_t, 0.06f, edge_max_lin_vel_cfg);
               } else {
                 prev_edge_gap_m = -1.0f;
                 edge_psi_trim = 0.0f;
@@ -501,7 +501,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             float front_stop = (motion_profile == PROFILE_EDGE) ? (t_front + 0.010f)
                              : (clean_prof ? (t_front + 0.013f) : (t_front + 0.035f));
             float slow_start = clean_prof ? 0.50f : 0.44f;
-            float half_w = clean_prof ? 0.155f : 0.175f;
+            float half_w = clean_prof ? fmaxf(0.08f, d_half_w - 0.013f) : (d_half_w + 0.007f);
             float look_s = clean_prof ? 0.45f : 0.75f;
             float eff_front = (motion_profile == PROFILE_EDGE && front_box_x < 9.0f)
                 ? fminf(lds_front_m, front_box_x)
@@ -516,9 +516,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             }
             if (!clean_prof) {
               if (lds_left_m < 0.24f && lds_right_m > 0.32f) {
-                w_t = clampf(w_t - 0.16f, -MAX_ANG_VEL, MAX_ANG_VEL);
+                w_t = clampf(w_t - 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
               } else if (lds_right_m < 0.24f && lds_left_m > 0.32f) {
-                w_t = clampf(w_t + 0.16f, -MAX_ANG_VEL, MAX_ANG_VEL);
+                w_t = clampf(w_t + 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
               }
             }
 
@@ -530,7 +530,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               float best_cost = 1e6f;
               bool found_clear = false;
               for (int i = 0; i < 7; ++i) {
-                float w_cand = clampf(w_t + dw_cands[i], -MAX_ANG_VEL, MAX_ANG_VEL);
+                float w_cand = clampf(w_t + dw_cands[i], -max_ang_vel_cfg, max_ang_vel_cfg);
                 float clr = eval_arc_clearance(v_try, w_cand, half_w, look_s, 0.005f);
                 if (clr >= 0.005f) {
                   float cost = fabsf(w_cand - w_t);
