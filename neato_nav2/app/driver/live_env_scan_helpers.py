@@ -45,17 +45,19 @@ def ir_bias_significant(ir_mm: float, lds_mm: float) -> bool:
 
 def ir_wall_xy_for_kin(kin, rx: float, ry: float, rth: float):
     import math
+    from chassis_geom import chassis_half_w_m, normalize_wall_sensor
     d = kin if isinstance(kin, dict) else {}
-    ws = str(d.get("wall_sensor", "right")).strip().lower()
+    ws = normalize_wall_sensor(d)
     if ws == "none":
         return None
-    hw = float(d.get("d_half_w", 0.168))
+    hw = chassis_half_w_m(d)
     sign = 1.0 if ws == "left" else -1.0
     return float(rx) - sign * hw * math.sin(rth), float(ry) + sign * hw * math.cos(rth)
 
 
 def wall_sensor_ray_idx(kin):
-    ws = str((kin or {}).get("wall_sensor", "right")).strip().lower() if isinstance(kin, dict) else "right"
+    from chassis_geom import normalize_wall_sensor
+    ws = normalize_wall_sensor(kin if isinstance(kin, dict) else None)
     if ws == "left":
         return 90
     return 270 if ws == "right" else None

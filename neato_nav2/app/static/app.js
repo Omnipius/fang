@@ -11,7 +11,8 @@ let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1,
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
-let calibPreserveErr = false, calibActionInFlight = false, dismissedPreviewRunId = null;
+let calibPreserveErr = false, calibActionInFlight = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
+let dragPointerId = null, panPointerId = null;
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
@@ -62,7 +63,7 @@ function setApiBanner(msg) {
   const b = document.getElementById('api_banner');
   if (!b) return;
   if (!msg && b.contains?.(document.activeElement)) {
-    document.getElementById('m_select')?.focus?.();
+    fallbackFocusEl()?.focus?.();
   }
   b.hidden = !msg;
   const txt = document.getElementById('api_err_txt');
@@ -71,19 +72,32 @@ function setApiBanner(msg) {
 function syncApiBanner() {
   setApiBanner(startupLoadError || pollLoadError);
 }
+function clearToastTimer() {
+  if (!toastTimer) return;
+  clearTimeout(toastTimer);
+  toastTimer = null;
+}
+function hideToastBox(box) {
+  if (!box) return;
+  if (box.contains?.(document.activeElement)) fallbackFocusEl()?.focus?.();
+  box.hidden = true;
+}
+function scheduleToastHide(box, ms) {
+  clearToastTimer();
+  if (ms > 0) toastTimer = setTimeout(() => { hideToastBox(box); toastTimer = null; }, ms);
+}
 function showToast(msg, ms = 5000) {
   const box = document.getElementById('toast_box');
   const txt = document.getElementById('toast_txt');
   if (!box || !txt) return;
   txt.innerText = msg || '';
-  box.hidden = !msg;
-  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
-  if (msg && ms > 0) toastTimer = setTimeout(() => { box.hidden = true; toastTimer = null; }, ms);
+  if (!msg) { hideToastBox(box); clearToastTimer(); return; }
+  box.hidden = false;
+  scheduleToastHide(box, ms);
 }
 function hideToast() {
-  const box = document.getElementById('toast_box');
-  if (box) box.hidden = true;
-  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+  hideToastBox(document.getElementById('toast_box'));
+  clearToastTimer();
 }
 function applyTheme(theme) {
   const root = document.documentElement;
@@ -563,7 +577,7 @@ function syncButtonStates() {
   setBtnDisabled('btn_stop_map', !inMap);
   setBtnDisabled('btn_undock', !engaged || !s.ext_pwr);
   setBtnDisabled('btn_disengage', !engaged);
-  setBtnDisabled('btn_engage', engaged);
+  setBtnDisabled('btn_engage', engaged || inMap);
   syncCalibButtons(engaged);
   syncFloorDeleteButton();
   syncDrawButtons();
@@ -1090,7 +1104,8 @@ async function fetchAndApplyState() {
 }
 function finishPollCycle() {
   pollInFlight = false;
-  if (pollPending) { pollPending = false; void poll(); return; }
+  if (pollPending && !document.hidden) { pollPending = false; void poll(); return; }
+  pollPending = false;
   scheduleNextPoll();
 }
 async function poll() {
@@ -2262,7 +2277,9 @@ function resetPointerState() {
   activePointers.clear();
   endPinch();
   dragVertexIdx = -1;
+  dragPointerId = null;
   panState = null;
+  panPointerId = null;
   suppressClickOnce = false;
   suppressClickUntil = 0;
 }
@@ -2276,12 +2293,13 @@ function startSinglePointerAction(ev) {
   const [wx, wy] = eventWorldXY(ev);
   const vIdx = findDraftVertexAt(wx, wy, ev.pointerType === 'touch' ? 20 : 12);
   if (vIdx >= 0) {
-    dragVertexIdx = vIdx; suppressClickOnce = true;
+    dragVertexIdx = vIdx; dragPointerId = ev.pointerId; suppressClickOnce = true;
     cv.setPointerCapture?.(ev.pointerId);
     return;
   }
   if (zoomFactor > 1.01 && isMousePointer(ev)) {
     panState = { x: ev.clientX, y: ev.clientY, sl: mapWrap.scrollLeft || 0, st: mapWrap.scrollTop || 0, moved: false };
+    panPointerId = ev.pointerId;
     cv.setPointerCapture?.(ev.pointerId);
   }
 }
@@ -2331,11 +2349,15 @@ function handlePointerMove(ev) {
   }
   applyPanMove(ev);
 }
+function clearPointerDragPan(pid) {
+  if (pid === dragPointerId) { dragVertexIdx = -1; dragPointerId = null; }
+  if (pid === panPointerId) { panState = null; panPointerId = null; }
+}
 function handlePointerUp(ev) {
-  activePointers.delete(ev.pointerId);
+  const wasTracked = activePointers.delete(ev.pointerId);
+  if (!wasTracked) return;
   if (activePointers.size === 0 || (activePointers.size < 2 && !touchPinching)) endPinch();
-  dragVertexIdx = -1;
-  panState = null;
+  clearPointerDragPan(ev.pointerId);
   if (suppressClickOnce && activePointers.size === 0) {
     suppressClickUntil = Date.now() + 400;
     suppressClickOnce = false;
@@ -2344,13 +2366,16 @@ function handlePointerUp(ev) {
 
 function openCalib() {
   closeMenus();
+  calibModalEpoch++;
   calibPreserveErr = false;
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
   else if (dlg) dlg.style.display = 'block';
+  syncButtonStates();
   void refreshCalib();
 }
 function closeCalib() {
+  calibModalEpoch++;
   calibLoadSeq++;
   calibPreserveErr = false;
   const dlg = document.getElementById('calib_modal');
@@ -2412,7 +2437,7 @@ function scheduleCalibPoll(active) {
   if (active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
 }
 function shouldKeepCalibStatus(c, opts) {
-  return !!(opts.preserveStatus || (calibPreserveErr && c.active));
+  return Boolean(opts.preserveStatus || ((opts.preserveWhileActive || calibPreserveErr) && c.active));
 }
 function renderCalibData(c, opts = {}) {
   const d = c.draft || {}, stEl = document.getElementById('calib_status');
@@ -2464,11 +2489,15 @@ function applyImmediateCalibRes(res, okMsg) {
     activeCalibFlag = true; syncButtonStates(); scheduleCalibPoll(true);
   }
 }
-function calibActionStale(actionSeq) {
-  return !calibModalVisible() || actionSeq !== calibLoadSeq;
+function calibActionStale(actionEpoch) {
+  return !calibModalVisible() || actionEpoch !== calibModalEpoch;
 }
-async function handleCalibActionRes(res, okMsg, actionSeq = calibLoadSeq) {
-  if (calibActionStale(actionSeq)) return;
+function calibRefreshOpts(okMsg, onlyWhileActive) {
+  if (!okMsg) return {};
+  return onlyWhileActive ? { preserveWhileActive: true } : { preserveStatus: true };
+}
+async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false) {
+  if (calibActionStale(actionEpoch)) return;
   if (res?.success === false) {
     calibLoadSeq++; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
@@ -2476,23 +2505,23 @@ async function handleCalibActionRes(res, okMsg, actionSeq = calibLoadSeq) {
   }
   applyImmediateCalibRes(res, okMsg);
   if (okMsg) setCalibStatusText(okMsg);
-  await refreshCalib(okMsg ? { preserveStatus: true } : {});
+  await refreshCalib(calibRefreshOpts(okMsg, onlyWhileActive));
 }
-async function execCalibActionReq(url, body, okMsg) {
-  const actionSeq = calibLoadSeq;
+async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false) {
+  const actionEpoch = calibModalEpoch;
   try {
-    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionSeq);
+    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive);
   } catch (e) {
-    if (!calibActionStale(actionSeq)) handleCalibActionError(e);
+    if (!calibActionStale(actionEpoch)) handleCalibActionError(e);
   } finally {
     calibActionInFlight = false;
   }
 }
-async function runCalibAction(btnId, url, body = {}, okMsg = '') {
+async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive = false) {
   if (calibActionInFlight || busyIds.has(btnId)) return;
   calibActionInFlight = true; calibPreserveErr = false; syncButtonStates();
   try {
-    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg));
+    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive));
   } finally {
     calibActionInFlight = false; syncButtonStates();
   }
@@ -2501,7 +2530,7 @@ async function runCalibStep(step) {
   await runCalibAction(CALIB_BTN_IDS[step] || `btn_cal_${step}`, 'api/calibration/step', { step });
 }
 async function cancelCalib() {
-  await runCalibAction('btn_calib_cancel', 'api/calibration/cancel', {}, 'Cancelling calibration...');
+  await runCalibAction('btn_calib_cancel', 'api/calibration/cancel', {}, 'Cancelling calibration...', true);
 }
 async function applyCalib() {
   await runCalibAction('btn_calib_apply', 'api/calibration/apply', {}, 'Calibration saved. It will apply on next Engage.');
@@ -2558,6 +2587,7 @@ function bindMenuDismiss() {
 }
 function onCalibModalClose() {
   if (calibModalVisible()) return;
+  calibModalEpoch++;
   calibLoadSeq++; calibPreserveErr = false;
   if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
 }
@@ -2734,7 +2764,7 @@ cv.addEventListener('mouseleave', () => {
   hoverWorld = null; draw();
 });
 cv.addEventListener('click', async (ev) => {
-  if (suppressClickOnce || Date.now() < suppressClickUntil) { suppressClickOnce = false; return; }
+  if (suppressClickOnce || Date.now() < suppressClickUntil) { suppressClickOnce = false; suppressClickUntil = 0; return; }
   if (!meta) return;
   const [wx, wy] = eventWorldXY(ev);
   if (mode === 'nav') void callApi('api/navigate', { x: wx, y: wy, yaw: 0.0, has_yaw: false });

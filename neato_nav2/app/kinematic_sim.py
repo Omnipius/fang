@@ -57,12 +57,13 @@ class _KinematicRunner:
         self.oy = oy
         self.h = h
         self.w = w
-        self.d_front_x = float(kin.get("d_front_x", NEATO_FRONT_X))
-        self.d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
-        self.d_rear_r = float(kin.get("d_rear_r", NEATO_REAR_R))
-        self.chassis_shape = str(kin.get("chassis_shape", "d_shape"))
-        self.chassis_radius_m = kin.get("chassis_radius_m")
-        self.wall_sensor = str(kin.get("wall_sensor", "right"))
+        from chassis_geom import chassis_front_x_m, chassis_half_w_m, chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape, normalize_wall_sensor
+        self.d_front_x = chassis_front_x_m(kin)
+        self.d_half_w = chassis_half_w_m(kin)
+        self.d_rear_r = chassis_rear_radius_m(kin)
+        self.chassis_shape = normalize_chassis_shape(kin)
+        self.chassis_radius_m = chassis_radius_m(kin) if self.chassis_shape == "round" else None
+        self.wall_sensor = normalize_wall_sensor(kin)
         self.x = 0.0
         self.y = 0.0
         self.th = 0.0

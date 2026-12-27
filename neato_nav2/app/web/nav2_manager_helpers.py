@@ -314,7 +314,6 @@ def _remap_nav_state(mgr, allow_remap: bool):
 def _warm_or_launch_nav(mgr, allow_remap: bool) -> tuple:
     if mgr.is_running() and mgr._nav_stack_warm_and_synced(allow_remap=allow_remap):
         return "warm", None
-    stop_if_mapping(mgr)
     from web.paths import active_paths
     ap = active_paths()
     mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])

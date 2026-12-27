@@ -155,9 +155,9 @@ class LocalizationMixin:
         return tilt_dropped_270(td, ray)
 
     def _build_chamfer_aux(self, scan_seq=None):
-        kin = getattr(self, "kinematics", None) or {}
-        nav_smap = self._load_static_map() if hasattr(self, "_load_static_map") else None
-        return build_chamfer_aux_dict(nav_smap, float(getattr(self, "wall_sensor_mm", -1.0)), self._ir_tilt_dropped(scan_seq), self._active_bumper_mask_for_aux(), getattr(self, "_bumper_local_points", None), d_half_w=float(kin.get("d_half_w", 0.168)), wall_sensor=str(kin.get("wall_sensor", "right")), wall_zero_mm=float(kin.get("wall_sensor_zero_mm", 0.0)))
+        from chassis_geom import _opt_float, chassis_half_w_m, normalize_wall_sensor
+        kin, nav_smap = getattr(self, "kinematics", None), (self._load_static_map() if hasattr(self, "_load_static_map") else None)
+        return build_chamfer_aux_dict(nav_smap, float(getattr(self, "wall_sensor_mm", -1.0)), self._ir_tilt_dropped(scan_seq), self._active_bumper_mask_for_aux(), getattr(self, "_bumper_local_points", None), d_half_w=chassis_half_w_m(kin), wall_sensor=normalize_wall_sensor(kin), wall_zero_mm=_opt_float(kin, "wall_sensor_zero_mm", 0.0))
 
     def _fix_aborted(self, include_snag: bool = False) -> bool:
         base = self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops

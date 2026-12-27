@@ -2,11 +2,33 @@
 # Copyright (c) 2026 Omnipius
 """Pure YAML scalar, key, directive, indentation, and image-line helpers for map_yaml."""
 
+import json
 import re
 
 
+_YAML_SPECIAL_CH = ("'", '"', "[", "]", "{", "}", ",", "\n", "\r", "\t")
+_YAML_LEAD_CH = ("#", "&", "*", "!", "|", ">", "%", "@", "`", "-", "?")
+
+
+def _has_unsafe_yaml_text(name: str) -> bool:
+    return not name or name != name.strip() or " #" in name or ": " in name
+
+
+def _needs_yaml_quote(name: str) -> bool:
+    if _has_unsafe_yaml_text(name) or name[0] in _YAML_LEAD_CH:
+        return True
+    return any(ch in name for ch in _YAML_SPECIAL_CH)
+
+
+def _format_yaml_image(name: str) -> str:
+    return json.dumps(name, ensure_ascii=False) if _needs_yaml_quote(name) else name
+
+
 def _unescape_double(s: str) -> str:
-    return s.replace('\\"', '"').replace("\\\\", "\\")
+    try:
+        return json.loads(f'"{s}"')
+    except (ValueError, TypeError):
+        return s.replace('\\"', '"').replace("\\\\", "\\")
 
 
 def _is_wrapped(s: str, q: str) -> bool:
@@ -188,10 +210,22 @@ def _advance_flow_quote(s: str, i: int) -> int:
     return n
 
 
-def _next_scalar_start(ch: str, at_start: bool) -> bool:
-    if ch in ("{", "[", ",", ":"):
+def _is_colon_sep(text: str, i: int) -> bool:
+    if i + 1 >= len(text):
         return True
-    return at_start if ch.isspace() else False
+    nxt = text[i + 1]
+    return nxt.isspace() or nxt in ("{", "[", ",", "}", "]")
+
+
+def _is_flow_delim(text: str, i: int) -> bool:
+    ch = text[i]
+    return ch in ("{", "[", ",") or (ch == ":" and _is_colon_sep(text, i))
+
+
+def _next_scalar_start(text: str, i: int, at_start: bool) -> bool:
+    if _is_flow_delim(text, i):
+        return True
+    return at_start if text[i].isspace() else False
 
 
 def _is_comment_hash(ln: str, i: int) -> bool:
@@ -208,7 +242,7 @@ def _flow_comment_step(text: str, i: int, at_start: bool, out: list) -> tuple:
         nl = text.find("\n", i)
         return (len(text) if nl < 0 else nl), at_start
     out.append(ch)
-    return i + 1, _next_scalar_start(ch, at_start)
+    return i + 1, _next_scalar_start(text, i, at_start)
 
 
 def _strip_flow_comments(text: str) -> str:
@@ -228,7 +262,7 @@ def _skip_quote_or_step(text: str, i: int, at_start: bool) -> tuple:
     ch = text[i]
     if at_start and ch in ("'", '"'):
         return _advance_flow_quote(text, i), False, None
-    return i + 1, _next_scalar_start(ch, at_start), ch
+    return i + 1, _next_scalar_start(text, i, at_start), ch
 
 
 def _find_matching_brace(text: str, start: int) -> int:
@@ -260,7 +294,7 @@ def _flow_split_step(inner: str, i: int, buf_start: int, depth: int, at_start: b
     if depth == 0 and ch == ",":
         items.append(inner[buf_start:i])
         return i + 1, i + 1, depth, True
-    return i + 1, buf_start, depth, _next_scalar_start(ch, at_start)
+    return i + 1, buf_start, depth, _next_scalar_start(inner, i, at_start)
 
 
 def _split_flow_items(inner: str) -> list:
@@ -338,7 +372,7 @@ def _find_image_line_idx(lines: list, base_indent: str = None) -> int:
 
 
 def _insert_image_by_doc(lines: list, pgm_name: str, dir_i: int, doc_i: int, dk: str, ind: str) -> list:
-    entry = f"{ind}image: {pgm_name}"
+    entry = f"{ind}image: {_format_yaml_image(pgm_name)}"
     if dk in ("bare", "inline"):
         return [*lines[: doc_i + 1], entry, *lines[doc_i + 1 :]]
     if dir_i >= 0:
@@ -348,13 +382,14 @@ def _insert_image_by_doc(lines: list, pgm_name: str, dir_i: int, doc_i: int, dk:
 
 def _replace_image_occurrences(lines: list, img_idxs: list, ind: str, pgm_name: str) -> list:
     first, drop = img_idxs[0], set(img_idxs[1:])
-    entry = f"{ind}image: {pgm_name}"
+    entry = f"{ind}image: {_format_yaml_image(pgm_name)}"
     return [entry if i == first else ln for i, ln in enumerate(lines) if i not in drop]
 
 
 def _replace_prefix_image(lines: list, doc_i: int, prefix: str, tail_idxs: list, pgm_name: str) -> list:
     drop = set(tail_idxs)
-    return [f"{prefix}image: {pgm_name}" if i == doc_i else ln for i, ln in enumerate(lines) if i not in drop]
+    entry = f"{prefix}image: {_format_yaml_image(pgm_name)}"
+    return [entry if i == doc_i else ln for i, ln in enumerate(lines) if i not in drop]
 
 
 def _replace_inline_image_lines(lines: list, doc_i: int, end_i: int, pgm_name: str) -> list:
@@ -365,7 +400,7 @@ def _replace_inline_image_lines(lines: list, doc_i: int, end_i: int, pgm_name: s
         return _replace_prefix_image(lines, doc_i, prefix, tail_idxs, pgm_name)
     if tail_idxs:
         return _replace_image_occurrences(lines, tail_idxs, sib_ind, pgm_name)
-    return [*lines[: doc_i + 1], f"{sib_ind}image: {pgm_name}", *lines[doc_i + 1 :]]
+    return [*lines[: doc_i + 1], f"{sib_ind}image: {_format_yaml_image(pgm_name)}", *lines[doc_i + 1 :]]
 
 
 def _replace_image_lines(lines: list, pgm_name: str) -> list:

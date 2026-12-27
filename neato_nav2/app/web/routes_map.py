@@ -44,6 +44,7 @@ from web.routes_map_helpers import (
     copy_map_atomic as _copy_map_atomic,
     extract_valid_patches as _extract_valid_patches,
     invalid_zone_ids as _invalid_zone_ids,
+    parse_bool_opt as _parse_bool_opt,
     parse_lane_spacing_opt as _parse_lane_spacing_opt,
     parse_layer_flags as _parse_layer_flags,
     parse_mapping_mode as _parse_mapping_mode,
@@ -309,7 +310,7 @@ def _validate_quiet_remap_req_status(mission, data: dict) -> tuple:
     if _invalid_zone_ids(zone_ids): return None, "zone_ids must be a non-empty list when provided", 400
     ls, err = _parse_lane_spacing_opt(data)
     if err is not None: return None, err, 400
-    return {"zone_ids": zone_ids, "lane_spacing_m": ls, "auto_save": bool(data.get("auto_save", True)), "skip_furniture_loops": bool(data.get("skip_furniture_loops", True))}, None, 200
+    return {"zone_ids": zone_ids, "lane_spacing_m": ls, "auto_save": _parse_bool_opt(data, "auto_save", True), "skip_furniture_loops": _parse_bool_opt(data, "skip_furniture_loops", True)}, None, 200
 def _validate_quiet_remap_req(mission, data: dict):
     opts, err, _code = _validate_quiet_remap_req_status(mission, data)
     return opts, err
@@ -355,7 +356,7 @@ def _start_standard_mapping_locked(mgr, mission, data: dict, mode: str) -> dict:
         return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
     if mission_is_busy(mission):
         return {"success": False, "message": "Stop active cleaning mission before starting mapping", "_status": 409}
-    return mgr.start_mapping(mode, bool(data.get("dry_run", False)), 35.0, bool(data.get("auto_save", True)), bool(data.get("auto_calibrate", False)))
+    return mgr.start_mapping(mode, _parse_bool_opt(data, "dry_run", False), 35.0, _parse_bool_opt(data, "auto_save", True), _parse_bool_opt(data, "auto_calibrate", False))
 
 
 def _start_mapping_mode_sync(mgr, mission, data: dict) -> dict:

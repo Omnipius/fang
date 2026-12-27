@@ -177,12 +177,11 @@ _PARAM_BOUNDS = {
 
 
 def _validated_bound_value(k: str, v):
+    if isinstance(v, bool): return None
     lo, hi = _PARAM_BOUNDS[k]
-    try:
-        fv = float(v)
-        return fv if (math.isfinite(fv) and lo <= fv <= hi) else None
-    except (TypeError, ValueError):
-        return None
+    try: fv = float(v)
+    except (TypeError, ValueError): return None
+    return fv if (math.isfinite(fv) and lo <= fv <= hi) else None
 
 def validate_calibrated_kinematics(cand: dict, base: dict) -> dict:
     """Keep validated calibrated parameters within physical bounds, falling back to base otherwise."""

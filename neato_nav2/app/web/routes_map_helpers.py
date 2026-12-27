@@ -139,3 +139,15 @@ def parse_mapping_mode(data) -> tuple:
         return None, "Request body must be a JSON object"
     raw = data.get("mode", "stock_clean") if "mode" in data else "stock_clean"
     return _normalize_mode_str(raw)
+
+
+_FALSE_STRS = ("0", "false", "no", "off", "")
+
+
+def parse_bool_opt(data: dict, key: str, default: bool) -> bool:
+    raw = data.get(key, default) if isinstance(data, dict) else default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() not in _FALSE_STRS
+    return bool(raw)

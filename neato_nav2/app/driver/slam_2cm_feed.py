@@ -81,10 +81,11 @@ def _forward_ir_sample(driver, builder, ranges: list, rx: float, ry: float, rth:
         return
     ir_mm = float(getattr(driver, "wall_sensor_mm", 255.0))
     lds_mm = float(getattr(driver, "lds_wall_gap_mm", -1.0))
+    from chassis_geom import _opt_float, chassis_half_w_m
     builder.record_ir_sample(
         rx, ry, rth, ir_mm, lds_mm, _ir_sample_side_range(ranges, ray),
-        wall_zero_mm=float(kin.get("wall_sensor_zero_mm", 0.0)),
-        d_half_w=float(kin.get("d_half_w", 0.168)),
+        wall_zero_mm=_opt_float(kin, "wall_sensor_zero_mm", 0.0),
+        d_half_w=chassis_half_w_m(kin),
         wall_sensor=ws,
     )
 

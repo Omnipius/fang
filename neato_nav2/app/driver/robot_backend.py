@@ -161,9 +161,13 @@ def _scan_msg_params(msg) -> tuple:
     return ([] if raw is None else list(raw)), float(inc), float(amin)
 
 
+def _scan_inc_invalid(raw: list, inc: float, amin: float) -> bool:
+    return not raw or not math.isfinite(inc) or not math.isfinite(amin) or abs(inc) < 1e-9
+
+
 def _resample_laser_scan(msg, r_min: float, r_max: float) -> tuple[list, int]:
     raw, inc, amin = _scan_msg_params(msg)
-    if not raw or abs(inc) < 1e-9:
+    if _scan_inc_invalid(raw, inc, amin):
         return [float("inf")] * 360, 0
     out = [_resample_scan_ray(raw, amin, inc, deg, r_min, r_max) for deg in range(360)]
     return out, _resample_valid_count(out)

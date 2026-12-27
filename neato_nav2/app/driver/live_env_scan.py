@@ -233,9 +233,9 @@ class LiveEnvScanMixin:
         builder = getattr(self, "_remap_2cm", None)
         if builder is None or not hasattr(builder, "record_ir_sample"):
             return
-        kin = getattr(self, "kinematics", None) or {}
-        ray = wall_sensor_ray_idx(kin)
-        builder.record_ir_sample(rx, ry, rth, ir_mm, lds_mm, right_range_val(ranges, ray), wall_zero_mm=float(kin.get("wall_sensor_zero_mm", 0.0)), d_half_w=float(kin.get("d_half_w", 0.168)), wall_sensor=str(kin.get("wall_sensor", "right")))
+        from chassis_geom import _opt_float, chassis_half_w_m, normalize_wall_sensor
+        kin = getattr(self, "kinematics", None)
+        builder.record_ir_sample(rx, ry, rth, ir_mm, lds_mm, right_range_val(ranges, wall_sensor_ray_idx(kin)), wall_zero_mm=_opt_float(kin, "wall_sensor_zero_mm", 0.0), d_half_w=chassis_half_w_m(kin), wall_sensor=normalize_wall_sensor(kin))
 
     def _record_ir_bias_and_forward(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, ir_mm: float, lds_mm: float, wx: float, wy: float):
         if ir_bias_significant(ir_mm, lds_mm):

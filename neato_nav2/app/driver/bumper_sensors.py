@@ -242,8 +242,8 @@ class BumperSensorsMixin:
             return False
         return min_clr < 0.006
 
-    def _ray_rot_arc_hit(self, r: float, deg: int, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, lo_m: float = 0.16, corner_r: float = 0.018) -> int:
-        if not (lo_m <= r <= 0.70):
+    def _ray_rot_arc_hit(self, r: float, deg: int, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, lo_m: float = 0.16, corner_r: float = 0.018, hi_m: float = 0.70) -> int:
+        if not (lo_m <= r <= hi_m):
             return 0
         px, py = lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg))
         return int(self._ray_hits_rotation_arc(px, py, d_front_x, d_half_w, rear_cx, rot_cs, corner_r=corner_r))
@@ -252,11 +252,12 @@ class BumperSensorsMixin:
         if len(ranges) < 360:
             return False
         lo_m = float(getattr(self, "lds_min_range_m", 0.16))
+        hi_m = max(0.70, math.hypot(d_front_x - lx_off, d_half_w + abs(ly_off)) + 0.15)
         n_steps = max(2, int(math.ceil(abs(turn_rad) / math.radians(12.0))))
         rot_cs = [(math.cos(turn_rad * k / float(n_steps)), math.sin(turn_rad * k / float(n_steps))) for k in range(1, n_steps + 1)]
         hits, deg = 0, 0
         while deg < 360 and hits < 2:
-            hits += self._ray_rot_arc_hit(ranges[deg], deg, lx_off, ly_off, d_front_x, d_half_w, rear_cx, rot_cs, lo_m, corner_r=corner_r)
+            hits += self._ray_rot_arc_hit(ranges[deg], deg, lx_off, ly_off, d_front_x, d_half_w, rear_cx, rot_cs, lo_m, corner_r=corner_r, hi_m=hi_m)
             deg += 1
         return hits >= 2
 

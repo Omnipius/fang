@@ -10,9 +10,9 @@ import threading
 import time
 
 from ha_supervisor import supervisor_request
-from chassis_geom import laser_y_offset_m
+from chassis_geom import chassis_half_w_m, laser_y_offset_m, normalize_wall_sensor, turret_extent_front_m, turret_extent_rear_m
 from kinematics_calibrator_helpers import (
-    apply_env_kinematics_defaults, coerce_value, draft_half_w_mm, drain_socket_once,
+    apply_env_kinematics_defaults, coerce_kin_field, coerce_value, draft_half_w_mm, drain_socket_once,
     esphome_http_switch, format_geom2_fields, lds_tuple_valid, mirror_json_atomic,
     parse_kv_entry, read_wall_sensor_sample, recv_chunk_into, resolved_kin_paths,
     safe_send_close_cmd, sync_derived_turret_dims, try_connect_once, try_load_json_file,
@@ -80,8 +80,7 @@ def _coerce_value(val, default_val):
 
 
 def _apply_norm_field(out: dict, raw: dict, k: str, default_val):
-    if k in raw and raw[k] is not None:
-        out[k] = _coerce_value(raw[k], default_val)
+    if k in raw and raw[k] is not None: out[k] = coerce_kin_field(k, raw[k], default_val)
 
 
 def _sync_round_dims(out: dict, raw=None) -> dict:
@@ -358,22 +357,21 @@ class KinematicsCalibrator:
 
     def _capture_right_wall(self, sock, buf) -> tuple[dict, str]:
         kin = load_kinematics()
-        ws = str(kin.get("wall_sensor", "right")).strip().lower()
+        ws = normalize_wall_sensor(kin)
         if ws == "none": raise RuntimeError("No side wall IR sensor configured")
         samples = [v for v in (self._sample_right_wall_once(sock, buf) for _ in range(5)) if v is not None]
         pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
-        lo_mm, hi_mm = wall_lds_mm_window(600.0)
+        lo_mm, hi_mm = wall_lds_mm_window(600.0, chassis_half_w_m(kin))
         step_res = analyze_right_wall(samples, scan_pts=pts, wall_sensor=ws, min_mm=lo_mm, max_mm=hi_mm, laser_y_offset_mm=laser_y_offset_m(kin) * 1000.0)
         return step_res, f"{ws.capitalize()} wall zero = {step_res['wall_sensor_zero_mm']:.1f} mm"
     def _capture_front_wall(self, sock, buf) -> tuple[dict, str]:
-        dig = _parse_kv(self._send_cmd(sock, buf, "GetDigitalSensors"))
-        pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
-        lo_mm, hi_mm = wall_lds_mm_window(550.0)
+        dig, pts = _parse_kv(self._send_cmd(sock, buf, "GetDigitalSensors")), _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
+        lo_mm, hi_mm = wall_lds_mm_window(550.0, turret_extent_front_m(load_kinematics()))
         step_res = analyze_front_wall(pts, {k: int(dig.get(k, "0")) for k in SENSOR_FLAGS}, min_mm=lo_mm, max_mm=hi_mm)
         return step_res, f"Turret -> front bumper = {step_res['turret_to_front_mm']:.1f} mm ({step_res['n_rays']} rays)"
     def _capture_rear_wall(self, sock, buf) -> tuple[dict, str]:
         pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
-        lo_mm, hi_mm = wall_lds_mm_window(550.0)
+        lo_mm, hi_mm = wall_lds_mm_window(550.0, turret_extent_rear_m(load_kinematics()))
         step_res = analyze_rear_wall(pts, min_mm=lo_mm, max_mm=hi_mm)
         return step_res, f"Turret -> rear edge = {step_res['turret_to_rear_mm']:.1f} mm ({step_res['method']}, {step_res['n_rays']} rays)"
 

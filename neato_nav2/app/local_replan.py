@@ -167,8 +167,9 @@ def build_local_roi_masks(
     r0, r1, c0, c1, roi_ox, roi_oy = compute_roi_bounds(roi_pts_xy, h, w, ox, oy, res, pad_m=pad_m)
     if roi_bounds_empty(r0, r1, c0, c1):
         return None
+    from chassis_geom import chassis_front_x_m, chassis_half_w_m
     kin = kin or {}
-    d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
+    d_half_w = chassis_half_w_m(kin)
     masks = _build_roi_mask_dict(
         base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1],
         _load_opt_crop(keepout_pgm, (h, w), r0, r1, c0, c1, 230),
@@ -179,7 +180,7 @@ def build_local_roi_masks(
     return {
         "h": roi_h, "w": roi_w, "res": res, "ox": roi_ox, "oy": roi_oy,
         "r0": r0, "r1": r1, "c0": c0, "c1": c1, "d_half_w": d_half_w,
-        "d_front_x": float(kin.get("d_front_x", NEATO_FRONT_X)),
+        "d_front_x": chassis_front_x_m(kin),
         **masks,
         "zone_sub": _compute_zone_sub(zone_poly, roi_w, roi_h, res, roi_ox, roi_oy),
     }

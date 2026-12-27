@@ -238,13 +238,12 @@ class StripePathMixin:
         return (best_sample, d2_min) if d2_min <= corridor_r2 else None
 
     def _robot_half_w(self) -> float:
-        from chassis_geom import chassis_radius_m, normalize_chassis_shape
-        kin = getattr(self, "kinematics", None) or {}
-        return chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_half_w", 0.1680))
+        from chassis_geom import chassis_half_w_m
+        return chassis_half_w_m(getattr(self, "kinematics", None))
 
     def _wall_side_sign(self) -> int:
-        from chassis_geom import wall_side_sign
-        return wall_side_sign(str((getattr(self, "kinematics", None) or {}).get("wall_sensor", "right")))
+        from chassis_geom import normalize_wall_sensor, wall_side_sign
+        return wall_side_sign(normalize_wall_sensor(getattr(self, "kinematics", None)))
 
     def _hit_blocks_corridor(self, hx: float, hy: float, samples: list, is_edge: bool, corridor_r2: float):
         found = self._nearest_corridor_sample(hx, hy, samples, corridor_r2)

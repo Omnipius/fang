@@ -12,6 +12,7 @@ from kinematics_calibrator import load_kinematics
 from web.mission_runner import mission_is_busy
 from web.paths import active_paths
 from web.routes_control import run_bg
+from web.routes_map_helpers import parse_bool_opt as _parse_bool_opt
 
 
 def _publish_discovery(mgr):
@@ -59,9 +60,9 @@ def _start_clean_in_remap(mgr, mission, zone_ids, data: dict, lane_sp: float) ->
             return {"success": False, "message": "Quiet remap is no longer active", "_status": 409}
         return mission.start(
             zone_ids,
-            bool(data.get("vacuum", False)), bool(data.get("brush", False)),
-            bool(data.get("dock_after", False)), lane_sp,
-            True, bool(data.get("auto_save", False)), bool(data.get("skip_furniture_loops", True)),
+            _parse_bool_opt(data, "vacuum", False), _parse_bool_opt(data, "brush", False),
+            _parse_bool_opt(data, "dock_after", False), lane_sp,
+            True, _parse_bool_opt(data, "auto_save", False), _parse_bool_opt(data, "skip_furniture_loops", True),
             _lock_held=True,
         )
     finally:
@@ -94,8 +95,11 @@ async def _read_json_obj_strict(request) -> tuple:
 
 
 async def _h_brush_off_upsert(mgr, request):
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
-        z = mgr.zones_mgr.upsert_brush_off(await _read_json_dict(request))
+        z = mgr.zones_mgr.upsert_brush_off(body)
         _publish_discovery(mgr)
         return web.json_response({"success": True, "zone": z})
     except (ValueError, TypeError) as exc:
@@ -132,8 +136,11 @@ def _err_resp(exc: Exception):
 
 
 async def _h_keepout_upsert(mgr, request):
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
-        z = mgr.zones_mgr.upsert_keepout(await _read_json_dict(request))
+        z = mgr.zones_mgr.upsert_keepout(body)
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
     sync_res = await run_bg(mgr.sync_keepout_mask)
@@ -162,8 +169,11 @@ async def _h_keepout_del(mgr, request):
 
 
 async def _h_cleaning_upsert(mgr, request):
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
-        z = mgr.zones_mgr.upsert_cleaning_zone(await _read_json_dict(request))
+        z = mgr.zones_mgr.upsert_cleaning_zone(body)
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
     _publish_discovery(mgr)
@@ -192,7 +202,9 @@ def _make_keepout_handlers(mgr) -> dict:
 
 
 async def _h_dividers_add(mgr, request):
-    data = await _read_json_dict(request)
+    data, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
         res = await run_bg(mgr.zones_mgr.add_divider, data.get("points"), mgr.meta, active_paths()["map_pgm"])
     except (ValueError, TypeError, KeyError) as exc:
@@ -208,7 +220,9 @@ async def _h_dividers_del(mgr, request):
 
 
 async def _h_room_rename(mgr, request):
-    data = await _read_json_dict(request)
+    data, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
         z = mgr.zones_mgr.rename_room(request.match_info["id"], data.get("name", ""), data.get("color"))
     except (ValueError, TypeError, KeyError) as exc:
@@ -295,7 +309,7 @@ async def _h_clean(mgr, mission, request):
         return web.json_response({"success": False, "message": err}, status=400)
     if getattr(mgr, "stack_mode", "") == "remap":
         return await _h_clean_remap(mgr, mission, zone_ids, data)
-    return _json_with_status(await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True))))
+    return _json_with_status(await run_bg(mission.start, zone_ids, _parse_bool_opt(data, "vacuum", True), _parse_bool_opt(data, "brush", True), _parse_bool_opt(data, "dock_after", True)))
 
 
 def _make_zone_handlers(mgr, mission) -> dict:

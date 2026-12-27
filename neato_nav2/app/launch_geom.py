@@ -42,18 +42,12 @@ def _round_footprint(radius_m: float, sides: int = 12) -> list:
 
 
 def _d_shape_footprint(fx: float, hw: float, rr: float) -> list:
-    diag = round(rr * math.sqrt(0.5), 4)
-    return [
-        [round(fx, 4), round(hw, 4)],
-        [round(fx, 4), round(-hw, 4)],
-        [0.0, round(-hw, 4)],
-        [round(-0.5 * rr, 4), round(-hw * 0.946, 4)],
-        [-diag, -diag],
-        [round(-rr, 4), 0.0],
-        [-diag, diag],
-        [round(-0.5 * rr, 4), round(hw * 0.946, 4)],
-        [0.0, round(hw, 4)],
-    ]
+    rear_cx = min(0.0, -(float(rr) - float(hw)))
+    pts = [[round(fx, 4), round(hw, 4)], [round(fx, 4), round(-hw, 4)]]
+    for deg in (-90, -120, -150, 180, 150, 120, 90):
+        a = math.radians(deg)
+        pts.append([round(rear_cx + hw * math.cos(a), 4), round(hw * math.sin(a), 4)])
+    return pts
 
 
 def build_footprint_polygon(kin: dict = None) -> list:
@@ -64,14 +58,21 @@ def build_footprint_polygon(kin: dict = None) -> list:
     return _d_shape_footprint(chassis_front_x_m(k), chassis_half_w_m(k), chassis_rear_radius_m(k))
 
 
-def _env_float(name: str, default_val: float) -> float:
+def _clamp_val(val: float, lo: float = None, hi: float = None) -> float:
+    if lo is not None and val < lo:
+        return lo
+    return hi if (hi is not None and val > hi) else val
+
+
+def _env_float(name: str, default_val: float, lo: float = None, hi: float = None) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default_val
     try:
-        return float(raw)
+        val = float(raw)
     except ValueError:
         return default_val
+    return _clamp_val(val, lo, hi) if math.isfinite(val) else default_val
 
 
 def _replace_yaml_scalar(text: str, key: str, value_str: str) -> str:
@@ -122,12 +123,12 @@ def publish_laser_tf_enabled() -> bool:
 
 
 def _apply_vel_overrides(out: str) -> str:
-    max_v = _env_float("NEATO_MAX_LIN", 0.0)
+    max_v = _env_float("NEATO_MAX_LIN", 0.0, lo=0.0, hi=1.0)
     if max_v > 0.0:
-        out = _replace_yaml_scalar(out, "desired_linear_vel", f"{max_v:.2f}")
-    max_w = _env_float("NEATO_MAX_ANG", 0.0)
+        out = _replace_yaml_scalar(out, "desired_linear_vel", f"{max(0.05, max_v):.2f}")
+    max_w = _env_float("NEATO_MAX_ANG", 0.0, lo=0.0, hi=3.0)
     if max_w > 0.0:
-        out = _replace_yaml_scalar(out, "rotate_to_heading_angular_vel", f"{max_w:.2f}")
+        out = _replace_yaml_scalar(out, "rotate_to_heading_angular_vel", f"{max(0.10, max_w):.2f}")
     return out
 
 
@@ -145,15 +146,27 @@ def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: flo
     out = _replace_yaml_scalar_gt(out, "obstacle_min_range", f"{lds_min_m:.2f}", 0.0)
     out = _replace_yaml_scalar_lt(out, "raytrace_max_range", f"{max(1.5, lds_max_m - 0.5):.2f}", 20.0)
     out = _replace_yaml_scalar_lt(out, "obstacle_max_range", f"{max(1.2, lds_max_m - 1.0):.2f}", 20.0)
-    half_w = float(kin.get("chassis_radius_m", kin.get("d_half_w", 0.168))) if str(kin.get("chassis_shape", "")).lower() == "round" else float(kin.get("d_half_w", 0.168))
+    half_w = chassis_half_w_m(kin)
     out = _replace_yaml_scalar(out, "inflation_radius", f"{max(0.10, round(half_w + 0.027, 3)):.3f}")
     out = _apply_vel_overrides(out)
     return _apply_map_path_overrides(out, map_paths) if map_paths else out
 
 
+def _finite_bound(val, fallback: float, lo: float, hi: float) -> float:
+    if isinstance(val, bool):
+        return fallback
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    return _clamp_val(f, lo, hi) if math.isfinite(f) else fallback
+
+
 def _resolve_lds_bounds(lds_min_m, lds_max_m) -> tuple:
-    r_min = _env_float("NEATO_LDS_MIN_RANGE_M", 0.16) if lds_min_m is None else float(lds_min_m)
-    r_max = _env_float("NEATO_LDS_MAX_RANGE_M", 5.05) if lds_max_m is None else float(lds_max_m)
+    raw_min = _env_float("NEATO_LDS_MIN_RANGE_M", 0.16, lo=0.05, hi=1.0) if lds_min_m is None else lds_min_m
+    raw_max = _env_float("NEATO_LDS_MAX_RANGE_M", 5.05, lo=1.0, hi=30.0) if lds_max_m is None else lds_max_m
+    r_min = _finite_bound(raw_min, 0.16, 0.05, 1.0)
+    r_max = _finite_bound(raw_max, 5.05, max(1.0, r_min + 0.5), 30.0)
     return r_min, r_max
 
 

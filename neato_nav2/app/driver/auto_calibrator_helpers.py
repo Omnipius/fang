@@ -97,11 +97,19 @@ def _try_side_half_w(cand: dict, ws: str, ir_mm: float, driver, analyze_fn, lds_
         log_fn(driver, f"Phase 2 {ws} wall IR skipped: {exc}")
 
 
-def apply_right_wall_ir(driver, d_right_m: float, ir_mm: float, b: dict, cand: dict, analyze_fn, fit_fn, lds_pts_fn, log_fn) -> None:
-    from chassis_geom import laser_y_offset_m
-    ws = str(cand.get("wall_sensor", "right")).strip().lower()
+def _ir_reading_valid(driver, ws: str, ir_mm: float, log_fn) -> bool:
+    if ws == "none":
+        return False
     if not (20.0 <= float(ir_mm) <= 180.0):
         log_fn(driver, f"Phase 2 {ws} wall IR skipped: IR out of range ({float(ir_mm):.1f}mm)")
+        return False
+    return True
+
+
+def apply_right_wall_ir(driver, d_right_m: float, ir_mm: float, b: dict, cand: dict, analyze_fn, fit_fn, lds_pts_fn, log_fn) -> None:
+    from chassis_geom import laser_y_offset_m, normalize_wall_sensor
+    ws = normalize_wall_sensor(cand)
+    if not _ir_reading_valid(driver, ws, ir_mm, log_fn):
         return
     if b.get("LSIDE" if ws == "left" else "RSIDE"):
         _try_side_half_w(cand, ws, ir_mm, driver, analyze_fn, lds_pts_fn, log_fn)
@@ -153,11 +161,22 @@ def _assign_if_bound(out: dict, k: str, v, bound_fn) -> None:
         out[k] = fv
 
 
+def _valid_rms(v) -> bool:
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) >= 0.0
+
+
+def _assign_misc_kin(out: dict, k: str, v) -> None:
+    if k == "rms_residual_mm" and _valid_rms(v):
+        out[k] = float(v)
+    elif k in ("lds_is_cw", "calibrated_at") and v is not None:
+        out[k] = v
+
+
 def assign_validated_kin(out: dict, k: str, v, bounds: dict, bound_fn) -> None:
     if k in bounds:
         _assign_if_bound(out, k, v, bound_fn)
-    elif k in ("lds_is_cw", "rms_residual_mm", "calibrated_at") and v is not None:
-        out[k] = v
+    else:
+        _assign_misc_kin(out, k, v)
 
 
 def _arc_val_if_valid(ranges: list, d: int, lo_m: float, hi_m: float):
@@ -222,15 +241,17 @@ def _changed_round_vals(cand: dict, base: dict) -> list:
 
 
 def sync_round_radius(cand: dict, base: dict) -> None:
+    from chassis_geom import _safe_finite_float
     if str(cand.get("chassis_shape", base.get("chassis_shape", ""))).strip().lower() != "round":
         return
     r_vals = _changed_round_vals(cand, base)
     if r_vals:
         cand["chassis_radius_m"] = round(max(r_vals), 4)
     elif cand.get("chassis_radius_m") is not None:
-        cand["chassis_radius_m"] = float(cand["chassis_radius_m"])
+        fallback = _safe_finite_float(base.get("chassis_radius_m"), 0.168, lo=0.08, hi=0.6)
+        cand["chassis_radius_m"] = _safe_finite_float(cand.get("chassis_radius_m"), fallback, lo=0.08, hi=0.6)
     elif "chassis_radius_m" in base:
-        cand["chassis_radius_m"] = float(base["chassis_radius_m"])
+        cand["chassis_radius_m"] = _safe_finite_float(base["chassis_radius_m"], 0.168, lo=0.08, hi=0.6)
 
 
 def wall_mm_bounds(r_lo: float, r_hi: float, base_max: float = 550.0, ext_m: float = 0.0) -> tuple:

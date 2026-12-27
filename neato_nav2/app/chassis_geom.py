@@ -20,7 +20,8 @@ def normalize_chassis_shape(kin: dict | None) -> str:
 
 def normalize_wall_sensor(kin: dict | None) -> str:
     """Return 'right', 'left', or 'none' from kinematics mapping."""
-    raw = str((kin or {}).get("wall_sensor", "right")).strip().lower()
+    val = (kin or {}).get("wall_sensor")
+    raw = "right" if val is None else str(val).strip().lower()
     return raw if raw in ("left", "none") else "right"
 
 
@@ -141,8 +142,12 @@ def _clamped_corner_r(corner_r: float, d_front_x: float, d_half_w: float) -> flo
 
 
 def _d_box_clearance(px: float, py: float, d_front_x: float, d_half_w: float, corner_r: float = 0.018) -> float:
-    r_fil = _clamped_corner_r(corner_r, d_front_x, d_half_w)
-    dx, dy = px - (d_front_x - r_fil), abs(py) - (d_half_w - r_fil)
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return float("inf")
+    fx = _safe_finite_float(d_front_x, DEFAULT_D_FRONT_X, lo=0.08, hi=0.6)
+    hw = _safe_finite_float(d_half_w, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
+    r_fil = _clamped_corner_r(corner_r, fx, hw)
+    dx, dy = px - (fx - r_fil), abs(py) - (hw - r_fil)
     base = max(dx, dy) if (dx <= 0.0 and dy <= 0.0) else math.hypot(max(0.0, dx), max(0.0, dy))
     return base - r_fil
 
@@ -158,6 +163,8 @@ def chassis_point_clearance(
     corner_r: float = 0.018,
 ) -> float:
     """Signed clearance (m) from robot-frame point (px, py) to chassis boundary."""
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return float("inf")
     if str(shape).strip().lower() == "round":
         return math.hypot(px, py) - _safe_finite_float(radius_m, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
     if px >= rear_cx:

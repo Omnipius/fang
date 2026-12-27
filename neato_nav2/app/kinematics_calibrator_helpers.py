@@ -3,16 +3,50 @@
 """Flat CC<=5 zero-nesting helpers for kinematics_calibrator."""
 
 import json
+import math
 import os
 import socket
 import time
 
 
+_KIN_FLOAT_BOUNDS = {
+    "wheel_base_m": (0.15, 0.45), "d_front_x": (0.08, 0.60), "d_half_w": (0.08, 0.60),
+    "d_rear_r": (0.08, 0.60), "chassis_radius_m": (0.08, 0.60),
+    "turret_to_front_m": (0.02, 1.00), "turret_to_rear_m": (0.02, 1.00),
+    "laser_x_offset": (-0.50, 0.50), "laser_y_offset": (-0.30, 0.30),
+    "laser_z_offset": (0.00, 0.50), "lds_lat_offset_m": (-0.20, 0.20),
+    "corner_r": (0.00, 0.50), "brush_offset_x_m": (-0.50, 0.50),
+    "brush_width_m": (0.08, 1.00), "brush_depth_m": (0.04, 0.50),
+    "wall_sensor_zero_mm": (-40.0, 120.0), "imu_pitch_zero_deg": (-15.0, 15.0),
+    "imu_roll_zero_deg": (-15.0, 15.0),
+}
+_FALSE_BOOL_STRS = ("0", "false", "no", "off", "")
+
+
 def coerce_float(val, default_val):
+    if val is None or isinstance(val, bool):
+        return default_val
     try:
-        return float(val)
+        out = float(val)
     except (TypeError, ValueError):
         return default_val
+    return out if math.isfinite(out) else default_val
+
+
+def _coerce_bool(val, default_val: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() not in _FALSE_BOOL_STRS
+    return bool(val) if isinstance(val, (int, float)) else default_val
+
+
+def coerce_kin_field(key: str, val, default_val):
+    out = coerce_value(val, default_val)
+    bounds = _KIN_FLOAT_BOUNDS.get(key)
+    if bounds is not None and isinstance(out, float):
+        return max(bounds[0], min(bounds[1], out))
+    return out
 
 
 def _coerce_blind_pair(pair):
@@ -41,7 +75,7 @@ def _coerce_list(val, default_val):
 
 def coerce_value(val, default_val):
     if isinstance(default_val, bool):
-        return bool(val)
+        return _coerce_bool(val, default_val)
     if isinstance(default_val, float):
         return coerce_float(val, default_val)
     if isinstance(default_val, list):
@@ -127,10 +161,8 @@ def resolved_kin_paths(path, mirror_path) -> tuple:
 
 
 def _wall_side_code(wall_sensor: str) -> int:
-    ws = str(wall_sensor or "right").strip().lower()
-    if ws == "left":
-        return 1
-    return -1 if ws == "right" else 0
+    from chassis_geom import normalize_wall_sensor, wall_side_sign
+    return wall_side_sign(normalize_wall_sensor({"wall_sensor": wall_sensor}))
 
 
 def _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm) -> str:
@@ -250,16 +282,23 @@ def sync_round_preview_radius(cand: dict, saved: dict, draft=None) -> None:
     cand["turret_to_rear_m"] = round(max(0.02, r + lx), 4)
 
 
-def _zero_round_offset_if_unset(out: dict, raw: dict, key: str, env_name: str) -> None:
-    if (key not in raw or raw.get(key) is None) and not os.environ.get(env_name, "").strip():
-        out[key] = 0.0
+def _restore_offset_if_unset(out: dict, raw: dict, key: str, env_name: str, val: float) -> None:
+    if coerce_float(raw.get(key), None) is None and not os.environ.get(env_name, "").strip():
+        out[key] = val
 
 
 def zero_unset_round_laser_offsets(out: dict, raw) -> None:
     if not isinstance(raw, dict):
         return
-    _zero_round_offset_if_unset(out, raw, "laser_x_offset", "NEATO_LASER_X_OFFSET")
-    _zero_round_offset_if_unset(out, raw, "laser_y_offset", "NEATO_LASER_Y_OFFSET")
+    _restore_offset_if_unset(out, raw, "laser_x_offset", "NEATO_LASER_X_OFFSET", 0.0)
+    _restore_offset_if_unset(out, raw, "laser_y_offset", "NEATO_LASER_Y_OFFSET", 0.0)
+
+
+def _restore_dshape_laser_offsets(out: dict, raw) -> None:
+    if not isinstance(raw, dict) or str(raw.get("chassis_shape", "")).strip().lower() != "d_shape":
+        return
+    _restore_offset_if_unset(out, raw, "laser_x_offset", "NEATO_LASER_X_OFFSET", -0.0929)
+    _restore_offset_if_unset(out, raw, "laser_y_offset", "NEATO_LASER_Y_OFFSET", -0.0007)
 
 
 def sync_derived_turret_dims(out: dict, raw=None) -> dict:
@@ -267,29 +306,34 @@ def sync_derived_turret_dims(out: dict, raw=None) -> dict:
         r = float(out["chassis_radius_m"])
         out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
         zero_unset_round_laser_offsets(out, raw)
+    else:
+        _restore_dshape_laser_offsets(out, raw)
     lx = float(out.get("laser_x_offset", 0.0))
     out["turret_to_front_m"] = round(max(0.02, float(out["d_front_x"]) - lx), 4)
     out["turret_to_rear_m"] = round(max(0.02, float(out["d_rear_r"]) + lx), 4)
     return out
 
 
+def _bounded_env_float(env_name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return max(lo, min(hi, val)) if math.isfinite(val) else default
+
+
 def _env_lds_mm_bounds() -> tuple:
-    raw_min = os.environ.get("NEATO_LDS_MIN_RANGE_M", "").strip()
-    raw_max = os.environ.get("NEATO_LDS_MAX_RANGE_M", "").strip()
-    try:
-        r_min = max(0.05, min(0.50, float(raw_min))) if raw_min else 0.14
-    except ValueError:
-        r_min = 0.14
-    try:
-        r_max = max(1.5, min(15.0, float(raw_max))) if raw_max else 5.0
-    except ValueError:
-        r_max = 5.0
+    r_min = _bounded_env_float("NEATO_LDS_MIN_RANGE_M", 0.14, 0.05, 0.50)
+    r_max = _bounded_env_float("NEATO_LDS_MAX_RANGE_M", 5.0, 1.5, 15.0)
     return int(round(r_min * 1000.0)), int(round(r_max * 1000.0))
 
 
-def wall_lds_mm_window(base_max: float) -> tuple:
+def wall_lds_mm_window(base_max: float, ext_m: float = 0.0) -> tuple:
     lo, hi = _env_lds_mm_bounds()
-    bm = max(float(base_max), float(lo) + 10.0)
+    bm = max(float(base_max), float(lo) + 10.0, (float(ext_m) + 0.15) * 1000.0)
     eff_hi = min(float(hi), max(bm, float(lo) + float(base_max) - 140.0))
     return float(lo), max(float(lo), eff_hi)
 

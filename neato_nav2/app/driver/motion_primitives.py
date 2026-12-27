@@ -198,12 +198,10 @@ class MotionPrimitivesMixin:
             self._in_corner_maneuver = False
 
     def _front_min_lidar(self, lo_deg: int = -10, hi_deg: int = 10) -> float:
+        if len(self.last_ranges) < 360:
+            return 9.9
         r_min = float(getattr(self, "lds_min_range_m", 0.14))
-        vals = [
-            self.last_ranges[d % 360]
-            for d in range(lo_deg, hi_deg + 1)
-            if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > r_min
-        ]
+        vals = list(filter(lambda r: math.isfinite(r) and r > r_min, (self.last_ranges[d % 360] for d in range(lo_deg, hi_deg + 1))))
         return min(vals) if vals else 9.9
 
     @staticmethod

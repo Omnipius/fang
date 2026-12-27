@@ -1749,6 +1749,7 @@ test('Wave U UI fixes: calibLoadSeq stale guard, applyCalib okMsg, menu focus, p
   assert.equal(menuOpenDuringFn, false);
   assert.equal(sumFocused, true);
   // 4. Unrelated 200 apiRequest does not clear pollLoadError; runApiRetry clears banner & shifts focus off hidden banner
+  getEl('calib_modal').open = false;
   await new Promise((r) => setTimeout(r, 15));
   vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; startupLoadError = "";', sandbox);
   stateFail = true;
@@ -1939,4 +1940,81 @@ test('Wave W UI fixes: normal clicks pass through endPinch, calibApply disabled 
   sandbox.finishApiRetry(true);
   assert.equal(ctx.timers.length, 0);
   doc.hidden = false;
+});
+
+test('Wave X UI fixes: calibModalEpoch survives poll, cancel clears on idle, pointerup id guard, click clears suppressUntil, hidden finishPollCycle, banner/toast focus, engage inMap, calibApply html disabled', async () => {
+  let rejectCancel = null;
+  let cancelGetResp = { active: false, draft: {}, message: 'Cancelled' };
+  let stateCalls = 0;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/calibration/cancel')) {
+      return new Promise((res, rej) => { rejectCancel = (err) => (err ? rej(err) : res({ ok: true, status: 200, json: async () => ({ success: true, cancelling: true, active: true }) })); });
+    }
+    if (url.includes('api/calibration')) return { ok: true, status: 200, json: async () => cancelGetResp };
+    if (url.includes('api/state')) { stateCalls++; return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) }; }
+    if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  // 1. calibTimer/refreshCalib bumping calibLoadSeq mid-action does NOT discard cancelCalib error
+  getEl('calib_modal').open = true;
+  vm.runInContext('activeCalibFlag = true; calibActionInFlight = false; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  const cp1 = sandbox.cancelCalib();
+  cancelGetResp = { active: true, draft: {}, progress: 2, total_steps: 4, message: 'Spinning' };
+  await sandbox.refreshCalib();
+  rejectCancel(Object.assign(new Error('Cancel failed 500'), { status: 500 }));
+  await cp1;
+  assert.match(getEl('calib_status').innerText, /Cancel failed 500/);
+  // 2. cancelCalib preserves transient text only while active; switches to 'Cancelled' when idle
+  cancelGetResp = { active: false, draft: {}, message: 'Cancelled' };
+  const cp2 = sandbox.cancelCalib();
+  rejectCancel(null);
+  await cp2;
+  assert.equal(getEl('calib_status').innerText, 'Cancelled');
+  // 3. Unrelated pointerup does NOT abort active pan/drag
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; zoomFactor = 2.0;', sandbox);
+  sandbox.handlePointerDown({ pointerId: 1, pointerType: 'mouse', button: 0, clientX: 20, clientY: 20 });
+  assert.ok(vm.runInContext('panState', sandbox) !== null);
+  sandbox.handlePointerUp({ pointerId: 99, pointerType: 'mouse', button: 2, clientX: 30, clientY: 30 });
+  assert.ok(vm.runInContext('panState', sandbox) !== null);
+  sandbox.handlePointerUp({ pointerId: 1, pointerType: 'mouse', button: 0, clientX: 30, clientY: 30 });
+  assert.equal(vm.runInContext('panState', sandbox), null);
+  // 4. click clears suppressClickUntil when consuming synthetic post-drag click
+  vm.runInContext('suppressClickOnce = true; suppressClickUntil = Date.now() + 400; mode = "draw_ko"; polyPts = [];', sandbox);
+  await getEl('cv')._emit('click', { clientX: 10, clientY: 10 });
+  assert.equal(vm.runInContext('suppressClickUntil', sandbox), 0);
+  // 5. finishPollCycle skips immediate re-poll when document.hidden is true
+  await new Promise((r) => setTimeout(r, 15));
+  const sc0 = stateCalls;
+  doc.hidden = true;
+  vm.runInContext('pollInFlight = true; pollPending = true;', sandbox);
+  sandbox.finishPollCycle();
+  assert.equal(stateCalls, sc0);
+  assert.equal(vm.runInContext('pollPending', sandbox), false);
+  doc.hidden = false;
+  // 6. setApiBanner('') uses fallbackFocusEl (#btn_calib_close when modal open); hideToast shifts focus
+  let closeFocused = false;
+  getEl('btn_calib_close').focus = () => { closeFocused = true; };
+  getEl('btn_calib_close').disabled = false;
+  getEl('api_banner').contains = (el) => el === getEl('btn_api_retry');
+  doc.activeElement = getEl('btn_api_retry');
+  sandbox.setApiBanner('');
+  assert.equal(closeFocused, true);
+  let mFocused = false;
+  getEl('calib_modal').open = false;
+  getEl('m_select').focus = () => { mFocused = true; };
+  getEl('toast_box').hidden = false;
+  getEl('toast_box').contains = (el) => el === getEl('btn_toast_close');
+  doc.activeElement = getEl('btn_toast_close');
+  sandbox.hideToast();
+  assert.equal(getEl('toast_box').hidden, true);
+  assert.equal(mFocused, true);
+  // 7. btn_engage disabled during mapping/remap even when disengaged; index.html disables btn_calib_apply
+  vm.runInContext('st = { stack_mode: "mapping", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_engage').disabled, true);
+  const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(html, /id="btn_calib_apply"[^>]*disabled/);
 });

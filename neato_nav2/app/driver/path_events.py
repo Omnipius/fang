@@ -158,7 +158,8 @@ class PathEventsMixin:
         self.obstacle_ev.clear()
         self._suppress_rejoin_if_needed(ps)
         front_min = self._min_lidar_sector(self.last_ranges, -18, 18)
-        t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+        from chassis_geom import turret_extent_front_m
+        t_front = turret_extent_front_m(getattr(self, "kinematics", None))
         dist_goal = math.hypot(ps["x"] - self.amcl_pose[0], ps["y"] - self.amcl_pose[1])
         if self._obstacle_wall_stop_reached(ps, dist_goal, front_min, t_front):
             return GoalStatus.STATUS_SUCCEEDED

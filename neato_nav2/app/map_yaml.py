@@ -12,10 +12,10 @@ import numpy as np
 from map_yaml_helpers import (  # noqa: F401
     _directive_kind, _doc_base_indent, _doc_body_idx, _doc_is_flow_mapping,
     _doc_start_kind, _double_quote_step, _find_image_line_idx, _find_quoted_end,
-    _first_doc_line_idx, _first_doc_lines, _flow_mapping_state, _insert_image_by_doc,
+    _first_doc_line_idx, _first_doc_lines, _flow_mapping_state, _format_yaml_image, _insert_image_by_doc,
     _is_image_line, _is_top_level_kv, _is_wrapped, _last_directive_idx,
     _parse_flow_mapping_items, _replace_image_lines, _single_quote_step,
-    _strip_yaml_comment, _unescape_double, _unquote_key, _unquote_scalar,
+    _strip_yaml_comment, _unescape_double, _unquote_key, _unquote_raw, _unquote_scalar,
 )
 
 DEFAULT_MAP_META = {
@@ -91,7 +91,7 @@ _LINE_HANDLERS = {
     "occupied_thresh": lambda m, v: _apply_float_field(m, "occupied_thresh", v),
     "free_thresh": lambda m, v: _apply_float_field(m, "free_thresh", v),
     "negate": lambda m, v: m.__setitem__("negate", _parse_negate_val(v)),
-    "image": lambda m, v: m.__setitem__("image", _unquote_scalar(v)),
+    "image": lambda m, v: m.__setitem__("image", _unquote_raw(v, strip_inner=False)),
     "mode": lambda m, v: m.__setitem__("mode", _unquote_scalar(v)),
 }
 
@@ -308,25 +308,6 @@ def _rotate_trinary_grid(tri: np.ndarray, meta: dict) -> tuple:
     out = np.full((nh, nw), 205, dtype=np.uint8)
     out[valid] = tri[sr[valid], sc[valid]]
     return out, min_x, min_y
-
-
-_YAML_SPECIAL_CH = ("'", '"', "[", "]", "{", "}", ",", "\n", "\r", "\t")
-_YAML_LEAD_CH = ("#", "&", "*", "!", "|", ">", "%", "@", "`", "-")
-
-
-def _has_unsafe_yaml_text(name: str) -> bool:
-    return not name or name != name.strip() or " #" in name or ": " in name
-
-
-def _needs_yaml_quote(name: str) -> bool:
-    if _has_unsafe_yaml_text(name) or name[0] in _YAML_LEAD_CH:
-        return True
-    return any(ch in name for ch in _YAML_SPECIAL_CH)
-
-
-def _format_yaml_image(name: str) -> str:
-    import json
-    return json.dumps(name) if _needs_yaml_quote(name) else name
 
 
 def _write_canonical_yaml(yaml_path: str, img_name: str, meta: dict, ox: float, oy: float) -> None:

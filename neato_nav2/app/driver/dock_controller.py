@@ -32,8 +32,9 @@ class DockControllerMixin:
     def _measure_dock_walls(self, ranges: list):
         """Measure dock bump-out relative to the flat rear wall (optional side-wall fallback)."""
         default_yaw = self.dock_wall_yaw_ref + wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)
-        kin = getattr(self, "kinematics", None) or {}
-        t_rear = kin.get("turret_to_rear_m") if isinstance(kin, dict) else None
+        from chassis_geom import turret_extent_rear_m
+        kin = getattr(self, "kinematics", None)
+        t_rear = turret_extent_rear_m(kin) if isinstance(kin, dict) and kin else None
         m = measure_dock_from_scan(
             ranges, dock_wall_target=self.dock_wall_target, dock_wall_yaw_ref=self.dock_wall_yaw_ref,
             dock_rear_angle_deg=self.dock_rear_angle_deg, default_yaw=default_yaw, turret_to_rear_m=t_rear,
@@ -140,6 +141,8 @@ class DockControllerMixin:
         return True
 
     def _sector_ranges(self, start_deg: int, end_deg: int) -> list:
+        if len(self.last_ranges) < 360:
+            return []
         min_r = float(getattr(self, "lds_min_range_m", 0.14))
         raw = (self.last_ranges[d % 360] for d in range(start_deg, end_deg))
         return list(filter(lambda r: min_r <= r <= 5.0, raw))
@@ -175,9 +178,12 @@ class DockControllerMixin:
         return self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0)), False
 
     def _cap_pull_forward_mm(self, pull_mm: int) -> int:
+        if len(self.last_ranges) < 360:
+            return pull_mm
+        from chassis_geom import turret_extent_front_m
         min_r = float(getattr(self, "lds_min_range_m", 0.14))
-        kin = getattr(self, "kinematics", None) or {}
-        clr_m = float(kin.get("turret_to_front_m", 0.225)) + 0.10
+        kin = getattr(self, "kinematics", None)
+        clr_m = turret_extent_front_m(kin) + 0.10
         fwd_vals = [float(r) for r in self.last_ranges[335:] + self.last_ranges[:26] if valid_fwd_range(r, lds_min_m=min_r)]
         return min(pull_mm, int((min(fwd_vals) - clr_m) * 1000)) if fwd_vals else pull_mm
 

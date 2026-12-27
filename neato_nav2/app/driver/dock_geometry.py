@@ -337,9 +337,11 @@ def estimate_side_dock_wall(ranges: list, lds_min_m: float = 0.16):
 
 
 def _contact_offsets(turret_to_rear_m) -> tuple:
-    if turret_to_rear_m is None:
+    from chassis_geom import _safe_finite_float
+    tr = _safe_finite_float(turret_to_rear_m, -1.0)
+    if tr < 0.0:
         return 0.068, 0.155
-    tr = max(0.05, float(turret_to_rear_m))
+    tr = max(0.05, min(1.0, tr))
     return max(0.04, round(tr - 0.023, 4)), round(tr + 0.064, 4)
 
 
