@@ -198,7 +198,7 @@ class HardwareAndWebWaveRTests(unittest.TestCase):
     def test_routes_zones_remap_lock_409_and_pose_400_validation(self):
         rm._MAPPING_OP_LOCK.acquire()
         try:
-            res = rz._start_clean_in_remap(MagicMock(), None, {}, 0.5)
+            res = rz._start_clean_in_remap(MagicMock(), MagicMock(), None, {}, 0.5)
             self.assertEqual(res.get("_status"), 409)
         finally:
             rm._MAPPING_OP_LOCK.release()

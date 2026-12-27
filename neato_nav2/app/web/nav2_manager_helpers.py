@@ -300,32 +300,42 @@ def _cal_active_err(mgr):
     return None
 
 
-def prepare_nav_start_locked(mgr) -> tuple:
-    """Serialize Nav2 wake/launch against calibration and mapping/floor ops."""
+def _remap_nav_state(mgr, allow_remap: bool):
+    if mgr.is_running() and getattr(mgr, "stack_mode", "") == "remap":
+        return ("warm", None) if allow_remap else ("err", {"success": False, "message": "Stop active quiet remap before waking Nav2", "_status": 409})
+    return None
+
+
+def _warm_or_launch_nav(mgr, allow_remap: bool) -> tuple:
+    if mgr.is_running() and mgr._nav_stack_warm_and_synced(allow_remap=allow_remap):
+        return "warm", None
+    stop_if_mapping(mgr)
     from web.paths import active_paths
+    ap = active_paths()
+    mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+    mgr._launch_nav_stack_locked()
+    return "launched", None
+
+
+def prepare_nav_start_locked(mgr, allow_remap: bool = False) -> tuple:
+    """Serialize Nav2 wake/launch against calibration and mapping/floor ops."""
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(timeout=2.0):
         return "err", {"success": False, "message": "Another mapping or floor operation is in progress", "_status": 409}
     try:
-        err = _cal_active_err(mgr)
+        err = _cal_active_err(mgr) or _remap_nav_state(mgr, allow_remap)
         if err is not None:
-            return "err", err
-        if mgr.is_running() and mgr._nav_stack_warm_and_synced():
-            return "warm", None
-        stop_if_mapping(mgr)
-        ap = active_paths()
-        mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
-        mgr._launch_nav_stack_locked()
-        return "launched", None
+            return ("err", err) if isinstance(err, dict) else err
+        return _warm_or_launch_nav(mgr, allow_remap)
     finally:
         _MAPPING_OP_LOCK.release()
 
 
-def prepare_or_hot_nav(mgr, timeout_s: float):
-    state, err = prepare_nav_start_locked(mgr)
+def prepare_or_hot_nav(mgr, timeout_s: float, allow_remap: bool = False):
+    state, err = prepare_nav_start_locked(mgr, allow_remap=allow_remap)
     if state != "warm":
         return (None, err) if state == "err" else (None, None)
-    if mgr._hot_nav_ready(timeout_s):
+    if mgr._hot_nav_ready(timeout_s, allow_remap=allow_remap):
         return {"success": True, "message": "Nav2 stack active"}, None
-    state2, err2 = prepare_nav_start_locked(mgr)
+    state2, err2 = prepare_nav_start_locked(mgr, allow_remap=allow_remap)
     return (None, err2) if state2 == "err" else (None, None)

@@ -11,7 +11,11 @@ import time
 from nav2_msgs.srv import ClearEntireCostmap
 from sensor_msgs.msg import PointCloud2, PointField
 
-from chassis_geom import chassis_point_clearance, chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape, normalize_wall_sensor
+from chassis_geom import (
+    _opt_float, chassis_front_x_m, chassis_half_w_m, chassis_point_clearance,
+    chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape,
+    normalize_wall_sensor, turret_extent_front_m, turret_extent_rear_m,
+)
 from driver.bumper_sensors_helpers import (
     apply_conf_penalty, apply_mask_penalty, both_front_dict, build_bumper_pc2_data,
     bump_pose_close, clamped_diff_ratio, confirmed_near_angle,
@@ -97,7 +101,8 @@ class BumperSensorsMixin:
         if normalize_chassis_shape(kin) == "round":
             r = chassis_radius_m(kin)
             return self._round_bumper_local_points(fb, r, mask)
-        fx, hw = float(kin.get("d_front_x", 0.162)), float(kin.get("d_half_w", 0.168))
+        fx = chassis_front_x_m(kin) if kin.get("d_front_x") is not None else 0.162
+        hw = chassis_half_w_m(kin)
         return dshape_bumper_pts(fb, fx, hw) or self._side_bumper_local_points(mask, fx, hw)
 
     def _round_bumper_local_points(self, fb: dict, r: float, mask: int) -> list:
@@ -216,13 +221,13 @@ class BumperSensorsMixin:
 
     def _front_corner_tight(self, thresh_m: float = None, turn_rad: float = 0.0) -> bool:
         """True if D-corner swing arc will collide (>=2 rays) during rotation or tight front-corner sector."""
-        if normalize_chassis_shape(getattr(self, "kinematics", None)) == "round":
+        kin = getattr(self, "kinematics", None) or {}
+        if normalize_chassis_shape(kin) == "round":
             return False
         ranges, (lx_off, ly_off) = self.last_ranges, self._laser_offset()
-        d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
-        d_half_w = float(self.kinematics.get("d_half_w", 0.1680))
-        corner_r = float(self.kinematics.get("corner_r", 0.018))
-        rear_cx = min(0.0, -(float(self.kinematics.get("d_rear_r", 0.1836)) - d_half_w))
+        d_front_x, d_half_w = chassis_front_x_m(kin), chassis_half_w_m(kin)
+        corner_r = _opt_float(kin, "corner_r", 0.018)
+        rear_cx = min(0.0, -(chassis_rear_radius_m(kin) - d_half_w))
         if abs(float(turn_rad)) > 0.05:
             return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad), corner_r=corner_r)
         eff_thresh = max(0.10, math.hypot(d_front_x, d_half_w) + 0.020) if thresh_m is None else thresh_m
@@ -284,11 +289,7 @@ class BumperSensorsMixin:
             apply_conf_penalty(scores, c, rth_o, near_conf, wrap_angle)
 
     def _turret_rear_m(self) -> float:
-        kin = getattr(self, "kinematics", None) or {}
-        if "turret_to_rear_m" in kin:
-            return max(0.02, float(kin["turret_to_rear_m"]))
-        rear_r = chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_rear_r", 0.1836))
-        return max(0.02, rear_r + float(kin.get("laser_x_offset", -0.0929)))
+        return turret_extent_rear_m(getattr(self, "kinematics", None))
 
     def _rear_escape_min_m(self, extra_m: float) -> float:
         return self._turret_rear_m() + extra_m
@@ -304,11 +305,7 @@ class BumperSensorsMixin:
         return scores
 
     def _turret_front_m(self) -> float:
-        kin = getattr(self, "kinematics", None) or {}
-        if "turret_to_front_m" in kin:
-            return float(kin["turret_to_front_m"])
-        front_x = chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_front_x", 0.1525))
-        return max(0.05, front_x - float(kin.get("laser_x_offset", -0.0929)))
+        return turret_extent_front_m(getattr(self, "kinematics", None))
 
     def _pick_turn_room_cmd(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
         if not recent_rear and sector_min.get(180, 0.0) > self._rear_escape_min_m(0.27):

@@ -187,12 +187,12 @@ class Nav2Manager(MappingManagerMixin):
             ready, reason = self._ready_poll_step()
         return (bool(ready), reason) if ready is not None else (False, "timeout")
 
-    def _nav_stack_warm_and_synced(self) -> bool:
+    def _nav_stack_warm_and_synced(self, allow_remap: bool = False) -> bool:
         with self._state_lock:
-            return self.stack_mode == "nav" and bool(self.keepout_sync_ok)
+            return (self.stack_mode == "nav" or (allow_remap and self.stack_mode == "remap")) and bool(self.keepout_sync_ok)
 
-    def _hot_nav_ready(self, timeout_s: float) -> bool:
-        if not self.is_running() or not self._nav_stack_warm_and_synced():
+    def _hot_nav_ready(self, timeout_s: float, allow_remap: bool = False) -> bool:
+        if not self.is_running() or not self._nav_stack_warm_and_synced(allow_remap=allow_remap):
             return False
         ready, _ = self._wait_driver_ready(min(3.0, timeout_s))
         if not ready:
@@ -214,8 +214,8 @@ class Nav2Manager(MappingManagerMixin):
             if self.proc is None:
                 self._spawn_nav_proc()
 
-    def ensure_started(self, timeout_s: float = 45.0) -> dict:
-        ok_res, err = prepare_or_hot_nav(self, timeout_s)
+    def ensure_started(self, timeout_s: float = 45.0, allow_remap: bool = False) -> dict:
+        ok_res, err = prepare_or_hot_nav(self, timeout_s, allow_remap=allow_remap)
         if ok_res is not None or err is not None:
             return ok_res if ok_res is not None else err
         ready, reason = self._wait_driver_ready(timeout_s)
@@ -261,8 +261,8 @@ class Nav2Manager(MappingManagerMixin):
         else:
             self.stop_stack()
 
-    def engage(self, keep_stack_on_fail: bool = False) -> dict:
-        wake = self.ensure_started(timeout_s=45.0)
+    def engage(self, keep_stack_on_fail: bool = False, allow_remap: bool = False) -> dict:
+        wake = self.ensure_started(timeout_s=45.0, allow_remap=allow_remap)
         if not wake.get("success"):
             return wake
         eng_body = {"last_known_amcl": list(self.last_amcl)} if getattr(self, "has_known_pose", False) else None

@@ -90,3 +90,35 @@ def apply_patches_to_file(path: str, patches: list) -> str:
     Image.fromarray(arr, mode="L").save(tmp_p, format="PPM")
     os.replace(tmp_p, path)
     return f"{w}x{h}"
+
+
+def parse_lane_spacing_opt(data: dict) -> tuple:
+    raw = data.get("lane_spacing_m", 0.50)
+    if isinstance(raw, bool):
+        return None, "lane_spacing_m must be a finite number"
+    try:
+        ls = float(raw)
+    except (TypeError, ValueError):
+        return None, "lane_spacing_m must be a finite number"
+    return (ls, None) if (math.isfinite(ls) and 0.15 <= ls <= 1.50) else (None, "lane_spacing_m must be between 0.15 and 1.50")
+
+
+def is_nonempty_str(z) -> bool:
+    return isinstance(z, str) and bool(z.strip())
+
+
+def invalid_zone_ids(zone_ids) -> bool:
+    if zone_ids is None:
+        return False
+    return not isinstance(zone_ids, list) or not zone_ids or not all(is_nonempty_str(z) for z in zone_ids)
+
+
+def all_patches_valid(patches) -> bool:
+    return isinstance(patches, list) and bool(patches) and all(valid_patch_item(p) for p in patches)
+
+
+def extract_valid_patches(data):
+    if not isinstance(data, dict):
+        return None
+    patches = data.get("patches")
+    return patches if all_patches_valid(patches) else None

@@ -237,12 +237,20 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self.mgr.mqtt_bridge.publish_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
-    def _run_start_with_lock(self, zone_ids, vacuum, brush, dock_after, lane_spacing_m, remap_mode, remap_auto_save, skip_furniture_loops) -> dict:
+    def _start_conflict_err(self, remap_mode: bool):
         if getattr(getattr(self.mgr, "calibrator", None), "active", False) is True:
             return {"success": False, "message": "Stop hardware calibration before cleaning", "_status": 409}
+        if not remap_mode and getattr(self.mgr, "stack_mode", "") in ("mapping", "remap"):
+            return {"success": False, "message": "Stop active mapping before starting a cleaning mission", "_status": 409}
+        return None
+
+    def _run_start_with_lock(self, zone_ids, vacuum, brush, dock_after, lane_spacing_m, remap_mode, remap_auto_save, skip_furniture_loops) -> dict:
+        conflict = self._start_conflict_err(bool(remap_mode))
+        if conflict is not None:
+            return conflict
         with self.lock:
             if self._starting or (self.thread and self.thread.is_alive()):
-                return {"success": False, "message": "Cleaning mission already running"}
+                return {"success": False, "message": "Cleaning mission already running", "_status": 409}
             self._starting = True
         try:
             return self._start_locked(zone_ids, vacuum, brush, dock_after, lane_spacing_m=lane_spacing_m, remap_mode=remap_mode, remap_auto_save=remap_auto_save, skip_furniture_loops=skip_furniture_loops)

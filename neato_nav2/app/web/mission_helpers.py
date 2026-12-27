@@ -157,7 +157,7 @@ class MissionHelpersMixin:
 
     def _try_engage_once(self, attempt: int, max_tries: int, keep_stack_on_fail: bool) -> bool:
         self._set_msg(f"Starting Nav2 & engaging robot (attempt {attempt}/{max_tries})...")
-        r = self.mgr.engage(keep_stack_on_fail=keep_stack_on_fail)
+        r = self.mgr.engage(keep_stack_on_fail=keep_stack_on_fail, allow_remap=True)
         return bool(r.get("success") and self.mgr.get_live_state(force=True)["status"].get("engaged"))
 
     def _ensure_engaged(self, max_tries: int = 3, keep_stack_on_fail: bool = False) -> bool:

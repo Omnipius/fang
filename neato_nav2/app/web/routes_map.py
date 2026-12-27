@@ -42,9 +42,11 @@ from web.routes_control import _json_bg, run_bg
 from web.routes_map_helpers import (
     apply_patches_to_file as _apply_patches_to_file,
     copy_map_atomic as _copy_map_atomic,
+    extract_valid_patches as _extract_valid_patches,
+    invalid_zone_ids as _invalid_zone_ids,
+    parse_lane_spacing_opt as _parse_lane_spacing_opt,
     parse_layer_flags as _parse_layer_flags,
     remove_file_quiet as _remove_file_quiet,
-    valid_patch_item as _valid_patch_item,
 )
 
 
@@ -72,6 +74,22 @@ def _with_mapping_lock(fn, *args) -> dict:
         return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
         return fn(*args)
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+def _mission_busy_err(mission):
+    if mission_is_busy(mission):
+        return {"success": False, "message": "Stop active cleaning mission before modifying the map", "_status": 409}
+    return None
+
+
+def _with_map_write_lock(mission, fn, *args) -> dict:
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
+    try:
+        err = _mission_busy_err(mission)
+        return err if err is not None else fn(*args)
     finally:
         _MAPPING_OP_LOCK.release()
 
@@ -108,33 +126,28 @@ def _outline_persist_dirs(maps_dir: str) -> tuple:
     return (maps_dir, hd) if hd else (maps_dir,)
 
 
-def _do_map_clean(mgr) -> dict:
-    if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
-    try:
-        src_path = _ensure_raw_map_src()
-        if src_path is None:
-            return {"success": False, "message": "No map file found"}
-        ap = _active_map_paths()
-        res_m = float(mgr.meta.get("resolution", 0.05))
-        ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
-        with Image.open(src_path) as im:
-            raw_arr = np.array(im.convert("L"), dtype=np.uint8)
-        maps_dir = ap["maps_dir"]
-        aux = load_aux_layers(maps_dir, raw_arr.shape)
-        bumper_mask = rasterize_bumper_overhangs(load_sensor_features(ap["sensor_features_json"]), raw_arr.shape[0], raw_arr.shape[1], res_m, ox, oy, min_hits=2)
-        rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m, aux_layers=aux, bumper_mask=bumper_mask, meta=mgr.meta)
-        persist_furniture_outlines(rec.get("furniture_outlines", []), _outline_persist_dirs(maps_dir))
-        layers = rebuild_layers_from_clean(
-            rec["lidar"], rec["display"], maps_dir, res_m, ox, oy,
-            raw_arr=raw_arr, aux_layers=aux, islands=rec["islands"], specular_mask=rec["specular_mask"],
-            nav_arr=rec["nav"], bake_features_to_nav=False,
-        )
-        _remove_live_env_files()
-        _refresh_after_map_change(mgr)
-        return {"success": True, **rec["stats"], "layers": layers}
-    finally:
-        _MAPPING_OP_LOCK.release()
+def _do_map_clean(mgr, mission=None) -> dict:
+    return _with_map_write_lock(mission, _do_map_clean_impl, mgr)
+
+
+def _do_map_clean_impl(mgr) -> dict:
+    src_path = _ensure_raw_map_src()
+    if src_path is None:
+        return {"success": False, "message": "No map file found"}
+    ap = _active_map_paths()
+    res_m = float(mgr.meta.get("resolution", 0.05))
+    ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
+    with Image.open(src_path) as im:
+        raw_arr = np.array(im.convert("L"), dtype=np.uint8)
+    maps_dir = ap["maps_dir"]
+    aux = load_aux_layers(maps_dir, raw_arr.shape)
+    bumper_mask = rasterize_bumper_overhangs(load_sensor_features(ap["sensor_features_json"]), raw_arr.shape[0], raw_arr.shape[1], res_m, ox, oy, min_hits=2)
+    rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m, aux_layers=aux, bumper_mask=bumper_mask, meta=mgr.meta)
+    persist_furniture_outlines(rec.get("furniture_outlines", []), _outline_persist_dirs(maps_dir))
+    layers = rebuild_layers_from_clean(rec["lidar"], rec["display"], maps_dir, res_m, ox, oy, raw_arr=raw_arr, aux_layers=aux, islands=rec["islands"], specular_mask=rec["specular_mask"], nav_arr=rec["nav"], bake_features_to_nav=False)
+    _remove_live_env_files()
+    _refresh_after_map_change(mgr)
+    return {"success": True, **rec["stats"], "layers": layers}
 
 
 _RESTORE_LAYER_FILES = ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml")
@@ -159,8 +172,8 @@ def _clear_restored_aux(maps_dir: str, hd: str) -> None:
         _remove_file_quiet(os.path.join(maps_dir, name))
 
 
-def _do_map_restore_raw(mgr) -> dict:
-    return _with_mapping_lock(_do_map_restore_raw_impl, mgr)
+def _do_map_restore_raw(mgr, mission=None) -> dict:
+    return _with_map_write_lock(mission, _do_map_restore_raw_impl, mgr)
 
 
 def _do_map_restore_raw_impl(mgr) -> dict:
@@ -190,8 +203,8 @@ def _patch_targets(include_raw: bool) -> list:
     return targets
 
 
-def _do_map_patch_cells(mgr, patches: list, include_raw: bool) -> dict:
-    return _with_mapping_lock(_do_map_patch_cells_impl, mgr, patches, include_raw)
+def _do_map_patch_cells(mgr, patches: list, include_raw: bool, mission=None) -> dict:
+    return _with_map_write_lock(mission, _do_map_patch_cells_impl, mgr, patches, include_raw)
 
 
 def _do_map_patch_cells_impl(mgr, patches: list, include_raw: bool) -> dict:
@@ -254,10 +267,10 @@ def _delete_sensor_feature_impl(mgr, fid: str) -> dict:
     return {"success": True, "remaining": len(new_feats)}
 
 
-def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
+def _delete_sensor_feature_sync(mgr, fid: str, mission=None) -> dict:
     if not fid:
         return {"success": False, "error": "Feature id is required"}
-    return _with_mapping_lock(_delete_sensor_feature_impl, mgr, fid)
+    return _with_map_write_lock(mission, _delete_sensor_feature_impl, mgr, fid)
 
 
 def _should_use_live_map(layer: str, stack_mode: str) -> bool:
@@ -282,38 +295,20 @@ def _map_png_response_sync(mgr, layer: str, show_lidar: bool, show_ir: bool, lay
 _MAPPING_OP_LOCK = threading.Lock()
 
 
-def _parse_lane_spacing_opt(data: dict):
-    try:
-        ls = float(data.get("lane_spacing_m", 0.50))
-    except (TypeError, ValueError):
-        return None, "lane_spacing_m must be a finite number"
-    return (ls, None) if (math.isfinite(ls) and 0.15 <= ls <= 1.50) else (None, "lane_spacing_m must be between 0.15 and 1.50")
-
-
-def _is_nonempty_str(z) -> bool:
-    return isinstance(z, str) and bool(z.strip())
-def _invalid_zone_ids(zone_ids) -> bool:
-    if zone_ids is None: return False
-    return not isinstance(zone_ids, list) or not zone_ids or not all(_is_nonempty_str(z) for z in zone_ids)
 def _mission_busy_label(mission) -> str:
     ms_state = (mission.get_status() or {}).get("state") or "starting"
     return "starting" if ms_state == "idle" else str(ms_state)
 def _quiet_remap_body_err(mission, data: dict):
     if not isinstance(data, dict): return "Request body must be a JSON object"
     return f"Cannot start quiet remap while mission is {_mission_busy_label(mission)}" if mission_is_busy(mission) else None
-
-
 def _validate_quiet_remap_req(mission, data: dict):
     err = _quiet_remap_body_err(mission, data)
-    if err is not None:
-        return None, err
+    if err is not None: return None, err
     zone_ids = data.get("zone_ids")
-    if _invalid_zone_ids(zone_ids):
-        return None, "zone_ids must be a non-empty list when provided"
-    lane_spacing_m, err = _parse_lane_spacing_opt(data)
-    if err is not None:
-        return None, err
-    return {"zone_ids": zone_ids, "lane_spacing_m": lane_spacing_m, "auto_save": bool(data.get("auto_save", True)), "skip_furniture_loops": bool(data.get("skip_furniture_loops", True))}, None
+    if _invalid_zone_ids(zone_ids): return None, "zone_ids must be a non-empty list when provided"
+    ls, err = _parse_lane_spacing_opt(data)
+    if err is not None: return None, err
+    return {"zone_ids": zone_ids, "lane_spacing_m": ls, "auto_save": bool(data.get("auto_save", True)), "skip_furniture_loops": bool(data.get("skip_furniture_loops", True))}, None
 
 
 def _launch_quiet_remap_mission(mgr, mission, opts: dict) -> dict:
@@ -335,9 +330,10 @@ def _calibrator_active(mgr) -> bool:
 def _start_quiet_remap_locked(mgr, mission, data: dict) -> dict:
     if _calibrator_active(mgr):
         return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
+    busy_code = 409 if mission_is_busy(mission) else 400
     opts, err = _validate_quiet_remap_req(mission, data)
     if err is not None:
-        return {"success": False, "message": err}
+        return {"success": False, "message": err, "_status": busy_code}
     rem = mgr.start_quiet_remap(timeout_s=50.0)
     return _launch_quiet_remap_mission(mgr, mission, opts) if rem.get("success") else rem
 
@@ -351,20 +347,19 @@ def _start_quiet_remap_sync(mgr, mission, data: dict) -> dict:
         _MAPPING_OP_LOCK.release()
 
 
+def _start_standard_mapping_locked(mgr, mission, data: dict, mode: str) -> dict:
+    if _calibrator_active(mgr):
+        return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
+    if mission_is_busy(mission):
+        return {"success": False, "message": "Stop active cleaning mission before starting mapping", "_status": 409}
+    return mgr.start_mapping(mode, bool(data.get("dry_run", False)), 35.0, bool(data.get("auto_save", True)), bool(data.get("auto_calibrate", False)))
+
+
 def _start_mapping_mode_sync(mgr, mission, data: dict) -> dict:
-    mode = str(data.get("mode", "stock_clean"))
+    mode = str(data.get("mode", "stock_clean")).strip().lower() or "stock_clean"
     if mode in ("quiet_remap", "auto_remap"):
         return _start_quiet_remap_sync(mgr, mission, data)
-    if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
-    try:
-        if _calibrator_active(mgr):
-            return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
-        if mission_is_busy(mission):
-            return {"success": False, "message": "Stop active cleaning mission before starting mapping", "_status": 409}
-        return mgr.start_mapping(mode, bool(data.get("dry_run", False)), 35.0, bool(data.get("auto_save", True)), bool(data.get("auto_calibrate", False)))
-    finally:
-        _MAPPING_OP_LOCK.release()
+    return _with_mapping_lock(_start_standard_mapping_locked, mgr, mission, data, mode)
 
 
 def _cancel_remap_mission(mission):
@@ -375,8 +370,10 @@ def _cancel_remap_mission(mission):
 
 
 def _stop_mapping_sync(mgr, mission) -> dict:
+    if getattr(mgr, "stack_mode", "") == "remap":
+        _cancel_remap_mission(mission)
     with _MAPPING_OP_LOCK:
-        if mgr.stack_mode == "remap":
+        if getattr(mgr, "stack_mode", "") == "remap":
             _cancel_remap_mission(mission)
         return mgr.stop_mapping()
 
@@ -403,20 +400,20 @@ async def _handle_explore_status_req(mgr):
     return web.json_response(res)
 
 
-async def _handle_delete_sensor_feature_req(request, mgr):
+async def _handle_delete_sensor_feature_req(request, mgr, mission=None):
     fid = (request.query.get("id") or "").strip()
     if not fid:
         return web.json_response({"success": False, "error": "Feature id is required"}, status=400)
-    res = await run_bg(_delete_sensor_feature_sync, mgr, fid)
+    res = await run_bg(_delete_sensor_feature_sync, mgr, fid, mission)
     status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
     return web.json_response(res, status=status)
 
 
-def _register_layer_routes(app, mgr):
+def _register_layer_routes(app, mgr, mission=None):
     app.router.add_get("/api/map.png", lambda r: _handle_map_png_req(r, mgr))
     app.router.add_get("/api/map/layers", lambda _: _json_bg(_map_layers_payload, mgr))
     app.router.add_get("/api/mapping/explore_status", lambda _: _handle_explore_status_req(mgr))
-    app.router.add_delete("/api/map/sensor_features", lambda r: _handle_delete_sensor_feature_req(r, mgr))
+    app.router.add_delete("/api/map/sensor_features", lambda r: _handle_delete_sensor_feature_req(r, mgr, mission))
 
 
 def _render_cleaned_png(mgr, mission) -> bytes:
@@ -440,39 +437,25 @@ def _reset_live_env_sync(mgr) -> dict:
     return {"success": True, "message": "Live environment overlay cleared"}
 
 
-async def _read_json_dict_or_empty(request):
-    try:
-        return await request.json()
-    except Exception:
-        return {}
-
-
 async def _handle_map_start_req(request, mgr, mission):
-    data = await _read_json_dict_or_empty(request)
-    if not isinstance(data, dict):
-        return web.json_response({"success": False, "message": "JSON object required"}, status=400)
+    from web.routes_zones import _read_json_obj_strict
+    data, body_err = await _read_json_obj_strict(request)
+    if body_err is not None:
+        return web.json_response({"success": False, "message": body_err}, status=400)
     res = await run_bg(_start_mapping_mode_sync, mgr, mission, data)
     status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
     return web.json_response(res, status=status)
 
 
-def _all_patches_valid(patches) -> bool:
-    return isinstance(patches, list) and bool(patches) and all(_valid_patch_item(p) for p in patches)
-
-
-def _extract_valid_patches(data):
-    if not isinstance(data, dict):
-        return None
-    patches = data.get("patches")
-    return patches if _all_patches_valid(patches) else None
-
-
-async def _handle_map_patch_cells_req(request, mgr):
-    data = await _read_json_dict_or_empty(request)
+async def _handle_map_patch_cells_req(request, mgr, mission=None):
+    from web.routes_zones import _read_json_obj_strict
+    data, body_err = await _read_json_obj_strict(request)
+    if body_err is not None:
+        return web.json_response({"error": body_err}, status=400)
     patches = _extract_valid_patches(data)
     if patches is None:
         return web.json_response({"error": "valid patches list required"}, status=400)
-    res = await run_bg(_do_map_patch_cells, mgr, patches, bool(data.get("include_raw", False)))
+    res = await run_bg(_do_map_patch_cells, mgr, patches, bool(data.get("include_raw", False)), mission)
     status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
     return web.json_response(res, status=status)
 
@@ -483,12 +466,12 @@ async def _handle_cleaned_req(mgr, mission):
 
 def register_map_routes(app, mgr, mission):
     """Register map image, live-env, cleanup, and SLAM mapping endpoints."""
-    _register_layer_routes(app, mgr)
+    _register_layer_routes(app, mgr, mission)
     app.router.add_get("/api/cleaned.png", lambda _: _handle_cleaned_req(mgr, mission))
-    app.router.add_post("/api/map/clean", lambda _: _json_bg(_do_map_clean, mgr))
+    app.router.add_post("/api/map/clean", lambda _: _json_bg(_do_map_clean, mgr, mission))
     app.router.add_post("/api/map/reset_live_env", lambda _: _json_bg(_reset_live_env_sync, mgr))
-    app.router.add_post("/api/map/patch_cells", lambda r: _handle_map_patch_cells_req(r, mgr))
-    app.router.add_post("/api/map/restore_raw", lambda _: _json_bg(_do_map_restore_raw, mgr))
+    app.router.add_post("/api/map/patch_cells", lambda r: _handle_map_patch_cells_req(r, mgr, mission))
+    app.router.add_post("/api/map/restore_raw", lambda _: _json_bg(_do_map_restore_raw, mgr, mission))
     app.router.add_post("/api/mapping/start", lambda r: _handle_map_start_req(r, mgr, mission))
     app.router.add_post("/api/mapping/save", lambda _: _json_bg(_save_mapping_sync, mgr))
     app.router.add_post("/api/mapping/stop", lambda _: _json_bg(_stop_mapping_sync, mgr, mission))

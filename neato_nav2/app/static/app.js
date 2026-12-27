@@ -11,6 +11,7 @@ let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1,
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
+let calibPreserveErr = false, calibActionInFlight = false, dismissedPreviewRunId = null;
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
@@ -65,7 +66,7 @@ function setApiBanner(msg) {
   }
   b.hidden = !msg;
   const txt = document.getElementById('api_err_txt');
-  if (txt && msg) txt.innerText = msg;
+  if (txt && msg && txt.innerText !== msg) txt.innerText = msg;
 }
 function syncApiBanner() {
   setApiBanner(startupLoadError || pollLoadError);
@@ -419,10 +420,28 @@ async function callApi(url, body = null, method = 'POST') {
     return handleCallApiError(url, e);
   }
 }
+function isParentHidden(p) {
+  if (!p) return false;
+  const tag = String(p.tagName || '').toUpperCase();
+  if (p.hidden || p.style?.display === 'none') return true;
+  return (tag === 'DETAILS' || tag === 'DIALOG') && p.open === false;
+}
+function isElHidden(el) {
+  if (!el || el.hidden || el.style?.display === 'none') return true;
+  if (el.closest?.('[hidden], details:not([open]), dialog:not([open]), [style*="display:none"], [style*="display: none"]')) return true;
+  return isParentHidden(el.parentElement);
+}
+function focusBtnOrFallback(btn) {
+  if (!isElHidden(btn)) {
+    if (!btn.disabled) btn.focus?.();
+    return;
+  }
+  document.getElementById('m_select')?.focus?.();
+}
 function restoreBusyBtnFocus(btn, hadFocus) {
-  if (!btn || !hadFocus || btn.disabled || btn.closest?.('[hidden]')) return;
+  if (!btn || !hadFocus) return;
   const ae = document.activeElement;
-  if (!ae || ae === document.body) btn.focus?.();
+  if (!ae || ae === document.body) focusBtnOrFallback(btn);
 }
 async function withBusy(btnId, fn) {
   const btn = document.getElementById(btnId);
@@ -495,7 +514,7 @@ function isMissionBusyForCalib(ms) {
   return ms === 'running' || ms === 'recharging' || ms === 'paused' || ms === 'stopping';
 }
 function isCalibBlocked(engaged) {
-  return activeCalibFlag || engaged || isMappingStackMode(st.stack_mode) ||
+  return activeCalibFlag || calibActionInFlight || engaged || isMappingStackMode(st.stack_mode) ||
     (!!st.nav_state && st.nav_state !== 'standby') ||
     isMissionBusyForCalib(st.mission?.state) || !!st.docking_active;
 }
@@ -512,7 +531,8 @@ function syncCalibButtons(engaged) {
     const noSideSensor = id === 'btn_cal_rw' && calibWallSensor === 'none';
     setBtnDisabled(id, blocked || noSideSensor);
   });
-  setBtnDisabled('btn_calib_reset', activeCalibFlag);
+  setBtnDisabled('btn_calib_reset', activeCalibFlag || calibActionInFlight);
+  setBtnDisabled('btn_calib_apply', activeCalibFlag || calibActionInFlight || !hasCalibDraft);
   setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasCalibDraft);
   const cBtn = document.getElementById('btn_calib_cancel');
   if (cBtn) cBtn.hidden = !activeCalibFlag;
@@ -707,7 +727,7 @@ function clearStFloorOverlays() {
 function resetFloorUiState() {
   pollEpoch++; planOverlaySeq++;
   mapLoadSeq++; cleanedLoadSeq++; metaLoadSeq++; zonesLoadSeq++; floorsLoadSeq++;
-  lastLiveEnvVer = -1;
+  lastLiveEnvVer = -1; dismissedPreviewRunId = null;
   clearStFloorOverlays();
   accumulatedPath = [];
   lastRunId = -1; lastPathRev = -1;
@@ -851,10 +871,14 @@ async function refreshZones() {
   return true;
 }
 
+function isPreviewDismissed(m) {
+  return dismissedPreviewRunId !== null && Number(m.run_id ?? -1) === dismissedPreviewRunId;
+}
 function shouldAdoptServerPreview(m) {
   const segs = st.preview && st.preview.segments;
   if (!segs || !segs.length) return false;
-  return m.state === 'running' || (!manualPreview && !preview);
+  if (m.state === 'running') { dismissedPreviewRunId = null; return true; }
+  return !isPreviewDismissed(m) && !manualPreview && !preview;
 }
 function syncCleanedFromState(m) {
   const cver = Number(m.cleaned_version || 0);
@@ -966,8 +990,6 @@ async function fetchMissionState(ep) {
   const finalSt = await commitMergedState(nextSt, ep);
   if (!finalSt) return false;
   st = finalSt;
-  pollLoadError = '';
-  syncApiBanner();
   return true;
 }
 async function syncZonesVersionFromPoll(ep) {
@@ -1041,6 +1063,7 @@ async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   const expectedEp = newEp !== null ? newEp : ep;
   if (expectedEp !== pollEpoch) return;
   await finishSyncedState(expectedEp, dEp);
+  if (expectedEp === pollEpoch) { pollLoadError = ''; syncApiBanner(); }
 }
 async function fetchAndApplyState() {
   if (!startupDataReady()) await ensureStartupLoaded();
@@ -1076,7 +1099,7 @@ async function startMapping(modeName) {
 async function stopMapping() {
   closeMenus();
   if (!(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
-  await callApi('api/mapping/stop', {});
+  await withBusy('btn_stop_map', () => callApi('api/mapping/stop', {}));
 }
 async function loadMetaSafe() {
   try { await loadMeta(); return true; }
@@ -1374,6 +1397,8 @@ function clearPreviewStats() {
 }
 function clearPlanOverlays() {
   planOverlaySeq++;
+  dismissedPreviewRunId = Number(st.mission?.run_id ?? -1);
+  if (st) st.preview = null;
   preview = null; simPath = null; manualPreview = false;
   clearPreviewStats();
 }
@@ -2208,6 +2233,8 @@ function movePinch(ax, ay, bx, by) {
 }
 function endPinch() {
   pinchStartDist = 0; pinchPrevMid = null; pinchAnchor = null; touchPinching = false;
+  suppressClickOnce = true;
+  suppressClickUntil = Date.now() + 400;
 }
 function resetPointerState() {
   activePointers.clear();
@@ -2294,12 +2321,15 @@ function handlePointerUp(ev) {
 
 function openCalib() {
   closeMenus();
+  calibPreserveErr = false;
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
   else if (dlg) dlg.style.display = 'block';
   void refreshCalib();
 }
 function closeCalib() {
+  calibLoadSeq++;
+  calibPreserveErr = false;
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.close === 'function') dlg.close();
   else if (dlg) dlg.style.display = 'none';
@@ -2358,12 +2388,16 @@ function scheduleCalibPoll(active) {
   if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
   if (active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
 }
+function shouldKeepCalibStatus(c, opts) {
+  return !!(opts.preserveStatus || (calibPreserveErr && c.active));
+}
 function renderCalibData(c, opts = {}) {
   const d = c.draft || {}, stEl = document.getElementById('calib_status');
   hasCalibDraft = Object.keys(d).length > 0;
   activeCalibFlag = !!c.active;
   setCalibStepTexts(d);
-  if (!opts.preserveStatus) {
+  if (!shouldKeepCalibStatus(c, opts)) {
+    calibPreserveErr = false;
     const [txt, col] = formatCalibStatus(c);
     stEl.innerText = txt; stEl.style.color = col;
   }
@@ -2374,7 +2408,7 @@ function renderCalibData(c, opts = {}) {
   document.getElementById('calib_summary').innerText = formatCalibSummary(eff, c);
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
   syncButtonStates();
-  setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasCalibDraft);
+  setBtnDisabled('btn_calib_apply', activeCalibFlag || calibActionInFlight || !hasCalibDraft);
   scheduleCalibPoll(c.active);
 }
 async function refreshCalib(opts = {}) {
@@ -2396,26 +2430,41 @@ function setCalibStatusText(msg, isErr = false) {
 }
 function handleCalibActionError(e) {
   calibLoadSeq++;
+  calibPreserveErr = true;
   setCalibStatusText(`ERROR: ${e.message || e}`, true);
   if (e?.status === 409) { void poll(); void refreshCalib({ preserveStatus: true }); }
 }
+function applyImmediateCalibRes(res, okMsg) {
+  if (res?.status && typeof res.status === 'object') {
+    renderCalibData(res.status, okMsg ? { preserveStatus: true } : {});
+  } else if (res?.started) {
+    activeCalibFlag = true; syncButtonStates(); scheduleCalibPoll(true);
+  }
+}
 async function handleCalibActionRes(res, okMsg) {
   if (res?.success === false) {
-    calibLoadSeq++;
+    calibLoadSeq++; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
     return;
   }
+  applyImmediateCalibRes(res, okMsg);
   if (okMsg) setCalibStatusText(okMsg);
   await refreshCalib(okMsg ? { preserveStatus: true } : {});
 }
 async function runCalibAction(btnId, url, body = {}, okMsg = '') {
-  await withBusy(btnId, async () => {
-    try {
-      await handleCalibActionRes(await apiRequest(url, body), okMsg);
-    } catch (e) {
-      handleCalibActionError(e);
-    }
-  });
+  if (calibActionInFlight) return;
+  calibActionInFlight = true; calibPreserveErr = false; syncButtonStates();
+  try {
+    await withBusy(btnId, async () => {
+      try {
+        await handleCalibActionRes(await apiRequest(url, body), okMsg);
+      } catch (e) {
+        handleCalibActionError(e);
+      }
+    });
+  } finally {
+    calibActionInFlight = false; syncButtonStates();
+  }
 }
 async function runCalibStep(step) {
   await runCalibAction(CALIB_BTN_IDS[step] || `btn_cal_${step}`, 'api/calibration/step', { step });
@@ -2482,7 +2531,7 @@ function bindControlInputs() {
   document.getElementById('rooms_select_all')?.addEventListener('change', (ev) => toggleAllRooms(ev.target.checked));
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
   document.getElementById('theme_select')?.addEventListener('change', (ev) => { applyTheme(ev.target.value); saveUiPrefs(); });
-  document.getElementById('calib_modal')?.addEventListener('close', () => { if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; } });
+  document.getElementById('calib_modal')?.addEventListener('close', () => { calibLoadSeq++; calibPreserveErr = false; if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; } });
   document.addEventListener?.('visibilitychange', () => { if (document.hidden) resetPointerState(); else void poll(); });
   window.addEventListener?.('blur', resetPointerState);
   bindMenuDismiss();
@@ -2492,21 +2541,31 @@ function runMenuAction(btnId, fn) {
   closeMenus();
   return withBusy(btnId, fn);
 }
+function finishApiRetry(hadPending) {
+  pollInFlight = false;
+  pollPending = false;
+  syncApiBanner();
+  if (hadPending && !startupLoadError) {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, 0);
+    return;
+  }
+  scheduleNextPoll();
+}
 async function runApiRetry() {
   pollInFlight = true;
   const txt = document.getElementById('api_err_txt');
   if (txt) txt.innerText = 'Retrying connection...';
+  let hadPending = false;
   try {
     await ensureStartupLoaded();
     if (!startupLoadError) await fetchAndApplyState();
   } catch (e) {
     handlePollError(e);
   } finally {
-    pollInFlight = false;
-    pollPending = false;
+    hadPending = pollPending;
   }
-  syncApiBanner();
-  scheduleNextPoll();
+  finishApiRetry(hadPending);
 }
 async function retryApiStartup() {
   if (floorSwitchInFlight || pollInFlight) { setFoot('Refresh already in progress...'); return; }

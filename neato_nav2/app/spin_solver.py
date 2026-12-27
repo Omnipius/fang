@@ -143,15 +143,16 @@ def _side_wall_ray_proj(p, is_left: bool, min_mm: float = 140.0, max_mm: float =
     return None
 
 
-def _right_wall_lds_estimate(scan_pts, wall_sensor: str = "right", min_mm: float = 140.0, max_mm: float = 600.0) -> dict:
+def _right_wall_lds_estimate(scan_pts, wall_sensor: str = "right", min_mm: float = 140.0, max_mm: float = 600.0, laser_y_offset_mm: float = 0.0) -> dict:
     is_left = str(wall_sensor or "right").strip().lower() == "left"
     side_proj = list(filter(None, (_side_wall_ray_proj(p, is_left, min_mm, max_mm) for p in scan_pts)))
     if len(side_proj) < 3:
         return {}
     med = float(np.median(np.asarray(side_proj, dtype=np.float64)))
+    d_half_w_mm = max(20.0, med + (1.0 if is_left else -1.0) * float(laser_y_offset_mm))
     return {
         "right_wall_lds_mm": round(med, 1),
-        "d_half_w_est_m": round(med / 1000.0, 4),
+        "d_half_w_est_m": round(d_half_w_mm / 1000.0, 4),
         "n_right_rays": len(side_proj),
     }
 
@@ -160,7 +161,7 @@ def _valid_wall_sample(x) -> bool:
     return x is not None and 20.0 <= float(x) <= 180.0
 
 
-def analyze_right_wall(wall_samples_mm, scan_pts=None, wall_sensor: str = "right", min_mm: float = 140.0, max_mm: float = 600.0) -> dict:
+def analyze_right_wall(wall_samples_mm, scan_pts=None, wall_sensor: str = "right", min_mm: float = 140.0, max_mm: float = 600.0, laser_y_offset_mm: float = 0.0) -> dict:
     """Measure WallSensor zero-gap IR reading when robot side is flush to a wall."""
     vals = [float(x) for x in filter(_valid_wall_sample, wall_samples_mm)]
     if not vals:
@@ -174,7 +175,7 @@ def analyze_right_wall(wall_samples_mm, scan_pts=None, wall_sensor: str = "right
         "n_samples": len(vals),
     }
     if scan_pts:
-        res.update(_right_wall_lds_estimate(scan_pts, wall_sensor=wall_sensor, min_mm=min_mm, max_mm=max_mm))
+        res.update(_right_wall_lds_estimate(scan_pts, wall_sensor=wall_sensor, min_mm=min_mm, max_mm=max_mm, laser_y_offset_mm=laser_y_offset_mm))
     return res
 
 

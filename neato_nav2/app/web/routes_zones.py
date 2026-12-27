@@ -47,8 +47,11 @@ def _compute_simulation(mgr, zone_ids: list) -> dict:
 
 def _parse_remap_clean_opts(data: dict):
     import math
+    raw = data.get("lane_spacing_m", 0.50)
+    if isinstance(raw, bool):
+        return None, "lane_spacing_m must be a finite number"
     try:
-        lane_sp = float(data.get("lane_spacing_m", 0.50))
+        lane_sp = float(raw)
     except (TypeError, ValueError):
         return None, "lane_spacing_m must be a finite number"
     if not math.isfinite(lane_sp) or not (0.15 <= lane_sp <= 1.50):
@@ -56,11 +59,13 @@ def _parse_remap_clean_opts(data: dict):
     return lane_sp, None
 
 
-def _start_clean_in_remap(mission, zone_ids, data: dict, lane_sp: float) -> dict:
+def _start_clean_in_remap(mgr, mission, zone_ids, data: dict, lane_sp: float) -> dict:
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
         return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
+        if getattr(mgr, "stack_mode", "") != "remap":
+            return {"success": False, "message": "Quiet remap is no longer active", "_status": 409}
         return mission.start(
             zone_ids,
             bool(data.get("vacuum", False)), bool(data.get("brush", False)),
@@ -277,11 +282,11 @@ def _json_with_status(res):
     return web.json_response(res, status=status)
 
 
-async def _h_clean_remap(mission, zone_ids, data: dict):
+async def _h_clean_remap(mgr, mission, zone_ids, data: dict):
     lane_sp, err = _parse_remap_clean_opts(data)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    return _json_with_status(await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp))
+    return _json_with_status(await run_bg(_start_clean_in_remap, mgr, mission, zone_ids, data, lane_sp))
 
 
 async def _h_clean(mgr, mission, request):
@@ -294,7 +299,7 @@ async def _h_clean(mgr, mission, request):
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
     if getattr(mgr, "stack_mode", "") == "remap":
-        return await _h_clean_remap(mission, zone_ids, data)
+        return await _h_clean_remap(mgr, mission, zone_ids, data)
     return _json_with_status(await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True))))
 
 

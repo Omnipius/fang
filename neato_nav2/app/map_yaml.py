@@ -3,6 +3,7 @@
 """Full ROS map_server YAML metadata parser and occupancy threshold classifier."""
 
 import json
+import logging
 import math
 import os
 
@@ -11,10 +12,10 @@ import numpy as np
 from map_yaml_helpers import (  # noqa: F401
     _directive_kind, _doc_base_indent, _doc_body_idx, _doc_is_flow_mapping,
     _doc_start_kind, _double_quote_step, _find_image_line_idx, _find_quoted_end,
-    _first_doc_line_idx, _first_doc_lines, _insert_image_by_doc, _is_image_line,
-    _is_top_level_kv, _is_wrapped, _last_directive_idx, _parse_flow_mapping_items,
-    _replace_image_lines, _single_quote_step, _strip_yaml_comment, _unescape_double,
-    _unquote_key, _unquote_scalar,
+    _first_doc_line_idx, _first_doc_lines, _flow_mapping_state, _insert_image_by_doc,
+    _is_image_line, _is_top_level_kv, _is_wrapped, _last_directive_idx,
+    _parse_flow_mapping_items, _replace_image_lines, _single_quote_step,
+    _strip_yaml_comment, _unescape_double, _unquote_key, _unquote_scalar,
 )
 
 DEFAULT_MAP_META = {
@@ -180,16 +181,23 @@ def parse_map_yaml(yaml_path: str) -> dict:
         return meta
     with open(yaml_path, "r", encoding="utf-8-sig") as fp:
         lines = fp.read().splitlines()
-    flow_items = _parse_flow_mapping_items(lines)
-    if flow_items is not None:
-        _apply_flow_items(meta, flow_items)
-        _validate_thresh_pair(meta)
-        return meta
+    is_flow, flow_items = _flow_mapping_state(lines)
+    if is_flow:
+        return _finish_flow_meta(meta, flow_items, yaml_path)
     doc_lines, _body_i, _dk, base_indent = _first_doc_lines(lines)
     seq = None
     for line in doc_lines:
         seq = _process_yaml_line(meta, seq, line, base_indent)
     _commit_origin_seq(meta, seq)
+    _validate_thresh_pair(meta)
+    return meta
+
+
+def _finish_flow_meta(meta: dict, flow_items, yaml_path: str) -> dict:
+    if flow_items is None:
+        logging.getLogger("map_yaml").warning("Malformed YAML flow mapping in %s", yaml_path)
+        return meta
+    _apply_flow_items(meta, flow_items)
     _validate_thresh_pair(meta)
     return meta
 
@@ -408,17 +416,23 @@ def _write_yaml_lines(yaml_path: str, lines: list) -> None:
     os.replace(tmp_y, yaml_path)
 
 
+def _sync_flow_yaml_image(yaml_path: str, img_name: str, flow_items, meta) -> bool:
+    if flow_items is None:
+        logging.getLogger("map_yaml").warning("Skipping image sync for malformed YAML flow mapping in %s", yaml_path)
+        return False
+    if meta is None or meta.get("image") == img_name:
+        return False
+    _write_canonical_yaml(yaml_path, img_name, meta, float(meta["origin"][0]), float(meta["origin"][1]))
+    return True
+
+
 def _sync_yaml_image_if_needed(pgm_path: str, yaml_path: str, meta: dict = None) -> bool:
     with open(yaml_path, "r", encoding="utf-8-sig") as fp:
         lines = fp.read().splitlines()
     img_name = os.path.basename(pgm_path)
-    _dir_i, _doc_i, dk, body_i = _doc_body_idx(lines)
-    if _doc_is_flow_mapping(lines, dk, body_i):
-        if meta is None or meta.get("image") == img_name:
-            return False
-        ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
-        _write_canonical_yaml(yaml_path, img_name, meta, ox, oy)
-        return True
+    is_flow, flow_items = _flow_mapping_state(lines)
+    if is_flow:
+        return _sync_flow_yaml_image(yaml_path, img_name, flow_items, meta)
     out = _replace_image_lines(lines, img_name)
     if out == lines:
         return False

@@ -80,10 +80,15 @@ def _apply_env_choice(out: dict, env_name: str, key: str, allowed: tuple):
 
 
 def apply_env_kinematics_defaults(out: dict):
-    """Apply optional env overrides for wheelbase, chassis shape/radius, brush, and wall sensor."""
+    """Apply optional env overrides for wheelbase, chassis shape/radius, brush, laser offsets, and wall sensor."""
     apply_wheel_base_env(out)
     _apply_env_choice(out, "NEATO_CHASSIS_SHAPE", "chassis_shape", ("d_shape", "round"))
+    if out.get("chassis_shape") == "round":
+        out["laser_x_offset"] = 0.0
+        out["laser_y_offset"] = 0.0
     _apply_env_float(out, "NEATO_CHASSIS_RADIUS_M", "chassis_radius_m", 0.08, 0.40)
+    _apply_env_float(out, "NEATO_LASER_X_OFFSET", "laser_x_offset", -0.25, 0.25)
+    _apply_env_float(out, "NEATO_LASER_Y_OFFSET", "laser_y_offset", -0.08, 0.08)
     _apply_env_float(out, "NEATO_BRUSH_OFFSET_X_M", "brush_offset_x_m", -0.20, 0.25)
     _apply_env_float(out, "NEATO_BRUSH_WIDTH_M", "brush_width_m", 0.08, 0.50)
     _apply_env_choice(out, "NEATO_WALL_SENSOR", "wall_sensor", ("right", "left", "none"))
@@ -267,6 +272,19 @@ def _env_lds_mm_bounds() -> tuple:
     except ValueError:
         r_max = 5.0
     return int(round(r_min * 1000.0)), int(round(r_max * 1000.0))
+
+
+def wall_lds_mm_window(base_max: float) -> tuple:
+    lo, hi = _env_lds_mm_bounds()
+    return float(lo), max(float(base_max), min(float(hi), float(lo) + float(base_max) - 140.0))
+
+
+def draft_half_w_mm(rw, saved: dict) -> float:
+    if rw and "d_half_w_est_m" in rw:
+        return float(rw["d_half_w_est_m"]) * 1000.0
+    if rw and "right_wall_lds_mm" in rw:
+        return float(rw["right_wall_lds_mm"])
+    return saved["d_half_w"] * 1000.0
 
 
 def lds_tuple_valid(err: int, dist: int, min_mm: int = None, max_mm: int = None) -> bool:

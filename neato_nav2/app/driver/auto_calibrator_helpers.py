@@ -52,12 +52,33 @@ def cal_turret_extents(driver, cand=None) -> tuple:
 
 
 def spin_room_min_m(driver, base=None) -> float:
-    from chassis_geom import chassis_swing_radius_m
+    from chassis_geom import chassis_swing_radius_m, laser_x_offset_m, laser_y_offset_m
     kin = base if isinstance(base, dict) else (getattr(driver, "kinematics", None) or {})
-    lx, ly = float(kin.get("laser_x_offset", -0.0929)), float(kin.get("laser_y_offset", -0.0007))
+    lx, ly = laser_x_offset_m(kin), laser_y_offset_m(kin)
     r_swing = chassis_swing_radius_m(kin)
     tf, tr = cal_turret_extents(driver, kin)
     return max(0.30, max(tf, tr, r_swing + math.hypot(lx, ly)) + 0.055)
+
+
+def ensure_spin_room(driver, base: dict, arc_min_fn) -> bool:
+    ranges = list(getattr(driver, "last_ranges", []) or [])
+    need = spin_room_min_m(driver, base)
+    if arc_min_fn(ranges, 0, 359) >= need:
+        return True
+    if not back_off_for_spin(driver, ranges, arc_min_fn, base):
+        return False
+    return arc_min_fn(list(getattr(driver, "last_ranges", []) or []), 0, 359) >= need
+
+
+def solve_spin_safe(driver, steps: list, base: dict, solve_fn, log_fn) -> dict:
+    try:
+        res = solve_fn(steps, turret_to_front_mm=float(base["turret_to_front_m"]) * 1000.0, turret_to_rear_mm=float(base["turret_to_rear_m"]) * 1000.0, d_half_w_mm=float(base["d_half_w"]) * 1000.0, lds_is_cw=bool(base.get("lds_is_cw", False)))
+    except ValueError as exc:
+        log_fn(driver, f"Phase 1 spin skipped: {exc}")
+        return {}
+    rms = float(res.get("rms_residual_mm", 999.0))
+    log_fn(driver, f"Phase 1 spin solve: wb={res.get('wheel_base_m')}m lx={res.get('laser_x_offset')}m ly={res.get('laser_y_offset')}m cw={res.get('lds_is_cw')} rms={rms:.2f}mm")
+    return res if rms <= 10.0 else {}
 
 
 def back_off_front_wall(driver, aborted: bool, arc_min_fn, cand=None) -> None:
@@ -66,14 +87,24 @@ def back_off_front_wall(driver, aborted: bool, arc_min_fn, cand=None) -> None:
         driver.execute_move_primitive(-0.10, 0.08, stop_on_obstacle=True)
 
 
+def _try_side_half_w(cand: dict, ws: str, ir_mm: float, driver, analyze_fn, lds_pts_fn, log_fn) -> None:
+    from chassis_geom import laser_y_offset_m
+    try:
+        rw = analyze_fn([ir_mm], scan_pts=lds_pts_fn(driver.last_ranges), wall_sensor=ws, laser_y_offset_mm=laser_y_offset_m(cand) * 1000.0)
+        cand["d_half_w"] = float(rw.get("d_half_w_est_m", cand["d_half_w"]))
+    except ValueError as exc:
+        log_fn(driver, f"Phase 2 {ws} wall IR skipped: {exc}")
+
+
 def apply_right_wall_ir(driver, d_right_m: float, ir_mm: float, b: dict, cand: dict, analyze_fn, fit_fn, lds_pts_fn, log_fn) -> None:
+    from chassis_geom import laser_y_offset_m
     ws = str(cand.get("wall_sensor", "right")).strip().lower()
     if b.get("LSIDE" if ws == "left" else "RSIDE"):
-        rw = analyze_fn([ir_mm], scan_pts=lds_pts_fn(driver.last_ranges), wall_sensor=ws)
-        cand["d_half_w"] = float(rw.get("d_half_w_est_m", cand["d_half_w"]))
-    fit = fit_fn([(d_right_m * 1000.0, ir_mm)], float(cand["d_half_w"]) * 1000.0)
+        _try_side_half_w(cand, ws, ir_mm, driver, analyze_fn, lds_pts_fn, log_fn)
+    d_center_m = max(0.05, d_right_m + (1.0 if ws == "left" else -1.0) * laser_y_offset_m(cand))
+    fit = fit_fn([(d_center_m * 1000.0, ir_mm)], float(cand["d_half_w"]) * 1000.0)
     cand["wall_sensor_zero_mm"] = float(fit["wall_sensor_zero_mm"])
-    log_fn(driver, f"Phase 2 {ws} wall IR: d_side={d_right_m:.3f}m ir={ir_mm:.1f}mm zero={cand['wall_sensor_zero_mm']:.2f}mm")
+    log_fn(driver, f"Phase 2 {ws} wall IR: d_side={d_center_m:.3f}m ir={ir_mm:.1f}mm zero={cand['wall_sensor_zero_mm']:.2f}mm")
 
 
 def compute_odom_scale(driver, r0: float, ox0: float, oy0: float, arc_median_fn, scale_fn, log_fn):
@@ -191,7 +222,7 @@ def sync_round_radius(cand: dict, base: dict) -> None:
         return
     r_vals = _changed_round_vals(cand, base)
     if r_vals:
-        cand["chassis_radius_m"] = round(sum(r_vals) / len(r_vals), 4)
+        cand["chassis_radius_m"] = round(max(r_vals), 4)
     elif "chassis_radius_m" in base:
         cand["chassis_radius_m"] = float(base["chassis_radius_m"])
 
@@ -205,7 +236,7 @@ def find_wall_for_lds(ranges: list, lds_bounds: tuple, find_fn):
 
 def apply_side_ir_if_ready(driver, d_side_m, ir_mm: float, b: dict, cand: dict, r_lo: float, r_hi: float, analyze_fn, fit_fn, pts_fn, log_fn) -> None:
     if right_ir_in_range(d_side_m, ir_mm):
-        apply_right_wall_ir(driver, d_side_m, ir_mm, b, cand, lambda s, scan_pts=None, wall_sensor="right": analyze_fn(s, scan_pts=scan_pts, wall_sensor=wall_sensor, min_mm=r_lo * 1000.0), fit_fn, lambda r: pts_fn(r, r_lo, r_hi), log_fn)
+        apply_right_wall_ir(driver, d_side_m, ir_mm, b, cand, lambda s, scan_pts=None, wall_sensor="right", laser_y_offset_mm=0.0: analyze_fn(s, scan_pts=scan_pts, wall_sensor=wall_sensor, min_mm=r_lo * 1000.0, laser_y_offset_mm=laser_y_offset_mm), fit_fn, lambda r: pts_fn(r, r_lo, r_hi), log_fn)
 
 
 def run_side_and_rear_cal(cal, driver, world_yaw: float, cand: dict) -> None:

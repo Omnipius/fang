@@ -13,10 +13,7 @@ from driver.auto_calibrator_helpers import (
     append_spin_step,
     apply_right_wall_ir,
     arc_vals,
-    assign_validated_kin,
-    back_off_for_spin,
-    back_off_front_wall,
-    back_off_rear_wall, spin_room_min_m,
+    assign_validated_kin, back_off_front_wall, back_off_rear_wall, ensure_spin_room, solve_spin_safe,
     bumper_dict_to_bits,
     compute_odom_scale,
     copy_spin_fields,
@@ -172,7 +169,7 @@ def compute_linear_odom_scale(d_odom_m: float, d_lidar_m: float) -> float:
 
 _PARAM_BOUNDS = {
     "wheel_base_m": (0.15, 0.45), "d_front_x": (0.08, 0.40), "d_half_w": (0.08, 0.40),
-    "d_rear_r": (0.08, 0.40), "chassis_radius_m": (0.08, 0.40), "turret_to_front_m": (0.05, 0.55), "turret_to_rear_m": (0.05, 0.55),
+    "d_rear_r": (0.08, 0.40), "chassis_radius_m": (0.08, 0.40), "turret_to_front_m": (0.02, 0.65), "turret_to_rear_m": (0.02, 0.65),
     "laser_x_offset": (-0.25, 0.25), "laser_y_offset": (-0.08, 0.08),
     "wall_sensor_zero_mm": (-40.0, 120.0), "imu_pitch_zero_deg": (-10.0, 10.0), "imu_roll_zero_deg": (-10.0, 10.0),
 }
@@ -300,9 +297,8 @@ class AutoCalibrator:
 
     def _phase1_spin(self, driver, base: dict) -> dict:
         self._set_state("spin", "Running 13-step 360-deg spin kinematics solve")
-        ranges, (r_lo, r_hi) = list(getattr(driver, "last_ranges", []) or []), self._lds_bounds(driver)
-        arc_min_fn = lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi)
-        if arc_min_fn(ranges, 0, 359) < spin_room_min_m(driver, base) and not back_off_for_spin(driver, ranges, arc_min_fn, base):
+        r_lo, r_hi = self._lds_bounds(driver)
+        if not ensure_spin_room(driver, base, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi)):
             return {}
         return self._collect_and_solve_spin(driver, base)
 
@@ -331,10 +327,7 @@ class AutoCalibrator:
             cum_th, prev_th = self._step_spin_collect(driver, i, prev_th, cum_th, wb_mm, steps)
             i += 1
         if cum_th is None: return {}
-        res = solve_spin_kinematics(steps, turret_to_front_mm=float(base["turret_to_front_m"]) * 1000.0, turret_to_rear_mm=float(base["turret_to_rear_m"]) * 1000.0, d_half_w_mm=float(base["d_half_w"]) * 1000.0, lds_is_cw=bool(base.get("lds_is_cw", False)))
-        rms = float(res.get("rms_residual_mm", 999.0))
-        _log(driver, f"Phase 1 spin solve: wb={res.get('wheel_base_m')}m lx={res.get('laser_x_offset')}m ly={res.get('laser_y_offset')}m cw={res.get('lds_is_cw')} rms={rms:.2f}mm")
-        return res if rms <= 10.0 else {}
+        return solve_spin_safe(driver, steps, base, solve_spin_kinematics, _log)
 
     def _record_front_touch(self, driver, b: dict, cand: dict):
         if hasattr(driver, "_wait_fresh_scan"):
@@ -364,7 +357,7 @@ class AutoCalibrator:
         ang_off, lo_d, hi_d = params
         if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + ang_off), wait_scan=True)):
             return
-        r_lo, r_hi = float(getattr(driver, "lds_min_range_m", 0.14)), float(getattr(driver, "lds_max_range_m", 5.0))
+        r_lo, r_hi = self._lds_bounds(driver)
         d_side_m = _arc_median(getattr(driver, "last_ranges", []), lo_d, hi_d, r_lo, r_hi)
         apply_side_ir_if_ready(driver, d_side_m, float(getattr(driver, "wall_sensor_mm", 255.0)), getattr(driver, "bumpers", None) or {}, cand, r_lo, r_hi, analyze_right_wall, solve_ir_linear_fit, _ranges_to_lds_pts, _log)
 

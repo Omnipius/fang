@@ -1746,6 +1746,7 @@ test('Wave U UI fixes: calibLoadSeq stale guard, applyCalib okMsg, menu focus, p
   assert.equal(menuOpenDuringFn, false);
   assert.equal(sumFocused, true);
   // 4. Unrelated 200 apiRequest does not clear pollLoadError; runApiRetry clears banner & shifts focus off hidden banner
+  await new Promise((r) => setTimeout(r, 15));
   vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; startupLoadError = "";', sandbox);
   stateFail = true;
   sandbox.handlePollError(new Error('poll down'));
@@ -1772,4 +1773,78 @@ test('Wave U UI fixes: calibLoadSeq stale guard, applyCalib okMsg, menu focus, p
   vm.runInContext(`st = { mission: { state: 'running' }, stack_mode: 'nav', docking_active: false }; preview = { segments: [[[0,0],[1,1],'stripe']] };`, sandbox);
   sandbox.toggleRoomSelection('r2');
   assert.ok(vm.runInContext('preview', sandbox) !== null);
+});
+
+test('Wave V UI fixes: retry real withBusy focus, hidden ancestor check, calib 409 persist, immediate abort, preview dismiss, pollPending drain, pinch click suppress', async () => {
+  let stateOk = true;
+  let calibActive = true;
+  let stepRefreshFail = false;
+  let stateGets = 0;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/calibration/step')) return { ok: true, status: 200, json: async () => ({ started: true, step: 'spin' }) };
+    if (url.includes('api/calibration')) {
+      if (stepRefreshFail) return { ok: false, status: 500, json: async () => ({ error: 'cal get fail' }) };
+      return { ok: true, status: 200, json: async () => ({ active: calibActive, progress: 1, total_steps: 13, message: 'Spinning', draft: {}, saved: {} }) };
+    }
+    if (url.includes('api/state')) {
+      stateGets++;
+      if (!stateOk) return { ok: false, status: 503, json: async () => ({ error: 'state down' }) };
+      return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle', run_id: 7 }, status: { engaged: false }, preview: { segments: [[[0,0],[1,1],'stripe']] } }) };
+    }
+    if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  // 1. Real withBusy('btn_api_retry', runApiRetry) shifts focus to #m_select when banner hides
+  let mFocused = false;
+  getEl('m_select').focus = () => { mFocused = true; };
+  getEl('btn_api_retry').closest = () => (getEl('api_banner').hidden ? getEl('api_banner') : null);
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; startupLoadError = ""; pollLoadError = "err";', sandbox);
+  getEl('api_banner').hidden = false;
+  doc.activeElement = getEl('btn_api_retry');
+  await sandbox.withBusy('btn_api_retry', () => { doc.activeElement = doc.body; return sandbox.runApiRetry(); });
+  clearTimeout(vm.runInContext('pollTimer', sandbox));
+  assert.equal(getEl('api_banner').hidden, true);
+  assert.equal(mFocused, true);
+  // 2. isElHidden detects closed <details>, closed <dialog>, and display:none ancestors
+  assert.equal(sandbox.isElHidden({ hidden: false, style: {}, parentElement: { tagName: 'DETAILS', open: false } }), true);
+  assert.equal(sandbox.isElHidden({ hidden: false, style: {}, parentElement: { tagName: 'DIALOG', open: false } }), true);
+  assert.equal(sandbox.isElHidden({ hidden: false, style: {}, parentElement: { tagName: 'DIV', style: { display: 'none' } } }), true);
+  // 3. calibTimer preserves 409 error while active, clears when idle
+  sandbox.handleCalibActionError(Object.assign(new Error('Busy 409'), { status: 409 }));
+  sandbox.renderCalibData({ active: true, draft: {}, message: 'Spinning' });
+  assert.match(getEl('calib_status').innerText, /Busy 409/);
+  sandbox.renderCalibData({ active: false, draft: {}, message: 'Ready' });
+  assert.equal(getEl('calib_status').innerText, 'Ready');
+  // 4. runCalibStep sets activeCalibFlag even when follow-up refreshCalib fails; closeCalib bumps calibLoadSeq
+  stepRefreshFail = true;
+  vm.runInContext('activeCalibFlag = false; calibActionInFlight = false; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  await sandbox.runCalibStep('spin');
+  assert.equal(vm.runInContext('activeCalibFlag', sandbox), true);
+  stepRefreshFail = false;
+  const cSeq0 = vm.runInContext('calibLoadSeq', sandbox);
+  sandbox.closeCalib();
+  assert.equal(vm.runInContext('calibLoadSeq', sandbox), cSeq0 + 1);
+  // 5. Stale st.preview does NOT re-appear after clearPlanOverlays on same run_id
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; st = { mission: { state: 'idle', run_id: 7 }, preview: { segments: [[[0,0],[1,1],'stripe']] } }; preview = st.preview;`, sandbox);
+  sandbox.toggleRoomSelection('r1');
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  vm.runInContext(`st.preview = { segments: [[[0,0],[1,1],'stripe']] };`, sandbox);
+  assert.equal(sandbox.shouldAdoptServerPreview({ state: 'idle', run_id: 7 }), false);
+  assert.equal(sandbox.shouldAdoptServerPreview({ state: 'running', run_id: 8 }), true);
+  // 6. runApiRetry drains pollPending when startup succeeds
+  const s0 = stateGets;
+  ctx.timers.length = 0;
+  vm.runInContext('pollPending = true; startupLoadError = "";', sandbox);
+  await sandbox.runApiRetry();
+  assert.ok(ctx.timers.length >= 1);
+  await ctx.timers[ctx.timers.length - 1]();
+  assert.ok(stateGets >= s0 + 2);
+  // 7. Stationary endPinch sets suppressClickOnce and refreshes suppressClickUntil
+  const beforeTs = Date.now();
+  sandbox.endPinch();
+  assert.equal(vm.runInContext('suppressClickOnce', sandbox), true);
+  assert.ok(vm.runInContext('suppressClickUntil', sandbox) >= beforeTs + 300);
 });

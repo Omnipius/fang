@@ -32,32 +32,50 @@ def wall_side_sign(wall_sensor: str) -> int:
     return 0 if norm == "none" else -1
 
 
+def _opt_float(src: dict | None, key: str, default: float) -> float:
+    val = (src or {}).get(key)
+    return default if val is None else float(val)
+
+
+def laser_x_offset_m(kin: dict | None) -> float:
+    """Return LDS x offset (m), defaulting to 0.0 for round robots and D3 offset otherwise."""
+    default = 0.0 if normalize_chassis_shape(kin) == "round" else -0.0929
+    return _opt_float(kin, "laser_x_offset", default)
+
+
+def laser_y_offset_m(kin: dict | None) -> float:
+    """Return LDS y offset (m), defaulting to 0.0 for round robots and D3 offset otherwise."""
+    default = 0.0 if normalize_chassis_shape(kin) == "round" else -0.0007
+    return _opt_float(kin, "laser_y_offset", default)
+
+
 def chassis_radius_m(kin: dict | None) -> float:
     """Return clamped outer chassis radius (m) for round robots."""
     src = kin or {}
-    raw = src.get("chassis_radius_m", src.get("d_half_w", DEFAULT_D_HALF_W))
-    return max(0.08, float(raw))
+    val = src.get("chassis_radius_m")
+    raw = float(val) if val is not None else _opt_float(src, "d_half_w", DEFAULT_D_HALF_W)
+    return max(0.08, raw)
 
 
 def chassis_front_x_m(kin: dict | None) -> float:
-    """Return axle-to-front extent (m), honoring round chassis_radius_m on partial dicts."""
+    """Return clamped axle-to-front extent (m), honoring round chassis_radius_m on partial dicts."""
     if normalize_chassis_shape(kin) == "round":
         return chassis_radius_m(kin)
-    return float((kin or {}).get("d_front_x", DEFAULT_D_FRONT_X))
+    return max(0.08, _opt_float(kin, "d_front_x", DEFAULT_D_FRONT_X))
 
 
 def chassis_half_w_m(kin: dict | None) -> float:
-    """Return half-width (m), honoring round chassis_radius_m on partial dicts."""
+    """Return clamped half-width (m), honoring round chassis_radius_m on partial dicts."""
     if normalize_chassis_shape(kin) == "round":
         return chassis_radius_m(kin)
-    return float((kin or {}).get("d_half_w", DEFAULT_D_HALF_W))
+    return max(0.08, _opt_float(kin, "d_half_w", DEFAULT_D_HALF_W))
 
 
 def chassis_rear_radius_m(kin: dict | None) -> float:
-    """Return axle-to-rear extent (m), honoring round chassis_radius_m on partial dicts."""
+    """Return clamped axle-to-rear extent (m), honoring round chassis_radius_m on partial dicts."""
     if normalize_chassis_shape(kin) == "round":
         return chassis_radius_m(kin)
-    return float((kin or {}).get("d_rear_r", DEFAULT_D_REAR_R))
+    return max(0.08, _opt_float(kin, "d_rear_r", DEFAULT_D_REAR_R))
 
 
 def chassis_swing_radius_m(kin: dict | None) -> float:
@@ -65,7 +83,7 @@ def chassis_swing_radius_m(kin: dict | None) -> float:
     if normalize_chassis_shape(kin) == "round":
         return chassis_radius_m(kin)
     fx, hw, rr = chassis_front_x_m(kin), chassis_half_w_m(kin), chassis_rear_radius_m(kin)
-    r_fil = _clamped_corner_r(float((kin or {}).get("corner_r", 0.018)), fx, hw)
+    r_fil = _clamped_corner_r(_opt_float(kin, "corner_r", 0.018), fx, hw)
     r_corner = math.hypot(fx - r_fil, hw - r_fil) + r_fil
     return max(r_corner, rr, hw)
 
@@ -73,17 +91,19 @@ def chassis_swing_radius_m(kin: dict | None) -> float:
 def turret_extent_front_m(kin: dict | None) -> float:
     """Return LDS-turret-to-front-bumper distance (m), honoring round/partial dicts."""
     src = kin or {}
-    if "turret_to_front_m" in src:
-        return max(0.05, float(src["turret_to_front_m"]))
-    return max(0.05, chassis_front_x_m(src) - float(src.get("laser_x_offset", -0.0929)))
+    val = src.get("turret_to_front_m")
+    if val is not None:
+        return max(0.05, float(val))
+    return max(0.05, chassis_front_x_m(src) - laser_x_offset_m(src))
 
 
 def turret_extent_rear_m(kin: dict | None) -> float:
     """Return LDS-turret-to-rear-bumper distance (m), honoring round/partial dicts."""
     src = kin or {}
-    if "turret_to_rear_m" in src:
-        return max(0.02, float(src["turret_to_rear_m"]))
-    return max(0.02, chassis_rear_radius_m(src) + float(src.get("laser_x_offset", -0.0929)))
+    val = src.get("turret_to_rear_m")
+    if val is not None:
+        return max(0.02, float(val))
+    return max(0.02, chassis_rear_radius_m(src) + laser_x_offset_m(src))
 
 
 def brush_geometry(kin: dict | None) -> tuple[float, float, float]:
