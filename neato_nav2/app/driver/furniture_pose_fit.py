@@ -228,12 +228,12 @@ def _best_outline_fit(
     return best
 
 
-def _resolve_fit_fns(hit_near_fn, ray_clear_fn, lds_min_m: float = 0.16, lds_max_m: float = 5.05) -> tuple:
+def _resolve_fit_fns(hit_near_fn, ray_clear_fn, lds_min_m: float = 0.16, lds_max_m: float = 5.05, blind_sectors=None) -> tuple:
     if hit_near_fn is not None and ray_clear_fn is not None:
         return hit_near_fn, ray_clear_fn
     from driver.bumper_context import lidar_hits_near_point, ray_clears_point
-    def_hn = partial(lidar_hits_near_point, lds_min_m=lds_min_m, lds_max_m=min(3.5, float(lds_max_m)))
-    def_rc = partial(ray_clears_point, lds_min_m=lds_min_m, lds_max_m=lds_max_m)
+    def_hn = partial(lidar_hits_near_point, lds_min_m=lds_min_m, lds_max_m=min(3.5, float(lds_max_m)), blind_sectors=blind_sectors)
+    def_rc = partial(ray_clears_point, lds_min_m=lds_min_m, lds_max_m=lds_max_m, blind_sectors=blind_sectors)
     return (hit_near_fn or def_hn), (ray_clear_fn or def_rc)
 
 
@@ -251,7 +251,7 @@ def fit_rigid_furniture_pose(
     """Fit a rigid SE(2) pose to a nearby furniture outline confirmed by other legs' LIDAR returns."""
     if not outlines or smap is None or not ranges:
         return None
-    hn_fn, rc_fn = _resolve_fit_fns(hit_near_fn, ray_clear_fn, lds_min_m, lds_max_m)
+    hn_fn, rc_fn = _resolve_fit_fns(hit_near_fn, ray_clear_fn, lds_min_m, lds_max_m, blind_sectors=blind_sectors)
     nonwall_hits = extract_nonwall_lidar_hits(rx, ry, rth, lx_off, ly_off, ranges, struct_dmap, smap, lds_min_m=lds_min_m, lds_max_m=min(3.5, float(lds_max_m)), blind_sectors=blind_sectors)
     return None if len(nonwall_hits) == 0 else _pick_best_rigid_outline(cx, cy, outlines, max_leg_dist_m, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, struct_dmap, smap, hn_fn, rc_fn)
 

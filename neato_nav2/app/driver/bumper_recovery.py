@@ -308,13 +308,16 @@ class BumperRecoveryMixin:
     def _update_session_outline_pose(self, outline_idx: int, old_corners: list, new_corners: list):
         self._known_legs_cache = update_session_legs_cache(getattr(self, "_known_legs_cache", None), outline_idx, old_corners, new_corners)
 
+    def _kin_blind_sectors(self):
+        kin = getattr(self, "kinematics", None)
+        return kin.get("blind_sectors_deg") if isinstance(kin, dict) else None
+
     def _eval_single_leg_shift(self, cx, cy, leg_info, rx, ry, rth, lx_off, ly_off, ranges) -> tuple:
         r_min, r_max = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
-        hit_max = min(3.5, r_max)
-        lxy = leg_info["leg_xy"]
-        old_cleared = lxy is not None and ray_clears_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], lds_min_m=r_min, lds_max_m=r_max)
-        hit_near = lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, cx, cy, radius_m=0.12, lds_min_m=r_min, lds_max_m=hit_max)
-        old_leg_hit = lxy is not None and lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], radius_m=0.06, lds_min_m=r_min, lds_max_m=hit_max)
+        blind, hit_max, lxy = self._kin_blind_sectors(), min(3.5, r_max), leg_info["leg_xy"]
+        old_cleared = lxy is not None and ray_clears_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], lds_min_m=r_min, lds_max_m=r_max, blind_sectors=blind)
+        hit_near = lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, cx, cy, radius_m=0.12, lds_min_m=r_min, lds_max_m=hit_max, blind_sectors=blind)
+        old_leg_hit = lxy is not None and lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], radius_m=0.06, lds_min_m=r_min, lds_max_m=hit_max, blind_sectors=blind)
         return old_cleared, bool(hit_near and leg_info["leg_dist_m"] >= 0.06 and not old_leg_hit)
 
     def _leg_scan_unavailable(self, loc_fixed: bool, near_wall: bool, is_snag: bool, smap) -> bool:

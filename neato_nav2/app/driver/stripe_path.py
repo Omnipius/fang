@@ -116,13 +116,12 @@ class StripePathMixin:
         return math.sqrt(min(seg_min_dist2(rx, ry, a, b) for a, b in zip(pts[:-1], pts[1:])))
 
     def _load_keepout_mask_cache(self, yaml_p: str, pgm_p: str, mt: float):
-        state = [0.05, 0.0, 0.0]
-        with open(yaml_p, "r", encoding="utf-8") as f:
-            for ln in f:
-                parse_yaml_grid_line(ln, state)
+        from map_yaml import parse_map_yaml
+        meta = parse_map_yaml(yaml_p)
+        orig = meta.get("origin") or [0.0, 0.0]
         with Image.open(pgm_p) as im:
             arr = np.array(im.convert("L"))
-        self._keepout_mask_cache = (arr, state[0], state[1], state[2], arr.shape[0], arr.shape[1])
+        self._keepout_mask_cache = (arr, float(meta.get("resolution", 0.05)), float(orig[0]), float(orig[1]), arr.shape[0], arr.shape[1])
         self._keepout_mask_mtime = mt
 
     def _ensure_keepout_cache(self, yaml_p: str, pgm_p: str):
@@ -235,6 +234,10 @@ class StripePathMixin:
     def _robot_half_w(self) -> float:
         return float((getattr(self, "kinematics", None) or {}).get("d_half_w", 0.1680))
 
+    def _wall_side_sign(self) -> int:
+        from chassis_geom import wall_side_sign
+        return wall_side_sign(str((getattr(self, "kinematics", None) or {}).get("wall_sensor", "right")))
+
     def _hit_blocks_corridor(self, hx: float, hy: float, samples: list, is_edge: bool, corridor_r2: float):
         found = self._nearest_corridor_sample(hx, hy, samples, corridor_r2)
         if found is None:
@@ -243,7 +246,7 @@ class StripePathMixin:
         if not is_edge:
             dc_r = max(0.10, self._robot_half_w() + 0.007)
             return (s_val, d2_min <= dc_r * dc_r and s_val <= 1.25)
-        return edge_hit_corridor((hx - sx) * ux + (hy - sy) * uy, (hx - sx) * (-uy) + (hy - sy) * ux, s_val)
+        return edge_hit_corridor((hx - sx) * ux + (hy - sy) * uy, (hx - sx) * (-uy) + (hy - sy) * ux, s_val, wall_side_sign=self._wall_side_sign())
 
     def _scan_blocked_ready(self, pts: list) -> bool:
         return bool(pts and len(pts) >= 2 and self._last_scan_ts > 0 and (time.monotonic() - self._last_scan_ts) <= 4.0)

@@ -336,9 +336,16 @@ def _check_unique_floor_name(idx: dict, clean_name: str, exclude_id: str = "") -
 _RESERVED_FLOOR_IDS = frozenset({"checkpoint", "maps", "floors", "diagnostics"})
 
 
-def _resolve_new_floor_id(clean_name: str, floor_id: str) -> str:
-    explicit = str(floor_id or "").strip()
-    fid = slugify_floor_id(explicit or clean_name, "floor")
+def _dedupe_floor_id(fid: str, existing_ids: set) -> str:
+    if fid not in existing_ids:
+        return fid
+    n = 2
+    while f"{fid}_{n}" in existing_ids:
+        n += 1
+    return f"{fid}_{n}"
+
+
+def _resolve_reserved_floor_id(fid: str, explicit: str) -> str:
     if fid not in _RESERVED_FLOOR_IDS:
         return fid
     if explicit:
@@ -346,12 +353,19 @@ def _resolve_new_floor_id(clean_name: str, floor_id: str) -> str:
     return f"{fid}_floor"
 
 
+def _resolve_new_floor_id(clean_name: str, floor_id: str, existing_ids: set) -> str:
+    explicit = str(floor_id or "").strip()
+    fid = _resolve_reserved_floor_id(slugify_floor_id(explicit or clean_name, "floor"), explicit)
+    return fid if explicit else _dedupe_floor_id(fid, existing_ids)
+
+
 def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
     clean_name = _require_nonempty_floor_name(name)
     dd = data_dir or get_data_dir()
     idx = ensure_floors_migrated(dd)
-    fid = _resolve_new_floor_id(clean_name, floor_id)
-    if fid in _floor_ids_set(idx):
+    existing = _floor_ids_set(idx)
+    fid = _resolve_new_floor_id(clean_name, floor_id, existing)
+    if fid in existing:
         raise ValueError(f"Floor '{fid}' already exists")
     _check_unique_floor_name(idx, clean_name)
     entry = {"id": fid, "name": clean_name, "created_at": _utc_now()}

@@ -43,6 +43,9 @@ class RobotBackend:
     def stop(self) -> tuple[bool, str]:
         raise NotImplementedError
 
+    def stop_wheels(self) -> bool:
+        return bool(self.stop()[0])
+
     def send_velocity(self, lin_x: float, ang_z: float) -> bool:
         raise NotImplementedError
 
@@ -79,6 +82,10 @@ class FangEsp32Backend(RobotBackend):
         d = self.driver
         sent = bool(d._send_line("#STOP")) if getattr(d, "sock", None) else False
         return sent, ("Sent #STOP" if sent else "Bridge disconnected")
+
+    def stop_wheels(self) -> bool:
+        d = self.driver
+        return bool(d._send_line("#STOP_WHEELS")) if getattr(d, "sock", None) else False
 
     def send_velocity(self, lin_x: float, ang_z: float) -> bool:
         d = self.driver
@@ -200,6 +207,9 @@ class StandardRos2Backend(RobotBackend):
         self._publish_twist(0.0, 0.0)
         d.vacuum_on = d.brush_on = d.side_brush_on = False
         return True, "Stopped ROS 2 /cmd_vel robot"
+
+    def stop_wheels(self) -> bool:
+        return self._publish_twist(0.0, 0.0)
 
     def send_velocity(self, lin_x: float, ang_z: float) -> bool:
         if not self.is_connected():

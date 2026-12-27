@@ -409,18 +409,16 @@ class DriverServicesMixin:
         return res
 
     def _send_side_brush_if_active(self, turn_on: bool):
-        if self.sock and self.auto_mode:
-            self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0")
-
-    def _side_brush_supported(self) -> bool:
-        return bool((getattr(self, "bridge_caps", None) or {}).get("side_brush"))
-
-    def _side_brush_ready(self, turn_on: bool) -> bool:
-        return (not turn_on) or bool(self.engaged and self.auto_mode)
+        if self.sock and self.auto_mode: self._send_line("#SIDE_BRUSH 100" if turn_on else "#SIDE_BRUSH 0")
+    def _side_brush_supported(self) -> bool: return bool((getattr(self, "bridge_caps", None) or {}).get("side_brush"))
+    def _side_brush_ready(self, turn_on: bool) -> bool: return (not turn_on) or bool(self.engaged and self.auto_mode)
+    def _side_brush_skip_msg(self, turn_on: bool) -> str:
+        if not self._side_brush_supported(): return "Side brush not supported by bridge"
+        return "Side brush disabled in config" if (turn_on and not getattr(self, "side_brush_enabled", True)) else ""
 
     def _set_side_brush(self, turn_on: bool) -> tuple:
-        if not self._side_brush_supported():
-            return True, "Side brush not supported by bridge"
+        if (skip_msg := self._side_brush_skip_msg(turn_on)):
+            return True, skip_msg
         if not self._side_brush_ready(turn_on):
             return False, "Not engaged"
         self._send_side_brush_if_active(turn_on)

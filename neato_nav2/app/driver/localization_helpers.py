@@ -304,7 +304,10 @@ def calibrated_tilt_deg(driver) -> float:
 def stop_wheels_for_guard(driver) -> None:
     be = getattr(driver, "backend", None)
     if be is not None and getattr(be, "uses_nav2_controller", False):
-        be.stop()
+        if hasattr(be, "stop_wheels"):
+            be.stop_wheels()
+        else:
+            be.stop()
         return
     driver._send_line("#STOP_WHEELS")
 

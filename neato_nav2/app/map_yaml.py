@@ -20,27 +20,54 @@ DEFAULT_MAP_META = {
 }
 
 
+def _unquote_scalar(raw_val: str) -> str:
+    s = str(raw_val).strip()
+    if len(s) >= 2 and s[0] in ('"', "'") and s[-1] == s[0]:
+        return s[1:-1].strip()
+    return s
+
+
+def _parse_float_list(inner: str) -> list:
+    return [float(tok.strip()) for tok in inner.split(",") if tok.strip()]
+
+
+def _parse_origin_nums(raw_val: str) -> list:
+    s = str(raw_val).strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return []
+    vals = _parse_float_list(s[1:-1])
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError("non-finite origin")
+    return vals
+
+
 def _apply_origin_value(meta: dict, raw_val: str) -> None:
-    vals = json.loads(raw_val)
-    if not isinstance(vals, list) or len(vals) < 2:
+    vals = _parse_origin_nums(raw_val)
+    if len(vals) < 2:
         return
-    ox, oy = float(vals[0]), float(vals[1])
-    oyaw = float(vals[2]) if len(vals) >= 3 else 0.0
+    ox, oy = vals[0], vals[1]
+    oyaw = vals[2] if len(vals) >= 3 else 0.0
     meta["origin"] = [ox, oy, oyaw]
     meta["origin_yaw"] = oyaw
 
 
 def _apply_float_field(meta: dict, key: str, raw_val: str) -> None:
-    meta[key] = float(raw_val)
+    val = float(_unquote_scalar(raw_val))
+    if not math.isfinite(val):
+        return
+    if key == "resolution" and val <= 0.0:
+        return
+    meta[key] = val
 
 
 def _parse_negate_val(raw_val: str) -> int:
-    low = str(raw_val).strip().lower()
+    clean = _unquote_scalar(raw_val)
+    low = clean.lower()
     if low in ("true", "yes", "on"):
         return 1
     if low in ("false", "no", "off"):
         return 0
-    return 1 if int(float(raw_val)) else 0
+    return 1 if int(float(clean)) else 0
 
 
 _LINE_HANDLERS = {
@@ -49,8 +76,8 @@ _LINE_HANDLERS = {
     "occupied_thresh": lambda m, v: _apply_float_field(m, "occupied_thresh", v),
     "free_thresh": lambda m, v: _apply_float_field(m, "free_thresh", v),
     "negate": lambda m, v: m.__setitem__("negate", _parse_negate_val(v)),
-    "image": lambda m, v: m.__setitem__("image", v.strip('"').strip("'")),
-    "mode": lambda m, v: m.__setitem__("mode", v.strip('"').strip("'")),
+    "image": lambda m, v: m.__setitem__("image", _unquote_scalar(v)),
+    "mode": lambda m, v: m.__setitem__("mode", _unquote_scalar(v)),
 }
 
 
@@ -171,7 +198,7 @@ def _rotated_world_bounds(h: int, w: int, res: float, ox: float, oy: float, yaw:
 
 
 def _rotate_trinary_grid(tri: np.ndarray, meta: dict) -> tuple:
-    res = float(meta.get("resolution", 0.05))
+    res = max(1e-4, float(meta.get("resolution", 0.05)))
     ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
     yaw = float(meta.get("origin_yaw", 0.0))
     h, w = tri.shape
@@ -218,33 +245,98 @@ def _meta_needs_normalize(meta: dict) -> bool:
     return not (_is_standard_trinary(meta) and abs(float(meta.get("origin_yaw", 0.0))) <= 1e-4)
 
 
+_STALE_NORM_COMPANIONS = (
+    "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml",
+    "map_aux.npz", "map_live_plan.pgm", "map_live_plan.yaml", "live_env_delta.npy",
+    "furniture_outlines.json", "map.posegraph", "map.data",
+)
+_STALE_MIRROR_COMPANIONS = (
+    "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml",
+    "map_aux.npz", "furniture_outlines.json", "map.posegraph", "map.data",
+)
+
+
+def _remove_quiet(path: str) -> None:
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _write_empty_outlines_local(maps_dir: str) -> None:
+    out_p = os.path.join(maps_dir, "furniture_outlines.json")
+    tmp = f"{out_p}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write("[]\n")
+        os.replace(tmp, out_p)
+    except OSError:
+        _remove_quiet(tmp)
+
+
 def _refresh_normalized_companions(pgm_path: str) -> None:
     d = os.path.dirname(pgm_path) or "."
-    stale = (
-        "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml",
-        "map_aux.npz", "map_live_plan.pgm", "map_live_plan.yaml", "live_env_delta.npy",
-        "furniture_outlines.json", "map.posegraph", "map.data",
-    )
-    for name in stale:
-        p = os.path.join(d, name)
-        if os.path.isfile(p):
-            os.remove(p)
+    for name in _STALE_NORM_COMPANIONS:
+        _remove_quiet(os.path.join(d, name))
+    _write_empty_outlines_local(d)
     raw_p = os.path.join(d, "map.raw.pgm")
     if os.path.isfile(raw_p):
         import shutil
         shutil.copy2(pgm_path, raw_p)
 
 
+def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: str) -> None:
+    import shutil
+    from web.paths import write_mirror_hash
+    for src in (pgm_path, yaml_path):
+        dst = os.path.join(mir, os.path.basename(src))
+        tmp = f"{dst}.tmp.{os.getpid()}"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    for name in _STALE_MIRROR_COMPANIONS:
+        _remove_quiet(os.path.join(mir, name))
+    write_mirror_hash(maps_dir, mir)
+
+
+def _active_mirror_dir_for(maps_dir: str) -> str:
+    from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
+    if maps_dir != os.path.abspath(active_paths()["maps_dir"]) or not ha_mirror_root_available()[0]:
+        return ""
+    mir = ha_floor_mirror_dir()
+    return mir if (mir and os.path.isdir(mir)) else ""
+
+
+def _sync_normalized_to_mirror(pgm_path: str, yaml_path: str) -> None:
+    maps_dir = os.path.dirname(os.path.abspath(pgm_path))
+    mir = _active_mirror_dir_for(maps_dir)
+    if not mir:
+        return
+    try:
+        _copy_and_prune_mirror(maps_dir, mir, pgm_path, yaml_path)
+    except OSError:
+        pass
+
+
 def _find_image_line_idx(lines: list) -> int:
     return next((i for i, ln in enumerate(lines) if ":" in ln and ln.split(":", 1)[0].strip() == "image"), -1)
+
+
+def _first_doc_line_idx(lines: list) -> int:
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            return i
+    return -1
 
 
 def _replace_image_lines(lines: list, pgm_name: str) -> list:
     idx = _find_image_line_idx(lines)
     if idx >= 0:
         return [*lines[:idx], f"image: {pgm_name}", *lines[idx + 1:]]
-    if lines and lines[0].strip() == "---":
-        return [lines[0], f"image: {pgm_name}", *lines[1:]]
+    doc_i = _first_doc_line_idx(lines)
+    if doc_i >= 0 and lines[doc_i].lstrip().startswith("---"):
+        return [*lines[: doc_i + 1], f"image: {pgm_name}", *lines[doc_i + 1 :]]
     return [f"image: {pgm_name}", *lines]
 
 
@@ -278,4 +370,5 @@ def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
         tri, ox, oy = _rotate_trinary_grid(tri, meta)
     _write_canonical_map(pgm_path, yaml_path, tri, meta, ox, oy)
     _refresh_normalized_companions(pgm_path)
+    _sync_normalized_to_mirror(pgm_path, yaml_path)
     return True

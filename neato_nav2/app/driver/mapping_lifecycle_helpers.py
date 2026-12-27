@@ -62,7 +62,7 @@ def safe_destroy_client(ctrl, cli):
 def checkpoint_yaml_text(res: float, ox: float, oy: float) -> str:
     return (
         f"image: map_checkpoint.raw.pgm\nmode: trinary\nresolution: {res}\n"
-        f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
+        f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: 0\n"
         f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
     )
 
@@ -70,7 +70,7 @@ def checkpoint_yaml_text(res: float, ox: float, oy: float) -> str:
 def map_yaml_text(res: float, ox: float, oy: float) -> str:
     return (
         f"image: map.pgm\nmode: trinary\nresolution: {res}\n"
-        f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\n"
+        f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: 0\n"
         f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
     )
 

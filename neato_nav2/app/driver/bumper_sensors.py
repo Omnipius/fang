@@ -220,31 +220,32 @@ class BumperSensorsMixin:
         ranges, (lx_off, ly_off) = self.last_ranges, self._laser_offset()
         d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
         d_half_w = float(self.kinematics.get("d_half_w", 0.1680))
+        corner_r = float(self.kinematics.get("corner_r", 0.018))
         rear_cx = min(0.0, -(float(self.kinematics.get("d_rear_r", 0.1836)) - d_half_w))
         if abs(float(turn_rad)) > 0.05:
-            return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad))
+            return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad), corner_r=corner_r)
         return self._front_sector_tight_hits(ranges, lx_off, ly_off, d_half_w, thresh_m)
 
-    def _ray_hits_rotation_arc(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list) -> bool:
-        clr0 = self._d_chassis_clr(px, py, d_front_x, d_half_w, rear_cx)
-        min_clr = min(self._d_chassis_clr(c * px + s * py, -s * px + c * py, d_front_x, d_half_w, rear_cx) for c, s in rot_cs)
+    def _ray_hits_rotation_arc(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, corner_r: float = 0.018) -> bool:
+        clr0 = self._d_chassis_clr(px, py, d_front_x, d_half_w, rear_cx, corner_r=corner_r)
+        min_clr = min(self._d_chassis_clr(c * px + s * py, -s * px + c * py, d_front_x, d_half_w, rear_cx, corner_r=corner_r) for c, s in rot_cs)
         if clr0 < 0.025 and min_clr >= (clr0 - 0.002) and min_clr > 0.0:
             return False
         return min_clr < 0.006
 
-    def _ray_rot_arc_hit(self, r: float, deg: int, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, lo_m: float = 0.16) -> int:
+    def _ray_rot_arc_hit(self, r: float, deg: int, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, lo_m: float = 0.16, corner_r: float = 0.018) -> int:
         if not (lo_m <= r <= 0.70):
             return 0
         px, py = lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg))
-        return int(self._ray_hits_rotation_arc(px, py, d_front_x, d_half_w, rear_cx, rot_cs))
+        return int(self._ray_hits_rotation_arc(px, py, d_front_x, d_half_w, rear_cx, rot_cs, corner_r=corner_r))
 
-    def _rotation_arc_hits(self, ranges: list, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, turn_rad: float) -> bool:
+    def _rotation_arc_hits(self, ranges: list, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, turn_rad: float, corner_r: float = 0.018) -> bool:
         lo_m = float(getattr(self, "lds_min_range_m", 0.16))
         n_steps = max(2, int(math.ceil(abs(turn_rad) / math.radians(12.0))))
         rot_cs = [(math.cos(turn_rad * k / float(n_steps)), math.sin(turn_rad * k / float(n_steps))) for k in range(1, n_steps + 1)]
         hits, deg = 0, 0
         while deg < 360 and hits < 2:
-            hits += self._ray_rot_arc_hit(ranges[deg], deg, lx_off, ly_off, d_front_x, d_half_w, rear_cx, rot_cs, lo_m)
+            hits += self._ray_rot_arc_hit(ranges[deg], deg, lx_off, ly_off, d_front_x, d_half_w, rear_cx, rot_cs, lo_m, corner_r=corner_r)
             deg += 1
         return hits >= 2
 

@@ -4,6 +4,7 @@
 
 import math
 import os
+import re
 import shutil
 
 import numpy as np
@@ -49,22 +50,34 @@ def copy_map_atomic(src: str, dst: str) -> None:
     os.replace(tmp, dst)
 
 
-def is_finite_num(val) -> bool:
-    try:
-        return math.isfinite(float(val))
-    except (TypeError, ValueError):
-        return False
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _is_exact_num_int(val) -> bool:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return True
+    return isinstance(val, float) and math.isfinite(val) and val.is_integer()
+
+
+def is_int_like(val) -> bool:
+    if _is_exact_num_int(val):
+        return True
+    return isinstance(val, str) and bool(_INT_STR_RE.match(val.strip()))
 
 
 def valid_patch_item(p) -> bool:
-    return isinstance(p, dict) and all(k in p and is_finite_num(p[k]) for k in ("r0", "r1", "c0", "c1", "val"))
+    return isinstance(p, dict) and all(k in p and is_int_like(p[k]) for k in ("r0", "r1", "c0", "c1", "val"))
+
+
+def _to_int(val) -> int:
+    return int(round(float(val))) if isinstance(val, float) else int(val.strip() if isinstance(val, str) else val)
 
 
 def apply_one_patch(arr: np.ndarray, p: dict, h: int, w: int) -> None:
-    r0, r1 = max(0, int(p["r0"])), min(h, int(p["r1"]))
-    c0, c1 = max(0, int(p["c0"])), min(w, int(p["c1"]))
+    r0, r1 = max(0, _to_int(p["r0"])), min(h, _to_int(p["r1"]))
+    c0, c1 = max(0, _to_int(p["c0"])), min(w, _to_int(p["c1"]))
     if r0 < r1 and c0 < c1:
-        arr[r0:r1, c0:c1] = max(0, min(255, int(p["val"])))
+        arr[r0:r1, c0:c1] = max(0, min(255, _to_int(p["val"])))
 
 
 def apply_patches_to_file(path: str, patches: list) -> str:

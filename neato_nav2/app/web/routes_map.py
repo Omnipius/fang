@@ -129,6 +129,7 @@ def _do_map_clean(mgr) -> dict:
             raw_arr=raw_arr, aux_layers=aux, islands=rec["islands"], specular_mask=rec["specular_mask"],
             nav_arr=rec["nav"], bake_features_to_nav=False,
         )
+        _remove_live_env_files()
         _refresh_after_map_change(mgr)
         return {"success": True, **rec["stats"], "layers": layers}
     finally:
@@ -173,6 +174,7 @@ def _do_map_restore_raw_impl(mgr) -> dict:
     _copy_map_atomic(ap["map_raw_pgm"], ap["map_display_pgm"])
     ensure_map_layers(ap["maps_dir"])
     _mirror_restored_layers(ap["maps_dir"], hd)
+    _remove_live_env_files()
     _refresh_after_map_change(mgr)
     return {"success": True, "message": "Restored raw map backup"}
 
@@ -240,14 +242,20 @@ def _features_excluding(fid: str) -> list:
     return [f for f in load_sensor_features(_active_map_paths()["sensor_features_json"]) if f.get("id") != fid]
 
 
-def _delete_sensor_feature_impl(mgr, fid: str) -> dict:
-    ap = _active_map_paths()
-    new_feats = _features_excluding(fid)
-    maps_dir = ap["maps_dir"]
-    save_sensor_features(new_feats, ap["sensor_features_json"])
-    _mirror_to_ha(ap["sensor_features_json"], maps_dir)
+def _rebuild_ir_if_present(mgr, ap: dict, new_feats: list, maps_dir: str) -> None:
     if os.path.exists(ap["map_lidar_pgm"]) and os.path.exists(ap["map_pgm"]):
         _rebuild_ir_after_feature_delete(mgr, new_feats, maps_dir)
+
+
+def _delete_sensor_feature_impl(mgr, fid: str) -> dict:
+    ap = _active_map_paths()
+    existing = load_sensor_features(ap["sensor_features_json"])
+    new_feats = [f for f in existing if f.get("id") != fid]
+    if len(new_feats) == len(existing):
+        return {"success": False, "error": f"Feature '{fid}' not found", "_status": 404}
+    save_sensor_features(new_feats, ap["sensor_features_json"])
+    _mirror_to_ha(ap["sensor_features_json"], ap["maps_dir"])
+    _rebuild_ir_if_present(mgr, ap, new_feats, ap["maps_dir"])
     return {"success": True, "remaining": len(new_feats)}
 
 
@@ -392,7 +400,9 @@ async def _handle_delete_sensor_feature_req(request, mgr):
     fid = (request.query.get("id") or "").strip()
     if not fid:
         return web.json_response({"success": False, "error": "Feature id is required"}, status=400)
-    return await _json_bg(_delete_sensor_feature_sync, mgr, fid)
+    res = await run_bg(_delete_sensor_feature_sync, mgr, fid)
+    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
+    return web.json_response(res, status=status)
 
 
 def _register_layer_routes(app, mgr):

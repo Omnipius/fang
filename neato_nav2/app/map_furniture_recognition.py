@@ -416,7 +416,9 @@ def recognize_legged_furniture(
 
 
 def _default_furniture_outlines_path() -> str:
-    hd = _ha_floor_mirror_dir()
+    from web.paths import ha_mirror_root_available
+    ok, _base = ha_mirror_root_available()
+    hd = _ha_floor_mirror_dir() if ok else ""
     return os.path.join(hd, "furniture_outlines.json") if hd else _active_paths()["furniture_outlines_json"]
 
 

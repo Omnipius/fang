@@ -224,7 +224,7 @@ class MotionPrimitivesMixin:
         t_front = float(kin.get("turret_to_front_m", 0.2454))
         d_front_x = float(kin.get("d_front_x", 0.1525))
         d_half_w = float(kin.get("d_half_w", 0.1680))
-        fil = max(0.0, min(float(kin.get("corner_r", 0.018)), d_front_x * 0.5, d_half_w * 0.5))
+        fil = max(0.0, min(float(kin.get("corner_r", 0.018)), min(d_front_x, d_half_w) * 0.95))
         is_round = str(kin.get("chassis_shape", "")).strip().lower() == "round"
         corner_r = float(kin.get("chassis_radius_m") or max(d_front_x, d_half_w)) if is_round else (math.hypot(d_front_x - fil, d_half_w - fil) + fil)
         return t_front, d_front_x, corner_r

@@ -6,7 +6,7 @@ let lastMapRefresh = 0, lastStackMode = 'standby', zoomFactor = 1.0, baseDispW =
 let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFlight = false;
 let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
-let mapLoadSeq = 0, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
+let mapLoadSeq = 0, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchPrevMid = null, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
@@ -637,25 +637,35 @@ function isMissingFloorsErr(e) {
   return e?.status === 404;
 }
 function handleLoadFloorsError(e) {
-  if (isMissingFloorsErr(e)) { floorsLoaded = true; return; }
+  if (isMissingFloorsErr(e)) { floorsLoaded = true; return true; }
   const msg = e.message || e;
-  if (!floorsLoaded) { startupLoadError = `Startup load error: ${msg}`; setApiBanner(startupLoadError); return; }
+  if (!floorsLoaded) { startupLoadError = `Startup load error: ${msg}`; setApiBanner(startupLoadError); return false; }
   setFoot(`Floor list refresh failed: ${msg}`);
   showToast(`Floor list refresh failed: ${msg}`);
+  return false;
+}
+function applyFloorsResponse(sel, res) {
+  knownFloors = Array.isArray(res.floors) ? res.floors : [];
+  activeFloorId = String(res.active_floor || res.active_floor_id || '');
+  appendChildren(sel, knownFloors.map((fl) => makeFloorOption(fl, activeFloorId)));
+  floorsLoaded = true;
+  if (metaLoaded && zonesLoaded) startupLoadError = '';
+  syncFloorDeleteButton();
+}
+function floorLoadStale(mySeq, myEp) {
+  return mySeq !== floorsLoadSeq || myEp !== pollEpoch;
 }
 async function loadFloors() {
   const sel = document.getElementById('floor_select');
-  if (!sel) { floorsLoaded = true; return; }
+  if (!sel) { floorsLoaded = true; return true; }
+  const mySeq = ++floorsLoadSeq, myEp = pollEpoch;
   try {
     const res = await apiRequest('api/floors', null, 'GET');
-    knownFloors = Array.isArray(res.floors) ? res.floors : [];
-    activeFloorId = String(res.active_floor || res.active_floor_id || '');
-    appendChildren(sel, knownFloors.map((fl) => makeFloorOption(fl, activeFloorId)));
-    floorsLoaded = true;
-    if (metaLoaded && zonesLoaded) startupLoadError = '';
-    syncFloorDeleteButton();
+    if (floorLoadStale(mySeq, myEp)) return false;
+    applyFloorsResponse(sel, res);
+    return true;
   } catch (e) {
-    handleLoadFloorsError(e);
+    return floorLoadStale(mySeq, myEp) ? false : handleLoadFloorsError(e);
   }
 }
 function syncFloorSelectVal() {
@@ -675,7 +685,7 @@ function clearStFloorOverlays() {
 }
 function resetFloorUiState() {
   pollEpoch++;
-  mapLoadSeq++; cleanedLoadSeq++; metaLoadSeq++; zonesLoadSeq++;
+  mapLoadSeq++; cleanedLoadSeq++; metaLoadSeq++; zonesLoadSeq++; floorsLoadSeq++;
   lastLiveEnvVer = -1;
   clearStFloorOverlays();
   accumulatedPath = [];
@@ -935,16 +945,16 @@ async function fetchMissionState(ep) {
 }
 async function syncZonesVersionFromPoll(ep) {
   const zver = Number(st.zones_version ?? -1);
-  if (zver >= 0 && lastZonesVer >= 0 && zver !== lastZonesVer) await refreshZones();
-  if (ep !== undefined && ep !== pollEpoch) return;
-  if (zver >= 0) lastZonesVer = zver;
+  if (zver < 0 || zver === lastZonesVer) return;
+  const needRefresh = lastZonesVer >= 0 || zver > 0;
+  const ok = needRefresh ? await refreshZones() : true;
+  if (ok && !epochStale(ep)) lastZonesVer = zver;
 }
 async function reloadActiveFloorFromPoll() {
   resetFloorUiState();
   const newEpoch = pollEpoch;
   floorReloadDirty = true;
-  await loadFloors();
-  if (newEpoch !== pollEpoch) return null;
+  if (!(await loadFloors()) || newEpoch !== pollEpoch) return null;
   if (!(await loadMeta()) || newEpoch !== pollEpoch) return null;
   if (!(await refreshZones()) || newEpoch !== pollEpoch) return null;
   floorReloadDirty = false;
@@ -1100,9 +1110,9 @@ function restoreDrawbarFocus(m, prevMode, fromDrawbar) {
     document.getElementById(MODE_BTN_IDS[prevMode] || 'm_select')?.focus?.();
   }
 }
-function setMode(m) {
+function setMode(m, forceFocusReturn = false) {
   const prevMode = mode;
-  const fromDrawbar = !!document.getElementById('drawbar')?.contains?.(document.activeElement);
+  const fromDrawbar = forceFocusReturn || !!document.getElementById('drawbar')?.contains?.(document.activeElement);
   drawEpoch++;
   mode = m; polyPts = []; hoverWorld = null; dragVertexIdx = -1;
   clearModeButtons();
@@ -1118,10 +1128,12 @@ function setMode(m) {
   draw();
 }
 function undoDraftPoint() {
+  const undoFocused = document.activeElement === document.getElementById('draw_undo_btn');
   dragVertexIdx = -1;
   polyPts.pop();
   drawEpoch++;
   syncDrawButtons();
+  if (undoFocused && polyPts.length === 0) document.getElementById('draw_cancel_btn')?.focus?.();
   draw();
 }
 
@@ -1319,24 +1331,27 @@ async function withZoneOp(key, fn) {
   zoneOpsInFlight.add(key);
   try { await fn(); } finally { zoneOpsInFlight.delete(key); }
 }
+function isFocusInDrawbar() {
+  return !!document.getElementById('drawbar')?.contains?.(document.activeElement);
+}
 async function finishDivider() {
   if (polyPts.length < 2) { await uiAlert('Need at least 2 points to save a divider.'); return; }
-  const myDrawEp = drawEpoch;
+  const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
   await withBusy('draw_save_btn', async () => {
     const r = await callApi('api/zones/dividers', { points: polyPts });
     if (!r || r.success === false) return;
-    if (drawEpoch === myDrawEp) setMode('select');
+    if (drawEpoch === myDrawEp) setMode('select', fromDrawbar);
     clearPlanOverlays();
     await refreshZonesSafe();
   });
 }
 async function saveDrawnZone() {
   const isBo = mode === 'draw_bo';
-  const myDrawEp = drawEpoch;
+  const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
   const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
   const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts });
   if (!r || r.success === false) return;
-  if (drawEpoch === myDrawEp) setMode('select');
+  if (drawEpoch === myDrawEp) setMode('select', fromDrawbar);
   clearPlanOverlays();
   await refreshZonesSafe();
 }
@@ -1440,12 +1455,19 @@ async function simClean() {
     applySimResponse(await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) }));
   });
 }
+function applyCleanDispatchSuccess(res) {
+  manualPreview = false; simPath = null;
+  if (res.stats?.waypoint_count != null) {
+    document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
+    return;
+  }
+  clearPreviewStats();
+}
 async function dispatchCleanRequest(all) {
   const quiet = !!document.getElementById('quiet_test_cb')?.checked;
   const res = await callApi('api/clean_zones', { zone_ids: all ? null : Array.from(selectedRooms), vacuum: !quiet, brush: !quiet, dock_after: true });
   const ok = Boolean(res && res.success !== false && (res.success === true || res.stats != null));
-  if (ok) { manualPreview = false; simPath = null; }
-  if (ok && res.stats?.waypoint_count != null) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
+  if (ok) applyCleanDispatchSuccess(res);
 }
 async function startClean(all) {
   if (!all && selectedRooms.size === 0) {

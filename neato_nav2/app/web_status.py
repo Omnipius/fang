@@ -94,6 +94,7 @@ def create_app():
     mgr = Nav2Manager(meta)
     mission = CleanMissionRunner(mgr)
     calibrator = KinematicsCalibrator(ROBOT_HOST, ROBOT_PORT, BRIDGE_SWITCH, SUPERVISOR_TOKEN, logger=mgr.get_logger())
+    mgr.calibrator = calibrator
     atexit.register(mgr.stop_stack)
 
     on_toggle_keepout, on_stop, on_dock = make_mqtt_handlers(mgr, mission)

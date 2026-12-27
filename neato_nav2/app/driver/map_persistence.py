@@ -64,7 +64,7 @@ def copy_posegraph_mirrors(src_dir: str, base_name: str, targets: list):
 def build_raw_map_from_msg(msg) -> tuple:
     w, h = int(msg.info.width), int(msg.info.height)
     res = round(float(msg.info.resolution), 4)
-    ox, oy = round(float(msg.info.origin.position.x), 3), round(float(msg.info.origin.position.y), 3)
+    ox, oy = round(float(msg.info.origin.position.x), 4), round(float(msg.info.origin.position.y), 4)
     raw = np.array(msg.data, dtype=np.int16).reshape((h, w))
     grid = np.full((h, w), 205, dtype=np.uint8)
     grid[raw >= 65] = 0

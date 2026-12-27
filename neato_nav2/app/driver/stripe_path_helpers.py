@@ -57,8 +57,9 @@ def scan_hit_world(tx_s: float, ty_s: float, rth: float, deg: int, r: float) -> 
     return tx_s + r * math.cos(ang), ty_s + r * math.sin(ang)
 
 
-def edge_hit_corridor(along: float, lat: float, s_val: float):
-    if abs(along) <= 0.11 and -0.110 <= lat <= 0.150:
+def edge_hit_corridor(along: float, lat: float, s_val: float, wall_side_sign: int = -1):
+    s_lat = -lat if wall_side_sign > 0 else lat
+    if abs(along) <= 0.11 and -0.110 <= s_lat <= 0.150:
         return (s_val, abs(lat) <= 0.105 and s_val <= 0.85)
     return None
 

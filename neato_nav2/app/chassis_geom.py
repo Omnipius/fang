@@ -49,7 +49,7 @@ def brush_geometry(kin: dict | None) -> tuple[float, float, float]:
 
 
 def _clamped_corner_r(corner_r: float, d_front_x: float, d_half_w: float) -> float:
-    return max(0.0, min(float(corner_r), float(d_front_x) * 0.5, float(d_half_w) * 0.5))
+    return max(0.0, min(float(corner_r), min(float(d_front_x), float(d_half_w)) * 0.95))
 
 
 def _d_box_clearance(px: float, py: float, d_front_x: float, d_half_w: float, corner_r: float = 0.018) -> float:

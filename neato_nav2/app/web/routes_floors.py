@@ -82,7 +82,8 @@ def _refresh_mqtt(mgr) -> None:
 
 def _dock_or_calib_busy(mgr) -> bool:
     from web.routes_control import is_dock_job_running
-    return bool(getattr(mgr, "docking_active", False) or getattr(mgr, "calib_active", False) or is_dock_job_running())
+    cal_active = getattr(getattr(mgr, "calibrator", None), "active", False) is True
+    return bool(getattr(mgr, "docking_active", False) or getattr(mgr, "calib_active", False) or cal_active or is_dock_job_running())
 
 
 def _floor_switch_busy(mgr, mission) -> bool:
@@ -138,36 +139,65 @@ def _rollback_active_floor(prev_floor: str) -> None:
         pass
 
 
-def _snapshot_mgr_floor(mgr) -> tuple:
+def _snapshot_mission(mission):
+    if mission is None:
+        return None
+    return (getattr(mission, "active_tracker", None), set(getattr(mission, "completed_zones", set()) or set()))
+
+
+def _restore_mission(mission, msnap) -> None:
+    if mission is not None and msnap is not None:
+        mission.active_tracker, mission.completed_zones = msnap
+
+
+def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
+    ls = getattr(mgr, "latest_status", None)
+    amcl = list(ls["amcl"]) if (isinstance(ls, dict) and isinstance(ls.get("amcl"), list)) else None
     return (
-        getattr(mgr, "meta", None),
-        getattr(mgr, "zones_mgr", None),
-        getattr(mgr, "last_amcl", None),
-        getattr(mgr, "has_known_pose", False),
+        getattr(mgr, "meta", None), getattr(mgr, "zones_mgr", None),
+        getattr(mgr, "last_amcl", None), getattr(mgr, "has_known_pose", False),
+        getattr(mgr, "last_preview", None), getattr(mgr, "_last_pose_save_ts", 0.0),
+        getattr(mgr, "_last_saved_pose", None), getattr(mgr, "zones_version", 0),
+        amcl, _snapshot_mission(mission),
     )
 
 
-def _restore_mgr_floor(mgr, snap: tuple) -> None:
-    mgr.meta, mgr.zones_mgr, mgr.last_amcl, mgr.has_known_pose = snap
+def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
+    (mgr.meta, mgr.zones_mgr, mgr.last_amcl, mgr.has_known_pose,
+     mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
+     mgr.zones_version, amcl, msnap) = snap
+    if amcl is not None and isinstance(getattr(mgr, "latest_status", None), dict):
+        mgr.latest_status["amcl"] = amcl
+    _restore_mission(mission, msnap)
     _refresh_mqtt(mgr)
 
 
-def activate_floor_sync(mgr, mission, floor_id: str) -> tuple:
-    """Shared floor activation helper used by REST route and MQTT select."""
+def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
     if _floor_switch_busy(mgr, mission):
         return {"error": "Stop active cleaning, pause, or mapping before switching floors"}, 409
     if not _floor_exists(floor_id):
         return {"error": f"Floor '{floor_id}' not found"}, 404
-    prev_floor, snap = get_active_floor_id(), _snapshot_mgr_floor(mgr)
+    prev_floor, snap = get_active_floor_id(), _snapshot_mgr_floor(mgr, mission)
     _stop_stack_if_running(mgr)
     res = activate_floor(floor_id)
     try:
         meta = _reload_mgr_for_floor(mgr, floor_paths(res["active_floor"]), mission=mission, floor_id=res["active_floor"])
     except Exception as exc:
         _rollback_active_floor(prev_floor)
-        _restore_mgr_floor(mgr, snap)
+        _restore_mgr_floor(mgr, snap, mission)
         return {"error": f"Failed to load floor '{floor_id}': {exc}"}, 500
     return {"success": True, "active_floor": res["active_floor"], "meta": meta}, 200
+
+
+def activate_floor_sync(mgr, mission, floor_id: str) -> tuple:
+    """Shared floor activation helper used by REST route and MQTT select."""
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"error": "Another mapping or floor operation is in progress"}, 409
+    try:
+        return _activate_floor_locked(mgr, mission, floor_id)
+    finally:
+        _MAPPING_OP_LOCK.release()
 
 
 async def _h_activate_floor(mgr, mission, request):

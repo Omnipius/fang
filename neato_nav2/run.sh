@@ -35,18 +35,20 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -
         cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml"
         printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}"
     fi
-    if [ -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ] && { [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map_display.pgm" ]; }; then
-        cp -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" "${ACTIVE_MAPS_DIR}/map_display.pgm"
-    elif [ "${HA_MAP_CHANGED}" = "1" ] && [ ! -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ]; then
-        rm -f "${ACTIVE_MAPS_DIR}/map_display.pgm"
-    fi
-    for extra in map_lidar.pgm map_lidar.yaml map_ir.pgm map_ir.yaml map_aux.npz sensor_features.json map.posegraph map.data; do
-        if [ -f "${ACTIVE_MIRROR_DIR}/${extra}" ] && { [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/${extra}" ]; }; then
-            cp -f "${ACTIVE_MIRROR_DIR}/${extra}" "${ACTIVE_MAPS_DIR}/${extra}"
-        elif [ "${HA_MAP_CHANGED}" = "1" ] && [ ! -f "${ACTIVE_MIRROR_DIR}/${extra}" ]; then
-            rm -f "${ACTIVE_MAPS_DIR}/${extra}"
+    if [ "${HA_MAP_CHANGED}" = "1" ]; then
+        if [ -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ]; then
+            cp -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" "${ACTIVE_MAPS_DIR}/map_display.pgm"
+        else
+            rm -f "${ACTIVE_MAPS_DIR}/map_display.pgm"
         fi
-    done
+        for extra in map_lidar.pgm map_lidar.yaml map_ir.pgm map_ir.yaml map_aux.npz sensor_features.json map.posegraph map.data; do
+            if [ -f "${ACTIVE_MIRROR_DIR}/${extra}" ]; then
+                cp -f "${ACTIVE_MIRROR_DIR}/${extra}" "${ACTIVE_MAPS_DIR}/${extra}"
+            else
+                rm -f "${ACTIVE_MAPS_DIR}/${extra}"
+            fi
+        done
+    fi
     if [ -f "${ACTIVE_MIRROR_DIR}/dock_calibration.json" ]; then
         if [ ! -f "${ACTIVE_FLOOR_DIR}/dock_calibration.json" ] || [ "${HA_MAP_CHANGED}" = "1" ] || [ "${ACTIVE_MIRROR_DIR}/dock_calibration.json" -nt "${ACTIVE_FLOOR_DIR}/dock_calibration.json" ]; then
             cp -f "${ACTIVE_MIRROR_DIR}/dock_calibration.json" "${ACTIVE_FLOOR_DIR}/dock_calibration.json"
@@ -61,8 +63,6 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -
         else
             rm -f "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
         fi
-    elif [ ! -f "${ACTIVE_MAPS_DIR}/furniture_outlines.json" ] && [ -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" ]; then
-        cp -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
     fi
     if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.raw.pgm" ]; then
         if [ -f "${ACTIVE_MIRROR_DIR}/map.raw.pgm" ]; then

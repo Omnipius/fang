@@ -331,7 +331,7 @@ class AutoCalibrator:
             cum_th, prev_th = self._step_spin_collect(driver, i, prev_th, cum_th, wb_mm, steps)
             i += 1
         if cum_th is None: return {}
-        res = solve_spin_kinematics(steps, turret_to_front_mm=float(base["turret_to_front_m"]) * 1000.0, turret_to_rear_mm=float(base["turret_to_rear_m"]) * 1000.0, d_half_w_mm=float(base["d_half_w"]) * 1000.0)
+        res = solve_spin_kinematics(steps, turret_to_front_mm=float(base["turret_to_front_m"]) * 1000.0, turret_to_rear_mm=float(base["turret_to_rear_m"]) * 1000.0, d_half_w_mm=float(base["d_half_w"]) * 1000.0, lds_is_cw=bool(base.get("lds_is_cw", False)))
         rms = float(res.get("rms_residual_mm", 999.0))
         _log(driver, f"Phase 1 spin solve: wb={res.get('wheel_base_m')}m lx={res.get('laser_x_offset')}m ly={res.get('laser_y_offset')}m cw={res.get('lds_is_cw')} rms={rms:.2f}mm")
         return res if rms <= 10.0 else {}

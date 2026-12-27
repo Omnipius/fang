@@ -182,7 +182,9 @@ def compute_wall_nudge_candidate(
     return (cur_x + (vx / norm) * step, cur_y + (vy / norm) * step, cur_yaw)
 
 
-def _ray_hits_near(tx: float, ty: float, rth: float, deg: int, rng, px: float, py: float, r2_lim: float, lds_min_m: float = 0.16, lds_max_m: float = 3.5) -> bool:
+def _ray_hits_near(tx: float, ty: float, rth: float, deg: int, rng, px: float, py: float, r2_lim: float, lds_min_m: float = 0.16, lds_max_m: float = 3.5, blind_sectors=None) -> bool:
+    if blind_sectors is not None and angle_in_blind_sectors(deg, blind_sectors):
+        return False
     r = _valid_range(rng, lds_min_m, lds_max_m)
     if r is None:
         return False
@@ -194,7 +196,7 @@ def _ray_hits_near(tx: float, ty: float, rth: float, deg: int, rng, px: float, p
 def lidar_hits_near_point(
     rx: float, ry: float, rth: float, lx_off: float, ly_off: float,
     ranges: list, px: float, py: float, radius_m: float = 0.12,
-    lds_min_m: float = 0.16, lds_max_m: float = 3.5,
+    lds_min_m: float = 0.16, lds_max_m: float = 3.5, blind_sectors=None,
 ) -> bool:
     """Return True if any valid LIDAR return lands within radius_m of (px, py) in map frame."""
     if not ranges:
@@ -202,7 +204,7 @@ def lidar_hits_near_point(
     ca, sa = math.cos(rth), math.sin(rth)
     tx, ty = rx + ca * lx_off - sa * ly_off, ry + sa * lx_off + ca * ly_off
     r2_lim = float(radius_m) * float(radius_m)
-    return any(_ray_hits_near(tx, ty, rth, deg, rng, px, py, r2_lim, lds_min_m, lds_max_m) for deg, rng in enumerate(ranges))
+    return any(_ray_hits_near(tx, ty, rth, deg, rng, px, py, r2_lim, lds_min_m, lds_max_m, blind_sectors) for deg, rng in enumerate(ranges))
 
 
 def _ray_clear_match(perp: float, r: float, d_pt: float, proj: float, pass_tol_m: float, beyond_m: float) -> bool:
@@ -221,7 +223,9 @@ def _ray_point_status(dx_p: float, dy_p: float, d_pt: float, r: float, ang: floa
     return 1 if _ray_clear_match(perp, r, d_pt, proj, pass_tol_m, beyond_m) else 0
 
 
-def _ray_clear_status_at(dx_p: float, dy_p: float, d_pt: float, rth: float, deg: int, rng, pass_tol_m: float, beyond_m: float, lds_min_m: float = 0.16, lds_max_m: float = 5.0) -> int:
+def _ray_clear_status_at(dx_p: float, dy_p: float, d_pt: float, rth: float, deg: int, rng, pass_tol_m: float, beyond_m: float, lds_min_m: float = 0.16, lds_max_m: float = 5.0, blind_sectors=None) -> int:
+    if blind_sectors is not None and angle_in_blind_sectors(deg, blind_sectors):
+        return 0
     r = _valid_range(rng, lds_min_m, lds_max_m)
     if r is None:
         return 0
@@ -235,7 +239,7 @@ def _ray_statuses_clear(sts: list) -> bool:
 def ray_clears_point(
     rx: float, ry: float, rth: float, lx_off: float, ly_off: float,
     ranges: list, px: float, py: float, pass_tol_m: float = 0.02, beyond_m: float = 0.12,
-    lds_min_m: float = 0.16, lds_max_m: float = 5.0,
+    lds_min_m: float = 0.16, lds_max_m: float = 5.0, blind_sectors=None,
 ) -> bool:
     """Return True if LIDAR sees no hit at (px, py) and a ray passes within pass_tol_m going beyond it."""
     if not ranges:
@@ -246,7 +250,7 @@ def ray_clears_point(
     if d_pt < max(0.05, float(lds_min_m) + 0.02):
         return False
     ptol, bnd = float(pass_tol_m), float(beyond_m)
-    return _ray_statuses_clear([_ray_clear_status_at(dx_p, dy_p, d_pt, rth, deg, rng, ptol, bnd, lds_min_m, lds_max_m) for deg, rng in enumerate(ranges)])
+    return _ray_statuses_clear([_ray_clear_status_at(dx_p, dy_p, d_pt, rth, deg, rng, ptol, bnd, lds_min_m, lds_max_m, blind_sectors) for deg, rng in enumerate(ranges)])
 
 
 def _side_pt_in_band(px: float, s_py: float, d_half_w: float) -> bool:

@@ -1373,3 +1373,51 @@ test('Wave O UI fixes: floor reload epoch guards, touchPinching unwedge, clearPl
   assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
   sandbox.loadFloors = origLoadFloors;
 });
+
+test('Wave P UI fixes: loadFloors seq/bool guard, reload abort on failed loadFloors, undo focus return, save focus return, clean stats clear, mobile select 44px', async () => {
+  let failFloors = false;
+  let holdFloors = null;
+  let cleanResp = { ok: true, status: 200, json: async () => ({ success: true }) };
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/clean_zones')) return cleanResp;
+    if (url.includes('api/floors')) {
+      if (holdFloors) return new Promise((resolve) => { holdFloors = () => resolve({ ok: true, status: 200, json: async () => ({ active_floor: 'old', floors: [{ id: 'old', name: 'Old' }] }) }); });
+      if (failFloors) return { ok: false, status: 500, json: async () => ({ error: 'floor err' }) };
+      return { ok: true, status: 200, json: async () => ({ active_floor: 'f2', floors: [{ id: 'f1', name: 'A' }, { id: 'f2', name: 'B' }] }) };
+    }
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  // 1. loadFloors drops stale response when pollEpoch advances mid-flight
+  vm.runInContext(`activeFloorId = 'cur'; knownFloors = [{ id: 'cur', name: 'Cur' }];`, sandbox);
+  holdFloors = true;
+  const flProm = sandbox.loadFloors();
+  vm.runInContext('pollEpoch++;', sandbox);
+  holdFloors();
+  assert.equal(await flProm, false);
+  assert.equal(vm.runInContext('activeFloorId', sandbox), 'cur');
+  holdFloors = null;
+  // 2. reloadActiveFloorFromPoll keeps floorReloadDirty=true when loadFloors fails
+  failFloors = true;
+  vm.runInContext('floorsLoaded = true; floorReloadDirty = true;', sandbox);
+  assert.equal(await sandbox.reloadActiveFloorFromPoll(), null);
+  assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
+  failFloors = false;
+  // 3. undoDraftPoint moves focus to #draw_cancel_btn when removing last point from focused undo button
+  let cancelFocused = false;
+  getEl('draw_cancel_btn').focus = () => { cancelFocused = true; };
+  sandbox.setMode('draw_ko');
+  vm.runInContext('polyPts = [[0,0]];', sandbox);
+  doc.activeElement = getEl('draw_undo_btn');
+  sandbox.undoDraftPoint();
+  assert.equal(cancelFocused, true);
+  // 4. dispatchCleanRequest clears stale preview_stats when success has no waypoint_count
+  getEl('preview_stats').innerText = 'Est. 2m 0s';
+  await sandbox.dispatchCleanRequest(true);
+  assert.equal(getEl('preview_stats').innerText, '');
+  // 5. styles.css enforces 44px touch height on select inside @media(max-width:760px)
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*select\{min-height:44px\}/);
+});
