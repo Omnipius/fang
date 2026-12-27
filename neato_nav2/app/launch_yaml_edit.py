@@ -5,166 +5,28 @@
 import json
 import re
 
-_CRLF_SPLIT_RE = re.compile(r"\r\n|\n|\r|\u2028|\u2029|\x85")
-_UNICODE_LINE_SEPS = ("\u2028", "\u2029", "\x85", "\x0b", "\x0c")
-_QUOTE_PREV_CH = frozenset((" ", "\t", "[", "{", ",", ":"))
-_FLOW_OPEN = frozenset(("[", "{"))
-_FLOW_CLOSE = frozenset(("]", "}"))
-_YAML_FN_PAT = re.compile(r"^(\s*yaml_filename:(?=[ \t]|$))([ \t]*)")
-_VALID_BLOCK_TAILS = frozenset(
-    ("", "+", "-")
-    + tuple(str(d) for d in range(1, 10))
-    + tuple(f"{c}{d}" for c in "+-" for d in range(1, 10))
-    + tuple(f"{d}{c}" for c in "+-" for d in range(1, 10))
+from launch_yaml_scan import (
+    _FLOW_CLOSE, _FLOW_OPEN, _after_mapping_val, _block_comment_tail,
+    _find_closing_q, _find_quoted_val_end, _first_ws_hash, _is_blank_line,
+    _is_block_scalar_val, _is_comment_start, _is_doc_marker_line,
+    _is_top_level_key_line, _leading_indent, _scalar_comment_tail,
+    _split_crlf_keepends, _split_line_eol, _strip_seq_markers,
+    _strip_unquoted_comment, _strip_yaml_node_props, _unquote_scalar_head,
+    _yaml_fn_tail,
 )
+
+_YAML_FN_PAT = re.compile(r"^(\s*yaml_filename:(?=[ \t]|$))([ \t]*)")
 _INIT_STATE = ("", -1, 0)
-
-
-def _split_crlf_keepends(text: str) -> list:
-    parts, pos = [], 0
-    for m in _CRLF_SPLIT_RE.finditer(text):
-        parts.append(text[pos : m.end()])
-        pos = m.end()
-    if pos < len(text):
-        parts.append(text[pos:])
-    return parts
-
-
-def _split_line_eol(raw: str) -> tuple:
-    if raw.endswith("\r\n"):
-        return raw[:-2], "\r\n"
-    if raw.endswith(("\n", "\r", "\u2028", "\u2029", "\x85")):
-        return raw[:-1], raw[-1]
-    return raw, ""
-
-
-def _leading_indent(body: str) -> int:
-    return len(body) - len(body.lstrip(" \t"))
-
-
-def _is_blank_line(body: str) -> bool:
-    return not body.strip(" \t")
-
-
-def _is_doc_marker_line(ln: str) -> bool:
-    body = _split_line_eol(ln)[0]
-    return body in ("---", "...") or body.startswith(("--- ", "---\t", "... ", "...\t"))
-
-
-def _is_top_level_key_line(ln: str) -> bool:
-    return bool(ln.strip()) and not ln[0].isspace() and not ln.lstrip().startswith("#")
+_FLOW_ALLOW_PREV = frozenset((" ", "\t", "[", "{", ",", ":"))
 
 
 def _sec_header_match(ln: str, section: str) -> bool:
     return bool(re.match(rf"^{re.escape(section)}:(?=[ \t]|$)[ \t]*(?:#.*)?$", _split_line_eol(ln)[0]))
 
 
-def _first_ws_hash(val: str) -> int:
-    i, n = 1, len(val)
-    while i < n:
-        if val[i] == "#" and val[i - 1] in (" ", "\t"):
-            return i
-        i += 1
-    return -1
-
-
-def _strip_unquoted_comment(val: str) -> tuple:
-    if val.startswith("#"):
-        return "", val
-    idx = _first_ws_hash(val)
-    if idx < 0:
-        return val, ""
-    head = val[:idx].rstrip(" \t")
-    return head, val[len(head):]
-
-
-def _unquoted_comment_tail(val: str, had_ws: bool) -> str:
-    if val.startswith("#"):
-        return (" " + val) if had_ws else ""
-    idx = _first_ws_hash(val)
-    return "" if idx < 0 else val[len(val[:idx].rstrip(" \t")):]
-
-
-def _is_escaped_quote_char(val: str, i: int, q: str) -> bool:
-    return q == '"' and val[i] == "\\"
-
-
-def _is_doubled_single(val: str, i: int, n: int, q: str) -> bool:
-    return q == "'" and val[i] == "'" and i + 1 < n and val[i + 1] == "'"
-
-
-def _quoted_step(val: str, i: int, n: int, q: str) -> tuple:
-    if _is_escaped_quote_char(val, i, q) or _is_doubled_single(val, i, n, q):
-        return i + 2, False
-    return (i + 1, True) if val[i] == q else (i + 1, False)
-
-
-def _find_quoted_val_end(val: str) -> int:
-    q, i, n = val[0], 1, len(val)
-    while i < n:
-        i, done = _quoted_step(val, i, n, q)
-        if done:
-            return i
-    return -1
-
-
-def _quoted_val_end(val: str) -> int:
-    end = _find_quoted_val_end(val)
-    return end if end >= 0 else len(val)
-
-
-def _find_closing_q(text: str, _q: str) -> int:
-    return _find_quoted_val_end(text)
-
-
-def _first_unicode_sep(val: str) -> int:
-    idxs = [pos for sep in _UNICODE_LINE_SEPS if (pos := val.find(sep)) >= 0]
-    return min(idxs) if idxs else len(val)
-
-
-def _scalar_comment_tail(val: str, had_ws: bool = False) -> str:
-    if val[:1] in ('"', "'"):
-        end = _find_quoted_val_end(val)
-        return val[end:] if end >= 0 else ""
-    return _unquoted_comment_tail(val, had_ws)
-
-
-def _yaml_fn_tail(val: str) -> str:
-    if val[:1] in ('"', "'"):
-        return val[_quoted_val_end(val):]
-    return val[_first_unicode_sep(val):]
-
-
 def _escape_json_yaml(yaml_path: str) -> str:
     from map_yaml_scalars import _escape_ctrl_char
     return "".join(_escape_ctrl_char(ch) for ch in json.dumps(yaml_path, ensure_ascii=False))
-
-
-def _strip_yaml_node_props(head: str) -> str:
-    s = head.lstrip(" \t")
-    while s[:1] in ("&", "!"):
-        ws = next((i for i, ch in enumerate(s) if ch in (" ", "\t")), -1)
-        if ws < 0:
-            return ""
-        s = s[ws:].lstrip(" \t")
-    return s
-
-
-def _valid_block_header_tail(tail: str) -> bool:
-    return tail.strip(" \t") in _VALID_BLOCK_TAILS
-
-
-def _is_block_scalar_val(val: str) -> bool:
-    head, _comment = _strip_unquoted_comment(val.lstrip(" \t"))
-    clean = _strip_yaml_node_props(head)
-    return clean[:1] in ("|", ">") and _valid_block_header_tail(clean[1:])
-
-
-def _block_comment_tail(val: str, had_ws: bool) -> str:
-    _head, comment = _strip_unquoted_comment(val.lstrip(" \t"))
-    if not comment:
-        return ""
-    return comment if (comment[0] in (" ", "\t") or not had_ws) else " " + comment
 
 
 def _is_block_cont_line(raw: str, key_indent: int) -> bool:
@@ -181,14 +43,6 @@ def _consume_block_scalar(lines: list, start: int, key_indent: int) -> int:
     return cur - 1
 
 
-def _can_open_quote(body: str, i: int) -> bool:
-    return body[i] in ('"', "'") and (i == 0 or body[i - 1] in _QUOTE_PREV_CH)
-
-
-def _is_comment_start(body: str, i: int) -> bool:
-    return body[i] == "#" and (i == 0 or body[i - 1] in (" ", "\t"))
-
-
 def _step_flow_char(ch: str, i: int, depth: int) -> tuple:
     if ch in _FLOW_OPEN:
         return i + 1, "", depth + 1
@@ -201,21 +55,53 @@ def _step_scan_quote(body: str, i: int, depth: int) -> tuple:
     return (len(body), body[i], depth) if end < 0 else (i + end, "", depth)
 
 
-def _step_scan_char(body: str, i: int, depth: int) -> tuple:
+def _can_scan_flow(ch: str, depth: int, allow_open: bool) -> bool:
+    return depth > 0 or (allow_open and ch in _FLOW_OPEN)
+
+
+def _step_scan_char(body: str, i: int, depth: int, allow_open: bool) -> tuple:
     if _is_comment_start(body, i):
         return len(body), "", depth
-    if _can_open_quote(body, i):
+    if allow_open and body[i] in ('"', "'"):
         return _step_scan_quote(body, i, depth)
-    return _step_flow_char(body[i], i, depth)
+    if _can_scan_flow(body[i], depth, allow_open):
+        return _step_flow_char(body[i], i, depth)
+    return i + 1, "", depth
 
 
-def _scan_line_state(body: str, depth: int = 0) -> tuple:
+def _allow_flow_open_at(body: str, i: int) -> bool:
+    return True if i == 0 else body[i - 1] in _FLOW_ALLOW_PREV
+
+
+def _scan_line_state_raw(body: str, depth: int) -> tuple:
     i, n = 0, len(body)
     while i < n:
-        i, open_q, depth = _step_scan_char(body, i, depth)
+        i, open_q, depth = _step_scan_char(body, i, depth, _allow_flow_open_at(body, i))
         if open_q:
             return open_q, depth
     return "", depth
+
+
+def _scan_value_start(val: str) -> tuple:
+    clean = _strip_yaml_node_props(val.lstrip(" \t"))
+    if clean[:1] not in ('"', "'", "[", "{"):
+        return "", 0
+    if clean[:1] in ('"', "'"):
+        end = _find_quoted_val_end(clean)
+        return (clean[0], 0) if end < 0 else ("", 0)
+    return _scan_line_state_raw(clean, 0)
+
+
+def _scan_block_line_state(body: str) -> tuple:
+    stripped = _strip_seq_markers(body)
+    if not stripped or _is_comment_start(stripped, 0):
+        return "", 0
+    val = _after_mapping_val(stripped)
+    return _scan_value_start(val if val else stripped)
+
+
+def _scan_line_state(body: str, depth: int = 0) -> tuple:
+    return _scan_block_line_state(body) if depth == 0 else _scan_line_state_raw(body, depth)
 
 
 def _step_open_quote_rem(body: str, open_q: str, depth: int) -> tuple:
@@ -234,44 +120,12 @@ def _skip_block_line(lines: list, i: int, block_indent: int) -> int:
     return block_indent if (_is_blank_line(body) or _leading_indent(body) > block_indent) else -1
 
 
-def _strip_seq_markers(s: str) -> str:
-    t = s.lstrip(" \t")
-    while t.startswith(("- ", "-\t")):
-        t = t[2:].lstrip(" \t")
-    return t
-
-
-def _is_plain_colon_at(s: str, i: int) -> bool:
-    return s[i] == ":" and (i + 1 == len(s) or s[i + 1] in (" ", "\t"))
-
-
-def _next_plain_colon_idx(s: str) -> int:
-    for i in range(len(s)):
-        if _is_comment_start(s, i):
-            return -1
-        if _is_plain_colon_at(s, i):
-            return i
-    return -1
-
-
-def _after_quoted_val(s: str) -> str:
-    end = _find_quoted_val_end(s)
-    rest = s[end:].lstrip(" \t") if end >= 0 else ""
-    return rest[1:] if rest.startswith(":") else ""
-
-
-def _after_mapping_val(s: str) -> str:
-    if s[:1] in ('"', "'"):
-        return _after_quoted_val(s)
-    idx = _next_plain_colon_idx(s)
-    return s[idx + 1:] if idx >= 0 else ""
-
-
 def _line_starts_block_scalar(body: str) -> int:
     stripped = _strip_seq_markers(body)
     val = _after_mapping_val(stripped)
-    hit = _is_block_scalar_val(val) or (not val and _is_block_scalar_val(stripped))
-    return _leading_indent(body) if hit else -1
+    if _is_block_scalar_val(val):
+        return len(body) - len(stripped)
+    return _leading_indent(body) if (not val and _is_block_scalar_val(stripped)) else -1
 
 
 def _yaml_fn_multiline_tail(lines: list, start: int, q: str) -> tuple:
@@ -290,20 +144,18 @@ def _closed_tail(body: str, q: str) -> str:
     return body[max(0, end - 1):] if end >= 0 else ""
 
 
-def _replace_yaml_fn_multiline(lines: list, i: int, prefix: str, val: str, eol: str) -> None:
-    last_i, tail = _yaml_fn_multiline_tail(lines, i + 1, val[0])
+def _replace_yaml_fn_multiline(lines: list, i: int, prefix: str, clean: str, eol: str) -> None:
+    last_i, tail = _yaml_fn_multiline_tail(lines, i + 1, clean[0])
     end_eol = _split_line_eol(lines[last_i])[1] if last_i >= i else eol
     lines[i : last_i + 1] = [f"{prefix}{tail}{end_eol}"]
 
 
 def _step_flow_line(body: str, open_q: str, depth: int) -> tuple:
-    if open_q:
-        return _step_open_quote_rem(body, open_q, depth)
-    return _scan_line_state(body, depth)
+    return _step_open_quote_rem(body, open_q, depth) if open_q else _scan_line_state(body, depth)
 
 
-def _flow_multiline_tail(lines: list, start: int, depth: int) -> int:
-    cur, open_q = start, ""
+def _flow_multiline_tail(lines: list, start: int, open_q: str, depth: int) -> int:
+    cur = start
     while cur < len(lines) and not _is_doc_marker_line(lines[cur]):
         open_q, depth = _step_flow_line(_split_line_eol(lines[cur])[0], open_q, depth)
         if not open_q and depth == 0:
@@ -312,18 +164,14 @@ def _flow_multiline_tail(lines: list, start: int, depth: int) -> int:
     return cur - 1
 
 
-def _replace_flow_multiline(lines: list, i: int, prefix: str, depth: int, eol: str) -> None:
-    last_i = _flow_multiline_tail(lines, i + 1, depth)
+def _replace_flow_multiline(lines: list, i: int, prefix: str, open_q: str, depth: int, eol: str) -> None:
+    last_i = _flow_multiline_tail(lines, i + 1, open_q, depth)
     end_eol = _split_line_eol(lines[last_i])[1] if last_i >= i else eol
     lines[i : last_i + 1] = [f"{prefix}{end_eol}"]
 
 
-def _flow_val_open_depth(val: str) -> int:
-    s = val.lstrip(" \t")
-    if s[:1] not in _FLOW_OPEN:
-        return 0
-    open_q, depth = _scan_line_state(s, 0)
-    return 0 if open_q else depth
+def _flow_val_open(clean: str) -> tuple:
+    return _scan_line_state_raw(clean, 0) if clean[:1] in _FLOW_OPEN else ("", 0)
 
 
 def _replace_block_multiline(lines: list, i: int, prefix: str, val: str, eol: str) -> None:
@@ -332,20 +180,43 @@ def _replace_block_multiline(lines: list, i: int, prefix: str, val: str, eol: st
     lines[i : last_i + 1] = [f"{prefix}{_block_comment_tail(val, False)}{end_eol}"]
 
 
-def _is_unclosed_quoted_val(val: str) -> bool:
-    return val[:1] in ('"', "'") and _find_quoted_val_end(val) < 0
+def _is_unclosed_quoted_val(clean: str) -> bool:
+    return clean[:1] in ('"', "'") and _find_quoted_val_end(clean) < 0
+
+
+def _is_empty_or_comment(val: str) -> bool:
+    head, _comment = _strip_unquoted_comment(val.lstrip(" \t"))
+    return not head.strip(" \t")
+
+
+def _replace_next_line_scalar(lines: list, i: int, prefix: str, val: str, eol: str) -> bool:
+    if not _is_empty_or_comment(val):
+        return False
+    last_i = _consume_block_scalar(lines, i + 1, _leading_indent(_split_line_eol(lines[i])[0]))
+    if last_i < i + 1:
+        return False
+    end_eol = _split_line_eol(lines[last_i])[1]
+    lines[i : last_i + 1] = [f"{prefix}{_block_comment_tail(val, False)}{end_eol}"]
+    return True
+
+
+def _replace_multiline_value(lines: list, i: int, prefix: str, val: str, clean: str, eol: str) -> bool:
+    if _is_unclosed_quoted_val(clean):
+        _replace_yaml_fn_multiline(lines, i, prefix, clean, eol)
+        return True
+    if _is_block_scalar_val(val):
+        _replace_block_multiline(lines, i, prefix, val, eol)
+        return True
+    open_q, depth = _flow_val_open(clean)
+    if open_q or depth > 0:
+        _replace_flow_multiline(lines, i, prefix, open_q, depth, eol)
+        return True
+    return _replace_next_line_scalar(lines, i, prefix, val, eol)
 
 
 def _replace_matched_value(lines: list, i: int, prefix: str, val: str, eol: str, is_fn: bool) -> None:
-    if _is_unclosed_quoted_val(val):
-        _replace_yaml_fn_multiline(lines, i, prefix, val, eol)
-        return
-    if _is_block_scalar_val(val):
-        _replace_block_multiline(lines, i, prefix, val, eol)
-        return
-    depth = _flow_val_open_depth(val)
-    if depth > 0:
-        _replace_flow_multiline(lines, i, prefix, depth, eol)
+    clean = _strip_yaml_node_props(val.lstrip(" \t"))
+    if _replace_multiline_value(lines, i, prefix, val, clean, eol):
         return
     tail = _yaml_fn_tail(val) if is_fn else _scalar_comment_tail(val, True)
     lines[i] = f"{prefix}{tail}{eol}"
@@ -384,7 +255,7 @@ def _match_cmp_ok(val: str, pred) -> bool:
         return True
     head, _comment = _strip_unquoted_comment(val.lstrip(" \t"))
     try:
-        return bool(pred(float(head)))
+        return bool(pred(float(_unquote_scalar_head(head))))
     except (ValueError, OverflowError):
         return False
 

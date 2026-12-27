@@ -387,6 +387,7 @@ inline int side_brush_ma = 0;
 inline bool side_brush_ma_seen = false;
 inline int vac_rearm_rpm = 500;
 inline int brush_rearm_rpm = 200;
+static constexpr int SIDE_BRUSH_STALL_MA = 250;
 inline int pillar_blind_lo[4] = {248, 294, -1, -1};
 inline int pillar_blind_hi[4] = {258, 302, -1, -1};
 inline bool is_pillar_blind_deg(int deg) {
@@ -1359,8 +1360,10 @@ inline void parse_motors(const std::string &payload) {
       brush_rpm = atoi(lp + 10);
     } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
       side_brush_rpm = atoi(lp + 14);
-      side_brush_rpm_seen = true;
-      if (side_brush_rpm > 0) cap_side_brush = true;
+      if (side_brush_rpm > 0) {
+        side_brush_rpm_seen = true;
+        cap_side_brush = true;
+      }
     } else if (ll > 13 && strncmp(lp, "SideBrush_mA,", 13) == 0) {
       side_brush_ma = atoi(lp + 13);
       side_brush_ma_seen = true;
@@ -1437,7 +1440,7 @@ inline void emit_bumper_event(uint8_t bmask) {
     lead_bit = 4;
   } else if (fbits == 6 && lfront_onset_ms > 0 && rfront_onset_ms > 0 &&
              lfront_onset_ms != rfront_onset_ms) {
-    if (lfront_onset_ms < rfront_onset_ms) {
+    if (ms_before(lfront_onset_ms, rfront_onset_ms)) {
       lead_bit = 2;
       diff_ms = rfront_onset_ms - lfront_onset_ms;
     } else {
@@ -1548,7 +1551,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     }
     bool single_drop = (left_drop != right_drop);
     if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2) {
-      if (wheel_drop_ctx_backing) {
+      if (single_drop && wheel_drop_ctx_backing) {
         wheel_drop_settle_tries++;
         rear_clear_cooldown_ms = now_ms;
         rear_clear_until_ms = now_ms + 1400;
@@ -1747,6 +1750,49 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
   }
 }
 
+inline void disable_clean_motors_queue() {
+  desired_vac_pct = 0;
+  desired_brush_rpm = 0;
+  desired_side_brush_pct = 0;
+  vac_rearm_cnt = 0;
+  brush_rearm_cnt = 0;
+  side_brush_rearm_cnt = 0;
+  queue_aux("SetMotor VacuumOff");
+  queue_aux("SetMotor BrushDisable");
+  if (cap_side_brush) {
+    queue_aux("SetMotor SideBrushDisable");
+  }
+}
+
+inline void maybe_stop_clean_motors_on_pwr() {
+  if (ctrl_mode == MODE_DOCK_BACK) return;
+  if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
+  if (desired_vac_pct > 0 || desired_brush_rpm > 0 || desired_side_brush_pct > 0) {
+    disable_clean_motors_queue();
+  }
+}
+
+inline void handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch, float dm, uint32_t now_ms) {
+  bool active_drive = (ctrl_mode != MODE_IDLE) || (rear_clear_until_ms != 0 && drop_clear_is_fwd);
+  if (!auto_mode || ctrl_mode == MODE_DOCK_BACK || !active_drive || dm <= cliff_thresh_mm) return;
+  uint32_t lds_age_lim = lds_fresh_window_ms();
+  bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
+  bool can_retract = (v_cmd > 0.01f && lds_fresh && lds_rear_m >= (turret_to_rear_m() + 0.10f));
+  if (can_retract) {
+    brake_and_retract(uart, -35, -35, 60);
+  } else {
+    brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
+  }
+  rear_clear_until_ms = 0;
+  disable_clean_motors_queue();
+  if (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500) {
+    cliff_cooldown_ms = now_ms;
+    char cb[32];
+    snprintf(cb, sizeof(cb), "#E CLIFF %c %.0f\x1A", side_ch, dm);
+    emit_frame(cb);
+  }
+}
+
 inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string &payload) {
   int raw_ext = -1;
   float raw_vext = -1.0f;
@@ -1781,6 +1827,7 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
       ext_pwr = (raw_ext == 1) ? 1 : 0;
     }
   }
+  maybe_stop_clean_motors_on_pwr();
   handle_dock_power_check(uart);
 }
 
@@ -1875,42 +1922,17 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
                (ll > 19 && strncmp(lp, "DropSensorLeftInMM,", 19) == 0) ||
                (ll > 13 && strncmp(lp, "LeftDropInMM,", 13) == 0)) {
       size_t off = (strncmp(lp, "LeftDropInMM,", 13) == 0) ? 13 : (strncmp(lp, "DropSensorLeft,mm,", 18) == 0 ? 18 : 19);
-      float dm = strtof(lp + off, nullptr);
-      if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK && dm > cliff_thresh_mm) {
-        if (v_cmd > 0.01f) {
-          brake_and_retract(uart, -35, -35, 60);
-        } else {
-          brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
-        }
-        if (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500) {
-          cliff_cooldown_ms = now_ms;
-          char cb[32];
-          snprintf(cb, sizeof(cb), "#E CLIFF L %.0f\x1A", dm);
-          emit_frame(cb);
-        }
-      }
+      handle_cliff_sensor(uart, 'L', strtof(lp + off, nullptr), now_ms);
     } else if ((ll > 19 && strncmp(lp, "DropSensorRight,mm,", 19) == 0) ||
                (ll > 20 && strncmp(lp, "DropSensorRightInMM,", 20) == 0) ||
                (ll > 14 && strncmp(lp, "RightDropInMM,", 14) == 0)) {
       size_t off = (strncmp(lp, "RightDropInMM,", 14) == 0) ? 14 : (strncmp(lp, "DropSensorRight,mm,", 19) == 0 ? 19 : 20);
-      float dm = strtof(lp + off, nullptr);
-      if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK && dm > cliff_thresh_mm) {
-        if (v_cmd > 0.01f) {
-          brake_and_retract(uart, -35, -35, 60);
-        } else {
-          brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
-        }
-        if (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500) {
-          cliff_cooldown_ms = now_ms;
-          char cb[32];
-          snprintf(cb, sizeof(cb), "#E CLIFF R %.0f\x1A", dm);
-          emit_frame(cb);
-        }
-      }
+      handle_cliff_sensor(uart, 'R', strtof(lp + off, nullptr), now_ms);
     }
     if (!nl) break;
     p = nl + 1;
   }
+  maybe_stop_clean_motors_on_pwr();
   handle_dock_power_check(uart);
 }
 
@@ -2419,7 +2441,10 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
     return;
   }
   if (payload.find("ExternalVoltage") != std::string::npos ||
-      payload.find("BatteryVoltage") != std::string::npos) {
+      payload.find("BatteryVoltage") != std::string::npos ||
+      payload.find("DropSensorLeft") != std::string::npos ||
+      payload.find("LeftDropInMM") != std::string::npos ||
+      payload.find("WallSensor") != std::string::npos) {
     uart_bad_resp_streak = 0;
     last_analog_ms = esphome::millis();
     fast_cycles_since_analog = 0;
@@ -4013,7 +4038,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (desired_vac_pct > 0 && vac_rpm >= vac_rearm_rpm) vac_rearm_cnt = 0;
     if (desired_brush_rpm > 0 && brush_rpm >= brush_rearm_rpm) brush_rearm_cnt = 0;
     bool side_brush_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||
-                              (!side_brush_rpm_seen && side_brush_ma_seen && side_brush_ma <= 10);
+                              (!side_brush_rpm_seen && side_brush_ma_seen &&
+                               (side_brush_ma <= 10 || side_brush_ma >= SIDE_BRUSH_STALL_MA));
     if (cap_side_brush && desired_side_brush_pct > 0 && !side_brush_stalled) side_brush_rearm_cnt = 0;
 
     if (desired_vac_pct > 0 && vac_rpm < vac_rearm_rpm) {

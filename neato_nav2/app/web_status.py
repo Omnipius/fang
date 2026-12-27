@@ -77,12 +77,21 @@ def _set_suction_preset_mqtt(mgr, preset: str):
         mgr.mqtt_bridge.publish_state()
 
 
+def _floor_matches_want(f, want: str) -> bool:
+    from mqtt_discovery import floor_option_label
+    return isinstance(f, dict) and (floor_option_label(f).lower() == want or str(f.get("id") or "").strip().lower() == want)
+
+
+def _match_floor_choice(floors: list, choice: str) -> str:
+    want = choice.strip().lower()
+    return next((f["id"] for f in floors if _floor_matches_want(f, want)), choice)
+
+
 def _select_floor_mqtt(mgr, mission, choice: str):
     from web.paths import list_floors
     from web.routes_floors import activate_floor_sync
     info = list_floors()
-    want = choice.strip().lower()
-    fid = next((f["id"] for f in info.get("floors", []) if str(f.get("name", "")).lower() == want or str(f.get("id", "")).lower() == want), choice)
+    fid = _match_floor_choice(info.get("floors", []), choice)
     body, code = activate_floor_sync(mgr, mission, fid)
     if code != 200:
         mgr.get_logger().warning(f"MQTT floor switch rejected ({choice}): {body.get('error')}")

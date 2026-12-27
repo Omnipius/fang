@@ -104,7 +104,7 @@ def _divider_rcs_if_valid(d, h: int, w: int, ox: float, oy: float, res: float, w
     if not pts:
         return []
     rcs = [w2rc_fn(p[0], p[1], h, ox, oy, res) for p in pts]
-    return [] if any(rc == (-1, -1) for rc in rcs) else rcs
+    return [] if any(rc is None for rc in rcs) else rcs
 
 
 def base_mask_for_divider(d: dict, h: int, w: int, ox: float, oy: float, res: float, div_w: int, w2rc_fn, draw_fn):
@@ -134,8 +134,8 @@ def migrate_one_zone(z: dict, labels: list, raw_segs: list, f_rs, f_cs, main_fre
 def sample_edge_step(k: int, steps: int, ax: float, ay: float, bx: float, by: float, h: int, w: int, ox: float, oy: float, res: float, main_free: np.ndarray, run_start, runs: list, w2rc_fn, step_fn):
     t = k / float(steps)
     wx, wy = ax + t * (bx - ax), ay + t * (by - ay)
-    r, c = w2rc_fn(wx, wy, h, ox, oy, res)
-    inside = 0 <= r < h and 0 <= c < w and bool(main_free[r, c])
+    rc = w2rc_fn(wx, wy, h, ox, oy, res)
+    inside = rc is not None and 0 <= rc[0] < h and 0 <= rc[1] < w and bool(main_free[rc[0], rc[1]])
     prev_xy = (ax + (k - 1) / float(steps) * (bx - ax), ay + (k - 1) / float(steps) * (by - ay))
     return step_fn(inside, run_start, wx, wy, prev_xy, runs)
 

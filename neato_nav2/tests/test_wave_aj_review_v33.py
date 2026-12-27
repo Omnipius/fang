@@ -105,7 +105,8 @@ class TestWaveAjPythonV33(unittest.TestCase):
         self.assertIn("yaml_filename: /fake.yaml", out_hdr)
         self.assertIn('yaml_filename: "/new.yaml"', out_hdr)
         doc_fc = 'a: ["l1\n  b"]\nuse_sim_time: false\nx: 1\n'
-        self.assertIn("use_sim_time: false", lg._replace_yaml_scalar(doc_fc, "a", '"[]"'))
+        out_fc = lg._replace_yaml_scalar(doc_fc, "a", '"[]"')
+        self.assertEqual(out_fc, 'a: "[]"\nuse_sim_time: false\nx: 1\n')
 
     def test_room_partition_bounds_reserved_ids_and_floors_mqtt_parity(self):
         import mqtt_discovery as md

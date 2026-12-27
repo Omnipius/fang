@@ -26,7 +26,8 @@ STATIC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "stat
 
 
 def _lookup_floor_name(floors: list, af: str) -> str:
-    return next((str(f.get("name") or af) for f in floors if str(f.get("id")) == af), af)
+    from mqtt_discovery import floor_option_label
+    return next((floor_option_label(f) for f in floors if isinstance(f, dict) and str(f.get("id")) == af), af)
 
 
 def _active_floor_info() -> tuple:

@@ -190,19 +190,23 @@ def _read_json_safe(path: str):
         return None
 
 
-def _is_valid_floor_entry(fl) -> bool:
+def _floor_slug_if_valid(fl) -> str:
     fid = fl.get("id") if isinstance(fl, dict) else None
-    return isinstance(fid, str) and bool(fid.strip()) and fid == fid.strip()
+    if not isinstance(fid, str) or not fid.strip() or fid != fid.strip():
+        return ""
+    return slugify_floor_id(fid, "")
 
 
 def _valid_floors_list(data) -> list:
     raw = data.get("floors") if isinstance(data, dict) else None
-    if not isinstance(raw, list):
-        return []
+    return _dedupe_floor_entries(raw) if isinstance(raw, list) else []
+
+def _dedupe_floor_entries(raw: list) -> list:
     seen, out = set(), []
-    for fl in filter(_is_valid_floor_entry, raw):
-        if fl["id"] not in seen:
-            seen.add(fl["id"])
+    for fl in raw:
+        slug = _floor_slug_if_valid(fl)
+        if slug and slug not in seen:
+            seen.add(slug)
             out.append(fl)
     return out
 
@@ -405,7 +409,8 @@ def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
     idx = ensure_floors_migrated(dd)
     existing = _floor_ids_set(idx)
     fid = _resolve_new_floor_id(clean_name, floor_id, existing)
-    if fid in existing:
+    existing_slugs = {slugify_floor_id(x, "") for x in existing}
+    if fid in existing or slugify_floor_id(fid, "") in existing_slugs:
         raise ValueError(f"Floor '{fid}' already exists")
     _check_unique_floor_name(idx, clean_name)
     entry = {"id": fid, "name": clean_name, "created_at": _utc_now()}
@@ -450,42 +455,24 @@ def _validate_deletable_floor(idx: dict, fid: str) -> None:
         raise ValueError("Cannot delete the active floor")
 
 
-def _remove_dir_if_exists(path: str) -> None:
-    if os.path.isdir(path):
-        shutil.rmtree(path, ignore_errors=True)
-
-
-def _remove_file_quiet(path: str) -> None:
-    try:
-        if os.path.isfile(path):
-            os.remove(path)
-    except OSError:
-        pass
-
-
-def _clear_default_floor_mirror(base: str, remaining_ids: set) -> None:
-    names = set(_MIRROR_SYNC_FILES) | set(_MIRROR_OPTIONAL_PRUNE) | {"dock_calibration.json"}
-    for name in names:
-        _remove_file_quiet(os.path.join(base, name))
-    if "checkpoint" not in remaining_ids:
-        _remove_dir_if_exists(os.path.join(base, "checkpoint"))
-
-
-def _clear_default_mirror_if_dir(base: str, remaining_ids) -> None:
-    if os.path.isdir(base):
-        _clear_default_floor_mirror(base, set(remaining_ids or ()))
-
-
 def _remove_floor_mirror_dir(fid: str, dd: str, remaining_ids=None) -> None:
+    from web.paths_cleanup import clear_default_mirror_if_dir, remove_dir_if_exists
     base = get_ha_mirror_dir()
     if not base:
         return
     if fid == DEFAULT_FLOOR_ID:
-        _clear_default_mirror_if_dir(base, remaining_ids)
+        clear_default_mirror_if_dir(base, remaining_ids, _MIRROR_SYNC_FILES, _MIRROR_OPTIONAL_PRUNE)
         return
     target = os.path.abspath(ha_floor_mirror_dir(fid, dd))
     if os.path.dirname(target) == os.path.abspath(base):
-        _remove_dir_if_exists(target)
+        remove_dir_if_exists(target)
+
+
+def _cleanup_deleted_floor_dirs(fid: str, dd: str, rem_ids: set) -> None:
+    from web.paths_cleanup import remove_dir_if_exists
+    if slugify_floor_id(fid, "") not in {slugify_floor_id(x, "") for x in rem_ids}:
+        remove_dir_if_exists(floor_paths(fid, dd)["floor_dir"])
+        _remove_floor_mirror_dir(fid, dd, remaining_ids=rem_ids)
 
 
 def delete_floor(floor_id: str, data_dir: str = None) -> dict:
@@ -495,6 +482,5 @@ def delete_floor(floor_id: str, data_dir: str = None) -> dict:
     _validate_deletable_floor(idx, fid)
     idx["floors"] = [f for f in idx["floors"] if f.get("id") != fid]
     save_floors_index(idx, dd)
-    _remove_dir_if_exists(floor_paths(fid, dd)["floor_dir"])
-    _remove_floor_mirror_dir(fid, dd, remaining_ids=_floor_ids_set(idx))
+    _cleanup_deleted_floor_dirs(fid, dd, _floor_ids_set(idx))
     return {"deleted": fid, "active_floor": idx["active_floor"]}

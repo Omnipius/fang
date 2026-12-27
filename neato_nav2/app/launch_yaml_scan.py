@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pure linear-time YAML scalar/comment/quote lexing helpers."""
+
+import re
+
+_CRLF_SPLIT_RE = re.compile(r"\r\n|\n|\r|\u2028|\u2029|\x85")
+_UNICODE_LINE_SEPS = ("\u2028", "\u2029", "\x85", "\x0b", "\x0c")
+_FLOW_OPEN = frozenset(("[", "{"))
+_FLOW_CLOSE = frozenset(("]", "}"))
+_VALID_BLOCK_TAILS = frozenset(
+    ("", "+", "-")
+    + tuple(str(d) for d in range(1, 10))
+    + tuple(f"{c}{d}" for c in "+-" for d in range(1, 10))
+    + tuple(f"{d}{c}" for c in "+-" for d in range(1, 10))
+)
+
+
+def _split_crlf_keepends(text: str) -> list:
+    parts, pos = [], 0
+    for m in _CRLF_SPLIT_RE.finditer(text):
+        parts.append(text[pos : m.end()])
+        pos = m.end()
+    if pos < len(text):
+        parts.append(text[pos:])
+    return parts
+
+
+def _split_line_eol(raw: str) -> tuple:
+    if raw.endswith("\r\n"):
+        return raw[:-2], "\r\n"
+    if raw.endswith(("\n", "\r", "\u2028", "\u2029", "\x85")):
+        return raw[:-1], raw[-1]
+    return raw, ""
+
+
+def _leading_indent(body: str) -> int:
+    return len(body) - len(body.lstrip(" \t"))
+
+
+def _is_blank_line(body: str) -> bool:
+    return not body.strip(" \t")
+
+
+def _is_doc_marker_line(ln: str) -> bool:
+    body = _split_line_eol(ln)[0]
+    return body in ("---", "...") or body.startswith(("--- ", "---\t", "... ", "...\t"))
+
+
+def _is_top_level_key_line(ln: str) -> bool:
+    return bool(ln.strip()) and not ln[0].isspace() and not ln.lstrip().startswith("#")
+
+
+def _first_ws_hash(val: str) -> int:
+    i, n = 1, len(val)
+    while i < n:
+        if val[i] == "#" and val[i - 1] in (" ", "\t"):
+            return i
+        i += 1
+    return -1
+
+
+def _strip_unquoted_comment(val: str) -> tuple:
+    if val.startswith("#"):
+        return "", val
+    idx = _first_ws_hash(val)
+    if idx < 0:
+        return val, ""
+    head = val[:idx].rstrip(" \t")
+    return head, val[len(head):]
+
+
+def _unquoted_comment_tail(val: str, had_ws: bool) -> str:
+    if val.startswith("#"):
+        return (" " + val) if had_ws else ""
+    idx = _first_ws_hash(val)
+    return "" if idx < 0 else val[len(val[:idx].rstrip(" \t")):]
+
+
+def _is_escaped_quote_char(val: str, i: int, q: str) -> bool:
+    return q == '"' and val[i] == "\\"
+
+
+def _is_doubled_single(val: str, i: int, n: int, q: str) -> bool:
+    return q == "'" and val[i] == "'" and i + 1 < n and val[i + 1] == "'"
+
+
+def _quoted_step(val: str, i: int, n: int, q: str) -> tuple:
+    if _is_escaped_quote_char(val, i, q) or _is_doubled_single(val, i, n, q):
+        return i + 2, False
+    return (i + 1, True) if val[i] == q else (i + 1, False)
+
+
+def _find_quoted_val_end(val: str) -> int:
+    q, i, n = val[0], 1, len(val)
+    while i < n:
+        i, done = _quoted_step(val, i, n, q)
+        if done:
+            return i
+    return -1
+
+
+def _quoted_val_end(val: str) -> int:
+    end = _find_quoted_val_end(val)
+    return end if end >= 0 else len(val)
+
+
+def _find_closing_q(text: str, _q: str) -> int:
+    return _find_quoted_val_end(text)
+
+
+def _first_unicode_sep(val: str) -> int:
+    idxs = [pos for sep in _UNICODE_LINE_SEPS if (pos := val.find(sep)) >= 0]
+    return min(idxs) if idxs else len(val)
+
+
+def _strip_yaml_node_props(head: str) -> str:
+    s = head.lstrip(" \t")
+    while s[:1] in ("&", "!"):
+        ws = next((i for i, ch in enumerate(s) if ch in (" ", "\t")), -1)
+        if ws < 0:
+            return ""
+        s = s[ws:].lstrip(" \t")
+    return s
+
+
+def _scalar_comment_tail(val: str, had_ws: bool = False) -> str:
+    clean = _strip_yaml_node_props(val)
+    if clean[:1] in ('"', "'"):
+        end = _find_quoted_val_end(clean)
+        return clean[end:] if end >= 0 else ""
+    return _unquoted_comment_tail(val, had_ws)
+
+
+def _yaml_fn_tail(val: str) -> str:
+    clean = _strip_yaml_node_props(val)
+    if clean[:1] in ('"', "'"):
+        return clean[_quoted_val_end(clean):]
+    return val[_first_unicode_sep(val):]
+
+
+def _is_block_scalar_val(val: str) -> bool:
+    head, _comment = _strip_unquoted_comment(val.lstrip(" \t"))
+    clean = _strip_yaml_node_props(head)
+    return clean[:1] in ("|", ">") and clean[1:].strip(" \t") in _VALID_BLOCK_TAILS
+
+
+def _block_comment_tail(val: str, had_ws: bool) -> str:
+    _head, comment = _strip_unquoted_comment(val.lstrip(" \t"))
+    if not comment:
+        return ""
+    return comment if (comment[0] in (" ", "\t") or not had_ws) else " " + comment
+
+
+def _is_comment_start(body: str, i: int) -> bool:
+    return bool(body) and body[i] == "#" and (i == 0 or body[i - 1] in (" ", "\t"))
+
+
+def _strip_seq_markers(s: str) -> str:
+    t = s.lstrip(" \t")
+    while t.startswith(("- ", "-\t")):
+        t = t[2:].lstrip(" \t")
+    return t
+
+
+def _is_plain_colon_at(s: str, i: int) -> bool:
+    return s[i] == ":" and (i + 1 == len(s) or s[i + 1] in (" ", "\t"))
+
+
+def _next_plain_colon_idx(s: str) -> int:
+    for i in range(len(s)):
+        if _is_comment_start(s, i):
+            return -1
+        if _is_plain_colon_at(s, i):
+            return i
+    return -1
+
+
+def _after_quoted_val(s: str) -> str:
+    end = _find_quoted_val_end(s)
+    rest = s[end:].lstrip(" \t") if end >= 0 else ""
+    return rest[1:] if rest.startswith(":") else ""
+
+
+def _after_mapping_val(s: str) -> str:
+    if s[:1] in ('"', "'"):
+        return _after_quoted_val(s)
+    idx = _next_plain_colon_idx(s)
+    return s[idx + 1:] if idx >= 0 else ""
+
+
+def _unquote_scalar_head(head: str) -> str:
+    clean = _strip_yaml_node_props(head)
+    if clean[:1] in ('"', "'") and len(clean) >= 2 and clean[-1] == clean[0]:
+        return clean[1:-1]
+    return clean

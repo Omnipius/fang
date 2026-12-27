@@ -2738,3 +2738,42 @@ test('Wave AJ review v33: floor reset clears zones, calib_active locks, multi-si
   sandbox.toggleAllRooms(true);
   assert.equal(vm.runInContext('highlightedItem', sandbox), null);
 });
+
+test('Wave AK review v34: st.calib_active modal/dock locks, draw floor guard, switchFloor sync, stopClean recheck, trim/name/rawFuel/array parity', async () => {
+  const posts = [];
+  let resolveConfirm = null;
+  const ctx = loadAppSandbox(async (url, opts) => {
+    if ((opts?.method || 'GET') !== 'GET') posts.push(url);
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. st.calib_active locks reset/apply, shows cancel, disables btn_dock
+  vm.runInContext('st = { calib_active: true, stack_mode: "standby", status: { engaged: false }, mission: { state: "idle" } }; activeCalibFlag = false; hasCalibDraft = true; calibLoading = false;', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_calib_reset').disabled, true);
+  assert.equal(getEl('btn_calib_apply').disabled, true);
+  assert.equal(getEl('btn_calib_cancel').disabled, false);
+  assert.equal(getEl('btn_calib_cancel').hidden, false);
+  assert.equal(getEl('btn_dock').disabled, true);
+  // 2. floorPending blocks map_home/quiet_remap and draw_save_btn
+  vm.runInContext('st.calib_active = false; floorSwitchInFlight = true; polyPts = [[0,0],[1,0],[1,1]]; mode = "draw_ko";', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_map_home').disabled, true);
+  assert.equal(getEl('draw_save_btn').disabled, true);
+  await sandbox.finishPoly();
+  assert.equal(posts.length, 0);
+  // 3. stopClean rechecks isMappingStackMode after confirm dialog
+  vm.runInContext('floorSwitchInFlight = false; st.stack_mode = "mapping"; globalThis.uiConfirm = () => new Promise((r) => { globalThis.__rc = r; });', sandbox);
+  const pStop = sandbox.stopClean();
+  vm.runInContext('st.stack_mode = "standby"; globalThis.__rc(true);', sandbox);
+  await pStop;
+  assert.equal(posts.includes('api/mapping/stop'), false);
+  // 4. trimOrFallbackFloor, rawFuelBadgeText, missing room name, and isZoneEnabled([])
+  assert.equal(sandbox.trimOrFallbackFloor('   ', 'main'), 'main');
+  assert.equal(sandbox.rawFuelBadgeText({ fuel_valid: true, raw_fuel_pct: null, engaged: false }, 72), 'Last Raw Fuel: 72%');
+  assert.equal(sandbox.isZoneEnabled([]), false);
+  vm.runInContext('zones.cleaning_zones = [{ id: "r1", polygon: [[0,0],[1,0],[1,1]] }, { id: "r2", name: "Kitchen", polygon: [[2,0],[3,0],[3,1]] }];', sandbox);
+  const row = sandbox.makeRoomRow({ id: 'r1' }, '#fff');
+  const renameBtn = row.children.find((c) => c.tagName === 'BUTTON');
+  assert.equal(renameBtn.getAttribute('aria-label'), 'Rename r1');
+});

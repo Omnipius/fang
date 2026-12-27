@@ -26,12 +26,12 @@ def _rc_in_bounds(rf: float, cf: float) -> bool:
     return math.isfinite(rf) and math.isfinite(cf) and abs(rf) <= 1e7 and abs(cf) <= 1e7
 
 
-def _w2rc(wx: float, wy: float, h: int, ox: float, oy: float, res: float) -> tuple:
+def _w2rc(wx: float, wy: float, h: int, ox: float, oy: float, res: float):
     try:
         rf, cf = (float(wy) - oy) / res, (float(wx) - ox) / res
     except (OverflowError, ValueError, ZeroDivisionError):
-        return (-1, -1)
-    return (h - 1 - int(round(rf)), int(round(cf))) if _rc_in_bounds(rf, cf) else (-1, -1)
+        return None
+    return (h - 1 - int(round(rf)), int(round(cf))) if _rc_in_bounds(rf, cf) else None
 
 
 def _rc2w(r: float, c: float, h: int, ox: float, oy: float, res: float) -> list:
@@ -239,8 +239,8 @@ def _copy_pts(pts: list) -> list:
     return [list(p) for p in pts]
 
 
-def _is_valid_rc(rc: tuple) -> bool:
-    return rc != (-1, -1)
+def _is_valid_rc(rc) -> bool:
+    return rc is not None
 
 
 def _snap_px_endpoints(px_pts: list, main_free: np.ndarray, div_bases: list, max_ext: int, h: int, w: int) -> tuple:
@@ -344,8 +344,8 @@ def _label_anchor_eligible(li: int, lbl: dict, used_idx: set):
 
 
 def _anchor_in_mask(anc, mask: np.ndarray, h: int, w: int, ox: float, oy: float, res: float) -> bool:
-    ar, ac = _w2rc(anc[0], anc[1], h, ox, oy, res)
-    return 0 <= ar < h and 0 <= ac < w and bool(mask[ar, ac])
+    rc = _w2rc(anc[0], anc[1], h, ox, oy, res)
+    return rc is not None and 0 <= rc[0] < h and 0 <= rc[1] < w and bool(mask[rc[0], rc[1]])
 
 
 def _label_matches_mask(li: int, lbl: dict, mask: np.ndarray, used_idx: set, h: int, w: int, ox: float, oy: float, res: float) -> bool:

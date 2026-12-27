@@ -387,6 +387,7 @@ inline int side_brush_ma = 0;
 inline bool side_brush_ma_seen = false;
 inline int vac_rearm_rpm = 500;
 inline int brush_rearm_rpm = 200;
+static constexpr int SIDE_BRUSH_STALL_MA = 250;
 inline int pillar_blind_lo[4] = {248, 294, -1, -1};
 inline int pillar_blind_hi[4] = {258, 302, -1, -1};
 inline bool is_pillar_blind_deg(int deg) {

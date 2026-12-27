@@ -130,7 +130,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (desired_vac_pct > 0 && vac_rpm >= vac_rearm_rpm) vac_rearm_cnt = 0;
     if (desired_brush_rpm > 0 && brush_rpm >= brush_rearm_rpm) brush_rearm_cnt = 0;
     bool side_brush_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||
-                              (!side_brush_rpm_seen && side_brush_ma_seen && side_brush_ma <= 10);
+                              (!side_brush_rpm_seen && side_brush_ma_seen &&
+                               (side_brush_ma <= 10 || side_brush_ma >= SIDE_BRUSH_STALL_MA));
     if (cap_side_brush && desired_side_brush_pct > 0 && !side_brush_stalled) side_brush_rearm_cnt = 0;
 
     if (desired_vac_pct > 0 && vac_rpm < vac_rearm_rpm) {

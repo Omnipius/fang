@@ -131,7 +131,7 @@ class TestWaveAiPythonV32(unittest.TestCase, _FakeDockDepsMixin):
             self.assertEqual(rp._clean_item_name_id({"id": raw, "name": name}, "Room", _slugify)[0], exp)
         self.assertFalse(rp._resolution_valid(1e-10))
         self.assertFalse(rp._origin_valid([1e300, 0.0]))
-        self.assertEqual(rp._w2rc(0.0, 0.0, 10, 1e300, 0.0, 1e-5), (-1, -1))
+        self.assertIsNone(rp._w2rc(0.0, 0.0, 10, 1e300, 0.0, 1e-5))
         self.assertEqual(md._zone_id_and_name({"id": "rug", "name": "   "}), ("rug", "rug"))
         with tempfile.TemporaryDirectory() as td:
             with open(os.path.join(td, "floors.json"), "w", encoding="utf-8") as f:

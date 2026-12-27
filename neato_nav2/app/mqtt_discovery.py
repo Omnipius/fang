@@ -168,10 +168,12 @@ def _add_buttons(desired: dict, prefix: str, avail: list, device: dict, zones: d
     _add_zone_buttons(desired, prefix, avail, device, zones, used_oids)
 
 
-def _add_one_zone_switch(desired: dict, prefix: str, avail: list, device: dict, z, kind: str, label: str, icon: str):
+def _add_one_zone_switch(desired: dict, prefix: str, avail: list, device: dict, z, kind: str, label: str, icon: str, seen_zids: set = None):
     zid, zname = _zone_id_and_name(z)
-    if not zid:
+    if not zid or (seen_zids is not None and zid in seen_zids):
         return
+    if seen_zids is not None:
+        seen_zids.add(zid)
     cfg = _base_cfg(prefix, avail, device, f"{kind}_{zid}", f"{label}: {zname}", "switch")
     cfg.update({
         "command_topic": f"{prefix}/cmd/{kind}/{zid}",
@@ -184,14 +186,18 @@ def _add_one_zone_switch(desired: dict, prefix: str, avail: list, device: dict, 
 
 
 def _add_zone_switches(desired: dict, prefix: str, avail: list, device: dict, items: list, kind: str, label: str, icon: str):
+    seen_zids = set()
     for z in (items if isinstance(items, list) else []):
-        _add_one_zone_switch(desired, prefix, avail, device, z, kind, label, icon)
+        _add_one_zone_switch(desired, prefix, avail, device, z, kind, label, icon, seen_zids)
 
 
-def _floor_option_label(f) -> str:
+def floor_option_label(f) -> str:
     if not isinstance(f, dict):
         return ""
     return str(f.get("name") or "").strip() or str(f.get("id") or "").strip()
+
+
+_floor_option_label = floor_option_label
 
 
 def _add_floor_select(desired: dict, prefix: str, avail: list, device: dict, floors: list):

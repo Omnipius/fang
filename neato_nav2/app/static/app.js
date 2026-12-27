@@ -513,7 +513,7 @@ function missionActionFlags(msState) {
   const floorPending = floorSwitchInFlight || floorReloadDirty;
   return {
     msState, active, stopping, inMap, docking, calibOn, floorPending,
-    mapBlocked: active || stopping || inMap || docking || calibOn,
+    mapBlocked: active || stopping || inMap || docking || calibOn || floorPending,
     unmapped: meta?.has_real_map === false,
     engaged: !!status.engaged,
     dockedEngaged: !!(status.engaged && status.ext_pwr),
@@ -545,7 +545,7 @@ function syncNavControlButtons(f) {
   syncStopButtonLabel(f.inMap);
   setBtnDisabled('btn_pause_resume', !canPause);
   setBtnDisabled('btn_stop_clean', !canStop);
-  setBtnDisabled('btn_dock', f.inMap || f.docking || f.dockedEngaged);
+  setBtnDisabled('btn_dock', f.inMap || f.docking || f.dockedEngaged || f.calibOn);
 }
 function syncMissionButtons(msState) {
   const flags = missionActionFlags(msState);
@@ -571,11 +571,14 @@ function syncFloorDeleteButton() {
   setBtnDisabled('btn_floor_del', inactiveCount === 0);
   btn.title = inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
 }
+function isCalibOn() {
+  return activeCalibFlag || !!st.calib_active;
+}
 function calibBusyOrLoading() {
-  return activeCalibFlag || isCalibActionInFlight() || calibLoading;
+  return isCalibOn() || isCalibActionInFlight() || calibLoading;
 }
 function syncCalibButtons(engaged) {
-  const blocked = isCalibBlocked(engaged), busy = calibBusyOrLoading();
+  const blocked = isCalibBlocked(engaged), busy = calibBusyOrLoading(), calibOn = isCalibOn();
   ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach(id => {
     const noSideSensor = id === 'btn_cal_rw' && calibWallSensor === 'none';
     setBtnDisabled(id, blocked || noSideSensor);
@@ -583,8 +586,8 @@ function syncCalibButtons(engaged) {
   setBtnDisabled('btn_calib_reset', busy);
   setBtnDisabled('btn_calib_apply', busy || !hasCalibDraft);
   const cBtn = document.getElementById('btn_calib_cancel');
-  if (cBtn) cBtn.hidden = !activeCalibFlag;
-  setBtnDisabled('btn_calib_cancel', !activeCalibFlag);
+  if (cBtn) cBtn.hidden = !calibOn;
+  setBtnDisabled('btn_calib_cancel', !calibOn);
 }
 function syncMapStopButtons(inMap) {
   setBtnDisabled('btn_save_map', !inMap);
@@ -606,7 +609,7 @@ function syncButtonStates() {
 }
 function syncDrawButtons() {
   const minPts = mode === 'draw_divider' ? 2 : 3;
-  setBtnDisabled('draw_save_btn', polyPts.length < minPts);
+  setBtnDisabled('draw_save_btn', polyPts.length < minPts || floorSwitchInFlight || floorReloadDirty);
   setBtnDisabled('draw_undo_btn', polyPts.length === 0);
 }
 
@@ -827,10 +830,13 @@ function resetFloorUiState() {
   clearPreviewStats();
   renderLists();
 }
+function trimOrFallbackFloor(val, fallback) {
+  return (typeof val === 'string' && val.trim()) ? val.trim() : fallback;
+}
 async function applyActivatedFloor(floorId, res) {
   resetFloorUiState();
   floorReloadDirty = true;
-  activeFloorId = String(res.active_floor || floorId);
+  activeFloorId = trimOrFallbackFloor(res.active_floor, floorId);
   syncButtonStates();
   if (!(await loadMeta()) || !(await refreshZones())) return;
   lastActiveFloor = activeFloorId;
@@ -859,6 +865,7 @@ async function switchFloor(floorId) {
   closeMenus();
   floorSwitchInFlight = true;
   setFloorSelectDisabled(true);
+  syncButtonStates();
   try {
     const res = await apiRequest(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
     if (res?.success === false) { reportFloorSwitchErr(res.message || 'Floor switch failed.'); await rollbackFloorSelect(); return; }
@@ -869,6 +876,7 @@ async function switchFloor(floorId) {
   } finally {
     floorSwitchInFlight = false;
     setFloorSelectDisabled(false);
+    syncButtonStates();
     void poll();
   }
 }
@@ -1098,7 +1106,7 @@ function handlePollError(e) {
 async function ensureStartupLoaded() {
   try {
     if (!metaLoaded) await loadMeta();
-    if (!zonesLoaded) await refreshZones();
+    if (!zonesLoaded && !floorReloadDirty) await refreshZones();
   } catch (e) {
     startupLoadError = `Startup load error: ${e.message || e}`;
     setApiBanner(startupLoadError);
@@ -1152,7 +1160,7 @@ async function commitReloadedFloor(afl) {
   return newEpoch;
 }
 async function syncActiveFloorFromPoll() {
-  const afl = String(st.active_floor || '');
+  const afl = trimOrFallbackFloor(st.active_floor, '');
   if (floorReloadNeeded(afl)) return commitReloadedFloor(afl);
   if (afl) lastActiveFloor = afl;
   return null;
@@ -1261,6 +1269,10 @@ async function pauseOrResumeClean() {
 async function stopClean() {
   const inMap = isMappingStackMode(st.stack_mode);
   if (inMap && !(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
+  if (inMap && !isMappingStackMode(st.stack_mode)) {
+    const msg = 'Mapping run already ended.';
+    setFoot(msg); showToast(msg); return;
+  }
   setFoot(inMap ? 'Stopping mapping run...' : 'Stopping cleaning mission...');
   await withBusy('btn_stop_clean', () => callApi(inMap ? 'api/mapping/stop' : 'api/stop', {}));
 }
@@ -1581,7 +1593,14 @@ async function saveDrawnDivider(myDrawEp, fromDrawbar) {
   await finishZoneMutation(myEp);
   return true;
 }
+function guardDrawFloorReady() {
+  if (!floorSwitchInFlight && !floorReloadDirty) return true;
+  const msg = 'Floor reload in progress; wait before saving.';
+  setFoot(msg); showToast(msg);
+  return false;
+}
 async function finishDivider() {
+  if (!guardDrawFloorReady()) return;
   if (polyPts.length < 2) { await uiAlert('Need at least 2 points to save a divider.'); return; }
   const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
   let ok = true;
@@ -1604,6 +1623,7 @@ async function saveDrawnZone(myDrawEp, fromDrawbar) {
 }
 async function finishPoly() {
   if (mode === 'draw_divider') { await finishDivider(); return; }
+  if (!guardDrawFloorReady()) return;
   if (polyPts.length < 3) { await uiAlert('Need at least 3 points to save a zone.'); return; }
   const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
   let ok = true;
@@ -1810,7 +1830,7 @@ function dividerPairAtDist(mx, my, nx, ny, dist) {
   const a = nearestRoomToPoint([mx + nx * dist, my + ny * dist]);
   const b = nearestRoomToPoint([mx - nx * dist, my - ny * dist]);
   if (!a || !b || a.id === b.id) return null;
-  const pair = [a.name, b.name].sort((x, y) => String(x).localeCompare(String(y)));
+  const pair = [a.name || a.id, b.name || b.id].sort((x, y) => String(x).localeCompare(String(y)));
   return `${pair[0]} \u2194 ${pair[1]}`;
 }
 function dividerLabel(dv, idx) {
@@ -1850,6 +1870,7 @@ function bindSelectableRow(d, kind, id) {
   d.onclick = (ev) => { if (!isButtonClickTarget(ev?.target)) toggleHighlight(kind, id); };
 }
 function makeRoomRow(z, color) {
+  const label = z.name || z.id;
   const d = document.createElement('div'); d.className = selectedRooms.has(z.id) ? 'item selected' : 'item';
   const lbl = document.createElement('label');
   const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = selectedRooms.has(z.id);
@@ -1857,11 +1878,11 @@ function makeRoomRow(z, color) {
   cb.onchange = () => toggleRoomSelection(z.id);
   const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = color;
   lbl.appendChild(cb); lbl.appendChild(dot);
-  lbl.appendChild(document.createTextNode(z.area_m2 ? `${z.name} (${z.area_m2}m\u00b2)` : z.name));
+  lbl.appendChild(document.createTextNode(z.area_m2 ? `${label} (${z.area_m2}m\u00b2)` : label));
   const btn = document.createElement('button'); btn.className = 'sm'; btn.textContent = 'Rename';
-  btn.setAttribute('aria-label', `Rename ${z.name}`);
+  btn.setAttribute('aria-label', `Rename ${label}`);
   btn.setAttribute('data-focus-key', `room:${z.id}:rename`);
-  btn.onclick = () => renameRoom(z.id, z.name);
+  btn.onclick = () => renameRoom(z.id, label);
   d.appendChild(lbl); d.appendChild(btn);
   return d;
 }
@@ -1919,7 +1940,7 @@ function isValEnabled(val) {
   return typeof val === 'string' ? isStrEnabled(val) : isObjEnabled(val);
 }
 function isZoneEnabled(z) {
-  if (!z || typeof z !== 'object') return false;
+  if (!z || typeof z !== 'object' || Array.isArray(z)) return false;
   return Object.prototype.hasOwnProperty.call(z, 'enabled') ? isValEnabled(z.enabled) : true;
 }
 function toggleZoneListKey(kind) {
@@ -2092,7 +2113,8 @@ function renderHeaderBadges(s, err) {
   appendChildren(host, [makeBadgeSpan(statusTxt, statusCls), makeBadgeSpan(formatBatteryBadge(s))]);
 }
 function rawFuelBadgeText(s, rawPct) {
-  const pfx = (!s.fuel_valid && !s.engaged && !st.standby_fuel_live) ? 'Last Raw Fuel' : 'Raw Fuel';
+  const liveRaw = s.fuel_valid && isFiniteNum(s.raw_fuel_pct);
+  const pfx = (!liveRaw && !st.standby_fuel_live) ? 'Last Raw Fuel' : 'Raw Fuel';
   return `${pfx}: ${Math.round(rawPct)}%`;
 }
 function renderDiagnosticBadges(s, err) {
@@ -2761,7 +2783,7 @@ async function refreshCalib(opts = {}) {
     calibPollErrShown = true;
     syncButtonStates();
     setCalibStatusText(`ERROR: ${e.message || e}`, true);
-    scheduleCalibPoll(activeCalibFlag);
+    scheduleCalibPoll(isCalibOn());
   }
 }
 const CALIB_BTN_IDS = { right_wall: 'btn_cal_rw', front_wall: 'btn_cal_fw', rear_wall: 'btn_cal_bw', spin: 'btn_cal_sp' };
@@ -2938,7 +2960,7 @@ function onCalibModalClose() {
 function onVisibilityChange() {
   if (document.hidden) { clearPollTimer(); clearCalibTimer(); resetPointerState(); return; }
   void poll();
-  if (activeCalibFlag && calibModalVisible()) void refreshCalib();
+  if (isCalibOn() && calibModalVisible()) void refreshCalib();
 }
 function bindControlInputs() {
   MAP_LAYER_IDS.forEach(([_k, id]) => document.getElementById(id)?.addEventListener('change', toggleMapLayers));

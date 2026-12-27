@@ -69,6 +69,10 @@ class FrameEventsMixin:
         self._notify_motion()
 
     def _on_dock_ev(self, ev: str):
+        if ev == "DOCKED":
+            self.vacuum_on = False
+            self.brush_on = False
+            self.side_brush_on = False
         self.dock_result = ev
         self.dock_ev.set()
         self._notify_motion()
@@ -142,6 +146,9 @@ class FrameEventsMixin:
         self._notify_motion()
 
     def _on_wheel_drop_ev(self):
+        self.vacuum_on = False
+        self.brush_on = False
+        self.side_brush_on = False
         self.wheel_drops = True
         self.dock_result = "WHEEL_DROP"
         self.dock_ev.set()
@@ -239,8 +246,10 @@ class FrameEventsMixin:
         pose = _pose_triple(getattr(self, "amcl_pose", None))
         if pose is None:
             return
+        from chassis_geom import chassis_front_x_m
         from driver.bumper_context import terrain_hazard_points
-        pts = terrain_hazard_points(pose[0], pose[1], pose[2], ahead_m=0.18)
+        ahead_m = chassis_front_x_m(getattr(self, "kinematics", None)) + 0.025
+        pts = terrain_hazard_points(pose[0], pose[1], pose[2], ahead_m=ahead_m)
         self._append_hazard_locked(pts)
         self._call_if_present("_stamp_confirmed_obstacle_to_live_env", pts)
         self._call_if_present("_publish_bumper_cloud")
