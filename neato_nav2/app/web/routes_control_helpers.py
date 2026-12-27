@@ -300,11 +300,11 @@ def _mapping_lock_busy() -> bool:
 def _dock_thread_running() -> bool:
     from web.routes_control import is_dock_job_running
     return bool(is_dock_job_running())
-def _any_lock_or_dock_busy(mgr) -> bool:
-    return bool(getattr(mgr, "docking_active", False) or _dock_thread_running() or _mapping_lock_busy())
-def calib_busy(mgr, mission) -> bool:
+def _dock_or_lock_busy(mgr, check_lock: bool) -> bool:
+    return bool(getattr(mgr, "docking_active", False) or _dock_thread_running() or (check_lock and _mapping_lock_busy()))
+def calib_busy(mgr, mission, check_lock: bool = True) -> bool:
     ms_state = (mission.get_status() or {}).get("state")
-    return bool(mgr.is_running() or ms_state in ("running", "recharging", "paused", "stopping") or _any_lock_or_dock_busy(mgr))
+    return bool(mgr.is_running() or ms_state in ("running", "recharging", "paused", "stopping") or _dock_or_lock_busy(mgr, check_lock))
 def set_app_ctx(app, ctx: dict) -> None:
     if hasattr(app, "__setitem__"): app["_rc_ctx"] = ctx
     else: setattr(app, "_rc_ctx", ctx)
@@ -315,20 +315,22 @@ def _ctx(request) -> dict:
     return app["_rc_ctx"] if hasattr(app, "__getitem__") else getattr(app, "_rc_ctx")
 
 
+def _try_start_calib_unlocked(mgr, mission, calibrator, step_name: str) -> tuple:
+    if calib_busy(mgr, mission, check_lock=False):
+        return None, "Disengage / stop Nav2 & cleaning mission before running hardware calibration."
+    try: calibrator.start_step(step_name)
+    except (ValueError, RuntimeError) as exc: return None, str(exc)
+    return calibrator.get_status(), None
+def _start_calib_step_locked(mgr, mission, calibrator, step_name: str) -> tuple:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False): return None, "Another mapping or floor operation is in progress"
+    try: return _try_start_calib_unlocked(mgr, mission, calibrator, step_name)
+    finally: _MAPPING_OP_LOCK.release()
 async def h_calib_step(request):
     c = _ctx(request)
-    if calib_busy(c["mgr"], c["mission"]):
-        return web.json_response({"error": "Disengage / stop Nav2 & cleaning mission before running hardware calibration."}, status=409)
     step_name = str((await read_json_dict(request)).get("step", "")).strip()
-    return await _start_calib_step(c["calibrator"], step_name)
-
-
-async def _start_calib_step(calibrator, step_name: str):
-    try:
-        await run_bg(calibrator.start_step, step_name)
-    except (ValueError, RuntimeError) as exc:
-        return web.json_response({"error": str(exc)}, status=409)
-    return web.json_response({"started": True, "step": step_name, "status": await run_bg(calibrator.get_status)})
+    status, err = await run_bg(_start_calib_step_locked, c["mgr"], c["mission"], c["calibrator"], step_name)
+    return web.json_response({"error": err}, status=409) if err else web.json_response({"started": True, "step": step_name, "status": status})
 
 
 async def h_calib_apply(request):
@@ -451,7 +453,7 @@ def _parse_pose_req(d, req_xy: bool):
     fallback = None if req_xy else 0.0
     x, y = _finite_coord(d.get("x"), fallback), _finite_coord(d.get("y"), fallback)
     if x is None or y is None: raise ValueError("x and y required")
-    return x, y, _finite_coord(d.get("yaw"), 0.0), bool(d.get("has_yaw", "yaw" in d))
+    return x, y, _finite_coord(d.get("yaw"), 0.0), bool(d.get("has_yaw", d.get("yaw") is not None))
 async def h_nav(request):
     try: x, y, yaw, has_yaw = _parse_pose_req(await request.json(), True)
     except Exception as exc: return web.json_response({"error": f"Invalid navigate payload: {exc}"}, status=400)

@@ -330,7 +330,7 @@ class BumperSensorsMixin:
     def _can_escape_back(self, prefer_back: bool, recent_rear: bool, sector_min: dict, tight_profile: bool, bumped_front: bool) -> bool:
         if self._escape_back_blocked(prefer_back, recent_rear, sector_min.get(180, 0.0), self._rear_escape_min_m(0.21)):
             return False
-        return (not tight_profile) or bumped_front or sector_min.get(0, 0.0) < 0.28
+        return (not tight_profile) or bumped_front or sector_min.get(0, 0.0) < self._turret_front_m() + 0.035
 
     def _drive_escape_move(self, cmd: str, timeout_s: float, scan_timeout_s: float):
         self.move_done_ev.clear()
@@ -340,13 +340,14 @@ class BumperSensorsMixin:
         self._wait_fresh_scan(timeout=scan_timeout_s)
 
     def _escape_drive_params(self, best_sec: int, sector_min: dict) -> tuple:
-        wide = sector_min[best_sec] >= 0.34
+        wide = sector_min[best_sec] >= self._turret_front_m() + 0.095
         return escape_move_mm(wide, self.motion_profile), (80 if wide else 70)
 
     def _execute_escape_direction(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> bool:
         scores = self._score_escape_sectors(sector_min, sector_clear, bumped_front, prefer_back, recent_rear)
         best_sec = max(scores, key=lambda k: scores[k])
-        if sector_min.get(best_sec, 0.0) <= max(0.18, self._turret_front_m() - 0.025):
+        min_clr = self._rear_escape_min_m(0.04) if best_sec == 180 else (self._turret_front_m() + 0.04)
+        if sector_min.get(best_sec, 0.0) <= min_clr:
             return False
         rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
         move_mm, move_spd = self._escape_drive_params(best_sec, sector_min)

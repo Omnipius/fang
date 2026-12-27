@@ -250,7 +250,7 @@ class StripePathMixin:
         if not is_edge:
             dc_r = max(0.10, self._robot_half_w() + 0.007)
             return (s_val, d2_min <= dc_r * dc_r and s_val <= 1.25)
-        return edge_hit_corridor((hx - sx) * ux + (hy - sy) * uy, (hx - sx) * (-uy) + (hy - sy) * ux, s_val, wall_side_sign=self._wall_side_sign())
+        return edge_hit_corridor((hx - sx) * ux + (hy - sy) * uy, (hx - sx) * (-uy) + (hy - sy) * ux, s_val, wall_side_sign=self._wall_side_sign(), d_half_w=self._robot_half_w())
 
     def _scan_blocked_ready(self, pts: list) -> bool:
         return bool(pts and len(pts) >= 2 and self._last_scan_ts > 0 and (time.monotonic() - self._last_scan_ts) <= 4.0)

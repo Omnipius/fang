@@ -92,9 +92,12 @@ def _mgr_live_status_dict(mgr):
 
 
 def _auto_cal_busy(mgr) -> bool:
-    if _status_is_auto_cal(getattr(mgr, "latest_status", None)):
-        return True
-    return _status_is_auto_cal(_mgr_live_status_dict(mgr))
+    if hasattr(mgr, "is_running") and not mgr.is_running():
+        return False
+    live = _mgr_live_status_dict(mgr)
+    if live is not None:
+        return _status_is_auto_cal(live)
+    return _status_is_auto_cal(getattr(mgr, "latest_status", None))
 
 
 def _dock_or_calib_busy(mgr) -> bool:

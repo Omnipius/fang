@@ -102,8 +102,8 @@ def _ensure_raw_map_src():
 
 
 def _outline_persist_dirs(maps_dir: str) -> tuple:
-    from web.paths import ha_floor_mirror_dir
-    hd = ha_floor_mirror_dir()
+    from web.paths import ha_floor_mirror_dir, ha_mirror_root_available
+    hd = ha_floor_mirror_dir() if ha_mirror_root_available()[0] else ""
     return (maps_dir, hd) if hd else (maps_dir,)
 
 
@@ -331,7 +331,13 @@ def _launch_quiet_remap_mission(mgr, mission, opts: dict) -> dict:
     return {**ms, "mode": "quiet_remap", "stack_mode": mgr.stack_mode}
 
 
+def _calibrator_active(mgr) -> bool:
+    return getattr(getattr(mgr, "calibrator", None), "active", False) is True
+
+
 def _start_quiet_remap_locked(mgr, mission, data: dict) -> dict:
+    if _calibrator_active(mgr):
+        return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
     opts, err = _validate_quiet_remap_req(mission, data)
     if err is not None:
         return {"success": False, "message": err}
@@ -355,6 +361,8 @@ def _start_mapping_mode_sync(mgr, mission, data: dict) -> dict:
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
         return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
+        if _calibrator_active(mgr):
+            return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
         return mgr.start_mapping(mode, bool(data.get("dry_run", False)), 35.0, bool(data.get("auto_save", True)), bool(data.get("auto_calibrate", False)))
     finally:
         _MAPPING_OP_LOCK.release()

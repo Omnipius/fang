@@ -14,7 +14,7 @@ let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPoin
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
-let planOverlaySeq = 0, activeMissionStatsShown = false;
+let planOverlaySeq = 0, activeMissionStatsShown = false, cleanDispatchEpoch = 0, pollPending = false;
 let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map(), zoneOpsInFlight = new Set();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
@@ -390,6 +390,13 @@ async function apiRequest(url, body = null, method = 'POST') {
   setApiBanner('');
   return data || {};
 }
+function handleCallApiError(url, e) {
+  const msg = `Request failed (${url}): ${e.message || e}`;
+  setFoot(msg);
+  showToast(msg);
+  if (e?.status === 409) void poll();
+  return { success: false, error: msg, message: msg };
+}
 async function callApi(url, body = null, method = 'POST') {
   try {
     const r = await apiRequest(url, body, method);
@@ -403,10 +410,7 @@ async function callApi(url, body = null, method = 'POST') {
     void poll();
     return r;
   } catch (e) {
-    const msg = `Request failed (${url}): ${e.message || e}`;
-    setFoot(msg);
-    showToast(msg);
-    return { success: false, error: msg, message: msg };
+    return handleCallApiError(url, e);
   }
 }
 async function withBusy(btnId, fn) {
@@ -983,16 +987,16 @@ async function syncActiveFloorFromPoll() {
   if (afl) lastActiveFloor = afl;
   return null;
 }
-function syncRunningPreviewState(m) {
+function syncRunningPreviewState(m, dispatchStale = false) {
   if (m.state === 'running') {
     if (simPath) clearPreviewStats();
     preview = null; manualPreview = false; simPath = null;
     return;
   }
-  if (!isMissionBusyForCalib(m.state) && activeMissionStatsShown && !simPath) clearPreviewStats();
+  if (!dispatchStale && !isMissionBusyForCalib(m.state) && activeMissionStatsShown && !simPath) clearPreviewStats();
 }
-function applyPolledUiState(m, s) {
-  syncRunningPreviewState(m);
+function applyPolledUiState(m, s, dEp = cleanDispatchEpoch) {
+  syncRunningPreviewState(m, dEp !== cleanDispatchEpoch);
   if (shouldAdoptServerPreview(m)) preview = st.preview;
   syncCleanedFromState(m);
   updateTargetPose(pickDisplayPose(s));
@@ -1004,41 +1008,46 @@ function applyPolledUiState(m, s) {
 function startupDataReady() {
   return metaLoaded && zonesLoaded && floorsLoaded;
 }
-async function finishSyncedState(expectedEp) {
+async function finishSyncedState(expectedEp, dEp = cleanDispatchEpoch) {
   const m = st.mission || {}, s = st.status || {};
   const envVer = Number(s.live_env_version || 0);
   await syncMapFromPoll(envVer, Date.now(), expectedEp);
   if (expectedEp !== pollEpoch) return;
   lastLiveEnvVer = envVer;
   lastStackMode = st.stack_mode || 'standby';
-  applyPolledUiState(m, s);
+  applyPolledUiState(m, s, dEp);
 }
-async function applySyncedState(ep) {
+async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   if (ep !== pollEpoch) return;
   await syncZonesVersionFromPoll(ep);
   if (ep !== pollEpoch) return;
   const newEp = await syncActiveFloorFromPoll();
   const expectedEp = newEp !== null ? newEp : ep;
   if (expectedEp !== pollEpoch) return;
-  await finishSyncedState(expectedEp);
+  await finishSyncedState(expectedEp, dEp);
 }
 async function fetchAndApplyState() {
   if (!startupDataReady()) await ensureStartupLoaded();
-  const ep = pollEpoch;
+  const ep = pollEpoch, dEp = cleanDispatchEpoch;
   if (!(await fetchMissionState(ep))) return;
   if (startupLoadError) setApiBanner(startupLoadError);
-  await applySyncedState(ep);
+  await applySyncedState(ep, dEp);
+}
+function finishPollCycle() {
+  pollInFlight = false;
+  if (pollPending) { pollPending = false; void poll(); return; }
+  scheduleNextPoll();
 }
 async function poll() {
-  if (pollInFlight || floorSwitchInFlight) return;
+  if (floorSwitchInFlight) return;
+  if (pollInFlight) { pollPending = true; return; }
   pollInFlight = true;
   try {
     await fetchAndApplyState();
   } catch (e) {
     handlePollError(e);
   } finally {
-    pollInFlight = false;
-    scheduleNextPoll();
+    finishPollCycle();
   }
 }
 
@@ -1457,12 +1466,15 @@ function applyPreviewResponse(res) {
   setFoot('Route preview updated on map.');
   draw();
 }
+function isRobotBusyForPlan() {
+  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active;
+}
 function isPlanOverlayStale(mySeq, myEp) {
-  return mySeq !== planOverlaySeq || myEp !== pollEpoch || st.mission?.state === 'running';
+  return mySeq !== planOverlaySeq || myEp !== pollEpoch || isRobotBusyForPlan();
 }
 async function previewClean() {
-  const mySeq = ++planOverlaySeq, myEp = pollEpoch;
   await withBusy('btn_preview', async () => {
+    const mySeq = ++planOverlaySeq, myEp = pollEpoch;
     const res = await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) });
     if (!isPlanOverlayStale(mySeq, myEp)) applyPreviewResponse(res);
   });
@@ -1490,8 +1502,8 @@ function applySimResponse(res) {
   draw();
 }
 async function simClean() {
-  const mySeq = ++planOverlaySeq, myEp = pollEpoch;
   await withBusy('btn_sim', async () => {
+    const mySeq = ++planOverlaySeq, myEp = pollEpoch;
     const res = await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) });
     if (!isPlanOverlayStale(mySeq, myEp)) applySimResponse(res);
   });
@@ -1500,6 +1512,7 @@ function applyCleanDispatchSuccess(res) {
   planOverlaySeq++;
   preview = null; manualPreview = false; simPath = null;
   if (res.stats?.waypoint_count != null) {
+    cleanDispatchEpoch++;
     activeMissionStatsShown = true;
     document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
     return;
@@ -2441,11 +2454,20 @@ function bindControlInputs() {
   bindMenuDismiss();
   document.addEventListener?.('keydown', handleKeydown);
 }
+async function runApiRetry() {
+  pollInFlight = true;
+  const txt = document.getElementById('api_err_txt');
+  if (txt) txt.innerText = 'Retrying connection...';
+  try {
+    await ensureStartupLoaded();
+  } finally {
+    pollInFlight = false;
+  }
+  if (!startupLoadError) { setApiBanner(''); void poll(); }
+}
 async function retryApiStartup() {
-  if (floorSwitchInFlight || pollInFlight) return;
-  setApiBanner('');
-  await ensureStartupLoaded();
-  void poll();
+  if (floorSwitchInFlight || pollInFlight) { setFoot('Refresh already in progress...'); return; }
+  await withBusy('btn_api_retry', runApiRetry);
 }
 function bindUiEvents() {
   const clicks = [

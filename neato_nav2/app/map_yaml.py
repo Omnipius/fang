@@ -129,13 +129,13 @@ def _invoke_yaml_handler(handler, meta: dict, raw_val: str) -> None:
         return
 
 
+def _is_top_level_kv(line: str) -> bool:
+    return bool(line) and not line[0].isspace() and not line.startswith("#") and ":" in line
 def _apply_line(meta: dict, line: str) -> None:
-    if ":" not in line or line.lstrip().startswith("#"):
-        return
+    if not _is_top_level_kv(line): return
     key, raw_val = (p.strip() for p in line.split(":", 1))
-    handler = _LINE_HANDLERS.get(key)
-    if handler is not None:
-        _invoke_yaml_handler(handler, meta, raw_val)
+    handler = _LINE_HANDLERS.get(_unquote_scalar(key))
+    if handler is not None: _invoke_yaml_handler(handler, meta, raw_val)
 
 
 def _origin_seq_valid(seq) -> bool:
@@ -158,10 +158,9 @@ def _parse_seq_item(stripped: str):
 
 
 def _is_origin_header(line: str) -> bool:
-    if ":" not in line or line.lstrip().startswith("#"):
-        return False
+    if not _is_top_level_kv(line): return False
     key, raw_val = (p.strip() for p in line.split(":", 1))
-    return key == "origin" and not _strip_yaml_comment(raw_val)
+    return _unquote_scalar(key) == "origin" and not _strip_yaml_comment(raw_val)
 
 
 def _is_seq_item_line(s: str) -> bool: return s.startswith("-") and (len(s) == 1 or s[1].isspace())
@@ -414,8 +413,10 @@ def _sync_normalized_to_mirror(pgm_path: str, yaml_path: str) -> None:
         pass
 
 
+def _is_image_line(ln: str) -> bool:
+    return _is_top_level_kv(ln) and _unquote_scalar(ln.split(":", 1)[0]) == "image"
 def _find_image_line_idx(lines: list) -> int:
-    return next((i for i, ln in enumerate(lines) if ":" in ln and ln.split(":", 1)[0].strip() == "image"), -1)
+    return next((i for i, ln in enumerate(lines) if _is_image_line(ln)), -1)
 
 
 def _directive_kind(ln: str) -> str:
@@ -444,17 +445,21 @@ def _first_doc_line_idx(lines: list, start_idx: int = 0) -> int:
     return -1
 
 
+def _doc_start_kind(ln: str) -> str:
+    s = ln.lstrip()
+    if not s.startswith("---"): return ""
+    rest = s[3:].strip()
+    return "bare" if (not rest or rest.startswith("#")) else "flow"
+def _insert_image_by_doc(lines: list, pgm_name: str, dir_i: int) -> list:
+    doc_i = _first_doc_line_idx(lines, dir_i + 1)
+    dk = _doc_start_kind(lines[doc_i]) if doc_i >= 0 else ""
+    if dk == "flow": return list(lines)
+    if dk == "bare": return [*lines[: doc_i + 1], f"image: {pgm_name}", *lines[doc_i + 1 :]]
+    return [*lines[: dir_i + 1], "---", f"image: {pgm_name}", *lines[dir_i + 1 :]] if dir_i >= 0 else [f"image: {pgm_name}", *lines]
 def _replace_image_lines(lines: list, pgm_name: str) -> list:
     idx = _find_image_line_idx(lines)
-    if idx >= 0:
-        return [*lines[:idx], f"image: {pgm_name}", *lines[idx + 1:]]
-    dir_i = _last_directive_idx(lines)
-    doc_i = _first_doc_line_idx(lines, dir_i + 1)
-    if doc_i >= 0 and lines[doc_i].lstrip().startswith("---"):
-        return [*lines[: doc_i + 1], f"image: {pgm_name}", *lines[doc_i + 1 :]]
-    if dir_i >= 0:
-        return [*lines[: dir_i + 1], "---", f"image: {pgm_name}", *lines[dir_i + 1 :]]
-    return [f"image: {pgm_name}", *lines]
+    if idx >= 0: return [*lines[:idx], f"image: {pgm_name}", *lines[idx + 1:]]
+    return _insert_image_by_doc(lines, pgm_name, _last_directive_idx(lines))
 
 
 def _write_yaml_lines(yaml_path: str, lines: list) -> None:

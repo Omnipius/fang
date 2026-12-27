@@ -1582,3 +1582,73 @@ test('Wave R UI fixes: running preview clear, retry guard, quiet rollback, calib
   assert.match(css, /\.step-foot\{[^}]*flex-wrap:wrap;gap:6px/);
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.item>label,\.item\.selectable>\.row-lbl\{min-height:44px/);
 });
+
+test('Wave S UI fixes: stale poll keeps clean stats, pollPending re-poll, preview duplicate guard & busy check, retryApiStartup safety, 409 poll resync, label wrap', async () => {
+  let holdPreview = null;
+  let resolveCount = 0;
+  let failFloors = true;
+  let conflictOnce = true;
+  let statePolls = 0;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/preview_coverage')) {
+      return new Promise((resolve) => {
+        resolveCount++;
+        holdPreview = () => resolve({ ok: true, status: 200, json: async () => ({ success: true, segments: [[0, 0, 'stripe']] }) });
+      });
+    }
+    if (url.includes('api/conflict_test')) {
+      if (conflictOnce) { conflictOnce = false; return { ok: false, status: 409, json: async () => ({ error: 'Busy' }) }; }
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    }
+    if (url.includes('api/floors')) return failFloors ? { ok: false, status: 500, json: async () => ({ error: 'fl down' }) } : { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url.includes('api/state')) { statePolls++; return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) }; }
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. Stale poll (captured before cleanDispatchEpoch bump) does NOT wipe "Cleaning N waypoints"
+  vm.runInContext('cleanDispatchEpoch = 0; activeMissionStatsShown = false; simPath = null; st = {};', sandbox);
+  const dEpBefore = vm.runInContext('cleanDispatchEpoch', sandbox);
+  sandbox.applyCleanDispatchSuccess({ stats: { waypoint_count: 12 } });
+  assert.equal(getEl('preview_stats').innerText, 'Cleaning 12 waypoints');
+  sandbox.applyPolledUiState({ state: 'idle' }, { engaged: false }, dEpBefore);
+  assert.equal(getEl('preview_stats').innerText, 'Cleaning 12 waypoints');
+  sandbox.applyPolledUiState({ state: 'idle' }, { engaged: false });
+  assert.equal(getEl('preview_stats').innerText, '');
+  // 2. Duplicate previewClean click while busy does NOT clobber the legitimate in-flight request
+  vm.runInContext(`st = { mission: { state: 'idle' }, stack_mode: 'standby', docking_active: false }; preview = null;`, sandbox);
+  const p1 = sandbox.previewClean();
+  const p2 = sandbox.previewClean();
+  holdPreview();
+  await Promise.all([p1, p2]);
+  assert.equal(resolveCount, 1);
+  assert.equal(vm.runInContext('preview.segments.length', sandbox), 1);
+  // 3. isPlanOverlayStale rejects paused, mapping, and docking_active
+  vm.runInContext(`st = { mission: { state: 'paused' }, stack_mode: 'standby' };`, sandbox);
+  assert.equal(sandbox.isPlanOverlayStale(vm.runInContext('planOverlaySeq', sandbox), vm.runInContext('pollEpoch', sandbox)), true);
+  vm.runInContext(`st = { mission: { state: 'idle' }, stack_mode: 'mapping' };`, sandbox);
+  assert.equal(sandbox.isPlanOverlayStale(vm.runInContext('planOverlaySeq', sandbox), vm.runInContext('pollEpoch', sandbox)), true);
+  vm.runInContext(`st = { mission: { state: 'idle' }, stack_mode: 'standby', docking_active: true };`, sandbox);
+  assert.equal(sandbox.isPlanOverlayStale(vm.runInContext('planOverlaySeq', sandbox), vm.runInContext('pollEpoch', sandbox)), true);
+  // 4. retryApiStartup keeps #api_banner visible on failure, does not double-poll, and notifies when busy
+  await new Promise((r) => setTimeout(r, 10));
+  vm.runInContext(`metaLoaded = true; zonesLoaded = true; floorsLoaded = false; startupLoadError = 'err'; pollInFlight = false; floorSwitchInFlight = false;`, sandbox);
+  getEl('api_banner').hidden = false;
+  const pollsBefore = statePolls;
+  await sandbox.retryApiStartup();
+  assert.equal(getEl('api_banner').hidden, false);
+  assert.equal(statePolls, pollsBefore);
+  vm.runInContext('pollInFlight = true;', sandbox);
+  await sandbox.retryApiStartup();
+  assert.match(getEl('foot').innerText, /in progress/i);
+  vm.runInContext('pollInFlight = false;', sandbox);
+  failFloors = false;
+  // 5. callApi triggers poll() on HTTP 409 & styles.css wraps .item label
+  const polls409 = statePolls;
+  await sandbox.callApi('api/conflict_test', {});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(statePolls > polls409);
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /\.item label\{[^}]*overflow-wrap:anywhere/);
+});

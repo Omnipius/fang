@@ -93,7 +93,7 @@ def _d_shape_perimeter_points(d_front_x: float, d_half_w: float, d_rear_r: float
     ]
     x_top = max(0.0, float(d_front_x) - max(0.02, r_fil))
     for i in range(6):
-        lx = x_top * (1.0 - i / 5.0)
+        lx = rear_cx + (x_top - rear_cx) * (1.0 - i / 5.0)
         pts.extend(((lx, d_half_w), (lx, -d_half_w)))
     for deg in (102, 114, 126, 138, 152, 166, 180, 194, 208, 222, 234, 246, 258):
         a = math.radians(deg)

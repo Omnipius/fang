@@ -57,16 +57,20 @@ def scan_hit_world(tx_s: float, ty_s: float, rth: float, deg: int, r: float) -> 
     return tx_s + r * math.cos(ang), ty_s + r * math.sin(ang)
 
 
-def _lat_in_edge_corridor(lat: float, wall_side_sign: int) -> bool:
+def _lat_in_edge_corridor(lat: float, wall_side_sign: int, d_half_w: float = 0.168) -> bool:
+    hw = float(d_half_w)
+    room_lim = max(0.08, hw - 0.018)
+    wall_lim = max(0.06, hw - 0.058)
     if wall_side_sign == 0:
-        return abs(lat) <= 0.150
+        return abs(lat) <= room_lim
     s_lat = -lat if wall_side_sign > 0 else lat
-    return -0.110 <= s_lat <= 0.150
+    return -wall_lim <= s_lat <= room_lim
 
 
-def edge_hit_corridor(along: float, lat: float, s_val: float, wall_side_sign: int = -1):
-    if abs(along) <= 0.11 and _lat_in_edge_corridor(lat, wall_side_sign):
-        return (s_val, abs(lat) <= 0.105 and s_val <= 0.85)
+def edge_hit_corridor(along: float, lat: float, s_val: float, wall_side_sign: int = -1, d_half_w: float = 0.168):
+    center_lim = max(0.06, float(d_half_w) - 0.063)
+    if abs(along) <= 0.11 and _lat_in_edge_corridor(lat, wall_side_sign, d_half_w):
+        return (s_val, abs(lat) <= center_lim and s_val <= 0.85)
     return None
 
 

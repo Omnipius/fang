@@ -205,10 +205,10 @@ def _arc_median(ranges: list, lo_deg: int, hi_deg: int, lo_r: float = 0.14, hi_r
     return float(np.median(vals)) if vals else None
 
 
-def _arc_min(ranges: list, lo_deg: int, hi_deg: int, lo_r: float = 0.140001) -> float:
+def _arc_min(ranges: list, lo_deg: int, hi_deg: int, lo_r: float = 0.140001, hi_r: float = 5.0) -> float:
     if ranges_short(ranges):
         return 0.0
-    vals = arc_vals(ranges, lo_deg, hi_deg, lo_r, 1e9)
+    vals = arc_vals(ranges, lo_deg, hi_deg, lo_r, hi_r)
     return min(vals) if vals else 0.0
 
 
@@ -300,8 +300,8 @@ class AutoCalibrator:
 
     def _phase1_spin(self, driver, base: dict) -> dict:
         self._set_state("spin", "Running 13-step 360-deg spin kinematics solve")
-        ranges, (r_lo, _r_hi) = list(getattr(driver, "last_ranges", []) or []), self._lds_bounds(driver)
-        arc_min_fn = lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo)
+        ranges, (r_lo, r_hi) = list(getattr(driver, "last_ranges", []) or []), self._lds_bounds(driver)
+        arc_min_fn = lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi)
         if arc_min_fn(ranges, 0, 359) < 0.30 and not back_off_for_spin(driver, ranges, arc_min_fn):
             return {}
         return self._collect_and_solve_spin(driver, base)
@@ -355,7 +355,7 @@ class AutoCalibrator:
         b = getattr(driver, "bumpers", None) or {}
         if front_bumper_hit(b):
             self._record_front_touch(driver, b, cand)
-        back_off_front_wall(driver, self._aborted(driver), lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, self._lds_bounds(driver)[0]))
+        back_off_front_wall(driver, self._aborted(driver), lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, *self._lds_bounds(driver)))
 
     def _cal_right_wall(self, driver, world_yaw: float, cand: dict):
         params = side_wall_params(str(cand.get("wall_sensor", "right")).strip().lower())
@@ -391,7 +391,7 @@ class AutoCalibrator:
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
         self._measure_rear_wall_if_touched(driver, mv, cand)
-        back_off_rear_wall(driver, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo))
+        back_off_rear_wall(driver, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi))
 
     def _phase2_wall_dims(self, driver, cand: dict) -> dict:
         self._set_state("walls", "Calibrating front, right IR, and rear chassis offsets")

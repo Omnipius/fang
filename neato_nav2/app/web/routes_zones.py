@@ -244,7 +244,7 @@ async def _h_clean_remap(mission, zone_ids, data: dict):
 async def _h_clean(mgr, mission, request):
     data = await _read_json_dict(request)
     zone_ids = data.get("zone_ids")
-    if isinstance(zone_ids, list) and not zone_ids:
+    if zone_ids is not None and (not isinstance(zone_ids, list) or not zone_ids):
         return web.json_response({"success": False, "message": "Select at least one room to clean"}, status=400)
     if getattr(mgr, "stack_mode", "") == "remap":
         return await _h_clean_remap(mission, zone_ids, data)
