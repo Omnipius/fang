@@ -283,10 +283,15 @@ class BumperSensorsMixin:
         for c in list(scores):
             apply_conf_penalty(scores, c, rth_o, near_conf, wrap_angle)
 
-    def _rear_escape_min_m(self, extra_m: float) -> float:
+    def _turret_rear_m(self) -> float:
         kin = getattr(self, "kinematics", None) or {}
-        t_rear = max(0.02, float(kin.get("d_rear_r", 0.1836)) + float(kin.get("laser_x_offset", -0.0929)))
-        return t_rear + extra_m
+        if "turret_to_rear_m" in kin:
+            return max(0.02, float(kin["turret_to_rear_m"]))
+        rear_r = chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_rear_r", 0.1836))
+        return max(0.02, rear_r + float(kin.get("laser_x_offset", -0.0929)))
+
+    def _rear_escape_min_m(self, extra_m: float) -> float:
+        return self._turret_rear_m() + extra_m
 
     def _score_escape_sectors(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> dict:
         scores = {c: 0.6 * sector_min[c] + 0.4 * sector_clear[c] for c in sector_min}
@@ -302,7 +307,8 @@ class BumperSensorsMixin:
         kin = getattr(self, "kinematics", None) or {}
         if "turret_to_front_m" in kin:
             return float(kin["turret_to_front_m"])
-        return max(0.05, float(kin.get("d_front_x", 0.1525)) - float(kin.get("laser_x_offset", -0.0929)))
+        front_x = chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_front_x", 0.1525))
+        return max(0.05, front_x - float(kin.get("laser_x_offset", -0.0929)))
 
     def _pick_turn_room_cmd(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
         if not recent_rear and sector_min.get(180, 0.0) > self._rear_escape_min_m(0.27):
@@ -343,11 +349,13 @@ class BumperSensorsMixin:
         wide = sector_min[best_sec] >= self._turret_front_m() + 0.095
         return escape_move_mm(wide, self.motion_profile), (80 if wide else 70)
 
+    def _escape_dir_blocked(self, best_sec: int, sector_min: dict, recent_rear: bool) -> bool:
+        return (best_sec == 180 and recent_rear) or sector_min.get(best_sec, 0.0) <= self._turret_front_m() + 0.04
+
     def _execute_escape_direction(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> bool:
         scores = self._score_escape_sectors(sector_min, sector_clear, bumped_front, prefer_back, recent_rear)
         best_sec = max(scores, key=lambda k: scores[k])
-        min_clr = self._rear_escape_min_m(0.04) if best_sec == 180 else (self._turret_front_m() + 0.04)
-        if sector_min.get(best_sec, 0.0) <= min_clr:
+        if self._escape_dir_blocked(best_sec, sector_min, recent_rear):
             return False
         rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
         move_mm, move_spd = self._escape_drive_params(best_sec, sector_min)

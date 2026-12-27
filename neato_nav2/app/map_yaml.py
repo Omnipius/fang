@@ -5,28 +5,22 @@
 import json
 import math
 import os
-import re
 
 import numpy as np
+
+from map_yaml_helpers import (  # noqa: F401
+    _directive_kind, _doc_base_indent, _doc_body_idx, _doc_is_flow_mapping,
+    _doc_start_kind, _double_quote_step, _find_image_line_idx, _find_quoted_end,
+    _first_doc_line_idx, _insert_image_by_doc, _is_image_line, _is_top_level_kv,
+    _is_wrapped, _last_directive_idx, _replace_image_lines, _single_quote_step,
+    _strip_yaml_comment, _unescape_double, _unquote_key, _unquote_scalar,
+)
 
 DEFAULT_MAP_META = {
     "image": "map.pgm", "mode": "trinary", "resolution": 0.05,
     "origin": [-4.0, -4.0, 0.0], "origin_yaw": 0.0,
     "negate": 0, "occupied_thresh": 0.65, "free_thresh": 0.196,
 }
-
-
-def _unescape_double(s: str) -> str: return s.replace('\\"', '"').replace("\\\\", "\\")
-def _is_wrapped(s: str, q: str) -> bool: return len(s) >= 2 and s[0] == q and s[-1] == q
-
-
-def _unquote_scalar(raw_val: str) -> str:
-    s = str(raw_val).strip()
-    if _is_wrapped(s, "'"):
-        return s[1:-1].replace("''", "'").strip()
-    if _is_wrapped(s, '"'):
-        return _unescape_double(s[1:-1]).strip()
-    return s
 
 
 def _parse_float_token(tok: str) -> float:
@@ -95,33 +89,6 @@ _LINE_HANDLERS = {
 }
 
 
-def _single_quote_step(raw_val: str, i: int, n: int) -> tuple:
-    if raw_val[i] != "'": return i + 1, False
-    return (i + 2, False) if (i + 1 < n and raw_val[i + 1] == "'") else (i, True)
-
-
-def _double_quote_step(raw_val: str, i: int) -> tuple:
-    ch = raw_val[i]
-    if ch == "\\": return i + 2, False
-    return (i, True) if ch == '"' else (i + 1, False)
-
-
-def _find_quoted_end(raw_val: str, q: str) -> int:
-    i, n = 1, len(raw_val)
-    while i < n:
-        i, done = _double_quote_step(raw_val, i) if q == '"' else _single_quote_step(raw_val, i, n)
-        if done:
-            return i
-    return -1
-
-
-def _strip_yaml_comment(raw_val: str) -> str:
-    if raw_val[:1] in ('"', "'"):
-        end = _find_quoted_end(raw_val, raw_val[0])
-        return raw_val[: end + 1] if end > 0 else raw_val.strip()
-    return re.split(r"(?:^|\s)#", raw_val, maxsplit=1)[0].strip()
-
-
 def _invoke_yaml_handler(handler, meta: dict, raw_val: str) -> None:
     try:
         handler(meta, _strip_yaml_comment(raw_val))
@@ -129,13 +96,13 @@ def _invoke_yaml_handler(handler, meta: dict, raw_val: str) -> None:
         return
 
 
-def _is_top_level_kv(line: str) -> bool:
-    return bool(line) and not line[0].isspace() and not line.startswith("#") and ":" in line
-def _apply_line(meta: dict, line: str) -> None:
-    if not _is_top_level_kv(line): return
+def _apply_line(meta: dict, line: str, base_indent: str = "") -> None:
+    if not _is_top_level_kv(line, base_indent):
+        return
     key, raw_val = (p.strip() for p in line.split(":", 1))
-    handler = _LINE_HANDLERS.get(_unquote_scalar(key))
-    if handler is not None: _invoke_yaml_handler(handler, meta, raw_val)
+    handler = _LINE_HANDLERS.get(_unquote_key(key))
+    if handler is not None:
+        _invoke_yaml_handler(handler, meta, raw_val)
 
 
 def _origin_seq_valid(seq) -> bool:
@@ -157,10 +124,11 @@ def _parse_seq_item(stripped: str):
         return None
 
 
-def _is_origin_header(line: str) -> bool:
-    if not _is_top_level_kv(line): return False
+def _is_origin_header(line: str, base_indent: str = "") -> bool:
+    if not _is_top_level_kv(line, base_indent):
+        return False
     key, raw_val = (p.strip() for p in line.split(":", 1))
-    return _unquote_scalar(key) == "origin" and not _strip_yaml_comment(raw_val)
+    return _unquote_key(key) == "origin" and not _strip_yaml_comment(raw_val)
 
 
 def _is_seq_item_line(s: str) -> bool: return s.startswith("-") and (len(s) == 1 or s[1].isspace())
@@ -185,14 +153,14 @@ def _validate_thresh_pair(meta: dict) -> None:
         meta["free_thresh"] = DEFAULT_MAP_META["free_thresh"]
 
 
-def _process_yaml_line(meta: dict, seq, line: str):
+def _process_yaml_line(meta: dict, seq, line: str, base_indent: str = ""):
     if seq is not None:
         seq, consumed = _step_origin_seq(meta, seq, line)
         if consumed:
             return seq
-    if _is_origin_header(line):
+    if _is_origin_header(line, base_indent):
         return []
-    _apply_line(meta, line)
+    _apply_line(meta, line, base_indent)
     return None
 
 
@@ -202,10 +170,11 @@ def parse_map_yaml(yaml_path: str) -> dict:
     meta["origin"] = list(DEFAULT_MAP_META["origin"])
     if not (yaml_path and os.path.isfile(yaml_path)):
         return meta
-    seq = None
     with open(yaml_path, "r", encoding="utf-8-sig") as fp:
-        for line in fp:
-            seq = _process_yaml_line(meta, seq, line)
+        lines = fp.read().splitlines()
+    base_indent, seq = _doc_base_indent(lines), None
+    for line in lines:
+        seq = _process_yaml_line(meta, seq, line, base_indent)
     _commit_origin_seq(meta, seq)
     _validate_thresh_pair(meta)
     return meta
@@ -411,55 +380,6 @@ def _sync_normalized_to_mirror(pgm_path: str, yaml_path: str) -> None:
         _copy_and_prune_mirror(maps_dir, mir, pgm_path, yaml_path)
     except OSError:
         pass
-
-
-def _is_image_line(ln: str) -> bool:
-    return _is_top_level_kv(ln) and _unquote_scalar(ln.split(":", 1)[0]) == "image"
-def _find_image_line_idx(lines: list) -> int:
-    return next((i for i, ln in enumerate(lines) if _is_image_line(ln)), -1)
-
-
-def _directive_kind(ln: str) -> str:
-    s = ln.strip()
-    if not s or s.startswith("#"):
-        return "skip"
-    return "dir" if s.startswith("%") else "body"
-
-
-def _last_directive_idx(lines: list) -> int:
-    last = -1
-    for i, ln in enumerate(lines):
-        kind = _directive_kind(ln)
-        if kind == "body":
-            break
-        if kind == "dir":
-            last = i
-    return last
-
-
-def _first_doc_line_idx(lines: list, start_idx: int = 0) -> int:
-    for i in range(start_idx, len(lines)):
-        s = lines[i].strip()
-        if s and not s.startswith("#"):
-            return i
-    return -1
-
-
-def _doc_start_kind(ln: str) -> str:
-    s = ln.lstrip()
-    if not s.startswith("---"): return ""
-    rest = s[3:].strip()
-    return "bare" if (not rest or rest.startswith("#")) else "flow"
-def _insert_image_by_doc(lines: list, pgm_name: str, dir_i: int) -> list:
-    doc_i = _first_doc_line_idx(lines, dir_i + 1)
-    dk = _doc_start_kind(lines[doc_i]) if doc_i >= 0 else ""
-    if dk == "flow": return list(lines)
-    if dk == "bare": return [*lines[: doc_i + 1], f"image: {pgm_name}", *lines[doc_i + 1 :]]
-    return [*lines[: dir_i + 1], "---", f"image: {pgm_name}", *lines[dir_i + 1 :]] if dir_i >= 0 else [f"image: {pgm_name}", *lines]
-def _replace_image_lines(lines: list, pgm_name: str) -> list:
-    idx = _find_image_line_idx(lines)
-    if idx >= 0: return [*lines[:idx], f"image: {pgm_name}", *lines[idx + 1:]]
-    return _insert_image_by_doc(lines, pgm_name, _last_directive_idx(lines))
 
 
 def _write_yaml_lines(yaml_path: str, lines: list) -> None:

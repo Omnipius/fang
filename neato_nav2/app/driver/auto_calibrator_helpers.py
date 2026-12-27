@@ -36,8 +36,35 @@ def wait_fresh_scan(driver, timeout: float = 1.5) -> None:
         driver._wait_fresh_scan(timeout=timeout)
 
 
-def back_off_front_wall(driver, aborted: bool, arc_min_fn) -> None:
-    if not aborted and arc_min_fn(getattr(driver, "last_ranges", []), 155, 205) >= 0.28:
+def _turret_extent_front(kin: dict) -> float:
+    from chassis_geom import chassis_radius_m, normalize_chassis_shape
+    if "turret_to_front_m" in kin:
+        return max(0.05, float(kin["turret_to_front_m"]))
+    fx = chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_front_x", 0.1525))
+    return max(0.05, fx - float(kin.get("laser_x_offset", -0.0929)))
+
+
+def _turret_extent_rear(kin: dict) -> float:
+    from chassis_geom import chassis_radius_m, normalize_chassis_shape
+    if "turret_to_rear_m" in kin:
+        return max(0.02, float(kin["turret_to_rear_m"]))
+    rr = chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_rear_r", 0.1836))
+    return max(0.02, rr + float(kin.get("laser_x_offset", -0.0929)))
+
+
+def cal_turret_extents(driver, cand=None) -> tuple:
+    kin = cand if isinstance(cand, dict) else (getattr(driver, "kinematics", None) or {})
+    return _turret_extent_front(kin), _turret_extent_rear(kin)
+
+
+def spin_room_min_m(driver, base=None) -> float:
+    tf, tr = cal_turret_extents(driver, base)
+    return max(0.30, max(tf, tr) + 0.055)
+
+
+def back_off_front_wall(driver, aborted: bool, arc_min_fn, cand=None) -> None:
+    _tf, tr = cal_turret_extents(driver, cand)
+    if not aborted and arc_min_fn(getattr(driver, "last_ranges", []), 155, 205) >= max(0.28, tr + 0.14):
         driver.execute_move_primitive(-0.10, 0.08, stop_on_obstacle=True)
 
 
@@ -124,8 +151,9 @@ def copy_spin_fields(cand: dict, sp: dict) -> None:
         _copy_if_present(cand, sp, k)
 
 
-def back_off_for_spin(driver, ranges: list, arc_min_fn) -> bool:
-    if arc_min_fn(ranges, 155, 205) < 0.35:
+def back_off_for_spin(driver, ranges: list, arc_min_fn, cand=None) -> bool:
+    _tf, tr = cal_turret_extents(driver, cand)
+    if arc_min_fn(ranges, 155, 205) < max(0.35, tr + 0.22):
         return False
     mv = driver.execute_move_primitive(-0.18, 0.08, stop_on_obstacle=True)
     if not (mv or {}).get("success", False):
@@ -134,8 +162,9 @@ def back_off_for_spin(driver, ranges: list, arc_min_fn) -> bool:
     return True
 
 
-def back_off_rear_wall(driver, arc_min_fn) -> None:
-    if arc_min_fn(getattr(driver, "last_ranges", []), -10, 10) >= 0.30:
+def back_off_rear_wall(driver, arc_min_fn, cand=None) -> None:
+    tf, _tr = cal_turret_extents(driver, cand)
+    if arc_min_fn(getattr(driver, "last_ranges", []), -10, 10) >= max(0.30, tf + 0.055):
         driver.execute_move_primitive(0.18, 0.08, stop_on_obstacle=True)
 
 
@@ -178,7 +207,7 @@ def find_wall_for_lds(ranges: list, lds_bounds: tuple, find_fn):
 
 def apply_side_ir_if_ready(driver, d_side_m, ir_mm: float, b: dict, cand: dict, r_lo: float, r_hi: float, analyze_fn, fit_fn, pts_fn, log_fn) -> None:
     if right_ir_in_range(d_side_m, ir_mm):
-        apply_right_wall_ir(driver, d_side_m, ir_mm, b, cand, analyze_fn, fit_fn, lambda r: pts_fn(r, r_lo, r_hi), log_fn)
+        apply_right_wall_ir(driver, d_side_m, ir_mm, b, cand, lambda s, scan_pts=None, wall_sensor="right": analyze_fn(s, scan_pts=scan_pts, wall_sensor=wall_sensor, min_mm=r_lo * 1000.0), fit_fn, lambda r: pts_fn(r, r_lo, r_hi), log_fn)
 
 
 def run_side_and_rear_cal(cal, driver, world_yaw: float, cand: dict) -> None:

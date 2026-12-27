@@ -116,6 +116,7 @@ def _floor_switch_busy(mgr, mission) -> bool:
     ms_st = (mission.get_status() or {}).get("state")
     return (
         ms_st in ("running", "recharging", "stopping", "paused")
+        or getattr(mission, "_starting", False) is True
         or _dock_or_calib_busy(mgr)
         or getattr(mgr, "stack_mode", "") in ("mapping", "remap")
     )

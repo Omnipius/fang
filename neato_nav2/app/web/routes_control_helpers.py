@@ -304,7 +304,7 @@ def _dock_or_lock_busy(mgr, check_lock: bool) -> bool:
     return bool(getattr(mgr, "docking_active", False) or _dock_thread_running() or (check_lock and _mapping_lock_busy()))
 def calib_busy(mgr, mission, check_lock: bool = True) -> bool:
     ms_state = (mission.get_status() or {}).get("state")
-    return bool(mgr.is_running() or ms_state in ("running", "recharging", "paused", "stopping") or _dock_or_lock_busy(mgr, check_lock))
+    return bool(mgr.is_running() or ms_state in ("running", "recharging", "paused", "stopping") or getattr(mission, "_starting", False) is True or _dock_or_lock_busy(mgr, check_lock))
 def set_app_ctx(app, ctx: dict) -> None:
     if hasattr(app, "__setitem__"): app["_rc_ctx"] = ctx
     else: setattr(app, "_rc_ctx", ctx)

@@ -135,17 +135,17 @@ def _icp_point_to_line_2d(src, dst, dst_normals, dst_valid, init_theta, init_t, 
     return theta, t, rms, inl_count
 
 
-def _side_wall_ray_proj(p, is_left: bool):
+def _side_wall_ray_proj(p, is_left: bool, min_mm: float = 140.0, max_mm: float = 600.0):
     deg, r = int(p[0]), float(p[1])
     lo_d, hi_d, sign = (65, 115, 1.0) if is_left else (245, 295, -1.0)
-    if 140 <= r <= 600 and lo_d <= deg <= hi_d:
+    if min_mm <= r <= max_mm and lo_d <= deg <= hi_d:
         return sign * r * math.sin(math.radians(float(p[0])))
     return None
 
 
-def _right_wall_lds_estimate(scan_pts, wall_sensor: str = "right") -> dict:
+def _right_wall_lds_estimate(scan_pts, wall_sensor: str = "right", min_mm: float = 140.0, max_mm: float = 600.0) -> dict:
     is_left = str(wall_sensor or "right").strip().lower() == "left"
-    side_proj = list(filter(None, (_side_wall_ray_proj(p, is_left) for p in scan_pts)))
+    side_proj = list(filter(None, (_side_wall_ray_proj(p, is_left, min_mm, max_mm) for p in scan_pts)))
     if len(side_proj) < 3:
         return {}
     med = float(np.median(np.asarray(side_proj, dtype=np.float64)))
@@ -160,7 +160,7 @@ def _valid_wall_sample(x) -> bool:
     return x is not None and 20.0 <= float(x) <= 180.0
 
 
-def analyze_right_wall(wall_samples_mm, scan_pts=None, wall_sensor: str = "right") -> dict:
+def analyze_right_wall(wall_samples_mm, scan_pts=None, wall_sensor: str = "right", min_mm: float = 140.0, max_mm: float = 600.0) -> dict:
     """Measure WallSensor zero-gap IR reading when robot side is flush to a wall."""
     vals = [float(x) for x in filter(_valid_wall_sample, wall_samples_mm)]
     if not vals:
@@ -174,32 +174,32 @@ def analyze_right_wall(wall_samples_mm, scan_pts=None, wall_sensor: str = "right
         "n_samples": len(vals),
     }
     if scan_pts:
-        res.update(_right_wall_lds_estimate(scan_pts, wall_sensor=wall_sensor))
+        res.update(_right_wall_lds_estimate(scan_pts, wall_sensor=wall_sensor, min_mm=min_mm, max_mm=max_mm))
     return res
 
 
-def _is_front_ray(deg: int, dist: float) -> bool:
-    return (deg <= 20 or deg >= 340) and 140 <= dist <= 500
+def _is_front_ray(deg: int, dist: float, min_mm: float = 140.0, max_mm: float = 550.0) -> bool:
+    return (deg <= 20 or deg >= 340) and min_mm <= dist <= max_mm
 
 
-def _record_front_ray(p, proj: list, at0_mm):
+def _record_front_ray(p, proj: list, at0_mm, min_mm: float = 140.0, max_mm: float = 550.0):
     deg, dist = int(p[0]), float(p[1])
-    if not _is_front_ray(deg, dist):
+    if not _is_front_ray(deg, dist, min_mm, max_mm):
         return at0_mm
     proj.append(dist * math.cos(math.radians(deg)))
     return dist if deg == 0 else at0_mm
 
 
-def _collect_front_rays(scan_pts):
+def _collect_front_rays(scan_pts, min_mm: float = 140.0, max_mm: float = 550.0):
     proj, at0_mm = [], None
     for p in scan_pts or []:
-        at0_mm = _record_front_ray(p, proj, at0_mm)
+        at0_mm = _record_front_ray(p, proj, at0_mm, min_mm, max_mm)
     return proj, at0_mm
 
 
-def analyze_front_wall(scan_pts, sensors=None) -> dict:
+def analyze_front_wall(scan_pts, sensors=None, min_mm: float = 140.0, max_mm: float = 550.0) -> dict:
     """Measure LDS turret-to-flat-front distance when front bumper is flush to a wall."""
-    proj, at0_mm = _collect_front_rays(scan_pts)
+    proj, at0_mm = _collect_front_rays(scan_pts, min_mm, max_mm)
     if len(proj) < 3:
         raise ValueError(f"Insufficient front LIDAR rays (found {len(proj)}, need >= 3 within +-20 deg)")
     arr = np.asarray(proj, dtype=np.float64)
@@ -216,33 +216,33 @@ def analyze_front_wall(scan_pts, sensors=None) -> dict:
     return out
 
 
-def _is_oblique_rear(deg: int, dist: float) -> bool:
-    return (110 <= deg <= 164 or 196 <= deg <= 250) and 140 <= dist <= 550
+def _is_oblique_rear(deg: int, dist: float, min_mm: float = 140.0, max_mm: float = 550.0) -> bool:
+    return (110 <= deg <= 164 or 196 <= deg <= 250) and min_mm <= dist <= max_mm
 
 
 def _record_oblique_rear(deg: int, dist: float, oblique_proj: list):
     val = -dist * math.cos(math.radians(deg))
-    if 40.0 <= val <= 240.0:
+    if 40.0 <= val <= 550.0:
         oblique_proj.append(val)
 
 
-def _record_direct_rear(deg: int, dist: float, direct_proj: list, valid_rear: set):
+def _record_direct_rear(deg: int, dist: float, direct_proj: list, valid_rear: set, min_mm: float = 140.0, max_mm: float = 550.0):
     valid_rear.add(deg)
-    if 140 <= dist <= 450:
+    if min_mm <= dist <= max_mm:
         direct_proj.append(-dist * math.cos(math.radians(deg)))
 
 
-def _record_rear_ray(deg: int, dist: float, direct_proj: list, oblique_proj: list, valid_rear: set):
+def _record_rear_ray(deg: int, dist: float, direct_proj: list, oblique_proj: list, valid_rear: set, min_mm: float = 140.0, max_mm: float = 550.0):
     if 165 <= deg <= 195:
-        _record_direct_rear(deg, dist, direct_proj, valid_rear)
-    elif _is_oblique_rear(deg, dist):
+        _record_direct_rear(deg, dist, direct_proj, valid_rear, min_mm, max_mm)
+    elif _is_oblique_rear(deg, dist, min_mm, max_mm):
         _record_oblique_rear(deg, dist, oblique_proj)
 
 
-def _collect_rear_rays(scan_pts):
+def _collect_rear_rays(scan_pts, min_mm: float = 140.0, max_mm: float = 550.0):
     direct_proj, oblique_proj, valid_rear_angles = [], [], set()
     for p in scan_pts or []:
-        _record_rear_ray(int(p[0]), float(p[1]), direct_proj, oblique_proj, valid_rear_angles)
+        _record_rear_ray(int(p[0]), float(p[1]), direct_proj, oblique_proj, valid_rear_angles, min_mm, max_mm)
     return direct_proj, oblique_proj, 31 - len(valid_rear_angles)
 
 
@@ -252,9 +252,9 @@ def _cluster_oblique_rear(oblique_proj: list):
     return cluster if len(cluster) >= 3 else raw
 
 
-def analyze_rear_wall(scan_pts) -> dict:
+def analyze_rear_wall(scan_pts, min_mm: float = 140.0, max_mm: float = 550.0) -> dict:
     """Measure LDS turret-to-rear distance when rear edge is flush to a wall (using oblique rays when blind)."""
-    direct_proj, oblique_proj, blind_rear_count = _collect_rear_rays(scan_pts)
+    direct_proj, oblique_proj, blind_rear_count = _collect_rear_rays(scan_pts, min_mm, max_mm)
     if len(direct_proj) >= 3:
         arr, method = np.asarray(direct_proj, dtype=np.float64), "direct"
     elif len(oblique_proj) >= 3:

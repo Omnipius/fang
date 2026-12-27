@@ -1652,3 +1652,53 @@ test('Wave S UI fixes: stale poll keeps clean stats, pollPending re-poll, previe
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
   assert.match(css, /\.item label\{[^}]*overflow-wrap:anywhere/);
 });
+
+test('Wave T UI fixes: withBusy re-enable & focus restore, runApiRetry pollPending/timer recovery, calib 409 resync, banner flicker guard, room toggle planOverlaySeq', async () => {
+  let statePolls = 0;
+  let calibGets = 0;
+  let calibStatus = 409;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/calibration/step')) return { ok: false, status: calibStatus, json: async () => ({ error: 'Busy cal' }) };
+    if (url.includes('api/calibration')) { calibGets++; return { ok: true, status: 200, json: async () => ({ active: false, draft: {}, saved: {} }) }; }
+    if (url.includes('api/floors')) return { ok: false, status: 500, json: async () => ({ error: 'fl down' }) };
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url.includes('api/state')) { statePolls++; return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) }; }
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  // 1. withBusy re-enables unmanaged buttons (#btn_api_retry, #btn_clear_err) and restores focus if dropped to body
+  let retryFocused = false;
+  getEl('btn_api_retry').focus = () => { retryFocused = true; };
+  doc.activeElement = getEl('btn_api_retry');
+  await sandbox.withBusy('btn_api_retry', async () => { doc.activeElement = doc.body; });
+  assert.equal(getEl('btn_api_retry').disabled, false);
+  assert.equal(retryFocused, true);
+  await sandbox.withBusy('btn_clear_err', async () => {});
+  assert.equal(getEl('btn_clear_err').disabled, false);
+  // 2. runApiRetry clears stranded pollPending and reschedules timer on failure
+  vm.runInContext(`metaLoaded = true; zonesLoaded = true; floorsLoaded = false; startupLoadError = 'err'; pollPending = true; pollTimer = null;`, sandbox);
+  await sandbox.runApiRetry();
+  assert.equal(vm.runInContext('pollPending', sandbox), false);
+  assert.equal(vm.runInContext('pollInFlight', sandbox), false);
+  assert.ok(vm.runInContext('pollTimer', sandbox) !== null);
+  clearTimeout(vm.runInContext('pollTimer', sandbox));
+  // 3. apiRequest does NOT hide #api_banner while startupLoadError is non-empty
+  vm.runInContext(`startupLoadError = 'Startup fail';`, sandbox);
+  getEl('api_banner').hidden = false;
+  await sandbox.apiRequest('api/state', null, 'GET');
+  assert.equal(getEl('api_banner').hidden, false);
+  // 4. runCalibAction triggers poll() + refreshCalib({preserveStatus:true}) on HTTP 409 without wiping ERROR text
+  const p0 = statePolls, c0 = calibGets;
+  await sandbox.runCalibStep('spin');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(statePolls > p0);
+  assert.ok(calibGets > c0);
+  assert.match(getEl('calib_status').innerText, /Busy cal/);
+  // 5. toggleRoomSelection & toggleAllRooms bump planOverlaySeq
+  const seq0 = vm.runInContext('planOverlaySeq', sandbox);
+  sandbox.toggleRoomSelection('r1');
+  assert.equal(vm.runInContext('planOverlaySeq', sandbox), seq0 + 1);
+  sandbox.toggleAllRooms(true);
+  assert.equal(vm.runInContext('planOverlaySeq', sandbox), seq0 + 2);
+});

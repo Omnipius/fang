@@ -210,10 +210,26 @@ def _mission_is_active(mission) -> bool:
     return (mission.get_status() or {}).get("state") in ("running", "paused", "recharging", "stopping")
 
 
+def _is_str_list(raw) -> bool:
+    return isinstance(raw, list) and all(isinstance(z, str) for z in raw)
+
+
+def _parse_zone_ids(data: dict, default_val=None, reject_empty: bool = False):
+    raw = data.get("zone_ids")
+    if raw is None:
+        return default_val, None
+    if not _is_str_list(raw):
+        return None, "zone_ids must be a list of room ID strings"
+    return (None, "Select at least one room to clean") if (reject_empty and not raw) else (raw, None)
+
+
 async def _h_preview(mgr, mission, request):
     data = await _read_json_dict(request)
+    zone_ids, err = _parse_zone_ids(data, default_val=[])
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
-        res = await run_bg(_compute_preview, mgr, data.get("zone_ids") or [])
+        res = await run_bg(_compute_preview, mgr, zone_ids)
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
     if not _mission_is_active(mission):
@@ -223,8 +239,11 @@ async def _h_preview(mgr, mission, request):
 
 async def _h_simulate(mgr, mission, request):
     data = await _read_json_dict(request)
+    zone_ids, err = _parse_zone_ids(data, default_val=[])
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
-        res = await run_bg(_compute_simulation, mgr, data.get("zone_ids") or [])
+        res = await run_bg(_compute_simulation, mgr, zone_ids)
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
     if not _mission_is_active(mission):
@@ -242,10 +261,12 @@ async def _h_clean_remap(mission, zone_ids, data: dict):
 
 
 async def _h_clean(mgr, mission, request):
+    if getattr(getattr(mgr, "calibrator", None), "active", False) is True:
+        return web.json_response({"success": False, "message": "Stop hardware calibration before cleaning"}, status=409)
     data = await _read_json_dict(request)
-    zone_ids = data.get("zone_ids")
-    if zone_ids is not None and (not isinstance(zone_ids, list) or not zone_ids):
-        return web.json_response({"success": False, "message": "Select at least one room to clean"}, status=400)
+    zone_ids, err = _parse_zone_ids(data, default_val=None, reject_empty=True)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     if getattr(mgr, "stack_mode", "") == "remap":
         return await _h_clean_remap(mission, zone_ids, data)
     res = await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True)))

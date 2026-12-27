@@ -215,6 +215,7 @@ class Nav2Manager(MappingManagerMixin):
                 self._spawn_nav_proc()
 
     def ensure_started(self, timeout_s: float = 45.0) -> dict:
+        if getattr(getattr(self, "calibrator", None), "active", False) is True: return {"success": False, "message": "Stop hardware calibration before starting Nav2"}
         if self._hot_nav_ready(timeout_s):
             return {"success": True, "message": "Nav2 stack active"}
         stop_if_mapping(self)

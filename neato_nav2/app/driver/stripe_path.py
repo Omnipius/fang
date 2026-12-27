@@ -188,7 +188,9 @@ class StripePathMixin:
             hits.append((hx, hy))
 
     def _non_wall_scan_hits(self, rx: float, ry: float, rth: float) -> list:
-        smap, wall_ignore_m = self._load_static_map(), (0.18 if self.motion_profile == "edge" else 0.16)
+        hw = self._robot_half_w()
+        wall_ignore_m = min(0.18, max(0.08, hw + 0.012)) if self.motion_profile == "edge" else min(0.16, max(0.08, hw - 0.008))
+        smap = self._load_static_map()
         lx_off, ly_off = self._laser_offset()
         ca_s, sa_s = math.cos(rth), math.sin(rth)
         tx_s, ty_s = rx + ca_s * lx_off - sa_s * ly_off, ry + sa_s * lx_off + ca_s * ly_off
@@ -236,7 +238,9 @@ class StripePathMixin:
         return (best_sample, d2_min) if d2_min <= corridor_r2 else None
 
     def _robot_half_w(self) -> float:
-        return float((getattr(self, "kinematics", None) or {}).get("d_half_w", 0.1680))
+        from chassis_geom import chassis_radius_m, normalize_chassis_shape
+        kin = getattr(self, "kinematics", None) or {}
+        return chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_half_w", 0.1680))
 
     def _wall_side_sign(self) -> int:
         from chassis_geom import wall_side_sign

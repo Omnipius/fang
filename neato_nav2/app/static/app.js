@@ -387,7 +387,7 @@ async function apiRequest(url, body = null, method = 'POST') {
     err.status = resp.status;
     throw err;
   }
-  setApiBanner('');
+  if (!startupLoadError) setApiBanner('');
   return data || {};
 }
 function handleCallApiError(url, e) {
@@ -413,17 +413,24 @@ async function callApi(url, body = null, method = 'POST') {
     return handleCallApiError(url, e);
   }
 }
+function restoreBusyBtnFocus(btn, hadFocus) {
+  if (!btn || !hadFocus || btn.disabled) return;
+  const ae = document.activeElement;
+  if (!ae || ae === document.body) btn.focus?.();
+}
 async function withBusy(btnId, fn) {
   const btn = document.getElementById(btnId);
   if (busyIds.has(btnId)) return null;
+  const hadFocus = !!btn && document.activeElement === btn;
   busyIds.add(btnId);
   if (btn) { btn.disabled = true; btn.classList?.add('busy'); }
   try {
     return await fn();
   } finally {
     busyIds.delete(btnId);
-    if (btn) btn.classList?.remove('busy');
+    if (btn) { btn.classList?.remove('busy'); btn.disabled = false; }
     syncButtonStates();
+    restoreBusyBtnFocus(btn, hadFocus);
   }
 }
 
@@ -1322,6 +1329,7 @@ function handleDividerClick(wx, wy) {
   draw();
 }
 function toggleRoomSelection(zid) {
+  planOverlaySeq++;
   if (selectedRooms.has(zid)) selectedRooms.delete(zid);
   else selectedRooms.add(zid);
   renderLists(); syncButtonStates(); draw();
@@ -1542,6 +1550,7 @@ function syncSelectAllBox() {
   sa.parentElement?.classList?.toggle('disabled', total === 0);
 }
 function toggleAllRooms(checked) {
+  planOverlaySeq++;
   selectedRooms.clear();
   if (checked) (zones.cleaning_zones || []).forEach(z => selectedRooms.add(z.id));
   renderLists(); syncButtonStates(); draw();
@@ -2336,13 +2345,15 @@ function scheduleCalibPoll(active) {
   if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
   if (active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
 }
-function renderCalibData(c) {
+function renderCalibData(c, opts = {}) {
   const d = c.draft || {}, stEl = document.getElementById('calib_status');
   hasCalibDraft = Object.keys(d).length > 0;
   activeCalibFlag = !!c.active;
   setCalibStepTexts(d);
-  const [txt, col] = formatCalibStatus(c);
-  stEl.innerText = txt; stEl.style.color = col;
+  if (!opts.preserveStatus) {
+    const [txt, col] = formatCalibStatus(c);
+    stEl.innerText = txt; stEl.style.color = col;
+  }
   const eff = c.preview || c.saved || {};
   const us = document.getElementById('calib_user_summary');
   if (us) us.innerText = formatCalibUserSummary(eff);
@@ -2353,9 +2364,9 @@ function renderCalibData(c) {
   setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasCalibDraft);
   scheduleCalibPoll(c.active);
 }
-async function refreshCalib() {
+async function refreshCalib(opts = {}) {
   try {
-    renderCalibData(await apiRequest('api/calibration', null, 'GET'));
+    renderCalibData(await apiRequest('api/calibration', null, 'GET'), opts);
   } catch (e) {
     const stEl = document.getElementById('calib_status');
     if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = 'var(--calib-err)'; }
@@ -2368,6 +2379,10 @@ function setCalibStatusText(msg, isErr = false) {
   stEl.innerText = msg;
   stEl.style.color = isErr ? 'var(--calib-err)' : 'var(--calib-ok)';
 }
+function handleCalibActionError(e) {
+  setCalibStatusText(`ERROR: ${e.message || e}`, true);
+  if (e?.status === 409) { void poll(); void refreshCalib({ preserveStatus: true }); }
+}
 async function runCalibAction(btnId, url, body = {}, okMsg = '') {
   await withBusy(btnId, async () => {
     try {
@@ -2379,7 +2394,7 @@ async function runCalibAction(btnId, url, body = {}, okMsg = '') {
       if (okMsg) setCalibStatusText(okMsg);
       await refreshCalib();
     } catch (e) {
-      setCalibStatusText(`ERROR: ${e.message || e}`, true);
+      handleCalibActionError(e);
     }
   });
 }
@@ -2462,8 +2477,11 @@ async function runApiRetry() {
     await ensureStartupLoaded();
   } finally {
     pollInFlight = false;
+    pollPending = false;
   }
-  if (!startupLoadError) { setApiBanner(''); void poll(); }
+  if (!startupLoadError) { setApiBanner(''); void poll(); return; }
+  setApiBanner(startupLoadError);
+  scheduleNextPoll();
 }
 async function retryApiStartup() {
   if (floorSwitchInFlight || pollInFlight) { setFoot('Refresh already in progress...'); return; }

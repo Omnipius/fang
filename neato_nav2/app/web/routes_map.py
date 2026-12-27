@@ -302,6 +302,8 @@ def _invalid_zone_ids(zone_ids) -> bool:
 def _quiet_remap_body_err(mission, data: dict):
     if not isinstance(data, dict):
         return "Request body must be a JSON object"
+    if getattr(mission, "_starting", False) is True:
+        return "Cannot start quiet remap while mission is starting"
     ms_state = (mission.get_status() or {}).get("state")
     return f"Cannot start quiet remap while mission is {ms_state}" if ms_state in ("running", "recharging", "stopping", "paused") else None
 

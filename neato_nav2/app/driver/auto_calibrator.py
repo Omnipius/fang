@@ -16,7 +16,7 @@ from driver.auto_calibrator_helpers import (
     assign_validated_kin,
     back_off_for_spin,
     back_off_front_wall,
-    back_off_rear_wall,
+    back_off_rear_wall, spin_room_min_m,
     bumper_dict_to_bits,
     compute_odom_scale,
     copy_spin_fields,
@@ -302,7 +302,7 @@ class AutoCalibrator:
         self._set_state("spin", "Running 13-step 360-deg spin kinematics solve")
         ranges, (r_lo, r_hi) = list(getattr(driver, "last_ranges", []) or []), self._lds_bounds(driver)
         arc_min_fn = lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi)
-        if arc_min_fn(ranges, 0, 359) < 0.30 and not back_off_for_spin(driver, ranges, arc_min_fn):
+        if arc_min_fn(ranges, 0, 359) < spin_room_min_m(driver, base) and not back_off_for_spin(driver, ranges, arc_min_fn, base):
             return {}
         return self._collect_and_solve_spin(driver, base)
 
@@ -341,7 +341,7 @@ class AutoCalibrator:
             driver._wait_fresh_scan(timeout=1.5)
         try:
             r_lo, r_hi = self._lds_bounds(driver)
-            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi), bumper_dict_to_bits(b))
+            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi), bumper_dict_to_bits(b), min_mm=r_lo * 1000.0)
             cand["turret_to_front_m"] = round(float(fw["turret_to_front_mm"]) / 1000.0, 4)
             cand["d_front_x"] = round(cand["turret_to_front_m"] + float(cand["laser_x_offset"]), 4)
             _log(driver, f"Phase 2 front wall: turret_to_front={cand['turret_to_front_m']:.4f}m d_front_x={cand['d_front_x']:.4f}m")
@@ -355,7 +355,7 @@ class AutoCalibrator:
         b = getattr(driver, "bumpers", None) or {}
         if front_bumper_hit(b):
             self._record_front_touch(driver, b, cand)
-        back_off_front_wall(driver, self._aborted(driver), lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, *self._lds_bounds(driver)))
+        back_off_front_wall(driver, self._aborted(driver), lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, *self._lds_bounds(driver)), cand)
 
     def _cal_right_wall(self, driver, world_yaw: float, cand: dict):
         params = side_wall_params(str(cand.get("wall_sensor", "right")).strip().lower())
@@ -375,7 +375,7 @@ class AutoCalibrator:
             driver._wait_fresh_scan(timeout=1.5)
         try:
             r_lo, r_hi = self._lds_bounds(driver)
-            bw = analyze_rear_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi))
+            bw = analyze_rear_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi), min_mm=r_lo * 1000.0)
             cand["turret_to_rear_m"] = round(float(bw["turret_to_rear_mm"]) / 1000.0, 4)
             cand["d_rear_r"] = round(cand["turret_to_rear_m"] - float(cand["laser_x_offset"]), 4)
             _log(driver, f"Phase 2 rear wall ({bw.get('method')}): turret_to_rear={cand['turret_to_rear_m']:.4f}m d_rear_r={cand['d_rear_r']:.4f}m")
@@ -391,7 +391,7 @@ class AutoCalibrator:
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
         self._measure_rear_wall_if_touched(driver, mv, cand)
-        back_off_rear_wall(driver, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi))
+        back_off_rear_wall(driver, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi), cand)
 
     def _phase2_wall_dims(self, driver, cand: dict) -> dict:
         self._set_state("walls", "Calibrating front, right IR, and rear chassis offsets")
