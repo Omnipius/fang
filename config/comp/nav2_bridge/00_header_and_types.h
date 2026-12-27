@@ -155,6 +155,7 @@ inline int fast_cycles_since_analog = 0;
 inline bool pending_motor_update = false;
 inline bool pending_stop_wheels = false;
 inline bool pending_side_brush_disable = false;
+inline bool raw_clean_motor_active = false;
 inline bool in_uart_rx_chain = false;
 inline void run_auto_scheduler(esphome::uart::UARTComponent *uart);
 inline void run_passive_scheduler(esphome::uart::UARTComponent *uart);

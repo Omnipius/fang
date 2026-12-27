@@ -58,7 +58,7 @@ class TestWaveAqBackendFixes(unittest.TestCase):
         self.assertEqual(rp.get_model_preset("generic_rect")["kinematics"]["blind_sectors_deg"], [])
         self.assertEqual(rp.get_model_preset("custom")["kinematics"]["blind_sectors_deg"], [])
         with tempfile.TemporaryDirectory() as td, \
-             patch.object(rp, "save_kinematics", side_effect=lambda d: dict(d)):
+             patch.object(rp, "save_kinematics", side_effect=lambda d, **_kw: dict(d)):
             rp.apply_preset_kinematics("generic_round", data_dir=td)
             act = rp.get_active_robot(data_dir=td)
             self.assertEqual(act["tuning"]["lane_spacing_m"], 0.14)
@@ -102,9 +102,11 @@ class TestWaveAqBackendFixes(unittest.TestCase):
         bm.last_ranges = [1.0] * 360
         bm._laser_offset = lambda: (0.0, 0.0)
         seen = {}
-        bm._front_sector_tight_hits = lambda _r, _lx, _ly, _hw, eff: (seen.setdefault("eff", eff), False)[1]
+        bm._front_sector_tight_hits = lambda _r, _lx, _ly, _hw, eff: (seen.setdefault("front", eff), False)[1]
+        bm._rear_sector_tight_hits = lambda _r, _lx, _ly, _hw, eff: (seen.setdefault("rear", eff), False)[1]
         bm._front_corner_tight(thresh_m=None, turn_rad=0.0)
-        self.assertGreater(seen["eff"], 0.47)
+        self.assertLess(seen["front"], 0.35)
+        self.assertGreater(seen["rear"], 0.47)
 
     def test_h2_v7_mqtt_suction_validation_and_persist(self):
         logger = MagicMock()
@@ -128,7 +130,7 @@ class TestWaveAqBackendFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              patch.dict("os.environ", {"NEATO_DATA_DIR": td}), \
              patch.object(rr.web, "json_response", create=True, side_effect=lambda payload, status=200: SimpleNamespace(status=status, payload=payload)), \
-             patch.object(rp, "save_kinematics", side_effect=lambda d: dict(d)):
+             patch.object(rp, "save_kinematics", side_effect=lambda d, **_kw: dict(d)):
             async def _run():
                 await rr._h_robots_create(mgr, _FakeReq({"name": "R2", "model": "generic_round", "host": "10.0.0.8", "default_floor": "upstairs"}))
                 # H5: activating nonexistent robot returns 404 WITHOUT stopping stack
@@ -152,7 +154,7 @@ class TestWaveAqBackendFixes(unittest.TestCase):
                     r_fail = await rr._h_robots_activate(mgr, None, cal, _FakeReq({"switch_floor": True}, {"id": "r2"}))
                 self.assertEqual(r_fail.status, 409)
                 self.assertEqual(rp.get_active_robot(data_dir=td)["id"], "default")
-                self.assertEqual(cal.draft, {})
+                self.assertEqual(cal.draft, {"fw": 0.1})
                 self.assertFalse(mgr.standby_fuel_live)
                 self.assertIsNone(mgr.last_known_fuel_pct)
 

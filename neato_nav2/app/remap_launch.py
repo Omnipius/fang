@@ -2,7 +2,12 @@
 # Copyright (c) 2026 Omnipius
 """ROS 2 launch description for parallel Chamfer-locked 2 cm remapping."""
 
+import os
 import sys
+
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
 
 from nav2_launch import build_nav2_launch_description
 from web.paths import app_script_path

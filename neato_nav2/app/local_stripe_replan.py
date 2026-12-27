@@ -286,9 +286,10 @@ def _build_blocked_roi(map_pgm: str, live_env_pgm: str, meta: dict, aff_pts: lis
     return build_local_roi_masks(map_pgm, live_env_pgm, meta, aff_pts, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, wall_clearance_m=wall_clearance_m, kin=kin)
 
 
-def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, zid: str, zname: str, tracker, kin, wall_clearance_m: float):
+def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, zid: str, zname: str, tracker, kin, wall_clearance_m):
     from chassis_geom import chassis_half_w_m
-    eff_wall = max(float(wall_clearance_m), chassis_half_w_m(kin or {}) + 0.03)
+    hw = chassis_half_w_m(kin or {})
+    eff_wall = (hw + 0.032) if wall_clearance_m is None else max(float(wall_clearance_m), hw + 0.010)
     zroi, added_dil = _zone_added_roi(map_pgm, live_env_pgm, zone_poly, meta, eff_wall)
     affected_idxs = _affected_run_idxs(rem_runs, zroi, added_dil)
     if not affected_idxs:
@@ -425,7 +426,7 @@ def patch_stripes_local(
     tracker=None,
     blocked: bool = True,
     kin: dict = None,
-    wall_clearance_m: float = 0.20,
+    wall_clearance_m: float = None,
 ):
     """Patch only affected stripe runs (blocked) or insert short local stripes (opened)."""
     rem = list(stripes[idx:]) if stripes else []

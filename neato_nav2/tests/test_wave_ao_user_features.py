@@ -97,7 +97,7 @@ class TestWaveAoRobotProfiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             kp = str(pathlib.Path(td) / "kinematics.json")
             with patch.object(rp, "load_kinematics", return_value=dict(rp.DEFAULT_KINEMATICS)), \
-                 patch.object(rp, "save_kinematics", side_effect=lambda d: dict(d)):
+                 patch.object(rp, "save_kinematics", side_effect=lambda d, **_kw: dict(d)):
                 saved = rp.apply_manual_kinematics({"chassis_shape": "rect", "wheel_base_m": 0.26, "d_front_x": 0.17, "d_rear_r": 0.19, "laser_x_offset": -0.05}, data_dir=td)
                 self.assertEqual(saved["chassis_shape"], "rect")
                 self.assertAlmostEqual(saved["wheel_base_m"], 0.26)
@@ -125,8 +125,8 @@ class TestWaveAoRobotRoutes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              patch.dict("os.environ", {"NEATO_DATA_DIR": td}), \
              patch.object(rr.web, "json_response", create=True, side_effect=lambda payload, status=200: SimpleNamespace(status=status, payload=payload)), \
-             patch.object(rp, "save_kinematics", side_effect=lambda d: dict(d)), \
-             patch.object(rp, "load_kinematics", return_value=dict(rp.DEFAULT_KINEMATICS)):
+             patch.object(rp, "save_kinematics", side_effect=lambda d, **_kw: dict(d)), \
+             patch.object(rp, "load_kinematics", side_effect=lambda **_kw: dict(rp.DEFAULT_KINEMATICS)):
             async def _run():
                 r_list = await rr._h_robots_list(mgr, _FakeReq())
                 self.assertEqual(r_list.status, 200)

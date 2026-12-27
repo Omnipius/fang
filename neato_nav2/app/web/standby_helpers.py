@@ -73,10 +73,12 @@ def _effective_standby_target(mgr) -> tuple:
 
 def _standby_sw_overridden(mgr) -> tuple:
     from web.config import BRIDGE_SWITCH
-    from robot_profiles_helpers import active_target_override
+    from robot_profiles_helpers import active_target_override, is_non_default_active_robot
     _h, _p, ov_sw = active_target_override(mgr)
     if ov_sw is None:
         return BRIDGE_SWITCH, False
+    if ov_sw == "" and BRIDGE_SWITCH == "" and is_non_default_active_robot():
+        return "", True
     return ov_sw, (ov_sw != BRIDGE_SWITCH)
 
 

@@ -259,23 +259,31 @@ def _tcp_recharge_reading(runner, parse_float, valid_fuel):
     return raw_fuel, charger_ma, chg_s
 
 
+def _ha_recharge_ent(ha_entity_for, domain: str, suffix: str, env_key: str, sw: str, ov: bool) -> str:
+    from web.standby_helpers import _lookup_standby_ent
+    return _lookup_standby_ent(ha_entity_for, domain, suffix, "" if ov else env_key, sw, ov)
+
+
 def _ha_recharge_reading(runner, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button):
-    from web.standby_helpers import charging_entity_override_key, fuel_entity_override_key
-    ha_press_button(ha_entity_for("button", "update_status", "NEATO_ENTITY_UPDATE_BUTTON"))
+    from web.standby_helpers import _standby_sw_overridden, charging_entity_override_key, fuel_entity_override_key
+    sw, ov = _standby_sw_overridden(getattr(runner, "mgr", None))
+    ha_press_button(_ha_recharge_ent(ha_entity_for, "button", "update_status", "NEATO_ENTITY_UPDATE_BUTTON", sw, ov))
     if any(runner.cancel_ev.wait(timeout=1.0) for _ in range(3)):
         return None
-    raw_fuel = valid_fuel(parse_float(ha_get_state(ha_entity_for("sensor", "fuel_percent", fuel_entity_override_key()))))
+    raw_fuel = valid_fuel(parse_float(ha_get_state(_ha_recharge_ent(ha_entity_for, "sensor", "fuel_percent", fuel_entity_override_key(), sw, ov))))
     if raw_fuel is None:
         return None
-    charger_ma = parse_float(ha_get_state(ha_entity_for("sensor", "charger_mah", "NEATO_ENTITY_CHARGER_MA_SENSOR")))
-    chg_s = norm_state(ha_get_state(ha_entity_for("binary_sensor", "charging_active", charging_entity_override_key())))
+    charger_ma = parse_float(ha_get_state(_ha_recharge_ent(ha_entity_for, "sensor", "charger_mah", "NEATO_ENTITY_CHARGER_MA_SENSOR", sw, ov)))
+    chg_s = norm_state(ha_get_state(_ha_recharge_ent(ha_entity_for, "binary_sensor", "charging_active", charging_entity_override_key(), sw, ov)))
     return raw_fuel, charger_ma, chg_s
 
 
-def _has_ha_fuel_target(os_mod) -> bool:
-    from web.config import BRIDGE_SWITCH
-    from web.standby_helpers import fuel_entity_override_key
-    return bool(BRIDGE_SWITCH or str(os_mod.environ.get(fuel_entity_override_key()) or "").strip())
+def _has_ha_fuel_target(mgr, os_mod) -> bool:
+    from web.standby_helpers import _standby_sw_overridden, fuel_entity_override_key
+    sw, ov = _standby_sw_overridden(mgr)
+    if ov:
+        return bool(sw)
+    return bool(sw or str(os_mod.environ.get(fuel_entity_override_key()) or "").strip())
 
 
 def _should_poll_tcp(runner, os_mod) -> bool:
@@ -284,7 +292,7 @@ def _should_poll_tcp(runner, os_mod) -> bool:
         return False
     if not str(os_mod.environ.get("SUPERVISOR_TOKEN") or "").strip():
         return True
-    return not _has_ha_fuel_target(os_mod)
+    return not _has_ha_fuel_target(mgr, os_mod)
 
 
 def poll_recharge_reading(runner, os_mod, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button):

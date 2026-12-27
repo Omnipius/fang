@@ -5,6 +5,7 @@ source /opt/ros/jazzy/setup.bash
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export PYTHONUNBUFFERED=1
+export PYTHONPATH="/app${PYTHONPATH:+:$PYTHONPATH}"
 
 export NEATO_DATA_DIR="${NEATO_DATA_DIR:-/data}"
 export NEATO_HA_MIRROR_DIR="${NEATO_HA_MIRROR_DIR-/homeassistant/neato_nav2}"

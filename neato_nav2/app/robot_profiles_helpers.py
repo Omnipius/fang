@@ -211,3 +211,32 @@ def active_target_override(mgr=None, data_dir: str = None) -> tuple:
     if synced is not None:
         return synced
     return _profile_target(data_dir) if has_robots_file(data_dir) else (None, None, None)
+
+
+def is_non_default_active_robot(data_dir: str = None) -> bool:
+    if not has_robots_file(data_dir):
+        return False
+    try:
+        from robot_profiles import get_active_robot
+        return str(get_active_robot(data_dir).get("id") or "default") != "default"
+    except Exception:
+        return False
+
+
+def require_model_id(model, presets: dict) -> str:
+    raw = "" if model is None else str(model).strip().lower()
+    if not raw:
+        return "neato_d3_d7"
+    if raw not in presets:
+        raise ValueError(f"Unknown vacuum model preset '{raw}'")
+    return raw
+
+
+def load_kin_for_dir(load_fn, data_dir: str = None) -> dict:
+    return load_fn() if data_dir is None else load_fn(path=os.path.join(data_dir, "kinematics.json"))
+
+
+def save_kin_for_dir(save_fn, kin: dict, data_dir: str = None) -> dict:
+    if data_dir is None:
+        return save_fn(kin)
+    return save_fn(kin, path=os.path.join(data_dir, "kinematics.json"), mirror_path="")

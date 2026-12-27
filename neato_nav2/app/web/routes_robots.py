@@ -294,9 +294,10 @@ def _activate_robot_locked(mgr, mission, calibrator, rid: str, switch_floor: boo
         prev = get_active_robot()
         _stop_stack_if_running(mgr)
         robot = activate_robot(rid)
-        _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=True)
+        _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=False)
         if switch_floor:
             _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot)
+        _sync_calibrator_target(calibrator, robot, clear_draft=True)
         return robot
     finally:
         _MAPPING_OP_LOCK.release()
@@ -336,18 +337,25 @@ async def _h_tuning_get(_mgr, request):
     })
 
 
+def _run_tuning_op_locked(mgr, rid: str, fn, arg) -> dict:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        raise RuntimeError("Another mapping or robot operation is in progress")
+    try:
+        tuning = fn(rid, arg)
+        if is_active_robot_id(rid):
+            _forward_suction_preset(mgr, (tuning or {}).get("suction_preset"))
+        return tuning
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
 def _update_tuning_and_sync(mgr, rid: str, body: dict) -> dict:
-    tuning = update_robot_tuning(rid, body)
-    if is_active_robot_id(rid):
-        _forward_suction_preset(mgr, (tuning or {}).get("suction_preset"))
-    return tuning
+    return _run_tuning_op_locked(mgr, rid, update_robot_tuning, body)
 
 
 def _reset_tuning_and_sync(mgr, rid: str, key) -> dict:
-    tuning = reset_robot_tuning(rid, key)
-    if is_active_robot_id(rid):
-        _forward_suction_preset(mgr, (tuning or {}).get("suction_preset"))
-    return tuning
+    return _run_tuning_op_locked(mgr, rid, reset_robot_tuning, key)
 
 
 async def _h_tuning_update(mgr, request):
@@ -391,9 +399,11 @@ def _calib_manual_locked(mgr, mission, calibrator, body: dict) -> dict:
 
 
 def _calib_preset_locked(mgr, mission, calibrator, model: str) -> tuple:
-    mid, saved = _run_calib_write_locked(mgr, mission, calibrator, apply_preset_kinematics, model, clear_draft=True)
-    _forward_suction_preset(mgr, (get_active_robot().get("tuning") or {}).get("suction_preset"))
-    return mid, saved
+    def _do():
+        mid, saved = apply_preset_kinematics(model)
+        _forward_suction_preset(mgr, (get_active_robot().get("tuning") or {}).get("suction_preset"))
+        return mid, saved
+    return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True)
 
 
 async def _h_calib_manual(mgr, mission, calibrator, request):

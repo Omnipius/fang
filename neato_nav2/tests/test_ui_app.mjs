@@ -3277,3 +3277,79 @@ test('Wave AQ: v39 UI/UX fixes (switchRobot map refresh, pose race, int tuning, 
   await sandbox.startAutoCalAll();
   assert.equal(vm.runInContext('activeCalibFlag', sandbox), true);
 });
+
+test('Wave AR: v40 UI/UX fixes (autoCal polling/cancel, switchRobot reload check, tuning pin/disable, pose hint, error fallback)', async () => {
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /\.tuning-row>label\{min-height:44px;display:flex;align-items:center\}/);
+
+  let autoStatusActive = true;
+  let autoStopCalled = false;
+  let failFloors = false;
+  const reqs = [];
+  const { sandbox, getEl } = loadAppSandbox(async (url, opts) => {
+    reqs.push({ url, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+    if (url === 'api/calibration/auto_start') return { ok: true, status: 200, json: async () => ({ success: true, status: { message: 'Auto running' } }) };
+    if (url === 'api/calibration/auto_status') return { ok: true, status: 200, json: async () => ({ active: autoStatusActive, message: autoStatusActive ? 'Spinning...' : 'Done' }) };
+    if (url === 'api/calibration/auto_stop') { autoStopCalled = true; return { ok: true, status: 200, json: async () => ({ success: true, active: false }) }; }
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => ({ active: false, saved: { chassis_shape: 'd_shape' }, draft: {} }) };
+    if (url === 'api/meta') return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0], chassis_shape: 'd_shape' }) };
+    if (url === 'api/floors') return failFloors ? { ok: false, status: 500, json: async () => ({ message: 'boom' }) } : { ok: true, status: 200, json: async () => ({ active_floor: 'main', floors: [{ id: 'main', name: 'Main' }] }) };
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url === 'api/robots') return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'B1', model: 'generic_round', host: '10.0.0.1', port: 9100, default_floor: 'main', tuning: { stop_dist_mm: 2 } }, { id: 'r2', name: 'B2', model: 'generic_rect', host: '10.0.0.2', port: 9100, default_floor: 'main', tuning: {} }], models: [{ id: 'generic_round', label: 'Round' }], tuning_schema: [{ key: 'stop_dist_mm', label: 'Stop Buffer', group: 'driving', type: 'int', unit: 'mm', min: 0, max: 5, step: 1, default: 2 }] }) };
+    if (url === 'api/robots/r2/activate') return { ok: true, status: 200, json: async () => ({ success: true, active_robot: 'r2', robot: { id: 'r2', name: 'B2', default_floor: 'main' }, robots: [{ id: 'default', name: 'B1' }, { id: 'r2', name: 'B2', default_floor: 'main' }], models: [], tuning_schema: [] }) };
+    if (url.endsWith('/tuning')) return { ok: true, status: 200, json: async () => ({ success: true, tuning: { stop_dist_mm: 2 }, model_defaults: { stop_dist_mm: 2 }, tuning_schema: [{ key: 'stop_dist_mm', label: 'Stop Buffer', group: 'driving', type: 'int', unit: 'mm', min: 0, max: 5, step: 1, default: 2 }] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+
+  // U1: autoCalActive polls auto_status, cancels via auto_stop, and clears on active:false
+  getEl('calib_modal').open = true;
+  await sandbox.startAutoCalAll();
+  assert.equal(vm.runInContext('autoCalActive', sandbox), true);
+  await sandbox.refreshCalib();
+  assert.equal(getEl('cal_auto_msg').innerText, 'Spinning...');
+  autoStatusActive = false;
+  await sandbox.refreshCalib();
+  assert.equal(vm.runInContext('autoCalActive', sandbox), false);
+  await sandbox.startAutoCalAll();
+  await sandbox.cancelCalib();
+  assert.equal(autoStopCalled, true);
+
+  // U2: failed reload after activate keeps floorReloadDirty = true
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; robotsData = { active_robot: 'default', robots: [{ id: 'default', name: 'B1' }, { id: 'r2', name: 'B2' }], models: [], tuning_schema: [] };`, sandbox);
+  failFloors = true;
+  await sandbox.switchRobot('r2');
+  assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
+  failFloors = false;
+
+  // U4 + U6/U7: rst.id, syncTuningButtons, tuningRobotId pinned, Escape close listener bumps epoch
+  await sandbox.openTuningModal();
+  const rstBtn = getEl('tn_rst_stop_dist_mm');
+  assert.ok(rstBtn);
+  sandbox.syncTuningButtons(true);
+  assert.equal(getEl('btn_tuning_save').disabled, true);
+  assert.equal(rstBtn.disabled, true);
+  sandbox.syncTuningButtons(false);
+  assert.equal(getEl('btn_tuning_save').disabled, false);
+  const tEp0 = vm.runInContext('tuningModalEpoch', sandbox);
+  getEl('tuning_modal').open = false;
+  sandbox.bindControlInputs();
+  await getEl('tuning_modal')._emit('close', {});
+  assert.ok(vm.runInContext('tuningModalEpoch', sandbox) > tEp0);
+
+  // U5 + U8: pose hint order and resetPointerState restores SET_POSE_HINT
+  sandbox.setMode('set_pose');
+  vm.runInContext(`poseDraft = { x: 1, y: 2, yaw: 0, pointerId: 1, phase: 'drag', dragged: true };`, sandbox);
+  sandbox.resetPointerState();
+  assert.match(getEl('foot').innerText, /place robot/i);
+  const dEp = vm.runInContext('drawEpoch', sandbox);
+  sandbox.applyPoseDraftResult(1.25, 2.5, 0, { success: true }, dEp);
+  assert.equal(vm.runInContext('mode', sandbox), 'select');
+  assert.match(getEl('foot').innerText, /Pose updated to \(1\.25, 2\.50/);
+
+  // U10: res.error fallback in silentToast modal handlers
+  vm.runInContext(`robotModalEpoch = 3;`, sandbox);
+  sandbox.applyRobotSaveRes({ success: false, error: 'Bad host' }, 'r2', 3);
+  assert.equal(getEl('robot_dlg_status').innerText, 'Bad host');
+  sandbox.applyAutoCalRes({ success: false, error: 'Auto err' });
+  assert.equal(getEl('cal_auto_msg').innerText, 'Auto err');
+});

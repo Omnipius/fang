@@ -228,6 +228,7 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
   input[type=number]{min-height:44px}
   .inline-opt{min-height:44px}
   .item>label,.item.selectable>.row-lbl{min-height:44px;display:flex;align-items:center}
+  .tuning-row>label{min-height:44px;display:flex;align-items:center}
   .menu-pop>summary{min-height:44px;display:inline-flex;align-items:center;padding:8px 12px}
   details.sec>summary,.sec-mini>summary,.legend-sec>summary,.legend-diag>summary,.adv-box>summary{min-height:44px;display:flex;align-items:center}
   .lchip.ltoggle{min-height:44px;display:inline-flex;align-items:center}

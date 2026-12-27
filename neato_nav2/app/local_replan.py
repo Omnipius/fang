@@ -130,13 +130,13 @@ def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_
     free = (static_free | live_cleared) & (~live_added)
     solid_obs, small_obs = _split_solid_and_small_obs(~free, (static_free & disp_occ) & (~live_cleared), res)
     free_solid = (~solid_obs) & (~keepout_sub)
-    eff_wall = max(float(wall_clearance_m), float(d_half_w) + 0.03)
+    eff_wall = max(float(wall_clearance_m), float(d_half_w) + 0.010)
     safe_walls = _disk_erosion(free_solid, max(1, int(round(eff_wall / res))))
-    wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
+    wall_offset_m = max(d_half_w + 0.005, float(edge_clearance_m or 0.0))
     edge_erode = _disk_erosion if chassis_shape == "round" else _box_erosion
     edge_safe_walls = edge_erode(free_solid, max(1, int(math.floor((wall_offset_m / res) - 0.5))))
     has_small = bool(np.any(small_obs))
-    leg_blocked = _disk_dilation(small_obs, max(1.0, max(float(leg_clearance_m), d_half_w + 0.025) / res)) if has_small else np.zeros_like(free, dtype=bool)
+    leg_blocked = _disk_dilation(small_obs, max(1.0, max(float(leg_clearance_m), d_half_w + 0.005) / res)) if has_small else np.zeros_like(free, dtype=bool)
     tight_blocked = _disk_dilation(small_obs, max(1.0, (d_half_w + 0.015) / res)) if has_small else np.zeros_like(free, dtype=bool)
     return {
         "free": free, "live_added": live_added, "live_cleared": live_cleared,
@@ -344,15 +344,14 @@ def _build_ring_patch_from_roi(ring: list, ei: int, pose_xy: tuple, roi: dict, z
 
 def patch_edge_ring_local(
     ring: list, ei: int, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str,
-    keepout_pgm: str = None, display_pgm: str = None, zid: str = "", zname: str = "",
-    phase: str = "edge", kin: dict = None, scan_ahead: int = 35, max_ring_len: int = None,
+    keepout_pgm: str = None, display_pgm: str = None, zid: str = "", zname: str = "", phase: str = "edge",
+    kin: dict = None, scan_ahead: int = 35, max_ring_len: int = None,
+    wall_clearance_m: float = None, edge_clearance_m: float = None, leg_clearance_m: float = None,
 ):
     """Patch only the blocked arc [a_idx..b_idx] of an edge or furniture loop inside a local ROI."""
-    if not ring_patch_ready(ring, ei):
-        return None
-    roi = build_local_roi_masks(map_pgm, live_env_pgm, meta, _ring_lookahead_pts(ring, ei, scan_ahead, pose_xy), keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, kin=kin)
-    if roi is None or not np.any(roi["live_added"]):
-        return None
+    if not ring_patch_ready(ring, ei): return None
+    roi = build_local_roi_masks(map_pgm, live_env_pgm, meta, _ring_lookahead_pts(ring, ei, scan_ahead, pose_xy), keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=1.25, wall_clearance_m=wall_clearance_m, edge_clearance_m=edge_clearance_m, leg_clearance_m=leg_clearance_m, kin=kin)
+    if roi is None or not np.any(roi["live_added"]): return None
     res_p = _build_ring_patch_from_roi(ring, ei, pose_xy, roi, zid, zname, phase, scan_ahead)
     return None if res_p is None else format_ring_patch_result(ring, ei, res_p, max_ring_len, _ring_len_ok)
 
@@ -419,15 +418,14 @@ def _patch_ring_spans(cur: list, roi_all: dict, added_dil: np.ndarray, patch_fn)
     return None if _first_blocked_in_ring(cur, min_i, roi_all, added_dil) is not None else cur
 
 
-def _patch_one_ring_multi_span(ring: list, pose_xy: tuple, zone_poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, phase, kin):
-    if not ring:
-        return list(ring)
+def _patch_one_ring_multi_span(ring: list, pose_xy: tuple, zone_poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, phase, kin, clrs: tuple = (None, None, None)):
+    if not ring: return list(ring)
     cur = list(ring)
-    roi_all = build_local_roi_masks(map_pgm, live_env_pgm, meta, _ring_xy_pts(cur), keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=0.5, kin=kin)
-    if roi_all is None or not np.any(roi_all["live_added"]):
-        return cur
+    wc, ec, lc = clrs
+    roi_all = build_local_roi_masks(map_pgm, live_env_pgm, meta, _ring_xy_pts(cur), keepout_pgm=keepout_pgm, display_pgm=display_pgm, zone_poly=zone_poly, pad_m=0.5, wall_clearance_m=wc, edge_clearance_m=ec, leg_clearance_m=lc, kin=kin)
+    if roi_all is None or not np.any(roi_all["live_added"]): return cur
     added_dil = _disk_dilation(roi_all["live_added"], max(1.0, 0.14 / roi_all["res"]))
-    patch_fn = lambda c, ei: patch_edge_ring_local(c, ei, _ring_anchor_xy(c, ei, pose_xy), zone_poly, meta, map_pgm, live_env_pgm, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zid=zid, zname=zname, phase=phase, kin=kin)
+    patch_fn = lambda c, ei: patch_edge_ring_local(c, ei, _ring_anchor_xy(c, ei, pose_xy), zone_poly, meta, map_pgm, live_env_pgm, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zid=zid, zname=zname, phase=phase, kin=kin, wall_clearance_m=wc, edge_clearance_m=ec, leg_clearance_m=lc)
     return _patch_ring_spans(cur, roi_all, added_dil, patch_fn)
 
 
@@ -454,12 +452,11 @@ def _zone_diff_eligible(counts) -> bool:
     return n_added > 0 and n_cleared < area_cells_for_m2(0.06, res, min_cells=12) and (n_added + n_cleared) <= 0.20 * max(1, n_zone)
 
 
-def _patch_zone_stripes(zp: dict, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin):
+def _patch_zone_stripes(zp: dict, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin, clrs: tuple = (None, None, None)):
     stripes = zp.get("stripe_waypoints") or []
-    if not stripes:
-        return []
+    if not stripes: return []
     from local_stripe_replan import patch_stripes_local
-    st_res = patch_stripes_local(stripes, 0, pose_xy, poly, float(zp.get("sweep_angle_deg", 0.0)), lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zid=zid, zname=zname, blocked=True, kin=kin)
+    st_res = patch_stripes_local(stripes, 0, pose_xy, poly, float(zp.get("sweep_angle_deg", 0.0)), lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm=keepout_pgm, display_pgm=display_pgm, zid=zid, zname=zname, blocked=True, kin=kin, wall_clearance_m=clrs[0])
     return None if st_res is None else st_res[0]
 
 
@@ -475,25 +472,23 @@ def _zone_patch_eligible(zp: dict, map_pgm: str, live_env_pgm: str, meta: dict) 
     return has_wps and _zone_diff_eligible(_zone_diff_counts(map_pgm, live_env_pgm, zp.get("polygon") or [], meta))
 
 
-def _patch_zone_parts(zp: dict, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin):
+def _patch_zone_parts(zp: dict, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin, clrs: tuple = (None, None, None)):
     base_args = (pose_xy, poly, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname)
-    new_edge = _patch_one_ring_multi_span(zp.get("edge_waypoints") or [], *base_args, "edge", kin)
-    if new_edge is None:
-        return None
-    new_floops = _patch_floops_list(zp.get("furniture_edge_waypoints"), (*base_args, "furniture", kin))
-    if new_floops is None:
-        return None
-    new_stripes = _patch_zone_stripes(zp, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin)
+    new_edge = _patch_one_ring_multi_span(zp.get("edge_waypoints") or [], *base_args, "edge", kin, clrs)
+    if new_edge is None: return None
+    new_floops = _patch_floops_list(zp.get("furniture_edge_waypoints"), (*base_args, "furniture", kin, clrs))
+    if new_floops is None: return None
+    new_stripes = _patch_zone_stripes(zp, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin, clrs)
     return None if new_stripes is None else (new_edge, new_floops, new_stripes)
 
 
 def patch_zone_plan_local(
     zp: dict, pose_xy: tuple, meta: dict, map_pgm: str, live_env_pgm: str,
     keepout_pgm: str = None, display_pgm: str = None, lane_spacing_m: float = 0.25, kin: dict = None,
+    wall_clearance_m: float = None, edge_clearance_m: float = None, leg_clearance_m: float = None,
 ):
     """Surgically patch an existing zone plan for localized added obstacles without full plan_coverage."""
-    if not _zone_patch_eligible(zp, map_pgm, live_env_pgm, meta):
-        return None
+    if not _zone_patch_eligible(zp, map_pgm, live_env_pgm, meta): return None
     poly, zid, zname = zp.get("polygon") or [], zp.get("zone_id", ""), zp.get("zone_name", "")
-    parts = _patch_zone_parts(zp, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin)
+    parts = _patch_zone_parts(zp, pose_xy, poly, lane_spacing_m, meta, map_pgm, live_env_pgm, keepout_pgm, display_pgm, zid, zname, kin, (wall_clearance_m, edge_clearance_m, leg_clearance_m))
     return None if parts is None else _assemble_patched_zp(zp, parts[0], parts[1], parts[2], zid)

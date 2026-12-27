@@ -101,7 +101,10 @@ def _runner_kin(runner) -> dict:
     return load_kinematics() or {}
 
 
-def _runner_wall_clearance_m(kin: dict) -> float:
+def _runner_wall_clearance_m(kin: dict, runner=None) -> float:
+    kw = getattr(runner, "_active_plan_kwargs", None) if runner is not None else None
+    if isinstance(kw, dict) and kw.get("wall_clearance_m") is not None:
+        return max(0.10, float(kw["wall_clearance_m"]))
     from chassis_geom import chassis_half_w_m
     return max(0.10, chassis_half_w_m(kin) + 0.032)
 
@@ -136,6 +139,7 @@ def try_local_edge_replan(runner, rs: dict, ring: list, ei: int, z_idx: int, zon
         ring, ei, pose_xy, zone_poly, _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"],
         keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
         zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="edge", kin=kin, max_ring_len=max_ring_len,
+        **_runner_clearance_kwargs(runner),
     )
     if res is None:
         return None
@@ -187,7 +191,7 @@ def try_local_fl_replan(runner, rs: dict, fl: list, w_idx: int, fl_idx: int, z_i
         return False
     zp = rs["zone_plans"][z_idx]
     ap, kin = _ap(), _runner_kin(runner)
-    res = patch_edge_ring_local(fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"], keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"], zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="furniture", kin=kin)
+    res = patch_edge_ring_local(fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"], keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"], zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="furniture", kin=kin, **_runner_clearance_kwargs(runner))
     if res is None:
         return False
     _apply_local_fl_patch(runner, rs, zp, fl, w_idx, fl_idx, z_idx, res[0], active_floops)
@@ -225,7 +229,7 @@ def try_local_stripe_replan(runner, rs: dict, ctx: dict, stripes: list, z_idx: i
     """Locally clip/bridge blocked stripe runs or insert short opened-floor stripes; returns new_rem or None."""
     zp, ap, kin = rs["zone_plans"][z_idx], _ap(), _runner_kin(runner)
     zid, zname = zp.get("zone_id", ""), zp.get("zone_name", "")
-    wc = _runner_wall_clearance_m(kin)
+    wc = _runner_wall_clearance_m(kin, runner)
     res = patch_stripes_local(
         stripes, ctx["idx"], pose_xy, zone_poly,
         float(zp.get("sweep_angle_deg", 0.0)), _runner_lane_spacing(runner),

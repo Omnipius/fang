@@ -18,7 +18,13 @@ _POSE_WRITE_LOCK = threading.Lock()
 def build_launch_env() -> dict:
     """Build subprocess env merging os.environ with active robot profile overrides."""
     from robot_profiles import active_robot_env
-    return {**os.environ, **active_robot_env()}
+    env = {**os.environ, **active_robot_env()}
+    app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pp = env.get("PYTHONPATH", "")
+    parts = [p for p in pp.split(os.pathsep) if p]
+    if app_dir not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([app_dir, *parts])
+    return env
 
 
 def empty_diag_snapshot(latest_status: dict) -> dict:

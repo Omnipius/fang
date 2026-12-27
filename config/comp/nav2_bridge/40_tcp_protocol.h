@@ -162,6 +162,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
               write_uart_line(uart, "SetMotor SideBrushDisable");
             }
           }
+        } else {
+          pending_side_brush_disable = false;
         }
         cap_side_brush = sb_en;
         side_brush_host_disabled = !sb_en;
@@ -563,6 +565,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     motors_active = false;
     wheels_moving = false;
     pending_side_brush_disable = false;
+    raw_clean_motor_active = false;
     rear_clear_until_ms = 0;
     clear_aux_wheel_cmds();
   } else if (starts_with(line, "SetMotor")) {
@@ -573,11 +576,17 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       clear_aux_wheel_cmds();
     }
     bool has_any_clean_on = has_active_clean_motor_cmd(line);
+    bool no_desired_clean = (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0);
+    if (has_any_clean_on) {
+      raw_clean_motor_active = true;
+    } else if (has_clean_motor_off_cmd(line) && no_desired_clean) {
+      raw_clean_motor_active = false;
+    }
     bool is_wheel_stop = has_wheel_cmd && !wheel_nz && !has_any_clean_on;
     bool activates = wheel_nz || has_any_clean_on;
     if (is_wheel_stop) {
       wheels_moving = false;
-      if (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0) {
+      if (!raw_clean_motor_active && no_desired_clean) {
         motors_active = false;
       }
     } else if (activates) {

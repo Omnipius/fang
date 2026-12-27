@@ -250,3 +250,10 @@ def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_or
         return joined, True
     apply_origin_fn(meta, joined)
     return None, True
+
+
+def step_origin_standalone_flow(meta: dict, s: str, apply_origin_fn):
+    if "]" not in s:
+        return s, True
+    apply_origin_fn(meta, s)
+    return None, True

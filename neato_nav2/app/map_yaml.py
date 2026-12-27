@@ -147,7 +147,7 @@ def _is_origin_header(line: str, base_indent: str = "") -> bool:
     if not _is_top_level_kv(line, base_indent):
         return False
     kv = _split_yaml_kv(line[len(base_indent):])
-    return kv is not None and _unquote_key(kv[0]) == "origin" and not _strip_yaml_comment(kv[1])
+    return kv is not None and _unquote_key(kv[0]) == "origin" and not _strip_yaml_props(_strip_yaml_comment(kv[1]))
 
 
 def _origin_flow_prefix(line: str, base_indent: str = ""):
@@ -161,6 +161,16 @@ def _append_seq_item(seq: list, s: str):
     return (seq + [val], True) if val is not None else (None, True)
 
 
+def _step_origin_list(meta: dict, seq: list, s: str):
+    if not seq and s.startswith("["):
+        from map_yaml_scalars import step_origin_standalone_flow
+        return step_origin_standalone_flow(meta, s, _apply_origin_value)
+    if _is_seq_item_line(s):
+        return _append_seq_item(seq, s)
+    _commit_origin_seq(meta, seq)
+    return None, False
+
+
 def _step_origin_seq(meta: dict, seq, line: str):
     if isinstance(seq, str):
         from map_yaml_scalars import step_origin_flow
@@ -168,10 +178,7 @@ def _step_origin_seq(meta: dict, seq, line: str):
     s = line.strip()
     if not s or s.startswith("#"):
         return seq, True
-    if _is_seq_item_line(s):
-        return _append_seq_item(seq, s)
-    _commit_origin_seq(meta, seq)
-    return None, False
+    return _step_origin_list(meta, seq, s)
 
 
 def _validate_thresh_pair(meta: dict) -> None:
