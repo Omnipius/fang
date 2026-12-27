@@ -301,6 +301,11 @@ def calibrated_tilt_deg(driver) -> float:
     return max(abs(pitch), abs(roll))
 
 
+def has_motion_transport(driver) -> bool:
+    be = getattr(driver, "backend", None)
+    return bool(getattr(driver, "sock", None) is not None or (be is not None and getattr(be, "uses_nav2_controller", False)))
+
+
 def stop_wheels_for_guard(driver) -> None:
     be = getattr(driver, "backend", None)
     if be is not None and getattr(be, "uses_nav2_controller", False):

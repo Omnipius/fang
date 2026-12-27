@@ -14,6 +14,7 @@ let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPoin
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
+let planOverlaySeq = 0, activeMissionStatsShown = false;
 let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map(), zoneOpsInFlight = new Set();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
@@ -473,11 +474,13 @@ function syncMissionButtons(msState) {
   syncNavControlButtons(flags);
   syncCleanButtons(flags);
 }
+function isMissionBusyForCalib(ms) {
+  return ms === 'running' || ms === 'recharging' || ms === 'paused' || ms === 'stopping';
+}
 function isCalibBlocked(engaged) {
-  const ms = st.mission?.state;
   return activeCalibFlag || engaged || isMappingStackMode(st.stack_mode) ||
     (!!st.nav_state && st.nav_state !== 'standby') ||
-    ms === 'running' || ms === 'recharging' || !!st.docking_active;
+    isMissionBusyForCalib(st.mission?.state) || !!st.docking_active;
 }
 function syncFloorDeleteButton() {
   const btn = document.getElementById('btn_floor_del');
@@ -636,8 +639,9 @@ function makeFloorOption(fl, activeId) {
 function isMissingFloorsErr(e) {
   return e?.status === 404;
 }
-function handleLoadFloorsError(e) {
+function handleLoadFloorsError(e, quiet = false) {
   if (isMissingFloorsErr(e)) { floorsLoaded = true; return true; }
+  if (quiet) return false;
   const msg = e.message || e;
   if (!floorsLoaded) { startupLoadError = `Startup load error: ${msg}`; setApiBanner(startupLoadError); return false; }
   setFoot(`Floor list refresh failed: ${msg}`);
@@ -655,7 +659,7 @@ function applyFloorsResponse(sel, res) {
 function floorLoadStale(mySeq, myEp) {
   return mySeq !== floorsLoadSeq || myEp !== pollEpoch;
 }
-async function loadFloors() {
+async function loadFloors(opts = {}) {
   const sel = document.getElementById('floor_select');
   if (!sel) { floorsLoaded = true; return true; }
   const mySeq = ++floorsLoadSeq, myEp = pollEpoch;
@@ -665,7 +669,7 @@ async function loadFloors() {
     applyFloorsResponse(sel, res);
     return true;
   } catch (e) {
-    return floorLoadStale(mySeq, myEp) ? false : handleLoadFloorsError(e);
+    return floorLoadStale(mySeq, myEp) ? false : handleLoadFloorsError(e, !!opts.quiet);
   }
 }
 function syncFloorSelectVal() {
@@ -684,7 +688,7 @@ function clearStFloorOverlays() {
   if (st.mission) st.mission.actual_path = [];
 }
 function resetFloorUiState() {
-  pollEpoch++;
+  pollEpoch++; planOverlaySeq++;
   mapLoadSeq++; cleanedLoadSeq++; metaLoadSeq++; zonesLoadSeq++; floorsLoadSeq++;
   lastLiveEnvVer = -1;
   clearStFloorOverlays();
@@ -721,7 +725,8 @@ async function reloadActivatedFloor(floorId, res) {
   }
 }
 async function rollbackFloorSelect() {
-  if (!(await loadFloors())) syncFloorSelectVal();
+  await loadFloors({ quiet: true });
+  syncFloorSelectVal();
 }
 async function switchFloor(floorId) {
   if (!floorId || floorSwitchInFlight) { syncFloorSelectVal(); return; }
@@ -978,11 +983,16 @@ async function syncActiveFloorFromPoll() {
   if (afl) lastActiveFloor = afl;
   return null;
 }
-function applyPolledUiState(m, s) {
+function syncRunningPreviewState(m) {
   if (m.state === 'running') {
     if (simPath) clearPreviewStats();
-    manualPreview = false; simPath = null;
+    preview = null; manualPreview = false; simPath = null;
+    return;
   }
+  if (!isMissionBusyForCalib(m.state) && activeMissionStatsShown && !simPath) clearPreviewStats();
+}
+function applyPolledUiState(m, s) {
+  syncRunningPreviewState(m);
   if (shouldAdoptServerPreview(m)) preview = st.preview;
   syncCleanedFromState(m);
   updateTargetPose(pickDisplayPose(s));
@@ -1328,10 +1338,12 @@ function handleSelectRoomClick(wx, wy) {
 }
 
 function clearPreviewStats() {
+  activeMissionStatsShown = false;
   const ps = document.getElementById('preview_stats');
   if (ps) ps.innerText = '';
 }
 function clearPlanOverlays() {
+  planOverlaySeq++;
   preview = null; simPath = null; manualPreview = false;
   clearPreviewStats();
 }
@@ -1445,9 +1457,14 @@ function applyPreviewResponse(res) {
   setFoot('Route preview updated on map.');
   draw();
 }
+function isPlanOverlayStale(mySeq, myEp) {
+  return mySeq !== planOverlaySeq || myEp !== pollEpoch || st.mission?.state === 'running';
+}
 async function previewClean() {
+  const mySeq = ++planOverlaySeq, myEp = pollEpoch;
   await withBusy('btn_preview', async () => {
-    applyPreviewResponse(await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) }));
+    const res = await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) });
+    if (!isPlanOverlayStale(mySeq, myEp)) applyPreviewResponse(res);
   });
 }
 function formatSimSummary(sm) {
@@ -1473,13 +1490,17 @@ function applySimResponse(res) {
   draw();
 }
 async function simClean() {
+  const mySeq = ++planOverlaySeq, myEp = pollEpoch;
   await withBusy('btn_sim', async () => {
-    applySimResponse(await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) }));
+    const res = await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) });
+    if (!isPlanOverlayStale(mySeq, myEp)) applySimResponse(res);
   });
 }
 function applyCleanDispatchSuccess(res) {
+  planOverlaySeq++;
   preview = null; manualPreview = false; simPath = null;
   if (res.stats?.waypoint_count != null) {
+    activeMissionStatsShown = true;
     document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
     return;
   }
@@ -2420,9 +2441,15 @@ function bindControlInputs() {
   bindMenuDismiss();
   document.addEventListener?.('keydown', handleKeydown);
 }
+async function retryApiStartup() {
+  if (floorSwitchInFlight || pollInFlight) return;
+  setApiBanner('');
+  await ensureStartupLoaded();
+  void poll();
+}
 function bindUiEvents() {
   const clicks = [
-    ['btn_api_retry', async () => { setApiBanner(''); await ensureStartupLoaded(); void poll(); }],
+    ['btn_api_retry', retryApiStartup],
     ['btn_toast_close', hideToast],
     ['btn_clear_err', () => withBusy('btn_clear_err', () => callApi('api/error/clear'))],
     ['m_select', () => setMode('select')], ['m_nav', () => setMode('nav')],

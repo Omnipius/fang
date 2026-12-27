@@ -225,7 +225,7 @@ class BumperSensorsMixin:
         rear_cx = min(0.0, -(float(self.kinematics.get("d_rear_r", 0.1836)) - d_half_w))
         if abs(float(turn_rad)) > 0.05:
             return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad), corner_r=corner_r)
-        eff_thresh = max(0.245, math.hypot(d_front_x, d_half_w) + 0.020) if thresh_m is None else thresh_m
+        eff_thresh = max(0.10, math.hypot(d_front_x, d_half_w) + 0.020) if thresh_m is None else thresh_m
         return self._front_sector_tight_hits(ranges, lx_off, ly_off, d_half_w, eff_thresh)
 
     def _ray_hits_rotation_arc(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, corner_r: float = 0.018) -> bool:
@@ -300,12 +300,14 @@ class BumperSensorsMixin:
 
     def _turret_front_m(self) -> float:
         kin = getattr(self, "kinematics", None) or {}
-        return float(kin.get("turret_to_front_m", 0.2454))
+        if "turret_to_front_m" in kin:
+            return float(kin["turret_to_front_m"])
+        return max(0.05, float(kin.get("d_front_x", 0.1525)) - float(kin.get("laser_x_offset", -0.0929)))
 
     def _pick_turn_room_cmd(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
         if not recent_rear and sector_min.get(180, 0.0) > self._rear_escape_min_m(0.27):
             return "D-corner tight before escape rotation -> backing 55mm first", "#MOVE -55 60"
-        if not bumped_front and sector_min.get(0, 0.0) >= self._turret_front_m() + 0.075:
+        if not bumped_front and sector_min.get(0, 0.0) >= self._turret_front_m() + 0.110:
             return "D-corner tight before escape rotation -> pulling forward 90mm first", "#MOVE 90 70"
         return None, None
 

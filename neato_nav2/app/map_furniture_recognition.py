@@ -436,8 +436,16 @@ def _mirror_outlines_if_available(data: list) -> None:
     if not ha_mirror_root_available()[0]:
         return
     hd = _ha_floor_mirror_dir()
-    if hd and os.path.isdir(hd):
-        _write_outlines_atomic(os.path.join(hd, "furniture_outlines.json"), data)
+    if hd:
+        _persist_mirror_outline_dir(hd, data)
+
+
+def _persist_mirror_outline_dir(d: str, outlines: list) -> None:
+    try:
+        os.makedirs(d, exist_ok=True)
+        persist_outline_dir(d, outlines, os, save_furniture_outlines)
+    except OSError:
+        pass
 
 
 def save_furniture_outlines(outlines: list, path: str = None) -> None:
@@ -449,8 +457,12 @@ def save_furniture_outlines(outlines: list, path: str = None) -> None:
 
 
 def persist_furniture_outlines(outlines: list, dirs) -> None:
-    for d in dirs:
-        persist_outline_dir(d, outlines, os, save_furniture_outlines)
+    dir_list = list(dirs)
+    if not dir_list:
+        return
+    persist_outline_dir(dir_list[0], outlines, os, save_furniture_outlines)
+    for d in dir_list[1:]:
+        _persist_mirror_outline_dir(d, outlines)
 
 
 def load_furniture_outlines(paths=None) -> list:

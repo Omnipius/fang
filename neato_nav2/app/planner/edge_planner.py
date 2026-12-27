@@ -37,6 +37,7 @@ def _pose_clr(x: float, y: float, yaw: float, ctx: dict) -> float:
         x, y, yaw, ctx["obs_dist_m"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"],
         ctx["d_front_x"], ctx["d_half_w"], ctx["d_rear_r"],
         chassis_shape=ctx.get("chassis_shape", "d_shape"), chassis_radius_m=ctx.get("chassis_radius_m"),
+        corner_r=float(ctx.get("corner_r", 0.018)),
     )
 
 
@@ -45,6 +46,7 @@ def _rot_clr(x: float, y: float, ya: float, yb: float, ctx: dict) -> float:
         x, y, ya, yb, ctx["obs_dist_m"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"],
         ctx["d_front_x"], ctx["d_half_w"], ctx["d_rear_r"],
         chassis_shape=ctx.get("chassis_shape", "d_shape"), chassis_radius_m=ctx.get("chassis_radius_m"),
+        corner_r=float(ctx.get("corner_r", 0.018)),
     )
 
 
@@ -237,6 +239,7 @@ def _expand_kinematic_edge_waypoints(
         "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
         "d_front_x": float(kin.get("d_front_x", NEATO_FRONT_X)), "d_half_w": float(kin.get("d_half_w", NEATO_HALF_W)), "d_rear_r": float(kin.get("d_rear_r", NEATO_REAR_R)),
         "chassis_shape": str(kin.get("chassis_shape", "d_shape")), "chassis_radius_m": kin.get("chassis_radius_m"),
+        "corner_r": float(kin.get("corner_r", 0.018)),
         "wall_sensor": str(kin.get("wall_sensor", "right")),
     }
     closed = closed_ring_flag(raw_wps)

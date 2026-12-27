@@ -15,7 +15,7 @@ from driver.localization_helpers import (
     build_chamfer_aux_dict, calibrated_tilt_deg, can_spin_relocalize, chamfer_deskew_kwargs, clamped_tier1_pose,
     drift_update_skipped, env_pose_stats_tuple, eval_terrain_hazard, format_guard_accepted_log,
     guard_active_base, guard_can_allow_rec, guard_env_ready, guard_env_skip_or_run,
-    guard_scan_too_fast, is_drift_or_pending, is_stationary_vel, is_stopped_odom,
+    guard_scan_too_fast, has_motion_transport, is_drift_or_pending, is_stationary_vel, is_stopped_odom,
     is_tier2_large_step, live_env_mode_for, mapping_feed_vel, odom_kw_dict,
     rear_impact_metrics_ok, rear_impact_ok, recent_bumper_mask_if_fresh,
     reloc_missing_map_reason, reloc_rejected_payload, scan_odom_valid, stationary_skip_due,
@@ -170,12 +170,12 @@ class LocalizationMixin:
 
     def _need_stop_before_scan(self, force_rescan: bool, is_tap: bool) -> bool:
         stopped = is_stopped_odom(getattr(self, "esp_mode", 0), getattr(self, "vx", 0.0), getattr(self, "vth", 0.0))
-        return getattr(self, "sock", None) is not None and (not stopped or (force_rescan and not is_tap))
+        return has_motion_transport(self) and (not stopped or (force_rescan and not is_tap))
 
     def _prepare_stationary_scan(self, label: str, wait_timeout: float, force_rescan: bool):
         is_tap = getattr(self, "lds_source", "") == "tap"
         if self._need_stop_before_scan(force_rescan, is_tap):
-            self._send_line("#STOP_WHEELS")
+            stop_wheels_for_guard(self)
             self._wait_wheels_settled()
         eff_wait, self._last_wait_scan_fresh = (min(float(wait_timeout), 1.8) if is_tap else float(wait_timeout)), True
         self._wait_fresh_scan(timeout=eff_wait)

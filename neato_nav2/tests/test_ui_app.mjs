@@ -1518,3 +1518,67 @@ test('Wave Q UI fixes: drawbar focus capture/restore, non-stealing focus, previe
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.lchip\.ltoggle\{min-height:44px/);
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.adv-box>summary\{min-height:44px/);
 });
+
+test('Wave R UI fixes: running preview clear, retry guard, quiet rollback, calib paused/stopping, stale preview/sim drop, mission stats clear, mobile labels/dlg wrap', async () => {
+  let holdPreview = null;
+  let floorStatus = 404;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/preview_coverage')) {
+      return new Promise((resolve) => { holdPreview = () => resolve({ ok: true, status: 200, json: async () => ({ success: true, segments: [[0, 0, 'stripe']] }) }); });
+    }
+    if (url.includes('api/floors')) {
+      return { ok: false, status: floorStatus, json: async () => ({ error: 'floor fail' }) };
+    }
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. applyPolledUiState clears stale preview on transition into running even when server preview absent
+  vm.runInContext(`preview = { segments: [[0,0,'stripe']] }; manualPreview = true; st = {};`, sandbox);
+  sandbox.applyPolledUiState({ state: 'running' }, { engaged: true });
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  assert.equal(vm.runInContext('manualPreview', sandbox), false);
+  // 2. applyCleanDispatchSuccess sets activeMissionStatsShown and idle transition clears #preview_stats
+  sandbox.applyCleanDispatchSuccess({ stats: { waypoint_count: 9 } });
+  assert.equal(getEl('preview_stats').innerText, 'Cleaning 9 waypoints');
+  sandbox.applyPolledUiState({ state: 'idle' }, { engaged: false });
+  assert.equal(getEl('preview_stats').innerText, '');
+  // 3. isCalibBlocked blocks paused and stopping mission states
+  vm.runInContext(`st = { stack_mode: 'standby', nav_state: 'standby', mission: { state: 'paused' } };`, sandbox);
+  assert.equal(sandbox.isCalibBlocked(false), true);
+  vm.runInContext(`st = { stack_mode: 'standby', nav_state: 'standby', mission: { state: 'stopping' } };`, sandbox);
+  assert.equal(sandbox.isCalibBlocked(false), true);
+  // 4. rollbackFloorSelect suppresses toast/foot overwrite and resets #floor_select on 404 and 500
+  vm.runInContext(`activeFloorId = 'f1'; floorsLoaded = true;`, sandbox);
+  getEl('floor_select').value = 'f2';
+  getEl('foot').innerText = 'Original switch error';
+  getEl('toast_box').hidden = true;
+  floorStatus = 404;
+  await sandbox.rollbackFloorSelect();
+  assert.equal(getEl('floor_select').value, 'f1');
+  getEl('floor_select').value = 'f2';
+  floorStatus = 500;
+  await sandbox.rollbackFloorSelect();
+  assert.equal(getEl('floor_select').value, 'f1');
+  assert.equal(getEl('foot').innerText, 'Original switch error');
+  assert.equal(getEl('toast_box').hidden, true);
+  // 5. retryApiStartup is blocked during floorSwitchInFlight
+  vm.runInContext(`floorSwitchInFlight = true;`, sandbox);
+  getEl('api_banner').hidden = false;
+  await sandbox.retryApiStartup();
+  assert.equal(getEl('api_banner').hidden, false);
+  vm.runInContext(`floorSwitchInFlight = false;`, sandbox);
+  // 6. previewClean drops stale response if clearPlanOverlays / dispatch happened mid-flight
+  vm.runInContext(`st = { mission: { state: 'idle' } }; preview = null;`, sandbox);
+  const pProm = sandbox.previewClean();
+  sandbox.clearPlanOverlays();
+  holdPreview();
+  await pProm;
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  // 7. styles.css ensures mobile 44px row labels and wrapped modal headers/footers
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /\.dlg-head\{[^}]*gap:8px/);
+  assert.match(css, /\.step-foot\{[^}]*flex-wrap:wrap;gap:6px/);
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.item>label,\.item\.selectable>\.row-lbl\{min-height:44px/);
+});

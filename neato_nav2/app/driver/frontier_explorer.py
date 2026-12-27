@@ -47,10 +47,10 @@ def _log(driver, msg: str):
         safe_explore_log(driver, msg)
 
 
-def _arc_min_range(ranges: list, lo_deg: int, hi_deg: int, lds_min_m: float = 0.16) -> float:
+def _arc_min_range(ranges: list, lo_deg: int, hi_deg: int, lds_min_m: float = 0.16, lds_max_m: float = 5.05) -> float:
     if not ranges or len(ranges) < 360:
         return 0.0
-    return valid_arc_min(ranges, lo_deg, hi_deg, lds_min_m=lds_min_m)
+    return valid_arc_min(ranges, lo_deg, hi_deg, lds_min_m=lds_min_m, lds_max_m=lds_max_m)
 
 
 def _send_explore_teardown_cmds(drv):
@@ -150,9 +150,12 @@ class FrontierExplorer:
         return raw, np.zeros_like(raw, dtype=bool), res, ox, oy
 
     def _safe_backoff(self):
+        kin = getattr(self.driver, "kinematics", None) or {}
+        t_rear = max(0.02, float(kin.get("d_rear_r", 0.1836)) + float(kin.get("laser_x_offset", -0.0929)))
         lds_min_m = float(getattr(self.driver, "lds_min_range_m", 0.16))
-        rear_min = _arc_min_range(getattr(self.driver, "last_ranges", []), 155, 205, lds_min_m=lds_min_m)
-        if rear_min >= 0.28:
+        lds_max_m = float(getattr(self.driver, "lds_max_range_m", 5.05))
+        rear_min = _arc_min_range(getattr(self.driver, "last_ranges", []), 155, 205, lds_min_m=lds_min_m, lds_max_m=lds_max_m)
+        if rear_min >= max(0.20, t_rear + 0.11):
             self.driver.execute_move_primitive(-0.08, 0.08, stop_on_obstacle=False)
 
     def _reconnect_allowed(self) -> bool:

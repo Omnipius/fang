@@ -221,11 +221,20 @@ def _send_stop_wheels_safe(drv) -> None:
         pass
 
 
+def _stop_nav2_wheels_safe(drv) -> None:
+    try:
+        drv.backend.stop_wheels()
+    except Exception:
+        pass
+
+
 def stop_driver_motion(drv) -> None:
     cancel_ev = getattr(drv, "goal_cancel_ev", None)
     if cancel_ev is not None:
         cancel_ev.set()
-    if getattr(drv, "sock", None) is not None and hasattr(drv, "_send_line"):
+    if getattr(getattr(drv, "backend", None), "uses_nav2_controller", False):
+        _stop_nav2_wheels_safe(drv)
+    elif getattr(drv, "sock", None) is not None and hasattr(drv, "_send_line"):
         _send_stop_wheels_safe(drv)
 
 

@@ -18,7 +18,7 @@ _DEFAULT_ESP_CAPS = {
 
 _ROS2_CAPS = {
     "gen": 0, "proto": 0, "tap": False, "accel": False,
-    "analog": False, "wall": False, "side_brush": True, "roam": False,
+    "analog": False, "wall": False, "side_brush": False, "roam": False,
 }
 
 
@@ -236,10 +236,12 @@ class StandardRos2Backend(RobotBackend):
         return self._set_flag_tool("brush_on", on, "Brush")
 
     def set_side_brush(self, on: bool) -> tuple[bool, str]:
+        if on and not getattr(self.driver, "side_brush_enabled", False):
+            return True, "Side brush disabled in config"
         return self._set_flag_tool("side_brush_on", on, "Side brush")
 
     def capabilities(self) -> dict:
-        return dict(_ROS2_CAPS)
+        return {**_ROS2_CAPS, "side_brush": bool(getattr(self.driver, "side_brush_enabled", False))}
 
     def ingest_external_odom(self, msg) -> None:
         """Unpack external ROS 2 Odometry message into driver telemetry state."""

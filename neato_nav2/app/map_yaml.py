@@ -5,6 +5,7 @@
 import json
 import math
 import os
+import re
 
 import numpy as np
 
@@ -118,7 +119,7 @@ def _strip_yaml_comment(raw_val: str) -> str:
     if raw_val[:1] in ('"', "'"):
         end = _find_quoted_end(raw_val, raw_val[0])
         return raw_val[: end + 1] if end > 0 else raw_val.strip()
-    return raw_val.split("#", 1)[0].strip()
+    return re.split(r"(?:^|\s)#", raw_val, maxsplit=1)[0].strip()
 
 
 def _invoke_yaml_handler(handler, meta: dict, raw_val: str) -> None:

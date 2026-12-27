@@ -175,10 +175,13 @@ class StripeRejoinMixin:
         gr, gc = cls._smap_rc(smap, gx, gy)
         return float(dmap[gr, gc]) if (0 <= gr < h and 0 <= gc < w) else 0.18
 
+    @staticmethod
+    def _signed_wall_d0(d0: float, wall_sign: int) -> float:
+        return -d0 if wall_sign > 0 else d0
+
     @classmethod
     def _edge_end_offset_pt(cls, ctx: dict, d0: float, wall_sign: int = -1):
-        s_d0 = -d0 if wall_sign > 0 else d0
-        if s_d0 < -0.05:
+        if wall_sign != 0 and cls._signed_wall_d0(d0, wall_sign) < -0.05:
             return None
         smap = ctx["smap"]
         dmap, free, h, w = smap["dist_map"], smap["free"], smap["h"], smap["w"]
@@ -189,9 +192,11 @@ class StripeRejoinMixin:
         g_dist = cls._goal_wall_dist(dmap, smap, ctx["gx"], ctx["gy"], h, w)
         return None if float(dmap[er, ec]) < (g_dist - 0.02) else (end_x, end_y)
 
-    @staticmethod
-    def _edge_arc_rejected(d0: float, rem_s: float, cte: float, wall_sign: int = -1) -> bool:
-        s_d0 = -d0 if wall_sign > 0 else d0
+    @classmethod
+    def _edge_arc_rejected(cls, d0: float, rem_s: float, cte: float, wall_sign: int = -1) -> bool:
+        if wall_sign == 0:
+            return abs(d0) >= 0.04 and rem_s < 1.10 * cte
+        s_d0 = cls._signed_wall_d0(d0, wall_sign)
         return s_d0 < -0.12 or (s_d0 >= 0.04 and rem_s < 1.10 * cte)
 
     def _edge_wall_sign(self) -> int:

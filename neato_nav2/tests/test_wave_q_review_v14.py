@@ -163,7 +163,7 @@ class HomePortabilityWaveQTests(unittest.TestCase):
 
     def test_floor_autocal_busy_keyerror_rollback_and_calib_busy(self):
         mgr = MagicMock()
-        mgr.latest_status = {"busy_maneuver": "auto_cal"}
+        mgr.latest_status = {"busy": "auto_cal"}
         mgr.docking_active = False
         mgr.calib_active = False
         mgr.calibrator.active = False

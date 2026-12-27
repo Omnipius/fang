@@ -82,8 +82,8 @@ class Remap2cmBuilder:
         min_y = s_oy - self.pad_m
         max_x = s_ox + float(smap["w"]) * s_res + self.pad_m
         max_y = s_oy + float(smap["h"]) * s_res + self.pad_m
-        self.ox = round(min_x, 3)
-        self.oy = round(min_y, 3)
+        self.ox = round(min_x, 4)
+        self.oy = round(min_y, 4)
         w = max(16, int(math.ceil((max_x - self.ox) * self.inv_res)))
         h = max(16, int(math.ceil((max_y - self.oy) * self.inv_res)))
         self._alloc_grids(h, w)
@@ -121,8 +121,8 @@ class Remap2cmBuilder:
 
     def _alloc_initial_dynamic(self, x: float, y: float):
         half = 5.0 if self.res < 0.015 else 6.0
-        self.ox = round(float(x) - half, 3)
-        self.oy = round(float(y) - half, 3)
+        self.ox = round(float(x) - half, 4)
+        self.oy = round(float(y) - half, 4)
         side = max(16, int(round((2.0 * half) * self.inv_res)))
         self._alloc_grids(side, side)
         self.scan_count = 0
@@ -400,8 +400,8 @@ class Remap2cmBuilder:
         raw = np.full(lo.shape, 205, dtype=np.uint8)
         raw[om & (lo <= -0.5)] = 254
         raw[lo >= 1.2] = 0
-        crop_ox = round(self.ox + c0 * self.res, 3)
-        crop_oy = round(self.oy + (self.h - r1) * self.res, 3)
+        crop_ox = round(self.ox + c0 * self.res, 4)
+        crop_oy = round(self.oy + (self.h - r1) * self.res, 4)
         return raw, int(raw.shape[1]), int(raw.shape[0]), round(self.res, 4), crop_ox, crop_oy
 
     def export_raw_map_and_close_occ(self) -> tuple:

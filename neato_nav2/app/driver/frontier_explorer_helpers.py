@@ -7,13 +7,13 @@ import time
 from types import SimpleNamespace
 
 
-def _arc_val_gt(ranges: list, d: int, lds_min_m: float = 0.16):
+def _arc_val_gt(ranges: list, d: int, lds_min_m: float = 0.16, lds_max_m: float = 5.05):
     r = float(ranges[d % 360])
-    return r if (math.isfinite(r) and r >= float(lds_min_m)) else None
+    return r if (math.isfinite(r) and float(lds_min_m) <= r <= float(lds_max_m)) else None
 
 
-def valid_arc_min(ranges: list, lo_deg: int, hi_deg: int, lds_min_m: float = 0.16) -> float:
-    vals = list(filter(lambda v: v is not None, map(lambda d: _arc_val_gt(ranges, d, lds_min_m), range(lo_deg, hi_deg + 1))))
+def valid_arc_min(ranges: list, lo_deg: int, hi_deg: int, lds_min_m: float = 0.16, lds_max_m: float = 5.05) -> float:
+    vals = list(filter(lambda v: v is not None, map(lambda d: _arc_val_gt(ranges, d, lds_min_m, lds_max_m), range(lo_deg, hi_deg + 1))))
     return min(vals) if vals else 0.0
 
 
@@ -24,8 +24,17 @@ def _send_stop_wheels_quiet(driver) -> None:
         pass
 
 
+def _stop_nav2_wheels_quiet(driver) -> None:
+    try:
+        driver.backend.stop_wheels()
+    except Exception:
+        pass
+
+
 def stop_wheels_quiet(driver) -> None:
-    if getattr(driver, "sock", None) is not None and hasattr(driver, "_send_line"):
+    if getattr(getattr(driver, "backend", None), "uses_nav2_controller", False):
+        _stop_nav2_wheels_quiet(driver)
+    elif getattr(driver, "sock", None) is not None and hasattr(driver, "_send_line"):
         _send_stop_wheels_quiet(driver)
 
 

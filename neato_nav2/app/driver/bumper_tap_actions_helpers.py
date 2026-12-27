@@ -124,7 +124,9 @@ def hazard_turn_sign(owner, ranges) -> float:
 def halt_bumper_wheels(owner, wheel_drops: bool = False) -> None:
     backend = getattr(owner, "backend", None)
     if getattr(backend, "uses_nav2_controller", False):
-        backend.stop() if wheel_drops else backend.stop_wheels()
+        backend.stop_wheels()
+        if wheel_drops:
+            owner.vacuum_on = owner.brush_on = owner.side_brush_on = False
         return
     owner._send_line("#STOP" if wheel_drops else "#STOP_WHEELS")
 

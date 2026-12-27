@@ -127,7 +127,8 @@ class StripePathMixin:
         self._keepout_mask_mtime = key
 
     def _ensure_keepout_cache(self, yaml_p: str, pgm_p: str):
-        key = (pgm_p, yaml_p, os.path.getmtime(pgm_p), os.path.getmtime(yaml_p))
+        st_p, st_y = os.stat(pgm_p), os.stat(yaml_p)
+        key = (pgm_p, yaml_p, st_p.st_mtime_ns, st_p.st_size, st_y.st_mtime_ns, st_y.st_size)
         if self._keepout_mask_cache is None or key != self._keepout_mask_mtime:
             self._load_keepout_mask_cache(yaml_p, pgm_p, key)
         return self._keepout_mask_cache

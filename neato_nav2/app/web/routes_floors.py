@@ -81,7 +81,7 @@ def _refresh_mqtt(mgr) -> None:
 
 
 def _status_is_auto_cal(st) -> bool:
-    return isinstance(st, dict) and st.get("busy_maneuver") == "auto_cal"
+    return isinstance(st, dict) and st.get("busy") == "auto_cal"
 
 
 def _mgr_live_status_dict(mgr):

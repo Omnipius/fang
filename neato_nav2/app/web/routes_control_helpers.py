@@ -3,6 +3,7 @@
 """Flat, zero-nesting helpers and module-level aiohttp handlers for routes_control."""
 
 import asyncio
+import math
 import time
 from aiohttp import web
 
@@ -293,26 +294,20 @@ async def read_json_dict(request) -> dict:
         return {}
 
 
+def _mapping_lock_busy() -> bool:
+    from web.routes_map import _MAPPING_OP_LOCK
+    return bool(_MAPPING_OP_LOCK.locked())
 def _dock_thread_running() -> bool:
     from web.routes_control import is_dock_job_running
     return bool(is_dock_job_running())
-
-
+def _any_lock_or_dock_busy(mgr) -> bool:
+    return bool(getattr(mgr, "docking_active", False) or _dock_thread_running() or _mapping_lock_busy())
 def calib_busy(mgr, mission) -> bool:
     ms_state = (mission.get_status() or {}).get("state")
-    return bool(
-        mgr.is_running()
-        or ms_state in ("running", "recharging", "paused", "stopping")
-        or getattr(mgr, "docking_active", False)
-        or _dock_thread_running()
-    )
-
-
+    return bool(mgr.is_running() or ms_state in ("running", "recharging", "paused", "stopping") or _any_lock_or_dock_busy(mgr))
 def set_app_ctx(app, ctx: dict) -> None:
-    if hasattr(app, "__setitem__"):
-        app["_rc_ctx"] = ctx
-    else:
-        setattr(app, "_rc_ctx", ctx)
+    if hasattr(app, "__setitem__"): app["_rc_ctx"] = ctx
+    else: setattr(app, "_rc_ctx", ctx)
 
 
 def _ctx(request) -> dict:
@@ -445,14 +440,26 @@ def _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after: bool) -
     return {**base, "docking": True}
 
 
+def _finite_coord(val, default=None):
+    if val is None: return default
+    if isinstance(val, bool): raise ValueError("boolean coordinate")
+    f = float(val)
+    if not math.isfinite(f): raise ValueError("non-finite coordinate")
+    return f
+def _parse_pose_req(d, req_xy: bool):
+    if not isinstance(d, dict): raise ValueError("JSON object required")
+    fallback = None if req_xy else 0.0
+    x, y = _finite_coord(d.get("x"), fallback), _finite_coord(d.get("y"), fallback)
+    if x is None or y is None: raise ValueError("x and y required")
+    return x, y, _finite_coord(d.get("yaw"), 0.0), bool(d.get("has_yaw", "yaw" in d))
 async def h_nav(request):
-    d = await request.json()
-    return await json_bg(_ctx(request)["mgr"].send_nav_goal, d["x"], d["y"], d.get("yaw", 0.0), d.get("has_yaw", "yaw" in d))
-
-
+    try: x, y, yaw, has_yaw = _parse_pose_req(await request.json(), True)
+    except Exception as exc: return web.json_response({"error": f"Invalid navigate payload: {exc}"}, status=400)
+    return await json_bg(_ctx(request)["mgr"].send_nav_goal, x, y, yaw, has_yaw)
 async def h_initialpose(request):
-    d = await request.json()
-    return await json_bg(_ctx(request)["mgr"].publish_initial_pose, d.get("x", 0.0), d.get("y", 0.0), d.get("yaw", 0.0))
+    try: x, y, yaw, _ = _parse_pose_req(await request.json(), False)
+    except Exception as exc: return web.json_response({"error": f"Invalid initialpose payload: {exc}"}, status=400)
+    return await json_bg(_ctx(request)["mgr"].publish_initial_pose, x, y, yaw)
 
 
 async def h_relocalize(request):

@@ -58,7 +58,7 @@ def _parse_remap_clean_opts(data: dict):
 def _start_clean_in_remap(mission, zone_ids, data: dict, lane_sp: float) -> dict:
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"success": False, "message": "Another mapping operation is already in progress"}
+        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
         return mission.start(
             zone_ids,
@@ -236,7 +236,9 @@ async def _h_clean_remap(mission, zone_ids, data: dict):
     lane_sp, err = _parse_remap_clean_opts(data)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    return web.json_response(await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp))
+    res = await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp)
+    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
+    return web.json_response(res, status=status)
 
 
 async def _h_clean(mgr, mission, request):

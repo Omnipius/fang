@@ -351,13 +351,13 @@ def has_right_wall_on_map(
 def _min_rot_clearance_m(
     x: float, y: float, yaw_a: float, yaw_b: float, obs_dist_m: np.ndarray, res: float, ox: float, oy: float, h: int, w: int,
     d_front_x: float, d_half_w: float, d_rear_r: float,
-    chassis_shape: str = "d_shape", chassis_radius_m: float = None,
+    chassis_shape: str = "d_shape", chassis_radius_m: float = None, corner_r: float = 0.018,
 ) -> float:
     if str(chassis_shape).strip().lower() == "round":
-        return d_shape_min_clearance_m(x, y, yaw_a, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r, chassis_shape="round", chassis_radius_m=chassis_radius_m)
+        return d_shape_min_clearance_m(x, y, yaw_a, obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r, chassis_shape="round", chassis_radius_m=chassis_radius_m, corner_r=corner_r)
     dyaw = _wrap_angle(yaw_b - yaw_a)
     steps = max(2, int(math.ceil(abs(dyaw) / math.radians(15.0))))
     return min(
-        d_shape_min_clearance_m(x, y, _wrap_angle(yaw_a + (k / float(steps)) * dyaw), obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r)
+        d_shape_min_clearance_m(x, y, _wrap_angle(yaw_a + (k / float(steps)) * dyaw), obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r, corner_r=corner_r)
         for k in range(steps + 1)
     )
