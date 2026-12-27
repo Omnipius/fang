@@ -195,8 +195,8 @@ class BumperSensorsMixin:
             pass
 
     @staticmethod
-    def _d_chassis_clr(px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float) -> float:
-        return chassis_point_clearance(px, py, d_front_x, d_half_w, rear_cx, shape="d_shape")
+    def _d_chassis_clr(px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, corner_r: float = 0.018) -> float:
+        return chassis_point_clearance(px, py, d_front_x, d_half_w, rear_cx, shape="d_shape", corner_r=corner_r)
 
     @staticmethod
     def _ray_tight_front_corner(r: float, deg: int, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float, lo_m: float = 0.16) -> bool:
@@ -280,18 +280,23 @@ class BumperSensorsMixin:
         for c in list(scores):
             apply_conf_penalty(scores, c, rth_o, near_conf, wrap_angle)
 
+    def _rear_escape_min_m(self, extra_m: float) -> float:
+        kin = getattr(self, "kinematics", None) or {}
+        t_rear = max(0.02, float(kin.get("d_rear_r", 0.1836)) + float(kin.get("laser_x_offset", -0.0929)))
+        return t_rear + extra_m
+
     def _score_escape_sectors(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> dict:
         scores = {c: 0.6 * sector_min[c] + 0.4 * sector_clear[c] for c in sector_min}
         eff_bump = self._effective_bump_mask()
         scores[0] -= escape_front_penalty(bumped_front, prefer_back, eff_bump)
         self._apply_bumper_sector_penalties(scores, eff_bump)
         self._apply_confirmed_sector_penalties(scores)
-        if sector_min.get(180, 0.0) <= 0.30 or recent_rear:
+        if sector_min.get(180, 0.0) <= self._rear_escape_min_m(0.21) or recent_rear:
             scores[180] = -1.0
         return scores
 
     def _pick_turn_room_cmd(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
-        if not recent_rear and sector_min.get(180, 0.0) > 0.36:
+        if not recent_rear and sector_min.get(180, 0.0) > self._rear_escape_min_m(0.27):
             return "D-corner tight before escape rotation -> backing 55mm first", "#MOVE -55 60"
         if not bumped_front and sector_min.get(0, 0.0) >= 0.32:
             return "D-corner tight before escape rotation -> pulling forward 90mm first", "#MOVE 90 70"
@@ -310,11 +315,11 @@ class BumperSensorsMixin:
         self._wait_fresh_scan(timeout=2.0)
 
     @staticmethod
-    def _escape_back_blocked(prefer_back: bool, recent_rear: bool, rear_min: float) -> bool:
-        return (not prefer_back) or recent_rear or rear_min <= 0.30
+    def _escape_back_blocked(prefer_back: bool, recent_rear: bool, rear_min: float, min_rear: float = 0.30) -> bool:
+        return (not prefer_back) or recent_rear or rear_min <= min_rear
 
     def _can_escape_back(self, prefer_back: bool, recent_rear: bool, sector_min: dict, tight_profile: bool, bumped_front: bool) -> bool:
-        if self._escape_back_blocked(prefer_back, recent_rear, sector_min.get(180, 0.0)):
+        if self._escape_back_blocked(prefer_back, recent_rear, sector_min.get(180, 0.0), self._rear_escape_min_m(0.21)):
             return False
         return (not tight_profile) or bumped_front or sector_min.get(0, 0.0) < 0.28
 

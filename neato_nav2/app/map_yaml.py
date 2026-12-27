@@ -34,12 +34,21 @@ def _apply_float_field(meta: dict, key: str, raw_val: str) -> None:
     meta[key] = float(raw_val)
 
 
+def _parse_negate_val(raw_val: str) -> int:
+    low = str(raw_val).strip().lower()
+    if low in ("true", "yes", "on"):
+        return 1
+    if low in ("false", "no", "off"):
+        return 0
+    return 1 if int(float(raw_val)) else 0
+
+
 _LINE_HANDLERS = {
     "origin": _apply_origin_value,
     "resolution": lambda m, v: _apply_float_field(m, "resolution", v),
     "occupied_thresh": lambda m, v: _apply_float_field(m, "occupied_thresh", v),
     "free_thresh": lambda m, v: _apply_float_field(m, "free_thresh", v),
-    "negate": lambda m, v: m.__setitem__("negate", 1 if int(float(v)) else 0),
+    "negate": lambda m, v: m.__setitem__("negate", _parse_negate_val(v)),
     "image": lambda m, v: m.__setitem__("image", v.strip('"').strip("'")),
     "mode": lambda m, v: m.__setitem__("mode", v.strip('"').strip("'")),
 }
@@ -47,7 +56,8 @@ _LINE_HANDLERS = {
 
 def _strip_yaml_comment(raw_val: str) -> str:
     if raw_val[:1] in ('"', "'"):
-        return raw_val.strip()
+        end = raw_val.find(raw_val[0], 1)
+        return raw_val[: end + 1] if end > 0 else raw_val.strip()
     return raw_val.split("#", 1)[0].strip()
 
 
@@ -73,29 +83,49 @@ def parse_map_yaml(yaml_path: str) -> dict:
     meta["origin"] = list(DEFAULT_MAP_META["origin"])
     if not (yaml_path and os.path.isfile(yaml_path)):
         return meta
-    with open(yaml_path, "r", encoding="utf-8") as fp:
+    with open(yaml_path, "r", encoding="utf-8-sig") as fp:
         for line in fp:
             _apply_line(meta, line)
     return meta
 
 
+def _map_mode(meta: dict) -> str:
+    return str((meta or {}).get("mode", "trinary")).strip().lower() or "trinary"
+
+
 def _is_standard_trinary(meta: dict) -> bool:
+    if _map_mode(meta) != "trinary":
+        return False
     neg = int(meta.get("negate", 0))
     occ_th = float(meta.get("occupied_thresh", 0.65))
     free_th = float(meta.get("free_thresh", 0.196))
     return neg == 0 and math.isclose(occ_th, 0.65, abs_tol=1e-3) and math.isclose(free_th, 0.196, abs_tol=1e-3)
 
 
-def classify_pgm_occ_free(arr: np.ndarray, meta: dict) -> tuple:
-    """Classify grayscale PGM pixels into (occ_mask, free_mask) honoring negate and thresholds."""
-    if _is_standard_trinary(meta or {}):
-        return (arr < 100), (arr >= 230)
+def _classify_non_trinary(arr: np.ndarray, meta: dict, mode: str) -> tuple:
     neg = int(meta.get("negate", 0))
     occ_th = float(meta.get("occupied_thresh", 0.65))
     free_th = float(meta.get("free_thresh", 0.196))
+    if mode == "raw":
+        valid = arr <= 100
+        p_occ = arr.astype(np.float32) / 100.0
+        return (valid & (p_occ > occ_th)), (valid & (p_occ < free_th))
+    if mode == "scale":
+        valid = arr != 255
+        norm = arr.astype(np.float32) / 254.0
+        p_occ = norm if neg else (1.0 - norm)
+        return (valid & (p_occ > occ_th)), (valid & (p_occ < free_th))
     norm = arr.astype(np.float32) / 255.0
     p_occ = norm if neg else (1.0 - norm)
     return (p_occ > occ_th), (p_occ < free_th)
+
+
+def classify_pgm_occ_free(arr: np.ndarray, meta: dict) -> tuple:
+    """Classify grayscale PGM pixels into (occ_mask, free_mask) honoring mode, negate, and thresholds."""
+    m = meta or {}
+    if _is_standard_trinary(m):
+        return (arr < 100), (arr >= 230)
+    return _classify_non_trinary(arr, m, _map_mode(m))
 
 
 def _load_gray_array(pgm_path: str):
@@ -190,7 +220,12 @@ def _meta_needs_normalize(meta: dict) -> bool:
 
 def _refresh_normalized_companions(pgm_path: str) -> None:
     d = os.path.dirname(pgm_path) or "."
-    for name in ("map_display.pgm", "map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml"):
+    stale = (
+        "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml",
+        "map_aux.npz", "map_live_plan.pgm", "map_live_plan.yaml", "live_env_delta.npy",
+        "furniture_outlines.json", "map.posegraph", "map.data",
+    )
+    for name in stale:
         p = os.path.join(d, name)
         if os.path.isfile(p):
             os.remove(p)
@@ -200,10 +235,16 @@ def _refresh_normalized_companions(pgm_path: str) -> None:
         shutil.copy2(pgm_path, raw_p)
 
 
+def _find_image_line_idx(lines: list) -> int:
+    return next((i for i, ln in enumerate(lines) if ":" in ln and ln.split(":", 1)[0].strip() == "image"), -1)
+
+
 def _replace_image_lines(lines: list, pgm_name: str) -> list:
-    idx = next((i for i, ln in enumerate(lines) if ":" in ln and ln.split(":", 1)[0].strip() == "image"), -1)
+    idx = _find_image_line_idx(lines)
     if idx >= 0:
         return [*lines[:idx], f"image: {pgm_name}", *lines[idx + 1:]]
+    if lines and lines[0].strip() == "---":
+        return [lines[0], f"image: {pgm_name}", *lines[1:]]
     return [f"image: {pgm_name}", *lines]
 
 
@@ -215,7 +256,7 @@ def _write_yaml_lines(yaml_path: str, lines: list) -> None:
 
 
 def _sync_yaml_image_if_needed(pgm_path: str, yaml_path: str) -> bool:
-    with open(yaml_path, "r", encoding="utf-8") as fp:
+    with open(yaml_path, "r", encoding="utf-8-sig") as fp:
         lines = fp.read().splitlines()
     out = _replace_image_lines(lines, os.path.basename(pgm_path))
     if out == lines:

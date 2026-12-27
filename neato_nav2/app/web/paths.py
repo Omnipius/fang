@@ -333,11 +333,24 @@ def _check_unique_floor_name(idx: dict, clean_name: str, exclude_id: str = "") -
         raise ValueError(f"Floor name '{clean_name}' already exists")
 
 
+_RESERVED_FLOOR_IDS = frozenset({"checkpoint", "maps", "floors", "diagnostics"})
+
+
+def _resolve_new_floor_id(clean_name: str, floor_id: str) -> str:
+    explicit = str(floor_id or "").strip()
+    fid = slugify_floor_id(explicit or clean_name, "floor")
+    if fid not in _RESERVED_FLOOR_IDS:
+        return fid
+    if explicit:
+        raise ValueError(f"Floor id '{fid}' is reserved")
+    return f"{fid}_floor"
+
+
 def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
     clean_name = _require_nonempty_floor_name(name)
     dd = data_dir or get_data_dir()
     idx = ensure_floors_migrated(dd)
-    fid = slugify_floor_id(floor_id or clean_name, "floor")
+    fid = _resolve_new_floor_id(clean_name, floor_id)
     if fid in _floor_ids_set(idx):
         raise ValueError(f"Floor '{fid}' already exists")
     _check_unique_floor_name(idx, clean_name)
@@ -388,22 +401,33 @@ def _remove_dir_if_exists(path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _clear_default_floor_mirror(base: str) -> None:
+def _remove_file_quiet(path: str) -> None:
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _clear_default_floor_mirror(base: str, remaining_ids: set) -> None:
     names = set(_MIRROR_SYNC_FILES) | set(_MIRROR_OPTIONAL_PRUNE) | {"dock_calibration.json"}
     for name in names:
-        p = os.path.join(base, name)
-        if os.path.isfile(p):
-            os.remove(p)
-    _remove_dir_if_exists(os.path.join(base, "checkpoint"))
+        _remove_file_quiet(os.path.join(base, name))
+    if "checkpoint" not in remaining_ids:
+        _remove_dir_if_exists(os.path.join(base, "checkpoint"))
 
 
-def _remove_floor_mirror_dir(fid: str, dd: str) -> None:
+def _clear_default_mirror_if_dir(base: str, remaining_ids) -> None:
+    if os.path.isdir(base):
+        _clear_default_floor_mirror(base, set(remaining_ids or ()))
+
+
+def _remove_floor_mirror_dir(fid: str, dd: str, remaining_ids=None) -> None:
     base = get_ha_mirror_dir()
     if not base:
         return
     if fid == DEFAULT_FLOOR_ID:
-        if os.path.isdir(base):
-            _clear_default_floor_mirror(base)
+        _clear_default_mirror_if_dir(base, remaining_ids)
         return
     target = os.path.abspath(ha_floor_mirror_dir(fid, dd))
     if os.path.dirname(target) == os.path.abspath(base):
@@ -418,5 +442,5 @@ def delete_floor(floor_id: str, data_dir: str = None) -> dict:
     idx["floors"] = [f for f in idx["floors"] if f.get("id") != fid]
     save_floors_index(idx, dd)
     _remove_dir_if_exists(floor_paths(fid, dd)["floor_dir"])
-    _remove_floor_mirror_dir(fid, dd)
+    _remove_floor_mirror_dir(fid, dd, remaining_ids=_floor_ids_set(idx))
     return {"deleted": fid, "active_floor": idx["active_floor"]}

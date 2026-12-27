@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Omnipius
 """Rigid SE(2) multi-leg furniture pose fitting and ephemeral leg-patch helpers."""
 
+from functools import partial
 import math
 
 import numpy as np
@@ -12,6 +13,7 @@ from driver.furniture_pose_fit_helpers import (
     keep_clearable_old_pt, outline_far_from_old, score_one_rigid_corner,
     unpin_if_sized, valid_cache_pair, valid_corner_tuple,
 )
+from kinematics_calibrator_helpers import angle_in_blind_sectors
 
 
 def _valid_range(rng, lo: float, hi: float):
@@ -53,8 +55,14 @@ def _outline_leg_corners(item) -> list:
     return out
 
 
-def _project_nonwall_hit(tx: float, ty: float, rth: float, deg: int, rng, struct_dmap, smap: dict):
-    r = _valid_range(rng, 0.16, 3.5)
+def _hit_ray_range(deg: int, rng, lds_min_m: float, lds_max_m: float, blind_sectors):
+    if blind_sectors is not None and angle_in_blind_sectors(deg, blind_sectors):
+        return None
+    return _valid_range(rng, lds_min_m, lds_max_m)
+
+
+def _project_nonwall_hit(tx: float, ty: float, rth: float, deg: int, rng, struct_dmap, smap: dict, lds_min_m: float = 0.16, lds_max_m: float = 3.5, blind_sectors=None):
+    r = _hit_ray_range(deg, rng, lds_min_m, lds_max_m, blind_sectors)
     if r is None:
         return None
     ang = rth + math.radians(deg)
@@ -66,13 +74,14 @@ def _project_nonwall_hit(tx: float, ty: float, rth: float, deg: int, rng, struct
 def extract_nonwall_lidar_hits(
     rx: float, ry: float, rth: float, lx_off: float, ly_off: float,
     ranges: list, struct_dmap, smap: dict,
+    lds_min_m: float = 0.16, lds_max_m: float = 3.5, blind_sectors=None,
 ) -> np.ndarray:
     """Project valid LIDAR returns to map frame, excluding hits within 0.08 m of structural walls."""
     if not ranges or smap is None:
         return np.zeros((0, 2), dtype=np.float64)
     ca, sa = math.cos(rth), math.sin(rth)
     tx, ty = rx + ca * lx_off - sa * ly_off, ry + sa * lx_off + ca * ly_off
-    hits = list(filter(None, (_project_nonwall_hit(tx, ty, rth, deg, rng, struct_dmap, smap) for deg, rng in enumerate(ranges))))
+    hits = list(filter(None, (_project_nonwall_hit(tx, ty, rth, deg, rng, struct_dmap, smap, lds_min_m, lds_max_m, blind_sectors) for deg, rng in enumerate(ranges))))
     return np.array(hits, dtype=np.float64) if hits else np.zeros((0, 2), dtype=np.float64)
 
 
@@ -219,11 +228,13 @@ def _best_outline_fit(
     return best
 
 
-def _resolve_fit_fns(hit_near_fn, ray_clear_fn) -> tuple:
+def _resolve_fit_fns(hit_near_fn, ray_clear_fn, lds_min_m: float = 0.16, lds_max_m: float = 5.05) -> tuple:
     if hit_near_fn is not None and ray_clear_fn is not None:
         return hit_near_fn, ray_clear_fn
     from driver.bumper_context import lidar_hits_near_point, ray_clears_point
-    return (hit_near_fn or lidar_hits_near_point), (ray_clear_fn or ray_clears_point)
+    def_hn = partial(lidar_hits_near_point, lds_min_m=lds_min_m, lds_max_m=min(3.5, float(lds_max_m)))
+    def_rc = partial(ray_clears_point, lds_min_m=lds_min_m, lds_max_m=lds_max_m)
+    return (hit_near_fn or def_hn), (ray_clear_fn or def_rc)
 
 
 def _pick_best_rigid_outline(cx, cy, outlines, max_leg_dist_m, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, struct_dmap, smap, hn_fn, rc_fn):
@@ -235,12 +246,13 @@ def _pick_best_rigid_outline(cx, cy, outlines, max_leg_dist_m, rx, ry, rth, lx_o
 def fit_rigid_furniture_pose(
     cx: float, cy: float, outlines: list, rx: float, ry: float, rth: float, lx_off: float, ly_off: float,
     ranges: list, struct_dmap, smap: dict, max_leg_dist_m: float = 0.25, hit_near_fn=None, ray_clear_fn=None,
+    lds_min_m: float = 0.16, lds_max_m: float = 5.05, blind_sectors=None,
 ):
     """Fit a rigid SE(2) pose to a nearby furniture outline confirmed by other legs' LIDAR returns."""
     if not outlines or smap is None or not ranges:
         return None
-    hn_fn, rc_fn = _resolve_fit_fns(hit_near_fn, ray_clear_fn)
-    nonwall_hits = extract_nonwall_lidar_hits(rx, ry, rth, lx_off, ly_off, ranges, struct_dmap, smap)
+    hn_fn, rc_fn = _resolve_fit_fns(hit_near_fn, ray_clear_fn, lds_min_m, lds_max_m)
+    nonwall_hits = extract_nonwall_lidar_hits(rx, ry, rth, lx_off, ly_off, ranges, struct_dmap, smap, lds_min_m=lds_min_m, lds_max_m=min(3.5, float(lds_max_m)), blind_sectors=blind_sectors)
     return None if len(nonwall_hits) == 0 else _pick_best_rigid_outline(cx, cy, outlines, max_leg_dist_m, rx, ry, rth, lx_off, ly_off, ranges, nonwall_hits, struct_dmap, smap, hn_fn, rc_fn)
 
 

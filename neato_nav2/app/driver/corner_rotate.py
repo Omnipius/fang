@@ -62,8 +62,9 @@ class CornerRotateMixin:
 
     def _rear_clear_for_turn_back(self) -> bool:
         lo, hi = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.0))
-        d_rear = float((getattr(self, "kinematics", None) or {}).get("d_rear_r", 0.1836))
-        return self._rear_vals_min(self.last_ranges, lo, hi) > (d_rear + 0.156) and (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) >= 30.0
+        kin = getattr(self, "kinematics", None) or {}
+        t_rear = max(0.02, float(kin.get("d_rear_r", 0.1836)) + float(kin.get("laser_x_offset", -0.0929)))
+        return self._rear_vals_min(self.last_ranges, lo, hi) > (t_rear + 0.16) and (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) >= 30.0
 
     def _maybe_back_before_rotate(self, pre_err: float):
         kin = getattr(self, "kinematics", None) or {}

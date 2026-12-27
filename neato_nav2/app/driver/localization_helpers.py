@@ -294,3 +294,18 @@ def env_pose_stats_tuple(res: dict, cur_x: float, cur_y: float, cur_yaw: float) 
     return cur_x, cur_y, cur_yaw, uerr, float(res.get("cur_trim_err", uerr)), float(res.get("cur_inlier", 1.0))
 
 
+def calibrated_tilt_deg(driver) -> float:
+    kin = getattr(driver, "kinematics", None) or {}
+    pitch = float(getattr(driver, "tilt_pitch_deg", 0.0)) - float(kin.get("imu_pitch_zero_deg", 0.0))
+    roll = float(getattr(driver, "tilt_roll_deg", 0.0)) - float(kin.get("imu_roll_zero_deg", 0.0))
+    return max(abs(pitch), abs(roll))
+
+
+def stop_wheels_for_guard(driver) -> None:
+    be = getattr(driver, "backend", None)
+    if be is not None and getattr(be, "uses_nav2_controller", False):
+        be.stop()
+        return
+    driver._send_line("#STOP_WHEELS")
+
+

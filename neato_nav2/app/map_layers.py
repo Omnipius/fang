@@ -65,7 +65,7 @@ def _atomic_save_pgm(path: str, arr: np.ndarray):
 def _yaml_for(image_name: str, res: float, ox: float, oy: float) -> str:
     return (
         f"image: {image_name}\nmode: trinary\nresolution: {float(res)}\n"
-        f"origin: [{float(ox):.3f}, {float(oy):.3f}, 0.0]\nnegate: 0\n"
+        f"origin: [{float(ox):.4f}, {float(oy):.4f}, 0.0]\nnegate: 0\n"
         f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
     )
 
@@ -409,7 +409,7 @@ def rebuild_layers_from_clean(
 
 def _layer_meta_matches(yml_p: str, res: float, ox: float, oy: float) -> bool:
     lres, lox, loy = _read_yaml_meta(yml_p)
-    return abs(lres - res) <= 1e-4 and abs(lox - ox) <= 1e-4 and abs(loy - oy) <= 1e-4
+    return abs(lres - res) <= 1e-4 and abs(lox - ox) <= 1e-3 and abs(loy - oy) <= 1e-3
 
 
 def _pgm_shape_matches(pgm_p: str, expected_shape) -> bool:

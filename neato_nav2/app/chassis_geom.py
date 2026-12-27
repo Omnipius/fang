@@ -48,8 +48,12 @@ def brush_geometry(kin: dict | None) -> tuple[float, float, float]:
     return off_x, width, depth
 
 
-def _d_box_clearance(px: float, py: float, d_front_x: float, d_half_w: float) -> float:
-    r_fil = 0.018
+def _clamped_corner_r(corner_r: float, d_front_x: float, d_half_w: float) -> float:
+    return max(0.0, min(float(corner_r), float(d_front_x) * 0.5, float(d_half_w) * 0.5))
+
+
+def _d_box_clearance(px: float, py: float, d_front_x: float, d_half_w: float, corner_r: float = 0.018) -> float:
+    r_fil = _clamped_corner_r(corner_r, d_front_x, d_half_w)
     dx, dy = px - (d_front_x - r_fil), abs(py) - (d_half_w - r_fil)
     base = max(dx, dy) if (dx <= 0.0 and dy <= 0.0) else math.hypot(max(0.0, dx), max(0.0, dy))
     return base - r_fil
@@ -63,12 +67,13 @@ def chassis_point_clearance(
     rear_cx: float,
     shape: str = "d_shape",
     radius_m: float = DEFAULT_D_HALF_W,
+    corner_r: float = 0.018,
 ) -> float:
     """Signed clearance (m) from robot-frame point (px, py) to chassis boundary."""
     if str(shape).strip().lower() == "round":
         return math.hypot(px, py) - float(radius_m)
     if px >= rear_cx:
-        return _d_box_clearance(px, py, d_front_x, d_half_w)
+        return _d_box_clearance(px, py, d_front_x, d_half_w, corner_r=corner_r)
     return math.hypot(px - rear_cx, py) - d_half_w
 
 
@@ -77,13 +82,17 @@ def _round_perimeter_points(radius_m: float, count: int = 16) -> list[tuple[floa
     return [(r * math.cos(2.0 * math.pi * i / count), r * math.sin(2.0 * math.pi * i / count)) for i in range(count)]
 
 
-def _d_shape_perimeter_points(d_front_x: float, d_half_w: float, d_rear_r: float) -> list[tuple[float, float]]:
+def _d_shape_perimeter_points(d_front_x: float, d_half_w: float, d_rear_r: float, corner_r: float = 0.018) -> list[tuple[float, float]]:
     rear_cx = min(0.0, -(float(d_rear_r) - float(d_half_w)))
+    r_fil = _clamped_corner_r(corner_r, d_front_x, d_half_w)
+    inset = round(r_fil * (1.0 - math.sqrt(0.5)), 4)
     pts = [
-        (d_front_x - 0.0053, d_half_w - 0.0053), (d_front_x, 0.5 * d_half_w),
-        (d_front_x, 0.0), (d_front_x, -0.5 * d_half_w), (d_front_x - 0.0053, -(d_half_w - 0.0053)),
+        (d_front_x - inset, d_half_w - inset), (d_front_x, 0.5 * d_half_w),
+        (d_front_x, 0.0), (d_front_x, -0.5 * d_half_w), (d_front_x - inset, -(d_half_w - inset)),
     ]
-    for lx in (0.13, 0.105, 0.08, 0.055, 0.03, 0.0):
+    x_top = max(0.0, float(d_front_x) - max(0.02, r_fil))
+    for i in range(6):
+        lx = x_top * (1.0 - i / 5.0)
         pts.extend(((lx, d_half_w), (lx, -d_half_w)))
     for deg in (102, 114, 126, 138, 152, 166, 180, 194, 208, 222, 234, 246, 258):
         a = math.radians(deg)
@@ -97,8 +106,9 @@ def chassis_perimeter_points(
     d_rear_r: float,
     shape: str = "d_shape",
     radius_m: float = None,
+    corner_r: float = 0.018,
 ) -> list[tuple[float, float]]:
     """Sample robot-frame perimeter points for D-shape or round chassis clearance checks."""
     if str(shape).strip().lower() == "round":
         return _round_perimeter_points(float(d_half_w if radius_m is None else radius_m))
-    return _d_shape_perimeter_points(d_front_x, d_half_w, d_rear_r)
+    return _d_shape_perimeter_points(d_front_x, d_half_w, d_rear_r, corner_r=corner_r)

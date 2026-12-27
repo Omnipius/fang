@@ -122,7 +122,7 @@ class _StubBumperDriver(BumperRecoveryMixin):
     def _clear_ephemeral_moved_legs(self, leg_xys):
         self._cleared_legs.extend(leg_xys)
 
-    def _extract_chamfer_pts(self, ranges, laser_x=0.0, laser_y=0.0):
+    def _extract_chamfer_pts(self, ranges, laser_x=0.0, laser_y=0.0, **_kw):
         return np.zeros(20), np.zeros(20)
 
     def _chamfer_eval_stats(self, smap, rel_x, rel_y, x, y, yaw):

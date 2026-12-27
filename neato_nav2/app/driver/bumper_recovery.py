@@ -273,7 +273,10 @@ class BumperRecoveryMixin:
 
     def _extract_nudge_pts(self, ranges: list):
         lx_off, ly_off = self._laser_offset()
-        pts = self._extract_chamfer_pts(ranges, laser_x=lx_off, laser_y=ly_off)
+        r_min = float(getattr(self, "lds_min_range_m", 0.16))
+        r_max = float(getattr(self, "lds_max_range_m", 5.05))
+        blind = (getattr(self, "kinematics", None) or {}).get("blind_sectors_deg")
+        pts = self._extract_chamfer_pts(ranges, laser_x=lx_off, laser_y=ly_off, min_range=r_min, max_range=r_max, blind_sectors=blind)
         return pts if (pts is not None and len(pts[0]) >= 15) else None
 
     def _lidar_map_or_fallback(self, smap: dict):
@@ -320,7 +323,10 @@ class BumperRecoveryMixin:
     def _fit_and_eval_leg_shift(self, cx: float, cy: float, leg_info: dict, smap: dict, outlines: list, ranges: list) -> tuple:
         rx, ry, rth = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
         lx_off, ly_off = self._laser_offset()
-        rigid_fit = fit_rigid_furniture_pose(cx, cy, outlines, rx, ry, rth, lx_off, ly_off, ranges, self._resolve_struct_dmap(smap), smap, max_leg_dist_m=0.25)
+        r_min = float(getattr(self, "lds_min_range_m", 0.16))
+        r_max = float(getattr(self, "lds_max_range_m", 5.05))
+        blind = (getattr(self, "kinematics", None) or {}).get("blind_sectors_deg")
+        rigid_fit = fit_rigid_furniture_pose(cx, cy, outlines, rx, ry, rth, lx_off, ly_off, ranges, self._resolve_struct_dmap(smap), smap, max_leg_dist_m=0.25, lds_min_m=r_min, lds_max_m=r_max, blind_sectors=blind)
         leg_info["rigid_fit"] = rigid_fit
         old_cleared, moved_hit = self._eval_single_leg_shift(cx, cy, leg_info, rx, ry, rth, lx_off, ly_off, ranges)
         return leg_info, bool(rigid_fit is not None or old_cleared or moved_hit), old_cleared

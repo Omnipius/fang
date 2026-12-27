@@ -45,8 +45,8 @@ def _atomic_write_text(path: str, text: str):
 class ZonesManager:
     """Thread-safe CRUD store for room dividers, partitioned rooms, and Keep-Out polygons."""
 
-    def __init__(self, path: str = DEFAULT_ZONES_PATH):
-        self.path = path
+    def __init__(self, path: str = None):
+        self.path = path if path is not None else active_paths()["zones_json"]
         self.lock = threading.RLock()
         self.data = self._load_or_init()
 
@@ -384,7 +384,7 @@ class ZonesManager:
             os.replace(tmp_pgm, pgm_path)
             yaml_text = (
                 f"image: {os.path.basename(pgm_path)}\nmode: trinary\nresolution: {res}\n"
-                f"origin: [{ox:.3f}, {oy:.3f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
+                f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
             )
             _atomic_write_text(yaml_path, yaml_text)
             return {"enabled_keepouts": enabled_count, "pgm_path": pgm_path, "yaml_path": yaml_path}

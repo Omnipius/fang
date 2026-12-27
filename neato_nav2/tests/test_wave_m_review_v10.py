@@ -116,7 +116,7 @@ class TestWaveMVacuumPortability(unittest.TestCase):
         proto = _read_repo("config/comp/nav2_bridge/40_tcp_protocol.h")
         self.assertIn("clampf(v, 0.08f, 0.40f)", proto)
         self.assertIn("clampf(v, -0.25f, 0.25f)", proto)
-        self.assertIn("if (wall_sensor_side == 0) cap_wall_sensor = false;", proto)
+        self.assertIn("cap_wall_sensor = (wall_sensor_side != 0) && cap_analog;", proto)
         sched = _read_repo("config/comp/nav2_bridge/50_scheduler_and_wifi.h")
         self.assertIn("bool edge_wall_close = (wall_sensor_side != 0)", sched)
         self.assertEqual(auto_calibrator._PARAM_BOUNDS["laser_x_offset"], (-0.25, 0.25))

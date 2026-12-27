@@ -415,8 +415,13 @@ def recognize_legged_furniture(
     return _pack_recog_out(kept, [_format_outline(item, active_legs.shape, meta) for item in matched], dropped, return_dropped)
 
 
+def _default_furniture_outlines_path() -> str:
+    hd = _ha_floor_mirror_dir()
+    return os.path.join(hd, "furniture_outlines.json") if hd else _active_paths()["furniture_outlines_json"]
+
+
 def save_furniture_outlines(outlines: list, path: str = None) -> None:
-    target = path or FURNITURE_OUTLINES_JSON
+    target = path or _default_furniture_outlines_path()
     tmp = f"{target}.tmp.{os.getpid()}.json"
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
     try:

@@ -331,7 +331,7 @@ class KinematicsCalibrator:
         lx_mm = self._apply_spin_preview(cand, sp)
         cand["d_front_x"], cand["d_rear_r"] = round((t_front_mm + lx_mm) / 1000.0, 4), round((t_rear_mm - lx_mm) / 1000.0, 4)
         from kinematics_calibrator_helpers import sync_round_preview_radius
-        sync_round_preview_radius(cand, saved)
+        sync_round_preview_radius(cand, saved, draft=draft)
         return cand
 
     def start_step(self, step_name: str):
@@ -417,6 +417,7 @@ class KinematicsCalibrator:
             turret_to_front_mm=t_front_mm,
             turret_to_rear_mm=t_rear_mm,
             d_half_w_mm=half_w_mm,
+            lds_is_cw=bool(saved.get("lds_is_cw", False)),
         )
         msg = (
             f"Spin solved: wb={step_res['wheel_base_m']:.4f}m, "

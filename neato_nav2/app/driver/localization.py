@@ -12,14 +12,14 @@ from driver.loc_guards import (
     live_env_close_hits_trusted, live_env_scan_trusted, reject_excessive_recovery_jump, reloc_jump_rejected,
 )
 from driver.localization_helpers import (
-    build_chamfer_aux_dict, can_spin_relocalize, chamfer_deskew_kwargs, clamped_tier1_pose,
+    build_chamfer_aux_dict, calibrated_tilt_deg, can_spin_relocalize, chamfer_deskew_kwargs, clamped_tier1_pose,
     drift_update_skipped, env_pose_stats_tuple, eval_terrain_hazard, format_guard_accepted_log,
     guard_active_base, guard_can_allow_rec, guard_env_ready, guard_env_skip_or_run,
     guard_scan_too_fast, is_drift_or_pending, is_stationary_vel, is_stopped_odom,
     is_tier2_large_step, live_env_mode_for, mapping_feed_vel, odom_kw_dict,
     rear_impact_metrics_ok, rear_impact_ok, recent_bumper_mask_if_fresh,
     reloc_missing_map_reason, reloc_rejected_payload, scan_odom_valid, stationary_skip_due,
-    stop_ev_is_set, terrain_hazard_eligible, tier1_gains,
+    stop_ev_is_set, stop_wheels_for_guard, terrain_hazard_eligible, tier1_gains,
 )
 
 
@@ -326,7 +326,7 @@ class LocalizationMixin:
         now = time.monotonic()
         if not self._rear_impact_eligible(skip_pose_fix, tier, now) or not rear_impact_metrics_ok(res):
             return
-        self._send_line("#STOP_WHEELS")
+        stop_wheels_for_guard(self)
         self._record_rear_obstacle()
         self._last_rear_collision_ts = now
         self.move_done_ev.set(); self.bumper_ev.set()
@@ -340,7 +340,7 @@ class LocalizationMixin:
         if self._hazard_cancel_set() or not terrain_hazard_eligible(int(getattr(self, "esp_mode", 0)), getattr(self, "busy_maneuver", None), bool(getattr(self, "_in_corner_maneuver", False)), now_c, float(getattr(self, "_last_corner_maneuver_end_ts", 0.0)), float(getattr(self, "_last_terrain_hazard_ts", 0.0))):
             self._terrain_slip_win = []
             return
-        tilt = max(abs(float(getattr(self, "tilt_pitch_deg", 0.0))), abs(float(getattr(self, "tilt_roll_deg", 0.0))))
+        tilt = calibrated_tilt_deg(self)
         eff_vth = max(abs(float(getattr(self, "vth", 0.0))), abs(float(abs_vth)))
         tripped, reason, self._terrain_slip_win = eval_terrain_hazard(
             res, list(getattr(self, "_terrain_slip_win", [])), now_c, float(getattr(self, "vx", 0.0)), eff_vth, tilt,
@@ -349,7 +349,7 @@ class LocalizationMixin:
         if not tripped:
             return
         self._last_terrain_hazard_ts = self._last_bump_ts = now_c
-        self._send_line("#STOP_WHEELS"); self.snag_ev.set(); self.move_done_ev.set()
+        stop_wheels_for_guard(self); self.snag_ev.set(); self.move_done_ev.set()
         if hasattr(self, "_notify_motion"):
             self._notify_motion()
         self.get_logger().warning(f"[TERRAIN_HAZARD] Odom-vs-LIDAR mismatch ({reason}) -> stopped wheels & escaping hazard")

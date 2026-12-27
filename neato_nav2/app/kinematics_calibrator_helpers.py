@@ -220,15 +220,24 @@ def parse_kv_entry(out: dict, line: str):
         out[parts[0]] = parts[1]
 
 
-def _round_dim_deltas(cand: dict, saved: dict, base_r: float) -> list:
-    return [float(cand[k]) for k in ("d_half_w", "d_front_x", "d_rear_r") if k in cand and abs(float(cand[k]) - float(saved.get(k, base_r))) > 1e-5]
+_ROUND_STEP_KEYS = (("right_wall", "d_half_w"), ("front_wall", "d_front_x"), ("rear_wall", "d_rear_r"))
 
 
-def sync_round_preview_radius(cand: dict, saved: dict) -> None:
+def _measured_round_keys(draft) -> tuple:
+    if draft is None:
+        return ("d_half_w", "d_front_x", "d_rear_r")
+    return tuple(key for step, key in _ROUND_STEP_KEYS if draft.get(step))
+
+
+def _round_dim_deltas(cand: dict, saved: dict, base_r: float, keys: tuple) -> list:
+    return [float(cand[k]) for k in keys if k in cand and abs(float(cand[k]) - float(saved.get(k, base_r))) > 1e-5]
+
+
+def sync_round_preview_radius(cand: dict, saved: dict, draft=None) -> None:
     if str(cand.get("chassis_shape", "")).strip().lower() != "round":
         return
     base_r = float(saved.get("chassis_radius_m", saved.get("d_half_w", 0.168)))
-    deltas = _round_dim_deltas(cand, saved, base_r)
+    deltas = _round_dim_deltas(cand, saved, base_r, _measured_round_keys(draft))
     r = round(max(deltas) if deltas else base_r, 4)
     cand["chassis_radius_m"] = cand["d_front_x"] = cand["d_half_w"] = cand["d_rear_r"] = cand["corner_r"] = r
     lx = float(cand.get("laser_x_offset", saved.get("laser_x_offset", 0.0)))
@@ -240,12 +249,9 @@ def sync_derived_turret_dims(out: dict, raw=None) -> dict:
     if str(out.get("chassis_shape", "")).strip().lower() == "round":
         r = float(out["chassis_radius_m"])
         out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
-    raw_d = raw if isinstance(raw, dict) else {}
     lx = float(out.get("laser_x_offset", 0.0))
-    if raw_d.get("turret_to_front_m") is None:
-        out["turret_to_front_m"] = round(max(0.02, float(out["d_front_x"]) - lx), 4)
-    if raw_d.get("turret_to_rear_m") is None:
-        out["turret_to_rear_m"] = round(max(0.02, float(out["d_rear_r"]) + lx), 4)
+    out["turret_to_front_m"] = round(max(0.02, float(out["d_front_x"]) - lx), 4)
+    out["turret_to_rear_m"] = round(max(0.02, float(out["d_rear_r"]) + lx), 4)
     return out
 
 

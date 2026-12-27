@@ -12,6 +12,7 @@ from web.paths import (
     activate_floor, create_floor, delete_floor, floor_paths, get_active_floor_id,
     ha_floor_mirror_dir, list_floors, rename_floor, sync_floor_mirror_if_changed,
 )
+from web.routes_control import run_bg
 from zones_manager import ZonesManager
 
 
@@ -137,25 +138,40 @@ def _rollback_active_floor(prev_floor: str) -> None:
         pass
 
 
+def _snapshot_mgr_floor(mgr) -> tuple:
+    return (
+        getattr(mgr, "meta", None),
+        getattr(mgr, "zones_mgr", None),
+        getattr(mgr, "last_amcl", None),
+        getattr(mgr, "has_known_pose", False),
+    )
+
+
+def _restore_mgr_floor(mgr, snap: tuple) -> None:
+    mgr.meta, mgr.zones_mgr, mgr.last_amcl, mgr.has_known_pose = snap
+    _refresh_mqtt(mgr)
+
+
 def activate_floor_sync(mgr, mission, floor_id: str) -> tuple:
     """Shared floor activation helper used by REST route and MQTT select."""
     if _floor_switch_busy(mgr, mission):
         return {"error": "Stop active cleaning, pause, or mapping before switching floors"}, 409
     if not _floor_exists(floor_id):
         return {"error": f"Floor '{floor_id}' not found"}, 404
-    prev_floor = get_active_floor_id()
+    prev_floor, snap = get_active_floor_id(), _snapshot_mgr_floor(mgr)
     _stop_stack_if_running(mgr)
     res = activate_floor(floor_id)
     try:
         meta = _reload_mgr_for_floor(mgr, floor_paths(res["active_floor"]), mission=mission, floor_id=res["active_floor"])
     except Exception as exc:
         _rollback_active_floor(prev_floor)
+        _restore_mgr_floor(mgr, snap)
         return {"error": f"Failed to load floor '{floor_id}': {exc}"}, 500
     return {"success": True, "active_floor": res["active_floor"], "meta": meta}, 200
 
 
 async def _h_activate_floor(mgr, mission, request):
-    body, status = activate_floor_sync(mgr, mission, request.match_info["id"])
+    body, status = await run_bg(activate_floor_sync, mgr, mission, request.match_info["id"])
     return web.json_response(body, status=status)
 
 

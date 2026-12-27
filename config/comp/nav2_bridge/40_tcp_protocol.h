@@ -129,7 +129,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 5 && memcmp(p, "shape", 5) == 0) chassis_is_round = (v >= 0.5f);
       else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) {
         wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
-        if (wall_sensor_side == 0) cap_wall_sensor = false;
+        cap_wall_sensor = (wall_sensor_side != 0) && cap_analog;
       }
       else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 7 && memcmp(p, "clean_v", 7) == 0) clean_max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);

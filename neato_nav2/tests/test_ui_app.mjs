@@ -1303,3 +1303,73 @@ test('Wave N UI fixes: stale epoch guard in applySyncedState, touch pinch guard,
   sandbox.restoreFocusedKey('keepout:deleted:del');
   assert.equal(summaryFocused, true);
 });
+
+test('Wave O UI fixes: floor reload epoch guards, touchPinching unwedge, clearPlanOverlays, drawEpoch save race, undo drag reset, drawbar focus return, zone op guard, clean empty resp', async () => {
+  let cleanResp = { ok: true, status: 200, json: async () => ({}) };
+  let holdSave = null;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/clean_zones')) return cleanResp;
+    if (url.includes('api/zones/dividers')) {
+      return new Promise((resolve) => { holdSave = () => resolve({ ok: true, status: 200, json: async () => ({ success: true }) }); });
+    }
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f2', floors: [{ id: 'f1', name: 'A' }, { id: 'f2', name: 'B' }] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, fetches } = ctx;
+  // 1. handlePointerUp with 0 pointers clears wedged touchPinching; 3 pointers still pinch without pan
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; touchPinching = true; activePointers.set(1, {x:0,y:0});`, sandbox);
+  sandbox.handlePointerUp({ pointerId: 1 });
+  assert.equal(vm.runInContext('touchPinching', sandbox), false);
+  // 2. clearPlanOverlays clears preview, simPath, manualPreview, and stats
+  vm.runInContext(`preview = { segments: [1] }; simPath = [[0,0]]; manualPreview = true;`, sandbox);
+  getEl('preview_stats').innerText = 'Est. 1m';
+  sandbox.clearPlanOverlays();
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  assert.equal(vm.runInContext('simPath', sandbox), null);
+  assert.equal(vm.runInContext('manualPreview', sandbox), false);
+  assert.equal(getEl('preview_stats').innerText, '');
+  // 3. undoDraftPoint clears dragVertexIdx so pointermove cannot re-insert popped vertex
+  sandbox.setMode('draw_ko');
+  vm.runInContext(`polyPts = [[0,0],[1,1]]; dragVertexIdx = 1;`, sandbox);
+  sandbox.undoDraftPoint();
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 1);
+  assert.equal(vm.runInContext('dragVertexIdx', sandbox), -1);
+  sandbox.handlePointerMove({ pointerId: 1, clientX: 50, clientY: 50 });
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 1);
+  // 4. finishDivider does not yank mode back to select if user switched modes during save
+  sandbox.setMode('draw_divider');
+  vm.runInContext(`polyPts = [[0,0],[1,1]];`, sandbox);
+  const saveProm = sandbox.finishDivider();
+  sandbox.setMode('draw_ko');
+  holdSave();
+  await saveProm;
+  assert.equal(vm.runInContext('mode', sandbox), 'draw_ko');
+  // 5. withZoneOp prevents duplicate concurrent toggle calls
+  const opCalls = [];
+  let releaseOp = null;
+  const p1 = sandbox.withZoneOp('k1', () => new Promise((r) => { opCalls.push('hit'); releaseOp = r; }));
+  const p2 = sandbox.withZoneOp('k1', async () => { opCalls.push('dup'); });
+  releaseOp();
+  await Promise.all([p1, p2]);
+  assert.deepEqual(opCalls, ['hit']);
+  // 6. dispatchCleanRequest ignores empty {} 200 response
+  vm.runInContext(`manualPreview = true; simPath = [[0,0],[1,1]];`, sandbox);
+  await sandbox.dispatchCleanRequest(true);
+  assert.equal(vm.runInContext('manualPreview', sandbox), true);
+  assert.equal(vm.runInContext('simPath.length', sandbox), 2);
+  // 7. resetFloorUiState clears lastLiveEnvVer and st overlays
+  vm.runInContext(`lastLiveEnvVer = 5; st = { version: 'v1', scan: [[1,1]], status: { active_nav_path: [[0,0]], amcl: [1,1,0], odom: [1,1,0] }, mission: { actual_path: [[0,0,1]] } }; resetFloorUiState();`, sandbox);
+  assert.equal(vm.runInContext('lastLiveEnvVer', sandbox), -1);
+  assert.equal(vm.runInContext('st.scan.length', sandbox), 0);
+  assert.equal(vm.runInContext('st.status.amcl', sandbox), null);
+  assert.equal(vm.runInContext('st.version', sandbox), 'v1');
+  // 8. reloadActiveFloorFromPoll bails cleanly if pollEpoch advances mid-await
+  vm.runInContext(`floorReloadDirty = true; lastActiveFloor = 'f1';`, sandbox);
+  const origLoadFloors = sandbox.loadFloors;
+  sandbox.loadFloors = async () => { vm.runInContext('pollEpoch++;', sandbox); };
+  assert.equal(await sandbox.reloadActiveFloorFromPoll(), null);
+  assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
+  sandbox.loadFloors = origLoadFloors;
+});

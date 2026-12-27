@@ -232,22 +232,27 @@ class StripePathMixin:
         d2_min, best_sample = min(((hx - s[0]) ** 2 + (hy - s[1]) ** 2, s) for s in samples)
         return (best_sample, d2_min) if d2_min <= corridor_r2 else None
 
+    def _robot_half_w(self) -> float:
+        return float((getattr(self, "kinematics", None) or {}).get("d_half_w", 0.1680))
+
     def _hit_blocks_corridor(self, hx: float, hy: float, samples: list, is_edge: bool, corridor_r2: float):
         found = self._nearest_corridor_sample(hx, hy, samples, corridor_r2)
         if found is None:
             return None
         (sx, sy, s_val, ux, uy), d2_min = found
         if not is_edge:
-            return (s_val, d2_min <= 0.175 * 0.175 and s_val <= 1.25)
+            dc_r = max(0.10, self._robot_half_w() + 0.007)
+            return (s_val, d2_min <= dc_r * dc_r and s_val <= 1.25)
         return edge_hit_corridor((hx - sx) * ux + (hy - sy) * uy, (hx - sx) * (-uy) + (hy - sy) * ux, s_val)
 
     def _scan_blocked_ready(self, pts: list) -> bool:
         return bool(pts and len(pts) >= 2 and self._last_scan_ts > 0 and (time.monotonic() - self._last_scan_ts) <= 4.0)
 
     def _corridor_radius(self) -> float:
+        hw = self._robot_half_w()
         if self.motion_profile == "edge":
-            return 0.155
-        return 0.165 if self.motion_profile == "clean" else 0.180
+            return max(0.08, hw - 0.013)
+        return max(0.09, hw - 0.003) if self.motion_profile == "clean" else max(0.10, hw + 0.012)
 
     def _tally_corridor_hits(self, hits: list, samples: list, is_edge: bool, r2: float) -> tuple:
         hit_count, min_s, dead_center = 0, 1e9, False

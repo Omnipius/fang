@@ -25,11 +25,11 @@ def parse_ha_ext_pwr(raw: str):
 
 
 def fuel_entity_override_key() -> str:
-    return "NEATO_HA_FUEL_ENTITY" if os.environ.get("NEATO_HA_FUEL_ENTITY") else "NEATO_ENTITY_FUEL_SENSOR"
+    return "NEATO_HA_FUEL_ENTITY" if os.environ.get("NEATO_HA_FUEL_ENTITY", "").strip() else "NEATO_ENTITY_FUEL_SENSOR"
 
 
 def charging_entity_override_key() -> str:
-    return "NEATO_HA_CHARGING_ENTITY" if os.environ.get("NEATO_HA_CHARGING_ENTITY") else "NEATO_ENTITY_CHARGING_BINARY"
+    return "NEATO_HA_CHARGING_ENTITY" if os.environ.get("NEATO_HA_CHARGING_ENTITY", "").strip() else "NEATO_ENTITY_CHARGING_BINARY"
 
 
 def _apply_standby_fuel(mgr, raw_fuel, calibrate_fn) -> None:

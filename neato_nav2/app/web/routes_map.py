@@ -38,6 +38,13 @@ from web.map_render import (  # noqa: F401
     _render_static_map_png as _render_static_map_png_impl,
 )
 from web.routes_control import _json_bg, run_bg
+from web.routes_map_helpers import (
+    apply_patches_to_file as _apply_patches_to_file,
+    copy_map_atomic as _copy_map_atomic,
+    parse_layer_flags as _parse_layer_flags,
+    remove_file_quiet as _remove_file_quiet,
+    valid_patch_item as _valid_patch_item,
+)
 
 
 def _render_static_map_png(
@@ -53,68 +60,19 @@ def _render_static_map_png(
     return _render_static_map_png_impl(layer, meta, show_lidar, show_ir, paths=paths, layer_flags=layer_flags)
 
 
-def _flag_on(query, key: str, default: bool) -> bool:
-    if key not in query:
-        return default
-    raw = (query.get(key) or "").strip().lower()
-    return default if not raw else (raw not in ("0", "false", "no"))
-
-
-def _parse_layer_flags(query) -> tuple:
-    show_lidar = _flag_on(query, "lidar", True)
-    show_ir = _flag_on(query, "ir", True)
-    granular_keys = ("legs", "ir_both", "ir_only", "glass", "low", "recessed")
-    if not any(k in query for k in granular_keys):
-        return show_lidar, show_ir, None
-    flags = {
-        "lidar": show_lidar,
-        "legs": _flag_on(query, "legs", show_lidar),
-        "ir_both": _flag_on(query, "ir_both", show_ir and show_lidar),
-        "ir_only": _flag_on(query, "ir_only", show_ir),
-        "glass": _flag_on(query, "glass", show_ir),
-        "low": _flag_on(query, "low", show_ir),
-        "recessed": _flag_on(query, "recessed", show_ir),
-    }
-    return show_lidar, show_ir, flags
-
-
-def _remove_file_quiet(p: str):
-    try:
-        if os.path.exists(p):
-            os.remove(p)
-    except Exception:
-        pass
-
-
 def _remove_live_env_files():
     ap = _active_map_paths()
     for p in (ap["live_env_delta"], ap["live_env_pgm"], ap["live_env_yaml"]):
         _remove_file_quiet(p)
 
 
-def _copy_map_atomic(src: str, dst: str):
-    tmp = f"{dst}.tmp.{os.getpid()}.pgm"
-    shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
-
-
-def _apply_one_patch(arr: np.ndarray, p: dict, h: int, w: int):
-    r0, r1 = max(0, int(p["r0"])), min(h, int(p["r1"]))
-    c0, c1 = max(0, int(p["c0"])), min(w, int(p["c1"]))
-    if r0 < r1 and c0 < c1:
-        arr[r0:r1, c0:c1] = max(0, min(255, int(p["val"])))
-
-
-def _apply_patches_to_file(path: str, patches: list) -> str:
-    with Image.open(path) as im:
-        arr = np.array(im.convert("L"), dtype=np.uint8)
-    h, w = arr.shape
-    for p in patches:
-        _apply_one_patch(arr, p, h, w)
-    tmp_p = f"{path}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(arr, mode="L").save(tmp_p, format="PPM")
-    os.replace(tmp_p, path)
-    return f"{w}x{h}"
+def _with_mapping_lock(fn, *args) -> dict:
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"success": False, "message": "Another mapping operation is already in progress"}
+    try:
+        return fn(*args)
+    finally:
+        _MAPPING_OP_LOCK.release()
 
 
 def _active_map_paths():
@@ -200,6 +158,10 @@ def _clear_restored_aux(maps_dir: str, hd: str) -> None:
 
 
 def _do_map_restore_raw(mgr) -> dict:
+    return _with_mapping_lock(_do_map_restore_raw_impl, mgr)
+
+
+def _do_map_restore_raw_impl(mgr) -> dict:
     ap = _active_map_paths()
     if not os.path.exists(ap["map_raw_pgm"]):
         return {"success": False, "message": "No raw backup map found"}
@@ -226,6 +188,10 @@ def _patch_targets(include_raw: bool) -> list:
 
 
 def _do_map_patch_cells(mgr, patches: list, include_raw: bool) -> dict:
+    return _with_mapping_lock(_do_map_patch_cells_impl, mgr, patches, include_raw)
+
+
+def _do_map_patch_cells_impl(mgr, patches: list, include_raw: bool) -> dict:
     changed = {os.path.basename(p): _apply_patches_to_file(p, patches) for p in _patch_targets(include_raw) if os.path.exists(p)}
     _remove_live_env_files()
     rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, _active_map_paths()["map_pgm"])
@@ -274,7 +240,7 @@ def _features_excluding(fid: str) -> list:
     return [f for f in load_sensor_features(_active_map_paths()["sensor_features_json"]) if f.get("id") != fid]
 
 
-def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
+def _delete_sensor_feature_impl(mgr, fid: str) -> dict:
     ap = _active_map_paths()
     new_feats = _features_excluding(fid)
     maps_dir = ap["maps_dir"]
@@ -283,6 +249,12 @@ def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
     if os.path.exists(ap["map_lidar_pgm"]) and os.path.exists(ap["map_pgm"]):
         _rebuild_ir_after_feature_delete(mgr, new_feats, maps_dir)
     return {"success": True, "remaining": len(new_feats)}
+
+
+def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
+    if not fid:
+        return {"success": False, "error": "Feature id is required"}
+    return _with_mapping_lock(_delete_sensor_feature_impl, mgr, fid)
 
 
 def _should_use_live_map(layer: str, stack_mode: str) -> bool:
@@ -323,7 +295,7 @@ def _quiet_remap_body_err(mission, data: dict):
     if not isinstance(data, dict):
         return "Request body must be a JSON object"
     ms_state = (mission.get_status() or {}).get("state")
-    return f"Cannot start quiet remap while mission is {ms_state}" if ms_state in ("running", "recharging", "stopping") else None
+    return f"Cannot start quiet remap while mission is {ms_state}" if ms_state in ("running", "recharging", "stopping", "paused") else None
 
 
 def _validate_quiet_remap_req(mission, data: dict):
@@ -416,11 +388,18 @@ async def _handle_explore_status_req(mgr):
     return web.json_response(res)
 
 
+async def _handle_delete_sensor_feature_req(request, mgr):
+    fid = (request.query.get("id") or "").strip()
+    if not fid:
+        return web.json_response({"success": False, "error": "Feature id is required"}, status=400)
+    return await _json_bg(_delete_sensor_feature_sync, mgr, fid)
+
+
 def _register_layer_routes(app, mgr):
     app.router.add_get("/api/map.png", lambda r: _handle_map_png_req(r, mgr))
     app.router.add_get("/api/map/layers", lambda _: _json_bg(_map_layers_payload, mgr))
     app.router.add_get("/api/mapping/explore_status", lambda _: _handle_explore_status_req(mgr))
-    app.router.add_delete("/api/map/sensor_features", lambda r: _json_bg(_delete_sensor_feature_sync, mgr, (r.query.get("id") or "").strip()))
+    app.router.add_delete("/api/map/sensor_features", lambda r: _handle_delete_sensor_feature_req(r, mgr))
 
 
 def _render_cleaned_png(mgr, mission) -> bytes:
@@ -458,11 +437,22 @@ async def _handle_map_start_req(request, mgr, mission):
     return web.json_response(await run_bg(_start_mapping_mode_sync, mgr, mission, data))
 
 
+def _all_patches_valid(patches) -> bool:
+    return isinstance(patches, list) and bool(patches) and all(_valid_patch_item(p) for p in patches)
+
+
+def _extract_valid_patches(data):
+    if not isinstance(data, dict):
+        return None
+    patches = data.get("patches")
+    return patches if _all_patches_valid(patches) else None
+
+
 async def _handle_map_patch_cells_req(request, mgr):
     data = await _read_json_dict_or_empty(request)
-    patches = data.get("patches") or []
-    if not isinstance(patches, list) or not patches:
-        return web.json_response({"error": "patches list required"}, status=400)
+    patches = _extract_valid_patches(data)
+    if patches is None:
+        return web.json_response({"error": "valid patches list required"}, status=400)
     return web.json_response(await run_bg(_do_map_patch_cells, mgr, patches, bool(data.get("include_raw", False))))
 
 

@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Pure helper functions for map layer flags, patch validation, and atomic file ops."""
+
+import math
+import os
+import shutil
+
+import numpy as np
+from PIL import Image
+
+
+def flag_on(query, key: str, default: bool) -> bool:
+    if key not in query:
+        return default
+    raw = (query.get(key) or "").strip().lower()
+    return default if not raw else (raw not in ("0", "false", "no"))
+
+
+def parse_layer_flags(query) -> tuple:
+    show_lidar = flag_on(query, "lidar", True)
+    show_ir = flag_on(query, "ir", True)
+    granular_keys = ("legs", "ir_both", "ir_only", "glass", "low", "recessed")
+    if not any(k in query for k in granular_keys):
+        return show_lidar, show_ir, None
+    flags = {
+        "lidar": show_lidar,
+        "legs": flag_on(query, "legs", show_lidar),
+        "ir_both": flag_on(query, "ir_both", show_ir and show_lidar),
+        "ir_only": flag_on(query, "ir_only", show_ir),
+        "glass": flag_on(query, "glass", show_ir),
+        "low": flag_on(query, "low", show_ir),
+        "recessed": flag_on(query, "recessed", show_ir),
+    }
+    return show_lidar, show_ir, flags
+
+
+def remove_file_quiet(p: str) -> None:
+    try:
+        if os.path.exists(p):
+            os.remove(p)
+    except Exception:
+        pass
+
+
+def copy_map_atomic(src: str, dst: str) -> None:
+    tmp = f"{dst}.tmp.{os.getpid()}.pgm"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def is_finite_num(val) -> bool:
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def valid_patch_item(p) -> bool:
+    return isinstance(p, dict) and all(k in p and is_finite_num(p[k]) for k in ("r0", "r1", "c0", "c1", "val"))
+
+
+def apply_one_patch(arr: np.ndarray, p: dict, h: int, w: int) -> None:
+    r0, r1 = max(0, int(p["r0"])), min(h, int(p["r1"]))
+    c0, c1 = max(0, int(p["c0"])), min(w, int(p["c1"]))
+    if r0 < r1 and c0 < c1:
+        arr[r0:r1, c0:c1] = max(0, min(255, int(p["val"])))
+
+
+def apply_patches_to_file(path: str, patches: list) -> str:
+    with Image.open(path) as im:
+        arr = np.array(im.convert("L"), dtype=np.uint8)
+    h, w = arr.shape
+    for p in patches:
+        apply_one_patch(arr, p, h, w)
+    tmp_p = f"{path}.tmp.{os.getpid()}.pgm"
+    Image.fromarray(arr, mode="L").save(tmp_p, format="PPM")
+    os.replace(tmp_p, path)
+    return f"{w}x{h}"
