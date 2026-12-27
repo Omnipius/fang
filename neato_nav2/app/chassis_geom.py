@@ -12,10 +12,15 @@ DEFAULT_BRUSH_WIDTH = 0.280
 DEFAULT_BRUSH_DEPTH = 0.105
 
 
+_RECT_SHAPE_ALIASES = frozenset(("rect", "square", "rectangle"))
+
+
 def normalize_chassis_shape(kin: dict | None) -> str:
-    """Return 'round' or 'd_shape' from kinematics mapping."""
+    """Return 'round', 'rect', or 'd_shape' from kinematics mapping."""
     raw = str((kin or {}).get("chassis_shape", "d_shape")).strip().lower()
-    return "round" if raw == "round" else "d_shape"
+    if raw == "round":
+        return "round"
+    return "rect" if raw in _RECT_SHAPE_ALIASES else "d_shape"
 
 
 def normalize_wall_sensor(kin: dict | None) -> str:
@@ -108,19 +113,46 @@ def chassis_rear_radius_m(kin: dict | None) -> float:
     return _opt_float(kin, "d_rear_r", DEFAULT_D_REAR_R, lo=0.08, hi=0.6)
 
 
+def _rect_corner_radius(fx: float, rr: float, hw: float, corner_r: float) -> float:
+    return max(0.0, min(_safe_finite_float(corner_r, 0.025, lo=0.0, hi=0.5), min(fx + rr, hw * 2.0) * 0.45))
+
+
+def _rect_box_clearance(px: float, py: float, d_front_x: float, d_rear_r: float, d_half_w: float, corner_r: float = 0.025) -> float:
+    fx = _safe_finite_float(d_front_x, DEFAULT_D_FRONT_X, lo=0.08, hi=0.6)
+    rr = _safe_finite_float(d_rear_r, DEFAULT_D_REAR_R, lo=0.08, hi=0.6)
+    hw = _safe_finite_float(d_half_w, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
+    r_fil = _rect_corner_radius(fx, rr, hw, corner_r)
+    cx, hx = 0.5 * (fx - rr), 0.5 * (fx + rr) - r_fil
+    dx, dy = abs(px - cx) - hx, abs(py) - (hw - r_fil)
+    base = max(dx, dy) if (dx <= 0.0 and dy <= 0.0) else math.hypot(max(0.0, dx), max(0.0, dy))
+    return base - r_fil
+
+
 def chassis_corner_radius_m(kin: dict | None) -> float:
     """Return front-corner swing radius (m) for corner creep/backup maneuvers."""
-    if normalize_chassis_shape(kin) == "round":
+    shape = normalize_chassis_shape(kin)
+    if shape == "round":
         return chassis_radius_m(kin)
     fx, hw = chassis_front_x_m(kin), chassis_half_w_m(kin)
-    r_fil = _clamped_corner_r(_opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5), fx, hw)
+    rr = chassis_rear_radius_m(kin)
+    r_fil = _rect_corner_radius(fx, rr, hw, _opt_float(kin, "corner_r", 0.025, lo=0.0, hi=0.5)) if shape == "rect" else _clamped_corner_r(_opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5), fx, hw)
     return math.hypot(fx - r_fil, hw - r_fil) + r_fil
+
+
+def _rect_swing_radius_m(kin: dict | None) -> float:
+    fx, rr, hw = chassis_front_x_m(kin), chassis_rear_radius_m(kin), chassis_half_w_m(kin)
+    r_fil = _rect_corner_radius(fx, rr, hw, _opt_float(kin, "corner_r", 0.025, lo=0.0, hi=0.5))
+    ext_x = max(fx, rr)
+    return math.hypot(ext_x - r_fil, hw - r_fil) + r_fil
 
 
 def chassis_swing_radius_m(kin: dict | None) -> float:
     """Return max axle-to-perimeter swing radius (m) for an in-place 360-deg spin."""
-    if normalize_chassis_shape(kin) == "round":
+    shape = normalize_chassis_shape(kin)
+    if shape == "round":
         return chassis_radius_m(kin)
+    if shape == "rect":
+        return _rect_swing_radius_m(kin)
     return max(chassis_corner_radius_m(kin), chassis_rear_radius_m(kin), chassis_half_w_m(kin))
 
 
@@ -163,6 +195,17 @@ def _d_box_clearance(px: float, py: float, d_front_x: float, d_half_w: float, co
     return base - r_fil
 
 
+def _non_round_clearance(px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, norm: str, corner_r: float, d_rear_r) -> float:
+    if norm == "rect":
+        rr = float(d_rear_r) if d_rear_r is not None else max(float(d_half_w), abs(float(rear_cx)) + float(d_half_w))
+        return _rect_box_clearance(px, py, d_front_x, rr, d_half_w, corner_r=corner_r)
+    if px >= rear_cx:
+        return _d_box_clearance(px, py, d_front_x, d_half_w, corner_r=corner_r)
+    rcx = _safe_finite_float(rear_cx, 0.0, lo=-0.6, hi=0.6)
+    hw = _safe_finite_float(d_half_w, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
+    return math.hypot(px - rcx, py) - hw
+
+
 def chassis_point_clearance(
     px: float,
     py: float,
@@ -172,17 +215,15 @@ def chassis_point_clearance(
     shape: str = "d_shape",
     radius_m: float = DEFAULT_D_HALF_W,
     corner_r: float = 0.018,
+    d_rear_r: float = None,
 ) -> float:
     """Signed clearance (m) from robot-frame point (px, py) to chassis boundary."""
     if not (math.isfinite(px) and math.isfinite(py)):
         return float("inf")
-    if str(shape).strip().lower() == "round":
+    norm = normalize_chassis_shape({"chassis_shape": shape})
+    if norm == "round":
         return math.hypot(px, py) - _safe_finite_float(radius_m, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
-    if px >= rear_cx:
-        return _d_box_clearance(px, py, d_front_x, d_half_w, corner_r=corner_r)
-    rcx = _safe_finite_float(rear_cx, 0.0, lo=-0.6, hi=0.6)
-    hw = _safe_finite_float(d_half_w, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
-    return math.hypot(px - rcx, py) - hw
+    return _non_round_clearance(px, py, d_front_x, d_half_w, rear_cx, norm, corner_r, d_rear_r)
 
 
 def _round_perimeter_points(radius_m: float, count: int = 16) -> list[tuple[float, float]]:
@@ -209,6 +250,22 @@ def _d_shape_perimeter_points(d_front_x: float, d_half_w: float, d_rear_r: float
     return pts
 
 
+def _rect_perimeter_points(d_front_x: float, d_half_w: float, d_rear_r: float, corner_r: float = 0.025) -> list[tuple[float, float]]:
+    fx, rr, hw = float(d_front_x), float(d_rear_r), float(d_half_w)
+    r_fil = _rect_corner_radius(fx, rr, hw, corner_r)
+    inset = round(r_fil * (1.0 - math.sqrt(0.5)), 4)
+    pts = [
+        (fx - inset, hw - inset), (fx, 0.0), (fx - inset, -(hw - inset)),
+        (-rr + inset, -(hw - inset)), (-rr, 0.0), (-rr + inset, hw - inset),
+    ]
+    for i in range(1, 5):
+        lx = -rr + r_fil + (fx + rr - 2.0 * r_fil) * (i / 5.0)
+        pts.extend(((lx, hw), (lx, -hw)))
+    for ly in (-0.5 * max(0.0, hw - r_fil), 0.5 * max(0.0, hw - r_fil)):
+        pts.extend(((fx, ly), (-rr, ly)))
+    return pts
+
+
 def chassis_perimeter_points(
     d_front_x: float,
     d_half_w: float,
@@ -217,7 +274,10 @@ def chassis_perimeter_points(
     radius_m: float = None,
     corner_r: float = 0.018,
 ) -> list[tuple[float, float]]:
-    """Sample robot-frame perimeter points for D-shape or round chassis clearance checks."""
-    if str(shape).strip().lower() == "round":
+    """Sample robot-frame perimeter points for D-shape, rect, or round chassis clearance checks."""
+    norm = normalize_chassis_shape({"chassis_shape": shape})
+    if norm == "round":
         return _round_perimeter_points(float(d_half_w if radius_m is None else radius_m))
+    if norm == "rect":
+        return _rect_perimeter_points(d_front_x, d_half_w, d_rear_r, corner_r=corner_r)
     return _d_shape_perimeter_points(d_front_x, d_half_w, d_rear_r, corner_r=corner_r)

@@ -148,6 +148,8 @@ def live_or_static_meta(mgr):
         "furniture_outlines": [] if mgr.stack_mode == "mapping" else load_furniture_outlines(),
         "chassis_shape": kin.get("chassis_shape", "d_shape"),
         "chassis_radius_m": kin.get("chassis_radius_m", 0.168),
+        "d_front_x": kin.get("d_front_x", 0.1525), "d_half_w": kin.get("d_half_w", 0.168),
+        "d_rear_r": kin.get("d_rear_r", 0.1836), "corner_r": kin.get("corner_r", 0.018),
         "wall_sensor": kin.get("wall_sensor", "right"),
     }
     dock = compute_dock_meta(m)
@@ -324,13 +326,15 @@ async def h_calib_step(request):
     status, err, code = await run_bg(_start_calib_step_locked, c["mgr"], c["mission"], c["calibrator"], step_name)
     return web.json_response({"error": err}, status=code) if err else web.json_response({"started": True, "step": step_name, "status": status})
 async def h_calib_apply(request):
+    from robot_profiles import sync_active_robot_kinematics
     calibrator = _ctx(request)["calibrator"]
-    try: saved = await run_bg(calibrator.apply_draft); return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
+    try: saved = await run_bg(calibrator.apply_draft); await run_bg(sync_active_robot_kinematics, saved); return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
     except RuntimeError as exc: return web.json_response({"error": str(exc)}, status=409)
     except Exception as exc: return web.json_response({"error": str(exc)}, status=400)
 async def h_calib_reset(request):
+    from robot_profiles import sync_active_robot_kinematics
     calibrator = _ctx(request)["calibrator"]
-    try: saved = await run_bg(calibrator.reset_defaults)
+    try: saved = await run_bg(calibrator.reset_defaults); await run_bg(sync_active_robot_kinematics, saved)
     except RuntimeError as exc: return web.json_response({"error": str(exc)}, status=409)
     return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
 

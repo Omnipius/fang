@@ -250,9 +250,19 @@ test('index.html has zero inline event handlers and matches layer checkboxes & s
   assert.match(html, /<details class="sec" id="sec_diag">/);
   assert.doesNotMatch(html, /btn_estop/, 'Giant E-Stop button must be removed');
   assert.doesNotMatch(html, /E-Stop/, 'E-Stop label must be removed');
-  const menuRobot = html.slice(html.indexOf('id="menu_robot"'), html.indexOf('class="zoom-group"'));
-  assert.doesNotMatch(menuRobot, /btn_engage|btn_undock|btn_disengage/);
-  const diagSec = html.slice(html.indexOf('id="sec_diag"'));
+  const menuRobot = html.slice(html.indexOf('id="menu_robot"'), html.indexOf('id="menu_mapping"'));
+  assert.doesNotMatch(menuRobot, /btn_engage|btn_undock|btn_disengage|floor_select|theme_select/);
+  const menuMapping = html.slice(html.indexOf('id="menu_mapping"'), html.indexOf('id="menu_settings"'));
+  assert.match(menuMapping, /id="floor_select"/);
+  const menuSettings = html.slice(html.indexOf('id="menu_settings"'), html.indexOf('</header>'));
+  assert.match(menuSettings, /id="theme_select"/);
+  assert.match(menuSettings, /id="sec_diag"/);
+  assert.ok(html.indexOf('id="foot"') < html.indexOf('id="map_wrap"'), '#foot instruction hint must appear above #map_wrap');
+  assert.match(html, /id="btn_rotate_view"[^>]*>[^<]*Rotate</);
+  assert.doesNotMatch(html, /id="ko_sync"/);
+  assert.doesNotMatch(html, /Vac ON/);
+  assert.match(html, /<details class="sec-mini" id="sec_clean_opts">/);
+  const diagSec = html.slice(html.indexOf('id="sec_diag"'), html.indexOf('</header>'));
   assert.match(diagSec, /id="diag_badges"/);
   assert.match(diagSec, /id="motion_txt"/);
   assert.match(diagSec, /id="btn_engage"/);
@@ -569,7 +579,6 @@ test('renderStatus badges, error details, and draw() overlays render all branche
   assert.match(getEl('motion_txt').innerText, /Motion: A/);
   assert.match(getEl('err_txt').innerText, /\[E_STUCK\] Stuck/);
   assert.match(getEl('err_hint').innerText, /Keep-Out/i);
-  assert.equal(getEl('ko_sync').innerText, 'Syncing');
   assert.equal(sandbox.segStrokeColor('edge'), '#06b6d4');
   assert.equal(sandbox.segStrokeColor('stripe'), '#06b6d4');
   assert.equal(sandbox.segStrokeColor('edge_rev'), '#64748b');
@@ -1192,7 +1201,7 @@ test('Wave L UI fixes: inactive floor delete, startup error isolation, pollEpoch
   assert.equal(vm.runInContext('simPath', sandbox), null);
   // 8. index.html uses <h1> + ui_dlg_select; styles.css wraps banners and aligns --map-max-h
   const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
-  assert.match(html, /<h1>__ROBOT_NAME__ Control<\/h1>/);
+  assert.match(html, /<h1[^>]*>__ROBOT_NAME__ Control<\/h1>/);
   assert.match(html, /id="ui_dlg_select"/);
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
   assert.match(css, /\.banner\{[^}]*flex-wrap:wrap/);
@@ -3021,4 +3030,86 @@ test('Wave AN review v37: U1 HTMLCollection swatches, U2-U5/U7 plan abort/timeou
   vm.runInContext('activeMissionStatsShown = false;', sandbox);
   sandbox.syncRunningPreviewState({ state: 'running' });
   assert.equal(getEl('preview_stats').innerText, '');
+});
+
+test('Wave AO user findings: Set Pose drag & aim, rect/round/d_shape hull, multi-robot, tuning, manual/preset calib', async () => {
+  const calls = [];
+  const ctx = loadAppSandbox(async (url, opts) => {
+    const body = opts?.body ? JSON.parse(opts.body) : null;
+    calls.push({ url, method: opts?.method || 'GET', body });
+    if (url === 'api/meta') return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url === 'api/floors') return { ok: true, status: 200, json: async () => ({ active_floor_id: 'main', floors: [{ id: 'main', name: 'Main' }] }) };
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url === 'api/robots' && !opts?.body) return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'Slugo', model: 'neato_d3_d7', host: '10.5.20.125', port: 9100, default_floor: 'main', tuning: { lane_spacing_m: 0.19, suction_preset: 'normal', side_brush_enabled: false } }], models: [{ id: 'neato_d3_d7', label: 'Neato D3-D7', chassis_shape: 'd_shape' }, { id: 'generic_rect', label: 'Rect', chassis_shape: 'rect' }], tuning_schema: [{ key: 'lane_spacing_m', label: 'Lane Spacing', group: 'planning', type: 'float', unit: 'm', min: 0.12, max: 0.35, step: 0.005, default: 0.19 }, { key: 'suction_preset', label: 'Suction', group: 'driving', type: 'select', unit: '', options: ['eco', 'normal', 'turbo'], default: 'normal' }, { key: 'side_brush_enabled', label: 'Side Brush', group: 'sensors', type: 'bool', unit: '', default: false }] }) };
+    if (url === 'api/robots' || url.startsWith('api/robots/default/activate') || url === 'api/robots/r2/activate') return { ok: true, status: 200, json: async () => ({ success: true, active_robot: 'r2', robot: { id: 'r2', name: 'Upstairs' }, robots: [{ id: 'default', name: 'Slugo', model: 'neato_d3_d7', host: '10.5.20.125', port: 9100, default_floor: 'main', tuning: {} }, { id: 'r2', name: 'Upstairs', model: 'generic_rect', host: '10.5.20.126', port: 9100, default_floor: 'main', tuning: {} }], models: [{ id: 'neato_d3_d7', label: 'Neato D3-D7' }], tuning_schema: [] }) };
+    if (url === 'api/robots/default/tuning' && (!opts?.method || opts.method === 'GET')) return { ok: true, status: 200, json: async () => ({ success: true, tuning: { lane_spacing_m: 0.21, suction_preset: 'normal', side_brush_enabled: false }, tuning_schema: [{ key: 'lane_spacing_m', label: 'Lane Spacing', group: 'planning', type: 'float', unit: 'm', min: 0.12, max: 0.35, step: 0.005, default: 0.19 }, { key: 'suction_preset', label: 'Suction', group: 'driving', type: 'select', unit: '', options: ['eco', 'normal', 'turbo'], default: 'normal' }, { key: 'side_brush_enabled', label: 'Side Brush', group: 'sensors', type: 'bool', unit: '', default: false }] }) };
+    if (url === 'api/robots/default/tuning' || url === 'api/robots/default/tuning/reset') return { ok: true, status: 200, json: async () => ({ success: true, tuning: { lane_spacing_m: 0.19, suction_preset: 'normal', side_brush_enabled: false } }) };
+    if (url === 'api/robots/default' && opts?.method === 'PATCH') return { ok: true, status: 200, json: async () => ({ success: true, active_robot: 'default', robots: [{ id: 'default', name: 'Slugo', model: 'neato_d3_d7', host: '10.5.20.125', port: 9100, default_floor: 'main', tuning: {} }], models: [{ id: 'neato_d3_d7', label: 'Neato D3-D7' }], tuning_schema: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true, saved: { chassis_shape: 'rect', wheel_base_m: 0.255 }, status: { active: false, saved: { chassis_shape: 'rect', wheel_base_m: 0.255 }, draft: {} } }) };
+  });
+  const { sandbox, getEl } = ctx;
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0], chassis_shape: "rect", d_front_x: 0.165, d_rear_r: 0.165, d_half_w: 0.165 }; st = { status: { amcl: [1,1,0] }, mission: {} };', sandbox);
+  // Set Pose: drag-and-release commits POST api/initialpose
+  sandbox.setMode('set_pose');
+  assert.match(getEl('foot').innerText, /orientation/i);
+  sandbox.startPosePointer({ pointerId: 1 }, [1.0, 1.0]);
+  sandbox.aimPoseDraft([2.0, 1.0]);
+  sandbox.finishPosePointer({ pointerId: 1 });
+  await new Promise((r) => setTimeout(r, 10));
+  const ipCall = calls.find((c) => c.url === 'api/initialpose');
+  assert.ok(ipCall, 'expected POST api/initialpose');
+  assert.ok(Math.abs(ipCall.body.yaw) < 0.01);
+  // Set Pose: tap -> mouse follow aim -> second tap commits
+  calls.length = 0;
+  sandbox.setMode('set_pose');
+  sandbox.startPosePointer({ pointerId: 2 }, [1.0, 1.0]);
+  sandbox.finishPosePointer({ pointerId: 2 });
+  assert.equal(calls.filter((c) => c.url === 'api/initialpose').length, 0);
+  sandbox.aimPoseDraft([1.0, 2.0]);
+  sandbox.startPosePointer({ pointerId: 3 }, [1.0, 2.0]);
+  sandbox.finishPosePointer({ pointerId: 3 });
+  await new Promise((r) => setTimeout(r, 10));
+  const ipCall2 = calls.find((c) => c.url === 'api/initialpose');
+  assert.ok(ipCall2 && Math.abs(ipCall2.body.yaw - Math.PI / 2) < 0.05);
+  // Robot hull renders rect without errors
+  sandbox.drawRobotHull({ amcl: [1, 1, 0] });
+  assert.equal(sandbox.shapeLabel('rect'), 'Square / Rect');
+  assert.equal(sandbox.shapeLabel('round'), 'Round');
+  assert.equal(sandbox.shapeLabel('d_shape'), 'D-shape');
+  // Robots, Tuning modal, Manual/Preset calib
+  await sandbox.loadRobots();
+  assert.equal(getEl('robot_select').children.length, 1);
+  await sandbox.openTuningModal();
+  assert.equal(getEl('tuning_body').children.length, 3);
+  await sandbox.resetOneTuning('lane_spacing_m');
+  assert.ok(calls.some((c) => c.url === 'api/robots/default/tuning/reset'));
+  await sandbox.saveManualCalib();
+  assert.ok(calls.some((c) => c.url === 'api/calibration/manual'));
+  await sandbox.loadCalibModelPreset();
+  assert.ok(calls.some((c) => c.url === 'api/calibration/preset'));
+  await sandbox.startAutoCalAll();
+  assert.ok(calls.some((c) => c.url === 'api/calibration/auto_start'));
+  // Save tuning, restore all defaults, open/save/close robot modal, switch & delete robot
+  await sandbox.saveTuningModal();
+  assert.ok(calls.some((c) => c.url === 'api/robots/default/tuning' && c.method === 'PATCH'));
+  const rstAllProm = sandbox.resetAllTuning();
+  getEl('ui_dlg_ok').onclick();
+  await rstAllProm;
+  await sandbox.updateRobotDefaultFloor('main');
+  sandbox.openRobotModal(false);
+  getEl('rd_name').value = 'Upstairs';
+  getEl('rd_host').value = '10.5.20.126';
+  await sandbox.saveRobotModal({ preventDefault() {} });
+  sandbox.openRobotModal(true);
+  sandbox.closeRobotModal();
+  await sandbox.switchRobot('r2');
+  const delProm = sandbox.deleteOtherRobot();
+  await Promise.resolve();
+  getEl('ui_dlg_ok').onclick();
+  await delProm;
+  assert.ok(calls.some((c) => c.method === 'DELETE' && c.url.startsWith('api/robots/')));
+  // Settings menu closes cleanly with closeMenus
+  getEl('menu_settings').open = true;
+  assert.equal(sandbox.closeMenus('menu_robot'), true);
+  assert.equal(getEl('menu_settings').open, false);
 });

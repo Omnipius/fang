@@ -63,12 +63,22 @@ def _coerce_bool(val, default_val: bool) -> bool:
     return _coerce_bool_num(val, default_val) if isinstance(val, (int, float)) else default_val
 
 
+def _norm_kin_enum(key: str, val):
+    if key == "chassis_shape":
+        from chassis_geom import normalize_chassis_shape
+        return normalize_chassis_shape({"chassis_shape": val})
+    if key == "wall_sensor":
+        from chassis_geom import normalize_wall_sensor
+        return normalize_wall_sensor({"wall_sensor": val})
+    return val
+
+
 def coerce_kin_field(key: str, val, default_val):
     out = coerce_value(val, default_val)
     bounds = _KIN_FLOAT_BOUNDS.get(key)
     if bounds is not None and isinstance(out, float):
         return max(bounds[0], min(bounds[1], out))
-    return out
+    return _norm_kin_enum(key, out)
 
 
 def _pair_deg_int(val):
@@ -146,7 +156,9 @@ def _apply_env_choice(out: dict, env_name: str, key: str, allowed: tuple):
 def apply_env_kinematics_defaults(out: dict):
     """Apply optional env overrides for wheelbase, chassis shape/radius, brush, laser offsets, and wall sensor."""
     apply_wheel_base_env(out)
-    _apply_env_choice(out, "NEATO_CHASSIS_SHAPE", "chassis_shape", ("d_shape", "round"))
+    _apply_env_choice(out, "NEATO_CHASSIS_SHAPE", "chassis_shape", ("d_shape", "round", "rect", "square", "rectangle"))
+    if out.get("chassis_shape") in ("square", "rectangle"):
+        out["chassis_shape"] = "rect"
     if os.environ.get("NEATO_CHASSIS_SHAPE", "").strip().lower() == "round":
         out["laser_x_offset"] = 0.0
         out["laser_y_offset"] = 0.0

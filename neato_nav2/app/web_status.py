@@ -147,6 +147,8 @@ def create_app():
     register_floor_routes(app, mgr, mission)
     register_map_routes(app, mgr, mission)
     register_zone_routes(app, mgr, mission)
+    from web.routes_robots import register_robot_routes
+    register_robot_routes(app, mgr, mission, calibrator)
     return app
 
 

@@ -19,10 +19,14 @@ let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorS
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
 let planOverlaySeq = 0, activeMissionStatsShown = false, cleanDispatchEpoch = 0, pollPending = false;
 let planAbortCtrl = null, activePlanReq = null, planBusyKind = '', planElapsedTimer = null, dialogColorDirty = false;
+let poseDraft = null, robotEditId = '', robotsData = { active_robot: '', robots: [], models: [], tuning_schema: [] };
+const MENU_IDS = ['menu_mapping', 'menu_robot', 'menu_settings'];
+const MANUAL_KIN_KEYS = ['wheel_base_m', 'chassis_radius_m', 'd_front_x', 'd_half_w', 'd_rear_r', 'corner_r', 'laser_x_offset', 'laser_y_offset', 'brush_width_m', 'brush_offset_x_m', 'wall_sensor_zero_mm'];
+const SET_POSE_HINT = 'Click & drag (or tap, then aim & tap) to place robot and set orientation. Esc cancels.';
 let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map(), zoneOpsInFlight = new Set();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
-const DEFAULT_FOOT_HINT = 'Click the map to select zones, draw keep-out areas, or set a navigation goal.';
+const DEFAULT_FOOT_HINT = 'Click the map to select zones, draw keep-out areas, set robot pose, or set a navigation goal.';
 const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
 const TOP_SERVER_LAYERS = new Set(['legs', 'live_obs']);
 const MAP_LAYER_IDS = [
@@ -43,7 +47,7 @@ const SEG_PHASE_RANKS = {
   stripe: 2, transit_stripe: 2,
 };
 const ACTIVE_PHASE_RANKS = { edge: 0, furniture: 1, stripe: 2, done: 3 };
-const MODE_BTN_IDS = { select: 'm_select', nav: 'm_nav', draw_ko: 'm_ko', draw_bo: 'm_bo', draw_divider: 'm_div' };
+const MODE_BTN_IDS = { select: 'm_select', nav: 'm_nav', set_pose: 'm_pose', draw_ko: 'm_ko', draw_bo: 'm_bo', draw_divider: 'm_div' };
 const BOT_HULL_PTS = [
   [0.162, 0.145], [0.162, -0.145], [0.145, -0.168], [0.0, -0.168],
   [-0.062, -0.150], [-0.115, -0.115], [-0.150, -0.062], [-0.162, 0.0],
@@ -833,7 +837,7 @@ function closeOneMenu(id) {
 }
 function closeMenus(exceptId = '') {
   let closed = false;
-  ['menu_mapping', 'menu_robot'].forEach((id) => {
+  MENU_IDS.forEach((id) => {
     if (id !== exceptId && closeOneMenu(id)) closed = true;
   });
   return closed;
@@ -1050,6 +1054,7 @@ async function init() {
     await loadMeta();
     await refreshZones();
     await loadFloors();
+    await loadRobots();
   } catch (e) {
     const msg = `Startup failed: ${e.message || e}. Retrying...`;
     setFoot(msg);
@@ -1447,20 +1452,21 @@ function restoreDrawbarFocus(m, prevMode, fromDrawbar) {
     document.getElementById(MODE_BTN_IDS[prevMode] || 'm_select')?.focus?.();
   }
 }
+function applyModeHint(m) {
+  const hints = { select: DEFAULT_FOOT_HINT, set_pose: SET_POSE_HINT, nav: 'Click anywhere on the floor to send the robot there.' };
+  if (hints[m]) { setFoot(hints[m]); return; }
+  if (isDrawMode(m)) cv?.focus?.();
+}
 function setMode(m, forceFocusReturn = false) {
   const prevMode = mode;
   const fromDrawbar = forceFocusReturn || !!document.getElementById('drawbar')?.contains?.(document.activeElement);
   drawEpoch++;
-  mode = m; polyPts = []; hoverWorld = null; dragVertexIdx = -1; dragPointerId = null;
+  mode = m; polyPts = []; hoverWorld = null; dragVertexIdx = -1; dragPointerId = null; poseDraft = null;
   clearModeButtons();
   const btn = document.getElementById(MODE_BTN_IDS[m]);
-  if (btn) {
-    btn.classList.add('active');
-    btn.setAttribute?.('aria-pressed', 'true');
-  }
+  if (btn) { btn.classList.add('active'); btn.setAttribute?.('aria-pressed', 'true'); }
   updateDrawbarUI(m);
-  if (m === 'select') setFoot(DEFAULT_FOOT_HINT);
-  else if ((m === 'draw_ko' || m === 'draw_bo' || m === 'draw_divider') && cv?.focus) cv.focus();
+  applyModeHint(m);
   restoreDrawbarFocus(m, prevMode, fromDrawbar);
   draw();
 }
@@ -2418,6 +2424,7 @@ function renderErrorBanner(err, m) {
 }
 function renderKeepoutBadge(ks) {
   const kb = document.getElementById('ko_sync');
+  if (!kb) return;
   const okTxt = st.nav_state === 'standby' ? 'Standby' : 'Nav2 Synced';
   kb.innerText = ks.ok ? okTxt : (ks.message || 'Pending');
   kb.className = 'badge badge-xs ' + (ks.ok ? 'ok' : 'warn');
@@ -2701,8 +2708,21 @@ function drawLiveScan(s) {
   });
   ctx.restore();
 }
-function traceRobotOutline(p, botPt, isRound) {
-  if (!isRound) { tracePathPts(BOT_HULL_PTS, botPt, true); return; }
+function normChassisShape(raw) {
+  const s = String(raw || meta?.chassis_shape || 'd_shape').toLowerCase();
+  if (s === 'round') return 'round';
+  return (s === 'rect' || s === 'square' || s === 'rectangle') ? 'rect' : 'd_shape';
+}
+function traceRectOutline(botPt) {
+  const fx = isFiniteNum(meta?.d_front_x) ? meta.d_front_x : 0.165;
+  const rr = isFiniteNum(meta?.d_rear_r) ? meta.d_rear_r : 0.165;
+  const hw = isFiniteNum(meta?.d_half_w) ? meta.d_half_w : 0.165;
+  tracePathPts([[fx, hw], [fx, -hw], [-rr, -hw], [-rr, hw]], botPt, true);
+}
+function traceRobotOutline(p, botPt, shape) {
+  const norm = typeof shape === 'boolean' ? (shape ? 'round' : 'd_shape') : normChassisShape(shape);
+  if (norm === 'rect') { traceRectOutline(botPt); return; }
+  if (norm !== 'round') { tracePathPts(BOT_HULL_PTS, botPt, true); return; }
   const rawR = meta?.chassis_radius_m;
   const rM = (isFiniteNum(rawR) && rawR > 0) ? rawR : 0.168;
   const [cx, cy] = worldToCanvas(p[0], p[1]);
@@ -2715,20 +2735,40 @@ function drawRobotHeading(p, botPt) {
   ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
   ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(ax, ay); ctx.stroke();
 }
+function makeBotPt(p) {
+  const th = p[2] || 0, cth = Math.cos(th), sth = Math.sin(th);
+  return (pt) => worldToCanvas(p[0] + pt[0] * cth - pt[1] * sth, p[1] + pt[0] * sth + pt[1] * cth);
+}
 function drawRobotHull(s) {
-  const p = animPose || pickDisplayPose(s), th = p[2] || 0;
-  const cth = Math.cos(th), sth = Math.sin(th);
-  const botPt = (pt) => worldToCanvas(p[0] + pt[0] * cth - pt[1] * sth, p[1] + pt[0] * sth + pt[1] * cth);
-  const isRound = String(meta?.chassis_shape || '').toLowerCase() === 'round';
+  const p = animPose || pickDisplayPose(s), botPt = makeBotPt(p);
+  const shape = normChassisShape(meta?.chassis_shape);
   ctx.save();
-  traceRobotOutline(p, botPt, isRound);
+  traceRobotOutline(p, botPt, shape);
   ctx.fillStyle = '#f43f5e'; ctx.fill();
   ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
-  if (!isRound) {
+  if (shape !== 'round') {
     tracePathPts(BOT_BRUSH_PTS, botPt, true);
     ctx.fillStyle = '#38bdf8'; ctx.fill();
   }
   drawRobotHeading(p, botPt);
+  ctx.restore();
+}
+function drawPoseDraft() {
+  if (!poseDraft) return;
+  const p = [poseDraft.x, poseDraft.y, poseDraft.yaw], botPt = makeBotPt(p);
+  const [rx, ry] = worldToCanvas(p[0], p[1]), [ax, ay] = botPt([0.32, 0.0]);
+  ctx.save();
+  traceRobotOutline(p, botPt, normChassisShape(meta?.chassis_shape));
+  ctx.fillStyle = 'rgba(56,189,248,0.42)'; ctx.fill();
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.strokeStyle = '#f8fafc'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(ax, ay); ctx.stroke();
+  drawUprightText(rx, ry - 14, () => {
+    const deg = Math.round((poseDraft.yaw * 180) / Math.PI);
+    ctx.fillStyle = '#38bdf8'; ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 2.5;
+    ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center';
+    ctx.strokeText(`${deg}°`, 0, 0); ctx.fillText(`${deg}°`, 0, 0);
+  });
   ctx.restore();
 }
 function drawOutlinesIfEnabled() {
@@ -2749,6 +2789,7 @@ function draw() {
   drawLiveScan(s);
   if (meta.dock) drawDockMarker(meta.dock);
   drawRobotHull(s);
+  drawPoseDraft();
   if (viewRotated) ctx.restore();
 }
 
@@ -2797,14 +2838,65 @@ function tryStartVertexDrag(ev, pt) {
   cv.setPointerCapture?.(ev.pointerId);
   return true;
 }
+function startPosePointer(ev, pt) {
+  cv.setPointerCapture?.(ev.pointerId);
+  suppressClickOnce = true;
+  if (poseDraft && poseDraft.phase === 'aim') {
+    poseDraft.phase = 'aim_drag';
+    poseDraft.pointerId = ev.pointerId;
+    aimPoseDraft(pt);
+    return;
+  }
+  const curYaw = Number((animPose || pickDisplayPose(st.status || {}))[2] || 0);
+  poseDraft = { x: pt[0], y: pt[1], yaw: curYaw, pointerId: ev.pointerId, phase: 'drag', dragged: false };
+  setFoot('Drag (or release and move pointer) to set orientation.');
+  draw();
+}
+function aimPoseDraft(pt) {
+  if (!poseDraft || !pt) return;
+  const dx = pt[0] - poseDraft.x, dy = pt[1] - poseDraft.y;
+  if (Math.hypot(dx, dy) < 0.05) return;
+  poseDraft.yaw = Math.atan2(dy, dx);
+  if (poseDraft.phase === 'drag') poseDraft.dragged = true;
+  draw();
+}
+async function commitPoseDraft() {
+  const draft = poseDraft;
+  poseDraft = null;
+  if (!draft) return;
+  const x = Number(draft.x.toFixed(3)), y = Number(draft.y.toFixed(3)), yaw = Number(draft.yaw.toFixed(4));
+  const res = await callApi('api/initialpose', { x, y, yaw, has_yaw: true });
+  if (res && res.success !== false) {
+    animPose = [x, y, yaw]; targetPose = [x, y, yaw];
+    setFoot(`Pose updated to (${x.toFixed(2)}, ${y.toFixed(2)}, ${Math.round((yaw * 180) / Math.PI)}°).`);
+    setMode('select');
+    return;
+  }
+  draw();
+}
+function finishPosePointer(ev) {
+  if (!poseDraft || poseDraft.pointerId !== ev.pointerId) return false;
+  if (poseDraft.phase === 'drag' && !poseDraft.dragged) {
+    poseDraft.phase = 'aim';
+    poseDraft.pointerId = null;
+    setFoot('Move pointer (or tap & drag) to rotate robot, then click/release to confirm.');
+    draw();
+    return true;
+  }
+  void commitPoseDraft();
+  return true;
+}
+function tryStartPan(ev) {
+  if (zoomFactor <= 1.01 || !isMousePointer(ev)) return;
+  panState = { x: ev.clientX, y: ev.clientY, sl: mapWrap.scrollLeft || 0, st: mapWrap.scrollTop || 0, moved: false };
+  panPointerId = ev.pointerId;
+  cv.setPointerCapture?.(ev.pointerId);
+}
 function startSinglePointerAction(ev) {
   const pt = eventWorldXY(ev);
-  if (!pt || tryStartVertexDrag(ev, pt)) return;
-  if (zoomFactor > 1.01 && isMousePointer(ev)) {
-    panState = { x: ev.clientX, y: ev.clientY, sl: mapWrap.scrollLeft || 0, st: mapWrap.scrollTop || 0, moved: false };
-    panPointerId = ev.pointerId;
-    cv.setPointerCapture?.(ev.pointerId);
-  }
+  if (!pt) return;
+  if (mode === 'set_pose') { startPosePointer(ev, pt); return; }
+  if (!tryStartVertexDrag(ev, pt)) tryStartPan(ev);
 }
 function maybeStartPointerPinch() {
   if (!touchPinching && activePointers.size >= 2) {
@@ -2844,12 +2936,16 @@ function moveDraggedVertex(ev) {
   suppressClickOnce = true;
   draw();
 }
+function shouldAimPoseOnMove(ev) {
+  return Boolean(poseDraft && (poseDraft.phase === 'aim' || ev.pointerId === poseDraft.pointerId));
+}
 function handlePointerMove(ev) {
   if (activePointers.has(ev.pointerId)) activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
   if (touchPinching || activePointers.size >= 2) {
     maybeMovePointerPinch();
     return;
   }
+  if (shouldAimPoseOnMove(ev)) { aimPoseDraft(eventWorldXY(ev)); return; }
   if (dragVertexIdx >= 0 && ev.pointerId === dragPointerId && dragVertexIdx < polyPts.length && meta) {
     moveDraggedVertex(ev);
     return;
@@ -2860,15 +2956,17 @@ function clearPointerDragPan(pid) {
   if (pid === dragPointerId) { dragVertexIdx = -1; dragPointerId = null; }
   if (pid === panPointerId) { panState = null; panPointerId = null; }
 }
+function releaseSuppressClick() {
+  if (!suppressClickOnce || activePointers.size !== 0) return;
+  suppressClickUntil = Date.now() + 400;
+  suppressClickOnce = false;
+}
 function handlePointerUp(ev) {
-  const wasTracked = activePointers.delete(ev.pointerId);
-  if (!wasTracked) return;
+  if (!activePointers.delete(ev.pointerId)) return;
   if (activePointers.size === 0 || (activePointers.size < 2 && !touchPinching)) endPinch();
+  if (finishPosePointer(ev)) return;
   clearPointerDragPan(ev.pointerId);
-  if (suppressClickOnce && activePointers.size === 0) {
-    suppressClickUntil = Date.now() + 400;
-    suppressClickOnce = false;
-  }
+  releaseSuppressClick();
 }
 
 function resetCalibDisplay() {
@@ -2935,11 +3033,15 @@ function formatCalibStatus(c) {
   if (c.error) return [`ERROR: ${c.error}`, 'var(--calib-err)'];
   return formatCalibIdleOrActive(c);
 }
+function shapeLabel(raw) {
+  const s = normChassisShape(raw);
+  if (s === 'round') return 'Round';
+  return s === 'rect' ? 'Square / Rect' : 'D-shape';
+}
 function formatCalibUserSummary(k) {
   if (!k || !isFiniteNum(k.wheel_base_m)) return '';
-  const shape = String(k.chassis_shape || 'd_shape').toLowerCase() === 'round' ? 'Round' : 'D-shape';
   const widthTxt = isFiniteNum(k.d_half_w) ? ` · Width ${(k.d_half_w * 2).toFixed(3)} m` : '';
-  return `${shape} · Wheelbase ${k.wheel_base_m.toFixed(3)} m${widthTxt}`;
+  return `${shapeLabel(k.chassis_shape)} · Wheelbase ${k.wheel_base_m.toFixed(3)} m${widthTxt}`;
 }
 const CALIB_WALL_COPY = {
   left: ['1. Left Side Flush', "Place the robot's left side flat against a wall.", 'Measure Left'],
@@ -2996,6 +3098,287 @@ function syncCalibStatusIfKept(c, opts) {
   const [txt, col] = formatCalibStatus(c);
   stEl.innerText = txt; stEl.style.color = col;
 }
+function syncCalibShapeVisibility(shape) {
+  const isRound = normChassisShape(shape) === 'round';
+  const rWrap = document.getElementById('cm_wrap_radius');
+  if (rWrap) rWrap.hidden = !isRound;
+  ['cm_wrap_front', 'cm_wrap_halfw', 'cm_wrap_rear', 'cm_wrap_corner'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.hidden = isRound;
+  });
+}
+function setElValue(id, val) {
+  const el = document.getElementById(id);
+  if (el) el.value = val;
+}
+function syncManualCalibInputs(k) {
+  const shape = normChassisShape(k?.chassis_shape);
+  setElValue('cal_shape_select', shape);
+  setElValue('cal_wall_select', String(k?.wall_sensor || 'right').toLowerCase());
+  MANUAL_KIN_KEYS.forEach((key) => {
+    if (isFiniteNum(k?.[key])) setElValue(`cm_${key}`, String(k[key]));
+  });
+  const cwEl = document.getElementById('cm_lds_is_cw');
+  if (cwEl) cwEl.checked = !!k?.lds_is_cw;
+  syncCalibShapeVisibility(shape);
+}
+function fillSelectOpts(sel, items, selectedVal, labelFn) {
+  if (!sel) return;
+  const opts = items.map((item) => {
+    const o = document.createElement('option');
+    o.value = item.id;
+    o.textContent = labelFn ? labelFn(item) : (item.label || item.name || item.id);
+    o.selected = item.id === selectedVal;
+    return o;
+  });
+  appendChildren(sel, opts);
+}
+function populateCalibModelSelect() {
+  const curRobot = currentRobotObj();
+  const models = Array.isArray(robotsData.models) ? robotsData.models : [];
+  fillSelectOpts(document.getElementById('cal_model_select'), models, curRobot?.model || 'neato_d3_d7');
+}
+function readManualCalibPayload() {
+  const out = {
+    chassis_shape: normChassisShape(document.getElementById('cal_shape_select')?.value),
+    wall_sensor: String(document.getElementById('cal_wall_select')?.value || 'right'),
+    lds_is_cw: !!document.getElementById('cm_lds_is_cw')?.checked,
+  };
+  MANUAL_KIN_KEYS.forEach((key) => {
+    const raw = Number(document.getElementById(`cm_${key}`)?.value);
+    if (Number.isFinite(raw)) out[key] = raw;
+  });
+  return out;
+}
+async function saveManualCalib() {
+  const res = await callApi('api/calibration/manual', readManualCalibPayload());
+  if (!res || res.success === false) return;
+  if (res.status) renderCalibData(res.status);
+  loadMeta().catch(() => {});
+  showToast('Manual calibration saved.');
+}
+async function loadCalibModelPreset() {
+  const model = document.getElementById('cal_model_select')?.value || 'neato_d3_d7';
+  const res = await callApi('api/calibration/preset', { model });
+  if (!res || res.success === false) return;
+  if (res.status) renderCalibData(res.status);
+  loadRobots().catch(() => {});
+  loadMeta().catch(() => {});
+  showToast(`Loaded ${model} defaults.`);
+}
+async function startAutoCalAll() {
+  const res = await callApi('api/calibration/auto_start', {});
+  const el = document.getElementById('cal_auto_msg');
+  if (el) el.innerText = res?.message || (res?.success === false ? 'Auto-calibration failed.' : 'Auto-calibration started.');
+}
+function currentRobotObj() {
+  const list = Array.isArray(robotsData.robots) ? robotsData.robots : [];
+  return list.find((r) => r.id === robotsData.active_robot) || list[0] || null;
+}
+function renderRobotControls() {
+  const list = Array.isArray(robotsData.robots) ? robotsData.robots : [];
+  const active = currentRobotObj();
+  fillSelectOpts(document.getElementById('robot_select'), list, active?.id || '', (r) => r.name || r.id);
+  fillSelectOpts(document.getElementById('robot_default_floor'), knownFloors, active?.default_floor || activeFloorId, (f) => trimOrFallbackFloor(f.name, f.id));
+  const delBtn = document.getElementById('btn_robot_del');
+  if (delBtn) delBtn.disabled = list.length <= 1;
+  populateCalibModelSelect();
+}
+async function loadRobots() {
+  try {
+    const data = await apiRequest('api/robots', null, 'GET');
+    if (data && Array.isArray(data.robots)) { robotsData = data; renderRobotControls(); }
+  } catch { /* optional on standalone mocks */ }
+}
+async function switchRobot(robotId) {
+  if (!robotId || robotId === robotsData.active_robot) return;
+  const res = await callApi(`api/robots/${encodeURIComponent(robotId)}/activate`, { switch_floor: true });
+  if (res && res.success !== false) {
+    robotsData = res;
+    renderRobotControls();
+    await loadMeta();
+    await loadFloors();
+    await refreshZonesSafe();
+    showToast(`Active robot: ${res.robot?.name || robotId}`);
+  } else {
+    renderRobotControls();
+  }
+}
+async function updateRobotDefaultFloor(floorId) {
+  const active = currentRobotObj();
+  if (!active || !floorId) return;
+  const res = await callApi(`api/robots/${encodeURIComponent(active.id)}`, { default_floor: floorId }, 'PATCH');
+  if (res && res.success !== false) { robotsData = res; renderRobotControls(); showToast('Updated default map.'); }
+}
+function fillRobotInputVals(active) {
+  setElValue('rd_name', active ? active.name : '');
+  setElValue('rd_host', active ? active.host : 'neato-vacuum.local');
+  setElValue('rd_port', String(active ? active.port : 9100));
+  setElValue('rd_switch', active ? (active.bridge_switch_entity || '') : '');
+}
+function fillRobotModalFields(active) {
+  const titleEl = document.getElementById('robot_dlg_title');
+  if (titleEl) titleEl.innerText = active ? `Edit Robot: ${active.name}` : 'Add Robot';
+  const modelId = active ? active.model : 'neato_d3_d7';
+  const floorId = active ? active.default_floor : activeFloorId;
+  fillSelectOpts(document.getElementById('rd_model'), robotsData.models || [], modelId);
+  fillSelectOpts(document.getElementById('rd_floor'), knownFloors, floorId, (f) => trimOrFallbackFloor(f.name, f.id));
+  fillRobotInputVals(active);
+}
+function openRobotModal(editMode) {
+  closeMenus();
+  const active = editMode ? currentRobotObj() : null;
+  robotEditId = active ? active.id : '';
+  fillRobotModalFields(active);
+  const dlg = document.getElementById('robot_modal');
+  if (dlg?.showModal) dlg.showModal();
+  else if (dlg) dlg.open = true;
+}
+function closeRobotModal() {
+  const dlg = document.getElementById('robot_modal');
+  if (dlg?.close) dlg.close();
+  else if (dlg) dlg.open = false;
+}
+function elVal(id, fb = '') {
+  return document.getElementById(id)?.value || fb;
+}
+function readRobotModalPayload() {
+  return {
+    name: elVal('rd_name'), model: elVal('rd_model', 'neato_d3_d7'),
+    host: elVal('rd_host'), port: Number(elVal('rd_port', '9100')),
+    bridge_switch_entity: elVal('rd_switch'), default_floor: elVal('rd_floor', activeFloorId),
+  };
+}
+async function saveRobotModal(ev) {
+  ev?.preventDefault?.();
+  const url = robotEditId ? `api/robots/${encodeURIComponent(robotEditId)}` : 'api/robots';
+  const res = await callApi(url, readRobotModalPayload(), robotEditId ? 'PATCH' : 'POST');
+  if (!res || res.success === false) return;
+  robotsData = res;
+  renderRobotControls();
+  closeRobotModal();
+  showToast(robotEditId ? 'Robot updated.' : 'Robot added.');
+}
+async function pickOtherRobotId(others) {
+  if (others.length === 1) return others[0].id;
+  return showUiDialog('Delete Robot', 'Choose an inactive robot to delete:', { mode: 'select', options: others });
+}
+async function deleteOtherRobot() {
+  const others = (Array.isArray(robotsData.robots) ? robotsData.robots : []).filter((r) => r.id !== robotsData.active_robot);
+  if (!others.length) { showToast('Add another robot before deleting.'); return; }
+  const target = await pickOtherRobotId(others);
+  if (!target || !(await uiConfirm(`Delete robot "${target}"?`))) return;
+  const res = await callApi(`api/robots/${encodeURIComponent(target)}`, null, 'DELETE');
+  if (res && res.success !== false) { robotsData = res; renderRobotControls(); showToast('Robot deleted.'); }
+}
+function makeTuningInput(spec, curVal) {
+  if (spec.type === 'bool') {
+    const inp = document.createElement('input');
+    inp.type = 'checkbox'; inp.id = `tn_${spec.key}`; inp.checked = !!curVal;
+    return inp;
+  }
+  if (spec.type === 'select') {
+    const sel = document.createElement('select');
+    sel.id = `tn_${spec.key}`;
+    appendChildren(sel, spec.options.map((opt) => {
+      const o = document.createElement('option');
+      o.value = opt; o.textContent = opt; o.selected = opt === curVal;
+      return o;
+    }));
+    return sel;
+  }
+  const inp = document.createElement('input');
+  inp.type = 'number'; inp.id = `tn_${spec.key}`;
+  inp.min = String(spec.min); inp.max = String(spec.max); inp.step = String(spec.step);
+  inp.value = String(curVal ?? spec.default);
+  return inp;
+}
+function makeTuningRow(spec, tuning) {
+  const row = document.createElement('div');
+  row.className = 'tuning-row';
+  const lbl = document.createElement('label');
+  lbl.setAttribute?.('for', `tn_${spec.key}`);
+  lbl.textContent = spec.unit ? `${spec.label} (${spec.unit})` : spec.label;
+  const inp = makeTuningInput(spec, tuning?.[spec.key]);
+  const def = document.createElement('span');
+  def.className = 'tuning-def';
+  def.textContent = `def: ${spec.default}`;
+  const rst = document.createElement('button');
+  rst.type = 'button'; rst.className = 'sm'; rst.textContent = '↺';
+  rst.setAttribute?.('aria-label', `Restore default for ${spec.label}`);
+  rst.onclick = () => void resetOneTuning(spec.key);
+  appendChildren(row, [lbl, inp, def, rst]);
+  return row;
+}
+const TUNING_GROUPS = [['planning', 'Planning'], ['driving', 'Driving'], ['sensors', 'Sensors & Safety']];
+function renderTuningModal(tuning) {
+  const body = document.getElementById('tuning_body');
+  if (!body) return;
+  const schema = Array.isArray(robotsData.tuning_schema) ? robotsData.tuning_schema : [];
+  const groups = TUNING_GROUPS.map(([gid, title]) => {
+    const items = schema.filter((s) => s.group === gid);
+    const wrap = document.createElement('div');
+    wrap.className = 'tuning-group';
+    const h = document.createElement('div');
+    h.className = 'tuning-group-title';
+    h.textContent = title;
+    appendChildren(wrap, [h, ...items.map((spec) => makeTuningRow(spec, tuning))]);
+    return wrap;
+  });
+  appendChildren(body, groups);
+}
+async function openTuningModal() {
+  closeMenus();
+  await loadRobots();
+  const active = currentRobotObj();
+  if (!active) return;
+  const data = await apiRequest(`api/robots/${encodeURIComponent(active.id)}/tuning`, null, 'GET').catch(() => null);
+  if (data?.tuning_schema) robotsData.tuning_schema = data.tuning_schema;
+  renderTuningModal(data?.tuning || active.tuning || {});
+  const dlg = document.getElementById('tuning_modal');
+  if (dlg?.showModal) dlg.showModal();
+  else if (dlg) dlg.open = true;
+}
+function closeTuningModal() {
+  const dlg = document.getElementById('tuning_modal');
+  if (dlg?.close) dlg.close();
+  else if (dlg) dlg.open = false;
+}
+function readTuningInputVal(spec) {
+  const el = document.getElementById(`tn_${spec.key}`);
+  if (!el) return spec.default;
+  if (spec.type === 'bool') return !!el.checked;
+  if (spec.type === 'select') return el.value;
+  return Number(el.value);
+}
+async function saveTuningModal() {
+  const active = currentRobotObj();
+  if (!active) return;
+  const payload = {};
+  (robotsData.tuning_schema || []).forEach((s) => { payload[s.key] = readTuningInputVal(s); });
+  const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning`, payload, 'PATCH');
+  if (!res || res.success === false) return;
+  renderTuningModal(res.tuning);
+  await loadRobots();
+  showToast('Tuning saved.');
+}
+async function resetOneTuning(key) {
+  const active = currentRobotObj();
+  if (!active) return;
+  const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning/reset`, { key });
+  if (!res || res.success === false) return;
+  renderTuningModal(res.tuning);
+  await loadRobots();
+}
+async function resetAllTuning() {
+  const active = currentRobotObj();
+  if (!active || !(await uiConfirm('Restore all tuning values to model defaults?'))) return;
+  const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning/reset`, {});
+  if (!res || res.success === false) return;
+  renderTuningModal(res.tuning);
+  await loadRobots();
+  showToast('Restored all default tuning values.');
+}
 function renderCalibData(c, opts = {}) {
   const d = c.draft || {};
   calibLoading = false;
@@ -3008,6 +3391,8 @@ function renderCalibData(c, opts = {}) {
   const us = document.getElementById('calib_user_summary');
   if (us) us.innerText = formatCalibUserSummary(eff);
   updateCalibWallCopy(eff);
+  populateCalibModelSelect();
+  syncManualCalibInputs(eff);
   document.getElementById('calib_summary').innerText = formatCalibSummary(eff, c);
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
   syncButtonStates();
@@ -3175,13 +3560,13 @@ function alignMenuBody(el) {
   if (rect) applyMenuOffset(body, rect);
 }
 function realignOpenMenus() {
-  ['menu_mapping', 'menu_robot'].forEach((id) => {
+  MENU_IDS.forEach((id) => {
     const el = document.getElementById(id);
     if (el?.open) alignMenuBody(el);
   });
 }
 function bindMenuDismiss() {
-  ['menu_mapping', 'menu_robot'].forEach((id) => {
+  MENU_IDS.forEach((id) => {
     const el = document.getElementById(id);
     el?.addEventListener('toggle', () => {
       if (!el.open) return;
@@ -3190,7 +3575,7 @@ function bindMenuDismiss() {
     });
   });
   document.addEventListener?.('click', (ev) => {
-    ['menu_mapping', 'menu_robot'].forEach((id) => dismissMenuOutside(id, ev.target));
+    MENU_IDS.forEach((id) => dismissMenuOutside(id, ev.target));
   });
 }
 function onCalibModalClose() {
@@ -3210,6 +3595,10 @@ function bindControlInputs() {
   document.getElementById('layer_live_scan_cb')?.addEventListener('change', (ev) => { showLiveScan = !!ev?.target?.checked; saveLayerPrefs(); draw(); });
   document.getElementById('rooms_select_all')?.addEventListener('change', (ev) => toggleAllRooms(ev.target.checked));
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
+  document.getElementById('robot_select')?.addEventListener('change', (ev) => void switchRobot(ev.target.value));
+  document.getElementById('robot_default_floor')?.addEventListener('change', (ev) => void updateRobotDefaultFloor(ev.target.value));
+  document.getElementById('cal_shape_select')?.addEventListener('change', (ev) => syncCalibShapeVisibility(ev.target.value));
+  document.getElementById('robot_dlg_form')?.addEventListener('submit', (ev) => void saveRobotModal(ev));
   document.getElementById('theme_select')?.addEventListener('change', (ev) => { applyTheme(ev.target.value); saveUiPrefs(); });
   document.getElementById('calib_modal')?.addEventListener('close', onCalibModalClose);
   document.addEventListener?.('visibilitychange', onVisibilityChange);
@@ -3257,6 +3646,7 @@ function bindUiEvents() {
     ['btn_toast_close', hideToast],
     ['btn_clear_err', () => withBusy('btn_clear_err', () => callApi('api/error/clear'))],
     ['m_select', () => setMode('select')], ['m_nav', () => setMode('nav')],
+    ['m_pose', () => setMode('set_pose')],
     ['m_ko', () => setMode('draw_ko')], ['m_bo', () => setMode('draw_bo')],
     ['m_div', () => setMode('draw_divider')],
     ['btn_map_home', () => runMenuAction('btn_map_home', () => startMapping('stock_clean'))],
@@ -3265,7 +3655,13 @@ function bindUiEvents() {
     ['btn_engage', () => runMenuAction('btn_engage', () => callApi('api/engage'))],
     ['btn_undock', () => runMenuAction('btn_undock', () => callApi('api/undock'))],
     ['btn_disengage', () => runMenuAction('btn_disengage', () => callApi('api/disengage'))],
-    ['btn_calib', openCalib],
+    ['btn_calib', openCalib], ['btn_tuning', openTuningModal],
+    ['btn_robot_add', () => openRobotModal(false)], ['btn_robot_edit', () => openRobotModal(true)],
+    ['btn_robot_del', deleteOtherRobot], ['rd_cancel', closeRobotModal],
+    ['btn_tuning_close', closeTuningModal], ['btn_tuning_save', saveTuningModal],
+    ['btn_tuning_reset_all', resetAllTuning],
+    ['btn_cal_load_preset', loadCalibModelPreset], ['btn_cal_save_manual', saveManualCalib],
+    ['btn_cal_auto_all', startAutoCalAll],
     ['btn_floor_add', createFloor], ['btn_floor_rename', renameFloor], ['btn_floor_del', deleteFloor],
     ['btn_onboard_calib', openCalib], ['btn_onboard_map', () => withBusy('btn_onboard_map', () => startMapping('stock_clean'))],
     ['btn_rotate_view', toggleViewRotation],
