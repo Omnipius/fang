@@ -269,7 +269,7 @@ class ZonesManager:
 
     def _new_cleaning_zone_entry(self, zone: dict, existing: list) -> dict:
         name = _clean_opt_str(zone.get("name"), "Zone") or "Zone"
-        color = _clean_opt_str(zone.get("color"), "") or ROOM_PALETTE[len(existing) % len(ROOM_PALETTE)]
+        color = normalize_room_color(zone.get("color")) or ROOM_PALETTE[len(existing) % len(ROOM_PALETTE)]
         return {"id": self._resolve_cleaning_zone_id(zone, name, existing), "name": name, "color": color, "polygon": self._clean_polygon(zone.get("polygon"))}
 
     def upsert_cleaning_zone(self, zone: dict) -> dict:

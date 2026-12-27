@@ -127,7 +127,7 @@ def _all_targets_finite(dist: np.ndarray, targets) -> bool:
 
 
 def _try_coarse_dist(mask: np.ndarray, start_rc: tuple, bound_box, targets, r_f: float):
-    if bound_box is not None and not targets:
+    if not targets:
         return None
     dist = _downsample_dijkstra_grid(mask, start_rc, r_f, bound_box=bound_box, targets=targets)
     return dist if _all_targets_finite(dist, targets) else None

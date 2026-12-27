@@ -1,7 +1,7 @@
 inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
   pending_motor_update = false;
   uint32_t now_ms = esphome::millis();
-  float dt = (last_ctrl_ms > 0 && now_ms > last_ctrl_ms) ? ((now_ms - last_ctrl_ms) * 0.001f) : 0.10f;
+  float dt = (last_ctrl_ms > 0 && (int32_t)(now_ms - last_ctrl_ms) > 0) ? ((now_ms - last_ctrl_ms) * 0.001f) : 0.10f;
   last_ctrl_ms = now_ms;
   if (dt > 0.40f) dt = 0.40f;
   if (dt < 0.02f) dt = 0.02f;

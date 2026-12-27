@@ -73,6 +73,18 @@ def is_dock_job_running() -> bool:
     return cur_t is not None and cur_t.is_alive()
 
 
+def nav_busy_msg(ctx: dict):
+    """Return a user-facing reason if manual navigation is blocked, else None."""
+    from web.mission_runner import mission_is_busy
+    if getattr(ctx.get("calibrator"), "active", False) is True:
+        return "Stop hardware calibration before navigating"
+    if getattr(ctx["mgr"], "stack_mode", "") in ("mapping", "remap"):
+        return "Stop mapping before navigating"
+    if mission_is_busy(ctx.get("mission")) or is_dock_job_running():
+        return "Stop active mission or docking before navigating"
+    return None
+
+
 def _thread_joinable(t) -> bool:
     return t is not None and t.is_alive() and t is not threading.current_thread()
 

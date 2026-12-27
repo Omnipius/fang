@@ -148,6 +148,17 @@ def _pocket_v_vals(v_min: float, v_max: float, step_c: float, res: float = 0.05)
     return [va + i * (vb - va) / float(n_l - 1) for i in range(n_l)]
 
 
+def _bbox_slice(pts, shape: tuple, brush_r: float) -> tuple:
+    pad = int(math.ceil(brush_r)) + 1
+    rs, cs = [float(p[0]) for p in pts], [float(p[1]) for p in pts]
+    return (
+        max(0, int(math.floor(min(rs))) - pad),
+        min(shape[0], int(math.ceil(max(rs))) + pad + 1),
+        max(0, int(math.floor(min(cs))) - pad),
+        min(shape[1], int(math.ceil(max(cs))) + pad + 1),
+    )
+
+
 def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray, min_gain: int, brush_r: float = 2.5, min_seg_cells: float = 2.5):
     hits = np.nonzero(comp_mask[rs_s, cc_s] & (~cov_extra[rs_s, cc_s]))[0]
     if len(hits) < 2:
@@ -157,11 +168,12 @@ def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray
     p0, p1 = (float(rs_s[i0]), float(cc_s[i0])), (float(rs_s[i1]), float(cc_s[i1]))
     if i1 - i0 < 2 or math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < min_seg_cells:
         return None
-    tmp = np.zeros_like(comp_mask, dtype=bool)
-    _stamp_segment(tmp, p0, p1, brush_r=brush_r)
-    if int(np.count_nonzero(tmp & comp_mask & (~cov_extra))) < min_gain:
+    r0, r1, c0, c1 = _bbox_slice((p0, p1), comp_mask.shape, brush_r)
+    tmp = np.zeros((r1 - r0, c1 - c0), dtype=bool)
+    _stamp_segment(tmp, (p0[0] - r0, p0[1] - c0), (p1[0] - r0, p1[1] - c0), brush_r=brush_r)
+    if int(np.count_nonzero(tmp & comp_mask[r0:r1, c0:c1] & (~cov_extra[r0:r1, c0:c1]))) < min_gain:
         return None
-    cov_extra |= tmp
+    cov_extra[r0:r1, c0:c1] |= tmp
     return (p0, p1)
 
 
@@ -375,11 +387,13 @@ def _keep_high_value_probes(raw_probes: list, safe_leg: np.ndarray, z_mask: np.n
 
 
 def _maybe_keep_probe(kept: list, cur_cov: np.ndarray, pr: tuple, safe_leg, z_mask, br: float, res: float) -> None:
-    tmp = np.zeros_like(cur_cov, dtype=bool)
-    _stamp_polyline(tmp, pr, brush_r=br)
-    gain_m2, plen_m = int(np.count_nonzero(tmp & safe_leg & z_mask & (~cur_cov))) * res * res, _polyline_len(pr) * res
+    r0, r1, c0, c1 = _bbox_slice(pr, cur_cov.shape, br)
+    tmp = np.zeros((r1 - r0, c1 - c0), dtype=bool)
+    _stamp_polyline(tmp, [(p[0] - r0, p[1] - c0) for p in pr], brush_r=br)
+    gain_m2 = int(np.count_nonzero(tmp & safe_leg[r0:r1, c0:c1] & z_mask[r0:r1, c0:c1] & (~cur_cov[r0:r1, c0:c1]))) * res * res
+    plen_m = _polyline_len(pr) * res
     if probe_gain_worthy(gain_m2, plen_m):
-        cur_cov |= tmp
+        cur_cov[r0:r1, c0:c1] |= tmp
         kept.append((pr, gain_m2, plen_m))
 
 

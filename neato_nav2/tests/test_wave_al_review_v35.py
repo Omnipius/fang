@@ -39,7 +39,7 @@ class TestWaveAlFirmwareV35(unittest.TestCase):
         t50 = _read_fw("50_scheduler_and_wifi.h")
         self.assertIn("bool ma_normal = side_brush_ma_seen && side_brush_ma > 10 && side_brush_ma < SIDE_BRUSH_STALL_MA;", t50)
         self.assertIn("bool rpm_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||", t50)
-        self.assertIn("(rear_clear_until_ms != 0 && drop_clear_is_fwd)", t50)
+        self.assertIn("(rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms))", t50)
 
 
 class TestWaveAlDriverAndBrushV35(unittest.TestCase):

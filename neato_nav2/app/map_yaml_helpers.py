@@ -61,9 +61,10 @@ def _find_quoted_end(raw_val: str, q: str) -> int:
 
 
 def _strip_yaml_comment(raw_val: str) -> str:
-    if raw_val[:1] in ('"', "'"):
-        end = _find_quoted_end(raw_val, raw_val[0])
-        return raw_val[: end + 1] if end > 0 else raw_val.strip()
+    clean = _strip_yaml_props(raw_val)
+    if clean[:1] in ('"', "'"):
+        end = _find_quoted_end(clean, clean[0])
+        return (raw_val[: len(raw_val) - len(clean) + end + 1] if end > 0 else raw_val.strip())
     return re.split(r"(?:^|\s)#", raw_val, maxsplit=1)[0].strip()
 
 

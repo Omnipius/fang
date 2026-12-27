@@ -8,7 +8,7 @@ import math
 import numpy as np
 
 from grid_ops import area_cells_for_m2, cells_for_m
-from planner.cell_order import order_blocks_hk_multi
+from planner.cell_order import order_blocks_hk_multi, room_dmap_cache
 from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _route_on_mask
 from planner.stripe_planner import _brush_covered_cells, _choose_min_turn_stripes, _endpoint_dist, count_diversion_turns
 from planner.sweep_subdivider_helpers import (
@@ -433,10 +433,11 @@ def plan_subdivided_stripes(
     """Subdivide a room into 1- or 2-level critical-line sweep zones minimizing turns and deadhead."""
     r_f, sz_cache = max(0.01, float(res)), {}
     planner_args = (safe_nav, safe_walls, poly, lane_step, start_rc, r_f, ox, oy, h, leg_blocked, exit_rc)
-    whole = _cached_stripes(stripe_cleanable, sz_cache, planner_args)
-    if not whole["runs"] or int(np.count_nonzero(stripe_cleanable)) * r_f * r_f < 1.2:
-        return _small_room_result(whole)
-    whole_cand = _score_whole_candidate(whole, stripe_cleanable, planner_args, exit_rc)
-    cands = [whole_cand]
-    _eval_axis_partitions(cands, stripe_cleanable, _structural_split_mask(stripe_cleanable, leg_blocked, safe_walls, res=r_f), planner_args, sz_cache, lane_step, r_f, exit_rc)
-    return _select_best_partition(cands, whole_cand, whole_cand["_cost"])
+    with room_dmap_cache():
+        whole = _cached_stripes(stripe_cleanable, sz_cache, planner_args)
+        if not whole["runs"] or int(np.count_nonzero(stripe_cleanable)) * r_f * r_f < 1.2:
+            return _small_room_result(whole)
+        whole_cand = _score_whole_candidate(whole, stripe_cleanable, planner_args, exit_rc)
+        cands = [whole_cand]
+        _eval_axis_partitions(cands, stripe_cleanable, _structural_split_mask(stripe_cleanable, leg_blocked, safe_walls, res=r_f), planner_args, sz_cache, lane_step, r_f, exit_rc)
+        return _select_best_partition(cands, whole_cand, whole_cand["_cost"])

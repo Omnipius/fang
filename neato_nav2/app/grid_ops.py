@@ -173,7 +173,7 @@ def _build_8conn_csgraph(mask_2d: np.ndarray):
 
 
 def _cached_8conn_csgraph(mask_2d: np.ndarray):
-    key = (mask_2d.shape, np.ascontiguousarray(mask_2d, dtype=bool).tobytes())
+    key = (mask_2d.shape, np.packbits(np.ascontiguousarray(mask_2d, dtype=bool)).tobytes())
     with _CSGRAPH_CACHE_LOCK:
         g = _CSGRAPH_CACHE.get(key)
         if g is not None:

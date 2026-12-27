@@ -18,11 +18,12 @@ let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSe
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
 let planOverlaySeq = 0, activeMissionStatsShown = false, cleanDispatchEpoch = 0, pollPending = false;
+let planAbortCtrl = null, planBusyKind = '', planElapsedTimer = null, dialogColorDirty = false;
 let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map(), zoneOpsInFlight = new Set();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
 const DEFAULT_FOOT_HINT = 'Click the map to select zones, draw keep-out areas, or set a navigation goal.';
-const ROOM_PALETTE = ['#60a5fa', '#818cf8', '#34d399', '#fbbf24', '#f472b6', '#2dd4bf', '#c084fc', '#fb923c'];
+const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
 const TOP_SERVER_LAYERS = new Set(['legs', 'live_obs']);
 const MAP_LAYER_IDS = [
   ['legs', 'layer_legs_cb', true],
@@ -404,9 +405,13 @@ function setZoom(z, clientX = null, clientY = null, smooth = false) {
 function computeScale(m) {
   return Math.max(2, Math.min(4, Math.floor(1400 / Math.max(m.width, m.height))));
 }
-function buildFetchOptions(body, method) {
-  if (body === null) return { method };
-  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+function buildFetchOptions(body, method, signal = null) {
+  const opts = body === null ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  if (signal) opts.signal = signal;
+  return opts;
+}
+function isAbortError(e) {
+  return e?.name === 'AbortError';
 }
 function extractResponseError(data, status) {
   return data?.error || data?.message || `HTTP ${status}`;
@@ -415,8 +420,8 @@ async function parseJsonSafe(resp) {
   if (typeof resp.json !== 'function') return { data: null, parseErr: false };
   try { return { data: await resp.json(), parseErr: false }; } catch { return { data: null, parseErr: true }; }
 }
-async function apiRequest(url, body = null, method = 'POST') {
-  const resp = await fetch(url, buildFetchOptions(body, method));
+async function apiRequest(url, body = null, method = 'POST', reqOpts = {}) {
+  const resp = await fetch(url, buildFetchOptions(body, method, reqOpts.signal || null));
   const { data, parseErr } = await parseJsonSafe(resp);
   if (!resp.ok) {
     const err = new Error(extractResponseError(data, resp.status));
@@ -428,15 +433,16 @@ async function apiRequest(url, body = null, method = 'POST') {
   return data || {};
 }
 function handleCallApiError(url, e) {
+  if (isAbortError(e)) return { success: false, aborted: true };
   const msg = `Request failed (${url}): ${e.message || e}`;
   setFoot(msg);
   showToast(msg);
   if (e?.status === 409) void poll();
   return { success: false, error: msg, message: msg };
 }
-async function callApi(url, body = null, method = 'POST') {
+async function callApi(url, body = null, method = 'POST', reqOpts = {}) {
   try {
-    const r = await apiRequest(url, body, method);
+    const r = await apiRequest(url, body, method, reqOpts);
     if (r && r.success === false) {
       const msg = r.message || r.error || `Action failed (${url})`;
       setFoot(msg);
@@ -532,8 +538,8 @@ function syncCleanButtons(f) {
   const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking || f.calibOn || f.floorPending;
   setBtnDisabled('btn_clean_sel', blocked || !selectedRooms.size);
   setBtnDisabled('btn_clean_all', blocked || !f.zoneCount);
-  setBtnDisabled('btn_preview', blocked || !f.zoneCount);
-  setBtnDisabled('btn_sim', blocked || !f.zoneCount);
+  setBtnDisabled('btn_preview', blocked || !f.zoneCount || !!planBusyKind);
+  setBtnDisabled('btn_sim', blocked || !f.zoneCount || !!planBusyKind);
   setBtnDisabled('btn_quiet_remap', f.unmapped || f.mapBlocked);
   setBtnDisabled('btn_map_home', f.mapBlocked);
   setBtnDisabled('btn_onboard_map', f.mapBlocked);
@@ -634,15 +640,34 @@ function normalizeHexColor(v, fallback = ROOM_PALETTE[0]) {
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
   return isHexColor(s) ? s : fallback;
 }
+function applySwatchState(btn, on, focusable) {
+  btn.classList?.toggle('selected', on);
+  btn.setAttribute?.('aria-checked', on ? 'true' : 'false');
+  btn.setAttribute?.('tabindex', focusable ? '0' : '-1');
+}
 function syncDialogColorSwatches(swWrap, curColor) {
   if (!swWrap) return;
   const want = normalizeHexColor(curColor, '');
   const list = Array.isArray(swWrap.children) ? swWrap.children : [];
-  for (const btn of list) {
-    const on = btn.getAttribute?.('data-color') === want;
-    btn.classList?.toggle('selected', on);
-    btn.setAttribute?.('aria-checked', on ? 'true' : 'false');
-  }
+  const matchIdx = list.findIndex((b) => b.getAttribute?.('data-color') === want);
+  const focusIdx = matchIdx >= 0 ? matchIdx : 0;
+  list.forEach((btn, i) => applySwatchState(btn, i === matchIdx, i === focusIdx));
+}
+function selectDialogSwatch(colorEl, swWrap, hex) {
+  dialogColorDirty = true;
+  if (colorEl) colorEl.value = hex;
+  syncDialogColorSwatches(swWrap, hex);
+}
+const SWATCH_ARROW_DELTAS = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 };
+function onSwatchKeydown(ev, swWrap, colorEl) {
+  const delta = SWATCH_ARROW_DELTAS[ev?.key];
+  const list = Array.isArray(swWrap?.children) ? swWrap.children : [];
+  if (!delta || !list.length) return;
+  ev.preventDefault?.();
+  const curIdx = Math.max(0, list.findIndex((b) => b.getAttribute?.('tabindex') === '0'));
+  const next = list[(curIdx + delta + list.length) % list.length];
+  selectDialogSwatch(colorEl, swWrap, next.getAttribute?.('data-color') || ROOM_PALETTE[0]);
+  next.focus?.();
 }
 function makeDialogSwatch(hex, colorEl, swWrap) {
   const b = document.createElement('button');
@@ -652,10 +677,7 @@ function makeDialogSwatch(hex, colorEl, swWrap) {
   b.setAttribute('role', 'radio');
   b.setAttribute('data-color', hex);
   b.setAttribute('aria-label', `Color ${hex}`);
-  b.onclick = () => {
-    if (colorEl) colorEl.value = hex;
-    syncDialogColorSwatches(swWrap, hex);
-  };
+  b.onclick = () => selectDialogSwatch(colorEl, swWrap, hex);
   return b;
 }
 function configureDialogColor(modeName, opts) {
@@ -663,15 +685,17 @@ function configureDialogColor(modeName, opts) {
   const swWrap = document.getElementById('ui_dlg_swatches');
   const colorEl = document.getElementById('ui_dlg_color');
   const show = modeName === 'room_edit';
+  dialogColorDirty = false;
   if (wrap) wrap.hidden = !show;
   if (!show) return;
   const cur = normalizeHexColor(opts.color, ROOM_PALETTE[0]);
   if (colorEl) {
     colorEl.value = cur;
-    colorEl.oninput = () => syncDialogColorSwatches(swWrap, colorEl.value);
+    colorEl.oninput = () => { dialogColorDirty = true; syncDialogColorSwatches(swWrap, colorEl.value); };
   }
   if (!swWrap) return;
   appendChildren(swWrap, ROOM_PALETTE.map((hex) => makeDialogSwatch(hex, colorEl, swWrap)));
+  swWrap.onkeydown = (ev) => onSwatchKeydown(ev, swWrap, colorEl);
   syncDialogColorSwatches(swWrap, cur);
 }
 function readDialogColor() {
@@ -679,12 +703,12 @@ function readDialogColor() {
   return colorEl ? normalizeHexColor(colorEl.value, '') : '';
 }
 function roomEditDialogValue(inp) {
-  return { name: inp ? inp.value : '', color: readDialogColor() };
+  return { name: inp ? inp.value : '', color: dialogColorDirty ? readDialogColor() : '' };
 }
 function fallbackRoomEditDialog(msg, opts) {
-  const name = prompt(msg, opts.value || '');
+  const name = prompt(msg === 'Room name & color:' ? 'Room name:' : msg, opts.value || '');
   if (name === null) return Promise.resolve(null);
-  return Promise.resolve({ name, color: normalizeHexColor(opts.color, '') });
+  return Promise.resolve({ name, color: '' });
 }
 const NULL_CANCEL_MODES = new Set(['prompt', 'select', 'room_edit']);
 const TEXT_INPUT_MODES = new Set(['prompt', 'room_edit']);
@@ -728,13 +752,18 @@ function populateModalDialog(title, msg, opts, inp, sel, cancelBtn) {
   configureDialogInput(opts.mode, opts, inp, sel);
   cancelBtn.hidden = opts.mode === 'alert';
 }
+function clearModalColorHandlers() {
+  const colorEl = document.getElementById('ui_dlg_color');
+  if (colorEl) colorEl.oninput = null;
+  const swWrap = document.getElementById('ui_dlg_swatches');
+  if (swWrap) swWrap.onkeydown = null;
+}
 function bindModalHandlers(dlg, opts, inp, sel, okBtn, cancelBtn, form, resolve) {
   const cancelVal = dialogCancelValue(opts.mode);
   const done = (val) => {
     okBtn.onclick = null; cancelBtn.onclick = null; dlg.oncancel = null;
     if (form) form.onsubmit = null;
-    const colorEl = document.getElementById('ui_dlg_color');
-    if (colorEl) colorEl.oninput = null;
+    clearModalColorHandlers();
     dlg.close();
     activeDialogPromise = null;
     resolve(val);
@@ -898,6 +927,7 @@ function clearDragPanState() {
   panState = null; panPointerId = null;
 }
 function resetFloorUiState() {
+  abortActivePlanReq();
   pollEpoch++; planOverlaySeq++;
   mapLoadSeq++; cleanedLoadSeq++; metaLoadSeq++; zonesLoadSeq++; floorsLoadSeq++;
   lastLiveEnvVer = -1; dismissedPreviewRunId = null;
@@ -912,8 +942,10 @@ function resetFloorUiState() {
   if (mode !== 'select') setMode('select');
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
   lastCleanedVer = -1; mapImg = new Image(); cleanedImg = new Image();
+  if (cv && cv.width && cv.height) ctx.clearRect(0, 0, cv.width, cv.height);
   clearPreviewStats();
   renderLists();
+  renderOnboarding();
 }
 function trimOrFallbackFloor(val, fallback) {
   return (typeof val === 'string' && val.trim()) ? val.trim() : fallback;
@@ -1178,7 +1210,7 @@ async function syncMapFromPoll(envVer, now, expectedEp) {
     await refreshMappingMap(now, expectedEp);
   } else if (exitedMappingStack()) {
     await refreshExitedMappingMap(now, expectedEp);
-  } else if (envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0) {
+  } else if (envVer !== lastLiveEnvVer && lastLiveEnvVer >= 0 && mapLayers.live_obs) {
     refreshMapImg(buildMapUrl('e=' + envVer + '_' + now));
   }
 }
@@ -1598,6 +1630,7 @@ function handleDividerClick(wx, wy) {
   draw();
 }
 function clearStalePlanOnRoomChange() {
+  abortActivePlanReq();
   if (!isRobotBusyForPlan()) clearPlanOverlays();
   else planOverlaySeq++;
 }
@@ -1801,12 +1834,64 @@ function isRobotBusyForPlan() {
 function isPlanOverlayStale(mySeq, myEp) {
   return mySeq !== planOverlaySeq || myEp !== pollEpoch || isRobotBusyForPlan();
 }
-async function previewClean() {
-  await withBusy('btn_preview', async () => {
-    const mySeq = ++planOverlaySeq, myEp = pollEpoch;
-    const res = await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) });
-    if (!isPlanOverlayStale(mySeq, myEp)) applyPreviewResponse(res);
+function abortActivePlanReq() {
+  if (planElapsedTimer) { clearInterval(planElapsedTimer); planElapsedTimer = null; }
+  if (planAbortCtrl) { const ctrl = planAbortCtrl; planAbortCtrl = null; ctrl.abort(); }
+  planBusyKind = '';
+}
+function updatePlanWaitUi(msg) {
+  const ps = document.getElementById('preview_stats');
+  if (ps) ps.innerText = msg;
+  setFoot(msg);
+}
+function startPlanWait(btnId, waitLabel, startMsg) {
+  const btn = document.getElementById(btnId);
+  const orig = btn ? btn.innerText : '';
+  if (btn) { btn.innerText = waitLabel; btn.setAttribute?.('aria-busy', 'true'); }
+  const t0 = Date.now();
+  updatePlanWaitUi(startMsg);
+  if (typeof setInterval === 'function') {
+    planElapsedTimer = setInterval(() => updatePlanWaitUi(`${startMsg} (${Math.floor((Date.now() - t0) / 1000)}s)`), 1000);
+  }
+  return orig;
+}
+function finishPlanWait(btnId, origLabel) {
+  if (planElapsedTimer) { clearInterval(planElapsedTimer); planElapsedTimer = null; }
+  const btn = document.getElementById(btnId);
+  if (btn) { if (origLabel) btn.innerText = origLabel; btn.setAttribute?.('aria-busy', 'false'); }
+  planBusyKind = '';
+  planAbortCtrl = null;
+}
+function makePlanAbortCtrl() {
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  planAbortCtrl = ctrl;
+  const timerId = ctrl ? setTimeout(() => ctrl.abort(), 90000) : null;
+  return { ctrl, timerId };
+}
+async function execPlanRequest(url, ctrl, applyFn) {
+  const mySeq = ++planOverlaySeq, myEp = pollEpoch;
+  const reqOpts = ctrl ? { signal: ctrl.signal } : {};
+  const res = await callApi(url, { zone_ids: Array.from(selectedRooms) }, 'POST', reqOpts);
+  if (res?.aborted) { updatePlanWaitUi('Path planning cancelled.'); return; }
+  if (!isPlanOverlayStale(mySeq, myEp)) applyFn(res);
+}
+async function runPlanAction(btnId, kind, waitLabel, startMsg, url, applyFn) {
+  if (planBusyKind) return;
+  abortActivePlanReq();
+  planBusyKind = kind;
+  const { ctrl, timerId } = makePlanAbortCtrl();
+  const orig = startPlanWait(btnId, waitLabel, startMsg);
+  await withBusy(btnId, async () => {
+    try {
+      await execPlanRequest(url, ctrl, applyFn);
+    } finally {
+      if (timerId) clearTimeout(timerId);
+      finishPlanWait(btnId, orig);
+    }
   });
+}
+async function previewClean() {
+  await runPlanAction('btn_preview', 'preview', 'Previewing...', 'Computing route preview...', 'api/preview_coverage', applyPreviewResponse);
 }
 function formatSimSummary(sm) {
   const dur = Math.round(Number(sm.dur_s || 0));
@@ -1831,11 +1916,7 @@ function applySimResponse(res) {
   draw();
 }
 async function simClean() {
-  await withBusy('btn_sim', async () => {
-    const mySeq = ++planOverlaySeq, myEp = pollEpoch;
-    const res = await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) });
-    if (!isPlanOverlayStale(mySeq, myEp)) applySimResponse(res);
-  });
+  await runPlanAction('btn_sim', 'sim', 'Simulating...', 'Running kinematic simulation...', 'api/simulate_plan', applySimResponse);
 }
 function applyCleanDispatchSuccess(res) {
   planOverlaySeq++;
@@ -1878,7 +1959,7 @@ function toggleAllRooms(checked) {
   renderLists(); syncButtonStates(); draw();
 }
 function explicitRoomColor(z, used) {
-  const raw = (z && z.color ? String(z.color) : '').toLowerCase();
+  const raw = normalizeHexColor(z && z.color, '');
   return (raw && (z.color_custom || !used.has(raw))) ? raw : '';
 }
 function distinctRoomColor(z, idx, used) {
@@ -2199,8 +2280,7 @@ function makeBadgeSpan(text, cls = '') {
 }
 function resolveRawFuelPct(s) {
   if (s.fuel_valid && isFiniteNum(s.raw_fuel_pct)) return s.raw_fuel_pct;
-  const lastRaw = !s.engaged ? st.last_known_raw_fuel_pct : null;
-  return isFiniteNum(lastRaw) ? lastRaw : null;
+  return isFiniteNum(st.last_known_raw_fuel_pct) ? st.last_known_raw_fuel_pct : null;
 }
 function renderHeaderBadges(s, err) {
   const host = document.getElementById('badges');
@@ -3257,7 +3337,10 @@ cv.addEventListener('click', async (ev) => {
   if (!pt) return;
   const [wx, wy] = pt;
   if (mode === 'nav') {
-    if (floorSwitchInFlight || floorReloadDirty || isMappingStackMode(st.stack_mode) || isCalibOn()) return;
+    if (floorSwitchInFlight || floorReloadDirty || isCalibOn() || isRobotBusyForPlan()) {
+      setFoot('Navigation unavailable while robot or floor is busy.');
+      return;
+    }
     void callApi('api/navigate', { x: wx, y: wy, yaw: 0.0, has_yaw: false });
   }
   else if (mode === 'draw_ko' || mode === 'draw_bo') { drawEpoch++; polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]); syncDrawButtons(); draw(); }

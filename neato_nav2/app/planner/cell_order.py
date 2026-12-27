@@ -25,16 +25,20 @@ from planner.cell_order_helpers import (
     pocket_dmap_dist,
     pocket_endpoints_roi,
     pocket_exit_cost,
+    pocket_nav_targets,
     raw_floop_target_pts,
     relax_floop_mask_i,
     relax_floop_j,
     relax_hk_j,
     relax_hk_mask_i,
     add_floop_mid_if_safe,
+    room_cached_sub_dmap,
+    room_dmap_cache,
     seed_floop_dp,
     single_block_best,
     step_cell_seq_run,
     store_block_variant,
+    store_room_sub_dmap,
 )
 from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _route_on_mask
 
@@ -69,10 +73,13 @@ def _ep_dist(dmap, h: int, w: int, ep: tuple, cur_rc: tuple) -> float:
 
 
 def _sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, targets, res: float = 0.05):
+    cached = room_cached_sub_dmap(safe_nav, cur_rc, roi, targets)
+    if cached is not None:
+        return cached
     dmap = _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=targets, res=res)
     if targets and any(not math.isfinite(float(dmap[pt])) for pt in targets):
-        return _dijkstra_dist_map(safe_nav, cur_rc, bound_box=None, targets=targets, res=res)
-    return dmap
+        dmap = _dijkstra_dist_map(safe_nav, cur_rc, bound_box=None, targets=targets, res=res)
+    return store_room_sub_dmap(safe_nav, cur_rc, roi, dmap)
 
 
 def _pick_closest_rev(prev_end: tuple, pts: tuple, cur_rev: bool, hyst_cells: float) -> bool:
@@ -362,11 +369,12 @@ def insert_pockets_min_cost(runs: list, pocket_runs: list, safe_nav: np.ndarray,
     out, hyst, jcache, dmaps = list(runs), 0.15 / max(0.01, float(res)), {}, {}
     pad = max(14, int(round(0.70 / max(0.01, float(res)))))
     roi = pocket_endpoints_roi(runs, pocket_runs, start_rc, exit_rc, safe_nav.shape, pad)
+    all_targets = pocket_nav_targets(runs, pocket_runs, start_rc, exit_rc, safe_nav) or None
 
     def jdist(a, b):
         key = (round(a[0], 1), round(a[1], 1), round(b[0], 1), round(b[1], 1))
         if key not in jcache:
-            jcache[key] = pocket_dmap_dist(dmaps, safe_nav, a, b, roi, res, _line_clear_on_mask, _sub_dmap, _dijkstra_dist_map, _ep_dist)
+            jcache[key] = pocket_dmap_dist(dmaps, safe_nav, a, b, roi, res, _line_clear_on_mask, _sub_dmap, _dijkstra_dist_map, _ep_dist, all_targets=all_targets)
         return jcache[key]
 
     for pk in pocket_runs:

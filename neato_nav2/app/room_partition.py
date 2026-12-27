@@ -318,7 +318,7 @@ def _seed_boundary_deque(large_comps: list, main_free: np.ndarray, label_grid: n
 
 def _label_and_expand_rooms(main_free: np.ndarray, part_floor: np.ndarray, res: float = 0.05) -> tuple:
     label_grid = np.full(main_free.shape, -1, dtype=np.int32)
-    large_comps = _collect_room_components(part_floor, area_cells_for_m2(0.25, res, min_cells=100))
+    large_comps = _collect_room_components(part_floor, area_cells_for_m2(0.25, res, min_cells=4))
     if not large_comps:
         label_grid[main_free] = 0
         return label_grid, 1
@@ -361,8 +361,17 @@ def _is_custom_room_name(lbl: dict) -> bool:
     return bool(name) and _AUTO_ROOM_NAME_RE.match(name) is None
 
 
+def _is_custom_color_label(lbl) -> bool:
+    return isinstance(lbl, dict) and bool(lbl.get("color_custom"))
+
+
+def _first_label_hit(hits: list, pred):
+    return next((p for p in hits if pred(p[1])), None)
+
+
 def _pick_preferred_label_hit(hits: list):
-    return next((p for p in hits if _is_custom_room_name(p[1])), hits[0])
+    named = _first_label_hit(hits, _is_custom_room_name)
+    return named if named is not None else (_first_label_hit(hits, _is_custom_color_label) or hits[0])
 
 
 def _match_room_label(mask: np.ndarray, existing: list, used_idx: set, meta: dict):

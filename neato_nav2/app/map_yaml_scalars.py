@@ -187,8 +187,9 @@ def _is_unclosed_quote(val: str, find_end) -> bool:
 def _line_opens_quote(ln: str, ind: str, split_kv, find_end) -> str:
     if not _is_top_level_kv(ln, ind):
         return ""
+    from map_yaml_helpers import _strip_yaml_props
     kv = split_kv(ln[len(ind):])
-    val = kv[1].lstrip() if kv is not None else ""
+    val = _strip_yaml_props(kv[1].lstrip()) if kv is not None else ""
     return val[0] if _is_unclosed_quote(val, find_end) else ""
 
 

@@ -23,12 +23,12 @@ inline void parse_motors(const std::string &payload) {
       side_brush_rpm_key_seen = true;
       if (side_brush_rpm > 0) {
         side_brush_rpm_seen = true;
-        cap_side_brush = true;
+        if (!side_brush_host_disabled) cap_side_brush = true;
       }
     } else if (ll > 13 && strncmp(lp, "SideBrush_mA,", 13) == 0) {
       side_brush_ma = atoi(lp + 13);
       side_brush_ma_seen = true;
-      if (side_brush_ma > 0) cap_side_brush = true;
+      if (side_brush_ma > 0 && !side_brush_host_disabled) cap_side_brush = true;
     }
     if (!nl) break;
     p = nl + 1;
@@ -49,7 +49,7 @@ inline void parse_motors(const std::string &payload) {
   float dR = (wr - prev_wr_mm) * 0.001f;
   prev_wl_mm = wl;
   prev_wr_mm = wr;
-  float dt = (now_ms > prev_odom_ms) ? ((now_ms - prev_odom_ms) * 0.001f) : 0.05f;
+  float dt = ((int32_t)(now_ms - prev_odom_ms) > 0) ? ((now_ms - prev_odom_ms) * 0.001f) : 0.05f;
   if (dt < 0.02f) dt = 0.02f;
   prev_odom_ms = now_ms;
 
@@ -259,22 +259,22 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       } else if (single_drop && wheel_drop_ctx_fwd) {
         wheel_drop_settle_tries++;
         forward_snag_cooldown_ms = now_ms;
-        rear_clear_until_ms = now_ms + 1400;
-        drop_clear_is_fwd = false;
         wheel_drop_streak = 0;
         wheel_drops = false;
         ctrl_mode = MODE_IDLE;
         v_cmd = 0.0f;
         w_cmd = 0.0f;
-        last_motion_ms = now_ms;
-        motors_active = true;
         clear_aux();
         uint32_t lds_age_lim = lds_fresh_window_ms();
         bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
         if (lds_fresh && lds_rear_m >= (turret_to_rear_m() + 0.10f)) {
+          rear_clear_until_ms = now_ms + 1400;
+          drop_clear_is_fwd = false;
+          last_motion_ms = now_ms;
+          motors_active = true;
           queue_aux("SetMotor LWheelDist -60 RWheelDist -60 Speed 65");
-        } else if (uart) {
-          write_wheel_stop(uart);
+        } else {
+          rear_clear_until_ms = 0;
         }
         emit_frame("#E WHEEL_SNAG\x1A");
       }
@@ -457,7 +457,7 @@ inline void maybe_stop_clean_motors_on_pwr() {
 }
 
 inline void handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch, float dm, uint32_t now_ms) {
-  bool active_drive = (ctrl_mode != MODE_IDLE) || (rear_clear_until_ms != 0 && drop_clear_is_fwd);
+  bool active_drive = (ctrl_mode != MODE_IDLE) || (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms));
   if (!auto_mode || ctrl_mode == MODE_DOCK_BACK || !active_drive || dm <= cliff_thresh_mm) return;
   uint32_t lds_age_lim = lds_fresh_window_ms();
   bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
@@ -551,7 +551,7 @@ inline void parse_accel(const std::string &payload) {
   float r_deg = raw_roll;
   bool moving = wheels_moving || fabsf(vx) >= 0.01f;
   if (moving) {
-    if (accel_prev_ms > 0 && now_ms > accel_prev_ms) {
+    if (accel_prev_ms > 0 && (int32_t)(now_ms - accel_prev_ms) > 0) {
       float dt = (now_ms - accel_prev_ms) * 0.001f;
       if (dt >= 0.05f && dt <= 1.0f) {
         p_deg -= clampf(atan2f((vx - accel_prev_vx) / dt, 9.80665f) * 57.29578f, -12.0f, 12.0f);

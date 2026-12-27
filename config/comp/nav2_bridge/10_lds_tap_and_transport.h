@@ -307,7 +307,7 @@ inline void poll_lds_tap() {
               }
               lds_tap_scan_valid_cnt = vcnt;
               lds_tap_scans_ok++;
-              float dt_now = (odom_init && prev_odom_ms > 0 && now_ms > prev_odom_ms)
+              float dt_now = (odom_init && prev_odom_ms > 0 && (int32_t)(now_ms - prev_odom_ms) > 0)
                   ? clampf((now_ms - prev_odom_ms) * 0.001f, 0.0f, 0.18f)
                   : 0.0f;
               float mid_th_now = wrap_angle(odom_th + 0.5f * vth * dt_now);
@@ -323,7 +323,7 @@ inline void poll_lds_tap() {
               memset(lds_tap_cur_dist_mm, 0, sizeof(lds_tap_cur_dist_mm));
             }
             if (idx >= 45 && !lds_tap_mid_captured) {
-              float dt_ext = (odom_init && prev_odom_ms > 0 && now_ms > prev_odom_ms)
+              float dt_ext = (odom_init && prev_odom_ms > 0 && (int32_t)(now_ms - prev_odom_ms) > 0)
                   ? clampf((now_ms - prev_odom_ms) * 0.001f, 0.0f, 0.18f)
                   : 0.0f;
               float mid_th = wrap_angle(odom_th + 0.5f * vth * dt_ext);
@@ -730,6 +730,7 @@ inline void reset_auto_state() {
   side_brush_rpm = 0;
   side_brush_rpm_seen = false;
   side_brush_rpm_key_seen = false;
+  side_brush_host_disabled = false;
   side_brush_ma = 0;
   side_brush_ma_seen = false;
   clean_motor_rearm_ms = 0;

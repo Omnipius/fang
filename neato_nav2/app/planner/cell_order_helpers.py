@@ -2,9 +2,44 @@
 # Copyright (c) 2026 Omnipius
 """Flat, zero-nesting helpers for Held-Karp cell, block, pocket, and furniture-loop ordering."""
 
+import contextlib
+import contextvars
 import math
 
 import numpy as np
+
+_ROOM_DMAP_CACHE = contextvars.ContextVar("_ROOM_DMAP_CACHE", default=None)
+
+
+@contextlib.contextmanager
+def room_dmap_cache():
+    """Share Dijkstra distance maps across all HK evaluations of one room mask."""
+    tok = _ROOM_DMAP_CACHE.set({})
+    try:
+        yield
+    finally:
+        _ROOM_DMAP_CACHE.reset(tok)
+
+
+def _dmap_covers_targets(dm: np.ndarray, targets) -> bool:
+    return not targets or all(math.isfinite(float(dm[pt])) for pt in targets)
+
+
+def room_cached_sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, targets):
+    rcache = _ROOM_DMAP_CACHE.get()
+    if rcache is None:
+        return None
+    hit = rcache.get((id(safe_nav), int(round(cur_rc[0])), int(round(cur_rc[1])), roi))
+    if hit is None or hit[0] is not safe_nav:
+        return None
+    return hit[1] if _dmap_covers_targets(hit[1], targets) else None
+
+
+def store_room_sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, dmap: np.ndarray) -> np.ndarray:
+    rcache = _ROOM_DMAP_CACHE.get()
+    if rcache is not None:
+        rcache[(id(safe_nav), int(round(cur_rc[0])), int(round(cur_rc[1])), roi)] = (safe_nav, dmap)
+    return dmap
 
 
 def run_endpoints_key(runs: list) -> tuple:
@@ -286,33 +321,48 @@ def pocket_endpoints_roi(runs: list, pocket_runs: list, start_rc, exit_rc, shape
     )
 
 
+def pocket_nav_targets(runs: list, pocket_runs: list, start_rc, exit_rc, safe_nav: np.ndarray) -> set:
+    pts = []
+    for run in list(runs) + list(pocket_runs):
+        pts.extend((run[0], run[-1]))
+    _append_opt_pt(pts, start_rc)
+    _append_opt_pt(pts, exit_rc)
+    out = {(int(round(p[0])), int(round(p[1]))) for p in pts}
+    return {k for k in out if _in_nav(safe_nav, k)}
+
+
 def _entry_covers_kb(dm: np.ndarray, is_full: bool, kb_ok: bool, kb: tuple) -> bool:
     return is_full or not kb_ok or math.isfinite(float(dm[kb]))
 
 
-def _cached_pocket_dmap(dmaps: dict, safe_nav: np.ndarray, ka: tuple, kb: tuple, roi, res: float, sub_dmap_fn, full_dmap_fn):
-    kb_ok = _in_nav(safe_nav, kb)
-    entry = dmaps.get(ka)
-    if entry is not None:
-        dm, is_full = entry
-        if _entry_covers_kb(dm, is_full, kb_ok, kb):
-            return dm
-        dm = full_dmap_fn(safe_nav, ka, bound_box=None, targets={kb}, res=res)
-        dmaps[ka] = (dm, True)
+def _upgrade_pocket_dmap(dmaps: dict, entry: tuple, safe_nav: np.ndarray, ka: tuple, kb: tuple, kb_ok: bool, tgts, all_targets, res: float, full_dmap_fn):
+    dm, is_full = entry
+    if _entry_covers_kb(dm, is_full, kb_ok, kb):
         return dm
-    dm = sub_dmap_fn(safe_nav, ka, roi, {kb} if kb_ok else None, res=res)
-    dmaps[ka] = (dm, roi is None)
+    dm = full_dmap_fn(safe_nav, ka, bound_box=None, targets=tgts, res=res)
+    dmaps[ka] = (dm, all_targets is not None)
     return dm
 
 
-def pocket_dmap_dist(dmaps: dict, safe_nav: np.ndarray, a: tuple, b: tuple, roi, res: float, line_clear_fn, sub_dmap_fn, full_dmap_fn, ep_dist_fn) -> float:
+def _cached_pocket_dmap(dmaps: dict, safe_nav: np.ndarray, ka: tuple, kb: tuple, roi, all_targets, res: float, sub_dmap_fn, full_dmap_fn):
+    kb_ok = _in_nav(safe_nav, kb)
+    tgts = all_targets or ({kb} if kb_ok else None)
+    entry = dmaps.get(ka)
+    if entry is not None:
+        return _upgrade_pocket_dmap(dmaps, entry, safe_nav, ka, kb, kb_ok, tgts, all_targets, res, full_dmap_fn)
+    dm = sub_dmap_fn(safe_nav, ka, roi, tgts, res=res)
+    dmaps[ka] = (dm, roi is None and all_targets is not None)
+    return dm
+
+
+def pocket_dmap_dist(dmaps: dict, safe_nav: np.ndarray, a: tuple, b: tuple, roi, res: float, line_clear_fn, sub_dmap_fn, full_dmap_fn, ep_dist_fn, all_targets=None) -> float:
     if line_clear_fn(safe_nav, a, b):
         return math.hypot(b[0] - a[0], b[1] - a[1])
     h, w = safe_nav.shape
     ka, kb = (int(round(a[0])), int(round(a[1]))), (int(round(b[0])), int(round(b[1])))
     if ka in dmaps:
-        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, res, sub_dmap_fn, full_dmap_fn), h, w, b, a)
-    if kb in dmaps:
-        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, kb, ka, roi, res, sub_dmap_fn, full_dmap_fn), h, w, a, b)
-    dm = _cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, res, sub_dmap_fn, full_dmap_fn)
+        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, all_targets, res, sub_dmap_fn, full_dmap_fn), h, w, b, a)
+    if kb in dmaps and _in_nav(safe_nav, ka):
+        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, kb, ka, roi, all_targets, res, sub_dmap_fn, full_dmap_fn), h, w, a, b)
+    dm = _cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, all_targets, res, sub_dmap_fn, full_dmap_fn)
     return ep_dist_fn(dm, h, w, b, a)

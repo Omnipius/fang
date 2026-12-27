@@ -452,9 +452,13 @@ def _parse_pose_req(d, req_xy: bool):
     from web.routes_map_helpers import parse_bool_opt
     return x, y, _finite_coord(d.get("yaw"), 0.0), parse_bool_opt(d, "has_yaw", d.get("yaw") is not None)
 async def h_nav(request):
+    from web.routes_control import nav_busy_msg
+    ctx = _ctx(request)
+    if (busy := nav_busy_msg(ctx)) is not None:
+        return web.json_response({"success": False, "message": busy}, status=409)
     try: x, y, yaw, has_yaw = _parse_pose_req(await request.json(), True)
     except Exception as exc: return web.json_response({"error": f"Invalid navigate payload: {exc}"}, status=400)
-    return await json_bg(_ctx(request)["mgr"].send_nav_goal, x, y, yaw, has_yaw)
+    return await json_bg(ctx["mgr"].send_nav_goal, x, y, yaw, has_yaw)
 async def h_initialpose(request):
     try: x, y, yaw, _ = _parse_pose_req(await request.json(), False)
     except Exception as exc: return web.json_response({"error": f"Invalid initialpose payload: {exc}"}, status=400)

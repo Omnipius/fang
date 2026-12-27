@@ -88,6 +88,7 @@ function loadAppSandbox(fetchHandler = null) {
     setTimeout: (cb) => { timers.push(cb); return timers.length; },
     clearTimeout: () => {},
     setInterval: () => 1,
+    clearInterval: () => {},
     alert: (m) => { alerts.push(m); },
     confirm: () => confirmAns,
     prompt: () => promptAns,
@@ -2869,10 +2870,14 @@ test('Room rename dialog includes color swatches and custom color picker with pe
   getEl('ui_dlg_cancel').onclick();
   assert.equal(await cProm, false);
   // room_edit dialog populates swatches, syncs preset click & custom oninput, and posts { name, color }
-  const rProm = sandbox.renameRoom('r1', 'Living', '#60a5fa');
+  const rProm = sandbox.renameRoom('r1', 'Living', '#38bdf8');
   assert.equal(getEl('ui_dlg_color_wrap').hidden, false);
   const swatches = getEl('ui_dlg_swatches').children;
   assert.ok(swatches.length >= 4);
+  assert.equal(swatches[0].getAttribute('data-color'), '#38bdf8');
+  assert.equal(swatches[0].getAttribute('aria-checked'), 'true');
+  assert.equal(swatches[0].getAttribute('tabindex'), '0');
+  assert.equal(swatches[1].getAttribute('tabindex'), '-1');
   swatches[2].onclick();
   assert.equal(getEl('ui_dlg_color').value, swatches[2].getAttribute('data-color'));
   assert.equal(swatches[2].getAttribute('aria-checked'), 'true');
@@ -2895,4 +2900,54 @@ test('Room rename dialog includes color swatches and custom color picker with pe
   const used2 = new Set();
   assert.equal(sandbox.distinctRoomColor({ id: 'c', color: '#12ab34' }, 0, used2), '#12ab34');
   assert.notEqual(sandbox.distinctRoomColor({ id: 'd', color: '#12ab34' }, 1, used2), '#12ab34');
+});
+
+test('Wave AM review v36: U1-U10 plan abort/mutual-exclusion, dirty color flag, arrow keys, invalid hex, live_obs poll gate, raw fuel', async () => {
+  const posts = [];
+  const ctx = loadAppSandbox(async (url, opts) => {
+    if ((opts?.method || 'GET') !== 'GET') posts.push({ url, body: JSON.parse(opts.body) });
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true, segments: [] }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // U3: unchanged color rename omits color field
+  const renProm = sandbox.renameRoom('r1', 'Hall', '#38bdf8');
+  getEl('ui_dlg_input').value = 'Foyer';
+  getEl('ui_dlg_ok').onclick();
+  await renProm;
+  assert.deepEqual(posts[0], { url: 'api/zones/rooms/r1/rename', body: { name: 'Foyer' } });
+  // U4: arrow key navigation on swatches updates tabindex, aria-checked, and marks color dirty
+  const arrowProm = sandbox.renameRoom('r1', 'Foyer', '#38bdf8');
+  const swWrap = getEl('ui_dlg_swatches');
+  swWrap.onkeydown({ key: 'ArrowRight', preventDefault() {} });
+  assert.equal(swWrap.children[1].getAttribute('aria-checked'), 'true');
+  assert.equal(swWrap.children[1].getAttribute('tabindex'), '0');
+  getEl('ui_dlg_ok').onclick();
+  await arrowProm;
+  assert.equal(posts[1].body.color, swWrap.children[1].getAttribute('data-color'));
+  // U6: explicitRoomColor rejects invalid hex strings
+  assert.equal(sandbox.explicitRoomColor({ color: 'bad', color_custom: true }, new Set()), '');
+  assert.equal(sandbox.explicitRoomColor({ color: ' #38BDF8 ', color_custom: true }, new Set()), '#38bdf8');
+  // U10: resolveRawFuelPct returns cached raw fuel even when engaged with invalid fuel
+  vm.runInContext('st = { last_known_raw_fuel_pct: 70, last_known_fuel_pct: 64 };', sandbox);
+  assert.equal(sandbox.resolveRawFuelPct({ engaged: true, fuel_valid: false }), 70);
+  // U1/U2: preview sets aria-busy/label and locks sibling simulate button; CSS keeps cursor:wait
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /button\.busy:disabled\{cursor:wait\}/);
+  assert.match(css, /\.dlg-color-pick input\[type="color"\]\{width:44px;height:44px/);
+  vm.runInContext('planBusyKind = "preview"; zones = { cleaning_zones: [{ id: "r1", polygon: [[0,0],[1,0],[1,1]] }], keepout_zones: [], brush_off_zones: [], room_dividers: [] }; st = { stack_mode: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_sim').disabled, true);
+  assert.equal(getEl('btn_preview').disabled, true);
+  // U8: resetFloorUiState clears canvas
+  let cleared = false;
+  vm.runInContext('cv.width = 100; cv.height = 100; ctx.clearRect = () => { globalThis.__cl = true; };', sandbox);
+  sandbox.resetFloorUiState();
+  cleared = vm.runInContext('globalThis.__cl', sandbox);
+  assert.equal(cleared, true);
+  // U9: syncMapFromPoll skips refetch when live_obs is false
+  const prevImgs = ctx.createdImages.length;
+  vm.runInContext('mapLayers.live_obs = false; lastLiveEnvVer = 1; st.stack_mode = "nav";', sandbox);
+  await sandbox.syncMapFromPoll(2, 5000, 0);
+  assert.equal(ctx.createdImages.length, prevImgs);
 });

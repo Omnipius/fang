@@ -84,9 +84,20 @@ def _floor_matches_want(f, want: str) -> bool:
     return floor_option_label(f).lower() == want or f["id"].strip().lower() == want
 
 
+def _is_valid_floor_item(f) -> bool:
+    return isinstance(f, dict) and isinstance(f.get("id"), str) and bool(f["id"].strip())
+
+
+def _first_floor_by(valid: list, key_fn, want: str):
+    return next((f["id"] for f in valid if key_fn(f).lower() == want), None)
+
+
 def _match_floor_choice(floors: list, choice: str) -> str:
+    from mqtt_discovery import floor_option_label
     want = choice.strip().lower()
-    return next((f["id"] for f in floors if _floor_matches_want(f, want)), choice)
+    valid = [f for f in floors if _is_valid_floor_item(f)]
+    by_label = _first_floor_by(valid, floor_option_label, want)
+    return by_label if by_label is not None else (_first_floor_by(valid, lambda f: f["id"].strip(), want) or choice)
 
 
 def _select_floor_mqtt(mgr, mission, choice: str):

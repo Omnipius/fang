@@ -195,3 +195,49 @@ def _unquote_scalar_head(head: str) -> str:
     if clean[:1] in ('"', "'") and len(clean) >= 2 and clean[-1] == clean[0]:
         return clean[1:-1]
     return clean
+
+
+def _skip_flow_quote(body: str, i: int) -> int:
+    end = _find_quoted_val_end(body[i:])
+    return len(body) if end < 0 else i + end
+
+
+def _skip_ws_tabs(body: str, pos: int) -> int:
+    while pos < len(body) and body[pos] in (" ", "\t"):
+        pos += 1
+    return pos
+
+
+def _match_flow_yaml_fn_at(body: str, i: int):
+    if not body.startswith("yaml_filename:", i):
+        return None
+    key_end = i + len("yaml_filename:")
+    if key_end < len(body) and body[key_end] not in (" ", "\t", ",", "}"):
+        return None
+    return (key_end, _skip_ws_tabs(body, key_end))
+
+
+def _flow_hit_step(body: str, i: int, after_delim: bool):
+    hit = _match_flow_yaml_fn_at(body, i) if after_delim else None
+    if hit is not None:
+        return len(body), False, hit
+    return i + 1, (after_delim and body[i] in (" ", "\t")), None
+
+
+def _step_flow_fn_scan(body: str, i: int, after_delim: bool):
+    ch = body[i]
+    if ch in ('"', "'"):
+        return _skip_flow_quote(body, i), False, None
+    if _is_comment_start(body, i):
+        return len(body), False, None
+    return (i + 1, True, None) if ch in ("{", ",") else _flow_hit_step(body, i, after_delim)
+
+
+def find_flow_yaml_fn_span(body: str):
+    """Return (key_end, val_start) for yaml_filename inside a flow mapping, ignoring quotes/comments."""
+    i, n, after_delim = 0, len(body), False
+    while i < n:
+        i, after_delim, hit = _step_flow_fn_scan(body, i, after_delim)
+        if hit is not None:
+            return hit
+    return None

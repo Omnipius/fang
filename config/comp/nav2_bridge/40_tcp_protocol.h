@@ -145,7 +145,11 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 9 && memcmp(p, "vac_rearm", 9) == 0) vac_rearm_rpm = (int) clampf(v, 0.0f, 5000.0f);
       else if (klen == 11 && memcmp(p, "brush_rearm", 11) == 0) brush_rearm_rpm = (int) clampf(v, 0.0f, 2000.0f);
       else if (klen == 8 && memcmp(p, "cliff_mm", 8) == 0) cliff_thresh_mm = clampf(v, 30.0f, 300.0f);
-      else if (klen == 10 && memcmp(p, "side_brush", 10) == 0) cap_side_brush = (v >= 0.5f);
+      else if (klen == 10 && memcmp(p, "side_brush", 10) == 0) {
+        bool sb_en = (v >= 0.5f);
+        cap_side_brush = sb_en;
+        side_brush_host_disabled = !sb_en;
+      }
       else if (klen == 5 && p[0] == 'p' && p[1] >= '0' && p[1] <= '3' && p[2] == '_') {
         int slot = p[1] - '0';
         int deg = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
@@ -184,6 +188,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     edge_hold_rem_m = 0.0f;
     rotating_in_place = false;
     pending_motor_update = false;
+    rear_clear_until_ms = 0;
     lds_post_stop_scans = 0;
     lds_axis_prev_valid = false;
     lds_room_axis_valid = false;
@@ -193,6 +198,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#STOP") {
     last_motion_ms = esphome::millis();
+    rear_clear_until_ms = 0;
     send_safe_stop(uart);
     emit_frame("#ACK STOP\x1A");
     return;
@@ -247,6 +253,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       }
       ctrl_mode = MODE_PATH;
       pending_stop_wheels = false;
+      rear_clear_until_ms = 0;
       last_motion_ms = esphome::millis();
       motors_active = true;
       char ack[32];
@@ -266,6 +273,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       last_motion_ms = last_vel_ms;
       ctrl_mode = MODE_VEL;
       pending_stop_wheels = false;
+      rear_clear_until_ms = 0;
       if (fabsf(v) > 0.005f || fabsf(w) > 0.02f) motors_active = true;
     }
     return;
@@ -284,6 +292,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       move_speed_mps = clampf(fabsf(spd_mms) * 0.001f, 0.05f, max_lin_vel_cfg);
       ctrl_mode = MODE_MOVE;
       pending_stop_wheels = false;
+      rear_clear_until_ms = 0;
       last_motion_ms = now;
       motors_active = true;
     }
@@ -302,6 +311,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
       pending_stop_wheels = false;
+      rear_clear_until_ms = 0;
       last_motion_ms = now;
       motors_active = true;
     }
@@ -320,6 +330,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rot_back_oy = odom_y;
       ctrl_mode = MODE_ROTATE;
       pending_stop_wheels = false;
+      rear_clear_until_ms = 0;
       last_motion_ms = now;
       motors_active = true;
     }
@@ -352,6 +363,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       dock_rock_start_ms = 0;
       ctrl_mode = MODE_DOCK_BACK;
       pending_stop_wheels = false;
+      rear_clear_until_ms = 0;
       last_analog_ms = 0;
       fast_cycles_since_analog = 0;
       last_chg_ms = 0;
