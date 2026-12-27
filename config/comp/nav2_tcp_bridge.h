@@ -981,46 +981,50 @@ inline bool is_nonzero_wheel_cmd(const std::string &cmd) {
   return false;
 }
 
-inline void apply_raw_clean_bit(uint8_t &mask, uint8_t bit, long v, bool &activated_any) {
-  if (v != 0) {
-    mask |= bit;
-    activated_any = true;
+inline void set_raw_clean_state(uint8_t bit, bool on, uint8_t &on_mask, uint8_t &off_mask) {
+  if (on) {
+    on_mask |= bit;
+    off_mask &= (uint8_t) ~bit;
   } else {
-    mask &= (uint8_t) ~bit;
+    off_mask |= bit;
+    on_mask &= (uint8_t) ~bit;
   }
 }
 
-inline bool update_raw_clean_motor_mask(const std::string &cmd, uint8_t &mask) {
-  bool activated_any = false;
+inline void analyze_raw_clean_motor_cmd(const std::string &cmd, uint8_t &final_on_mask, uint8_t &final_off_mask) {
+  final_on_mask = 0;
+  final_off_mask = 0;
   size_t pos = 0;
   std::string tok, nxt;
   while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "VacuumOn") { mask |= RAW_CLEAN_VAC; activated_any = true; }
-    else if (tok == "VacuumOff") { mask &= (uint8_t) ~RAW_CLEAN_VAC; }
-    else if (tok == "BrushEnable") { mask |= RAW_CLEAN_BRUSH; activated_any = true; }
-    else if (tok == "BrushDisable") { mask &= (uint8_t) ~RAW_CLEAN_BRUSH; }
-    else if (tok == "SideBrushEnable") { mask |= RAW_CLEAN_SIDE; activated_any = true; }
-    else if (tok == "SideBrushDisable") { mask &= (uint8_t) ~RAW_CLEAN_SIDE; }
+    if (tok == "VacuumOn") set_raw_clean_state(RAW_CLEAN_VAC, true, final_on_mask, final_off_mask);
+    else if (tok == "VacuumOff") set_raw_clean_state(RAW_CLEAN_VAC, false, final_on_mask, final_off_mask);
+    else if (tok == "BrushEnable") set_raw_clean_state(RAW_CLEAN_BRUSH, true, final_on_mask, final_off_mask);
+    else if (tok == "BrushDisable") set_raw_clean_state(RAW_CLEAN_BRUSH, false, final_on_mask, final_off_mask);
+    else if (tok == "SideBrushEnable") set_raw_clean_state(RAW_CLEAN_SIDE, true, final_on_mask, final_off_mask);
+    else if (tok == "SideBrushDisable") set_raw_clean_state(RAW_CLEAN_SIDE, false, final_on_mask, final_off_mask);
     else if (tok == "SideBrushPower") {
       long v = 0;
-      if (peek_int_token(cmd, pos, v)) apply_raw_clean_bit(mask, RAW_CLEAN_SIDE, v, activated_any);
+      if (peek_int_token(cmd, pos, v)) set_raw_clean_state(RAW_CLEAN_SIDE, v != 0, final_on_mask, final_off_mask);
     } else if (tok == "Brush" || tok == "SideBrush") {
       uint8_t bit = (tok == "Brush") ? RAW_CLEAN_BRUSH : RAW_CLEAN_SIDE;
       size_t saved = pos;
       long v = 0;
-      if (next_ws_token(cmd, saved, nxt)) {
-        if (nxt == "RPM") {
-          if (peek_int_token(cmd, saved, v)) {
-            pos = saved;
-            apply_raw_clean_bit(mask, bit, v, activated_any);
-          }
-        } else if (peek_int_token(cmd, pos, v)) {
-          apply_raw_clean_bit(mask, bit, v, activated_any);
-        }
+      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) {
+        pos = saved;
+        set_raw_clean_state(bit, v != 0, final_on_mask, final_off_mask);
+      } else if (peek_int_token(cmd, pos, v)) {
+        set_raw_clean_state(bit, v != 0, final_on_mask, final_off_mask);
       }
     }
   }
-  return activated_any;
+}
+
+inline bool update_raw_clean_motor_mask(const std::string &cmd, uint8_t &mask) {
+  uint8_t on_m = 0, off_m = 0;
+  analyze_raw_clean_motor_cmd(cmd, on_m, off_m);
+  mask = (uint8_t) ((mask & (uint8_t) ~off_m) | on_m);
+  return on_m != 0;
 }
 
 inline int aux_free_slots() {
@@ -1028,46 +1032,19 @@ inline int aux_free_slots() {
 }
 
 inline uint8_t raw_clean_off_mask_of(const std::string &cmd) {
-  uint8_t mask = 0;
-  size_t pos = 0;
-  std::string tok;
-  while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "VacuumOff") mask |= RAW_CLEAN_VAC;
-    else if (tok == "BrushDisable") mask |= RAW_CLEAN_BRUSH;
-    else if (tok == "SideBrushDisable") mask |= RAW_CLEAN_SIDE;
-  }
-  return mask;
+  uint8_t on_m = 0, off_m = 0;
+  analyze_raw_clean_motor_cmd(cmd, on_m, off_m);
+  return off_m;
 }
 
 inline uint8_t raw_clean_on_mask_of(const std::string &cmd) {
-  uint8_t mask = 0;
-  size_t pos = 0;
-  std::string tok, nxt;
-  while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "VacuumOn") mask |= RAW_CLEAN_VAC;
-    else if (tok == "BrushEnable") mask |= RAW_CLEAN_BRUSH;
-    else if (tok == "SideBrushEnable") mask |= RAW_CLEAN_SIDE;
-    else if (tok == "SideBrushPower") {
-      long v = 0;
-      if (peek_int_token(cmd, pos, v) && v != 0) mask |= RAW_CLEAN_SIDE;
-    } else if (tok == "Brush" || tok == "SideBrush") {
-      uint8_t bit = (tok == "Brush") ? RAW_CLEAN_BRUSH : RAW_CLEAN_SIDE;
-      size_t saved = pos;
-      long v = 0;
-      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) {
-        pos = saved;
-        if (v != 0) mask |= bit;
-      } else if (peek_int_token(cmd, pos, v) && v != 0) {
-        mask |= bit;
-      }
-    }
-  }
-  return mask;
+  uint8_t on_m = 0, off_m = 0;
+  analyze_raw_clean_motor_cmd(cmd, on_m, off_m);
+  return on_m;
 }
 
 inline bool has_active_clean_motor_cmd(const std::string &cmd) {
-  uint8_t tmp = 0;
-  return update_raw_clean_motor_mask(cmd, tmp);
+  return raw_clean_on_mask_of(cmd) != 0;
 }
 
 inline void clear_aux() {
@@ -1249,20 +1226,32 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   ESP_LOGW(TAG, "UART fault (%s) -> starting graceful recovery", reason ? reason : "unknown");
   if (uart) {
     write_wheel_stop(uart);
-    if (pending_clean_off_mask & RAW_CLEAN_VAC) write_uart_line(uart, "SetMotor VacuumOff");
-    if (pending_clean_off_mask & RAW_CLEAN_BRUSH) write_uart_line(uart, "SetMotor BrushDisable");
-    if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE)) {
+    if ((pending_clean_off_mask & RAW_CLEAN_VAC) || (raw_clean_motor_mask & RAW_CLEAN_VAC) || desired_vac_pct > 0) {
+      write_uart_line(uart, "SetMotor VacuumOff");
+    }
+    if ((pending_clean_off_mask & RAW_CLEAN_BRUSH) || (raw_clean_motor_mask & RAW_CLEAN_BRUSH) || desired_brush_rpm > 0) {
+      write_uart_line(uart, "SetMotor BrushDisable");
+    }
+    if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE) ||
+        (raw_clean_motor_mask & RAW_CLEAN_SIDE) || desired_side_brush_pct > 0) {
       write_uart_line(uart, "SetMotor SideBrushDisable");
     }
   }
   ctrl_mode = MODE_IDLE;
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
+  move_allow_rear_touch = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
+  desired_vac_pct = 0;
+  desired_brush_rpm = 0;
+  desired_side_brush_pct = 0;
+  vac_rearm_cnt = 0;
+  brush_rearm_cnt = 0;
+  side_brush_rearm_cnt = 0;
   wheels_moving = false;
   motors_active = false;
   v_cmd = 0.0f;
@@ -3704,7 +3693,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#PASSIVE OFF") {
     last_motion_ms = esphome::millis();
-    if (wheels_moving || raw_clean_motor_mask != 0) {
+    if (wheels_moving || raw_clean_motor_mask != 0 || motors_active ||
+        desired_vac_pct != 0 || desired_brush_rpm != 0 || desired_side_brush_pct != 0) {
       send_safe_stop(uart);
     }
     passive_mode = false;
@@ -4093,26 +4083,31 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#VAC ")) {
     int pct = atoi(line.c_str() + 5);
     last_motion_ms = esphome::millis();
-    clean_motor_rearm_ms = last_motion_ms;
-    vac_rearm_cnt = 0;
     if (pct <= 0) {
+      clean_motor_rearm_ms = last_motion_ms;
+      vac_rearm_cnt = 0;
       desired_vac_pct = 0;
       stop_clean_motor(uart, RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
     } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
       desired_vac_pct = 0;
+      vac_rearm_cnt = 0;
       emit_frame("#E MOTOR_INTERLOCK vac\x1A");
     } else {
       if (pct > 100) pct = 100;
-      desired_vac_pct = pct;
-      pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;
       char cmd[48];
       snprintf(cmd, sizeof(cmd), "SetMotor VacuumOn VacuumSpeed %d", pct);
       if (auto_mode || passive_mode) {
-        if (aux_free_slots() >= 1) queue_aux(cmd);
+        if (aux_free_slots() < 1) { emit_frame("#E AUX_FULL\x1A"); return; }
+        queue_aux(cmd);
+        raw_clean_motor_mask |= RAW_CLEAN_VAC;
       } else if (uart) {
         write_uart_line(uart, cmd);
         raw_clean_motor_mask |= RAW_CLEAN_VAC;
       }
+      clean_motor_rearm_ms = last_motion_ms;
+      vac_rearm_cnt = 0;
+      desired_vac_pct = pct;
+      pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;
       motors_active = true;
     }
     return;
@@ -4120,28 +4115,34 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#BRUSH ")) {
     int rpm = atoi(line.c_str() + 7);
     last_motion_ms = esphome::millis();
-    clean_motor_rearm_ms = last_motion_ms;
-    brush_rearm_cnt = 0;
     if (rpm <= 0) {
+      clean_motor_rearm_ms = last_motion_ms;
+      brush_rearm_cnt = 0;
       desired_brush_rpm = 0;
       stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");
     } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
       desired_brush_rpm = 0;
+      brush_rearm_cnt = 0;
       emit_frame("#E MOTOR_INTERLOCK brush\x1A");
     } else {
       if (rpm < 100) rpm = 100;
       if (rpm > 3000) rpm = 3000;
-      desired_brush_rpm = rpm;
-      pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
       char cmd[48];
       snprintf(cmd, sizeof(cmd), "SetMotor Brush RPM %d", rpm);
       if (auto_mode || passive_mode) {
-        if (aux_free_slots() >= 2) { queue_aux("SetMotor BrushEnable"); queue_aux(cmd); }
+        if (aux_free_slots() < 2) { emit_frame("#E AUX_FULL\x1A"); return; }
+        queue_aux("SetMotor BrushEnable");
+        queue_aux(cmd);
+        raw_clean_motor_mask |= RAW_CLEAN_BRUSH;
       } else if (uart) {
         write_uart_line(uart, "SetMotor BrushEnable");
         write_uart_line(uart, cmd);
         raw_clean_motor_mask |= RAW_CLEAN_BRUSH;
       }
+      clean_motor_rearm_ms = last_motion_ms;
+      brush_rearm_cnt = 0;
+      desired_brush_rpm = rpm;
+      pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
       motors_active = true;
     }
     return;
@@ -4149,13 +4150,14 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#SIDE_BRUSH ")) {
     int pct = atoi(line.c_str() + 12);
     last_motion_ms = esphome::millis();
-    clean_motor_rearm_ms = last_motion_ms;
-    side_brush_rearm_cnt = 0;
     if (pct <= 0) {
+      clean_motor_rearm_ms = last_motion_ms;
+      side_brush_rearm_cnt = 0;
       desired_side_brush_pct = 0;
       stop_clean_motor(uart, RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
     } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
       desired_side_brush_pct = 0;
+      side_brush_rearm_cnt = 0;
       emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
     } else {
       if (!cap_side_brush) {
@@ -4163,18 +4165,23 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         return;
       }
       if (pct > 100) pct = 100;
-      desired_side_brush_pct = pct;
-      pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
-      pending_side_brush_disable = false;
       char cmd[48];
       snprintf(cmd, sizeof(cmd), "SetMotor SideBrushPower %d", pct);
       if (auto_mode || passive_mode) {
-        if (aux_free_slots() >= 2) { queue_aux("SetMotor SideBrushEnable"); queue_aux(cmd); }
+        if (aux_free_slots() < 2) { emit_frame("#E AUX_FULL\x1A"); return; }
+        queue_aux("SetMotor SideBrushEnable");
+        queue_aux(cmd);
+        raw_clean_motor_mask |= RAW_CLEAN_SIDE;
       } else if (uart) {
         write_uart_line(uart, "SetMotor SideBrushEnable");
         write_uart_line(uart, cmd);
         raw_clean_motor_mask |= RAW_CLEAN_SIDE;
       }
+      clean_motor_rearm_ms = last_motion_ms;
+      side_brush_rearm_cnt = 0;
+      desired_side_brush_pct = pct;
+      pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
+      pending_side_brush_disable = false;
       motors_active = true;
     }
     emit_frame("#ACK SIDE_BRUSH\x1A");
@@ -4182,10 +4189,11 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (line == "#CLEAR_ERR") {
     last_motion_ms = esphome::millis();
-    if (bridge_gen == 2) {
-      queue_aux("GetErr clear");
-    } else {
-      queue_aux("SetUIError clearall");
+    const char *cmd = (bridge_gen == 2) ? "GetErr clear" : "SetUIError clearall";
+    if (auto_mode || passive_mode) {
+      if (!queue_aux(cmd)) { emit_frame("#E AUX_FULL\x1A"); return; }
+    } else if (uart) {
+      write_uart_line(uart, cmd);
     }
     emit_frame("#ACK CLEAR_ERR\x1A");
     return;
@@ -4252,6 +4260,14 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
 
   if (line == "TestMode Off") {
+    ctrl_mode = MODE_IDLE;
+    v_cmd = 0.0f;
+    w_cmd = 0.0f;
+    edge_hold_rem_m = 0.0f;
+    rotating_in_place = false;
+    move_allow_rear_touch = false;
+    pending_motor_update = false;
+    pending_stop_wheels = false;
     motors_active = false;
     wheels_moving = false;
     pending_side_brush_disable = false;
@@ -4273,12 +4289,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     bool managed_mode = (auto_mode || passive_mode);
     bool has_wheel_cmd = has_any_wheel_cmd(line);
     bool wheel_nz = is_nonzero_wheel_cmd(line);
-    uint8_t next_mask = raw_clean_motor_mask;
-    bool has_any_clean_on = update_raw_clean_motor_mask(line, next_mask);
-    uint8_t on_mask = raw_clean_on_mask_of(line);
-    uint8_t off_mask = raw_clean_off_mask_of(line);
-    bool activates = wheel_nz || has_any_clean_on;
-    if (managed_mode && ((on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
+    uint8_t final_on_mask = 0, final_off_mask = 0;
+    analyze_raw_clean_motor_cmd(line, final_on_mask, final_off_mask);
+    bool activates = wheel_nz || (final_on_mask != 0);
+    if (managed_mode && ((final_on_mask & RAW_CLEAN_SIDE) != 0) && !cap_side_brush) {
       emit_frame("#E CAP_DISABLED side_brush\x1A");
       return;
     }
@@ -4286,25 +4300,21 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       emit_frame("#E MOTOR_INTERLOCK raw\x1A");
       return;
     }
-    if (off_mask & RAW_CLEAN_VAC) { desired_vac_pct = 0; vac_rearm_cnt = 0; clear_aux_matching("Vacuum"); }
-    if (off_mask & RAW_CLEAN_BRUSH) { desired_brush_rpm = 0; brush_rearm_cnt = 0; clear_aux_matching("Brush", "SideBrush"); }
-    if (off_mask & RAW_CLEAN_SIDE) { desired_side_brush_pct = 0; side_brush_rearm_cnt = 0; clear_aux_matching("SideBrush"); }
-    if (managed_mode && off_mask != 0) {
-      pending_clean_off_mask |= off_mask;
+    if (final_off_mask & RAW_CLEAN_VAC) { desired_vac_pct = 0; vac_rearm_cnt = 0; clear_aux_matching("Vacuum"); }
+    if (final_off_mask & RAW_CLEAN_BRUSH) { desired_brush_rpm = 0; brush_rearm_cnt = 0; clear_aux_matching("Brush", "SideBrush"); }
+    if (final_off_mask & RAW_CLEAN_SIDE) { desired_side_brush_pct = 0; side_brush_rearm_cnt = 0; clear_aux_matching("SideBrush"); }
+    raw_clean_motor_mask &= (uint8_t) ~final_off_mask;
+    if (managed_mode && final_off_mask != 0) {
+      pending_clean_off_mask |= final_off_mask;
     }
-    if (on_mask != 0) {
-      pending_clean_off_mask &= (uint8_t) ~on_mask;
-      if (on_mask & RAW_CLEAN_SIDE) pending_side_brush_disable = false;
-    }
-    raw_clean_motor_mask = next_mask;
     if (has_wheel_cmd) {
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
     }
     bool no_desired_clean = (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0);
-    bool is_wheel_stop = has_wheel_cmd && !wheel_nz && !has_any_clean_on;
+    bool is_wheel_stop = has_wheel_cmd && !wheel_nz && !activates;
     if (managed_mode) {
-      if (!has_wheel_cmd && !activates && off_mask != 0) {
+      if (!has_wheel_cmd && !activates && final_off_mask != 0) {
         if (raw_clean_motor_mask == 0 && no_desired_clean && !wheels_moving) motors_active = false;
         return;
       }
@@ -4314,31 +4324,46 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         if (raw_clean_motor_mask == 0 && no_desired_clean) motors_active = false;
         return;
       }
-      if (queue_aux(line) && activates) {
-        if (wheel_nz) wheels_moving = true;
+      if (!queue_aux(line)) {
+        if (has_wheel_cmd && !wheel_nz) {
+          pending_stop_wheels = true;
+          wheels_moving = false;
+        }
+        emit_frame("#E AUX_FULL\x1A");
+        return;
+      }
+      if (final_on_mask != 0) {
+        raw_clean_motor_mask |= final_on_mask;
+        pending_clean_off_mask &= (uint8_t) ~final_on_mask;
+        if (final_on_mask & RAW_CLEAN_SIDE) pending_side_brush_disable = false;
+      }
+      if (has_wheel_cmd && !wheel_nz) wheels_moving = false;
+      else if (wheel_nz) wheels_moving = true;
+      if (activates) {
         motors_active = true;
         last_motion_ms = esphome::millis();
       }
       return;
     }
-    if (is_wheel_stop) {
+    if (final_on_mask != 0) {
+      raw_clean_motor_mask |= final_on_mask;
+      pending_clean_off_mask &= (uint8_t) ~final_on_mask;
+      if (final_on_mask & RAW_CLEAN_SIDE) pending_side_brush_disable = false;
+    }
+    if (has_wheel_cmd && !wheel_nz) {
       wheels_moving = false;
-      if (raw_clean_motor_mask == 0 && no_desired_clean) {
-        motors_active = false;
-      }
-    } else if (activates) {
+      if (!activates && raw_clean_motor_mask == 0 && no_desired_clean) motors_active = false;
+    } else if (wheel_nz) {
+      wheels_moving = true;
+    }
+    if (activates) {
       motors_active = true;
       last_motion_ms = esphome::millis();
     }
   }
 
-  if (auto_mode && line == "SetLDSRotation On") {
-    queue_aux(line);
-    return;
-  }
-
-  if (passive_mode && !auto_mode) {
-    queue_aux(line);
+  if (auto_mode || passive_mode) {
+    if (!queue_aux(line)) emit_frame("#E AUX_FULL\x1A");
     return;
   }
 

@@ -38,13 +38,14 @@ class FirmwareProtocolSafetyTests(unittest.TestCase):
         self.assertIn("side_brush_needs_disable()", bundle)
         self.assertIn("queue_clean_motor_off(", bundle)
         self.assertIn("proto=3", bundle)
-        self.assertIn("update_raw_clean_motor_mask(line, next_mask)", bundle)
-        self.assertIn("raw_clean_motor_mask = next_mask;", bundle)
+        self.assertIn("analyze_raw_clean_motor_cmd(line, final_on_mask, final_off_mask);", bundle)
+        self.assertIn("raw_clean_motor_mask &= (uint8_t) ~final_off_mask;", bundle)
+        self.assertIn("raw_clean_motor_mask |= final_on_mask;", bundle)
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;", bundle)
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;", bundle)
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;", bundle)
         self.assertIn('if (line == "#LDS_ON")', bundle)
-        self.assertIn('if (auto_mode && line == "SetLDSRotation On")', bundle)
+        self.assertIn("if (auto_mode || passive_mode) {\n    if (!queue_aux(line)) emit_frame(\"#E AUX_FULL\\x1A\");\n    return;\n  }", bundle)
         self.assertIn("move_allow_rear_touch = (touch != 0);", bundle)
         self.assertIn('#E REAR_CLEARANCE_STOP', bundle)
         self.assertIn("if (move_allow_rear_touch)", bundle)
@@ -354,8 +355,8 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertIn("send_safe_stop(uart);", pass_on)
         self.assertGreaterEqual(bundle.count("move_allow_rear_touch = false;"), 13)
         self.assertIn('#E MOTOR_INTERLOCK raw\\x1A', bundle)
-        self.assertIn("if (managed_mode) {\n      if (!has_wheel_cmd && !activates && off_mask != 0)", bundle)
-        self.assertIn("if (queue_aux(line) && activates)", bundle)
+        self.assertIn("if (managed_mode) {\n      if (!has_wheel_cmd && !activates && final_off_mask != 0)", bundle)
+        self.assertIn("if (!queue_aux(line)) {\n        if (has_wheel_cmd && !wheel_nz) {", bundle)
         self.assertIn("pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;", bundle)
         self.assertIn("pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;", bundle)
         self.assertIn("pending_side_brush_disable = false;", bundle)
@@ -432,8 +433,8 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             "if (!queue_aux(line)) pending_stop_wheels = true;",
             "bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving ||",
             "if (!escape_ok &&\n            (wheels_moving ||",
-            "if (aux_free_slots() >= 2)",
-            "if (wheels_moving || raw_clean_motor_mask != 0) {\n      send_safe_stop(uart);",
+            "if (aux_free_slots() < 2) { emit_frame(\"#E AUX_FULL\\x1A\"); return; }",
+            "if (wheels_moving || raw_clean_motor_mask != 0 || motors_active ||",
         ):
             self.assertIn(needle, bundle)
         p_sched = bundle[bundle.index("inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {"):]

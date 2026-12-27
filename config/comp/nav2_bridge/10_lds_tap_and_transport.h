@@ -479,46 +479,50 @@ inline bool is_nonzero_wheel_cmd(const std::string &cmd) {
   return false;
 }
 
-inline void apply_raw_clean_bit(uint8_t &mask, uint8_t bit, long v, bool &activated_any) {
-  if (v != 0) {
-    mask |= bit;
-    activated_any = true;
+inline void set_raw_clean_state(uint8_t bit, bool on, uint8_t &on_mask, uint8_t &off_mask) {
+  if (on) {
+    on_mask |= bit;
+    off_mask &= (uint8_t) ~bit;
   } else {
-    mask &= (uint8_t) ~bit;
+    off_mask |= bit;
+    on_mask &= (uint8_t) ~bit;
   }
 }
 
-inline bool update_raw_clean_motor_mask(const std::string &cmd, uint8_t &mask) {
-  bool activated_any = false;
+inline void analyze_raw_clean_motor_cmd(const std::string &cmd, uint8_t &final_on_mask, uint8_t &final_off_mask) {
+  final_on_mask = 0;
+  final_off_mask = 0;
   size_t pos = 0;
   std::string tok, nxt;
   while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "VacuumOn") { mask |= RAW_CLEAN_VAC; activated_any = true; }
-    else if (tok == "VacuumOff") { mask &= (uint8_t) ~RAW_CLEAN_VAC; }
-    else if (tok == "BrushEnable") { mask |= RAW_CLEAN_BRUSH; activated_any = true; }
-    else if (tok == "BrushDisable") { mask &= (uint8_t) ~RAW_CLEAN_BRUSH; }
-    else if (tok == "SideBrushEnable") { mask |= RAW_CLEAN_SIDE; activated_any = true; }
-    else if (tok == "SideBrushDisable") { mask &= (uint8_t) ~RAW_CLEAN_SIDE; }
+    if (tok == "VacuumOn") set_raw_clean_state(RAW_CLEAN_VAC, true, final_on_mask, final_off_mask);
+    else if (tok == "VacuumOff") set_raw_clean_state(RAW_CLEAN_VAC, false, final_on_mask, final_off_mask);
+    else if (tok == "BrushEnable") set_raw_clean_state(RAW_CLEAN_BRUSH, true, final_on_mask, final_off_mask);
+    else if (tok == "BrushDisable") set_raw_clean_state(RAW_CLEAN_BRUSH, false, final_on_mask, final_off_mask);
+    else if (tok == "SideBrushEnable") set_raw_clean_state(RAW_CLEAN_SIDE, true, final_on_mask, final_off_mask);
+    else if (tok == "SideBrushDisable") set_raw_clean_state(RAW_CLEAN_SIDE, false, final_on_mask, final_off_mask);
     else if (tok == "SideBrushPower") {
       long v = 0;
-      if (peek_int_token(cmd, pos, v)) apply_raw_clean_bit(mask, RAW_CLEAN_SIDE, v, activated_any);
+      if (peek_int_token(cmd, pos, v)) set_raw_clean_state(RAW_CLEAN_SIDE, v != 0, final_on_mask, final_off_mask);
     } else if (tok == "Brush" || tok == "SideBrush") {
       uint8_t bit = (tok == "Brush") ? RAW_CLEAN_BRUSH : RAW_CLEAN_SIDE;
       size_t saved = pos;
       long v = 0;
-      if (next_ws_token(cmd, saved, nxt)) {
-        if (nxt == "RPM") {
-          if (peek_int_token(cmd, saved, v)) {
-            pos = saved;
-            apply_raw_clean_bit(mask, bit, v, activated_any);
-          }
-        } else if (peek_int_token(cmd, pos, v)) {
-          apply_raw_clean_bit(mask, bit, v, activated_any);
-        }
+      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) {
+        pos = saved;
+        set_raw_clean_state(bit, v != 0, final_on_mask, final_off_mask);
+      } else if (peek_int_token(cmd, pos, v)) {
+        set_raw_clean_state(bit, v != 0, final_on_mask, final_off_mask);
       }
     }
   }
-  return activated_any;
+}
+
+inline bool update_raw_clean_motor_mask(const std::string &cmd, uint8_t &mask) {
+  uint8_t on_m = 0, off_m = 0;
+  analyze_raw_clean_motor_cmd(cmd, on_m, off_m);
+  mask = (uint8_t) ((mask & (uint8_t) ~off_m) | on_m);
+  return on_m != 0;
 }
 
 inline int aux_free_slots() {
@@ -526,46 +530,19 @@ inline int aux_free_slots() {
 }
 
 inline uint8_t raw_clean_off_mask_of(const std::string &cmd) {
-  uint8_t mask = 0;
-  size_t pos = 0;
-  std::string tok;
-  while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "VacuumOff") mask |= RAW_CLEAN_VAC;
-    else if (tok == "BrushDisable") mask |= RAW_CLEAN_BRUSH;
-    else if (tok == "SideBrushDisable") mask |= RAW_CLEAN_SIDE;
-  }
-  return mask;
+  uint8_t on_m = 0, off_m = 0;
+  analyze_raw_clean_motor_cmd(cmd, on_m, off_m);
+  return off_m;
 }
 
 inline uint8_t raw_clean_on_mask_of(const std::string &cmd) {
-  uint8_t mask = 0;
-  size_t pos = 0;
-  std::string tok, nxt;
-  while (next_ws_token(cmd, pos, tok)) {
-    if (tok == "VacuumOn") mask |= RAW_CLEAN_VAC;
-    else if (tok == "BrushEnable") mask |= RAW_CLEAN_BRUSH;
-    else if (tok == "SideBrushEnable") mask |= RAW_CLEAN_SIDE;
-    else if (tok == "SideBrushPower") {
-      long v = 0;
-      if (peek_int_token(cmd, pos, v) && v != 0) mask |= RAW_CLEAN_SIDE;
-    } else if (tok == "Brush" || tok == "SideBrush") {
-      uint8_t bit = (tok == "Brush") ? RAW_CLEAN_BRUSH : RAW_CLEAN_SIDE;
-      size_t saved = pos;
-      long v = 0;
-      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) {
-        pos = saved;
-        if (v != 0) mask |= bit;
-      } else if (peek_int_token(cmd, pos, v) && v != 0) {
-        mask |= bit;
-      }
-    }
-  }
-  return mask;
+  uint8_t on_m = 0, off_m = 0;
+  analyze_raw_clean_motor_cmd(cmd, on_m, off_m);
+  return on_m;
 }
 
 inline bool has_active_clean_motor_cmd(const std::string &cmd) {
-  uint8_t tmp = 0;
-  return update_raw_clean_motor_mask(cmd, tmp);
+  return raw_clean_on_mask_of(cmd) != 0;
 }
 
 inline void clear_aux() {
@@ -747,20 +724,32 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   ESP_LOGW(TAG, "UART fault (%s) -> starting graceful recovery", reason ? reason : "unknown");
   if (uart) {
     write_wheel_stop(uart);
-    if (pending_clean_off_mask & RAW_CLEAN_VAC) write_uart_line(uart, "SetMotor VacuumOff");
-    if (pending_clean_off_mask & RAW_CLEAN_BRUSH) write_uart_line(uart, "SetMotor BrushDisable");
-    if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE)) {
+    if ((pending_clean_off_mask & RAW_CLEAN_VAC) || (raw_clean_motor_mask & RAW_CLEAN_VAC) || desired_vac_pct > 0) {
+      write_uart_line(uart, "SetMotor VacuumOff");
+    }
+    if ((pending_clean_off_mask & RAW_CLEAN_BRUSH) || (raw_clean_motor_mask & RAW_CLEAN_BRUSH) || desired_brush_rpm > 0) {
+      write_uart_line(uart, "SetMotor BrushDisable");
+    }
+    if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE) ||
+        (raw_clean_motor_mask & RAW_CLEAN_SIDE) || desired_side_brush_pct > 0) {
       write_uart_line(uart, "SetMotor SideBrushDisable");
     }
   }
   ctrl_mode = MODE_IDLE;
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
+  move_allow_rear_touch = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
+  desired_vac_pct = 0;
+  desired_brush_rpm = 0;
+  desired_side_brush_pct = 0;
+  vac_rearm_cnt = 0;
+  brush_rearm_cnt = 0;
+  side_brush_rearm_cnt = 0;
   wheels_moving = false;
   motors_active = false;
   v_cmd = 0.0f;

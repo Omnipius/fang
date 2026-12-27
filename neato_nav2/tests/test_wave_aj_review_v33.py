@@ -45,7 +45,7 @@ class TestWaveAjFirmwareV33(unittest.TestCase):
         self.assertIn("ms_reached(now_ms, dock_seat_until_ms + 3000)", t35)
         self.assertNotIn("now_ms < side_graze_until_ms", t35)
         t40 = _read_fw("40_tcp_protocol.h")
-        self.assertIn('if (starts_with(line, "#SIDE_BRUSH ")) {\n    int pct = atoi(line.c_str() + 12);\n    last_motion_ms = esphome::millis();\n    clean_motor_rearm_ms = last_motion_ms;', t40)
+        self.assertIn('if (starts_with(line, "#SIDE_BRUSH ")) {\n    int pct = atoi(line.c_str() + 12);\n    last_motion_ms = esphome::millis();\n    if (pct <= 0) {\n      clean_motor_rearm_ms = last_motion_ms;', t40)
 
 
 class TestWaveAjPythonV33(unittest.TestCase):

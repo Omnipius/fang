@@ -118,7 +118,7 @@ def _apply_line(meta: dict, line: str, base_indent: str = "") -> None:
     kv = _split_yaml_kv(line[len(base_indent):])
     if kv is None:
         return
-    handler = _LINE_HANDLERS.get(_unquote_key(kv[0]))
+    handler = _LINE_HANDLERS.get(_unquote_key(_strip_yaml_props(kv[0])))
     if handler is not None:
         _invoke_yaml_handler(handler, meta, kv[1])
 
@@ -146,7 +146,7 @@ def _is_origin_header(line: str, base_indent: str = "") -> bool:
     if not _is_top_level_kv(line, base_indent):
         return False
     kv = _split_yaml_kv(line[len(base_indent):])
-    return kv is not None and _unquote_key(kv[0]) == "origin" and not _strip_yaml_props(_strip_yaml_comment(kv[1]))
+    return kv is not None and _unquote_key(_strip_yaml_props(kv[0])) == "origin" and not _strip_yaml_props(_strip_yaml_comment(kv[1]))
 
 
 def _origin_flow_prefix(line: str, base_indent: str = ""):
@@ -203,7 +203,7 @@ def _process_yaml_line(meta: dict, seq, line: str, base_indent: str = ""):
 
 def _apply_flow_items(meta: dict, flow_items: list) -> None:
     for key, raw_val in flow_items:
-        handler = _LINE_HANDLERS.get(_unquote_key(key))
+        handler = _LINE_HANDLERS.get(_unquote_key(_strip_yaml_props(key)))
         if handler is not None:
             _invoke_yaml_handler(handler, meta, raw_val)
 

@@ -27,6 +27,7 @@ from map_yaml_scalars import (
     _unquote_key,
     _unquote_raw,
     _unquote_scalar,
+    skip_flow_atom,
 )
 
 
@@ -258,15 +259,14 @@ def _is_comment_hash(ln: str, i: int) -> bool:
 
 
 def _flow_comment_step(text: str, i: int, at_start: bool, after_q: bool, out: list) -> tuple:
-    ch = text[i]
-    if at_start and ch in ("'", '"'):
-        end = _advance_flow_quote(text, i)
-        out.append(text[i:end])
-        return end, False, True
+    atom = skip_flow_atom(text, i, at_start, _advance_flow_quote)
+    if atom is not None:
+        out.append(text[i : atom[0]])
+        return atom[0], atom[1], atom[2]
     if _is_comment_hash(text, i):
         nl = text.find("\n", i)
         return (len(text) if nl < 0 else nl), at_start, after_q
-    out.append(ch)
+    out.append(text[i])
     ns, nq = _next_flow_flags(text, i, at_start, after_q)
     return i + 1, ns, nq
 
@@ -285,11 +285,11 @@ def _depth_delta(ch: str) -> int:
 
 
 def _skip_quote_or_step(text: str, i: int, at_start: bool, after_q: bool = False) -> tuple:
-    ch = text[i]
-    if at_start and ch in ("'", '"'):
-        return _advance_flow_quote(text, i), False, True, None
+    atom = skip_flow_atom(text, i, at_start, _advance_flow_quote)
+    if atom is not None:
+        return atom
     ns, nq = _next_flow_flags(text, i, at_start, after_q)
-    return i + 1, ns, nq, ch
+    return i + 1, ns, nq, text[i]
 
 
 def _find_matching_brace(text: str, start: int) -> int:
@@ -314,15 +314,14 @@ def _extract_flow_inner(lines: list, body_i: int, end_i: int):
 
 
 def _flow_split_step(inner: str, i: int, buf_start: int, depth: int, at_start: bool, after_q: bool, items: list) -> tuple:
-    ch = inner[i]
-    if at_start and ch in ("'", '"'):
-        return _advance_flow_quote(inner, i), buf_start, depth, False, True
+    ni, ns, nq, ch = _skip_quote_or_step(inner, i, at_start, after_q)
+    if ch is None:
+        return ni, buf_start, depth, ns, nq
     depth += _depth_delta(ch)
     if depth == 0 and ch == ",":
         items.append(inner[buf_start:i])
-        return i + 1, i + 1, depth, True, False
-    ns, nq = _next_flow_flags(inner, i, at_start, after_q)
-    return i + 1, buf_start, depth, ns, nq
+        return ni, ni, depth, True, False
+    return ni, buf_start, depth, ns, nq
 
 
 def _split_flow_items(inner: str) -> list:
@@ -378,7 +377,7 @@ def _is_image_line(ln: str, base_indent: str = "") -> bool:
     if not _is_top_level_kv(ln, base_indent):
         return False
     kv = _split_yaml_kv(ln[len(base_indent):])
-    return kv is not None and _unquote_key(kv[0]) == "image"
+    return kv is not None and _unquote_key(_strip_yaml_props(kv[0])) == "image"
 
 
 def _line_opens_quote(ln: str, ind: str) -> str:

@@ -20,8 +20,7 @@ from driver.mapping_lifecycle_helpers import (
     checkpoint_yaml_text,
     connect_bridge_tcp,
     dispatch_mapping_mode,
-    has_bumper_overhang,
-    map_yaml_text,
+    has_bumper_overhang, map_yaml_text, maybe_clear_fresh_map_artifacts,
     mirror_checkpoint_ha,
     open_and_ping_mapping,
     posegraph_ok,
@@ -448,8 +447,9 @@ class MappingControllerMixin:
         from web.paths import active_paths
         md = active_paths()["maps_dir"]
         use_2cm = getattr(self, "_remap_2cm", None) is not None
-        if not use_2cm and aux_layers is None:
+        if aux_layers is None:
             clear_aux_layers(md)
+        maybe_clear_fresh_map_artifacts(md, targets, getattr(self, "mode", "") == "mapping")
         sf_stats = self._persist_remap_sensor_features(md) if use_2cm else {}
         rebuild_layers_from_clean(rec["lidar"], display_arr, md, res, ox, oy, raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"], nav_arr=cleaned_arr, bake_features_to_nav=False)
         pg_saved = self._persist_or_clear_posegraph(targets, use_2cm or aligned_rot)
@@ -485,7 +485,6 @@ class MappingControllerMixin:
         exp = getattr(self, "_frontier_explorer", None)
         if exp is not None:
             exp.stop(timeout_s=10.0)
-        # Wait for any in-flight save_mapping() before disconnecting/exiting.
         with self._get_save_lock():
             with self.ctrl_lock:
                 try:

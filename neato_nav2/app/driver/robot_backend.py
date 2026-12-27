@@ -9,6 +9,7 @@ import time
 from geometry_msgs.msg import Twist
 
 from driver.geom_utils import quat_to_yaw
+from launch_geom import publish_laser_tf_enabled
 
 
 _DEFAULT_ESP_CAPS = {
@@ -296,15 +297,27 @@ class StandardRos2Backend(RobotBackend):
             d.fuel_valid = True
         self._apply_battery_status(d, getattr(msg, "power_supply_status", 0))
 
+    @staticmethod
+    def _scan_frame_id(hdr) -> str:
+        return "base_laser" if publish_laser_tf_enabled() else getattr(hdr, "frame_id", "")
+
+    @classmethod
+    def _copy_scan_header(cls, out, src_msg) -> None:
+        out_hdr = getattr(out, "header", None)
+        if out_hdr is None:
+            return
+        hdr = getattr(src_msg, "header", None)
+        if hdr is not None and hasattr(hdr, "stamp"):
+            out_hdr.stamp = hdr.stamp
+        out_hdr.frame_id = cls._scan_frame_id(hdr)
+
     def _publish_resampled_scan(self, src_msg, ranges: list, r_min: float, r_max: float) -> None:
         pub = getattr(self.driver, "pub_scan", None)
         if pub is None:
             return
         from sensor_msgs.msg import LaserScan
         out = LaserScan()
-        hdr = getattr(src_msg, "header", None)
-        if hdr is not None and hasattr(out, "header"):
-            out.header = hdr
+        self._copy_scan_header(out, src_msg)
         out.angle_min = 0.0
         out.angle_increment = math.radians(1.0)
         out.angle_max = out.angle_increment * 359.0

@@ -1409,8 +1409,12 @@ async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   await finishSyncedState(expectedEp, dEp);
   if (expectedEp === pollEpoch) { pollLoadError = ''; syncApiBanner(); }
 }
-async function fetchAndApplyState() {
+async function syncStartupLists() {
   if (!startupDataReady()) await ensureStartupLoaded();
+  else if (!robotsLoaded) await loadRobots();
+}
+async function fetchAndApplyState() {
+  await syncStartupLists();
   const ep = pollEpoch, dEp = cleanDispatchEpoch;
   if (!(await fetchMissionState(ep))) return;
   if (startupLoadError) setApiBanner(startupLoadError);
@@ -3485,9 +3489,17 @@ function applyDefaultFloorRes(res) {
   if (!res || res.success === false) { renderRobotControls(); return; }
   if (commitRobotsData(res, true)) showToast('Updated default map.');
 }
+function finishDefaultFloorUpdate(mySeq, sel, hadFocus) {
+  if (mySeq !== defaultFloorReqSeq) return;
+  defaultFloorInFlight = false;
+  syncRobotActionButtons();
+  restoreBusyBtnFocus(sel, hadFocus);
+}
 async function updateRobotDefaultFloor(floorId) {
   const active = currentRobotObj();
   if (!active || !floorId) { renderRobotControls(); return; }
+  const sel = document.getElementById('robot_default_floor');
+  const hadFocus = !!sel && document.activeElement === sel;
   const mySeq = ++defaultFloorReqSeq;
   defaultFloorInFlight = true;
   syncRobotActionButtons();
@@ -3495,7 +3507,7 @@ async function updateRobotDefaultFloor(floorId) {
     const res = await callApi(`api/robots/${encodeURIComponent(active.id)}`, { default_floor: floorId }, 'PATCH');
     if (mySeq === defaultFloorReqSeq) applyDefaultFloorRes(res);
   } finally {
-    if (mySeq === defaultFloorReqSeq) { defaultFloorInFlight = false; syncRobotActionButtons(); }
+    finishDefaultFloorUpdate(mySeq, sel, hadFocus);
   }
 }
 function fillRobotInputVals(active) {
@@ -3824,8 +3836,7 @@ function syncAutoCalFromCalibRes(c) {
   renderAutoCalStatus(c.auto_cal || { active: true });
 }
 function syncCalibPreserveStatus(c, opts) {
-  if (c.error) calibPreserveStatus = false;
-  else if (opts.preserveStatus) calibPreserveStatus = true;
+  calibPreserveStatus = !(c.error || calibPreserveErr) && !!opts.preserveStatus;
 }
 function renderCalibData(c, opts = {}) {
   const d = c.draft || {};
@@ -3855,7 +3866,7 @@ function applyAutoCalStatusText(data, msg, wasPollErr) {
   if (!stillCancelling) setCalibStatusText(msg, !!data?.error);
 }
 function renderAutoCalStatus(data) {
-  const msg = data?.message || data?.state || (data?.active ? 'Auto-calibration running...' : 'Auto-calibration finished.');
+  const msg = data?.error || data?.message || data?.state || (data?.active ? 'Auto-calibration running...' : 'Auto-calibration finished.');
   const el = document.getElementById('cal_auto_msg');
   if (el) el.innerText = msg;
   const wasPollErr = calibPollErrShown;

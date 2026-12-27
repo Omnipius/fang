@@ -3650,3 +3650,57 @@ test('Startup retries robots until loaded or 404, default floor select locks cle
   sandbox.applyAutoCalStatusText({ active: true, message: 'Still spinning' }, 'Still spinning', false);
   assert.equal(getEl('calib_status').innerText, 'ERROR: Cancel failed');
 });
+
+test('Poll retries robots list, calib preserve status resets cleanly, auto-cal surfaces active errors, and default floor restores focus', async () => {
+  let robotCalls = 0;
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/robots') {
+      robotCalls++;
+      return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'R1', default_floor: 'main' }], models: [], tuning_schema: [] }) };
+    }
+    if (url === 'api/robots/default') {
+      return { ok: true, status: 200, json: async () => ({ success: true, active_robot: 'default', robots: [{ id: 'default', name: 'R1', default_floor: 'upstairs' }], models: [], tuning_schema: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+
+  // fetchAndApplyState retries loadRobots even after startupDataReady() is true
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; robotsLoaded = false;', sandbox);
+  await sandbox.syncStartupLists();
+  assert.equal(robotCalls, 1);
+  assert.equal(vm.runInContext('robotsLoaded', sandbox), true);
+
+  // syncCalibPreserveStatus clears stale flag on non-preserved render and refuses to set on error
+  vm.runInContext('calibPreserveStatus = true; calibPreserveErr = false;', sandbox);
+  sandbox.syncCalibPreserveStatus({ error: '' }, {});
+  assert.equal(vm.runInContext('calibPreserveStatus', sandbox), false);
+  vm.runInContext('calibPreserveErr = true;', sandbox);
+  sandbox.syncCalibPreserveStatus({ error: '' }, { preserveStatus: true });
+  assert.equal(vm.runInContext('calibPreserveStatus', sandbox), false);
+  vm.runInContext('calibPreserveErr = false;', sandbox);
+  sandbox.syncCalibPreserveStatus({ error: 'boom' }, { preserveStatus: true });
+  assert.equal(vm.runInContext('calibPreserveStatus', sandbox), false);
+
+  // renderAutoCalStatus prefers data.error even while active: true
+  vm.runInContext('calibPreserveErr = false; calibCancelPending = false;', sandbox);
+  sandbox.renderAutoCalStatus({ active: true, error: 'Sensor timeout', message: 'Running...' });
+  assert.equal(getEl('cal_auto_msg').innerText, 'Sensor timeout');
+  assert.equal(getEl('calib_status').innerText, 'Sensor timeout');
+
+  // updateRobotDefaultFloor restores focus to #robot_default_floor after completion
+  vm.runInContext('activeCalibFlag = false; autoCalActive = false; robotActionsBusy = false;', sandbox);
+  const sel = getEl('robot_default_floor');
+  let focused = false;
+  sel.focus = () => { focused = true; sandbox.document.activeElement = sel; };
+  sandbox.document.activeElement = sel;
+  vm.runInContext('robotsData = { active_robot: "default", robots: [{ id: "default", name: "R1", default_floor: "main" }], models: [], tuning_schema: [] };', sandbox);
+  const floorP = sandbox.updateRobotDefaultFloor('upstairs');
+  sandbox.document.activeElement = sandbox.document.body;
+  await floorP;
+  assert.equal(focused, true);
+
+  // styles.css gives mobile tuning modal checkboxes an enlarged touch target
+  const css = fs.readFileSync(path.join(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /\.tuning-row input\[type="checkbox"\]\{width:28px;height:28px;min-width:28px;min-height:28px;margin:8px 0\}/);
+});

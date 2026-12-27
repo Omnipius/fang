@@ -230,11 +230,44 @@ def _unclosed_flow_val(raw_val: str, strip_comment_fn, strip_props_fn=None):
     return val if (val.startswith("[") and "]" not in val) else None
 
 
+def _norm_key(raw_key: str, unquote_key_fn, strip_props_fn=None) -> str:
+    return unquote_key_fn(strip_props_fn(raw_key) if strip_props_fn is not None else raw_key)
+
+
+def _is_prop_char(ch: str) -> bool:
+    return not ch.isspace() and ch not in ",[]{}"
+
+
+def _advance_prop_end(text: str, i: int) -> int:
+    if text[i : i + 2] == "!<":
+        end = text.find(">", i + 2)
+        return (end + 1) if end >= 0 else len(text)
+    j, n = i + 1, len(text)
+    while j < n and _is_prop_char(text[j]):
+        j += 1
+    return j
+
+
+def advance_flow_prop(text: str, i: int, at_start: bool) -> int:
+    if not at_start or text[i] not in ("!", "&"):
+        return -1
+    return _advance_prop_end(text, i)
+
+
+def skip_flow_atom(text: str, i: int, at_start: bool, adv_quote_fn):
+    if at_start and text[i] in ("'", '"'):
+        return adv_quote_fn(text, i), False, True, None
+    prop_end = advance_flow_prop(text, i, at_start)
+    if prop_end >= 0:
+        return prop_end, True, False, None
+    return None
+
+
 def origin_flow_prefix(line: str, base_indent: str, is_top_fn, split_kv_fn, unquote_key_fn, strip_comment_fn, strip_props_fn=None):
     if not is_top_fn(line, base_indent):
         return None
     kv = split_kv_fn(line[len(base_indent):])
-    if kv is None or unquote_key_fn(kv[0]) != "origin":
+    if kv is None or _norm_key(kv[0], unquote_key_fn, strip_props_fn) != "origin":
         return None
     return _unclosed_flow_val(kv[1], strip_comment_fn, strip_props_fn)
 

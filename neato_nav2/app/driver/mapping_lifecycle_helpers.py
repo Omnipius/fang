@@ -87,6 +87,38 @@ def reset_mapping_caches(ctrl):
     ctrl._nav2_live_map_syncing = False
 
 
+_STALE_FRESH_MAP_FILES = (
+    "last_pose.json",
+    "live_env_delta.npy",
+    "map_live_plan.pgm",
+    "map_live_plan.yaml",
+    "sensor_features.json",
+)
+
+
+def _remove_file_quiet(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _remove_stale_in_dir(directory: str) -> None:
+    for name in _STALE_FRESH_MAP_FILES:
+        _remove_file_quiet(os.path.join(directory, name))
+
+
+def clear_stale_fresh_map_artifacts(maps_dir: str, targets: list) -> None:
+    dirs = {d for d in (maps_dir, *(targets or [])) if d}
+    for d in dirs:
+        _remove_stale_in_dir(d)
+
+
+def maybe_clear_fresh_map_artifacts(maps_dir: str, targets: list, is_fresh: bool) -> None:
+    if is_fresh:
+        clear_stale_fresh_map_artifacts(maps_dir, targets)
+
+
 def has_bumper_overhang(feats: list) -> bool:
     return any(f.get("kind") == "bumper_overhang" for f in feats)
 
