@@ -83,7 +83,7 @@ def apply_env_kinematics_defaults(out: dict):
     """Apply optional env overrides for wheelbase, chassis shape/radius, brush, laser offsets, and wall sensor."""
     apply_wheel_base_env(out)
     _apply_env_choice(out, "NEATO_CHASSIS_SHAPE", "chassis_shape", ("d_shape", "round"))
-    if out.get("chassis_shape") == "round":
+    if os.environ.get("NEATO_CHASSIS_SHAPE", "").strip().lower() == "round":
         out["laser_x_offset"] = 0.0
         out["laser_y_offset"] = 0.0
     _apply_env_float(out, "NEATO_CHASSIS_RADIUS_M", "chassis_radius_m", 0.08, 0.40)
@@ -250,10 +250,23 @@ def sync_round_preview_radius(cand: dict, saved: dict, draft=None) -> None:
     cand["turret_to_rear_m"] = round(max(0.02, r + lx), 4)
 
 
+def _zero_round_offset_if_unset(out: dict, raw: dict, key: str, env_name: str) -> None:
+    if (key not in raw or raw.get(key) is None) and not os.environ.get(env_name, "").strip():
+        out[key] = 0.0
+
+
+def zero_unset_round_laser_offsets(out: dict, raw) -> None:
+    if not isinstance(raw, dict):
+        return
+    _zero_round_offset_if_unset(out, raw, "laser_x_offset", "NEATO_LASER_X_OFFSET")
+    _zero_round_offset_if_unset(out, raw, "laser_y_offset", "NEATO_LASER_Y_OFFSET")
+
+
 def sync_derived_turret_dims(out: dict, raw=None) -> dict:
     if str(out.get("chassis_shape", "")).strip().lower() == "round":
         r = float(out["chassis_radius_m"])
         out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
+        zero_unset_round_laser_offsets(out, raw)
     lx = float(out.get("laser_x_offset", 0.0))
     out["turret_to_front_m"] = round(max(0.02, float(out["d_front_x"]) - lx), 4)
     out["turret_to_rear_m"] = round(max(0.02, float(out["d_rear_r"]) + lx), 4)
@@ -276,7 +289,9 @@ def _env_lds_mm_bounds() -> tuple:
 
 def wall_lds_mm_window(base_max: float) -> tuple:
     lo, hi = _env_lds_mm_bounds()
-    return float(lo), max(float(base_max), min(float(hi), float(lo) + float(base_max) - 140.0))
+    bm = max(float(base_max), float(lo) + 10.0)
+    eff_hi = min(float(hi), max(bm, float(lo) + float(base_max) - 140.0))
+    return float(lo), max(float(lo), eff_hi)
 
 
 def draft_half_w_mm(rw, saved: dict) -> float:

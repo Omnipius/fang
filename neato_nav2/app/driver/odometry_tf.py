@@ -322,8 +322,9 @@ class OdometryTfMixin:
 
     def _laser_offset(self) -> tuple:
         """Return calibrated (laser_x_offset, laser_y_offset) of LDS turret in base_link frame."""
-        kin = getattr(self, "kinematics", None) or {}
-        return (float(kin.get("laser_x_offset", -0.0929)), float(kin.get("laser_y_offset", -0.0007)))
+        from chassis_geom import laser_x_offset_m, laser_y_offset_m
+        kin = getattr(self, "kinematics", None)
+        return (laser_x_offset_m(kin), laser_y_offset_m(kin))
 
     def _effective_scan_odom(self, scan_odom) -> tuple:
         sox, soy, soth = float(scan_odom[0]), float(scan_odom[1]), float(scan_odom[2])

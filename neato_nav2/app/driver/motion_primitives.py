@@ -220,14 +220,9 @@ class MotionPrimitivesMixin:
         return bool(self.engaged and self.auto_mode and self.sock)
 
     def _corner_creep_dims(self) -> tuple:
-        kin = getattr(self, "kinematics", None) or {}
-        t_front = float(kin.get("turret_to_front_m", 0.2454))
-        d_front_x = float(kin.get("d_front_x", 0.1525))
-        d_half_w = float(kin.get("d_half_w", 0.1680))
-        fil = max(0.0, min(float(kin.get("corner_r", 0.018)), min(d_front_x, d_half_w) * 0.95))
-        is_round = str(kin.get("chassis_shape", "")).strip().lower() == "round"
-        corner_r = float(kin.get("chassis_radius_m") or max(d_front_x, d_half_w)) if is_round else (math.hypot(d_front_x - fil, d_half_w - fil) + fil)
-        return t_front, d_front_x, corner_r
+        from chassis_geom import chassis_corner_radius_m, chassis_front_x_m, turret_extent_front_m
+        kin = getattr(self, "kinematics", None)
+        return turret_extent_front_m(kin), chassis_front_x_m(kin), chassis_corner_radius_m(kin)
 
     def execute_corner_creep(self, target_gap_m: float = 0.012, max_creep_m: float = 0.095) -> dict:
         """Creep smoothly into an inside corner until front bumper sits ~12mm from the physical end wall."""

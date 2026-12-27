@@ -212,6 +212,8 @@ class BumperSensorsMixin:
         return px >= 0.06 and abs(py) <= (d_half_w + 0.025) and math.hypot(px, py) < thresh_m
 
     def _front_sector_tight_hits(self, ranges: list, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float) -> bool:
+        if len(ranges) < 360:
+            return False
         lo_m = float(getattr(self, "lds_min_range_m", 0.16))
         tight, deg = 0, 0
         while deg < 360 and tight < 2:
@@ -247,6 +249,8 @@ class BumperSensorsMixin:
         return int(self._ray_hits_rotation_arc(px, py, d_front_x, d_half_w, rear_cx, rot_cs, corner_r=corner_r))
 
     def _rotation_arc_hits(self, ranges: list, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, turn_rad: float, corner_r: float = 0.018) -> bool:
+        if len(ranges) < 360:
+            return False
         lo_m = float(getattr(self, "lds_min_range_m", 0.16))
         n_steps = max(2, int(math.ceil(abs(turn_rad) / math.radians(12.0))))
         rot_cs = [(math.cos(turn_rad * k / float(n_steps)), math.sin(turn_rad * k / float(n_steps))) for k in range(1, n_steps + 1)]

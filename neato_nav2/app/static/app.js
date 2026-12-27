@@ -420,23 +420,40 @@ async function callApi(url, body = null, method = 'POST') {
     return handleCallApiError(url, e);
   }
 }
-function isParentHidden(p) {
-  if (!p) return false;
+function isClosedContainer(p) {
   const tag = String(p.tagName || '').toUpperCase();
-  if (p.hidden || p.style?.display === 'none') return true;
   return (tag === 'DETAILS' || tag === 'DIALOG') && p.open === false;
 }
+function isDrawbarHiddenEl(el) {
+  const isBar = el.id === 'drawbar' || !!el.classList?.contains?.('drawbar');
+  return isBar && !el.classList?.contains?.('show');
+}
+function isElSelfHidden(el) {
+  return Boolean(el.hidden || el.style?.display === 'none' || isDrawbarHiddenEl(el) || isClosedContainer(el));
+}
+function isParentHidden(p) {
+  return !!p && isElSelfHidden(p);
+}
+function hasHiddenAncestor(el) {
+  let cur = el?.parentElement;
+  while (cur) {
+    if (isParentHidden(cur)) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
 function isElHidden(el) {
-  if (!el || el.hidden || el.style?.display === 'none') return true;
-  if (el.closest?.('[hidden], details:not([open]), dialog:not([open]), [style*="display:none"], [style*="display: none"]')) return true;
-  return isParentHidden(el.parentElement);
+  if (!el || isElSelfHidden(el)) return true;
+  if (el.closest?.('[hidden], details:not([open]), dialog:not([open]), .drawbar:not(.show), [style*="display:none"], [style*="display: none"]')) return true;
+  return hasHiddenAncestor(el);
+}
+function fallbackFocusEl() {
+  return calibModalVisible() ? document.getElementById('btn_calib_close') : document.getElementById('m_select');
 }
 function focusBtnOrFallback(btn) {
-  if (!isElHidden(btn)) {
-    if (!btn.disabled) btn.focus?.();
-    return;
-  }
-  document.getElementById('m_select')?.focus?.();
+  if (!isElHidden(btn) && !btn.disabled) { btn.focus?.(); return; }
+  const fb = fallbackFocusEl();
+  if (fb && !isElHidden(fb) && !fb.disabled) fb.focus?.();
 }
 function restoreBusyBtnFocus(btn, hadFocus) {
   if (!btn || !hadFocus) return;
@@ -533,7 +550,6 @@ function syncCalibButtons(engaged) {
   });
   setBtnDisabled('btn_calib_reset', activeCalibFlag || calibActionInFlight);
   setBtnDisabled('btn_calib_apply', activeCalibFlag || calibActionInFlight || !hasCalibDraft);
-  setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasCalibDraft);
   const cBtn = document.getElementById('btn_calib_cancel');
   if (cBtn) cBtn.hidden = !activeCalibFlag;
   setBtnDisabled('btn_calib_cancel', !activeCalibFlag);
@@ -1903,7 +1919,11 @@ function setTextIfChanged(id, val) {
 }
 function renderErrorBanner(err, m) {
   const eb = document.getElementById('err_banner');
-  if (!err && !isMissionFaultState(m)) { eb.style.display = 'none'; return; }
+  if (!err && !isMissionFaultState(m)) {
+    if (eb.contains?.(document.activeElement)) fallbackFocusEl()?.focus?.();
+    eb.style.display = 'none';
+    return;
+  }
   eb.style.display = 'flex';
   setTextIfChanged('err_txt', err ? formatErrDetails(err) : (m.message || 'Mission fault'));
   setTextIfChanged('err_hint', faultRecoveryHint(err, m));
@@ -2232,7 +2252,9 @@ function movePinch(ax, ay, bx, by) {
   suppressClickUntil = Date.now() + 400;
 }
 function endPinch() {
+  const wasPinch = touchPinching || pinchStartDist > 0;
   pinchStartDist = 0; pinchPrevMid = null; pinchAnchor = null; touchPinching = false;
+  if (!wasPinch) return;
   suppressClickOnce = true;
   suppressClickUntil = Date.now() + 400;
 }
@@ -2242,6 +2264,7 @@ function resetPointerState() {
   dragVertexIdx = -1;
   panState = null;
   suppressClickOnce = false;
+  suppressClickUntil = 0;
 }
 function isMousePointer(ev) {
   return !ev.pointerType || ev.pointerType === 'mouse';
@@ -2441,7 +2464,11 @@ function applyImmediateCalibRes(res, okMsg) {
     activeCalibFlag = true; syncButtonStates(); scheduleCalibPoll(true);
   }
 }
-async function handleCalibActionRes(res, okMsg) {
+function calibActionStale(actionSeq) {
+  return !calibModalVisible() || actionSeq !== calibLoadSeq;
+}
+async function handleCalibActionRes(res, okMsg, actionSeq = calibLoadSeq) {
+  if (calibActionStale(actionSeq)) return;
   if (res?.success === false) {
     calibLoadSeq++; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
@@ -2451,17 +2478,21 @@ async function handleCalibActionRes(res, okMsg) {
   if (okMsg) setCalibStatusText(okMsg);
   await refreshCalib(okMsg ? { preserveStatus: true } : {});
 }
+async function execCalibActionReq(url, body, okMsg) {
+  const actionSeq = calibLoadSeq;
+  try {
+    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionSeq);
+  } catch (e) {
+    if (!calibActionStale(actionSeq)) handleCalibActionError(e);
+  } finally {
+    calibActionInFlight = false;
+  }
+}
 async function runCalibAction(btnId, url, body = {}, okMsg = '') {
-  if (calibActionInFlight) return;
+  if (calibActionInFlight || busyIds.has(btnId)) return;
   calibActionInFlight = true; calibPreserveErr = false; syncButtonStates();
   try {
-    await withBusy(btnId, async () => {
-      try {
-        await handleCalibActionRes(await apiRequest(url, body), okMsg);
-      } catch (e) {
-        handleCalibActionError(e);
-      }
-    });
+    await withBusy(btnId, () => execCalibActionReq(url, body, okMsg));
   } finally {
     calibActionInFlight = false; syncButtonStates();
   }
@@ -2525,13 +2556,18 @@ function bindMenuDismiss() {
     ['menu_mapping', 'menu_robot'].forEach((id) => dismissMenuOutside(id, ev.target));
   });
 }
+function onCalibModalClose() {
+  if (calibModalVisible()) return;
+  calibLoadSeq++; calibPreserveErr = false;
+  if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
+}
 function bindControlInputs() {
   MAP_LAYER_IDS.forEach(([_k, id]) => document.getElementById(id)?.addEventListener('change', toggleMapLayers));
   document.getElementById('layer_outlines_cb')?.addEventListener('change', (ev) => { showOutlines = !!ev?.target?.checked; saveLayerPrefs(); draw(); });
   document.getElementById('rooms_select_all')?.addEventListener('change', (ev) => toggleAllRooms(ev.target.checked));
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
   document.getElementById('theme_select')?.addEventListener('change', (ev) => { applyTheme(ev.target.value); saveUiPrefs(); });
-  document.getElementById('calib_modal')?.addEventListener('close', () => { calibLoadSeq++; calibPreserveErr = false; if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; } });
+  document.getElementById('calib_modal')?.addEventListener('close', onCalibModalClose);
   document.addEventListener?.('visibilitychange', () => { if (document.hidden) resetPointerState(); else void poll(); });
   window.addEventListener?.('blur', resetPointerState);
   bindMenuDismiss();
@@ -2545,7 +2581,7 @@ function finishApiRetry(hadPending) {
   pollInFlight = false;
   pollPending = false;
   syncApiBanner();
-  if (hadPending && !startupLoadError) {
+  if (hadPending && !startupLoadError && !document.hidden) {
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = setTimeout(poll, 0);
     return;

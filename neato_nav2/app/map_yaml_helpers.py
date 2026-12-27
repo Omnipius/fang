@@ -136,6 +136,23 @@ def _first_doc_end_idx(lines: list, doc_i: int, body_i: int) -> int:
     return next((i for i in range(start, len(lines)) if _is_doc_end_at(lines[i], i, doc_i)), len(lines))
 
 
+def _is_noncomment_line(ln: str) -> bool:
+    return bool(ln.strip()) and not ln.lstrip().startswith("#")
+
+
+def _inline_key_ind(line: str) -> str:
+    prefix, _rem = _strip_inline_doc_prefix(line)
+    return " " * len(prefix)
+
+
+def _inline_base_indent(lines: list, doc_i: int, end_i: int) -> str:
+    key_ind = _inline_key_ind(lines[doc_i])
+    siblings = list(filter(_is_noncomment_line, lines[doc_i + 1 : end_i]))
+    if not siblings:
+        return ""
+    return key_ind if all(ln.startswith(key_ind) for ln in siblings) else ""
+
+
 def _first_doc_lines(lines: list) -> tuple:
     _dir_i, doc_i, dk, body_i = _doc_body_idx(lines)
     if body_i < 0:
@@ -143,8 +160,9 @@ def _first_doc_lines(lines: list) -> tuple:
     end_i = _first_doc_end_idx(lines, doc_i, body_i)
     doc_lines = list(lines[body_i:end_i])
     if dk == "inline" and doc_lines:
-        doc_lines[0] = _strip_inline_doc_prefix(doc_lines[0])[1]
-        return doc_lines, body_i, dk, ""
+        ind = _inline_base_indent(lines, body_i, end_i)
+        doc_lines[0] = ind + _strip_inline_doc_prefix(doc_lines[0])[1]
+        return doc_lines, body_i, dk, ind
     return doc_lines, body_i, dk, _doc_base_indent(lines)
 
 
@@ -170,26 +188,34 @@ def _advance_flow_quote(s: str, i: int) -> int:
     return n
 
 
-def _opens_flow_quote(s: str, i: int) -> bool:
-    if s[i] not in ("'", '"'):
-        return False
-    return i == 0 or s[i - 1].isspace() or s[i - 1] in ("{", "[", ",", ":")
+def _next_scalar_start(ch: str, at_start: bool) -> bool:
+    if ch in ("{", "[", ",", ":"):
+        return True
+    return at_start if ch.isspace() else False
 
 
 def _is_comment_hash(ln: str, i: int) -> bool:
     return ln[i] == "#" and (i == 0 or ln[i - 1].isspace())
 
 
-def _strip_flow_line_comment(ln: str) -> str:
-    i, n = 0, len(ln)
+def _flow_comment_step(text: str, i: int, at_start: bool, out: list) -> tuple:
+    ch = text[i]
+    if at_start and ch in ("'", '"'):
+        end = _advance_flow_quote(text, i)
+        out.append(text[i:end])
+        return end, False
+    if _is_comment_hash(text, i):
+        nl = text.find("\n", i)
+        return (len(text) if nl < 0 else nl), at_start
+    out.append(ch)
+    return i + 1, _next_scalar_start(ch, at_start)
+
+
+def _strip_flow_comments(text: str) -> str:
+    out, i, n, at_start = [], 0, len(text), True
     while i < n:
-        if _opens_flow_quote(ln, i):
-            i = _advance_flow_quote(ln, i)
-            continue
-        if _is_comment_hash(ln, i):
-            return ln[:i]
-        i += 1
-    return ln
+        i, at_start = _flow_comment_step(text, i, at_start, out)
+    return "".join(out)
 
 
 def _depth_delta(ch: str) -> int:
@@ -198,21 +224,27 @@ def _depth_delta(ch: str) -> int:
     return -1 if ch in ("}", "]") else 0
 
 
+def _skip_quote_or_step(text: str, i: int, at_start: bool) -> tuple:
+    ch = text[i]
+    if at_start and ch in ("'", '"'):
+        return _advance_flow_quote(text, i), False, None
+    return i + 1, _next_scalar_start(ch, at_start), ch
+
+
 def _find_matching_brace(text: str, start: int) -> int:
-    depth, i, n = 0, start, len(text)
+    depth, i, n, at_start = 0, start, len(text), True
     while i < n:
-        if _opens_flow_quote(text, i):
-            i = _advance_flow_quote(text, i)
+        i, at_start, ch = _skip_quote_or_step(text, i, at_start)
+        if ch is None:
             continue
-        depth += _depth_delta(text[i])
+        depth += _depth_delta(ch)
         if depth == 0:
-            return i
-        i += 1
+            return i - 1
     return -1
 
 
 def _extract_flow_inner(lines: list, body_i: int, end_i: int):
-    joined = "\n".join(_strip_flow_line_comment(ln) for ln in lines[body_i:end_i])
+    joined = _strip_flow_comments("\n".join(lines[body_i:end_i]))
     start = joined.find("{")
     if start < 0:
         return None
@@ -220,33 +252,31 @@ def _extract_flow_inner(lines: list, body_i: int, end_i: int):
     return joined[start + 1 : end] if end > start else None
 
 
-def _flow_split_step(inner: str, i: int, buf_start: int, depth: int, items: list) -> tuple:
-    if _opens_flow_quote(inner, i):
-        return _advance_flow_quote(inner, i), buf_start, depth
-    depth += _depth_delta(inner[i])
-    if depth == 0 and inner[i] == ",":
+def _flow_split_step(inner: str, i: int, buf_start: int, depth: int, at_start: bool, items: list) -> tuple:
+    ch = inner[i]
+    if at_start and ch in ("'", '"'):
+        return _advance_flow_quote(inner, i), buf_start, depth, False
+    depth += _depth_delta(ch)
+    if depth == 0 and ch == ",":
         items.append(inner[buf_start:i])
-        return i + 1, i + 1, depth
-    return i + 1, buf_start, depth
+        return i + 1, i + 1, depth, True
+    return i + 1, buf_start, depth, _next_scalar_start(ch, at_start)
 
 
 def _split_flow_items(inner: str) -> list:
-    items, buf_start, depth, i, n = [], 0, 0, 0, len(inner)
+    items, buf_start, depth, i, n, at_start = [], 0, 0, 0, len(inner), True
     while i < n:
-        i, buf_start, depth = _flow_split_step(inner, i, buf_start, depth, items)
+        i, buf_start, depth, at_start = _flow_split_step(inner, i, buf_start, depth, at_start, items)
     items.append(inner[buf_start:])
     return [it.strip() for it in items if it.strip()]
 
 
 def _split_flow_kv(item: str):
-    i, n = 0, len(item)
+    i, n, at_start = 0, len(item), True
     while i < n:
-        if _opens_flow_quote(item, i):
-            i = _advance_flow_quote(item, i)
-            continue
-        if item[i] == ":":
-            return item[:i].strip(), item[i + 1 :].strip()
-        i += 1
+        i, at_start, ch = _skip_quote_or_step(item, i, at_start)
+        if ch == ":":
+            return item[: i - 1].strip(), item[i:].strip()
     return None
 
 
@@ -329,12 +359,13 @@ def _replace_prefix_image(lines: list, doc_i: int, prefix: str, tail_idxs: list,
 
 def _replace_inline_image_lines(lines: list, doc_i: int, end_i: int, pgm_name: str) -> list:
     prefix, rem = _strip_inline_doc_prefix(lines[doc_i])
-    tail_idxs = _find_image_line_idxs(lines, "", doc_i + 1, end_i)
+    sib_ind = _inline_base_indent(lines, doc_i, end_i)
+    tail_idxs = _find_image_line_idxs(lines, sib_ind, doc_i + 1, end_i)
     if _is_image_line(rem, ""):
         return _replace_prefix_image(lines, doc_i, prefix, tail_idxs, pgm_name)
     if tail_idxs:
-        return _replace_image_occurrences(lines, tail_idxs, "", pgm_name)
-    return [*lines[: doc_i + 1], f"image: {pgm_name}", *lines[doc_i + 1 :]]
+        return _replace_image_occurrences(lines, tail_idxs, sib_ind, pgm_name)
+    return [*lines[: doc_i + 1], f"{sib_ind}image: {pgm_name}", *lines[doc_i + 1 :]]
 
 
 def _replace_image_lines(lines: list, pgm_name: str) -> list:

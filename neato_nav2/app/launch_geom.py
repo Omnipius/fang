@@ -7,15 +7,25 @@ import math
 import os
 import re
 
+from chassis_geom import (
+    _opt_float,
+    chassis_front_x_m,
+    chassis_half_w_m,
+    chassis_radius_m,
+    chassis_rear_radius_m,
+    laser_x_offset_m,
+    laser_y_offset_m,
+    normalize_chassis_shape,
+)
 from kinematics_calibrator import load_kinematics
 
 
 def laser_tf_args(kin: dict = None) -> list:
     """Build static_transform_publisher arguments from calibrated kinematics."""
     k = load_kinematics() if kin is None else kin
-    lx = float(k.get("laser_x_offset", -0.0929))
-    ly = float(k.get("laser_y_offset", -0.0007))
-    lz = float(k.get("laser_z_offset", 0.08))
+    lx = laser_x_offset_m(k)
+    ly = laser_y_offset_m(k)
+    lz = _opt_float(k, "laser_z_offset", 0.08, lo=0.0, hi=0.5)
     return [
         "--x", f"{lx:.4f}", "--y", f"{ly:.4f}", "--z", f"{lz:.4f}",
         "--yaw", "0", "--pitch", "0", "--roll", "0",
@@ -49,13 +59,9 @@ def _d_shape_footprint(fx: float, hw: float, rr: float) -> list:
 def build_footprint_polygon(kin: dict = None) -> list:
     """Build Nav2 footprint polygon from kinematics (D-shape or round chassis)."""
     k = load_kinematics() if kin is None else kin
-    if str(k.get("chassis_shape", "d_shape")).strip().lower() == "round":
-        return _round_footprint(float(k.get("chassis_radius_m", k.get("d_half_w", 0.1680))))
-    return _d_shape_footprint(
-        float(k.get("d_front_x", 0.1525)),
-        float(k.get("d_half_w", 0.1680)),
-        float(k.get("d_rear_r", 0.1836)),
-    )
+    if normalize_chassis_shape(k) == "round":
+        return _round_footprint(chassis_radius_m(k))
+    return _d_shape_footprint(chassis_front_x_m(k), chassis_half_w_m(k), chassis_rear_radius_m(k))
 
 
 def _env_float(name: str, default_val: float) -> float:

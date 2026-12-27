@@ -434,7 +434,8 @@ class BumperRecoveryMixin:
         return {"wall_low_protrusion": wall_low_prot, "is_flat_wall": bool(flat_wall), "is_wall_prot": wall_prot_flag(on_wall, bl, lidar_over)}
 
     def _build_bumper_ctx(self, x, y, yaw, ls_xy, allow_goal_nudge, consec_collisions, is_snag, has_yaw, loc_fixed_on_tap: bool = False) -> dict:
-        t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
+        from chassis_geom import turret_extent_front_m
+        t_front = turret_extent_front_m(getattr(self, "kinematics", None))
         bmask = int(self.last_bump_event_mask)
         bl = self._analyze_bumper_lidar(list(self.last_ranges), bmask)
         fb = self._classify_front_bumper_differential(bmask)

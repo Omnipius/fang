@@ -46,6 +46,7 @@ from web.routes_map_helpers import (
     invalid_zone_ids as _invalid_zone_ids,
     parse_lane_spacing_opt as _parse_lane_spacing_opt,
     parse_layer_flags as _parse_layer_flags,
+    parse_mapping_mode as _parse_mapping_mode,
     remove_file_quiet as _remove_file_quiet,
 )
 
@@ -301,14 +302,17 @@ def _mission_busy_label(mission) -> str:
 def _quiet_remap_body_err(mission, data: dict):
     if not isinstance(data, dict): return "Request body must be a JSON object"
     return f"Cannot start quiet remap while mission is {_mission_busy_label(mission)}" if mission_is_busy(mission) else None
-def _validate_quiet_remap_req(mission, data: dict):
-    err = _quiet_remap_body_err(mission, data)
-    if err is not None: return None, err
+def _validate_quiet_remap_req_status(mission, data: dict) -> tuple:
+    if not isinstance(data, dict): return None, "Request body must be a JSON object", 400
+    if mission_is_busy(mission): return None, f"Cannot start quiet remap while mission is {_mission_busy_label(mission)}", 409
     zone_ids = data.get("zone_ids")
-    if _invalid_zone_ids(zone_ids): return None, "zone_ids must be a non-empty list when provided"
+    if _invalid_zone_ids(zone_ids): return None, "zone_ids must be a non-empty list when provided", 400
     ls, err = _parse_lane_spacing_opt(data)
-    if err is not None: return None, err
-    return {"zone_ids": zone_ids, "lane_spacing_m": ls, "auto_save": bool(data.get("auto_save", True)), "skip_furniture_loops": bool(data.get("skip_furniture_loops", True))}, None
+    if err is not None: return None, err, 400
+    return {"zone_ids": zone_ids, "lane_spacing_m": ls, "auto_save": bool(data.get("auto_save", True)), "skip_furniture_loops": bool(data.get("skip_furniture_loops", True))}, None, 200
+def _validate_quiet_remap_req(mission, data: dict):
+    opts, err, _code = _validate_quiet_remap_req_status(mission, data)
+    return opts, err
 
 
 def _launch_quiet_remap_mission(mgr, mission, opts: dict) -> dict:
@@ -330,10 +334,9 @@ def _calibrator_active(mgr) -> bool:
 def _start_quiet_remap_locked(mgr, mission, data: dict) -> dict:
     if _calibrator_active(mgr):
         return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
-    busy_code = 409 if mission_is_busy(mission) else 400
-    opts, err = _validate_quiet_remap_req(mission, data)
+    opts, err, err_code = _validate_quiet_remap_req_status(mission, data)
     if err is not None:
-        return {"success": False, "message": err, "_status": busy_code}
+        return {"success": False, "message": err, "_status": err_code}
     rem = mgr.start_quiet_remap(timeout_s=50.0)
     return _launch_quiet_remap_mission(mgr, mission, opts) if rem.get("success") else rem
 
@@ -356,26 +359,43 @@ def _start_standard_mapping_locked(mgr, mission, data: dict, mode: str) -> dict:
 
 
 def _start_mapping_mode_sync(mgr, mission, data: dict) -> dict:
-    mode = str(data.get("mode", "stock_clean")).strip().lower() or "stock_clean"
+    mode, err = _parse_mapping_mode(data)
+    if err is not None:
+        return {"success": False, "message": err, "_status": 400}
     if mode in ("quiet_remap", "auto_remap"):
         return _start_quiet_remap_sync(mgr, mission, data)
     return _with_mapping_lock(_start_standard_mapping_locked, mgr, mission, data, mode)
 
 
-def _cancel_remap_mission(mission):
+def _cancel_remap_mission(mission) -> bool:
     mission.cancel()
     t = getattr(mission, "thread", None)
-    if t is not None and t.is_alive():
+    if t is not None and t.is_alive() is True:
         t.join(timeout=5.0)
+        return t.is_alive() is not True
+    return True
+
+
+def _remap_thread_alive(mgr, mission) -> bool:
+    if getattr(mgr, "stack_mode", "") != "remap":
+        return False
+    t = getattr(mission, "thread", None)
+    return t is not None and t.is_alive() is True
+
+
+def _try_stop_mapping_once(mgr, mission):
+    if getattr(mgr, "stack_mode", "") == "remap" and not _cancel_remap_mission(mission):
+        return {"success": False, "message": "Quiet remap mission is still stopping or saving; retry shortly", "_status": 409}
+    with _MAPPING_OP_LOCK:
+        return None if _remap_thread_alive(mgr, mission) else mgr.stop_mapping()
 
 
 def _stop_mapping_sync(mgr, mission) -> dict:
-    if getattr(mgr, "stack_mode", "") == "remap":
-        _cancel_remap_mission(mission)
-    with _MAPPING_OP_LOCK:
-        if getattr(mgr, "stack_mode", "") == "remap":
-            _cancel_remap_mission(mission)
-        return mgr.stop_mapping()
+    for _ in range(3):
+        res = _try_stop_mapping_once(mgr, mission)
+        if res is not None:
+            return res
+    return {"success": False, "message": "Quiet remap mission is still stopping; retry shortly", "_status": 409}
 
 
 def _save_mapping_sync(mgr) -> dict:

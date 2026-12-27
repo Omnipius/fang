@@ -298,7 +298,7 @@ class Nav2Manager(MappingManagerMixin):
     def _try_reengage_step(self, r_try: int, cancel_ev):
         if self._dock_cancelled(cancel_ev):
             return False
-        if self.engage(keep_stack_on_fail=True).get("success"):
+        if self.engage(keep_stack_on_fail=True, allow_remap=(self.stack_mode == "remap")).get("success"):
             return True
         if r_try < 4 and _wait_or_sleep(cancel_ev, 2.0):
             return False

@@ -301,8 +301,13 @@ def _cal_active_err(mgr):
 
 
 def _remap_nav_state(mgr, allow_remap: bool):
-    if mgr.is_running() and getattr(mgr, "stack_mode", "") == "remap":
+    if not mgr.is_running():
+        return None
+    sm = getattr(mgr, "stack_mode", "")
+    if sm == "remap":
         return ("warm", None) if allow_remap else ("err", {"success": False, "message": "Stop active quiet remap before waking Nav2", "_status": 409})
+    if sm == "mapping":
+        return ("err", {"success": False, "message": "Stop active mapping run before waking Nav2", "_status": 409})
     return None
 
 

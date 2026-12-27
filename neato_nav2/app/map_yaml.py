@@ -33,9 +33,14 @@ def _parse_float_token(tok: str) -> float:
 
 
 def _parse_float_list(inner: str) -> list:
-    if not inner.strip():
+    stripped = inner.strip()
+    if not stripped:
         return []
-    return [_parse_float_token(tok) for tok in inner.split(",")]
+    if stripped.endswith(","):
+        stripped = stripped[:-1].rstrip()
+        if not stripped:
+            raise ValueError("empty list item")
+    return [_parse_float_token(tok) for tok in stripped.split(",")]
 
 
 def _parse_origin_nums(raw_val: str) -> list:
@@ -305,10 +310,29 @@ def _rotate_trinary_grid(tri: np.ndarray, meta: dict) -> tuple:
     return out, min_x, min_y
 
 
+_YAML_SPECIAL_CH = ("'", '"', "[", "]", "{", "}", ",", "\n", "\r", "\t")
+_YAML_LEAD_CH = ("#", "&", "*", "!", "|", ">", "%", "@", "`", "-")
+
+
+def _has_unsafe_yaml_text(name: str) -> bool:
+    return not name or name != name.strip() or " #" in name or ": " in name
+
+
+def _needs_yaml_quote(name: str) -> bool:
+    if _has_unsafe_yaml_text(name) or name[0] in _YAML_LEAD_CH:
+        return True
+    return any(ch in name for ch in _YAML_SPECIAL_CH)
+
+
+def _format_yaml_image(name: str) -> str:
+    import json
+    return json.dumps(name) if _needs_yaml_quote(name) else name
+
+
 def _write_canonical_yaml(yaml_path: str, img_name: str, meta: dict, ox: float, oy: float) -> None:
     res = float(meta.get("resolution", 0.05))
     yaml_txt = (
-        f"image: {img_name}\nmode: {_map_mode(meta)}\nresolution: {res}\n"
+        f"image: {_format_yaml_image(img_name)}\nmode: {_map_mode(meta)}\nresolution: {res}\n"
         f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: {int(meta.get('negate', 0))}\n"
         f"occupied_thresh: {float(meta.get('occupied_thresh', 0.65))}\n"
         f"free_thresh: {float(meta.get('free_thresh', 0.196))}\n"

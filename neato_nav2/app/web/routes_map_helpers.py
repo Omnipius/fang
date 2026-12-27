@@ -122,3 +122,20 @@ def extract_valid_patches(data):
         return None
     patches = data.get("patches")
     return patches if all_patches_valid(patches) else None
+
+
+_VALID_MAPPING_MODES = ("stock_clean", "frontier_explore", "manual", "quiet_remap", "auto_remap")
+
+
+def _normalize_mode_str(raw) -> tuple:
+    if not isinstance(raw, str):
+        return None, "mode must be a string"
+    mode = raw.strip().lower() or "stock_clean"
+    return (mode, None) if mode in _VALID_MAPPING_MODES else (None, f"Unsupported mapping mode: {mode}")
+
+
+def parse_mapping_mode(data) -> tuple:
+    if not isinstance(data, dict):
+        return None, "Request body must be a JSON object"
+    raw = data.get("mode", "stock_clean") if "mode" in data else "stock_clean"
+    return _normalize_mode_str(raw)

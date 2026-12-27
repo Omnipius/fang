@@ -43,6 +43,7 @@ from driver.auto_calibrator_helpers import (
     valid_range_in,
     wait_fresh_scan,
     wall_cands_from_run,
+    wall_mm_bounds,
     wall_rms_and_span,
 )
 from driver.dock_geometry import ols_y_of_x
@@ -333,8 +334,10 @@ class AutoCalibrator:
         if hasattr(driver, "_wait_fresh_scan"):
             driver._wait_fresh_scan(timeout=1.5)
         try:
+            from chassis_geom import turret_extent_front_m
             r_lo, r_hi = self._lds_bounds(driver)
-            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi), bumper_dict_to_bits(b), min_mm=r_lo * 1000.0)
+            lo_mm, hi_mm = wall_mm_bounds(r_lo, r_hi, 550.0, turret_extent_front_m(cand))
+            fw = analyze_front_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi), bumper_dict_to_bits(b), min_mm=lo_mm, max_mm=hi_mm)
             cand["turret_to_front_m"] = round(float(fw["turret_to_front_mm"]) / 1000.0, 4)
             cand["d_front_x"] = round(cand["turret_to_front_m"] + float(cand["laser_x_offset"]), 4)
             _log(driver, f"Phase 2 front wall: turret_to_front={cand['turret_to_front_m']:.4f}m d_front_x={cand['d_front_x']:.4f}m")
@@ -367,8 +370,10 @@ class AutoCalibrator:
         if hasattr(driver, "_wait_fresh_scan"):
             driver._wait_fresh_scan(timeout=1.5)
         try:
+            from chassis_geom import turret_extent_rear_m
             r_lo, r_hi = self._lds_bounds(driver)
-            bw = analyze_rear_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi), min_mm=r_lo * 1000.0)
+            lo_mm, hi_mm = wall_mm_bounds(r_lo, r_hi, 550.0, turret_extent_rear_m(cand))
+            bw = analyze_rear_wall(_ranges_to_lds_pts(driver.last_ranges, r_lo, r_hi), min_mm=lo_mm, max_mm=hi_mm)
             cand["turret_to_rear_m"] = round(float(bw["turret_to_rear_mm"]) / 1000.0, 4)
             cand["d_rear_r"] = round(cand["turret_to_rear_m"] - float(cand["laser_x_offset"]), 4)
             _log(driver, f"Phase 2 rear wall ({bw.get('method')}): turret_to_rear={cand['turret_to_rear_m']:.4f}m d_rear_r={cand['d_rear_r']:.4f}m")
@@ -378,9 +383,10 @@ class AutoCalibrator:
     def _cal_rear_wall(self, driver, world_yaw: float, cand: dict):
         if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True)):
             return
+        from chassis_geom import turret_extent_rear_m
         r_lo, r_hi = self._lds_bounds(driver)
         rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190, r_lo, r_hi)
-        if rear_med is None or rear_med > 0.45:
+        if rear_med is None or rear_med > max(0.45, turret_extent_rear_m(cand) + 0.25):
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
         self._measure_rear_wall_if_touched(driver, mv, cand)

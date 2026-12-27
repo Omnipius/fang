@@ -46,17 +46,8 @@ def _compute_simulation(mgr, zone_ids: list) -> dict:
 
 
 def _parse_remap_clean_opts(data: dict):
-    import math
-    raw = data.get("lane_spacing_m", 0.50)
-    if isinstance(raw, bool):
-        return None, "lane_spacing_m must be a finite number"
-    try:
-        lane_sp = float(raw)
-    except (TypeError, ValueError):
-        return None, "lane_spacing_m must be a finite number"
-    if not math.isfinite(lane_sp) or not (0.15 <= lane_sp <= 1.50):
-        return None, "lane_spacing_m must be between 0.15 and 1.50"
-    return lane_sp, None
+    from web.routes_map_helpers import parse_lane_spacing_opt
+    return parse_lane_spacing_opt(data)
 
 
 def _start_clean_in_remap(mgr, mission, zone_ids, data: dict, lane_sp: float) -> dict:
@@ -112,7 +103,9 @@ async def _h_brush_off_upsert(mgr, request):
 
 
 async def _h_brush_off_toggle(mgr, request):
-    body = await _read_json_dict(request)
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
         z = mgr.zones_mgr.toggle_brush_off(request.match_info["id"], body.get("enabled"))
         _publish_discovery(mgr)
@@ -149,7 +142,9 @@ async def _h_keepout_upsert(mgr, request):
 
 
 async def _h_keepout_toggle(mgr, request):
-    body = await _read_json_dict(request)
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
         z = mgr.zones_mgr.toggle_keepout(request.match_info["id"], body.get("enabled"))
     except (ValueError, TypeError, KeyError) as exc:

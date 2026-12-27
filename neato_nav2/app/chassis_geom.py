@@ -32,91 +32,112 @@ def wall_side_sign(wall_sensor: str) -> int:
     return 0 if norm == "none" else -1
 
 
-def _opt_float(src: dict | None, key: str, default: float) -> float:
-    val = (src or {}).get(key)
-    return default if val is None else float(val)
+def _clamp_opt(val: float, lo: float = None, hi: float = None) -> float:
+    if lo is not None and val < lo:
+        return lo
+    return hi if (hi is not None and val > hi) else val
+
+
+def _parse_finite_or_default(val, default: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _safe_finite_float(val, default: float, lo: float = None, hi: float = None) -> float:
+    return _clamp_opt(_parse_finite_or_default(val, default), lo, hi)
+
+
+def _opt_float(src: dict | None, key: str, default: float, lo: float = None, hi: float = None) -> float:
+    return _safe_finite_float((src or {}).get(key), default, lo=lo, hi=hi)
 
 
 def laser_x_offset_m(kin: dict | None) -> float:
     """Return LDS x offset (m), defaulting to 0.0 for round robots and D3 offset otherwise."""
     default = 0.0 if normalize_chassis_shape(kin) == "round" else -0.0929
-    return _opt_float(kin, "laser_x_offset", default)
+    return _opt_float(kin, "laser_x_offset", default, lo=-0.5, hi=0.5)
 
 
 def laser_y_offset_m(kin: dict | None) -> float:
     """Return LDS y offset (m), defaulting to 0.0 for round robots and D3 offset otherwise."""
     default = 0.0 if normalize_chassis_shape(kin) == "round" else -0.0007
-    return _opt_float(kin, "laser_y_offset", default)
+    return _opt_float(kin, "laser_y_offset", default, lo=-0.3, hi=0.3)
 
 
 def chassis_radius_m(kin: dict | None) -> float:
     """Return clamped outer chassis radius (m) for round robots."""
     src = kin or {}
-    val = src.get("chassis_radius_m")
-    raw = float(val) if val is not None else _opt_float(src, "d_half_w", DEFAULT_D_HALF_W)
-    return max(0.08, raw)
+    fallback = _opt_float(src, "d_half_w", DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
+    return _opt_float(src, "chassis_radius_m", fallback, lo=0.08, hi=0.6)
 
 
 def chassis_front_x_m(kin: dict | None) -> float:
     """Return clamped axle-to-front extent (m), honoring round chassis_radius_m on partial dicts."""
     if normalize_chassis_shape(kin) == "round":
         return chassis_radius_m(kin)
-    return max(0.08, _opt_float(kin, "d_front_x", DEFAULT_D_FRONT_X))
+    return _opt_float(kin, "d_front_x", DEFAULT_D_FRONT_X, lo=0.08, hi=0.6)
 
 
 def chassis_half_w_m(kin: dict | None) -> float:
     """Return clamped half-width (m), honoring round chassis_radius_m on partial dicts."""
     if normalize_chassis_shape(kin) == "round":
         return chassis_radius_m(kin)
-    return max(0.08, _opt_float(kin, "d_half_w", DEFAULT_D_HALF_W))
+    return _opt_float(kin, "d_half_w", DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
 
 
 def chassis_rear_radius_m(kin: dict | None) -> float:
     """Return clamped axle-to-rear extent (m), honoring round chassis_radius_m on partial dicts."""
     if normalize_chassis_shape(kin) == "round":
         return chassis_radius_m(kin)
-    return max(0.08, _opt_float(kin, "d_rear_r", DEFAULT_D_REAR_R))
+    return _opt_float(kin, "d_rear_r", DEFAULT_D_REAR_R, lo=0.08, hi=0.6)
+
+
+def chassis_corner_radius_m(kin: dict | None) -> float:
+    """Return front-corner swing radius (m) for corner creep/backup maneuvers."""
+    if normalize_chassis_shape(kin) == "round":
+        return chassis_radius_m(kin)
+    fx, hw = chassis_front_x_m(kin), chassis_half_w_m(kin)
+    r_fil = _clamped_corner_r(_opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5), fx, hw)
+    return math.hypot(fx - r_fil, hw - r_fil) + r_fil
 
 
 def chassis_swing_radius_m(kin: dict | None) -> float:
     """Return max axle-to-perimeter swing radius (m) for an in-place 360-deg spin."""
     if normalize_chassis_shape(kin) == "round":
         return chassis_radius_m(kin)
-    fx, hw, rr = chassis_front_x_m(kin), chassis_half_w_m(kin), chassis_rear_radius_m(kin)
-    r_fil = _clamped_corner_r(_opt_float(kin, "corner_r", 0.018), fx, hw)
-    r_corner = math.hypot(fx - r_fil, hw - r_fil) + r_fil
-    return max(r_corner, rr, hw)
+    return max(chassis_corner_radius_m(kin), chassis_rear_radius_m(kin), chassis_half_w_m(kin))
 
 
 def turret_extent_front_m(kin: dict | None) -> float:
     """Return LDS-turret-to-front-bumper distance (m), honoring round/partial dicts."""
     src = kin or {}
-    val = src.get("turret_to_front_m")
-    if val is not None:
-        return max(0.05, float(val))
-    return max(0.05, chassis_front_x_m(src) - laser_x_offset_m(src))
+    derived = chassis_front_x_m(src) - laser_x_offset_m(src)
+    return _opt_float(src, "turret_to_front_m", max(0.05, min(1.0, derived)), lo=0.05, hi=1.0)
 
 
 def turret_extent_rear_m(kin: dict | None) -> float:
     """Return LDS-turret-to-rear-bumper distance (m), honoring round/partial dicts."""
     src = kin or {}
-    val = src.get("turret_to_rear_m")
-    if val is not None:
-        return max(0.02, float(val))
-    return max(0.02, chassis_rear_radius_m(src) + laser_x_offset_m(src))
+    derived = chassis_rear_radius_m(src) + laser_x_offset_m(src)
+    return _opt_float(src, "turret_to_rear_m", max(0.02, min(1.0, derived)), lo=0.02, hi=1.0)
 
 
 def brush_geometry(kin: dict | None) -> tuple[float, float, float]:
     """Return clamped (brush_offset_x_m, brush_width_m, brush_depth_m)."""
     src = kin or {}
-    off_x = float(src.get("brush_offset_x_m", DEFAULT_BRUSH_OFFSET_X))
-    width = max(0.08, float(src.get("brush_width_m", DEFAULT_BRUSH_WIDTH)))
-    depth = max(0.04, float(src.get("brush_depth_m", DEFAULT_BRUSH_DEPTH)))
+    off_x = _opt_float(src, "brush_offset_x_m", DEFAULT_BRUSH_OFFSET_X, lo=-0.5, hi=0.5)
+    width = _opt_float(src, "brush_width_m", DEFAULT_BRUSH_WIDTH, lo=0.08, hi=1.0)
+    depth = _opt_float(src, "brush_depth_m", DEFAULT_BRUSH_DEPTH, lo=0.04, hi=0.5)
     return off_x, width, depth
 
 
 def _clamped_corner_r(corner_r: float, d_front_x: float, d_half_w: float) -> float:
-    return max(0.0, min(float(corner_r), min(float(d_front_x), float(d_half_w)) * 0.95))
+    r = _safe_finite_float(corner_r, 0.018, lo=0.0, hi=0.5)
+    return max(0.0, min(r, min(float(d_front_x), float(d_half_w)) * 0.95))
 
 
 def _d_box_clearance(px: float, py: float, d_front_x: float, d_half_w: float, corner_r: float = 0.018) -> float:
@@ -138,7 +159,7 @@ def chassis_point_clearance(
 ) -> float:
     """Signed clearance (m) from robot-frame point (px, py) to chassis boundary."""
     if str(shape).strip().lower() == "round":
-        return math.hypot(px, py) - float(radius_m)
+        return math.hypot(px, py) - _safe_finite_float(radius_m, DEFAULT_D_HALF_W, lo=0.08, hi=0.6)
     if px >= rear_cx:
         return _d_box_clearance(px, py, d_front_x, d_half_w, corner_r=corner_r)
     return math.hypot(px - rear_cx, py) - d_half_w

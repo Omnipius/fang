@@ -1027,6 +1027,7 @@ test('Wave J UI fixes: role=button Enter guard, mapping Stop, startup banner, la
   sandbox.syncButtonStates();
   assert.equal(getEl('btn_map_home').disabled, true);
   // 8. runCalibAction surfaces HTTP 200 success:false and disables btn_cal_rw for wall_sensor='none'
+  getEl('calib_modal').open = true;
   await sandbox.runCalibStep('right_wall');
   assert.match(getEl('calib_status').innerText, /Sensor missing/);
   sandbox.updateCalibWallCopy({ wall_sensor: 'none' });
@@ -1689,6 +1690,7 @@ test('Wave T UI fixes: withBusy re-enable & focus restore, runApiRetry pollPendi
   await sandbox.apiRequest('api/state', null, 'GET');
   assert.equal(getEl('api_banner').hidden, false);
   // 4. runCalibAction triggers poll() + refreshCalib({preserveStatus:true}) on HTTP 409 without wiping ERROR text
+  getEl('calib_modal').open = true;
   const p0 = statePolls, c0 = calibGets;
   await sandbox.runCalibStep('spin');
   await new Promise((r) => setTimeout(r, 15));
@@ -1733,6 +1735,7 @@ test('Wave U UI fixes: calibLoadSeq stale guard, applyCalib okMsg, menu focus, p
   assert.match(getEl('calib_status').innerText, /Conflict 409/);
   assert.equal(vm.runInContext('activeCalibFlag', sandbox), false);
   // 2. applyCalib preserves user-facing okMsg after refreshCalib
+  getEl('calib_modal').open = true;
   await sandbox.applyCalib();
   assert.match(getEl('calib_status').innerText, /next Engage/);
   // 3. runMenuAction closes menu before withBusy disables button
@@ -1819,6 +1822,7 @@ test('Wave V UI fixes: retry real withBusy focus, hidden ancestor check, calib 4
   sandbox.renderCalibData({ active: false, draft: {}, message: 'Ready' });
   assert.equal(getEl('calib_status').innerText, 'Ready');
   // 4. runCalibStep sets activeCalibFlag even when follow-up refreshCalib fails; closeCalib bumps calibLoadSeq
+  getEl('calib_modal').open = true;
   stepRefreshFail = true;
   vm.runInContext('activeCalibFlag = false; calibActionInFlight = false; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
   await sandbox.runCalibStep('spin');
@@ -1842,9 +1846,97 @@ test('Wave V UI fixes: retry real withBusy focus, hidden ancestor check, calib 4
   assert.ok(ctx.timers.length >= 1);
   await ctx.timers[ctx.timers.length - 1]();
   assert.ok(stateGets >= s0 + 2);
-  // 7. Stationary endPinch sets suppressClickOnce and refreshes suppressClickUntil
+  // 7. endPinch suppresses clicks only when a pinch actually occurred
+  sandbox.endPinch();
+  assert.equal(vm.runInContext('suppressClickOnce', sandbox), false);
   const beforeTs = Date.now();
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] };', sandbox);
+  sandbox.beginPinch(10, 10, 50, 50);
   sandbox.endPinch();
   assert.equal(vm.runInContext('suppressClickOnce', sandbox), true);
   assert.ok(vm.runInContext('suppressClickUntil', sandbox) >= beforeTs + 300);
+});
+
+test('Wave W UI fixes: normal clicks pass through endPinch, calibApply disabled during action, focus restore & modal guard, deep/drawbar hidden, err_banner focus, hidden finishApiRetry', async () => {
+  let holdCalib = null;
+  let calibGets = 0;
+  let stateGets = 0;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/calibration/reset')) {
+      return new Promise((res) => { holdCalib = () => res({ ok: true, status: 200, json: async () => ({ success: true, status: { active: false, draft: { spin: { rms_residual_mm: 1 } }, message: 'Reset' } }) }); });
+    }
+    if (url.includes('api/calibration')) {
+      calibGets++;
+      return { ok: true, status: 200, json: async () => ({ active: false, draft: { spin: { rms_residual_mm: 1 } }, message: 'Ready' }) };
+    }
+    if (url.includes('api/state')) { stateGets++; return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) }; }
+    if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  // 1. Normal single pointerdown/pointerup does NOT suppress click; resetPointerState clears suppressClickUntil
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; suppressClickUntil = 0; suppressClickOnce = false;', sandbox);
+  sandbox.handlePointerDown({ pointerId: 1, pointerType: 'mouse', button: 0, clientX: 20, clientY: 20 });
+  sandbox.handlePointerUp({ pointerId: 1, pointerType: 'mouse', button: 0, clientX: 20, clientY: 20 });
+  assert.equal(vm.runInContext('suppressClickUntil', sandbox), 0);
+  vm.runInContext('suppressClickUntil = Date.now() + 400;', sandbox);
+  sandbox.resetPointerState();
+  assert.equal(vm.runInContext('suppressClickUntil', sandbox), 0);
+  // 2. syncCalibButtons keeps btn_calib_apply disabled when calibActionInFlight is true
+  vm.runInContext('hasCalibDraft = true; activeCalibFlag = false; calibActionInFlight = true;', sandbox);
+  sandbox.syncCalibButtons(false);
+  assert.equal(getEl('btn_calib_apply').disabled, true);
+  // 3. runCalibAction clears calibActionInFlight before withBusy restores focus to #btn_calib_reset
+  let resetFocused = false;
+  getEl('btn_calib_reset').focus = () => { resetFocused = true; };
+  getEl('calib_modal').open = true;
+  vm.runInContext('calibActionInFlight = false; activeCalibFlag = false; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  doc.activeElement = getEl('btn_calib_reset');
+  const rp = sandbox.runCalibAction('btn_calib_reset', 'api/calibration/reset', {});
+  doc.activeElement = doc.body;
+  holdCalib();
+  await rp;
+  assert.equal(getEl('btn_calib_reset').disabled, false);
+  assert.equal(resetFocused, true);
+  // 4. focusBtnOrFallback uses #btn_calib_close while #calib_modal is open and skips disabled buttons
+  let closeFocused = false;
+  getEl('btn_calib_close').focus = () => { closeFocused = true; };
+  getEl('btn_calib_close').disabled = false;
+  getEl('btn_calib_cancel').hidden = true;
+  sandbox.focusBtnOrFallback(getEl('btn_calib_cancel'));
+  assert.equal(closeFocused, true);
+  closeFocused = false;
+  sandbox.focusBtnOrFallback({ hidden: false, disabled: true, style: {} });
+  assert.equal(closeFocused, true);
+  // 5. isElHidden walks multiple ancestor levels without closest and detects class-hidden #drawbar
+  assert.equal(sandbox.isElHidden({ hidden: false, style: {}, parentElement: { tagName: 'DIV', style: {}, parentElement: { tagName: 'DETAILS', open: false } } }), true);
+  const drawbar = { id: 'drawbar', tagName: 'DIV', hidden: false, style: {}, classList: { contains: (c) => c === 'drawbar' } };
+  assert.equal(sandbox.isElHidden({ hidden: false, style: {}, parentElement: drawbar }), true);
+  // 6. renderErrorBanner moves focus off #btn_clear_err before hiding #err_banner
+  let mSelFocused = false;
+  getEl('calib_modal').open = false;
+  getEl('m_select').focus = () => { mSelFocused = true; };
+  getEl('err_banner').contains = (el) => el === getEl('btn_clear_err');
+  doc.activeElement = getEl('btn_clear_err');
+  sandbox.renderErrorBanner(null, { state: 'idle' });
+  assert.equal(getEl('err_banner').style.display, 'none');
+  assert.equal(mSelFocused, true);
+  // 7. handleCalibActionRes ignores response after modal closes; close listener ignores event while reopened
+  const cg0 = calibGets;
+  getEl('calib_modal').open = false;
+  await sandbox.handleCalibActionRes({ status: { active: false, draft: {}, message: 'late' } }, 'done', vm.runInContext('calibLoadSeq', sandbox));
+  assert.equal(calibGets, cg0);
+  getEl('calib_modal').open = true;
+  const seqBefore = vm.runInContext('calibLoadSeq', sandbox);
+  sandbox.onCalibModalClose();
+  assert.equal(vm.runInContext('calibLoadSeq', sandbox), seqBefore);
+  // 8. finishApiRetry does not schedule immediate poll when document.hidden is true
+  doc.hidden = true;
+  ctx.timers.length = 0;
+  vm.runInContext('startupLoadError = "";', sandbox);
+  sandbox.finishApiRetry(true);
+  assert.equal(ctx.timers.length, 0);
+  doc.hidden = false;
 });
