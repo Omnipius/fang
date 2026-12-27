@@ -31,6 +31,7 @@
 #define NAV2_SIDE_BRUSH_ENABLED 0
 #endif
 #ifndef NAV2_STOP_DIST_MM
+#define NAV2_STOP_DIST_MM_AUTO 1
 #define NAV2_STOP_DIST_MM ((NAV2_BRIDGE_GEN == 2) ? 0 : 1)
 #endif
 

@@ -716,5 +716,40 @@ test('Wave G UI fixes: upright rotated text, zoom+rotate recompute, Ctrl+Z guard
   assert.match(css, /\.menu-pop>summary\{min-height:44px/);
   assert.match(css, /button\.sm\{min-height:44px;min-width:44px/);
   assert.match(css, /--btn-disabled-bg/);
+  assert.match(css, /button\.warn:disabled/);
+  assert.match(css, /\.err-banner \.sub\{color:#fecaca\}/);
   assert.doesNotMatch(css, /button:disabled\{opacity:0\.45/);
+});
+
+test('Wave H UI fixes: right-click/blur pointer reset, calib draft button, divider undo, engaged invalid fuel', async () => {
+  const { sandbox, getEl } = loadAppSandbox();
+  // Right-click ignored by handlePointerDown
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }; activePointers.clear();`, sandbox);
+  sandbox.handlePointerDown({ pointerId: 9, pointerType: 'mouse', button: 2, clientX: 10, clientY: 10 });
+  assert.equal(vm.runInContext('activePointers.size', sandbox), 0);
+
+  // resetPointerState clears wedged pointers & pinch state
+  vm.runInContext(`activePointers.set(1, { x: 1, y: 1 }); pinchStartDist = 50; suppressClickOnce = true; resetPointerState();`, sandbox);
+  assert.equal(vm.runInContext('activePointers.size', sandbox), 0);
+  assert.equal(vm.runInContext('pinchStartDist', sandbox), 0);
+  assert.equal(vm.runInContext('suppressClickOnce', sandbox), false);
+
+  // syncButtonStates keeps btn_calib_apply enabled when hasCalibDraft is true
+  vm.runInContext(`hasCalibDraft = true; activeCalibFlag = false; syncButtonStates();`, sandbox);
+  assert.equal(getEl('btn_calib_apply').disabled, false);
+
+  // handleDividerClick enables Undo button after 1st click
+  vm.runInContext(`setMode('draw_divider');`, sandbox);
+  await sandbox.handleDividerClick(1.0, 2.0);
+  assert.equal(getEl('draw_undo_btn').disabled, false);
+
+  // formatBatteryBadge never shows false 0% when engaged && !fuel_valid
+  vm.runInContext(`st = { last_known_fuel_pct: null, last_known_ext_pwr: 0 };`, sandbox);
+  assert.equal(sandbox.formatBatteryBadge({ engaged: true, fuel_valid: false, fuel_pct: 0 }), 'Battery: --');
+
+  // resetFloorUiState clears stale floor overlays
+  vm.runInContext(`accumulatedPath = [[1,1]]; selectedRooms.add('r1'); preview = { waypoints: [1] }; resetFloorUiState();`, sandbox);
+  assert.equal(vm.runInContext('accumulatedPath.length', sandbox), 0);
+  assert.equal(vm.runInContext('selectedRooms.size', sandbox), 0);
+  assert.equal(vm.runInContext('preview', sandbox), null);
 });

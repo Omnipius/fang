@@ -89,19 +89,21 @@ def apply_env_kinematics_defaults(out: dict):
     _apply_env_choice(out, "NEATO_WALL_SENSOR", "wall_sensor", ("right", "left", "none"))
 
 
-def esphome_http_switch(host: str, action: str) -> None:
+def esphome_http_switch(host: str, action: str) -> bool:
     """Toggle an ESPHome nav2_bridge switch over LAN HTTP when Supervisor is unavailable."""
     clean_host = str(host or "").strip()
     if not clean_host:
-        return
+        return False
     import http.client
     conn = None
     try:
         conn = http.client.HTTPConnection(clean_host, 80, timeout=2.0)
         conn.request("POST", f"/switch/nav2_bridge/{action}")
-        conn.getresponse().read()
+        resp = conn.getresponse()
+        resp.read()
+        return 200 <= int(resp.status) < 300
     except Exception:
-        pass
+        return False
     finally:
         if conn is not None:
             conn.close()
@@ -126,10 +128,18 @@ def _wall_side_code(wall_sensor: str) -> int:
     return -1 if ws == "right" else 0
 
 
+def _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm) -> str:
+    parts = []
+    for k, val in (("stop_mm", stop_mm), ("vac_rearm", vac_rearm), ("brush_rearm", brush_rearm)):
+        if val is not None:
+            parts.append(f" {k}={int(val)}")
+    return "".join(parts)
+
+
 def format_geom2_fields(
     nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float,
     cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None,
-    stop_mm: int = 1, vac_rearm: int = 0, brush_rearm: int = 0,
+    stop_mm=None, vac_rearm=None, brush_rearm=None,
 ) -> str:
     cw = 1 if nk.get("lds_is_cw") else 0
     is_round = 1 if str(nk.get("chassis_shape", "")).strip().lower() == "round" else 0
@@ -137,6 +147,7 @@ def format_geom2_fields(
     mv = float(max_lin)
     cv = min(mv, 0.22) if clean_lin is None else float(clean_lin)
     ev = min(mv, 0.09) if edge_lin is None else float(edge_lin)
+    opt = _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm)
     return (
         f"#GEOM2 wb={nk['wheel_base_m']:.4f} dfx={nk['d_front_x']:.4f} "
         f"dhw={nk['d_half_w']:.4f} drr={nk['d_rear_r']:.4f} "
@@ -147,8 +158,7 @@ def format_geom2_fields(
         f"shape={is_round} wall_side={wall_side} "
         f"max_v={mv:.3f} clean_v={cv:.3f} edge_v={ev:.3f} max_w={float(max_ang):.3f} "
         f"lds_min={int(round(float(lds_min_m) * 1000.0))} "
-        f"lds_max={int(round(float(lds_max_m) * 1000.0))} "
-        f"stop_mm={int(stop_mm)} vac_rearm={int(vac_rearm)} brush_rearm={int(brush_rearm)} "
+        f"lds_max={int(round(float(lds_max_m) * 1000.0))}{opt} "
         f"cliff_mm={float(cliff_mm):.1f}"
     )
 

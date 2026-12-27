@@ -132,13 +132,19 @@ class NeatoDriver(
         self._init_backend_params()
         self.dock_wall_target = float(os.environ.get("NEATO_DOCK_WALL_TARGET_M", "0.0"))
         self.dock_wall_yaw_ref = float(os.environ.get("NEATO_DOCK_WALL_YAW_REF", "0.0"))
+        self.dock_wall_side = str(os.environ.get("NEATO_DOCK_WALL_SIDE", "")).strip().lower()
         self.dock_rear_angle_deg = float(os.environ.get("NEATO_DOCK_REAR_ANGLE_DEG", "180.0"))
         self.dock_staging_x = float(os.environ.get("NEATO_DOCK_STAGING_X", "0.48"))
         self.dock_staging_y = float(os.environ.get("NEATO_DOCK_STAGING_Y", "0.0"))
         self.dock_staging_yaw = float(os.environ.get("NEATO_DOCK_STAGING_YAW", "0.0"))
         self._apply_saved_dock_calibration()
 
+    def _apply_saved_dock_wall_side(self, cal: dict):
+        if not getattr(self, "dock_wall_side", "") and cal.get("dock_wall_side"):
+            self.dock_wall_side = str(cal["dock_wall_side"]).strip().lower()
+
     def _apply_saved_dock_wall_target(self, cal: dict):
+        self._apply_saved_dock_wall_side(cal)
         if self.dock_wall_target > 0.0:
             return
         wt = float(cal.get("dock_wall_target_m", 0.0))

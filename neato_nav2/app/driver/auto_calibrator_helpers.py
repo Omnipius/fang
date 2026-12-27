@@ -42,12 +42,13 @@ def back_off_front_wall(driver, aborted: bool, arc_min_fn) -> None:
 
 
 def apply_right_wall_ir(driver, d_right_m: float, ir_mm: float, b: dict, cand: dict, analyze_fn, fit_fn, lds_pts_fn, log_fn) -> None:
-    if b.get("RSIDE"):
-        rw = analyze_fn([ir_mm], scan_pts=lds_pts_fn(driver.last_ranges))
+    ws = str(cand.get("wall_sensor", "right")).strip().lower()
+    if b.get("LSIDE" if ws == "left" else "RSIDE"):
+        rw = analyze_fn([ir_mm], scan_pts=lds_pts_fn(driver.last_ranges), wall_sensor=ws)
         cand["d_half_w"] = float(rw.get("d_half_w_est_m", cand["d_half_w"]))
     fit = fit_fn([(d_right_m * 1000.0, ir_mm)], float(cand["d_half_w"]) * 1000.0)
     cand["wall_sensor_zero_mm"] = float(fit["wall_sensor_zero_mm"])
-    log_fn(driver, f"Phase 2 right wall IR: d_right={d_right_m:.3f}m ir={ir_mm:.1f}mm zero={cand['wall_sensor_zero_mm']:.2f}mm")
+    log_fn(driver, f"Phase 2 {ws} wall IR: d_side={d_right_m:.3f}m ir={ir_mm:.1f}mm zero={cand['wall_sensor_zero_mm']:.2f}mm")
 
 
 def compute_odom_scale(driver, r0: float, ox0: float, oy0: float, arc_median_fn, scale_fn, log_fn):

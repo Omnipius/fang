@@ -179,19 +179,24 @@ def _want_ccw_ring(is_hole: bool, wall_sensor: str) -> bool:
     return is_hole if str(wall_sensor or "right").strip().lower() == "left" else (not is_hole)
 
 
+def _finalize_ring_winding(out: list, is_hole: bool, canon_ccw: bool, wall_sensor: str) -> list:
+    want_ccw = _want_ccw_ring(is_hole, wall_sensor)
+    return _enforce_ring_winding(out, want_ccw) if want_ccw != canon_ccw else out
+
+
 def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False, res: float = 0.05, edge_tighten_ctx: dict = None, wall_sensor: str = "right") -> list:
     """Convert an axis-aligned pixel-corner loop into clean intersections at exact inward offset."""
     if len(corner_xy_pts) < 4:
         return []
-    r_f, want_ccw = max(0.01, float(res)), _want_ccw_ring(is_hole, wall_sensor)
+    r_f, canon_ccw = max(0.01, float(res)), (not is_hole)
     simp = _simplify_ring_corners(corner_xy_pts, mask, r_f)
-    if ring_needs_reverse(_signed_world_area2(simp, is_rc=False), want_ccw):
+    if ring_needs_reverse(_signed_world_area2(simp, is_rc=False), canon_ccw):
         simp.reverse()
     lines = _build_ring_lines(simp, inside_shift_cells, mask, is_hole, edge_tighten_ctx)
     if len(lines) < 3:
         return []
-    sm = _smooth_micro_ledges(_enforce_ring_winding(_intersect_shifted_lines(lines, mask, total_in=0.5 + inside_shift_cells, res=r_f), want_ccw), mask, max_step=0.025 / r_f, res=r_f)
-    return sm if is_hole else tighten_edge_ring(sm, mask, edge_tighten_ctx, r_f)
+    sm = _smooth_micro_ledges(_enforce_ring_winding(_intersect_shifted_lines(lines, mask, total_in=0.5 + inside_shift_cells, res=r_f), canon_ccw), mask, max_step=0.025 / r_f, res=r_f)
+    return _finalize_ring_winding(sm if is_hole else tighten_edge_ring(sm, mask, edge_tighten_ctx, r_f), is_hole, canon_ccw, wall_sensor)
 
 
 def _best_dmap_neighborhood(dist_map: np.ndarray, ri: int, ci: int, mask: np.ndarray = None) -> float:

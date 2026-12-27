@@ -135,19 +135,24 @@ def _icp_point_to_line_2d(src, dst, dst_normals, dst_valid, init_theta, init_t, 
     return theta, t, rms, inl_count
 
 
-def _right_wall_lds_estimate(scan_pts) -> dict:
-    right_proj = [
-        -float(p[1]) * math.sin(math.radians(float(p[0])))
-        for p in scan_pts
-        if 245 <= int(p[0]) <= 295 and 140 <= float(p[1]) <= 600
-    ]
-    if len(right_proj) < 3:
+def _side_wall_ray_proj(p, is_left: bool):
+    deg, r = int(p[0]), float(p[1])
+    lo_d, hi_d, sign = (65, 115, 1.0) if is_left else (245, 295, -1.0)
+    if 140 <= r <= 600 and lo_d <= deg <= hi_d:
+        return sign * r * math.sin(math.radians(float(p[0])))
+    return None
+
+
+def _right_wall_lds_estimate(scan_pts, wall_sensor: str = "right") -> dict:
+    is_left = str(wall_sensor or "right").strip().lower() == "left"
+    side_proj = list(filter(None, (_side_wall_ray_proj(p, is_left) for p in scan_pts)))
+    if len(side_proj) < 3:
         return {}
-    med = float(np.median(np.asarray(right_proj, dtype=np.float64)))
+    med = float(np.median(np.asarray(side_proj, dtype=np.float64)))
     return {
         "right_wall_lds_mm": round(med, 1),
         "d_half_w_est_m": round(med / 1000.0, 4),
-        "n_right_rays": len(right_proj),
+        "n_right_rays": len(side_proj),
     }
 
 
@@ -155,8 +160,8 @@ def _valid_wall_sample(x) -> bool:
     return x is not None and 20.0 <= float(x) <= 180.0
 
 
-def analyze_right_wall(wall_samples_mm, scan_pts=None) -> dict:
-    """Measure WallSensor zero-gap IR reading when robot right side is flush to a wall."""
+def analyze_right_wall(wall_samples_mm, scan_pts=None, wall_sensor: str = "right") -> dict:
+    """Measure WallSensor zero-gap IR reading when robot side is flush to a wall."""
     vals = [float(x) for x in filter(_valid_wall_sample, wall_samples_mm)]
     if not vals:
         raise ValueError("No valid WallSensor readings captured against right wall")
@@ -169,7 +174,7 @@ def analyze_right_wall(wall_samples_mm, scan_pts=None) -> dict:
         "n_samples": len(vals),
     }
     if scan_pts:
-        res.update(_right_wall_lds_estimate(scan_pts))
+        res.update(_right_wall_lds_estimate(scan_pts, wall_sensor=wall_sensor))
     return res
 
 

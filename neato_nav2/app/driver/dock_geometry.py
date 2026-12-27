@@ -222,38 +222,44 @@ def _measure_rear_fallback(ranges: list, rear_angle_deg: float, lds_min_m: float
     return (back_vals[len(back_vals) // 2], len(back_vals)) if len(back_vals) >= 5 else None
 
 
-def _resolve_rear_dist(ranges: list, wall_fit, dock_rear_angle_deg: float):
+def _resolve_rear_dist(ranges: list, wall_fit, dock_rear_angle_deg: float, lds_min_m: float = 0.16):
     if wall_fit is not None:
         return True, float(wall_fit["d_back_wall"]), int(wall_fit["n_inliers"])
-    fb = _measure_rear_fallback(ranges, dock_rear_angle_deg)
+    fb = _measure_rear_fallback(ranges, dock_rear_angle_deg, lds_min_m=lds_min_m)
     return None if fb is None else (False, fb[0], fb[1])
 
 
-def _left_or_none_fallback(ranges: list, dock_wall_target: float, back_fit_ok: bool, d_r, ok_r: bool):
-    d_l, ok_l = _fallback_left_wall_d(ranges, dock_wall_target)
-    if d_l is not None:
-        return d_l, (back_fit_ok or ok_l), "left"
-    return d_r, (back_fit_ok or ok_r), "none"
+def _try_one_fallback_side(side: str, ranges: list, dock_wall_target: float, back_fit_ok: bool, lds_min_m: float):
+    fn = _fallback_left_wall_d if side == "left" else _fallback_right_wall_d
+    d_val, ok_val = fn(ranges, dock_wall_target, lds_min_m=lds_min_m)
+    return (d_val, (back_fit_ok or ok_val), side) if d_val is not None else (None, ok_val, "none")
 
 
-def _try_fallback_sides(ranges: list, dock_wall_target: float, back_fit_ok: bool):
-    d_r, ok_r = _fallback_right_wall_d(ranges, dock_wall_target)
-    if d_r is not None:
-        return d_r, (back_fit_ok or ok_r), "right"
-    return _left_or_none_fallback(ranges, dock_wall_target, back_fit_ok, d_r, ok_r)
+def _fallback_order(preferred_side: str) -> tuple:
+    return ("left", "right") if str(preferred_side or "").strip().lower() == "left" else ("right", "left")
 
 
-def _fallback_side_if_needed(ranges: list, dock_wall_target: float, back_fit_ok: bool, bump_found: bool, side_ok: bool, d_wall, wall_side: str):
+def _try_fallback_sides(ranges: list, dock_wall_target: float, back_fit_ok: bool, preferred_side: str = "", lds_min_m: float = 0.16):
+    s0, s1 = _fallback_order(preferred_side)
+    first = _try_one_fallback_side(s0, ranges, dock_wall_target, back_fit_ok, lds_min_m)
+    if first[0] is not None:
+        return first
+    second = _try_one_fallback_side(s1, ranges, dock_wall_target, back_fit_ok, lds_min_m)
+    return second if second[0] is not None else (None, (back_fit_ok or first[1] or second[1]), "none")
+
+
+def _fallback_side_if_needed(ranges: list, dock_wall_target: float, back_fit_ok: bool, bump_found: bool, side_ok: bool, d_wall, wall_side: str, preferred_side: str = "", lds_min_m: float = 0.16):
     if side_ok or (back_fit_ok and bump_found):
         return d_wall, True, wall_side
-    return _try_fallback_sides(ranges, dock_wall_target, back_fit_ok)
+    return _try_fallback_sides(ranges, dock_wall_target, back_fit_ok, preferred_side=preferred_side, lds_min_m=lds_min_m)
 
 
 def _resolve_rear_and_side(
     ranges: list, wall_fit, bump: dict, dock_wall_target: float, dock_rear_angle_deg: float, default_yaw: float,
     bump_contact_offset_m: float = 0.068, wall_contact_offset_m: float = 0.155, preferred_side: str = "",
+    lds_min_m: float = 0.16,
 ):
-    rd = _resolve_rear_dist(ranges, wall_fit, dock_rear_angle_deg)
+    rd = _resolve_rear_dist(ranges, wall_fit, dock_rear_angle_deg, lds_min_m=lds_min_m)
     if rd is None:
         return None
     back_fit_ok, d_back, back_n = rd
@@ -261,7 +267,7 @@ def _resolve_rear_and_side(
     d_dock = float(bump["d_dock_face"]) if bump_found else d_back
     dist_to_contacts = max(0.05, (d_dock - bump_contact_offset_m) if bump_found else (d_back - wall_contact_offset_m))
     side_ok, d_wall, side_yaw, right_n, wall_side = _fit_side_wall(ranges, dist_to_contacts, default_yaw, preferred_side=preferred_side)
-    d_wall, ok, wall_side = _fallback_side_if_needed(ranges, dock_wall_target, back_fit_ok, bump_found, side_ok, d_wall, wall_side)
+    d_wall, ok, wall_side = _fallback_side_if_needed(ranges, dock_wall_target, back_fit_ok, bump_found, side_ok, d_wall, wall_side, preferred_side=preferred_side, lds_min_m=lds_min_m)
     return (back_fit_ok, d_back, back_n, d_dock, dist_to_contacts, side_ok, d_wall, side_yaw, right_n, wall_side) if ok else None
 
 
@@ -348,6 +354,7 @@ def measure_dock_from_scan(
     ranges: list, dock_wall_target: float = 0.0, dock_wall_yaw_ref: float = 0.0,
     dock_rear_angle_deg: float = 180.0, default_yaw: float = 0.0,
     turret_to_rear_m: float = None, preferred_side: str = "",
+    lds_min_m: float = 0.16,
 ):
     """Measure dock bump-out relative to rear wall, falling back to side wall only if needed."""
     eff_ranges = _rotate_rear_ranges(ranges, dock_rear_angle_deg)
@@ -359,5 +366,6 @@ def measure_dock_from_scan(
     rear_side = _resolve_rear_and_side(
         eff_ranges, wall_fit, bump, dock_wall_target, eff_rear, default_yaw,
         bump_contact_offset_m=bump_off, wall_contact_offset_m=wall_off, preferred_side=preferred_side,
+        lds_min_m=lds_min_m,
     )
     return None if rear_side is None else _build_dock_measurement(wall_fit, bump, rear_side, dock_wall_yaw_ref)

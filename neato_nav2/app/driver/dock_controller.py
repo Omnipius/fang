@@ -38,6 +38,7 @@ class DockControllerMixin:
             ranges, dock_wall_target=self.dock_wall_target, dock_wall_yaw_ref=self.dock_wall_yaw_ref,
             dock_rear_angle_deg=self.dock_rear_angle_deg, default_yaw=default_yaw, turret_to_rear_m=t_rear,
             preferred_side=str(getattr(self, "dock_wall_side", "")),
+            lds_min_m=float(getattr(self, "lds_min_range_m", 0.16)),
         )
         if m is None:
             self.get_logger().warning("Dock measure_walls fail: rear wall / bump-out unavailable")

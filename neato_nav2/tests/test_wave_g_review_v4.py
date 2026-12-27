@@ -67,7 +67,7 @@ class TestWaveGReviewFixes(unittest.TestCase):
 
         uart_h = _read(os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge", "20_uart_and_sensors.h"))
         self.assertIn("wall_sensor_side != 0", uart_h)
-        self.assertIn("(wall_sensor_side > 0) ? py_w : -py_w", uart_h)
+        self.assertIn("-side_s * py_w", uart_h)
 
     def test_standard_ros2_backend_ingest_external_scan_passes_now_m(self):
         called = []
@@ -127,13 +127,16 @@ class TestWaveGReviewFixes(unittest.TestCase):
             mock_sw.assert_called_once_with("10.9.9.9", "turn_off")
 
     def test_standalone_poll_charger_toggles_switch_on_and_off(self):
-        calls = []
+        conns = [
+            SimpleNamespace(requests=[], request=lambda m, p, i=i: conns[i].requests.append((m, p)), getresponse=lambda: SimpleNamespace(status=200, read=lambda: b""), close=lambda: None)
+            for i in range(2)
+        ]
         with patch.object(mho, "_tcp_query_charger", side_effect=OSError("closed")), \
              patch.object(mho, "_tcp_query_with_retry", return_value={"FuelPercent": "80"}), \
-             patch("kinematics_calibrator_helpers.esphome_http_switch", side_effect=lambda h, a: calls.append((h, a)) or True):
+             patch("http.client.HTTPConnection", side_effect=conns):
             res = mho.poll_charger_via_tcp("10.2.3.4", 9100)
         self.assertEqual(res, {"FuelPercent": "80"})
-        self.assertEqual(calls, [("10.2.3.4", "turn_on"), ("10.2.3.4", "turn_off")])
+        self.assertEqual([c.requests[0][1] for c in conns], ["/switch/nav2_bridge/turn_on", "/switch/nav2_bridge/turn_off"])
 
     def test_mqtt_discovery_none_templates_and_standby_cache_refresh(self):
         cfgs = build_discovery_map("test_bot", "Test Bot", "0.0.1", {"cleaning_zones": [], "keepout_zones": [], "brush_off_zones": []})

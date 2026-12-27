@@ -375,8 +375,29 @@ def rebuild_layers_from_clean(
     return {"features": len(feats), "shape": [h, w], "resolution": float(res)}
 
 
-def _ensure_layer_pair(pgm_p: str, yml_p: str, img_name: str, res: float, ox: float, oy: float, arr_fn) -> bool:
-    if os.path.exists(pgm_p) and os.path.exists(yml_p):
+def _layer_meta_matches(yml_p: str, res: float, ox: float, oy: float) -> bool:
+    lres, lox, loy = _read_yaml_meta(yml_p)
+    return abs(lres - res) <= 1e-4 and abs(lox - ox) <= 1e-4 and abs(loy - oy) <= 1e-4
+
+
+def _pgm_shape_matches(pgm_p: str, expected_shape) -> bool:
+    try:
+        with Image.open(pgm_p) as im:
+            return (im.height, im.width) == expected_shape
+    except Exception:
+        return False
+
+
+def _layer_pair_matches(pgm_p: str, yml_p: str, res: float, ox: float, oy: float, expected_shape) -> bool:
+    if not (os.path.exists(pgm_p) and os.path.exists(yml_p)):
+        return False
+    if expected_shape is None:
+        return True
+    return _pgm_shape_matches(pgm_p, expected_shape) and _layer_meta_matches(yml_p, res, ox, oy)
+
+
+def _ensure_layer_pair(pgm_p: str, yml_p: str, img_name: str, res: float, ox: float, oy: float, arr_fn, expected_shape=None) -> bool:
+    if _layer_pair_matches(pgm_p, yml_p, res, ox, oy, expected_shape):
         return False
     _atomic_save_pgm(pgm_p, arr_fn())
     _atomic_write_bytes(yml_p, _yaml_for(img_name, res, ox, oy).encode("utf-8"))
@@ -403,7 +424,7 @@ def ensure_map_layers(maps_dir: str = "/data/maps") -> dict:
         nav_arr = np.array(im.convert("L"), dtype=np.uint8)
     h, w = nav_arr.shape
     paths = [os.path.join(maps_dir, n) for n in ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml")]
-    c1 = _ensure_layer_pair(paths[0], paths[1], "map_lidar.pgm", res, ox, oy, lambda: nav_arr)
-    c2 = _ensure_layer_pair(paths[2], paths[3], "map_ir.pgm", res, ox, oy, lambda: _build_missing_ir(maps_dir, h, w, res, ox, oy, nav_arr))
+    c1 = _ensure_layer_pair(paths[0], paths[1], "map_lidar.pgm", res, ox, oy, lambda: nav_arr, expected_shape=(h, w))
+    c2 = _ensure_layer_pair(paths[2], paths[3], "map_ir.pgm", res, ox, oy, lambda: _build_missing_ir(maps_dir, h, w, res, ox, oy, nav_arr), expected_shape=(h, w))
     _mirror_if_changed(c1 or c2, paths, maps_dir)
     return {"ok": True, "changed": c1 or c2, "shape": [h, w], "resolution": res}

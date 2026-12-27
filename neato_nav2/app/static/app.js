@@ -10,6 +10,7 @@ let mapLoadSeq = 0, cleanedLoadSeq = 0, busyIds = new Set(), activeCalibFlag = f
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchPrevMid = null, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
+let hasCalibDraft = false, dividerBusy = false, lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v1', UI_PREFS_KEY = 'neato_nav2_ui_v1';
 const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
@@ -90,13 +91,15 @@ function syncCanvasDimensions() {
   cv.style.aspectRatio = `${nw} / ${nh}`;
   baseDispW = 0; baseDispH = 0;
 }
-function recomputeZoomLayout() {
+function recomputeZoomLayout(preserveAnchor = true) {
   if (!cv.width || !cv.height) return;
+  const anchor = (preserveAnchor && zoomFactor > 1.01) ? captureZoomAnchor() : null;
   const prevZoom = zoomFactor;
   zoomFactor = 1.0;
   applyUnitZoomLayout();
   zoomFactor = prevZoom;
   applyZoomLayout();
+  if (anchor) restoreZoomAnchor(anchor);
 }
 function applyViewRotation() {
   const btn = document.getElementById('btn_rotate_view');
@@ -106,7 +109,7 @@ function applyViewRotation() {
   }
   if (cv && cv.style) cv.style.transform = '';
   syncCanvasDimensions();
-  recomputeZoomLayout();
+  recomputeZoomLayout(false);
   draw();
 }
 function loadUiPrefs() {
@@ -392,6 +395,7 @@ function syncButtonStates() {
     setBtnDisabled(id, activeCalibFlag || engaged);
   });
   setBtnDisabled('btn_calib_reset', activeCalibFlag);
+  setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasCalibDraft);
   syncDrawButtons();
   const cBtn = document.getElementById('btn_calib_cancel');
   if (cBtn) { cBtn.hidden = !activeCalibFlag; cBtn.disabled = !activeCalibFlag; }
@@ -482,6 +486,13 @@ async function loadFloors() {
     appendChildren(sel, opts);
   } catch { /* floor API optional in legacy test stubs */ }
 }
+function resetFloorUiState() {
+  accumulatedPath = [];
+  lastRunId = -1; lastPathRev = -1;
+  preview = null; simPath = null; selectedRooms.clear();
+  lastCleanedVer = -1; cleanedImg = new Image();
+  clearPreviewStats();
+}
 async function switchFloor(floorId) {
   if (!floorId) return;
   closeMenus();
@@ -490,10 +501,7 @@ async function switchFloor(floorId) {
     await loadFloors();
     return;
   }
-  accumulatedPath = [];
-  lastRunId = -1; lastPathRev = -1;
-  preview = null; simPath = null; selectedRooms.clear();
-  lastCleanedVer = -1; cleanedImg = new Image();
+  resetFloorUiState();
   await loadMeta();
   await refreshZones();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
@@ -642,6 +650,7 @@ async function fetchAndApplyState() {
   if (zver >= 0) lastZonesVer = zver;
   const afl = String(st.active_floor || '');
   if (afl && lastActiveFloor && afl !== lastActiveFloor) {
+    resetFloorUiState();
     await loadFloors(); await loadMeta(); await refreshZones();
     refreshMapImg(buildMapUrl('t=' + Date.now()));
   }
@@ -868,17 +877,25 @@ function canHoverDraft() {
 }
 
 async function handleDividerClick(wx, wy) {
+  if (dividerBusy) return;
   polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
+  syncDrawButtons();
   if (polyPts.length < 2) { draw(); return; }
   const pts = [polyPts[0], polyPts[1]];
-  const r = await callApi('api/zones/dividers', { points: pts });
-  if (r && r.success === false) {
-    polyPts.pop();
-    draw();
-    return;
+  dividerBusy = true;
+  try {
+    const r = await callApi('api/zones/dividers', { points: pts });
+    if (r && r.success === false) {
+      polyPts.pop();
+      syncDrawButtons();
+      draw();
+      return;
+    }
+    setMode('select');
+    await refreshZones();
+  } finally {
+    dividerBusy = false;
   }
-  setMode('select');
-  await refreshZones();
 }
 function toggleRoomSelection(zid) {
   if (selectedRooms.has(zid)) selectedRooms.delete(zid);
@@ -1120,12 +1137,12 @@ function formatNavLabel(err) {
   return (st.nav_state === 'standby' || !st.nav_state) ? 'Standby' : st.nav_state;
 }
 function formatBatteryBadge(s) {
-  if (!s.engaged && !s.fuel_valid) {
-    const docked = st.last_known_ext_pwr === 1 ? ' (Docked)' : '';
+  const docked = (s.ext_pwr || st.last_known_ext_pwr === 1) ? ' (Docked)' : '';
+  if (!s.fuel_valid) {
     return st.last_known_fuel_pct != null ? `Battery: Last ${Math.round(st.last_known_fuel_pct)}%${docked}` : `Battery: --${docked}`;
   }
   const raw = s.raw_fuel_pct ? ` (raw ${Math.round(s.raw_fuel_pct)}%)` : '';
-  return `Battery: ${Math.round(s.fuel_pct || 0)}%${raw}${s.ext_pwr ? ' (Docked)' : ''}`;
+  return `Battery: ${Math.round(s.fuel_pct || 0)}%${raw}${docked}`;
 }
 function formatLdsBadge(s) {
   const src = s.lds_source && s.lds_source !== 'unknown' ? ' ' + s.lds_source : '';
@@ -1461,8 +1478,16 @@ function movePinch(ax, ay, bx, by) {
 function endPinch() {
   pinchStartDist = 0; pinchPrevMid = null; pinchAnchor = null; touchPinching = false;
 }
+function resetPointerState() {
+  activePointers.clear();
+  endPinch();
+  dragVertexIdx = -1;
+  panState = null;
+  suppressClickOnce = false;
+}
 function handlePointerDown(ev) {
   if (!meta) return;
+  if ((!ev.pointerType || ev.pointerType === 'mouse') && typeof ev.button === 'number' && ev.button !== 0) return;
   activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
   if (activePointers.size === 2 && !touchPinching) {
     const [a, b] = Array.from(activePointers.values());
@@ -1577,7 +1602,7 @@ function calibModalVisible() {
 }
 function renderCalibData(c) {
   const d = c.draft || {}, stEl = document.getElementById('calib_status');
-  const hasDraft = Object.keys(d).length > 0;
+  hasCalibDraft = Object.keys(d).length > 0;
   activeCalibFlag = !!c.active;
   document.getElementById('cal_rw').innerText = d.right_wall ? `${d.right_wall.wall_sensor_zero_mm} mm` : '--';
   document.getElementById('cal_fw').innerText = d.front_wall ? `${d.front_wall.turret_to_front_mm} mm` : '--';
@@ -1592,7 +1617,7 @@ function renderCalibData(c) {
   document.getElementById('calib_summary').innerText = formatCalibSummary(eff, c);
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
   syncButtonStates();
-  setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasDraft);
+  setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasCalibDraft);
   if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
   if (c.active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
 }
@@ -1702,7 +1727,8 @@ function bindUiEvents() {
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
   document.getElementById('theme_select')?.addEventListener('change', (ev) => { applyTheme(ev.target.value); saveUiPrefs(); });
   document.getElementById('calib_modal')?.addEventListener('close', () => { if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; } });
-  document.addEventListener?.('visibilitychange', () => { if (!document.hidden) void poll(); });
+  document.addEventListener?.('visibilitychange', () => { if (document.hidden) resetPointerState(); else void poll(); });
+  window.addEventListener?.('blur', resetPointerState);
   ['menu_mapping', 'menu_robot'].forEach((id) => {
     const el = document.getElementById(id);
     el?.addEventListener('toggle', () => { if (el.open) closeMenus(id); });
@@ -1769,7 +1795,12 @@ const onTouchEnd = (ev) => {
 };
 cv.addEventListener('touchend', onTouchEnd);
 cv.addEventListener('touchcancel', onTouchEnd);
-window.addEventListener('resize', recomputeZoomLayout);
+window.addEventListener('resize', () => {
+  const nw = window.innerWidth || 0;
+  const onlyHeightShift = zoomFactor > 1.01 && Math.abs(nw - lastWinW) < 2;
+  lastWinW = nw;
+  if (!onlyHeightShift) recomputeZoomLayout(true);
+});
 cv.addEventListener('pointerdown', handlePointerDown);
 cv.addEventListener('pointermove', handlePointerMove);
 window.addEventListener('pointerup', handlePointerUp);

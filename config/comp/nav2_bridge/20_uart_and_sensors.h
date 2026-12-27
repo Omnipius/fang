@@ -557,6 +557,7 @@ inline bool is_pillar_blind_deg(int deg) {
 inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_oth) {
   clear_lds_scan_cache();
   float rw_px[64], rw_ry[64];
+  const float side_s = (wall_sensor_side > 0) ? -1.0f : 1.0f;
   int n_rw = 0;
   for (int deg = 0; wall_sensor_side != 0 && deg < 360; deg += 2) {
     if (is_pillar_blind_deg(deg)) continue;
@@ -569,7 +570,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px_w = (px_raw + py_raw * u) * inv_s;
     float py_w = (py_raw - px_raw * u) * inv_s;
-    float ry_w = (wall_sensor_side > 0) ? py_w : -py_w;
+    float ry_w = -side_s * py_w;
     if (px_w >= -0.26f && px_w <= 0.34f &&
         ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
         n_rw < 64) {
@@ -631,7 +632,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
           lds_edge_fit_valid = true;
           lds_edge_fit_ry_zero = ry_zero;
           lds_edge_fit_slope = slope;
-          lds_edge_fit_wall_odom_yaw = wrap_angle(scan_oth - fit_th);
+          lds_edge_fit_wall_odom_yaw = wrap_angle(scan_oth - side_s * fit_th);
           lds_edge_fit_sin_wy = sinf(lds_edge_fit_wall_odom_yaw);
           lds_edge_fit_cos_wy = cosf(lds_edge_fit_wall_odom_yaw);
           lds_edge_fit_ry_center_proj = (ry_zero - slope * laser_x_offset) * cos_fit;
@@ -652,29 +653,30 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float r = dm * 0.001f;
     float px_raw = r * lut_cos_deg[deg];
     float py_raw = r * lut_sin_deg[deg];
-    float fb_right_y = (px_raw > 0.14f) ? -(d_half_w - 0.022f) : -(d_half_w - 0.004f);
-    if (px_raw > 0.05f && py_raw >= fb_right_y && py_raw <= (d_half_w + 0.010f)) {
+    float ry_raw = -side_s * py_raw;
+    float fb_wall_max = (px_raw > 0.14f) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
+    if (px_raw > 0.05f && ry_raw <= fb_wall_max && ry_raw >= -(d_half_w + 0.010f)) {
       if (px_raw < lds_scan_front_box_nofit) lds_scan_front_box_nofit = px_raw;
-      bool on_right_wall = (lds_edge_fit_valid && py_raw < -0.05f &&
-                            ((-py_raw) >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px_raw) - 0.025f));
-      if (!on_right_wall && px_raw < lds_scan_front_box_fit) lds_scan_front_box_fit = px_raw;
+      bool on_side_wall = (lds_edge_fit_valid && wall_sensor_side != 0 && ry_raw > 0.05f &&
+                           (ry_raw >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px_raw) - 0.025f));
+      if (!on_side_wall && px_raw < lds_scan_front_box_fit) lds_scan_front_box_fit = px_raw;
     }
     if (is_pillar_blind_deg(deg)) continue;
     float u = lds_lat_offset_m / r;
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
-    float ry_pt = -py;
-    if (px >= 0.08f && px <= intr_x_max &&
+    float ry_pt = -side_s * py;
+    if (wall_sensor_side != 0 && px >= 0.08f && px <= intr_x_max &&
         ry_pt >= (d_half_w - 0.045f) && ry_pt <= (d_half_w - 0.002f)) {
       if (ry_pt <= (d_half_w - 0.004f)) lds_scan_fr_intrude_nofit++;
       if (lds_edge_fit_valid && ry_pt < (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.022f) {
         lds_scan_fr_intrude_fit++;
       }
     }
-    if (px >= 0.10f && px <= step_x_max &&
-        py >= -(d_half_w + 0.012f) && py <= -(d_half_w - 0.065f)) {
-      if (!lds_scan_fr_step_nofit && px <= close_x_max && py >= -(d_half_w - 0.004f)) {
+    if (wall_sensor_side != 0 && px >= 0.10f && px <= step_x_max &&
+        ry_pt >= (d_half_w - 0.065f) && ry_pt <= (d_half_w + 0.012f)) {
+      if (!lds_scan_fr_step_nofit && px <= close_x_max && ry_pt <= (d_half_w - 0.004f)) {
         step_hits_nofit++;
         if (step_hits_nofit >= 2) lds_scan_fr_step_nofit = true;
       }

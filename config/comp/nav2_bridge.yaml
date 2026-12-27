@@ -22,7 +22,9 @@ esphome:
     then:
       - lambda: |-
           nav2_bridge::bridge_gen = ${bridge_gen};
+          #ifdef NAV2_STOP_DIST_MM_AUTO
           nav2_bridge::stop_dist_mm = (nav2_bridge::bridge_gen == 2) ? 0 : 1;
+          #endif
   on_loop:
     - lambda: |-
         nav2_bridge::poll(id(uart_bus), id(g_nav2_bridge_enabled));

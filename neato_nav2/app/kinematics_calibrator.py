@@ -147,9 +147,9 @@ def format_geom_command(k: dict) -> str:
     )
 
 
-def format_geom2_command(k: dict, max_lin: float = 0.24, max_ang: float = 0.75, lds_min_m: float = 0.16, lds_max_m: float = 5.05, cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None) -> str:
+def format_geom2_command(k: dict, max_lin: float = 0.24, max_ang: float = 0.75, lds_min_m: float = 0.16, lds_max_m: float = 5.05, cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None, stop_mm=None, vac_rearm=None, brush_rearm=None) -> str:
     """Build extended #GEOM2 key=value command for proto>=2 bridges."""
-    return format_geom2_fields(_normalize_kinematics(k), max_lin, max_ang, lds_min_m, lds_max_m, cliff_mm=cliff_mm, clean_lin=clean_lin, edge_lin=edge_lin)
+    return format_geom2_fields(_normalize_kinematics(k), max_lin, max_ang, lds_min_m, lds_max_m, cliff_mm=cliff_mm, clean_lin=clean_lin, edge_lin=edge_lin, stop_mm=stop_mm, vac_rearm=vac_rearm, brush_rearm=brush_rearm)
 
 
 def format_cpp_snippet(k: dict) -> str:

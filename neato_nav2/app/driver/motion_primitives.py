@@ -220,7 +220,7 @@ class MotionPrimitivesMixin:
         d_front_x = float(kin.get("d_front_x", 0.1525))
         d_half_w = float(kin.get("d_half_w", 0.1680))
         is_round = str(kin.get("chassis_shape", "")).strip().lower() == "round"
-        corner_r = max(d_front_x, d_half_w) if is_round else (math.hypot(d_front_x - 0.018, d_half_w - 0.018) + 0.018)
+        corner_r = float(kin.get("chassis_radius_m") or max(d_front_x, d_half_w)) if is_round else (math.hypot(d_front_x - 0.018, d_half_w - 0.018) + 0.018)
         return t_front, d_front_x, corner_r
 
     def execute_corner_creep(self, target_gap_m: float = 0.012, max_creep_m: float = 0.095) -> dict:

@@ -65,7 +65,11 @@ def _refresh_mqtt(mgr) -> None:
 
 def _floor_switch_busy(mgr, mission) -> bool:
     ms_st = (mission.get_status() or {}).get("state")
-    return ms_st in ("running", "recharging", "stopping", "paused") or getattr(mgr, "stack_mode", "") in ("mapping", "remap")
+    return (
+        ms_st in ("running", "recharging", "stopping", "paused")
+        or bool(getattr(mgr, "docking_active", False))
+        or getattr(mgr, "stack_mode", "") in ("mapping", "remap")
+    )
 
 
 def _stop_stack_if_running(mgr) -> None:

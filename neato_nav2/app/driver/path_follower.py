@@ -441,7 +441,10 @@ class PathFollowerMixin:
         be = getattr(self, "backend", None)
         if be is not None and getattr(be, "uses_nav2_controller", False):
             cancel_follow_path_handle(self)
-            be.stop()
+            be.send_velocity(0.0, 0.0)
+            be.set_vacuum(False)
+            be.set_brush(False)
+            be.set_side_brush(False)
         elif getattr(self, "sock", None):
             self._send_line("#STOP")
 

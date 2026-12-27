@@ -230,8 +230,9 @@ class FrontierExplorer:
             drv.dock_wall_target = float(cal.get("dock_wall_target_m", 0.0))
             drv.dock_wall_yaw_ref = float(cal.get("dock_wall_yaw_ref_rad", 0.0))
             drv.dock_rear_angle_deg = float(cal.get("dock_rear_angle_deg", 180.0))
+            drv.dock_wall_side = str(cal.get("dock_wall_side") or "").strip().lower()
         else:
-            drv.dock_wall_target, drv.dock_wall_yaw_ref, drv.dock_rear_angle_deg = 0.0, 0.0, 180.0
+            drv.dock_wall_target, drv.dock_wall_yaw_ref, drv.dock_rear_angle_deg, drv.dock_wall_side = 0.0, 0.0, 180.0, ""
 
     def _dock_after_return(self):
         _log(self.driver, "Docking after return")

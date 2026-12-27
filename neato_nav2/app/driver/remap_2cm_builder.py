@@ -235,23 +235,25 @@ class Remap2cmBuilder:
             return self.ir_closer_hits, ir_gap_mm
         return None
 
-    def _record_ir_hit(self, rx: float, ry: float, rth: float, ir_gap_mm: float, lds_mm: float, right_range_m: float, d_half_w: float):
+    def _record_ir_hit(self, rx: float, ry: float, rth: float, ir_gap_mm: float, lds_mm: float, right_range_m: float, d_half_w: float, wall_sensor: str = "right"):
         if (hit := self._classify_ir_hit(ir_gap_mm, lds_mm, right_range_m)) is not None:
             dist = d_half_w + hit[1] * 0.001
-            self._inc_ir_cell(hit[0], rx + dist * math.sin(rth), ry - dist * math.cos(rth))
+            sign = -1.0 if str(wall_sensor or "right").strip().lower() == "left" else 1.0
+            self._inc_ir_cell(hit[0], rx + sign * dist * math.sin(rth), ry - sign * dist * math.cos(rth))
 
     def record_ir_sample(
         self, rx: float, ry: float, rth: float, ir_mm: float, lds_mm: float,
         right_range_m: float = -1.0, wall_zero_mm: float = 0.0, d_half_w: float = 0.168,
+        wall_sensor: str = "right",
     ):
-        """Record zero-referenced right-side IR vs LIDAR discrepancies onto 2 cm grids."""
+        """Record zero-referenced side IR vs LIDAR discrepancies onto 2 cm grids."""
         if not ir_sample_valid(ir_mm):
             return
         ir_gap_mm = max(0.0, float(ir_mm) - float(wall_zero_mm))
         with self.lock:
             if not self.initialized or self.ir_recessed_hits is None:
                 return
-            self._record_ir_hit(float(rx), float(ry), float(rth), ir_gap_mm, float(lds_mm), float(right_range_m), float(d_half_w))
+            self._record_ir_hit(float(rx), float(ry), float(rth), ir_gap_mm, float(lds_mm), float(right_range_m), float(d_half_w), wall_sensor=wall_sensor)
 
     def _barrier_stop_mask(self, fr_c: np.ndarray, fc_c: np.ndarray, inb: np.ndarray, steps: np.ndarray, reaches: np.ndarray) -> np.ndarray:
         close_bar = (self.close_hits[fr_c, fc_c] >= 2) & (self.log_odds[fr_c, fc_c] >= 1.8)

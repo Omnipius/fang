@@ -400,7 +400,7 @@ def _tag_corner_entry(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool
     elif eff_d < -0.55:
         wps[i].update({"corner": "outside", "next_yaw": round(yaw_out, 3), "backup_max_m": float(outside_backup_max_m)})
     else:
-        _maybe_tag_bevel_corner(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m)
+        _maybe_tag_bevel_corner(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m, wall_sensor=wall_sensor)
 
 
 def _annotate_ring_corners(wps: list, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float, wall_sensor: str = "right") -> list:
@@ -429,10 +429,10 @@ def _bevel_tag_payload(d_cur: float, yaw_out: float, inside_backup_m: float, out
     return {"corner": "outside", "next_yaw": round(yaw_out, 3), "backup_max_m": float(outside_backup_max_m)}
 
 
-def _maybe_tag_bevel_corner(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float):
+def _maybe_tag_bevel_corner(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float, wall_sensor: str = "right"):
     if not closed and i < 2:
         return
     prev_i = (i - 1) % n_ring
     d_prev, (d_cur, yaw_out) = d_yaws[prev_i][0], d_yaws[i]
     if _bevel_pair_ok(d_prev, d_cur) and math.hypot(wps[i]["x"] - wps[prev_i]["x"], wps[i]["y"] - wps[prev_i]["y"]) <= 0.18:
-        wps[i].update(_bevel_tag_payload(d_cur, yaw_out, inside_backup_m, outside_backup_max_m))
+        wps[i].update(_bevel_tag_payload(_effective_d_yaw(d_cur, wall_sensor), yaw_out, inside_backup_m, outside_backup_max_m))
