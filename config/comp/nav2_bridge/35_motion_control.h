@@ -63,6 +63,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
       emit_frame("#E STALLED\x1A");
     } else {
       float spd = fminf(move_speed_mps, fmaxf(0.030f, 0.45f * rem + 0.020f));
+      if (move_dir < 0.0f && !(last_lds_ms > 0 && (now_ms - last_lds_ms < (lds_tap_active ? 1200u : 2500u)))) {
+        spd = fminf(spd, 0.05f);
+      }
       v_t = move_dir * spd;
       w_t = clampf(1.2f * wrap_angle(move_hold_yaw - odom_th), -0.20f, 0.20f);
       horizon_s = fminf(horizon_s, fmaxf(0.22f, rem / fmaxf(0.05f, spd)));
@@ -558,6 +561,8 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 emit_frame("#E OBSTACLE\x1A");
               }
             }
+          } else {
+            if (v_t > 0.08f) v_t = 0.08f;
           }
           if (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) {
             v_t = fminf(v_t, 0.068f);

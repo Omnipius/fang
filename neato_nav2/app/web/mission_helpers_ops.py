@@ -200,10 +200,11 @@ def _robot_host_port(mgr) -> tuple:
     import os
     from web.config import _env_port
     host = _first_nonempty(getattr(mgr, "robot_host", ""), os.environ.get("NEATO_HOST"), os.environ.get("NEATO_ROBOT_HOST"))
+    env_port = _env_port("NEATO_PORT", _env_port("NEATO_ROBOT_PORT", 9100))
     attr_port = getattr(mgr, "robot_port", None)
     if attr_port is not None and str(attr_port).strip():
-        return host, _parse_port_val(attr_port, 9100)
-    return host, _env_port("NEATO_PORT", _env_port("NEATO_ROBOT_PORT", 9100))
+        return host, _parse_port_val(attr_port, env_port)
+    return host, env_port
 
 
 def _tcp_query_charger(host: str, port: int, timeout_s: float) -> dict:

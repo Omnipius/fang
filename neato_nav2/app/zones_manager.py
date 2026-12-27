@@ -219,7 +219,8 @@ class ZonesManager:
         z = self._find_by_id(self._ensure_list_field(key), zone_id)
         if z is None:
             return None
-        z["enabled"] = (not z.get("enabled", True)) if enabled is None else _parse_enabled(enabled, bool(z.get("enabled", True)))
+        cur = zone_is_enabled(z)
+        z["enabled"] = (not cur) if enabled is None else _parse_enabled(enabled, cur)
         self._save_locked()
         return copy.deepcopy(z)
 

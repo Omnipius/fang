@@ -67,8 +67,8 @@ def _valid_poly_pts(poly):
     from zones_meta_helpers import valid_centroid_pt
     if not isinstance(poly, list):
         return None
-    pts = list(filter(lambda p: p is not None, map(valid_centroid_pt, poly)))
-    return pts if len(pts) >= 3 else None
+    pts = list(map(valid_centroid_pt, poly))
+    return None if (len(pts) < 3 or None in pts) else pts
 
 
 def _enabled_poly(z):

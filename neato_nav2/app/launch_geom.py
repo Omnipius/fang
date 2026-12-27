@@ -75,14 +75,18 @@ def _env_float(name: str, default_val: float, lo: float = None, hi: float = None
     return _clamp_val(val, lo, hi) if math.isfinite(val) else default_val
 
 
-def _scalar_comment_tail(val: str) -> str:
+def _unquoted_comment_tail(val: str, had_ws: bool) -> str:
+    idx = val.find("#")
+    if idx == 0 and had_ws:
+        return " " + val
+    return "" if (idx <= 0 or not val[idx - 1].isspace()) else val[len(val[:idx].rstrip()):]
+
+
+def _scalar_comment_tail(val: str, had_ws: bool = False) -> str:
     if val[:1] in ('"', "'"):
         end = _find_quoted_val_end(val)
         return val[end:] if end >= 0 else ""
-    idx = val.find("#")
-    if idx <= 0 or not val[idx - 1].isspace():
-        return ""
-    return val[len(val[:idx].rstrip()):]
+    return _unquoted_comment_tail(val, had_ws)
 
 
 def _replace_scalar_at(lines: list, i: int, pat, value_str: str) -> int:
@@ -94,7 +98,7 @@ def _replace_scalar_at(lines: list, i: int, pat, value_str: str) -> int:
     if val[:1] in ('"', "'") and _find_quoted_val_end(val) < 0:
         _replace_yaml_fn_multiline(lines, i, f"{m.group(1)}{value_str}", val, eol)
         return i + 1
-    lines[i] = f"{m.group(1)}{value_str}{_scalar_comment_tail(val)}{eol}"
+    lines[i] = f"{m.group(1)}{value_str}{_scalar_comment_tail(val, m.group(1)[-1:].isspace())}{eol}"
     return i + 1
 
 
@@ -182,7 +186,7 @@ def _escape_json_yaml(yaml_path: str) -> str:
 
 def _is_doc_marker_line(ln: str) -> bool:
     body = _split_line_eol(ln)[0]
-    return body in ("---", "...") or body.startswith(("--- ", "... "))
+    return body in ("---", "...") or body.startswith(("--- ", "---\t", "... ", "...\t"))
 
 
 def _yaml_fn_multiline_tail(lines: list, start: int, q: str) -> tuple:
@@ -224,8 +228,12 @@ def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
     return True
 
 
+_QUOTE_OPEN_KEY_RE = re.compile(r"""^\s*(?:"[^"]*"|'[^']*'|[^:#\s]+):\s*(['"])""")
+_QUOTE_OPEN_ITEM_RE = re.compile(r"""^\s*-\s+(['"])""")
+
+
 def _line_opens_quote(body: str) -> str:
-    m = re.match(r"^\s*[^:#\s]+:\s*(['\"])", body)
+    m = _QUOTE_OPEN_KEY_RE.match(body) or _QUOTE_OPEN_ITEM_RE.match(body)
     if not m:
         return ""
     return m.group(1) if _find_quoted_val_end(body[m.end() - 1:]) < 0 else ""
@@ -237,6 +245,8 @@ def _step_open_quote(body: str, open_q: str) -> str:
 
 
 def _step_section_line(lines: list, i: int, open_q: str, escaped: str):
+    if _is_doc_marker_line(lines[i]):
+        return True, ""
     body = _split_line_eol(lines[i])[0]
     if open_q:
         return False, _step_open_quote(body, open_q)

@@ -2511,3 +2511,73 @@ test('Wave AF review v29: stale active calib refresh, focus restore, strict isFi
   await sandbox.withZoneOp('zone:keepout:k7', async () => { dupRan = true; });
   assert.equal(dupRan, false);
 });
+
+test('Wave AG review v30: reopened calib refresh, strict floors validation, isZoneEnabled parity, stale err preserve, scanAge, progress, highlight, drawRobotHull', async () => {
+  let resolveStep, calibGets = 0, floorsResp = { floors: [null], active_floor: 'main' };
+  const posts = [];
+  const ctx = loadAppSandbox(async (url, opts) => {
+    if (opts?.method === 'POST' && opts.body) posts.push({ url, body: JSON.parse(opts.body) });
+    if (url === 'api/calibration/step') return new Promise((r) => { resolveStep = r; });
+    if (url === 'api/calibration') { calibGets++; return { ok: true, status: 200, json: async () => ({ active: false, draft: {}, message: 'Ready' }) }; }
+    if (url === 'api/floors') return { ok: true, status: 200, json: async () => floorsResp };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. Reopened calib modal refreshes when hanging prior step finally resolves
+  getEl('calib_modal').open = true;
+  const pStep = sandbox.runCalibStep('spin');
+  sandbox.closeCalib();
+  sandbox.openCalib();
+  assert.equal(vm.runInContext('calibReopenedWhileInFlight', sandbox), true);
+  const getsBefore = calibGets;
+  resolveStep({ ok: true, status: 200, json: async () => ({ success: true, started: true }) });
+  await pStep;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(vm.runInContext('calibReopenedWhileInFlight', sandbox), false);
+  assert.ok(calibGets > getsBefore);
+  // 2. loadFloors rejects [null] / missing-id entries without corrupting knownFloors or crashing syncButtonStates
+  vm.runInContext('knownFloors = [{ id: "main", name: "Main" }]; activeFloorId = "main"; floorsLoaded = true;', sandbox);
+  assert.equal(await sandbox.loadFloors({ quiet: true }), false);
+  assert.equal(vm.runInContext('knownFloors[0].id', sandbox), 'main');
+  sandbox.syncButtonStates();
+  floorsResp = { floors: [{ name: 'NoId' }], active_floor: 'main' };
+  assert.equal(await sandbox.loadFloors({ quiet: true }), false);
+  assert.equal(vm.runInContext('knownFloors[0].id', sandbox), 'main');
+  // 3. isZoneEnabled parity across row, poly, and rename for "false", 0, null, [], {}
+  for (const falsy of ['false', '0', 'off', '0.0', '-0', 0, null, [], {}]) {
+    assert.equal(sandbox.isZoneEnabled({ enabled: falsy }), false);
+  }
+  assert.equal(sandbox.isZoneEnabled({ enabled: 'yes' }), true);
+  assert.equal(sandbox.isZoneEnabled({}), true);
+  const row = sandbox.makeToggleZoneRow({ id: 'k1', name: 'Rug', enabled: 'false', polygon: [[0,0],[1,0],[1,1]] }, 'Keep-Out', 'keepout', () => {}, () => {});
+  assert.equal(row.children[2].textContent, 'OFF');
+  vm.runInContext('zones.keepout_zones = [{ id: "k1", name: "Rug", enabled: "false", polygon: [[0,0],[1,0],[1,1]] }];', sandbox);
+  await sandbox.submitToggleZoneRename('keepout', 'k1', 'Rug2');
+  const koPost = posts.find(p => p.url === 'api/zones/keepout');
+  assert.equal(koPost.body.enabled, false);
+  // 4. maybeRefreshStaleActiveCalib preserves calibPreserveErr
+  getEl('calib_modal').open = true;
+  vm.runInContext('calibPreserveErr = true; calibActionSeq = 2; calibModalEpoch = 1;', sandbox);
+  sandbox.setCalibStatusText('ERROR: Cancel refused', true);
+  sandbox.maybeRefreshStaleActiveCalib({ started: true }, 1);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(getEl('calib_status').innerText, /Cancel refused/);
+  // 5. drawLiveScan ignores NaN scan_age_s
+  let rects = 0;
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0] }; st.scan = [[1, 1]]; ctx.fillRect = () => { globalThis.__r = (globalThis.__r || 0) + 1; };', sandbox);
+  sandbox.drawLiveScan({ scan_age_s: 'bad' });
+  rects = vm.runInContext('globalThis.__r || 0', sandbox);
+  assert.equal(rects, 0);
+  // 6. formatCalibProgress rejects progress>total_steps and non-integers
+  assert.equal(sandbox.formatCalibProgress({ progress: 5, total_steps: 4 }), '');
+  assert.equal(sandbox.formatCalibProgress({ progress: 1.5, total_steps: 4 }), '');
+  assert.equal(sandbox.formatCalibProgress({ progress: 3, total_steps: 4 }), ' (3/4)');
+  // 7. highlightCollection filters whitespace IDs so pruneHighlight drops them
+  vm.runInContext('zones.keepout_zones = [{ id: "   " }]; highlightedItem = { kind: "keepout", id: "   " };', sandbox);
+  sandbox.pruneHighlight();
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+  // 8. drawRobotHull uses pickDisplayPose(s) (non-origin odom beats [0,0,0] amcl)
+  vm.runInContext('animPose = null; ctx.moveTo = (x) => { globalThis.__rx = x; };', sandbox);
+  sandbox.drawRobotHull({ amcl: [0, 0, 0], odom: [1.5, 2.0, 0] });
+  assert.ok(vm.runInContext('globalThis.__rx', sandbox) > 10);
+});

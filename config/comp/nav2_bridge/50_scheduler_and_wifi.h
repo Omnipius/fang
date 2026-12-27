@@ -223,7 +223,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       }
     }
     bool contact_zone = (lds_front_m < (t_front + 0.155f) || (bumper_cooldown_ms > 0 && (now_ms - bumper_cooldown_ms) < 3500));
-    uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 2400 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 2200 : 2800);
+    uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 1800 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 1700 : 2000);
     bool lds_due = (last_lds_attempt_ms == 0 && fast_cycles_since_lds >= 1) ||
                    (last_lds_attempt_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_attempt_ms >= lds_cd));
     if (!suppress_lds && lds_due) {

@@ -329,6 +329,7 @@ inline uint32_t last_chg_ms = 0;
 inline uint32_t last_analog_ms = 0;
 inline bool analog_seen = false;
 inline uint32_t bumper_cooldown_ms = 0;
+inline bool bumper_rear_tight_latched = false;
 inline uint32_t side_graze_until_ms = 0;
 inline float side_graze_dir = 0.0f;
 inline uint8_t side_graze_count = 0;

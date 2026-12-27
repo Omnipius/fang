@@ -90,10 +90,23 @@ def _poly_centroid(poly: list) -> tuple:
     return sum(float(p[0]) for p in poly) / n, sum(float(p[1]) for p in poly) / n
 
 
+_SAFE_ROOM_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _valid_legacy_room_id(raw_id: str) -> bool:
+    return bool(raw_id) and raw_id not in (".", "..") and raw_id.lower() != "all" and bool(_SAFE_ROOM_ID_RE.match(raw_id))
+
+
+def _sanitize_legacy_room_id(raw_id: str, rname: str, slugify_fn) -> str:
+    if _valid_legacy_room_id(raw_id):
+        return raw_id
+    return slugify_fn(raw_id, "room") if (raw_id not in ("", ".", "..")) else slugify_fn(rname, "room")
+
+
 def _clean_item_name_id(item: dict, fallback_name: str, slugify_fn) -> tuple:
     rname = str(item.get("name") or "").strip() or fallback_name
     raw_id = item.get("id").strip() if isinstance(item.get("id"), str) else ""
-    return raw_id or slugify_fn(rname, "room"), rname
+    return _sanitize_legacy_room_id(raw_id, rname, slugify_fn), rname
 
 
 def _make_legacy_label(z: dict, idx: int, f_rs, f_cs, main_free: np.ndarray, meta: dict, slugify_fn) -> dict:

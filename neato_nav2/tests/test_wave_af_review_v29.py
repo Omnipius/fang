@@ -33,7 +33,7 @@ class TestWaveAfReviewV29(unittest.TestCase):
         self.assertIn("const float x_hi = turret_to_front_m() + 0.08f;", t20)
         self.assertIn("lds_edge_fit_ry_front_proj = (ry_zero + slope * turret_to_front_m()) * cos_fit;", t20)
         self.assertGreaterEqual(t20.count("ctrl_mode == MODE_VEL"), 2)
-        self.assertGreaterEqual(t20.count("brake_and_retract(uart, 1, 1, 25);"), 2)
+        self.assertGreaterEqual(t20.count("brake_and_retract(uart, stop_dist_mm, stop_dist_mm,"), 2)
         t50 = _read_fw("50_scheduler_and_wifi.h")
         self.assertIn("if (wait_state == WAIT_LDS) {\n        last_lds_attempt_ms = now_ms;", t50)
         self.assertNotIn("if (wait_state == WAIT_LDS) {\n        last_lds_ms = now_ms;", t50)

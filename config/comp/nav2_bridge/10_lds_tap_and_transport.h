@@ -642,6 +642,7 @@ inline void reset_auto_state() {
   lds_room_axis_world_rad = 0.0f;
   lds_heading_fixes = 0;
   bumper_cooldown_ms = 0;
+  bumper_rear_tight_latched = false;
   side_graze_until_ms = 0;
   side_graze_dir = 0.0f;
   side_graze_count = 0;

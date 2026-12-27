@@ -322,14 +322,17 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         bool escape_ok = is_bumper_escape_mode(bmask);
         if (!escape_ok &&
             (v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH ||
+             (ctrl_mode == MODE_VEL && (vel_target_v > 0.01f || fabsf(vel_target_w) > 0.05f)) ||
              (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE)) {
-          bool rear_tight = (last_lds_ms > 0 && (now_ms - last_lds_ms < 1200) &&
-                             lds_rear_m < (turret_to_rear_m() + 0.10f));
+          uint32_t lds_age_lim = lds_tap_active ? 1200u : 2800u;
+          bool live_rear_tight = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim) &&
+                                  lds_rear_m < (turret_to_rear_m() + 0.10f));
           if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
+            bumper_rear_tight_latched = live_rear_tight;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
-            if (rear_tight) {
-              brake_and_retract(uart, 1, 1, 25);
+            if (live_rear_tight) {
+              brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
               brake_and_retract(uart, -6, -6, 40);
             }
@@ -340,14 +343,17 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
             }
             emit_bumper_event(bmask);
           } else if (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f) {
+            bool rear_tight = live_rear_tight || bumper_rear_tight_latched;
             if (rear_tight) {
-              brake_and_retract(uart, 1, 1, 25);
+              brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
               brake_and_retract(uart, -2, -2, 35);
             }
           }
         }
       }
+    } else {
+      bumper_rear_tight_latched = false;
     }
   }
 }
@@ -774,6 +780,7 @@ inline void ingest_lds_scan_360(
   }
   last_lds_ms = now_ms;
   last_lds_attempt_ms = now_ms;
+  bumper_rear_tight_latched = false;
   lds_scan_odom_x = scan_ox;
   lds_scan_odom_y = scan_oy;
   lds_scan_odom_th = scan_oth;
@@ -819,6 +826,7 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
     p = nl + 1;
   }
   if (lds_rot_rpm >= 0.0f && lds_rot_rpm < 1.0f) {
+    uint32_t now_ms = esphome::millis();
     for (int i = 0; i < 72; ++i) {
       lds_ring[i] = 9.9f;
       lds_ring_px[i] = 0.0f;
@@ -829,15 +837,17 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
     lds_left_lat_m = lds_right_lat_m = 9.9f;
     if (!lds_tap_active) {
       last_lds_ms = 0;
-      last_lds_attempt_ms = 0;
+      last_lds_attempt_ms = now_ms;
+      fast_cycles_since_lds = 0;
     }
     clear_lds_scan_cache();
     if (auto_mode && (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_VEL ||
                       ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE)) {
+      bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
       stop_wheels_only(uart);
       ctrl_mode = MODE_IDLE;
+      if (was_dock_back) emit_frame("#E DOCK_MISS\x1A");
     }
-    uint32_t now_ms = esphome::millis();
     if (last_lds_rearm_ms == 0 || (now_ms - last_lds_rearm_ms >= 3000)) {
       last_lds_rearm_ms = now_ms;
       queue_aux("SetLDSRotation On");
@@ -894,11 +904,14 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
       lds_left_lat_m = lds_right_lat_m = 9.9f;
       last_lds_ms = 0;
       last_lds_attempt_ms = 0;
+      fast_cycles_since_lds = 0;
       clear_lds_scan_cache();
       if (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_VEL ||
           ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE) {
+        bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
         stop_wheels_only(uart);
         ctrl_mode = MODE_IDLE;
+        if (was_dock_back) emit_frame("#E DOCK_MISS\x1A");
       }
       if (last_lds_rearm_ms == 0 || (now_ms - last_lds_rearm_ms >= 3000)) {
         last_lds_rearm_ms = now_ms;

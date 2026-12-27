@@ -164,8 +164,18 @@ class DockControllerMixin:
         rear_vals, fwd_vals = self._sector_ranges(rear_c - 25, rear_c + 26), self._sector_ranges(-25, 26)
         return bool(rear_vals and min(rear_vals) < rear_thr and fwd_vals and min(fwd_vals) > fwd_thr)
 
+    def _fresh_pull_mm(self, req_mm: int) -> int:
+        self._wait_fresh_scan(timeout=2.0)
+        if not getattr(self, "_last_wait_scan_fresh", True):
+            return 0
+        return self._cap_pull_forward_mm(req_mm)
+
+    def _rear_tight_after_fresh_scan(self) -> bool:
+        self._wait_fresh_scan(timeout=2.0)
+        return bool(getattr(self, "_last_wait_scan_fresh", True) and self._rear_tight_fwd_open())
+
     def _pull_fwd_pre_rotate_ok(self) -> bool:
-        if not self._rear_tight_fwd_open():
+        if not self._rear_tight_after_fresh_scan():
             return True
         pull_mm = self._cap_pull_forward_mm(220)
         if pull_mm <= 25:
@@ -282,13 +292,9 @@ class DockControllerMixin:
         return self.dock_result == "DOCKED" or self.ext_pwr == 1 or self.vext_v >= 10.0
 
     def _capped_recovery_pull(self, req_mm: int, label: str) -> bool:
-        self._wait_fresh_scan(timeout=2.0)
-        if not getattr(self, "_last_wait_scan_fresh", True):
-            self.get_logger().warning(f"{label}: fresh forward scan unavailable; aborting recovery pull")
-            return False
-        pull_mm = self._cap_pull_forward_mm(req_mm)
+        pull_mm = self._fresh_pull_mm(req_mm)
         if pull_mm <= 25:
-            self.get_logger().warning(f"{label}: forward clearance too tight (capped={pull_mm}mm); aborting recovery")
+            self.get_logger().warning(f"{label}: fresh forward clearance unavailable/tight (capped={pull_mm}mm); aborting recovery")
             return False
         return self._send_wait_dock_step(f"#MOVE {pull_mm} 75", self.move_done_ev, 7.0)
 
@@ -425,7 +431,7 @@ class DockControllerMixin:
         self._clear_costmaps()
 
     def _pre_restage_pull_fwd(self) -> None:
-        if not self._rear_tight_fwd_open():
+        if not self._rear_tight_after_fresh_scan():
             return
         pull_mm = self._cap_pull_forward_mm(220)
         if pull_mm <= 25:
