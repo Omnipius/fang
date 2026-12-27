@@ -373,8 +373,9 @@ class MqttBridge:
         for topic, cfg in desired.items():
             self.client.publish(topic, payload=json.dumps(cfg), qos=1, retain=True)
             self.published_discovery_topics.add(topic)
-        self._publish_switch_states(zones.get("keepout_zones", []), "keepout")
-        self._publish_switch_states(zones.get("brush_off_zones", []), "brush_off")
+        from mqtt_discovery import _dict_list
+        self._publish_switch_states(_dict_list(zones, "keepout_zones"), "keepout")
+        self._publish_switch_states(_dict_list(zones, "brush_off_zones"), "brush_off")
         save_persisted_topics(self._discovery_store_path, self.published_discovery_topics)
 
     def publish_discovery(self):

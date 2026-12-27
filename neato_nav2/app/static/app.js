@@ -665,7 +665,7 @@ function uiPrompt(msg, val) { return showUiDialog('Rename', msg, { mode: 'prompt
 async function loadMeta() {
   const mySeq = ++metaLoadSeq, myEp = pollEpoch;
   const m = await apiRequest('api/meta', null, 'GET');
-  if (!m || !m.width || !m.height || !Array.isArray(m.origin)) throw new Error('Invalid map metadata');
+  if (!isValidMeta(m)) throw new Error('Invalid map metadata');
   if (mySeq !== metaLoadSeq || myEp !== pollEpoch) return false;
   meta = m;
   metaLoaded = true;
@@ -894,17 +894,28 @@ function toggleHighlight(kind, id) {
   renderLists();
   draw();
 }
+function cleanZoneItems(raw) {
+  return Array.isArray(raw) ? raw.filter(z => z && typeof z === 'object') : [];
+}
+function normalizeZonesPayload(raw) {
+  return {
+    cleaning_zones: cleanZoneItems(raw?.cleaning_zones),
+    keepout_zones: cleanZoneItems(raw?.keepout_zones),
+    brush_off_zones: cleanZoneItems(raw?.brush_off_zones),
+    room_dividers: cleanZoneItems(raw?.room_dividers),
+  };
+}
 function pruneHighlight() {
   if (!highlightedItem) return;
-  if (!highlightCollection(highlightedItem.kind).some(item => item.id === highlightedItem.id)) highlightedItem = null;
+  if (!highlightCollection(highlightedItem.kind).some(item => item && item.id === highlightedItem.id)) highlightedItem = null;
 }
 async function refreshZones() {
   const mySeq = ++zonesLoadSeq, myEp = pollEpoch;
   const nextZones = await apiRequest('api/zones', null, 'GET');
   if (mySeq !== zonesLoadSeq || myEp !== pollEpoch) return false;
-  zones = nextZones;
+  zones = normalizeZonesPayload(nextZones);
   zonesLoaded = true;
-  pruneSelectedRooms(new Set((zones.cleaning_zones || []).map(z => z.id)));
+  pruneSelectedRooms(new Set(zones.cleaning_zones.map(z => z.id)));
   pruneHighlight();
   renderLists();
   renderOnboarding();
@@ -957,9 +968,11 @@ function mergeMissionPath(m) {
   accumulatedPath = m.actual_path.slice();
   return false;
 }
+function isPosNum(v) {
+  return typeof v !== 'boolean' && Number.isFinite(Number(v)) && Number(v) > 0;
+}
 function isValidMeta(m) {
-  if (!m || !Number.isFinite(m.width) || m.width <= 0 || !Number.isFinite(m.height) || m.height <= 0) return false;
-  return Number.isFinite(Number(m.resolution)) && Number(m.resolution) > 0 && isFinitePair(m.origin);
+  return Boolean(m && isPosNum(m.width) && isPosNum(m.height) && isPosNum(m.resolution) && isFinitePair(m.origin));
 }
 function originChanged(a, b) {
   return a[0] !== b[0] || a[1] !== b[1];
@@ -1357,6 +1370,7 @@ function displayPxToMapPx(dx, dy) {
 }
 function eventWorldXY(ev) {
   const r = cv.getBoundingClientRect();
+  if (!r || !(r.width > 0) || !(r.height > 0)) return [0, 0];
   const [mx, my] = displayPxToMapPx((ev.clientX - r.left) * (cv.width / r.width), (ev.clientY - r.top) * (cv.height / r.height));
   return canvasToWorld(mx, my);
 }
@@ -1395,8 +1409,8 @@ function minDistToDividerPts(cx, cy, pts) {
 function findDividerAtWorld(wx, wy, maxCssPx = 10) {
   const [cx, cy] = worldToCanvas(wx, wy);
   let bestId = null, bestD = maxCssPx * cssToMapRatio();
-  for (const dv of (zones.room_dividers || [])) {
-    const d = minDistToDividerPts(cx, cy, dv.points || []);
+  for (const dv of cleanZoneItems(zones.room_dividers)) {
+    const d = minDistToDividerPts(cx, cy, finitePts(dv.points));
     if (d <= bestD) { bestD = d; bestId = dv.id; }
   }
   return bestId;
@@ -1422,10 +1436,10 @@ function toggleRoomSelection(zid) {
   renderLists(); syncButtonStates(); draw();
 }
 function findPolyZoneAt(items, wx, wy) {
-  const list = items || [];
+  const list = cleanZoneItems(items);
   for (let i = list.length - 1; i >= 0; i--) {
-    const z = list[i];
-    if (Array.isArray(z.polygon) && z.polygon.length >= 3 && pointInPoly(wx, wy, z.polygon)) return z;
+    const pts = finitePts(list[i].polygon);
+    if (pts.length >= 3 && pointInPoly(wx, wy, pts)) return list[i];
   }
   return null;
 }
@@ -1454,7 +1468,7 @@ function clearPlanOverlays() {
   clearPreviewStats();
 }
 async function withZoneOp(key, fn) {
-  if (zoneOpsInFlight.has(key)) return;
+  if (zoneOpsInFlight.has(key)) { setFoot('Action already in progress for this zone.'); return; }
   zoneOpsInFlight.add(key);
   try { await fn(); } finally { zoneOpsInFlight.delete(key); }
 }
@@ -1500,11 +1514,15 @@ async function finishPoly() {
   await withBusy('draw_save_btn', async () => { ok = await saveDrawnZone(myDrawEp, fromDrawbar); });
   if (!ok) restoreSaveBtnFocusIfLost(fromDrawbar);
 }
+function finishZoneOverlayIfSameFloor(myEp) {
+  if (myEp === pollEpoch) clearPlanOverlays();
+}
 async function toggleKeepout(id) {
+  const myEp = pollEpoch;
   await withZoneOp(`zone:keepout:${id}`, async () => {
     const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
     if (!r || r.success === false) return;
-    clearPlanOverlays();
+    finishZoneOverlayIfSameFloor(myEp);
     await refreshZonesSafe();
   });
 }
@@ -1519,15 +1537,16 @@ async function delKeepout(id) {
   await withZoneOp(`zone:keepout:${id}`, async () => {
     const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
-    clearPlanOverlays();
+    finishZoneOverlayIfSameFloor(myEp);
     await refreshZonesSafe();
   });
 }
 async function toggleBrushOff(id) {
+  const myEp = pollEpoch;
   await withZoneOp(`zone:brush_off:${id}`, async () => {
     const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {});
     if (!r || r.success === false) return;
-    clearPlanOverlays();
+    finishZoneOverlayIfSameFloor(myEp);
     await refreshZonesSafe();
   });
 }
@@ -1537,7 +1556,7 @@ async function delBrushOff(id) {
   await withZoneOp(`zone:brush_off:${id}`, async () => {
     const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
-    clearPlanOverlays();
+    finishZoneOverlayIfSameFloor(myEp);
     await refreshZonesSafe();
   });
 }
@@ -1557,7 +1576,7 @@ async function delDivider(id) {
   await withZoneOp(`zone:divider:${id}`, async () => {
     const r = await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE');
     if (!r || r.success === false) return;
-    clearPlanOverlays();
+    finishZoneOverlayIfSameFloor(myEp);
     await refreshZonesSafe();
   });
 }
@@ -1652,7 +1671,7 @@ function syncSelectAllBox() {
 function toggleAllRooms(checked) {
   clearStalePlanOnRoomChange();
   selectedRooms.clear();
-  if (checked) (zones.cleaning_zones || []).forEach(z => selectedRooms.add(z.id));
+  if (checked) cleanZoneItems(zones.cleaning_zones).forEach(z => selectedRooms.add(z.id));
   renderLists(); syncButtonStates(); draw();
 }
 function distinctRoomColor(z, idx, used) {
@@ -1663,8 +1682,8 @@ function distinctRoomColor(z, idx, used) {
   return pick;
 }
 function nearestRoomToPoint(pt) {
-  const list = zones.cleaning_zones || [];
-  const inside = list.find(z => Array.isArray(z.polygon) && z.polygon.length >= 3 && pointInPoly(pt[0], pt[1], z.polygon));
+  const list = cleanZoneItems(zones.cleaning_zones);
+  const inside = list.find(z => { const pts = finitePts(z.polygon); return pts.length >= 3 && pointInPoly(pt[0], pt[1], pts); });
   if (inside) return inside;
   let best = null, bestD = Infinity;
   for (const z of list) {
@@ -1696,7 +1715,8 @@ function dividerPairAtDist(mx, my, nx, ny, dist) {
   return `${pair[0]} \u2194 ${pair[1]}`;
 }
 function dividerLabel(dv, idx) {
-  const [p0, p1] = longestSegment(dv.points || [[0, 0]]);
+  const pts = finitePts(dv?.points);
+  const [p0, p1] = longestSegment(pts.length ? pts : [[0, 0]]);
   const mx = 0.5 * (p0[0] + p1[0]), my = 0.5 * (p0[1] + p1[1]);
   const dx = p1[0] - p0[0], dy = p1[1] - p0[1], len = Math.hypot(dx, dy) || 1;
   const nx = -dy / len, ny = dx / len;
@@ -2164,8 +2184,11 @@ function isSegSupersededByNav(seg, m, hasActiveNav) {
   const actRank = (m.active_phase in ACTIVE_PHASE_RANKS) ? ACTIVE_PHASE_RANKS[m.active_phase] : -2;
   return segPhaseRank(seg[2] || '') === actRank;
 }
+function isValidPreviewSeg(seg) {
+  return Array.isArray(seg) && isFinitePair(seg[0]) && isFinitePair(seg[1]);
+}
 function drawOnePreviewSeg(seg, m, hasActiveNav) {
-  if (isSegCompleted(seg, m) || isSegSupersededByNav(seg, m, hasActiveNav)) return;
+  if (!isValidPreviewSeg(seg) || isSegCompleted(seg, m) || isSegSupersededByNav(seg, m, hasActiveNav)) return;
   const [x1, y1] = worldToCanvas(seg[0][0], seg[0][1]), [x2, y2] = worldToCanvas(seg[1][0], seg[1][1]);
   const ph = seg[2] || '';
   ctx.setLineDash((ph.startsWith('transit') || ph.endsWith('_rev')) ? [3, 3] : []);
@@ -2173,14 +2196,16 @@ function drawOnePreviewSeg(seg, m, hasActiveNav) {
   ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
 }
 function drawStrokePath(pts, dash, lw, color) {
-  if (!Array.isArray(pts) || pts.length < 2) return;
+  const valid = finitePts(pts);
+  if (valid.length < 2) return;
   ctx.save();
   ctx.setLineDash(dash); ctx.lineWidth = lw; ctx.strokeStyle = color;
-  tracePathPts(pts, p => worldToCanvas(p[0], p[1]), false);
+  tracePathPts(valid, p => worldToCanvas(p[0], p[1]), false);
   ctx.stroke();
   ctx.restore();
 }
 function drawActualSeg(a, b) {
+  if (!isFinitePair(a) || !isFinitePair(b)) return;
   const [x1, y1] = worldToCanvas(a[0], a[1]), [x2, y2] = worldToCanvas(b[0], b[1]);
   const isClean = b[2] === 1 || a[2] === 1;
   ctx.setLineDash(isClean ? [] : [3, 3]);
@@ -2250,7 +2275,7 @@ function drawLiveScan(s) {
   ctx.save();
   ctx.globalAlpha = scanAge > 1.5 ? 0.4 : 1.0;
   ctx.fillStyle = '#38bdf8';
-  (st.scan || []).forEach(pt => {
+  finitePts(st.scan).forEach(pt => {
     const [sx, sy] = worldToCanvas(pt[0], pt[1]);
     ctx.fillRect(sx - 1.5, sy - 1.5, 3, 3);
   });
@@ -2333,6 +2358,7 @@ function endPinch() {
 function resetPointerState() {
   activePointers.clear();
   endPinch();
+  pinchResidualTouch = false;
   clearDragPanState();
   suppressClickOnce = false;
   suppressClickUntil = 0;
@@ -2603,7 +2629,9 @@ async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, o
   }
   syncCancelPendingFlag(res, onlyWhileActive);
   applyImmediateCalibRes(res, okMsg, onlyWhileActive);
-  if (okMsg && (!onlyWhileActive || activeCalibFlag)) setCalibStatusText(okMsg);
+  if (okMsg && !res?.status?.error && (!onlyWhileActive || activeCalibFlag)) setCalibStatusText(okMsg);
+  calibActionInFlight = false;
+  syncButtonStates();
   await refreshCalib(calibRefreshOpts(okMsg, onlyWhileActive));
 }
 async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false) {
@@ -2616,8 +2644,12 @@ async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false) {
     calibActionInFlight = false;
   }
 }
+function calibActionBlocked(btnId, onlyWhileActive) {
+  if (busyIds.has(btnId)) return true;
+  return calibActionInFlight && !onlyWhileActive;
+}
 async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive = false) {
-  if (calibActionInFlight || busyIds.has(btnId)) return;
+  if (calibActionBlocked(btnId, onlyWhileActive)) return;
   calibActionInFlight = true; clearCalibFlags(); syncButtonStates();
   try {
     await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive));

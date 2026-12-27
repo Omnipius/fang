@@ -135,7 +135,7 @@ def turret_extent_rear_m(kin: dict | None) -> float:
     """Return LDS-turret-to-rear-bumper distance (m), honoring round/partial dicts."""
     src = kin or {}
     derived = chassis_rear_radius_m(src) + laser_x_offset_m(src)
-    return _opt_float(src, "turret_to_rear_m", max(0.02, min(1.0, derived)), lo=0.02, hi=1.0)
+    return _opt_float(src, "turret_to_rear_m", max(0.05, min(1.0, derived)), lo=0.05, hi=1.0)
 
 
 def brush_geometry(kin: dict | None) -> tuple[float, float, float]:

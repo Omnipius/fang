@@ -124,7 +124,10 @@ def hash_asset_file(h, path: str) -> None:
 
 
 def _live_meta_valid(live_meta) -> bool:
-    return isinstance(live_meta, dict) and bool(live_meta.get("width")) and bool(live_meta.get("height"))
+    if not isinstance(live_meta, dict): return False
+    from zones_manager import ZonesManager
+    try: ZonesManager._keepout_meta_params(live_meta); return True
+    except (ValueError, TypeError): return False
 
 
 def pick_active_meta(mgr):

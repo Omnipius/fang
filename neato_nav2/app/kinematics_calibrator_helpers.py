@@ -308,8 +308,8 @@ def sync_round_preview_radius(cand: dict, saved: dict, draft=None) -> None:
     r = round(max(deltas) if deltas else base_r, 4)
     cand["chassis_radius_m"] = cand["d_front_x"] = cand["d_half_w"] = cand["d_rear_r"] = cand["corner_r"] = r
     lx = float(cand.get("laser_x_offset", saved.get("laser_x_offset", 0.0)))
-    cand["turret_to_front_m"] = round(max(0.02, r - lx), 4)
-    cand["turret_to_rear_m"] = round(max(0.02, r + lx), 4)
+    cand["turret_to_front_m"] = round(max(0.05, r - lx), 4)
+    cand["turret_to_rear_m"] = round(max(0.05, r + lx), 4)
 
 
 def _restore_offset_if_unset(out: dict, raw: dict, key: str, env_name: str, val: float) -> None:
@@ -343,8 +343,8 @@ def sync_derived_turret_dims(out: dict, raw=None) -> dict:
     else:
         _restore_dshape_laser_offsets(out, raw)
     lx = float(out.get("laser_x_offset", 0.0))
-    out["turret_to_front_m"] = round(max(0.02, float(out["d_front_x"]) - lx), 4)
-    out["turret_to_rear_m"] = round(max(0.02, float(out["d_rear_r"]) + lx), 4)
+    out["turret_to_front_m"] = round(max(0.05, float(out["d_front_x"]) - lx), 4)
+    out["turret_to_rear_m"] = round(max(0.05, float(out["d_rear_r"]) + lx), 4)
     return out
 
 

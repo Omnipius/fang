@@ -128,7 +128,11 @@ inline bool estimate_lds_wall_axis_rad(
   int pairs = 0;
   uint16_t min_wall_mm = (lds_min_mm > 350) ? lds_min_mm : 350;
   uint16_t max_wall_mm = (lds_max_mm < 12000) ? lds_max_mm : 12000;
-  if (max_wall_mm <= min_wall_mm) return false;
+  if (max_wall_mm <= min_wall_mm) {
+    out_conf = 0.0f;
+    out_pairs = 0;
+    return false;
+  }
   for (int deg = 0; deg <= 352; deg += 2) {
     int deg2 = deg + 6;
     if (is_pillar_blind_deg(deg) || is_pillar_blind_deg(deg + 3) || is_pillar_blind_deg(deg2)) continue;

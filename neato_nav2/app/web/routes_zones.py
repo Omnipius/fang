@@ -12,7 +12,7 @@ from kinematics_calibrator import load_kinematics
 from web.mission_runner import mission_is_busy
 from web.paths import active_paths
 from web.routes_control import run_bg
-from web.routes_map_helpers import parse_bool_fields as _parse_bool_fields
+from web.routes_map_helpers import parse_bool_fields as _parse_bool_fields, parse_bool_opt as _parse_bool_opt
 
 
 def _publish_discovery(mgr):
@@ -93,7 +93,7 @@ async def _h_brush_off_upsert(mgr, request):
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
     try:
-        z = mgr.zones_mgr.upsert_brush_off(body, update_only=bool(body.get("update_only")))
+        z = mgr.zones_mgr.upsert_brush_off(body, update_only=_parse_bool_opt(body, "update_only", False))
         _publish_discovery(mgr)
         return web.json_response({"success": True, "zone": z})
     except (ValueError, TypeError, KeyError) as exc:
@@ -134,7 +134,7 @@ async def _h_keepout_upsert(mgr, request):
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
     try:
-        z = mgr.zones_mgr.upsert_keepout(body, update_only=bool(body.get("update_only")))
+        z = mgr.zones_mgr.upsert_keepout(body, update_only=_parse_bool_opt(body, "update_only", False))
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
     sync_res = await run_bg(mgr.sync_keepout_mask)

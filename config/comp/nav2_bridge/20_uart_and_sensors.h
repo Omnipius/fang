@@ -642,6 +642,10 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   float intr_x_max = t_front + 0.08f;
   int step_hits_fit = 0;
   int step_hits_nofit = 0;
+  const float r_min_cache = lds_min_mm * 0.001f;
+  const float fb_x_min = fminf(0.05f, fmaxf(r_min_cache * 0.5f, t_front - 0.02f));
+  const float intr_x_min = fminf(0.08f, fmaxf(r_min_cache * 0.5f, t_front - 0.02f));
+  const float step_x_min = fminf(0.10f, fmaxf(r_min_cache * 0.5f, t_front - 0.01f));
   for (int deg = 0; deg < 360; deg += 2) {
     uint16_t dm = dist_mm[deg];
     if (dm < lds_min_mm || dm > lds_max_mm || is_pillar_blind_deg(deg)) continue;
@@ -654,20 +658,20 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float py = (py_raw - px_raw * u) * inv_s;
     float ry_pt = -side_s * (py + laser_y_offset);
     float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
-    if (px > 0.05f && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
+    if (px > fb_x_min && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
       if (px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = px;
       bool on_side_wall = (lds_edge_fit_valid && wall_sensor_side != 0 && ry_pt > 0.05f &&
                            (ry_pt >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.025f));
       if (!on_side_wall && px < lds_scan_front_box_fit) lds_scan_front_box_fit = px;
     }
-    if (wall_sensor_side != 0 && px >= 0.08f && px <= intr_x_max &&
+    if (wall_sensor_side != 0 && px >= intr_x_min && px <= intr_x_max &&
         ry_pt >= (d_half_w - 0.045f) && ry_pt <= (d_half_w - 0.002f)) {
       if (ry_pt <= (d_half_w - 0.004f)) lds_scan_fr_intrude_nofit++;
       if (lds_edge_fit_valid && ry_pt < (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.022f) {
         lds_scan_fr_intrude_fit++;
       }
     }
-    if (wall_sensor_side != 0 && px >= 0.10f && px <= step_x_max &&
+    if (wall_sensor_side != 0 && px >= step_x_min && px <= step_x_max &&
         ry_pt >= (d_half_w - 0.065f) && ry_pt <= (d_half_w + 0.012f)) {
       if (!lds_scan_fr_step_nofit && px <= close_x_max && ry_pt <= (d_half_w - 0.004f)) {
         step_hits_nofit++;
@@ -702,6 +706,8 @@ inline void ingest_lds_scan_360(
 
   bool first = true;
   float mf = 9.9f, ml = 9.9f, mr = 9.9f, mrear = 9.9f;
+  float ml_lat = 9.9f, mr_lat = 9.9f;
+  const float lat_x_max = d_front_x + 0.25f;
   for (int i = 0; i < 72; ++i) lds_ring[i] = 9.9f;
   for (int deg = 0; deg < 360; ++deg) {
     if (is_pillar_blind_deg(deg)) { lds_dist_mm[deg] = 0; continue; }
@@ -721,6 +727,12 @@ inline void ingest_lds_scan_360(
       if (deg >= 155 && deg <= 205) {
         if (rm < mrear) mrear = rm;
       }
+      float bx = laser_x_offset + rm * lut_cos_deg[deg];
+      if (bx >= 0.0f && bx <= lat_x_max) {
+        float by = laser_y_offset + rm * lut_sin_deg[deg];
+        if (by > 0.0f && by < ml_lat) ml_lat = by;
+        else if (by < 0.0f && (-by) < mr_lat) mr_lat = -by;
+      }
       if (emit_tcp && client_fd >= 0 && out_len > 0) {
         char pt[16];
         int plen = snprintf(pt, sizeof(pt), "%s%d:%u", first ? "" : ",", deg, (unsigned) dist);
@@ -736,6 +748,8 @@ inline void ingest_lds_scan_360(
   lds_left_m = ml;
   lds_right_m = mr;
   lds_rear_m = mrear;
+  lds_left_lat_m = ml_lat;
+  lds_right_lat_m = mr_lat;
   float r_min_m = lds_min_mm * 0.001f;
   float r_ring_max = lds_ring_max_m();
   for (int b = 0; b < 72; ++b) {
@@ -803,6 +817,9 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
       lds_ring_py[i] = 0.0f;
     }
     memset(lds_dist_mm, 0, sizeof(lds_dist_mm));
+    lds_front_m = lds_left_m = lds_right_m = lds_rear_m = 9.9f;
+    lds_left_lat_m = lds_right_lat_m = 9.9f;
+    if (!lds_tap_active) last_lds_ms = 0;
     clear_lds_scan_cache();
     if (auto_mode && (wheels_moving || ctrl_mode == MODE_PATH ||
                       ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE)) {

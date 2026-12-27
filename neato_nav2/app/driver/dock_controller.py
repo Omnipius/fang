@@ -192,16 +192,21 @@ class DockControllerMixin:
         time.sleep(0.2)
         return self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0)), False
 
-    def _cap_pull_forward_mm(self, pull_mm: int) -> int:
-        if len(self.last_ranges) < 360:
-            return pull_mm
+    def _fwd_pull_vals(self) -> list:
         from chassis_geom import turret_extent_front_m
-        min_r = float(getattr(self, "lds_min_range_m", 0.14))
-        max_r = float(getattr(self, "lds_max_range_m", 5.0))
-        kin = getattr(self, "kinematics", None)
-        clr_m = turret_extent_front_m(kin) + 0.10
-        fwd_vals = [float(r) for r in self.last_ranges[335:] + self.last_ranges[:26] if valid_fwd_range(r, lds_min_m=min_r, lds_max_m=max_r)]
-        return min(pull_mm, int((min(fwd_vals) - clr_m) * 1000)) if fwd_vals else pull_mm
+        min_r, max_r = float(getattr(self, "lds_min_range_m", 0.14)), float(getattr(self, "lds_max_range_m", 5.0))
+        arc = self.last_ranges[335:] + self.last_ranges[:26]
+        return [float(r) for r in arc if valid_fwd_range(r, lds_min_m=min_r, lds_max_m=max_r)]
+
+    def _cap_pull_forward_mm(self, pull_mm: int) -> int:
+        if not self.last_ranges or len(self.last_ranges) < 360:
+            return 0
+        from chassis_geom import turret_extent_front_m
+        fwd_vals = self._fwd_pull_vals()
+        if not fwd_vals:
+            return 0
+        clr_m = turret_extent_front_m(getattr(self, "kinematics", None)) + 0.10
+        return max(0, min(pull_mm, int((min(fwd_vals) - clr_m) * 1000)))
 
     @staticmethod
     def _dock_need_dist(m: dict, y_err, t_rear: float = 0.09) -> float:

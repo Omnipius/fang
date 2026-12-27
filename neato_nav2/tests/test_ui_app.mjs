@@ -2250,8 +2250,10 @@ test('Wave AC review v26: calibPollErrShown precedence, unified zone lock/epoch/
   getEl('calib_modal').open = true;
   // 1. Explicit preserveStatus keeps 409 error and okMsg even when calibPollErrShown is true; c.error wins over cancel recovery
   vm.runInContext('calibPollErrShown = true;', sandbox);
+  sandbox.setCalibStatusText('ERROR: 409 conflict', true);
   sandbox.renderCalibData({ active: true, draft: {}, message: 'Server', progress: 1, total_steps: 4 }, { preserveStatus: true });
   assert.equal(vm.runInContext('calibPollErrShown', sandbox), false);
+  assert.equal(getEl('calib_status').innerText, 'ERROR: 409 conflict');
   vm.runInContext('calibPollErrShown = true; calibCancelPending = true;', sandbox);
   sandbox.renderCalibData({ active: true, draft: {}, error: 'Sensor timeout', message: 'Failed' });
   assert.match(getEl('calib_status').innerText, /Sensor timeout/);
@@ -2292,4 +2294,54 @@ test('Wave AC review v26: calibPollErrShown precedence, unified zone lock/epoch/
   await getEl('cv')._emit('touchend', { touches: [] });
   assert.equal(vm.runInContext('pinchResidualTouch', sandbox), false);
   assert.ok(vm.runInContext('suppressClickUntil', sandbox) > Date.now());
+});
+
+test('Wave AD review v27: loadMeta strictness, malformed zones normalization, cancel bypass, resetPointerState, and render guards', async () => {
+  let metaResp = { width: 10, height: 10, resolution: true, origin: [0, 0] };
+  let cancelCalled = false;
+  let zonesResp = { cleaning_zones: [null, { id: 'r1', name: 'R1', polygon: [[0, 0], [2, 0], [2, 2]] }], keepout_zones: null, brush_off_zones: 'bad', room_dividers: [null] };
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/meta') return { ok: true, status: 200, json: async () => metaResp };
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => zonesResp };
+    if (url === 'api/calibration/cancel') { cancelCalled = true; return { ok: true, status: 200, json: async () => ({ success: true, active: false, status: { active: false, error: 'Abort err' } }) }; }
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => ({ active: false, draft: {}, error: 'Abort err' }) };
+    return { ok: true, status: 200, json: async () => ({ status: {}, mission: {} }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. loadMeta rejects boolean resolution via isValidMeta
+  await assert.rejects(() => sandbox.loadMeta(), /Invalid map metadata/);
+  // 2. refreshZones normalizes non-list and null zone entries safely
+  await sandbox.refreshZones();
+  assert.equal(vm.runInContext('zones.cleaning_zones.length', sandbox), 1);
+  assert.equal(vm.runInContext('zones.keepout_zones.length', sandbox), 0);
+  assert.equal(vm.runInContext('zones.brush_off_zones.length', sandbox), 0);
+  assert.equal(vm.runInContext('zones.room_dividers.length', sandbox), 0);
+  assert.equal(sandbox.findPolyZoneAt([null, { id: 'k', polygon: [[0, 0], [1, 0], [1, 1]] }], 0.2, 0.2).id, 'k');
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] };', sandbox);
+  assert.equal(sandbox.findDividerAtWorld(0, 0), null);
+  vm.runInContext('highlightedItem = { kind: "keepout", id: "missing" };', sandbox);
+  sandbox.pruneHighlight();
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+  // 3. cancelCalib bypasses calibActionInFlight and does not overwrite res.status.error
+  getEl('calib_modal').open = true;
+  vm.runInContext('calibActionInFlight = true; activeCalibFlag = true;', sandbox);
+  await sandbox.cancelCalib();
+  assert.equal(cancelCalled, true);
+  assert.match(getEl('calib_status').innerText, /Abort err/);
+  // 4. resetPointerState clears pinchResidualTouch
+  vm.runInContext('pinchResidualTouch = true;', sandbox);
+  sandbox.resetPointerState();
+  assert.equal(vm.runInContext('pinchResidualTouch', sandbox), false);
+  // 5. withZoneOp gives feedback when locked; post-request floor switch skips clearPlanOverlays
+  vm.runInContext('zoneOpsInFlight.add("zone:keepout:k9");', sandbox);
+  await sandbox.withZoneOp('zone:keepout:k9', async () => {});
+  assert.match(getEl('foot').innerText, /already in progress/);
+  // 6. eventWorldXY and non-zone renderers handle malformed inputs
+  getEl('cv').getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+  assert.deepEqual(Array.from(sandbox.eventWorldXY({ clientX: 5, clientY: 5 })), [0, 0]);
+  vm.runInContext('st.scan = [null, [1, 2]];', sandbox);
+  sandbox.drawOnePreviewSeg([null, [1, 2]], {}, false);
+  sandbox.drawStrokePath([null, [1, 2]], [], 1, '#fff');
+  sandbox.drawActualSeg(null, [1, 2]);
+  sandbox.drawLiveScan({});
 });

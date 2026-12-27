@@ -210,18 +210,19 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (!tap_healthy && !tap_grace) {
     bool suppress_lds = (ctrl_mode == MODE_DOCK_BACK) || (ctrl_mode == MODE_ROTATE) || (ctrl_mode == MODE_MOVE && move_dir >= 0.0f);
     float d_goal_cur = 9.9f;
+    const float t_front = turret_to_front_m();
     if (ctrl_mode == MODE_PATH && path_len > 0) {
       float mx = 0.0f, my = 0.0f, mth = 0.0f;
       get_map_pose(mx, my, mth);
       d_goal_cur = hypotf(path[path_len - 1].x - mx, path[path_len - 1].y - my);
       bool actively_turning = rotating_in_place || (fabsf(w_cmd) > 0.10f) || (fabsf(vth) > 0.14f);
-      bool near_stop = (d_goal_cur < 0.35f) || (last_lds_ms > 0 && (now_ms - last_lds_ms < 4000) && lds_front_m < 0.48f);
+      bool near_stop = (d_goal_cur < 0.35f) || (last_lds_ms > 0 && (now_ms - last_lds_ms < 4000) && lds_front_m < (t_front + 0.235f));
       bool starve_override = (last_lds_ms > 0 && (now_ms - last_lds_ms >= 4500) && !rotating_in_place && d_goal_cur > 0.25f);
       if (near_stop || (actively_turning && !starve_override)) {
         suppress_lds = true;
       }
     }
-    bool contact_zone = (lds_front_m < 0.40f || (bumper_cooldown_ms > 0 && (now_ms - bumper_cooldown_ms) < 3500));
+    bool contact_zone = (lds_front_m < (t_front + 0.155f) || (bumper_cooldown_ms > 0 && (now_ms - bumper_cooldown_ms) < 3500));
     uint32_t lds_cd = (motion_profile == PROFILE_EDGE) ? 2400 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 2200 : 2800);
     bool lds_due = (last_lds_ms == 0 && fast_cycles_since_lds >= 1) ||
                    (last_lds_ms != 0 && fast_cycles_since_lds >= 4 && (now_ms - last_lds_ms >= lds_cd));

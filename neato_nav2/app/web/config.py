@@ -21,9 +21,17 @@ from battery_cal import (  # noqa: F401
     calibrate_battery_pct,
 )
 
+def _env_port(name: str, default: int) -> int:
+    try:
+        port = int(os.environ.get(name, "").strip() or str(default))
+    except (ValueError, TypeError):
+        return default
+    return port if 1 <= port <= 65535 else default
+
+
 ROBOT_NAME = os.environ.get("NEATO_ROBOT_NAME", "Neato Nav2").strip() or "Neato Nav2"
 ROBOT_HOST = os.environ.get("NEATO_HOST", "neato-vacuum.local").strip() or "neato-vacuum.local"
-ROBOT_PORT = int(os.environ.get("NEATO_PORT", "9100") or "9100")
+ROBOT_PORT = _env_port("NEATO_PORT", 9100)
 _ACTIVE_PATHS = active_paths()
 MAP_PGM = _ACTIVE_PATHS["map_pgm"]
 MAP_RAW_PGM = _ACTIVE_PATHS["map_raw_pgm"]
@@ -34,8 +42,8 @@ LIVE_ENV_DELTA = _ACTIVE_PATHS["live_env_delta"]
 MAP_YAML = _ACTIVE_PATHS["map_yaml"]
 KEEPOUT_PGM = _ACTIVE_PATHS["keepout_pgm"]
 KEEPOUT_YAML = _ACTIVE_PATHS["keepout_yaml"]
-DRIVER_PORT = int(os.environ.get("NEATO_DRIVER_PORT", "8098") or "8098")
-WEB_PORT = int(os.environ.get("NEATO_WEB_PORT", "8099") or "8099")
+DRIVER_PORT = _env_port("NEATO_DRIVER_PORT", 8098)
+WEB_PORT = _env_port("NEATO_WEB_PORT", 8099)
 DRIVER_URL = f"http://127.0.0.1:{DRIVER_PORT}"
 BRIDGE_SWITCH = os.environ.get("NEATO_BRIDGE_SWITCH", "").strip()
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "").strip()

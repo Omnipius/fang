@@ -116,9 +116,10 @@ def _add_clean_zone_button(desired: dict, prefix: str, avail: list, device: dict
     zid, zname = _zone_id_and_name(z)
     if not zid:
         return
-    cfg = _base_cfg(prefix, avail, device, f"clean_{zid}", f"Clean {zname}", "button")
+    oid = "clean_zone_all" if zid.lower() == "all" else f"clean_{zid}"
+    cfg = _base_cfg(prefix, avail, device, oid, f"Clean {zname}", "button")
     cfg.update({"command_topic": f"{prefix}/cmd/clean/{zid}", "icon": "mdi:robot-vacuum-variant"})
-    desired[f"homeassistant/button/{prefix}/clean_{zid}/config"] = cfg
+    desired[f"homeassistant/button/{prefix}/{oid}/config"] = cfg
 
 
 def _dict_list(container, key: str) -> list:
@@ -191,8 +192,8 @@ def build_discovery_map(prefix: str, robot_name: str, sw_version: str, zones: di
     _add_binary_sensors(desired, prefix, avail, device)
     _add_buttons(desired, prefix, avail, device, zones)
     _add_floor_select(desired, prefix, avail, device, floors)
-    _add_zone_switches(desired, prefix, avail, device, zones.get("keepout_zones", []), "keepout", "Keep-Out", "mdi:cancel")
-    _add_zone_switches(desired, prefix, avail, device, zones.get("brush_off_zones", []), "brush_off", "Brush-Off", "mdi:brush-off")
+    _add_zone_switches(desired, prefix, avail, device, _dict_list(zones, "keepout_zones"), "keepout", "Keep-Out", "mdi:cancel")
+    _add_zone_switches(desired, prefix, avail, device, _dict_list(zones, "brush_off_zones"), "brush_off", "Brush-Off", "mdi:brush-off")
     return desired
 
 

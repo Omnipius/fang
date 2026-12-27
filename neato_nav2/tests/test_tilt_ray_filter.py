@@ -222,6 +222,7 @@ class TestTiltRayFilterAndMapLayers(unittest.TestCase):
 
         # Pull-forward threshold scales with |y_err|
         stepped = []
+        drv.last_ranges = [2.0] * 360
         drv._dock_step_and_remeasure = lambda cmd, _ev, _t: (stepped.append(cmd), ({"d_back": 0.55}, False))[1]
         drv._dock_pull_forward_if_tight({"d_back": 0.34}, y_err=0.13)
         self.assertTrue(stepped and stepped[0].startswith("#MOVE "))

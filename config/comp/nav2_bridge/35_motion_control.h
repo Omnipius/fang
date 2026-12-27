@@ -514,17 +514,15 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
               float cap = clampf(0.06f + 0.65f * (eff_front - front_stop), 0.06f, prof_max_v);
               if (v_t > cap) v_t = cap;
             }
-            if (clean_prof && eff_front < 0.54f) {
+            if (clean_prof && eff_front < fmaxf(0.54f, t_front + 0.295f)) {
               if (v_t > 0.11f) v_t = 0.11f;
             }
             if (!clean_prof) {
               const float nudge_near = d_half_w + 0.072f;
               const float nudge_far = d_half_w + 0.152f;
-              const float left_c = lds_left_m + laser_y_offset;
-              const float right_c = lds_right_m - laser_y_offset;
-              if (left_c < nudge_near && right_c > nudge_far) {
+              if (lds_left_lat_m < nudge_near && lds_right_lat_m > nudge_far) {
                 w_t = clampf(w_t - 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
-              } else if (right_c < nudge_near && left_c > nudge_far) {
+              } else if (lds_right_lat_m < nudge_near && lds_left_lat_m > nudge_far) {
                 w_t = clampf(w_t + 0.16f, -max_ang_vel_cfg, max_ang_vel_cfg);
               }
             }

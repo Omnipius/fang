@@ -341,6 +341,8 @@ inline bool drop_clear_is_fwd = true;
 inline float lds_front_m = 9.9f;
 inline float lds_left_m = 9.9f;
 inline float lds_right_m = 9.9f;
+inline float lds_left_lat_m = 9.9f;
+inline float lds_right_lat_m = 9.9f;
 inline float lds_rear_m = 9.9f;
 inline float lds_ring[72];
 inline float lds_ring_px[72] = {};

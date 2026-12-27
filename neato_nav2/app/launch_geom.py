@@ -88,7 +88,7 @@ def _is_top_level_key_line(ln: str) -> bool:
     return bool(ln.strip()) and not ln[0].isspace() and not ln.lstrip().startswith("#")
 
 
-_CRLF_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+_CRLF_SPLIT_RE = re.compile(r"\r\n|\n|\r|\u2028|\u2029")
 _UNICODE_LINE_SEPS = ("\u2028", "\u2029", "\x85", "\x0b", "\x0c")
 
 
@@ -105,7 +105,7 @@ def _split_crlf_keepends(text: str) -> list:
 def _split_line_eol(raw: str) -> tuple:
     if raw.endswith("\r\n"):
         return raw[:-2], "\r\n"
-    if raw.endswith(("\n", "\r")):
+    if raw.endswith(("\n", "\r", "\u2028", "\u2029")):
         return raw[:-1], raw[-1]
     return raw, ""
 

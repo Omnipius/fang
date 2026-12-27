@@ -41,9 +41,10 @@ class TestWaveACFirmwareAndYaml(unittest.TestCase):
         self.assertIn("#include <cmath>", _rd("00_header_and_types.h"))
         h10 = _rd("10_lds_tap_and_transport.h")
         self.assertIn("d_rear_r + laser_x_offset", h10)
-        self.assertIn("if (max_wall_mm <= min_wall_mm) return false;", h10)
+        self.assertIn("if (max_wall_mm <= min_wall_mm)", h10)
+        self.assertIn("return false;", h10)
         self.assertIn("-(d_rear_r + 0.09f) - laser_x_offset", _rd("20_uart_and_sensors.h"))
-        self.assertIn("lds_left_m + laser_y_offset", _rd("35_motion_control.h"))
+        self.assertIn("lds_left_lat_m", _rd("35_motion_control.h"))
         self.assertIn("if (lds_max_mm <= lds_min_mm)", _rd("40_tcp_protocol.h"))
 
     def test_yaml_no_esc_carry_unicode_split_and_short_lds_bounds(self):

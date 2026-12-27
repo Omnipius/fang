@@ -13,6 +13,7 @@ import threading
 import numpy as np
 from PIL import Image, ImageDraw
 
+from zones_meta_helpers import keepout_meta_params, keepout_origin, poly_centroid, valid_centroid_pt
 from room_partition import ROOM_PALETTE, migrate_legacy_dividers, partition_rooms_data, snap_divider_endpoints_to_walls
 from web.paths import active_paths
 
@@ -36,6 +37,8 @@ def _parse_enabled(val, default: bool) -> bool:
 
 def _slugify(name: str, fallback: str = "zone") -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", (name or "").strip().lower()).strip("_")
+    if slug == "all":
+        return f"{fallback}_all"
     return slug or fallback
 
 
@@ -100,6 +103,21 @@ class ZonesManager:
             "room_labels": [],
         }
 
+    def _ensure_list_field(self, key: str) -> list:
+        val = self.data.get(key)
+        if not isinstance(val, list):
+            self.data[key] = []
+        return self.data[key]
+
+    @staticmethod
+    def _normalize_loaded_lists(loaded: dict) -> dict:
+        for key in ("cleaning_zones", "keepout_zones", "brush_off_zones", "room_labels"):
+            if not isinstance(loaded.get(key), list):
+                loaded[key] = []
+        if "room_dividers" in loaded and not isinstance(loaded.get("room_dividers"), list):
+            loaded["room_dividers"] = []
+        return loaded
+
     def _try_load_existing(self):
         try:
             with open(self.path, "r", encoding="utf-8") as f:
@@ -108,12 +126,8 @@ class ZonesManager:
             return None
         if not isinstance(loaded, dict):
             return None
-        loaded.setdefault("cleaning_zones", copy.deepcopy(DEFAULT_CLEANING_ZONES))
-        loaded.setdefault("keepout_zones", [])
-        loaded.setdefault("brush_off_zones", [])
         # Leave absent room_dividers unset until recompute_rooms runs legacy migration
-        loaded.setdefault("room_labels", [])
-        return loaded
+        return self._normalize_loaded_lists(loaded)
 
     def _load_or_init(self) -> dict:
         with self.lock:
@@ -187,7 +201,7 @@ class ZonesManager:
 
     def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict, update_only: bool = False) -> dict:
         with self.lock:
-            existing = self.data.setdefault(key, [])
+            existing = self._ensure_list_field(key)
             raw_id, entry = self._build_poly_zone_entry(default_name, slug_fb, zone, existing)
             replaced = self._replace_zone_by_id(existing, entry["id"], entry) if raw_id else None
             if replaced is not None:
@@ -199,7 +213,7 @@ class ZonesManager:
             return copy.deepcopy(entry)
 
     def _toggle_poly_locked(self, key: str, zone_id: str, enabled):
-        z = self._find_by_id(self.data.setdefault(key, []), zone_id)
+        z = self._find_by_id(self._ensure_list_field(key), zone_id)
         if z is None:
             return None
         z["enabled"] = (not z.get("enabled", True)) if enabled is None else _parse_enabled(enabled, bool(z.get("enabled", True)))
@@ -215,7 +229,7 @@ class ZonesManager:
 
     def _delete_poly_zone(self, key: str, zone_id: str) -> bool:
         with self.lock:
-            existing = self.data.setdefault(key, [])
+            existing = self._ensure_list_field(key)
             before = len(existing)
             self.data[key] = [z for z in existing if not isinstance(z, dict) or z.get("id") != zone_id]
             if len(self.data[key]) == before:
@@ -256,7 +270,7 @@ class ZonesManager:
 
     def upsert_cleaning_zone(self, zone: dict) -> dict:
         with self.lock:
-            existing = self.data["cleaning_zones"]
+            existing = self._ensure_list_field("cleaning_zones")
             entry = self._new_cleaning_zone_entry(zone, existing)
             replaced = self._replace_cleaning_zone_locked(existing, entry["id"], entry)
             if replaced is not None:
@@ -267,8 +281,9 @@ class ZonesManager:
 
     def delete_cleaning_zone(self, zone_id: str) -> bool:
         with self.lock:
-            before = len(self.data["cleaning_zones"])
-            self.data["cleaning_zones"] = [z for z in self.data["cleaning_zones"] if not isinstance(z, dict) or z.get("id") != zone_id]
+            existing = self._ensure_list_field("cleaning_zones")
+            before = len(existing)
+            self.data["cleaning_zones"] = [z for z in existing if not isinstance(z, dict) or z.get("id") != zone_id]
             if len(self.data["cleaning_zones"]) == before:
                 return False
             self._save_locked()
@@ -305,7 +320,7 @@ class ZonesManager:
     def add_divider(self, points: list, meta: dict, map_pgm: str = None) -> dict:
         pts, mp = self._clean_divider_points(points), self._default_map_pgm(map_pgm)
         with self.lock:
-            divs = self.data.setdefault("room_dividers", [])
+            divs = self._ensure_list_field("room_dividers")
             pts = snap_divider_endpoints_to_walls(pts, divs, meta, mp)
             did = self._unique_id("div", {d.get("id") for d in divs if isinstance(d, dict) and d.get("id")})
             created = {"id": did, "points": pts}
@@ -317,7 +332,7 @@ class ZonesManager:
     def delete_divider(self, div_id: str, meta: dict, map_pgm: str = None) -> tuple:
         mp = self._default_map_pgm(map_pgm)
         with self.lock:
-            divs = self.data.setdefault("room_dividers", [])
+            divs = self._ensure_list_field("room_dividers")
             before = len(divs)
             self.data["room_dividers"] = [d for d in divs if not isinstance(d, dict) or d.get("id") != div_id]
             if len(self.data["room_dividers"]) == before:
@@ -346,10 +361,8 @@ class ZonesManager:
     def _find_by_id(entries: list, item_id: str):
         return next((entry for entry in entries if isinstance(entry, dict) and entry.get("id") == item_id), None)
 
-    @staticmethod
-    def _poly_centroid(poly: list) -> list:
-        n = len(poly)
-        return [round(sum(p[0] for p in poly) / n, 3), round(sum(p[1] for p in poly) / n, 3)]
+    _valid_centroid_pt = staticmethod(valid_centroid_pt)
+    _poly_centroid = staticmethod(poly_centroid)
 
     @classmethod
     def _default_room_anchor(cls, target: dict) -> list:
@@ -359,7 +372,7 @@ class ZonesManager:
         return cls._poly_centroid(poly) if poly else [0.0, 0.0]
 
     def _sync_renamed_label(self, room_id: str, new_id: str, clean_name: str, color: str, target: dict):
-        labels = self.data.setdefault("room_labels", [])
+        labels = self._ensure_list_field("room_labels")
         lbl = self._find_by_id(labels, room_id)
         if lbl is not None:
             self._apply_rename_entry(lbl, new_id, clean_name, color)
@@ -371,7 +384,7 @@ class ZonesManager:
         })
 
     def _rename_room_locked(self, room_id: str, clean_name: str, color: str) -> dict:
-        zones_list = self.data.get("cleaning_zones") or []
+        zones_list = self._ensure_list_field("cleaning_zones")
         target = self._find_by_id(zones_list, room_id)
         if target is None:
             raise KeyError(f"Room '{room_id}' not found")
@@ -420,22 +433,8 @@ class ZonesManager:
         ap = active_paths()
         return pgm_path or ap["keepout_pgm"], yaml_path or ap["keepout_yaml"]
 
-    @staticmethod
-    def _keepout_origin(meta: dict) -> tuple:
-        orig = meta.get("origin")
-        if not isinstance(orig, (list, tuple)) or len(orig) < 2:
-            raise ValueError("Invalid map origin for keepout mask")
-        ox, oy = float(orig[0]), float(orig[1])
-        if not (math.isfinite(ox) and math.isfinite(oy)):
-            raise ValueError("Map origin must be finite")
-        return ox, oy
-
-    @classmethod
-    def _keepout_meta_params(cls, meta: dict) -> tuple:
-        w, h, res = int(meta["width"]), int(meta["height"]), float(meta["resolution"])
-        if w <= 0 or h <= 0 or not (math.isfinite(res) and res > 0.0):
-            raise ValueError(f"Invalid map metadata for keepout mask: {w}x{h} res={res!r}")
-        return (w, h, res, *cls._keepout_origin(meta))
+    _keepout_origin = staticmethod(keepout_origin)
+    _keepout_meta_params = staticmethod(keepout_meta_params)
 
     def compile_keepout_mask(self, meta: dict, pgm_path: str = None, yaml_path: str = None) -> dict:
         """Rasterize enabled keep-out polygons into a trinary Nav2 KeepoutFilter PGM/YAML."""

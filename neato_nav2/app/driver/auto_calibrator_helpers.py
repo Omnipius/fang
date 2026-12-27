@@ -279,12 +279,16 @@ def find_wall_for_lds(ranges: list, lds_bounds: tuple, find_fn):
     return find_fn(ranges, min_dist_m=min_d, max_dist_m=max_d)
 
 
+def _side_ir_ext_m(cand: dict, hw: float, ws: str, ly: float) -> float:
+    return max(0.08, hw + (-1.0 if ws == "left" else 1.0) * ly)
+
+
 def apply_side_ir_if_ready(driver, d_side_m, ir_mm: float, b: dict, cand: dict, r_lo: float, r_hi: float, analyze_fn, fit_fn, pts_fn, log_fn) -> None:
     from chassis_geom import chassis_half_w_m, laser_y_offset_m, normalize_wall_sensor
-    hw, ws = chassis_half_w_m(cand), normalize_wall_sensor(cand)
-    d_chk = None if d_side_m is None else (float(d_side_m) + (1.0 if ws == "left" else -1.0) * laser_y_offset_m(cand))
+    hw, ws, ly = chassis_half_w_m(cand), normalize_wall_sensor(cand), laser_y_offset_m(cand)
+    d_chk = None if d_side_m is None else (float(d_side_m) + (1.0 if ws == "left" else -1.0) * ly)
     if right_ir_in_range(d_chk, ir_mm, d_half_w=hw):
-        lo_mm, hi_mm = wall_mm_bounds(r_lo, r_hi, 600.0, hw)
+        lo_mm, hi_mm = wall_mm_bounds(r_lo, r_hi, 600.0, _side_ir_ext_m(cand, hw, ws, ly))
         apply_right_wall_ir(driver, d_side_m, ir_mm, b, cand, lambda s, scan_pts=None, wall_sensor="right", laser_y_offset_mm=0.0: analyze_fn(s, scan_pts=scan_pts, wall_sensor=wall_sensor, min_mm=lo_mm, max_mm=hi_mm, laser_y_offset_mm=laser_y_offset_mm), fit_fn, lambda r: pts_fn(r, r_lo, r_hi), log_fn)
 
 

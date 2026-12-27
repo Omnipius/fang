@@ -82,9 +82,21 @@ def div_step_free(main_free: np.ndarray, rr: int, cc: int, h: int, w: int) -> bo
     return 0 <= rr < h and 0 <= cc < w and bool(main_free[rr, cc])
 
 
+def _is_finite_xy(pt) -> bool:
+    from zones_meta_helpers import valid_centroid_pt
+    return valid_centroid_pt(pt) is not None
+
+
+def _valid_pts_list(obj, key: str, min_len: int) -> list:
+    raw = obj.get(key) if isinstance(obj, dict) else None
+    if not isinstance(raw, list):
+        return []
+    valid = list(filter(_is_finite_xy, raw))
+    return valid if len(valid) >= min_len else []
+
+
 def _divider_pts_if_valid(d) -> list:
-    pts = d.get("points") if isinstance(d, dict) else None
-    return pts if isinstance(pts, list) and len(pts) >= 2 else []
+    return _valid_pts_list(d, "points", 2)
 
 
 def base_mask_for_divider(d: dict, h: int, w: int, ox: float, oy: float, res: float, div_w: int, w2rc_fn, draw_fn):
@@ -108,10 +120,8 @@ def raster_one_divider(idx: int, d: dict, main_free: np.ndarray, div_bases: list
 
 
 def migrate_one_zone(z: dict, labels: list, raw_segs: list, f_rs, f_cs, main_free: np.ndarray, meta: dict, slugify_fn, mk_lbl_fn, col_runs_fn) -> None:
-    if not isinstance(z, dict):
-        return
-    poly = z.get("polygon") or []
-    if len(poly) < 3:
+    poly = _valid_pts_list(z, "polygon", 3)
+    if not poly:
         return
     labels.append(mk_lbl_fn(z, len(labels), f_rs, f_cs, main_free, meta, slugify_fn))
     raw_segs.extend(col_runs_fn(poly, main_free, meta))

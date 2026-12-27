@@ -287,10 +287,9 @@ def _build_room_objects(label_grid: np.ndarray, large_count: int, meta: dict) ->
 
 
 def _label_anchor_eligible(li: int, lbl: dict, used_idx: set):
-    anc = lbl.get("anchor")
-    if li in used_idx or not anc or len(anc) < 2:
-        return None
-    return anc
+    from room_partition_helpers import _is_finite_xy
+    anc = lbl.get("anchor") if isinstance(lbl, dict) else None
+    return anc if (li not in used_idx and _is_finite_xy(anc)) else None
 
 
 def _anchor_in_mask(anc, mask: np.ndarray, h: int, w: int, ox: float, oy: float, res: float) -> bool:
@@ -307,7 +306,7 @@ _AUTO_ROOM_NAME_RE = re.compile(r"^(?:Room \d+|Whole Floor)$", re.IGNORECASE)
 
 
 def _is_custom_room_name(lbl: dict) -> bool:
-    name = str(lbl.get("name") or "").strip()
+    name = str(lbl.get("name") or "").strip() if isinstance(lbl, dict) else ""
     return bool(name) and _AUTO_ROOM_NAME_RE.match(name) is None
 
 
@@ -364,6 +363,10 @@ def _can_partition_map(meta: dict, map_pgm: str) -> bool:
     return bool(_has_valid_meta(meta) and map_pgm and os.path.exists(map_pgm))
 
 
+def _as_list(val) -> list:
+    return list(val) if isinstance(val, list) else []
+
+
 def partition_rooms_data(data: dict, meta: dict, map_pgm: str, slugify_fn, unique_id_fn) -> list:
     """Compute wall-hugging rooms from map_pgm and update data['cleaning_zones'] / ['room_labels']."""
     if not _can_partition_map(meta, map_pgm):
@@ -374,7 +377,7 @@ def partition_rooms_data(data: dict, meta: dict, map_pgm: str, slugify_fn, uniqu
     main_free = _largest_free_component(free)
     if "room_dividers" not in data:
         migrate_legacy_dividers(data, main_free, meta, slugify_fn)
-    dividers, existing_labels = list(data.setdefault("room_dividers", [])), list(data.setdefault("room_labels", []))
+    dividers, existing_labels = _as_list(data.get("room_dividers")), _as_list(data.get("room_labels"))
     part_floor = main_free & (~_rasterize_divider_mask(main_free, dividers, meta))
     label_grid, large_count = _label_and_expand_rooms(main_free, part_floor, res=float(meta["resolution"]))
     new_zones, new_labels = _build_zones_and_labels(_build_room_objects(label_grid, large_count, meta), existing_labels, dividers, meta, slugify_fn, unique_id_fn)

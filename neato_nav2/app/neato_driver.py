@@ -152,13 +152,13 @@ class NeatoDriver(
         self.suction_preset = os.environ.get("NEATO_SUCTION_PRESET", "normal").strip().lower() or "normal"
         self.side_brush_enabled = os.environ.get("NEATO_SIDE_BRUSH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
         self._init_backend_params()
-        self.dock_wall_target = float(os.environ.get("NEATO_DOCK_WALL_TARGET_M", "0.0"))
-        self.dock_wall_yaw_ref = float(os.environ.get("NEATO_DOCK_WALL_YAW_REF", "0.0"))
+        self.dock_wall_target = self._env_clamped_float("NEATO_DOCK_WALL_TARGET_M", 0.0, 0.0, 5.0)
+        self.dock_wall_yaw_ref = self._env_clamped_float("NEATO_DOCK_WALL_YAW_REF", 0.0, -3.1416, 3.1416)
         self.dock_wall_side = str(os.environ.get("NEATO_DOCK_WALL_SIDE", "")).strip().lower()
-        self.dock_rear_angle_deg = float(os.environ.get("NEATO_DOCK_REAR_ANGLE_DEG", "180.0"))
-        self.dock_staging_x = float(os.environ.get("NEATO_DOCK_STAGING_X", "0.48"))
-        self.dock_staging_y = float(os.environ.get("NEATO_DOCK_STAGING_Y", "0.0"))
-        self.dock_staging_yaw = float(os.environ.get("NEATO_DOCK_STAGING_YAW", "0.0"))
+        self.dock_rear_angle_deg = self._env_clamped_float("NEATO_DOCK_REAR_ANGLE_DEG", 180.0, -360.0, 360.0)
+        self.dock_staging_x = self._env_clamped_float("NEATO_DOCK_STAGING_X", 0.48, -10.0, 10.0)
+        self.dock_staging_y = self._env_clamped_float("NEATO_DOCK_STAGING_Y", 0.0, -10.0, 10.0)
+        self.dock_staging_yaw = self._env_clamped_float("NEATO_DOCK_STAGING_YAW", 0.0, -3.1416, 3.1416)
         self._apply_saved_dock_calibration()
 
     def _apply_saved_dock_wall_side(self, cal: dict):
@@ -336,10 +336,7 @@ class NeatoDriver(
         self._slam_odom_started = False
 
     def _init_remap_builder(self):
-        try:
-            map_res = max(0.01, min(0.05, float(os.environ.get("NEATO_MAP_RESOLUTION", "0.02"))))
-        except ValueError:
-            map_res = 0.02
+        map_res = self._env_clamped_float("NEATO_MAP_RESOLUTION", 0.02, 0.01, 0.05)
         self._remap_2cm = Remap2cmBuilder(resolution=map_res) if (self.parallel_slam or self.mode == "mapping") else None
 
     def _init_localization_state(self):
