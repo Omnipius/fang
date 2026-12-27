@@ -133,7 +133,7 @@ class LocalizationMixin:
             return
         td, cr = self._extract_scan_tilt_meta(None, None, scan_seq=scan_seq) if hasattr(self, "_extract_scan_tilt_meta") else (None, None)
         lx_off, ly_off = self._laser_offset()
-        builder.integrate_scan(smap, ranges, ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off, tilt_dropped=td, clear_reach=cr)
+        builder.integrate_scan(smap, ranges, ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off, tilt_dropped=td, clear_reach=cr, min_range=float(getattr(self, "lds_min_range_m", 0.16)), max_range=min(12.0, float(getattr(self, "lds_max_range_m", 3.80))))
 
     def _recent_bumper_mask_ok(self) -> int:
         return recent_bumper_mask_if_fresh(int(getattr(self, "_recent_bump_mask", 0) or 0), float(getattr(self, "_last_bump_ts", 0.0) or 0.0), float(getattr(self, "_last_reverse_ts", 0.0) or 0.0), time.monotonic(), float(getattr(self, "vx", 0.0)))

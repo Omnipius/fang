@@ -223,6 +223,17 @@ class StandardRos2Backend(RobotBackend):
         d._apply_telem_pose(float(pos.x), float(pos.y), quat_to_yaw(ori), float(lin.x), float(ang.z))
         d._last_telem_ts = time.monotonic()
 
+    @staticmethod
+    def _apply_battery_status(d, status: int) -> None:
+        if status in (1, 4):
+            d.ext_pwr = 1
+            d.charging_active = (status == 1)
+        elif status == 2:
+            d.ext_pwr = 0
+            d.charging_active = False
+        elif status == 3:
+            d.charging_active = False
+
     def ingest_external_battery(self, msg) -> None:
         """Populate battery telemetry from external ROS 2 sensor_msgs/BatteryState."""
         d = self.driver
@@ -233,13 +244,7 @@ class StandardRos2Backend(RobotBackend):
             d.raw_fuel_pct = round(val, 1)
             d.fuel_pct = round(val, 1)
             d.fuel_valid = True
-        status = getattr(msg, "power_supply_status", 0)
-        if status in (1, 4):
-            d.ext_pwr = 1
-            d.charging_active = (status == 1)
-        elif status in (2, 3):
-            d.ext_pwr = 0
-            d.charging_active = False
+        self._apply_battery_status(d, getattr(msg, "power_supply_status", 0))
 
     def _publish_resampled_scan(self, src_msg, ranges: list, r_min: float, r_max: float) -> None:
         pub = getattr(self.driver, "pub_scan", None)

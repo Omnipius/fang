@@ -50,8 +50,9 @@ class MappingControllerMixin:
         cal = {"dock_wall_target_m": 0.0, "dock_wall_yaw_ref_rad": 0.0, "dock_rear_angle_deg": 180.0, "dock_wall_side": "none"}
         if not ranges or len(ranges) < 360:
             return cal
-        cal["dock_rear_angle_deg"] = estimate_rear_dock_angle(ranges)
-        side = estimate_side_dock_wall(ranges)
+        lds_min_m = float(getattr(self, "lds_min_range_m", 0.16))
+        cal["dock_rear_angle_deg"] = estimate_rear_dock_angle(ranges, lds_min_m=lds_min_m)
+        side = estimate_side_dock_wall(ranges, lds_min_m=lds_min_m)
         if side is not None:
             cal["dock_wall_target_m"], cal["dock_wall_yaw_ref_rad"] = side[0], side[1]
             cal["dock_wall_side"] = side[2] if len(side) >= 3 else "right"

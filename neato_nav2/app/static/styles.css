@@ -120,13 +120,14 @@ button.warn{background:var(--warn);border-color:var(--warn-border);color:#fef3c7
 button.danger{background:var(--danger);border-color:var(--danger-border);color:#fee2e2}
 button:disabled,button.active:disabled,button.primary:disabled,button.ok:disabled,button.warn:disabled,button.danger:disabled{background:var(--btn-disabled-bg);color:var(--btn-disabled-text);border-color:var(--btn-disabled-border);cursor:not-allowed}
 button.sm{padding:4px 8px;font-size:11px}
-button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,canvas:focus-visible,.item.selectable:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,canvas:focus-visible,.item.selectable:focus-visible,.item.selectable>.row-lbl:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.item.selectable>.row-lbl{cursor:pointer;border-radius:4px;padding:2px 4px;flex:1;min-width:0}
 .safety-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:6px 8px;margin-bottom:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel-alt)}
 .menu-pop{position:relative}
 .menu-pop>summary{list-style:none;cursor:pointer;background:var(--btn-bg);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-weight:600;font-size:12px;user-select:none}
 .menu-pop>summary::-webkit-details-marker{display:none}
 .menu-pop[open]>summary{border-color:var(--accent)}
-.menu-body{position:absolute;top:calc(100% + 4px);right:0;z-index:20;display:flex;flex-direction:column;gap:5px;min-width:168px;padding:8px;border-radius:10px;background:var(--panel);border:1px solid var(--border);box-shadow:0 8px 24px rgba(0,0,0,0.35)}
+.menu-body{position:absolute;top:calc(100% + 4px);right:0;z-index:20;display:flex;flex-direction:column;gap:5px;min-width:168px;max-width:calc(100vw - 24px);padding:8px;border-radius:10px;background:var(--panel);border:1px solid var(--border);box-shadow:0 8px 24px rgba(0,0,0,0.35)}
 .menu-field{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);margin-top:2px}
 select{background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;font-size:12px}
 .zoom-group{display:inline-flex;gap:3px;align-items:center}

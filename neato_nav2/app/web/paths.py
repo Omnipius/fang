@@ -67,9 +67,9 @@ _MIRROR_SYNC_FILES = (
     "map.posegraph", "map.data",
 )
 _MIRROR_OPTIONAL_PRUNE = (
-    "map.raw.pgm", "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml",
+    "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml",
     "map_ir.pgm", "map_ir.yaml", "furniture_outlines.json",
-    "sensor_features.json", "map_aux.npz",
+    "sensor_features.json", "map_aux.npz", "map.posegraph", "map.data",
 )
 
 
@@ -80,10 +80,23 @@ def _mirror_needs_sync(maps_dir: str, mirror_dir: str) -> str:
     return new_hash
 
 
-def _prune_stale_mirror_file(mirror_dir: str, maps_dir: str, name: str) -> None:
-    dst = os.path.join(maps_dir, name)
+def _prune_stale_mirror_file(mirror_dir: str, dst_dir: str, name: str) -> None:
+    dst = os.path.join(dst_dir, name)
     if not os.path.isfile(os.path.join(mirror_dir, name)) and os.path.isfile(dst):
         os.remove(dst)
+
+
+def _sync_dock_and_raw_backup(maps_dir: str, floor_dir: str, mirror_dir: str) -> None:
+    mir_raw = os.path.join(mirror_dir, "map.raw.pgm")
+    dst_raw = os.path.join(maps_dir, "map.raw.pgm")
+    if not os.path.isfile(mir_raw):
+        _copy_if_exists(os.path.join(maps_dir, "map.pgm"), dst_raw)
+    mir_dock = os.path.join(mirror_dir, "dock_calibration.json")
+    dst_dock = os.path.join(floor_dir, "dock_calibration.json")
+    if os.path.isfile(mir_dock):
+        _copy_if_exists(mir_dock, dst_dock)
+    elif os.path.isfile(dst_dock):
+        os.remove(dst_dock)
 
 
 def sync_floor_mirror_if_changed(maps_dir: str, floor_dir: str, mirror_dir: str) -> bool:
@@ -94,7 +107,7 @@ def sync_floor_mirror_if_changed(maps_dir: str, floor_dir: str, mirror_dir: str)
         _copy_if_exists(os.path.join(mirror_dir, name), os.path.join(maps_dir, name))
     for name in _MIRROR_OPTIONAL_PRUNE:
         _prune_stale_mirror_file(mirror_dir, maps_dir, name)
-    _copy_if_exists(os.path.join(mirror_dir, "dock_calibration.json"), os.path.join(floor_dir, "dock_calibration.json"))
+    _sync_dock_and_raw_backup(maps_dir, floor_dir, mirror_dir)
     lp = os.path.join(maps_dir, "last_pose.json")
     if os.path.exists(lp):
         os.remove(lp)

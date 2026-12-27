@@ -116,7 +116,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       char *endptr = nullptr;
       float v = strtof(eq + 1, &endptr);
       if (endptr == eq + 1) break;
-      if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.18f, 0.35f);
+      if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.15f, 0.45f);
       else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.10f, 0.40f);
       else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.12f, 0.40f);
       else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.12f, 0.40f);
@@ -138,10 +138,12 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 9 && memcmp(p, "vac_rearm", 9) == 0) vac_rearm_rpm = (int) clampf(v, 0.0f, 5000.0f);
       else if (klen == 11 && memcmp(p, "brush_rearm", 11) == 0) brush_rearm_rpm = (int) clampf(v, 0.0f, 2000.0f);
       else if (klen == 8 && memcmp(p, "cliff_mm", 8) == 0) cliff_thresh_mm = clampf(v, 30.0f, 300.0f);
-      else if (klen == 5 && memcmp(p, "p0_lo", 5) == 0) pillar_blind_lo[0] = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
-      else if (klen == 5 && memcmp(p, "p0_hi", 5) == 0) pillar_blind_hi[0] = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
-      else if (klen == 5 && memcmp(p, "p1_lo", 5) == 0) pillar_blind_lo[1] = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
-      else if (klen == 5 && memcmp(p, "p1_hi", 5) == 0) pillar_blind_hi[1] = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
+      else if (klen == 5 && p[0] == 'p' && p[1] >= '0' && p[1] <= '3' && p[2] == '_') {
+        int slot = p[1] - '0';
+        int deg = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);
+        if (memcmp(p + 3, "lo", 2) == 0) pillar_blind_lo[slot] = deg;
+        else if (memcmp(p + 3, "hi", 2) == 0) pillar_blind_hi[slot] = deg;
+      }
       p = endptr;
     }
     emit_frame("#ACK GEOM2\x1A");
@@ -150,7 +152,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#GEOM ")) {
     float wb = 0.0f, dfx = 0.0f, dhw = 0.0f, drr = 0.0f, lx = 0.0f, wall0 = 0.0f;
     if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
-      wheel_base_m = clampf(wb, 0.18f, 0.35f);
+      wheel_base_m = clampf(wb, 0.15f, 0.45f);
       d_front_x = clampf(dfx, 0.10f, 0.40f);
       d_half_w = clampf(dhw, 0.12f, 0.40f);
       d_rear_r = clampf(drr, 0.12f, 0.40f);

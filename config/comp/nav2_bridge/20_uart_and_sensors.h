@@ -548,12 +548,12 @@ inline void clear_lds_scan_cache() {
 }
 
 inline bool is_pillar_blind_deg(int deg) {
-  for (int i = 0; i < 2; ++i) {
-    if (pillar_blind_lo[i] >= 0 && pillar_blind_hi[i] >= 0 &&
-        pillar_blind_hi[i] > pillar_blind_lo[i] &&
-        deg >= pillar_blind_lo[i] && deg <= pillar_blind_hi[i]) {
-      return true;
-    }
+  for (int i = 0; i < 4; ++i) {
+    int lo = pillar_blind_lo[i];
+    int hi = pillar_blind_hi[i];
+    if (lo < 0 || hi < 0) continue;
+    bool hit = (lo <= hi) ? (deg >= lo && deg <= hi) : (deg >= lo || deg <= hi);
+    if (hit) return true;
   }
   return false;
 }

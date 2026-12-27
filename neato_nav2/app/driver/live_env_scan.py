@@ -270,7 +270,7 @@ class LiveEnvScanMixin:
         return lookup_tilt_meta(getattr(self, "_scan_tilt_by_seq", None), getattr(self, "_chamfer_lock", None), scan_seq)
 
     def _project_scan_hits(self, ranges: list, rx: float, ry: float, rth: float, smap: dict, max_r: float, degs: np.ndarray):
-        return project_scan_hits(ranges, rx, ry, rth, *self._laser_offset(), smap, max_r, degs)
+        return project_scan_hits(ranges, rx, ry, rth, *self._laser_offset(), smap, max_r, degs, min_r=float(getattr(self, "lds_min_range_m", 0.16)))
 
     def _integrate_close_hits_only(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool, allow_persist: bool) -> bool:
         rs, _cs, _ss, _tx, _ty, hr, hc, inb_h = self._project_scan_hits(ranges, rx, ry, rth, smap, 1.50, np.arange(0, min(360, len(ranges))))

@@ -55,7 +55,7 @@ def _turn_bridge_switch_off(logger):
 
 def _ha_get_state(entity_id: str) -> str:
     """Query a Home Assistant entity state via Supervisor REST API."""
-    if not SUPERVISOR_TOKEN:
+    if not (SUPERVISOR_TOKEN and entity_id):
         return ""
     try:
         return str(supervisor_json("GET", f"/core/api/states/{entity_id}", SUPERVISOR_TOKEN, timeout=5.0).get("state") or "")

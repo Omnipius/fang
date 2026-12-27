@@ -69,17 +69,18 @@ def barrier_contra_release(builder, raw_bar: np.ndarray, fr_c: np.ndarray, fc_c:
     return raw_bar & (builder.barrier_contra[fr_c, fc_c] < 6)
 
 
-def carve_deskewed_pts(builder, px: float, py: float, ca: float, sa: float, tx: float, ty: float, lx_r: np.ndarray, ly_r: np.ndarray) -> None:
+def carve_deskewed_pts(builder, px: float, py: float, ca: float, sa: float, tx: float, ty: float, lx_r: np.ndarray, ly_r: np.ndarray, min_range: float = 0.16) -> None:
+    r_lo = max(0.05, float(min_range))
     wx = px + ca * lx_r - sa * ly_r
     wy = py + sa * lx_r + ca * ly_r
     dx_w, dy_w = wx - tx, wy - ty
     rs_eff = np.hypot(dx_w, dy_w).astype(np.float32)
-    good = rs_eff >= 0.14
+    good = rs_eff >= r_lo
     if not np.any(good):
         return
     rs_g = rs_eff[good]
     cs_g, ss_g = (dx_w[good] / rs_g).astype(np.float32), (dy_w[good] / rs_g).astype(np.float32)
-    builder._carve_rays(tx, ty, np.maximum(0.14, rs_g - 0.03), cs_g, ss_g)
+    builder._carve_rays(tx, ty, np.maximum(r_lo, rs_g - 0.03), cs_g, ss_g, min_range=r_lo)
     builder._apply_hits(tx, ty, rs_g, cs_g, ss_g)
 
 

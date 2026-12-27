@@ -53,13 +53,13 @@ from driver.geom_utils import wrap_angle
 
 class BumperRecoveryMixin:
     @staticmethod
-    def _min_lidar_sector(ranges: list, deg_lo: int, deg_hi: int) -> float:
-        vals = [ranges[d % 360] for d in range(deg_lo, deg_hi + 1) if math.isfinite(ranges[d % 360]) and 0.14 < ranges[d % 360] <= 5.05]
+    def _min_lidar_sector(ranges: list, deg_lo: int, deg_hi: int, lds_min_m: float = 0.14, lds_max_m: float = 5.05) -> float:
+        vals = [ranges[d % 360] for d in range(deg_lo, deg_hi + 1) if math.isfinite(ranges[d % 360]) and lds_min_m < ranges[d % 360] <= lds_max_m]
         return min(vals) if vals else 9.9
 
     @staticmethod
-    def _collect_side_pts(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, blind_sectors=None) -> list:
-        return [pt for d in deg_range if (pt := side_ray_to_pt(ranges, d, side_sign, lx_off, d_half_w, blind_sectors=blind_sectors)) is not None]
+    def _collect_side_pts(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05) -> list:
+        return [pt for d in deg_range if (pt := side_ray_to_pt(ranges, d, side_sign, lx_off, d_half_w, blind_sectors=blind_sectors, lds_min_m=lds_min_m, lds_max_m=lds_max_m)) is not None]
 
     @staticmethod
     def _has_inlier_span(inliers: list) -> bool:
@@ -86,24 +86,24 @@ class BumperRecoveryMixin:
         return cls._fit_line_slope_rms(inliers) if inliers else None
 
     @staticmethod
-    def _fit_side_wall_line(ranges: list, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, t_front: float, blind_sectors=None):
+    def _fit_side_wall_line(ranges: list, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, t_front: float, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05):
         deg_range = range(245, 336) if side_sign < 0 else range(25, 116)
-        fit = BumperRecoveryMixin._ols_side_wall(BumperRecoveryMixin._collect_side_pts(ranges, deg_range, side_sign, lx_off, d_half_w, blind_sectors=blind_sectors))
+        fit = BumperRecoveryMixin._ols_side_wall(BumperRecoveryMixin._collect_side_pts(ranges, deg_range, side_sign, lx_off, d_half_w, blind_sectors=blind_sectors, lds_min_m=lds_min_m, lds_max_m=lds_max_m))
         if fit is None:
             return False, 0.0, 9.9, False
         slope, ry0 = fit
         fit_th = math.atan(slope)
         wall_gap = max(0.0, min(ry0, ry0 + slope * d_front_x) * math.cos(fit_th) - d_half_w)
-        protrusion = BumperRecoveryMixin._has_side_protrusion(ranges, deg_range, side_sign, lx_off, d_half_w, d_front_x, ry0, slope, blind_sectors=blind_sectors)
+        protrusion = BumperRecoveryMixin._has_side_protrusion(ranges, deg_range, side_sign, lx_off, d_half_w, d_front_x, ry0, slope, blind_sectors=blind_sectors, lds_min_m=lds_min_m, lds_max_m=lds_max_m)
         return True, (fit_th if side_sign < 0 else -fit_th), wall_gap, protrusion
 
     @staticmethod
-    def _valid_side_ray(ranges: list, d: int, blind_sectors=None):
+    def _valid_side_ray(ranges: list, d: int, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05):
         from kinematics_calibrator_helpers import angle_in_blind_sectors
         if angle_in_blind_sectors(d, blind_sectors):
             return None
         r = ranges[d % 360]
-        return r if (math.isfinite(r) and 0.14 < r <= 5.05) else None
+        return r if (math.isfinite(r) and lds_min_m < r <= lds_max_m) else None
 
     @staticmethod
     def _ray_is_protrusion(r: float, d: int, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float) -> bool:
@@ -111,28 +111,29 @@ class BumperRecoveryMixin:
         return 0.08 <= px <= (d_front_x + 0.14) and (d_half_w - 0.055) <= s_py <= (d_half_w + 0.030) and s_py < (ry0 + slope * px) - 0.018
 
     @staticmethod
-    def _side_ray_protrudes(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float, blind_sectors=None) -> bool:
-        r = BumperRecoveryMixin._valid_side_ray(ranges, d, blind_sectors=blind_sectors)
+    def _side_ray_protrudes(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05) -> bool:
+        r = BumperRecoveryMixin._valid_side_ray(ranges, d, blind_sectors=blind_sectors, lds_min_m=lds_min_m, lds_max_m=lds_max_m)
         return r is not None and BumperRecoveryMixin._ray_is_protrusion(r, d, side_sign, lx_off, d_half_w, d_front_x, ry0, slope)
 
     @staticmethod
-    def _has_side_protrusion(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float, blind_sectors=None) -> bool:
-        return any(BumperRecoveryMixin._side_ray_protrudes(ranges, d, side_sign, lx_off, d_half_w, d_front_x, ry0, slope, blind_sectors=blind_sectors) for d in deg_range)
+    def _has_side_protrusion(ranges: list, deg_range, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05) -> bool:
+        return any(BumperRecoveryMixin._side_ray_protrudes(ranges, d, side_sign, lx_off, d_half_w, d_front_x, ry0, slope, blind_sectors=blind_sectors, lds_min_m=lds_min_m, lds_max_m=lds_max_m) for d in deg_range)
 
     @classmethod
-    def _bump_sector_min(cls, ranges: list, bmask: int, side_sign: int) -> float:
+    def _bump_sector_min(cls, ranges: list, bmask: int, side_sign: int, lds_min_m: float = 0.14, lds_max_m: float = 5.05) -> float:
         bounds = bump_sector_bounds(bmask, side_sign)
-        return cls._min_lidar_sector(ranges, bounds[0], bounds[1]) if bounds is not None else 9.9
+        return cls._min_lidar_sector(ranges, bounds[0], bounds[1], lds_min_m=lds_min_m, lds_max_m=lds_max_m) if bounds is not None else 9.9
 
     def _analyze_bumper_lidar(self, ranges: list, bmask: int) -> dict:
         """Validate bumper contact geometry against the live 360-deg LIDAR scan."""
         t_front, t_rear, d_half_w, d_front_x, lx_off = bumper_kin_params(self.kinematics)
-        front_min, rear_min = self._min_lidar_sector(ranges, -18, 18), self._min_lidar_sector(ranges, 155, 205)
+        r_min, r_max = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
+        front_min, rear_min = self._min_lidar_sector(ranges, -18, 18, r_min, r_max), self._min_lidar_sector(ranges, 155, 205, r_min, r_max)
         side_sign = bumper_side_sign(bmask)
-        bump_sec = self._bump_sector_min(ranges, bmask, side_sign)
+        bump_sec = self._bump_sector_min(ranges, bmask, side_sign, r_min, r_max)
         blind_sectors = self.kinematics.get("blind_sectors_deg") if isinstance(self.kinematics, dict) else None
         has_wall, wall_ang, wall_gap, protrusion = (
-            self._fit_side_wall_line(ranges, side_sign, lx_off, d_half_w, d_front_x, t_front, blind_sectors=blind_sectors)
+            self._fit_side_wall_line(ranges, side_sign, lx_off, d_half_w, d_front_x, t_front, blind_sectors=blind_sectors, lds_min_m=r_min, lds_max_m=r_max)
             if side_sign != 0 else (False, 0.0, 9.9, False)
         )
         return {

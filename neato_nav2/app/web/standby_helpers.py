@@ -46,9 +46,20 @@ def _apply_ha_opt(mgr, attr: str, val) -> None:
         setattr(mgr, attr, val)
 
 
+_HA_STANDBY_ENV_KEYS = (
+    "NEATO_HA_FUEL_ENTITY", "NEATO_ENTITY_FUEL_SENSOR",
+    "NEATO_HA_CHARGING_ENTITY", "NEATO_ENTITY_CHARGING_SENSOR",
+    "NEATO_HA_EXT_PWR_ENTITY",
+)
+
+
+def _has_ha_standby_target(bridge_switch: str) -> bool:
+    return bool(bridge_switch or any(os.environ.get(k, "").strip() for k in _HA_STANDBY_ENV_KEYS))
+
+
 def _ha_poll_ready(mgr, now: float) -> bool:
     from web.config import BRIDGE_SWITCH, SUPERVISOR_TOKEN
-    if not (SUPERVISOR_TOKEN and BRIDGE_SWITCH):
+    if not (SUPERVISOR_TOKEN and _has_ha_standby_target(BRIDGE_SWITCH)):
         return False
     prev = getattr(mgr, "_ha_standby_ts", None)
     return prev is None or (now - float(prev)) >= 60.0

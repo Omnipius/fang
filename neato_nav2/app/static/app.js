@@ -438,7 +438,7 @@ function missionActionFlags(msState) {
   };
 }
 function syncCleanButtons(f) {
-  const blocked = f.active || f.stopping || f.inMap || f.unmapped;
+  const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking;
   setBtnDisabled('btn_clean_sel', blocked || !selectedRooms.size);
   setBtnDisabled('btn_clean_all', blocked || !f.zoneCount);
   setBtnDisabled('btn_preview', f.unmapped || f.inMap);
@@ -448,11 +448,18 @@ function syncCleanButtons(f) {
   setBtnDisabled('btn_onboard_map', f.mapBlocked);
   setBtnDisabled('rooms_select_all', !f.zoneCount);
 }
+function syncStopButtonLabel(inMap) {
+  const stopBtn = document.getElementById('btn_stop_clean');
+  if (!stopBtn) return;
+  stopBtn.innerText = inMap ? 'Stop Map' : 'Stop';
+  stopBtn.title = inMap ? 'Stop active mapping run (unsaved progress may be lost)' : 'Stop active cleaning, navigation, and motors';
+}
 function syncNavControlButtons(f) {
   const pauseBtn = document.getElementById('btn_pause_resume');
   if (pauseBtn) pauseBtn.innerText = f.msState === 'paused' ? 'Resume' : 'Pause';
   const canPause = f.msState === 'running' || f.msState === 'paused';
   const canStop = f.active || f.docking || f.inMap || st.nav_state === 'navigating' || f.engaged;
+  syncStopButtonLabel(f.inMap);
   setBtnDisabled('btn_pause_resume', !canPause);
   setBtnDisabled('btn_stop_clean', !canStop);
   setBtnDisabled('btn_dock', f.inMap || f.docking || f.dockedEngaged);
@@ -544,9 +551,10 @@ function uiPrompt(msg, val) { return showUiDialog('Rename', msg, { mode: 'prompt
 
 async function loadMeta() {
   const m = await apiRequest('api/meta', null, 'GET');
-  if (!m || !m.width || !m.height || !Array.isArray(m.origin)) return;
+  if (!m || !m.width || !m.height || !Array.isArray(m.origin)) throw new Error('Invalid map metadata');
   meta = m;
   metaLoaded = true;
+  if (m.wall_sensor) calibWallSensor = String(m.wall_sensor).toLowerCase();
   S = computeScale(meta);
   syncCanvasDimensions();
   recomputeZoomLayout(true);
@@ -558,12 +566,18 @@ function scheduleNextPoll() {
   const active = !!(st.status?.engaged || st.stack_mode === 'mapping' || st.stack_mode === 'remap' || st.mission?.state === 'running');
   pollTimer = setTimeout(poll, active ? 750 : 2500);
 }
+function closeOneMenu(id) {
+  const el = document.getElementById(id);
+  if (!el?.open) return false;
+  const hadFocus = el.contains?.(document.activeElement);
+  el.open = false;
+  if (hadFocus) el.querySelector?.('summary')?.focus?.();
+  return true;
+}
 function closeMenus(exceptId = '') {
   let closed = false;
   ['menu_mapping', 'menu_robot'].forEach((id) => {
-    if (id === exceptId) return;
-    const el = document.getElementById(id);
-    if (el?.open) { el.open = false; closed = true; }
+    if (id !== exceptId && closeOneMenu(id)) closed = true;
   });
   return closed;
 }
@@ -575,7 +589,7 @@ function makeFloorOption(fl, activeId) {
   return opt;
 }
 function isMissingFloorsErr(e) {
-  return e?.status === 404 || String(e?.message || '').includes('404');
+  return e?.status === 404;
 }
 async function loadFloors() {
   const sel = document.getElementById('floor_select');
@@ -587,14 +601,18 @@ async function loadFloors() {
     appendChildren(sel, floors.map((fl) => makeFloorOption(fl, activeId)));
     floorsLoaded = true;
   } catch (e) {
-    if (isMissingFloorsErr(e)) floorsLoaded = true;
+    if (isMissingFloorsErr(e)) { floorsLoaded = true; return; }
+    startupLoadError = `Startup load error: ${e.message || e}`;
+    setApiBanner(startupLoadError);
   }
 }
 function resetFloorUiState() {
   accumulatedPath = [];
   lastRunId = -1; lastPathRev = -1;
-  preview = null; simPath = null; selectedRooms.clear();
+  preview = null; simPath = null; manualPreview = false; selectedRooms.clear();
   highlightedItem = null;
+  polyPts = []; hoverWorld = null; dragVertexIdx = -1;
+  if (mode !== 'select') setMode('select');
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
   lastCleanedVer = -1; cleanedImg = new Image();
   clearPreviewStats();
@@ -723,7 +741,7 @@ function applyPathDelta(m, resetDue) {
   }
   if (m.actual_path_offset === 0) accumulatedPath = m.actual_path.slice();
   else if (m.actual_path_offset === accumulatedPath.length) appendPathPoints(m.actual_path);
-  else accumulatedPath = m.actual_path.slice();
+  else { accumulatedPath = []; return true; }
   m.actual_path = accumulatedPath;
   return false;
 }
@@ -876,6 +894,7 @@ async function pauseOrResumeClean() {
 }
 async function stopClean() {
   const inMap = isMappingStackMode(st.stack_mode);
+  if (inMap && !(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
   setFoot(inMap ? 'Stopping mapping run...' : 'Stopping cleaning mission...');
   await withBusy('btn_stop_clean', () => callApi(inMap ? 'api/mapping/stop' : 'api/stop', {}));
 }
@@ -1303,15 +1322,20 @@ function onSelectableKeydown(ev, kind, id) {
     toggleHighlight(kind, id);
   }
 }
-function bindSelectableRow(d, kind, id) {
+function bindSelectableLabel(lbl, kind, id, text) {
   const hl = isHighlighted(kind, id);
-  d.className = hl ? 'item selectable highlighted' : 'item selectable';
-  d.setAttribute('role', 'button');
-  d.setAttribute('tabindex', '0');
-  d.setAttribute('aria-pressed', String(hl));
-  d.setAttribute('data-focus-key', `${kind}:${id}`);
+  lbl.className = 'row-lbl';
+  lbl.textContent = text;
+  lbl.setAttribute('role', 'button');
+  lbl.setAttribute('tabindex', '0');
+  lbl.setAttribute('aria-pressed', String(hl));
+  lbl.setAttribute('data-focus-key', `${kind}:${id}`);
+  lbl.onclick = (ev) => { ev?.stopPropagation?.(); toggleHighlight(kind, id); };
+  lbl.onkeydown = (ev) => onSelectableKeydown(ev, kind, id);
+}
+function bindSelectableRow(d, kind, id) {
+  d.className = isHighlighted(kind, id) ? 'item selectable highlighted' : 'item selectable';
   d.onclick = (ev) => { if (!isButtonClickTarget(ev?.target)) toggleHighlight(kind, id); };
-  d.onkeydown = (ev) => onSelectableKeydown(ev, kind, id);
 }
 function makeRoomRow(z, color) {
   const d = document.createElement('div'); d.className = selectedRooms.has(z.id) ? 'item selected' : 'item';
@@ -1332,8 +1356,8 @@ function makeRoomRow(z, color) {
 function makeDividerRow(dv, idx) {
   const d = document.createElement('div');
   bindSelectableRow(d, 'divider', dv.id);
-  const sp = document.createElement('span'); sp.style.flex = '1';
-  sp.textContent = dividerLabel(dv, idx);
+  const sp = document.createElement('span');
+  bindSelectableLabel(sp, 'divider', dv.id, dividerLabel(dv, idx));
   const btn = document.createElement('button'); btn.className = 'danger sm'; btn.textContent = 'X';
   btn.setAttribute('aria-label', `Delete divider ${sp.textContent}`);
   btn.setAttribute('data-focus-key', `divider:${dv.id}:del`);
@@ -1352,7 +1376,8 @@ function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   const d = document.createElement('div');
   bindSelectableRow(d, kind, item.id);
   const on = item.enabled !== false, label = item.name || fallbackName;
-  const nm = document.createElement('span'); nm.style.flex = '1'; nm.textContent = label;
+  const nm = document.createElement('span');
+  bindSelectableLabel(nm, kind, item.id, label);
   const rbtn = document.createElement('button'); rbtn.className = 'sm'; rbtn.textContent = 'Rename';
   rbtn.setAttribute('aria-label', `Rename ${label}`);
   rbtn.setAttribute('data-focus-key', `${kind}:${item.id}:rename`);
@@ -1939,7 +1964,8 @@ function handlePointerUp(ev) {
 }
 
 function openCalib() {
-  closeMenus();
+  const closed = closeMenus();
+  if (closed) document.getElementById('menu_robot')?.querySelector?.('summary')?.focus?.();
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
   else if (dlg) dlg.style.display = 'block';
@@ -2071,10 +2097,22 @@ function dismissMenuOutside(id, target) {
   const el = document.getElementById(id);
   if (el?.open && typeof el.contains === 'function' && !el.contains(target)) el.open = false;
 }
+function alignMenuBody(el) {
+  const body = el.querySelector?.('.menu-body');
+  if (!body?.style) return;
+  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  const flipLeft = !!rect && rect.right < 180;
+  body.style.left = flipLeft ? '0' : '';
+  body.style.right = flipLeft ? 'auto' : '';
+}
 function bindMenuDismiss() {
   ['menu_mapping', 'menu_robot'].forEach((id) => {
     const el = document.getElementById(id);
-    el?.addEventListener('toggle', () => { if (el.open) closeMenus(id); });
+    el?.addEventListener('toggle', () => {
+      if (!el.open) return;
+      closeMenus(id);
+      alignMenuBody(el);
+    });
   });
   document.addEventListener?.('click', (ev) => {
     ['menu_mapping', 'menu_robot'].forEach((id) => dismissMenuOutside(id, ev.target));

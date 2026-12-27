@@ -110,8 +110,16 @@ def _coerce_features_list(data) -> list:
     return data if isinstance(data, list) else []
 
 
-def load_sensor_features(path: str = SENSOR_FEATURES_JSON) -> list:
+def _default_sensor_features_path(path: str = None) -> str:
+    if path is not None:
+        return path
+    from web.paths import active_paths
+    return os.path.join(active_paths()["maps_dir"], "sensor_features.json")
+
+
+def load_sensor_features(path: str = None) -> list:
     """Load persisted multi-sensor discrepancy features from JSON."""
+    path = _default_sensor_features_path(path)
     if not path or not os.path.exists(path):
         return []
     try:
@@ -121,8 +129,9 @@ def load_sensor_features(path: str = SENSOR_FEATURES_JSON) -> list:
         return []
 
 
-def save_sensor_features(features: list, path: str = SENSOR_FEATURES_JSON) -> bool:
+def save_sensor_features(features: list, path: str = None) -> bool:
     """Atomically persist multi-sensor discrepancy features and mirror to HA config when applicable."""
+    path = _default_sensor_features_path(path)
     try:
         payload = json.dumps({"version": 1, "updated_at": _now_iso(), "features": list(features)}, indent=2) + "\n"
         _atomic_write_bytes(path, payload.encode("utf-8"))
@@ -418,8 +427,16 @@ def _mirror_if_changed(changed: bool, paths: list, maps_dir: str) -> None:
         maybe_mirror_all(paths, maps_dir, _mirror_to_ha)
 
 
-def ensure_map_layers(maps_dir: str = "/data/maps") -> dict:
+def _default_maps_dir(maps_dir: str = None) -> str:
+    if maps_dir:
+        return maps_dir
+    from web.paths import active_paths
+    return active_paths()["maps_dir"]
+
+
+def ensure_map_layers(maps_dir: str = None) -> dict:
     """Ensure map_lidar and map_ir layers exist and match map.pgm shape and metadata."""
+    maps_dir = _default_maps_dir(maps_dir)
     nav_pgm = os.path.join(maps_dir, "map.pgm")
     if not os.path.exists(nav_pgm):
         return {"ok": False}

@@ -705,6 +705,9 @@ inline void reset_auto_state() {
   vac_rpm = 0;
   brush_rpm = 0;
   side_brush_rpm = 0;
+  side_brush_rpm_seen = false;
+  side_brush_ma = 0;
+  side_brush_ma_seen = false;
   clean_motor_rearm_ms = 0;
   move_stall_ms = 0;
   move_last_prog_m = 0.0f;

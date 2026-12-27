@@ -171,7 +171,7 @@ def compute_linear_odom_scale(d_odom_m: float, d_lidar_m: float) -> float:
 
 
 _PARAM_BOUNDS = {
-    "wheel_base_m": (0.18, 0.35), "d_front_x": (0.10, 0.40), "d_half_w": (0.12, 0.40),
+    "wheel_base_m": (0.15, 0.45), "d_front_x": (0.10, 0.40), "d_half_w": (0.12, 0.40),
     "d_rear_r": (0.12, 0.40), "chassis_radius_m": (0.08, 0.40), "turret_to_front_m": (0.05, 0.55), "turret_to_rear_m": (0.05, 0.55),
     "laser_x_offset": (-0.18, 0.05), "laser_y_offset": (-0.08, 0.08),
     "wall_sensor_zero_mm": (-40.0, 120.0), "imu_pitch_zero_deg": (-10.0, 10.0), "imu_roll_zero_deg": (-10.0, 10.0),
@@ -355,7 +355,7 @@ class AutoCalibrator:
         b = getattr(driver, "bumpers", None) or {}
         if front_bumper_hit(b):
             self._record_front_touch(driver, b, cand)
-        back_off_front_wall(driver, self._aborted(driver), _arc_min)
+        back_off_front_wall(driver, self._aborted(driver), lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, self._lds_bounds(driver)[0]))
 
     def _cal_right_wall(self, driver, world_yaw: float, cand: dict):
         params = side_wall_params(str(cand.get("wall_sensor", "right")).strip().lower())
@@ -391,7 +391,7 @@ class AutoCalibrator:
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
         self._measure_rear_wall_if_touched(driver, mv, cand)
-        back_off_rear_wall(driver, _arc_min)
+        back_off_rear_wall(driver, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo))
 
     def _phase2_wall_dims(self, driver, cand: dict) -> dict:
         self._set_state("walls", "Calibrating front, right IR, and rear chassis offsets")

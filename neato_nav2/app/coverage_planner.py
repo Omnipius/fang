@@ -64,8 +64,8 @@ except Exception:
 def plan_coverage(
     selected_zones: list,
     meta: dict,
-    map_pgm: str = "/data/maps/map.pgm",
-    keepout_pgm: str = "/data/maps/keepout_mask.pgm",
+    map_pgm: str = None,
+    keepout_pgm: str = None,
     lane_spacing_m: float = 0.25,
     wall_clearance_m: float = 0.20,
     start_xy: tuple = (0.0, 0.0),

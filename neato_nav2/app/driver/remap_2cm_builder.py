@@ -283,11 +283,12 @@ class Remap2cmBuilder:
             return np.empty(0, dtype=np.int32)
         return np.unique(ru[keep] * self.w + cu[keep])
 
-    def _carve_rays(self, tx: float, ty: float, reaches: np.ndarray, cs: np.ndarray, ss: np.ndarray, stop_at_occ: bool = False):
-        if reaches.size == 0 or float(np.max(reaches)) < 0.16:
+    def _carve_rays(self, tx: float, ty: float, reaches: np.ndarray, cs: np.ndarray, ss: np.ndarray, stop_at_occ: bool = False, min_range: float = 0.16):
+        r_lo = max(0.05, float(min_range))
+        if reaches.size == 0 or float(np.max(reaches)) < r_lo:
             return
         step_m = max(0.008, min(0.015, self.res * 0.85))
-        steps = np.arange(0.14, float(np.max(reaches)), step_m, dtype=np.float32)
+        steps = np.arange(max(0.05, r_lo - 0.02), float(np.max(reaches)), step_m, dtype=np.float32)
         if steps.size == 0:
             return
         mask = steps[None, :] <= reaches[:, None]
@@ -301,21 +302,21 @@ class Remap2cmBuilder:
         self.log_odds[ru, cu] -= 0.38
         self.obs_mask[ru, cu] = True
 
-    def _integrate_deskewed_unlocked(self, px: float, py: float, pth: float, lx_r: np.ndarray, ly_r: np.ndarray, laser_x: float, laser_y: float, td_reaches, td_cs, td_ss):
+    def _integrate_deskewed_unlocked(self, px: float, py: float, pth: float, lx_r: np.ndarray, ly_r: np.ndarray, laser_x: float, laser_y: float, td_reaches, td_cs, td_ss, min_range: float = 0.16):
         self._stamp_visited(px, py)
         ca, sa = math.cos(pth), math.sin(pth)
         tx, ty = px + ca * laser_x - sa * laser_y, py + sa * laser_x + ca * laser_y
         if lx_r.size > 0:
-            carve_deskewed_pts(self, px, py, ca, sa, tx, ty, lx_r, ly_r)
+            carve_deskewed_pts(self, px, py, ca, sa, tx, ty, lx_r, ly_r, min_range=min_range)
         if td_reaches.size > 0:
-            self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True)
+            self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True, min_range=min_range)
         np.clip(self.log_odds, -5.0, 8.0, out=self.log_odds)
         self.scan_count += 1
 
     def integrate_deskewed_scan(
         self, rx: float, ry: float, rth: float, lx_r: np.ndarray, ly_r: np.ndarray,
         laser_x: float = -0.0929, laser_y: float = -0.0007,
-        tilt_dropped=None, clear_reach=None,
+        tilt_dropped=None, clear_reach=None, min_range: float = 0.16,
     ) -> bool:
         """Integrate pre-deskewed base_link scan points into the dynamic 2 cm grid."""
         degs = np.arange(360, dtype=np.int32)
@@ -325,21 +326,22 @@ class Remap2cmBuilder:
         with self.lock:
             if not self.ensure_dynamic_bounds(float(rx), float(ry)):
                 return False
-            self._integrate_deskewed_unlocked(float(rx), float(ry), float(rth), lx_r, ly_r, laser_x, laser_y, td_reaches, td_cs, td_ss)
+            self._integrate_deskewed_unlocked(float(rx), float(ry), float(rth), lx_r, ly_r, laser_x, laser_y, td_reaches, td_cs, td_ss, min_range=min_range)
             return True
 
-    def _integrate_polar_unlocked(self, smap, rx: float, ry: float, rth: float, rs: np.ndarray, degs_v: np.ndarray, laser_x: float, laser_y: float, td_reaches, td_cs, td_ss):
+    def _integrate_polar_unlocked(self, smap, rx: float, ry: float, rth: float, rs: np.ndarray, degs_v: np.ndarray, laser_x: float, laser_y: float, td_reaches, td_cs, td_ss, min_range: float = 0.16):
         px, py, pth = (rx, ry, rth) if smap is None else self._polish_pose_2cm(rx, ry, rth, rs, degs_v, laser_x, laser_y)
         self._stamp_visited(px, py)
         ca, sa = math.cos(pth), math.sin(pth)
         tx, ty = px + ca * laser_x - sa * laser_y, py + sa * laser_x + ca * laser_y
         angs = pth + np.radians(degs_v).astype(np.float32)
         cs, ss = np.cos(angs), np.sin(angs)
+        r_lo = max(0.05, float(min_range))
         if rs.size > 0:
-            self._carve_rays(tx, ty, np.maximum(0.14, rs - 0.03), cs, ss)
+            self._carve_rays(tx, ty, np.maximum(r_lo, rs - 0.03), cs, ss, min_range=r_lo)
             self._apply_hits(tx, ty, rs, cs, ss)
         if td_reaches.size > 0:
-            self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True)
+            self._carve_rays(tx, ty, td_reaches, td_cs, td_ss, stop_at_occ=True, min_range=r_lo)
         np.clip(self.log_odds, -5.0, 8.0, out=self.log_odds)
         self.scan_count += 1
 
@@ -350,18 +352,18 @@ class Remap2cmBuilder:
     def _polar_valid_enough(valid: np.ndarray, td_reaches: np.ndarray) -> bool:
         return int(np.sum(valid)) >= 12 or td_reaches.size >= 4
 
-    def integrate_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, laser_x: float = -0.0929, laser_y: float = -0.0007, tilt_dropped=None, clear_reach=None) -> bool:
+    def integrate_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, laser_x: float = -0.0929, laser_y: float = -0.0007, tilt_dropped=None, clear_reach=None, min_range: float = 0.16, max_range: float = 3.80) -> bool:
         if ranges is None or len(ranges) < 360:
             return False
         degs, r_arr = np.arange(360, dtype=np.int32), np.asarray(ranges[:360], dtype=np.float32)
-        valid = np.isfinite(r_arr) & (r_arr >= 0.16) & (r_arr <= 3.80)
+        valid = np.isfinite(r_arr) & (r_arr >= float(min_range)) & (r_arr <= float(max_range))
         td_reaches, td_cs, td_ss = self._tilt_clear_arrays(degs, rth, tilt_dropped, clear_reach)
         if not self._polar_valid_enough(valid, td_reaches):
             return False
         with self.lock:
             if not self._ensure_bounds_for_smap(smap, float(rx), float(ry)):
                 return False
-            self._integrate_polar_unlocked(smap, float(rx), float(ry), float(rth), r_arr[valid], degs[valid], laser_x, laser_y, td_reaches, td_cs, td_ss)
+            self._integrate_polar_unlocked(smap, float(rx), float(ry), float(rth), r_arr[valid], degs[valid], laser_x, laser_y, td_reaches, td_cs, td_ss, min_range=min_range)
             return True
 
     @staticmethod

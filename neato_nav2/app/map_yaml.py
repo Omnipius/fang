@@ -188,10 +188,16 @@ def _meta_needs_normalize(meta: dict) -> bool:
     return not (_is_standard_trinary(meta) and abs(float(meta.get("origin_yaw", 0.0))) <= 1e-4)
 
 
-def _remove_stale_display_pgm(pgm_path: str) -> None:
-    disp_path = os.path.join(os.path.dirname(pgm_path) or ".", "map_display.pgm")
-    if os.path.isfile(disp_path):
-        os.remove(disp_path)
+def _refresh_normalized_companions(pgm_path: str) -> None:
+    d = os.path.dirname(pgm_path) or "."
+    for name in ("map_display.pgm", "map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml"):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            os.remove(p)
+    raw_p = os.path.join(d, "map.raw.pgm")
+    if os.path.isfile(raw_p):
+        import shutil
+        shutil.copy2(pgm_path, raw_p)
 
 
 def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
@@ -206,5 +212,5 @@ def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
     if abs(float(meta.get("origin_yaw", 0.0))) > 1e-4:
         tri, ox, oy = _rotate_trinary_grid(tri, meta)
     _write_canonical_map(pgm_path, yaml_path, tri, meta, ox, oy)
-    _remove_stale_display_pgm(pgm_path)
+    _refresh_normalized_companions(pgm_path)
     return True

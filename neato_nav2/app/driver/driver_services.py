@@ -349,7 +349,7 @@ class DriverServicesMixin:
     def srv_stop(self, req, res):
         if maybe_backend_trigger(self, "stop", res): return res
         self.cancel_active_goal()
-        exp = getattr(self, "_explorer", None)
+        exp = getattr(self, "_frontier_explorer", None)
         if exp is not None: exp.stop()
         self.busy_maneuver = None
         if self.sock: self._send_line("#STOP")

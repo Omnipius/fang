@@ -99,10 +99,10 @@ def env_delta_ready(store, smap: dict) -> bool:
     return getattr(store, "_env_log_odds", None) is not None
 
 
-def project_scan_hits(ranges: list, rx: float, ry: float, rth: float, lx_off: float, ly_off: float, smap: dict, max_r: float, degs: np.ndarray):
+def project_scan_hits(ranges: list, rx: float, ry: float, rth: float, lx_off: float, ly_off: float, smap: dict, max_r: float, degs: np.ndarray, min_r: float = 0.16):
     h, w, res, ox, oy = int(smap["h"]), int(smap["w"]), float(smap["res"]), float(smap["ox"]), float(smap["oy"])
     r_sub = np.asarray(ranges, dtype=np.float32)[degs]
-    valid = np.isfinite(r_sub) & (r_sub >= 0.16) & (r_sub <= max_r)
+    valid = np.isfinite(r_sub) & (r_sub >= float(min_r)) & (r_sub <= max_r)
     ca_s, sa_s, rs = math.cos(rth), math.sin(rth), r_sub[valid]
     angs = float(rth) + np.radians(degs[valid]).astype(np.float32)
     tx_s, ty_s = float(rx) + ca_s * lx_off - sa_s * ly_off, float(ry) + sa_s * lx_off + ca_s * ly_off

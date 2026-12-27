@@ -393,8 +393,16 @@ def _active_zone_pairs(ordered_zones: list, ordered_reps: list, nav_any: np.ndar
     return list(filter(lambda zr: bool(np.any(nav_any & _get_zone_mask(zr[0], ctx))), zip(ordered_zones, ordered_reps)))
 
 
+def _resolve_plan_map_paths(map_pgm: str, keepout_pgm: str) -> tuple:
+    if map_pgm is not None and keepout_pgm is not None:
+        return map_pgm, keepout_pgm
+    from web.paths import active_paths
+    ap = active_paths()
+    return map_pgm or ap["map_pgm"], keepout_pgm or ap["keepout_pgm"]
+
+
 def plan_coverage(
-    selected_zones: list, meta: dict, map_pgm: str = "/data/maps/map.pgm", keepout_pgm: str = "/data/maps/keepout_mask.pgm",
+    selected_zones: list, meta: dict, map_pgm: str = None, keepout_pgm: str = None,
     lane_spacing_m: float = 0.25, wall_clearance_m: float = 0.20, start_xy: tuple = (0.0, 0.0), perimeter_pass: bool = True,
     edge_clearance_m: float = 0.165, display_pgm: str = None, leg_clearance_m: float = 0.175, live_env_pgm: str = None,
     all_zones: list = None, kin_loader=None,
@@ -402,6 +410,7 @@ def plan_coverage(
     """Compute kinematic perimeter, boustrophedon stripes, shortest transits, and leg-maze probes."""
     if not selected_zones:
         return _empty_plan()
+    map_pgm, keepout_pgm = _resolve_plan_map_paths(map_pgm, keepout_pgm)
     ctx = _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing_m, wall_clearance_m, start_xy, perimeter_pass, edge_clearance_m, display_pgm, leg_clearance_m, live_env_pgm, all_zones, kin_loader() if kin_loader else {})
     ordered_zones, ordered_reps = order_zones_optimal(selected_zones, ctx["edge_safe"], ctx["safe_leg"], ctx, ctx["start_rc"])
     active = _active_zone_pairs(ordered_zones, ordered_reps, ctx["safe"] | ctx["edge_safe_walls"] | ctx["safe_leg"], ctx)

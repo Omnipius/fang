@@ -143,7 +143,7 @@ def _blind_sector_pair(sectors, idx: int) -> str:
 
 
 def _format_blind_sector_fields(sectors) -> str:
-    return "" if sectors is None else "".join(_blind_sector_pair(sectors, i) for i in range(2))
+    return "" if sectors is None else "".join(_blind_sector_pair(sectors, i) for i in range(4))
 
 
 def format_geom2_fields(
@@ -173,13 +173,14 @@ def format_geom2_fields(
     )
 
 
+def _deg_in_sector(dd: int, lo: int, hi: int) -> bool:
+    return (lo <= dd <= hi) if lo <= hi else (dd >= lo or dd <= hi)
+
+
 def angle_in_blind_sectors(deg: int, sectors) -> bool:
     dd = deg % 360
     eff = ((248, 258), (294, 302)) if sectors is None else sectors
-    for pair in eff:
-        if len(pair) >= 2 and int(pair[0]) <= dd <= int(pair[1]):
-            return True
-    return False
+    return any(len(p) >= 2 and _deg_in_sector(dd, int(p[0]) % 360, int(p[1]) % 360) for p in eff)
 
 
 def try_load_json_file(candidate: str):

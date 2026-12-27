@@ -874,14 +874,19 @@ test('bidirectional divider/zone highlight, room .selected, Escape/prune/reset c
     renderLists();
   `, sandbox);
 
-  // Clicking divider row highlights it & sets aria-pressed=true; clicking child button ignores toggle
+  // Clicking divider label highlights it & sets aria-pressed=true without nested button role; stopPropagation prevents double-toggle
   const divRow = getEl('div_list').children[0];
-  assert.equal(divRow.getAttribute('aria-pressed'), 'false');
+  const divLbl = divRow.children[0];
+  assert.equal(divRow.getAttribute('role'), undefined);
+  assert.equal(divLbl.getAttribute('role'), 'button');
+  assert.equal(divLbl.getAttribute('aria-pressed'), 'false');
   divRow.onclick({ target: { tagName: 'BUTTON' } });
   assert.equal(vm.runInContext('highlightedItem', sandbox), null);
-  divRow.onclick({ target: { tagName: 'SPAN' } });
+  let stopped = false;
+  divLbl.onclick({ target: { tagName: 'SPAN' }, stopPropagation() { stopped = true; } });
+  assert.equal(stopped, true);
   assert.equal(getEl('div_list').children[0].className, 'item selectable highlighted');
-  assert.equal(getEl('div_list').children[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(getEl('div_list').children[0].children[0].getAttribute('aria-pressed'), 'true');
   // Calling draw renders highlighted divider halo & white core
   const lw = [];
   sandbox.__lw = lw;
@@ -891,8 +896,8 @@ test('bidirectional divider/zone highlight, room .selected, Escape/prune/reset c
   `, sandbox);
   assert.ok(lw.includes(9) && lw.includes(5) && lw.includes(3));
 
-  // Enter/Space toggles highlight on KO row
-  getEl('ko_list').children[0].onkeydown({ key: ' ', target: { tagName: 'DIV' }, preventDefault() {} });
+  // Enter/Space toggles highlight on KO label
+  getEl('ko_list').children[0].children[0].onkeydown({ key: ' ', target: { tagName: 'SPAN' }, preventDefault() {} });
   assert.equal(getEl('ko_list').children[0].className, 'item selectable highlighted');
 
   // Canvas hit priority: divider -> KO -> BO -> room (clears highlight & marks .selected) -> empty background
@@ -1002,7 +1007,9 @@ test('Wave J UI fixes: role=button Enter guard, mapping Stop, startup banner, la
   assert.equal(getEl('menu_robot').open, false);
   assert.equal(vm.runInContext('mode', sandbox), 'draw_divider');
   assert.equal(vm.runInContext('polyPts.length', sandbox), 2);
-  // 4. Stop routes to api/mapping/stop during mapping stack mode
+  // 4. Stop routes to api/mapping/stop during mapping stack mode (with confirm)
+  getEl('ui_dialog').showModal = undefined;
+  ctx.setConfirm(true);
   vm.runInContext(`st = { stack_mode: 'mapping', mission: { state: 'idle' }, status: { engaged: true } };`, sandbox);
   fetches.length = 0;
   await sandbox.stopClean();
@@ -1027,4 +1034,62 @@ test('Wave J UI fixes: role=button Enter guard, mapping Stop, startup banner, la
   assert.equal(getEl('btn_cal_rw').disabled, true);
   // 9. restoreFocusedKey handles quotes without throwing
   assert.doesNotThrow(() => sandbox.restoreFocusedKey('ko:a"b\\c'));
+});
+
+test('Wave K UI fixes: Stop Map label/confirm, docking block, suffix mismatch refetch, alignMenuBody, focus return, malformed meta, non-404 floors', async () => {
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 0, height: 0, origin: null }) };
+    if (url.includes('api/floors')) return { ok: false, status: 500, json: async () => ({ error: 'Boom' }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, fetches, setConfirm } = ctx;
+  // 1. syncCleanButtons disables clean buttons while docking; syncStopButtonLabel switches to Stop Map
+  vm.runInContext(`
+    zones = { cleaning_zones: [{ id: 'r1', name: 'LR', polygon: [[0,0],[1,0],[1,1]] }], keepout_zones: [], room_dividers: [] };
+    selectedRooms.add('r1');
+    meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0], has_real_map: true };
+    st = { stack_mode: 'standby', docking_active: true, status: { engaged: true }, mission: { state: 'idle' } };
+    syncButtonStates();
+  `, sandbox);
+  assert.equal(getEl('btn_clean_sel').disabled, true);
+  assert.equal(getEl('btn_clean_all').disabled, true);
+  vm.runInContext(`st = { stack_mode: 'mapping', status: { engaged: true }, mission: { state: 'idle' } }; syncButtonStates();`, sandbox);
+  assert.equal(getEl('btn_stop_clean').innerText, 'Stop Map');
+  // 2. stopClean cancels when user declines confirm during mapping
+  getEl('ui_dialog').showModal = undefined;
+  setConfirm(false);
+  fetches.length = 0;
+  await sandbox.stopClean();
+  assert.equal(fetches.length, 0);
+  // 3. applyPathDelta resets on suffix mismatch when resetDue is false
+  vm.runInContext('accumulatedPath = [[0,0,1],[1,0,1]];', sandbox);
+  assert.equal(sandbox.applyPathDelta({ actual_path_offset: 5, actual_path: [[2,0,1]] }, false), true);
+  assert.equal(vm.runInContext('accumulatedPath.length', sandbox), 0);
+  // 4. loadMeta throws on malformed meta; loadFloors surfaces non-404 errors
+  await assert.rejects(() => sandbox.loadMeta(), /Invalid map metadata/);
+  await sandbox.loadFloors();
+  assert.equal(getEl('api_banner').hidden, false);
+  assert.match(getEl('api_err_txt').innerText, /Startup load error/i);
+  // 5. resetFloorUiState clears manualPreview, polyPts, and exits draw mode
+  sandbox.setMode('draw_ko');
+  vm.runInContext('manualPreview = true; polyPts = [[0,0]]; resetFloorUiState();', sandbox);
+  assert.equal(vm.runInContext('manualPreview', sandbox), false);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 0);
+  assert.equal(vm.runInContext('mode', sandbox), 'select');
+  // 6. alignMenuBody flips menu left when near left viewport edge
+  const fakeBody = { style: {} };
+  const fakeMenu = { querySelector: () => fakeBody, getBoundingClientRect: () => ({ right: 120 }) };
+  sandbox.alignMenuBody(fakeMenu);
+  assert.equal(fakeBody.style.left, '0');
+  assert.equal(fakeBody.style.right, 'auto');
+  // 7. closeOneMenu returns focus to summary when menu held focus
+  let focused = false;
+  const fakeSum = { focus() { focused = true; } };
+  const menuEl = getEl('menu_robot');
+  menuEl.open = true;
+  menuEl.contains = () => true;
+  menuEl.querySelector = () => fakeSum;
+  assert.equal(sandbox.closeOneMenu('menu_robot'), true);
+  assert.equal(menuEl.open, false);
+  assert.equal(focused, true);
 });

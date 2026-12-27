@@ -503,7 +503,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             float t_front = turret_to_front_m();
             float front_stop = (motion_profile == PROFILE_EDGE) ? (t_front + 0.010f)
                              : (clean_prof ? (t_front + 0.013f) : (t_front + 0.035f));
-            float slow_start = clean_prof ? 0.50f : 0.44f;
+            float slow_start = fmaxf(clean_prof ? 0.50f : 0.44f, front_stop + (clean_prof ? 0.25f : 0.20f));
             float half_w = clean_prof ? fmaxf(0.08f, d_half_w - 0.013f) : (d_half_w + 0.007f);
             float look_s = clean_prof ? 0.45f : 0.75f;
             float eff_front = (motion_profile == PROFILE_EDGE && front_box_x < 9.0f)

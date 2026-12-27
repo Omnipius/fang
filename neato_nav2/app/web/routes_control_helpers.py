@@ -136,7 +136,15 @@ def live_or_static_meta(mgr):
     m = pick_active_meta(mgr)
     if not isinstance(m, dict):
         return m
-    out = {**m, "furniture_outlines": [] if mgr.stack_mode == "mapping" else load_furniture_outlines()}
+    from kinematics_calibrator import load_kinematics
+    kin = load_kinematics() or {}
+    out = {
+        **m,
+        "furniture_outlines": [] if mgr.stack_mode == "mapping" else load_furniture_outlines(),
+        "chassis_shape": kin.get("chassis_shape", "d_shape"),
+        "chassis_radius_m": kin.get("chassis_radius_m", 0.168),
+        "wall_sensor": kin.get("wall_sensor", "right"),
+    }
     dock = compute_dock_meta(m)
     if dock is not None:
         out["dock"] = dock
