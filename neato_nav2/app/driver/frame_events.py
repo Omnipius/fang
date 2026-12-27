@@ -275,6 +275,8 @@ class FrameEventsMixin:
         caps = getattr(self, "bridge_caps", None)
         if isinstance(caps, dict):
             caps[cap] = False
+        if cap == "side_brush":
+            self.side_brush_on = False
         self.get_logger().warning(f"[CAP_DISABLED] Bridge disabled unsupported capability: {cap}")
 
     _MOTOR_CUTOFF_ATTRS = {

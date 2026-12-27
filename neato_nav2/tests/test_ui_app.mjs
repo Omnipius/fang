@@ -3259,7 +3259,7 @@ test('Wave AQ: v39 UI/UX fixes (switchRobot map refresh, pose race, int tuning, 
   assert.equal(vm.runInContext('mode', sandbox), 'draw_ko');
   // U6 + U12: aria-describedby on tuning row & integer validation rejects 2.7
   await sandbox.openTuningModal();
-  const tnRow = getEl('tuning_body').children[1].children[1];
+  const tnRow = getEl('tuning_body').children[0].children[1];
   assert.equal(tnRow.children[2].id, 'tn_def_stop_dist_mm');
   const tnInp = getEl('tn_stop_dist_mm');
   tnInp.value = '2.7';
@@ -3547,4 +3547,57 @@ test('Auto-cal cancel routing, preset reset confirm, robot switch telemetry rese
   vm.runInContext('mode = "draw_ko"; polyPts = [[0,0],[1,0],[1,1]];', sandbox);
   sandbox.handleDrawKey({ key: 'Enter', target: { id: 'draw_name', tagName: 'INPUT' }, preventDefault() {} });
   assert.equal(finished, true);
+});
+
+test('Calibration errors persist past lock hints, tuning inputs disable cleanly, menu height clamps, edit guards missing profile, and stale auto-start is ignored', async () => {
+  let autoStartResolve = null;
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/calibration/auto_start') return new Promise((resolve) => { autoStartResolve = resolve; });
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+
+  // Calibration error paths set calibPreserveErr so syncCalibBlockedHint cannot overwrite #calib_status
+  getEl('calib_modal').open = true;
+  vm.runInContext('st = { nav_state: "standby", stack_mode: "nav", status: { engaged: true }, mission: { state: "idle" } }; calibBlockedHintShown = true;', sandbox);
+  sandbox.applyAutoCalRes({ success: false, message: 'Battery too low' });
+  assert.equal(vm.runInContext('calibPreserveErr', sandbox), true);
+  sandbox.syncCalibButtons(true);
+  assert.equal(getEl('calib_status').innerText, 'Battery too low');
+  sandbox.clearCalibFlags();
+  assert.equal(vm.runInContext('calibBlockedHintShown', sandbox), false);
+  vm.runInContext('calibModalEpoch = 1; calibLoadSeq = 1;', sandbox);
+  await sandbox.finishCalibSaveRes({ success: false, message: 'Bad geom' }, 'ok', 'fail', 1, 1, false);
+  assert.equal(vm.runInContext('calibPreserveErr', sandbox), true);
+  sandbox.syncCalibButtons(true);
+  assert.equal(getEl('calib_status').innerText, 'Bad geom');
+  sandbox.renderFreshCalibSave({ status: { active: false, draft: {} } }, 'Saved.');
+  assert.equal(vm.runInContext('calibPreserveErr', sandbox), false);
+
+  // syncTuningButtons disables inputs and renderTuningModal omits empty groups
+  vm.runInContext('robotsData = { active_robot: "default", robots: [{ id: "default", name: "R1" }], models: [], tuning_schema: [{ key: "lane_spacing_m", label: "Lane", group: "planning", type: "float", min: 0.1, max: 0.3, step: 0.01, default: 0.19 }] }; tuningLoaded = false;', sandbox);
+  sandbox.syncTuningButtons(false);
+  assert.equal(getEl('tn_lane_spacing_m').disabled, true);
+  sandbox.renderTuningModal({}, {});
+  assert.equal(getEl('tuning_body').children.length, 1);
+
+  // applyMenuOffset clamps dropdown maxHeight using trigger rect.bottom
+  sandbox.window = { innerWidth: 390, innerHeight: 500 };
+  const fakeBody = { style: {}, getBoundingClientRect: () => ({ width: 220 }) };
+  sandbox.applyMenuOffset(fakeBody, { left: 20, right: 370, bottom: 140 });
+  assert.equal(fakeBody.style.maxHeight, '348px');
+
+  // btn_robot_edit disabled when no robot profile exists
+  vm.runInContext('robotsData = { active_robot: "", robots: [], models: [], tuning_schema: [] }; robotActionsBusy = false;', sandbox);
+  sandbox.syncRobotActionButtons();
+  assert.equal(getEl('btn_robot_edit').disabled, true);
+  assert.equal(getEl('btn_robot_edit').title, 'Robot profiles unavailable');
+
+  // startAutoCalAll ignores stale response after calibActionSeq advances (e.g. concurrent cancel)
+  vm.runInContext('calibModalEpoch = 2; calibActionSeq = 0; autoCalActive = false; activeCalibFlag = false;', sandbox);
+  const startP = sandbox.startAutoCalAll();
+  vm.runInContext('calibActionSeq++;', sandbox);
+  autoStartResolve({ ok: true, status: 200, json: async () => ({ success: true, message: 'Started' }) });
+  await startP;
+  assert.equal(vm.runInContext('autoCalActive', sandbox), false);
 });

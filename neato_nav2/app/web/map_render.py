@@ -161,7 +161,7 @@ def _tint_live_diff(rgb: np.ndarray, base_arr: np.ndarray, live_arr: np.ndarray)
     if base_arr.shape != rgb.shape[:2] or live_arr.shape != rgb.shape[:2]:
         return
     rgb[(base_arr >= 100) & (live_arr < 100)] = (220, 38, 38)
-    rgb[(base_arr < 230) & (live_arr >= 230)] = (246, 250, 252)
+    rgb[((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255)] = (246, 250, 252)
 
 
 def _apply_live_env_tint(rgb: np.ndarray, paths: dict = None):

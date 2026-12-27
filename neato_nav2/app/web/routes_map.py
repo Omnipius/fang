@@ -35,7 +35,7 @@ from web.routes_map_helpers import (
     apply_patches_to_file as _apply_patches_to_file, copy_map_atomic as _copy_map_atomic,
     ensure_mirror_target_dir as _ensure_mirror_target_dir,
     extract_valid_patches as _extract_valid_patches, invalid_zone_ids as _invalid_zone_ids,
-    notify_mqtt_discovery as _notify_mqtt_discovery,
+    refresh_patched_map_meta as _refresh_patched_map_meta,
     parse_bool_fields as _parse_bool_fields, parse_lane_spacing_opt as _parse_lane_spacing_opt,
     parse_layer_flags as _parse_layer_flags, parse_mapping_mode as _parse_mapping_mode,
     remove_file_quiet as _remove_file_quiet, restored_mirror_files as _restored_mirror_files,
@@ -205,7 +205,7 @@ def _do_map_patch_cells_impl(mgr, patches: list, include_raw: bool) -> dict:
     _remove_live_env_files()
     rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, ap["map_pgm"])
     mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
-    _notify_mqtt_discovery(mgr)
+    _refresh_patched_map_meta(mgr, ap)
     if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
         mgr.stop_stack()
     return {"success": True, "patched": changed, "room_count": len(rooms)}

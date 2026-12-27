@@ -15,7 +15,7 @@ from map_yaml_helpers import (  # noqa: F401
     _first_doc_line_idx, _first_doc_lines, _flow_mapping_state, _format_yaml_image, _insert_image_by_doc,
     _is_image_line, _is_top_level_kv, _is_wrapped, _last_directive_idx,
     _parse_flow_mapping_items, _multiline_quote_mask, _replace_image_lines, _single_quote_step, _split_yaml_kv, _split_yaml_lines,
-    _strip_yaml_comment, _strip_yaml_props, _unescape_double, _unquote_key, _unquote_raw, _unquote_scalar,
+    _copy_raw_backup_to_mirror, _strip_flow_comments, _strip_yaml_comment, _strip_yaml_props, _unescape_double, _unquote_key, _unquote_raw, _unquote_scalar,
 )
 
 DEFAULT_MAP_META = {
@@ -151,7 +151,7 @@ def _is_origin_header(line: str, base_indent: str = "") -> bool:
 
 def _origin_flow_prefix(line: str, base_indent: str = ""):
     from map_yaml_scalars import origin_flow_prefix
-    return origin_flow_prefix(line, base_indent, _is_top_level_kv, _split_yaml_kv, _unquote_key, _strip_yaml_comment, _strip_yaml_props)
+    return origin_flow_prefix(line, base_indent, _is_top_level_kv, _split_yaml_kv, _unquote_key, _strip_flow_comments, _strip_yaml_props)
 
 
 def _is_seq_item_line(s: str) -> bool: return s.startswith("-") and (len(s) == 1 or s[1].isspace())
@@ -165,7 +165,7 @@ def _step_origin_list(meta: dict, seq: list, s: str):
     if not clean: return seq, True
     if not seq and clean.startswith("["):
         from map_yaml_scalars import step_origin_standalone_flow
-        return step_origin_standalone_flow(meta, s, _strip_yaml_comment, _strip_yaml_props, _apply_origin_value)
+        return step_origin_standalone_flow(meta, s, _strip_flow_comments, _strip_yaml_props, _apply_origin_value)
     if _is_seq_item_line(s): return _append_seq_item(seq, s)
     _commit_origin_seq(meta, seq)
     return None, False
@@ -174,7 +174,7 @@ def _step_origin_list(meta: dict, seq: list, s: str):
 def _step_origin_seq(meta: dict, seq, line: str):
     if isinstance(seq, str):
         from map_yaml_scalars import step_origin_flow
-        return step_origin_flow(meta, seq, line, _strip_yaml_comment, _apply_origin_value)
+        return step_origin_flow(meta, seq, line, _strip_flow_comments, _apply_origin_value)
     s = line.strip()
     if not s or s.startswith("#"):
         return seq, True
@@ -428,7 +428,7 @@ def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: st
         os.replace(tmp, dst)
     for name in (*_STALE_MIRROR_COMPANIONS, *(("sensor_features.json",) if rotated else ())):
         _remove_quiet(os.path.join(mir, name))
-    write_mirror_hash(maps_dir, mir)
+    _copy_raw_backup_to_mirror(maps_dir, mir, pgm_path); write_mirror_hash(maps_dir, mir)
 
 
 def _active_mirror_dir_for(maps_dir: str) -> str:

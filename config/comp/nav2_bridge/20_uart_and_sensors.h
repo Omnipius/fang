@@ -929,6 +929,7 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
       bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
       stop_wheels_only(uart);
       ctrl_mode = MODE_IDLE;
+      move_allow_rear_touch = false;
       if (was_dock_back) {
         dock_seat_stage = 0;
         dock_rock_start_ms = 0;
@@ -1003,6 +1004,7 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
           bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
           stop_wheels_only(uart);
           ctrl_mode = MODE_IDLE;
+          move_allow_rear_touch = false;
           if (was_dock_back) {
             dock_seat_stage = 0;
             dock_rock_start_ms = 0;

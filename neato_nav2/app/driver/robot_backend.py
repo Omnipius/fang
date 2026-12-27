@@ -119,11 +119,16 @@ class FangEsp32Backend(RobotBackend):
         r = int(rpm)
         return self._set_esp_tool("brush_on", f"#BRUSH {r if on else 0}", on, f"Brush ON ({r} RPM)", "Brush OFF")
 
-    def set_side_brush(self, on: bool) -> tuple[bool, str]:
+    def _side_brush_skip(self, on: bool) -> str:
         if not self.capabilities().get("side_brush"):
-            return True, "Side brush not supported by bridge"
-        if on and not getattr(self.driver, "side_brush_enabled", False):
-            return True, "Side brush disabled in config"
+            return "Side brush not supported by bridge"
+        return "Side brush disabled in config" if (on and not getattr(self.driver, "side_brush_enabled", False)) else ""
+
+    def set_side_brush(self, on: bool) -> tuple[bool, str]:
+        if (skip := self._side_brush_skip(on)):
+            if not on:
+                self.driver.side_brush_on = False
+            return True, skip
         return self._set_esp_tool("side_brush_on", "#SIDE_BRUSH 100" if on else "#SIDE_BRUSH 0", on, "Side brush ON", "Side brush OFF")
 
     def capabilities(self) -> dict:

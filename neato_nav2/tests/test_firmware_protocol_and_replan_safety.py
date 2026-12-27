@@ -38,7 +38,8 @@ class FirmwareProtocolSafetyTests(unittest.TestCase):
         self.assertIn("side_brush_needs_disable()", bundle)
         self.assertIn("queue_clean_motor_off(", bundle)
         self.assertIn("proto=3", bundle)
-        self.assertIn("update_raw_clean_motor_mask(line, raw_clean_motor_mask)", bundle)
+        self.assertIn("update_raw_clean_motor_mask(line, next_mask)", bundle)
+        self.assertIn("raw_clean_motor_mask = next_mask;", bundle)
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;", bundle)
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;", bundle)
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;", bundle)
@@ -341,6 +342,84 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             self.assertEqual(wcfg._ha_device_entities("switch.b_nav2_bridge"), ["sensor.b_fuel_percent"])
             self.assertEqual(wcfg._ha_device_entities("switch.a_nav2_bridge"), ["sensor.a_fuel_percent"])
             self.assertEqual(mr.call_count, 2)
+
+    def test_firmware_pending_clean_off_mode_switches_and_raw_setmotor_safety(self):
+        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        q_fn = bundle[bundle.index("inline void queue_clean_motor_off("):bundle.index("inline void stop_clean_motor(")]
+        self.assertIn("pending_clean_off_mask |= bit;", q_fn)
+        self.assertNotIn("pending_clean_off_mask &= (uint8_t) ~bit;", q_fn)
+        auto_on = bundle[bundle.index('if (line == "#AUTO ON")'):bundle.index('if (line == "#AUTO OFF")')]
+        pass_on = bundle[bundle.index('if (line == "#PASSIVE ON")'):bundle.index('if (line == "#PASSIVE OFF")')]
+        self.assertIn("send_safe_stop(uart);", auto_on)
+        self.assertIn("send_safe_stop(uart);", pass_on)
+        self.assertGreaterEqual(bundle.count("move_allow_rear_touch = false;"), 13)
+        self.assertIn('#E MOTOR_INTERLOCK raw\\x1A', bundle)
+        self.assertIn("if (auto_mode) {\n      queue_aux(line);\n      return;\n    }", bundle)
+        self.assertIn("pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;", bundle)
+        self.assertIn("pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;", bundle)
+        self.assertIn("pending_side_brush_disable = false;", bundle)
+
+    def test_side_brush_clears_on_cap_disabled_and_disabled_off(self):
+        from driver.frame_events import FrameEventsMixin
+        from driver.driver_services import DriverServicesMixin
+        from driver.robot_backend import FangEsp32Backend
+
+        class _Drv(FrameEventsMixin, DriverServicesMixin):
+            bridge_caps = {"side_brush": True}
+            side_brush_on = True
+            logger = MagicMock()
+
+            def get_logger(self):
+                return self.logger
+
+        d = _Drv()
+        d._handle_cap_disabled_ev("CAP_DISABLED side_brush")
+        self.assertFalse(d.side_brush_on)
+        d.side_brush_on = True
+        self.assertTrue(d._set_side_brush(False)[0])
+        self.assertFalse(d.side_brush_on)
+        d.side_brush_on = True
+        ok, _msg = FangEsp32Backend(d).set_side_brush(False)
+        self.assertTrue(ok)
+        self.assertFalse(d.side_brush_on)
+
+    def test_multiline_quoted_flow_origin_mirror_raw_opened_255_and_patch_meta(self):
+        import map_yaml as my
+        import live_replan as lr
+        import web.map_render as mr
+        import web.routes_map_helpers as rmh
+        import numpy as np
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            yp = p / "map.yaml"
+            yp.write_text('image: map.pgm\nresolution: 0.02\norigin: [\n  "-1.25",\n  "-3.50",\n  "0.5"\n]\n', encoding="utf-8")
+            self.assertEqual(my.parse_map_yaml(str(yp))["origin"], [-1.25, -3.5, 0.5])
+            yp.write_text('image: map.pgm\nresolution: 0.02\norigin:\n  [\n  "-2.0",\n  "1.5",\n  "0.0"]\n', encoding="utf-8")
+            self.assertEqual(my.parse_map_yaml(str(yp))["origin"], [-2.0, 1.5, 0.0])
+            md, mir = p / "maps", p / "mir"
+            md.mkdir(); mir.mkdir()
+            pgm = md / "map.pgm"
+            pgm.write_bytes(b"P5\n2 2\n255\n\xfe\xfe\xfe\xfe")
+            (md / "map.raw.pgm").write_bytes(b"P5\n2 2\n255\n\xfe\xfe\xfe\xfe")
+            (mir / "map.raw.pgm").write_bytes(b"P5\n2 2\n255\n\x00\x00\x00\x00")
+            my._copy_raw_backup_to_mirror(str(md), str(mir), str(pgm))
+            self.assertEqual((mir / "map.raw.pgm").read_bytes(), (md / "map.raw.pgm").read_bytes())
+        base = np.full((10, 10), 254, dtype=np.uint8)
+        live = base.copy()
+        live[2:7, 2:7] = 255
+        with tempfile.TemporaryDirectory() as td:
+            from PIL import Image
+            bp, lp = str(pathlib.Path(td) / "b.pgm"), str(pathlib.Path(td) / "l.pgm")
+            Image.fromarray(base, mode="L").save(bp, format="PPM")
+            Image.fromarray(live, mode="L").save(lp, format="PPM")
+            self.assertTrue(lr.zone_has_newly_opened_floor(bp, lp, [[0, 0], [1, 0], [1, 1], [0, 1]], {"resolution": 0.05, "origin": [0, 0, 0]}, min_cells=5))
+            rgb = np.full((10, 10, 3), (248, 250, 252), dtype=np.uint8)
+            mr._tint_live_diff(rgb, base, live)
+            self.assertEqual(tuple(rgb[4, 4]), (246, 250, 252))
+            mgr = SimpleNamespace(meta={"has_real_map": False}, mqtt_bridge=MagicMock())
+            rmh.refresh_patched_map_meta(mgr, {"map_pgm": bp, "map_yaml": str(pathlib.Path(td) / "m.yaml")})
+            self.assertTrue(mgr.meta["has_real_map"])
+            mgr.mqtt_bridge.publish_discovery.assert_called_once()
 
 
 if __name__ == "__main__":

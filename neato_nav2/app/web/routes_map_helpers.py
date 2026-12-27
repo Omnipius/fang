@@ -159,6 +159,15 @@ def notify_mqtt_discovery(mgr) -> None:
         mgr.mqtt_bridge.publish_discovery()
 
 
+def refresh_patched_map_meta(mgr, ap: dict) -> None:
+    if isinstance(getattr(mgr, "meta", None), dict):
+        from map_yaml import is_placeholder_map
+        mpgm = ap["map_pgm"]
+        myaml = ap.get("map_yaml") or os.path.join(ap.get("maps_dir") or os.path.dirname(mpgm), "map.yaml")
+        mgr.meta["has_real_map"] = not is_placeholder_map(mpgm, myaml)
+    notify_mqtt_discovery(mgr)
+
+
 def all_patches_valid(patches) -> bool:
     return isinstance(patches, list) and bool(patches) and all(valid_patch_item(p) for p in patches)
 

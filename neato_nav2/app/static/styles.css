@@ -136,7 +136,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 .menu-pop>summary::-webkit-details-marker{display:none}
 .menu-pop[open]>summary{border-color:var(--accent)}
 .menu-body{position:absolute;top:calc(100% + 4px);right:0;z-index:30;display:flex;flex-direction:column;gap:5px;min-width:190px;max-width:calc(100vw - 24px);max-height:calc(100vh - 72px);overflow-y:auto;padding:8px;border-radius:10px;background:var(--panel);border:1px solid var(--border);box-shadow:0 8px 24px rgba(0,0,0,0.35)}
-.menu-wide{min-width:250px}
+.menu-wide{min-width:min(250px,calc(100vw - 24px))}
 .calib-preset-bar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:end;margin:8px 0}
 .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:8px 0}
 .form-stack{display:flex;flex-direction:column;gap:6px;margin:8px 0}

@@ -417,12 +417,9 @@ inline bool side_brush_needs_disable() {
 }
 
 inline void queue_clean_motor_off(uint8_t bit, const char *needle, const char *off_cmd, const char *exclude = nullptr) {
+  (void) off_cmd;
   clear_aux_matching(needle, exclude);
-  if (queue_aux(off_cmd)) {
-    pending_clean_off_mask &= (uint8_t) ~bit;
-  } else {
-    pending_clean_off_mask |= bit;
-  }
+  pending_clean_off_mask |= bit;
 }
 
 inline void stop_clean_motor(esphome::uart::UARTComponent *uart, uint8_t bit, const char *needle, const char *off_cmd, const char *exclude = nullptr) {
@@ -685,6 +682,7 @@ inline void soft_stop_wheels(esphome::uart::UARTComponent *uart) {
 inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR, int spd) {
   clear_aux();
   ctrl_mode = MODE_IDLE;
+  move_allow_rear_touch = false;
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   pending_motor_update = false;

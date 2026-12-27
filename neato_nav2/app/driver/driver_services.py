@@ -418,6 +418,8 @@ class DriverServicesMixin:
 
     def _set_side_brush(self, turn_on: bool) -> tuple:
         if (skip_msg := self._side_brush_skip_msg(turn_on)):
+            if not turn_on:
+                self.side_brush_on = False
             return True, skip_msg
         if not self._side_brush_ready(turn_on):
             return False, "Not engaged"

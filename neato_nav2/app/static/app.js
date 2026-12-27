@@ -664,10 +664,15 @@ function robotDeleteTitle(busy, onlyOne) {
   if (busy) return 'Stop active job before deleting robots';
   return onlyOne ? 'Add another robot before deleting' : 'Delete an inactive robot';
 }
+function robotEditTitle(busy, hasActive) {
+  if (busy) return 'Stop active job before editing the active robot';
+  return hasActive ? 'Edit active robot' : 'Robot profiles unavailable';
+}
 function syncRobotActionButtons() {
   const onlyOne = (Array.isArray(robotsData.robots) ? robotsData.robots : []).length <= 1;
+  const hasActive = !!currentRobotObj();
   setRobotBtnState('btn_robot_del', onlyOne || robotActionsBusy, robotDeleteTitle(robotActionsBusy, onlyOne));
-  setRobotBtnState('btn_robot_edit', robotActionsBusy, robotActionsBusy ? 'Stop active job before editing the active robot' : 'Edit active robot');
+  setRobotBtnState('btn_robot_edit', robotActionsBusy || !hasActive, robotEditTitle(robotActionsBusy, hasActive));
 }
 function syncFloorSelectLock(flags) {
   const busy = floorSwitchInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn;
@@ -3077,6 +3082,7 @@ function clearCalibFlags() {
   calibCancelPending = false;
   calibPreserveErr = false;
   calibPollErrShown = false;
+  calibBlockedHintShown = false;
 }
 function openCalib() {
   closeMenus();
@@ -3304,6 +3310,7 @@ async function runCalibModalOp(btnId, fn) {
 }
 function renderFreshCalibSave(res, okMsg) {
   calibManualDirty = false;
+  calibPreserveErr = false;
   if (res.status) renderCalibData(res.status, { forceSync: true });
   setCalibStatusText(okMsg);
 }
@@ -3314,14 +3321,17 @@ async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots) {
 }
 async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots) {
   if (!res || res.success === false) {
-    if (isCalibModalFresh(myEp, mySeq)) setCalibStatusText(res?.message || res?.error || failMsg, true);
+    if (isCalibModalFresh(myEp, mySeq)) {
+      calibPreserveErr = true;
+      setCalibStatusText(res?.message || res?.error || failMsg, true);
+    }
     return;
   }
   await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots);
 }
 async function saveManualCalib() {
   const parsed = readManualCalibPayload();
-  if (parsed.error) { setCalibStatusText(parsed.error, true); return; }
+  if (parsed.error) { calibPreserveErr = true; setCalibStatusText(parsed.error, true); return; }
   const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
   await runCalibModalOp('btn_cal_save_manual', async () => {
     const res = await callApi('api/calibration/manual', parsed.payload, 'POST', { silentToast: true });
@@ -3341,6 +3351,7 @@ function applyAutoCalRes(res) {
   const msg = res?.message || res?.error || res?.status?.message || (isErr ? 'Auto-calibration failed.' : 'Auto-calibration started.');
   const el = document.getElementById('cal_auto_msg');
   if (el) el.innerText = msg;
+  calibPreserveErr = isErr;
   setCalibStatusText(msg, isErr);
   if (isErr) return;
   autoCalActive = true;
@@ -3349,10 +3360,10 @@ function applyAutoCalRes(res) {
   scheduleCalibPoll(true);
 }
 async function startAutoCalAll() {
-  const myEp = calibModalEpoch;
+  const myEp = calibModalEpoch, myActSeq = ++calibActionSeq;
   await runCalibModalOp('btn_cal_auto_all', async () => {
     const res = await callApi('api/calibration/auto_start', {}, 'POST', { silentToast: true });
-    if (myEp === calibModalEpoch) applyAutoCalRes(res);
+    if (myEp === calibModalEpoch && myActSeq === calibActionSeq) applyAutoCalRes(res);
   });
 }
 function currentRobotObj() {
@@ -3620,6 +3631,7 @@ function renderTuningModal(tuning, modelDefaults = tuningModelDefaults) {
   const schema = Array.isArray(robotsData.tuning_schema) ? robotsData.tuning_schema : [];
   const groups = TUNING_GROUPS.map(([gid, title]) => {
     const items = schema.filter((s) => s.group === gid);
+    if (!items.length) return null;
     const wrap = document.createElement('div');
     wrap.className = 'tuning-group';
     const h = document.createElement('div');
@@ -3627,7 +3639,7 @@ function renderTuningModal(tuning, modelDefaults = tuningModelDefaults) {
     h.textContent = title;
     appendChildren(wrap, [h, ...items.map((spec) => makeTuningRow(spec, tuning, modelDefaults))]);
     return wrap;
-  });
+  }).filter(Boolean);
   appendChildren(body, groups);
 }
 function showDialogOnce(id) {
@@ -3655,7 +3667,10 @@ function syncTuningButtons(disabled) {
   const flag = !!disabled || !tuningLoaded;
   setBtnDisabled('btn_tuning_save', flag);
   setBtnDisabled('btn_tuning_reset_all', flag);
-  (robotsData.tuning_schema || []).forEach((s) => setBtnDisabled(`tn_rst_${s.key}`, flag));
+  (robotsData.tuning_schema || []).forEach((s) => {
+    setBtnDisabled(`tn_rst_${s.key}`, flag);
+    setBtnDisabled(`tn_${s.key}`, flag);
+  });
 }
 async function openTuningModal() {
   closeMenus();
@@ -4032,7 +4047,14 @@ function clampMenuOffset(rect, menuW, winW) {
   const absLeft = Math.max(8, Math.min(maxLeft, rect.right - menuW));
   return Math.round(absLeft - rect.left);
 }
+function applyMenuMaxHeight(body, rect) {
+  const winH = typeof window !== 'undefined' ? Number(window.innerHeight || 0) : 0;
+  if (winH > 0 && Number.isFinite(rect?.bottom)) {
+    body.style.maxHeight = `${Math.max(120, Math.floor(winH - rect.bottom - 12))}px`;
+  }
+}
 function applyMenuOffset(body, rect) {
+  applyMenuMaxHeight(body, rect);
   const menuW = Math.max(168, body.getBoundingClientRect?.().width || 0);
   const winW = typeof window !== 'undefined' ? Number(window.innerWidth || 0) : 0;
   if (rect.right - menuW >= 8) {

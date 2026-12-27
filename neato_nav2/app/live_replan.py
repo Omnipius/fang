@@ -322,7 +322,7 @@ def _check_opened_floor(map_pgm: str, live_env_pgm: str, zone_poly: list, meta: 
     base_arr, live_arr = _load_pgm_pair_gray(map_pgm, live_env_pgm)
     if base_arr is None:
         return False
-    cleared = (base_arr < 230) & (live_arr >= 230)
+    cleared = ((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255)
     return bool(np.any(cleared)) and _cleared_in_expanded_zone(cleared, zone_poly, meta, tracker=tracker) >= eff_min
 
 
