@@ -253,10 +253,10 @@ class BumperSensorsMixin:
         return hits >= 2
 
     @staticmethod
-    def _scan_sector_stats(ranges: list) -> tuple:
+    def _scan_sector_stats(ranges: list, lds_min_m: float = 0.16, lds_max_m: float = 5.05) -> tuple:
         sector_min, sector_clear = {}, {}
         for center in (0, 45, 90, 135, 180, 225, 270, 315):
-            sector_min[center], sector_clear[center] = scan_sector_vals(ranges, center)
+            sector_min[center], sector_clear[center] = scan_sector_vals(ranges, center, lds_min_m, lds_max_m)
         return sector_min, sector_clear
 
     def _near_confirmed_angles(self, rx_o: float, ry_o: float) -> list:
@@ -356,7 +356,7 @@ class BumperSensorsMixin:
         """Scan 8 LIDAR sectors and drive toward the clearest direction."""
         if not self._escape_ready():
             return False
-        sector_min, sector_clear = self._scan_sector_stats(list(self.last_ranges))
+        sector_min, sector_clear = self._scan_sector_stats(list(self.last_ranges), float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05)))
         bumped_front, recent_rear = bool(self.last_bump_event_mask & 15), (time.monotonic() - self._last_rear_collision_ts) < 30.0
         tight_profile = self.motion_profile in ("edge", "clean")
         if not self._can_escape_back(prefer_back, recent_rear, sector_min, tight_profile, bumped_front):

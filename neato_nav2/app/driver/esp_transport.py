@@ -87,21 +87,28 @@ class EspTransportMixin:
         raw = os.environ.get(env_name, "").strip()
         return int(raw) if raw.isdigit() else None
 
+    def _try_send_geom2(self) -> bool:
+        sb_en = bool(getattr(self, "side_brush_enabled", False))
+        cmd2 = format_geom2_command(
+            self.kinematics,
+            max_lin=float(getattr(self, "max_linear_vel", 0.24)),
+            max_ang=float(getattr(self, "max_angular_vel", 0.75)),
+            lds_min_m=float(getattr(self, "lds_min_range_m", 0.16)),
+            lds_max_m=float(getattr(self, "lds_max_range_m", 5.05)),
+            cliff_mm=float(getattr(self, "cliff_sensor_mm", 80.0)),
+            stop_mm=self._opt_geom_int("stop_dist_mm", "NEATO_STOP_DIST_MM"),
+            vac_rearm=self._opt_geom_int("vac_rearm_rpm", "NEATO_VAC_REARM_RPM"),
+            brush_rearm=self._opt_geom_int("brush_rearm_rpm", "NEATO_BRUSH_REARM_RPM"),
+            side_brush=sb_en,
+        )
+        ok = "#ACK GEOM2" in self._handshake_cmd(cmd2, wait_s=1.0, expect="#ACK GEOM2")
+        if ok and sb_en:
+            self.bridge_caps["side_brush"] = True
+        return ok
+
     def _send_geom2_or_legacy(self, caps: dict):
-        if caps.get("proto", 1) >= 2:
-            cmd2 = format_geom2_command(
-                self.kinematics,
-                max_lin=float(getattr(self, "max_linear_vel", 0.24)),
-                max_ang=float(getattr(self, "max_angular_vel", 0.75)),
-                lds_min_m=float(getattr(self, "lds_min_range_m", 0.16)),
-                lds_max_m=float(getattr(self, "lds_max_range_m", 5.05)),
-                cliff_mm=float(getattr(self, "cliff_sensor_mm", 80.0)),
-                stop_mm=self._opt_geom_int("stop_dist_mm", "NEATO_STOP_DIST_MM"),
-                vac_rearm=self._opt_geom_int("vac_rearm_rpm", "NEATO_VAC_REARM_RPM"),
-                brush_rearm=self._opt_geom_int("brush_rearm_rpm", "NEATO_BRUSH_REARM_RPM"),
-            )
-            if "#ACK GEOM2" in self._handshake_cmd(cmd2, wait_s=1.0, expect="#ACK GEOM2"):
-                return
+        if caps.get("proto", 1) >= 2 and self._try_send_geom2():
+            return
         ack = self._handshake_cmd(format_geom_command(self.kinematics), wait_s=1.0, expect="#ACK GEOM")
         if "#ACK GEOM" not in ack:
             self.get_logger().warning(f"Bridge #GEOM skipped/unsupported: {ack!r}")

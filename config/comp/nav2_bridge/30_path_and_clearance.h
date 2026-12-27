@@ -78,7 +78,8 @@ inline bool find_carrot(float mx, float my, float base_lookahead, float &cx, flo
 
 inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
   if (chassis_is_round) {
-    float r_eff = fmaxf(d_rear_r, half_w_eff);
+    float base_r = fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r));
+    float r_eff = fmaxf(0.05f, base_r + (half_w_eff - d_half_w));
     return sqrtf(lx * lx + ly * ly) - r_eff;
   }
   // Never shrink front bumper reach inward when half_w_eff < d_half_w.

@@ -13,6 +13,7 @@ let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKe
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
+let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
 let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
@@ -306,7 +307,7 @@ function ensureBaseDispSize() {
 }
 function applyUnitZoomLayout() {
   cv.style.width = 'auto'; cv.style.height = 'auto';
-  cv.style.maxWidth = '100%'; cv.style.maxHeight = '70vh';
+  cv.style.maxWidth = '100%'; cv.style.maxHeight = '';
   const r = cv.getBoundingClientRect();
   if (r.width > 20 && r.height > 20) { baseDispW = r.width; baseDispH = r.height; }
 }
@@ -469,15 +470,30 @@ function syncMissionButtons(msState) {
   syncNavControlButtons(flags);
   syncCleanButtons(flags);
 }
+function isCalibBlocked(engaged) {
+  const ms = st.mission?.state;
+  return activeCalibFlag || engaged || isMappingStackMode(st.stack_mode) ||
+    (!!st.nav_state && st.nav_state !== 'standby') ||
+    ms === 'running' || ms === 'recharging' || !!st.docking_active;
+}
+function syncFloorDeleteButton() {
+  const btn = document.getElementById('btn_floor_del');
+  if (!btn) return;
+  const inactiveCount = knownFloors.filter((fl) => fl.id !== activeFloorId).length;
+  setBtnDisabled('btn_floor_del', inactiveCount === 0);
+  btn.title = inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
+}
 function syncCalibButtons(engaged) {
+  const blocked = isCalibBlocked(engaged);
   ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach(id => {
     const noSideSensor = id === 'btn_cal_rw' && calibWallSensor === 'none';
-    setBtnDisabled(id, activeCalibFlag || engaged || noSideSensor);
+    setBtnDisabled(id, blocked || noSideSensor);
   });
   setBtnDisabled('btn_calib_reset', activeCalibFlag);
   setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasCalibDraft);
   const cBtn = document.getElementById('btn_calib_cancel');
-  if (cBtn) { cBtn.hidden = !activeCalibFlag; cBtn.disabled = !activeCalibFlag; }
+  if (cBtn) cBtn.hidden = !activeCalibFlag;
+  setBtnDisabled('btn_calib_cancel', !activeCalibFlag);
 }
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
@@ -490,6 +506,7 @@ function syncButtonStates() {
   setBtnDisabled('btn_disengage', !engaged);
   setBtnDisabled('btn_engage', engaged);
   syncCalibButtons(engaged);
+  syncFloorDeleteButton();
   syncDrawButtons();
 }
 function syncDrawButtons() {
@@ -498,21 +515,41 @@ function syncDrawButtons() {
   setBtnDisabled('draw_undo_btn', polyPts.length === 0);
 }
 
+function configureDialogInput(modeName, opts, inp, sel) {
+  if (inp) { inp.hidden = modeName !== 'prompt'; inp.value = opts.value || ''; }
+  if (!sel) return;
+  const isSel = modeName === 'select';
+  sel.hidden = !isSel;
+  if (!isSel) return;
+  appendChildren(sel, (opts.options || []).map((o) => {
+    const opt = document.createElement('option');
+    opt.value = o.id; opt.textContent = o.name || o.id;
+    return opt;
+  }));
+}
+function dialogCancelValue(modeName) {
+  return (modeName === 'prompt' || modeName === 'select') ? null : false;
+}
+function dialogSubmitValue(modeName, inp, sel) {
+  if (modeName === 'prompt') return inp.value;
+  if (modeName === 'select') return sel ? sel.value : null;
+  return true;
+}
 function resolveFallbackDialog(msg, opts) {
   if (opts.mode === 'prompt') return Promise.resolve(prompt(msg, opts.value || ''));
+  if (opts.mode === 'select') return Promise.resolve(opts.options?.[0]?.id || null);
   if (opts.mode === 'confirm') return Promise.resolve(confirm(msg));
   alert(msg);
   return Promise.resolve(true);
 }
-function populateModalDialog(title, msg, opts, inp, cancelBtn) {
+function populateModalDialog(title, msg, opts, inp, sel, cancelBtn) {
   document.getElementById('ui_dlg_title').innerText = title;
   document.getElementById('ui_dlg_msg').innerText = msg;
-  inp.hidden = opts.mode !== 'prompt';
-  inp.value = opts.value || '';
+  configureDialogInput(opts.mode, opts, inp, sel);
   cancelBtn.hidden = opts.mode === 'alert';
 }
-function bindModalHandlers(dlg, opts, inp, okBtn, cancelBtn, form, resolve) {
-  const cancelVal = opts.mode === 'prompt' ? null : false;
+function bindModalHandlers(dlg, opts, inp, sel, okBtn, cancelBtn, form, resolve) {
+  const cancelVal = dialogCancelValue(opts.mode);
   const done = (val) => {
     okBtn.onclick = null; cancelBtn.onclick = null; dlg.oncancel = null;
     if (form) form.onsubmit = null;
@@ -520,7 +557,7 @@ function bindModalHandlers(dlg, opts, inp, okBtn, cancelBtn, form, resolve) {
     activeDialogPromise = null;
     resolve(val);
   };
-  const submitFn = (ev) => { ev?.preventDefault?.(); done(opts.mode === 'prompt' ? inp.value : true); };
+  const submitFn = (ev) => { ev?.preventDefault?.(); done(dialogSubmitValue(opts.mode, inp, sel)); };
   okBtn.onclick = submitFn;
   if (form) form.onsubmit = submitFn;
   cancelBtn.onclick = () => done(cancelVal);
@@ -529,19 +566,21 @@ function bindModalHandlers(dlg, opts, inp, okBtn, cancelBtn, form, resolve) {
 function runModalDialog(dlg, title, msg, opts) {
   return new Promise((resolve) => {
     const inp = document.getElementById('ui_dlg_input');
+    const sel = document.getElementById('ui_dlg_select');
     const cancelBtn = document.getElementById('ui_dlg_cancel');
     const okBtn = document.getElementById('ui_dlg_ok');
     const form = document.getElementById('ui_dlg_form');
-    populateModalDialog(title, msg, opts, inp, cancelBtn);
-    bindModalHandlers(dlg, opts, inp, okBtn, cancelBtn, form, resolve);
+    populateModalDialog(title, msg, opts, inp, sel, cancelBtn);
+    bindModalHandlers(dlg, opts, inp, sel, okBtn, cancelBtn, form, resolve);
     dlg.showModal();
-    if (!inp.hidden && inp.focus) inp.focus();
+    if (inp && !inp.hidden) inp.focus?.();
+    else if (sel && !sel.hidden) sel.focus?.();
   });
 }
 function showUiDialog(title, msg, opts = {}) {
   const dlg = document.getElementById('ui_dialog');
   if (!dlg || typeof dlg.showModal !== 'function') return resolveFallbackDialog(msg, opts);
-  if (activeDialogPromise || dlg.open) return Promise.resolve(opts.mode === 'prompt' ? null : false);
+  if (activeDialogPromise || dlg.open) return Promise.resolve(dialogCancelValue(opts.mode));
   activeDialogPromise = runModalDialog(dlg, title, msg, opts);
   return activeDialogPromise;
 }
@@ -591,22 +630,30 @@ function makeFloorOption(fl, activeId) {
 function isMissingFloorsErr(e) {
   return e?.status === 404;
 }
+function handleLoadFloorsError(e) {
+  if (isMissingFloorsErr(e)) { floorsLoaded = true; return; }
+  const msg = e.message || e;
+  if (!floorsLoaded) { startupLoadError = `Startup load error: ${msg}`; setApiBanner(startupLoadError); return; }
+  setFoot(`Floor list refresh failed: ${msg}`);
+  showToast(`Floor list refresh failed: ${msg}`);
+}
 async function loadFloors() {
   const sel = document.getElementById('floor_select');
   if (!sel) { floorsLoaded = true; return; }
   try {
     const res = await apiRequest('api/floors', null, 'GET');
-    const floors = Array.isArray(res.floors) ? res.floors : [];
-    const activeId = res.active_floor || res.active_floor_id;
-    appendChildren(sel, floors.map((fl) => makeFloorOption(fl, activeId)));
+    knownFloors = Array.isArray(res.floors) ? res.floors : [];
+    activeFloorId = String(res.active_floor || res.active_floor_id || '');
+    appendChildren(sel, knownFloors.map((fl) => makeFloorOption(fl, activeFloorId)));
     floorsLoaded = true;
+    if (metaLoaded && zonesLoaded) startupLoadError = '';
+    syncFloorDeleteButton();
   } catch (e) {
-    if (isMissingFloorsErr(e)) { floorsLoaded = true; return; }
-    startupLoadError = `Startup load error: ${e.message || e}`;
-    setApiBanner(startupLoadError);
+    handleLoadFloorsError(e);
   }
 }
 function resetFloorUiState() {
+  pollEpoch++;
   accumulatedPath = [];
   lastRunId = -1; lastPathRev = -1;
   preview = null; simPath = null; manualPreview = false; selectedRooms.clear();
@@ -618,11 +665,19 @@ function resetFloorUiState() {
   clearPreviewStats();
 }
 async function applyActivatedFloor(floorId, res) {
-  lastActiveFloor = String(res.active_floor || floorId);
   resetFloorUiState();
+  floorReloadDirty = true;
   await loadMeta();
   await refreshZones();
+  lastActiveFloor = String(res.active_floor || floorId);
+  activeFloorId = lastActiveFloor;
+  floorReloadDirty = false;
+  syncFloorDeleteButton();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
+}
+function reportFloorSwitchErr(msg) {
+  setFoot(msg);
+  showToast(msg);
 }
 async function switchFloor(floorId) {
   if (!floorId || floorSwitchInFlight) return;
@@ -630,10 +685,10 @@ async function switchFloor(floorId) {
   floorSwitchInFlight = true;
   try {
     const res = await apiRequest(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
-    if (res?.success === false) { setFoot(res.message || 'Floor switch failed.'); await loadFloors(); return; }
+    if (res?.success === false) { reportFloorSwitchErr(res.message || 'Floor switch failed.'); await loadFloors(); return; }
     await applyActivatedFloor(floorId, res || {});
   } catch (e) {
-    setFoot(`Floor switch failed: ${e.message || e}`);
+    reportFloorSwitchErr(`Floor switch failed: ${e.message || e}`);
     await loadFloors();
   } finally {
     floorSwitchInFlight = false;
@@ -658,12 +713,18 @@ async function renameFloor() {
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, { name: name.trim() }, 'PATCH');
   if (res && res.success !== false) await loadFloors();
 }
+async function pickInactiveFloorToDelete(inactive) {
+  if (inactive.length === 1) return inactive[0].id;
+  return showUiDialog('Delete Floor', 'Choose an inactive floor to delete:', { mode: 'select', options: inactive });
+}
 async function deleteFloor() {
-  const sel = document.getElementById('floor_select');
-  const fid = sel?.value;
-  if (!fid) return;
   closeMenus();
-  const ok = await showUiDialog('Delete Floor', `Delete floor "${sel.options?.[sel.selectedIndex]?.textContent || fid}" and its map/zones?`, { mode: 'confirm' });
+  const inactive = knownFloors.filter((fl) => fl.id !== activeFloorId);
+  if (!inactive.length) { showToast('Switch to another floor before deleting the active floor.'); return; }
+  const fid = await pickInactiveFloorToDelete(inactive);
+  if (!fid) return;
+  const target = inactive.find((fl) => fl.id === fid) || { id: fid, name: fid };
+  const ok = await showUiDialog('Delete Floor', `Delete floor "${target.name || fid}" and its map/zones?`, { mode: 'confirm' });
   if (!ok) return;
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, null, 'DELETE');
   if (res && res.success !== false) await loadFloors();
@@ -820,15 +881,18 @@ async function syncZonesVersionFromPoll() {
 }
 async function syncActiveFloorFromPoll() {
   const afl = String(st.active_floor || '');
-  if (afl && lastActiveFloor && afl !== lastActiveFloor) {
+  const needReload = !!afl && ((lastActiveFloor && afl !== lastActiveFloor) || floorReloadDirty);
+  if (needReload) {
     resetFloorUiState();
+    floorReloadDirty = true;
     await loadFloors(); await loadMeta(); await refreshZones();
+    floorReloadDirty = false;
     refreshMapImg(buildMapUrl('t=' + Date.now()));
   }
   if (afl) lastActiveFloor = afl;
 }
 function applyPolledUiState(m, s) {
-  if (m.state === 'running') manualPreview = false;
+  if (m.state === 'running') { manualPreview = false; simPath = null; }
   if (shouldAdoptServerPreview(m)) preview = st.preview;
   syncCleanedFromState(m);
   updateTargetPose(pickDisplayPose(s));
@@ -840,18 +904,24 @@ function applyPolledUiState(m, s) {
 function startupDataReady() {
   return metaLoaded && zonesLoaded && floorsLoaded;
 }
-async function fetchAndApplyState() {
-  if (!startupDataReady()) await ensureStartupLoaded();
-  await fetchMissionState();
-  if (startupLoadError) setApiBanner(startupLoadError);
+async function applySyncedState(ep) {
   await syncZonesVersionFromPoll();
   await syncActiveFloorFromPoll();
+  if (ep !== pollEpoch) return;
   const m = st.mission || {}, s = st.status || {};
   const envVer = Number(s.live_env_version || 0);
   await syncMapFromPoll(envVer, Date.now());
   lastLiveEnvVer = envVer;
   lastStackMode = st.stack_mode || 'standby';
   applyPolledUiState(m, s);
+}
+async function fetchAndApplyState() {
+  if (!startupDataReady()) await ensureStartupLoaded();
+  const ep = pollEpoch;
+  await fetchMissionState();
+  if (ep !== pollEpoch) return;
+  if (startupLoadError) setApiBanner(startupLoadError);
+  await applySyncedState(ep);
 }
 async function poll() {
   if (pollInFlight || floorSwitchInFlight) return;
@@ -877,11 +947,20 @@ async function stopMapping() {
   if (!(await uiConfirm('Stop the active mapping run? Unsaved progress may be lost.'))) return;
   await callApi('api/mapping/stop', {});
 }
+async function loadMetaSafe() {
+  try { await loadMeta(); return true; }
+  catch (e) { const msg = `Map metadata refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
+}
+async function refreshZonesSafe() {
+  try { await refreshZones(); return true; }
+  catch (e) { const msg = `Zone refresh failed: ${e.message || e}`; setFoot(msg); showToast(msg); return false; }
+}
 async function saveMap() {
   closeMenus();
   await withBusy('btn_save_map', async () => {
     const r = await callApi('api/mapping/save', {});
-    await loadMeta();
+    if (!r || r.success === false) return;
+    await loadMetaSafe();
     refreshMapImg(buildMapUrl('t=' + Date.now()));
     if (r.dock_calibration) {
       setFoot(`${r.message} | Dock cal: wall=${r.dock_calibration.dock_wall_target_m}m rear=${r.dock_calibration.dock_rear_angle_deg}deg`);
@@ -1147,9 +1226,10 @@ async function saveDrawnZone() {
   const isBo = mode === 'draw_bo';
   const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
   const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts });
-  if (r?.success !== false) setMode('select');
+  if (!r || r.success === false) return;
+  setMode('select');
   clearPreviewStats();
-  await refreshZones();
+  await refreshZonesSafe();
 }
 async function finishPoly() {
   if (mode === 'draw_divider') { await finishDivider(); return; }
@@ -1157,38 +1237,44 @@ async function finishPoly() {
   await withBusy('draw_save_btn', saveDrawnZone);
 }
 async function toggleKeepout(id) {
-  await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
+  const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
+  if (!r || r.success === false) return;
   clearPreviewStats();
-  await refreshZones();
+  await refreshZonesSafe();
 }
 async function delKeepout(id) {
   if (!(await uiConfirm('Delete this Keep-Out zone?'))) return;
-  await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE');
+  const r = await callApi(`api/zones/keepout/${encodeURIComponent(id)}`, null, 'DELETE');
+  if (!r || r.success === false) return;
   clearPreviewStats();
-  await refreshZones();
+  await refreshZonesSafe();
 }
 async function toggleBrushOff(id) {
-  await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {});
+  const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}/toggle`, {});
+  if (!r || r.success === false) return;
   clearPreviewStats();
-  await refreshZones();
+  await refreshZonesSafe();
 }
 async function delBrushOff(id) {
   if (!(await uiConfirm('Delete this Brush-Off zone?'))) return;
-  await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE');
+  const r = await callApi(`api/zones/brush_off/${encodeURIComponent(id)}`, null, 'DELETE');
+  if (!r || r.success === false) return;
   clearPreviewStats();
-  await refreshZones();
+  await refreshZonesSafe();
 }
 async function renameRoom(id, curName) {
   const nm = await uiPrompt('Room name:', curName || '');
   if (!nm || !nm.trim()) return;
-  await callApi(`api/zones/rooms/${encodeURIComponent(id)}/rename`, { name: nm.trim() });
-  await refreshZones();
+  const r = await callApi(`api/zones/rooms/${encodeURIComponent(id)}/rename`, { name: nm.trim() });
+  if (!r || r.success === false) return;
+  await refreshZonesSafe();
 }
 async function delDivider(id) {
   if (!(await uiConfirm('Delete this room divider and re-partition rooms?'))) return;
-  await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE');
+  const r = await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE');
+  if (!r || r.success === false) return;
   clearPreviewStats();
-  await refreshZones();
+  await refreshZonesSafe();
 }
 function applyPreviewResponse(res) {
   if (!res || res.success === false) { setFoot(res?.message || 'Route preview failed.'); return; }
@@ -1237,6 +1323,7 @@ async function simClean() {
 }
 async function dispatchCleanRequest(all) {
   manualPreview = false;
+  simPath = null;
   const quiet = !!document.getElementById('quiet_test_cb')?.checked;
   const res = await callApi('api/clean_zones', { zone_ids: all ? null : Array.from(selectedRooms), vacuum: !quiet, brush: !quiet, dock_after: true });
   if (res.stats) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
@@ -1369,8 +1456,9 @@ async function renameToggleZone(kind, item, fallbackName) {
   const nm = await uiPrompt(`${fallbackName} name:`, item.name || fallbackName);
   if (!nm || !nm.trim()) return;
   const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
-  await callApi(url, { id: item.id, name: nm.trim(), enabled: item.enabled !== false, polygon: item.polygon });
-  await refreshZones();
+  const r = await callApi(url, { id: item.id, name: nm.trim(), enabled: item.enabled !== false, polygon: item.polygon });
+  if (!r || r.success === false) return;
+  await refreshZonesSafe();
 }
 function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   const d = document.createElement('div');
@@ -1557,13 +1645,16 @@ function faultRecoveryHint(err, m) {
 function isMissionFaultState(m) {
   return m.state === 'fault' || m.state === 'error';
 }
+function setTextIfChanged(id, val) {
+  const el = document.getElementById(id);
+  if (el && el.innerText !== val) el.innerText = val;
+}
 function renderErrorBanner(err, m) {
   const eb = document.getElementById('err_banner');
   if (!err && !isMissionFaultState(m)) { eb.style.display = 'none'; return; }
   eb.style.display = 'flex';
-  document.getElementById('err_txt').innerText = err ? formatErrDetails(err) : (m.message || 'Mission fault');
-  const hintEl = document.getElementById('err_hint');
-  if (hintEl) hintEl.innerText = faultRecoveryHint(err, m);
+  setTextIfChanged('err_txt', err ? formatErrDetails(err) : (m.message || 'Mission fault'));
+  setTextIfChanged('err_hint', faultRecoveryHint(err, m));
 }
 function renderKeepoutBadge(ks) {
   const kb = document.getElementById('ko_sync');
@@ -1580,8 +1671,8 @@ function formatMissionText(m) {
 function renderStatus() {
   const s = st.status || {}, m = st.mission || {}, err = st.error_state || null;
   renderBadges(s, err);
-  document.getElementById('mission_txt').innerText = formatMissionText(m);
-  document.getElementById('motion_txt').innerText = formatMotionText(st.last_motion || null);
+  setTextIfChanged('mission_txt', formatMissionText(m));
+  setTextIfChanged('motion_txt', formatMotionText(st.last_motion || null));
   renderErrorBanner(err, m);
   renderKeepoutBadge(st.keepout_sync || {});
 }
@@ -2097,11 +2188,17 @@ function dismissMenuOutside(id, target) {
   const el = document.getElementById(id);
   if (el?.open && typeof el.contains === 'function' && !el.contains(target)) el.open = false;
 }
+function menuShouldFlipLeft(rect, menuW) {
+  if (!rect || rect.right >= menuW + 8) return false;
+  const winW = typeof window !== 'undefined' ? Number(window.innerWidth || 0) : 0;
+  return !winW || (winW - rect.left) >= rect.right;
+}
 function alignMenuBody(el) {
   const body = el.querySelector?.('.menu-body');
   if (!body?.style) return;
   const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-  const flipLeft = !!rect && rect.right < 180;
+  const menuW = Math.max(168, body.getBoundingClientRect?.().width || 0);
+  const flipLeft = menuShouldFlipLeft(rect, menuW);
   body.style.left = flipLeft ? '0' : '';
   body.style.right = flipLeft ? 'auto' : '';
 }

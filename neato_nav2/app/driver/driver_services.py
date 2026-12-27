@@ -482,8 +482,9 @@ class DriverServicesMixin:
         return True, f"Undocked to odom=({self.odom_x:.2f}, {self.odom_y:.2f}), ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V"
 
     def srv_undock(self, req, res):
-        if not self.engaged or not self.auto_mode or not self.sock:
-            res.success, res.message = False, "Engage robot first"
+        from driver.dock_controller_helpers import undock_abort_reason
+        if (reason := undock_abort_reason(self)):
+            res.success, res.message = False, reason
             return res
         with self.ctrl_lock:
             self.busy_maneuver = "undock"

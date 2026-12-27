@@ -67,7 +67,7 @@ class TestWaveGReviewFixes(unittest.TestCase):
 
         uart_h = _read(os.path.join(REPO_ROOT, "config", "comp", "nav2_bridge", "20_uart_and_sensors.h"))
         self.assertIn("wall_sensor_side != 0", uart_h)
-        self.assertIn("-side_s * py_w", uart_h)
+        self.assertIn("-side_s * (py_w + laser_y_offset)", uart_h)
 
     def test_standard_ros2_backend_ingest_external_scan_passes_now_m(self):
         called = []

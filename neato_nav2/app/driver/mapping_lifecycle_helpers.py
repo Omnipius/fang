@@ -99,18 +99,20 @@ def mirror_checkpoint_ha(ctrl, ha_ckpt: str, raw_img, yaml_text: str):
 
 
 def checkpoint_targets() -> tuple:
-    from web.paths import active_paths, ha_floor_mirror_dir
+    from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
     ckpt_dir, hd = os.path.join(active_paths()["maps_dir"], "checkpoint"), ha_floor_mirror_dir()
     ha_ckpt = os.path.join(hd, "checkpoint") if hd else ""
-    has_ha = bool(ha_ckpt) and os.path.isdir(os.path.dirname(ha_ckpt) or hd)
+    ok_root, _base = ha_mirror_root_available()
+    has_ha = bool(ha_ckpt) and ok_root
     return ckpt_dir, ha_ckpt, [ckpt_dir] + ([ha_ckpt] if has_ha else [])
 
 
 def save_mapping_targets() -> list:
-    from web.paths import active_paths, ha_floor_mirror_dir
+    from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
     targets = [active_paths()["maps_dir"]]
     hd = ha_floor_mirror_dir()
-    if hd and os.path.isdir(os.path.dirname(hd) or hd):
+    ok_root, _base = ha_mirror_root_available()
+    if hd and ok_root:
         targets.append(hd)
     return targets
 

@@ -154,7 +154,16 @@ def update_dock_odom_target(owner, m: dict, wrap_fn) -> None:
     owner._dock_target_odom_th = wrap_fn(float(getattr(owner, "odom_th", 0.0)) - yaw_err)
 
 
+def undock_abort_reason(owner) -> str:
+    if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False):
+        return "Undock not supported on ros2_cmd_vel backend"
+    return "" if (owner.engaged and owner.auto_mode and owner.sock) else "Engage robot first"
+
+
 def dock_abort_if_unengaged(owner, res) -> bool:
+    if getattr(getattr(owner, "backend", None), "uses_nav2_controller", False):
+        res.success, res.message = False, "Dock not supported on ros2_cmd_vel backend"
+        return True
     if owner.engaged and owner.auto_mode and owner.sock:
         return False
     res.success, res.message = False, "Engage robot first"

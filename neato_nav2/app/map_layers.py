@@ -71,9 +71,9 @@ def _yaml_for(image_name: str, res: float, ox: float, oy: float) -> str:
 
 
 def _ensure_mirror_subdir(mirror_dir: str) -> bool:
-    from web.paths import get_ha_mirror_dir
-    base = get_ha_mirror_dir()
-    if not (mirror_dir and base and os.path.isdir(base)):
+    from web.paths import ha_mirror_root_available
+    ok, _base = ha_mirror_root_available()
+    if not (mirror_dir and ok):
         return False
     os.makedirs(mirror_dir, exist_ok=True)
     return True

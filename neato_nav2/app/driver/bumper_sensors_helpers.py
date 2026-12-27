@@ -80,9 +80,9 @@ def chassis_clr_box(px: float, py: float, d_front_x: float, d_half_w: float) -> 
     return base - r_fil
 
 
-def scan_sector_vals(ranges: list, center: int) -> tuple:
+def scan_sector_vals(ranges: list, center: int, lds_min_m: float = 0.16, lds_max_m: float = 5.05) -> tuple:
     raw = [ranges[(center + d) % 360] for d in range(-20, 21)]
-    vals = sorted(filter(lambda v: 0.16 <= v <= 5.05, raw))
+    vals = sorted(filter(lambda v: lds_min_m <= v <= lds_max_m, raw))
     if len(vals) < 4:
         return 0.0, 0.0
     return vals[0], vals[max(0, int(0.20 * (len(vals) - 1)))]

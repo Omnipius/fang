@@ -1093,3 +1093,87 @@ test('Wave K UI fixes: Stop Map label/confirm, docking block, suffix mismatch re
   assert.equal(menuEl.open, false);
   assert.equal(focused, true);
 });
+
+test('Wave L UI fixes: inactive floor delete, startup error isolation, pollEpoch, safe mutations, calib busy, live-region guard, simPath clear, h1/wrap', async () => {
+  let failFloors = false;
+  let failMeta = false;
+  const ctx = loadAppSandbox((url, opt) => {
+    if (url.includes('api/floors') && (!opt || opt.method === 'GET')) {
+      if (failFloors) return { ok: false, status: 500, json: async () => ({ error: 'Temp floor fail' }) };
+      return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [{ id: 'f1', name: 'Main' }, { id: 'f2', name: 'Upstairs' }] }) };
+    }
+    if (url.includes('api/floors/f2/activate')) return { ok: true, status: 200, json: async () => ({ success: true, active_floor: 'f2' }) };
+    if (url.includes('api/meta')) {
+      if (failMeta) return { ok: false, status: 503, json: async () => ({ error: 'Meta down' }) };
+      return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    }
+    if (url.includes('api/zones/keepout/k1/toggle')) return { ok: false, status: 500, json: async () => ({ error: 'Toggle fail' }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true, stats: { waypoint_count: 5 } }) };
+  });
+  const { sandbox, getEl, fetches, setConfirm } = ctx;
+  // 1. loadFloors tracks inactive floors and disables Delete on 1 floor; deletes inactive floor on 2 floors
+  await sandbox.loadFloors();
+  assert.equal(getEl('btn_floor_del').disabled, false);
+  getEl('ui_dialog').showModal = undefined;
+  setConfirm(true);
+  fetches.length = 0;
+  await sandbox.deleteFloor();
+  assert.ok(fetches.some((f) => f.url === 'api/floors/f2' && f.opt?.method === 'DELETE'));
+  vm.runInContext(`knownFloors = [{ id: 'f1', name: 'Main' }]; activeFloorId = 'f1'; syncFloorDeleteButton();`, sandbox);
+  assert.equal(getEl('btn_floor_del').disabled, true);
+  // 2. Post-startup loadFloors failure does NOT poison startupLoadError
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; startupLoadError = "";', sandbox);
+  failFloors = true;
+  await sandbox.loadFloors();
+  assert.equal(vm.runInContext('startupLoadError', sandbox), '');
+  assert.equal(getEl('toast_box').hidden, false);
+  failFloors = false;
+  // 3. switchFloor leaves lastActiveFloor unchanged and sets floorReloadDirty when loadMeta fails; pollEpoch increments
+  vm.runInContext('lastActiveFloor = "f1";', sandbox);
+  const epBefore = vm.runInContext('pollEpoch', sandbox);
+  failMeta = true;
+  await sandbox.switchFloor('f2');
+  assert.equal(vm.runInContext('lastActiveFloor', sandbox), 'f1');
+  assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
+  assert.ok(vm.runInContext('pollEpoch', sandbox) > epBefore);
+  failMeta = false;
+  // 4. Failed zone mutation preserves preview_stats
+  getEl('preview_stats').innerText = 'Est. 1m 0s';
+  await sandbox.toggleKeepout('k1');
+  assert.equal(getEl('preview_stats').innerText, 'Est. 1m 0s');
+  // 5. alignMenuBody measures width, applyUnitZoomLayout clears maxHeight, setTextIfChanged avoids rewrite
+  const body = { style: {}, getBoundingClientRect: () => ({ width: 220 }) };
+  sandbox.alignMenuBody({ querySelector: () => body, getBoundingClientRect: () => ({ left: 10, right: 190 }) });
+  assert.equal(body.style.left, '0');
+  getEl('cv').style.maxHeight = '70vh';
+  sandbox.applyUnitZoomLayout();
+  assert.equal(getEl('cv').style.maxHeight, '');
+  let writes = 0;
+  let txtVal = 'Same';
+  Object.defineProperty(getEl('mission_txt'), 'innerText', { get: () => txtVal, set: (v) => { writes++; txtVal = v; }, configurable: true });
+  sandbox.setTextIfChanged('mission_txt', 'Same');
+  assert.equal(writes, 0);
+  sandbox.setTextIfChanged('mission_txt', 'Updated');
+  assert.equal(writes, 1);
+  // 6. syncCalibButtons respects non-engaged busy state and busyIds on cancel
+  vm.runInContext(`st = { stack_mode: 'mapping', nav_state: 'standby', status: { engaged: false }, mission: { state: 'idle' } }; activeCalibFlag = false; syncButtonStates();`, sandbox);
+  assert.equal(getEl('btn_cal_fw').disabled, true);
+  vm.runInContext(`activeCalibFlag = true; busyIds.add('btn_calib_cancel'); syncCalibButtons(false);`, sandbox);
+  assert.equal(getEl('btn_calib_cancel').disabled, true);
+  vm.runInContext(`busyIds.delete('btn_calib_cancel');`, sandbox);
+  // 7. simPath clears on dispatchCleanRequest and running state
+  vm.runInContext(`simPath = [[0,0],[1,1]];`, sandbox);
+  await sandbox.dispatchCleanRequest(true);
+  assert.equal(vm.runInContext('simPath', sandbox), null);
+  vm.runInContext(`simPath = [[0,0],[1,1]]; applyPolledUiState({ state: 'running' }, { engaged: true });`, sandbox);
+  assert.equal(vm.runInContext('simPath', sandbox), null);
+  // 8. index.html uses <h1> + ui_dlg_select; styles.css wraps banners and aligns --map-max-h
+  const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(html, /<h1>__ROBOT_NAME__ Control<\/h1>/);
+  assert.match(html, /id="ui_dlg_select"/);
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /\.banner\{[^}]*flex-wrap:wrap/);
+  assert.match(css, /overflow-wrap:anywhere/);
+  assert.match(css, /--map-max-h:58vh/);
+});

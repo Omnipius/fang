@@ -55,7 +55,7 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -
         rm -f "${ACTIVE_FLOOR_DIR}/dock_calibration.json"
     fi
     if [ "${HA_MAP_CHANGED}" = "1" ]; then
-        rm -f "${ACTIVE_MAPS_DIR}/last_pose.json"
+        rm -f "${ACTIVE_MAPS_DIR}/last_pose.json" "${ACTIVE_MAPS_DIR}/map_live_plan.pgm" "${ACTIVE_MAPS_DIR}/map_live_plan.yaml" "${ACTIVE_MAPS_DIR}/live_env_delta.npy"
         if [ -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" ]; then
             cp -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
         else

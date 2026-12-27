@@ -147,9 +147,9 @@ def format_geom_command(k: dict) -> str:
     )
 
 
-def format_geom2_command(k: dict, max_lin: float = 0.24, max_ang: float = 0.75, lds_min_m: float = 0.16, lds_max_m: float = 5.05, cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None, stop_mm=None, vac_rearm=None, brush_rearm=None) -> str:
+def format_geom2_command(k: dict, max_lin: float = 0.24, max_ang: float = 0.75, lds_min_m: float = 0.16, lds_max_m: float = 5.05, cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None, stop_mm=None, vac_rearm=None, brush_rearm=None, side_brush: bool = False) -> str:
     """Build extended #GEOM2 key=value command for proto>=2 bridges."""
-    return format_geom2_fields(_normalize_kinematics(k), max_lin, max_ang, lds_min_m, lds_max_m, cliff_mm=cliff_mm, clean_lin=clean_lin, edge_lin=edge_lin, stop_mm=stop_mm, vac_rearm=vac_rearm, brush_rearm=brush_rearm)
+    return format_geom2_fields(_normalize_kinematics(k), max_lin, max_ang, lds_min_m, lds_max_m, cliff_mm=cliff_mm, clean_lin=clean_lin, edge_lin=edge_lin, stop_mm=stop_mm, vac_rearm=vac_rearm, brush_rearm=brush_rearm, side_brush=side_brush)
 
 
 def format_cpp_snippet(k: dict) -> str:
@@ -333,6 +333,8 @@ class KinematicsCalibrator:
         cand["turret_to_front_m"], cand["turret_to_rear_m"] = round(t_front_mm / 1000.0, 4), round(t_rear_mm / 1000.0, 4)
         lx_mm = self._apply_spin_preview(cand, sp)
         cand["d_front_x"], cand["d_rear_r"] = round((t_front_mm + lx_mm) / 1000.0, 4), round((t_rear_mm - lx_mm) / 1000.0, 4)
+        from kinematics_calibrator_helpers import sync_round_preview_radius
+        sync_round_preview_radius(cand, saved)
         return cand
 
     def start_step(self, step_name: str):

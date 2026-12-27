@@ -53,19 +53,20 @@ def _load_floor_meta(fp: dict, floor_id: str = "") -> tuple:
     return meta, synced
 
 
-def _maybe_recompute_floor_rooms(mgr, fp: dict, meta: dict, synced: bool) -> None:
+def _maybe_recompute_floor_rooms(zm, fp: dict, meta: dict, synced: bool) -> None:
     if not meta.get("has_real_map"):
         return
-    if synced or not (mgr.zones_mgr.get_all() or {}).get("cleaning_zones"):
-        mgr.zones_mgr.recompute_rooms(meta, fp["map_pgm"])
+    if synced or not (zm.get_all() or {}).get("cleaning_zones"):
+        zm.recompute_rooms(meta, fp["map_pgm"])
 
 
 def _reload_mgr_for_floor(mgr, fp: dict, mission=None, floor_id: str = "") -> dict:
     meta, synced = _load_floor_meta(fp, floor_id=floor_id)
+    new_zm = ZonesManager(fp["zones_json"])
+    _maybe_recompute_floor_rooms(new_zm, fp, meta, synced)
+    new_zm.compile_keepout_mask(meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
     mgr.meta = meta
-    mgr.zones_mgr = ZonesManager(fp["zones_json"])
-    _maybe_recompute_floor_rooms(mgr, fp, meta, synced)
-    mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
+    mgr.zones_mgr = new_zm
     _reset_floor_overlays(mgr, mission=mission, pose_path=fp["last_pose_json"])
     _refresh_mqtt(mgr)
     return meta

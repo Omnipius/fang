@@ -41,6 +41,11 @@ BRIDGE_SWITCH = os.environ.get("NEATO_BRIDGE_SWITCH", "").strip()
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "").strip()
 
 
+def default_suction_preset() -> str:
+    raw = os.environ.get("NEATO_SUCTION_PRESET", "normal").strip().lower()
+    return raw if raw in ("eco", "normal", "turbo") else "normal"
+
+
 def _turn_bridge_switch_off(logger):
     """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
     if not BRIDGE_SWITCH or not SUPERVISOR_TOKEN:

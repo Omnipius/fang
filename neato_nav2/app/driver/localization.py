@@ -26,7 +26,7 @@ from driver.localization_helpers import (
 class LocalizationMixin:
     def _try_back_for_spin(self) -> bool:
         lo, hi = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
-        t_rear = float((getattr(self, "kinematics", None) or {}).get("d_rear_r", 0.1836)) + 0.095
+        t_rear = max(0.02, float((getattr(self, "kinematics", None) or {}).get("d_rear_r", 0.1836)) + float((getattr(self, "kinematics", None) or {}).get("laser_x_offset", -0.0929))) + 0.095
         if not self._rear_spin_clear(lo, hi, t_rear):
             self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
             self._clear_costmaps()

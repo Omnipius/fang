@@ -138,6 +138,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 9 && memcmp(p, "vac_rearm", 9) == 0) vac_rearm_rpm = (int) clampf(v, 0.0f, 5000.0f);
       else if (klen == 11 && memcmp(p, "brush_rearm", 11) == 0) brush_rearm_rpm = (int) clampf(v, 0.0f, 2000.0f);
       else if (klen == 8 && memcmp(p, "cliff_mm", 8) == 0) cliff_thresh_mm = clampf(v, 30.0f, 300.0f);
+      else if (klen == 10 && memcmp(p, "side_brush", 10) == 0) cap_side_brush = (v >= 0.5f);
       else if (klen == 5 && p[0] == 'p' && p[1] >= '0' && p[1] <= '3' && p[2] == '_') {
         int slot = p[1] - '0';
         int deg = (v < 0.0f) ? -1 : (int) clampf(v, 0.0f, 359.0f);

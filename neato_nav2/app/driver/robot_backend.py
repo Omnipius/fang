@@ -119,9 +119,23 @@ class FangEsp32Backend(RobotBackend):
         return dict(getattr(self.driver, "bridge_caps", None) or _DEFAULT_ESP_CAPS)
 
 
+def _wrapped_angle_diff(angle_min: float, angle_inc: float, deg: int) -> float:
+    ang = math.radians(deg)
+    return ((ang - angle_min) if angle_inc > 0 else (angle_min - ang)) % (2.0 * math.pi)
+
+
+def _scan_ray_index(n_rays: int, angle_min: float, angle_inc: float, deg: int) -> int:
+    step = abs(angle_inc)
+    diff = _wrapped_angle_diff(angle_min, angle_inc, deg)
+    idx = int(round(diff / step))
+    if idx == n_rays and abs(2.0 * math.pi - diff) <= 0.51 * step:
+        return 0
+    return idx if (0 <= idx < n_rays and abs(diff - idx * step) <= step) else -1
+
+
 def _resample_scan_ray(ranges_in: list, angle_min: float, angle_inc: float, deg: int, r_min: float, r_max: float) -> float:
-    idx = int(round((math.radians(deg) - angle_min) / angle_inc))
-    if not (0 <= idx < len(ranges_in)):
+    idx = _scan_ray_index(len(ranges_in), angle_min, angle_inc, deg)
+    if idx < 0:
         return float("inf")
     val = float(ranges_in[idx])
     return val if (math.isfinite(val) and r_min <= val <= r_max) else float("inf")

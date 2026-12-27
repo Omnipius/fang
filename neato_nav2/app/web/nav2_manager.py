@@ -27,6 +27,7 @@ from web.config import (
     _ha_button_for,
     _ha_press_button,
     _turn_bridge_switch_off,
+    default_suction_preset,
     load_map_meta,
 )
 from web.mapping_mixin import MappingManagerMixin
@@ -72,6 +73,7 @@ class Nav2Manager(MappingManagerMixin):
         self._drv_port = int(_u.port or 8098)
         self.mqtt_bridge = None
         self.docking_active = False
+        self.suction_preset = default_suction_preset()
         self.zones_version = 0
         self.latest_status = _default_status()
         self.latest_scan = []

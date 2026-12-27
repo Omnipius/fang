@@ -110,6 +110,21 @@ def _replace_yaml_scalar_lt(text: str, key: str, value_str: str, max_existing: f
     return pat.sub(lambda m: f"{m.group(1)}{value_str}" if float(m.group(2)) < max_existing else m.group(0), text)
 
 
+def publish_laser_tf_enabled() -> bool:
+    raw = os.environ.get("NEATO_PUBLISH_LASER_TF", "").strip().lower()
+    return True if not raw else raw not in ("0", "false", "no", "off")
+
+
+def _apply_vel_overrides(out: str) -> str:
+    max_v = _env_float("NEATO_MAX_LIN", 0.0)
+    if max_v > 0.0:
+        out = _replace_yaml_scalar(out, "desired_linear_vel", f"{max_v:.2f}")
+    max_w = _env_float("NEATO_MAX_ANG", 0.0)
+    if max_w > 0.0:
+        out = _replace_yaml_scalar(out, "rotate_to_heading_angular_vel", f"{max_w:.2f}")
+    return out
+
+
 def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float, map_paths: dict = None) -> str:
     fp_str = json.dumps(build_footprint_polygon(kin))
     out = _replace_yaml_scalar(text, "footprint", f'"{fp_str}"')
@@ -121,9 +136,7 @@ def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: flo
     out = _replace_yaml_scalar_lt(out, "obstacle_max_range", f"{max(1.2, lds_max_m - 1.0):.2f}", 20.0)
     half_w = float(kin.get("chassis_radius_m", kin.get("d_half_w", 0.168))) if str(kin.get("chassis_shape", "")).lower() == "round" else float(kin.get("d_half_w", 0.168))
     out = _replace_yaml_scalar(out, "inflation_radius", f"{max(0.10, round(half_w + 0.027, 3)):.3f}")
-    max_v = _env_float("NEATO_MAX_LIN", 0.0)
-    if max_v > 0.0:
-        out = _replace_yaml_scalar(out, "desired_linear_vel", f"{max_v:.2f}")
+    out = _apply_vel_overrides(out)
     return _apply_map_path_overrides(out, map_paths) if map_paths else out
 
 

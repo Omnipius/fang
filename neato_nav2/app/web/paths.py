@@ -70,6 +70,7 @@ _MIRROR_OPTIONAL_PRUNE = (
     "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml",
     "map_ir.pgm", "map_ir.yaml", "furniture_outlines.json",
     "sensor_features.json", "map_aux.npz", "map.posegraph", "map.data",
+    "map_live_plan.pgm", "map_live_plan.yaml", "live_env_delta.npy",
 )
 
 
@@ -118,6 +119,12 @@ def sync_floor_mirror_if_changed(maps_dir: str, floor_dir: str, mirror_dir: str)
 def get_data_dir() -> str:
     """Return base writable data directory (NEATO_DATA_DIR or /data)."""
     return os.environ.get("NEATO_DATA_DIR", "/data").strip() or "/data"
+
+
+def ha_mirror_root_available() -> tuple:
+    base = get_ha_mirror_dir()
+    ok = bool(base and (os.path.isdir(base) or os.path.isdir(os.path.dirname(base) or base)))
+    return ok, base
 
 
 def get_ha_mirror_dir() -> str:

@@ -574,7 +574,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px_w = (px_raw + py_raw * u) * inv_s;
     float py_w = (py_raw - px_raw * u) * inv_s;
-    float ry_w = -side_s * py_w;
+    float ry_w = -side_s * (py_w + laser_y_offset);
     if (px_w >= -0.26f && px_w <= 0.34f &&
         ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
         n_rw < 64) {
@@ -657,20 +657,19 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float r = dm * 0.001f;
     float px_raw = r * lut_cos_deg[deg];
     float py_raw = r * lut_sin_deg[deg];
-    float ry_raw = -side_s * py_raw;
-    float fb_wall_max = (px_raw > 0.14f) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
-    if (px_raw > 0.05f && ry_raw <= fb_wall_max && ry_raw >= -(d_half_w + 0.010f)) {
-      if (px_raw < lds_scan_front_box_nofit) lds_scan_front_box_nofit = px_raw;
-      bool on_side_wall = (lds_edge_fit_valid && wall_sensor_side != 0 && ry_raw > 0.05f &&
-                           (ry_raw >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px_raw) - 0.025f));
-      if (!on_side_wall && px_raw < lds_scan_front_box_fit) lds_scan_front_box_fit = px_raw;
-    }
-    if (is_pillar_blind_deg(deg)) continue;
     float u = lds_lat_offset_m / r;
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
-    float ry_pt = -side_s * py;
+    float ry_pt = -side_s * (py + laser_y_offset);
+    float fb_wall_max = (px > 0.14f) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
+    if (px > 0.05f && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
+      if (px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = px;
+      bool on_side_wall = (lds_edge_fit_valid && wall_sensor_side != 0 && ry_pt > 0.05f &&
+                           (ry_pt >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.025f));
+      if (!on_side_wall && px < lds_scan_front_box_fit) lds_scan_front_box_fit = px;
+    }
+    if (is_pillar_blind_deg(deg)) continue;
     if (wall_sensor_side != 0 && px >= 0.08f && px <= intr_x_max &&
         ry_pt >= (d_half_w - 0.045f) && ry_pt <= (d_half_w - 0.002f)) {
       if (ry_pt <= (d_half_w - 0.004f)) lds_scan_fr_intrude_nofit++;

@@ -142,14 +142,15 @@ def _blind_sector_pair(sectors, idx: int) -> str:
     return f" p{idx}_lo=-1 p{idx}_hi=-1"
 
 
-def _format_blind_sector_fields(sectors) -> str:
-    return "" if sectors is None else "".join(_blind_sector_pair(sectors, i) for i in range(4))
+def _format_blind_sector_fields(sectors, side_brush: bool = False) -> str:
+    base = "" if sectors is None else "".join(_blind_sector_pair(sectors, i) for i in range(4))
+    return f"{base} side_brush=1" if side_brush else base
 
 
 def format_geom2_fields(
     nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float,
     cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None,
-    stop_mm=None, vac_rearm=None, brush_rearm=None,
+    stop_mm=None, vac_rearm=None, brush_rearm=None, side_brush: bool = False,
 ) -> str:
     cw = 1 if nk.get("lds_is_cw") else 0
     is_round = 1 if str(nk.get("chassis_shape", "")).strip().lower() == "round" else 0
@@ -157,7 +158,7 @@ def format_geom2_fields(
     mv = float(max_lin)
     cv = min(mv, 0.22) if clean_lin is None else float(clean_lin)
     ev = min(mv, 0.09) if edge_lin is None else float(edge_lin)
-    opt = _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm) + _format_blind_sector_fields(nk.get("blind_sectors_deg"))
+    opt = _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm) + _format_blind_sector_fields(nk.get("blind_sectors_deg"), side_brush)
     return (
         f"#GEOM2 wb={nk['wheel_base_m']:.4f} dfx={nk['d_front_x']:.4f} "
         f"dhw={nk['d_half_w']:.4f} drr={nk['d_rear_r']:.4f} "
@@ -218,8 +219,38 @@ def parse_kv_entry(out: dict, line: str):
         out[parts[0]] = parts[1]
 
 
-def lds_tuple_valid(err: int, dist: int) -> bool:
-    return err == 0 and 140 <= dist <= 5000
+def _round_dim_deltas(cand: dict, saved: dict, base_r: float) -> list:
+    return [float(cand[k]) for k in ("d_half_w", "d_front_x", "d_rear_r") if k in cand and abs(float(cand[k]) - float(saved.get(k, base_r))) > 1e-5]
+
+
+def sync_round_preview_radius(cand: dict, saved: dict) -> None:
+    if str(cand.get("chassis_shape", "")).strip().lower() != "round":
+        return
+    base_r = float(saved.get("chassis_radius_m", saved.get("d_half_w", 0.168)))
+    deltas = _round_dim_deltas(cand, saved, base_r)
+    r = round(max(deltas) if deltas else base_r, 4)
+    cand["chassis_radius_m"] = cand["d_front_x"] = cand["d_half_w"] = cand["d_rear_r"] = cand["corner_r"] = r
+
+
+def _env_lds_mm_bounds() -> tuple:
+    raw_min = os.environ.get("NEATO_LDS_MIN_RANGE_M", "").strip()
+    raw_max = os.environ.get("NEATO_LDS_MAX_RANGE_M", "").strip()
+    try:
+        r_min = max(0.05, min(0.50, float(raw_min))) if raw_min else 0.14
+    except ValueError:
+        r_min = 0.14
+    try:
+        r_max = max(1.5, min(15.0, float(raw_max))) if raw_max else 5.0
+    except ValueError:
+        r_max = 5.0
+    return int(round(r_min * 1000.0)), int(round(r_max * 1000.0))
+
+
+def lds_tuple_valid(err: int, dist: int, min_mm: int = None, max_mm: int = None) -> bool:
+    lo, hi = _env_lds_mm_bounds()
+    eff_lo = lo if min_mm is None else int(min_mm)
+    eff_hi = hi if max_mm is None else int(max_mm)
+    return err == 0 and eff_lo <= dist <= eff_hi
 
 
 def recv_chunk_into(sock: socket.socket, buf: bytearray) -> bool:

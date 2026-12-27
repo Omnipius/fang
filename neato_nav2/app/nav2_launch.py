@@ -7,15 +7,8 @@ from launch import LaunchDescription
 from launch.actions import ExecuteProcess
 from launch_ros.actions import Node
 
-from launch_geom import laser_tf_args, use_nav2_controller, write_runtime_nav2_params
+from launch_geom import laser_tf_args, publish_laser_tf_enabled, use_nav2_controller, write_runtime_nav2_params
 from web.paths import app_script_path
-
-
-def _env_enabled(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return default
-    return raw not in ("0", "false", "no", "off")
 
 
 def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
@@ -30,7 +23,7 @@ def build_nav2_launch_description(driver_cmd: list) -> LaunchDescription:
         "planner_server",
     ]
     nodes = []
-    if _env_enabled("NEATO_PUBLISH_LASER_TF", True):
+    if publish_laser_tf_enabled():
         nodes.append(
             Node(
                 package="tf2_ros",
