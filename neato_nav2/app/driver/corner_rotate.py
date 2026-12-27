@@ -5,6 +5,7 @@
 import math
 import time
 
+from chassis_geom import chassis_front_x_m, chassis_half_w_m, turret_extent_rear_m
 from driver.geom_utils import wrap_angle
 
 
@@ -45,7 +46,7 @@ class CornerRotateMixin:
         vals = self._rear_arc_ranges()
         if not vals:
             return default_m
-        t_rear = max(0.02, float(self.kinematics.get("d_rear_r", 0.1836)) + float(self.kinematics.get("laser_x_offset", -0.0929)))
+        t_rear = turret_extent_rear_m(getattr(self, "kinematics", None))
         return max(0.0, min(max_m, min(vals) - (t_rear + 0.04)))
 
     def _send_rotate_and_wait(self, tyaw: float, timeout_s: float) -> str:
@@ -62,13 +63,12 @@ class CornerRotateMixin:
 
     def _rear_clear_for_turn_back(self) -> bool:
         lo, hi = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.0))
-        kin = getattr(self, "kinematics", None) or {}
-        t_rear = max(0.02, float(kin.get("d_rear_r", 0.1836)) + float(kin.get("laser_x_offset", -0.0929)))
+        t_rear = turret_extent_rear_m(getattr(self, "kinematics", None))
         return self._rear_vals_min(self.last_ranges, lo, hi) > (t_rear + 0.16) and (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) >= 30.0
 
     def _maybe_back_before_rotate(self, pre_err: float):
         kin = getattr(self, "kinematics", None) or {}
-        d_fx, d_hw = float(kin.get("d_front_x", 0.1525)), float(kin.get("d_half_w", 0.1680))
+        d_fx, d_hw = chassis_front_x_m(kin), chassis_half_w_m(kin)
         thresh = max(0.20, math.hypot(d_fx, d_hw) + 0.028)
         if not self._front_corner_tight(thresh, turn_rad=pre_err) or not self._rear_clear_for_turn_back():
             return

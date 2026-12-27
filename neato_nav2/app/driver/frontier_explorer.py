@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from chassis_geom import turret_extent_rear_m
 from driver.frontier_explorer_helpers import (
     driver_on_ext_power,
     driver_slam_raw,
@@ -150,8 +151,7 @@ class FrontierExplorer:
         return raw, np.zeros_like(raw, dtype=bool), res, ox, oy
 
     def _safe_backoff(self):
-        kin = getattr(self.driver, "kinematics", None) or {}
-        t_rear = max(0.02, float(kin.get("d_rear_r", 0.1836)) + float(kin.get("laser_x_offset", -0.0929)))
+        t_rear = turret_extent_rear_m(getattr(self.driver, "kinematics", None))
         lds_min_m = float(getattr(self.driver, "lds_min_range_m", 0.16))
         lds_max_m = float(getattr(self.driver, "lds_max_range_m", 5.05))
         rear_min = _arc_min_range(getattr(self.driver, "last_ranges", []), 155, 205, lds_min_m=lds_min_m, lds_max_m=lds_max_m)

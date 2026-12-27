@@ -9,6 +9,7 @@ from aiohttp import web
 from coverage_planner import plan_coverage
 from kinematic_sim import simulate_plan
 from kinematics_calibrator import load_kinematics
+from web.mission_runner import mission_is_busy
 from web.paths import active_paths
 from web.routes_control import run_bg
 
@@ -65,6 +66,7 @@ def _start_clean_in_remap(mission, zone_ids, data: dict, lane_sp: float) -> dict
             bool(data.get("vacuum", False)), bool(data.get("brush", False)),
             bool(data.get("dock_after", False)), lane_sp,
             True, bool(data.get("auto_save", False)), bool(data.get("skip_furniture_loops", True)),
+            _lock_held=True,
         )
     finally:
         _MAPPING_OP_LOCK.release()
@@ -76,6 +78,23 @@ async def _read_json_dict(request) -> dict:
         return body if isinstance(body, dict) else {}
     except Exception:
         return {}
+
+
+async def _read_body_bytes(request):
+    import inspect
+    read_fn = getattr(request, "read", None)
+    return await read_fn() if inspect.iscoroutinefunction(read_fn) else None
+
+
+async def _read_json_obj_strict(request) -> tuple:
+    raw = await _read_body_bytes(request)
+    if raw is not None and not raw.strip():
+        return {}, None
+    try:
+        body = await request.json()
+    except Exception:
+        return None, "Invalid JSON payload"
+    return (body, None) if isinstance(body, dict) else (None, "JSON object required")
 
 
 async def _h_brush_off_upsert(mgr, request):
@@ -205,13 +224,11 @@ async def _h_reset_rooms(mgr, _request):
 
 
 def _mission_is_active(mission) -> bool:
-    if mission is None:
-        return False
-    return (mission.get_status() or {}).get("state") in ("running", "paused", "recharging", "stopping")
+    return mission_is_busy(mission)
 
 
 def _is_str_list(raw) -> bool:
-    return isinstance(raw, list) and all(isinstance(z, str) for z in raw)
+    return isinstance(raw, list) and all(isinstance(z, str) and bool(z.strip()) for z in raw)
 
 
 def _parse_zone_ids(data: dict, default_val=None, reject_empty: bool = False):
@@ -224,7 +241,9 @@ def _parse_zone_ids(data: dict, default_val=None, reject_empty: bool = False):
 
 
 async def _h_preview(mgr, mission, request):
-    data = await _read_json_dict(request)
+    data, body_err = await _read_json_obj_strict(request)
+    if body_err is not None:
+        return web.json_response({"success": False, "message": body_err}, status=400)
     zone_ids, err = _parse_zone_ids(data, default_val=[])
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
@@ -238,7 +257,9 @@ async def _h_preview(mgr, mission, request):
 
 
 async def _h_simulate(mgr, mission, request):
-    data = await _read_json_dict(request)
+    data, body_err = await _read_json_obj_strict(request)
+    if body_err is not None:
+        return web.json_response({"success": False, "message": body_err}, status=400)
     zone_ids, err = _parse_zone_ids(data, default_val=[])
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
@@ -251,26 +272,30 @@ async def _h_simulate(mgr, mission, request):
     return web.json_response(res)
 
 
+def _json_with_status(res):
+    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
+    return web.json_response(res, status=status)
+
+
 async def _h_clean_remap(mission, zone_ids, data: dict):
     lane_sp, err = _parse_remap_clean_opts(data)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    res = await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp)
-    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
-    return web.json_response(res, status=status)
+    return _json_with_status(await run_bg(_start_clean_in_remap, mission, zone_ids, data, lane_sp))
 
 
 async def _h_clean(mgr, mission, request):
     if getattr(getattr(mgr, "calibrator", None), "active", False) is True:
         return web.json_response({"success": False, "message": "Stop hardware calibration before cleaning"}, status=409)
-    data = await _read_json_dict(request)
+    data, body_err = await _read_json_obj_strict(request)
+    if body_err is not None:
+        return web.json_response({"success": False, "message": body_err}, status=400)
     zone_ids, err = _parse_zone_ids(data, default_val=None, reject_empty=True)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
     if getattr(mgr, "stack_mode", "") == "remap":
         return await _h_clean_remap(mission, zone_ids, data)
-    res = await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True)))
-    return web.json_response(res)
+    return _json_with_status(await run_bg(mission.start, zone_ids, bool(data.get("vacuum", True)), bool(data.get("brush", True)), bool(data.get("dock_after", True))))
 
 
 def _make_zone_handlers(mgr, mission) -> dict:

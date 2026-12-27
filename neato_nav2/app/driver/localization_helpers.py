@@ -4,6 +4,8 @@
 
 import math
 
+from chassis_geom import turret_extent_rear_m  # noqa: F401
+
 
 def can_spin_relocalize(engaged: bool, auto_mode: bool, sock, wheel_drops) -> bool:
     return bool(engaged and auto_mode and sock and not wheel_drops)

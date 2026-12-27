@@ -89,12 +89,30 @@ def _first_doc_line_idx(lines: list, start_idx: int = 0) -> int:
     return -1
 
 
+def _is_yaml_prop(s: str) -> bool:
+    return s.startswith("!") or s.startswith("&")
+
+
+def _strip_yaml_props(rest: str) -> str:
+    s = rest.lstrip()
+    while s and _is_yaml_prop(s):
+        parts = s.split(None, 1)
+        s = parts[1].lstrip() if len(parts) > 1 else ""
+    return "" if s.startswith("#") else s
+
+
+def _is_doc_sep(ln: str, marker: str) -> bool:
+    s = ln.strip()
+    return s.startswith(marker) and (len(s) == 3 or s[3].isspace())
+
+
 def _doc_start_kind(ln: str) -> str:
-    s = ln.lstrip()
-    if not s.startswith("---"):
+    if not _is_doc_sep(ln, "---"):
         return ""
-    rest = s[3:].strip()
-    return "bare" if (not rest or rest.startswith("#")) else "flow"
+    rem = _strip_yaml_props(ln.lstrip()[3:])
+    if not rem:
+        return "bare"
+    return "flow" if rem.startswith("{") else "inline"
 
 
 def _doc_body_idx(lines: list) -> tuple:
@@ -105,10 +123,127 @@ def _doc_body_idx(lines: list) -> tuple:
     return dir_i, doc_i, dk, body_i
 
 
+def _is_doc_end_at(line: str, idx: int, doc_i: int) -> bool:
+    return _is_doc_sep(line, "...") or (idx > doc_i and _is_doc_sep(line, "---"))
+
+
+def _first_doc_end_idx(lines: list, doc_i: int, body_i: int) -> int:
+    start = max(0, body_i)
+    return next((i for i in range(start, len(lines)) if _is_doc_end_at(lines[i], i, doc_i)), len(lines))
+
+
+def _first_doc_lines(lines: list) -> tuple:
+    _dir_i, doc_i, dk, body_i = _doc_body_idx(lines)
+    if body_i < 0:
+        return [], body_i, dk, ""
+    end_i = _first_doc_end_idx(lines, doc_i, body_i)
+    return lines[body_i:end_i], body_i, dk, _doc_base_indent(lines)
+
+
 def _doc_is_flow_mapping(lines: list, dk: str, body_i: int) -> bool:
     if dk == "flow":
         return True
     return body_i >= 0 and lines[body_i].lstrip().startswith("{")
+
+
+def _flow_quote_step(s: str, i: int, q: str) -> tuple:
+    if q == '"':
+        return _double_quote_step(s, i)
+    return _single_quote_step(s, i, len(s))
+
+
+def _advance_flow_quote(s: str, i: int) -> int:
+    q, n = s[i], len(s)
+    j = i + 1
+    while j < n:
+        j, done = _flow_quote_step(s, j, q)
+        if done:
+            return j + 1
+    return n
+
+
+def _is_comment_hash(ln: str, i: int) -> bool:
+    return ln[i] == "#" and (i == 0 or ln[i - 1].isspace())
+
+
+def _strip_flow_line_comment(ln: str) -> str:
+    i, n = 0, len(ln)
+    while i < n:
+        if ln[i] in ("'", '"'):
+            i = _advance_flow_quote(ln, i)
+            continue
+        if _is_comment_hash(ln, i):
+            return ln[:i]
+        i += 1
+    return ln
+
+
+def _depth_delta(ch: str) -> int:
+    if ch in ("{", "["):
+        return 1
+    return -1 if ch in ("}", "]") else 0
+
+
+def _find_matching_brace(text: str, start: int) -> int:
+    depth, i, n = 0, start, len(text)
+    while i < n:
+        if text[i] in ("'", '"'):
+            i = _advance_flow_quote(text, i)
+            continue
+        depth += _depth_delta(text[i])
+        if depth == 0:
+            return i
+        i += 1
+    return -1
+
+
+def _extract_flow_inner(lines: list, body_i: int, end_i: int) -> str:
+    joined = "\n".join(_strip_flow_line_comment(ln) for ln in lines[body_i:end_i])
+    start = joined.find("{")
+    if start < 0:
+        return ""
+    end = _find_matching_brace(joined, start)
+    return joined[start + 1 : end] if end > start else ""
+
+
+def _flow_split_step(inner: str, i: int, buf_start: int, depth: int, items: list) -> tuple:
+    if inner[i] in ("'", '"'):
+        return _advance_flow_quote(inner, i), buf_start, depth
+    depth += _depth_delta(inner[i])
+    if depth == 0 and inner[i] == ",":
+        items.append(inner[buf_start:i])
+        return i + 1, i + 1, depth
+    return i + 1, buf_start, depth
+
+
+def _split_flow_items(inner: str) -> list:
+    items, buf_start, depth, i, n = [], 0, 0, 0, len(inner)
+    while i < n:
+        i, buf_start, depth = _flow_split_step(inner, i, buf_start, depth, items)
+    items.append(inner[buf_start:])
+    return [it.strip() for it in items if it.strip()]
+
+
+def _split_flow_kv(item: str):
+    i, n = 0, len(item)
+    while i < n:
+        if item[i] in ("'", '"'):
+            i = _advance_flow_quote(item, i)
+            continue
+        if item[i] == ":":
+            return item[:i].strip(), item[i + 1 :].strip()
+        i += 1
+    return None
+
+
+def _parse_flow_mapping_items(lines: list):
+    _dir_i, doc_i, dk, body_i = _doc_body_idx(lines)
+    if not _doc_is_flow_mapping(lines, dk, body_i):
+        return None
+    end_i = _first_doc_end_idx(lines, doc_i, body_i)
+    inner = _extract_flow_inner(lines, body_i, end_i)
+    pairs = (_split_flow_kv(it) for it in _split_flow_items(inner))
+    return [p for p in pairs if p is not None]
 
 
 def _doc_base_indent(lines: list) -> str:
@@ -131,9 +266,19 @@ def _is_image_line(ln: str, base_indent: str = "") -> bool:
     return _is_top_level_kv(ln, base_indent) and _unquote_key(ln.split(":", 1)[0]) == "image"
 
 
+def _find_image_line_idxs(lines: list, ind: str, body_i: int, end_i: int) -> list:
+    start = max(0, body_i)
+    return [i for i in range(start, end_i) if _is_image_line(lines[i], ind)]
+
+
 def _find_image_line_idx(lines: list, base_indent: str = None) -> int:
+    _dir_i, doc_i, _dk, body_i = _doc_body_idx(lines)
+    if body_i < 0:
+        return -1
     ind = _doc_base_indent(lines) if base_indent is None else base_indent
-    return next((i for i, ln in enumerate(lines) if _is_image_line(ln, ind)), -1)
+    end_i = _first_doc_end_idx(lines, doc_i, body_i)
+    idxs = _find_image_line_idxs(lines, ind, body_i, end_i)
+    return idxs[0] if idxs else -1
 
 
 def _insert_image_by_doc(lines: list, pgm_name: str, dir_i: int, doc_i: int, dk: str, ind: str) -> list:
@@ -145,12 +290,19 @@ def _insert_image_by_doc(lines: list, pgm_name: str, dir_i: int, doc_i: int, dk:
     return [entry, *lines]
 
 
+def _replace_image_occurrences(lines: list, img_idxs: list, ind: str, pgm_name: str) -> list:
+    first, drop = img_idxs[0], set(img_idxs[1:])
+    entry = f"{ind}image: {pgm_name}"
+    return [entry if i == first else ln for i, ln in enumerate(lines) if i not in drop]
+
+
 def _replace_image_lines(lines: list, pgm_name: str) -> list:
     dir_i, doc_i, dk, body_i = _doc_body_idx(lines)
     if _doc_is_flow_mapping(lines, dk, body_i):
         return list(lines)
     ind = _doc_base_indent(lines)
-    idx = _find_image_line_idx(lines, ind)
-    if idx >= 0:
-        return [*lines[:idx], f"{ind}image: {pgm_name}", *lines[idx + 1:]]
+    end_i = _first_doc_end_idx(lines, doc_i, max(0, body_i))
+    idxs = _find_image_line_idxs(lines, ind, body_i, end_i)
+    if idxs:
+        return _replace_image_occurrences(lines, idxs, ind, pgm_name)
     return _insert_image_by_doc(lines, pgm_name, dir_i, doc_i, dk, ind)

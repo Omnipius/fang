@@ -37,19 +37,13 @@ def wait_fresh_scan(driver, timeout: float = 1.5) -> None:
 
 
 def _turret_extent_front(kin: dict) -> float:
-    from chassis_geom import chassis_radius_m, normalize_chassis_shape
-    if "turret_to_front_m" in kin:
-        return max(0.05, float(kin["turret_to_front_m"]))
-    fx = chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_front_x", 0.1525))
-    return max(0.05, fx - float(kin.get("laser_x_offset", -0.0929)))
+    from chassis_geom import turret_extent_front_m
+    return turret_extent_front_m(kin)
 
 
 def _turret_extent_rear(kin: dict) -> float:
-    from chassis_geom import chassis_radius_m, normalize_chassis_shape
-    if "turret_to_rear_m" in kin:
-        return max(0.02, float(kin["turret_to_rear_m"]))
-    rr = chassis_radius_m(kin) if normalize_chassis_shape(kin) == "round" else float(kin.get("d_rear_r", 0.1836))
-    return max(0.02, rr + float(kin.get("laser_x_offset", -0.0929)))
+    from chassis_geom import turret_extent_rear_m
+    return turret_extent_rear_m(kin)
 
 
 def cal_turret_extents(driver, cand=None) -> tuple:
@@ -58,8 +52,12 @@ def cal_turret_extents(driver, cand=None) -> tuple:
 
 
 def spin_room_min_m(driver, base=None) -> float:
-    tf, tr = cal_turret_extents(driver, base)
-    return max(0.30, max(tf, tr) + 0.055)
+    from chassis_geom import chassis_swing_radius_m
+    kin = base if isinstance(base, dict) else (getattr(driver, "kinematics", None) or {})
+    lx, ly = float(kin.get("laser_x_offset", -0.0929)), float(kin.get("laser_y_offset", -0.0007))
+    r_swing = chassis_swing_radius_m(kin)
+    tf, tr = cal_turret_extents(driver, kin)
+    return max(0.30, max(tf, tr, r_swing + math.hypot(lx, ly)) + 0.055)
 
 
 def back_off_front_wall(driver, aborted: bool, arc_min_fn, cand=None) -> None:
@@ -164,7 +162,7 @@ def back_off_for_spin(driver, ranges: list, arc_min_fn, cand=None) -> bool:
 
 def back_off_rear_wall(driver, arc_min_fn, cand=None) -> None:
     tf, _tr = cal_turret_extents(driver, cand)
-    if arc_min_fn(getattr(driver, "last_ranges", []), -10, 10) >= max(0.30, tf + 0.055):
+    if arc_min_fn(getattr(driver, "last_ranges", []), -10, 10) >= max(0.30, tf + 0.22):
         driver.execute_move_primitive(0.18, 0.08, stop_on_obstacle=True)
 
 

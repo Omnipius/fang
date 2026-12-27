@@ -220,9 +220,9 @@ def _is_oblique_rear(deg: int, dist: float, min_mm: float = 140.0, max_mm: float
     return (110 <= deg <= 164 or 196 <= deg <= 250) and min_mm <= dist <= max_mm
 
 
-def _record_oblique_rear(deg: int, dist: float, oblique_proj: list):
+def _record_oblique_rear(deg: int, dist: float, oblique_proj: list, max_mm: float = 550.0):
     val = -dist * math.cos(math.radians(deg))
-    if 40.0 <= val <= 550.0:
+    if 40.0 <= val <= max_mm:
         oblique_proj.append(val)
 
 
@@ -236,7 +236,7 @@ def _record_rear_ray(deg: int, dist: float, direct_proj: list, oblique_proj: lis
     if 165 <= deg <= 195:
         _record_direct_rear(deg, dist, direct_proj, valid_rear, min_mm, max_mm)
     elif _is_oblique_rear(deg, dist, min_mm, max_mm):
-        _record_oblique_rear(deg, dist, oblique_proj)
+        _record_oblique_rear(deg, dist, oblique_proj, max_mm)
 
 
 def _collect_rear_rays(scan_pts, min_mm: float = 140.0, max_mm: float = 550.0):

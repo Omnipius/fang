@@ -1702,3 +1702,74 @@ test('Wave T UI fixes: withBusy re-enable & focus restore, runApiRetry pollPendi
   sandbox.toggleAllRooms(true);
   assert.equal(vm.runInContext('planOverlaySeq', sandbox), seq0 + 2);
 });
+
+test('Wave U UI fixes: calibLoadSeq stale guard, applyCalib okMsg, menu focus, pollLoadError banner & retry focus, room toggle overlay clear', async () => {
+  let resolveStaleCalib = null;
+  let stateFail = false;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/calibration/apply')) return { ok: true, status: 200, json: async () => ({ success: true }) };
+    if (url.includes('api/calibration')) {
+      if (resolveStaleCalib === 'HOLD') {
+        return new Promise((res) => { resolveStaleCalib = () => res({ ok: true, status: 200, json: async () => ({ active: true, draft: {}, message: 'stale' }) }); });
+      }
+      return { ok: true, status: 200, json: async () => ({ active: false, draft: {}, message: 'Saved calibrated kinematics' }) };
+    }
+    if (url.includes('api/state')) {
+      if (stateFail) return { ok: false, status: 503, json: async () => ({ error: 'state down' }) };
+      return { ok: true, status: 200, json: async () => ({ mission: { state: 'idle' }, status: { engaged: false } }) };
+    }
+    if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [] }) };
+    if (url.includes('api/meta')) return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  // 1. Stale refreshCalib response discarded after handleCalibActionError bumps calibLoadSeq
+  resolveStaleCalib = 'HOLD';
+  const staleP = sandbox.refreshCalib();
+  sandbox.handleCalibActionError(Object.assign(new Error('Conflict 409'), { status: 409 }));
+  resolveStaleCalib();
+  await staleP;
+  assert.match(getEl('calib_status').innerText, /Conflict 409/);
+  assert.equal(vm.runInContext('activeCalibFlag', sandbox), false);
+  // 2. applyCalib preserves user-facing okMsg after refreshCalib
+  await sandbox.applyCalib();
+  assert.match(getEl('calib_status').innerText, /next Engage/);
+  // 3. runMenuAction closes menu before withBusy disables button
+  const menuEl = getEl('menu_mapping');
+  let sumFocused = false;
+  menuEl.open = true;
+  menuEl.contains = () => true;
+  menuEl.querySelector = () => ({ focus() { sumFocused = true; } });
+  let menuOpenDuringFn = true;
+  await sandbox.runMenuAction('btn_map_home', async () => { menuOpenDuringFn = menuEl.open; });
+  assert.equal(menuOpenDuringFn, false);
+  assert.equal(sumFocused, true);
+  // 4. Unrelated 200 apiRequest does not clear pollLoadError; runApiRetry clears banner & shifts focus off hidden banner
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; startupLoadError = "";', sandbox);
+  stateFail = true;
+  sandbox.handlePollError(new Error('poll down'));
+  assert.equal(getEl('api_banner').hidden, false);
+  await sandbox.apiRequest('api/calibration', null, 'GET');
+  assert.equal(getEl('api_banner').hidden, false);
+  stateFail = false;
+  let mSelectFocused = false;
+  getEl('m_select').focus = () => { mSelectFocused = true; };
+  getEl('api_banner').contains = (el) => el === getEl('btn_api_retry');
+  doc.activeElement = getEl('btn_api_retry');
+  await sandbox.runApiRetry();
+  clearTimeout(vm.runInContext('pollTimer', sandbox));
+  assert.equal(getEl('api_banner').hidden, true);
+  assert.equal(mSelectFocused, true);
+  // 5. toggleRoomSelection & toggleAllRooms clear stale preview/sim overlays when idle, preserve when busy
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }; st = { mission: { state: 'idle' }, stack_mode: 'standby', docking_active: false }; preview = { segments: [[[0,0],[1,1],'stripe']] }; simPath = [[0,0]];`, sandbox);
+  sandbox.toggleRoomSelection('r1');
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  assert.equal(vm.runInContext('simPath', sandbox), null);
+  vm.runInContext(`preview = { segments: [[[0,0],[1,1],'stripe']] }; simPath = [[0,0]];`, sandbox);
+  sandbox.toggleAllRooms(true);
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  vm.runInContext(`st = { mission: { state: 'running' }, stack_mode: 'nav', docking_active: false }; preview = { segments: [[[0,0],[1,1],'stripe']] };`, sandbox);
+  sandbox.toggleRoomSelection('r2');
+  assert.ok(vm.runInContext('preview', sandbox) !== null);
+});

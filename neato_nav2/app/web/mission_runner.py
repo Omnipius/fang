@@ -21,6 +21,23 @@ from web.mission_stripes import MissionStripesMixin
 from web.nav2_manager import Nav2Manager
 
 
+def _starting_from_status(mission, st: dict) -> bool:
+    if "starting" in st:
+        return st["starting"] is True
+    return getattr(mission, "_starting", False) is True
+
+
+def mission_is_busy(mission) -> bool:
+    """Return True if a mission is starting or in an active state (MagicMock-safe)."""
+    if mission is None:
+        return False
+    starting_pre = getattr(mission, "_starting", False) is True
+    st = mission.get_status() or {}
+    if starting_pre or _starting_from_status(mission, st):
+        return True
+    return st.get("state") in ("running", "recharging", "paused", "stopping")
+
+
 class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesMixin, MissionStripesMixin):
     """Executes multi-room boustrophedon cleaning missions using onboard smooth path following."""
 
@@ -55,11 +72,16 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self.run_id = 0
         self._brush_guard = BrushGuard(kin=load_kinematics())
 
+    def is_busy(self) -> bool:
+        """Return True if a mission is starting or in an active lifecycle state."""
+        with self.lock:
+            return self._starting or self.state in ("running", "recharging", "paused", "stopping")
+
     def get_status(self) -> dict:
         with self.lock:
             tr = self.active_tracker
             return {
-                "state": self.state, "active_zones": list(self.active_zones),
+                "state": self.state, "starting": bool(self._starting), "active_zones": list(self.active_zones),
                 "wp_index": self.wp_index, "wp_total": self.wp_total, "message": self.message,
                 "completed_zones": sorted(self.completed_zones),
                 "active_zone_id": self.active_zone_id, "active_phase": self.active_phase,
@@ -215,7 +237,9 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self.mgr.mqtt_bridge.publish_state()
         return {"success": True, "message": self.message, "stats": plan["stats"], "keepout_sync": sync_info}
 
-    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
+    def _run_start_with_lock(self, zone_ids, vacuum, brush, dock_after, lane_spacing_m, remap_mode, remap_auto_save, skip_furniture_loops) -> dict:
+        if getattr(getattr(self.mgr, "calibrator", None), "active", False) is True:
+            return {"success": False, "message": "Stop hardware calibration before cleaning", "_status": 409}
         with self.lock:
             if self._starting or (self.thread and self.thread.is_alive()):
                 return {"success": False, "message": "Cleaning mission already running"}
@@ -225,6 +249,17 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         finally:
             with self.lock:
                 self._starting = False
+
+    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False, _lock_held: bool = False) -> dict:
+        if _lock_held:
+            return self._run_start_with_lock(zone_ids, vacuum, brush, dock_after, lane_spacing_m, remap_mode, remap_auto_save, skip_furniture_loops)
+        from web.routes_map import _MAPPING_OP_LOCK
+        if not _MAPPING_OP_LOCK.acquire(blocking=False):
+            return {"success": False, "message": "Another mapping or floor operation is in progress", "_status": 409}
+        try:
+            return self._run_start_with_lock(zone_ids, vacuum, brush, dock_after, lane_spacing_m, remap_mode, remap_auto_save, skip_furniture_loops)
+        finally:
+            _MAPPING_OP_LOCK.release()
 
     def _init_run_state(self, zone_plans: list, vacuum: bool, brush: bool, dock_after: bool, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
         tracker = CleanedAreaTracker(self.mgr.meta)

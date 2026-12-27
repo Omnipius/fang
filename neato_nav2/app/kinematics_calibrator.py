@@ -11,10 +11,10 @@ import time
 
 from ha_supervisor import supervisor_request
 from kinematics_calibrator_helpers import (
-    apply_env_kinematics_defaults, coerce_value, drain_socket_once, esphome_http_switch,
-    format_geom2_fields, lds_tuple_valid, mirror_json_atomic, parse_kv_entry,
-    read_wall_sensor_sample, recv_chunk_into, resolved_kin_paths, safe_send_close_cmd,
-    sync_derived_turret_dims, try_connect_once, try_load_json_file,
+    _env_lds_mm_bounds, apply_env_kinematics_defaults, coerce_value, drain_socket_once,
+    esphome_http_switch, format_geom2_fields, lds_tuple_valid, mirror_json_atomic,
+    parse_kv_entry, read_wall_sensor_sample, recv_chunk_into, resolved_kin_paths,
+    safe_send_close_cmd, sync_derived_turret_dims, try_connect_once, try_load_json_file,
 )
 from spin_solver import (
     _best_fit_transform_2d,
@@ -68,12 +68,8 @@ DEFAULT_KINEMATICS = {
 }
 
 SENSOR_FLAGS = (
-    "LSIDEBIT",
-    "LFRONTBIT",
-    "RSIDEBIT",
-    "RFRONTBIT",
-    "SNSR_LEFT_WHEEL_EXTENDED",
-    "SNSR_RIGHT_WHEEL_EXTENDED",
+    "LSIDEBIT", "LFRONTBIT", "RSIDEBIT", "RFRONTBIT",
+    "SNSR_LEFT_WHEEL_EXTENDED", "SNSR_RIGHT_WHEEL_EXTENDED",
 )
 
 
@@ -364,18 +360,18 @@ class KinematicsCalibrator:
             raise RuntimeError("No side wall IR sensor configured")
         samples = [v for v in (self._sample_right_wall_once(sock, buf) for _ in range(5)) if v is not None]
         pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
-        step_res = analyze_right_wall(samples, scan_pts=pts, wall_sensor=ws)
+        step_res = analyze_right_wall(samples, scan_pts=pts, wall_sensor=ws, min_mm=float(_env_lds_mm_bounds()[0]))
         return step_res, f"{ws.capitalize()} wall zero = {step_res['wall_sensor_zero_mm']:.1f} mm"
 
     def _capture_front_wall(self, sock, buf) -> tuple[dict, str]:
         dig = _parse_kv(self._send_cmd(sock, buf, "GetDigitalSensors"))
         pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
-        step_res = analyze_front_wall(pts, {k: int(dig.get(k, "0")) for k in SENSOR_FLAGS})
+        step_res = analyze_front_wall(pts, {k: int(dig.get(k, "0")) for k in SENSOR_FLAGS}, min_mm=float(_env_lds_mm_bounds()[0]))
         return step_res, f"Turret -> front bumper = {step_res['turret_to_front_mm']:.1f} mm ({step_res['n_rays']} rays)"
 
     def _capture_rear_wall(self, sock, buf) -> tuple[dict, str]:
         pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
-        step_res = analyze_rear_wall(pts)
+        step_res = analyze_rear_wall(pts, min_mm=float(_env_lds_mm_bounds()[0]))
         msg = f"Turret -> rear edge = {step_res['turret_to_rear_mm']:.1f} mm ({step_res['method']}, {step_res['n_rays']} rays)"
         return step_res, msg
 
@@ -459,6 +455,8 @@ class KinematicsCalibrator:
 
     def apply_draft(self) -> dict:
         with self.lock:
+            if self.active:
+                raise RuntimeError("Calibration step is currently running")
             saved = load_kinematics()
             cand = self._compute_preview(self.draft, saved)
             if cand is None:
@@ -471,6 +469,8 @@ class KinematicsCalibrator:
 
     def reset_defaults(self) -> dict:
         with self.lock:
+            if self.active:
+                raise RuntimeError("Calibration step is currently running")
             self.draft = {}
             self.error = ""
             saved_out = reset_kinematics()

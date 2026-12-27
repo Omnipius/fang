@@ -292,3 +292,40 @@ def mark_nav_idle(mgr, now_ts: float) -> None:
         mgr.last_activity_ts = now_ts
         if mgr.nav_state == "standby":
             mgr.nav_state = "idle"
+
+
+def _cal_active_err(mgr):
+    if getattr(getattr(mgr, "calibrator", None), "active", False) is True:
+        return {"success": False, "message": "Stop hardware calibration before starting Nav2", "_status": 409}
+    return None
+
+
+def prepare_nav_start_locked(mgr) -> tuple:
+    """Serialize Nav2 wake/launch against calibration and mapping/floor ops."""
+    from web.paths import active_paths
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(timeout=2.0):
+        return "err", {"success": False, "message": "Another mapping or floor operation is in progress", "_status": 409}
+    try:
+        err = _cal_active_err(mgr)
+        if err is not None:
+            return "err", err
+        if mgr.is_running() and mgr._nav_stack_warm_and_synced():
+            return "warm", None
+        stop_if_mapping(mgr)
+        ap = active_paths()
+        mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+        mgr._launch_nav_stack_locked()
+        return "launched", None
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+def prepare_or_hot_nav(mgr, timeout_s: float):
+    state, err = prepare_nav_start_locked(mgr)
+    if state != "warm":
+        return (None, err) if state == "err" else (None, None)
+    if mgr._hot_nav_ready(timeout_s):
+        return {"success": True, "message": "Nav2 stack active"}, None
+    state2, err2 = prepare_nav_start_locked(mgr)
+    return (None, err2) if state2 == "err" else (None, None)

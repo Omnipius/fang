@@ -8,6 +8,7 @@ import os
 import numpy as np
 from PIL import Image
 
+from chassis_geom import chassis_front_x_m, chassis_half_w_m, turret_extent_front_m, turret_extent_rear_m
 from driver.furniture_pose_fit import (  # noqa: F401
     _valid_range,
     clear_leg_patch,
@@ -274,12 +275,13 @@ def bumper_side_sign(bmask: int) -> int:
 
 
 def bumper_kin_params(kin: dict) -> tuple:
+    src = kin or {}
     return (
-        float(kin.get("turret_to_front_m", 0.2454)),
-        float(kin.get("turret_to_rear_m", 0.0907)),
-        float(kin.get("d_half_w", 0.1680)),
-        float(kin.get("d_front_x", 0.1525)),
-        float(kin.get("laser_x_offset", -0.0929)),
+        turret_extent_front_m(src),
+        turret_extent_rear_m(src),
+        chassis_half_w_m(src),
+        chassis_front_x_m(src),
+        float(src.get("laser_x_offset", -0.0929)),
     )
 
 

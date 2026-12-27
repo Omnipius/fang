@@ -36,7 +36,7 @@ from web.nav2_manager_helpers import (
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
     do_http_once, dock_msg_indicates_disconnect, empty_diag_snapshot, encode_json_req,
     is_dock_retry_stop, load_persisted_pose, mark_nav_idle, maybe_persist_pose, nav2_startup_error_msg,
-    preserve_or_update_amcl, standby_state_snapshot, stop_if_mapping, store_keepout_sync, terminate_proc_group,
+    prepare_or_hot_nav, preserve_or_update_amcl, standby_state_snapshot, stop_if_mapping, store_keepout_sync, terminate_proc_group,
 )
 from zones_manager import ZonesManager
 
@@ -215,13 +215,9 @@ class Nav2Manager(MappingManagerMixin):
                 self._spawn_nav_proc()
 
     def ensure_started(self, timeout_s: float = 45.0) -> dict:
-        if getattr(getattr(self, "calibrator", None), "active", False) is True: return {"success": False, "message": "Stop hardware calibration before starting Nav2"}
-        if self._hot_nav_ready(timeout_s):
-            return {"success": True, "message": "Nav2 stack active"}
-        stop_if_mapping(self)
-        ap = active_paths()
-        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
-        self._launch_nav_stack_locked()
+        ok_res, err = prepare_or_hot_nav(self, timeout_s)
+        if ok_res is not None or err is not None:
+            return ok_res if ok_res is not None else err
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
             self._stop_on_timeout(reason)

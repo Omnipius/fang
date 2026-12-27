@@ -10,6 +10,7 @@ from aiohttp import web
 from map_furniture_recognition import load_furniture_outlines
 from map_polish import compute_dock_meta
 from web.config import ADDON_VERSION
+from web.mission_runner import mission_is_busy
 
 
 async def run_bg(fn, *args):
@@ -303,8 +304,7 @@ def _dock_thread_running() -> bool:
 def _dock_or_lock_busy(mgr, check_lock: bool) -> bool:
     return bool(getattr(mgr, "docking_active", False) or _dock_thread_running() or (check_lock and _mapping_lock_busy()))
 def calib_busy(mgr, mission, check_lock: bool = True) -> bool:
-    ms_state = (mission.get_status() or {}).get("state")
-    return bool(mgr.is_running() or ms_state in ("running", "recharging", "paused", "stopping") or getattr(mission, "_starting", False) is True or _dock_or_lock_busy(mgr, check_lock))
+    return bool(mgr.is_running() or mission_is_busy(mission) or _dock_or_lock_busy(mgr, check_lock))
 def set_app_ctx(app, ctx: dict) -> None:
     if hasattr(app, "__setitem__"): app["_rc_ctx"] = ctx
     else: setattr(app, "_rc_ctx", ctx)
@@ -316,35 +316,30 @@ def _ctx(request) -> dict:
 
 
 def _try_start_calib_unlocked(mgr, mission, calibrator, step_name: str) -> tuple:
-    if calib_busy(mgr, mission, check_lock=False):
-        return None, "Disengage / stop Nav2 & cleaning mission before running hardware calibration."
+    if calib_busy(mgr, mission, check_lock=False): return None, "Disengage / stop Nav2 & cleaning mission before running hardware calibration.", 409
     try: calibrator.start_step(step_name)
-    except (ValueError, RuntimeError) as exc: return None, str(exc)
-    return calibrator.get_status(), None
+    except ValueError as exc: return None, str(exc), 400
+    except RuntimeError as exc: return None, str(exc), 409
+    return calibrator.get_status(), None, 200
 def _start_calib_step_locked(mgr, mission, calibrator, step_name: str) -> tuple:
     from web.routes_map import _MAPPING_OP_LOCK
-    if not _MAPPING_OP_LOCK.acquire(blocking=False): return None, "Another mapping or floor operation is in progress"
+    if not _MAPPING_OP_LOCK.acquire(blocking=False): return None, "Another mapping or floor operation is in progress", 409
     try: return _try_start_calib_unlocked(mgr, mission, calibrator, step_name)
     finally: _MAPPING_OP_LOCK.release()
 async def h_calib_step(request):
     c = _ctx(request)
     step_name = str((await read_json_dict(request)).get("step", "")).strip()
-    status, err = await run_bg(_start_calib_step_locked, c["mgr"], c["mission"], c["calibrator"], step_name)
-    return web.json_response({"error": err}, status=409) if err else web.json_response({"started": True, "step": step_name, "status": status})
-
-
+    status, err, code = await run_bg(_start_calib_step_locked, c["mgr"], c["mission"], c["calibrator"], step_name)
+    return web.json_response({"error": err}, status=code) if err else web.json_response({"started": True, "step": step_name, "status": status})
 async def h_calib_apply(request):
     calibrator = _ctx(request)["calibrator"]
-    try:
-        saved = await run_bg(calibrator.apply_draft)
-        return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
-    except Exception as exc:
-        return web.json_response({"error": str(exc)}, status=400)
-
-
+    try: saved = await run_bg(calibrator.apply_draft); return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
+    except RuntimeError as exc: return web.json_response({"error": str(exc)}, status=409)
+    except Exception as exc: return web.json_response({"error": str(exc)}, status=400)
 async def h_calib_reset(request):
     calibrator = _ctx(request)["calibrator"]
-    saved = await run_bg(calibrator.reset_defaults)
+    try: saved = await run_bg(calibrator.reset_defaults)
+    except RuntimeError as exc: return web.json_response({"error": str(exc)}, status=409)
     return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
 
 

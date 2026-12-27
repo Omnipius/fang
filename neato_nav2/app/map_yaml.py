@@ -11,9 +11,10 @@ import numpy as np
 from map_yaml_helpers import (  # noqa: F401
     _directive_kind, _doc_base_indent, _doc_body_idx, _doc_is_flow_mapping,
     _doc_start_kind, _double_quote_step, _find_image_line_idx, _find_quoted_end,
-    _first_doc_line_idx, _insert_image_by_doc, _is_image_line, _is_top_level_kv,
-    _is_wrapped, _last_directive_idx, _replace_image_lines, _single_quote_step,
-    _strip_yaml_comment, _unescape_double, _unquote_key, _unquote_scalar,
+    _first_doc_line_idx, _first_doc_lines, _insert_image_by_doc, _is_image_line,
+    _is_top_level_kv, _is_wrapped, _last_directive_idx, _parse_flow_mapping_items,
+    _replace_image_lines, _single_quote_step, _strip_yaml_comment, _unescape_double,
+    _unquote_key, _unquote_scalar,
 )
 
 DEFAULT_MAP_META = {
@@ -164,6 +165,13 @@ def _process_yaml_line(meta: dict, seq, line: str, base_indent: str = ""):
     return None
 
 
+def _apply_flow_items(meta: dict, flow_items: list) -> None:
+    for key, raw_val in flow_items:
+        handler = _LINE_HANDLERS.get(_unquote_key(key))
+        if handler is not None:
+            _invoke_yaml_handler(handler, meta, raw_val)
+
+
 def parse_map_yaml(yaml_path: str) -> dict:
     """Parse ROS map.yaml including origin[2] yaw, negate, occupied_thresh, and free_thresh."""
     meta = dict(DEFAULT_MAP_META)
@@ -172,8 +180,14 @@ def parse_map_yaml(yaml_path: str) -> dict:
         return meta
     with open(yaml_path, "r", encoding="utf-8-sig") as fp:
         lines = fp.read().splitlines()
-    base_indent, seq = _doc_base_indent(lines), None
-    for line in lines:
+    flow_items = _parse_flow_mapping_items(lines)
+    if flow_items is not None:
+        _apply_flow_items(meta, flow_items)
+        _validate_thresh_pair(meta)
+        return meta
+    doc_lines, _body_i, _dk, base_indent = _first_doc_lines(lines)
+    seq = None
+    for line in doc_lines:
         seq = _process_yaml_line(meta, seq, line, base_indent)
     _commit_origin_seq(meta, seq)
     _validate_thresh_pair(meta)
@@ -283,22 +297,27 @@ def _rotate_trinary_grid(tri: np.ndarray, meta: dict) -> tuple:
     return out, min_x, min_y
 
 
-def _write_canonical_map(pgm_path: str, yaml_path: str, tri: np.ndarray, meta: dict, ox: float, oy: float) -> None:
-    from PIL import Image
-    tmp_p = f"{pgm_path}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(tri, mode="L").save(tmp_p, format="PPM")
-    os.replace(tmp_p, pgm_path)
-    img_name = os.path.basename(pgm_path)
+def _write_canonical_yaml(yaml_path: str, img_name: str, meta: dict, ox: float, oy: float) -> None:
     res = float(meta.get("resolution", 0.05))
     yaml_txt = (
-        f"image: {img_name}\nmode: trinary\nresolution: {res}\n"
-        f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: 0\n"
-        f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
+        f"image: {img_name}\nmode: {_map_mode(meta)}\nresolution: {res}\n"
+        f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: {int(meta.get('negate', 0))}\n"
+        f"occupied_thresh: {float(meta.get('occupied_thresh', 0.65))}\n"
+        f"free_thresh: {float(meta.get('free_thresh', 0.196))}\n"
     )
     tmp_y = f"{yaml_path}.tmp.{os.getpid()}"
     with open(tmp_y, "w", encoding="utf-8", newline="\n") as fp:
         fp.write(yaml_txt)
     os.replace(tmp_y, yaml_path)
+
+
+def _write_canonical_map(pgm_path: str, yaml_path: str, tri: np.ndarray, meta: dict, ox: float, oy: float) -> None:
+    from PIL import Image
+    tmp_p = f"{pgm_path}.tmp.{os.getpid()}.pgm"
+    Image.fromarray(tri, mode="L").save(tmp_p, format="PPM")
+    os.replace(tmp_p, pgm_path)
+    canon_meta = {**meta, "mode": "trinary", "negate": 0, "occupied_thresh": 0.65, "free_thresh": 0.196}
+    _write_canonical_yaml(yaml_path, os.path.basename(pgm_path), canon_meta, ox, oy)
 
 
 def _map_files_exist(pgm_path: str, yaml_path: str) -> bool:
@@ -389,10 +408,18 @@ def _write_yaml_lines(yaml_path: str, lines: list) -> None:
     os.replace(tmp_y, yaml_path)
 
 
-def _sync_yaml_image_if_needed(pgm_path: str, yaml_path: str) -> bool:
+def _sync_yaml_image_if_needed(pgm_path: str, yaml_path: str, meta: dict = None) -> bool:
     with open(yaml_path, "r", encoding="utf-8-sig") as fp:
         lines = fp.read().splitlines()
-    out = _replace_image_lines(lines, os.path.basename(pgm_path))
+    img_name = os.path.basename(pgm_path)
+    _dir_i, _doc_i, dk, body_i = _doc_body_idx(lines)
+    if _doc_is_flow_mapping(lines, dk, body_i):
+        if meta is None or meta.get("image") == img_name:
+            return False
+        ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
+        _write_canonical_yaml(yaml_path, img_name, meta, ox, oy)
+        return True
+    out = _replace_image_lines(lines, img_name)
     if out == lines:
         return False
     _write_yaml_lines(yaml_path, out)
@@ -405,7 +432,7 @@ def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
         return False
     meta = parse_map_yaml(yaml_path)
     if not _meta_needs_normalize(meta):
-        return _sync_yaml_image_if_needed(pgm_path, yaml_path)
+        return _sync_yaml_image_if_needed(pgm_path, yaml_path, meta)
     tri = _to_trinary_u8(_load_gray_array(pgm_path), meta)
     ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
     if abs(float(meta.get("origin_yaw", 0.0))) > 1e-4:

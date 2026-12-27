@@ -24,6 +24,7 @@ from web.config import (
     LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML,
     MAP_DISPLAY_PGM, MAP_PGM, MAP_RAW_PGM, load_map_meta,
 )
+from web.mission_runner import mission_is_busy
 from web.map_render import (  # noqa: F401
     _apply_live_env_tint,
     _load_ir_array,
@@ -236,12 +237,6 @@ def _rebuild_ir_after_feature_delete(mgr, new_feats: list, maps_dir: str):
     _mirror_to_ha(ap["map_ir_pgm"], maps_dir)
 
 
-def _features_excluding(fid: str) -> list:
-    if not fid:
-        return []
-    return [f for f in load_sensor_features(_active_map_paths()["sensor_features_json"]) if f.get("id") != fid]
-
-
 def _rebuild_ir_if_present(mgr, ap: dict, new_feats: list, maps_dir: str) -> None:
     if os.path.exists(ap["map_lidar_pgm"]) and os.path.exists(ap["map_pgm"]):
         _rebuild_ir_after_feature_delete(mgr, new_feats, maps_dir)
@@ -295,17 +290,17 @@ def _parse_lane_spacing_opt(data: dict):
     return (ls, None) if (math.isfinite(ls) and 0.15 <= ls <= 1.50) else (None, "lane_spacing_m must be between 0.15 and 1.50")
 
 
+def _is_nonempty_str(z) -> bool:
+    return isinstance(z, str) and bool(z.strip())
 def _invalid_zone_ids(zone_ids) -> bool:
-    return zone_ids is not None and (not isinstance(zone_ids, list) or len(zone_ids) == 0)
-
-
+    if zone_ids is None: return False
+    return not isinstance(zone_ids, list) or not zone_ids or not all(_is_nonempty_str(z) for z in zone_ids)
+def _mission_busy_label(mission) -> str:
+    ms_state = (mission.get_status() or {}).get("state") or "starting"
+    return "starting" if ms_state == "idle" else str(ms_state)
 def _quiet_remap_body_err(mission, data: dict):
-    if not isinstance(data, dict):
-        return "Request body must be a JSON object"
-    if getattr(mission, "_starting", False) is True:
-        return "Cannot start quiet remap while mission is starting"
-    ms_state = (mission.get_status() or {}).get("state")
-    return f"Cannot start quiet remap while mission is {ms_state}" if ms_state in ("running", "recharging", "stopping", "paused") else None
+    if not isinstance(data, dict): return "Request body must be a JSON object"
+    return f"Cannot start quiet remap while mission is {_mission_busy_label(mission)}" if mission_is_busy(mission) else None
 
 
 def _validate_quiet_remap_req(mission, data: dict):
@@ -323,7 +318,7 @@ def _validate_quiet_remap_req(mission, data: dict):
 
 def _launch_quiet_remap_mission(mgr, mission, opts: dict) -> dict:
     try:
-        ms = mission.start(zone_ids=opts["zone_ids"], vacuum=False, brush=False, dock_after=True, lane_spacing_m=opts["lane_spacing_m"], remap_mode=True, remap_auto_save=opts["auto_save"], skip_furniture_loops=opts["skip_furniture_loops"])
+        ms = mission.start(zone_ids=opts["zone_ids"], vacuum=False, brush=False, dock_after=True, lane_spacing_m=opts["lane_spacing_m"], remap_mode=True, remap_auto_save=opts["auto_save"], skip_furniture_loops=opts["skip_furniture_loops"], _lock_held=True)
     except Exception as exc:
         mgr.stop_stack()
         return {"success": False, "message": f"Quiet remap start failed: {exc}"}
@@ -365,6 +360,8 @@ def _start_mapping_mode_sync(mgr, mission, data: dict) -> dict:
     try:
         if _calibrator_active(mgr):
             return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
+        if mission_is_busy(mission):
+            return {"success": False, "message": "Stop active cleaning mission before starting mapping", "_status": 409}
         return mgr.start_mapping(mode, bool(data.get("dry_run", False)), 35.0, bool(data.get("auto_save", True)), bool(data.get("auto_calibrate", False)))
     finally:
         _MAPPING_OP_LOCK.release()

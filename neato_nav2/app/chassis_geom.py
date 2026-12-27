@@ -39,6 +39,53 @@ def chassis_radius_m(kin: dict | None) -> float:
     return max(0.08, float(raw))
 
 
+def chassis_front_x_m(kin: dict | None) -> float:
+    """Return axle-to-front extent (m), honoring round chassis_radius_m on partial dicts."""
+    if normalize_chassis_shape(kin) == "round":
+        return chassis_radius_m(kin)
+    return float((kin or {}).get("d_front_x", DEFAULT_D_FRONT_X))
+
+
+def chassis_half_w_m(kin: dict | None) -> float:
+    """Return half-width (m), honoring round chassis_radius_m on partial dicts."""
+    if normalize_chassis_shape(kin) == "round":
+        return chassis_radius_m(kin)
+    return float((kin or {}).get("d_half_w", DEFAULT_D_HALF_W))
+
+
+def chassis_rear_radius_m(kin: dict | None) -> float:
+    """Return axle-to-rear extent (m), honoring round chassis_radius_m on partial dicts."""
+    if normalize_chassis_shape(kin) == "round":
+        return chassis_radius_m(kin)
+    return float((kin or {}).get("d_rear_r", DEFAULT_D_REAR_R))
+
+
+def chassis_swing_radius_m(kin: dict | None) -> float:
+    """Return max axle-to-perimeter swing radius (m) for an in-place 360-deg spin."""
+    if normalize_chassis_shape(kin) == "round":
+        return chassis_radius_m(kin)
+    fx, hw, rr = chassis_front_x_m(kin), chassis_half_w_m(kin), chassis_rear_radius_m(kin)
+    r_fil = _clamped_corner_r(float((kin or {}).get("corner_r", 0.018)), fx, hw)
+    r_corner = math.hypot(fx - r_fil, hw - r_fil) + r_fil
+    return max(r_corner, rr, hw)
+
+
+def turret_extent_front_m(kin: dict | None) -> float:
+    """Return LDS-turret-to-front-bumper distance (m), honoring round/partial dicts."""
+    src = kin or {}
+    if "turret_to_front_m" in src:
+        return max(0.05, float(src["turret_to_front_m"]))
+    return max(0.05, chassis_front_x_m(src) - float(src.get("laser_x_offset", -0.0929)))
+
+
+def turret_extent_rear_m(kin: dict | None) -> float:
+    """Return LDS-turret-to-rear-bumper distance (m), honoring round/partial dicts."""
+    src = kin or {}
+    if "turret_to_rear_m" in src:
+        return max(0.02, float(src["turret_to_rear_m"]))
+    return max(0.02, chassis_rear_radius_m(src) + float(src.get("laser_x_offset", -0.0929)))
+
+
 def brush_geometry(kin: dict | None) -> tuple[float, float, float]:
     """Return clamped (brush_offset_x_m, brush_width_m, brush_depth_m)."""
     src = kin or {}

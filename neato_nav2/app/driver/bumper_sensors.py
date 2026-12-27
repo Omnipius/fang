@@ -11,7 +11,7 @@ import time
 from nav2_msgs.srv import ClearEntireCostmap
 from sensor_msgs.msg import PointCloud2, PointField
 
-from chassis_geom import chassis_point_clearance, chassis_radius_m, normalize_chassis_shape, normalize_wall_sensor
+from chassis_geom import chassis_point_clearance, chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape, normalize_wall_sensor
 from driver.bumper_sensors_helpers import (
     apply_conf_penalty, apply_mask_penalty, both_front_dict, build_bumper_pc2_data,
     bump_pose_close, clamped_diff_ratio, confirmed_near_angle,
@@ -153,7 +153,7 @@ class BumperSensorsMixin:
         if not self._is_active_bumper_mode():
             return
         kin = getattr(self, "kinematics", None) or {}
-        rr = -abs(float(kin.get("d_rear_r", 0.1836) if isinstance(kin, dict) else 0.1836))
+        rr = -abs(chassis_rear_radius_m(kin if isinstance(kin, dict) else None))
         rx, ry, ryaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
         ca, sa, now = math.cos(ryaw), math.sin(ryaw), time.monotonic()
         with self._bumper_lock:

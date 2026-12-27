@@ -105,8 +105,9 @@ class HardwareAndWebWaveSTests(unittest.TestCase):
         mission.get_status.return_value = {"state": "idle"}
         rm._MAPPING_OP_LOCK.acquire()
         try:
-            st, err = rch._start_calib_step_locked(mgr, mission, mgr.calibrator, "spin")
+            st, err, code = rch._start_calib_step_locked(mgr, mission, mgr.calibrator, "spin")
             self.assertIsNone(st)
+            self.assertEqual(code, 409)
             self.assertIn("progress", err.lower())
         finally:
             rm._MAPPING_OP_LOCK.release()

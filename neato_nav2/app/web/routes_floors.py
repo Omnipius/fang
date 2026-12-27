@@ -7,6 +7,7 @@ from functools import partial
 from aiohttp import web
 
 from map_yaml import is_placeholder_map, normalize_ros_map, parse_map_yaml
+from web.mission_runner import mission_is_busy
 from web.nav2_manager_helpers import load_persisted_pose
 from web.paths import (
     activate_floor, create_floor, delete_floor, floor_paths, get_active_floor_id,
@@ -113,10 +114,8 @@ def _dock_or_calib_busy(mgr) -> bool:
 
 
 def _floor_switch_busy(mgr, mission) -> bool:
-    ms_st = (mission.get_status() or {}).get("state")
     return (
-        ms_st in ("running", "recharging", "stopping", "paused")
-        or getattr(mission, "_starting", False) is True
+        mission_is_busy(mission)
         or _dock_or_calib_busy(mgr)
         or getattr(mgr, "stack_mode", "") in ("mapping", "remap")
     )

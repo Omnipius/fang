@@ -6,13 +6,13 @@ let lastMapRefresh = 0, lastStackMode = 'standby', zoomFactor = 1.0, baseDispW =
 let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFlight = false;
 let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
-let mapLoadSeq = 0, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
+let mapLoadSeq = 0, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchPrevMid = null, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
-let startupLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
+let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
 let planOverlaySeq = 0, activeMissionStatsShown = false, cleanDispatchEpoch = 0, pollPending = false;
 let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
@@ -60,9 +60,15 @@ function setFoot(msg) {
 function setApiBanner(msg) {
   const b = document.getElementById('api_banner');
   if (!b) return;
+  if (!msg && b.contains?.(document.activeElement)) {
+    document.getElementById('m_select')?.focus?.();
+  }
   b.hidden = !msg;
   const txt = document.getElementById('api_err_txt');
   if (txt && msg) txt.innerText = msg;
+}
+function syncApiBanner() {
+  setApiBanner(startupLoadError || pollLoadError);
 }
 function showToast(msg, ms = 5000) {
   const box = document.getElementById('toast_box');
@@ -387,7 +393,7 @@ async function apiRequest(url, body = null, method = 'POST') {
     err.status = resp.status;
     throw err;
   }
-  if (!startupLoadError) setApiBanner('');
+  if (!startupLoadError && !pollLoadError) setApiBanner('');
   return data || {};
 }
 function handleCallApiError(url, e) {
@@ -414,7 +420,7 @@ async function callApi(url, body = null, method = 'POST') {
   }
 }
 function restoreBusyBtnFocus(btn, hadFocus) {
-  if (!btn || !hadFocus || btn.disabled) return;
+  if (!btn || !hadFocus || btn.disabled || btn.closest?.('[hidden]')) return;
   const ae = document.activeElement;
   if (!ae || ae === document.body) btn.focus?.();
 }
@@ -931,8 +937,9 @@ async function syncMapFromPoll(envVer, now, expectedEp) {
 }
 function handlePollError(e) {
   const msg = `Status poll error: ${e.message || e}`;
+  pollLoadError = msg;
   setFoot(msg);
-  setApiBanner(msg);
+  syncApiBanner();
 }
 async function ensureStartupLoaded() {
   try {
@@ -959,6 +966,8 @@ async function fetchMissionState(ep) {
   const finalSt = await commitMergedState(nextSt, ep);
   if (!finalSt) return false;
   st = finalSt;
+  pollLoadError = '';
+  syncApiBanner();
   return true;
 }
 async function syncZonesVersionFromPoll(ep) {
@@ -1328,8 +1337,12 @@ function handleDividerClick(wx, wy) {
   syncDrawButtons();
   draw();
 }
+function clearStalePlanOnRoomChange() {
+  if (!isRobotBusyForPlan()) clearPlanOverlays();
+  else planOverlaySeq++;
+}
 function toggleRoomSelection(zid) {
-  planOverlaySeq++;
+  clearStalePlanOnRoomChange();
   if (selectedRooms.has(zid)) selectedRooms.delete(zid);
   else selectedRooms.add(zid);
   renderLists(); syncButtonStates(); draw();
@@ -1550,7 +1563,7 @@ function syncSelectAllBox() {
   sa.parentElement?.classList?.toggle('disabled', total === 0);
 }
 function toggleAllRooms(checked) {
-  planOverlaySeq++;
+  clearStalePlanOnRoomChange();
   selectedRooms.clear();
   if (checked) (zones.cleaning_zones || []).forEach(z => selectedRooms.add(z.id));
   renderLists(); syncButtonStates(); draw();
@@ -2365,11 +2378,13 @@ function renderCalibData(c, opts = {}) {
   scheduleCalibPoll(c.active);
 }
 async function refreshCalib(opts = {}) {
+  const mySeq = ++calibLoadSeq;
   try {
-    renderCalibData(await apiRequest('api/calibration', null, 'GET'), opts);
+    const data = await apiRequest('api/calibration', null, 'GET');
+    if (mySeq === calibLoadSeq) renderCalibData(data, opts);
   } catch (e) {
-    const stEl = document.getElementById('calib_status');
-    if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = 'var(--calib-err)'; }
+    if (mySeq !== calibLoadSeq) return;
+    setCalibStatusText(`ERROR: ${e.message || e}`, true);
   }
 }
 const CALIB_BTN_IDS = { right_wall: 'btn_cal_rw', front_wall: 'btn_cal_fw', rear_wall: 'btn_cal_bw', spin: 'btn_cal_sp' };
@@ -2380,19 +2395,23 @@ function setCalibStatusText(msg, isErr = false) {
   stEl.style.color = isErr ? 'var(--calib-err)' : 'var(--calib-ok)';
 }
 function handleCalibActionError(e) {
+  calibLoadSeq++;
   setCalibStatusText(`ERROR: ${e.message || e}`, true);
   if (e?.status === 409) { void poll(); void refreshCalib({ preserveStatus: true }); }
+}
+async function handleCalibActionRes(res, okMsg) {
+  if (res?.success === false) {
+    calibLoadSeq++;
+    setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
+    return;
+  }
+  if (okMsg) setCalibStatusText(okMsg);
+  await refreshCalib(okMsg ? { preserveStatus: true } : {});
 }
 async function runCalibAction(btnId, url, body = {}, okMsg = '') {
   await withBusy(btnId, async () => {
     try {
-      const res = await apiRequest(url, body);
-      if (res?.success === false) {
-        setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
-        return;
-      }
-      if (okMsg) setCalibStatusText(okMsg);
-      await refreshCalib();
+      await handleCalibActionRes(await apiRequest(url, body), okMsg);
     } catch (e) {
       handleCalibActionError(e);
     }
@@ -2469,18 +2488,24 @@ function bindControlInputs() {
   bindMenuDismiss();
   document.addEventListener?.('keydown', handleKeydown);
 }
+function runMenuAction(btnId, fn) {
+  closeMenus();
+  return withBusy(btnId, fn);
+}
 async function runApiRetry() {
   pollInFlight = true;
   const txt = document.getElementById('api_err_txt');
   if (txt) txt.innerText = 'Retrying connection...';
   try {
     await ensureStartupLoaded();
+    if (!startupLoadError) await fetchAndApplyState();
+  } catch (e) {
+    handlePollError(e);
   } finally {
     pollInFlight = false;
     pollPending = false;
   }
-  if (!startupLoadError) { setApiBanner(''); void poll(); return; }
-  setApiBanner(startupLoadError);
+  syncApiBanner();
   scheduleNextPoll();
 }
 async function retryApiStartup() {
@@ -2495,12 +2520,12 @@ function bindUiEvents() {
     ['m_select', () => setMode('select')], ['m_nav', () => setMode('nav')],
     ['m_ko', () => setMode('draw_ko')], ['m_bo', () => setMode('draw_bo')],
     ['m_div', () => setMode('draw_divider')],
-    ['btn_map_home', () => withBusy('btn_map_home', () => startMapping('stock_clean'))],
-    ['btn_quiet_remap', () => withBusy('btn_quiet_remap', () => startMapping('quiet_remap'))],
+    ['btn_map_home', () => runMenuAction('btn_map_home', () => startMapping('stock_clean'))],
+    ['btn_quiet_remap', () => runMenuAction('btn_quiet_remap', () => startMapping('quiet_remap'))],
     ['btn_save_map', saveMap], ['btn_stop_map', stopMapping],
-    ['btn_engage', () => withBusy('btn_engage', () => { closeMenus(); return callApi('api/engage'); })],
-    ['btn_undock', () => withBusy('btn_undock', () => { closeMenus(); return callApi('api/undock'); })],
-    ['btn_disengage', () => withBusy('btn_disengage', () => { closeMenus(); return callApi('api/disengage'); })],
+    ['btn_engage', () => runMenuAction('btn_engage', () => callApi('api/engage'))],
+    ['btn_undock', () => runMenuAction('btn_undock', () => callApi('api/undock'))],
+    ['btn_disengage', () => runMenuAction('btn_disengage', () => callApi('api/disengage'))],
     ['btn_calib', openCalib],
     ['btn_floor_add', createFloor], ['btn_floor_rename', renameFloor], ['btn_floor_del', deleteFloor],
     ['btn_onboard_calib', openCalib], ['btn_onboard_map', () => withBusy('btn_onboard_map', () => startMapping('stock_clean'))],
