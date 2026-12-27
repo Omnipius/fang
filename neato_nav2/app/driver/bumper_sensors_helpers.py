@@ -94,11 +94,20 @@ def chassis_clr_box(px: float, py: float, d_front_x: float, d_half_w: float) -> 
     return base - r_fil
 
 
+def _valid_ray_in(val, lo: float, hi: float):
+    from chassis_geom import safe_scan_range
+    v = safe_scan_range(val)
+    return v if (v is not None and lo <= v <= hi) else None
+
+
+def _sector_valid_list(ranges: list, center: int, lds_min_m: float, lds_max_m: float) -> list:
+    return sorted(v for d in range(-20, 21) if (v := _valid_ray_in(ranges[(center + d) % 360], lds_min_m, lds_max_m)) is not None)
+
+
 def scan_sector_vals(ranges: list, center: int, lds_min_m: float = 0.16, lds_max_m: float = 5.05) -> tuple:
-    if len(ranges) < 360:
+    if not ranges or len(ranges) < 360:
         return 0.0, 0.0
-    raw = [ranges[(center + d) % 360] for d in range(-20, 21)]
-    vals = sorted(filter(lambda v: lds_min_m <= v <= lds_max_m, raw))
+    vals = _sector_valid_list(ranges, center, lds_min_m, lds_max_m)
     if len(vals) < 4:
         return 0.0, 0.0
     return vals[0], vals[max(0, int(0.20 * (len(vals) - 1)))]

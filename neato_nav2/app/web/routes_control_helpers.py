@@ -175,16 +175,6 @@ def _update_last_known_fuel(mgr, status: dict):
     return getattr(mgr, "last_known_fuel_pct", None)
 
 
-def _parse_ha_float(raw: str):
-    from web.standby_helpers import parse_ha_float
-    return parse_ha_float(raw)
-
-
-def _parse_ha_ext_pwr(raw: str):
-    from web.standby_helpers import parse_ha_ext_pwr
-    return parse_ha_ext_pwr(raw)
-
-
 def _refresh_ha_standby_cache(mgr) -> None:
     from web.standby_helpers import refresh_standby_cache
     refresh_standby_cache(mgr)

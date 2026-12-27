@@ -321,7 +321,8 @@ class MissionPhasesMixin:
         return (True, txy) if guard.can_replan_blocked(cur_env, pose_xy, txy) else (None, None)
 
     def _eval_edge_replan_trigger(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, ring: list, ei: int, zone_poly, tracker):
-        blk_wp = self._first_blocked_wp(ring[ei : ei + 8], clearance_m=0.10)
+        clr = self._scaled_wp_clearance(None, -0.068, 0.05) if hasattr(self, "_scaled_wp_clearance") else 0.10
+        blk_wp = self._first_blocked_wp(ring[ei : ei + 8], clearance_m=clr)
         if blk_wp is not None:
             return self._blocked_replan_trigger(guard, cur_env, pose_xy, blk_wp)
         if not guard.can_replan_proactive(cur_env, pose_xy):

@@ -94,6 +94,28 @@ def terminate_proc_group(proc) -> None:
         pass
 
 
+def apply_idle_if_stopped(mgr, enabled_cnt: int) -> bool:
+    with mgr._proc_lock:
+        if mgr.proc is not None:
+            return False
+        apply_idle_mode(mgr, enabled_cnt)
+        return True
+
+
+def _pop_dead_proc(mgr):
+    if mgr.proc is None or mgr.proc.poll() is None:
+        return None
+    dead, mgr.proc = mgr.proc, None
+    return dead
+
+
+def reap_stale_proc_for_launch(mgr) -> None:
+    with mgr._proc_lock:
+        dead = _pop_dead_proc(mgr)
+    if dead is not None and hasattr(mgr, "_terminate_proc_group"):
+        mgr._terminate_proc_group(dead)
+
+
 def reap_dead_proc(mgr, dead_proc) -> None:
     if hasattr(mgr, "_reset_http_conn"):
         mgr._reset_http_conn()
@@ -101,7 +123,7 @@ def reap_dead_proc(mgr, dead_proc) -> None:
         mgr._terminate_proc_group(dead_proc)
     zm = getattr(mgr, "zones_mgr", None)
     n_ko = count_enabled_keepouts(zm) if zm is not None else 0
-    apply_idle_mode(mgr, n_ko)
+    apply_idle_if_stopped(mgr, n_ko)
 
 
 def count_enabled_keepouts(zones_mgr) -> int:

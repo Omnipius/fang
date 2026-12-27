@@ -103,7 +103,7 @@ def _runner_kin(runner) -> dict:
 
 def _runner_wall_clearance_m(kin: dict) -> float:
     from chassis_geom import chassis_half_w_m
-    return max(0.20, chassis_half_w_m(kin) + 0.03)
+    return max(0.10, chassis_half_w_m(kin) + 0.032)
 
 
 def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
@@ -230,7 +230,7 @@ def try_local_stripe_replan(runner, rs: dict, ctx: dict, stripes: list, z_idx: i
     new_rem, info = res
     _apply_local_stripe_patch(runner, rs, ctx, zp, z_idx, new_rem)
     from chassis_geom import chassis_half_w_m
-    blk_clr = max(0.18, chassis_half_w_m(kin) + 0.012)
+    blk_clr = max(0.09, chassis_half_w_m(kin) + 0.012)
     local_only = blocked or (runner._first_blocked_wp(new_rem, clearance_m=blk_clr) is not None)
     _record_local_stripe_result(guard, zp, cur_env, pose_xy, target_xy, blocked, sig, local_only)
     runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Local stripe patch for {zname} ({info})")

@@ -96,6 +96,14 @@ class MqttBridge:
     def _env_bool(cls, primary: str, secondary: str) -> bool:
         return cls._env_pair(primary, secondary).strip().lower() in ("1", "true", "yes", "on")
 
+    @staticmethod
+    def _parse_port(raw, default: int = 1883) -> int:
+        try:
+            port = int(str(raw).strip())
+        except (ValueError, TypeError):
+            return default
+        return port if 1 <= port <= 65535 else default
+
     @classmethod
     def _direct_mqtt_creds(cls):
         host = cls._env_pair("MQTT_HOST", "NEATO_MQTT_HOST").strip()
@@ -103,7 +111,7 @@ class MqttBridge:
             return None
         return {
             "host": host,
-            "port": int(cls._env_pair("MQTT_PORT", "NEATO_MQTT_PORT", "1883")),
+            "port": cls._parse_port(cls._env_pair("MQTT_PORT", "NEATO_MQTT_PORT", "1883")),
             "username": cls._env_pair("MQTT_USERNAME", "NEATO_MQTT_USERNAME"),
             "password": cls._env_pair("MQTT_PASSWORD", "NEATO_MQTT_PASSWORD"),
             "tls": cls._env_bool("MQTT_TLS", "NEATO_MQTT_TLS"),
@@ -155,15 +163,14 @@ class MqttBridge:
     @staticmethod
     def _clean_str_list(items) -> list:
         out = [z.strip() for z in items if isinstance(z, str) and z.strip()]
-        return out or None
+        if not out:
+            raise ValueError("zone_ids must contain at least one non-empty string")
+        return out
 
     @staticmethod
     def _mqtt_bool(data: dict, key: str, default: bool) -> bool:
         from web.routes_map_helpers import parse_bool_opt
-        try:
-            return parse_bool_opt(data, key, default)
-        except ValueError:
-            return default
+        return parse_bool_opt(data, key, default)
 
     @classmethod
     def _parse_zone_ids(cls, raw_ids) -> list:
@@ -171,11 +178,22 @@ class MqttBridge:
             return cls._clean_str_list(raw_ids)
         if isinstance(raw_ids, str):
             return cls._clean_str_list(raw_ids.split(","))
-        return None
+        raise ValueError("zone_ids must be a list of strings or comma-separated string")
 
     @staticmethod
     def _is_json_payload(payload: str) -> bool:
         return payload.startswith("{") or payload.startswith("[")
+
+    @classmethod
+    def _parse_clean_zones_dict(cls, parsed: dict) -> tuple:
+        raw_ids = parsed.get("zone_ids")
+        zids = None if raw_ids is None else cls._parse_zone_ids(raw_ids)
+        return (
+            zids,
+            cls._mqtt_bool(parsed, "vacuum", True),
+            cls._mqtt_bool(parsed, "brush", True),
+            cls._mqtt_bool(parsed, "dock_after", True),
+        )
 
     @classmethod
     def _parse_clean_zones_payload(cls, payload: str) -> tuple:
@@ -187,16 +205,15 @@ class MqttBridge:
         if isinstance(parsed, list):
             return cls._parse_zone_ids(parsed), True, True, True
         if isinstance(parsed, dict):
-            return (
-                cls._parse_zone_ids(parsed.get("zone_ids")),
-                cls._mqtt_bool(parsed, "vacuum", True),
-                cls._mqtt_bool(parsed, "brush", True),
-                cls._mqtt_bool(parsed, "dock_after", True),
-            )
-        return None, True, True, True
+            return cls._parse_clean_zones_dict(parsed)
+        raise ValueError("clean_zones payload must be a JSON object, list, or zone string")
 
     def _handle_clean_zones(self, payload: str):
-        zone_ids, vacuum, brush, dock_after = self._parse_clean_zones_payload(payload)
+        try:
+            zone_ids, vacuum, brush, dock_after = self._parse_clean_zones_payload(payload)
+        except (ValueError, TypeError) as exc:
+            self._log("warning", f"Ignoring invalid clean_zones payload: {exc}")
+            return
         if self.on_clean_zones is not None:
             self.on_clean_zones(zone_ids, vacuum, brush, dock_after)
         elif not zone_ids:
@@ -206,15 +223,32 @@ class MqttBridge:
         else:
             self._log("warning", f"on_clean_zones not configured; ignoring multi-zone request {zone_ids}")
 
+    @staticmethod
+    def _parse_toggle_payload(payload: str) -> tuple:
+        norm = str(payload or "").strip().upper()
+        if norm in ("", "TOGGLE"):
+            return True, None
+        if norm in ("ON", "TRUE", "1", "YES"):
+            return True, True
+        if norm in ("OFF", "FALSE", "0", "NO"):
+            return True, False
+        return False, None
+
     def _handle_keepout(self, zid: str, payload: str):
-        toggle_map = {"ON": True, "TRUE": True, "1": True, "OFF": False, "FALSE": False, "0": False}
-        self.on_toggle_keepout(zid, toggle_map.get(payload.upper(), None))
+        ok, val = self._parse_toggle_payload(payload)
+        if not ok:
+            self._log("warning", f"Ignoring invalid keepout toggle payload for {zid}: {payload!r}")
+            return
+        self.on_toggle_keepout(zid, val)
 
     def _handle_brush_off(self, zid: str, payload: str):
         if self.on_toggle_brush_off is None:
             return
-        toggle_map = {"ON": True, "TRUE": True, "1": True, "OFF": False, "FALSE": False, "0": False}
-        self.on_toggle_brush_off(zid, toggle_map.get(payload.upper(), None))
+        ok, val = self._parse_toggle_payload(payload)
+        if not ok:
+            self._log("warning", f"Ignoring invalid brush_off toggle payload for {zid}: {payload!r}")
+            return
+        self.on_toggle_brush_off(zid, val)
 
     def _is_paused_state(self) -> bool:
         if self.get_state_fn is None:
@@ -348,9 +382,20 @@ class MqttBridge:
         if creds.get("username"):
             client.username_pw_set(creds["username"], creds.get("password") or "")
 
+    @staticmethod
+    def _cred_bool(creds: dict, key: str) -> bool:
+        val = creds.get(key)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            return False
+        from web.routes_map_helpers import parse_bool_opt
+        try:
+            return parse_bool_opt(creds, key, False)
+        except ValueError:
+            return False
+
     @classmethod
     def _tls_enabled(cls, creds: dict) -> bool:
-        return bool(creds.get("ssl") or creds.get("tls") or cls._env_bool("MQTT_TLS", "NEATO_MQTT_TLS"))
+        return cls._cred_bool(creds, "ssl") or cls._cred_bool(creds, "tls") or cls._env_bool("MQTT_TLS", "NEATO_MQTT_TLS")
 
     @classmethod
     def _apply_mqtt_tls(cls, client, creds: dict):

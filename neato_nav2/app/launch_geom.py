@@ -88,13 +88,74 @@ def _is_top_level_key_line(ln: str) -> bool:
     return bool(ln.strip()) and not ln[0].isspace() and not ln.lstrip().startswith("#")
 
 
+_CRLF_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+_UNICODE_LINE_SEPS = ("\u2028", "\u2029", "\x85", "\x0b", "\x0c")
+
+
+def _split_crlf_keepends(text: str) -> list:
+    parts, pos = [], 0
+    for m in _CRLF_SPLIT_RE.finditer(text):
+        parts.append(text[pos : m.end()])
+        pos = m.end()
+    if pos < len(text):
+        parts.append(text[pos:])
+    return parts
+
+
+def _split_line_eol(raw: str) -> tuple:
+    if raw.endswith("\r\n"):
+        return raw[:-2], "\r\n"
+    if raw.endswith(("\n", "\r")):
+        return raw[:-1], raw[-1]
+    return raw, ""
+
+
+def _is_escaped_quote_char(val: str, i: int, q: str) -> bool:
+    return q == '"' and val[i] == "\\"
+
+
+def _is_doubled_single(val: str, i: int, n: int, q: str) -> bool:
+    return q == "'" and val[i] == "'" and i + 1 < n and val[i + 1] == "'"
+
+
+def _quoted_step(val: str, i: int, n: int, q: str) -> tuple:
+    if _is_escaped_quote_char(val, i, q) or _is_doubled_single(val, i, n, q):
+        return i + 2, False
+    return (i + 1, True) if val[i] == q else (i + 1, False)
+
+
+def _quoted_val_end(val: str) -> int:
+    q, i, n = val[0], 1, len(val)
+    while i < n:
+        i, done = _quoted_step(val, i, n, q)
+        if done:
+            return i
+    return n
+
+
+def _first_unicode_sep(val: str) -> int:
+    idxs = [pos for sep in _UNICODE_LINE_SEPS if (pos := val.find(sep)) >= 0]
+    return min(idxs) if idxs else len(val)
+
+
+def _yaml_fn_tail(val: str) -> str:
+    if val[:1] in ('"', "'"):
+        return val[_quoted_val_end(val):]
+    return val[_first_unicode_sep(val):]
+
+
+def _escape_json_yaml(yaml_path: str) -> str:
+    from map_yaml_scalars import _escape_ctrl_char
+    return "".join(_escape_ctrl_char(ch) for ch in json.dumps(yaml_path, ensure_ascii=False))
+
+
 def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
-    raw = lines[i]
-    body = raw.splitlines()[0] if raw else ""
+    body, eol = _split_line_eol(lines[i])
     m = re.match(r"^(\s*yaml_filename:\s*)", body)
     if not m:
         return False
-    lines[i] = f"{m.group(1)}{escaped}{raw[len(body):]}"
+    tail = _yaml_fn_tail(body[m.end():])
+    lines[i] = f"{m.group(1)}{escaped}{tail}{eol}"
     return True
 
 
@@ -107,10 +168,10 @@ def _replace_in_section(lines: list, start: int, escaped: str) -> None:
 
 
 def _replace_section_yaml_filename(text: str, section: str, yaml_path: str) -> str:
-    lines = text.splitlines(keepends=True)
+    lines = _split_crlf_keepends(text)
     idx = next((i for i, ln in enumerate(lines) if _sec_header_match(ln, section)), -1)
     if idx >= 0:
-        _replace_in_section(lines, idx + 1, json.dumps(yaml_path, ensure_ascii=False))
+        _replace_in_section(lines, idx + 1, _escape_json_yaml(yaml_path))
     return "".join(lines)
 
 
@@ -157,7 +218,7 @@ def _apply_vel_overrides(out: str) -> str:
         out = _replace_yaml_scalar(out, "desired_linear_vel", f"{max(0.05, max_v):.2f}")
     max_w = _env_float("NEATO_MAX_ANG", 0.0, lo=0.0, hi=3.0)
     if max_w > 0.0:
-        out = _replace_yaml_scalar(out, "rotate_to_heading_angular_vel", f"{max(0.10, max_w):.2f}")
+        out = _replace_yaml_scalar(out, "rotate_to_heading_angular_vel", f"{max(0.20, max_w):.2f}")
     return out
 
 
@@ -186,7 +247,7 @@ def _finite_bound(val, fallback: float, lo: float, hi: float) -> float:
         return fallback
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     return _clamp_val(f, lo, hi) if math.isfinite(f) else fallback
 

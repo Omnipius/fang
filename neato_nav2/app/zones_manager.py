@@ -55,6 +55,12 @@ def _atomic_write_text(path: str, text: str):
     _atomic_write_bytes(path, text.encode("utf-8"))
 
 
+def _validate_zone_id(raw_id: str) -> str:
+    if raw_id and not re.fullmatch(r"[A-Za-z0-9._-]+", raw_id):
+        raise ValueError("Zone id may only contain letters, digits, '.', '_', and '-'")
+    return raw_id
+
+
 def _parse_finite_num(val, label: str) -> float:
     if isinstance(val, bool):
         raise ValueError(f"{label} vertices must be finite numbers")
@@ -64,6 +70,8 @@ def _parse_finite_num(val, label: str) -> float:
         raise ValueError(f"{label} vertices must be finite numbers") from exc
     if not math.isfinite(num):
         raise ValueError(f"{label} vertices must be finite numbers")
+    if abs(num) > 1e4:
+        raise ValueError(f"{label} coordinates must be within [-10000, 10000] m")
     return round(num, 3)
 
 
@@ -155,7 +163,7 @@ class ZonesManager:
 
     @staticmethod
     def _find_idx_by_id(entries: list, item_id: str) -> int:
-        return next((i for i, z in enumerate(entries) if z["id"] == item_id), -1)
+        return next((i for i, z in enumerate(entries) if z.get("id") == item_id), -1)
 
     def _replace_zone_by_id(self, existing: list, zid: str, entry: dict):
         idx = self._find_idx_by_id(existing, zid)
@@ -167,8 +175,8 @@ class ZonesManager:
 
     def _build_poly_zone_entry(self, default_name: str, slug_fb: str, zone: dict, existing: list) -> tuple:
         name = _clean_opt_str(zone.get("name"), default_name) or default_name
-        raw_id = _clean_opt_str(zone.get("id"), "")
-        zid = raw_id or self._unique_id(_slugify(name, slug_fb), {z["id"] for z in existing})
+        raw_id = _validate_zone_id(_clean_opt_str(zone.get("id"), ""))
+        zid = raw_id or self._unique_id(_slugify(name, slug_fb), {z.get("id") for z in existing if z.get("id")})
         return raw_id, {"id": zid, "name": name, "enabled": _parse_enabled(zone.get("enabled"), True), "polygon": self._clean_polygon(zone.get("polygon"))}
 
     def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict) -> dict:
@@ -201,7 +209,7 @@ class ZonesManager:
         with self.lock:
             existing = self.data.setdefault(key, [])
             before = len(existing)
-            self.data[key] = [z for z in existing if z["id"] != zone_id]
+            self.data[key] = [z for z in existing if z.get("id") != zone_id]
             if len(self.data[key]) == before:
                 return False
             self._save_locked()
@@ -229,8 +237,8 @@ class ZonesManager:
         return self._replace_zone_by_id(existing, zid, entry)
 
     def _resolve_cleaning_zone_id(self, zone: dict, name: str, existing: list) -> str:
-        raw_id = _clean_opt_str(zone.get("id"), "")
-        return raw_id or self._unique_id(_slugify(name, "zone"), {z["id"] for z in existing})
+        raw_id = _validate_zone_id(_clean_opt_str(zone.get("id"), ""))
+        return raw_id or self._unique_id(_slugify(name, "zone"), {z.get("id") for z in existing if z.get("id")})
 
     def _new_cleaning_zone_entry(self, zone: dict, existing: list) -> dict:
         name = _clean_opt_str(zone.get("name"), "Zone") or "Zone"
@@ -251,7 +259,7 @@ class ZonesManager:
     def delete_cleaning_zone(self, zone_id: str) -> bool:
         with self.lock:
             before = len(self.data["cleaning_zones"])
-            self.data["cleaning_zones"] = [z for z in self.data["cleaning_zones"] if z["id"] != zone_id]
+            self.data["cleaning_zones"] = [z for z in self.data["cleaning_zones"] if z.get("id") != zone_id]
             if len(self.data["cleaning_zones"]) == before:
                 return False
             self._save_locked()
@@ -372,11 +380,19 @@ class ZonesManager:
             return self._rename_room_locked(room_id, clean_name, clean_color)
 
     @staticmethod
-    def _draw_keepout_poly(draw, z: dict, h: int, res: float, ox: float, oy: float) -> int:
-        if not z.get("enabled", True):
+    def _keepout_px_pts(polygon: list, h: int, res: float, ox: float, oy: float):
+        try:
+            pts = [(int(round((float(wx) - ox) / res)), h - 1 - int(round((float(wy) - oy) / res))) for wx, wy in polygon]
+        except (ValueError, TypeError, OverflowError):
+            return []
+        return pts if len(pts) >= 3 else []
+
+    @classmethod
+    def _draw_keepout_poly(cls, draw, z: dict, h: int, res: float, ox: float, oy: float) -> int:
+        if not z.get("enabled", True) or res <= 0.0:
             return 0
-        pts = [(int(round((float(wx) - ox) / res)), h - 1 - int(round((float(wy) - oy) / res))) for wx, wy in z["polygon"]]
-        if len(pts) < 3:
+        pts = cls._keepout_px_pts(z["polygon"], h, res, ox, oy)
+        if not pts:
             return 0
         draw.polygon(pts, fill=0, outline=0)
         return 1

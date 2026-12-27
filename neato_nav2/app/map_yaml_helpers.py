@@ -382,9 +382,41 @@ def _is_image_line(ln: str, base_indent: str = "") -> bool:
     return kv is not None and _unquote_key(kv[0]) == "image"
 
 
+def _quoted_val_continues(val: str, quote_ch: str) -> bool:
+    return bool(val) and val[0] == quote_ch and _find_quoted_end(val, quote_ch) < 0
+
+
+def _line_opens_quote(ln: str, ind: str) -> str:
+    if not _is_top_level_kv(ln, ind):
+        return ""
+    kv = _split_yaml_kv(ln[len(ind):])
+    val = kv[1].lstrip() if kv is not None else ""
+    q = val[:1]
+    return q if (q in ('"', "'") and _quoted_val_continues(val, q)) else ""
+
+
+def _line_closes_quote(ln: str, q: str) -> bool:
+    return _find_quoted_end(q + ln, q) >= 0
+
+
+def _quote_mask_step(ln: str, open_q: str, ind: str) -> tuple:
+    if open_q:
+        return True, ("" if _line_closes_quote(ln, open_q) else open_q)
+    return False, _line_opens_quote(ln, ind)
+
+
+def _multiline_quote_mask(lines: list, ind: str = "") -> list:
+    mask, open_q = [], ""
+    for ln in lines:
+        is_cont, open_q = _quote_mask_step(ln, open_q, ind)
+        mask.append(is_cont)
+    return mask
+
+
 def _find_image_line_idxs(lines: list, ind: str, body_i: int, end_i: int) -> list:
     start = max(0, body_i)
-    return [i for i in range(start, end_i) if _is_image_line(lines[i], ind)]
+    mask = _multiline_quote_mask(lines[start:end_i], ind)
+    return [start + off for off, is_cont in enumerate(mask) if (not is_cont) and _is_image_line(lines[start + off], ind)]
 
 
 def _find_image_line_idx(lines: list, base_indent: str = None) -> int:

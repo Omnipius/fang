@@ -142,13 +142,18 @@ class DockControllerMixin:
         self.get_logger().warning(f"Dock servo aborted (cancel={self.goal_cancel_ev.is_set()}, engaged={self.engaged}, sock={bool(self.sock)}, wheel_drops={self.wheel_drops})")
         return True
 
+    @staticmethod
+    def _valid_sector_ranges(ranges: list, start_deg: int, end_deg: int, min_r: float, max_r: float) -> list:
+        from chassis_geom import safe_scan_range
+        return [r for d in range(start_deg, end_deg) if (r := safe_scan_range(ranges[d % 360])) is not None and min_r <= r <= max_r]
+
     def _sector_ranges(self, start_deg: int, end_deg: int) -> list:
-        if len(self.last_ranges) < 360:
+        if not self.last_ranges or len(self.last_ranges) < 360:
             return []
-        min_r = float(getattr(self, "lds_min_range_m", 0.14))
-        max_r = float(getattr(self, "lds_max_range_m", 5.0))
-        raw = (self.last_ranges[d % 360] for d in range(start_deg, end_deg))
-        return list(filter(lambda r: math.isfinite(r) and min_r <= r <= max_r, raw))
+        return self._valid_sector_ranges(
+            self.last_ranges, start_deg, end_deg,
+            float(getattr(self, "lds_min_range_m", 0.14)), float(getattr(self, "lds_max_range_m", 5.0)),
+        )
 
     def _rear_tight_fwd_open(self) -> bool:
         from chassis_geom import turret_extent_front_m, turret_extent_rear_m

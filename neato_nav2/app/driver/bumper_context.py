@@ -258,8 +258,12 @@ def _side_pt_in_band(px: float, s_py: float, d_half_w: float) -> bool:
     return -0.20 <= px <= 0.26 and (d_half_w - 0.02) <= s_py <= (d_half_w + 0.28)
 
 
+def _side_ray_skip(ranges: list, d: int, blind_sectors) -> bool:
+    return not ranges or len(ranges) < 360 or angle_in_blind_sectors(d, blind_sectors)
+
+
 def side_ray_to_pt(ranges: list, d: int, side_sign: int, lx_off: float, d_half_w: float, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05):
-    if angle_in_blind_sectors(d, blind_sectors):
+    if _side_ray_skip(ranges, d, blind_sectors):
         return None
     r = _valid_range(ranges[d % 360], lds_min_m, lds_max_m)
     if r is None:

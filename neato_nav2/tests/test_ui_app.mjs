@@ -1854,7 +1854,7 @@ test('Wave V UI fixes: retry real withBusy focus, hidden ancestor check, calib 4
   vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] };', sandbox);
   sandbox.beginPinch(10, 10, 50, 50);
   sandbox.endPinch();
-  assert.equal(vm.runInContext('suppressClickOnce', sandbox), true);
+  assert.equal(vm.runInContext('suppressClickOnce', sandbox), false);
   assert.ok(vm.runInContext('suppressClickUntil', sandbox) >= beforeTs + 300);
 });
 
@@ -2090,10 +2090,11 @@ test('Wave Y UI fixes: pointerId move guard, clearDragPanState, calibTimer clear
 
 test('Wave Z review v23: active calib error polling, visibility pause, openCalib reset, idle cancel, and touch pinch guard', async () => {
   let cancelReply = { success: false, error: 'cancel busy' };
+  let calGets = 0;
   let calGet = { active: true, draft: { right_wall: { wall_sensor_zero_mm: 42 } }, progress: 1, total_steps: 4, message: 'Measuring' };
   const ctx = loadAppSandbox(async (url) => {
     if (url === 'api/calibration/cancel') return { ok: true, status: 200, json: async () => cancelReply };
-    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => calGet };
+    if (url === 'api/calibration') { calGets++; return { ok: true, status: 200, json: async () => calGet }; }
     return { ok: true, status: 200, json: async () => ({ status: {}, mission: {} }) };
   });
   const { sandbox, getEl, doc } = ctx;
@@ -2104,13 +2105,16 @@ test('Wave Z review v23: active calib error polling, visibility pause, openCalib
   await sandbox.cancelCalib();
   assert.notEqual(vm.runInContext('calibTimer', sandbox), null);
   assert.match(getEl('calib_status').innerText, /cancel busy/);
-  // 2. visibilitychange pauses calibTimer when hidden and refreshes when visible
+  // 2. visibilitychange pauses calibTimer when hidden and refreshes/reschedules when visible
   doc.hidden = true;
   doc._emit('visibilitychange');
   assert.equal(vm.runInContext('calibTimer', sandbox), null);
+  const calGetsBeforeResume = calGets;
   doc.hidden = false;
   doc._emit('visibilitychange');
   await new Promise((r) => setImmediate(r));
+  assert.ok(calGets > calGetsBeforeResume);
+  assert.notEqual(vm.runInContext('calibTimer', sandbox), null);
   // 3. openCalib clears stale readings, summary, cpp, and uses neutral status color
   getEl('cal_rw').innerText = '123 mm';
   getEl('calib_user_summary').innerText = 'OLD SUMMARY';
@@ -2136,4 +2140,49 @@ test('Wave Z review v23: active calib error polling, visibility pause, openCalib
   sandbox.handlePointerMove({ pointerId: 1, clientX: 110, clientY: 100 });
   assert.equal(vm.runInContext('pinchStartDist', sandbox), 0);
   assert.equal(vm.runInContext('activePointers.size', sandbox), 0);
+});
+
+test('Wave AA review v24: transient refreshCalib retry, pinch click release, real cancel idle shape, openCalib loading disable, colorWithAlpha', async () => {
+  let failCalib = false;
+  let calReply = { active: true, draft: {}, progress: 1, total_steps: 4, message: 'Spinning' };
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/calibration') {
+      if (failCalib) return { ok: false, status: 503, json: async () => ({ error: 'transient 503' }) };
+      return { ok: true, status: 200, json: async () => calReply };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: {}, mission: {} }) };
+  });
+  const { sandbox, getEl } = ctx;
+  getEl('calib_modal').open = true;
+  // 1. Transient 503 in refreshCalib keeps polling while active
+  vm.runInContext('activeCalibFlag = true; calibTimer = null;', sandbox);
+  failCalib = true;
+  await sandbox.refreshCalib();
+  assert.notEqual(vm.runInContext('calibTimer', sandbox), null);
+  assert.match(getEl('calib_status').innerText, /503/);
+  failCalib = false;
+  // 2. Real KinematicsCalibrator.cancel() shape {success:true, cancelling:true, active:false} does not flash 'Cancelling...'
+  calReply = { active: false, draft: {}, message: 'Spin solved' };
+  const realCancelP = sandbox.handleCalibActionRes({ success: true, cancelling: true, active: false }, 'Cancelling calibration...', vm.runInContext('calibModalEpoch', sandbox), true);
+  assert.notEqual(getEl('calib_status').innerText, 'Cancelling calibration...');
+  await realCancelP;
+  assert.equal(getEl('calib_status').innerText, 'Spin solved');
+  // 3. openCalib disables step buttons while initial GET api/calibration is in flight
+  sandbox.openCalib();
+  assert.equal(getEl('btn_cal_sp').disabled, true);
+  assert.equal(getEl('btn_calib_reset').disabled, true);
+  await new Promise((r) => setImmediate(r));
+  // 4. endPinch leaves suppressClickOnce false so expired pinch never swallows next tap
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; zones.cleaning_zones = [{ id: "k", name: "K", color: "red", polygon: [[0,0],[4,0],[4,4],[0,4]] }]; S = 3; mode = "select";', sandbox);
+  getEl('cv').width = 300; getEl('cv').height = 300;
+  getEl('cv').getBoundingClientRect = () => ({ left: 0, top: 0, width: 300, height: 300 });
+  sandbox.beginPinch(10, 10, 50, 50);
+  sandbox.endPinch();
+  assert.equal(vm.runInContext('suppressClickOnce', sandbox), false);
+  vm.runInContext('suppressClickUntil = Date.now() - 10000;', sandbox);
+  await getEl('cv')._emit('click', { clientX: 60, clientY: 240 });
+  assert.equal(vm.runInContext('selectedRooms.size', sandbox), 1);
+  // 5. colorWithAlpha guards non-6-digit hex colors
+  assert.equal(sandbox.colorWithAlpha('red', '55', 'rgba(96,165,250,0.33)'), 'rgba(96,165,250,0.33)');
+  assert.equal(sandbox.colorWithAlpha('#112233', '55', 'fallback'), '#11223355');
 });

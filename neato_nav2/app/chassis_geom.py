@@ -44,9 +44,20 @@ def _parse_finite_or_default(val, default: float) -> float:
         return default
     try:
         out = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return out if math.isfinite(out) else default
+
+
+def safe_scan_range(val):
+    """Return finite float range or None for None/bool/non-numeric/NaN/Inf/overflow."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def _safe_finite_float(val, default: float, lo: float = None, hi: float = None) -> float:

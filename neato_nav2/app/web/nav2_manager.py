@@ -26,11 +26,11 @@ from web.config import (
 )
 from web.mapping_mixin import MappingManagerMixin
 from web.nav2_manager_helpers import (
-    apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
+    apply_idle_if_stopped, apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
     do_http_once, dock_msg_indicates_disconnect, empty_diag_snapshot, encode_json_req, is_dock_retry_stop,
     load_persisted_pose, mark_nav_idle, maybe_persist_pose, nav2_startup_error_msg, prepare_or_hot_nav,
-    preserve_or_update_amcl, reap_dead_proc, standby_state_snapshot, store_keepout_sync, terminate_proc_group,
+    preserve_or_update_amcl, reap_dead_proc, reap_stale_proc_for_launch, standby_state_snapshot, store_keepout_sync, terminate_proc_group,
 )
 from zones_manager import ZonesManager
 
@@ -204,9 +204,8 @@ class Nav2Manager(MappingManagerMixin):
             self._state_cache_val, self._state_cache_ts = None, 0.0
 
     def _launch_nav_stack_locked(self):
+        reap_stale_proc_for_launch(self)
         with self._proc_lock:
-            if self.proc is not None and self.proc.poll() is not None:
-                self.proc = None
             if self.proc is None:
                 self._spawn_nav_proc()
 
@@ -240,7 +239,7 @@ class Nav2Manager(MappingManagerMixin):
         if proc is not None:
             self.logger.info("Stopping ROS 2 + Nav2 stack (entering standby)...")
             self._terminate_proc_group(proc)
-        apply_idle_mode(self, count_enabled_keepouts(self.zones_mgr))
+        apply_idle_if_stopped(self, count_enabled_keepouts(self.zones_mgr))
         return {"success": True, "message": "Nav2 stack stopped (standby)"}
 
     def call_driver(self, method: str, path: str, body: dict = None, timeout: float = 15.0) -> dict:

@@ -206,25 +206,30 @@ def _fit_side_wall(ranges: list, dist_to_contacts: float, default_yaw: float, pr
 
 
 def _fallback_right_wall_d(ranges: list, dock_wall_target: float, lds_min_m: float = 0.16):
-    if not ranges or len(ranges) < 360:
+    if not _is_full_scan(ranges):
         return None, dock_wall_target <= 0.0
-    valid_ds = filter(lambda d: lds_min_m <= float(ranges[d % 360]) <= 1.10, range(268, 286))
-    return fallback_right_d_res(sorted(-float(ranges[d % 360]) * math.sin(math.radians(d)) for d in valid_ds), dock_wall_target)
+    from chassis_geom import safe_scan_range
+    ds = [(-r * math.sin(math.radians(d))) for d in range(268, 286) if (r := safe_scan_range(ranges[d % 360])) is not None and lds_min_m <= r <= 1.15]
+    return fallback_right_d_res(sorted(ds), dock_wall_target)
 
 
 def _fallback_left_wall_d(ranges: list, dock_wall_target: float, lds_min_m: float = 0.16):
-    if not ranges or len(ranges) < 360:
+    if not _is_full_scan(ranges):
         return None, dock_wall_target <= 0.0
-    valid_ds = filter(lambda d: lds_min_m <= float(ranges[d % 360]) <= 1.10, range(74, 92))
-    return fallback_right_d_res(sorted(float(ranges[d % 360]) * math.sin(math.radians(d)) for d in valid_ds), dock_wall_target)
+    from chassis_geom import safe_scan_range
+    ds = [(r * math.sin(math.radians(d))) for d in range(74, 92) if (r := safe_scan_range(ranges[d % 360])) is not None and lds_min_m <= r <= 1.15]
+    return fallback_right_d_res(sorted(ds), dock_wall_target)
+
+
+def _rear_proj_vals(ranges: list, rear_angle_deg: float, center: int, lds_min_m: float) -> list:
+    from chassis_geom import safe_scan_range
+    return sorted(r * math.cos(math.radians(d - rear_angle_deg)) for d in range(center - 28, center + 28) if (r := safe_scan_range(ranges[d % 360])) is not None and lds_min_m <= r <= 1.80)
 
 
 def _measure_rear_fallback(ranges: list, rear_angle_deg: float, lds_min_m: float = 0.16):
-    if not ranges or len(ranges) < 360:
+    if not _is_full_scan(ranges):
         return None
-    center = int(round(float(rear_angle_deg)))
-    valid_ds = filter(lambda d: lds_min_m <= float(ranges[d % 360]) <= 1.80, range(center - 28, center + 28))
-    back_vals = sorted(float(ranges[d % 360]) * math.cos(math.radians(d - rear_angle_deg)) for d in valid_ds)
+    back_vals = _rear_proj_vals(ranges, rear_angle_deg, int(round(float(rear_angle_deg))), lds_min_m)
     return (back_vals[len(back_vals) // 2], len(back_vals)) if len(back_vals) >= 5 else None
 
 
@@ -335,7 +340,7 @@ def collect_dock_side_pts(ranges: list, degs=range(230, 320), lds_min_m: float =
 def _side_wall_fit_ok(m: float, b: float, inliers: list):
     rms = math.sqrt(sum((p[1] - (m * p[0] + b)) ** 2 for p in inliers) / len(inliers))
     d_wall = abs(b) / math.hypot(1.0, m)
-    return (round(d_wall, 3), round(-math.atan(m), 3)) if (rms <= 0.015 and abs(m) < 0.45 and 0.18 <= d_wall <= 0.65) else None
+    return (round(d_wall, 3), round(-math.atan(m), 3)) if (rms <= 0.015 and abs(m) < 0.45 and 0.10 <= d_wall <= 0.95) else None
 
 
 def _side_wall_inliers(pts: list, fit1) -> list:

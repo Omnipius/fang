@@ -159,7 +159,7 @@ def _safe_scan_float(val) -> float:
         return float("nan")
     try:
         return float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return float("nan")
 
 

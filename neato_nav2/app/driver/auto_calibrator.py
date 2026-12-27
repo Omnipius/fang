@@ -75,11 +75,11 @@ def _step_segment_run(runs: list, cur: list, d: int, r: float, min_dist_m: float
 
 
 def _segment_runs(ranges: list, min_dist_m: float, max_dist_m: float) -> list:
+    from chassis_geom import safe_scan_range
     runs, cur = [], []
     for d in range(min(360, len(ranges))):
-        cur = _step_segment_run(runs, cur, d, float(ranges[d]), min_dist_m, max_dist_m)
-    flush_run_if_long(runs, cur)
-    return _merge_wrap_run(runs)
+        rv = safe_scan_range(ranges[d]); cur = _step_segment_run(runs, cur, d, float("nan") if rv is None else rv, min_dist_m, max_dist_m)
+    flush_run_if_long(runs, cur); return _merge_wrap_run(runs)
 
 
 def _corner_turn_deg(pts: list, i: int, step: int) -> float:
@@ -180,7 +180,7 @@ def _validated_bound_value(k: str, v):
     if isinstance(v, bool): return None
     lo, hi = _PARAM_BOUNDS[k]
     try: fv = float(v)
-    except (TypeError, ValueError): return None
+    except (TypeError, ValueError, OverflowError): return None
     return fv if (math.isfinite(fv) and lo <= fv <= hi) else None
 
 def validate_calibrated_kinematics(cand: dict, base: dict) -> dict:
@@ -192,19 +192,16 @@ def validate_calibrated_kinematics(cand: dict, base: dict) -> dict:
 
 
 def _ranges_to_lds_pts(ranges: list, lo: float = 0.14, hi: float = 5.0) -> list:
-    return [[d, int(round(float(ranges[d]) * 1000.0)), 100] for d in range(min(360, len(ranges))) if math.isfinite(float(ranges[d])) and lo <= float(ranges[d]) <= hi]
+    from chassis_geom import safe_scan_range
+    return [[d, int(round(rv * 1000.0)), 100] for d in range(min(360, len(ranges))) if (rv := safe_scan_range(ranges[d])) is not None and lo <= rv <= hi]
 
 
 def _arc_median(ranges: list, lo_deg: int, hi_deg: int, lo_r: float = 0.14, hi_r: float = 5.0):
-    if ranges_short(ranges):
-        return None
+    if ranges_short(ranges): return None
     vals = arc_vals(ranges, lo_deg, hi_deg, lo_r, hi_r)
     return float(np.median(vals)) if vals else None
-
-
 def _arc_min(ranges: list, lo_deg: int, hi_deg: int, lo_r: float = 0.140001, hi_r: float = 5.0) -> float:
-    if ranges_short(ranges):
-        return 0.0
+    if ranges_short(ranges): return 0.0
     vals = arc_vals(ranges, lo_deg, hi_deg, lo_r, hi_r)
     return min(vals) if vals else 0.0
 

@@ -148,7 +148,9 @@ class BumperSensorsMixin:
             return
         pts = self._bumper_contact_points(mask)
         rx, ry = float(self.amcl_pose[0]), float(self.amcl_pose[1])
-        confirmed_pts = list(filter(lambda p: math.hypot(p[0] - rx, p[1] - ry) >= 0.16, pts))
+        kin = getattr(self, "kinematics", None) or {}
+        min_r = max(0.06, min(0.16, chassis_half_w_m(kin) * 0.85))
+        confirmed_pts = list(filter(lambda p: math.hypot(p[0] - rx, p[1] - ry) >= min_r, pts))
         self._store_bumper_pts(pts, confirmed, confirmed_pts)
         self._publish_bumper_cloud()
         self._maybe_stamp_confirmed_bumper(confirmed, confirmed_pts)
@@ -205,10 +207,12 @@ class BumperSensorsMixin:
         return chassis_point_clearance(px, py, d_front_x, d_half_w, rear_cx, shape="d_shape", corner_r=corner_r)
 
     @staticmethod
-    def _ray_tight_front_corner(r: float, deg: int, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float, lo_m: float = 0.16, hi_m: float = 1.2) -> bool:
-        if not (lo_m <= r <= hi_m):
+    def _ray_tight_front_corner(r, deg: int, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float, lo_m: float = 0.16, hi_m: float = 1.2) -> bool:
+        from chassis_geom import safe_scan_range
+        rf = safe_scan_range(r)
+        if rf is None or not (lo_m <= rf <= hi_m):
             return False
-        px, py = lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg))
+        px, py = lx_off + rf * math.cos(math.radians(deg)), ly_off + rf * math.sin(math.radians(deg))
         return px >= 0.06 and abs(py) <= (d_half_w + 0.025) and math.hypot(px, py) < thresh_m
 
     def _front_sector_tight_hits(self, ranges: list, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float) -> bool:
@@ -243,10 +247,12 @@ class BumperSensorsMixin:
             return False
         return min_clr < 0.006
 
-    def _ray_rot_arc_hit(self, r: float, deg: int, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, lo_m: float = 0.16, corner_r: float = 0.018, hi_m: float = 0.70) -> int:
-        if not (lo_m <= r <= hi_m):
+    def _ray_rot_arc_hit(self, r, deg: int, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, lo_m: float = 0.16, corner_r: float = 0.018, hi_m: float = 0.70) -> int:
+        from chassis_geom import safe_scan_range
+        rf = safe_scan_range(r)
+        if rf is None or not (lo_m <= rf <= hi_m):
             return 0
-        px, py = lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg))
+        px, py = lx_off + rf * math.cos(math.radians(deg)), ly_off + rf * math.sin(math.radians(deg))
         return int(self._ray_hits_rotation_arc(px, py, d_front_x, d_half_w, rear_cx, rot_cs, corner_r=corner_r))
 
     def _rotation_arc_hits(self, ranges: list, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, turn_rad: float, corner_r: float = 0.018) -> bool:

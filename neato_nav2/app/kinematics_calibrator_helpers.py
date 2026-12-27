@@ -51,7 +51,7 @@ def _coerce_bool_str(val: str, default_val: bool) -> bool:
     try:
         fv = float(norm)
     except (ValueError, OverflowError):
-        return True
+        return default_val
     return bool(fv) if math.isfinite(fv) else default_val
 
 
@@ -325,8 +325,9 @@ def _restore_dshape_laser_offsets(out: dict, raw) -> None:
 
 
 def sync_derived_turret_dims(out: dict, raw=None) -> dict:
-    from chassis_geom import normalize_chassis_shape
+    from chassis_geom import normalize_chassis_shape, normalize_wall_sensor
     out["chassis_shape"] = normalize_chassis_shape(out)
+    out["wall_sensor"] = normalize_wall_sensor(out)
     if out["chassis_shape"] == "round":
         r = float(out["chassis_radius_m"])
         out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r

@@ -11,11 +11,21 @@ import numpy as np
 from PIL import Image
 
 
+def _is_false_flag_str(raw: str) -> bool:
+    if raw in ("0", "false", "no", "off"):
+        return True
+    try:
+        fv = float(raw)
+        return math.isfinite(fv) and not bool(fv)
+    except (ValueError, OverflowError):
+        return False
+
+
 def flag_on(query, key: str, default: bool) -> bool:
     if key not in query:
         return default
     raw = (query.get(key) or "").strip().lower()
-    return default if not raw else (raw not in ("0", "false", "no"))
+    return default if not raw else (not _is_false_flag_str(raw))
 
 
 def parse_layer_flags(query) -> tuple:
@@ -62,7 +72,10 @@ def _is_exact_num_int(val) -> bool:
 def is_int_like(val) -> bool:
     if _is_exact_num_int(val):
         return True
-    return isinstance(val, str) and bool(_INT_STR_RE.match(val.strip()))
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    return bool(_INT_STR_RE.match(s)) and len(s.lstrip("+-")) <= 18
 
 
 def valid_patch_item(p) -> bool:

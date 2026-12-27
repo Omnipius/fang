@@ -55,11 +55,12 @@ class BumperRecoveryMixin:
     @staticmethod
     def _scan_full(ranges: list) -> bool: return bool(ranges) and len(ranges) >= 360
     @staticmethod
-    def _sector_val_ok(r, lo: float, hi: float) -> bool: return math.isfinite(r) and lo < r <= hi
+    def _sector_val_ok(r, lo: float, hi: float) -> bool:
+        from chassis_geom import safe_scan_range; fv = safe_scan_range(r); return fv is not None and lo < fv <= hi
     @classmethod
     def _min_lidar_sector(cls, ranges: list, deg_lo: int, deg_hi: int, lds_min_m: float = 0.14, lds_max_m: float = 5.05) -> float:
         if not cls._scan_full(ranges): return 9.9
-        vals = [ranges[d % 360] for d in range(deg_lo, deg_hi + 1) if cls._sector_val_ok(ranges[d % 360], lds_min_m, lds_max_m)]
+        vals = [float(ranges[d % 360]) for d in range(deg_lo, deg_hi + 1) if cls._sector_val_ok(ranges[d % 360], lds_min_m, lds_max_m)]
         return min(vals) if vals else 9.9
 
     @staticmethod
@@ -104,10 +105,11 @@ class BumperRecoveryMixin:
 
     @classmethod
     def _valid_side_ray(cls, ranges: list, d: int, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05):
+        from chassis_geom import safe_scan_range
         from kinematics_calibrator_helpers import angle_in_blind_sectors
         if not cls._scan_full(ranges) or angle_in_blind_sectors(d, blind_sectors): return None
-        r = ranges[d % 360]
-        return r if (math.isfinite(r) and lds_min_m < r <= lds_max_m) else None
+        r = safe_scan_range(ranges[d % 360])
+        return r if (r is not None and lds_min_m < r <= lds_max_m) else None
 
     @staticmethod
     def _ray_is_protrusion(r: float, d: int, side_sign: int, lx_off: float, d_half_w: float, d_front_x: float, ry0: float, slope: float) -> bool:

@@ -188,8 +188,9 @@ def assign_validated_kin(out: dict, k: str, v, bounds: dict, bound_fn) -> None:
 
 
 def _arc_val_if_valid(ranges: list, d: int, lo_m: float, hi_m: float):
-    r = float(ranges[d % 360])
-    return r if valid_range_in(r, lo_m, hi_m) else None
+    from chassis_geom import safe_scan_range
+    r = safe_scan_range(ranges[d % 360])
+    return r if (r is not None and valid_range_in(r, lo_m, hi_m)) else None
 
 
 def arc_vals(ranges: list, lo_deg: int, hi_deg: int, lo_m: float, hi_m: float) -> list:

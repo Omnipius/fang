@@ -10,11 +10,17 @@ _YAML_SPECIAL_CH = ("'", '"', "[", "]", "{", "}", ",", "\n", "\r", "\t")
 _YAML_LEAD_CH = ("#", "&", "*", "!", "|", ">", "%", "@", "`", "-", "?")
 _WS_HASH_RE = re.compile(r"\s#")
 _HEX_DIGITS = set("0123456789abcdefABCDEF")
+_YAML_TYPED_LITERALS = frozenset({
+    "true", "false", "yes", "no", "on", "off", "y", "n",
+    "null", "~", ".nan", ".inf", "+.inf", "-.inf",
+})
+_RADIX_PREFIXES = ("0x", "0o", "+0x", "-0x", "+0o", "-0o")
 _SIMPLE_YAML_ESCS = {
     "0": "\\u0000",
     "a": "\\u0007",
     "v": "\\u000b",
     "e": "\\u001b",
+    "\t": "\\t",
     " ": " ",
     "/": "/",
     "N": "\\u0085",
@@ -38,10 +44,25 @@ def _bad_yaml_token(name: str) -> bool:
     return name.endswith(":") or ": " in name or bool(_WS_HASH_RE.search(name))
 
 
+def _is_yaml_num_literal(name: str) -> bool:
+    low = name.lower()
+    if low.startswith(_RADIX_PREFIXES):
+        return True
+    try:
+        float(name)
+        return True
+    except (ValueError, OverflowError):
+        return False
+
+
+def _is_yaml_typed_literal(name: str) -> bool:
+    return name.lower() in _YAML_TYPED_LITERALS or _is_yaml_num_literal(name)
+
+
 def _has_unsafe_yaml_text(name: str) -> bool:
     if not name or name != name.strip():
         return True
-    return name in ("...", "---") or _bad_yaml_token(name)
+    return name in ("...", "---") or _bad_yaml_token(name) or _is_yaml_typed_literal(name)
 
 
 def _needs_yaml_quote(name: str) -> bool:
@@ -89,7 +110,16 @@ def _expand_esc_step(s: str, i: int, out: list) -> int:
     return _expand_simple_or_raw_esc(s, i, out)
 
 
+def _eol_esc_step(s: str, i: int) -> int:
+    if i + 1 < len(s) and s[i + 1] in ("\n", "\r"):
+        return 3 if s[i + 1 : i + 3] == "\r\n" else 2
+    return 0
+
+
 def _expand_simple_or_raw_esc(s: str, i: int, out: list) -> int:
+    skip = _eol_esc_step(s, i)
+    if skip:
+        return i + skip
     if i + 1 < len(s) and s[i + 1] in _SIMPLE_YAML_ESCS:
         out.append(_SIMPLE_YAML_ESCS[s[i + 1]])
         return i + 2

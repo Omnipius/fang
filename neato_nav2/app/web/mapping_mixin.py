@@ -18,7 +18,8 @@ class MappingManagerMixin:
         if reason == "timeout":
             self.stop_stack()
             return {"success": False, "message": f"slam_toolbox timed out becoming active ({timeout_s:.0f}s)"}
-        self.stack_mode = "standby"
+        with self._state_lock:
+            self.stack_mode = "error" if self.error_state else "standby"
         return {"success": False, "message": "Mapping stack exited during startup"}
 
     def start_mapping(self, mode: str = "stock_clean", dry_run: bool = False, timeout_s: float = 35.0, auto_save: bool = True, auto_calibrate: bool = False) -> dict:

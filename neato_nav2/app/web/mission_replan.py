@@ -390,14 +390,22 @@ class MissionReplanMixin:
         except Exception:
             return False
 
-    def _waypoint_blocked_by_live_env(self, wp: dict, clearance_m: float = 0.18) -> bool:
-        return bool(wp) and self._wp_hits_diff([wp], "added", float(clearance_m), 1)
+    def _scaled_wp_clearance(self, clearance_m, extra_m: float, floor_m: float) -> float:
+        if clearance_m is not None:
+            return float(clearance_m)
+        from chassis_geom import chassis_half_w_m
+        from web.transit_replan import _runner_kin
+        return max(floor_m, chassis_half_w_m(_runner_kin(self)) + extra_m)
 
-    def _first_blocked_wp(self, wps: list, clearance_m: float = 0.18):
-        return next(filter(lambda wp: wp.get("action", "drive") == "drive" and self._wp_hits_diff([wp], "added", float(clearance_m), 1), wps or []), None)
+    def _waypoint_blocked_by_live_env(self, wp: dict, clearance_m: float = None) -> bool:
+        return bool(wp) and self._wp_hits_diff([wp], "added", self._scaled_wp_clearance(clearance_m, 0.012, 0.09), 1)
+
+    def _first_blocked_wp(self, wps: list, clearance_m: float = None):
+        clr = self._scaled_wp_clearance(clearance_m, 0.012, 0.09)
+        return next(filter(lambda wp: wp.get("action", "drive") == "drive" and self._wp_hits_diff([wp], "added", clr, 1), wps or []), None)
 
     def _target_wp_live_blocked(self, target_wp: dict) -> bool:
-        return self._edge_waypoints_blocked_by_live_env([target_wp]) or self._waypoint_blocked_by_live_env(target_wp, clearance_m=0.15)
+        return self._edge_waypoints_blocked_by_live_env([target_wp]) or self._waypoint_blocked_by_live_env(target_wp, clearance_m=self._scaled_wp_clearance(None, -0.018, 0.07))
 
     def _should_retry_edge_waypoint_via_live_map(self, target_wp: dict, nav_status: str, driver_last_error: str) -> bool:
         if not edge_retry_status_ok(target_wp, nav_status) or self._target_wp_live_blocked(target_wp):
@@ -406,7 +414,7 @@ class MissionReplanMixin:
         return not any(m in err_l for m in _UNREACHABLE_MARKERS)
 
     def _edge_waypoints_blocked_by_live_env(self, wps: list) -> bool:
-        return bool(wps) and self._wp_hits_diff(wps, "added", 0.10, 1)
+        return bool(wps) and self._wp_hits_diff(wps, "added", self._scaled_wp_clearance(None, -0.068, 0.05), 1)
 
     def _edge_waypoints_opened_by_live_env(self, wps: list) -> bool:
         res = float(self.mgr.meta.get("resolution", 0.05))

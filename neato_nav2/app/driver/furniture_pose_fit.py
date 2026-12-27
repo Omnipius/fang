@@ -17,13 +17,9 @@ from kinematics_calibrator_helpers import angle_in_blind_sectors
 
 
 def _valid_range(rng, lo: float, hi: float):
-    if rng is None:
-        return None
-    try:
-        r = float(rng)
-    except (TypeError, ValueError):
-        return None
-    return r if (lo <= r <= hi and math.isfinite(r)) else None
+    from chassis_geom import safe_scan_range
+    r = safe_scan_range(rng)
+    return r if (r is not None and lo <= r <= hi) else None
 
 
 def _world_to_rc(x: float, y: float, smap: dict) -> tuple:

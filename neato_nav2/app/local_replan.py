@@ -165,9 +165,9 @@ def build_local_roi_masks(
     display_pgm: str = None,
     zone_poly: list = None,
     pad_m: float = 1.25,
-    wall_clearance_m: float = 0.20,
-    edge_clearance_m: float = 0.165,
-    leg_clearance_m: float = 0.175,
+    wall_clearance_m: float = None,
+    edge_clearance_m: float = None,
+    leg_clearance_m: float = None,
     kin: dict = None,
 ):
     """Build eroded navigation/edge clearance masks strictly on a cropped ROI around roi_pts_xy."""
@@ -181,12 +181,14 @@ def build_local_roi_masks(
         return None
     kin = kin or {}
     from chassis_geom import chassis_half_w_m, normalize_chassis_shape
+    from local_replan_helpers import resolve_roi_clearances
     d_half_w = chassis_half_w_m(kin)
+    wc, ec, lc = resolve_roi_clearances(d_half_w, wall_clearance_m, edge_clearance_m, leg_clearance_m)
     masks = _build_roi_mask_dict(
         base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1],
         _load_opt_crop(keepout_pgm, (h, w), r0, r1, c0, c1, 230),
         _load_opt_crop(display_pgm, (h, w), r0, r1, c0, c1, 100),
-        res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w, normalize_chassis_shape(kin),
+        res, wc, ec, lc, d_half_w, normalize_chassis_shape(kin),
     )
     roi_h, roi_w = r1 - r0, c1 - c0
     return {

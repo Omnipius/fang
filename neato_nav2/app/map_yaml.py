@@ -14,7 +14,7 @@ from map_yaml_helpers import (  # noqa: F401
     _doc_start_kind, _double_quote_step, _find_image_line_idx, _find_quoted_end,
     _first_doc_line_idx, _first_doc_lines, _flow_mapping_state, _format_yaml_image, _insert_image_by_doc,
     _is_image_line, _is_top_level_kv, _is_wrapped, _last_directive_idx,
-    _parse_flow_mapping_items, _replace_image_lines, _single_quote_step, _split_yaml_lines,
+    _parse_flow_mapping_items, _multiline_quote_mask, _replace_image_lines, _single_quote_step, _split_yaml_kv, _split_yaml_lines,
     _strip_yaml_comment, _unescape_double, _unquote_key, _unquote_raw, _unquote_scalar,
 )
 
@@ -75,6 +75,13 @@ def _apply_float_field(meta: dict, key: str, raw_val: str) -> None:
     meta[key] = val
 
 
+def _parse_negate_num(clean: str, raw_val: str) -> int:
+    fv = float(clean)
+    if not math.isfinite(fv) or not fv.is_integer():
+        raise ValueError(f"Invalid negate value: {raw_val!r}")
+    return 1 if bool(fv) else 0
+
+
 def _parse_negate_val(raw_val: str) -> int:
     clean = _unquote_scalar(raw_val)
     low = clean.lower()
@@ -82,7 +89,7 @@ def _parse_negate_val(raw_val: str) -> int:
         return 1
     if low in ("false", "no", "off"):
         return 0
-    return 1 if int(float(clean)) else 0
+    return _parse_negate_num(clean, raw_val)
 
 
 _LINE_HANDLERS = {
@@ -99,17 +106,19 @@ _LINE_HANDLERS = {
 def _invoke_yaml_handler(handler, meta: dict, raw_val: str) -> None:
     try:
         handler(meta, _strip_yaml_comment(raw_val))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return
 
 
 def _apply_line(meta: dict, line: str, base_indent: str = "") -> None:
     if not _is_top_level_kv(line, base_indent):
         return
-    key, raw_val = (p.strip() for p in line.split(":", 1))
-    handler = _LINE_HANDLERS.get(_unquote_key(key))
+    kv = _split_yaml_kv(line[len(base_indent):])
+    if kv is None:
+        return
+    handler = _LINE_HANDLERS.get(_unquote_key(kv[0]))
     if handler is not None:
-        _invoke_yaml_handler(handler, meta, raw_val)
+        _invoke_yaml_handler(handler, meta, kv[1])
 
 
 def _origin_seq_valid(seq) -> bool:
@@ -127,15 +136,15 @@ def _commit_origin_seq(meta: dict, seq) -> None:
 def _parse_seq_item(stripped: str):
     try:
         return float(_unquote_scalar(_strip_yaml_comment(stripped[1:].strip())))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
 def _is_origin_header(line: str, base_indent: str = "") -> bool:
     if not _is_top_level_kv(line, base_indent):
         return False
-    key, raw_val = (p.strip() for p in line.split(":", 1))
-    return _unquote_key(key) == "origin" and not _strip_yaml_comment(raw_val)
+    kv = _split_yaml_kv(line[len(base_indent):])
+    return kv is not None and _unquote_key(kv[0]) == "origin" and not _strip_yaml_comment(kv[1])
 
 
 def _is_seq_item_line(s: str) -> bool: return s.startswith("-") and (len(s) == 1 or s[1].isspace())
@@ -178,6 +187,15 @@ def _apply_flow_items(meta: dict, flow_items: list) -> None:
             _invoke_yaml_handler(handler, meta, raw_val)
 
 
+def _parse_doc_lines(meta: dict, doc_lines: list, base_indent: str) -> None:
+    qmask = _multiline_quote_mask(doc_lines, base_indent)
+    seq = None
+    for line, is_cont in zip(doc_lines, qmask):
+        seq = seq if is_cont else _process_yaml_line(meta, seq, line, base_indent)
+    _commit_origin_seq(meta, seq)
+    _validate_thresh_pair(meta)
+
+
 def parse_map_yaml(yaml_path: str) -> dict:
     """Parse ROS map.yaml including origin[2] yaw, negate, occupied_thresh, and free_thresh."""
     meta = dict(DEFAULT_MAP_META)
@@ -190,11 +208,7 @@ def parse_map_yaml(yaml_path: str) -> dict:
     if is_flow:
         return _finish_flow_meta(meta, flow_items, yaml_path)
     doc_lines, _body_i, _dk, base_indent = _first_doc_lines(lines)
-    seq = None
-    for line in doc_lines:
-        seq = _process_yaml_line(meta, seq, line, base_indent)
-    _commit_origin_seq(meta, seq)
-    _validate_thresh_pair(meta)
+    _parse_doc_lines(meta, doc_lines, base_indent)
     return meta
 
 

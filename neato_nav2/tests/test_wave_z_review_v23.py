@@ -193,7 +193,7 @@ class WaveZLifecycleAndVacuumTests(unittest.TestCase):
     def test_transit_replan_passes_kin_and_local_replan_wall_sensor(self):
         kin = {"chassis_shape": "round", "chassis_radius_m": 0.45, "wall_sensor": "left"}
         runner = types.SimpleNamespace(kinematics=kin, _brush_guard=None)
-        self.assertAlmostEqual(tr._runner_wall_clearance_m(tr._runner_kin(runner)), 0.48)
+        self.assertAlmostEqual(tr._runner_wall_clearance_m(tr._runner_kin(runner)), 0.482)
         self.assertEqual(lr._roi_kin_fields(kin, 0.45)["wall_sensor"], "left")
         b = np.full((20, 20), 254, dtype=np.uint8)
         b[0, :] = 0
