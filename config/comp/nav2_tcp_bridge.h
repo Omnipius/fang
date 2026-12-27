@@ -112,6 +112,11 @@ inline bool passive_mode = false;
 inline CtrlMode ctrl_mode = MODE_IDLE;
 inline MotionProfile motion_profile = PROFILE_TRANSIT;
 
+inline float max_lin_vel_cfg = MAX_LIN_VEL;
+inline float clean_max_lin_vel_cfg = CLEAN_MAX_LIN_VEL;
+inline float edge_max_lin_vel_cfg = EDGE_MAX_LIN_VEL;
+inline float max_ang_vel_cfg = MAX_ANG_VEL;
+
 inline float profile_max_lin_vel() {
   if (motion_profile == PROFILE_EDGE) return edge_max_lin_vel_cfg;
   if (motion_profile == PROFILE_CLEAN) return clean_max_lin_vel_cfg;
@@ -351,10 +356,6 @@ inline bool cap_side_brush = true;
 inline float laser_y_offset = -0.0007f;
 inline bool lds_is_cw = false;
 inline float corner_r = 0.018f;
-inline float max_lin_vel_cfg = MAX_LIN_VEL;
-inline float clean_max_lin_vel_cfg = CLEAN_MAX_LIN_VEL;
-inline float edge_max_lin_vel_cfg = EDGE_MAX_LIN_VEL;
-inline float max_ang_vel_cfg = MAX_ANG_VEL;
 inline uint16_t lds_min_mm = 160;
 inline uint16_t lds_max_mm = 5050;
 inline int desired_side_brush_pct = 0;
