@@ -18,7 +18,7 @@ let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSe
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
 let planOverlaySeq = 0, activeMissionStatsShown = false, cleanDispatchEpoch = 0, pollPending = false;
-let planAbortCtrl = null, planBusyKind = '', planElapsedTimer = null, dialogColorDirty = false;
+let planAbortCtrl = null, activePlanReq = null, planBusyKind = '', planElapsedTimer = null, dialogColorDirty = false;
 let lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map(), zoneOpsInFlight = new Set();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
@@ -645,10 +645,13 @@ function applySwatchState(btn, on, focusable) {
   btn.setAttribute?.('aria-checked', on ? 'true' : 'false');
   btn.setAttribute?.('tabindex', focusable ? '0' : '-1');
 }
+function swatchButtons(swWrap) {
+  return swWrap?.children ? Array.from(swWrap.children) : [];
+}
 function syncDialogColorSwatches(swWrap, curColor) {
   if (!swWrap) return;
   const want = normalizeHexColor(curColor, '');
-  const list = Array.isArray(swWrap.children) ? swWrap.children : [];
+  const list = swatchButtons(swWrap);
   const matchIdx = list.findIndex((b) => b.getAttribute?.('data-color') === want);
   const focusIdx = matchIdx >= 0 ? matchIdx : 0;
   list.forEach((btn, i) => applySwatchState(btn, i === matchIdx, i === focusIdx));
@@ -661,7 +664,7 @@ function selectDialogSwatch(colorEl, swWrap, hex) {
 const SWATCH_ARROW_DELTAS = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 };
 function onSwatchKeydown(ev, swWrap, colorEl) {
   const delta = SWATCH_ARROW_DELTAS[ev?.key];
-  const list = Array.isArray(swWrap?.children) ? swWrap.children : [];
+  const list = swatchButtons(swWrap);
   if (!delta || !list.length) return;
   ev.preventDefault?.();
   const curIdx = Math.max(0, list.findIndex((b) => b.getAttribute?.('tabindex') === '0'));
@@ -1284,7 +1287,8 @@ async function syncActiveFloorFromPoll() {
 }
 function syncRunningPreviewState(m, dispatchStale = false) {
   if (m.state === 'running') {
-    if (simPath) clearPreviewStats();
+    abortActivePlanReq();
+    if (!activeMissionStatsShown) clearPreviewStats();
     preview = null; manualPreview = false; simPath = null;
     return;
   }
@@ -1667,6 +1671,7 @@ function clearPreviewStats() {
   if (ps) ps.innerText = '';
 }
 function clearPlanOverlays() {
+  abortActivePlanReq();
   planOverlaySeq++;
   dismissedPreviewRunId = Number(st.mission?.run_id ?? -1);
   if (st) st.preview = null;
@@ -1816,7 +1821,12 @@ async function delDivider(id) {
   });
 }
 function applyPreviewResponse(res) {
-  if (!res || res.success === false) { setFoot(res?.message || 'Route preview failed.'); return; }
+  if (!res || res.success === false) {
+    clearPreviewStats();
+    setPlanStatsLive('polite');
+    setFoot(res?.message || 'Route preview failed.');
+    return;
+  }
   if (!Array.isArray(res.segments) || !res.segments.length) {
     preview = null; manualPreview = false; simPath = null; clearPreviewStats();
     setFoot('No reachable cleaning path found for the selected rooms.');
@@ -1829,64 +1839,106 @@ function applyPreviewResponse(res) {
   draw();
 }
 function isRobotBusyForPlan() {
-  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active;
+  return isMissionBusyForCalib(st.mission?.state) || isMappingStackMode(st.stack_mode) || !!st.docking_active || st.status?.busy === 'auto_cal' || !!st.calib_active;
 }
 function isPlanOverlayStale(mySeq, myEp) {
   return mySeq !== planOverlaySeq || myEp !== pollEpoch || isRobotBusyForPlan();
 }
-function abortActivePlanReq() {
-  if (planElapsedTimer) { clearInterval(planElapsedTimer); planElapsedTimer = null; }
-  if (planAbortCtrl) { const ctrl = planAbortCtrl; planAbortCtrl = null; ctrl.abort(); }
-  planBusyKind = '';
-}
-function updatePlanWaitUi(msg) {
+function setPlanStatsLive(live) {
   const ps = document.getElementById('preview_stats');
-  if (ps) ps.innerText = msg;
-  setFoot(msg);
+  if (ps) ps.setAttribute?.('aria-live', live);
 }
-function startPlanWait(btnId, waitLabel, startMsg) {
+function setPlanStatsMsg(msg, live = 'polite') {
+  const ps = document.getElementById('preview_stats');
+  if (!ps) return;
+  ps.setAttribute?.('aria-live', live);
+  ps.innerText = msg;
+}
+function clearPlanElapsedTimer() {
+  if (planElapsedTimer) { clearInterval(planElapsedTimer); planElapsedTimer = null; }
+}
+function abortActivePlanReq() {
+  clearPlanElapsedTimer();
+  setPlanStatsLive('polite');
+  const req = activePlanReq;
+  activePlanReq = null;
+  planAbortCtrl = null;
+  planBusyKind = '';
+  if (req?.timerId) clearTimeout(req.timerId);
+  if (req?.ctrl) req.ctrl.abort();
+}
+function tickPlanElapsed(req, startMsg, t0) {
+  if (activePlanReq !== req) return;
+  setPlanStatsMsg(`${startMsg} (${Math.floor((Date.now() - t0) / 1000)}s)`, 'off');
+}
+function startPlanWait(btnId, waitLabel, startMsg, req) {
   const btn = document.getElementById(btnId);
   const orig = btn ? btn.innerText : '';
   if (btn) { btn.innerText = waitLabel; btn.setAttribute?.('aria-busy', 'true'); }
   const t0 = Date.now();
-  updatePlanWaitUi(startMsg);
+  setPlanStatsMsg(startMsg, 'polite');
+  setFoot(startMsg);
   if (typeof setInterval === 'function') {
-    planElapsedTimer = setInterval(() => updatePlanWaitUi(`${startMsg} (${Math.floor((Date.now() - t0) / 1000)}s)`), 1000);
+    planElapsedTimer = setInterval(() => tickPlanElapsed(req, startMsg, t0), 1000);
   }
   return orig;
 }
-function finishPlanWait(btnId, origLabel) {
-  if (planElapsedTimer) { clearInterval(planElapsedTimer); planElapsedTimer = null; }
+function restorePlanBtn(btnId, origLabel) {
   const btn = document.getElementById(btnId);
-  if (btn) { if (origLabel) btn.innerText = origLabel; btn.setAttribute?.('aria-busy', 'false'); }
+  if (!btn) return;
+  if (origLabel) btn.innerText = origLabel;
+  btn.setAttribute?.('aria-busy', 'false');
+}
+function finishPlanWait(btnId, origLabel, req) {
+  restorePlanBtn(btnId, origLabel);
+  if (activePlanReq !== req) return;
+  clearPlanElapsedTimer();
+  setPlanStatsLive('polite');
   planBusyKind = '';
+  activePlanReq = null;
   planAbortCtrl = null;
 }
 function makePlanAbortCtrl() {
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const req = { ctrl, timedOut: false, timerId: null };
+  if (ctrl) req.timerId = setTimeout(() => { req.timedOut = true; ctrl.abort(); }, 90000);
+  activePlanReq = req;
   planAbortCtrl = ctrl;
-  const timerId = ctrl ? setTimeout(() => ctrl.abort(), 90000) : null;
-  return { ctrl, timerId };
+  return req;
 }
-async function execPlanRequest(url, ctrl, applyFn) {
+function showPlanTimeout(mySeq, myEp) {
+  if (mySeq !== planOverlaySeq || myEp !== pollEpoch) return;
+  const msg = 'Path planning timed out after 90s.';
+  setPlanStatsMsg(msg, 'polite');
+  setFoot(msg);
+  showToast(msg);
+}
+function handlePlanAbort(req, mySeq, myEp) {
+  setPlanStatsLive('polite');
+  if (req?.timedOut) { showPlanTimeout(mySeq, myEp); return; }
+  const canShowCancel = myEp === pollEpoch && !planBusyKind && !isRobotBusyForPlan() && !activeMissionStatsShown;
+  if (!canShowCancel) return;
+  clearPreviewStats();
+  setFoot('Path planning cancelled.');
+}
+async function execPlanRequest(url, req, applyFn) {
   const mySeq = ++planOverlaySeq, myEp = pollEpoch;
-  const reqOpts = ctrl ? { signal: ctrl.signal } : {};
+  const reqOpts = req.ctrl ? { signal: req.ctrl.signal } : {};
   const res = await callApi(url, { zone_ids: Array.from(selectedRooms) }, 'POST', reqOpts);
-  if (res?.aborted) { updatePlanWaitUi('Path planning cancelled.'); return; }
-  if (!isPlanOverlayStale(mySeq, myEp)) applyFn(res);
+  if (res?.aborted) { handlePlanAbort(req, mySeq, myEp); return; }
+  if (activePlanReq === req && !isPlanOverlayStale(mySeq, myEp)) applyFn(res);
 }
 async function runPlanAction(btnId, kind, waitLabel, startMsg, url, applyFn) {
   if (planBusyKind) return;
-  abortActivePlanReq();
   planBusyKind = kind;
-  const { ctrl, timerId } = makePlanAbortCtrl();
-  const orig = startPlanWait(btnId, waitLabel, startMsg);
+  const req = makePlanAbortCtrl();
+  const orig = startPlanWait(btnId, waitLabel, startMsg, req);
   await withBusy(btnId, async () => {
     try {
-      await execPlanRequest(url, ctrl, applyFn);
+      await execPlanRequest(url, req, applyFn);
     } finally {
-      if (timerId) clearTimeout(timerId);
-      finishPlanWait(btnId, orig);
+      if (req.timerId) clearTimeout(req.timerId);
+      finishPlanWait(btnId, orig, req);
     }
   });
 }
@@ -1902,7 +1954,12 @@ function hasNonEmptyArray(val) {
   return Array.isArray(val) && val.length > 0;
 }
 function applySimResponse(res) {
-  if (!res || res.success === false) { setFoot(res?.message || 'Simulation failed.'); return; }
+  if (!res || res.success === false) {
+    clearPreviewStats();
+    setPlanStatsLive('polite');
+    setFoot(res?.message || 'Simulation failed.');
+    return;
+  }
   if (!hasNonEmptyArray(res.sim_path)) {
     preview = null; simPath = null; clearPreviewStats();
     setFoot('No reachable cleaning path found to simulate.');
@@ -1911,7 +1968,7 @@ function applySimResponse(res) {
   }
   if (res.preview) { preview = res.preview; manualPreview = true; }
   simPath = res.sim_path;
-  document.getElementById('preview_stats').innerText = formatSimSummary(res.summary || {});
+  setPlanStatsMsg(formatSimSummary(res.summary || {}), 'polite');
   setFoot('Simulation overlay rendered on map.');
   draw();
 }
@@ -1919,12 +1976,13 @@ async function simClean() {
   await runPlanAction('btn_sim', 'sim', 'Simulating...', 'Running kinematic simulation...', 'api/simulate_plan', applySimResponse);
 }
 function applyCleanDispatchSuccess(res) {
+  abortActivePlanReq();
   planOverlaySeq++;
   preview = null; manualPreview = false; simPath = null;
   if (res.stats?.waypoint_count != null) {
     cleanDispatchEpoch++;
     activeMissionStatsShown = true;
-    document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
+    setPlanStatsMsg(`Cleaning ${res.stats.waypoint_count} waypoints`, 'polite');
     return;
   }
   clearPreviewStats();

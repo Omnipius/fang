@@ -888,6 +888,25 @@ inline void clear_aux() {
   aux_tail = 0;
 }
 
+inline void clear_aux_wheel_cmds() {
+  std::string kept[AUX_CAP];
+  int n = 0;
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    const std::string &c = aux_queue[idx];
+    if (c.find("LWheelDist") == std::string::npos &&
+        c.find("RWheelDist") == std::string::npos) {
+      kept[n++] = c;
+    }
+    idx = (idx + 1) % AUX_CAP;
+  }
+  aux_head = 0;
+  aux_tail = n;
+  for (int i = 0; i < n; ++i) {
+    aux_queue[i] = kept[i];
+  }
+}
+
 inline void flush_tx() {
   if (client_fd < 0 || tx_tcp_buf.empty()) return;
   while (!tx_tcp_buf.empty()) {
@@ -946,6 +965,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
     }
   }
   clear_aux();
+  rear_clear_until_ms = 0;
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
   desired_side_brush_pct = 0;
@@ -1046,6 +1066,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   motors_active = false;
   v_cmd = 0.0f;
   w_cmd = 0.0f;
+  rear_clear_until_ms = 0;
   clear_aux();
   int prev_ws = (int) wait_state;
   wait_state = WAIT_NONE;
@@ -1224,7 +1245,6 @@ inline void reset_auto_state() {
   side_brush_rpm = 0;
   side_brush_rpm_seen = false;
   side_brush_rpm_key_seen = false;
-  side_brush_host_disabled = false;
   side_brush_ma = 0;
   side_brush_ma_seen = false;
   clean_motor_rearm_ms = 0;
@@ -1264,6 +1284,7 @@ inline void close_client(esphome::uart::UARTComponent *uart) {
   auto_mode = false;
   passive_mode = false;
   reset_auto_state();
+  side_brush_host_disabled = false;
   if (client_fd >= 0) {
     char drain_buf[64];
     while (::recv(client_fd, drain_buf, sizeof(drain_buf), MSG_DONTWAIT) > 0) {}
@@ -1525,7 +1546,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       emit_frame("#E WHEEL_DROP\x1A");
       return;
     }
-    if (bmask != 0 && drop_clear_is_fwd) {
+    if (bmask != 0 && (drop_clear_is_fwd || (bmask & 48) != 0)) {
       rear_clear_until_ms = 0;
       send_safe_stop(uart);
       emit_bumper_event(bmask);
@@ -3529,6 +3550,14 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 8 && memcmp(p, "cliff_mm", 8) == 0) cliff_thresh_mm = clampf(v, 30.0f, 300.0f);
       else if (klen == 10 && memcmp(p, "side_brush", 10) == 0) {
         bool sb_en = (v >= 0.5f);
+        if (!sb_en) {
+          desired_side_brush_pct = 0;
+          side_brush_rearm_cnt = 0;
+          if (cap_side_brush && uart) {
+            if (auto_mode) queue_aux("SetMotor SideBrushDisable");
+            else write_uart_line(uart, "SetMotor SideBrushDisable");
+          }
+        }
         cap_side_brush = sb_en;
         side_brush_host_disabled = !sb_en;
       }
@@ -3571,6 +3600,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     rotating_in_place = false;
     pending_motor_update = false;
     rear_clear_until_ms = 0;
+    clear_aux_wheel_cmds();
     lds_post_stop_scans = 0;
     lds_axis_prev_valid = false;
     lds_room_axis_valid = false;
@@ -3636,6 +3666,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_PATH;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_motion_ms = esphome::millis();
       motors_active = true;
       char ack[32];
@@ -3656,6 +3687,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_VEL;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       if (fabsf(v) > 0.005f || fabsf(w) > 0.02f) motors_active = true;
     }
     return;
@@ -3675,6 +3707,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_MOVE;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
     }
@@ -3694,6 +3727,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_ROTATE;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
     }
@@ -3713,6 +3747,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_ROTATE;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
     }
@@ -3746,6 +3781,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_DOCK_BACK;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_analog_ms = 0;
       fast_cycles_since_analog = 0;
       last_chg_ms = 0;
@@ -3921,12 +3957,19 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (line == "TestMode Off") {
     motors_active = false;
     wheels_moving = false;
+    rear_clear_until_ms = 0;
+    clear_aux_wheel_cmds();
   } else if (starts_with(line, "SetMotor")) {
+    bool has_wheel_cmd = (line.find("LWheelDist") != std::string::npos) ||
+                         (line.find("RWheelDist") != std::string::npos);
+    if (has_wheel_cmd) {
+      rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
+    }
     bool is_wheel_stop = (line.find("LWheelDist 0 RWheelDist 0") != std::string::npos) &&
                          (line.find("VacuumOn") == std::string::npos) &&
                          (line.find("Brush") == std::string::npos || line.find("BrushDisable") != std::string::npos);
-    bool activates = (line.find("LWheelDist") != std::string::npos) ||
-                     (line.find("RWheelDist") != std::string::npos) ||
+    bool activates = has_wheel_cmd ||
                      (line.find("VacuumOn") != std::string::npos) ||
                      (line.find("Brush") != std::string::npos && line.find("BrushDisable") == std::string::npos);
     if (is_wheel_stop) {
@@ -4659,6 +4702,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
       auto_mode = false;
       passive_mode = false;
       reset_auto_state();
+      side_brush_host_disabled = false;
       rx_cmd_buf.clear();
       tx_tcp_buf.clear();
       ESP_LOGI(TAG, "Nav2 TCP client connected");

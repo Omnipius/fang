@@ -181,7 +181,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       emit_frame("#E WHEEL_DROP\x1A");
       return;
     }
-    if (bmask != 0 && drop_clear_is_fwd) {
+    if (bmask != 0 && (drop_clear_is_fwd || (bmask & 48) != 0)) {
       rear_clear_until_ms = 0;
       send_safe_stop(uart);
       emit_bumper_event(bmask);

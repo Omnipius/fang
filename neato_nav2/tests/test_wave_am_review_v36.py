@@ -106,7 +106,7 @@ class TestWaveAmPlannerAndPortabilityV36(unittest.TestCase):
             return np.full(mask.shape, 3.0)
 
         def fake_sub(mask, src, roi, tgts, res=0.05):
-            return fake_dmap(mask, src, roi, tgts, res)
+            return fake_dmap(mask, src, roi, tgts, res), roi is None
 
         all_t = {(2, 2), (8, 8)}
         d_ab = coh.pocket_dmap_dist(dmaps, nav, (0, 0), (5, 5), None, 0.05, lambda *_: False, fake_sub, fake_dmap, lambda dm, h, w, p, c: float(dm[int(p[0]), int(p[1])]), all_targets=all_t)

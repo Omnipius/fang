@@ -170,28 +170,21 @@ def _slim_preview(preview):
     return {k: v for k, v in preview.items() if k not in ("waypoints", "zone_plans")}
 
 
-def _update_last_known_fuel(mgr, status: dict):
-    st = status or {}
-    fuel = float(st.get("fuel_pct") or 0.0)
-    if st.get("fuel_valid") and fuel > 0.0:
-        mgr.last_known_fuel_pct = round(fuel, 1)
-    return getattr(mgr, "last_known_fuel_pct", None)
-
-
 def _refresh_ha_standby_cache(mgr) -> None:
     from web.standby_helpers import refresh_standby_cache
     refresh_standby_cache(mgr)
 
 
 def resolve_standby_telemetry(mgr, status: dict) -> tuple:
+    from web.standby_helpers import update_last_known_fuel
     st = status or {}
     if st.get("engaged"):
         mgr.standby_fuel_live = False
         ep = st.get("ext_pwr")
         if ep in (0, 1):
             mgr.last_known_ext_pwr = int(ep)
-        return bool(st.get("fuel_valid")), _update_last_known_fuel(mgr, st), ep
-    _update_last_known_fuel(mgr, st)
+        return bool(st.get("fuel_valid")), update_last_known_fuel(mgr, st), ep
+    update_last_known_fuel(mgr, st)
     _refresh_ha_standby_cache(mgr)
     return bool(st.get("fuel_valid")), getattr(mgr, "last_known_fuel_pct", None), getattr(mgr, "last_known_ext_pwr", None)
 

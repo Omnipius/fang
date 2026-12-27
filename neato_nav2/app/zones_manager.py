@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from zones_meta_helpers import keepout_meta_params, keepout_origin, normalize_room_color, poly_centroid, valid_centroid_pt, zone_is_enabled
-from room_partition import ROOM_PALETTE, migrate_legacy_dividers, partition_rooms_data, snap_divider_endpoints_to_walls
+from room_partition import ROOM_PALETTE, merge_cleaning_zone_fields, migrate_legacy_dividers, partition_rooms_data, snap_divider_endpoints_to_walls
 from web.paths import active_paths
 
 DEFAULT_ZONES_PATH = active_paths()["zones_json"]
@@ -259,8 +259,16 @@ class ZonesManager:
     def delete_brush_off(self, zone_id: str) -> bool:
         return self._delete_poly_zone("brush_off_zones", zone_id)
 
-    def _replace_cleaning_zone_locked(self, existing: list, zid: str, entry: dict):
-        return self._replace_zone_by_id(existing, zid, entry)
+    def _replace_cleaning_zone_locked(self, existing: list, zid: str, entry: dict, zone: dict = None):
+        idx = self._find_idx_by_id(existing, zid)
+        if idx < 0:
+            return None
+        if zone is not None:
+            merge_cleaning_zone_fields(existing[idx], entry, zone)
+        existing[idx] = entry
+        self._sync_renamed_label(zid, zid, entry["name"], entry["color"] if entry.get("color_custom") else "", entry)
+        self._save_locked()
+        return copy.deepcopy(entry)
 
     def _resolve_cleaning_zone_id(self, zone: dict, name: str, existing: list) -> str:
         raw_id = _validate_zone_id(_clean_opt_str(zone.get("id"), ""))
@@ -276,7 +284,7 @@ class ZonesManager:
         with self.lock:
             existing = self._ensure_list_field("cleaning_zones")
             entry = self._new_cleaning_zone_entry(zone, existing)
-            replaced = self._replace_cleaning_zone_locked(existing, entry["id"], entry)
+            replaced = self._replace_cleaning_zone_locked(existing, entry["id"], entry, zone)
             if replaced is not None:
                 return replaced
             existing.append(entry)

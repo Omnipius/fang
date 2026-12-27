@@ -394,6 +394,25 @@ inline void clear_aux() {
   aux_tail = 0;
 }
 
+inline void clear_aux_wheel_cmds() {
+  std::string kept[AUX_CAP];
+  int n = 0;
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    const std::string &c = aux_queue[idx];
+    if (c.find("LWheelDist") == std::string::npos &&
+        c.find("RWheelDist") == std::string::npos) {
+      kept[n++] = c;
+    }
+    idx = (idx + 1) % AUX_CAP;
+  }
+  aux_head = 0;
+  aux_tail = n;
+  for (int i = 0; i < n; ++i) {
+    aux_queue[i] = kept[i];
+  }
+}
+
 inline void flush_tx() {
   if (client_fd < 0 || tx_tcp_buf.empty()) return;
   while (!tx_tcp_buf.empty()) {
@@ -452,6 +471,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
     }
   }
   clear_aux();
+  rear_clear_until_ms = 0;
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
   desired_side_brush_pct = 0;
@@ -552,6 +572,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   motors_active = false;
   v_cmd = 0.0f;
   w_cmd = 0.0f;
+  rear_clear_until_ms = 0;
   clear_aux();
   int prev_ws = (int) wait_state;
   wait_state = WAIT_NONE;
@@ -730,7 +751,6 @@ inline void reset_auto_state() {
   side_brush_rpm = 0;
   side_brush_rpm_seen = false;
   side_brush_rpm_key_seen = false;
-  side_brush_host_disabled = false;
   side_brush_ma = 0;
   side_brush_ma_seen = false;
   clean_motor_rearm_ms = 0;
@@ -770,6 +790,7 @@ inline void close_client(esphome::uart::UARTComponent *uart) {
   auto_mode = false;
   passive_mode = false;
   reset_auto_state();
+  side_brush_host_disabled = false;
   if (client_fd >= 0) {
     char drain_buf[64];
     while (::recv(client_fd, drain_buf, sizeof(drain_buf), MSG_DONTWAIT) > 0) {}

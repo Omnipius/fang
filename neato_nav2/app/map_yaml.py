@@ -15,7 +15,7 @@ from map_yaml_helpers import (  # noqa: F401
     _first_doc_line_idx, _first_doc_lines, _flow_mapping_state, _format_yaml_image, _insert_image_by_doc,
     _is_image_line, _is_top_level_kv, _is_wrapped, _last_directive_idx,
     _parse_flow_mapping_items, _multiline_quote_mask, _replace_image_lines, _single_quote_step, _split_yaml_kv, _split_yaml_lines,
-    _strip_yaml_comment, _unescape_double, _unquote_key, _unquote_raw, _unquote_scalar,
+    _strip_yaml_comment, _strip_yaml_props, _unescape_double, _unquote_key, _unquote_raw, _unquote_scalar,
 )
 
 DEFAULT_MAP_META = {
@@ -108,7 +108,7 @@ _LINE_HANDLERS = {
 
 def _invoke_yaml_handler(handler, meta: dict, raw_val: str) -> None:
     try:
-        handler(meta, _strip_yaml_comment(raw_val))
+        handler(meta, _strip_yaml_props(_strip_yaml_comment(raw_val)))
     except (ValueError, TypeError, OverflowError):
         return
 
@@ -138,7 +138,7 @@ def _commit_origin_seq(meta: dict, seq) -> None:
 
 def _parse_seq_item(stripped: str):
     try:
-        return float(_unquote_scalar(_strip_yaml_comment(stripped[1:].strip())))
+        return float(_unquote_scalar(_strip_yaml_props(_strip_yaml_comment(stripped[1:].strip()))))
     except (ValueError, TypeError, OverflowError):
         return None
 

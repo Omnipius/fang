@@ -106,6 +106,21 @@ def _refresh_tcp_standby(mgr, now: float) -> None:
     _apply_tcp_flag(mgr, kv, "ChargingActive", "last_known_charging")
 
 
+def _resolve_raw_fuel(st: dict, fallback: float) -> float:
+    raw_v = parse_ha_float(st.get("raw_fuel_pct"))
+    return raw_v if (raw_v is not None and raw_v > 0.0) else fallback
+
+
+def update_last_known_fuel(mgr, status: dict):
+    """Persist calibrated and raw battery fuel percentages when live telemetry is valid."""
+    st = status or {}
+    fuel = float(st.get("fuel_pct") or 0.0)
+    if st.get("fuel_valid") and fuel > 0.0:
+        mgr.last_known_fuel_pct = round(fuel, 1)
+        mgr.last_known_raw_fuel_pct = _resolve_raw_fuel(st, mgr.last_known_fuel_pct)
+    return getattr(mgr, "last_known_fuel_pct", None)
+
+
 def refresh_standby_cache(mgr) -> None:
     """Rate-limited, non-blocking standby telemetry refresh via HA Supervisor or opt-in TCP."""
     now = time.monotonic()

@@ -73,14 +73,24 @@ def is_dock_job_running() -> bool:
     return cur_t is not None and cur_t.is_alive()
 
 
+def _calib_nav_busy(ctx: dict, mgr) -> bool:
+    from web.routes_floors import _auto_cal_busy
+    return getattr(ctx.get("calibrator"), "active", False) is True or getattr(mgr, "calib_active", False) is True or _auto_cal_busy(mgr)
+
+
+def _dock_or_mission_busy(ctx: dict, mgr) -> bool:
+    from web.mission_runner import mission_is_busy
+    return mission_is_busy(ctx.get("mission")) or is_dock_job_running() or (getattr(mgr, "docking_active", False) is True)
+
+
 def nav_busy_msg(ctx: dict):
     """Return a user-facing reason if manual navigation is blocked, else None."""
-    from web.mission_runner import mission_is_busy
-    if getattr(ctx.get("calibrator"), "active", False) is True:
+    mgr = ctx["mgr"]
+    if _calib_nav_busy(ctx, mgr):
         return "Stop hardware calibration before navigating"
-    if getattr(ctx["mgr"], "stack_mode", "") in ("mapping", "remap"):
+    if getattr(mgr, "stack_mode", "") in ("mapping", "remap"):
         return "Stop mapping before navigating"
-    if mission_is_busy(ctx.get("mission")) or is_dock_job_running():
+    if _dock_or_mission_busy(ctx, mgr):
         return "Stop active mission or docking before navigating"
     return None
 

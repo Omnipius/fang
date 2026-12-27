@@ -147,6 +147,14 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 8 && memcmp(p, "cliff_mm", 8) == 0) cliff_thresh_mm = clampf(v, 30.0f, 300.0f);
       else if (klen == 10 && memcmp(p, "side_brush", 10) == 0) {
         bool sb_en = (v >= 0.5f);
+        if (!sb_en) {
+          desired_side_brush_pct = 0;
+          side_brush_rearm_cnt = 0;
+          if (cap_side_brush && uart) {
+            if (auto_mode) queue_aux("SetMotor SideBrushDisable");
+            else write_uart_line(uart, "SetMotor SideBrushDisable");
+          }
+        }
         cap_side_brush = sb_en;
         side_brush_host_disabled = !sb_en;
       }
@@ -189,6 +197,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     rotating_in_place = false;
     pending_motor_update = false;
     rear_clear_until_ms = 0;
+    clear_aux_wheel_cmds();
     lds_post_stop_scans = 0;
     lds_axis_prev_valid = false;
     lds_room_axis_valid = false;
@@ -254,6 +263,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_PATH;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_motion_ms = esphome::millis();
       motors_active = true;
       char ack[32];
@@ -274,6 +284,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_VEL;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       if (fabsf(v) > 0.005f || fabsf(w) > 0.02f) motors_active = true;
     }
     return;
@@ -293,6 +304,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_MOVE;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
     }
@@ -312,6 +324,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_ROTATE;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
     }
@@ -331,6 +344,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_ROTATE;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_motion_ms = now;
       motors_active = true;
     }
@@ -364,6 +378,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       ctrl_mode = MODE_DOCK_BACK;
       pending_stop_wheels = false;
       rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
       last_analog_ms = 0;
       fast_cycles_since_analog = 0;
       last_chg_ms = 0;
@@ -539,12 +554,19 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (line == "TestMode Off") {
     motors_active = false;
     wheels_moving = false;
+    rear_clear_until_ms = 0;
+    clear_aux_wheel_cmds();
   } else if (starts_with(line, "SetMotor")) {
+    bool has_wheel_cmd = (line.find("LWheelDist") != std::string::npos) ||
+                         (line.find("RWheelDist") != std::string::npos);
+    if (has_wheel_cmd) {
+      rear_clear_until_ms = 0;
+      clear_aux_wheel_cmds();
+    }
     bool is_wheel_stop = (line.find("LWheelDist 0 RWheelDist 0") != std::string::npos) &&
                          (line.find("VacuumOn") == std::string::npos) &&
                          (line.find("Brush") == std::string::npos || line.find("BrushDisable") != std::string::npos);
-    bool activates = (line.find("LWheelDist") != std::string::npos) ||
-                     (line.find("RWheelDist") != std::string::npos) ||
+    bool activates = has_wheel_cmd ||
                      (line.find("VacuumOn") != std::string::npos) ||
                      (line.find("Brush") != std::string::npos && line.find("BrushDisable") == std::string::npos);
     if (is_wheel_stop) {

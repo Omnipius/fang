@@ -189,10 +189,20 @@ def _is_empty_or_comment(val: str) -> bool:
     return not head.strip(" \t")
 
 
+def _last_noncomment_cont_idx(lines: list, start: int, key_ind: int) -> int:
+    cur, last_real = start, start - 1
+    while cur < len(lines) and _is_block_cont_line(lines[cur], key_ind):
+        body = _split_line_eol(lines[cur])[0]
+        if not _is_blank_line(body) and not body.lstrip(" \t").startswith("#"):
+            last_real = cur
+        cur += 1
+    return last_real
+
+
 def _replace_next_line_scalar(lines: list, i: int, prefix: str, clean: str, eol: str) -> bool:
     if not _is_empty_or_comment(clean):
         return False
-    last_i = _consume_block_scalar(lines, i + 1, _leading_indent(_split_line_eol(lines[i])[0]))
+    last_i = _last_noncomment_cont_idx(lines, i + 1, _leading_indent(_split_line_eol(lines[i])[0]))
     if last_i < i + 1:
         return False
     end_eol = _split_line_eol(lines[last_i])[1]
@@ -263,9 +273,10 @@ def _peek_next_line_scalar_val(lines: list, i: int) -> str:
 
 def _effective_cmp_head(val: str, lines, i: int) -> str:
     head, _comment = _strip_unquoted_comment(val.lstrip(" \t"))
-    if not head.strip(" \t") and lines is not None and i >= 0:
+    clean = _strip_yaml_node_props(head)
+    if not clean.strip(" \t") and lines is not None and i >= 0:
         return _peek_next_line_scalar_val(lines, i)
-    return head
+    return clean
 
 
 def _match_cmp_ok(val: str, pred, lines=None, i: int = -1) -> bool:
@@ -299,17 +310,49 @@ def _replace_yaml_scalar(text: str, key: str, value_str: str, pred=None) -> str:
     return "".join(lines)
 
 
+def _flow_val_delim_end(rest: str, i: int):
+    if rest[i] in (",", "}"):
+        return i
+    if _is_comment_start(rest, i):
+        return len(rest[:i].rstrip(" \t"))
+    return -1
+
+
+def _flow_val_depth_delta(ch: str) -> int:
+    if ch in _FLOW_OPEN:
+        return 1
+    return -1 if ch in _FLOW_CLOSE else 0
+
+
+def _step_flow_val_char(rest: str, i: int, depth: int) -> tuple:
+    if depth == 0 and (end_i := _flow_val_delim_end(rest, i)) >= 0:
+        return end_i, depth, True
+    if rest[i] in ('"', "'"):
+        end = _find_quoted_val_end(rest[i:])
+        return (len(rest), depth, True) if end < 0 else (i + end, depth, False)
+    return i + 1, max(0, depth + _flow_val_depth_delta(rest[i])), False
+
+
+def _scan_unquoted_flow_val_end(rest: str) -> int:
+    i, depth, n = 0, 0, len(rest)
+    while i < n:
+        i, depth, done = _step_flow_val_char(rest, i, depth)
+        if done:
+            return i
+    return n
+
+
 def _flow_val_end(rest: str) -> int:
     clean = _strip_yaml_node_props(rest)
     if clean[:1] in ('"', "'"):
         end = _find_quoted_val_end(clean)
         return -1 if end < 0 else (len(rest) - len(clean) + end)
-    return next((i for i, ch in enumerate(rest) if ch in (",", "}")), len(rest))
+    return _scan_unquoted_flow_val_end(rest)
 
 
-def _replace_flow_yaml_fn(lines: list, i: int, escaped: str) -> bool:
+def _replace_flow_yaml_fn(lines: list, i: int, escaped: str, start_depth: int = 0, target_depth: int = 1, require_params: bool = False) -> bool:
     body, eol = _split_line_eol(lines[i])
-    span = find_flow_yaml_fn_span(body)
+    span = find_flow_yaml_fn_span(body, start_depth=start_depth, target_depth=target_depth, require_params=require_params)
     if span is None:
         return False
     key_end, val_start = span
@@ -335,49 +378,84 @@ def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
     return True
 
 
-_PARAMS_FLOW_RE = re.compile(r"^[ \t]*ros__parameters:[ \t]*\{")
+def _params_flow_at(text: str) -> bool:
+    return text.startswith("ros__parameters:") and _strip_yaml_node_props(text[len("ros__parameters:"):]).startswith("{")
 
 
-def _in_flow_key_mode(state: tuple, in_params_flow: bool) -> bool:
-    return in_params_flow and not state[0] and state[1] < 0 and state[2] == 1
+def _body_opens_top_params_flow(body: str) -> bool:
+    return _params_flow_at(body.lstrip(" \t"))
 
 
-def _flow_key_replaced(lines: list, i: int, state: tuple, in_params_flow: bool, escaped: str) -> bool:
-    return _in_flow_key_mode(state, in_params_flow) and _replace_yaml_fn_line(lines, i, escaped)
+def _body_has_hdr_params_flow(body: str) -> bool:
+    idx = body.find("ros__parameters:")
+    return idx >= 0 and _params_flow_at(body[idx:])
+
+
+def _in_flow_key_mode(state: tuple, params_depth: int) -> bool:
+    return params_depth > 0 and not state[0] and state[1] < 0 and state[2] >= params_depth
+
+
+def _flow_key_replaced(lines: list, i: int, state: tuple, params_depth: int, escaped: str) -> bool:
+    if _in_flow_key_mode(state, params_depth):
+        return _replace_flow_yaml_fn(lines, i, escaped, start_depth=state[2], target_depth=params_depth)
+    if not state[0] and state[1] < 0 and state[2] == 1:
+        return _replace_flow_yaml_fn(lines, i, escaped, start_depth=1, target_depth=2, require_params=True)
+    return False
 
 
 def _section_line_done(lines: list, i: int, escaped: str) -> bool:
     return _is_top_level_key_line(lines[i]) or _replace_yaml_fn_line(lines, i, escaped)
 
 
-def _opens_params_flow(body: str, nxt: tuple) -> bool:
-    return bool(nxt[2] == 1 and _PARAMS_FLOW_RE.match(body))
+def _opened_top_params(body: str, nxt_depth: int) -> int:
+    return 1 if (nxt_depth == 1 and _body_opens_top_params_flow(body)) else 0
 
 
-def _section_done_or_flow(lines: list, i: int, state: tuple, in_params_flow: bool, escaped: str) -> bool:
-    return _is_doc_marker_line(lines[i]) or _flow_key_replaced(lines, i, state, in_params_flow, escaped)
+def _opened_nested_params(body: str, prev_depth: int, nxt_depth: int) -> int:
+    return (prev_depth + 1) if (nxt_depth > prev_depth and _body_has_hdr_params_flow(body)) else 0
 
 
-def _step_section_state(lines: list, i: int, state: tuple, in_params_flow: bool, escaped: str) -> tuple:
-    if _section_done_or_flow(lines, i, state, in_params_flow, escaped):
-        return True, _INIT_STATE, False
+def _opened_params_depth(body: str, prev_depth: int, nxt_depth: int) -> int:
+    return _opened_top_params(body, nxt_depth) if prev_depth == 0 else _opened_nested_params(body, prev_depth, nxt_depth)
+
+
+def _next_params_depth(body: str, prev_depth: int, nxt: tuple, prev_params: int) -> int:
+    if prev_params > 0:
+        return prev_params if nxt[2] >= prev_params else 0
+    return _opened_params_depth(body, prev_depth, nxt[2])
+
+
+def _section_done_or_flow(lines: list, i: int, state: tuple, params_depth: int, escaped: str) -> bool:
+    return _is_doc_marker_line(lines[i]) or _flow_key_replaced(lines, i, state, params_depth, escaped)
+
+
+def _step_section_state(lines: list, i: int, state: tuple, params_depth: int, escaped: str) -> tuple:
+    if _section_done_or_flow(lines, i, state, params_depth, escaped):
+        return True, _INIT_STATE, 0
     body = _split_line_eol(lines[i])[0]
     cont = _step_open_state(lines, i, state, body)
     if cont is not None:
-        return False, cont, (in_params_flow and cont[2] > 0)
+        return False, cont, _next_params_depth(body, state[2], cont, params_depth)
     if _section_line_done(lines, i, escaped):
-        return True, _INIT_STATE, False
+        return True, _INIT_STATE, 0
     nxt = _advance_non_match(body, 0)
-    return False, nxt, _opens_params_flow(body, nxt)
+    return False, nxt, _next_params_depth(body, 0, nxt, 0)
 
 
-def _replace_in_section(lines: list, start: int, escaped: str) -> None:
-    i, state, in_params_flow = start, _INIT_STATE, False
+def _replace_in_section(lines: list, start: int, escaped: str, init_state: tuple = _INIT_STATE, init_params: int = 0) -> None:
+    i, state, params_depth = start, init_state, init_params
     while i < len(lines):
-        done, state, in_params_flow = _step_section_state(lines, i, state, in_params_flow, escaped)
+        done, state, params_depth = _step_section_state(lines, i, state, params_depth, escaped)
         if done:
             return
         i += 1
+
+
+def _section_init_from_header(header_line: str) -> tuple:
+    body = _split_line_eol(header_line)[0]
+    st = _advance_non_match(body, 0)
+    p_depth = 2 if (st[2] >= 2 and _body_has_hdr_params_flow(body)) else 0
+    return st, p_depth
 
 
 def _step_header_line(lines: list, i: int, state: tuple, section: str) -> tuple:
@@ -403,6 +481,7 @@ def _find_section_header_idx(lines: list, section: str) -> int:
 def _replace_section_yaml_filename(text: str, section: str, yaml_path: str) -> str:
     lines, escaped = _split_crlf_keepends(text), _escape_json_yaml(yaml_path)
     idx = _find_section_header_idx(lines, section)
-    if idx >= 0 and not _replace_flow_yaml_fn(lines, idx, escaped):
-        _replace_in_section(lines, idx + 1, escaped)
+    if idx >= 0 and not _replace_flow_yaml_fn(lines, idx, escaped, start_depth=0, target_depth=2, require_params=True):
+        init_st, init_p = _section_init_from_header(lines[idx])
+        _replace_in_section(lines, idx + 1, escaped, init_state=init_st, init_params=init_p)
     return "".join(lines)

@@ -446,3 +446,25 @@ def partition_rooms_data(data: dict, meta: dict, map_pgm: str, slugify_fn, uniqu
     new_zones, new_labels = _build_zones_and_labels(_build_room_objects(label_grid, large_count, meta), existing_labels, dividers, meta, slugify_fn, unique_id_fn)
     data["cleaning_zones"], data["room_labels"] = new_zones, new_labels
     return new_zones
+
+
+def _merge_room_color_fields(old: dict, entry: dict, zone: dict) -> None:
+    from zones_meta_helpers import normalize_room_color
+    req_color = normalize_room_color(zone.get("color"))
+    if req_color:
+        entry["color"] = req_color
+        entry["color_custom"] = zone.get("color_custom") is not False
+        return
+    if old.get("color"):
+        entry["color"] = old["color"]
+    if old.get("color_custom"):
+        entry["color_custom"] = True
+
+
+def merge_cleaning_zone_fields(old: dict, entry: dict, zone: dict) -> None:
+    """Preserve existing label_xy, area_m2, color, and color_custom when updating a room by id."""
+    import copy
+    for k in ("label_xy", "area_m2"):
+        if k in old and k not in zone:
+            entry[k] = copy.deepcopy(old[k])
+    _merge_room_color_fields(old, entry, zone)

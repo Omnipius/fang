@@ -208,36 +208,108 @@ def _skip_ws_tabs(body: str, pos: int) -> int:
     return pos
 
 
-def _match_flow_yaml_fn_at(body: str, i: int):
-    if not body.startswith("yaml_filename:", i):
+def _match_flow_key_at(body: str, i: int, key: str):
+    if not body.startswith(key, i):
         return None
-    key_end = i + len("yaml_filename:")
+    key_end = i + len(key)
     if key_end < len(body) and body[key_end] not in (" ", "\t", ",", "}"):
         return None
     return (key_end, _skip_ws_tabs(body, key_end))
 
 
-def _flow_hit_step(body: str, i: int, after_delim: bool):
-    hit = _match_flow_yaml_fn_at(body, i) if after_delim else None
+def _match_flow_yaml_fn_at(body: str, i: int):
+    return _match_flow_key_at(body, i, "yaml_filename:")
+
+
+def _stack_top_is_brace(stack: list) -> bool:
+    return bool(stack) and stack[-1] == "{"
+
+
+def _can_match_yaml_fn(st: dict, target_depth: int, require_params: bool) -> bool:
+    if not st["after_delim"] or not _stack_top_is_brace(st["stack"]):
+        return False
+    want = st["params_depth"] if require_params else target_depth
+    return want > 0 and len(st["stack"]) == want
+
+
+def _consume_yaml_prop(body: str, i: int) -> int:
+    n = len(body)
+    while i < n and body[i] not in (" ", "\t", "{", "[", ",", "}", "]"):
+        i += 1
+    return i
+
+
+def _try_flow_yaml_fn(body: str, i: int, st: dict, target_depth: int, require_params: bool):
+    return _match_flow_yaml_fn_at(body, i) if _can_match_yaml_fn(st, target_depth, require_params) else None
+
+
+def _consume_token_fallback(body: str, i: int, st: dict) -> int:
+    if st["pending_params"] and body[i] in ("&", "!"):
+        return _consume_yaml_prop(body, i)
+    if body[i] not in (" ", "\t"):
+        st["after_delim"], st["pending_params"] = False, False
+    return i + 1
+
+
+def _advance_non_yaml_token(body: str, i: int, st: dict) -> int:
+    p_hit = _match_flow_key_at(body, i, "ros__parameters:") if st["after_delim"] else None
+    if p_hit is not None:
+        st["pending_params"], st["after_delim"] = True, False
+        return p_hit[1]
+    return _consume_token_fallback(body, i, st)
+
+
+def _step_flow_token(body: str, i: int, st: dict, target_depth: int, require_params: bool):
+    hit = _try_flow_yaml_fn(body, i, st, target_depth, require_params)
     if hit is not None:
-        return len(body), False, hit
-    return i + 1, (after_delim and body[i] in (" ", "\t")), None
+        return len(body), hit
+    return _advance_non_yaml_token(body, i, st), None
 
 
-def _step_flow_fn_scan(body: str, i: int, after_delim: bool):
+def _push_flow_open(ch: str, st: dict) -> None:
+    st["stack"].append(ch)
+    if ch == "{" and st["pending_params"]:
+        st["params_depth"] = len(st["stack"])
+    st["after_delim"], st["pending_params"] = (ch == "{"), False
+
+
+def _pop_flow_close(st: dict) -> None:
+    if st["stack"]:
+        st["stack"].pop()
+    if len(st["stack"]) < st["params_depth"]:
+        st["params_depth"] = 0
+    st["after_delim"], st["pending_params"] = False, False
+
+
+def _apply_flow_brace(ch: str, st: dict) -> None:
+    if ch in ("{", "["):
+        _push_flow_open(ch, st)
+        return
+    _pop_flow_close(st)
+
+
+def _step_flow_fn_scan(body: str, i: int, st: dict, target_depth: int, require_params: bool):
     ch = body[i]
     if ch in ('"', "'"):
-        return _skip_flow_quote(body, i), False, None
+        st["after_delim"], st["pending_params"] = False, False
+        return _skip_flow_quote(body, i), None
     if _is_comment_start(body, i):
-        return len(body), False, None
-    return (i + 1, True, None) if ch in ("{", ",") else _flow_hit_step(body, i, after_delim)
+        return len(body), None
+    if ch in ("{", "[", "}", "]"):
+        _apply_flow_brace(ch, st)
+        return i + 1, None
+    if ch == ",":
+        st["after_delim"], st["pending_params"] = True, False
+        return i + 1, None
+    return _step_flow_token(body, i, st, target_depth, require_params)
 
 
-def find_flow_yaml_fn_span(body: str):
-    """Return (key_end, val_start) for yaml_filename inside a flow mapping, ignoring quotes/comments."""
-    i, n, after_delim = 0, len(body), False
+def find_flow_yaml_fn_span(body: str, start_depth: int = 0, target_depth: int = 1, require_params: bool = False):
+    """Return (key_end, val_start) for yaml_filename inside a flow mapping, respecting nesting/quotes/comments."""
+    st = {"stack": ["{"] * start_depth, "after_delim": start_depth > 0, "params_depth": 0, "pending_params": False}
+    i, n = 0, len(body)
     while i < n:
-        i, after_delim, hit = _step_flow_fn_scan(body, i, after_delim)
+        i, hit = _step_flow_fn_scan(body, i, st, target_depth, require_params)
         if hit is not None:
             return hit
     return None

@@ -7,37 +7,18 @@ import math
 
 import numpy as np
 
-from grid_ops import cells_for_m
+from grid_ops import cells_for_m, downsample_dijkstra_batch
 from planner.cell_order_helpers import (
-    block_endpoint_cells,
-    cand_floop_target_pts,
-    cell_variant_add,
-    corridor_slice_bounds,
-    corridor_span_ok,
-    eval_pocket_split,
-    fill_pair_dists_for_vi,
-    filter_nav_pts,
-    hk_seq_result,
-    order_boustro_greedy,
-    order_boustro_hk,
-    pick_greedy_for_block,
-    pocket_bridge_cost,
-    pocket_dmap_dist,
-    pocket_endpoints_roi,
-    pocket_exit_cost,
-    pocket_nav_targets,
-    raw_floop_target_pts,
-    relax_floop_mask_i,
-    relax_floop_j,
-    relax_hk_j,
-    relax_hk_mask_i,
-    add_floop_mid_if_safe,
-    room_cached_sub_dmap,
-    room_dmap_cache,
-    seed_floop_dp,
-    single_block_best,
-    step_cell_seq_run,
-    store_block_variant,
+    block_endpoint_cells, cand_floop_target_pts, cell_variant_add,
+    corridor_slice_bounds, corridor_span_ok, eval_pocket_split,
+    fill_pair_dists_for_vi, filter_nav_pts, hk_seq_result,
+    order_boustro_greedy, order_boustro_hk, pick_greedy_for_block,
+    pocket_bridge_cost, pocket_dmap_dist, pocket_endpoints_roi,
+    pocket_exit_cost, pocket_nav_targets, prewarm_hk_dmaps,
+    raw_floop_target_pts, relax_floop_mask_i, relax_floop_j,
+    relax_hk_j, relax_hk_mask_i, add_floop_mid_if_safe,
+    room_cached_sub_dmap_meta, room_dmap_cache, seed_floop_dp,
+    single_block_best, step_cell_seq_run, store_block_variant,
     store_room_sub_dmap,
 )
 from planner.grid_routing import _dijkstra_dist_map, _line_clear_on_mask, _route_on_mask
@@ -72,14 +53,18 @@ def _ep_dist(dmap, h: int, w: int, ep: tuple, cur_rc: tuple) -> float:
     return math.hypot(ep[0] - cur_rc[0], ep[1] - cur_rc[1]) + (25.0 if dmap is not None else 0.0)
 
 
-def _sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, targets, res: float = 0.05):
-    cached = room_cached_sub_dmap(safe_nav, cur_rc, roi, targets)
+def _sub_dmap_meta(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, targets, res: float = 0.05) -> tuple:
+    cached = room_cached_sub_dmap_meta(safe_nav, cur_rc, roi, targets, res=res)
     if cached is not None:
         return cached
-    dmap = _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=targets, res=res)
+    dmap, used_full = _dijkstra_dist_map(safe_nav, cur_rc, bound_box=roi, targets=targets, res=res), bool(roi is None)
     if targets and any(not math.isfinite(float(dmap[pt])) for pt in targets):
-        dmap = _dijkstra_dist_map(safe_nav, cur_rc, bound_box=None, targets=targets, res=res)
-    return store_room_sub_dmap(safe_nav, cur_rc, roi, dmap)
+        dmap, used_full = _dijkstra_dist_map(safe_nav, cur_rc, bound_box=None, targets=targets, res=res), True
+    return store_room_sub_dmap(safe_nav, cur_rc, roi, dmap, res=res, is_complete=(targets is None), used_full=used_full), used_full
+
+
+def _sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, targets, res: float = 0.05):
+    return _sub_dmap_meta(safe_nav, cur_rc, roi, targets, res=res)[0]
 
 
 def _pick_closest_rev(prev_end: tuple, pts: tuple, cur_rev: bool, hyst_cells: float) -> bool:
@@ -169,6 +154,7 @@ def _hk_multi_tables(clean_bv: list, safe_nav: np.ndarray, start_rc: tuple, exit
     d_st = _hk_start_dists(clean_bv, dm_s, h, w, start_rc)
     d_ex = _hk_exit_table(clean_bv, dm_e, h, w, exit_rc)
     cache = {(int(round(start_rc[0])), int(round(start_rc[1]))): dm_s}
+    prewarm_hk_dmaps(clean_bv, safe_nav, roi, targets, res, cache, downsample_dijkstra_batch, _dijkstra_dist_map)
     return d_st, d_ex, _hk_pair_dists(clean_bv, safe_nav, cache, roi, targets, res)
 
 
@@ -374,7 +360,7 @@ def insert_pockets_min_cost(runs: list, pocket_runs: list, safe_nav: np.ndarray,
     def jdist(a, b):
         key = (round(a[0], 1), round(a[1], 1), round(b[0], 1), round(b[1], 1))
         if key not in jcache:
-            jcache[key] = pocket_dmap_dist(dmaps, safe_nav, a, b, roi, res, _line_clear_on_mask, _sub_dmap, _dijkstra_dist_map, _ep_dist, all_targets=all_targets)
+            jcache[key] = pocket_dmap_dist(dmaps, safe_nav, a, b, roi, res, _line_clear_on_mask, _sub_dmap_meta, _dijkstra_dist_map, _ep_dist, all_targets=all_targets)
         return jcache[key]
 
     for pk in pocket_runs:

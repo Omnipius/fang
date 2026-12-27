@@ -2951,3 +2951,74 @@ test('Wave AM review v36: U1-U10 plan abort/mutual-exclusion, dirty color flag, 
   await sandbox.syncMapFromPoll(2, 5000, 0);
   assert.equal(ctx.createdImages.length, prevImgs);
 });
+
+test('Wave AN review v37: U1 HTMLCollection swatches, U2-U5/U7 plan abort/timeout/aria-live, H7 auto_cal', async () => {
+  const toasts = [];
+  const intervals = [];
+  let pendingResolve = null;
+  const ctx = loadAppSandbox(async (url, opts) => {
+    if (url === 'api/preview_coverage' || url === 'api/simulate_plan') {
+      return new Promise((resolve) => {
+        pendingResolve = resolve;
+        if (opts?.signal) opts.signal.addEventListener('abort', () => resolve({ aborted: true }));
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  const origAbortCtrl = globalThis.AbortController;
+  sandbox.AbortController = origAbortCtrl;
+  vm.runInContext('globalThis.__iv = [];', sandbox);
+  sandbox.setInterval = (cb) => { intervals.push(cb); return intervals.length; };
+  sandbox.showToast = (m) => { toasts.push(m); };
+  // U1: non-Array HTMLCollection-like iterable works for syncDialogColorSwatches and arrow keys
+  const rawBtns = [makeElement('button'), makeElement('button')];
+  rawBtns[0].setAttribute('data-color', '#38bdf8');
+  rawBtns[1].setAttribute('data-color', '#a855f7');
+  const htmlColl = { length: 2, 0: rawBtns[0], 1: rawBtns[1], [Symbol.iterator]() { return rawBtns[Symbol.iterator](); } };
+  assert.equal(Array.isArray(htmlColl), false);
+  const swWrap = { children: htmlColl };
+  sandbox.syncDialogColorSwatches(swWrap, '#a855f7');
+  assert.equal(rawBtns[1].getAttribute('aria-checked'), 'true');
+  assert.equal(rawBtns[1].getAttribute('tabindex'), '0');
+  const colEl = makeElement('input');
+  sandbox.onSwatchKeydown({ key: 'ArrowLeft', preventDefault() {} }, swWrap, colEl);
+  assert.equal(rawBtns[0].getAttribute('aria-checked'), 'true');
+  // H7: auto_cal marks robot busy for planning
+  vm.runInContext('st = { stack_mode: "nav", mission: { state: "idle" }, status: { busy: "auto_cal" } };', sandbox);
+  assert.equal(sandbox.isRobotBusyForPlan(), true);
+  vm.runInContext('st = { stack_mode: "standby", mission: { state: "idle" }, status: {} };', sandbox);
+  // U7: 1s elapsed ticks set aria-live=off and do NOT mutate #foot
+  const pProm = sandbox.previewClean();
+  getEl('foot').innerText = 'sentinel';
+  assert.ok(intervals.length >= 1);
+  intervals[0]();
+  assert.equal(getEl('preview_stats').getAttribute('aria-live'), 'off');
+  assert.equal(getEl('foot').innerText, 'sentinel');
+  // U4: clearPlanOverlays aborts active plan request and restores aria-live=polite
+  sandbox.clearPlanOverlays();
+  if (pendingResolve) pendingResolve({ aborted: true });
+  await pProm;
+  assert.equal(getEl('preview_stats').getAttribute('aria-live'), 'polite');
+  // U3: timeout sets timedOut message and toast
+  const fakeReq = { ctrl: null, timedOut: true, timerId: null };
+  vm.runInContext('planOverlaySeq = 5; pollEpoch = 2;', sandbox);
+  sandbox.handlePlanAbort(fakeReq, 5, 2);
+  assert.match(getEl('preview_stats').innerText, /timed out after 90s/i);
+  assert.ok(toasts.some((t) => /timed out after 90s/i.test(t)));
+  // U2: stale cancel after floor change does not overwrite foot
+  getEl('foot').innerText = 'new floor';
+  sandbox.handlePlanAbort({ ctrl: null, timedOut: false }, 1, 1);
+  assert.equal(getEl('foot').innerText, 'new floor');
+  // U5: preview/sim failure clears #preview_stats; running mission without active stats clears stale text
+  getEl('preview_stats').innerText = 'Computing route preview... (5s)';
+  sandbox.applyPreviewResponse({ success: false, message: 'boom' });
+  assert.equal(getEl('preview_stats').innerText, '');
+  getEl('preview_stats').innerText = 'Running kinematic simulation... (3s)';
+  sandbox.applySimResponse({ success: false, message: 'boom2' });
+  assert.equal(getEl('preview_stats').innerText, '');
+  getEl('preview_stats').innerText = 'stale';
+  vm.runInContext('activeMissionStatsShown = false;', sandbox);
+  sandbox.syncRunningPreviewState({ state: 'running' });
+  assert.equal(getEl('preview_stats').innerText, '');
+});

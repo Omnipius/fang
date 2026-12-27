@@ -25,21 +25,76 @@ def _dmap_covers_targets(dm: np.ndarray, targets) -> bool:
     return not targets or all(math.isfinite(float(dm[pt])) for pt in targets)
 
 
-def room_cached_sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, targets):
+def _room_dmap_key(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, res: float) -> tuple:
+    return (id(safe_nav), int(round(cur_rc[0])), int(round(cur_rc[1])), roi, round(float(res), 6))
+
+
+def _room_hit_usable(hit, safe_nav: np.ndarray, targets) -> bool:
+    if hit is None or hit[0] is not safe_nav:
+        return False
+    if not targets:
+        return bool(hit[2])
+    return bool(hit[3]) or _dmap_covers_targets(hit[1], targets)
+
+
+def room_cached_sub_dmap_meta(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, targets, res: float = 0.05):
     rcache = _ROOM_DMAP_CACHE.get()
     if rcache is None:
         return None
-    hit = rcache.get((id(safe_nav), int(round(cur_rc[0])), int(round(cur_rc[1])), roi))
-    if hit is None or hit[0] is not safe_nav:
-        return None
-    return hit[1] if _dmap_covers_targets(hit[1], targets) else None
+    hit = rcache.get(_room_dmap_key(safe_nav, cur_rc, roi, res))
+    return (hit[1], bool(hit[3])) if _room_hit_usable(hit, safe_nav, targets) else None
 
 
-def store_room_sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, dmap: np.ndarray) -> np.ndarray:
+def room_cached_sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, targets, res: float = 0.05):
+    hit = room_cached_sub_dmap_meta(safe_nav, cur_rc, roi, targets, res=res)
+    return hit[0] if hit is not None else None
+
+
+def store_room_sub_dmap(safe_nav: np.ndarray, cur_rc: tuple, roi: tuple, dmap: np.ndarray, res: float = 0.05, is_complete: bool = True, used_full: bool = False) -> np.ndarray:
     rcache = _ROOM_DMAP_CACHE.get()
     if rcache is not None:
-        rcache[(id(safe_nav), int(round(cur_rc[0])), int(round(cur_rc[1])), roi)] = (safe_nav, dmap)
+        rcache[_room_dmap_key(safe_nav, cur_rc, roi, res)] = (safe_nav, dmap, bool(is_complete), bool(used_full))
     return dmap
+
+
+def _maybe_add_hk_exit(seen: set, out: list, ri_runs: list, safe_nav: np.ndarray, roi: tuple, targets, res: float, cache: dict) -> None:
+    key = (int(round(ri_runs[-1][-1][0])), int(round(ri_runs[-1][-1][1])))
+    if key in seen or key in cache:
+        return
+    if room_cached_sub_dmap_meta(safe_nav, key, roi, targets, res=res) is None:
+        seen.add(key)
+        out.append(key)
+
+
+def _collect_hk_exits(clean_bv: list, safe_nav: np.ndarray, roi: tuple, targets, res: float, cache: dict) -> list:
+    seen, out = set(), []
+    for bv in clean_bv:
+        for ri_runs, _, _ in bv:
+            _maybe_add_hk_exit(seen, out, ri_runs, safe_nav, roi, targets, res, cache)
+    return out
+
+
+def _finish_prewarm_one(key: tuple, dm: np.ndarray, safe_nav: np.ndarray, roi: tuple, targets, res: float, cache: dict, full_fn) -> None:
+    used_full = bool(roi is None)
+    if targets and any(not math.isfinite(float(dm[pt])) for pt in targets):
+        dm = full_fn(safe_nav, key, bound_box=None, targets=targets, res=res)
+        used_full = True
+    cache[key] = store_room_sub_dmap(safe_nav, key, roi, dm, res=res, is_complete=(targets is None), used_full=used_full)
+
+
+def _can_prewarm_hk(res: float, targets, roi) -> bool:
+    return float(res) < 0.04 and bool(targets) and roi is not None
+
+
+def prewarm_hk_dmaps(clean_bv: list, safe_nav: np.ndarray, roi: tuple, targets, res: float, cache: dict, batch_fn, full_fn) -> None:
+    if not _can_prewarm_hk(res, targets, roi):
+        return
+    missing = _collect_hk_exits(clean_bv, safe_nav, roi, targets, res, cache)
+    if len(missing) <= 1:
+        return
+    dms = batch_fn(safe_nav, missing, res, bound_box=roi, targets=targets)
+    for key, dm in zip(missing, dms):
+        _finish_prewarm_one(key, dm, safe_nav, roi, targets, res, cache, full_fn)
 
 
 def run_endpoints_key(runs: list) -> tuple:
@@ -335,34 +390,38 @@ def _entry_covers_kb(dm: np.ndarray, is_full: bool, kb_ok: bool, kb: tuple) -> b
     return is_full or not kb_ok or math.isfinite(float(dm[kb]))
 
 
-def _upgrade_pocket_dmap(dmaps: dict, entry: tuple, safe_nav: np.ndarray, ka: tuple, kb: tuple, kb_ok: bool, tgts, all_targets, res: float, full_dmap_fn):
+def _upgrade_pocket_dmap(dmaps: dict, entry: tuple, safe_nav: np.ndarray, ka: tuple, kb: tuple, kb_ok: bool, all_targets, res: float, full_dmap_fn):
     dm, is_full = entry
     if _entry_covers_kb(dm, is_full, kb_ok, kb):
         return dm
-    dm = full_dmap_fn(safe_nav, ka, bound_box=None, targets=tgts, res=res)
-    dmaps[ka] = (dm, all_targets is not None)
+    dm = full_dmap_fn(safe_nav, ka, bound_box=None, targets=all_targets, res=res)
+    dmaps[ka] = (dm, True)
     return dm
 
 
-def _cached_pocket_dmap(dmaps: dict, safe_nav: np.ndarray, ka: tuple, kb: tuple, roi, all_targets, res: float, sub_dmap_fn, full_dmap_fn):
+def _pocket_is_full_entry(used_full: bool, all_targets, tgts) -> bool:
+    return bool(used_full and (all_targets is not None or tgts is None))
+
+
+def _cached_pocket_dmap(dmaps: dict, safe_nav: np.ndarray, ka: tuple, kb: tuple, roi, all_targets, res: float, sub_dmap_meta_fn, full_dmap_fn):
     kb_ok = _in_nav(safe_nav, kb)
     tgts = all_targets or ({kb} if kb_ok else None)
     entry = dmaps.get(ka)
     if entry is not None:
-        return _upgrade_pocket_dmap(dmaps, entry, safe_nav, ka, kb, kb_ok, tgts, all_targets, res, full_dmap_fn)
-    dm = sub_dmap_fn(safe_nav, ka, roi, tgts, res=res)
-    dmaps[ka] = (dm, roi is None and all_targets is not None)
+        return _upgrade_pocket_dmap(dmaps, entry, safe_nav, ka, kb, kb_ok, all_targets, res, full_dmap_fn)
+    dm, used_full = sub_dmap_meta_fn(safe_nav, ka, roi, tgts, res=res)
+    dmaps[ka] = (dm, _pocket_is_full_entry(used_full, all_targets, tgts))
     return dm
 
 
-def pocket_dmap_dist(dmaps: dict, safe_nav: np.ndarray, a: tuple, b: tuple, roi, res: float, line_clear_fn, sub_dmap_fn, full_dmap_fn, ep_dist_fn, all_targets=None) -> float:
+def pocket_dmap_dist(dmaps: dict, safe_nav: np.ndarray, a: tuple, b: tuple, roi, res: float, line_clear_fn, sub_dmap_meta_fn, full_dmap_fn, ep_dist_fn, all_targets=None) -> float:
     if line_clear_fn(safe_nav, a, b):
         return math.hypot(b[0] - a[0], b[1] - a[1])
     h, w = safe_nav.shape
     ka, kb = (int(round(a[0])), int(round(a[1]))), (int(round(b[0])), int(round(b[1])))
     if ka in dmaps:
-        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, all_targets, res, sub_dmap_fn, full_dmap_fn), h, w, b, a)
+        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, all_targets, res, sub_dmap_meta_fn, full_dmap_fn), h, w, b, a)
     if kb in dmaps and _in_nav(safe_nav, ka):
-        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, kb, ka, roi, all_targets, res, sub_dmap_fn, full_dmap_fn), h, w, a, b)
-    dm = _cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, all_targets, res, sub_dmap_fn, full_dmap_fn)
+        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, kb, ka, roi, all_targets, res, sub_dmap_meta_fn, full_dmap_fn), h, w, a, b)
+    dm = _cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, all_targets, res, sub_dmap_meta_fn, full_dmap_fn)
     return ep_dist_fn(dm, h, w, b, a)

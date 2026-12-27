@@ -27,7 +27,7 @@ except ImportError:
     _cs_dijkstra = None
 
 _CSGRAPH_CACHE = OrderedDict()
-_CSGRAPH_CACHE_MAX = 8
+_CSGRAPH_CACHE_MAX = 32
 _CSGRAPH_CACHE_LOCK = threading.Lock()
 
 _RT2 = math.sqrt(2.0)
@@ -347,6 +347,10 @@ def _solve_coarse_dijkstra(sub_mask: np.ndarray, s_loc: tuple, loc_t, k: int) ->
     return _propagate_boundary_dists(up, sub_mask, 3 * k)
 
 
+def _coarse_k(res: float, coarse_res: float) -> int:
+    return max(1, int(math.floor(float(coarse_res) / max(1e-4, float(res)) + 0.5)))
+
+
 def downsample_dijkstra_grid(
     mask: np.ndarray, start_rc: tuple, res: float, coarse_res: float = 0.05,
     bound_box: tuple = None, targets: set = None,
@@ -357,9 +361,85 @@ def downsample_dijkstra_grid(
         return out
     r_lo, r_hi, c_lo, c_hi, loc_t = _sub_bounds_and_targets(mask, s, bound_box, targets)
     sub_mask, s_loc = mask[r_lo : r_hi + 1, c_lo : c_hi + 1], (s[0] - r_lo, s[1] - c_lo)
-    k = max(1, int(round(float(coarse_res) / max(1e-4, float(res)))))
+    k = _coarse_k(res, coarse_res)
     out[r_lo : r_hi + 1, c_lo : c_hi + 1] = _flat_dijkstra_8(sub_mask, [(0.0, s_loc[0], s_loc[1])], targets=loc_t) if k <= 1 else _solve_coarse_dijkstra(sub_mask, s_loc, loc_t, k)
     return out
+
+
+def _in_roi(pt, r_lo: int, r_hi: int, c_lo: int, c_hi: int) -> bool:
+    return pt is not None and r_lo <= pt[0] <= r_hi and c_lo <= pt[1] <= c_hi
+
+
+def _upsample_coarse_row(dist_c_1d: np.ndarray, cshape: tuple, sub_mask: np.ndarray, s_loc: tuple, loc_t, k: int) -> np.ndarray:
+    dist_c = dist_c_1d.reshape(cshape)
+    up = np.repeat(np.repeat(dist_c, k, axis=0), k, axis=1)[: sub_mask.shape[0], : sub_mask.shape[1]] * float(k)
+    if sub_mask[s_loc]:
+        up[s_loc] = 0.0
+    return up if _all_targets_finite(up, loc_t) else _propagate_boundary_dists(up, sub_mask, 3 * k)
+
+
+def _register_batch_start(mask: np.ndarray, rc: tuple, box: tuple, cmask: np.ndarray, k: int, i: int, fast: dict, uniq: list) -> None:
+    r_lo, r_hi, c_lo, c_hi = box
+    s = _snap_start_in_mask(mask, rc)
+    if not _in_roi(s, r_lo, r_hi, c_lo, c_hi):
+        return
+    sl = (s[0] - r_lo, s[1] - c_lo)
+    if not cmask[sl[0] // k, sl[1] // k]:
+        return
+    ci = (sl[0] // k) * cmask.shape[1] + (sl[1] // k)
+    if ci not in uniq:
+        uniq.append(ci)
+    fast[i] = (sl, ci)
+
+
+def _classify_batch_starts(mask: np.ndarray, start_rcs: list, bound_box: tuple, cmask: np.ndarray, k: int) -> tuple:
+    fast, uniq = {}, []
+    for i, rc in enumerate(start_rcs):
+        _register_batch_start(mask, rc, bound_box, cmask, k, i, fast, uniq)
+    return fast, uniq
+
+
+def _build_batch_outputs(mask: np.ndarray, start_rcs: list, bound_box: tuple, sub_mask: np.ndarray, cmask: np.ndarray, fast: dict, uniq: list, mat: np.ndarray, loc_t, res: float, coarse_res: float, targets, k: int) -> list:
+    r_lo, r_hi, c_lo, c_hi = bound_box
+    row_of = {ci: ri for ri, ci in enumerate(uniq)}
+    out = []
+    for i, rc in enumerate(start_rcs):
+        hit = fast.get(i)
+        if hit is None:
+            out.append(downsample_dijkstra_grid(mask, rc, res, coarse_res=coarse_res, bound_box=bound_box, targets=targets))
+            continue
+        arr = np.full(mask.shape, np.inf, dtype=np.float64)
+        arr[r_lo : r_hi + 1, c_lo : c_hi + 1] = _upsample_coarse_row(mat[row_of[hit[1]]], cmask.shape, sub_mask, hit[0], loc_t, k)
+        out.append(arr)
+    return out
+
+
+def _batch_eligible(start_rcs: list, bound_box, k: int) -> bool:
+    return len(start_rcs) > 1 and bound_box is not None and k > 1 and _cs_dijkstra is not None and _coo_matrix is not None
+
+
+def _run_single_dijkstra_list(mask: np.ndarray, start_rcs: list, res: float, coarse_res: float, bound_box, targets) -> list:
+    return [downsample_dijkstra_grid(mask, rc, res, coarse_res=coarse_res, bound_box=bound_box, targets=targets) for rc in start_rcs]
+
+
+def downsample_dijkstra_batch(
+    mask: np.ndarray, start_rcs: list, res: float, coarse_res: float = 0.05,
+    bound_box: tuple = None, targets: set = None,
+) -> list:
+    """Multi-source coarse Dijkstra batch over a shared ROI csgraph."""
+    k = _coarse_k(res, coarse_res)
+    if not _batch_eligible(start_rcs, bound_box, k):
+        return _run_single_dijkstra_list(mask, start_rcs, res, coarse_res, bound_box, targets)
+    h, w = mask.shape
+    box = (max(0, bound_box[0]), min(h - 1, bound_box[1]), max(0, bound_box[2]), min(w - 1, bound_box[3]))
+    sub_mask = mask[box[0] : box[1] + 1, box[2] : box[3] + 1]
+    cmask = _pool_mask_all(sub_mask, k)
+    fast, uniq = _classify_batch_starts(mask, start_rcs, box, cmask, k)
+    if not uniq:
+        return _run_single_dijkstra_list(mask, start_rcs, res, coarse_res, bound_box, targets)
+    loc_t = shift_in_box(targets, *box) if targets else None
+    mat = np.atleast_2d(_cs_dijkstra(_cached_8conn_csgraph(cmask), directed=False, indices=uniq))
+    return _build_batch_outputs(mask, start_rcs, box, sub_mask, cmask, fast, uniq, mat, loc_t, res, coarse_res, targets, k)
 
 
 def extract_boundary_cells(cells: np.ndarray, h: int, w: int) -> np.ndarray:

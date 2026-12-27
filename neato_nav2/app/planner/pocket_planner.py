@@ -151,12 +151,23 @@ def _pocket_v_vals(v_min: float, v_max: float, step_c: float, res: float = 0.05)
 def _bbox_slice(pts, shape: tuple, brush_r: float) -> tuple:
     pad = int(math.ceil(brush_r)) + 1
     rs, cs = [float(p[0]) for p in pts], [float(p[1]) for p in pts]
-    return (
-        max(0, int(math.floor(min(rs))) - pad),
-        min(shape[0], int(math.ceil(max(rs))) + pad + 1),
-        max(0, int(math.floor(min(cs))) - pad),
-        min(shape[1], int(math.ceil(max(cs))) + pad + 1),
-    )
+    r0 = max(0, min(shape[0], int(math.floor(min(rs))) - pad))
+    r1 = max(r0, min(shape[0], int(math.ceil(max(rs))) + pad + 1))
+    c0 = max(0, min(shape[1], int(math.floor(min(cs))) - pad))
+    c1 = max(c0, min(shape[1], int(math.ceil(max(cs))) + pad + 1))
+    return (r0, r1, c0, c1)
+
+
+def _stamp_pocket_gain(p0: tuple, p1: tuple, comp_mask: np.ndarray, cov_extra: np.ndarray, min_gain: int, brush_r: float):
+    r0, r1, c0, c1 = _bbox_slice((p0, p1), comp_mask.shape, brush_r)
+    if r1 <= r0 or c1 <= c0:
+        return None
+    tmp = np.zeros((r1 - r0, c1 - c0), dtype=bool)
+    _stamp_segment(tmp, (p0[0] - r0, p0[1] - c0), (p1[0] - r0, p1[1] - c0), brush_r=brush_r)
+    if int(np.count_nonzero(tmp & comp_mask[r0:r1, c0:c1] & (~cov_extra[r0:r1, c0:c1]))) < min_gain:
+        return None
+    cov_extra[r0:r1, c0:c1] |= tmp
+    return (p0, p1)
 
 
 def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray, min_gain: int, brush_r: float = 2.5, min_seg_cells: float = 2.5):
@@ -168,13 +179,7 @@ def _pocket_run_segment(rs_s, cc_s, comp_mask: np.ndarray, cov_extra: np.ndarray
     p0, p1 = (float(rs_s[i0]), float(cc_s[i0])), (float(rs_s[i1]), float(cc_s[i1]))
     if i1 - i0 < 2 or math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < min_seg_cells:
         return None
-    r0, r1, c0, c1 = _bbox_slice((p0, p1), comp_mask.shape, brush_r)
-    tmp = np.zeros((r1 - r0, c1 - c0), dtype=bool)
-    _stamp_segment(tmp, (p0[0] - r0, p0[1] - c0), (p1[0] - r0, p1[1] - c0), brush_r=brush_r)
-    if int(np.count_nonzero(tmp & comp_mask[r0:r1, c0:c1] & (~cov_extra[r0:r1, c0:c1]))) < min_gain:
-        return None
-    cov_extra[r0:r1, c0:c1] |= tmp
-    return (p0, p1)
+    return _stamp_pocket_gain(p0, p1, comp_mask, cov_extra, min_gain, brush_r)
 
 
 def _pocket_sweeps_for_comp(comp: list, pocket_nav: np.ndarray, comp_mask: np.ndarray, cov_extra: np.ndarray, angles: list, step_c: float, res: float = 0.05) -> list:
@@ -388,6 +393,8 @@ def _keep_high_value_probes(raw_probes: list, safe_leg: np.ndarray, z_mask: np.n
 
 def _maybe_keep_probe(kept: list, cur_cov: np.ndarray, pr: tuple, safe_leg, z_mask, br: float, res: float) -> None:
     r0, r1, c0, c1 = _bbox_slice(pr, cur_cov.shape, br)
+    if r1 <= r0 or c1 <= c0:
+        return
     tmp = np.zeros((r1 - r0, c1 - c0), dtype=bool)
     _stamp_polyline(tmp, [(p[0] - r0, p[1] - c0) for p in pr], brush_r=br)
     gain_m2 = int(np.count_nonzero(tmp & safe_leg[r0:r1, c0:c1] & z_mask[r0:r1, c0:c1] & (~cur_cov[r0:r1, c0:c1]))) * res * res

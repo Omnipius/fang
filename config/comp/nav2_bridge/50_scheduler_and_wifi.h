@@ -711,6 +711,7 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
       auto_mode = false;
       passive_mode = false;
       reset_auto_state();
+      side_brush_host_disabled = false;
       rx_cmd_buf.clear();
       tx_tcp_buf.clear();
       ESP_LOGI(TAG, "Nav2 TCP client connected");
