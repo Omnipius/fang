@@ -89,8 +89,26 @@ def apply_env_kinematics_defaults(out: dict):
     _apply_env_choice(out, "NEATO_WALL_SENSOR", "wall_sensor", ("right", "left", "none"))
 
 
-def format_geom2_fields(nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float) -> str:
+def resolved_kin_paths(path, mirror_path) -> tuple:
+    """Resolve kinematics JSON paths dynamically from active_paths() when omitted."""
+    if path is not None:
+        return path, mirror_path
+    from web.paths import active_paths, get_ha_mirror_dir
+    ap = active_paths()
+    if mirror_path is not None:
+        return ap["kinematics_json"], mirror_path
+    mirror_dir = get_ha_mirror_dir()
+    return ap["kinematics_json"], (os.path.join(mirror_dir, "kinematics.json") if mirror_dir else "")
+
+
+def format_geom2_fields(
+    nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float,
+    cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None,
+) -> str:
     cw = 1 if nk.get("lds_is_cw") else 0
+    mv = float(max_lin)
+    cv = min(mv, 0.22) if clean_lin is None else float(clean_lin)
+    ev = min(mv, 0.09) if edge_lin is None else float(edge_lin)
     return (
         f"#GEOM2 wb={nk['wheel_base_m']:.4f} dfx={nk['d_front_x']:.4f} "
         f"dhw={nk['d_half_w']:.4f} drr={nk['d_rear_r']:.4f} "
@@ -98,9 +116,10 @@ def format_geom2_fields(nk: dict, max_lin: float, max_ang: float, lds_min_m: flo
         f"lds_lat={nk.get('lds_lat_offset_m', 0.0135):.4f} "
         f"wall0={nk['wall_sensor_zero_mm']:.2f} cw={cw} "
         f"corner_r={nk.get('corner_r', 0.018):.4f} "
-        f"max_v={float(max_lin):.3f} max_w={float(max_ang):.3f} "
+        f"max_v={mv:.3f} clean_v={cv:.3f} edge_v={ev:.3f} max_w={float(max_ang):.3f} "
         f"lds_min={int(round(float(lds_min_m) * 1000.0))} "
-        f"lds_max={int(round(float(lds_max_m) * 1000.0))}"
+        f"lds_max={int(round(float(lds_max_m) * 1000.0))} "
+        f"cliff_mm={float(cliff_mm):.1f}"
     )
 
 

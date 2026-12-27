@@ -3767,6 +3767,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   bool tap_grace = (lds_tap_port != UART_NUM_MAX && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
 
+  bool is_moving = (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
+                    (wheels_moving || fabsf(v_cmd) > 0.01f));
   bool edge_wall_close = (last_lds_wall_gap_mm < 0.0f || last_lds_wall_gap_mm < 35.0f ||
                           (wall_sensor_mm >= 0.0f && (wall_sensor_mm - wall_sensor_zero_mm) < 35.0f));
   uint32_t edge_analog_ms = tap_healthy ? (edge_wall_close ? 100u : 200u) : 150u;
@@ -3774,8 +3776,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       ? (tap_healthy ? 100 : ANALOG_DOCK_INTERVAL_MS)
       : ((motion_profile == PROFILE_EDGE)
              ? edge_analog_ms
-             : ANALOG_IDLE_INTERVAL_MS);
-  int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || motion_profile == PROFILE_EDGE) ? 1 : 2;
+             : (is_moving ? 150u : ANALOG_IDLE_INTERVAL_MS));
+  int min_analog_cycles = (ctrl_mode == MODE_DOCK_BACK || motion_profile == PROFILE_EDGE || is_moving) ? 1 : 2;
   bool analog_due = cap_analog && ((last_analog_ms == 0) ||
                     (fast_cycles_since_analog >= min_analog_cycles && (now_ms - last_analog_ms >= analog_period)));
   if (analog_due) {
@@ -3787,8 +3789,6 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  bool is_moving = (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
-                    (wheels_moving || fabsf(v_cmd) > 0.01f));
   bool tilt_nonzero = (fabsf(tilt_pitch_deg) > 0.0f || fabsf(tilt_roll_deg) > 0.0f);
   uint32_t accel_period = is_moving ? ACCEL_MOVING_INTERVAL_MS : 500u;
   bool accel_due = cap_accel && (is_moving || tilt_nonzero) &&

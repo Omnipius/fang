@@ -121,7 +121,7 @@ class _FakeEventDriver(FrameEventsMixin):
     def get_logger(self):
         return self.logger
 
-    def _mark_bumper_pts_on_live_env(self, pts):
+    def _stamp_confirmed_obstacle_to_live_env(self, pts):
         self.stamped.extend(pts)
 
     def _notify_motion(self):

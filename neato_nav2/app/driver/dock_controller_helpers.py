@@ -78,8 +78,18 @@ def steer_loop_step(owner, scan_ev, lat_off: float, use_side_wall: bool, eff_tar
 
 
 def dock_staging_xy(owner, offsets: tuple, i: int) -> tuple:
-    off = offsets[i % len(offsets)]
-    return owner.dock_staging_x + off[0], owner.dock_staging_y + off[1]
+    dx_l, dy_l = offsets[i % len(offsets)]
+    yaw = float(getattr(owner, "dock_staging_yaw", 0.0) or 0.0)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return owner.dock_staging_x + dx_l * cy - dy_l * sy, owner.dock_staging_y + dx_l * sy + dy_l * cy
+
+
+def _dock_frame_delta(owner) -> tuple:
+    dx = float(owner.amcl_pose[0]) - float(owner.dock_staging_x)
+    dy = float(owner.amcl_pose[1]) - float(owner.dock_staging_y)
+    yaw = float(getattr(owner, "dock_staging_yaw", 0.0) or 0.0)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return dx * cy + dy * sy, -dx * sy + dy * cy
 
 
 def staging_step_eval(owner, sx: float, sy: float, i: int, d_before: float, st, no_progress: int, stop_fn) -> tuple:
@@ -102,15 +112,17 @@ def dock_abort_reason(owner) -> bool:
 
 
 def in_staging_pose_err(owner, wrap_fn) -> bool:
+    lon, lat = _dock_frame_delta(owner)
     return (
-        abs(owner.amcl_pose[0] - owner.dock_staging_x) > 0.25
-        or abs(owner.amcl_pose[1] - owner.dock_staging_y) > 0.12
+        abs(lon) > 0.25
+        or abs(lat) > 0.12
         or abs(wrap_fn(owner.amcl_pose[2] - owner.dock_staging_yaw)) > 0.35
     )
 
 
 def in_staging_box_ok(owner, pre_m, wrap_fn) -> bool:
-    near_xy = abs(owner.amcl_pose[0] - owner.dock_staging_x) < 0.45 and abs(owner.amcl_pose[1] - owner.dock_staging_y) < 0.25
+    lon, lat = _dock_frame_delta(owner)
+    near_xy = abs(lon) < 0.45 and abs(lat) < 0.25
     return pre_m is not None and pre_m["d_back"] < 1.15 and near_xy and abs(wrap_fn(owner.amcl_pose[2] - owner.dock_staging_yaw)) < 0.55
 
 

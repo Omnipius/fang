@@ -90,6 +90,53 @@ def _morph_close_cross(mask: np.ndarray, radius: int) -> np.ndarray:
     return _cross_op(_cross_op(mask, radius, True), radius, False)
 
 
+def _disk_struct(radius: int) -> np.ndarray:
+    r = int(radius)
+    yy, xx = np.ogrid[-r : r + 1, -r : r + 1]
+    return (xx * xx + yy * yy) <= (r * r)
+
+
+def _disk_op_row(out: np.ndarray, padded: np.ndarray, r: int, h: int, w: int, dy: int, dilate_op: bool):
+    max_dx = int(np.floor(np.sqrt(max(0, r * r - dy * dy))))
+    for dx in range(-max_dx, max_dx + 1):
+        _apply_morph_slice(out, padded[r + dy : r + dy + h, r + dx : r + dx + w], dilate_op)
+
+
+def _disk_op_np(mask: np.ndarray, r: int, dilate_op: bool) -> np.ndarray:
+    h, w = mask.shape
+    padded = np.pad(mask, r, mode="constant", constant_values=False)
+    out = np.zeros((h, w), dtype=bool) if dilate_op else np.ones((h, w), dtype=bool)
+    for dy in range(-r, r + 1):
+        _disk_op_row(out, padded, r, h, w, dy, dilate_op)
+    return out
+
+
+def _disk_erode_ndi(mask: np.ndarray, r: int) -> np.ndarray:
+    padded = np.pad(mask, 1, mode="constant", constant_values=False)
+    return _ndi.distance_transform_edt(padded)[1:-1, 1:-1] > float(r)
+
+
+def _disk_dilate_ndi(mask: np.ndarray, r: int) -> np.ndarray:
+    if not np.any(mask):
+        return mask.copy()
+    return _ndi.distance_transform_edt(~mask) <= float(r)
+
+
+def _disk_op_ndi(mask: np.ndarray, r: int, dilate_op: bool) -> np.ndarray:
+    return _disk_dilate_ndi(mask, r) if dilate_op else _disk_erode_ndi(mask, r)
+
+
+def _disk_op(mask: np.ndarray, radius: int, dilate_op: bool) -> np.ndarray:
+    r = int(radius)
+    if r <= 0:
+        return mask.copy()
+    return _disk_op_ndi(mask, r, dilate_op) if _ndi is not None else _disk_op_np(mask, r, dilate_op)
+
+
+def _disk_open(mask: np.ndarray, radius: int) -> np.ndarray:
+    return _disk_op(_disk_op(mask, radius, False), radius, True)
+
+
 def _box_open(mask: np.ndarray, radius: int) -> np.ndarray:
     e = _op_1d(_op_1d(mask, radius, 0, False), radius, 1, False)
     return _op_1d(_op_1d(e, radius, 0, True), radius, 1, True)
@@ -261,8 +308,12 @@ def _prune_one_horn(out: np.ndarray, cm: np.ndarray, sl: tuple, occ_near: np.nda
     return int(np.count_nonzero(cm)), 1
 
 
+def _open_stage_b(main_free: np.ndarray, r: int, visited_mask) -> np.ndarray:
+    return _disk_open(main_free, r) if visited_mask is None else _box_open(main_free, r)
+
+
 def _stage_b_horn_pass(main_free: np.ndarray, occ_near: np.ndarray, radius_m: float, min_support: float, res: float, visited_mask) -> tuple:
-    opened = _box_open(main_free, max(2, int(round(radius_m / res))))
+    opened = _open_stage_b(main_free, max(2, int(round(radius_m / res))), visited_mask)
     if not np.any(opened):
         return main_free, 0, 0
     out = main_free.copy()

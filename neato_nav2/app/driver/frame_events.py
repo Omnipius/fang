@@ -217,14 +217,21 @@ class FrameEventsMixin:
         self.lds_source = src
         self.get_logger().info(f"[LDS_SOURCE] Active LIDAR source: {self.lds_source}")
 
+    def _call_if_present(self, name: str, *args):
+        fn = getattr(self, name, None)
+        if fn is not None:
+            fn(*args)
+
     def _stamp_cliff_hazard(self, ev: str):
         pose = _pose_triple(getattr(self, "amcl_pose", None))
         if pose is None:
             return
         from driver.bumper_context import terrain_hazard_points
         pts = terrain_hazard_points(pose[0], pose[1], pose[2], ahead_m=0.18)
-        if hasattr(self, "_mark_bumper_pts_on_live_env"):
-            self._mark_bumper_pts_on_live_env(pts)
+        self._call_if_present("_append_hazard_pts", pts)
+        self._call_if_present("_stamp_confirmed_obstacle_to_live_env", pts)
+        self._call_if_present("_publish_bumper_cloud")
+        self.last_error = f"Cliff hazard ({ev})"
         self.get_logger().warning(f"[CLIFF_GUARD] {ev} -> stamped {len(pts)} cliff exclusion points ahead of ({pose[0]:.2f},{pose[1]:.2f})")
 
     def _handle_meta_event(self, ev: str):

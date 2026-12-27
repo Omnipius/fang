@@ -14,9 +14,9 @@ from web.mission_helpers_ops import (
     close_eco_off_timer, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
     log_motors_off_if_was_on, maybe_append_seg_motion, maybe_call_on_poll,
     maybe_cancel_nav, maybe_note_brush_on, maybe_publish_mqtt, maybe_sync_brush_zone,
-    motors_low_flag, recharge_chg_txt, record_good_fuel, restore_profile_if_running,
-    safe_call_driver, safe_remove_path, send_stop_paths, should_track_eco,
-    step_wait_nav_deadline, transit_dist_or_zero, wait_nav_pause,
+    motors_low_flag, poll_recharge_reading, recharge_chg_txt, record_good_fuel,
+    restore_profile_if_running, safe_call_driver, safe_remove_path, send_stop_paths,
+    should_track_eco, step_wait_nav_deadline, transit_dist_or_zero, wait_nav_pause,
 )
 from web.mission_ops_helpers import battery_glitch_hit, engage_blocked, estimate_dock_return_dist_m, fuel_display_tag, pose3_valid, recharge_ready_eval, status_pose
 from web.mission_phase_helpers import disconnect_abort_reason, resume_goal_outcome, should_skip_motor_off, valid_fuel_percent
@@ -332,14 +332,14 @@ class MissionHelpersMixin:
         return recharge_ready_eval(chg_s, charger_ma, fuel, target_pct, elapsed_s, _norm_state, _parse_nonneg_float, _recharge_min_wait_s, _recharge_min_done)
 
     def _poll_recharge_done(self, target_pct: float, elapsed_s: float) -> bool:
-        _ha_press_button(_ha_entity_for("button", "update_status", "NEATO_ENTITY_UPDATE_BUTTON"))
-        if any(self.cancel_ev.wait(timeout=1.0) for _ in range(3)):
+        reading = poll_recharge_reading(
+            self, os, _parse_nonneg_float, _norm_state, valid_fuel_percent,
+            _ha_entity_for, _ha_get_state, _ha_press_button,
+        )
+        if reading is None:
             return False
-        raw_fuel = valid_fuel_percent(_parse_nonneg_float(_ha_get_state(_ha_entity_for("sensor", "fuel_percent", "NEATO_ENTITY_FUEL_SENSOR"))))
-        if raw_fuel is None:
-            return False
-        charger_ma = _parse_nonneg_float(_ha_get_state(_ha_entity_for("sensor", "charger_mah", "NEATO_ENTITY_CHARGER_MA_SENSOR")))
-        fuel, chg_s = calibrate_battery_pct(raw_fuel), _norm_state(_ha_get_state(_ha_entity_for("binary_sensor", "charging_active", "NEATO_ENTITY_CHARGING_BINARY")))
+        raw_fuel, charger_ma, chg_s = reading
+        fuel = calibrate_battery_pct(raw_fuel)
         self._set_msg(f"Recharging on dock ({fuel:.0f}% / {target_pct:.0f}%, raw {raw_fuel:.0f}%, {recharge_chg_txt(charger_ma, chg_s)})...")
         return self._recharge_ready(chg_s, charger_ma, fuel, target_pct, elapsed_s)
 

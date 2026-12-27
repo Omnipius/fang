@@ -139,3 +139,88 @@ def transit_dist_or_zero(mgr, tx: float, ty: float, math_mod) -> float:
 def restore_profile_if_running(mgr, restore_profile: str) -> None:
     if mgr.is_running():
         mgr.call_driver("POST", "/internal/profile", {"profile": restore_profile}, timeout=5.0)
+
+
+def _tcp_read_eom(sock, timeout_s: float = 4.0) -> str:
+    import time
+    buf = bytearray()
+    deadline = time.monotonic() + timeout_s
+    while b"\x1a" not in buf and time.monotonic() < deadline:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf.split(b"\x1a", 1)[0]).decode("utf-8", errors="replace")
+
+
+def _parse_charger_kv(text: str) -> dict:
+    kv = {}
+    for line in text.splitlines():
+        if "," in line:
+            k, v = line.split(",", 1)
+            kv[k.strip()] = v.strip()
+    return kv
+
+
+def _robot_host_port(mgr) -> tuple:
+    import os
+    host = str(getattr(mgr, "robot_host", "") or os.environ.get("NEATO_ROBOT_HOST") or "").strip()
+    raw_port = getattr(mgr, "robot_port", None) or os.environ.get("NEATO_ROBOT_PORT") or 9100
+    return host, int(raw_port)
+
+
+def poll_charger_via_tcp(host: str, port: int, timeout_s: float = 4.0) -> dict:
+    """Query GetCharger directly over TCP when running standalone without HA Supervisor."""
+    import socket
+    if not host:
+        return {}
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout_s) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendall(b"GetCharger\n")
+            return _parse_charger_kv(_tcp_read_eom(sock, timeout_s=timeout_s))
+    except OSError:
+        return {}
+
+
+def _charger_flag_str(val) -> str:
+    if str(val or "").strip() == "1":
+        return "on"
+    return "off" if str(val or "").strip() == "0" else "unknown"
+
+
+def _tcp_recharge_reading(runner, parse_float, valid_fuel):
+    host, port = _robot_host_port(runner.mgr)
+    kv = poll_charger_via_tcp(host, port)
+    raw_fuel = valid_fuel(parse_float(kv.get("FuelPercent")))
+    if raw_fuel is None:
+        return None
+    charger_ma = parse_float(kv.get("Charger_mAH"))
+    chg_s = _charger_flag_str(kv.get("ChargingActive"))
+    return raw_fuel, charger_ma, chg_s
+
+
+def _ha_recharge_reading(runner, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button):
+    ha_press_button(ha_entity_for("button", "update_status", "NEATO_ENTITY_UPDATE_BUTTON"))
+    if any(runner.cancel_ev.wait(timeout=1.0) for _ in range(3)):
+        return None
+    raw_fuel = valid_fuel(parse_float(ha_get_state(ha_entity_for("sensor", "fuel_percent", "NEATO_ENTITY_FUEL_SENSOR"))))
+    if raw_fuel is None:
+        return None
+    charger_ma = parse_float(ha_get_state(ha_entity_for("sensor", "charger_mah", "NEATO_ENTITY_CHARGER_MA_SENSOR")))
+    chg_s = norm_state(ha_get_state(ha_entity_for("binary_sensor", "charging_active", "NEATO_ENTITY_CHARGING_BINARY")))
+    return raw_fuel, charger_ma, chg_s
+
+
+def _should_poll_tcp(runner, os_mod) -> bool:
+    mgr = getattr(runner, "mgr", None)
+    if mgr is None or str(os_mod.environ.get("SUPERVISOR_TOKEN") or "").strip():
+        return False
+    return bool(_robot_host_port(mgr)[0])
+
+
+def poll_recharge_reading(runner, os_mod, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button):
+    """Fetch (raw_fuel, charger_ma, chg_s) via HA Supervisor when configured, else direct TCP."""
+    if _should_poll_tcp(runner, os_mod):
+        return _tcp_recharge_reading(runner, parse_float, valid_fuel)
+    return _ha_recharge_reading(runner, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button)

@@ -89,6 +89,10 @@ class MqttBridge:
         return val if val else default
 
     @classmethod
+    def _env_bool(cls, primary: str, secondary: str) -> bool:
+        return cls._env_pair(primary, secondary).strip().lower() in ("1", "true", "yes", "on")
+
+    @classmethod
     def _direct_mqtt_creds(cls):
         host = cls._env_pair("MQTT_HOST", "NEATO_MQTT_HOST").strip()
         if not host:
@@ -98,6 +102,8 @@ class MqttBridge:
             "port": int(cls._env_pair("MQTT_PORT", "NEATO_MQTT_PORT", "1883")),
             "username": cls._env_pair("MQTT_USERNAME", "NEATO_MQTT_USERNAME"),
             "password": cls._env_pair("MQTT_PASSWORD", "NEATO_MQTT_PASSWORD"),
+            "tls": cls._env_bool("MQTT_TLS", "NEATO_MQTT_TLS"),
+            "ca_certs": cls._env_pair("MQTT_CA_CERTS", "NEATO_MQTT_CA_CERTS").strip(),
         }
 
     def _fetch_mqtt_creds(self):
@@ -330,6 +336,17 @@ class MqttBridge:
         if creds.get("username"):
             client.username_pw_set(creds["username"], creds.get("password") or "")
 
+    @classmethod
+    def _tls_enabled(cls, creds: dict) -> bool:
+        return bool(creds.get("ssl") or creds.get("tls") or cls._env_bool("MQTT_TLS", "NEATO_MQTT_TLS"))
+
+    @classmethod
+    def _apply_mqtt_tls(cls, client, creds: dict):
+        if not cls._tls_enabled(creds):
+            return
+        ca = str(creds.get("ca_certs") or cls._env_pair("MQTT_CA_CERTS", "NEATO_MQTT_CA_CERTS") or "").strip() or None
+        client.tls_set(ca_certs=ca)
+
     def _poll_connected_state(self):
         time.sleep(5.0)
         if self.connected:
@@ -342,6 +359,7 @@ class MqttBridge:
             return False
         client = self._make_client()
         self._apply_mqtt_auth(client, creds)
+        self._apply_mqtt_tls(client, creds)
         self.client = client
         client.connect(creds["host"], int(creds.get("port", 1883)), keepalive=30)
         client.loop_start()

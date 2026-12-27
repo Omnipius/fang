@@ -11,19 +11,9 @@ import time
 
 from ha_supervisor import supervisor_request
 from kinematics_calibrator_helpers import (
-    apply_env_kinematics_defaults,
-    apply_wheel_base_env,
-    coerce_value,
-    drain_socket_once,
-    format_geom2_fields,
-    lds_tuple_valid,
-    mirror_json_atomic,
-    parse_kv_entry,
-    read_wall_sensor_sample,
-    recv_chunk_into,
-    safe_send_close_cmd,
-    try_connect_once,
-    try_load_json_file,
+    apply_env_kinematics_defaults, coerce_value, drain_socket_once, format_geom2_fields,
+    lds_tuple_valid, mirror_json_atomic, parse_kv_entry, read_wall_sensor_sample,
+    recv_chunk_into, resolved_kin_paths, safe_send_close_cmd, try_connect_once, try_load_json_file,
 )
 from spin_solver import (
     _best_fit_transform_2d,
@@ -119,10 +109,11 @@ def _normalize_kinematics(raw: dict | None) -> dict:
     return out
 
 
-def load_kinematics(path: str = KINEMATICS_PATH) -> dict:
-    """Load persisted robot kinematics JSON, falling back to Botvac D3 defaults & NEATO_WHEEL_BASE."""
-    loaded = (try_load_json_file(c) for c in (path, MIRROR_KINEMATICS_PATH))
-    hit = next((d for d in loaded if d is not None), None)
+def load_kinematics(path: str = None) -> dict:
+    """Load persisted robot kinematics JSON, falling back to Botvac D3 defaults & env overrides."""
+    eff_path, eff_mirror = resolved_kin_paths(path, None)
+    cands = (eff_path, eff_mirror) if eff_mirror else (eff_path,)
+    hit = next((d for c in cands if (d := try_load_json_file(c)) is not None), None)
     if hit is not None:
         return _normalize_kinematics(hit)
     out = dict(DEFAULT_KINEMATICS)
@@ -130,20 +121,21 @@ def load_kinematics(path: str = KINEMATICS_PATH) -> dict:
     return out
 
 
-def save_kinematics(data: dict, path: str = KINEMATICS_PATH, mirror_path: str = MIRROR_KINEMATICS_PATH) -> dict:
-    """Persist normalized kinematics atomically to /data and mirror under /homeassistant/neato_nav2 if present."""
+def save_kinematics(data: dict, path: str = None, mirror_path: str = None) -> dict:
+    """Persist normalized kinematics atomically to active data dir and optional HA mirror."""
+    eff_path, eff_mirror = resolved_kin_paths(path, mirror_path)
     norm = _normalize_kinematics(data)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_p = f"{path}.tmp.{os.getpid()}"
+    os.makedirs(os.path.dirname(eff_path) or ".", exist_ok=True)
+    tmp_p = f"{eff_path}.tmp.{os.getpid()}"
     with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
         json.dump(norm, f, indent=2)
-    os.replace(tmp_p, path)
-    if mirror_path and os.path.isdir(os.path.dirname(mirror_path)):
-        mirror_json_atomic(mirror_path, norm)
+    os.replace(tmp_p, eff_path)
+    if eff_mirror and os.path.isdir(os.path.dirname(eff_mirror)):
+        mirror_json_atomic(eff_mirror, norm)
     return norm
 
 
-def reset_kinematics(path: str = KINEMATICS_PATH, mirror_path: str = MIRROR_KINEMATICS_PATH) -> dict:
+def reset_kinematics(path: str = None, mirror_path: str = None) -> dict:
     """Reset persisted kinematics back to factory/reference Botvac D3 defaults."""
     return save_kinematics(dict(DEFAULT_KINEMATICS), path=path, mirror_path=mirror_path)
 
@@ -158,15 +150,9 @@ def format_geom_command(k: dict) -> str:
     )
 
 
-def format_geom2_command(
-    k: dict,
-    max_lin: float = 0.24,
-    max_ang: float = 0.75,
-    lds_min_m: float = 0.16,
-    lds_max_m: float = 5.05,
-) -> str:
+def format_geom2_command(k: dict, max_lin: float = 0.24, max_ang: float = 0.75, lds_min_m: float = 0.16, lds_max_m: float = 5.05, cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None) -> str:
     """Build extended #GEOM2 key=value command for proto>=2 bridges."""
-    return format_geom2_fields(_normalize_kinematics(k), max_lin, max_ang, lds_min_m, lds_max_m)
+    return format_geom2_fields(_normalize_kinematics(k), max_lin, max_ang, lds_min_m, lds_max_m, cliff_mm=cliff_mm, clean_lin=clean_lin, edge_lin=edge_lin)
 
 
 def format_cpp_snippet(k: dict) -> str:

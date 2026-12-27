@@ -4,6 +4,7 @@
 
 from contextlib import nullcontext
 import math
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -67,9 +68,10 @@ def _send_explore_teardown_cmds(drv):
 class FrontierExplorer:
     """Autonomous single-pass frontier explorer driving NeatoDriver motion primitives."""
 
-    def __init__(self, driver, max_duration_s: float = 2400.0, min_battery_pct: float = 22.0):
+    def __init__(self, driver, max_duration_s: float = None, min_battery_pct: float = 22.0):
         self.driver = driver
-        self.max_duration_s = float(max_duration_s)
+        env_max = float(os.environ.get("NEATO_EXPLORE_MAX_S", "2400.0") or "2400.0")
+        self.max_duration_s = env_max if max_duration_s is None else float(max_duration_s)
         self.min_battery_pct = float(min_battery_pct)
         self._stop_ev = threading.Event()
         self._thread = None

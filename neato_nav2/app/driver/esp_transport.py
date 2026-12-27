@@ -43,10 +43,27 @@ def _parse_caps_reply(reply: str):
 
 
 class EspTransportMixin:
-    def ha_switch(self, turn_on: bool):
-        if not self.sup_token or not self.bridge_switch_entity:
+    def _esphome_http_switch(self, svc: str) -> None:
+        host = str(getattr(self, "robot_host", "") or "").strip()
+        if not host:
             return
+        import http.client
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(host, 80, timeout=2.0)
+            conn.request("POST", f"/switch/nav2_bridge/{svc}")
+            conn.getresponse().read()
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def ha_switch(self, turn_on: bool):
         svc = "turn_on" if turn_on else "turn_off"
+        if not self.sup_token or not self.bridge_switch_entity:
+            self._esphome_http_switch(svc)
+            return
         supervisor_request("POST", f"/core/api/services/switch/{svc}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
 
     def _probe_bridge_caps(self) -> dict:
@@ -70,6 +87,7 @@ class EspTransportMixin:
                 max_ang=float(getattr(self, "max_angular_vel", 0.75)),
                 lds_min_m=float(getattr(self, "lds_min_range_m", 0.16)),
                 lds_max_m=float(getattr(self, "lds_max_range_m", 5.05)),
+                cliff_mm=float(getattr(self, "cliff_sensor_mm", 80.0)),
             )
             if "#ACK GEOM2" in self._handshake_cmd(cmd2, wait_s=1.0, expect="#ACK GEOM2"):
                 return

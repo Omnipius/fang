@@ -286,9 +286,9 @@ class NeatoDriver(
 
     def _init_remap_builder(self):
         try:
-            map_res = max(0.01, min(0.05, float(os.environ.get("NEATO_MAP_RESOLUTION", "0.01"))))
+            map_res = max(0.01, min(0.05, float(os.environ.get("NEATO_MAP_RESOLUTION", "0.02"))))
         except ValueError:
-            map_res = 0.01
+            map_res = 0.02
         self._remap_2cm = Remap2cmBuilder(resolution=map_res) if (self.parallel_slam or self.mode == "mapping") else None
 
     def _init_localization_state(self):

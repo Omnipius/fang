@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from motion_metrics import (  # noqa: F401
     MotionQualityTracker,
     format_segment_log,
+    local_iso as _local_iso,
     summarize_run_motion,
     summarize_scan,
     utc_iso as _utc_iso,
@@ -24,8 +25,8 @@ class DiagnosticsStore:
     def __init__(self, base_dir: str = None):
         from web.paths import get_data_dir
         self.base_dir = base_dir or os.path.join(get_data_dir(), "diagnostics")
-        self.runs_dir = os.path.join(base_dir, "runs")
-        self.fault_path = os.path.join(base_dir, "last_fault.json")
+        self.runs_dir = os.path.join(self.base_dir, "runs")
+        self.fault_path = os.path.join(self.base_dir, "last_fault.json")
         self.lock = threading.Lock()
         os.makedirs(self.runs_dir, exist_ok=True)
 
@@ -64,6 +65,7 @@ class DiagnosticsStore:
             "code": fault_rec.get("code", "ERROR"),
             "message": fault_rec.get("message", "Robot entered error state"),
             "time": fault_rec.get("time", ""),
+            "local_time": fault_rec.get("local_time", ""),
             "version": fault_rec.get("version", ""),
             "zone": DiagnosticsStore._error_zone_label(ms),
             "step": f"{ms.get('wp_index', 0)}/{ms.get('wp_total', 0)}",
@@ -102,6 +104,7 @@ class DiagnosticsStore:
             "code": cls._str_or(fault_code, "FAULT"),
             "message": cls._str_or(message, "Unknown fault"),
             "time": _utc_iso(),
+            "local_time": _local_iso(),
             "version": cls._str_or(version),
             "acknowledged": False,
             "mission": cls._dict_or_empty(mission_info),
@@ -156,6 +159,7 @@ class DiagnosticsStore:
         run_id = re.sub(r"[^A-Za-z0-9_-]", "_", raw_id)
         rec = dict(run_rec)
         rec["run_id"] = run_id
+        rec.setdefault("local_time", _local_iso())
         path = os.path.join(self.runs_dir, f"{run_id}.json")
         with self.lock:
             self._write_json_atomic(path, rec)
@@ -168,7 +172,8 @@ class DiagnosticsStore:
                 d = json.load(f)
             return {
                 "run_id": d.get("run_id", fn[:-5]), "started_at": d.get("started_at"),
-                "ended_at": d.get("ended_at"), "version": d.get("version"),
+                "ended_at": d.get("ended_at"), "local_time": d.get("local_time"),
+                "version": d.get("version"),
                 "outcome": d.get("outcome"), "fault_code": d.get("fault_code"),
                 "message": d.get("message"), "zones": d.get("zones"),
                 "wp_done": d.get("wp_done"), "wp_total": d.get("wp_total"),

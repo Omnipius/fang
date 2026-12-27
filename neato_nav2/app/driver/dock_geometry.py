@@ -286,8 +286,8 @@ def estimate_rear_dock_angle(ranges: list) -> float:
     return round(rear_ang, 1) if 165.0 <= rear_ang <= 195.0 else 180.0
 
 
-def collect_dock_side_pts(ranges: list) -> list:
-    return list(filter(None, (dock_side_pt_for_deg(ranges, d) for d in range(230, 320))))
+def collect_dock_side_pts(ranges: list, degs=range(230, 320)) -> list:
+    return list(filter(None, (dock_side_pt_for_deg(ranges, d) for d in degs)))
 
 
 def _side_wall_fit_ok(m: float, b: float, inliers: list):
@@ -300,12 +300,18 @@ def _side_wall_inliers(pts: list, fit1) -> list:
     return list(filter(lambda p: abs(p[1] - (fit1[0] * p[0] + fit1[1])) <= 0.015, pts))
 
 
-def estimate_side_dock_wall(ranges: list):
-    pts = collect_dock_side_pts(ranges)
+def _fit_one_side_dock_wall(pts: list):
     fit1 = ols_y_of_x(pts) if len(pts) >= 12 else None
     inliers = _side_wall_inliers(pts, fit1) if fit1 is not None else []
     fit2 = ols_y_of_x(inliers) if len(inliers) >= 10 else None
     return None if fit2 is None else _side_wall_fit_ok(fit2[0], fit2[1], inliers)
+
+
+def estimate_side_dock_wall(ranges: list):
+    right_fit = _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(230, 320)))
+    if right_fit is not None:
+        return right_fit
+    return _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(40, 130)))
 
 
 def measure_dock_from_scan(

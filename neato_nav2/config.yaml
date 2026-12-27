@@ -19,9 +19,9 @@ services:
 map:
   - homeassistant_config:rw
 options:
-  robot_host: "192.168.1.100"
+  robot_host: "neato-vacuum.local"
   robot_port: 9100
-  bridge_switch_entity: "switch.neato_vacuum_nav2_bridge"
+  bridge_switch_entity: ""
   robot_name: "Neato Nav2"
   mqtt_prefix: "neato_nav2"
   wheel_base_m: 0.255
@@ -33,8 +33,8 @@ options:
   dock_staging_x: 0.48
   dock_staging_y: 0.0
   dock_staging_yaw: 0.0
-  battery_profile: "neato_d3_liion_degraded"
-  battery_empty_raw_pct: 40.0
+  battery_profile: "liion_standard"
+  battery_empty_raw_pct: 10.0
   battery_full_raw_pct: 100.0
   battery_charge_done_ma: 300.0
   suction_preset: "normal"

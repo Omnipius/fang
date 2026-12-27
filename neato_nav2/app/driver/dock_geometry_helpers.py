@@ -80,7 +80,7 @@ def dock_side_pt_for_deg(ranges: list, d: int):
     if not (0.16 <= r <= 0.85):
         return None
     px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
-    return (px, py) if (-0.65 <= py <= -0.15 and -0.45 <= px <= 0.45) else None
+    return (px, py) if (0.15 <= abs(py) <= 0.65 and -0.45 <= px <= 0.45) else None
 
 
 def rear_dock_pt_for_deg(ranges: list, d: int):

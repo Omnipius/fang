@@ -197,7 +197,8 @@ class DockControllerMixin:
     @staticmethod
     def _side_wall_err(m: dict, use_side_wall: bool, eff_target: float):
         if use_side_wall and m.get("d_wall") is not None and 0.16 <= float(m["d_wall"]) <= 1.00:
-            return float(m["d_wall"]) - eff_target
+            err = float(m["d_wall"]) - eff_target
+            return -err if m.get("wall_side") == "left" else err
         return None
 
     @staticmethod

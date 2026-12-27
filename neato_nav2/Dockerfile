@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pil \
     python3-scipy \
     jq \
+    tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -24,5 +25,9 @@ COPY app /app
 COPY maps /app/maps
 COPY run.sh /run.sh
 RUN chmod +x /run.sh /app/*.py
+
+EXPOSE 8099
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/api/state', timeout=3)" || exit 1
 
 ENTRYPOINT ["/run.sh"]

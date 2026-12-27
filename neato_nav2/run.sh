@@ -64,7 +64,7 @@ done
 
 if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     OPTIONS_FILE="${NEATO_DATA_DIR}/options.json"
-    export NEATO_HOST="$(jq -r '.robot_host // "192.168.1.100"' "${OPTIONS_FILE}")"
+    export NEATO_HOST="$(jq -r '.robot_host // "neato-vacuum.local"' "${OPTIONS_FILE}")"
     export NEATO_PORT="$(jq -r '.robot_port // 9100' "${OPTIONS_FILE}")"
     export NEATO_BRIDGE_SWITCH="$(jq -r '.bridge_switch_entity // ""' "${OPTIONS_FILE}")"
     export NEATO_ROBOT_NAME="$(jq -r '.robot_name // "Neato Nav2"' "${OPTIONS_FILE}")"
@@ -78,8 +78,8 @@ if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     export NEATO_DOCK_STAGING_X="$(jq -r '.dock_staging_x // 0.48' "${OPTIONS_FILE}")"
     export NEATO_DOCK_STAGING_Y="$(jq -r '.dock_staging_y // 0.0' "${OPTIONS_FILE}")"
     export NEATO_DOCK_STAGING_YAW="$(jq -r '.dock_staging_yaw // 0.0' "${OPTIONS_FILE}")"
-    export NEATO_BATT_PROFILE="$(jq -r '.battery_profile // "neato_d3_liion_degraded"' "${OPTIONS_FILE}")"
-    export NEATO_BATT_EMPTY_RAW_PCT="$(jq -r '.battery_empty_raw_pct // 40.0' "${OPTIONS_FILE}")"
+    export NEATO_BATT_PROFILE="$(jq -r '.battery_profile // "liion_standard"' "${OPTIONS_FILE}")"
+    export NEATO_BATT_EMPTY_RAW_PCT="$(jq -r '.battery_empty_raw_pct // 10.0' "${OPTIONS_FILE}")"
     export NEATO_BATT_FULL_RAW_PCT="$(jq -r '.battery_full_raw_pct // 100.0' "${OPTIONS_FILE}")"
     export NEATO_BATT_CHARGE_DONE_MA="$(jq -r '.battery_charge_done_ma // 300.0' "${OPTIONS_FILE}")"
     export NEATO_SUCTION_PRESET="$(jq -r '.suction_preset // "normal"' "${OPTIONS_FILE}")"
