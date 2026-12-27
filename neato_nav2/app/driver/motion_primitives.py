@@ -187,8 +187,8 @@ class MotionPrimitivesMixin:
         stop_on_ir_falloff: bool = False, stop_on_obstacle: bool = False,
     ) -> dict:
         """Execute an explicit linear move (m) with optional right-IR corner-falloff stop."""
-        if not self._ready_for_motion():
-            return {"success": False, "message": "Engage robot first"}
+        if (reason := self._motion_abort_reason()):
+            return {"success": False, "message": reason}
         self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
         try:
@@ -211,6 +211,11 @@ class MotionPrimitivesMixin:
         raw_back = (corner_r + 0.008) - (d_front_x + front_gap)
         return 0.0 if raw_back <= 0.0 else max(0.035, min(0.088, raw_back))
 
+    def _motion_abort_reason(self) -> str:
+        if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
+            return "Motion primitives not supported on ros2_cmd_vel backend"
+        return "" if self._ready_for_motion() else "Engage robot first"
+
     def _ready_for_motion(self) -> bool:
         return bool(self.engaged and self.auto_mode and self.sock)
 
@@ -225,8 +230,8 @@ class MotionPrimitivesMixin:
 
     def execute_corner_creep(self, target_gap_m: float = 0.012, max_creep_m: float = 0.095) -> dict:
         """Creep smoothly into an inside corner until front bumper sits ~12mm from the physical end wall."""
-        if not self._ready_for_motion():
-            return {"success": False, "crept_m": 0.0, "recommended_back_m": 0.065, "message": "Engage robot first"}
+        if (reason := self._motion_abort_reason()):
+            return {"success": False, "crept_m": 0.0, "recommended_back_m": 0.065, "message": reason}
         self.goal_cancel_ev.clear()
         self._in_corner_maneuver = True
         try:

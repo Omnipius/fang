@@ -211,18 +211,21 @@ function toggleMapLayers() {
   refreshMapImg(buildMapUrl('t=' + Date.now()));
 }
 
-function loadBufferedImg(url, seqRef, onReady) {
+function loadBufferedImg(url, seqRef, onReady, onErr) {
   const img = new Image();
   img.onload = () => {
     if (!seqRef.ok()) return;
     onReady(img);
     draw();
   };
+  img.onerror = () => {
+    if (seqRef.ok() && onErr) onErr();
+  };
   img.src = url;
 }
 function refreshMapImg(url) {
   const mySeq = ++mapLoadSeq;
-  loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => { mapImg = img; });
+  loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => { mapImg = img; }, () => setFoot('Map image failed to load; retrying on next refresh.'));
 }
 function refreshCleanedImg(url) {
   const mySeq = ++cleanedLoadSeq;
@@ -442,8 +445,8 @@ function syncCleanButtons(f) {
   const blocked = f.active || f.stopping || f.inMap || f.unmapped || f.docking;
   setBtnDisabled('btn_clean_sel', blocked || !selectedRooms.size);
   setBtnDisabled('btn_clean_all', blocked || !f.zoneCount);
-  setBtnDisabled('btn_preview', f.unmapped || f.inMap);
-  setBtnDisabled('btn_sim', f.unmapped || f.inMap);
+  setBtnDisabled('btn_preview', blocked);
+  setBtnDisabled('btn_sim', blocked);
   setBtnDisabled('btn_quiet_remap', f.unmapped || f.mapBlocked);
   setBtnDisabled('btn_map_home', f.mapBlocked);
   setBtnDisabled('btn_onboard_map', f.mapBlocked);
@@ -652,8 +655,17 @@ async function loadFloors() {
     handleLoadFloorsError(e);
   }
 }
+function syncFloorSelectVal() {
+  const sel = document.getElementById('floor_select');
+  if (sel && activeFloorId) sel.value = activeFloorId;
+}
+function setFloorSelectDisabled(disabled) {
+  const sel = document.getElementById('floor_select');
+  if (sel) sel.disabled = !!disabled;
+}
 function resetFloorUiState() {
   pollEpoch++;
+  mapLoadSeq++; cleanedLoadSeq++;
   accumulatedPath = [];
   lastRunId = -1; lastPathRev = -1;
   preview = null; simPath = null; manualPreview = false; selectedRooms.clear();
@@ -661,7 +673,7 @@ function resetFloorUiState() {
   polyPts = []; hoverWorld = null; dragVertexIdx = -1;
   if (mode !== 'select') setMode('select');
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
-  lastCleanedVer = -1; cleanedImg = new Image();
+  lastCleanedVer = -1; mapImg = new Image(); cleanedImg = new Image();
   clearPreviewStats();
 }
 async function applyActivatedFloor(floorId, res) {
@@ -672,6 +684,7 @@ async function applyActivatedFloor(floorId, res) {
   lastActiveFloor = String(res.active_floor || floorId);
   activeFloorId = lastActiveFloor;
   floorReloadDirty = false;
+  syncFloorSelectVal();
   syncFloorDeleteButton();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
 }
@@ -679,19 +692,28 @@ function reportFloorSwitchErr(msg) {
   setFoot(msg);
   showToast(msg);
 }
+async function reloadActivatedFloor(floorId, res) {
+  try {
+    await applyActivatedFloor(floorId, res || {});
+  } catch (e) {
+    reportFloorSwitchErr(`Switched to ${floorId}, but reloading map/zones failed: ${e.message || e}. Retrying.`);
+  }
+}
 async function switchFloor(floorId) {
-  if (!floorId || floorSwitchInFlight) return;
+  if (!floorId || floorSwitchInFlight) { syncFloorSelectVal(); return; }
   closeMenus();
   floorSwitchInFlight = true;
+  setFloorSelectDisabled(true);
   try {
     const res = await apiRequest(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
     if (res?.success === false) { reportFloorSwitchErr(res.message || 'Floor switch failed.'); await loadFloors(); return; }
-    await applyActivatedFloor(floorId, res || {});
+    await reloadActivatedFloor(floorId, res);
   } catch (e) {
     reportFloorSwitchErr(`Floor switch failed: ${e.message || e}`);
     await loadFloors();
   } finally {
     floorSwitchInFlight = false;
+    setFloorSelectDisabled(false);
     void poll();
   }
 }
@@ -866,13 +888,21 @@ async function ensureStartupLoaded() {
   }
   if (!floorsLoaded) await loadFloors();
 }
-async function fetchMissionState() {
+async function commitMergedState(nextSt, ep) {
+  if (!mergeMissionPath(nextSt.mission || {})) return nextSt;
+  const fullSt = await apiRequest('api/state?since_path_idx=0', null, 'GET');
+  if (ep !== pollEpoch) return null;
+  mergeMissionPath(fullSt.mission || {});
+  return fullSt;
+}
+async function fetchMissionState(ep) {
   const qs = accumulatedPath.length > 0 ? `?since_path_idx=${accumulatedPath.length}` : '';
-  st = await apiRequest('api/state' + qs, null, 'GET');
-  if (mergeMissionPath(st.mission || {})) {
-    st = await apiRequest('api/state?since_path_idx=0', null, 'GET');
-    mergeMissionPath(st.mission || {});
-  }
+  const nextSt = await apiRequest('api/state' + qs, null, 'GET');
+  if (ep !== pollEpoch) return false;
+  const finalSt = await commitMergedState(nextSt, ep);
+  if (!finalSt) return false;
+  st = finalSt;
+  return true;
 }
 async function syncZonesVersionFromPoll() {
   const zver = Number(st.zones_version ?? -1);
@@ -882,14 +912,17 @@ async function syncZonesVersionFromPoll() {
 async function syncActiveFloorFromPoll() {
   const afl = String(st.active_floor || '');
   const needReload = !!afl && ((lastActiveFloor && afl !== lastActiveFloor) || floorReloadDirty);
+  let newEpoch = null;
   if (needReload) {
     resetFloorUiState();
+    newEpoch = pollEpoch;
     floorReloadDirty = true;
     await loadFloors(); await loadMeta(); await refreshZones();
     floorReloadDirty = false;
     refreshMapImg(buildMapUrl('t=' + Date.now()));
   }
   if (afl) lastActiveFloor = afl;
+  return newEpoch;
 }
 function applyPolledUiState(m, s) {
   if (m.state === 'running') { manualPreview = false; simPath = null; }
@@ -906,8 +939,9 @@ function startupDataReady() {
 }
 async function applySyncedState(ep) {
   await syncZonesVersionFromPoll();
-  await syncActiveFloorFromPoll();
-  if (ep !== pollEpoch) return;
+  const newEp = await syncActiveFloorFromPoll();
+  const expectedEp = newEp !== null ? newEp : ep;
+  if (expectedEp !== pollEpoch) return;
   const m = st.mission || {}, s = st.status || {};
   const envVer = Number(s.live_env_version || 0);
   await syncMapFromPoll(envVer, Date.now());
@@ -918,8 +952,7 @@ async function applySyncedState(ep) {
 async function fetchAndApplyState() {
   if (!startupDataReady()) await ensureStartupLoaded();
   const ep = pollEpoch;
-  await fetchMissionState();
-  if (ep !== pollEpoch) return;
+  if (!(await fetchMissionState(ep))) return;
   if (startupLoadError) setApiBanner(startupLoadError);
   await applySyncedState(ep);
 }
@@ -1219,7 +1252,7 @@ async function finishDivider() {
     if (!r || r.success === false) return;
     setMode('select');
     clearPreviewStats();
-    await refreshZones();
+    await refreshZonesSafe();
   });
 }
 async function saveDrawnZone() {
@@ -2055,8 +2088,7 @@ function handlePointerUp(ev) {
 }
 
 function openCalib() {
-  const closed = closeMenus();
-  if (closed) document.getElementById('menu_robot')?.querySelector?.('summary')?.focus?.();
+  closeMenus();
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
   else if (dlg) dlg.style.display = 'block';
@@ -2070,7 +2102,9 @@ function closeCalib() {
 }
 function toggleCpp() {
   const el = document.getElementById('calib_cpp');
-  el.style.display = el.style.display === 'none' ? 'block' : 'none';
+  const open = el.style.display === 'none';
+  el.style.display = open ? 'block' : 'none';
+  document.getElementById('btn_calib_cpp')?.setAttribute('aria-expanded', String(open));
 }
 function formatCalibStatus(c) {
   if (c.error) return [`ERROR: ${c.error}`, 'var(--calib-err)'];
@@ -2188,19 +2222,29 @@ function dismissMenuOutside(id, target) {
   const el = document.getElementById(id);
   if (el?.open && typeof el.contains === 'function' && !el.contains(target)) el.open = false;
 }
-function menuShouldFlipLeft(rect, menuW) {
-  if (!rect || rect.right >= menuW + 8) return false;
+function clampMenuOffset(rect, menuW, winW) {
+  if (!winW) return rect.right < menuW + 8 ? 0 : null;
+  const maxLeft = Math.max(8, winW - menuW - 8);
+  const absLeft = Math.max(8, Math.min(maxLeft, rect.right - menuW));
+  return Math.round(absLeft - rect.left);
+}
+function applyMenuOffset(body, rect) {
+  const menuW = Math.max(168, body.getBoundingClientRect?.().width || 0);
   const winW = typeof window !== 'undefined' ? Number(window.innerWidth || 0) : 0;
-  return !winW || (winW - rect.left) >= rect.right;
+  const dx = clampMenuOffset(rect, menuW, winW);
+  body.style.left = dx !== null ? `${dx}px` : '';
+  body.style.right = dx !== null ? 'auto' : '';
 }
 function alignMenuBody(el) {
   const body = el.querySelector?.('.menu-body');
-  if (!body?.style) return;
-  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-  const menuW = Math.max(168, body.getBoundingClientRect?.().width || 0);
-  const flipLeft = menuShouldFlipLeft(rect, menuW);
-  body.style.left = flipLeft ? '0' : '';
-  body.style.right = flipLeft ? 'auto' : '';
+  const rect = body?.style && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (rect) applyMenuOffset(body, rect);
+}
+function realignOpenMenus() {
+  ['menu_mapping', 'menu_robot'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el?.open) alignMenuBody(el);
+  });
 }
 function bindMenuDismiss() {
   ['menu_mapping', 'menu_robot'].forEach((id) => {
@@ -2299,6 +2343,7 @@ function handleKeydown(ev) {
 }
 
 mapWrap.addEventListener('wheel', (ev) => {
+  if (!ev.deltaY || Math.abs(ev.deltaX || 0) > Math.abs(ev.deltaY)) return;
   ev.preventDefault();
   setZoom(zoomFactor + (ev.deltaY < 0 ? 0.25 : -0.25), ev.clientX, ev.clientY, false);
 }, { passive: false });
@@ -2337,6 +2382,7 @@ window.addEventListener('resize', () => {
   const onlyHeightShift = zoomFactor > 1.01 && Math.abs(nw - lastWinW) < 2;
   lastWinW = nw;
   if (!onlyHeightShift) recomputeZoomLayout(true);
+  realignOpenMenus();
 });
 cv.addEventListener('pointerdown', handlePointerDown);
 cv.addEventListener('pointermove', handlePointerMove);

@@ -57,15 +57,28 @@ def corner_or_single_dict(lf: bool, rf: bool, ls: bool, rs: bool):
     return None
 
 
-def _rside_y(profile: str, mask: int) -> float:
-    return -0.22 if (profile == "edge" and mask == 8) else -0.18
+def _rside_y(profile: str, mask: int, d_half_w: float = 0.168) -> float:
+    return -round(d_half_w + 0.052, 3) if (profile == "edge" and mask == 8) else -round(d_half_w + 0.012, 3)
 
 
-def side_bumper_pts(mask: int, profile: str) -> list:
-    pts = [(0.08, 0.18)] if (mask & 1) else []
+def side_bumper_pts(mask: int, profile: str, d_front_x: float = 0.162, d_half_w: float = 0.168) -> list:
+    sx, sy = round(d_front_x * 0.50, 3), round(d_half_w + 0.012, 3)
+    pts = [(sx, sy)] if (mask & 1) else []
     if mask & 8:
-        pts.append((0.08, _rside_y(profile, mask)))
-    return pts or [(0.18, 0.0)]
+        pts.append((sx, _rside_y(profile, mask, d_half_w)))
+    return pts or [(round(d_front_x + 0.018, 3), 0.0)]
+
+
+def dshape_bumper_pts(fb: dict, d_front_x: float, d_half_w: float) -> list | None:
+    s = fb["side_sign"]
+    fx, hw = float(d_front_x), float(d_half_w)
+    pts_map = {
+        "outer_corner": [(round(fx - 0.007, 3), round(s * (hw - 0.013), 3))],
+        "single_front": [(round(fx + 0.013, 3), round(s * (hw - 0.043), 3))],
+        "lead_lag_front": [(round(fx + 0.018, 3), round(s * (0.03 + (hw - 0.058) * fb["diff_ratio"]), 3))],
+        "center_frontal": [(round(fx + 0.018, 3), round(-0.42 * hw, 3)), (round(fx + 0.018, 3), 0.0), (round(fx + 0.018, 3), round(0.42 * hw, 3))],
+    }
+    return pts_map.get(fb["kind"])
 
 
 def maybe_append_confirmed(confirmed_list: list, now: float, mx: float, my: float) -> None:

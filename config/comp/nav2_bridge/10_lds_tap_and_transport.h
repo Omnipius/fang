@@ -122,6 +122,7 @@ inline bool estimate_lds_wall_axis_rad(
   int pairs = 0;
   for (int deg = 0; deg <= 352; deg += 2) {
     int deg2 = deg + 6;
+    if (is_pillar_blind_deg(deg) || is_pillar_blind_deg(deg + 3) || is_pillar_blind_deg(deg2)) continue;
     uint16_t r1 = dist_mm[deg];
     uint16_t rm = dist_mm[deg + 3];
     uint16_t r2 = dist_mm[deg2];

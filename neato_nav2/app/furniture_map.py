@@ -336,14 +336,23 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
 
 
 def _ha_mirror_matches(map_pgm: str, ha_dir: str) -> bool:
-    from web.paths import active_paths, get_ha_mirror_dir
-    base = get_ha_mirror_dir()
-    if not (ha_dir and base and os.path.isdir(base)):
+    from web.paths import active_paths, ha_mirror_root_available
+    ok_root, _base = ha_mirror_root_available()
+    if not (ha_dir and ok_root):
         return False
     if os.path.abspath(map_pgm) != os.path.abspath(active_paths()["map_pgm"]):
         return False
     os.makedirs(ha_dir, exist_ok=True)
     return True
+
+
+def _sync_mirror_hash_after_commit(changed_any: bool, map_pgm: str) -> None:
+    if not changed_any:
+        return
+    from web.paths import ha_floor_mirror_dir, write_mirror_hash
+    ha_dir = ha_floor_mirror_dir()
+    if _ha_mirror_matches(map_pgm, ha_dir):
+        write_mirror_hash(os.path.dirname(map_pgm), ha_dir)
 
 
 def _ha_mirror_targets(map_pgm: str, has_lidar: bool) -> list:
@@ -410,4 +419,5 @@ def commit_furniture_updates_to_static(
     expected_shape = (int(smap["h"]), int(smap["w"]))
     targets = _commit_target_paths(map_pgm, display_pgm, lidar_pgm=lidar_pgm)
     changed_any = any([_commit_single_target(path, map_pgm, expected_shape, shifted) for path in targets])
+    _sync_mirror_hash_after_commit(changed_any, map_pgm)
     return {"committed": changed_any, "shifted": len(shifted), "removed": 0, "added_clusters": 0, "cleared_alcove_cells": 0}

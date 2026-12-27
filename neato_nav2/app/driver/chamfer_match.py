@@ -27,12 +27,22 @@ class ChamferMatchMixin:
     def _pts_pair_arrays(pts: list):
         return np.asarray([p[0] for p in pts], dtype=np.float32), np.asarray([p[1] for p in pts], dtype=np.float32)
 
+    @staticmethod
+    def _chamfer_ray_ok(r: float, deg: int, min_range: float, max_range: float, blind_sectors) -> bool:
+        if not (min_range <= r <= max_range):
+            return False
+        if blind_sectors is None:
+            return True
+        from kinematics_calibrator_helpers import angle_in_blind_sectors
+        return not angle_in_blind_sectors(deg, blind_sectors)
+
     @classmethod
     def _extract_chamfer_pts(
         cls, ranges: list, step: int = 3, laser_x: float = -0.0929, laser_y: float = -0.0007,
         vx: float = 0.0, vth: float = 0.0, lds_hz: float = 5.0, lds_is_cw: bool = False,
+        min_range: float = 0.16, max_range: float = 5.05, blind_sectors=None,
     ):
-        pts = [cls._deskew_ray_xy(ranges[d], d, laser_x, laser_y, vx, vth, lds_hz, lds_is_cw) for d in range(0, 360, step) if 0.20 <= ranges[d] <= 4.80]
+        pts = [cls._deskew_ray_xy(ranges[d], d, laser_x, laser_y, vx, vth, lds_hz, lds_is_cw) for d in range(0, 360, step) if cls._chamfer_ray_ok(ranges[d], d, min_range, max_range, blind_sectors)]
         return None if len(pts) < 30 else cls._pts_pair_arrays(pts)
 
     @staticmethod
@@ -357,10 +367,10 @@ class ChamferMatchMixin:
     def _match_scan_chamfer(
         cls, smap: dict, ranges: list, cur_x: float, cur_y: float, cur_yaw: float,
         force_global: bool = False, laser_x: float = -0.0929, laser_y: float = -0.0007,
-        aux: dict = None,
+        aux: dict = None, min_range: float = 0.16, max_range: float = 5.05, blind_sectors=None,
     ) -> dict:
         """Vectorized NumPy Chamfer scan matcher (wide or full-map global) against the static map distance field."""
-        pts = cls._extract_chamfer_pts(ranges, step=3, laser_x=laser_x, laser_y=laser_y)
+        pts = cls._extract_chamfer_pts(ranges, step=3, laser_x=laser_x, laser_y=laser_y, min_range=min_range, max_range=max_range, blind_sectors=blind_sectors)
         if pts is None:
             return {"ok": False, "reason": "insufficient_scan"}
         rel_x, rel_y = pts

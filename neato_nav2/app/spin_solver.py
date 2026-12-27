@@ -271,20 +271,26 @@ def analyze_rear_wall(scan_pts) -> dict:
     }
 
 
+def _encoder_turn_sign(steps) -> float:
+    d_enc = (float(steps[1]["right_mm"]) - float(steps[0]["right_mm"])) - (float(steps[1]["left_mm"]) - float(steps[0]["left_mm"]))
+    return 1.0 if d_enc >= 0.0 else -1.0
+
+
 def _detect_spin_direction(steps) -> bool:
+    enc_sign = _encoder_turn_sign(steps)
     s0_raw = _scan_to_xy(steps[0]["scan"], flip_y=False)
     s1_raw = _scan_to_xy(steps[1]["scan"], flip_y=False)
     th_pos, _, rms_pos, inl_pos = _icp_2d(s1_raw, s0_raw, init_theta=math.radians(30.0))
     th_neg, _, rms_neg, inl_neg = _icp_2d(s1_raw, s0_raw, init_theta=math.radians(-30.0))
     dtheta_raw = th_pos if (inl_pos > inl_neg or (inl_pos == inl_neg and rms_pos < rms_neg)) else th_neg
-    return bool(dtheta_raw < 0.0)
+    return bool(dtheta_raw * enc_sign < 0.0)
 
 
-def _align_spin_scans(scans):
+def _align_spin_scans(scans, enc_sign: float = 1.0):
     thetas = [0.0]
     ts = [np.zeros(2, dtype=np.float64)]
     for k in range(1, len(scans)):
-        dth, dt, _, _ = _icp_2d(scans[k], scans[k - 1], init_theta=math.radians(30.0))
+        dth, dt, _, _ = _icp_2d(scans[k], scans[k - 1], init_theta=math.radians(30.0 * enc_sign))
         R_prev = _rot2d(thetas[-1])
         thetas.append(thetas[-1] + dth)
         ts.append(ts[-1] + R_prev @ dt)
@@ -392,16 +398,19 @@ def solve_spin_kinematics(
     turret_to_front_mm: float = 245.4,
     turret_to_rear_mm: float = 90.7,
     d_half_w_mm: float = 168.0,
+    lds_is_cw: bool = False,
 ) -> dict:
     """Solve wheelbase and turret-to-axle offsets from a multi-step in-place spin scan set."""
     _validate_spin_steps(steps)
-    lds_is_cw = _detect_spin_direction(steps)
-    scans = [_scan_to_xy(s["scan"], flip_y=lds_is_cw) for s in steps]
+    if _detect_spin_direction(steps):
+        raise ValueError("CW-indexed LiDAR angles detected; normalize scan angles to CCW before calibrating")
+    enc_sign = _encoder_turn_sign(steps)
+    scans = [_scan_to_xy(s["scan"], flip_y=False) for s in steps]
     left_mm = np.array([s["left_mm"] for s in steps], dtype=np.float64)
     right_mm = np.array([s["right_mm"] for s in steps], dtype=np.float64)
-    init_thetas, init_ts = _align_spin_scans(scans)
+    init_thetas, init_ts = _align_spin_scans(scans, enc_sign=enc_sign)
     thetas, ts, scan_rms = _refine_spin_poses(scans, init_thetas, init_ts)
     ts_corr = _integrate_axle_odometry(left_mm, right_mm, thetas, ts)
     wb_total, wb_median, wb_std, total_dtheta = _estimate_wheelbase(left_mm, right_mm, thetas)
     lx4, ly4, rms4, max4 = _solve_laser_offsets(thetas, ts_corr)
-    return _build_spin_summary(steps, lds_is_cw, total_dtheta, wb_median, wb_std, wb_total, lx4, ly4, rms4, max4, scan_rms, turret_to_front_mm, turret_to_rear_mm, d_half_w_mm)
+    return _build_spin_summary(steps, bool(lds_is_cw), total_dtheta, wb_median, wb_std, wb_total, lx4, ly4, rms4, max4, scan_rms, turret_to_front_mm, turret_to_rear_mm, d_half_w_mm)

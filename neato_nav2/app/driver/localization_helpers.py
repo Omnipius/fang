@@ -38,8 +38,8 @@ def tier1_gains(is_clean: bool, best_err: float, best_inlier: float) -> tuple:
     return (0.80, 0.08, 0.90, 8.0) if (best_err < 0.055 and best_inlier >= 0.45) else (0.65, 0.06, 0.80, 7.0)
 
 
-def chamfer_deskew_kwargs(vx: float, vth: float, lds_hz: float, kin: dict) -> dict:
-    return {"vx": vx, "vth": vth, "lds_hz": lds_hz, "lds_is_cw": bool(kin.get("lds_is_cw", False))}
+def chamfer_deskew_kwargs(vx: float, vth: float, lds_hz: float, kin: dict, min_range: float = 0.16, max_range: float = 5.05) -> dict:
+    return {"vx": vx, "vth": vth, "lds_hz": lds_hz, "lds_is_cw": bool(kin.get("lds_is_cw", False)), "min_range": float(min_range), "max_range": float(max_range), "blind_sectors": kin.get("blind_sectors_deg")}
 
 
 def guard_scan_too_fast(abs_vth: float, live_vth: float, valid: int) -> bool:
@@ -243,13 +243,14 @@ def _ir_aux_valid(side: int, ir_mm: float, ir_dropped: bool) -> bool:
     return side != 0 and 0.0 < ir_mm < 140.0 and not ir_dropped
 
 
-def build_chamfer_aux_dict(nav_smap, ir_mm: float, ir_dropped: bool, bmask: int, pts_fn, d_half_w: float = 0.168, wall_sensor: str = "right"):
+def build_chamfer_aux_dict(nav_smap, ir_mm: float, ir_dropped: bool, bmask: int, pts_fn, d_half_w: float = 0.168, wall_sensor: str = "right", wall_zero_mm: float = 0.0):
     if nav_smap is None:
         return None
     ax, ay, aw = [], [], []
     side = _ir_side_sign(wall_sensor)
-    if _ir_aux_valid(side, ir_mm, ir_dropped):
-        ax.append(0.0); ay.append(side * (float(d_half_w) + ir_mm / 1000.0)); aw.append(0.08)
+    ir_gap = (ir_mm - float(wall_zero_mm)) if ir_mm >= 0.0 else -1.0
+    if _ir_aux_valid(side, ir_gap, ir_dropped):
+        ax.append(0.0); ay.append(side * (float(d_half_w) + ir_gap / 1000.0)); aw.append(0.08)
     _append_bmask_aux(ax, ay, aw, bmask, pts_fn)
     return {"x": ax, "y": ay, "w": aw, "smap": nav_smap} if ax else None
 

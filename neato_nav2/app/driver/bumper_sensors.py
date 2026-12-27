@@ -85,23 +85,19 @@ class BumperSensorsMixin:
             return hit
         return self._classify_both_front(ls, rs, lead_bit, eff_diff) if (mask & 2) else self._side_or_other_bumper(mask)
 
-    def _side_bumper_local_points(self, mask: int) -> list:
-        return side_bumper_pts(mask, self.motion_profile)
+    def _side_bumper_local_points(self, mask: int, d_front_x: float = 0.162, d_half_w: float = 0.168) -> list:
+        return side_bumper_pts(mask, self.motion_profile, d_front_x=d_front_x, d_half_w=d_half_w)
 
     def _bumper_local_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
         """Return robot-frame bumper contact points (lx, ly) for active bitmask."""
+        from driver.bumper_sensors_helpers import dshape_bumper_pts
         fb = self._classify_front_bumper_differential(mask, lead_bit=lead_bit, diff_ms=diff_ms)
-        kin = getattr(self, "kinematics", None)
+        kin = getattr(self, "kinematics", None) or {}
         if normalize_chassis_shape(kin) == "round":
             r = chassis_radius_m(kin)
             return self._round_bumper_local_points(fb, r, mask)
-        fixed = {
-            "outer_corner": [(0.155, fb["side_sign"] * 0.155)],
-            "single_front": [(0.175, fb["side_sign"] * 0.125)],
-            "lead_lag_front": [(0.180, fb["side_sign"] * round(0.03 + 0.11 * fb["diff_ratio"], 3))],
-            "center_frontal": [(0.18, -0.07), (0.18, 0.0), (0.18, 0.07)],
-        }
-        return fixed.get(fb["kind"]) or self._side_bumper_local_points(mask)
+        fx, hw = float(kin.get("d_front_x", 0.162)), float(kin.get("d_half_w", 0.168))
+        return dshape_bumper_pts(fb, fx, hw) or self._side_bumper_local_points(mask, fx, hw)
 
     def _round_bumper_local_points(self, fb: dict, r: float, mask: int) -> list:
         diag = round(r * 0.7071, 3)
@@ -111,7 +107,7 @@ class BumperSensorsMixin:
             "lead_lag_front": [(round(r * 0.96, 3), fb["side_sign"] * round(r * (0.15 + 0.45 * fb["diff_ratio"]), 3))],
             "center_frontal": [(round(r, 3), round(-0.35 * r, 3)), (round(r, 3), 0.0), (round(r, 3), round(0.35 * r, 3))],
         }
-        return fixed.get(fb["kind"]) or self._side_bumper_local_points(mask)
+        return fixed.get(fb["kind"]) or self._side_bumper_local_points(mask, r, r)
 
     def _bumper_contact_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
         """Compute map-frame bumper contact points for bitmask at current pose."""

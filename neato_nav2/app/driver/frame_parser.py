@@ -148,6 +148,18 @@ class FrameParserMixin(FrameEventsMixin):
         ranges[deg] = dist_mm / 1000.0
         return 1
 
+    @staticmethod
+    def _mask_blind_sectors(ranges: list, blind_sectors, valid: int) -> int:
+        if blind_sectors is None:
+            return valid
+        from kinematics_calibrator_helpers import angle_in_blind_sectors
+        masked = 0
+        for d in range(360):
+            if math.isfinite(ranges[d]) and angle_in_blind_sectors(d, blind_sectors):
+                ranges[d] = float("inf")
+                masked += 1
+        return max(0, valid - masked)
+
     @classmethod
     def _parse_scan_ranges(cls, pts_str: str, min_mm: int = 160, max_mm: int = 5050) -> tuple:
         ranges = [float("inf")] * 360
@@ -325,6 +337,11 @@ class FrameParserMixin(FrameEventsMixin):
         if not (getattr(self, "init_pose_sent", False) or getattr(self, "_init_pose_sent", False)):
             self._update_amcl_from_tf()
 
+    def _parse_and_mask_scan(self, pts_str: str, r_min: float, r_max: float) -> tuple:
+        raw_ranges, valid = self._parse_scan_ranges(pts_str, min_mm=int(round(r_min * 1000.0)), max_mm=int(round(r_max * 1000.0)))
+        blind = (getattr(self, "kinematics", None) or {}).get("blind_sectors_deg")
+        return raw_ranges, self._mask_blind_sectors(raw_ranges, blind, valid)
+
     def _dispatch_scan_frame(self, frame: str):
         if getattr(self, "_engage_handshake_active", False) or "|" not in frame:
             return
@@ -333,7 +350,7 @@ class FrameParserMixin(FrameEventsMixin):
         scan_odom, (scan_pitch, scan_roll) = self._scan_hdr_odom(hp), self._scan_hdr_tilt(hp)
         now_m = time.monotonic()
         r_min, r_max = self._lds_range_bounds_m()
-        raw_ranges, valid = self._parse_scan_ranges(pts_str, min_mm=int(round(r_min * 1000.0)), max_mm=int(round(r_max * 1000.0)))
+        raw_ranges, valid = self._parse_and_mask_scan(pts_str, r_min, r_max)
         sig = self._scan_signature(raw_ranges)
         if self._is_frozen_scan(sig, valid, scan_odom, now_m):
             return

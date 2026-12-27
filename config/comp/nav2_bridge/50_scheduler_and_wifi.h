@@ -160,7 +160,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
 
   bool is_moving = (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
                     (wheels_moving || fabsf(v_cmd) > 0.01f));
-  bool edge_wall_close = (last_lds_wall_gap_mm < 0.0f || last_lds_wall_gap_mm < 35.0f ||
+  bool edge_wall_close = (wall_sensor_side != 0) &&
+                         (last_lds_wall_gap_mm < 0.0f || last_lds_wall_gap_mm < 35.0f ||
                           (wall_sensor_mm >= 0.0f && (wall_sensor_mm - wall_sensor_zero_mm) < 35.0f));
   uint32_t edge_analog_ms = tap_healthy ? (edge_wall_close ? 100u : 200u) : 150u;
   uint32_t analog_period = (ctrl_mode == MODE_DOCK_BACK)

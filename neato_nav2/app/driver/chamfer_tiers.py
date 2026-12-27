@@ -143,8 +143,8 @@ class ChamferTiersMixin:
         return bool(res4.get("ok") and cls._tier4_err_ok(best_err, raw_cur_err) and margin_ok and float(res4.get("best_inlier", 0.0)) >= 0.65)
 
     @classmethod
-    def _eval_tier4_global(cls, smap, ranges, cur_x, cur_y, cur_yaw, raw_cur_err, laser_x, laser_y, aux=None):
-        res4 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=laser_x, laser_y=laser_y, aux=aux)
+    def _eval_tier4_global(cls, smap, ranges, cur_x, cur_y, cur_yaw, raw_cur_err, laser_x, laser_y, aux=None, scan_kw=None):
+        res4 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=laser_x, laser_y=laser_y, aux=aux, **(scan_kw or {}))
         if not cls._tier4_res_ok(res4, raw_cur_err):
             return None
         res4["tier"], res4["accept"] = 4, True
@@ -162,8 +162,8 @@ class ChamferTiersMixin:
         return tier2_wide_proof_ok(cur_trim, cur_inlier, res2, blk)
 
     @classmethod
-    def _try_tier2_wide(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, cur_trim, cur_inlier, laser_x, laser_y, t1_accept, t1_raw, aux=None):
-        res2 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=False, laser_x=laser_x, laser_y=laser_y, aux=aux)
+    def _try_tier2_wide(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, cur_trim, cur_inlier, laser_x, laser_y, t1_accept, t1_raw, aux=None, scan_kw=None):
+        res2 = cls._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=False, laser_x=laser_x, laser_y=laser_y, aux=aux, **(scan_kw or {}))
         if not cls._tier2_beats_tier1(res2, t1_accept, t1_raw):
             return None
         return res2 if cls._tier2_proof_passes(smap, rel_x, rel_y, cur_trim, cur_inlier, res2, laser_x, laser_y) else None
@@ -173,19 +173,19 @@ class ChamferTiersMixin:
         return bool(allow_wide and raw_cur_err > 0.085 and not (t1_accept and (t1_well or cur_well)))
 
     @classmethod
-    def _maybe_tier2_res(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, laser_x, laser_y, t1_accept, t1_raw, t1_well, cur_well, aux):
+    def _maybe_tier2_res(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, laser_x, laser_y, t1_accept, t1_raw, t1_well, cur_well, aux, scan_kw=None):
         if not cls._need_wide_tier(allow_wide, raw_cur_err, t1_accept, t1_well, cur_well):
             return None
-        return cls._try_tier2_wide(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, cur_trim, cur_inlier, laser_x, laser_y, t1_accept, t1_raw, aux=aux)
+        return cls._try_tier2_wide(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, cur_trim, cur_inlier, laser_x, laser_y, t1_accept, t1_raw, aux=aux, scan_kw=scan_kw)
 
     @classmethod
-    def _try_recovery_tiers(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, allow_full_yaw, allow_global, laser_x, laser_y, t1_res, t1_accept, t1_raw, t1_well, cur_well, aux=None):
-        res2 = cls._maybe_tier2_res(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, laser_x, laser_y, t1_accept, t1_raw, t1_well, cur_well, aux)
+    def _try_recovery_tiers(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, allow_full_yaw, allow_global, laser_x, laser_y, t1_res, t1_accept, t1_raw, t1_well, cur_well, aux=None, scan_kw=None):
+        res2 = cls._maybe_tier2_res(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, laser_x, laser_y, t1_accept, t1_raw, t1_well, cur_well, aux, scan_kw=scan_kw)
         if res2 is not None:
             return res2
         if t1_res is not None and (t1_raw < 0.075 or t1_well):
             return t1_res
-        return cls._try_tiers_3_and_4(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_full_yaw, allow_global, cur_well, laser_x, laser_y, aux=aux)
+        return cls._try_tiers_3_and_4(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_full_yaw, allow_global, cur_well, laser_x, laser_y, aux=aux, scan_kw=scan_kw)
 
     @staticmethod
     def _tier3_eligible(allow_full_yaw, raw_cur_err, cur_well, cur_inlier) -> bool:
@@ -202,11 +202,11 @@ class ChamferTiersMixin:
         return cls._eval_tier3_full_yaw(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, laser_x, laser_y, aux=aux)
 
     @classmethod
-    def _try_tiers_3_and_4(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_full_yaw, allow_global, cur_well, laser_x, laser_y, aux=None):
+    def _try_tiers_3_and_4(cls, smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_full_yaw, allow_global, cur_well, laser_x, laser_y, aux=None, scan_kw=None):
         res3 = cls._maybe_tier3_res(smap, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_full_yaw, cur_well, laser_x, laser_y, aux)
         if res3 is not None:
             return res3
-        return cls._eval_tier4_global(smap, ranges, cur_x, cur_y, cur_yaw, raw_cur_err, laser_x, laser_y, aux=aux) if cls._tier4_eligible(allow_global, raw_cur_err, cur_inlier) else None
+        return cls._eval_tier4_global(smap, ranges, cur_x, cur_y, cur_yaw, raw_cur_err, laser_x, laser_y, aux=aux, scan_kw=scan_kw) if cls._tier4_eligible(allow_global, raw_cur_err, cur_inlier) else None
 
     @classmethod
     def _chamfer_track_step(
@@ -214,12 +214,13 @@ class ChamferTiersMixin:
         allow_wide: bool = True, allow_full_yaw: bool = True,
         laser_x: float = -0.0929, laser_y: float = -0.0007, allow_global: bool = False,
         vx: float = 0.0, vth: float = 0.0, lds_hz: float = 5.0, lds_is_cw: bool = False,
-        aux: dict = None,
+        aux: dict = None, min_range: float = 0.16, max_range: float = 5.05, blind_sectors=None,
     ) -> dict:
         """4-tier continuous Chamfer localizer: tight tracking (Tier 1) + wide/full-yaw/global slip recovery (Tiers 2/3/4)."""
         pts = cls._extract_chamfer_pts(
             ranges, step=3, laser_x=laser_x, laser_y=laser_y,
             vx=vx, vth=vth, lds_hz=lds_hz, lds_is_cw=lds_is_cw,
+            min_range=min_range, max_range=max_range, blind_sectors=blind_sectors,
         )
         if pts is None:
             return {"ok": False, "reason": "insufficient_scan"}
@@ -230,7 +231,7 @@ class ChamferTiersMixin:
         )
         if t1_accept and not need_wide:
             return t1_res
-        rec = cls._try_recovery_tiers(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, allow_full_yaw, allow_global, laser_x, laser_y, t1_res, t1_accept, t1_raw, t1_well, cur_well, aux=aux)
+        rec = cls._try_recovery_tiers(smap, ranges, rel_x, rel_y, cur_x, cur_y, cur_yaw, raw_cur_err, cur_trim, cur_inlier, allow_wide, allow_full_yaw, allow_global, laser_x, laser_y, t1_res, t1_accept, t1_raw, t1_well, cur_well, aux=aux, scan_kw={"min_range": min_range, "max_range": max_range, "blind_sectors": blind_sectors})
         if rec is not None:
             return rec
         return {

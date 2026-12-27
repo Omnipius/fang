@@ -125,13 +125,18 @@ def _apply_vel_overrides(out: str) -> str:
     return out
 
 
+def _replace_yaml_scalar_gt(text: str, key: str, value_str: str, min_existing: float) -> str:
+    pat = re.compile(rf"(^\s*{re.escape(key)}\s*:\s*)(-?\d+(?:\.\d+)?)", re.MULTILINE)
+    return pat.sub(lambda m: f"{m.group(1)}{value_str}" if float(m.group(2)) > min_existing else m.group(0), text)
+
+
 def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: float, map_paths: dict = None) -> str:
     fp_str = json.dumps(build_footprint_polygon(kin))
     out = _replace_yaml_scalar(text, "footprint", f'"{fp_str}"')
     out = _replace_yaml_scalar(out, "laser_min_range", f"{lds_min_m:.2f}")
     out = _replace_yaml_scalar(out, "laser_max_range", f"{lds_max_m:.2f}")
     out = _replace_yaml_scalar(out, "raytrace_min_range", f"{lds_min_m:.2f}")
-    out = _replace_yaml_scalar(out, "obstacle_min_range", f"{lds_min_m:.2f}")
+    out = _replace_yaml_scalar_gt(out, "obstacle_min_range", f"{lds_min_m:.2f}", 0.0)
     out = _replace_yaml_scalar_lt(out, "raytrace_max_range", f"{max(1.5, lds_max_m - 0.5):.2f}", 20.0)
     out = _replace_yaml_scalar_lt(out, "obstacle_max_range", f"{max(1.2, lds_max_m - 1.0):.2f}", 20.0)
     half_w = float(kin.get("chassis_radius_m", kin.get("d_half_w", 0.168))) if str(kin.get("chassis_shape", "")).lower() == "round" else float(kin.get("d_half_w", 0.168))

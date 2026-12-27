@@ -1078,9 +1078,9 @@ test('Wave K UI fixes: Stop Map label/confirm, docking block, suffix mismatch re
   assert.equal(vm.runInContext('mode', sandbox), 'select');
   // 6. alignMenuBody flips menu left when near left viewport edge
   const fakeBody = { style: {} };
-  const fakeMenu = { querySelector: () => fakeBody, getBoundingClientRect: () => ({ right: 120 }) };
+  const fakeMenu = { querySelector: () => fakeBody, getBoundingClientRect: () => ({ left: 10, right: 120 }) };
   sandbox.alignMenuBody(fakeMenu);
-  assert.equal(fakeBody.style.left, '0');
+  assert.equal(fakeBody.style.left, '0px');
   assert.equal(fakeBody.style.right, 'auto');
   // 7. closeOneMenu returns focus to summary when menu held focus
   let focused = false;
@@ -1145,7 +1145,7 @@ test('Wave L UI fixes: inactive floor delete, startup error isolation, pollEpoch
   // 5. alignMenuBody measures width, applyUnitZoomLayout clears maxHeight, setTextIfChanged avoids rewrite
   const body = { style: {}, getBoundingClientRect: () => ({ width: 220 }) };
   sandbox.alignMenuBody({ querySelector: () => body, getBoundingClientRect: () => ({ left: 10, right: 190 }) });
-  assert.equal(body.style.left, '0');
+  assert.equal(body.style.left, '0px');
   getEl('cv').style.maxHeight = '70vh';
   sandbox.applyUnitZoomLayout();
   assert.equal(getEl('cv').style.maxHeight, '');
@@ -1176,4 +1176,71 @@ test('Wave L UI fixes: inactive floor delete, startup error isolation, pollEpoch
   assert.match(css, /\.banner\{[^}]*flex-wrap:wrap/);
   assert.match(css, /overflow-wrap:anywhere/);
   assert.match(css, /--map-max-h:58vh/);
+});
+
+test('Wave M UI fixes: epoch-safe fetchMissionState, syncActiveFloor self-reload, img seq/onerror, horizontal wheel, active preview disabled, menu clamp, calib aria', async () => {
+  let stateResp = { active_floor: 'f1', mission: { state: 'idle', actual_path_offset: 0, actual_path: [[1, 1, 1]] }, status: { engaged: false } };
+  let failActivate = false;
+  let failReloadMeta = false;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/floors/f2/activate')) {
+      return failActivate ? { ok: false, status: 500, json: async () => ({ error: 'boom' }) } : { ok: true, status: 200, json: async () => ({ success: true, active_floor: 'f2' }) };
+    }
+    if (url.includes('api/floors')) return { ok: true, status: 200, json: async () => ({ active_floor: 'f2', floors: [{ id: 'f1', name: 'Main' }, { id: 'f2', name: 'Upstairs' }] }) };
+    if (url.includes('api/meta')) return failReloadMeta ? { ok: false, status: 503, json: async () => ({ error: 'meta down' }) } : { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url.includes('api/state')) return { ok: true, status: 200, json: async () => stateResp };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. fetchMissionState does not overwrite global st when pollEpoch advances mid-request
+  vm.runInContext(`st = { keep: true }; accumulatedPath = []; pollEpoch = 1;`, sandbox);
+  const origReq = sandbox.apiRequest;
+  sandbox.apiRequest = async () => { vm.runInContext('pollEpoch = 2;', sandbox); return stateResp; };
+  assert.equal(await sandbox.fetchMissionState(1), false);
+  assert.equal(vm.runInContext('st.keep', sandbox), true);
+  assert.equal(vm.runInContext('accumulatedPath.length', sandbox), 0);
+  sandbox.apiRequest = origReq;
+  // 2. syncActiveFloorFromPoll returns new epoch on self-reload so applySyncedState runs
+  vm.runInContext(`lastActiveFloor = 'f1'; st = { active_floor: 'f2', mission: { state: 'idle' }, status: { engaged: false } };`, sandbox);
+  const epNow = vm.runInContext('pollEpoch', sandbox);
+  const newEp = await sandbox.syncActiveFloorFromPoll();
+  assert.ok(newEp > epNow);
+  // 3. resetFloorUiState bumps mapLoadSeq & cleanedLoadSeq and clears mapImg; loadBufferedImg calls onerror
+  const mSeq0 = vm.runInContext('mapLoadSeq', sandbox);
+  const cSeq0 = vm.runInContext('cleanedLoadSeq', sandbox);
+  sandbox.resetFloorUiState();
+  assert.ok(vm.runInContext('mapLoadSeq', sandbox) > mSeq0);
+  assert.ok(vm.runInContext('cleanedLoadSeq', sandbox) > cSeq0);
+  let errFired = false;
+  sandbox.loadBufferedImg('bad.png', { ok: () => true }, () => {}, () => { errFired = true; });
+  const img = ctx.createdImages[ctx.createdImages.length - 1];
+  img.onerror();
+  assert.equal(errFired, true);
+  // 4. Horizontal wheel passes through without preventDefault or zoom change
+  let prevented = false;
+  vm.runInContext('zoomFactor = 1.5;', sandbox);
+  getEl('map_wrap')._emit('wheel', { deltaX: 40, deltaY: 0, clientX: 10, clientY: 10, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(vm.runInContext('zoomFactor', sandbox), 1.5);
+  // 5. btn_preview and btn_sim disabled while mission running
+  vm.runInContext(`st = { stack_mode: 'standby', status: { engaged: true }, mission: { state: 'running' } }; syncButtonStates();`, sandbox);
+  assert.equal(getEl('btn_preview').disabled, true);
+  assert.equal(getEl('btn_sim').disabled, true);
+  // 6. Post-activation reload error reports "Switched to f2" rather than "Floor switch failed"
+  failReloadMeta = true;
+  await sandbox.switchFloor('f2');
+  assert.match(getEl('foot').innerText, /Switched to f2/i);
+  failReloadMeta = false;
+  // 7. alignMenuBody clamps inside viewport width
+  sandbox.window.innerWidth = 360;
+  const mb = { style: {}, getBoundingClientRect: () => ({ width: 320 }) };
+  sandbox.alignMenuBody({ querySelector: () => mb, getBoundingClientRect: () => ({ left: 104, right: 168 }) });
+  assert.equal(mb.style.left, '-96px');
+  // 8. toggleCpp updates aria-expanded
+  getEl('calib_cpp').style.display = 'none';
+  sandbox.toggleCpp();
+  assert.equal(getEl('btn_calib_cpp').getAttribute('aria-expanded'), 'true');
+  const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(html, /id="btn_calib_cpp"[^>]*aria-controls="calib_cpp"/);
 });

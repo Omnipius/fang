@@ -184,7 +184,7 @@ def _mirror_restored_layers(maps_dir: str, hd: str) -> None:
     if not (hd and os.path.isdir(hd)):
         return
     from web.paths import write_mirror_hash
-    for name in ("map.pgm", "map_display.pgm", *_RESTORE_LAYER_FILES):
+    for name in ("map.pgm", "map.yaml", "map_display.pgm", *_RESTORE_LAYER_FILES):
         src = os.path.join(maps_dir, name)
         if os.path.isfile(src):
             _copy_map_atomic(src, os.path.join(hd, name))

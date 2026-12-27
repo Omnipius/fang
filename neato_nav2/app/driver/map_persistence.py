@@ -125,10 +125,10 @@ def _atomic_write_json(path: str, payload: dict):
 
 
 def _dock_mirror_needed(cal_path: str) -> bool:
-    from web.paths import active_paths, get_ha_mirror_dir, ha_floor_mirror_dir
-    base_ha = get_ha_mirror_dir()
+    from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
+    ok_root, _base = ha_mirror_root_available()
     ha_dir = ha_floor_mirror_dir()
-    return bool(base_ha and ha_dir) and os.path.abspath(cal_path) == os.path.abspath(active_paths()["dock_cal_json"]) and os.path.isdir(base_ha)
+    return bool(ok_root and ha_dir) and os.path.abspath(cal_path) == os.path.abspath(active_paths()["dock_cal_json"])
 
 
 def _mirror_dock_cal_to_ha(cal_path: str):

@@ -382,6 +382,16 @@ inline int vac_rearm_rpm = 500;
 inline int brush_rearm_rpm = 200;
 inline int pillar_blind_lo[4] = {248, 294, -1, -1};
 inline int pillar_blind_hi[4] = {258, 302, -1, -1};
+inline bool is_pillar_blind_deg(int deg) {
+  for (int i = 0; i < 4; ++i) {
+    int lo = pillar_blind_lo[i];
+    int hi = pillar_blind_hi[i];
+    if (lo < 0 || hi < 0) continue;
+    bool hit = (lo <= hi) ? (deg >= lo && deg <= hi) : (deg >= lo || deg <= hi);
+    if (hit) return true;
+  }
+  return false;
+}
 inline float cliff_thresh_mm = 80.0f;
 inline uint32_t cliff_cooldown_ms = 0;
 static constexpr int LDS_TAP_BAUD = 115200;
@@ -586,6 +596,7 @@ inline bool estimate_lds_wall_axis_rad(
   int pairs = 0;
   for (int deg = 0; deg <= 352; deg += 2) {
     int deg2 = deg + 6;
+    if (is_pillar_blind_deg(deg) || is_pillar_blind_deg(deg + 3) || is_pillar_blind_deg(deg2)) continue;
     uint16_t r1 = dist_mm[deg];
     uint16_t rm = dist_mm[deg + 3];
     uint16_t r2 = dist_mm[deg2];
@@ -1785,11 +1796,11 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       wall_sensor_mm = strtof(lp + 14, nullptr);
       wall_sensor_ms = now_ms;
-      cap_wall_sensor = true;
+      if (wall_sensor_side != 0) cap_wall_sensor = true;
     } else if (ll > 15 && strncmp(lp, "WallSensorInMM,", 15) == 0) {
       wall_sensor_mm = strtof(lp + 15, nullptr);
       wall_sensor_ms = now_ms;
-      cap_wall_sensor = true;
+      if (wall_sensor_side != 0) cap_wall_sensor = true;
     } else if ((ll > 18 && strncmp(lp, "DropSensorLeft,mm,", 18) == 0) ||
                (ll > 19 && strncmp(lp, "DropSensorLeftInMM,", 19) == 0) ||
                (ll > 13 && strncmp(lp, "LeftDropInMM,", 13) == 0)) {
@@ -1831,17 +1842,6 @@ inline void clear_lds_scan_cache() {
   lds_scan_fr_intrude_nofit = 0;
   lds_scan_fr_step_fit = false;
   lds_scan_fr_step_nofit = false;
-}
-
-inline bool is_pillar_blind_deg(int deg) {
-  for (int i = 0; i < 4; ++i) {
-    int lo = pillar_blind_lo[i];
-    int hi = pillar_blind_hi[i];
-    if (lo < 0 || hi < 0) continue;
-    bool hit = (lo <= hi) ? (deg >= lo && deg <= hi) : (deg >= lo || deg <= hi);
-    if (hit) return true;
-  }
-  return false;
 }
 
 inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_oth) {
@@ -1939,7 +1939,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   int step_hits_nofit = 0;
   for (int deg = 0; deg < 360; deg += 2) {
     uint16_t dm = dist_mm[deg];
-    if (dm < lds_min_mm || dm > lds_max_mm) continue;
+    if (dm < lds_min_mm || dm > lds_max_mm || is_pillar_blind_deg(deg)) continue;
     float r = dm * 0.001f;
     float px_raw = r * lut_cos_deg[deg];
     float py_raw = r * lut_sin_deg[deg];
@@ -1948,14 +1948,13 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
     float ry_pt = -side_s * (py + laser_y_offset);
-    float fb_wall_max = (px > 0.14f) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
+    float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
     if (px > 0.05f && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
       if (px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = px;
       bool on_side_wall = (lds_edge_fit_valid && wall_sensor_side != 0 && ry_pt > 0.05f &&
                            (ry_pt >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.025f));
       if (!on_side_wall && px < lds_scan_front_box_fit) lds_scan_front_box_fit = px;
     }
-    if (is_pillar_blind_deg(deg)) continue;
     if (wall_sensor_side != 0 && px >= 0.08f && px <= intr_x_max &&
         ry_pt >= (d_half_w - 0.045f) && ry_pt <= (d_half_w - 0.002f)) {
       if (ry_pt <= (d_half_w - 0.004f)) lds_scan_fr_intrude_nofit++;
@@ -2000,6 +1999,7 @@ inline void ingest_lds_scan_360(
   float mf = 9.9f, ml = 9.9f, mr = 9.9f, mrear = 9.9f;
   for (int i = 0; i < 72; ++i) lds_ring[i] = 9.9f;
   for (int deg = 0; deg < 360; ++deg) {
+    if (is_pillar_blind_deg(deg)) { lds_dist_mm[deg] = 0; continue; }
     uint16_t dist = dist_mm[deg];
     lds_dist_mm[deg] = dist;
     if (dist >= lds_min_mm && dist <= lds_max_mm) {
@@ -3292,16 +3292,19 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (endptr == eq + 1) break;
       if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.15f, 0.45f);
       else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.10f, 0.40f);
-      else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.12f, 0.40f);
-      else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.12f, 0.40f);
-      else if (klen == 2 && memcmp(p, "lx", 2) == 0) laser_x_offset = clampf(v, -0.18f, 0.05f);
+      else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.08f, 0.40f);
+      else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.08f, 0.40f);
+      else if (klen == 2 && memcmp(p, "lx", 2) == 0) laser_x_offset = clampf(v, -0.25f, 0.25f);
       else if (klen == 2 && memcmp(p, "ly", 2) == 0) laser_y_offset = clampf(v, -0.08f, 0.08f);
       else if (klen == 7 && memcmp(p, "lds_lat", 7) == 0) lds_lat_offset_m = clampf(v, -0.08f, 0.08f);
       else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, -40.0f, 120.0f);
       else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
       else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.40f);
       else if (klen == 5 && memcmp(p, "shape", 5) == 0) chassis_is_round = (v >= 0.5f);
-      else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
+      else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) {
+        wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
+        if (wall_sensor_side == 0) cap_wall_sensor = false;
+      }
       else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 7 && memcmp(p, "clean_v", 7) == 0) clean_max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 6 && memcmp(p, "edge_v", 6) == 0) edge_max_lin_vel_cfg = clampf(v, 0.03f, 0.25f);
@@ -3329,9 +3332,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
       wheel_base_m = clampf(wb, 0.15f, 0.45f);
       d_front_x = clampf(dfx, 0.10f, 0.40f);
-      d_half_w = clampf(dhw, 0.12f, 0.40f);
-      d_rear_r = clampf(drr, 0.12f, 0.40f);
-      laser_x_offset = clampf(lx, -0.18f, 0.05f);
+      d_half_w = clampf(dhw, 0.08f, 0.40f);
+      d_rear_r = clampf(drr, 0.08f, 0.40f);
+      laser_x_offset = clampf(lx, -0.25f, 0.25f);
       wall_sensor_zero_mm = clampf(wall0, -40.0f, 120.0f);
       emit_frame("#ACK GEOM\x1A");
     } else {
@@ -3863,7 +3866,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
 
   bool is_moving = (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
                     (wheels_moving || fabsf(v_cmd) > 0.01f));
-  bool edge_wall_close = (last_lds_wall_gap_mm < 0.0f || last_lds_wall_gap_mm < 35.0f ||
+  bool edge_wall_close = (wall_sensor_side != 0) &&
+                         (last_lds_wall_gap_mm < 0.0f || last_lds_wall_gap_mm < 35.0f ||
                           (wall_sensor_mm >= 0.0f && (wall_sensor_mm - wall_sensor_zero_mm) < 35.0f));
   uint32_t edge_analog_ms = tap_healthy ? (edge_wall_close ? 100u : 200u) : 150u;
   uint32_t analog_period = (ctrl_mode == MODE_DOCK_BACK)

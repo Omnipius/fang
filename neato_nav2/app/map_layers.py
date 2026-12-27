@@ -79,8 +79,18 @@ def _ensure_mirror_subdir(mirror_dir: str) -> bool:
     return True
 
 
-def _mirror_to_ha(path: str, maps_dir: str):
-    from web.paths import active_paths, ha_floor_mirror_dir, write_mirror_hash
+def _maybe_write_mirror_hash(maps_dir: str, mirror_dir: str, path: str, update_hash: bool) -> None:
+    if update_hash and os.path.basename(path) in ("map.pgm", "map.yaml"):
+        write_mirror_hash_lazy(maps_dir, mirror_dir)
+
+
+def write_mirror_hash_lazy(maps_dir: str, mirror_dir: str) -> None:
+    from web.paths import write_mirror_hash
+    write_mirror_hash(maps_dir, mirror_dir)
+
+
+def _mirror_to_ha(path: str, maps_dir: str, update_hash: bool = True):
+    from web.paths import active_paths, ha_floor_mirror_dir
     ap = active_paths()
     mirror_dir = ha_floor_mirror_dir()
     if os.path.abspath(maps_dir) == os.path.abspath(ap["maps_dir"]) and os.path.exists(path) and _ensure_mirror_subdir(mirror_dir):
@@ -88,8 +98,7 @@ def _mirror_to_ha(path: str, maps_dir: str):
         tmp = f"{dst}.tmp.{os.getpid()}"
         shutil.copy2(path, tmp)
         os.replace(tmp, dst)
-        if os.path.basename(path) in ("map.pgm", "map.yaml"):
-            write_mirror_hash(maps_dir, mirror_dir)
+        _maybe_write_mirror_hash(maps_dir, mirror_dir, path, update_hash)
 
 
 def _read_yaml_meta(yaml_p: str) -> tuple:
@@ -357,6 +366,16 @@ def _build_nav_layer_out(bake: bool, disp_out, nav_arr, lidar_arr, feats, res, o
     return np.array(nav_arr if nav_arr is not None else lidar_arr, dtype=np.uint8, copy=True)
 
 
+def _mirror_layer_extras(maps_dir: str, paths: list, aux_path: str, aux_saved: bool) -> None:
+    from web.paths import active_paths, ha_floor_mirror_dir
+    yaml_p = os.path.join(maps_dir, "map.yaml")
+    extra = ([yaml_p] if os.path.isfile(yaml_p) else []) + ([aux_path] if aux_saved else [])
+    maybe_mirror_all(paths + extra, maps_dir, lambda p, md: _mirror_to_ha(p, md, update_hash=False))
+    ha_dir = ha_floor_mirror_dir()
+    if os.path.abspath(maps_dir) == os.path.abspath(active_paths()["maps_dir"]) and _ensure_mirror_subdir(ha_dir):
+        write_mirror_hash_lazy(maps_dir, ha_dir)
+
+
 def _write_and_mirror_layers(maps_dir: str, res: float, ox: float, oy: float, lid_out, ir_arr, nav_out, disp_out, aux_path: str, aux_saved: bool):
     paths = [os.path.join(maps_dir, n) for n in ("map_lidar.pgm", "map_lidar.yaml", "map_ir.pgm", "map_ir.yaml", "map.pgm", "map_display.pgm")]
     _atomic_save_pgm(paths[0], lid_out)
@@ -365,7 +384,7 @@ def _write_and_mirror_layers(maps_dir: str, res: float, ox: float, oy: float, li
     _atomic_write_bytes(paths[3], _yaml_for("map_ir.pgm", res, ox, oy).encode("utf-8"))
     _atomic_save_pgm(paths[4], nav_out)
     _atomic_save_pgm(paths[5], disp_out)
-    maybe_mirror_all(paths + ([aux_path] if aux_saved else []), maps_dir, _mirror_to_ha)
+    _mirror_layer_extras(maps_dir, paths, aux_path, aux_saved)
 
 
 def rebuild_layers_from_clean(

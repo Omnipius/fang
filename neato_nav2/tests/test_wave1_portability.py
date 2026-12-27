@@ -165,7 +165,7 @@ class FirmwareSafetyAndOverlayTests(unittest.TestCase):
 
     def test_protocol_commands_and_laser_x_clamp(self):
         proto = _read_text(os.path.join(BRIDGE_DIR, "40_tcp_protocol.h"))
-        for token in ('"#CAPS"', '"#GEOM2 "', '"#SIDE_BRUSH "', '"#CLEAR_ERR"', "clampf(lx, -0.18f, 0.05f)"):
+        for token in ('"#CAPS"', '"#GEOM2 "', '"#SIDE_BRUSH "', '"#CLEAR_ERR"', "clampf(lx, -0.25f, 0.25f)"):
             self.assertIn(token, proto)
 
     def test_wifi_roam_is_compile_time_gated(self):

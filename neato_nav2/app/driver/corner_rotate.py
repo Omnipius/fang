@@ -196,6 +196,8 @@ class CornerRotateMixin:
 
     def execute_rotate_primitive(self, target_yaw: float, wait_scan: bool = True) -> dict:
         """Stop, scan & fix pose -> rotate to target_yaw -> stop, scan & fix pose -> fine heading trim."""
+        if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
+            return {"success": False, "message": "Rotate primitive not supported on ros2_cmd_vel backend"}
         if not (self.engaged and self.auto_mode and self.sock):
             return {"success": False, "message": "Engage robot first"}
         self.goal_cancel_ev.clear()

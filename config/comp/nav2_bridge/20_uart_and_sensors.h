@@ -499,11 +499,11 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
       wall_sensor_mm = strtof(lp + 14, nullptr);
       wall_sensor_ms = now_ms;
-      cap_wall_sensor = true;
+      if (wall_sensor_side != 0) cap_wall_sensor = true;
     } else if (ll > 15 && strncmp(lp, "WallSensorInMM,", 15) == 0) {
       wall_sensor_mm = strtof(lp + 15, nullptr);
       wall_sensor_ms = now_ms;
-      cap_wall_sensor = true;
+      if (wall_sensor_side != 0) cap_wall_sensor = true;
     } else if ((ll > 18 && strncmp(lp, "DropSensorLeft,mm,", 18) == 0) ||
                (ll > 19 && strncmp(lp, "DropSensorLeftInMM,", 19) == 0) ||
                (ll > 13 && strncmp(lp, "LeftDropInMM,", 13) == 0)) {
@@ -545,17 +545,6 @@ inline void clear_lds_scan_cache() {
   lds_scan_fr_intrude_nofit = 0;
   lds_scan_fr_step_fit = false;
   lds_scan_fr_step_nofit = false;
-}
-
-inline bool is_pillar_blind_deg(int deg) {
-  for (int i = 0; i < 4; ++i) {
-    int lo = pillar_blind_lo[i];
-    int hi = pillar_blind_hi[i];
-    if (lo < 0 || hi < 0) continue;
-    bool hit = (lo <= hi) ? (deg >= lo && deg <= hi) : (deg >= lo || deg <= hi);
-    if (hit) return true;
-  }
-  return false;
 }
 
 inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_oth) {
@@ -653,7 +642,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   int step_hits_nofit = 0;
   for (int deg = 0; deg < 360; deg += 2) {
     uint16_t dm = dist_mm[deg];
-    if (dm < lds_min_mm || dm > lds_max_mm) continue;
+    if (dm < lds_min_mm || dm > lds_max_mm || is_pillar_blind_deg(deg)) continue;
     float r = dm * 0.001f;
     float px_raw = r * lut_cos_deg[deg];
     float py_raw = r * lut_sin_deg[deg];
@@ -662,14 +651,13 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float px = (px_raw + py_raw * u) * inv_s;
     float py = (py_raw - px_raw * u) * inv_s;
     float ry_pt = -side_s * (py + laser_y_offset);
-    float fb_wall_max = (px > 0.14f) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
+    float fb_wall_max = (px > fmaxf(0.06f, t_front - 0.105f)) ? (d_half_w - 0.022f) : (d_half_w - 0.004f);
     if (px > 0.05f && ry_pt <= fb_wall_max && ry_pt >= -(d_half_w + 0.010f)) {
       if (px < lds_scan_front_box_nofit) lds_scan_front_box_nofit = px;
       bool on_side_wall = (lds_edge_fit_valid && wall_sensor_side != 0 && ry_pt > 0.05f &&
                            (ry_pt >= (lds_edge_fit_ry_zero + lds_edge_fit_slope * px) - 0.025f));
       if (!on_side_wall && px < lds_scan_front_box_fit) lds_scan_front_box_fit = px;
     }
-    if (is_pillar_blind_deg(deg)) continue;
     if (wall_sensor_side != 0 && px >= 0.08f && px <= intr_x_max &&
         ry_pt >= (d_half_w - 0.045f) && ry_pt <= (d_half_w - 0.002f)) {
       if (ry_pt <= (d_half_w - 0.004f)) lds_scan_fr_intrude_nofit++;
@@ -714,6 +702,7 @@ inline void ingest_lds_scan_360(
   float mf = 9.9f, ml = 9.9f, mr = 9.9f, mrear = 9.9f;
   for (int i = 0; i < 72; ++i) lds_ring[i] = 9.9f;
   for (int deg = 0; deg < 360; ++deg) {
+    if (is_pillar_blind_deg(deg)) { lds_dist_mm[deg] = 0; continue; }
     uint16_t dist = dist_mm[deg];
     lds_dist_mm[deg] = dist;
     if (dist >= lds_min_mm && dist <= lds_max_mm) {

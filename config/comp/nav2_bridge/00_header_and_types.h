@@ -382,6 +382,16 @@ inline int vac_rearm_rpm = 500;
 inline int brush_rearm_rpm = 200;
 inline int pillar_blind_lo[4] = {248, 294, -1, -1};
 inline int pillar_blind_hi[4] = {258, 302, -1, -1};
+inline bool is_pillar_blind_deg(int deg) {
+  for (int i = 0; i < 4; ++i) {
+    int lo = pillar_blind_lo[i];
+    int hi = pillar_blind_hi[i];
+    if (lo < 0 || hi < 0) continue;
+    bool hit = (lo <= hi) ? (deg >= lo && deg <= hi) : (deg >= lo || deg <= hi);
+    if (hit) return true;
+  }
+  return false;
+}
 inline float cliff_thresh_mm = 80.0f;
 inline uint32_t cliff_cooldown_ms = 0;
 static constexpr int LDS_TAP_BAUD = 115200;

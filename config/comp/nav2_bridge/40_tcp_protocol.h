@@ -118,16 +118,19 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       if (endptr == eq + 1) break;
       if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.15f, 0.45f);
       else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.10f, 0.40f);
-      else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.12f, 0.40f);
-      else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.12f, 0.40f);
-      else if (klen == 2 && memcmp(p, "lx", 2) == 0) laser_x_offset = clampf(v, -0.18f, 0.05f);
+      else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.08f, 0.40f);
+      else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.08f, 0.40f);
+      else if (klen == 2 && memcmp(p, "lx", 2) == 0) laser_x_offset = clampf(v, -0.25f, 0.25f);
       else if (klen == 2 && memcmp(p, "ly", 2) == 0) laser_y_offset = clampf(v, -0.08f, 0.08f);
       else if (klen == 7 && memcmp(p, "lds_lat", 7) == 0) lds_lat_offset_m = clampf(v, -0.08f, 0.08f);
       else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, -40.0f, 120.0f);
       else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
       else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.40f);
       else if (klen == 5 && memcmp(p, "shape", 5) == 0) chassis_is_round = (v >= 0.5f);
-      else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
+      else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) {
+        wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
+        if (wall_sensor_side == 0) cap_wall_sensor = false;
+      }
       else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 7 && memcmp(p, "clean_v", 7) == 0) clean_max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 6 && memcmp(p, "edge_v", 6) == 0) edge_max_lin_vel_cfg = clampf(v, 0.03f, 0.25f);
@@ -155,9 +158,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (sscanf(line.c_str() + 6, "%f %f %f %f %f %f", &wb, &dfx, &dhw, &drr, &lx, &wall0) == 6) {
       wheel_base_m = clampf(wb, 0.15f, 0.45f);
       d_front_x = clampf(dfx, 0.10f, 0.40f);
-      d_half_w = clampf(dhw, 0.12f, 0.40f);
-      d_rear_r = clampf(drr, 0.12f, 0.40f);
-      laser_x_offset = clampf(lx, -0.18f, 0.05f);
+      d_half_w = clampf(dhw, 0.08f, 0.40f);
+      d_rear_r = clampf(drr, 0.08f, 0.40f);
+      laser_x_offset = clampf(lx, -0.25f, 0.25f);
       wall_sensor_zero_mm = clampf(wall0, -40.0f, 120.0f);
       emit_frame("#ACK GEOM\x1A");
     } else {

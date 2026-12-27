@@ -144,7 +144,7 @@ def _blind_sector_pair(sectors, idx: int) -> str:
 
 def _format_blind_sector_fields(sectors, side_brush: bool = False) -> str:
     base = "" if sectors is None else "".join(_blind_sector_pair(sectors, i) for i in range(4))
-    return f"{base} side_brush=1" if side_brush else base
+    return f"{base} side_brush={1 if side_brush else 0}"
 
 
 def format_geom2_fields(

@@ -186,7 +186,7 @@ class BumperAndObstacleStampingTests(unittest.TestCase):
         self.assertEqual(len(pts_lag), 1)
         self.assertLess(pts_lag[0][1], -0.06)
         pts_center = drv._bumper_contact_points(6, lead_bit=0, diff_ms=0.0)
-        self.assertEqual([round(p[1], 3) for p in pts_center], [-0.07, 0.0, 0.07])
+        self.assertEqual([round(p[1], 3) for p in pts_center], [-0.071, 0.0, 0.071])
         b_outer, r_outer, h_outer = _measure_bumper_reaction(12)
         b_single, r_single, h_single = _measure_bumper_reaction(4)
         b_lag60, r_lag60, h_lag60 = _measure_bumper_reaction(6, lead_bit=4, diff_ms=60.0)

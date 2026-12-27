@@ -204,23 +204,31 @@ async def _h_reset_rooms(mgr, _request):
     return web.json_response({"success": True, "message": "Merged into Whole Floor", "cleaning_zones": zones})
 
 
-async def _h_preview(mgr, request):
+def _mission_is_active(mission) -> bool:
+    if mission is None:
+        return False
+    return (mission.get_status() or {}).get("state") in ("running", "paused", "recharging", "stopping")
+
+
+async def _h_preview(mgr, mission, request):
     data = await _read_json_dict(request)
     try:
         res = await run_bg(_compute_preview, mgr, data.get("zone_ids") or [])
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
-    mgr.last_preview = res
+    if not _mission_is_active(mission):
+        mgr.last_preview = res
     return web.json_response(res)
 
 
-async def _h_simulate(mgr, request):
+async def _h_simulate(mgr, mission, request):
     data = await _read_json_dict(request)
     try:
         res = await run_bg(_compute_simulation, mgr, data.get("zone_ids") or [])
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
-    mgr.last_preview = res["preview"]
+    if not _mission_is_active(mission):
+        mgr.last_preview = res["preview"]
     return web.json_response(res)
 
 
@@ -249,8 +257,8 @@ def _make_zone_handlers(mgr, mission) -> dict:
         "dividers_del": partial(_h_dividers_del, mgr),
         "room_rename": partial(_h_room_rename, mgr),
         "reset_rooms": partial(_h_reset_rooms, mgr),
-        "preview": partial(_h_preview, mgr),
-        "simulate": partial(_h_simulate, mgr),
+        "preview": partial(_h_preview, mgr, mission),
+        "simulate": partial(_h_simulate, mgr, mission),
         "clean": partial(_h_clean, mgr, mission),
     }
 

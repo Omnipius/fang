@@ -157,7 +157,7 @@ class LocalizationMixin:
     def _build_chamfer_aux(self, scan_seq=None):
         kin = getattr(self, "kinematics", None) or {}
         nav_smap = self._load_static_map() if hasattr(self, "_load_static_map") else None
-        return build_chamfer_aux_dict(nav_smap, float(getattr(self, "wall_sensor_mm", -1.0)), self._ir_tilt_dropped(scan_seq), self._active_bumper_mask_for_aux(), getattr(self, "_bumper_local_points", None), d_half_w=float(kin.get("d_half_w", 0.168)), wall_sensor=str(kin.get("wall_sensor", "right")))
+        return build_chamfer_aux_dict(nav_smap, float(getattr(self, "wall_sensor_mm", -1.0)), self._ir_tilt_dropped(scan_seq), self._active_bumper_mask_for_aux(), getattr(self, "_bumper_local_points", None), d_half_w=float(kin.get("d_half_w", 0.168)), wall_sensor=str(kin.get("wall_sensor", "right")), wall_zero_mm=float(kin.get("wall_sensor_zero_mm", 0.0)))
 
     def _fix_aborted(self, include_snag: bool = False) -> bool:
         base = self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops
@@ -400,7 +400,7 @@ class LocalizationMixin:
     def _guard_skip_stationary(self, ox: float, oy: float, oth: float, is_stationary: bool, now_c: float) -> bool: return stationary_skip_due(getattr(self, "_last_chamfer_odom", None), float(getattr(self, "_last_chamfer_err", 9.9)), float(getattr(self, "_last_chamfer_run_ts", 0.0)), ox, oy, oth, is_stationary, now_c, wrap_angle)
     def _global_reloc_allowed(self, allow_rec: bool) -> bool: return allow_rec and self.busy_maneuver is not None and self.motion_profile not in ("clean", "edge") and int(getattr(self, "_high_err_streak", 0)) >= 8
     def _guard_scan_too_fast(self, abs_vth: float, valid: int) -> bool: return guard_scan_too_fast(abs_vth, float(getattr(self, "vth", 0.0)), valid)
-    def _chamfer_deskew_kwargs(self) -> dict: return chamfer_deskew_kwargs(float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0)), float(getattr(self, "lds_hz", 5.0)), getattr(self, "kinematics", None) or {})
+    def _chamfer_deskew_kwargs(self) -> dict: return chamfer_deskew_kwargs(float(getattr(self, "vx", 0.0)), float(getattr(self, "vth", 0.0)), float(getattr(self, "lds_hz", 5.0)), getattr(self, "kinematics", None) or {}, float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05)))
     def _guard_load_map(self): return self._load_lidar_map() if hasattr(self, "_load_lidar_map") else self._load_static_map()
     def _odom_kw(self, scan_odom) -> dict: return odom_kw_dict(scan_odom)
     @staticmethod
