@@ -21,22 +21,16 @@ from map_layers import ensure_map_layers, rebuild_layers_from_clean
 import numpy as np; from PIL import Image
 from web.paths import active_paths, app_script_path
 from web.config import (
-    ADDON_VERSION,
-    DRIVER_URL,
-    _default_status,
-    _ha_button_for,
-    _ha_press_button,
-    _turn_bridge_switch_off,
-    default_suction_preset,
-    load_map_meta,
+    ADDON_VERSION, DRIVER_URL, _default_status, _ha_button_for,
+    _ha_press_button, _turn_bridge_switch_off, default_suction_preset, load_map_meta,
 )
 from web.mapping_mixin import MappingManagerMixin
 from web.nav2_manager_helpers import (
     apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
-    do_http_once, dock_msg_indicates_disconnect, empty_diag_snapshot, encode_json_req,
-    is_dock_retry_stop, load_persisted_pose, mark_nav_idle, maybe_persist_pose, nav2_startup_error_msg,
-    prepare_or_hot_nav, preserve_or_update_amcl, standby_state_snapshot, store_keepout_sync, terminate_proc_group,
+    do_http_once, dock_msg_indicates_disconnect, empty_diag_snapshot, encode_json_req, is_dock_retry_stop,
+    load_persisted_pose, mark_nav_idle, maybe_persist_pose, nav2_startup_error_msg, prepare_or_hot_nav,
+    preserve_or_update_amcl, reap_dead_proc, standby_state_snapshot, store_keepout_sync, terminate_proc_group,
 )
 from zones_manager import ZonesManager
 
@@ -129,9 +123,11 @@ class Nav2Manager(MappingManagerMixin):
 
     def is_running(self) -> bool:
         with self._proc_lock:
-            if self.proc is not None and self.proc.poll() is not None:
-                self.proc = None
-            return self.proc is not None
+            dead = self.proc if (self.proc is not None and self.proc.poll() is not None) else None
+            if dead is not None: self.proc = None
+            running = self.proc is not None
+        if dead is not None: reap_dead_proc(self, dead)
+        return running
 
     def _reset_http_conn(self):
         conn = getattr(self._http_local, "conn", None)
@@ -215,8 +211,7 @@ class Nav2Manager(MappingManagerMixin):
                 self._spawn_nav_proc()
 
     def _fail_ensure_started(self, timeout_s: float, reason: str, keep_stack_on_fail: bool) -> dict:
-        if not keep_stack_on_fail:
-            self._stop_on_timeout(reason)
+        if (not keep_stack_on_fail) or reason == "exited": self._stop_on_timeout(reason)
         return {"success": False, "message": nav2_startup_error_msg(timeout_s, reason)}
 
     def ensure_started(self, timeout_s: float = 45.0, allow_remap: bool = False, keep_stack_on_fail: bool = False) -> dict:
@@ -242,7 +237,7 @@ class Nav2Manager(MappingManagerMixin):
         with self._proc_lock:
             proc, self.proc = self.proc, None
         self._reset_http_conn()
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
             self.logger.info("Stopping ROS 2 + Nav2 stack (entering standby)...")
             self._terminate_proc_group(proc)
         apply_idle_mode(self, count_enabled_keepouts(self.zones_mgr))

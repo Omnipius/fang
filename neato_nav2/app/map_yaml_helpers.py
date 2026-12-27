@@ -2,105 +2,35 @@
 # Copyright (c) 2026 Omnipius
 """Pure YAML scalar, key, directive, indentation, and image-line helpers for map_yaml."""
 
-import json
 import re
 
+from map_yaml_scalars import (
+    _YAML_LEAD_CH,
+    _YAML_SPECIAL_CH,
+    _WS_HASH_RE,
+    _bad_yaml_token,
+    _expand_yaml_escapes,
+    _expand_yaml_hex,
+    _format_yaml_image,
+    _has_unsafe_yaml_text,
+    _hex_esc_at,
+    _is_ctrl_or_sep,
+    _is_wrapped,
+    _maybe_strip,
+    _needs_yaml_quote,
+    _unescape_double,
+    _unquote_key,
+    _unquote_raw,
+    _unquote_scalar,
+)
 
-_YAML_SPECIAL_CH = ("'", '"', "[", "]", "{", "}", ",", "\n", "\r", "\t")
-_YAML_LEAD_CH = ("#", "&", "*", "!", "|", ">", "%", "@", "`", "-", "?")
-_WS_HASH_RE = re.compile(r"\s#")
+
 _YAML_SPLIT_RE = re.compile(r"\r\n|\n|\r")
 
 
 def _split_yaml_lines(text: str) -> list:
     parts = _YAML_SPLIT_RE.split(text)
     return parts[:-1] if (text.endswith(("\n", "\r")) and parts and parts[-1] == "") else parts
-
-
-def _is_ctrl_or_sep(ch: str) -> bool:
-    o = ord(ch)
-    return o < 0x20 or (0x7F <= o <= 0x9F) or o in (0x2028, 0x2029)
-
-
-def _bad_yaml_token(name: str) -> bool:
-    return name.endswith(":") or ": " in name or bool(_WS_HASH_RE.search(name))
-
-
-def _has_unsafe_yaml_text(name: str) -> bool:
-    if not name or name != name.strip():
-        return True
-    return name in ("...", "---") or _bad_yaml_token(name)
-
-
-def _needs_yaml_quote(name: str) -> bool:
-    if _has_unsafe_yaml_text(name) or name[0] in _YAML_LEAD_CH:
-        return True
-    return any(ch in _YAML_SPECIAL_CH or _is_ctrl_or_sep(ch) for ch in name)
-
-
-def _format_yaml_image(name: str) -> str:
-    if not _needs_yaml_quote(name):
-        return name
-    raw = json.dumps(name, ensure_ascii=False)
-    return raw.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\x85", "\\u0085")
-
-
-_HEX_DIGITS = set("0123456789abcdefABCDEF")
-
-
-def _hex_esc_at(s: str, i: int) -> bool:
-    return i + 3 < len(s) and s[i + 1] == "x" and s[i + 2] in _HEX_DIGITS and s[i + 3] in _HEX_DIGITS
-
-
-def _expand_hex_step(s: str, i: int, out: list) -> int:
-    if s[i] != "\\":
-        out.append(s[i])
-        return i + 1
-    if _hex_esc_at(s, i):
-        out.append(f"\\u00{s[i + 2 : i + 4]}")
-        return i + 4
-    nxt = s[i : i + 2]
-    out.append(nxt)
-    return i + len(nxt)
-
-
-def _expand_yaml_hex(s: str) -> str:
-    out, i, n = [], 0, len(s)
-    while i < n:
-        i = _expand_hex_step(s, i, out)
-    return "".join(out)
-
-
-def _unescape_double(s: str) -> str:
-    try:
-        return json.loads(f'"{_expand_yaml_hex(s)}"')
-    except (ValueError, TypeError):
-        return s.replace('\\"', '"').replace("\\\\", "\\")
-
-
-def _is_wrapped(s: str, q: str) -> bool:
-    return len(s) >= 2 and s[0] == q and s[-1] == q
-
-
-def _maybe_strip(inner: str, strip_inner: bool) -> str:
-    return inner.strip() if strip_inner else inner
-
-
-def _unquote_raw(raw_val: str, strip_inner: bool) -> str:
-    s = str(raw_val).strip()
-    if _is_wrapped(s, "'"):
-        return _maybe_strip(s[1:-1].replace("''", "'"), strip_inner)
-    if _is_wrapped(s, '"'):
-        return _maybe_strip(_unescape_double(s[1:-1]), strip_inner)
-    return s
-
-
-def _unquote_scalar(raw_val: str) -> str:
-    return _unquote_raw(raw_val, strip_inner=True)
-
-
-def _unquote_key(raw_key: str) -> str:
-    return _unquote_raw(raw_key, strip_inner=False)
 
 
 def _single_quote_step(raw_val: str, i: int, n: int) -> tuple:
@@ -214,28 +144,53 @@ def _inline_key_ind(line: str) -> str:
     return " " * len(prefix)
 
 
+def _split_yaml_kv(rem: str):
+    i, n, at_start, after_q = 0, len(rem), True, False
+    while i < n:
+        prev_q = after_q
+        i, at_start, after_q, ch = _skip_quote_or_step(rem, i, at_start, after_q)
+        if ch == ":" and _is_colon_sep(rem, i - 1, prev_q):
+            return rem[: i - 1].strip(), rem[i:].strip()
+    return None
+
+
+def _block_header_kind(rem: str) -> str:
+    kv = _split_yaml_kv(rem)
+    if kv is None:
+        return ""
+    rhs = _strip_yaml_comment(kv[1]).strip()
+    if not rhs:
+        return "empty"
+    return "scalar" if rhs[0] in ("|", ">") else ""
+
+
 def _is_block_header_val(rem: str) -> bool:
-    if ":" not in rem:
-        return False
-    rhs = _strip_yaml_comment(rem.split(":", 1)[1]).strip()
-    return not rhs or rhs[0] in ("|", ">")
+    return bool(_block_header_kind(rem))
 
 
-def _inline_block_end(lines: list, doc_i: int, end_i: int) -> int:
-    i = doc_i + 1
-    while i < end_i and (not lines[i].strip() or lines[i][0] in (" ", "\t")):
+def _line_is_block_body(ln: str, base_len: int, kind: str) -> bool:
+    lead = len(ln) - len(ln.lstrip(" \t"))
+    return lead > base_len or (kind == "empty" and lead == base_len and ln.lstrip().startswith("-"))
+
+
+def _block_value_end(lines: list, key_idx: int, end_i: int, base_ind: str, kind: str) -> int:
+    last_body, base_len, i = key_idx + 1, len(base_ind), key_idx + 1
+    while i < end_i:
+        if not lines[i].strip():
+            i += 1
+            continue
+        if not _line_is_block_body(lines[i], base_len, kind):
+            break
+        last_body = i + 1
         i += 1
-    return i
+    return last_body
 
 
 def _inline_base_indent(lines: list, doc_i: int, end_i: int) -> str:
-    _prefix, rem = _strip_inline_doc_prefix(lines[doc_i])
-    if _is_block_header_val(rem):
-        return ""
     key_ind = _inline_key_ind(lines[doc_i])
     siblings = list(filter(_is_noncomment_line, lines[doc_i + 1 : end_i]))
     if not siblings:
-        return ""
+        return key_ind
     return key_ind if all(ln.startswith(key_ind) for ln in siblings) else ""
 
 
@@ -421,7 +376,10 @@ def _is_top_level_kv(line: str, base_indent: str = "") -> bool:
 
 
 def _is_image_line(ln: str, base_indent: str = "") -> bool:
-    return _is_top_level_kv(ln, base_indent) and _unquote_key(ln.split(":", 1)[0]) == "image"
+    if not _is_top_level_kv(ln, base_indent):
+        return False
+    kv = _split_yaml_kv(ln[len(base_indent):])
+    return kv is not None and _unquote_key(kv[0]) == "image"
 
 
 def _find_image_line_idxs(lines: list, ind: str, body_i: int, end_i: int) -> list:
@@ -448,14 +406,30 @@ def _insert_image_by_doc(lines: list, pgm_name: str, dir_i: int, doc_i: int, dk:
     return [entry, *lines]
 
 
-def _replace_image_occurrences(lines: list, img_idxs: list, ind: str, pgm_name: str) -> list:
-    first, drop = img_idxs[0], set(img_idxs[1:])
+def _block_body_range(lines: list, idx: int, end_i: int, ind: str, rem=None):
+    text = lines[idx][len(ind):] if rem is None else rem
+    kind = _block_header_kind(text)
+    return range(idx + 1, _block_value_end(lines, idx, end_i, ind, kind)) if kind else ()
+
+
+def _collect_image_drops(lines: list, idxs: list, end_i: int, ind: str) -> set:
+    drop = set()
+    for idx in idxs:
+        drop.update(_block_body_range(lines, idx, end_i, ind))
+    return drop
+
+
+def _replace_image_occurrences(lines: list, img_idxs: list, ind: str, pgm_name: str, end_i: int = None) -> list:
+    eff_end = len(lines) if end_i is None else end_i
+    first = img_idxs[0]
+    drop = set(img_idxs[1:]) | _collect_image_drops(lines, img_idxs, eff_end, ind)
     entry = f"{ind}image: {_format_yaml_image(pgm_name)}"
     return [entry if i == first else ln for i, ln in enumerate(lines) if i not in drop]
 
 
-def _replace_prefix_image(lines: list, doc_i: int, prefix: str, tail_idxs: list, pgm_name: str) -> list:
-    drop = set(tail_idxs)
+def _replace_prefix_image(lines: list, doc_i: int, prefix: str, tail_idxs: list, pgm_name: str, rem: str, end_i: int, sib_ind: str) -> list:
+    drop = set(tail_idxs) | set(_block_body_range(lines, doc_i, end_i, sib_ind, rem=rem))
+    drop.update(_collect_image_drops(lines, tail_idxs, end_i, sib_ind))
     entry = f"{prefix}image: {_format_yaml_image(pgm_name)}"
     return [entry if i == doc_i else ln for i, ln in enumerate(lines) if i not in drop]
 
@@ -463,12 +437,13 @@ def _replace_prefix_image(lines: list, doc_i: int, prefix: str, tail_idxs: list,
 def _replace_inline_image_lines(lines: list, doc_i: int, end_i: int, pgm_name: str) -> list:
     prefix, rem = _strip_inline_doc_prefix(lines[doc_i])
     sib_ind = _inline_base_indent(lines, doc_i, end_i)
-    scan_start = _inline_block_end(lines, doc_i, end_i) if _is_block_header_val(rem) else doc_i + 1
+    kind = _block_header_kind(rem)
+    scan_start = _block_value_end(lines, doc_i, end_i, sib_ind, kind) if kind else doc_i + 1
     tail_idxs = _find_image_line_idxs(lines, sib_ind, scan_start, end_i)
     if _is_image_line(rem, ""):
-        return _replace_prefix_image(lines, doc_i, prefix, tail_idxs, pgm_name)
+        return _replace_prefix_image(lines, doc_i, prefix, tail_idxs, pgm_name, rem, end_i, sib_ind)
     if tail_idxs:
-        return _replace_image_occurrences(lines, tail_idxs, sib_ind, pgm_name)
+        return _replace_image_occurrences(lines, tail_idxs, sib_ind, pgm_name, end_i=end_i)
     return [*lines[:scan_start], f"{sib_ind}image: {_format_yaml_image(pgm_name)}", *lines[scan_start:]]
 
 
@@ -482,5 +457,5 @@ def _replace_image_lines(lines: list, pgm_name: str) -> list:
     ind = _doc_base_indent(lines)
     idxs = _find_image_line_idxs(lines, ind, body_i, end_i)
     if idxs:
-        return _replace_image_occurrences(lines, idxs, ind, pgm_name)
+        return _replace_image_occurrences(lines, idxs, ind, pgm_name, end_i=end_i)
     return _insert_image_by_doc(lines, pgm_name, dir_i, doc_i, dk, ind)

@@ -55,6 +55,24 @@ def _atomic_write_text(path: str, text: str):
     _atomic_write_bytes(path, text.encode("utf-8"))
 
 
+def _parse_finite_num(val, label: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{label} vertices must be finite numbers")
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{label} vertices must be finite numbers") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{label} vertices must be finite numbers")
+    return round(num, 3)
+
+
+def _parse_coord_pair(pt, label: str) -> list:
+    if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+        raise ValueError(f"Each {label.lower()} vertex must be [x, y]")
+    return [_parse_finite_num(pt[0], label), _parse_finite_num(pt[1], label)]
+
+
 class ZonesManager:
     """Thread-safe CRUD store for room dividers, partitioned rooms, and Keep-Out polygons."""
 
@@ -119,12 +137,7 @@ class ZonesManager:
 
     @staticmethod
     def _parse_poly_vertex(pt) -> list:
-        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-            raise ValueError("Each polygon vertex must be [x, y]")
-        x, y = float(pt[0]), float(pt[1])
-        if not (math.isfinite(x) and math.isfinite(y)):
-            raise ValueError("Polygon vertices must be finite numbers")
-        return [round(x, 3), round(y, 3)]
+        return _parse_coord_pair(pt, "Polygon")
 
     def _clean_polygon(self, poly) -> list:
         if not isinstance(poly, list) or len(poly) < 3:
@@ -133,12 +146,7 @@ class ZonesManager:
 
     @staticmethod
     def _parse_divider_pt(pt) -> list:
-        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-            raise ValueError("Each divider vertex must be [x, y]")
-        x, y = float(pt[0]), float(pt[1])
-        if not (math.isfinite(x) and math.isfinite(y)):
-            raise ValueError("Divider vertices must be finite numbers")
-        return [round(x, 3), round(y, 3)]
+        return _parse_coord_pair(pt, "Divider")
 
     def _clean_divider_points(self, points) -> list:
         if not isinstance(points, list) or len(points) < 2:
@@ -396,8 +404,9 @@ class ZonesManager:
             tmp_pgm = f"{pgm_path}.tmp.{os.getpid()}.{threading.get_ident()}.pgm"
             img.save(tmp_pgm, format="PPM")
             os.replace(tmp_pgm, pgm_path)
+            from map_yaml_helpers import _format_yaml_image
             yaml_text = (
-                f"image: {os.path.basename(pgm_path)}\nmode: trinary\nresolution: {res}\n"
+                f"image: {_format_yaml_image(os.path.basename(pgm_path))}\nmode: trinary\nresolution: {res}\n"
                 f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
             )
             _atomic_write_text(yaml_path, yaml_text)

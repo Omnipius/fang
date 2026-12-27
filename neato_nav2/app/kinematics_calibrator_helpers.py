@@ -20,6 +20,7 @@ _KIN_FLOAT_BOUNDS = {
     "wall_sensor_zero_mm": (-40.0, 120.0), "imu_pitch_zero_deg": (-15.0, 15.0),
     "imu_roll_zero_deg": (-15.0, 15.0),
 }
+_TRUE_BOOL_STRS = ("1", "true", "yes", "on")
 _FALSE_BOOL_STRS = ("0", "false", "no", "off", "")
 
 
@@ -28,17 +29,38 @@ def coerce_float(val, default_val):
         return default_val
     try:
         out = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default_val
     return out if math.isfinite(out) else default_val
+
+
+def _coerce_bool_num(val, default_val: bool) -> bool:
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default_val
+    return bool(fv) if math.isfinite(fv) else default_val
+
+
+def _coerce_bool_str(val: str, default_val: bool) -> bool:
+    norm = val.strip().lower()
+    if norm in _TRUE_BOOL_STRS:
+        return True
+    if norm in _FALSE_BOOL_STRS:
+        return False
+    try:
+        fv = float(norm)
+    except (ValueError, OverflowError):
+        return True
+    return bool(fv) if math.isfinite(fv) else default_val
 
 
 def _coerce_bool(val, default_val: bool) -> bool:
     if isinstance(val, bool):
         return val
     if isinstance(val, str):
-        return val.strip().lower() not in _FALSE_BOOL_STRS
-    return bool(val) if isinstance(val, (int, float)) else default_val
+        return _coerce_bool_str(val, default_val)
+    return _coerce_bool_num(val, default_val) if isinstance(val, (int, float)) else default_val
 
 
 def coerce_kin_field(key: str, val, default_val):
@@ -120,11 +142,11 @@ def apply_env_kinematics_defaults(out: dict):
     if os.environ.get("NEATO_CHASSIS_SHAPE", "").strip().lower() == "round":
         out["laser_x_offset"] = 0.0
         out["laser_y_offset"] = 0.0
-    _apply_env_float(out, "NEATO_CHASSIS_RADIUS_M", "chassis_radius_m", 0.08, 0.40)
-    _apply_env_float(out, "NEATO_LASER_X_OFFSET", "laser_x_offset", -0.25, 0.25)
-    _apply_env_float(out, "NEATO_LASER_Y_OFFSET", "laser_y_offset", -0.08, 0.08)
-    _apply_env_float(out, "NEATO_BRUSH_OFFSET_X_M", "brush_offset_x_m", -0.20, 0.25)
-    _apply_env_float(out, "NEATO_BRUSH_WIDTH_M", "brush_width_m", 0.08, 0.50)
+    _apply_env_float(out, "NEATO_CHASSIS_RADIUS_M", "chassis_radius_m", *_KIN_FLOAT_BOUNDS["chassis_radius_m"])
+    _apply_env_float(out, "NEATO_LASER_X_OFFSET", "laser_x_offset", *_KIN_FLOAT_BOUNDS["laser_x_offset"])
+    _apply_env_float(out, "NEATO_LASER_Y_OFFSET", "laser_y_offset", *_KIN_FLOAT_BOUNDS["laser_y_offset"])
+    _apply_env_float(out, "NEATO_BRUSH_OFFSET_X_M", "brush_offset_x_m", *_KIN_FLOAT_BOUNDS["brush_offset_x_m"])
+    _apply_env_float(out, "NEATO_BRUSH_WIDTH_M", "brush_width_m", *_KIN_FLOAT_BOUNDS["brush_width_m"])
     _apply_env_choice(out, "NEATO_WALL_SENSOR", "wall_sensor", ("right", "left", "none"))
 
 
@@ -296,7 +318,7 @@ def zero_unset_round_laser_offsets(out: dict, raw) -> None:
 
 def _restore_dshape_laser_offsets(out: dict, raw) -> None:
     from chassis_geom import normalize_chassis_shape
-    if not isinstance(raw, dict) or "chassis_shape" not in raw or normalize_chassis_shape(raw) != "d_shape":
+    if not isinstance(raw, dict) or not str(raw.get("chassis_shape") or "").strip() or normalize_chassis_shape(raw) != "d_shape":
         return
     _restore_offset_if_unset(out, raw, "laser_x_offset", "NEATO_LASER_X_OFFSET", -0.0929)
     _restore_offset_if_unset(out, raw, "laser_y_offset", "NEATO_LASER_Y_OFFSET", -0.0007)

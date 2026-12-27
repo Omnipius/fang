@@ -2049,13 +2049,19 @@ test('Wave Y UI fixes: pointerId move guard, clearDragPanState, calibTimer clear
   sandbox.resetFloorUiState();
   assert.equal(vm.runInContext('dragPointerId', sandbox), null);
   assert.equal(vm.runInContext('panState', sandbox), null);
-  // 2. Non-409 calibration action error clears queued calibTimer
+  // 2. Non-409 calibration action error clears calibTimer when idle, keeps polling when active
   getEl('calib_modal').open = true;
-  vm.runInContext('activeCalibFlag = true; calibActionInFlight = false; calibTimer = 12345; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  vm.runInContext('activeCalibFlag = false; calibActionInFlight = false; calibTimer = 12345; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  const errIdleP = sandbox.cancelCalib();
+  rejectCancel(Object.assign(new Error('Boom 500'), { status: 500 }));
+  await errIdleP;
+  assert.equal(vm.runInContext('calibTimer', sandbox), null);
+  assert.match(getEl('calib_status').innerText, /Boom 500/);
+  vm.runInContext('activeCalibFlag = true; calibActionInFlight = false; calibTimer = null;', sandbox);
   const errP = sandbox.cancelCalib();
   rejectCancel(Object.assign(new Error('Boom 500'), { status: 500 }));
   await errP;
-  assert.equal(vm.runInContext('calibTimer', sandbox), null);
+  assert.notEqual(vm.runInContext('calibTimer', sandbox), null);
   assert.match(getEl('calib_status').innerText, /Boom 500/);
   // 3. cancelCalib keeps 'Cancelling calibration...' while active across polls, clears once idle
   calGet = { active: true, draft: {}, progress: 2, total_steps: 4, message: 'Spinning' };
@@ -2072,12 +2078,62 @@ test('Wave Y UI fixes: pointerId move guard, clearDragPanState, calibTimer clear
   getEl('calib_status').innerText = 'ERROR: old';
   sandbox.openCalib();
   assert.equal(getEl('calib_status').innerText, 'Loading calibration...');
-  // 5. visibilitychange to hidden clears pollTimer & pollPending
+  // 5. visibilitychange listener to hidden clears pollTimer & pollPending without manual fallback
+  sandbox.bindControlInputs();
   vm.runInContext('pollTimer = 999; pollPending = true;', sandbox);
   doc.hidden = true;
-  ctx.docListeners?.get('visibilitychange')?.();
-  if (vm.runInContext('pollTimer', sandbox) !== null) sandbox.clearPollTimer();
+  doc._emit('visibilitychange');
   assert.equal(vm.runInContext('pollTimer', sandbox), null);
   assert.equal(vm.runInContext('pollPending', sandbox), false);
   doc.hidden = false;
+});
+
+test('Wave Z review v23: active calib error polling, visibility pause, openCalib reset, idle cancel, and touch pinch guard', async () => {
+  let cancelReply = { success: false, error: 'cancel busy' };
+  let calGet = { active: true, draft: { right_wall: { wall_sensor_zero_mm: 42 } }, progress: 1, total_steps: 4, message: 'Measuring' };
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/calibration/cancel') return { ok: true, status: 200, json: async () => cancelReply };
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => calGet };
+    return { ok: true, status: 200, json: async () => ({ status: {}, mission: {} }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  sandbox.bindControlInputs();
+  getEl('calib_modal').open = true;
+  // 1. {success: false} while active preserves polling
+  vm.runInContext('activeCalibFlag = true; calibActionInFlight = false; calibTimer = null;', sandbox);
+  await sandbox.cancelCalib();
+  assert.notEqual(vm.runInContext('calibTimer', sandbox), null);
+  assert.match(getEl('calib_status').innerText, /cancel busy/);
+  // 2. visibilitychange pauses calibTimer when hidden and refreshes when visible
+  doc.hidden = true;
+  doc._emit('visibilitychange');
+  assert.equal(vm.runInContext('calibTimer', sandbox), null);
+  doc.hidden = false;
+  doc._emit('visibilitychange');
+  await new Promise((r) => setImmediate(r));
+  // 3. openCalib clears stale readings, summary, cpp, and uses neutral status color
+  getEl('cal_rw').innerText = '123 mm';
+  getEl('calib_user_summary').innerText = 'OLD SUMMARY';
+  getEl('calib_cpp').innerText = 'OLD CPP';
+  getEl('calib_status').style.color = 'var(--calib-ok)';
+  getEl('btn_calib_apply').disabled = false;
+  sandbox.openCalib();
+  assert.equal(getEl('cal_rw').innerText, '--');
+  assert.equal(getEl('calib_user_summary').innerText, '');
+  assert.equal(getEl('calib_cpp').innerText, '');
+  assert.equal(getEl('calib_status').style.color, 'var(--muted)');
+  assert.equal(getEl('btn_calib_apply').disabled, true);
+  // 4. Synchronous idle cancelCalib does not overwrite 'Idle' with 'Cancelling calibration...'
+  cancelReply = { success: true, status: { active: false, draft: {}, message: 'Idle' } };
+  calGet = { active: false, draft: {}, message: 'Idle' };
+  const idleCancelP = sandbox.handleCalibActionRes(cancelReply, 'Cancelling calibration...', vm.runInContext('calibModalEpoch', sandbox), true);
+  assert.equal(getEl('calib_status').innerText, 'Idle');
+  await idleCancelP;
+  assert.equal(getEl('calib_status').innerText, 'Idle');
+  // 5. onTouchEnd clears activePointers so handlePointerMove cannot restart pinch with a lifted finger
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; activePointers.set(1, { x: 20, y: 100 }); activePointers.set(2, { x: 100, y: 100 }); touchPinching = true; pinchStartDist = 80;', sandbox);
+  getEl('cv')._emit('touchend', { touches: [{ clientX: 20, clientY: 100 }] });
+  sandbox.handlePointerMove({ pointerId: 1, clientX: 110, clientY: 100 });
+  assert.equal(vm.runInContext('pinchStartDist', sandbox), 0);
+  assert.equal(vm.runInContext('activePointers.size', sandbox), 0);
 });

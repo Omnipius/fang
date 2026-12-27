@@ -59,7 +59,13 @@ def better_min_cand(best, cand):
     return best
 
 
+def _has_full_scan(ranges: list) -> bool:
+    return bool(ranges) and len(ranges) >= 360
+
+
 def right_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min_m: float = 0.16):
+    if not _has_full_scan(ranges):
+        return None
     r = float(ranges[d % 360])
     if not (lds_min_m <= r <= 1.05):
         return None
@@ -68,6 +74,8 @@ def right_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min
 
 
 def left_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min_m: float = 0.16):
+    if not _has_full_scan(ranges):
+        return None
     r = float(ranges[d % 360])
     if not (lds_min_m <= r <= 1.05):
         return None
@@ -76,6 +84,8 @@ def left_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min_
 
 
 def dock_side_pt_for_deg(ranges: list, d: int, lds_min_m: float = 0.16):
+    if not _has_full_scan(ranges):
+        return None
     r = ranges[d]
     if not (lds_min_m <= r <= 0.85):
         return None
@@ -84,6 +94,8 @@ def dock_side_pt_for_deg(ranges: list, d: int, lds_min_m: float = 0.16):
 
 
 def rear_dock_pt_for_deg(ranges: list, d: int, lds_min_m: float = 0.16):
+    if not _has_full_scan(ranges):
+        return None
     r = ranges[d]
     if lds_min_m <= r <= 1.20:
         a = math.radians(d)

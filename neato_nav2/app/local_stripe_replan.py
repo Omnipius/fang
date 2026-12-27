@@ -287,11 +287,13 @@ def _build_blocked_roi(map_pgm: str, live_env_pgm: str, meta: dict, aff_pts: lis
 
 
 def _patch_stripes_blocked(rem_runs: list, pose_xy: tuple, zone_poly: list, meta: dict, map_pgm: str, live_env_pgm: str, keepout_pgm, display_pgm, zid: str, zname: str, tracker, kin, wall_clearance_m: float):
-    zroi, added_dil = _zone_added_roi(map_pgm, live_env_pgm, zone_poly, meta, wall_clearance_m)
+    from chassis_geom import chassis_half_w_m
+    eff_wall = max(float(wall_clearance_m), chassis_half_w_m(kin or {}) + 0.03)
+    zroi, added_dil = _zone_added_roi(map_pgm, live_env_pgm, zone_poly, meta, eff_wall)
     affected_idxs = _affected_run_idxs(rem_runs, zroi, added_dil)
     if not affected_idxs:
         return _flatten_with_transits(rem_runs), {"mode": "blocked", "affected_runs": 0, "kept_runs": len(rem_runs)}
-    roi = _build_blocked_roi(map_pgm, live_env_pgm, meta, _collect_aff_pts(rem_runs, affected_idxs), keepout_pgm, display_pgm, zone_poly, wall_clearance_m, kin)
+    roi = _build_blocked_roi(map_pgm, live_env_pgm, meta, _collect_aff_pts(rem_runs, affected_idxs), keepout_pgm, display_pgm, zone_poly, eff_wall, kin)
     if roi is None:
         return None
     out_runs = _apply_blocked_patches(rem_runs, set(affected_idxs), roi, zid, zname, tracker, pose_xy)
@@ -329,7 +331,7 @@ def _pts_to_drive_wps(pts: list, zid: str, zname: str, rid: int) -> list:
 
 def _one_local_run_wps(run: list, roi: dict, zid: str, zname: str, rid: int):
     exp = _expand_kinematic_stripe_waypoints(_pts_to_drive_wps([roi2w(roi, p[0], p[1]) for p in run], zid, zname, rid))
-    return _subdivide_waypoints_max_step(exp, max_step_m=1.0, solid_obs=roi["solid_obs"], nav_mask=roi["safe"], res=roi["res"], ox=roi["ox"], oy=roi["oy"], h=roi["h"], w=roi["w"], d_half_w=roi["d_half_w"])
+    return _subdivide_waypoints_max_step(exp, max_step_m=1.0, solid_obs=roi["solid_obs"], nav_mask=roi["safe"], res=roi["res"], ox=roi["ox"], oy=roi["oy"], h=roi["h"], w=roi["w"], d_half_w=roi["d_half_w"], wall_sensor=roi.get("wall_sensor", "right"))
 
 
 def _local_runs_to_wps(runs: list, roi: dict, zid: str, zname: str, next_rid: int) -> list:

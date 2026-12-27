@@ -12,7 +12,7 @@ from kinematics_calibrator import load_kinematics
 from web.mission_runner import mission_is_busy
 from web.paths import active_paths
 from web.routes_control import run_bg
-from web.routes_map_helpers import parse_bool_opt as _parse_bool_opt
+from web.routes_map_helpers import parse_bool_fields as _parse_bool_fields
 
 
 def _publish_discovery(mgr):
@@ -58,13 +58,10 @@ def _start_clean_in_remap(mgr, mission, zone_ids, data: dict, lane_sp: float) ->
     try:
         if getattr(mgr, "stack_mode", "") != "remap":
             return {"success": False, "message": "Quiet remap is no longer active", "_status": 409}
-        return mission.start(
-            zone_ids,
-            _parse_bool_opt(data, "vacuum", False), _parse_bool_opt(data, "brush", False),
-            _parse_bool_opt(data, "dock_after", False), lane_sp,
-            True, _parse_bool_opt(data, "auto_save", False), _parse_bool_opt(data, "skip_furniture_loops", True),
-            _lock_held=True,
-        )
+        flags, err = _parse_bool_fields(data, (("vacuum", False), ("brush", False), ("dock_after", False), ("auto_save", False), ("skip_furniture_loops", True)))
+        if err is not None:
+            return {"success": False, "message": err, "_status": 400}
+        return mission.start(zone_ids, flags["vacuum"], flags["brush"], flags["dock_after"], lane_sp, True, flags["auto_save"], flags["skip_furniture_loops"], _lock_held=True)
     finally:
         _MAPPING_OP_LOCK.release()
 
@@ -290,6 +287,13 @@ async def _h_clean_remap(mgr, mission, zone_ids, data: dict):
     return _json_with_status(await run_bg(_start_clean_in_remap, mgr, mission, zone_ids, data, lane_sp))
 
 
+async def _h_clean_normal(mission, zone_ids, data: dict):
+    flags, ferr = _parse_bool_fields(data, (("vacuum", True), ("brush", True), ("dock_after", True)))
+    if ferr is not None:
+        return web.json_response({"success": False, "message": ferr}, status=400)
+    return _json_with_status(await run_bg(mission.start, zone_ids, flags["vacuum"], flags["brush"], flags["dock_after"]))
+
+
 async def _h_clean(mgr, mission, request):
     if getattr(getattr(mgr, "calibrator", None), "active", False) is True:
         return web.json_response({"success": False, "message": "Stop hardware calibration before cleaning"}, status=409)
@@ -301,7 +305,7 @@ async def _h_clean(mgr, mission, request):
         return web.json_response({"success": False, "message": err}, status=400)
     if getattr(mgr, "stack_mode", "") == "remap":
         return await _h_clean_remap(mgr, mission, zone_ids, data)
-    return _json_with_status(await run_bg(mission.start, zone_ids, _parse_bool_opt(data, "vacuum", True), _parse_bool_opt(data, "brush", True), _parse_bool_opt(data, "dock_after", True)))
+    return await _h_clean_normal(mission, zone_ids, data)
 
 
 def _make_zone_handlers(mgr, mission) -> dict:

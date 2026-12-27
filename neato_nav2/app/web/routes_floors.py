@@ -17,14 +17,6 @@ from web.routes_control import run_bg
 from zones_manager import ZonesManager
 
 
-async def _read_json(request) -> dict:
-    try:
-        data = await request.json()
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
     mgr.last_preview = {"waypoints": [], "segments": [], "stats": {}}
     pose, known = load_persisted_pose(pose_path) if pose_path else ([0.0, 0.0, 0.0], False)

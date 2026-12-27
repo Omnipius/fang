@@ -146,7 +146,7 @@ def _resample_scan_ray(ranges_in: list, angle_min: float, angle_inc: float, deg:
     idx = _scan_ray_index(len(ranges_in), angle_min, angle_inc, deg)
     if idx < 0:
         return float("inf")
-    val = float(ranges_in[idx])
+    val = _safe_scan_float(ranges_in[idx])
     return val if (math.isfinite(val) and r_min <= val <= r_max) else float("inf")
 
 
@@ -280,7 +280,7 @@ class StandardRos2Backend(RobotBackend):
     def ingest_external_battery(self, msg) -> None:
         """Populate battery telemetry from external ROS 2 sensor_msgs/BatteryState."""
         d = self.driver
-        pct = float(getattr(msg, "percentage", float("nan")))
+        pct = _safe_scan_float(getattr(msg, "percentage", float("nan")))
         if math.isfinite(pct):
             scaled = pct * 100.0 if 0.0 <= pct <= 1.0 else pct
             val = max(0.0, min(100.0, scaled))

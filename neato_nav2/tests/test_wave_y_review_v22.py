@@ -74,14 +74,15 @@ class WaveYHomeAndApiTests(unittest.TestCase):
                 with open(yp, "w", encoding="utf-8") as fp:
                     fp.write(txt)
                 self.assertEqual(map_yaml.parse_map_yaml(yp)["image"], want)
-        seq = ["--- origin:", "  - 1.0", "  - 2.0", "resolution: 0.02"]
-        self.assertEqual(_replace_image_lines(seq, "map.pgm"), ["--- origin:", "  - 1.0", "  - 2.0", "image: map.pgm", "resolution: 0.02"])
-        sc = ["--- note: |", "    hello", "    image: not_a_key"]
-        self.assertEqual(_replace_image_lines(sc, "map.pgm"), ["--- note: |", "    hello", "    image: not_a_key", "image: map.pgm"])
+        seq = ["--- origin:", "      - 1.0", "      - 2.0", "    resolution: 0.02"]
+        self.assertEqual(_replace_image_lines(seq, "map.pgm"), ["--- origin:", "      - 1.0", "      - 2.0", "    image: map.pgm", "    resolution: 0.02"])
+        sc = ["--- note: |", "      hello", "      image: not_a_key", "    resolution: 0.02"]
+        self.assertEqual(_replace_image_lines(sc, "map.pgm"), ["--- note: |", "      hello", "      image: not_a_key", "    image: map.pgm", "    resolution: 0.02"])
 
     def test_bool_opt_zones_manager_floors_and_nav2_exited(self):
         self.assertTrue(rmh.parse_bool_opt({"vacuum": None}, "vacuum", True))
-        self.assertFalse(rmh.parse_bool_opt({"vacuum": "flase"}, "vacuum", False))
+        with self.assertRaises(ValueError):
+            rmh.parse_bool_opt({"vacuum": "flase"}, "vacuum", False)
         self.assertFalse(rmh.parse_bool_opt({"vacuum": "0.0"}, "vacuum", True))
         with tempfile.TemporaryDirectory() as td:
             zm = ZonesManager(path=os.path.join(td, "zones.json"))

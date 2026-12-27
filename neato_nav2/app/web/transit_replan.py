@@ -89,13 +89,30 @@ def _strip_furniture_loops_if_active(runner, patched: dict):
     patched["_segments"] = list(filter(_is_non_furniture_seg, patched.get("_segments") or []))
 
 
+def _nonempty_dict(obj):
+    return obj if (isinstance(obj, dict) and obj) else None
+
+
+def _runner_kin(runner) -> dict:
+    found = _nonempty_dict(getattr(runner, "kinematics", None)) or _nonempty_dict(getattr(getattr(runner, "_brush_guard", None), "kin", None))
+    if found is not None:
+        return found
+    from kinematics_calibrator import load_kinematics
+    return load_kinematics() or {}
+
+
+def _runner_wall_clearance_m(kin: dict) -> float:
+    from chassis_geom import chassis_half_w_m
+    return max(0.20, chassis_half_w_m(kin) + 0.03)
+
+
 def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
     """Try surgical local-patch replan on an existing zone plan before falling back to full plan_coverage."""
-    meta, ap = _runner_meta(runner), _ap()
+    meta, ap, kin = _runner_meta(runner), _ap(), _runner_kin(runner)
     patched = patch_zone_plan_local(
         zp, cur_xy, meta, ap["map_pgm"], ap["live_env_pgm"],
         keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
-        lane_spacing_m=_runner_lane_spacing(runner),
+        lane_spacing_m=_runner_lane_spacing(runner), kin=kin,
     )
     if patched is None:
         return runner._replan_single_zone(zp["zone_id"], cur_xy)
@@ -106,11 +123,11 @@ def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
 
 def try_local_edge_replan(runner, rs: dict, ring: list, ei: int, z_idx: int, zone_poly, pose_xy: tuple, max_ring_len: int = None):
     """Patch only the blocked arc of the active edge ring; returns new_ring or None."""
-    zp, ap = rs["zone_plans"][z_idx], _ap()
+    zp, ap, kin = rs["zone_plans"][z_idx], _ap(), _runner_kin(runner)
     res = patch_edge_ring_local(
         ring, ei, pose_xy, zone_poly, _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"],
         keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
-        zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="edge", max_ring_len=max_ring_len,
+        zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="edge", kin=kin, max_ring_len=max_ring_len,
     )
     if res is None:
         return None
@@ -161,8 +178,8 @@ def try_local_fl_replan(runner, rs: dict, fl: list, w_idx: int, fl_idx: int, z_i
     if not blocked:
         return False
     zp = rs["zone_plans"][z_idx]
-    ap = _ap()
-    res = patch_edge_ring_local(fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"], keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"], zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="furniture")
+    ap, kin = _ap(), _runner_kin(runner)
+    res = patch_edge_ring_local(fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"], keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"], zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="furniture", kin=kin)
     if res is None:
         return False
     _apply_local_fl_patch(runner, rs, zp, fl, w_idx, fl_idx, z_idx, res[0], active_floops)
@@ -198,20 +215,23 @@ def _apply_local_stripe_patch(runner, rs: dict, ctx: dict, zp: dict, z_idx: int,
 
 def try_local_stripe_replan(runner, rs: dict, ctx: dict, stripes: list, z_idx: int, zone_poly, pose_xy: tuple, cur_env: int, blocked: bool, sig, guard, target_xy: tuple):
     """Locally clip/bridge blocked stripe runs or insert short opened-floor stripes; returns new_rem or None."""
-    zp, ap = rs["zone_plans"][z_idx], _ap()
+    zp, ap, kin = rs["zone_plans"][z_idx], _ap(), _runner_kin(runner)
     zid, zname = zp.get("zone_id", ""), zp.get("zone_name", "")
+    wc = _runner_wall_clearance_m(kin)
     res = patch_stripes_local(
         stripes, ctx["idx"], pose_xy, zone_poly,
         float(zp.get("sweep_angle_deg", 0.0)), _runner_lane_spacing(runner),
         _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"],
         keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
-        zid=zid, zname=zname, tracker=rs.get("tracker"), blocked=blocked,
+        zid=zid, zname=zname, tracker=rs.get("tracker"), blocked=blocked, kin=kin, wall_clearance_m=wc,
     )
     if res is None or (blocked and int(res[1].get("affected_runs", 0)) == 0):
         return None
     new_rem, info = res
     _apply_local_stripe_patch(runner, rs, ctx, zp, z_idx, new_rem)
-    local_only = blocked or (runner._first_blocked_wp(new_rem, clearance_m=0.18) is not None)
+    from chassis_geom import chassis_half_w_m
+    blk_clr = max(0.18, chassis_half_w_m(kin) + 0.012)
+    local_only = blocked or (runner._first_blocked_wp(new_rem, clearance_m=blk_clr) is not None)
     _record_local_stripe_result(guard, zp, cur_env, pose_xy, target_xy, blocked, sig, local_only)
     runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Local stripe patch for {zname} ({info})")
     return new_rem

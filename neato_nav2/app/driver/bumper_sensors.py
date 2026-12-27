@@ -205,8 +205,8 @@ class BumperSensorsMixin:
         return chassis_point_clearance(px, py, d_front_x, d_half_w, rear_cx, shape="d_shape", corner_r=corner_r)
 
     @staticmethod
-    def _ray_tight_front_corner(r: float, deg: int, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float, lo_m: float = 0.16) -> bool:
-        if not (lo_m <= r <= 1.2):
+    def _ray_tight_front_corner(r: float, deg: int, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float, lo_m: float = 0.16, hi_m: float = 1.2) -> bool:
+        if not (lo_m <= r <= hi_m):
             return False
         px, py = lx_off + r * math.cos(math.radians(deg)), ly_off + r * math.sin(math.radians(deg))
         return px >= 0.06 and abs(py) <= (d_half_w + 0.025) and math.hypot(px, py) < thresh_m
@@ -215,9 +215,10 @@ class BumperSensorsMixin:
         if len(ranges) < 360:
             return False
         lo_m = float(getattr(self, "lds_min_range_m", 0.16))
+        hi_m = max(1.2, thresh_m + math.hypot(lx_off, ly_off) + 0.15)
         tight, deg = 0, 0
         while deg < 360 and tight < 2:
-            tight += int(self._ray_tight_front_corner(ranges[deg], deg, lx_off, ly_off, d_half_w, thresh_m, lo_m))
+            tight += int(self._ray_tight_front_corner(ranges[deg], deg, lx_off, ly_off, d_half_w, thresh_m, lo_m, hi_m=hi_m))
             deg += 1
         return tight >= 2
 

@@ -143,10 +143,10 @@ def find_best_flat_wall(ranges: list, min_width_m: float = 0.65, max_rms_m: floa
 
 
 def compute_imu_zero_bias(samples: list) -> tuple:
-    """Return median (imu_pitch_zero_deg, imu_roll_zero_deg) clamped to [-10, 10] deg."""
+    """Return median (imu_pitch_zero_deg, imu_roll_zero_deg) clamped to [-15, 15] deg."""
     if not samples:
         return 0.0, 0.0
-    return median_clamped(finite_col(samples, 0), -10.0, 10.0), median_clamped(finite_col(samples, 1), -10.0, 10.0)
+    return median_clamped(finite_col(samples, 0), -15.0, 15.0), median_clamped(finite_col(samples, 1), -15.0, 15.0)
 
 
 def _valid_ir_pairs(samples: list, d_half_w_mm: float) -> list:

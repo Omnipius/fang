@@ -62,9 +62,9 @@ def fmt_wall_err(m: dict, eff_target: float, use_side_wall: bool) -> str:
     return "disabled"
 
 
-def valid_fwd_range(r, lds_min_m: float = 0.14) -> bool:
+def valid_fwd_range(r, lds_min_m: float = 0.14, lds_max_m: float = 5.0) -> bool:
     rf = float(r)
-    return math.isfinite(rf) and lds_min_m <= rf <= 5.0
+    return math.isfinite(rf) and lds_min_m <= rf <= lds_max_m
 
 
 def steer_loop_step(owner, scan_ev, lat_off: float, use_side_wall: bool, eff_target: float, last_steer_ts: float) -> tuple:

@@ -53,8 +53,13 @@ from driver.geom_utils import wrap_angle
 
 class BumperRecoveryMixin:
     @staticmethod
-    def _min_lidar_sector(ranges: list, deg_lo: int, deg_hi: int, lds_min_m: float = 0.14, lds_max_m: float = 5.05) -> float:
-        vals = [ranges[d % 360] for d in range(deg_lo, deg_hi + 1) if math.isfinite(ranges[d % 360]) and lds_min_m < ranges[d % 360] <= lds_max_m]
+    def _scan_full(ranges: list) -> bool: return bool(ranges) and len(ranges) >= 360
+    @staticmethod
+    def _sector_val_ok(r, lo: float, hi: float) -> bool: return math.isfinite(r) and lo < r <= hi
+    @classmethod
+    def _min_lidar_sector(cls, ranges: list, deg_lo: int, deg_hi: int, lds_min_m: float = 0.14, lds_max_m: float = 5.05) -> float:
+        if not cls._scan_full(ranges): return 9.9
+        vals = [ranges[d % 360] for d in range(deg_lo, deg_hi + 1) if cls._sector_val_ok(ranges[d % 360], lds_min_m, lds_max_m)]
         return min(vals) if vals else 9.9
 
     @staticmethod
@@ -97,11 +102,10 @@ class BumperRecoveryMixin:
         protrusion = BumperRecoveryMixin._has_side_protrusion(ranges, deg_range, side_sign, lx_off, d_half_w, d_front_x, ry0, slope, blind_sectors=blind_sectors, lds_min_m=lds_min_m, lds_max_m=lds_max_m)
         return True, (fit_th if side_sign < 0 else -fit_th), wall_gap, protrusion
 
-    @staticmethod
-    def _valid_side_ray(ranges: list, d: int, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05):
+    @classmethod
+    def _valid_side_ray(cls, ranges: list, d: int, blind_sectors=None, lds_min_m: float = 0.14, lds_max_m: float = 5.05):
         from kinematics_calibrator_helpers import angle_in_blind_sectors
-        if angle_in_blind_sectors(d, blind_sectors):
-            return None
+        if not cls._scan_full(ranges) or angle_in_blind_sectors(d, blind_sectors): return None
         r = ranges[d % 360]
         return r if (math.isfinite(r) and lds_min_m < r <= lds_max_m) else None
 

@@ -89,10 +89,12 @@ def _is_top_level_key_line(ln: str) -> bool:
 
 
 def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
-    m = re.match(r"^(\s*yaml_filename:\s*)([^\r\n]*)", lines[i])
+    raw = lines[i]
+    body = raw.splitlines()[0] if raw else ""
+    m = re.match(r"^(\s*yaml_filename:\s*)", body)
     if not m:
         return False
-    lines[i] = f"{m.group(1)}{escaped}{lines[i][len(lines[i].rstrip('\r\n')):]}"
+    lines[i] = f"{m.group(1)}{escaped}{raw[len(body):]}"
     return True
 
 

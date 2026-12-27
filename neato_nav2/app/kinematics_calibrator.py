@@ -79,12 +79,13 @@ def _coerce_value(val, default_val):
     return coerce_value(val, default_val)
 
 
+def _is_blank_enum_override(k: str, val) -> bool:
+    return k in ("chassis_shape", "wall_sensor") and isinstance(val, str) and not val.strip()
 def _apply_norm_field(out: dict, raw: dict, k: str, default_val):
-    if k in raw and raw[k] is not None: out[k] = coerce_kin_field(k, raw[k], default_val)
-
-
-def _sync_round_dims(out: dict, raw=None) -> dict:
-    return sync_derived_turret_dims(out, raw)
+    val = raw.get(k)
+    if val is None or _is_blank_enum_override(k, val): return
+    out[k] = coerce_kin_field(k, val, default_val)
+def _sync_round_dims(out: dict, raw=None) -> dict: return sync_derived_turret_dims(out, raw)
 
 
 def _normalize_kinematics(raw: dict | None) -> dict:

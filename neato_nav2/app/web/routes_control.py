@@ -233,12 +233,24 @@ def clear_all_errors(mgr, mission) -> dict:
     return mgr.clear_error()
 
 
+def _parse_preset_opt(body: dict) -> tuple:
+    raw = body.get("preset", "normal")
+    if not isinstance(raw, str):
+        return None, "preset must be a string"
+    preset = raw.strip().lower()
+    return (preset, None) if preset in ("eco", "normal", "turbo") else (None, f"Invalid suction preset: {preset}")
+
+
 async def _h_suction_preset(request):
-    from web.routes_control_helpers import _ctx, read_json_dict
+    from web.routes_control_helpers import _ctx
+    from web.routes_zones import _read_json_obj_strict
+    body, body_err = await _read_json_obj_strict(request)
+    if body_err is not None:
+        return web.json_response({"success": False, "message": body_err}, status=400)
+    preset, perr = _parse_preset_opt(body)
+    if perr is not None:
+        return web.json_response({"success": False, "message": perr}, status=400)
     mgr = _ctx(request)["mgr"]
-    preset = str((await read_json_dict(request)).get("preset", "normal")).strip().lower()
-    if preset not in ("eco", "normal", "turbo"):
-        return web.json_response({"success": False, "message": f"Invalid suction preset: {preset}"}, status=400)
     mgr.suction_preset = preset
     res = await _json_bg(mgr.call_driver, "POST", "/internal/suction_preset", {"preset": preset}, 10.0) if mgr.is_running() else web.json_response({"success": True, "preset": preset})
     if mgr.mqtt_bridge:

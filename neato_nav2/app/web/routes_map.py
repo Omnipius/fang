@@ -26,28 +26,16 @@ from web.config import (
 )
 from web.mission_runner import mission_is_busy
 from web.map_render import (  # noqa: F401
-    _apply_live_env_tint,
-    _load_ir_array,
-    _overlay_ir_agreement,
-    _overlay_ir_discrepancies,
-    _overlay_lidar_layer,
-    _overlay_sensor_markers,
-    _paint_feature_marker,
-    _pick_layer_pgm,
-    _render_composite_map_png,
-    _render_ir_layer_png,
-    _render_static_map_png as _render_static_map_png_impl,
+    _apply_live_env_tint, _load_ir_array, _overlay_ir_agreement, _overlay_ir_discrepancies,
+    _overlay_lidar_layer, _overlay_sensor_markers, _paint_feature_marker, _pick_layer_pgm,
+    _render_composite_map_png, _render_ir_layer_png, _render_static_map_png as _render_static_map_png_impl,
 )
 from web.routes_control import _json_bg, run_bg
 from web.routes_map_helpers import (
-    apply_patches_to_file as _apply_patches_to_file,
-    copy_map_atomic as _copy_map_atomic,
-    extract_valid_patches as _extract_valid_patches,
-    invalid_zone_ids as _invalid_zone_ids,
-    parse_bool_opt as _parse_bool_opt,
-    parse_lane_spacing_opt as _parse_lane_spacing_opt,
-    parse_layer_flags as _parse_layer_flags,
-    parse_mapping_mode as _parse_mapping_mode,
+    apply_patches_to_file as _apply_patches_to_file, copy_map_atomic as _copy_map_atomic,
+    extract_valid_patches as _extract_valid_patches, invalid_zone_ids as _invalid_zone_ids,
+    parse_bool_fields as _parse_bool_fields, parse_lane_spacing_opt as _parse_lane_spacing_opt,
+    parse_layer_flags as _parse_layer_flags, parse_mapping_mode as _parse_mapping_mode,
     remove_file_quiet as _remove_file_quiet,
 )
 
@@ -303,14 +291,16 @@ def _mission_busy_label(mission) -> str:
 def _quiet_remap_body_err(mission, data: dict):
     if not isinstance(data, dict): return "Request body must be a JSON object"
     return f"Cannot start quiet remap while mission is {_mission_busy_label(mission)}" if mission_is_busy(mission) else None
+def _quiet_remap_opts_res(data: dict, zone_ids, ls: float) -> tuple:
+    flags, ferr = _parse_bool_fields(data, (("auto_save", True), ("skip_furniture_loops", True)))
+    return (None, ferr, 400) if ferr is not None else ({"zone_ids": zone_ids, "lane_spacing_m": ls, **flags}, None, 200)
 def _validate_quiet_remap_req_status(mission, data: dict) -> tuple:
     if not isinstance(data, dict): return None, "Request body must be a JSON object", 400
     if mission_is_busy(mission): return None, f"Cannot start quiet remap while mission is {_mission_busy_label(mission)}", 409
     zone_ids = data.get("zone_ids")
     if _invalid_zone_ids(zone_ids): return None, "zone_ids must be a non-empty list when provided", 400
     ls, err = _parse_lane_spacing_opt(data)
-    if err is not None: return None, err, 400
-    return {"zone_ids": zone_ids, "lane_spacing_m": ls, "auto_save": _parse_bool_opt(data, "auto_save", True), "skip_furniture_loops": _parse_bool_opt(data, "skip_furniture_loops", True)}, None, 200
+    return (None, err, 400) if err is not None else _quiet_remap_opts_res(data, zone_ids, ls)
 def _validate_quiet_remap_req(mission, data: dict):
     opts, err, _code = _validate_quiet_remap_req_status(mission, data)
     return opts, err
@@ -356,7 +346,10 @@ def _start_standard_mapping_locked(mgr, mission, data: dict, mode: str) -> dict:
         return {"success": False, "message": "Stop hardware calibration before starting mapping", "_status": 409}
     if mission_is_busy(mission):
         return {"success": False, "message": "Stop active cleaning mission before starting mapping", "_status": 409}
-    return mgr.start_mapping(mode, _parse_bool_opt(data, "dry_run", False), 35.0, _parse_bool_opt(data, "auto_save", True), _parse_bool_opt(data, "auto_calibrate", False))
+    flags, ferr = _parse_bool_fields(data, (("dry_run", False), ("auto_save", True), ("auto_calibrate", False)))
+    if ferr is not None:
+        return {"success": False, "message": ferr, "_status": 400}
+    return mgr.start_mapping(mode, flags["dry_run"], 35.0, flags["auto_save"], flags["auto_calibrate"])
 
 
 def _start_mapping_mode_sync(mgr, mission, data: dict) -> dict:
@@ -476,7 +469,10 @@ async def _handle_map_patch_cells_req(request, mgr, mission=None):
     patches = _extract_valid_patches(data)
     if patches is None:
         return web.json_response({"error": "valid patches list required"}, status=400)
-    res = await run_bg(_do_map_patch_cells, mgr, patches, _parse_bool_opt(data, "include_raw", False), mission)
+    flags, ferr = _parse_bool_fields(data, (("include_raw", False),))
+    if ferr is not None:
+        return web.json_response({"error": ferr}, status=400)
+    res = await run_bg(_do_map_patch_cells, mgr, patches, flags["include_raw"], mission)
     status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
     return web.json_response(res, status=status)
 

@@ -2372,12 +2372,25 @@ function handlePointerUp(ev) {
   }
 }
 
+function resetCalibDisplay() {
+  clearCalibTimer();
+  hasCalibDraft = false;
+  activeCalibFlag = false;
+  setCalibStepTexts({});
+  ['calib_user_summary', 'calib_summary', 'calib_cpp'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.innerText = '';
+  });
+  const stEl = document.getElementById('calib_status');
+  if (stEl) { stEl.innerText = 'Loading calibration...'; stEl.style.color = 'var(--muted)'; }
+  setBtnDisabled('btn_calib_apply', true);
+}
 function openCalib() {
   closeMenus();
   calibModalEpoch++;
   calibCancelPending = false;
   calibPreserveErr = false;
-  setCalibStatusText('Loading calibration...');
+  resetCalibDisplay();
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
   else if (dlg) dlg.style.display = 'block';
@@ -2445,7 +2458,7 @@ function setCalibStepTexts(d) {
 }
 function scheduleCalibPoll(active) {
   if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
-  if (active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
+  if (active && calibModalVisible() && !document.hidden) calibTimer = setTimeout(refreshCalib, 800);
 }
 function shouldKeepCalibStatus(c, opts) {
   return Boolean(opts.preserveStatus || ((opts.preserveWhileActive || calibCancelPending || calibPreserveErr) && c.active));
@@ -2493,15 +2506,15 @@ function setCalibStatusText(msg, isErr = false) {
 }
 function handleCalibActionError(e) {
   calibLoadSeq++;
-  clearCalibTimer();
+  scheduleCalibPoll(activeCalibFlag);
   calibCancelPending = false;
   calibPreserveErr = true;
   setCalibStatusText(`ERROR: ${e.message || e}`, true);
   if (e?.status === 409) { void poll(); void refreshCalib({ preserveStatus: true }); }
 }
-function applyImmediateCalibRes(res, okMsg) {
+function applyImmediateCalibRes(res, okMsg, onlyWhileActive = false) {
   if (res?.status && typeof res.status === 'object') {
-    renderCalibData(res.status, okMsg ? { preserveStatus: true } : {});
+    renderCalibData(res.status, calibRefreshOpts(okMsg, onlyWhileActive));
   } else if (res?.started) {
     activeCalibFlag = true; syncButtonStates(); scheduleCalibPoll(true);
   }
@@ -2516,13 +2529,13 @@ function calibRefreshOpts(okMsg, onlyWhileActive) {
 async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false) {
   if (calibActionStale(actionEpoch)) return;
   if (res?.success === false) {
-    calibLoadSeq++; clearCalibTimer(); calibCancelPending = false; calibPreserveErr = true;
+    calibLoadSeq++; scheduleCalibPoll(activeCalibFlag); calibCancelPending = false; calibPreserveErr = true;
     setCalibStatusText(`ERROR: ${res.error || res.message || 'Calibration failed'}`, true);
     return;
   }
   if (onlyWhileActive) calibCancelPending = true;
-  applyImmediateCalibRes(res, okMsg);
-  if (okMsg) setCalibStatusText(okMsg);
+  applyImmediateCalibRes(res, okMsg, onlyWhileActive);
+  if (okMsg && (!onlyWhileActive || activeCalibFlag)) setCalibStatusText(okMsg);
   await refreshCalib(calibRefreshOpts(okMsg, onlyWhileActive));
 }
 async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false) {
@@ -2609,6 +2622,11 @@ function onCalibModalClose() {
   calibLoadSeq++; calibCancelPending = false; calibPreserveErr = false;
   clearCalibTimer();
 }
+function onVisibilityChange() {
+  if (document.hidden) { clearPollTimer(); clearCalibTimer(); resetPointerState(); return; }
+  void poll();
+  if (activeCalibFlag && calibModalVisible()) void refreshCalib();
+}
 function bindControlInputs() {
   MAP_LAYER_IDS.forEach(([_k, id]) => document.getElementById(id)?.addEventListener('change', toggleMapLayers));
   document.getElementById('layer_outlines_cb')?.addEventListener('change', (ev) => { showOutlines = !!ev?.target?.checked; saveLayerPrefs(); draw(); });
@@ -2616,7 +2634,7 @@ function bindControlInputs() {
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
   document.getElementById('theme_select')?.addEventListener('change', (ev) => { applyTheme(ev.target.value); saveUiPrefs(); });
   document.getElementById('calib_modal')?.addEventListener('close', onCalibModalClose);
-  document.addEventListener?.('visibilitychange', () => { if (document.hidden) { clearPollTimer(); resetPointerState(); } else void poll(); });
+  document.addEventListener?.('visibilitychange', onVisibilityChange);
   window.addEventListener?.('blur', resetPointerState);
   bindMenuDismiss();
   document.addEventListener?.('keydown', handleKeydown);
@@ -2757,7 +2775,10 @@ cv.addEventListener('touchmove', (ev) => {
   }
 }, { passive: false });
 const onTouchEnd = (ev) => {
-  if (touchPinching && (!ev.touches || ev.touches.length < 2)) endPinch();
+  if (touchPinching && (!ev.touches || ev.touches.length < 2)) {
+    activePointers.clear();
+    endPinch();
+  }
 };
 cv.addEventListener('touchend', onTouchEnd);
 cv.addEventListener('touchcancel', onTouchEnd);

@@ -327,8 +327,12 @@ def _start_calib_step_locked(mgr, mission, calibrator, step_name: str) -> tuple:
     try: return _try_start_calib_unlocked(mgr, mission, calibrator, step_name)
     finally: _MAPPING_OP_LOCK.release()
 async def h_calib_step(request):
-    c = _ctx(request)
-    step_name = str((await read_json_dict(request)).get("step", "")).strip()
+    from web.routes_zones import _read_json_obj_strict
+    body, body_err = await _read_json_obj_strict(request)
+    if body_err is not None: return web.json_response({"error": body_err}, status=400)
+    raw_step = body.get("step", "")
+    if not isinstance(raw_step, str) or not raw_step.strip(): return web.json_response({"error": "step must be a non-empty string"}, status=400)
+    c, step_name = _ctx(request), raw_step.strip()
     status, err, code = await run_bg(_start_calib_step_locked, c["mgr"], c["mission"], c["calibrator"], step_name)
     return web.json_response({"error": err}, status=code) if err else web.json_response({"started": True, "step": step_name, "status": status})
 async def h_calib_apply(request):
@@ -424,9 +428,10 @@ def _stop_with_failsafe(mgr, mission, start_dock_fn, dock_after: bool) -> dict:
 
 
 async def h_stop(request):
-    from web.routes_map_helpers import parse_bool_opt
+    from web.routes_map_helpers import read_strict_json_bool
+    dock_after, err = await read_strict_json_bool(request, "dock", False)
+    if err is not None: return web.json_response({"error": err}, status=400)
     c = _ctx(request)
-    dock_after = parse_bool_opt(await read_json_dict(request), "dock", False)
     return web.json_response(await run_bg(_stop_with_failsafe, c["mgr"], c["mission"], c["start_dock"], dock_after))
 
 
@@ -462,9 +467,10 @@ async def h_initialpose(request):
 
 
 async def h_relocalize(request):
-    from web.routes_map_helpers import parse_bool_opt
-    data = await read_json_dict(request)
-    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/relocalize", {"force_global": parse_bool_opt(data, "force_global", False)}, 20.0)
+    from web.routes_map_helpers import read_strict_json_bool
+    force_global, err = await read_strict_json_bool(request, "force_global", False)
+    if err is not None: return web.json_response({"error": err}, status=400)
+    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/relocalize", {"force_global": force_global}, 20.0)
 
 
 async def h_engage(request):

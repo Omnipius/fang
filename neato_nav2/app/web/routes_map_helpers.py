@@ -98,7 +98,7 @@ def parse_lane_spacing_opt(data: dict) -> tuple:
         return None, "lane_spacing_m must be a finite number"
     try:
         ls = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, "lane_spacing_m must be a finite number"
     return (ls, None) if (math.isfinite(ls) and 0.15 <= ls <= 1.50) else (None, "lane_spacing_m must be between 0.15 and 1.50")
 
@@ -142,28 +142,64 @@ def parse_mapping_mode(data) -> tuple:
 
 
 _TRUE_STRS = ("1", "true", "yes", "on")
-_FALSE_STRS = ("0", "false", "no", "off", "", "0.0")
+_FALSE_STRS = ("0", "false", "no", "off")
 
 
-def _parse_bool_str(raw: str, default: bool) -> bool:
+def _parse_bool_num(raw) -> bool:
+    try:
+        fv = float(raw)
+    except OverflowError as exc:
+        raise ValueError("Boolean value must be finite") from exc
+    if not math.isfinite(fv):
+        raise ValueError("Boolean value must be finite")
+    return bool(fv)
+
+
+def _parse_bool_str(raw: str) -> bool:
     norm = raw.strip().lower()
     if norm in _TRUE_STRS:
         return True
-    return False if norm in _FALSE_STRS else default
+    if norm in _FALSE_STRS:
+        return False
+    if not norm:
+        raise ValueError("Invalid boolean string: ''")
+    try:
+        return _parse_bool_num(float(norm))
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid boolean value: {raw!r}") from exc
 
 
-def _parse_bool_num(raw, default: bool) -> bool:
-    return bool(raw) if math.isfinite(float(raw)) else default
-
-
-def _parse_bool_val(raw, default: bool) -> bool:
+def _parse_nonnull_bool(raw, key: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
     if isinstance(raw, str):
-        return _parse_bool_str(raw, default)
-    return _parse_bool_num(raw, default) if isinstance(raw, (int, float)) else default
+        return _parse_bool_str(raw)
+    if isinstance(raw, (int, float)):
+        return _parse_bool_num(raw)
+    raise ValueError(f"Invalid boolean value for '{key}'")
 
 
 def parse_bool_opt(data: dict, key: str, default: bool) -> bool:
     raw = data.get(key, default) if isinstance(data, dict) else default
-    if raw is None:
-        return default
-    return raw if isinstance(raw, bool) else _parse_bool_val(raw, default)
+    return default if raw is None else _parse_nonnull_bool(raw, key)
+
+
+def parse_bool_fields(data: dict, specs: tuple) -> tuple:
+    out = {}
+    try:
+        for key, default in specs:
+            out[key] = parse_bool_opt(data, key, default)
+    except ValueError as exc:
+        return None, str(exc)
+    return out, None
+
+
+async def read_strict_json_bool(request, key: str, default: bool) -> tuple:
+    from web.routes_zones import _read_json_obj_strict
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return None, err
+    try:
+        return parse_bool_opt(body, key, default), None
+    except ValueError as exc:
+        return None, str(exc)

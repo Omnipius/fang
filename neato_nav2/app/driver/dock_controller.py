@@ -146,8 +146,9 @@ class DockControllerMixin:
         if len(self.last_ranges) < 360:
             return []
         min_r = float(getattr(self, "lds_min_range_m", 0.14))
+        max_r = float(getattr(self, "lds_max_range_m", 5.0))
         raw = (self.last_ranges[d % 360] for d in range(start_deg, end_deg))
-        return list(filter(lambda r: min_r <= r <= 5.0, raw))
+        return list(filter(lambda r: math.isfinite(r) and min_r <= r <= max_r, raw))
 
     def _rear_tight_fwd_open(self) -> bool:
         from chassis_geom import turret_extent_front_m, turret_extent_rear_m
@@ -191,16 +192,17 @@ class DockControllerMixin:
             return pull_mm
         from chassis_geom import turret_extent_front_m
         min_r = float(getattr(self, "lds_min_range_m", 0.14))
+        max_r = float(getattr(self, "lds_max_range_m", 5.0))
         kin = getattr(self, "kinematics", None)
         clr_m = turret_extent_front_m(kin) + 0.10
-        fwd_vals = [float(r) for r in self.last_ranges[335:] + self.last_ranges[:26] if valid_fwd_range(r, lds_min_m=min_r)]
+        fwd_vals = [float(r) for r in self.last_ranges[335:] + self.last_ranges[:26] if valid_fwd_range(r, lds_min_m=min_r, lds_max_m=max_r)]
         return min(pull_mm, int((min(fwd_vals) - clr_m) * 1000)) if fwd_vals else pull_mm
 
     @staticmethod
     def _dock_need_dist(m: dict, y_err, t_rear: float = 0.09) -> float:
         if bump_or_notch_missing(m) and float(m.get("d_back", 1.0)) < max(0.42, t_rear + 0.33):
             return max(0.48, t_rear + 0.39)
-        return max(0.28, 0.16 + 2.8 * abs(y_err)) if (y_err is not None and abs(y_err) > 0.04) else 0.0
+        return max(0.28, t_rear + 0.19, t_rear + 0.07 + 2.8 * abs(y_err)) if (y_err is not None and abs(y_err) > 0.04) else 0.0
 
     def _dock_pull_forward_if_tight(self, m: dict, y_err):
         from chassis_geom import turret_extent_rear_m

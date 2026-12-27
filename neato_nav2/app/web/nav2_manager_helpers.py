@@ -48,11 +48,60 @@ def _kill_proc_group_sigs(proc, pgid: int) -> None:
         idx += 1
 
 
-def terminate_proc_group(proc) -> None:
+def _resolve_proc_pgid(proc):
     try:
-        _kill_proc_group_sigs(proc, os.getpgid(proc.pid))
+        return os.getpgid(proc.pid)
+    except (ProcessLookupError, OSError):
+        return getattr(proc, "pid", None)
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def _send_pgid_sig(pgid: int, sig, wait_s: float) -> bool:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, OSError):
+        return True
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline and _pgid_alive(pgid):
+        time.sleep(0.05)
+    return not _pgid_alive(pgid)
+
+
+def _reap_orphan_pgid(pgid: int) -> None:
+    if not _pgid_alive(pgid):
+        return
+    if not _send_pgid_sig(pgid, signal.SIGTERM, 2.0):
+        _send_pgid_sig(pgid, signal.SIGKILL, 1.0)
+
+
+def terminate_proc_group(proc) -> None:
+    pgid = _resolve_proc_pgid(proc)
+    if pgid is None:
+        return
+    try:
+        if proc.poll() is not None:
+            _reap_orphan_pgid(pgid)
+        else:
+            _kill_proc_group_sigs(proc, pgid)
     except (ProcessLookupError, OSError):
         pass
+
+
+def reap_dead_proc(mgr, dead_proc) -> None:
+    if hasattr(mgr, "_reset_http_conn"):
+        mgr._reset_http_conn()
+    if hasattr(mgr, "_terminate_proc_group"):
+        mgr._terminate_proc_group(dead_proc)
+    zm = getattr(mgr, "zones_mgr", None)
+    n_ko = count_enabled_keepouts(zm) if zm is not None else 0
+    apply_idle_mode(mgr, n_ko)
 
 
 def count_enabled_keepouts(zones_mgr) -> int:

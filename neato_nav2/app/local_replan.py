@@ -123,16 +123,18 @@ def _load_map_meta(map_pgm: str, live_env_pgm: str, meta: dict):
     return base_arr, live_arr, res, float(meta["origin"][0]), float(meta["origin"][1])
 
 
-def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w):
+def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w, chassis_shape="d_shape"):
     static_free = bsub >= 230
     live_added = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
     live_cleared = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
     free = (static_free | live_cleared) & (~live_added)
     solid_obs, small_obs = _split_solid_and_small_obs(~free, (static_free & disp_occ) & (~live_cleared), res)
     free_solid = (~solid_obs) & (~keepout_sub)
-    safe_walls = _disk_erosion(free_solid, max(1, int(round(wall_clearance_m / res))))
+    eff_wall = max(float(wall_clearance_m), float(d_half_w) + 0.03)
+    safe_walls = _disk_erosion(free_solid, max(1, int(round(eff_wall / res))))
     wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
-    edge_safe_walls = _box_erosion(free_solid, max(1, int(math.floor((wall_offset_m / res) - 0.5))))
+    edge_erode = _disk_erosion if chassis_shape == "round" else _box_erosion
+    edge_safe_walls = edge_erode(free_solid, max(1, int(math.floor((wall_offset_m / res) - 0.5))))
     has_small = bool(np.any(small_obs))
     leg_blocked = _disk_dilation(small_obs, max(1.0, max(float(leg_clearance_m), d_half_w + 0.025) / res)) if has_small else np.zeros_like(free, dtype=bool)
     tight_blocked = _disk_dilation(small_obs, max(1.0, (d_half_w + 0.015) / res)) if has_small else np.zeros_like(free, dtype=bool)
@@ -145,12 +147,12 @@ def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_
 
 
 def _roi_kin_fields(kin: dict, d_half_w: float) -> dict:
-    from chassis_geom import _opt_float, chassis_front_x_m, chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape
+    from chassis_geom import _opt_float, chassis_front_x_m, chassis_radius_m, chassis_rear_radius_m, normalize_chassis_shape, normalize_wall_sensor
     shape = normalize_chassis_shape(kin)
     return {
         "d_half_w": d_half_w, "d_front_x": chassis_front_x_m(kin), "d_rear_r": chassis_rear_radius_m(kin),
         "chassis_shape": shape, "chassis_radius_m": chassis_radius_m(kin) if shape == "round" else None,
-        "corner_r": _opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5),
+        "corner_r": _opt_float(kin, "corner_r", 0.018, lo=0.0, hi=0.5), "wall_sensor": normalize_wall_sensor(kin),
     }
 
 
@@ -178,13 +180,13 @@ def build_local_roi_masks(
     if roi_bounds_empty(r0, r1, c0, c1):
         return None
     kin = kin or {}
-    from chassis_geom import chassis_half_w_m
+    from chassis_geom import chassis_half_w_m, normalize_chassis_shape
     d_half_w = chassis_half_w_m(kin)
     masks = _build_roi_mask_dict(
         base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1],
         _load_opt_crop(keepout_pgm, (h, w), r0, r1, c0, c1, 230),
         _load_opt_crop(display_pgm, (h, w), r0, r1, c0, c1, 100),
-        res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w,
+        res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w, normalize_chassis_shape(kin),
     )
     roi_h, roi_w = r1 - r0, c1 - c0
     return {
@@ -288,7 +290,7 @@ def _chain_to_patch_wps(chain: list, roi: dict, start_xy: tuple, goal_xy: tuple,
     drives = _subdivide_waypoints_max_step(
         _pts_to_drives(pts, goal_xy, zid, zname, phase), max_step_m=1.0,
         solid_obs=roi["solid_obs"], nav_mask=roi["edge_safe_tight"],
-        res=roi["res"], ox=roi["ox"], oy=roi["oy"], h=roi["h"], w=roi["w"], d_half_w=roi["d_half_w"],
+        res=roi["res"], ox=roi["ox"], oy=roi["oy"], h=roi["h"], w=roi["w"], d_half_w=roi["d_half_w"], wall_sensor=roi.get("wall_sensor", "right"),
     )
     return _insert_patch_rotates(drives, pts, start_xy, zid, zname, phase)
 

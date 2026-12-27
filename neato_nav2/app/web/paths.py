@@ -325,8 +325,10 @@ def _floor_ids_set(idx: dict) -> set:
     return {str(f.get("id")) for f in idx.get("floors", [])}
 
 
-def _require_nonempty_floor_name(name: str) -> str:
-    clean_name = str(name or "").strip()
+def _require_nonempty_floor_name(name) -> str:
+    if not isinstance(name, str):
+        raise ValueError("Floor name must be a string")
+    clean_name = name.strip()
     if not clean_name:
         raise ValueError("Floor name is required")
     return clean_name
@@ -358,8 +360,16 @@ def _resolve_reserved_floor_id(fid: str, explicit: str) -> str:
     return f"{fid}_floor"
 
 
-def _resolve_new_floor_id(clean_name: str, floor_id: str, existing_ids: set) -> str:
-    explicit = str(floor_id or "").strip()
+def _clean_floor_id_str(floor_id) -> str:
+    if floor_id is None:
+        return ""
+    if not isinstance(floor_id, str):
+        raise ValueError("Floor id must be a string")
+    return floor_id.strip()
+
+
+def _resolve_new_floor_id(clean_name: str, floor_id, existing_ids: set) -> str:
+    explicit = _clean_floor_id_str(floor_id)
     fid = _resolve_reserved_floor_id(slugify_floor_id(explicit or clean_name, "floor"), explicit)
     return fid if explicit else _dedupe_floor_id(fid, existing_ids)
 

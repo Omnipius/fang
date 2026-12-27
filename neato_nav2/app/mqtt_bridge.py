@@ -154,8 +154,16 @@ class MqttBridge:
 
     @staticmethod
     def _clean_str_list(items) -> list:
-        out = [str(z).strip() for z in items if str(z).strip()]
+        out = [z.strip() for z in items if isinstance(z, str) and z.strip()]
         return out or None
+
+    @staticmethod
+    def _mqtt_bool(data: dict, key: str, default: bool) -> bool:
+        from web.routes_map_helpers import parse_bool_opt
+        try:
+            return parse_bool_opt(data, key, default)
+        except ValueError:
+            return default
 
     @classmethod
     def _parse_zone_ids(cls, raw_ids) -> list:
@@ -181,9 +189,9 @@ class MqttBridge:
         if isinstance(parsed, dict):
             return (
                 cls._parse_zone_ids(parsed.get("zone_ids")),
-                bool(parsed.get("vacuum", True)),
-                bool(parsed.get("brush", True)),
-                bool(parsed.get("dock_after", True)),
+                cls._mqtt_bool(parsed, "vacuum", True),
+                cls._mqtt_bool(parsed, "brush", True),
+                cls._mqtt_bool(parsed, "dock_after", True),
             )
         return None, True, True, True
 
