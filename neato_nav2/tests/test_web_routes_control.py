@@ -93,7 +93,7 @@ class _FakeMgr:
         self.last_preview = {"waypoints": [1, 2]}
         self.last_activity_ts = time.monotonic()
         self.meta = {"width": 100, "height": 80, "resolution": 0.05, "origin": [0.0, 0.0, 0.0]}
-        self.status = {"engaged": engaged, "fuel_pct": 85, "raw_fuel_pct": 88, "ext_pwr": 0, "amcl": [1.0, 2.0, 0.5]}
+        self.status = {"engaged": engaged, "fuel_pct": 85, "fuel_valid": True, "raw_fuel_pct": 88, "ext_pwr": 0, "amcl": [1.0, 2.0, 0.5]}
         self.nav_state = nav_state
         self.logger = MagicMock()
         self.mqtt_bridge = MagicMock()

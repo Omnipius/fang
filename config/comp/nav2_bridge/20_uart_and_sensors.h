@@ -558,7 +558,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   clear_lds_scan_cache();
   float rw_px[64], rw_ry[64];
   int n_rw = 0;
-  for (int deg = 0; deg < 360; deg += 2) {
+  for (int deg = 0; wall_sensor_side != 0 && deg < 360; deg += 2) {
     if (is_pillar_blind_deg(deg)) continue;
     uint16_t dm = dist_mm[deg];
     if (dm < lds_min_mm || dm > lds_max_mm) continue;
@@ -569,7 +569,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px_w = (px_raw + py_raw * u) * inv_s;
     float py_w = (py_raw - px_raw * u) * inv_s;
-    float ry_w = -py_w;
+    float ry_w = (wall_sensor_side > 0) ? py_w : -py_w;
     if (px_w >= -0.26f && px_w <= 0.34f &&
         ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
         n_rw < 64) {

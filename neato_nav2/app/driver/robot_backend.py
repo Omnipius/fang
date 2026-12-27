@@ -265,7 +265,7 @@ class StandardRos2Backend(RobotBackend):
         d.last_ranges, d.valid_rays = ranges, valid
         self._publish_resampled_scan(msg, ranges, r_min, r_max)
         if hasattr(d, "_record_scan_rate"):
-            d._record_scan_rate()
+            d._record_scan_rate(time.monotonic())
         odom = (float(getattr(d, "odom_x", 0.0)), float(getattr(d, "odom_y", 0.0)), float(getattr(d, "odom_th", 0.0)))
         d.latest_scan_xy = d._project_scan_xy(ranges, *odom)
         d._queue_chamfer_scan(ranges, odom, None, None)

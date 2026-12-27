@@ -78,7 +78,7 @@ def enqueue_hole_nbrs(holes: np.ndarray, vis: np.ndarray, q: deque, r: int, c: i
         _mark_nbr_if_open(holes, vis, q, r + dr, c + dc, hh, ww)
 
 
-def build_hole_loop(comp: list, shape: tuple, edge_cleanable: np.ndarray, inside_shift_cells: float, min_area_m2: float, res: float, clean_fn):
+def build_hole_loop(comp: list, shape: tuple, edge_cleanable: np.ndarray, inside_shift_cells: float, min_area_m2: float, res: float, clean_fn, wall_sensor: str = "right"):
     if len(comp) * res * res < min_area_m2:
         return None
     hole_mask = np.zeros(shape, dtype=bool)
@@ -88,7 +88,7 @@ def build_hole_loop(comp: list, shape: tuple, edge_cleanable: np.ndarray, inside
     if not polys:
         return None
     polys.sort(key=len, reverse=True)
-    loop = clean_fn(polys[0], inside_shift_cells=inside_shift_cells, mask=edge_cleanable, is_hole=True, res=res)
+    loop = clean_fn(polys[0], inside_shift_cells=inside_shift_cells, mask=edge_cleanable, is_hole=True, res=res, wall_sensor=wall_sensor)
     return loop if len(loop) >= 4 else None
 
 

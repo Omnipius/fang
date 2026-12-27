@@ -455,6 +455,8 @@ inline float rot_last_th = 0.0f;
 inline float rot_backed_m = 0.0f;
 inline float rot_back_ox = 0.0f;
 inline float rot_back_oy = 0.0f;
+inline bool chassis_is_round = false;
+inline int wall_sensor_side = -1;  // -1=right, +1=left, 0=none
 
 inline void reset_lds_tap_stats() {
   lds_tap_rx_bytes = 0;
@@ -1835,7 +1837,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
   clear_lds_scan_cache();
   float rw_px[64], rw_ry[64];
   int n_rw = 0;
-  for (int deg = 0; deg < 360; deg += 2) {
+  for (int deg = 0; wall_sensor_side != 0 && deg < 360; deg += 2) {
     if (is_pillar_blind_deg(deg)) continue;
     uint16_t dm = dist_mm[deg];
     if (dm < lds_min_mm || dm > lds_max_mm) continue;
@@ -1846,7 +1848,7 @@ inline void compute_lds_edge_scan_cache(const uint16_t dist_mm[360], float scan_
     float inv_s = 1.0f / (1.0f + 0.5f * u * u);
     float px_w = (px_raw + py_raw * u) * inv_s;
     float py_w = (py_raw - px_raw * u) * inv_s;
-    float ry_w = -py_w;
+    float ry_w = (wall_sensor_side > 0) ? py_w : -py_w;
     if (px_w >= -0.26f && px_w <= 0.34f &&
         ry_w >= (d_half_w - 0.02f) && ry_w <= (d_half_w + 0.28f) &&
         n_rw < 64) {
@@ -2407,6 +2409,10 @@ inline bool find_carrot(float mx, float my, float base_lookahead, float &cx, flo
 }
 
 inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
+  if (chassis_is_round) {
+    float r_eff = fmaxf(d_rear_r, half_w_eff);
+    return sqrtf(lx * lx + ly * ly) - r_eff;
+  }
   // Never shrink front bumper reach inward when half_w_eff < d_half_w.
   float fx = d_front_x + fmaxf(0.0f, half_w_eff - d_half_w);
   if (fx < 0.120f) fx = 0.120f;
@@ -3273,7 +3279,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 7 && memcmp(p, "lds_lat", 7) == 0) lds_lat_offset_m = clampf(v, -0.08f, 0.08f);
       else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, -40.0f, 120.0f);
       else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
-      else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.15f);
+      else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.25f);
+      else if (klen == 5 && memcmp(p, "shape", 5) == 0) chassis_is_round = (v >= 0.5f);
+      else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
       else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 7 && memcmp(p, "clean_v", 7) == 0) clean_max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 6 && memcmp(p, "edge_v", 6) == 0) edge_max_lin_vel_cfg = clampf(v, 0.03f, 0.25f);
@@ -3297,7 +3305,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       d_half_w = clampf(dhw, 0.12f, 0.22f);
       d_rear_r = clampf(drr, 0.12f, 0.25f);
       laser_x_offset = clampf(lx, -0.18f, 0.05f);
-      wall_sensor_zero_mm = clampf(wall0, 0.0f, 120.0f);
+      wall_sensor_zero_mm = clampf(wall0, -40.0f, 120.0f);
       emit_frame("#ACK GEOM\x1A");
     } else {
       emit_frame("#ERR GEOM_ARGS\x1A");
@@ -3517,10 +3525,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       desired_vac_pct = 0;
       queue_aux("SetMotor VacuumOff");
     } else {
-      if (!cap_side_brush) {
-        emit_frame("#E CAP_DISABLED side_brush\x1A");
-        return;
-      }
       if (pct > 100) pct = 100;
       desired_vac_pct = pct;
       char cmd[48];

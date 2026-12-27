@@ -7,9 +7,9 @@ let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFligh
 let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
 let mapLoadSeq = 0, cleanedLoadSeq = 0, busyIds = new Set(), activeCalibFlag = false;
-let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchPrevMid = null, suppressClickOnce = false;
+let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchPrevMid = null, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
-let viewRotated = false, activeDialogPromise = null, toastTimer = null;
+let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 const activePointers = new Map();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v1', UI_PREFS_KEY = 'neato_nav2_ui_v1';
 const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
@@ -90,6 +90,14 @@ function syncCanvasDimensions() {
   cv.style.aspectRatio = `${nw} / ${nh}`;
   baseDispW = 0; baseDispH = 0;
 }
+function recomputeZoomLayout() {
+  if (!cv.width || !cv.height) return;
+  const prevZoom = zoomFactor;
+  zoomFactor = 1.0;
+  applyUnitZoomLayout();
+  zoomFactor = prevZoom;
+  applyZoomLayout();
+}
 function applyViewRotation() {
   const btn = document.getElementById('btn_rotate_view');
   if (btn) {
@@ -98,7 +106,7 @@ function applyViewRotation() {
   }
   if (cv && cv.style) cv.style.transform = '';
   syncCanvasDimensions();
-  applyZoomLayout();
+  recomputeZoomLayout();
   draw();
 }
 function loadUiPrefs() {
@@ -441,7 +449,7 @@ async function loadMeta() {
   meta = await apiRequest('api/meta', null, 'GET');
   S = computeScale(meta);
   syncCanvasDimensions();
-  setTimeout(applyZoomLayout, 50);
+  setTimeout(recomputeZoomLayout, 50);
   renderOnboarding();
 }
 function scheduleNextPoll() {
@@ -591,7 +599,7 @@ function applyPolledMeta(m) {
   meta = m;
   S = computeScale(meta);
   syncCanvasDimensions();
-  applyZoomLayout();
+  recomputeZoomLayout();
 }
 async function refreshMappingMap(now) {
   lastMapRefresh = now;
@@ -760,6 +768,13 @@ function tracePathPts(pts, mapFn, closed) {
   if (closed) ctx.closePath();
 }
 
+function drawUprightText(x, y, fn) {
+  ctx.save();
+  ctx.translate(x, y);
+  if (viewRotated) ctx.rotate(-Math.PI / 2);
+  fn();
+  ctx.restore();
+}
 function drawDockMarker(dock) {
   const wx = Number(dock.wall_x != null ? dock.wall_x : dock.x);
   const wy = Number(dock.wall_y != null ? dock.wall_y : dock.y);
@@ -772,10 +787,12 @@ function drawDockMarker(dock) {
   ctx.fillStyle = '#10b981'; ctx.fill();
   ctx.strokeStyle = '#fde047'; ctx.lineWidth = 2; ctx.stroke();
   const [lx, ly] = pt(dep + 0.04, hw + 0.14);
-  ctx.fillStyle = '#fde047'; ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 2.5;
-  ctx.font = `bold ${Math.max(10, Math.round(S * 4.5))}px sans-serif`;
-  ctx.textBaseline = 'middle';
-  ctx.strokeText('DOCK', lx, ly); ctx.fillText('DOCK', lx, ly);
+  drawUprightText(lx, ly, () => {
+    ctx.fillStyle = '#fde047'; ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 2.5;
+    ctx.font = `bold ${Math.max(10, Math.round(S * 4.5))}px sans-serif`;
+    ctx.textBaseline = 'middle';
+    ctx.strokeText('DOCK', 0, 0); ctx.fillText('DOCK', 0, 0);
+  });
   ctx.restore();
 }
 
@@ -854,8 +871,13 @@ async function handleDividerClick(wx, wy) {
   polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
   if (polyPts.length < 2) { draw(); return; }
   const pts = [polyPts[0], polyPts[1]];
+  const r = await callApi('api/zones/dividers', { points: pts });
+  if (r && r.success === false) {
+    polyPts.pop();
+    draw();
+    return;
+  }
   setMode('select');
-  await callApi('api/zones/dividers', { points: pts });
   await refreshZones();
 }
 function toggleRoomSelection(zid) {
@@ -874,12 +896,14 @@ function clearPreviewStats() {
 }
 async function finishPoly() {
   if (polyPts.length < 3) { await uiAlert('Need at least 3 points to save a zone.'); return; }
-  const isBo = mode === 'draw_bo';
-  const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
-  const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts });
-  if (!r || r.success !== false) setMode('select');
-  clearPreviewStats();
-  await refreshZones();
+  await withBusy('draw_save_btn', async () => {
+    const isBo = mode === 'draw_bo';
+    const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
+    const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts });
+    if (!r || r.success !== false) setMode('select');
+    clearPreviewStats();
+    await refreshZones();
+  });
 }
 async function toggleKeepout(id) {
   await callApi(`api/zones/keepout/${encodeURIComponent(id)}/toggle`, {});
@@ -995,6 +1019,8 @@ function distinctRoomColor(z, idx, used) {
 }
 function nearestRoomToPoint(pt) {
   const list = zones.cleaning_zones || [];
+  const inside = list.find(z => Array.isArray(z.polygon) && z.polygon.length >= 3 && pointInPoly(pt[0], pt[1], z.polygon));
+  if (inside) return inside;
   let best = null, bestD = Infinity;
   for (const z of list) {
     const c = roomLabelXY(z);
@@ -1011,7 +1037,10 @@ function dividerLabel(dv, idx) {
   const nx = -dy / len, ny = dx / len;
   const a = nearestRoomToPoint([mx + nx * 0.6, my + ny * 0.6]);
   const b = nearestRoomToPoint([mx - nx * 0.6, my - ny * 0.6]);
-  if (a && b && a.id !== b.id) return `${a.name} \u2194 ${b.name}`;
+  if (a && b && a.id !== b.id) {
+    const pair = [a.name, b.name].sort((x, y) => String(x).localeCompare(String(y)));
+    return `${pair[0]} \u2194 ${pair[1]}`;
+  }
   return `Divider ${idx + 1}`;
 }
 
@@ -1092,7 +1121,8 @@ function formatNavLabel(err) {
 }
 function formatBatteryBadge(s) {
   if (!s.engaged && !s.fuel_valid) {
-    return st.last_known_fuel_pct != null ? `Battery: Last ${Math.round(st.last_known_fuel_pct)}%` : 'Battery: --';
+    const docked = st.last_known_ext_pwr === 1 ? ' (Docked)' : '';
+    return st.last_known_fuel_pct != null ? `Battery: Last ${Math.round(st.last_known_fuel_pct)}%${docked}` : `Battery: --${docked}`;
   }
   const raw = s.raw_fuel_pct ? ` (raw ${Math.round(s.raw_fuel_pct)}%)` : '';
   return `Battery: ${Math.round(s.fuel_pct || 0)}%${raw}${s.ext_pwr ? ' (Docked)' : ''}`;
@@ -1119,6 +1149,13 @@ function renderBadges(s, err) {
     makeBadgeSpan(formatLdsBadge(s)),
   ];
   appendChildren(host, nodes);
+  const srEl = document.getElementById('sr_status');
+  const navLbl = formatNavLabel(err);
+  const srKey = `${!!s.engaged}|${navLbl}|${err?.code || ''}`;
+  if (srEl && srKey !== lastSrKey) {
+    lastSrKey = srKey;
+    srEl.textContent = `Engaged: ${!!s.engaged}. Nav: ${navLbl}${err ? `. Fault: ${err.message || err.code}` : ''}.`;
+  }
 }
 function formatMotionText(lm) {
   if (!lm) return '';
@@ -1214,10 +1251,11 @@ function drawOneRoomZone(z, col) {
   drawPoly(z.polygon, sel ? col + '55' : col + '22', sel ? '#ffffff' : col, sel ? [] : [4, 4]);
   const [lx, ly] = roomLabelXY(z);
   const [tx, ty] = worldToCanvas(lx, ly);
-  ctx.save(); ctx.font = 'bold 12px Inter,sans-serif'; ctx.textAlign = 'center';
-  ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 3; ctx.strokeText(z.name, tx, ty);
-  ctx.fillStyle = '#e2e8f0'; ctx.fillText(z.name, tx, ty);
-  ctx.restore();
+  drawUprightText(tx, ty, () => {
+    ctx.font = 'bold 12px Inter,sans-serif'; ctx.textAlign = 'center';
+    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 3; ctx.strokeText(z.name, 0, 0);
+    ctx.fillStyle = '#e2e8f0'; ctx.fillText(z.name, 0, 0);
+  });
 }
 function drawDotAtWorld(pt, r) {
   const [x, y] = worldToCanvas(pt[0], pt[1]);
@@ -1238,10 +1276,11 @@ function drawPolyLabel(poly, label, color) {
   const cx = poly.reduce((a, p) => a + p[0], 0) / poly.length;
   const cy = poly.reduce((a, p) => a + p[1], 0) / poly.length;
   const [tx, ty] = worldToCanvas(cx, cy);
-  ctx.save(); ctx.font = 'bold 10px Inter,sans-serif'; ctx.textAlign = 'center';
-  ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 2.5; ctx.strokeText(label, tx, ty);
-  ctx.fillStyle = color; ctx.fillText(label, tx, ty);
-  ctx.restore();
+  drawUprightText(tx, ty, () => {
+    ctx.font = 'bold 10px Inter,sans-serif'; ctx.textAlign = 'center';
+    ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 2.5; ctx.strokeText(label, 0, 0);
+    ctx.fillStyle = color; ctx.fillText(label, 0, 0);
+  });
 }
 function drawZoneOverlays() {
   const usedCols = new Set();
@@ -1399,15 +1438,35 @@ function draw() {
   if (viewRotated) ctx.restore();
 }
 
+function beginPinch(ax, ay, bx, by) {
+  const midX = (ax + bx) / 2, midY = (ay + by) / 2;
+  pinchStartDist = Math.hypot(bx - ax, by - ay) || 1;
+  pinchStartZoom = zoomFactor;
+  pinchPrevMid = { x: midX, y: midY };
+  pinchAnchor = captureZoomAnchor(midX, midY);
+  dragVertexIdx = -1;
+  panState = null;
+  suppressClickUntil = Date.now() + 400;
+}
+function movePinch(ax, ay, bx, by) {
+  const midX = (ax + bx) / 2, midY = (ay + by) / 2;
+  zoomFactor = clampZoom(pinchStartZoom * (Math.hypot(bx - ax, by - ay) / pinchStartDist), true);
+  applyZoomLayout();
+  const wr = mapWrap.getBoundingClientRect ? mapWrap.getBoundingClientRect() : null;
+  if (pinchAnchor && wr) restoreZoomAnchor({ ...pinchAnchor, viewX: midX - wr.left, viewY: midY - wr.top });
+  pinchPrevMid = { x: midX, y: midY };
+  suppressClickOnce = true;
+  suppressClickUntil = Date.now() + 400;
+}
+function endPinch() {
+  pinchStartDist = 0; pinchPrevMid = null; pinchAnchor = null; touchPinching = false;
+}
 function handlePointerDown(ev) {
   if (!meta) return;
   activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-  if (activePointers.size === 2) {
+  if (activePointers.size === 2 && !touchPinching) {
     const [a, b] = Array.from(activePointers.values());
-    pinchStartDist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-    pinchStartZoom = zoomFactor;
-    pinchPrevMid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-    panState = null;
+    beginPinch(a.x, a.y, b.x, b.y);
     return;
   }
   const [wx, wy] = eventWorldXY(ev);
@@ -1426,16 +1485,9 @@ function handlePointerDown(ev) {
 }
 function handlePointerMove(ev) {
   if (activePointers.has(ev.pointerId)) activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-  if (activePointers.size === 2 && pinchStartDist > 0) {
+  if (activePointers.size === 2 && !touchPinching && pinchStartDist > 0) {
     const [a, b] = Array.from(activePointers.values());
-    const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
-    setZoom(pinchStartZoom * (Math.hypot(b.x - a.x, b.y - a.y) / pinchStartDist), midX, midY, true);
-    if (pinchPrevMid) {
-      mapWrap.scrollLeft = Math.max(0, (mapWrap.scrollLeft || 0) - (midX - pinchPrevMid.x));
-      mapWrap.scrollTop = Math.max(0, (mapWrap.scrollTop || 0) - (midY - pinchPrevMid.y));
-    }
-    pinchPrevMid = { x: midX, y: midY };
-    suppressClickOnce = true;
+    movePinch(a.x, a.y, b.x, b.y);
     return;
   }
   if (dragVertexIdx >= 0 && meta) {
@@ -1457,11 +1509,12 @@ function handlePointerMove(ev) {
 }
 function handlePointerUp(ev) {
   activePointers.delete(ev.pointerId);
-  if (activePointers.size < 2) { pinchStartDist = 0; pinchPrevMid = null; }
+  if (activePointers.size < 2 && !touchPinching) endPinch();
   dragVertexIdx = -1;
   panState = null;
   if (suppressClickOnce && activePointers.size === 0) {
-    setTimeout(() => { suppressClickOnce = false; }, 0);
+    suppressClickUntil = Date.now() + 400;
+    suppressClickOnce = false;
   }
 }
 
@@ -1551,40 +1604,56 @@ async function refreshCalib() {
     if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = 'var(--calib-err)'; }
   }
 }
+const CALIB_BTN_IDS = { right_wall: 'btn_cal_rw', front_wall: 'btn_cal_fw', rear_wall: 'btn_cal_bw', spin: 'btn_cal_sp' };
 async function runCalibStep(step) {
-  try {
-    await apiRequest('api/calibration/step', { step });
-    await refreshCalib();
-  } catch (e) {
-    const stEl = document.getElementById('calib_status');
-    if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = 'var(--calib-err)'; }
-  }
+  const btnId = CALIB_BTN_IDS[step] || `btn_cal_${step}`;
+  await withBusy(btnId, async () => {
+    try {
+      await apiRequest('api/calibration/step', { step });
+      await refreshCalib();
+    } catch (e) {
+      const stEl = document.getElementById('calib_status');
+      if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = 'var(--calib-err)'; }
+    }
+  });
 }
 async function cancelCalib() {
-  try {
-    await apiRequest('api/calibration/cancel', {});
-    document.getElementById('calib_status').innerText = 'Cancelling calibration...';
-  } catch (e) {
-    document.getElementById('calib_status').innerText = `ERROR: ${e.message || e}`;
-  }
+  await withBusy('btn_calib_cancel', async () => {
+    try {
+      await apiRequest('api/calibration/cancel', {});
+      const stEl = document.getElementById('calib_status');
+      if (stEl) stEl.innerText = 'Cancelling calibration...';
+      await refreshCalib();
+    } catch (e) {
+      const stEl = document.getElementById('calib_status');
+      if (stEl) stEl.innerText = `ERROR: ${e.message || e}`;
+    }
+  });
 }
 async function applyCalib() {
-  try {
-    await apiRequest('api/calibration/apply', {});
-    document.getElementById('calib_status').innerText = 'Calibration saved. It will apply on next Engage.';
-    await refreshCalib();
-  } catch (e) {
-    document.getElementById('calib_status').innerText = `ERROR: ${e.message || e}`;
-  }
+  await withBusy('btn_calib_apply', async () => {
+    try {
+      await apiRequest('api/calibration/apply', {});
+      const stEl = document.getElementById('calib_status');
+      if (stEl) stEl.innerText = 'Calibration saved. It will apply on next Engage.';
+      await refreshCalib();
+    } catch (e) {
+      const stEl = document.getElementById('calib_status');
+      if (stEl) stEl.innerText = `ERROR: ${e.message || e}`;
+    }
+  });
 }
 async function resetCalib() {
   if (!(await uiConfirm('Reset calibration geometry back to factory defaults?'))) return;
-  try {
-    await apiRequest('api/calibration/reset', {});
-    await refreshCalib();
-  } catch (e) {
-    document.getElementById('calib_status').innerText = `ERROR: ${e.message || e}`;
-  }
+  await withBusy('btn_calib_reset', async () => {
+    try {
+      await apiRequest('api/calibration/reset', {});
+      await refreshCalib();
+    } catch (e) {
+      const stEl = document.getElementById('calib_status');
+      if (stEl) stEl.innerText = `ERROR: ${e.message || e}`;
+    }
+  });
 }
 
 function bindClick(id, fn) {
@@ -1658,10 +1727,10 @@ function handleKeydown(ev) {
     if (mode !== 'select' && mode !== 'nav') setMode('select');
     return;
   }
-  if (mode !== 'draw_ko' && mode !== 'draw_bo') return;
-  if ((ev.ctrlKey || ev.metaKey) && String(ev.key).toLowerCase() === 'z' && polyPts.length > 0) {
+  if (mode !== 'draw_ko' && mode !== 'draw_bo' && mode !== 'draw_divider') return;
+  if ((ev.ctrlKey || ev.metaKey) && String(ev.key).toLowerCase() === 'z' && polyPts.length > 0 && !isInteractiveTarget(ev.target)) {
     ev.preventDefault?.(); polyPts.pop(); syncDrawButtons(); draw();
-  } else if (ev.key === 'Enter' && polyPts.length >= 3 && !isInteractiveTarget(ev.target)) {
+  } else if (mode !== 'draw_divider' && ev.key === 'Enter' && polyPts.length >= 3 && !isInteractiveTarget(ev.target)) {
     ev.preventDefault?.(); void finishPoly();
   }
 }
@@ -1670,16 +1739,37 @@ mapWrap.addEventListener('wheel', (ev) => {
   ev.preventDefault();
   setZoom(zoomFactor + (ev.deltaY < 0 ? 0.25 : -0.25), ev.clientX, ev.clientY, false);
 }, { passive: false });
-cv.addEventListener('touchmove', (ev) => {
-  if ((ev.touches && ev.touches.length === 2) || dragVertexIdx >= 0) ev.preventDefault();
+cv.addEventListener('touchstart', (ev) => {
+  if (!meta || !ev.touches) return;
+  if (ev.touches.length === 2) {
+    ev.preventDefault();
+    touchPinching = true;
+    beginPinch(ev.touches[0].clientX, ev.touches[0].clientY, ev.touches[1].clientX, ev.touches[1].clientY);
+  } else if (ev.touches.length === 1) {
+    const t = ev.touches[0];
+    const [wx, wy] = eventWorldXY({ clientX: t.clientX, clientY: t.clientY });
+    if (findDraftVertexAt(wx, wy, 20) >= 0) ev.preventDefault();
+  }
 }, { passive: false });
-window.addEventListener('resize', () => {
-  const prevZoom = zoomFactor;
-  zoomFactor = 1.0;
-  applyUnitZoomLayout();
-  zoomFactor = prevZoom;
-  applyZoomLayout();
-});
+cv.addEventListener('touchmove', (ev) => {
+  if (ev.touches && ev.touches.length === 2) {
+    ev.preventDefault();
+    if (!touchPinching) {
+      touchPinching = true;
+      beginPinch(ev.touches[0].clientX, ev.touches[0].clientY, ev.touches[1].clientX, ev.touches[1].clientY);
+    } else if (pinchStartDist > 0) {
+      movePinch(ev.touches[0].clientX, ev.touches[0].clientY, ev.touches[1].clientX, ev.touches[1].clientY);
+    }
+  } else if (dragVertexIdx >= 0) {
+    ev.preventDefault();
+  }
+}, { passive: false });
+const onTouchEnd = (ev) => {
+  if (touchPinching && (!ev.touches || ev.touches.length < 2)) endPinch();
+};
+cv.addEventListener('touchend', onTouchEnd);
+cv.addEventListener('touchcancel', onTouchEnd);
+window.addEventListener('resize', recomputeZoomLayout);
 cv.addEventListener('pointerdown', handlePointerDown);
 cv.addEventListener('pointermove', handlePointerMove);
 window.addEventListener('pointerup', handlePointerUp);
@@ -1694,7 +1784,7 @@ cv.addEventListener('mouseleave', () => {
   hoverWorld = null; draw();
 });
 cv.addEventListener('click', async (ev) => {
-  if (suppressClickOnce) { suppressClickOnce = false; return; }
+  if (suppressClickOnce || Date.now() < suppressClickUntil) { suppressClickOnce = false; return; }
   if (!meta) return;
   const [wx, wy] = eventWorldXY(ev);
   if (mode === 'nav') void callApi('api/navigate', { x: wx, y: wy, yaw: 0.0, has_yaw: false });

@@ -47,13 +47,14 @@ from map_layers import _mirror_to_ha, clear_aux_layers, load_sensor_features, ra
 
 class MappingControllerMixin:
     def _compute_dock_calibration(self, ranges: list) -> dict:
-        cal = {"dock_wall_target_m": 0.0, "dock_wall_yaw_ref_rad": 0.0, "dock_rear_angle_deg": 180.0}
+        cal = {"dock_wall_target_m": 0.0, "dock_wall_yaw_ref_rad": 0.0, "dock_rear_angle_deg": 180.0, "dock_wall_side": "none"}
         if not ranges or len(ranges) < 360:
             return cal
         cal["dock_rear_angle_deg"] = estimate_rear_dock_angle(ranges)
         side = estimate_side_dock_wall(ranges)
         if side is not None:
-            cal["dock_wall_target_m"], cal["dock_wall_yaw_ref_rad"] = side
+            cal["dock_wall_target_m"], cal["dock_wall_yaw_ref_rad"] = side[0], side[1]
+            cal["dock_wall_side"] = side[2] if len(side) >= 3 else "right"
         return cal
 
     def _on_wake_switch_err(self, hot_reconnect: bool, exc: Exception):

@@ -25,8 +25,9 @@ from driver.localization_helpers import (
 
 class LocalizationMixin:
     def _try_back_for_spin(self) -> bool:
-        rear_vals = [self.last_ranges[d] for d in range(155, 206) if 0.16 <= self.last_ranges[d] <= 5.05]
-        if not (rear_vals and min(rear_vals) > 0.28):
+        lo, hi = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
+        t_rear = float((getattr(self, "kinematics", None) or {}).get("d_rear_r", 0.1836)) + 0.095
+        if not self._rear_spin_clear(lo, hi, t_rear):
             self.get_logger().info("Skipping spin relocalize: boxed in around D-corners")
             self._clear_costmaps()
             return False
@@ -142,14 +143,21 @@ class LocalizationMixin:
         mask = sum(map(lambda nb: nb[1] if bm.get(nb[0]) else 0, (("LSIDE", 1), ("LFRONT", 2), ("RFRONT", 4), ("RSIDE", 8))))
         return mask if mask else self._recent_bumper_mask_ok()
 
+    def _rear_spin_clear(self, lo: float, hi: float, t_rear: float) -> bool:
+        rv = [self.last_ranges[d] for d in range(155, 206) if lo <= self.last_ranges[d] <= hi]
+        return bool(rv) and min(rv) > t_rear
+
     def _ir_tilt_dropped(self, scan_seq) -> bool:
+        from driver.live_env_scan_helpers import tilt_dropped_270, wall_sensor_ray_idx
+        ray = wall_sensor_ray_idx(getattr(self, "kinematics", None))
+        if ray is None: return True
         td, _ = self._extract_scan_tilt_meta(None, None, scan_seq=scan_seq) if hasattr(self, "_extract_scan_tilt_meta") else (None, None)
-        return td is not None and len(td) > 270 and bool(td[270])
+        return tilt_dropped_270(td, ray)
 
     def _build_chamfer_aux(self, scan_seq=None):
+        kin = getattr(self, "kinematics", None) or {}
         nav_smap = self._load_static_map() if hasattr(self, "_load_static_map") else None
-        pts_fn = getattr(self, "_bumper_local_points", None)
-        return build_chamfer_aux_dict(nav_smap, float(getattr(self, "wall_sensor_mm", -1.0)), self._ir_tilt_dropped(scan_seq), self._active_bumper_mask_for_aux(), pts_fn)
+        return build_chamfer_aux_dict(nav_smap, float(getattr(self, "wall_sensor_mm", -1.0)), self._ir_tilt_dropped(scan_seq), self._active_bumper_mask_for_aux(), getattr(self, "_bumper_local_points", None), d_half_w=float(kin.get("d_half_w", 0.168)), wall_sensor=str(kin.get("wall_sensor", "right")))
 
     def _fix_aborted(self, include_snag: bool = False) -> bool:
         base = self.goal_cancel_ev.is_set() or not self.engaged or self.wheel_drops

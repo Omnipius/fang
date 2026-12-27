@@ -343,7 +343,8 @@ class OdometryTfMixin:
         ca_s, sa_s = math.cos(ath), math.sin(ath)
         tx_s, ty_s = ax + ca_s * lx_off - sa_s * ly_off, ay + sa_s * lx_off + ca_s * ly_off
         ranges = list(self.last_ranges)
-        pts = map(lambda deg: _ray_xy_if_valid(ranges, deg, tx_s, ty_s, ath), range(0, 360, 3))
+        lo_r, hi_r = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
+        pts = map(lambda deg: _ray_xy_if_valid(ranges, deg, tx_s, ty_s, ath, lo_r, hi_r), range(0, 360, 3))
         self.latest_scan_xy = list(filter(None, pts))
 
     def _default_odom_triple(self) -> tuple:

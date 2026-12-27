@@ -34,8 +34,8 @@ def _load_floor_meta(fp: dict) -> dict:
     from PIL import Image
     import os
     from map_layers import ensure_map_layers
-    ensure_map_layers(fp["maps_dir"])
     normalize_ros_map(fp["map_pgm"], fp["map_yaml"])
+    ensure_map_layers(fp["maps_dir"])
     meta = {"resolution": 0.05, "origin": [-4.0, -4.0, 0.0], "width": 160, "height": 160}
     if os.path.isfile(fp["map_yaml"]):
         meta.update(parse_map_yaml(fp["map_yaml"]))

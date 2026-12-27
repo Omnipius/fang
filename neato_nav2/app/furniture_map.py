@@ -336,10 +336,14 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
 
 
 def _ha_mirror_matches(map_pgm: str, ha_dir: str) -> bool:
-    if not ha_dir or not os.path.isdir(ha_dir):
+    from web.paths import active_paths, get_ha_mirror_dir
+    base = get_ha_mirror_dir()
+    if not (ha_dir and base and os.path.isdir(base)):
         return False
-    from web.paths import active_paths
-    return os.path.abspath(map_pgm) == os.path.abspath(active_paths()["map_pgm"])
+    if os.path.abspath(map_pgm) != os.path.abspath(active_paths()["map_pgm"]):
+        return False
+    os.makedirs(ha_dir, exist_ok=True)
+    return True
 
 
 def _ha_mirror_targets(map_pgm: str, has_lidar: bool) -> list:

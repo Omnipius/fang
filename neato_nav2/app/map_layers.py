@@ -70,11 +70,20 @@ def _yaml_for(image_name: str, res: float, ox: float, oy: float) -> str:
     )
 
 
+def _ensure_mirror_subdir(mirror_dir: str) -> bool:
+    from web.paths import get_ha_mirror_dir
+    base = get_ha_mirror_dir()
+    if not (mirror_dir and base and os.path.isdir(base)):
+        return False
+    os.makedirs(mirror_dir, exist_ok=True)
+    return True
+
+
 def _mirror_to_ha(path: str, maps_dir: str):
     from web.paths import active_paths, ha_floor_mirror_dir
     ap = active_paths()
     mirror_dir = ha_floor_mirror_dir()
-    if mirror_dir and os.path.abspath(maps_dir) == os.path.abspath(ap["maps_dir"]) and os.path.isdir(mirror_dir) and os.path.exists(path):
+    if os.path.abspath(maps_dir) == os.path.abspath(ap["maps_dir"]) and os.path.exists(path) and _ensure_mirror_subdir(mirror_dir):
         dst = os.path.join(mirror_dir, os.path.basename(path))
         tmp = f"{dst}.tmp.{os.getpid()}"
         shutil.copy2(path, tmp)

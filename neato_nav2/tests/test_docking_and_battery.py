@@ -8,6 +8,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 from driver_fixtures import DummyLogger, FakeClock, make_stub_driver
 from ros_stubs import install_ros_stubs
@@ -91,22 +92,23 @@ class DockingAndBatteryTests(unittest.TestCase):
             self.assertEqual(mod.calibrate_battery_pct(raw), cal)
         for bad in (float("nan"), float("inf"), float("-inf")):
             self.assertEqual(mod.calibrate_battery_pct(bad), 0.0)
-        self.assertEqual(mod.calibrate_battery_pct(64.0, empty_raw=28.0, full_raw=100.0), 50.0)
+        self.assertEqual(mod.calibrate_battery_pct(64.0, empty_raw=28.0, full_raw=100.0, profile="custom"), 50.0)
 
     def test_calibrate_battery_pct_matches_shutdown_floor(self):
         expected = ((-5.0, 0.0), (0.0, 0.0), (28.0, 0.0), (39.0, 0.0), (40.0, 0.0), (55.0, 14.0), (65.0, 28.0), (74.0, 45.0), (85.0, 72.0), (92.5, 86.0), (100.0, 100.0), (105.0, 100.0))
-        for mod in (battery_cal, neato_driver, web_status):
-            self._assert_batt_mod(mod, expected)
-        vals = [battery_cal.calibrate_battery_pct(i * 0.5) for i in range(-20, 221)]
-        self.assertTrue(all(b >= a for a, b in zip(vals, vals[1:])))
-        orig_empty = battery_cal.BATT_EMPTY_RAW_PCT
-        try:
-            battery_cal.BATT_EMPTY_RAW_PCT = 28.0
-            self.assertEqual(battery_cal.calibrate_battery_pct(64.0), 50.0)
-            self.assertEqual(battery_cal.calibrate_battery_pct(64.0, empty_raw=28.0, full_raw=100.0), 50.0)
-            self.assertEqual(battery_cal.calibrate_battery_pct(64.0, empty_raw=40.0, full_raw=100.0), 26.6)
-        finally:
-            battery_cal.BATT_EMPTY_RAW_PCT = orig_empty
+        with patch.object(battery_cal, "BATT_PROFILE", "neato_d3_liion_degraded"):
+            for mod in (battery_cal, neato_driver, web_status):
+                self._assert_batt_mod(mod, expected)
+            vals = [battery_cal.calibrate_battery_pct(i * 0.5) for i in range(-20, 221)]
+            self.assertTrue(all(b >= a for a, b in zip(vals, vals[1:])))
+            orig_empty = battery_cal.BATT_EMPTY_RAW_PCT
+            try:
+                battery_cal.BATT_EMPTY_RAW_PCT = 28.0
+                self.assertEqual(battery_cal.calibrate_battery_pct(64.0, profile="custom"), 50.0)
+                self.assertEqual(battery_cal.calibrate_battery_pct(64.0, empty_raw=28.0, full_raw=100.0, profile="custom"), 50.0)
+                self.assertEqual(battery_cal.calibrate_battery_pct(64.0, empty_raw=40.0, full_raw=100.0), 26.6)
+            finally:
+                battery_cal.BATT_EMPTY_RAW_PCT = orig_empty
 
     def test_needs_recharge_uses_calibrated_reserve_and_no_duration_cap(self):
         runner = object.__new__(web_status.CleanMissionRunner)
@@ -158,7 +160,8 @@ class DockingAndBatteryTests(unittest.TestCase):
             mission_helpers._ha_press_button = lambda eid: None
             mission_helpers.time.monotonic = lambda: _fake_mono_tick(fake_t)
             try:
-                self.assertTrue(runner._recharge_and_resume("test_reason"))
+                with patch.object(battery_cal, "BATT_PROFILE", "neato_d3_liion_degraded"):
+                    self.assertTrue(runner._recharge_and_resume("test_reason"))
             finally:
                 mission_helpers._ha_get_state, mission_helpers._ha_press_button, mission_helpers.time.monotonic = orig_get, orig_btn, orig_mono
         self.assertEqual(polls[0], 3)
@@ -211,7 +214,8 @@ class DockingAndBatteryTests(unittest.TestCase):
         drv.bumpers = {}
         drv.motion_tracker = types.SimpleNamespace(record_telemetry=lambda *a, **k: None, record_event=lambda *a, **k: None)
         drv._update_amcl_from_tf = lambda: None
-        drv._dispatch_frame("#T 1000 0.0 0.0 0.0 0.0 0.0 0 0 0 65.0 1 1 0.0 0 0 18.0 12.0")
+        with patch.object(battery_cal, "BATT_PROFILE", "neato_d3_liion_degraded"):
+            drv._dispatch_frame("#T 1000 0.0 0.0 0.0 0.0 0.0 0 0 0 65.0 1 1 0.0 0 0 18.0 12.0")
         self.assertEqual(drv.raw_fuel_pct, 65.0)
         self.assertAlmostEqual(drv.fuel_pct, 28.0, places=1)
         self.assertTrue(drv.fuel_valid)

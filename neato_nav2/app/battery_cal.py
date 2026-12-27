@@ -8,11 +8,11 @@ from typing import Optional
 
 _EMPTY_RAW_EXPLICIT = "NEATO_BATT_EMPTY_RAW_PCT" in os.environ
 _FULL_RAW_EXPLICIT = "NEATO_BATT_FULL_RAW_PCT" in os.environ
-BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "40.0"))
+BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "10.0"))
 BATT_FULL_RAW_PCT = float(os.environ.get("NEATO_BATT_FULL_RAW_PCT", "100.0"))
 _INIT_EMPTY_RAW_PCT = BATT_EMPTY_RAW_PCT
 _INIT_FULL_RAW_PCT = BATT_FULL_RAW_PCT
-BATT_PROFILE = os.environ.get("NEATO_BATT_PROFILE", "neato_d3_liion_degraded").strip().lower() or "neato_d3_liion_degraded"
+BATT_PROFILE = os.environ.get("NEATO_BATT_PROFILE", "liion_standard").strip().lower() or "liion_standard"
 BATT_CHARGE_DONE_MA = float(os.environ.get("NEATO_BATT_CHARGE_DONE_MA", "300.0"))
 
 _BATT_RAW_CURVE = (
@@ -79,10 +79,7 @@ def _rescale_curve(curve: tuple, eff_empty: float, eff_full: float) -> tuple:
 def _selected_curve(profile_name: str, eff_empty: float, eff_full: float):
     if profile_name == "custom" or profile_name not in BATTERY_PROFILES:
         return None
-    base = BATTERY_PROFILES[profile_name]
-    if profile_name == "neato_d3_liion_degraded":
-        return base if _is_default_battery_range(eff_empty, eff_full) else None
-    return _rescale_curve(base, eff_empty, eff_full)
+    return _rescale_curve(BATTERY_PROFILES[profile_name], eff_empty, eff_full)
 
 
 def _linear_battery_pct(raw: float, eff_empty: float, eff_full: float) -> float:
@@ -94,9 +91,20 @@ def _resolve_profile(profile: Optional[str]) -> str:
     return (BATT_PROFILE if profile is None else str(profile)).strip().lower()
 
 
+def _schema_default_empty(env_val: float, full_val: float, prof: str) -> bool:
+    return prof in BATTERY_PROFILES and math.isclose(env_val, 10.0, abs_tol=1e-9) and math.isclose(full_val, 100.0, abs_tol=1e-9)
+
+
+def _use_profile_default(explicit_flag: bool, env_val: float, init_val: float, prof: str, idx: int) -> bool:
+    if not math.isclose(env_val, init_val, abs_tol=1e-9):
+        return False
+    if (not explicit_flag) and prof in BATTERY_PROFILES:
+        return True
+    return idx == 0 and _schema_default_empty(env_val, BATT_FULL_RAW_PCT, prof)
+
+
 def _default_bound(explicit_flag: bool, env_val: float, init_val: float, prof: str, idx: int) -> float:
-    unchanged = math.isclose(env_val, init_val, abs_tol=1e-9)
-    if (not explicit_flag) and unchanged and prof in BATTERY_PROFILES:
+    if _use_profile_default(explicit_flag, env_val, init_val, prof, idx):
         return BATTERY_PROFILES[prof][idx][0]
     return env_val
 

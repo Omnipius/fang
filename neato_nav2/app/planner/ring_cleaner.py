@@ -175,11 +175,15 @@ def _simplify_ring_corners(corner_xy_pts: list, mask: np.ndarray, r_f: float) ->
     return simp if len(simp) >= 3 else merged
 
 
-def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False, res: float = 0.05, edge_tighten_ctx: dict = None) -> list:
+def _want_ccw_ring(is_hole: bool, wall_sensor: str) -> bool:
+    return is_hole if str(wall_sensor or "right").strip().lower() == "left" else (not is_hole)
+
+
+def _clean_orthogonal_ring_rc(corner_xy_pts: list, inside_shift_cells: float, mask: np.ndarray, is_hole: bool = False, res: float = 0.05, edge_tighten_ctx: dict = None, wall_sensor: str = "right") -> list:
     """Convert an axis-aligned pixel-corner loop into clean intersections at exact inward offset."""
     if len(corner_xy_pts) < 4:
         return []
-    r_f, want_ccw = max(0.01, float(res)), not is_hole
+    r_f, want_ccw = max(0.01, float(res)), _want_ccw_ring(is_hole, wall_sensor)
     simp = _simplify_ring_corners(corner_xy_pts, mask, r_f)
     if ring_needs_reverse(_signed_world_area2(simp, is_rc=False), want_ccw):
         simp.reverse()
@@ -238,19 +242,19 @@ def _resolve_edge_dmap(raw_loops: list, dist_map, nav_mask, start_rc: tuple, res
     return dist_map
 
 
-def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None, edge_tighten_ctx: dict = None) -> list:
-    """Trace all crisp world-CCW orthogonal outer perimeter contours of mask, sorted longest first."""
+def _extract_edge_loops(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None, edge_tighten_ctx: dict = None, wall_sensor: str = "right") -> list:
+    """Trace all crisp orthogonal outer perimeter contours of mask, sorted longest first."""
     polys = _trace_boundary_polygons(mask)
     if not polys:
         return []
-    raw_loops = list(filter(None, (_clean_orthogonal_ring_rc(p, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res, edge_tighten_ctx=edge_tighten_ctx) for p in _outer_polys_sorted(polys))))
+    raw_loops = list(filter(None, (_clean_orthogonal_ring_rc(p, inside_shift_cells=inside_shift_cells, mask=mask, is_hole=False, res=res, edge_tighten_ctx=edge_tighten_ctx, wall_sensor=wall_sensor) for p in _outer_polys_sorted(polys))))
     dmap = _resolve_edge_dmap(raw_loops, dist_map, nav_mask, start_rc, res)
     return [_rotate_closed_loop(loop, start_rc, dist_map=dmap, mask=mask) for loop in raw_loops]
 
 
-def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None) -> list:
-    """Trace the primary world-CCW orthogonal perimeter contour of mask."""
-    loops = _extract_edge_loops(mask, start_rc, inside_shift_cells=inside_shift_cells, dist_map=dist_map, res=res, nav_mask=nav_mask)
+def _extract_edge_loop(mask: np.ndarray, start_rc: tuple, inside_shift_cells: float = 0.26, dist_map: np.ndarray = None, res: float = 0.05, nav_mask: np.ndarray = None, wall_sensor: str = "right") -> list:
+    """Trace the primary orthogonal perimeter contour of mask."""
+    loops = _extract_edge_loops(mask, start_rc, inside_shift_cells=inside_shift_cells, dist_map=dist_map, res=res, nav_mask=nav_mask, wall_sensor=wall_sensor)
     return loops[0] if loops else []
 
 
@@ -276,10 +280,10 @@ def _extract_hole_comp(interior: np.ndarray, comp_vis: np.ndarray, r0: int, c0: 
     return comp
 
 
-def _maybe_add_hole_loop(loops: list, interior, comp_vis, r0: int, c0: int, edge_cleanable, inside_shift_cells: float, min_area_m2: float, res: float) -> None:
+def _maybe_add_hole_loop(loops: list, interior, comp_vis, r0: int, c0: int, edge_cleanable, inside_shift_cells: float, min_area_m2: float, res: float, wall_sensor: str = "right") -> None:
     if comp_vis[r0, c0]:
         return
-    loop = build_hole_loop(_extract_hole_comp(interior, comp_vis, r0, c0), interior.shape, edge_cleanable, inside_shift_cells, min_area_m2, res, _clean_orthogonal_ring_rc)
+    loop = build_hole_loop(_extract_hole_comp(interior, comp_vis, r0, c0), interior.shape, edge_cleanable, inside_shift_cells, min_area_m2, res, _clean_orthogonal_ring_rc, wall_sensor=wall_sensor)
     if loop is not None:
         loops.append(loop)
 
@@ -287,8 +291,9 @@ def _maybe_add_hole_loop(loops: list, interior, comp_vis, r0: int, c0: int, edge
 def _extract_furniture_loops(
     edge_cleanable: np.ndarray, z_mask: np.ndarray, res: float,
     inside_shift_cells: float = 0.26, min_area_m2: float = 0.18,
+    wall_sensor: str = "right",
 ) -> list:
-    """Extract crisp world-CW perimeter edging loops around interior furniture obstacles."""
+    """Extract crisp perimeter edging loops around interior furniture obstacles."""
     holes = (~edge_cleanable) & z_mask
     if not np.any(holes):
         return []
@@ -298,7 +303,7 @@ def _extract_furniture_loops(
     ir, ic = np.nonzero(interior)
     comp_vis, loops = np.zeros_like(interior, dtype=bool), []
     for r0, c0 in zip(ir.tolist(), ic.tolist()):
-        _maybe_add_hole_loop(loops, interior, comp_vis, r0, c0, edge_cleanable, inside_shift_cells, min_area_m2, res)
+        _maybe_add_hole_loop(loops, interior, comp_vis, r0, c0, edge_cleanable, inside_shift_cells, min_area_m2, res, wall_sensor=wall_sensor)
     return loops
 
 

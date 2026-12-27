@@ -17,7 +17,7 @@ This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the onboard ES
    - `web_status.py` (Ingress port `8099`): Container entrypoint keeping Ingress UI, Map Home / Quiet Auto-Map controls, Keep-Out and Brush-Off zone editors, error clearing, coverage preview, and MQTT Discovery available 24/7 with near-zero idle CPU.
    - `nav2_launch.py` / `launch_geom.py`: Dynamically generates `base_link -> base_laser` static TF, Nav2 footprint polygon, and LIDAR range overrides from `/data/kinematics.json` and add-on options.
    - `neato_driver.py`: Bridges ESP32 telemetry/scans into `/scan`, `/odom`, and TF, executes global `ComputePathToPose` planning with automatic recovery, applies velocity clamps (`max_linear_vel`, `max_angular_vel`), suction presets (`eco`/`normal`/`turbo`), side brush control, and onboard error clearing (`clear_error`).
-   - `battery_cal.py`: Supports `neato_d3_liion_degraded`, `liion_standard`, `nimh_gen2`, and `custom` linear profiles plus configurable `battery_charge_done_ma`.
+   - `battery_cal.py`: Supports `neato_d3_liion_degraded`, `liion_standard`, and `nimh_gen2` piecewise-linear curves plus a `custom` linear profile and configurable `battery_charge_done_ma`.
 
 ## Setup Guide
 

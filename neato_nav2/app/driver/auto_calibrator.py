@@ -34,6 +34,9 @@ from driver.auto_calibrator_helpers import (
     right_ir_in_range,
     rotate_ok,
     run_fit_pts,
+    apply_side_ir_if_ready,
+    side_wall_params,
+    sync_round_radius,
     run_side_and_rear_cal,
     run_step_continues,
     run_to_xy_pts,
@@ -191,21 +194,21 @@ def validate_calibrated_kinematics(cand: dict, base: dict) -> dict:
     return out
 
 
-def _ranges_to_lds_pts(ranges: list) -> list:
-    return [[d, int(round(float(ranges[d]) * 1000.0)), 100] for d in range(min(360, len(ranges))) if math.isfinite(float(ranges[d])) and 0.14 <= float(ranges[d]) <= 5.0]
+def _ranges_to_lds_pts(ranges: list, lo: float = 0.14, hi: float = 5.0) -> list:
+    return [[d, int(round(float(ranges[d]) * 1000.0)), 100] for d in range(min(360, len(ranges))) if math.isfinite(float(ranges[d])) and lo <= float(ranges[d]) <= hi]
 
 
-def _arc_median(ranges: list, lo_deg: int, hi_deg: int):
+def _arc_median(ranges: list, lo_deg: int, hi_deg: int, lo_r: float = 0.14, hi_r: float = 5.0):
     if ranges_short(ranges):
         return None
-    vals = arc_vals(ranges, lo_deg, hi_deg, 0.14, 5.0)
+    vals = arc_vals(ranges, lo_deg, hi_deg, lo_r, hi_r)
     return float(np.median(vals)) if vals else None
 
 
-def _arc_min(ranges: list, lo_deg: int, hi_deg: int) -> float:
+def _arc_min(ranges: list, lo_deg: int, hi_deg: int, lo_r: float = 0.140001) -> float:
     if ranges_short(ranges):
         return 0.0
-    vals = arc_vals(ranges, lo_deg, hi_deg, 0.140001, 1e9)
+    vals = arc_vals(ranges, lo_deg, hi_deg, lo_r, 1e9)
     return min(vals) if vals else 0.0
 
 
@@ -348,13 +351,15 @@ class AutoCalibrator:
         back_off_front_wall(driver, self._aborted(driver), _arc_min)
 
     def _cal_right_wall(self, driver, world_yaw: float, cand: dict):
-        if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi * 0.5), wait_scan=True)):
+        params = side_wall_params(str(cand.get("wall_sensor", "right")).strip().lower())
+        if params is None:
             return
-        d_right_m = _arc_median(getattr(driver, "last_ranges", []), 265, 276)
-        b = getattr(driver, "bumpers", None) or {}
-        ir_mm = float(getattr(driver, "wall_sensor_mm", 255.0))
-        if right_ir_in_range(d_right_m, ir_mm):
-            apply_right_wall_ir(driver, d_right_m, ir_mm, b, cand, analyze_right_wall, solve_ir_linear_fit, _ranges_to_lds_pts, _log)
+        ang_off, lo_d, hi_d = params
+        if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + ang_off), wait_scan=True)):
+            return
+        r_lo, r_hi = float(getattr(driver, "lds_min_range_m", 0.14)), float(getattr(driver, "lds_max_range_m", 5.0))
+        d_side_m = _arc_median(getattr(driver, "last_ranges", []), lo_d, hi_d, r_lo, r_hi)
+        apply_side_ir_if_ready(driver, d_side_m, float(getattr(driver, "wall_sensor_mm", 255.0)), getattr(driver, "bumpers", None) or {}, cand, r_lo, r_hi, analyze_right_wall, solve_ir_linear_fit, _ranges_to_lds_pts, _log)
 
     def _measure_rear_wall_if_touched(self, driver, mv: dict, cand: dict):
         if mv.get("status") not in ("stalled", "touch"):
@@ -416,6 +421,7 @@ class AutoCalibrator:
         return (None, None) if self._aborted(driver) else (cand, self._phase3_odom_check(driver))
 
     def _apply_and_persist_cal(self, driver, cand: dict, base: dict, odom_chk) -> dict:
+        sync_round_radius(cand, base)
         cand["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         saved = save_kinematics(validate_calibrated_kinematics(cand, base))
         driver.kinematics = saved

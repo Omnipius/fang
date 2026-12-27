@@ -192,25 +192,32 @@ def _pick_closer_side(res_r: tuple, res_l: tuple) -> tuple:
     return res_r if res_r[1] <= res_l[1] else res_l
 
 
-def _fit_side_wall(ranges: list, dist_to_contacts: float, default_yaw: float):
+def _preferred_side_result(ps: str, res_r: tuple, res_l: tuple):
+    if ps == "right" and res_r[0]:
+        return res_r
+    return res_l if (ps == "left" and res_l[0]) else None
+
+
+def _fit_side_wall(ranges: list, dist_to_contacts: float, default_yaw: float, preferred_side: str = ""):
     res_r = _fit_side_wall_pts(_collect_right_wall_pts(ranges, dist_to_contacts), default_yaw, "right")
     res_l = _fit_side_wall_pts(_collect_left_wall_pts(ranges, dist_to_contacts), default_yaw, "left")
-    return _pick_closer_side(res_r, res_l)
+    pref = _preferred_side_result(str(preferred_side or "").strip().lower(), res_r, res_l)
+    return pref if pref is not None else _pick_closer_side(res_r, res_l)
 
 
-def _fallback_right_wall_d(ranges: list, dock_wall_target: float):
-    valid_ds = filter(lambda d: 0.16 <= float(ranges[d % 360]) <= 1.10, range(268, 286))
+def _fallback_right_wall_d(ranges: list, dock_wall_target: float, lds_min_m: float = 0.16):
+    valid_ds = filter(lambda d: lds_min_m <= float(ranges[d % 360]) <= 1.10, range(268, 286))
     return fallback_right_d_res(sorted(-float(ranges[d % 360]) * math.sin(math.radians(d)) for d in valid_ds), dock_wall_target)
 
 
-def _fallback_left_wall_d(ranges: list, dock_wall_target: float):
-    valid_ds = filter(lambda d: 0.16 <= float(ranges[d % 360]) <= 1.10, range(74, 92))
+def _fallback_left_wall_d(ranges: list, dock_wall_target: float, lds_min_m: float = 0.16):
+    valid_ds = filter(lambda d: lds_min_m <= float(ranges[d % 360]) <= 1.10, range(74, 92))
     return fallback_right_d_res(sorted(float(ranges[d % 360]) * math.sin(math.radians(d)) for d in valid_ds), dock_wall_target)
 
 
-def _measure_rear_fallback(ranges: list, rear_angle_deg: float):
+def _measure_rear_fallback(ranges: list, rear_angle_deg: float, lds_min_m: float = 0.16):
     center = int(round(float(rear_angle_deg)))
-    valid_ds = filter(lambda d: 0.16 <= float(ranges[d % 360]) <= 1.80, range(center - 28, center + 28))
+    valid_ds = filter(lambda d: lds_min_m <= float(ranges[d % 360]) <= 1.80, range(center - 28, center + 28))
     back_vals = sorted(float(ranges[d % 360]) * math.cos(math.radians(d - rear_angle_deg)) for d in valid_ds)
     return (back_vals[len(back_vals) // 2], len(back_vals)) if len(back_vals) >= 5 else None
 
@@ -244,7 +251,7 @@ def _fallback_side_if_needed(ranges: list, dock_wall_target: float, back_fit_ok:
 
 def _resolve_rear_and_side(
     ranges: list, wall_fit, bump: dict, dock_wall_target: float, dock_rear_angle_deg: float, default_yaw: float,
-    bump_contact_offset_m: float = 0.068, wall_contact_offset_m: float = 0.155,
+    bump_contact_offset_m: float = 0.068, wall_contact_offset_m: float = 0.155, preferred_side: str = "",
 ):
     rd = _resolve_rear_dist(ranges, wall_fit, dock_rear_angle_deg)
     if rd is None:
@@ -253,7 +260,7 @@ def _resolve_rear_and_side(
     bump_found = bool(bump["found"])
     d_dock = float(bump["d_dock_face"]) if bump_found else d_back
     dist_to_contacts = max(0.05, (d_dock - bump_contact_offset_m) if bump_found else (d_back - wall_contact_offset_m))
-    side_ok, d_wall, side_yaw, right_n, wall_side = _fit_side_wall(ranges, dist_to_contacts, default_yaw)
+    side_ok, d_wall, side_yaw, right_n, wall_side = _fit_side_wall(ranges, dist_to_contacts, default_yaw, preferred_side=preferred_side)
     d_wall, ok, wall_side = _fallback_side_if_needed(ranges, dock_wall_target, back_fit_ok, bump_found, side_ok, d_wall, wall_side)
     return (back_fit_ok, d_back, back_n, d_dock, dist_to_contacts, side_ok, d_wall, side_yaw, right_n, wall_side) if ok else None
 
@@ -315,9 +322,12 @@ def _fit_one_side_dock_wall(pts: list):
 
 def estimate_side_dock_wall(ranges: list):
     right_fit = _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(230, 320)))
-    if right_fit is not None:
-        return right_fit
-    return _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(40, 130)))
+    left_fit = _fit_one_side_dock_wall(collect_dock_side_pts(ranges, range(40, 130)))
+    if right_fit is None:
+        return (left_fit[0], left_fit[1], "left") if left_fit is not None else None
+    if left_fit is None:
+        return (right_fit[0], right_fit[1], "right")
+    return (right_fit[0], right_fit[1], "right") if right_fit[0] <= left_fit[0] else (left_fit[0], left_fit[1], "left")
 
 
 def _contact_offsets(turret_to_rear_m) -> tuple:
@@ -337,7 +347,7 @@ def _rotate_rear_ranges(ranges: list, rear_angle_deg: float) -> list:
 def measure_dock_from_scan(
     ranges: list, dock_wall_target: float = 0.0, dock_wall_yaw_ref: float = 0.0,
     dock_rear_angle_deg: float = 180.0, default_yaw: float = 0.0,
-    turret_to_rear_m: float = None,
+    turret_to_rear_m: float = None, preferred_side: str = "",
 ):
     """Measure dock bump-out relative to rear wall, falling back to side wall only if needed."""
     eff_ranges = _rotate_rear_ranges(ranges, dock_rear_angle_deg)
@@ -348,6 +358,6 @@ def measure_dock_from_scan(
     bump_off, wall_off = _contact_offsets(turret_to_rear_m)
     rear_side = _resolve_rear_and_side(
         eff_ranges, wall_fit, bump, dock_wall_target, eff_rear, default_yaw,
-        bump_contact_offset_m=bump_off, wall_contact_offset_m=wall_off,
+        bump_contact_offset_m=bump_off, wall_contact_offset_m=wall_off, preferred_side=preferred_side,
     )
     return None if rear_side is None else _build_dock_measurement(wall_fit, bump, rear_side, dock_wall_yaw_ref)

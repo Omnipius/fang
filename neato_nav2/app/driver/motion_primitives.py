@@ -198,10 +198,11 @@ class MotionPrimitivesMixin:
             self._in_corner_maneuver = False
 
     def _front_min_lidar(self, lo_deg: int = -10, hi_deg: int = 10) -> float:
+        r_min = float(getattr(self, "lds_min_range_m", 0.14))
         vals = [
             self.last_ranges[d % 360]
             for d in range(lo_deg, hi_deg + 1)
-            if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > 0.14
+            if math.isfinite(self.last_ranges[d % 360]) and self.last_ranges[d % 360] > r_min
         ]
         return min(vals) if vals else 9.9
 
@@ -214,10 +215,12 @@ class MotionPrimitivesMixin:
         return bool(self.engaged and self.auto_mode and self.sock)
 
     def _corner_creep_dims(self) -> tuple:
-        t_front = float(self.kinematics.get("turret_to_front_m", 0.2454))
-        d_front_x = float(self.kinematics.get("d_front_x", 0.1525))
-        d_half_w = float(self.kinematics.get("d_half_w", 0.1680))
-        corner_r = math.hypot(d_front_x - 0.018, d_half_w - 0.018) + 0.018
+        kin = getattr(self, "kinematics", None) or {}
+        t_front = float(kin.get("turret_to_front_m", 0.2454))
+        d_front_x = float(kin.get("d_front_x", 0.1525))
+        d_half_w = float(kin.get("d_half_w", 0.1680))
+        is_round = str(kin.get("chassis_shape", "")).strip().lower() == "round"
+        corner_r = max(d_front_x, d_half_w) if is_round else (math.hypot(d_front_x - 0.018, d_half_w - 0.018) + 0.018)
         return t_front, d_front_x, corner_r
 
     def execute_corner_creep(self, target_gap_m: float = 0.012, max_creep_m: float = 0.095) -> dict:

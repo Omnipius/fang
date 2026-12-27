@@ -54,8 +54,15 @@ def ir_wall_xy_for_kin(kin, rx: float, ry: float, rth: float):
     return float(rx) - sign * hw * math.sin(rth), float(ry) + sign * hw * math.cos(rth)
 
 
-def tilt_dropped_270(tilt_dropped) -> bool:
-    return bool(tilt_dropped and len(tilt_dropped) > 270 and tilt_dropped[270])
+def wall_sensor_ray_idx(kin):
+    ws = str((kin or {}).get("wall_sensor", "right")).strip().lower() if isinstance(kin, dict) else "right"
+    if ws == "left":
+        return 90
+    return 270 if ws == "right" else None
+
+
+def tilt_dropped_270(tilt_dropped, ray_idx=270) -> bool:
+    return bool(ray_idx is not None and tilt_dropped and len(tilt_dropped) > ray_idx and tilt_dropped[ray_idx])
 
 
 def clean_pose_far(clean_poses: list, rx: float, ry: float) -> bool:
@@ -74,9 +81,9 @@ def pin_bumper_cell(row: int, col: int, pinned, h: int, w: int) -> None:
         pinned[row, col] = True
 
 
-def right_range_val(ranges) -> float:
-    if ranges is not None and len(ranges) >= 360:
-        return float(ranges[270])
+def right_range_val(ranges, ray_idx=270) -> float:
+    if ray_idx is not None and ranges is not None and len(ranges) >= 360:
+        return float(ranges[ray_idx])
     return -1.0
 
 

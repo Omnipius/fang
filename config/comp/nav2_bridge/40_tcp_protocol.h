@@ -125,7 +125,9 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 7 && memcmp(p, "lds_lat", 7) == 0) lds_lat_offset_m = clampf(v, -0.08f, 0.08f);
       else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, -40.0f, 120.0f);
       else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
-      else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.15f);
+      else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.25f);
+      else if (klen == 5 && memcmp(p, "shape", 5) == 0) chassis_is_round = (v >= 0.5f);
+      else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
       else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 7 && memcmp(p, "clean_v", 7) == 0) clean_max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
       else if (klen == 6 && memcmp(p, "edge_v", 6) == 0) edge_max_lin_vel_cfg = clampf(v, 0.03f, 0.25f);
@@ -149,7 +151,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       d_half_w = clampf(dhw, 0.12f, 0.22f);
       d_rear_r = clampf(drr, 0.12f, 0.25f);
       laser_x_offset = clampf(lx, -0.18f, 0.05f);
-      wall_sensor_zero_mm = clampf(wall0, 0.0f, 120.0f);
+      wall_sensor_zero_mm = clampf(wall0, -40.0f, 120.0f);
       emit_frame("#ACK GEOM\x1A");
     } else {
       emit_frame("#ERR GEOM_ARGS\x1A");
@@ -369,10 +371,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       desired_vac_pct = 0;
       queue_aux("SetMotor VacuumOff");
     } else {
-      if (!cap_side_brush) {
-        emit_frame("#E CAP_DISABLED side_brush\x1A");
-        return;
-      }
       if (pct > 100) pct = 100;
       desired_vac_pct = pct;
       char cmd[48];

@@ -248,7 +248,7 @@ test('drawDockMarker renders dock footprint and index.html includes Dock legend'
   vm.runInContext(
     `meta = { width: 100, height: 100, resolution: 0.05, origin: [-1, -1, 0] };
      Object.assign(ctx, {
-       save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+       save() {}, restore() {}, translate() {}, rotate() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
        fill() { globalThis.__filled = (globalThis.__filled || 0) + 1; },
        stroke() { globalThis.__stroked = (globalThis.__stroked || 0) + 1; },
        fillText(t) { globalThis.__labels.push(t); },
@@ -276,7 +276,7 @@ test('drawFurnitureOutlines renders rects/tripods and index.html includes Outlin
   vm.runInContext(
     `meta = { width: 100, height: 100, resolution: 0.05, origin: [-1, -1, 0] };
      Object.assign(ctx, {
-       save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+       save() {}, restore() {}, translate() {}, rotate() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
        fill() { globalThis.__oFilled = (globalThis.__oFilled || 0) + 1; },
        stroke() { globalThis.__oStroked = (globalThis.__oStroked || 0) + 1; },
        setLineDash() {},
@@ -671,6 +671,50 @@ test('Wave E: toasts, HTTP 200 success:false honesty, theme, rotation, a11y, and
   // Verify index.html removes aria-live spam on #badges and wraps ui_dialog in form
   const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.doesNotMatch(html, /id="badges"[^>]*aria-live/);
+  assert.match(html, /id="sr_status"/);
   assert.match(html, /<form method="dialog" id="ui_dlg_form">/);
   assert.match(html, /<details class="legend-sec"/);
+});
+
+test('Wave G UI fixes: upright rotated text, zoom+rotate recompute, Ctrl+Z guards, sorted dividerLabel, standby docked', () => {
+  const { sandbox, getEl } = loadAppSandbox();
+  const rots = [];
+  sandbox.__rots = rots;
+  vm.runInContext(`
+    meta = { width: 200, height: 100, resolution: 0.05, origin: [0, 0, 0] };
+    S = 2; viewRotated = true; syncCanvasDimensions();
+    Object.assign(ctx, { save() {}, restore() {}, translate() {}, rotate(a) { globalThis.__rots.push(a); } });
+    drawUprightText(10, 20, () => {});
+  `, sandbox);
+  assert.deepEqual(rots, [-Math.PI / 2]);
+
+  // recomputeZoomLayout keeps zoomFactor 2.0 while recalculating unit layout first
+  vm.runInContext(`zoomFactor = 2.0; recomputeZoomLayout();`, sandbox);
+  assert.equal(vm.runInContext('zoomFactor', sandbox), 2.0);
+  assert.equal(getEl('zoom_lbl').innerText, '200%');
+
+  // Ctrl+Z inside INPUT does not pop polygon vertex; Ctrl+Z in draw_divider pops vertex
+  vm.runInContext(`setMode('draw_ko'); polyPts = [[0,0],[1,0]]; handleKeydown({ key: 'z', ctrlKey: true, target: { tagName: 'INPUT' }, preventDefault() {} });`, sandbox);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 2);
+  vm.runInContext(`setMode('draw_divider'); polyPts = [[0,0]]; handleKeydown({ key: 'z', ctrlKey: true, target: { tagName: 'BODY' }, preventDefault() {} });`, sandbox);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 0);
+
+  // dividerLabel sorts room names alphabetically regardless of normal sign
+  vm.runInContext(`zones = { cleaning_zones: [
+    { id: 'r1', name: 'Powder Room', polygon: [[0,0],[1,0],[1,2],[0,2]] },
+    { id: 'r2', name: 'Hallway', polygon: [[1,0],[2,0],[2,2],[1,2]] },
+  ], room_dividers: [], keepout_zones: [], brush_off_zones: [] };`, sandbox);
+  assert.equal(sandbox.dividerLabel({ points: [[1, 0], [1, 2]] }, 0), 'Hallway \u2194 Powder Room');
+  assert.equal(sandbox.dividerLabel({ points: [[1, 2], [1, 0]] }, 0), 'Hallway \u2194 Powder Room');
+
+  // formatBatteryBadge indicates standby (Docked)
+  vm.runInContext(`st = { last_known_fuel_pct: null, last_known_ext_pwr: 1 };`, sandbox);
+  assert.equal(sandbox.formatBatteryBadge({ engaged: false, fuel_valid: false }), 'Battery: -- (Docked)');
+
+  // styles.css defines >=44px mobile secondary controls and high-contrast disabled tokens
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /\.menu-pop>summary\{min-height:44px/);
+  assert.match(css, /button\.sm\{min-height:44px;min-width:44px/);
+  assert.match(css, /--btn-disabled-bg/);
+  assert.doesNotMatch(css, /button:disabled\{opacity:0\.45/);
 });

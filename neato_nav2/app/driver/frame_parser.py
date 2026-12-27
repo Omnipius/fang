@@ -364,16 +364,17 @@ class FrameParserMixin(FrameEventsMixin):
         return msg
 
     @staticmethod
-    def _tilt_clear_val(dropped: bool, reach) -> float:
-        if dropped and math.isfinite(reach) and reach >= 0.16:
-            return min(float(reach), 4.5)
+    def _tilt_clear_val(dropped: bool, reach, lo_m: float = 0.16, hi_m: float = 4.5) -> float:
+        if dropped and math.isfinite(reach) and reach >= lo_m:
+            return min(float(reach), hi_m)
         return float("nan")
 
     def _publish_tilt_clear_msg(self, tilt_dropped, clear_reach, dt: float, stamp):
         pub_clear = getattr(self, "pub_scan_tilt_clear", None)
         if clear_reach is None or pub_clear is None:
             return
-        clr = [self._tilt_clear_val(tilt_dropped[i], clear_reach[i]) for i in range(len(tilt_dropped))]
+        r_min, r_max = self._lds_range_bounds_m()
+        clr = [self._tilt_clear_val(tilt_dropped[i], clear_reach[i], r_min, min(r_max, 4.5)) for i in range(len(tilt_dropped))]
         pub_clear.publish(self._build_scan_msg(clr, dt, stamp))
 
     @staticmethod

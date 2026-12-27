@@ -27,29 +27,48 @@ def _safe_future_status(fut):
         return None
 
 
-def apply_follow_path_result(owner, gen: int, fut, status_succeeded: int, status_canceled: int):
+def _notify(owner) -> None:
+    if hasattr(owner, "_notify_motion"):
+        owner._notify_motion()
+
+
+def _cancel_stale_future(fut) -> None:
+    try:
+        gh = fut.result()
+    except Exception:
+        return
+    if getattr(gh, "accepted", False) and hasattr(gh, "cancel_goal_async"):
+        try:
+            gh.cancel_goal_async()
+        except Exception:
+            pass
+
+
+def apply_follow_path_result(owner, gen: int, fut, status_succeeded: int):
     if gen != int(getattr(owner, "_fp_gen", 0)):
         return
     status = _safe_future_status(fut)
     if status == status_succeeded:
         owner.reached_ev.set()
-    elif status != status_canceled:
+    else:
         owner.stalled_ev.set()
     owner._follow_path_handle = None
-    if hasattr(owner, "_notify_motion"):
-        owner._notify_motion()
+    _notify(owner)
 
 
 def apply_follow_path_goal(owner, gen: int, fut, result_cb):
     if gen != int(getattr(owner, "_fp_gen", 0)):
+        _cancel_stale_future(fut)
         return
     try:
         gh = fut.result()
     except Exception:
         owner.stalled_ev.set()
+        _notify(owner)
         return
     if not getattr(gh, "accepted", False):
         owner.stalled_ev.set()
+        _notify(owner)
         return
     owner._follow_path_handle = gh
     rfut = gh.get_result_async()

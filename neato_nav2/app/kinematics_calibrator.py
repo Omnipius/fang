@@ -89,7 +89,7 @@ def _apply_norm_field(out: dict, raw: dict, k: str, default_val):
 def _sync_round_dims(out: dict) -> dict:
     if str(out.get("chassis_shape", "")).strip().lower() == "round":
         r = float(out["chassis_radius_m"])
-        out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = r
+        out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
     return out
 
 
@@ -197,11 +197,12 @@ def _parse_lds(text: str) -> list:
 class KinematicsCalibrator:
     """Thread-safe raw-UART kinematics calibration runner exposed via Web UI & REST API."""
 
-    def __init__(self, robot_host: str, robot_port: int, bridge_switch_entity: str, sup_token: str, logger=None):
+    def __init__(self, robot_host: str, robot_port: int, bridge_switch_entity: str, sup_token: str, logger=None, bridge_gen: int = 3):
         self.robot_host = robot_host
         self.robot_port = int(robot_port)
         self.bridge_switch_entity = (bridge_switch_entity or "").strip()
         self.sup_token = (sup_token or "").strip()
+        self.bridge_gen = int(bridge_gen or 3)
         self.logger = logger
         self.lock = threading.Lock()
         self.active = False
@@ -256,12 +257,22 @@ class KinematicsCalibrator:
             raise RuntimeError(f"Could not connect to {self.robot_host}:{self.robot_port}")
         return sock
 
+    def _probe_bridge_gen(self, sock, buf) -> None:
+        try:
+            resp = self._send_cmd(sock, buf, "#CAPS", timeout=1.5)
+            for tok in resp.replace("#CAPS", "").split():
+                if tok.startswith("gen="):
+                    self.bridge_gen = int(tok.split("=", 1)[1])
+        except Exception:
+            pass
+
     def _connect_raw(self, with_lds: bool = True, with_motors: bool = False):
         self._ha_switch("turn_on")
         sock = self._wait_tcp_connect()
         buf = bytearray()
         time.sleep(0.25)
         self._drain_socket(sock)
+        self._probe_bridge_gen(sock, buf)
         self._send_cmd(sock, buf, "TestMode On")
         if with_lds:
             self._send_cmd(sock, buf, "SetLDSRotation On")

@@ -218,7 +218,8 @@ class BumperRecoveryMixin:
     def _get_known_legs_and_outlines(self, smap: dict) -> tuple:
         if smap is None:
             return None, []
-        map_pgm = smap.get("pgm_path") or getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
+        from web.paths import active_paths
+        map_pgm = smap.get("pgm_path") or getattr(self, "map_pgm_path", None) or active_paths()["map_pgm"]
         disp_pgm = os.path.join(os.path.dirname(map_pgm), "map_display.pgm")
         key = known_legs_cache_key(map_pgm, disp_pgm)
         if getattr(self, "_known_legs_cache_key", None) == key:

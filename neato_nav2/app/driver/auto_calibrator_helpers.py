@@ -138,6 +138,25 @@ def back_off_rear_wall(driver, arc_min_fn) -> None:
         driver.execute_move_primitive(0.18, 0.08, stop_on_obstacle=True)
 
 
+def side_wall_params(ws: str):
+    if ws == "none":
+        return None
+    return (-math.pi * 0.5, 84, 95) if ws == "left" else (math.pi * 0.5, 265, 276)
+
+
+def sync_round_radius(cand: dict, base: dict) -> None:
+    if str(cand.get("chassis_shape", base.get("chassis_shape", ""))).strip().lower() != "round":
+        return
+    r_vals = [float(cand[k]) for k in ("d_half_w", "d_front_x", "d_rear_r") if k in cand]
+    if r_vals:
+        cand["chassis_radius_m"] = round(sum(r_vals) / len(r_vals), 4)
+
+
+def apply_side_ir_if_ready(driver, d_side_m, ir_mm: float, b: dict, cand: dict, r_lo: float, r_hi: float, analyze_fn, fit_fn, pts_fn, log_fn) -> None:
+    if right_ir_in_range(d_side_m, ir_mm):
+        apply_right_wall_ir(driver, d_side_m, ir_mm, b, cand, analyze_fn, fit_fn, lambda r: pts_fn(r, r_lo, r_hi), log_fn)
+
+
 def run_side_and_rear_cal(cal, driver, world_yaw: float, cand: dict) -> None:
     if not cal._aborted(driver):
         cal._cal_right_wall(driver, world_yaw, cand)

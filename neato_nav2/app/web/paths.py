@@ -218,6 +218,12 @@ def _require_nonempty_floor_name(name: str) -> str:
     return clean_name
 
 
+def _check_unique_floor_name(idx: dict, clean_name: str, exclude_id: str = "") -> None:
+    low = clean_name.lower()
+    if any(str(f.get("id")) != exclude_id and str(f.get("name") or "").strip().lower() == low for f in idx.get("floors", [])):
+        raise ValueError(f"Floor name '{clean_name}' already exists")
+
+
 def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
     clean_name = _require_nonempty_floor_name(name)
     dd = data_dir or get_data_dir()
@@ -225,6 +231,7 @@ def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
     fid = slugify_floor_id(floor_id or clean_name, "floor")
     if fid in _floor_ids_set(idx):
         raise ValueError(f"Floor '{fid}' already exists")
+    _check_unique_floor_name(idx, clean_name)
     entry = {"id": fid, "name": clean_name, "created_at": _utc_now()}
     _seed_new_floor(floor_paths(fid, dd))
     idx["floors"].append(entry)
@@ -237,6 +244,7 @@ def rename_floor(floor_id: str, new_name: str, data_dir: str = None) -> dict:
     dd = data_dir or get_data_dir()
     idx = ensure_floors_migrated(dd)
     fid = str(floor_id or "").strip()
+    _check_unique_floor_name(idx, clean_name, exclude_id=fid)
     for entry in idx.get("floors", []):
         if str(entry.get("id")) == fid:
             entry["name"] = clean_name
@@ -271,6 +279,17 @@ def _remove_dir_if_exists(path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _remove_floor_mirror_dir(fid: str, dd: str) -> None:
+    if fid == DEFAULT_FLOOR_ID:
+        return
+    base = get_ha_mirror_dir()
+    if not base:
+        return
+    target = os.path.abspath(ha_floor_mirror_dir(fid, dd))
+    if os.path.dirname(target) == os.path.abspath(base):
+        _remove_dir_if_exists(target)
+
+
 def delete_floor(floor_id: str, data_dir: str = None) -> dict:
     dd = data_dir or get_data_dir()
     idx = ensure_floors_migrated(dd)
@@ -279,4 +298,5 @@ def delete_floor(floor_id: str, data_dir: str = None) -> dict:
     idx["floors"] = [f for f in idx["floors"] if f.get("id") != fid]
     save_floors_index(idx, dd)
     _remove_dir_if_exists(floor_paths(fid, dd)["floor_dir"])
+    _remove_floor_mirror_dir(fid, dd)
     return {"deleted": fid, "active_floor": idx["active_floor"]}

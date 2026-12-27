@@ -55,13 +55,21 @@ class CornerRotateMixin:
         self._send_line(f"#ROTATE {tyaw:.4f} 0")
         return self._wait_motion_ev(self.rotate_done_ev, timeout_s, stop_on_bumper=True)
 
+    @staticmethod
+    def _rear_vals_min(ranges_rot, lo: float, hi: float) -> float:
+        vals = [ranges_rot[d % 360] for d in range(155, 206) if lo <= ranges_rot[d % 360] <= hi]
+        return min(vals) if vals else 0.0
+
     def _rear_clear_for_turn_back(self) -> bool:
-        ranges_rot = self.last_ranges
-        rear_vals = [ranges_rot[d % 360] for d in range(155, 206) if 0.16 <= ranges_rot[d % 360] <= 5.0]
-        return bool(rear_vals) and min(rear_vals) > 0.34 and (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) >= 30.0
+        lo, hi = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.0))
+        d_rear = float((getattr(self, "kinematics", None) or {}).get("d_rear_r", 0.1836))
+        return self._rear_vals_min(self.last_ranges, lo, hi) > (d_rear + 0.156) and (time.monotonic() - float(getattr(self, "_last_rear_collision_ts", 0.0))) >= 30.0
 
     def _maybe_back_before_rotate(self, pre_err: float):
-        if not self._front_corner_tight(0.255, turn_rad=pre_err) or not self._rear_clear_for_turn_back():
+        kin = getattr(self, "kinematics", None) or {}
+        d_fx, d_hw = float(kin.get("d_front_x", 0.1525)), float(kin.get("d_half_w", 0.1680))
+        thresh = max(0.20, math.hypot(d_fx, d_hw) + 0.028)
+        if not self._front_corner_tight(thresh, turn_rad=pre_err) or not self._rear_clear_for_turn_back():
             return
         self.get_logger().info("[TURN_CLEAR] Front corner tight -> backing 65mm before rotation")
         self.move_done_ev.clear()

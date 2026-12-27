@@ -96,8 +96,12 @@ class TestWaveFReviewFixes(unittest.TestCase):
         with patch.dict(os.environ, {"NEATO_HOST": "10.1.2.3", "NEATO_PORT": "9200"}):
             self.assertEqual(_robot_host_port(SimpleNamespace()), ("10.1.2.3", 9200))
         self.assertEqual(
-            battery_cal.calibrate_battery_pct(55.0, empty_raw=10.0, full_raw=100.0, profile="neato_d3_liion_degraded"),
+            battery_cal.calibrate_battery_pct(55.0, profile="neato_d3_liion_degraded"),
             14.0,
+        )
+        self.assertEqual(
+            battery_cal.calibrate_battery_pct(30.0, empty_raw=10.0, full_raw=100.0, profile="neato_d3_liion_degraded"),
+            12.4,
         )
 
     def test_multifloor_mirror_targets_and_dock_cal_mirror(self):

@@ -193,18 +193,39 @@ def _robot_host_port(mgr) -> tuple:
     return host, int(raw_port)
 
 
+def _tcp_query_charger(host: str, port: int, timeout_s: float) -> dict:
+    import socket
+    with socket.create_connection((host, int(port)), timeout=timeout_s) as sock:
+        sock.settimeout(timeout_s)
+        sock.sendall(b"GetCharger\n")
+        return _parse_charger_kv(_tcp_read_eom(sock, timeout_s=timeout_s))
+
+
+def _tcp_query_with_retry(host: str, port: int, timeout_s: float, retry_s: float = 3.0) -> dict:
+    import time
+    deadline = time.monotonic() + retry_s
+    while time.monotonic() < deadline:
+        try:
+            return _tcp_query_charger(host, port, timeout_s)
+        except OSError:
+            time.sleep(0.25)
+    return {}
+
+
 def poll_charger_via_tcp(host: str, port: int, timeout_s: float = 4.0) -> dict:
     """Query GetCharger directly over TCP when running standalone without HA Supervisor."""
-    import socket
     if not host:
         return {}
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout_s) as sock:
-            sock.settimeout(timeout_s)
-            sock.sendall(b"GetCharger\n")
-            return _parse_charger_kv(_tcp_read_eom(sock, timeout_s=timeout_s))
+        return _tcp_query_charger(host, port, timeout_s)
     except OSError:
-        return {}
+        from kinematics_calibrator_helpers import esphome_http_switch
+        if not esphome_http_switch(host, "turn_on"):
+            return {}
+        try:
+            return _tcp_query_with_retry(host, port, timeout_s)
+        finally:
+            esphome_http_switch(host, "turn_off")
 
 
 def _charger_flag_str(val) -> str:

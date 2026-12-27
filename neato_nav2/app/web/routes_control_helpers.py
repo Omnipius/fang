@@ -192,13 +192,19 @@ def _apply_ha_standby_value(mgr, attr: str, val) -> None:
         setattr(mgr, attr, val)
 
 
+def _standby_fuel_entity(ha_entity_for) -> str:
+    import os
+    override = "NEATO_HA_FUEL_ENTITY" if os.environ.get("NEATO_HA_FUEL_ENTITY") else "NEATO_ENTITY_FUEL_SENSOR"
+    return ha_entity_for("sensor", "fuel_percent", override)
+
+
 def _refresh_ha_standby_cache(mgr) -> None:
     from web.config import _ha_entity_for, _ha_get_state
     now = time.monotonic()
     if not _ha_standby_poll_due(mgr, now):
         return
     mgr._ha_standby_ts = now
-    _apply_ha_standby_value(mgr, "last_known_fuel_pct", _parse_ha_float(_ha_get_state(_ha_entity_for("sensor", "fuel_percent", "NEATO_HA_FUEL_ENTITY"))))
+    _apply_ha_standby_value(mgr, "last_known_fuel_pct", _parse_ha_float(_ha_get_state(_standby_fuel_entity(_ha_entity_for))))
     _apply_ha_standby_value(mgr, "last_known_ext_pwr", _parse_ha_ext_pwr(_ha_get_state(_ha_entity_for("binary_sensor", "ext_power_present", "NEATO_HA_EXT_PWR_ENTITY"))))
 
 
@@ -209,15 +215,15 @@ def resolve_standby_telemetry(mgr, status: dict) -> tuple:
         if ep in (0, 1):
             mgr.last_known_ext_pwr = int(ep)
         return bool(st.get("fuel_valid")), _update_last_known_fuel(mgr, st), ep
-    last_fuel = _update_last_known_fuel(mgr, st)
+    _update_last_known_fuel(mgr, st)
     _refresh_ha_standby_cache(mgr)
-    return bool(st.get("fuel_valid")), (getattr(mgr, "last_known_fuel_pct", None) if last_fuel is None else last_fuel), getattr(mgr, "last_known_ext_pwr", None)
+    return bool(st.get("fuel_valid")), getattr(mgr, "last_known_fuel_pct", None), getattr(mgr, "last_known_ext_pwr", None)
 
 
 def _active_floor_safe() -> str:
     try:
-        from web.paths import load_floors
-        return str((load_floors() or {}).get("active_floor") or "main_floor")
+        from web.paths import load_floors_index
+        return str((load_floors_index() or {}).get("active_floor") or "main_floor")
     except Exception:
         return "main_floor"
 
@@ -256,6 +262,7 @@ def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
         "last_motion": mgr.last_motion_summary,
         "preview": _slim_preview(mgr.last_preview) if show_prev else None,
         "last_known_fuel_pct": last_fuel,
+        "last_known_ext_pwr": _ep,
     }
 
 

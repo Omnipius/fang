@@ -132,10 +132,11 @@ def _order_furniture_loops(raw_floops: list, z: dict, z_mask: np.ndarray, cur_rc
 
 
 def _expand_and_subdivide_edge(pts: list, z_obs_dist: np.ndarray, ctx: dict, ref_xy: tuple = None) -> list:
-    raw_world = _annotate_edge_corners(_to_world_wps(pts, ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]), ctx["inside_backup_m"], ctx["outside_backup_max_m"])
+    ws = str(ctx.get("wall_sensor", "right"))
+    raw_world = _annotate_edge_corners(_to_world_wps(pts, ctx["h"], ctx["res"], ctx["ox"], ctx["oy"]), ctx["inside_backup_m"], ctx["outside_backup_max_m"], wall_sensor=ws)
     nav_mask = ctx["edge_safe_tight"]
     expanded = _expand_kinematic_edge_waypoints(raw_world, z_obs_dist, ctx["solid_obs"], nav_mask, ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["kin"], ref_xy=ref_xy)
-    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=nav_mask, res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"])
+    return _subdivide_waypoints_max_step(expanded, max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=nav_mask, res=ctx["res"], ox=ctx["ox"], oy=ctx["oy"], h=ctx["h"], w=ctx["w"], d_half_w=ctx["d_half_w"], wall_sensor=ws)
 
 
 def _zone_edge_masks(z: dict, ctx: dict) -> tuple:
@@ -163,9 +164,9 @@ def _unpack_primary_edge_loop(edge_loops: list, z: dict, ctx: dict, cur_rc: tupl
 def _plan_zone_loops(z: dict, z_mask, edge_cleanable, cur_rc: tuple, ctx: dict) -> tuple:
     if not (ctx["perimeter_pass"] and np.any(edge_cleanable)):
         return [], None, [], cur_rc
-    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], res=ctx["res"], nav_mask=ctx["edge_safe_tight"], edge_tighten_ctx=ctx["edge_tighten"])
+    edge_loops = _extract_edge_loops(edge_cleanable, cur_rc, inside_shift_cells=ctx["inside_shift_cells"], res=ctx["res"], nav_mask=ctx["edge_safe_tight"], edge_tighten_ctx=ctx["edge_tighten"], wall_sensor=str(ctx.get("wall_sensor", "right")))
     z_edge, edge_entry, extra_pockets, cur_rc = _unpack_primary_edge_loop(edge_loops, z, ctx, cur_rc)
-    raw_fl = extra_pockets + _extract_furniture_loops(ctx["edge_safe_walls"] & z_mask, z_mask, ctx["res"], inside_shift_cells=ctx["inside_shift_cells"], min_area_m2=0.10)
+    raw_fl = extra_pockets + _extract_furniture_loops(ctx["edge_safe_walls"] & z_mask, z_mask, ctx["res"], inside_shift_cells=ctx["inside_shift_cells"], min_area_m2=0.10, wall_sensor=str(ctx.get("wall_sensor", "right")))
     floops, cur_rc = _order_furniture_loops(raw_fl, z, z_mask, cur_rc, ctx)
     return z_edge, edge_entry, floops, cur_rc
 
@@ -174,8 +175,8 @@ def _loop_perimeter_m(loop_rc: list, res: float) -> float:
     return sum(math.hypot(loop_rc[i][0] - loop_rc[i - 1][0], loop_rc[i][1] - loop_rc[i - 1][1]) for i in range(1, len(loop_rc))) * res
 
 
-def _stamp_loops_and_runs(covered: np.ndarray, ordered_runs: list, loops: list, res: float = 0.05):
-    br = 0.140 / max(0.01, float(res))
+def _stamp_loops_and_runs(covered: np.ndarray, ordered_runs: list, loops: list, res: float = 0.05, brush_half_w: float = 0.140):
+    br = float(brush_half_w) / max(0.01, float(res))
     for run in ordered_runs:
         stamp_polyline_pts(covered, run, br, _stamp_segment)
     for loop in loops:
@@ -221,7 +222,7 @@ def _plan_zone_pockets(covered, edge_cleanable, cleanable, chosen: dict, angles,
     last_rc = chosen["runs"][-1][-1] if chosen.get("runs") else cur_rc
     pocket_runs = _plan_pocket_stripes(pocket_nav & (~covered), pocket_nav, ctx["safe"], angles, ctx["lane_step"], last_rc, res=res)
     if pocket_runs:
-        _stamp_loops_and_runs(covered, pocket_runs, [], res=res)
+        _stamp_loops_and_runs(covered, pocket_runs, [], res=res, brush_half_w=ctx.get("brush_half_w", 0.140))
     return pocket_runs
 
 
@@ -229,7 +230,7 @@ def _plan_zone_sweeps(z: dict, z_mask, cleanable, edge_cleanable, stripe_cleanab
     h, w, res, ox, oy = ctx["h"], ctx["w"], ctx["res"], ctx["ox"], ctx["oy"]
     covered, angles = np.zeros((h, w), dtype=bool), _room_orthogonal_angles(z["polygon"], res, ox, oy, h)
     chosen = _choose_zone_stripes(stripe_cleanable, z, z_mask, cur_rc, next_rc, ctx)
-    _stamp_loops_and_runs(covered, chosen.get("runs") or [], [z_edge] + floops, res=res)
+    _stamp_loops_and_runs(covered, chosen.get("runs") or [], [z_edge] + floops, res=res, brush_half_w=ctx.get("brush_half_w", 0.140))
     pocket_runs = _plan_zone_pockets(covered, edge_cleanable, cleanable, chosen, angles, cur_rc, ctx)
     probe_clusters = filter_and_cluster_leg_probes(_plan_leg_maze_probes(ctx["safe_leg"], z_mask, ctx["small_obs"], covered, angles, cur_rc, res=res), ctx["safe_leg"], z_mask, covered, cur_rc, res=res)
     ordered_runs = _collect_zone_runs(chosen, pocket_runs, probe_clusters, z_mask, cur_rc, next_rc, ctx)
@@ -253,7 +254,7 @@ def _emit_zone_paths(z: dict, z_mask, z_edge, floops, z_stripe_pts, state: dict,
     edge_world = _expand_and_subdivide_edge(z_edge, z_obs_dist, ctx, ref_xy=ref_xy)
     floop_world = [_expand_and_subdivide_edge(fl, z_obs_dist, ctx, ref_xy=loop_ref_xy(fl, ox, oy, h, res)) for fl in floops]
     nav_m = ctx["safe_leg"] if ctx.get("has_leg_probes") else ctx["safe"]
-    stripe_world = _subdivide_waypoints_max_step(_expand_kinematic_stripe_waypoints(_to_world_wps(z_stripe_pts, h, res, ox, oy)), max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=nav_m, res=res, ox=ox, oy=oy, h=h, w=w, d_half_w=ctx["d_half_w"])
+    stripe_world = _subdivide_waypoints_max_step(_expand_kinematic_stripe_waypoints(_to_world_wps(z_stripe_pts, h, res, ox, oy)), max_step_m=1.0, solid_obs=ctx["solid_obs"], nav_mask=nav_m, res=res, ox=ox, oy=oy, h=h, w=w, d_half_w=ctx["d_half_w"], wall_sensor=str(ctx.get("wall_sensor", "right")))
     _emit_kin_loop_segments(state, edge_world, "edge", 0, z["id"], ctx)
     _emit_floop_worlds(floop_world, state, z["id"], ctx)
     _emit_stripe_segments(state, stripe_world, z["id"], ctx)

@@ -17,7 +17,7 @@ from driver.live_env_scan_helpers import (
     maybe_assign_mask, nav2_sync_due, open_floor_free_mask, open_floor_ready,
     passthrough_eligible, pinned_hit_mask, rec_arr_or_base, remove_if_exists_safe,
     right_range_val, scan_has_free_rays, should_skip_commit, stamp_pt_side_effects,
-    stamp_pt_too_close, sync_yml_if_ready, tilt_dropped_270,
+    stamp_pt_too_close, sync_yml_if_ready, tilt_dropped_270, wall_sensor_ray_idx,
 )
 from furniture_map import commit_furniture_updates_to_static
 from grid_ops import area_cells_for_m2
@@ -212,12 +212,14 @@ class LiveEnvScanMixin:
         rr, cc = (h - 1) - int(round((wy - oy) / res)), int(round((wx - ox) / res))
         return 0 <= rr < h and 0 <= cc < w and float(sdm[rr, cc]) <= max_d
 
+    @staticmethod
+    def _ray_far_enough(ranges: list, ray) -> bool:
+        return ray is not None and math.isfinite(float(ranges[ray])) and float(ranges[ray]) >= 0.45
+
     def _check_lidar_passthrough_obs(self, smap: dict, ranges: list, ir_mm: float, wx: float, wy: float, rth: float):
         sdm = getattr(self, "_env_struct_dist_map", None)
-        if not passthrough_eligible(ir_mm, ranges, sdm):
-            return
-        r_right = float(ranges[270])
-        if math.isfinite(r_right) and r_right >= 0.45 and self._near_struct_dist_cell(smap, sdm, wx, wy):
+        ray = wall_sensor_ray_idx(getattr(self, "kinematics", None))
+        if passthrough_eligible(ir_mm, ranges, sdm) and self._ray_far_enough(ranges, ray) and self._near_struct_dist_cell(smap, sdm, wx, wy):
             self._session_passthrough_obs.append({"x": wx, "y": wy, "yaw": rth})
 
     def _record_clean_pose(self, rx: float, ry: float):
@@ -232,7 +234,8 @@ class LiveEnvScanMixin:
         if builder is None or not hasattr(builder, "record_ir_sample"):
             return
         kin = getattr(self, "kinematics", None) or {}
-        builder.record_ir_sample(rx, ry, rth, ir_mm, lds_mm, right_range_val(ranges), wall_zero_mm=float(kin.get("wall_sensor_zero_mm", 0.0)), d_half_w=float(kin.get("d_half_w", 0.168)))
+        ray = wall_sensor_ray_idx(kin)
+        builder.record_ir_sample(rx, ry, rth, ir_mm, lds_mm, right_range_val(ranges, ray), wall_zero_mm=float(kin.get("wall_sensor_zero_mm", 0.0)), d_half_w=float(kin.get("d_half_w", 0.168)))
 
     def _record_ir_bias_and_forward(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, ir_mm: float, lds_mm: float, wx: float, wy: float):
         if ir_bias_significant(ir_mm, lds_mm):
@@ -244,7 +247,9 @@ class LiveEnvScanMixin:
         if getattr(self, "motion_profile", "") != "edge" and not getattr(self, "parallel_slam", False):
             return
         ir_mm, lds_mm = float(getattr(self, "wall_sensor_mm", 255.0)), float(getattr(self, "lds_wall_gap_mm", -1.0))
-        wxy = None if tilt_dropped_270(tilt_dropped) else ir_wall_xy_for_kin(getattr(self, "kinematics", None), rx, ry, rth)
+        kin = getattr(self, "kinematics", None)
+        ray = wall_sensor_ray_idx(kin)
+        wxy = None if tilt_dropped_270(tilt_dropped, ray) else ir_wall_xy_for_kin(kin, rx, ry, rth)
         if wxy is not None:
             self._record_ir_bias_and_forward(smap, ranges, rx, ry, rth, ir_mm, lds_mm, wxy[0], wxy[1])
         self._record_clean_pose(rx, ry)
@@ -420,7 +425,8 @@ class LiveEnvScanMixin:
         return stats
 
     def _run_furniture_commit_unlocked(self, base_smap: dict, islands: list, log_odds) -> dict:
-        map_pgm = getattr(self, "map_pgm_path", None) or "/data/maps/map.pgm"
+        from web.paths import active_paths
+        map_pgm = getattr(self, "map_pgm_path", None) or (os.path.join(self._maps_base_dir(), "map.pgm") if hasattr(self, "_maps_base_dir") else active_paths()["map_pgm"])
         maps_dir = os.path.dirname(map_pgm)
         disp_pgm, lidar_pgm = os.path.join(maps_dir, "map_display.pgm"), os.path.join(maps_dir, "map_lidar.pgm")
         res = commit_furniture_updates_to_static(

@@ -56,10 +56,8 @@ class PathFollowerMixin:
             active = self._poll_wait_goal_tick(goal_handle, x, y)
 
     def _stop_wheels_quiet(self):
-        if not getattr(self, "sock", None):
-            return
         try:
-            self._send_line("#STOP_WHEELS")
+            self._stop_motion_for_cancel()
         except Exception:
             pass
 
@@ -320,7 +318,7 @@ class PathFollowerMixin:
             ev.clear()
 
     def _on_follow_path_result(self, gen: int, fut):
-        apply_follow_path_result(self, gen, fut, GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED)
+        apply_follow_path_result(self, gen, fut, GoalStatus.STATUS_SUCCEEDED)
 
     def _send_follow_path(self, pts: list, yaw: float, has_yaw: bool):
         cli = getattr(self, "follow_path_client", None)
@@ -439,12 +437,20 @@ class PathFollowerMixin:
         if t and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=4.0)
 
+    def _stop_all_motion(self):
+        be = getattr(self, "backend", None)
+        if be is not None and getattr(be, "uses_nav2_controller", False):
+            cancel_follow_path_handle(self)
+            be.stop()
+        elif getattr(self, "sock", None):
+            self._send_line("#STOP")
+
     def _stop_motion_for_cancel(self):
         be = getattr(self, "backend", None)
         if be is not None and getattr(be, "uses_nav2_controller", False):
             cancel_follow_path_handle(self)
             be.send_velocity(0.0, 0.0)
-        elif self.sock and self.auto_mode:
+        elif getattr(self, "sock", None) and getattr(self, "auto_mode", False):
             self._send_line("#STOP_WHEELS")
 
     def cancel_active_goal(self):

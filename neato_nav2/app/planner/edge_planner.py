@@ -315,11 +315,12 @@ def _subdivide_drive_step(out: list, cur: dict, max_step_m: float, nav_mask, res
 def _subdivide_waypoints_max_step(
     wps: list, max_step_m: float = 1.0, solid_obs: np.ndarray = None, nav_mask: np.ndarray = None,
     res: float = 0.05, ox: float = 0.0, oy: float = 0.0, h: int = 0, w: int = 0, d_half_w: float = NEATO_HALF_W,
+    wall_sensor: str = "right",
 ) -> list:
     """Enforce maximum spacing between consecutive waypoints (routing around obstacles when nav_mask is given)."""
     if len(wps) < 2 or max_step_m <= 0.05:
         return list(wps)
-    grid_args, out = (solid_obs, res, ox, oy, h, w, d_half_w), [dict(wps[0])]
+    grid_args, out = (solid_obs, res, ox, oy, h, w, d_half_w, wall_sensor), [dict(wps[0])]
     for i in range(1, len(wps)):
         add_mid_if_corner(out, wps, i, max_step_m, nav_mask, res, ox, oy, h, w, grid_args, _subdivide_drive_step)
     return out
@@ -385,32 +386,37 @@ def _is_micro_z_jog(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool) 
     return not _far_side_alternates(wps, d_yaws, *_z_jog_adj_step(prev_ok, i, n_ring), n_ring, closed)
 
 
-def _tag_corner_entry(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float):
-    d_yaw, yaw_out = d_yaws[i]
-    if abs(d_yaw) > 0.55 and _is_micro_z_jog(wps, d_yaws, i, n_ring, closed):
+def _effective_d_yaw(d_yaw: float, wall_sensor: str) -> float:
+    return -d_yaw if str(wall_sensor or "right").strip().lower() == "left" else d_yaw
+
+
+def _tag_corner_entry(wps: list, d_yaws: list, i: int, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float, wall_sensor: str = "right"):
+    eff_d = _effective_d_yaw(d_yaws[i][0], wall_sensor)
+    yaw_out = d_yaws[i][1]
+    if abs(eff_d) > 0.55 and _is_micro_z_jog(wps, d_yaws, i, n_ring, closed):
         return
-    if d_yaw > 0.55:
+    if eff_d > 0.55:
         wps[i].update({"corner": "inside", "next_yaw": round(yaw_out, 3), "backup_m": float(inside_backup_m)})
-    elif d_yaw < -0.55:
+    elif eff_d < -0.55:
         wps[i].update({"corner": "outside", "next_yaw": round(yaw_out, 3), "backup_max_m": float(outside_backup_max_m)})
     else:
         _maybe_tag_bevel_corner(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m)
 
 
-def _annotate_ring_corners(wps: list, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float) -> list:
+def _annotate_ring_corners(wps: list, n_ring: int, closed: bool, inside_backup_m: float, outside_backup_max_m: float, wall_sensor: str = "right") -> list:
     d_yaws = [ring_edge_d_yaw(wps, i, n_ring, _wrap_angle) for i in range(n_ring)]
     for i in range(0 if closed else 1, n_ring):
-        _tag_corner_entry(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m)
+        _tag_corner_entry(wps, d_yaws, i, n_ring, closed, inside_backup_m, outside_backup_max_m, wall_sensor=wall_sensor)
     return wps
 
 
-def _annotate_edge_corners(wps: list, inside_backup_m: float, outside_backup_max_m: float) -> list:
-    """Tag inside (+yaw turn) & outside (-yaw turn) corners on closed or open edge loops."""
+def _annotate_edge_corners(wps: list, inside_backup_m: float, outside_backup_max_m: float, wall_sensor: str = "right") -> list:
+    """Tag inside/outside corners on closed or open edge loops respecting wall_sensor side."""
     if len(wps) < 4:
         return wps
     closed = closed_ring_flag(wps)
     n_ring = (len(wps) - 1) if closed else len(wps)
-    return wps if n_ring < 3 else _annotate_ring_corners(wps, n_ring, closed, inside_backup_m, outside_backup_max_m)
+    return wps if n_ring < 3 else _annotate_ring_corners(wps, n_ring, closed, inside_backup_m, outside_backup_max_m, wall_sensor=wall_sensor)
 
 
 def _bevel_pair_ok(d_prev: float, d_cur: float) -> bool:

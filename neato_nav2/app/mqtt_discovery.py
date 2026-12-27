@@ -63,7 +63,7 @@ def _add_core_entities(desired: dict, prefix: str, avail: list, device: dict):
         "unit_of_measurement": "%",
         "state_class": "measurement",
         "state_topic": f"{prefix}/state",
-        "value_template": "{% if value_json.fuel_valid %}{{ value_json.fuel_pct }}{% elif value_json.last_known_fuel_pct is not none %}{{ value_json.last_known_fuel_pct }}{% endif %}",
+        "value_template": "{% if value_json.fuel_valid %}{{ value_json.fuel_pct }}{% elif value_json.last_known_fuel_pct is not none %}{{ value_json.last_known_fuel_pct }}{% else %}{{ none }}{% endif %}",
     })
     desired[f"homeassistant/sensor/{prefix}/battery/config"] = batt_cfg
 
@@ -73,7 +73,7 @@ def _add_binary_sensors(desired: dict, prefix: str, avail: list, device: dict):
     docked.update({
         "device_class": "plug",
         "state_topic": f"{prefix}/state",
-        "value_template": "{% if value_json.ext_pwr is not none %}{{ 'ON' if value_json.ext_pwr == 1 else 'OFF' }}{% endif %}",
+        "value_template": "{% if value_json.ext_pwr is not none %}{{ 'ON' if value_json.ext_pwr == 1 else 'OFF' }}{% else %}{{ none }}{% endif %}",
         "payload_on": "ON",
         "payload_off": "OFF",
     })
