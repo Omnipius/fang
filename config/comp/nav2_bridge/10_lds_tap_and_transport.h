@@ -521,6 +521,48 @@ inline bool update_raw_clean_motor_mask(const std::string &cmd, uint8_t &mask) {
   return activated_any;
 }
 
+inline int aux_free_slots() {
+  return (AUX_CAP - 1) - ((aux_tail - aux_head + AUX_CAP) % AUX_CAP);
+}
+
+inline uint8_t raw_clean_off_mask_of(const std::string &cmd) {
+  uint8_t mask = 0;
+  size_t pos = 0;
+  std::string tok;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (tok == "VacuumOff") mask |= RAW_CLEAN_VAC;
+    else if (tok == "BrushDisable") mask |= RAW_CLEAN_BRUSH;
+    else if (tok == "SideBrushDisable") mask |= RAW_CLEAN_SIDE;
+  }
+  return mask;
+}
+
+inline uint8_t raw_clean_on_mask_of(const std::string &cmd) {
+  uint8_t mask = 0;
+  size_t pos = 0;
+  std::string tok, nxt;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (tok == "VacuumOn") mask |= RAW_CLEAN_VAC;
+    else if (tok == "BrushEnable") mask |= RAW_CLEAN_BRUSH;
+    else if (tok == "SideBrushEnable") mask |= RAW_CLEAN_SIDE;
+    else if (tok == "SideBrushPower") {
+      long v = 0;
+      if (peek_int_token(cmd, pos, v) && v != 0) mask |= RAW_CLEAN_SIDE;
+    } else if (tok == "Brush" || tok == "SideBrush") {
+      uint8_t bit = (tok == "Brush") ? RAW_CLEAN_BRUSH : RAW_CLEAN_SIDE;
+      size_t saved = pos;
+      long v = 0;
+      if (next_ws_token(cmd, saved, nxt) && nxt == "RPM" && peek_int_token(cmd, saved, v)) {
+        pos = saved;
+        if (v != 0) mask |= bit;
+      } else if (peek_int_token(cmd, pos, v) && v != 0) {
+        mask |= bit;
+      }
+    }
+  }
+  return mask;
+}
+
 inline bool has_active_clean_motor_cmd(const std::string &cmd) {
   uint8_t tmp = 0;
   return update_raw_clean_motor_mask(cmd, tmp);

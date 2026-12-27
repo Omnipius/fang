@@ -421,9 +421,12 @@ class EspTransportMixin:
         self._send_line(f"#BRUSH {brush_rpm}")
         self.brush_on = True
 
-    def _restore_tier2_side_brush(self, saved_side_brush: bool):
+    def _can_restore_side_brush(self, saved_side_brush: bool) -> bool:
         caps = getattr(self, "bridge_caps", None) or getattr(self, "caps", None) or {}
-        if saved_side_brush and caps.get("side_brush"):
+        return bool(saved_side_brush and caps.get("side_brush") and getattr(self, "side_brush_enabled", False))
+
+    def _restore_tier2_side_brush(self, saved_side_brush: bool):
+        if self._can_restore_side_brush(saved_side_brush):
             self._send_line("#SIDE_BRUSH 100")
             self.side_brush_on = True
         else:

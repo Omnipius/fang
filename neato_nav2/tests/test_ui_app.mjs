@@ -1534,7 +1534,7 @@ test('Wave Q UI fixes: drawbar focus capture/restore, non-stealing focus, previe
   assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
   sandbox.loadMeta = origLoadMeta;
   // 6. ensureStartupLoaded keeps startupLoadError until all 3 (meta, zones, floors) succeed
-  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = false; startupLoadError = "Startup load error: prev";', sandbox);
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = false; floorReloadDirty = false; startupLoadError = "Startup load error: prev";', sandbox);
   failFloors = true;
   await sandbox.ensureStartupLoaded();
   assert.notEqual(vm.runInContext('startupLoadError', sandbox), '');
@@ -3600,4 +3600,53 @@ test('Calibration errors persist past lock hints, tuning inputs disable cleanly,
   autoStartResolve({ ok: true, status: 200, json: async () => ({ success: true, message: 'Started' }) });
   await startP;
   assert.equal(vm.runInContext('autoCalActive', sandbox), false);
+});
+
+test('Startup retries robots until loaded or 404, default floor select locks cleanly, auto-cal completion and cancel errors persist', async () => {
+  let robotFails = 1;
+  let robotStatus = 500;
+  let robotCalls = 0;
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/robots') {
+      robotCalls++;
+      if (robotFails-- > 0) return { ok: false, status: robotStatus, json: async () => ({ error: 'fail' }) };
+      return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'R1', default_floor: 'main' }], models: [], tuning_schema: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+
+  // ensureStartupLoaded retries loadRobots after transient 500, and stops on 404
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = true; robotsLoaded = false;', sandbox);
+  await sandbox.ensureStartupLoaded();
+  assert.equal(vm.runInContext('robotsLoaded', sandbox), false);
+  await sandbox.ensureStartupLoaded();
+  assert.equal(vm.runInContext('robotsLoaded', sandbox), true);
+  assert.equal(robotCalls, 2);
+  robotFails = 1; robotStatus = 404;
+  vm.runInContext('robotsLoaded = false;', sandbox);
+  await sandbox.ensureStartupLoaded();
+  assert.equal(vm.runInContext('robotsLoaded', sandbox), true);
+
+  // robot_default_floor disabled when no active robot or busy
+  vm.runInContext('robotsData = { active_robot: "", robots: [], models: [], tuning_schema: [] };', sandbox);
+  sandbox.syncRobotActionButtons();
+  assert.equal(getEl('robot_default_floor').disabled, true);
+  vm.runInContext('robotsData = { active_robot: "default", robots: [{ id: "default", name: "R1" }], models: [], tuning_schema: [] }; robotActionsBusy = true;', sandbox);
+  sandbox.syncRobotActionButtons();
+  assert.equal(getEl('robot_default_floor').disabled, true);
+
+  // Auto-cal completion message persists past syncCalibBlockedHint(true)
+  getEl('calib_modal').open = true;
+  vm.runInContext('robotActionsBusy = false; autoCalActive = true; activeCalibFlag = false; calibLoading = false; calibActionsInFlight = 0; calibPreserveErr = false; calibPollErrShown = false; st = { nav_state: "standby", stack_mode: "nav", status: { engaged: true }, mission: { state: "idle" } };', sandbox);
+  sandbox.finishAutoCalStatus({ active: false, phase: 'done', message: 'Calibration complete.' });
+  assert.equal(vm.runInContext('calibPreserveStatus', sandbox), true);
+  sandbox.syncCalibButtons(true);
+  assert.equal(getEl('calib_status').innerText, 'Calibration complete.');
+
+  // Failed auto_stop error persists across subsequent running auto_status polls
+  vm.runInContext('calibPreserveErr = true; calibCancelPending = false;', sandbox);
+  getEl('calib_status').innerText = 'ERROR: Cancel failed';
+  sandbox.applyAutoCalStatusText({ active: true, message: 'Still spinning' }, 'Still spinning', false);
+  assert.equal(getEl('calib_status').innerText, 'ERROR: Cancel failed');
 });

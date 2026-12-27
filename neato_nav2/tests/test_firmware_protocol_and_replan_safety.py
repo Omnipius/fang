@@ -219,7 +219,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertIn('queue_clean_motor_off(RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");', bundle)
         self.assertIn('stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");', bundle)
         self.assertGreaterEqual(bundle.count("move_allow_rear_touch = false;"), 10)
-        p_sched = bundle[bundle.index("inline void run_passive_scheduler("):]
+        p_sched = bundle[bundle.index("inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {"):]
         self.assertLess(p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"), p_sched.index("if (aux_head != aux_tail)"))
         tm_off = bundle[bundle.index('if (line == "TestMode Off")'):bundle.index('} else if (starts_with(line, "SetMotor"))')]
         self.assertIn("pending_clean_off_mask = 0;", tm_off)
@@ -354,7 +354,8 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertIn("send_safe_stop(uart);", pass_on)
         self.assertGreaterEqual(bundle.count("move_allow_rear_touch = false;"), 13)
         self.assertIn('#E MOTOR_INTERLOCK raw\\x1A', bundle)
-        self.assertIn("if (auto_mode) {\n      queue_aux(line);\n      return;\n    }", bundle)
+        self.assertIn("if (managed_mode) {\n      if (!has_wheel_cmd && !activates && off_mask != 0)", bundle)
+        self.assertIn("if (queue_aux(line) && activates)", bundle)
         self.assertIn("pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;", bundle)
         self.assertIn("pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;", bundle)
         self.assertIn("pending_side_brush_disable = false;", bundle)
@@ -420,6 +421,60 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             rmh.refresh_patched_map_meta(mgr, {"map_pgm": bp, "map_yaml": str(pathlib.Path(td) / "m.yaml")})
             self.assertTrue(mgr.meta["has_real_map"])
             mgr.mqtt_bridge.publish_discovery.assert_called_once()
+
+    def test_firmware_managed_raw_setmotor_and_wheels_moving_guards(self):
+        bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
+        for needle in (
+            "inline int aux_free_slots()",
+            "inline uint8_t raw_clean_off_mask_of(",
+            "inline uint8_t raw_clean_on_mask_of(",
+            'emit_frame("#E CAP_DISABLED side_brush\\x1A");',
+            "if (!queue_aux(line)) pending_stop_wheels = true;",
+            "bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving ||",
+            "if (!escape_ok &&\n            (wheels_moving ||",
+            "if (aux_free_slots() >= 2)",
+            "if (wheels_moving || raw_clean_motor_mask != 0) {\n      send_safe_stop(uart);",
+        ):
+            self.assertIn(needle, bundle)
+        p_sched = bundle[bundle.index("inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {"):]
+        self.assertLess(p_sched.index("if (pending_stop_wheels)"), p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"))
+        tm_off = bundle[bundle.index('if (line == "TestMode Off")'):bundle.index('} else if (starts_with(line, "SetMotor"))')]
+        self.assertIn("clear_aux();", tm_off)
+        self.assertIn("queue_aux(line);", tm_off)
+
+    def test_tier2_side_brush_restore_checks_enabled_flag(self):
+        from driver.esp_transport import EspTransportMixin
+
+        class _Tr(EspTransportMixin):
+            bridge_caps = {"side_brush": True}
+            side_brush_enabled = False
+            side_brush_on = True
+
+            def _send_line(self, _line):
+                raise AssertionError("should not send #SIDE_BRUSH 100 when disabled in config")
+
+        t = _Tr()
+        t._restore_tier2_side_brush(True)
+        self.assertFalse(t.side_brush_on)
+
+    def test_shipped_placeholder_detection_unknown_added_diff_and_verbatim_tag_origin(self):
+        import map_yaml as my
+        from map_cleaner import clean_map_file
+        from web.mission_replan_helpers import live_diff_raw
+        import numpy as np
+        shipped = REPO / "neato_nav2" / "maps" / "map.pgm"
+        self.assertTrue(my.is_placeholder_map(str(shipped)))
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            cp = p / "map.pgm"
+            cp.write_bytes(shipped.read_bytes())
+            clean_map_file(str(cp), str(p / "map.raw.pgm"), resolution=0.05, display_pgm=str(p / "map_disp.pgm"))
+            self.assertTrue(my.is_placeholder_map(str(cp)))
+            yp = p / "map.yaml"
+            yp.write_text("image: f.pgm\nresolution: 0.05\norigin: [\n  !<tag:yaml.org,2002:float> -4.0,\n  !<tag:yaml.org,2002:float> -3.0,\n  0.5\n]\n", encoding="utf-8")
+            self.assertEqual(my.parse_map_yaml(str(yp))["origin"], [-4.0, -3.0, 0.5])
+        diff = live_diff_raw(np.array([[205, 254, 0]], dtype=np.uint8), np.array([[0, 0, 255]], dtype=np.uint8), "added")
+        self.assertEqual(diff.tolist(), [[True, True, False]])
 
 
 if __name__ == "__main__":

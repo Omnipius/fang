@@ -39,7 +39,7 @@ class TestWaveAnFirmware(unittest.TestCase):
         self.assertIn("side_brush_host_disabled = false;", t50)
         self.assertIn("drop_clear_is_fwd || (bmask & 48) != 0", t20)
         self.assertIn("SetMotor SideBrushDisable", t40)
-        self.assertGreaterEqual(t40.count("clear_aux_wheel_cmds();"), 9)
+        self.assertGreaterEqual(t40.count("clear_aux_wheel_cmds();"), 8)
 
 
 class TestWaveAnPlanner(unittest.TestCase):

@@ -244,8 +244,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   bool tap_grace = (lds_tap_port_open() && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
 
-  bool is_moving = ((ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
-                    (wheels_moving || fabsf(v_cmd) > 0.01f)) ||
+  bool is_moving = ((ctrl_mode != MODE_DOCK_BACK &&
+                    (wheels_moving || (ctrl_mode != MODE_IDLE && fabsf(v_cmd) > 0.01f))) ||
                     (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms)));
   bool edge_wall_close = (wall_sensor_side != 0) &&
                          (last_lds_wall_gap_mm < 0.0f || last_lds_wall_gap_mm < 35.0f ||
@@ -350,6 +350,14 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     } else {
       return;
     }
+  }
+
+  if (pending_stop_wheels) {
+    pending_stop_wheels = false;
+    write_wheel_stop(uart);
+    wait_state = WAIT_SETMOTOR;
+    wait_sent_ms = now_ms;
+    return;
   }
 
   if (pending_clean_off_mask & RAW_CLEAN_VAC) {

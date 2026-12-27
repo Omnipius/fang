@@ -62,6 +62,7 @@ class TestWaveJVacuumPortability(unittest.TestCase):
         sent = []
         drv = esp_transport.EspTransportMixin.__new__(esp_transport.EspTransportMixin)
         drv.bridge_caps = {"side_brush": True}
+        drv.side_brush_enabled = True
         drv.side_brush_on = False
         drv._send_line = lambda s: sent.append(s)
         drv._restore_tier2_motors(False, False, True)

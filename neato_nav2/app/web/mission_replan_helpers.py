@@ -134,7 +134,7 @@ def diff_hit_at_wp(wp: dict, diff, h: int, ox: float, oy: float, res: float, rad
 
 def live_diff_raw(base_arr, live_arr, mode: str):
     if mode == "added":
-        return (base_arr >= 230) & (live_arr < 100)
+        return (base_arr >= 100) & (live_arr < 100)
     return ((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255)
 
 

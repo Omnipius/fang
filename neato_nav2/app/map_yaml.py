@@ -33,13 +33,13 @@ def _parse_float_token(tok: str) -> float:
 
 def _parse_float_list(inner: str) -> list:
     stripped = inner.strip()
-    if not stripped:
-        return []
+    if not stripped: return []
     if stripped.endswith(","):
         stripped = stripped[:-1].rstrip()
         if not stripped:
             raise ValueError("empty list item")
-    return [_parse_float_token(tok) for tok in stripped.split(",")]
+    from map_yaml_scalars import split_flow_list_items
+    return [_parse_float_token(tok) for tok in split_flow_list_items(stripped)]
 
 
 def _parse_origin_nums(raw_val: str) -> list:
@@ -174,7 +174,7 @@ def _step_origin_list(meta: dict, seq: list, s: str):
 def _step_origin_seq(meta: dict, seq, line: str):
     if isinstance(seq, str):
         from map_yaml_scalars import step_origin_flow
-        return step_origin_flow(meta, seq, line, _strip_flow_comments, _apply_origin_value)
+        return step_origin_flow(meta, seq, line, _strip_flow_comments, _apply_origin_value, _strip_yaml_props)
     s = line.strip()
     if not s or s.startswith("#"):
         return seq, True
@@ -288,7 +288,7 @@ def _load_gray_array(pgm_path: str):
 
 
 def _interior_has_walls_or_variance(arr: np.ndarray) -> bool:
-    inner = arr[1:-1, 1:-1]
+    inner = arr[2:-2, 2:-2]
     if inner.size == 0 or np.any(inner < 100):
         return True
     return bool(np.unique(inner).size > 1)

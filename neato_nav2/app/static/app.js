@@ -23,6 +23,7 @@ let poseDraft = null, robotEditId = '', robotsData = { active_robot: '', robots:
 let calibManualDirty = false, tuningModelDefaults = {}, poseCommitSeq = 0;
 let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
 let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false;
+let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false;
 const MANUAL_KIN_LABELS = {
   wheel_base_m: 'Wheelbase (m)', chassis_radius_m: 'Radius (m)', d_front_x: 'Front Extent (m)',
   d_half_w: 'Half Width (m)', d_rear_r: 'Rear Extent (m)', corner_r: 'Corner Radius (m)',
@@ -612,7 +613,7 @@ function calibBlockedHint(engaged) {
 }
 function syncCalibBlockedHint(engaged) {
   const el = document.getElementById('calib_status');
-  if (!el || !calibModalVisible() || calibBusyOrLoading() || calibPreserveErr || calibPollErrShown) return;
+  if (!el || !calibModalVisible() || calibBusyOrLoading() || calibPreserveErr || calibPollErrShown || calibPreserveStatus) return;
   const hint = calibBlockedHint(engaged);
   if (hint) { calibBlockedHintShown = true; el.innerText = hint; el.style.color = 'var(--calib-warn)'; return; }
   if (calibBlockedHintShown) { calibBlockedHintShown = false; el.innerText = 'Ready'; el.style.color = 'var(--calib-ok)'; }
@@ -673,6 +674,8 @@ function syncRobotActionButtons() {
   const hasActive = !!currentRobotObj();
   setRobotBtnState('btn_robot_del', onlyOne || robotActionsBusy, robotDeleteTitle(robotActionsBusy, onlyOne));
   setRobotBtnState('btn_robot_edit', robotActionsBusy || !hasActive, robotEditTitle(robotActionsBusy, hasActive));
+  const dfSel = document.getElementById('robot_default_floor');
+  if (dfSel) dfSel.disabled = !hasActive || robotActionsBusy || defaultFloorInFlight;
 }
 function syncFloorSelectLock(flags) {
   const busy = floorSwitchInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn;
@@ -1299,6 +1302,10 @@ function handlePollError(e) {
   setFoot(msg);
   syncApiBanner();
 }
+async function ensureOptionalStartupLists() {
+  if (!floorsLoaded) await loadFloors();
+  if (!robotsLoaded) await loadRobots();
+}
 async function ensureStartupLoaded() {
   try {
     if (!metaLoaded) await loadMeta();
@@ -1307,7 +1314,7 @@ async function ensureStartupLoaded() {
     startupLoadError = `Startup load error: ${e.message || e}`;
     setApiBanner(startupLoadError);
   }
-  if (!floorsLoaded) await loadFloors();
+  await ensureOptionalStartupLists();
   if (startupDataReady()) startupLoadError = '';
 }
 async function commitMergedState(nextSt, ep) {
@@ -3083,6 +3090,7 @@ function clearCalibFlags() {
   calibPreserveErr = false;
   calibPollErrShown = false;
   calibBlockedHintShown = false;
+  calibPreserveStatus = false;
 }
 function openCalib() {
   closeMenus();
@@ -3300,6 +3308,7 @@ async function runCalibModalOp(btnId, fn) {
   const btn = document.getElementById(btnId);
   const hadFocus = !!btn && document.activeElement === btn;
   const startEpoch = calibModalEpoch;
+  calibPreserveStatus = false;
   calibActionsInFlight++;
   syncButtonStates();
   try {
@@ -3405,15 +3414,15 @@ async function loadRobots() {
   const mySeq = ++robotsLoadSeq;
   try {
     const data = await apiRequest('api/robots', null, 'GET');
-    if (mySeq === robotsLoadSeq && data && Array.isArray(data.robots)) { robotsData = data; renderRobotControls(); }
-  } catch { /* optional on standalone mocks */ }
+    if (mySeq === robotsLoadSeq && data && Array.isArray(data.robots)) { robotsLoaded = true; robotsData = data; renderRobotControls(); }
+  } catch (e) { if (e?.status === 404) robotsLoaded = true; }
 }
 async function finishSwitchRobotOk(res, robotId) {
   robotsData = res;
+  robotsLoaded = true;
   robotsLoadSeq++;
   defaultFloorReqSeq++;
-  const dfSel = document.getElementById('robot_default_floor');
-  if (dfSel) dfSel.disabled = false;
+  defaultFloorInFlight = false;
   tuningModalEpoch++;
   pollEpoch++;
   resetFloorUiState();
@@ -3478,15 +3487,15 @@ function applyDefaultFloorRes(res) {
 }
 async function updateRobotDefaultFloor(floorId) {
   const active = currentRobotObj();
-  if (!active || !floorId) return;
+  if (!active || !floorId) { renderRobotControls(); return; }
   const mySeq = ++defaultFloorReqSeq;
-  const sel = document.getElementById('robot_default_floor');
-  if (sel) sel.disabled = true;
+  defaultFloorInFlight = true;
+  syncRobotActionButtons();
   try {
     const res = await callApi(`api/robots/${encodeURIComponent(active.id)}`, { default_floor: floorId }, 'PATCH');
     if (mySeq === defaultFloorReqSeq) applyDefaultFloorRes(res);
   } finally {
-    if (sel && mySeq === defaultFloorReqSeq) sel.disabled = false;
+    if (mySeq === defaultFloorReqSeq) { defaultFloorInFlight = false; syncRobotActionButtons(); }
   }
 }
 function fillRobotInputVals(active) {
@@ -3814,12 +3823,17 @@ function syncAutoCalFromCalibRes(c) {
   activeCalibFlag = true;
   renderAutoCalStatus(c.auto_cal || { active: true });
 }
+function syncCalibPreserveStatus(c, opts) {
+  if (c.error) calibPreserveStatus = false;
+  else if (opts.preserveStatus) calibPreserveStatus = true;
+}
 function renderCalibData(c, opts = {}) {
   const d = c.draft || {};
   calibLoading = false;
   hasCalibDraft = Object.keys(d).length > 0;
   activeCalibFlag = !!c.active;
   if (!c.active) calibCancelPending = false;
+  syncCalibPreserveStatus(c, opts);
   setCalibStepTexts(d);
   syncCalibStatusIfKept(c, opts);
   const eff = c.preview || c.saved || {};
@@ -3832,6 +3846,7 @@ function renderCalibData(c, opts = {}) {
   syncAutoCalFromCalibRes(c);
 }
 function applyAutoCalStatusText(data, msg, wasPollErr) {
+  if (calibPreserveErr && !data?.error) return;
   const stillCancelling = calibCancelPending && data?.active === true;
   if (wasPollErr && stillCancelling && !data?.error) {
     setCalibStatusText('Cancelling calibration...', false);
@@ -3872,6 +3887,7 @@ function finishAutoCalStatus(data) {
   if (msg) {
     const isErr = !!data?.error || data?.phase === 'error';
     calibPreserveErr = isErr;
+    calibPreserveStatus = !isErr;
     setCalibStatusText(msg, isErr);
   }
   loadMeta().catch(() => {});
@@ -4010,6 +4026,7 @@ async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive
   const hadFocus = !!btn && document.activeElement === btn;
   const startEpoch = calibModalEpoch, myActSeq = ++calibActionSeq;
   calibActionsInFlight++;
+  calibPreserveStatus = false;
   clearCalibFlags();
   syncButtonStates();
   try {

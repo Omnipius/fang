@@ -353,7 +353,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       } else {
         bool escape_ok = is_bumper_escape_mode(bmask);
         if (!escape_ok &&
-            (v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH ||
+            (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH ||
              (ctrl_mode == MODE_VEL && (vel_target_v > 0.01f || fabsf(vel_target_w) > 0.05f)) ||
              (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE)) {
           uint32_t lds_age_lim = lds_fresh_window_ms();
@@ -460,7 +460,7 @@ inline void maybe_stop_clean_motors_on_pwr() {
 }
 
 inline void handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch, float dm, uint32_t now_ms) {
-  bool active_drive = (ctrl_mode != MODE_IDLE) || (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms));
+  bool active_drive = (ctrl_mode != MODE_IDLE) || wheels_moving || (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms));
   if (!auto_mode || ctrl_mode == MODE_DOCK_BACK || !active_drive || dm <= cliff_thresh_mm) return;
   uint32_t lds_age_lim = lds_fresh_window_ms();
   bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));

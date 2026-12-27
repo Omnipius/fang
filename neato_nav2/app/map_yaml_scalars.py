@@ -246,11 +246,37 @@ def _safe_apply_origin(meta: dict, text: str, apply_origin_fn) -> None:
         return
 
 
-def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_origin_fn):
+def _flow_line_starts_new_key(part: str, strip_props_fn) -> bool:
+    check = strip_props_fn(part).strip() if strip_props_fn else part
+    return ":" in check and not check.startswith(("-", "[", "]", ","))
+
+
+_TAG_TOGGLE = {"<": True, ">": False}
+
+
+def _step_flow_tag_quote(ch: str, in_tag: bool, in_q: str) -> tuple:
+    if in_q:
+        return in_tag, ("" if ch == in_q else in_q)
+    return _TAG_TOGGLE.get(ch, in_tag), (ch if ch in ('"', "'") else "")
+
+
+def split_flow_list_items(inner: str) -> list:
+    parts, cur, in_tag, in_q = [], [], False, ""
+    for ch in inner:
+        if ch == "," and not in_tag and not in_q:
+            parts.append("".join(cur)); cur = []
+            continue
+        in_tag, in_q = _step_flow_tag_quote(ch, in_tag, in_q)
+        cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_origin_fn, strip_props_fn=None):
     part = strip_comment_fn(line).strip()
     if not part:
         return buf, True
-    if ":" in part and not part.startswith(("-", "[", "]", ",")):
+    if _flow_line_starts_new_key(part, strip_props_fn):
         return None, False
     joined = f"{buf} {part}"
     if "]" not in part:
