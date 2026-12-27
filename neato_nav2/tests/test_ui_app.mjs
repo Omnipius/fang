@@ -191,11 +191,15 @@ test('map layers persist in localStorage and toggle independently', () => {
   const { sandbox, getEl, createdImages, storageMap } = loadAppSandbox();
   sandbox.loadLayerPrefs();
   assert.equal(getEl('layer_outlines_cb').checked, true, 'outlines should default ON with empty storage');
+  assert.equal(getEl('layer_live_scan_cb').checked, true, 'live scan should default ON with empty storage');
+  assert.equal(getEl('sec_diag_layers').open, false, 'sensor diagnostics should stay collapsed by default');
   assert.equal(
     sandbox.buildMapUrl(),
-    'api/map.png?legs=1&lidar=0&ir_both=0&ir_only=0&glass=0&low=0&recessed=0',
+    'api/map.png?legs=1&live_obs=1&lidar=0&ir_both=0&ir_only=0&glass=0&low=0&recessed=0',
   );
   getEl('layer_legs_cb').checked = true;
+  getEl('layer_live_obs_cb').checked = false;
+  getEl('layer_live_scan_cb').checked = false;
   getEl('layer_lidar_cb').checked = true;
   getEl('layer_ir_both_cb').checked = false;
   getEl('layer_ir_only_cb').checked = true;
@@ -205,13 +209,24 @@ test('map layers persist in localStorage and toggle independently', () => {
   getEl('layer_outlines_cb').checked = false;
   sandbox.toggleMapLayers();
   const lastSrc = createdImages[createdImages.length - 1].src;
-  assert.match(lastSrc, /^api\/map\.png\?legs=1&lidar=1&ir_both=0&ir_only=1&glass=0&low=1&recessed=0&t=\d+$/);
+  assert.match(lastSrc, /^api\/map\.png\?legs=1&live_obs=0&lidar=1&ir_both=0&ir_only=1&glass=0&low=1&recessed=0&t=\d+$/);
   assert.ok(storageMap.has('neato_nav2_layers_v2'));
   getEl('layer_lidar_cb').checked = false;
+  getEl('layer_live_obs_cb').checked = true;
+  getEl('layer_live_scan_cb').checked = true;
   getEl('layer_outlines_cb').checked = true;
   sandbox.loadLayerPrefs();
   assert.equal(getEl('layer_lidar_cb').checked, true);
+  assert.equal(getEl('layer_live_obs_cb').checked, false);
+  assert.equal(getEl('layer_live_scan_cb').checked, false);
   assert.equal(getEl('layer_outlines_cb').checked, false);
+  // drawLiveScan skips drawing when live_scan is disabled
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0] }; st = { scan: [[1, 1]], status: { scan_age_s: 0.1 } }; globalThis.__scanRects = 0; ctx.fillRect = () => { globalThis.__scanRects++; };', sandbox);
+  sandbox.drawLiveScan({ scan_age_s: 0.1 });
+  assert.equal(vm.runInContext('globalThis.__scanRects', sandbox), 0);
+  getEl('layer_live_scan_cb').checked = true;
+  sandbox.drawLiveScan({ scan_age_s: 0.1 });
+  assert.equal(vm.runInContext('globalThis.__scanRects', sandbox), 1);
   getEl('layer_outlines_cb').checked = true;
   sandbox.toggleMapLayers();
   getEl('layer_outlines_cb').checked = false;
@@ -245,6 +260,8 @@ test('index.html has zero inline event handlers and matches layer checkboxes & s
   const diagPart = html.slice(html.indexOf('id="sec_diag_layers"'));
   const expected = [
     ['layer_legs_cb', true, '#0ea5e9'],
+    ['layer_live_scan_cb', true, '#38bdf8'],
+    ['layer_live_obs_cb', true, '#dc2626'],
     ['layer_lidar_cb', false, '#1d4ed8'],
     ['layer_ir_both_cb', false, '#6d28d9'],
     ['layer_ir_only_cb', false, '#db2777'],
@@ -252,13 +269,15 @@ test('index.html has zero inline event handlers and matches layer checkboxes & s
     ['layer_low_cb', false, '#ea580c'],
     ['layer_recessed_cb', false, '#ca8a04'],
   ];
+  const topLayerIds = new Set(['layer_legs_cb', 'layer_live_scan_cb', 'layer_live_obs_cb']);
   for (const [id, isChecked, hex] of expected) {
-    const scope = id === 'layer_legs_cb' ? html : diagPart;
+    const scope = topLayerIds.has(id) ? html : diagPart;
     const re = new RegExp(`id="${id}"([^>]*)>[^<]*<span class="lswatch[^"]*" style="background:${hex}"`);
     const m = scope.match(re);
     assert.ok(m, `Missing or mismatched checkbox/swatch for ${id} (${hex})`);
     assert.equal(/\bchecked\b/.test(m[1]), isChecked, `Unexpected default checked state for ${id}`);
   }
+  assert.doesNotMatch(diagPart, /layer_live_scan_cb|layer_live_obs_cb/);
 });
 
 test('drawDockMarker renders dock footprint and index.html includes Dock legend', () => {
@@ -486,6 +505,7 @@ test('zone CRUD, dialog confirm/prompt, mapping confirm, and calibration cancel 
   setConfirm(true);
   setPrompt('Living Room');
   await sandbox.startMapping('quiet_remap');
+  vm.runInContext("st.stack_mode = 'mapping';", sandbox);
   await sandbox.stopMapping();
   await sandbox.saveMap();
   await sandbox.delKeepout('k1');
@@ -1254,17 +1274,24 @@ test('Wave N UI fixes: stale epoch guard in applySyncedState, touch pinch guard,
     return { ok: true, status: 200, json: async () => ({ success: true }) };
   });
   const { sandbox, getEl } = ctx;
-  // 1. applySyncedState returns early if epoch changed before/after syncZonesVersionFromPoll and after syncMapFromPoll
+  // 1. applySyncedState returns early if epoch changed before/after syncActiveFloorFromPoll and after syncMapFromPoll
   vm.runInContext(`pollEpoch = 1; lastActiveFloor = 'f1'; lastZonesVer = 1; st = { zones_version: 2, active_floor: 'f2', mission: { state: 'idle' }, status: { live_env_version: 1 } };`, sandbox);
   const origSyncFloor = sandbox.syncActiveFloorFromPoll;
+  const origZonesSync = sandbox.syncZonesVersionFromPoll;
   let floorCalled = false;
+  let zonesCalled = false;
   sandbox.syncActiveFloorFromPoll = async () => { floorCalled = true; return null; };
+  sandbox.syncZonesVersionFromPoll = async () => { zonesCalled = true; };
   await sandbox.applySyncedState(0);
   assert.equal(floorCalled, false);
-  const origZonesSync = sandbox.syncZonesVersionFromPoll;
-  sandbox.syncZonesVersionFromPoll = async () => { vm.runInContext('pollEpoch = 5;', sandbox); };
+  assert.equal(zonesCalled, false);
+  sandbox.syncActiveFloorFromPoll = async () => { vm.runInContext('pollEpoch = 5;', sandbox); return null; };
   await sandbox.applySyncedState(1);
-  assert.equal(floorCalled, false);
+  assert.equal(zonesCalled, false);
+  vm.runInContext('pollEpoch = 1;', sandbox);
+  sandbox.syncActiveFloorFromPoll = async () => { vm.runInContext('pollEpoch = 2;', sandbox); return 2; };
+  await sandbox.applySyncedState(1);
+  assert.equal(zonesCalled, false);
   sandbox.syncZonesVersionFromPoll = origZonesSync;
   sandbox.syncActiveFloorFromPoll = origSyncFloor;
   vm.runInContext(`pollEpoch = 10; lastLiveEnvVer = 0; lastStackMode = 'standby'; st = { stack_mode: 'mapping', active_floor: 'f1', zones_version: 1, mission: { state: 'idle' }, status: { live_env_version: 2 } };`, sandbox);
@@ -2776,4 +2803,96 @@ test('Wave AK review v34: st.calib_active modal/dock locks, draw floor guard, sw
   const row = sandbox.makeRoomRow({ id: 'r1' }, '#fff');
   const renameBtn = row.children.find((c) => c.tagName === 'BUTTON');
   assert.equal(renameBtn.getAttribute('aria-label'), 'Rename r1');
+});
+
+test('Wave AL review v35: empty-zone preview/sim, dock floorPending, floor_select lock, meta reset, poll order, stopMapping recheck, fuel/calib/nav guards', async () => {
+  const posts = [];
+  const ctx = loadAppSandbox(async (url, opts) => {
+    if ((opts?.method || 'GET') !== 'GET') posts.push(url);
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. preview/sim disabled when zoneCount === 0; btn_dock disabled on floorPending; btn_engage disabled on st.calib_active
+  vm.runInContext('zones = { cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] }; st = { calib_active: true, stack_mode: "standby", status: { engaged: false }, mission: { state: "idle" } }; floorSwitchInFlight = true;', sandbox);
+  sandbox.syncButtonStates();
+  assert.equal(getEl('btn_preview').disabled, true);
+  assert.equal(getEl('btn_sim').disabled, true);
+  assert.equal(getEl('btn_dock').disabled, true);
+  assert.equal(getEl('btn_engage').disabled, true);
+  assert.equal(getEl('floor_select').disabled, true);
+  // 2. resetFloorUiState clears meta & metaLoaded; floorReloadNeeded true when dirty even if empty afl
+  vm.runInContext('meta = { width: 10 }; metaLoaded = true; floorReloadDirty = true; lastActiveFloor = "main";', sandbox);
+  sandbox.resetFloorUiState();
+  assert.equal(vm.runInContext('meta', sandbox), null);
+  assert.equal(vm.runInContext('metaLoaded', sandbox), false);
+  assert.equal(sandbox.floorReloadNeeded(''), true);
+  // 3. trimOrFallbackFloor on makeFloorOption and makeToggleZoneRow
+  assert.equal(sandbox.makeFloorOption({ id: 'up', name: '   ' }, 'up').textContent, 'up');
+  const trow = sandbox.makeToggleZoneRow({ id: 'k1', name: '   ' }, 'Keep-out', 'keepout', () => {}, () => {});
+  assert.equal(trow.children.find((c) => c.tagName === 'SPAN').textContent, 'Keep-out');
+  // 4. stopMapping rechecks isMappingStackMode after confirm
+  vm.runInContext('floorSwitchInFlight = false; floorReloadDirty = false; st.calib_active = false; st.stack_mode = "mapping"; globalThis.uiConfirm = () => new Promise((r) => { globalThis.__rm = r; });', sandbox);
+  const pStopMap = sandbox.stopMapping();
+  vm.runInContext('st.stack_mode = "standby"; globalThis.__rm(true);', sandbox);
+  await pStopMap;
+  assert.equal(posts.includes('api/mapping/stop'), false);
+  // 5. formatBatteryBadge falls back to cached fuel on non-numeric fuel_pct; rawFuelBadgeText gates standby_fuel_live by !engaged
+  vm.runInContext('st.last_known_fuel_pct = 64; st.standby_fuel_live = false;', sandbox);
+  assert.equal(sandbox.formatBatteryBadge({ fuel_valid: true, fuel_pct: 'bad', engaged: false }), 'Battery: Last 64%');
+  vm.runInContext('st.standby_fuel_live = true;', sandbox);
+  assert.equal(sandbox.formatBatteryBadge({ fuel_valid: true, fuel_pct: 'bad', engaged: false }), 'Battery: 64%');
+  assert.equal(sandbox.rawFuelBadgeText({ fuel_valid: false, engaged: true }, 70), 'Last Raw Fuel: 70%');
+  assert.equal(sandbox.rawFuelBadgeText({ fuel_valid: false, engaged: false }, 70), 'Raw Fuel: 70%');
+  // 6. resetCalibDisplay collapses calib_cpp and resets aria-expanded
+  getEl('calib_cpp').style.display = 'block';
+  getEl('btn_calib_cpp').setAttribute('aria-expanded', 'true');
+  sandbox.resetCalibDisplay();
+  assert.equal(getEl('calib_cpp').style.display, 'none');
+  assert.equal(getEl('btn_calib_cpp').getAttribute('aria-expanded'), 'false');
+});
+
+test('Room rename dialog includes color swatches and custom color picker with persistence', async () => {
+  const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(html, /id="ui_dlg_color_wrap"/);
+  assert.match(html, /id="ui_dlg_swatches"/);
+  assert.match(html, /id="ui_dlg_color"/);
+  const posts = [];
+  const ctx = loadAppSandbox(async (url, opts) => {
+    if ((opts?.method || 'GET') !== 'GET') posts.push({ url, body: JSON.parse(opts.body) });
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // Non-room_edit dialog hides color wrap
+  const cProm = sandbox.uiConfirm('Sure?');
+  assert.equal(getEl('ui_dlg_color_wrap').hidden, true);
+  getEl('ui_dlg_cancel').onclick();
+  assert.equal(await cProm, false);
+  // room_edit dialog populates swatches, syncs preset click & custom oninput, and posts { name, color }
+  const rProm = sandbox.renameRoom('r1', 'Living', '#60a5fa');
+  assert.equal(getEl('ui_dlg_color_wrap').hidden, false);
+  const swatches = getEl('ui_dlg_swatches').children;
+  assert.ok(swatches.length >= 4);
+  swatches[2].onclick();
+  assert.equal(getEl('ui_dlg_color').value, swatches[2].getAttribute('data-color'));
+  assert.equal(swatches[2].getAttribute('aria-checked'), 'true');
+  getEl('ui_dlg_color').value = '#12ab34';
+  getEl('ui_dlg_color').oninput();
+  assert.ok(swatches.every((s) => s.getAttribute('aria-checked') === 'false'));
+  getEl('ui_dlg_input').value = 'Lounge';
+  getEl('ui_dlg_ok').onclick();
+  await rProm;
+  assert.deepEqual(posts, [{ url: 'api/zones/rooms/r1/rename', body: { name: 'Lounge', color: '#12ab34' } }]);
+  // Cancel does not POST
+  const cancelProm = sandbox.renameRoom('r1', 'Lounge', '#12ab34');
+  getEl('ui_dlg_cancel').onclick();
+  await cancelProm;
+  assert.equal(posts.length, 1);
+  // distinctRoomColor honors color_custom: true even when two rooms share a color
+  const used = new Set();
+  assert.equal(sandbox.distinctRoomColor({ id: 'a', color: '#12ab34', color_custom: true }, 0, used), '#12ab34');
+  assert.equal(sandbox.distinctRoomColor({ id: 'b', color: '#12ab34', color_custom: true }, 1, used), '#12ab34');
+  const used2 = new Set();
+  assert.equal(sandbox.distinctRoomColor({ id: 'c', color: '#12ab34' }, 0, used2), '#12ab34');
+  assert.notEqual(sandbox.distinctRoomColor({ id: 'd', color: '#12ab34' }, 1, used2), '#12ab34');
 });

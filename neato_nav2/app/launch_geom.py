@@ -196,7 +196,7 @@ def write_runtime_nav2_params(
     k = load_kinematics() if kin is None else kin
     r_min, r_max = _resolve_lds_bounds(lds_min_m, lds_max_m)
     target = out_path or _default_runtime_params_path()
-    with open(base_path, "r", encoding="utf-8") as f:
+    with open(base_path, "r", encoding="utf-8-sig") as f:
         text = f.read()
     updated = _apply_nav2_overrides(text, k, r_min, r_max, map_paths=_active_map_paths_if_present(map_paths))
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)

@@ -22,6 +22,8 @@ from planner.cell_order_helpers import (
     order_boustro_hk,
     pick_greedy_for_block,
     pocket_bridge_cost,
+    pocket_dmap_dist,
+    pocket_endpoints_roi,
     pocket_exit_cost,
     raw_floop_target_pts,
     relax_floop_mask_i,
@@ -357,8 +359,16 @@ def _cached_jdist(jcache: dict, safe_nav: np.ndarray, a, b) -> float:
 
 def insert_pockets_min_cost(runs: list, pocket_runs: list, safe_nav: np.ndarray, res: float = 0.05, exit_rc=None, start_rc=None) -> list:
     """Insert each pocket run at its lowest-jump position with optional downstream parity reorientation."""
-    out, hyst, jcache = list(runs), 0.15 / max(0.01, float(res)), {}
-    jdist = lambda a, b: _cached_jdist(jcache, safe_nav, a, b)
+    out, hyst, jcache, dmaps = list(runs), 0.15 / max(0.01, float(res)), {}, {}
+    pad = max(14, int(round(0.70 / max(0.01, float(res)))))
+    roi = pocket_endpoints_roi(runs, pocket_runs, start_rc, exit_rc, safe_nav.shape, pad)
+
+    def jdist(a, b):
+        key = (round(a[0], 1), round(a[1], 1), round(b[0], 1), round(b[1], 1))
+        if key not in jcache:
+            jcache[key] = pocket_dmap_dist(dmaps, safe_nav, a, b, roi, res, _line_clear_on_mask, _sub_dmap, _dijkstra_dist_map, _ep_dist)
+        return jcache[key]
+
     for pk in pocket_runs:
         out = _insert_one_pocket(out, pk, jdist, hyst, exit_rc, start_rc)
     return out

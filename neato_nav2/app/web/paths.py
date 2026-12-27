@@ -397,10 +397,14 @@ def _clean_floor_id_str(floor_id) -> str:
     return floor_id.strip()
 
 
+def _slug_set(ids) -> set:
+    return {slugify_floor_id(x, "") for x in (ids or ())}
+
+
 def _resolve_new_floor_id(clean_name: str, floor_id, existing_ids: set) -> str:
     explicit = _clean_floor_id_str(floor_id)
     fid = _resolve_reserved_floor_id(slugify_floor_id(explicit or clean_name, "floor"), explicit)
-    return fid if explicit else _dedupe_floor_id(fid, existing_ids)
+    return fid if explicit else _dedupe_floor_id(fid, _slug_set(existing_ids))
 
 
 def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
@@ -460,8 +464,8 @@ def _remove_floor_mirror_dir(fid: str, dd: str, remaining_ids=None) -> None:
     base = get_ha_mirror_dir()
     if not base:
         return
-    if fid == DEFAULT_FLOOR_ID:
-        clear_default_mirror_if_dir(base, remaining_ids, _MIRROR_SYNC_FILES, _MIRROR_OPTIONAL_PRUNE)
+    if slugify_floor_id(fid, "") == DEFAULT_FLOOR_ID:
+        clear_default_mirror_if_dir(base, _slug_set(remaining_ids), _MIRROR_SYNC_FILES, _MIRROR_OPTIONAL_PRUNE)
         return
     target = os.path.abspath(ha_floor_mirror_dir(fid, dd))
     if os.path.dirname(target) == os.path.abspath(base):
@@ -470,7 +474,7 @@ def _remove_floor_mirror_dir(fid: str, dd: str, remaining_ids=None) -> None:
 
 def _cleanup_deleted_floor_dirs(fid: str, dd: str, rem_ids: set) -> None:
     from web.paths_cleanup import remove_dir_if_exists
-    if slugify_floor_id(fid, "") not in {slugify_floor_id(x, "") for x in rem_ids}:
+    if slugify_floor_id(fid, "") not in _slug_set(rem_ids):
         remove_dir_if_exists(floor_paths(fid, dd)["floor_dir"])
         _remove_floor_mirror_dir(fid, dd, remaining_ids=rem_ids)
 

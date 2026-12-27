@@ -390,23 +390,26 @@ def _assign_room_identity(ro: dict, r_idx: int, existing_labels: list, used_idx:
     if matched:
         base_id, rname = _clean_item_name_id(matched, f"Room {r_idx + 1}", slugify_fn)
         rcolor = matched.get("color") or ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
+        rcustom = bool(matched.get("color_custom"))
         rid = unique_id_fn(base_id, used_ids)
     else:
         rname = _next_default_room_name(used_names, single_undivided)
         rcolor = ROOM_PALETTE[r_idx % len(ROOM_PALETTE)]
+        rcustom = False
         rid = unique_id_fn(slugify_fn(rname, "room"), used_ids)
     used_ids.add(rid)
     used_names.add(rname)
-    return rid, rname, rcolor
+    return rid, rname, rcolor, rcustom
 
 
 def _build_zones_and_labels(room_objs: list, existing_labels: list, dividers: list, meta: dict, slugify_fn, unique_id_fn) -> tuple:
     used_idx, used_ids, used_names, new_zones, new_labels = set(), set(), set(), [], []
     single_undiv = len(room_objs) == 1 and not dividers
     for r_idx, ro in enumerate(room_objs):
-        rid, rname, rcolor = _assign_room_identity(ro, r_idx, existing_labels, used_idx, used_ids, used_names, single_undiv, meta, slugify_fn, unique_id_fn)
-        new_zones.append({"id": rid, "name": rname, "color": rcolor, "polygon": ro["polygon"], "label_xy": ro["label_xy"], "area_m2": ro["area_m2"]})
-        new_labels.append({"id": rid, "name": rname, "color": rcolor, "anchor": ro["label_xy"]})
+        rid, rname, rcolor, rcustom = _assign_room_identity(ro, r_idx, existing_labels, used_idx, used_ids, used_names, single_undiv, meta, slugify_fn, unique_id_fn)
+        extra = {"color_custom": True} if rcustom else {}
+        new_zones.append({"id": rid, "name": rname, "color": rcolor, "polygon": ro["polygon"], "label_xy": ro["label_xy"], "area_m2": ro["area_m2"], **extra})
+        new_labels.append({"id": rid, "name": rname, "color": rcolor, "anchor": ro["label_xy"], **extra})
     return new_zones, new_labels
 
 

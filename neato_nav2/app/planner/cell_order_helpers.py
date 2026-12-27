@@ -256,3 +256,63 @@ def order_boustro_hk(c_vars: list, safe_nav, start_rc: tuple, exit_rc, roi: tupl
 def order_boustro_greedy(c_vars: list, safe_nav, start_rc: tuple, exit_rc, roi: tuple, res: float, dedup_fn, greedy_fn, rev_fn) -> tuple:
     oruns, _dm, jlen, _ds, _de = greedy_fn(dedup_fn(c_vars, safe_nav), safe_nav, start_rc, exit_rc, roi, res)
     return oruns, jlen, [oruns, rev_fn(oruns)]
+
+
+def _in_nav(safe_nav: np.ndarray, k: tuple) -> bool:
+    h, w = safe_nav.shape
+    return 0 <= k[0] < h and 0 <= k[1] < w and bool(safe_nav[k])
+
+
+def _append_opt_pt(pts: list, p) -> None:
+    if p is not None:
+        pts.append((float(p[0]), float(p[1])))
+
+
+def pocket_endpoints_roi(runs: list, pocket_runs: list, start_rc, exit_rc, shape: tuple, pad: int):
+    pts = []
+    for run in list(runs) + list(pocket_runs):
+        pts.extend((run[0], run[-1]))
+    _append_opt_pt(pts, start_rc)
+    _append_opt_pt(pts, exit_rc)
+    if not pts:
+        return None
+    h, w = shape
+    rs, cs = [p[0] for p in pts], [p[1] for p in pts]
+    return (
+        max(0, int(math.floor(min(rs))) - pad),
+        min(h - 1, int(math.ceil(max(rs))) + pad),
+        max(0, int(math.floor(min(cs))) - pad),
+        min(w - 1, int(math.ceil(max(cs))) + pad),
+    )
+
+
+def _entry_covers_kb(dm: np.ndarray, is_full: bool, kb_ok: bool, kb: tuple) -> bool:
+    return is_full or not kb_ok or math.isfinite(float(dm[kb]))
+
+
+def _cached_pocket_dmap(dmaps: dict, safe_nav: np.ndarray, ka: tuple, kb: tuple, roi, res: float, sub_dmap_fn, full_dmap_fn):
+    kb_ok = _in_nav(safe_nav, kb)
+    entry = dmaps.get(ka)
+    if entry is not None:
+        dm, is_full = entry
+        if _entry_covers_kb(dm, is_full, kb_ok, kb):
+            return dm
+        dm = full_dmap_fn(safe_nav, ka, bound_box=None, targets={kb}, res=res)
+        dmaps[ka] = (dm, True)
+        return dm
+    dm = sub_dmap_fn(safe_nav, ka, roi, {kb} if kb_ok else None, res=res)
+    dmaps[ka] = (dm, roi is None)
+    return dm
+
+
+def pocket_dmap_dist(dmaps: dict, safe_nav: np.ndarray, a: tuple, b: tuple, roi, res: float, line_clear_fn, sub_dmap_fn, full_dmap_fn, ep_dist_fn) -> float:
+    if line_clear_fn(safe_nav, a, b):
+        return math.hypot(b[0] - a[0], b[1] - a[1])
+    h, w = safe_nav.shape
+    ka, kb = (int(round(a[0])), int(round(a[1]))), (int(round(b[0])), int(round(b[1])))
+    if ka in dmaps:
+        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, res, sub_dmap_fn, full_dmap_fn), h, w, b, a)
+    if kb in dmaps:
+        return ep_dist_fn(_cached_pocket_dmap(dmaps, safe_nav, kb, ka, roi, res, sub_dmap_fn, full_dmap_fn), h, w, a, b)
+    dm = _cached_pocket_dmap(dmaps, safe_nav, ka, kb, roi, res, sub_dmap_fn, full_dmap_fn)
+    return ep_dist_fn(dm, h, w, b, a)

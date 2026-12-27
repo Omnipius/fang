@@ -37,12 +37,13 @@ def flag_on(query, key: str, default: bool) -> bool:
 def parse_layer_flags(query) -> tuple:
     show_lidar = flag_on(query, "lidar", True)
     show_ir = flag_on(query, "ir", True)
-    granular_keys = ("legs", "ir_both", "ir_only", "glass", "low", "recessed")
+    granular_keys = ("legs", "live_obs", "ir_both", "ir_only", "glass", "low", "recessed")
     if not any(k in query for k in granular_keys):
         return show_lidar, show_ir, None
     flags = {
         "lidar": show_lidar,
         "legs": flag_on(query, "legs", show_lidar),
+        "live_obs": flag_on(query, "live_obs", True),
         "ir_both": flag_on(query, "ir_both", show_ir and show_lidar),
         "ir_only": flag_on(query, "ir_only", show_ir),
         "glass": flag_on(query, "glass", show_ir),

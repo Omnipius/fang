@@ -129,7 +129,10 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (!wheel_drops && !raw_wheel_drop && ext_pwr == 0 && (now_ms - clean_motor_rearm_ms >= 500)) {
     if (desired_vac_pct > 0 && vac_rpm >= vac_rearm_rpm) vac_rearm_cnt = 0;
     if (desired_brush_rpm > 0 && brush_rpm >= brush_rearm_rpm) brush_rearm_cnt = 0;
-    bool side_brush_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||
+    bool ma_normal = side_brush_ma_seen && side_brush_ma > 10 && side_brush_ma < SIDE_BRUSH_STALL_MA;
+    bool rpm_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||
+                       (side_brush_rpm_key_seen && side_brush_rpm < 100 && !ma_normal);
+    bool side_brush_stalled = rpm_stalled ||
                               (!side_brush_rpm_seen && side_brush_ma_seen &&
                                (side_brush_ma <= 10 || side_brush_ma >= SIDE_BRUSH_STALL_MA));
     if (cap_side_brush && desired_side_brush_pct > 0 && !side_brush_stalled) side_brush_rearm_cnt = 0;
@@ -187,8 +190,9 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   bool tap_grace = (lds_tap_port_open() && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
 
-  bool is_moving = (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
-                    (wheels_moving || fabsf(v_cmd) > 0.01f));
+  bool is_moving = ((ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
+                    (wheels_moving || fabsf(v_cmd) > 0.01f)) ||
+                    (rear_clear_until_ms != 0 && drop_clear_is_fwd));
   bool edge_wall_close = (wall_sensor_side != 0) &&
                          (last_lds_wall_gap_mm < 0.0f || last_lds_wall_gap_mm < 35.0f ||
                           (wall_sensor_mm >= 0.0f && (wall_sensor_mm - wall_sensor_zero_mm) < 35.0f));

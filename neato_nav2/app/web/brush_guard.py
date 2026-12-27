@@ -276,8 +276,14 @@ class BrushGuard:
     def _brush_active_and_engaged(self, runner, s: dict, brush_enabled: bool) -> bool:
         return bool(getattr(runner, "_motors_desired_on", False)) and self.brush_allowed(brush_enabled) and bool(s.get("engaged"))
 
+    @staticmethod
+    def _sensor_allows_stall_check(s: dict) -> bool:
+        return not bool(s.get("wheel_drops")) and s.get("brush_on") is not False and int(s.get("ext_pwr") or 0) == 0
+
     def _stall_check_eligible(self, runner, s: dict, brush_enabled: bool, now: float) -> bool:
-        return self._brush_active_and_engaged(runner, s, brush_enabled) and int(s.get("ext_pwr") or 0) == 0 and now >= self.spinup_until
+        if not self._brush_active_and_engaged(runner, s, brush_enabled):
+            return False
+        return self._sensor_allows_stall_check(s) and now >= self.spinup_until
 
     @staticmethod
     def _motors_both_off(vacuum_enabled: bool, v_rpm: int, b_rpm: int) -> bool:

@@ -21,7 +21,7 @@ _FLOW_ALLOW_PREV = frozenset((" ", "\t", "[", "{", ",", ":"))
 
 
 def _sec_header_match(ln: str, section: str) -> bool:
-    return bool(re.match(rf"^{re.escape(section)}:(?=[ \t]|$)[ \t]*(?:#.*)?$", _split_line_eol(ln)[0]))
+    return bool(re.match(rf"^{re.escape(section)}:(?=[ \t]|$)[ \t]*(?:[&!][^ \t#]+[ \t]*)*(?:#.*)?$", _split_line_eol(ln)[0]))
 
 
 def _escape_json_yaml(yaml_path: str) -> str:
@@ -189,14 +189,14 @@ def _is_empty_or_comment(val: str) -> bool:
     return not head.strip(" \t")
 
 
-def _replace_next_line_scalar(lines: list, i: int, prefix: str, val: str, eol: str) -> bool:
-    if not _is_empty_or_comment(val):
+def _replace_next_line_scalar(lines: list, i: int, prefix: str, clean: str, eol: str) -> bool:
+    if not _is_empty_or_comment(clean):
         return False
     last_i = _consume_block_scalar(lines, i + 1, _leading_indent(_split_line_eol(lines[i])[0]))
     if last_i < i + 1:
         return False
     end_eol = _split_line_eol(lines[last_i])[1]
-    lines[i : last_i + 1] = [f"{prefix}{_block_comment_tail(val, False)}{end_eol}"]
+    lines[i : last_i + 1] = [f"{prefix}{_block_comment_tail(clean, False)}{end_eol}"]
     return True
 
 
@@ -211,7 +211,7 @@ def _replace_multiline_value(lines: list, i: int, prefix: str, val: str, clean: 
     if open_q or depth > 0:
         _replace_flow_multiline(lines, i, prefix, open_q, depth, eol)
         return True
-    return _replace_next_line_scalar(lines, i, prefix, val, eol)
+    return _replace_next_line_scalar(lines, i, prefix, clean, eol)
 
 
 def _replace_matched_value(lines: list, i: int, prefix: str, val: str, eol: str, is_fn: bool) -> None:
@@ -282,11 +282,34 @@ def _replace_yaml_scalar(text: str, key: str, value_str: str, pred=None) -> str:
     return "".join(lines)
 
 
+_FLOW_YAML_FN_RE = re.compile(r"([\{,][ \t]*yaml_filename:(?=[ \t]|[,}])([ \t]*))")
+
+
+def _flow_val_end(rest: str) -> int:
+    s = rest.lstrip(" \t")
+    if s[:1] in ('"', "'"):
+        end = _find_quoted_val_end(s)
+        if end >= 0:
+            return len(rest) - len(s) + end
+    return next((i for i, ch in enumerate(rest) if ch in (",", "}")), len(rest))
+
+
+def _replace_flow_yaml_fn(lines: list, i: int, escaped: str) -> bool:
+    body, eol = _split_line_eol(lines[i])
+    m = _FLOW_YAML_FN_RE.search(body)
+    if not m:
+        return False
+    val_end = m.end() + _flow_val_end(body[m.end():])
+    ws = m.group(2) or " "
+    lines[i] = f"{body[:m.start()]}{m.group(1).rstrip(' \t')}{ws}{escaped}{body[val_end:]}{eol}"
+    return True
+
+
 def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
     body, eol = _split_line_eol(lines[i])
     hit = _match_key_prefix(body, _YAML_FN_PAT, escaped)
     if hit is None:
-        return False
+        return _replace_flow_yaml_fn(lines, i, escaped)
     _replace_matched_value(lines, i, hit[0], hit[1], eol, True)
     return True
 

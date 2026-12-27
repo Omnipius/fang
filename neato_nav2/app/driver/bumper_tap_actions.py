@@ -264,7 +264,9 @@ class BumperTapActionsMixin:
         return True, False, 0.0, 0.0
 
     def _record_terrain_hazard_obs(self):
-        pts = terrain_hazard_points(float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2]))
+        from chassis_geom import chassis_front_x_m
+        ahead_m = chassis_front_x_m(getattr(self, "kinematics", None)) + 0.025
+        pts = terrain_hazard_points(float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2]), ahead_m=ahead_m)
         now_h = time.monotonic()
         lock = getattr(self, "_bumper_lock", None)
         if lock is not None:

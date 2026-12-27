@@ -729,6 +729,7 @@ inline void reset_auto_state() {
   brush_rpm = 0;
   side_brush_rpm = 0;
   side_brush_rpm_seen = false;
+  side_brush_rpm_key_seen = false;
   side_brush_ma = 0;
   side_brush_ma_seen = false;
   clean_motor_rearm_ms = 0;

@@ -302,9 +302,14 @@ class FrameEventsMixin:
             self._handle_cliff_meta_ev(ev)
 
     def _handle_cliff_meta_ev(self, ev: str):
-        if ev.startswith("CLIFF"):
-            self._stamp_cliff_hazard(ev)
-            self._signal_event_attr("obstacle_ev")
+        if not ev.startswith("CLIFF"):
+            return
+        self.vacuum_on = False
+        self.brush_on = False
+        self.side_brush_on = False
+        self.last_error = f"Cliff hazard ({ev})"
+        self._stamp_cliff_hazard(ev)
+        self._signal_event_attr("goal_cancel_ev")
 
     def _dispatch_event_frame(self, ev: str):
         self.last_event = ev

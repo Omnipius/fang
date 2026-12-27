@@ -361,8 +361,11 @@ class MqttBridge:
         return _safe_zone_id(z)
 
     def _publish_switch_states(self, items: list, kind: str):
+        seen_zids = set()
         for z in (items if isinstance(items, list) else []):
-            if (zid := self._valid_zone_id(z)):
+            zid = self._valid_zone_id(z)
+            if zid and zid not in seen_zids:
+                seen_zids.add(zid)
                 self.client.publish(f"{self.prefix}/{kind}/{zid}/state", payload=self._ko_state_payload(z), qos=1, retain=True)
 
     def _publish_discovery_locked(self):

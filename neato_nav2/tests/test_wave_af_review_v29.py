@@ -67,7 +67,7 @@ class TestWaveAfReviewV29(unittest.TestCase):
             {"resolution": 0.05, "origin": [0.0, 0.0]}, lambda s, d="r": s.lower(),
         )
         self.assertEqual((lbl["id"], lbl["name"]), ("123", "123"))
-        rid, rname, _c = rp._assign_room_identity(
+        rid, rname, _c, _cust = rp._assign_room_identity(
             {"mask": np.ones((2, 2), dtype=bool)}, 0,
             [{"id": ["bad"], "name": "   ", "anchor": [0.0, 0.0]}],
             set(), set(), set(), False, {"resolution": 0.05, "origin": [0.0, 0.0]},

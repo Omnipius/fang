@@ -140,3 +140,20 @@ def keepout_meta_params(meta: dict) -> tuple:
     res = pos_nonbool_float(meta.get("resolution"), "resolution")
     _check_keepout_bounds(w, h, res)
     return (w, h, res, *keepout_origin(meta))
+
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def normalize_room_color(color):
+    """Validate and normalize an optional #RRGGBB room color string."""
+    if color is None:
+        return None
+    if not isinstance(color, str):
+        raise TypeError("Expected string")
+    clean = color.strip()
+    if not clean:
+        return None
+    if not _HEX_COLOR_RE.match(clean):
+        raise ValueError("Room color must be a #RRGGBB hex color")
+    return clean.lower()

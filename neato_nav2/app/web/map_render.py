@@ -20,7 +20,7 @@ from map_layers import (
 )
 from web.config import LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
 
-LAYER_KEYS = ("lidar", "legs", "ir_both", "ir_only", "glass", "low", "recessed")
+LAYER_KEYS = ("lidar", "legs", "live_obs", "ir_both", "ir_only", "glass", "low", "recessed")
 
 
 def _set_flag_if_present(flags: dict, layer_flags: dict, k: str):
@@ -37,6 +37,7 @@ def _normalize_layer_flags(show_lidar: bool = True, show_ir: bool = True, layer_
     flags = {
         "lidar": bool(show_lidar),
         "legs": bool(show_lidar),
+        "live_obs": True,
         "ir_both": bool(show_ir and show_lidar),
         "ir_only": bool(show_ir),
         "glass": bool(show_ir),
@@ -300,6 +301,11 @@ def _need_ir_layer(flags: dict) -> bool:
     return any(flags[k] for k in ("ir_both", "ir_only", "glass", "low", "recessed"))
 
 
+def _maybe_apply_live_env_tint(rgb: np.ndarray, flags: dict, paths: dict):
+    if flags["live_obs"]:
+        _apply_live_env_tint(rgb, paths=paths)
+
+
 def _render_composite_map_png(
     meta: dict = None, show_lidar: bool = True, show_ir: bool = True,
     paths: dict = None, layer_flags: dict = None,
@@ -311,7 +317,7 @@ def _render_composite_map_png(
     lidar_occ = _overlay_lidar_layer(rgb, nav_arr, paths=p, show_lidar=flags["lidar"], show_legs=flags["legs"], load_lidar_occ=need_lidar_ref)
     ir_arr = _load_ir_array(rgb.shape[:2], paths=p) if _need_ir_layer(flags) else None
     _apply_optional_ir(rgb, ir_arr, lidar_occ, flags, is_granular)
-    _apply_live_env_tint(rgb, paths=p)
+    _maybe_apply_live_env_tint(rgb, flags, p)
     _apply_discrepancy_and_markers(rgb, ir_arr, meta, p, flags)
     buf = io.BytesIO()
     Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
@@ -319,9 +325,10 @@ def _render_composite_map_png(
 
 
 def _apply_fallback_composite_overlays(rgb: np.ndarray, meta, show_lidar: bool, show_ir: bool, paths: dict, layer_flags):
-    _apply_live_env_tint(rgb, paths=paths)
+    flags = _normalize_layer_flags(show_lidar, show_ir, layer_flags)
+    if flags["live_obs"]:
+        _apply_live_env_tint(rgb, paths=paths)
     if meta:
-        flags = _normalize_layer_flags(show_lidar, show_ir, layer_flags)
         _overlay_sensor_markers(rgb, meta, paths=paths, show_glass=flags["glass"], show_low=flags["low"], show_recessed=flags["recessed"])
 
 

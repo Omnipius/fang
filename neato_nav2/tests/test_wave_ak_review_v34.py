@@ -33,7 +33,7 @@ class TestWaveAkFirmwareV34(unittest.TestCase):
         self.assertIn("lds_fresh && lds_rear_m >= (turret_to_rear_m() + 0.10f)", t20)
         self.assertIn("disable_clean_motors_queue();", t20)
         self.assertIn("inline void maybe_stop_clean_motors_on_pwr()", t20)
-        self.assertIn("if (single_drop && wheel_drop_ctx_backing)", t20)
+        self.assertIn("if (single_drop && wheel_drop_ctx_backing && !dock_seated_drop)", t20)
         self.assertIn("if (side_brush_rpm > 0) {\n        side_brush_rpm_seen = true;", t20)
         self.assertIn("if (ms_before(lfront_onset_ms, rfront_onset_ms))", t20)
         self.assertIn('payload.find("DropSensorLeft")', t20)

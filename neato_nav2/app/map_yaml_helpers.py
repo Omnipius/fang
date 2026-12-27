@@ -163,7 +163,7 @@ def _block_header_kind(rem: str) -> str:
     kv = _split_yaml_kv(rem)
     if kv is None:
         return ""
-    rhs = _strip_yaml_comment(kv[1]).strip()
+    rhs = _strip_yaml_props(_strip_yaml_comment(kv[1]).strip()).strip()
     if not rhs:
         return "empty"
     return "scalar" if rhs[0] in ("|", ">") else ""

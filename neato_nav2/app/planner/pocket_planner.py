@@ -3,6 +3,7 @@
 """Pocket/aisle sweep planning, segment stamping, and chair-leg-maze probe corridors."""
 
 from collections import deque
+import functools
 import math
 
 import numpy as np
@@ -46,14 +47,32 @@ def _stamp_disk_at(covered: np.ndarray, cr: int, cc: int, h: int, w: int, offset
         stamp_cell_if_inb(covered, cr, cc, dy, dx, h, w)
 
 
+@functools.lru_cache(maxsize=16)
+def _cached_disk_mask(brush_r_q: int) -> tuple:
+    brush_r = brush_r_q / 100.0
+    ri, r2 = int(math.ceil(brush_r)), brush_r * brush_r + 1e-6
+    yy, xx = np.ogrid[-ri : ri + 1, -ri : ri + 1]
+    return ri, (xx * xx + yy * yy) <= r2
+
+
+def _stamp_disk_slice(covered: np.ndarray, cr: int, cc: int, ri: int, disk: np.ndarray, h: int, w: int) -> None:
+    r0, r1 = max(0, cr - ri), min(h, cr + ri + 1)
+    c0, c1 = max(0, cc - ri), min(w, cc + ri + 1)
+    if r0 < r1 and c0 < c1:
+        covered[r0:r1, c0:c1] |= disk[r0 - cr + ri : r1 - cr + ri, c0 - cc + ri : c1 - cc + ri]
+
+
 def _stamp_segment(covered: np.ndarray, p0: tuple, p1: tuple, brush_r: float = 2.5):
     h, w, (r0, c0, r1, c1) = covered.shape[0], covered.shape[1], (float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]))
     steps = max(2, int(math.ceil(math.hypot(r1 - r0, c1 - c0) * 2.0)))
-    ri, r2 = int(math.ceil(brush_r)), brush_r * brush_r + 1e-6
-    offsets = [(dy, dx) for dy in range(-ri, ri + 1) for dx in range(-ri, ri + 1) if dx * dx + dy * dy <= r2]
+    ri, disk = _cached_disk_mask(int(round(float(brush_r) * 100)))
+    prev = None
     for k in range(steps + 1):
         t = k / float(steps)
-        _stamp_disk_at(covered, int(round(r0 + t * (r1 - r0))), int(round(c0 + t * (c1 - c0))), h, w, offsets)
+        cur = (int(round(r0 + t * (r1 - r0))), int(round(c0 + t * (c1 - c0))))
+        if cur != prev:
+            _stamp_disk_slice(covered, cur[0], cur[1], ri, disk, h, w)
+            prev = cur
 
 
 def _enqueue_8nbrs(mask: np.ndarray, vis: np.ndarray, cr: int, cc: int, h: int, w: int, comp: list, q: deque):

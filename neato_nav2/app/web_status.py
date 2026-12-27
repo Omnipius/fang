@@ -79,7 +79,9 @@ def _set_suction_preset_mqtt(mgr, preset: str):
 
 def _floor_matches_want(f, want: str) -> bool:
     from mqtt_discovery import floor_option_label
-    return isinstance(f, dict) and (floor_option_label(f).lower() == want or str(f.get("id") or "").strip().lower() == want)
+    if not isinstance(f, dict) or not (isinstance(f.get("id"), str) and f["id"].strip()):
+        return False
+    return floor_option_label(f).lower() == want or f["id"].strip().lower() == want
 
 
 def _match_floor_choice(floors: list, choice: str) -> str:

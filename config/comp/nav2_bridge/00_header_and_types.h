@@ -383,6 +383,7 @@ inline uint16_t lds_max_mm = 5050;
 inline int desired_side_brush_pct = 0;
 inline int side_brush_rpm = 0;
 inline bool side_brush_rpm_seen = false;
+inline bool side_brush_rpm_key_seen = false;
 inline int side_brush_ma = 0;
 inline bool side_brush_ma_seen = false;
 inline int vac_rearm_rpm = 500;

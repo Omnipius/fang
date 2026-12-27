@@ -258,7 +258,8 @@ class TestFixDTerrainHazard(unittest.TestCase):
         self.assertTrue(force_nav2)
         self.assertFalse(ec_handled)
         self.assertEqual(len(drv.stamped), 3)
-        self.assertEqual(drv.stamped, terrain_hazard_points(1.0, 2.0, 0.0))
+        from chassis_geom import chassis_front_x_m
+        self.assertEqual(drv.stamped, terrain_hazard_points(1.0, 2.0, 0.0, ahead_m=chassis_front_x_m(None) + 0.025))
         self.assertAlmostEqual(drv.backed, 0.16, places=3)
         self.assertTrue(drv.cleared)
         self.assertTrue(any(c.startswith("#ROTATE_REL ") and float(c.split()[1]) > 0 for c in drv.sent_cmds))

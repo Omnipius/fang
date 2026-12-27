@@ -13,7 +13,7 @@ import threading
 import numpy as np
 from PIL import Image, ImageDraw
 
-from zones_meta_helpers import keepout_meta_params, keepout_origin, poly_centroid, valid_centroid_pt, zone_is_enabled
+from zones_meta_helpers import keepout_meta_params, keepout_origin, normalize_room_color, poly_centroid, valid_centroid_pt, zone_is_enabled
 from room_partition import ROOM_PALETTE, migrate_legacy_dividers, partition_rooms_data, snap_divider_endpoints_to_walls
 from web.paths import active_paths
 
@@ -360,6 +360,7 @@ class ZonesManager:
         entry["name"] = clean_name
         if color:
             entry["color"] = color
+            entry["color_custom"] = True
 
     @staticmethod
     def _find_by_id(entries: list, item_id: str):
@@ -381,11 +382,14 @@ class ZonesManager:
         if lbl is not None:
             self._apply_rename_entry(lbl, new_id, clean_name, color)
             return
-        labels.append({
+        entry = {
             "id": new_id, "name": clean_name,
             "color": target.get("color") or ROOM_PALETTE[0],
             "anchor": self._default_room_anchor(target),
-        })
+        }
+        if target.get("color_custom"):
+            entry["color_custom"] = True
+        labels.append(entry)
 
     def _rename_room_locked(self, room_id: str, clean_name: str, color: str) -> dict:
         zones_list = self._ensure_list_field("cleaning_zones")
@@ -399,7 +403,7 @@ class ZonesManager:
 
     def rename_room(self, room_id: str, new_name: str, color: str = None) -> dict:
         clean_name = _clean_opt_str(new_name, "")
-        clean_color = _clean_opt_str(color, "") if color is not None else None
+        clean_color = normalize_room_color(color)
         if not clean_name:
             raise ValueError("Room name cannot be empty")
         with self.lock:

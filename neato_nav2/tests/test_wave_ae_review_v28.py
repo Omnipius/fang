@@ -73,7 +73,7 @@ class TestWaveAeReviewV28(unittest.TestCase):
             lambda z, *a: seen.setdefault("poly", z["polygon"]) or {}, lambda *a: [],
         )
         self.assertEqual(seen["poly"], [[0, 0, 99], [1, 0], [1, 1]])
-        rid, rname, _col = rp._assign_room_identity(
+        rid, rname, _col, _cust = rp._assign_room_identity(
             {"mask": np.ones((2, 2), dtype=bool)}, 0,
             [{"id": "r1", "name": 123, "anchor": [0.0, 0.0]}],
             set(), set(), set(), False, {"resolution": 0.05, "origin": [0.0, 0.0]},

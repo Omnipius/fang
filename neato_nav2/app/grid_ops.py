@@ -329,6 +329,10 @@ def _sub_bounds_and_targets(mask: np.ndarray, s: tuple, bound_box, targets):
     return r_lo, r_hi, c_lo, c_hi, (shift_in_box(targets, r_lo, r_hi, c_lo, c_hi) if targets else None)
 
 
+def _all_targets_finite(arr: np.ndarray, loc_t) -> bool:
+    return bool(loc_t) and all(math.isfinite(float(arr[r, c])) for r, c in loc_t)
+
+
 def _solve_coarse_dijkstra(sub_mask: np.ndarray, s_loc: tuple, loc_t, k: int) -> np.ndarray:
     cmask = _pool_mask_all(sub_mask, k)
     seeds = _seed_coarse_from_fine(sub_mask, cmask, s_loc, k)
@@ -338,6 +342,8 @@ def _solve_coarse_dijkstra(sub_mask: np.ndarray, s_loc: tuple, loc_t, k: int) ->
     up = np.repeat(np.repeat(dist_c, k, axis=0), k, axis=1)[: sub_mask.shape[0], : sub_mask.shape[1]] * float(k)
     if sub_mask[s_loc]:
         up[s_loc] = 0.0
+    if _all_targets_finite(up, loc_t):
+        return up
     return _propagate_boundary_dists(up, sub_mask, 3 * k)
 
 

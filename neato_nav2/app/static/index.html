@@ -124,6 +124,8 @@
           <div class="legend">
             <label class="lchip ltoggle"><input type="checkbox" id="layer_legs_cb" checked> <span class="lswatch lswatch-dot" style="background:#0ea5e9"></span>Furniture Legs</label>
             <label class="lchip ltoggle"><input type="checkbox" id="layer_outlines_cb" checked> <span class="lswatch lswatch-box" style="background:rgba(56,189,248,0.22);border:1px dashed #0284c7"></span>Outlines</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_live_scan_cb" checked> <span class="lswatch" style="background:#38bdf8"></span>Live Scan</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_live_obs_cb" checked> <span class="lswatch" style="background:#dc2626"></span>Live Obstacle</label>
           </div>
         </div>
         <div class="legend-group">
@@ -155,8 +157,6 @@
             <label class="lchip ltoggle"><input type="checkbox" id="layer_glass_cb"> <span class="lswatch" style="background:#14b8a6"></span>Glass</label>
             <label class="lchip ltoggle"><input type="checkbox" id="layer_low_cb"> <span class="lswatch" style="background:#ea580c"></span>Low / Bump</label>
             <label class="lchip ltoggle"><input type="checkbox" id="layer_recessed_cb"> <span class="lswatch" style="background:#ca8a04"></span>Recessed</label>
-            <span class="lchip"><span class="lswatch" style="background:#38bdf8"></span>Live Scan</span>
-            <span class="lchip"><span class="lswatch" style="background:#dc2626"></span>Live Obstacle</span>
           </div>
         </details>
       </div>
@@ -274,6 +274,13 @@
     <strong id="ui_dlg_title">Confirm</strong>
     <p id="ui_dlg_msg" class="dlg-msg"></p>
     <input id="ui_dlg_input" type="text" class="dlg-input" aria-label="Dialog input" hidden>
+    <div id="ui_dlg_color_wrap" class="dlg-color-wrap" hidden>
+      <span class="dlg-color-lbl">Room color</span>
+      <div id="ui_dlg_swatches" class="dlg-swatches" role="radiogroup" aria-label="Preset room colors"></div>
+      <label class="dlg-color-pick">Custom
+        <input id="ui_dlg_color" type="color" aria-label="Custom room color" value="#60a5fa">
+      </label>
+    </div>
     <select id="ui_dlg_select" class="dlg-input" aria-label="Dialog selection" hidden></select>
     <div class="toolbar compact dlg-actions">
       <span class="spacer"></span>

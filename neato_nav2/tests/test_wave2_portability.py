@@ -114,6 +114,7 @@ class _FakeEventDriver(FrameEventsMixin):
         self.logger = _FakeLogger()
         self.amcl_pose = [1.0, 2.0, 0.0]
         self.obstacle_ev = threading.Event()
+        self.goal_cancel_ev = threading.Event()
         self.motion_tracker = MagicMock()
         self.stamped = []
         self._motion_cond = threading.Condition()
@@ -275,7 +276,7 @@ class MapYamlMqttAndSafetyTests(unittest.TestCase):
         self.assertIn("cliff_mm", proto)
         drv = _FakeEventDriver()
         drv._dispatch_event_frame("CLIFF L 140")
-        self.assertTrue(drv.obstacle_ev.is_set())
+        self.assertTrue(drv.goal_cancel_ev.is_set())
         self.assertEqual(len(drv.stamped), 3)
         res = {"tier": 1, "cur_err": 0.08, "best_err": 0.04, "dpos": 0.07, "dyaw_deg": 2.0}
         win = [(0.0, 0.07, 2.0)]

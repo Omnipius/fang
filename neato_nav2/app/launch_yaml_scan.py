@@ -136,7 +136,8 @@ def _yaml_fn_tail(val: str) -> str:
     clean = _strip_yaml_node_props(val)
     if clean[:1] in ('"', "'"):
         return clean[_quoted_val_end(clean):]
-    return val[_first_unicode_sep(val):]
+    sep = _first_unicode_sep(val)
+    return _unquoted_comment_tail(val[:sep], True) + val[sep:]
 
 
 def _is_block_scalar_val(val: str) -> bool:
@@ -190,7 +191,7 @@ def _after_mapping_val(s: str) -> str:
 
 
 def _unquote_scalar_head(head: str) -> str:
-    clean = _strip_yaml_node_props(head)
+    clean = _strip_yaml_node_props(head).rstrip(" \t")
     if clean[:1] in ('"', "'") and len(clean) >= 2 and clean[-1] == clean[0]:
         return clean[1:-1]
     return clean

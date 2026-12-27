@@ -170,7 +170,7 @@ class MapLayerTogglesTests(unittest.TestCase):
         _sl, _si, lf_empty = _parse_layer_flags({"legs": ""})
         self.assertTrue(lf_empty["legs"])
         _sl, _si, lf = _parse_layer_flags({"legs": "1", "lidar": "0", "ir_both": "0", "ir_only": "0", "glass": "0", "low": "1", "recessed": "0"})
-        self.assertEqual(lf, {"lidar": False, "legs": True, "ir_both": False, "ir_only": False, "glass": False, "low": True, "recessed": False})
+        self.assertEqual(lf, {"lidar": False, "legs": True, "live_obs": True, "ir_both": False, "ir_only": False, "glass": False, "low": True, "recessed": False})
 
     def test_map_png_response_sync_live_streaming_paths(self):
         class FakeMgr:
