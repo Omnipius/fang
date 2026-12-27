@@ -89,6 +89,24 @@ def apply_env_kinematics_defaults(out: dict):
     _apply_env_choice(out, "NEATO_WALL_SENSOR", "wall_sensor", ("right", "left", "none"))
 
 
+def esphome_http_switch(host: str, action: str) -> None:
+    """Toggle an ESPHome nav2_bridge switch over LAN HTTP when Supervisor is unavailable."""
+    clean_host = str(host or "").strip()
+    if not clean_host:
+        return
+    import http.client
+    conn = None
+    try:
+        conn = http.client.HTTPConnection(clean_host, 80, timeout=2.0)
+        conn.request("POST", f"/switch/nav2_bridge/{action}")
+        conn.getresponse().read()
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def resolved_kin_paths(path, mirror_path) -> tuple:
     """Resolve kinematics JSON paths dynamically from active_paths() when omitted."""
     if path is not None:

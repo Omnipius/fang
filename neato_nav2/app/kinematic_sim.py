@@ -13,7 +13,7 @@ from coverage_planner import (
     _line_clear_on_mask,
     _wrap_angle,
     d_shape_min_clearance_m,
-    has_right_wall_on_map,
+    has_wall_on_map,
 )
 from kinematic_sim_helpers import (
     build_sim_report,
@@ -60,6 +60,9 @@ class _KinematicRunner:
         self.d_front_x = float(kin.get("d_front_x", NEATO_FRONT_X))
         self.d_half_w = float(kin.get("d_half_w", NEATO_HALF_W))
         self.d_rear_r = float(kin.get("d_rear_r", NEATO_REAR_R))
+        self.chassis_shape = str(kin.get("chassis_shape", "d_shape"))
+        self.chassis_radius_m = kin.get("chassis_radius_m")
+        self.wall_sensor = str(kin.get("wall_sensor", "right"))
         self.x = 0.0
         self.y = 0.0
         self.th = 0.0
@@ -114,6 +117,7 @@ class _KinematicRunner:
         clr = d_shape_min_clearance_m(
             self.x, self.y, self.th, self.obs_dist_m, self.res, self.ox, self.oy,
             self.h, self.w, self.d_front_x, self.d_half_w, self.d_rear_r,
+            chassis_shape=self.chassis_shape, chassis_radius_m=self.chassis_radius_m,
         )
         self._maybe_record_collision(clr, phase, zid)
         self._append_sim_path(active_clean)
@@ -150,7 +154,7 @@ class _KinematicRunner:
         self.vx = self.vth = 0.0
 
     def _ir_wall_lost(self, stop_on_ir_falloff: bool, dist_m: float) -> bool:
-        return stop_on_ir_falloff and dist_m < 0.0 and not has_right_wall_on_map(self.x, self.y, self.th, self.solid_obs, self.res, self.ox, self.oy, self.h, self.w, self.d_half_w)
+        return stop_on_ir_falloff and dist_m < 0.0 and not has_wall_on_map(self.x, self.y, self.th, self.solid_obs, self.res, self.ox, self.oy, self.h, self.w, self.d_half_w, wall_sensor=self.wall_sensor)
 
     def _move_linear_tick(self, direction: float, target: float, sx: float, sy: float, speed_mps: float, phase: str, zid: str, planned_seg: tuple, stop_on_ir_falloff: bool, dist_m: float, active_clean: bool) -> bool:
         rem = target - math.hypot(self.x - sx, self.y - sy)

@@ -152,6 +152,7 @@ class FrameEventsMixin:
     def _on_watchdog_ev(self):
         self.vacuum_on = False
         self.brush_on = False
+        self.side_brush_on = False
         self.dock_result = "WATCHDOG"
         self.last_error = "ESP32 deadman watchdog triggered"
         for flag in (self.dock_ev, self.move_done_ev, self.rotate_done_ev, self.goal_cancel_ev):
@@ -222,13 +223,25 @@ class FrameEventsMixin:
         if fn is not None:
             fn(*args)
 
+    def _append_hazard_locked(self, pts: list):
+        fn = getattr(self, "_append_hazard_pts", None)
+        if fn is None:
+            return
+        now_h = time.monotonic()
+        lock = getattr(self, "_bumper_lock", None)
+        if lock is not None:
+            with lock:
+                fn(now_h, pts)
+        else:
+            fn(now_h, pts)
+
     def _stamp_cliff_hazard(self, ev: str):
         pose = _pose_triple(getattr(self, "amcl_pose", None))
         if pose is None:
             return
         from driver.bumper_context import terrain_hazard_points
         pts = terrain_hazard_points(pose[0], pose[1], pose[2], ahead_m=0.18)
-        self._call_if_present("_append_hazard_pts", pts)
+        self._append_hazard_locked(pts)
         self._call_if_present("_stamp_confirmed_obstacle_to_live_env", pts)
         self._call_if_present("_publish_bumper_cloud")
         self.last_error = f"Cliff hazard ({ev})"

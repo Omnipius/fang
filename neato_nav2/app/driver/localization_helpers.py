@@ -232,12 +232,24 @@ def rear_impact_ok(skip_pose_fix: bool, tier: int, vx: float, in_corner: bool, n
     return (now - corner_end) > 4.0 and (now - last_bump) > 4.0
 
 
-def build_chamfer_aux_dict(nav_smap, ir_mm: float, ir_dropped: bool, bmask: int, pts_fn):
+def _ir_side_sign(wall_sensor: str) -> int:
+    ws = str(wall_sensor or "right").strip().lower()
+    if ws == "left":
+        return 1
+    return -1 if ws == "right" else 0
+
+
+def _ir_aux_valid(side: int, ir_mm: float, ir_dropped: bool) -> bool:
+    return side != 0 and 0.0 < ir_mm < 140.0 and not ir_dropped
+
+
+def build_chamfer_aux_dict(nav_smap, ir_mm: float, ir_dropped: bool, bmask: int, pts_fn, d_half_w: float = 0.168, wall_sensor: str = "right"):
     if nav_smap is None:
         return None
     ax, ay, aw = [], [], []
-    if 0.0 < ir_mm < 140.0 and not ir_dropped:
-        ax.append(0.0); ay.append(-(0.168 + ir_mm / 1000.0)); aw.append(0.08)
+    side = _ir_side_sign(wall_sensor)
+    if _ir_aux_valid(side, ir_mm, ir_dropped):
+        ax.append(0.0); ay.append(side * (float(d_half_w) + ir_mm / 1000.0)); aw.append(0.08)
     _append_bmask_aux(ax, ay, aw, bmask, pts_fn)
     return {"x": ax, "y": ay, "w": aw, "smap": nav_smap} if ax else None
 

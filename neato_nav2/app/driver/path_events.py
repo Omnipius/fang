@@ -30,7 +30,9 @@ class PathEventsMixin:
         return True
 
     def _send_path_ps(self, pts2: list, ps: dict):
-        if ps.get("mid_goal"):
+        if hasattr(self, "_send_goal_path"):
+            self._send_goal_path(pts2, ps["yaw"], ps["has_yaw"], bool(ps.get("mid_goal")))
+        elif ps.get("mid_goal"):
             self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"], mid_goal=True)
         else:
             self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
@@ -399,7 +401,7 @@ class PathEventsMixin:
             pts2 = self._rejoin_recovery_pts(x, y, yaw, ls_xy, ps["allow_goal_nudge"])
         if pts2:
             ps["pts"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, False, now
-            self._send_path_to_esp(pts2, yaw, ps["has_yaw"])
+            self._send_path_ps(pts2, ps)
 
     def _ideal_rejoin_kw(self) -> dict:
         return {"live_obs_clearance_m": 0.18} if self.motion_profile == "edge" else {}
@@ -411,7 +413,7 @@ class PathEventsMixin:
             return
         self.get_logger().info("Rejoining ideal edge wall line" if self.motion_profile == "edge" else "Rejoining ideal stripe line")
         ps["pts"], ps["pts_is_ideal_line"], ps["last_path_was_rejoin"], ps["last_replan_ts"] = pts2, True, True, now
-        self._send_path_to_esp(pts2, ps["yaw"], ps["has_yaw"])
+        self._send_path_ps(pts2, ps)
 
     def _maybe_rejoin_ideal_line(self, ps: dict, now: float):
         rx, ry = self.amcl_pose[0], self.amcl_pose[1]

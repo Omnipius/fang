@@ -44,7 +44,7 @@ function makeElement(tag = 'div') {
     getBoundingClientRect() { return { left: 0, top: 0, width: 400, height: 300 }; },
     getContext() {
       return {
-        clearRect() {}, save() {}, restore() {}, drawImage() {},
+        clearRect() {}, save() {}, restore() {}, translate() {}, rotate() {}, drawImage() {},
         beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
         fill() {}, stroke() {}, setLineDash() {}, strokeText() {},
         fillText() {}, arc() {}, fillRect() {},
@@ -641,6 +641,14 @@ test('Wave E: toasts, HTTP 200 success:false honesty, theme, rotation, a11y, and
   sandbox.toggleViewRotation();
   assert.equal(getEl('btn_rotate_view').getAttribute('aria-pressed'), 'true');
   assert.ok(storageMap.has('neato_nav2_ui_v1'));
+  // Rotated canvas swaps intrinsic dims & inverse-maps pointer coords cleanly
+  vm.runInContext(`meta = { width: 200, height: 100, resolution: 0.05, origin: [0, 0, 0] }; S = 2; syncCanvasDimensions();`, sandbox);
+  assert.equal(getEl('cv').width, 200);
+  assert.equal(getEl('cv').height, 400);
+  const [mx, my] = sandbox.displayPxToMapPx(100, 50);
+  assert.equal(mx, 50);
+  assert.equal(my, 100);
+  sandbox.toggleViewRotation();
 
   // Calibration copy adapts to left/none wall_sensor & Save disabled on empty draft
   sandbox.renderCalibData({ active: false, message: 'Ready', draft: {}, saved: { wheel_base_m: 0.255, d_half_w: 0.168, wall_sensor: 'left', chassis_shape: 'round' } });

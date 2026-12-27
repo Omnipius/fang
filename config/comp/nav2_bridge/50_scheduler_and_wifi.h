@@ -145,7 +145,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   }
 
   bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500);
-  bool tap_grace = (lds_tap_port != UART_NUM_MAX && lds_tap_rx_bytes > 0 &&
+  bool tap_grace = (lds_tap_port_open() && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
 
   bool is_moving = (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
@@ -262,7 +262,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   }
 
   bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500);
-  bool tap_grace = (lds_tap_port != UART_NUM_MAX && lds_tap_rx_bytes > 0 &&
+  bool tap_grace = (lds_tap_port_open() && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
   if (!tap_healthy && !tap_grace && (passive_last_lds_ms == 0 || (now_ms - passive_last_lds_ms >= 900))) {
     passive_last_lds_ms = now_ms;

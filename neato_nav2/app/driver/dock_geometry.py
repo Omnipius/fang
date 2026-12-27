@@ -184,12 +184,18 @@ def _fit_side_wall_pts(pts: list, default_yaw: float, side_name: str):
     return False, None, default_yaw, len(pts), "none"
 
 
+def _pick_closer_side(res_r: tuple, res_l: tuple) -> tuple:
+    if not res_r[0]:
+        return res_l if res_l[0] else res_r
+    if not res_l[0]:
+        return res_r
+    return res_r if res_r[1] <= res_l[1] else res_l
+
+
 def _fit_side_wall(ranges: list, dist_to_contacts: float, default_yaw: float):
     res_r = _fit_side_wall_pts(_collect_right_wall_pts(ranges, dist_to_contacts), default_yaw, "right")
-    if res_r[0]:
-        return res_r
     res_l = _fit_side_wall_pts(_collect_left_wall_pts(ranges, dist_to_contacts), default_yaw, "left")
-    return res_l if res_l[0] else res_r
+    return _pick_closer_side(res_r, res_l)
 
 
 def _fallback_right_wall_d(ranges: list, dock_wall_target: float):
@@ -321,18 +327,27 @@ def _contact_offsets(turret_to_rear_m) -> tuple:
     return max(0.04, round(tr - 0.023, 4)), round(tr + 0.064, 4)
 
 
+def _rotate_rear_ranges(ranges: list, rear_angle_deg: float) -> list:
+    shift = int(round(float(rear_angle_deg) - 180.0)) % 360
+    if shift == 0 or len(ranges) < 360:
+        return ranges
+    return [ranges[(d + shift) % 360] for d in range(360)]
+
+
 def measure_dock_from_scan(
     ranges: list, dock_wall_target: float = 0.0, dock_wall_yaw_ref: float = 0.0,
     dock_rear_angle_deg: float = 180.0, default_yaw: float = 0.0,
     turret_to_rear_m: float = None,
 ):
     """Measure dock bump-out relative to rear wall, falling back to side wall only if needed."""
-    min_d, max_d = _rear_window(dock_rear_angle_deg)
-    wall_fit = fit_back_wall(ranges, min_deg=min_d, max_deg=max_d)
-    bump = find_dock_bumpout(ranges, wall_fit, min_deg=min_d, max_deg=max_d) if wall_fit is not None else {"found": False}
+    eff_ranges = _rotate_rear_ranges(ranges, dock_rear_angle_deg)
+    eff_rear = 180.0 if (eff_ranges is not ranges) else float(dock_rear_angle_deg)
+    min_d, max_d = _rear_window(eff_rear)
+    wall_fit = fit_back_wall(eff_ranges, min_deg=min_d, max_deg=max_d)
+    bump = find_dock_bumpout(eff_ranges, wall_fit, min_deg=min_d, max_deg=max_d) if wall_fit is not None else {"found": False}
     bump_off, wall_off = _contact_offsets(turret_to_rear_m)
     rear_side = _resolve_rear_and_side(
-        ranges, wall_fit, bump, dock_wall_target, dock_rear_angle_deg, default_yaw,
+        eff_ranges, wall_fit, bump, dock_wall_target, eff_rear, default_yaw,
         bump_contact_offset_m=bump_off, wall_contact_offset_m=wall_off,
     )
     return None if rear_side is None else _build_dock_measurement(wall_fit, bump, rear_side, dock_wall_yaw_ref)

@@ -8,6 +8,8 @@ import os
 import threading
 import time
 
+from aiohttp import web
+
 from web.config import ADDON_VERSION, ROBOT_NAME
 from web.routes_control_helpers import (
     check_idle_once, derive_top_state, engaged_dock_err, estop_halt_motors,

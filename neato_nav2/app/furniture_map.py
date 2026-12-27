@@ -335,11 +335,20 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
     return True
 
 
+def _ha_mirror_matches(map_pgm: str, ha_dir: str) -> bool:
+    if not ha_dir or not os.path.isdir(ha_dir):
+        return False
+    from web.paths import active_paths
+    return os.path.abspath(map_pgm) == os.path.abspath(active_paths()["map_pgm"])
+
+
 def _ha_mirror_targets(map_pgm: str, has_lidar: bool) -> list:
-    if map_pgm != "/data/maps/map.pgm" or not os.path.isdir("/homeassistant/neato_nav2"):
+    from web.paths import ha_floor_mirror_dir
+    ha_dir = ha_floor_mirror_dir()
+    if not _ha_mirror_matches(map_pgm, ha_dir):
         return []
     names = ("map.pgm", "map_display.pgm", "map_lidar.pgm") if has_lidar else ("map.pgm", "map_display.pgm")
-    return [os.path.join("/homeassistant/neato_nav2", name) for name in names]
+    return [os.path.join(ha_dir, name) for name in names]
 
 
 def _commit_target_paths(map_pgm: str, display_pgm: str, lidar_pgm: str = None) -> list:

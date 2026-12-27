@@ -16,27 +16,36 @@ from planner.edge_planner_helpers import (
 from planner.grid_routing import (
     NEATO_FRONT_X, NEATO_HALF_W, NEATO_REAR_R, _line_clear_on_mask,
     _min_rot_clearance_m, _route_on_mask, _wrap_angle,
-    d_shape_min_clearance_m, has_right_wall_on_map,
+    d_shape_min_clearance_m, has_wall_on_map,
 )
 from planner.ring_cleaner import choose_loop_entry_mid_edge
 
 
 def _mk_edge_wp(base: dict, x: float, y: float, yaw: float, phase: str, action: str, ctx: dict, **extra) -> dict:
+    ws = ctx.get("wall_sensor", "right")
     out = {
         "x": round(float(x), 3), "y": round(float(y), 3), "yaw": round(float(_wrap_angle(yaw)), 3),
         "zone_id": base["zone_id"], "zone_name": base["zone_name"], "phase": phase, "action": action,
-        "wall_right": bool(has_right_wall_on_map(x, y, yaw, ctx["solid_obs"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_half_w"])),
+        "wall_right": bool(has_wall_on_map(x, y, yaw, ctx["solid_obs"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_half_w"], wall_sensor=ws)),
     }
     out.update(extra)
     return out
 
 
 def _pose_clr(x: float, y: float, yaw: float, ctx: dict) -> float:
-    return d_shape_min_clearance_m(x, y, yaw, ctx["obs_dist_m"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_front_x"], ctx["d_half_w"], ctx["d_rear_r"])
+    return d_shape_min_clearance_m(
+        x, y, yaw, ctx["obs_dist_m"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"],
+        ctx["d_front_x"], ctx["d_half_w"], ctx["d_rear_r"],
+        chassis_shape=ctx.get("chassis_shape", "d_shape"), chassis_radius_m=ctx.get("chassis_radius_m"),
+    )
 
 
 def _rot_clr(x: float, y: float, ya: float, yb: float, ctx: dict) -> float:
-    return _min_rot_clearance_m(x, y, ya, yb, ctx["obs_dist_m"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_front_x"], ctx["d_half_w"], ctx["d_rear_r"])
+    return _min_rot_clearance_m(
+        x, y, ya, yb, ctx["obs_dist_m"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"],
+        ctx["d_front_x"], ctx["d_half_w"], ctx["d_rear_r"],
+        chassis_shape=ctx.get("chassis_shape", "d_shape"), chassis_radius_m=ctx.get("chassis_radius_m"),
+    )
 
 
 def _in_edge_safe(x: float, y: float, ctx: dict) -> bool:
@@ -155,7 +164,7 @@ def _find_reacq_backup_m(px: float, py: float, yaw_out: float, max_bk: float, ct
     ux_out, uy_out, steps = math.cos(yaw_out), math.sin(yaw_out), _reacq_steps(max_bk)
     d_reacq, i, cont = 0.0, 0, True
     while i < len(steps) and cont:
-        ok, has_wall = reacq_step_check(px, py, ux_out, uy_out, yaw_out, steps[i], ctx, _pose_clr, has_right_wall_on_map)
+        ok, has_wall = reacq_step_check(px, py, ux_out, uy_out, yaw_out, steps[i], ctx, _pose_clr, lambda *a: has_wall_on_map(*a, wall_sensor=ctx.get("wall_sensor", "right")))
         d_reacq, cont, i = _reacq_step_val(ok, d_reacq, steps[i]), (ok and has_wall), i + 1
     return d_reacq
 
@@ -164,7 +173,7 @@ def _expand_outside_corner(expanded: list, p_cur: dict, yaw_in: float, yaw_out: 
     px, py = _nudge_outside_corner_pivot(float(p_cur["x"]), float(p_cur["y"]), yaw_in, yaw_out, ctx)
     expanded.append(_mk_edge_wp(p_cur, px, py, yaw_in, "edge", "drive", ctx, corner="outside", next_yaw=round(yaw_out, 3)))
     expanded.append(_mk_edge_wp(p_cur, px, py, yaw_out, "edge", "rotate", ctx))
-    if not has_right_wall_on_map(px, py, yaw_out, ctx["solid_obs"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_half_w"]):
+    if not has_wall_on_map(px, py, yaw_out, ctx["solid_obs"], ctx["res"], ctx["ox"], ctx["oy"], ctx["h"], ctx["w"], ctx["d_half_w"], wall_sensor=ctx.get("wall_sensor", "right")):
         return
     d_reacq = _find_reacq_backup_m(px, py, yaw_out, float(p_cur.get("backup_max_m") or 0.198), ctx)
     if d_reacq >= 0.04:
@@ -227,6 +236,8 @@ def _expand_kinematic_edge_waypoints(
         "obs_dist_m": obs_dist_m, "solid_obs": solid_obs, "edge_safe": edge_safe,
         "res": res, "ox": ox, "oy": oy, "h": h, "w": w,
         "d_front_x": float(kin.get("d_front_x", NEATO_FRONT_X)), "d_half_w": float(kin.get("d_half_w", NEATO_HALF_W)), "d_rear_r": float(kin.get("d_rear_r", NEATO_REAR_R)),
+        "chassis_shape": str(kin.get("chassis_shape", "d_shape")), "chassis_radius_m": kin.get("chassis_radius_m"),
+        "wall_sensor": str(kin.get("wall_sensor", "right")),
     }
     closed = closed_ring_flag(raw_wps)
     work_wps = _prepare_edge_work_wps(raw_wps, closed, ctx, ref_xy)
@@ -240,9 +251,9 @@ def _expand_kinematic_edge_waypoints(
     return expanded
 
 
-def _subdiv_right_wall(x: float, y: float, yaw: float, cur: dict, solid_obs, res, ox, oy, h, w, d_half_w) -> bool:
+def _subdiv_right_wall(x: float, y: float, yaw: float, cur: dict, solid_obs, res, ox, oy, h, w, d_half_w, wall_sensor: str = "right") -> bool:
     if solid_obs is not None and h > 0 and w > 0:
-        return bool(has_right_wall_on_map(x, y, yaw, solid_obs, res, ox, oy, h, w, d_half_w))
+        return bool(has_wall_on_map(x, y, yaw, solid_obs, res, ox, oy, h, w, d_half_w, wall_sensor=wall_sensor))
     return bool(cur.get("wall_right", False))
 
 

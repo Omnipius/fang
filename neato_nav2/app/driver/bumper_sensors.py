@@ -155,10 +155,12 @@ class BumperSensorsMixin:
         """Record a rear un-bumpered contact point in map frame and publish to bumper_layer."""
         if not self._is_active_bumper_mode():
             return
+        kin = getattr(self, "kinematics", None) or {}
+        rr = -abs(float(kin.get("d_rear_r", 0.1836) if isinstance(kin, dict) else 0.1836))
         rx, ry, ryaw = float(self.amcl_pose[0]), float(self.amcl_pose[1]), float(self.amcl_pose[2])
         ca, sa, now = math.cos(ryaw), math.sin(ryaw), time.monotonic()
         with self._bumper_lock:
-            self._bumper_hits.extend((now, rx + lx * ca - ly * sa, ry + lx * sa + ly * ca) for lx, ly in ((-0.18, -0.08), (-0.18, 0.0), (-0.18, 0.08)))
+            self._bumper_hits.extend((now, rx + lx * ca - ly * sa, ry + lx * sa + ly * ca) for lx, ly in ((rr, -0.08), (rr, 0.0), (rr, 0.08)))
         self._publish_bumper_cloud()
 
     def _prune_confirmed_locked(self, rx: float, ry: float, drop_m: float) -> None:

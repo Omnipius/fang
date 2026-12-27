@@ -41,6 +41,8 @@ SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "").strip()
 def _turn_bridge_switch_off(logger):
     """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
     if not BRIDGE_SWITCH or not SUPERVISOR_TOKEN:
+        from kinematics_calibrator_helpers import esphome_http_switch
+        esphome_http_switch(NEATO_HOST, "turn_off")
         return
     try:
         supervisor_request("POST", "/core/api/services/switch/turn_off", SUPERVISOR_TOKEN, {"entity_id": BRIDGE_SWITCH}, timeout=5.0)

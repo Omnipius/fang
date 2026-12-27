@@ -87,7 +87,8 @@ def _remove_file_quiet(p: str):
 
 
 def _remove_live_env_files():
-    for p in (LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML):
+    ap = _active_map_paths()
+    for p in (ap["live_env_delta"], ap["live_env_pgm"], ap["live_env_yaml"]):
         _remove_file_quiet(p)
 
 
@@ -205,6 +206,7 @@ def _do_map_patch_cells(mgr, patches: list, include_raw: bool) -> dict:
     changed = {os.path.basename(p): _apply_patches_to_file(p, patches) for p in _patch_targets(include_raw) if os.path.exists(p)}
     _remove_live_env_files()
     rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, _active_map_paths()["map_pgm"])
+    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
     return {"success": True, "patched": changed, "room_count": len(rooms)}
 
 

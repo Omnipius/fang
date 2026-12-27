@@ -26,9 +26,20 @@ class CornerRotateMixin:
         bmask = int(getattr(self, "last_bump_event_mask", 0) or 0)
         return bmask or self._live_bumper_mask()
 
+    @staticmethod
+    def _rear_arc_valid(r: float, lo: float, hi: float) -> bool:
+        return lo <= r <= hi and math.isfinite(r)
+
+    def _lds_bounds(self) -> tuple:
+        return (
+            float(getattr(self, "lds_min_range_m", 0.16) or 0.16),
+            float(getattr(self, "lds_max_range_m", 5.05) or 5.05),
+        )
+
     def _rear_arc_ranges(self) -> list:
-        rngs = self.last_ranges
-        return [r for r in (rngs[deg % 360] for deg in range(155, 206)) if 0.16 <= r <= 5.05 and math.isfinite(r)]
+        lo, hi = self._lds_bounds()
+        raw = (self.last_ranges[deg % 360] for deg in range(155, 206))
+        return [r for r in raw if self._rear_arc_valid(r, lo, hi)]
 
     def _rear_backup_for_bump(self, default_m: float, max_m: float) -> float:
         vals = self._rear_arc_ranges()

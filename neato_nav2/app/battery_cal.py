@@ -63,7 +63,9 @@ def _battery_inputs_finite(raw: float, eff_empty: float, eff_full: float) -> boo
 
 
 def _is_default_battery_range(eff_empty: float, eff_full: float) -> bool:
-    return math.isclose(eff_empty, 40.0, abs_tol=1e-9) and math.isclose(eff_full, 100.0, abs_tol=1e-9)
+    return math.isclose(eff_full, 100.0, abs_tol=1e-9) and (
+        math.isclose(eff_empty, 40.0, abs_tol=1e-9) or math.isclose(eff_empty, 10.0, abs_tol=1e-9)
+    )
 
 
 def _rescale_curve(curve: tuple, eff_empty: float, eff_full: float) -> tuple:
@@ -78,8 +80,8 @@ def _selected_curve(profile_name: str, eff_empty: float, eff_full: float):
     if profile_name == "custom" or profile_name not in BATTERY_PROFILES:
         return None
     base = BATTERY_PROFILES[profile_name]
-    if profile_name == "neato_d3_liion_degraded" and not _is_default_battery_range(eff_empty, eff_full):
-        return None
+    if profile_name == "neato_d3_liion_degraded":
+        return base if _is_default_battery_range(eff_empty, eff_full) else None
     return _rescale_curve(base, eff_empty, eff_full)
 
 

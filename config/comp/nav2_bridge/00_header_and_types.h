@@ -381,13 +381,13 @@ inline int pillar_blind_hi[2] = {258, 302};
 inline float cliff_thresh_mm = 80.0f;
 inline uint32_t cliff_cooldown_ms = 0;
 static constexpr int LDS_TAP_BAUD = 115200;
+static constexpr int LDS_TAP_PORT_NONE = -1;
 #if NAV2_LDS_TAP_RX_PIN >= 0
 inline uart_port_t lds_tap_port = UART_NUM_MAX;
+inline bool lds_tap_port_open() { return lds_tap_port != UART_NUM_MAX; }
 #else
-#ifndef UART_NUM_MAX
-#define UART_NUM_MAX (-1)
-#endif
-inline int lds_tap_port = UART_NUM_MAX;
+inline int lds_tap_port = LDS_TAP_PORT_NONE;
+inline bool lds_tap_port_open() { return false; }
 #endif
 inline bool lds_tap_init_tried = false;
 inline int lds_tap_init_err = 0;

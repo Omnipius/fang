@@ -91,8 +91,8 @@ class _CliffDriver(FrameEventsMixin):
         self.last_error = ""
         self.cliff_seen = False
 
-    def _append_hazard_pts(self, pts):
-        self.events.append(pts)
+    def _append_hazard_pts(self, now_h: float, pts: list):
+        self.events.append((now_h, pts))
 
     def _stamp_confirmed_obstacle_to_live_env(self, pts):
         self.stamped.append(pts)

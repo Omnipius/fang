@@ -178,10 +178,18 @@ def _parse_charger_kv(text: str) -> dict:
     return kv
 
 
+def _first_nonempty(*vals) -> str:
+    for v in vals:
+        s = str(v or "").strip()
+        if s:
+            return s
+    return ""
+
+
 def _robot_host_port(mgr) -> tuple:
     import os
-    host = str(getattr(mgr, "robot_host", "") or os.environ.get("NEATO_ROBOT_HOST") or "").strip()
-    raw_port = getattr(mgr, "robot_port", None) or os.environ.get("NEATO_ROBOT_PORT") or 9100
+    host = _first_nonempty(getattr(mgr, "robot_host", ""), os.environ.get("NEATO_HOST"), os.environ.get("NEATO_ROBOT_HOST"))
+    raw_port = _first_nonempty(getattr(mgr, "robot_port", None), os.environ.get("NEATO_PORT"), os.environ.get("NEATO_ROBOT_PORT"), "9100")
     return host, int(raw_port)
 
 

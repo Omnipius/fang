@@ -11,9 +11,10 @@ import time
 
 from ha_supervisor import supervisor_request
 from kinematics_calibrator_helpers import (
-    apply_env_kinematics_defaults, coerce_value, drain_socket_once, format_geom2_fields,
-    lds_tuple_valid, mirror_json_atomic, parse_kv_entry, read_wall_sensor_sample,
-    recv_chunk_into, resolved_kin_paths, safe_send_close_cmd, try_connect_once, try_load_json_file,
+    apply_env_kinematics_defaults, coerce_value, drain_socket_once, esphome_http_switch,
+    format_geom2_fields, lds_tuple_valid, mirror_json_atomic, parse_kv_entry,
+    read_wall_sensor_sample, recv_chunk_into, resolved_kin_paths, safe_send_close_cmd,
+    try_connect_once, try_load_json_file,
 )
 from spin_solver import (
     _best_fit_transform_2d,
@@ -29,27 +30,12 @@ from spin_solver import (
 )
 
 __all__ = [
-    "KINEMATICS_PATH",
-    "MIRROR_KINEMATICS_PATH",
-    "DEFAULT_KINEMATICS",
-    "SENSOR_FLAGS",
-    "load_kinematics",
-    "save_kinematics",
-    "reset_kinematics",
-    "format_geom_command",
-    "format_geom2_command",
-    "format_cpp_snippet",
-    "analyze_right_wall",
-    "analyze_front_wall",
-    "analyze_rear_wall",
-    "solve_spin_kinematics",
-    "KinematicsCalibrator",
-    "_scan_to_xy",
-    "_rot2d",
-    "_best_fit_transform_2d",
-    "_icp_2d",
-    "_estimate_normals_per_scan",
-    "_icp_point_to_line_2d",
+    "KINEMATICS_PATH", "MIRROR_KINEMATICS_PATH", "DEFAULT_KINEMATICS", "SENSOR_FLAGS",
+    "load_kinematics", "save_kinematics", "reset_kinematics",
+    "format_geom_command", "format_geom2_command", "format_cpp_snippet",
+    "analyze_right_wall", "analyze_front_wall", "analyze_rear_wall", "solve_spin_kinematics",
+    "KinematicsCalibrator", "_scan_to_xy", "_rot2d", "_best_fit_transform_2d",
+    "_icp_2d", "_estimate_normals_per_scan", "_icp_point_to_line_2d",
 ]
 
 KINEMATICS_PATH = "/data/kinematics.json"
@@ -109,10 +95,9 @@ def _sync_round_dims(out: dict) -> dict:
 
 def _normalize_kinematics(raw: dict | None) -> dict:
     out = dict(DEFAULT_KINEMATICS)
-    if not isinstance(raw, dict):
-        return out
-    for k, default_val in DEFAULT_KINEMATICS.items():
-        _apply_norm_field(out, raw, k, default_val)
+    if isinstance(raw, dict):
+        for k, default_val in DEFAULT_KINEMATICS.items():
+            _apply_norm_field(out, raw, k, default_val)
     return _sync_round_dims(out)
 
 
@@ -233,9 +218,10 @@ class KinematicsCalibrator:
             self.logger.info(f"[calibrator] {msg}")
 
     def _ha_switch(self, action: str):
-        if not self.bridge_switch_entity or not self.sup_token:
+        if self.bridge_switch_entity and self.sup_token:
+            supervisor_request("POST", f"/core/api/services/switch/{action}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
             return
-        supervisor_request("POST", f"/core/api/services/switch/{action}", self.sup_token, {"entity_id": self.bridge_switch_entity}, timeout=8.0)
+        esphome_http_switch(self.robot_host, action)
 
     def _parse_kv_fn(self, text: str) -> dict:
         return _parse_kv(text)
@@ -303,7 +289,8 @@ class KinematicsCalibrator:
 
     def _close_raw(self, sock, buf, with_lds: bool = True, with_motors: bool = False):
         if sock is not None:
-            self._send_close_cmds(sock, buf, self._close_raw_cmds(with_lds, with_motors))
+            gen = int(getattr(self, "bridge_gen", 3) or 3)
+            self._send_close_cmds(sock, buf, self._close_raw_cmds(with_lds, with_motors, bridge_gen=gen))
         try: self._ha_switch("turn_off")
         except Exception: pass
 

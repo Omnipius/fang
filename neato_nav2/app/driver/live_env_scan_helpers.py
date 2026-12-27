@@ -43,6 +43,17 @@ def ir_bias_significant(ir_mm: float, lds_mm: float) -> bool:
     return 0.0 < ir_mm < 150.0 and lds_mm >= 0.0 and abs(ir_mm - lds_mm) >= 18.0
 
 
+def ir_wall_xy_for_kin(kin, rx: float, ry: float, rth: float):
+    import math
+    d = kin if isinstance(kin, dict) else {}
+    ws = str(d.get("wall_sensor", "right")).strip().lower()
+    if ws == "none":
+        return None
+    hw = float(d.get("d_half_w", 0.168))
+    sign = 1.0 if ws == "left" else -1.0
+    return float(rx) - sign * hw * math.sin(rth), float(ry) + sign * hw * math.cos(rth)
+
+
 def tilt_dropped_270(tilt_dropped) -> bool:
     return bool(tilt_dropped and len(tilt_dropped) > 270 and tilt_dropped[270])
 

@@ -32,6 +32,7 @@ from planner.grid_routing import (  # noqa: F401
     _wrap_angle,
     d_shape_min_clearance_m,
     has_right_wall_on_map,
+    has_wall_on_map,
 )
 from planner.plan_builder import plan_coverage as _plan_coverage_impl
 from planner.pocket_planner import (  # noqa: F401

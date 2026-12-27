@@ -149,4 +149,8 @@ def maybe_apply_furniture_layers(raw_arr, nav_out, lid_out, ir_arr, islands, res
 
 
 def ha_aux_path_if_default(maps_dir: str) -> str:
-    return os.path.join("/homeassistant/neato_nav2", "map_aux.npz") if os.path.abspath(maps_dir) == "/data/maps" else ""
+    from web.paths import active_paths, ha_floor_mirror_dir
+    ha_dir = ha_floor_mirror_dir()
+    if not ha_dir:
+        return ""
+    return os.path.join(ha_dir, "map_aux.npz") if os.path.abspath(maps_dir) == os.path.abspath(active_paths()["maps_dir"]) else ""

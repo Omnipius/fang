@@ -19,7 +19,7 @@ inline void init_lds_tap_uart() {
 
 #if NAV2_LDS_TAP_RX_PIN < 0
   lds_tap_init_err = 0;
-  lds_tap_port = UART_NUM_MAX;
+  lds_tap_port = LDS_TAP_PORT_NONE;
   ESP_LOGI(TAG, "LDS tap disabled at compile time (NAV2_LDS_TAP_RX_PIN=%d); using CLI GetLDSScan", NAV2_LDS_TAP_RX_PIN);
   return;
 #else

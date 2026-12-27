@@ -13,6 +13,10 @@ from nav2_msgs.action import NavigateToPose
 from rclpy.action import CancelResponse, GoalResponse
 from std_msgs.msg import String
 
+from driver.follow_path_helpers import (
+    apply_follow_path_goal, apply_follow_path_result,
+    build_follow_path_msg, cancel_follow_path_handle,
+)
 from driver.geom_utils import quat_to_yaw, wrap_angle
 
 
@@ -203,7 +207,7 @@ class PathFollowerMixin:
         return None, False
 
     def _abort_unrecoverable_drift(self, ps: dict):
-        self._send_line("#STOP_WHEELS")
+        self._stop_motion_for_cancel()
         self.last_error = "Localization drift unrecoverable"
         self.get_logger().warning(f"[LOC_DRIFT_ABORT] Unrecoverable drift (streak={int(getattr(self, '_high_err_streak', 0))}, err={float(getattr(self, '_last_chamfer_err', 0.0)):.3f}m, pauses={ps['drift_fixes']}) -> aborting safely")
         return GoalStatus.STATUS_ABORTED, True
@@ -229,7 +233,7 @@ class PathFollowerMixin:
         return self._early_dist_match(min_d, dist_goal, ps["mid_goal"])
 
     def _finish_early_arrive(self, ps: dict, dist_goal: float):
-        self._send_line("#STOP_WHEELS")
+        self._stop_motion_for_cancel()
         self.get_logger().info(f"[PATH_EARLY_ARRIVE] Accepting ({ps['x']:.2f},{ps['y']:.2f}) at d={dist_goal:.3f}m (min={ps['min_dist_goal']:.3f}m, mid={ps['mid_goal']})")
         return GoalStatus.STATUS_SUCCEEDED, True
 
@@ -308,26 +312,15 @@ class PathFollowerMixin:
             return st
         self.last_error = f"Timed out ({ps['eff_timeout']:.0f}s) navigating to ({ps['x']:.2f}, {ps['y']:.2f})"
         self.get_logger().warning(self.last_error)
-        self._send_line("#STOP_WHEELS")
+        self._stop_motion_for_cancel()
         return GoalStatus.STATUS_ABORTED
 
     def _clear_goal_events(self, evs):
         for ev in evs:
             ev.clear()
 
-    def _build_follow_path_msg(self, pts: list, yaw: float, has_yaw: bool):
-        from nav_msgs.msg import Path
-        path_msg = Path()
-        path_msg.header.frame_id = "map"
-        last_i = len(pts) - 1
-        for i, pt in enumerate(pts):
-            ps = PoseStamped()
-            ps.header.frame_id = "map"
-            ps.pose.position.x, ps.pose.position.y = float(pt[0]), float(pt[1])
-            if has_yaw and i == last_i:
-                ps.pose.orientation.z, ps.pose.orientation.w = math.sin(yaw * 0.5), math.cos(yaw * 0.5)
-            path_msg.poses.append(ps)
-        return path_msg
+    def _on_follow_path_result(self, gen: int, fut):
+        apply_follow_path_result(self, gen, fut, GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED)
 
     def _send_follow_path(self, pts: list, yaw: float, has_yaw: bool):
         cli = getattr(self, "follow_path_client", None)
@@ -335,9 +328,13 @@ class PathFollowerMixin:
             return
         from nav2_msgs.action import FollowPath
         goal = FollowPath.Goal()
-        goal.path = self._build_follow_path_msg(pts, yaw, has_yaw)
+        goal.path = build_follow_path_msg(PoseStamped, pts, yaw, has_yaw)
+        self._fp_gen = int(getattr(self, "_fp_gen", 0)) + 1
+        gen = self._fp_gen
         self.active_nav_path = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts]
-        cli.send_goal_async(goal)
+        gfut = cli.send_goal_async(goal)
+        if hasattr(gfut, "add_done_callback"):
+            gfut.add_done_callback(lambda f, g=gen: apply_follow_path_goal(self, g, f, self._on_follow_path_result))
 
     def _send_goal_path(self, pts: list, yaw: float, has_yaw: bool, mid_goal: bool):
         be = getattr(self, "backend", None)
@@ -445,6 +442,7 @@ class PathFollowerMixin:
     def _stop_motion_for_cancel(self):
         be = getattr(self, "backend", None)
         if be is not None and getattr(be, "uses_nav2_controller", False):
+            cancel_follow_path_handle(self)
             be.send_velocity(0.0, 0.0)
         elif self.sock and self.auto_mode:
             self._send_line("#STOP_WHEELS")

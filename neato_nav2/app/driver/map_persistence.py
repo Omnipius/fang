@@ -124,16 +124,19 @@ def _atomic_write_json(path: str, payload: dict):
 
 
 def _dock_mirror_needed(cal_path: str) -> bool:
-    from web.paths import active_paths, get_ha_mirror_dir
-    ha_dir = get_ha_mirror_dir()
-    return bool(ha_dir) and os.path.abspath(cal_path) == os.path.abspath(active_paths()["dock_cal_json"]) and os.path.isdir(ha_dir)
+    from web.paths import active_paths, get_ha_mirror_dir, ha_floor_mirror_dir
+    base_ha = get_ha_mirror_dir()
+    ha_dir = ha_floor_mirror_dir()
+    return bool(base_ha and ha_dir) and os.path.abspath(cal_path) == os.path.abspath(active_paths()["dock_cal_json"]) and os.path.isdir(base_ha)
 
 
 def _mirror_dock_cal_to_ha(cal_path: str):
     if not _dock_mirror_needed(cal_path):
         return
-    from web.paths import get_ha_mirror_dir
-    ha_cal = os.path.join(get_ha_mirror_dir(), "dock_calibration.json")
+    from web.paths import ha_floor_mirror_dir
+    ha_dir = ha_floor_mirror_dir()
+    os.makedirs(ha_dir, exist_ok=True)
+    ha_cal = os.path.join(ha_dir, "dock_calibration.json")
     tmp_h = f"{ha_cal}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         shutil.copyfile(cal_path, tmp_h)

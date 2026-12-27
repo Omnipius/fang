@@ -381,13 +381,13 @@ inline int pillar_blind_hi[2] = {258, 302};
 inline float cliff_thresh_mm = 80.0f;
 inline uint32_t cliff_cooldown_ms = 0;
 static constexpr int LDS_TAP_BAUD = 115200;
+static constexpr int LDS_TAP_PORT_NONE = -1;
 #if NAV2_LDS_TAP_RX_PIN >= 0
 inline uart_port_t lds_tap_port = UART_NUM_MAX;
+inline bool lds_tap_port_open() { return lds_tap_port != UART_NUM_MAX; }
 #else
-#ifndef UART_NUM_MAX
-#define UART_NUM_MAX (-1)
-#endif
-inline int lds_tap_port = UART_NUM_MAX;
+inline int lds_tap_port = LDS_TAP_PORT_NONE;
+inline bool lds_tap_port_open() { return false; }
 #endif
 inline bool lds_tap_init_tried = false;
 inline int lds_tap_init_err = 0;
@@ -477,7 +477,7 @@ inline void init_lds_tap_uart() {
 
 #if NAV2_LDS_TAP_RX_PIN < 0
   lds_tap_init_err = 0;
-  lds_tap_port = UART_NUM_MAX;
+  lds_tap_port = LDS_TAP_PORT_NONE;
   ESP_LOGI(TAG, "LDS tap disabled at compile time (NAV2_LDS_TAP_RX_PIN=%d); using CLI GetLDSScan", NAV2_LDS_TAP_RX_PIN);
   return;
 #else
@@ -3165,7 +3165,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (line == "#CAPS") {
     last_motion_ms = esphome::millis();
     char cb[128];
-    int tap_ok = (lds_tap_rx_pin >= 0) ? 1 : 0;
+    int tap_ok = (NAV2_LDS_TAP_RX_PIN >= 0 && lds_tap_rx_pin >= 0) ? 1 : 0;
     snprintf(cb, sizeof(cb),
              "#CAPS gen=%d tap=%d accel=%d analog=%d wall=%d side_brush=%d roam=%d proto=2\x1A",
              bridge_gen, tap_ok, cap_accel ? 1 : 0, cap_analog ? 1 : 0,
@@ -3271,7 +3271,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 2 && memcmp(p, "lx", 2) == 0) laser_x_offset = clampf(v, -0.18f, 0.05f);
       else if (klen == 2 && memcmp(p, "ly", 2) == 0) laser_y_offset = clampf(v, -0.08f, 0.08f);
       else if (klen == 7 && memcmp(p, "lds_lat", 7) == 0) lds_lat_offset_m = clampf(v, -0.08f, 0.08f);
-      else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, 0.0f, 120.0f);
+      else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, -40.0f, 120.0f);
       else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
       else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.15f);
       else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
@@ -3517,6 +3517,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       desired_vac_pct = 0;
       queue_aux("SetMotor VacuumOff");
     } else {
+      if (!cap_side_brush) {
+        emit_frame("#E CAP_DISABLED side_brush\x1A");
+        return;
+      }
       if (pct > 100) pct = 100;
       desired_vac_pct = pct;
       char cmd[48];
@@ -3552,6 +3556,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       desired_side_brush_pct = 0;
       queue_aux("SetMotor SideBrushDisable");
     } else {
+      if (!cap_side_brush) {
+        emit_frame("#E CAP_DISABLED side_brush\x1A");
+        return;
+      }
       if (pct > 100) pct = 100;
       desired_side_brush_pct = pct;
       char cmd[48];
@@ -3592,7 +3600,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     hex_buf[slen * 2] = '\0';
     uint32_t age_ms = lds_tap_rx_bytes ? (esphome::millis() - lds_tap_last_byte_ms) : 0;
-    int port_i = (lds_tap_port == UART_NUM_MAX) ? -1 : (int) lds_tap_port;
+    int port_i = lds_tap_port_open() ? (int) lds_tap_port : -1;
     char msg[280];
     snprintf(msg, sizeof(msg),
              "#E LDS_TAP port=%d err=%d bytes=%lu ok=%lu bad=%lu scans=%lu rpm=%.2f valid=%u age=%lu hex=%s\x1A",
@@ -3809,7 +3817,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   }
 
   bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500);
-  bool tap_grace = (lds_tap_port != UART_NUM_MAX && lds_tap_rx_bytes > 0 &&
+  bool tap_grace = (lds_tap_port_open() && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
 
   bool is_moving = (ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
@@ -3926,7 +3934,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   }
 
   bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500);
-  bool tap_grace = (lds_tap_port != UART_NUM_MAX && lds_tap_rx_bytes > 0 &&
+  bool tap_grace = (lds_tap_port_open() && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
   if (!tap_healthy && !tap_grace && (passive_last_lds_ms == 0 || (now_ms - passive_last_lds_ms >= 900))) {
     passive_last_lds_ms = now_ms;

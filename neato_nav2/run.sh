@@ -20,12 +20,21 @@ mkdir -p "${ACTIVE_MAPS_DIR}" "${ACTIVE_FLOOR_DIR}"
 
 # Allow users to supply a custom floorplan map under the HA mirror directory for the active floor
 if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.yaml" ]; then
+    MIRROR_HASH_FILE="${ACTIVE_MAPS_DIR}/.ha_mirror.sha256"
+    NEW_MIRROR_HASH="$(sha256sum "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MIRROR_DIR}/map.yaml" | sha256sum | awk '{print $1}')"
+    OLD_MIRROR_HASH=""
+    if [ -f "${MIRROR_HASH_FILE}" ]; then
+        OLD_MIRROR_HASH="$(cat "${MIRROR_HASH_FILE}" 2>/dev/null || true)"
+    fi
     HA_MAP_CHANGED=0
-    if ! cmp -s "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.pgm" || ! cmp -s "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml"; then
+    if [ "${NEW_MIRROR_HASH}" != "${OLD_MIRROR_HASH}" ]; then
         HA_MAP_CHANGED=1
     fi
-    cp -f "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.pgm"
-    cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml"
+    if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.pgm" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.yaml" ]; then
+        cp -f "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.pgm"
+        cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml"
+        printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}"
+    fi
     if [ -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ]; then
         cp -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" "${ACTIVE_MAPS_DIR}/map_display.pgm"
     fi

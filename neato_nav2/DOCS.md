@@ -9,7 +9,7 @@ This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the onboard ES
 1. **ESP32 Onboard Bridge (`config/comp/nav2_tcp_bridge.h` + `config/comp/nav2_bridge.yaml`)**
    - Composable ESPHome overlay used by thin wrappers `config/comp/gen3-nav2.yaml` and `config/comp/gen2-nav2.yaml`.
    - Listens on TCP port `9100` when the Home Assistant `Nav2 Bridge` diagnostic switch is enabled.
-   - Optional passive hardware LDS TX tap is opt-in (`lds_tap_pin: "21"` on Seeed XIAO ESP32-C6; default `"-1"` disabled). Never hijacks `UART_NUM_0`.
+   - Optional passive hardware LDS TX tap is opt-in (`#define NAV2_LDS_TAP_RX_PIN 21` on Seeed XIAO ESP32-C6 in a user header included before `comp/nav2_tcp_bridge.h`; default `-1` disabled). Never hijacks `UART_NUM_0`.
    - Probes optional UART commands (`GetAccel`, `GetAnalogSensors`) gracefully — `Unknown Cmd` disables only that capability instead of triggering `UART_DEAD`.
    - Supports `#CAPS` / `#GEOM2` handshake (with automatic fallback to legacy `#GEOM` on older firmware), `#SIDE_BRUSH`, `#CLEAR_ERR`, `#PASSIVE ON` streaming, 15-second deadman watchdog, front bumper arc back-off, wheel-snag / rear-collision clearing, and gentle two-stage wiggle docking.
 
@@ -23,7 +23,7 @@ This add-on pairs Home Assistant OS (`ROS 2 Jazzy` + `Nav2`) with the onboard ES
 
 ### 1. Flash ESPHome with the Nav2 Bridge
 
-Use [`../config/local-nav2.yaml`](../config/local-nav2.yaml) as a template (pick `comp/gen3-nav2.yaml` or experimental `comp/gen2-nav2.yaml`). Set `lds_tap_pin: "21"` only if you have physically wired the LDS TX tap to GPIO21 on a Seeed XIAO ESP32-C6. Set `wifi_roam_enabled: "1"` only if you want proactive AP roaming.
+Use [`../config/local-nav2.yaml`](../config/local-nav2.yaml) as a template (pick `comp/gen3-nav2.yaml` or experimental `comp/gen2-nav2.yaml`). To enable optional compile-time flags under ESP-IDF, include a small user header (e.g. `nav2_local_config.h`) before `comp/nav2_tcp_bridge.h` containing `#define NAV2_LDS_TAP_RX_PIN 21` (only if you have physically wired the LDS TX tap to GPIO21 on a Seeed XIAO ESP32-C6) and/or `#define NAV2_WIFI_ROAM_ENABLED 1` (only if you want proactive AP roaming).
 
 Flash the ESP32 attached to your Neato vacuum, add it to Home Assistant, and note:
 - Its IP address or mDNS hostname (for `robot_host`)
@@ -44,7 +44,7 @@ Companion entities used during auto-recharge (`update_status`, `fuel_percent`, `
 
 ### 4. Calibrate Robot Kinematics
 
-Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step sequence: `right_wall`, `front_wall`, `rear_wall`, `spin`). Click **Save & Apply** to persist `/data/kinematics.json` (mirrored to `/config/neato_nav2/kinematics.json`).
+Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step sequence: `right_wall`, `front_wall`, `rear_wall`, `spin`). Click **Save Calibration** to persist `/data/kinematics.json` (mirrored to `/config/neato_nav2/kinematics.json`).
 
 - `neato_driver.py` sends `#GEOM2` on `proto >= 2` bridges (or legacy `#GEOM` on older firmware) after every `#AUTO ON` handshake — no recompile required.
 - Reference calibrated Botvac D3 defaults: `wheel_base_m = 0.2555 m`, `d_front_x = 0.1525 m`, `d_half_w = 0.1680 m`, `d_rear_r = 0.1836 m`, `laser_x_offset = -0.0929 m`, `wall_sensor_zero_mm = 0.0 mm` (calibrate step 1 for your unit's right-wall IR zero offset).

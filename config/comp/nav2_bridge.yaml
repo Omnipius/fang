@@ -11,9 +11,7 @@
 # remains free if using the optional hardware LDS TX tap.
 
 substitutions:
-  lds_tap_pin: "-1"
   bridge_gen: "3"
-  wifi_roam_enabled: "0"
   nav2_uart_rx_buffer_size: "8192"
 
 esphome:
@@ -23,7 +21,6 @@ esphome:
     priority: 600
     then:
       - lambda: |-
-          nav2_bridge::lds_tap_rx_pin = ${lds_tap_pin};
           nav2_bridge::bridge_gen = ${bridge_gen};
           nav2_bridge::stop_dist_mm = (nav2_bridge::bridge_gen == 2) ? 0 : 1;
   on_loop:

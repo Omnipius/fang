@@ -13,7 +13,7 @@ from PIL import Image
 from driver.live_env_helpers import close_hit_flags, lookup_tilt_meta, project_scan_hits
 from driver.live_env_scan_helpers import (
     build_session_obs_dict, clean_pose_far, clear_leg_mask_on, close_hits_ready,
-    env_reconcile_sig, ir_bias_significant, log_if_committed, mask_diff_changed,
+    env_reconcile_sig, ir_bias_significant, ir_wall_xy_for_kin, log_if_committed, mask_diff_changed,
     maybe_assign_mask, nav2_sync_due, open_floor_free_mask, open_floor_ready,
     passthrough_eligible, pinned_hit_mask, rec_arr_or_base, remove_if_exists_safe,
     right_range_val, scan_has_free_rays, should_skip_commit, stamp_pt_side_effects,
@@ -244,8 +244,9 @@ class LiveEnvScanMixin:
         if getattr(self, "motion_profile", "") != "edge" and not getattr(self, "parallel_slam", False):
             return
         ir_mm, lds_mm = float(getattr(self, "wall_sensor_mm", 255.0)), float(getattr(self, "lds_wall_gap_mm", -1.0))
-        if not tilt_dropped_270(tilt_dropped):
-            self._record_ir_bias_and_forward(smap, ranges, rx, ry, rth, ir_mm, lds_mm, float(rx) + 0.168 * math.sin(rth), float(ry) - 0.168 * math.cos(rth))
+        wxy = None if tilt_dropped_270(tilt_dropped) else ir_wall_xy_for_kin(getattr(self, "kinematics", None), rx, ry, rth)
+        if wxy is not None:
+            self._record_ir_bias_and_forward(smap, ranges, rx, ry, rth, ir_mm, lds_mm, wxy[0], wxy[1])
         self._record_clean_pose(rx, ry)
 
     def _resolve_tilt_clear_rays(self, degs: np.ndarray, rth: float, tilt_dropped, clear_reach):

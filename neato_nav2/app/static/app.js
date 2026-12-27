@@ -82,13 +82,24 @@ function applyTheme(theme) {
   if (theme === 'dark' || theme === 'light') root.setAttribute('data-theme', theme);
   else root.removeAttribute?.('data-theme');
 }
+function syncCanvasDimensions() {
+  if (!meta) return;
+  const mw = meta.width * S, mh = meta.height * S;
+  const nw = viewRotated ? mh : mw, nh = viewRotated ? mw : mh;
+  if (cv.width !== nw || cv.height !== nh) { cv.width = nw; cv.height = nh; }
+  cv.style.aspectRatio = `${nw} / ${nh}`;
+  baseDispW = 0; baseDispH = 0;
+}
 function applyViewRotation() {
   const btn = document.getElementById('btn_rotate_view');
   if (btn) {
     btn.classList?.toggle('active', viewRotated);
     btn.setAttribute?.('aria-pressed', String(viewRotated));
   }
-  if (cv && cv.style) cv.style.transform = viewRotated ? 'rotate(90deg)' : '';
+  if (cv && cv.style) cv.style.transform = '';
+  syncCanvasDimensions();
+  applyZoomLayout();
+  draw();
 }
 function loadUiPrefs() {
   const store = getStorage();
@@ -429,9 +440,7 @@ function uiPrompt(msg, val) { return showUiDialog('Rename', msg, { mode: 'prompt
 async function loadMeta() {
   meta = await apiRequest('api/meta', null, 'GET');
   S = computeScale(meta);
-  cv.width = meta.width * S; cv.height = meta.height * S;
-  cv.style.aspectRatio = `${cv.width} / ${cv.height}`;
-  baseDispW = 0; baseDispH = 0;
+  syncCanvasDimensions();
   setTimeout(applyZoomLayout, 50);
   renderOnboarding();
 }
@@ -581,10 +590,7 @@ function applyPolledMeta(m) {
   if (!metaChanged(m)) return;
   meta = m;
   S = computeScale(meta);
-  const nw = meta.width * S, nh = meta.height * S;
-  if (cv.width !== nw || cv.height !== nh) { cv.width = nw; cv.height = nh; }
-  cv.style.aspectRatio = `${nw} / ${nh}`;
-  baseDispW = 0; baseDispH = 0;
+  syncCanvasDimensions();
   applyZoomLayout();
 }
 async function refreshMappingMap(now) {
@@ -818,14 +824,20 @@ function pointInPoly(x, y, poly) {
   }
   return inside;
 }
+function displayPxToMapPx(dx, dy) {
+  return viewRotated ? [dy, cv.width - dx] : [dx, dy];
+}
 function eventWorldXY(ev) {
   const r = cv.getBoundingClientRect();
-  return canvasToWorld((ev.clientX - r.left) * (cv.width / r.width), (ev.clientY - r.top) * (cv.height / r.height));
+  const [mx, my] = displayPxToMapPx((ev.clientX - r.left) * (cv.width / r.width), (ev.clientY - r.top) * (cv.height / r.height));
+  return canvasToWorld(mx, my);
 }
 function findDraftVertexAt(wx, wy, maxCssPx = 12) {
   if ((mode !== 'draw_ko' && mode !== 'draw_bo') || !polyPts.length) return -1;
   const r = cv.getBoundingClientRect ? cv.getBoundingClientRect() : null;
-  const ratio = (r && r.width > 0 && cv.width > 0) ? (cv.width / r.width) : 1;
+  const denom = viewRotated ? r?.height : r?.width;
+  const mapW = viewRotated ? cv.height : cv.width;
+  const ratio = (denom > 0 && mapW > 0) ? (mapW / denom) : 1;
   const maxPx = maxCssPx * ratio;
   const [cx, cy] = worldToCanvas(wx, wy);
   for (let i = 0; i < polyPts.length; i++) {
@@ -914,6 +926,12 @@ async function previewClean() {
   await withBusy('btn_preview', async () => {
     const res = await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) });
     if (!res || res.success === false) { setFoot(res?.message || 'Route preview failed.'); return; }
+    if (!Array.isArray(res.segments) || !res.segments.length) {
+      preview = null; manualPreview = false; simPath = null; clearPreviewStats();
+      setFoot('No reachable cleaning path found for the selected rooms.');
+      draw();
+      return;
+    }
     preview = res;
     manualPreview = true; simPath = null;
     clearPreviewStats();
@@ -930,8 +948,14 @@ async function simClean() {
   await withBusy('btn_sim', async () => {
     const res = await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) });
     if (!res || res.success === false) { setFoot(res?.message || 'Simulation failed.'); return; }
+    if (!Array.isArray(res.sim_path) || !res.sim_path.length) {
+      preview = null; simPath = null; clearPreviewStats();
+      setFoot('No reachable cleaning path found to simulate.');
+      draw();
+      return;
+    }
     if (res.preview) { preview = res.preview; manualPreview = true; }
-    simPath = res.sim_path || null;
+    simPath = res.sim_path;
     document.getElementById('preview_stats').innerText = formatSimSummary(res.summary || {});
     setFoot('Simulation overlay rendered on map.');
     draw();
@@ -1173,7 +1197,7 @@ function isSegCompleted(seg, m) {
 function drawCrispImage(img) {
   ctx.save();
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(img, 0, 0, cv.width, cv.height);
+  ctx.drawImage(img, 0, 0, meta.width * S, meta.height * S);
   ctx.restore();
 }
 function drawBackgroundLayers(m) {
@@ -1361,6 +1385,7 @@ function draw() {
   if (!meta) return;
   const s = st.status || {}, m = st.mission || {};
   ctx.clearRect(0, 0, cv.width, cv.height);
+  if (viewRotated) { ctx.save(); ctx.translate(cv.width, 0); ctx.rotate(Math.PI / 2); }
   drawBackgroundLayers(m);
   drawZoneOverlays();
   drawRouteLayers(s, m);
@@ -1371,6 +1396,7 @@ function draw() {
   }
   if (meta.dock) drawDockMarker(meta.dock);
   drawRobotHull(s);
+  if (viewRotated) ctx.restore();
 }
 
 function handlePointerDown(ev) {
@@ -1434,6 +1460,9 @@ function handlePointerUp(ev) {
   if (activePointers.size < 2) { pinchStartDist = 0; pinchPrevMid = null; }
   dragVertexIdx = -1;
   panState = null;
+  if (suppressClickOnce && activePointers.size === 0) {
+    setTimeout(() => { suppressClickOnce = false; }, 0);
+  }
 }
 
 function openCalib() {
@@ -1511,6 +1540,7 @@ function renderCalibData(c) {
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
   syncButtonStates();
   setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasDraft);
+  if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; }
   if (c.active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
 }
 async function refreshCalib() {
@@ -1617,7 +1647,12 @@ function bindUiEvents() {
   });
   document.addEventListener?.('keydown', handleKeydown);
 }
+function isInteractiveTarget(target) {
+  const tag = String(target?.tagName || '').toUpperCase();
+  return tag === 'BUTTON' || tag === 'SUMMARY' || tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'A';
+}
 function handleKeydown(ev) {
+  if (calibModalVisible() || document.getElementById('ui_dialog')?.open) return;
   if (ev.key === 'Escape') {
     closeMenus();
     if (mode !== 'select' && mode !== 'nav') setMode('select');
@@ -1626,7 +1661,7 @@ function handleKeydown(ev) {
   if (mode !== 'draw_ko' && mode !== 'draw_bo') return;
   if ((ev.ctrlKey || ev.metaKey) && String(ev.key).toLowerCase() === 'z' && polyPts.length > 0) {
     ev.preventDefault?.(); polyPts.pop(); syncDrawButtons(); draw();
-  } else if (ev.key === 'Enter' && polyPts.length >= 3 && ev.target?.id !== 'draw_name') {
+  } else if (ev.key === 'Enter' && polyPts.length >= 3 && !isInteractiveTarget(ev.target)) {
     ev.preventDefault?.(); void finishPoly();
   }
 }

@@ -26,9 +26,9 @@ def _has_map_dims(smap: dict) -> bool:
     return all(k in smap for k in ("w", "h", "res"))
 
 
-def _ray_xy_if_valid(ranges: list, deg: int, tx_s: float, ty_s: float, ath: float):
+def _ray_xy_if_valid(ranges: list, deg: int, tx_s: float, ty_s: float, ath: float, lo: float = 0.16, hi: float = 5.05):
     r = ranges[deg]
-    if not (0.16 <= r <= 5.05):
+    if not (lo <= r <= hi):
         return None
     ang = ath + math.radians(deg)
     return [round(tx_s + r * math.cos(ang), 3), round(ty_s + r * math.sin(ang), 3)]
