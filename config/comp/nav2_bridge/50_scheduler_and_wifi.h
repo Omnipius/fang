@@ -216,7 +216,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       get_map_pose(mx, my, mth);
       d_goal_cur = hypotf(path[path_len - 1].x - mx, path[path_len - 1].y - my);
       bool actively_turning = rotating_in_place || (fabsf(w_cmd) > 0.10f) || (fabsf(vth) > 0.14f);
-      bool near_stop = (d_goal_cur < 0.35f) || (last_lds_ms > 0 && (now_ms - last_lds_ms < 4000) && lds_front_m < (t_front + 0.235f));
+      bool near_stop = (d_goal_cur < 0.35f) || (last_lds_ms > 0 && (now_ms - last_lds_ms < 4000) && lds_front_m < (t_front + 0.235f) && v_cmd <= 0.02f);
       bool starve_override = (last_lds_ms > 0 && (now_ms - last_lds_ms >= 4500) && !rotating_in_place && d_goal_cur > 0.25f);
       if (near_stop || (actively_turning && !starve_override)) {
         suppress_lds = true;

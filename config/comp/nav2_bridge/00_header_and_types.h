@@ -418,6 +418,9 @@ inline uint32_t lds_tap_scans_ok = 0;
 inline uint32_t lds_tap_last_byte_ms = 0;
 inline uint32_t lds_tap_last_scan_ms = 0;
 inline bool lds_tap_active = false;
+static constexpr uint32_t LDS_TAP_FRESH_MS = 1200;
+static constexpr uint32_t LDS_CLI_FRESH_MS = 3000;
+inline uint32_t lds_fresh_window_ms() { return lds_tap_active ? LDS_TAP_FRESH_MS : LDS_CLI_FRESH_MS; }
 inline bool lds_tap_ever_active = false;
 inline bool lds_tap_new_scan_ready = false;
 inline bool lds_tap_mid_captured = false;

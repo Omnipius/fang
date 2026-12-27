@@ -324,14 +324,15 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
             (v_cmd > 0.01f || fabsf(w_cmd) > 0.05f || ctrl_mode == MODE_PATH ||
              (ctrl_mode == MODE_VEL && (vel_target_v > 0.01f || fabsf(vel_target_w) > 0.05f)) ||
              (ctrl_mode == MODE_MOVE && move_dir > 0.0f) || ctrl_mode == MODE_ROTATE)) {
-          uint32_t lds_age_lim = lds_tap_active ? 1200u : 2800u;
-          bool live_rear_tight = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim) &&
-                                  lds_rear_m < (turret_to_rear_m() + 0.10f));
+          uint32_t lds_age_lim = lds_fresh_window_ms();
+          bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
+          bool live_rear_tight = lds_fresh && (lds_rear_m < (turret_to_rear_m() + 0.10f));
+          bool rear_tight = lds_fresh ? live_rear_tight : bumper_rear_tight_latched;
           if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
-            bumper_rear_tight_latched = live_rear_tight;
+            if (lds_fresh) bumper_rear_tight_latched = live_rear_tight;
             // Immediate dead stop + rear-checked switch relief; keep live tap scan warm.
-            if (live_rear_tight) {
+            if (rear_tight) {
               brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
               brake_and_retract(uart, -6, -6, 40);
@@ -343,7 +344,6 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
             }
             emit_bumper_event(bmask);
           } else if (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f) {
-            bool rear_tight = live_rear_tight || bumper_rear_tight_latched;
             if (rear_tight) {
               brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
@@ -827,6 +827,9 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
   }
   if (lds_rot_rpm >= 0.0f && lds_rot_rpm < 1.0f) {
     uint32_t now_ms = esphome::millis();
+    if (lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500)) {
+      return false;
+    }
     for (int i = 0; i < 72; ++i) {
       lds_ring[i] = 9.9f;
       lds_ring_px[i] = 0.0f;
@@ -842,11 +845,19 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
     }
     clear_lds_scan_cache();
     if (auto_mode && (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_VEL ||
-                      ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE)) {
+                      ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE ||
+                      ctrl_mode == MODE_DOCK_BACK)) {
       bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
-      stop_wheels_only(uart);
-      ctrl_mode = MODE_IDLE;
-      if (was_dock_back) emit_frame("#E DOCK_MISS\x1A");
+      bool seated_pwr = (dock_seat_stage == 2 && (ext_pwr == 1 || vext_v >= 10.0f));
+      if (!(was_dock_back && seated_pwr)) {
+        stop_wheels_only(uart);
+        ctrl_mode = MODE_IDLE;
+        if (was_dock_back) {
+          dock_seat_stage = 0;
+          dock_rock_start_ms = 0;
+          emit_frame("#E DOCK_MISS\x1A");
+        }
+      }
     }
     if (last_lds_rearm_ms == 0 || (now_ms - last_lds_rearm_ms >= 3000)) {
       last_lds_rearm_ms = now_ms;
@@ -907,11 +918,19 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
       fast_cycles_since_lds = 0;
       clear_lds_scan_cache();
       if (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_VEL ||
-          ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE) {
+          ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE ||
+          ctrl_mode == MODE_DOCK_BACK) {
         bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
-        stop_wheels_only(uart);
-        ctrl_mode = MODE_IDLE;
-        if (was_dock_back) emit_frame("#E DOCK_MISS\x1A");
+        bool seated_pwr = (dock_seat_stage == 2 && (ext_pwr == 1 || vext_v >= 10.0f));
+        if (!(was_dock_back && seated_pwr)) {
+          stop_wheels_only(uart);
+          ctrl_mode = MODE_IDLE;
+          if (was_dock_back) {
+            dock_seat_stage = 0;
+            dock_rock_start_ms = 0;
+            emit_frame("#E DOCK_MISS\x1A");
+          }
+        }
       }
       if (last_lds_rearm_ms == 0 || (now_ms - last_lds_rearm_ms >= 3000)) {
         last_lds_rearm_ms = now_ms;

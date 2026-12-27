@@ -75,11 +75,20 @@ def _env_float(name: str, default_val: float, lo: float = None, hi: float = None
     return _clamp_val(val, lo, hi) if math.isfinite(val) else default_val
 
 
+def _first_ws_hash(val: str) -> int:
+    i, n = 1, len(val)
+    while i < n:
+        if val[i] == "#" and val[i - 1].isspace():
+            return i
+        i += 1
+    return -1
+
+
 def _unquoted_comment_tail(val: str, had_ws: bool) -> str:
-    idx = val.find("#")
-    if idx == 0 and had_ws:
-        return " " + val
-    return "" if (idx <= 0 or not val[idx - 1].isspace()) else val[len(val[:idx].rstrip()):]
+    if val.startswith("#"):
+        return (" " + val) if had_ws else ""
+    idx = _first_ws_hash(val)
+    return "" if idx < 0 else val[len(val[:idx].rstrip()):]
 
 
 def _scalar_comment_tail(val: str, had_ws: bool = False) -> str:
@@ -228,15 +237,33 @@ def _replace_yaml_fn_line(lines: list, i: int, escaped: str) -> bool:
     return True
 
 
-_QUOTE_OPEN_KEY_RE = re.compile(r"""^\s*(?:"[^"]*"|'[^']*'|[^:#\s]+):\s*(['"])""")
-_QUOTE_OPEN_ITEM_RE = re.compile(r"""^\s*-\s+(['"])""")
+def _strip_seq_markers(s: str) -> str:
+    t = s.lstrip()
+    while t.startswith("- ") or t.startswith("-\t"):
+        t = t[2:].lstrip()
+    return t
+
+
+def _after_quoted_key(s: str) -> str:
+    end = _find_quoted_val_end(s)
+    rest = s[end:] if end >= 0 else ""
+    return rest[1:].lstrip() if rest.startswith(":") else ""
+
+
+def _after_yaml_key(s: str) -> str:
+    if s[:1] in ('"', "'"):
+        return _after_quoted_key(s)
+    idx = s.find(":")
+    return s[idx + 1:].lstrip() if idx >= 0 else ""
+
+
+def _opens_unclosed_q(val: str) -> str:
+    return val[0] if (val[:1] in ('"', "'") and _find_quoted_val_end(val) < 0) else ""
 
 
 def _line_opens_quote(body: str) -> str:
-    m = _QUOTE_OPEN_KEY_RE.match(body) or _QUOTE_OPEN_ITEM_RE.match(body)
-    if not m:
-        return ""
-    return m.group(1) if _find_quoted_val_end(body[m.end() - 1:]) < 0 else ""
+    s = _strip_seq_markers(body)
+    return _opens_unclosed_q(s) or _opens_unclosed_q(_after_yaml_key(s))
 
 
 def _step_open_quote(body: str, open_q: str) -> str:

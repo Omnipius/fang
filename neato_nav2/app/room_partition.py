@@ -90,7 +90,7 @@ def _poly_centroid(poly: list) -> tuple:
     return sum(float(p[0]) for p in poly) / n, sum(float(p[1]) for p in poly) / n
 
 
-_SAFE_ROOM_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_ROOM_ID_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 
 
 def _valid_legacy_room_id(raw_id: str) -> bool:
@@ -100,7 +100,9 @@ def _valid_legacy_room_id(raw_id: str) -> bool:
 def _sanitize_legacy_room_id(raw_id: str, rname: str, slugify_fn) -> str:
     if _valid_legacy_room_id(raw_id):
         return raw_id
-    return slugify_fn(raw_id, "room") if (raw_id not in ("", ".", "..")) else slugify_fn(rname, "room")
+    slug = "" if raw_id in ("", ".", "..") else slugify_fn(raw_id, "")
+    out = slug or slugify_fn(rname, "room")
+    return "room_all" if str(out).lower() == "all" else out
 
 
 def _clean_item_name_id(item: dict, fallback_name: str, slugify_fn) -> tuple:

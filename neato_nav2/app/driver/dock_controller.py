@@ -165,26 +165,32 @@ class DockControllerMixin:
         return bool(rear_vals and min(rear_vals) < rear_thr and fwd_vals and min(fwd_vals) > fwd_thr)
 
     def _fresh_pull_mm(self, req_mm: int) -> int:
-        self._wait_fresh_scan(timeout=2.0)
+        self._wait_fresh_scan(timeout=3.5)
         if not getattr(self, "_last_wait_scan_fresh", True):
             return 0
         return self._cap_pull_forward_mm(req_mm)
 
-    def _rear_tight_after_fresh_scan(self) -> bool:
-        self._wait_fresh_scan(timeout=2.0)
-        return bool(getattr(self, "_last_wait_scan_fresh", True) and self._rear_tight_fwd_open())
+    def _fresh_scan_ready(self) -> bool:
+        self._wait_fresh_scan(timeout=3.5)
+        return bool(not self._dock_aborted() and getattr(self, "_last_wait_scan_fresh", True))
 
-    def _pull_fwd_pre_rotate_ok(self) -> bool:
-        if not self._rear_tight_after_fresh_scan():
-            return True
-        pull_mm = self._cap_pull_forward_mm(220)
-        if pull_mm <= 25:
-            return True
-        self.get_logger().info(f"Dock pre-rotate: rear tight -> pulling forward {pull_mm}mm into open space")
+    def _exec_pull_fwd(self, label: str, pull_mm: int) -> bool:
+        self.get_logger().info(f"{label}: rear tight -> pulling forward {pull_mm}mm into open space")
         if not self._send_wait_dock_step(f"#MOVE {pull_mm} 75", self.move_done_ev, 6.0) or self._dock_aborted():
             return False
         time.sleep(0.2)
         return True
+
+    def _fresh_rear_tight_pull(self, label: str) -> bool:
+        if not self._fresh_scan_ready():
+            return False
+        if not self._rear_tight_fwd_open():
+            return True
+        pull_mm = self._cap_pull_forward_mm(220)
+        return True if pull_mm <= 25 else self._exec_pull_fwd(label, pull_mm)
+
+    def _pull_fwd_pre_rotate_ok(self) -> bool:
+        return self._fresh_rear_tight_pull("Dock pre-rotate")
 
     def _dock_align_staging_yaw(self) -> bool:
         if abs(wrap_angle(self.amcl_pose[2] - self.dock_staging_yaw)) <= 0.15:
@@ -430,22 +436,16 @@ class DockControllerMixin:
         self._escape_open_space(prefer_back=True)
         self._clear_costmaps()
 
-    def _pre_restage_pull_fwd(self) -> None:
-        if not self._rear_tight_after_fresh_scan():
-            return
-        pull_mm = self._cap_pull_forward_mm(220)
-        if pull_mm <= 25:
-            return
-        self.get_logger().info(f"Pre-restage: rear tight -> pulling forward {pull_mm}mm into open space")
-        self._send_wait_dock_step(f"#MOVE {pull_mm} 75", self.move_done_ev, 6.0)
-        time.sleep(0.2)
+    def _pre_restage_pull_fwd(self) -> bool:
+        return self._fresh_rear_tight_pull("Pre-restage")
 
     def _maybe_restage_after_drift(self):
         self._stationary_pose_fix("post_stage", wait_timeout=4.5)
         if not in_staging_pose_err(self, wrap_angle):
             return
         self.get_logger().warning(f"Post-staging Chamfer drift detected (amcl={[round(v, 2) for v in self.amcl_pose]}); re-staging")
-        self._pre_restage_pull_fwd()
+        if not self._pre_restage_pull_fwd():
+            return
         st = self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True)
         if st != GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().warning(f"Dock re-staging returned status={st}: {self.last_error}")

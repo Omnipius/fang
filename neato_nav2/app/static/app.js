@@ -563,7 +563,8 @@ function isCalibBlocked(engaged) {
 function syncFloorDeleteButton() {
   const btn = document.getElementById('btn_floor_del');
   if (!btn) return;
-  const inactiveCount = knownFloors.filter((fl) => fl.id !== activeFloorId).length;
+  const hasActive = knownFloors.some((fl) => fl.id === activeFloorId);
+  const inactiveCount = hasActive ? knownFloors.filter((fl) => fl.id !== activeFloorId).length : 0;
   setBtnDisabled('btn_floor_del', inactiveCount === 0);
   btn.title = inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
 }
@@ -732,11 +733,20 @@ function handleLoadFloorsError(e, quiet = false) {
 function isValidFloorItem(fl) {
   return Boolean(fl && typeof fl === 'object' && !Array.isArray(fl) && typeof fl.id === 'string' && fl.id.trim().length > 0);
 }
+function resolveRawActiveFloor(res) {
+  const raw = res.active_floor !== undefined ? res.active_floor : res.active_floor_id;
+  if (raw === undefined || raw === null || raw === '') return '';
+  return (typeof raw === 'string' && raw.trim().length > 0) ? raw.trim() : null;
+}
 function isValidFloorsPayload(res) {
-  return Boolean(res && typeof res === 'object' && !Array.isArray(res) && Array.isArray(res.floors) && res.floors.every(isValidFloorItem));
+  if (!res || typeof res !== 'object' || Array.isArray(res) || !Array.isArray(res.floors)) return false;
+  if (!res.floors.every(isValidFloorItem)) return false;
+  const active = resolveRawActiveFloor(res);
+  if (active === null) return false;
+  return !active || res.floors.some((fl) => fl.id === active);
 }
 function applyFloorsResponse(sel, res) {
-  const nextActive = String(res.active_floor || res.active_floor_id || '');
+  const nextActive = resolveRawActiveFloor(res) || '';
   const opts = res.floors.map((fl) => makeFloorOption(fl, nextActive));
   knownFloors = res.floors;
   activeFloorId = nextActive;
@@ -1834,11 +1844,26 @@ function makeDividerRow(dv, idx) {
   return d;
 }
 const FALSE_ENABLED_STRS = new Set(['', '0', 'false', 'no', 'off']);
+const NON_FINITE_STR_RE = /^[+-]?(?:inf(?:inity)?|nan)$/;
+const RADIX_BASES = { '0x': 16, '0b': 2, '0o': 8 };
+const RADIX_DIGITS = { 16: /^[0-9a-f]+$/, 2: /^[01]+$/, 8: /^[0-7]+$/ };
+const DEC_NUM_RE = /^[+-]?(?:[\d_]+(?:\.[\d_]*)?|\.[\d_]+)(?:e[+-]?[\d_]+)?$/;
+function parseRadixEnabled(norm) {
+  const stripped = norm.replace(/^[+-]/, '');
+  const base = RADIX_BASES[stripped.slice(0, 2)];
+  if (!base) return null;
+  const body = stripped.slice(2).replace(/_/g, '');
+  if (!body || !RADIX_DIGITS[base].test(body)) return true;
+  return Number.parseInt(body, base) !== 0;
+}
 function isStrEnabled(val) {
   const norm = val.trim().toLowerCase();
-  if (FALSE_ENABLED_STRS.has(norm)) return false;
-  const n = Number(norm);
-  return Number.isNaN(n) ? true : (Number.isFinite(n) && n !== 0);
+  if (FALSE_ENABLED_STRS.has(norm) || NON_FINITE_STR_RE.test(norm)) return false;
+  const rad = parseRadixEnabled(norm);
+  if (rad !== null) return rad;
+  if (!DEC_NUM_RE.test(norm)) return true;
+  const n = Number(norm.replace(/_/g, ''));
+  return Number.isFinite(n) && n !== 0;
 }
 function isObjEnabled(val) {
   return Array.isArray(val) ? val.length > 0 : (typeof val === 'object' ? Object.keys(val).length > 0 : Boolean(val));
@@ -2343,9 +2368,14 @@ function drawActiveDrawing() {
   if (mode === 'draw_divider' && polyPts.length >= 1) drawDividerDraft();
   else if (polyPts.length) drawPolyDraft();
 }
+function parseLiveScanAge(s) {
+  if (s.scan_age_s === undefined || s.scan_age_s === null) return 0;
+  if (typeof s.scan_age_s !== 'number' || !Number.isFinite(s.scan_age_s) || s.scan_age_s < 0) return Infinity;
+  return s.scan_age_s;
+}
 function drawLiveScan(s) {
-  const scanAge = (s.scan_age_s !== undefined && s.scan_age_s !== null) ? Number(s.scan_age_s) : 0;
-  if (!Number.isFinite(scanAge) || scanAge > 3.0) return;
+  const scanAge = parseLiveScanAge(s);
+  if (scanAge > 3.0) return;
   ctx.save();
   ctx.globalAlpha = scanAge > 1.5 ? 0.4 : 1.0;
   ctx.fillStyle = '#38bdf8';
@@ -2357,7 +2387,8 @@ function drawLiveScan(s) {
 }
 function traceRobotOutline(p, botPt, isRound) {
   if (!isRound) { tracePathPts(BOT_HULL_PTS, botPt, true); return; }
-  const rM = Number(meta?.chassis_radius_m || 0.168);
+  const rawR = Number(meta?.chassis_radius_m);
+  const rM = (Number.isFinite(rawR) && rawR > 0) ? rawR : 0.168;
   const [cx, cy] = worldToCanvas(p[0], p[1]);
   const [ex, ey] = botPt([rM, 0]);
   ctx.beginPath(); ctx.arc(cx, cy, Math.max(4, Math.hypot(ex - cx, ey - cy)), 0, Math.PI * 2);
@@ -2753,23 +2784,27 @@ function calibActionBlocked(btnId, onlyWhileActive) {
   if (busyIds.has(btnId)) return true;
   return isCalibActionInFlight() && !onlyWhileActive;
 }
+function finishCalibAction(btn, hadFocus, wasReopened, startEpoch) {
+  calibActionsInFlight = Math.max(0, calibActionsInFlight - 1);
+  if (!calibActionsInFlight) calibReopenedWhileInFlight = false;
+  syncButtonStates();
+  restoreBusyBtnFocus(btn, hadFocus);
+  if (wasReopened && !calibActionsInFlight && calibModalVisible() && startEpoch !== calibModalEpoch) {
+    void refreshCalib(calibPreserveErr ? { preserveStatus: true } : {});
+  }
+}
 async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive = false) {
   if (calibActionBlocked(btnId, onlyWhileActive)) return;
   const btn = document.getElementById(btnId);
   const hadFocus = !!btn && document.activeElement === btn;
-  const myActSeq = ++calibActionSeq;
+  const startEpoch = calibModalEpoch, myActSeq = ++calibActionSeq;
   calibActionsInFlight++;
   clearCalibFlags();
   syncButtonStates();
   try {
     await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive, myActSeq), { skipFocusRestore: true });
   } finally {
-    const wasReopened = calibReopenedWhileInFlight;
-    calibActionsInFlight = Math.max(0, calibActionsInFlight - 1);
-    if (!calibActionsInFlight) calibReopenedWhileInFlight = false;
-    syncButtonStates();
-    restoreBusyBtnFocus(btn, hadFocus);
-    if (wasReopened && !calibActionsInFlight && calibModalVisible()) void refreshCalib();
+    finishCalibAction(btn, hadFocus, calibReopenedWhileInFlight, startEpoch);
   }
 }
 async function runCalibStep(step) {

@@ -31,13 +31,13 @@ class TestWaveAgReviewV30(unittest.TestCase):
         self.assertIn("bumper_rear_tight_latched = false;", _read_fw("10_lds_tap_and_transport.h"))
         t20 = _read_fw("20_uart_and_sensors.h")
         self.assertIn("vel_target_v > 0.01f || fabsf(vel_target_w) > 0.05f", t20)
-        self.assertIn("lds_age_lim = lds_tap_active ? 1200u : 2800u;", t20)
-        self.assertIn("bumper_rear_tight_latched = live_rear_tight;", t20)
+        self.assertIn("lds_age_lim = lds_fresh_window_ms();", t20)
+        self.assertIn("if (lds_fresh) bumper_rear_tight_latched = live_rear_tight;", t20)
         self.assertIn("brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);", t20)
         self.assertIn("last_lds_attempt_ms = now_ms;\n      fast_cycles_since_lds = 0;", t20)
-        self.assertGreaterEqual(t20.count('if (was_dock_back) emit_frame("#E DOCK_MISS\\x1A");'), 2)
+        self.assertGreaterEqual(t20.count('emit_frame("#E DOCK_MISS\\x1A");'), 2)
         t35 = _read_fw("35_motion_control.h")
-        self.assertIn("if (v_t > 0.08f) v_t = 0.08f;", t35)
+        self.assertIn("if (v_t > stale_cap) v_t = stale_cap;", t35)
         self.assertIn("spd = fminf(spd, 0.05f);", t35)
         t50 = _read_fw("50_scheduler_and_wifi.h")
         self.assertIn("? 1800 : ((motion_profile == PROFILE_CLEAN || contact_zone) ? 1700 : 2000)", t50)
@@ -83,7 +83,7 @@ class TestWaveAgReviewV30(unittest.TestCase):
         slug = lambda s, d="room": "".join(ch if ch.isalnum() else "_" for ch in str(s).lower()).strip("_") or d
         self.assertEqual(rp._clean_item_name_id({"id": "Kitchen/Main", "name": "Kitchen"}, "Room", slug)[0], "kitchen_main")
         self.assertEqual(rp._clean_item_name_id({"id": "..", "name": "Den"}, "Room", slug)[0], "den")
-        self.assertEqual(rp._clean_item_name_id({"id": "all", "name": "All"}, "Room", slug)[0], "all")
+        self.assertEqual(rp._clean_item_name_id({"id": "all", "name": "All"}, "Room", slug)[0], "room_all")
         self.assertFalse(bg._zone_matches_pts({"enabled": True, "polygon": [[0, 0], [2, 0], ["bad", 2], [0, 2]]}, [(0.2, 0.2)], 0.08))
         with patch.dict(os.environ, {"NEATO_PORT": "9200"}):
             self.assertEqual(mho._robot_host_port(SimpleNamespace(robot_port=0)), ("", 9200))
@@ -123,15 +123,18 @@ class TestWaveAgReviewV30(unittest.TestCase):
                 self.waits += 1
                 return self.last_ranges
 
+            def _dock_aborted(self):
+                return False
+
             def _send_wait_dock_step(self, cmd, ev, timeout_s):
                 self.cmds.append(cmd)
                 return True
 
         d = _Dock(False)
-        self.assertTrue(d._pull_fwd_pre_rotate_ok())
+        self.assertFalse(d._pull_fwd_pre_rotate_ok())
         self.assertEqual(d.waits, 1)
         self.assertEqual(d.cmds, [])
-        d._pre_restage_pull_fwd()
+        self.assertFalse(d._pre_restage_pull_fwd())
         self.assertEqual(d.waits, 2)
         self.assertEqual(d.cmds, [])
 

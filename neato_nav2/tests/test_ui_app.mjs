@@ -2581,3 +2581,55 @@ test('Wave AG review v30: reopened calib refresh, strict floors validation, isZo
   sandbox.drawRobotHull({ amcl: [0, 0, 0], odom: [1.5, 2.0, 0] });
   assert.ok(vm.runInContext('globalThis.__rx', sandbox) > 10);
 });
+
+test('Wave AH review v31: isStrEnabled Python parity, reopened cancel 409 preserve, active_floor validation, strict scan_age_s, and round hull radius', async () => {
+  let resolveStep, rejectCancel, floorsResp = { floors: [{ id: 'main', name: 'Main' }], active_floor: {} };
+  const ctx = loadAppSandbox(async (url) => {
+    if (url === 'api/calibration/step') return new Promise((r) => { resolveStep = r; });
+    if (url === 'api/calibration/cancel') return new Promise((_r, j) => { rejectCancel = j; });
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => ({ active: false, draft: {}, message: 'Ready' }) };
+    if (url === 'api/floors') return { ok: true, status: 200, json: async () => floorsResp };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. Exact Python parity for special/radix/numeric strings
+  for (const v of ['nan', 'NaN', '-nan', 'inf', '-inf', 'Infinity', '-Infinity', '+Infinity', '0_0', '0x0', '0b0', '0o0', '-0x0']) {
+    assert.equal(sandbox.isZoneEnabled({ enabled: v }), false, `expected false for ${v}`);
+  }
+  for (const v of ['0x1', '0b1', '0o7', '0xnothex', 'yes']) {
+    assert.equal(sandbox.isZoneEnabled({ enabled: v }), true, `expected true for ${v}`);
+  }
+  // 2. Reopened modal + cancelCalib 409 preserves error (not clobbered by stale finally)
+  getEl('calib_modal').open = true;
+  const pStep = sandbox.runCalibStep('spin');
+  sandbox.closeCalib();
+  sandbox.openCalib();
+  const pCancel = sandbox.cancelCalib();
+  resolveStep({ ok: true, status: 200, json: async () => ({ success: true, started: true }) });
+  await pStep;
+  rejectCancel(Object.assign(new Error('Cancel refused'), { status: 409 }));
+  await pCancel;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(getEl('calib_status').innerText, /Cancel refused/);
+  // 3. Malformed / unmatched active_floor rejected and Delete stays disabled
+  vm.runInContext('knownFloors = [{ id: "main", name: "Main" }]; activeFloorId = "main"; floorsLoaded = true;', sandbox);
+  assert.equal(await sandbox.loadFloors({ quiet: true }), false);
+  floorsResp = { floors: [{ id: 'main', name: 'Main' }], active_floor: 'ghost' };
+  assert.equal(await sandbox.loadFloors({ quiet: true }), false);
+  vm.runInContext('knownFloors = [{ id: "main", name: "Main" }, { id: "up", name: "Up" }]; activeFloorId = "ghost";', sandbox);
+  sandbox.syncFloorDeleteButton();
+  assert.equal(getEl('btn_floor_del').disabled, true);
+  // 4. drawLiveScan rejects '', false, [], -1 scan_age_s
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0], chassis_shape: "round", chassis_radius_m: "bad" }; st.scan = [[1, 1]]; globalThis.__rc = 0; ctx.fillRect = () => { globalThis.__rc++; };', sandbox);
+  for (const badAge of ['', false, [], -1]) {
+    sandbox.drawLiveScan({ scan_age_s: badAge });
+  }
+  assert.equal(vm.runInContext('globalThis.__rc', sandbox), 0);
+  // 5. traceRobotOutline guards non-finite and negative chassis_radius_m
+  vm.runInContext('globalThis.__arcR = []; ctx.arc = (_x, _y, r) => { globalThis.__arcR.push(r); };', sandbox);
+  sandbox.traceRobotOutline([0, 0, 0], (p) => [p[0] * 100, p[1] * 100], true);
+  vm.runInContext('meta.chassis_radius_m = -0.5;', sandbox);
+  sandbox.traceRobotOutline([0, 0, 0], (p) => [p[0] * 100, p[1] * 100], true);
+  const radii = Array.from(vm.runInContext('globalThis.__arcR', sandbox));
+  assert.ok(radii.length === 2 && radii.every((r) => Number.isFinite(r) && r > 10));
+});

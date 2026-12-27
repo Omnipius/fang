@@ -71,10 +71,20 @@ def keepout_origin(meta: dict) -> tuple:
 _FALSE_ENABLED_STRS = ("", "0", "false", "no", "off")
 
 
-def _str_is_enabled(val: str) -> bool:
-    norm = val.strip().lower()
-    if norm in _FALSE_ENABLED_STRS:
-        return False
+_RADIX_PREFIXES = {"0x": 16, "0b": 2, "0o": 8}
+
+
+def _parse_radix_enabled(norm: str):
+    base = _RADIX_PREFIXES.get(norm.lstrip("+-")[:2])
+    if base is None:
+        return None
+    try:
+        return bool(int(norm.replace("_", ""), base))
+    except ValueError:
+        return True
+
+
+def _float_str_is_enabled(norm: str) -> bool:
     try:
         fv = float(norm)
     except ValueError:
@@ -82,6 +92,14 @@ def _str_is_enabled(val: str) -> bool:
     except OverflowError:
         return False
     return math.isfinite(fv) and bool(fv)
+
+
+def _str_is_enabled(val: str) -> bool:
+    norm = val.strip().lower()
+    if norm in _FALSE_ENABLED_STRS:
+        return False
+    rad = _parse_radix_enabled(norm)
+    return _float_str_is_enabled(norm) if rad is None else rad
 
 
 def _float_is_enabled(val: float) -> bool:
