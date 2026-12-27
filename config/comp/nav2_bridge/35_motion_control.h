@@ -303,7 +303,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           } else if (path_end_is_mid && d_goal < 0.25f) {
             v_t = fminf(v_t, fmaxf(min_v_goal, 0.34f * d_goal + 0.020f));
           }
-          v_t = clampf(v_t, min_v_goal, prof_max_v);
+          v_t = clampf(v_t, fminf(min_v_goal, prof_max_v), prof_max_v);
           float max_fwd_w = is_clean_mode ? 0.55f : 0.65f;
           float w_nom = v_t * kappa;
           w_t = clampf(w_nom - 0.12f * (vth - w_nom), -max_fwd_w, max_fwd_w);
@@ -486,7 +486,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     w_t_away = clampf(0.55f * w_t_away + 0.45f * w_wall, -0.34f, 0.34f);
                   }
                 }
-                v_t = clampf(v_t, 0.06f, edge_max_lin_vel_cfg);
+                v_t = clampf(v_t, fminf(0.06f, edge_max_lin_vel_cfg), edge_max_lin_vel_cfg);
               } else {
                 prev_edge_gap_m = -1.0f;
                 edge_psi_trim = 0.0f;
@@ -517,7 +517,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 : lds_front_m;
 
             if (eff_front < slow_start) {
-              float cap = clampf(0.06f + 0.65f * (eff_front - front_stop), 0.06f, prof_max_v);
+              float cap = clampf(0.06f + 0.65f * (eff_front - front_stop), fminf(0.06f, prof_max_v), prof_max_v);
               if (v_t > cap) v_t = cap;
             }
             if (clean_prof && eff_front < fmaxf(0.54f, t_front + 0.295f)) {

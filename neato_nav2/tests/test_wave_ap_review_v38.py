@@ -53,11 +53,12 @@ class TestWaveApFirmwareBundle(unittest.TestCase):
         self.assertIn("inline bool chassis_is_rect = false;", bundle)
         self.assertIn("chassis_is_rect = (sh == 2);", bundle)
         self.assertIn("if (chassis_is_rect) {", bundle)
-        self.assertIn("replace_or_queue_aux_side_brush(", bundle)
+        self.assertIn("clear_aux_side_brush_cmds()", bundle)
+        self.assertIn("pending_side_brush_disable", bundle)
         self.assertIn("if (auto_mode || passive_mode)", bundle)
         self.assertIn("} else if (stop_dist_mm <= 0) {", bundle)
-        self.assertIn("has_side_brush_on", bundle)
-        self.assertIn('cmd.find("LWheelDist 0 RWheelDist 0") == std::string::npos', bundle)
+        self.assertIn("has_active_clean_motor_cmd", bundle)
+        self.assertIn("is_nonzero_wheel_cmd(cmd)", bundle)
 
 
 class TestWaveApBackendFixes(unittest.TestCase):

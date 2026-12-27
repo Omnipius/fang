@@ -154,6 +154,7 @@ inline int fast_cycles_since_lds = 0;
 inline int fast_cycles_since_analog = 0;
 inline bool pending_motor_update = false;
 inline bool pending_stop_wheels = false;
+inline bool pending_side_brush_disable = false;
 inline bool in_uart_rx_chain = false;
 inline void run_auto_scheduler(esphome::uart::UARTComponent *uart);
 inline void run_passive_scheduler(esphome::uart::UARTComponent *uart);
@@ -884,18 +885,70 @@ inline bool queue_aux(const std::string &cmd) {
   return true;
 }
 
-inline void replace_or_queue_aux_side_brush(const std::string &cmd) {
+inline void clear_aux_side_brush_cmds() {
+  std::string kept[AUX_CAP];
+  int n = 0;
   int idx = aux_head;
   while (idx != aux_tail) {
-    if (aux_queue[idx].find("SideBrush") != std::string::npos) {
-      aux_queue[idx] = cmd;
-      return;
+    const std::string &c = aux_queue[idx];
+    if (c.find("SideBrush") == std::string::npos) {
+      kept[n++] = c;
     }
     idx = (idx + 1) % AUX_CAP;
   }
-  if (aux_head != aux_tail) {
-    aux_queue[aux_head] = cmd;
+  aux_head = 0;
+  aux_tail = n;
+  for (int i = 0; i < n; ++i) aux_queue[i] = kept[i];
+}
+
+inline bool next_ws_token(const std::string &s, size_t &pos, std::string &tok) {
+  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+  if (pos >= s.size()) return false;
+  size_t start = pos;
+  while (pos < s.size() && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n') ++pos;
+  tok = s.substr(start, pos - start);
+  return true;
+}
+
+inline bool has_any_wheel_cmd(const std::string &cmd) {
+  size_t pos = 0;
+  std::string tok;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (tok == "LWheelDist" || tok == "RWheelDist") return true;
   }
+  return false;
+}
+
+inline bool is_nonzero_wheel_cmd(const std::string &cmd) {
+  size_t pos = 0;
+  std::string tok, val;
+  while (next_ws_token(cmd, pos, tok)) {
+    if ((tok == "LWheelDist" || tok == "RWheelDist") && next_ws_token(cmd, pos, val)) {
+      if (strtol(val.c_str(), nullptr, 10) != 0) return true;
+    }
+  }
+  return false;
+}
+
+inline bool has_active_clean_motor_cmd(const std::string &cmd) {
+  size_t pos = 0;
+  std::string tok, nxt, rpm_val;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (tok == "VacuumOn" || tok == "BrushEnable" || tok == "SideBrushEnable") return true;
+    if (tok == "SideBrushPower" && next_ws_token(cmd, pos, nxt)) {
+      if (strtol(nxt.c_str(), nullptr, 10) != 0) return true;
+    } else if (tok == "Brush" || tok == "SideBrush") {
+      size_t saved = pos;
+      if (next_ws_token(cmd, saved, nxt)) {
+        if (nxt == "RPM" && next_ws_token(cmd, saved, rpm_val)) {
+          if (strtol(rpm_val.c_str(), nullptr, 10) != 0) return true;
+        } else if (strtol(nxt.c_str(), nullptr, 10) != 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 inline void clear_aux() {
@@ -1078,6 +1131,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  pending_side_brush_disable = false;
   wheels_moving = false;
   motors_active = false;
   v_cmd = 0.0f;
@@ -1109,6 +1163,7 @@ inline void reset_auto_state() {
   fast_cycles_since_accel = 0;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  pending_side_brush_disable = false;
   in_uart_rx_chain = false;
   ensure_trig_luts();
   lfront_onset_ms = 0;
@@ -2663,7 +2718,7 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
     float rx = fmaxf(0.080f, d_rear_r + delta);
     float cx = 0.5f * (fx - rx);
     float hx = 0.5f * (fx + rx);
-    float cr = clampf(corner_r, 0.0f, fminf(hx, half_w_eff) * 0.95f);
+    float cr = clampf(corner_r, 0.0f, fminf(hx, half_w_eff) * 0.90f);
     float dx = fabsf(lx - cx) - (hx - cr);
     float dy = fabsf(ly) - (half_w_eff - cr);
     if (dx <= 0.0f && dy <= 0.0f) {
@@ -2731,7 +2786,9 @@ inline float eval_arc_clearance(
   bool full_ring = (fabsf(w) > 0.05f || v < 0.0f);
   float r_min_m = lds_min_mm * 0.001f;
   float r_ring_max = lds_ring_max_m();
-  float body_r = fmaxf(d_rear_r, hypotf(d_front_x, d_half_w));
+  float body_r = chassis_is_rect
+      ? fmaxf(hypotf(d_front_x, d_half_w), hypotf(d_rear_r, d_half_w))
+      : fmaxf(d_rear_r, hypotf(d_front_x, d_half_w));
   float max_reach = fabsf(v) * look_s + fmaxf(0.42f, body_r + 0.15f);
   float max_reach2 = max_reach * max_reach;
   float rev_hw = chassis_is_round
@@ -3067,7 +3124,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
           } else if (path_end_is_mid && d_goal < 0.25f) {
             v_t = fminf(v_t, fmaxf(min_v_goal, 0.34f * d_goal + 0.020f));
           }
-          v_t = clampf(v_t, min_v_goal, prof_max_v);
+          v_t = clampf(v_t, fminf(min_v_goal, prof_max_v), prof_max_v);
           float max_fwd_w = is_clean_mode ? 0.55f : 0.65f;
           float w_nom = v_t * kappa;
           w_t = clampf(w_nom - 0.12f * (vth - w_nom), -max_fwd_w, max_fwd_w);
@@ -3250,7 +3307,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                     w_t_away = clampf(0.55f * w_t_away + 0.45f * w_wall, -0.34f, 0.34f);
                   }
                 }
-                v_t = clampf(v_t, 0.06f, edge_max_lin_vel_cfg);
+                v_t = clampf(v_t, fminf(0.06f, edge_max_lin_vel_cfg), edge_max_lin_vel_cfg);
               } else {
                 prev_edge_gap_m = -1.0f;
                 edge_psi_trim = 0.0f;
@@ -3281,7 +3338,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
                 : lds_front_m;
 
             if (eff_front < slow_start) {
-              float cap = clampf(0.06f + 0.65f * (eff_front - front_stop), 0.06f, prof_max_v);
+              float cap = clampf(0.06f + 0.65f * (eff_front - front_stop), fminf(0.06f, prof_max_v), prof_max_v);
               if (v_t > cap) v_t = cap;
             }
             if (clean_prof && eff_front < fmaxf(0.54f, t_front + 0.295f)) {
@@ -3589,11 +3646,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         if (!sb_en) {
           desired_side_brush_pct = 0;
           side_brush_rearm_cnt = 0;
+          clear_aux_side_brush_cmds();
           if (cap_side_brush && uart) {
             if (auto_mode || passive_mode) {
-              if (!queue_aux("SetMotor SideBrushDisable")) {
-                replace_or_queue_aux_side_brush("SetMotor SideBrushDisable");
-              }
+              pending_side_brush_disable = true;
             } else {
               write_uart_line(uart, "SetMotor SideBrushDisable");
             }
@@ -3998,29 +4054,24 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (line == "TestMode Off") {
     motors_active = false;
     wheels_moving = false;
+    pending_side_brush_disable = false;
     rear_clear_until_ms = 0;
     clear_aux_wheel_cmds();
   } else if (starts_with(line, "SetMotor")) {
-    bool has_wheel_cmd = (line.find("LWheelDist") != std::string::npos) ||
-                         (line.find("RWheelDist") != std::string::npos);
+    bool has_wheel_cmd = has_any_wheel_cmd(line);
+    bool wheel_nz = is_nonzero_wheel_cmd(line);
     if (has_wheel_cmd) {
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
     }
-    bool has_main_brush_on = (line.find(" Brush ") != std::string::npos ||
-                              line.find(" BrushEnable") != std::string::npos) &&
-                             (line.find(" BrushDisable") == std::string::npos);
-    bool has_side_brush_on = (line.find(" SideBrush ") != std::string::npos ||
-                              line.find(" SideBrushEnable") != std::string::npos) &&
-                             (line.find(" SideBrushDisable") == std::string::npos);
-    bool has_any_clean_on = (line.find("VacuumOn") != std::string::npos) ||
-                            has_main_brush_on || has_side_brush_on;
-    bool is_wheel_stop = (line.find("LWheelDist 0 RWheelDist 0") != std::string::npos) &&
-                         !has_any_clean_on;
-    bool activates = has_wheel_cmd || has_any_clean_on;
+    bool has_any_clean_on = has_active_clean_motor_cmd(line);
+    bool is_wheel_stop = has_wheel_cmd && !wheel_nz && !has_any_clean_on;
+    bool activates = wheel_nz || has_any_clean_on;
     if (is_wheel_stop) {
-      motors_active = false;
       wheels_moving = false;
+      if (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0) {
+        motors_active = false;
+      }
     } else if (activates) {
       motors_active = true;
       last_motion_ms = esphome::millis();
@@ -4149,12 +4200,18 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
+  if (pending_side_brush_disable) {
+    pending_side_brush_disable = false;
+    write_uart_line(uart, "SetMotor SideBrushDisable");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+
   if (aux_head != aux_tail) {
     std::string cmd = aux_queue[aux_head];
     aux_head = (aux_head + 1) % AUX_CAP;
-    if (starts_with(cmd, "SetMotor") &&
-        (cmd.find("LWheelDist") != std::string::npos || cmd.find("RWheelDist") != std::string::npos) &&
-        cmd.find("LWheelDist 0 RWheelDist 0") == std::string::npos) {
+    if (starts_with(cmd, "SetMotor") && is_nonzero_wheel_cmd(cmd)) {
       wheels_moving = true;
       motors_active = true;
       last_motion_ms = now_ms;
@@ -4228,6 +4285,14 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       queue_aux(scmd);
       return;
     }
+  }
+
+  if (pending_side_brush_disable) {
+    pending_side_brush_disable = false;
+    write_uart_line(uart, "SetMotor SideBrushDisable");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
   }
 
   bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_good_scan_ms < 1500);
@@ -4345,14 +4410,20 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   if (aux_head != aux_tail) {
     std::string cmd = aux_queue[aux_head];
     aux_head = (aux_head + 1) % AUX_CAP;
-    if (starts_with(cmd, "SetMotor") &&
-        (cmd.find("LWheelDist") != std::string::npos || cmd.find("RWheelDist") != std::string::npos) &&
-        cmd.find("LWheelDist 0 RWheelDist 0") == std::string::npos) {
+    if (starts_with(cmd, "SetMotor") && is_nonzero_wheel_cmd(cmd)) {
       wheels_moving = true;
       motors_active = true;
       last_motion_ms = now_ms;
     }
     write_uart_line(uart, cmd);
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+
+  if (pending_side_brush_disable) {
+    pending_side_brush_disable = false;
+    write_uart_line(uart, "SetMotor SideBrushDisable");
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;
     return;

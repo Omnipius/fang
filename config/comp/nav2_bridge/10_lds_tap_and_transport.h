@@ -389,18 +389,70 @@ inline bool queue_aux(const std::string &cmd) {
   return true;
 }
 
-inline void replace_or_queue_aux_side_brush(const std::string &cmd) {
+inline void clear_aux_side_brush_cmds() {
+  std::string kept[AUX_CAP];
+  int n = 0;
   int idx = aux_head;
   while (idx != aux_tail) {
-    if (aux_queue[idx].find("SideBrush") != std::string::npos) {
-      aux_queue[idx] = cmd;
-      return;
+    const std::string &c = aux_queue[idx];
+    if (c.find("SideBrush") == std::string::npos) {
+      kept[n++] = c;
     }
     idx = (idx + 1) % AUX_CAP;
   }
-  if (aux_head != aux_tail) {
-    aux_queue[aux_head] = cmd;
+  aux_head = 0;
+  aux_tail = n;
+  for (int i = 0; i < n; ++i) aux_queue[i] = kept[i];
+}
+
+inline bool next_ws_token(const std::string &s, size_t &pos, std::string &tok) {
+  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+  if (pos >= s.size()) return false;
+  size_t start = pos;
+  while (pos < s.size() && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n') ++pos;
+  tok = s.substr(start, pos - start);
+  return true;
+}
+
+inline bool has_any_wheel_cmd(const std::string &cmd) {
+  size_t pos = 0;
+  std::string tok;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (tok == "LWheelDist" || tok == "RWheelDist") return true;
   }
+  return false;
+}
+
+inline bool is_nonzero_wheel_cmd(const std::string &cmd) {
+  size_t pos = 0;
+  std::string tok, val;
+  while (next_ws_token(cmd, pos, tok)) {
+    if ((tok == "LWheelDist" || tok == "RWheelDist") && next_ws_token(cmd, pos, val)) {
+      if (strtol(val.c_str(), nullptr, 10) != 0) return true;
+    }
+  }
+  return false;
+}
+
+inline bool has_active_clean_motor_cmd(const std::string &cmd) {
+  size_t pos = 0;
+  std::string tok, nxt, rpm_val;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (tok == "VacuumOn" || tok == "BrushEnable" || tok == "SideBrushEnable") return true;
+    if (tok == "SideBrushPower" && next_ws_token(cmd, pos, nxt)) {
+      if (strtol(nxt.c_str(), nullptr, 10) != 0) return true;
+    } else if (tok == "Brush" || tok == "SideBrush") {
+      size_t saved = pos;
+      if (next_ws_token(cmd, saved, nxt)) {
+        if (nxt == "RPM" && next_ws_token(cmd, saved, rpm_val)) {
+          if (strtol(rpm_val.c_str(), nullptr, 10) != 0) return true;
+        } else if (strtol(nxt.c_str(), nullptr, 10) != 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 inline void clear_aux() {
@@ -583,6 +635,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  pending_side_brush_disable = false;
   wheels_moving = false;
   motors_active = false;
   v_cmd = 0.0f;
@@ -614,6 +667,7 @@ inline void reset_auto_state() {
   fast_cycles_since_accel = 0;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  pending_side_brush_disable = false;
   in_uart_rx_chain = false;
   ensure_trig_luts();
   lfront_onset_ms = 0;

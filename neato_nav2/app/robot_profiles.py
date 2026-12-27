@@ -73,17 +73,17 @@ VACUUM_MODEL_PRESETS = {
     },
     "generic_round": {
         "id": "generic_round", "label": "Generic Round LiDAR Vacuum", "chassis_shape": "round",
-        "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "round", "wall_sensor": "none", "chassis_radius_m": 0.1750, "d_front_x": 0.1750, "d_half_w": 0.1750, "d_rear_r": 0.1750, "corner_r": 0.0, "wheel_base_m": 0.2350, "laser_x_offset": 0.0, "laser_y_offset": 0.0, "brush_width_m": 0.170, "brush_offset_x_m": 0.020},
+        "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "round", "wall_sensor": "none", "chassis_radius_m": 0.1750, "d_front_x": 0.1750, "d_half_w": 0.1750, "d_rear_r": 0.1750, "corner_r": 0.0, "wheel_base_m": 0.2350, "laser_x_offset": 0.0, "laser_y_offset": 0.0, "brush_width_m": 0.170, "brush_offset_x_m": 0.020, "blind_sectors_deg": []},
         "tuning": {**_BASE_TUNING, "lane_spacing_m": 0.14, "side_brush_enabled": True},
     },
     "generic_rect": {
         "id": "generic_rect", "label": "Square / Rectangular Vacuum", "chassis_shape": "rect",
-        "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "rect", "wall_sensor": "right", "d_front_x": 0.1650, "d_half_w": 0.1650, "d_rear_r": 0.1650, "corner_r": 0.025, "wheel_base_m": 0.2500, "laser_x_offset": -0.0600, "laser_y_offset": 0.0, "brush_width_m": 0.260, "brush_offset_x_m": 0.090},
+        "kinematics": {**DEFAULT_KINEMATICS, "chassis_shape": "rect", "wall_sensor": "right", "d_front_x": 0.1650, "d_half_w": 0.1650, "d_rear_r": 0.1650, "corner_r": 0.025, "wheel_base_m": 0.2500, "laser_x_offset": -0.0600, "laser_y_offset": 0.0, "brush_width_m": 0.260, "brush_offset_x_m": 0.090, "blind_sectors_deg": []},
         "tuning": {**_BASE_TUNING, "lane_spacing_m": 0.18, "side_brush_enabled": True},
     },
     "custom": {
         "id": "custom", "label": "Custom / Manual", "chassis_shape": "d_shape",
-        "kinematics": dict(DEFAULT_KINEMATICS),
+        "kinematics": {**DEFAULT_KINEMATICS, "blind_sectors_deg": []},
         "tuning": dict(_BASE_TUNING),
     },
 }
@@ -432,15 +432,29 @@ def sync_active_robot_kinematics(saved_kin: dict, model: str = None, data_dir: s
         return copy.deepcopy(r)
 
 
-def _save_and_sync_locked(p: str, data: dict, kin: dict, model: str = None) -> dict:
+def _save_and_sync_locked(p: str, data: dict, kin: dict, model: str = None, tuning: dict = None) -> dict:
     saved = save_kinematics(kin)
     r = _active_robot_entry(data)
     r["kinematics"] = copy.deepcopy(saved)
     if model and model in VACUUM_MODEL_PRESETS:
         r["model"] = model
+    if isinstance(tuning, dict):
+        r["tuning"] = copy.deepcopy(tuning)
     r["updated_at"] = _utc_now()
     _atomic_write(p, data)
     return saved
+
+
+def robot_exists(robot_id: str, data_dir: str = None) -> bool:
+    with _ROBOTS_LOCK:
+        _, data = _load_or_seed_locked(data_dir)
+        return _find_robot(data, robot_id) is not None
+
+
+def is_active_robot_id(robot_id: str, data_dir: str = None) -> bool:
+    with _ROBOTS_LOCK:
+        _, data = _load_or_seed_locked(data_dir)
+        return _active_robot_entry(data).get("id") == robot_id
 
 
 def apply_manual_kinematics(updates: dict, data_dir: str = None) -> dict:
@@ -455,14 +469,14 @@ def apply_manual_kinematics(updates: dict, data_dir: str = None) -> dict:
 
 
 def apply_preset_kinematics(model: str, data_dir: str = None) -> tuple[str, dict]:
-    """Load a supported vacuum model preset into kinematics.json and active robot profile."""
+    """Load a supported vacuum model preset (kinematics + tuning) into kinematics.json and active robot."""
     mid = _normalize_model_id(model)
     preset = get_model_preset(mid)
     with _ROBOTS_LOCK:
         p, data = _load_or_seed_locked(data_dir)
         kin = dict(preset["kinematics"])
         kin["calibrated_at"] = _utc_now()
-        saved = _save_and_sync_locked(p, data, kin, model=mid)
+        saved = _save_and_sync_locked(p, data, kin, model=mid, tuning=preset["tuning"])
         return mid, saved
 
 

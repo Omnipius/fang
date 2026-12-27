@@ -18,9 +18,16 @@ let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSe
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
 let knownFloors = [], activeFloorId = '', pollEpoch = 0, floorReloadDirty = false;
 let planOverlaySeq = 0, activeMissionStatsShown = false, cleanDispatchEpoch = 0, pollPending = false;
-let planAbortCtrl = null, activePlanReq = null, planBusyKind = '', planElapsedTimer = null, dialogColorDirty = false;
+let activePlanReq = null, planBusyKind = '', planElapsedTimer = null, dialogColorDirty = false;
 let poseDraft = null, robotEditId = '', robotsData = { active_robot: '', robots: [], models: [], tuning_schema: [] };
-let calibManualDirty = false, tuningModelDefaults = {};
+let calibManualDirty = false, tuningModelDefaults = {}, poseCommitSeq = 0;
+let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
+const MANUAL_KIN_LABELS = {
+  wheel_base_m: 'Wheelbase (m)', chassis_radius_m: 'Radius (m)', d_front_x: 'Front Extent (m)',
+  d_half_w: 'Half Width (m)', d_rear_r: 'Rear Extent (m)', corner_r: 'Corner Radius (m)',
+  laser_x_offset: 'LiDAR X Offset (m)', laser_y_offset: 'LiDAR Y Offset (m)',
+  brush_width_m: 'Brush Width (m)', brush_offset_x_m: 'Brush X Offset (m)', wall_sensor_zero_mm: 'Wall Sensor Zero (mm)',
+};
 const MENU_IDS = ['menu_mapping', 'menu_robot', 'menu_settings'];
 const MANUAL_KIN_KEYS = ['wheel_base_m', 'chassis_radius_m', 'd_front_x', 'd_half_w', 'd_rear_r', 'corner_r', 'laser_x_offset', 'laser_y_offset', 'brush_width_m', 'brush_offset_x_m', 'wall_sensor_zero_mm'];
 const SET_POSE_HINT = 'Click & drag (or tap, then aim & tap) to place robot and set orientation. Esc cancels.';
@@ -437,28 +444,29 @@ async function apiRequest(url, body = null, method = 'POST', reqOpts = {}) {
   if (!startupLoadError && !pollLoadError) setApiBanner('');
   return data || {};
 }
-function handleCallApiError(url, e) {
+function handleCallApiError(url, e, silentToast = false) {
   if (isAbortError(e)) return { success: false, aborted: true };
   const msg = `Request failed (${url}): ${e.message || e}`;
   setFoot(msg);
-  showToast(msg);
+  if (!silentToast) showToast(msg);
   if (e?.status === 409) void poll();
   return { success: false, error: msg, message: msg };
 }
+function handleCallApiFail(url, r, silentToast) {
+  const msg = r.message || r.error || `Action failed (${url})`;
+  setFoot(msg);
+  if (!silentToast) showToast(msg);
+}
 async function callApi(url, body = null, method = 'POST', reqOpts = {}) {
+  const silentToast = !!reqOpts.silentToast;
   try {
     const r = await apiRequest(url, body, method, reqOpts);
-    if (r && r.success === false) {
-      const msg = r.message || r.error || `Action failed (${url})`;
-      setFoot(msg);
-      showToast(msg);
-    } else if (r && r.message) {
-      setFoot(r.message);
-    }
+    if (r && r.success === false) handleCallApiFail(url, r, silentToast);
+    else if (r && r.message) setFoot(r.message);
     void poll();
     return r;
   } catch (e) {
-    return handleCallApiError(url, e);
+    return handleCallApiError(url, e, silentToast);
   }
 }
 function isClosedContainer(p) {
@@ -598,15 +606,16 @@ function calibBusyOrLoading() {
 }
 function syncCalibButtons(engaged) {
   const blocked = isCalibBlocked(engaged), busy = calibBusyOrLoading(), calibOn = isCalibOn();
+  const writeBlocked = blocked || busy;
   ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach(id => {
     const noSideSensor = id === 'btn_cal_rw' && calibWallSensor === 'none';
     setBtnDisabled(id, blocked || noSideSensor);
   });
   setBtnDisabled('btn_cal_auto_all', blocked);
-  setBtnDisabled('btn_cal_load_preset', busy);
-  setBtnDisabled('btn_cal_save_manual', busy);
-  setBtnDisabled('btn_calib_reset', busy);
-  setBtnDisabled('btn_calib_apply', busy || !hasCalibDraft);
+  setBtnDisabled('btn_cal_load_preset', writeBlocked);
+  setBtnDisabled('btn_cal_save_manual', writeBlocked);
+  setBtnDisabled('btn_calib_reset', writeBlocked);
+  setBtnDisabled('btn_calib_apply', writeBlocked || !hasCalibDraft);
   const cBtn = document.getElementById('btn_calib_cancel');
   if (cBtn) cBtn.hidden = !calibOn;
   setBtnDisabled('btn_calib_cancel', !calibOn);
@@ -619,6 +628,8 @@ function syncMapStopButtons(inMap) {
 function syncFloorSelectLock(flags) {
   const busy = floorSwitchInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn;
   setFloorSelectDisabled(busy);
+  const rSel = document.getElementById('robot_select');
+  if (rSel) rSel.disabled = busy;
 }
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
@@ -1770,9 +1781,6 @@ async function finishPoly() {
   await withBusy('draw_save_btn', async () => { ok = await saveDrawnZone(myDrawEp, fromDrawbar); });
   if (!ok) restoreSaveBtnFocusIfLost(fromDrawbar);
 }
-function finishZoneOverlayIfSameFloor(myEp) {
-  if (myEp === pollEpoch) clearPlanOverlays();
-}
 async function toggleKeepout(id) {
   const myEp = pollEpoch;
   await withZoneOp(`zone:keepout:${id}`, async () => {
@@ -1875,7 +1883,6 @@ function abortActivePlanReq() {
   setPlanStatsLive('polite');
   const req = activePlanReq;
   activePlanReq = null;
-  planAbortCtrl = null;
   planBusyKind = '';
   if (req?.timerId) clearTimeout(req.timerId);
   if (req?.ctrl) req.ctrl.abort();
@@ -1909,14 +1916,12 @@ function finishPlanWait(btnId, origLabel, req) {
   setPlanStatsLive('polite');
   planBusyKind = '';
   activePlanReq = null;
-  planAbortCtrl = null;
 }
 function makePlanAbortCtrl() {
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   const req = { ctrl, timedOut: false, timerId: null };
   if (ctrl) req.timerId = setTimeout(() => { req.timedOut = true; ctrl.abort(); }, 90000);
   activePlanReq = req;
-  planAbortCtrl = ctrl;
   return req;
 }
 function showPlanTimeout(mySeq, myEp) {
@@ -2821,10 +2826,12 @@ function resetPointerState() {
   activePointers.clear();
   endPinch();
   pinchResidualTouch = false;
+  const hadDraft = !!poseDraft;
   poseDraft = null;
   clearDragPanState();
   suppressClickOnce = false;
   suppressClickUntil = 0;
+  if (hadDraft) draw();
 }
 function isMousePointer(ev) {
   return !ev.pointerType || ev.pointerType === 'mouse';
@@ -2866,23 +2873,23 @@ function cancelPoseAnimAt(x, y, yaw) {
   animFrom = [x, y, yaw]; animPose = [x, y, yaw]; targetPose = [x, y, yaw];
 }
 function poseCommitBlocked() {
-  return !meta || floorSwitchInFlight || isCalibOn() || isRobotBusyForPlan();
+  return !meta || floorSwitchInFlight || floorReloadDirty || isCalibOn() || isRobotBusyForPlan();
 }
-function applyPoseDraftResult(x, y, yaw, res) {
+function applyPoseDraftResult(x, y, yaw, res, myDrawEp) {
   if (!res || res.success === false) { draw(); return; }
   cancelPoseAnimAt(x, y, yaw);
   setFoot(`Pose updated to (${x.toFixed(2)}, ${y.toFixed(2)}, ${Math.round((yaw * 180) / Math.PI)}°).`);
-  setMode('select');
+  if (mode === 'set_pose' && drawEpoch === myDrawEp) setMode('select');
 }
 async function commitPoseDraft() {
   const draft = poseDraft;
   poseDraft = null;
   if (!draft) return;
-  if (poseCommitBlocked()) { draw(); return; }
-  const myEp = pollEpoch;
+  if (poseCommitBlocked()) { setFoot('Cannot set pose while robot or floor is busy.'); draw(); return; }
+  const mySeq = ++poseCommitSeq, myEp = pollEpoch, myDrawEp = drawEpoch;
   const x = Number(draft.x.toFixed(3)), y = Number(draft.y.toFixed(3)), yaw = Number(draft.yaw.toFixed(4));
   const res = await callApi('api/initialpose', { x, y, yaw, has_yaw: true });
-  if (myEp === pollEpoch) applyPoseDraftResult(x, y, yaw, res);
+  if (mySeq === poseCommitSeq && myEp === pollEpoch) applyPoseDraftResult(x, y, yaw, res, myDrawEp);
 }
 function finishPosePointer(ev) {
   if (!poseDraft || poseDraft.pointerId !== ev.pointerId) return false;
@@ -2978,11 +2985,16 @@ function handlePointerUp(ev) {
   clearPointerDragPan(ev.pointerId);
   releaseSuppressClick();
 }
+function maybeCancelPoseDraft(pid) {
+  if (!poseDraft || (poseDraft.pointerId !== null && poseDraft.pointerId !== pid)) return false;
+  poseDraft = null;
+  if (mode === 'set_pose') setFoot(SET_POSE_HINT);
+  return true;
+}
 function handlePointerCancel(ev) {
   if (!activePointers.delete(ev.pointerId)) return;
   if (activePointers.size === 0 || (activePointers.size < 2 && !touchPinching)) endPinch();
-  const hadDraft = !!poseDraft;
-  poseDraft = null;
+  const hadDraft = maybeCancelPoseDraft(ev.pointerId);
   clearPointerDragPan(ev.pointerId);
   releaseSuppressClick();
   if (hadDraft) draw();
@@ -3186,7 +3198,7 @@ function validateNumInput(el, label) {
 function readManualFieldIfVisible(key, out) {
   const el = document.getElementById(`cm_${key}`);
   if (!el || el.closest?.('.menu-field')?.hidden) return '';
-  const chk = validateNumInput(el, key);
+  const chk = validateNumInput(el, MANUAL_KIN_LABELS[key] || key);
   if (!chk.ok) return chk.msg;
   out[key] = chk.val;
   return '';
@@ -3206,52 +3218,75 @@ function readManualCalibPayload() {
 function isCalibModalFresh(ep, seq) {
   return ep === calibModalEpoch && seq === calibLoadSeq && calibModalVisible();
 }
-function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots) {
-  calibManualDirty = false;
-  if (res.status && isCalibModalFresh(myEp, mySeq)) renderCalibData(res.status, { forceSync: true });
-  if (reloadRobots) loadRobots().catch(() => {});
-  loadMeta().catch(() => {});
-  setCalibStatusText(okMsg);
-  showToast(okMsg);
+async function runCalibModalOp(btnId, fn) {
+  calibActionsInFlight++;
+  syncButtonStates();
+  try {
+    await withBusy(btnId, fn);
+  } finally {
+    calibActionsInFlight = Math.max(0, calibActionsInFlight - 1);
+    syncButtonStates();
+  }
 }
-function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots) {
-  if (!res || res.success === false) { setCalibStatusText(res?.message || failMsg, true); return; }
-  applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots);
+function renderFreshCalibSave(res, okMsg) {
+  calibManualDirty = false;
+  if (res.status) renderCalibData(res.status, { forceSync: true });
+  setCalibStatusText(okMsg);
+}
+async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots) {
+  if (reloadRobots) await loadRobots().catch(() => {});
+  if (isCalibModalFresh(myEp, mySeq)) renderFreshCalibSave(res, okMsg);
+  loadMeta().catch(() => {});
+}
+async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots) {
+  if (!res || res.success === false) {
+    if (isCalibModalFresh(myEp, mySeq)) setCalibStatusText(res?.message || failMsg, true);
+    return;
+  }
+  await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots);
 }
 async function saveManualCalib() {
   const parsed = readManualCalibPayload();
   if (parsed.error) { setCalibStatusText(parsed.error, true); return; }
   const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
-  await withBusy('btn_cal_save_manual', async () => {
-    const res = await callApi('api/calibration/manual', parsed.payload);
-    finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false);
+  await runCalibModalOp('btn_cal_save_manual', async () => {
+    const res = await callApi('api/calibration/manual', parsed.payload, 'POST', { silentToast: true });
+    await finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false);
   });
 }
 async function loadCalibModelPreset() {
   const model = document.getElementById('cal_model_select')?.value || 'neato_d3_d7';
   const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
-  await withBusy('btn_cal_load_preset', async () => {
-    const res = await callApi('api/calibration/preset', { model });
-    finishCalibSaveRes(res, `Loaded ${model} defaults.`, 'Failed to load model defaults.', myEp, mySeq, true);
+  await runCalibModalOp('btn_cal_load_preset', async () => {
+    const res = await callApi('api/calibration/preset', { model }, 'POST', { silentToast: true });
+    await finishCalibSaveRes(res, `Loaded ${model} defaults.`, 'Failed to load model defaults.', myEp, mySeq, true);
   });
 }
 function applyAutoCalRes(res) {
-  const isErr = res?.success === false;
+  const isErr = !res || res.success === false;
   const msg = res?.message || (isErr ? 'Auto-calibration failed.' : 'Auto-calibration started.');
   const el = document.getElementById('cal_auto_msg');
   if (el) el.innerText = msg;
   setCalibStatusText(msg, isErr);
+  if (isErr) return;
+  activeCalibFlag = true;
+  syncButtonStates();
+  void refreshCalib({ preserveStatus: true });
+  scheduleCalibPoll(true);
 }
 async function startAutoCalAll() {
   const myEp = calibModalEpoch;
-  await withBusy('btn_cal_auto_all', async () => {
-    const res = await callApi('api/calibration/auto_start', {});
+  await runCalibModalOp('btn_cal_auto_all', async () => {
+    const res = await callApi('api/calibration/auto_start', {}, 'POST', { silentToast: true });
     if (myEp === calibModalEpoch) applyAutoCalRes(res);
   });
 }
 function currentRobotObj() {
   const list = Array.isArray(robotsData.robots) ? robotsData.robots : [];
   return list.find((r) => r.id === robotsData.active_robot) || list[0] || null;
+}
+function canSyncCalibModelSelect() {
+  return !calibModalVisible() || !calibManualDirty;
 }
 function renderRobotControls() {
   const list = Array.isArray(robotsData.robots) ? robotsData.robots : [];
@@ -3260,7 +3295,7 @@ function renderRobotControls() {
   fillSelectOpts(document.getElementById('robot_default_floor'), knownFloors, active?.default_floor || activeFloorId, (f) => trimOrFallbackFloor(f.name, f.id));
   const delBtn = document.getElementById('btn_robot_del');
   if (delBtn) delBtn.disabled = list.length <= 1;
-  populateCalibModelSelect();
+  if (canSyncCalibModelSelect()) populateCalibModelSelect();
 }
 async function loadRobots() {
   try {
@@ -3268,31 +3303,55 @@ async function loadRobots() {
     if (data && Array.isArray(data.robots)) { robotsData = data; renderRobotControls(); }
   } catch { /* optional on standalone mocks */ }
 }
+async function finishSwitchRobotOk(res, robotId) {
+  robotsData = res;
+  pollEpoch++;
+  resetFloorUiState();
+  renderRobotControls();
+  await loadMeta();
+  await loadFloors();
+  await refreshZonesSafe();
+  lastActiveFloor = activeFloorId;
+  floorReloadDirty = false;
+  refreshMapImg(buildMapUrl(`t=${Date.now()}`));
+  showToast(`Active robot: ${res.robot?.name || robotId}`);
+}
 async function switchRobot(robotId) {
-  if (!robotId || robotId === robotsData.active_robot) return;
-  const sel = document.getElementById('robot_select');
-  if (sel) sel.disabled = true;
+  if (!robotId || robotId === robotsData.active_robot || floorSwitchInFlight) return;
+  closeMenus();
+  floorSwitchInFlight = true;
+  floorReloadDirty = true;
+  syncButtonStates();
   try {
-    const res = await callApi(`api/robots/${encodeURIComponent(robotId)}/activate`, { switch_floor: true });
-    if (!res || res.success === false) { renderRobotControls(); return; }
-    robotsData = res;
-    pollEpoch++;
-    resetFloorUiState();
+    const res = await apiRequest(`api/robots/${encodeURIComponent(robotId)}/activate`, { switch_floor: true }, 'POST');
+    if (!res || res.success === false) throw new Error(res?.message || 'Failed to switch robot.');
+    await finishSwitchRobotOk(res, robotId);
+  } catch (e) {
+    floorReloadDirty = false;
     renderRobotControls();
-    await loadMeta();
-    await loadFloors();
-    await refreshZonesSafe();
-    showToast(`Active robot: ${res.robot?.name || robotId}`);
+    showToast(`Failed to switch robot: ${e.message || e}`);
   } finally {
-    if (sel) sel.disabled = false;
+    floorSwitchInFlight = false;
+    syncButtonStates();
+    void poll();
   }
+}
+function applyDefaultFloorRes(res) {
+  if (!res || res.success === false) { renderRobotControls(); return; }
+  robotsData = res; renderRobotControls(); showToast('Updated default map.');
 }
 async function updateRobotDefaultFloor(floorId) {
   const active = currentRobotObj();
   if (!active || !floorId) return;
-  const res = await callApi(`api/robots/${encodeURIComponent(active.id)}`, { default_floor: floorId }, 'PATCH');
-  if (!res || res.success === false) { renderRobotControls(); return; }
-  robotsData = res; renderRobotControls(); showToast('Updated default map.');
+  const mySeq = ++defaultFloorReqSeq;
+  const sel = document.getElementById('robot_default_floor');
+  if (sel) sel.disabled = true;
+  try {
+    const res = await callApi(`api/robots/${encodeURIComponent(active.id)}`, { default_floor: floorId }, 'PATCH');
+    if (mySeq === defaultFloorReqSeq) applyDefaultFloorRes(res);
+  } finally {
+    if (sel && mySeq === defaultFloorReqSeq) sel.disabled = false;
+  }
 }
 function fillRobotInputVals(active) {
   setElValue('rd_name', active ? active.name : '');
@@ -3311,6 +3370,7 @@ function fillRobotModalFields(active) {
 }
 function openRobotModal(editMode) {
   closeMenus();
+  robotModalEpoch++;
   const active = editMode ? currentRobotObj() : null;
   robotEditId = active ? active.id : '';
   fillRobotModalFields(active);
@@ -3321,6 +3381,7 @@ function openRobotModal(editMode) {
   else if (dlg) dlg.open = true;
 }
 function closeRobotModal() {
+  robotModalEpoch++;
   const dlg = document.getElementById('robot_modal');
   if (dlg?.close) dlg.close();
   else if (dlg) dlg.open = false;
@@ -3335,18 +3396,20 @@ function readRobotModalPayload() {
     bridge_switch_entity: elVal('rd_switch'), default_floor: elVal('rd_floor', activeFloorId),
   };
 }
-function applyRobotSaveRes(res) {
+function applyRobotSaveRes(res, editId, myEp) {
+  if (myEp !== robotModalEpoch) return;
   if (!res || res.success === false) { setModalStatus('robot_dlg_status', res?.message || 'Failed to save robot.', true); return; }
   robotsData = res;
   renderRobotControls();
   closeRobotModal();
-  showToast(robotEditId ? 'Robot updated.' : 'Robot added.');
+  showToast(editId ? 'Robot updated.' : 'Robot added.');
 }
 async function saveRobotModal(ev) {
   ev?.preventDefault?.();
-  const url = robotEditId ? `api/robots/${encodeURIComponent(robotEditId)}` : 'api/robots';
+  const editId = robotEditId, myEp = robotModalEpoch;
+  const url = editId ? `api/robots/${encodeURIComponent(editId)}` : 'api/robots';
   await withBusy('rd_save', async () => {
-    applyRobotSaveRes(await callApi(url, readRobotModalPayload(), robotEditId ? 'PATCH' : 'POST'));
+    applyRobotSaveRes(await callApi(url, readRobotModalPayload(), editId ? 'PATCH' : 'POST', { silentToast: true }), editId, myEp);
   });
 }
 async function pickOtherRobotId(others) {
@@ -3399,6 +3462,8 @@ function makeTuningRow(spec, tuning, modelDefaults = tuningModelDefaults) {
   const inp = makeTuningInput(spec, tuning?.[spec.key]);
   const def = document.createElement('span');
   def.className = 'tuning-def';
+  def.id = `tn_def_${spec.key}`;
+  inp.setAttribute?.('aria-describedby', def.id);
   const defVal = (modelDefaults && spec.key in modelDefaults) ? modelDefaults[spec.key] : spec.default;
   def.textContent = `def: ${defVal}`;
   const rst = document.createElement('button');
@@ -3431,19 +3496,31 @@ function showDialogOnce(id) {
   if (dlg.showModal) dlg.showModal();
   else dlg.open = true;
 }
-async function openTuningModal() {
-  closeMenus();
-  await loadRobots();
-  const active = currentRobotObj();
-  if (!active) return;
-  const data = await apiRequest(`api/robots/${encodeURIComponent(active.id)}/tuning`, null, 'GET').catch(() => null);
+function tuningModalOpen() {
+  return !!document.getElementById('tuning_modal')?.open;
+}
+function isTuningFresh(ep) {
+  return ep === tuningModalEpoch && tuningModalOpen();
+}
+function applyOpenedTuning(data, active) {
   if (data?.tuning_schema) robotsData.tuning_schema = data.tuning_schema;
   tuningModelDefaults = data?.model_defaults || {};
   renderTuningModal(data?.tuning || active.tuning || {}, tuningModelDefaults);
-  setModalStatus('tuning_status', 'Per-robot planning, driving, and sensor parameters.');
+  setModalStatus('tuning_status', data ? 'Per-robot planning, driving, and sensor parameters.' : 'Failed to load tuning defaults; showing cached values.', !data);
   showDialogOnce('tuning_modal');
 }
+async function openTuningModal() {
+  closeMenus();
+  const myEp = ++tuningModalEpoch;
+  await loadRobots();
+  if (myEp !== tuningModalEpoch) return;
+  const active = currentRobotObj();
+  if (!active) return;
+  const data = await apiRequest(`api/robots/${encodeURIComponent(active.id)}/tuning`, null, 'GET').catch(() => null);
+  if (myEp === tuningModalEpoch) applyOpenedTuning(data, active);
+}
 function closeTuningModal() {
+  tuningModalEpoch++;
   const dlg = document.getElementById('tuning_modal');
   if (dlg?.close) dlg.close();
   else if (dlg) dlg.open = false;
@@ -3455,6 +3532,7 @@ function readTuningField(spec, payload) {
   if (spec.type === 'select') { payload[spec.key] = el.value; return ''; }
   const chk = validateNumInput(el, spec.label);
   if (!chk.ok) return chk.msg;
+  if (spec.type === 'int' && !Number.isInteger(chk.val)) return `${spec.label} must be a whole number.`;
   payload[spec.key] = chk.val;
   return '';
 }
@@ -3472,17 +3550,32 @@ function collectTuningPayload() {
   }
   return { payload };
 }
+async function runTuningOp(btnId, fn) {
+  if (tuningBusy) return;
+  tuningBusy = true;
+  try {
+    await withBusy(btnId, fn);
+  } finally {
+    tuningBusy = false;
+  }
+}
+async function finishTuningFullRes(res, myEp, okMsg, failMsg) {
+  if (!isTuningFresh(myEp)) return;
+  if (!res || res.success === false) { setModalStatus('tuning_status', res?.message || failMsg, true); return; }
+  renderTuningModal(res.tuning, tuningModelDefaults);
+  setModalStatus('tuning_status', okMsg);
+  await loadRobots();
+}
 async function saveTuningModal() {
   const active = currentRobotObj();
   if (!active) return;
   const parsed = collectTuningPayload();
   if (parsed.error) { setModalStatus('tuning_status', parsed.error, true); return; }
-  const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning`, parsed.payload, 'PATCH');
-  if (!res || res.success === false) { setModalStatus('tuning_status', res?.message || 'Failed to save tuning.', true); return; }
-  renderTuningModal(res.tuning, tuningModelDefaults);
-  await loadRobots();
-  setModalStatus('tuning_status', 'Tuning saved.');
-  showToast('Tuning saved.');
+  const myEp = tuningModalEpoch;
+  await runTuningOp('btn_tuning_save', async () => {
+    const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning`, parsed.payload, 'PATCH', { silentToast: true });
+    await finishTuningFullRes(res, myEp, 'Tuning saved.', 'Failed to save tuning.');
+  });
 }
 function applySingleTuningReset(key, tuning) {
   const spec = (robotsData.tuning_schema || []).find((s) => s.key === key);
@@ -3490,23 +3583,29 @@ function applySingleTuningReset(key, tuning) {
   else renderTuningModal(tuning, tuningModelDefaults);
   setModalStatus('tuning_status', `Restored default for ${spec?.label || key}.`);
 }
-async function resetOneTuning(key) {
-  const active = currentRobotObj();
-  if (!active) return;
-  const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning/reset`, { key });
+async function finishSingleTuningRes(res, myEp, key) {
+  if (!isTuningFresh(myEp)) return;
   if (!res || res.success === false) { setModalStatus('tuning_status', res?.message || 'Failed to reset value.', true); return; }
   applySingleTuningReset(key, res.tuning);
   await loadRobots();
 }
+async function resetOneTuning(key) {
+  const active = currentRobotObj();
+  if (!active) return;
+  const myEp = tuningModalEpoch;
+  await runTuningOp(`tn_rst_${key}`, async () => {
+    const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning/reset`, { key }, 'POST', { silentToast: true });
+    await finishSingleTuningRes(res, myEp, key);
+  });
+}
 async function resetAllTuning() {
   const active = currentRobotObj();
   if (!active || !(await uiConfirm('Restore all tuning values to model defaults?'))) return;
-  const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning/reset`, {});
-  if (!res || res.success === false) { setModalStatus('tuning_status', res?.message || 'Failed to restore defaults.', true); return; }
-  renderTuningModal(res.tuning, tuningModelDefaults);
-  await loadRobots();
-  setModalStatus('tuning_status', 'Restored all default tuning values.');
-  showToast('Restored all default tuning values.');
+  const myEp = tuningModalEpoch;
+  await runTuningOp('btn_tuning_reset_all', async () => {
+    const res = await callApi(`api/robots/${encodeURIComponent(active.id)}/tuning/reset`, {}, 'POST', { silentToast: true });
+    await finishTuningFullRes(res, myEp, 'Restored all default tuning values.', 'Failed to restore defaults.');
+  });
 }
 function syncCalibManualSection(eff, forceSync) {
   if (!forceSync && calibManualDirty) return;
@@ -3605,6 +3704,7 @@ async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, o
     return;
   }
   const errTxt = calibResError(res);
+  if (res?.saved || okMsg.includes('Calibration saved')) calibManualDirty = false;
   syncCancelPendingFlag(res, onlyWhileActive);
   applyImmediateCalibRes(res, okMsg, onlyWhileActive);
   applyCalibOkMsg(okMsg, onlyWhileActive, errTxt);
@@ -3659,12 +3759,10 @@ async function cancelCalib() {
   await runCalibAction('btn_calib_cancel', 'api/calibration/cancel', {}, 'Cancelling calibration...', true);
 }
 async function applyCalib() {
-  calibManualDirty = false;
   await runCalibAction('btn_calib_apply', 'api/calibration/apply', {}, 'Calibration saved. It will apply on next Engage.');
 }
 async function resetCalib() {
   if (!(await uiConfirm('Reset calibration geometry back to factory defaults?'))) return;
-  calibManualDirty = false;
   await runCalibAction('btn_calib_reset', 'api/calibration/reset', {});
 }
 

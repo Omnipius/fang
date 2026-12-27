@@ -88,7 +88,7 @@ def format_ring_patch_result(ring: list, ei: int, res_p, max_ring_len, len_ok_fn
 
 def resolve_roi_clearances(d_half_w: float, wall_clearance_m, edge_clearance_m, leg_clearance_m) -> tuple:
     """Scale default ROI clearances from chassis half-width instead of D3 constants."""
-    wc = (d_half_w + 0.032) if wall_clearance_m is None else max(float(wall_clearance_m), d_half_w + 0.03)
-    ec = (d_half_w + 0.020) if edge_clearance_m is None else max(float(edge_clearance_m), d_half_w + 0.020)
-    lc = (d_half_w + 0.025) if leg_clearance_m is None else max(float(leg_clearance_m), d_half_w + 0.025)
+    wc = (d_half_w + 0.032) if wall_clearance_m is None else max(float(wall_clearance_m), d_half_w + 0.010)
+    ec = (d_half_w + 0.020) if edge_clearance_m is None else max(float(edge_clearance_m), d_half_w + 0.005)
+    lc = (d_half_w + 0.025) if leg_clearance_m is None else max(float(leg_clearance_m), d_half_w + 0.005)
     return wc, ec, lc

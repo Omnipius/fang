@@ -315,9 +315,13 @@ def find_flow_yaml_fn_span(body: str, start_depth: int = 0, target_depth: int = 
     return None
 
 
+def _is_doubled_sq(body: str, j: int, q: str) -> bool:
+    return q == "'" and body[j] == "'" and j + 1 < len(body) and body[j + 1] == "'"
+
+
 def _quote_step_linear(body: str, j: int, q: str) -> tuple:
     ch = body[j]
-    if q == '"' and ch == "\\":
+    if (q == '"' and ch == "\\") or _is_doubled_sq(body, j, q):
         return j + 2, False
     return (j + 1, True) if ch == q else (j + 1, False)
 
@@ -344,7 +348,7 @@ def _step_hdr_params_char(body: str, i: int, params_flow_at_fn) -> tuple:
     ch = body[i]
     if ch in ('"', "'"):
         return _skip_quoted_linear(body, i, ch), False
-    if ch == "#":
+    if _is_comment_start(body, i):
         return len(body), False
     return i + 1, (ch == "r" and _is_params_flow_token(body, i, params_flow_at_fn))
 

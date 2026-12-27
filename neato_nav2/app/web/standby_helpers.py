@@ -53,8 +53,12 @@ _HA_STANDBY_ENV_KEYS = (
 )
 
 
-def _has_ha_standby_target(bridge_switch: str) -> bool:
-    return bool(bridge_switch or any(os.environ.get(k, "").strip() for k in _HA_STANDBY_ENV_KEYS))
+def _has_ha_standby_target(bridge_switch: str, sw_overridden: bool = False) -> bool:
+    if bridge_switch:
+        return True
+    if sw_overridden:
+        return False
+    return any(os.environ.get(k, "").strip() for k in _HA_STANDBY_ENV_KEYS)
 
 
 def _effective_standby_target(mgr) -> tuple:
@@ -67,29 +71,47 @@ def _effective_standby_target(mgr) -> tuple:
     return host, port, sw
 
 
+def _standby_sw_overridden(mgr) -> tuple:
+    from web.config import BRIDGE_SWITCH
+    from robot_profiles_helpers import active_target_override
+    _h, _p, ov_sw = active_target_override(mgr)
+    if ov_sw is None:
+        return BRIDGE_SWITCH, False
+    return ov_sw, (ov_sw != BRIDGE_SWITCH)
+
+
 def _ha_poll_ready(mgr, now: float) -> bool:
     from web.config import SUPERVISOR_TOKEN
-    _h, _p, sw = _effective_standby_target(mgr)
-    if not (SUPERVISOR_TOKEN and _has_ha_standby_target(sw)):
+    sw, ov = _standby_sw_overridden(mgr)
+    if not (SUPERVISOR_TOKEN and _has_ha_standby_target(sw, sw_overridden=ov)):
         return False
     prev = getattr(mgr, "_ha_standby_ts", None)
     return prev is None or (now - float(prev)) >= 60.0
 
 
+def _standby_env_keys(ov: bool) -> tuple:
+    if ov:
+        return "", "", ""
+    return fuel_entity_override_key(), "NEATO_HA_EXT_PWR_ENTITY", charging_entity_override_key()
+
+
+def _lookup_standby_ent(fn, domain: str, suffix: str, key: str, sw: str, ov: bool) -> str:
+    return fn(domain, suffix, key, bridge_switch=sw) if ov else fn(domain, suffix, key)
+
+
 def _refresh_ha_locked(mgr, now: float) -> None:
     from web.config import _ha_entity_for, _ha_get_state, calibrate_battery_pct
     mgr._ha_standby_ts = now
-    fuel_ent = _ha_entity_for("sensor", "fuel_percent", fuel_entity_override_key())
-    pwr_ent = _ha_entity_for("binary_sensor", "ext_power_present", "NEATO_HA_EXT_PWR_ENTITY")
-    chg_ent = _ha_entity_for("binary_sensor", "charging_active", charging_entity_override_key())
+    sw, ov = _standby_sw_overridden(mgr)
+    fuel_key, pwr_key, chg_key = _standby_env_keys(ov)
+    fuel_ent = _lookup_standby_ent(_ha_entity_for, "sensor", "fuel_percent", fuel_key, sw, ov)
+    pwr_ent = _lookup_standby_ent(_ha_entity_for, "binary_sensor", "ext_power_present", pwr_key, sw, ov)
+    chg_ent = _lookup_standby_ent(_ha_entity_for, "binary_sensor", "charging_active", chg_key, sw, ov)
     raw_fuel = parse_ha_float(_ha_get_state(fuel_ent)) if fuel_ent else None
     _apply_standby_fuel(mgr, raw_fuel, calibrate_battery_pct)
     if pwr_ent:
         _apply_ha_opt(mgr, "last_known_ext_pwr", parse_ha_ext_pwr(_ha_get_state(pwr_ent)))
-    if chg_ent:
-        mgr.last_known_charging = parse_ha_ext_pwr(_ha_get_state(chg_ent))
-    else:
-        mgr.last_known_charging = None
+    mgr.last_known_charging = parse_ha_ext_pwr(_ha_get_state(chg_ent)) if chg_ent else None
 
 
 def _tcp_standby_poll_due(mgr, now: float) -> bool:

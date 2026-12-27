@@ -223,18 +223,20 @@ def _quoted_body_range_core(lines: list, idx: int, end_i: int, ind: str, split_k
     return range(idx + 1, cur)
 
 
-def _unclosed_flow_val(raw_val: str, strip_comment_fn):
+def _unclosed_flow_val(raw_val: str, strip_comment_fn, strip_props_fn=None):
     val = strip_comment_fn(raw_val)
+    if strip_props_fn is not None:
+        val = strip_props_fn(val)
     return val if (val.startswith("[") and "]" not in val) else None
 
 
-def origin_flow_prefix(line: str, base_indent: str, is_top_fn, split_kv_fn, unquote_key_fn, strip_comment_fn):
+def origin_flow_prefix(line: str, base_indent: str, is_top_fn, split_kv_fn, unquote_key_fn, strip_comment_fn, strip_props_fn=None):
     if not is_top_fn(line, base_indent):
         return None
     kv = split_kv_fn(line[len(base_indent):])
     if kv is None or unquote_key_fn(kv[0]) != "origin":
         return None
-    return _unclosed_flow_val(kv[1], strip_comment_fn)
+    return _unclosed_flow_val(kv[1], strip_comment_fn, strip_props_fn)
 
 
 def step_origin_flow(meta: dict, buf: str, line: str, strip_comment_fn, apply_origin_fn):

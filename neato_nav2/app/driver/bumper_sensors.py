@@ -226,6 +226,13 @@ class BumperSensorsMixin:
             deg += 1
         return tight >= 2
 
+    @staticmethod
+    def _front_eff_thresh(shape: str, d_front_x: float, d_half_w: float, d_rear_r: float, thresh_m) -> float:
+        if thresh_m is not None:
+            return thresh_m
+        reach = max(math.hypot(d_front_x, d_half_w), math.hypot(d_rear_r, d_half_w)) if shape == "rect" else math.hypot(d_front_x, d_half_w)
+        return max(0.10, reach + 0.020)
+
     def _front_corner_tight(self, thresh_m: float = None, turn_rad: float = 0.0) -> bool:
         """True if D-corner swing arc will collide (>=2 rays) during rotation or tight front-corner sector."""
         kin = getattr(self, "kinematics", None) or {}
@@ -235,12 +242,11 @@ class BumperSensorsMixin:
         ranges, (lx_off, ly_off) = self.last_ranges, self._laser_offset()
         d_front_x, d_half_w = chassis_front_x_m(kin), chassis_half_w_m(kin)
         d_rear_r = chassis_rear_radius_m(kin)
-        corner_r = _opt_float(kin, "corner_r", 0.018)
+        corner_r = _opt_float(kin, "corner_r", 0.025 if shape == "rect" else 0.018)
         rear_cx = min(0.0, -(d_rear_r - d_half_w))
         if abs(float(turn_rad)) > 0.05:
             return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad), corner_r=corner_r, shape=shape, d_rear_r=d_rear_r)
-        eff_thresh = max(0.10, math.hypot(d_front_x, d_half_w) + 0.020) if thresh_m is None else thresh_m
-        return self._front_sector_tight_hits(ranges, lx_off, ly_off, d_half_w, eff_thresh)
+        return self._front_sector_tight_hits(ranges, lx_off, ly_off, d_half_w, self._front_eff_thresh(shape, d_front_x, d_half_w, d_rear_r, thresh_m))
 
     def _clr_for_shape(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, corner_r: float, shape: str, d_rear_r) -> float:
         if shape == "d_shape":

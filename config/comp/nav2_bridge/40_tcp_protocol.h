@@ -154,11 +154,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
         if (!sb_en) {
           desired_side_brush_pct = 0;
           side_brush_rearm_cnt = 0;
+          clear_aux_side_brush_cmds();
           if (cap_side_brush && uart) {
             if (auto_mode || passive_mode) {
-              if (!queue_aux("SetMotor SideBrushDisable")) {
-                replace_or_queue_aux_side_brush("SetMotor SideBrushDisable");
-              }
+              pending_side_brush_disable = true;
             } else {
               write_uart_line(uart, "SetMotor SideBrushDisable");
             }
@@ -563,29 +562,24 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (line == "TestMode Off") {
     motors_active = false;
     wheels_moving = false;
+    pending_side_brush_disable = false;
     rear_clear_until_ms = 0;
     clear_aux_wheel_cmds();
   } else if (starts_with(line, "SetMotor")) {
-    bool has_wheel_cmd = (line.find("LWheelDist") != std::string::npos) ||
-                         (line.find("RWheelDist") != std::string::npos);
+    bool has_wheel_cmd = has_any_wheel_cmd(line);
+    bool wheel_nz = is_nonzero_wheel_cmd(line);
     if (has_wheel_cmd) {
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
     }
-    bool has_main_brush_on = (line.find(" Brush ") != std::string::npos ||
-                              line.find(" BrushEnable") != std::string::npos) &&
-                             (line.find(" BrushDisable") == std::string::npos);
-    bool has_side_brush_on = (line.find(" SideBrush ") != std::string::npos ||
-                              line.find(" SideBrushEnable") != std::string::npos) &&
-                             (line.find(" SideBrushDisable") == std::string::npos);
-    bool has_any_clean_on = (line.find("VacuumOn") != std::string::npos) ||
-                            has_main_brush_on || has_side_brush_on;
-    bool is_wheel_stop = (line.find("LWheelDist 0 RWheelDist 0") != std::string::npos) &&
-                         !has_any_clean_on;
-    bool activates = has_wheel_cmd || has_any_clean_on;
+    bool has_any_clean_on = has_active_clean_motor_cmd(line);
+    bool is_wheel_stop = has_wheel_cmd && !wheel_nz && !has_any_clean_on;
+    bool activates = wheel_nz || has_any_clean_on;
     if (is_wheel_stop) {
-      motors_active = false;
       wheels_moving = false;
+      if (desired_vac_pct == 0 && desired_brush_rpm == 0 && desired_side_brush_pct == 0) {
+        motors_active = false;
+      }
     } else if (activates) {
       motors_active = true;
       last_motion_ms = esphome::millis();

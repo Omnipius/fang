@@ -132,7 +132,7 @@ class TestWaveAoRobotRoutes(unittest.TestCase):
                 self.assertEqual(r_list.status, 200)
                 r_add = await rr._h_robots_create(mgr, _FakeReq({"name": "Downstairs", "model": "generic_round", "host": "10.0.0.8"}))
                 self.assertEqual(r_add.status, 200)
-                r_upd = await rr._h_robots_update(mgr, cal, _FakeReq({"port": 9105}, {"id": "downstairs"}))
+                r_upd = await rr._h_robots_update(mgr, None, cal, _FakeReq({"port": 9105}, {"id": "downstairs"}))
                 self.assertEqual(r_upd.status, 200)
                 r_tun = await rr._h_tuning_update(mgr, _FakeReq({"suction_preset": "eco"}, {"id": "default"}))
                 self.assertEqual(r_tun.status, 200)

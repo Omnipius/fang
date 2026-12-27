@@ -106,6 +106,13 @@ def _runner_wall_clearance_m(kin: dict) -> float:
     return max(0.10, chassis_half_w_m(kin) + 0.032)
 
 
+def _runner_clearance_kwargs(runner) -> dict:
+    kw = getattr(runner, "_active_plan_kwargs", None)
+    if isinstance(kw, dict):
+        return {k: kw[k] for k in ("wall_clearance_m", "edge_clearance_m", "leg_clearance_m") if k in kw}
+    return {}
+
+
 def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
     """Try surgical local-patch replan on an existing zone plan before falling back to full plan_coverage."""
     meta, ap, kin = _runner_meta(runner), _ap(), _runner_kin(runner)
@@ -113,6 +120,7 @@ def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
         zp, cur_xy, meta, ap["map_pgm"], ap["live_env_pgm"],
         keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
         lane_spacing_m=_runner_lane_spacing(runner), kin=kin,
+        **_runner_clearance_kwargs(runner),
     )
     if patched is None:
         return runner._replan_single_zone(zp["zone_id"], cur_xy)

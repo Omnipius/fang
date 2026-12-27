@@ -152,7 +152,7 @@ def _is_origin_header(line: str, base_indent: str = "") -> bool:
 
 def _origin_flow_prefix(line: str, base_indent: str = ""):
     from map_yaml_scalars import origin_flow_prefix
-    return origin_flow_prefix(line, base_indent, _is_top_level_kv, _split_yaml_kv, _unquote_key, _strip_yaml_comment)
+    return origin_flow_prefix(line, base_indent, _is_top_level_kv, _split_yaml_kv, _unquote_key, _strip_yaml_comment, _strip_yaml_props)
 
 
 def _is_seq_item_line(s: str) -> bool: return s.startswith("-") and (len(s) == 1 or s[1].isspace())

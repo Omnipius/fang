@@ -83,10 +83,11 @@ def _ha_get_state(entity_id: str) -> str:
         return ""
 
 
-def _bridge_entity_prefix():
-    if not (BRIDGE_SWITCH.startswith("switch.") and BRIDGE_SWITCH.endswith("_nav2_bridge")):
+def _bridge_entity_prefix(bridge_switch: str = None):
+    sw = BRIDGE_SWITCH if bridge_switch is None else str(bridge_switch or "").strip()
+    if not (sw.startswith("switch.") and sw.endswith("_nav2_bridge")):
         return ""
-    return BRIDGE_SWITCH[len("switch."):-len("_nav2_bridge")]
+    return sw[len("switch."):-len("_nav2_bridge")]
 
 
 _HA_DEV_ENTITIES_CACHE = {"anchor": "", "ts": 0.0, "entities": []}
@@ -128,8 +129,8 @@ def _ha_device_entities(anchor_entity: str) -> list:
     return list(ents)
 
 
-def _exact_sibling(ents: list, domain: str, suffix: str) -> str:
-    pfx = _bridge_entity_prefix()
+def _exact_sibling(ents: list, domain: str, suffix: str, bridge_switch: str = None) -> str:
+    pfx = _bridge_entity_prefix(bridge_switch)
     exact = f"{domain}.{pfx}_{suffix}" if pfx else ""
     return exact if (exact and exact in ents) else ""
 
@@ -138,8 +139,8 @@ def _suffix_match(e: str, pfx: str, sfx: str) -> bool:
     return e.startswith(pfx) and e.endswith(sfx)
 
 
-def _pick_best_sibling(ents: list, domain: str, suffix: str) -> str:
-    exact = _exact_sibling(ents, domain, suffix)
+def _pick_best_sibling(ents: list, domain: str, suffix: str, bridge_switch: str = None) -> str:
+    exact = _exact_sibling(ents, domain, suffix, bridge_switch)
     if exact:
         return exact
     pfx, sfx = f"{domain}.", f"_{suffix}"
@@ -147,30 +148,31 @@ def _pick_best_sibling(ents: list, domain: str, suffix: str) -> str:
     return cands[0] if cands else ""
 
 
-def _match_sibling_entity(domain: str, suffix: str) -> str:
-    if not (BRIDGE_SWITCH and SUPERVISOR_TOKEN):
+def _match_sibling_entity(domain: str, suffix: str, bridge_switch: str = None) -> str:
+    sw = BRIDGE_SWITCH if bridge_switch is None else str(bridge_switch or "").strip()
+    if not (sw and SUPERVISOR_TOKEN):
         return ""
-    return _pick_best_sibling(_ha_device_entities(BRIDGE_SWITCH), domain, suffix)
+    return _pick_best_sibling(_ha_device_entities(sw), domain, suffix, sw)
 
 
-def _fallback_entity_id(domain: str, suffix: str) -> str:
-    pfx = _bridge_entity_prefix()
+def _fallback_entity_id(domain: str, suffix: str, bridge_switch: str = None) -> str:
+    pfx = _bridge_entity_prefix(bridge_switch)
     if not pfx:
         return ""
     return f"{domain}.{pfx}_{suffix}"
 
 
-def _ha_entity_for(domain: str, suffix: str, env_override: str = "") -> str:
-    """Derive a companion HA entity ID from env override, device sibling, or BRIDGE_SWITCH prefix."""
+def _ha_entity_for(domain: str, suffix: str, env_override: str = "", bridge_switch: str = None) -> str:
+    """Derive a companion HA entity ID from env override, device sibling, or bridge_switch prefix."""
     override = os.environ.get(env_override, "").strip() if env_override else ""
     if override:
         return override
-    return _match_sibling_entity(domain, suffix) or _fallback_entity_id(domain, suffix)
+    return _match_sibling_entity(domain, suffix, bridge_switch) or _fallback_entity_id(domain, suffix, bridge_switch)
 
 
-def _ha_button_for(suffix: str) -> str:
-    """Derive a Neato ESPHome button entity ID from BRIDGE_SWITCH (defaults to neato_vacuum)."""
-    return _ha_entity_for("button", suffix)
+def _ha_button_for(suffix: str, bridge_switch: str = None) -> str:
+    """Derive a Neato ESPHome button entity ID from bridge_switch (defaults to BRIDGE_SWITCH)."""
+    return _ha_entity_for("button", suffix, bridge_switch=bridge_switch)
 
 
 def _ha_press_button(entity_id: str) -> bool:

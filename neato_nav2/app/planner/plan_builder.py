@@ -319,7 +319,7 @@ def _resolve_chassis_dims(kin: dict, edge_clearance_m: float) -> tuple:
     eff_r = chassis_radius_m(kin)
     d_front_x = eff_r if is_round else chassis_front_x_m(kin)
     d_half_w = eff_r if is_round else chassis_half_w_m(kin)
-    wall_offset_m = max(d_half_w + 0.020, float(edge_clearance_m or 0.0))
+    wall_offset_m = max(d_half_w + 0.005, float(edge_clearance_m or 0.0))
     return chassis_shape, is_round, eff_r, d_front_x, d_half_w, wall_offset_m
 
 
@@ -343,12 +343,12 @@ def _build_plan_context(selected_zones, meta, map_pgm, keepout_pgm, lane_spacing
     env_path = live_env_pgm if live_env_pgm is not None else os.path.join(os.path.dirname(map_pgm), "map_live_plan.pgm")
     free, wall_occ, legs_occ, cleared_live = _merge_live_env(arr, static_free.copy(), arr < 100, legs_occ, env_path, res=res)
     alcove_by_zid = _expand_alcoves_by_zone(cleared_live & (~static_free) & free & (~keepout_obs), list(all_zones or selected_zones), w, h, res, ox, oy)
-    edge_box_r, leg_cells = max(1, int(math.floor((wall_offset_m / res) - 0.5))), max(1.0, max(float(leg_clearance_m), d_half_w + 0.025) / res)
+    edge_box_r, leg_cells = max(1, int(math.floor((wall_offset_m / res) - 0.5))), max(1.0, max(float(leg_clearance_m), d_half_w + 0.005) / res)
     start_rc = (h - 1 - int(round((float(start_xy[1]) - oy) / res)), int(round((float(start_xy[0]) - ox) / res)))
     phys_obs = ~free
     solid_obs, small_obs = _split_solid_and_small_obs(phys_obs, legs_occ, res)
     free_solid = (~solid_obs) & (~keepout_obs)
-    safe_walls = _keep_reachable_component(_disk_erosion(free_solid, max(1, int(round(max(float(wall_clearance_m), d_half_w + 0.03) / res)))), start_rc)
+    safe_walls = _keep_reachable_component(_disk_erosion(free_solid, max(1, int(round(max(float(wall_clearance_m), d_half_w + 0.010) / res)))), start_rc)
     edge_safe_walls = _keep_reachable_component(_edge_safe_erode(free_solid, edge_box_r, is_round), start_rc)
     leg_blocked = _dilate_small_obs(small_obs, free, leg_cells)
     tight_leg_blocked = _dilate_small_obs(small_obs, free, max(1.0, (d_half_w + 0.015) / res))

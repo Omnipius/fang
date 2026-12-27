@@ -389,8 +389,11 @@ class Nav2Manager(MappingManagerMixin):
     def _clear_robot_side_error(self) -> tuple:
         if self._clear_via_tcp_bridge():
             return True, "tcp_bridge"
-        if _ha_press_button(_ha_button_for("clear_errors")):
-            _ha_press_button(_ha_button_for("update_status"))
+        from robot_profiles_helpers import active_target_override
+        sw = active_target_override(self)[2]
+        btn = _ha_button_for("clear_errors") if sw is None else _ha_button_for("clear_errors", bridge_switch=sw)
+        if _ha_press_button(btn):
+            _ha_press_button(_ha_button_for("update_status") if sw is None else _ha_button_for("update_status", bridge_switch=sw))
             return True, "ha_button"
         return False, "none"
 

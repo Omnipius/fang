@@ -112,12 +112,18 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
+  if (pending_side_brush_disable) {
+    pending_side_brush_disable = false;
+    write_uart_line(uart, "SetMotor SideBrushDisable");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+
   if (aux_head != aux_tail) {
     std::string cmd = aux_queue[aux_head];
     aux_head = (aux_head + 1) % AUX_CAP;
-    if (starts_with(cmd, "SetMotor") &&
-        (cmd.find("LWheelDist") != std::string::npos || cmd.find("RWheelDist") != std::string::npos) &&
-        cmd.find("LWheelDist 0 RWheelDist 0") == std::string::npos) {
+    if (starts_with(cmd, "SetMotor") && is_nonzero_wheel_cmd(cmd)) {
       wheels_moving = true;
       motors_active = true;
       last_motion_ms = now_ms;
@@ -191,6 +197,14 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       queue_aux(scmd);
       return;
     }
+  }
+
+  if (pending_side_brush_disable) {
+    pending_side_brush_disable = false;
+    write_uart_line(uart, "SetMotor SideBrushDisable");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
   }
 
   bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_good_scan_ms < 1500);
@@ -308,14 +322,20 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   if (aux_head != aux_tail) {
     std::string cmd = aux_queue[aux_head];
     aux_head = (aux_head + 1) % AUX_CAP;
-    if (starts_with(cmd, "SetMotor") &&
-        (cmd.find("LWheelDist") != std::string::npos || cmd.find("RWheelDist") != std::string::npos) &&
-        cmd.find("LWheelDist 0 RWheelDist 0") == std::string::npos) {
+    if (starts_with(cmd, "SetMotor") && is_nonzero_wheel_cmd(cmd)) {
       wheels_moving = true;
       motors_active = true;
       last_motion_ms = now_ms;
     }
     write_uart_line(uart, cmd);
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+
+  if (pending_side_brush_disable) {
+    pending_side_brush_disable = false;
+    write_uart_line(uart, "SetMotor SideBrushDisable");
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;
     return;

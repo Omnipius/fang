@@ -66,13 +66,33 @@ def _toggle_brush_off_mqtt(mgr, bid: str, val):
         mgr.mqtt_bridge.publish_state()
 
 
+def _persist_mqtt_suction(mgr, clean: str) -> None:
+    try:
+        from robot_profiles import get_active_robot, update_robot_tuning
+        from robot_profiles_helpers import has_robots_file
+        if has_robots_file():
+            update_robot_tuning(get_active_robot()["id"], {"suction_preset": clean})
+    except Exception as exc:
+        mgr.get_logger().warning(f"Persist MQTT suction preset error: {exc}")
+
+
+def _push_mqtt_suction(mgr, clean: str) -> None:
+    if not mgr.is_running():
+        return
+    try:
+        mgr.call_driver("POST", "/internal/suction_preset", {"preset": clean}, timeout=8.0)
+    except Exception as exc:
+        mgr.get_logger().warning(f"MQTT suction preset error: {exc}")
+
+
 def _set_suction_preset_mqtt(mgr, preset: str):
-    mgr.suction_preset = preset
-    if mgr.is_running():
-        try:
-            mgr.call_driver("POST", "/internal/suction_preset", {"preset": preset}, timeout=8.0)
-        except Exception as exc:
-            mgr.get_logger().warning(f"MQTT suction preset error: {exc}")
+    clean = str(preset or "").strip().lower()
+    if clean not in ("eco", "normal", "turbo"):
+        mgr.get_logger().warning(f"Ignoring invalid MQTT suction preset: {preset!r}")
+        return
+    mgr.suction_preset = clean
+    _persist_mqtt_suction(mgr, clean)
+    _push_mqtt_suction(mgr, clean)
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_state()
 
@@ -117,6 +137,14 @@ def create_app():
     mission = CleanMissionRunner(mgr)
     calibrator = KinematicsCalibrator(ROBOT_HOST, ROBOT_PORT, BRIDGE_SWITCH, SUPERVISOR_TOKEN, logger=mgr.get_logger())
     mgr.calibrator = calibrator
+    try:
+        from robot_profiles import get_active_robot
+        from robot_profiles_helpers import has_robots_file
+        from web.routes_robots import _sync_active_mgr_fields
+        if has_robots_file():
+            _sync_active_mgr_fields(mgr, calibrator, get_active_robot())
+    except Exception as exc:
+        mgr.get_logger().warning(f"Active robot startup sync skipped: {exc}")
     atexit.register(mgr.stop_stack)
 
     on_toggle_keepout, on_stop, on_dock = make_mqtt_handlers(mgr, mission)

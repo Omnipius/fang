@@ -3123,7 +3123,6 @@ test('Wave AP: v38 UI/UX fixes (hidden CSS, pointercancel, validation, dirty gua
   assert.match(css, /@media\(max-width:520px\)\{\s*\.tuning-row\{grid-template-columns:1fr/);
   assert.match(html, /id="robot_dlg_status"/);
   assert.match(html, /id="rd_port"[^>]*required/);
-  assert.match(html, /id="cal_auto_msg"[^>]*aria-live="polite"/);
 
   const calls = [];
   const { sandbox, getEl } = loadAppSandbox(async (url, opts) => {
@@ -3223,4 +3222,58 @@ test('Wave AP: v38 UI/UX fixes (hidden CSS, pointercancel, validation, dirty gua
   sandbox.applyMenuOffset(fakeBody, { left: 260, right: 320 });
   assert.equal(fakeBody.style.left, '');
   assert.equal(fakeBody.style.right, '');
+});
+
+test('Wave AQ: v39 UI/UX fixes (switchRobot map refresh, pose race, int tuning, epochs, aria-describedby)', async () => {
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(css, /\.tuning-row button,\.tuning-row input\[type="checkbox"\]\{justify-self:start\}/);
+  assert.doesNotMatch(html, /id="cal_auto_msg"[^>]*aria-live/);
+
+  const calls = [];
+  const { sandbox, getEl } = loadAppSandbox(async (url, opts) => {
+    calls.push({ url, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+    if (url === 'api/meta') return { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0], chassis_shape: 'd_shape' }) };
+    if (url === 'api/floors') return { ok: true, status: 200, json: async () => ({ active_floor: 'main', floors: [{ id: 'main', name: 'Main' }] }) };
+    if (url === 'api/zones') return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url === 'api/robots') return { ok: true, status: 200, json: async () => ({ active_robot: 'default', robots: [{ id: 'default', name: 'B1', model: 'generic_round', host: '10.0.0.1', port: 9100, default_floor: 'main', tuning: { stop_dist_mm: 2 } }, { id: 'r2', name: 'B2', model: 'generic_rect', host: '10.0.0.2', port: 9100, default_floor: 'main', tuning: {} }], models: [{ id: 'generic_round', label: 'Round' }], tuning_schema: [{ key: 'stop_dist_mm', label: 'Stop Buffer', group: 'driving', type: 'int', unit: 'mm', min: 0, max: 5, step: 1, default: 2 }] }) };
+    if (url === 'api/robots/r2/activate') return { ok: true, status: 200, json: async () => ({ success: true, active_robot: 'r2', robot: { id: 'r2', name: 'B2', default_floor: 'main' }, robots: [{ id: 'default', name: 'B1' }, { id: 'r2', name: 'B2', default_floor: 'main' }], models: [], tuning_schema: [] }) };
+    if (url.endsWith('/tuning')) return { ok: true, status: 200, json: async () => ({ success: true, tuning: { stop_dist_mm: 2 }, model_defaults: { stop_dist_mm: 2 }, tuning_schema: [{ key: 'stop_dist_mm', label: 'Stop Buffer', group: 'driving', type: 'int', unit: 'mm', min: 0, max: 5, step: 1, default: 2 }] }) };
+    if (url === 'api/calibration/auto_start') return { ok: true, status: 200, json: async () => ({ success: true, message: 'Auto-cal started' }) };
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => ({ active: true, saved: { chassis_shape: 'd_shape' }, draft: {} }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0], chassis_shape: 'd_shape' }; robotsData = { active_robot: 'default', robots: [{ id: 'default', name: 'B1' }, { id: 'r2', name: 'B2' }], models: [], tuning_schema: [] };`, sandbox);
+  // U1: switchRobot refreshes map image & updates lastActiveFloor
+  let mapRefreshSrc = '';
+  sandbox.refreshMapImg = (src) => { mapRefreshSrc = src; };
+  await sandbox.switchRobot('r2');
+  assert.match(mapRefreshSrc, /^api\/map\.png/);
+  assert.equal(vm.runInContext('lastActiveFloor', sandbox), 'main');
+  assert.equal(vm.runInContext('floorSwitchInFlight', sandbox), false);
+  // U2: applyPoseDraftResult does not clobber user who already changed mode
+  sandbox.setMode('draw_ko');
+  const dEp = vm.runInContext('drawEpoch', sandbox);
+  sandbox.applyPoseDraftResult(1.0, 2.0, 0.5, { success: true }, dEp - 1);
+  assert.equal(vm.runInContext('mode', sandbox), 'draw_ko');
+  // U6 + U12: aria-describedby on tuning row & integer validation rejects 2.7
+  await sandbox.openTuningModal();
+  const tnRow = getEl('tuning_body').children[1].children[1];
+  assert.equal(tnRow.children[2].id, 'tn_def_stop_dist_mm');
+  const tnInp = getEl('tn_stop_dist_mm');
+  tnInp.value = '2.7';
+  const errMsg = sandbox.readTuningField({ key: 'stop_dist_mm', label: 'Stop Buffer', type: 'int' }, {});
+  assert.match(errMsg, /whole number/i);
+  // U10: handlePointerCancel ignores unrelated pointerId & restores hint on match
+  sandbox.setMode('set_pose');
+  vm.runInContext(`activePointers.set(1, { x: 0, y: 0 }); activePointers.set(2, { x: 5, y: 5 }); poseDraft = { x: 1, y: 1, yaw: 0, pointerId: 1, phase: 'drag', dragged: false };`, sandbox);
+  sandbox.handlePointerCancel({ pointerId: 2 });
+  assert.ok(vm.runInContext('poseDraft', sandbox));
+  sandbox.handlePointerCancel({ pointerId: 1 });
+  assert.equal(vm.runInContext('poseDraft', sandbox), null);
+  // U3: startAutoCalAll sets activeCalibFlag
+  vm.runInContext(`calibModalEpoch = 1;`, sandbox);
+  await sandbox.startAutoCalAll();
+  assert.equal(vm.runInContext('activeCalibFlag', sandbox), true);
 });
