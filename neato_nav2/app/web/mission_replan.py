@@ -12,7 +12,7 @@ from PIL import Image
 from coverage_planner import plan_coverage
 from grid_ops import area_cells_for_m2, bfs_radius_component
 from live_replan import filter_uncleaned_edge_arcs, filter_uncleaned_furniture_loops, filter_uncleaned_stripes
-from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
+from web.paths import active_paths as _ap
 from web.mission_phase_helpers import pick_splice_start_idx
 from web.mission_replan_helpers import (
     append_chain_via_pt, append_wps_segs, diff_hit_at_wp, drive_xy_points,
@@ -58,7 +58,9 @@ def _read_gray(path: str) -> np.ndarray:
 
 
 def _compute_live_diff(mode: str):
-    base_arr, live_arr = _read_gray(MAP_PGM), _read_gray(LIVE_ENV_PGM)
+    from web.paths import active_paths
+    ap = active_paths()
+    base_arr, live_arr = _read_gray(ap["map_pgm"]), _read_gray(ap["live_env_pgm"])
     if base_arr.shape != live_arr.shape:
         return None
     raw = live_diff_raw(base_arr, live_arr, mode)
@@ -66,10 +68,12 @@ def _compute_live_diff(mode: str):
 
 
 def _diff_cache_key(mode: str, res: float):
-    if not (os.path.exists(LIVE_ENV_PGM) and os.path.exists(MAP_PGM)):
+    from web.paths import active_paths
+    ap = active_paths()
+    if not (os.path.exists(ap["live_env_pgm"]) and os.path.exists(ap["map_pgm"])):
         return None
     try:
-        return (mode, round(float(res), 4), os.path.getmtime(MAP_PGM), os.path.getmtime(LIVE_ENV_PGM))
+        return (mode, round(float(res), 4), ap["map_pgm"], os.path.getmtime(ap["map_pgm"]), os.path.getmtime(ap["live_env_pgm"]))
     except OSError:
         return None
 
@@ -220,7 +224,8 @@ class MissionReplanMixin:
         return filter_plan_zone_segs(plan.get("segments") or [], zid, bool(getattr(self, "_active_skip_furniture_loops", False)), self._is_zone_seg)
 
     def _build_single_zone_plan(self, target: list, all_z: list, zid: str, cur_xy: tuple):
-        plan = plan_coverage(target, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, lane_spacing_m=float(getattr(self, "_active_lane_spacing_m", 0.25)), start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=MAP_DISPLAY_PGM, live_env_pgm=LIVE_ENV_PGM, all_zones=all_z)
+        ap = _ap()
+        plan = plan_coverage(target, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], lane_spacing_m=float(getattr(self, "_active_lane_spacing_m", 0.25)), start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=ap["map_display_pgm"], live_env_pgm=ap["live_env_pgm"], all_zones=all_z)
         zps = plan.get("zone_plans") or []
         if not zps:
             return None

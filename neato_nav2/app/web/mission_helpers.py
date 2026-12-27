@@ -7,9 +7,8 @@ import os
 import time
 from typing import Optional
 
-from web.config import (
-    LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML, _ha_entity_for, _ha_get_state, _ha_press_button, calibrate_battery_pct,
-)
+from web.paths import active_paths as _active_paths
+from web.config import _ha_entity_for, _ha_get_state, _ha_press_button, calibrate_battery_pct
 from web.mission_eco import reset_stationary_pause_state, stripe_goal_already_covered, update_eco_motors, update_stationary_pause_eco
 from web.mission_helpers_ops import (
     close_eco_off_timer, engage_step_outcome, fuel_valid_flag, is_cleaning_active_status,
@@ -488,7 +487,8 @@ class MissionHelpersMixin:
         """Clear any ephemeral live map state so runs never inherit prior-run overlays."""
         if self.mgr.is_running():
             safe_call_driver(self.mgr, "/internal/live_env/reset", {}, timeout=5.0)
-        for p in (LIVE_ENV_DELTA, LIVE_ENV_PGM, LIVE_ENV_YAML):
+        ap = _active_paths()
+        for p in (ap["live_env_delta"], ap["live_env_pgm"], ap["live_env_yaml"]):
             safe_remove_path(os, p)
 
     def _driver_drift_aborted(self, st: str) -> bool:

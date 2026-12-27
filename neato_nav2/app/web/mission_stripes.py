@@ -7,7 +7,8 @@ import time
 
 from diagnostics import summarize_run_motion
 from live_replan import ENV_SIG_UNAVAILABLE, filter_uncleaned_stripes, zone_has_newly_opened_floor
-from web.config import ADDON_VERSION, LIVE_ENV_PGM, MAP_PGM
+from web.config import ADDON_VERSION
+from web.paths import active_paths as _ap
 from web.mission_eco import pause_motors_for_replan, wp_already_passed_or_covered
 from web.mission_phase_helpers import can_final_dock, next_drive_wp
 from web.mission_phases import _line_start_for_wp
@@ -69,7 +70,7 @@ class MissionStripesMixin:
     """Furniture edging, stripe sweep execution, and mission finalization."""
 
     def _eval_opened_trigger(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, wps: list, zone_poly, tracker):
-        opened = guard.eval_zone_opened(cur_env, pose_xy, MAP_PGM, LIVE_ENV_PGM, lambda: zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta, tracker=tracker))
+        ap = _ap(); opened = guard.eval_zone_opened(cur_env, pose_xy, ap["map_pgm"], ap["live_env_pgm"], lambda: zone_has_newly_opened_floor(ap["map_pgm"], ap["live_env_pgm"], zone_poly, self.mgr.meta, tracker=tracker))
         return (False, (float(wps[0]["x"]), float(wps[0]["y"]))) if opened else (None, None)
 
     def _eval_replan_trigger(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, wps: list, clearance_m: float, zone_poly, tracker):
@@ -94,7 +95,7 @@ class MissionStripesMixin:
         return new_fl, new_st
 
     def _fl_replan_needed(self, rs: dict, guard: ReplanGuard, cur_env: int, z_idx: int):
-        needed, sig = zone_needs_live_replan(rs["zone_plans"][z_idx], cur_env, guard.plan_env_ver, MAP_PGM, LIVE_ENV_PGM, getattr(self.mgr, "meta", None))
+        ap = _ap(); needed, sig = zone_needs_live_replan(rs["zone_plans"][z_idx], cur_env, guard.plan_env_ver, ap["map_pgm"], ap["live_env_pgm"], getattr(self.mgr, "meta", None))
         if not needed:
             guard.plan_env_ver = cur_env
             return None

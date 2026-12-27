@@ -98,8 +98,21 @@ def mirror_checkpoint_ha(ctrl, ha_ckpt: str, raw_img, yaml_text: str):
         ctrl.get_logger().warning(f"HA checkpoint mirror skipped: {exc}")
 
 
+def checkpoint_targets() -> tuple:
+    from web.paths import active_paths, ha_floor_mirror_dir
+    ckpt_dir, hd = os.path.join(active_paths()["maps_dir"], "checkpoint"), ha_floor_mirror_dir()
+    ha_ckpt = os.path.join(hd, "checkpoint") if hd else ""
+    has_ha = bool(ha_ckpt) and os.path.isdir(os.path.dirname(ha_ckpt) or hd)
+    return ckpt_dir, ha_ckpt, [ckpt_dir] + ([ha_ckpt] if has_ha else [])
+
+
 def save_mapping_targets() -> list:
-    return ["/data/maps"] + (["/homeassistant/neato_nav2"] if os.path.isdir("/homeassistant") else [])
+    from web.paths import active_paths, ha_floor_mirror_dir
+    targets = [active_paths()["maps_dir"]]
+    hd = ha_floor_mirror_dir()
+    if hd and os.path.isdir(os.path.dirname(hd) or hd):
+        targets.append(hd)
+    return targets
 
 
 def build_save_response(w: int, h: int, res: float, ox: float, oy: float, cardinal_deg: float, clean_stats, pg_saved: bool, sf_stats: dict, dock_cal: dict, aligned_dock) -> dict:

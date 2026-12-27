@@ -272,14 +272,15 @@ class TestTiltRayFilterAndMapLayers(unittest.TestCase):
             Image.fromarray(ir_arr, mode="L").save(os.path.join(td, "map_ir.pgm"), format="PPM")
             live_p = os.path.join(td, "map_live_plan.pgm")
             Image.fromarray(live, mode="L").save(live_p, format="PPM")
-            old = (routes_map.MAP_PGM, routes_map.MAP_LIDAR_PGM, routes_map.MAP_IR_PGM, routes_map.MAP_DISPLAY_PGM, routes_map.LIVE_ENV_PGM, routes_map.SENSOR_FEATURES_JSON)
-            try:
-                routes_map.MAP_PGM = os.path.join(td, "map.pgm")
-                routes_map.MAP_LIDAR_PGM = os.path.join(td, "map_lidar.pgm")
-                routes_map.MAP_IR_PGM = os.path.join(td, "map_ir.pgm")
-                routes_map.MAP_DISPLAY_PGM = os.path.join(td, "map_display.pgm")
-                routes_map.LIVE_ENV_PGM = live_p
-                routes_map.SENSOR_FEATURES_JSON = os.path.join(td, "missing_sf.json")
+            ap_mock = {
+                "map_pgm": os.path.join(td, "map.pgm"),
+                "map_lidar_pgm": os.path.join(td, "map_lidar.pgm"),
+                "map_ir_pgm": os.path.join(td, "map_ir.pgm"),
+                "map_display_pgm": os.path.join(td, "map_display.pgm"),
+                "live_env_pgm": live_p,
+                "sensor_features_json": os.path.join(td, "missing_sf.json"),
+            }
+            with __import__("unittest.mock", fromlist=["patch"]).patch("web.paths.active_paths", return_value=ap_mock):
                 import io
                 p_both = routes_map._render_static_map_png("composite", None, True, True)
                 p_no_ir = routes_map._render_static_map_png("composite", None, True, False)
@@ -307,8 +308,6 @@ class TestTiltRayFilterAndMapLayers(unittest.TestCase):
                     rgb = np.array(Image.open(io.BytesIO(png)))
                     self.assertEqual(tuple(int(v) for v in rgb[30, 10]), exp_rgb)
                 self.assertEqual(len(pngs), 4)
-            finally:
-                (routes_map.MAP_PGM, routes_map.MAP_LIDAR_PGM, routes_map.MAP_IR_PGM, routes_map.MAP_DISPLAY_PGM, routes_map.LIVE_ENV_PGM, routes_map.SENSOR_FEATURES_JSON) = old
 
 
 if __name__ == "__main__":

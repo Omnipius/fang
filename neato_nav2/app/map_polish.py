@@ -115,9 +115,10 @@ def extract_wall_adjacent_legs(raw_occ: np.ndarray, nav_free: np.ndarray, close_
 
 
 def _load_dock_cal_file() -> dict:
-    from web.paths import active_paths, get_ha_mirror_dir
-    ha_dir = get_ha_mirror_dir()
-    cands = (active_paths()["dock_cal_json"], os.path.join(ha_dir, "dock_calibration.json")) if ha_dir else (active_paths()["dock_cal_json"],)
+    from web.paths import active_paths, ha_floor_mirror_dir
+    ap = active_paths()
+    ha_dir = ha_floor_mirror_dir()
+    cands = (ap["dock_cal_json"], os.path.join(ha_dir, "dock_calibration.json")) if ha_dir else (ap["dock_cal_json"],)
     data = _load_json_cached(cands)
     return data if isinstance(data, dict) else {}
 
@@ -176,7 +177,14 @@ def _resolve_rear_m(cal: dict, nav_arr, meta, pose: tuple, rear_wall_m):
     return measured if measured is not None else 0.28
 
 
+def _non_default_floor_active() -> bool:
+    from web.paths import DEFAULT_FLOOR_ID, get_active_floor_id, has_floors_index
+    return has_floors_index() and get_active_floor_id() != DEFAULT_FLOOR_ID
+
+
 def _default_origin_pose(meta):
+    if (isinstance(meta, dict) and meta.get("has_real_map") is False) or _non_default_floor_active():
+        return None
     return (0.0, 0.0, 0.0) if _pose_in_meta_bounds((0.0, 0.0, 0.0), meta) else None
 
 

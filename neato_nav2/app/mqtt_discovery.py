@@ -124,7 +124,26 @@ def _add_zone_switches(desired: dict, prefix: str, avail: list, device: dict, it
         desired[f"homeassistant/switch/{prefix}/{kind}_{zid}/config"] = cfg
 
 
-def build_discovery_map(prefix: str, robot_name: str, sw_version: str, zones: dict) -> dict:
+def _floor_option_label(f: dict) -> str:
+    return str(f.get("name") or f.get("id") or "").strip()
+
+
+def _add_floor_select(desired: dict, prefix: str, avail: list, device: dict, floors: list):
+    options = [lbl for f in (floors or []) if (lbl := _floor_option_label(f))]
+    if not options:
+        return
+    cfg = _base_cfg(prefix, avail, device, "floor", "Floor", "select")
+    cfg.update({
+        "command_topic": f"{prefix}/cmd/floor",
+        "state_topic": f"{prefix}/state",
+        "value_template": "{{ value_json.active_floor_name }}",
+        "options": options,
+        "icon": "mdi:layers-outline",
+    })
+    desired[f"homeassistant/select/{prefix}/floor/config"] = cfg
+
+
+def build_discovery_map(prefix: str, robot_name: str, sw_version: str, zones: dict, floors: list = None) -> dict:
     """Build complete Home Assistant MQTT Discovery topic->payload map."""
     device = device_block(prefix, robot_name, sw_version)
     avail = [{"topic": f"{prefix}/availability"}]
@@ -132,6 +151,7 @@ def build_discovery_map(prefix: str, robot_name: str, sw_version: str, zones: di
     _add_core_entities(desired, prefix, avail, device)
     _add_binary_sensors(desired, prefix, avail, device)
     _add_buttons(desired, prefix, avail, device, zones)
+    _add_floor_select(desired, prefix, avail, device, floors)
     _add_zone_switches(desired, prefix, avail, device, zones.get("keepout_zones", []), "keepout", "Keep-Out", "mdi:cancel")
     _add_zone_switches(desired, prefix, avail, device, zones.get("brush_off_zones", []), "brush_off", "Brush-Off", "mdi:brush-off")
     return desired

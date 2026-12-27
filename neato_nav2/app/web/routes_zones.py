@@ -9,7 +9,7 @@ from aiohttp import web
 from coverage_planner import plan_coverage
 from kinematic_sim import simulate_plan
 from kinematics_calibrator import load_kinematics
-from web.config import KEEPOUT_PGM, KEEPOUT_YAML, MAP_DISPLAY_PGM, MAP_PGM
+from web.paths import active_paths
 from web.routes_control import run_bg
 
 
@@ -26,19 +26,21 @@ def _select_zones(all_z: list, zone_ids: list) -> list:
 
 
 def _compute_preview(mgr, zone_ids: list) -> dict:
-    mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+    ap = active_paths()
+    mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
     all_z = mgr.zones_mgr.get_all()["cleaning_zones"]
     sel = _select_zones(all_z, zone_ids) if zone_ids else list(all_z)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
-    return plan_coverage(sel, mgr.meta, MAP_PGM, KEEPOUT_PGM, start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=MAP_DISPLAY_PGM, all_zones=all_z)
+    return plan_coverage(sel, mgr.meta, ap["map_pgm"], ap["keepout_pgm"], start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=ap["map_display_pgm"], all_zones=all_z)
 
 
 def _compute_simulation(mgr, zone_ids: list) -> dict:
+    ap = active_paths()
     plan = _compute_preview(mgr, zone_ids)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     sxy = (float(amcl[0]), float(amcl[1]))
     syaw = float(amcl[2]) if len(amcl) >= 3 else 0.0
-    sim = simulate_plan(plan, MAP_PGM, mgr.meta, keepout_pgm=KEEPOUT_PGM, start_xy=sxy, start_yaw=syaw, kinematics=load_kinematics())
+    sim = simulate_plan(plan, ap["map_pgm"], mgr.meta, keepout_pgm=ap["keepout_pgm"], start_xy=sxy, start_yaw=syaw, kinematics=load_kinematics())
     return {"preview": plan, **sim}
 
 
@@ -173,7 +175,7 @@ def _make_keepout_handlers(mgr) -> dict:
 async def _h_dividers_add(mgr, request):
     data = await _read_json_dict(request)
     try:
-        res = await run_bg(mgr.zones_mgr.add_divider, data.get("points"), mgr.meta, MAP_PGM)
+        res = await run_bg(mgr.zones_mgr.add_divider, data.get("points"), mgr.meta, active_paths()["map_pgm"])
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
     _publish_discovery(mgr)
@@ -181,7 +183,7 @@ async def _h_dividers_add(mgr, request):
 
 
 async def _h_dividers_del(mgr, request):
-    deleted, zones = await run_bg(mgr.zones_mgr.delete_divider, request.match_info["id"], mgr.meta, MAP_PGM)
+    deleted, zones = await run_bg(mgr.zones_mgr.delete_divider, request.match_info["id"], mgr.meta, active_paths()["map_pgm"])
     _publish_discovery(mgr)
     return web.json_response({"success": deleted, "cleaning_zones": zones})
 
@@ -197,7 +199,7 @@ async def _h_room_rename(mgr, request):
 
 
 async def _h_reset_rooms(mgr, _request):
-    zones = await run_bg(mgr.zones_mgr.clear_dividers, mgr.meta, MAP_PGM)
+    zones = await run_bg(mgr.zones_mgr.clear_dividers, mgr.meta, active_paths()["map_pgm"])
     _publish_discovery(mgr)
     return web.json_response({"success": True, "message": "Merged into Whole Floor", "cleaning_zones": zones})
 

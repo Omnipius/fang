@@ -7,7 +7,8 @@ import subprocess
 import time
 import urllib.request
 
-from web.config import DRIVER_URL, KEEPOUT_PGM, KEEPOUT_YAML, MAP_PGM, load_map_meta
+from web.config import DRIVER_URL, load_map_meta
+from web.paths import active_paths
 
 
 class MappingManagerMixin:
@@ -66,7 +67,8 @@ class MappingManagerMixin:
         """Launch Nav2 + isolated parallel slam_toolbox for quiet brushless 2 cm auto-remapping."""
         if self.is_running():
             self.stop_stack()
-        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+        ap = active_paths()
+        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
         self.logger.info("Launching quiet remap stack (Nav2 + parallel slam_toolbox)...")
         with self._proc_lock:
             self.proc = subprocess.Popen(["ros2", "launch", "/app/remap_launch.py"], start_new_session=True)
@@ -81,10 +83,12 @@ class MappingManagerMixin:
         return self._finish_remap_start()
 
     def _refresh_after_map_save(self):
+        ap = active_paths()
         self.meta = load_map_meta()
         self.last_preview = {"waypoints": [], "segments": [], "stats": {}}
-        self.zones_mgr.recompute_rooms(self.meta, MAP_PGM)
-        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+        self.zones_mgr.recompute_rooms(self.meta, ap["map_pgm"])
+        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+        self.zones_version = int(getattr(self, "zones_version", 0)) + 1
         if getattr(self, "mqtt_bridge", None):
             self.mqtt_bridge.publish_discovery()
 
@@ -152,7 +156,7 @@ class MappingManagerMixin:
     def stop_mapping(self) -> dict:
         saved_explore = self._stop_active_mapping_rpc() if self._in_mapping_or_remap() else False
         res = self.stop_stack()
-        if saved_explore and os.path.exists(MAP_PGM):
+        if saved_explore and os.path.exists(active_paths()["map_pgm"]):
             self._safe_refresh_after_save()
         return res
 

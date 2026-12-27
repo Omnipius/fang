@@ -148,7 +148,7 @@ class QuietRemapTests(unittest.TestCase):
             ):
                 res = mapper.save_mapping()
         self.assertTrue(res["success"])
-        self.assertEqual(rebuilt_dirs, ["/data/maps"])
+        self.assertEqual([p.replace("\\", "/") for p in rebuilt_dirs], ["/data/maps"])
 
     def test_remap_low_battery_returns_stop_save_instead_of_killing_slam(self):
         from web.mission_helpers import MissionHelpersMixin

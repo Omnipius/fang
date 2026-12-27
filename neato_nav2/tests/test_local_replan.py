@@ -210,7 +210,7 @@ class TestLocalReplan(unittest.TestCase):
         totals = []
         runner = self._mock_fl_runner(meta, totals)
         rs = {"zone_plans": [zp_fl], "step_done": 3}
-        with patch("web.transit_replan.MAP_PGM", bp), patch("web.transit_replan.LIVE_ENV_PGM", lp), patch("web.transit_replan.KEEPOUT_PGM", ""), patch("web.transit_replan.MAP_DISPLAY_PGM", ""):
+        with patch("web.transit_replan._ap", return_value={"map_pgm": bp, "live_env_pgm": lp, "keepout_pgm": "", "map_display_pgm": ""}):
             ok = try_local_fl_replan(runner, rs, fl, w_idx=3, fl_idx=0, z_idx=0, zone_poly=poly, pose_xy=(1.25, 2.2), blocked=True, cur_env=2, guard=g, target_xy=(2.7, 2.2), active_floops=[fl])
         self.assertTrue(ok)
         self.assertEqual(zp_fl["furniture_edge_waypoints"][0], fl)

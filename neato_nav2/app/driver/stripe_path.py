@@ -133,7 +133,9 @@ class StripePathMixin:
 
     def _is_world_keepout(self, x: float, y: float) -> bool:
         """Return True if world point (x, y) falls inside an enabled keepout zone."""
-        yaml_p, pgm_p = "/data/maps/keepout_mask.yaml", "/data/maps/keepout_mask.pgm"
+        from web.paths import active_paths
+        ap = active_paths()
+        yaml_p, pgm_p = ap["keepout_yaml"], ap["keepout_pgm"]
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return False
         try:

@@ -39,6 +39,8 @@ class MqttBridge:
         on_resume=None,
         on_toggle_brush_off=None,
         on_suction_preset=None,
+        on_select_floor=None,
+        get_floors_fn=None,
         discovery_store_path: str = None,
     ):
         self.zones_mgr = zones_mgr
@@ -52,6 +54,8 @@ class MqttBridge:
         self.on_resume = on_resume
         self.on_toggle_brush_off = on_toggle_brush_off
         self.on_suction_preset = on_suction_preset
+        self.on_select_floor = on_select_floor
+        self.get_floors_fn = get_floors_fn
         self.get_state_fn = get_state_fn
         self.logger = logger
         self.sw_version = str(sw_version or "0.0.1-alpha.1")
@@ -226,6 +230,14 @@ class MqttBridge:
         if self.on_suction_preset is not None and preset in ("eco", "normal", "turbo"):
             self.on_suction_preset(preset)
 
+    def _handle_floor_select(self, payload: str):
+        if self.on_select_floor is None:
+            return
+        want = payload.strip()
+        if not want:
+            return
+        self.on_select_floor(want)
+
     def _dispatch_prefix_cmd(self, topic: str, payload: str):
         if topic.startswith(f"{self.prefix}/cmd/clean/"):
             self.on_clean_zone(topic.split(f"{self.prefix}/cmd/clean/", 1)[1])
@@ -240,6 +252,7 @@ class MqttBridge:
             f"{self.prefix}/cmd/clean_zones": lambda: self._handle_clean_zones(payload),
             f"{self.prefix}/cmd/vacuum": lambda: self._handle_vacuum_cmd(payload),
             f"{self.prefix}/cmd/fan_speed": lambda: self._handle_fan_speed(payload),
+            f"{self.prefix}/cmd/floor": lambda: self._handle_floor_select(payload),
             f"{self.prefix}/cmd/stop": lambda: self.on_stop(),
             f"{self.prefix}/cmd/dock": lambda: self.on_dock(),
             f"{self.prefix}/cmd/clear_error": lambda: self.on_clear_error() if self.on_clear_error else None,
@@ -268,7 +281,8 @@ class MqttBridge:
         return device_block(self.prefix, self.robot_name, self.sw_version)
 
     def _build_discovery_map(self, zones: dict) -> dict:
-        return build_discovery_map(self.prefix, self.robot_name, self.sw_version, zones)
+        floors = self.get_floors_fn() if self.get_floors_fn is not None else None
+        return build_discovery_map(self.prefix, self.robot_name, self.sw_version, zones, floors=floors)
 
     @staticmethod
     def _ko_state_payload(ko: dict) -> str:

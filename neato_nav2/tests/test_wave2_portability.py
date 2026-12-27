@@ -67,6 +67,9 @@ class _FakeRouter:
     def add_post(self, path, handler):
         self.routes.append(("POST", path, handler))
 
+    def add_patch(self, path, handler):
+        self.routes.append(("PATCH", path, handler))
+
     def add_delete(self, path, handler):
         self.routes.append(("DELETE", path, handler))
 
@@ -202,11 +205,12 @@ class FloorRoutesTests(unittest.TestCase):
             mgr, mission = _FakeMgr(), _FakeMission("idle")
             app = type("App", (), {"router": _FakeRouter()})()
             rf.register_floor_routes(app, mgr, mission)
-            self.assertEqual(len(app.router.routes), 4)
+            self.assertEqual(len(app.router.routes), 5)
             self.assertEqual(_resp_json(asyncio.run(rf._h_list_floors(_FakeReq())))["active_floor"], "main_floor")
-            self.assertEqual(asyncio.run(rf._h_create_floor(_FakeReq({"name": ""}))).status, 400)
-            self.assertEqual(asyncio.run(rf._h_create_floor(_FakeReq({"name": "Basement"}))).status, 201)
-            self.assertEqual(asyncio.run(rf._h_create_floor(_FakeReq({"name": "Basement"}))).status, 409)
+            self.assertEqual(asyncio.run(rf._h_create_floor(mgr, _FakeReq({"name": ""}))).status, 400)
+            self.assertEqual(asyncio.run(rf._h_create_floor(mgr, _FakeReq({"name": "Basement"}))).status, 201)
+            self.assertEqual(asyncio.run(rf._h_create_floor(mgr, _FakeReq({"name": "Basement"}))).status, 409)
+            self.assertEqual(asyncio.run(rf._h_rename_floor(mgr, _FakeReq({"name": "Lower Level"}, match_info={"id": "basement"}))).status, 200)
             mission.state = "running"
             self.assertEqual(asyncio.run(rf._h_activate_floor(mgr, mission, _FakeReq(match_info={"id": "basement"}))).status, 409)
             mission.state = "idle"
@@ -216,9 +220,9 @@ class FloorRoutesTests(unittest.TestCase):
             self.assertEqual(act.status, 200)
             self.assertFalse(mgr.running)
             self.assertEqual(_resp_json(act)["active_floor"], "basement")
-            self.assertEqual(asyncio.run(rf._h_delete_floor(_FakeReq(match_info={"id": "basement"}))).status, 409)
-            self.assertEqual(asyncio.run(rf._h_delete_floor(_FakeReq(match_info={"id": "missing"}))).status, 404)
-            self.assertEqual(asyncio.run(rf._h_delete_floor(_FakeReq(match_info={"id": "main_floor"}))).status, 200)
+            self.assertEqual(asyncio.run(rf._h_delete_floor(mgr, _FakeReq(match_info={"id": "basement"}))).status, 409)
+            self.assertEqual(asyncio.run(rf._h_delete_floor(mgr, _FakeReq(match_info={"id": "missing"}))).status, 404)
+            self.assertEqual(asyncio.run(rf._h_delete_floor(mgr, _FakeReq(match_info={"id": "main_floor"}))).status, 200)
 
 
 class MapYamlMqttAndSafetyTests(unittest.TestCase):

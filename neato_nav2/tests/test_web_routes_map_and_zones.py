@@ -140,7 +140,7 @@ class RoutesMapTests(unittest.TestCase):
             for p in (mp, dp, rp, lp, ip, lv):
                 _save_gray(p, 254)
             mgr = _make_map_mgr()
-            with patch.multiple(rm, MAP_PGM=mp, MAP_DISPLAY_PGM=dp, MAP_RAW_PGM=rp, MAP_LIDAR_PGM=lp, MAP_IR_PGM=ip, SENSOR_FEATURES_JSON=fj, LIVE_ENV_DELTA=lv, LIVE_ENV_PGM=lv, LIVE_ENV_YAML=lv), \
+            with patch("web.paths.active_paths", return_value={"maps_dir": td, "map_pgm": mp, "map_display_pgm": dp, "map_raw_pgm": rp, "map_lidar_pgm": lp, "map_ir_pgm": ip, "sensor_features_json": fj, "live_env_delta": lv, "live_env_pgm": lv, "live_env_yaml": lv}), \
                  patch("web.routes_map.Image.open", side_effect=_closing_open), \
                  patch("web.routes_map.load_map_meta", return_value=mgr.meta), \
                  patch("web.routes_map.reconstruct_multilayer_maps", return_value={"lidar": np.full((20, 20), 254, np.uint8), "display": np.full((20, 20), 254, np.uint8), "nav": np.full((20, 20), 254, np.uint8), "islands": [], "specular_mask": None, "furniture_outlines": [], "stats": {"ok": 1}}), \

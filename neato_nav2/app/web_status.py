@@ -77,6 +77,17 @@ def _set_suction_preset_mqtt(mgr, preset: str):
         mgr.mqtt_bridge.publish_state()
 
 
+def _select_floor_mqtt(mgr, mission, choice: str):
+    from web.paths import list_floors
+    from web.routes_floors import activate_floor_sync
+    info = list_floors()
+    want = choice.strip().lower()
+    fid = next((f["id"] for f in info.get("floors", []) if str(f.get("name", "")).lower() == want or str(f.get("id", "")).lower() == want), choice)
+    body, code = activate_floor_sync(mgr, mission, fid)
+    if code != 200:
+        mgr.get_logger().warning(f"MQTT floor switch rejected ({choice}): {body.get('error')}")
+
+
 def create_app():
     ensure_floors_migrated()
     meta = load_map_meta()
@@ -102,6 +113,8 @@ def create_app():
         on_resume=mission.resume,
         on_toggle_brush_off=lambda bid, val: _toggle_brush_off_mqtt(mgr, bid, val),
         on_suction_preset=lambda preset: _set_suction_preset_mqtt(mgr, preset),
+        on_select_floor=lambda choice: _select_floor_mqtt(mgr, mission, choice),
+        get_floors_fn=lambda: __import__("web.paths", fromlist=["list_floors"]).list_floors().get("floors", []),
     )
     start_idle_watchdog(mgr, mission)
 

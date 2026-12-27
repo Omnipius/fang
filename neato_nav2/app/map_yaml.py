@@ -83,3 +83,108 @@ def classify_pgm_occ_free(arr: np.ndarray, meta: dict) -> tuple:
     norm = arr.astype(np.float32) / 255.0
     p_occ = norm if neg else (1.0 - norm)
     return (p_occ > occ_th), (p_occ < free_th)
+
+
+def _load_gray_array(pgm_path: str):
+    from PIL import Image
+    with open(pgm_path, "rb") as fp, Image.open(fp) as im:
+        return np.array(im.convert("L"), dtype=np.uint8)
+
+
+def _interior_has_walls_or_variance(arr: np.ndarray) -> bool:
+    inner = arr[1:-1, 1:-1]
+    if inner.size == 0 or np.any(inner < 100):
+        return True
+    return bool(np.unique(inner).size > 1)
+
+
+def is_placeholder_map(pgm_path: str, yaml_path: str = None) -> bool:
+    """Return True when pgm_path is missing or matches the shipped blank 160x160 box."""
+    if not (pgm_path and os.path.isfile(pgm_path)):
+        return True
+    try:
+        arr = _load_gray_array(pgm_path)
+    except Exception:
+        return True
+    if arr.shape != (160, 160):
+        return False
+    return not _interior_has_walls_or_variance(arr)
+
+
+def _to_trinary_u8(arr: np.ndarray, meta: dict) -> np.ndarray:
+    occ, free = classify_pgm_occ_free(arr, meta)
+    out = np.full(arr.shape, 205, dtype=np.uint8)
+    out[free] = 254
+    out[occ] = 0
+    return out
+
+
+def _rotated_world_bounds(h: int, w: int, res: float, ox: float, oy: float, yaw: float) -> tuple:
+    ct, st = math.cos(yaw), math.sin(yaw)
+    corners = [(0.0, 0.0), (w * res, 0.0), (0.0, h * res), (w * res, h * res)]
+    wxs = [ox + lx * ct - ly * st for lx, ly in corners]
+    wys = [oy + lx * st + ly * ct for lx, ly in corners]
+    return min(wxs), min(wys), max(wxs), max(wys)
+
+
+def _rotate_trinary_grid(tri: np.ndarray, meta: dict) -> tuple:
+    res = float(meta.get("resolution", 0.05))
+    ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
+    yaw = float(meta.get("origin_yaw", 0.0))
+    h, w = tri.shape
+    min_x, min_y, max_x, max_y = _rotated_world_bounds(h, w, res, ox, oy, yaw)
+    nw = max(1, int(math.ceil((max_x - min_x) / res)))
+    nh = max(1, int(math.ceil((max_y - min_y) / res)))
+    rr, cc = np.mgrid[0:nh, 0:nw]
+    wx = min_x + cc * res
+    wy = min_y + (nh - 1 - rr) * res
+    ct, st = math.cos(-yaw), math.sin(-yaw)
+    lx = (wx - ox) * ct - (wy - oy) * st
+    ly = (wx - ox) * st + (wy - oy) * ct
+    sc = np.rint(lx / res).astype(np.int32)
+    sr = h - 1 - np.rint(ly / res).astype(np.int32)
+    valid = (sr >= 0) & (sr < h) & (sc >= 0) & (sc < w)
+    out = np.full((nh, nw), 205, dtype=np.uint8)
+    out[valid] = tri[sr[valid], sc[valid]]
+    return out, min_x, min_y
+
+
+def _write_canonical_map(pgm_path: str, yaml_path: str, tri: np.ndarray, meta: dict, ox: float, oy: float) -> None:
+    from PIL import Image
+    tmp_p = f"{pgm_path}.tmp.{os.getpid()}.pgm"
+    Image.fromarray(tri, mode="L").save(tmp_p, format="PPM")
+    os.replace(tmp_p, pgm_path)
+    img_name = os.path.basename(pgm_path)
+    res = float(meta.get("resolution", 0.05))
+    yaml_txt = (
+        f"image: {img_name}\nmode: trinary\nresolution: {res}\n"
+        f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: 0\n"
+        f"occupied_thresh: 0.65\nfree_thresh: 0.196\n"
+    )
+    tmp_y = f"{yaml_path}.tmp.{os.getpid()}"
+    with open(tmp_y, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write(yaml_txt)
+    os.replace(tmp_y, yaml_path)
+
+
+def _map_files_exist(pgm_path: str, yaml_path: str) -> bool:
+    return bool(pgm_path and yaml_path and os.path.isfile(pgm_path) and os.path.isfile(yaml_path))
+
+
+def _meta_needs_normalize(meta: dict) -> bool:
+    return not (_is_standard_trinary(meta) and abs(float(meta.get("origin_yaw", 0.0))) <= 1e-4)
+
+
+def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
+    """Bake non-zero origin yaw, negate, or custom thresholds into canonical trinary PGM/YAML."""
+    if not _map_files_exist(pgm_path, yaml_path):
+        return False
+    meta = parse_map_yaml(yaml_path)
+    if not _meta_needs_normalize(meta):
+        return False
+    tri = _to_trinary_u8(_load_gray_array(pgm_path), meta)
+    ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
+    if abs(float(meta.get("origin_yaw", 0.0))) > 1e-4:
+        tri, ox, oy = _rotate_trinary_grid(tri, meta)
+    _write_canonical_map(pgm_path, yaml_path, tri, meta, ox, oy)
+    return True

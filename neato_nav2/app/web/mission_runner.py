@@ -11,7 +11,7 @@ from coverage_planner import plan_coverage
 from web.brush_guard import BrushGuard
 from web.cleaned_tracker import CleanedAreaTracker
 from live_replan import zone_live_env_sig
-from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
+from web.paths import active_paths
 from web.transit_replan import TransitPreReplanner
 from web.mission_helpers import MissionHelpersMixin
 from web.mission_phases import MissionPhasesMixin
@@ -190,7 +190,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._active_lane_spacing_m = float(lane_spacing_m)
         self._active_skip_furniture_loops = bool(skip_furniture_loops)
         amcl = self.mgr.last_amcl or [0.0, 0.0, 0.0]
-        plan = plan_coverage(selected, self.mgr.meta, map_pgm=MAP_PGM, keepout_pgm=KEEPOUT_PGM, lane_spacing_m=float(lane_spacing_m), start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=MAP_DISPLAY_PGM, all_zones=all_zones)
+        ap = active_paths()
+        plan = plan_coverage(selected, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], lane_spacing_m=float(lane_spacing_m), start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=ap["map_display_pgm"], all_zones=all_zones)
         zone_plans = plan.get("zone_plans") or []
         if skip_furniture_loops:
             self._strip_furniture_from_plan(plan, zone_plans)
@@ -335,15 +336,16 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             raise RuntimeError(r.get("message") or "Undock failed")
 
     def _seed_one_zone_env_sig(self, zp: dict, init_ver: int, has_live: bool):
+        ap = active_paths()
         zp["_planned_env_ver"] = init_ver
         zp["_planned_env_sig"] = (
-            zone_live_env_sig(MAP_PGM, LIVE_ENV_PGM, zp.get("polygon") or [], self.mgr.meta)
+            zone_live_env_sig(ap["map_pgm"], ap["live_env_pgm"], zp.get("polygon") or [], self.mgr.meta)
             if has_live else None
         )
 
     def _seed_planned_env_sigs(self, rs: dict, init_ver: int):
         rs["planned_env_ver"] = init_ver
-        has_live = init_ver > 0 and os.path.exists(LIVE_ENV_PGM)
+        has_live = init_ver > 0 and os.path.exists(active_paths()["live_env_pgm"])
         for zp in rs["zone_plans"]:
             self._seed_one_zone_env_sig(zp, init_ver, has_live)
 

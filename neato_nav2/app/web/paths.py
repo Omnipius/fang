@@ -26,6 +26,15 @@ def get_ha_mirror_dir() -> str:
     return "/homeassistant/neato_nav2"
 
 
+def ha_floor_mirror_dir(floor_id: str = None, data_dir: str = None) -> str:
+    """Return floor-scoped HA mirror dir (root for main_floor, subdir for additional floors)."""
+    base = get_ha_mirror_dir()
+    if not base:
+        return ""
+    fid = slugify_floor_id(floor_id or get_active_floor_id(data_dir), DEFAULT_FLOOR_ID)
+    return base if fid == DEFAULT_FLOOR_ID else os.path.join(base, fid)
+
+
 def slugify_floor_id(name: str, fallback: str = "floor") -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", (name or "").strip().lower()).strip("_")
     return slug or fallback
@@ -191,6 +200,11 @@ def _seed_new_floor(fp: dict) -> None:
         _copy_if_exists(os.path.join(_PLACEHOLDER_MAPS_DIR, fname), os.path.join(fp["maps_dir"], fname))
     empty_zones = {"cleaning_zones": [], "keepout_zones": [], "brush_off_zones": [], "room_dividers": [], "room_labels": []}
     _atomic_write_json(fp["zones_json"], empty_zones)
+    try:
+        from map_layers import ensure_map_layers
+        ensure_map_layers(fp["maps_dir"])
+    except Exception:
+        pass
 
 
 def _floor_ids_set(idx: dict) -> set:
@@ -216,6 +230,19 @@ def create_floor(name: str, floor_id: str = "", data_dir: str = None) -> dict:
     idx["floors"].append(entry)
     save_floors_index(idx, dd)
     return entry
+
+
+def rename_floor(floor_id: str, new_name: str, data_dir: str = None) -> dict:
+    clean_name = _require_nonempty_floor_name(new_name)
+    dd = data_dir or get_data_dir()
+    idx = ensure_floors_migrated(dd)
+    fid = str(floor_id or "").strip()
+    for entry in idx.get("floors", []):
+        if str(entry.get("id")) == fid:
+            entry["name"] = clean_name
+            save_floors_index(idx, dd)
+            return dict(entry)
+    raise KeyError(f"Floor '{fid}' not found")
 
 
 def activate_floor(floor_id: str, data_dir: str = None) -> dict:

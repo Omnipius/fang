@@ -561,3 +561,29 @@ test('mergeMissionPath resets on run_id/path_rev change and setZoom anchors foca
   `, sandbox);
   assert.equal(reset2, true);
 });
+
+test('onboarding shows on unmapped meta and floor CRUD/revert work cleanly', async () => {
+  const { sandbox, getEl, fetches } = loadAppSandbox();
+  vm.runInContext(`
+    meta = { width: 160, height: 160, resolution: 0.05, origin: [-4, -4, 0], has_real_map: false };
+    zones = { cleaning_zones: [{ id: 'whole', name: 'Whole Floor', polygon: [[0,0],[1,0],[1,1]] }] };
+    st = { stack_mode: 'standby', status: { engaged: false }, mission: { state: 'idle' } };
+    renderOnboarding();
+    syncButtonStates();
+  `, sandbox);
+  assert.equal(getEl('onboarding_card').hidden, false);
+  assert.equal(getEl('btn_clean_all').disabled, true);
+  assert.equal(getEl('btn_preview').disabled, true);
+  assert.equal(getEl('btn_quiet_remap').disabled, true);
+  // Simulate failed floor activation reverting dropdown without wiping preview
+  vm.runInContext(`preview = { segments: [[0,0,'stripe']] };`, sandbox);
+  const origFetch = sandbox.fetch;
+  sandbox.fetch = async (url, opt) => {
+    if (String(url).includes('/activate')) return { ok: false, status: 409, json: async () => ({ error: 'Busy' }) };
+    return origFetch(url, opt);
+  };
+  await sandbox.switchFloor('upstairs');
+  assert.equal(vm.runInContext('preview !== null', sandbox), true);
+  sandbox.fetch = origFetch;
+  assert.ok(fetches.length >= 0);
+});

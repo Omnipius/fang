@@ -457,13 +457,13 @@ class FurnitureMapAndLiveReplanTests(unittest.TestCase):
 
             # Deleting a feature updates sensor_features.json + map_ir.pgm without mutating map.pgm.
             mgr = types.SimpleNamespace(meta={"resolution": res, "origin": [0.0, 0.0, 0.0]})
-            with mock.patch.multiple(
-                routes_map,
-                MAP_PGM=os.path.join(tmp, "map.pgm"),
-                MAP_LIDAR_PGM=os.path.join(tmp, "map_lidar.pgm"),
-                MAP_IR_PGM=os.path.join(tmp, "map_ir.pgm"),
-                SENSOR_FEATURES_JSON=sf_path,
-            ):
+            with mock.patch("web.paths.active_paths", return_value={
+                "maps_dir": tmp,
+                "map_pgm": os.path.join(tmp, "map.pgm"),
+                "map_lidar_pgm": os.path.join(tmp, "map_lidar.pgm"),
+                "map_ir_pgm": os.path.join(tmp, "map_ir.pgm"),
+                "sensor_features_json": sf_path,
+            }):
                 dres = routes_map._delete_sensor_feature_sync(mgr, "pt_1")
             self.assertTrue(dres["success"])
             self.assertEqual(dres["remaining"], 1)

@@ -23,16 +23,32 @@ from web.routes_control_helpers import (
 STATIC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static"))
 
 
+def _lookup_floor_name(floors: list, af: str) -> str:
+    return next((str(f.get("name") or af) for f in floors if str(f.get("id")) == af), af)
+
+
+def _active_floor_info() -> tuple:
+    try:
+        from web.paths import list_floors
+        info = list_floors()
+        af = str(info.get("active_floor") or "main_floor")
+        return af, _lookup_floor_name(info.get("floors", []), af)
+    except Exception:
+        return "main_floor", "Main Floor"
+
+
 def build_mqtt_state(mgr, mission) -> dict:
     live = mgr.get_live_state()
     s, ms, err = live["status"], mission.get_status(), (mgr.error_state or {})
     fuel_valid, last_fuel, ext_pwr = resolve_standby_telemetry(mgr, s)
+    af_id, af_name = _active_floor_info()
     return {
         "state": derive_top_state(mgr, live, ms, eff_ext_pwr=ext_pwr), "version": ADDON_VERSION,
         "engaged": s.get("engaged", False), "fuel_pct": s.get("fuel_pct", 0),
         "fuel_valid": fuel_valid, "last_known_fuel_pct": last_fuel,
         "raw_fuel_pct": s.get("raw_fuel_pct", 0), "ext_pwr": ext_pwr,
         "suction_preset": getattr(mgr, "suction_preset", "normal"),
+        "active_floor": af_id, "active_floor_name": af_name,
         "amcl": s.get("amcl", [0, 0, 0]), "mission_state": ms["state"],
         "active_zones": ms["active_zones"], "wp_index": ms["wp_index"],
         "wp_total": ms["wp_total"], "mission_message": ms["message"],

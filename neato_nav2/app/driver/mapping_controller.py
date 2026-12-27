@@ -16,6 +16,7 @@ from driver.dock_geometry import estimate_rear_dock_angle, estimate_side_dock_wa
 from driver.mapping_lifecycle_helpers import (
     apply_tcp_keepalive,
     build_save_response,
+    checkpoint_targets,
     checkpoint_yaml_text,
     connect_bridge_tcp,
     dispatch_mapping_mode,
@@ -313,7 +314,8 @@ class MappingControllerMixin:
             self._destroy_client_quiet(cli)
 
     def _serialize_slam_posegraph(self, targets: list):
-        return self._serialize_posegraph_to("/data/maps", "map", targets)
+        from web.paths import active_paths
+        return self._serialize_posegraph_to(active_paths()["maps_dir"], "map", targets)
 
     @staticmethod
     def _build_raw_map_from_msg(msg) -> tuple:
@@ -344,13 +346,9 @@ class MappingControllerMixin:
         exported = builder.export_raw_map()
         return (exported, None) if exported is not None else (None, "No 2 cm Chamfer-locked scans integrated yet")
 
-    def _persist_remap_sensor_features(self, maps_dir: str = "/data/maps") -> dict:
-        return persist_remap_sensor_features(
-            self, maps_dir,
-            load_fn=load_sensor_features,
-            save_fn=save_sensor_features,
-            mirror_fn=_mirror_to_ha,
-        )
+    def _persist_remap_sensor_features(self, maps_dir: str = None) -> dict:
+        from web.paths import active_paths
+        return persist_remap_sensor_features(self, maps_dir or active_paths()["maps_dir"], load_fn=load_sensor_features, save_fn=save_sensor_features, mirror_fn=_mirror_to_ha)
 
     @staticmethod
     def _remove_stale_posegraphs(targets: list):
@@ -361,6 +359,10 @@ class MappingControllerMixin:
             return False
         return self._serialize_posegraph_to(ckpt_dir, "map_checkpoint", targets)
 
+    def _maybe_mirror_checkpoint(self, ha_ckpt: str, targets: list, raw_img, yaml_text: str):
+        if ha_ckpt and ha_ckpt in targets:
+            mirror_checkpoint_ha(self, ha_ckpt, raw_img, yaml_text)
+
     def checkpoint_mapping(self, tag: str = "") -> dict:
         """Atomically save a non-destructive SLAM checkpoint without overwriting active map files."""
         with self._get_save_lock():
@@ -369,17 +371,16 @@ class MappingControllerMixin:
                 return {"success": False, "message": err}
             raw_arr, w, h, res, ox, oy = exported
             yaml_text, raw_img = checkpoint_yaml_text(res, ox, oy), Image.fromarray(raw_arr, mode="L")
-            ckpt_dir, ha_ckpt = "/data/maps/checkpoint", "/homeassistant/neato_nav2/checkpoint"
-            targets = [ckpt_dir] + ([ha_ckpt] if os.path.isdir("/homeassistant") else [])
+            ckpt_dir, ha_ckpt, targets = checkpoint_targets()
             pg_ok = self._checkpoint_posegraph(ckpt_dir, targets)
             self._write_checkpoint_dir(ckpt_dir, raw_img, yaml_text)
-            if ha_ckpt in targets:
-                mirror_checkpoint_ha(self, ha_ckpt, raw_img, yaml_text)
+            self._maybe_mirror_checkpoint(ha_ckpt, targets, raw_img, yaml_text)
             self.get_logger().info(f"[SLAM_CHECKPOINT] tag={tag or 'auto'} {w}x{h}@{res} origin=({ox},{oy}) posegraph={pg_ok}")
             return {"success": True, "tag": tag, "posegraph_saved": pg_ok, "meta": {"width": w, "height": h, "resolution": res, "origin": [ox, oy, 0.0]}}
 
-    def _persist_dock_calibration(self, cal_path: str = "/data/dock_calibration.json", dock_pose=None) -> dict:
-        return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path, dock_pose=dock_pose)
+    def _persist_dock_calibration(self, cal_path: str = None, dock_pose=None) -> dict:
+        from web.paths import active_paths
+        return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path or active_paths()["dock_cal_json"], dock_pose=dock_pose)
 
     def _safe_write_ha_mirror(self, ha_dir: str, raw_img, img, disp_img, yaml_text: str):
         try:
@@ -428,7 +429,8 @@ class MappingControllerMixin:
     def _with_bumper_aux(self, aux_layers, h: int, w: int, res: float, ox: float, oy: float, aligned_rot: bool):
         if aligned_rot or getattr(self, "mode", "") == "mapping":
             return aux_layers
-        feats = load_sensor_features("/data/maps/sensor_features.json")
+        from web.paths import active_paths
+        feats = load_sensor_features(active_paths()["sensor_features_json"])
         if not has_bumper_overhang(feats):
             return aux_layers
         return {**(aux_layers or {}), "bumper_mask": rasterize_bumper_overhangs(feats, h, w, res, ox, oy, min_hits=2)}
@@ -440,20 +442,23 @@ class MappingControllerMixin:
         return self._serialize_slam_posegraph(targets)
 
     def _finalize_save_layers(self, raw_arr, cleaned_arr, display_arr, rec, res, ox, oy, aux_layers, targets, aligned_rot):
+        from web.paths import active_paths
+        md = active_paths()["maps_dir"]
         use_2cm = getattr(self, "_remap_2cm", None) is not None
         if not use_2cm and aux_layers is None:
-            clear_aux_layers("/data/maps")
-        sf_stats = self._persist_remap_sensor_features("/data/maps") if use_2cm else {}
-        rebuild_layers_from_clean(rec["lidar"], display_arr, "/data/maps", res, ox, oy, raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"], nav_arr=cleaned_arr, bake_features_to_nav=False)
+            clear_aux_layers(md)
+        sf_stats = self._persist_remap_sensor_features(md) if use_2cm else {}
+        rebuild_layers_from_clean(rec["lidar"], display_arr, md, res, ox, oy, raw_arr=raw_arr, aux_layers=aux_layers, islands=rec["islands"], specular_mask=rec["specular_mask"], nav_arr=cleaned_arr, bake_features_to_nav=False)
         pg_saved = self._persist_or_clear_posegraph(targets, use_2cm or aligned_rot)
         return use_2cm, sf_stats, pg_saved
 
     def _write_save_targets(self, raw_arr, cleaned_arr, display_arr, yaml_text: str) -> list:
+        from web.paths import active_paths, ha_floor_mirror_dir
         raw_img, img, disp_img = Image.fromarray(raw_arr, mode="L"), Image.fromarray(cleaned_arr, mode="L"), Image.fromarray(display_arr, mode="L")
-        self._write_map_dir("/data/maps", raw_img, img, disp_img, yaml_text)
-        targets = save_mapping_targets()
-        if "/homeassistant/neato_nav2" in targets:
-            self._safe_write_ha_mirror("/homeassistant/neato_nav2", raw_img, img, disp_img, yaml_text)
+        self._write_map_dir(active_paths()["maps_dir"], raw_img, img, disp_img, yaml_text)
+        targets, hd = save_mapping_targets(), ha_floor_mirror_dir()
+        if hd and hd in targets:
+            self._safe_write_ha_mirror(hd, raw_img, img, disp_img, yaml_text)
         return targets
 
     def _save_mapping_locked(self) -> dict:

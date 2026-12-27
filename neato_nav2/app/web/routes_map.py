@@ -43,10 +43,12 @@ from web.routes_control import _json_bg, run_bg
 def _render_static_map_png(
     layer: str = "composite", meta: dict = None, show_lidar: bool = True, show_ir: bool = True, layer_flags: dict = None,
 ) -> bytes:
+    from web.paths import active_paths
+    ap = active_paths()
     paths = {
-        "MAP_PGM": MAP_PGM, "MAP_LIDAR_PGM": MAP_LIDAR_PGM, "MAP_IR_PGM": MAP_IR_PGM,
-        "MAP_DISPLAY_PGM": MAP_DISPLAY_PGM, "LIVE_ENV_PGM": LIVE_ENV_PGM,
-        "SENSOR_FEATURES_JSON": SENSOR_FEATURES_JSON,
+        "MAP_PGM": ap["map_pgm"], "MAP_LIDAR_PGM": ap["map_lidar_pgm"], "MAP_IR_PGM": ap["map_ir_pgm"],
+        "MAP_DISPLAY_PGM": ap["map_display_pgm"], "LIVE_ENV_PGM": ap["live_env_pgm"],
+        "SENSOR_FEATURES_JSON": ap["sensor_features_json"],
     }
     return _render_static_map_png_impl(layer, meta, show_lidar, show_ir, paths=paths, layer_flags=layer_flags)
 
@@ -114,9 +116,16 @@ def _apply_patches_to_file(path: str, patches: list) -> str:
     return f"{w}x{h}"
 
 
+def _active_map_paths():
+    from web.paths import active_paths
+    return active_paths()
+
+
 def _refresh_after_map_change(mgr):
+    ap = _active_map_paths()
     mgr.meta = load_map_meta()
-    mgr.zones_mgr.recompute_rooms(mgr.meta, MAP_PGM)
+    mgr.zones_mgr.recompute_rooms(mgr.meta, ap["map_pgm"])
+    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_discovery()
     if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
@@ -124,12 +133,19 @@ def _refresh_after_map_change(mgr):
 
 
 def _ensure_raw_map_src():
-    src_path = MAP_RAW_PGM if os.path.exists(MAP_RAW_PGM) else MAP_PGM
+    ap = _active_map_paths()
+    src_path = ap["map_raw_pgm"] if os.path.exists(ap["map_raw_pgm"]) else ap["map_pgm"]
     if not os.path.exists(src_path):
         return None
-    if not os.path.exists(MAP_RAW_PGM) and os.path.exists(MAP_PGM):
-        _copy_map_atomic(MAP_PGM, MAP_RAW_PGM)
+    if not os.path.exists(ap["map_raw_pgm"]) and os.path.exists(ap["map_pgm"]):
+        _copy_map_atomic(ap["map_pgm"], ap["map_raw_pgm"])
     return src_path
+
+
+def _outline_persist_dirs(maps_dir: str) -> tuple:
+    from web.paths import ha_floor_mirror_dir
+    hd = ha_floor_mirror_dir()
+    return (maps_dir, hd) if hd else (maps_dir,)
 
 
 def _do_map_clean(mgr) -> dict:
@@ -139,15 +155,16 @@ def _do_map_clean(mgr) -> dict:
         src_path = _ensure_raw_map_src()
         if src_path is None:
             return {"success": False, "message": "No map file found"}
+        ap = _active_map_paths()
         res_m = float(mgr.meta.get("resolution", 0.05))
         ox, oy = float((mgr.meta.get("origin") or [0.0, 0.0])[0]), float((mgr.meta.get("origin") or [0.0, 0.0])[1])
         with Image.open(src_path) as im:
             raw_arr = np.array(im.convert("L"), dtype=np.uint8)
-        maps_dir = os.path.dirname(MAP_PGM)
+        maps_dir = ap["maps_dir"]
         aux = load_aux_layers(maps_dir, raw_arr.shape)
-        bumper_mask = rasterize_bumper_overhangs(load_sensor_features(SENSOR_FEATURES_JSON), raw_arr.shape[0], raw_arr.shape[1], res_m, ox, oy, min_hits=2)
+        bumper_mask = rasterize_bumper_overhangs(load_sensor_features(ap["sensor_features_json"]), raw_arr.shape[0], raw_arr.shape[1], res_m, ox, oy, min_hits=2)
         rec = reconstruct_multilayer_maps(raw_arr, resolution=res_m, aux_layers=aux, bumper_mask=bumper_mask, meta=mgr.meta)
-        persist_furniture_outlines(rec.get("furniture_outlines", []), (maps_dir, "/homeassistant/neato_nav2"))
+        persist_furniture_outlines(rec.get("furniture_outlines", []), _outline_persist_dirs(maps_dir))
         layers = rebuild_layers_from_clean(
             rec["lidar"], rec["display"], maps_dir, res_m, ox, oy,
             raw_arr=raw_arr, aux_layers=aux, islands=rec["islands"], specular_mask=rec["specular_mask"],
@@ -160,35 +177,40 @@ def _do_map_clean(mgr) -> dict:
 
 
 def _do_map_restore_raw(mgr) -> dict:
-    if not os.path.exists(MAP_RAW_PGM):
+    ap = _active_map_paths()
+    if not os.path.exists(ap["map_raw_pgm"]):
         return {"success": False, "message": "No raw backup map found"}
-    clear_aux_layers(os.path.dirname(MAP_PGM))
-    for d in (os.path.dirname(MAP_PGM), "/homeassistant/neato_nav2"):
+    from web.paths import ha_floor_mirror_dir
+    hd = ha_floor_mirror_dir()
+    clear_aux_layers(ap["maps_dir"])
+    for d in ((ap["maps_dir"], hd) if hd else (ap["maps_dir"],)):
         _remove_file_quiet(os.path.join(d, "furniture_outlines.json"))
-    _copy_map_atomic(MAP_RAW_PGM, MAP_PGM)
-    _copy_map_atomic(MAP_RAW_PGM, MAP_DISPLAY_PGM)
+    _copy_map_atomic(ap["map_raw_pgm"], ap["map_pgm"])
+    _copy_map_atomic(ap["map_raw_pgm"], ap["map_display_pgm"])
     _refresh_after_map_change(mgr)
     return {"success": True, "message": "Restored raw map backup"}
 
 
 def _patch_targets(include_raw: bool) -> list:
-    targets = [MAP_PGM]
-    if os.path.exists(MAP_DISPLAY_PGM):
-        targets.append(MAP_DISPLAY_PGM)
-    if include_raw and os.path.exists(MAP_RAW_PGM):
-        targets.append(MAP_RAW_PGM)
+    ap = _active_map_paths()
+    targets = [ap["map_pgm"]]
+    if os.path.exists(ap["map_display_pgm"]):
+        targets.append(ap["map_display_pgm"])
+    if include_raw and os.path.exists(ap["map_raw_pgm"]):
+        targets.append(ap["map_raw_pgm"])
     return targets
 
 
 def _do_map_patch_cells(mgr, patches: list, include_raw: bool) -> dict:
     changed = {os.path.basename(p): _apply_patches_to_file(p, patches) for p in _patch_targets(include_raw) if os.path.exists(p)}
     _remove_live_env_files()
-    rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, MAP_PGM)
+    rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, _active_map_paths()["map_pgm"])
     return {"success": True, "patched": changed, "room_count": len(rooms)}
 
 
 def _map_layers_payload(mgr) -> dict:
-    feats = load_sensor_features(SENSOR_FEATURES_JSON)
+    ap = _active_map_paths()
+    feats = load_sensor_features(ap["sensor_features_json"])
     counts = {}
     for f in feats:
         k = str(f.get("kind") or "unknown")
@@ -197,10 +219,10 @@ def _map_layers_payload(mgr) -> dict:
         "resolution": float(mgr.meta.get("resolution", 0.05)),
         "origin": mgr.meta.get("origin"),
         "layers": {
-            "nav": os.path.exists(MAP_PGM),
-            "lidar": os.path.exists(MAP_LIDAR_PGM),
-            "ir": os.path.exists(MAP_IR_PGM),
-            "display": os.path.exists(MAP_DISPLAY_PGM),
+            "nav": os.path.exists(ap["map_pgm"]),
+            "lidar": os.path.exists(ap["map_lidar_pgm"]),
+            "ir": os.path.exists(ap["map_ir_pgm"]),
+            "display": os.path.exists(ap["map_display_pgm"]),
         },
         "feature_counts": counts,
         "features": feats,
@@ -208,7 +230,8 @@ def _map_layers_payload(mgr) -> dict:
 
 
 def _rebuild_ir_after_feature_delete(mgr, new_feats: list, maps_dir: str):
-    with Image.open(MAP_LIDAR_PGM) as lim, Image.open(MAP_PGM) as nim:
+    ap = _active_map_paths()
+    with Image.open(ap["map_lidar_pgm"]) as lim, Image.open(ap["map_pgm"]) as nim:
         lid_arr = np.array(lim.convert("L"), dtype=np.uint8)
         nav_arr = np.array(nim.convert("L"), dtype=np.uint8)
     res = float(mgr.meta.get("resolution", 0.05))
@@ -216,22 +239,23 @@ def _rebuild_ir_after_feature_delete(mgr, new_feats: list, maps_dir: str):
     ir_arr = build_ir_layer_array(new_feats, lid_arr.shape[0], lid_arr.shape[1], res, ox, oy, lidar_arr=lid_arr)
     _overlay_aux_ir_layers(ir_arr, load_aux_layers(maps_dir, lid_arr.shape) or {}, None)
     _mark_nav_lidar_discrepancies(ir_arr, nav_arr, lid_arr, res)
-    _atomic_save_pgm(MAP_IR_PGM, ir_arr)
-    _mirror_to_ha(MAP_IR_PGM, maps_dir)
+    _atomic_save_pgm(ap["map_ir_pgm"], ir_arr)
+    _mirror_to_ha(ap["map_ir_pgm"], maps_dir)
 
 
 def _features_excluding(fid: str) -> list:
     if not fid:
         return []
-    return [f for f in load_sensor_features(SENSOR_FEATURES_JSON) if f.get("id") != fid]
+    return [f for f in load_sensor_features(_active_map_paths()["sensor_features_json"]) if f.get("id") != fid]
 
 
 def _delete_sensor_feature_sync(mgr, fid: str) -> dict:
+    ap = _active_map_paths()
     new_feats = _features_excluding(fid)
-    maps_dir = os.path.dirname(MAP_PGM)
-    save_sensor_features(new_feats, SENSOR_FEATURES_JSON)
-    _mirror_to_ha(SENSOR_FEATURES_JSON, maps_dir)
-    if os.path.exists(MAP_LIDAR_PGM) and os.path.exists(MAP_PGM):
+    maps_dir = ap["maps_dir"]
+    save_sensor_features(new_feats, ap["sensor_features_json"])
+    _mirror_to_ha(ap["sensor_features_json"], maps_dir)
+    if os.path.exists(ap["map_lidar_pgm"]) and os.path.exists(ap["map_pgm"]):
         _rebuild_ir_after_feature_delete(mgr, new_feats, maps_dir)
     return {"success": True, "remaining": len(new_feats)}
 

@@ -8,7 +8,7 @@ import os
 from PIL import Image
 
 from ha_supervisor import supervisor_json, supervisor_request
-from map_yaml import parse_map_yaml
+from map_yaml import is_placeholder_map, normalize_ros_map, parse_map_yaml
 from web.paths import active_paths
 from battery_cal import (  # noqa: F401
     BATT_EMPTY_RAW_PCT,
@@ -127,11 +127,13 @@ def load_map_meta(yaml_path: str = None, pgm_path: str = None) -> dict:
     ap = active_paths()
     yp = yaml_path or ap["map_yaml"]
     pp = pgm_path or ap["map_pgm"]
+    normalize_ros_map(pp, yp)
     meta = parse_map_yaml(yp)
     meta["width"], meta["height"] = 160, 160
     if os.path.exists(pp):
         with Image.open(pp) as im:
             meta["width"], meta["height"] = im.size
+    meta["has_real_map"] = not is_placeholder_map(pp, yp)
     return meta
 
 

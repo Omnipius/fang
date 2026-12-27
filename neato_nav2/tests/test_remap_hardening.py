@@ -59,8 +59,8 @@ class RemapHardeningTests(unittest.TestCase):
         ):
             res = mapper.checkpoint_mapping(tag="entryway")
         self.assertTrue(res["success"])
-        self.assertEqual(written_dirs, ["/data/maps/checkpoint", "/homeassistant/neato_nav2/checkpoint"])
-        self.assertEqual(mapper.last_pg[0], "/data/maps/checkpoint")
+        self.assertEqual([p.replace("\\", "/") for p in written_dirs], ["/data/maps/checkpoint", "/homeassistant/neato_nav2/checkpoint"])
+        self.assertEqual(mapper.last_pg[0].replace("\\", "/"), "/data/maps/checkpoint")
         self.assertEqual(mapper.last_pg[1], "map_checkpoint")
 
     def test_latch_error_checkpoints_once_before_disengage_during_remap(self):

@@ -49,10 +49,12 @@ def _normalize_layer_flags(show_lidar: bool = True, show_ir: bool = True, layer_
 
 
 def _resolve_paths(paths: dict = None) -> dict:
+    from web.paths import active_paths
+    ap = active_paths()
     base = {
-        "MAP_PGM": MAP_PGM, "MAP_LIDAR_PGM": MAP_LIDAR_PGM, "MAP_IR_PGM": MAP_IR_PGM,
-        "MAP_DISPLAY_PGM": MAP_DISPLAY_PGM, "LIVE_ENV_PGM": LIVE_ENV_PGM,
-        "SENSOR_FEATURES_JSON": SENSOR_FEATURES_JSON,
+        "MAP_PGM": ap["map_pgm"], "MAP_LIDAR_PGM": ap["map_lidar_pgm"], "MAP_IR_PGM": ap["map_ir_pgm"],
+        "MAP_DISPLAY_PGM": ap["map_display_pgm"], "LIVE_ENV_PGM": ap["live_env_pgm"],
+        "SENSOR_FEATURES_JSON": ap["sensor_features_json"],
     }
     if paths:
         base.update(paths)

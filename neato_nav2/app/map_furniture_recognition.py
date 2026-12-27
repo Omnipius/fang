@@ -25,10 +25,15 @@ from map_furniture_recog_helpers import (
 from map_leg_cleanup import _comp_centroid, _extract_components_8conn, _is_preserved_bar
 from map_polish import _bfs_4_pts, _dilate_4, _load_json_cached
 
-from web.paths import active_paths as _active_paths, get_ha_mirror_dir as _get_ha_mirror_dir
+from web.paths import active_paths as _active_paths, ha_floor_mirror_dir as _ha_floor_mirror_dir
 
-FURNITURE_OUTLINES_JSON = os.path.join(_get_ha_mirror_dir(), "furniture_outlines.json") if _get_ha_mirror_dir() else _active_paths()["furniture_outlines_json"]
-_OUTLINE_CACHE_PATHS = (_active_paths()["furniture_outlines_json"], FURNITURE_OUTLINES_JSON)
+FURNITURE_OUTLINES_JSON = os.path.join(_ha_floor_mirror_dir(), "furniture_outlines.json") if _ha_floor_mirror_dir() else _active_paths()["furniture_outlines_json"]
+
+
+def _outline_cache_paths() -> tuple:
+    ap = _active_paths()["furniture_outlines_json"]
+    hd = _ha_floor_mirror_dir()
+    return (ap, os.path.join(hd, "furniture_outlines.json")) if hd else (ap,)
 
 
 def _extract_leg_nodes(legs_mask: np.ndarray, nav_free: np.ndarray, res: float, close_occ=None) -> tuple:
@@ -429,5 +434,5 @@ def persist_furniture_outlines(outlines: list, dirs) -> None:
 
 
 def load_furniture_outlines(paths=None) -> list:
-    data = _load_json_cached(tuple(paths) if paths else _OUTLINE_CACHE_PATHS)
+    data = _load_json_cached(tuple(paths) if paths else _outline_cache_paths())
     return data if isinstance(data, list) else []

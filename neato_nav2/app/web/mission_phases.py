@@ -5,7 +5,7 @@
 import math
 
 from live_replan import ENV_SIG_UNAVAILABLE, zone_has_newly_opened_floor
-from web.config import LIVE_ENV_PGM, MAP_PGM
+from web.paths import active_paths as _ap
 from web.mission_eco import pause_motors_for_replan, wp_already_passed_or_covered
 from web.mission_phase_helpers import (
     edge_goal_yaw, edge_replan_max_len, is_near_any as _is_near_any, is_safe_splice_anchor,
@@ -136,7 +136,7 @@ class MissionPhasesMixin:
     def _maybe_pre_zone_replan(self, rs: dict, zp: dict, z_idx: int, cur: dict) -> dict:
         zname, cur_env_ver = zp["zone_name"], int(cur.get("live_env_version") or 0)
         zone_env_ver = int(zp.get("_planned_env_ver", rs["planned_env_ver"]))
-        needed, sig = zone_needs_live_replan(zp, cur_env_ver, zone_env_ver, MAP_PGM, LIVE_ENV_PGM, self.mgr.meta)
+        ap = _ap(); needed, sig = zone_needs_live_replan(zp, cur_env_ver, zone_env_ver, ap["map_pgm"], ap["live_env_pgm"], self.mgr.meta)
         if not needed:
             zone_needs_replan_msg(self, zp, cur_env_ver, zone_env_ver, sig, zname)
             return zp
@@ -311,9 +311,9 @@ class MissionPhasesMixin:
         return edge_replan_base_ok(wp, cur_env, planned_env, rem_len) and prev_wp_allows_replan(prev_wp)
 
     def _check_zone_opened(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, ring: list, ei: int, zone_poly, tracker) -> bool:
-        return self._edge_waypoints_opened_by_live_env(ring[ei : ei + 16]) or guard.eval_zone_opened(
-            cur_env, pose_xy, MAP_PGM, LIVE_ENV_PGM,
-            lambda: zone_has_newly_opened_floor(MAP_PGM, LIVE_ENV_PGM, zone_poly, self.mgr.meta, tracker=tracker),
+        ap = _ap(); return self._edge_waypoints_opened_by_live_env(ring[ei : ei + 16]) or guard.eval_zone_opened(
+            cur_env, pose_xy, ap["map_pgm"], ap["live_env_pgm"],
+            lambda: zone_has_newly_opened_floor(ap["map_pgm"], ap["live_env_pgm"], zone_poly, self.mgr.meta, tracker=tracker),
         )
 
     def _blocked_replan_trigger(self, guard: ReplanGuard, cur_env: int, pose_xy: tuple, blk_wp: dict):
@@ -354,7 +354,7 @@ class MissionPhasesMixin:
         cur_env, guard = int(cur.get("live_env_version") or 0), ectx["guard"]
         if not self._edge_replan_eligible(ring[ei], cur_env, guard.plan_env_ver, len(ring) - ei, prev_wp=ring[ei - 1] if ei > 0 else None):
             return ring, None
-        needed, sig = zone_needs_live_replan(rs["zone_plans"][z_idx], cur_env, guard.plan_env_ver, MAP_PGM, LIVE_ENV_PGM, getattr(self.mgr, "meta", None))
+        ap = _ap(); needed, sig = zone_needs_live_replan(rs["zone_plans"][z_idx], cur_env, guard.plan_env_ver, ap["map_pgm"], ap["live_env_pgm"], getattr(self.mgr, "meta", None))
         if not needed:
             guard.plan_env_ver = cur_env
             return ring, None

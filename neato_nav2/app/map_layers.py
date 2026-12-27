@@ -71,8 +71,11 @@ def _yaml_for(image_name: str, res: float, ox: float, oy: float) -> str:
 
 
 def _mirror_to_ha(path: str, maps_dir: str):
-    if os.path.abspath(maps_dir) == "/data/maps" and os.path.isdir(HA_MIRROR_DIR) and os.path.exists(path):
-        dst = os.path.join(HA_MIRROR_DIR, os.path.basename(path))
+    from web.paths import active_paths, ha_floor_mirror_dir
+    ap = active_paths()
+    mirror_dir = ha_floor_mirror_dir()
+    if mirror_dir and os.path.abspath(maps_dir) == os.path.abspath(ap["maps_dir"]) and os.path.isdir(mirror_dir) and os.path.exists(path):
+        dst = os.path.join(mirror_dir, os.path.basename(path))
         tmp = f"{dst}.tmp.{os.getpid()}"
         shutil.copy2(path, tmp)
         os.replace(tmp, dst)

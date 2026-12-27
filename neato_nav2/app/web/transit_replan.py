@@ -9,7 +9,7 @@ import time
 from live_replan import ENV_SIG_UNAVAILABLE, zone_live_env_sig
 from local_replan import _segs_from_wps, patch_edge_ring_local, patch_zone_plan_local
 from local_stripe_replan import patch_stripes_local
-from web.config import KEEPOUT_PGM, LIVE_ENV_PGM, MAP_DISPLAY_PGM, MAP_PGM
+from web.paths import active_paths as _ap
 
 _SIG_CACHE_LOCK = threading.Lock()
 _SIG_CACHE = {}
@@ -91,10 +91,10 @@ def _strip_furniture_loops_if_active(runner, patched: dict):
 
 def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
     """Try surgical local-patch replan on an existing zone plan before falling back to full plan_coverage."""
-    meta = _runner_meta(runner)
+    meta, ap = _runner_meta(runner), _ap()
     patched = patch_zone_plan_local(
-        zp, cur_xy, meta, MAP_PGM, LIVE_ENV_PGM,
-        keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
+        zp, cur_xy, meta, ap["map_pgm"], ap["live_env_pgm"],
+        keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
         lane_spacing_m=_runner_lane_spacing(runner),
     )
     if patched is None:
@@ -106,10 +106,10 @@ def replan_or_patch_zone(runner, zp: dict, cur_xy: tuple):
 
 def try_local_edge_replan(runner, rs: dict, ring: list, ei: int, z_idx: int, zone_poly, pose_xy: tuple, max_ring_len: int = None):
     """Patch only the blocked arc of the active edge ring; returns new_ring or None."""
-    zp = rs["zone_plans"][z_idx]
+    zp, ap = rs["zone_plans"][z_idx], _ap()
     res = patch_edge_ring_local(
-        ring, ei, pose_xy, zone_poly, _runner_meta(runner), MAP_PGM, LIVE_ENV_PGM,
-        keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
+        ring, ei, pose_xy, zone_poly, _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"],
+        keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
         zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="edge", max_ring_len=max_ring_len,
     )
     if res is None:
@@ -161,7 +161,8 @@ def try_local_fl_replan(runner, rs: dict, fl: list, w_idx: int, fl_idx: int, z_i
     if not blocked:
         return False
     zp = rs["zone_plans"][z_idx]
-    res = patch_edge_ring_local(fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), MAP_PGM, LIVE_ENV_PGM, keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM, zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="furniture")
+    ap = _ap()
+    res = patch_edge_ring_local(fl, w_idx, pose_xy, zone_poly, _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"], keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"], zid=zp.get("zone_id", ""), zname=zp.get("zone_name", ""), phase="furniture")
     if res is None:
         return False
     _apply_local_fl_patch(runner, rs, zp, fl, w_idx, fl_idx, z_idx, res[0], active_floops)
@@ -180,7 +181,7 @@ def _record_local_stripe_result(guard, zp: dict, cur_env: int, pose_xy: tuple, t
         zp["_planned_env_sig"] = sig
     guard.record_result(cur_env, pose_xy, target_xy, accepted=True, blocked=blocked, local_only=local_only)
     if _should_mark_opened(guard, blocked, local_only):
-        guard.mark_opened_handled(MAP_PGM, LIVE_ENV_PGM)
+        ap = _ap(); guard.mark_opened_handled(ap["map_pgm"], ap["live_env_pgm"])
 
 
 def _apply_local_stripe_patch(runner, rs: dict, ctx: dict, zp: dict, z_idx: int, new_rem: list):
@@ -197,13 +198,13 @@ def _apply_local_stripe_patch(runner, rs: dict, ctx: dict, zp: dict, z_idx: int,
 
 def try_local_stripe_replan(runner, rs: dict, ctx: dict, stripes: list, z_idx: int, zone_poly, pose_xy: tuple, cur_env: int, blocked: bool, sig, guard, target_xy: tuple):
     """Locally clip/bridge blocked stripe runs or insert short opened-floor stripes; returns new_rem or None."""
-    zp = rs["zone_plans"][z_idx]
+    zp, ap = rs["zone_plans"][z_idx], _ap()
     zid, zname = zp.get("zone_id", ""), zp.get("zone_name", "")
     res = patch_stripes_local(
         stripes, ctx["idx"], pose_xy, zone_poly,
         float(zp.get("sweep_angle_deg", 0.0)), _runner_lane_spacing(runner),
-        _runner_meta(runner), MAP_PGM, LIVE_ENV_PGM,
-        keepout_pgm=KEEPOUT_PGM, display_pgm=MAP_DISPLAY_PGM,
+        _runner_meta(runner), ap["map_pgm"], ap["live_env_pgm"],
+        keepout_pgm=ap["keepout_pgm"], display_pgm=ap["map_display_pgm"],
         zid=zid, zname=zname, tracker=rs.get("tracker"), blocked=blocked,
     )
     if res is None or (blocked and int(res[1].get("affected_runs", 0)) == 0):
@@ -278,7 +279,8 @@ class TransitPreReplanner:
         cur_env = self._cur_env_from_status(cur_status)
         if not self._env_version_ready(cur_env):
             return False, 0, None
-        needed, sig = zone_needs_live_replan(self._zp, cur_env, self._planned_ver, MAP_PGM, LIVE_ENV_PGM, self._runner.mgr.meta)
+        ap = _ap()
+        needed, sig = zone_needs_live_replan(self._zp, cur_env, self._planned_ver, ap["map_pgm"], ap["live_env_pgm"], self._runner.mgr.meta)
         if not needed:
             return self._record_unchanged_env(cur_env, sig)
         self._started_ver = cur_env

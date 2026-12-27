@@ -18,14 +18,10 @@ from diagnostics import DiagnosticsStore
 from map_cleaner import clean_map_file
 from map_layers import ensure_map_layers, rebuild_layers_from_clean
 import numpy as np; from PIL import Image
+from web.paths import active_paths
 from web.config import (
     ADDON_VERSION,
     DRIVER_URL,
-    KEEPOUT_PGM,
-    KEEPOUT_YAML,
-    MAP_DISPLAY_PGM,
-    MAP_PGM,
-    MAP_RAW_PGM,
     _default_status,
     _ha_button_for,
     _ha_press_button,
@@ -57,9 +53,10 @@ class Nav2Manager(MappingManagerMixin):
         self.meta = meta
         self.logger = logging.getLogger("neato_web_bridge")
         self._maybe_initial_map_clean()
-        self.zones_mgr = ZonesManager("/data/zones.json")
+        ap = active_paths()
+        self.zones_mgr = ZonesManager(ap["zones_json"])
         self._maybe_initial_room_partition()
-        self.diag = DiagnosticsStore("/data/diagnostics")
+        self.diag = DiagnosticsStore(ap["diagnostics_dir"])
         self.error_state = self.diag.load_active_error()
         self.last_motion_summary = None
         self.proc = None
@@ -74,6 +71,7 @@ class Nav2Manager(MappingManagerMixin):
         self._drv_port = int(_u.port or 8098)
         self.mqtt_bridge = None
         self.docking_active = False
+        self.zones_version = 0
         self.latest_status = _default_status()
         self.latest_scan = []
         self.nav_state = "error" if self.error_state else "standby"
@@ -82,38 +80,42 @@ class Nav2Manager(MappingManagerMixin):
         self.last_activity_ts = time.monotonic()
         self._state_cache_ts = 0.0
         self._state_cache_val = None
-        compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+        compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
         self.keepout_sync_ok = True
         self.keepout_sync_msg = f"Standby ({compiled['enabled_keepouts']} active)"
 
     def _rebuild_clean_layers(self, res_m: float):
+        ap = active_paths()
         ox, oy = (self.meta.get("origin") or [0.0, 0.0])[:2]
-        rebuild_layers_from_clean(np.array(Image.open(MAP_PGM).convert("L"), np.uint8), np.array(Image.open(MAP_DISPLAY_PGM).convert("L"), np.uint8), "/data/maps", res_m, float(ox), float(oy), bake_features_to_nav=False)
+        rebuild_layers_from_clean(np.array(Image.open(ap["map_pgm"]).convert("L"), np.uint8), np.array(Image.open(ap["map_display_pgm"]).convert("L"), np.uint8), ap["maps_dir"], res_m, float(ox), float(oy), bake_features_to_nav=False)
 
     def _needs_initial_map_clean(self) -> bool:
-        return (os.path.exists(MAP_PGM) or os.path.exists(MAP_RAW_PGM)) and not (os.path.exists(MAP_PGM) and os.path.exists(MAP_DISPLAY_PGM))
+        ap = active_paths()
+        return (os.path.exists(ap["map_pgm"]) or os.path.exists(ap["map_raw_pgm"])) and not (os.path.exists(ap["map_pgm"]) and os.path.exists(ap["map_display_pgm"]))
 
     def _default_status_fn(self):
         return _default_status()
 
     def _maybe_initial_map_clean(self):
+        ap = active_paths()
         if not self._needs_initial_map_clean():
-            ensure_map_layers("/data/maps")
+            ensure_map_layers(ap["maps_dir"])
             return
         try:
             res_m = float(self.meta.get("resolution", 0.05))
-            cres = clean_map_file(MAP_PGM, MAP_RAW_PGM, resolution=res_m, display_pgm=MAP_DISPLAY_PGM)
-            if cres.get("success") and clean_outputs_exist(MAP_PGM, MAP_DISPLAY_PGM):
+            cres = clean_map_file(ap["map_pgm"], ap["map_raw_pgm"], resolution=res_m, display_pgm=ap["map_display_pgm"])
+            if cres.get("success") and clean_outputs_exist(ap["map_pgm"], ap["map_display_pgm"]):
                 self._rebuild_clean_layers(res_m)
-            ensure_map_layers("/data/maps"); self.meta = load_map_meta(); self.logger.info(f"[MAP_CLEAN] {cres}")
+            ensure_map_layers(ap["maps_dir"]); self.meta = load_map_meta(); self.logger.info(f"[MAP_CLEAN] {cres}")
         except Exception as exc:
             self.logger.warning(f"[MAP_CLEAN] Startup clean skipped: {exc}")
 
     def _maybe_initial_room_partition(self):
-        if not os.path.exists(MAP_PGM):
+        ap = active_paths()
+        if not os.path.exists(ap["map_pgm"]) or not self.meta.get("has_real_map", True):
             return
         try:
-            rooms = self.zones_mgr.recompute_rooms(self.meta, MAP_PGM)
+            rooms = self.zones_mgr.recompute_rooms(self.meta, ap["map_pgm"])
             self.logger.info(f"[ROOMS_PARTITION] {len(rooms)} room(s): {[r['name'] for r in rooms]}")
         except Exception as exc:
             self.logger.warning(f"[ROOMS_PARTITION] Startup partition skipped: {exc}")
@@ -212,7 +214,8 @@ class Nav2Manager(MappingManagerMixin):
         if self._hot_nav_ready(timeout_s):
             return {"success": True, "message": "Nav2 stack active"}
         stop_if_mapping(self)
-        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+        ap = active_paths()
+        self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
         self._launch_nav_stack_locked()
         ready, reason = self._wait_driver_ready(timeout_s)
         if not ready:
@@ -473,13 +476,14 @@ class Nav2Manager(MappingManagerMixin):
             return current_state_snapshot(self)
 
     def sync_keepout_mask(self) -> dict:
+        ap = active_paths()
         with self.sync_lock:
-            compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=KEEPOUT_PGM, yaml_path=KEEPOUT_YAML)
+            compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
             if not self.is_running():
                 msg_txt = f"Standby ({compiled['enabled_keepouts']} active)"
                 self.keepout_sync_ok, self.keepout_sync_msg = True, msg_txt
                 return {"nav2_reload_ok": True, "result": 0, "enabled_keepouts": compiled["enabled_keepouts"], "message": msg_txt}
-            res = self.call_driver("POST", "/internal/reload_keepout", {"yaml_path": KEEPOUT_YAML}, timeout=8.0)
+            res = self.call_driver("POST", "/internal/reload_keepout", {"yaml_path": ap["keepout_yaml"]}, timeout=8.0)
             ok = bool(res.get("nav2_reload_ok"))
             result_code = int(res.get("result", -1))
             msg_txt = f"KeepoutFilter synced ({compiled['enabled_keepouts']} active)" if ok else str(res.get("message") or f"load_map returned result={result_code}")

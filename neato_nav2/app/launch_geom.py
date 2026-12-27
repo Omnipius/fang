@@ -78,14 +78,22 @@ def _replace_section_yaml_filename(text: str, section: str, yaml_path: str) -> s
     return pat.sub(lambda m: f'{m.group(1)}"{yaml_path}"', text, count=1)
 
 
+def _lidar_yaml_or_fallback(map_paths: dict):
+    ly, my = map_paths.get("map_lidar_yaml"), map_paths.get("map_yaml")
+    if ly and os.path.isfile(ly):
+        return ly
+    return my if (my and os.path.isfile(my)) else ly
+
+
 def _apply_map_path_overrides(text: str, map_paths: dict) -> str:
     out = text
+    resolved = {**map_paths, "map_lidar_yaml": _lidar_yaml_or_fallback(map_paths)}
     for sec, key in (
         ("map_server", "map_yaml"),
         ("lidar_map_server", "map_lidar_yaml"),
         ("filter_mask_server", "keepout_yaml"),
     ):
-        val = map_paths.get(key)
+        val = resolved.get(key)
         if val:
             out = _replace_section_yaml_filename(out, sec, val)
     return out

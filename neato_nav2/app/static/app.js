@@ -281,12 +281,20 @@ function setBtnDisabled(id, dis) {
 }
 function syncMissionButtons(msState) {
   const active = msState === 'running' || msState === 'paused' || msState === 'recharging';
+  const stopping = msState === 'stopping';
+  const inMap = st.stack_mode === 'mapping' || st.stack_mode === 'remap';
+  const unmapped = !!(meta && meta.has_real_map === false);
+  const docking = !!st.docking_active;
   const pauseBtn = document.getElementById('btn_pause_resume');
   if (pauseBtn) pauseBtn.innerText = msState === 'paused' ? 'Resume' : 'Pause';
   setBtnDisabled('btn_pause_resume', !(msState === 'running' || msState === 'paused'));
-  setBtnDisabled('btn_stop_clean', !active && st.nav_state !== 'navigating');
-  setBtnDisabled('btn_clean_sel', active || selectedRooms.size === 0);
-  setBtnDisabled('btn_clean_all', active || (zones.cleaning_zones || []).length === 0);
+  setBtnDisabled('btn_stop_clean', !active && !docking && st.nav_state !== 'navigating');
+  setBtnDisabled('btn_clean_sel', active || stopping || inMap || unmapped || selectedRooms.size === 0);
+  setBtnDisabled('btn_clean_all', active || stopping || inMap || unmapped || (zones.cleaning_zones || []).length === 0);
+  setBtnDisabled('btn_preview', unmapped || inMap);
+  setBtnDisabled('btn_sim', unmapped || inMap);
+  setBtnDisabled('btn_quiet_remap', unmapped || active || inMap);
+  setBtnDisabled('btn_dock', inMap || docking || (!!(st.status && st.status.engaged && st.status.ext_pwr)));
   setBtnDisabled('rooms_select_all', (zones.cleaning_zones || []).length === 0);
 }
 function syncButtonStates() {
@@ -381,14 +389,46 @@ async function loadFloors() {
 async function switchFloor(floorId) {
   if (!floorId) return;
   closeMenus();
+  const res = await callApi(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
+  if (!res || res.success === false) {
+    await loadFloors();
+    return;
+  }
   accumulatedPath = [];
   lastRunId = -1; lastPathRev = -1;
   preview = null; simPath = null; selectedRooms.clear();
   lastCleanedVer = -1; cleanedImg = new Image();
-  await callApi(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
   await loadMeta();
   await refreshZones();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
+}
+async function createFloor() {
+  closeMenus();
+  const name = await showUiDialog('Add Floor', 'Name for the new floor:', { mode: 'prompt', value: 'Upstairs' });
+  if (!name || !name.trim()) return;
+  const res = await callApi('api/floors', { name: name.trim() });
+  if (res && res.success !== false) await loadFloors();
+}
+async function renameFloor() {
+  const sel = document.getElementById('floor_select');
+  const fid = sel?.value;
+  if (!fid) return;
+  closeMenus();
+  const curName = sel.options?.[sel.selectedIndex]?.textContent || fid;
+  const name = await showUiDialog('Rename Floor', 'New floor name:', { mode: 'prompt', value: curName });
+  if (!name || !name.trim()) return;
+  const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, { name: name.trim() }, 'PATCH');
+  if (res && res.success !== false) await loadFloors();
+}
+async function deleteFloor() {
+  const sel = document.getElementById('floor_select');
+  const fid = sel?.value;
+  if (!fid) return;
+  closeMenus();
+  const ok = await showUiDialog('Delete Floor', `Delete floor "${sel.options?.[sel.selectedIndex]?.textContent || fid}" and its map/zones?`, { mode: 'confirm' });
+  if (!ok) return;
+  const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, null, 'DELETE');
+  if (res && res.success !== false) await loadFloors();
 }
 async function init() {
   loadLayerPrefs();
@@ -919,8 +959,8 @@ function renderLists() {
 function renderOnboarding() {
   const card = document.getElementById('onboarding_card');
   if (!card) return;
-  const blank = !!meta && meta.width <= 160 && meta.height <= 160 && (zones.cleaning_zones || []).length === 0;
-  card.hidden = !blank;
+  const unmapped = !!meta && (meta.has_real_map === false || (meta.has_real_map === undefined && meta.width <= 160 && meta.height <= 160 && (zones.cleaning_zones || []).length === 0));
+  card.hidden = !unmapped;
 }
 function formatNavLabel(err) {
   if (err) return 'ERROR';
@@ -1377,6 +1417,7 @@ function bindUiEvents() {
     ['btn_undock', () => { closeMenus(); return callApi('api/undock'); }],
     ['btn_disengage', () => { closeMenus(); return callApi('api/disengage'); }],
     ['btn_calib', openCalib],
+    ['btn_floor_add', createFloor], ['btn_floor_rename', renameFloor], ['btn_floor_del', deleteFloor],
     ['btn_onboard_calib', openCalib], ['btn_onboard_map', () => startMapping('stock_clean')],
     ['btn_zoom_out', () => setZoom(zoomFactor - 0.25)],
     ['btn_zoom_in', () => setZoom(zoomFactor + 0.25)],
