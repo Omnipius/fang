@@ -51,6 +51,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self.active_zone_id = None
         self.active_phase = ""
         self.phase_wp_seq = 0
+        self.run_id = 0
         self._brush_guard = BrushGuard()
 
     def get_status(self) -> dict:
@@ -62,6 +63,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
                 "completed_zones": sorted(self.completed_zones),
                 "active_zone_id": self.active_zone_id, "active_phase": self.active_phase,
                 "phase_wp_seq": self.phase_wp_seq,
+                "run_id": self.run_id, "path_rev": int(getattr(tr, "path_rev", 0)) if tr else 0,
                 "cleaned_version": tr.version if tr else 0,
                 "cleaned_area_m2": tr.cleaned_area_m2() if tr else 0.0,
                 "actual_path": tr.get_actual_path() if tr else [],
@@ -112,6 +114,20 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self.cancel_ev.wait(timeout=0.25)
         return not self.cancel_ev.is_set()
 
+    def _restore_after_pause(self, rs: dict, profile: str = None) -> None:
+        if not self.mgr.is_running():
+            return
+        if profile:
+            self.mgr.call_driver("POST", "/internal/profile", {"profile": profile}, timeout=5.0)
+        if self._motors_desired_on and rs:
+            self._set_clean_motors(True, rs.get("vacuum", True), rs.get("brush", True), reason="resume", force=True)
+
+    def resume_from_pause(self, rs: dict, profile: str = None) -> bool:
+        if not self.wait_if_paused():
+            return False
+        self._restore_after_pause(rs, profile=profile)
+        return True
+
     def clear_error(self) -> bool:
         with self.lock:
             if self.state in ("fault", "error") and not (self.thread and self.thread.is_alive()):
@@ -133,6 +149,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             self.pause_ev.clear()
             self.cancel_ev.clear()
             self.state = "running"
+            self.run_id += 1
             self.active_zones = [zp["zone_name"] for zp in zone_plans]
             self.wp_index, self.wp_total = 0, total_wps
             self.message = f"Starting clean ({len(zone_plans)} zone(s), {total_wps} steps)"

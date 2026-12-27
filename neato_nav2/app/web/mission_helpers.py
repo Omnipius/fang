@@ -91,8 +91,15 @@ class MissionHelpersMixin:
         maybe_cancel_nav(self.mgr)
         return True
 
+    def _is_paused(self) -> bool:
+        pe = getattr(self, "pause_ev", None)
+        return pe is not None and pe.is_set()
+
     def _poll_done_reason(self, live: dict, s: dict, pose, allow_eco: bool, vacuum: bool, brush: bool):
-        return "brush_snag" if self._brush_step_snagged(s, pose, allow_eco, vacuum, brush) else self._done_nav_state(live["nav_state"])
+        if self._brush_step_snagged(s, pose, allow_eco, vacuum, brush):
+            return "brush_snag"
+        st = self._done_nav_state(live["nav_state"])
+        return "paused" if (st == "cancelled" and self._is_paused()) else st
 
     def _poll_pre_track(self, s: dict, vacuum: bool, brush: bool, on_poll):
         maybe_call_on_poll(on_poll, s)
@@ -100,9 +107,15 @@ class MissionHelpersMixin:
             self._check_rearm_clean_motors(s, vacuum, brush, at_wp_start=False)
         return s.get("amcl") or s.get("odom")
 
-    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None, is_corner: bool = False):
+    def _stop_flag_status(self):
         if self.cancel_ev.is_set():
-            return "cancelled", last_xy, last_ts
+            return "cancelled"
+        return "paused" if self._is_paused() else None
+
+    def _poll_nav_step(self, tracker, allow_eco: bool, vacuum: bool, brush: bool, goal_xy, last_xy, last_ts: float, chain_wps: list = None, early_clean_ok: bool = False, goal_yaw: float = None, on_poll=None, is_corner: bool = False):
+        flag = self._stop_flag_status()
+        if flag is not None:
+            return flag, last_xy, last_ts
         live = self.mgr.get_live_state(force=True)
         s = live["status"]
         if not s.get("engaged") or s.get("wheel_drops"):

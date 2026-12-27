@@ -37,6 +37,7 @@ class CleanedAreaTracker:
         self.ox, self.oy = float(origin[0]), float(origin[1])
         self.grid, self._committed_grid = np.zeros((self.h, self.w), dtype=bool), np.zeros((self.h, self.w), dtype=bool)
         self.version, self.actual_path, self._path_meta = 0, [], []
+        self.path_rev = 0
         self._last_fix_seq, self._last_fix_idx, self._last_fix_tf, self._last_stamp_pose = None, 0, None, None
         bx, bw, bd = brush_geometry(_safe_load_kin(kin))
         self._brush_offset_x_m, self._brush_width_m = bx, bw
@@ -115,6 +116,7 @@ class CleanedAreaTracker:
             u = tail_warp_u(self._path_meta[j][2], s0_arc, total_s, j, i0, n)
             self.actual_path[j][0], self.actual_path[j][1] = round(self.actual_path[j][0] + u * dx, 3), round(self.actual_path[j][1] + u * dy, 3)
             self._path_meta[j][3] = self._wrap_angle(self._path_meta[j][3] + u * dyaw)
+        self.path_rev += 1
 
     def _can_warp_tail(self, ox, oy) -> bool:
         return self._last_fix_tf is not None and ox is not None and oy is not None and bool(self.actual_path)

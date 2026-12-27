@@ -14,8 +14,10 @@ from web.routes_control import run_bg
 
 
 def _publish_discovery(mgr):
+    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_discovery()
+        mgr.mqtt_bridge.publish_state()
 
 
 def _select_zones(all_z: list, zone_ids: list) -> list:
@@ -77,6 +79,7 @@ async def _read_json_dict(request) -> dict:
 async def _h_brush_off_upsert(mgr, request):
     try:
         z = mgr.zones_mgr.upsert_brush_off(await _read_json_dict(request))
+        _publish_discovery(mgr)
         return web.json_response({"success": True, "zone": z})
     except (ValueError, TypeError) as exc:
         return web.json_response({"success": False, "message": str(exc)}, status=400)
@@ -86,13 +89,16 @@ async def _h_brush_off_toggle(mgr, request):
     body = await _read_json_dict(request)
     try:
         z = mgr.zones_mgr.toggle_brush_off(request.match_info["id"], body.get("enabled"))
+        _publish_discovery(mgr)
         return web.json_response({"success": True, "zone": z})
     except KeyError as exc:
         return web.json_response({"success": False, "message": str(exc)}, status=404)
 
 
 async def _h_brush_off_del(mgr, request):
-    return web.json_response({"success": mgr.zones_mgr.delete_brush_off(request.match_info["id"])})
+    deleted = mgr.zones_mgr.delete_brush_off(request.match_info["id"])
+    _publish_discovery(mgr)
+    return web.json_response({"success": deleted})
 
 
 def _register_brush_off_routes(app, mgr):

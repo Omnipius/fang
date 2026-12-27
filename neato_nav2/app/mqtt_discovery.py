@@ -42,7 +42,9 @@ def _add_core_entities(desired: dict, prefix: str, avail: list, device: dict):
         "schema": "state",
         "state_topic": f"{prefix}/vacuum_state",
         "command_topic": f"{prefix}/cmd/vacuum",
-        "supported_features": ["start", "stop", "pause", "return_home", "battery", "status"],
+        "set_fan_speed_topic": f"{prefix}/cmd/fan_speed",
+        "fan_speed_list": ["eco", "normal", "turbo"],
+        "supported_features": ["start", "stop", "pause", "return_home", "fan_speed"],
     })
     desired[f"homeassistant/vacuum/{prefix}/vacuum/config"] = vac
 
@@ -61,7 +63,7 @@ def _add_core_entities(desired: dict, prefix: str, avail: list, device: dict):
         "unit_of_measurement": "%",
         "state_class": "measurement",
         "state_topic": f"{prefix}/state",
-        "value_template": "{{ value_json.fuel_pct }}",
+        "value_template": "{% if value_json.fuel_valid %}{{ value_json.fuel_pct }}{% elif value_json.last_known_fuel_pct is not none %}{{ value_json.last_known_fuel_pct }}{% endif %}",
     })
     desired[f"homeassistant/sensor/{prefix}/battery/config"] = batt_cfg
 
@@ -71,7 +73,7 @@ def _add_binary_sensors(desired: dict, prefix: str, avail: list, device: dict):
     docked.update({
         "device_class": "plug",
         "state_topic": f"{prefix}/state",
-        "value_template": "{{ 'ON' if value_json.ext_pwr == 1 else 'OFF' }}",
+        "value_template": "{% if value_json.ext_pwr is not none %}{{ 'ON' if value_json.ext_pwr == 1 else 'OFF' }}{% endif %}",
         "payload_on": "ON",
         "payload_off": "OFF",
     })
@@ -140,7 +142,7 @@ def build_vacuum_state_payload(state: dict) -> dict:
     raw = str((state or {}).get("state") or "idle").strip().lower()
     return {
         "state": _VACUUM_STATE_MAP.get(raw, "idle"),
-        "battery_level": int(round(float((state or {}).get("fuel_pct") or 0))),
+        "fan_speed": str((state or {}).get("suction_preset") or "normal").strip().lower(),
     }
 
 

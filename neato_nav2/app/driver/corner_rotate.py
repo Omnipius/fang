@@ -34,7 +34,7 @@ class CornerRotateMixin:
         vals = self._rear_arc_ranges()
         if not vals:
             return default_m
-        t_rear = float(self.kinematics.get("d_rear_r", 0.1836)) - float(self.kinematics.get("laser_x_offset", -0.0929))
+        t_rear = max(0.02, float(self.kinematics.get("d_rear_r", 0.1836)) + float(self.kinematics.get("laser_x_offset", -0.0929)))
         return max(0.0, min(max_m, min(vals) - (t_rear + 0.04)))
 
     def _send_rotate_and_wait(self, tyaw: float, timeout_s: float) -> str:

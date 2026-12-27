@@ -522,3 +522,42 @@ test('renderStatus badges, error details, and draw() overlays render all branche
   assert.equal(sandbox.segStrokeColor('edge_rev'), '#a855f7');
   assert.equal(sandbox.segStrokeColor('transit_stripe'), '#64748b');
 });
+
+test('mergeMissionPath resets on run_id/path_rev change and setZoom anchors focal point', () => {
+  const { sandbox, getEl } = loadAppSandbox();
+  const wrap = getEl('map_wrap');
+  const cv = getEl('cv');
+  wrap.scrollLeft = 0; wrap.scrollTop = 0;
+  wrap.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300 });
+  cv.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400 * sandbox._getZoom?.() || 400, height: 300 });
+  vm.runInContext(`
+    meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] };
+    cv.width = 400; cv.height = 300;
+    baseDispW = 400; baseDispH = 300;
+    zoomFactor = 1.0;
+    cv.getBoundingClientRect = () => ({ left: -(mapWrap.scrollLeft || 0), top: -(mapWrap.scrollTop || 0), width: 400 * zoomFactor, height: 300 * zoomFactor });
+    setZoom(2.0, 300, 150, true);
+  `, sandbox);
+  assert.equal(wrap.scrollLeft, 300);
+  assert.equal(wrap.scrollTop, 150);
+  assert.equal(vm.runInContext('zoomFactor', sandbox), 2);
+  vm.runInContext('closeMenus("menu_robot")', sandbox);
+  getEl('menu_mapping').open = true;
+  getEl('menu_robot').open = true;
+  vm.runInContext('closeMenus("menu_robot")', sandbox);
+  assert.equal(getEl('menu_mapping').open, false);
+  assert.equal(getEl('menu_robot').open, true);
+  const reset1 = vm.runInContext(`
+    accumulatedPath = [[0,0,1],[1,0,1]];
+    lastRunId = 1; lastPathRev = 0;
+    mergeMissionPath({ run_id: 2, path_rev: 0, actual_path_offset: 1, actual_path: [[2,0,1]] });
+  `, sandbox);
+  assert.equal(reset1, true);
+  assert.equal(vm.runInContext('accumulatedPath.length', sandbox), 0);
+  const reset2 = vm.runInContext(`
+    accumulatedPath = [[0,0,1],[1,0,1]];
+    lastRunId = 2; lastPathRev = 0;
+    mergeMissionPath({ run_id: 2, path_rev: 1, actual_path_offset: 2, actual_path: [[2,0,1]] });
+  `, sandbox);
+  assert.equal(reset2, true);
+});

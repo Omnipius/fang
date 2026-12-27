@@ -172,6 +172,24 @@ def try_commit_furniture_impl(mgr) -> bool:
         return False
 
 
+def handle_stripe_pause_impl(runner, rs: dict, zname: str) -> bool:
+    return True if runner.resume_from_pause(rs, profile="clean") else runner._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+
+
+def handle_stripe_non_ok_impl(runner, rs: dict, ctx: dict, st: str, adv: int, zname: str) -> bool:
+    if st == "paused":
+        return handle_stripe_pause_impl(runner, rs, zname)
+    if st == "cancelled":
+        return runner._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+    if st == "fault":
+        return runner._handle_stripe_fault(rs, ctx, zname)
+    if runner._driver_drift_aborted(st):
+        return runner._abort(rs, "fault", f"Localization lost during {zname} stripes — stopped safely", capture_snap=True)
+    ctx["rec_tries"], ctx["snag_tries"], ctx["consec_fail"], ctx["idx"] = 0, 0, ctx["consec_fail"] + 1, adv
+    runner.mgr.get_logger().warning(f"Skipping {zname} stripe {ctx['idx'] + 1} ({st}, consec={ctx['consec_fail']})")
+    return True
+
+
 def handle_stripe_rotate_fault_impl(runner, rs: dict, ctx: dict, zname: str) -> bool:
     pre_snap = runner.mgr.capture_snapshot()
     if ctx["rec_tries"] < 2 and runner._recover_disconnect(f"aligning {zname} stripe {ctx['idx'] + 1}", rearm_clean=True, vacuum=rs["vacuum"], brush=rs["brush"], profile="clean"):

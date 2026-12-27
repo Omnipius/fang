@@ -97,12 +97,16 @@ def stripe_entry_cands(stripes: list, status: dict) -> list:
     return sorted({0, len(stripes) // 3, (2 * len(stripes)) // 3, len(stripes) - 1}, key=lambda i: math.hypot(stripes[i]["x"] - cx, stripes[i]["y"] - cy))
 
 
+def _paused_non_fault(runner, rs: dict, context: str):
+    return (True, True) if runner.resume_from_pause(rs, profile="edge") else (False, runner._abort(rs, "cancelled", f"Cancelled {context}"))
+
+
 def non_fault_outcome(runner, rs: dict, st: str, e_try: int, context: str):
+    if st == "paused":
+        return _paused_non_fault(runner, rs, context)
     if st == "cancelled":
         return False, runner._abort(rs, "cancelled", f"Cancelled {context}")
-    if st == "brush_snag" and e_try == 0:
-        return True, True
-    return None
+    return (True, True) if (st == "brush_snag" and e_try == 0) else None
 
 
 def need_replan_engagement(cur: dict) -> bool:
@@ -188,9 +192,15 @@ def step_enter_cand(runner, rs: dict, wps: list, cand: int, zname: str, label: s
 
 
 def _cand_terminal_res(st: str, ok: bool, cand: int):
+    if st == "paused":
+        return None
     if ok:
         return (cand, True)
     return (None, False) if ring_entry_terminal(st) else None
+
+
+def _cand_step_inc(st: str, ok: bool) -> int:
+    return 0 if (st == "paused" and ok) else 1
 
 
 def enter_first_candidate(runner, rs: dict, wps: list, cands: list, zname: str, label: str, max_tries: int, on_poll=None):
@@ -198,7 +208,7 @@ def enter_first_candidate(runner, rs: dict, wps: list, cands: list, zname: str, 
     while i < len(cands) and res is None:
         st, ok = step_enter_cand(runner, rs, wps, cands[i], zname, label, max_tries, on_poll)
         res = _cand_terminal_res(st, ok, cands[i])
-        i += 1
+        i += _cand_step_inc(st, ok)
     return (None, True) if res is None else res
 
 

@@ -38,6 +38,7 @@ class MqttBridge:
         on_pause=None,
         on_resume=None,
         on_toggle_brush_off=None,
+        on_suction_preset=None,
         discovery_store_path: str = None,
     ):
         self.zones_mgr = zones_mgr
@@ -50,6 +51,7 @@ class MqttBridge:
         self.on_pause = on_pause
         self.on_resume = on_resume
         self.on_toggle_brush_off = on_toggle_brush_off
+        self.on_suction_preset = on_suction_preset
         self.get_state_fn = get_state_fn
         self.logger = logger
         self.sw_version = str(sw_version or "0.0.1-alpha.1")
@@ -192,10 +194,25 @@ class MqttBridge:
         toggle_map = {"ON": True, "TRUE": True, "1": True, "OFF": False, "FALSE": False, "0": False}
         self.on_toggle_brush_off(zid, toggle_map.get(payload.upper(), None))
 
+    def _is_paused_state(self) -> bool:
+        if self.get_state_fn is None:
+            return False
+        try:
+            st = self.get_state_fn() or {}
+        except Exception:
+            return False
+        return st.get("mission_state") == "paused" or st.get("state") == "paused"
+
+    def _handle_vacuum_start(self):
+        if self._is_paused_state() and self.on_resume is not None:
+            self.on_resume()
+        else:
+            self.on_clean_all()
+
     def _handle_vacuum_cmd(self, payload: str):
         cmd = payload.strip().lower()
         actions = {
-            "start": self.on_clean_all,
+            "start": self._handle_vacuum_start,
             "pause": self.on_pause,
             "stop": self.on_stop,
             "return_to_base": self.on_dock,
@@ -203,6 +220,11 @@ class MqttBridge:
         fn = actions.get(cmd)
         if fn is not None:
             fn()
+
+    def _handle_fan_speed(self, payload: str):
+        preset = payload.strip().lower()
+        if self.on_suction_preset is not None and preset in ("eco", "normal", "turbo"):
+            self.on_suction_preset(preset)
 
     def _dispatch_prefix_cmd(self, topic: str, payload: str):
         if topic.startswith(f"{self.prefix}/cmd/clean/"):
@@ -217,6 +239,7 @@ class MqttBridge:
             f"{self.prefix}/cmd/clean_all": lambda: self.on_clean_all(),
             f"{self.prefix}/cmd/clean_zones": lambda: self._handle_clean_zones(payload),
             f"{self.prefix}/cmd/vacuum": lambda: self._handle_vacuum_cmd(payload),
+            f"{self.prefix}/cmd/fan_speed": lambda: self._handle_fan_speed(payload),
             f"{self.prefix}/cmd/stop": lambda: self.on_stop(),
             f"{self.prefix}/cmd/dock": lambda: self.on_dock(),
             f"{self.prefix}/cmd/clear_error": lambda: self.on_clear_error() if self.on_clear_error else None,

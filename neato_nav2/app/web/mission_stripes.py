@@ -15,7 +15,7 @@ from web.mission_stripes_helpers import (
     build_mission_run_record, empty_replan_candidates, ensure_dock_engaged_impl,
     fault_code_from_msg, finalize_remap_auto_save, finalize_remap_no_save,
     finalize_remap_save_impl, furn_drive_dist, handle_stripe_fault_impl,
-    handle_stripe_rotate_fault_impl, is_brush_snag_retry, is_clean_stripe_done,
+    handle_stripe_non_ok_impl, handle_stripe_pause_impl, handle_stripe_rotate_fault_impl, is_brush_snag_retry, is_clean_stripe_done,
     is_lane_stepover, is_remap_stack, live_pose_xy_from_status, prepare_furn_step_impl,
     publish_outcome, q_loop_failed, record_dock_failure, record_dock_success,
     run_furn_corner_impl, save_sig_if_avail, segment_brush_cleaned, should_commit_furniture,
@@ -399,13 +399,19 @@ class MissionStripesMixin:
     def _handle_stripe_rotate_fault(self, rs: dict, ctx: dict, zname: str) -> bool: return handle_stripe_rotate_fault_impl(self, rs, ctx, zname)
     def _keep_motors_after_rotate(self, rs: dict) -> bool: return self._motors_desired_on or not (rs["vacuum"] or rs["brush"])
 
+    def _post_rotate_stop_check(self, rs: dict, zname: str):
+        if self.cancel_ev.is_set():
+            return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+        return handle_stripe_pause_impl(self, rs, zname) if self.pause_ev.is_set() else None
+
     def _exec_stripe_rotate(self, rs: dict, ctx: dict, stripes: list, wp: dict, cur: dict, zname: str) -> bool:
         if self._skip_orphan_stripe_rotate(stripes, ctx["idx"], cur, rs["tracker"]):
             return self._advance_stripe_skip(ctx, ctx["idx"] + 1)
         rr = self.mgr.call_driver("POST", "/internal/rotate", {"yaw": wp["yaw"], "wait_scan": True}, timeout=28.0)
         self._record_tracker_from_status(rs["tracker"], self.mgr.get_live_state(force=True)["status"], self._keep_motors_after_rotate(rs))
-        if self.cancel_ev.is_set():
-            return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
+        stopped = self._post_rotate_stop_check(rs, zname)
+        if stopped is not None:
+            return stopped
         if not rr.get("success") and rr.get("status") == "fault":
             return self._handle_stripe_rotate_fault(rs, ctx, zname)
         ctx["rec_tries"], ctx["snag_tries"], ctx["idx"] = 0, 0, ctx["idx"] + 1
@@ -415,15 +421,7 @@ class MissionStripesMixin:
         return handle_stripe_fault_impl(self, rs, ctx, zname)
 
     def _handle_stripe_non_ok(self, rs: dict, ctx: dict, st: str, adv: int, zname: str) -> bool:
-        if st == "cancelled":
-            return self._abort(rs, "cancelled", f"Stopped during {zname} (cancelled)")
-        if st == "fault":
-            return self._handle_stripe_fault(rs, ctx, zname)
-        if self._driver_drift_aborted(st):
-            return self._abort(rs, "fault", f"Localization lost during {zname} stripes — stopped safely", capture_snap=True)
-        ctx["rec_tries"], ctx["snag_tries"], ctx["consec_fail"], ctx["idx"] = 0, 0, ctx["consec_fail"] + 1, adv
-        self.mgr.get_logger().warning(f"Skipping {zname} stripe {ctx['idx'] + 1} ({st}, consec={ctx['consec_fail']})")
-        return True
+        return handle_stripe_non_ok_impl(self, rs, ctx, st, adv, zname)
 
     def _handle_stripe_result(self, rs: dict, ctx: dict, st: str, total_len: int, zname: str, next_idx: int = None) -> bool:
         adv = min(next_idx if next_idx is not None else (ctx["idx"] + 1), total_len)

@@ -60,8 +60,20 @@ async def _shutdown_manager(mgr):
 
 def _toggle_brush_off_mqtt(mgr, bid: str, val):
     mgr.zones_mgr.toggle_brush_off(bid, val)
+    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_discovery()
+        mgr.mqtt_bridge.publish_state()
+
+
+def _set_suction_preset_mqtt(mgr, preset: str):
+    mgr.suction_preset = preset
+    if mgr.is_running():
+        try:
+            mgr.call_driver("POST", "/internal/suction_preset", {"preset": preset}, timeout=8.0)
+        except Exception as exc:
+            mgr.get_logger().warning(f"MQTT suction preset error: {exc}")
+    if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_state()
 
 
@@ -89,6 +101,7 @@ def create_app():
         on_pause=mission.pause,
         on_resume=mission.resume,
         on_toggle_brush_off=lambda bid, val: _toggle_brush_off_mqtt(mgr, bid, val),
+        on_suction_preset=lambda preset: _set_suction_preset_mqtt(mgr, preset),
     )
     start_idle_watchdog(mgr, mission)
 

@@ -16,8 +16,8 @@ from web.routes_control_helpers import (
     h_dock, h_engage, h_error_clear, h_estop, h_index, h_initialpose, h_meta,
     h_nav, h_pause, h_relocalize, h_resume, h_sleep, h_state, h_stop, h_uart_recover, h_undock,
     h_wake, hash_asset_file, idle_watchdog_loop, is_idle_for_dock as _is_idle_for_dock,
-    json_bg as _json_bg, make_driver_post_handler, mqtt_stop, mqtt_toggle_keepout, run_bg,
-    set_app_ctx,
+    json_bg as _json_bg, make_driver_post_handler, mqtt_stop, mqtt_toggle_keepout,
+    resolve_standby_telemetry, run_bg, set_app_ctx,
 )
 
 STATIC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static"))
@@ -26,10 +26,13 @@ STATIC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "stat
 def build_mqtt_state(mgr, mission) -> dict:
     live = mgr.get_live_state()
     s, ms, err = live["status"], mission.get_status(), (mgr.error_state or {})
+    fuel_valid, last_fuel, ext_pwr = resolve_standby_telemetry(mgr, s)
     return {
-        "state": derive_top_state(mgr, live, ms), "version": ADDON_VERSION,
+        "state": derive_top_state(mgr, live, ms, eff_ext_pwr=ext_pwr), "version": ADDON_VERSION,
         "engaged": s.get("engaged", False), "fuel_pct": s.get("fuel_pct", 0),
-        "raw_fuel_pct": s.get("raw_fuel_pct", 0), "ext_pwr": s.get("ext_pwr", 0),
+        "fuel_valid": fuel_valid, "last_known_fuel_pct": last_fuel,
+        "raw_fuel_pct": s.get("raw_fuel_pct", 0), "ext_pwr": ext_pwr,
+        "suction_preset": getattr(mgr, "suction_preset", "normal"),
         "amcl": s.get("amcl", [0, 0, 0]), "mission_state": ms["state"],
         "active_zones": ms["active_zones"], "wp_index": ms["wp_index"],
         "wp_total": ms["wp_total"], "mission_message": ms["message"],
@@ -58,6 +61,8 @@ def _wait_idle_for_stop_dock(mgr, mission, timeout_s: float = 15.0):
 
 
 def _finalize_dock_job(mgr, res: dict, result_holder):
+    if res.get("success"):
+        mgr.last_known_ext_pwr = 1
     try:
         mgr.disengage()
     except Exception:
@@ -206,8 +211,15 @@ def clear_all_errors(mgr, mission) -> dict:
 
 async def _h_suction_preset(request):
     from web.routes_control_helpers import _ctx, read_json_dict
-    preset = str((await read_json_dict(request)).get("preset", "normal"))
-    return await _json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/suction_preset", {"preset": preset}, 10.0)
+    mgr = _ctx(request)["mgr"]
+    preset = str((await read_json_dict(request)).get("preset", "normal")).strip().lower()
+    if preset not in ("eco", "normal", "turbo"):
+        return web.json_response({"success": False, "message": f"Invalid suction preset: {preset}"}, status=400)
+    mgr.suction_preset = preset
+    res = await _json_bg(mgr.call_driver, "POST", "/internal/suction_preset", {"preset": preset}, 10.0) if mgr.is_running() else web.json_response({"success": True, "preset": preset})
+    if mgr.mqtt_bridge:
+        mgr.mqtt_bridge.publish_state()
+    return res
 
 
 def _register_calib_routes(app):

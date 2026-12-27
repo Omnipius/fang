@@ -23,22 +23,27 @@ def is_error_top_state(mgr, s: dict, ms_st: str) -> bool:
     return bool(mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"))
 
 
-def derive_top_state(mgr, live: dict, ms: dict) -> str:
+def derive_top_state(mgr, live: dict, ms: dict, eff_ext_pwr=None) -> str:
     s, ms_st = live["status"], ms["state"]
     if is_error_top_state(mgr, s, ms_st):
         return "error"
     if is_returning_state(mgr, ms):
         return "returning"
-    return _derive_non_error_state(live, ms_st, s)
+    return _derive_non_error_state(live, ms_st, s, eff_ext_pwr=eff_ext_pwr)
 
 
-def _derive_non_error_state(live: dict, ms_st: str, s: dict) -> str:
+def _idle_or_docked_state(live: dict, ms_st: str, ep) -> str:
+    if ms_st == "recharging" or ep == 1:
+        return "docked"
+    return "navigating" if live["nav_state"] == "navigating" else "idle"
+
+
+def _derive_non_error_state(live: dict, ms_st: str, s: dict, eff_ext_pwr=None) -> str:
     direct = {"running": "cleaning", "paused": "paused"}.get(ms_st)
     if direct is not None:
         return direct
-    if ms_st == "recharging" or s.get("ext_pwr") == 1:
-        return "docked"
-    return "navigating" if live["nav_state"] == "navigating" else "idle"
+    ep = s.get("ext_pwr") if eff_ext_pwr is None else eff_ext_pwr
+    return _idle_or_docked_state(live, ms_st, ep)
 
 
 def _idle_nav(live: dict) -> bool:
@@ -80,6 +85,7 @@ def engaged_dock_err(mgr):
 
 def mqtt_toggle_keepout(mgr, kid, val) -> None:
     mgr.zones_mgr.toggle_keepout(kid, val)
+    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
     mgr.sync_keepout_mask()
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_discovery()
@@ -159,6 +165,63 @@ def _update_last_known_fuel(mgr, status: dict):
     return getattr(mgr, "last_known_fuel_pct", None)
 
 
+def _parse_ha_float(raw: str):
+    try:
+        val = float(raw)
+        return round(val, 1) if 0.0 < val <= 100.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_ha_ext_pwr(raw: str):
+    low = str(raw or "").strip().lower()
+    if low == "on":
+        return 1
+    return 0 if low == "off" else None
+
+
+def _ha_standby_poll_due(mgr, now: float) -> bool:
+    from web.config import BRIDGE_SWITCH, SUPERVISOR_TOKEN
+    if not (SUPERVISOR_TOKEN and BRIDGE_SWITCH):
+        return False
+    return (now - float(getattr(mgr, "_ha_standby_ts", 0.0) or 0.0)) >= 60.0
+
+
+def _apply_ha_standby_value(mgr, attr: str, val) -> None:
+    if val is not None:
+        setattr(mgr, attr, val)
+
+
+def _refresh_ha_standby_cache(mgr) -> None:
+    from web.config import _ha_entity_for, _ha_get_state
+    now = time.monotonic()
+    if not _ha_standby_poll_due(mgr, now):
+        return
+    mgr._ha_standby_ts = now
+    _apply_ha_standby_value(mgr, "last_known_fuel_pct", _parse_ha_float(_ha_get_state(_ha_entity_for("sensor", "fuel_percent", "NEATO_HA_FUEL_ENTITY"))))
+    _apply_ha_standby_value(mgr, "last_known_ext_pwr", _parse_ha_ext_pwr(_ha_get_state(_ha_entity_for("binary_sensor", "ext_power_present", "NEATO_HA_EXT_PWR_ENTITY"))))
+
+
+def resolve_standby_telemetry(mgr, status: dict) -> tuple:
+    st = status or {}
+    if st.get("engaged"):
+        ep = st.get("ext_pwr")
+        if ep in (0, 1):
+            mgr.last_known_ext_pwr = int(ep)
+        return bool(st.get("fuel_valid")), _update_last_known_fuel(mgr, st), ep
+    last_fuel = _update_last_known_fuel(mgr, st)
+    _refresh_ha_standby_cache(mgr)
+    return bool(st.get("fuel_valid")), (getattr(mgr, "last_known_fuel_pct", None) if last_fuel is None else last_fuel), getattr(mgr, "last_known_ext_pwr", None)
+
+
+def _active_floor_safe() -> str:
+    try:
+        from web.paths import load_floors
+        return str((load_floors() or {}).get("active_floor") or "main_floor")
+    except Exception:
+        return "main_floor"
+
+
 def _slice_mission_path(ms: dict, since_path_idx):
     path = ms.get("actual_path") if isinstance(ms, dict) else None
     if since_path_idx is None or not isinstance(path, list):
@@ -180,14 +243,19 @@ def _parse_since_path_idx(query):
 def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
     live, ms = mgr.get_live_state(), mission.get_status()
     show_prev = ms["state"] in ("running", "recharging", "stopping", "paused") or bool(ms.get("actual_path"))
+    _fuel_valid, last_fuel, _ep = resolve_standby_telemetry(mgr, live["status"])
     return {
         "version": ADDON_VERSION, "status": live["status"], "scan": live["scan"],
         "nav_state": live["nav_state"], "stack_mode": mgr.stack_mode,
+        "docking_active": bool(getattr(mgr, "docking_active", False)),
+        "zones_version": int(getattr(mgr, "zones_version", 0)),
+        "active_floor": _active_floor_safe(),
+        "suction_preset": getattr(mgr, "suction_preset", "normal"),
         "mission": _slice_mission_path(ms, since_path_idx),
         "keepout_sync": live["keepout_sync"], "error_state": mgr.error_state,
         "last_motion": mgr.last_motion_summary,
         "preview": _slim_preview(mgr.last_preview) if show_prev else None,
-        "last_known_fuel_pct": _update_last_known_fuel(mgr, live["status"]),
+        "last_known_fuel_pct": last_fuel,
     }
 
 

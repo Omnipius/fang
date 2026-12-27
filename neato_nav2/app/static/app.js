@@ -7,7 +7,8 @@ let lastCleanedVer = -1, lastLiveEnvVer = -1, manualPreview = false, pollInFligh
 let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
 let mapLoadSeq = 0, cleanedLoadSeq = 0, busyIds = new Set(), activeCalibFlag = false;
-let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, suppressClickOnce = false;
+let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchPrevMid = null, suppressClickOnce = false;
+let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 const activePointers = new Map();
 const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v1';
 const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
@@ -196,9 +197,38 @@ function applyZoomLayout() {
   const zl = document.getElementById('zoom_lbl');
   if (zl) zl.innerText = Math.round(zoomFactor * 100) + '%';
 }
-function setZoom(z) {
-  zoomFactor = Math.max(0.5, Math.min(4.0, Math.round(z * 4) / 4));
+function clampZoom(z, smooth) {
+  const raw = Math.max(0.5, Math.min(4.0, z));
+  return smooth ? Math.round(raw * 100) / 100 : Math.round(raw * 4) / 4;
+}
+function captureZoomAnchor(clientX, clientY) {
+  const wr = mapWrap.getBoundingClientRect ? mapWrap.getBoundingClientRect() : null;
+  const cr = cv.getBoundingClientRect ? cv.getBoundingClientRect() : null;
+  if (!wr || !cr || cr.width <= 0 || cr.height <= 0) return null;
+  const ax = clientX !== null && clientX !== undefined ? clientX : wr.left + wr.width / 2;
+  const ay = clientY !== null && clientY !== undefined ? clientY : wr.top + wr.height / 2;
+  return {
+    u: (ax - cr.left) / cr.width,
+    v: (ay - cr.top) / cr.height,
+    viewX: ax - wr.left,
+    viewY: ay - wr.top,
+  };
+}
+function restoreZoomAnchor(anchor) {
+  if (!anchor) return;
+  const wr = mapWrap.getBoundingClientRect ? mapWrap.getBoundingClientRect() : null;
+  const cr = cv.getBoundingClientRect ? cv.getBoundingClientRect() : null;
+  if (!wr || !cr || cr.width <= 0 || cr.height <= 0) return;
+  const curLeft = cr.left - wr.left + (mapWrap.scrollLeft || 0);
+  const curTop = cr.top - wr.top + (mapWrap.scrollTop || 0);
+  mapWrap.scrollLeft = Math.max(0, curLeft + anchor.u * cr.width - anchor.viewX);
+  mapWrap.scrollTop = Math.max(0, curTop + anchor.v * cr.height - anchor.viewY);
+}
+function setZoom(z, clientX = null, clientY = null, smooth = false) {
+  const anchor = captureZoomAnchor(clientX, clientY);
+  zoomFactor = clampZoom(z, smooth);
   applyZoomLayout();
+  restoreZoomAnchor(anchor);
 }
 
 function computeScale(m) {
@@ -324,8 +354,9 @@ function scheduleNextPoll() {
   const active = !!(st.status?.engaged || st.stack_mode === 'mapping' || st.stack_mode === 'remap' || st.mission?.state === 'running');
   pollTimer = setTimeout(poll, active ? 750 : 2500);
 }
-function closeMenus() {
+function closeMenus(exceptId = '') {
   ['menu_mapping', 'menu_robot'].forEach((id) => {
+    if (id === exceptId) return;
     const el = document.getElementById(id);
     if (el) el.open = false;
   });
@@ -350,6 +381,10 @@ async function loadFloors() {
 async function switchFloor(floorId) {
   if (!floorId) return;
   closeMenus();
+  accumulatedPath = [];
+  lastRunId = -1; lastPathRev = -1;
+  preview = null; simPath = null; selectedRooms.clear();
+  lastCleanedVer = -1; cleanedImg = new Image();
   await callApi(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
   await loadMeta();
   await refreshZones();
@@ -398,15 +433,24 @@ function syncCleanedFromState(m) {
   cleanedImg = new Image();
 }
 function mergeMissionPath(m) {
-  if (!m || !Array.isArray(m.actual_path)) return;
+  if (!m || !Array.isArray(m.actual_path)) return false;
+  const rid = Number(m.run_id ?? -1);
+  const prev = Number(m.path_rev ?? -1);
+  const resetDue = (lastRunId >= 0 && rid !== lastRunId) || (lastPathRev >= 0 && prev !== lastPathRev);
+  lastRunId = rid; lastPathRev = prev;
   if (typeof m.actual_path_offset === 'number') {
+    if (resetDue && m.actual_path_offset > 0) {
+      accumulatedPath = [];
+      return true;
+    }
     if (m.actual_path_offset === 0) accumulatedPath = m.actual_path.slice();
     else if (m.actual_path_offset === accumulatedPath.length) accumulatedPath.push(...m.actual_path);
     else accumulatedPath = m.actual_path.slice();
     m.actual_path = accumulatedPath;
-    return;
+    return false;
   }
   accumulatedPath = m.actual_path.slice();
+  return false;
 }
 function metaChanged(m) {
   if (!m || !m.width || !m.height) return false;
@@ -453,8 +497,21 @@ function handlePollError(e) {
 async function fetchAndApplyState() {
   const qs = accumulatedPath.length > 0 ? `?since_path_idx=${accumulatedPath.length}` : '';
   st = await apiRequest('api/state' + qs, null, 'GET');
-  const m = st.mission || {}, s = st.status || {};
-  mergeMissionPath(m);
+  let m = st.mission || {}, s = st.status || {};
+  if (mergeMissionPath(m)) {
+    st = await apiRequest('api/state?since_path_idx=0', null, 'GET');
+    m = st.mission || {}; s = st.status || {};
+    mergeMissionPath(m);
+  }
+  const zver = Number(st.zones_version ?? -1);
+  if (zver >= 0 && lastZonesVer >= 0 && zver !== lastZonesVer) await refreshZones();
+  if (zver >= 0) lastZonesVer = zver;
+  const afl = String(st.active_floor || '');
+  if (afl && lastActiveFloor && afl !== lastActiveFloor) {
+    await loadFloors(); await loadMeta(); await refreshZones();
+    refreshMapImg(buildMapUrl('t=' + Date.now()));
+  }
+  if (afl) lastActiveFloor = afl;
   if (m.state === 'running') manualPreview = false;
   if (shouldAdoptServerPreview(m)) preview = st.preview;
   syncCleanedFromState(m);
@@ -638,8 +695,11 @@ function eventWorldXY(ev) {
   const r = cv.getBoundingClientRect();
   return canvasToWorld((ev.clientX - r.left) * (cv.width / r.width), (ev.clientY - r.top) * (cv.height / r.height));
 }
-function findDraftVertexAt(wx, wy, maxPx = 12) {
+function findDraftVertexAt(wx, wy, maxCssPx = 12) {
   if ((mode !== 'draw_ko' && mode !== 'draw_bo') || !polyPts.length) return -1;
+  const r = cv.getBoundingClientRect ? cv.getBoundingClientRect() : null;
+  const ratio = (r && r.width > 0 && cv.width > 0) ? (cv.width / r.width) : 1;
+  const maxPx = maxCssPx * ratio;
   const [cx, cy] = worldToCanvas(wx, wy);
   for (let i = 0; i < polyPts.length; i++) {
     const [vx, vy] = worldToCanvas(polyPts[i][0], polyPts[i][1]);
@@ -1152,21 +1212,35 @@ function handlePointerDown(ev) {
     const [a, b] = Array.from(activePointers.values());
     pinchStartDist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
     pinchStartZoom = zoomFactor;
+    pinchPrevMid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     panState = null;
     return;
   }
   const [wx, wy] = eventWorldXY(ev);
-  const vIdx = findDraftVertexAt(wx, wy);
-  if (vIdx >= 0) { dragVertexIdx = vIdx; return; }
-  if (zoomFactor > 1.01) {
+  const hitTol = ev.pointerType === 'touch' ? 20 : 12;
+  const vIdx = findDraftVertexAt(wx, wy, hitTol);
+  if (vIdx >= 0) {
+    dragVertexIdx = vIdx;
+    suppressClickOnce = true;
+    cv.setPointerCapture?.(ev.pointerId);
+    return;
+  }
+  if (zoomFactor > 1.01 && (!ev.pointerType || ev.pointerType === 'mouse')) {
     panState = { x: ev.clientX, y: ev.clientY, sl: mapWrap.scrollLeft || 0, st: mapWrap.scrollTop || 0, moved: false };
+    cv.setPointerCapture?.(ev.pointerId);
   }
 }
 function handlePointerMove(ev) {
   if (activePointers.has(ev.pointerId)) activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
   if (activePointers.size === 2 && pinchStartDist > 0) {
     const [a, b] = Array.from(activePointers.values());
-    setZoom(pinchStartZoom * (Math.hypot(b.x - a.x, b.y - a.y) / pinchStartDist));
+    const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
+    setZoom(pinchStartZoom * (Math.hypot(b.x - a.x, b.y - a.y) / pinchStartDist), midX, midY, true);
+    if (pinchPrevMid) {
+      mapWrap.scrollLeft = Math.max(0, (mapWrap.scrollLeft || 0) - (midX - pinchPrevMid.x));
+      mapWrap.scrollTop = Math.max(0, (mapWrap.scrollTop || 0) - (midY - pinchPrevMid.y));
+    }
+    pinchPrevMid = { x: midX, y: midY };
     suppressClickOnce = true;
     return;
   }
@@ -1182,14 +1256,14 @@ function handlePointerMove(ev) {
     if (Math.hypot(dx, dy) > 6) {
       panState.moved = true;
       suppressClickOnce = true;
-      mapWrap.scrollLeft = panState.sl - dx;
-      mapWrap.scrollTop = panState.st - dy;
+      mapWrap.scrollLeft = Math.max(0, panState.sl - dx);
+      mapWrap.scrollTop = Math.max(0, panState.st - dy);
     }
   }
 }
 function handlePointerUp(ev) {
   activePointers.delete(ev.pointerId);
-  if (activePointers.size < 2) pinchStartDist = 0;
+  if (activePointers.size < 2) { pinchStartDist = 0; pinchPrevMid = null; }
   dragVertexIdx = -1;
   panState = null;
 }
@@ -1327,17 +1401,36 @@ function bindUiEvents() {
   document.getElementById('rooms_select_all')?.addEventListener('change', (ev) => toggleAllRooms(ev.target.checked));
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
   document.addEventListener?.('visibilitychange', () => { if (!document.hidden) void poll(); });
+  ['menu_mapping', 'menu_robot'].forEach((id) => {
+    const el = document.getElementById(id);
+    el?.addEventListener('toggle', () => { if (el.open) closeMenus(id); });
+  });
+  document.addEventListener?.('click', (ev) => {
+    const t = ev.target;
+    ['menu_mapping', 'menu_robot'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.open && typeof el.contains === 'function' && !el.contains(t)) el.open = false;
+    });
+  });
+  document.addEventListener?.('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    closeMenus();
+    if (mode !== 'select' && mode !== 'nav') setMode('select');
+  });
 }
 
 mapWrap.addEventListener('wheel', (ev) => {
   ev.preventDefault();
-  setZoom(zoomFactor + (ev.deltaY < 0 ? 0.25 : -0.25));
+  setZoom(zoomFactor + (ev.deltaY < 0 ? 0.25 : -0.25), ev.clientX, ev.clientY, false);
+}, { passive: false });
+cv.addEventListener('touchmove', (ev) => {
+  if ((ev.touches && ev.touches.length === 2) || dragVertexIdx >= 0) ev.preventDefault();
 }, { passive: false });
 window.addEventListener('resize', () => { if (Math.abs(zoomFactor - 1.0) < 0.01) applyZoomLayout(); });
 cv.addEventListener('pointerdown', handlePointerDown);
 cv.addEventListener('pointermove', handlePointerMove);
-cv.addEventListener('pointerup', handlePointerUp);
-cv.addEventListener('pointercancel', handlePointerUp);
+window.addEventListener('pointerup', handlePointerUp);
+window.addEventListener('pointercancel', handlePointerUp);
 cv.addEventListener('mousemove', (ev) => {
   if (!meta || !canHoverDraft() || dragVertexIdx >= 0) return;
   hoverWorld = eventWorldXY(ev);

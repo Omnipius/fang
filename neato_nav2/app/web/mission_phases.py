@@ -201,6 +201,8 @@ class MissionPhasesMixin:
         return list(dict.fromkeys([di[0], di[len(di) // 4], di[(3 * len(di)) // 4], di[len(di) // 2]]))
 
     def _enter_cand_outcome(self, rs: dict, st: str, zname: str):
+        if st == "paused":
+            return True if self.resume_from_pause(rs, profile="transit") else self._abort(rs, "cancelled", entry_abort_msg("cancelled", zname))
         if ring_entry_terminal(st):
             self._abort(rs, st, entry_abort_msg(st, zname))
             return False
@@ -237,6 +239,7 @@ class MissionPhasesMixin:
         self.mgr.get_logger().info(f"[EDGE_REPLAN_ORIGINAL] Replanning route back to original {label} waypoint ({target_wp['x']:.2f},{target_wp['y']:.2f}) via live map")
         self.mgr.send_nav_goal(target_wp["x"], target_wp["y"], target_wp["yaw"], has_yaw=False, line_start=None, via_points=None, mid_goal=mid_goal)
         st = self._wait_nav_done(timeout_s=timeout_s, tracker=rs["tracker"], allow_eco=True, vacuum=rs["vacuum"], brush=rs["brush"], goal_xy=(target_wp["x"], target_wp["y"]), early_clean_ok=True, goal_yaw=target_wp.get("yaw"), is_corner=(not mid_goal))
+        if st == "paused": return (st, True) if self.resume_from_pause(rs, profile="edge") else ("cancelled", self._abort(rs, "cancelled", f"Cancelled during {label}"))
         return (st, self._abort(rs, st, f"Stopped during {label} ({st})", capture_snap=(st == "fault"))) if ring_entry_terminal(st) else (st, True)
 
     def _retry_edge_fault(self, rs: dict, e_try: int, label: str, context: str) -> bool:
@@ -483,8 +486,8 @@ class MissionPhasesMixin:
             self._end_segment_record(rs["room_metrics"])
 
     def _advance_edge_index(self, ectx: dict, ring: list, ei: int, st: str, target_idx: int, target_wp, zname: str) -> int:
-        if st == "next":
-            return target_idx
+        if st in ("next", "paused"):
+            return ei if st == "paused" else target_idx
         if st != "done:4":
             ectx["consec_skips"] += 1
             self.mgr.get_logger().warning(f"Skipping {zname} edge corner {target_idx}/{len(ring) - 1} ({st}, consec_skips={ectx['consec_skips']})")

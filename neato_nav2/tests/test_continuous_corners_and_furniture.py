@@ -227,6 +227,9 @@ class ContinuousCornersAndFurnitureTests(unittest.TestCase):
         self.assertTrue(crept and crept[0] > 0.100, res)
 
         drv.last_ranges = [0.16] * 360
+        # t_rear = d_rear_r (0.1836) + laser_x_offset (-0.0929) = 0.0907 m
+        self.assertAlmostEqual(drv._rear_backup_for_bump(0.090, 0.090), 0.16 - (0.0907 + 0.04), places=4)
+        drv.kinematics = {**drv.kinematics, "d_rear_r": 0.25, "laser_x_offset": 0.0}
         self.assertEqual(drv._rear_backup_for_bump(0.090, 0.090), 0.0)
 
         ctx = {"is_snag": False, "has_yaw": False, "dist_goal": 0.135, "edge_corner_stop_d": 0.18, "front_min": 0.60, "t_front": 0.2454}
