@@ -28,9 +28,9 @@ class TestWaveAhReviewV31(unittest.TestCase):
         self.assertIn("LDS_CLI_FRESH_MS = 3000;", h00)
         self.assertIn("lds_fresh_window_ms()", h00)
         t20 = _read_fw("20_uart_and_sensors.h")
-        self.assertIn("if (lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500))", t20)
+        self.assertIn("if (lds_tap_active && (now_ms - lds_tap_last_good_scan_ms < 1500))", t20)
         self.assertGreaterEqual(t20.count("ctrl_mode == MODE_DOCK_BACK"), 3)
-        self.assertGreaterEqual(t20.count("bool seated_pwr = (dock_seat_stage == 2"), 2)
+        self.assertGreaterEqual(t20.count("bool dock_seated = (ctrl_mode == MODE_DOCK_BACK)"), 2)
         self.assertIn("if (lds_fresh) bumper_rear_tight_latched = live_rear_tight;", t20)
         t35 = _read_fw("35_motion_control.h")
         self.assertNotIn("(lds_tap_active ? 1200u : 2500u)", t35)
@@ -109,7 +109,8 @@ class TestWaveAhReviewV31(unittest.TestCase):
 
         d = _Dock()
         with patch("driver.dock_controller.in_staging_pose_err", return_value=True):
-            d._maybe_restage_after_drift()
+            ok = d._maybe_restage_after_drift()
+        self.assertFalse(ok)
         self.assertFalse(d.goal_called)
 
 

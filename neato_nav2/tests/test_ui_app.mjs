@@ -2528,12 +2528,12 @@ test('Wave AG review v30: reopened calib refresh, strict floors validation, isZo
   const pStep = sandbox.runCalibStep('spin');
   sandbox.closeCalib();
   sandbox.openCalib();
-  assert.equal(vm.runInContext('calibReopenedWhileInFlight', sandbox), true);
+  assert.equal(vm.runInContext('calibPreReopenInFlight > 0', sandbox), true);
   const getsBefore = calibGets;
   resolveStep({ ok: true, status: 200, json: async () => ({ success: true, started: true }) });
   await pStep;
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(vm.runInContext('calibReopenedWhileInFlight', sandbox), false);
+  assert.equal(vm.runInContext('calibPreReopenInFlight > 0', sandbox), false);
   assert.ok(calibGets > getsBefore);
   // 2. loadFloors rejects [null] / missing-id entries without corrupting knownFloors or crashing syncButtonStates
   vm.runInContext('knownFloors = [{ id: "main", name: "Main" }]; activeFloorId = "main"; floorsLoaded = true;', sandbox);
@@ -2632,4 +2632,61 @@ test('Wave AH review v31: isStrEnabled Python parity, reopened cancel 409 preser
   sandbox.traceRobotOutline([0, 0, 0], (p) => [p[0] * 100, p[1] * 100], true);
   const radii = Array.from(vm.runInContext('globalThis.__arcR', sandbox));
   assert.ok(radii.length === 2 && radii.every((r) => Number.isFinite(r) && r > 10));
+});
+
+test('Wave AI review v32: pre-reopen calib settle order, PEP 515 parity, floor null/trim/delete guards, round radius, battery & dock guards', async () => {
+  let resolveStep, resolveCancel;
+  let floorsResp = { floors: [{ id: 'main', name: 'Main' }, { id: 'up', name: 'Up' }], active_floor: null, active_floor_id: 'up' };
+  const calls = [];
+  const ctx = loadAppSandbox(async (url, opts) => {
+    calls.push({ url, method: opts?.method || 'GET' });
+    if (url === 'api/calibration/step') return new Promise((r) => { resolveStep = r; });
+    if (url === 'api/calibration/cancel') return new Promise((r) => { resolveCancel = r; });
+    if (url === 'api/calibration') return { ok: true, status: 200, json: async () => ({ active: false, draft: {}, message: 'Cancelled' }) };
+    if (url === 'api/floors') return { ok: true, status: 200, json: async () => floorsResp };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. Pre-reopen step settles BEFORE post-reopen cancelCalib() -> must show Cancelled, not Waiting...
+  getEl('calib_modal').open = true;
+  const pStep = sandbox.runCalibStep('spin');
+  sandbox.closeCalib();
+  sandbox.openCalib();
+  const pCancel = sandbox.cancelCalib();
+  resolveStep({ ok: true, status: 200, json: async () => ({ success: true, started: true }) });
+  await pStep;
+  resolveCancel({ ok: true, status: 200, json: async () => ({ success: true, cancelling: true, active: false }) });
+  await pCancel;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(getEl('calib_status').innerText, 'Cancelled');
+  // 2. Strict PEP 515 & ASCII whitespace parity with Python zone_is_enabled
+  for (const s of ['0_', '_0', '_', '__', '._', '0.__0', '0._0', '0_.0', '0_e0', '0e_0', '1e_', '0_e0_', '0x0_', '0x_0', '0x0__0', '\u0660', '\uff10', '\x1c0']) {
+    assert.equal(sandbox.isZoneEnabled({ enabled: s }), true, `expected true for ${JSON.stringify(s)}`);
+  }
+  for (const s of ['0_0', '0x0_0', '0b0_0', '0o0_0', '0.0_0', '0e0_0', 'nan', '-inf']) {
+    assert.equal(sandbox.isZoneEnabled({ enabled: s }), false, `expected false for ${JSON.stringify(s)}`);
+  }
+  // 3. resolveRawActiveFloor falls back on null/'', isValidFloorItem rejects padded IDs
+  assert.equal(await sandbox.loadFloors({ quiet: true }), true);
+  assert.equal(vm.runInContext('activeFloorId', sandbox), 'up');
+  floorsResp = { floors: [{ id: ' main ', name: 'Main' }], active_floor: ' main ' };
+  assert.equal(await sandbox.loadFloors({ quiet: true }), false);
+  // 4. deleteFloor guards missing activeFloorId
+  vm.runInContext('knownFloors = [{ id: "main", name: "Main" }, { id: "up", name: "Up" }]; activeFloorId = "";', sandbox);
+  const preDel = calls.filter((c) => c.method === 'DELETE').length;
+  await sandbox.deleteFloor();
+  assert.equal(calls.filter((c) => c.method === 'DELETE').length, preDel);
+  // 5. traceRobotOutline rejects boolean/array chassis_radius_m
+  vm.runInContext('meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0], chassis_shape: "round", chassis_radius_m: true }; globalThis.__arcR2 = []; ctx.arc = (_x, _y, r) => { globalThis.__arcR2.push(r); };', sandbox);
+  const bpt = (p) => { const [ox, oy] = sandbox.worldToCanvas(0, 0); return [ox + p[0] * 100, oy + p[1] * 100]; };
+  sandbox.traceRobotOutline([0, 0, 0], bpt, true);
+  vm.runInContext('meta.chassis_radius_m = [0.5];', sandbox);
+  sandbox.traceRobotOutline([0, 0, 0], bpt, true);
+  const radii2 = Array.from(vm.runInContext('globalThis.__arcR2', sandbox));
+  assert.ok(Math.abs(radii2[0] - 16.8) < 0.01 && Math.abs(radii2[1] - 16.8) < 0.01);
+  // 6. formatBatteryBadge and dockWorldOrigin reject non-numeric values
+  vm.runInContext('st.last_known_fuel_pct = "bad"; st.standby_fuel_live = false;', sandbox);
+  assert.equal(sandbox.formatBatteryBadge({ fuel_valid: false }), 'Battery: --');
+  assert.equal(sandbox.formatBatteryBadge({ fuel_valid: true, fuel_pct: 'bad' }), 'Battery: --');
+  assert.equal(sandbox.dockWorldOrigin({ x: '', y: false }), null);
 });

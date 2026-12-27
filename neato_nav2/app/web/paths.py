@@ -190,12 +190,31 @@ def _read_json_safe(path: str):
         return None
 
 
+def _is_valid_floor_entry(fl) -> bool:
+    return isinstance(fl, dict) and isinstance(fl.get("id"), str) and bool(fl["id"].strip())
+
+
+def _valid_floors_list(data) -> list:
+    raw = data.get("floors") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return list(filter(_is_valid_floor_entry, raw))
+
+
+def _normalize_floors_index(data) -> dict:
+    valid = _valid_floors_list(data)
+    if not valid:
+        return _default_index()
+    data["floors"] = valid
+    if data.get("active_floor") not in {fl["id"] for fl in valid}:
+        data["active_floor"] = valid[0]["id"]
+    return data
+
+
 def load_floors_index(data_dir: str = None) -> dict:
     path = _index_path(data_dir)
     data = _read_json_safe(path) if os.path.isfile(path) else None
-    if not data or not isinstance(data.get("floors"), list) or not data["floors"]:
-        return _default_index()
-    return data
+    return _normalize_floors_index(data)
 
 
 def save_floors_index(index: dict, data_dir: str = None) -> dict:

@@ -22,8 +22,16 @@ from room_partition_helpers import (
 ROOM_PALETTE = ["#38bdf8", "#a855f7", "#22c55e", "#f59e0b", "#ef4444", "#14b8a6", "#f472b6", "#eab308"]
 
 
+def _rc_in_bounds(rf: float, cf: float) -> bool:
+    return math.isfinite(rf) and math.isfinite(cf) and abs(rf) <= 1e7 and abs(cf) <= 1e7
+
+
 def _w2rc(wx: float, wy: float, h: int, ox: float, oy: float, res: float) -> tuple:
-    return (h - 1 - int(round((float(wy) - oy) / res)), int(round((float(wx) - ox) / res)))
+    try:
+        rf, cf = (float(wy) - oy) / res, (float(wx) - ox) / res
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return (-1, -1)
+    return (h - 1 - int(round(rf)), int(round(cf))) if _rc_in_bounds(rf, cf) else (-1, -1)
 
 
 def _rc2w(r: float, c: float, h: int, ox: float, oy: float, res: float) -> list:
@@ -70,7 +78,8 @@ def _sample_edge_inside_runs(ax: float, ay: float, bx: float, by: float, main_fr
     seg_len = math.hypot(bx - ax, by - ay)
     if seg_len < 0.35:
         return []
-    steps, runs, run_start = max(4, int(math.ceil(seg_len / (res * 0.5)))), [], None
+    steps = max(4, min(200_000, int(math.ceil(seg_len / (max(1e-4, res) * 0.5)))))
+    runs, run_start = [], None
     for k in range(steps + 1):
         run_start = sample_edge_step(k, steps, ax, ay, bx, by, h, w, ox, oy, res, main_free, run_start, runs, _w2rc, _step_inside_state)
     if run_start is not None:
@@ -97,12 +106,19 @@ def _valid_legacy_room_id(raw_id: str) -> bool:
     return bool(raw_id) and raw_id not in (".", "..") and raw_id.lower() != "all" and bool(_SAFE_ROOM_ID_RE.match(raw_id))
 
 
+_RESERVED_ROOM_IDS = frozenset(("", "all", "_all", "zone_all"))
+
+
+def _skip_legacy_slug(raw_id: str) -> bool:
+    return raw_id in ("", ".", "..") or raw_id.lower() == "all"
+
+
 def _sanitize_legacy_room_id(raw_id: str, rname: str, slugify_fn) -> str:
     if _valid_legacy_room_id(raw_id):
         return raw_id
-    slug = "" if raw_id in ("", ".", "..") else slugify_fn(raw_id, "")
-    out = slug or slugify_fn(rname, "room")
-    return "room_all" if str(out).lower() == "all" else out
+    slug = "" if _skip_legacy_slug(raw_id) else slugify_fn(raw_id, "")
+    out = slugify_fn(rname, "room") if str(slug).lower() in _RESERVED_ROOM_IDS else slug
+    return "room_all" if str(out).lower() in _RESERVED_ROOM_IDS else out
 
 
 def _clean_item_name_id(item: dict, fallback_name: str, slugify_fn) -> tuple:
@@ -180,14 +196,15 @@ def _snap_max_ext(h: int, w: int, res: float) -> int:
 
 def _origin_valid(origin) -> bool:
     from zones_meta_helpers import valid_centroid_pt
-    return valid_centroid_pt(origin) is not None
+    pt = valid_centroid_pt(origin)
+    return pt is not None and abs(pt[0]) <= 1e6 and abs(pt[1]) <= 1e6
 
 
 def _resolution_valid(raw_res) -> bool:
     from zones_meta_helpers import pos_nonbool_float
     try:
-        pos_nonbool_float(raw_res, "resolution")
-        return True
+        res = pos_nonbool_float(raw_res, "resolution")
+        return 1e-4 <= res <= 10.0
     except ValueError:
         return False
 

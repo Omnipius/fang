@@ -108,7 +108,9 @@ def _safe_zone_id(z) -> str:
 
 def _zone_id_and_name(z):
     zid = _safe_zone_id(z)
-    return (zid, str(z.get("name") or zid).strip()) if zid else (None, None)
+    if not zid:
+        return None, None
+    return zid, str(z.get("name") or "").strip() or zid
 
 
 def _unique_btn_oid(base: str, used: set) -> str:

@@ -126,9 +126,23 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     if (wait_state != WAIT_NONE) return;
   }
 
-  if (!wheel_drops && ext_pwr == 0 && (now_ms - clean_motor_rearm_ms >= 500)) {
+  if (!wheel_drops && !raw_wheel_drop && ext_pwr == 0 && (now_ms - clean_motor_rearm_ms >= 500)) {
+    if (desired_vac_pct > 0 && vac_rpm >= vac_rearm_rpm) vac_rearm_cnt = 0;
+    if (desired_brush_rpm > 0 && brush_rpm >= brush_rearm_rpm) brush_rearm_cnt = 0;
+    bool side_brush_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||
+                              (!side_brush_rpm_seen && side_brush_ma_seen && side_brush_ma <= 10);
+    if (cap_side_brush && desired_side_brush_pct > 0 && !side_brush_stalled) side_brush_rearm_cnt = 0;
+
     if (desired_vac_pct > 0 && vac_rpm < vac_rearm_rpm) {
       clean_motor_rearm_ms = now_ms;
+      if (vac_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        desired_vac_pct = 0;
+        vac_rearm_cnt = 0;
+        queue_aux("SetMotor VacuumOff");
+        emit_frame("#E VAC_STALLED\x1A");
+        return;
+      }
+      vac_rearm_cnt++;
       char vcmd[48];
       snprintf(vcmd, sizeof(vcmd), "SetMotor VacuumOn VacuumSpeed %d", desired_vac_pct);
       queue_aux(vcmd);
@@ -136,16 +150,30 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
     if (desired_brush_rpm > 0 && brush_rpm < brush_rearm_rpm) {
       clean_motor_rearm_ms = now_ms;
+      if (brush_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        desired_brush_rpm = 0;
+        brush_rearm_cnt = 0;
+        queue_aux("SetMotor BrushDisable");
+        emit_frame("#E BRUSH_STALLED\x1A");
+        return;
+      }
+      brush_rearm_cnt++;
       char bcmd[48];
       snprintf(bcmd, sizeof(bcmd), "SetMotor Brush RPM %d", desired_brush_rpm);
       queue_aux("SetMotor BrushEnable");
       queue_aux(bcmd);
       return;
     }
-    bool side_brush_stalled = (side_brush_rpm_seen && side_brush_rpm < 100) ||
-                              (!side_brush_rpm_seen && side_brush_ma_seen && side_brush_ma <= 10);
     if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_stalled) {
       clean_motor_rearm_ms = now_ms;
+      if (side_brush_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
+        desired_side_brush_pct = 0;
+        side_brush_rearm_cnt = 0;
+        queue_aux("SetMotor SideBrushDisable");
+        emit_frame("#E SIDE_BRUSH_STALLED\x1A");
+        return;
+      }
+      side_brush_rearm_cnt++;
       char scmd[48];
       snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);
       queue_aux("SetMotor SideBrushEnable");
@@ -154,7 +182,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
 
-  bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500);
+  bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_good_scan_ms < 1500);
   bool tap_grace = (lds_tap_port_open() && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
 
@@ -274,7 +302,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500);
+  bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_good_scan_ms < 1500);
   bool tap_grace = (lds_tap_port_open() && lds_tap_rx_bytes > 0 &&
                     (now_ms - auto_mode_start_ms < 2500));
   if (!tap_healthy && !tap_grace && (passive_last_lds_ms == 0 || (now_ms - passive_last_lds_ms >= 900))) {

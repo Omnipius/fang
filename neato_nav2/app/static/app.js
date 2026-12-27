@@ -12,7 +12,7 @@ let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastPointerType = 'mouse';
 let calibPreserveErr = false, calibActionsInFlight = 0, calibActionSeq = 0, calibLoading = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
-let calibCancelPending = false, calibPollErrShown = false, calibReopenedWhileInFlight = false, pinchResidualTouch = false;
+let calibCancelPending = false, calibPollErrShown = false, calibPreReopenInFlight = 0, pinchResidualTouch = false;
 let dragPointerId = null, panPointerId = null;
 let metaLoaded = false, zonesLoaded = false, floorsLoaded = false, lastPoseFixSeq = -1;
 let startupLoadError = '', pollLoadError = '', calibWallSensor = 'right', floorSwitchInFlight = false;
@@ -731,10 +731,11 @@ function handleLoadFloorsError(e, quiet = false) {
   return false;
 }
 function isValidFloorItem(fl) {
-  return Boolean(fl && typeof fl === 'object' && !Array.isArray(fl) && typeof fl.id === 'string' && fl.id.trim().length > 0);
+  return Boolean(fl && typeof fl === 'object' && !Array.isArray(fl) && typeof fl.id === 'string' && fl.id.trim().length > 0 && fl.id === fl.id.trim());
 }
 function resolveRawActiveFloor(res) {
-  const raw = res.active_floor !== undefined ? res.active_floor : res.active_floor_id;
+  const hasPrimary = res.active_floor !== undefined && res.active_floor !== null && res.active_floor !== '';
+  const raw = hasPrimary ? res.active_floor : res.active_floor_id;
   if (raw === undefined || raw === null || raw === '') return '';
   return (typeof raw === 'string' && raw.trim().length > 0) ? raw.trim() : null;
 }
@@ -879,9 +880,13 @@ async function pickInactiveFloorToDelete(inactive) {
   if (inactive.length === 1) return inactive[0].id;
   return showUiDialog('Delete Floor', 'Choose an inactive floor to delete:', { mode: 'select', options: inactive });
 }
+function inactiveFloorsList() {
+  return knownFloors.some((fl) => fl.id === activeFloorId)
+    ? knownFloors.filter((fl) => fl.id !== activeFloorId) : [];
+}
 async function deleteFloor() {
   closeMenus();
-  const inactive = knownFloors.filter((fl) => fl.id !== activeFloorId);
+  const inactive = inactiveFloorsList();
   if (!inactive.length) { showToast('Switch to another floor before deleting the active floor.'); return; }
   const fid = await pickInactiveFloorToDelete(inactive);
   if (!fid) return;
@@ -1340,9 +1345,9 @@ function drawUprightText(x, y, fn) {
   ctx.restore();
 }
 function dockWorldOrigin(dock) {
-  const wx = Number(dock.wall_x ?? dock.x);
-  const wy = Number(dock.wall_y ?? dock.y);
-  return (Number.isFinite(wx) && Number.isFinite(wy)) ? [wx, wy] : null;
+  const wx = dock?.wall_x ?? dock?.x;
+  const wy = dock?.wall_y ?? dock?.y;
+  return (isFiniteNum(wx) && isFiniteNum(wy)) ? [wx, wy] : null;
 }
 function drawDockMarker(dock) {
   const origin = dockWorldOrigin(dock);
@@ -1843,21 +1848,32 @@ function makeDividerRow(dv, idx) {
   d.appendChild(sp); d.appendChild(btn);
   return d;
 }
+const ASCII_WS_SET = new Set([' ', '\t', '\r', '\n', '\f', '\v']);
+function trimAsciiWs(val) {
+  let lo = 0, hi = val.length;
+  while (lo < hi && ASCII_WS_SET.has(val[lo])) lo++;
+  while (hi > lo && ASCII_WS_SET.has(val[hi - 1])) hi--;
+  return val.slice(lo, hi);
+}
 const FALSE_ENABLED_STRS = new Set(['', '0', 'false', 'no', 'off']);
 const NON_FINITE_STR_RE = /^[+-]?(?:inf(?:inity)?|nan)$/;
 const RADIX_BASES = { '0x': 16, '0b': 2, '0o': 8 };
-const RADIX_DIGITS = { 16: /^[0-9a-f]+$/, 2: /^[01]+$/, 8: /^[0-7]+$/ };
-const DEC_NUM_RE = /^[+-]?(?:[\d_]+(?:\.[\d_]*)?|\.[\d_]+)(?:e[+-]?[\d_]+)?$/;
+const RADIX_DIGITS = {
+  16: /^[0-9a-f]+(?:_[0-9a-f]+)*$/,
+  2: /^[01]+(?:_[01]+)*$/,
+  8: /^[0-7]+(?:_[0-7]+)*$/,
+};
+const DEC_NUM_RE = /^[+-]?(?:[0-9]+(?:_[0-9]+)*(?:\.(?:[0-9]+(?:_[0-9]+)*)?)?|\.[0-9]+(?:_[0-9]+)*)(?:e[+-]?[0-9]+(?:_[0-9]+)*)?$/;
 function parseRadixEnabled(norm) {
   const stripped = norm.replace(/^[+-]/, '');
   const base = RADIX_BASES[stripped.slice(0, 2)];
   if (!base) return null;
-  const body = stripped.slice(2).replace(/_/g, '');
-  if (!body || !RADIX_DIGITS[base].test(body)) return true;
-  return Number.parseInt(body, base) !== 0;
+  const rawBody = stripped.slice(2);
+  if (!RADIX_DIGITS[base].test(rawBody)) return true;
+  return Number.parseInt(rawBody.replace(/_/g, ''), base) !== 0;
 }
 function isStrEnabled(val) {
-  const norm = val.trim().toLowerCase();
+  const norm = trimAsciiWs(val).toLowerCase();
   if (FALSE_ENABLED_STRS.has(norm) || NON_FINITE_STR_RE.test(norm)) return false;
   const rad = parseRadixEnabled(norm);
   if (rad !== null) return rad;
@@ -2013,11 +2029,11 @@ function batteryStatusSuffix(s) {
 function formatBatteryBadge(s) {
   const suffix = batteryStatusSuffix(s);
   if (!s.fuel_valid) {
-    if (st.last_known_fuel_pct == null) return `Battery: --${suffix}`;
+    if (!isFiniteNum(st.last_known_fuel_pct)) return `Battery: --${suffix}`;
     const pfx = st.standby_fuel_live ? '' : 'Last ';
     return `Battery: ${pfx}${Math.round(st.last_known_fuel_pct)}%${suffix}`;
   }
-  return `Battery: ${Math.round(s.fuel_pct || 0)}%${suffix}`;
+  return isFiniteNum(s.fuel_pct) ? `Battery: ${Math.round(s.fuel_pct)}%${suffix}` : `Battery: --${suffix}`;
 }
 function formatLdsBadge(s) {
   const src = s.lds_source && s.lds_source !== 'unknown' ? ' ' + s.lds_source : '';
@@ -2387,8 +2403,8 @@ function drawLiveScan(s) {
 }
 function traceRobotOutline(p, botPt, isRound) {
   if (!isRound) { tracePathPts(BOT_HULL_PTS, botPt, true); return; }
-  const rawR = Number(meta?.chassis_radius_m);
-  const rM = (Number.isFinite(rawR) && rawR > 0) ? rawR : 0.168;
+  const rawR = meta?.chassis_radius_m;
+  const rM = (isFiniteNum(rawR) && rawR > 0) ? rawR : 0.168;
   const [cx, cy] = worldToCanvas(p[0], p[1]);
   const [ex, ey] = botPt([rM, 0]);
   ctx.beginPath(); ctx.arc(cx, cy, Math.max(4, Math.hypot(ex - cx, ey - cy)), 0, Math.PI * 2);
@@ -2578,7 +2594,7 @@ function openCalib() {
   closeMenus();
   calibModalEpoch++;
   clearCalibFlags();
-  calibReopenedWhileInFlight = isCalibActionInFlight();
+  calibPreReopenInFlight = calibActionsInFlight;
   resetCalibDisplay();
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
@@ -2590,6 +2606,7 @@ function closeCalib() {
   calibModalEpoch++;
   calibLoadSeq++;
   clearCalibFlags();
+  calibPreReopenInFlight = 0;
   calibLoading = false;
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.close === 'function') dlg.close();
@@ -2607,7 +2624,7 @@ function formatCalibProgress(c) {
   return ok ? ` (${c.progress}/${c.total_steps})` : '';
 }
 function formatCalibIdleOrActive(c) {
-  if (!c.active && calibReopenedWhileInFlight) return ['Waiting for previous request...', 'var(--calib-warn)'];
+  if (!c.active && calibPreReopenInFlight > 0) return ['Waiting for previous request...', 'var(--calib-warn)'];
   const msg = c.message || (c.active ? 'Running...' : 'Ready');
   return c.active ? [`${msg}${formatCalibProgress(c)}`, 'var(--calib-warn)'] : [msg, 'var(--calib-ok)'];
 }
@@ -2784,12 +2801,18 @@ function calibActionBlocked(btnId, onlyWhileActive) {
   if (busyIds.has(btnId)) return true;
   return isCalibActionInFlight() && !onlyWhileActive;
 }
-function finishCalibAction(btn, hadFocus, wasReopened, startEpoch) {
+function decPreReopen(startEpoch) {
+  const wasPre = startEpoch < calibModalEpoch && calibPreReopenInFlight > 0;
+  if (wasPre) calibPreReopenInFlight--;
   calibActionsInFlight = Math.max(0, calibActionsInFlight - 1);
-  if (!calibActionsInFlight) calibReopenedWhileInFlight = false;
+  if (!calibActionsInFlight) calibPreReopenInFlight = 0;
+  return wasPre;
+}
+function finishCalibAction(btn, hadFocus, startEpoch) {
+  const wasPre = decPreReopen(startEpoch);
   syncButtonStates();
   restoreBusyBtnFocus(btn, hadFocus);
-  if (wasReopened && !calibActionsInFlight && calibModalVisible() && startEpoch !== calibModalEpoch) {
+  if (wasPre && !calibActionsInFlight && calibModalVisible()) {
     void refreshCalib(calibPreserveErr ? { preserveStatus: true } : {});
   }
 }
@@ -2804,7 +2827,7 @@ async function runCalibAction(btnId, url, body = {}, okMsg = '', onlyWhileActive
   try {
     await withBusy(btnId, () => execCalibActionReq(url, body, okMsg, onlyWhileActive, myActSeq), { skipFocusRestore: true });
   } finally {
-    finishCalibAction(btn, hadFocus, calibReopenedWhileInFlight, startEpoch);
+    finishCalibAction(btn, hadFocus, startEpoch);
   }
 }
 async function runCalibStep(step) {

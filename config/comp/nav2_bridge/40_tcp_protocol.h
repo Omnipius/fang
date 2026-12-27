@@ -386,9 +386,13 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     int pct = atoi(line.c_str() + 5);
     last_motion_ms = esphome::millis();
     clean_motor_rearm_ms = last_motion_ms;
+    vac_rearm_cnt = 0;
     if (pct <= 0) {
       desired_vac_pct = 0;
       queue_aux("SetMotor VacuumOff");
+    } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
+      desired_vac_pct = 0;
+      emit_frame("#E MOTOR_INTERLOCK vac\x1A");
     } else {
       if (pct > 100) pct = 100;
       desired_vac_pct = pct;
@@ -403,9 +407,13 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     int rpm = atoi(line.c_str() + 7);
     last_motion_ms = esphome::millis();
     clean_motor_rearm_ms = last_motion_ms;
+    brush_rearm_cnt = 0;
     if (rpm <= 0) {
       desired_brush_rpm = 0;
       queue_aux("SetMotor BrushDisable");
+    } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
+      desired_brush_rpm = 0;
+      emit_frame("#E MOTOR_INTERLOCK brush\x1A");
     } else {
       if (rpm < 100) rpm = 100;
       if (rpm > 3000) rpm = 3000;
@@ -421,9 +429,13 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#SIDE_BRUSH ")) {
     int pct = atoi(line.c_str() + 12);
     last_motion_ms = esphome::millis();
+    side_brush_rearm_cnt = 0;
     if (pct <= 0) {
       desired_side_brush_pct = 0;
       queue_aux("SetMotor SideBrushDisable");
+    } else if (wheel_drops || raw_wheel_drop || ext_pwr == 1) {
+      desired_side_brush_pct = 0;
+      emit_frame("#E MOTOR_INTERLOCK side_brush\x1A");
     } else {
       if (!cap_side_brush) {
         emit_frame("#E CAP_DISABLED side_brush\x1A");

@@ -38,7 +38,7 @@ def _parse_enabled(val, default: bool) -> bool:
 def _slugify(name: str, fallback: str = "zone") -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", (name or "").strip().lower()).strip("_")
     if slug == "all":
-        return f"{fallback}_all"
+        return f"{fallback or 'zone'}_all"
     return slug or fallback
 
 

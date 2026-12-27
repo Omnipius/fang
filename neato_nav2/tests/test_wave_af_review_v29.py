@@ -130,6 +130,9 @@ class TestWaveAfReviewV29(unittest.TestCase):
             def _wait_fresh_scan(self, timeout=2.0):
                 return self.last_ranges
 
+            def _dock_aborted(self):
+                return False
+
             def _send_wait_dock_step(self, cmd, ev, timeout_s):
                 self.cmds.append(cmd)
                 return True

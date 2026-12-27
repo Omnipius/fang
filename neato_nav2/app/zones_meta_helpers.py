@@ -3,6 +3,7 @@
 """Pure metadata and coordinate validation helpers for ZonesManager."""
 
 import math
+import re
 
 
 def _is_real_num(val) -> bool:
@@ -68,35 +69,42 @@ def keepout_origin(meta: dict) -> tuple:
     return pt
 
 
+_ASCII_WS = " \t\r\n\f\v"
 _FALSE_ENABLED_STRS = ("", "0", "false", "no", "off")
-
-
+_NON_FINITE_RE = re.compile(r"^[+-]?(?:inf(?:inity)?|nan)$")
 _RADIX_PREFIXES = {"0x": 16, "0b": 2, "0o": 8}
+_RADIX_RES = {
+    16: re.compile(r"^[0-9a-f]+(?:_[0-9a-f]+)*$"),
+    2: re.compile(r"^[01]+(?:_[01]+)*$"),
+    8: re.compile(r"^[0-7]+(?:_[0-7]+)*$"),
+}
+_DEC_NUM_RE = re.compile(r"^[+-]?(?:[0-9]+(?:_[0-9]+)*(?:\.(?:[0-9]+(?:_[0-9]+)*)?)?|\.[0-9]+(?:_[0-9]+)*)(?:e[+-]?[0-9]+(?:_[0-9]+)*)?$")
 
 
 def _parse_radix_enabled(norm: str):
-    base = _RADIX_PREFIXES.get(norm.lstrip("+-")[:2])
+    stripped = norm.lstrip("+-")
+    base = _RADIX_PREFIXES.get(stripped[:2])
     if base is None:
         return None
-    try:
-        return bool(int(norm.replace("_", ""), base))
-    except ValueError:
+    body = stripped[2:]
+    if not _RADIX_RES[base].match(body):
         return True
+    return bool(int(body.replace("_", ""), base))
 
 
 def _float_str_is_enabled(norm: str) -> bool:
-    try:
-        fv = float(norm)
-    except ValueError:
+    if not _DEC_NUM_RE.match(norm):
         return True
-    except OverflowError:
+    try:
+        fv = float(norm.replace("_", ""))
+    except (ValueError, OverflowError):
         return False
     return math.isfinite(fv) and bool(fv)
 
 
 def _str_is_enabled(val: str) -> bool:
-    norm = val.strip().lower()
-    if norm in _FALSE_ENABLED_STRS:
+    norm = val.strip(_ASCII_WS).lower()
+    if norm in _FALSE_ENABLED_STRS or _NON_FINITE_RE.match(norm):
         return False
     rad = _parse_radix_enabled(norm)
     return _float_str_is_enabled(norm) if rad is None else rad

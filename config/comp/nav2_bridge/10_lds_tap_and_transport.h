@@ -455,6 +455,9 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
   desired_side_brush_pct = 0;
+  vac_rearm_cnt = 0;
+  brush_rearm_cnt = 0;
+  side_brush_rearm_cnt = 0;
   motors_active = false;
   wheels_moving = false;
   v_cmd = 0.0f;
@@ -625,6 +628,7 @@ inline void reset_auto_state() {
   last_analog_ms = 0;
   analog_seen = false;
   wheel_drops = false;
+  raw_wheel_drop = false;
   wheel_drop_streak = 0;
   wheel_drop_start_ms = 0;
   wheel_drop_clear_ms = 0;
@@ -683,6 +687,7 @@ inline void reset_auto_state() {
   lds_tap_active = false;
   lds_tap_ever_active = false;
   lds_tap_last_scan_ms = 0;
+  lds_tap_last_good_scan_ms = 0;
   lds_tap_new_scan_ready = false;
   lds_tap_mid_captured = false;
   lds_tap_mid_ox = 0.0f;
@@ -727,6 +732,9 @@ inline void reset_auto_state() {
   side_brush_ma = 0;
   side_brush_ma_seen = false;
   clean_motor_rearm_ms = 0;
+  vac_rearm_cnt = 0;
+  brush_rearm_cnt = 0;
+  side_brush_rearm_cnt = 0;
   move_stall_ms = 0;
   move_last_prog_m = 0.0f;
   rot_stall_ms = 0;

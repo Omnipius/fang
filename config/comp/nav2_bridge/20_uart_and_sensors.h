@@ -168,6 +168,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     front_clear_ms = 0;
   }
 
+  raw_wheel_drop = raw_drop;
   if (rear_clear_until_ms != 0 && now_ms < rear_clear_until_ms) {
     if (bmask != 0 && drop_clear_is_fwd) {
       rear_clear_until_ms = 0;
@@ -315,6 +316,8 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       if (ctrl_mode == MODE_DOCK_BACK) {
         stop_wheels_only(uart);
         ctrl_mode = MODE_IDLE;
+        dock_seat_stage = 0;
+        dock_rock_start_ms = 0;
         emit_frame("#E DOCK_MISS\x1A");
       } else if (handle_side_graze) {
         // Keep moving forward smoothly while deflecting away from pure side graze
@@ -327,7 +330,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           uint32_t lds_age_lim = lds_fresh_window_ms();
           bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
           bool live_rear_tight = lds_fresh && (lds_rear_m < (turret_to_rear_m() + 0.10f));
-          bool rear_tight = lds_fresh ? live_rear_tight : bumper_rear_tight_latched;
+          bool rear_tight = !lds_fresh || live_rear_tight || bumper_rear_tight_latched;
           if (bumper_cooldown_ms == 0 || (now_ms - bumper_cooldown_ms > 450)) {
             bumper_cooldown_ms = now_ms;
             if (lds_fresh) bumper_rear_tight_latched = live_rear_tight;
@@ -377,6 +380,17 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
           ctrl_mode = MODE_IDLE;
           dock_seat_stage = 0;
           dock_rock_start_ms = 0;
+          desired_vac_pct = 0;
+          desired_brush_rpm = 0;
+          desired_side_brush_pct = 0;
+          vac_rearm_cnt = 0;
+          brush_rearm_cnt = 0;
+          side_brush_rearm_cnt = 0;
+          queue_aux("SetMotor VacuumOff");
+          queue_aux("SetMotor BrushDisable");
+          if (cap_side_brush) {
+            queue_aux("SetMotor SideBrushDisable");
+          }
           motors_active = false;
           emit_telemetry();
           emit_frame("#E DOCKED\x1A");
@@ -522,10 +536,14 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
                (ll > 13 && strncmp(lp, "LeftDropInMM,", 13) == 0)) {
       size_t off = (strncmp(lp, "LeftDropInMM,", 13) == 0) ? 13 : (strncmp(lp, "DropSensorLeft,mm,", 18) == 0 ? 18 : 19);
       float dm = strtof(lp + off, nullptr);
-      if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK && v_cmd > 0.01f &&
+      if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
           dm > cliff_thresh_mm && (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500)) {
         cliff_cooldown_ms = now_ms;
-        brake_and_retract(uart, -35, -35, 60);
+        if (v_cmd > 0.01f) {
+          brake_and_retract(uart, -35, -35, 60);
+        } else {
+          brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
+        }
         char cb[32];
         snprintf(cb, sizeof(cb), "#E CLIFF L %.0f\x1A", dm);
         emit_frame(cb);
@@ -535,10 +553,14 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
                (ll > 14 && strncmp(lp, "RightDropInMM,", 14) == 0)) {
       size_t off = (strncmp(lp, "RightDropInMM,", 14) == 0) ? 14 : (strncmp(lp, "DropSensorRight,mm,", 19) == 0 ? 19 : 20);
       float dm = strtof(lp + off, nullptr);
-      if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK && v_cmd > 0.01f &&
+      if (auto_mode && ctrl_mode != MODE_IDLE && ctrl_mode != MODE_DOCK_BACK &&
           dm > cliff_thresh_mm && (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500)) {
         cliff_cooldown_ms = now_ms;
-        brake_and_retract(uart, -35, -35, 60);
+        if (v_cmd > 0.01f) {
+          brake_and_retract(uart, -35, -35, 60);
+        } else {
+          brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
+        }
         char cb[32];
         snprintf(cb, sizeof(cb), "#E CLIFF R %.0f\x1A", dm);
         emit_frame(cb);
@@ -827,7 +849,11 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
   }
   if (lds_rot_rpm >= 0.0f && lds_rot_rpm < 1.0f) {
     uint32_t now_ms = esphome::millis();
-    if (lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500)) {
+    if (lds_tap_active && (now_ms - lds_tap_last_good_scan_ms < 1500)) {
+      return false;
+    }
+    bool dock_seated = (ctrl_mode == MODE_DOCK_BACK) && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage >= 2);
+    if (dock_seated) {
       return false;
     }
     for (int i = 0; i < 72; ++i) {
@@ -848,15 +874,12 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
                       ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE ||
                       ctrl_mode == MODE_DOCK_BACK)) {
       bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
-      bool seated_pwr = (dock_seat_stage == 2 && (ext_pwr == 1 || vext_v >= 10.0f));
-      if (!(was_dock_back && seated_pwr)) {
-        stop_wheels_only(uart);
-        ctrl_mode = MODE_IDLE;
-        if (was_dock_back) {
-          dock_seat_stage = 0;
-          dock_rock_start_ms = 0;
-          emit_frame("#E DOCK_MISS\x1A");
-        }
+      stop_wheels_only(uart);
+      ctrl_mode = MODE_IDLE;
+      if (was_dock_back) {
+        dock_seat_stage = 0;
+        dock_rock_start_ms = 0;
+        emit_frame("#E DOCK_MISS\x1A");
       }
     }
     if (last_lds_rearm_ms == 0 || (now_ms - last_lds_rearm_ms >= 3000)) {
@@ -880,7 +903,8 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
 
   if (lds_tap_new_scan_ready) {
     lds_tap_new_scan_ready = false;
-    if (lds_tap_rpm >= 60.0f) {
+    if (lds_tap_rpm >= 60.0f && lds_tap_scan_valid_cnt > 0) {
+      lds_tap_last_good_scan_ms = now_ms;
       lds_tap_active = true;
       lds_tap_ever_active = true;
       if (lds_source_reported != 1) {
@@ -903,26 +927,26 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
   }
 
   if (auto_mode && lds_tap_ever_active && !uart_recovering && !uart_dead) {
-    if (lds_tap_active && ((now_ms - lds_tap_last_scan_ms > 1800) || (lds_tap_rpm < 30.0f))) {
+    if (lds_tap_active && ((now_ms - lds_tap_last_good_scan_ms > 1800) || (lds_tap_rpm < 30.0f))) {
       lds_tap_active = false;
-      for (int i = 0; i < 72; ++i) {
-        lds_ring[i] = 9.9f;
-        lds_ring_px[i] = 0.0f;
-        lds_ring_py[i] = 0.0f;
-      }
-      memset(lds_dist_mm, 0, sizeof(lds_dist_mm));
-      lds_front_m = lds_left_m = lds_right_m = lds_rear_m = 9.9f;
-      lds_left_lat_m = lds_right_lat_m = 9.9f;
-      last_lds_ms = 0;
-      last_lds_attempt_ms = 0;
-      fast_cycles_since_lds = 0;
-      clear_lds_scan_cache();
-      if (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_VEL ||
-          ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE ||
-          ctrl_mode == MODE_DOCK_BACK) {
-        bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
-        bool seated_pwr = (dock_seat_stage == 2 && (ext_pwr == 1 || vext_v >= 10.0f));
-        if (!(was_dock_back && seated_pwr)) {
+      bool dock_seated = (ctrl_mode == MODE_DOCK_BACK) && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage >= 2);
+      if (!dock_seated) {
+        for (int i = 0; i < 72; ++i) {
+          lds_ring[i] = 9.9f;
+          lds_ring_px[i] = 0.0f;
+          lds_ring_py[i] = 0.0f;
+        }
+        memset(lds_dist_mm, 0, sizeof(lds_dist_mm));
+        lds_front_m = lds_left_m = lds_right_m = lds_rear_m = 9.9f;
+        lds_left_lat_m = lds_right_lat_m = 9.9f;
+        last_lds_ms = 0;
+        last_lds_attempt_ms = 0;
+        fast_cycles_since_lds = 0;
+        clear_lds_scan_cache();
+        if (wheels_moving || ctrl_mode == MODE_PATH || ctrl_mode == MODE_VEL ||
+            ctrl_mode == MODE_MOVE || ctrl_mode == MODE_ROTATE ||
+            ctrl_mode == MODE_DOCK_BACK) {
+          bool was_dock_back = (ctrl_mode == MODE_DOCK_BACK);
           stop_wheels_only(uart);
           ctrl_mode = MODE_IDLE;
           if (was_dock_back) {
@@ -931,11 +955,11 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
             emit_frame("#E DOCK_MISS\x1A");
           }
         }
-      }
-      if (last_lds_rearm_ms == 0 || (now_ms - last_lds_rearm_ms >= 3000)) {
-        last_lds_rearm_ms = now_ms;
-        queue_aux("SetLDSRotation On");
-        emit_frame("#E LDS_STALLED\x1A");
+        if (last_lds_rearm_ms == 0 || (now_ms - last_lds_rearm_ms >= 3000)) {
+          last_lds_rearm_ms = now_ms;
+          queue_aux("SetLDSRotation On");
+          emit_frame("#E LDS_STALLED\x1A");
+        }
       }
     }
   }
@@ -1035,7 +1059,7 @@ inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::strin
       if (state_changed || last_telem_emit_ms == 0 || (now_rx - last_telem_emit_ms >= 85)) {
         emit_telemetry();
       }
-      if (!wheel_drops && (last_bump_mask == 0 || is_bumper_escape_mode(last_bump_mask))) {
+      if (!wheel_drops && !raw_wheel_drop && (last_bump_mask == 0 || is_bumper_escape_mode(last_bump_mask))) {
         pending_motor_update = true;
       }
     }

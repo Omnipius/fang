@@ -165,8 +165,7 @@ class DockControllerMixin:
         return bool(rear_vals and min(rear_vals) < rear_thr and fwd_vals and min(fwd_vals) > fwd_thr)
 
     def _fresh_pull_mm(self, req_mm: int) -> int:
-        self._wait_fresh_scan(timeout=3.5)
-        if not getattr(self, "_last_wait_scan_fresh", True):
+        if not self._fresh_scan_ready():
             return 0
         return self._cap_pull_forward_mm(req_mm)
 
@@ -439,16 +438,19 @@ class DockControllerMixin:
     def _pre_restage_pull_fwd(self) -> bool:
         return self._fresh_rear_tight_pull("Pre-restage")
 
-    def _maybe_restage_after_drift(self):
+    def _maybe_restage_after_drift(self) -> bool:
         self._stationary_pose_fix("post_stage", wait_timeout=4.5)
         if not in_staging_pose_err(self, wrap_angle):
-            return
+            return True
         self.get_logger().warning(f"Post-staging Chamfer drift detected (amcl={[round(v, 2) for v in self.amcl_pose]}); re-staging")
         if not self._pre_restage_pull_fwd():
-            return
+            self.get_logger().warning("Dock re-staging aborted: pre-restage forward clearance/scan unavailable")
+            return False
         st = self.execute_path_goal(self.dock_staging_x, self.dock_staging_y, yaw=self.dock_staging_yaw, has_yaw=True, timeout_s=60.0, allow_goal_nudge=True)
         if st != GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().warning(f"Dock re-staging returned status={st}: {self.last_error}")
+            return False
+        return not self._dock_aborted()
 
     def _ensure_in_staging(self):
         if self._in_dock_staging(self._measure_dock_walls(self._wait_fresh_scan(timeout=3.0))):
@@ -461,14 +463,16 @@ class DockControllerMixin:
     def _run_dock_sequence(self) -> tuple:
         self._send_line("#VAC 0")
         self._send_line("#BRUSH 0")
-        self.vacuum_on = self.brush_on = False
+        self._send_line("#SIDE_BRUSH 0")
+        self.vacuum_on = self.brush_on = self.side_brush_on = False
         if self.ext_pwr == 1 or self.vext_v >= 10.0:
             self.dock_result = "DOCKED"
             return True, f"Already docked (ext_pwr={self.ext_pwr}, vext={self.vext_v:.2f}V)"
         err = self._ensure_in_staging()
         if err is not None:
             return False, err
-        self._maybe_restage_after_drift()
+        if not self._maybe_restage_after_drift():
+            return False, f"Dock re-staging failed after drift: {self.last_error}"
         self.busy_maneuver = "dock_backup"
         docked, attempts_used = self._lidar_dock_servo()
         return docked, f"Dock contact ext_pwr={self.ext_pwr} vext={self.vext_v:.2f}V ({self.dock_result}), attempts={attempts_used}, amcl={self.amcl_pose}, odom=({self.odom_x:.2f},{self.odom_y:.2f})"

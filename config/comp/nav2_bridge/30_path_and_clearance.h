@@ -143,6 +143,9 @@ inline float eval_arc_clearance(
   float body_r = fmaxf(d_rear_r, hypotf(d_front_x, d_half_w));
   float max_reach = fabsf(v) * look_s + fmaxf(0.42f, body_r + 0.15f);
   float max_reach2 = max_reach * max_reach;
+  float rev_hw = chassis_is_round
+      ? fmaxf(0.05f, fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) + (half_w - d_half_w))
+      : half_w;
   for (int b = 0; b < 72; ++b) {
     float r = lds_ring[b];
     if (r >= r_ring_max || r < r_min_m) continue;
@@ -150,7 +153,7 @@ inline float eval_arc_clearance(
     if (!full_ring && px < -0.05f) continue;
     float py = lds_ring_py[b];
     if (px * px + py * py > max_reach2) continue;
-    if (straight_rev && (px >= 0.0f || fabsf(py) >= (half_w - 0.004f))) continue;
+    if (straight_rev && (px >= 0.0f || fabsf(py) >= (rev_hw - 0.004f))) continue;
     float clr0 = pure_rot ? d_shape_clearance(px, py, half_w) : 9.9f;
     for (int k = 0; k < 4; ++k) {
       float dx = px - rx[k];

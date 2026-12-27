@@ -36,7 +36,7 @@ class TestWaveAeReviewV28(unittest.TestCase):
         t20 = _read_fw("20_uart_and_sensors.h")
         self.assertIn("turret_to_rear_m() + 0.10f", t20)
         self.assertGreaterEqual(t20.count("lds_left_lat_m = lds_right_lat_m = 9.9f;"), 2)
-        self.assertIn("last_lds_ms = 0;\n      last_lds_attempt_ms = 0;\n      fast_cycles_since_lds = 0;\n      clear_lds_scan_cache();", t20)
+        self.assertIn("last_lds_ms = 0;\n        last_lds_attempt_ms = 0;\n        fast_cycles_since_lds = 0;\n        clear_lds_scan_cache();", t20)
         t30 = _read_fw("30_path_and_clearance.h")
         self.assertIn("if (!full_ring && px < -0.05f) continue;", t30)
         self.assertNotIn("b > 15 && b < 57", t30)
@@ -162,6 +162,9 @@ class TestWaveAeReviewV28(unittest.TestCase):
             def _wait_fresh_scan(self, timeout=2.0):
                 self._last_wait_scan_fresh = True
                 return self.last_ranges
+
+            def _dock_aborted(self):
+                return False
 
         tight = _FakeDock([0.28] * 360)
         self.assertEqual(tight._retry_after_dock_miss(1), "fail")

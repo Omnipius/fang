@@ -18,6 +18,9 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
 
   if (wheel_drops) {
     ctrl_mode = MODE_IDLE;
+  } else if ((raw_wheel_drop || wheel_drop_start_ms != 0) && rear_clear_until_ms == 0) {
+    stop_wheels_only(uart);
+    return;
   }
 
   if (ctrl_mode != MODE_PATH) {
@@ -322,7 +325,7 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
             float lds_center_gap_m = 9.9f;
             float lds_front_gap_m = 9.9f;
             bool has_lds_wall = false;
-            uint32_t lds_max_age_ms = lds_tap_active ? 1200 : 3600;
+            uint32_t lds_max_age_ms = lds_fresh_window_ms();
             if (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_max_age_ms)) {
               if (lds_edge_fit_valid) {
                 float prop_th = wrap_angle(odom_th - lds_edge_fit_wall_odom_yaw);
