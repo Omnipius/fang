@@ -59,22 +59,22 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 
 | Option | Default | Description |
 |---|---|---|
-| `robot_host` | `192.168.1.100` | IP or hostname of the ESPHome Neato device |
+| `robot_host` | `neato-vacuum.local` | IP or mDNS hostname of the ESPHome Neato device |
 | `robot_port` | `9100` | TCP port of `nav2_tcp_bridge.h` |
-| `bridge_switch_entity` | `switch.neato_vacuum_nav2_bridge` | HA switch toggled on Engage/Disengage; also derives recharge sensor/button entities |
+| `bridge_switch_entity` | `""` | Optional HA switch toggled on Engage/Disengage; leave blank for standalone ESPHome HTTP fallback |
 | `robot_name` | `Neato Nav2` | Display name in Ingress Web UI and MQTT Discovery |
 | `mqtt_prefix` | `neato_nav2` | MQTT topic & entity ID prefix |
 | `wheel_base_m` | `0.255` | Robot wheelbase in meters (fallback when no `kinematics.json` exists) |
 | `max_linear_vel` | `0.20` | Max linear speed cap (m/s) |
 | `max_angular_vel` | `0.75` | Max angular speed cap (rad/s) |
-| `dock_wall_target_m` | `0.0` | Optional right-hand reference wall distance (m); `0.0` for open-wall docks |
-| `dock_wall_yaw_ref_rad` | `0.0` | Expected angle (rad) of right reference wall when `dock_wall_target_m > 0` |
+| `dock_wall_target_m` | `0.0` | Optional side reference wall distance (m); `0.0` for open-wall docks |
+| `dock_wall_yaw_ref_rad` | `0.0` | Expected angle (rad) of side reference wall when `dock_wall_target_m > 0` |
 | `dock_rear_angle_deg` | `180.0` | LIDAR rear center angle (deg) facing the dock back wall |
 | `dock_staging_x` | `0.48` | Map X (m) staging pose in front of the dock |
 | `dock_staging_y` | `0.0` | Map Y (m) staging pose in front of the dock |
 | `dock_staging_yaw` | `0.0` | Map heading (rad) at staging pose facing away from the dock |
-| `battery_profile` | `neato_d3_liion_degraded` | Battery curve: `neato_d3_liion_degraded`, `liion_standard`, `nimh_gen2`, or `custom` |
-| `battery_empty_raw_pct` | `40.0` | Raw `FuelPercent` mapped to `0%` for `custom` or custom-range overrides |
+| `battery_profile` | `liion_standard` | Battery curve: `liion_standard`, `neato_d3_liion_degraded`, `nimh_gen2`, or `custom` |
+| `battery_empty_raw_pct` | `10.0` | Raw `FuelPercent` mapped to `0%` for `custom` or custom-range overrides |
 | `battery_full_raw_pct` | `100.0` | Raw `FuelPercent` mapped to `100%` for `custom` or custom-range overrides |
 | `battery_charge_done_ma` | `300.0` | Max instantaneous charger current (mA) considered full for auto-resume |
 | `suction_preset` | `normal` | Cleaning power preset: `eco` (45%/900 RPM), `normal` (65%/1200 RPM), `turbo` (90%/1500 RPM) |
@@ -91,6 +91,12 @@ Ensure Nav2/cleaning is idle, open the Ingress UI, and run **Calibrate** (4-step
 | `brush_width_m` | `0.28` | Effective main brush width (m) |
 | `wall_sensor` | `right` | Side wall IR sensor location: `right`, `left`, or `none` |
 | `timezone` | `UTC` | IANA timezone name used for local timestamps |
+
+### 7. Multi-Floor, Standalone Docker & Advanced Env Vars
+
+- **Multi-floor:** Manage floors directly in the Web UI (**Robot -> Floor -> + Add / Rename / Delete**) or via the Home Assistant MQTT `Floor` `select` entity. Each floor isolates its own map, zones, dividers, and dock calibration under `/data/floors/<floor_id>/`.
+- **Standalone / Non-HAOS Docker:** Set `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, and optional `MQTT_TLS=true` / `MQTT_CA_CERTS`. When `SUPERVISOR_TOKEN` is unset, recharge polling queries `GetCharger` directly over TCP and bridge switching uses ESPHome's local HTTP API.
+- **Generic ROS 2 (`ros2_cmd_vel`):** Optional env vars `NEATO_ROS2_CMD_VEL_TOPIC`, `NEATO_ROS2_ODOM_TOPIC`, `NEATO_ROS2_SCAN_TOPIC`, `NEATO_ROS2_BATTERY_TOPIC`, `NEATO_PUBLISH_ODOM_TF=false`, `NEATO_PUBLISH_LASER_TF=false`, and `NEATO_EXPLORE_MAX_S`.
 
 ## Attribution & License
 

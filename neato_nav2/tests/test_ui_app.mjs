@@ -176,7 +176,8 @@ test('renderLists escapes keep-out names via DOM textContent and uses distinct r
   assert.equal(koList.children.length, 1);
   assert.equal(koList.children[0].innerHTML, '');
   assert.equal(koList.children[0].children[0].textContent, '<img src=x onerror=alert(1)>');
-  assert.equal(koList.children[0].children[1].className, 'ok sm');
+  assert.equal(koList.children[0].children[1].textContent, 'Rename');
+  assert.equal(koList.children[0].children[2].className, 'ok sm');
   const rooms = getEl('rooms_list').children;
   assert.notEqual(rooms[0].children[0].children[1].style.background, rooms[1].children[0].children[1].style.background);
   assert.match(getEl('div_list').children[0].children[0].textContent, /\u2194/);
@@ -586,4 +587,82 @@ test('onboarding shows on unmapped meta and floor CRUD/revert work cleanly', asy
   assert.equal(vm.runInContext('preview !== null', sandbox), true);
   sandbox.fetch = origFetch;
   assert.ok(fetches.length >= 0);
+});
+
+test('Wave E: toasts, HTTP 200 success:false honesty, theme, rotation, a11y, and round hull', async () => {
+  const { sandbox, getEl, storageMap } = loadAppSandbox();
+  // HTTP 200 {success:false} shows toast & does not overwrite preview or claim success
+  vm.runInContext(`preview = { segments: [[0, 0, 'stripe']] };`, sandbox);
+  const origFetch = sandbox.fetch;
+  sandbox.fetch = async () => ({ ok: true, status: 200, json: async () => ({ success: false, message: 'No floorplan loaded' }) });
+  await sandbox.previewClean();
+  assert.equal(getEl('toast_box').hidden, false);
+  assert.equal(getEl('toast_txt').innerText, 'No floorplan loaded');
+  assert.equal(getEl('api_banner').hidden, true);
+  assert.equal(vm.runInContext('preview.segments.length', sandbox), 1);
+  await sandbox.simClean();
+  assert.match(getEl('foot').innerText, /No floorplan loaded/);
+  sandbox.hideToast();
+  assert.equal(getEl('toast_box').hidden, true);
+  sandbox.fetch = origFetch;
+
+  // formatMissionText avoids "idle - Idle" redundancy
+  assert.equal(sandbox.formatMissionText({ state: 'idle', message: 'Idle' }), 'Idle');
+  assert.equal(sandbox.formatMissionText({ state: 'running', message: 'Kitchen' }), 'running - Kitchen');
+
+  // dividerLabel never leaks raw coordinates
+  assert.equal(sandbox.dividerLabel({ points: [[1.23, 4.56], [7.89, 0.12]] }, 0), 'Divider 1');
+
+  // aria-pressed & Navigate hint
+  sandbox.setMode('nav');
+  assert.equal(getEl('m_nav').getAttribute('aria-pressed'), 'true');
+  assert.equal(getEl('m_select').getAttribute('aria-pressed'), 'false');
+  assert.match(getEl('foot').innerText, /send the robot/i);
+
+  // syncDrawButtons disables Save < 3 pts & Undo empty
+  vm.runInContext(`polyPts = []; syncDrawButtons();`, sandbox);
+  assert.equal(getEl('draw_save_btn').disabled, true);
+  assert.equal(getEl('draw_undo_btn').disabled, true);
+  vm.runInContext(`polyPts = [[0,0],[1,0],[1,1]]; syncDrawButtons();`, sandbox);
+  assert.equal(getEl('draw_save_btn').disabled, false);
+  assert.equal(getEl('draw_undo_btn').disabled, false);
+
+  // Theme & view rotation persist in localStorage
+  const rootAttrs = new Map();
+  sandbox.document.documentElement = {
+    setAttribute(k, v) { rootAttrs.set(k, v); },
+    getAttribute(k) { return rootAttrs.get(k); },
+    removeAttribute(k) { rootAttrs.delete(k); },
+  };
+  sandbox.applyTheme('light');
+  assert.equal(sandbox.document.documentElement.getAttribute('data-theme'), 'light');
+  sandbox.applyTheme('auto');
+  assert.equal(sandbox.document.documentElement.getAttribute('data-theme'), undefined);
+  sandbox.toggleViewRotation();
+  assert.equal(getEl('btn_rotate_view').getAttribute('aria-pressed'), 'true');
+  assert.ok(storageMap.has('neato_nav2_ui_v1'));
+
+  // Calibration copy adapts to left/none wall_sensor & Save disabled on empty draft
+  sandbox.renderCalibData({ active: false, message: 'Ready', draft: {}, saved: { wheel_base_m: 0.255, d_half_w: 0.168, wall_sensor: 'left', chassis_shape: 'round' } });
+  assert.equal(getEl('btn_calib_apply').disabled, true);
+  assert.match(getEl('cal_rw_title').innerText, /Left/);
+  assert.match(getEl('calib_user_summary').innerText, /Round/);
+  sandbox.updateCalibWallCopy({ wall_sensor: 'none' });
+  assert.match(getEl('cal_rw_title').innerText, /Optional/);
+
+  // Round robot hull draws arc path cleanly
+  vm.runInContext(`
+    meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0], chassis_shape: 'round', chassis_radius_m: 0.18 };
+    drawRobotHull({ amcl: [1.0, 1.0, 0.0] });
+  `, sandbox);
+
+  // Keyboard Ctrl+Z undo while drawing
+  vm.runInContext(`setMode('draw_ko'); polyPts = [[0,0],[1,0]]; handleKeydown({ key: 'z', ctrlKey: true, preventDefault() {} });`, sandbox);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 1);
+
+  // Verify index.html removes aria-live spam on #badges and wraps ui_dialog in form
+  const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.doesNotMatch(html, /id="badges"[^>]*aria-live/);
+  assert.match(html, /<form method="dialog" id="ui_dlg_form">/);
+  assert.match(html, /<details class="legend-sec"/);
 });

@@ -9,12 +9,17 @@
 <body>
 <header class="top">
   <h2>__ROBOT_NAME__ Control</h2>
-  <div class="badges" id="badges" aria-live="polite">Loading...</div>
+  <div class="badges" id="badges">Loading...</div>
 </header>
 
 <div id="api_banner" class="banner warn-banner" role="alert" hidden>
   <span id="api_err_txt"></span>
   <button id="btn_api_retry" class="sm primary" type="button">Retry</button>
+</div>
+
+<div id="toast_box" class="toast-box" role="status" aria-live="polite" hidden>
+  <span id="toast_txt"></span>
+  <button id="btn_toast_close" class="sm" type="button" aria-label="Dismiss notification">Dismiss</button>
 </div>
 
 <div id="err_banner" class="banner err-banner" role="alert" style="display:none">
@@ -29,11 +34,11 @@
   <section class="card map-card" aria-label="Floorplan and robot controls">
     <div class="toolbar">
       <div class="btn-group" role="group" aria-label="Map interaction mode">
-        <button id="m_select" class="active" type="button">Select Rooms</button>
-        <button id="m_nav" type="button">Navigate</button>
-        <button id="m_ko" type="button">+ Keep-Out</button>
-        <button id="m_bo" type="button">+ Brush-Off</button>
-        <button id="m_div" type="button">+ Divider</button>
+        <button id="m_select" class="active" type="button" aria-pressed="true" title="Click rooms on the map to select them for cleaning">Select Rooms</button>
+        <button id="m_nav" type="button" aria-pressed="false" title="Click anywhere on the floor to send the robot to that spot">Navigate</button>
+        <button id="m_ko" type="button" aria-pressed="false" title="Draw a polygon the robot must avoid">+ Keep-Out</button>
+        <button id="m_bo" type="button" aria-pressed="false" title="Draw a polygon where the main brush turns off">+ Brush-Off</button>
+        <button id="m_div" type="button" aria-pressed="false" title="Draw a line between walls to split a room">+ Divider</button>
       </div>
 
       <span class="spacer"></span>
@@ -55,6 +60,13 @@
           <button id="btn_undock" type="button">Undock</button>
           <button id="btn_disengage" type="button">Disengage</button>
           <button id="btn_calib" type="button">Calibrate</button>
+          <label class="menu-field">Theme
+            <select id="theme_select" aria-label="Color theme">
+              <option value="auto">Auto</option>
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+          </label>
           <label class="menu-field">Floor
             <select id="floor_select" aria-label="Active floor"></select>
           </label>
@@ -66,20 +78,21 @@
         </div>
       </details>
 
-      <div class="zoom-group" role="group" aria-label="Map zoom">
+      <div class="zoom-group" role="group" aria-label="Map zoom and view">
+        <button id="btn_rotate_view" class="sm" type="button" aria-label="Rotate map view 90 degrees" aria-pressed="false" title="Rotate map view 90°">Rot</button>
         <button id="btn_zoom_out" class="sm" type="button" aria-label="Zoom out" title="Zoom Out">-</button>
-        <span id="zoom_lbl" class="zoom-lbl" aria-live="polite">100%</span>
+        <span id="zoom_lbl" class="zoom-lbl">100%</span>
         <button id="btn_zoom_in" class="sm" type="button" aria-label="Zoom in" title="Zoom In">+</button>
         <button id="btn_zoom_reset" class="sm" type="button" aria-label="Reset zoom" title="Reset Zoom">1:1</button>
       </div>
     </div>
 
     <div class="safety-bar" role="region" aria-label="Active mission and safety controls">
-      <button id="btn_pause_resume" type="button">Pause</button>
-      <button id="btn_stop_clean" class="warn" type="button">Stop Cleaning</button>
-      <button id="btn_dock" class="primary" type="button">Return to Dock</button>
+      <button id="btn_pause_resume" type="button" title="Pause or resume the active cleaning mission">Pause</button>
+      <button id="btn_stop_clean" class="warn" type="button" title="Cancel the current cleaning mission">Stop Cleaning</button>
+      <button id="btn_dock" class="primary" type="button" title="Send the robot back to its charging dock">Return to Dock</button>
       <span class="spacer"></span>
-      <button id="btn_estop" class="danger estop-btn" type="button">E-Stop</button>
+      <button id="btn_estop" class="danger estop-btn" type="button" title="Immediately stop all motors, vacuum, and brush">E-Stop</button>
     </div>
 
     <div id="onboarding_card" class="onboarding-card" hidden>
@@ -107,7 +120,9 @@
       <canvas id="cv" aria-label="Interactive floorplan map"></canvas>
     </div>
 
-    <div class="legend" aria-label="Map layers and legend">
+    <details class="legend-sec" id="sec_legend">
+      <summary>Map Layers &amp; Legend</summary>
+      <div class="legend" aria-label="Map layers and legend">
       <span class="lchip"><span class="lswatch" style="background:#f8fafc;border:1px solid #64748b"></span>Nav Floor</span>
       <span class="lchip"><span class="lswatch" style="background:#475569"></span>Nav Wall</span>
       <span class="lchip"><span class="lswatch" style="background:#ef4444"></span>Keep-Out</span>
@@ -133,7 +148,8 @@
       <span class="lchip"><span class="lswatch ldash" style="background:#fb923c"></span>Simulated Path</span>
       <span class="lchip"><span class="lswatch" style="background:#4ade80"></span>Actual Path</span>
       <span class="lchip"><span class="lswatch" style="background:rgba(34,197,94,0.65);height:10px"></span>Cleaned Area</span>
-    </div>
+      </div>
+    </details>
     <div class="sub" id="foot" aria-live="polite">Click the map to select zones, draw keep-out areas, or set a navigation goal.</div>
   </section>
 
@@ -187,11 +203,11 @@
   <div class="sub" id="calib_status" aria-live="polite">Ready</div>
   <div class="calib-grid">
     <div class="item calib-step">
-      <strong>1. Right Side Flush</strong>
-      <span class="sub">Place the robot's right side flat against a wall.</span>
+      <strong id="cal_rw_title">1. Side Wall Flush</strong>
+      <span id="cal_rw_desc" class="sub">Place the robot's side flat against a wall.</span>
       <div class="step-foot">
         <span id="cal_rw" class="sub">--</span>
-        <button id="btn_cal_rw" class="sm primary" type="button">Measure Right</button>
+        <button id="btn_cal_rw" class="sm primary" type="button">Measure Side</button>
       </div>
     </div>
     <div class="item calib-step">
@@ -224,8 +240,9 @@
     <button id="btn_calib_cancel" class="warn sm" type="button" hidden disabled>Abort Spin</button>
     <button id="btn_calib_reset" class="danger sm" type="button">Reset to Defaults</button>
   </div>
+  <div class="calib-step-msg sub" id="calib_user_summary"></div>
   <details class="adv-box">
-    <summary>Advanced Diagnostics (#GEOM / C++)</summary>
+    <summary>Advanced Diagnostics</summary>
     <div id="calib_summary" class="mono-box"></div>
     <button id="btn_calib_cpp" class="sm" type="button">Toggle C++ Snippet</button>
     <pre id="calib_cpp" class="mono-box" style="display:none"></pre>
@@ -233,14 +250,16 @@
 </dialog>
 
 <dialog id="ui_dialog" class="modal-dlg small-dlg" aria-labelledby="ui_dlg_title">
-  <strong id="ui_dlg_title">Confirm</strong>
-  <p id="ui_dlg_msg" class="dlg-msg"></p>
-  <input id="ui_dlg_input" type="text" class="dlg-input" aria-label="Dialog input" hidden>
-  <div class="toolbar compact dlg-actions">
-    <span class="spacer"></span>
-    <button id="ui_dlg_cancel" class="sm" type="button">Cancel</button>
-    <button id="ui_dlg_ok" class="sm primary" type="button">OK</button>
-  </div>
+  <form method="dialog" id="ui_dlg_form">
+    <strong id="ui_dlg_title">Confirm</strong>
+    <p id="ui_dlg_msg" class="dlg-msg"></p>
+    <input id="ui_dlg_input" type="text" class="dlg-input" aria-label="Dialog input" hidden>
+    <div class="toolbar compact dlg-actions">
+      <span class="spacer"></span>
+      <button id="ui_dlg_cancel" class="sm" type="button">Cancel</button>
+      <button id="ui_dlg_ok" class="sm primary" type="submit">OK</button>
+    </div>
+  </form>
 </dialog>
 
 <script src="static/app.js?v=__ASSET_VER__"></script>

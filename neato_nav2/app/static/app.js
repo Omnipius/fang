@@ -9,8 +9,9 @@ let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRa
 let mapLoadSeq = 0, cleanedLoadSeq = 0, busyIds = new Set(), activeCalibFlag = false;
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchPrevMid = null, suppressClickOnce = false;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
+let viewRotated = false, activeDialogPromise = null, toastTimer = null;
 const activePointers = new Map();
-const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v1';
+const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v1', UI_PREFS_KEY = 'neato_nav2_ui_v1';
 const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
 const MAP_LAYER_IDS = [
   ['legs', 'layer_legs_cb', true],
@@ -60,6 +61,61 @@ function setApiBanner(msg) {
   b.hidden = !msg;
   const txt = document.getElementById('api_err_txt');
   if (txt && msg) txt.innerText = msg;
+}
+function showToast(msg, ms = 5000) {
+  const box = document.getElementById('toast_box');
+  const txt = document.getElementById('toast_txt');
+  if (!box || !txt) return;
+  txt.innerText = msg || '';
+  box.hidden = !msg;
+  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+  if (msg && ms > 0) toastTimer = setTimeout(() => { box.hidden = true; toastTimer = null; }, ms);
+}
+function hideToast() {
+  const box = document.getElementById('toast_box');
+  if (box) box.hidden = true;
+  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+}
+function applyTheme(theme) {
+  const root = document.documentElement;
+  if (!root || typeof root.setAttribute !== 'function') return;
+  if (theme === 'dark' || theme === 'light') root.setAttribute('data-theme', theme);
+  else root.removeAttribute?.('data-theme');
+}
+function applyViewRotation() {
+  const btn = document.getElementById('btn_rotate_view');
+  if (btn) {
+    btn.classList?.toggle('active', viewRotated);
+    btn.setAttribute?.('aria-pressed', String(viewRotated));
+  }
+  if (cv && cv.style) cv.style.transform = viewRotated ? 'rotate(90deg)' : '';
+}
+function loadUiPrefs() {
+  const store = getStorage();
+  if (!store) return;
+  try {
+    const saved = JSON.parse(store.getItem(UI_PREFS_KEY) || '{}');
+    if (!saved || typeof saved !== 'object') return;
+    const th = saved.theme === 'dark' || saved.theme === 'light' ? saved.theme : 'auto';
+    const sel = document.getElementById('theme_select');
+    if (sel) sel.value = th;
+    applyTheme(th);
+    viewRotated = !!saved.rotated;
+    applyViewRotation();
+  } catch { /* ignore corrupt ui prefs */ }
+}
+function saveUiPrefs() {
+  const store = getStorage();
+  if (!store) return;
+  try {
+    const sel = document.getElementById('theme_select');
+    store.setItem(UI_PREFS_KEY, JSON.stringify({ theme: sel ? sel.value : 'auto', rotated: viewRotated }));
+  } catch { /* ignore quota/privacy errors */ }
+}
+function toggleViewRotation() {
+  viewRotated = !viewRotated;
+  applyViewRotation();
+  saveUiPrefs();
 }
 function clearChildren(el) {
   if (!el) return;
@@ -251,13 +307,19 @@ async function apiRequest(url, body = null, method = 'POST') {
 async function callApi(url, body = null, method = 'POST') {
   try {
     const r = await apiRequest(url, body, method);
-    if (r && r.message) setFoot(r.message);
+    if (r && r.success === false) {
+      const msg = r.message || r.error || `Action failed (${url})`;
+      setFoot(msg);
+      showToast(msg);
+    } else if (r && r.message) {
+      setFoot(r.message);
+    }
     void poll();
     return r;
   } catch (e) {
     const msg = `Request failed (${url}): ${e.message || e}`;
     setFoot(msg);
-    setApiBanner(msg);
+    showToast(msg);
     return { success: false, error: msg, message: msg };
   }
 }
@@ -307,25 +369,31 @@ function syncButtonStates() {
   setBtnDisabled('btn_undock', !engaged || !s.ext_pwr);
   setBtnDisabled('btn_disengage', !engaged);
   setBtnDisabled('btn_engage', engaged);
-  ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp', 'btn_calib_apply', 'btn_calib_reset'].forEach(id => {
-    setBtnDisabled(id, activeCalibFlag);
+  ['btn_cal_rw', 'btn_cal_fw', 'btn_cal_bw', 'btn_cal_sp'].forEach(id => {
+    setBtnDisabled(id, activeCalibFlag || engaged);
   });
+  setBtnDisabled('btn_calib_reset', activeCalibFlag);
+  syncDrawButtons();
   const cBtn = document.getElementById('btn_calib_cancel');
   if (cBtn) { cBtn.hidden = !activeCalibFlag; cBtn.disabled = !activeCalibFlag; }
 }
+function syncDrawButtons() {
+  setBtnDisabled('draw_save_btn', polyPts.length < 3);
+  setBtnDisabled('draw_undo_btn', polyPts.length === 0);
+}
 
-function showUiDialog(title, msg, opts = {}) {
-  const dlg = document.getElementById('ui_dialog');
-  if (!dlg || typeof dlg.showModal !== 'function') {
-    if (opts.mode === 'prompt') return Promise.resolve(prompt(msg, opts.value || ''));
-    if (opts.mode === 'confirm') return Promise.resolve(confirm(msg));
-    alert(msg);
-    return Promise.resolve(true);
-  }
+function resolveFallbackDialog(msg, opts) {
+  if (opts.mode === 'prompt') return Promise.resolve(prompt(msg, opts.value || ''));
+  if (opts.mode === 'confirm') return Promise.resolve(confirm(msg));
+  alert(msg);
+  return Promise.resolve(true);
+}
+function runModalDialog(dlg, title, msg, opts) {
   return new Promise((resolve) => {
     const inp = document.getElementById('ui_dlg_input');
     const cancelBtn = document.getElementById('ui_dlg_cancel');
     const okBtn = document.getElementById('ui_dlg_ok');
+    const form = document.getElementById('ui_dlg_form');
     document.getElementById('ui_dlg_title').innerText = title;
     document.getElementById('ui_dlg_msg').innerText = msg;
     inp.hidden = opts.mode !== 'prompt';
@@ -333,15 +401,26 @@ function showUiDialog(title, msg, opts = {}) {
     cancelBtn.hidden = opts.mode === 'alert';
     const done = (val) => {
       okBtn.onclick = null; cancelBtn.onclick = null; dlg.oncancel = null;
+      if (form) form.onsubmit = null;
       dlg.close();
+      activeDialogPromise = null;
       resolve(val);
     };
-    okBtn.onclick = () => done(opts.mode === 'prompt' ? inp.value : true);
+    const submitFn = (ev) => { ev?.preventDefault?.(); done(opts.mode === 'prompt' ? inp.value : true); };
+    okBtn.onclick = submitFn;
+    if (form) form.onsubmit = submitFn;
     cancelBtn.onclick = () => done(opts.mode === 'prompt' ? null : false);
     dlg.oncancel = (ev) => { ev.preventDefault(); done(opts.mode === 'prompt' ? null : false); };
     dlg.showModal();
     if (!inp.hidden && inp.focus) inp.focus();
   });
+}
+function showUiDialog(title, msg, opts = {}) {
+  const dlg = document.getElementById('ui_dialog');
+  if (!dlg || typeof dlg.showModal !== 'function') return resolveFallbackDialog(msg, opts);
+  if (activeDialogPromise || dlg.open) return Promise.resolve(opts.mode === 'prompt' ? null : false);
+  activeDialogPromise = runModalDialog(dlg, title, msg, opts);
+  return activeDialogPromise;
 }
 function uiAlert(msg) { return showUiDialog('Notice', msg, { mode: 'alert' }); }
 function uiConfirm(msg) { return showUiDialog('Please Confirm', msg, { mode: 'confirm' }); }
@@ -432,6 +511,7 @@ async function deleteFloor() {
 }
 async function init() {
   loadLayerPrefs();
+  loadUiPrefs();
   bindUiEvents();
   refreshMapImg(buildMapUrl());
   try {
@@ -620,10 +700,13 @@ async function returnToDock() {
 function clearModeButtons() {
   Object.values(MODE_BTN_IDS).forEach(id => {
     const el = document.getElementById(id);
-    if (el) el.classList.remove('active');
+    if (!el) return;
+    el.classList.remove('active');
+    el.setAttribute?.('aria-pressed', 'false');
   });
 }
 function modeHintText(m) {
+  if (m === 'nav') return 'Click anywhere on the floor to send the robot to that spot';
   if (m === 'draw_divider') return 'Click start & end points between walls to split a room (2 clicks)';
   if (m === 'draw_bo') return 'Click brush-off corners (vacuum & nav stay ON, 3+ points; drag vertices to adjust)';
   return 'Click corners on map (3+ points; drag vertices to adjust)';
@@ -637,13 +720,17 @@ function updateDrawbarUI(m) {
   document.getElementById('draw_name').style.display = isDiv ? 'none' : '';
   document.getElementById('draw_save_btn').style.display = isDiv ? 'none' : '';
   if (!isDiv) document.getElementById('draw_name').value = m === 'draw_bo' ? 'Brush-Off' : 'Keep-Out';
-  if (isDraw) setFoot(hint);
+  syncDrawButtons();
+  if (isDraw || m === 'nav') setFoot(hint);
 }
 function setMode(m) {
   mode = m; polyPts = []; hoverWorld = null; dragVertexIdx = -1;
   clearModeButtons();
   const btn = document.getElementById(MODE_BTN_IDS[m]);
-  if (btn) btn.classList.add('active');
+  if (btn) {
+    btn.classList.add('active');
+    btn.setAttribute?.('aria-pressed', 'true');
+  }
   updateDrawbarUI(m);
   draw();
 }
@@ -825,7 +912,9 @@ async function resetRooms() {
 }
 async function previewClean() {
   await withBusy('btn_preview', async () => {
-    preview = await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) });
+    const res = await callApi('api/preview_coverage', { zone_ids: Array.from(selectedRooms) });
+    if (!res || res.success === false) { setFoot(res?.message || 'Route preview failed.'); return; }
+    preview = res;
     manualPreview = true; simPath = null;
     clearPreviewStats();
     setFoot('Route preview updated on map.');
@@ -840,6 +929,7 @@ function formatSimSummary(sm) {
 async function simClean() {
   await withBusy('btn_sim', async () => {
     const res = await callApi('api/simulate_plan', { zone_ids: Array.from(selectedRooms) });
+    if (!res || res.success === false) { setFoot(res?.message || 'Simulation failed.'); return; }
     if (res.preview) { preview = res.preview; manualPreview = true; }
     simPath = res.sim_path || null;
     document.getElementById('preview_stats').innerText = formatSimSummary(res.summary || {});
@@ -898,7 +988,7 @@ function dividerLabel(dv, idx) {
   const a = nearestRoomToPoint([mx + nx * 0.6, my + ny * 0.6]);
   const b = nearestRoomToPoint([mx - nx * 0.6, my - ny * 0.6]);
   if (a && b && a.id !== b.id) return `${a.name} \u2194 ${b.name}`;
-  return `Divider ${idx + 1} (${p0[0].toFixed(1)},${p0[1].toFixed(1)}\u2192${p1[0].toFixed(1)},${p1[1].toFixed(1)})`;
+  return `Divider ${idx + 1}`;
 }
 
 function makeRoomRow(z, color) {
@@ -924,22 +1014,32 @@ function makeDividerRow(dv, idx) {
   d.appendChild(sp); d.appendChild(btn);
   return d;
 }
-function makeToggleZoneRow(item, fallbackName, onToggle, onDel) {
+async function renameToggleZone(kind, item, fallbackName) {
+  const nm = await uiPrompt(`${fallbackName} name:`, item.name || fallbackName);
+  if (!nm || !nm.trim()) return;
+  const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
+  await callApi(url, { id: item.id, name: nm.trim(), enabled: item.enabled !== false, polygon: item.polygon });
+  await refreshZones();
+}
+function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
   const d = document.createElement('div'); d.className = 'item';
   const on = item.enabled !== false, label = item.name || fallbackName;
   const nm = document.createElement('span'); nm.style.flex = '1'; nm.textContent = label;
+  const rbtn = document.createElement('button'); rbtn.className = 'sm'; rbtn.textContent = 'Rename';
+  rbtn.setAttribute('aria-label', `Rename ${label}`);
+  rbtn.onclick = () => renameToggleZone(kind, item, fallbackName);
   const tbtn = document.createElement('button'); tbtn.className = on ? 'ok sm' : 'sm'; tbtn.textContent = on ? 'ON' : 'OFF';
   tbtn.setAttribute('aria-label', `${on ? 'Disable' : 'Enable'} ${label}`);
   tbtn.onclick = () => onToggle(item.id);
   const dbtn = document.createElement('button'); dbtn.className = 'danger sm'; dbtn.textContent = 'X';
   dbtn.setAttribute('aria-label', `Delete ${label}`);
   dbtn.onclick = () => onDel(item.id);
-  d.appendChild(nm); d.appendChild(tbtn); d.appendChild(dbtn);
+  d.appendChild(nm); d.appendChild(rbtn); d.appendChild(tbtn); d.appendChild(dbtn);
   return d;
 }
-function renderToggleZoneList(listId, items, fallbackName, onToggle, onDel) {
+function renderToggleZoneList(listId, items, fallbackName, kind, onToggle, onDel) {
   const el = document.getElementById(listId);
-  appendChildren(el, items.map(item => makeToggleZoneRow(item, fallbackName, onToggle, onDel)));
+  appendChildren(el, items.map(item => makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel)));
 }
 function renderLists() {
   const boZones = zones.brush_off_zones || [];
@@ -952,8 +1052,8 @@ function renderLists() {
   appendChildren(document.getElementById('rooms_list'), roomRows);
   syncSelectAllBox();
   appendChildren(document.getElementById('div_list'), (zones.room_dividers || []).map((dv, idx) => makeDividerRow(dv, idx)));
-  renderToggleZoneList('ko_list', zones.keepout_zones || [], 'Keep-Out', toggleKeepout, delKeepout);
-  renderToggleZoneList('bo_list', boZones, 'Brush-Off', toggleBrushOff, delBrushOff);
+  renderToggleZoneList('ko_list', zones.keepout_zones || [], 'Keep-Out', 'keepout', toggleKeepout, delKeepout);
+  renderToggleZoneList('bo_list', boZones, 'Brush-Off', 'brush_off', toggleBrushOff, delBrushOff);
 }
 
 function renderOnboarding() {
@@ -1025,10 +1125,16 @@ function renderKeepoutBadge(ks) {
   kb.innerText = ks.ok ? okTxt : (ks.message || 'Pending');
   kb.className = 'badge badge-xs ' + (ks.ok ? 'ok' : 'warn');
 }
+function formatMissionText(m) {
+  const stName = String(m.state || 'idle').trim();
+  const msg = String(m.message || '').trim();
+  if (!msg || msg.toLowerCase() === stName.toLowerCase()) return stName.charAt(0).toUpperCase() + stName.slice(1);
+  return `${stName} - ${msg}`;
+}
 function renderStatus() {
   const s = st.status || {}, m = st.mission || {}, err = st.error_state || null;
   renderBadges(s, err);
-  document.getElementById('mission_txt').innerText = `${m.state || 'idle'} - ${m.message || ''}`;
+  document.getElementById('mission_txt').innerText = formatMissionText(m);
   document.getElementById('motion_txt').innerText = formatMotionText(st.last_motion || null);
   renderErrorBanner(err, m);
   renderKeepoutBadge(st.keepout_sync || {});
@@ -1103,6 +1209,16 @@ function drawOneDivider(dv) {
   pts.forEach(pt => drawDotAtWorld(pt, 3.5));
   ctx.restore();
 }
+function drawPolyLabel(poly, label, color) {
+  if (!label || !Array.isArray(poly) || poly.length < 3) return;
+  const cx = poly.reduce((a, p) => a + p[0], 0) / poly.length;
+  const cy = poly.reduce((a, p) => a + p[1], 0) / poly.length;
+  const [tx, ty] = worldToCanvas(cx, cy);
+  ctx.save(); ctx.font = 'bold 10px Inter,sans-serif'; ctx.textAlign = 'center';
+  ctx.strokeStyle = 'rgba(7,13,24,0.85)'; ctx.lineWidth = 2.5; ctx.strokeText(label, tx, ty);
+  ctx.fillStyle = color; ctx.fillText(label, tx, ty);
+  ctx.restore();
+}
 function drawZoneOverlays() {
   const usedCols = new Set();
   (zones.cleaning_zones || []).forEach((z, idx) => drawOneRoomZone(z, distinctRoomColor(z, idx, usedCols)));
@@ -1110,10 +1226,12 @@ function drawZoneOverlays() {
   (zones.keepout_zones || []).forEach(k => {
     const on = k.enabled !== false;
     drawPoly(k.polygon, on ? 'rgba(239,68,68,0.38)' : 'rgba(148,163,184,0.12)', on ? '#ef4444' : '#64748b', on ? [] : [5, 5]);
+    drawPolyLabel(k.polygon, k.name, on ? '#fecaca' : '#94a3b8');
   });
   (zones.brush_off_zones || []).forEach(b => {
     const on = b.enabled !== false;
     drawPoly(b.polygon, on ? 'rgba(245,158,11,0.30)' : 'rgba(148,163,184,0.12)', on ? '#f59e0b' : '#64748b', on ? [6, 4] : [5, 5]);
+    drawPolyLabel(b.polygon, b.name, on ? '#fde68a' : '#94a3b8');
   });
 }
 function segStrokeColor(ph) {
@@ -1217,12 +1335,22 @@ function drawRobotHull(s) {
   const p = animPose || s.amcl || s.odom || [0, 0, 0], th = p[2] || 0;
   const cth = Math.cos(th), sth = Math.sin(th);
   const botPt = (pt) => worldToCanvas(p[0] + pt[0] * cth - pt[1] * sth, p[1] + pt[0] * sth + pt[1] * cth);
+  const isRound = String(meta?.chassis_shape || '').toLowerCase() === 'round';
   ctx.save();
-  tracePathPts(BOT_HULL_PTS, botPt, true);
+  if (isRound) {
+    const rM = Number(meta?.chassis_radius_m || 0.168);
+    const [cx, cy] = worldToCanvas(p[0], p[1]);
+    const [ex, ey] = botPt([rM, 0]);
+    ctx.beginPath(); ctx.arc(cx, cy, Math.max(4, Math.hypot(ex - cx, ey - cy)), 0, Math.PI * 2);
+  } else {
+    tracePathPts(BOT_HULL_PTS, botPt, true);
+  }
   ctx.fillStyle = '#f43f5e'; ctx.fill();
   ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
-  tracePathPts(BOT_BRUSH_PTS, botPt, true);
-  ctx.fillStyle = '#38bdf8'; ctx.fill();
+  if (!isRound) {
+    tracePathPts(BOT_BRUSH_PTS, botPt, true);
+    ctx.fillStyle = '#38bdf8'; ctx.fill();
+  }
   const [rx, ry] = worldToCanvas(p[0], p[1]), [ax, ay] = botPt([0.24, 0.0]);
   ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(rx, ry, 2.2, 0, Math.PI * 2); ctx.fill();
   ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
@@ -1326,8 +1454,32 @@ function toggleCpp() {
   el.style.display = el.style.display === 'none' ? 'block' : 'none';
 }
 function formatCalibStatus(c) {
-  if (c.error) return [`ERROR: ${c.error}`, '#fca5a5'];
-  return c.active ? [`${c.message} (${c.progress}/${c.total_steps})`, '#fde68a'] : [c.message, '#86efac'];
+  if (c.error) return [`ERROR: ${c.error}`, 'var(--calib-err)'];
+  return c.active ? [`${c.message} (${c.progress}/${c.total_steps})`, 'var(--calib-warn)'] : [c.message, 'var(--calib-ok)'];
+}
+function formatCalibUserSummary(k) {
+  if (!k || k.wheel_base_m == null) return '';
+  const shape = String(k.chassis_shape || 'd_shape').toLowerCase() === 'round' ? 'Round' : 'D-shape';
+  return `${shape} · Wheelbase ${Number(k.wheel_base_m).toFixed(3)} m · Width ${(Number(k.d_half_w || 0) * 2).toFixed(3)} m`;
+}
+function updateCalibWallCopy(k) {
+  const ws = String(k?.wall_sensor || meta?.wall_sensor || 'right').toLowerCase();
+  const t = document.getElementById('cal_rw_title');
+  const d = document.getElementById('cal_rw_desc');
+  const b = document.getElementById('btn_cal_rw');
+  if (ws === 'left') {
+    if (t) t.innerText = '1. Left Side Flush';
+    if (d) d.innerText = "Place the robot's left side flat against a wall.";
+    if (b) b.innerText = 'Measure Left';
+  } else if (ws === 'none') {
+    if (t) t.innerText = '1. Side Wall (Optional)';
+    if (d) d.innerText = 'No side IR wall sensor configured; skip if unused.';
+    if (b) b.innerText = 'Measure Side';
+  } else {
+    if (t) t.innerText = '1. Right Side Flush';
+    if (d) d.innerText = "Place the robot's right side flat against a wall.";
+    if (b) b.innerText = 'Measure Right';
+  }
 }
 function formatCalibSummary(k, c) {
   return (
@@ -1343,6 +1495,7 @@ function calibModalVisible() {
 }
 function renderCalibData(c) {
   const d = c.draft || {}, stEl = document.getElementById('calib_status');
+  const hasDraft = Object.keys(d).length > 0;
   activeCalibFlag = !!c.active;
   document.getElementById('cal_rw').innerText = d.right_wall ? `${d.right_wall.wall_sensor_zero_mm} mm` : '--';
   document.getElementById('cal_fw').innerText = d.front_wall ? `${d.front_wall.turret_to_front_mm} mm` : '--';
@@ -1350,9 +1503,14 @@ function renderCalibData(c) {
   document.getElementById('cal_sp').innerText = d.spin ? `RMS ${d.spin.rms_residual_mm} mm` : '--';
   const [txt, col] = formatCalibStatus(c);
   stEl.innerText = txt; stEl.style.color = col;
-  document.getElementById('calib_summary').innerText = formatCalibSummary(c.preview || c.saved || {}, c);
+  const eff = c.preview || c.saved || {};
+  const us = document.getElementById('calib_user_summary');
+  if (us) us.innerText = formatCalibUserSummary(eff);
+  updateCalibWallCopy(eff);
+  document.getElementById('calib_summary').innerText = formatCalibSummary(eff, c);
   document.getElementById('calib_cpp').innerText = c.cpp_snippet || '';
   syncButtonStates();
+  setBtnDisabled('btn_calib_apply', activeCalibFlag || !hasDraft);
   if (c.active && calibModalVisible()) calibTimer = setTimeout(refreshCalib, 800);
 }
 async function refreshCalib() {
@@ -1360,7 +1518,7 @@ async function refreshCalib() {
     renderCalibData(await apiRequest('api/calibration', null, 'GET'));
   } catch (e) {
     const stEl = document.getElementById('calib_status');
-    if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = '#fca5a5'; }
+    if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = 'var(--calib-err)'; }
   }
 }
 async function runCalibStep(step) {
@@ -1369,7 +1527,7 @@ async function runCalibStep(step) {
     await refreshCalib();
   } catch (e) {
     const stEl = document.getElementById('calib_status');
-    if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = '#fca5a5'; }
+    if (stEl) { stEl.innerText = `ERROR: ${e.message || e}`; stEl.style.color = 'var(--calib-err)'; }
   }
 }
 async function cancelCalib() {
@@ -1406,25 +1564,27 @@ function bindClick(id, fn) {
 function bindUiEvents() {
   const clicks = [
     ['btn_api_retry', () => { setApiBanner(''); void poll(); }],
-    ['btn_clear_err', () => callApi('api/error/clear')],
+    ['btn_toast_close', hideToast],
+    ['btn_clear_err', () => withBusy('btn_clear_err', () => callApi('api/error/clear'))],
     ['m_select', () => setMode('select')], ['m_nav', () => setMode('nav')],
     ['m_ko', () => setMode('draw_ko')], ['m_bo', () => setMode('draw_bo')],
     ['m_div', () => setMode('draw_divider')],
-    ['btn_map_home', () => startMapping('stock_clean')],
-    ['btn_quiet_remap', () => startMapping('quiet_remap')],
+    ['btn_map_home', () => withBusy('btn_map_home', () => startMapping('stock_clean'))],
+    ['btn_quiet_remap', () => withBusy('btn_quiet_remap', () => startMapping('quiet_remap'))],
     ['btn_save_map', saveMap], ['btn_stop_map', stopMapping],
-    ['btn_engage', () => { closeMenus(); return callApi('api/engage'); }],
-    ['btn_undock', () => { closeMenus(); return callApi('api/undock'); }],
-    ['btn_disengage', () => { closeMenus(); return callApi('api/disengage'); }],
+    ['btn_engage', () => withBusy('btn_engage', () => { closeMenus(); return callApi('api/engage'); })],
+    ['btn_undock', () => withBusy('btn_undock', () => { closeMenus(); return callApi('api/undock'); })],
+    ['btn_disengage', () => withBusy('btn_disengage', () => { closeMenus(); return callApi('api/disengage'); })],
     ['btn_calib', openCalib],
     ['btn_floor_add', createFloor], ['btn_floor_rename', renameFloor], ['btn_floor_del', deleteFloor],
-    ['btn_onboard_calib', openCalib], ['btn_onboard_map', () => startMapping('stock_clean')],
+    ['btn_onboard_calib', openCalib], ['btn_onboard_map', () => withBusy('btn_onboard_map', () => startMapping('stock_clean'))],
+    ['btn_rotate_view', toggleViewRotation],
     ['btn_zoom_out', () => setZoom(zoomFactor - 0.25)],
     ['btn_zoom_in', () => setZoom(zoomFactor + 0.25)],
     ['btn_zoom_reset', () => setZoom(1)],
     ['btn_pause_resume', pauseOrResumeClean], ['btn_stop_clean', stopClean],
     ['btn_dock', returnToDock], ['btn_estop', eStop],
-    ['draw_save_btn', finishPoly], ['draw_undo_btn', () => { polyPts.pop(); draw(); }],
+    ['draw_save_btn', finishPoly], ['draw_undo_btn', () => { polyPts.pop(); syncDrawButtons(); draw(); }],
     ['draw_cancel_btn', () => setMode('select')],
     ['btn_reset_rooms', resetRooms], ['btn_preview', previewClean], ['btn_sim', simClean],
     ['btn_clean_sel', () => startClean(false)], ['btn_clean_all', () => startClean(true)],
@@ -1441,6 +1601,8 @@ function bindUiEvents() {
   document.getElementById('layer_outlines_cb')?.addEventListener('change', () => { saveLayerPrefs(); draw(); });
   document.getElementById('rooms_select_all')?.addEventListener('change', (ev) => toggleAllRooms(ev.target.checked));
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
+  document.getElementById('theme_select')?.addEventListener('change', (ev) => { applyTheme(ev.target.value); saveUiPrefs(); });
+  document.getElementById('calib_modal')?.addEventListener('close', () => { if (calibTimer) { clearTimeout(calibTimer); calibTimer = null; } });
   document.addEventListener?.('visibilitychange', () => { if (!document.hidden) void poll(); });
   ['menu_mapping', 'menu_robot'].forEach((id) => {
     const el = document.getElementById(id);
@@ -1453,11 +1615,20 @@ function bindUiEvents() {
       if (el && el.open && typeof el.contains === 'function' && !el.contains(t)) el.open = false;
     });
   });
-  document.addEventListener?.('keydown', (ev) => {
-    if (ev.key !== 'Escape') return;
+  document.addEventListener?.('keydown', handleKeydown);
+}
+function handleKeydown(ev) {
+  if (ev.key === 'Escape') {
     closeMenus();
     if (mode !== 'select' && mode !== 'nav') setMode('select');
-  });
+    return;
+  }
+  if (mode !== 'draw_ko' && mode !== 'draw_bo') return;
+  if ((ev.ctrlKey || ev.metaKey) && String(ev.key).toLowerCase() === 'z' && polyPts.length > 0) {
+    ev.preventDefault?.(); polyPts.pop(); syncDrawButtons(); draw();
+  } else if (ev.key === 'Enter' && polyPts.length >= 3 && ev.target?.id !== 'draw_name') {
+    ev.preventDefault?.(); void finishPoly();
+  }
 }
 
 mapWrap.addEventListener('wheel', (ev) => {
@@ -1467,7 +1638,13 @@ mapWrap.addEventListener('wheel', (ev) => {
 cv.addEventListener('touchmove', (ev) => {
   if ((ev.touches && ev.touches.length === 2) || dragVertexIdx >= 0) ev.preventDefault();
 }, { passive: false });
-window.addEventListener('resize', () => { if (Math.abs(zoomFactor - 1.0) < 0.01) applyZoomLayout(); });
+window.addEventListener('resize', () => {
+  const prevZoom = zoomFactor;
+  zoomFactor = 1.0;
+  applyUnitZoomLayout();
+  zoomFactor = prevZoom;
+  applyZoomLayout();
+});
 cv.addEventListener('pointerdown', handlePointerDown);
 cv.addEventListener('pointermove', handlePointerMove);
 window.addEventListener('pointerup', handlePointerUp);
@@ -1486,7 +1663,7 @@ cv.addEventListener('click', async (ev) => {
   if (!meta) return;
   const [wx, wy] = eventWorldXY(ev);
   if (mode === 'nav') void callApi('api/navigate', { x: wx, y: wy, yaw: 0.0, has_yaw: false });
-  else if (mode === 'draw_ko' || mode === 'draw_bo') { polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]); draw(); }
+  else if (mode === 'draw_ko' || mode === 'draw_bo') { polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]); syncDrawButtons(); draw(); }
   else if (mode === 'draw_divider') await handleDividerClick(wx, wy);
   else if (mode === 'select') handleSelectRoomClick(wx, wy);
 });
