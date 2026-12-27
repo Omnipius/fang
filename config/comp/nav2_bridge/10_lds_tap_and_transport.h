@@ -389,6 +389,20 @@ inline bool queue_aux(const std::string &cmd) {
   return true;
 }
 
+inline void replace_or_queue_aux_side_brush(const std::string &cmd) {
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    if (aux_queue[idx].find("SideBrush") != std::string::npos) {
+      aux_queue[idx] = cmd;
+      return;
+    }
+    idx = (idx + 1) % AUX_CAP;
+  }
+  if (aux_head != aux_tail) {
+    aux_queue[aux_head] = cmd;
+  }
+}
+
 inline void clear_aux() {
   aux_head = 0;
   aux_tail = 0;
@@ -522,12 +536,13 @@ inline void soft_stop_wheels(esphome::uart::UARTComponent *uart) {
       char cmd[72];
       snprintf(cmd, sizeof(cmd), "SetMotor LWheelDist %d RWheelDist %d Speed %d", dL, dR, spd);
       write_uart_line(uart, cmd);
+    } else if (stop_dist_mm <= 0) {
+      write_wheel_stop(uart);
     } else {
-      if (v_cmd < -0.002f) {
-        uart->write_str("SetMotor LWheelDist -2 RWheelDist -2 Speed 18\n");
-      } else {
-        uart->write_str("SetMotor LWheelDist 2 RWheelDist 2 Speed 18\n");
-      }
+      int d = (v_cmd < -0.002f) ? -stop_dist_mm : stop_dist_mm;
+      char cmd[72];
+      snprintf(cmd, sizeof(cmd), "SetMotor LWheelDist %d RWheelDist %d Speed 18", d, d);
+      write_uart_line(uart, cmd);
     }
     wait_state = WAIT_SETMOTOR;
     wait_sent_ms = esphome::millis();

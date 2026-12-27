@@ -223,9 +223,16 @@ class MissionReplanMixin:
     def _filter_replan_zone_segs(self, plan: dict, zid: str) -> list:
         return filter_plan_zone_segs(plan.get("segments") or [], zid, bool(getattr(self, "_active_skip_furniture_loops", False)), self._is_zone_seg)
 
+    def _replan_kwargs(self) -> dict:
+        cached = getattr(self, "_active_plan_kwargs", None)
+        if isinstance(cached, dict):
+            return cached
+        from robot_profiles import active_plan_kwargs
+        return active_plan_kwargs(lane_override=getattr(self, "_active_lane_spacing_m", None))
+
     def _build_single_zone_plan(self, target: list, all_z: list, zid: str, cur_xy: tuple):
         ap = _ap()
-        plan = plan_coverage(target, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], lane_spacing_m=float(getattr(self, "_active_lane_spacing_m", 0.25)), start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=ap["map_display_pgm"], live_env_pgm=ap["live_env_pgm"], all_zones=all_z)
+        plan = plan_coverage(target, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=ap["map_display_pgm"], live_env_pgm=ap["live_env_pgm"], all_zones=all_z, **self._replan_kwargs())
         zps = plan.get("zone_plans") or []
         if not zps:
             return None

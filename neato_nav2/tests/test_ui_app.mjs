@@ -3083,6 +3083,7 @@ test('Wave AO user findings: Set Pose drag & aim, rect/round/d_shape hull, multi
   assert.equal(getEl('tuning_body').children.length, 3);
   await sandbox.resetOneTuning('lane_spacing_m');
   assert.ok(calls.some((c) => c.url === 'api/robots/default/tuning/reset'));
+  vm.runInContext(`MANUAL_KIN_KEYS.forEach((k) => { const el = document.getElementById('cm_' + k); if (el) el.value = '0.2'; });`, sandbox);
   await sandbox.saveManualCalib();
   assert.ok(calls.some((c) => c.url === 'api/calibration/manual'));
   await sandbox.loadCalibModelPreset();
@@ -3112,4 +3113,114 @@ test('Wave AO user findings: Set Pose drag & aim, rect/round/d_shape hull, multi
   getEl('menu_settings').open = true;
   assert.equal(sandbox.closeMenus('menu_robot'), true);
   assert.equal(getEl('menu_settings').open, false);
+});
+
+test('Wave AP: v38 UI/UX fixes (hidden CSS, pointercancel, validation, dirty guard, tuning defaults)', async () => {
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(css, /\.menu-field\[hidden\],\.dlg-color-wrap\[hidden\]\{display:none\}/);
+  assert.match(css, /\.sec-mini>summary/);
+  assert.match(css, /@media\(max-width:520px\)\{\s*\.tuning-row\{grid-template-columns:1fr/);
+  assert.match(html, /id="robot_dlg_status"/);
+  assert.match(html, /id="rd_port"[^>]*required/);
+  assert.match(html, /id="cal_auto_msg"[^>]*aria-live="polite"/);
+
+  const calls = [];
+  const { sandbox, getEl } = loadAppSandbox(async (url, opts) => {
+      calls.push({ url, method: opts?.method || 'GET', body: opts?.body ? JSON.parse(opts.body) : null });
+      if (url.endsWith('/tuning')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            success: true,
+            tuning: { lane_spacing_m: 0.21, max_linear_vel: 0.25 },
+            model_defaults: { lane_spacing_m: 0.14, max_linear_vel: 0.20 },
+            tuning_schema: [
+              { key: 'lane_spacing_m', label: 'Lane Spacing', group: 'planning', type: 'float', unit: 'm', min: 0.12, max: 0.35, step: 0.005, default: 0.19 },
+              { key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', unit: 'm/s', min: 0.05, max: 0.5, step: 0.01, default: 0.20 },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith('/tuning/reset')) {
+        return { ok: true, status: 200, json: async () => ({ success: true, tuning: { lane_spacing_m: 0.14, max_linear_vel: 0.25 } }) };
+      }
+      if (url === 'api/robots') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            active_robot: 'default',
+            robots: [{ id: 'default', name: 'Bot 1', model: 'generic_round', host: '10.0.0.1', port: 9100, default_floor: 'main', tuning: { lane_spacing_m: 0.21, max_linear_vel: 0.25 } }],
+            models: [{ id: 'generic_round', label: 'Round', chassis_shape: 'round' }],
+            tuning_schema: [
+              { key: 'lane_spacing_m', label: 'Lane Spacing', group: 'planning', type: 'float', unit: 'm', min: 0.12, max: 0.35, step: 0.005, default: 0.19 },
+              { key: 'max_linear_vel', label: 'Max Drive Speed', group: 'driving', type: 'float', unit: 'm/s', min: 0.05, max: 0.5, step: 0.01, default: 0.20 },
+            ],
+          }),
+        };
+      }
+      if (url.includes('/activate')) return { ok: false, status: 409, json: async () => ({ success: false, message: 'Busy' }) };
+      return { ok: true, status: 200, json: async () => ({ success: true, status: { active: false, saved: { chassis_shape: 'd_shape' } } }) };
+    });
+
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0], chassis_shape: 'd_shape' }; S = 4; cv.width = 400; cv.height = 400;`, sandbox);
+  // U2: pointercancel clears poseDraft without calling initialpose
+  sandbox.setMode('set_pose');
+  assert.equal(getEl('cv').style.touchAction, 'none');
+  vm.runInContext(`activePointers.set(9, { x: 10, y: 10 });`, sandbox);
+  sandbox.startPosePointer({ pointerId: 9 }, [1.0, 1.0]);
+  sandbox.handlePointerCancel({ pointerId: 9 });
+  assert.equal(vm.runInContext('poseDraft', sandbox), null);
+  assert.equal(calls.filter((c) => c.url === 'api/initialpose').length, 0);
+  // U3: setMode resets suppressClickOnce / touchAction
+  vm.runInContext(`suppressClickOnce = true; suppressClickUntil = Date.now() + 9999;`, sandbox);
+  sandbox.setMode('select');
+  assert.equal(vm.runInContext('suppressClickOnce', sandbox), false);
+  assert.equal(getEl('cv').style.touchAction, '');
+  // U8: handleKeydown ignores Escape when tuning_modal or robot_modal is open
+  sandbox.setMode('set_pose');
+  getEl('tuning_modal').open = true;
+  sandbox.handleKeydown({ key: 'Escape' });
+  assert.equal(vm.runInContext('mode', sandbox), 'set_pose');
+  getEl('tuning_modal').open = false;
+  // U4: validateNumInput rejects empty string and out-of-range
+  const emptyRes = sandbox.validateNumInput({ value: '', min: '0.1', max: '1.0' }, 'Test');
+  assert.equal(emptyRes.ok, false);
+  const oorRes = sandbox.validateNumInput({ value: '2.5', min: '0.1', max: '1.0' }, 'Test');
+  assert.equal(oorRes.ok, false);
+  assert.equal(sandbox.validateNumInput({ value: '0.5', min: '0.1', max: '1.0' }, 'Test').ok, true);
+  // U6: calibManualDirty skips overwriting manual inputs on poll
+  getEl('cm_wheel_base_m').value = '0.2999';
+  vm.runInContext(`calibManualDirty = true; renderCalibData({ active: false, saved: { chassis_shape: 'd_shape', wheel_base_m: 0.255 } });`, sandbox);
+  assert.equal(getEl('cm_wheel_base_m').value, '0.2999');
+  // U7 + U14: model_defaults rendered & resetOneTuning preserves sibling dirty input
+  await sandbox.openTuningModal();
+  const bodyHtml = JSON.stringify(getEl('tuning_body').children.map((g) => g.children.map((r) => r.children?.map((c) => c.textContent))));
+  assert.match(bodyHtml, /def: 0\.14/);
+  getEl('tn_max_linear_vel').value = '0.33';
+  await sandbox.resetOneTuning('lane_spacing_m');
+  assert.equal(getEl('tn_lane_spacing_m').value, '0.14');
+  assert.equal(getEl('tn_max_linear_vel').value, '0.33');
+  // U16: syncQuietOptSummary updates summary text
+  getEl('quiet_test_cb').checked = true;
+  const fakeSum = { textContent: 'Options' };
+  const origQS = sandbox.document.querySelector;
+  sandbox.document.querySelector = (sel) => (sel === '#sec_clean_opts > summary' ? fakeSum : origQS?.(sel));
+  sandbox.syncQuietOptSummary();
+  assert.equal(fakeSum.textContent, 'Options (Quiet Test ON)');
+  // U18: drawPoseDraft calls drawUprightText centered on (rx, ry)
+  const textCalls = [];
+  vm.runInContext(`
+    poseDraft = { x: 1.0, y: 1.0, yaw: 0 };
+    viewRotated = true;
+    ctx.strokeText = (t, x, y) => globalThis.__tc.push([t, x, y]);
+    ctx.fillText = () => {};
+  `, Object.assign(sandbox, { __tc: textCalls }));
+  sandbox.drawPoseDraft();
+  assert.ok(textCalls.some((c) => c[2] === -14));
+  // U10: applyMenuOffset clears inline left/right when right-aligned fits
+  const fakeBody = { style: { left: '12px', right: 'auto' }, getBoundingClientRect: () => ({ width: 200 }) };
+  sandbox.applyMenuOffset(fakeBody, { left: 260, right: 320 });
+  assert.equal(fakeBody.style.left, '');
+  assert.equal(fakeBody.style.right, '');
 });

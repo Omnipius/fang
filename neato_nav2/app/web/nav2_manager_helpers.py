@@ -15,6 +15,12 @@ import time
 _POSE_WRITE_LOCK = threading.Lock()
 
 
+def build_launch_env() -> dict:
+    """Build subprocess env merging os.environ with active robot profile overrides."""
+    from robot_profiles import active_robot_env
+    return {**os.environ, **active_robot_env()}
+
+
 def empty_diag_snapshot(latest_status: dict) -> dict:
     return {
         "captured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -82,6 +82,22 @@ inline float d_shape_clearance(float lx, float ly, float half_w_eff) {
     float r_eff = fmaxf(0.05f, base_r + (half_w_eff - d_half_w));
     return sqrtf(lx * lx + ly * ly) - r_eff;
   }
+  if (chassis_is_rect) {
+    float delta = fmaxf(0.0f, half_w_eff - d_half_w);
+    float fx = fmaxf(0.080f, d_front_x + delta);
+    float rx = fmaxf(0.080f, d_rear_r + delta);
+    float cx = 0.5f * (fx - rx);
+    float hx = 0.5f * (fx + rx);
+    float cr = clampf(corner_r, 0.0f, fminf(hx, half_w_eff) * 0.95f);
+    float dx = fabsf(lx - cx) - (hx - cr);
+    float dy = fabsf(ly) - (half_w_eff - cr);
+    if (dx <= 0.0f && dy <= 0.0f) {
+      return fmaxf(dx, dy) - cr;
+    }
+    float ox = fmaxf(0.0f, dx);
+    float oy = fmaxf(0.0f, dy);
+    return sqrtf(ox * ox + oy * oy) - cr;
+  }
   // Never shrink front bumper reach inward when half_w_eff < d_half_w.
   float fx = d_front_x + fmaxf(0.0f, half_w_eff - d_half_w);
   if (fx < 0.080f) fx = 0.080f;

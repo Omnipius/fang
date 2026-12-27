@@ -115,6 +115,13 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (aux_head != aux_tail) {
     std::string cmd = aux_queue[aux_head];
     aux_head = (aux_head + 1) % AUX_CAP;
+    if (starts_with(cmd, "SetMotor") &&
+        (cmd.find("LWheelDist") != std::string::npos || cmd.find("RWheelDist") != std::string::npos) &&
+        cmd.find("LWheelDist 0 RWheelDist 0") == std::string::npos) {
+      wheels_moving = true;
+      motors_active = true;
+      last_motion_ms = now_ms;
+    }
     write_uart_line(uart, cmd);
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;
@@ -301,6 +308,13 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
   if (aux_head != aux_tail) {
     std::string cmd = aux_queue[aux_head];
     aux_head = (aux_head + 1) % AUX_CAP;
+    if (starts_with(cmd, "SetMotor") &&
+        (cmd.find("LWheelDist") != std::string::npos || cmd.find("RWheelDist") != std::string::npos) &&
+        cmd.find("LWheelDist 0 RWheelDist 0") == std::string::npos) {
+      wheels_moving = true;
+      motors_active = true;
+      last_motion_ms = now_ms;
+    }
     write_uart_line(uart, cmd);
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;

@@ -5,7 +5,6 @@
 import copy
 from datetime import datetime, timezone
 import json
-import math
 import os
 import re
 import threading
@@ -13,6 +12,18 @@ import threading
 from chassis_geom import normalize_chassis_shape, normalize_wall_sensor
 from kinematics_calibrator import DEFAULT_KINEMATICS, load_kinematics, save_kinematics
 from kinematics_calibrator_helpers import coerce_kin_field, sync_derived_turret_dims
+from robot_profiles_helpers import (
+    backup_corrupt_file,
+    build_plan_kwargs,
+    build_robot_env,
+    has_robots_file,
+    overlay_raw_tuning,
+    prepare_kin_shape_transition,
+    validate_default_floor,
+    validate_robot_host,
+    validate_robot_name,
+    validate_robot_port,
+)
 from web.paths import get_active_floor_id, get_data_dir
 
 _ROBOTS_LOCK = threading.Lock()
@@ -121,47 +132,10 @@ def get_model_preset(model: str) -> dict:
     return copy.deepcopy(VACUUM_MODEL_PRESETS[_normalize_model_id(model)])
 
 
-def _coerce_bool_val(val, default: bool) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        return val.strip().lower() in ("1", "true", "yes", "on")
-    return default
-
-
-def _coerce_num_spec(spec: dict, val):
-    if isinstance(val, bool):
-        return spec["default"]
-    try:
-        fv = float(val)
-    except (TypeError, ValueError, OverflowError):
-        return spec["default"]
-    if not math.isfinite(fv):
-        return spec["default"]
-    clamped = max(float(spec["min"]), min(float(spec["max"]), fv))
-    return int(round(clamped)) if spec["type"] == "int" else round(clamped, 4)
-
-
-def _coerce_tuning_val(spec: dict, val):
-    t = spec["type"]
-    if t == "bool":
-        return _coerce_bool_val(val, spec["default"])
-    if t == "select":
-        s = str(val or "").strip().lower()
-        return s if s in spec["options"] else spec["default"]
-    return _coerce_num_spec(spec, val)
-
-
-def _overlay_raw_tuning(base: dict, raw: dict) -> None:
-    for spec in TUNING_SCHEMA:
-        if spec["key"] in raw:
-            base[spec["key"]] = _coerce_tuning_val(spec, raw[spec["key"]])
-
-
 def normalize_tuning(raw: dict | None, model: str = "neato_d3_d7") -> dict:
     base = dict(VACUUM_MODEL_PRESETS[_normalize_model_id(model)]["tuning"])
     if isinstance(raw, dict):
-        _overlay_raw_tuning(base, raw)
+        overlay_raw_tuning(base, raw, TUNING_SCHEMA)
     return base
 
 
@@ -175,12 +149,14 @@ def _copy_base_kin(base_kin: dict) -> dict:
 
 def normalize_kin_updates(base_kin: dict, updates: dict) -> dict:
     out = _copy_base_kin(base_kin)
+    prev_shape = normalize_chassis_shape(out)
     for k, dv in DEFAULT_KINEMATICS.items():
         if k in updates and updates[k] is not None:
             out[k] = coerce_kin_field(k, updates[k], dv)
     out["chassis_shape"] = normalize_chassis_shape(out)
     out["wall_sensor"] = normalize_wall_sensor(out)
-    return sync_derived_turret_dims(out, updates)
+    raw_for_offsets = prepare_kin_shape_transition(out, prev_shape, updates)
+    return sync_derived_turret_dims(out, raw_for_offsets)
 
 
 def _model_from_shape(kin: dict) -> str:
@@ -229,12 +205,66 @@ def _load_raw_index(path: str):
 
 def _load_or_seed_locked(data_dir: str = None) -> tuple[str, dict]:
     p = _robots_path(data_dir)
-    data = _load_raw_index(p)
-    if data is None:
+    if not os.path.exists(p):
         r0 = _default_robot_from_env(data_dir)
         data = {"active_robot": r0["id"], "robots": [r0]}
         _atomic_write(p, data)
+        return p, data
+    data = _load_raw_index(p)
+    if data is None:
+        bak = backup_corrupt_file(p)
+        raise RuntimeError(f"robots.json is corrupt or unreadable (backed up to {os.path.basename(bak)}); refusing to overwrite")
     return p, data
+
+
+def _normalized_robot_snap(r: dict) -> dict:
+    snap = copy.deepcopy(r)
+    snap["tuning"] = normalize_tuning(snap.get("tuning"), snap.get("model", "neato_d3_d7"))
+    return snap
+
+
+def model_tuning_defaults(model: str = "neato_d3_d7") -> dict:
+    """Return model-specific default tuning values."""
+    return copy.deepcopy(get_model_preset(model)["tuning"])
+
+
+def list_robots(data_dir: str = None) -> dict:
+    """Return active robot id, all robot profiles, model presets, and tuning schema."""
+    with _ROBOTS_LOCK:
+        _, data = _load_or_seed_locked(data_dir)
+        active = _active_robot_entry(data)
+        return {
+            "active_robot": active["id"],
+            "robots": [_normalized_robot_snap(r) for r in data["robots"]],
+            "models": model_preset_list(),
+            "tuning_schema": copy.deepcopy(list(TUNING_SCHEMA)),
+        }
+
+
+def get_active_robot(data_dir: str = None) -> dict:
+    with _ROBOTS_LOCK:
+        _, data = _load_or_seed_locked(data_dir)
+        return _normalized_robot_snap(_active_robot_entry(data))
+
+
+def active_robot_env(data_dir: str = None) -> dict:
+    """Return env var overrides for the active robot profile (empty if unavailable)."""
+    try:
+        if not has_robots_file(data_dir):
+            return {}
+        return build_robot_env(get_active_robot(data_dir))
+    except Exception:
+        return {}
+
+
+def active_plan_kwargs(kin: dict = None, lane_override=None, data_dir: str = None) -> dict:
+    """Return plan_coverage kwargs converting active robot margin tunings to radii."""
+    eff_kin = load_kinematics() if kin is None else kin
+    try:
+        tuning = get_active_robot(data_dir).get("tuning") or {} if has_robots_file(data_dir) else {}
+    except Exception:
+        tuning = {}
+    return build_plan_kwargs(tuning, eff_kin, lane_override=lane_override)
 
 
 def _find_robot(data: dict, robot_id: str):
@@ -246,48 +276,15 @@ def _active_robot_entry(data: dict) -> dict:
     return hit if hit is not None else data["robots"][0]
 
 
-def list_robots(data_dir: str = None) -> dict:
-    """Return active robot id, all robot profiles, model presets, and tuning schema."""
-    with _ROBOTS_LOCK:
-        _, data = _load_or_seed_locked(data_dir)
-        active = _active_robot_entry(data)
-        return {
-            "active_robot": active["id"],
-            "robots": copy.deepcopy(data["robots"]),
-            "models": model_preset_list(),
-            "tuning_schema": copy.deepcopy(list(TUNING_SCHEMA)),
-        }
+_validate_name = validate_robot_name
+_validate_host = validate_robot_host
+_validate_port = validate_robot_port
 
 
-def get_active_robot(data_dir: str = None) -> dict:
-    with _ROBOTS_LOCK:
-        _, data = _load_or_seed_locked(data_dir)
-        return copy.deepcopy(_active_robot_entry(data))
-
-
-def _validate_name(raw) -> str:
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("Robot name is required")
-    return raw.strip()[:80]
-
-
-def _validate_host(raw) -> str:
-    s = str(raw or "").strip()
-    if not s or len(s) > 128:
-        raise ValueError("Robot host is required")
-    return s
-
-
-def _validate_port(raw) -> int:
-    if isinstance(raw, bool):
-        raise ValueError("Port must be an integer 1-65535")
-    try:
-        p = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Port must be an integer 1-65535") from exc
-    if not (1 <= p <= 65535):
-        raise ValueError("Port must be between 1 and 65535")
-    return p
+def _opt_default_floor(payload: dict, data_dir: str = None) -> str:
+    raw = payload.get("default_floor")
+    fl = validate_default_floor(raw, data_dir) if raw is not None else ""
+    return fl or get_active_floor_id(data_dir)
 
 
 def create_robot(payload: dict, data_dir: str = None) -> dict:
@@ -297,18 +294,19 @@ def create_robot(payload: dict, data_dir: str = None) -> dict:
     host = _validate_host(payload.get("host", "neato-vacuum.local"))
     port = _validate_port(payload.get("port", 9100))
     sw = str(payload.get("bridge_switch_entity") or "").strip()[:120]
+    default_floor = _opt_default_floor(payload, data_dir)
     with _ROBOTS_LOCK:
         p, data = _load_or_seed_locked(data_dir)
         taken = {r.get("id") for r in data["robots"] if isinstance(r, dict)}
         entry = {
             "id": _unique_id(_slugify(name), taken), "name": name, "model": model,
             "host": host, "port": port, "bridge_switch_entity": sw,
-            "default_floor": str(payload.get("default_floor") or get_active_floor_id(data_dir)).strip(),
+            "default_floor": default_floor,
             "kinematics": preset["kinematics"], "tuning": preset["tuning"], "updated_at": _utc_now(),
         }
         data["robots"].append(entry)
         _atomic_write(p, data)
-        return copy.deepcopy(entry)
+        return _normalized_robot_snap(entry)
 
 
 _META_SETTERS = {
@@ -320,13 +318,31 @@ _META_SETTERS = {
 }
 
 
-def _apply_robot_meta_updates(r: dict, payload: dict) -> None:
+def _apply_floor_meta_update(r: dict, payload: dict, data_dir: str = None) -> None:
+    if "default_floor" not in payload:
+        return
+    fl = validate_default_floor(payload.get("default_floor"), data_dir)
+    if fl:
+        r["default_floor"] = fl
+
+
+def _apply_robot_meta_updates(r: dict, payload: dict, data_dir: str = None) -> bool:
+    prev_model = r.get("model")
     for k, fn in _META_SETTERS.items():
         if k in payload:
             r[k] = fn(payload[k])
-    fl = payload.get("default_floor")
-    if isinstance(fl, str) and fl.strip():
-        r["default_floor"] = fl.strip()
+    _apply_floor_meta_update(r, payload, data_dir)
+    return _sync_model_preset_on_change(r, prev_model, payload)
+
+
+def _sync_model_preset_on_change(r: dict, prev_model: str, payload: dict) -> bool:
+    new_model = r.get("model")
+    if new_model == prev_model or new_model == "custom" or payload.get("sync_preset") is False:
+        return False
+    preset = get_model_preset(new_model)
+    r["kinematics"] = preset["kinematics"]
+    r["tuning"] = preset["tuning"]
+    return True
 
 
 def update_robot(robot_id: str, payload: dict, data_dir: str = None) -> dict:
@@ -335,17 +351,17 @@ def update_robot(robot_id: str, payload: dict, data_dir: str = None) -> dict:
         r = _find_robot(data, robot_id)
         if r is None:
             raise KeyError(f"Robot '{robot_id}' not found")
-        _apply_robot_meta_updates(r, payload)
+        model_synced = _apply_robot_meta_updates(r, payload, data_dir)
         r["updated_at"] = _utc_now()
+        if model_synced and _active_robot_entry(data).get("id") == robot_id:
+            save_kinematics(r["kinematics"])
         _atomic_write(p, data)
-        return copy.deepcopy(r)
+        return _normalized_robot_snap(r)
 
 
 def _check_deletable(data: dict, robot_id: str) -> None:
-    if len(data["robots"]) <= 1:
-        raise RuntimeError("Cannot delete the last remaining robot")
-    if data.get("active_robot") == robot_id:
-        raise RuntimeError("Switch to another robot before deleting the active robot")
+    if len(data["robots"]) <= 1: raise RuntimeError("Cannot delete the last remaining robot")
+    if _active_robot_entry(data).get("id") == robot_id: raise RuntimeError("Switch to another robot before deleting the active robot")
 
 
 def delete_robot(robot_id: str, data_dir: str = None) -> dict:
@@ -354,8 +370,7 @@ def delete_robot(robot_id: str, data_dir: str = None) -> dict:
         _check_deletable(data, robot_id)
         before = len(data["robots"])
         data["robots"] = [r for r in data["robots"] if r.get("id") != robot_id]
-        if len(data["robots"]) == before:
-            raise KeyError(f"Robot '{robot_id}' not found")
+        if len(data["robots"]) == before: raise KeyError(f"Robot '{robot_id}' not found")
         _atomic_write(p, data)
         return {"deleted": robot_id}
 
@@ -364,14 +379,11 @@ def activate_robot(robot_id: str, data_dir: str = None, persist_kin: bool = True
     with _ROBOTS_LOCK:
         p, data = _load_or_seed_locked(data_dir)
         r = _find_robot(data, robot_id)
-        if r is None:
-            raise KeyError(f"Robot '{robot_id}' not found")
+        if r is None: raise KeyError(f"Robot '{robot_id}' not found")
+        if persist_kin: save_kinematics(r.get("kinematics") or DEFAULT_KINEMATICS)
         data["active_robot"] = robot_id
         _atomic_write(p, data)
-        snap = copy.deepcopy(r)
-    if persist_kin:
-        save_kinematics(snap.get("kinematics") or DEFAULT_KINEMATICS)
-    return snap
+        return _normalized_robot_snap(r)
 
 
 def update_robot_tuning(robot_id: str, updates: dict, data_dir: str = None) -> dict:
@@ -420,23 +432,46 @@ def sync_active_robot_kinematics(saved_kin: dict, model: str = None, data_dir: s
         return copy.deepcopy(r)
 
 
+def _save_and_sync_locked(p: str, data: dict, kin: dict, model: str = None) -> dict:
+    saved = save_kinematics(kin)
+    r = _active_robot_entry(data)
+    r["kinematics"] = copy.deepcopy(saved)
+    if model and model in VACUUM_MODEL_PRESETS:
+        r["model"] = model
+    r["updated_at"] = _utc_now()
+    _atomic_write(p, data)
+    return saved
+
+
 def apply_manual_kinematics(updates: dict, data_dir: str = None) -> dict:
     """Validate, persist, and sync manual calibration values to kinematics.json & active robot."""
     if not isinstance(updates, dict):
         raise ValueError("Calibration values object required")
-    norm = normalize_kin_updates(load_kinematics(), updates)
-    norm["calibrated_at"] = _utc_now()
-    saved = save_kinematics(norm)
-    sync_active_robot_kinematics(saved, data_dir=data_dir)
-    return saved
+    with _ROBOTS_LOCK:
+        p, data = _load_or_seed_locked(data_dir)
+        norm = normalize_kin_updates(load_kinematics(), updates)
+        norm["calibrated_at"] = _utc_now()
+        return _save_and_sync_locked(p, data, norm)
 
 
 def apply_preset_kinematics(model: str, data_dir: str = None) -> tuple[str, dict]:
     """Load a supported vacuum model preset into kinematics.json and active robot profile."""
     mid = _normalize_model_id(model)
     preset = get_model_preset(mid)
-    kin = dict(preset["kinematics"])
-    kin["calibrated_at"] = _utc_now()
-    saved = save_kinematics(kin)
-    sync_active_robot_kinematics(saved, model=mid, data_dir=data_dir)
-    return mid, saved
+    with _ROBOTS_LOCK:
+        p, data = _load_or_seed_locked(data_dir)
+        kin = dict(preset["kinematics"])
+        kin["calibrated_at"] = _utc_now()
+        saved = _save_and_sync_locked(p, data, kin, model=mid)
+        return mid, saved
+
+
+def reset_active_robot_kinematics_to_model(data_dir: str = None) -> tuple[str, dict]:
+    """Reset kinematics.json and active robot profile to the active robot's model preset."""
+    with _ROBOTS_LOCK:
+        p, data = _load_or_seed_locked(data_dir)
+        mid = _normalize_model_id(_active_robot_entry(data).get("model", "neato_d3_d7"))
+        kin = dict(get_model_preset(mid)["kinematics"])
+        kin["calibrated_at"] = _utc_now()
+        saved = _save_and_sync_locked(p, data, kin, model=mid)
+        return mid, saved

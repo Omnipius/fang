@@ -145,6 +145,25 @@ def _wait_nav_settled(runner, max_s: float = 0.6):
         settled = _wait_nav_settled_step(runner)
 
 
+def _profile_stall_rpm():
+    try:
+        from robot_profiles_helpers import has_robots_file
+        if not has_robots_file():
+            return None
+        from robot_profiles import get_active_robot
+        val = (get_active_robot().get("tuning") or {}).get("brush_stall_rpm")
+        return None if val is None else int(val)
+    except Exception:
+        return None
+
+
+def _resolve_stall_rpm(stall_rpm, fallback: int) -> int:
+    if stall_rpm is not None:
+        return int(stall_rpm)
+    prof = _profile_stall_rpm()
+    return prof if prof is not None else int(os.environ.get("NEATO_BRUSH_STALL_RPM", str(fallback)))
+
+
 class BrushGuard:
     """Per-mission brush-off zone controller and autonomous brush entanglement guard."""
 
@@ -158,7 +177,7 @@ class BrushGuard:
     LATCH_WINDOW_S = 90.0
 
     def __init__(self, stall_rpm: int = None, kin: dict = None):
-        self.stall_rpm_limit = int(os.environ.get("NEATO_BRUSH_STALL_RPM", str(self.STALL_RPM))) if stall_rpm is None else int(stall_rpm)
+        self.stall_rpm_limit = _resolve_stall_rpm(stall_rpm, self.STALL_RPM)
         if kin is None:
             self.brush_offset_x_m, self.brush_half_w = 0.105, 0.13
         else:

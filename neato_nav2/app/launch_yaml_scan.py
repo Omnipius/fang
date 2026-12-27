@@ -313,3 +313,47 @@ def find_flow_yaml_fn_span(body: str, start_depth: int = 0, target_depth: int = 
         if hit is not None:
             return hit
     return None
+
+
+def _quote_step_linear(body: str, j: int, q: str) -> tuple:
+    ch = body[j]
+    if q == '"' and ch == "\\":
+        return j + 2, False
+    return (j + 1, True) if ch == q else (j + 1, False)
+
+
+def _skip_quoted_linear(body: str, i: int, q: str) -> int:
+    j, n = i + 1, len(body)
+    while j < n:
+        j, done = _quote_step_linear(body, j, q)
+        if done:
+            return j
+    return n
+
+
+def _is_params_flow_token(body: str, i: int, params_flow_at_fn) -> bool:
+    if not body.startswith("ros__parameters:", i):
+        return False
+    prev = body[i - 1] if i > 0 else " "
+    if prev.isalnum() or prev in ("_", "-"):
+        return False
+    return params_flow_at_fn(body[i:])
+
+
+def _step_hdr_params_char(body: str, i: int, params_flow_at_fn) -> tuple:
+    ch = body[i]
+    if ch in ('"', "'"):
+        return _skip_quoted_linear(body, i, ch), False
+    if ch == "#":
+        return len(body), False
+    return i + 1, (ch == "r" and _is_params_flow_token(body, i, params_flow_at_fn))
+
+
+def body_has_hdr_params_flow(body: str, params_flow_at_fn) -> bool:
+    """Detect an unquoted, non-comment `ros__parameters: {` token in linear time."""
+    i, n = 0, len(body)
+    while i < n:
+        i, found = _step_hdr_params_char(body, i, params_flow_at_fn)
+        if found:
+            return True
+    return False

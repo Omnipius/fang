@@ -197,8 +197,9 @@ class Nav2Manager(MappingManagerMixin):
         return True
 
     def _spawn_nav_proc(self):
+        from web.nav2_manager_helpers import build_launch_env
         self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
-        self.proc = subprocess.Popen(["ros2", "launch", app_script_path("nav2_launch.py")], start_new_session=True)
+        self.proc = subprocess.Popen(["ros2", "launch", app_script_path("nav2_launch.py")], start_new_session=True, env=build_launch_env())
         with self._state_lock:
             self.last_activity_ts, self.stack_mode = time.monotonic(), "nav"
             self._state_cache_val, self._state_cache_ts = None, 0.0

@@ -7,8 +7,10 @@ from aiohttp import web
 
 from robot_profiles import (
     activate_robot, apply_manual_kinematics, apply_preset_kinematics,
-    create_robot, delete_robot, list_robots, reset_robot_tuning,
-    update_robot, update_robot_tuning,
+    create_robot, delete_robot, get_active_robot, list_robots,
+    model_tuning_defaults, reset_active_robot_kinematics_to_model,
+    reset_robot_tuning, sync_active_robot_kinematics, update_robot,
+    update_robot_tuning,
 )
 from web.routes_control import run_bg
 from web.routes_floors import _floor_switch_busy
@@ -31,11 +33,106 @@ def _sync_calibrator_target(calibrator, robot: dict) -> None:
     calibrator.bridge_switch_entity = str(robot.get("bridge_switch_entity") or "").strip()
 
 
+def _mgr_is_running(mgr) -> bool:
+    fn = getattr(mgr, "is_running", None)
+    return bool(callable(fn) and fn())
+
+
+def _push_driver_suction(mgr, preset: str) -> None:
+    if not (_mgr_is_running(mgr) and hasattr(mgr, "call_driver")):
+        return
+    try:
+        mgr.call_driver("POST", "/internal/suction_preset", {"preset": preset}, 5.0)
+    except Exception:
+        pass
+
+
+def _publish_mqtt_state(mgr) -> None:
+    bridge = getattr(mgr, "mqtt_bridge", None)
+    if bridge is not None and hasattr(bridge, "publish_state"):
+        bridge.publish_state()
+
+
+def _forward_suction_preset(mgr, preset: str) -> None:
+    if preset not in ("eco", "normal", "turbo"):
+        return
+    mgr.suction_preset = preset
+    _push_driver_suction(mgr, preset)
+    _publish_mqtt_state(mgr)
+
+
 def _sync_active_mgr_fields(mgr, calibrator, robot: dict) -> None:
     _sync_calibrator_target(calibrator, robot)
-    preset = (robot.get("tuning") or {}).get("suction_preset")
-    if preset in ("eco", "normal", "turbo"):
-        mgr.suction_preset = preset
+    if isinstance(robot, dict):
+        mgr.robot_host = robot.get("host", getattr(mgr, "robot_host", ""))
+        mgr.robot_port = int(robot.get("port", getattr(mgr, "robot_port", 9100)))
+        mgr.bridge_switch_entity = str(robot.get("bridge_switch_entity") or "").strip()
+        mgr._robot_target_synced = True
+        _forward_suction_preset(mgr, (robot.get("tuning") or {}).get("suction_preset"))
+
+
+def _sync_active_suction(mgr, rid: str, listing: dict, tuning: dict) -> None:
+    if listing.get("active_robot") == rid:
+        _forward_suction_preset(mgr, (tuning or {}).get("suction_preset"))
+
+
+def _calib_write_busy_msg(mgr, mission, calibrator) -> str:
+    if getattr(calibrator, "active", False) is True:
+        return "Stop active calibration step before changing calibration"
+    if mgr is None:
+        return ""
+    if _floor_switch_busy(mgr, mission):
+        return "Stop active job before changing calibration"
+    return "Stop running stack before changing calibration" if _mgr_is_running(mgr) else ""
+
+
+def _clear_calib_draft(calibrator) -> None:
+    if hasattr(calibrator, "draft") and isinstance(calibrator.draft, dict):
+        calibrator.draft.clear()
+
+
+def _run_with_calib_lock(calibrator, fn, *args, clear_draft: bool = False):
+    lock = getattr(calibrator, "lock", None)
+    if lock is not None:
+        with lock:
+            res = fn(*args)
+            if clear_draft:
+                _clear_calib_draft(calibrator)
+            return res
+    res = fn(*args)
+    if clear_draft:
+        _clear_calib_draft(calibrator)
+    return res
+
+
+def _run_calib_write_locked(mgr, mission, calibrator, fn, *args, clear_draft: bool = False):
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        raise RuntimeError("Another mapping or calibration operation is in progress")
+    try:
+        busy = _calib_write_busy_msg(mgr, mission, calibrator)
+        if busy:
+            raise RuntimeError(busy)
+        return _run_with_calib_lock(calibrator, fn, *args, clear_draft=clear_draft)
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+def calib_apply_locked(mgr, mission, calibrator) -> dict:
+    """Apply calibration draft and sync active robot profile atomically under lock."""
+    def _do():
+        saved = calibrator.apply_draft()
+        sync_active_robot_kinematics(saved)
+        return saved
+    return _run_calib_write_locked(mgr, mission, calibrator, _do)
+
+
+def calib_reset_locked(mgr, mission, calibrator) -> dict:
+    """Reset calibration to the active robot's model preset atomically under lock."""
+    def _do():
+        _mid, saved = reset_active_robot_kinematics_to_model()
+        return saved
+    return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True)
 
 
 async def _h_robots_list(_mgr, _request):
@@ -68,11 +165,21 @@ async def _h_robots_update(mgr, calibrator, request):
         return _err_resp(exc)
 
 
-async def _h_robots_delete(mgr, mission, request):
-    if _floor_switch_busy(mgr, mission):
-        return web.json_response({"success": False, "message": "Stop active job before deleting robots"}, status=409)
+def _delete_robot_locked(mgr, mission, rid: str) -> dict:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        raise RuntimeError("Another mapping or robot operation is in progress")
     try:
-        res = await run_bg(delete_robot, request.match_info["id"])
+        if _floor_switch_busy(mgr, mission):
+            raise RuntimeError("Stop active job before deleting robots")
+        return delete_robot(rid)
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+async def _h_robots_delete(mgr, mission, request):
+    try:
+        res = await run_bg(_delete_robot_locked, mgr, mission, request.match_info["id"])
         return web.json_response({"success": True, **res, **(await run_bg(list_robots))})
     except (ValueError, TypeError, KeyError, RuntimeError) as exc:
         return _err_resp(exc)
@@ -83,24 +190,72 @@ def _floor_exists(floor_id: str) -> bool:
     return any(isinstance(fl, dict) and fl.get("id") == floor_id for fl in (list_floors().get("floors") or []))
 
 
-def _maybe_switch_robot_floor(mgr, mission, robot: dict) -> None:
+def _rollback_robot(mgr, calibrator, prev_robot: dict) -> None:
+    if not prev_robot:
+        return
+    activate_robot(prev_robot["id"])
+    _sync_active_mgr_fields(mgr, calibrator, prev_robot)
+
+
+def _needs_floor_switch(want: str) -> bool:
     from web.paths import get_active_floor_id
+    return bool(want and want != get_active_floor_id() and _floor_exists(want))
+
+
+def _floor_switch_failed(res) -> bool:
+    return isinstance(res, dict) and res.get("success") is False
+
+
+def _switch_floor_or_rollback(mgr, mission, calibrator, prev_robot: dict, robot: dict) -> None:
     from web.routes_floors import _activate_floor_locked
     want = str(robot.get("default_floor") or "").strip()
-    if want and want != get_active_floor_id() and _floor_exists(want):
-        _activate_floor_locked(mgr, mission, want)
+    if not _needs_floor_switch(want):
+        return
+    res = _activate_floor_locked(mgr, mission, want)
+    if _floor_switch_failed(res):
+        _rollback_robot(mgr, calibrator, prev_robot)
+        raise RuntimeError(res.get("message") or f"Failed to switch to default floor '{want}'")
+
+
+def _stop_stack_if_running(mgr) -> None:
+    if _mgr_is_running(mgr) and hasattr(mgr, "stop_stack"):
+        mgr.stop_stack()
+
+
+def _activate_robot_locked(mgr, mission, calibrator, rid: str, switch_floor: bool) -> dict:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        raise RuntimeError("Another mapping or robot operation is in progress")
+    try:
+        if _floor_switch_busy(mgr, mission):
+            raise RuntimeError("Stop active mission, mapping, docking, or calibration before switching robots")
+        prev = get_active_robot()
+        _stop_stack_if_running(mgr)
+        robot = activate_robot(rid)
+        _sync_active_mgr_fields(mgr, calibrator, robot)
+        if switch_floor:
+            _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot)
+        return robot
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+def _parse_switch_floor(body: dict) -> bool:
+    if "switch_floor" not in body or body["switch_floor"] is None:
+        return True
+    val = body["switch_floor"]
+    if isinstance(val, bool):
+        return val
+    raise ValueError("switch_floor must be a boolean")
 
 
 async def _h_robots_activate(mgr, mission, calibrator, request):
-    if _floor_switch_busy(mgr, mission):
-        return web.json_response({"success": False, "message": "Stop active mission, mapping, docking, or calibration before switching robots"}, status=409)
-    body, _ = await _read_json_obj_strict(request)
-    switch_floor = (body or {}).get("switch_floor", True) is not False
+    body, err = await _read_json_obj_strict(request)
+    if err is not None:
+        return web.json_response({"success": False, "message": err}, status=400)
     try:
-        robot = await run_bg(activate_robot, request.match_info["id"])
-        _sync_active_mgr_fields(mgr, calibrator, robot)
-        if switch_floor:
-            await run_bg(_maybe_switch_robot_floor, mgr, mission, robot)
+        switch_floor = _parse_switch_floor(body)
+        robot = await run_bg(_activate_robot_locked, mgr, mission, calibrator, request.match_info["id"], switch_floor)
         return web.json_response({"success": True, "robot": robot, **(await run_bg(list_robots))})
     except (ValueError, TypeError, KeyError, RuntimeError) as exc:
         return _err_resp(exc)
@@ -112,7 +267,11 @@ async def _h_tuning_get(_mgr, request):
     robot = next((r for r in listing["robots"] if r.get("id") == rid), None)
     if robot is None:
         return web.json_response({"success": False, "message": f"Robot '{rid}' not found"}, status=404)
-    return web.json_response({"success": True, "robot_id": rid, "model": robot.get("model"), "tuning": robot.get("tuning"), "tuning_schema": listing["tuning_schema"]})
+    return web.json_response({
+        "success": True, "robot_id": rid, "model": robot.get("model"),
+        "tuning": robot.get("tuning"), "tuning_schema": listing["tuning_schema"],
+        "model_defaults": model_tuning_defaults(robot.get("model", "neato_d3_d7")),
+    })
 
 
 async def _h_tuning_update(mgr, request):
@@ -122,24 +281,29 @@ async def _h_tuning_update(mgr, request):
     rid = request.match_info["id"]
     try:
         tuning = await run_bg(update_robot_tuning, rid, body)
-        listing = await run_bg(list_robots)
-        if listing.get("active_robot") == rid and tuning.get("suction_preset") in ("eco", "normal", "turbo"):
-            mgr.suction_preset = tuning["suction_preset"]
+        _sync_active_suction(mgr, rid, await run_bg(list_robots), tuning)
         return web.json_response({"success": True, "robot_id": rid, "tuning": tuning})
     except (ValueError, TypeError, KeyError, RuntimeError) as exc:
         return _err_resp(exc)
 
 
-def _sync_active_suction(mgr, rid: str, listing: dict, tuning: dict) -> None:
-    if listing.get("active_robot") == rid and tuning.get("suction_preset") in ("eco", "normal", "turbo"):
-        mgr.suction_preset = tuning["suction_preset"]
+def _parse_reset_key(body: dict):
+    if "key" not in body:
+        return None, None
+    raw = body.get("key")
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "key must be a non-empty string"
+    return raw.strip(), None
 
 
 async def _h_tuning_reset(mgr, request):
     body, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    rid, key = request.match_info["id"], (body.get("key") or None)
+    key, kerr = _parse_reset_key(body)
+    if kerr is not None:
+        return web.json_response({"success": False, "message": kerr}, status=400)
+    rid = request.match_info["id"]
     try:
         tuning = await run_bg(reset_robot_tuning, rid, key)
         _sync_active_suction(mgr, rid, await run_bg(list_robots), tuning)
@@ -148,27 +312,31 @@ async def _h_tuning_reset(mgr, request):
         return _err_resp(exc)
 
 
-async def _h_calib_manual(calibrator, request):
-    if getattr(calibrator, "active", False) is True:
-        return web.json_response({"success": False, "message": "Stop active calibration step before saving manual values"}, status=409)
+def _calib_manual_locked(mgr, mission, calibrator, body: dict) -> dict:
+    return _run_calib_write_locked(mgr, mission, calibrator, apply_manual_kinematics, body, clear_draft=True)
+
+
+def _calib_preset_locked(mgr, mission, calibrator, model: str) -> tuple:
+    return _run_calib_write_locked(mgr, mission, calibrator, apply_preset_kinematics, model, clear_draft=True)
+
+
+async def _h_calib_manual(mgr, mission, calibrator, request):
     body, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
     try:
-        saved = await run_bg(apply_manual_kinematics, body)
+        saved = await run_bg(_calib_manual_locked, mgr, mission, calibrator, body)
         return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
     except (ValueError, TypeError, KeyError, RuntimeError) as exc:
         return _err_resp(exc)
 
 
-async def _h_calib_preset(calibrator, request):
-    if getattr(calibrator, "active", False) is True:
-        return web.json_response({"success": False, "message": "Stop active calibration step before loading a model preset"}, status=409)
+async def _h_calib_preset(mgr, mission, calibrator, request):
     body, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
     try:
-        model, saved = await run_bg(apply_preset_kinematics, body.get("model", ""))
+        model, saved = await run_bg(_calib_preset_locked, mgr, mission, calibrator, body.get("model", ""))
         return web.json_response({"success": True, "model": model, "saved": saved, "status": await run_bg(calibrator.get_status)})
     except (ValueError, TypeError, KeyError, RuntimeError) as exc:
         return _err_resp(exc)
@@ -184,5 +352,5 @@ def register_robot_routes(app, mgr, mission, calibrator):
     app.router.add_get("/api/robots/{id}/tuning", partial(_h_tuning_get, mgr))
     app.router.add_patch("/api/robots/{id}/tuning", partial(_h_tuning_update, mgr))
     app.router.add_post("/api/robots/{id}/tuning/reset", partial(_h_tuning_reset, mgr))
-    app.router.add_post("/api/calibration/manual", partial(_h_calib_manual, calibrator))
-    app.router.add_post("/api/calibration/preset", partial(_h_calib_preset, calibrator))
+    app.router.add_post("/api/calibration/manual", partial(_h_calib_manual, mgr, mission, calibrator))
+    app.router.add_post("/api/calibration/preset", partial(_h_calib_preset, mgr, mission, calibrator))

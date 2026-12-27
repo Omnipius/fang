@@ -490,5 +490,6 @@ inline float rot_backed_m = 0.0f;
 inline float rot_back_ox = 0.0f;
 inline float rot_back_oy = 0.0f;
 inline bool chassis_is_round = false;
+inline bool chassis_is_rect = false;
 inline int wall_sensor_side = -1;  // -1=right, +1=left, 0=none
 

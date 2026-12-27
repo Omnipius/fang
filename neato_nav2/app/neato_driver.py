@@ -141,6 +141,7 @@ class NeatoDriver(
         self.sup_token = os.environ.get("SUPERVISOR_TOKEN", "")
         self.bridge_switch_entity = str(os.environ.get("NEATO_BRIDGE_SWITCH", "")).strip()
         self.max_linear_vel = self._env_clamped_float("NEATO_MAX_LIN", 0.22, 0.05, 1.00)
+        self.edge_linear_vel = self._env_clamped_float("NEATO_EDGE_LIN", 0.12, 0.03, 0.50)
         self.max_angular_vel = self._env_clamped_float("NEATO_MAX_ANG", 0.75, 0.20, 3.00)
         self.lds_min_range_m = self._env_clamped_float("NEATO_LDS_MIN_RANGE_M", 0.16, 0.05, 1.00)
         self.lds_max_range_m = max(

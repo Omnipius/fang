@@ -54,14 +54,21 @@ def default_suction_preset() -> str:
     return raw if raw in ("eco", "normal", "turbo") else "normal"
 
 
+def _resolved_bridge_target() -> tuple:
+    from robot_profiles_helpers import active_target_override
+    ov_h, _ov_p, ov_sw = active_target_override()
+    return (ov_h or ROBOT_HOST), (BRIDGE_SWITCH if ov_sw is None else ov_sw)
+
+
 def _turn_bridge_switch_off(logger):
     """Fail-safe turn off the ESPHome bridge switch if disengage RPC timed out."""
-    if not BRIDGE_SWITCH or not SUPERVISOR_TOKEN:
+    host, sw = _resolved_bridge_target()
+    if not sw or not SUPERVISOR_TOKEN:
         from kinematics_calibrator_helpers import esphome_http_switch
-        esphome_http_switch(ROBOT_HOST, "turn_off")
+        esphome_http_switch(host, "turn_off")
         return
     try:
-        supervisor_request("POST", "/core/api/services/switch/turn_off", SUPERVISOR_TOKEN, {"entity_id": BRIDGE_SWITCH}, timeout=5.0)
+        supervisor_request("POST", "/core/api/services/switch/turn_off", SUPERVISOR_TOKEN, {"entity_id": sw}, timeout=5.0)
     except Exception as exc:
         logger.warning(f"Fail-safe bridge switch off error: {exc}")
 

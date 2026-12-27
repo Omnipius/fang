@@ -321,6 +321,8 @@ def ensure_floors_migrated(data_dir: str = None) -> dict:
     """Idempotently migrate legacy /data/{maps,zones.json,dock_calibration.json} to main_floor."""
     dd = data_dir or get_data_dir()
     if has_floors_index(dd):
+        from web.paths_cleanup import require_valid_floors_index
+        require_valid_floors_index(_index_path(dd), _read_json_safe, _valid_floors_list)
         idx = load_floors_index(dd)
         os.makedirs(floor_paths(idx.get("active_floor"), dd)["maps_dir"], exist_ok=True)
         return idx

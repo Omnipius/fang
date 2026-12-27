@@ -97,6 +97,7 @@ class EspTransportMixin:
         cmd2 = format_geom2_command(
             self.kinematics,
             max_lin=float(getattr(self, "max_linear_vel", 0.24)),
+            edge_lin=float(getattr(self, "edge_linear_vel", 0.12)),
             max_ang=float(getattr(self, "max_angular_vel", 0.75)),
             lds_min_m=float(getattr(self, "lds_min_range_m", 0.16)),
             lds_max_m=float(getattr(self, "lds_max_range_m", 5.05)),

@@ -57,9 +57,20 @@ def _has_ha_standby_target(bridge_switch: str) -> bool:
     return bool(bridge_switch or any(os.environ.get(k, "").strip() for k in _HA_STANDBY_ENV_KEYS))
 
 
+def _effective_standby_target(mgr) -> tuple:
+    from web.config import BRIDGE_SWITCH, ROBOT_HOST, ROBOT_PORT
+    from robot_profiles_helpers import active_target_override
+    ov_h, ov_p, ov_sw = active_target_override(mgr)
+    host = ov_h if ov_h else ROBOT_HOST
+    port = int(ov_p) if ov_p else ROBOT_PORT
+    sw = ov_sw if ov_sw is not None else BRIDGE_SWITCH
+    return host, port, sw
+
+
 def _ha_poll_ready(mgr, now: float) -> bool:
-    from web.config import BRIDGE_SWITCH, SUPERVISOR_TOKEN
-    if not (SUPERVISOR_TOKEN and _has_ha_standby_target(BRIDGE_SWITCH)):
+    from web.config import SUPERVISOR_TOKEN
+    _h, _p, sw = _effective_standby_target(mgr)
+    if not (SUPERVISOR_TOKEN and _has_ha_standby_target(sw)):
         return False
     prev = getattr(mgr, "_ha_standby_ts", None)
     return prev is None or (now - float(prev)) >= 60.0
@@ -82,10 +93,11 @@ def _refresh_ha_locked(mgr, now: float) -> None:
 
 
 def _tcp_standby_poll_due(mgr, now: float) -> bool:
-    from web.config import ROBOT_HOST, SUPERVISOR_TOKEN
+    from web.config import SUPERVISOR_TOKEN
+    host, _p, _sw = _effective_standby_target(mgr)
     if SUPERVISOR_TOKEN or os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip() != "1":
         return False
-    if not ROBOT_HOST:
+    if not host:
         return False
     prev = getattr(mgr, "_tcp_standby_ts", None)
     return prev is None or (now - float(prev)) >= 120.0
@@ -97,10 +109,11 @@ def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
 
 
 def _refresh_tcp_standby(mgr, now: float) -> None:
-    from web.config import ROBOT_HOST, ROBOT_PORT, calibrate_battery_pct
+    from web.config import calibrate_battery_pct
     from web.mission_helpers_ops import poll_charger_via_tcp
+    host, port, _sw = _effective_standby_target(mgr)
     mgr._tcp_standby_ts = now
-    kv = poll_charger_via_tcp(ROBOT_HOST, ROBOT_PORT) or {}
+    kv = poll_charger_via_tcp(host, port) or {}
     _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), calibrate_battery_pct)
     _apply_tcp_flag(mgr, kv, "ExtPwrPresent", "last_known_ext_pwr")
     _apply_tcp_flag(mgr, kv, "ChargingActive", "last_known_charging")

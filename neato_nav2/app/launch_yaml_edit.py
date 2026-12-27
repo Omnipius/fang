@@ -387,8 +387,8 @@ def _body_opens_top_params_flow(body: str) -> bool:
 
 
 def _body_has_hdr_params_flow(body: str) -> bool:
-    idx = body.find("ros__parameters:")
-    return idx >= 0 and _params_flow_at(body[idx:])
+    from launch_yaml_scan import body_has_hdr_params_flow
+    return body_has_hdr_params_flow(body, _params_flow_at)
 
 
 def _in_flow_key_mode(state: tuple, params_depth: int) -> bool:

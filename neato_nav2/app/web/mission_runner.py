@@ -212,19 +212,22 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._strip_plan_segments(plan)
         self._strip_plan_stats(plan)
 
-    def _build_start_plan(self, selected: list, all_zones: list, lane_spacing_m: float, skip_furniture_loops: bool) -> tuple:
+    def _build_start_plan(self, selected: list, all_zones: list, lane_spacing_m, skip_furniture_loops: bool) -> tuple:
+        from robot_profiles import active_plan_kwargs
         self._clear_ephemeral_live_env()
-        self._active_lane_spacing_m = float(lane_spacing_m)
+        pk = active_plan_kwargs(lane_override=lane_spacing_m)
+        self._active_plan_kwargs = pk
+        self._active_lane_spacing_m = pk["lane_spacing_m"]
         self._active_skip_furniture_loops = bool(skip_furniture_loops)
         amcl = self.mgr.last_amcl or [0.0, 0.0, 0.0]
         ap = active_paths()
-        plan = plan_coverage(selected, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], lane_spacing_m=float(lane_spacing_m), start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=ap["map_display_pgm"], all_zones=all_zones)
+        plan = plan_coverage(selected, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=ap["map_display_pgm"], all_zones=all_zones, **pk)
         zone_plans = plan.get("zone_plans") or []
         if skip_furniture_loops:
             self._strip_furniture_from_plan(plan, zone_plans)
         return plan, zone_plans
 
-    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
+    def _start_locked(self, zone_ids, vacuum: bool, brush: bool, dock_after: bool, lane_spacing_m=None, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False) -> dict:
         sync_info = self.mgr.sync_keepout_mask()
         all_zones, selected = self._select_zones(zone_ids)
         if not selected:
@@ -262,7 +265,7 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
             with self.lock:
                 self._starting = False
 
-    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True, lane_spacing_m: float = 0.25, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False, _lock_held: bool = False) -> dict:
+    def start(self, zone_ids=None, vacuum: bool = True, brush: bool = True, dock_after: bool = True, lane_spacing_m=None, remap_mode: bool = False, remap_auto_save: bool = False, skip_furniture_loops: bool = False, _lock_held: bool = False) -> dict:
         if _lock_held:
             return self._run_start_with_lock(zone_ids, vacuum, brush, dock_after, lane_spacing_m, remap_mode, remap_auto_save, skip_furniture_loops)
         from web.routes_map import _MAPPING_OP_LOCK

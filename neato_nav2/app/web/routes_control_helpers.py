@@ -326,17 +326,17 @@ async def h_calib_step(request):
     status, err, code = await run_bg(_start_calib_step_locked, c["mgr"], c["mission"], c["calibrator"], step_name)
     return web.json_response({"error": err}, status=code) if err else web.json_response({"started": True, "step": step_name, "status": status})
 async def h_calib_apply(request):
-    from robot_profiles import sync_active_robot_kinematics
-    calibrator = _ctx(request)["calibrator"]
-    try: saved = await run_bg(calibrator.apply_draft); await run_bg(sync_active_robot_kinematics, saved); return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
+    from web.routes_robots import calib_apply_locked
+    c = _ctx(request)
+    try: saved = await run_bg(calib_apply_locked, c["mgr"], c["mission"], c["calibrator"]); return web.json_response({"success": True, "saved": saved, "status": await run_bg(c["calibrator"].get_status)})
     except RuntimeError as exc: return web.json_response({"error": str(exc)}, status=409)
     except Exception as exc: return web.json_response({"error": str(exc)}, status=400)
 async def h_calib_reset(request):
-    from robot_profiles import sync_active_robot_kinematics
-    calibrator = _ctx(request)["calibrator"]
-    try: saved = await run_bg(calibrator.reset_defaults); await run_bg(sync_active_robot_kinematics, saved)
+    from web.routes_robots import calib_reset_locked
+    c = _ctx(request)
+    try: saved = await run_bg(calib_reset_locked, c["mgr"], c["mission"], c["calibrator"])
     except RuntimeError as exc: return web.json_response({"error": str(exc)}, status=409)
-    return web.json_response({"success": True, "saved": saved, "status": await run_bg(calibrator.get_status)})
+    return web.json_response({"success": True, "saved": saved, "status": await run_bg(c["calibrator"].get_status)})
 
 
 async def h_disengage(request):
@@ -457,9 +457,12 @@ async def h_nav(request):
     except Exception as exc: return web.json_response({"error": f"Invalid navigate payload: {exc}"}, status=400)
     return await json_bg(ctx["mgr"].send_nav_goal, x, y, yaw, has_yaw)
 async def h_initialpose(request):
+    from web.routes_control import nav_busy_msg
+    ctx = _ctx(request)
+    if (busy := nav_busy_msg(ctx)) is not None: return web.json_response({"success": False, "message": busy}, status=409)
     try: x, y, yaw, _ = _parse_pose_req(await request.json(), False)
     except Exception as exc: return web.json_response({"error": f"Invalid initialpose payload: {exc}"}, status=400)
-    return await json_bg(_ctx(request)["mgr"].publish_initial_pose, x, y, yaw)
+    return await json_bg(ctx["mgr"].publish_initial_pose, x, y, yaw)
 
 
 async def h_relocalize(request):

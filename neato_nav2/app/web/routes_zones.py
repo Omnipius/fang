@@ -32,12 +32,9 @@ def _valid_cleaning_zones(zones_mgr) -> list:
     return [z for z in (raw if isinstance(raw, list) else []) if isinstance(z, dict)]
 
 
-def _active_plan_tuning() -> dict:
-    try:
-        from robot_profiles import get_active_robot
-        return (get_active_robot() or {}).get("tuning") or {}
-    except Exception:
-        return {}
+def _active_plan_kwargs() -> dict:
+    from robot_profiles import active_plan_kwargs
+    return active_plan_kwargs()
 
 
 def _compute_preview(mgr, zone_ids: list) -> dict:
@@ -46,13 +43,10 @@ def _compute_preview(mgr, zone_ids: list) -> dict:
     all_z = _valid_cleaning_zones(mgr.zones_mgr)
     sel = _select_zones(all_z, zone_ids) if zone_ids else list(all_z)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
-    t = _active_plan_tuning()
+    pk = _active_plan_kwargs()
     return plan_coverage(
         sel, mgr.meta, ap["map_pgm"], ap["keepout_pgm"],
-        lane_spacing_m=float(t.get("lane_spacing_m", 0.19)),
-        wall_clearance_m=float(t.get("wall_clearance_m", 0.025)),
-        edge_clearance_m=float(t.get("edge_clearance_m", 0.020)),
-        leg_clearance_m=float(t.get("leg_clearance_m", 0.020)),
+        **pk,
         start_xy=(float(amcl[0]), float(amcl[1])),
         display_pgm=ap["map_display_pgm"], all_zones=all_z,
     )

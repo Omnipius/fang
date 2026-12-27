@@ -50,12 +50,29 @@ def _d_shape_footprint(fx: float, hw: float, rr: float) -> list:
     return pts
 
 
+def _rect_footprint(fx: float, hw: float, rr: float, corner_r: float = 0.025) -> list:
+    cr = max(0.0, min(float(corner_r), min(0.5 * (fx + rr), hw) * 0.9))
+    if cr < 0.003:
+        return [[round(fx, 4), round(hw, 4)], [round(fx, 4), round(-hw, 4)], [round(-rr, 4), round(-hw, 4)], [round(-rr, 4), round(hw, 4)]]
+    corners = ((fx - cr, hw - cr, 0, 90), (-rr + cr, hw - cr, 90, 180), (-rr + cr, -hw + cr, 180, 270), (fx - cr, -hw + cr, 270, 360))
+    pts = []
+    for cx, cy, a0, a1 in corners:
+        for a_deg in (a0, (a0 + a1) * 0.5, a1):
+            a = math.radians(a_deg)
+            pts.append([round(cx + cr * math.cos(a), 4), round(cy + cr * math.sin(a), 4)])
+    return pts
+
+
 def build_footprint_polygon(kin: dict = None) -> list:
-    """Build Nav2 footprint polygon from kinematics (D-shape or round chassis)."""
+    """Build Nav2 footprint polygon from kinematics (D-shape, round, or rect chassis)."""
     k = load_kinematics() if kin is None else kin
-    if normalize_chassis_shape(k) == "round":
+    sh = normalize_chassis_shape(k)
+    if sh == "round":
         return _round_footprint(chassis_radius_m(k))
-    return _d_shape_footprint(chassis_front_x_m(k), chassis_half_w_m(k), chassis_rear_radius_m(k))
+    fx, hw, rr = chassis_front_x_m(k), chassis_half_w_m(k), chassis_rear_radius_m(k)
+    if sh == "rect":
+        return _rect_footprint(fx, hw, rr, _opt_float(k, "corner_r", 0.025, lo=0.0, hi=0.5))
+    return _d_shape_footprint(fx, hw, rr)
 
 
 from launch_yaml_edit import (

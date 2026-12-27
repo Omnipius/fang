@@ -130,7 +130,11 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, -40.0f, 120.0f);
       else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
       else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.50f);
-      else if (klen == 5 && memcmp(p, "shape", 5) == 0) chassis_is_round = (v >= 0.5f);
+      else if (klen == 5 && memcmp(p, "shape", 5) == 0) {
+        int sh = (int) lroundf(v);
+        chassis_is_round = (sh == 1);
+        chassis_is_rect = (sh == 2);
+      }
       else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) {
         wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
         cap_wall_sensor = (wall_sensor_side != 0) && cap_analog;
@@ -151,8 +155,13 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
           desired_side_brush_pct = 0;
           side_brush_rearm_cnt = 0;
           if (cap_side_brush && uart) {
-            if (auto_mode) queue_aux("SetMotor SideBrushDisable");
-            else write_uart_line(uart, "SetMotor SideBrushDisable");
+            if (auto_mode || passive_mode) {
+              if (!queue_aux("SetMotor SideBrushDisable")) {
+                replace_or_queue_aux_side_brush("SetMotor SideBrushDisable");
+              }
+            } else {
+              write_uart_line(uart, "SetMotor SideBrushDisable");
+            }
           }
         }
         cap_side_brush = sb_en;
@@ -563,12 +572,17 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       rear_clear_until_ms = 0;
       clear_aux_wheel_cmds();
     }
+    bool has_main_brush_on = (line.find(" Brush ") != std::string::npos ||
+                              line.find(" BrushEnable") != std::string::npos) &&
+                             (line.find(" BrushDisable") == std::string::npos);
+    bool has_side_brush_on = (line.find(" SideBrush ") != std::string::npos ||
+                              line.find(" SideBrushEnable") != std::string::npos) &&
+                             (line.find(" SideBrushDisable") == std::string::npos);
+    bool has_any_clean_on = (line.find("VacuumOn") != std::string::npos) ||
+                            has_main_brush_on || has_side_brush_on;
     bool is_wheel_stop = (line.find("LWheelDist 0 RWheelDist 0") != std::string::npos) &&
-                         (line.find("VacuumOn") == std::string::npos) &&
-                         (line.find("Brush") == std::string::npos || line.find("BrushDisable") != std::string::npos);
-    bool activates = has_wheel_cmd ||
-                     (line.find("VacuumOn") != std::string::npos) ||
-                     (line.find("Brush") != std::string::npos && line.find("BrushDisable") == std::string::npos);
+                         !has_any_clean_on;
+    bool activates = has_wheel_cmd || has_any_clean_on;
     if (is_wheel_stop) {
       motors_active = false;
       wheels_moving = false;

@@ -140,9 +140,9 @@ class TestWaveAoRobotRoutes(unittest.TestCase):
                 r_rst = await rr._h_tuning_reset(mgr, _FakeReq({"key": "suction_preset"}, {"id": "default"}))
                 self.assertEqual(r_rst.status, 200)
                 self.assertEqual(mgr.suction_preset, "normal")
-                r_man = await rr._h_calib_manual(cal, _FakeReq({"chassis_shape": "rect", "wheel_base_m": 0.255}))
+                r_man = await rr._h_calib_manual(mgr, None, cal, _FakeReq({"chassis_shape": "rect", "wheel_base_m": 0.255}))
                 self.assertEqual(r_man.status, 200)
-                r_pre = await rr._h_calib_preset(cal, _FakeReq({"model": "generic_round"}))
+                r_pre = await rr._h_calib_preset(mgr, None, cal, _FakeReq({"model": "generic_round"}))
                 self.assertEqual(r_pre.status, 200)
                 r_act = await rr._h_robots_activate(mgr, None, cal, _FakeReq({"switch_floor": False}, {"id": "downstairs"}))
                 self.assertEqual(r_act.status, 200)
@@ -152,7 +152,7 @@ class TestWaveAoRobotRoutes(unittest.TestCase):
                 r_del = await rr._h_robots_delete(mgr, None, _FakeReq(match_info={"id": "default"}))
                 self.assertEqual(r_del.status, 200)
                 cal.active = True
-                r_busy = await rr._h_calib_manual(cal, _FakeReq({"wheel_base_m": 0.25}))
+                r_busy = await rr._h_calib_manual(mgr, None, cal, _FakeReq({"wheel_base_m": 0.25}))
                 self.assertEqual(r_busy.status, 409)
 
             asyncio.run(_run())

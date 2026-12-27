@@ -358,6 +358,6 @@ def _min_rot_clearance_m(
     dyaw = _wrap_angle(yaw_b - yaw_a)
     steps = max(2, int(math.ceil(abs(dyaw) / math.radians(15.0))))
     return min(
-        d_shape_min_clearance_m(x, y, _wrap_angle(yaw_a + (k / float(steps)) * dyaw), obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r, corner_r=corner_r)
+        d_shape_min_clearance_m(x, y, _wrap_angle(yaw_a + (k / float(steps)) * dyaw), obs_dist_m, res, ox, oy, h, w, d_front_x, d_half_w, d_rear_r, chassis_shape=chassis_shape, corner_r=corner_r)
         for k in range(steps + 1)
     )

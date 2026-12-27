@@ -148,6 +148,8 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 .tuning-def{font-size:10px;color:var(--muted);min-width:64px;text-align:right}
 input[type="number"]{background:var(--panel-alt);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 6px;font-size:12px;font-family:inherit;max-width:100%}
 .menu-field{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);margin-top:2px;min-width:0}
+.menu-field[hidden],.dlg-color-wrap[hidden]{display:none}
+.modal-status{font-size:12px;min-height:18px;margin-top:6px;color:var(--muted)}
 select{background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;font-size:12px;max-width:100%;min-width:0}
 .zoom-group{display:inline-flex;gap:3px;align-items:center}
 .zoom-lbl{font-size:11px;color:var(--muted);min-width:34px;text-align:center}
@@ -223,10 +225,11 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
   button.sm{min-height:44px;min-width:44px;padding:8px 10px}
   select{min-height:44px}
   input[type=text]{min-height:44px}
+  input[type=number]{min-height:44px}
   .inline-opt{min-height:44px}
   .item>label,.item.selectable>.row-lbl{min-height:44px;display:flex;align-items:center}
   .menu-pop>summary{min-height:44px;display:inline-flex;align-items:center;padding:8px 12px}
-  details.sec>summary,.legend-sec>summary,.legend-diag>summary,.adv-box>summary{min-height:44px;display:flex;align-items:center}
+  details.sec>summary,.sec-mini>summary,.legend-sec>summary,.legend-diag>summary,.adv-box>summary{min-height:44px;display:flex;align-items:center}
   .lchip.ltoggle{min-height:44px;display:inline-flex;align-items:center}
   .dlg-swatch{width:44px;height:44px;min-width:44px;min-height:44px;padding:0}
   .dlg-color-pick{min-height:44px}
@@ -234,4 +237,8 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
   .calib-grid{grid-template-columns:1fr}
   .menu-body{left:auto;right:0;max-width:calc(100vw - 24px)}
   .map-wrap{max-height:62vh}
+}
+@media(max-width:520px){
+  .tuning-row{grid-template-columns:1fr;gap:4px}
+  .tuning-row .tuning-def{justify-self:start;text-align:left}
 }

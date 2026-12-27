@@ -266,7 +266,7 @@
 
   <div class="toolbar compact">
     <button id="btn_cal_auto_all" class="sm primary" type="button">Auto-Calibrate All</button>
-    <span class="sub" id="cal_auto_msg"></span>
+    <span class="sub" id="cal_auto_msg" aria-live="polite"></span>
   </div>
 
   <div class="calib-grid">
@@ -344,7 +344,7 @@
     <strong id="tuning_title">Robot Tuning &amp; Defaults</strong>
     <button id="btn_tuning_close" class="sm" type="button" aria-label="Close tuning dialog">Close</button>
   </div>
-  <div class="sub" id="tuning_status" aria-live="polite">Per-robot planning, driving, and sensor parameters.</div>
+  <div class="sub modal-status" id="tuning_status" role="status" aria-live="polite">Per-robot planning, driving, and sensor parameters.</div>
   <div id="tuning_body" class="tuning-body"></div>
   <div class="toolbar compact dlg-actions">
     <button id="btn_tuning_reset_all" class="danger sm" type="button">Restore All Defaults</button>
@@ -360,10 +360,11 @@
       <label class="menu-field">Name<input id="rd_name" type="text" class="dlg-input" placeholder="Upstairs Vacuum" required></label>
       <label class="menu-field">Model Preset<select id="rd_model"></select></label>
       <label class="menu-field">Host / IP<input id="rd_host" type="text" class="dlg-input" placeholder="neato-vacuum.local" required></label>
-      <label class="menu-field">Port<input id="rd_port" type="number" min="1" max="65535" value="9100"></label>
+      <label class="menu-field">Port<input id="rd_port" type="number" min="1" max="65535" value="9100" required></label>
       <label class="menu-field">Bridge Switch Entity (optional)<input id="rd_switch" type="text" class="dlg-input" placeholder="switch.neato_vacuum_nav2_bridge"></label>
       <label class="menu-field">Default Map<select id="rd_floor"></select></label>
     </div>
+    <div id="robot_dlg_status" class="modal-status" role="status" aria-live="polite"></div>
     <div class="toolbar compact dlg-actions">
       <span class="spacer"></span>
       <button id="rd_cancel" class="sm" type="button">Cancel</button>

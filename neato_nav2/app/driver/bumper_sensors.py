@@ -203,8 +203,8 @@ class BumperSensorsMixin:
             pass
 
     @staticmethod
-    def _d_chassis_clr(px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, corner_r: float = 0.018) -> float:
-        return chassis_point_clearance(px, py, d_front_x, d_half_w, rear_cx, shape="d_shape", corner_r=corner_r)
+    def _d_chassis_clr(px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, corner_r: float = 0.018, shape: str = "d_shape", d_rear_r: float = None) -> float:
+        return chassis_point_clearance(px, py, d_front_x, d_half_w, rear_cx, shape=shape, corner_r=corner_r, d_rear_r=d_rear_r)
 
     @staticmethod
     def _ray_tight_front_corner(r, deg: int, lx_off: float, ly_off: float, d_half_w: float, thresh_m: float, lo_m: float = 0.16, hi_m: float = 1.2) -> bool:
@@ -229,47 +229,57 @@ class BumperSensorsMixin:
     def _front_corner_tight(self, thresh_m: float = None, turn_rad: float = 0.0) -> bool:
         """True if D-corner swing arc will collide (>=2 rays) during rotation or tight front-corner sector."""
         kin = getattr(self, "kinematics", None) or {}
-        if normalize_chassis_shape(kin) == "round":
+        shape = normalize_chassis_shape(kin)
+        if shape == "round":
             return False
         ranges, (lx_off, ly_off) = self.last_ranges, self._laser_offset()
         d_front_x, d_half_w = chassis_front_x_m(kin), chassis_half_w_m(kin)
+        d_rear_r = chassis_rear_radius_m(kin)
         corner_r = _opt_float(kin, "corner_r", 0.018)
-        rear_cx = min(0.0, -(chassis_rear_radius_m(kin) - d_half_w))
+        rear_cx = min(0.0, -(d_rear_r - d_half_w))
         if abs(float(turn_rad)) > 0.05:
-            return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad), corner_r=corner_r)
+            return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad), corner_r=corner_r, shape=shape, d_rear_r=d_rear_r)
         eff_thresh = max(0.10, math.hypot(d_front_x, d_half_w) + 0.020) if thresh_m is None else thresh_m
         return self._front_sector_tight_hits(ranges, lx_off, ly_off, d_half_w, eff_thresh)
 
-    def _ray_hits_rotation_arc(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, corner_r: float = 0.018) -> bool:
-        clr0 = self._d_chassis_clr(px, py, d_front_x, d_half_w, rear_cx, corner_r=corner_r)
-        min_clr = min(self._d_chassis_clr(c * px + s * py, -s * px + c * py, d_front_x, d_half_w, rear_cx, corner_r=corner_r) for c, s in rot_cs)
+    def _clr_for_shape(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, corner_r: float, shape: str, d_rear_r) -> float:
+        if shape == "d_shape":
+            return self._d_chassis_clr(px, py, d_front_x, d_half_w, rear_cx, corner_r=corner_r)
+        return self._d_chassis_clr(px, py, d_front_x, d_half_w, rear_cx, corner_r=corner_r, shape=shape, d_rear_r=d_rear_r)
+
+    def _ray_hits_rotation_arc(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, corner_r: float = 0.018, shape: str = "d_shape", d_rear_r: float = None) -> bool:
+        clr0 = self._clr_for_shape(px, py, d_front_x, d_half_w, rear_cx, corner_r, shape, d_rear_r)
+        min_clr = min(self._clr_for_shape(c * px + s * py, -s * px + c * py, d_front_x, d_half_w, rear_cx, corner_r, shape, d_rear_r) for c, s in rot_cs)
         if clr0 < 0.025 and min_clr >= (clr0 - 0.002) and min_clr > 0.0:
             return False
         return min_clr < 0.006
 
-    def _ray_rot_arc_hit(self, r, deg: int, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, lo_m: float = 0.16, corner_r: float = 0.018, hi_m: float = 0.70) -> int:
+    def _ray_rot_arc_hit(self, r, deg: int, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, lo_m: float = 0.16, corner_r: float = 0.018, hi_m: float = 0.70, shape: str = "d_shape", d_rear_r: float = None) -> int:
         from chassis_geom import safe_scan_range
         rf = safe_scan_range(r)
         if rf is None or not (lo_m <= rf <= hi_m):
             return 0
         px, py = lx_off + rf * math.cos(math.radians(deg)), ly_off + rf * math.sin(math.radians(deg))
-        return int(self._ray_hits_rotation_arc(px, py, d_front_x, d_half_w, rear_cx, rot_cs, corner_r=corner_r))
+        return int(self._ray_hits_rotation_arc(px, py, d_front_x, d_half_w, rear_cx, rot_cs, corner_r=corner_r, shape=shape, d_rear_r=d_rear_r))
 
-    def _rotation_arc_hits(self, ranges: list, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, turn_rad: float, corner_r: float = 0.018) -> bool:
+    def _rot_arc_hi_m(self, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, d_rear_r) -> float:
+        eff_rr = (abs(rear_cx) + d_half_w) if d_rear_r is None else float(d_rear_r)
+        return max(
+            0.70,
+            math.hypot(d_front_x - lx_off, d_half_w + abs(ly_off)) + 0.15,
+            math.hypot(eff_rr + lx_off, d_half_w + abs(ly_off)) + 0.15,
+        )
+
+    def _rotation_arc_hits(self, ranges: list, lx_off: float, ly_off: float, d_front_x: float, d_half_w: float, rear_cx: float, turn_rad: float, corner_r: float = 0.018, shape: str = "d_shape", d_rear_r: float = None) -> bool:
         if len(ranges) < 360:
             return False
         lo_m = float(getattr(self, "lds_min_range_m", 0.16))
-        d_rear_r = abs(rear_cx) + d_half_w
-        hi_m = max(
-            0.70,
-            math.hypot(d_front_x - lx_off, d_half_w + abs(ly_off)) + 0.15,
-            math.hypot(d_rear_r + lx_off, d_half_w + abs(ly_off)) + 0.15,
-        )
+        hi_m = self._rot_arc_hi_m(lx_off, ly_off, d_front_x, d_half_w, rear_cx, d_rear_r)
         n_steps = max(2, int(math.ceil(abs(turn_rad) / math.radians(12.0))))
         rot_cs = [(math.cos(turn_rad * k / float(n_steps)), math.sin(turn_rad * k / float(n_steps))) for k in range(1, n_steps + 1)]
         hits, deg = 0, 0
         while deg < 360 and hits < 2:
-            hits += self._ray_rot_arc_hit(ranges[deg], deg, lx_off, ly_off, d_front_x, d_half_w, rear_cx, rot_cs, lo_m, corner_r=corner_r, hi_m=hi_m)
+            hits += self._ray_rot_arc_hit(ranges[deg], deg, lx_off, ly_off, d_front_x, d_half_w, rear_cx, rot_cs, lo_m, corner_r=corner_r, hi_m=hi_m, shape=shape, d_rear_r=d_rear_r)
             deg += 1
         return hits >= 2
 

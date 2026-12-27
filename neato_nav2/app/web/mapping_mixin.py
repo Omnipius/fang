@@ -16,11 +16,12 @@ class MappingManagerMixin:
     """Supervises slam_toolbox standalone mapping and parallel quiet remap stacks."""
 
     def _spawn_stack_if_idle(self, launch_script: str, stack_mode: str) -> bool:
+        from web.nav2_manager_helpers import build_launch_env
         with self._proc_lock:
             _reap_stale_proc_locked(self)
             if self.proc is not None:
                 return False
-            self.proc = subprocess.Popen(["ros2", "launch", app_script_path(launch_script)], start_new_session=True)
+            self.proc = subprocess.Popen(["ros2", "launch", app_script_path(launch_script)], start_new_session=True, env=build_launch_env())
             with self._state_lock:
                 self.last_activity_ts = time.monotonic()
                 self.stack_mode = stack_mode

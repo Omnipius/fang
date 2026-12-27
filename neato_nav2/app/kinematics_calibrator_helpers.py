@@ -227,13 +227,20 @@ def _format_blind_sector_fields(sectors, side_brush=None) -> str:
     return f"{base}{sb_tok}"
 
 
+def _geom_shape_code(nk: dict) -> int:
+    sh = str(nk.get("chassis_shape", "")).strip().lower()
+    if sh == "round":
+        return 1
+    return 2 if sh in ("rect", "square", "rectangle") else 0
+
+
 def format_geom2_fields(
     nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float,
     cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None,
     stop_mm=None, vac_rearm=None, brush_rearm=None, side_brush=None,
 ) -> str:
     cw = 1 if nk.get("lds_is_cw") else 0
-    is_round = 1 if str(nk.get("chassis_shape", "")).strip().lower() == "round" else 0
+    shape_code = _geom_shape_code(nk)
     wall_side = _wall_side_code(nk.get("wall_sensor", "right"))
     mv = float(max_lin)
     cv = min(mv, 0.22) if clean_lin is None else float(clean_lin)
@@ -246,7 +253,7 @@ def format_geom2_fields(
         f"lds_lat={nk.get('lds_lat_offset_m', 0.0135):.4f} "
         f"wall0={nk['wall_sensor_zero_mm']:.2f} cw={cw} "
         f"corner_r={nk.get('corner_r', 0.018):.4f} "
-        f"shape={is_round} wall_side={wall_side} "
+        f"shape={shape_code} wall_side={wall_side} "
         f"max_v={mv:.3f} clean_v={cv:.3f} edge_v={ev:.3f} max_w={float(max_ang):.3f} "
         f"lds_min={int(round(float(lds_min_m) * 1000.0))} "
         f"lds_max={int(round(float(lds_max_m) * 1000.0))}{opt} "
