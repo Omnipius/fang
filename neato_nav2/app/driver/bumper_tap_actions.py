@@ -11,7 +11,7 @@ from driver.bumper_context import terrain_hazard_points
 from driver.bumper_tap_actions_helpers import (
     append_hazard_entries, clean_wall_front_hit, conf_detour_needed,
     conf_obs_in_pts, default_sf_hold, edge_wall_stop_ok, flat_wall_hold,
-    grazing_abort_status, grazing_backup_txt, grazing_stop_cmd,
+    grazing_abort_status, grazing_backup_txt, halt_bumper_wheels,
     hazard_turn_sign, is_wall_or_prot, minor_corner_blocked,
     minor_corner_hold_lat, minor_edge_seg_yaw, minor_edge_yaw_hit,
     no_recovery_msg, outer_corner_prot_hold, outer_corner_std_hold,
@@ -174,7 +174,7 @@ class BumperTapActionsMixin:
         ideal = self._replan_ideal_flag(pts2, pts2_ideal)
         pts2 = pts2 or self._plan_with_recovery(ctx["x"], ctx["y"], ctx["yaw"], allow_goal_nudge=ctx["allow_goal_nudge"])
         if not pts2:
-            self._send_line("#STOP_WHEELS")
+            halt_bumper_wheels(self, False)
             self.last_error = no_recovery_msg(tag)
             return (GoalStatus.STATUS_ABORTED, None, False)
         if not ideal:
@@ -196,7 +196,7 @@ class BumperTapActionsMixin:
         self.get_logger().info(f"{self._grazing_tag(ctx)} mask={ctx['bmask']} consec={ctx['consec']} front={ctx['front_min']:.2f}m {ctx['lds_summary']} -> {grazing_backup_txt(do_backup, back_m)}trim {math.degrees(dyaw):+.1f}deg")
         self._back_and_rotate(back_m, do_backup, dyaw)
         if abort_check():
-            self._send_line(grazing_stop_cmd(self.wheel_drops))
+            halt_bumper_wheels(self, bool(self.wheel_drops))
             return (grazing_abort_status(self.wheel_drops), None, False)
         self._wait_fresh_scan(timeout=1.5)
         if ctx["lidar_overshot"]:
@@ -386,7 +386,7 @@ class BumperTapActionsMixin:
     def _exec_non_grazing_recovery(self, ctx: dict, abort_check) -> tuple:
         force_nav2, ec_handled, ec_hold, ec_lat = self._exec_non_grazing_action(ctx)
         if abort_check():
-            self._send_line(grazing_stop_cmd(self.wheel_drops))
+            halt_bumper_wheels(self, bool(self.wheel_drops))
             return (grazing_abort_status(self.wheel_drops), None, False)
         stop_wheels_if_sock(self)
         self._wait_fresh_scan(timeout=3.5)

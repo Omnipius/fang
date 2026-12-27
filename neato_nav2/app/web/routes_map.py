@@ -68,7 +68,7 @@ def _remove_live_env_files():
 
 def _with_mapping_lock(fn, *args) -> dict:
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"success": False, "message": "Another mapping operation is already in progress"}
+        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
         return fn(*args)
     finally:
@@ -109,7 +109,7 @@ def _outline_persist_dirs(maps_dir: str) -> tuple:
 
 def _do_map_clean(mgr) -> dict:
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"success": False, "message": "Another mapping operation is already in progress"}
+        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
         src_path = _ensure_raw_map_src()
         if src_path is None:
@@ -341,7 +341,7 @@ def _start_quiet_remap_locked(mgr, mission, data: dict) -> dict:
 
 def _start_quiet_remap_sync(mgr, mission, data: dict) -> dict:
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"success": False, "message": "Another mapping operation is already in progress"}
+        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
         return _start_quiet_remap_locked(mgr, mission, data)
     finally:
@@ -353,7 +353,7 @@ def _start_mapping_mode_sync(mgr, mission, data: dict) -> dict:
     if mode in ("quiet_remap", "auto_remap"):
         return _start_quiet_remap_sync(mgr, mission, data)
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"success": False, "message": "Another mapping operation is already in progress"}
+        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
         return mgr.start_mapping(mode, bool(data.get("dry_run", False)), 35.0, bool(data.get("auto_save", True)), bool(data.get("auto_calibrate", False)))
     finally:
@@ -376,7 +376,7 @@ def _stop_mapping_sync(mgr, mission) -> dict:
 
 def _save_mapping_sync(mgr) -> dict:
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"success": False, "message": "Another mapping operation is already in progress"}
+        return {"success": False, "message": "Another mapping operation is already in progress", "_status": 409}
     try:
         return mgr.save_mapping()
     finally:
@@ -444,7 +444,9 @@ async def _handle_map_start_req(request, mgr, mission):
     data = await _read_json_dict_or_empty(request)
     if not isinstance(data, dict):
         return web.json_response({"success": False, "message": "JSON object required"}, status=400)
-    return web.json_response(await run_bg(_start_mapping_mode_sync, mgr, mission, data))
+    res = await run_bg(_start_mapping_mode_sync, mgr, mission, data)
+    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
+    return web.json_response(res, status=status)
 
 
 def _all_patches_valid(patches) -> bool:
@@ -463,7 +465,9 @@ async def _handle_map_patch_cells_req(request, mgr):
     patches = _extract_valid_patches(data)
     if patches is None:
         return web.json_response({"error": "valid patches list required"}, status=400)
-    return web.json_response(await run_bg(_do_map_patch_cells, mgr, patches, bool(data.get("include_raw", False))))
+    res = await run_bg(_do_map_patch_cells, mgr, patches, bool(data.get("include_raw", False)))
+    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
+    return web.json_response(res, status=status)
 
 
 async def _handle_cleaned_req(mgr, mission):

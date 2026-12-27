@@ -42,7 +42,7 @@ class LocalizationMixin:
         """Perform small +/-0.60 rad sweeps with fresh scans to refresh AMCL and clear costmaps."""
         if not can_spin_relocalize(self.engaged, self.auto_mode, self.sock, self.wheel_drops):
             return
-        if self._front_corner_tight(0.245) and not self._try_back_for_spin():
+        if self._front_corner_tight(None) and not self._try_back_for_spin():
             return
         self.get_logger().info("Recovery spin relocalization (+/-0.60 rad)")
         for ang in (0.60, -0.60):

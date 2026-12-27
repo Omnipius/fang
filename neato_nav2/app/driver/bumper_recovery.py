@@ -472,9 +472,9 @@ class BumperRecoveryMixin:
         return self._try_wall_bumper_pose_nudge(smap, wall_vec, wall_d) if (0.015 <= wall_d <= 0.12) else False
 
     def _abort_bumper_tap(self) -> tuple:
-        self._send_line("#STOP" if self.wheel_drops else "#STOP_WHEELS")
-        status = GoalStatus.STATUS_ABORTED if self.wheel_drops else GoalStatus.STATUS_CANCELED
-        return (status, None, False)
+        from driver.bumper_tap_actions_helpers import halt_bumper_wheels
+        halt_bumper_wheels(self, bool(self.wheel_drops))
+        return (GoalStatus.STATUS_ABORTED if self.wheel_drops else GoalStatus.STATUS_CANCELED, None, False)
 
     def _handle_bumper_tap(self, x: float, y: float, yaw: float, ls_xy: tuple, allow_goal_nudge: bool, consec_collisions: int, is_snag: bool, abort_check, has_yaw: bool = False) -> tuple:
         """Stop -> fresh LIDAR scan -> LIDAR-validated minimal trim + proportionate backup -> replan."""

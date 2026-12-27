@@ -14,11 +14,11 @@ from PIL import Image
 
 from driver.geom_utils import yaw_to_quat
 from driver.stripe_path_helpers import (
-    added_mask_present, append_if_spaced, clear_or_hit_msg, edge_hit_corridor,
-    in_static_wall_cell, keepout_cell_blocked, maybe_add_corridor_smp,
+    added_mask_present, append_if_spaced, build_keepout_occ_mask, clear_or_hit_msg,
+    edge_hit_corridor, in_static_wall_cell, keepout_cell_blocked, maybe_add_corridor_smp,
     nudge_step_try, on_global_goal_cb, parse_yaml_grid_line, proj_dist2_to_seg,
     recovery_step_run, row_has_mask_rad, scan_hit_world, scan_range_valid,
-    seg_min_dist2, start_tight_flags, tallies_step,
+    seg_min_dist2, start_tight_flags, tallies_step, world_to_keepout_rc,
 )
 
 
@@ -115,19 +115,21 @@ class StripePathMixin:
             return math.hypot(float(pts[0][0]) - rx, float(pts[0][1]) - ry)
         return math.sqrt(min(seg_min_dist2(rx, ry, a, b) for a, b in zip(pts[:-1], pts[1:])))
 
-    def _load_keepout_mask_cache(self, yaml_p: str, pgm_p: str, mt: float):
+    def _load_keepout_mask_cache(self, yaml_p: str, pgm_p: str, key):
         from map_yaml import parse_map_yaml
         meta = parse_map_yaml(yaml_p)
-        orig = meta.get("origin") or [0.0, 0.0]
+        orig = meta.get("origin") or [0.0, 0.0, 0.0]
+        oyaw = float(meta.get("origin_yaw", 0.0))
         with Image.open(pgm_p) as im:
             arr = np.array(im.convert("L"))
-        self._keepout_mask_cache = (arr, float(meta.get("resolution", 0.05)), float(orig[0]), float(orig[1]), arr.shape[0], arr.shape[1])
-        self._keepout_mask_mtime = mt
+        occ_mask = build_keepout_occ_mask(arr, meta)
+        self._keepout_mask_cache = (occ_mask, float(meta.get("resolution", 0.05)), float(orig[0]), float(orig[1]), oyaw, arr.shape[0], arr.shape[1])
+        self._keepout_mask_mtime = key
 
     def _ensure_keepout_cache(self, yaml_p: str, pgm_p: str):
-        mt = os.path.getmtime(pgm_p)
-        if self._keepout_mask_cache is None or mt != self._keepout_mask_mtime:
-            self._load_keepout_mask_cache(yaml_p, pgm_p, mt)
+        key = (pgm_p, yaml_p, os.path.getmtime(pgm_p), os.path.getmtime(yaml_p))
+        if self._keepout_mask_cache is None or key != self._keepout_mask_mtime:
+            self._load_keepout_mask_cache(yaml_p, pgm_p, key)
         return self._keepout_mask_cache
 
     def _is_world_keepout(self, x: float, y: float) -> bool:
@@ -138,8 +140,9 @@ class StripePathMixin:
         if not (os.path.exists(yaml_p) and os.path.exists(pgm_p)):
             return False
         try:
-            arr, res, ox, oy, h, w = self._ensure_keepout_cache(yaml_p, pgm_p)
-            return keepout_cell_blocked(arr, int(round((h - 1) - (y - oy) / res)), int(round((x - ox) / res)), h, w)
+            occ_mask, res, ox, oy, oyaw, h, w = self._ensure_keepout_cache(yaml_p, pgm_p)
+            row, col = world_to_keepout_rc(x, y, ox, oy, oyaw, res, h)
+            return keepout_cell_blocked(occ_mask, row, col, h, w)
         except Exception:
             return False
 

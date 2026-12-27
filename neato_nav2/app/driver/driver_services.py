@@ -414,7 +414,7 @@ class DriverServicesMixin:
     def _side_brush_ready(self, turn_on: bool) -> bool: return (not turn_on) or bool(self.engaged and self.auto_mode)
     def _side_brush_skip_msg(self, turn_on: bool) -> str:
         if not self._side_brush_supported(): return "Side brush not supported by bridge"
-        return "Side brush disabled in config" if (turn_on and not getattr(self, "side_brush_enabled", True)) else ""
+        return "Side brush disabled in config" if (turn_on and not getattr(self, "side_brush_enabled", False)) else ""
 
     def _set_side_brush(self, turn_on: bool) -> tuple:
         if (skip_msg := self._side_brush_skip_msg(turn_on)):

@@ -9,26 +9,36 @@ import os
 import numpy as np
 
 DEFAULT_MAP_META = {
-    "image": "map.pgm",
-    "mode": "trinary",
-    "resolution": 0.05,
-    "origin": [-4.0, -4.0, 0.0],
-    "origin_yaw": 0.0,
-    "negate": 0,
-    "occupied_thresh": 0.65,
-    "free_thresh": 0.196,
+    "image": "map.pgm", "mode": "trinary", "resolution": 0.05,
+    "origin": [-4.0, -4.0, 0.0], "origin_yaw": 0.0,
+    "negate": 0, "occupied_thresh": 0.65, "free_thresh": 0.196,
 }
+
+
+def _unescape_double(s: str) -> str: return s.replace('\\"', '"').replace("\\\\", "\\")
+def _is_wrapped(s: str, q: str) -> bool: return len(s) >= 2 and s[0] == q and s[-1] == q
 
 
 def _unquote_scalar(raw_val: str) -> str:
     s = str(raw_val).strip()
-    if len(s) >= 2 and s[0] in ('"', "'") and s[-1] == s[0]:
-        return s[1:-1].strip()
+    if _is_wrapped(s, "'"):
+        return s[1:-1].replace("''", "'").strip()
+    if _is_wrapped(s, '"'):
+        return _unescape_double(s[1:-1]).strip()
     return s
 
 
+def _parse_float_token(tok: str) -> float:
+    clean = tok.strip()
+    if not clean:
+        raise ValueError("empty list item")
+    return float(clean)
+
+
 def _parse_float_list(inner: str) -> list:
-    return [float(tok.strip()) for tok in inner.split(",") if tok.strip()]
+    if not inner.strip():
+        return []
+    return [_parse_float_token(tok) for tok in inner.split(",")]
 
 
 def _parse_origin_nums(raw_val: str) -> list:
@@ -51,11 +61,14 @@ def _apply_origin_value(meta: dict, raw_val: str) -> None:
     meta["origin_yaw"] = oyaw
 
 
+def _float_in_bounds(key: str, val: float) -> bool:
+    if key == "resolution": return val > 0.0
+    return (0.0 <= val <= 1.0) if key in ("occupied_thresh", "free_thresh") else True
+
+
 def _apply_float_field(meta: dict, key: str, raw_val: str) -> None:
     val = float(_unquote_scalar(raw_val))
-    if not math.isfinite(val):
-        return
-    if key == "resolution" and val <= 0.0:
+    if not math.isfinite(val) or not _float_in_bounds(key, val):
         return
     meta[key] = val
 
@@ -81,9 +94,29 @@ _LINE_HANDLERS = {
 }
 
 
+def _single_quote_step(raw_val: str, i: int, n: int) -> tuple:
+    if raw_val[i] != "'": return i + 1, False
+    return (i + 2, False) if (i + 1 < n and raw_val[i + 1] == "'") else (i, True)
+
+
+def _double_quote_step(raw_val: str, i: int) -> tuple:
+    ch = raw_val[i]
+    if ch == "\\": return i + 2, False
+    return (i, True) if ch == '"' else (i + 1, False)
+
+
+def _find_quoted_end(raw_val: str, q: str) -> int:
+    i, n = 1, len(raw_val)
+    while i < n:
+        i, done = _double_quote_step(raw_val, i) if q == '"' else _single_quote_step(raw_val, i, n)
+        if done:
+            return i
+    return -1
+
+
 def _strip_yaml_comment(raw_val: str) -> str:
     if raw_val[:1] in ('"', "'"):
-        end = raw_val.find(raw_val[0], 1)
+        end = _find_quoted_end(raw_val, raw_val[0])
         return raw_val[: end + 1] if end > 0 else raw_val.strip()
     return raw_val.split("#", 1)[0].strip()
 
@@ -104,15 +137,77 @@ def _apply_line(meta: dict, line: str) -> None:
         _invoke_yaml_handler(handler, meta, raw_val)
 
 
+def _origin_seq_valid(seq) -> bool:
+    return bool(seq) and len(seq) >= 2 and all(math.isfinite(v) for v in seq)
+
+
+def _commit_origin_seq(meta: dict, seq) -> None:
+    if not _origin_seq_valid(seq):
+        return
+    oyaw = seq[2] if len(seq) >= 3 else 0.0
+    meta["origin"] = [seq[0], seq[1], oyaw]
+    meta["origin_yaw"] = oyaw
+
+
+def _parse_seq_item(stripped: str):
+    try:
+        return float(_unquote_scalar(_strip_yaml_comment(stripped[1:].strip())))
+    except (ValueError, TypeError):
+        return None
+
+
+def _is_origin_header(line: str) -> bool:
+    if ":" not in line or line.lstrip().startswith("#"):
+        return False
+    key, raw_val = (p.strip() for p in line.split(":", 1))
+    return key == "origin" and not _strip_yaml_comment(raw_val)
+
+
+def _is_seq_item_line(s: str) -> bool: return s.startswith("-") and (len(s) == 1 or s[1].isspace())
+def _append_seq_item(seq: list, s: str):
+    val = _parse_seq_item(s)
+    return (seq + [val], True) if val is not None else (None, True)
+
+
+def _step_origin_seq(meta: dict, seq: list, line: str):
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return seq, True
+    if _is_seq_item_line(s):
+        return _append_seq_item(seq, s)
+    _commit_origin_seq(meta, seq)
+    return None, False
+
+
+def _validate_thresh_pair(meta: dict) -> None:
+    if meta["free_thresh"] >= meta["occupied_thresh"]:
+        meta["occupied_thresh"] = DEFAULT_MAP_META["occupied_thresh"]
+        meta["free_thresh"] = DEFAULT_MAP_META["free_thresh"]
+
+
+def _process_yaml_line(meta: dict, seq, line: str):
+    if seq is not None:
+        seq, consumed = _step_origin_seq(meta, seq, line)
+        if consumed:
+            return seq
+    if _is_origin_header(line):
+        return []
+    _apply_line(meta, line)
+    return None
+
+
 def parse_map_yaml(yaml_path: str) -> dict:
     """Parse ROS map.yaml including origin[2] yaw, negate, occupied_thresh, and free_thresh."""
     meta = dict(DEFAULT_MAP_META)
     meta["origin"] = list(DEFAULT_MAP_META["origin"])
     if not (yaml_path and os.path.isfile(yaml_path)):
         return meta
+    seq = None
     with open(yaml_path, "r", encoding="utf-8-sig") as fp:
         for line in fp:
-            _apply_line(meta, line)
+            seq = _process_yaml_line(meta, seq, line)
+    _commit_origin_seq(meta, seq)
+    _validate_thresh_pair(meta)
     return meta
 
 
@@ -322,9 +417,27 @@ def _find_image_line_idx(lines: list) -> int:
     return next((i for i, ln in enumerate(lines) if ":" in ln and ln.split(":", 1)[0].strip() == "image"), -1)
 
 
-def _first_doc_line_idx(lines: list) -> int:
+def _directive_kind(ln: str) -> str:
+    s = ln.strip()
+    if not s or s.startswith("#"):
+        return "skip"
+    return "dir" if s.startswith("%") else "body"
+
+
+def _last_directive_idx(lines: list) -> int:
+    last = -1
     for i, ln in enumerate(lines):
-        s = ln.strip()
+        kind = _directive_kind(ln)
+        if kind == "body":
+            break
+        if kind == "dir":
+            last = i
+    return last
+
+
+def _first_doc_line_idx(lines: list, start_idx: int = 0) -> int:
+    for i in range(start_idx, len(lines)):
+        s = lines[i].strip()
         if s and not s.startswith("#"):
             return i
     return -1
@@ -334,9 +447,12 @@ def _replace_image_lines(lines: list, pgm_name: str) -> list:
     idx = _find_image_line_idx(lines)
     if idx >= 0:
         return [*lines[:idx], f"image: {pgm_name}", *lines[idx + 1:]]
-    doc_i = _first_doc_line_idx(lines)
+    dir_i = _last_directive_idx(lines)
+    doc_i = _first_doc_line_idx(lines, dir_i + 1)
     if doc_i >= 0 and lines[doc_i].lstrip().startswith("---"):
         return [*lines[: doc_i + 1], f"image: {pgm_name}", *lines[doc_i + 1 :]]
+    if dir_i >= 0:
+        return [*lines[: dir_i + 1], "---", f"image: {pgm_name}", *lines[dir_i + 1 :]]
     return [f"image: {pgm_name}", *lines]
 
 
@@ -369,6 +485,7 @@ def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
     if abs(float(meta.get("origin_yaw", 0.0))) > 1e-4:
         tri, ox, oy = _rotate_trinary_grid(tri, meta)
     _write_canonical_map(pgm_path, yaml_path, tri, meta, ox, oy)
-    _refresh_normalized_companions(pgm_path)
-    _sync_normalized_to_mirror(pgm_path, yaml_path)
+    if os.path.basename(pgm_path) == "map.pgm":
+        _refresh_normalized_companions(pgm_path)
+        _sync_normalized_to_mirror(pgm_path, yaml_path)
     return True

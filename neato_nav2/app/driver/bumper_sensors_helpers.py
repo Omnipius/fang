@@ -57,15 +57,16 @@ def corner_or_single_dict(lf: bool, rf: bool, ls: bool, rs: bool):
     return None
 
 
-def _rside_y(profile: str, mask: int, d_half_w: float = 0.168) -> float:
-    return -round(d_half_w + 0.052, 3) if (profile == "edge" and mask == 8) else -round(d_half_w + 0.012, 3)
+def _side_y_offset(profile: str, mask: int, d_half_w: float, edge_mask: int, edge_ws: str, wall_sensor: str) -> float:
+    standoff = 0.052 if (profile == "edge" and mask == edge_mask and wall_sensor == edge_ws) else 0.012
+    return round(d_half_w + standoff, 3)
 
 
-def side_bumper_pts(mask: int, profile: str, d_front_x: float = 0.162, d_half_w: float = 0.168) -> list:
-    sx, sy = round(d_front_x * 0.50, 3), round(d_half_w + 0.012, 3)
-    pts = [(sx, sy)] if (mask & 1) else []
+def side_bumper_pts(mask: int, profile: str, d_front_x: float = 0.162, d_half_w: float = 0.168, wall_sensor: str = "right") -> list:
+    sx = round(d_front_x * 0.50, 3)
+    pts = [(sx, _side_y_offset(profile, mask, d_half_w, 1, "left", wall_sensor))] if (mask & 1) else []
     if mask & 8:
-        pts.append((sx, _rside_y(profile, mask, d_half_w)))
+        pts.append((sx, -_side_y_offset(profile, mask, d_half_w, 8, "right", wall_sensor)))
     return pts or [(round(d_front_x + 0.018, 3), 0.0)]
 
 

@@ -99,10 +99,28 @@ def added_mask_present(added, h: int, w: int) -> bool:
     return added is not None and added.shape == (h, w) and bool(added.any())
 
 
+def build_keepout_occ_mask(arr, meta: dict):
+    from map_yaml import _is_standard_trinary, classify_pgm_occ_free
+    if _is_standard_trinary(meta):
+        return arr < 200
+    return classify_pgm_occ_free(arr, meta)[0]
+
+
+def world_to_keepout_rc(x: float, y: float, ox: float, oy: float, oyaw: float, res: float, h: int) -> tuple:
+    dx, dy = float(x) - ox, float(y) - oy
+    if abs(oyaw) > 1e-6:
+        ct, st = math.cos(-oyaw), math.sin(-oyaw)
+        dx, dy = dx * ct - dy * st, dx * st + dy * ct
+    return int(round((h - 1) - dy / res)), int(round(dx / res))
+
+
 def keepout_cell_blocked(arr, row: int, col: int, h: int, w: int) -> bool:
     if not (0 <= row < h and 0 <= col < w):
         return True
-    return int(arr[row, col]) < 200
+    val = arr[row, col]
+    if str(getattr(arr, "dtype", "")) == "bool":
+        return bool(val)
+    return int(val) < 200
 
 
 def _start_trapped(rob_clr: float, goal_clr: float, goal_live_obs: bool) -> bool:

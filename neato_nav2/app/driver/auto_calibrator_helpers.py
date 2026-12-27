@@ -145,12 +145,35 @@ def side_wall_params(ws: str):
     return (-math.pi * 0.5, 84, 95) if ws == "left" else (math.pi * 0.5, 265, 276)
 
 
+def _changed_round_dim(cand: dict, base: dict, k: str):
+    if k not in cand:
+        return None
+    val = float(cand[k])
+    if k in base and abs(val - float(base[k])) <= 1e-5:
+        return None
+    return val
+
+
+def _changed_round_vals(cand: dict, base: dict) -> list:
+    vals = map(lambda k: _changed_round_dim(cand, base, k), ("d_half_w", "d_front_x", "d_rear_r"))
+    return list(filter(lambda v: v is not None, vals))
+
+
 def sync_round_radius(cand: dict, base: dict) -> None:
     if str(cand.get("chassis_shape", base.get("chassis_shape", ""))).strip().lower() != "round":
         return
-    r_vals = [float(cand[k]) for k in ("d_half_w", "d_front_x", "d_rear_r") if k in cand]
+    r_vals = _changed_round_vals(cand, base)
     if r_vals:
         cand["chassis_radius_m"] = round(sum(r_vals) / len(r_vals), 4)
+    elif "chassis_radius_m" in base:
+        cand["chassis_radius_m"] = float(base["chassis_radius_m"])
+
+
+def find_wall_for_lds(ranges: list, lds_bounds: tuple, find_fn):
+    r_lo, r_hi = float(lds_bounds[0]), float(lds_bounds[1])
+    min_d = max(0.32, r_lo + 0.05)
+    max_d = min(1.80, max(min_d + 0.10, r_hi - 0.10))
+    return find_fn(ranges, min_dist_m=min_d, max_dist_m=max_d)
 
 
 def apply_side_ir_if_ready(driver, d_side_m, ir_mm: float, b: dict, cand: dict, r_lo: float, r_hi: float, analyze_fn, fit_fn, pts_fn, log_fn) -> None:

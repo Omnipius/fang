@@ -22,7 +22,7 @@ from driver.auto_calibrator_helpers import (
     copy_spin_fields,
     corner_split_ready,
     driver_ready_for_cal,
-    finite_col,
+    finite_col, find_wall_for_lds,
     flush_run_if_long,
     front_bumper_hit,
     imu_moving,
@@ -395,7 +395,7 @@ class AutoCalibrator:
 
     def _phase2_wall_dims(self, driver, cand: dict) -> dict:
         self._set_state("walls", "Calibrating front, right IR, and rear chassis offsets")
-        wall = find_best_flat_wall(list(getattr(driver, "last_ranges", []) or []))
+        wall = find_wall_for_lds(list(getattr(driver, "last_ranges", []) or []), self._lds_bounds(driver), find_best_flat_wall)
         if wall is None or self._aborted(driver):
             return cand
         cur_yaw = float((getattr(driver, "amcl_pose", None) or [0.0, 0.0, 0.0])[2])

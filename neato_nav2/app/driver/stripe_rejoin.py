@@ -176,8 +176,9 @@ class StripeRejoinMixin:
         return float(dmap[gr, gc]) if (0 <= gr < h and 0 <= gc < w) else 0.18
 
     @classmethod
-    def _edge_end_offset_pt(cls, ctx: dict, d0: float):
-        if d0 < -0.05:
+    def _edge_end_offset_pt(cls, ctx: dict, d0: float, wall_sign: int = -1):
+        s_d0 = -d0 if wall_sign > 0 else d0
+        if s_d0 < -0.05:
             return None
         smap = ctx["smap"]
         dmap, free, h, w = smap["dist_map"], smap["free"], smap["h"], smap["w"]
@@ -189,13 +190,17 @@ class StripeRejoinMixin:
         return None if float(dmap[er, ec]) < (g_dist - 0.02) else (end_x, end_y)
 
     @staticmethod
-    def _edge_arc_rejected(d0: float, rem_s: float, cte: float) -> bool:
-        return d0 < -0.12 or (d0 >= 0.04 and rem_s < 1.10 * cte)
+    def _edge_arc_rejected(d0: float, rem_s: float, cte: float, wall_sign: int = -1) -> bool:
+        s_d0 = -d0 if wall_sign > 0 else d0
+        return s_d0 < -0.12 or (s_d0 >= 0.04 and rem_s < 1.10 * cte)
+
+    def _edge_wall_sign(self) -> int:
+        return self._wall_side_sign() if hasattr(self, "_wall_side_sign") else -1
 
     def _edge_rejoin_arc_pts(self, ctx: dict, d0: float, rem_s: float):
         if ctx["cte"] < 0.04:
             return []
-        if self._edge_arc_rejected(d0, rem_s, ctx["cte"]):
+        if self._edge_arc_rejected(d0, rem_s, ctx["cte"], self._edge_wall_sign()):
             return None
         rejoin_s = min(ctx["seg_len"], ctx["proj_s"] + max(0.24, min(0.38, 3.6 * ctx["cte"])))
         if (ctx["seg_len"] - rejoin_s) <= 0.05 and ctx["cte"] < 0.12:
@@ -207,7 +212,7 @@ class StripeRejoinMixin:
         return [] if arc is None else ([(ctx["rx"], ctx["ry"])] + arc + [(ctx["gx"], ctx["gy"])])
 
     def _edge_end_offset_seg(self, ctx: dict, d0: float) -> list:
-        end_pt = self._edge_end_offset_pt(ctx, d0)
+        end_pt = self._edge_end_offset_pt(ctx, d0, self._edge_wall_sign())
         return [(ctx["rx"], ctx["ry"]), end_pt] if end_pt is not None else []
 
     def _build_edge_rejoin_cand(self, ctx: dict):

@@ -86,9 +86,10 @@ def _d_shape_perimeter_points(d_front_x: float, d_half_w: float, d_rear_r: float
     rear_cx = min(0.0, -(float(d_rear_r) - float(d_half_w)))
     r_fil = _clamped_corner_r(corner_r, d_front_x, d_half_w)
     inset = round(r_fil * (1.0 - math.sqrt(0.5)), 4)
+    y_flat = max(0.0, float(d_half_w) - r_fil)
     pts = [
-        (d_front_x - inset, d_half_w - inset), (d_front_x, 0.5 * d_half_w),
-        (d_front_x, 0.0), (d_front_x, -0.5 * d_half_w), (d_front_x - inset, -(d_half_w - inset)),
+        (d_front_x - inset, d_half_w - inset), (d_front_x, 0.5 * y_flat),
+        (d_front_x, 0.0), (d_front_x, -0.5 * y_flat), (d_front_x - inset, -(d_half_w - inset)),
     ]
     x_top = max(0.0, float(d_front_x) - max(0.02, r_fil))
     for i in range(6):

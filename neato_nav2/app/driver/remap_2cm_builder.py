@@ -448,7 +448,7 @@ class Remap2cmBuilder:
         r0, r1, c0, c1 = self._crop_bounds()
         meta = {
             "width": int(c1 - c0), "height": int(r1 - r0), "resolution": round(self.res, 4),
-            "origin": [round(self.ox + c0 * self.res, 3), round(self.oy + (self.h - r1) * self.res, 3), 0.0],
+            "origin": [round(self.ox + c0 * self.res, 4), round(self.oy + (self.h - r1) * self.res, 4), 0.0],
         }
         self._cached_live_meta = (self.scan_count, meta)
         return meta

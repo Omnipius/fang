@@ -27,7 +27,7 @@ from map_polish import _bfs_4_pts, _dilate_4, _load_json_cached
 
 from web.paths import active_paths as _active_paths, ha_floor_mirror_dir as _ha_floor_mirror_dir
 
-FURNITURE_OUTLINES_JSON = os.path.join(_ha_floor_mirror_dir(), "furniture_outlines.json") if _ha_floor_mirror_dir() else _active_paths()["furniture_outlines_json"]
+FURNITURE_OUTLINES_JSON = _active_paths()["furniture_outlines_json"]
 
 
 def _outline_cache_paths() -> tuple:
@@ -416,23 +416,36 @@ def recognize_legged_furniture(
 
 
 def _default_furniture_outlines_path() -> str:
-    from web.paths import ha_mirror_root_available
-    ok, _base = ha_mirror_root_available()
-    hd = _ha_floor_mirror_dir() if ok else ""
-    return os.path.join(hd, "furniture_outlines.json") if hd else _active_paths()["furniture_outlines_json"]
+    return _active_paths()["furniture_outlines_json"]
 
 
-def save_furniture_outlines(outlines: list, path: str = None) -> None:
-    target = path or _default_furniture_outlines_path()
+def _write_outlines_atomic(target: str, data: list) -> None:
     tmp = f"{target}.tmp.{os.getpid()}.json"
     os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
     try:
         with open(tmp, "w", encoding="utf-8") as fp:
-            json.dump(outlines if isinstance(outlines, list) else [], fp)
+            json.dump(data, fp)
         os.replace(tmp, target)
     except Exception:
         remove_tmp_if_exists(tmp, os)
         raise
+
+
+def _mirror_outlines_if_available(data: list) -> None:
+    from web.paths import ha_mirror_root_available
+    if not ha_mirror_root_available()[0]:
+        return
+    hd = _ha_floor_mirror_dir()
+    if hd and os.path.isdir(hd):
+        _write_outlines_atomic(os.path.join(hd, "furniture_outlines.json"), data)
+
+
+def save_furniture_outlines(outlines: list, path: str = None) -> None:
+    data = outlines if isinstance(outlines, list) else []
+    target = path or _default_furniture_outlines_path()
+    _write_outlines_atomic(target, data)
+    if path is None:
+        _mirror_outlines_if_available(data)
 
 
 def persist_furniture_outlines(outlines: list, dirs) -> None:

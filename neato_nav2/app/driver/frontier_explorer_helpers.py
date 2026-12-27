@@ -7,13 +7,13 @@ import time
 from types import SimpleNamespace
 
 
-def _arc_val_gt(ranges: list, d: int):
+def _arc_val_gt(ranges: list, d: int, lds_min_m: float = 0.16):
     r = float(ranges[d % 360])
-    return r if (math.isfinite(r) and r > 0.14) else None
+    return r if (math.isfinite(r) and r >= float(lds_min_m)) else None
 
 
-def valid_arc_min(ranges: list, lo_deg: int, hi_deg: int) -> float:
-    vals = list(filter(lambda v: v is not None, map(lambda d: _arc_val_gt(ranges, d), range(lo_deg, hi_deg + 1))))
+def valid_arc_min(ranges: list, lo_deg: int, hi_deg: int, lds_min_m: float = 0.16) -> float:
+    vals = list(filter(lambda v: v is not None, map(lambda d: _arc_val_gt(ranges, d, lds_min_m), range(lo_deg, hi_deg + 1))))
     return min(vals) if vals else 0.0
 
 

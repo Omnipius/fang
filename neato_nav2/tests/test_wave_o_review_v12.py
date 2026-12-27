@@ -125,7 +125,7 @@ class TestWaveOHomePortability(unittest.TestCase):
 
     def test_reserved_floor_id_and_checkpoint_mirror_preservation(self):
         with tempfile.TemporaryDirectory() as dd, tempfile.TemporaryDirectory() as mir:
-            with patch.dict(os.environ, {"NEATO_HA_MIRROR_DIR": mir}):
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": dd, "NEATO_HA_MIRROR_DIR": mir}):
                 wp.ensure_floors_migrated(dd)
                 entry = wp.create_floor("Checkpoint", data_dir=dd)
                 self.assertEqual(entry["id"], "checkpoint_floor")
@@ -139,7 +139,7 @@ class TestWaveOHomePortability(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(mir, "map.pgm")))
                 self.assertFalse(os.path.exists(os.path.join(mir, "checkpoint")))
                 self.assertTrue(ZonesManager().path.startswith(dd) or ZonesManager(os.path.join(dd, "z.json")).path.endswith("z.json"))
-                self.assertTrue(_default_furniture_outlines_path().startswith(mir))
+                self.assertTrue(_default_furniture_outlines_path().startswith(dd))
 
     def test_whitespace_ha_entity_env_falls_back(self):
         with patch.dict(os.environ, {"NEATO_HA_FUEL_ENTITY": "   ", "NEATO_HA_CHARGING_ENTITY": "  "}):

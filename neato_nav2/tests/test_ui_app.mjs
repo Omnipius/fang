@@ -1421,3 +1421,100 @@ test('Wave P UI fixes: loadFloors seq/bool guard, reload abort on failed loadFlo
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*select\{min-height:44px\}/);
 });
+
+test('Wave Q UI fixes: drawbar focus capture/restore, non-stealing focus, preview clear, floor commit guard, startup error, fallback select sync, mobile 44px', async () => {
+  let failZoneSave = true;
+  let failMeta = false;
+  let failFloors = false;
+  let failActivate = false;
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/zones/keepout') || url.includes('api/zones/dividers')) {
+      return failZoneSave ? { ok: true, status: 200, json: async () => ({ success: false, message: 'Bad' }) } : { ok: true, status: 200, json: async () => ({ success: true }) };
+    }
+    if (url.includes('api/floors/f2/activate')) {
+      return failActivate ? { ok: true, status: 200, json: async () => ({ success: false, message: 'Busy' }) } : { ok: true, status: 200, json: async () => ({ success: true, active_floor: 'f2' }) };
+    }
+    if (url.includes('api/floors')) {
+      return failFloors ? { ok: false, status: 500, json: async () => ({ error: 'fl down' }) } : { ok: true, status: 200, json: async () => ({ active_floor: 'f1', floors: [{ id: 'f1', name: 'A' }, { id: 'f2', name: 'B' }] }) };
+    }
+    if (url.includes('api/meta')) {
+      return failMeta ? { ok: false, status: 503, json: async () => ({ error: 'meta down' }) } : { ok: true, status: 200, json: async () => ({ width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] }) };
+    }
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    if (url.includes('api/clean_zones')) return { ok: true, status: 200, json: async () => ({ success: true, stats: { waypoint_count: 4 } }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl, doc } = ctx;
+  // 1. finishPoly captures fromDrawbar BEFORE withBusy disables button and restores #draw_save_btn focus on error when focus dropped to body
+  let saveBtnFocused = false;
+  getEl('draw_save_btn').focus = () => { saveBtnFocused = true; };
+  getEl('drawbar').contains = (el) => el === getEl('draw_save_btn');
+  sandbox.setMode('draw_ko');
+  vm.runInContext('polyPts = [[0,0],[1,0],[1,1]];', sandbox);
+  doc.activeElement = getEl('draw_save_btn');
+  await sandbox.finishPoly();
+  assert.equal(saveBtnFocused, false); // still on draw_save_btn, not lost
+  doc.activeElement = doc.body;
+  // simulate focus lost during save
+  const origCallApi = sandbox.callApi;
+  sandbox.callApi = async (u, b, m) => { doc.activeElement = doc.body; return origCallApi(u, b, m); };
+  doc.activeElement = getEl('draw_save_btn');
+  await sandbox.finishPoly();
+  assert.equal(saveBtnFocused, true);
+  // 2. restoreDrawbarFocus never steals focus if user tabbed to an unrelated control during save
+  let modeFocused = false;
+  getEl('m_ko').focus = () => { modeFocused = true; };
+  doc.activeElement = getEl('btn_dock');
+  sandbox.restoreDrawbarFocus('select', 'draw_ko', true);
+  assert.equal(modeFocused, false);
+  doc.activeElement = doc.body;
+  sandbox.restoreDrawbarFocus('select', 'draw_ko', true);
+  assert.equal(modeFocused, true);
+  sandbox.callApi = origCallApi;
+  failZoneSave = false;
+  // 3. applyPolledUiState clears preview_stats when simPath was shown on transition into running
+  vm.runInContext('simPath = [[0,0],[1,1]];', sandbox);
+  getEl('preview_stats').innerText = 'Est. 1m 20s';
+  sandbox.applyPolledUiState({ state: 'running' }, { engaged: true });
+  assert.equal(getEl('preview_stats').innerText, '');
+  // 4. applyCleanDispatchSuccess clears stale preview object
+  vm.runInContext('preview = { segments: [[0,0,"stripe"]] };', sandbox);
+  sandbox.applyCleanDispatchSuccess({ stats: { waypoint_count: 4 } });
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  // 5. applyActivatedFloor leaves lastActiveFloor untouched when loadMeta throws or returns false
+  vm.runInContext('lastActiveFloor = "f1"; activeFloorId = "f1"; floorReloadDirty = false;', sandbox);
+  failMeta = true;
+  await assert.rejects(() => sandbox.applyActivatedFloor('f2', { active_floor: 'f2' }), /meta down/);
+  assert.equal(vm.runInContext('lastActiveFloor', sandbox), 'f1');
+  assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
+  failMeta = false;
+  const origLoadMeta = sandbox.loadMeta;
+  sandbox.loadMeta = async () => false;
+  vm.runInContext('floorReloadDirty = false;', sandbox);
+  await sandbox.applyActivatedFloor('f2', { active_floor: 'f2' });
+  assert.equal(vm.runInContext('lastActiveFloor', sandbox), 'f1');
+  assert.equal(vm.runInContext('floorReloadDirty', sandbox), true);
+  sandbox.loadMeta = origLoadMeta;
+  // 6. ensureStartupLoaded keeps startupLoadError until all 3 (meta, zones, floors) succeed
+  vm.runInContext('metaLoaded = true; zonesLoaded = true; floorsLoaded = false; startupLoadError = "Startup load error: prev";', sandbox);
+  failFloors = true;
+  await sandbox.ensureStartupLoaded();
+  assert.notEqual(vm.runInContext('startupLoadError', sandbox), '');
+  failFloors = false;
+  await sandbox.ensureStartupLoaded();
+  assert.equal(vm.runInContext('startupLoadError', sandbox), '');
+  // 7. switchFloor syncs #floor_select back to activeFloorId when fallback loadFloors fails
+  vm.runInContext('activeFloorId = "f1";', sandbox);
+  getEl('floor_select').value = 'f2';
+  failActivate = true;
+  failFloors = true;
+  await sandbox.switchFloor('f2');
+  assert.equal(getEl('floor_select').value, 'f1');
+  failActivate = false;
+  failFloors = false;
+  // 8. styles.css adds mobile 44px min-height on summary/text/toggle controls
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*input\[type=text\]\{min-height:44px\}/);
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.lchip\.ltoggle\{min-height:44px/);
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.adv-box>summary\{min-height:44px/);
+});

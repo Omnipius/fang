@@ -123,7 +123,12 @@ def get_data_dir() -> str:
 
 def ha_mirror_root_available() -> tuple:
     base = get_ha_mirror_dir()
-    ok = bool(base and (os.path.isdir(base) or os.path.isdir(os.path.dirname(base) or base)))
+    if not base:
+        return False, base
+    if os.path.isdir(base):
+        return True, base
+    parent = os.path.dirname(os.path.normpath(base))
+    ok = bool(parent and os.path.dirname(parent) != parent and os.path.isdir(parent))
     return ok, base
 
 

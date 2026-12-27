@@ -280,7 +280,9 @@ def do_auto_cal_status(mgr) -> dict:
 
 
 async def json_bg(fn, *args):
-    return web.json_response(await run_bg(fn, *args))
+    res = await run_bg(fn, *args)
+    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
+    return web.json_response(res, status=status)
 
 
 async def read_json_dict(request) -> dict:
@@ -291,8 +293,19 @@ async def read_json_dict(request) -> dict:
         return {}
 
 
+def _dock_thread_running() -> bool:
+    from web.routes_control import is_dock_job_running
+    return bool(is_dock_job_running())
+
+
 def calib_busy(mgr, mission) -> bool:
-    return mgr.is_running() or mission.get_status()["state"] in ("running", "recharging")
+    ms_state = (mission.get_status() or {}).get("state")
+    return bool(
+        mgr.is_running()
+        or ms_state in ("running", "recharging", "paused", "stopping")
+        or getattr(mgr, "docking_active", False)
+        or _dock_thread_running()
+    )
 
 
 def set_app_ctx(app, ctx: dict) -> None:

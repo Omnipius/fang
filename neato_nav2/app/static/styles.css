@@ -198,8 +198,11 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
   button{min-height:44px;padding:8px 12px}
   button.sm{min-height:44px;min-width:44px;padding:8px 10px}
   select{min-height:44px}
+  input[type=text]{min-height:44px}
   .inline-opt{min-height:44px}
   .menu-pop>summary{min-height:44px;display:inline-flex;align-items:center;padding:8px 12px}
+  details.sec>summary,.legend-sec>summary,.legend-diag>summary,.adv-box>summary{min-height:44px;display:flex;align-items:center}
+  .lchip.ltoggle{min-height:44px;display:inline-flex;align-items:center}
   .calib-grid{grid-template-columns:1fr}
   .menu-body{left:auto;right:0;max-width:calc(100vw - 24px)}
   .map-wrap{max-height:62vh}

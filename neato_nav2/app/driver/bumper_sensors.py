@@ -11,7 +11,7 @@ import time
 from nav2_msgs.srv import ClearEntireCostmap
 from sensor_msgs.msg import PointCloud2, PointField
 
-from chassis_geom import chassis_point_clearance, chassis_radius_m, normalize_chassis_shape
+from chassis_geom import chassis_point_clearance, chassis_radius_m, normalize_chassis_shape, normalize_wall_sensor
 from driver.bumper_sensors_helpers import (
     apply_conf_penalty, apply_mask_penalty, both_front_dict, build_bumper_pc2_data,
     bump_pose_close, clamped_diff_ratio, confirmed_near_angle,
@@ -86,7 +86,8 @@ class BumperSensorsMixin:
         return self._classify_both_front(ls, rs, lead_bit, eff_diff) if (mask & 2) else self._side_or_other_bumper(mask)
 
     def _side_bumper_local_points(self, mask: int, d_front_x: float = 0.162, d_half_w: float = 0.168) -> list:
-        return side_bumper_pts(mask, self.motion_profile, d_front_x=d_front_x, d_half_w=d_half_w)
+        ws = normalize_wall_sensor(getattr(self, "kinematics", None))
+        return side_bumper_pts(mask, self.motion_profile, d_front_x=d_front_x, d_half_w=d_half_w, wall_sensor=ws)
 
     def _bumper_local_points(self, mask: int, lead_bit: int = None, diff_ms: float = None) -> list:
         """Return robot-frame bumper contact points (lx, ly) for active bitmask."""
@@ -213,7 +214,7 @@ class BumperSensorsMixin:
             deg += 1
         return tight >= 2
 
-    def _front_corner_tight(self, thresh_m: float = 0.260, turn_rad: float = 0.0) -> bool:
+    def _front_corner_tight(self, thresh_m: float = None, turn_rad: float = 0.0) -> bool:
         """True if D-corner swing arc will collide (>=2 rays) during rotation or tight front-corner sector."""
         if normalize_chassis_shape(getattr(self, "kinematics", None)) == "round":
             return False
@@ -224,7 +225,8 @@ class BumperSensorsMixin:
         rear_cx = min(0.0, -(float(self.kinematics.get("d_rear_r", 0.1836)) - d_half_w))
         if abs(float(turn_rad)) > 0.05:
             return self._rotation_arc_hits(ranges, lx_off, ly_off, d_front_x, d_half_w, rear_cx, float(turn_rad), corner_r=corner_r)
-        return self._front_sector_tight_hits(ranges, lx_off, ly_off, d_half_w, thresh_m)
+        eff_thresh = max(0.245, math.hypot(d_front_x, d_half_w) + 0.020) if thresh_m is None else thresh_m
+        return self._front_sector_tight_hits(ranges, lx_off, ly_off, d_half_w, eff_thresh)
 
     def _ray_hits_rotation_arc(self, px: float, py: float, d_front_x: float, d_half_w: float, rear_cx: float, rot_cs: list, corner_r: float = 0.018) -> bool:
         clr0 = self._d_chassis_clr(px, py, d_front_x, d_half_w, rear_cx, corner_r=corner_r)
@@ -296,15 +298,19 @@ class BumperSensorsMixin:
             scores[180] = -1.0
         return scores
 
+    def _turret_front_m(self) -> float:
+        kin = getattr(self, "kinematics", None) or {}
+        return float(kin.get("turret_to_front_m", 0.2454))
+
     def _pick_turn_room_cmd(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
         if not recent_rear and sector_min.get(180, 0.0) > self._rear_escape_min_m(0.27):
             return "D-corner tight before escape rotation -> backing 55mm first", "#MOVE -55 60"
-        if not bumped_front and sector_min.get(0, 0.0) >= 0.32:
+        if not bumped_front and sector_min.get(0, 0.0) >= self._turret_front_m() + 0.075:
             return "D-corner tight before escape rotation -> pulling forward 90mm first", "#MOVE 90 70"
         return None, None
 
     def _make_turn_room(self, sector_min: dict, bumped_front: bool, recent_rear: bool):
-        if not self._front_corner_tight(0.245):
+        if not self._front_corner_tight(None):
             return
         msg, cmd = self._pick_turn_room_cmd(sector_min, bumped_front, recent_rear)
         if cmd is None:
@@ -338,7 +344,7 @@ class BumperSensorsMixin:
     def _execute_escape_direction(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> bool:
         scores = self._score_escape_sectors(sector_min, sector_clear, bumped_front, prefer_back, recent_rear)
         best_sec = max(scores, key=lambda k: scores[k])
-        if sector_min.get(best_sec, 0.0) <= 0.22:
+        if sector_min.get(best_sec, 0.0) <= max(0.18, self._turret_front_m() - 0.025):
             return False
         rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
         move_mm, move_spd = self._escape_drive_params(best_sec, sector_min)

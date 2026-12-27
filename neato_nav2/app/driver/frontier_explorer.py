@@ -47,10 +47,10 @@ def _log(driver, msg: str):
         safe_explore_log(driver, msg)
 
 
-def _arc_min_range(ranges: list, lo_deg: int, hi_deg: int) -> float:
+def _arc_min_range(ranges: list, lo_deg: int, hi_deg: int, lds_min_m: float = 0.16) -> float:
     if not ranges or len(ranges) < 360:
         return 0.0
-    return valid_arc_min(ranges, lo_deg, hi_deg)
+    return valid_arc_min(ranges, lo_deg, hi_deg, lds_min_m=lds_min_m)
 
 
 def _send_explore_teardown_cmds(drv):
@@ -150,7 +150,8 @@ class FrontierExplorer:
         return raw, np.zeros_like(raw, dtype=bool), res, ox, oy
 
     def _safe_backoff(self):
-        rear_min = _arc_min_range(getattr(self.driver, "last_ranges", []), 155, 205)
+        lds_min_m = float(getattr(self.driver, "lds_min_range_m", 0.16))
+        rear_min = _arc_min_range(getattr(self.driver, "last_ranges", []), 155, 205, lds_min_m=lds_min_m)
         if rear_min >= 0.28:
             self.driver.execute_move_primitive(-0.08, 0.08, stop_on_obstacle=False)
 

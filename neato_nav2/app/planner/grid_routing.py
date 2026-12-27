@@ -317,11 +317,11 @@ def _sample_obs_dist_m(obs_dist_m: np.ndarray, res: float, ox: float, oy: float,
 def d_shape_min_clearance_m(
     x: float, y: float, yaw: float, obs_dist_m: np.ndarray, res: float, ox: float, oy: float, h: int, w: int,
     d_front_x: float = NEATO_FRONT_X, d_half_w: float = NEATO_HALF_W, d_rear_r: float = NEATO_REAR_R,
-    chassis_shape: str = "d_shape", chassis_radius_m: float = None,
+    chassis_shape: str = "d_shape", chassis_radius_m: float = None, corner_r: float = 0.018,
 ) -> float:
     """Return minimum static-map clearance (m) over sampled perimeter points of D-shape or round chassis."""
     ca, sa = math.cos(yaw), math.sin(yaw)
-    pts_local = chassis_perimeter_points(d_front_x, d_half_w, d_rear_r, shape=chassis_shape, radius_m=chassis_radius_m)
+    pts_local = chassis_perimeter_points(d_front_x, d_half_w, d_rear_r, shape=chassis_shape, radius_m=chassis_radius_m, corner_r=corner_r)
     return min(_sample_obs_dist_m(obs_dist_m, res, ox, oy, h, w, x + ca * lx - sa * ly, y + sa * lx + ca * ly) for lx, ly in pts_local)
 
 

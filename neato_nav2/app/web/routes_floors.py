@@ -80,10 +80,33 @@ def _refresh_mqtt(mgr) -> None:
         mgr.mqtt_bridge.publish_state()
 
 
+def _status_is_auto_cal(st) -> bool:
+    return isinstance(st, dict) and st.get("busy_maneuver") == "auto_cal"
+
+
+def _mgr_live_status_dict(mgr):
+    if not (hasattr(mgr, "is_running") and mgr.is_running() and hasattr(mgr, "get_live_state")):
+        return None
+    live = mgr.get_live_state()
+    return live.get("status") if isinstance(live, dict) else None
+
+
+def _auto_cal_busy(mgr) -> bool:
+    if _status_is_auto_cal(getattr(mgr, "latest_status", None)):
+        return True
+    return _status_is_auto_cal(_mgr_live_status_dict(mgr))
+
+
 def _dock_or_calib_busy(mgr) -> bool:
     from web.routes_control import is_dock_job_running
     cal_active = getattr(getattr(mgr, "calibrator", None), "active", False) is True
-    return bool(getattr(mgr, "docking_active", False) or getattr(mgr, "calib_active", False) or cal_active or is_dock_job_running())
+    return bool(
+        getattr(mgr, "docking_active", False)
+        or getattr(mgr, "calib_active", False)
+        or cal_active
+        or _auto_cal_busy(mgr)
+        or is_dock_job_running()
+    )
 
 
 def _floor_switch_busy(mgr, mission) -> bool:
@@ -104,28 +127,58 @@ async def _h_list_floors(_request):
     return web.json_response(list_floors())
 
 
-async def _h_create_floor(mgr, request):
-    body = await _read_json(request)
+def _with_floor_lock(fn, *args) -> tuple:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"error": "Another mapping or floor operation is in progress"}, 409
     try:
-        entry = create_floor(body.get("name", ""), body.get("id", ""))
+        return fn(*args)
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+def _create_floor_locked(mgr, name: str, floor_id: str) -> tuple:
+    try:
+        entry = create_floor(name, floor_id)
     except ValueError as exc:
         msg = str(exc)
-        status = 409 if "exists" in msg.lower() else 400
-        return web.json_response({"error": msg}, status=status)
+        return {"error": msg}, (409 if "exists" in msg.lower() else 400)
     _refresh_mqtt(mgr)
-    return web.json_response({"success": True, "floor": entry}, status=201)
+    return {"success": True, "floor": entry}, 201
+
+
+def _rename_floor_locked(mgr, floor_id: str, name: str) -> tuple:
+    try:
+        entry = rename_floor(floor_id, name)
+    except KeyError as exc:
+        return {"error": str(exc)}, 404
+    except ValueError as exc:
+        return {"error": str(exc)}, 400
+    _refresh_mqtt(mgr)
+    return {"success": True, "floor": entry}, 200
+
+
+def _delete_floor_locked(mgr, floor_id: str) -> tuple:
+    try:
+        res = delete_floor(floor_id)
+    except KeyError as exc:
+        return {"error": str(exc)}, 404
+    except ValueError as exc:
+        return {"error": str(exc)}, 409
+    _refresh_mqtt(mgr)
+    return {"success": True, **res}, 200
+
+
+async def _h_create_floor(mgr, request):
+    body = await _read_json(request)
+    res, status = await run_bg(_with_floor_lock, _create_floor_locked, mgr, body.get("name", ""), body.get("id", ""))
+    return web.json_response(res, status=status)
 
 
 async def _h_rename_floor(mgr, request):
     body = await _read_json(request)
-    try:
-        entry = rename_floor(request.match_info["id"], body.get("name", ""))
-    except KeyError as exc:
-        return web.json_response({"error": str(exc)}, status=404)
-    except ValueError as exc:
-        return web.json_response({"error": str(exc)}, status=400)
-    _refresh_mqtt(mgr)
-    return web.json_response({"success": True, "floor": entry})
+    res, status = await run_bg(_with_floor_lock, _rename_floor_locked, mgr, request.match_info["id"], body.get("name", ""))
+    return web.json_response(res, status=status)
 
 
 def _floor_exists(floor_id: str) -> bool:
@@ -179,9 +232,13 @@ def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
         return {"error": f"Floor '{floor_id}' not found"}, 404
     prev_floor, snap = get_active_floor_id(), _snapshot_mgr_floor(mgr, mission)
     _stop_stack_if_running(mgr)
-    res = activate_floor(floor_id)
     try:
+        res = activate_floor(floor_id)
         meta = _reload_mgr_for_floor(mgr, floor_paths(res["active_floor"]), mission=mission, floor_id=res["active_floor"])
+    except KeyError:
+        _rollback_active_floor(prev_floor)
+        _restore_mgr_floor(mgr, snap, mission)
+        return {"error": f"Floor '{floor_id}' not found"}, 404
     except Exception as exc:
         _rollback_active_floor(prev_floor)
         _restore_mgr_floor(mgr, snap, mission)
@@ -191,13 +248,7 @@ def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
 
 def activate_floor_sync(mgr, mission, floor_id: str) -> tuple:
     """Shared floor activation helper used by REST route and MQTT select."""
-    from web.routes_map import _MAPPING_OP_LOCK
-    if not _MAPPING_OP_LOCK.acquire(blocking=False):
-        return {"error": "Another mapping or floor operation is in progress"}, 409
-    try:
-        return _activate_floor_locked(mgr, mission, floor_id)
-    finally:
-        _MAPPING_OP_LOCK.release()
+    return _with_floor_lock(_activate_floor_locked, mgr, mission, floor_id)
 
 
 async def _h_activate_floor(mgr, mission, request):
@@ -206,15 +257,8 @@ async def _h_activate_floor(mgr, mission, request):
 
 
 async def _h_delete_floor(mgr, request):
-    fid = request.match_info["id"]
-    try:
-        res = delete_floor(fid)
-    except KeyError as exc:
-        return web.json_response({"error": str(exc)}, status=404)
-    except ValueError as exc:
-        return web.json_response({"error": str(exc)}, status=409)
-    _refresh_mqtt(mgr)
-    return web.json_response({"success": True, **res})
+    res, status = await run_bg(_with_floor_lock, _delete_floor_locked, mgr, request.match_info["id"])
+    return web.json_response(res, status=status)
 
 
 def register_floor_routes(app, mgr, mission) -> None:

@@ -120,6 +120,8 @@ class FangEsp32Backend(RobotBackend):
     def set_side_brush(self, on: bool) -> tuple[bool, str]:
         if not self.capabilities().get("side_brush"):
             return True, "Side brush not supported by bridge"
+        if on and not getattr(self.driver, "side_brush_enabled", False):
+            return True, "Side brush disabled in config"
         return self._set_esp_tool("side_brush_on", "#SIDE_BRUSH 100" if on else "#SIDE_BRUSH 0", on, "Side brush ON", "Side brush OFF")
 
     def capabilities(self) -> dict:
@@ -209,6 +211,8 @@ class StandardRos2Backend(RobotBackend):
         return True, "Stopped ROS 2 /cmd_vel robot"
 
     def stop_wheels(self) -> bool:
+        from driver.follow_path_helpers import cancel_follow_path_handle
+        cancel_follow_path_handle(self.driver)
         return self._publish_twist(0.0, 0.0)
 
     def send_velocity(self, lin_x: float, ang_z: float) -> bool:

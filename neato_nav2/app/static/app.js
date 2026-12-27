@@ -701,8 +701,7 @@ function resetFloorUiState() {
 async function applyActivatedFloor(floorId, res) {
   resetFloorUiState();
   floorReloadDirty = true;
-  await loadMeta();
-  await refreshZones();
+  if (!(await loadMeta()) || !(await refreshZones())) return;
   lastActiveFloor = String(res.active_floor || floorId);
   activeFloorId = lastActiveFloor;
   floorReloadDirty = false;
@@ -721,6 +720,9 @@ async function reloadActivatedFloor(floorId, res) {
     reportFloorSwitchErr(`Switched to ${floorId}, but reloading map/zones failed: ${e.message || e}. Retrying.`);
   }
 }
+async function rollbackFloorSelect() {
+  if (!(await loadFloors())) syncFloorSelectVal();
+}
 async function switchFloor(floorId) {
   if (!floorId || floorSwitchInFlight) { syncFloorSelectVal(); return; }
   closeMenus();
@@ -728,11 +730,11 @@ async function switchFloor(floorId) {
   setFloorSelectDisabled(true);
   try {
     const res = await apiRequest(`api/floors/${encodeURIComponent(floorId)}/activate`, {});
-    if (res?.success === false) { reportFloorSwitchErr(res.message || 'Floor switch failed.'); await loadFloors(); return; }
+    if (res?.success === false) { reportFloorSwitchErr(res.message || 'Floor switch failed.'); await rollbackFloorSelect(); return; }
     await reloadActivatedFloor(floorId, res);
   } catch (e) {
     reportFloorSwitchErr(`Floor switch failed: ${e.message || e}`);
-    await loadFloors();
+    await rollbackFloorSelect();
   } finally {
     floorSwitchInFlight = false;
     setFloorSelectDisabled(false);
@@ -920,12 +922,12 @@ async function ensureStartupLoaded() {
   try {
     if (!metaLoaded) await loadMeta();
     if (!zonesLoaded) await refreshZones();
-    startupLoadError = '';
   } catch (e) {
     startupLoadError = `Startup load error: ${e.message || e}`;
     setApiBanner(startupLoadError);
   }
   if (!floorsLoaded) await loadFloors();
+  if (startupDataReady()) startupLoadError = '';
 }
 async function commitMergedState(nextSt, ep) {
   if (!mergeMissionPath(nextSt.mission || {})) return nextSt;
@@ -977,7 +979,10 @@ async function syncActiveFloorFromPoll() {
   return null;
 }
 function applyPolledUiState(m, s) {
-  if (m.state === 'running') { manualPreview = false; simPath = null; }
+  if (m.state === 'running') {
+    if (simPath) clearPreviewStats();
+    manualPreview = false; simPath = null;
+  }
   if (shouldAdoptServerPreview(m)) preview = st.preview;
   syncCleanedFromState(m);
   updateTargetPose(pickDisplayPose(s));
@@ -1105,8 +1110,12 @@ function updateDrawbarUI(m) {
   syncDrawButtons();
   if (isDraw || m === 'nav') setFoot(hint);
 }
+function canRestoreDrawbarFocus() {
+  const ae = document.activeElement;
+  return !ae || ae === document.body || !!document.getElementById('drawbar')?.contains?.(ae);
+}
 function restoreDrawbarFocus(m, prevMode, fromDrawbar) {
-  if (m === 'select' && fromDrawbar) {
+  if (m === 'select' && fromDrawbar && canRestoreDrawbarFocus()) {
     document.getElementById(MODE_BTN_IDS[prevMode] || 'm_select')?.focus?.();
   }
 }
@@ -1334,31 +1343,44 @@ async function withZoneOp(key, fn) {
 function isFocusInDrawbar() {
   return !!document.getElementById('drawbar')?.contains?.(document.activeElement);
 }
-async function finishDivider() {
-  if (polyPts.length < 2) { await uiAlert('Need at least 2 points to save a divider.'); return; }
-  const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
-  await withBusy('draw_save_btn', async () => {
-    const r = await callApi('api/zones/dividers', { points: polyPts });
-    if (!r || r.success === false) return;
-    if (drawEpoch === myDrawEp) setMode('select', fromDrawbar);
-    clearPlanOverlays();
-    await refreshZonesSafe();
-  });
+function restoreSaveBtnFocusIfLost(fromDrawbar) {
+  const ae = document.activeElement;
+  if (fromDrawbar && (!ae || ae === document.body)) {
+    document.getElementById('draw_save_btn')?.focus?.();
+  }
 }
-async function saveDrawnZone() {
-  const isBo = mode === 'draw_bo';
-  const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
-  const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
-  const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts });
-  if (!r || r.success === false) return;
+async function saveDrawnDivider(myDrawEp, fromDrawbar) {
+  const r = await callApi('api/zones/dividers', { points: polyPts });
+  if (!r || r.success === false) return false;
   if (drawEpoch === myDrawEp) setMode('select', fromDrawbar);
   clearPlanOverlays();
   await refreshZonesSafe();
+  return true;
+}
+async function finishDivider() {
+  if (polyPts.length < 2) { await uiAlert('Need at least 2 points to save a divider.'); return; }
+  const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
+  let ok = true;
+  await withBusy('draw_save_btn', async () => { ok = await saveDrawnDivider(myDrawEp, fromDrawbar); });
+  if (!ok) restoreSaveBtnFocusIfLost(fromDrawbar);
+}
+async function saveDrawnZone(myDrawEp, fromDrawbar) {
+  const isBo = mode === 'draw_bo';
+  const name = document.getElementById('draw_name').value.trim() || (isBo ? 'Brush-Off' : 'Keep-Out');
+  const r = await callApi(isBo ? 'api/zones/brush_off' : 'api/zones/keepout', { name, enabled: true, polygon: polyPts });
+  if (!r || r.success === false) return false;
+  if (drawEpoch === myDrawEp) setMode('select', fromDrawbar);
+  clearPlanOverlays();
+  await refreshZonesSafe();
+  return true;
 }
 async function finishPoly() {
   if (mode === 'draw_divider') { await finishDivider(); return; }
   if (polyPts.length < 3) { await uiAlert('Need at least 3 points to save a zone.'); return; }
-  await withBusy('draw_save_btn', saveDrawnZone);
+  const myDrawEp = drawEpoch, fromDrawbar = isFocusInDrawbar();
+  let ok = true;
+  await withBusy('draw_save_btn', async () => { ok = await saveDrawnZone(myDrawEp, fromDrawbar); });
+  if (!ok) restoreSaveBtnFocusIfLost(fromDrawbar);
 }
 async function toggleKeepout(id) {
   await withZoneOp(`ko_tog:${id}`, async () => {
@@ -1456,7 +1478,7 @@ async function simClean() {
   });
 }
 function applyCleanDispatchSuccess(res) {
-  manualPreview = false; simPath = null;
+  preview = null; manualPreview = false; simPath = null;
   if (res.stats?.waypoint_count != null) {
     document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
     return;

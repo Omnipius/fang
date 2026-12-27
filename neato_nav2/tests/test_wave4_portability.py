@@ -46,6 +46,7 @@ class _FakeDriver:
         self.vacuum_on = False
         self.brush_on = False
         self.side_brush_on = False
+        self.side_brush_enabled = True
         self.max_linear_vel = 0.25
         self.max_angular_vel = 0.80
         self.lds_min_range_m = 0.16
