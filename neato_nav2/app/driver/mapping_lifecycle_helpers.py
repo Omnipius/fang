@@ -154,8 +154,8 @@ def send_passive_teardown(ctrl) -> None:
 
 def send_auto_teardown(ctrl) -> None:
     ctrl._send_line("#STOP")
-    ctrl._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
     ctrl._handshake_cmd("#AUTO OFF", wait_s=1.5, expect="#ACK AUTO_OFF")
+    ctrl._handshake_cmd("SetLDSRotation Off", wait_s=1.5)
     ctrl._handshake_cmd("TestMode Off", wait_s=1.5)
 
 

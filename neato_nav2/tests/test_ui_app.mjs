@@ -3426,3 +3426,51 @@ test('Auto-calibration status polling/cancel, robot switch floor unlock, tuning 
   sandbox.applyRobotSaveRes({ success: true, active_robot: 'default', robots: [{ id: 'default', name: 'B1' }, { id: 'r3', name: 'B3' }], models: [], tuning_schema: [] }, '', 9);
   assert.equal(vm.runInContext('robotsData.robots.length', sandbox), 2);
 });
+
+test('Calibration modal close unlocks UI, robot mutations guard active robot, cancel poll recovers, and modal focus restores', async () => {
+  const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(html, /id="btn_calib_cancel"[^>]*>Cancel Calibration</);
+
+  let robotsResp = { active_robot: 'default', robots: [{ id: 'default', name: 'B1', tuning: {} }], models: [], tuning_schema: [] };
+  const { sandbox, getEl, doc } = loadAppSandbox(async (url) => {
+    if (url === 'api/robots') return { ok: true, status: 200, json: async () => robotsResp };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+
+  // Closing calibration modal clears activeCalibFlag and unlocks main UI controls
+  getEl('calib_modal').open = true;
+  vm.runInContext('activeCalibFlag = true; autoCalActive = true; st = { nav_state: "standby", status: { engaged: false }, mission: { state: "idle" } };', sandbox);
+  sandbox.closeCalib();
+  assert.equal(vm.runInContext('activeCalibFlag', sandbox), false);
+  assert.equal(vm.runInContext('isCalibOn()', sandbox), false);
+
+  // Driver busy auto_cal state keeps calibration badge and lock active
+  vm.runInContext('st = { nav_state: "nav", status: { engaged: true, busy: "auto_cal" }, mission: { state: "idle" } };', sandbox);
+  assert.equal(sandbox.isCalibOn(), true);
+  assert.deepEqual(Array.from(sandbox.modeHeaderBadge()), ['Calibrating', 'warn']);
+
+  // Stale robot save response for another active robot does not overwrite robotsData
+  vm.runInContext('robotsData = { active_robot: "r2", robots: [{ id: "r2", name: "B2" }], models: [], tuning_schema: [] };', sandbox);
+  sandbox.applyRobotSaveRes({ success: true, active_robot: 'default', robots: [{ id: 'default', name: 'B1' }], models: [], tuning_schema: [] }, 'default', 0);
+  assert.equal(vm.runInContext('robotsData.active_robot', sandbox), 'r2');
+
+  // Transient auto_status poll error recovers to cancelling message when poll resumes
+  vm.runInContext('calibCancelPending = true; calibPollErrShown = true;', sandbox);
+  sandbox.renderAutoCalStatus({ active: true, message: 'Phase 1 spin...' });
+  assert.equal(vm.runInContext('calibPollErrShown', sandbox), false);
+  assert.equal(getEl('calib_status').innerText, 'Cancelling calibration...');
+
+  // fallbackFocusEl respects open tuning and robot modals
+  getEl('tuning_modal').open = true;
+  assert.equal(sandbox.fallbackFocusEl(), getEl('btn_tuning_close'));
+  getEl('tuning_modal').open = false;
+  getEl('robot_modal').open = true;
+  assert.equal(sandbox.fallbackFocusEl(), getEl('rd_cancel'));
+  getEl('robot_modal').open = false;
+
+  // openTuningModal shows toast when no robot profiles load
+  robotsResp = { active_robot: '', robots: [], models: [], tuning_schema: [] };
+  await sandbox.openTuningModal();
+  assert.match(getEl('toast_txt').innerText, /Unable to load robot profiles/i);
+  void doc;
+});

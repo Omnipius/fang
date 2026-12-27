@@ -391,6 +391,7 @@ class EspTransportMixin:
         self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
         self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
         time.sleep(3.0)
+        self._send_geom_config()
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         if "AUTO_ON" not in ack:
             self._engage_handshake_active = False
@@ -408,7 +409,6 @@ class EspTransportMixin:
         self._run_tier2_handshake()
         self._reset_odom_after_tier2()
         self._engage_handshake_active = False
-        self._send_geom_config()
         self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl, saved_side_brush)
 
     def _restore_tier2_vac(self):

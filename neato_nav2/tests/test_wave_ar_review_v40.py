@@ -58,7 +58,8 @@ class TestWaveArLaunchAndFirmware(unittest.TestCase):
         self.assertIn("inline uint8_t raw_clean_motor_mask = 0;", bundle)
         self.assertIn("inline bool peek_nonzero_int(", bundle)
         self.assertIn("inline bool update_raw_clean_motor_mask(", bundle)
-        self.assertIn("if (cap_side_brush || pending_side_brush_disable)", bundle)
+        self.assertIn("inline bool side_brush_needs_disable()", bundle)
+        self.assertIn("if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE))", bundle)
         self.assertIn("pending_side_brush_disable = false;", bundle)
         self.assertIn("if (raw_clean_motor_mask == 0 && no_desired_clean)", bundle)
 

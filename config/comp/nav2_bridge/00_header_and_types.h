@@ -159,6 +159,7 @@ static constexpr uint8_t RAW_CLEAN_VAC = 1;
 static constexpr uint8_t RAW_CLEAN_BRUSH = 2;
 static constexpr uint8_t RAW_CLEAN_SIDE = 4;
 inline uint8_t raw_clean_motor_mask = 0;
+inline uint8_t pending_clean_off_mask = 0;
 inline bool in_uart_rx_chain = false;
 inline void run_auto_scheduler(esphome::uart::UARTComponent *uart);
 inline void run_passive_scheduler(esphome::uart::UARTComponent *uart);

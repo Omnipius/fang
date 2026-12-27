@@ -112,8 +112,23 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  if (pending_side_brush_disable) {
+  if (pending_clean_off_mask & RAW_CLEAN_VAC) {
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;
+    write_uart_line(uart, "SetMotor VacuumOff");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+  if (pending_clean_off_mask & RAW_CLEAN_BRUSH) {
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
+    write_uart_line(uart, "SetMotor BrushDisable");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+  if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE)) {
     pending_side_brush_disable = false;
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
     write_uart_line(uart, "SetMotor SideBrushDisable");
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;
@@ -155,7 +170,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       if (vac_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
         desired_vac_pct = 0;
         vac_rearm_cnt = 0;
-        queue_aux("SetMotor VacuumOff");
+        raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
+        queue_clean_motor_off(RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
         emit_frame("#E VAC_STALLED\x1A");
         return;
       }
@@ -170,7 +186,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       if (brush_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
         desired_brush_rpm = 0;
         brush_rearm_cnt = 0;
-        queue_aux("SetMotor BrushDisable");
+        raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
+        queue_clean_motor_off(RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable");
         emit_frame("#E BRUSH_STALLED\x1A");
         return;
       }
@@ -186,7 +203,8 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       if (side_brush_rearm_cnt >= CLEAN_MOTOR_MAX_REARMS) {
         desired_side_brush_pct = 0;
         side_brush_rearm_cnt = 0;
-        queue_aux("SetMotor SideBrushDisable");
+        raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
+        queue_clean_motor_off(RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
         emit_frame("#E SIDE_BRUSH_STALLED\x1A");
         return;
       }
@@ -199,8 +217,23 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     }
   }
 
-  if (pending_side_brush_disable) {
+  if (pending_clean_off_mask & RAW_CLEAN_VAC) {
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;
+    write_uart_line(uart, "SetMotor VacuumOff");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+  if (pending_clean_off_mask & RAW_CLEAN_BRUSH) {
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
+    write_uart_line(uart, "SetMotor BrushDisable");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+  if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE)) {
     pending_side_brush_disable = false;
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
     write_uart_line(uart, "SetMotor SideBrushDisable");
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;
@@ -333,8 +366,23 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  if (pending_side_brush_disable) {
+  if (pending_clean_off_mask & RAW_CLEAN_VAC) {
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_VAC;
+    write_uart_line(uart, "SetMotor VacuumOff");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+  if (pending_clean_off_mask & RAW_CLEAN_BRUSH) {
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
+    write_uart_line(uart, "SetMotor BrushDisable");
+    wait_state = WAIT_AUX;
+    wait_sent_ms = now_ms;
+    return;
+  }
+  if (pending_side_brush_disable || (pending_clean_off_mask & RAW_CLEAN_SIDE)) {
     pending_side_brush_disable = false;
+    pending_clean_off_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
     write_uart_line(uart, "SetMotor SideBrushDisable");
     wait_state = WAIT_AUX;
     wait_sent_ms = now_ms;

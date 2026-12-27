@@ -185,12 +185,10 @@ def _do_map_restore_raw_impl(mgr) -> dict:
 
 def _patch_targets(include_raw: bool) -> list:
     ap = _active_map_paths()
-    targets = [ap["map_pgm"]]
-    if os.path.exists(ap["map_display_pgm"]):
-        targets.append(ap["map_display_pgm"])
-    if include_raw and os.path.exists(ap["map_raw_pgm"]):
-        targets.append(ap["map_raw_pgm"])
-    return targets
+    cands = [ap["map_pgm"], ap["map_display_pgm"], ap["map_lidar_pgm"]]
+    if include_raw:
+        cands.append(ap["map_raw_pgm"])
+    return [p for p in cands if os.path.exists(p)]
 
 
 def _do_map_patch_cells(mgr, patches: list, include_raw: bool, mission=None) -> dict:
@@ -198,10 +196,15 @@ def _do_map_patch_cells(mgr, patches: list, include_raw: bool, mission=None) -> 
 
 
 def _do_map_patch_cells_impl(mgr, patches: list, include_raw: bool) -> dict:
-    changed = {os.path.basename(p): _apply_patches_to_file(p, patches) for p in _patch_targets(include_raw) if os.path.exists(p)}
+    from web.paths import ha_floor_mirror_dir
+    ap = _active_map_paths()
+    changed = {os.path.basename(p): _apply_patches_to_file(p, patches) for p in _patch_targets(include_raw)}
+    _mirror_restored_layers(ap["maps_dir"], ha_floor_mirror_dir())
     _remove_live_env_files()
-    rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, _active_map_paths()["map_pgm"])
+    rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, ap["map_pgm"])
     mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+    if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
+        mgr.stop_stack()
     return {"success": True, "patched": changed, "room_count": len(rooms)}
 
 

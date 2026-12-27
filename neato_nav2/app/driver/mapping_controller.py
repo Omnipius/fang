@@ -95,10 +95,10 @@ class MappingControllerMixin:
         self._handshake_cmd("SetLDSRotation On", wait_s=2.5)
         self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
         time.sleep(2.5)
+        self._send_geom_config()
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         if "AUTO_ON" not in ack:
             raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
-        self._send_geom_config()
         self.auto_mode = True
         self.engaged = True
         return {"success": True, "mode": "manual", "slam_active": self.is_slam_active(), "message": "Manual mapping started (robot engaged)"}
@@ -143,6 +143,7 @@ class MappingControllerMixin:
         self._handshake_cmd("SetLDSRotation On", wait_s=2.0)
         self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.0)
         time.sleep(1.0)
+        self._send_geom_config()
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         return "AUTO_ON" in ack and not self.rx_stop_ev.is_set()
 
@@ -165,7 +166,6 @@ class MappingControllerMixin:
             tr.mark_wide_search()
 
     def _finalize_manual_reconnect(self) -> bool:
-        self._send_geom_config()
         if hasattr(self, "_push_initial_tf_line"):
             self._push_initial_tf_line()
         self._reset_tracker_for_reconnect()

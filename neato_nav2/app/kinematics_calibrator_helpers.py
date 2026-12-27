@@ -378,7 +378,29 @@ def _bounded_env_float(env_name: str, default: float, lo: float, hi: float) -> f
     return max(lo, min(hi, val)) if math.isfinite(val) else default
 
 
+def _clamp_lds_mm_from_tuning(t: dict):
+    if "lds_min_range_m" not in t and "lds_max_range_m" not in t:
+        return None
+    r_min = max(0.05, min(1.0, float(t.get("lds_min_range_m", 0.14))))
+    r_max = max(max(1.0, r_min + 0.5), min(30.0, float(t.get("lds_max_range_m", 5.0))))
+    return int(round(r_min * 1000.0)), int(round(r_max * 1000.0))
+
+
+def _active_robot_lds_bounds():
+    try:
+        from robot_profiles import get_active_robot
+        from robot_profiles_helpers import has_robots_file
+        if not has_robots_file():
+            return None
+        return _clamp_lds_mm_from_tuning(get_active_robot().get("tuning") or {})
+    except Exception:
+        return None
+
+
 def _env_lds_mm_bounds() -> tuple:
+    active = _active_robot_lds_bounds()
+    if active is not None:
+        return active
     r_min = _bounded_env_float("NEATO_LDS_MIN_RANGE_M", 0.14, 0.05, 1.0)
     r_max = _bounded_env_float("NEATO_LDS_MAX_RANGE_M", 5.0, max(1.0, r_min + 0.5), 30.0)
     return int(round(r_min * 1000.0)), int(round(r_max * 1000.0))

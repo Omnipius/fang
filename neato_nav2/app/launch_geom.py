@@ -164,7 +164,8 @@ def _apply_nav2_overrides(text: str, kin: dict, lds_min_m: float, lds_max_m: flo
     out = _replace_yaml_scalar_lt(out, "raytrace_max_range", f"{rt_max:.2f}", 20.0)
     out = _replace_yaml_scalar_lt(out, "obstacle_max_range", f"{obs_max:.2f}", 20.0)
     half_w = chassis_half_w_m(kin)
-    out = _replace_yaml_scalar(out, "inflation_radius", f"{max(0.10, round(half_w + 0.027, 3)):.3f}")
+    wall_margin = _env_float("NEATO_WALL_CLEARANCE_M", 0.027, lo=0.01, hi=0.12)
+    out = _replace_yaml_scalar(out, "inflation_radius", f"{max(0.10, round(half_w + wall_margin, 3)):.3f}")
     out = _apply_vel_overrides(out)
     return _apply_map_path_overrides(out, map_paths) if map_paths else out
 

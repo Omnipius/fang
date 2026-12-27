@@ -111,7 +111,8 @@ class MotionPrimitivesMixin:
         """Send #MOVE with firmware units (millimeters and mm/s)."""
         dist_mm = int(round(float(dist_m) * 1000.0))
         spd_mms = int(round(max(0.05, float(speed_mps)) * 1000.0))
-        suffix = " 1" if allow_rear_touch else ""
+        proto = int((getattr(self, "bridge_caps", None) or {}).get("proto", 3))
+        suffix = " 1" if (allow_rear_touch and proto >= 3) else ""
         self._send_line(f"#MOVE {dist_mm} {spd_mms}{suffix}")
 
     def _move_reverse_with_ir_falloff(self, d_m: float, spd: float, zero: float) -> dict:

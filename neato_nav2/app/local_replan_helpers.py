@@ -92,3 +92,51 @@ def resolve_roi_clearances(d_half_w: float, wall_clearance_m, edge_clearance_m, 
     ec = (d_half_w + 0.020) if edge_clearance_m is None else max(float(edge_clearance_m), d_half_w + 0.005)
     lc = (d_half_w + 0.025) if leg_clearance_m is None else max(float(leg_clearance_m), d_half_w + 0.005)
     return wc, ec, lc
+
+
+def _safe_mtime(path: str):
+    import os
+    try:
+        return os.path.getmtime(path) if path else None
+    except OSError:
+        return None
+
+
+def _compute_full_split(base_arr, live_arr, disp_arr, res: float) -> tuple:
+    import numpy as np
+    from planner.live_map_prep import _split_solid_and_small_obs
+    static_free = base_arr >= 230
+    live_added = ((base_arr >= 230) | ((base_arr >= 100) & (base_arr < 230))) & (live_arr < 100)
+    live_cleared = ((base_arr < 230) & (live_arr >= 230)) | (live_arr == 255)
+    free = (static_free | live_cleared) & (~live_added)
+    disp_occ = (disp_arr < 100) if (disp_arr is not None and disp_arr.shape == base_arr.shape) else np.zeros_like(free, dtype=bool)
+    return _split_solid_and_small_obs(~free, (static_free & disp_occ) & (~live_cleared), res)
+
+
+def split_solid_small_full_cached(map_pgm: str, live_env_pgm: str, display_pgm: str, base_arr, live_arr, disp_arr, res: float) -> tuple:
+    """Classify solid walls vs small furniture legs on the full map before ROI cropping."""
+    from collections import OrderedDict
+    cache = globals().setdefault("_FULL_SPLIT_CACHE", OrderedDict())
+    key = (map_pgm, live_env_pgm, display_pgm or "", _safe_mtime(map_pgm), _safe_mtime(live_env_pgm), _safe_mtime(display_pgm), round(float(res), 6), base_arr.shape)
+    hit = cache.get(key)
+    if hit is not None:
+        cache.move_to_end(key)
+        return hit
+    pair = _compute_full_split(base_arr, live_arr, disp_arr, res)
+    cache[key] = pair
+    if len(cache) > 4:
+        cache.popitem(last=False)
+    return pair
+
+
+def crop_disp_occ(disp_arr, shape: tuple, r0: int, r1: int, c0: int, c1: int):
+    import numpy as np
+    if disp_arr is not None and disp_arr.shape == shape:
+        return disp_arr[r0:r1, c0:c1] < 100
+    return np.zeros((r1 - r0, c1 - c0), dtype=bool)
+
+
+def resolve_roi_split(pre_split, free, static_free, disp_occ, live_cleared, res: float, fallback_fn) -> tuple:
+    if pre_split is not None:
+        return pre_split
+    return fallback_fn(~free, (static_free & disp_occ) & (~live_cleared), res)

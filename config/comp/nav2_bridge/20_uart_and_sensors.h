@@ -222,21 +222,31 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);
     if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2) {
       if (single_drop && wheel_drop_ctx_backing && !dock_seated_drop) {
-        wheel_drop_settle_tries++;
-        rear_clear_cooldown_ms = now_ms;
-        rear_clear_until_ms = now_ms + 1400;
-        drop_clear_is_fwd = true;
-        last_analog_ms = 0;
-        wheel_drop_streak = 0;
-        wheel_drops = false;
-        ctrl_mode = MODE_IDLE;
-        v_cmd = 0.0f;
-        w_cmd = 0.0f;
-        last_motion_ms = now_ms;
-        motors_active = true;
-        clear_aux();
-        queue_aux("SetMotor LWheelDist 70 RWheelDist 70 Speed 60");
-        emit_frame(wheel_drop_ctx_dock_back ? "#E DOCK_REAR_BUMP\x1A" : "#E REAR_COLLISION\x1A");
+        if (move_allow_rear_touch) {
+          wheel_drop_streak = 0;
+          wheel_drops = false;
+          ctrl_mode = MODE_IDLE;
+          v_cmd = 0.0f;
+          w_cmd = 0.0f;
+          move_allow_rear_touch = false;
+          emit_frame("#E STALLED\x1A");
+        } else {
+          wheel_drop_settle_tries++;
+          rear_clear_cooldown_ms = now_ms;
+          rear_clear_until_ms = now_ms + 1400;
+          drop_clear_is_fwd = true;
+          last_analog_ms = 0;
+          wheel_drop_streak = 0;
+          wheel_drops = false;
+          ctrl_mode = MODE_IDLE;
+          v_cmd = 0.0f;
+          w_cmd = 0.0f;
+          last_motion_ms = now_ms;
+          motors_active = true;
+          clear_aux();
+          queue_aux("SetMotor LWheelDist 70 RWheelDist 70 Speed 60");
+          emit_frame(wheel_drop_ctx_dock_back ? "#E DOCK_REAR_BUMP\x1A" : "#E REAR_COLLISION\x1A");
+        }
       } else if (single_drop && wheel_drop_ctx_rotate) {
         wheel_drop_settle_tries++;
         forward_snag_cooldown_ms = now_ms;
@@ -400,17 +410,7 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
           dock_seat_stage = 0;
           dock_rock_start_ms = 0;
           clear_aux();
-          desired_vac_pct = 0;
-          desired_brush_rpm = 0;
-          desired_side_brush_pct = 0;
-          vac_rearm_cnt = 0;
-          brush_rearm_cnt = 0;
-          side_brush_rearm_cnt = 0;
-          queue_aux("SetMotor VacuumOff");
-          queue_aux("SetMotor BrushDisable");
-          if (cap_side_brush) {
-            queue_aux("SetMotor SideBrushDisable");
-          }
+          disable_clean_motors_queue();
           motors_active = false;
           emit_telemetry();
           emit_frame("#E DOCKED\x1A");
@@ -428,25 +428,28 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 }
 
 inline void disable_clean_motors_queue() {
+  bool need_side = side_brush_needs_disable();
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
   desired_side_brush_pct = 0;
   vac_rearm_cnt = 0;
   brush_rearm_cnt = 0;
   side_brush_rearm_cnt = 0;
-  queue_aux("SetMotor VacuumOff");
-  queue_aux("SetMotor BrushDisable");
-  if (cap_side_brush) {
-    queue_aux("SetMotor SideBrushDisable");
+  raw_clean_motor_mask = 0;
+  pending_side_brush_disable = false;
+  queue_clean_motor_off(RAW_CLEAN_VAC, "Vacuum", "SetMotor VacuumOff");
+  queue_clean_motor_off(RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable");
+  if (need_side) {
+    queue_clean_motor_off(RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");
   }
 }
 
 inline void maybe_stop_clean_motors_on_pwr() {
   if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
-  bool any_vac = (desired_vac_pct > 0);
-  bool any_brush = (desired_brush_rpm > 0);
-  bool any_side = (desired_side_brush_pct > 0);
+  bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
+  bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
+  bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
   if (any_vac || any_brush || any_side) {
     clear_aux();
     disable_clean_motors_queue();

@@ -34,6 +34,10 @@ class FirmwareProtocolSafetyTests(unittest.TestCase):
     def test_bundle_contains_per_motor_mask_lds_queue_rear_touch_and_side_brush_flush(self):
         bundle = (REPO / "config" / "comp" / "nav2_tcp_bridge.h").read_text(encoding="utf-8")
         self.assertIn("inline uint8_t raw_clean_motor_mask = 0;", bundle)
+        self.assertIn("inline uint8_t pending_clean_off_mask = 0;", bundle)
+        self.assertIn("side_brush_needs_disable()", bundle)
+        self.assertIn("queue_clean_motor_off(", bundle)
+        self.assertIn("proto=3", bundle)
         self.assertIn("update_raw_clean_motor_mask(line, raw_clean_motor_mask)", bundle)
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;", bundle)
         self.assertIn("raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;", bundle)
@@ -42,7 +46,8 @@ class FirmwareProtocolSafetyTests(unittest.TestCase):
         self.assertIn('if (auto_mode && line == "SetLDSRotation On")', bundle)
         self.assertIn("move_allow_rear_touch = (touch != 0);", bundle)
         self.assertIn('#E REAR_CLEARANCE_STOP', bundle)
-        self.assertIn("motors_active || wheels_moving || auto_mode || pending_side_brush_disable", bundle)
+        self.assertIn("if (move_allow_rear_touch)", bundle)
+        self.assertIn("motors_active || wheels_moving || auto_mode || pending_side_brush_disable || pending_clean_off_mask != 0", bundle)
 
 
 class HardwareAndReplanSafetyTests(unittest.TestCase):
@@ -60,12 +65,12 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         sent = []
         fp = FrameParserMixin()
         fp.sock, fp.auto_mode, fp.nav_state = object(), True, "idle"
-        fp.bridge_caps = {"proto": 2}
+        fp.bridge_caps = {"proto": 3}
         fp._send_line = sent.append
         fp._rearm_lds_after_freeze()
         self.assertEqual(sent, ["#LDS_ON"])
         sent.clear()
-        fp.bridge_caps = {"proto": 1}
+        fp.bridge_caps = {"proto": 2}
         fp._rearm_lds_after_freeze()
         self.assertEqual(sent, ["SetLDSRotation On"])
 
@@ -73,9 +78,12 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         sent = []
         mp = MotionPrimitivesMixin()
         mp._send_line = sent.append
+        mp.bridge_caps = {"proto": 3}
         mp._send_move_m(-0.30, 0.05, allow_rear_touch=True)
         mp._send_move_m(-0.30, 0.05, allow_rear_touch=False)
-        self.assertEqual(sent, ["#MOVE -300 50 1", "#MOVE -300 50"])
+        mp.bridge_caps = {"proto": 2}
+        mp._send_move_m(-0.30, 0.05, allow_rear_touch=True)
+        self.assertEqual(sent, ["#MOVE -300 50 1", "#MOVE -300 50", "#MOVE -300 50"])
 
         fe = FrameEventsMixin()
         fe.obstacle_ev = threading.Event()
@@ -105,6 +113,9 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
             ("origin: !!seq\n[-1.5, -2.5, 0.25] # comment\n", [-1.5, -2.5, 0.25]),
             ("origin:\n  &orig [-1.0, -2.0, 0.5]\n", [-1.0, -2.0, 0.5]),
             ("origin: !!seq\n[-1.5, # x\n -2.5, # y\n 0.25]\n", [-1.5, -2.5, 0.25]),
+            ("origin:\n  &orig\n  - -1.5\n  - -2.5\n  - 0.25\n", [-1.5, -2.5, 0.25]),
+            ("origin:\n  !!seq\n  [-1.5, -2.5, 0.25]\n", [-1.5, -2.5, 0.25]),
+            ("origin: [!!float -1.5, -2.5, 0.25]\n", [-1.5, -2.5, 0.25]),
             ("origin: !!seq\n[foo, bar]\n", [-4.0, -4.0, 0.0]),
             ("origin: [\n -1.5, foo]\n", [-4.0, -4.0, 0.0]),
         ]
@@ -160,6 +171,43 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertEqual(st["auto_cal"]["message"], "Measuring")
         mgr_idle = SimpleNamespace(is_running=lambda: False)
         self.assertNotIn("auto_cal_active", rr.calibration_status_with_auto(mgr_idle, cal))
+
+    def test_auto_teardown_exits_auto_mode_before_stopping_lds(self):
+        from driver.mapping_lifecycle_helpers import send_auto_teardown
+        seq = []
+        ctrl = SimpleNamespace(_send_line=lambda c: seq.append(c), _handshake_cmd=lambda c, **_k: seq.append(c))
+        send_auto_teardown(ctrl)
+        self.assertEqual(seq, ["#STOP", "#AUTO OFF", "SetLDSRotation Off", "TestMode Off"])
+
+    def test_calibrator_resets_bridge_gen_and_uses_robot_lds_bounds(self):
+        cal = SimpleNamespace(bridge_gen=2, robot_host="old", robot_port=9100, bridge_switch_entity="")
+        rr._apply_cal_target_fields(cal, {"model": "neato_d3_d7", "host": "10.0.0.5", "port": 9100, "bridge_switch_entity": ""})
+        self.assertEqual(cal.bridge_gen, 3)
+        rr._apply_cal_target_fields(cal, {"model": "neato_xv", "host": "10.0.0.6", "port": 9100, "bridge_switch_entity": ""})
+        self.assertEqual(cal.bridge_gen, 2)
+        import kinematics_calibrator_helpers as kch
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"NEATO_DATA_DIR": td}):
+            r = rp.create_robot({"name": "Long", "model": "generic_round", "host": "10.0.0.7"}, data_dir=td)
+            rp.activate_robot(r["id"], data_dir=td, persist_kin=False)
+            rp.update_robot_tuning(r["id"], {"lds_min_range_m": 0.25, "lds_max_range_m": 8.0}, data_dir=td)
+            self.assertEqual(kch._env_lds_mm_bounds(), (250, 8000))
+
+    def test_launch_inflation_radius_honors_wall_clearance_env(self):
+        import launch_geom as lg
+        base_yaml = "global_costmap:\n  inflation_radius: 0.20\n  footprint: \"[]\"\n  laser_min_range: 0.16\n  laser_max_range: 5.0\n"
+        with patch.dict("os.environ", {"NEATO_WALL_CLEARANCE_M": "0.08"}):
+            out = lg._apply_nav2_overrides(base_yaml, {"chassis_shape": "d_shape", "d_half_w": 0.168}, 0.16, 5.0)
+        self.assertIn("inflation_radius: 0.248", out)
+
+    def test_full_map_obstacle_split_preserves_clipped_walls(self):
+        import numpy as np
+        from local_replan_helpers import split_solid_small_full_cached
+        base = np.full((120, 120), 254, dtype=np.uint8)
+        base[0:20, 0:40] = 0
+        live = base.copy()
+        solid_full, small_full = split_solid_small_full_cached("m1", "l1", "", base, live, None, 0.02)
+        self.assertTrue(np.any(solid_full[0:10, 0:10]))
+        self.assertFalse(np.any(small_full[0:10, 0:10]))
 
 
 if __name__ == "__main__":

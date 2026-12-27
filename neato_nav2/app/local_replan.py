@@ -123,12 +123,13 @@ def _load_map_meta(map_pgm: str, live_env_pgm: str, meta: dict):
     return base_arr, live_arr, res, float(meta["origin"][0]), float(meta["origin"][1])
 
 
-def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w, chassis_shape="d_shape"):
+def _build_roi_mask_dict(bsub, lsub, keepout_sub, disp_occ, res, wall_clearance_m, edge_clearance_m, leg_clearance_m, d_half_w, chassis_shape="d_shape", pre_split=None):
+    from local_replan_helpers import resolve_roi_split
     static_free = bsub >= 230
     live_added = ((bsub >= 230) | ((bsub >= 100) & (bsub < 230))) & (lsub < 100)
     live_cleared = ((bsub < 230) & (lsub >= 230)) | (lsub == 255)
     free = (static_free | live_cleared) & (~live_added)
-    solid_obs, small_obs = _split_solid_and_small_obs(~free, (static_free & disp_occ) & (~live_cleared), res)
+    solid_obs, small_obs = resolve_roi_split(pre_split, free, static_free, disp_occ, live_cleared, res, _split_solid_and_small_obs)
     free_solid = (~solid_obs) & (~keepout_sub)
     eff_wall = max(float(wall_clearance_m), float(d_half_w) + 0.010)
     safe_walls = _disk_erosion(free_solid, max(1, int(round(eff_wall / res))))
@@ -181,15 +182,13 @@ def build_local_roi_masks(
         return None
     kin = kin or {}
     from chassis_geom import chassis_half_w_m, normalize_chassis_shape
-    from local_replan_helpers import resolve_roi_clearances
+    from local_replan_helpers import crop_disp_occ, resolve_roi_clearances, split_solid_small_full_cached
     d_half_w = chassis_half_w_m(kin)
     wc, ec, lc = resolve_roi_clearances(d_half_w, wall_clearance_m, edge_clearance_m, leg_clearance_m)
-    masks = _build_roi_mask_dict(
-        base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1],
-        _load_opt_crop(keepout_pgm, (h, w), r0, r1, c0, c1, 230),
-        _load_opt_crop(display_pgm, (h, w), r0, r1, c0, c1, 100),
-        res, wc, ec, lc, d_half_w, normalize_chassis_shape(kin),
-    )
+    disp_arr = load_pgm_gray(display_pgm)
+    s_full, sm_full = split_solid_small_full_cached(map_pgm, live_env_pgm, display_pgm, base_arr, live_arr, disp_arr, res)
+    disp_sub = crop_disp_occ(disp_arr, (h, w), r0, r1, c0, c1)
+    masks = _build_roi_mask_dict(base_arr[r0:r1, c0:c1], live_arr[r0:r1, c0:c1], _load_opt_crop(keepout_pgm, (h, w), r0, r1, c0, c1, 230), disp_sub, res, wc, ec, lc, d_half_w, normalize_chassis_shape(kin), pre_split=(s_full[r0:r1, c0:c1], sm_full[r0:r1, c0:c1]))
     roi_h, roi_w = r1 - r0, c1 - c0
     return {
         "h": roi_h, "w": roi_w, "res": res, "ox": roi_ox, "oy": roi_oy,

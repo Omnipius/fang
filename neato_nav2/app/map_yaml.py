@@ -26,9 +26,8 @@ DEFAULT_MAP_META = {
 
 
 def _parse_float_token(tok: str) -> float:
-    clean = tok.strip()
-    if not clean:
-        raise ValueError("empty list item")
+    clean = _strip_yaml_props(tok).strip()
+    if not clean: raise ValueError("empty list item")
     return float(clean)
 
 
@@ -163,11 +162,11 @@ def _append_seq_item(seq: list, s: str):
 
 def _step_origin_list(meta: dict, seq: list, s: str):
     clean = _strip_yaml_props(_strip_yaml_comment(s)).strip()
+    if not clean: return seq, True
     if not seq and clean.startswith("["):
         from map_yaml_scalars import step_origin_standalone_flow
         return step_origin_standalone_flow(meta, s, _strip_yaml_comment, _strip_yaml_props, _apply_origin_value)
-    if _is_seq_item_line(s):
-        return _append_seq_item(seq, s)
+    if _is_seq_item_line(s): return _append_seq_item(seq, s)
     _commit_origin_seq(meta, seq)
     return None, False
 

@@ -65,7 +65,7 @@ class TestWaveAiFirmwareV32(unittest.TestCase):
         self.assertIn("lds_tap_rpm >= 60.0f && lds_tap_scan_valid_cnt > 0", t20)
         self.assertIn("lds_tap_last_good_scan_ms = now_ms;", t20)
         self.assertIn("bool rear_tight = !lds_fresh || live_rear_tight || bumper_rear_tight_latched;", t20)
-        self.assertIn('queue_aux("SetMotor SideBrushDisable");', t20)
+        self.assertIn('queue_clean_motor_off(RAW_CLEAN_SIDE, "SideBrush", "SetMotor SideBrushDisable");', t20)
         self.assertIn("ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2", t20)
         self.assertNotIn("ctrl_mode != MODE_DOCK_BACK && v_cmd > 0.01f", t20)
         self.assertGreaterEqual(t20.count("dock_seat_stage = 0;"), 4)

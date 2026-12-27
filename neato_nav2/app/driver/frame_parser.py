@@ -218,7 +218,7 @@ class FrameParserMixin(FrameEventsMixin):
 
     def _lds_on_cmd(self) -> str:
         proto = int((getattr(self, "bridge_caps", None) or {}).get("proto", 1))
-        return "#LDS_ON" if proto >= 2 else "SetLDSRotation On"
+        return "#LDS_ON" if proto >= 3 else "SetLDSRotation On"
 
     def _rearm_lds_after_freeze(self):
         if getattr(self, "sock", None) is None or not getattr(self, "auto_mode", False):

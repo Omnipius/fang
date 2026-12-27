@@ -268,6 +268,7 @@ class KinematicsCalibrator:
         buf = bytearray()
         time.sleep(0.25)
         self._drain_socket(sock)
+        self.bridge_gen = int(getattr(self, "default_bridge_gen", 3) or 3)
         self._probe_bridge_gen(sock, buf)
         self._send_cmd(sock, buf, "TestMode On")
         if with_lds:

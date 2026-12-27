@@ -266,12 +266,12 @@ class DriverServicesMixin:
         self._read_charger_kv()
         self._reset_engage_state()
         time.sleep(self._engage_settle_delay())
+        self._send_geom_config()
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         if "AUTO_ON" not in ack:
             raise RuntimeError(f"Failed to enter #AUTO ON: {ack!r}")
         pre_seq = self._reset_post_auto_scan_state()
         self._engage_handshake_active = False
-        self._send_geom_config()
         self._seed_engage_pose(saved_last_amcl)
         self._run_engaged_initial_fix(saved_last_amcl, pre_seq)
 

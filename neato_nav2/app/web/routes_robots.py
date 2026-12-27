@@ -31,6 +31,9 @@ def _apply_cal_target_fields(calibrator, robot: dict, clear_draft: bool = False)
     calibrator.robot_host = robot.get("host", calibrator.robot_host)
     calibrator.robot_port = int(robot.get("port", calibrator.robot_port))
     calibrator.bridge_switch_entity = str(robot.get("bridge_switch_entity") or "").strip()
+    gen = 2 if str(robot.get("model") or "").strip().lower() == "neato_xv" else 3
+    calibrator.bridge_gen = gen
+    calibrator.default_bridge_gen = gen
     if clear_draft:
         _clear_calib_draft(calibrator)
 

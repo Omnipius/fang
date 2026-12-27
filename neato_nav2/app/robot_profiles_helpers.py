@@ -129,6 +129,7 @@ def _tuning_env_map(t: dict) -> dict:
         "NEATO_MAX_LIN": str(t.get("max_linear_vel", 0.20)),
         "NEATO_MAX_ANG": str(t.get("max_angular_vel", 0.75)),
         "NEATO_EDGE_LIN": str(t.get("edge_linear_vel", 0.12)),
+        "NEATO_WALL_CLEARANCE_M": str(t.get("wall_clearance_m", 0.025)),
         "NEATO_STOP_DIST_MM": str(int(t.get("stop_dist_mm", 1))),
         "NEATO_SUCTION_PRESET": str(t.get("suction_preset", "normal")),
         "NEATO_CLIFF_THRESH_MM": str(t.get("cliff_sensor_mm", 80.0)),
