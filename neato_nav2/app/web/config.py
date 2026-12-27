@@ -4,6 +4,8 @@
 
 import json
 import os
+import re
+import time
 
 from PIL import Image
 
@@ -66,13 +68,61 @@ def _bridge_entity_prefix():
     return BRIDGE_SWITCH[len("switch."):-len("_nav2_bridge")]
 
 
+_HA_DEV_ENTITIES_CACHE = {"anchor": "", "ts": 0.0, "entities": []}
+_ENTITY_ID_RE = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
+
+
+def _cache_fresh_for(anchor_entity: str, now: float) -> bool:
+    return (
+        _HA_DEV_ENTITIES_CACHE["anchor"] == anchor_entity
+        and bool(_HA_DEV_ENTITIES_CACHE["entities"])
+        and (now - _HA_DEV_ENTITIES_CACHE["ts"]) < 300.0
+    )
+
+
+def _fetch_device_entities_raw(anchor_entity: str) -> list:
+    tpl = {"template": f"{{{{ device_entities(device_id('{anchor_entity}')) | tojson }}}}"}
+    _st, raw = supervisor_request("POST", "/core/api/template", SUPERVISOR_TOKEN, tpl, timeout=5.0)
+    parsed = json.loads(raw) if raw else []
+    return [str(e) for e in parsed if isinstance(e, str)] if isinstance(parsed, list) else []
+
+
+def _anchor_ready(anchor_entity: str) -> bool:
+    return bool(SUPERVISOR_TOKEN and _ENTITY_ID_RE.match(anchor_entity or ""))
+
+
+def _ha_device_entities(anchor_entity: str) -> list:
+    now = time.monotonic()
+    if _cache_fresh_for(anchor_entity, now):
+        return _HA_DEV_ENTITIES_CACHE["entities"]
+    if not _anchor_ready(anchor_entity):
+        return []
+    try:
+        ents = _fetch_device_entities_raw(anchor_entity)
+    except Exception:
+        return []
+    _HA_DEV_ENTITIES_CACHE.update({"anchor": anchor_entity, "ts": now, "entities": ents})
+    return ents
+
+
+def _is_sibling_match(entity_id: str, pfx: str, sfx: str) -> bool:
+    return entity_id.startswith(pfx) and entity_id.endswith(sfx)
+
+
+def _match_sibling_entity(domain: str, suffix: str) -> str:
+    if not (BRIDGE_SWITCH and SUPERVISOR_TOKEN):
+        return ""
+    pfx, sfx = f"{domain}.", f"_{suffix}"
+    return next((e for e in _ha_device_entities(BRIDGE_SWITCH) if _is_sibling_match(e, pfx, sfx)), "")
+
+
 def _ha_entity_for(domain: str, suffix: str, env_override: str = "") -> str:
-    """Derive a companion HA entity ID from BRIDGE_SWITCH, with optional env override."""
+    """Derive a companion HA entity ID from env override, device sibling, or BRIDGE_SWITCH prefix."""
     override = os.environ.get(env_override, "").strip() if env_override else ""
     if override:
         return override
-    prefix = _bridge_entity_prefix() or "neato_vacuum"
-    return f"{domain}.{prefix}_{suffix}"
+    sib = _match_sibling_entity(domain, suffix)
+    return sib or f"{domain}.{_bridge_entity_prefix() or 'neato_vacuum'}_{suffix}"
 
 
 def _ha_button_for(suffix: str) -> str:

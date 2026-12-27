@@ -39,7 +39,7 @@
         <button id="m_nav" type="button" aria-pressed="false" title="Click anywhere on the floor to send the robot to that spot">Navigate</button>
         <button id="m_ko" type="button" aria-pressed="false" title="Draw a polygon the robot must avoid">+ Keep-Out</button>
         <button id="m_bo" type="button" aria-pressed="false" title="Draw a polygon where the main brush turns off">+ Brush-Off</button>
-        <button id="m_div" type="button" aria-pressed="false" title="Draw a line between walls to split a room">+ Divider</button>
+        <button id="m_div" type="button" aria-pressed="false" title="Draw a polyline between walls to split a room">+ Divider</button>
       </div>
 
       <span class="spacer"></span>
@@ -57,9 +57,6 @@
       <details class="menu-pop" id="menu_robot">
         <summary>Robot</summary>
         <div class="menu-body">
-          <button id="btn_engage" type="button">Engage</button>
-          <button id="btn_undock" type="button">Undock</button>
-          <button id="btn_disengage" type="button">Disengage</button>
           <button id="btn_calib" type="button">Calibrate</button>
           <label class="menu-field">Theme
             <select id="theme_select" aria-label="Color theme">
@@ -90,10 +87,8 @@
 
     <div class="safety-bar" role="region" aria-label="Active mission and safety controls">
       <button id="btn_pause_resume" type="button" title="Pause or resume the active cleaning mission">Pause</button>
-      <button id="btn_stop_clean" class="warn" type="button" title="Cancel the current cleaning mission">Stop Cleaning</button>
+      <button id="btn_stop_clean" class="warn" type="button" title="Stop active cleaning, navigation, and motors">Stop</button>
       <button id="btn_dock" class="primary" type="button" title="Send the robot back to its charging dock">Return to Dock</button>
-      <span class="spacer"></span>
-      <button id="btn_estop" class="danger estop-btn" type="button" title="Immediately stop all motors, vacuum, and brush">E-Stop</button>
     </div>
 
     <div id="onboarding_card" class="onboarding-card" hidden>
@@ -123,32 +118,47 @@
 
     <details class="legend-sec" id="sec_legend">
       <summary>Map Layers &amp; Legend</summary>
-      <div class="legend" aria-label="Map layers and legend">
-      <span class="lchip"><span class="lswatch" style="background:#f8fafc;border:1px solid #64748b"></span>Nav Floor</span>
-      <span class="lchip"><span class="lswatch" style="background:#475569"></span>Nav Wall</span>
-      <span class="lchip"><span class="lswatch" style="background:#ef4444"></span>Keep-Out</span>
-      <span class="lchip"><span class="lswatch ldash" style="background:#facc15"></span>Divider</span>
-      <span class="lchip"><span class="lswatch ldash" style="background:#f59e0b"></span>Brush-Off</span>
-      <span class="lchip"><span class="lswatch ldash" style="background:#f472b6"></span>Active Nav</span>
-      <span class="lchip"><span class="lswatch" style="background:#f43f5e"></span>Robot</span>
-      <span class="lchip"><span class="lswatch" style="background:#10b981;border:1px solid #fde047"></span>Dock</span>
-      <label class="lchip ltoggle"><input type="checkbox" id="layer_legs_cb" checked> <span class="lswatch" style="background:#0ea5e9"></span>Furniture Legs</label>
-      <label class="lchip ltoggle"><input type="checkbox" id="layer_outlines_cb"> <span class="lswatch" style="background:rgba(56,189,248,0.28);border:1px dashed #0284c7"></span>Outlines</label>
-      <label class="lchip ltoggle"><input type="checkbox" id="layer_lidar_cb"> <span class="lswatch" style="background:#1d4ed8"></span>LiDAR</label>
-      <label class="lchip ltoggle"><input type="checkbox" id="layer_ir_both_cb"> <span class="lswatch" style="background:#6d28d9"></span>IR + LiDAR</label>
-      <label class="lchip ltoggle"><input type="checkbox" id="layer_ir_only_cb"> <span class="lswatch" style="background:#db2777"></span>IR Only</label>
-      <label class="lchip ltoggle"><input type="checkbox" id="layer_glass_cb"> <span class="lswatch" style="background:#14b8a6"></span>Glass</label>
-      <label class="lchip ltoggle"><input type="checkbox" id="layer_low_cb"> <span class="lswatch" style="background:#ea580c"></span>Low / Bump</label>
-      <label class="lchip ltoggle"><input type="checkbox" id="layer_recessed_cb"> <span class="lswatch" style="background:#ca8a04"></span>Recessed</label>
-      <span class="lchip"><span class="lswatch" style="background:#dc2626"></span>Live Obstacle</span>
-      <span class="lchip"><span class="lswatch" style="background:#38bdf8"></span>Live Scan</span>
-      <span class="lchip"><span class="lswatch" style="background:#f59e0b"></span>To-Go Edge</span>
-      <span class="lchip"><span class="lswatch ldash" style="background:#a855f7"></span>Reverse / Backup</span>
-      <span class="lchip"><span class="lswatch" style="background:#22d3ee"></span>To-Go Sweep</span>
-      <span class="lchip"><span class="lswatch" style="background:#64748b"></span>Transit</span>
-      <span class="lchip"><span class="lswatch ldash" style="background:#fb923c"></span>Simulated Path</span>
-      <span class="lchip"><span class="lswatch" style="background:#4ade80"></span>Actual Path</span>
-      <span class="lchip"><span class="lswatch" style="background:rgba(34,197,94,0.65);height:10px"></span>Cleaned Area</span>
+      <div class="legend-groups" aria-label="Map layers and legend">
+        <div class="legend-group">
+          <span class="legend-title">Layers</span>
+          <div class="legend">
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_legs_cb" checked> <span class="lswatch lswatch-dot" style="background:#0ea5e9"></span>Furniture Legs</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_outlines_cb" checked> <span class="lswatch lswatch-box" style="background:rgba(56,189,248,0.22);border:1px dashed #0284c7"></span>Outlines</label>
+          </div>
+        </div>
+        <div class="legend-group">
+          <span class="legend-title">Map &amp; Zones</span>
+          <div class="legend">
+            <span class="lchip"><span class="lswatch lswatch-dot" style="background:#f43f5e"></span>Robot</span>
+            <span class="lchip"><span class="lswatch lswatch-box" style="background:#10b981;border:1px solid #fde047"></span>Dock</span>
+            <span class="lchip"><span class="lswatch" style="background:#ef4444"></span>Keep-Out</span>
+            <span class="lchip"><span class="lswatch ldash" style="background:#f59e0b"></span>Brush-Off</span>
+            <span class="lchip"><span class="lswatch ldash" style="background:#facc15"></span>Divider</span>
+            <span class="lchip"><span class="lswatch lswatch-split"></span>Floor / Wall</span>
+          </div>
+        </div>
+        <div class="legend-group">
+          <span class="legend-title">Paths</span>
+          <div class="legend">
+            <span class="lchip"><span class="lswatch" style="background:#06b6d4"></span>Planned</span>
+            <span class="lchip"><span class="lswatch ldash" style="background:#64748b"></span>Transit / Backup</span>
+            <span class="lchip"><span class="lswatch ldash" style="background:#a855f7"></span>Active / Sim</span>
+            <span class="lchip"><span class="lswatch" style="background:#22c55e"></span>Cleaned</span>
+          </div>
+        </div>
+        <details class="legend-diag" id="sec_diag_layers">
+          <summary>Sensor Diagnostics</summary>
+          <div class="legend">
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_lidar_cb"> <span class="lswatch" style="background:#1d4ed8"></span>LiDAR</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_ir_both_cb"> <span class="lswatch" style="background:#6d28d9"></span>IR + LiDAR</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_ir_only_cb"> <span class="lswatch" style="background:#db2777"></span>IR Only</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_glass_cb"> <span class="lswatch" style="background:#14b8a6"></span>Glass</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_low_cb"> <span class="lswatch" style="background:#ea580c"></span>Low / Bump</label>
+            <label class="lchip ltoggle"><input type="checkbox" id="layer_recessed_cb"> <span class="lswatch" style="background:#ca8a04"></span>Recessed</label>
+            <span class="lchip"><span class="lswatch" style="background:#38bdf8"></span>Live Scan</span>
+            <span class="lchip"><span class="lswatch" style="background:#dc2626"></span>Live Obstacle</span>
+          </div>
+        </details>
       </div>
     </details>
     <div class="sub" id="foot" aria-live="polite">Click the map to select zones, draw keep-out areas, or set a navigation goal.</div>
@@ -157,14 +167,12 @@
   <aside class="card side-card" aria-label="Mission and zone management">
     <div id="mission_box" class="mission-box" aria-live="polite">
       <strong>Mission:</strong> <span id="mission_txt">Idle</span>
-      <div class="sub" id="motion_txt"></div>
     </div>
 
     <details open class="sec" id="sec_rooms">
       <summary><span>Rooms (<span id="rooms_cnt">0</span>)</span></summary>
-      <div class="item row-top">
-        <label><input type="checkbox" id="rooms_select_all"><strong>Select / Deselect All</strong></label>
-        <button id="btn_reset_rooms" class="sm" type="button">Merge All</button>
+      <div class="list-header">
+        <label class="inline-opt"><input type="checkbox" id="rooms_select_all"><span>Select All</span></label>
       </div>
       <div class="list" id="rooms_list"></div>
       <div class="sub opt-row">
@@ -192,6 +200,17 @@
     <details open class="sec" id="sec_bo">
       <summary><span>Brush-Off Zones (<span id="bo_cnt">0</span>)</span><span class="badge badge-xs">Vac ON</span></summary>
       <div class="list" id="bo_list"></div>
+    </details>
+
+    <details class="sec" id="sec_diag">
+      <summary><span>Diagnostics</span><span id="diag_ver" class="badge badge-xs">v--</span></summary>
+      <div class="diag-badges" id="diag_badges"></div>
+      <div class="sub" id="motion_txt"></div>
+      <div class="toolbar compact">
+        <button id="btn_engage" class="sm" type="button" title="Wake Nav2 and connect to the robot in Test Mode for live scan diagnostics">Connect Bridge</button>
+        <button id="btn_undock" class="sm" type="button" title="Drive straight off the charging dock">Undock</button>
+        <button id="btn_disengage" class="sm" type="button" title="Release Test Mode and return Nav2 to low-CPU standby">Sleep Bridge</button>
+      </div>
     </details>
   </aside>
 </main>

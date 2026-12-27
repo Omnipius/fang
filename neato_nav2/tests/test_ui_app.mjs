@@ -155,13 +155,11 @@ test('startClean(false) blocks empty selection and safety actions hit correct en
   assert.equal(fetches.length, 0);
   assert.match(getEl('foot').innerText, /Select at least one room/i);
 
-  await sandbox.eStop();
   await sandbox.returnToDock();
   await sandbox.stopClean();
   await sandbox.pauseOrResumeClean();
   vm.runInContext(`st = { mission: { state: 'paused' } };`, sandbox);
   await sandbox.pauseOrResumeClean();
-  assert.ok(fetches.some((f) => f.url === 'api/estop'));
   assert.ok(fetches.some((f) => f.url === 'api/dock'));
   assert.ok(fetches.some((f) => f.url === 'api/stop'));
   assert.ok(fetches.some((f) => f.url === 'api/pause'));
@@ -191,6 +189,8 @@ test('wrapAngle normalizes angles into [-pi, pi]', () => {
 
 test('map layers persist in localStorage and toggle independently', () => {
   const { sandbox, getEl, createdImages, storageMap } = loadAppSandbox();
+  sandbox.loadLayerPrefs();
+  assert.equal(getEl('layer_outlines_cb').checked, true, 'outlines should default ON with empty storage');
   assert.equal(
     sandbox.buildMapUrl(),
     'api/map.png?legs=1&lidar=0&ir_both=0&ir_only=0&glass=0&low=0&recessed=0',
@@ -202,15 +202,20 @@ test('map layers persist in localStorage and toggle independently', () => {
   getEl('layer_glass_cb').checked = false;
   getEl('layer_low_cb').checked = true;
   getEl('layer_recessed_cb').checked = false;
-  getEl('layer_outlines_cb').checked = true;
+  getEl('layer_outlines_cb').checked = false;
   sandbox.toggleMapLayers();
   const lastSrc = createdImages[createdImages.length - 1].src;
   assert.match(lastSrc, /^api\/map\.png\?legs=1&lidar=1&ir_both=0&ir_only=1&glass=0&low=1&recessed=0&t=\d+$/);
-  assert.ok(storageMap.has('neato_nav2_layers_v1'));
+  assert.ok(storageMap.has('neato_nav2_layers_v2'));
   getEl('layer_lidar_cb').checked = false;
-  getEl('layer_outlines_cb').checked = false;
+  getEl('layer_outlines_cb').checked = true;
   sandbox.loadLayerPrefs();
   assert.equal(getEl('layer_lidar_cb').checked, true);
+  assert.equal(getEl('layer_outlines_cb').checked, false);
+  getEl('layer_outlines_cb').checked = true;
+  sandbox.toggleMapLayers();
+  getEl('layer_outlines_cb').checked = false;
+  sandbox.loadLayerPrefs();
   assert.equal(getEl('layer_outlines_cb').checked, true);
 });
 
@@ -221,6 +226,23 @@ test('index.html has zero inline event handlers and matches layer checkboxes & s
   assert.match(html, /<dialog id="calib_modal"/);
   assert.match(html, /<dialog id="ui_dialog"/);
   assert.equal(/<summary>[^<]*<button/.test(html), false, 'Button must not be nested inside <summary>');
+  assert.match(html, /id="layer_outlines_cb"[^>]*\bchecked\b/, 'layer_outlines_cb must be checked by default');
+  assert.doesNotMatch(html, /btn_reset_rooms/, 'Merge All button must be removed');
+  assert.doesNotMatch(html, /Merge All/, 'Merge All label must be removed');
+  assert.match(html, /<div class="list-header">\s*<label[^>]*><input type="checkbox" id="rooms_select_all"/);
+  assert.match(html, /<details class="legend-diag" id="sec_diag_layers">/);
+  assert.match(html, /<details class="sec" id="sec_diag">/);
+  assert.doesNotMatch(html, /btn_estop/, 'Giant E-Stop button must be removed');
+  assert.doesNotMatch(html, /E-Stop/, 'E-Stop label must be removed');
+  const menuRobot = html.slice(html.indexOf('id="menu_robot"'), html.indexOf('class="zoom-group"'));
+  assert.doesNotMatch(menuRobot, /btn_engage|btn_undock|btn_disengage/);
+  const diagSec = html.slice(html.indexOf('id="sec_diag"'));
+  assert.match(diagSec, /id="diag_badges"/);
+  assert.match(diagSec, /id="motion_txt"/);
+  assert.match(diagSec, /id="btn_engage"/);
+  assert.match(diagSec, /id="btn_undock"/);
+  assert.match(diagSec, /id="btn_disengage"/);
+  const diagPart = html.slice(html.indexOf('id="sec_diag_layers"'));
   const expected = [
     ['layer_legs_cb', true, '#0ea5e9'],
     ['layer_lidar_cb', false, '#1d4ed8'],
@@ -231,8 +253,9 @@ test('index.html has zero inline event handlers and matches layer checkboxes & s
     ['layer_recessed_cb', false, '#ca8a04'],
   ];
   for (const [id, isChecked, hex] of expected) {
-    const re = new RegExp(`id="${id}"([^>]*)>[^<]*<span class="lswatch" style="background:${hex}"`);
-    const m = html.match(re);
+    const scope = id === 'layer_legs_cb' ? html : diagPart;
+    const re = new RegExp(`id="${id}"([^>]*)>[^<]*<span class="lswatch[^"]*" style="background:${hex}"`);
+    const m = scope.match(re);
     assert.ok(m, `Missing or mismatched checkbox/swatch for ${id} (${hex})`);
     assert.equal(/\bchecked\b/.test(m[1]), isChecked, `Unexpected default checked state for ${id}`);
   }
@@ -241,7 +264,7 @@ test('index.html has zero inline event handlers and matches layer checkboxes & s
 test('drawDockMarker renders dock footprint and index.html includes Dock legend', () => {
   const htmlPath = path.resolve(path.dirname(appJsPath), 'index.html');
   const html = fs.readFileSync(htmlPath, 'utf8');
-  assert.match(html, /class="lswatch" style="background:#10b981;border:1px solid #fde047"><\/span>Dock/);
+  assert.match(html, /class="lswatch lswatch-box" style="background:#10b981;border:1px solid #fde047"><\/span>Dock/);
 
   const { sandbox } = loadAppSandbox();
   const labels = [];
@@ -469,7 +492,6 @@ test('zone CRUD, dialog confirm/prompt, mapping confirm, and calibration cancel 
   await sandbox.delBrushOff('b1');
   await sandbox.renameRoom('r1', 'LR');
   await sandbox.delDivider('d1');
-  await sandbox.resetRooms();
   await sandbox.previewClean();
   await sandbox.simClean();
   assert.match(getEl('preview_stats').innerText, /Est\. 1m 35s/);
@@ -514,13 +536,22 @@ test('renderStatus badges, error details, and draw() overlays render all branche
     draw();
   `, sandbox);
   const badgeTexts = getEl('badges').children.map((el) => el.textContent);
-  assert.ok(badgeTexts.includes('Battery: 80% (raw 90%) (Docked)'));
-  assert.ok(badgeTexts.includes('LDS: 300 (5Hz uart)'));
+  assert.equal(badgeTexts.length, 2);
+  assert.ok(badgeTexts.includes('Fault'));
+  assert.ok(badgeTexts.includes('Battery: 80% (Docked)'));
+  assert.equal(getEl('diag_ver').textContent, 'v0.0.1-alpha.178');
+  const diagTexts = getEl('diag_badges').children.map((el) => el.textContent);
+  assert.ok(diagTexts.includes('Engaged: true'));
+  assert.ok(diagTexts.includes('Raw Fuel: 90%'));
+  assert.ok(diagTexts.includes('Vac/Brush: 8000/1200 RPM'));
+  assert.ok(diagTexts.includes('LDS: 300 (5Hz uart)'));
   assert.match(getEl('motion_txt').innerText, /Motion: A/);
   assert.match(getEl('err_txt').innerText, /\[E_STUCK\] Stuck/);
   assert.match(getEl('err_hint').innerText, /Keep-Out/i);
   assert.equal(getEl('ko_sync').innerText, 'Syncing');
-  assert.equal(sandbox.segStrokeColor('edge_rev'), '#a855f7');
+  assert.equal(sandbox.segStrokeColor('edge'), '#06b6d4');
+  assert.equal(sandbox.segStrokeColor('stripe'), '#06b6d4');
+  assert.equal(sandbox.segStrokeColor('edge_rev'), '#64748b');
   assert.equal(sandbox.segStrokeColor('transit_stripe'), '#64748b');
 });
 
@@ -747,9 +778,152 @@ test('Wave H UI fixes: right-click/blur pointer reset, calib draft button, divid
   vm.runInContext(`st = { last_known_fuel_pct: null, last_known_ext_pwr: 0 };`, sandbox);
   assert.equal(sandbox.formatBatteryBadge({ engaged: true, fuel_valid: false, fuel_pct: 0 }), 'Battery: --');
 
+  // live standby battery & charging state display without "Last"
+  vm.runInContext(`st = { standby_fuel_live: true, last_known_fuel_pct: 100, last_known_ext_pwr: 1, last_known_charging: 1, last_known_raw_fuel_pct: 100 };`, sandbox);
+  assert.equal(sandbox.formatBatteryBadge({ engaged: false, fuel_valid: false }), 'Battery: 100% (Charging)');
+
+  // updateTargetPose([0, 0, 0]) never overwrites known non-origin animPose when disengaged
+  vm.runInContext(`st = { status: { engaged: false } }; animPose = [2.4, 3.1, 0.5]; updateTargetPose([0, 0, 0]);`, sandbox);
+  assert.deepEqual(Array.from(vm.runInContext('animPose', sandbox)), [2.4, 3.1, 0.5]);
+
   // resetFloorUiState clears stale floor overlays
   vm.runInContext(`accumulatedPath = [[1,1]]; selectedRooms.add('r1'); preview = { waypoints: [1] }; resetFloorUiState();`, sandbox);
   assert.equal(vm.runInContext('accumulatedPath.length', sandbox), 0);
   assert.equal(vm.runInContext('selectedRooms.size', sandbox), 0);
   assert.equal(vm.runInContext('preview', sandbox), null);
+  assert.equal(vm.runInContext('animPose', sandbox), null);
+});
+
+test('polyline divider drawbar, explicit save, failure preservation, and longest-segment label', async () => {
+  let failSave = true;
+  const posted = [];
+  const { sandbox, getEl } = loadAppSandbox(async (url, opt) => {
+    if (url === 'api/zones/dividers') {
+      posted.push(JSON.parse(opt.body));
+      if (failSave) return { ok: true, status: 200, json: async () => ({ success: false, message: 'Bad divider' }) };
+      return { ok: true, status: 200, json: async () => ({ success: true, divider: { id: 'd1' } }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        cleaning_zones: [
+          { id: 'r1', name: 'Kitchen', polygon: [[0, 0], [2, 0], [2, 4], [0, 4]] },
+          { id: 'r2', name: 'Dining', polygon: [[2, 0], [4, 0], [4, 4], [2, 4]] },
+        ],
+        room_dividers: [], keepout_zones: [], brush_off_zones: [],
+      }),
+    };
+  });
+  sandbox.setMode('draw_divider');
+  assert.equal(getEl('draw_save_btn').style.display, '');
+  assert.equal(getEl('draw_save_btn').innerText, 'Save Divider');
+  assert.equal(getEl('draw_save_btn').disabled, true);
+  assert.match(getEl('draw_hint').innerText, /2\+ points/i);
+
+  sandbox.handleDividerClick(1.0, 1.0);
+  assert.equal(getEl('draw_save_btn').disabled, true);
+  sandbox.handleDividerClick(2.0, 1.0);
+  assert.equal(getEl('draw_save_btn').disabled, false);
+  assert.equal(posted.length, 0, '2nd click must not auto-submit polyline divider');
+  sandbox.handleDividerClick(2.0, 3.0);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 3);
+
+  // Failed save keeps draft points intact
+  await sandbox.finishPoly();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].points.length, 3);
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 3);
+  assert.equal(vm.runInContext('mode', sandbox), 'draw_divider');
+
+  // Successful save via Enter clears draft and exits draw mode
+  failSave = false;
+  sandbox.handleKeydown({ key: 'Enter', target: { tagName: 'BODY' }, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(posted.length, 2);
+  assert.equal(vm.runInContext('mode', sandbox), 'select');
+  assert.equal(vm.runInContext('polyPts.length', sandbox), 0);
+
+  // dividerLabel picks the longest segment of a polyline
+  vm.runInContext(`zones = { cleaning_zones: [
+    { id: 'r1', name: 'Kitchen', polygon: [[0,0],[2,0],[2,4],[0,4]] },
+    { id: 'r2', name: 'Dining', polygon: [[2,0],[4,0],[4,4],[2,4]] },
+    { id: 'r3', name: 'Foyer', polygon: [[0,4],[4,4],[4,6],[0,6]] },
+  ], room_dividers: [], keepout_zones: [], brush_off_zones: [] };`, sandbox);
+  const lbl = sandbox.dividerLabel({ points: [[1.9, 4.0], [2.0, 4.0], [2.0, 0.0]] }, 0);
+  assert.equal(lbl, 'Dining \u2194 Kitchen');
+});
+
+test('bidirectional divider/zone highlight, room .selected, Escape/prune/reset clearing', async () => {
+  const { sandbox, getEl } = loadAppSandbox(async (url) => ({
+    ok: true,
+    status: 200,
+    json: async () => (url === 'api/zones'
+      ? { cleaning_zones: [{ id: 'r1', name: 'LR', polygon: [[0, 0], [4, 0], [4, 4], [0, 4]] }], room_dividers: [], keepout_zones: [], brush_off_zones: [] }
+      : { status: {}, mission: {} }),
+  }));
+  vm.runInContext(`
+    meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] };
+    S = 4; cv.width = 400; cv.height = 400;
+    zones = {
+      cleaning_zones: [{ id: 'r1', name: 'LR', color: '#38bdf8', polygon: [[0,0],[4,0],[4,4],[0,4]] }],
+      room_dividers: [{ id: 'd1', points: [[2,0],[2,2],[3,2]] }],
+      keepout_zones: [{ id: 'k1', name: 'Rug', enabled: true, polygon: [[0.5,0.5],[1.5,0.5],[1.5,1.5],[0.5,1.5]] }],
+      brush_off_zones: [{ id: 'b1', name: 'Tassel', enabled: true, polygon: [[2.5,2.5],[3.5,2.5],[3.5,3.5],[2.5,3.5]] }],
+    };
+    renderLists();
+  `, sandbox);
+
+  // Clicking divider row highlights it & sets aria-pressed=true; clicking child button ignores toggle
+  const divRow = getEl('div_list').children[0];
+  assert.equal(divRow.getAttribute('aria-pressed'), 'false');
+  divRow.onclick({ target: { tagName: 'BUTTON' } });
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+  divRow.onclick({ target: { tagName: 'SPAN' } });
+  assert.equal(getEl('div_list').children[0].className, 'item selectable highlighted');
+  assert.equal(getEl('div_list').children[0].getAttribute('aria-pressed'), 'true');
+  // Calling draw renders highlighted divider halo & white core
+  const lw = [];
+  sandbox.__lw = lw;
+  vm.runInContext(`
+    Object.defineProperty(ctx, 'lineWidth', { set(v) { globalThis.__lw.push(v); }, get() { return 1; } });
+    drawOneDivider(zones.room_dividers[0]);
+  `, sandbox);
+  assert.ok(lw.includes(8) && lw.includes(3.5));
+
+  // Enter/Space toggles highlight on KO row
+  getEl('ko_list').children[0].onkeydown({ key: ' ', target: { tagName: 'DIV' }, preventDefault() {} });
+  assert.equal(getEl('ko_list').children[0].className, 'item selectable highlighted');
+
+  // Canvas hit priority: divider -> KO -> BO -> room (clears highlight & marks .selected) -> empty background
+  sandbox.handleSelectRoomClick(2.02, 1.0);
+  assert.equal(vm.runInContext('highlightedItem.kind + ":" + highlightedItem.id', sandbox), 'divider:d1');
+  sandbox.handleSelectRoomClick(1.0, 1.0);
+  assert.equal(vm.runInContext('highlightedItem.kind + ":" + highlightedItem.id', sandbox), 'keepout:k1');
+  sandbox.handleSelectRoomClick(3.0, 3.0);
+  assert.equal(vm.runInContext('highlightedItem.kind + ":" + highlightedItem.id', sandbox), 'brush_off:b1');
+  sandbox.handleSelectRoomClick(0.2, 3.5);
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+  assert.equal(getEl('rooms_list').children[0].className, 'item selected');
+
+  // Escape in select mode clears highlight
+  sandbox.toggleHighlight('keepout', 'k1');
+  sandbox.handleKeydown({ key: 'Escape', target: { tagName: 'BODY' } });
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+
+  // resetFloorUiState clears highlight
+  sandbox.toggleHighlight('brush_off', 'b1');
+  sandbox.resetFloorUiState();
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+
+  // refreshZones prunes deleted highlighted item
+  sandbox.toggleHighlight('divider', 'd1');
+  await sandbox.refreshZones();
+  assert.equal(vm.runInContext('highlightedItem', sandbox), null);
+
+  // CSS rules for selected/highlighted/selectable rows exist
+  const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(css, /\.item\.selected\{/);
+  assert.match(css, /\.item\.highlighted\{/);
+  assert.match(css, /\.item\.selectable\{/);
 });

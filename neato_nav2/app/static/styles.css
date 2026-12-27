@@ -78,6 +78,8 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:Inter,"Segoe UI
 .top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
 h2{margin:0;font-size:18px}
 .badges{display:flex;gap:6px;flex-wrap:wrap;font-size:12px}
+.diag-badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;font-size:11px}
+.diag-badges .badge{font-size:11px;padding:2px 7px}
 .badge{background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:3px 9px;color:var(--text)}
 .badge.ok{border-color:var(--ok-border);color:var(--badge-ok-text)}
 .badge.warn{border-color:var(--warn-border);color:var(--badge-warn-text)}
@@ -111,7 +113,6 @@ button:disabled,button.active:disabled,button.primary:disabled,button.ok:disable
 button.sm{padding:4px 8px;font-size:11px}
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,canvas:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .safety-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:6px 8px;margin-bottom:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel-alt)}
-.estop-btn{margin-left:8px;border-width:2px;font-weight:700}
 .menu-pop{position:relative}
 .menu-pop>summary{list-style:none;cursor:pointer;background:var(--btn-bg);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-weight:600;font-size:12px;user-select:none}
 .menu-pop>summary::-webkit-details-marker{display:none}
@@ -132,14 +133,26 @@ details.sec>summary::-webkit-details-marker{display:none}
 .legend-sec{margin-top:8px;border:1px solid var(--border);border-radius:8px;padding:6px 8px;background:var(--panel-alt)}
 .legend-sec>summary{cursor:pointer;font-size:11px;font-weight:700;color:var(--muted);user-select:none}
 .legend{display:flex;gap:8px 10px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-top:6px;align-items:center}
+.legend-groups{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.legend-group{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.legend-title{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--muted);min-width:74px}
+.legend-group .legend{margin-top:0}
+.legend-diag{margin-top:4px;border-top:1px solid var(--border);padding-top:5px}
+.legend-diag>summary{cursor:pointer;font-size:11px;font-weight:600;color:var(--muted);user-select:none}
 .lchip{display:inline-flex;align-items:center;gap:4px}
 .ltoggle{cursor:pointer}
 .lswatch{width:12px;height:4px;border-radius:2px;display:inline-block}
+.lswatch-dot{width:8px;height:8px;border-radius:50%}
+.lswatch-box{width:12px;height:8px;border-radius:2px}
+.lswatch-split{width:12px;height:8px;border-radius:2px;background:linear-gradient(90deg,#f8fafc 50%,#475569 50%);border:1px solid #64748b}
 .ldash{opacity:0.95;background-image:repeating-linear-gradient(90deg,transparent 0 2px,var(--panel) 2px 4px)}
+.list-header{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 4px 6px;margin-top:6px;border-bottom:1px solid var(--border);font-size:11px;font-weight:600;color:var(--muted)}
 .list{display:flex;flex-direction:column;gap:5px;margin-top:6px}
 .item{display:flex;align-items:center;justify-content:space-between;gap:6px;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:6px 8px;font-size:12px}
+.item.selectable{cursor:pointer}
+.item.selected{border-color:#38bdf8;background:rgba(56,189,248,0.14);box-shadow:inset 3px 0 0 #38bdf8}
+.item.highlighted{border-color:#facc15;background:rgba(250,204,21,0.14);box-shadow:inset 3px 0 0 #facc15}
 .item label{display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;min-width:0}
-.row-top{margin-top:6px}
 .opt-row{margin-top:6px}
 .inline-opt{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
 .dot{width:10px;height:10px;border-radius:50%;display:inline-block;flex-shrink:0}
@@ -167,7 +180,6 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
   button.sm{min-height:44px;min-width:44px;padding:8px 10px}
   .menu-pop>summary{min-height:44px;display:inline-flex;align-items:center;padding:8px 12px}
   .calib-grid{grid-template-columns:1fr}
-  .estop-btn{margin-left:0;width:100%;margin-top:6px;border-width:2px}
   .menu-body{left:0;right:auto}
   .map-wrap{max-height:62vh}
 }

@@ -90,6 +90,24 @@ def _segment_end_resp(node) -> dict:
     return {"success": True, "motion": metrics}
 
 
+def _extract_seed_pose(body: dict):
+    raw = body.get("last_known_amcl") if isinstance(body, dict) else None
+    if not isinstance(raw, (list, tuple)) or len(raw) < 3:
+        return None
+    try:
+        return [float(raw[0]), float(raw[1]), float(raw[2])]
+    except (TypeError, ValueError):
+        return None
+
+
+def _seed_node_last_known_amcl(node, body: dict) -> None:
+    if getattr(node, "last_known_amcl", None) is not None:
+        return
+    pose = _extract_seed_pose(body)
+    if pose is not None:
+        node.last_known_amcl = pose
+
+
 def _handle_post(node, path: str, body: dict):
     trig_map = {
         "/internal/engage": node.srv_engage, "/internal/disengage": node.srv_disengage,
@@ -101,6 +119,8 @@ def _handle_post(node, path: str, body: dict):
         "/internal/side_brush_off": node.srv_side_brush_off,
     }
     if path in trig_map:
+        if path == "/internal/engage":
+            _seed_node_last_known_amcl(node, body)
         res = trig_map[path](Trigger.Request(), Trigger.Response())
         return {"success": bool(res.success), "message": res.message}, 200
     routes = {

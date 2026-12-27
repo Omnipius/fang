@@ -194,8 +194,16 @@ def _apply_ha_standby_value(mgr, attr: str, val) -> None:
 
 def _standby_fuel_entity(ha_entity_for) -> str:
     import os
-    override = "NEATO_HA_FUEL_ENTITY" if os.environ.get("NEATO_HA_FUEL_ENTITY") else "NEATO_ENTITY_FUEL_SENSOR"
-    return ha_entity_for("sensor", "fuel_percent", override)
+    return ha_entity_for("sensor", "fuel_percent", "NEATO_HA_FUEL_ENTITY" if os.environ.get("NEATO_HA_FUEL_ENTITY") else "NEATO_ENTITY_FUEL_SENSOR")
+
+
+def _apply_standby_fuel(mgr, raw_fuel) -> None:
+    from web.config import calibrate_battery_pct
+    if raw_fuel is None:
+        return
+    mgr.last_known_raw_fuel_pct = raw_fuel
+    mgr.last_known_fuel_pct = round(float(calibrate_battery_pct(raw_fuel)), 1)
+    mgr.standby_fuel_live = True
 
 
 def _refresh_ha_standby_cache(mgr) -> None:
@@ -204,8 +212,9 @@ def _refresh_ha_standby_cache(mgr) -> None:
     if not _ha_standby_poll_due(mgr, now):
         return
     mgr._ha_standby_ts = now
-    _apply_ha_standby_value(mgr, "last_known_fuel_pct", _parse_ha_float(_ha_get_state(_standby_fuel_entity(_ha_entity_for))))
+    _apply_standby_fuel(mgr, _parse_ha_float(_ha_get_state(_standby_fuel_entity(_ha_entity_for))))
     _apply_ha_standby_value(mgr, "last_known_ext_pwr", _parse_ha_ext_pwr(_ha_get_state(_ha_entity_for("binary_sensor", "ext_power_present", "NEATO_HA_EXT_PWR_ENTITY"))))
+    _apply_ha_standby_value(mgr, "last_known_charging", _parse_ha_ext_pwr(_ha_get_state(_ha_entity_for("binary_sensor", "charging_active", "NEATO_HA_CHARGING_ENTITY"))))
 
 
 def resolve_standby_telemetry(mgr, status: dict) -> tuple:
@@ -261,8 +270,7 @@ def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
         "keepout_sync": live["keepout_sync"], "error_state": mgr.error_state,
         "last_motion": mgr.last_motion_summary,
         "preview": _slim_preview(mgr.last_preview) if show_prev else None,
-        "last_known_fuel_pct": last_fuel,
-        "last_known_ext_pwr": _ep,
+        "last_known_fuel_pct": last_fuel, "last_known_ext_pwr": _ep, "last_known_charging": getattr(mgr, "last_known_charging", None), "last_known_raw_fuel_pct": getattr(mgr, "last_known_raw_fuel_pct", None), "standby_fuel_live": bool(getattr(mgr, "standby_fuel_live", False)),
     }
 
 

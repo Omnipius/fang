@@ -201,7 +201,7 @@ class DriverServicesMixin:
         self._set_map_pose(-(ca * lx_off - sa * ly_off), -(sa * lx_off + ca * ly_off), dth)
 
     def _set_undocked_seed_pose(self, saved_last_amcl):
-        if saved_last_amcl and math.hypot(saved_last_amcl[0], saved_last_amcl[1]) > 0.6:
+        if saved_last_amcl and len(saved_last_amcl) >= 3:
             self._set_map_pose(float(saved_last_amcl[0]), float(saved_last_amcl[1]), float(saved_last_amcl[2]))
         else:
             self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)

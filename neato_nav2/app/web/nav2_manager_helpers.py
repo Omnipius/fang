@@ -4,9 +4,11 @@
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 import signal
 import subprocess
+import time
 
 
 def empty_diag_snapshot(latest_status: dict) -> dict:
@@ -90,6 +92,132 @@ def current_state_snapshot(mgr) -> dict:
         return {"status": mgr.latest_status, "scan": mgr.latest_scan, "nav_state": mgr.nav_state, "keepout_sync": {"ok": mgr.keepout_sync_ok, "message": mgr.keepout_sync_msg}}
 
 
+def is_valid_pose(p) -> bool:
+    if not isinstance(p, (list, tuple)) or len(p) < 3:
+        return False
+    try:
+        return all(math.isfinite(float(p[i])) for i in range(3))
+    except (TypeError, ValueError):
+        return False
+
+
+def is_origin_pose(p) -> bool:
+    return abs(float(p[0])) < 1e-4 and abs(float(p[1])) < 1e-4 and abs(float(p[2])) < 1e-4
+
+
+def _to_pose_triple(pose):
+    return [float(pose[0]), float(pose[1]), float(pose[2])] if is_valid_pose(pose) else None
+
+
+def _load_json_dict_quiet(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            return json.load(fp)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _read_pose_json_file(path: str):
+    if not (path and os.path.isfile(path)):
+        return None
+    data = _load_json_dict_quiet(path)
+    return _to_pose_triple(data.get("pose")) if isinstance(data, dict) else None
+
+
+def load_persisted_pose(path: str, error_state=None) -> tuple:
+    saved = _read_pose_json_file(path)
+    if saved is not None:
+        return saved, True
+    err_pose = _to_pose_triple(error_state.get("pose")) if isinstance(error_state, dict) else None
+    return (err_pose, True) if err_pose is not None else ([0.0, 0.0, 0.0], False)
+
+
+def save_persisted_pose(path: str, pose: list) -> None:
+    if not (path and is_valid_pose(pose)):
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    payload = {"pose": [round(float(pose[0]), 4), round(float(pose[1]), 4), round(float(pose[2]), 4)]}
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+        json.dump(payload, fp)
+        fp.write("\n")
+    os.replace(tmp, path)
+
+
+def _pose_moved_enough(cur, prev) -> bool:
+    return math.hypot(cur[0] - prev[0], cur[1] - prev[1]) >= 0.05 or abs(cur[2] - prev[2]) >= 0.08
+
+
+def _pose_save_due(mgr, now: float, force: bool) -> bool:
+    if force:
+        return True
+    if (now - float(getattr(mgr, "_last_pose_save_ts", 0.0) or 0.0)) < 2.0:
+        return False
+    prev = getattr(mgr, "_last_saved_pose", None)
+    return (not is_valid_pose(prev)) or _pose_moved_enough(mgr.last_amcl, prev)
+
+
+def maybe_persist_pose(mgr, force: bool = False) -> None:
+    if not (getattr(mgr, "has_known_pose", False) and is_valid_pose(getattr(mgr, "last_amcl", None))):
+        return
+    now = time.monotonic()
+    if not _pose_save_due(mgr, now, force):
+        return
+    from web.paths import active_paths
+    try:
+        save_persisted_pose(active_paths()["last_pose_json"], mgr.last_amcl)
+        mgr._last_pose_save_ts = now
+        mgr._last_saved_pose = list(mgr.last_amcl)
+    except OSError:
+        pass
+
+
+def _should_skip_origin_overwrite(mgr, st: dict, amcl) -> bool:
+    return bool(getattr(mgr, "has_known_pose", False)) and is_origin_pose(amcl) and not st.get("engaged")
+
+
+def _can_accept_amcl(mgr, st: dict, amcl) -> bool:
+    return is_valid_pose(amcl) and not _should_skip_origin_overwrite(mgr, st, amcl)
+
+
+def _restore_cached_amcl_if_known(mgr, st: dict) -> None:
+    if getattr(mgr, "has_known_pose", False) and is_valid_pose(getattr(mgr, "last_amcl", None)):
+        st["amcl"] = list(mgr.last_amcl)
+
+
+def _apply_accepted_amcl(mgr, st: dict, amcl) -> None:
+    mgr.last_amcl = _to_pose_triple(amcl)
+    if st.get("engaged") or not is_origin_pose(amcl):
+        mgr.has_known_pose = True
+    maybe_persist_pose(mgr, force=False)
+
+
+def preserve_or_update_amcl(mgr, st: dict, now: float) -> None:
+    amcl = st.get("amcl")
+    if _can_accept_amcl(mgr, st, amcl):
+        _apply_accepted_amcl(mgr, st, amcl)
+    else:
+        _restore_cached_amcl_if_known(mgr, st)
+    if st.get("engaged"):
+        mgr.last_activity_ts = now
+
+
+def _extract_fault_pose(snap, error_state):
+    err_pose = _to_pose_triple(error_state.get("pose")) if isinstance(error_state, dict) else None
+    if err_pose is not None:
+        return err_pose
+    snap_st = snap.get("status") if isinstance(snap, dict) else None
+    return _to_pose_triple(snap_st.get("amcl")) if isinstance(snap_st, dict) else None
+
+
+def capture_fault_pose(mgr, snap, error_state) -> None:
+    pose = _extract_fault_pose(snap, error_state)
+    if pose is not None and ((not is_origin_pose(pose)) or (not getattr(mgr, "has_known_pose", False))):
+        mgr.last_amcl = pose
+        mgr.has_known_pose = True
+    maybe_persist_pose(mgr, force=True)
+
+
 def apply_idle_mode(mgr, enabled_cnt: int) -> None:
     mode = "error" if mgr.error_state else "standby"
     with mgr._state_lock:
@@ -101,6 +229,7 @@ def apply_idle_mode(mgr, enabled_cnt: int) -> None:
         mgr.stack_mode = mgr.nav_state = mode
         mgr.keepout_sync_ok = True
         mgr.keepout_sync_msg = f"Standby ({enabled_cnt} active)"
+    maybe_persist_pose(mgr, force=True)
 
 
 def checkpoint_before_fault(mgr, fault_code: str) -> None:

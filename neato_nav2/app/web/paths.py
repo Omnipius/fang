@@ -98,6 +98,7 @@ def get_active_floor_id(data_dir: str = None) -> str:
 def _maps_file_dict(maps_dir: str) -> dict:
     return {
         "map_pgm": os.path.join(maps_dir, "map.pgm"),
+        "last_pose_json": os.path.join(maps_dir, "last_pose.json"),
         "map_raw_pgm": os.path.join(maps_dir, "map.raw.pgm"),
         "map_display_pgm": os.path.join(maps_dir, "map_display.pgm"),
         "map_lidar_pgm": os.path.join(maps_dir, "map_lidar.pgm"),

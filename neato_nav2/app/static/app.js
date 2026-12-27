@@ -10,9 +10,9 @@ let mapLoadSeq = 0, cleanedLoadSeq = 0, busyIds = new Set(), activeCalibFlag = f
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchPrevMid = null, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
 let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
-let hasCalibDraft = false, dividerBusy = false, lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
+let hasCalibDraft = false, highlightedItem = null, showOutlines = true, lastWinW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 0;
 const activePointers = new Map();
-const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v1', UI_PREFS_KEY = 'neato_nav2_ui_v1';
+const ANIM_DUR_MS = 220, LAYER_PREFS_KEY = 'neato_nav2_layers_v2', UI_PREFS_KEY = 'neato_nav2_ui_v1';
 const ROOM_PALETTE = ['#38bdf8', '#a855f7', '#22c55e', '#f59e0b', '#ef4444', '#14b8a6', '#f472b6', '#eab308'];
 const MAP_LAYER_IDS = [
   ['legs', 'layer_legs_cb', true],
@@ -32,11 +32,6 @@ const SEG_PHASE_RANKS = {
 };
 const ACTIVE_PHASE_RANKS = { edge: 0, furniture: 1, stripe: 2, done: 3 };
 const MODE_BTN_IDS = { select: 'm_select', nav: 'm_nav', draw_ko: 'm_ko', draw_bo: 'm_bo', draw_divider: 'm_div' };
-const SEG_COLORS = {
-  edge: '#f59e0b', furniture: '#f59e0b',
-  edge_rev: '#a855f7', furniture_rev: '#a855f7',
-  edge_reengage: '#2dd4bf', furniture_reengage: '#2dd4bf',
-};
 const BOT_HULL_PTS = [
   [0.162, 0.145], [0.162, -0.145], [0.145, -0.168], [0.0, -0.168],
   [-0.062, -0.150], [-0.115, -0.115], [-0.150, -0.062], [-0.162, 0.0],
@@ -154,29 +149,34 @@ function appendChildren(el, nodes) {
 function getStorage() {
   try { return typeof localStorage !== 'undefined' ? localStorage : null; } catch { return null; }
 }
+function syncOutlinesCheckbox() {
+  const outEl = document.getElementById('layer_outlines_cb');
+  if (outEl) outEl.checked = showOutlines;
+}
 function loadLayerPrefs() {
+  showOutlines = true;
   const store = getStorage();
-  if (!store) return;
+  if (!store) { syncOutlinesCheckbox(); return; }
   try {
     const saved = JSON.parse(store.getItem(LAYER_PREFS_KEY) || '{}');
-    if (!saved || typeof saved !== 'object') return;
-    for (const [k, id] of MAP_LAYER_IDS) {
-      if (k in saved) {
-        mapLayers[k] = !!saved[k];
-        const el = document.getElementById(id);
-        if (el) el.checked = mapLayers[k];
+    if (saved && typeof saved === 'object') {
+      for (const [k, id] of MAP_LAYER_IDS) {
+        if (k in saved) {
+          mapLayers[k] = !!saved[k];
+          const el = document.getElementById(id);
+          if (el) el.checked = mapLayers[k];
+        }
       }
+      if ('outlines' in saved) showOutlines = !!saved.outlines;
     }
-    const outEl = document.getElementById('layer_outlines_cb');
-    if (outEl && 'outlines' in saved) outEl.checked = !!saved.outlines;
   } catch { /* ignore corrupt prefs */ }
+  syncOutlinesCheckbox();
 }
 function saveLayerPrefs() {
   const store = getStorage();
   if (!store) return;
   try {
-    const outEl = document.getElementById('layer_outlines_cb');
-    store.setItem(LAYER_PREFS_KEY, JSON.stringify({ ...mapLayers, outlines: !!outEl?.checked }));
+    store.setItem(LAYER_PREFS_KEY, JSON.stringify({ ...mapLayers, outlines: showOutlines }));
   } catch { /* ignore quota/privacy errors */ }
 }
 
@@ -190,6 +190,8 @@ function toggleMapLayers() {
     const el = document.getElementById(id);
     mapLayers[k] = el ? !!el.checked : def;
   }
+  const outEl = document.getElementById('layer_outlines_cb');
+  if (outEl) showOutlines = !!outEl.checked;
   saveLayerPrefs();
   refreshMapImg(buildMapUrl('t=' + Date.now()));
 }
@@ -216,6 +218,9 @@ function wrapAngle(a) {
   while (a < -Math.PI) a += 2 * Math.PI;
   return a;
 }
+function isOriginPose(x, y, th) {
+  return Math.abs(x) < 1e-4 && Math.abs(y) < 1e-4 && Math.abs(th) < 1e-4;
+}
 function shouldSnapPose(nx, ny) {
   return !animPose || Math.hypot(nx - animPose[0], ny - animPose[1]) > 0.8;
 }
@@ -226,6 +231,7 @@ function poseUnchanged(nx, ny, nth) {
 function updateTargetPose(rawPose) {
   if (!rawPose || rawPose.length < 2) return;
   const nx = Number(rawPose[0] || 0), ny = Number(rawPose[1] || 0), nth = Number(rawPose[2] || 0);
+  if (isOriginPose(nx, ny, nth) && animPose && !isOriginPose(animPose[0], animPose[1], animPose[2]) && !st.status?.engaged) return;
   if (shouldSnapPose(nx, ny)) {
     animPose = [nx, ny, nth]; animFrom = [nx, ny, nth]; targetPose = [nx, ny, nth];
     return;
@@ -372,7 +378,7 @@ function syncMissionButtons(msState) {
   const pauseBtn = document.getElementById('btn_pause_resume');
   if (pauseBtn) pauseBtn.innerText = msState === 'paused' ? 'Resume' : 'Pause';
   setBtnDisabled('btn_pause_resume', !(msState === 'running' || msState === 'paused'));
-  setBtnDisabled('btn_stop_clean', !active && !docking && st.nav_state !== 'navigating');
+  setBtnDisabled('btn_stop_clean', !active && !docking && st.nav_state !== 'navigating' && !(st.status && st.status.engaged));
   setBtnDisabled('btn_clean_sel', active || stopping || inMap || unmapped || selectedRooms.size === 0);
   setBtnDisabled('btn_clean_all', active || stopping || inMap || unmapped || (zones.cleaning_zones || []).length === 0);
   setBtnDisabled('btn_preview', unmapped || inMap);
@@ -401,7 +407,8 @@ function syncButtonStates() {
   if (cBtn) { cBtn.hidden = !activeCalibFlag; cBtn.disabled = !activeCalibFlag; }
 }
 function syncDrawButtons() {
-  setBtnDisabled('draw_save_btn', polyPts.length < 3);
+  const minPts = mode === 'draw_divider' ? 2 : 3;
+  setBtnDisabled('draw_save_btn', polyPts.length < minPts);
   setBtnDisabled('draw_undo_btn', polyPts.length === 0);
 }
 
@@ -490,6 +497,8 @@ function resetFloorUiState() {
   accumulatedPath = [];
   lastRunId = -1; lastPathRev = -1;
   preview = null; simPath = null; selectedRooms.clear();
+  highlightedItem = null;
+  animPose = null; animFrom = null; targetPose = null;
   lastCleanedVer = -1; cleanedImg = new Image();
   clearPreviewStats();
 }
@@ -555,9 +564,28 @@ function pruneSelectedRooms(validIds) {
     if (!validIds.has(id)) selectedRooms.delete(id);
   }
 }
+function highlightCollection(kind) {
+  if (kind === 'divider') return zones.room_dividers || [];
+  if (kind === 'keepout') return zones.keepout_zones || [];
+  if (kind === 'brush_off') return zones.brush_off_zones || [];
+  return [];
+}
+function isHighlighted(kind, id) {
+  return !!(highlightedItem && highlightedItem.kind === kind && highlightedItem.id === id);
+}
+function toggleHighlight(kind, id) {
+  highlightedItem = isHighlighted(kind, id) ? null : { kind, id };
+  renderLists();
+  draw();
+}
+function pruneHighlight() {
+  if (!highlightedItem) return;
+  if (!highlightCollection(highlightedItem.kind).some(item => item.id === highlightedItem.id)) highlightedItem = null;
+}
 async function refreshZones() {
   zones = await apiRequest('api/zones', null, 'GET');
   pruneSelectedRooms(new Set((zones.cleaning_zones || []).map(z => z.id)));
+  pruneHighlight();
   renderLists();
   renderOnboarding();
   syncButtonStates();
@@ -711,10 +739,6 @@ async function stopClean() {
   setFoot('Stopping cleaning mission...');
   await callApi('api/stop', {});
 }
-async function eStop() {
-  setFoot('E-Stop sent...');
-  await callApi('api/estop', {});
-}
 async function returnToDock() {
   setFoot('Returning to dock...');
   await callApi('api/dock', {});
@@ -730,7 +754,7 @@ function clearModeButtons() {
 }
 function modeHintText(m) {
   if (m === 'nav') return 'Click anywhere on the floor to send the robot to that spot';
-  if (m === 'draw_divider') return 'Click start & end points between walls to split a room (2 clicks)';
+  if (m === 'draw_divider') return 'Click 2+ points wall-to-wall to split a room (Save Divider / Enter)';
   if (m === 'draw_bo') return 'Click brush-off corners (vacuum & nav stay ON, 3+ points; drag vertices to adjust)';
   return 'Click corners on map (3+ points; drag vertices to adjust)';
 }
@@ -741,7 +765,9 @@ function updateDrawbarUI(m) {
   document.getElementById('drawbar').classList.toggle('show', isDraw);
   document.getElementById('draw_hint').innerText = hint;
   document.getElementById('draw_name').style.display = isDiv ? 'none' : '';
-  document.getElementById('draw_save_btn').style.display = isDiv ? 'none' : '';
+  const saveBtn = document.getElementById('draw_save_btn');
+  saveBtn.style.display = '';
+  saveBtn.innerText = isDiv ? 'Save Divider' : 'Save Zone';
   if (!isDiv) document.getElementById('draw_name').value = m === 'draw_bo' ? 'Brush-Off' : 'Keep-Out';
   syncDrawButtons();
   if (isDraw || m === 'nav') setFoot(hint);
@@ -814,7 +840,7 @@ function isValidOutline(item) {
 }
 function drawOutlineFill(item) {
   tracePathPts(item.corners, p => worldToCanvas(p[0], p[1]), true);
-  ctx.fillStyle = item.kind === 'tripod' ? 'rgba(168, 85, 247, 0.14)' : 'rgba(56, 189, 248, 0.14)';
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
   ctx.fill();
 }
 function drawOutlineInferred(item) {
@@ -824,7 +850,7 @@ function drawOutlineInferred(item) {
 }
 function drawOutlineStroke(item) {
   tracePathPts(item.corners, p => worldToCanvas(p[0], p[1]), true);
-  ctx.strokeStyle = item.kind === 'tripod' ? 'rgba(126, 34, 206, 0.78)' : 'rgba(2, 132, 199, 0.78)';
+  ctx.strokeStyle = 'rgba(2, 132, 199, 0.78)';
   ctx.stroke();
   drawOutlineInferred(item);
 }
@@ -858,13 +884,15 @@ function eventWorldXY(ev) {
   const [mx, my] = displayPxToMapPx((ev.clientX - r.left) * (cv.width / r.width), (ev.clientY - r.top) * (cv.height / r.height));
   return canvasToWorld(mx, my);
 }
-function findDraftVertexAt(wx, wy, maxCssPx = 12) {
-  if ((mode !== 'draw_ko' && mode !== 'draw_bo') || !polyPts.length) return -1;
+function cssToMapRatio() {
   const r = cv.getBoundingClientRect ? cv.getBoundingClientRect() : null;
   const denom = viewRotated ? r?.height : r?.width;
   const mapW = viewRotated ? cv.height : cv.width;
-  const ratio = (denom > 0 && mapW > 0) ? (mapW / denom) : 1;
-  const maxPx = maxCssPx * ratio;
+  return (denom > 0 && mapW > 0) ? (mapW / denom) : 1;
+}
+function findDraftVertexAt(wx, wy, maxCssPx = 12) {
+  if ((mode !== 'draw_ko' && mode !== 'draw_bo') || !polyPts.length) return -1;
+  const maxPx = maxCssPx * cssToMapRatio();
   const [cx, cy] = worldToCanvas(wx, wy);
   for (let i = 0; i < polyPts.length; i++) {
     const [vx, vy] = worldToCanvas(polyPts[i][0], polyPts[i][1]);
@@ -872,46 +900,73 @@ function findDraftVertexAt(wx, wy, maxCssPx = 12) {
   }
   return -1;
 }
+function pointToSegDistPx(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 <= 1e-9) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+function findDividerAtWorld(wx, wy, maxCssPx = 10) {
+  const maxPx = maxCssPx * cssToMapRatio();
+  const [cx, cy] = worldToCanvas(wx, wy);
+  let bestId = null, bestD = maxPx;
+  for (const dv of (zones.room_dividers || [])) {
+    const pts = dv.points || [];
+    for (let i = 1; i < pts.length; i++) {
+      const [ax, ay] = worldToCanvas(pts[i - 1][0], pts[i - 1][1]);
+      const [bx, by] = worldToCanvas(pts[i][0], pts[i][1]);
+      const d = pointToSegDistPx(cx, cy, ax, ay, bx, by);
+      if (d <= bestD) { bestD = d; bestId = dv.id; }
+    }
+  }
+  return bestId;
+}
 function canHoverDraft() {
-  return (mode === 'draw_divider' && polyPts.length === 1) || ((mode === 'draw_ko' || mode === 'draw_bo') && polyPts.length >= 1);
+  return (mode === 'draw_divider' || mode === 'draw_ko' || mode === 'draw_bo') && polyPts.length >= 1;
 }
 
-async function handleDividerClick(wx, wy) {
-  if (dividerBusy) return;
+function handleDividerClick(wx, wy) {
   polyPts.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
   syncDrawButtons();
-  if (polyPts.length < 2) { draw(); return; }
-  const pts = [polyPts[0], polyPts[1]];
-  dividerBusy = true;
-  try {
-    const r = await callApi('api/zones/dividers', { points: pts });
-    if (r && r.success === false) {
-      polyPts.pop();
-      syncDrawButtons();
-      draw();
-      return;
-    }
-    setMode('select');
-    await refreshZones();
-  } finally {
-    dividerBusy = false;
-  }
+  draw();
 }
 function toggleRoomSelection(zid) {
   if (selectedRooms.has(zid)) selectedRooms.delete(zid);
   else selectedRooms.add(zid);
   renderLists(); syncButtonStates(); draw();
 }
+function findPolyZoneAt(items, wx, wy) {
+  return (items || []).find(z => Array.isArray(z.polygon) && z.polygon.length >= 3 && pointInPoly(wx, wy, z.polygon));
+}
 function handleSelectRoomClick(wx, wy) {
-  const hit = zones.cleaning_zones.find(z => pointInPoly(wx, wy, z.polygon));
-  if (hit) toggleRoomSelection(hit.id);
+  const hitDiv = findDividerAtWorld(wx, wy, 10);
+  if (hitDiv) { toggleHighlight('divider', hitDiv); return; }
+  const hitKo = findPolyZoneAt(zones.keepout_zones, wx, wy);
+  if (hitKo) { toggleHighlight('keepout', hitKo.id); return; }
+  const hitBo = findPolyZoneAt(zones.brush_off_zones, wx, wy);
+  if (hitBo) { toggleHighlight('brush_off', hitBo.id); return; }
+  const hitRoom = findPolyZoneAt(zones.cleaning_zones, wx, wy);
+  if (hitRoom) { highlightedItem = null; toggleRoomSelection(hitRoom.id); return; }
+  if (highlightedItem) { highlightedItem = null; renderLists(); draw(); }
 }
 
 function clearPreviewStats() {
   const ps = document.getElementById('preview_stats');
   if (ps) ps.innerText = '';
 }
+async function finishDivider() {
+  if (polyPts.length < 2) { await uiAlert('Need at least 2 points to save a divider.'); return; }
+  await withBusy('draw_save_btn', async () => {
+    const r = await callApi('api/zones/dividers', { points: polyPts });
+    if (!r || r.success === false) return;
+    setMode('select');
+    clearPreviewStats();
+    await refreshZones();
+  });
+}
 async function finishPoly() {
+  if (mode === 'draw_divider') { await finishDivider(); return; }
   if (polyPts.length < 3) { await uiAlert('Need at least 3 points to save a zone.'); return; }
   await withBusy('draw_save_btn', async () => {
     const isBo = mode === 'draw_bo';
@@ -953,13 +1008,6 @@ async function renameRoom(id, curName) {
 async function delDivider(id) {
   if (!(await uiConfirm('Delete this room divider and re-partition rooms?'))) return;
   await callApi(`api/zones/dividers/${encodeURIComponent(id)}`, null, 'DELETE');
-  clearPreviewStats();
-  await refreshZones();
-}
-async function resetRooms() {
-  if (!(await uiConfirm('Remove all room dividers and merge into Whole Floor?'))) return;
-  selectedRooms.clear();
-  await callApi('api/zones/reset_rooms', {});
   clearPreviewStats();
   await refreshZones();
 }
@@ -1046,9 +1094,17 @@ function nearestRoomToPoint(pt) {
   }
   return best;
 }
+function longestSegment(pts) {
+  if (!Array.isArray(pts) || pts.length < 2) return [pts?.[0] || [0, 0], pts?.[0] || [0, 0]];
+  let best = [pts[0], pts[1]], bestLen = -1;
+  for (let i = 1; i < pts.length; i++) {
+    const len = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    if (len > bestLen) { bestLen = len; best = [pts[i - 1], pts[i]]; }
+  }
+  return best;
+}
 function dividerLabel(dv, idx) {
-  const pts = dv.points || [[0, 0]];
-  const p0 = pts[0], p1 = pts[1] || p0;
+  const [p0, p1] = longestSegment(dv.points || [[0, 0]]);
   const mx = 0.5 * (p0[0] + p1[0]), my = 0.5 * (p0[1] + p1[1]);
   const dx = p1[0] - p0[0], dy = p1[1] - p0[1], len = Math.hypot(dx, dy) || 1;
   const nx = -dy / len, ny = dx / len;
@@ -1061,8 +1117,27 @@ function dividerLabel(dv, idx) {
   return `Divider ${idx + 1}`;
 }
 
+function isButtonClickTarget(target) {
+  if (!target) return false;
+  if (String(target.tagName || '').toUpperCase() === 'BUTTON') return true;
+  return typeof target.closest === 'function' && !!target.closest('button');
+}
+function bindSelectableRow(d, kind, id) {
+  const hl = isHighlighted(kind, id);
+  d.className = hl ? 'item selectable highlighted' : 'item selectable';
+  d.setAttribute('tabindex', '0');
+  d.setAttribute('aria-pressed', String(hl));
+  d.onclick = (ev) => { if (!isButtonClickTarget(ev?.target)) toggleHighlight(kind, id); };
+  d.onkeydown = (ev) => {
+    if (isButtonClickTarget(ev?.target)) return;
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault?.();
+      toggleHighlight(kind, id);
+    }
+  };
+}
 function makeRoomRow(z, color) {
-  const d = document.createElement('div'); d.className = 'item';
+  const d = document.createElement('div'); d.className = selectedRooms.has(z.id) ? 'item selected' : 'item';
   const lbl = document.createElement('label');
   const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = selectedRooms.has(z.id);
   cb.onchange = () => toggleRoomSelection(z.id);
@@ -1075,7 +1150,8 @@ function makeRoomRow(z, color) {
   return d;
 }
 function makeDividerRow(dv, idx) {
-  const d = document.createElement('div'); d.className = 'item';
+  const d = document.createElement('div');
+  bindSelectableRow(d, 'divider', dv.id);
   const sp = document.createElement('span'); sp.style.flex = '1';
   sp.textContent = dividerLabel(dv, idx);
   const btn = document.createElement('button'); btn.className = 'danger sm'; btn.textContent = 'X';
@@ -1092,7 +1168,8 @@ async function renameToggleZone(kind, item, fallbackName) {
   await refreshZones();
 }
 function makeToggleZoneRow(item, fallbackName, kind, onToggle, onDel) {
-  const d = document.createElement('div'); d.className = 'item';
+  const d = document.createElement('div');
+  bindSelectableRow(d, kind, item.id);
   const on = item.enabled !== false, label = item.name || fallbackName;
   const nm = document.createElement('span'); nm.style.flex = '1'; nm.textContent = label;
   const rbtn = document.createElement('button'); rbtn.className = 'sm'; rbtn.textContent = 'Rename';
@@ -1136,13 +1213,28 @@ function formatNavLabel(err) {
   if (err) return 'ERROR';
   return (st.nav_state === 'standby' || !st.nav_state) ? 'Standby' : st.nav_state;
 }
+function formatHeaderStatus(s, err) {
+  if (err) return ['Fault', 'warn'];
+  if (isMappingStackMode(st.stack_mode)) return ['Mapping', 'ok'];
+  if (st.mission?.state === 'running') return ['Cleaning', 'ok'];
+  if (st.mission?.state === 'paused') return ['Paused', 'warn'];
+  if (st.docking_active) return ['Docking', 'ok'];
+  if (st.nav_state === 'navigating') return ['Navigating', 'ok'];
+  return s.engaged ? ['Ready', 'ok'] : ['Standby', ''];
+}
+function batteryStatusSuffix(s) {
+  if (s.charging_active || (!s.engaged && st.last_known_charging === 1)) return ' (Charging)';
+  if (s.ext_pwr || st.last_known_ext_pwr === 1) return ' (Docked)';
+  return '';
+}
 function formatBatteryBadge(s) {
-  const docked = (s.ext_pwr || st.last_known_ext_pwr === 1) ? ' (Docked)' : '';
+  const suffix = batteryStatusSuffix(s);
   if (!s.fuel_valid) {
-    return st.last_known_fuel_pct != null ? `Battery: Last ${Math.round(st.last_known_fuel_pct)}%${docked}` : `Battery: --${docked}`;
+    if (st.last_known_fuel_pct == null) return `Battery: --${suffix}`;
+    const pfx = st.standby_fuel_live ? '' : 'Last ';
+    return `Battery: ${pfx}${Math.round(st.last_known_fuel_pct)}%${suffix}`;
   }
-  const raw = s.raw_fuel_pct ? ` (raw ${Math.round(s.raw_fuel_pct)}%)` : '';
-  return `Battery: ${Math.round(s.fuel_pct || 0)}%${raw}${docked}`;
+  return `Battery: ${Math.round(s.fuel_pct || 0)}%${suffix}`;
 }
 function formatLdsBadge(s) {
   const src = s.lds_source && s.lds_source !== 'unknown' ? ' ' + s.lds_source : '';
@@ -1156,16 +1248,24 @@ function makeBadgeSpan(text, cls = '') {
 }
 function renderBadges(s, err) {
   const host = document.getElementById('badges');
-  if (!host) return;
-  const nodes = [
-    makeBadgeSpan(`v${st.version || '?'}`),
-    makeBadgeSpan(`Engaged: ${!!s.engaged}`, s.engaged ? 'ok' : ''),
-    makeBadgeSpan(formatBatteryBadge(s)),
-    makeBadgeSpan(`Nav: ${formatNavLabel(err)}`, err ? 'warn' : ''),
-    makeBadgeSpan(`Vac/Brush: ${s.vac_rpm || 0}/${s.brush_rpm || 0} RPM`),
-    makeBadgeSpan(formatLdsBadge(s)),
-  ];
-  appendChildren(host, nodes);
+  if (host) {
+    const [statusTxt, statusCls] = formatHeaderStatus(s, err);
+    appendChildren(host, [makeBadgeSpan(statusTxt, statusCls), makeBadgeSpan(formatBatteryBadge(s))]);
+  }
+  const diagVer = document.getElementById('diag_ver');
+  if (diagVer) diagVer.textContent = `v${st.version || '?'}`;
+  const diagHost = document.getElementById('diag_badges');
+  if (diagHost) {
+    const diagNodes = [
+      makeBadgeSpan(`Engaged: ${!!s.engaged}`, s.engaged ? 'ok' : ''),
+      makeBadgeSpan(`Nav: ${formatNavLabel(err)}`, err ? 'warn' : ''),
+    ];
+    const rawPct = (s.fuel_valid && s.raw_fuel_pct) ? s.raw_fuel_pct : (!s.engaged ? st.last_known_raw_fuel_pct : null);
+    if (rawPct) diagNodes.push(makeBadgeSpan(`Raw Fuel: ${Math.round(rawPct)}%`));
+    diagNodes.push(makeBadgeSpan(`Vac/Brush: ${s.vac_rpm || 0}/${s.brush_rpm || 0} RPM`));
+    diagNodes.push(makeBadgeSpan(formatLdsBadge(s)));
+    appendChildren(diagHost, diagNodes);
+  }
   const srEl = document.getElementById('sr_status');
   const navLbl = formatNavLabel(err);
   const srKey = `${!!s.engaged}|${navLbl}|${err?.code || ''}`;
@@ -1218,12 +1318,12 @@ function renderStatus() {
   renderKeepoutBadge(st.keepout_sync || {});
 }
 
-function drawPoly(poly, fill, stroke, dash = []) {
+function drawPoly(poly, fill, stroke, dash = [], lineWidth = 2) {
   if (!poly || poly.length < 2) return;
   ctx.save();
   tracePathPts(poly, p => worldToCanvas(p[0], p[1]), poly.length >= 3);
   if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-  ctx.setLineDash(dash); ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke();
+  ctx.setLineDash(dash); ctx.strokeStyle = stroke; ctx.lineWidth = lineWidth; ctx.stroke();
   ctx.restore();
 }
 function segPhaseRank(ph) {
@@ -1281,11 +1381,21 @@ function drawDotAtWorld(pt, r) {
 function drawOneDivider(dv) {
   const pts = dv.points || [];
   if (pts.length < 2) return;
+  const hl = isHighlighted('divider', dv.id);
   ctx.save();
-  tracePathPts(pts, p => worldToCanvas(p[0], p[1]), false);
-  ctx.setLineDash([6, 4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5; ctx.stroke();
-  ctx.setLineDash([]); ctx.fillStyle = '#facc15';
-  pts.forEach(pt => drawDotAtWorld(pt, 3.5));
+  if (hl) {
+    tracePathPts(pts, p => worldToCanvas(p[0], p[1]), false);
+    ctx.setLineDash([]); ctx.strokeStyle = 'rgba(250,204,21,0.45)'; ctx.lineWidth = 8; ctx.stroke();
+    tracePathPts(pts, p => worldToCanvas(p[0], p[1]), false);
+    ctx.setLineDash([6, 4]); ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3.5; ctx.stroke();
+    ctx.setLineDash([]); ctx.fillStyle = '#fde047';
+    pts.forEach(pt => drawDotAtWorld(pt, 5.5));
+  } else {
+    tracePathPts(pts, p => worldToCanvas(p[0], p[1]), false);
+    ctx.setLineDash([6, 4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.setLineDash([]); ctx.fillStyle = '#facc15';
+    pts.forEach(pt => drawDotAtWorld(pt, 3.5));
+  }
   ctx.restore();
 }
 function drawPolyLabel(poly, label, color) {
@@ -1299,24 +1409,26 @@ function drawPolyLabel(poly, label, color) {
     ctx.fillStyle = color; ctx.fillText(label, 0, 0);
   });
 }
+function drawToggleZoneItem(z, kind) {
+  const on = z.enabled !== false, isBo = kind === 'brush_off';
+  const hl = isHighlighted(kind, z.id);
+  const fillOn = isBo ? (hl ? 'rgba(245,158,11,0.52)' : 'rgba(245,158,11,0.30)') : (hl ? 'rgba(239,68,68,0.58)' : 'rgba(239,68,68,0.38)');
+  const fillOff = hl ? 'rgba(148,163,184,0.30)' : 'rgba(148,163,184,0.12)';
+  const stroke = hl ? '#ffffff' : (on ? (isBo ? '#f59e0b' : '#ef4444') : '#64748b');
+  const dash = on ? (isBo ? [6, 4] : []) : [5, 5];
+  const lblCol = hl ? '#ffffff' : (on ? (isBo ? '#fde68a' : '#fecaca') : '#94a3b8');
+  drawPoly(z.polygon, on ? fillOn : fillOff, stroke, dash, hl ? 3.5 : 2);
+  drawPolyLabel(z.polygon, z.name, lblCol);
+}
 function drawZoneOverlays() {
   const usedCols = new Set();
   (zones.cleaning_zones || []).forEach((z, idx) => drawOneRoomZone(z, distinctRoomColor(z, idx, usedCols)));
   (zones.room_dividers || []).forEach(drawOneDivider);
-  (zones.keepout_zones || []).forEach(k => {
-    const on = k.enabled !== false;
-    drawPoly(k.polygon, on ? 'rgba(239,68,68,0.38)' : 'rgba(148,163,184,0.12)', on ? '#ef4444' : '#64748b', on ? [] : [5, 5]);
-    drawPolyLabel(k.polygon, k.name, on ? '#fecaca' : '#94a3b8');
-  });
-  (zones.brush_off_zones || []).forEach(b => {
-    const on = b.enabled !== false;
-    drawPoly(b.polygon, on ? 'rgba(245,158,11,0.30)' : 'rgba(148,163,184,0.12)', on ? '#f59e0b' : '#64748b', on ? [6, 4] : [5, 5]);
-    drawPolyLabel(b.polygon, b.name, on ? '#fde68a' : '#94a3b8');
-  });
+  (zones.keepout_zones || []).forEach(k => drawToggleZoneItem(k, 'keepout'));
+  (zones.brush_off_zones || []).forEach(b => drawToggleZoneItem(b, 'brush_off'));
 }
 function segStrokeColor(ph) {
-  if (ph in SEG_COLORS) return SEG_COLORS[ph];
-  return ph.startsWith('transit') ? '#64748b' : '#22d3ee';
+  return (ph.startsWith('transit') || ph.endsWith('_rev')) ? '#64748b' : '#06b6d4';
 }
 function isSegSupersededByNav(seg, m, hasActiveNav) {
   if (!hasActiveNav || seg[3] !== m.active_zone_id) return false;
@@ -1345,7 +1457,7 @@ function drawActualSeg(a, b) {
   const isClean = b[2] === 1 || a[2] === 1;
   ctx.setLineDash(isClean ? [] : [3, 3]);
   ctx.lineWidth = isClean ? 2.2 : 1.3;
-  ctx.strokeStyle = isClean ? '#4ade80' : '#94a3b8';
+  ctx.strokeStyle = isClean ? '#22c55e' : '#64748b';
   ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
 }
 function drawRouteLayers(s, m) {
@@ -1355,22 +1467,27 @@ function drawRouteLayers(s, m) {
     preview.segments.forEach(seg => drawOnePreviewSeg(seg, m, hasActiveNav));
     ctx.restore();
   }
-  if (hasActiveNav) drawStrokePath(s.active_nav_path, [5, 3], 2.0, '#f472b6');
-  drawStrokePath(simPath, [4, 2], 1.8, 'rgba(251,146,60,0.85)');
+  if (hasActiveNav) drawStrokePath(s.active_nav_path, [5, 3], 2.0, '#a855f7');
+  drawStrokePath(simPath, [4, 2], 1.8, '#a855f7');
   if (!m.actual_path || m.actual_path.length < 2) return;
   ctx.save();
   for (let i = 1; i < m.actual_path.length; i++) drawActualSeg(m.actual_path[i - 1], m.actual_path[i]);
   ctx.restore();
 }
 function drawDividerDraft() {
-  const [x1, y1] = worldToCanvas(polyPts[0][0], polyPts[0][1]);
-  ctx.save(); ctx.fillStyle = '#facc15';
-  ctx.beginPath(); ctx.arc(x1, y1, 4, 0, Math.PI * 2); ctx.fill();
-  if (hoverWorld) {
-    const [x2, y2] = worldToCanvas(hoverWorld[0], hoverWorld[1]);
-    ctx.setLineDash([5, 4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5;
-    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  ctx.save();
+  if (polyPts.length >= 2) {
+    tracePathPts(polyPts, p => worldToCanvas(p[0], p[1]), false);
+    ctx.setLineDash([6, 4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5; ctx.stroke();
   }
+  if (hoverWorld) {
+    const [lx, ly] = worldToCanvas(polyPts[polyPts.length - 1][0], polyPts[polyPts.length - 1][1]);
+    const [hx, hy] = worldToCanvas(hoverWorld[0], hoverWorld[1]);
+    ctx.setLineDash([5, 4]); ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(hx, hy); ctx.stroke();
+  }
+  ctx.setLineDash([]); ctx.fillStyle = '#facc15';
+  polyPts.forEach(pt => drawDotAtWorld(pt, 5));
   ctx.restore();
 }
 function drawPolyHover(strokeCol, dash) {
@@ -1396,7 +1513,7 @@ function drawPolyDraft() {
   ctx.restore();
 }
 function drawActiveDrawing() {
-  if (mode === 'draw_divider' && polyPts.length === 1) drawDividerDraft();
+  if (mode === 'draw_divider' && polyPts.length >= 1) drawDividerDraft();
   else if (polyPts.length) drawPolyDraft();
 }
 function drawLiveScan(s) {
@@ -1447,7 +1564,9 @@ function draw() {
   drawRouteLayers(s, m);
   drawActiveDrawing();
   drawLiveScan(s);
-  if (document.getElementById('layer_outlines_cb')?.checked && Array.isArray(meta.furniture_outlines)) {
+  const outEl = document.getElementById('layer_outlines_cb');
+  const outlinesOn = outEl ? outEl.checked : showOutlines;
+  if (outlinesOn && Array.isArray(meta.furniture_outlines)) {
     drawFurnitureOutlines(meta.furniture_outlines);
   }
   if (meta.dock) drawDockMarker(meta.dock);
@@ -1707,10 +1826,10 @@ function bindUiEvents() {
     ['btn_zoom_in', () => setZoom(zoomFactor + 0.25)],
     ['btn_zoom_reset', () => setZoom(1)],
     ['btn_pause_resume', pauseOrResumeClean], ['btn_stop_clean', stopClean],
-    ['btn_dock', returnToDock], ['btn_estop', eStop],
+    ['btn_dock', returnToDock],
     ['draw_save_btn', finishPoly], ['draw_undo_btn', () => { polyPts.pop(); syncDrawButtons(); draw(); }],
     ['draw_cancel_btn', () => setMode('select')],
-    ['btn_reset_rooms', resetRooms], ['btn_preview', previewClean], ['btn_sim', simClean],
+    ['btn_preview', previewClean], ['btn_sim', simClean],
     ['btn_clean_sel', () => startClean(false)], ['btn_clean_all', () => startClean(true)],
     ['btn_calib_close', closeCalib], ['btn_calib_apply', applyCalib],
     ['btn_calib_cancel', cancelCalib], ['btn_calib_reset', resetCalib],
@@ -1722,7 +1841,7 @@ function bindUiEvents() {
   ];
   clicks.forEach(([id, fn]) => bindClick(id, fn));
   MAP_LAYER_IDS.forEach(([_k, id]) => document.getElementById(id)?.addEventListener('change', toggleMapLayers));
-  document.getElementById('layer_outlines_cb')?.addEventListener('change', () => { saveLayerPrefs(); draw(); });
+  document.getElementById('layer_outlines_cb')?.addEventListener('change', (ev) => { showOutlines = !!ev?.target?.checked; saveLayerPrefs(); draw(); });
   document.getElementById('rooms_select_all')?.addEventListener('change', (ev) => toggleAllRooms(ev.target.checked));
   document.getElementById('floor_select')?.addEventListener('change', (ev) => switchFloor(ev.target.value));
   document.getElementById('theme_select')?.addEventListener('change', (ev) => { applyTheme(ev.target.value); saveUiPrefs(); });
@@ -1751,12 +1870,14 @@ function handleKeydown(ev) {
   if (ev.key === 'Escape') {
     closeMenus();
     if (mode !== 'select' && mode !== 'nav') setMode('select');
+    else if (mode === 'select' && highlightedItem) { highlightedItem = null; renderLists(); draw(); }
     return;
   }
   if (mode !== 'draw_ko' && mode !== 'draw_bo' && mode !== 'draw_divider') return;
+  const minPts = mode === 'draw_divider' ? 2 : 3;
   if ((ev.ctrlKey || ev.metaKey) && String(ev.key).toLowerCase() === 'z' && polyPts.length > 0 && !isInteractiveTarget(ev.target)) {
     ev.preventDefault?.(); polyPts.pop(); syncDrawButtons(); draw();
-  } else if (mode !== 'draw_divider' && ev.key === 'Enter' && polyPts.length >= 3 && !isInteractiveTarget(ev.target)) {
+  } else if (ev.key === 'Enter' && polyPts.length >= minPts && !isInteractiveTarget(ev.target)) {
     ev.preventDefault?.(); void finishPoly();
   }
 }

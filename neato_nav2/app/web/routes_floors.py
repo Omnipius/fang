@@ -7,7 +7,8 @@ from functools import partial
 from aiohttp import web
 
 from map_yaml import is_placeholder_map, normalize_ros_map, parse_map_yaml
-from web.paths import activate_floor, create_floor, delete_floor, floor_paths, list_floors, rename_floor
+from web.nav2_manager_helpers import load_persisted_pose
+from web.paths import active_paths, activate_floor, create_floor, delete_floor, floor_paths, list_floors, rename_floor
 from zones_manager import ZonesManager
 
 
@@ -19,11 +20,12 @@ async def _read_json(request) -> dict:
         return {}
 
 
-def _reset_floor_overlays(mgr, mission=None) -> None:
+def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
     mgr.last_preview = {"waypoints": [], "segments": [], "stats": {}}
-    mgr.last_amcl = [0.0, 0.0, 0.0]
+    pose, known = load_persisted_pose(pose_path) if pose_path else ([0.0, 0.0, 0.0], False)
+    mgr.last_amcl, mgr.has_known_pose = pose, known
     if isinstance(getattr(mgr, "latest_status", None), dict):
-        mgr.latest_status["amcl"] = [0.0, 0.0, 0.0]
+        mgr.latest_status["amcl"] = list(pose)
     mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
     if mission is not None:
         mission.active_tracker = None
@@ -51,7 +53,7 @@ def _reload_mgr_for_floor(mgr, fp: dict, mission=None) -> dict:
     mgr.meta = meta
     mgr.zones_mgr = ZonesManager(fp["zones_json"])
     mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
-    _reset_floor_overlays(mgr, mission=mission)
+    _reset_floor_overlays(mgr, mission=mission, pose_path=fp["last_pose_json"])
     _refresh_mqtt(mgr)
     return meta
 

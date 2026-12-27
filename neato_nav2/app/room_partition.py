@@ -151,10 +151,64 @@ def _divider_base_masks(dividers: list, h: int, w: int, ox: float, oy: float, re
     return [base_mask_for_divider(d, h, w, ox, oy, res, div_w, _w2rc, _draw_line_mask) for d in dividers]
 
 
+def _divider_max_ext(h: int, w: int, res: float) -> int:
+    return max(cells_for_m(1.5, res, min_cells=30), max(h, w))
+
+
+def _has_valid_meta(meta: dict) -> bool:
+    return bool(meta) and "resolution" in meta and "origin" in meta
+
+
+def _clamp_rc(rc: tuple, h: int, w: int) -> tuple:
+    return (max(0, min(h - 1, rc[0])), max(0, min(w - 1, rc[1])))
+
+
+def _load_main_free_for_snap(map_pgm: str):
+    if not map_pgm or not os.path.exists(map_pgm):
+        return None
+    with Image.open(map_pgm) as im:
+        free = np.array(im.convert("L"), dtype=np.uint8) >= 230
+    return _largest_free_component(free) if np.any(free) else None
+
+
+def _copy_pts(pts: list) -> list:
+    return [list(p) for p in pts]
+
+
+def _snap_px_endpoints(px_pts: list, main_free: np.ndarray, div_bases: list, max_ext: int, h: int, w: int) -> tuple:
+    s0 = _clamp_rc(_extend_endpoint(px_pts[0], px_pts[1], main_free, div_bases, -1, max_steps=max_ext), h, w)
+    s1 = _clamp_rc(_extend_endpoint(px_pts[-1], px_pts[-2], main_free, div_bases, -1, max_steps=max_ext), h, w)
+    return s0, s1
+
+
+def _world_pts_to_rc(pts: list, h: int, ox: float, oy: float, res: float) -> list:
+    return [_w2rc(p[0], p[1], h, ox, oy, res) for p in pts]
+
+
+def _apply_snapped_ends(pts: list, s0: tuple, s1: tuple, h: int, ox: float, oy: float, res: float) -> list:
+    out = _copy_pts(pts)
+    out[0], out[-1] = _rc2w(s0[0], s0[1], h, ox, oy, res), _rc2w(s1[0], s1[1], h, ox, oy, res)
+    return out
+
+
+def snap_divider_endpoints_to_walls(pts: list, existing_dividers: list, meta: dict, map_pgm: str) -> list:
+    """Extend first and last polyline vertices outward to the nearest wall or existing divider."""
+    if len(pts) < 2 or not _has_valid_meta(meta):
+        return _copy_pts(pts)
+    main_free = _load_main_free_for_snap(map_pgm)
+    if main_free is None:
+        return _copy_pts(pts)
+    h, w = main_free.shape
+    res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
+    div_bases = _divider_base_masks(existing_dividers or [], h, w, ox, oy, res, max(2, cells_for_m(0.06, res)))
+    s0, s1 = _snap_px_endpoints(_world_pts_to_rc(pts, h, ox, oy, res), main_free, div_bases, _divider_max_ext(h, w, res), h, w)
+    return _apply_snapped_ends(pts, s0, s1, h, ox, oy, res)
+
+
 def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -> np.ndarray:
     h, w = main_free.shape
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
-    div_w, max_ext = max(2, cells_for_m(0.06, res)), cells_for_m(1.5, res, min_cells=30)
+    div_w, max_ext = max(2, cells_for_m(0.06, res)), _divider_max_ext(h, w, res)
     div_bases, div_img = _divider_base_masks(dividers, h, w, ox, oy, res, div_w), Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(div_img)
     for idx, d in enumerate(dividers):

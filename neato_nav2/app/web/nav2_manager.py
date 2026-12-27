@@ -30,11 +30,11 @@ from web.config import (
 )
 from web.mapping_mixin import MappingManagerMixin
 from web.nav2_manager_helpers import (
-    apply_idle_mode, build_nav_goal_payload, cached_state_fresh, checkpoint_before_fault,
+    apply_idle_mode, build_nav_goal_payload, cached_state_fresh, capture_fault_pose, checkpoint_before_fault,
     clean_outputs_exist, close_quiet, count_enabled_keepouts, current_state_snapshot,
     do_http_once, dock_msg_indicates_disconnect, empty_diag_snapshot, encode_json_req,
-    is_dock_retry_stop, mark_nav_idle, nav2_startup_error_msg, standby_state_snapshot,
-    stop_if_mapping, store_keepout_sync, terminate_proc_group,
+    is_dock_retry_stop, load_persisted_pose, mark_nav_idle, maybe_persist_pose, nav2_startup_error_msg,
+    preserve_or_update_amcl, standby_state_snapshot, stop_if_mapping, store_keepout_sync, terminate_proc_group,
 )
 from zones_manager import ZonesManager
 
@@ -75,7 +75,8 @@ class Nav2Manager(MappingManagerMixin):
         self.latest_status = _default_status()
         self.latest_scan = []
         self.nav_state = "error" if self.error_state else "standby"
-        self.last_amcl = [0.0, 0.0, 0.0]
+        self.last_amcl, self.has_known_pose = load_persisted_pose(ap["last_pose_json"], self.error_state)
+        self.latest_status["amcl"] = list(self.last_amcl)
         self.last_preview = {"waypoints": [], "segments": [], "stats": {}}
         self.last_activity_ts = time.monotonic()
         self._state_cache_ts = 0.0
@@ -264,7 +265,8 @@ class Nav2Manager(MappingManagerMixin):
         wake = self.ensure_started(timeout_s=45.0)
         if not wake.get("success"):
             return wake
-        res = self.call_driver("POST", "/internal/engage", timeout=30.0)
+        eng_body = {"last_known_amcl": list(self.last_amcl)} if getattr(self, "has_known_pose", False) else None
+        res = self.call_driver("POST", "/internal/engage", body=eng_body, timeout=30.0)
         if not res.get("success"):
             self._handle_engage_fail(res, keep_stack_on_fail)
             return res
@@ -372,6 +374,7 @@ class Nav2Manager(MappingManagerMixin):
         rec = self.diag.latch_fault(fault_code, message, ADDON_VERSION, mission_info, snap, room_metrics)
         self.error_state = self.diag.compact_error_summary(rec)
         self.logger.error(f"[FAULT_CAPTURED] code={fault_code} msg={message} pose={self.error_state.get('pose')} quads={self.error_state.get('clearances')}")
+        capture_fault_pose(self, snap, self.error_state)
         self.disengage()
         self.stack_mode = "error"
         self.nav_state = "error"
@@ -411,8 +414,9 @@ class Nav2Manager(MappingManagerMixin):
         }
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
-        self.last_amcl = [float(x), float(y), float(yaw)]
+        self.last_amcl, self.has_known_pose = [float(x), float(y), float(yaw)], True
         self.latest_status["amcl"] = list(self.last_amcl)
+        maybe_persist_pose(self, force=True)
         if not self.is_running():
             return {"success": True, "message": f"Pose noted for next wake ({x:.2f}, {y:.2f}, {yaw:.2f})"}
         return self.call_driver("POST", "/internal/initialpose", {"x": float(x), "y": float(y), "yaw": float(yaw)}, timeout=5.0)
@@ -433,10 +437,7 @@ class Nav2Manager(MappingManagerMixin):
         return "mapping" if self.stack_mode == "mapping" else (d.get("nav_state") or st.get("nav_state") or "idle")
 
     def _apply_status_fields(self, st: dict, now: float):
-        if st.get("amcl"):
-            self.last_amcl = list(st["amcl"])
-        if st.get("engaged"):
-            self.last_activity_ts = now
+        preserve_or_update_amcl(self, st, now)
 
     def _store_state_snapshot(self, d: dict, now: float) -> dict:
         with self._state_lock:

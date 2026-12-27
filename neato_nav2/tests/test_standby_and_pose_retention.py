@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Unit tests for HA device-sibling standby telemetry and persistent pose retention."""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app"))
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+
+from ros_stubs import install_ros_stubs
+
+install_ros_stubs()
+
+from driver import driver_services as ds
+from driver import internal_http as ih
+from web import config as wcfg
+from web import nav2_manager_helpers as nmh
+from web import routes_control_helpers as rch
+from web import routes_floors as rf
+
+
+def _make_pose_mgr():
+    return SimpleNamespace(
+        _state_lock=threading.RLock(),
+        error_state=None,
+        last_amcl=[0.0, 0.0, 0.0],
+        has_known_pose=False,
+        latest_status={"amcl": [0.0, 0.0, 0.0]},
+        latest_scan=[],
+        stack_mode="standby",
+        nav_state="standby",
+        last_activity_ts=0.0,
+        _state_cache_val=None,
+        _state_cache_ts=0.0,
+        _default_status_fn=wcfg._default_status,
+    )
+
+
+class StandbySiblingLookupTests(unittest.TestCase):
+    def test_device_sibling_resolution_and_cache(self):
+        siblings = json.dumps([
+            "switch.entryway_neato_vacuum_nav2_bridge",
+            "sensor.neato_vacuum_fuel_percent",
+            "binary_sensor.neato_vacuum_ext_power_present",
+            "binary_sensor.neato_vacuum_charging_active",
+            "button.neato_vacuum_clear_errors",
+        ])
+        with patch.object(wcfg, "SUPERVISOR_TOKEN", "tok"), \
+             patch.object(wcfg, "BRIDGE_SWITCH", "switch.entryway_neato_vacuum_nav2_bridge"), \
+             patch.dict(wcfg._HA_DEV_ENTITIES_CACHE, {"anchor": "", "ts": 0.0, "entities": []}, clear=True), \
+             patch.object(wcfg, "supervisor_request", return_value=(200, siblings)) as mock_req, \
+             patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NEATO_HA_FUEL_ENTITY", None)
+            os.environ.pop("NEATO_ENTITY_FUEL_SENSOR", None)
+            self.assertEqual(wcfg._ha_entity_for("sensor", "fuel_percent"), "sensor.neato_vacuum_fuel_percent")
+            self.assertEqual(wcfg._ha_entity_for("binary_sensor", "charging_active"), "binary_sensor.neato_vacuum_charging_active")
+            self.assertEqual(wcfg._ha_entity_for("button", "clear_errors"), "button.neato_vacuum_clear_errors")
+            self.assertEqual(mock_req.call_count, 1)
+
+    def test_standby_cache_calibrates_fuel_and_records_charging(self):
+        mgr = SimpleNamespace(_ha_standby_ts=0.0)
+        states = {
+            "sensor.neato_vacuum_fuel_percent": "80.0",
+            "binary_sensor.neato_vacuum_ext_power_present": "on",
+            "binary_sensor.neato_vacuum_charging_active": "on",
+        }
+        with patch.object(wcfg, "SUPERVISOR_TOKEN", "tok"), \
+             patch.object(wcfg, "BRIDGE_SWITCH", "switch.entryway_neato_vacuum_nav2_bridge"), \
+             patch.object(wcfg, "_ha_entity_for", side_effect=lambda d, s, _e="": f"{d}.neato_vacuum_{s}"), \
+             patch.object(wcfg, "_ha_get_state", side_effect=lambda eid: states.get(eid, "")), \
+             patch.object(wcfg, "calibrate_battery_pct", return_value=74.5):
+            rch._refresh_ha_standby_cache(mgr)
+        self.assertEqual(mgr.last_known_raw_fuel_pct, 80.0)
+        self.assertEqual(mgr.last_known_fuel_pct, 74.5)
+        self.assertEqual(mgr.last_known_ext_pwr, 1)
+        self.assertEqual(mgr.last_known_charging, 1)
+        self.assertTrue(mgr.standby_fuel_live)
+
+
+class PoseRetentionTests(unittest.TestCase):
+    def test_persist_and_load_pose_with_error_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "last_pose.json")
+            self.assertEqual(nmh.load_persisted_pose(p, {"pose": [1.5, -2.0, 0.4]}), ([1.5, -2.0, 0.4], True))
+            self.assertEqual(nmh.load_persisted_pose(p, None), ([0.0, 0.0, 0.0], False))
+            nmh.save_persisted_pose(p, [2.25, 3.5, 1.2])
+            self.assertEqual(nmh.load_persisted_pose(p, {"pose": [9.0, 9.0, 0.0]}), ([2.25, 3.5, 1.2], True))
+
+    def test_preserve_or_update_amcl_blocks_unengaged_origin(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": td}):
+                mgr = _make_pose_mgr()
+                nmh.preserve_or_update_amcl(mgr, {"engaged": True, "amcl": [3.2, 4.1, 0.5]}, 10.0)
+                self.assertTrue(mgr.has_known_pose)
+                self.assertEqual(mgr.last_amcl, [3.2, 4.1, 0.5])
+                st = {"engaged": False, "amcl": [0.0, 0.0, 0.0]}
+                nmh.preserve_or_update_amcl(mgr, st, 12.0)
+                self.assertEqual(mgr.last_amcl, [3.2, 4.1, 0.5])
+                self.assertEqual(st["amcl"], [3.2, 4.1, 0.5])
+                nmh.apply_idle_mode(mgr, 1)
+                self.assertEqual(mgr.latest_status["amcl"], [3.2, 4.1, 0.5])
+                p = os.path.join(td, "maps", "last_pose.json")
+                self.assertEqual(nmh.load_persisted_pose(p), ([3.2, 4.1, 0.5], True))
+
+    def test_capture_fault_pose_and_floor_reset_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"NEATO_DATA_DIR": td}):
+                mgr = _make_pose_mgr()
+                nmh.capture_fault_pose(mgr, {"status": {"amcl": [1.1, 2.2, 0.3]}}, {"pose": [1.4, 2.5, 0.6]})
+                self.assertEqual(mgr.last_amcl, [1.4, 2.5, 0.6])
+                self.assertTrue(mgr.has_known_pose)
+                p = os.path.join(td, "maps", "last_pose.json")
+                rf._reset_floor_overlays(mgr, pose_path=p)
+                self.assertEqual(mgr.last_amcl, [1.4, 2.5, 0.6])
+                self.assertEqual(mgr.latest_status["amcl"], [1.4, 2.5, 0.6])
+
+    def test_engage_seed_pose_preserves_near_origin_pose(self):
+        node = MagicMock(last_known_amcl=None)
+        node.srv_engage.return_value = SimpleNamespace(success=True, message="ok")
+        fake_trig = SimpleNamespace(Request=lambda: SimpleNamespace(), Response=lambda: SimpleNamespace())
+        with patch.object(ih, "Trigger", fake_trig):
+            ih._handle_post(node, "/internal/engage", {"last_known_amcl": [0.25, 0.15, 0.3]})
+        self.assertEqual(node.last_known_amcl, [0.25, 0.15, 0.3])
+
+        calls = []
+        drv = SimpleNamespace(
+            dock_staging_x=0.48, dock_staging_y=0.0, dock_staging_yaw=0.0,
+            _set_map_pose=lambda x, y, yaw: calls.append((x, y, yaw)),
+        )
+        ds.DriverServicesMixin._set_undocked_seed_pose(drv, [0.25, 0.15, 0.3])
+        self.assertEqual(calls, [(0.25, 0.15, 0.3)])
+
+
+if __name__ == "__main__":
+    unittest.main()

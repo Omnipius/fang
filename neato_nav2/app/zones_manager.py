@@ -13,7 +13,7 @@ import threading
 import numpy as np
 from PIL import Image, ImageDraw
 
-from room_partition import ROOM_PALETTE, migrate_legacy_dividers, partition_rooms_data
+from room_partition import ROOM_PALETTE, migrate_legacy_dividers, partition_rooms_data, snap_divider_endpoints_to_walls
 from web.paths import active_paths
 
 DEFAULT_ZONES_PATH = active_paths()["zones_json"]
@@ -122,7 +122,10 @@ class ZonesManager:
     def _parse_divider_pt(pt) -> list:
         if not isinstance(pt, (list, tuple)) or len(pt) < 2:
             raise ValueError("Each divider vertex must be [x, y]")
-        return [round(float(pt[0]), 3), round(float(pt[1]), 3)]
+        x, y = float(pt[0]), float(pt[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("Divider vertices must be finite numbers")
+        return [round(x, 3), round(y, 3)]
 
     def _clean_divider_points(self, points) -> list:
         if not isinstance(points, list) or len(points) < 2:
@@ -257,6 +260,7 @@ class ZonesManager:
         pts = self._clean_divider_points(points)
         with self.lock:
             divs = self.data.setdefault("room_dividers", [])
+            pts = snap_divider_endpoints_to_walls(pts, divs, meta, map_pgm)
             did = self._unique_id("div", {d["id"] for d in divs})
             created = {"id": did, "points": pts}
             divs.append(created)
