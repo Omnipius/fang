@@ -8,7 +8,11 @@ import math
 import os
 import signal
 import subprocess
+import threading
 import time
+
+
+_POSE_WRITE_LOCK = threading.Lock()
 
 
 def empty_diag_snapshot(latest_status: dict) -> dict:
@@ -135,13 +139,16 @@ def load_persisted_pose(path: str, error_state=None) -> tuple:
 def save_persisted_pose(path: str, pose: list) -> None:
     if not (path and is_valid_pose(pose)):
         return
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    payload = {"pose": [round(float(pose[0]), 4), round(float(pose[1]), 4), round(float(pose[2]), 4)]}
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
-        json.dump(payload, fp)
-        fp.write("\n")
-    os.replace(tmp, path)
+    with _POSE_WRITE_LOCK:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        payload = {"pose": [round(float(pose[0]), 4), round(float(pose[1]), 4), round(float(pose[2]), 4)]}
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+            json.dump(payload, fp)
+            fp.write("\n")
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp, path)
 
 
 def _pose_moved_enough(cur, prev) -> bool:
@@ -187,7 +194,9 @@ def _restore_cached_amcl_if_known(mgr, st: dict) -> None:
 
 def _apply_accepted_amcl(mgr, st: dict, amcl) -> None:
     mgr.last_amcl = _to_pose_triple(amcl)
-    if st.get("engaged") or not is_origin_pose(amcl):
+    if not is_origin_pose(amcl):
+        mgr.has_known_pose = True
+    elif int(st.get("pose_fix_seq") or 0) > 0:
         mgr.has_known_pose = True
     maybe_persist_pose(mgr, force=False)
 
@@ -212,7 +221,7 @@ def _extract_fault_pose(snap, error_state):
 
 def capture_fault_pose(mgr, snap, error_state) -> None:
     pose = _extract_fault_pose(snap, error_state)
-    if pose is not None and ((not is_origin_pose(pose)) or (not getattr(mgr, "has_known_pose", False))):
+    if pose is not None and not is_origin_pose(pose):
         mgr.last_amcl = pose
         mgr.has_known_pose = True
     maybe_persist_pose(mgr, force=True)

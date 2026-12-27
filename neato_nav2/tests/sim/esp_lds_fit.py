@@ -130,15 +130,18 @@ def _right_wall_pt(d_half_w: float, r: float, ang: float):
     return None
 
 
+def _maybe_append_rw_pt(rw_pts: list, d_half_w: float, deg: int, r: float, ang: float):
+    if _is_masked_post(deg) or len(rw_pts) >= 64:
+        return
+    pt = _right_wall_pt(d_half_w, r, ang)
+    if pt is not None:
+        rw_pts.append(pt)
+
+
 def _collect_pts(esp, use_full: bool) -> list:
-    d_half_w = esp.cfg.d_half_w
     rw_pts = []
     for deg, r, ang in _iter_samples(esp, use_full):
-        if _is_masked_post(deg):
-            continue
-        pt = _right_wall_pt(d_half_w, r, ang)
-        if pt is not None and len(rw_pts) < 64:
-            rw_pts.append(pt)
+        _maybe_append_rw_pt(rw_pts, esp.cfg.d_half_w, deg, r, ang)
     return rw_pts
 
 
@@ -187,20 +190,26 @@ def _finalize_protrusions(fit: dict, along_rem: float, d_goal: float, t_front: f
         fit["fr_step_ahead"] = False
 
 
+def _check_protrusion_sample(esp, deg: int, r: float, ang: float, step_x_max: float, close_x_max: float, fit: dict):
+    _check_front_box(esp, r * math.cos(ang), r * math.sin(ang), fit)
+    if _is_masked_post(deg):
+        return 0, 0
+    ang_w = ang - math.atan2(0.0135, r)
+    px, py = r * math.cos(ang_w), r * math.sin(ang_w)
+    intrude = int(_intrude_hit(px, -py, esp.cfg.turret_to_front_m, esp.cfg.d_half_w, fit))
+    step = int(_step_hit(px, py, step_x_max, close_x_max, esp.cfg.d_half_w, fit))
+    return intrude, step
+
+
 def _scan_protrusions(esp, use_full: bool, along_rem: float, d_goal: float, fit: dict):
-    d_half_w, t_front = esp.cfg.d_half_w, esp.cfg.turret_to_front_m
+    t_front = esp.cfg.turret_to_front_m
     step_x_max, close_x_max = t_front + 0.28, t_front + 0.14
     fr_step_hits = fr_intrude_hits = 0
     for deg, r, ang in _iter_samples(esp, use_full):
-        _check_front_box(esp, r * math.cos(ang), r * math.sin(ang), fit)
-        if _is_masked_post(deg):
-            continue
-        ang_w = ang - math.atan2(0.0135, r)
-        px, py = r * math.cos(ang_w), r * math.sin(ang_w)
-        fr_intrude_hits += int(_intrude_hit(px, -py, t_front, d_half_w, fit))
-        if _step_hit(px, py, step_x_max, close_x_max, d_half_w, fit):
-            fr_step_hits += 1
-            fit["fr_step_ahead"] = fit["fr_step_ahead"] or (fr_step_hits >= 2)
+        di, ds = _check_protrusion_sample(esp, deg, r, ang, step_x_max, close_x_max, fit)
+        fr_intrude_hits += di
+        fr_step_hits += ds
+    fit["fr_step_ahead"] = fit["fr_step_ahead"] or (fr_step_hits >= 2)
     _finalize_protrusions(fit, along_rem, d_goal, t_front, fr_intrude_hits)
 
 

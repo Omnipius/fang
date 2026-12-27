@@ -207,15 +207,17 @@ class WorldModel:
                 break
         return hit, min_clr
 
+    def _min_perimeter_clr(self, cx: float, cy: float, c: float, s: float) -> float:
+        return min(
+            (self.world_dist_at(cx + c * lx - s * ly, cy + s * lx + c * ly, bumper=True) for lx, ly in self._perimeter_pts),
+            default=9.9,
+        )
+
     def check_bumper_mask(self, cx: float, cy: float, cth: float) -> tuple:
         """Return (bumper_bitmask, min_clearance_m) for D-shape body at pose (cx, cy, cth)."""
         c, s = math.cos(cth), math.sin(cth)
         bmask = 0
-        min_clr = 9.9
-        for lx, ly in self._perimeter_pts:
-            d = self.world_dist_at(cx + c * lx - s * ly, cy + s * lx + c * ly, bumper=True)
-            if d < min_clr:
-                min_clr = d
+        min_clr = self._min_perimeter_clr(cx, cy, c, s)
         for bit, pts in self._bumper_zones:
             hit, min_clr = self._scan_bumper_zone(cx, cy, c, s, pts, min_clr)
             if hit:

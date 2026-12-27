@@ -66,6 +66,12 @@ _DOCK_THREAD = [None]
 _INDEX_HTML_CACHE = [None]
 
 
+def is_dock_job_running() -> bool:
+    """Return True when a background dock thread is currently alive."""
+    cur_t = _DOCK_THREAD[0]
+    return cur_t is not None and cur_t.is_alive()
+
+
 def _thread_joinable(t) -> bool:
     return t is not None and t.is_alive() and t is not threading.current_thread()
 

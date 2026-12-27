@@ -589,11 +589,12 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  // Apply slew-rate limits (allow responsive peel-away when very close to right wall while keeping normal turns/stops silky)
+  // Apply slew-rate limits (allow responsive peel-away when very close to tracked wall while keeping normal turns/stops silky)
   float dv_max = MAX_LIN_ACCEL * dt;
   float dw_max = MAX_ANG_ACCEL * dt;
+  bool peel_away = (wall_sensor_side != 0) && ((wall_sensor_side > 0) ? (w_t < w_cmd) : (w_t > w_cmd));
   if ((side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ||
-      (motion_profile == PROFILE_EDGE && w_t > w_cmd && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.011f)) {
+      (motion_profile == PROFILE_EDGE && peel_away && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.011f)) {
     dw_max = (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ? (1.25f * dt) : (1.15f * dt);
   }
   v_cmd += clampf(v_t - v_cmd, -dv_max, dv_max);

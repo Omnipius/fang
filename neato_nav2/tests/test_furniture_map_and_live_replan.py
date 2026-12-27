@@ -78,14 +78,11 @@ class _DummyTracker:
         return r, c
 
     def mark_rect(self, x0, y0, x1, y1):
-        for r in range(self.h):
-            wy = self.oy + (self.h - 1 - r) * self.res
-            if not (y0 <= wy <= y1):
-                continue
-            for c in range(self.w):
-                wx = self.ox + c * self.res
-                if x0 <= wx <= x1:
-                    self.grid[r, c] = True
+        xs = self.ox + np.arange(self.w) * self.res
+        ys = self.oy + (self.h - 1 - np.arange(self.h)) * self.res
+        row_mask = (y0 <= ys) & (ys <= y1)
+        col_mask = (x0 <= xs) & (xs <= x1)
+        self.grid[np.ix_(row_mask, col_mask)] = True
 
 
 class FurnitureMapAndLiveReplanTests(unittest.TestCase):

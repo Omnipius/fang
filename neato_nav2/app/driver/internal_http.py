@@ -90,18 +90,34 @@ def _segment_end_resp(node) -> dict:
     return {"success": True, "motion": metrics}
 
 
-def _extract_seed_pose(body: dict):
-    raw = body.get("last_known_amcl") if isinstance(body, dict) else None
-    if not isinstance(raw, (list, tuple)) or len(raw) < 3:
-        return None
+def _all_finite_3(x: float, y: float, yaw: float) -> bool:
+    import math
+    return math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)
+
+
+def _is_finite_non_origin_pose(x: float, y: float, yaw: float) -> bool:
+    return _all_finite_3(x, y, yaw) and (abs(x) >= 1e-4 or abs(y) >= 1e-4 or abs(yaw) >= 1e-4)
+
+
+def _parse_pose_3(raw):
     try:
-        return [float(raw[0]), float(raw[1]), float(raw[2])]
+        return float(raw[0]), float(raw[1]), float(raw[2])
     except (TypeError, ValueError):
         return None
 
 
+def _valid_raw_pose(raw) -> bool:
+    return isinstance(raw, (list, tuple)) and len(raw) >= 3
+
+
+def _extract_seed_pose(body: dict):
+    raw = body.get("last_known_amcl") if isinstance(body, dict) else None
+    parsed = _parse_pose_3(raw) if _valid_raw_pose(raw) else None
+    return list(parsed) if (parsed is not None and _is_finite_non_origin_pose(*parsed)) else None
+
+
 def _seed_node_last_known_amcl(node, body: dict) -> None:
-    if getattr(node, "last_known_amcl", None) is not None:
+    if getattr(node, "engaged", False):
         return
     pose = _extract_seed_pose(body)
     if pose is not None:

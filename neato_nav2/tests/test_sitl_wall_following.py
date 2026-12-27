@@ -126,6 +126,17 @@ class SitlWallFollowingTests(unittest.TestCase):
             if os.path.exists(pgm):
                 os.unlink(pgm)
 
+    def _graze_step_hook(self, harness, cfg, y_wall: float, grazed: list, post_gaps: list, orig_step, args):
+        vt, wt, phase, zid, planned_seg, active_clean = args
+        if (not grazed[0]) and harness.plant.true_x >= 0.75:
+            grazed[0] = True
+            harness.esp.edge_psi_trim = -0.04
+            self.assertTrue(harness.esp.on_bumper_mask(8, harness.plant.t_s))
+            self.assertEqual(harness.esp.edge_psi_trim, 0.0)
+        if 1.15 <= harness.plant.true_x <= 1.75 and vt > 0.04:
+            post_gaps.append((harness.plant.true_y - y_wall - cfg.d_half_w) * 1000.0)
+        return orig_step(vt, wt, phase, zid, planned_seg, active_clean)
+
     def _verify_graze_decay_run(self, harness, cfg, y_wall: float):
         harness.esp.edge_graze_cushion_m = harness.esp.side_graze_until_s = harness.esp.side_graze_window_s = 0.0
         harness.esp.side_graze_count = 0
@@ -133,18 +144,7 @@ class SitlWallFollowingTests(unittest.TestCase):
         y_tgt = y_wall + cfg.d_half_w + 0.020
         harness.set_start_pose(0.40, y_wall + cfg.d_half_w + 0.012, 0.0)
         grazed, post_gaps, orig_step = [False], [], harness._step_and_record
-
-        def _rec(vt, wt, phase, zid, planned_seg, active_clean):
-            if (not grazed[0]) and harness.plant.true_x >= 0.75:
-                grazed[0] = True
-                harness.esp.edge_psi_trim = -0.04
-                self.assertTrue(harness.esp.on_bumper_mask(8, harness.plant.t_s))
-                self.assertEqual(harness.esp.edge_psi_trim, 0.0)
-            if 1.15 <= harness.plant.true_x <= 1.75 and vt > 0.04:
-                post_gaps.append((harness.plant.true_y - y_wall - cfg.d_half_w) * 1000.0)
-            return orig_step(vt, wt, phase, zid, planned_seg, active_clean)
-
-        harness._step_and_record = _rec
+        harness._step_and_record = lambda *a: self._graze_step_hook(harness, cfg, y_wall, grazed, post_gaps, orig_step, a)
         harness.follow_goal((2.10, y_tgt), 0.0, False, "edge", "edge", "entryway", (0.40, y_tgt, 2.10, y_tgt), line_start=(0.40, y_tgt), active_clean=True)
         post_med = sorted(post_gaps)[len(post_gaps) // 2]
         self.assertEqual(len(harness.collisions), 0)

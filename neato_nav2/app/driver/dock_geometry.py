@@ -12,10 +12,10 @@ from driver.dock_geometry_helpers import (
 )
 
 
-def _collect_rear_pts(ranges: list, min_deg: int = 125, max_deg: int = 235) -> list:
+def _collect_rear_pts(ranges: list, min_deg: int = 125, max_deg: int = 235, lds_min_m: float = 0.16) -> list:
     if len(ranges) < 360:
         return []
-    return list(filter(None, (valid_rear_ray(ranges, d) for d in range(min_deg, max_deg + 1))))
+    return list(filter(None, (valid_rear_ray(ranges, d, lds_min_m=lds_min_m) for d in range(min_deg, max_deg + 1))))
 
 
 def _ols_linear_fit(xs: list, ys: list):
@@ -104,9 +104,9 @@ def _rear_window(rear_angle_deg: float) -> tuple:
     return ctr - 65, ctr + 65
 
 
-def fit_back_wall(ranges: list, min_deg: int = 115, max_deg: int = 245):
+def fit_back_wall(ranges: list, min_deg: int = 115, max_deg: int = 245, lds_min_m: float = 0.16):
     """Fit flat rear wall x = m*y + c via deterministic pair RANSAC and 2-pass OLS."""
-    pts = _collect_rear_pts(ranges, min_deg, max_deg)
+    pts = _collect_rear_pts(ranges, min_deg, max_deg, lds_min_m=lds_min_m)
     best_inliers = _ransac_back_wall(pts) if len(pts) >= 8 else None
     return _refine_wall_fit(pts, _ols_x_of_y(best_inliers)) if best_inliers else None
 
@@ -138,18 +138,18 @@ def _score_bumpout_cluster(cluster: list):
     return score, u_mid, w_u, med_p, len(cluster)
 
 
-def _collect_bumpout_cands(ranges: list, wall_fit: dict, min_deg: int, max_deg: int, max_u_m: float) -> list:
+def _collect_bumpout_cands(ranges: list, wall_fit: dict, min_deg: int, max_deg: int, max_u_m: float, lds_min_m: float = 0.16) -> list:
     m, c, nx, tx, ty = wall_fit["m"], wall_fit["c"], wall_fit["nx"], wall_fit["tx"], wall_fit["ty"]
-    raw = (bumpout_cand_for_pt(d, px, py, m, c, nx, tx, ty, max_u_m) for d, px, py in _collect_rear_pts(ranges, min_deg, max_deg))
+    raw = (bumpout_cand_for_pt(d, px, py, m, c, nx, tx, ty, max_u_m) for d, px, py in _collect_rear_pts(ranges, min_deg, max_deg, lds_min_m=lds_min_m))
     return list(filter(None, raw))
 
 
-def find_dock_bumpout(ranges: list, wall_fit: dict, min_deg: int = 115, max_deg: int = 245, max_u_m: float = 0.35) -> dict:
+def find_dock_bumpout(ranges: list, wall_fit: dict, min_deg: int = 115, max_deg: int = 245, max_u_m: float = 0.35, lds_min_m: float = 0.16) -> dict:
     """Detect the flat dock tower protruding from the fitted rear wall and return its center offset."""
     if wall_fit is None:
         return {"found": False}
     best = None
-    for cl in _cluster_protrusions(_collect_bumpout_cands(ranges, wall_fit, min_deg, max_deg, max_u_m)):
+    for cl in _cluster_protrusions(_collect_bumpout_cands(ranges, wall_fit, min_deg, max_deg, max_u_m, lds_min_m=lds_min_m)):
         best = better_min_cand(best, _score_bumpout_cluster(cl))
     if best is None:
         return {"found": False}
@@ -161,12 +161,12 @@ def _ols_y_of_x(pts: list):
     return _ols_linear_fit([p[1] for p in pts], [p[0] for p in pts])
 
 
-def _collect_right_wall_pts(ranges: list, dist_to_contacts: float) -> list:
-    return list(filter(None, (right_wall_pt_for_deg(ranges, d, dist_to_contacts) for d in range(225, 330))))
+def _collect_right_wall_pts(ranges: list, dist_to_contacts: float, lds_min_m: float = 0.16) -> list:
+    return list(filter(None, (right_wall_pt_for_deg(ranges, d, dist_to_contacts, lds_min_m=lds_min_m) for d in range(225, 330))))
 
 
-def _collect_left_wall_pts(ranges: list, dist_to_contacts: float) -> list:
-    return list(filter(None, (left_wall_pt_for_deg(ranges, d, dist_to_contacts) for d in range(30, 135))))
+def _collect_left_wall_pts(ranges: list, dist_to_contacts: float, lds_min_m: float = 0.16) -> list:
+    return list(filter(None, (left_wall_pt_for_deg(ranges, d, dist_to_contacts, lds_min_m=lds_min_m) for d in range(30, 135))))
 
 
 def _refit_side_wall(pts: list):
@@ -198,9 +198,9 @@ def _preferred_side_result(ps: str, res_r: tuple, res_l: tuple):
     return res_l if (ps == "left" and res_l[0]) else None
 
 
-def _fit_side_wall(ranges: list, dist_to_contacts: float, default_yaw: float, preferred_side: str = ""):
-    res_r = _fit_side_wall_pts(_collect_right_wall_pts(ranges, dist_to_contacts), default_yaw, "right")
-    res_l = _fit_side_wall_pts(_collect_left_wall_pts(ranges, dist_to_contacts), default_yaw, "left")
+def _fit_side_wall(ranges: list, dist_to_contacts: float, default_yaw: float, preferred_side: str = "", lds_min_m: float = 0.16):
+    res_r = _fit_side_wall_pts(_collect_right_wall_pts(ranges, dist_to_contacts, lds_min_m=lds_min_m), default_yaw, "right")
+    res_l = _fit_side_wall_pts(_collect_left_wall_pts(ranges, dist_to_contacts, lds_min_m=lds_min_m), default_yaw, "left")
     pref = _preferred_side_result(str(preferred_side or "").strip().lower(), res_r, res_l)
     return pref if pref is not None else _pick_closer_side(res_r, res_l)
 
@@ -266,7 +266,7 @@ def _resolve_rear_and_side(
     bump_found = bool(bump["found"])
     d_dock = float(bump["d_dock_face"]) if bump_found else d_back
     dist_to_contacts = max(0.05, (d_dock - bump_contact_offset_m) if bump_found else (d_back - wall_contact_offset_m))
-    side_ok, d_wall, side_yaw, right_n, wall_side = _fit_side_wall(ranges, dist_to_contacts, default_yaw, preferred_side=preferred_side)
+    side_ok, d_wall, side_yaw, right_n, wall_side = _fit_side_wall(ranges, dist_to_contacts, default_yaw, preferred_side=preferred_side, lds_min_m=lds_min_m)
     d_wall, ok, wall_side = _fallback_side_if_needed(ranges, dock_wall_target, back_fit_ok, bump_found, side_ok, d_wall, wall_side, preferred_side=preferred_side, lds_min_m=lds_min_m)
     return (back_fit_ok, d_back, back_n, d_dock, dist_to_contacts, side_ok, d_wall, side_yaw, right_n, wall_side) if ok else None
 
@@ -296,8 +296,8 @@ def _rear_fit_slope_bad(fit_b) -> bool:
     return fit_b is None or abs(fit_b[0]) >= 0.45
 
 
-def estimate_rear_dock_angle(ranges: list) -> float:
-    rear_pts = list(filter(None, (rear_dock_pt_for_deg(ranges, d) for d in range(160, 201))))
+def estimate_rear_dock_angle(ranges: list, lds_min_m: float = 0.16) -> float:
+    rear_pts = list(filter(None, (rear_dock_pt_for_deg(ranges, d, lds_min_m=lds_min_m) for d in range(160, 201))))
     fit_b = ols_y_of_x(rear_pts) if len(rear_pts) >= 8 else None
     if _rear_fit_slope_bad(fit_b):
         return 180.0
@@ -305,8 +305,8 @@ def estimate_rear_dock_angle(ranges: list) -> float:
     return round(rear_ang, 1) if 165.0 <= rear_ang <= 195.0 else 180.0
 
 
-def collect_dock_side_pts(ranges: list, degs=range(230, 320)) -> list:
-    return list(filter(None, (dock_side_pt_for_deg(ranges, d) for d in degs)))
+def collect_dock_side_pts(ranges: list, degs=range(230, 320), lds_min_m: float = 0.16) -> list:
+    return list(filter(None, (dock_side_pt_for_deg(ranges, d, lds_min_m=lds_min_m) for d in degs)))
 
 
 def _side_wall_fit_ok(m: float, b: float, inliers: list):
@@ -360,8 +360,8 @@ def measure_dock_from_scan(
     eff_ranges = _rotate_rear_ranges(ranges, dock_rear_angle_deg)
     eff_rear = 180.0 if (eff_ranges is not ranges) else float(dock_rear_angle_deg)
     min_d, max_d = _rear_window(eff_rear)
-    wall_fit = fit_back_wall(eff_ranges, min_deg=min_d, max_deg=max_d)
-    bump = find_dock_bumpout(eff_ranges, wall_fit, min_deg=min_d, max_deg=max_d) if wall_fit is not None else {"found": False}
+    wall_fit = fit_back_wall(eff_ranges, min_deg=min_d, max_deg=max_d, lds_min_m=lds_min_m)
+    bump = find_dock_bumpout(eff_ranges, wall_fit, min_deg=min_d, max_deg=max_d, lds_min_m=lds_min_m) if wall_fit is not None else {"found": False}
     bump_off, wall_off = _contact_offsets(turret_to_rear_m)
     rear_side = _resolve_rear_and_side(
         eff_ranges, wall_fit, bump, dock_wall_target, eff_rear, default_yaw,

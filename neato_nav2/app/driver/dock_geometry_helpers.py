@@ -5,9 +5,9 @@
 import math
 
 
-def valid_rear_ray(ranges: list, d: int):
+def valid_rear_ray(ranges: list, d: int, lds_min_m: float = 0.16):
     r = float(ranges[d % 360])
-    if math.isfinite(r) and 0.16 <= r <= 1.80:
+    if math.isfinite(r) and lds_min_m <= r <= 1.80:
         rad = math.radians(d)
         return (d, r * math.cos(rad), r * math.sin(rad))
     return None
@@ -59,33 +59,33 @@ def better_min_cand(best, cand):
     return best
 
 
-def right_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float):
+def right_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min_m: float = 0.16):
     r = float(ranges[d % 360])
-    if not (0.16 <= r <= 1.05):
+    if not (lds_min_m <= r <= 1.05):
         return None
     px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
     return (px, py) if (-0.95 <= py <= -0.14 and 0.02 <= (px + dist_to_contacts) <= 1.05) else None
 
 
-def left_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float):
+def left_wall_pt_for_deg(ranges: list, d: int, dist_to_contacts: float, lds_min_m: float = 0.16):
     r = float(ranges[d % 360])
-    if not (0.16 <= r <= 1.05):
+    if not (lds_min_m <= r <= 1.05):
         return None
     px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
     return (px, py) if (0.14 <= py <= 0.95 and 0.02 <= (px + dist_to_contacts) <= 1.05) else None
 
 
-def dock_side_pt_for_deg(ranges: list, d: int):
+def dock_side_pt_for_deg(ranges: list, d: int, lds_min_m: float = 0.16):
     r = ranges[d]
-    if not (0.16 <= r <= 0.85):
+    if not (lds_min_m <= r <= 0.85):
         return None
     px, py = r * math.cos(math.radians(d)), r * math.sin(math.radians(d))
     return (px, py) if (0.15 <= abs(py) <= 0.65 and -0.45 <= px <= 0.45) else None
 
 
-def rear_dock_pt_for_deg(ranges: list, d: int):
+def rear_dock_pt_for_deg(ranges: list, d: int, lds_min_m: float = 0.16):
     r = ranges[d]
-    if 0.16 <= r <= 1.20:
+    if lds_min_m <= r <= 1.20:
         a = math.radians(d)
         return (r * math.sin(a), r * math.cos(a))
     return None

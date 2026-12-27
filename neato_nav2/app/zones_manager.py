@@ -265,6 +265,7 @@ class ZonesManager:
             created = {"id": did, "points": pts}
             divs.append(created)
             zones = self.recompute_rooms(meta, map_pgm)
+            self._save_locked()
             return {"divider": copy.deepcopy(created), "cleaning_zones": zones}
 
     def delete_divider(self, div_id: str, meta: dict, map_pgm: str = "/data/maps/map.pgm") -> tuple:
@@ -275,13 +276,16 @@ class ZonesManager:
             if len(self.data["room_dividers"]) == before:
                 return False, copy.deepcopy(self.data.get("cleaning_zones", []))
             zones = self.recompute_rooms(meta, map_pgm)
+            self._save_locked()
             return True, zones
 
     def clear_dividers(self, meta: dict, map_pgm: str = "/data/maps/map.pgm") -> list:
         with self.lock:
             self.data["room_dividers"] = []
             self.data["room_labels"] = []
-            return self.recompute_rooms(meta, map_pgm)
+            zones = self.recompute_rooms(meta, map_pgm)
+            self._save_locked()
+            return zones
 
     @staticmethod
     def _apply_rename_entry(entry: dict, new_id: str, clean_name: str, color: str):

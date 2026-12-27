@@ -13,26 +13,28 @@ install_ros_stubs()
 
 
 class EscapeAndChairAvoidanceTests(unittest.TestCase):
-    def test_start_sealed_barstool_trap_triggers_escape(self):
+    @staticmethod
+    def _setup_escape_driver(start_clr: float, called: list):
         drv = make_stub_driver()
-        drv.engaged = True
-        drv.wheel_drops = False
-        drv.amcl_pose = [1.89, 14.01, 0.0]
-        drv.last_ranges = [1.0] * 360
-        drv.last_bump_event_mask = 0
-        drv._last_chamfer_err = 0.03
-        drv._point_live_clearance = lambda x, y: (0.22, False) if abs(x - 1.89) < 0.05 else (0.40, False)
-        called = []
+        drv.engaged, drv.wheel_drops = True, False
+        drv.amcl_pose, drv.last_ranges = [1.89, 14.01, 0.0], [1.0] * 360
+        drv.last_bump_event_mask, drv._last_chamfer_err = 0, 0.03
+        drv._point_live_clearance = lambda x, _y: (start_clr if abs(x - 1.89) < 0.05 else 0.40, False)
         drv._escape_open_space = lambda prefer_back=False: (called.append(prefer_back), True)[1]
         drv._clear_costmaps = lambda *a, **kw: None
         drv._compute_global_path = lambda *a, **kw: [(2.0, 14.0), (2.5, 14.0)] if called else []
+        return drv
+
+    def test_start_sealed_barstool_trap_triggers_escape(self):
+        called = []
+        drv = self._setup_escape_driver(0.22, called)
         pts = drv._plan_recovery_tiers(3.06, 14.01, 0.0, allow_goal_nudge=True)
         self.assertTrue(called, "Expected Tier 2 escape to run when start is costmap-sealed")
         self.assertTrue(pts)
 
         # Test open-space robot with blocked goal does NOT trigger blind Tier 2 escape
         called.clear()
-        drv._point_live_clearance = lambda x, y: (1.20, False) if abs(x - 1.89) < 0.05 else (0.40, False)
+        drv._point_live_clearance = lambda x, _y: (1.20 if abs(x - 1.89) < 0.05 else 0.40, False)
         pts_open = drv._plan_recovery_tiers(3.06, 14.01, 0.0, allow_goal_nudge=True)
         self.assertEqual(called, [], "Should NOT blind-escape when robot is in wide-open space")
         self.assertEqual(pts_open, [])

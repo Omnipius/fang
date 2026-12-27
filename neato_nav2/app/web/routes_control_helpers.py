@@ -166,55 +166,18 @@ def _update_last_known_fuel(mgr, status: dict):
 
 
 def _parse_ha_float(raw: str):
-    try:
-        val = float(raw)
-        return round(val, 1) if 0.0 < val <= 100.0 else None
-    except (TypeError, ValueError):
-        return None
+    from web.standby_helpers import parse_ha_float
+    return parse_ha_float(raw)
 
 
 def _parse_ha_ext_pwr(raw: str):
-    low = str(raw or "").strip().lower()
-    if low == "on":
-        return 1
-    return 0 if low == "off" else None
-
-
-def _ha_standby_poll_due(mgr, now: float) -> bool:
-    from web.config import BRIDGE_SWITCH, SUPERVISOR_TOKEN
-    if not (SUPERVISOR_TOKEN and BRIDGE_SWITCH):
-        return False
-    return (now - float(getattr(mgr, "_ha_standby_ts", 0.0) or 0.0)) >= 60.0
-
-
-def _apply_ha_standby_value(mgr, attr: str, val) -> None:
-    if val is not None:
-        setattr(mgr, attr, val)
-
-
-def _standby_fuel_entity(ha_entity_for) -> str:
-    import os
-    return ha_entity_for("sensor", "fuel_percent", "NEATO_HA_FUEL_ENTITY" if os.environ.get("NEATO_HA_FUEL_ENTITY") else "NEATO_ENTITY_FUEL_SENSOR")
-
-
-def _apply_standby_fuel(mgr, raw_fuel) -> None:
-    from web.config import calibrate_battery_pct
-    if raw_fuel is None:
-        return
-    mgr.last_known_raw_fuel_pct = raw_fuel
-    mgr.last_known_fuel_pct = round(float(calibrate_battery_pct(raw_fuel)), 1)
-    mgr.standby_fuel_live = True
+    from web.standby_helpers import parse_ha_ext_pwr
+    return parse_ha_ext_pwr(raw)
 
 
 def _refresh_ha_standby_cache(mgr) -> None:
-    from web.config import _ha_entity_for, _ha_get_state
-    now = time.monotonic()
-    if not _ha_standby_poll_due(mgr, now):
-        return
-    mgr._ha_standby_ts = now
-    _apply_standby_fuel(mgr, _parse_ha_float(_ha_get_state(_standby_fuel_entity(_ha_entity_for))))
-    _apply_ha_standby_value(mgr, "last_known_ext_pwr", _parse_ha_ext_pwr(_ha_get_state(_ha_entity_for("binary_sensor", "ext_power_present", "NEATO_HA_EXT_PWR_ENTITY"))))
-    _apply_ha_standby_value(mgr, "last_known_charging", _parse_ha_ext_pwr(_ha_get_state(_ha_entity_for("binary_sensor", "charging_active", "NEATO_HA_CHARGING_ENTITY"))))
+    from web.standby_helpers import refresh_standby_cache
+    refresh_standby_cache(mgr)
 
 
 def resolve_standby_telemetry(mgr, status: dict) -> tuple:
@@ -438,13 +401,19 @@ async def h_sleep(request):
     return await json_bg(sleep_stack, _ctx(request)["mgr"])
 
 
+def _stop_with_failsafe(mgr, mission, start_dock_fn, dock_after: bool) -> dict:
+    mission.cancel()
+    res = mgr.call_driver("POST", "/internal/stop", None, 5.0)
+    if mgr.is_running() and not (isinstance(res, dict) and res.get("success", False)):
+        mgr.disengage()
+        res = {"success": True, "message": "Stop RPC failed; bridge safely disengaged", "disengaged": True}
+    return _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after)
+
+
 async def h_stop(request):
     c = _ctx(request)
-    mgr, mission = c["mgr"], c["mission"]
     dock_after = bool((await read_json_dict(request)).get("dock", False))
-    mission.cancel()
-    res = await run_bg(mgr.call_driver, "POST", "/internal/stop", None, 5.0)
-    return web.json_response(_maybe_start_stop_dock(c["start_dock"], mgr, mission, res, dock_after))
+    return web.json_response(await run_bg(_stop_with_failsafe, c["mgr"], c["mission"], c["start_dock"], dock_after))
 
 
 def _maybe_start_stop_dock(start_dock_fn, mgr, mission, res, dock_after: bool) -> dict:

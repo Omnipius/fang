@@ -18,11 +18,15 @@ from map_furniture_layers import apply_furniture_sensor_layers
 from map_leg_cleanup import _extract_components_8conn, clean_leg_clusters
 
 
+def _stamp_row(mask: np.ndarray, r: int, c0: int, row: str) -> None:
+    for dc, ch in enumerate(row):
+        if ch == "#":
+            mask[r, c0 + dc] = True
+
+
 def _stamp_pattern(mask: np.ndarray, r0: int, c0: int, pattern: list) -> None:
     for dr, row in enumerate(pattern):
-        for dc, ch in enumerate(row):
-            if ch == "#":
-                mask[r0 + dr, c0 + dc] = True
+        _stamp_row(mask, r0 + dr, c0, row)
 
 
 def _comp_shapes(mask: np.ndarray) -> list:

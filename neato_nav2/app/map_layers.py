@@ -80,7 +80,7 @@ def _ensure_mirror_subdir(mirror_dir: str) -> bool:
 
 
 def _mirror_to_ha(path: str, maps_dir: str):
-    from web.paths import active_paths, ha_floor_mirror_dir
+    from web.paths import active_paths, ha_floor_mirror_dir, write_mirror_hash
     ap = active_paths()
     mirror_dir = ha_floor_mirror_dir()
     if os.path.abspath(maps_dir) == os.path.abspath(ap["maps_dir"]) and os.path.exists(path) and _ensure_mirror_subdir(mirror_dir):
@@ -88,16 +88,20 @@ def _mirror_to_ha(path: str, maps_dir: str):
         tmp = f"{dst}.tmp.{os.getpid()}"
         shutil.copy2(path, tmp)
         os.replace(tmp, dst)
+        if os.path.basename(path) in ("map.pgm", "map.yaml"):
+            write_mirror_hash(maps_dir, mirror_dir)
 
 
 def _read_yaml_meta(yaml_p: str) -> tuple:
-    state = [0.05, 0.0, 0.0]
+    from map_yaml import parse_map_yaml
     if not os.path.exists(yaml_p):
-        return tuple(state)
-    with open(yaml_p, "r", encoding="utf-8") as fp:
-        for ln in fp:
-            parse_yaml_meta_line(ln, state)
-    return tuple(state)
+        return (0.05, 0.0, 0.0)
+    try:
+        meta = parse_map_yaml(yaml_p)
+        orig = meta.get("origin") or [0.0, 0.0]
+        return (float(meta.get("resolution", 0.05)), float(orig[0]), float(orig[1]))
+    except Exception:
+        return (0.05, 0.0, 0.0)
 
 
 def _coerce_features_list(data) -> list:

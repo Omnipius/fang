@@ -3,6 +3,7 @@
 """Centralized data directory resolution, multi-floor layout, and idempotent legacy migration."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,79 @@ import threading
 
 DEFAULT_FLOOR_ID = "main_floor"
 _DEFAULT_FLOOR_NAME = "Main Floor"
-_PLACEHOLDER_MAPS_DIR = "/app/maps"
+_APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_PLACEHOLDER_MAPS_DIR = "/app/maps" if os.path.isdir("/app/maps") else os.path.abspath(os.path.join(_APP_DIR, "..", "maps"))
+
+
+def app_script_path(name: str) -> str:
+    """Resolve ROS 2 launch script path for both Docker (/app) and standalone checkouts."""
+    docker_p = os.path.join("/app", name)
+    return docker_p if os.path.exists(docker_p) else os.path.join(_APP_DIR, name)
+
+
+def compute_map_pair_sha256(dir_path: str) -> str:
+    """Hash raw bytes of map.pgm + map.yaml identically across Python and run.sh."""
+    pgm_p, yml_p = os.path.join(dir_path, "map.pgm"), os.path.join(dir_path, "map.yaml")
+    if not (os.path.isfile(pgm_p) and os.path.isfile(yml_p)):
+        return ""
+    h = hashlib.sha256()
+    for p in (pgm_p, yml_p):
+        with open(p, "rb") as fp:
+            h.update(fp.read())
+    return h.hexdigest()
+
+
+def write_mirror_hash(maps_dir: str, mirror_dir: str) -> None:
+    """Record current mirror map.pgm+map.yaml hash so self-mirrors don't look external."""
+    digest = compute_map_pair_sha256(mirror_dir)
+    if not digest:
+        return
+    os.makedirs(maps_dir, exist_ok=True)
+    tmp = os.path.join(maps_dir, f".ha_mirror.sha256.tmp.{os.getpid()}.{threading.get_ident()}")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write(f"{digest}\n")
+    os.replace(tmp, os.path.join(maps_dir, ".ha_mirror.sha256"))
+
+
+def _read_text_quiet(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            return fp.read().strip()
+    except OSError:
+        return ""
+
+
+def _copy_if_exists(src: str, dst: str) -> None:
+    if os.path.isfile(src):
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+_MIRROR_SYNC_FILES = (
+    "map.pgm", "map.yaml", "map_display.pgm", "map_lidar.pgm", "map_lidar.yaml",
+    "map_ir.pgm", "map_ir.yaml", "furniture_outlines.json",
+)
+
+
+def _mirror_needs_sync(maps_dir: str, mirror_dir: str) -> str:
+    new_hash = compute_map_pair_sha256(mirror_dir) if mirror_dir else ""
+    if not new_hash or new_hash == _read_text_quiet(os.path.join(maps_dir, ".ha_mirror.sha256")):
+        return ""
+    return new_hash
+
+
+def sync_floor_mirror_if_changed(maps_dir: str, floor_dir: str, mirror_dir: str) -> bool:
+    """Sync custom map files placed in a floor's HA mirror directory when map hash changed."""
+    if not _mirror_needs_sync(maps_dir, mirror_dir):
+        return False
+    for name in _MIRROR_SYNC_FILES:
+        _copy_if_exists(os.path.join(mirror_dir, name), os.path.join(maps_dir, name))
+    _copy_if_exists(os.path.join(mirror_dir, "dock_calibration.json"), os.path.join(floor_dir, "dock_calibration.json"))
+    lp = os.path.join(maps_dir, "last_pose.json")
+    if os.path.exists(lp):
+        os.remove(lp)
+    write_mirror_hash(maps_dir, mirror_dir)
+    return True
 
 
 def get_data_dir() -> str:

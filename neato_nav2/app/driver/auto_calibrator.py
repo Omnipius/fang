@@ -171,8 +171,8 @@ def compute_linear_odom_scale(d_odom_m: float, d_lidar_m: float) -> float:
 
 
 _PARAM_BOUNDS = {
-    "wheel_base_m": (0.18, 0.35), "d_front_x": (0.10, 0.25), "d_half_w": (0.12, 0.22),
-    "d_rear_r": (0.12, 0.25), "chassis_radius_m": (0.08, 0.40), "turret_to_front_m": (0.16, 0.35), "turret_to_rear_m": (0.05, 0.20),
+    "wheel_base_m": (0.18, 0.35), "d_front_x": (0.10, 0.40), "d_half_w": (0.12, 0.40),
+    "d_rear_r": (0.12, 0.40), "chassis_radius_m": (0.08, 0.40), "turret_to_front_m": (0.16, 0.35), "turret_to_rear_m": (0.05, 0.20),
     "laser_x_offset": (-0.18, 0.05), "laser_y_offset": (-0.08, 0.08),
     "wall_sensor_zero_mm": (-40.0, 120.0), "imu_pitch_zero_deg": (-10.0, 10.0), "imu_roll_zero_deg": (-10.0, 10.0),
 }
@@ -377,7 +377,7 @@ class AutoCalibrator:
     def _cal_rear_wall(self, driver, world_yaw: float, cand: dict):
         if not rotate_ok(driver.execute_rotate_primitive(wrap_angle(world_yaw + math.pi), wait_scan=True)):
             return
-        rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190)
+        rear_med = _arc_median(getattr(driver, "last_ranges", []), 170, 190, float(getattr(driver, "lds_min_range_m", 0.16)), float(getattr(driver, "lds_max_range_m", 5.05)))
         if rear_med is None or rear_med > 0.45:
             return
         mv = driver.execute_move_primitive(-(rear_med + 0.03), 0.05, stop_on_obstacle=True) or {}
@@ -421,9 +421,10 @@ class AutoCalibrator:
         return (None, None) if self._aborted(driver) else (cand, self._phase3_odom_check(driver))
 
     def _apply_and_persist_cal(self, driver, cand: dict, base: dict, odom_chk) -> dict:
-        sync_round_radius(cand, base)
-        cand["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        saved = save_kinematics(validate_calibrated_kinematics(cand, base))
+        validated = validate_calibrated_kinematics(cand, base)
+        sync_round_radius(validated, base)
+        validated["calibrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        saved = save_kinematics(validated)
         driver.kinematics = saved
         if getattr(driver, "motion_tracker", None) is not None:
             driver.motion_tracker.wall_sensor_zero_mm = float(saved.get("wall_sensor_zero_mm", 0.0))

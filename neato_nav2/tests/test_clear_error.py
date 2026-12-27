@@ -14,6 +14,15 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 
+def _register_stub_mod(mod_name: str, attrs: dict):
+    if mod_name in sys.modules:
+        return
+    m = types.ModuleType(mod_name)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    sys.modules[mod_name] = m
+
+
 def _install_driver_stubs():
     """Install minimal ROS message stubs only when running outside ROS 2."""
     for mod_name, attrs in (
@@ -23,11 +32,7 @@ def _install_driver_stubs():
         ("std_srvs", {}),
         ("std_srvs.srv", {"Trigger": type("Trigger", (), {})}),
     ):
-        if mod_name not in sys.modules:
-            m = types.ModuleType(mod_name)
-            for k, v in attrs.items():
-                setattr(m, k, v)
-            sys.modules[mod_name] = m
+        _register_stub_mod(mod_name, attrs)
 
 
 _install_driver_stubs()

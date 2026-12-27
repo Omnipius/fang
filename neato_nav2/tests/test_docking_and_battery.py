@@ -169,6 +169,26 @@ class DockingAndBatteryTests(unittest.TestCase):
         self.assertTrue(any("91% / 80%, raw 95%, 1200mA" in m for m in msgs), msgs)
         self.assertTrue(any("86% / 80%, raw 92%, 250mA" in m for m in msgs), msgs)
 
+    @staticmethod
+    def _stub_ha_fuel(bad_fuel: str, eid: str) -> str:
+        if eid == "sensor.neato_vacuum_fuel_percent":
+            return bad_fuel
+        return "0" if "mah" in eid else "off"
+
+    def _assert_bad_fuel_strings_rejected(self):
+        orig_get, orig_btn = mission_helpers._ha_get_state, mission_helpers._ha_press_button
+        runner = object.__new__(web_status.CleanMissionRunner)
+        runner.cancel_ev = threading.Event()
+        runner.cancel_ev.wait = lambda timeout=None: False
+        runner._set_msg = lambda _m: None
+        mission_helpers._ha_press_button = lambda _eid: None
+        try:
+            for bad_fuel in ("nan", "inf", "-inf", "150", "0", "-5", "unavailable"):
+                mission_helpers._ha_get_state = lambda eid, bf=bad_fuel: self._stub_ha_fuel(bf, eid)
+                self.assertFalse(runner._poll_recharge_done(80.0, 600.0), bad_fuel)
+        finally:
+            mission_helpers._ha_get_state, mission_helpers._ha_press_button = orig_get, orig_btn
+
     def test_recharge_ready_and_poll_edge_cases(self):
         rr = web_status.CleanMissionRunner._recharge_ready
         # Bulk & boundary current gating
@@ -189,23 +209,7 @@ class DockingAndBatteryTests(unittest.TestCase):
         self.assertFalse(rr("", 1200.0, 95.0, 80.0, 900.0))
         self.assertTrue(rr("unavailable", 0.0, 90.0, 80.0, 600.0))
         self.assertFalse(rr("on", 0.0, float("nan"), 80.0, 1800.0))
-        # _poll_recharge_done rejects non-finite / out-of-range fuel strings
-        orig_get = mission_helpers._ha_get_state
-        orig_btn = mission_helpers._ha_press_button
-        runner = object.__new__(web_status.CleanMissionRunner)
-        runner.cancel_ev = threading.Event()
-        runner.cancel_ev.wait = lambda timeout=None: False
-        runner._set_msg = lambda _m: None
-        mission_helpers._ha_press_button = lambda _eid: None
-        try:
-            for bad_fuel in ("nan", "inf", "-inf", "150", "0", "-5", "unavailable"):
-                mission_helpers._ha_get_state = lambda eid, bf=bad_fuel: (
-                    bf if eid == "sensor.neato_vacuum_fuel_percent" else ("0" if "mah" in eid else "off")
-                )
-                self.assertFalse(runner._poll_recharge_done(80.0, 600.0), bad_fuel)
-        finally:
-            mission_helpers._ha_get_state = orig_get
-            mission_helpers._ha_press_button = orig_btn
+        self._assert_bad_fuel_strings_rejected()
 
     def test_telemetry_frame_calibrates_fuel_pct(self):
         drv = make_stub_driver()

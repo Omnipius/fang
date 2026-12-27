@@ -21,7 +21,7 @@ mkdir -p "${ACTIVE_MAPS_DIR}" "${ACTIVE_FLOOR_DIR}"
 # Allow users to supply a custom floorplan map under the HA mirror directory for the active floor
 if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.yaml" ]; then
     MIRROR_HASH_FILE="${ACTIVE_MAPS_DIR}/.ha_mirror.sha256"
-    NEW_MIRROR_HASH="$(sha256sum "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MIRROR_DIR}/map.yaml" | sha256sum | awk '{print $1}')"
+    NEW_MIRROR_HASH="$(python3 -c "import sys; sys.path.insert(0, '/app'); from web.paths import compute_map_pair_sha256; print(compute_map_pair_sha256('${ACTIVE_MIRROR_DIR}'))")"
     OLD_MIRROR_HASH=""
     if [ -f "${MIRROR_HASH_FILE}" ]; then
         OLD_MIRROR_HASH="$(cat "${MIRROR_HASH_FILE}" 2>/dev/null || true)"
@@ -53,6 +53,16 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -
         fi
     elif [ "${HA_MAP_CHANGED}" = "1" ]; then
         rm -f "${ACTIVE_FLOOR_DIR}/dock_calibration.json"
+    fi
+    if [ "${HA_MAP_CHANGED}" = "1" ]; then
+        rm -f "${ACTIVE_MAPS_DIR}/last_pose.json"
+        if [ -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" ]; then
+            cp -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
+        else
+            rm -f "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
+        fi
+    elif [ ! -f "${ACTIVE_MAPS_DIR}/furniture_outlines.json" ] && [ -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" ]; then
+        cp -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
     fi
     if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.raw.pgm" ]; then
         if [ -f "${ACTIVE_MIRROR_DIR}/map.raw.pgm" ]; then

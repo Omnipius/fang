@@ -62,9 +62,9 @@ def fmt_wall_err(m: dict, eff_target: float, use_side_wall: bool) -> str:
     return "disabled"
 
 
-def valid_fwd_range(r) -> bool:
+def valid_fwd_range(r, lds_min_m: float = 0.14) -> bool:
     rf = float(r)
-    return math.isfinite(rf) and 0.14 <= rf <= 5.0
+    return math.isfinite(rf) and lds_min_m <= rf <= 5.0
 
 
 def steer_loop_step(owner, scan_ev, lat_off: float, use_side_wall: bool, eff_target: float, last_steer_ts: float) -> tuple:
@@ -82,6 +82,27 @@ def dock_staging_xy(owner, offsets: tuple, i: int) -> tuple:
     yaw = float(getattr(owner, "dock_staging_yaw", 0.0) or 0.0)
     cy, sy = math.cos(yaw), math.sin(yaw)
     return owner.dock_staging_x + dx_l * cy - dy_l * sy, owner.dock_staging_y + dx_l * sy + dy_l * cy
+
+
+def _triple_all_finite(x: float, y: float, yaw: float) -> bool:
+    return math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)
+
+
+def _seed_triple_finite_non_origin(x: float, y: float, yaw: float) -> bool:
+    return _triple_all_finite(x, y, yaw) and (abs(x) >= 1e-4 or abs(y) >= 1e-4 or abs(yaw) >= 1e-4)
+
+
+def _seed_within_map(owner, x: float, y: float) -> bool:
+    if not hasattr(owner, "_pose_in_static_bounds") or getattr(owner, "_static_map", None) is None:
+        return True
+    return bool(owner._pose_in_static_bounds(x, y))
+
+
+def valid_undocked_seed(owner, saved) -> bool:
+    if not saved or len(saved) < 3:
+        return False
+    x, y, yaw = float(saved[0]), float(saved[1]), float(saved[2])
+    return _seed_triple_finite_non_origin(x, y, yaw) and _seed_within_map(owner, x, y)
 
 
 def _dock_frame_delta(owner) -> tuple:

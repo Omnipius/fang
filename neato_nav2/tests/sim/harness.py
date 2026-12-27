@@ -92,16 +92,17 @@ class VirtualSlugoHarness:
         mx, my, mth = self.esp.est_pose()
         self.drv.amcl_pose = [mx, my, mth]
 
-    def _apply_chamfer_fix(self, res: dict, cur_x: float, cur_y: float, cur_yaw: float, moving: bool):
+    @staticmethod
+    def _blend_chamfer_pose(res: dict, cur_x: float, cur_y: float, cur_yaw: float, moving: bool) -> tuple:
         bx, by, byaw = float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"])
-        tier = int(res.get("tier", 1))
-        if tier == 1 and moving:
+        if int(res.get("tier", 1)) == 1 and moving:
             alpha = 0.85 if float(res["best_err"]) < 0.055 else 0.50
-            nx = cur_x + alpha * (bx - cur_x)
-            ny = cur_y + alpha * (by - cur_y)
-            nyaw = _wrap_angle(cur_yaw + alpha * _wrap_angle(byaw - cur_yaw))
-        else:
-            nx, ny, nyaw = bx, by, byaw
+            return cur_x + alpha * (bx - cur_x), cur_y + alpha * (by - cur_y), _wrap_angle(cur_yaw + alpha * _wrap_angle(byaw - cur_yaw))
+        return bx, by, byaw
+
+    def _apply_chamfer_fix(self, res: dict, cur_x: float, cur_y: float, cur_yaw: float, moving: bool):
+        tier = int(res.get("tier", 1))
+        nx, ny, nyaw = self._blend_chamfer_pose(res, cur_x, cur_y, cur_yaw, moving)
         new_tyaw = _wrap_angle(nyaw - self.plant.odom_th)
         ct, st = math.cos(new_tyaw), math.sin(new_tyaw)
         new_tx = nx - (ct * self.plant.odom_x - st * self.plant.odom_y)
@@ -111,13 +112,7 @@ class VirtualSlugoHarness:
         self.drv.amcl_pose = [nx, ny, nyaw]
         if tier >= 2:
             self.drv._last_reseed_ts = self.plant.t_s
-        self.loc_fixes.append({
-            "t": round(self.plant.t_s, 1),
-            "tier": tier,
-            "dpos": res["dpos"],
-            "dyaw_deg": res["dyaw_deg"],
-            "err": res["best_err"],
-        })
+        self.loc_fixes.append({"t": round(self.plant.t_s, 1), "tier": tier, "dpos": res["dpos"], "dyaw_deg": res["dyaw_deg"], "err": res["best_err"]})
 
     def _chamfer_env_ready(self, res: dict) -> bool:
         return bool(self.cfg.save_live_env and res.get("ok") and abs(self.plant.vth) < 0.12)

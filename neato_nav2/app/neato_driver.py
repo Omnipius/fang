@@ -144,9 +144,9 @@ class NeatoDriver(
             self.dock_wall_side = str(cal["dock_wall_side"]).strip().lower()
 
     def _apply_saved_dock_wall_target(self, cal: dict):
-        self._apply_saved_dock_wall_side(cal)
         if self.dock_wall_target > 0.0:
             return
+        self._apply_saved_dock_wall_side(cal)
         wt = float(cal.get("dock_wall_target_m", 0.0))
         wy = float(cal.get("dock_wall_yaw_ref_rad", self.dock_wall_yaw_ref))
         if math.isfinite(wt) and wt > 0.0 and math.isfinite(wy):

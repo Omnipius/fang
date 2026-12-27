@@ -142,6 +142,14 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       queue_aux(bcmd);
       return;
     }
+    if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_rpm < 100) {
+      clean_motor_rearm_ms = now_ms;
+      char scmd[48];
+      snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);
+      queue_aux("SetMotor SideBrushEnable");
+      queue_aux(scmd);
+      return;
+    }
   }
 
   bool tap_healthy = lds_tap_active && (now_ms - lds_tap_last_scan_ms < 1500);

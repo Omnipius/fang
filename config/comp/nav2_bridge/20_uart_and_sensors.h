@@ -20,9 +20,9 @@ inline void parse_motors(const std::string &payload) {
       brush_rpm = atoi(lp + 10);
     } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
       side_brush_rpm = atoi(lp + 14);
-      cap_side_brush = true;
+      if (side_brush_rpm > 0) cap_side_brush = true;
     } else if (ll > 13 && strncmp(lp, "SideBrush_mA,", 13) == 0) {
-      cap_side_brush = true;
+      if (atoi(lp + 13) > 0) cap_side_brush = true;
     }
     if (!nl) break;
     p = nl + 1;
@@ -293,7 +293,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           handle_side_graze = true;
           side_graze_until_ms = now_ms + 550;
           side_graze_dir = (bmask == 8) ? 1.0f : -1.0f;
-          if (bmask == 8) {
+          if (wall_sensor_side != 0 && bmask == (wall_sensor_side > 0 ? 1 : 8)) {
             if (edge_psi_trim < 0.0f) edge_psi_trim = 0.0f;
             if (new_graze_ep) {
               edge_graze_cushion_m = fminf(0.012f, edge_graze_cushion_m + 0.004f);

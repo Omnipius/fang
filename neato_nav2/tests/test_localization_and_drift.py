@@ -74,19 +74,20 @@ def _build_symmetric_square_map() -> tuple:
     return _build_seg_map(100, 100, 0.05, segs, _in_square_room), segs
 
 
+def _seg_ray_t(tx: float, ty: float, dx: float, dy: float, seg):
+    x1, y1, x2, y2 = seg
+    sx, sy = x2 - x1, y2 - y1
+    den = dx * sy - dy * sx
+    if abs(den) < 1e-8:
+        return None
+    qpx, qpy = x1 - tx, y1 - ty
+    t, u = (qpx * sy - qpy * sx) / den, (qpx * dy - qpy * dx) / den
+    return t if t >= 0.16 and 0.0 <= u <= 1.0 else None
+
+
 def _ray_hit_dist(tx: float, ty: float, dx: float, dy: float, segs) -> float:
-    best_t = 5.0
-    for x1, y1, x2, y2 in segs:
-        sx, sy = x2 - x1, y2 - y1
-        den = dx * sy - dy * sx
-        if abs(den) < 1e-8:
-            continue
-        qpx, qpy = x1 - tx, y1 - ty
-        t = (qpx * sy - qpy * sx) / den
-        u = (qpx * dy - qpy * dx) / den
-        if 0.16 <= t < best_t and 0.0 <= u <= 1.0:
-            best_t = t
-    return best_t
+    hits = [t for seg in segs if (t := _seg_ray_t(tx, ty, dx, dy, seg)) is not None]
+    return min([5.0, *hits])
 
 
 def _raycast_segments(rx: float, ry: float, rth: float, segs, lx: float = -0.0929, ly: float = -0.0007) -> list:
@@ -125,14 +126,15 @@ class LocalizationAndDriftTests(unittest.TestCase):
         self.assertEqual(res.get("tier"), 2)
         self.assertLess(math.hypot(res["best_x"] - self.tx, res["best_y"] - self.ty), 0.08)
 
+    def _inject_clutter(self, scan: list) -> list:
+        cluttered = list(scan)
+        hit_degs = [d for d in range(0, 360, 3) if cluttered[d] < 4.5]
+        for deg in hit_degs[4::5]:
+            cluttered[deg] = max(0.35, cluttered[deg] - 0.45)
+        return cluttered
+
     def test_chamfer_tier2_tolerates_unmodeled_clutter(self):
-        cluttered = list(self.scan)
-        hits = 0
-        for deg in range(0, 360, 3):
-            if cluttered[deg] < 4.5:
-                hits += 1
-                if hits % 5 == 0:
-                    cluttered[deg] = max(0.35, cluttered[deg] - 0.45)
+        cluttered = self._inject_clutter(self.scan)
         res = neato_driver.NeatoDriver._chamfer_track_step(
             self.smap, cluttered, self.tx - 0.35, self.ty + 0.25, self.tyaw - math.radians(22.0),
             allow_wide=True, allow_full_yaw=False,

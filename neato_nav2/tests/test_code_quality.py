@@ -7,18 +7,24 @@ import os
 import subprocess
 import unittest
 
+from _quality_helpers import find_js_cog_violations, py_cognitive_complexity
+
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 NEATO_ROOT = os.path.join(REPO_ROOT, "neato_nav2")
+APP_JS_PATH = os.path.join(NEATO_ROOT, "app", "static", "app.js")
 
 # Temporary allowlist for monoliths slated for Phases 5-6. Shrinks to empty by Phase 7.
 LEGACY_LINE_ALLOWLIST = set()
 
 LEGACY_CC_ALLOWLIST = set()
+LEGACY_COG_ALLOWLIST = set()
 
 HARD_LINE_CAP = 1000
 TARGET_LINE_CAP = 500
 MAX_CC = 5
 TARGET_CC = 5
+MAX_COG = 5
+MAX_JS_COG = 6
 
 
 def _py_entry(dirpath: str, fn: str) -> tuple:
@@ -48,16 +54,30 @@ def _cyclomatic_complexity(node) -> int:
     return score
 
 
+def _fn_cc_label(node):
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    cc = _cyclomatic_complexity(node)
+    return f"{node.name}@L{node.lineno} (cc={cc})" if cc > MAX_CC else None
+
+
+def _fn_cog_label(node):
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    cog = py_cognitive_complexity(node)
+    return f"{node.name}@L{node.lineno} (cog={cog})" if cog > MAX_COG else None
+
+
 def _find_cc_violations(path: str) -> list:
     with open(path, encoding="utf-8") as fp:
         tree = ast.parse(fp.read(), filename=path)
-    bad = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            cc = _cyclomatic_complexity(node)
-            if cc > MAX_CC:
-                bad.append(f"{node.name}@L{node.lineno} (cc={cc})")
-    return bad
+    return [lbl for node in ast.walk(tree) if (lbl := _fn_cc_label(node))]
+
+
+def _find_cog_violations(path: str) -> list:
+    with open(path, encoding="utf-8") as fp:
+        tree = ast.parse(fp.read(), filename=path)
+    return [lbl for node in ast.walk(tree) if (lbl := _fn_cog_label(node))]
 
 
 def _find_version_assertions(path: str) -> list:
@@ -103,6 +123,22 @@ class CodeQualityGateTests(unittest.TestCase):
             if bad:
                 violations.append(f"{rel}: {', '.join(bad)}")
         self.assertEqual(violations, [], "Complexity violations (must be <= 5):\n" + "\n".join(violations))
+
+    def test_python_cognitive_complexity_under_limit(self):
+        violations = []
+        for rel, full in _iter_python_files():
+            if rel in LEGACY_COG_ALLOWLIST:
+                continue
+            bad = _find_cog_violations(full)
+            if bad:
+                violations.append(f"{rel}: {', '.join(bad)}")
+        self.assertEqual(violations, [], f"Python cognitive complexity violations (must be <= {MAX_COG}):\n" + "\n".join(violations))
+
+    def test_js_cognitive_complexity_under_limit(self):
+        if not os.path.exists(APP_JS_PATH):
+            self.skipTest("app.js not present")
+        bad = find_js_cog_violations(APP_JS_PATH, MAX_JS_COG)
+        self.assertEqual(bad, [], f"app.js cognitive complexity violations (must be <= {MAX_JS_COG}):\n" + "\n".join(bad))
 
     def test_no_version_assertions_in_tests(self):
         violations = [f"{rel}:{hit}" for rel, full in _iter_python_files() if _is_checked_test_file(rel, full) for hit in _find_version_assertions(full)]

@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Standby battery, dock, and charging telemetry helpers (HA Supervisor + optional TCP fallback)."""
+
+import os
+import threading
+import time
+
+_STANDBY_LOCK = threading.Lock()
+
+
+def parse_ha_float(raw: str):
+    try:
+        val = float(raw)
+        return round(val, 1) if 0.0 <= val <= 100.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_ha_ext_pwr(raw: str):
+    low = str(raw or "").strip().lower()
+    if low == "on":
+        return 1
+    return 0 if low == "off" else None
+
+
+def fuel_entity_override_key() -> str:
+    return "NEATO_HA_FUEL_ENTITY" if os.environ.get("NEATO_HA_FUEL_ENTITY") else "NEATO_ENTITY_FUEL_SENSOR"
+
+
+def charging_entity_override_key() -> str:
+    return "NEATO_HA_CHARGING_ENTITY" if os.environ.get("NEATO_HA_CHARGING_ENTITY") else "NEATO_ENTITY_CHARGING_BINARY"
+
+
+def _apply_standby_fuel(mgr, raw_fuel, calibrate_fn) -> None:
+    if raw_fuel is None:
+        mgr.standby_fuel_live = False
+        return
+    mgr.last_known_raw_fuel_pct = raw_fuel
+    mgr.last_known_fuel_pct = round(float(calibrate_fn(raw_fuel)), 1)
+    mgr.standby_fuel_live = True
+
+
+def _apply_ha_opt(mgr, attr: str, val) -> None:
+    if val is not None:
+        setattr(mgr, attr, val)
+
+
+def _ha_poll_ready(mgr, now: float) -> bool:
+    from web.config import BRIDGE_SWITCH, SUPERVISOR_TOKEN
+    if not (SUPERVISOR_TOKEN and BRIDGE_SWITCH):
+        return False
+    prev = getattr(mgr, "_ha_standby_ts", None)
+    return prev is None or (now - float(prev)) >= 60.0
+
+
+def _refresh_ha_locked(mgr, now: float) -> None:
+    from web.config import _ha_entity_for, _ha_get_state, calibrate_battery_pct
+    mgr._ha_standby_ts = now
+    fuel_ent = _ha_entity_for("sensor", "fuel_percent", fuel_entity_override_key())
+    pwr_ent = _ha_entity_for("binary_sensor", "ext_power_present", "NEATO_HA_EXT_PWR_ENTITY")
+    chg_ent = _ha_entity_for("binary_sensor", "charging_active", charging_entity_override_key())
+    raw_fuel = parse_ha_float(_ha_get_state(fuel_ent)) if fuel_ent else None
+    _apply_standby_fuel(mgr, raw_fuel, calibrate_battery_pct)
+    if pwr_ent:
+        _apply_ha_opt(mgr, "last_known_ext_pwr", parse_ha_ext_pwr(_ha_get_state(pwr_ent)))
+    if chg_ent:
+        mgr.last_known_charging = parse_ha_ext_pwr(_ha_get_state(chg_ent))
+    else:
+        mgr.last_known_charging = None
+
+
+def _tcp_standby_poll_due(mgr, now: float) -> bool:
+    from web.config import ROBOT_HOST, SUPERVISOR_TOKEN
+    if SUPERVISOR_TOKEN or os.environ.get("NEATO_STANDBY_TCP_POLL", "").strip() != "1":
+        return False
+    if not ROBOT_HOST:
+        return False
+    prev = getattr(mgr, "_tcp_standby_ts", None)
+    return prev is None or (now - float(prev)) >= 120.0
+
+
+def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
+    if key in kv:
+        setattr(mgr, attr, 1 if str(kv.get(key)).strip() in ("1", "true", "on") else 0)
+
+
+def _refresh_tcp_standby(mgr, now: float) -> None:
+    from web.config import ROBOT_HOST, ROBOT_PORT, calibrate_battery_pct
+    from kinematics_calibrator_helpers import poll_charger_via_tcp
+    mgr._tcp_standby_ts = now
+    kv = poll_charger_via_tcp(ROBOT_HOST, ROBOT_PORT) or {}
+    _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), calibrate_battery_pct)
+    _apply_tcp_flag(mgr, kv, "ExtPwrPresent", "last_known_ext_pwr")
+    _apply_tcp_flag(mgr, kv, "ChargingActive", "last_known_charging")
+
+
+def refresh_standby_cache(mgr) -> None:
+    """Rate-limited, non-blocking standby telemetry refresh via HA Supervisor or opt-in TCP."""
+    now = time.monotonic()
+    if not _STANDBY_LOCK.acquire(blocking=False):
+        return
+    try:
+        if _ha_poll_ready(mgr, now):
+            _refresh_ha_locked(mgr, now)
+        elif _tcp_standby_poll_due(mgr, now):
+            _refresh_tcp_standby(mgr, now)
+    finally:
+        _STANDBY_LOCK.release()

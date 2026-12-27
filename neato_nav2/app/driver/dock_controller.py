@@ -140,8 +140,9 @@ class DockControllerMixin:
         return True
 
     def _sector_ranges(self, start_deg: int, end_deg: int) -> list:
+        min_r = float(getattr(self, "lds_min_range_m", 0.14))
         raw = (self.last_ranges[d % 360] for d in range(start_deg, end_deg))
-        return list(filter(lambda r: 0.14 <= r <= 5.0, raw))
+        return list(filter(lambda r: min_r <= r <= 5.0, raw))
 
     def _rear_tight_fwd_open(self) -> bool:
         rear_c = int(round(float(getattr(self, "dock_rear_angle_deg", 180.0))))
@@ -174,8 +175,11 @@ class DockControllerMixin:
         return self._measure_dock_walls(self._wait_fresh_scan(timeout=5.0)), False
 
     def _cap_pull_forward_mm(self, pull_mm: int) -> int:
-        fwd_vals = [float(r) for r in filter(valid_fwd_range, self.last_ranges[335:] + self.last_ranges[:26])]
-        return min(pull_mm, int((min(fwd_vals) - 0.325) * 1000)) if fwd_vals else pull_mm
+        min_r = float(getattr(self, "lds_min_range_m", 0.14))
+        kin = getattr(self, "kinematics", None) or {}
+        clr_m = float(kin.get("turret_to_front_m", 0.225)) + 0.10
+        fwd_vals = [float(r) for r in self.last_ranges[335:] + self.last_ranges[:26] if valid_fwd_range(r, lds_min_m=min_r)]
+        return min(pull_mm, int((min(fwd_vals) - clr_m) * 1000)) if fwd_vals else pull_mm
 
     @staticmethod
     def _dock_need_dist(m: dict, y_err) -> float:
@@ -201,12 +205,21 @@ class DockControllerMixin:
             return self._dock_step_and_remeasure(f"#ROTATE_REL {-yaw_err:.4f}", self.rotate_done_ev, 6.0)
         return m, False
 
+    def _dock_side_mismatch(self, m: dict) -> bool:
+        dock_side = str(getattr(self, "dock_wall_side", "") or "").strip().lower()
+        return dock_side in ("left", "right") and m.get("wall_side") != dock_side
+
     @staticmethod
-    def _side_wall_err(m: dict, use_side_wall: bool, eff_target: float):
-        if use_side_wall and m.get("d_wall") is not None and 0.16 <= float(m["d_wall"]) <= 1.00:
-            err = float(m["d_wall"]) - eff_target
-            return -err if m.get("wall_side") == "left" else err
-        return None
+    def _valid_wall_band(d_wall):
+        return float(d_wall) if (d_wall is not None and 0.16 <= float(d_wall) <= 1.00) else None
+
+    def _side_wall_err(self, m: dict, use_side_wall: bool, eff_target: float):
+        if (not use_side_wall) or self._dock_side_mismatch(m):
+            return None
+        dw = self._valid_wall_band(m.get("d_wall"))
+        if dw is None:
+            return None
+        return -(dw - eff_target) if m.get("wall_side") == "left" else (dw - eff_target)
 
     @staticmethod
     def _dock_bump_or_close_err(m: dict, lat_off: float):

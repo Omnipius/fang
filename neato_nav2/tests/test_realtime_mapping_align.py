@@ -191,6 +191,12 @@ class RealtimeMappingAlignTests(unittest.TestCase):
         self.assertAlmostEqual(in_n.tf_map_odom[1], 2.0, places=4)
         self.assertIsNone(tr.last_pose)
 
+    @staticmethod
+    def _reset_loop(stop_ev, b, tr):
+        while not stop_ev.is_set():
+            b.reset()
+            tr.reset()
+
     def test_misaligned_reject_fallback_after_3_and_reset_thread_safety(self):
         b = Remap2cmBuilder(resolution=0.02)
         true_scan = _room_scan(0.0, 0.0, 0.0)
@@ -215,13 +221,7 @@ class RealtimeMappingAlignTests(unittest.TestCase):
         # Concurrent reset() must never raise NoneType error
         errors = []
         stop_ev = threading.Event()
-
-        def _resetter():
-            while not stop_ev.is_set():
-                b.reset()
-                tr.reset()
-
-        t = threading.Thread(target=_resetter, daemon=True)
+        t = threading.Thread(target=self._reset_loop, args=(stop_ev, b, tr), daemon=True)
         t.start()
         try:
             for _ in range(25):

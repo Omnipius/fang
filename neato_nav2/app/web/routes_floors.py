@@ -8,7 +8,10 @@ from aiohttp import web
 
 from map_yaml import is_placeholder_map, normalize_ros_map, parse_map_yaml
 from web.nav2_manager_helpers import load_persisted_pose
-from web.paths import active_paths, activate_floor, create_floor, delete_floor, floor_paths, list_floors, rename_floor
+from web.paths import (
+    activate_floor, create_floor, delete_floor, floor_paths, get_active_floor_id,
+    ha_floor_mirror_dir, list_floors, rename_floor, sync_floor_mirror_if_changed,
+)
 from zones_manager import ZonesManager
 
 
@@ -24,6 +27,7 @@ def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
     mgr.last_preview = {"waypoints": [], "segments": [], "stats": {}}
     pose, known = load_persisted_pose(pose_path) if pose_path else ([0.0, 0.0, 0.0], False)
     mgr.last_amcl, mgr.has_known_pose = pose, known
+    mgr._last_pose_save_ts, mgr._last_saved_pose = 0.0, None
     if isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = list(pose)
     mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
@@ -32,10 +36,12 @@ def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
         mission.completed_zones = set()
 
 
-def _load_floor_meta(fp: dict) -> dict:
+def _load_floor_meta(fp: dict, floor_id: str = "") -> dict:
     from PIL import Image
     import os
     from map_layers import ensure_map_layers
+    if floor_id:
+        sync_floor_mirror_if_changed(fp["maps_dir"], fp["floor_dir"], ha_floor_mirror_dir(floor_id))
     normalize_ros_map(fp["map_pgm"], fp["map_yaml"])
     ensure_map_layers(fp["maps_dir"])
     meta = {"resolution": 0.05, "origin": [-4.0, -4.0, 0.0], "width": 160, "height": 160}
@@ -48,8 +54,8 @@ def _load_floor_meta(fp: dict) -> dict:
     return meta
 
 
-def _reload_mgr_for_floor(mgr, fp: dict, mission=None) -> dict:
-    meta = _load_floor_meta(fp)
+def _reload_mgr_for_floor(mgr, fp: dict, mission=None, floor_id: str = "") -> dict:
+    meta = _load_floor_meta(fp, floor_id=floor_id)
     mgr.meta = meta
     mgr.zones_mgr = ZonesManager(fp["zones_json"])
     mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
@@ -65,11 +71,16 @@ def _refresh_mqtt(mgr) -> None:
         mgr.mqtt_bridge.publish_state()
 
 
+def _dock_or_calib_busy(mgr) -> bool:
+    from web.routes_control import is_dock_job_running
+    return bool(getattr(mgr, "docking_active", False) or getattr(mgr, "calib_active", False) or is_dock_job_running())
+
+
 def _floor_switch_busy(mgr, mission) -> bool:
     ms_st = (mission.get_status() or {}).get("state")
     return (
         ms_st in ("running", "recharging", "stopping", "paused")
-        or bool(getattr(mgr, "docking_active", False))
+        or _dock_or_calib_busy(mgr)
         or getattr(mgr, "stack_mode", "") in ("mapping", "remap")
     )
 
@@ -107,16 +118,31 @@ async def _h_rename_floor(mgr, request):
     return web.json_response({"success": True, "floor": entry})
 
 
+def _floor_exists(floor_id: str) -> bool:
+    return any(str(f.get("id")) == str(floor_id) for f in (list_floors().get("floors") or []))
+
+
+def _rollback_active_floor(prev_floor: str) -> None:
+    try:
+        activate_floor(prev_floor)
+    except Exception:
+        pass
+
+
 def activate_floor_sync(mgr, mission, floor_id: str) -> tuple:
     """Shared floor activation helper used by REST route and MQTT select."""
     if _floor_switch_busy(mgr, mission):
         return {"error": "Stop active cleaning, pause, or mapping before switching floors"}, 409
-    try:
-        res = activate_floor(floor_id)
-    except KeyError as exc:
-        return {"error": str(exc)}, 404
+    if not _floor_exists(floor_id):
+        return {"error": f"Floor '{floor_id}' not found"}, 404
+    prev_floor = get_active_floor_id()
     _stop_stack_if_running(mgr)
-    meta = _reload_mgr_for_floor(mgr, floor_paths(res["active_floor"]), mission=mission)
+    res = activate_floor(floor_id)
+    try:
+        meta = _reload_mgr_for_floor(mgr, floor_paths(res["active_floor"]), mission=mission, floor_id=res["active_floor"])
+    except Exception as exc:
+        _rollback_active_floor(prev_floor)
+        return {"error": f"Failed to load floor '{floor_id}': {exc}"}, 500
     return {"success": True, "active_floor": res["active_floor"], "meta": meta}, 200
 
 

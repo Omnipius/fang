@@ -1300,9 +1300,9 @@ inline void parse_motors(const std::string &payload) {
       brush_rpm = atoi(lp + 10);
     } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
       side_brush_rpm = atoi(lp + 14);
-      cap_side_brush = true;
+      if (side_brush_rpm > 0) cap_side_brush = true;
     } else if (ll > 13 && strncmp(lp, "SideBrush_mA,", 13) == 0) {
-      cap_side_brush = true;
+      if (atoi(lp + 13) > 0) cap_side_brush = true;
     }
     if (!nl) break;
     p = nl + 1;
@@ -1573,7 +1573,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           handle_side_graze = true;
           side_graze_until_ms = now_ms + 550;
           side_graze_dir = (bmask == 8) ? 1.0f : -1.0f;
-          if (bmask == 8) {
+          if (wall_sensor_side != 0 && bmask == (wall_sensor_side > 0 ? 1 : 8)) {
             if (edge_psi_trim < 0.0f) edge_psi_trim = 0.0f;
             if (new_graze_ep) {
               edge_graze_cushion_m = fminf(0.012f, edge_graze_cushion_m + 0.004f);
@@ -3090,11 +3090,12 @@ inline void compute_and_send_motor(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  // Apply slew-rate limits (allow responsive peel-away when very close to right wall while keeping normal turns/stops silky)
+  // Apply slew-rate limits (allow responsive peel-away when very close to tracked wall while keeping normal turns/stops silky)
   float dv_max = MAX_LIN_ACCEL * dt;
   float dw_max = MAX_ANG_ACCEL * dt;
+  bool peel_away = (wall_sensor_side != 0) && ((wall_sensor_side > 0) ? (w_t < w_cmd) : (w_t > w_cmd));
   if ((side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ||
-      (motion_profile == PROFILE_EDGE && w_t > w_cmd && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.011f)) {
+      (motion_profile == PROFILE_EDGE && peel_away && prev_edge_gap_m >= 0.0f && prev_edge_gap_m < 0.011f)) {
     dw_max = (side_graze_until_ms > 0 && now_ms < side_graze_until_ms) ? (1.25f * dt) : (1.15f * dt);
   }
   v_cmd += clampf(v_t - v_cmd, -dv_max, dv_max);
@@ -3277,15 +3278,15 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       float v = strtof(eq + 1, &endptr);
       if (endptr == eq + 1) break;
       if (klen == 2 && memcmp(p, "wb", 2) == 0) wheel_base_m = clampf(v, 0.18f, 0.35f);
-      else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.10f, 0.25f);
-      else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.12f, 0.22f);
-      else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.12f, 0.25f);
+      else if (klen == 3 && memcmp(p, "dfx", 3) == 0) d_front_x = clampf(v, 0.10f, 0.40f);
+      else if (klen == 3 && memcmp(p, "dhw", 3) == 0) d_half_w = clampf(v, 0.12f, 0.40f);
+      else if (klen == 3 && memcmp(p, "drr", 3) == 0) d_rear_r = clampf(v, 0.12f, 0.40f);
       else if (klen == 2 && memcmp(p, "lx", 2) == 0) laser_x_offset = clampf(v, -0.18f, 0.05f);
       else if (klen == 2 && memcmp(p, "ly", 2) == 0) laser_y_offset = clampf(v, -0.08f, 0.08f);
       else if (klen == 7 && memcmp(p, "lds_lat", 7) == 0) lds_lat_offset_m = clampf(v, -0.08f, 0.08f);
       else if (klen == 5 && memcmp(p, "wall0", 5) == 0) wall_sensor_zero_mm = clampf(v, -40.0f, 120.0f);
       else if (klen == 2 && memcmp(p, "cw", 2) == 0) lds_is_cw = (v >= 0.5f);
-      else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.25f);
+      else if (klen == 8 && memcmp(p, "corner_r", 8) == 0) corner_r = clampf(v, 0.0f, 0.40f);
       else if (klen == 5 && memcmp(p, "shape", 5) == 0) chassis_is_round = (v >= 0.5f);
       else if (klen == 9 && memcmp(p, "wall_side", 9) == 0) wall_sensor_side = (v > 0.5f) ? 1 : (v < -0.5f ? -1 : 0);
       else if (klen == 5 && memcmp(p, "max_v", 5) == 0) max_lin_vel_cfg = clampf(v, 0.05f, 0.50f);
@@ -3822,6 +3823,14 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
       snprintf(bcmd, sizeof(bcmd), "SetMotor Brush RPM %d", desired_brush_rpm);
       queue_aux("SetMotor BrushEnable");
       queue_aux(bcmd);
+      return;
+    }
+    if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_rpm < 100) {
+      clean_motor_rearm_ms = now_ms;
+      char scmd[48];
+      snprintf(scmd, sizeof(scmd), "SetMotor SideBrushPower %d", desired_side_brush_pct);
+      queue_aux("SetMotor SideBrushEnable");
+      queue_aux(scmd);
       return;
     }
   }

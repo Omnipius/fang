@@ -188,6 +188,13 @@ class TestWaveGReviewFixes(unittest.TestCase):
         _annotate_edge_corners(cw_box, 0.06, 0.18, wall_sensor="left")
         self.assertEqual(cw_box[1].get("corner"), "inside")
 
+    @staticmethod
+    def _fill_wall_arc(ranges: list, start_d: int, end_d: int, dist_m: float, sign: float):
+        for d in range(start_d, end_d):
+            s = sign * math.sin(math.radians(d))
+            if s > 0.2:
+                ranges[d] = dist_m / s
+
     def test_battery_cal_explicit_bounds_and_preferred_dock_side(self):
         self.assertAlmostEqual(
             battery_cal.calibrate_battery_pct(55.0, profile="nimh_gen2"),
@@ -199,14 +206,8 @@ class TestWaveGReviewFixes(unittest.TestCase):
             12.4,
         )
         ranges = [float("inf")] * 360
-        for d in range(240, 310):
-            s = -math.sin(math.radians(d))
-            if s > 0.2:
-                ranges[d] = 0.50 / s
-        for d in range(50, 120):
-            s = math.sin(math.radians(d))
-            if s > 0.2:
-                ranges[d] = 0.30 / s
+        self._fill_wall_arc(ranges, 240, 310, 0.50, -1.0)
+        self._fill_wall_arc(ranges, 50, 120, 0.30, 1.0)
         side_auto = estimate_side_dock_wall(ranges)
         self.assertEqual(side_auto[2], "left")
         side_pref = _fit_side_wall(ranges, 0.0, 0.0, preferred_side="right")

@@ -96,12 +96,15 @@ def _install_optional_stubs():
     _ensure_paho_attr()
 
 
+def _set_missing_attrs(mod, attrs, value):
+    for attr in attrs:
+        if not hasattr(mod, attr):
+            setattr(mod, attr, value)
+
+
 def _bind_module_attrs():
     for mod_name, attrs, value in _ATTR_BINDINGS:
-        mod = sys.modules[mod_name]
-        for attr in attrs:
-            if not hasattr(mod, attr):
-                setattr(mod, attr, value)
+        _set_missing_attrs(sys.modules[mod_name], attrs, value)
 
 
 def install_ros_stubs():

@@ -92,21 +92,22 @@ def _is_near_static_wall(world, hx: float, hy: float, wall_ignore_m: float) -> b
     return float(world.smap_dmap[row, col]) < wall_ignore_m
 
 
+def _nonwall_hit_xy(world, tx_s: float, ty_s: float, rth: float, deg: int, r: float, wall_ignore_m: float):
+    if not (0.16 <= r <= 2.20):
+        return None
+    ang = rth + math.radians(deg)
+    hx, hy = tx_s + r * math.cos(ang), ty_s + r * math.sin(ang)
+    return None if _is_near_static_wall(world, hx, hy, wall_ignore_m) else (hx, hy)
+
+
 def _filter_nonwall_hits(harness) -> list:
     rx, ry, rth = harness.drv.amcl_pose
     ca_s, sa_s = math.cos(rth), math.sin(rth)
     tx_s = rx + ca_s * harness.cfg.laser_x_offset - sa_s * harness.cfg.laser_y_offset
     ty_s = ry + sa_s * harness.cfg.laser_x_offset + ca_s * harness.cfg.laser_y_offset
     wall_ignore_m = 0.13 if harness.drv.motion_profile == "edge" else 0.16
-    hits = []
-    for deg, r in enumerate(harness.drv.last_ranges):
-        if not (0.16 <= r <= 2.20):
-            continue
-        ang = rth + math.radians(deg)
-        hx, hy = tx_s + r * math.cos(ang), ty_s + r * math.sin(ang)
-        if not _is_near_static_wall(harness.world, hx, hy, wall_ignore_m):
-            hits.append((hx, hy))
-    return hits
+    raw = (_nonwall_hit_xy(harness.world, tx_s, ty_s, rth, deg, r, wall_ignore_m) for deg, r in enumerate(harness.drv.last_ranges))
+    return [pt for pt in raw if pt is not None]
 
 
 def _closest_rem_poly(pts: list, rx: float, ry: float) -> list:

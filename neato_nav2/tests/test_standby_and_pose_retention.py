@@ -123,7 +123,7 @@ class PoseRetentionTests(unittest.TestCase):
                 self.assertEqual(mgr.latest_status["amcl"], [1.4, 2.5, 0.6])
 
     def test_engage_seed_pose_preserves_near_origin_pose(self):
-        node = MagicMock(last_known_amcl=None)
+        node = MagicMock(engaged=False, last_known_amcl=None)
         node.srv_engage.return_value = SimpleNamespace(success=True, message="ok")
         fake_trig = SimpleNamespace(Request=lambda: SimpleNamespace(), Response=lambda: SimpleNamespace())
         with patch.object(ih, "Trigger", fake_trig):

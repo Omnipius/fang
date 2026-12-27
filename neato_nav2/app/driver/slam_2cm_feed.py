@@ -59,24 +59,33 @@ def _extract_tilt_pair(driver, scan_seq):
     return _valid_tilt_pair(_lookup_tilt_entry(driver, tmap, scan_seq)) if tmap else (None, None)
 
 
-def _right_ray_dropped(tilt_dropped) -> bool:
-    return bool(tilt_dropped and len(tilt_dropped) > 270 and tilt_dropped[270])
+def _side_ray_info(kin: dict):
+    from driver.live_env_scan import wall_sensor_ray_idx
+    return str(kin.get("wall_sensor", "right")).strip().lower(), wall_sensor_ray_idx(kin)
 
 
-def _ir_sample_right_range(ranges) -> float:
-    return float(ranges[270]) if (ranges is not None and len(ranges) >= 360) else -1.0
+def _side_ray_dropped(tilt_dropped, ray: int) -> bool:
+    return bool(tilt_dropped and len(tilt_dropped) > ray and tilt_dropped[ray])
+
+
+def _ir_sample_side_range(ranges, ray: int) -> float:
+    return float(ranges[ray]) if (ranges is not None and len(ranges) >= 360) else -1.0
 
 
 def _forward_ir_sample(driver, builder, ranges: list, rx: float, ry: float, rth: float, tilt_dropped):
-    if _right_ray_dropped(tilt_dropped) or not hasattr(builder, "record_ir_sample"):
+    if not hasattr(builder, "record_ir_sample"):
+        return
+    kin = getattr(driver, "kinematics", None) or {}
+    ws, ray = _side_ray_info(kin)
+    if ray is None or _side_ray_dropped(tilt_dropped, ray):
         return
     ir_mm = float(getattr(driver, "wall_sensor_mm", 255.0))
     lds_mm = float(getattr(driver, "lds_wall_gap_mm", -1.0))
-    kin = getattr(driver, "kinematics", None) or {}
     builder.record_ir_sample(
-        rx, ry, rth, ir_mm, lds_mm, _ir_sample_right_range(ranges),
+        rx, ry, rth, ir_mm, lds_mm, _ir_sample_side_range(ranges, ray),
         wall_zero_mm=float(kin.get("wall_sensor_zero_mm", 0.0)),
         d_half_w=float(kin.get("d_half_w", 0.168)),
+        wall_sensor=ws,
     )
 
 

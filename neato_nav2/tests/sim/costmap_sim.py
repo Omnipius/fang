@@ -95,15 +95,20 @@ class Nav2CostmapPlanner:
     def _in_bounds(self, r: int, c: int) -> bool:
         return 0 <= r < self.h and 0 <= c < self.w
 
+    def _snap_step(self, cost: np.ndarray, nr: int, nc: int, vis: set, q: deque):
+        if not self._in_bounds(nr, nc) or (nr, nc) in vis:
+            return None
+        if math.isfinite(cost[nr, nc]):
+            return (nr, nc)
+        vis.add((nr, nc))
+        q.append((nr, nc))
+        return None
+
     def _expand_snap_cell(self, cost: np.ndarray, cr: int, cc: int, vis: set, q: deque):
         for dr, dc, _ in _NBRS_8:
-            nr, nc = cr + dr, cc + dc
-            if not self._in_bounds(nr, nc) or (nr, nc) in vis:
-                continue
-            if math.isfinite(cost[nr, nc]):
-                return (nr, nc)
-            vis.add((nr, nc))
-            q.append((nr, nc))
+            found = self._snap_step(cost, cr + dr, cc + dc, vis, q)
+            if found is not None:
+                return found
         return None
 
     def _snap_free(self, cost: np.ndarray, r0: int, c0: int) -> tuple:
@@ -117,17 +122,19 @@ class Nav2CostmapPlanner:
                 return found
         return r0, c0
 
-    def _astar(self, cost: np.ndarray, start: tuple, goal: tuple) -> dict:
-        sr, sc = start
-        gr, gc = goal
-        g_score = {start: 0.0}
-        came = {}
-        pq = [(math.hypot(gr - sr, gc - sc), 0.0, sr, sc)]
-        closed = set()
+    def _pop_open(self, pq: list, closed: set):
         while pq:
             _, cur_g, cr, cc = heapq.heappop(pq)
-            if (cr, cc) in closed:
-                continue
+            if (cr, cc) not in closed:
+                return cur_g, cr, cc
+        return None
+
+    def _astar(self, cost: np.ndarray, start: tuple, goal: tuple) -> dict:
+        sr, sc = start
+        g_score, came, closed = {start: 0.0}, {}, set()
+        pq = [(math.hypot(goal[0] - sr, goal[1] - sc), 0.0, sr, sc)]
+        while (item := self._pop_open(pq, closed)) is not None:
+            cur_g, cr, cc = item
             closed.add((cr, cc))
             if (cr, cc) == goal:
                 return came

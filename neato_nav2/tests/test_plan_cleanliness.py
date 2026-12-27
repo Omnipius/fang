@@ -84,6 +84,13 @@ class PlanCleanlinessTests(unittest.TestCase):
         self.assertEqual(chosen["angle_deg"], 90.0)
         self.assertLessEqual(chosen["u_turns"], 8)
 
+    @staticmethod
+    def _stamp_leg_cluster(safe_leg, legs_occ, base_c: int):
+        for rr in (28, 52):
+            for cc in (base_c, base_c + 10, base_c + 20):
+                legs_occ[rr - 1 : rr + 2, cc - 1 : cc + 2] = True
+                safe_leg[rr - 2 : rr + 3, cc - 2 : cc + 3] = False
+
     def test_leg_maze_probes_do_not_bridge_across_swept_open_floor(self):
         res = 0.02
         h, w = 80, 260
@@ -92,11 +99,8 @@ class PlanCleanlinessTests(unittest.TestCase):
         safe_leg = z_mask.copy()
         legs_occ = np.zeros((h, w), dtype=bool)
         # Two separate leg clusters 3 m apart with wide already-covered open floor between them.
-        for base_c in (30, 200):
-            for rr in (28, 52):
-                for cc in (base_c, base_c + 10, base_c + 20):
-                    legs_occ[rr - 1 : rr + 2, cc - 1 : cc + 2] = True
-                    safe_leg[rr - 2 : rr + 3, cc - 2 : cc + 3] = False
+        self._stamp_leg_cluster(safe_leg, legs_occ, 30)
+        self._stamp_leg_cluster(safe_leg, legs_occ, 200)
         covered = z_mask.copy()
         covered[34:46, 30:52] = False
         covered[34:46, 200:222] = False

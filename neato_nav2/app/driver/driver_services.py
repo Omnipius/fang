@@ -109,14 +109,16 @@ class DriverServicesMixin:
             return 0
         return int(kv["ExtPwrPresent"]) if "ExtPwrPresent" in kv else getattr(self, "ext_pwr", 0)
 
+    def _apply_charging_kv(self, kv: dict):
+        if self.ext_pwr == 0:
+            self.charging_active = False
+        elif "ChargingActive" in kv:
+            self.charging_active = bool(int(float(kv["ChargingActive"])))
     def _apply_charger_kv(self, kv: dict):
-        if "FuelPercent" in kv:
-            self._record_raw_fuel(float(kv["FuelPercent"]))
-        if "VExtV" in kv:
-            self.vext_v = float(kv["VExtV"])
-            self.ext_pwr = self._ext_pwr_from_vext(self.vext_v, kv)
-        elif "ExtPwrPresent" in kv:
-            self.ext_pwr = int(kv["ExtPwrPresent"])
+        if "FuelPercent" in kv: self._record_raw_fuel(float(kv["FuelPercent"]))
+        if "VExtV" in kv: self.vext_v, self.ext_pwr = float(kv["VExtV"]), self._ext_pwr_from_vext(float(kv["VExtV"]), kv)
+        elif "ExtPwrPresent" in kv: self.ext_pwr = int(kv["ExtPwrPresent"])
+        self._apply_charging_kv(kv)
 
     def _compose_slam_offset_fields(self):
         if not getattr(self, "_slam_odom_started", False):
@@ -201,7 +203,8 @@ class DriverServicesMixin:
         self._set_map_pose(-(ca * lx_off - sa * ly_off), -(sa * lx_off + ca * ly_off), dth)
 
     def _set_undocked_seed_pose(self, saved_last_amcl):
-        if saved_last_amcl and len(saved_last_amcl) >= 3:
+        from driver.dock_controller_helpers import valid_undocked_seed
+        if valid_undocked_seed(self, saved_last_amcl):
             self._set_map_pose(float(saved_last_amcl[0]), float(saved_last_amcl[1]), float(saved_last_amcl[2]))
         else:
             self._set_map_pose(self.dock_staging_x, self.dock_staging_y, self.dock_staging_yaw)
@@ -216,7 +219,7 @@ class DriverServicesMixin:
             self._auto_relocalize_if_drifted(force_global=True)
 
     def _seed_engage_pose(self, saved_last_amcl, got_fresh_scan: bool = False, relocalize: bool = False):
-        if self.ext_pwr == 1:
+        if self._on_dock_power():
             self._set_docked_seed_pose()
             return
         self._set_undocked_seed_pose(saved_last_amcl)

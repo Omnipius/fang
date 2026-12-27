@@ -135,8 +135,9 @@ def _extend_endpoint(pt: tuple, prev_pt: tuple, main_free: np.ndarray, div_bases
     ll = math.hypot(dr, dc)
     if ll <= 1e-6:
         return pt
-    ur, uc, sr, sc, step = dr / ll, dc / ll, float(pt[0]), float(pt[1]), 0
-    while step < max_steps and _can_extend_step(int(round(sr)), int(round(sc)), main_free, div_bases, skip_idx):
+    ur, uc, sr, sc, step = 0.5 * dr / ll, 0.5 * dc / ll, float(pt[0]), float(pt[1]), 0
+    sub_limit = max_steps * 2
+    while step < sub_limit and _can_extend_step(int(round(sr)), int(round(sc)), main_free, div_bases, skip_idx):
         sr, sc, step = sr + ur, sc + uc, step + 1
     return (int(round(sr)), int(round(sc)))
 
@@ -151,12 +152,24 @@ def _divider_base_masks(dividers: list, h: int, w: int, ox: float, oy: float, re
     return [base_mask_for_divider(d, h, w, ox, oy, res, div_w, _w2rc, _draw_line_mask) for d in dividers]
 
 
-def _divider_max_ext(h: int, w: int, res: float) -> int:
-    return max(cells_for_m(1.5, res, min_cells=30), max(h, w))
+def _snap_max_ext(h: int, w: int, res: float) -> int:
+    return min(max(h, w), cells_for_m(4.0, res, min_cells=80))
+
+
+def _origin_valid(origin) -> bool:
+    return isinstance(origin, (list, tuple)) and len(origin) >= 2
+
+
+def _resolution_valid(raw_res) -> bool:
+    try:
+        r = float(raw_res)
+        return math.isfinite(r) and r > 0.0
+    except (TypeError, ValueError):
+        return False
 
 
 def _has_valid_meta(meta: dict) -> bool:
-    return bool(meta) and "resolution" in meta and "origin" in meta
+    return bool(meta) and _resolution_valid(meta.get("resolution")) and _origin_valid(meta.get("origin"))
 
 
 def _clamp_rc(rc: tuple, h: int, w: int) -> tuple:
@@ -201,14 +214,14 @@ def snap_divider_endpoints_to_walls(pts: list, existing_dividers: list, meta: di
     h, w = main_free.shape
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
     div_bases = _divider_base_masks(existing_dividers or [], h, w, ox, oy, res, max(2, cells_for_m(0.06, res)))
-    s0, s1 = _snap_px_endpoints(_world_pts_to_rc(pts, h, ox, oy, res), main_free, div_bases, _divider_max_ext(h, w, res), h, w)
+    s0, s1 = _snap_px_endpoints(_world_pts_to_rc(pts, h, ox, oy, res), main_free, div_bases, _snap_max_ext(h, w, res), h, w)
     return _apply_snapped_ends(pts, s0, s1, h, ox, oy, res)
 
 
 def _rasterize_divider_mask(main_free: np.ndarray, dividers: list, meta: dict) -> np.ndarray:
     h, w = main_free.shape
     res, ox, oy = float(meta["resolution"]), float(meta["origin"][0]), float(meta["origin"][1])
-    div_w, max_ext = max(2, cells_for_m(0.06, res)), _divider_max_ext(h, w, res)
+    div_w, max_ext = max(2, cells_for_m(0.06, res)), cells_for_m(1.5, res, min_cells=30)
     div_bases, div_img = _divider_base_masks(dividers, h, w, ox, oy, res, div_w), Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(div_img)
     for idx, d in enumerate(dividers):

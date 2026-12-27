@@ -291,6 +291,7 @@ class OdometryTfMixin:
             "raw_fuel_pct": round(float(getattr(self, "raw_fuel_pct", 0.0)), 1),
             "fuel_valid": bool(getattr(self, "fuel_valid", False)),
             "ext_pwr": self.ext_pwr, "vext_v": round(self.vext_v, 2),
+            "charging_active": bool(getattr(self, "charging_active", False)),
             "valid_rays": self.valid_rays, "lds_hz": self.lds_hz,
             "lds_source": getattr(self, "lds_source", "unknown"),
             "scan_age_s": self._scan_age_s(),

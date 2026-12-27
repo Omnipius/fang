@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 from web.config import DRIVER_URL, load_map_meta
-from web.paths import active_paths
+from web.paths import active_paths, app_script_path
 
 
 class MappingManagerMixin:
@@ -26,7 +26,7 @@ class MappingManagerMixin:
             self.stop_stack()
         self.logger.info(f"Launching slam_toolbox mapping stack (mode={mode}, dry_run={dry_run}, auto_cal={auto_calibrate})...")
         with self._proc_lock:
-            self.proc = subprocess.Popen(["ros2", "launch", "/app/mapping_launch.py"], start_new_session=True)
+            self.proc = subprocess.Popen(["ros2", "launch", app_script_path("mapping_launch.py")], start_new_session=True)
         with self._state_lock:
             self.last_activity_ts = time.monotonic()
             self.stack_mode = "mapping"
@@ -71,7 +71,7 @@ class MappingManagerMixin:
         self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
         self.logger.info("Launching quiet remap stack (Nav2 + parallel slam_toolbox)...")
         with self._proc_lock:
-            self.proc = subprocess.Popen(["ros2", "launch", "/app/remap_launch.py"], start_new_session=True)
+            self.proc = subprocess.Popen(["ros2", "launch", app_script_path("remap_launch.py")], start_new_session=True)
         with self._state_lock:
             self.last_activity_ts = time.monotonic()
             self.stack_mode = "remap"

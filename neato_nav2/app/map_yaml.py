@@ -45,13 +45,19 @@ _LINE_HANDLERS = {
 }
 
 
+def _strip_yaml_comment(raw_val: str) -> str:
+    if raw_val[:1] in ('"', "'"):
+        return raw_val.strip()
+    return raw_val.split("#", 1)[0].strip()
+
+
 def _apply_line(meta: dict, line: str) -> None:
     if ":" not in line or line.lstrip().startswith("#"):
         return
     key, raw_val = (p.strip() for p in line.split(":", 1))
     handler = _LINE_HANDLERS.get(key)
     if handler is not None:
-        handler(meta, raw_val)
+        handler(meta, _strip_yaml_comment(raw_val))
 
 
 def parse_map_yaml(yaml_path: str) -> dict:

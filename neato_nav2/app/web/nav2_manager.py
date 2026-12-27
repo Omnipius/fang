@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import http.client
 import json
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -18,7 +19,7 @@ from diagnostics import DiagnosticsStore
 from map_cleaner import clean_map_file
 from map_layers import ensure_map_layers, rebuild_layers_from_clean
 import numpy as np; from PIL import Image
-from web.paths import active_paths
+from web.paths import active_paths, app_script_path
 from web.config import (
     ADDON_VERSION,
     DRIVER_URL,
@@ -199,7 +200,7 @@ class Nav2Manager(MappingManagerMixin):
 
     def _spawn_nav_proc(self):
         self.logger.info("Waking on-demand ROS 2 + Nav2 stack...")
-        self.proc = subprocess.Popen(["ros2", "launch", "/app/nav2_launch.py"], start_new_session=True)
+        self.proc = subprocess.Popen(["ros2", "launch", app_script_path("nav2_launch.py")], start_new_session=True)
         with self._state_lock:
             self.last_activity_ts, self.stack_mode = time.monotonic(), "nav"
             self._state_cache_val, self._state_cache_ts = None, 0.0
@@ -414,12 +415,15 @@ class Nav2Manager(MappingManagerMixin):
         }
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> dict:
-        self.last_amcl, self.has_known_pose = [float(x), float(y), float(yaw)], True
+        fx, fy, fyaw = float(x), float(y), float(yaw)
+        if not (math.isfinite(fx) and math.isfinite(fy) and math.isfinite(fyaw)):
+            return {"success": False, "message": "Invalid non-finite pose"}
+        self.last_amcl, self.has_known_pose = [fx, fy, fyaw], True
         self.latest_status["amcl"] = list(self.last_amcl)
         maybe_persist_pose(self, force=True)
         if not self.is_running():
-            return {"success": True, "message": f"Pose noted for next wake ({x:.2f}, {y:.2f}, {yaw:.2f})"}
-        return self.call_driver("POST", "/internal/initialpose", {"x": float(x), "y": float(y), "yaw": float(yaw)}, timeout=5.0)
+            return {"success": True, "message": f"Pose noted for next wake ({fx:.2f}, {fy:.2f}, {fyaw:.2f})"}
+        return self.call_driver("POST", "/internal/initialpose", {"x": fx, "y": fy, "yaw": fyaw}, timeout=5.0)
 
     def send_nav_goal(self, x: float, y: float, yaw: float = 0.0, has_yaw: bool = False, goal_id: str = None, line_start: tuple = None, via_points: list = None, mid_goal: bool = False) -> dict:
         if not self.is_running():

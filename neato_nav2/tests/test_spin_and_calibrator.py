@@ -19,10 +19,14 @@ import kinematics_calibrator_helpers as kch  # noqa: E402
 import spin_solver as ss  # noqa: E402
 
 
+def _axis_box_t(d: float, t0: float, half_mm: float) -> float:
+    if abs(d) <= 1e-5:
+        return math.inf
+    return ((half_mm if d > 0 else -half_mm) - t0) / d
+
+
 def _ray_box_t(dx: float, dy: float, tx: float, ty: float, w_mm: float, h_mm: float) -> float:
-    tx_hit = ((w_mm if dx > 0 else -w_mm) - tx) / dx if abs(dx) > 1e-5 else math.inf
-    ty_hit = ((h_mm if dy > 0 else -h_mm) - ty) / dy if abs(dy) > 1e-5 else math.inf
-    return min(tx_hit, ty_hit)
+    return min(_axis_box_t(dx, tx, w_mm), _axis_box_t(dy, ty, h_mm))
 
 
 def _rect_ray_pt(deg: int, rth: float, tx: float, ty: float, w_mm: float, h_mm: float):

@@ -889,7 +889,7 @@ test('bidirectional divider/zone highlight, room .selected, Escape/prune/reset c
     Object.defineProperty(ctx, 'lineWidth', { set(v) { globalThis.__lw.push(v); }, get() { return 1; } });
     drawOneDivider(zones.room_dividers[0]);
   `, sandbox);
-  assert.ok(lw.includes(8) && lw.includes(3.5));
+  assert.ok(lw.includes(9) && lw.includes(5) && lw.includes(3));
 
   // Enter/Space toggles highlight on KO row
   getEl('ko_list').children[0].onkeydown({ key: ' ', target: { tagName: 'DIV' }, preventDefault() {} });
@@ -921,6 +921,55 @@ test('bidirectional divider/zone highlight, room .selected, Escape/prune/reset c
   await sandbox.refreshZones();
   assert.equal(vm.runInContext('highlightedItem', sandbox), null);
 
+  assert.equal(sandbox.formatHeaderStatus({ engaged: true }, null)[0], 'Ready');
+  // Wave I: Mission fault/recharging/stopping header status, Raw Fuel 0%, and pose selection
+  vm.runInContext(`st = { mission: { state: 'fault' }, status: { engaged: false } };`, sandbox);
+  assert.equal(sandbox.formatHeaderStatus({ engaged: false }, null)[0], 'Fault');
+  vm.runInContext(`st = { mission: { state: 'recharging' }, status: { engaged: false } };`, sandbox);
+  assert.equal(sandbox.formatHeaderStatus({ engaged: false }, null)[0], 'Recharging');
+  vm.runInContext(`st = { mission: { state: 'stopping' }, status: { engaged: false } };`, sandbox);
+  assert.equal(sandbox.formatHeaderStatus({ engaged: false }, null)[0], 'Stopping');
+  vm.runInContext(`st = { status: { engaged: false, fuel_valid: true, raw_fuel_pct: 0 } }; renderBadges(st.status, null);`, sandbox);
+  assert.ok(getEl('diag_badges').children.some((el) => el.textContent === 'Raw Fuel: 0%'));
+  // Engaged robot with stale last_known_ext_pwr=1 does not falsely show (Docked)
+  vm.runInContext(`st = { last_known_ext_pwr: 1, last_known_charging: 1 };`, sandbox);
+  assert.equal(sandbox.batteryStatusSuffix({ engaged: true, ext_pwr: 0, charging_active: false }), '');
+  // pickDisplayPose falls back to non-origin odom when amcl is [0,0,0]
+  assert.deepEqual(Array.from(sandbox.pickDisplayPose({ amcl: [0, 0, 0], odom: [1.5, 2.0, 0.3] })), [1.5, 2.0, 0.3]);
+  // Reverse hit-test: Brush-Off over Keep-Out selects Brush-Off first
+  vm.runInContext(`
+    meta = { width: 100, height: 100, resolution: 0.05, origin: [0, 0, 0] };
+    S = 4; cv.width = 400; cv.height = 400;
+    zones = {
+      cleaning_zones: [{ id: 'r1', name: 'LR', polygon: [[0,0],[4,0],[4,4],[0,4]] }],
+      room_dividers: [],
+      keepout_zones: [{ id: 'k1', name: 'KO', enabled: true, polygon: [[0,0],[4,0],[4,4],[0,4]] }],
+      brush_off_zones: [{ id: 'b1', name: 'BO', enabled: true, polygon: [[0,0],[4,0],[4,4],[0,4]] }],
+    };
+  `, sandbox);
+  sandbox.handleSelectRoomClick(2.0, 2.0);
+  assert.equal(vm.runInContext('highlightedItem.kind + ":" + highlightedItem.id', sandbox), 'brush_off:b1');
+  // Canvas has tabindex="0" and colored button hover contrast rule is fixed
+  const htmlI = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
+  assert.match(htmlI, /<canvas id="cv" tabindex="0"/);
+  const cssI = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
+  assert.match(cssI, /button:not\(\.active\):not\(\.primary\):not\(\.ok\):not\(\.warn\):not\(\.danger\):hover:not\(:disabled\)/);
+  assert.match(cssI, /details\.sec>summary>span:first-child::before/);
+  // Exiting draw mode back to select restores default footer hint
+  sandbox.setMode('draw_divider');
+  assert.match(getEl('foot').innerText, /2\+ points/i);
+  sandbox.setMode('select');
+  assert.match(getEl('foot').innerText, /Click the map to select zones/i);
+  // Divider draft vertex hit-testing works in draw_divider mode
+  sandbox.setMode('draw_divider');
+  vm.runInContext('polyPts = [[1.0, 2.0], [2.0, 2.0]];', sandbox);
+  const [vx, vy] = sandbox.worldToCanvas(1.0, 2.0);
+  const [wx, wy] = sandbox.canvasToWorld(vx, vy);
+  assert.equal(sandbox.findDraftVertexAt(wx, wy, 12), 0);
+  // Empty lists render placeholder hints and mark Select All label disabled
+  vm.runInContext(`zones = { cleaning_zones: [], room_dividers: [], keepout_zones: [], brush_off_zones: [] }; renderLists();`, sandbox);
+  assert.equal(getEl('rooms_list').children[0].className, 'list-empty');
+  assert.equal(getEl('div_list').children[0].className, 'list-empty');
   // CSS rules for selected/highlighted/selectable rows exist
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
   assert.match(css, /\.item\.selected\{/);

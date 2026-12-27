@@ -246,14 +246,15 @@ def _tcp_recharge_reading(runner, parse_float, valid_fuel):
 
 
 def _ha_recharge_reading(runner, parse_float, norm_state, valid_fuel, ha_entity_for, ha_get_state, ha_press_button):
+    from web.standby_helpers import charging_entity_override_key, fuel_entity_override_key
     ha_press_button(ha_entity_for("button", "update_status", "NEATO_ENTITY_UPDATE_BUTTON"))
     if any(runner.cancel_ev.wait(timeout=1.0) for _ in range(3)):
         return None
-    raw_fuel = valid_fuel(parse_float(ha_get_state(ha_entity_for("sensor", "fuel_percent", "NEATO_ENTITY_FUEL_SENSOR"))))
+    raw_fuel = valid_fuel(parse_float(ha_get_state(ha_entity_for("sensor", "fuel_percent", fuel_entity_override_key()))))
     if raw_fuel is None:
         return None
     charger_ma = parse_float(ha_get_state(ha_entity_for("sensor", "charger_mah", "NEATO_ENTITY_CHARGER_MA_SENSOR")))
-    chg_s = norm_state(ha_get_state(ha_entity_for("binary_sensor", "charging_active", "NEATO_ENTITY_CHARGING_BINARY")))
+    chg_s = norm_state(ha_get_state(ha_entity_for("binary_sensor", "charging_active", charging_entity_override_key())))
     return raw_fuel, charger_ma, chg_s
 
 

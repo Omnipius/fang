@@ -360,14 +360,13 @@ class KinematicsCalibrator:
         return val
 
     def _capture_right_wall(self, sock, buf) -> tuple[dict, str]:
-        raw = [self._sample_right_wall_once(sock, buf) for _ in range(5)]
-        samples = [v for v in raw if v is not None]
+        ws = str(load_kinematics().get("wall_sensor", "right")).strip().lower()
+        if ws == "none":
+            raise RuntimeError("No side wall IR sensor configured")
+        samples = [v for v in (self._sample_right_wall_once(sock, buf) for _ in range(5)) if v is not None]
         pts = _parse_lds(self._send_cmd(sock, buf, "GetLDSScan"))
-        try:
-            step_res = analyze_right_wall(samples, scan_pts=pts)
-        except TypeError:
-            step_res = analyze_right_wall(samples)
-        return step_res, f"Right wall zero = {step_res['wall_sensor_zero_mm']:.1f} mm"
+        step_res = analyze_right_wall(samples, scan_pts=pts, wall_sensor=ws)
+        return step_res, f"{ws.capitalize()} wall zero = {step_res['wall_sensor_zero_mm']:.1f} mm"
 
     def _capture_front_wall(self, sock, buf) -> tuple[dict, str]:
         dig = _parse_kv(self._send_cmd(sock, buf, "GetDigitalSensors"))

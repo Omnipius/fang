@@ -149,8 +149,10 @@ class TestWaveCSafetyAndDock(unittest.TestCase):
         m = measure_dock_from_scan(ranges, dock_wall_target=0.50)
         self.assertIsNotNone(m)
         self.assertEqual(m["wall_side"], "left")
-        right_err = DockControllerMixin._side_wall_err({"d_wall": 0.55, "wall_side": "right"}, True, 0.50)
-        left_err = DockControllerMixin._side_wall_err({"d_wall": 0.55, "wall_side": "left"}, True, 0.50)
+        ctrl = DockControllerMixin.__new__(DockControllerMixin)
+        ctrl.dock_wall_side = ""
+        right_err = ctrl._side_wall_err({"d_wall": 0.55, "wall_side": "right"}, True, 0.50)
+        left_err = ctrl._side_wall_err({"d_wall": 0.55, "wall_side": "left"}, True, 0.50)
         self.assertGreater(right_err, 0.0)
         self.assertLess(left_err, 0.0)
 

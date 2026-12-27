@@ -126,6 +126,18 @@ class EdgeTightenTests(unittest.TestCase):
             self.assertGreater(right_x, 1.86, f"Right divider edge too close to divider center: {right_x}")
             self.assertAlmostEqual(right_x - left_x, 0.25, delta=0.04)
 
+    def _check_edge_seg_ortho(self, a: dict, b: dict):
+        if a.get("phase") == "edge_reengage" or b.get("phase") == "edge_reengage":
+            return
+        if math.hypot(b["x"] - a["x"], b["y"] - a["y"]) < 0.06:
+            return
+        ang = math.degrees(math.atan2(b["y"] - a["y"], b["x"] - a["x"])) % 90.0
+        self.assertLessEqual(min(ang, 90.0 - ang), 10.0, f"Unexpected bevel {a} -> {b}")
+
+    def _assert_no_edge_bevels(self, ew: list):
+        for a, b in zip(ew[:-1], ew[1:]):
+            self._check_edge_seg_ortho(a, b)
+
     def test_architectural_wall_steps_preserve_inside_and_outside_corners(self):
         with tempfile.TemporaryDirectory() as td:
             h, w, res = 140, 140, 0.02
@@ -140,16 +152,7 @@ class EdgeTightenTests(unittest.TestCase):
             meta = {"resolution": res, "origin": [0.0, 0.0, 0.0], "width": w, "height": h}
             zones = [{"id": "k", "name": "Kitchen", "polygon": [[0.2, 0.2], [2.6, 0.2], [2.6, 2.6], [0.2, 2.6]]}]
             plan = plan_coverage(zones, meta, p_nav, os.path.join(td, "no_ko.pgm"), start_xy=(1.4, 1.4), live_env_pgm=os.path.join(td, "no_live.pgm"), all_zones=zones)
-            ew = plan["zone_plans"][0]["edge_waypoints"]
-            # Zero long angled bevels outside edge_reengage arcs.
-            for a, b in zip(ew[:-1], ew[1:]):
-                if a.get("phase") == "edge_reengage" or b.get("phase") == "edge_reengage":
-                    continue
-                L = math.hypot(b["x"] - a["x"], b["y"] - a["y"])
-                if L < 0.06:
-                    continue
-                ang = math.degrees(math.atan2(b["y"] - a["y"], b["x"] - a["x"])) % 90.0
-                self.assertLessEqual(min(ang, 90.0 - ang), 10.0, f"Unexpected bevel {a} -> {b}")
+            self._assert_no_edge_bevels(plan["zone_plans"][0]["edge_waypoints"])
             # Both inside and outside corners must be present for the bump-out and step.
             self.assertGreaterEqual(plan["zone_plans"][0]["inside_corners"], 6)
             self.assertGreaterEqual(plan["zone_plans"][0]["outside_corners"], 3)

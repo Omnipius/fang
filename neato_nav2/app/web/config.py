@@ -5,6 +5,7 @@
 import json
 import os
 import re
+import threading
 import time
 
 from PIL import Image
@@ -69,15 +70,15 @@ def _bridge_entity_prefix():
 
 
 _HA_DEV_ENTITIES_CACHE = {"anchor": "", "ts": 0.0, "entities": []}
-_ENTITY_ID_RE = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
+_HA_DEV_CACHE_LOCK = threading.Lock()
+_ENTITY_ID_RE = re.compile(r"^[a-z_]+\.[a-z0-9_]+\Z")
 
 
 def _cache_fresh_for(anchor_entity: str, now: float) -> bool:
-    return (
-        _HA_DEV_ENTITIES_CACHE["anchor"] == anchor_entity
-        and bool(_HA_DEV_ENTITIES_CACHE["entities"])
-        and (now - _HA_DEV_ENTITIES_CACHE["ts"]) < 300.0
-    )
+    if _HA_DEV_ENTITIES_CACHE["anchor"] != anchor_entity:
+        return False
+    ttl = 300.0 if _HA_DEV_ENTITIES_CACHE["entities"] else 45.0
+    return _HA_DEV_ENTITIES_CACHE["ts"] > 0.0 and (now - _HA_DEV_ENTITIES_CACHE["ts"]) < ttl
 
 
 def _fetch_device_entities_raw(anchor_entity: str) -> list:
@@ -88,32 +89,55 @@ def _fetch_device_entities_raw(anchor_entity: str) -> list:
 
 
 def _anchor_ready(anchor_entity: str) -> bool:
-    return bool(SUPERVISOR_TOKEN and _ENTITY_ID_RE.match(anchor_entity or ""))
+    return bool(SUPERVISOR_TOKEN and _ENTITY_ID_RE.fullmatch(anchor_entity or ""))
 
 
 def _ha_device_entities(anchor_entity: str) -> list:
     now = time.monotonic()
-    if _cache_fresh_for(anchor_entity, now):
-        return _HA_DEV_ENTITIES_CACHE["entities"]
+    with _HA_DEV_CACHE_LOCK:
+        if _cache_fresh_for(anchor_entity, now):
+            return list(_HA_DEV_ENTITIES_CACHE["entities"])
     if not _anchor_ready(anchor_entity):
         return []
     try:
         ents = _fetch_device_entities_raw(anchor_entity)
     except Exception:
-        return []
-    _HA_DEV_ENTITIES_CACHE.update({"anchor": anchor_entity, "ts": now, "entities": ents})
-    return ents
+        ents = []
+    with _HA_DEV_CACHE_LOCK:
+        _HA_DEV_ENTITIES_CACHE.update({"anchor": anchor_entity, "ts": now, "entities": ents})
+    return list(ents)
 
 
-def _is_sibling_match(entity_id: str, pfx: str, sfx: str) -> bool:
-    return entity_id.startswith(pfx) and entity_id.endswith(sfx)
+def _exact_sibling(ents: list, domain: str, suffix: str) -> str:
+    pfx = _bridge_entity_prefix()
+    exact = f"{domain}.{pfx}_{suffix}" if pfx else ""
+    return exact if (exact and exact in ents) else ""
+
+
+def _suffix_match(e: str, pfx: str, sfx: str) -> bool:
+    return e.startswith(pfx) and e.endswith(sfx)
+
+
+def _pick_best_sibling(ents: list, domain: str, suffix: str) -> str:
+    exact = _exact_sibling(ents, domain, suffix)
+    if exact:
+        return exact
+    pfx, sfx = f"{domain}.", f"_{suffix}"
+    cands = sorted((e for e in ents if _suffix_match(e, pfx, sfx)), key=len)
+    return cands[0] if cands else ""
 
 
 def _match_sibling_entity(domain: str, suffix: str) -> str:
     if not (BRIDGE_SWITCH and SUPERVISOR_TOKEN):
         return ""
-    pfx, sfx = f"{domain}.", f"_{suffix}"
-    return next((e for e in _ha_device_entities(BRIDGE_SWITCH) if _is_sibling_match(e, pfx, sfx)), "")
+    return _pick_best_sibling(_ha_device_entities(BRIDGE_SWITCH), domain, suffix)
+
+
+def _fallback_entity_id(domain: str, suffix: str) -> str:
+    pfx = _bridge_entity_prefix()
+    if BRIDGE_SWITCH and not pfx:
+        return ""
+    return f"{domain}.{pfx or 'neato_vacuum'}_{suffix}"
 
 
 def _ha_entity_for(domain: str, suffix: str, env_override: str = "") -> str:
@@ -121,8 +145,7 @@ def _ha_entity_for(domain: str, suffix: str, env_override: str = "") -> str:
     override = os.environ.get(env_override, "").strip() if env_override else ""
     if override:
         return override
-    sib = _match_sibling_entity(domain, suffix)
-    return sib or f"{domain}.{_bridge_entity_prefix() or 'neato_vacuum'}_{suffix}"
+    return _match_sibling_entity(domain, suffix) or _fallback_entity_id(domain, suffix)
 
 
 def _ha_button_for(suffix: str) -> str:
@@ -194,7 +217,7 @@ def _default_status() -> dict:
         "engaged": False, "auto_mode": False, "busy": None, "nav_state": "standby",
         "odom": [0.0, 0.0, 0.0], "amcl": [0.0, 0.0, 0.0],
         "fuel_pct": 0.0, "raw_fuel_pct": 0.0, "fuel_valid": False,
-        "ext_pwr": 0, "vext_v": 0.0, "valid_rays": 0, "lds_hz": 0.0,
+        "ext_pwr": 0, "charging_active": False, "vext_v": 0.0, "valid_rays": 0, "lds_hz": 0.0,
         "lds_source": "unknown", "vacuum_on": False, "brush_on": False,
         "wheel_drops": False, "bumpers": {}, "last_event": "", "last_error": "",
     }

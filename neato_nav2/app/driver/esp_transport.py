@@ -381,6 +381,22 @@ class EspTransportMixin:
         self._send_geom_config()
         self._finish_tier2_restore(saved_vac, saved_brush, saved_profile, saved_amcl)
 
+    def _restore_tier2_vac(self):
+        vac_pct = self._vac_cmd_pct() if hasattr(self, "_vac_cmd_pct") else 65
+        self._send_line(f"#VAC {vac_pct}")
+        self.vacuum_on = True
+
+    def _restore_tier2_brush(self):
+        brush_rpm = self._brush_cmd_rpm() if hasattr(self, "_brush_cmd_rpm") else 1200
+        self._send_line(f"#BRUSH {brush_rpm}")
+        self.brush_on = True
+
+    def _restore_tier2_motors(self, saved_vac: bool, saved_brush: bool):
+        if saved_vac:
+            self._restore_tier2_vac()
+        if saved_brush:
+            self._restore_tier2_brush()
+
     def _finish_tier2_restore(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list):
         self.auto_mode = True
         self.engaged = True
@@ -390,14 +406,7 @@ class EspTransportMixin:
         self.stalled_ev.clear()
         self.uart_recoveries += 1
         self.set_motion_profile(saved_profile)
-        if saved_vac:
-            vac_pct = self._vac_cmd_pct() if hasattr(self, "_vac_cmd_pct") else 65
-            self._send_line(f"#VAC {vac_pct}")
-            self.vacuum_on = True
-        if saved_brush:
-            brush_rpm = self._brush_cmd_rpm() if hasattr(self, "_brush_cmd_rpm") else 1200
-            self._send_line(f"#BRUSH {brush_rpm}")
-            self.brush_on = True
+        self._restore_tier2_motors(saved_vac, saved_brush)
         self._wait_fresh_scan(timeout=4.0)
         self.publish_initial_pose(saved_amcl[0], saved_amcl[1], saved_amcl[2])
         self._auto_relocalize_if_drifted(force_global=False)

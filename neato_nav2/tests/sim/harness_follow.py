@@ -51,11 +51,9 @@ def _compute_corner_or_side_yaw(bmask: int, is_front_corner: bool, eff_rel_yaw: 
 
 
 def _front_corner_back_m(into_wall: float, bl: dict) -> float:
-    if bl["has_wall"] and not bl["protrusion"]:
-        raw_back = 0.040 if into_wall > 0.12 else 0.025
-    else:
-        raw_back = 0.050 if into_wall > 0.12 else 0.035
-    return -min(raw_back, bl["max_safe_back_m"])
+    on_wall = bl["has_wall"] and not bl["protrusion"]
+    near, far = (0.025, 0.040) if on_wall else (0.035, 0.050)
+    return -min(far if into_wall > 0.12 else near, bl["max_safe_back_m"])
 
 
 def _corner_or_side_back_m(is_front_corner: bool, into_wall: float, bl: dict, consec_coll: int) -> float:
