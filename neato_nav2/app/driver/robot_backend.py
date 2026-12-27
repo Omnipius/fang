@@ -277,12 +277,21 @@ class StandardRos2Backend(RobotBackend):
         out.ranges = list(ranges)
         pub.publish(out)
 
+    @staticmethod
+    def _apply_external_blind_mask(d, ranges: list, valid: int) -> int:
+        kin = getattr(d, "kinematics", None)
+        blind = kin.get("blind_sectors_deg") if isinstance(kin, dict) else None
+        if blind is not None and hasattr(d, "_mask_blind_sectors"):
+            return d._mask_blind_sectors(ranges, blind, valid)
+        return valid
+
     def ingest_external_scan(self, msg) -> None:
         """Resample external ROS 2 LaserScan into 360-degree array, republish /scan, and localize."""
         d = self.driver
         r_min = float(getattr(d, "lds_min_range_m", 0.16))
         r_max = float(getattr(d, "lds_max_range_m", 5.05))
         ranges, valid = _resample_laser_scan(msg, r_min, r_max)
+        valid = self._apply_external_blind_mask(d, ranges, valid)
         d.last_ranges, d.valid_rays = ranges, valid
         self._publish_resampled_scan(msg, ranges, r_min, r_max)
         if hasattr(d, "_record_scan_rate"):

@@ -99,7 +99,7 @@ class EspTransportMixin:
             stop_mm=self._opt_geom_int("stop_dist_mm", "NEATO_STOP_DIST_MM"),
             vac_rearm=self._opt_geom_int("vac_rearm_rpm", "NEATO_VAC_REARM_RPM"),
             brush_rearm=self._opt_geom_int("brush_rearm_rpm", "NEATO_BRUSH_REARM_RPM"),
-            side_brush=sb_en,
+            side_brush=(True if sb_en else None),
         )
         ok = "#ACK GEOM2" in self._handshake_cmd(cmd2, wait_s=1.0, expect="#ACK GEOM2")
         if ok and sb_en:

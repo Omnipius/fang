@@ -227,9 +227,9 @@ function refreshMapImg(url) {
   const mySeq = ++mapLoadSeq;
   loadBufferedImg(url, { ok: () => mySeq === mapLoadSeq }, (img) => { mapImg = img; }, () => setFoot('Map image failed to load; retrying on next refresh.'));
 }
-function refreshCleanedImg(url) {
+function refreshCleanedImg(url, onErr) {
   const mySeq = ++cleanedLoadSeq;
-  loadBufferedImg(url, { ok: () => mySeq === cleanedLoadSeq }, (img) => { cleanedImg = img; });
+  loadBufferedImg(url, { ok: () => mySeq === cleanedLoadSeq }, (img) => { cleanedImg = img; }, onErr);
 }
 function wrapAngle(a) {
   while (a > Math.PI) a -= 2 * Math.PI;
@@ -810,7 +810,10 @@ function syncCleanedFromState(m) {
   const cver = Number(m.cleaned_version || 0);
   if (cver === lastCleanedVer) return;
   lastCleanedVer = cver;
-  if (cver > 0) { refreshCleanedImg('api/cleaned.png?v=' + cver + '_' + Date.now()); return; }
+  if (cver > 0) {
+    refreshCleanedImg('api/cleaned.png?v=' + cver + '_' + Date.now(), () => { if (lastCleanedVer === cver) lastCleanedVer = -1; });
+    return;
+  }
   cleanedLoadSeq++;
   cleanedImg = new Image();
 }
@@ -937,17 +940,23 @@ function applyPolledUiState(m, s) {
 function startupDataReady() {
   return metaLoaded && zonesLoaded && floorsLoaded;
 }
-async function applySyncedState(ep) {
-  await syncZonesVersionFromPoll();
-  const newEp = await syncActiveFloorFromPoll();
-  const expectedEp = newEp !== null ? newEp : ep;
-  if (expectedEp !== pollEpoch) return;
+async function finishSyncedState(expectedEp) {
   const m = st.mission || {}, s = st.status || {};
   const envVer = Number(s.live_env_version || 0);
   await syncMapFromPoll(envVer, Date.now());
+  if (expectedEp !== pollEpoch) return;
   lastLiveEnvVer = envVer;
   lastStackMode = st.stack_mode || 'standby';
   applyPolledUiState(m, s);
+}
+async function applySyncedState(ep) {
+  if (ep !== pollEpoch) return;
+  await syncZonesVersionFromPoll();
+  if (ep !== pollEpoch) return;
+  const newEp = await syncActiveFloorFromPoll();
+  const expectedEp = newEp !== null ? newEp : ep;
+  if (expectedEp !== pollEpoch) return;
+  await finishSyncedState(expectedEp);
 }
 async function fetchAndApplyState() {
   if (!startupDataReady()) await ensureStartupLoaded();
@@ -1355,11 +1364,10 @@ async function simClean() {
   });
 }
 async function dispatchCleanRequest(all) {
-  manualPreview = false;
-  simPath = null;
   const quiet = !!document.getElementById('quiet_test_cb')?.checked;
   const res = await callApi('api/clean_zones', { zone_ids: all ? null : Array.from(selectedRooms), vacuum: !quiet, brush: !quiet, dock_after: true });
-  if (res.stats) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
+  if (res && res.success !== false) { manualPreview = false; simPath = null; }
+  if (res?.stats) document.getElementById('preview_stats').innerText = `Cleaning ${res.stats.waypoint_count} waypoints`;
 }
 async function startClean(all) {
   if (!all && selectedRooms.size === 0) {
@@ -1532,9 +1540,17 @@ function findByFocusKey(key) {
   const safe = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') ? CSS.escape(key) : key.replace(/["\\]/g, '\\$&');
   return typeof document.querySelector === 'function' ? document.querySelector(`[data-focus-key="${safe}"]`) : null;
 }
+const FOCUS_KEY_LISTS = { room: 'rooms_list', divider: 'div_list', keepout: 'ko_list', brush_off: 'bo_list' };
+function fallbackFocusForKey(key) {
+  const prefix = String(key || '').split(':')[0];
+  const listEl = FOCUS_KEY_LISTS[prefix] ? document.getElementById(FOCUS_KEY_LISTS[prefix]) : null;
+  if (!listEl) return null;
+  const firstItem = listEl.querySelector?.('[data-focus-key]');
+  return firstItem || listEl.closest?.('details.sec')?.querySelector?.('summary') || null;
+}
 function restoreFocusedKey(key) {
   if (!key) return;
-  findByFocusKey(key)?.focus?.();
+  (findByFocusKey(key) || fallbackFocusForKey(key))?.focus?.();
 }
 function updateListCounts(roomList, divList, koList, boList) {
   document.getElementById('rooms_cnt').innerText = roomList.length;
@@ -2041,13 +2057,24 @@ function startSinglePointerAction(ev) {
     cv.setPointerCapture?.(ev.pointerId);
   }
 }
+function maybeStartPointerPinch() {
+  if (!touchPinching && activePointers.size === 2) {
+    const [a, b] = Array.from(activePointers.values());
+    beginPinch(a.x, a.y, b.x, b.y);
+  }
+}
+function maybeMovePointerPinch() {
+  if (!touchPinching && activePointers.size === 2 && pinchStartDist > 0) {
+    const [a, b] = Array.from(activePointers.values());
+    movePinch(a.x, a.y, b.x, b.y);
+  }
+}
 function handlePointerDown(ev) {
   if (!meta || isSecondaryMouseClick(ev)) return;
   lastPointerType = ev.pointerType || 'mouse';
   activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-  if (activePointers.size === 2 && !touchPinching) {
-    const [a, b] = Array.from(activePointers.values());
-    beginPinch(a.x, a.y, b.x, b.y);
+  if (touchPinching || activePointers.size >= 2) {
+    maybeStartPointerPinch();
     return;
   }
   startSinglePointerAction(ev);
@@ -2062,9 +2089,8 @@ function applyPanMove(ev) {
 }
 function handlePointerMove(ev) {
   if (activePointers.has(ev.pointerId)) activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-  if (activePointers.size === 2 && !touchPinching && pinchStartDist > 0) {
-    const [a, b] = Array.from(activePointers.values());
-    movePinch(a.x, a.y, b.x, b.y);
+  if (touchPinching || activePointers.size >= 2) {
+    maybeMovePointerPinch();
     return;
   }
   if (dragVertexIdx >= 0 && meta) {

@@ -190,7 +190,8 @@ class StripePathMixin:
         ca_s, sa_s = math.cos(rth), math.sin(rth)
         tx_s, ty_s = rx + ca_s * lx_off - sa_s * ly_off, ry + sa_s * lx_off + ca_s * ly_off
         hits = []
-        for deg, r in filter(lambda dr: scan_range_valid(dr[1]), enumerate(list(self.last_ranges))):
+        r_min = float(getattr(self, "lds_min_range_m", 0.16))
+        for deg, r in filter(lambda dr: scan_range_valid(dr[1], r_min), enumerate(list(self.last_ranges))):
             self._append_non_wall_hit(hits, smap, tx_s, ty_s, rth, deg, r, wall_ignore_m)
         return hits
 
@@ -299,8 +300,9 @@ class StripePathMixin:
         return self._compute_global_path(x, y, yaw)
 
     def _recovery_front_min(self) -> float:
+        r_min = float(getattr(self, "lds_min_range_m", 0.16))
         raw_vals = (self.last_ranges[d % 360] for d in range(-18, 19))
-        vals = list(filter(lambda v: math.isfinite(v) and v > 0.14, raw_vals))
+        vals = list(filter(lambda v: math.isfinite(v) and v >= r_min, raw_vals))
         return min(vals) if vals else 9.9
 
     def _is_start_tight(self, rob_clr: float, goal_clr: float, goal_live_obs: bool, fwd_min: float, bumped_front: bool) -> bool:

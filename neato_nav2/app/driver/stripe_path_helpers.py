@@ -48,8 +48,8 @@ def maybe_add_corridor_smp(out: list, ax: float, ay: float, bx: float, by: float
         out.append((ax + frac * (bx - ax), ay + frac * (by - ay), s_val, ux, uy))
 
 
-def scan_range_valid(r: float) -> bool:
-    return 0.16 <= r <= 2.20 and math.isfinite(r)
+def scan_range_valid(r: float, lds_min_m: float = 0.16) -> bool:
+    return float(lds_min_m) <= r <= 2.20 and math.isfinite(r)
 
 
 def scan_hit_world(tx_s: float, ty_s: float, rth: float, deg: int, r: float) -> tuple:

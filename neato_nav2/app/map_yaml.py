@@ -200,13 +200,37 @@ def _refresh_normalized_companions(pgm_path: str) -> None:
         shutil.copy2(pgm_path, raw_p)
 
 
+def _replace_image_lines(lines: list, pgm_name: str) -> list:
+    idx = next((i for i, ln in enumerate(lines) if ":" in ln and ln.split(":", 1)[0].strip() == "image"), -1)
+    if idx >= 0:
+        return [*lines[:idx], f"image: {pgm_name}", *lines[idx + 1:]]
+    return [f"image: {pgm_name}", *lines]
+
+
+def _write_yaml_lines(yaml_path: str, lines: list) -> None:
+    tmp_y = f"{yaml_path}.tmp.{os.getpid()}"
+    with open(tmp_y, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write("\n".join(lines) + "\n")
+    os.replace(tmp_y, yaml_path)
+
+
+def _sync_yaml_image_if_needed(pgm_path: str, yaml_path: str) -> bool:
+    with open(yaml_path, "r", encoding="utf-8") as fp:
+        lines = fp.read().splitlines()
+    out = _replace_image_lines(lines, os.path.basename(pgm_path))
+    if out == lines:
+        return False
+    _write_yaml_lines(yaml_path, out)
+    return True
+
+
 def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
     """Bake non-zero origin yaw, negate, or custom thresholds into canonical trinary PGM/YAML."""
     if not _map_files_exist(pgm_path, yaml_path):
         return False
     meta = parse_map_yaml(yaml_path)
     if not _meta_needs_normalize(meta):
-        return False
+        return _sync_yaml_image_if_needed(pgm_path, yaml_path)
     tri = _to_trinary_u8(_load_gray_array(pgm_path), meta)
     ox, oy = float(meta["origin"][0]), float(meta["origin"][1])
     if abs(float(meta.get("origin_yaw", 0.0))) > 1e-4:

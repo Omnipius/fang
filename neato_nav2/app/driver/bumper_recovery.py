@@ -306,10 +306,12 @@ class BumperRecoveryMixin:
         self._known_legs_cache = update_session_legs_cache(getattr(self, "_known_legs_cache", None), outline_idx, old_corners, new_corners)
 
     def _eval_single_leg_shift(self, cx, cy, leg_info, rx, ry, rth, lx_off, ly_off, ranges) -> tuple:
+        r_min, r_max = float(getattr(self, "lds_min_range_m", 0.16)), float(getattr(self, "lds_max_range_m", 5.05))
+        hit_max = min(3.5, r_max)
         lxy = leg_info["leg_xy"]
-        old_cleared = lxy is not None and ray_clears_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1])
-        hit_near = lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, cx, cy, radius_m=0.12)
-        old_leg_hit = lxy is not None and lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], radius_m=0.06)
+        old_cleared = lxy is not None and ray_clears_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], lds_min_m=r_min, lds_max_m=r_max)
+        hit_near = lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, cx, cy, radius_m=0.12, lds_min_m=r_min, lds_max_m=hit_max)
+        old_leg_hit = lxy is not None and lidar_hits_near_point(rx, ry, rth, lx_off, ly_off, ranges, lxy[0], lxy[1], radius_m=0.06, lds_min_m=r_min, lds_max_m=hit_max)
         return old_cleared, bool(hit_near and leg_info["leg_dist_m"] >= 0.06 and not old_leg_hit)
 
     def _leg_scan_unavailable(self, loc_fixed: bool, near_wall: bool, is_snag: bool, smap) -> bool:

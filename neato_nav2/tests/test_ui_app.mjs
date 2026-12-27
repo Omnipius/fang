@@ -399,14 +399,14 @@ test('zoom layout, pointer pan/pinch/vertex drag, and init resilience work', asy
   // Pointer drag pan while zoomed
   getEl('cv')._emit('pointerdown', { pointerId: 1, clientX: 50, clientY: 50 });
   getEl('cv')._emit('pointermove', { pointerId: 1, clientX: 20, clientY: 30 });
-  getEl('cv')._emit('pointerup', { pointerId: 1 });
+  win._emit('pointerup', { pointerId: 1 });
   assert.equal(getEl('map_wrap').scrollLeft, 30);
   // Two-pointer pinch zoom
   getEl('cv')._emit('pointerdown', { pointerId: 1, clientX: 0, clientY: 0 });
   getEl('cv')._emit('pointerdown', { pointerId: 2, clientX: 100, clientY: 0 });
   getEl('cv')._emit('pointermove', { pointerId: 2, clientX: 200, clientY: 0 });
-  getEl('cv')._emit('pointerup', { pointerId: 1 });
-  getEl('cv')._emit('pointerup', { pointerId: 2 });
+  win._emit('pointerup', { pointerId: 1 });
+  win._emit('pointerup', { pointerId: 2 });
   assert.ok(vm.runInContext('zoomFactor', sandbox) > 1.5);
   sandbox.setZoom(1.0);
   // Draft vertex drag
@@ -414,7 +414,7 @@ test('zoom layout, pointer pan/pinch/vertex drag, and init resilience work', asy
   vm.runInContext('polyPts = [[1.0, 4.0]];', sandbox);
   getEl('cv')._emit('pointerdown', { pointerId: 3, clientX: 80, clientY: 57 });
   getEl('cv')._emit('pointermove', { pointerId: 3, clientX: 120, clientY: 80 });
-  getEl('cv')._emit('pointerup', { pointerId: 3 });
+  win._emit('pointerup', { pointerId: 3 });
   assert.ok(vm.runInContext('polyPts[0][0]', sandbox) > 1.0);
   doc._emit('visibilitychange');
   win._emit('resize');
@@ -1243,4 +1243,63 @@ test('Wave M UI fixes: epoch-safe fetchMissionState, syncActiveFloor self-reload
   assert.equal(getEl('btn_calib_cpp').getAttribute('aria-expanded'), 'true');
   const html = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'index.html'), 'utf8');
   assert.match(html, /id="btn_calib_cpp"[^>]*aria-controls="calib_cpp"/);
+});
+
+test('Wave N UI fixes: stale epoch guard in applySyncedState, touch pinch guard, cleaned onErr reset, preview preserve on failed clean, fallback focus', async () => {
+  let cleanResp = { ok: false, status: 500, json: async () => ({ success: false, message: 'Clean failed' }) };
+  const ctx = loadAppSandbox((url) => {
+    if (url.includes('api/clean_zones')) return cleanResp;
+    if (url.includes('api/zones')) return { ok: true, status: 200, json: async () => ({ cleaning_zones: [], keepout_zones: [], room_dividers: [] }) };
+    return { ok: true, status: 200, json: async () => ({ success: true }) };
+  });
+  const { sandbox, getEl } = ctx;
+  // 1. applySyncedState returns early if epoch changed before/after syncZonesVersionFromPoll and after syncMapFromPoll
+  vm.runInContext(`pollEpoch = 1; lastActiveFloor = 'f1'; lastZonesVer = 1; st = { zones_version: 2, active_floor: 'f2', mission: { state: 'idle' }, status: { live_env_version: 1 } };`, sandbox);
+  const origSyncFloor = sandbox.syncActiveFloorFromPoll;
+  let floorCalled = false;
+  sandbox.syncActiveFloorFromPoll = async () => { floorCalled = true; return null; };
+  await sandbox.applySyncedState(0);
+  assert.equal(floorCalled, false);
+  const origZonesSync = sandbox.syncZonesVersionFromPoll;
+  sandbox.syncZonesVersionFromPoll = async () => { vm.runInContext('pollEpoch = 5;', sandbox); };
+  await sandbox.applySyncedState(1);
+  assert.equal(floorCalled, false);
+  sandbox.syncZonesVersionFromPoll = origZonesSync;
+  sandbox.syncActiveFloorFromPoll = origSyncFloor;
+  vm.runInContext(`pollEpoch = 10; lastLiveEnvVer = 0; lastStackMode = 'standby'; st = { stack_mode: 'mapping', active_floor: 'f1', zones_version: 1, mission: { state: 'idle' }, status: { live_env_version: 2 } };`, sandbox);
+  const origMapSync = sandbox.syncMapFromPoll;
+  sandbox.syncMapFromPoll = async () => { vm.runInContext('pollEpoch = 11;', sandbox); };
+  await sandbox.applySyncedState(10);
+  assert.equal(vm.runInContext('lastLiveEnvVer', sandbox), 0);
+  assert.equal(vm.runInContext('lastStackMode', sandbox), 'standby');
+  sandbox.syncMapFromPoll = origMapSync;
+  // 2. handlePointerDown & handlePointerMove ignore 2-pointer / touchPinching input instead of starting single-pointer pan
+  vm.runInContext(`meta = { width: 100, height: 100, resolution: 0.05, origin: [0,0,0] }; zoomFactor = 2.0; touchPinching = true; activePointers.clear(); panState = null;`, sandbox);
+  sandbox.handlePointerDown({ pointerId: 1, pointerType: 'mouse', button: 0, clientX: 20, clientY: 20 });
+  assert.equal(vm.runInContext('panState', sandbox), null);
+  vm.runInContext(`dragVertexIdx = 0;`, sandbox);
+  sandbox.handlePointerMove({ pointerId: 1, pointerType: 'mouse', clientX: 30, clientY: 30 });
+  assert.equal(vm.runInContext('suppressClickOnce', sandbox), false);
+  vm.runInContext(`touchPinching = false; dragVertexIdx = -1; activePointers.clear();`, sandbox);
+  // 3. syncCleanedFromState resets lastCleanedVer when api/cleaned.png fails to load
+  vm.runInContext(`lastCleanedVer = -1;`, sandbox);
+  sandbox.syncCleanedFromState({ cleaned_version: 7 });
+  assert.equal(vm.runInContext('lastCleanedVer', sandbox), 7);
+  ctx.createdImages[ctx.createdImages.length - 1].onerror();
+  assert.equal(vm.runInContext('lastCleanedVer', sandbox), -1);
+  // 4. dispatchCleanRequest preserves manualPreview and simPath on failed clean_zones
+  vm.runInContext(`manualPreview = true; simPath = [[0,0],[1,1]];`, sandbox);
+  await sandbox.dispatchCleanRequest(true);
+  assert.equal(vm.runInContext('manualPreview', sandbox), true);
+  assert.equal(vm.runInContext('simPath.length', sandbox), 2);
+  cleanResp = { ok: true, status: 200, json: async () => ({ success: true, stats: { waypoint_count: 3 } }) };
+  await sandbox.dispatchCleanRequest(true);
+  assert.equal(vm.runInContext('manualPreview', sandbox), false);
+  assert.equal(vm.runInContext('simPath', sandbox), null);
+  // 5. restoreFocusedKey falls back to first row in same list or section summary when deleted key is missing
+  let summaryFocused = false;
+  getEl('ko_list').querySelector = () => null;
+  getEl('ko_list').closest = () => ({ querySelector: () => ({ focus() { summaryFocused = true; } }) });
+  sandbox.restoreFocusedKey('keepout:deleted:del');
+  assert.equal(summaryFocused, true);
 });

@@ -138,19 +138,20 @@ def _optional_geom2_ints(stop_mm, vac_rearm, brush_rearm) -> str:
 
 def _blind_sector_pair(sectors, idx: int) -> str:
     if idx < len(sectors) and len(sectors[idx]) >= 2:
-        return f" p{idx}_lo={int(sectors[idx][0])} p{idx}_hi={int(sectors[idx][1])}"
+        return f" p{idx}_lo={int(sectors[idx][0]) % 360} p{idx}_hi={int(sectors[idx][1]) % 360}"
     return f" p{idx}_lo=-1 p{idx}_hi=-1"
 
 
-def _format_blind_sector_fields(sectors, side_brush: bool = False) -> str:
+def _format_blind_sector_fields(sectors, side_brush=None) -> str:
     base = "" if sectors is None else "".join(_blind_sector_pair(sectors, i) for i in range(4))
-    return f"{base} side_brush={1 if side_brush else 0}"
+    sb_tok = "" if side_brush is None else f" side_brush={1 if side_brush else 0}"
+    return f"{base}{sb_tok}"
 
 
 def format_geom2_fields(
     nk: dict, max_lin: float, max_ang: float, lds_min_m: float, lds_max_m: float,
     cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None,
-    stop_mm=None, vac_rearm=None, brush_rearm=None, side_brush: bool = False,
+    stop_mm=None, vac_rearm=None, brush_rearm=None, side_brush=None,
 ) -> str:
     cw = 1 if nk.get("lds_is_cw") else 0
     is_round = 1 if str(nk.get("chassis_shape", "")).strip().lower() == "round" else 0
@@ -230,6 +231,22 @@ def sync_round_preview_radius(cand: dict, saved: dict) -> None:
     deltas = _round_dim_deltas(cand, saved, base_r)
     r = round(max(deltas) if deltas else base_r, 4)
     cand["chassis_radius_m"] = cand["d_front_x"] = cand["d_half_w"] = cand["d_rear_r"] = cand["corner_r"] = r
+    lx = float(cand.get("laser_x_offset", saved.get("laser_x_offset", 0.0)))
+    cand["turret_to_front_m"] = round(max(0.02, r - lx), 4)
+    cand["turret_to_rear_m"] = round(max(0.02, r + lx), 4)
+
+
+def sync_derived_turret_dims(out: dict, raw=None) -> dict:
+    if str(out.get("chassis_shape", "")).strip().lower() == "round":
+        r = float(out["chassis_radius_m"])
+        out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
+    raw_d = raw if isinstance(raw, dict) else {}
+    lx = float(out.get("laser_x_offset", 0.0))
+    if raw_d.get("turret_to_front_m") is None:
+        out["turret_to_front_m"] = round(max(0.02, float(out["d_front_x"]) - lx), 4)
+    if raw_d.get("turret_to_rear_m") is None:
+        out["turret_to_rear_m"] = round(max(0.02, float(out["d_rear_r"]) + lx), 4)
+    return out
 
 
 def _env_lds_mm_bounds() -> tuple:

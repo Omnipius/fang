@@ -14,7 +14,7 @@ from kinematics_calibrator_helpers import (
     apply_env_kinematics_defaults, coerce_value, drain_socket_once, esphome_http_switch,
     format_geom2_fields, lds_tuple_valid, mirror_json_atomic, parse_kv_entry,
     read_wall_sensor_sample, recv_chunk_into, resolved_kin_paths, safe_send_close_cmd,
-    try_connect_once, try_load_json_file,
+    sync_derived_turret_dims, try_connect_once, try_load_json_file,
 )
 from spin_solver import (
     _best_fit_transform_2d,
@@ -86,11 +86,8 @@ def _apply_norm_field(out: dict, raw: dict, k: str, default_val):
         out[k] = _coerce_value(raw[k], default_val)
 
 
-def _sync_round_dims(out: dict) -> dict:
-    if str(out.get("chassis_shape", "")).strip().lower() == "round":
-        r = float(out["chassis_radius_m"])
-        out["d_front_x"] = out["d_half_w"] = out["d_rear_r"] = out["corner_r"] = r
-    return out
+def _sync_round_dims(out: dict, raw=None) -> dict:
+    return sync_derived_turret_dims(out, raw)
 
 
 def _normalize_kinematics(raw: dict | None) -> dict:
@@ -98,14 +95,14 @@ def _normalize_kinematics(raw: dict | None) -> dict:
     if isinstance(raw, dict):
         for k, default_val in DEFAULT_KINEMATICS.items():
             _apply_norm_field(out, raw, k, default_val)
-    return _sync_round_dims(out)
+    return _sync_round_dims(out, raw)
 
 
 def _overlay_kin_fields(out: dict, hit) -> dict:
     if isinstance(hit, dict):
         for k, default_val in DEFAULT_KINEMATICS.items():
             _apply_norm_field(out, hit, k, default_val)
-    return _sync_round_dims(out)
+    return _sync_round_dims(out, hit)
 
 
 def load_kinematics(path: str = None) -> dict:
@@ -147,7 +144,7 @@ def format_geom_command(k: dict) -> str:
     )
 
 
-def format_geom2_command(k: dict, max_lin: float = 0.24, max_ang: float = 0.75, lds_min_m: float = 0.16, lds_max_m: float = 5.05, cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None, stop_mm=None, vac_rearm=None, brush_rearm=None, side_brush: bool = False) -> str:
+def format_geom2_command(k: dict, max_lin: float = 0.24, max_ang: float = 0.75, lds_min_m: float = 0.16, lds_max_m: float = 5.05, cliff_mm: float = 80.0, clean_lin: float = None, edge_lin: float = None, stop_mm=None, vac_rearm=None, brush_rearm=None, side_brush=None) -> str:
     """Build extended #GEOM2 key=value command for proto>=2 bridges."""
     return format_geom2_fields(_normalize_kinematics(k), max_lin, max_ang, lds_min_m, lds_max_m, cliff_mm=cliff_mm, clean_lin=clean_lin, edge_lin=edge_lin, stop_mm=stop_mm, vac_rearm=vac_rearm, brush_rearm=brush_rearm, side_brush=side_brush)
 

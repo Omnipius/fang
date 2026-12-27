@@ -63,7 +63,7 @@ class LocalizationMixin:
     def _allow_drift_guard_tier2_jump(self, label: str, res: dict, smap: dict, ranges: list, lx_off: float, ly_off: float) -> bool:
         if label != "drift_guard" or int(getattr(self, "_high_err_streak", 0)) < 6 or not drift_guard_tier2_metrics_ok(res):
             return False
-        pts_dg = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
+        pts_dg = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off, **self._chamfer_deskew_kwargs())
         if pts_dg is None:
             return False
         return self._chamfer_ray_blocked_frac(smap, pts_dg[0], pts_dg[1], float(res["best_x"]), float(res["best_y"]), float(res["best_yaw"]), laser_x=lx_off, laser_y=ly_off) <= 0.18
@@ -102,7 +102,7 @@ class LocalizationMixin:
     def _maybe_ray_blocked_frac(self, smap, ranges, ux: float, uy: float, uyaw: float, uerr: float, lx_off: float, ly_off: float) -> float:
         if not (0.038 <= uerr < 0.060 and hasattr(self, "_extract_chamfer_pts")):
             return 0.0
-        pts_le = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off)
+        pts_le = self._extract_chamfer_pts(ranges, step=3, laser_x=lx_off, laser_y=ly_off, **self._chamfer_deskew_kwargs())
         return 0.0 if pts_le is None else self._chamfer_ray_blocked_frac(smap, pts_le[0], pts_le[1], ux, uy, uyaw, laser_x=lx_off, laser_y=ly_off)
 
     def _live_env_trust_mode(self, smap, ranges, ux: float, uy: float, uyaw: float, uerr: float, u_trim: float, u_inlier: float, abs_vth: float, now_c: float, lx_off: float, ly_off: float) -> str:
@@ -192,7 +192,7 @@ class LocalizationMixin:
         with (getattr(self, "_loc_lock", None) or nullcontext()):
             ranges, scan_odom, scan_seq = self._snapshot_scan_and_map()
             cur_pose, (lx_off, ly_off) = self._pose_from_scan_odom(scan_odom), self._laser_offset()
-            res = self._chamfer_track_step(smap, ranges, *cur_pose, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, aux=self._build_chamfer_aux(scan_seq=scan_seq))
+            res = self._chamfer_track_step(smap, ranges, *cur_pose, allow_wide=True, allow_full_yaw=True, laser_x=lx_off, laser_y=ly_off, aux=self._build_chamfer_aux(scan_seq=scan_seq), **self._chamfer_deskew_kwargs())
             return self._apply_stationary_fix_result(label, res, smap, ranges, scan_odom, scan_seq, cur_pose, lx_off, ly_off) if res.get("ok") else res
 
     def _stationary_mapping_return(self, label: str, wait_timeout: float, force_rescan: bool) -> dict:
@@ -236,8 +236,8 @@ class LocalizationMixin:
 
     def _run_reloc_match(self, smap, ranges, cur_x, cur_y, cur_yaw, force_global, lx_off, ly_off, aux=None, allow_wide: bool = True, allow_full_yaw: bool = True) -> dict:
         if force_global:
-            return self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off, aux=aux)
-        return self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=allow_wide, allow_full_yaw=allow_full_yaw, laser_x=lx_off, laser_y=ly_off, allow_global=False, aux=aux)
+            return self._match_scan_chamfer(smap, ranges, cur_x, cur_y, cur_yaw, force_global=True, laser_x=lx_off, laser_y=ly_off, aux=aux, min_range=float(getattr(self, "lds_min_range_m", 0.16)), max_range=float(getattr(self, "lds_max_range_m", 5.05)), blind_sectors=(getattr(self, "kinematics", None) or {}).get("blind_sectors_deg"))
+        return self._chamfer_track_step(smap, ranges, cur_x, cur_y, cur_yaw, allow_wide=allow_wide, allow_full_yaw=allow_full_yaw, laser_x=lx_off, laser_y=ly_off, allow_global=False, aux=aux, **self._chamfer_deskew_kwargs())
 
     def _reloc_apply_accepted(self, res: dict, scan_odom, scan_seq, cur_x: float, cur_y: float, cur_yaw: float) -> dict:
         bx, by, byaw = res["best_x"], res["best_y"], res["best_yaw"]

@@ -388,11 +388,22 @@ def _remove_dir_if_exists(path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _clear_default_floor_mirror(base: str) -> None:
+    names = set(_MIRROR_SYNC_FILES) | set(_MIRROR_OPTIONAL_PRUNE) | {"dock_calibration.json"}
+    for name in names:
+        p = os.path.join(base, name)
+        if os.path.isfile(p):
+            os.remove(p)
+    _remove_dir_if_exists(os.path.join(base, "checkpoint"))
+
+
 def _remove_floor_mirror_dir(fid: str, dd: str) -> None:
-    if fid == DEFAULT_FLOOR_ID:
-        return
     base = get_ha_mirror_dir()
     if not base:
+        return
+    if fid == DEFAULT_FLOOR_ID:
+        if os.path.isdir(base):
+            _clear_default_floor_mirror(base)
         return
     target = os.path.abspath(ha_floor_mirror_dir(fid, dd))
     if os.path.dirname(target) == os.path.abspath(base):
