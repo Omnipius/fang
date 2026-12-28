@@ -2,7 +2,7 @@ name: "CordySweeps"
 version: "0.0.1-alpha.237"
 slug: "neato_nav2"
 description: "CordySweeps — Local-first ROS 2 Jazzy + Nav2 navigation, room cleaning, keep-out/brush-off zones, and LIDAR docking for robot vacuums"
-url: "https://github.com/Omnipius/fang"
+url: "https://github.com/Omnipius/cordysweeps"
 arch:
   - aarch64
   - amd64

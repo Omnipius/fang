@@ -71,8 +71,10 @@ uart:
     baud_rate: 115200
     rx_buffer_size: ${nav2_uart_rx_buffer_size}
     debug:
+      dummy_receiver: true
       direction: RX
       after:
+        bytes: 0
         delimiter: "\x1A"
         timeout: 2s
       sequence:

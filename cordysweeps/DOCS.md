@@ -34,7 +34,7 @@ Companion entities used during auto-recharge (`update_status`, `fuel_percent`, `
 ### 2. Install the Add-on in Home Assistant OS
 
 1. Go to **Settings -> Add-ons -> Add-on Store -> Repositories**.
-2. Add your GitHub fork URL (`https://github.com/Omnipius/fang` or your own fork).
+2. Add your GitHub fork URL (`https://github.com/Omnipius/cordysweeps` or your own fork).
 3. Install **CordySweeps** (`slug: neato_nav2`, preserved for seamless in-place upgrades).
 
 ### 3. Map Your Home (or Supply an Existing Map)
