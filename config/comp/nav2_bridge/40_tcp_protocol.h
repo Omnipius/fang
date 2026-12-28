@@ -233,6 +233,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     last_motion_ms = esphome::millis();
     stop_wheels_only(uart);
     ctrl_mode = MODE_IDLE;
+    last_reverse_ms = 0;
     move_allow_rear_touch = false;
     edge_hold_rem_m = 0.0f;
     rotating_in_place = false;
@@ -274,6 +275,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (endptr == p || !std::isfinite(fy)) return;
     p = endptr;
     int cnt = 0;
+    last_reverse_ms = 0;
     Waypoint tmp[MAX_PATH];
     while (*p && cnt < MAX_PATH) {
       while (*p == ' ' || *p == '\t') p++;
@@ -340,6 +342,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (sscanf(line.c_str() + 6, "%f %f %d", &dist_mm, &spd_mms, &touch) >= 1 &&
         std::isfinite(dist_mm) && std::isfinite(spd_mms)) {
       uint32_t now = esphome::millis();
+      if (dist_mm >= 0.0f) last_reverse_ms = 0;
       move_start_ox = odom_x;
       move_start_oy = odom_y;
       move_hold_yaw = odom_th;
@@ -362,6 +365,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float dyaw = 0.0f;
     if (sscanf(line.c_str() + 12, "%f", &dyaw) == 1 && std::isfinite(dyaw)) {
       uint32_t now = esphome::millis();
+      last_reverse_ms = 0;
       rotate_is_rel = true;
       rotate_target_yaw = wrap_angle(odom_th + dyaw);
       rot_stall_ms = now;
@@ -383,6 +387,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float yaw = 0.0f;
     if (sscanf(line.c_str() + 8, "%f", &yaw) == 1 && std::isfinite(yaw)) {
       uint32_t now = esphome::millis();
+      last_reverse_ms = 0;
       rotate_is_rel = false;
       rotate_target_yaw = wrap_angle(yaw);
       rot_stall_ms = now;

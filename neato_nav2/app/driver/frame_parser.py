@@ -74,13 +74,29 @@ class FrameParserMixin(FrameEventsMixin):
         if math.isfinite(val):
             setattr(self, attr, val)
 
+    def _set_opt_int(self, attr: str, raw: str):
+        try:
+            setattr(self, attr, int(raw))
+        except ValueError:
+            pass
+
+    def _set_opt_gap_mm(self, parts: list):
+        if len(parts) < 17:
+            self.lds_wall_gap_mm = -1.0
+            return
+        try:
+            val = float(parts[16])
+            self.lds_wall_gap_mm = val if math.isfinite(val) else -1.0
+        except ValueError:
+            self.lds_wall_gap_mm = -1.0
+
     def _apply_telem_rpms_and_wall(self, parts: list):
         if len(parts) >= 13:
             self._set_opt_finite("vext_v", parts[12])
         if len(parts) >= 14:
-            self.vac_rpm = int(parts[13])
+            self._set_opt_int("vac_rpm", parts[13])
         if len(parts) >= 15:
-            self.brush_rpm = int(parts[14])
+            self._set_opt_int("brush_rpm", parts[14])
         if len(parts) >= 16:
             self._set_opt_finite("wall_sensor_mm", parts[15])
 
@@ -98,10 +114,7 @@ class FrameParserMixin(FrameEventsMixin):
 
     def _apply_optional_telem_fields(self, parts: list):
         self._apply_telem_rpms_and_wall(parts)
-        if len(parts) >= 17:
-            self._set_opt_finite("lds_wall_gap_mm", parts[16])
-        else:
-            self.lds_wall_gap_mm = -1.0
+        self._set_opt_gap_mm(parts)
         if len(parts) >= 19:
             self._record_telem_tilt_raw(parts[17], parts[18])
 
@@ -136,18 +149,24 @@ class FrameParserMixin(FrameEventsMixin):
     def _parse_telem_pose(self, parts: list) -> tuple:
         return self._finite_float(parts[1]), self._finite_float(parts[2]), self._finite_float(parts[3]), self._finite_float(parts[4]), self._finite_float(parts[5])
 
-    def _apply_telem_parts(self, parts: list):
+    def _parse_required_telem(self, parts: list) -> tuple:
         ox, oy, oth, vx_s, vth_s = self._parse_telem_pose(parts)
+        bmask, wd, ep = int(parts[6]), bool(int(parts[7])), int(parts[8])
+        raw_fuel = self._finite_float(parts[9])
+        mode, wp_idx = int(parts[10]), int(parts[11])
+        return ox, oy, oth, vx_s, vth_s, bmask, wd, ep, raw_fuel, mode, wp_idx
+
+    def _apply_telem_parts(self, parts: list):
+        ox, oy, oth, vx_s, vth_s, bmask, wd, ep, raw_fuel, mode, wp_idx = self._parse_required_telem(parts)
         self._apply_telem_pose(ox, oy, oth, vx_s, vth_s)
         self._last_telem_ts = time.monotonic()
         if vx_s < -0.015:
             self._last_reverse_ts = self._last_telem_ts
-        bmask = int(parts[6])
         self._update_front_bumper_onsets(bmask, self._last_telem_ts)
         self.bumpers = {"LSIDE": bool(bmask & 1), "LFRONT": bool(bmask & 2), "RFRONT": bool(bmask & 4), "RSIDE": bool(bmask & 8), "LLDS": bool(bmask & 16), "RLDS": bool(bmask & 32)}
-        self.wheel_drops, self.ext_pwr = bool(int(parts[7])), int(parts[8])
-        self._apply_fuel_sample(float(parts[9]))
-        self.esp_mode, self.esp_wp_idx = int(parts[10]), int(parts[11])
+        self.wheel_drops, self.ext_pwr = wd, ep
+        self._apply_fuel_sample(raw_fuel)
+        self.esp_mode, self.esp_wp_idx = mode, wp_idx
         self._apply_optional_telem_fields(parts)
         from driver.localization_helpers import check_direct_tilt_hazard
         if hasattr(self, "snag_ev") and hasattr(self, "move_done_ev") and hasattr(self, "_send_line"):

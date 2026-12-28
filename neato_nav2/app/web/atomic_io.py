@@ -99,3 +99,37 @@ def atomic_save_pgm(path: str, arr) -> None:
         os.replace(tmp, path)
     finally:
         rm_quiet(tmp)
+
+
+def _replace_pgm_yaml_with_rollback(tmp_p: str, tmp_y: str, pgm_path: str, yaml_path: str) -> None:
+    prev_pgm = None
+    if os.path.isfile(pgm_path):
+        with open(pgm_path, "rb") as fp:
+            prev_pgm = fp.read()
+    os.replace(tmp_p, pgm_path)
+    try:
+        os.replace(tmp_y, yaml_path)
+    except OSError:
+        if prev_pgm is None:
+            rm_quiet(pgm_path)
+        else:
+            atomic_write_bytes(pgm_path, prev_pgm)
+        raise
+
+
+def atomic_write_pgm_yaml_pair(pgm_path: str, img, yaml_path: str, yaml_text: str) -> None:
+    """Stage and replace a PGM/YAML pair atomically, rolling back the PGM if YAML replace fails."""
+    os.makedirs(os.path.dirname(pgm_path) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(yaml_path) or ".", exist_ok=True)
+    tmp_p, tmp_y = tmp_path_for(pgm_path, ".pgm"), tmp_path_for(yaml_path)
+    try:
+        with open(tmp_p, "wb") as pfp:
+            img.save(pfp, format="PPM")
+            _fsync_quiet(pfp)
+        with open(tmp_y, "w", encoding="utf-8", newline="\n") as yfp:
+            yfp.write(yaml_text)
+            _fsync_quiet(yfp)
+        _replace_pgm_yaml_with_rollback(tmp_p, tmp_y, pgm_path, yaml_path)
+    finally:
+        rm_quiet(tmp_p)
+        rm_quiet(tmp_y)

@@ -453,7 +453,7 @@ def _write_yaml_lines(yaml_path: str, lines: list) -> None:
 
 def _flow_has_exact_image(flow_items: list, img_name: str) -> bool:
     from map_yaml_scalars import fold_flow_scalar
-    vals = [_unquote_raw(fold_flow_scalar(rv, _strip_yaml_props), strip_inner=False) for rk, rv in flow_items if _unquote_key(_strip_yaml_props(rk)) == "image"]
+    vals = [_unquote_raw(_strip_yaml_props(fold_flow_scalar(rv, _strip_yaml_props)), strip_inner=False) for rk, rv in flow_items if _unquote_key(_strip_yaml_props(rk)) == "image"]
     return bool(vals) and vals[-1] == img_name
 
 

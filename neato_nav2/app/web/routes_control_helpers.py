@@ -227,6 +227,7 @@ def build_state_payload(mgr, mission, since_path_idx: int = None) -> dict:
         "docking_active": bool(getattr(mgr, "docking_active", False)),
         "calib_active": bool(getattr(getattr(mgr, "calibrator", None), "active", False)),
         "zones_version": int(getattr(mgr, "zones_version", 0)),
+        "preview_gen": int(getattr(mgr, "preview_gen", 0)),
         "active_floor": _active_floor_safe(),
         "suction_preset": getattr(mgr, "suction_preset", "normal"),
         "mission": _slice_mission_path(ms, since_path_idx),

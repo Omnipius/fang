@@ -194,7 +194,9 @@ async def _h_cleaning_del(mgr, request):
 
 
 async def _h_zones_get(mgr, _request):
-    return web.json_response(mgr.zones_mgr.get_all())
+    out = dict(mgr.zones_mgr.get_all())
+    out["zones_version"] = int(getattr(mgr, "zones_version", 0))
+    return web.json_response(out)
 
 
 def _make_keepout_handlers(mgr) -> dict:
@@ -265,9 +267,17 @@ def _preview_token(mgr) -> tuple:
     return int(getattr(mgr, "preview_gen", 0)), int(getattr(mgr, "zones_version", 0))
 
 
-def _store_preview_if_fresh(mgr, mission, tok: tuple, preview_obj) -> None:
-    if not _mission_is_active(mission) and _preview_token(mgr) == tok:
+def _store_preview_if_fresh(mgr, mission, tok: tuple, preview_obj) -> bool:
+    fresh = _preview_token(mgr) == tok
+    if not _mission_is_active(mission) and fresh:
         mgr.last_preview = preview_obj
+    return fresh
+
+
+def _stamp_preview_meta(res: dict, tok: tuple, fresh: bool) -> dict:
+    out = dict(res) if isinstance(res, dict) else {"success": False}
+    out["preview_gen"], out["zones_version"], out["stale"] = tok[0], tok[1], (not fresh)
+    return out
 
 
 async def _h_preview(mgr, mission, request):
@@ -282,8 +292,8 @@ async def _h_preview(mgr, mission, request):
         res = await run_bg(_compute_preview, mgr, zone_ids)
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
-    _store_preview_if_fresh(mgr, mission, tok, res)
-    return web.json_response(res)
+    fresh = _store_preview_if_fresh(mgr, mission, tok, res)
+    return web.json_response(_stamp_preview_meta(res, tok, fresh))
 
 
 async def _h_simulate(mgr, mission, request):
@@ -298,8 +308,8 @@ async def _h_simulate(mgr, mission, request):
         res = await run_bg(_compute_simulation, mgr, zone_ids)
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
-    _store_preview_if_fresh(mgr, mission, tok, res["preview"])
-    return web.json_response(res)
+    fresh = _store_preview_if_fresh(mgr, mission, tok, res["preview"])
+    return web.json_response(_stamp_preview_meta(res, tok, fresh))
 
 
 def _json_with_status(res):

@@ -31,7 +31,10 @@ _CANON_MAPS_DIR="$(realpath -m "${ACTIVE_MAPS_DIR}" 2>/dev/null || readlink -f "
 _CANON_MIRROR_DIR="$(realpath -m "${ACTIVE_MIRROR_DIR}" 2>/dev/null || readlink -f "${ACTIVE_MIRROR_DIR}" 2>/dev/null || echo "${ACTIVE_MIRROR_DIR}")"
 if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ "${_CANON_MIRROR_DIR}" != "${_CANON_MAPS_DIR}" ] && ! [ "${ACTIVE_MIRROR_DIR}" -ef "${ACTIVE_MAPS_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.yaml" ]; then
     MIRROR_HASH_FILE="${ACTIVE_MAPS_DIR}/.ha_mirror.sha256"
-    NEW_MIRROR_HASH="$(python3 -c "import sys; sys.path.insert(0, '/app'); from web.paths import compute_map_pair_sha256; print(compute_map_pair_sha256(sys.argv[1]))" "${ACTIVE_MIRROR_DIR}")"
+    NEW_MIRROR_HASH="$(python3 -c "import sys; sys.path.insert(0, '/app'); from web.paths import compute_map_pair_sha256; print(compute_map_pair_sha256(sys.argv[1]))" "${ACTIVE_MIRROR_DIR}" || true)"
+    if [ -z "${NEW_MIRROR_HASH}" ]; then
+        echo "[run.sh] WARNING: unable to hash mirror map pair in ${ACTIVE_MIRROR_DIR}; skipping mirror sync" >&2
+    fi
     if [ -n "${NEW_MIRROR_HASH}" ]; then
         OLD_MIRROR_HASH=""
         if [ -f "${MIRROR_HASH_FILE}" ]; then

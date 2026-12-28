@@ -19,9 +19,9 @@ from map_layers import (
 
 
 def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
-    from web.atomic_io import _fsync_quiet, atomic_write_text, rm_quiet, tmp_path_for
+    from web.atomic_io import _fsync_quiet, atomic_write_pgm_yaml_pair, rm_quiet, tmp_path_for
     os.makedirs(d, exist_ok=True)
-    for name, im in (("map.raw.pgm", raw_img), ("map.pgm", img), ("map_display.pgm", disp_img)):
+    for name, im in (("map.raw.pgm", raw_img), ("map_display.pgm", disp_img)):
         p = os.path.join(d, name)
         tmp = tmp_path_for(p, ".pgm")
         try:
@@ -31,7 +31,7 @@ def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
             os.replace(tmp, p)
         finally:
             rm_quiet(tmp)
-    atomic_write_text(os.path.join(d, "map.yaml"), yaml_text)
+    atomic_write_pgm_yaml_pair(os.path.join(d, "map.pgm"), img, os.path.join(d, "map.yaml"), yaml_text)
 
 
 def _remove_if_exists(path: str):
@@ -74,18 +74,8 @@ def build_raw_map_from_msg(msg) -> tuple:
 
 
 def write_checkpoint_dir(d: str, raw_img, yaml_text: str):
-    from web.atomic_io import _fsync_quiet, atomic_write_text, rm_quiet, tmp_path_for
-    os.makedirs(d, exist_ok=True)
-    p = os.path.join(d, "map_checkpoint.raw.pgm")
-    tmp_p = tmp_path_for(p, ".pgm")
-    try:
-        with open(tmp_p, "wb") as fp:
-            raw_img.save(fp, format="PPM")
-            _fsync_quiet(fp)
-        os.replace(tmp_p, p)
-    finally:
-        rm_quiet(tmp_p)
-    atomic_write_text(os.path.join(d, "map_checkpoint.yaml"), yaml_text)
+    from web.atomic_io import atomic_write_pgm_yaml_pair
+    atomic_write_pgm_yaml_pair(os.path.join(d, "map_checkpoint.raw.pgm"), raw_img, os.path.join(d, "map_checkpoint.yaml"), yaml_text)
 
 
 def remove_stale_posegraphs(targets: list):

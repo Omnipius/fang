@@ -288,6 +288,9 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
         res_owned = AutoCalibrator().run_sync(uneng, _owns_busy=True)
         self.assertFalse(res_owned["success"])
         self.assertIsNone(uneng.busy_maneuver)
+        from driver.auto_calibrator_helpers import imu_samples_valid
+        self.assertFalse(imu_samples_valid([(float("nan"), 0.0)], True))
+        self.assertTrue(imu_samples_valid([(0.5, -0.2)], True))
 
         # Engaged run with world yaw offset converts wall normal to world frame
         seen_yaws = []

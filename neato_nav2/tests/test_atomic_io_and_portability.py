@@ -116,3 +116,17 @@ class AtomicIoAndPortabilityTests(unittest.TestCase):
                  patch("web.paths.active_paths", return_value={"dock_cal_json": cal}), \
                  patch("web.paths.ha_floor_mirror_dir", return_value=td):
                 self.assertFalse(_dock_mirror_needed(cal))
+
+    def test_tagged_single_line_flow_yaml_is_not_rewritten(self):
+        from map_yaml import _sync_yaml_image_if_needed
+        with tempfile.TemporaryDirectory() as td:
+            pgm = os.path.join(td, "map.pgm")
+            yml = os.path.join(td, "map.yaml")
+            with open(pgm, "wb") as fp:
+                fp.write(b"P5\n1 1\n255\n\xfe")
+            raw = '{image: !!str "map.pgm", resolution: 0.05, origin: [-1.23456, -2.34567, 0.0]}\n'
+            with open(yml, "w", encoding="utf-8") as fp:
+                fp.write(raw)
+            self.assertFalse(_sync_yaml_image_if_needed(pgm, yml, {"image": "map.pgm", "resolution": 0.05, "origin": [-1.23456, -2.34567, 0.0]}))
+            with open(yml, "r", encoding="utf-8") as fp:
+                self.assertEqual(fp.read(), raw)

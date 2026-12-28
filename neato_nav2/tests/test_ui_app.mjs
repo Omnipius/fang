@@ -3100,7 +3100,9 @@ test('Wave AO user findings: Set Pose drag & aim, rect/round/d_shape hull, multi
   vm.runInContext(`MANUAL_KIN_KEYS.forEach((k) => { const el = document.getElementById('cm_' + k); if (el) el.value = '0.2'; });`, sandbox);
   await sandbox.saveManualCalib();
   assert.ok(calls.some((c) => c.url === 'api/calibration/manual'));
-  await sandbox.loadCalibModelPreset();
+  const lpProm = sandbox.loadCalibModelPreset();
+  getEl('ui_dlg_ok').onclick();
+  await lpProm;
   assert.ok(calls.some((c) => c.url === 'api/calibration/preset'));
   await sandbox.startAutoCalAll();
   assert.ok(calls.some((c) => c.url === 'api/calibration/auto_start'));
@@ -3923,6 +3925,8 @@ test('Hidden details summary, mapping busy focus, dialog fallback focus, robots 
   vm.runInContext('calibManualDirty = false; calibModelDirty = false; calibManualEditSeq = 0; calibModelEditSeq = 0;', sandbox);
   robotOk = false;
   const pPreset = sandbox.loadCalibModelPreset();
+  getEl('ui_dlg_ok').onclick();
+  await new Promise((r) => setTimeout(r, 0));
   vm.runInContext('calibManualDirty = true; calibManualEditSeq++; calibModelDirty = true; calibModelEditSeq++;', sandbox);
   resolvePreset({ ok: true, status: 200, json: async () => ({ success: true, status: { draft: {}, saved: {} } }) });
   await pPreset;
@@ -3968,6 +3972,12 @@ test('Toast moves into open dialog modal and restores to body on close', async (
   assert.ok(hides >= 1);
   assert.equal(shows, 2);
   sandbox.closeTuningModal();
+  sandbox.restoreToastHost();
   assert.equal(toast.parentElement, doc.body);
   assert.equal(shows, 3);
+  // Opening a modal while a toast is visible restores/moves toast into the modal
+  dlg.open = true;
+  sandbox.restoreToastHost();
+  assert.equal(toast.parentElement, dlg);
+  assert.equal(shows, 4);
 });

@@ -32,11 +32,8 @@ class DiagnosticsStore:
 
     @staticmethod
     def _write_json_atomic(path: str, payload: dict):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(payload, f, indent=2)
-        os.replace(tmp, path)
+        from web.atomic_io import atomic_write_text
+        atomic_write_text(path, json.dumps(payload, indent=2))
 
     @staticmethod
     def _error_zone_label(ms: dict) -> str:

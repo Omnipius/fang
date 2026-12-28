@@ -130,6 +130,8 @@ def _run_with_calib_lock(calibrator, fn, *args, clear_draft: bool = False):
 
 
 def _invalidate_preview(mgr) -> None:
+    if mgr is None:
+        return
     mgr.preview_gen = int(getattr(mgr, "preview_gen", 0)) + 1
     mgr.last_preview = None
 
@@ -420,7 +422,10 @@ def _calib_manual_locked(mgr, mission, calibrator, body: dict) -> dict:
 def _calib_preset_locked(mgr, mission, calibrator, model: str) -> tuple:
     def _do():
         mid, saved = apply_preset_kinematics(model)
-        _forward_suction_preset(mgr, (get_active_robot().get("tuning") or {}).get("suction_preset"))
+        active = get_active_robot()
+        if calibrator is not None and isinstance(active, dict):
+            _apply_cal_target_fields(calibrator, active, clear_draft=False)
+        _forward_suction_preset(mgr, (active.get("tuning") or {}).get("suction_preset"))
         return mid, saved
     return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True)
 

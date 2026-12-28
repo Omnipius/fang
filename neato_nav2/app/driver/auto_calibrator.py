@@ -10,29 +10,14 @@ import time
 import numpy as np
 
 from driver.auto_calibrator_helpers import (
-    append_spin_step,
-    apply_right_wall_ir,
-    arc_vals,
-    assign_validated_kin, back_off_front_wall, back_off_rear_wall, ensure_spin_room, solve_spin_safe,
-    bumper_dict_to_bits,
-    compute_odom_scale,
-    copy_spin_fields,
-    corner_split_ready,
-    driver_ready_for_cal,
-    finite_col, find_wall_for_lds,
-    flush_run_if_long,
-    front_bumper_hit,
-    imu_moving,
-    ir_fit_from_arrays,
-    ir_pair_arrays,
-    median_clamped,
-    odom_check_ready,
-    ranges_short, sync_saved_kinematics_to_profiles,
-    right_ir_in_range,
-    rotate_ok,
-    run_fit_pts,
-    apply_side_ir_if_ready,
-    side_wall_params,
+    append_spin_step, apply_right_wall_ir, apply_side_ir_if_ready, arc_vals,
+    assign_validated_kin, back_off_front_wall, back_off_rear_wall, bumper_dict_to_bits,
+    cal_entry_busy, cal_under_lock_ready, compute_odom_scale, copy_spin_fields,
+    corner_split_ready, driver_ready_for_cal, ensure_spin_room, find_wall_for_lds,
+    finite_col, flush_run_if_long, front_bumper_hit, imu_moving, imu_samples_valid,
+    ir_fit_from_arrays, ir_pair_arrays, median_clamped, odom_check_ready,
+    ranges_short, right_ir_in_range, rotate_ok, run_fit_pts, side_wall_params,
+    solve_spin_safe, sync_saved_kinematics_to_profiles,
     sync_round_radius,
     run_side_and_rear_cal,
     run_step_continues,
@@ -278,7 +263,7 @@ class AutoCalibrator:
         while ok and idx < 15:
             ok = self._collect_imu_sample(driver, samples)
             idx += 1
-        if not ok:
+        if not imu_samples_valid(samples, ok):
             return None
         bias = compute_imu_zero_bias(samples)
         _log(driver, f"Phase 0 IMU zero bias: pitch={bias[0]:+.3f}deg roll={bias[1]:+.3f}deg")
@@ -481,20 +466,23 @@ class AutoCalibrator:
         if getattr(driver, "busy_maneuver", None) == "auto_cal":
             driver.busy_maneuver = None
 
+    def _exec_run_under_lock(self, driver, base: dict, _owns_busy: bool) -> dict:
+        ok, msg = cal_under_lock_ready(self, driver, _owns_busy)
+        if not ok: return {"success": False, "message": msg}
+        driver.busy_maneuver = "auto_cal"
+        try: return self._exec_run_phases(driver, base)
+        except Exception as exc:
+            with self._lock: self.error = str(exc)
+            self._set_state("error", f"Auto-calibration failed: {exc}", active=False)
+            return {"success": False, "message": str(exc)}
+        finally: self._cleanup_after_cal(driver)
+
     def run_sync(self, driver, clear_stop: bool = True, _owns_busy: bool = False) -> dict:
         """Execute full 4-phase calibration safely under ctrl_lock, persist, and push #GEOM."""
+        if cal_entry_busy(driver, _owns_busy): return {"success": False, "message": "Driver busy with another maneuver"}
         ok, msg = self._prepare_run_sync(driver, clear_stop)
         if not ok:
             if _owns_busy: self._release_auto_cal_busy(driver)
             return {"success": False, "message": msg}
-        base = load_kinematics()
         with (getattr(driver, "ctrl_lock", None) or nullcontext()):
-            driver.busy_maneuver = "auto_cal"
-            try:
-                return self._exec_run_phases(driver, base)
-            except Exception as exc:
-                with self._lock: self.error = str(exc)
-                self._set_state("error", f"Auto-calibration failed: {exc}", active=False)
-                return {"success": False, "message": str(exc)}
-            finally:
-                self._cleanup_after_cal(driver)
+            return self._exec_run_under_lock(driver, load_kinematics(), _owns_busy)

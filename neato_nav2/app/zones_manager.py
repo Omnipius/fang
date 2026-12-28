@@ -43,15 +43,8 @@ def _slugify(name: str, fallback: str = "zone") -> str:
 
 
 def _atomic_write_bytes(path: str, payload: bytes):
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp, "wb") as f:
-        f.write(payload)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    from web.atomic_io import atomic_write_bytes
+    atomic_write_bytes(path, payload)
 
 
 def _atomic_write_text(path: str, text: str):
@@ -477,22 +470,11 @@ class ZonesManager:
             draw = ImageDraw.Draw(img)
             ko_list = self.data.get("keepout_zones")
             enabled_count = sum(self._draw_keepout_poly(draw, z, h, res, ox, oy) for z in (ko_list if isinstance(ko_list, list) else []))
-            from web.atomic_io import _fsync_quiet, rm_quiet, tmp_path_for
-            parent = os.path.dirname(pgm_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            tmp_pgm = tmp_path_for(pgm_path, ".pgm")
-            try:
-                with open(tmp_pgm, "wb") as fp:
-                    img.save(fp, format="PPM")
-                    _fsync_quiet(fp)
-                os.replace(tmp_pgm, pgm_path)
-            finally:
-                rm_quiet(tmp_pgm)
             from map_yaml_helpers import _format_yaml_image
+            from web.atomic_io import atomic_write_pgm_yaml_pair
             yaml_text = (
                 f"image: {_format_yaml_image(os.path.basename(pgm_path))}\nmode: trinary\nresolution: {res}\n"
                 f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
             )
-            _atomic_write_text(yaml_path, yaml_text)
+            atomic_write_pgm_yaml_pair(pgm_path, img, yaml_path, yaml_text)
             return {"enabled_keepouts": enabled_count, "pgm_path": pgm_path, "yaml_path": yaml_path}

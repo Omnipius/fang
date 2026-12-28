@@ -8,7 +8,7 @@ let pollTimer = null, accumulatedPath = [], simPath = null, calibTimer = null;
 let animPose = null, animFrom = null, targetPose = null, animStartTs = 0, animRafId = 0;
 let mapLoadSeq = 0, cleanedLoadSeq = 0, metaLoadSeq = 0, zonesLoadSeq = 0, floorsLoadSeq = 0, calibLoadSeq = 0, drawEpoch = 0, busyIds = new Set(), activeCalibFlag = false;
 let dragVertexIdx = -1, panState = null, pinchStartDist = 0, pinchStartZoom = 1, pinchAnchor = null, touchPinching = false, suppressClickOnce = false, suppressClickUntil = 0;
-let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '';
+let lastRunId = -1, lastPathRev = -1, lastZonesVer = -1, lastActiveFloor = '', lastPreviewGen = -1, overlayZonesVer = -1;
 let viewRotated = false, activeDialogPromise = null, toastTimer = null, lastSrKey = '';
 let hasCalibDraft = false, highlightedItem = null, showOutlines = true, showLiveScan = true, lastPointerType = 'mouse';
 let calibPreserveErr = false, calibActionsInFlight = 0, calibActionSeq = 0, calibLoading = false, dismissedPreviewRunId = null, calibModalEpoch = 0;
@@ -104,17 +104,22 @@ function openDialogModalEl() {
   }
   return null;
 }
+function restoreToastFocus(box, hadFocus) {
+  if (hadFocus) document.getElementById('btn_toast_close')?.focus?.();
+}
 function syncToastHost(box) {
   const host = openDialogModalEl() || document.body;
-  if (host && typeof host.appendChild === 'function' && box.parentElement !== host) {
-    host.appendChild(box);
-  }
+  if (!host || typeof host.appendChild !== 'function' || box.parentElement === host) return false;
+  const hadFocus = !!box.contains?.(document.activeElement);
+  host.appendChild(box);
+  restoreToastFocus(box, hadFocus);
+  return true;
 }
 function restoreToastHost() {
   const box = document.getElementById('toast_box');
   if (!box) return;
-  syncToastHost(box);
-  if (!box.hidden) showToastPopover(box);
+  const moved = syncToastHost(box);
+  if (moved && !box.hidden) showToastPopover(box);
 }
 function hideToastPopover(box) {
   if (typeof box.hidePopover === 'function') {
@@ -963,6 +968,7 @@ function runModalDialog(dlg, title, msg, opts) {
     populateModalDialog(title, msg, opts, inp, sel, cancelBtn);
     bindModalHandlers(dlg, opts, inp, sel, okBtn, cancelBtn, form, resolve);
     dlg.showModal();
+    restoreToastHost();
     if (inp && !inp.hidden) inp.focus?.();
     else if (sel && !sel.hidden) sel.focus?.();
   });
@@ -1119,7 +1125,7 @@ function resetFloorUiState() {
   abortActivePlanReq();
   pollEpoch++; planOverlaySeq++;
   mapLoadSeq++; cleanedLoadSeq++; metaLoadSeq++; zonesLoadSeq++; floorsLoadSeq++;
-  lastLiveEnvVer = -1; lastZonesVer = -1; dismissedPreviewRunId = null;
+  lastLiveEnvVer = -1; lastZonesVer = -1; lastPreviewGen = -1; overlayZonesVer = -1; dismissedPreviewRunId = null;
   zones = { cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] };
   zonesLoaded = false; meta = null; metaLoaded = false;
   clearStFloorOverlays();
@@ -1189,7 +1195,7 @@ async function switchFloor(floorId) {
   }
 }
 function floorPromptInvalid(name, myEp) {
-  return !name || !name.trim() || floorSwitchInFlight || floorChangedAbort(myEp);
+  return !name || !name.trim() || floorSwitchInFlight || robotActionsBusy || floorChangedAbort(myEp);
 }
 async function createFloor() {
   closeMenus();
@@ -1221,16 +1227,17 @@ function inactiveFloorsList() {
 async function confirmAndDeleteFloor(fid, inactive, myEp) {
   const target = inactive.find((fl) => fl.id === fid) || { id: fid, name: fid };
   const ok = await showUiDialog('Delete Floor', `Delete floor "${target.name || fid}" and its map/zones?`, { mode: 'confirm' });
-  if (!ok || floorChangedAbort(myEp)) return;
+  if (!ok || floorSwitchInFlight || robotActionsBusy || floorChangedAbort(myEp)) return;
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, null, 'DELETE');
   if (res && res.success !== false && !floorChangedAbort(myEp)) await loadFloors();
 }
 async function deleteFloor() {
   closeMenus();
+  if (floorSwitchInFlight || robotActionsBusy) return;
   const myEp = pollEpoch, inactive = inactiveFloorsList();
   if (!inactive.length) { showToast('Switch to another floor before deleting the active floor.'); return; }
   const fid = await pickInactiveFloorToDelete(inactive);
-  if (!fid || floorChangedAbort(myEp)) return;
+  if (!fid || floorSwitchInFlight || robotActionsBusy || floorChangedAbort(myEp)) return;
   await confirmAndDeleteFloor(fid, inactive, myEp);
 }
 async function init() {
@@ -1299,6 +1306,9 @@ async function refreshZones() {
   if (!isValidZonesPayload(nextZones)) throw new Error('Invalid zones payload');
   if (mySeq !== zonesLoadSeq || myEp !== pollEpoch) return false;
   zones = normalizeZonesPayload(nextZones);
+  if (nextZones.zones_version != null && Number.isFinite(Number(nextZones.zones_version))) {
+    lastZonesVer = Math.max(lastZonesVer, Number(nextZones.zones_version));
+  }
   zonesLoaded = true;
   pruneSelectedRooms(new Set(zones.cleaning_zones.map(z => z.id)));
   pruneHighlight();
@@ -1455,10 +1465,19 @@ async function fetchMissionState(ep) {
   st = finalSt;
   return true;
 }
+function shouldClearOnZonesVer(zver, prevVer) {
+  return prevVer >= 0 && !isRobotBusyForPlan() && (overlayZonesVer < 0 || zver > overlayZonesVer);
+}
 function commitSyncedZonesVer(zver, prevVer, ep) {
   if (epochStale(ep)) return;
   lastZonesVer = zver;
-  if (prevVer >= 0 && !isRobotBusyForPlan()) clearPlanOverlays();
+  if (shouldClearOnZonesVer(zver, prevVer)) clearPlanOverlays();
+}
+function syncPreviewGenFromPoll() {
+  if (st.preview_gen == null || !Number.isFinite(Number(st.preview_gen))) return;
+  const pg = Number(st.preview_gen);
+  if (lastPreviewGen >= 0 && pg > lastPreviewGen && !isRobotBusyForPlan()) clearPlanOverlays();
+  lastPreviewGen = pg;
 }
 async function syncZonesVersionFromPoll(ep) {
   const zver = Number(st.zones_version ?? -1);
@@ -1505,6 +1524,7 @@ function syncRunningPreviewState(m, dispatchStale = false) {
   if (!dispatchStale && !isMissionBusyForCalib(m.state) && activeMissionStatsShown && !simPath) clearPreviewStats();
 }
 function applyPolledUiState(m, s, dEp = cleanDispatchEpoch) {
+  syncPreviewGenFromPoll();
   syncRunningPreviewState(m, dEp !== cleanDispatchEpoch);
   if (shouldAdoptServerPreview(m)) preview = st.preview;
   syncCleanedFromState(m);
@@ -1895,7 +1915,7 @@ function clearPlanOverlays() {
   planOverlaySeq++;
   dismissedPreviewRunId = Number(st.mission?.run_id ?? -1);
   if (st) st.preview = null;
-  preview = null; simPath = null; manualPreview = false;
+  preview = null; simPath = null; manualPreview = false; overlayZonesVer = -1;
   clearPreviewStats();
 }
 async function withZoneOp(key, fn) {
@@ -2037,7 +2057,17 @@ async function delDivider(id) {
     await finishZoneMutation(myEp);
   });
 }
+function recordOverlayVersions(res) {
+  if (res?.zones_version != null && Number.isFinite(Number(res.zones_version))) {
+    overlayZonesVer = Number(res.zones_version);
+    lastZonesVer = Math.max(lastZonesVer, overlayZonesVer);
+  }
+  if (res?.preview_gen != null && Number.isFinite(Number(res.preview_gen))) {
+    lastPreviewGen = Math.max(lastPreviewGen, Number(res.preview_gen));
+  }
+}
 function applyPreviewResponse(res) {
+  if (res?.stale === true) return;
   if (!res || res.success === false) {
     clearPreviewStats();
     setPlanStatsLive('polite');
@@ -2050,6 +2080,7 @@ function applyPreviewResponse(res) {
     draw();
     return;
   }
+  recordOverlayVersions(res);
   preview = res; manualPreview = true; simPath = null;
   clearPreviewStats();
   setFoot('Route preview updated on map.');
@@ -2167,24 +2198,27 @@ function formatSimSummary(sm) {
 function hasNonEmptyArray(val) {
   return Array.isArray(val) && val.length > 0;
 }
-function applySimResponse(res) {
-  if (!res || res.success === false) {
-    clearPreviewStats();
-    setPlanStatsLive('polite');
-    setFoot(res?.message || 'Simulation failed.');
-    return;
-  }
-  if (!hasNonEmptyArray(res.sim_path)) {
-    preview = null; simPath = null; clearPreviewStats();
-    setFoot('No reachable cleaning path found to simulate.');
-    draw();
-    return;
-  }
+function commitSimResult(res) {
+  recordOverlayVersions(res);
   if (res.preview) { preview = res.preview; manualPreview = true; }
   simPath = res.sim_path;
   setPlanStatsMsg(formatSimSummary(res.summary || {}), 'polite');
   setFoot('Simulation overlay rendered on map.');
   draw();
+}
+function applySimResponse(res) {
+  if (res?.stale === true) return;
+  if (!res || res.success === false) {
+    clearPreviewStats(); setPlanStatsLive('polite');
+    setFoot(res?.message || 'Simulation failed.');
+    return;
+  }
+  if (!hasNonEmptyArray(res.sim_path)) {
+    preview = null; simPath = null; clearPreviewStats();
+    setFoot('No reachable cleaning path found to simulate.'); draw();
+    return;
+  }
+  commitSimResult(res);
 }
 async function simClean() {
   await runPlanAction('btn_sim', 'sim', 'Simulating...', 'Running kinematic simulation...', 'api/simulate_plan', applySimResponse);
@@ -3236,6 +3270,7 @@ function openCalib() {
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.showModal === 'function') dlg.showModal();
   else if (dlg) dlg.style.display = 'block';
+  restoreToastHost();
   syncButtonStates();
   void refreshCalib();
 }
@@ -3251,7 +3286,6 @@ function closeCalib() {
   if (dlg && typeof dlg.close === 'function') dlg.close();
   else if (dlg) dlg.style.display = 'none';
   clearCalibTimer();
-  restoreToastHost();
   syncButtonStates();
   renderStatus();
 }
@@ -3488,6 +3522,7 @@ async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots
     }
     return;
   }
+  clearPlanOverlays();
   await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap);
   if (!calibModalVisible()) showToast(okMsg);
 }
@@ -3501,8 +3536,12 @@ async function saveManualCalib() {
     await finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false, editSnap);
   });
 }
+async function confirmLoadCalibPreset(model) {
+  return showUiDialog('Load Model Defaults', `Load defaults for "${model}"? This will overwrite calibrated kinematics and reset per-robot tuning.`, { mode: 'confirm' });
+}
 async function loadCalibModelPreset() {
   const model = document.getElementById('cal_model_select')?.value || 'neato_d3_d7';
+  if (!(await confirmLoadCalibPreset(model))) return;
   const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
   const editSnap = { manSeq: calibManualEditSeq, modSeq: calibModelEditSeq };
   await runCalibModalOp('btn_cal_load_preset', async () => {
@@ -3729,13 +3768,13 @@ function openRobotModal(editMode) {
   if (dlg?.open) return;
   if (dlg?.showModal) dlg.showModal();
   else if (dlg) dlg.open = true;
+  restoreToastHost();
 }
 function closeRobotModal() {
   robotModalEpoch++;
   const dlg = document.getElementById('robot_modal');
   if (dlg?.close) dlg.close();
   else if (dlg) dlg.open = false;
-  restoreToastHost();
 }
 function elVal(id, fb = '') {
   return document.getElementById(id)?.value || fb;
@@ -3748,7 +3787,7 @@ function readRobotModalPayload() {
   };
 }
 function maybeRefreshActiveMeta(res, editId) {
-  if (editId && editId === res.active_robot) loadMeta().catch(() => {});
+  if (editId && editId === res.active_robot) { clearPlanOverlays(); loadMeta().catch(() => {}); }
 }
 function handleRobotSaveErr(res, myEp) {
   if (myEp === robotModalEpoch) setModalStatus('robot_dlg_status', res?.message || res?.error || 'Failed to save robot.', true);
@@ -3897,6 +3936,7 @@ async function openTuningModal() {
   setModalStatus('tuning_status', 'Loading tuning...', false);
   syncTuningButtons(true);
   showDialogOnce('tuning_modal');
+  restoreToastHost();
   await loadRobots();
   if (myEp !== tuningModalEpoch) return;
   const active = currentRobotObj();
@@ -3912,7 +3952,6 @@ function closeTuningModal() {
   const dlg = document.getElementById('tuning_modal');
   if (dlg?.close) dlg.close();
   else if (dlg) dlg.open = false;
-  restoreToastHost();
 }
 function readTuningField(spec, payload) {
   const el = document.getElementById(`tn_${spec.key}`);
@@ -3963,6 +4002,7 @@ async function finishTuningFullRes(res, myEp, okMsg, failMsg) {
     if (fresh) setModalStatus('tuning_status', res?.message || res?.error || failMsg, true);
     return;
   }
+  clearPlanOverlays();
   if (fresh) {
     renderTuningModal(res.tuning, tuningModelDefaults);
     syncTuningButtons(tuningBusy);
@@ -3993,6 +4033,7 @@ async function finishSingleTuningRes(res, myEp, key) {
     if (fresh) setModalStatus('tuning_status', res?.message || res?.error || 'Failed to reset value.', true);
     return;
   }
+  clearPlanOverlays();
   if (fresh) applySingleTuningReset(key, res.tuning);
   await loadRobots();
 }
@@ -4325,7 +4366,6 @@ function onCalibModalClose() {
   calibModalEpoch++;
   calibLoadSeq++; clearCalibFlags(); autoCalActive = false; activeCalibFlag = false; calibLoading = false;
   clearCalibTimer();
-  restoreToastHost();
   syncButtonStates();
   renderStatus();
 }

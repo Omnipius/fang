@@ -308,8 +308,8 @@ def active_paths(data_dir: str = None) -> dict:
 
 def _copy_if_missing(src: str, dst: str) -> None:
     if os.path.isfile(src) and not os.path.exists(dst):
-        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-        shutil.copy2(src, dst)
+        from web.atomic_io import atomic_copy_file
+        atomic_copy_file(src, dst)
 
 
 def _copy_dir_files(src_dir: str, dst_dir: str) -> None:

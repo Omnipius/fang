@@ -1878,7 +1878,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       wheel_drop_ctx_backing = wheel_drop_ctx_dock_back ||
                                (ctrl_mode == MODE_MOVE && move_dir < 0.0f) ||
                                (ctrl_mode == MODE_VEL && vel_target_v < -0.01f) ||
-                               (last_reverse_ms > 0 && (now_ms - last_reverse_ms < 3000));
+                               (ctrl_mode == MODE_IDLE && v_cmd < -0.01f && last_reverse_ms > 0 && (now_ms - last_reverse_ms < 3000));
       wheel_drop_ctx_fwd = (ctrl_mode == MODE_PATH) ||
                            (ctrl_mode == MODE_MOVE && move_dir > 0.0f) ||
                            (v_cmd > 0.01f);
@@ -1916,7 +1916,10 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           last_motion_ms = now_ms;
           motors_active = true;
           clear_aux();
-          queue_aux("SetMotor LWheelDist 70 RWheelDist 70 Speed 60");
+          bool lds_fresh_fwd = (last_lds_ms > 0 && (now_ms - last_lds_ms) < 1500);
+          if (lds_fresh_fwd && lds_front_m >= (turret_to_front_m() + 0.10f)) {
+            queue_aux("SetMotor LWheelDist 70 RWheelDist 70 Speed 60");
+          }
           emit_frame(wheel_drop_ctx_dock_back ? "#E DOCK_REAR_BUMP\x1A" : "#E REAR_COLLISION\x1A");
         }
       } else if (single_drop && wheel_drop_ctx_rotate) {
@@ -3985,6 +3988,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     last_motion_ms = esphome::millis();
     stop_wheels_only(uart);
     ctrl_mode = MODE_IDLE;
+    last_reverse_ms = 0;
     move_allow_rear_touch = false;
     edge_hold_rem_m = 0.0f;
     rotating_in_place = false;
@@ -4026,6 +4030,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (endptr == p || !std::isfinite(fy)) return;
     p = endptr;
     int cnt = 0;
+    last_reverse_ms = 0;
     Waypoint tmp[MAX_PATH];
     while (*p && cnt < MAX_PATH) {
       while (*p == ' ' || *p == '\t') p++;
@@ -4092,6 +4097,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (sscanf(line.c_str() + 6, "%f %f %d", &dist_mm, &spd_mms, &touch) >= 1 &&
         std::isfinite(dist_mm) && std::isfinite(spd_mms)) {
       uint32_t now = esphome::millis();
+      if (dist_mm >= 0.0f) last_reverse_ms = 0;
       move_start_ox = odom_x;
       move_start_oy = odom_y;
       move_hold_yaw = odom_th;
@@ -4114,6 +4120,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float dyaw = 0.0f;
     if (sscanf(line.c_str() + 12, "%f", &dyaw) == 1 && std::isfinite(dyaw)) {
       uint32_t now = esphome::millis();
+      last_reverse_ms = 0;
       rotate_is_rel = true;
       rotate_target_yaw = wrap_angle(odom_th + dyaw);
       rot_stall_ms = now;
@@ -4135,6 +4142,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float yaw = 0.0f;
     if (sscanf(line.c_str() + 8, "%f", &yaw) == 1 && std::isfinite(yaw)) {
       uint32_t now = esphome::millis();
+      last_reverse_ms = 0;
       rotate_is_rel = false;
       rotate_target_yaw = wrap_angle(yaw);
       rot_stall_ms = now;

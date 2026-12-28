@@ -214,7 +214,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
       wheel_drop_ctx_backing = wheel_drop_ctx_dock_back ||
                                (ctrl_mode == MODE_MOVE && move_dir < 0.0f) ||
                                (ctrl_mode == MODE_VEL && vel_target_v < -0.01f) ||
-                               (last_reverse_ms > 0 && (now_ms - last_reverse_ms < 3000));
+                               (ctrl_mode == MODE_IDLE && v_cmd < -0.01f && last_reverse_ms > 0 && (now_ms - last_reverse_ms < 3000));
       wheel_drop_ctx_fwd = (ctrl_mode == MODE_PATH) ||
                            (ctrl_mode == MODE_MOVE && move_dir > 0.0f) ||
                            (v_cmd > 0.01f);
@@ -252,7 +252,10 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
           last_motion_ms = now_ms;
           motors_active = true;
           clear_aux();
-          queue_aux("SetMotor LWheelDist 70 RWheelDist 70 Speed 60");
+          bool lds_fresh_fwd = (last_lds_ms > 0 && (now_ms - last_lds_ms) < 1500);
+          if (lds_fresh_fwd && lds_front_m >= (turret_to_front_m() + 0.10f)) {
+            queue_aux("SetMotor LWheelDist 70 RWheelDist 70 Speed 60");
+          }
           emit_frame(wheel_drop_ctx_dock_back ? "#E DOCK_REAR_BUMP\x1A" : "#E REAR_COLLISION\x1A");
         }
       } else if (single_drop && wheel_drop_ctx_rotate) {

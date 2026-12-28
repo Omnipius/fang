@@ -398,3 +398,22 @@ def bumper_dict_to_bits(bumpers: dict) -> dict:
         "RSIDEBIT": int(bool(b.get("RSIDE"))),
     }
 
+
+def imu_samples_valid(samples: list, ok: bool) -> bool:
+    return bool(ok and finite_col(samples, 0) and finite_col(samples, 1))
+
+
+def cal_entry_busy(driver, owns_busy: bool) -> bool:
+    return (not owns_busy) and bool(getattr(driver, "busy_maneuver", None))
+
+
+def cal_under_lock_ready(cal, driver, owns_busy: bool) -> tuple:
+    if owns_busy:
+        return True, ""
+    ok, msg = cal._prepare_run_sync(driver, False)
+    if not ok:
+        return False, msg
+    if getattr(driver, "busy_maneuver", None):
+        return False, "Driver busy with another maneuver"
+    return True, ""
+

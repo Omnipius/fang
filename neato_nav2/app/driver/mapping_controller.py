@@ -385,10 +385,11 @@ class MappingControllerMixin:
         return persist_dock_calibration(self.dock_calib_ranges, self._compute_dock_calibration, cal_path or active_paths()["dock_cal_json"], dock_pose=dock_pose, fresh_map=(getattr(self, "mode", "") == "mapping"))
 
     def _safe_write_ha_mirror(self, ha_dir: str, raw_img, img, disp_img, yaml_text: str):
-        from web.paths import ha_mirror_root_available
+        from web.paths import active_paths, ha_mirror_root_available, write_mirror_hash
         try:
             if ha_mirror_root_available()[0]:
                 self._write_map_dir(ha_dir, raw_img, img, disp_img, yaml_text)
+                write_mirror_hash(active_paths()["maps_dir"], ha_dir)
         except Exception as exc:
             self.get_logger().warning(f"HA map mirror skipped ({ha_dir}): {exc}")
 
