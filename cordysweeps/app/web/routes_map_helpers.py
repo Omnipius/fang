@@ -354,3 +354,26 @@ def safe_recompute_rooms(mgr, map_pgm: str) -> list:
     except RuntimeError:
         mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
         return []
+
+
+async def map_json_call(run_bg_fn, fn, *args):
+    from aiohttp import web
+    try:
+        res = await run_bg_fn(fn, *args)
+    except RuntimeError as exc:
+        return web.json_response({"success": False, "error": str(exc)}, status=409)
+    except OSError as exc:
+        return web.json_response({"success": False, "error": str(exc)}, status=500)
+    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
+    return web.json_response(res, status=status)
+
+
+async def map_png_call(run_bg_fn, fn, *args):
+    from aiohttp import web
+    try:
+        body, status = await run_bg_fn(fn, *args)
+    except RuntimeError as exc:
+        return web.json_response({"success": False, "error": str(exc)}, status=409)
+    except OSError as exc:
+        return web.json_response({"success": False, "error": str(exc)}, status=500)
+    return web.json_response({"error": "No live SLAM map yet"}, status=404) if status == 404 else web.Response(body=body, content_type="image/png")

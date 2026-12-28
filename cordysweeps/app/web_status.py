@@ -129,10 +129,11 @@ def _match_floor_choice(floors: list, choice: str) -> str:
 
 
 def _select_floor_mqtt(mgr, mission, choice: str):
-    from web.paths import list_floors
     from web.routes_floors import activate_floor_sync
-    info = list_floors()
-    fid = _match_floor_choice(info.get("floors", []), choice)
+    floors = _list_floors_safe(mgr.get_logger())
+    if not floors:
+        return
+    fid = _match_floor_choice(floors, choice)
     body, code = activate_floor_sync(mgr, mission, fid)
     if code != 200:
         mgr.get_logger().warning(f"MQTT floor switch rejected ({choice}): {body.get('error')}")

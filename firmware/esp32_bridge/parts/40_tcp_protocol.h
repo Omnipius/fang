@@ -75,6 +75,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     }
     passive_mode = false;
     wait_state = WAIT_NONE;
+    wait_interrupted_by_stop = false;
     clear_aux();
     if (uart) {
       if (pending_clean_off_mask & RAW_CLEAN_VAC) write_uart_line(uart, "SetMotor VacuumOff");
@@ -650,6 +651,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     auto_mode = false;
     passive_mode = false;
     wait_state = WAIT_NONE;
+    wait_interrupted_by_stop = false;
     uart_recovering = false;
     ctrl_mode = MODE_IDLE;
     v_cmd = 0.0f;

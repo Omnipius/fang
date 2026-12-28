@@ -409,11 +409,13 @@ inline void clear_aux_matching(const char *needle, const char *exclude = nullptr
   int idx = aux_head;
   while (idx != aux_tail) {
     const std::string &c = aux_queue[idx];
-    if (drop_mask != 0 && starts_with(c, "SetMotor")) {
+    if (drop_mask != 0 && istarts_with_word(c, "setmotor")) {
       std::string rem = strip_setmotor_tokens(c, drop_mask, false);
       if (!rem.empty()) kept[n++] = rem;
     } else {
-      bool match = (c.find(needle) != std::string::npos) && (!exclude || c.find(exclude) == std::string::npos);
+      std::string cl = ascii_lower_str(c);
+      std::string nl = ascii_lower_str(needle);
+      bool match = (cl.find(nl) != std::string::npos) && (!exclude || cl.find(ascii_lower_str(exclude)) == std::string::npos);
       if (!match) kept[n++] = c;
     }
     idx = (idx + 1) % AUX_CAP;
@@ -530,7 +532,7 @@ inline std::string strip_setmotor_tokens(const std::string &cmd, uint8_t drop_cl
   size_t pos = 0;
   std::string tok, nxt, out;
   if (!next_ws_token(cmd, pos, tok) || !iequals(tok, "setmotor")) return cmd;
-  out = tok;
+  out = "SetMotor";
   bool kept_any = false;
   while (next_ws_token(cmd, pos, tok)) {
     std::string low = ascii_lower_str(tok);
@@ -713,18 +715,21 @@ inline bool aux_queue_has_wheel_activate() {
 inline void clear_interlocked_cmd_state(const std::string &cmd) {
   uint8_t on_m = aux_clean_activate_mask(cmd);
   if (on_m & RAW_CLEAN_VAC) {
+    if ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0 || desired_vac_pct > 0) pending_clean_off_mask |= RAW_CLEAN_VAC;
     desired_vac_pct = 0;
     vac_rearm_cnt = 0;
     raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
     emit_frame("#E MOTOR_INTERLOCK vac\x1A");
   }
   if (on_m & RAW_CLEAN_BRUSH) {
+    if ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0 || desired_brush_rpm > 0) pending_clean_off_mask |= RAW_CLEAN_BRUSH;
     desired_brush_rpm = 0;
     brush_rearm_cnt = 0;
     raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
     emit_frame("#E MOTOR_INTERLOCK brush\x1A");
   }
   if (on_m & RAW_CLEAN_SIDE) {
+    if ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0 || desired_side_brush_pct > 0) pending_clean_off_mask |= RAW_CLEAN_SIDE;
     desired_side_brush_pct = 0;
     side_brush_rearm_cnt = 0;
     raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
@@ -856,6 +861,8 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   raw_clean_motor_mask = 0;
   clear_aux();
   rear_clear_until_ms = 0;
+  retract_hold_until_ms = 0;
+  wait_interrupted_by_stop = false;
   last_reverse_ms = 0;
   move_allow_rear_touch = false;
   desired_vac_pct = 0;
@@ -873,14 +880,17 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   rotating_in_place = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  wait_interrupted_by_stop = false;
+  retract_hold_until_ms = 0;
   lds_axis_prev_valid = false;
   lds_room_axis_valid = false;
   lds_room_axis_world_rad = 0.0f;
 }
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
+  retract_hold_until_ms = 0;
   if (uart && wheels_moving) {
-    if (wait_state != WAIT_NONE && wait_state != WAIT_SETMOTOR) {
+    if (!in_uart_rx_body && wait_state != WAIT_NONE && wait_state != WAIT_SETMOTOR) {
       wait_interrupted_by_stop = true;
     }
     write_wheel_stop(uart);
@@ -931,10 +941,18 @@ inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   pending_motor_update = false;
-  wheels_moving = (dL != 0 || dR != 0);
+  bool is_stop_brake = (dL == 0 && dR == 0) || (dL == stop_dist_mm && dR == stop_dist_mm);
+  wheels_moving = !is_stop_brake;
   v_cmd = 0.0f;
   w_cmd = 0.0f;
   last_motion_ms = esphome::millis();
+  if (!is_stop_brake && spd > 0) {
+    uint32_t dur_ms = (uint32_t) (fmaxf(fabsf((float) dL), fabsf((float) dR)) * 1000.0f / (float) spd) + 150u;
+    if (dur_ms > 1200u) dur_ms = 1200u;
+    retract_hold_until_ms = last_motion_ms + dur_ms;
+  } else {
+    retract_hold_until_ms = 0;
+  }
   motors_active = true;
   if (uart) {
     char cmd[72];
@@ -968,6 +986,8 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
   move_allow_rear_touch = false;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  wait_interrupted_by_stop = false;
+  retract_hold_until_ms = 0;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
@@ -1008,6 +1028,8 @@ inline void reset_auto_state() {
   fast_cycles_since_accel = 0;
   pending_motor_update = false;
   pending_stop_wheels = false;
+  wait_interrupted_by_stop = false;
+  retract_hold_until_ms = 0;
   pending_side_brush_disable = false;
   pending_clean_off_mask = 0;
   raw_clean_motor_mask = 0;
@@ -1024,6 +1046,7 @@ inline void reset_auto_state() {
   auto_digital_polled = false;
   auto_power_polled = false;
   wait_interrupted_by_stop = false;
+  retract_hold_until_ms = 0;
   last_uart_rx_ms = 0;
   last_telem_ms = 0;
   uart_consec_timeouts = 0;

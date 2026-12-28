@@ -266,6 +266,14 @@ def _restore_mission(mission, msnap) -> None:
          mission.active_zone_id, mission.active_phase, mission.wp_index, mission.wp_total) = msnap
 
 
+def _refresh_mqtt_quiet(mgr) -> None:
+    try:
+        _refresh_mqtt(mgr)
+    except Exception as exc:
+        if hasattr(mgr, "get_logger"):
+            mgr.get_logger().warning(f"Floor rollback MQTT refresh failed: {exc}")
+
+
 def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
     ls = getattr(mgr, "latest_status", None)
     amcl = list(ls["amcl"]) if (isinstance(ls, dict) and isinstance(ls.get("amcl"), list)) else None
@@ -274,7 +282,8 @@ def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
         getattr(mgr, "last_amcl", None), getattr(mgr, "has_known_pose", False),
         getattr(mgr, "last_preview", None), getattr(mgr, "_last_pose_save_ts", 0.0),
         getattr(mgr, "_last_saved_pose", None), getattr(mgr, "zones_version", 0),
-        getattr(mgr, "error_state", None), amcl, _snapshot_mission(mission),
+        getattr(mgr, "error_state", None), getattr(mgr, "keepout_sync_ok", True),
+        getattr(mgr, "keepout_sync_msg", ""), amcl, _snapshot_mission(mission),
     )
 
 
@@ -282,12 +291,12 @@ def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
     from web.routes_zones import set_zones_mgr_and_bump
     (mgr.meta, prev_zm, mgr.last_amcl, mgr.has_known_pose,
      mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
-     prev_zv, mgr.error_state, amcl, msnap) = snap
+     prev_zv, mgr.error_state, mgr.keepout_sync_ok, mgr.keepout_sync_msg, amcl, msnap) = snap
     set_zones_mgr_and_bump(mgr, prev_zm, floor_val=prev_zv)
     if amcl is not None and isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = amcl
     _restore_mission(mission, msnap)
-    _refresh_mqtt(mgr)
+    _refresh_mqtt_quiet(mgr)
 
 
 def _resolve_floor_switch_prev(floor_id: str) -> tuple:

@@ -145,6 +145,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
         fast_cycles_since_accel = 0;
       }
       wait_state = WAIT_NONE;
+      wait_interrupted_by_stop = false;
       if (uart_consec_timeouts >= 4) {
         trigger_uart_recovery(uart, "uart_timeout");
         return;
@@ -389,6 +390,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
       else if (wait_state == WAIT_CHARGER) passive_last_chg_ms = now_ms;
       else if (wait_state == WAIT_SENSORS) passive_last_dig_ms = now_ms;
       wait_state = WAIT_NONE;
+      wait_interrupted_by_stop = false;
     } else {
       return;
     }

@@ -238,7 +238,7 @@ class TestProfileHelpersAndStandbyCache(unittest.TestCase):
         pct = battery_cal.calibrate_battery_pct(55.0, empty_raw=90.0, full_raw=50.0, profile="custom")
         self.assertEqual(pct, 50.0)
         mgr = SimpleNamespace(zones_version=9, meta={}, zones_mgr=None, last_amcl=[0, 0, 0], has_known_pose=False, last_preview={}, _last_pose_save_ts=0.0, _last_saved_pose=None, error_state=None, latest_status={})
-        snap = ({}, None, [0, 0, 0], False, {}, 0.0, None, 3, None, None, None)
+        snap = ({}, None, [0, 0, 0], False, {}, 0.0, None, 3, None, True, "", None, None)
         routes_floors._restore_mgr_floor(mgr, snap)
         self.assertEqual(mgr.zones_version, 10)
 

@@ -274,7 +274,12 @@ def do_auto_cal_status(mgr) -> dict:
 
 
 async def json_bg(fn, *args):
-    res = await run_bg(fn, *args)
+    try:
+        res = await run_bg(fn, *args)
+    except RuntimeError as exc:
+        return web.json_response({"success": False, "error": str(exc)}, status=409)
+    except OSError as exc:
+        return web.json_response({"success": False, "error": str(exc)}, status=500)
     status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
     return web.json_response(res, status=status)
 
@@ -332,6 +337,7 @@ async def h_calib_apply(request):
     c = _ctx(request)
     try: saved = await run_bg(calib_apply_locked, c["mgr"], c["mission"], c["calibrator"]); return web.json_response({"success": True, "saved": saved, "status": await run_bg(c["calibrator"].get_status)})
     except RuntimeError as exc: return web.json_response({"error": str(exc)}, status=409)
+    except OSError as exc: return web.json_response({"error": str(exc)}, status=500)
     except Exception as exc: return web.json_response({"error": str(exc)}, status=400)
 async def h_calib_reset(request):
     from web.routes_robots import calib_reset_locked

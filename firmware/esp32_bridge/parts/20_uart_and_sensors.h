@@ -224,8 +224,8 @@ inline void emit_bumper_event(uint8_t bmask) {
 }
 
 inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
-  auto_digital_polled = true;
   passive_last_dig_ms = esphome::millis();
+  bool seen_drop_key = false;
   uint8_t bmask = 0;
   bool left_drop = false, right_drop = false;
   const char *p = payload.c_str();
@@ -238,6 +238,8 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     const char *comma = (const char *) memchr(lp, ',', ll);
     if (comma) {
       size_t klen = (size_t) (comma - lp);
+      if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) seen_drop_key = true;
+      else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) seen_drop_key = true;
       bool is_one = false;
       for (const char *q = comma + 1; q < lp + ll; ++q) {
         if (*q == '1') {
@@ -281,7 +283,10 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     front_clear_ms = 0;
   }
 
-  raw_wheel_drop = raw_drop;
+  if (seen_drop_key) {
+    auto_digital_polled = true;
+    raw_wheel_drop = raw_drop;
+  }
   if (rear_clear_until_ms != 0 && ms_before(now_ms, rear_clear_until_ms)) {
     if (left_drop && right_drop) {
       rear_clear_until_ms = 0;
@@ -501,7 +506,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
               last_lds_attempt_ms = 0;
             }
             emit_bumper_event(bmask);
-          } else if (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f) {
+          } else if (!(retract_hold_until_ms != 0 && ms_before(now_ms, retract_hold_until_ms)) && (wheels_moving || v_cmd > 0.01f || fabsf(w_cmd) > 0.05f)) {
             if (rear_tight) {
               brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
             } else {
@@ -610,9 +615,8 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
 }
 
 inline void parse_passive_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
-  auto_digital_polled = true;
   passive_last_dig_ms = esphome::millis();
-  bool left_drop = false, right_drop = false;
+  bool left_drop = false, right_drop = false, seen_drop_key = false;
   const char *p = payload.c_str();
   while (*p) {
     const char *nl = strchr(p, '\n');
@@ -623,6 +627,8 @@ inline void parse_passive_digital_sensors(esphome::uart::UARTComponent *uart, co
     const char *comma = (const char *) memchr(lp, ',', ll);
     if (comma) {
       size_t klen = (size_t) (comma - lp);
+      if (klen == 24 && memcmp(lp, "SNSR_LEFT_WHEEL_EXTENDED", 24) == 0) seen_drop_key = true;
+      else if (klen == 25 && memcmp(lp, "SNSR_RIGHT_WHEEL_EXTENDED", 25) == 0) seen_drop_key = true;
       bool is_one = false;
       for (const char *q = comma + 1; q < lp + ll; ++q) {
         if (*q == '1') { is_one = true; break; }
@@ -636,6 +642,8 @@ inline void parse_passive_digital_sensors(esphome::uart::UARTComponent *uart, co
     if (!nl) break;
     p = nl + 1;
   }
+  if (!seen_drop_key) return;
+  auto_digital_polled = true;
   bool any_drop = left_drop || right_drop;
   raw_wheel_drop = any_drop;
   wheel_drops = any_drop;
@@ -1189,7 +1197,13 @@ inline void process_lds_tap(esphome::uart::UARTComponent *uart) {
   }
 }
 
+struct UartRxBodyGuard {
+  UartRxBodyGuard() { in_uart_rx_body = true; }
+  ~UartRxBodyGuard() { in_uart_rx_body = false; }
+};
+
 inline void on_uart_rx_body(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  UartRxBodyGuard _rx_guard;
   if (client_fd < 0 || payload.empty()) return;
   if (!auto_mode && !passive_mode) {
     emit_frame(payload);

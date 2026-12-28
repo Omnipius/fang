@@ -32,14 +32,20 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertIn("inline bool auto_digital_polled = false;", t00)
         self.assertIn("inline bool auto_power_polled = false;", t00)
         self.assertIn("inline bool wait_interrupted_by_stop = false;", t00)
+        self.assertIn("inline bool in_uart_rx_body = false;", t00)
+        self.assertIn("inline uint32_t retract_hold_until_ms = 0;", t00)
         self.assertIn("inline const char *aux_cmd_interlock_tag(", t10)
         self.assertIn("inline void clear_activating_aux()", t10)
         self.assertIn("inline void clear_interlocked_cmd_state(", t10)
-        self.assertIn("wheels_moving = (dL != 0 || dR != 0);", t10)
+        self.assertIn("pending_clean_off_mask |= RAW_CLEAN_VAC;", t10)
+        self.assertIn("bool is_stop_brake = (dL == 0 && dR == 0) || (dL == stop_dist_mm && dR == stop_dist_mm);", t10)
         self.assertIn("istarts_with_word", t10)
+        self.assertIn('out = "SetMotor";', t10)
         stop_fn = t10[t10.index("inline void stop_wheels_only("):t10.index("inline void soft_stop_wheels(")]
         self.assertNotIn("pending_stop_wheels = true;", stop_fn)
-        self.assertIn("wait_interrupted_by_stop = true;", stop_fn)
+        self.assertIn("!in_uart_rx_body && wait_state != WAIT_NONE", stop_fn)
+        self.assertIn("UartRxBodyGuard _rx_guard;", t20)
+        self.assertIn("bool seen_drop_key = false;", t20)
         self.assertIn("if (bmask & 48) return false;", t20)
         self.assertIn("parse_passive_digital_sensors", t20)
         self.assertIn("if (raw_vext >= 0.0f || raw_ext >= 0) auto_power_polled = true;", t20)
@@ -283,6 +289,34 @@ class SafetyAndPersistenceContractTests(unittest.TestCase):
         self.assertEqual(mgr.zones_version, 10)
         routes_floors._reset_floor_overlays(mgr, mission=None, pose_path=None, bump_zones=True)
         self.assertEqual(mgr.zones_version, 11)
+        with patch("web.paths.list_floors", side_effect=RuntimeError("corrupt")):
+            web_status._select_floor_mqtt(types.SimpleNamespace(get_logger=lambda: log), None, "upstairs")
+
+    def test_floor_rollback_restores_keepout_and_handles_mqtt_error(self):
+        zm_old = MagicMock()
+        mgr = types.SimpleNamespace(meta={}, zones_mgr=zm_old, last_amcl=[0.0, 0.0, 0.0], has_known_pose=False, last_preview=None, _last_pose_save_ts=0.0, _last_saved_pose=None, zones_version=1, error_state=None, keepout_sync_ok=False, keepout_sync_msg="old ko", latest_status={}, mqtt_bridge=MagicMock(), get_logger=lambda: MagicMock())
+        snap = routes_floors._snapshot_mgr_floor(mgr, None)
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg = True, "new ko"
+        mgr.mqtt_bridge.publish_discovery.side_effect = RuntimeError("mqtt down")
+        routes_floors._restore_mgr_floor(mgr, snap, None)
+        self.assertFalse(mgr.keepout_sync_ok)
+        self.assertEqual(mgr.keepout_sync_msg, "old ko")
+
+    def test_json_bg_map_helpers_and_calib_apply_http_statuses(self):
+        import asyncio
+        async def _run():
+            r409 = await routes_control_helpers.json_bg(lambda: (_ for _ in ()).throw(RuntimeError("corrupt")))
+            r500 = await routes_control_helpers.json_bg(lambda: (_ for _ in ()).throw(OSError("ro")))
+            self.assertEqual((r409.status, r500.status), (409, 500))
+            async def _bg(fn, *a): return fn(*a)
+            m409 = await routes_map_helpers.map_json_call(_bg, lambda: (_ for _ in ()).throw(RuntimeError("corrupt")))
+            p500 = await routes_map_helpers.map_png_call(_bg, lambda: (_ for _ in ()).throw(OSError("io")))
+            self.assertEqual((m409.status, p500.status), (409, 500))
+            req = types.SimpleNamespace(app={"_rc_ctx": {"mgr": None, "mission": None, "calibrator": None}})
+            with patch.object(routes_robots, "calib_apply_locked", side_effect=OSError("disk full")):
+                ca = await routes_control_helpers.h_calib_apply(req)
+            self.assertEqual(ca.status, 500)
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

@@ -405,11 +405,11 @@ def _save_mapping_sync(mgr) -> dict:
 
 
 async def _handle_map_png_req(request, mgr):
+    from web.routes_map_helpers import map_png_call
     raw_layer = (request.query.get("layer") or "composite").strip().lower()
     layer = raw_layer if raw_layer in ("composite", "nav", "lidar", "ir", "slam") else "composite"
     show_lidar, show_ir, layer_flags = _parse_layer_flags(request.query)
-    body, status = await run_bg(_map_png_response_sync, mgr, layer, show_lidar, show_ir, layer_flags)
-    return web.json_response({"error": "No live SLAM map yet"}, status=404) if status == 404 else web.Response(body=body, content_type="image/png")
+    return await map_png_call(run_bg, _map_png_response_sync, mgr, layer, show_lidar, show_ir, layer_flags)
 
 
 async def _handle_explore_status_req(mgr):
@@ -418,12 +418,10 @@ async def _handle_explore_status_req(mgr):
 
 
 async def _handle_delete_sensor_feature_req(request, mgr, mission=None):
+    from web.routes_map_helpers import map_json_call
     fid = (request.query.get("id") or "").strip()
-    if not fid:
-        return web.json_response({"success": False, "error": "Feature id is required"}, status=400)
-    res = await run_bg(_delete_sensor_feature_sync, mgr, fid, mission)
-    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
-    return web.json_response(res, status=status)
+    if not fid: return web.json_response({"success": False, "error": "Feature id is required"}, status=400)
+    return await map_json_call(run_bg, _delete_sensor_feature_sync, mgr, fid, mission)
 
 
 def _register_layer_routes(app, mgr, mission=None):
@@ -475,9 +473,8 @@ async def _handle_map_patch_cells_req(request, mgr, mission=None):
     flags, ferr = _parse_bool_fields(data, (("include_raw", False),))
     if ferr is not None:
         return web.json_response({"error": ferr}, status=400)
-    res = await run_bg(_do_map_patch_cells, mgr, patches, flags["include_raw"], mission)
-    status = int(res.pop("_status", 200)) if isinstance(res, dict) else 200
-    return web.json_response(res, status=status)
+    from web.routes_map_helpers import map_json_call
+    return await map_json_call(run_bg, _do_map_patch_cells, mgr, patches, flags["include_raw"], mission)
 
 
 async def _handle_cleaned_req(mgr, mission):
