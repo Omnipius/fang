@@ -327,11 +327,18 @@ def _join_escaped_nl(prev: str, nxt: str) -> str:
     return (prev[:-1] + "\n") if not nxt.strip() else (prev[:-1] + nxt.lstrip(" \t"))
 
 
+def _is_closing_quote_only(nxt_s: str, open_q: str) -> bool:
+    if not nxt_s.startswith(open_q):
+        return False
+    tail = nxt_s[1:].lstrip(" \t")
+    return not tail or tail.startswith("#")
+
+
 def _join_plain_cont(prev: str, nxt: str, open_q: str) -> str:
     nxt_s = nxt.lstrip(" \t")
     if prev.endswith("\n"):
         return prev + nxt_s
-    return (prev.rstrip(" \t") + nxt_s) if nxt_s == open_q else (prev.rstrip(" \t") + " " + nxt_s)
+    return (prev.rstrip(" \t") + nxt_s) if _is_closing_quote_only(nxt_s, open_q) else (prev.rstrip(" \t") + " " + nxt_s)
 
 
 def _join_quoted_cont(prev: str, nxt: str, open_q: str) -> str:

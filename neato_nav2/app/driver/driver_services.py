@@ -321,6 +321,7 @@ class DriverServicesMixin:
     def srv_disengage(self, req, res):
         if maybe_backend_trigger(self, "disengage", res): return res
         from driver.mapping_lifecycle_helpers import stop_active_background_tasks
+        self.engaged = False
         self.cancel_active_goal(); stop_active_background_tasks(self)
         with self.ctrl_lock:
             self.engaged = False

@@ -214,7 +214,7 @@ class TestWaveOVacuumAndFirmware(unittest.TestCase):
             backend=types.SimpleNamespace(uses_nav2_controller=True, stop=lambda: stopped.append(True)),
             _send_line=lambda line: sent.append(line),
         )
-        self.assertAlmostEqual(calibrated_tilt_deg(drv), 0.5, places=4)
+        self.assertAlmostEqual(calibrated_tilt_deg(drv), (0.5 ** 2 + 0.2 ** 2) ** 0.5, places=4)
         stop_wheels_for_guard(drv)
         self.assertEqual(stopped, [True])
         self.assertEqual(sent, [])

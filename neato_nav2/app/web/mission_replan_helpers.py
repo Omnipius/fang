@@ -199,12 +199,18 @@ def restore_collapsed_zp_stripes(runner, new_zp: dict, old_zp: dict, zname: str)
     runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Preserved existing sweeps after mid-edge replan collapse for {zname} ({len(new_st)} < {len(old_st)})")
 
 
+def _collapsed_proactive_stripe(runner, blocked: bool, rem_orig: list, new_l: list, zname: str, clr_m: float) -> bool:
+    if blocked and new_l:
+        return False
+    _, collapsed = preserve_stripes_on_collapse(rem_orig, new_l, blocked_fn=lambda w: runner._waypoint_blocked_by_live_env(w, clearance_m=clr_m))
+    if collapsed:
+        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Ignoring collapsed stripe replan for {zname} ({len(new_l)} < {len(rem_orig)})")
+    return collapsed
+
+
 def reject_collapsed_stripe_replan(runner, blocked: bool, rem_st, new_fl, stripes: list, idx: int, tracker, pose_xy: tuple, zname: str, empty_fn, filter_fn, clr_m: float) -> bool:
     rem_orig, new_l = filter_fn(stripes[idx:], tracker, pose_xy), list(rem_st or ())
     if empty_fn(blocked, new_l, new_fl) and rem_orig:
         runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Ignoring empty proactive stripe replan for {zname}; keeping remaining uncleaned stripes")
         return True
-    _, collapsed = preserve_stripes_on_collapse(rem_orig, new_l, blocked_fn=lambda w: runner._waypoint_blocked_by_live_env(w, clearance_m=clr_m))
-    if collapsed:
-        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Ignoring collapsed stripe replan for {zname} ({len(new_l)} < {len(rem_orig)})")
-    return collapsed
+    return _collapsed_proactive_stripe(runner, blocked, rem_orig, new_l, zname, clr_m)

@@ -417,6 +417,23 @@ class BumperSensorsMixin:
     def _escape_dir_blocked(self, best_sec: int, sector_min: dict, recent_rear: bool) -> bool:
         return (best_sec == 180 and recent_rear) or sector_min.get(best_sec, 0.0) <= self._turret_front_m() + 0.04
 
+    def _escape_turn_ready(self) -> bool:
+        return self._escape_ready() and not self.goal_cancel_ev.is_set()
+
+    def _rotate_for_escape(self, rel: float, sector_min: dict, bumped_front: bool, recent_rear: bool) -> bool:
+        self._make_turn_room(sector_min, bumped_front, recent_rear)
+        if not self._escape_turn_ready():
+            return False
+        self.rotate_done_ev.clear()
+        self._send_line(f"#ROTATE_REL {rel:.4f}")
+        self.rotate_done_ev.wait(timeout=5.0)
+        return True
+
+    def _escape_turn_allowed(self, rel: float, sector_min: dict, bumped_front: bool, recent_rear: bool) -> bool:
+        if abs(rel) > 0.15 and not self._rotate_for_escape(rel, sector_min, bumped_front, recent_rear):
+            return False
+        return self._escape_turn_ready()
+
     def _execute_escape_direction(self, sector_min: dict, sector_clear: dict, bumped_front: bool, prefer_back: bool, recent_rear: bool) -> bool:
         scores = self._score_escape_sectors(sector_min, sector_clear, bumped_front, prefer_back, recent_rear)
         best_sec = max(scores, key=lambda k: scores[k])
@@ -425,12 +442,7 @@ class BumperSensorsMixin:
         rel = math.radians(best_sec if best_sec <= 180 else best_sec - 360)
         move_mm, move_spd = self._escape_drive_params(best_sec, sector_min)
         self.get_logger().info(f"Recovery escape: turning {math.degrees(rel):+.0f}deg (min={sector_min[best_sec]:.2f}m, clr={sector_clear[best_sec]:.2f}m) -> +{move_mm}mm")
-        if abs(rel) > 0.15:
-            self._make_turn_room(sector_min, bumped_front, recent_rear)
-            self.rotate_done_ev.clear()
-            self._send_line(f"#ROTATE_REL {rel:.4f}")
-            self.rotate_done_ev.wait(timeout=5.0)
-        if self.wheel_drops:
+        if not self._escape_turn_allowed(rel, sector_min, bumped_front, recent_rear):
             return False
         self._drive_escape_move(f"#MOVE {move_mm} {move_spd}", 5.5, 2.5)
         return True

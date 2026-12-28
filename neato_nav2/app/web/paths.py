@@ -134,9 +134,11 @@ def _mirror_parent_ok(base: str) -> bool:
     return os.path.isdir(parent) and _mirror_parent_non_root(norm, parent)
 
 
+def _mirror_path_invalid(base: str) -> bool:
+    return not base or (os.path.islink(base) and not os.path.exists(base)) or (os.path.exists(base) and not os.path.isdir(base))
 def ha_mirror_root_available() -> tuple:
     base = get_ha_mirror_dir()
-    if not base or (os.path.exists(base) and not os.path.isdir(base)): return False, base
+    if _mirror_path_invalid(base): return False, base
     return (True, base) if os.path.isdir(base) else (_mirror_parent_ok(base), base)
 
 

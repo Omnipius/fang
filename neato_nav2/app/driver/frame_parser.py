@@ -69,12 +69,17 @@ class FrameParserMixin(FrameEventsMixin):
         if len(parts) >= 16:
             self.wall_sensor_mm = float(parts[15])
 
+    def _mark_tilt_event(self):
+        self._last_tilt_ts = float(getattr(self, "_last_telem_ts", 0.0) or time.monotonic())
+
     def _record_telem_tilt(self, pitch_raw: float, roll_raw: float):
+        if not (math.isfinite(pitch_raw) and math.isfinite(roll_raw)):
+            self._mark_tilt_event()
+            return
         self.tilt_pitch_deg, self.tilt_roll_deg = pitch_raw, roll_raw
         kin = getattr(self, "kinematics", None) or {}
-        pz, rz = float(kin.get("imu_pitch_zero_deg", 0.0)), float(kin.get("imu_roll_zero_deg", 0.0))
-        if math.hypot(pitch_raw - pz, roll_raw - rz) >= 0.65:
-            self._last_tilt_ts = float(getattr(self, "_last_telem_ts", 0.0) or time.monotonic())
+        if math.hypot(pitch_raw - float(kin.get("imu_pitch_zero_deg", 0.0)), roll_raw - float(kin.get("imu_roll_zero_deg", 0.0))) >= 0.65:
+            self._mark_tilt_event()
 
     def _apply_optional_telem_fields(self, parts: list):
         self._apply_telem_rpms_and_wall(parts)

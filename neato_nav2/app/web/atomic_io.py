@@ -38,36 +38,46 @@ def rm_quiet(path: str) -> None:
         pass
 
 
+def _fsync_quiet(fp) -> None:
+    try:
+        fp.flush()
+        os.fsync(fp.fileno())
+    except OSError:
+        pass
+
+
 def atomic_write_text(path: str, text: str, encoding: str = "utf-8", newline: str = "\n") -> None:
-    """Atomically write UTF-8 text to path with guaranteed temp-file cleanup."""
+    """Atomically write UTF-8 text to path with fsync and guaranteed temp-file cleanup."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = tmp_path_for(path)
     try:
         with open(tmp, "w", encoding=encoding, newline=newline) as fp:
             fp.write(text)
+            _fsync_quiet(fp)
         os.replace(tmp, path)
     finally:
         rm_quiet(tmp)
 
 
 def atomic_write_bytes(path: str, data: bytes) -> None:
-    """Atomically write raw bytes to path with guaranteed temp-file cleanup."""
+    """Atomically write raw bytes to path with fsync and guaranteed temp-file cleanup."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = tmp_path_for(path)
     try:
         with open(tmp, "wb") as fp:
             fp.write(data)
+            _fsync_quiet(fp)
         os.replace(tmp, path)
     finally:
         rm_quiet(tmp)
 
 
 def atomic_copy_file(src: str, dst: str) -> None:
-    """Atomically copy src to dst via a same-directory temp file with cleanup."""
+    """Atomically copy file bytes without copystat (safe on CIFS/NFS/FAT32 HA mounts)."""
     os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
     tmp = tmp_path_for(dst)
     try:
-        shutil.copy2(src, tmp)
+        shutil.copyfile(src, tmp)
         os.replace(tmp, dst)
     finally:
         rm_quiet(tmp)

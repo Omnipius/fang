@@ -399,14 +399,9 @@ def _remove_quiet(path: str) -> None:
 
 
 def _write_empty_outlines_local(maps_dir: str) -> None:
-    out_p = os.path.join(maps_dir, "furniture_outlines.json")
-    tmp = f"{out_p}.tmp.{os.getpid()}"
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
-            fp.write("[]\n")
-        os.replace(tmp, out_p)
-    except OSError:
-        _remove_quiet(tmp)
+    from web.atomic_io import atomic_write_text
+    try: atomic_write_text(os.path.join(maps_dir, "furniture_outlines.json"), "[]\n")
+    except OSError: pass
 
 
 def _refresh_normalized_companions(pgm_path: str, rotated: bool = False) -> None:
@@ -493,7 +488,7 @@ def normalize_ros_map(pgm_path: str, yaml_path: str) -> bool:
     if rotated:
         tri, ox, oy = _rotate_trinary_grid(tri, meta)
     _write_canonical_map(pgm_path, yaml_path, tri, meta, ox, oy)
-    if os.path.basename(pgm_path) == "map.pgm":
+    if os.path.basename(pgm_path).lower() == "map.pgm":
         _refresh_normalized_companions(pgm_path, rotated=rotated)
         _sync_normalized_to_mirror(pgm_path, yaml_path, rotated=rotated)
     return True

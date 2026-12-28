@@ -62,12 +62,8 @@ def remove_file_quiet(p: str) -> None:
 
 
 def copy_map_atomic(src: str, dst: str) -> None:
-    tmp = f"{dst}.tmp.{os.getpid()}"
-    try:
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    finally:
-        remove_file_quiet(tmp)
+    from web.atomic_io import atomic_copy_file
+    atomic_copy_file(src, dst)
 
 
 def _read_bytes_if_file(path: str):
@@ -78,24 +74,19 @@ def _read_bytes_if_file(path: str):
 
 
 def _restore_prev_file(dst: str, prev_bytes) -> None:
+    from web.atomic_io import atomic_write_bytes
     if prev_bytes is None:
         remove_file_quiet(dst)
         return
-    tmp = f"{dst}.tmp.rollback.{os.getpid()}"
-    try:
-        with open(tmp, "wb") as fp:
-            fp.write(prev_bytes)
-        os.replace(tmp, dst)
-    finally:
-        remove_file_quiet(tmp)
+    atomic_write_bytes(dst, prev_bytes)
 
 
 def _stage_pair_temps(src_pgm: str, src_yaml: str, dst_pgm: str, dst_yaml: str) -> tuple:
-    pid = os.getpid()
-    tmp_p, tmp_y = f"{dst_pgm}.tmp.{pid}", f"{dst_yaml}.tmp.{pid}"
+    from web.atomic_io import tmp_path_for
+    tmp_p, tmp_y = tmp_path_for(dst_pgm), tmp_path_for(dst_yaml)
     try:
-        shutil.copy2(src_pgm, tmp_p)
-        shutil.copy2(src_yaml, tmp_y)
+        shutil.copyfile(src_pgm, tmp_p)
+        shutil.copyfile(src_yaml, tmp_y)
         return tmp_p, tmp_y
     except OSError:
         remove_file_quiet(tmp_p)
@@ -114,7 +105,10 @@ def _replace_pair_with_rollback(tmp_p: str, tmp_y: str, dst_pgm: str, dst_yaml: 
 
 
 def _same_map_pair(src_pgm: str, src_yaml: str, dst_pgm: str, dst_yaml: str) -> bool:
-    return os.path.abspath(src_pgm) == os.path.abspath(dst_pgm) and os.path.abspath(src_yaml) == os.path.abspath(dst_yaml)
+    from web.atomic_io import same_dir
+    same_p = same_dir(os.path.dirname(src_pgm), os.path.dirname(dst_pgm)) and os.path.normcase(os.path.basename(src_pgm)) == os.path.normcase(os.path.basename(dst_pgm))
+    same_y = same_dir(os.path.dirname(src_yaml), os.path.dirname(dst_yaml)) and os.path.normcase(os.path.basename(src_yaml)) == os.path.normcase(os.path.basename(dst_yaml))
+    return same_p and same_y
 
 
 def mirror_map_pair_atomic(src_pgm: str, src_yaml: str, dst_dir: str) -> bool:
@@ -178,9 +172,8 @@ def apply_patches_to_file(path: str, patches: list) -> str:
     h, w = arr.shape
     for p in patches:
         apply_one_patch(arr, p, h, w)
-    tmp_p = f"{path}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(arr, mode="L").save(tmp_p, format="PPM")
-    os.replace(tmp_p, path)
+    from web.atomic_io import atomic_save_pgm
+    atomic_save_pgm(path, arr)
     return f"{w}x{h}"
 
 

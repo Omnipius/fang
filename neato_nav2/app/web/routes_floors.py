@@ -30,6 +30,7 @@ def _reset_mission_overlays(mission) -> None:
 
 
 def _reset_floor_overlays(mgr, mission=None, pose_path: str = None) -> None:
+    mgr.preview_gen = int(getattr(mgr, "preview_gen", 0)) + 1
     mgr.last_preview = {"waypoints": [], "segments": [], "stats": {}}
     mgr.error_state = None
     pose, known = load_persisted_pose(pose_path) if pose_path else ([0.0, 0.0, 0.0], False)

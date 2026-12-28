@@ -34,3 +34,7 @@ class TiltLiveEnvGuardTests(unittest.TestCase):
         node = _level_node(_scan_tilt_info_by_seq={7: (0.2, 5)})
         self.assertTrue(scan_unlevel_for_live_env(node, 10.0, scan_seq=7))
         self.assertFalse(scan_unlevel_for_live_env(node, 10.0, scan_seq=8))
+
+    def test_nan_tilt_fails_closed(self):
+        self.assertTrue(scan_unlevel_for_live_env(_level_node(tilt_pitch_deg=float("nan")), 10.0, scan_seq=1))
+        self.assertTrue(scan_unlevel_for_live_env(_level_node(_scan_tilt_info_by_seq={9: (float("nan"), 0)}), 10.0, scan_seq=9))

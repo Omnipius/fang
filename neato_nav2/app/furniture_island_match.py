@@ -43,23 +43,25 @@ def _req_fc_for_shift(n_bnd: int, min_fc) -> int:
     return max(3, int(0.08 * n_bnd)) if min_fc is None else int(min_fc)
 
 
-def _static_boundary_hit_bool(orig_bnd: np.ndarray, shape: tuple, static_hit_counts) -> np.ndarray:
+def _static_boundary_hit_bool(orig_bnd: np.ndarray, shape: tuple, static_hit_counts, free_mask=None) -> np.ndarray:
     if static_hit_counts is None or static_hit_counts.shape != shape:
         return np.zeros(len(orig_bnd), dtype=bool)
-    return static_hit_counts[orig_bnd[:, 0], orig_bnd[:, 1]] >= 2
+    br, bc = orig_bnd[:, 0], orig_bnd[:, 1]
+    base = static_hit_counts[br, bc] >= 2
+    return (base & (~free_mask[br, bc])) if (free_mask is not None and free_mask.shape == shape) else base
 
 
-def _orig_boundary_hit_bool(orig_bnd: np.ndarray, hit_near: np.ndarray, static_hit_counts) -> np.ndarray:
-    return hit_near[orig_bnd[:, 0], orig_bnd[:, 1]] | _static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts)
+def _orig_boundary_hit_bool(orig_bnd: np.ndarray, hit_near: np.ndarray, static_hit_counts, free_mask=None) -> np.ndarray:
+    return hit_near[orig_bnd[:, 0], orig_bnd[:, 1]] | _static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts, free_mask=free_mask)
 
 
-def _orig_pose_confirmed_multi(orig_bnd: np.ndarray, hit_near: np.ndarray, static_hit_counts, res: float, min_hits: int = 8, min_frac: float = 0.22, static_only: bool = False) -> bool:
-    hit_b = _static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts) if static_only else _orig_boundary_hit_bool(orig_bnd, hit_near, static_hit_counts)
+def _orig_pose_confirmed_multi(orig_bnd: np.ndarray, hit_near: np.ndarray, static_hit_counts, res: float, min_hits: int = 8, min_frac: float = 0.22, static_only: bool = False, free_mask=None) -> bool:
+    hit_b = _static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts, free_mask=free_mask) if static_only else _orig_boundary_hit_bool(orig_bnd, hit_near, static_hit_counts, free_mask=free_mask)
     return _boundary_hits_multi_side(orig_bnd, hit_b, res, min_hits=min_hits, min_frac=min_frac)
 
 
 def _confirmed_orig_shift_blocked(static_near_0: int, n_bnd: int, bnh: int, near_0: int, fc_0: int, min_area_fc: int) -> bool:
-    return static_near_0 >= max(6, int(0.15 * n_bnd)) and (bnh < near_0 or fc_0 < min_area_fc)
+    return static_near_0 >= max(6, int(0.15 * n_bnd)) and (bnh < static_near_0 or fc_0 < min_area_fc)
 
 
 def _shift_core_rejected(bdr: int, bdc: int, bangle: float, gain: float, min_gain: float) -> bool:
@@ -213,7 +215,7 @@ def _pick_best_island_cand(angles, cells, orig_bnd, cr, cc, hit_mask, hit_near, 
 def _island_shift_blocked(island: dict, orig_bnd, hit_mask, hit_near, free_mask, max_shift: int, fc_0: int, static_hit_counts, res: float) -> bool:
     if fc_0 < _min_cleared_for_shift(island) or not _has_local_evidence(island["cells"], hit_mask, free_mask, max_shift):
         return True
-    return _orig_pose_confirmed_multi(orig_bnd, hit_near, static_hit_counts, res, min_hits=8, min_frac=0.22, static_only=True) and fc_0 < int(0.45 * int(island["area"]))
+    return _orig_pose_confirmed_multi(orig_bnd, hit_near, static_hit_counts, res, min_hits=8, min_frac=0.22, static_only=True, free_mask=free_mask) and fc_0 < int(0.30 * int(island["area"]))
 
 
 def _match_island_pose(
@@ -241,7 +243,7 @@ def _match_island_pose(
     )
     bdr, bdc, bang, bscore, bnh, bfc, bcells, bbnd = best
     gain = float(bscore - score_0) * (float(res) / 0.05)
-    static_near_0 = int(np.sum(_static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts)))
+    static_near_0 = int(np.sum(_static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts, free_mask=free_mask)))
     if not _accept_shift(bdr, bdc, bang, gain, min_gain, fc_0, len(orig_bnd), bnh, near_0, min_fc=_min_cleared_for_shift(island), min_area_fc=int(0.12 * area), static_near_0=static_near_0):
         return (0, 0, 0.0, 0.0, near_0, fc_0, cells, orig_bnd)
     return (int(bdr), int(bdc), float(bang), gain, int(bnh), int(bfc), bcells, bbnd)
@@ -339,7 +341,7 @@ def _maybe_lock_unmoved(island: dict, locked_islands: dict, lock_candidates, hit
     if int(np.sum(free_mask[rs, cs])) >= _min_cleared_for_shift(island):
         _clear_lock_candidate(lock_candidates, island["id"])
         return
-    if _orig_pose_confirmed_multi(orig_bnd, hit_near, static_hit_counts, res, min_hits=8, min_frac=0.25):
+    if _orig_pose_confirmed_multi(orig_bnd, hit_near, static_hit_counts, res, min_hits=8, min_frac=0.25, free_mask=free_mask):
         entry = {
             "id": island["id"], "dr": 0, "dc": 0, "deg": 0.0, "shifted": False,
             "old_cells": cells, "cells": cells, "boundary": orig_bnd,

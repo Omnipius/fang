@@ -547,12 +547,24 @@ function closedDetailsSummary(btn) {
   const det = outermostClosedDetails(btn);
   return det?.querySelector?.(':scope > summary') || det?.querySelector?.('summary') || null;
 }
-function anyModalOpen() {
-  return !!(document.getElementById('ui_dialog')?.open || tuningModalOpen() || document.getElementById('robot_modal')?.open || calibModalVisible());
+function activeModalEl() {
+  for (const id of ['ui_dialog', 'tuning_modal', 'robot_modal', 'calib_modal']) {
+    const el = document.getElementById(id);
+    if (el?.open || (id === 'calib_modal' && calibModalVisible())) return el;
+  }
+  return null;
+}
+function focusFallbackInActiveModal() {
+  const fb = fallbackFocusEl();
+  if (isFocusableEl(fb)) fb.focus?.();
+}
+function isOutsideModal(modal, btn) {
+  return !!(modal && typeof modal.contains === 'function' && !modal.contains(btn));
 }
 function focusBtnOrFallback(btn) {
+  if (isOutsideModal(activeModalEl(), btn)) { focusFallbackInActiveModal(); return; }
   if (isFocusableEl(btn)) { btn.focus?.(); return; }
-  const sum = anyModalOpen() ? null : closedDetailsSummary(btn);
+  const sum = closedDetailsSummary(btn);
   const fb = isFocusableEl(sum) ? sum : fallbackFocusEl();
   if (isFocusableEl(fb)) fb.focus?.();
 }
@@ -1080,6 +1092,8 @@ function resetFloorUiState() {
   highlightedItem = null;
   polyPts = []; hoverWorld = null; clearDragPanState();
   if (mode !== 'select') setMode('select');
+  if (animRafId) { cancelAnimationFrame(animRafId); animRafId = 0; }
+  lastMapRefresh = 0;
   animPose = null; animFrom = null; targetPose = null; lastPoseFixSeq = -1;
   lastCleanedVer = -1; mapImg = new Image(); cleanedImg = new Image();
   if (cv && cv.width && cv.height) ctx.clearRect(0, 0, cv.width, cv.height);
@@ -3390,20 +3404,21 @@ async function runCalibModalOp(btnId, fn) {
     finishCalibModalOp(startEpoch, btn, hadFocus);
   }
 }
-function renderFreshCalibSave(res, okMsg, resetModel = true, editSnap = null) {
+function applyCalibSaveDraftState(res, resetModel, editSnap) {
   const keepManual = !!editSnap && editSnap.manSeq !== calibManualEditSeq;
   const keepModel = !resetModel || (!!editSnap && editSnap.modSeq !== calibModelEditSeq);
   if (!keepManual) calibManualDirty = false;
   if (!keepModel) calibModelDirty = false;
-  calibPreserveErr = false;
   if (res.status) renderCalibData(res.status, { forceSync: !keepManual, keepModelSelect: keepModel });
+}
+function renderFreshCalibSave(res, okMsg, resetModel = true, editSnap = null) {
+  applyCalibSaveDraftState(res, resetModel, editSnap);
+  calibPreserveErr = false;
   setCalibStatusText(okMsg);
 }
 function finalizeCalibSaveView(res, okMsg, reloadRobots, robotsOk, editSnap) {
   if (reloadRobots && !robotsOk) {
-    const keepManual = !!editSnap && editSnap.manSeq !== calibManualEditSeq;
-    const keepModel = !!editSnap && editSnap.modSeq !== calibModelEditSeq;
-    if (res.status) renderCalibData(res.status, { forceSync: !keepManual, keepModelSelect: keepModel });
+    applyCalibSaveDraftState(res, reloadRobots, editSnap);
     calibPreserveErr = true;
     setCalibStatusText(`${okMsg} Failed to refresh robot list.`, true);
     return;
@@ -3424,6 +3439,7 @@ async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots
     return;
   }
   await applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap);
+  if (!calibModalVisible()) showToast(okMsg);
 }
 async function saveManualCalib() {
   const parsed = readManualCalibPayload();
@@ -3431,7 +3447,7 @@ async function saveManualCalib() {
   const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
   const editSnap = { manSeq: calibManualEditSeq, modSeq: calibModelEditSeq };
   await runCalibModalOp('btn_cal_save_manual', async () => {
-    const res = await callApi('api/calibration/manual', parsed.payload, 'POST');
+    const res = await callApi('api/calibration/manual', parsed.payload, 'POST', { silentToast: true });
     await finishCalibSaveRes(res, 'Manual calibration saved.', 'Failed to save manual calibration.', myEp, mySeq, false, editSnap);
   });
 }
@@ -3537,16 +3553,18 @@ async function loadRobots() {
   }
 }
 async function finishSwitchRobotOk(res, robotId) {
-  if (Array.isArray(res?.robots)) { robotsData = res; robotsLoaded = true; }
+  const hasRobots = Array.isArray(res?.robots);
+  if (hasRobots) { robotsData = res; robotsLoaded = true; }
   robotsLoadSeq++;
   clearRobotsLoadErr();
   defaultFloorReqSeq++;
   defaultFloorInFlight = false;
-  tuningModalEpoch++;
+  tuningModalEpoch++; calibModalEpoch++; robotModalEpoch++;
   pollEpoch++;
   resetFloorUiState();
   resetRobotTelemetryState();
   renderRobotControls();
+  if (!hasRobots) void loadRobots();
   const ok = (await loadMetaSafe()) && (await loadFloors()) && (await refreshZonesSafe());
   if (!ok) {
     floorReloadDirty = true;
@@ -3591,7 +3609,7 @@ async function switchRobot(robotId) {
   }
 }
 function commitRobotsData(res, checkActive) {
-  if (!Array.isArray(res?.robots)) return false;
+  if (!Array.isArray(res?.robots)) { void loadRobots(); return false; }
   if (checkActive && res?.active_robot && res.active_robot !== robotsData.active_robot) {
     void loadRobots();
     return false;
@@ -4063,6 +4081,7 @@ function setCalibStatusText(msg, isErr = false) {
   if (!stEl) return;
   stEl.innerText = msg;
   stEl.style.color = isErr ? 'var(--calib-err)' : 'var(--calib-ok)';
+  if (isErr) stEl.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
 }
 function handleCalibActionError(e) {
   calibLoadSeq++;
@@ -4107,9 +4126,9 @@ function maybeRefreshStaleActiveCalib(res, actionEpoch) {
     void refreshCalib(calibPreserveErr ? { preserveStatus: true } : {});
   }
 }
-function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null) {
+function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '') {
   if (!(res?.saved || okMsg.includes('Calibration saved'))) return;
-  if (manSeqSnap === null || manSeqSnap === calibManualEditSeq) calibManualDirty = false;
+  if (!errTxt && (manSeqSnap === null || manSeqSnap === calibManualEditSeq)) calibManualDirty = false;
   loadMeta().catch(() => {});
 }
 async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null) {
@@ -4121,7 +4140,7 @@ async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, o
     return;
   }
   const errTxt = calibResError(res);
-  clearCalibDirtyOnSave(res, okMsg, manSeqSnap);
+  clearCalibDirtyOnSave(res, okMsg, manSeqSnap, errTxt);
   syncCancelPendingFlag(res, onlyWhileActive);
   applyImmediateCalibRes(res, okMsg, onlyWhileActive);
   applyCalibOkMsg(okMsg, onlyWhileActive, errTxt);
@@ -4327,7 +4346,7 @@ async function runApiRetry() {
   try {
     robotsRetryAfter = 0;
     await ensureStartupLoaded();
-    if (!startupLoadError) await fetchAndApplyState();
+    if (!startupLoadError || floorReloadDirty) await fetchAndApplyState();
   } catch (e) {
     handlePollError(e);
   } finally {
@@ -4337,7 +4356,7 @@ async function runApiRetry() {
   finishApiRetry(hadPending);
 }
 async function retryApiStartup() {
-  if (floorSwitchInFlight || pollInFlight) { setFoot('Refresh already in progress...'); return; }
+  if (floorSwitchInFlight || pollInFlight) { setFoot('Refresh already in progress...'); showToast('Refresh already in progress...'); return; }
   await withBusy('btn_api_retry', runApiRetry);
 }
 function bindUiEvents() {

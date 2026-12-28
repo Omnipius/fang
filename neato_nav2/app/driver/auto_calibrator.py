@@ -247,6 +247,7 @@ class AutoCalibrator:
     def start(self, driver):
         with self._lock:
             if self.active or getattr(driver, "busy_maneuver", None): return False
+            driver.busy_maneuver = "auto_cal"
             self.active, self.error, self._driver = True, "", driver
             self.phase, self.message = "starting", "Starting autonomous calibration"
             self._stop_ev.clear()

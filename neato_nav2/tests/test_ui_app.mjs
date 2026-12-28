@@ -1462,7 +1462,7 @@ test('Wave P UI fixes: loadFloors seq/bool guard, reload abort on failed loadFlo
   assert.equal(getEl('preview_stats').innerText, '');
   // 5. styles.css enforces 44px touch height on select inside @media(max-width:760px)
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
-  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*select\{min-height:44px\}/);
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*select,input\[type=text\],input\[type=number\],textarea\{min-height:44px;font-size:16px\}/);
 });
 
 test('Wave Q UI fixes: drawbar focus capture/restore, non-stealing focus, preview clear, floor commit guard, startup error, fallback select sync, mobile 44px', async () => {
@@ -1558,7 +1558,7 @@ test('Wave Q UI fixes: drawbar focus capture/restore, non-stealing focus, previe
   failFloors = false;
   // 8. styles.css adds mobile 44px min-height on summary/text/toggle controls
   const css = fs.readFileSync(path.resolve(path.dirname(appJsPath), 'styles.css'), 'utf8');
-  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*input\[type=text\]\{min-height:44px\}/);
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*select,input\[type=text\],input\[type=number\],textarea\{min-height:44px;font-size:16px\}/);
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.lchip\.ltoggle\{min-height:44px/);
   assert.match(css, /@media\(max-width:760px\)\{[\s\S]*\.adv-box>summary\{min-height:44px/);
 });

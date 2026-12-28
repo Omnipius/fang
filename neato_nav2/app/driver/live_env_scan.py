@@ -12,7 +12,7 @@ from PIL import Image
 
 from driver.live_env_helpers import close_hit_flags, lookup_tilt_meta, project_scan_hits
 from driver.live_env_scan_helpers import (
-    build_session_obs_dict, clean_pose_far, clear_leg_mask_on, close_hits_ready,
+    build_session_obs_dict, clean_pose_far, clear_leg_mask_on, close_hits_ready, decay_static_hits_on_clear,
     env_reconcile_sig, ir_bias_significant, ir_wall_xy_for_kin, live_env_scan_blocked, log_if_committed, mask_diff_changed,
     maybe_assign_mask, nav2_sync_due, open_floor_free_mask, open_floor_ready,
     passthrough_eligible, pinned_hit_mask, rec_arr_or_base, remove_if_exists_safe,
@@ -121,8 +121,8 @@ class LiveEnvScanMixin:
         pin_hit = pinned_hit_mask(getattr(self, "_env_bumper_pinned", None), fr_u, fc_u, h, w)
         decay = np.where(pin_hit, 0.0, np.where(self._env_log_odds[fr_u, fc_u] > 0.0, 0.55, np.where(self._env_interior_clearable[fr_u, fc_u], 0.45, 0.0)))
         nz = decay > 0.0
-        if np.any(nz):
-            self._env_log_odds[fr_u[nz], fc_u[nz]] -= decay[nz]
+        if np.any(nz): self._env_log_odds[fr_u[nz], fc_u[nz]] -= decay[nz]
+        decay_static_hits_on_clear(getattr(self, "_env_static_hit_counts", None), self._env_log_odds, self._env_interior_clearable, fr_u, fc_u, h, w)
         self._record_open_floor_rays(fr_u, fc_u, pin_hit, h, w)
 
     def _record_open_floor_rays(self, fr_u, fc_u, pin_hit, h: int, w: int):

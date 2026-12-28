@@ -54,6 +54,7 @@ class AtomicIoAndPortabilityTests(unittest.TestCase):
             _parse_negate_num("0x2", "0x2")
         self.assertEqual(_expand_simple_or_raw_esc("\\\n   x", 0, []), 5)
         self.assertEqual(_join_quoted_cont("map.pgm", '"', '"'), 'map.pgm"')
+        self.assertEqual(_join_quoted_cont("map.pgm", '"   # note', '"'), 'map.pgm"   # note')
 
     def test_delete_main_floor_skips_clearing_aliased_active_floor_mirror(self):
         with tempfile.TemporaryDirectory() as td:

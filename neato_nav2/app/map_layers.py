@@ -44,22 +44,13 @@ def _now_iso() -> str:
 
 
 def _atomic_write_bytes(path: str, payload: bytes):
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "wb") as fp:
-        fp.write(payload)
-    os.replace(tmp, path)
+    from web.atomic_io import atomic_write_bytes
+    atomic_write_bytes(path, payload)
 
 
 def _atomic_save_pgm(path: str, arr: np.ndarray):
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(arr.astype(np.uint8), mode="L").save(tmp, format="PPM")
-    os.replace(tmp, path)
+    from web.atomic_io import atomic_save_pgm
+    atomic_save_pgm(path, arr.astype(np.uint8))
 
 
 def _yaml_for(image_name: str, res: float, ox: float, oy: float) -> str:
@@ -394,7 +385,8 @@ def _mirror_layer_extras(maps_dir: str, paths: list, aux_path: str, aux_saved: b
     extra = ([yaml_p] if os.path.isfile(yaml_p) else []) + ([aux_path] if aux_saved else [])
     maybe_mirror_all(paths + extra, maps_dir, lambda p, md: _mirror_to_ha(p, md, update_hash=False))
     ha_dir = ha_floor_mirror_dir()
-    if os.path.abspath(maps_dir) == os.path.abspath(active_paths()["maps_dir"]) and _ensure_mirror_subdir(ha_dir):
+    from web.atomic_io import same_dir
+    if same_dir(maps_dir, active_paths()["maps_dir"]) and _ensure_mirror_subdir(ha_dir):
         _safe_write_mirror_hash(maps_dir, ha_dir)
 
 

@@ -60,7 +60,14 @@ class TerrainHazardDetectionTests(unittest.TestCase):
         tripped, reason, _win = eval_terrain_hazard(res, win, 10.5, 0.10, 0.0, 0.5)
         self.assertTrue(tripped)
         self.assertIn("wild_tier2", reason)
-        self.assertTrue(eval_terrain_hazard(res, [], 10.0, 0.10, 0.0, 3.0)[0])
+        self.assertFalse(eval_terrain_hazard(res, [], 10.0, 0.10, 0.0, 3.0)[0])
+        self.assertTrue(eval_terrain_hazard(res, [(10.0, 0.33, 72.0)], 10.1, 0.10, 0.0, 3.0)[0])
+
+    def test_nan_tilt_resets_timer_and_auto_cal_excluded(self):
+        self.assertEqual(eval_sustained_tilt_hazard(float("nan"), 10.0, 10.5, 1, None, 0.0), (False, "", 0.0))
+        self.assertFalse(eval_sustained_tilt_hazard(8.0, 10.0, 10.5, 1, "auto_cal", 0.0)[0])
+        self.assertFalse(eval_sustained_tilt_hazard(8.0, 10.0, 10.5, 1, None, 0.0, in_corner=True)[0])
+        self.assertFalse(eval_sustained_tilt_hazard(8.0, 10.0, 10.5, 3, None, 0.0)[0])
 
     def test_unaccepted_wild_disagreement_trips_only_when_sustained_moving(self):
         res = {"tier": 1, "accept": False, "cur_err": 0.24, "cur_trim_err": 0.18, "best_err": 0.22}

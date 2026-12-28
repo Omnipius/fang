@@ -216,6 +216,8 @@ class MotionPrimitivesMixin:
     def _motion_abort_reason(self) -> str:
         if getattr(getattr(self, "backend", None), "uses_nav2_controller", False):
             return "Motion primitives not supported on ros2_cmd_vel backend"
+        if self.wheel_drops:
+            return "Wheel drop active"
         return "" if self._ready_for_motion() else "Engage robot first"
 
     def _ready_for_motion(self) -> bool:

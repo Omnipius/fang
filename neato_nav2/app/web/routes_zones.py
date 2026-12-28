@@ -261,6 +261,11 @@ def _parse_zone_ids(data: dict, default_val=None, reject_empty: bool = False):
     return (None, "Select at least one room to clean") if (reject_empty and not raw) else (raw, None)
 
 
+def _store_preview_if_fresh(mgr, mission, gen: int, preview_obj) -> None:
+    if not _mission_is_active(mission) and int(getattr(mgr, "preview_gen", 0)) == gen:
+        mgr.last_preview = preview_obj
+
+
 async def _h_preview(mgr, mission, request):
     data, body_err = await _read_json_obj_strict(request)
     if body_err is not None:
@@ -268,12 +273,12 @@ async def _h_preview(mgr, mission, request):
     zone_ids, err = _parse_zone_ids(data, default_val=[])
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
+    gen = int(getattr(mgr, "preview_gen", 0))
     try:
         res = await run_bg(_compute_preview, mgr, zone_ids)
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
-    if not _mission_is_active(mission):
-        mgr.last_preview = res
+    _store_preview_if_fresh(mgr, mission, gen, res)
     return web.json_response(res)
 
 
@@ -284,12 +289,12 @@ async def _h_simulate(mgr, mission, request):
     zone_ids, err = _parse_zone_ids(data, default_val=[])
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
+    gen = int(getattr(mgr, "preview_gen", 0))
     try:
         res = await run_bg(_compute_simulation, mgr, zone_ids)
     except (ValueError, TypeError, KeyError) as exc:
         return _err_resp(exc)
-    if not _mission_is_active(mission):
-        mgr.last_preview = res["preview"]
+    _store_preview_if_fresh(mgr, mission, gen, res["preview"])
     return web.json_response(res)
 
 

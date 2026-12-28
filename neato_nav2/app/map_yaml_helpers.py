@@ -492,9 +492,7 @@ def _rm_tmp_quiet(path: str) -> None:
 
 
 def _copy_raw_backup_to_mirror(maps_dir: str, mir: str, pgm_path: str) -> None:
-    import os, shutil
+    import os
+    from web.atomic_io import atomic_copy_file
     mir_raw, loc_raw = os.path.join(mir, "map.raw.pgm"), os.path.join(maps_dir, "map.raw.pgm")
-    if not (os.path.isfile(mir_raw) or os.path.isfile(loc_raw)): return
-    tmp = f"{mir_raw}.tmp.{os.getpid()}"
-    try: shutil.copy2(loc_raw if os.path.isfile(loc_raw) else pgm_path, tmp); os.replace(tmp, mir_raw)
-    finally: _rm_tmp_quiet(tmp)
+    if os.path.isfile(mir_raw) or os.path.isfile(loc_raw): atomic_copy_file(loc_raw if os.path.isfile(loc_raw) else pgm_path, mir_raw)

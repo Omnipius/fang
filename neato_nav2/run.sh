@@ -20,61 +20,70 @@ ACTIVE_MIRROR_DIR="$(python3 -c "import sys; sys.path.insert(0, '/app'); from we
 mkdir -p "${ACTIVE_MAPS_DIR}" "${ACTIVE_FLOOR_DIR}"
 
 # Allow users to supply a custom floorplan map under the HA mirror directory for the active floor
+_atomic_cp() {
+    cp -f "$1" "$2.tmp.$$" && mv -f "$2.tmp.$$" "$2"
+}
+_cleanup_sync_tmps() {
+    rm -f "${ACTIVE_MAPS_DIR}"/*.tmp."$$" "${ACTIVE_FLOOR_DIR}"/*.tmp."$$" 2>/dev/null || true
+}
+trap _cleanup_sync_tmps EXIT
 _CANON_MAPS_DIR="$(realpath -m "${ACTIVE_MAPS_DIR}" 2>/dev/null || readlink -f "${ACTIVE_MAPS_DIR}" 2>/dev/null || echo "${ACTIVE_MAPS_DIR}")"
 _CANON_MIRROR_DIR="$(realpath -m "${ACTIVE_MIRROR_DIR}" 2>/dev/null || readlink -f "${ACTIVE_MIRROR_DIR}" 2>/dev/null || echo "${ACTIVE_MIRROR_DIR}")"
-if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ "${_CANON_MIRROR_DIR}" != "${_CANON_MAPS_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.yaml" ]; then
+if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ "${_CANON_MIRROR_DIR}" != "${_CANON_MAPS_DIR}" ] && ! [ "${ACTIVE_MIRROR_DIR}" -ef "${ACTIVE_MAPS_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.yaml" ]; then
     MIRROR_HASH_FILE="${ACTIVE_MAPS_DIR}/.ha_mirror.sha256"
     NEW_MIRROR_HASH="$(python3 -c "import sys; sys.path.insert(0, '/app'); from web.paths import compute_map_pair_sha256; print(compute_map_pair_sha256(sys.argv[1]))" "${ACTIVE_MIRROR_DIR}")"
-    OLD_MIRROR_HASH=""
-    if [ -f "${MIRROR_HASH_FILE}" ]; then
-        OLD_MIRROR_HASH="$(cat "${MIRROR_HASH_FILE}" 2>/dev/null || true)"
-    fi
-    HA_MAP_CHANGED=0
-    if [ "${NEW_MIRROR_HASH}" != "${OLD_MIRROR_HASH}" ]; then
-        HA_MAP_CHANGED=1
-    fi
-    if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.pgm" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.yaml" ]; then
-        cp -f "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$"
-        cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$"
-        mv -f "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$" "${ACTIVE_MAPS_DIR}/map.pgm"
-        mv -f "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$" "${ACTIVE_MAPS_DIR}/map.yaml"
-        printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}.tmp.$$"
-        mv -f "${MIRROR_HASH_FILE}.tmp.$$" "${MIRROR_HASH_FILE}"
-    fi
-    if [ "${HA_MAP_CHANGED}" = "1" ]; then
-        if [ -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ]; then
-            cp -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" "${ACTIVE_MAPS_DIR}/map_display.pgm"
-        else
-            rm -f "${ACTIVE_MAPS_DIR}/map_display.pgm"
+    if [ -n "${NEW_MIRROR_HASH}" ]; then
+        OLD_MIRROR_HASH=""
+        if [ -f "${MIRROR_HASH_FILE}" ]; then
+            OLD_MIRROR_HASH="$(cat "${MIRROR_HASH_FILE}" 2>/dev/null || true)"
         fi
-        for extra in map_lidar.pgm map_lidar.yaml map_ir.pgm map_ir.yaml map_aux.npz sensor_features.json map.posegraph map.data; do
-            if [ -f "${ACTIVE_MIRROR_DIR}/${extra}" ]; then
-                cp -f "${ACTIVE_MIRROR_DIR}/${extra}" "${ACTIVE_MAPS_DIR}/${extra}"
+        HA_MAP_CHANGED=0
+        if [ "${NEW_MIRROR_HASH}" != "${OLD_MIRROR_HASH}" ]; then
+            HA_MAP_CHANGED=1
+        fi
+        if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.pgm" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.yaml" ]; then
+            cp -f "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$"
+            cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$"
+            mv -f "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$" "${ACTIVE_MAPS_DIR}/map.pgm"
+            mv -f "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$" "${ACTIVE_MAPS_DIR}/map.yaml"
+            printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}.tmp.$$"
+            mv -f "${MIRROR_HASH_FILE}.tmp.$$" "${MIRROR_HASH_FILE}"
+        fi
+        if [ "${HA_MAP_CHANGED}" = "1" ]; then
+            if [ -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ]; then
+                _atomic_cp "${ACTIVE_MIRROR_DIR}/map_display.pgm" "${ACTIVE_MAPS_DIR}/map_display.pgm"
             else
-                rm -f "${ACTIVE_MAPS_DIR}/${extra}"
+                rm -f "${ACTIVE_MAPS_DIR}/map_display.pgm"
             fi
-        done
-    fi
-    if [ -f "${ACTIVE_MIRROR_DIR}/dock_calibration.json" ]; then
-        if [ ! -f "${ACTIVE_FLOOR_DIR}/dock_calibration.json" ] || [ "${HA_MAP_CHANGED}" = "1" ] || [ "${ACTIVE_MIRROR_DIR}/dock_calibration.json" -nt "${ACTIVE_FLOOR_DIR}/dock_calibration.json" ]; then
-            cp -f "${ACTIVE_MIRROR_DIR}/dock_calibration.json" "${ACTIVE_FLOOR_DIR}/dock_calibration.json"
+            for extra in map_lidar.pgm map_lidar.yaml map_ir.pgm map_ir.yaml map_aux.npz sensor_features.json map.posegraph map.data; do
+                if [ -f "${ACTIVE_MIRROR_DIR}/${extra}" ]; then
+                    _atomic_cp "${ACTIVE_MIRROR_DIR}/${extra}" "${ACTIVE_MAPS_DIR}/${extra}"
+                else
+                    rm -f "${ACTIVE_MAPS_DIR}/${extra}"
+                fi
+            done
         fi
-    elif [ "${HA_MAP_CHANGED}" = "1" ]; then
-        rm -f "${ACTIVE_FLOOR_DIR}/dock_calibration.json"
-    fi
-    if [ "${HA_MAP_CHANGED}" = "1" ]; then
-        rm -f "${ACTIVE_MAPS_DIR}/last_pose.json" "${ACTIVE_MAPS_DIR}/map_live_plan.pgm" "${ACTIVE_MAPS_DIR}/map_live_plan.yaml" "${ACTIVE_MAPS_DIR}/live_env_delta.npy"
-        if [ -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" ]; then
-            cp -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
-        else
-            rm -f "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
+        if [ -f "${ACTIVE_MIRROR_DIR}/dock_calibration.json" ]; then
+            if [ ! -f "${ACTIVE_FLOOR_DIR}/dock_calibration.json" ] || [ "${HA_MAP_CHANGED}" = "1" ] || [ "${ACTIVE_MIRROR_DIR}/dock_calibration.json" -nt "${ACTIVE_FLOOR_DIR}/dock_calibration.json" ]; then
+                _atomic_cp "${ACTIVE_MIRROR_DIR}/dock_calibration.json" "${ACTIVE_FLOOR_DIR}/dock_calibration.json"
+            fi
+        elif [ "${HA_MAP_CHANGED}" = "1" ]; then
+            rm -f "${ACTIVE_FLOOR_DIR}/dock_calibration.json"
         fi
-    fi
-    if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.raw.pgm" ]; then
-        if [ -f "${ACTIVE_MIRROR_DIR}/map.raw.pgm" ]; then
-            cp -f "${ACTIVE_MIRROR_DIR}/map.raw.pgm" "${ACTIVE_MAPS_DIR}/map.raw.pgm"
-        else
-            cp -f "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.raw.pgm"
+        if [ "${HA_MAP_CHANGED}" = "1" ]; then
+            rm -f "${ACTIVE_MAPS_DIR}/last_pose.json" "${ACTIVE_MAPS_DIR}/map_live_plan.pgm" "${ACTIVE_MAPS_DIR}/map_live_plan.yaml" "${ACTIVE_MAPS_DIR}/live_env_delta.npy"
+            if [ -f "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" ]; then
+                _atomic_cp "${ACTIVE_MIRROR_DIR}/furniture_outlines.json" "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
+            else
+                rm -f "${ACTIVE_MAPS_DIR}/furniture_outlines.json"
+            fi
+        fi
+        if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.raw.pgm" ]; then
+            if [ -f "${ACTIVE_MIRROR_DIR}/map.raw.pgm" ]; then
+                _atomic_cp "${ACTIVE_MIRROR_DIR}/map.raw.pgm" "${ACTIVE_MAPS_DIR}/map.raw.pgm"
+            else
+                _atomic_cp "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.raw.pgm"
+            fi
         fi
     fi
 else

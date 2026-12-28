@@ -160,11 +160,16 @@ def _node_calibrated_tilt_deg(node) -> float:
     return math.hypot(pitch, roll)
 
 
+def _tilt_info_pair_bad(info, max_tilt_deg: float) -> bool:
+    t_deg = float(info[0])
+    return (not math.isfinite(t_deg)) or t_deg >= max_tilt_deg or int(info[1]) > 0
+
+
 def _scan_tilt_info_unlevel(node, scan_seq, max_tilt_deg: float) -> bool:
     if scan_seq is None:
         return False
     info = (getattr(node, "_scan_tilt_info_by_seq", None) or {}).get(int(scan_seq))
-    return info is not None and (float(info[0]) >= max_tilt_deg or int(info[1]) > 0)
+    return info is not None and _tilt_info_pair_bad(info, max_tilt_deg)
 
 
 def _tilt_cooldown_active(node, now_c: float, cooldown_s: float) -> bool:
@@ -173,7 +178,8 @@ def _tilt_cooldown_active(node, now_c: float, cooldown_s: float) -> bool:
 
 
 def scan_unlevel_for_live_env(node, now_c: float, scan_seq=None, max_tilt_deg: float = 0.65, cooldown_s: float = 1.2) -> bool:
-    """True when robot is tilted, scan dropped tilt rays, or within post-tilt settle cooldown."""
-    if _node_calibrated_tilt_deg(node) >= max_tilt_deg:
+    """True when robot is tilted, IMU non-finite, scan dropped tilt rays, or in post-tilt cooldown."""
+    tilt = _node_calibrated_tilt_deg(node)
+    if (not math.isfinite(tilt)) or tilt >= max_tilt_deg:
         return True
     return _tilt_cooldown_active(node, now_c, cooldown_s) or _scan_tilt_info_unlevel(node, scan_seq, max_tilt_deg)

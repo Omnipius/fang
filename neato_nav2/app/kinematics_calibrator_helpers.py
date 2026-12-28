@@ -299,7 +299,7 @@ def mirror_json_atomic(mirror_path: str, norm: dict):
 
 def should_mirror_kin(eff_path: str, eff_mirror: str) -> bool:
     from web.atomic_io import same_dir
-    if not eff_mirror or not os.path.isabs(eff_mirror):
+    if not eff_mirror:
         return False
     m_dir = os.path.dirname(os.path.abspath(eff_mirror))
     return os.path.isdir(m_dir) and not same_dir(m_dir, os.path.dirname(os.path.abspath(eff_path)))

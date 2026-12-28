@@ -1673,11 +1673,11 @@ inline void parse_motors(const std::string &payload) {
     size_t ll = llen;
     while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
     if (ll > 23 && strncmp(lp, "LeftWheel_PositionInMM,", 23) == 0) {
-      wl = strtof(lp + 23, nullptr);
-      got_l = true;
+      float v = strtof(lp + 23, nullptr);
+      if (std::isfinite(v)) { wl = v; got_l = true; }
     } else if (ll > 24 && strncmp(lp, "RightWheel_PositionInMM,", 24) == 0) {
-      wr = strtof(lp + 24, nullptr);
-      got_r = true;
+      float v = strtof(lp + 24, nullptr);
+      if (std::isfinite(v)) { wr = v; got_r = true; }
     } else if (ll > 11 && strncmp(lp, "Vacuum_RPM,", 11) == 0) {
       vac_rpm = atoi(lp + 11);
     } else if (ll > 10 && strncmp(lp, "Brush_RPM,", 10) == 0) {
@@ -2157,9 +2157,11 @@ inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string 
     if (ll > 14 && strncmp(lp, "ExtPwrPresent,", 14) == 0) {
       raw_ext = atoi(lp + 14);
     } else if (ll > 6 && strncmp(lp, "VExtV,", 6) == 0) {
-      raw_vext = strtof(lp + 6, nullptr);
+      float v = strtof(lp + 6, nullptr);
+      if (std::isfinite(v)) raw_vext = v;
     } else if (ll > 12 && strncmp(lp, "FuelPercent,", 12) == 0) {
-      fuel_pct = strtof(lp + 12, nullptr);
+      float v = strtof(lp + 12, nullptr);
+      if (std::isfinite(v)) fuel_pct = v;
     }
     if (!nl) break;
     p = nl + 1;
@@ -2194,14 +2196,14 @@ inline void parse_accel(const std::string &payload) {
     size_t ll = llen;
     while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
     if (ll > 15 && strncmp(lp, "PitchInDegrees,", 15) == 0) {
-      raw_pitch = strtof(lp + 15, nullptr);
-      got_p = true;
+      float v = strtof(lp + 15, nullptr);
+      if (std::isfinite(v)) { raw_pitch = v; got_p = true; }
     } else if (ll > 14 && strncmp(lp, "RollInDegrees,", 14) == 0) {
-      raw_roll = strtof(lp + 14, nullptr);
-      got_r = true;
+      float v = strtof(lp + 14, nullptr);
+      if (std::isfinite(v)) { raw_roll = v; got_r = true; }
     } else if (ll > 7 && strncmp(lp, "SumInG,", 7) == 0) {
-      sum_g = strtof(lp + 7, nullptr);
-      got_sum = true;
+      float v = strtof(lp + 7, nullptr);
+      if (std::isfinite(v)) { sum_g = v; got_sum = true; }
     }
     if (!nl) break;
     p = nl + 1;
@@ -2253,32 +2255,28 @@ inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::
     while (ll > 0 && (*lp == '\r' || *lp == ' ')) { lp++; ll--; }
     if (ll > 19 && strncmp(lp, "ExternalVoltage,mV,", 19) == 0) {
       float mv = strtof(lp + 19, nullptr);
-      vext_v = mv * 0.001f;
-      ext_pwr = (vext_v >= 10.0f) ? 1 : 0;
-      analog_seen = true;
+      if (std::isfinite(mv)) { vext_v = mv * 0.001f; ext_pwr = (vext_v >= 10.0f) ? 1 : 0; analog_seen = true; }
     } else if (ll > 20 && strncmp(lp, "ExternalVoltageInmV,", 20) == 0) {
       float mv = strtof(lp + 20, nullptr);
-      vext_v = mv * 0.001f;
-      ext_pwr = (vext_v >= 10.0f) ? 1 : 0;
-      analog_seen = true;
+      if (std::isfinite(mv)) { vext_v = mv * 0.001f; ext_pwr = (vext_v >= 10.0f) ? 1 : 0; analog_seen = true; }
     } else if (ll > 14 && strncmp(lp, "WallSensor,mm,", 14) == 0) {
-      wall_sensor_mm = strtof(lp + 14, nullptr);
-      wall_sensor_ms = now_ms;
-      if (wall_sensor_side != 0) cap_wall_sensor = true;
+      float v = strtof(lp + 14, nullptr);
+      if (std::isfinite(v)) { wall_sensor_mm = v; wall_sensor_ms = now_ms; if (wall_sensor_side != 0) cap_wall_sensor = true; }
     } else if (ll > 15 && strncmp(lp, "WallSensorInMM,", 15) == 0) {
-      wall_sensor_mm = strtof(lp + 15, nullptr);
-      wall_sensor_ms = now_ms;
-      if (wall_sensor_side != 0) cap_wall_sensor = true;
+      float v = strtof(lp + 15, nullptr);
+      if (std::isfinite(v)) { wall_sensor_mm = v; wall_sensor_ms = now_ms; if (wall_sensor_side != 0) cap_wall_sensor = true; }
     } else if ((ll > 18 && strncmp(lp, "DropSensorLeft,mm,", 18) == 0) ||
                (ll > 19 && strncmp(lp, "DropSensorLeftInMM,", 19) == 0) ||
                (ll > 13 && strncmp(lp, "LeftDropInMM,", 13) == 0)) {
       size_t off = (strncmp(lp, "LeftDropInMM,", 13) == 0) ? 13 : (strncmp(lp, "DropSensorLeft,mm,", 18) == 0 ? 18 : 19);
-      handle_cliff_sensor(uart, 'L', strtof(lp + off, nullptr), now_ms);
+      float v = strtof(lp + off, nullptr);
+      if (std::isfinite(v)) handle_cliff_sensor(uart, 'L', v, now_ms);
     } else if ((ll > 19 && strncmp(lp, "DropSensorRight,mm,", 19) == 0) ||
                (ll > 20 && strncmp(lp, "DropSensorRightInMM,", 20) == 0) ||
                (ll > 14 && strncmp(lp, "RightDropInMM,", 14) == 0)) {
       size_t off = (strncmp(lp, "RightDropInMM,", 14) == 0) ? 14 : (strncmp(lp, "DropSensorRight,mm,", 19) == 0 ? 19 : 20);
-      handle_cliff_sensor(uart, 'R', strtof(lp + off, nullptr), now_ms);
+      float v = strtof(lp + off, nullptr);
+      if (std::isfinite(v)) handle_cliff_sensor(uart, 'R', v, now_ms);
     }
     if (!nl) break;
     p = nl + 1;

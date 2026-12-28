@@ -160,3 +160,11 @@ def live_env_scan_blocked(owner, scan_seq=None) -> bool:
     import time
     from driver.loc_guards import scan_unlevel_for_live_env
     return scan_unlevel_for_live_env(owner, time.monotonic(), scan_seq=scan_seq)
+
+
+def decay_static_hits_on_clear(shc, lo, ic, fr_u, fc_u, h: int, w: int) -> None:
+    if shc is None or shc.shape != (h, w):
+        return
+    cleared = ic[fr_u, fc_u] & (lo[fr_u, fc_u] <= -1.2) & (shc[fr_u, fc_u] > 0)
+    if np.any(cleared):
+        shc[fr_u[cleared], fc_u[cleared]] = 0

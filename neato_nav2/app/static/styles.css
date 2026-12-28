@@ -97,7 +97,7 @@ h1,h2{margin:0;font-size:18px}
 .banner{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-radius:10px;padding:9px 12px;margin-bottom:10px;font-size:12px}
 .banner[hidden]{display:none}
 .banner button,.toast-box button{flex-shrink:0}
-.toast-box{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:12px;background:var(--panel);border:1px solid var(--warn-border);color:var(--badge-warn-text)}
+.toast-box{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:1200;max-width:min(92vw,480px);width:max-content;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-radius:10px;padding:8px 12px;font-size:12px;background:var(--panel);border:1px solid var(--warn-border);color:var(--badge-warn-text);box-shadow:0 6px 20px rgba(0,0,0,0.45)}
 .toast-box[hidden]{display:none}
 .err-banner{background:rgba(127,29,29,0.9);border:1px solid var(--danger-border);color:#fee2e2}
 .err-banner .sub{color:#fecaca}
@@ -223,9 +223,7 @@ input[type=text]{background:var(--panel-alt);border:1px solid var(--border);colo
   body{padding:8px}
   button{min-height:44px;padding:8px 12px}
   button.sm{min-height:44px;min-width:44px;padding:8px 10px}
-  select{min-height:44px}
-  input[type=text]{min-height:44px}
-  input[type=number]{min-height:44px}
+  select,input[type=text],input[type=number],textarea{min-height:44px;font-size:16px}
   .inline-opt{min-height:44px}
   .item>label,.item.selectable>.row-lbl{min-height:44px;display:flex;align-items:center}
   .tuning-row>label{min-height:44px;display:flex;align-items:center}

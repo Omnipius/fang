@@ -42,7 +42,8 @@ def _remove_if_exists(path: str):
 
 
 def _copy_pg_ext(src_dir: str, dst_dir: str, base_name: str, ext: str, tok: str):
-    if dst_dir == src_dir:
+    from web.atomic_io import same_dir
+    if same_dir(dst_dir, src_dir):
         return
     src = os.path.join(src_dir, f"{base_name}{ext}")
     if not os.path.exists(src):
@@ -128,10 +129,12 @@ def _atomic_write_json(path: str, payload: dict):
 
 
 def _dock_mirror_needed(cal_path: str) -> bool:
+    from web.atomic_io import same_dir
     from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
     ok_root, _base = ha_mirror_root_available()
     ha_dir = ha_floor_mirror_dir()
-    return bool(ok_root and ha_dir) and os.path.abspath(cal_path) == os.path.abspath(active_paths()["dock_cal_json"])
+    act_cal = active_paths()["dock_cal_json"]
+    return bool(ok_root and ha_dir) and same_dir(os.path.dirname(cal_path), os.path.dirname(act_cal)) and os.path.normcase(os.path.basename(cal_path)) == os.path.normcase(os.path.basename(act_cal))
 
 
 def _mirror_dock_cal_to_ha(cal_path: str):
