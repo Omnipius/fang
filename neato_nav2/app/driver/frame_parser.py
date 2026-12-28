@@ -59,15 +59,22 @@ class FrameParserMixin(FrameEventsMixin):
         else:
             self._clear_front_onsets_if_idle(now_b)
 
+    @staticmethod
+    def _finite_float(raw: str) -> float:
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite telemetry value: {raw}")
+        return val
+
     def _apply_telem_rpms_and_wall(self, parts: list):
         if len(parts) >= 13:
-            self.vext_v = float(parts[12])
+            self.vext_v = self._finite_float(parts[12])
         if len(parts) >= 14:
             self.vac_rpm = int(parts[13])
         if len(parts) >= 15:
             self.brush_rpm = int(parts[14])
         if len(parts) >= 16:
-            self.wall_sensor_mm = float(parts[15])
+            self.wall_sensor_mm = self._finite_float(parts[15])
 
     def _mark_tilt_event(self):
         self._last_tilt_ts = float(getattr(self, "_last_telem_ts", 0.0) or time.monotonic())
@@ -83,7 +90,7 @@ class FrameParserMixin(FrameEventsMixin):
 
     def _apply_optional_telem_fields(self, parts: list):
         self._apply_telem_rpms_and_wall(parts)
-        self.lds_wall_gap_mm = float(parts[16]) if len(parts) >= 17 else -1.0
+        self.lds_wall_gap_mm = self._finite_float(parts[16]) if len(parts) >= 17 else -1.0
         if len(parts) >= 19:
             self._record_telem_tilt(float(parts[17]), float(parts[18]))
 
@@ -109,8 +116,11 @@ class FrameParserMixin(FrameEventsMixin):
         if self.wheel_drops and not self.last_error and (self._last_telem_ts - float(getattr(self, "_last_reverse_ts", 0.0))) >= 3.0:
             self.last_error = "Wheel extended (pickup/drop) triggered safe stop"
 
+    def _parse_telem_pose(self, parts: list) -> tuple:
+        return self._finite_float(parts[1]), self._finite_float(parts[2]), self._finite_float(parts[3]), self._finite_float(parts[4]), self._finite_float(parts[5])
+
     def _apply_telem_parts(self, parts: list):
-        ox, oy, oth, vx_s, vth_s = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]), float(parts[5])
+        ox, oy, oth, vx_s, vth_s = self._parse_telem_pose(parts)
         self._apply_telem_pose(ox, oy, oth, vx_s, vth_s)
         self._last_telem_ts = time.monotonic()
         if vx_s < -0.015:
@@ -295,7 +305,8 @@ class FrameParserMixin(FrameEventsMixin):
         if len(hp) < 6:
             return None
         try:
-            return float(hp[4]) - pz, float(hp[5]) - rz
+            pv, rv = float(hp[4]) - pz, float(hp[5]) - rz
+            return (pv, rv) if (math.isfinite(pv) and math.isfinite(rv)) else None
         except ValueError:
             return None
 
@@ -372,13 +383,24 @@ class FrameParserMixin(FrameEventsMixin):
         if scan_tilt_deg >= 0.65 or dropped_cnt > 0:
             self._last_tilt_ts = now_m
 
+    def _scan_tilt_finite(self, scan_pitch: float, scan_roll: float, now_m: float) -> bool:
+        if math.isfinite(scan_pitch) and math.isfinite(scan_roll):
+            return True
+        self._last_tilt_ts = now_m
+        return False
+
+    def _scan_frame_ready(self, frame: str) -> bool:
+        return not getattr(self, "_engage_handshake_active", False) and "|" in frame
+
     def _dispatch_scan_frame(self, frame: str):
-        if getattr(self, "_engage_handshake_active", False) or "|" not in frame:
+        if not self._scan_frame_ready(frame):
             return
         hdr, pts_str = frame[3:].split("|", 1)
         hp = hdr.split()
         scan_odom, (scan_pitch, scan_roll) = self._scan_hdr_odom(hp), self._scan_hdr_tilt(hp)
         now_m = time.monotonic()
+        if not self._scan_tilt_finite(scan_pitch, scan_roll, now_m):
+            return
         r_min, r_max = self._lds_range_bounds_m()
         raw_ranges, valid = self._parse_and_mask_scan(pts_str, r_min, r_max)
         sig = self._scan_signature(raw_ranges)

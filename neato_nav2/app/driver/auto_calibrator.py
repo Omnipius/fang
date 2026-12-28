@@ -476,10 +476,17 @@ class AutoCalibrator:
         if tr is not None and hasattr(tr, "reset"): tr.reset()
         driver.busy_maneuver = None
 
+    @staticmethod
+    def _release_auto_cal_busy(driver):
+        if getattr(driver, "busy_maneuver", None) == "auto_cal":
+            driver.busy_maneuver = None
+
     def run_sync(self, driver, clear_stop: bool = True) -> dict:
         """Execute full 4-phase calibration safely under ctrl_lock, persist, and push #GEOM."""
         ok, msg = self._prepare_run_sync(driver, clear_stop)
-        if not ok: return {"success": False, "message": msg}
+        if not ok:
+            self._release_auto_cal_busy(driver)
+            return {"success": False, "message": msg}
         base = load_kinematics()
         with (getattr(driver, "ctrl_lock", None) or nullcontext()):
             driver.busy_maneuver = "auto_cal"

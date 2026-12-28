@@ -298,6 +298,8 @@ def _activate_robot_locked(mgr, mission, calibrator, rid: str, switch_floor: boo
         _stop_stack_if_running(mgr)
         robot = activate_robot(rid)
         _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=False)
+        mgr.preview_gen = int(getattr(mgr, "preview_gen", 0)) + 1
+        mgr.last_preview = None
         if switch_floor:
             _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot)
         _sync_calibrator_target(calibrator, robot, clear_draft=True)

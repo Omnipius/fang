@@ -199,10 +199,16 @@ def restore_collapsed_zp_stripes(runner, new_zp: dict, old_zp: dict, zname: str)
     runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Preserved existing sweeps after mid-edge replan collapse for {zname} ({len(new_st)} < {len(old_st)})")
 
 
+def _majority_blocked(rem_orig: list, blocked_fn) -> bool:
+    drv = _drive_wps(rem_orig)
+    return bool(drv) and _count_unblocked_drive(drv, blocked_fn) * 2 <= len(drv)
+
+
 def _collapsed_proactive_stripe(runner, blocked: bool, rem_orig: list, new_l: list, zname: str, clr_m: float) -> bool:
-    if blocked and new_l:
+    bfn = lambda w: runner._waypoint_blocked_by_live_env(w, clearance_m=clr_m)
+    if blocked and new_l and _majority_blocked(rem_orig, bfn):
         return False
-    _, collapsed = preserve_stripes_on_collapse(rem_orig, new_l, blocked_fn=lambda w: runner._waypoint_blocked_by_live_env(w, clearance_m=clr_m))
+    _, collapsed = preserve_stripes_on_collapse(rem_orig, new_l, blocked_fn=bfn)
     if collapsed:
         runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Ignoring collapsed stripe replan for {zname} ({len(new_l)} < {len(rem_orig)})")
     return collapsed

@@ -234,12 +234,18 @@ class EspTransportMixin:
             self.get_logger().error(self.last_error)
             self._handle_disconnect()
 
+    def _dispatch_frame_safe(self, frame: str):
+        try:
+            self._dispatch_frame(frame)
+        except ValueError as exc:
+            self.get_logger().warning(f"Dropping malformed RX frame: {exc}")
+
     def _drain_rx_frames(self, buf: bytes) -> bytes:
         while b"\x1a" in buf:
             idx = buf.index(b"\x1a")
             frame = buf[:idx].decode(errors="replace")
             buf = buf[idx + 1 :]
-            self._dispatch_frame(frame)
+            self._dispatch_frame_safe(frame)
         return buf
 
     def _rx_timeout_limit_s(self) -> float:

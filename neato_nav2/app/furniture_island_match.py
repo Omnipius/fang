@@ -195,8 +195,7 @@ def _search_island_angle(
 
 def _island_baseline_scores(cells, orig_bnd, hit_mask, hit_near, free_mask, static_hit_counts):
     rs, cs, br, bc = cells[:, 0], cells[:, 1], orig_bnd[:, 0], orig_bnd[:, 1]
-    h, w = hit_mask.shape
-    static_ok = (static_hit_counts[br, bc] >= 2) if (static_hit_counts is not None and static_hit_counts.shape == (h, w)) else False
+    static_ok = _static_boundary_hit_bool(orig_bnd, hit_mask.shape, static_hit_counts, free_mask=free_mask)
     near_0, exact_0 = int(np.sum(hit_near[br, bc] | static_ok)), int(np.sum(hit_mask[br, bc] | static_ok))
     fc_0 = int(np.sum(free_mask[rs, cs]))
     return near_0, fc_0, 1.5 * near_0 + 0.5 * exact_0 - 2.5 * fc_0, float(np.mean(rs)), float(np.mean(cs))

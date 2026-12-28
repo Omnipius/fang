@@ -57,3 +57,12 @@ class PlanWorkerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan_worker.run_plan_coverage(plan_worker._ORIG_PLAN_COVERAGE, [], {"resolution": 0.05, "origin": [0, 0, 0]})
                 mock_sd.assert_not_called()
+
+    def test_submit_shutdown_runtime_error_falls_back_in_process(self):
+        bad_pool = MagicMock()
+        bad_pool.submit.side_effect = RuntimeError("cannot schedule new futures after shutdown")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NEATO_PLAN_IN_PROCESS", None)
+            with patch.object(plan_worker, "_get_pool", return_value=bad_pool):
+                out = plan_worker.run_plan_coverage(plan_worker._ORIG_PLAN_COVERAGE, [], {"resolution": 0.05, "origin": [0, 0, 0]})
+        self.assertEqual(out["zone_plans"], [])

@@ -72,3 +72,28 @@ class AtomicIoAndPortabilityTests(unittest.TestCase):
              patch("web.paths.os.path.splitdrive", return_value=(r"\\server\share", r"\neato_nav2")), \
              patch("web.paths.os.name", "nt"):
             self.assertTrue(_mirror_parent_ok(r"\\server\share\neato_nav2"))
+
+    def test_mirror_root_normalizes_trailing_slash_before_invalid_check(self):
+        from web.paths import ha_mirror_root_available
+        with tempfile.TemporaryDirectory() as td:
+            f = os.path.join(td, "not_a_dir")
+            with open(f, "wb") as fp:
+                fp.write(b"x")
+            with patch.dict(os.environ, {"NEATO_HA_MIRROR_DIR": f + os.sep}):
+                ok, base = ha_mirror_root_available()
+            self.assertFalse(ok)
+            self.assertEqual(base, os.path.normpath(f))
+
+    def test_flow_yaml_missing_image_key_is_repaired(self):
+        from map_yaml import _sync_yaml_image_if_needed
+        with tempfile.TemporaryDirectory() as td:
+            pgm = os.path.join(td, "map.pgm")
+            yml = os.path.join(td, "map.yaml")
+            with open(pgm, "wb") as fp:
+                fp.write(b"P5\n1 1\n255\n\xfe")
+            with open(yml, "w", encoding="utf-8") as fp:
+                fp.write("{resolution: 0.05, origin: [-1.0, -2.0, 0.0]}\n")
+            changed = _sync_yaml_image_if_needed(pgm, yml, {"image": "map.pgm", "resolution": 0.05, "origin": [-1.0, -2.0, 0.0]})
+            self.assertTrue(changed)
+            with open(yml, "r", encoding="utf-8") as fp:
+                self.assertIn("image: map.pgm", fp.read())

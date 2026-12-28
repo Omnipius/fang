@@ -145,7 +145,7 @@ def save_sensor_features(features: list, path: str = None) -> bool:
     try:
         payload = json.dumps({"version": 1, "updated_at": _now_iso(), "features": list(features)}, indent=2) + "\n"
         _atomic_write_bytes(path, payload.encode("utf-8"))
-        _mirror_to_ha(path, os.path.dirname(path))
+        _mirror_to_ha(path, os.path.dirname(path) or ".")
         return True
     except Exception:
         return False
@@ -379,15 +379,23 @@ def _safe_write_mirror_hash(maps_dir: str, ha_dir: str) -> None:
         pass
 
 
-def _mirror_layer_extras(maps_dir: str, paths: list, aux_path: str, aux_saved: bool) -> None:
-    from web.paths import active_paths, ha_floor_mirror_dir
-    yaml_p = os.path.join(maps_dir, "map.yaml")
-    extra = ([yaml_p] if os.path.isfile(yaml_p) else []) + ([aux_path] if aux_saved else [])
-    maybe_mirror_all(paths + extra, maps_dir, lambda p, md: _mirror_to_ha(p, md, update_hash=False))
-    ha_dir = ha_floor_mirror_dir()
+def _mirror_layer_pair_and_hash(maps_dir: str, ha_dir: str) -> None:
     from web.atomic_io import same_dir
-    if same_dir(maps_dir, active_paths()["maps_dir"]) and _ensure_mirror_subdir(ha_dir):
+    from web.routes_map_helpers import mirror_map_pair_atomic
+    if same_dir(maps_dir, ha_dir) or not _ensure_mirror_subdir(ha_dir):
+        return
+    if mirror_map_pair_atomic(os.path.join(maps_dir, "map.pgm"), os.path.join(maps_dir, "map.yaml"), ha_dir):
         _safe_write_mirror_hash(maps_dir, ha_dir)
+
+
+def _mirror_layer_extras(maps_dir: str, paths: list, aux_path: str, aux_saved: bool) -> None:
+    from web.atomic_io import same_dir
+    from web.paths import active_paths, ha_floor_mirror_dir
+    extra = [aux_path] if aux_saved else []
+    non_pair = [p for p in paths if os.path.basename(p) != "map.pgm"]
+    maybe_mirror_all(non_pair + extra, maps_dir, lambda p, md: _mirror_to_ha(p, md, update_hash=False))
+    if same_dir(maps_dir, active_paths()["maps_dir"]):
+        _mirror_layer_pair_and_hash(maps_dir, ha_floor_mirror_dir())
 
 
 def _write_and_mirror_layers(maps_dir: str, res: float, ox: float, oy: float, lid_out, ir_arr, nav_out, disp_out, aux_path: str, aux_saved: bool):

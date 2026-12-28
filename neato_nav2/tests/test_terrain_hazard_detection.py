@@ -79,3 +79,10 @@ class TerrainHazardDetectionTests(unittest.TestCase):
         self.assertFalse(t2)
         self.assertTrue(t3)
         self.assertIn("wild_unaccepted", reason)
+
+    def test_eval_terrain_hazard_fails_closed_on_nonfinite_velocity_and_tilt(self):
+        from driver.localization_helpers import _sustained_tilt_hit, eval_terrain_hazard
+        tripped, reason, _ = eval_terrain_hazard({"tier": 1, "best_err": 0.05, "dpos": 0.2, "dyaw_deg": 0.0}, [], 10.0, float("nan"), 0.0, 4.0)
+        self.assertFalse(tripped)
+        self.assertEqual(reason, "")
+        self.assertFalse(_sustained_tilt_hit(3, 0.5, 0.1, 0.0, float("nan"), 0.0, False))

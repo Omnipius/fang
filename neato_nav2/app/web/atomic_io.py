@@ -41,8 +41,10 @@ def rm_quiet(path: str) -> None:
 def _fsync_quiet(fp) -> None:
     try:
         fp.flush()
-        os.fsync(fp.fileno())
-    except OSError:
+        fd = fp.fileno()
+        if isinstance(fd, int):
+            os.fsync(fd)
+    except (OSError, AttributeError, ValueError):
         pass
 
 
@@ -77,7 +79,9 @@ def atomic_copy_file(src: str, dst: str) -> None:
     os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
     tmp = tmp_path_for(dst)
     try:
-        shutil.copyfile(src, tmp)
+        with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
+            shutil.copyfileobj(sfp, dfp)
+            _fsync_quiet(dfp)
         os.replace(tmp, dst)
     finally:
         rm_quiet(tmp)
@@ -89,7 +93,9 @@ def atomic_save_pgm(path: str, arr) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = tmp_path_for(path, ".pgm")
     try:
-        Image.fromarray(arr, mode="L").save(tmp, format="PPM")
+        with open(tmp, "wb") as fp:
+            Image.fromarray(arr, mode="L").save(fp, format="PPM")
+            _fsync_quiet(fp)
         os.replace(tmp, path)
     finally:
         rm_quiet(tmp)

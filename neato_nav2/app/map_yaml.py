@@ -451,11 +451,16 @@ def _write_yaml_lines(yaml_path: str, lines: list) -> None:
     atomic_write_text(yaml_path, "\n".join(lines) + "\n")
 
 
+def _flow_has_exact_image(flow_items: list, img_name: str) -> bool:
+    vals = [_unquote_scalar(_strip_yaml_props(rv)) for rk, rv in flow_items if _unquote_key(_strip_yaml_props(rk)) == "image"]
+    return bool(vals) and vals[-1] == img_name
+
+
 def _sync_flow_yaml_image(yaml_path: str, img_name: str, flow_items, meta) -> bool:
     if flow_items is None:
         logging.getLogger("map_yaml").warning("Skipping image sync for malformed YAML flow mapping in %s", yaml_path)
         return False
-    if meta is None or meta.get("image") == img_name:
+    if meta is None or _flow_has_exact_image(flow_items, img_name):
         return False
     _write_canonical_yaml(yaml_path, img_name, meta, float(meta["origin"][0]), float(meta["origin"][1]))
     return True

@@ -19,13 +19,15 @@ from map_layers import (
 
 
 def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
-    from web.atomic_io import atomic_write_text, rm_quiet, tmp_path_for
+    from web.atomic_io import _fsync_quiet, atomic_write_text, rm_quiet, tmp_path_for
     os.makedirs(d, exist_ok=True)
     for name, im in (("map.raw.pgm", raw_img), ("map.pgm", img), ("map_display.pgm", disp_img)):
         p = os.path.join(d, name)
         tmp = tmp_path_for(p, ".pgm")
         try:
-            im.save(tmp, format="PPM")
+            with open(tmp, "wb") as fp:
+                im.save(fp, format="PPM")
+                _fsync_quiet(fp)
             os.replace(tmp, p)
         finally:
             rm_quiet(tmp)
@@ -42,22 +44,16 @@ def _remove_if_exists(path: str):
 
 
 def _copy_pg_ext(src_dir: str, dst_dir: str, base_name: str, ext: str, tok: str):
-    from web.atomic_io import same_dir
+    from web.atomic_io import atomic_copy_file, same_dir
     if same_dir(dst_dir, src_dir):
         return
     src = os.path.join(src_dir, f"{base_name}{ext}")
     if not os.path.exists(src):
         return
-    tmp = os.path.join(dst_dir, f"{base_name}{ext}.tmp.{tok}")
     try:
-        os.makedirs(dst_dir, exist_ok=True)
-        with open(src, "rb") as sfp, open(tmp, "wb") as dfp:
-            dfp.write(sfp.read())
-        os.replace(tmp, os.path.join(dst_dir, f"{base_name}{ext}"))
+        atomic_copy_file(src, os.path.join(dst_dir, f"{base_name}{ext}"))
     except OSError as exc:
         print(f"[map_persistence] WARNING: failed to mirror {base_name}{ext}: {exc}")
-    finally:
-        _remove_if_exists(tmp)
 
 
 def copy_posegraph_mirrors(src_dir: str, base_name: str, targets: list):
@@ -117,41 +113,32 @@ def load_dock_calibration(cal_path: str = None) -> dict:
 
 
 def _atomic_write_json(path: str, payload: dict):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(payload, f, indent=2)
-            f.write("\n")
-        os.replace(tmp, path)
-    finally:
-        _remove_if_exists(tmp)
+    from web.atomic_io import atomic_write_text
+    atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+
+
+def _same_cal_file(a: str, b: str) -> bool:
+    from web.atomic_io import same_dir
+    return same_dir(os.path.dirname(a) or ".", os.path.dirname(b) or ".") and os.path.normcase(os.path.basename(a)) == os.path.normcase(os.path.basename(b))
 
 
 def _dock_mirror_needed(cal_path: str) -> bool:
-    from web.atomic_io import same_dir
     from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
     ok_root, _base = ha_mirror_root_available()
     ha_dir = ha_floor_mirror_dir()
-    act_cal = active_paths()["dock_cal_json"]
-    return bool(ok_root and ha_dir) and same_dir(os.path.dirname(cal_path), os.path.dirname(act_cal)) and os.path.normcase(os.path.basename(cal_path)) == os.path.normcase(os.path.basename(act_cal))
+    return bool(ok_root and ha_dir) and _same_cal_file(cal_path, active_paths()["dock_cal_json"])
 
 
 def _mirror_dock_cal_to_ha(cal_path: str):
     if not _dock_mirror_needed(cal_path):
         return
+    from web.atomic_io import atomic_copy_file
     from web.paths import ha_floor_mirror_dir
-    ha_dir = ha_floor_mirror_dir()
-    ha_cal = os.path.join(ha_dir, "dock_calibration.json")
-    tmp_h = f"{ha_cal}.tmp.{os.getpid()}.{threading.get_ident()}"
+    ha_cal = os.path.join(ha_floor_mirror_dir(), "dock_calibration.json")
     try:
-        os.makedirs(ha_dir, exist_ok=True)
-        shutil.copyfile(cal_path, tmp_h)
-        os.replace(tmp_h, ha_cal)
+        atomic_copy_file(cal_path, ha_cal)
     except OSError as exc:
         print(f"[map_persistence] WARNING: failed to mirror dock_calibration.json: {exc}")
-    finally:
-        _remove_if_exists(tmp_h)
 
 
 def _apply_dock_pose_fields(dock_cal: dict, dock_pose, staging_dist_m: float):

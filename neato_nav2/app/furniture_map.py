@@ -342,14 +342,18 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
     return True
 
 
+def _same_file_path(a: str, b: str) -> bool:
+    from web.atomic_io import same_dir
+    return same_dir(os.path.dirname(a) or ".", os.path.dirname(b) or ".") and os.path.basename(a) == os.path.basename(b)
+
+
 def _is_mirror_target_valid(map_pgm: str, ha_dir: str) -> bool:
     from web.atomic_io import same_dir
     from web.paths import active_paths, ha_mirror_root_available
     ok_root, _base = ha_mirror_root_available()
-    if not (ha_dir and ok_root) or same_dir(ha_dir, os.path.dirname(map_pgm)):
+    if not (ha_dir and ok_root) or same_dir(ha_dir, os.path.dirname(map_pgm) or "."):
         return False
-    ap_pgm = active_paths()["map_pgm"]
-    return same_dir(os.path.dirname(map_pgm), os.path.dirname(ap_pgm)) and os.path.basename(map_pgm) == os.path.basename(ap_pgm)
+    return _same_file_path(map_pgm, active_paths()["map_pgm"])
 
 
 def _ha_mirror_matches(map_pgm: str, ha_dir: str) -> bool:

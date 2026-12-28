@@ -167,18 +167,13 @@ def draw_poly_if_valid(draw, poly: list, fill: int, scale_fn) -> None:
 
 
 def atomic_write_gray(path: str, arr: np.ndarray) -> None:
-    import os
-    from PIL import Image
-    tmp_p = f"{path}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(arr, mode="L").save(tmp_p, format="PPM")
-    os.replace(tmp_p, path)
+    from web.atomic_io import atomic_save_pgm
+    atomic_save_pgm(path, arr)
 
 
 def copy_raw_backup_if_missing(map_pgm: str, raw_backup_pgm: str) -> None:
     import os
-    import shutil
+    from web.atomic_io import atomic_copy_file
     if not os.path.exists(raw_backup_pgm) and os.path.exists(map_pgm):
-        tmp_raw = f"{raw_backup_pgm}.tmp.{os.getpid()}.pgm"
-        shutil.copy2(map_pgm, tmp_raw)
-        os.replace(tmp_raw, raw_backup_pgm)
+        atomic_copy_file(map_pgm, raw_backup_pgm)
 

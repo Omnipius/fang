@@ -39,11 +39,8 @@ def write_mirror_hash(maps_dir: str, mirror_dir: str) -> None:
     digest = compute_map_pair_sha256(mirror_dir)
     if not digest:
         return
-    os.makedirs(maps_dir, exist_ok=True)
-    tmp = os.path.join(maps_dir, f".ha_mirror.sha256.tmp.{os.getpid()}.{threading.get_ident()}")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
-        fp.write(f"{digest}\n")
-    os.replace(tmp, os.path.join(maps_dir, ".ha_mirror.sha256"))
+    from web.atomic_io import atomic_write_text
+    atomic_write_text(os.path.join(maps_dir, ".ha_mirror.sha256"), f"{digest}\n")
 
 
 def _read_text_quiet(path: str) -> str:
@@ -137,7 +134,8 @@ def _mirror_parent_ok(base: str) -> bool:
 def _mirror_path_invalid(base: str) -> bool:
     return not base or (os.path.islink(base) and not os.path.exists(base)) or (os.path.exists(base) and not os.path.isdir(base))
 def ha_mirror_root_available() -> tuple:
-    base = get_ha_mirror_dir()
+    raw = get_ha_mirror_dir()
+    base = os.path.normpath(raw) if raw else ""
     if _mirror_path_invalid(base): return False, base
     return (True, base) if os.path.isdir(base) else (_mirror_parent_ok(base), base)
 
@@ -168,12 +166,8 @@ def _utc_now() -> str:
 
 
 def _atomic_write_json(path: str, payload: dict) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
-        json.dump(payload, fp, indent=2)
-        fp.write("\n")
-    os.replace(tmp, path)
+    from web.atomic_io import atomic_write_text
+    atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 def _index_path(data_dir: str = None) -> str:
@@ -483,9 +477,9 @@ def _remove_floor_mirror_dir(fid: str, dd: str, remaining_ids=None) -> None:
 
 
 def _cleanup_deleted_floor_dirs(fid: str, dd: str, rem_ids: set) -> None:
-    from web.paths_cleanup import remove_dir_if_exists
+    from web.paths_cleanup import remove_floor_dir_if_unaliased
     if slugify_floor_id(fid, "") not in _slug_set(rem_ids):
-        remove_dir_if_exists(floor_paths(fid, dd)["floor_dir"])
+        remove_floor_dir_if_unaliased(floor_paths(fid, dd)["floor_dir"], dd, rem_ids, floor_paths)
         _remove_floor_mirror_dir(fid, dd, remaining_ids=rem_ids)
 
 

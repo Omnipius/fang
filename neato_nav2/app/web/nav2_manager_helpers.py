@@ -236,16 +236,10 @@ def load_persisted_pose(path: str, error_state=None) -> tuple:
 def save_persisted_pose(path: str, pose: list) -> None:
     if not (path and is_valid_pose(pose)):
         return
+    from web.atomic_io import atomic_write_text
     with _POSE_WRITE_LOCK:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
         payload = {"pose": [round(float(pose[0]), 4), round(float(pose[1]), 4), round(float(pose[2]), 4)]}
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
-            json.dump(payload, fp)
-            fp.write("\n")
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.replace(tmp, path)
+        atomic_write_text(path, json.dumps(payload) + "\n")
 
 
 def _pose_moved_enough(cur, prev) -> bool:

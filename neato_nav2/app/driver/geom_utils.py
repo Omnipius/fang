@@ -116,9 +116,12 @@ def filter_scan_by_tilt(
 ) -> tuple:
     """Filter individual LIDAR rays outside robot height band [z_min, z_max] under pitch/roll tilt."""
     n = len(ranges)
-    if math.hypot(float(pitch_deg), float(roll_deg)) < float(deadband_deg):
+    p_deg, r_deg = float(pitch_deg), float(roll_deg)
+    if not (math.isfinite(p_deg) and math.isfinite(r_deg)):
+        return [float("inf")] * n, [True] * n, None, n
+    if math.hypot(p_deg, r_deg) < float(deadband_deg):
         return list(ranges), [False] * n, None, 0
-    u_x, u_y = math.sin(math.radians(float(pitch_deg))), math.sin(math.radians(float(roll_deg)))
+    u_x, u_y = math.sin(math.radians(p_deg)), math.sin(math.radians(r_deg))
     z_turret = float(z_lds) + float(lx_off) * u_x + float(ly_off) * u_y
     filtered, dropped, clear_reach, dropped_cnt = [float("inf")] * n, [False] * n, [float("nan")] * n, 0
     for deg in range(n):

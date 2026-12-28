@@ -97,9 +97,20 @@ function clearToastTimer() {
   clearTimeout(toastTimer);
   toastTimer = null;
 }
+function hideToastPopover(box) {
+  if (typeof box.hidePopover === 'function') {
+    try { box.hidePopover(); } catch {}
+  }
+}
+function showToastPopover(box) {
+  if (typeof box.showPopover === 'function') {
+    try { box.showPopover(); } catch {}
+  }
+}
 function hideToastBox(box) {
   if (!box) return;
   if (box.contains?.(document.activeElement)) fallbackFocusEl()?.focus?.();
+  hideToastPopover(box);
   box.hidden = true;
 }
 function scheduleToastHide(box, ms) {
@@ -113,6 +124,7 @@ function showToast(msg, ms = 5000) {
   txt.innerText = msg || '';
   if (!msg) { hideToastBox(box); clearToastTimer(); return; }
   box.hidden = false;
+  showToastPopover(box);
   scheduleToastHide(box, ms);
 }
 function hideToast() {
@@ -738,6 +750,7 @@ function syncRobotActionButtons() {
   setRobotBtnState('btn_robot_edit', robotActionsBusy || !hasActive, robotEditTitle(robotActionsBusy, hasActive));
   const dfSel = document.getElementById('robot_default_floor');
   if (dfSel) dfSel.disabled = !hasActive || robotActionsBusy || defaultFloorInFlight;
+  ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, floorSwitchInFlight));
 }
 function syncFloorSelectLock(flags) {
   const busy = floorSwitchInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn;
@@ -1480,6 +1493,9 @@ async function finishSyncedState(expectedEp, dEp = cleanDispatchEpoch) {
   lastStackMode = st.stack_mode || 'standby';
   applyPolledUiState(m, s, dEp);
 }
+function clearStartupErrIfReady() {
+  if (startupDataReady() && startupLoadError) startupLoadError = '';
+}
 async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   if (ep !== pollEpoch) return;
   const newEp = await syncActiveFloorFromPoll();
@@ -1488,14 +1504,14 @@ async function applySyncedState(ep, dEp = cleanDispatchEpoch) {
   if (newEp === null) await syncZonesVersionFromPoll(expectedEp);
   if (expectedEp !== pollEpoch) return;
   await finishSyncedState(expectedEp, dEp);
-  if (expectedEp === pollEpoch) { pollLoadError = ''; syncApiBanner(); }
+  if (expectedEp === pollEpoch) { clearStartupErrIfReady(); pollLoadError = ''; syncApiBanner(); }
 }
 async function syncStartupLists() {
   if (!startupDataReady()) await ensureStartupLoaded();
   else if (needsRobotsReload()) await loadRobots();
 }
-async function fetchAndApplyState() {
-  await syncStartupLists();
+async function fetchAndApplyState(opts = {}) {
+  if (!opts.skipStartup) await syncStartupLists();
   const ep = pollEpoch, dEp = cleanDispatchEpoch;
   if (!(await fetchMissionState(ep))) return;
   if (startupLoadError) setApiBanner(startupLoadError);
@@ -3552,6 +3568,12 @@ async function loadRobots() {
     return mySeq === robotsLoadSeq ? handleRobotsLoadErr(e) : false;
   }
 }
+function closeOpenRobotModals() {
+  if (calibModalVisible()) closeCalib();
+  if (tuningModalOpen()) closeTuningModal();
+  const rDlg = document.getElementById('robot_modal');
+  if (rDlg?.open) closeRobotModal();
+}
 async function finishSwitchRobotOk(res, robotId) {
   const hasRobots = Array.isArray(res?.robots);
   if (hasRobots) { robotsData = res; robotsLoaded = true; }
@@ -3559,12 +3581,13 @@ async function finishSwitchRobotOk(res, robotId) {
   clearRobotsLoadErr();
   defaultFloorReqSeq++;
   defaultFloorInFlight = false;
+  closeOpenRobotModals();
   tuningModalEpoch++; calibModalEpoch++; robotModalEpoch++;
   pollEpoch++;
   resetFloorUiState();
   resetRobotTelemetryState();
+  if (!hasRobots) await loadRobots();
   renderRobotControls();
-  if (!hasRobots) void loadRobots();
   const ok = (await loadMetaSafe()) && (await loadFloors()) && (await refreshZonesSafe());
   if (!ok) {
     floorReloadDirty = true;
@@ -4346,7 +4369,7 @@ async function runApiRetry() {
   try {
     robotsRetryAfter = 0;
     await ensureStartupLoaded();
-    if (!startupLoadError || floorReloadDirty) await fetchAndApplyState();
+    if (!startupLoadError || floorReloadDirty) await fetchAndApplyState({ skipStartup: true });
   } catch (e) {
     handlePollError(e);
   } finally {

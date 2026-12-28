@@ -81,12 +81,19 @@ def _restore_prev_file(dst: str, prev_bytes) -> None:
     atomic_write_bytes(dst, prev_bytes)
 
 
+def _copy_file_fsync(src: str, dst: str) -> None:
+    from web.atomic_io import _fsync_quiet
+    with open(src, "rb") as sfp, open(dst, "wb") as dfp:
+        shutil.copyfileobj(sfp, dfp)
+        _fsync_quiet(dfp)
+
+
 def _stage_pair_temps(src_pgm: str, src_yaml: str, dst_pgm: str, dst_yaml: str) -> tuple:
     from web.atomic_io import tmp_path_for
     tmp_p, tmp_y = tmp_path_for(dst_pgm), tmp_path_for(dst_yaml)
     try:
-        shutil.copyfile(src_pgm, tmp_p)
-        shutil.copyfile(src_yaml, tmp_y)
+        _copy_file_fsync(src_pgm, tmp_p)
+        _copy_file_fsync(src_yaml, tmp_y)
         return tmp_p, tmp_y
     except OSError:
         remove_file_quiet(tmp_p)
@@ -104,11 +111,13 @@ def _replace_pair_with_rollback(tmp_p: str, tmp_y: str, dst_pgm: str, dst_yaml: 
         raise
 
 
-def _same_map_pair(src_pgm: str, src_yaml: str, dst_pgm: str, dst_yaml: str) -> bool:
+def _same_file_path(src: str, dst: str) -> bool:
     from web.atomic_io import same_dir
-    same_p = same_dir(os.path.dirname(src_pgm), os.path.dirname(dst_pgm)) and os.path.normcase(os.path.basename(src_pgm)) == os.path.normcase(os.path.basename(dst_pgm))
-    same_y = same_dir(os.path.dirname(src_yaml), os.path.dirname(dst_yaml)) and os.path.normcase(os.path.basename(src_yaml)) == os.path.normcase(os.path.basename(dst_yaml))
-    return same_p and same_y
+    return same_dir(os.path.dirname(src) or ".", os.path.dirname(dst) or ".") and os.path.normcase(os.path.basename(src)) == os.path.normcase(os.path.basename(dst))
+
+
+def _same_map_pair(src_pgm: str, src_yaml: str, dst_pgm: str, dst_yaml: str) -> bool:
+    return _same_file_path(src_pgm, dst_pgm) and _same_file_path(src_yaml, dst_yaml)
 
 
 def mirror_map_pair_atomic(src_pgm: str, src_yaml: str, dst_dir: str) -> bool:

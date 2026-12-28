@@ -38,3 +38,11 @@ class TiltLiveEnvGuardTests(unittest.TestCase):
     def test_nan_tilt_fails_closed(self):
         self.assertTrue(scan_unlevel_for_live_env(_level_node(tilt_pitch_deg=float("nan")), 10.0, scan_seq=1))
         self.assertTrue(scan_unlevel_for_live_env(_level_node(_scan_tilt_info_by_seq={9: (float("nan"), 0)}), 10.0, scan_seq=9))
+
+    def test_filter_scan_by_tilt_fails_closed_on_nonfinite(self):
+        from driver.geom_utils import filter_scan_by_tilt
+        for bad in (float("nan"), float("inf")):
+            filtered, dropped, _, cnt = filter_scan_by_tilt([1.0, 2.0], bad, 0.0)
+            self.assertEqual(cnt, 2)
+            self.assertEqual(dropped, [True, True])
+            self.assertEqual(filtered, [float("inf"), float("inf")])

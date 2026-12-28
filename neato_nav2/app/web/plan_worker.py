@@ -75,12 +75,22 @@ def _can_offload_plan(plan_fn, kwargs: dict) -> bool:
     return not _in_process_requested() and plan_fn is _ORIG_PLAN_COVERAGE and not kwargs.get("kin_loader")
 
 
-def _run_in_pool(worker_fn, *args):
+def _submit_pool_future(worker_fn, *args):
     pool = _get_pool()
     if pool is None:
         return None
+    with _POOL_LOCK:
+        try:
+            return pool.submit(worker_fn, *args)
+        except RuntimeError as exc:
+            _LOG.warning("Planning subprocess submit failed during shutdown, falling back in-process: %s", exc)
+            return None
+
+
+def _run_in_pool(worker_fn, *args):
     try:
-        return pool.submit(worker_fn, *args).result()
+        fut = _submit_pool_future(worker_fn, *args)
+        return None if fut is None else fut.result()
     except _IPC_ERRORS as exc:
         _LOG.warning("Planning subprocess IPC error, falling back in-process: %s", exc)
         if isinstance(exc, BrokenProcessPool):

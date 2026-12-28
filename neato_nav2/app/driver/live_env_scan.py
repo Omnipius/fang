@@ -35,15 +35,12 @@ class LiveEnvScanMixin:
         out_arr = rec_arr_or_base(getattr(self, "_env_reconciled_arr", None), smap)
         out_arr[self._env_added_mask], out_arr[self._env_cleared_mask] = 0, 255
         clear_leg_mask_on(out_arr, getattr(self, "_env_leg_cleared_mask", None), self._env_added_mask)
-        tmp_pgm, yaml_p = f"{pgm_p}.tmp.{os.getpid()}.pgm", self._env_yaml_path()
-        Image.fromarray(out_arr, mode="L").save(tmp_pgm, format="PPM")
-        os.replace(tmp_pgm, pgm_p)
+        from web.atomic_io import atomic_write_text
+        yaml_p = self._env_yaml_path()
+        _atomic_save_pgm(pgm_p, out_arr)
         res, ox, oy = float(smap.get("res", 0.05)), float(smap.get("ox", 0.0)), float(smap.get("oy", 0.0))
         yaml_txt = f"image: {os.path.basename(pgm_p)}\nresolution: {res:.6f}\norigin: [{ox:.6f}, {oy:.6f}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
-        tmp_yml = f"{yaml_p}.tmp.{os.getpid()}.yaml"
-        with open(tmp_yml, "w", encoding="utf-8") as yf:
-            yf.write(yaml_txt)
-        os.replace(tmp_yml, yaml_p)
+        atomic_write_text(yaml_p, yaml_txt)
         self._live_plan_map_cache, self._live_plan_map_ver = None, -1
 
     def _record_close_hits(self, hr: np.ndarray, hc: np.ndarray, inb_h: np.ndarray, rs, free: np.ndarray, h: int, w: int):
@@ -141,6 +138,7 @@ class LiveEnvScanMixin:
         ic_hit = self._env_interior_clearable[fri_u, fci_u]
         if np.any(ic_hit):
             self._env_log_odds[fri_u[ic_hit], fci_u[ic_hit]] -= 0.45
+            decay_static_hits_on_clear(getattr(self, "_env_static_hit_counts", None), self._env_log_odds, self._env_interior_clearable, fri_u[ic_hit], fci_u[ic_hit], h, w)
 
     def _apply_scan_primary_rays(self, tx_s: float, ty_s: float, rs: np.ndarray, cs: np.ndarray, ss: np.ndarray, step_m: float, ox: float, oy: float, inv_res: float, h: int, w: int):
         rs_vc = np.maximum(0.22, rs - 0.12)

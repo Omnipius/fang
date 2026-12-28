@@ -95,7 +95,7 @@ def _tilt_motion_hit(cum_dpos: float, cum_dyaw: float, abs_vth: float) -> bool:
 
 
 def _sustained_tilt_hit(n_win: int, span_s: float, cum_dpos: float, cum_dyaw: float, tilt_deg: float, abs_vth: float, converging: bool, tilt_thresh_deg: float = 3.5) -> bool:
-    if tilt_deg < tilt_thresh_deg or converging:
+    if not math.isfinite(tilt_deg) or tilt_deg < tilt_thresh_deg or converging:
         return False
     return _sustained_window_ready(n_win, span_s, 2, 0.30) and _tilt_motion_hit(cum_dpos, cum_dyaw, abs_vth)
 
@@ -172,8 +172,14 @@ def _eval_tier1_hazard(res: dict, window: list, now_c: float, vth: float, tilt_d
     return (True, reason, []) if reason else (False, "", win)
 
 
+def _finite_vels(vx: float, vth: float) -> bool:
+    return math.isfinite(vx) and math.isfinite(vth)
+
+
 def eval_terrain_hazard(res: dict, window: list, now_c: float, vx: float, vth: float, tilt_deg: float, tilt_thresh_deg: float = 3.5) -> tuple:
     """Detect sustained multi-scan odom-vs-LIDAR mismatch, wild disagreement, or tilt climb during motion."""
+    if not _finite_vels(vx, vth):
+        return False, "", prune_slip_window(window, now_c)
     if _tier2_wild_sample(res, vx, vth):
         return _eval_tier2_wild_hazard(res, window, now_c, tilt_deg)
     if _unaccepted_wild_sample(res, vx, vth):
@@ -435,14 +441,25 @@ def _check_direct_tilt_locked(node, now_c: float) -> bool:
     return tripped
 
 
+_TILT_LOCK_INIT = None
+
+
+def _get_tilt_lock(node):
+    import threading
+    global _TILT_LOCK_INIT
+    if _TILT_LOCK_INIT is None:
+        _TILT_LOCK_INIT = threading.Lock()
+    with _TILT_LOCK_INIT:
+        mu = getattr(node, "_tilt_hazard_lock", None)
+        if mu is None:
+            mu = threading.Lock()
+            node._tilt_hazard_lock = mu
+        return mu
+
+
 def check_direct_tilt_hazard(node, now_c: float) -> bool:
     """Trip terrain hazard directly on sustained extreme IMU tilt regardless of valid LIDAR rays."""
-    import threading
-    mu = getattr(node, "_tilt_hazard_lock", None)
-    if mu is None:
-        mu = threading.Lock()
-        node._tilt_hazard_lock = mu
-    with mu:
+    with _get_tilt_lock(node):
         return _check_direct_tilt_locked(node, now_c)
 
 

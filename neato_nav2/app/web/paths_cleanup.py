@@ -12,7 +12,7 @@ def remove_dir_if_exists(path: str) -> None:
             os.unlink(path)
         except OSError:
             pass
-    elif os.path.isdir(path):
+    elif os.path.isdir(path) and not os.path.ismount(path):
         shutil.rmtree(path, ignore_errors=True)
 
 
@@ -48,9 +48,14 @@ def require_valid_floors_index(index_path: str, read_fn, valid_fn) -> dict:
 
 def _aliases_any_remaining(target: str, dd: str, remaining_ids, floor_paths_fn) -> bool:
     from web.atomic_io import same_dir
-    if same_dir(target, os.path.join(dd, "maps")):
+    if same_dir(target, dd) or same_dir(target, os.path.join(dd, "maps")):
         return True
     return any(same_dir(target, floor_paths_fn(rid, dd)[k]) for rid in remaining_ids for k in ("maps_dir", "floor_dir"))
+
+
+def remove_floor_dir_if_unaliased(floor_dir: str, dd: str, remaining_ids, floor_paths_fn) -> None:
+    if not _aliases_any_remaining(floor_dir, dd, list(remaining_ids or ()), floor_paths_fn):
+        remove_dir_if_exists(floor_dir)
 
 
 def _clear_default_if_unaliased(base: str, dd: str, remaining_ids, slug_set_fn, floor_paths_fn, sync_files, opt_prune) -> None:

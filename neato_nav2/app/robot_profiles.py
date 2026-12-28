@@ -105,12 +105,8 @@ def _unique_id(base: str, taken: set) -> str:
 
 
 def _atomic_write(path: str, payload: dict) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
-        json.dump(payload, fp, indent=2)
-        fp.write("\n")
-    os.replace(tmp, path)
+    from web.atomic_io import atomic_write_text
+    atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 def _normalize_model_id(model: str) -> str:
