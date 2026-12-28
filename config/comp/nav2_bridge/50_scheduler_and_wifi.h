@@ -854,10 +854,20 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   }
   if (auto_mode && client_fd >= 0) {
     process_lds_tap(uart);
-    run_auto_scheduler(uart);
+    if (tcp_tx_failed) {
+      tcp_tx_failed = false;
+      close_client(uart);
+    } else {
+      run_auto_scheduler(uart);
+    }
   } else if (passive_mode && client_fd >= 0) {
     process_lds_tap(uart);
-    run_passive_scheduler(uart);
+    if (tcp_tx_failed) {
+      tcp_tx_failed = false;
+      close_client(uart);
+    } else {
+      run_passive_scheduler(uart);
+    }
   }
 
   flush_tx(uart);

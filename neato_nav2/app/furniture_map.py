@@ -327,12 +327,8 @@ def _rm_tmp_quiet(path: str) -> None:
 
 
 def _atomic_save_pgm(path: str, arr: np.ndarray):
-    tmp = f"{path}.tmp.{os.getpid()}.pgm"
-    try:
-        Image.fromarray(arr, mode="L").save(tmp, format="PPM")
-        os.replace(tmp, path)
-    finally:
-        _rm_tmp_quiet(tmp)
+    from web.atomic_io import atomic_save_pgm
+    atomic_save_pgm(path, arr)
 
 
 def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
@@ -347,11 +343,13 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
 
 
 def _is_mirror_target_valid(map_pgm: str, ha_dir: str) -> bool:
+    from web.atomic_io import same_dir
     from web.paths import active_paths, ha_mirror_root_available
     ok_root, _base = ha_mirror_root_available()
-    if not (ha_dir and ok_root) or os.path.abspath(ha_dir) == os.path.abspath(os.path.dirname(map_pgm)):
+    if not (ha_dir and ok_root) or same_dir(ha_dir, os.path.dirname(map_pgm)):
         return False
-    return os.path.abspath(map_pgm) == os.path.abspath(active_paths()["map_pgm"])
+    ap_pgm = active_paths()["map_pgm"]
+    return same_dir(os.path.dirname(map_pgm), os.path.dirname(ap_pgm)) and os.path.basename(map_pgm) == os.path.basename(ap_pgm)
 
 
 def _ha_mirror_matches(map_pgm: str, ha_dir: str) -> bool:

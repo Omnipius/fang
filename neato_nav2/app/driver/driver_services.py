@@ -319,9 +319,9 @@ class DriverServicesMixin:
         return res
 
     def srv_disengage(self, req, res):
-        if maybe_backend_trigger(self, "disengage", res):
-            return res
-        self.cancel_active_goal()
+        if maybe_backend_trigger(self, "disengage", res): return res
+        from driver.mapping_lifecycle_helpers import stop_active_background_tasks
+        self.cancel_active_goal(); stop_active_background_tasks(self)
         with self.ctrl_lock:
             self.engaged = False
             self.busy_maneuver = None
@@ -351,7 +351,9 @@ class DriverServicesMixin:
         from driver.mapping_lifecycle_helpers import stop_active_background_tasks
         self.cancel_active_goal(); stop_active_background_tasks(self)
         self.busy_maneuver = None
-        if self.sock: self._send_line("#STOP")
+        if self.sock:
+            self._send_line("#STOP")
+            if getattr(self, "passive_mapping", False): self._send_line("Clean Stop")
         self.vacuum_on = self.brush_on = self.side_brush_on = False
         res.success, res.message = True, "Stopped motors, vacuum, and brush"
         return res

@@ -151,3 +151,29 @@ def reloc_jump_rejected(res: dict, force_global: bool) -> bool:
     if force_global or int(res.get("tier", 1)) < 2 or _reloc_small_jump(res):
         return False
     return not _reloc_proof_ok(res)
+
+
+def _node_calibrated_tilt_deg(node) -> float:
+    kin = getattr(node, "kinematics", None) or {}
+    pitch = float(getattr(node, "tilt_pitch_deg", 0.0)) - float(kin.get("imu_pitch_zero_deg", 0.0))
+    roll = float(getattr(node, "tilt_roll_deg", 0.0)) - float(kin.get("imu_roll_zero_deg", 0.0))
+    return math.hypot(pitch, roll)
+
+
+def _scan_tilt_info_unlevel(node, scan_seq, max_tilt_deg: float) -> bool:
+    if scan_seq is None:
+        return False
+    info = (getattr(node, "_scan_tilt_info_by_seq", None) or {}).get(int(scan_seq))
+    return info is not None and (float(info[0]) >= max_tilt_deg or int(info[1]) > 0)
+
+
+def _tilt_cooldown_active(node, now_c: float, cooldown_s: float) -> bool:
+    last_ts = float(getattr(node, "_last_tilt_ts", 0.0) or 0.0)
+    return last_ts > 0.0 and (now_c - last_ts) < cooldown_s
+
+
+def scan_unlevel_for_live_env(node, now_c: float, scan_seq=None, max_tilt_deg: float = 0.65, cooldown_s: float = 1.2) -> bool:
+    """True when robot is tilted, scan dropped tilt rays, or within post-tilt settle cooldown."""
+    if _node_calibrated_tilt_deg(node) >= max_tilt_deg:
+        return True
+    return _tilt_cooldown_active(node, now_c, cooldown_s) or _scan_tilt_info_unlevel(node, scan_seq, max_tilt_deg)

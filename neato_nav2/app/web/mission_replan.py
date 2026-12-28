@@ -17,7 +17,7 @@ from web.mission_phase_helpers import pick_splice_start_idx
 from web.mission_replan_helpers import (
     append_chain_via_pt, append_wps_segs, diff_hit_at_wp, drive_xy_points,
     edge_retry_status_ok, filter_plan_zone_segs, finalize_splice_tail,
-    get_diff_cache, live_diff_raw, nearest_drive_idx, reengage_target_and_via,
+    get_diff_cache, live_diff_raw, nearest_drive_idx, preserve_stripes_on_collapse, reengage_target_and_via,
     splice_zone_segs, stamp_cluster_if_new, store_diff_cache,
     sync_preview_zone_entry, tail_dist_ok, tail_frac_too_large,
     zone_segs_for_merge, zone_wp_total,
@@ -200,7 +200,10 @@ class MissionReplanMixin:
         new_zp = self._replan_single_zone(zid, c_xy)
         if not new_zp:
             return None, None, cur_env_ver
-        new_floops, new_stripes = self._collect_replan_floops(new_zp, tracker, c_xy, cleaned_thresh=0.70), (new_zp.get("stripe_waypoints") or [])
+        new_floops = self._collect_replan_floops(new_zp, tracker, c_xy, cleaned_thresh=0.70)
+        new_stripes, kept_old = preserve_stripes_on_collapse(zone_plans[z_idx].get("stripe_waypoints") or [], new_zp.get("stripe_waypoints") or [], blocked_fn=lambda w: self._waypoint_blocked_by_live_env(w, clearance_m=0.10))
+        if kept_old:
+            self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Preserved existing sweeps after mid-furniture replan collapse for {zname}")
         self._apply_replan_segments(new_zp, zid, cur_env_ver, new_floops, new_stripes, zone_plans, z_idx, step_done)
         self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Mid-furniture greedy replan for {zname} (env_v={cur_env_ver}, prev_v={planned_env_ver}, floops={len(new_floops)}, stripes={len(new_stripes)})")
         return new_floops, new_stripes, cur_env_ver
@@ -231,8 +234,9 @@ class MissionReplanMixin:
         return active_plan_kwargs(lane_override=getattr(self, "_active_lane_spacing_m", None))
 
     def _build_single_zone_plan(self, target: list, all_z: list, zid: str, cur_xy: tuple):
+        from web.plan_worker import run_plan_coverage
         ap = _ap()
-        plan = plan_coverage(target, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=ap["map_display_pgm"], live_env_pgm=ap["live_env_pgm"], all_zones=all_z, **self._replan_kwargs())
+        plan = run_plan_coverage(plan_coverage, target, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], start_xy=(float(cur_xy[0]), float(cur_xy[1])), display_pgm=ap["map_display_pgm"], live_env_pgm=ap["live_env_pgm"], all_zones=all_z, **self._replan_kwargs())
         zps = plan.get("zone_plans") or []
         if not zps:
             return None

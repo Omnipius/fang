@@ -19,18 +19,17 @@ from map_layers import (
 
 
 def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
+    from web.atomic_io import atomic_write_text, rm_quiet, tmp_path_for
     os.makedirs(d, exist_ok=True)
-    pid = os.getpid()
     for name, im in (("map.raw.pgm", raw_img), ("map.pgm", img), ("map_display.pgm", disp_img)):
         p = os.path.join(d, name)
-        tmp = f"{p}.tmp.{pid}.pgm"
-        im.save(tmp, format="PPM")
-        os.replace(tmp, p)
-    yml_p = os.path.join(d, "map.yaml")
-    tmp_y = f"{yml_p}.tmp.{pid}"
-    with open(tmp_y, "w", encoding="utf-8", newline="\n") as f:
-        f.write(yaml_text)
-    os.replace(tmp_y, yml_p)
+        tmp = tmp_path_for(p, ".pgm")
+        try:
+            im.save(tmp, format="PPM")
+            os.replace(tmp, p)
+        finally:
+            rm_quiet(tmp)
+    atomic_write_text(os.path.join(d, "map.yaml"), yaml_text)
 
 
 def _remove_if_exists(path: str):
@@ -78,17 +77,16 @@ def build_raw_map_from_msg(msg) -> tuple:
 
 
 def write_checkpoint_dir(d: str, raw_img, yaml_text: str):
+    from web.atomic_io import atomic_write_text, rm_quiet, tmp_path_for
     os.makedirs(d, exist_ok=True)
-    tok = f"{os.getpid()}.{threading.get_ident()}"
     p = os.path.join(d, "map_checkpoint.raw.pgm")
-    tmp_p = f"{p}.tmp.{tok}.pgm"
-    raw_img.save(tmp_p, format="PPM")
-    os.replace(tmp_p, p)
-    y = os.path.join(d, "map_checkpoint.yaml")
-    tmp_y = f"{y}.tmp.{tok}"
-    with open(tmp_y, "w", encoding="utf-8", newline="\n") as f:
-        f.write(yaml_text)
-    os.replace(tmp_y, y)
+    tmp_p = tmp_path_for(p, ".pgm")
+    try:
+        raw_img.save(tmp_p, format="PPM")
+        os.replace(tmp_p, p)
+    finally:
+        rm_quiet(tmp_p)
+    atomic_write_text(os.path.join(d, "map_checkpoint.yaml"), yaml_text)
 
 
 def remove_stale_posegraphs(targets: list):

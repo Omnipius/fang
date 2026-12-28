@@ -74,13 +74,13 @@ def _apply_float_field(meta: dict, key: str, raw_val: str) -> None:
     meta[key] = val
 
 
-def _parse_negate_num(clean: str, raw_val: str) -> int:
+def _negate_from_float(clean: str) -> int:
     fv = float(clean)
-    if not math.isfinite(fv) or not fv.is_integer() or abs(fv) > 1.0:
-        raise ValueError(f"Invalid negate value: {raw_val!r}")
-    iv = int(fv)
-    if iv not in (0, 1):
-        raise ValueError(f"Invalid negate value: {raw_val!r}")
+    return int(fv) if (math.isfinite(fv) and fv.is_integer() and abs(fv) <= 1.0) else -1
+def _parse_negate_num(clean: str, raw_val: str) -> int:
+    try: iv = int(clean, 0)
+    except ValueError: iv = _negate_from_float(clean)
+    if iv not in (0, 1): raise ValueError(f"Invalid negate value: {raw_val!r}")
     return iv
 
 
@@ -347,6 +347,7 @@ def _rotate_trinary_grid(tri: np.ndarray, meta: dict) -> tuple:
 
 
 def _write_canonical_yaml(yaml_path: str, img_name: str, meta: dict, ox: float, oy: float) -> None:
+    from web.atomic_io import atomic_write_text
     res = float(meta.get("resolution", 0.05))
     yaml_txt = (
         f"image: {_format_yaml_image(img_name)}\nmode: {_map_mode(meta)}\nresolution: {res}\n"
@@ -354,19 +355,20 @@ def _write_canonical_yaml(yaml_path: str, img_name: str, meta: dict, ox: float, 
         f"occupied_thresh: {float(meta.get('occupied_thresh', 0.65))}\n"
         f"free_thresh: {float(meta.get('free_thresh', 0.196))}\n"
     )
-    tmp_y = f"{yaml_path}.tmp.{os.getpid()}"
-    with open(tmp_y, "w", encoding="utf-8", newline="\n") as fp:
-        fp.write(yaml_txt)
-    os.replace(tmp_y, yaml_path)
+    atomic_write_text(yaml_path, yaml_txt)
 
 
 def _write_canonical_map(pgm_path: str, yaml_path: str, tri: np.ndarray, meta: dict, ox: float, oy: float) -> None:
-    from PIL import Image
-    tmp_p = f"{pgm_path}.tmp.{os.getpid()}.pgm"
-    Image.fromarray(tri, mode="L").save(tmp_p, format="PPM")
-    os.replace(tmp_p, pgm_path)
+    from web.atomic_io import atomic_save_pgm, atomic_write_bytes
+    with open(pgm_path, "rb") as orig_fp:
+        orig_bytes = orig_fp.read()
+    atomic_save_pgm(pgm_path, tri)
     canon_meta = {**meta, "mode": "trinary", "negate": 0, "occupied_thresh": 0.65, "free_thresh": 0.196}
-    _write_canonical_yaml(yaml_path, os.path.basename(pgm_path), canon_meta, ox, oy)
+    try:
+        _write_canonical_yaml(yaml_path, os.path.basename(pgm_path), canon_meta, ox, oy)
+    except Exception:
+        atomic_write_bytes(pgm_path, orig_bytes)
+        raise
 
 
 def _map_files_exist(pgm_path: str, yaml_path: str) -> bool:
@@ -408,6 +410,7 @@ def _write_empty_outlines_local(maps_dir: str) -> None:
 
 
 def _refresh_normalized_companions(pgm_path: str, rotated: bool = False) -> None:
+    from web.atomic_io import atomic_copy_file
     d = os.path.dirname(pgm_path) or "."
     extra = ("sensor_features.json", "last_pose.json") if rotated else ()
     for name in (*_STALE_NORM_COMPANIONS, *extra):
@@ -415,8 +418,7 @@ def _refresh_normalized_companions(pgm_path: str, rotated: bool = False) -> None
     _write_empty_outlines_local(d)
     raw_p = os.path.join(d, "map.raw.pgm")
     if os.path.isfile(raw_p):
-        import shutil
-        shutil.copy2(pgm_path, raw_p)
+        atomic_copy_file(pgm_path, raw_p)
 
 
 def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: str, rotated: bool = False) -> None:
@@ -428,12 +430,14 @@ def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: st
     _copy_raw_backup_to_mirror(maps_dir, mir, pgm_path); write_mirror_hash(maps_dir, mir)
 
 
+def _usable_mirror_dir(mir: str, maps_dir: str) -> str:
+    from web.atomic_io import same_dir
+    return mir if (mir and os.path.isdir(mir) and not same_dir(mir, maps_dir)) else ""
 def _active_mirror_dir_for(maps_dir: str) -> str:
+    from web.atomic_io import same_dir
     from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
-    if maps_dir != os.path.abspath(active_paths()["maps_dir"]) or not ha_mirror_root_available()[0]:
-        return ""
-    mir = ha_floor_mirror_dir()
-    return mir if (mir and os.path.isdir(mir)) else ""
+    if not same_dir(maps_dir, active_paths()["maps_dir"]) or not ha_mirror_root_available()[0]: return ""
+    return _usable_mirror_dir(ha_floor_mirror_dir(), maps_dir)
 
 
 def _sync_normalized_to_mirror(pgm_path: str, yaml_path: str, rotated: bool = False) -> None:
@@ -448,10 +452,8 @@ def _sync_normalized_to_mirror(pgm_path: str, yaml_path: str, rotated: bool = Fa
 
 
 def _write_yaml_lines(yaml_path: str, lines: list) -> None:
-    tmp_y = f"{yaml_path}.tmp.{os.getpid()}"
-    with open(tmp_y, "w", encoding="utf-8", newline="\n") as fp:
-        fp.write("\n".join(lines) + "\n")
-    os.replace(tmp_y, yaml_path)
+    from web.atomic_io import atomic_write_text
+    atomic_write_text(yaml_path, "\n".join(lines) + "\n")
 
 
 def _sync_flow_yaml_image(yaml_path: str, img_name: str, flow_items, meta) -> bool:

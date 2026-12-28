@@ -299,6 +299,8 @@ class MissionPhasesMixin:
         new_ring = self._build_spliced_ring(ring, ei, new_zp, _recent_corner_xys(ring, ei, lookback=5), c_xy, ring_end_xy, max_extra_wps, max_ring_len)
         if new_ring is None: return None, None
         new_zp["_planned_env_ver"] = int(cur_env if cur_env is not None else rs["zone_plans"][z_idx].get("_planned_env_ver", rs.get("planned_env_ver", 0)))
+        from web.mission_replan_helpers import restore_collapsed_zp_stripes
+        restore_collapsed_zp_stripes(self, new_zp, rs["zone_plans"][z_idx], zid)
         self._update_zone_preview_and_total(rs["zone_plans"], z_idx, new_zp, ring_override=new_ring)
         with self.lock:
             rs["total_steps"] = self.wp_total = self._recompute_total_steps(rs["step_done"], rs["zone_plans"], z_idx, rem_edge=(len(new_ring) - ei), floops=new_zp.get("furniture_edge_waypoints"), stripes=new_zp.get("stripe_waypoints"))

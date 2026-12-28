@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Unit tests for non-finite velocity safety, wrap_angle NaN guard, and calibration interlocks."""
+
+import math
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock
+
+from driver.auto_calibrator import AutoCalibrator
+from driver.geom_utils import wrap_angle
+from driver.mapping_lifecycle_helpers import auto_cal_start_conflict
+from driver.robot_backend import FangEsp32Backend, StandardRos2Backend
+
+
+class HardwareSafetyGuardsTests(unittest.TestCase):
+    def test_wrap_angle_handles_non_finite(self):
+        self.assertEqual(wrap_angle(float("nan")), 0.0)
+        self.assertEqual(wrap_angle(float("inf")), 0.0)
+        self.assertLess(abs(abs(wrap_angle(3.0 * math.pi)) - math.pi), 1e-6)
+
+    def test_backends_zero_non_finite_velocity(self):
+        drv = SimpleNamespace(engaged=True, auto_mode=True, sock=object(), _send_line=MagicMock(return_value=True), max_linear_vel=0.22, max_angular_vel=0.75)
+        self.assertTrue(FangEsp32Backend(drv).send_velocity(float("nan"), 0.5))
+        drv._send_line.assert_called_with("#VEL 0.000 0.000")
+        ros_drv = SimpleNamespace(engaged=True, auto_mode=True, _send_line=MagicMock(return_value=True), max_linear_vel=0.22, max_angular_vel=0.75, pub_cmd_vel=MagicMock())
+        ros = StandardRos2Backend(ros_drv)
+        ros._publish_twist = MagicMock(return_value=True)
+        ros.is_connected = lambda: True
+        self.assertTrue(ros.send_velocity(0.1, float("inf")))
+        ros._publish_twist.assert_called_with(0.0, 0.0)
+
+    def test_auto_cal_conflict_and_touch_rejection(self):
+        self.assertIn("frontier", auto_cal_start_conflict(SimpleNamespace(_frontier_explorer=SimpleNamespace(active=True), busy_maneuver=None)).lower())
+        self.assertIn("busy", auto_cal_start_conflict(SimpleNamespace(_frontier_explorer=None, busy_maneuver="dock_backup")).lower())
+        self.assertEqual(auto_cal_start_conflict(SimpleNamespace(_frontier_explorer=None, busy_maneuver=None)), "")
+        cal = AutoCalibrator()
+        drv = SimpleNamespace(_wait_fresh_scan=MagicMock(side_effect=AssertionError("must not measure touch")))
+        cal._measure_rear_wall_if_touched(drv, {"status": "touch"}, {})
+        self.assertFalse(cal.start(SimpleNamespace(busy_maneuver="dock_backup")))

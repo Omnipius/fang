@@ -93,21 +93,21 @@ def write_mirror_hash_lazy(maps_dir: str, mirror_dir: str) -> None:
 
 
 def _copy_file_to_mirror(path: str, maps_dir: str, mirror_dir: str, update_hash: bool) -> None:
+    from web.atomic_io import atomic_copy_file
     dst = os.path.join(mirror_dir, os.path.basename(path))
-    tmp = f"{dst}.tmp.{os.getpid()}"
     try:
-        shutil.copy2(path, tmp)
-        os.replace(tmp, dst)
+        atomic_copy_file(path, dst)
         _maybe_write_mirror_hash(maps_dir, mirror_dir, path, update_hash)
     except OSError:
-        remove_if_exists(tmp)
+        pass
 
 
 def _mirror_to_ha(path: str, maps_dir: str, update_hash: bool = True):
+    from web.atomic_io import same_dir
     from web.paths import active_paths, ha_floor_mirror_dir
     ap = active_paths()
     mirror_dir = ha_floor_mirror_dir()
-    if os.path.abspath(maps_dir) == os.path.abspath(ap["maps_dir"]) and os.path.exists(path) and _ensure_mirror_subdir(mirror_dir):
+    if same_dir(maps_dir, ap["maps_dir"]) and not same_dir(maps_dir, mirror_dir) and os.path.exists(path) and _ensure_mirror_subdir(mirror_dir):
         _copy_file_to_mirror(path, maps_dir, mirror_dir, update_hash)
 
 
@@ -340,9 +340,13 @@ def _save_aux_layers(aux_path: str, aux_layers: dict, shape: tuple) -> bool:
     if not payload:
         clear_aux_layers(os.path.dirname(aux_path))
         return False
-    tmp = f"{aux_path}.tmp.{os.getpid()}.npz"
-    np.savez_compressed(tmp, **payload)
-    os.replace(tmp, aux_path)
+    from web.atomic_io import rm_quiet, tmp_path_for
+    tmp = tmp_path_for(aux_path, ".npz")
+    try:
+        np.savez_compressed(tmp, **payload)
+        os.replace(tmp, aux_path)
+    finally:
+        rm_quiet(tmp)
     return True
 
 

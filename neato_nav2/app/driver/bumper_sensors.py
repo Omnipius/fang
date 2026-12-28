@@ -430,6 +430,8 @@ class BumperSensorsMixin:
             self.rotate_done_ev.clear()
             self._send_line(f"#ROTATE_REL {rel:.4f}")
             self.rotate_done_ev.wait(timeout=5.0)
+        if self.wheel_drops:
+            return False
         self._drive_escape_move(f"#MOVE {move_mm} {move_spd}", 5.5, 2.5)
         return True
 

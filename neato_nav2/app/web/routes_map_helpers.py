@@ -232,7 +232,8 @@ def _copy_restored_companions(maps_dir: str, hd: str, include_raw: bool, layer_f
 
 
 def _mirror_target_ready(maps_dir: str, hd: str) -> bool:
-    return bool(hd) and os.path.abspath(maps_dir) != os.path.abspath(hd) and ensure_mirror_target_dir(hd)
+    from web.atomic_io import same_dir
+    return bool(hd) and not same_dir(maps_dir, hd) and ensure_mirror_target_dir(hd)
 
 
 def safe_mirror_restored_layers(maps_dir: str, hd: str, include_raw: bool, layer_files: tuple, copy_fn) -> None:

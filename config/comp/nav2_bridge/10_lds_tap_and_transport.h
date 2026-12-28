@@ -88,9 +88,10 @@ inline void init_lds_tap_uart() {
 }
 
 inline float wrap_angle(float a) {
-  while (a > 3.14159265f) a -= 6.28318530f;
-  while (a < -3.14159265f) a += 6.28318530f;
-  return a;
+  if (!std::isfinite(a)) return 0.0f;
+  float r = std::fmod(a + 3.14159265f, 6.28318530f);
+  if (r < 0.0f) r += 6.28318530f;
+  return r - 3.14159265f;
 }
 
 inline float clampf(float v, float lo, float hi) {
@@ -106,9 +107,10 @@ inline float lds_ring_max_m() {
 inline float wrap_quarter_pi(float a) {
   static constexpr float HALF_PI_F = 1.57079633f;
   static constexpr float QTR_PI_F = 0.78539816f;
-  while (a > QTR_PI_F) a -= HALF_PI_F;
-  while (a < -QTR_PI_F) a += HALF_PI_F;
-  return a;
+  if (!std::isfinite(a)) return 0.0f;
+  float r = std::fmod(a + QTR_PI_F, HALF_PI_F);
+  if (r < 0.0f) r += HALF_PI_F;
+  return r - QTR_PI_F;
 }
 
 inline bool estimate_lds_wall_axis_rad(
@@ -663,6 +665,11 @@ inline bool tcp_tx_failed = false;
 inline void close_client(esphome::uart::UARTComponent *uart);
 
 inline void flush_tx(esphome::uart::UARTComponent *uart = nullptr) {
+  if (uart && tcp_tx_failed) {
+    tcp_tx_failed = false;
+    close_client(uart);
+    return;
+  }
   if (client_fd < 0 || tx_tcp_buf.empty()) return;
   while (!tx_tcp_buf.empty()) {
     int n = ::send(client_fd, tx_tcp_buf.data(), tx_tcp_buf.size(), MSG_DONTWAIT);

@@ -305,11 +305,15 @@ class EspTransportMixin:
             self._send_line("#ROAM_CHECK")
             self.get_logger().info(f"[WIFI_HINT] Telemetry silent for {now - last_t:.1f}s -> sent #ROAM_CHECK")
 
+    def _keepalive_send_if_ready(self):
+        if self.engaged and self.auto_mode and self.sock:
+            self._send_line("#KEEPALIVE")
+
     def _keepalive_tick(self):
         try:
-            if self.engaged and self.auto_mode and self.sock:
-                self._send_line("#KEEPALIVE")
-            self._maybe_keepalive_roam_hint()
+            if not self.rx_stop_ev.is_set():
+                self._keepalive_send_if_ready()
+                self._maybe_keepalive_roam_hint()
         except Exception:
             pass
 

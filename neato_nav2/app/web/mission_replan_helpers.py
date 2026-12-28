@@ -148,3 +148,63 @@ def store_diff_cache(cache: dict, lock, key: tuple, diff) -> None:
 def get_diff_cache(cache: dict, lock, key: tuple):
     with lock:
         return (True, cache[key]) if key in cache else (False, None)
+
+
+def _drive_wps(wps: list) -> list:
+    return [w for w in (wps or ()) if w.get("action", "drive") == "drive"]
+
+
+def _count_unblocked_drive(wps: list, blocked_fn) -> int:
+    if blocked_fn is None:
+        return len(wps)
+    return sum(1 for w in wps if not blocked_fn(w))
+
+
+def _is_stripe_seg(s) -> bool:
+    return len(s) >= 3 and s[2] in ("stripe", "transit_stripe")
+
+
+def _old_stripes_of(old_zp) -> list:
+    return list(old_zp.get("stripe_waypoints") or []) if isinstance(old_zp, dict) else []
+
+
+def _restore_zp_stripe_segs(new_zp: dict, old_zp: dict) -> None:
+    old_st_segs = list(filter(_is_stripe_seg, old_zp.get("_segments") or ()))
+    if old_st_segs:
+        base_segs = list(filter(lambda s: not _is_stripe_seg(s), new_zp.get("_segments") or ()))
+        new_zp["_segments"] = base_segs + old_st_segs
+
+
+def preserve_stripes_on_collapse(
+    old_stripes: list, new_stripes: list, blocked_fn=None, min_old: int = 8, min_keep_ratio: float = 0.45,
+) -> tuple:
+    """Keep existing stripes when a replan collapses them while most original drives are unblocked."""
+    old_l, new_l = list(old_stripes), list(new_stripes)
+    if len(old_l) < min_old or len(new_l) >= int(len(old_l) * min_keep_ratio):
+        return new_l, False
+    unblocked_old = _count_unblocked_drive(_drive_wps(old_l), blocked_fn)
+    if unblocked_old >= max(min_old, int(len(_drive_wps(new_l)) * 1.8)):
+        return old_l, True
+    return new_l, False
+
+
+def restore_collapsed_zp_stripes(runner, new_zp: dict, old_zp: dict, zname: str) -> None:
+    """Preserve prior room stripes and preview segments if a mid-edge replan collapses sweeps."""
+    old_st, new_st = _old_stripes_of(old_zp), list(new_zp.get("stripe_waypoints") or [])
+    kept, collapsed = preserve_stripes_on_collapse(old_st, new_st, blocked_fn=runner._edge_waypoints_blocked_by_live_env_single)
+    if not collapsed:
+        return
+    new_zp["stripe_waypoints"] = list(kept)
+    _restore_zp_stripe_segs(new_zp, old_zp)
+    runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Preserved existing sweeps after mid-edge replan collapse for {zname} ({len(new_st)} < {len(old_st)})")
+
+
+def reject_collapsed_stripe_replan(runner, blocked: bool, rem_st, new_fl, stripes: list, idx: int, tracker, pose_xy: tuple, zname: str, empty_fn, filter_fn, clr_m: float) -> bool:
+    rem_orig, new_l = filter_fn(stripes[idx:], tracker, pose_xy), list(rem_st or ())
+    if empty_fn(blocked, new_l, new_fl) and rem_orig:
+        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Ignoring empty proactive stripe replan for {zname}; keeping remaining uncleaned stripes")
+        return True
+    _, collapsed = preserve_stripes_on_collapse(rem_orig, new_l, blocked_fn=lambda w: runner._waypoint_blocked_by_live_env(w, clearance_m=clr_m))
+    if collapsed:
+        runner.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Ignoring collapsed stripe replan for {zname} ({len(new_l)} < {len(rem_orig)})")
+    return collapsed

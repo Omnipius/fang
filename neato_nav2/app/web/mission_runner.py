@@ -221,7 +221,8 @@ class CleanMissionRunner(MissionHelpersMixin, MissionReplanMixin, MissionPhasesM
         self._active_skip_furniture_loops = bool(skip_furniture_loops)
         amcl = self.mgr.last_amcl or [0.0, 0.0, 0.0]
         ap = active_paths()
-        plan = plan_coverage(selected, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=ap["map_display_pgm"], all_zones=all_zones, **pk)
+        from web.plan_worker import run_plan_coverage
+        plan = run_plan_coverage(plan_coverage, selected, self.mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"], start_xy=(float(amcl[0]), float(amcl[1])), display_pgm=ap["map_display_pgm"], all_zones=all_zones, **pk)
         zone_plans = plan.get("zone_plans") or []
         if skip_furniture_loops:
             self._strip_furniture_from_plan(plan, zone_plans)

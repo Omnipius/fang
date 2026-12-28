@@ -44,8 +44,9 @@ def _compute_preview(mgr, zone_ids: list) -> dict:
     sel = _select_zones(all_z, zone_ids) if zone_ids else list(all_z)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     pk = _active_plan_kwargs()
-    return plan_coverage(
-        sel, mgr.meta, ap["map_pgm"], ap["keepout_pgm"],
+    from web.plan_worker import run_plan_coverage
+    return run_plan_coverage(
+        plan_coverage, sel, mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"],
         **pk,
         start_xy=(float(amcl[0]), float(amcl[1])),
         display_pgm=ap["map_display_pgm"], all_zones=all_z,
@@ -58,7 +59,8 @@ def _compute_simulation(mgr, zone_ids: list) -> dict:
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     sxy = (float(amcl[0]), float(amcl[1]))
     syaw = float(amcl[2]) if len(amcl) >= 3 else 0.0
-    sim = simulate_plan(plan, ap["map_pgm"], mgr.meta, keepout_pgm=ap["keepout_pgm"], start_xy=sxy, start_yaw=syaw, kinematics=load_kinematics())
+    from web.plan_worker import run_simulate_plan
+    sim = run_simulate_plan(simulate_plan, plan, ap["map_pgm"], mgr.meta, keepout_pgm=ap["keepout_pgm"], start_xy=sxy, start_yaw=syaw, kinematics=load_kinematics())
     return {"preview": plan, **sim}
 
 

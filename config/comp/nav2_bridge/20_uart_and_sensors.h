@@ -1183,6 +1183,12 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
       in_uart_rx_chain = true;
       poll_lds_tap();
       process_lds_tap(uart);
+      if (tcp_tx_failed) {
+        tcp_tx_failed = false;
+        close_client(uart);
+        in_uart_rx_chain = false;
+        return;
+      }
       run_auto_scheduler(uart);
       flush_tx(uart);
       in_uart_rx_chain = false;
@@ -1190,6 +1196,12 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
       in_uart_rx_chain = true;
       poll_lds_tap();
       process_lds_tap(uart);
+      if (tcp_tx_failed) {
+        tcp_tx_failed = false;
+        close_client(uart);
+        in_uart_rx_chain = false;
+        return;
+      }
       run_passive_scheduler(uart);
       flush_tx(uart);
       in_uart_rx_chain = false;

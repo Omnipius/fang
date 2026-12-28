@@ -154,3 +154,9 @@ def should_skip_commit(max_streak: int, drift_pauses: int) -> bool:
 def log_if_committed(logger, res: dict) -> None:
     if res.get("committed"):
         logger.info(f"[STATIC_FURNITURE_COMMIT] {res}")
+
+
+def live_env_scan_blocked(owner, scan_seq=None) -> bool:
+    import time
+    from driver.loc_guards import scan_unlevel_for_live_env
+    return scan_unlevel_for_live_env(owner, time.monotonic(), scan_seq=scan_seq)

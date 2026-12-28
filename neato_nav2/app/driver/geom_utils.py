@@ -29,7 +29,7 @@ def quat_to_yaw(q: Quaternion) -> float:
 
 
 def wrap_angle(a: float) -> float:
-    return math.atan2(math.sin(a), math.cos(a))
+    return math.atan2(math.sin(a), math.cos(a)) if math.isfinite(a) else 0.0
 
 
 def _ray_crosses_poly_edge(x: float, y: float, p_i, p_j) -> bool:

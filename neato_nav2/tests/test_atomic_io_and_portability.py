@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Unit tests for atomic file helpers, mirror alias guards, and map YAML edge cases."""
+
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+from map_yaml import _parse_negate_num, normalize_ros_map
+from map_yaml_scalars import _expand_simple_or_raw_esc, _join_quoted_cont
+from web.atomic_io import atomic_copy_file, atomic_write_bytes, atomic_write_text, same_dir
+from web.paths import _mirror_parent_ok, _remove_floor_mirror_dir
+
+
+class AtomicIoAndPortabilityTests(unittest.TestCase):
+    def test_atomic_io_writes_and_same_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "sample.txt")
+            atomic_write_text(p, "hello\n")
+            with open(p, encoding="utf-8") as fp:
+                self.assertEqual(fp.read(), "hello\n")
+            atomic_write_bytes(p, b"abc")
+            with open(p, "rb") as fp:
+                self.assertEqual(fp.read(), b"abc")
+            dst = os.path.join(td, "copy.txt")
+            atomic_copy_file(p, dst)
+            with open(dst, "rb") as fp:
+                self.assertEqual(fp.read(), b"abc")
+            self.assertTrue(same_dir(td, td))
+            self.assertFalse(same_dir(td, os.path.join(td, "other")))
+
+    def test_normalize_ros_map_rolls_back_pgm_on_yaml_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            pgm, yml = os.path.join(td, "map.pgm"), os.path.join(td, "map.yaml")
+            Image.fromarray(np.full((10, 10), 254, dtype=np.uint8), mode="L").save(pgm, format="PPM")
+            with open(pgm, "rb") as fp:
+                orig = fp.read()
+            with open(yml, "w", encoding="utf-8") as fp:
+                fp.write("image: map.pgm\nresolution: 0.05\norigin: [0, 0, 0]\nnegate: 1\n")
+            with patch("map_yaml._write_canonical_yaml", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    normalize_ros_map(pgm, yml)
+            with open(pgm, "rb") as fp:
+                self.assertEqual(fp.read(), orig)
+
+    def test_parse_negate_hex_and_scalars(self):
+        self.assertEqual(_parse_negate_num("0x1", "0x1"), 1)
+        self.assertEqual(_parse_negate_num("0x0", "0x0"), 0)
+        with self.assertRaises(ValueError):
+            _parse_negate_num("0x2", "0x2")
+        self.assertEqual(_expand_simple_or_raw_esc("\\\n   x", 0, []), 5)
+        self.assertEqual(_join_quoted_cont("map.pgm", '"', '"'), 'map.pgm"')
+
+    def test_delete_main_floor_skips_clearing_aliased_active_floor_mirror(self):
+        with tempfile.TemporaryDirectory() as td:
+            maps_dir = os.path.join(td, "floors", "upper", "maps")
+            os.makedirs(maps_dir)
+            sentinel = os.path.join(maps_dir, "map.pgm")
+            with open(sentinel, "wb") as fp:
+                fp.write(b"keep")
+            with patch.dict(os.environ, {"NEATO_HA_MIRROR_DIR": maps_dir}):
+                _remove_floor_mirror_dir("main_floor", td, remaining_ids={"upper"})
+            self.assertTrue(os.path.isfile(sentinel))
+
+    def test_mirror_parent_ok_accepts_unc_style_path(self):
+        with patch("web.paths.os.path.isdir", return_value=True), \
+             patch("web.paths.os.path.splitdrive", return_value=(r"\\server\share", r"\neato_nav2")), \
+             patch("web.paths.os.name", "nt"):
+            self.assertTrue(_mirror_parent_ok(r"\\server\share\neato_nav2"))

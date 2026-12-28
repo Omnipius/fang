@@ -92,11 +92,12 @@ class FangEsp32Backend(RobotBackend):
         d = self.driver
         if not self.is_connected():
             return False
+        lx, az = float(lin_x), float(ang_z)
+        if not (math.isfinite(lx) and math.isfinite(az)):
+            return bool(d._send_line("#VEL 0.000 0.000"))
         max_v = float(getattr(d, "max_linear_vel", 0.22))
         max_w = float(getattr(d, "max_angular_vel", 0.75))
-        v = max(-max_v, min(max_v, float(lin_x)))
-        w = max(-max_w, min(max_w, float(ang_z)))
-        return bool(d._send_line(f"#VEL {v:.3f} {w:.3f}"))
+        return bool(d._send_line(f"#VEL {max(-max_v, min(max_v, lx)):.3f} {max(-max_w, min(max_w, az)):.3f}"))
 
     def _send_esp_line_if_active(self, line: str) -> bool:
         d = self.driver
@@ -247,10 +248,13 @@ class StandardRos2Backend(RobotBackend):
     def send_velocity(self, lin_x: float, ang_z: float) -> bool:
         if not self.is_connected():
             return False
+        lx, az = float(lin_x), float(ang_z)
+        if not (math.isfinite(lx) and math.isfinite(az)):
+            return self._publish_twist(0.0, 0.0)
         d = self.driver
         max_v = float(getattr(d, "max_linear_vel", 0.22))
         max_w = float(getattr(d, "max_angular_vel", 0.75))
-        return self._publish_twist(max(-max_v, min(max_v, float(lin_x))), max(-max_w, min(max_w, float(ang_z))))
+        return self._publish_twist(max(-max_v, min(max_v, lx)), max(-max_w, min(max_w, az)))
 
     def _set_flag_tool(self, attr: str, on: bool, label: str) -> tuple[bool, str]:
         if on and not self.is_connected():

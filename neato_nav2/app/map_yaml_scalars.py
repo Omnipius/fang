@@ -120,10 +120,16 @@ def _eol_esc_step(s: str, i: int) -> int:
     return 0
 
 
+def _skip_ws_after(s: str, i: int) -> int:
+    while i < len(s) and s[i] in (" ", "\t"):
+        i += 1
+    return i
+
+
 def _expand_simple_or_raw_esc(s: str, i: int, out: list) -> int:
     skip = _eol_esc_step(s, i)
     if skip:
-        return i + skip
+        return _skip_ws_after(s, i + skip)
     if i + 1 < len(s) and s[i + 1] in _SIMPLE_YAML_ESCS:
         out.append(_SIMPLE_YAML_ESCS[s[i + 1]])
         return i + 2
@@ -321,14 +327,19 @@ def _join_escaped_nl(prev: str, nxt: str) -> str:
     return (prev[:-1] + "\n") if not nxt.strip() else (prev[:-1] + nxt.lstrip(" \t"))
 
 
+def _join_plain_cont(prev: str, nxt: str, open_q: str) -> str:
+    nxt_s = nxt.lstrip(" \t")
+    if prev.endswith("\n"):
+        return prev + nxt_s
+    return (prev.rstrip(" \t") + nxt_s) if nxt_s == open_q else (prev.rstrip(" \t") + " " + nxt_s)
+
+
 def _join_quoted_cont(prev: str, nxt: str, open_q: str) -> str:
     if open_q == '"' and _ends_with_odd_bs(prev):
         return _join_escaped_nl(prev, nxt)
     if not nxt.strip():
         return prev.rstrip(" \t") + "\n"
-    if prev.endswith("\n"):
-        return prev + nxt.lstrip(" \t")
-    return prev.rstrip(" \t") + " " + nxt.lstrip(" \t")
+    return _join_plain_cont(prev, nxt, open_q)
 
 
 def _fold_quote_step(out: list, line: str, is_cont: bool, open_q: str, base_indent: str, split_kv, find_end) -> str:

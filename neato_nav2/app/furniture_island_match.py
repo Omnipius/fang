@@ -43,11 +43,34 @@ def _req_fc_for_shift(n_bnd: int, min_fc) -> int:
     return max(3, int(0.08 * n_bnd)) if min_fc is None else int(min_fc)
 
 
+def _static_boundary_hit_bool(orig_bnd: np.ndarray, shape: tuple, static_hit_counts) -> np.ndarray:
+    if static_hit_counts is None or static_hit_counts.shape != shape:
+        return np.zeros(len(orig_bnd), dtype=bool)
+    return static_hit_counts[orig_bnd[:, 0], orig_bnd[:, 1]] >= 2
+
+
+def _orig_boundary_hit_bool(orig_bnd: np.ndarray, hit_near: np.ndarray, static_hit_counts) -> np.ndarray:
+    return hit_near[orig_bnd[:, 0], orig_bnd[:, 1]] | _static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts)
+
+
+def _orig_pose_confirmed_multi(orig_bnd: np.ndarray, hit_near: np.ndarray, static_hit_counts, res: float, min_hits: int = 8, min_frac: float = 0.22, static_only: bool = False) -> bool:
+    hit_b = _static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts) if static_only else _orig_boundary_hit_bool(orig_bnd, hit_near, static_hit_counts)
+    return _boundary_hits_multi_side(orig_bnd, hit_b, res, min_hits=min_hits, min_frac=min_frac)
+
+
+def _confirmed_orig_shift_blocked(static_near_0: int, n_bnd: int, bnh: int, near_0: int, fc_0: int, min_area_fc: int) -> bool:
+    return static_near_0 >= max(6, int(0.15 * n_bnd)) and (bnh < near_0 or fc_0 < min_area_fc)
+
+
+def _shift_core_rejected(bdr: int, bdc: int, bangle: float, gain: float, min_gain: float) -> bool:
+    return not _is_nonzero_shift(bdr, bdc, bangle) or gain < float(min_gain)
+
+
 def _accept_shift(
     bdr: int, bdc: int, bangle: float, gain: float, min_gain: float,
-    fc_0: int, n_bnd: int, bnh: int, near_0: int, min_fc: int = None,
+    fc_0: int, n_bnd: int, bnh: int, near_0: int, min_fc: int = None, min_area_fc: int = 0, static_near_0: int = 0,
 ) -> bool:
-    if not _is_nonzero_shift(bdr, bdc, bangle) or gain < float(min_gain):
+    if _shift_core_rejected(bdr, bdc, bangle, gain, min_gain) or _confirmed_orig_shift_blocked(static_near_0, n_bnd, bnh, near_0, fc_0, min_area_fc):
         return False
     return fc_0 >= _req_fc_for_shift(n_bnd, min_fc) and not (fc_0 < 2 and bnh < near_0 + 5)
 
@@ -187,6 +210,12 @@ def _pick_best_island_cand(angles, cells, orig_bnd, cr, cc, hit_mask, hit_near, 
     return best
 
 
+def _island_shift_blocked(island: dict, orig_bnd, hit_mask, hit_near, free_mask, max_shift: int, fc_0: int, static_hit_counts, res: float) -> bool:
+    if fc_0 < _min_cleared_for_shift(island) or not _has_local_evidence(island["cells"], hit_mask, free_mask, max_shift):
+        return True
+    return _orig_pose_confirmed_multi(orig_bnd, hit_near, static_hit_counts, res, min_hits=8, min_frac=0.22, static_only=True) and fc_0 < int(0.45 * int(island["area"]))
+
+
 def _match_island_pose(
     island: dict,
     hit_mask: np.ndarray,
@@ -200,20 +229,20 @@ def _match_island_pose(
     open_floor_unhit: np.ndarray = None,
 ) -> tuple:
     """Find best rigid translation + small rotation; returns (dr, dc, deg, gain, nh, fc, new_cells, new_bnd)."""
-    cells, orig_bnd = island["cells"], island["boundary"]
+    cells, orig_bnd, area = island["cells"], island["boundary"], int(island["area"])
     near_0, fc_0, score_0, cr, cc = _island_baseline_scores(cells, orig_bnd, hit_mask, hit_near, free_mask, static_hit_counts)
-    min_fc = _min_cleared_for_shift(island)
-    if fc_0 < min_fc or not _has_local_evidence(cells, hit_mask, free_mask, max_shift):
+    if _island_shift_blocked(island, orig_bnd, hit_mask, hit_near, free_mask, max_shift, fc_0, static_hit_counts, res):
         return (0, 0, 0.0, 0.0, near_0, fc_0, cells, orig_bnd)
-    min_nh, max_fc = max(6, int(0.18 * len(orig_bnd))), max(2, int(0.08 * int(island["area"])))
-    angles = (0.0, -15.0, -7.5, 7.5, 15.0) if int(island["area"]) <= area_cells_for_m2(0.625, res, min_cells=250) else (0.0,)
+    min_nh, max_fc = max(6, int(0.18 * len(orig_bnd))), max(2, int(0.08 * area))
+    angles = (0.0, -15.0, -7.5, 7.5, 15.0) if area <= area_cells_for_m2(0.625, res, min_cells=250) else (0.0,)
     best = _pick_best_island_cand(
         angles, cells, orig_bnd, cr, cc, hit_mask, hit_near, free_mask, structural_mask,
         max_shift, min_nh, max_fc, res, open_floor_unhit, (0, 0, 0.0, score_0, near_0, fc_0, cells, orig_bnd),
     )
     bdr, bdc, bang, bscore, bnh, bfc, bcells, bbnd = best
     gain = float(bscore - score_0) * (float(res) / 0.05)
-    if not _accept_shift(bdr, bdc, bang, gain, min_gain, fc_0, len(orig_bnd), bnh, near_0, min_fc=min_fc):
+    static_near_0 = int(np.sum(_static_boundary_hit_bool(orig_bnd, hit_near.shape, static_hit_counts)))
+    if not _accept_shift(bdr, bdc, bang, gain, min_gain, fc_0, len(orig_bnd), bnh, near_0, min_fc=_min_cleared_for_shift(island), min_area_fc=int(0.12 * area), static_near_0=static_near_0):
         return (0, 0, 0.0, 0.0, near_0, fc_0, cells, orig_bnd)
     return (int(bdr), int(bdc), float(bang), gain, int(bnh), int(bfc), bcells, bbnd)
 
@@ -304,14 +333,13 @@ def _clear_lock_candidate(lock_candidates, iid):
         lock_candidates.pop(iid, None)
 
 
-def _maybe_lock_unmoved(island: dict, locked_islands: dict, lock_candidates, hit_near, free_mask, res: float):
+def _maybe_lock_unmoved(island: dict, locked_islands: dict, lock_candidates, hit_near, free_mask, res: float, static_hit_counts=None):
     cells, orig_bnd = island["cells"], island["boundary"]
-    rs, cs, br, bc = cells[:, 0], cells[:, 1], orig_bnd[:, 0], orig_bnd[:, 1]
+    rs, cs = cells[:, 0], cells[:, 1]
     if int(np.sum(free_mask[rs, cs])) >= _min_cleared_for_shift(island):
         _clear_lock_candidate(lock_candidates, island["id"])
         return
-    # Require live multi-side boundary hits across multiple frames (never static_hit_counts alone).
-    if _boundary_hits_multi_side(orig_bnd, hit_near[br, bc], res, min_hits=8, min_frac=0.25):
+    if _orig_pose_confirmed_multi(orig_bnd, hit_near, static_hit_counts, res, min_hits=8, min_frac=0.25):
         entry = {
             "id": island["id"], "dr": 0, "dc": 0, "deg": 0.0, "shifted": False,
             "old_cells": cells, "cells": cells, "boundary": orig_bnd,
@@ -350,7 +378,7 @@ def _maybe_lock_shifted(locked_islands, lock_candidates, entry: dict, new_bnd, h
 
 def _record_island_outcome(
     island: dict, match_res: tuple, cur_islands_occ, protected, shifted_occ, absorbed,
-    shifted: list, locked_islands, lock_candidates, hit_near, free_mask, res: float,
+    shifted: list, locked_islands, lock_candidates, hit_near, free_mask, res: float, static_hit_counts=None,
 ):
     dr, dc, deg, gain, _, _, new_cells, new_bnd = match_res
     if _is_valid_shift_match(dr, dc, deg, new_cells):
@@ -364,7 +392,7 @@ def _record_island_outcome(
         return
     protected[island["cells"][:, 0], island["cells"][:, 1]] = True
     if locked_islands is not None:
-        _maybe_lock_unmoved(island, locked_islands, lock_candidates, hit_near, free_mask, res)
+        _maybe_lock_unmoved(island, locked_islands, lock_candidates, hit_near, free_mask, res, static_hit_counts=static_hit_counts)
 
 
 def _collect_shifted_islands(
@@ -397,5 +425,5 @@ def _collect_shifted_islands(
             island, cur_islands_occ, hit_mask, hit_near, free_mask, structural_mask,
             max_shift, min_gain, static_hit_counts, res, open_floor_unhit=open_floor_unhit,
         )
-        _record_island_outcome(island, match_res, cur_islands_occ, protected, shifted_occ, absorbed, shifted, locked_islands, lock_candidates, hit_near, free_mask, res)
+        _record_island_outcome(island, match_res, cur_islands_occ, protected, shifted_occ, absorbed, shifted, locked_islands, lock_candidates, hit_near, free_mask, res, static_hit_counts=static_hit_counts)
     return shifted, protected, shifted_occ, absorbed

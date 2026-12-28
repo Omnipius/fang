@@ -141,6 +141,15 @@ def stop_active_background_tasks(drv) -> None:
         cal.stop()
 
 
+def auto_cal_start_conflict(ctrl) -> str:
+    exp = getattr(ctrl, "_frontier_explorer", None)
+    if exp is not None and getattr(exp, "active", False):
+        return "Stop frontier exploration before calibrating"
+    if getattr(ctrl, "busy_maneuver", None):
+        return f"Robot busy ({ctrl.busy_maneuver})"
+    return ""
+
+
 def has_bumper_overhang(feats: list) -> bool:
     return any(f.get("kind") == "bumper_overhang" for f in feats)
 

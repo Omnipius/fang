@@ -55,9 +55,9 @@ def _read_text_quiet(path: str) -> str:
 
 
 def _copy_if_exists(src: str, dst: str) -> None:
+    from web.atomic_io import atomic_copy_file
     if os.path.isfile(src):
-        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-        shutil.copy2(src, dst)
+        atomic_copy_file(src, dst)
 
 
 _MIRROR_SYNC_FILES = (
@@ -75,7 +75,8 @@ _MIRROR_OPTIONAL_PRUNE = (
 
 
 def _mirror_needs_sync(maps_dir: str, mirror_dir: str) -> str:
-    if not mirror_dir or os.path.abspath(mirror_dir) == os.path.abspath(maps_dir): return ""
+    from web.atomic_io import same_dir
+    if not mirror_dir or same_dir(mirror_dir, maps_dir): return ""
     new_hash = compute_map_pair_sha256(mirror_dir)
     return "" if (not new_hash or new_hash == _read_text_quiet(os.path.join(maps_dir, ".ha_mirror.sha256"))) else new_hash
 
@@ -122,10 +123,15 @@ def get_data_dir() -> str:
 
 def _is_posix_root_on_win(base: str) -> bool:
     return os.name == "nt" and base[:1] in ("/", "\\") and not base.startswith(("//", "\\\\"))
+def _mirror_parent_non_root(norm: str, parent: str) -> bool:
+    drv, _ = os.path.splitdrive(norm)
+    return drv.startswith("\\\\") or (not os.path.isabs(norm)) or os.path.dirname(parent) != parent
+
+
 def _mirror_parent_ok(base: str) -> bool:
     if _is_posix_root_on_win(base): return False
     norm = os.path.normpath(base); parent = os.path.dirname(norm) or "."
-    return os.path.isdir(parent) and ((not os.path.isabs(norm)) or os.path.dirname(parent) != parent)
+    return os.path.isdir(parent) and _mirror_parent_non_root(norm, parent)
 
 
 def ha_mirror_root_available() -> tuple:
@@ -470,16 +476,8 @@ def _validate_deletable_floor(idx: dict, fid: str) -> None:
 
 
 def _remove_floor_mirror_dir(fid: str, dd: str, remaining_ids=None) -> None:
-    from web.paths_cleanup import clear_default_mirror_if_dir, remove_dir_if_exists
-    base = get_ha_mirror_dir()
-    if not base:
-        return
-    if slugify_floor_id(fid, "") == DEFAULT_FLOOR_ID:
-        clear_default_mirror_if_dir(base, _slug_set(remaining_ids), _MIRROR_SYNC_FILES, _MIRROR_OPTIONAL_PRUNE)
-        return
-    target = os.path.abspath(ha_floor_mirror_dir(fid, dd))
-    if os.path.dirname(target) == os.path.abspath(base):
-        remove_dir_if_exists(target)
+    from web.paths_cleanup import remove_floor_mirror_dir
+    remove_floor_mirror_dir(fid, dd, remaining_ids, get_ha_mirror_dir(), DEFAULT_FLOOR_ID, slugify_floor_id, _slug_set, floor_paths, ha_floor_mirror_dir, _MIRROR_SYNC_FILES, _MIRROR_OPTIONAL_PRUNE)
 
 
 def _cleanup_deleted_floor_dirs(fid: str, dd: str, rem_ids: set) -> None:

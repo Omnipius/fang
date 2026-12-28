@@ -39,3 +39,21 @@ def require_valid_floors_index(index_path: str, read_fn, valid_fn) -> dict:
     if not valid_fn(data):
         raise RuntimeError("floors.json is corrupt or unreadable; refusing to overwrite")
     return data
+
+
+def _clear_default_if_unaliased(base: str, dd: str, remaining_ids, slug_set_fn, floor_paths_fn, sync_files, opt_prune) -> None:
+    from web.atomic_io import same_dir
+    if not any(same_dir(base, floor_paths_fn(rid, dd)["maps_dir"]) for rid in remaining_ids):
+        clear_default_mirror_if_dir(base, slug_set_fn(remaining_ids), sync_files, opt_prune)
+
+
+def remove_floor_mirror_dir(fid: str, dd: str, remaining_ids, base: str, default_fid: str, slug_fn, slug_set_fn, floor_paths_fn, mirror_dir_fn, sync_files, opt_prune) -> None:
+    from web.atomic_io import same_dir
+    if not base:
+        return
+    if slug_fn(fid, "") == default_fid:
+        _clear_default_if_unaliased(base, dd, list(remaining_ids or ()), slug_set_fn, floor_paths_fn, sync_files, opt_prune)
+        return
+    target = mirror_dir_fn(fid, dd)
+    if same_dir(os.path.dirname(os.path.abspath(target)), base):
+        remove_dir_if_exists(target)

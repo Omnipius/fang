@@ -231,10 +231,10 @@ class MappingControllerMixin:
 
     def start_auto_calibration(self) -> dict:
         from driver.auto_calibrator import AutoCalibrator
-        cal = getattr(self, "_auto_calibrator", None) or AutoCalibrator()
-        self._auto_calibrator = cal
-        ok = cal.start(self)
-        return {"success": bool(ok), "status": cal.get_status()}
+        from driver.mapping_lifecycle_helpers import auto_cal_start_conflict
+        if (err := auto_cal_start_conflict(self)): return {"success": False, "message": err}
+        cal = getattr(self, "_auto_calibrator", None) or AutoCalibrator(); self._auto_calibrator = cal
+        return {"success": bool(cal.start(self)), "status": cal.get_status()}
 
     def stop_auto_calibration(self) -> dict:
         cal = getattr(self, "_auto_calibrator", None)
@@ -482,10 +482,8 @@ class MappingControllerMixin:
         return build_save_response(w, h, res, ox, oy, cardinal_deg, rec["stats"], pg_saved, sf_stats, dock_cal, aligned_dock)
 
     def stop_mapping(self) -> dict:
-        self.rx_stop_ev.set()
-        exp = getattr(self, "_frontier_explorer", None)
-        if exp is not None:
-            exp.stop(timeout_s=10.0)
+        from driver.mapping_lifecycle_helpers import stop_active_background_tasks
+        self.rx_stop_ev.set(); stop_active_background_tasks(self)
         with self._get_save_lock():
             with self.ctrl_lock:
                 try:

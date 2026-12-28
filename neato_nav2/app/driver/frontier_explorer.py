@@ -209,9 +209,14 @@ class FrontierExplorer:
             return "fail"
         return "step"
 
+    def _leg_can_continue(self, res: str, step: int) -> bool:
+        cancel_ev = getattr(self.driver, "goal_cancel_ev", None)
+        cancelled = cancel_ev is not None and cancel_ev.is_set()
+        return res == "step" and step < 12 and not self._stop_ev.is_set() and not cancelled
+
     def _drive_leg_to(self, wx: float, wy: float) -> bool:
         step, res = 0, "step"
-        while res == "step" and step < 12 and not self._stop_ev.is_set() and getattr(self.driver, "engaged", True):
+        while self._leg_can_continue(res, step) and getattr(self.driver, "engaged", True):
             res = self._step_leg_toward(wx, wy)
             step += 1
         return res == "done"

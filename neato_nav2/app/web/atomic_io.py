@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Omnipius
+"""Shared atomic file I/O and canonical directory-comparison helpers."""
+
+import os
+import shutil
+import threading
+
+
+def _samefile_if_exists(a: str, b: str):
+    try:
+        return os.path.samefile(a, b) if (os.path.exists(a) and os.path.exists(b)) else None
+    except OSError:
+        return None
+
+
+def same_dir(a: str, b: str) -> bool:
+    """Return True if two directory paths refer to the same location across case/symlinks."""
+    if not a or not b:
+        return False
+    sf = _samefile_if_exists(a, b)
+    if sf is not None:
+        return sf
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def tmp_path_for(dst: str, suffix: str = "") -> str:
+    """Build a PID+thread-unique temp path in the same directory as dst."""
+    return f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}{suffix}"
+
+
+def rm_quiet(path: str) -> None:
+    """Remove a file if present, ignoring OSError."""
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def atomic_write_text(path: str, text: str, encoding: str = "utf-8", newline: str = "\n") -> None:
+    """Atomically write UTF-8 text to path with guaranteed temp-file cleanup."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = tmp_path_for(path)
+    try:
+        with open(tmp, "w", encoding=encoding, newline=newline) as fp:
+            fp.write(text)
+        os.replace(tmp, path)
+    finally:
+        rm_quiet(tmp)
+
+
+def atomic_write_bytes(path: str, data: bytes) -> None:
+    """Atomically write raw bytes to path with guaranteed temp-file cleanup."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = tmp_path_for(path)
+    try:
+        with open(tmp, "wb") as fp:
+            fp.write(data)
+        os.replace(tmp, path)
+    finally:
+        rm_quiet(tmp)
+
+
+def atomic_copy_file(src: str, dst: str) -> None:
+    """Atomically copy src to dst via a same-directory temp file with cleanup."""
+    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+    tmp = tmp_path_for(dst)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        rm_quiet(tmp)
+
+
+def atomic_save_pgm(path: str, arr) -> None:
+    """Atomically save a uint8 grayscale numpy array as a binary PGM via PIL."""
+    from PIL import Image
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = tmp_path_for(path, ".pgm")
+    try:
+        Image.fromarray(arr, mode="L").save(tmp, format="PPM")
+        os.replace(tmp, path)
+    finally:
+        rm_quiet(tmp)

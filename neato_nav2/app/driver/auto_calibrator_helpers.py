@@ -71,14 +71,21 @@ def spin_room_min_m(driver, base=None) -> float:
     return max(0.30, max(tf, tr, r_swing + math.hypot(lx, ly)) + 0.055)
 
 
-def ensure_spin_room(driver, base: dict, arc_min_fn) -> bool:
-    ranges = list(getattr(driver, "last_ranges", []) or [])
-    need = spin_room_min_m(driver, base)
+def _is_aborted(aborted_fn) -> bool:
+    return aborted_fn is not None and bool(aborted_fn())
+
+
+def _has_spin_room(driver, arc_min_fn, need: float) -> bool:
+    return arc_min_fn(list(getattr(driver, "last_ranges", []) or []), 0, 359) >= need
+
+
+def ensure_spin_room(driver, base: dict, arc_min_fn, aborted_fn=None) -> bool:
+    if _is_aborted(aborted_fn):
+        return False
+    ranges, need = list(getattr(driver, "last_ranges", []) or []), spin_room_min_m(driver, base)
     if arc_min_fn(ranges, 0, 359) >= need:
         return True
-    if not back_off_for_spin(driver, ranges, arc_min_fn, base):
-        return False
-    return arc_min_fn(list(getattr(driver, "last_ranges", []) or []), 0, 359) >= need
+    return back_off_for_spin(driver, ranges, arc_min_fn, base, aborted_fn=aborted_fn) and _has_spin_room(driver, arc_min_fn, need)
 
 
 def solve_spin_safe(driver, steps: list, base: dict, solve_fn, log_fn) -> dict:
@@ -223,9 +230,9 @@ def copy_spin_fields(cand: dict, sp: dict) -> None:
         _copy_if_present(cand, sp, k)
 
 
-def back_off_for_spin(driver, ranges: list, arc_min_fn, cand=None) -> bool:
+def back_off_for_spin(driver, ranges: list, arc_min_fn, cand=None, aborted_fn=None) -> bool:
     _tf, tr = cal_turret_extents(driver, cand)
-    if arc_min_fn(ranges, 155, 205) < max(0.35, tr + 0.22):
+    if _is_aborted(aborted_fn) or arc_min_fn(ranges, 155, 205) < max(0.35, tr + 0.22):
         return False
     mv = driver.execute_move_primitive(-0.18, 0.08, stop_on_obstacle=True)
     if not (mv or {}).get("success", False):

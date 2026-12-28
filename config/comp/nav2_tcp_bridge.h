@@ -590,9 +590,10 @@ inline void init_lds_tap_uart() {
 }
 
 inline float wrap_angle(float a) {
-  while (a > 3.14159265f) a -= 6.28318530f;
-  while (a < -3.14159265f) a += 6.28318530f;
-  return a;
+  if (!std::isfinite(a)) return 0.0f;
+  float r = std::fmod(a + 3.14159265f, 6.28318530f);
+  if (r < 0.0f) r += 6.28318530f;
+  return r - 3.14159265f;
 }
 
 inline float clampf(float v, float lo, float hi) {
@@ -608,9 +609,10 @@ inline float lds_ring_max_m() {
 inline float wrap_quarter_pi(float a) {
   static constexpr float HALF_PI_F = 1.57079633f;
   static constexpr float QTR_PI_F = 0.78539816f;
-  while (a > QTR_PI_F) a -= HALF_PI_F;
-  while (a < -QTR_PI_F) a += HALF_PI_F;
-  return a;
+  if (!std::isfinite(a)) return 0.0f;
+  float r = std::fmod(a + QTR_PI_F, HALF_PI_F);
+  if (r < 0.0f) r += HALF_PI_F;
+  return r - QTR_PI_F;
 }
 
 inline bool estimate_lds_wall_axis_rad(
@@ -1165,6 +1167,11 @@ inline bool tcp_tx_failed = false;
 inline void close_client(esphome::uart::UARTComponent *uart);
 
 inline void flush_tx(esphome::uart::UARTComponent *uart = nullptr) {
+  if (uart && tcp_tx_failed) {
+    tcp_tx_failed = false;
+    close_client(uart);
+    return;
+  }
   if (client_fd < 0 || tx_tcp_buf.empty()) return;
   while (!tx_tcp_buf.empty()) {
     int n = ::send(client_fd, tx_tcp_buf.data(), tx_tcp_buf.size(), MSG_DONTWAIT);
@@ -2840,6 +2847,12 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
       in_uart_rx_chain = true;
       poll_lds_tap();
       process_lds_tap(uart);
+      if (tcp_tx_failed) {
+        tcp_tx_failed = false;
+        close_client(uart);
+        in_uart_rx_chain = false;
+        return;
+      }
       run_auto_scheduler(uart);
       flush_tx(uart);
       in_uart_rx_chain = false;
@@ -2847,6 +2860,12 @@ inline void on_uart_rx(esphome::uart::UARTComponent *uart, const std::string &pa
       in_uart_rx_chain = true;
       poll_lds_tap();
       process_lds_tap(uart);
+      if (tcp_tx_failed) {
+        tcp_tx_failed = false;
+        close_client(uart);
+        in_uart_rx_chain = false;
+        return;
+      }
       run_passive_scheduler(uart);
       flush_tx(uart);
       in_uart_rx_chain = false;
@@ -3851,7 +3870,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#EDGE_HOLD ")) {
     float d = 0.0f;
-    if (sscanf(line.c_str() + 11, "%f", &d) == 1) {
+    if (sscanf(line.c_str() + 11, "%f", &d) == 1 && std::isfinite(d)) {
       edge_hold_rem_m = clampf(d, 0.0f, 2.0f);
       edge_hold_ox = odom_x;
       edge_hold_oy = odom_y;
@@ -3981,7 +4000,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#TF ")) {
     float x = 0.0f, y = 0.0f, yaw = 0.0f;
-    if (sscanf(line.c_str() + 4, "%f %f %f", &x, &y, &yaw) == 3) {
+    if (sscanf(line.c_str() + 4, "%f %f %f", &x, &y, &yaw) == 3 &&
+        std::isfinite(x) && std::isfinite(y) && std::isfinite(yaw)) {
       tf_x = x;
       tf_y = y;
       tf_yaw = yaw;
@@ -3996,7 +4016,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (endptr == p) return;
     p = endptr;
     float fy = strtof(p, &endptr);
-    if (endptr == p) return;
+    if (endptr == p || !std::isfinite(fy)) return;
     p = endptr;
     int cnt = 0;
     Waypoint tmp[MAX_PATH];
@@ -4004,10 +4024,10 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       while (*p == ' ' || *p == '\t') p++;
       if (!*p) break;
       float wx = strtof(p, &endptr);
-      if (endptr == p || *endptr != ',') break;
+      if (endptr == p || *endptr != ',' || !std::isfinite(wx)) return;
       p = endptr + 1;
       float wy = strtof(p, &endptr);
-      if (endptr == p) break;
+      if (endptr == p || !std::isfinite(wy)) return;
       tmp[cnt].x = wx;
       tmp[cnt].y = wy;
       cnt++;
@@ -4044,7 +4064,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#VEL ")) {
     float v = 0.0f, w = 0.0f;
-    if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2) {
+    if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2 &&
+        std::isfinite(v) && std::isfinite(w)) {
       vel_target_v = v;
       vel_target_w = w;
       last_vel_ms = esphome::millis();
@@ -4061,7 +4082,8 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#MOVE ")) {
     float dist_mm = 0.0f, spd_mms = 140.0f;
     int touch = 0;
-    if (sscanf(line.c_str() + 6, "%f %f %d", &dist_mm, &spd_mms, &touch) >= 1) {
+    if (sscanf(line.c_str() + 6, "%f %f %d", &dist_mm, &spd_mms, &touch) >= 1 &&
+        std::isfinite(dist_mm) && std::isfinite(spd_mms)) {
       uint32_t now = esphome::millis();
       move_start_ox = odom_x;
       move_start_oy = odom_y;
@@ -4083,7 +4105,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#ROTATE_REL ")) {
     float dyaw = 0.0f;
-    if (sscanf(line.c_str() + 12, "%f", &dyaw) == 1) {
+    if (sscanf(line.c_str() + 12, "%f", &dyaw) == 1 && std::isfinite(dyaw)) {
       uint32_t now = esphome::millis();
       rotate_is_rel = true;
       rotate_target_yaw = wrap_angle(odom_th + dyaw);
@@ -4104,7 +4126,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   }
   if (starts_with(line, "#ROTATE ")) {
     float yaw = 0.0f;
-    if (sscanf(line.c_str() + 8, "%f", &yaw) == 1) {
+    if (sscanf(line.c_str() + 8, "%f", &yaw) == 1 && std::isfinite(yaw)) {
       uint32_t now = esphome::millis();
       rotate_is_rel = false;
       rotate_target_yaw = wrap_angle(yaw);
@@ -4126,7 +4148,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   if (starts_with(line, "#DOCK_BACK ")) {
     float max_mm = 650.0f, spd_mms = 25.0f, wig_mm = -1.0f;
     int parsed = sscanf(line.c_str() + 11, "%f %f %f", &max_mm, &spd_mms, &wig_mm);
-    if (parsed >= 1) {
+    if (parsed >= 1 && std::isfinite(max_mm) && std::isfinite(spd_mms) && std::isfinite(wig_mm)) {
       uint32_t now = esphome::millis();
       dock_start_ox = odom_x;
       dock_start_oy = odom_y;
@@ -4165,7 +4187,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (ctrl_mode == MODE_DOCK_BACK && dock_seat_stage == 0) {
       float dyaw = 0.0f, spd_mms = -1.0f, rem_mm = -1.0f;
       int parsed = sscanf(line.c_str() + 12, "%f %f %f", &dyaw, &spd_mms, &rem_mm);
-      if (parsed >= 1) {
+      if (parsed >= 1 && std::isfinite(dyaw) && std::isfinite(spd_mms) && std::isfinite(rem_mm)) {
         dock_hold_yaw = wrap_angle(odom_th + clampf(dyaw, -0.45f, 0.45f));
         if (parsed >= 2 && spd_mms >= 10.0f) {
           dock_speed_mps = clampf(spd_mms * 0.001f, 0.015f, 0.045f);
@@ -5350,10 +5372,20 @@ inline void poll(esphome::uart::UARTComponent *uart, bool enabled) {
   }
   if (auto_mode && client_fd >= 0) {
     process_lds_tap(uart);
-    run_auto_scheduler(uart);
+    if (tcp_tx_failed) {
+      tcp_tx_failed = false;
+      close_client(uart);
+    } else {
+      run_auto_scheduler(uart);
+    }
   } else if (passive_mode && client_fd >= 0) {
     process_lds_tap(uart);
-    run_passive_scheduler(uart);
+    if (tcp_tx_failed) {
+      tcp_tx_failed = false;
+      close_client(uart);
+    } else {
+      run_passive_scheduler(uart);
+    }
   }
 
   flush_tx(uart);

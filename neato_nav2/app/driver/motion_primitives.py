@@ -219,7 +219,7 @@ class MotionPrimitivesMixin:
         return "" if self._ready_for_motion() else "Engage robot first"
 
     def _ready_for_motion(self) -> bool:
-        return bool(self.engaged and self.auto_mode and self.sock)
+        return bool(self.engaged and self.auto_mode and self.sock and not self.wheel_drops)
 
     def _corner_creep_dims(self) -> tuple:
         from chassis_geom import chassis_corner_radius_m, chassis_front_x_m, turret_extent_front_m

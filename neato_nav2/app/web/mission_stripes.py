@@ -260,10 +260,8 @@ class MissionStripesMixin:
         return self._abort_reopened_loop(rs, ctx, q_st, zname) if q_loop_failed(q_st) else True
 
     def _reject_empty_proactive_replan(self, blocked: bool, rem_st, new_fl, stripes: list, idx: int, tracker, pose_xy: tuple, zname: str) -> bool:
-        if not empty_replan_candidates(blocked, rem_st, new_fl) or not filter_uncleaned_stripes(stripes[idx:], tracker, pose_xy):
-            return False
-        self.mgr.get_logger().info(f"[LIVE_REMAP_REPLAN] Ignoring empty proactive stripe replan for {zname}; keeping remaining uncleaned stripes")
-        return True
+        from web.mission_replan_helpers import reject_collapsed_stripe_replan
+        return reject_collapsed_stripe_replan(self, blocked, rem_st, new_fl, stripes, idx, tracker, pose_xy, zname, empty_replan_candidates, filter_uncleaned_stripes, scaled_wp_clr(self, 0.012, 0.09, 0.18))
 
     def _stripe_replan_info(self, rs: dict, ctx: dict, stripes: list, z_idx: int, zone_poly, cur: dict):
         wp, cur_env, guard = stripes[ctx["idx"]], int(cur.get("live_env_version") or 0), ctx["guard"]

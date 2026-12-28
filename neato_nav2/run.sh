@@ -20,7 +20,9 @@ ACTIVE_MIRROR_DIR="$(python3 -c "import sys; sys.path.insert(0, '/app'); from we
 mkdir -p "${ACTIVE_MAPS_DIR}" "${ACTIVE_FLOOR_DIR}"
 
 # Allow users to supply a custom floorplan map under the HA mirror directory for the active floor
-if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.yaml" ]; then
+_CANON_MAPS_DIR="$(realpath -m "${ACTIVE_MAPS_DIR}" 2>/dev/null || readlink -f "${ACTIVE_MAPS_DIR}" 2>/dev/null || echo "${ACTIVE_MAPS_DIR}")"
+_CANON_MIRROR_DIR="$(realpath -m "${ACTIVE_MIRROR_DIR}" 2>/dev/null || readlink -f "${ACTIVE_MIRROR_DIR}" 2>/dev/null || echo "${ACTIVE_MIRROR_DIR}")"
+if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ "${_CANON_MIRROR_DIR}" != "${_CANON_MAPS_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.yaml" ]; then
     MIRROR_HASH_FILE="${ACTIVE_MAPS_DIR}/.ha_mirror.sha256"
     NEW_MIRROR_HASH="$(python3 -c "import sys; sys.path.insert(0, '/app'); from web.paths import compute_map_pair_sha256; print(compute_map_pair_sha256(sys.argv[1]))" "${ACTIVE_MIRROR_DIR}")"
     OLD_MIRROR_HASH=""
@@ -32,9 +34,12 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ -f "${ACTIVE_MIRROR_DIR}/map.pgm" ] && [ -
         HA_MAP_CHANGED=1
     fi
     if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.pgm" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.yaml" ]; then
-        cp -f "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.pgm"
-        cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml"
-        printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}"
+        cp -f "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$"
+        cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$"
+        mv -f "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$" "${ACTIVE_MAPS_DIR}/map.pgm"
+        mv -f "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$" "${ACTIVE_MAPS_DIR}/map.yaml"
+        printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}.tmp.$$"
+        mv -f "${MIRROR_HASH_FILE}.tmp.$$" "${MIRROR_HASH_FILE}"
     fi
     if [ "${HA_MAP_CHANGED}" = "1" ]; then
         if [ -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ]; then

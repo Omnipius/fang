@@ -26,6 +26,14 @@ def _format_tier2_log(cur_x: float, cur_y: float, cur_yaw: float, res: dict, tie
     return ("warning", f"[LOC_RECOVER] tier={tier} old=({cur_x:.2f},{cur_y:.2f},{cur_yaw:.2f}) err={res['cur_err']:.3f}m -> new=({bx:.2f},{by:.2f},{byaw:.2f}) err={res['best_err']:.3f}m (dpos={res['dpos']:.2f}m, dyaw={res['dyaw_deg']:+.1f}deg)", True)
 
 
+def emit_guard_log(logger, lvl, msg: str) -> None:
+    """Emit guard log on separate call-site lines for ROS 2 logger severity safety."""
+    if lvl == "warning":
+        logger.warning(msg)
+    elif lvl == "info":
+        logger.info(msg)
+
+
 def format_guard_accepted_log(cur_x: float, cur_y: float, cur_yaw: float, res: dict, tier: int, skip: bool) -> tuple:
     if tier in (2, 3, 4):
         return _format_tier2_log(cur_x, cur_y, cur_yaw, res, tier, skip)
@@ -108,10 +116,46 @@ def _hazard_match_eligible(res: dict, vx: float, vth: float) -> bool:
     return vx >= 0.015 or abs(vth) >= 0.08
 
 
-def eval_terrain_hazard(res: dict, window: list, now_c: float, vx: float, vth: float, tilt_deg: float, tilt_thresh_deg: float = 3.5) -> tuple:
-    """Detect sustained multi-scan odom-vs-LIDAR mismatch or tilt climb during motion."""
-    if not _hazard_match_eligible(res, vx, vth):
-        return False, "", prune_slip_window(window, now_c)
+def _wild_jump_mag_ok(res: dict) -> bool:
+    return float(res.get("dpos", 0.0)) >= 0.18 or abs(float(res.get("dyaw_deg", 0.0))) >= 25.0
+
+
+def _tier2_wild_sample(res: dict) -> bool:
+    err_drop = float(res.get("cur_err", 0.0)) - float(res.get("best_err", 9.9))
+    return int(res.get("tier", 1)) >= 2 and float(res.get("best_err", 9.9)) < 0.095 and float(res.get("best_inlier", 0.0)) >= 0.50 and err_drop >= 0.08 and _wild_jump_mag_ok(res)
+
+
+def _unaccepted_wild_sample(res: dict, vx: float, vth: float) -> bool:
+    if res.get("accept") or (vx < 0.015 and abs(vth) < 0.08):
+        return False
+    return float(res.get("cur_err", 0.0)) >= 0.18 and float(res.get("cur_trim_err", res.get("cur_err", 0.0))) >= 0.12
+
+
+def _eval_tier2_wild_hazard(res: dict, window: list, now_c: float, tilt_deg: float) -> tuple:
+    win = prune_slip_window(window, now_c)
+    dpos, dyaw = float(res.get("dpos", 0.0)), abs(float(res.get("dyaw_deg", 0.0)))
+    win.append((now_c, dpos, dyaw))
+    n_win, span_s, _cd, _cy = _slip_window_stats(win)
+    if (n_win >= 2 and span_s >= 0.35) or tilt_deg >= 2.8:
+        return True, f"wild_tier{int(res.get('tier', 2))} n={n_win} span={span_s:.2f}s dpos={dpos:.2f}m dyaw={dyaw:.1f}deg tilt={tilt_deg:.1f}deg", []
+    return False, "", win
+
+
+def _wild_unaccepted_tripped(n_win: int, span_s: float, tilt_deg: float) -> bool:
+    return (n_win >= 3 and span_s >= 0.80) or (tilt_deg >= 2.8 and n_win >= 2 and span_s >= 0.35)
+
+
+def _eval_unaccepted_wild_hazard(res: dict, window: list, now_c: float, tilt_deg: float) -> tuple:
+    win = prune_slip_window(window, now_c)
+    cur_err = float(res.get("cur_err", 0.0))
+    win.append((now_c, min(cur_err, 0.25), 0.0))
+    n_win, span_s, _cd, _cy = _slip_window_stats(win)
+    if _wild_unaccepted_tripped(n_win, span_s, tilt_deg):
+        return True, f"wild_unaccepted n={n_win} span={span_s:.2f}s err={cur_err:.2f}m tilt={tilt_deg:.1f}deg", []
+    return False, "", win
+
+
+def _eval_tier1_hazard(res: dict, window: list, now_c: float, vth: float, tilt_deg: float, tilt_thresh_deg: float) -> tuple:
     dpos, dyaw = float(res.get("dpos", 0.0)), abs(float(res.get("dyaw_deg", 0.0)))
     err_drop = float(res.get("cur_err", 0.0)) - float(res.get("best_err", 9.9))
     if not _is_slip_sample(dpos, dyaw, err_drop):
@@ -120,6 +164,36 @@ def eval_terrain_hazard(res: dict, window: list, now_c: float, vx: float, vth: f
     win.append((now_c, dpos, dyaw))
     reason = _sustained_hazard_reason(win, tilt_deg, abs(vth), tilt_thresh_deg=tilt_thresh_deg)
     return (True, reason, []) if reason else (False, "", win)
+
+
+def eval_terrain_hazard(res: dict, window: list, now_c: float, vx: float, vth: float, tilt_deg: float, tilt_thresh_deg: float = 3.5) -> tuple:
+    """Detect sustained multi-scan odom-vs-LIDAR mismatch, wild disagreement, or tilt climb during motion."""
+    if _tier2_wild_sample(res):
+        return _eval_tier2_wild_hazard(res, window, now_c, tilt_deg)
+    if _unaccepted_wild_sample(res, vx, vth):
+        return _eval_unaccepted_wild_hazard(res, window, now_c, tilt_deg)
+    if not _hazard_match_eligible(res, vx, vth):
+        return False, "", prune_slip_window(window, now_c)
+    return _eval_tier1_hazard(res, window, now_c, vth, tilt_deg, tilt_thresh_deg)
+
+
+def _tilt_hazard_eligible(esp_mode: int, busy, now_c: float, last_hazard_ts: float) -> bool:
+    return esp_mode in (1, 2, 3) and busy not in ("dock_backup", "undock") and (now_c - last_hazard_ts) > 3.5
+
+
+def _extreme_tilt_tripped(tilt_deg: float, dur: float, tilt_thresh_deg: float) -> bool:
+    return (tilt_deg >= 6.5 and dur >= 0.25) or (tilt_deg >= max(4.5, tilt_thresh_deg + 1.0) and dur >= 0.55)
+
+
+def eval_sustained_tilt_hazard(tilt_deg: float, since_ts: float, now_c: float, esp_mode: int, busy, last_hazard_ts: float, tilt_thresh_deg: float = 3.5) -> tuple:
+    """Detect sustained extreme chassis tilt directly from IMU telemetry even with sparse LIDAR."""
+    if not _tilt_hazard_eligible(esp_mode, busy, now_c, last_hazard_ts) or tilt_deg < max(4.2, tilt_thresh_deg + 0.7):
+        return False, "", 0.0
+    t0 = since_ts if since_ts > 0.0 else now_c
+    dur = max(0.0, now_c - t0)
+    if _extreme_tilt_tripped(tilt_deg, dur, tilt_thresh_deg):
+        return True, f"sustained_extreme_tilt={tilt_deg:.1f}deg dur={dur:.2f}s", 0.0
+    return False, "", t0
 
 
 def live_env_trust_mode_from(full_ok: bool, close_ok: bool) -> str:
@@ -317,5 +391,37 @@ def stop_wheels_for_guard(driver) -> None:
             be.stop()
         return
     driver._send_line("#STOP_WHEELS")
+
+
+def trip_terrain_hazard(node, now_c: float, reason: str, log_prefix: str = "Odom-vs-LIDAR mismatch") -> None:
+    node._last_terrain_hazard_ts = node._last_bump_ts = now_c
+    stop_wheels_for_guard(node)
+    node.snag_ev.set()
+    node.move_done_ev.set()
+    if hasattr(node, "_notify_motion"):
+        node._notify_motion()
+    node.get_logger().warning(f"[TERRAIN_HAZARD] {log_prefix} ({reason}) -> stopped wheels & escaping hazard")
+
+
+def _direct_tilt_active(node) -> bool:
+    ev = getattr(node, "goal_cancel_ev", None)
+    return bool(getattr(node, "engaged", False) and getattr(node, "auto_mode", False) and not getattr(node, "wheel_drops", False) and not (ev is not None and ev.is_set()))
+
+
+def check_direct_tilt_hazard(node, now_c: float) -> bool:
+    """Trip terrain hazard directly on sustained extreme IMU tilt regardless of valid LIDAR rays."""
+    if not _direct_tilt_active(node):
+        node._sustained_tilt_since = 0.0
+        return False
+    tripped, reason, new_since = eval_sustained_tilt_hazard(
+        calibrated_tilt_deg(node), float(getattr(node, "_sustained_tilt_since", 0.0) or 0.0), now_c,
+        int(getattr(node, "esp_mode", 0)), getattr(node, "busy_maneuver", None),
+        float(getattr(node, "_last_terrain_hazard_ts", 0.0) or 0.0),
+        tilt_thresh_deg=float(getattr(node, "terrain_tilt_thresh_deg", 3.5)),
+    )
+    node._sustained_tilt_since = new_since
+    if tripped:
+        trip_terrain_hazard(node, now_c, reason, log_prefix="Extreme chassis tilt")
+    return tripped
 
 

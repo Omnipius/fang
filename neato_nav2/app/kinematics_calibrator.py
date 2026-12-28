@@ -116,14 +116,12 @@ def load_kinematics(path: str = None) -> dict:
 
 def save_kinematics(data: dict, path: str = None, mirror_path: str = None) -> dict:
     """Persist normalized kinematics atomically to active data dir and optional HA mirror."""
+    from kinematics_calibrator_helpers import should_mirror_kin
+    from web.atomic_io import atomic_write_text
     eff_path, eff_mirror = resolved_kin_paths(path, mirror_path)
     norm = _normalize_kinematics(data)
-    os.makedirs(os.path.dirname(eff_path) or ".", exist_ok=True)
-    tmp_p = f"{eff_path}.tmp.{os.getpid()}"
-    with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(norm, f, indent=2)
-    os.replace(tmp_p, eff_path)
-    if eff_mirror and os.path.isdir(os.path.dirname(eff_mirror)):
+    atomic_write_text(eff_path, json.dumps(norm, indent=2))
+    if should_mirror_kin(eff_path, eff_mirror):
         mirror_json_atomic(eff_mirror, norm)
     return norm
 

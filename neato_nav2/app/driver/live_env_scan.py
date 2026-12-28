@@ -13,7 +13,7 @@ from PIL import Image
 from driver.live_env_helpers import close_hit_flags, lookup_tilt_meta, project_scan_hits
 from driver.live_env_scan_helpers import (
     build_session_obs_dict, clean_pose_far, clear_leg_mask_on, close_hits_ready,
-    env_reconcile_sig, ir_bias_significant, ir_wall_xy_for_kin, log_if_committed, mask_diff_changed,
+    env_reconcile_sig, ir_bias_significant, ir_wall_xy_for_kin, live_env_scan_blocked, log_if_committed, mask_diff_changed,
     maybe_assign_mask, nav2_sync_due, open_floor_free_mask, open_floor_ready,
     passthrough_eligible, pinned_hit_mask, rec_arr_or_base, remove_if_exists_safe,
     right_range_val, scan_has_free_rays, should_skip_commit, stamp_pt_side_effects,
@@ -306,7 +306,7 @@ class LiveEnvScanMixin:
 
     def _update_live_env_from_scan(self, smap: dict, ranges: list, rx: float, ry: float, rth: float, force_save: bool = False, tilt_dropped=None, clear_reach=None, scan_seq=None, allow_persist: bool = True, close_hits_only: bool = False) -> bool:
         """Passively accumulate localized LIDAR hits (& free rays unless close_hits_only) into live overlay."""
-        if smap is None or ranges is None:
+        if smap is None or ranges is None or live_env_scan_blocked(self, scan_seq=scan_seq):
             return False
         with (getattr(self, "_env_lock", None) or nullcontext()):
             return self._integrate_scan_locked(smap, ranges, rx, ry, rth, force_save, tilt_dropped, clear_reach, scan_seq, allow_persist, close_hits_only=close_hits_only)

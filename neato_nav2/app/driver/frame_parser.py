@@ -69,11 +69,18 @@ class FrameParserMixin(FrameEventsMixin):
         if len(parts) >= 16:
             self.wall_sensor_mm = float(parts[15])
 
+    def _record_telem_tilt(self, pitch_raw: float, roll_raw: float):
+        self.tilt_pitch_deg, self.tilt_roll_deg = pitch_raw, roll_raw
+        kin = getattr(self, "kinematics", None) or {}
+        pz, rz = float(kin.get("imu_pitch_zero_deg", 0.0)), float(kin.get("imu_roll_zero_deg", 0.0))
+        if math.hypot(pitch_raw - pz, roll_raw - rz) >= 0.65:
+            self._last_tilt_ts = float(getattr(self, "_last_telem_ts", 0.0) or time.monotonic())
+
     def _apply_optional_telem_fields(self, parts: list):
         self._apply_telem_rpms_and_wall(parts)
         self.lds_wall_gap_mm = float(parts[16]) if len(parts) >= 17 else -1.0
         if len(parts) >= 19:
-            self.tilt_pitch_deg, self.tilt_roll_deg = float(parts[17]), float(parts[18])
+            self._record_telem_tilt(float(parts[17]), float(parts[18]))
 
     def _notify_motion(self):
         cond = getattr(self, "_motion_cond", None)
@@ -110,6 +117,9 @@ class FrameParserMixin(FrameEventsMixin):
         self._apply_fuel_sample(float(parts[9]))
         self.esp_mode, self.esp_wp_idx = int(parts[10]), int(parts[11])
         self._apply_optional_telem_fields(parts)
+        from driver.localization_helpers import check_direct_tilt_hazard
+        if hasattr(self, "snag_ev") and hasattr(self, "move_done_ev") and hasattr(self, "_send_line"):
+            check_direct_tilt_hazard(self, self._last_telem_ts)
         self._maybe_latch_wheel_drop_err()
         self._update_amcl_from_tf()
         self.motion_tracker.record_telemetry(ox, oy, oth, self.amcl_pose, vx_s, vth_s, bmask, self.wheel_drops, self.esp_mode, self.vac_rpm, self.brush_rpm, self.wall_sensor_mm, self.lds_hz, lds_wall_gap_mm=self.lds_wall_gap_mm)
@@ -301,7 +311,7 @@ class FrameParserMixin(FrameEventsMixin):
                 f"dropped {dropped_cnt}/{valid} rays (clearing to z-band)"
             )
 
-    def _store_scan_tilt_by_seq(self, seq: int, tilt_dropped, clear_reach):
+    def _store_scan_tilt_by_seq(self, seq: int, tilt_dropped, clear_reach, scan_tilt_deg: float = 0.0, dropped_cnt: int = 0):
         tmap = getattr(self, "_scan_tilt_by_seq", None)
         if tmap is None:
             tmap = {}
@@ -309,16 +319,23 @@ class FrameParserMixin(FrameEventsMixin):
         tmap[seq] = (tilt_dropped, clear_reach)
         while len(tmap) > 8:
             tmap.pop(min(tmap.keys()), None)
+        imap = getattr(self, "_scan_tilt_info_by_seq", None)
+        if imap is None:
+            imap = {}
+            self._scan_tilt_info_by_seq = imap
+        imap[seq] = (float(scan_tilt_deg), int(dropped_cnt))
+        while len(imap) > 8:
+            imap.pop(min(imap.keys()), None)
 
     @staticmethod
     def _count_finite_ranges(ranges: list) -> int:
         return sum(1 for r in ranges if math.isfinite(r))
 
-    def _queue_chamfer_scan(self, ranges: list, scan_odom: tuple, tilt_dropped, clear_reach):
+    def _queue_chamfer_scan(self, ranges: list, scan_odom: tuple, tilt_dropped, clear_reach, scan_tilt_deg: float = 0.0, dropped_cnt: int = 0):
         with self._chamfer_lock:
             next_seq = int(getattr(self, "_last_scan_seq", 0)) + 1
             self._last_scan_seq, self._last_scan_odom = next_seq, scan_odom
-            self._store_scan_tilt_by_seq(next_seq, tilt_dropped, clear_reach)
+            self._store_scan_tilt_by_seq(next_seq, tilt_dropped, clear_reach, scan_tilt_deg=scan_tilt_deg, dropped_cnt=dropped_cnt)
             self._chamfer_scan = (
                 list(ranges), scan_odom[0], scan_odom[1], scan_odom[2],
                 abs(self.vth), self.valid_rays, next_seq,
@@ -346,6 +363,10 @@ class FrameParserMixin(FrameEventsMixin):
         blind = (getattr(self, "kinematics", None) or {}).get("blind_sectors_deg")
         return raw_ranges, self._mask_blind_sectors(raw_ranges, blind, valid)
 
+    def _record_scan_tilt_ts(self, scan_tilt_deg: float, dropped_cnt: int, now_m: float):
+        if scan_tilt_deg >= 0.65 or dropped_cnt > 0:
+            self._last_tilt_ts = now_m
+
     def _dispatch_scan_frame(self, frame: str):
         if getattr(self, "_engage_handshake_active", False) or "|" not in frame:
             return
@@ -362,13 +383,15 @@ class FrameParserMixin(FrameEventsMixin):
         dt = self._record_scan_rate(now_m)
         lx_off, ly_off = self._laser_offset()
         ranges, tilt_dropped, clear_reach, dropped_cnt = filter_scan_by_tilt(raw_ranges, scan_pitch, scan_roll, lx_off=lx_off, ly_off=ly_off, r_min=r_min, r_max=r_max)
+        scan_tilt_deg = math.hypot(float(scan_pitch), float(scan_roll))
+        self._record_scan_tilt_ts(scan_tilt_deg, dropped_cnt, now_m)
         self._log_tilt_filtered(scan_pitch, scan_roll, dropped_cnt, valid, now_m)
         self.valid_rays, self.last_ranges = self._count_finite_ranges(ranges), ranges
         self._sync_init_amcl_if_needed()
         self.latest_scan_xy = self._project_scan_xy(ranges, *scan_odom)
         kw = {"tilt_dropped": tilt_dropped, "clear_reach": clear_reach} if dropped_cnt > 0 else {}
         self._publish_scan_msg(ranges, dt, **kw)
-        self._queue_chamfer_scan(ranges, scan_odom, tilt_dropped, clear_reach)
+        self._queue_chamfer_scan(ranges, scan_odom, tilt_dropped, clear_reach, scan_tilt_deg=scan_tilt_deg, dropped_cnt=dropped_cnt)
 
     def _build_scan_msg(self, ranges: list, dt: float, stamp) -> LaserScan:
         msg = LaserScan()

@@ -290,13 +290,19 @@ def _remove_tmp_quiet(path: str) -> None:
 
 
 def mirror_json_atomic(mirror_path: str, norm: dict):
-    mtmp = f"{mirror_path}.tmp.{os.getpid()}"
+    from web.atomic_io import atomic_write_text
     try:
-        with open(mtmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(norm, f, indent=2)
-        os.replace(mtmp, mirror_path)
+        atomic_write_text(mirror_path, json.dumps(norm, indent=2))
     except Exception:
-        _remove_tmp_quiet(mtmp)
+        pass
+
+
+def should_mirror_kin(eff_path: str, eff_mirror: str) -> bool:
+    from web.atomic_io import same_dir
+    if not eff_mirror or not os.path.isabs(eff_mirror):
+        return False
+    m_dir = os.path.dirname(os.path.abspath(eff_mirror))
+    return os.path.isdir(m_dir) and not same_dir(m_dir, os.path.dirname(os.path.abspath(eff_path)))
 
 
 def _is_unit_kv(parts: list) -> bool:

@@ -240,23 +240,18 @@ class AutoCalibrator:
     def stop(self):
         with self._lock:
             self._stop_ev.set()
-            drv = self._driver
-        if drv is not None:
-            stop_driver_motion(drv)
+            drv, th = self._driver, self._thread
+        if drv is not None: stop_driver_motion(drv)
+        if th is not None and th.is_alive() and th is not threading.current_thread(): th.join(timeout=2.0)
 
     def start(self, driver):
         with self._lock:
-            if self.active:
-                return False
-            self.active = True
-            self.error = ""
-            self._driver = driver
-            self.phase = "starting"
-            self.message = "Starting autonomous calibration"
+            if self.active or getattr(driver, "busy_maneuver", None): return False
+            self.active, self.error, self._driver = True, "", driver
+            self.phase, self.message = "starting", "Starting autonomous calibration"
             self._stop_ev.clear()
             cancel_ev = getattr(driver, "goal_cancel_ev", None)
-            if cancel_ev is not None:
-                cancel_ev.clear()
+            if cancel_ev is not None: cancel_ev.clear()
             self._thread = threading.Thread(target=self.run_sync, args=(driver, False), daemon=True)
             self._thread.start()
             return True
@@ -295,7 +290,7 @@ class AutoCalibrator:
     def _phase1_spin(self, driver, base: dict) -> dict:
         self._set_state("spin", "Running 13-step 360-deg spin kinematics solve")
         r_lo, r_hi = self._lds_bounds(driver)
-        if not ensure_spin_room(driver, base, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi)):
+        if not ensure_spin_room(driver, base, lambda rng, lo_d, hi_d: _arc_min(rng, lo_d, hi_d, r_lo, r_hi), aborted_fn=lambda: self._aborted(driver)):
             return {}
         return self._collect_and_solve_spin(driver, base)
 
@@ -362,7 +357,7 @@ class AutoCalibrator:
         apply_side_ir_if_ready(driver, d_side_m, float(getattr(driver, "wall_sensor_mm", 255.0)), getattr(driver, "bumpers", None) or {}, cand, r_lo, r_hi, analyze_right_wall, solve_ir_linear_fit, _ranges_to_lds_pts, _log)
 
     def _measure_rear_wall_if_touched(self, driver, mv: dict, cand: dict):
-        if mv.get("status") not in ("stalled", "touch"):
+        if mv.get("status") != "stalled":
             return
         if hasattr(driver, "_wait_fresh_scan"):
             driver._wait_fresh_scan(timeout=1.5)
