@@ -217,7 +217,6 @@ def write_runtime_nav2_params(
     with open(base_path, "r", encoding="utf-8-sig") as f:
         text = f.read()
     updated = _apply_nav2_overrides(text, k, r_min, r_max, map_paths=_active_map_paths_if_present(map_paths))
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-    with open(target, "w", encoding="utf-8", newline="\n") as f:
-        f.write(updated)
+    from web.atomic_io import atomic_write_text
+    atomic_write_text(target, updated)
     return target

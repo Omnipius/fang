@@ -399,8 +399,15 @@ def bumper_dict_to_bits(bumpers: dict) -> dict:
     }
 
 
+def _finite_col_count(samples: list, col: int) -> int:
+    return sum(1 for s in samples if len(s) > col and math.isfinite(float(s[col])))
+
+
 def imu_samples_valid(samples: list, ok: bool) -> bool:
-    return bool(ok and finite_col(samples, 0) and finite_col(samples, 1))
+    if not ok or len(samples) < 5:
+        return False
+    need = max(5, (len(samples) + 1) // 2)
+    return _finite_col_count(samples, 0) >= need and _finite_col_count(samples, 1) >= need
 
 
 def cal_entry_busy(driver, owns_busy: bool) -> bool:

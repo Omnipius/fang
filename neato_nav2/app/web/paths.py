@@ -72,43 +72,32 @@ _MIRROR_OPTIONAL_PRUNE = (
 
 
 def _mirror_needs_sync(maps_dir: str, mirror_dir: str) -> str:
-    from web.atomic_io import same_dir
-    if not mirror_dir or same_dir(mirror_dir, maps_dir): return ""
-    new_hash = compute_map_pair_sha256(mirror_dir)
-    return "" if (not new_hash or new_hash == _read_text_quiet(os.path.join(maps_dir, ".ha_mirror.sha256"))) else new_hash
+    from web.paths_cleanup import mirror_needs_sync
+    return mirror_needs_sync(maps_dir, mirror_dir, compute_map_pair_sha256, _read_text_quiet)
 
 
 def _prune_stale_mirror_file(mirror_dir: str, dst_dir: str, name: str) -> None:
     dst = os.path.join(dst_dir, name)
-    if not os.path.isfile(os.path.join(mirror_dir, name)) and os.path.isfile(dst):
-        os.remove(dst)
+    if not os.path.isfile(os.path.join(mirror_dir, name)) and os.path.isfile(dst): os.remove(dst)
 
 
 def _sync_dock_and_raw_backup(maps_dir: str, floor_dir: str, mirror_dir: str) -> None:
-    mir_raw = os.path.join(mirror_dir, "map.raw.pgm")
-    dst_raw = os.path.join(maps_dir, "map.raw.pgm")
-    if not os.path.isfile(mir_raw):
-        _copy_if_exists(os.path.join(maps_dir, "map.pgm"), dst_raw)
-    mir_dock = os.path.join(mirror_dir, "dock_calibration.json")
-    dst_dock = os.path.join(floor_dir, "dock_calibration.json")
-    if os.path.isfile(mir_dock):
-        _copy_if_exists(mir_dock, dst_dock)
-    elif os.path.isfile(dst_dock):
-        os.remove(dst_dock)
+    mir_raw, dst_raw = os.path.join(mirror_dir, "map.raw.pgm"), os.path.join(maps_dir, "map.raw.pgm")
+    if not os.path.isfile(mir_raw): _copy_if_exists(os.path.join(maps_dir, "map.pgm"), dst_raw)
+    mir_dock, dst_dock = os.path.join(mirror_dir, "dock_calibration.json"), os.path.join(floor_dir, "dock_calibration.json")
+    if os.path.isfile(mir_dock): _copy_if_exists(mir_dock, dst_dock)
+    elif os.path.isfile(dst_dock): os.remove(dst_dock)
 
 
 def sync_floor_mirror_if_changed(maps_dir: str, floor_dir: str, mirror_dir: str) -> bool:
     """Sync custom map files placed in a floor's HA mirror directory when map hash changed."""
-    if not _mirror_needs_sync(maps_dir, mirror_dir):
-        return False
-    for name in _MIRROR_SYNC_FILES:
-        _copy_if_exists(os.path.join(mirror_dir, name), os.path.join(maps_dir, name))
-    for name in _MIRROR_OPTIONAL_PRUNE:
-        _prune_stale_mirror_file(mirror_dir, maps_dir, name)
+    from web.paths_cleanup import sync_mirror_files
+    if not _mirror_needs_sync(maps_dir, mirror_dir): return False
+    sync_mirror_files(mirror_dir, maps_dir, _copy_if_exists)
+    for name in _MIRROR_OPTIONAL_PRUNE: _prune_stale_mirror_file(mirror_dir, maps_dir, name)
     _sync_dock_and_raw_backup(maps_dir, floor_dir, mirror_dir)
     lp = os.path.join(maps_dir, "last_pose.json")
-    if os.path.exists(lp):
-        os.remove(lp)
+    if os.path.exists(lp): os.remove(lp)
     write_mirror_hash(maps_dir, mirror_dir)
     return True
 
@@ -326,12 +315,17 @@ def _seed_placeholder_if_missing(maps_dir: str) -> None:
     for fname in ("map.pgm", "map.yaml", "keepout_mask.pgm", "keepout_mask.yaml"):
         _copy_if_missing(os.path.join(_PLACEHOLDER_MAPS_DIR, fname), os.path.join(maps_dir, fname))
 
+def _valid_floors_list_strict(data) -> list:
+    from web.paths_cleanup import valid_floors_list_strict
+    return valid_floors_list_strict(data, _floor_slug_if_valid)
+
+
 def ensure_floors_migrated(data_dir: str = None) -> dict:
     """Idempotently migrate legacy /data/{maps,zones.json,dock_calibration.json} to main_floor."""
     dd = data_dir or get_data_dir()
     if has_floors_index(dd):
         from web.paths_cleanup import require_valid_floors_index
-        require_valid_floors_index(_index_path(dd), _read_json_safe, _valid_floors_list)
+        require_valid_floors_index(_index_path(dd), _read_json_safe, _valid_floors_list_strict)
         idx = load_floors_index(dd)
         md = floor_paths(idx.get("active_floor"), dd)["maps_dir"]
         os.makedirs(md, exist_ok=True); _seed_placeholder_if_missing(md)
@@ -491,4 +485,6 @@ def delete_floor(floor_id: str, data_dir: str = None) -> dict:
     idx["floors"] = [f for f in idx["floors"] if f.get("id") != fid]
     save_floors_index(idx, dd)
     _cleanup_deleted_floor_dirs(fid, dd, _floor_ids_set(idx))
+    from robot_profiles import clear_deleted_floor_refs
+    clear_deleted_floor_refs(fid, idx["active_floor"], dd)
     return {"deleted": fid, "active_floor": idx["active_floor"]}

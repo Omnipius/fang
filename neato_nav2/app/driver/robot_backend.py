@@ -351,12 +351,16 @@ class StandardRos2Backend(RobotBackend):
             return d._mask_blind_sectors(ranges, blind, valid)
         return valid
 
-    @staticmethod
-    def _external_scan_frozen(d, ranges: list, valid: int, odom: tuple, now_m: float) -> bool:
+    def _stop_on_frozen_scan(self, d) -> None:
+        if getattr(d, "engaged", False) or getattr(d, "nav_state", "") == "navigating":
+            self.stop_wheels()
+
+    def _external_scan_frozen(self, d, ranges: list, valid: int, odom: tuple, now_m: float) -> bool:
         if not (hasattr(d, "_scan_signature") and hasattr(d, "_is_frozen_scan")):
             return False
         sig = d._scan_signature(ranges)
         if d._is_frozen_scan(sig, valid, odom, now_m):
+            self._stop_on_frozen_scan(d)
             return True
         if hasattr(d, "_reset_frozen_scan"):
             d._reset_frozen_scan(sig, odom)

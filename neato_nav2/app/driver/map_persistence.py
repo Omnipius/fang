@@ -21,6 +21,7 @@ from map_layers import (
 def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
     from web.atomic_io import _fsync_quiet, atomic_write_pgm_yaml_pair, rm_quiet, tmp_path_for
     os.makedirs(d, exist_ok=True)
+    atomic_write_pgm_yaml_pair(os.path.join(d, "map.pgm"), img, os.path.join(d, "map.yaml"), yaml_text)
     for name, im in (("map.raw.pgm", raw_img), ("map_display.pgm", disp_img)):
         p = os.path.join(d, name)
         tmp = tmp_path_for(p, ".pgm")
@@ -31,7 +32,6 @@ def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
             os.replace(tmp, p)
         finally:
             rm_quiet(tmp)
-    atomic_write_pgm_yaml_pair(os.path.join(d, "map.pgm"), img, os.path.join(d, "map.yaml"), yaml_text)
 
 
 def _remove_if_exists(path: str):

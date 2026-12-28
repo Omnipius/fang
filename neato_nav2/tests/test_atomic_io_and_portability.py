@@ -130,3 +130,45 @@ class AtomicIoAndPortabilityTests(unittest.TestCase):
             self.assertFalse(_sync_yaml_image_if_needed(pgm, yml, {"image": "map.pgm", "resolution": 0.05, "origin": [-1.23456, -2.34567, 0.0]}))
             with open(yml, "r", encoding="utf-8") as fp:
                 self.assertEqual(fp.read(), raw)
+
+    def test_pair_rollback_uses_backup_rename_and_mirror_slug_validation(self):
+        from web.atomic_io import atomic_copy_pair
+        from web.paths_cleanup import valid_floors_list_strict, mirror_needs_sync
+        with tempfile.TemporaryDirectory() as td:
+            sa, sb = os.path.join(td, "sa"), os.path.join(td, "sb")
+            da, db = os.path.join(td, "da"), os.path.join(td, "db")
+            for p, b in ((sa, b"newA"), (sb, b"newB"), (da, b"oldA"), (db, b"oldB")):
+                with open(p, "wb") as fp:
+                    fp.write(b)
+            real_replace = os.replace
+            def _fail_second(src, dst):
+                if dst == db:
+                    raise OSError("ENOSPC")
+                return real_replace(src, dst)
+            with patch("web.atomic_io.os.replace", side_effect=_fail_second):
+                with self.assertRaises(OSError):
+                    atomic_copy_pair(sa, sb, da, db)
+            with open(da, "rb") as fa, open(db, "rb") as fb:
+                self.assertEqual((fa.read(), fb.read()), (b"oldA", b"oldB"))
+        colliding = {"floors": [{"id": "floor-1"}, {"id": "floor_1"}]}
+        self.assertEqual(valid_floors_list_strict(colliding, lambda fl: fl["id"].replace("-", "_")), [])
+        def _boom(_d):
+            raise OSError("stale mount")
+        self.assertEqual(mirror_needs_sync("a", "b", _boom, lambda _p: ""), "")
+
+    def test_diagnostics_non_dict_fault_and_rotated_dock_cleanup(self):
+        from diagnostics import DiagnosticsStore
+        from map_yaml import _refresh_normalized_companions
+        with tempfile.TemporaryDirectory() as td:
+            ds = DiagnosticsStore(td)
+            with open(ds.fault_path, "w", encoding="utf-8") as fp:
+                fp.write("[1, 2, 3]")
+            self.assertIsNone(ds.load_last_fault_full())
+            self.assertIsNone(ds.load_active_error())
+            maps_d = os.path.join(td, "maps")
+            os.makedirs(maps_d, exist_ok=True)
+            dock_parent = os.path.join(td, "dock_calibration.json")
+            with open(dock_parent, "w", encoding="utf-8") as fp:
+                fp.write("{}")
+            _refresh_normalized_companions(os.path.join(maps_d, "map.pgm"), rotated=True)
+            self.assertFalse(os.path.exists(dock_parent))

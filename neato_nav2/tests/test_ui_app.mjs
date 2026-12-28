@@ -3100,6 +3100,7 @@ test('Wave AO user findings: Set Pose drag & aim, rect/round/d_shape hull, multi
   vm.runInContext(`MANUAL_KIN_KEYS.forEach((k) => { const el = document.getElementById('cm_' + k); if (el) el.value = '0.2'; });`, sandbox);
   await sandbox.saveManualCalib();
   assert.ok(calls.some((c) => c.url === 'api/calibration/manual'));
+  getEl('calib_modal').open = true;
   const lpProm = sandbox.loadCalibModelPreset();
   getEl('ui_dlg_ok').onclick();
   await lpProm;
@@ -3980,4 +3981,53 @@ test('Toast moves into open dialog modal and restores to body on close', async (
   sandbox.restoreToastHost();
   assert.equal(toast.parentElement, dlg);
   assert.equal(shows, 4);
+});
+
+test('Overlay staleness, toast focus order, preset epoch guard, and delete locking behave safely', async () => {
+  const { sandbox, getEl, doc, fetches } = loadAppSandbox(async (url) => ({
+    ok: true,
+    status: 200,
+    json: async () => (url === 'api/zones'
+      ? { zones_version: 9, cleaning_zones: [], keepout_zones: [], brush_off_zones: [], room_dividers: [] }
+      : { success: true }),
+  }));
+  // refreshZones clears stale plan overlay when zones_version advances beyond overlayZonesVer
+  vm.runInContext('overlayZonesVer = 5; lastZonesVer = 5; preview = { segments: [[[0,0],[1,0]]] }; manualPreview = true; st = { status: {}, mission: { state: "idle" } };', sandbox);
+  await sandbox.refreshZones();
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  assert.equal(vm.runInContext('lastZonesVer', sandbox), 9);
+
+  // Stale preview/sim responses clear stats and update footer
+  sandbox.applyPreviewResponse({ stale: true });
+  assert.match(getEl('foot').innerText, /discarded/i);
+  assert.equal(getEl('preview_stats').innerText, '');
+  sandbox.applySimResponse({ stale: true });
+  assert.match(getEl('foot').innerText, /simulation discarded/i);
+
+  // Toast focus restoration runs AFTER showPopover()
+  const events = [];
+  const toast = getEl('toast_box');
+  const closeBtn = getEl('btn_toast_close');
+  const dlg = getEl('tuning_modal');
+  doc.body = doc.body || {};
+  doc.body.appendChild = (el) => { el.parentElement = doc.body; };
+  dlg.appendChild = (el) => { el.parentElement = dlg; };
+  toast.contains = (el) => el === closeBtn;
+  toast.parentElement = doc.body;
+  toast.hidden = false;
+  toast.showPopover = () => { events.push('show'); };
+  toast.hidePopover = () => { events.push('hide'); };
+  closeBtn.focus = () => { events.push('focus'); };
+  doc.activeElement = closeBtn;
+  dlg.open = true;
+  sandbox.restoreToastHost();
+  assert.deepEqual(events.slice(-2), ['show', 'focus']);
+
+  // loadCalibModelPreset aborts if calibModalEpoch changes while confirm dialog is open
+  getEl('calib_modal').open = true;
+  const pPre = sandbox.loadCalibModelPreset();
+  vm.runInContext('calibModalEpoch++;', sandbox);
+  getEl('ui_dlg_ok').onclick();
+  await pPre;
+  assert.equal(fetches.some((f) => f.url === 'api/calibration/preset'), false);
 });

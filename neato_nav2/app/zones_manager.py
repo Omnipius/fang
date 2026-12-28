@@ -85,6 +85,7 @@ class ZonesManager:
     def __init__(self, path: str = None):
         self.path = path if path is not None else active_paths()["zones_json"]
         self.lock = threading.RLock()
+        self._corrupt_on_disk = False
         self.data = self._load_or_init()
 
     def _default_data(self) -> dict:
@@ -127,17 +128,30 @@ class ZonesManager:
 
     def _load_or_init(self) -> dict:
         with self.lock:
-            loaded = self._try_load_existing() if os.path.exists(self.path) else None
-            if loaded is not None:
-                return loaded
+            if os.path.exists(self.path):
+                loaded = self._try_load_existing()
+                if loaded is not None:
+                    return loaded
+                self._corrupt_on_disk = True
+                return self._default_data()
             data = self._default_data()
             self._save_locked(data)
             return data
 
     def _save_locked(self, data: dict = None):
+        if getattr(self, "_corrupt_on_disk", False):
+            raise RuntimeError("zones.json is corrupt or unreadable; refusing to overwrite")
+        payload = self.data if data is None else data
+        _atomic_write_text(self.path, json.dumps(payload, indent=2) + "\n")
         if data is not None:
             self.data = data
-        _atomic_write_text(self.path, json.dumps(self.data, indent=2) + "\n")
+
+    def _save_or_restore(self, prev: dict):
+        try:
+            self._save_locked()
+        except (OSError, RuntimeError):
+            self.data = prev
+            raise
 
     def get_all(self) -> dict:
         with self.lock:
@@ -165,14 +179,10 @@ class ZonesManager:
         return [self._parse_poly_vertex(pt) for pt in poly]
 
     @staticmethod
-    def _parse_divider_pt(pt) -> list:
-        return _parse_coord_pair(pt, "Divider")
-
+    def _parse_divider_pt(pt) -> list: return _parse_coord_pair(pt, "Divider")
     def _clean_divider_points(self, points) -> list:
-        if not isinstance(points, list) or len(points) < 2:
-            raise ValueError("Divider must have at least 2 [x, y] points")
+        if not isinstance(points, list) or len(points) < 2: raise ValueError("Divider must have at least 2 [x, y] points")
         return [self._parse_divider_pt(pt) for pt in points]
-
     @staticmethod
     def _find_idx_by_id(entries: list, item_id: str) -> int:
         return next((i for i, z in enumerate(entries) if isinstance(z, dict) and z.get("id") == item_id), -1)
@@ -181,8 +191,9 @@ class ZonesManager:
         idx = self._find_idx_by_id(existing, zid)
         if idx < 0:
             return None
+        prev = copy.deepcopy(self.data)
         existing[idx] = entry
-        self._save_locked()
+        self._save_or_restore(prev)
         return copy.deepcopy(entry)
 
     @staticmethod
@@ -197,6 +208,7 @@ class ZonesManager:
 
     def _upsert_poly_zone(self, key: str, default_name: str, slug_fb: str, zone: dict, update_only: bool = False) -> dict:
         with self.lock:
+            prev = copy.deepcopy(self.data)
             existing = self._ensure_list_field(key)
             raw_id, entry = self._build_poly_zone_entry(default_name, slug_fb, zone, existing)
             replaced = self._replace_zone_by_id(existing, entry["id"], entry) if raw_id else None
@@ -205,16 +217,17 @@ class ZonesManager:
             if update_only:
                 raise KeyError(f"{default_name} '{raw_id or entry['id']}' not found")
             existing.append(entry)
-            self._save_locked()
+            self._save_or_restore(prev)
             return copy.deepcopy(entry)
 
     def _toggle_poly_locked(self, key: str, zone_id: str, enabled):
+        prev = copy.deepcopy(self.data)
         z = self._find_by_id(self._ensure_list_field(key), zone_id)
         if z is None:
             return None
         cur = zone_is_enabled(z)
         z["enabled"] = (not cur) if enabled is None else _parse_enabled(enabled, cur)
-        self._save_locked()
+        self._save_or_restore(prev)
         return copy.deepcopy(z)
 
     def _toggle_poly_zone(self, key: str, label: str, zone_id: str, enabled=None) -> dict:
@@ -226,41 +239,32 @@ class ZonesManager:
 
     def _delete_poly_zone(self, key: str, zone_id: str) -> bool:
         with self.lock:
+            prev = copy.deepcopy(self.data)
             existing = self._ensure_list_field(key)
             before = len(existing)
             self.data[key] = [z for z in existing if not isinstance(z, dict) or z.get("id") != zone_id]
             if len(self.data[key]) == before:
                 return False
-            self._save_locked()
+            self._save_or_restore(prev)
             return True
 
-    def upsert_keepout(self, zone: dict, update_only: bool = False) -> dict:
-        return self._upsert_poly_zone("keepout_zones", "Keep-Out", "keepout", zone, update_only=update_only)
-
-    def toggle_keepout(self, zone_id: str, enabled=None) -> dict:
-        return self._toggle_poly_zone("keepout_zones", "Keep-out zone", zone_id, enabled)
-
-    def delete_keepout(self, zone_id: str) -> bool:
-        return self._delete_poly_zone("keepout_zones", zone_id)
-
-    def upsert_brush_off(self, zone: dict, update_only: bool = False) -> dict:
-        return self._upsert_poly_zone("brush_off_zones", "Brush-Off", "brush_off", zone, update_only=update_only)
-
-    def toggle_brush_off(self, zone_id: str, enabled=None) -> dict:
-        return self._toggle_poly_zone("brush_off_zones", "Brush-off zone", zone_id, enabled)
-
-    def delete_brush_off(self, zone_id: str) -> bool:
-        return self._delete_poly_zone("brush_off_zones", zone_id)
+    def upsert_keepout(self, zone: dict, update_only: bool = False) -> dict: return self._upsert_poly_zone("keepout_zones", "Keep-Out", "keepout", zone, update_only=update_only)
+    def toggle_keepout(self, zone_id: str, enabled=None) -> dict: return self._toggle_poly_zone("keepout_zones", "Keep-out zone", zone_id, enabled)
+    def delete_keepout(self, zone_id: str) -> bool: return self._delete_poly_zone("keepout_zones", zone_id)
+    def upsert_brush_off(self, zone: dict, update_only: bool = False) -> dict: return self._upsert_poly_zone("brush_off_zones", "Brush-Off", "brush_off", zone, update_only=update_only)
+    def toggle_brush_off(self, zone_id: str, enabled=None) -> dict: return self._toggle_poly_zone("brush_off_zones", "Brush-off zone", zone_id, enabled)
+    def delete_brush_off(self, zone_id: str) -> bool: return self._delete_poly_zone("brush_off_zones", zone_id)
 
     def _replace_cleaning_zone_locked(self, existing: list, zid: str, entry: dict, zone: dict = None):
         idx = self._find_idx_by_id(existing, zid)
         if idx < 0:
             return None
+        prev = copy.deepcopy(self.data)
         if zone is not None:
             merge_cleaning_zone_fields(existing[idx], entry, zone)
         existing[idx] = entry
         self._sync_renamed_label(zid, zid, entry["name"], entry["color"] if entry.get("color_custom") else "", entry)
-        self._save_locked()
+        self._save_or_restore(prev)
         return copy.deepcopy(entry)
 
     def _resolve_cleaning_zone_id(self, zone: dict, name: str, existing: list) -> str:
@@ -275,29 +279,32 @@ class ZonesManager:
 
     def upsert_cleaning_zone(self, zone: dict) -> dict:
         with self.lock:
+            prev = copy.deepcopy(self.data)
             existing = self._ensure_list_field("cleaning_zones")
             entry = self._new_cleaning_zone_entry(zone, existing)
             replaced = self._replace_cleaning_zone_locked(existing, entry["id"], entry, zone)
             if replaced is not None:
                 return replaced
             existing.append(entry)
-            self._save_locked()
+            self._save_or_restore(prev)
             return copy.deepcopy(entry)
 
     def delete_cleaning_zone(self, zone_id: str) -> bool:
         with self.lock:
+            prev = copy.deepcopy(self.data)
             existing = self._ensure_list_field("cleaning_zones")
             before = len(existing)
             self.data["cleaning_zones"] = [z for z in existing if not isinstance(z, dict) or z.get("id") != zone_id]
             if len(self.data["cleaning_zones"]) == before:
                 return False
-            self._save_locked()
+            self._save_or_restore(prev)
             return True
 
     def clear_cleaning_zones(self) -> dict:
         with self.lock:
+            prev = copy.deepcopy(self.data)
             self.data["cleaning_zones"] = []
-            self._save_locked()
+            self._save_or_restore(prev)
             return copy.deepcopy(self.data)
 
     def reset_default_rooms(self) -> dict:
@@ -317,44 +324,50 @@ class ZonesManager:
         """Partition the cleanable floor mask along wall-to-wall dividers into wall-hugging rooms."""
         mp = self._default_map_pgm(map_pgm)
         with self.lock:
+            prev = copy.deepcopy(self.data)
             had_prev = bool(self.data.get("cleaning_zones") or self.data.get("room_labels"))
             new_zones = partition_rooms_data(self.data, meta, mp, _slugify, self._unique_id)
             if new_zones or (had_prev and not self.data.get("cleaning_zones")):
-                self._save_locked()
+                self._save_or_restore(prev)
             return copy.deepcopy(new_zones)
+
+    def _recompute_and_save_locked(self, prev: dict, meta: dict, mp: str) -> list:
+        try:
+            zones = self.recompute_rooms(meta, mp)
+            self._save_or_restore(prev)
+            return zones
+        except (OSError, RuntimeError):
+            self.data = prev
+            raise
 
     def add_divider(self, points: list, meta: dict, map_pgm: str = None) -> dict:
         pts, mp = self._clean_divider_points(points), self._default_map_pgm(map_pgm)
         with self.lock:
+            prev = copy.deepcopy(self.data)
             divs = self._ensure_list_field("room_dividers")
             pts = snap_divider_endpoints_to_walls(pts, divs, meta, mp)
             did = self._unique_id("div", {d.get("id") for d in divs if isinstance(d, dict) and d.get("id")})
             created = {"id": did, "points": pts}
             divs.append(created)
-            zones = self.recompute_rooms(meta, mp)
-            self._save_locked()
+            zones = self._recompute_and_save_locked(prev, meta, mp)
             return {"divider": copy.deepcopy(created), "cleaning_zones": zones}
 
     def delete_divider(self, div_id: str, meta: dict, map_pgm: str = None) -> tuple:
         mp = self._default_map_pgm(map_pgm)
         with self.lock:
+            prev = copy.deepcopy(self.data)
             divs = self._ensure_list_field("room_dividers")
             before = len(divs)
             self.data["room_dividers"] = [d for d in divs if not isinstance(d, dict) or d.get("id") != div_id]
-            if len(self.data["room_dividers"]) == before:
-                return False, copy.deepcopy(self.data.get("cleaning_zones", []))
-            zones = self.recompute_rooms(meta, mp)
-            self._save_locked()
-            return True, zones
+            if len(self.data["room_dividers"]) == before: return False, copy.deepcopy(self.data.get("cleaning_zones", []))
+            return True, self._recompute_and_save_locked(prev, meta, mp)
 
     def clear_dividers(self, meta: dict, map_pgm: str = None) -> list:
         mp = self._default_map_pgm(map_pgm)
         with self.lock:
-            self.data["room_dividers"] = []
-            self.data["room_labels"] = []
-            zones = self.recompute_rooms(meta, mp)
-            self._save_locked()
-            return zones
+            prev = copy.deepcopy(self.data)
+            self.data["room_dividers"] = []; self.data["room_labels"] = []
+            return self._recompute_and_save_locked(prev, meta, mp)
 
     @staticmethod
     def _apply_rename_entry(entry: dict, new_id: str, clean_name: str, color: str):
@@ -394,13 +407,14 @@ class ZonesManager:
         labels.append(entry)
 
     def _rename_room_locked(self, room_id: str, clean_name: str, color: str) -> dict:
+        prev = copy.deepcopy(self.data)
         zones_list = self._ensure_list_field("cleaning_zones")
         target = self._find_by_id(zones_list, room_id)
         if target is None:
             raise KeyError(f"Room '{room_id}' not found")
         self._apply_rename_entry(target, room_id, clean_name, color)
         self._sync_renamed_label(room_id, room_id, clean_name, color, target)
-        self._save_locked()
+        self._save_or_restore(prev)
         return copy.deepcopy(target)
 
     def rename_room(self, room_id: str, new_name: str, color: str = None) -> dict:

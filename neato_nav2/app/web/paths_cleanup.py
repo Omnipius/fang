@@ -78,3 +78,62 @@ def remove_floor_mirror_dir(fid: str, dd: str, remaining_ids, base: str, default
     target = mirror_dir_fn(fid, dd)
     if _can_remove_non_default_mirror(target, base, dd, rem, floor_paths_fn):
         remove_dir_if_exists(target)
+
+
+MIRROR_MAP_PAIRS = (
+    ("map.pgm", "map.yaml"),
+    ("map_lidar.pgm", "map_lidar.yaml"),
+    ("map_ir.pgm", "map_ir.yaml"),
+)
+MIRROR_SINGLE_FILES = (
+    "map.raw.pgm", "map_display.pgm",
+    "furniture_outlines.json", "sensor_features.json", "map_aux.npz",
+    "map.posegraph", "map.data",
+)
+
+
+def copy_mirror_pair_if_present(mirror_dir: str, maps_dir: str, a: str, b: str, copy_single_fn) -> None:
+    from web.atomic_io import atomic_copy_pair
+    sa, sb = os.path.join(mirror_dir, a), os.path.join(mirror_dir, b)
+    if os.path.isfile(sa) and os.path.isfile(sb):
+        atomic_copy_pair(sa, sb, os.path.join(maps_dir, a), os.path.join(maps_dir, b))
+    else:
+        copy_single_fn(sa, os.path.join(maps_dir, a))
+        copy_single_fn(sb, os.path.join(maps_dir, b))
+
+
+def _slugs_unique_nonempty(raw: list, slug_fn) -> bool:
+    slugs = [slug_fn(fl) for fl in raw]
+    return all(slugs) and len(set(slugs)) == len(slugs)
+
+
+def valid_floors_list_strict(data, slug_fn) -> list:
+    raw = data.get("floors") if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return []
+    return list(raw) if _slugs_unique_nonempty(raw, slug_fn) else []
+
+
+def _hash_mirror_safe(mirror_dir: str, hash_fn) -> str:
+    try:
+        return hash_fn(mirror_dir)
+    except OSError as exc:
+        print(f"[paths] WARNING: unable to hash mirror map pair in {mirror_dir}: {exc}")
+        return ""
+
+
+def mirror_needs_sync(maps_dir: str, mirror_dir: str, hash_fn, read_text_fn) -> str:
+    from web.atomic_io import same_dir
+    if not mirror_dir or same_dir(mirror_dir, maps_dir):
+        return ""
+    new_hash = _hash_mirror_safe(mirror_dir, hash_fn)
+    if not new_hash or new_hash == read_text_fn(os.path.join(maps_dir, ".ha_mirror.sha256")):
+        return ""
+    return new_hash
+
+
+def sync_mirror_files(mirror_dir: str, maps_dir: str, copy_single_fn) -> None:
+    for a, b in MIRROR_MAP_PAIRS:
+        copy_mirror_pair_if_present(mirror_dir, maps_dir, a, b, copy_single_fn)
+    for name in MIRROR_SINGLE_FILES:
+        copy_single_fn(os.path.join(mirror_dir, name), os.path.join(maps_dir, name))

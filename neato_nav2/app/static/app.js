@@ -22,7 +22,7 @@ let activePlanReq = null, planBusyKind = '', planElapsedTimer = null, dialogColo
 let poseDraft = null, robotEditId = '', robotsData = { active_robot: '', robots: [], models: [], tuning_schema: [] };
 let calibManualDirty = false, calibModelDirty = false, tuningModelDefaults = {}, poseCommitSeq = 0;
 let tuningModalEpoch = 0, tuningBusy = false, robotModalEpoch = 0, defaultFloorReqSeq = 0;
-let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false;
+let autoCalActive = false, robotsLoadSeq = 0, tuningRobotId = '', tuningBusyEpoch = 0, tuningLoaded = false, robotActionsBusy = false, calibBlockedHintShown = false, deleteOpInFlight = false;
 let robotsLoaded = false, defaultFloorInFlight = false, calibPreserveStatus = false, robotsLoadErr = '', robotsRetryAfter = 0;
 let calibManualEditSeq = 0, calibModelEditSeq = 0, apiRetryInFlight = false;
 const MANUAL_KIN_LABELS = {
@@ -109,17 +109,19 @@ function restoreToastFocus(box, hadFocus) {
 }
 function syncToastHost(box) {
   const host = openDialogModalEl() || document.body;
-  if (!host || typeof host.appendChild !== 'function' || box.parentElement === host) return false;
+  if (!host || typeof host.appendChild !== 'function' || box.parentElement === host) return { moved: false, hadFocus: false };
   const hadFocus = !!box.contains?.(document.activeElement);
   host.appendChild(box);
-  restoreToastFocus(box, hadFocus);
-  return true;
+  return { moved: true, hadFocus };
 }
 function restoreToastHost() {
   const box = document.getElementById('toast_box');
   if (!box) return;
-  const moved = syncToastHost(box);
-  if (moved && !box.hidden) showToastPopover(box);
+  const { moved, hadFocus } = syncToastHost(box);
+  if (moved && !box.hidden) {
+    showToastPopover(box);
+    restoreToastFocus(box, hadFocus);
+  }
 }
 function hideToastPopover(box) {
   if (typeof box.hidePopover === 'function') {
@@ -148,9 +150,10 @@ function showToast(msg, ms = 5000) {
   if (!box || !txt) return;
   txt.innerText = msg || '';
   if (!msg) { hideToastBox(box); clearToastTimer(); return; }
-  syncToastHost(box);
+  const { hadFocus } = syncToastHost(box);
   box.hidden = false;
   showToastPopover(box);
+  restoreToastFocus(box, hadFocus);
   scheduleToastHide(box, ms);
 }
 function hideToast() {
@@ -782,7 +785,7 @@ function syncRobotActionButtons() {
   ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, floorSwitchInFlight));
 }
 function syncFloorSelectLock(flags) {
-  const busy = floorSwitchInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn;
+  const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn;
   robotActionsBusy = busy;
   setFloorSelectDisabled(busy);
   const rSel = document.getElementById('robot_select');
@@ -1224,20 +1227,31 @@ function inactiveFloorsList() {
   return knownFloors.some((fl) => fl.id === activeFloorId)
     ? knownFloors.filter((fl) => fl.id !== activeFloorId) : [];
 }
-async function confirmAndDeleteFloor(fid, inactive, myEp) {
-  const target = inactive.find((fl) => fl.id === fid) || { id: fid, name: fid };
-  const ok = await showUiDialog('Delete Floor', `Delete floor "${target.name || fid}" and its map/zones?`, { mode: 'confirm' });
-  if (!ok || floorSwitchInFlight || robotActionsBusy || floorChangedAbort(myEp)) return;
+function deleteActionBlocked() {
+  return floorSwitchInFlight || robotActionsBusy || deleteOpInFlight;
+}
+async function runLockedDelete(fn) {
+  deleteOpInFlight = true;
+  syncButtonStates();
+  try { await fn(); } finally { deleteOpInFlight = false; syncButtonStates(); }
+}
+async function execDeleteFloorReq(fid, myEp) {
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, null, 'DELETE');
   if (res && res.success !== false && !floorChangedAbort(myEp)) await loadFloors();
 }
+async function confirmAndDeleteFloor(fid, inactive, myEp) {
+  const target = inactive.find((fl) => fl.id === fid) || { id: fid, name: fid };
+  const ok = await showUiDialog('Delete Floor', `Delete floor "${target.name || fid}" and its map/zones?`, { mode: 'confirm' });
+  if (!ok || deleteActionBlocked() || floorChangedAbort(myEp)) return;
+  await runLockedDelete(() => execDeleteFloorReq(fid, myEp));
+}
 async function deleteFloor() {
   closeMenus();
-  if (floorSwitchInFlight || robotActionsBusy) return;
+  if (deleteActionBlocked()) return;
   const myEp = pollEpoch, inactive = inactiveFloorsList();
   if (!inactive.length) { showToast('Switch to another floor before deleting the active floor.'); return; }
   const fid = await pickInactiveFloorToDelete(inactive);
-  if (!fid || floorSwitchInFlight || robotActionsBusy || floorChangedAbort(myEp)) return;
+  if (!fid || deleteActionBlocked() || floorChangedAbort(myEp)) return;
   await confirmAndDeleteFloor(fid, inactive, myEp);
 }
 async function init() {
@@ -1300,15 +1314,19 @@ function pruneHighlight() {
   if (!highlightedItem) return;
   if (!highlightCollection(highlightedItem.kind).some(item => item && item.id === highlightedItem.id)) highlightedItem = null;
 }
+function syncZonesVerFromFetch(nextZones) {
+  if (nextZones.zones_version == null || !Number.isFinite(Number(nextZones.zones_version))) return;
+  const zv = Number(nextZones.zones_version);
+  if (overlayZonesVer >= 0 && zv > overlayZonesVer && !isRobotBusyForPlan()) clearPlanOverlays();
+  lastZonesVer = Math.max(lastZonesVer, zv);
+}
 async function refreshZones() {
   const mySeq = ++zonesLoadSeq, myEp = pollEpoch;
   const nextZones = await apiRequest('api/zones', null, 'GET');
   if (!isValidZonesPayload(nextZones)) throw new Error('Invalid zones payload');
   if (mySeq !== zonesLoadSeq || myEp !== pollEpoch) return false;
   zones = normalizeZonesPayload(nextZones);
-  if (nextZones.zones_version != null && Number.isFinite(Number(nextZones.zones_version))) {
-    lastZonesVer = Math.max(lastZonesVer, Number(nextZones.zones_version));
-  }
+  syncZonesVerFromFetch(nextZones);
   zonesLoaded = true;
   pruneSelectedRooms(new Set(zones.cleaning_zones.map(z => z.id)));
   pruneHighlight();
@@ -2066,8 +2084,13 @@ function recordOverlayVersions(res) {
     lastPreviewGen = Math.max(lastPreviewGen, Number(res.preview_gen));
   }
 }
+function handleStalePlanRes(msg) {
+  clearPreviewStats();
+  setPlanStatsLive('polite');
+  setFoot(msg);
+}
 function applyPreviewResponse(res) {
-  if (res?.stale === true) return;
+  if (res?.stale === true) { handleStalePlanRes('Zones or settings changed; route preview discarded.'); return; }
   if (!res || res.success === false) {
     clearPreviewStats();
     setPlanStatsLive('polite');
@@ -2207,7 +2230,7 @@ function commitSimResult(res) {
   draw();
 }
 function applySimResponse(res) {
-  if (res?.stale === true) return;
+  if (res?.stale === true) { handleStalePlanRes('Zones or settings changed; simulation discarded.'); return; }
   if (!res || res.success === false) {
     clearPreviewStats(); setPlanStatsLive('polite');
     setFoot(res?.message || 'Simulation failed.');
@@ -3284,7 +3307,7 @@ function closeCalib() {
   calibLoading = false;
   const dlg = document.getElementById('calib_modal');
   if (dlg && typeof dlg.close === 'function') dlg.close();
-  else if (dlg) dlg.style.display = 'none';
+  else if (dlg) { dlg.style.display = 'none'; restoreToastHost(); }
   clearCalibTimer();
   syncButtonStates();
   renderStatus();
@@ -3424,6 +3447,7 @@ function setModalStatus(id, msg, isErr = false) {
   if (!el) return;
   el.innerText = msg;
   el.style.color = isErr ? 'var(--calib-err)' : 'var(--muted)';
+  if (isErr) el.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
 }
 function readBoundAttr(el, name) {
   const raw = el.getAttribute ? el.getAttribute(name) : el[name];
@@ -3500,9 +3524,14 @@ function renderFreshCalibSave(res, okMsg, resetModel = true, editSnap = null) {
   calibPreserveErr = false;
   setCalibStatusText(okMsg);
 }
+function refreshMetaWithNotice() {
+  loadMeta().catch(() => {
+    showToast('Saved, but failed to refresh map metadata.');
+  });
+}
 function finalizeCalibSaveView(res, okMsg, reloadRobots, robotsOk, editSnap) {
   if (reloadRobots && !robotsOk) {
-    applyCalibSaveDraftState(res, reloadRobots, editSnap);
+    applyCalibSaveDraftState(res, false, editSnap);
     calibPreserveErr = true;
     setCalibStatusText(`${okMsg} Failed to refresh robot list.`, true);
     return;
@@ -3512,7 +3541,7 @@ function finalizeCalibSaveView(res, okMsg, reloadRobots, robotsOk, editSnap) {
 async function applyCalibSaveOk(res, okMsg, myEp, mySeq, reloadRobots, editSnap = null) {
   const ok = reloadRobots ? await loadRobots() : true;
   if (isCalibModalFresh(myEp, mySeq)) finalizeCalibSaveView(res, okMsg, reloadRobots, ok, editSnap);
-  loadMeta().catch(() => {});
+  refreshMetaWithNotice();
 }
 async function finishCalibSaveRes(res, okMsg, failMsg, myEp, mySeq, reloadRobots, editSnap = null) {
   if (!res || res.success === false) {
@@ -3539,10 +3568,14 @@ async function saveManualCalib() {
 async function confirmLoadCalibPreset(model) {
   return showUiDialog('Load Model Defaults', `Load defaults for "${model}"? This will overwrite calibrated kinematics and reset per-robot tuning.`, { mode: 'confirm' });
 }
+function canProceedAfterCalibConfirm(myEp) {
+  return myEp === calibModalEpoch && calibModalVisible() && !isCalibBlocked(!!st.status?.engaged);
+}
 async function loadCalibModelPreset() {
   const model = document.getElementById('cal_model_select')?.value || 'neato_d3_d7';
-  if (!(await confirmLoadCalibPreset(model))) return;
-  const myEp = calibModalEpoch, mySeq = ++calibLoadSeq;
+  const myEp = calibModalEpoch;
+  if (!(await confirmLoadCalibPreset(model)) || !canProceedAfterCalibConfirm(myEp)) return;
+  const mySeq = ++calibLoadSeq;
   const editSnap = { manSeq: calibManualEditSeq, modSeq: calibModelEditSeq };
   await runCalibModalOp('btn_cal_load_preset', async () => {
     const res = await callApi('api/calibration/preset', { model }, 'POST', { silentToast: true });
@@ -3774,7 +3807,7 @@ function closeRobotModal() {
   robotModalEpoch++;
   const dlg = document.getElementById('robot_modal');
   if (dlg?.close) dlg.close();
-  else if (dlg) dlg.open = false;
+  else if (dlg) { dlg.open = false; restoreToastHost(); }
 }
 function elVal(id, fb = '') {
   return document.getElementById(id)?.value || fb;
@@ -3787,7 +3820,7 @@ function readRobotModalPayload() {
   };
 }
 function maybeRefreshActiveMeta(res, editId) {
-  if (editId && editId === res.active_robot) { clearPlanOverlays(); loadMeta().catch(() => {}); }
+  if (editId && editId === res.active_robot) { clearPlanOverlays(); refreshMetaWithNotice(); }
 }
 function handleRobotSaveErr(res, myEp) {
   if (myEp === robotModalEpoch) setModalStatus('robot_dlg_status', res?.message || res?.error || 'Failed to save robot.', true);
@@ -3822,16 +3855,20 @@ function robotLabelById(others, target) {
   return others.find((r) => r.id === target)?.name || target;
 }
 async function confirmDeleteRobot(target, label) {
-  if (!(await uiConfirm(`Delete robot "${label}"?`))) return;
-  const res = await callApi(`api/robots/${encodeURIComponent(target)}`, null, 'DELETE');
-  if (res && res.success !== false) { commitRobotsData(res, false); showToast('Robot deleted.'); }
+  if (!(await uiConfirm(`Delete robot "${label}"?`)) || deleteActionBlocked()) return;
+  await runLockedDelete(async () => {
+    const res = await callApi(`api/robots/${encodeURIComponent(target)}`, null, 'DELETE');
+    if (res && res.success !== false) { commitRobotsData(res, false); showToast('Robot deleted.'); }
+  });
 }
 async function deleteOtherRobot() {
   closeMenus();
+  if (deleteActionBlocked()) return;
   const others = (Array.isArray(robotsData.robots) ? robotsData.robots : []).filter((r) => r.id !== robotsData.active_robot);
   if (!others.length) { showToast('Add another robot before deleting.'); return; }
   const target = await pickOtherRobotId(others);
-  if (target) await confirmDeleteRobot(target, robotLabelById(others, target));
+  if (!target || deleteActionBlocked()) return;
+  await confirmDeleteRobot(target, robotLabelById(others, target));
 }
 function makeTuningInput(spec, curVal) {
   if (spec.type === 'bool') {
@@ -3951,7 +3988,7 @@ function closeTuningModal() {
   syncTuningButtons(false);
   const dlg = document.getElementById('tuning_modal');
   if (dlg?.close) dlg.close();
-  else if (dlg) dlg.open = false;
+  else if (dlg) { dlg.open = false; restoreToastHost(); }
 }
 function readTuningField(spec, payload) {
   const el = document.getElementById(`tn_${spec.key}`);
@@ -4141,7 +4178,7 @@ function finishAutoCalStatus(data) {
     calibPreserveStatus = !isErr;
     setCalibStatusText(msg, isErr);
   }
-  loadMeta().catch(() => {});
+  refreshMetaWithNotice();
   return { done: true, preserveStatus: !!msg };
 }
 async function pollAutoCalStatus(mySeq) {
@@ -4229,7 +4266,7 @@ function maybeRefreshStaleActiveCalib(res, actionEpoch) {
 function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '') {
   if (!(res?.saved || okMsg.includes('Calibration saved'))) return;
   if (!errTxt && (manSeqSnap === null || manSeqSnap === calibManualEditSeq)) calibManualDirty = false;
-  loadMeta().catch(() => {});
+  refreshMetaWithNotice();
 }
 async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null) {
   if (myActSeq !== calibActionSeq) { maybeRefreshStaleActiveCalib(res, actionEpoch); return; }
@@ -4300,7 +4337,8 @@ async function applyCalib() {
   await runCalibAction('btn_calib_apply', 'api/calibration/apply', {}, 'Calibration saved. It will apply on next Engage.');
 }
 async function resetCalib() {
-  if (!(await uiConfirm('Reset calibration geometry back to factory defaults?'))) return;
+  const myEp = calibModalEpoch;
+  if (!(await uiConfirm('Reset calibration geometry back to factory defaults?')) || !canProceedAfterCalibConfirm(myEp)) return;
   await runCalibAction('btn_calib_reset', 'api/calibration/reset', {});
 }
 

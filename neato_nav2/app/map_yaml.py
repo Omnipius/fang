@@ -392,35 +392,31 @@ _STALE_MIRROR_COMPANIONS = (
 
 def _remove_quiet(path: str) -> None:
     try:
-        if os.path.isfile(path):
-            os.remove(path)
-    except OSError:
-        pass
-
-
+        if os.path.isfile(path): os.remove(path)
+    except OSError: pass
 def _write_empty_outlines_local(maps_dir: str) -> None:
     from web.atomic_io import atomic_write_text
     try: atomic_write_text(os.path.join(maps_dir, "furniture_outlines.json"), "[]\n")
     except OSError: pass
-
-
+def _remove_rotated_dock(d: str, rotated: bool) -> None:
+    if not rotated: return
+    _remove_quiet(os.path.join(d, "dock_calibration.json"))
+    if os.path.basename(os.path.abspath(d)) == "maps":
+        _remove_quiet(os.path.join(os.path.dirname(os.path.abspath(d)), "dock_calibration.json"))
 def _refresh_normalized_companions(pgm_path: str, rotated: bool = False) -> None:
     from web.atomic_io import atomic_copy_file
     d = os.path.dirname(pgm_path) or "."
-    extra = ("sensor_features.json", "last_pose.json") if rotated else ()
-    for name in (*_STALE_NORM_COMPANIONS, *extra):
-        _remove_quiet(os.path.join(d, name))
-    _write_empty_outlines_local(d)
+    for name in (*_STALE_NORM_COMPANIONS, *(("sensor_features.json", "last_pose.json") if rotated else ())): _remove_quiet(os.path.join(d, name))
+    _remove_rotated_dock(d, rotated); _write_empty_outlines_local(d)
     raw_p = os.path.join(d, "map.raw.pgm")
-    if os.path.isfile(raw_p):
-        atomic_copy_file(pgm_path, raw_p)
+    if os.path.isfile(raw_p): atomic_copy_file(pgm_path, raw_p)
 
 
 def _copy_and_prune_mirror(maps_dir: str, mir: str, pgm_path: str, yaml_path: str, rotated: bool = False) -> None:
     from web.paths import write_mirror_hash
     from web.routes_map_helpers import mirror_map_pair_atomic
     if not mirror_map_pair_atomic(pgm_path, yaml_path, mir): return
-    for name in (*_STALE_MIRROR_COMPANIONS, *(("sensor_features.json",) if rotated else ())):
+    for name in (*_STALE_MIRROR_COMPANIONS, *(("sensor_features.json", "dock_calibration.json") if rotated else ())):
         _remove_quiet(os.path.join(mir, name))
     _copy_raw_backup_to_mirror(maps_dir, mir, pgm_path); write_mirror_hash(maps_dir, mir)
 

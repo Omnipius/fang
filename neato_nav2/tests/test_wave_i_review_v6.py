@@ -49,7 +49,7 @@ class WaveIFirmwareTests(unittest.TestCase):
         self.assertIn("bool peel_away = (wall_sensor_side != 0) && ((wall_sensor_side > 0) ? (w_t < w_cmd) : (w_t > w_cmd));", src)
         self.assertIn("d_half_w = clampf(v, 0.08f, 0.60f);", src)
         self.assertIn("corner_r = clampf(v, 0.0f, 0.50f);", src)
-        self.assertIn("if (side_brush_rpm > 0) {\n        side_brush_rpm_seen = true;\n        if (!side_brush_host_disabled) cap_side_brush = true;\n      }", src)
+        self.assertIn("if (side_brush_rpm > 0) {\n          side_brush_rpm_seen = true;\n          if (!side_brush_host_disabled) cap_side_brush = true;\n        }", src)
         self.assertIn("if (cap_side_brush && desired_side_brush_pct > 0 && side_brush_stalled)", src)
 
 

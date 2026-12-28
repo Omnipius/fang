@@ -29,12 +29,12 @@ class TestWaveAkFirmwareV34(unittest.TestCase):
         h00 = _read_fw("00_header_and_types.h")
         self.assertIn("SIDE_BRUSH_STALL_MA = 250;", h00)
         t20 = _read_fw("20_uart_and_sensors.h")
-        self.assertIn("inline void handle_cliff_sensor(", t20)
+        self.assertIn("inline bool handle_cliff_sensor(", t20)
         self.assertIn("lds_fresh && lds_rear_m >= (turret_to_rear_m() + 0.10f)", t20)
         self.assertIn("disable_clean_motors_queue();", t20)
         self.assertIn("inline void maybe_stop_clean_motors_on_pwr()", t20)
         self.assertIn("if (single_drop && wheel_drop_ctx_backing && !dock_seated_drop)", t20)
-        self.assertIn("if (side_brush_rpm > 0) {\n        side_brush_rpm_seen = true;", t20)
+        self.assertIn("if (side_brush_rpm > 0) {\n          side_brush_rpm_seen = true;", t20)
         self.assertIn("if (ms_before(lfront_onset_ms, rfront_onset_ms))", t20)
         self.assertIn('payload.find("DropSensorLeft")', t20)
         self.assertIn('payload.find("WallSensor")', t20)
@@ -117,7 +117,7 @@ class TestWaveAkPythonV34(unittest.TestCase):
                 json.dump({"active_floor": "main_floor", "floors": [{"id": "main_floor", "name": "Main"}, {"id": "!!!", "name": "Bad"}, {"id": "upstairs", "name": "Up"}, {"id": "UPSTAIRS", "name": "Dup"}]}, f)
             idx = wp.load_floors_index(td)
             self.assertEqual([fl["id"] for fl in idx["floors"]], ["main_floor", "upstairs"])
-            with self.assertRaises(ValueError):
+            with self.assertRaises(RuntimeError):
                 wp.create_floor("Other", floor_id="UPSTAIRS", data_dir=td)
         floors = [{"id": "upstairs", "name": "   "}, {"id": "basement", "name": " Basement "}]
         self.assertEqual(rc._lookup_floor_name(floors, "upstairs"), "upstairs")

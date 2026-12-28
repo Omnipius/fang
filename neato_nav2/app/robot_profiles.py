@@ -441,15 +441,9 @@ def _save_and_sync_locked(p: str, data: dict, kin: dict, model: str = None, tuni
 
 
 def robot_exists(robot_id: str, data_dir: str = None) -> bool:
-    with _ROBOTS_LOCK:
-        _, data = _load_or_seed_locked(data_dir)
-        return _find_robot(data, robot_id) is not None
-
-
+    with _ROBOTS_LOCK: return _find_robot(_load_or_seed_locked(data_dir)[1], robot_id) is not None
 def is_active_robot_id(robot_id: str, data_dir: str = None) -> bool:
-    with _ROBOTS_LOCK:
-        _, data = _load_or_seed_locked(data_dir)
-        return _active_robot_entry(data).get("id") == robot_id
+    with _ROBOTS_LOCK: return _active_robot_entry(_load_or_seed_locked(data_dir)[1]).get("id") == robot_id
 
 
 def apply_manual_kinematics(updates: dict, data_dir: str = None) -> dict:
@@ -484,3 +478,20 @@ def reset_active_robot_kinematics_to_model(data_dir: str = None) -> tuple[str, d
         kin["calibrated_at"] = _utc_now()
         saved = _save_and_sync_locked(p, data, kin, model=mid, data_dir=data_dir)
         return mid, saved
+
+
+def _rewrite_deleted_floor_entries(robots: list, deleted_fid: str, fallback_fid: str) -> bool:
+    changed = False
+    for entry in robots:
+        if isinstance(entry, dict) and entry.get("default_floor") == deleted_fid:
+            entry["default_floor"], entry["updated_at"], changed = fallback_fid, _utc_now(), True
+    return changed
+def clear_deleted_floor_refs(deleted_fid: str, fallback_fid: str, data_dir: str = None) -> int:
+    """Re-point any robot profiles whose default_floor references a deleted floor."""
+    try:
+        if not has_robots_file(data_dir): return 0
+        with _ROBOTS_LOCK:
+            p, data = _load_or_seed_locked(data_dir)
+            if not _rewrite_deleted_floor_entries(data["robots"], deleted_fid, fallback_fid): return 0
+            _atomic_write(p, data); return 1
+    except Exception: return 0

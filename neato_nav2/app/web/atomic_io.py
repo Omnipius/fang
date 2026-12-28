@@ -101,20 +101,54 @@ def atomic_save_pgm(path: str, arr) -> None:
         rm_quiet(tmp)
 
 
-def _replace_pgm_yaml_with_rollback(tmp_p: str, tmp_y: str, pgm_path: str, yaml_path: str) -> None:
-    prev_pgm = None
-    if os.path.isfile(pgm_path):
-        with open(pgm_path, "rb") as fp:
-            prev_pgm = fp.read()
-    os.replace(tmp_p, pgm_path)
+def _restore_backup(dst_a: str, bak_a: str) -> None:
+    if not bak_a:
+        rm_quiet(dst_a)
+        return
     try:
-        os.replace(tmp_y, yaml_path)
+        os.replace(bak_a, dst_a)
     except OSError:
-        if prev_pgm is None:
-            rm_quiet(pgm_path)
-        else:
-            atomic_write_bytes(pgm_path, prev_pgm)
+        pass
+
+
+def _backup_existing(dst_a: str) -> str:
+    if not os.path.isfile(dst_a):
+        return ""
+    bak_a = tmp_path_for(dst_a, ".bak")
+    os.replace(dst_a, bak_a)
+    return bak_a
+
+
+def replace_file_pair_with_rollback(tmp_a: str, tmp_b: str, dst_a: str, dst_b: str) -> None:
+    """Atomically swap a pair of staged files using same-filesystem backup rename on rollback."""
+    bak_a = _backup_existing(dst_a)
+    try:
+        os.replace(tmp_a, dst_a)
+        os.replace(tmp_b, dst_b)
+    except OSError:
+        _restore_backup(dst_a, bak_a)
         raise
+    else:
+        if bak_a:
+            rm_quiet(bak_a)
+
+
+def atomic_copy_pair(src_a: str, src_b: str, dst_a: str, dst_b: str) -> None:
+    """Copy a pair of files into place as a staged fsynced swap with same-FS rename rollback."""
+    os.makedirs(os.path.dirname(dst_a) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(dst_b) or ".", exist_ok=True)
+    tmp_a, tmp_b = tmp_path_for(dst_a), tmp_path_for(dst_b)
+    try:
+        with open(src_a, "rb") as sfa, open(tmp_a, "wb") as dfa:
+            shutil.copyfileobj(sfa, dfa)
+            _fsync_quiet(dfa)
+        with open(src_b, "rb") as sfb, open(tmp_b, "wb") as dfb:
+            shutil.copyfileobj(sfb, dfb)
+            _fsync_quiet(dfb)
+        replace_file_pair_with_rollback(tmp_a, tmp_b, dst_a, dst_b)
+    finally:
+        rm_quiet(tmp_a)
+        rm_quiet(tmp_b)
 
 
 def atomic_write_pgm_yaml_pair(pgm_path: str, img, yaml_path: str, yaml_text: str) -> None:
@@ -129,7 +163,7 @@ def atomic_write_pgm_yaml_pair(pgm_path: str, img, yaml_path: str, yaml_text: st
         with open(tmp_y, "w", encoding="utf-8", newline="\n") as yfp:
             yfp.write(yaml_text)
             _fsync_quiet(yfp)
-        _replace_pgm_yaml_with_rollback(tmp_p, tmp_y, pgm_path, yaml_path)
+        replace_file_pair_with_rollback(tmp_p, tmp_y, pgm_path, yaml_path)
     finally:
         rm_quiet(tmp_p)
         rm_quiet(tmp_y)

@@ -77,13 +77,14 @@ class DiagnosticsStore:
                 return None
             try:
                 with open(self.fault_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
+                return data if isinstance(data, dict) else None
             except Exception:
                 return None
 
     def load_active_error(self):
         rec = self.load_last_fault_full()
-        if not rec or rec.get("acknowledged", False):
+        if not isinstance(rec, dict) or rec.get("acknowledged", False):
             return None
         return self.compact_error_summary(rec)
 

@@ -45,10 +45,7 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ "${_CANON_MIRROR_DIR}" != "${_CANON_MAPS_D
             HA_MAP_CHANGED=1
         fi
         if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.pgm" ] || [ ! -f "${ACTIVE_MAPS_DIR}/map.yaml" ]; then
-            cp -f "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$"
-            cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$"
-            mv -f "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$" "${ACTIVE_MAPS_DIR}/map.pgm"
-            mv -f "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$" "${ACTIVE_MAPS_DIR}/map.yaml"
+            python3 -c "import sys, os; sys.path.insert(0, '/app'); from web.atomic_io import atomic_copy_pair; m, d = sys.argv[1], sys.argv[2]; atomic_copy_pair(os.path.join(m, 'map.pgm'), os.path.join(m, 'map.yaml'), os.path.join(d, 'map.pgm'), os.path.join(d, 'map.yaml'))" "${ACTIVE_MIRROR_DIR}" "${ACTIVE_MAPS_DIR}"
         fi
         if [ "${HA_MAP_CHANGED}" = "1" ]; then
             if [ -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ]; then

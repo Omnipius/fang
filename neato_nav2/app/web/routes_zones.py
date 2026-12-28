@@ -101,34 +101,58 @@ async def _read_json_obj_strict(request) -> tuple:
     return (body, None) if isinstance(body, dict) else (None, "JSON object required")
 
 
+def _run_with_zones_lock(fn, *args):
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        return {"success": False, "message": "Another mapping or floor operation is in progress"}, 409
+    try:
+        return fn(*args), 200
+    except (ValueError, TypeError, KeyError) as exc:
+        return {"success": False, "message": str(exc)}, (404 if isinstance(exc, KeyError) else 400)
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
+async def _run_zone_mut(fn, *args):
+    res, status = await run_bg(_run_with_zones_lock, fn, *args)
+    return web.json_response(res, status=status)
+
+
+def _brush_off_upsert_locked(mgr, body: dict):
+    z = mgr.zones_mgr.upsert_brush_off(body, update_only=_parse_bool_opt(body, "update_only", False))
+    _publish_discovery(mgr)
+    return {"success": True, "zone": z}
+
+
+def _brush_off_toggle_locked(mgr, zid: str, enabled):
+    z = mgr.zones_mgr.toggle_brush_off(zid, enabled)
+    _publish_discovery(mgr)
+    return {"success": True, "zone": z}
+
+
+def _brush_off_del_locked(mgr, zid: str):
+    deleted = mgr.zones_mgr.delete_brush_off(zid)
+    if deleted:
+        _publish_discovery(mgr)
+    return {"success": deleted}
+
+
 async def _h_brush_off_upsert(mgr, request):
     body, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    try:
-        z = mgr.zones_mgr.upsert_brush_off(body, update_only=_parse_bool_opt(body, "update_only", False))
-        _publish_discovery(mgr)
-        return web.json_response({"success": True, "zone": z})
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
+    return await _run_zone_mut(_brush_off_upsert_locked, mgr, body)
 
 
 async def _h_brush_off_toggle(mgr, request):
     body, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    try:
-        z = mgr.zones_mgr.toggle_brush_off(request.match_info["id"], body.get("enabled"))
-        _publish_discovery(mgr)
-        return web.json_response({"success": True, "zone": z})
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
+    return await _run_zone_mut(_brush_off_toggle_locked, mgr, request.match_info["id"], body.get("enabled"))
 
 
 async def _h_brush_off_del(mgr, request):
-    deleted = mgr.zones_mgr.delete_brush_off(request.match_info["id"])
-    _publish_discovery(mgr)
-    return web.json_response({"success": deleted})
+    return await _run_zone_mut(_brush_off_del_locked, mgr, request.match_info["id"])
 
 
 def _register_brush_off_routes(app, mgr):
@@ -142,55 +166,66 @@ def _err_resp(exc: Exception):
     return web.json_response({"success": False, "message": str(exc)}, status=status)
 
 
+def _keepout_upsert_locked(mgr, body: dict):
+    z = mgr.zones_mgr.upsert_keepout(body, update_only=_parse_bool_opt(body, "update_only", False))
+    _publish_discovery(mgr)
+    return {"success": True, "zone": z, **mgr.sync_keepout_mask()}
+
+
+def _keepout_toggle_locked(mgr, zid: str, enabled):
+    z = mgr.zones_mgr.toggle_keepout(zid, enabled)
+    _publish_discovery(mgr)
+    return {"success": True, "zone": z, **mgr.sync_keepout_mask()}
+
+
+def _keepout_del_locked(mgr, zid: str):
+    deleted = mgr.zones_mgr.delete_keepout(zid)
+    if not deleted:
+        return {"success": False}
+    _publish_discovery(mgr)
+    return {"success": True, **mgr.sync_keepout_mask()}
+
+
+def _cleaning_upsert_locked(mgr, body: dict):
+    z = mgr.zones_mgr.upsert_cleaning_zone(body)
+    _publish_discovery(mgr)
+    return {"success": True, "zone": z}
+
+
+def _cleaning_del_locked(mgr, zid: str):
+    deleted = mgr.zones_mgr.delete_cleaning_zone(zid)
+    if deleted:
+        _publish_discovery(mgr)
+    return {"success": deleted}
+
+
 async def _h_keepout_upsert(mgr, request):
     body, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    try:
-        z = mgr.zones_mgr.upsert_keepout(body, update_only=_parse_bool_opt(body, "update_only", False))
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
-    sync_res = await run_bg(mgr.sync_keepout_mask)
-    _publish_discovery(mgr)
-    return web.json_response({"success": True, "zone": z, **sync_res})
+    return await _run_zone_mut(_keepout_upsert_locked, mgr, body)
 
 
 async def _h_keepout_toggle(mgr, request):
     body, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    try:
-        z = mgr.zones_mgr.toggle_keepout(request.match_info["id"], body.get("enabled"))
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
-    sync_res = await run_bg(mgr.sync_keepout_mask)
-    _publish_discovery(mgr)
-    return web.json_response({"success": True, "zone": z, **sync_res})
+    return await _run_zone_mut(_keepout_toggle_locked, mgr, request.match_info["id"], body.get("enabled"))
 
 
 async def _h_keepout_del(mgr, request):
-    deleted = mgr.zones_mgr.delete_keepout(request.match_info["id"])
-    sync_res = await run_bg(mgr.sync_keepout_mask)
-    _publish_discovery(mgr)
-    return web.json_response({"success": deleted, **sync_res})
+    return await _run_zone_mut(_keepout_del_locked, mgr, request.match_info["id"])
 
 
 async def _h_cleaning_upsert(mgr, request):
     body, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    try:
-        z = mgr.zones_mgr.upsert_cleaning_zone(body)
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
-    _publish_discovery(mgr)
-    return web.json_response({"success": True, "zone": z})
+    return await _run_zone_mut(_cleaning_upsert_locked, mgr, body)
 
 
 async def _h_cleaning_del(mgr, request):
-    deleted = mgr.zones_mgr.delete_cleaning_zone(request.match_info["id"])
-    _publish_discovery(mgr)
-    return web.json_response({"success": deleted})
+    return await _run_zone_mut(_cleaning_del_locked, mgr, request.match_info["id"])
 
 
 async def _h_zones_get(mgr, _request):
@@ -210,40 +245,51 @@ def _make_keepout_handlers(mgr) -> dict:
     }
 
 
+def _dividers_add_locked(mgr, points):
+    res = mgr.zones_mgr.add_divider(points, mgr.meta, active_paths()["map_pgm"])
+    _publish_discovery(mgr)
+    return {"success": True, **res}
+
+
+def _dividers_del_locked(mgr, did: str):
+    deleted, zones = mgr.zones_mgr.delete_divider(did, mgr.meta, active_paths()["map_pgm"])
+    if deleted:
+        _publish_discovery(mgr)
+    return {"success": deleted, "cleaning_zones": zones}
+
+
+def _room_rename_locked(mgr, rid: str, name: str, color):
+    z = mgr.zones_mgr.rename_room(rid, name, color)
+    _publish_discovery(mgr)
+    return {"success": True, "room": z}
+
+
+def _reset_rooms_locked(mgr):
+    zones = mgr.zones_mgr.clear_dividers(mgr.meta, active_paths()["map_pgm"])
+    _publish_discovery(mgr)
+    return {"success": True, "message": "Merged into Whole Floor", "cleaning_zones": zones}
+
+
 async def _h_dividers_add(mgr, request):
     data, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    try:
-        res = await run_bg(mgr.zones_mgr.add_divider, data.get("points"), mgr.meta, active_paths()["map_pgm"])
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
-    _publish_discovery(mgr)
-    return web.json_response({"success": True, **res})
+    return await _run_zone_mut(_dividers_add_locked, mgr, data.get("points"))
 
 
 async def _h_dividers_del(mgr, request):
-    deleted, zones = await run_bg(mgr.zones_mgr.delete_divider, request.match_info["id"], mgr.meta, active_paths()["map_pgm"])
-    _publish_discovery(mgr)
-    return web.json_response({"success": deleted, "cleaning_zones": zones})
+    return await _run_zone_mut(_dividers_del_locked, mgr, request.match_info["id"])
 
 
 async def _h_room_rename(mgr, request):
     data, err = await _read_json_obj_strict(request)
     if err is not None:
         return web.json_response({"success": False, "message": err}, status=400)
-    try:
-        z = mgr.zones_mgr.rename_room(request.match_info["id"], data.get("name", ""), data.get("color"))
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
-    _publish_discovery(mgr)
-    return web.json_response({"success": True, "room": z})
+    return await _run_zone_mut(_room_rename_locked, mgr, request.match_info["id"], data.get("name", ""), data.get("color"))
 
 
 async def _h_reset_rooms(mgr, _request):
-    zones = await run_bg(mgr.zones_mgr.clear_dividers, mgr.meta, active_paths()["map_pgm"])
-    _publish_discovery(mgr)
-    return web.json_response({"success": True, "message": "Merged into Whole Floor", "cleaning_zones": zones})
+    return await _run_zone_mut(_reset_rooms_locked, mgr)
 
 
 def _mission_is_active(mission) -> bool:

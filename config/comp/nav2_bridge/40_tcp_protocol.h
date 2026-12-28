@@ -275,7 +275,6 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     if (endptr == p || !std::isfinite(fy)) return;
     p = endptr;
     int cnt = 0;
-    last_reverse_ms = 0;
     Waypoint tmp[MAX_PATH];
     while (*p && cnt < MAX_PATH) {
       while (*p == ' ' || *p == '\t') p++;
@@ -291,6 +290,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
       p = endptr;
     }
     if (cnt > 0) {
+      last_reverse_ms = 0;
       bool was_path = (ctrl_mode == MODE_PATH);
       memcpy(path, tmp, (size_t) cnt * sizeof(Waypoint));
       path_len = cnt;
@@ -323,6 +323,7 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
     float v = 0.0f, w = 0.0f;
     if (sscanf(line.c_str() + 5, "%f %f", &v, &w) == 2 &&
         std::isfinite(v) && std::isfinite(w)) {
+      if (v >= 0.0f) last_reverse_ms = 0;
       vel_target_v = v;
       vel_target_w = w;
       last_vel_ms = esphome::millis();

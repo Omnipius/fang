@@ -66,21 +66,6 @@ def copy_map_atomic(src: str, dst: str) -> None:
     atomic_copy_file(src, dst)
 
 
-def _read_bytes_if_file(path: str):
-    if not os.path.isfile(path):
-        return None
-    with open(path, "rb") as fp:
-        return fp.read()
-
-
-def _restore_prev_file(dst: str, prev_bytes) -> None:
-    from web.atomic_io import atomic_write_bytes
-    if prev_bytes is None:
-        remove_file_quiet(dst)
-        return
-    atomic_write_bytes(dst, prev_bytes)
-
-
 def _copy_file_fsync(src: str, dst: str) -> None:
     from web.atomic_io import _fsync_quiet
     with open(src, "rb") as sfp, open(dst, "wb") as dfp:
@@ -102,13 +87,8 @@ def _stage_pair_temps(src_pgm: str, src_yaml: str, dst_pgm: str, dst_yaml: str) 
 
 
 def _replace_pair_with_rollback(tmp_p: str, tmp_y: str, dst_pgm: str, dst_yaml: str) -> None:
-    prev_pgm = _read_bytes_if_file(dst_pgm)
-    os.replace(tmp_p, dst_pgm)
-    try:
-        os.replace(tmp_y, dst_yaml)
-    except OSError:
-        _restore_prev_file(dst_pgm, prev_pgm)
-        raise
+    from web.atomic_io import replace_file_pair_with_rollback
+    replace_file_pair_with_rollback(tmp_p, tmp_y, dst_pgm, dst_yaml)
 
 
 def _same_file_path(src: str, dst: str) -> bool:

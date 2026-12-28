@@ -174,8 +174,13 @@ class ZonesManagerTests(unittest.TestCase):
             zp = os.path.join(td, "zones.json")
             with open(zp, "w", encoding="utf-8") as f:
                 f.write("{not json")
-            zm = zm_mod.ZonesManager(zp)
-            self.assertEqual(zm.get_all()["keepout_zones"], [])
+            zm_bad = zm_mod.ZonesManager(zp)
+            self.assertEqual(zm_bad.get_all()["keepout_zones"], [])
+            with self.assertRaises(RuntimeError):
+                zm_bad.upsert_keepout({"polygon": [[0, 0], [1, 0], [1, 1]]})
+            with open(zp, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{not json")
+            zm = zm_mod.ZonesManager(os.path.join(td, "zones_clean.json"))
             with self.assertRaises(ValueError):
                 zm.upsert_keepout({"polygon": [[0, 0], [1, 1]]})
             with self.assertRaises(ValueError):

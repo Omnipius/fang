@@ -66,39 +66,31 @@ class FrameParserMixin(FrameEventsMixin):
             raise ValueError(f"non-finite telemetry value: {raw}")
         return val
 
-    def _set_opt_finite(self, attr: str, raw: str):
+    def _set_opt_finite(self, attr: str, raw: str, fallback: float = 0.0):
         try:
             val = float(raw)
         except ValueError:
+            setattr(self, attr, fallback)
             return
-        if math.isfinite(val):
-            setattr(self, attr, val)
+        setattr(self, attr, val if math.isfinite(val) else fallback)
 
-    def _set_opt_int(self, attr: str, raw: str):
+    def _set_opt_int(self, attr: str, raw: str, fallback: int = 0):
         try:
             setattr(self, attr, int(raw))
         except ValueError:
-            pass
+            setattr(self, attr, fallback)
 
     def _set_opt_gap_mm(self, parts: list):
         if len(parts) < 17:
             self.lds_wall_gap_mm = -1.0
             return
-        try:
-            val = float(parts[16])
-            self.lds_wall_gap_mm = val if math.isfinite(val) else -1.0
-        except ValueError:
-            self.lds_wall_gap_mm = -1.0
+        self._set_opt_finite("lds_wall_gap_mm", parts[16], -1.0)
 
     def _apply_telem_rpms_and_wall(self, parts: list):
-        if len(parts) >= 13:
-            self._set_opt_finite("vext_v", parts[12])
-        if len(parts) >= 14:
-            self._set_opt_int("vac_rpm", parts[13])
-        if len(parts) >= 15:
-            self._set_opt_int("brush_rpm", parts[14])
-        if len(parts) >= 16:
-            self._set_opt_finite("wall_sensor_mm", parts[15])
+        if len(parts) >= 13: self._set_opt_finite("vext_v", parts[12], 0.0)
+        if len(parts) >= 14: self._set_opt_int("vac_rpm", parts[13], 0)
+        if len(parts) >= 15: self._set_opt_int("brush_rpm", parts[14], 0)
+        if len(parts) >= 16: self._set_opt_finite("wall_sensor_mm", parts[15], -1.0)
 
     def _mark_tilt_event(self):
         self._last_tilt_ts = float(getattr(self, "_last_telem_ts", 0.0) or time.monotonic())
@@ -152,6 +144,7 @@ class FrameParserMixin(FrameEventsMixin):
     def _parse_required_telem(self, parts: list) -> tuple:
         ox, oy, oth, vx_s, vth_s = self._parse_telem_pose(parts)
         bmask, wd, ep = int(parts[6]), bool(int(parts[7])), int(parts[8])
+        if bmask < 0: raise ValueError(f"negative bumper mask: {bmask}")
         raw_fuel = self._finite_float(parts[9])
         mode, wp_idx = int(parts[10]), int(parts[11])
         return ox, oy, oth, vx_s, vth_s, bmask, wd, ep, raw_fuel, mode, wp_idx
@@ -238,11 +231,10 @@ class FrameParserMixin(FrameEventsMixin):
         except ValueError:
             return None
 
-    def _scan_hdr_odom(self, hp: list) -> tuple:
-        parsed = self._try_parse_odom_hdr(hp)
-        if parsed is not None:
-            return parsed
-        return float(getattr(self, "odom_x", 0.0)), float(getattr(self, "odom_y", 0.0)), float(getattr(self, "odom_th", 0.0))
+    def _scan_hdr_odom(self, hp: list):
+        if len(hp) < 4:
+            return float(getattr(self, "odom_x", 0.0)), float(getattr(self, "odom_y", 0.0)), float(getattr(self, "odom_th", 0.0))
+        return self._try_parse_odom_hdr(hp)
 
     @staticmethod
     def _odom_delta_big(scan_odom: tuple, prev_odom) -> bool:
@@ -350,8 +342,10 @@ class FrameParserMixin(FrameEventsMixin):
     def _scan_hdr_tilt(self, hp: list) -> tuple:
         kin = getattr(self, "kinematics", None) or {}
         pz, rz = float(kin.get("imu_pitch_zero_deg", 0.0)), float(kin.get("imu_roll_zero_deg", 0.0))
+        if len(hp) < 6:
+            return float(getattr(self, "tilt_pitch_deg", 0.0)) - pz, float(getattr(self, "tilt_roll_deg", 0.0)) - rz
         parsed = self._try_parse_tilt_hdr(hp, pz, rz)
-        return parsed if parsed is not None else (float(getattr(self, "tilt_pitch_deg", 0.0)) - pz, float(getattr(self, "tilt_roll_deg", 0.0)) - rz)
+        return parsed if parsed is not None else (float("nan"), float("nan"))
 
     def _log_tilt_filtered(self, pitch_deg: float, roll_deg: float, dropped_cnt: int, valid: int, now_m: float):
         if dropped_cnt <= 0:
@@ -429,15 +423,19 @@ class FrameParserMixin(FrameEventsMixin):
     def _scan_frame_ready(self, frame: str) -> bool:
         return not getattr(self, "_engage_handshake_active", False) and "|" in frame
 
-    def _dispatch_scan_frame(self, frame: str):
-        if not self._scan_frame_ready(frame):
-            return
+    def _parse_scan_frame_header(self, frame: str):
+        if not self._scan_frame_ready(frame): return None
         hdr, pts_str = frame[3:].split("|", 1)
         hp = hdr.split()
-        scan_odom, (scan_pitch, scan_roll) = self._scan_hdr_odom(hp), self._scan_hdr_tilt(hp)
+        scan_odom = self._scan_hdr_odom(hp)
+        return None if scan_odom is None else (pts_str, scan_odom, self._scan_hdr_tilt(hp))
+
+    def _dispatch_scan_frame(self, frame: str):
+        parsed = self._parse_scan_frame_header(frame)
+        if parsed is None: return
+        pts_str, scan_odom, (scan_pitch, scan_roll) = parsed
         now_m = time.monotonic()
-        if not self._scan_tilt_finite(scan_pitch, scan_roll, now_m):
-            return
+        if not self._scan_tilt_finite(scan_pitch, scan_roll, now_m): return
         r_min, r_max = self._lds_range_bounds_m()
         raw_ranges, valid = self._parse_and_mask_scan(pts_str, r_min, r_max)
         sig = self._scan_signature(raw_ranges)
