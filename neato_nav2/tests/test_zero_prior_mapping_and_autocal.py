@@ -281,9 +281,13 @@ class ZeroPriorMappingAndAutoCalTests(unittest.TestCase):
         self.assertEqual(val["turret_to_rear_m"], 0.0907)
 
         # Unengaged driver must fail immediately without touching kinematics
-        uneng = SimpleNamespace(engaged=False, auto_mode=False, sock=None, wheel_drops=False)
+        uneng = SimpleNamespace(engaged=False, auto_mode=False, sock=None, wheel_drops=False, busy_maneuver="auto_cal")
         res_u = AutoCalibrator().run_sync(uneng)
         self.assertFalse(res_u["success"])
+        self.assertEqual(uneng.busy_maneuver, "auto_cal")
+        res_owned = AutoCalibrator().run_sync(uneng, _owns_busy=True)
+        self.assertFalse(res_owned["success"])
+        self.assertIsNone(uneng.busy_maneuver)
 
         # Engaged run with world yaw offset converts wall normal to world frame
         seen_yaws = []

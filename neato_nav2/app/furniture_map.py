@@ -344,7 +344,7 @@ def _apply_commit_edits(arr: np.ndarray, shifted: list) -> bool:
 
 def _same_file_path(a: str, b: str) -> bool:
     from web.atomic_io import same_dir
-    return same_dir(os.path.dirname(a) or ".", os.path.dirname(b) or ".") and os.path.basename(a) == os.path.basename(b)
+    return same_dir(os.path.dirname(a) or ".", os.path.dirname(b) or ".") and os.path.normcase(os.path.basename(a)) == os.path.normcase(os.path.basename(b))
 
 
 def _is_mirror_target_valid(map_pgm: str, ha_dir: str) -> bool:

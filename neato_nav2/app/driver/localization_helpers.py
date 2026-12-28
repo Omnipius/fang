@@ -3,8 +3,11 @@
 """Pure helpers for Chamfer localization and drift guard."""
 
 import math
+import threading
 
 from chassis_geom import turret_extent_rear_m  # noqa: F401
+
+_TILT_LOCK_INIT = threading.Lock()
 
 
 def can_spin_relocalize(engaged: bool, auto_mode: bool, sock, wheel_drops) -> bool:
@@ -147,8 +150,12 @@ def _eval_tier2_wild_hazard(res: dict, window: list, now_c: float, tilt_deg: flo
     return False, "", win
 
 
+def _wild_tilt_fast_trip(n_win: int, span_s: float, tilt_deg: float) -> bool:
+    return math.isfinite(tilt_deg) and tilt_deg >= 2.8 and n_win >= 2 and span_s >= 0.35
+
+
 def _wild_unaccepted_tripped(n_win: int, span_s: float, tilt_deg: float) -> bool:
-    return (n_win >= 3 and span_s >= 0.80) or (tilt_deg >= 2.8 and n_win >= 2 and span_s >= 0.35)
+    return (n_win >= 3 and span_s >= 0.80) or _wild_tilt_fast_trip(n_win, span_s, tilt_deg)
 
 
 def _eval_unaccepted_wild_hazard(res: dict, window: list, now_c: float, tilt_deg: float) -> tuple:
@@ -441,14 +448,7 @@ def _check_direct_tilt_locked(node, now_c: float) -> bool:
     return tripped
 
 
-_TILT_LOCK_INIT = None
-
-
 def _get_tilt_lock(node):
-    import threading
-    global _TILT_LOCK_INIT
-    if _TILT_LOCK_INIT is None:
-        _TILT_LOCK_INIT = threading.Lock()
     with _TILT_LOCK_INIT:
         mu = getattr(node, "_tilt_hazard_lock", None)
         if mu is None:

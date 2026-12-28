@@ -97,6 +97,25 @@ function clearToastTimer() {
   clearTimeout(toastTimer);
   toastTimer = null;
 }
+function openDialogModalEl() {
+  for (const id of ['ui_dialog', 'tuning_modal', 'robot_modal', 'calib_modal']) {
+    const el = document.getElementById(id);
+    if (el?.open) return el;
+  }
+  return null;
+}
+function syncToastHost(box) {
+  const host = openDialogModalEl() || document.body;
+  if (host && typeof host.appendChild === 'function' && box.parentElement !== host) {
+    host.appendChild(box);
+  }
+}
+function restoreToastHost() {
+  const box = document.getElementById('toast_box');
+  if (!box) return;
+  syncToastHost(box);
+  if (!box.hidden) showToastPopover(box);
+}
 function hideToastPopover(box) {
   if (typeof box.hidePopover === 'function') {
     try { box.hidePopover(); } catch {}
@@ -104,6 +123,7 @@ function hideToastPopover(box) {
 }
 function showToastPopover(box) {
   if (typeof box.showPopover === 'function') {
+    hideToastPopover(box);
     try { box.showPopover(); } catch {}
   }
 }
@@ -123,6 +143,7 @@ function showToast(msg, ms = 5000) {
   if (!box || !txt) return;
   txt.innerText = msg || '';
   if (!msg) { hideToastBox(box); clearToastTimer(); return; }
+  syncToastHost(box);
   box.hidden = false;
   showToastPopover(box);
   scheduleToastHide(box, ms);
@@ -688,10 +709,13 @@ function syncCalibBlockedHint(engaged) {
 }
 function syncFloorDeleteButton() {
   const btn = document.getElementById('btn_floor_del');
+  const floorLocked = floorSwitchInFlight || robotActionsBusy;
+  setBtnDisabled('btn_floor_add', floorLocked);
+  setBtnDisabled('btn_floor_rename', floorLocked);
   if (!btn) return;
   const hasActive = knownFloors.some((fl) => fl.id === activeFloorId);
   const inactiveCount = hasActive ? knownFloors.filter((fl) => fl.id !== activeFloorId).length : 0;
-  setBtnDisabled('btn_floor_del', inactiveCount === 0);
+  setBtnDisabled('btn_floor_del', inactiveCount === 0 || floorLocked);
   btn.title = inactiveCount > 0 ? 'Delete an inactive floor' : 'Switch to another floor before deleting';
 }
 function isCalibOn() {
@@ -772,7 +796,7 @@ function syncButtonStates() {
   syncMapStopButtons(inMap);
   setBtnDisabled('btn_undock', !engaged || !s.ext_pwr);
   setBtnDisabled('btn_disengage', !engaged);
-  setBtnDisabled('btn_engage', engaged || inMap || flags.calibOn);
+  setBtnDisabled('btn_engage', engaged || inMap || flags.calibOn || floorSwitchInFlight || floorReloadDirty);
   syncFloorSelectLock(flags);
   syncCalibButtons(engaged);
   syncFloorDeleteButton();
@@ -1164,23 +1188,27 @@ async function switchFloor(floorId) {
     void poll();
   }
 }
+function floorPromptInvalid(name, myEp) {
+  return !name || !name.trim() || floorSwitchInFlight || floorChangedAbort(myEp);
+}
 async function createFloor() {
   closeMenus();
+  const myEp = pollEpoch;
+  if (floorSwitchInFlight || robotActionsBusy) return;
   const name = await showUiDialog('Add Floor', 'Name for the new floor:', { mode: 'prompt', value: 'Upstairs' });
-  if (!name || !name.trim()) return;
+  if (floorPromptInvalid(name, myEp)) return;
   const res = await callApi('api/floors', { name: name.trim() });
-  if (res && res.success !== false) await loadFloors();
+  if (res && res.success !== false && !floorChangedAbort(myEp)) await loadFloors();
 }
 async function renameFloor() {
-  const sel = document.getElementById('floor_select');
-  const fid = sel?.value;
-  if (!fid) return;
+  const sel = document.getElementById('floor_select'), fid = sel?.value;
+  if (!fid || floorSwitchInFlight || robotActionsBusy) return;
   closeMenus();
-  const curName = sel.options?.[sel.selectedIndex]?.textContent || fid;
+  const myEp = pollEpoch, curName = sel.options?.[sel.selectedIndex]?.textContent || fid;
   const name = await showUiDialog('Rename Floor', 'New floor name:', { mode: 'prompt', value: curName });
-  if (!name || !name.trim()) return;
+  if (floorPromptInvalid(name, myEp)) return;
   const res = await callApi(`api/floors/${encodeURIComponent(fid)}`, { name: name.trim() }, 'PATCH');
-  if (res && res.success !== false) await loadFloors();
+  if (res && res.success !== false && !floorChangedAbort(myEp)) await loadFloors();
 }
 async function pickInactiveFloorToDelete(inactive) {
   if (inactive.length === 1) return inactive[0].id;
@@ -1427,12 +1455,17 @@ async function fetchMissionState(ep) {
   st = finalSt;
   return true;
 }
+function commitSyncedZonesVer(zver, prevVer, ep) {
+  if (epochStale(ep)) return;
+  lastZonesVer = zver;
+  if (prevVer >= 0 && !isRobotBusyForPlan()) clearPlanOverlays();
+}
 async function syncZonesVersionFromPoll(ep) {
   const zver = Number(st.zones_version ?? -1);
   if (zver < 0 || zver === lastZonesVer) return;
-  const needRefresh = lastZonesVer >= 0 || zver > 0;
-  const ok = needRefresh ? await refreshZones() : true;
-  if (ok && !epochStale(ep)) lastZonesVer = zver;
+  const prevVer = lastZonesVer;
+  const ok = (prevVer >= 0 || zver > 0) ? await refreshZones() : true;
+  if (ok) commitSyncedZonesVer(zver, prevVer, ep);
 }
 async function reloadActiveFloorFromPoll() {
   resetFloorUiState();
@@ -3218,6 +3251,7 @@ function closeCalib() {
   if (dlg && typeof dlg.close === 'function') dlg.close();
   else if (dlg) dlg.style.display = 'none';
   clearCalibTimer();
+  restoreToastHost();
   syncButtonStates();
   renderStatus();
 }
@@ -3701,6 +3735,7 @@ function closeRobotModal() {
   const dlg = document.getElementById('robot_modal');
   if (dlg?.close) dlg.close();
   else if (dlg) dlg.open = false;
+  restoreToastHost();
 }
 function elVal(id, fb = '') {
   return document.getElementById(id)?.value || fb;
@@ -3877,6 +3912,7 @@ function closeTuningModal() {
   const dlg = document.getElementById('tuning_modal');
   if (dlg?.close) dlg.close();
   else if (dlg) dlg.open = false;
+  restoreToastHost();
 }
 function readTuningField(spec, payload) {
   const el = document.getElementById(`tn_${spec.key}`);
@@ -4289,6 +4325,7 @@ function onCalibModalClose() {
   calibModalEpoch++;
   calibLoadSeq++; clearCalibFlags(); autoCalActive = false; activeCalibFlag = false; calibLoading = false;
   clearCalibTimer();
+  restoreToastHost();
   syncButtonStates();
   renderStatus();
 }
@@ -4425,6 +4462,9 @@ function bindUiEvents() {
     ['btn_cal_sp', () => runCalibStep('spin')],
   ];
   clicks.forEach(([id, fn]) => bindClick(id, fn));
+  ['ui_dialog', 'tuning_modal', 'robot_modal', 'calib_modal'].forEach((id) => {
+    document.getElementById(id)?.addEventListener?.('close', restoreToastHost);
+  });
   bindControlInputs();
 }
 function isInteractiveRole(target) {

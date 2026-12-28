@@ -129,6 +129,11 @@ def _run_with_calib_lock(calibrator, fn, *args, clear_draft: bool = False):
     return res
 
 
+def _invalidate_preview(mgr) -> None:
+    mgr.preview_gen = int(getattr(mgr, "preview_gen", 0)) + 1
+    mgr.last_preview = None
+
+
 def _run_calib_write_locked(mgr, mission, calibrator, fn, *args, clear_draft: bool = False):
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
@@ -137,7 +142,9 @@ def _run_calib_write_locked(mgr, mission, calibrator, fn, *args, clear_draft: bo
         busy = _calib_write_busy_msg(mgr, mission, calibrator)
         if busy:
             raise RuntimeError(busy)
-        return _run_with_calib_lock(calibrator, fn, *args, clear_draft=clear_draft)
+        res = _run_with_calib_lock(calibrator, fn, *args, clear_draft=clear_draft)
+        _invalidate_preview(mgr)
+        return res
     finally:
         _MAPPING_OP_LOCK.release()
 
@@ -178,6 +185,14 @@ def _needs_update_busy_guard(rid: str, body: dict) -> bool:
     return bool(is_active_robot_id(rid) and (_TARGET_OR_MODEL_KEYS & set(body.keys())))
 
 
+def _sync_updated_robot(mgr, calibrator, rid: str, robot: dict, body: dict, listing: dict) -> None:
+    if listing.get("active_robot") != rid:
+        return
+    _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=("model" in body))
+    if "model" in body:
+        _invalidate_preview(mgr)
+
+
 def _update_robot_locked(mgr, mission, calibrator, rid: str, body: dict) -> tuple:
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
@@ -189,8 +204,7 @@ def _update_robot_locked(mgr, mission, calibrator, rid: str, body: dict) -> tupl
                 raise RuntimeError(busy)
         robot = update_robot(rid, body)
         listing = list_robots()
-        if listing.get("active_robot") == rid:
-            _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=("model" in body))
+        _sync_updated_robot(mgr, calibrator, rid, robot, body, listing)
         return robot, listing
     finally:
         _MAPPING_OP_LOCK.release()
@@ -298,8 +312,7 @@ def _activate_robot_locked(mgr, mission, calibrator, rid: str, switch_floor: boo
         _stop_stack_if_running(mgr)
         robot = activate_robot(rid)
         _sync_active_mgr_fields(mgr, calibrator, robot, clear_draft=False)
-        mgr.preview_gen = int(getattr(mgr, "preview_gen", 0)) + 1
-        mgr.last_preview = None
+        _invalidate_preview(mgr)
         if switch_floor:
             _switch_floor_or_rollback(mgr, mission, calibrator, prev, robot)
         _sync_calibrator_target(calibrator, robot, clear_draft=True)
@@ -350,6 +363,7 @@ def _run_tuning_op_locked(mgr, rid: str, fn, arg) -> dict:
         tuning = fn(rid, arg)
         if is_active_robot_id(rid):
             _forward_suction_preset(mgr, (tuning or {}).get("suction_preset"))
+            _invalidate_preview(mgr)
         return tuning
     finally:
         _MAPPING_OP_LOCK.release()

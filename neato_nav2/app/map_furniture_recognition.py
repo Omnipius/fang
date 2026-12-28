@@ -420,15 +420,8 @@ def _default_furniture_outlines_path() -> str:
 
 
 def _write_outlines_atomic(target: str, data: list) -> None:
-    tmp = f"{target}.tmp.{os.getpid()}.json"
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-    try:
-        with open(tmp, "w", encoding="utf-8") as fp:
-            json.dump(data, fp)
-        os.replace(tmp, target)
-    except Exception:
-        remove_tmp_if_exists(tmp, os)
-        raise
+    from web.atomic_io import atomic_write_text
+    atomic_write_text(target, json.dumps(data))
 
 
 def _mirror_outlines_if_available(data: list) -> None:

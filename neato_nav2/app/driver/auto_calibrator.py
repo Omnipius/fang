@@ -253,7 +253,7 @@ class AutoCalibrator:
             self._stop_ev.clear()
             cancel_ev = getattr(driver, "goal_cancel_ev", None)
             if cancel_ev is not None: cancel_ev.clear()
-            self._thread = threading.Thread(target=self.run_sync, args=(driver, False), daemon=True)
+            self._thread = threading.Thread(target=self.run_sync, args=(driver, False, True), daemon=True)
             self._thread.start()
             return True
 
@@ -481,11 +481,11 @@ class AutoCalibrator:
         if getattr(driver, "busy_maneuver", None) == "auto_cal":
             driver.busy_maneuver = None
 
-    def run_sync(self, driver, clear_stop: bool = True) -> dict:
+    def run_sync(self, driver, clear_stop: bool = True, _owns_busy: bool = False) -> dict:
         """Execute full 4-phase calibration safely under ctrl_lock, persist, and push #GEOM."""
         ok, msg = self._prepare_run_sync(driver, clear_stop)
         if not ok:
-            self._release_auto_cal_busy(driver)
+            if _owns_busy: self._release_auto_cal_busy(driver)
             return {"success": False, "message": msg}
         base = load_kinematics()
         with (getattr(driver, "ctrl_lock", None) or nullcontext()):

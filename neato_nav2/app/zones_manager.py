@@ -477,12 +477,18 @@ class ZonesManager:
             draw = ImageDraw.Draw(img)
             ko_list = self.data.get("keepout_zones")
             enabled_count = sum(self._draw_keepout_poly(draw, z, h, res, ox, oy) for z in (ko_list if isinstance(ko_list, list) else []))
+            from web.atomic_io import _fsync_quiet, rm_quiet, tmp_path_for
             parent = os.path.dirname(pgm_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            tmp_pgm = f"{pgm_path}.tmp.{os.getpid()}.{threading.get_ident()}.pgm"
-            img.save(tmp_pgm, format="PPM")
-            os.replace(tmp_pgm, pgm_path)
+            tmp_pgm = tmp_path_for(pgm_path, ".pgm")
+            try:
+                with open(tmp_pgm, "wb") as fp:
+                    img.save(fp, format="PPM")
+                    _fsync_quiet(fp)
+                os.replace(tmp_pgm, pgm_path)
+            finally:
+                rm_quiet(tmp_pgm)
             from map_yaml_helpers import _format_yaml_image
             yaml_text = (
                 f"image: {_format_yaml_image(os.path.basename(pgm_path))}\nmode: trinary\nresolution: {res}\n"

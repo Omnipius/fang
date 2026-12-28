@@ -46,8 +46,6 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ "${_CANON_MIRROR_DIR}" != "${_CANON_MAPS_D
             cp -f "${ACTIVE_MIRROR_DIR}/map.yaml" "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$"
             mv -f "${ACTIVE_MAPS_DIR}/map.pgm.tmp.$$" "${ACTIVE_MAPS_DIR}/map.pgm"
             mv -f "${ACTIVE_MAPS_DIR}/map.yaml.tmp.$$" "${ACTIVE_MAPS_DIR}/map.yaml"
-            printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}.tmp.$$"
-            mv -f "${MIRROR_HASH_FILE}.tmp.$$" "${MIRROR_HASH_FILE}"
         fi
         if [ "${HA_MAP_CHANGED}" = "1" ]; then
             if [ -f "${ACTIVE_MIRROR_DIR}/map_display.pgm" ]; then
@@ -84,6 +82,10 @@ if [ -n "${ACTIVE_MIRROR_DIR}" ] && [ "${_CANON_MIRROR_DIR}" != "${_CANON_MAPS_D
             else
                 _atomic_cp "${ACTIVE_MIRROR_DIR}/map.pgm" "${ACTIVE_MAPS_DIR}/map.raw.pgm"
             fi
+        fi
+        if [ "${HA_MAP_CHANGED}" = "1" ] || [ ! -f "${MIRROR_HASH_FILE}" ]; then
+            printf '%s\n' "${NEW_MIRROR_HASH}" > "${MIRROR_HASH_FILE}.tmp.$$"
+            mv -f "${MIRROR_HASH_FILE}.tmp.$$" "${MIRROR_HASH_FILE}"
         fi
     fi
 else

@@ -74,12 +74,14 @@ def build_raw_map_from_msg(msg) -> tuple:
 
 
 def write_checkpoint_dir(d: str, raw_img, yaml_text: str):
-    from web.atomic_io import atomic_write_text, rm_quiet, tmp_path_for
+    from web.atomic_io import _fsync_quiet, atomic_write_text, rm_quiet, tmp_path_for
     os.makedirs(d, exist_ok=True)
     p = os.path.join(d, "map_checkpoint.raw.pgm")
     tmp_p = tmp_path_for(p, ".pgm")
     try:
-        raw_img.save(tmp_p, format="PPM")
+        with open(tmp_p, "wb") as fp:
+            raw_img.save(fp, format="PPM")
+            _fsync_quiet(fp)
         os.replace(tmp_p, p)
     finally:
         rm_quiet(tmp_p)
@@ -123,10 +125,13 @@ def _same_cal_file(a: str, b: str) -> bool:
 
 
 def _dock_mirror_needed(cal_path: str) -> bool:
+    from web.atomic_io import same_dir
     from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
     ok_root, _base = ha_mirror_root_available()
     ha_dir = ha_floor_mirror_dir()
-    return bool(ok_root and ha_dir) and _same_cal_file(cal_path, active_paths()["dock_cal_json"])
+    if not (ok_root and ha_dir) or same_dir(ha_dir, os.path.dirname(cal_path) or "."):
+        return False
+    return _same_cal_file(cal_path, active_paths()["dock_cal_json"])
 
 
 def _mirror_dock_cal_to_ha(cal_path: str):

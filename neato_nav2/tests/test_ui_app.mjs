@@ -3946,3 +3946,28 @@ test('Hidden details summary, mapping busy focus, dialog fallback focus, robots 
   assert.equal(bannerDuringFetch, 'Retrying connection...');
   assert.equal(vm.runInContext('apiRetryInFlight', sandbox), false);
 });
+
+test('Toast moves into open dialog modal and restores to body on close', async () => {
+  const ctx = loadAppSandbox(async () => ({ ok: true, status: 200, json: async () => ({ success: true }) }));
+  const { sandbox, getEl, doc } = ctx;
+  const bodyKids = [];
+  const modalKids = [];
+  doc.body = doc.body || {};
+  doc.body.appendChild = (el) => { bodyKids.push(el); el.parentElement = doc.body; };
+  const dlg = getEl('tuning_modal');
+  dlg.appendChild = (el) => { modalKids.push(el); el.parentElement = dlg; };
+  const toast = getEl('toast_box');
+  let hides = 0, shows = 0;
+  toast.hidePopover = () => { hides++; };
+  toast.showPopover = () => { shows++; };
+  dlg.open = true;
+  sandbox.showToast('Notice inside modal', 0);
+  assert.equal(toast.parentElement, dlg);
+  assert.equal(shows, 1);
+  sandbox.showToast('Refreshed notice', 0);
+  assert.ok(hides >= 1);
+  assert.equal(shows, 2);
+  sandbox.closeTuningModal();
+  assert.equal(toast.parentElement, doc.body);
+  assert.equal(shows, 3);
+});

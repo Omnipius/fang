@@ -46,3 +46,39 @@ class TiltLiveEnvGuardTests(unittest.TestCase):
             self.assertEqual(cnt, 2)
             self.assertEqual(dropped, [True, True])
             self.assertEqual(filtered, [float("inf"), float("inf")])
+
+    def test_optional_nonfinite_telemetry_preserves_tilt_and_wheel_drop_latch(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from driver.frame_parser import FrameParserMixin
+
+        class _Parser(FrameParserMixin):
+            def __init__(self):
+                self.kinematics = {}
+                self.last_error = ""
+                self.bumpers = {}
+                self.tilt_pitch_deg = 0.0
+                self.tilt_roll_deg = 0.0
+                self.vext_v = 12.0
+                self.wall_sensor_mm = 42.0
+                self.lds_wall_gap_mm = 40.0
+                self.lds_hz = 5.0
+                self.motion_tracker = SimpleNamespace(record_telemetry=lambda *_a, **_kw: None)
+                self.snag_ev = self.move_done_ev = object()
+                self._send_line = lambda _s: None
+                self.amcl_pose = [0.0, 0.0, 0.0]
+                self.synced = False
+
+            def _update_amcl_from_tf(self):
+                self.synced = True
+
+        node = _Parser()
+        with patch("driver.localization_helpers.check_direct_tilt_hazard") as mock_tilt:
+            node._dispatch_telem_frame("#T 1 1.0 2.0 0.5 0.1 0.0 0 1 0 80 1 0 nan 2000 1200 nan nan 8.5 0.0")
+            mock_tilt.assert_called_once()
+        self.assertEqual(node.vext_v, 12.0)
+        self.assertEqual(node.wall_sensor_mm, 42.0)
+        self.assertEqual(node.tilt_pitch_deg, 8.5)
+        self.assertTrue(node.wheel_drops)
+        self.assertTrue(node.last_error)
+        self.assertTrue(node.synced)

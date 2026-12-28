@@ -97,3 +97,22 @@ class AtomicIoAndPortabilityTests(unittest.TestCase):
             self.assertTrue(changed)
             with open(yml, "r", encoding="utf-8") as fp:
                 self.assertIn("image: map.pgm", fp.read())
+
+    def test_flow_yaml_padded_image_is_repaired_and_dock_self_alias_skipped(self):
+        from map_yaml import _sync_yaml_image_if_needed
+        from driver.map_persistence import _dock_mirror_needed
+        with tempfile.TemporaryDirectory() as td:
+            pgm = os.path.join(td, "map.pgm")
+            yml = os.path.join(td, "map.yaml")
+            with open(pgm, "wb") as fp:
+                fp.write(b"P5\n1 1\n255\n\xfe")
+            with open(yml, "w", encoding="utf-8") as fp:
+                fp.write('{image: "  map.pgm  ", resolution: 0.05, origin: [-1.0, -2.0, 0.0]}\n')
+            self.assertTrue(_sync_yaml_image_if_needed(pgm, yml, {"image": "  map.pgm  ", "resolution": 0.05, "origin": [-1.0, -2.0, 0.0]}))
+            with open(yml, "r", encoding="utf-8") as fp:
+                self.assertIn("image: map.pgm", fp.read())
+            cal = os.path.join(td, "dock_calibration.json")
+            with patch.dict(os.environ, {"NEATO_HA_MIRROR_DIR": td}), \
+                 patch("web.paths.active_paths", return_value={"dock_cal_json": cal}), \
+                 patch("web.paths.ha_floor_mirror_dir", return_value=td):
+                self.assertFalse(_dock_mirror_needed(cal))

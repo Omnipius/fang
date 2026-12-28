@@ -162,20 +162,23 @@ def mirror_checkpoint_ha(ctrl, ha_ckpt: str, raw_img, yaml_text: str):
 
 
 def checkpoint_targets() -> tuple:
+    from web.atomic_io import same_dir
     from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
     ckpt_dir, hd = os.path.join(active_paths()["maps_dir"], "checkpoint"), ha_floor_mirror_dir()
     ha_ckpt = os.path.join(hd, "checkpoint") if hd else ""
     ok_root, _base = ha_mirror_root_available()
-    has_ha = bool(ha_ckpt) and ok_root
+    has_ha = bool(ha_ckpt) and ok_root and not same_dir(ha_ckpt, ckpt_dir)
     return ckpt_dir, ha_ckpt, [ckpt_dir] + ([ha_ckpt] if has_ha else [])
 
 
 def save_mapping_targets() -> list:
+    from web.atomic_io import same_dir
     from web.paths import active_paths, ha_floor_mirror_dir, ha_mirror_root_available
-    targets = [active_paths()["maps_dir"]]
+    maps_dir = active_paths()["maps_dir"]
+    targets = [maps_dir]
     hd = ha_floor_mirror_dir()
     ok_root, _base = ha_mirror_root_available()
-    if hd and ok_root:
+    if hd and ok_root and not same_dir(hd, maps_dir):
         targets.append(hd)
     return targets
 

@@ -331,10 +331,12 @@ def _save_aux_layers(aux_path: str, aux_layers: dict, shape: tuple) -> bool:
     if not payload:
         clear_aux_layers(os.path.dirname(aux_path))
         return False
-    from web.atomic_io import rm_quiet, tmp_path_for
+    from web.atomic_io import _fsync_quiet, rm_quiet, tmp_path_for
     tmp = tmp_path_for(aux_path, ".npz")
     try:
-        np.savez_compressed(tmp, **payload)
+        with open(tmp, "wb") as fp:
+            np.savez_compressed(fp, **payload)
+            _fsync_quiet(fp)
         os.replace(tmp, aux_path)
     finally:
         rm_quiet(tmp)

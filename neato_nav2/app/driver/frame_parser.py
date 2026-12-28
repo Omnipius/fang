@@ -66,15 +66,23 @@ class FrameParserMixin(FrameEventsMixin):
             raise ValueError(f"non-finite telemetry value: {raw}")
         return val
 
+    def _set_opt_finite(self, attr: str, raw: str):
+        try:
+            val = float(raw)
+        except ValueError:
+            return
+        if math.isfinite(val):
+            setattr(self, attr, val)
+
     def _apply_telem_rpms_and_wall(self, parts: list):
         if len(parts) >= 13:
-            self.vext_v = self._finite_float(parts[12])
+            self._set_opt_finite("vext_v", parts[12])
         if len(parts) >= 14:
             self.vac_rpm = int(parts[13])
         if len(parts) >= 15:
             self.brush_rpm = int(parts[14])
         if len(parts) >= 16:
-            self.wall_sensor_mm = self._finite_float(parts[15])
+            self._set_opt_finite("wall_sensor_mm", parts[15])
 
     def _mark_tilt_event(self):
         self._last_tilt_ts = float(getattr(self, "_last_telem_ts", 0.0) or time.monotonic())
@@ -90,9 +98,18 @@ class FrameParserMixin(FrameEventsMixin):
 
     def _apply_optional_telem_fields(self, parts: list):
         self._apply_telem_rpms_and_wall(parts)
-        self.lds_wall_gap_mm = self._finite_float(parts[16]) if len(parts) >= 17 else -1.0
+        if len(parts) >= 17:
+            self._set_opt_finite("lds_wall_gap_mm", parts[16])
+        else:
+            self.lds_wall_gap_mm = -1.0
         if len(parts) >= 19:
-            self._record_telem_tilt(float(parts[17]), float(parts[18]))
+            self._record_telem_tilt_raw(parts[17], parts[18])
+
+    def _record_telem_tilt_raw(self, raw_p: str, raw_r: str):
+        try:
+            self._record_telem_tilt(float(raw_p), float(raw_r))
+        except ValueError:
+            self._mark_tilt_event()
 
     def _notify_motion(self):
         cond = getattr(self, "_motion_cond", None)
@@ -197,7 +214,8 @@ class FrameParserMixin(FrameEventsMixin):
         if len(hp) < 4:
             return None
         try:
-            return float(hp[1]), float(hp[2]), float(hp[3])
+            vals = (float(hp[1]), float(hp[2]), float(hp[3]))
+            return vals if all(math.isfinite(v) for v in vals) else None
         except ValueError:
             return None
 
