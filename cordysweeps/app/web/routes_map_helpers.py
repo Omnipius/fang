@@ -341,3 +341,16 @@ async def read_strict_json_bool(request, key: str, default: bool) -> tuple:
         return parse_bool_opt(body, key, default), None
     except ValueError as exc:
         return None, str(exc)
+
+
+def safe_recompute_rooms(mgr, map_pgm: str) -> list:
+    """Recompute rooms safely; skip and flag keepout status when zones.json is corrupt."""
+    zm = mgr.zones_mgr
+    if getattr(zm, "_corrupt_on_disk", False) is True:
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
+        return []
+    try:
+        return zm.recompute_rooms(mgr.meta, map_pgm)
+    except RuntimeError:
+        mgr.keepout_sync_ok, mgr.keepout_sync_msg = False, "Keepout sync skipped (corrupt zones.json)"
+        return []

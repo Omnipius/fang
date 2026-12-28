@@ -8,7 +8,13 @@ export PYTHONUNBUFFERED=1
 export PYTHONPATH="/app${PYTHONPATH:+:$PYTHONPATH}"
 
 export NEATO_DATA_DIR="${NEATO_DATA_DIR:-/data}"
-export NEATO_HA_MIRROR_DIR="${NEATO_HA_MIRROR_DIR-/homeassistant/neato_nav2}"
+if [ -z "${NEATO_HA_MIRROR_DIR+x}" ]; then
+    if [ "${NEATO_DATA_DIR}" = "/data" ]; then
+        export NEATO_HA_MIRROR_DIR="/homeassistant/neato_nav2"
+    else
+        export NEATO_HA_MIRROR_DIR=""
+    fi
+fi
 export NEATO_DRIVER_PORT="${NEATO_DRIVER_PORT:-8098}"
 export NEATO_WEB_PORT="${NEATO_WEB_PORT:-8099}"
 
@@ -107,6 +113,9 @@ done
 
 if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     OPTIONS_FILE="${NEATO_DATA_DIR}/options.json"
+    if ! jq empty "${OPTIONS_FILE}" >/dev/null 2>&1; then
+        echo "[run.sh] WARNING: ${OPTIONS_FILE} is corrupt or invalid JSON; using environment defaults" >&2
+    else
     export NEATO_HOST="$(jq -r '.robot_host // "neato-vacuum.local"' "${OPTIONS_FILE}")"
     export NEATO_PORT="$(jq -r '.robot_port // 9100' "${OPTIONS_FILE}")"
     export NEATO_BRIDGE_SWITCH="$(jq -r '.bridge_switch_entity // ""' "${OPTIONS_FILE}")"
@@ -142,6 +151,7 @@ if [ -f "${NEATO_DATA_DIR}/options.json" ]; then
     export NEATO_BRUSH_WIDTH_M="$(jq -r '.brush_width_m // 0.28' "${OPTIONS_FILE}")"
     export NEATO_WALL_SENSOR="$(jq -r '.wall_sensor // "right"' "${OPTIONS_FILE}")"
     export NEATO_TIMEZONE="$(jq -r '.timezone // "UTC"' "${OPTIONS_FILE}")"
+    fi
 fi
 
 exec python3 /app/web_status.py

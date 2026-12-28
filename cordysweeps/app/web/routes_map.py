@@ -91,10 +91,12 @@ def _active_map_paths():
 
 
 def _refresh_after_map_change(mgr):
+    from web.routes_map_helpers import safe_recompute_rooms
+    from web.routes_zones import bump_zones_version
     ap = _active_map_paths()
     mgr.meta = load_map_meta()
-    mgr.zones_mgr.recompute_rooms(mgr.meta, ap["map_pgm"])
-    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+    safe_recompute_rooms(mgr, ap["map_pgm"])
+    bump_zones_version(mgr)
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_discovery()
     if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
@@ -168,9 +170,9 @@ def _do_map_restore_raw_impl(mgr) -> dict:
     from web.paths import ha_floor_mirror_dir
     from map_layers import ensure_map_layers
     hd = ha_floor_mirror_dir()
-    _clear_restored_aux(ap["maps_dir"], hd)
     _copy_map_atomic(ap["map_raw_pgm"], ap["map_pgm"])
     _copy_map_atomic(ap["map_raw_pgm"], ap["map_display_pgm"])
+    _clear_restored_aux(ap["maps_dir"], hd)
     ensure_map_layers(ap["maps_dir"])
     _mirror_restored_layers(ap["maps_dir"], hd)
     _remove_live_env_files()
@@ -192,12 +194,14 @@ def _do_map_patch_cells(mgr, patches: list, include_raw: bool, mission=None) -> 
 
 def _do_map_patch_cells_impl(mgr, patches: list, include_raw: bool) -> dict:
     from web.paths import ha_floor_mirror_dir
+    from web.routes_map_helpers import safe_recompute_rooms
+    from web.routes_zones import bump_zones_version
     ap = _active_map_paths()
     changed = {os.path.basename(p): _apply_patches_to_file(p, patches) for p in _patch_targets(include_raw)}
     _mirror_restored_layers(ap["maps_dir"], ha_floor_mirror_dir(), include_raw=include_raw)
     _remove_live_env_files()
-    rooms = mgr.zones_mgr.recompute_rooms(mgr.meta, ap["map_pgm"])
-    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+    rooms = safe_recompute_rooms(mgr, ap["map_pgm"])
+    bump_zones_version(mgr)
     _refresh_patched_map_meta(mgr, ap)
     if mgr.is_running() and not mgr.get_live_state(force=True)["status"].get("engaged"):
         mgr.stop_stack()

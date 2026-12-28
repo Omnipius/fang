@@ -1,3 +1,43 @@
+inline void clear_interlocked_aux_state(const char *tag) {
+  if (strcmp(tag, "vac") == 0) {
+    desired_vac_pct = 0;
+    vac_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
+  } else if (strcmp(tag, "brush") == 0) {
+    desired_brush_rpm = 0;
+    brush_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
+  } else if (strcmp(tag, "side_brush") == 0) {
+    desired_side_brush_pct = 0;
+    side_brush_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
+  }
+}
+
+inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_ms) {
+  if (aux_head == aux_tail) return false;
+  const std::string &peek_cmd = aux_queue[aux_head];
+  const char *tag = aux_cmd_interlock_tag(peek_cmd);
+  if (tag != nullptr) {
+    if (!(auto_digital_polled && auto_power_polled)) return false;
+    if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+      aux_head = (aux_head + 1) % AUX_CAP;
+      clear_interlocked_aux_state(tag);
+      char ib[48];
+      snprintf(ib, sizeof(ib), "#E MOTOR_INTERLOCK %s\x1A", tag);
+      emit_frame(ib);
+      return true;
+    }
+  }
+  std::string cmd = aux_queue[aux_head];
+  aux_head = (aux_head + 1) % AUX_CAP;
+  apply_aux_dequeued_wheel_state(cmd, now_ms);
+  write_uart_line(uart, cmd);
+  wait_state = WAIT_AUX;
+  wait_sent_ms = now_ms;
+  return true;
+}
+
 inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (!auto_mode || client_fd < 0) return;
   uint32_t now_ms = esphome::millis();
@@ -136,13 +176,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  if (aux_head != aux_tail) {
-    std::string cmd = aux_queue[aux_head];
-    aux_head = (aux_head + 1) % AUX_CAP;
-    apply_aux_dequeued_wheel_state(cmd, now_ms);
-    write_uart_line(uart, cmd);
-    wait_state = WAIT_AUX;
-    wait_sent_ms = now_ms;
+  if (drain_aux_if_safe(uart, now_ms)) {
     return;
   }
 
@@ -343,6 +377,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
       if (wait_state == WAIT_LDS) passive_last_lds_ms = now_ms;
       else if (wait_state == WAIT_MOTORS) passive_last_motors_ms = now_ms;
       else if (wait_state == WAIT_CHARGER) passive_last_chg_ms = now_ms;
+      else if (wait_state == WAIT_SENSORS) passive_last_dig_ms = now_ms;
       wait_state = WAIT_NONE;
     } else {
       return;
@@ -381,12 +416,22 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  if (aux_head != aux_tail) {
-    std::string cmd = aux_queue[aux_head];
-    aux_head = (aux_head + 1) % AUX_CAP;
-    apply_aux_dequeued_wheel_state(cmd, now_ms);
-    write_uart_line(uart, cmd);
-    wait_state = WAIT_AUX;
+  if (drain_aux_if_safe(uart, now_ms)) {
+    return;
+  }
+
+  if (passive_last_dig_ms == 0 || (now_ms - passive_last_dig_ms >= 200)) {
+    passive_last_dig_ms = now_ms;
+    write_uart_line(uart, "GetDigitalSensors");
+    wait_state = WAIT_SENSORS;
+    wait_sent_ms = now_ms;
+    return;
+  }
+
+  if (passive_last_chg_ms == 0) {
+    passive_last_chg_ms = now_ms;
+    write_uart_line(uart, "GetCharger");
+    wait_state = WAIT_CHARGER;
     wait_sent_ms = now_ms;
     return;
   }

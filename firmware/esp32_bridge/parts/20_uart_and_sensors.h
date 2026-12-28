@@ -176,6 +176,7 @@ inline bool is_bumper_escape_mode(uint8_t bmask) {
   if (side_graze_until_ms > 0 && ms_before(esphome::millis(), side_graze_until_ms) && (bmask == 1 || bmask == 8)) {
     return true;
   }
+  if (bmask & 48) return false;
   if (ctrl_mode == MODE_MOVE && move_dir < 0.0f) return true;
   if (ctrl_mode == MODE_VEL && vel_target_v < -0.005f && fabsf(vel_target_w) < 0.10f) return true;
   if ((ctrl_mode == MODE_ROTATE || (ctrl_mode == MODE_PATH && rotating_in_place)) && !(bmask & 48)) {
@@ -223,6 +224,8 @@ inline void emit_bumper_event(uint8_t bmask) {
 }
 
 inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  auto_digital_polled = true;
+  passive_last_dig_ms = esphome::millis();
   uint8_t bmask = 0;
   bool left_drop = false, right_drop = false;
   const char *p = payload.c_str();
@@ -327,6 +330,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {
       stop_wheels_only(uart);
     }
+    clear_activating_aux();
     bool single_drop = (left_drop != right_drop);
     bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);
     if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2) {
@@ -569,6 +573,7 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 inline void maybe_stop_clean_motors_on_pwr() {
   if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
+  clear_aux_wheel_cmds();
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
   bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
@@ -605,6 +610,7 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
 }
 
 inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  auto_power_polled = true;
   int raw_ext = -1;
   float raw_vext = -1.0f;
   const char *p = payload.c_str();
@@ -706,6 +712,7 @@ inline void parse_accel(const std::string &payload) {
 }
 
 inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  auto_power_polled = true;
   uint32_t now_ms = esphome::millis();
   bool cliff_tripped = false;
   const char *p = payload.c_str();

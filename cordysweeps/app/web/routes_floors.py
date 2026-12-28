@@ -59,11 +59,22 @@ def _load_floor_meta(fp: dict, floor_id: str = "") -> tuple:
     return meta, synced
 
 
+def _try_recompute_rooms(zm, meta: dict, map_pgm: str) -> None:
+    try:
+        zm.recompute_rooms(meta, map_pgm)
+    except RuntimeError:
+        pass
+
+
+def _needs_room_recompute(zm, synced: bool) -> bool:
+    return bool(synced or not (zm.get_all() or {}).get("cleaning_zones"))
+
+
 def _maybe_recompute_floor_rooms(zm, fp: dict, meta: dict, synced: bool) -> None:
-    if not meta.get("has_real_map"):
+    if not meta.get("has_real_map") or getattr(zm, "_corrupt_on_disk", False) is True:
         return
-    if synced or not (zm.get_all() or {}).get("cleaning_zones"):
-        zm.recompute_rooms(meta, fp["map_pgm"])
+    if _needs_room_recompute(zm, synced):
+        _try_recompute_rooms(zm, meta, fp["map_pgm"])
 
 
 def _apply_compiled_keepout_status(mgr, compiled: dict) -> None:
@@ -74,15 +85,25 @@ def _apply_compiled_keepout_status(mgr, compiled: dict) -> None:
     mgr.keepout_sync_ok, mgr.keepout_sync_msg = True, f"Standby ({cnt} active)"
 
 
+def _commit_reloaded_floor(mgr, new_zm, fp: dict, meta: dict, mission=None) -> None:
+    from web.routes_zones import set_zones_mgr_and_bump
+    compiled = new_zm.compile_keepout_mask(meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
+    mgr.meta = meta
+    set_zones_mgr_and_bump(mgr, new_zm)
+    _apply_compiled_keepout_status(mgr, compiled)
+    _reset_floor_overlays(mgr, mission=mission, pose_path=fp["last_pose_json"])
+
+
 def _reload_mgr_for_floor(mgr, fp: dict, mission=None, floor_id: str = "") -> dict:
     meta, synced = _load_floor_meta(fp, floor_id=floor_id)
     new_zm = ZonesManager(fp["zones_json"])
     _maybe_recompute_floor_rooms(new_zm, fp, meta, synced)
-    compiled = new_zm.compile_keepout_mask(meta, pgm_path=fp["keepout_pgm"], yaml_path=fp["keepout_yaml"])
-    mgr.meta = meta
-    mgr.zones_mgr = new_zm
-    _apply_compiled_keepout_status(mgr, compiled)
-    _reset_floor_overlays(mgr, mission=mission, pose_path=fp["last_pose_json"])
+    sync_lock = getattr(mgr, "sync_lock", None)
+    if sync_lock is not None:
+        with sync_lock:
+            _commit_reloaded_floor(mgr, new_zm, fp, meta, mission=mission)
+    else:
+        _commit_reloaded_floor(mgr, new_zm, fp, meta, mission=mission)
     _refresh_mqtt(mgr)
     return meta
 
@@ -256,23 +277,33 @@ def _snapshot_mgr_floor(mgr, mission=None) -> tuple:
 
 
 def _restore_mgr_floor(mgr, snap: tuple, mission=None) -> None:
-    cur_zv = int(getattr(mgr, "zones_version", 0) or 0)
-    (mgr.meta, mgr.zones_mgr, mgr.last_amcl, mgr.has_known_pose,
+    from web.routes_zones import set_zones_mgr_and_bump
+    (mgr.meta, prev_zm, mgr.last_amcl, mgr.has_known_pose,
      mgr.last_preview, mgr._last_pose_save_ts, mgr._last_saved_pose,
      prev_zv, mgr.error_state, amcl, msnap) = snap
-    mgr.zones_version = max(cur_zv, int(prev_zv or 0)) + 1
+    set_zones_mgr_and_bump(mgr, prev_zm, floor_val=prev_zv)
     if amcl is not None and isinstance(getattr(mgr, "latest_status", None), dict):
         mgr.latest_status["amcl"] = amcl
     _restore_mission(mission, msnap)
     _refresh_mqtt(mgr)
 
 
+def _resolve_floor_switch_prev(floor_id: str) -> tuple:
+    try:
+        if not _floor_exists(floor_id):
+            return None, ({"error": f"Floor '{floor_id}' not found"}, 404)
+        return get_active_floor_id(), None
+    except RuntimeError as exc:
+        return None, ({"error": str(exc)}, 409)
+
+
 def _activate_floor_locked(mgr, mission, floor_id: str) -> tuple:
     if _floor_switch_busy(mgr, mission):
         return {"error": "Stop active cleaning, pause, or mapping before switching floors"}, 409
-    if not _floor_exists(floor_id):
-        return {"error": f"Floor '{floor_id}' not found"}, 404
-    prev_floor, snap = get_active_floor_id(), _snapshot_mgr_floor(mgr, mission)
+    prev_floor, err_resp = _resolve_floor_switch_prev(floor_id)
+    if err_resp is not None:
+        return err_resp
+    snap = _snapshot_mgr_floor(mgr, mission)
     _stop_stack_if_running(mgr)
     try:
         res = activate_floor(floor_id)

@@ -101,19 +101,34 @@ def _lookup_standby_ent(fn, domain: str, suffix: str, key: str, sw: str, ov: boo
     return fn(domain, suffix, key, bridge_switch=sw) if ov else fn(domain, suffix, key)
 
 
-def _refresh_ha_locked(mgr, now: float) -> None:
-    from web.config import _ha_entity_for, _ha_get_state, calibrate_battery_pct
-    mgr._ha_standby_ts = now
+def _standby_poll_stale(mgr, gen: int, target: tuple) -> bool:
+    return int(getattr(mgr, "_standby_gen", 0) or 0) != gen or _effective_standby_target(mgr) != target
+
+
+def _fetch_ha_standby_vals(mgr) -> tuple:
+    from web.config import _ha_entity_for, _ha_get_state
     sw, ov = _standby_sw_overridden(mgr)
     fuel_key, pwr_key, chg_key = _standby_env_keys(ov)
     fuel_ent = _lookup_standby_ent(_ha_entity_for, "sensor", "fuel_percent", fuel_key, sw, ov)
     pwr_ent = _lookup_standby_ent(_ha_entity_for, "binary_sensor", "ext_power_present", pwr_key, sw, ov)
     chg_ent = _lookup_standby_ent(_ha_entity_for, "binary_sensor", "charging_active", chg_key, sw, ov)
     raw_fuel = parse_ha_float(_ha_get_state(fuel_ent)) if fuel_ent else None
+    pwr_val = parse_ha_ext_pwr(_ha_get_state(pwr_ent)) if pwr_ent else None
+    chg_val = parse_ha_ext_pwr(_ha_get_state(chg_ent)) if chg_ent else None
+    return raw_fuel, bool(pwr_ent), pwr_val, bool(chg_ent), chg_val
+
+
+def _refresh_ha_locked(mgr, now: float) -> None:
+    from web.config import calibrate_battery_pct
+    gen, target = int(getattr(mgr, "_standby_gen", 0) or 0), _effective_standby_target(mgr)
+    raw_fuel, has_pwr, pwr_val, has_chg, chg_val = _fetch_ha_standby_vals(mgr)
+    if _standby_poll_stale(mgr, gen, target):
+        return
+    mgr._ha_standby_ts = now
     _apply_standby_fuel(mgr, raw_fuel, calibrate_battery_pct)
-    if pwr_ent:
-        _apply_ha_opt(mgr, "last_known_ext_pwr", parse_ha_ext_pwr(_ha_get_state(pwr_ent)))
-    mgr.last_known_charging = parse_ha_ext_pwr(_ha_get_state(chg_ent)) if chg_ent else None
+    if has_pwr:
+        _apply_ha_opt(mgr, "last_known_ext_pwr", pwr_val)
+    mgr.last_known_charging = chg_val if has_chg else None
 
 
 def _tcp_standby_enabled(mgr) -> bool:
@@ -140,9 +155,12 @@ def _apply_tcp_flag(mgr, kv: dict, key: str, attr: str) -> None:
 def _refresh_tcp_standby(mgr, now: float) -> None:
     from web.config import calibrate_battery_pct
     from web.mission_helpers_ops import poll_charger_via_tcp
-    host, port, _sw = _effective_standby_target(mgr)
-    mgr._tcp_standby_ts = now
+    gen, target = int(getattr(mgr, "_standby_gen", 0) or 0), _effective_standby_target(mgr)
+    host, port, _sw = target
     kv = poll_charger_via_tcp(host, port) or {}
+    if _standby_poll_stale(mgr, gen, target):
+        return
+    mgr._tcp_standby_ts = now
     _apply_standby_fuel(mgr, parse_ha_float(kv.get("FuelPercent")), calibrate_battery_pct)
     _apply_tcp_flag(mgr, kv, "ExtPwrPresent", "last_known_ext_pwr")
     _apply_tcp_flag(mgr, kv, "ChargingActive", "last_known_charging")

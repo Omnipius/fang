@@ -2462,7 +2462,7 @@ async function submitToggleZoneRename(kind, id, name, myEp = pollEpoch) {
   const cur = cleanZoneItems(zones[toggleZoneListKey(kind)]).find(z => z.id === id);
   if (!cur) { setFoot('Zone no longer exists.'); return; }
   const url = kind === 'brush_off' ? 'api/zones/brush_off' : 'api/zones/keepout';
-  const r = await callApi(url, { id: cur.id, name, enabled: isZoneEnabled(cur), polygon: cur.polygon, update_only: true });
+  const r = await callApi(url, { id: cur.id, name, update_only: true });
   if (r && r.success !== false) await refreshZonesIfSameFloor(myEp);
 }
 async function renameToggleZone(kind, item, fallbackName) {
@@ -4273,12 +4273,18 @@ function maybeRefreshStaleActiveCalib(res, actionEpoch) {
     void refreshCalib(calibPreserveErr ? { preserveStatus: true } : {});
   }
 }
-function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '') {
+function maybeClearCalibModelDirty(modSeqSnap) {
+  if (modSeqSnap !== null && modSeqSnap !== calibModelEditSeq) return;
+  calibModelDirty = false;
+  populateCalibModelSelect();
+}
+function clearCalibDirtyOnSave(res, okMsg, manSeqSnap = null, errTxt = '', modSeqSnap = null) {
   if (!(res?.saved || okMsg.includes('Calibration saved'))) return;
   if (!errTxt && (manSeqSnap === null || manSeqSnap === calibManualEditSeq)) calibManualDirty = false;
+  if (!errTxt) maybeClearCalibModelDirty(modSeqSnap);
   refreshMetaWithNotice();
 }
-async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null) {
+async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, onlyWhileActive = false, myActSeq = calibActionSeq, manSeqSnap = null, modSeqSnap = null) {
   if (myActSeq !== calibActionSeq) { maybeRefreshStaleActiveCalib(res, actionEpoch); return; }
   if (calibActionStale(actionEpoch)) return;
   if (res?.success === false) {
@@ -4287,7 +4293,7 @@ async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, o
     return;
   }
   const errTxt = calibResError(res);
-  clearCalibDirtyOnSave(res, okMsg, manSeqSnap, errTxt);
+  clearCalibDirtyOnSave(res, okMsg, manSeqSnap, errTxt, modSeqSnap);
   syncCancelPendingFlag(res, onlyWhileActive);
   applyImmediateCalibRes(res, okMsg, onlyWhileActive);
   applyCalibOkMsg(okMsg, onlyWhileActive, errTxt);
@@ -4295,9 +4301,9 @@ async function handleCalibActionRes(res, okMsg, actionEpoch = calibModalEpoch, o
   await refreshCalib(errTxt ? { preserveStatus: true } : calibRefreshOpts(okMsg, onlyWhileActive));
 }
 async function execCalibActionReq(url, body, okMsg, onlyWhileActive = false, myActSeq = calibActionSeq) {
-  const actionEpoch = calibModalEpoch, manSeqSnap = calibManualEditSeq;
+  const actionEpoch = calibModalEpoch, manSeqSnap = calibManualEditSeq, modSeqSnap = calibModelEditSeq;
   try {
-    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive, myActSeq, manSeqSnap);
+    await handleCalibActionRes(await apiRequest(url, body), okMsg, actionEpoch, onlyWhileActive, myActSeq, manSeqSnap, modSeqSnap);
   } catch (e) {
     if (!calibActionStale(actionEpoch) && myActSeq === calibActionSeq) handleCalibActionError(e);
   }

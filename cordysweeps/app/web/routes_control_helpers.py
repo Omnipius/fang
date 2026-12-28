@@ -249,9 +249,21 @@ def _ensure_engaged_for_cal(mgr):
     return None if eng.get("success") else eng
 
 
-def do_auto_cal_start(mgr) -> dict:
+def _auto_cal_busy_msg(mgr, mission, calibrator) -> str:
+    if getattr(calibrator, "active", False) is True: return "Stop active calibration step before starting auto-calibration"
+    if mission_is_busy(mission): return "Stop active cleaning mission before starting auto-calibration"
+    if _dock_or_lock_busy(mgr, check_lock=False): return "Stop active dock or mapping job before starting auto-calibration"
+    return "Stop active mapping run before starting auto-calibration" if getattr(mgr, "stack_mode", "") in ("mapping", "remap") else ""
+def _do_auto_cal_start_locked(mgr, mission, calibrator) -> dict:
+    busy = _auto_cal_busy_msg(mgr, mission, calibrator)
+    if busy: return {"success": False, "message": busy, "_status": 409}
     err = _ensure_started_for_cal(mgr) or _ensure_engaged_for_cal(mgr)
     return err if err is not None else mgr.call_driver("POST", "/internal/calibration/auto_start", {}, timeout=10.0)
+def do_auto_cal_start(mgr, mission=None, calibrator=None) -> dict:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False): return {"success": False, "message": "Another mapping or calibration operation is in progress", "_status": 409}
+    try: return _do_auto_cal_start_locked(mgr, mission, calibrator)
+    finally: _MAPPING_OP_LOCK.release()
 
 
 def do_auto_cal_status(mgr) -> dict:
@@ -329,53 +341,19 @@ async def h_calib_reset(request):
     return web.json_response({"success": True, "saved": saved, "status": await run_bg(c["calibrator"].get_status)})
 
 
-async def h_disengage(request):
-    c = _ctx(request)
-    c["mission"].cancel()
-    return await json_bg(c["mgr"].disengage)
-
-
-async def h_estop(request):
-    c = _ctx(request)
-    return await json_bg(c["estop"], c["mgr"], c["mission"])
-
-
-async def h_dock(request):
-    c = _ctx(request)
-    return await json_bg(c["start_dock"], c["mgr"], c["mission"], "api dock", False)
-
-
-async def h_pause(request):
-    return await json_bg(_ctx(request)["mission"].pause)
-
-
-async def h_resume(request):
-    return await json_bg(_ctx(request)["mission"].resume)
-
-
-async def h_calib_cancel(request):
-    return await json_bg(_ctx(request)["calibrator"].cancel)
-
-
-async def h_diag(request):
-    return await json_bg(build_diag_payload, _ctx(request)["mgr"])
-
-
+async def h_disengage(request): c = _ctx(request); c["mission"].cancel(); return await json_bg(c["mgr"].disengage)
+async def h_estop(request): c = _ctx(request); return await json_bg(c["estop"], c["mgr"], c["mission"])
+async def h_dock(request): c = _ctx(request); return await json_bg(c["start_dock"], c["mgr"], c["mission"], "api dock", False)
+async def h_pause(request): return await json_bg(_ctx(request)["mission"].pause)
+async def h_resume(request): return await json_bg(_ctx(request)["mission"].resume)
+async def h_calib_cancel(request): return await json_bg(_ctx(request)["calibrator"].cancel)
+async def h_diag(request): return await json_bg(build_diag_payload, _ctx(request)["mgr"])
 async def h_diag_run(request):
     rec = await run_bg(_ctx(request)["mgr"].diag.load_run, request.match_info["id"])
     return web.json_response({"error": "Run not found"}, status=404) if rec is None else web.json_response(rec)
-
-
-async def h_auto_cal_start(request):
-    return await json_bg(do_auto_cal_start, _ctx(request)["mgr"])
-
-
-async def h_auto_cal_stop(request):
-    return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/calibration/auto_stop", {}, 5.0)
-
-
-async def h_auto_cal_status(request):
-    return await json_bg(do_auto_cal_status, _ctx(request)["mgr"])
+async def h_auto_cal_start(request): c = _ctx(request); return await json_bg(do_auto_cal_start, c["mgr"], c["mission"], c["calibrator"])
+async def h_auto_cal_stop(request): return await json_bg(_ctx(request)["mgr"].call_driver, "POST", "/internal/calibration/auto_stop", {}, 5.0)
+async def h_auto_cal_status(request): return await json_bg(do_auto_cal_status, _ctx(request)["mgr"])
 
 
 async def h_index(request):

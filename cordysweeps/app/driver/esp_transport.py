@@ -411,6 +411,7 @@ class EspTransportMixin:
         self._handshake_cmd("SetMotor LWheelEnable RWheelEnable", wait_s=2.5)
         time.sleep(3.0)
         self._send_geom_config()
+        if hasattr(self, "_read_charger_kv"): self._read_charger_kv()
         ack = self._handshake_cmd("#AUTO ON", wait_s=2.0, expect="#ACK AUTO_ON")
         if "AUTO_ON" not in ack:
             self._engage_handshake_active = False
@@ -442,11 +443,13 @@ class EspTransportMixin:
             self._send_line("#SIDE_BRUSH 100"); self.side_brush_on = True
         else: self.side_brush_on = False
 
+    def _tier2_restore_blocked(self) -> bool:
+        return int(getattr(self, "ext_pwr", 0) or 0) == 1 or bool(getattr(self, "wheel_drops", False))
+
     def _restore_tier2_motors(self, saved_vac: bool, saved_brush: bool, saved_side_brush: bool = False):
-        if saved_vac:
-            self._restore_tier2_vac()
-        if saved_brush:
-            self._restore_tier2_brush()
+        if self._tier2_restore_blocked(): return
+        if saved_vac: self._restore_tier2_vac()
+        if saved_brush: self._restore_tier2_brush()
         self._restore_tier2_side_brush(saved_side_brush)
 
     def _finish_tier2_restore(self, saved_vac: bool, saved_brush: bool, saved_profile: str, saved_amcl: list, saved_side_brush: bool = False):

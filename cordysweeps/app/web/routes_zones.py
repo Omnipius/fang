@@ -3,6 +3,7 @@
 """Zone/keep-out CRUD, coverage preview, kinematic simulation, and clean-start routes."""
 
 from functools import partial
+import threading
 
 from aiohttp import web
 
@@ -14,9 +15,37 @@ from web.paths import active_paths
 from web.routes_control import run_bg
 from web.routes_map_helpers import parse_bool_fields as _parse_bool_fields, parse_bool_opt as _parse_bool_opt
 
+_ZONES_SNAP_LOCK = threading.Lock()
+
+
+def bump_zones_version(mgr, floor_val=None) -> int:
+    with _ZONES_SNAP_LOCK:
+        cur = int(getattr(mgr, "zones_version", 0) or 0)
+        nxt = (max(cur, int(floor_val or 0)) if floor_val is not None else cur) + 1
+        mgr.zones_version = nxt
+        return nxt
+
+
+def set_zones_mgr_and_bump(mgr, new_zm, floor_val=None) -> int:
+    with _ZONES_SNAP_LOCK:
+        mgr.zones_mgr = new_zm
+        cur = int(getattr(mgr, "zones_version", 0) or 0)
+        nxt = (max(cur, int(floor_val or 0)) if floor_val is not None else cur) + 1
+        mgr.zones_version = nxt
+        return nxt
+
+
+def snapshot_zones_response(mgr) -> dict:
+    with _ZONES_SNAP_LOCK:
+        zm = mgr.zones_mgr
+        zv = int(getattr(mgr, "zones_version", 0) or 0)
+        out = dict(zm.get_all())
+        out["zones_version"] = zv
+        return out
+
 
 def _publish_discovery(mgr):
-    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+    bump_zones_version(mgr)
     if mgr.mqtt_bridge:
         mgr.mqtt_bridge.publish_discovery()
         mgr.mqtt_bridge.publish_state()
@@ -253,9 +282,7 @@ async def _h_cleaning_del(mgr, request):
 
 
 async def _h_zones_get(mgr, _request):
-    out = dict(mgr.zones_mgr.get_all())
-    out["zones_version"] = int(getattr(mgr, "zones_version", 0))
-    return web.json_response(out)
+    return web.json_response(snapshot_zones_response(mgr))
 
 
 def _make_keepout_handlers(mgr) -> dict:

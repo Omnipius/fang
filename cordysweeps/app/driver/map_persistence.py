@@ -62,7 +62,7 @@ def _cleanup_companion_backups(baks: list) -> None:
 
 
 def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
-    from web.atomic_io import replace_file_pair_with_rollback, rm_quiet
+    from web.atomic_io import rm_quiet
     os.makedirs(d, exist_ok=True)
     raw_p, disp_p = os.path.join(d, "map.raw.pgm"), os.path.join(d, "map_display.pgm")
     pgm_p, yml_p = os.path.join(d, "map.pgm"), os.path.join(d, "map.yaml")
@@ -72,8 +72,7 @@ def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
         t_disp = _stage_ppm_tmp(disp_p, disp_img); tmps.append(t_disp)
         t_pgm = _stage_ppm_tmp(pgm_p, img); tmps.append(t_pgm)
         t_yml = _stage_yaml_tmp(yml_p, yaml_text); tmps.append(t_yml)
-        replace_file_pair_with_rollback(t_pgm, t_yml, pgm_p, yml_p)
-        baks = _commit_companions_with_backup([(t_raw, raw_p), (t_disp, disp_p)])
+        baks = _commit_companions_with_backup([(t_pgm, pgm_p), (t_yml, yml_p), (t_raw, raw_p), (t_disp, disp_p)])
         _cleanup_companion_backups(baks)
     finally:
         for tp in tmps:
@@ -135,13 +134,20 @@ def remove_stale_posegraphs(targets: list):
         _remove_if_exists(os.path.join(d, rel))
 
 
-def _read_dock_json(path: str) -> dict:
+def _read_dock_json_strict(path: str) -> tuple:
+    if not path or not os.path.exists(path):
+        return {}, False
     try:
         with open(path, "r", encoding="utf-8") as fp:
             data = json.load(fp)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    except (OSError, ValueError):
+        return {}, True
+    return (data, False) if isinstance(data, dict) else ({}, True)
+
+
+def _read_dock_json(path: str) -> dict:
+    data, _corrupt = _read_dock_json_strict(path)
+    return data
 
 
 def load_dock_calibration(cal_path: str = None) -> dict:
@@ -218,12 +224,26 @@ def _apply_or_copy_dock_pose(dock_cal: dict, existing: dict, dock_pose, staging_
         _copy_existing_dock_pose(existing, dock_cal)
 
 
+def _backup_corrupt_quiet(path: str) -> str:
+    from robot_profiles_helpers import backup_corrupt_file
+    return backup_corrupt_file(path)
+
+
+def _ensure_dock_cal_writable(path: str, corrupt: bool, fresh_map: bool) -> None:
+    if not corrupt or fresh_map:
+        return
+    bak = _backup_corrupt_quiet(path)
+    detail = f" (backed up to {os.path.basename(bak)})" if bak else " (backup failed)"
+    raise RuntimeError(f"dock_calibration.json is corrupt or unreadable{detail}; refusing to overwrite")
+
+
 def persist_dock_calibration(
     dock_calib_ranges, compute_fn, cal_path: str = None, dock_pose=None, staging_dist_m: float = 0.48, fresh_map: bool = False,
 ) -> dict:
     from web.paths import active_paths
     path = cal_path or active_paths()["dock_cal_json"]
-    existing = load_dock_calibration(path)
+    existing, corrupt = _read_dock_json_strict(path)
+    _ensure_dock_cal_writable(path, corrupt, fresh_map)
     dock_cal = _load_or_compute_dock_cal(existing, dock_calib_ranges, compute_fn, fresh_map=fresh_map)
     _apply_or_copy_dock_pose(dock_cal, existing, dock_pose, staging_dist_m, fresh_map)
     if _should_write_dock_cal(dock_calib_ranges, dock_pose, path, fresh_map=fresh_map):
@@ -250,17 +270,48 @@ def _resolve_sf_fns(load_fn, save_fn, mirror_fn) -> tuple:
     return (load_fn or load_sensor_features, save_fn or save_sensor_features, mirror_fn or _mirror_to_ha)
 
 
-def persist_remap_sensor_features(node, maps_dir: str = None, load_fn=None, save_fn=None, mirror_fn=None) -> dict:
-    from web.paths import active_paths
-    mdir = maps_dir or active_paths()["maps_dir"]
-    load_fn, save_fn, mirror_fn = _resolve_sf_fns(load_fn, save_fn, mirror_fn)
-    obs, clear_pts = _node_session_obs(node)
-    if not any(obs.values()) and not clear_pts:
-        return {}
-    sf_path = os.path.join(mdir, "sensor_features.json")
-    feats, stats = merge_session_observations(load_fn(sf_path), obs, clear_pts=clear_pts)
+def _is_valid_sf_schema(raw) -> bool:
+    return isinstance(raw, list) or (isinstance(raw, dict) and isinstance(raw.get("features"), list))
+
+
+def _load_sf_for_merge(sf_path: str, load_fn) -> tuple:
+    if load_fn is not None:
+        return load_fn(sf_path), False
+    if not os.path.exists(sf_path):
+        return [], False
+    from map_layers import _coerce_features_list
+    try:
+        with open(sf_path, "r", encoding="utf-8") as fp:
+            raw = json.load(fp)
+    except (OSError, ValueError):
+        return [], True
+    return (_coerce_features_list(raw), False) if _is_valid_sf_schema(raw) else ([], True)
+
+
+def _load_or_warn_corrupt_sf(sf_path: str, load_fn) -> tuple:
+    existing, corrupt = _load_sf_for_merge(sf_path, load_fn)
+    if corrupt:
+        _backup_corrupt_quiet(sf_path)
+        print(f"[map_persistence] WARNING: refusing to overwrite corrupt {sf_path}")
+    return existing, corrupt
+
+
+def _commit_merged_sf(node, sf_path: str, mdir: str, existing: list, obs: dict, clear_pts: list, save_fn, mirror_fn) -> dict:
+    feats, stats = merge_session_observations(existing, obs, clear_pts=clear_pts)
     if not save_fn(feats, sf_path):
         return {}
     mirror_fn(sf_path, mdir)
     _clear_session_obs(node)
     return stats
+
+
+def persist_remap_sensor_features(node, maps_dir: str = None, load_fn=None, save_fn=None, mirror_fn=None) -> dict:
+    from web.paths import active_paths
+    mdir = maps_dir or active_paths()["maps_dir"]
+    _, save_fn, mirror_fn = _resolve_sf_fns(load_fn, save_fn, mirror_fn)
+    obs, clear_pts = _node_session_obs(node)
+    if not any(obs.values()) and not clear_pts:
+        return {}
+    sf_path = os.path.join(mdir, "sensor_features.json")
+    existing, corrupt = _load_or_warn_corrupt_sf(sf_path, load_fn)
+    return {} if corrupt else _commit_merged_sf(node, sf_path, mdir, existing, obs, clear_pts, save_fn, mirror_fn)

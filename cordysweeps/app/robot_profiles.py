@@ -208,7 +208,8 @@ def _load_or_seed_locked(data_dir: str = None) -> tuple[str, dict]:
     data = _load_raw_index(p)
     if data is None:
         bak = backup_corrupt_file(p)
-        raise RuntimeError(f"robots.json is corrupt or unreadable (backed up to {os.path.basename(bak)}); refusing to overwrite")
+        detail = f"backed up to {os.path.basename(bak)}" if bak else "backup failed"
+        raise RuntimeError(f"robots.json is corrupt or unreadable ({detail}); refusing to overwrite")
     return p, data
 
 
@@ -336,9 +337,10 @@ def update_robot(robot_id: str, payload: dict, data_dir: str = None) -> dict:
             raise KeyError(f"Robot '{robot_id}' not found")
         model_synced = _apply_robot_meta_updates(r, payload, data_dir)
         r["updated_at"] = _utc_now()
-        _atomic_write(p, data)
         if model_synced and _active_robot_entry(data).get("id") == robot_id:
-            save_kin_for_dir(save_kinematics, r["kinematics"], data_dir)
+            from robot_profiles_helpers import write_robots_and_kinematics
+            write_robots_and_kinematics(_atomic_write, save_kinematics, p, data, r["kinematics"], data_dir)
+        else: _atomic_write(p, data)
         return _normalized_robot_snap(r)
 
 
@@ -364,8 +366,10 @@ def activate_robot(robot_id: str, data_dir: str = None, persist_kin: bool = True
         r = _find_robot(data, robot_id)
         if r is None: raise KeyError(f"Robot '{robot_id}' not found")
         data["active_robot"] = robot_id
-        _atomic_write(p, data)
-        if persist_kin: save_kin_for_dir(save_kinematics, r.get("kinematics") or DEFAULT_KINEMATICS, data_dir)
+        if persist_kin:
+            from robot_profiles_helpers import write_robots_and_kinematics
+            write_robots_and_kinematics(_atomic_write, save_kinematics, p, data, r.get("kinematics") or DEFAULT_KINEMATICS, data_dir)
+        else: _atomic_write(p, data)
         return _normalized_robot_snap(r)
 
 
@@ -416,15 +420,13 @@ def sync_active_robot_kinematics(saved_kin: dict, model: str = None, data_dir: s
 
 
 def _save_and_sync_locked(p: str, data: dict, kin: dict, model: str = None, tuning: dict = None, data_dir: str = None) -> dict:
-    saved = save_kin_for_dir(save_kinematics, kin, data_dir)
+    from robot_profiles_helpers import write_robots_and_kinematics
     r = _active_robot_entry(data)
+    r["kinematics"], r["updated_at"] = copy.deepcopy(kin), _utc_now()
+    if model and model in VACUUM_MODEL_PRESETS: r["model"] = model
+    if isinstance(tuning, dict): r["tuning"] = copy.deepcopy(tuning)
+    saved = write_robots_and_kinematics(_atomic_write, save_kinematics, p, data, kin, data_dir)
     r["kinematics"] = copy.deepcopy(saved)
-    if model and model in VACUUM_MODEL_PRESETS:
-        r["model"] = model
-    if isinstance(tuning, dict):
-        r["tuning"] = copy.deepcopy(tuning)
-    r["updated_at"] = _utc_now()
-    _atomic_write(p, data)
     return saved
 
 

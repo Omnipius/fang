@@ -80,6 +80,7 @@ def _forward_suction_preset(mgr, preset: str) -> None:
 
 
 def _reset_standby_cache(mgr) -> None:
+    mgr._standby_gen = int(getattr(mgr, "_standby_gen", 0) or 0) + 1
     for attr in ("last_known_fuel_pct", "last_known_raw_fuel_pct", "last_known_ext_pwr", "last_known_charging", "_ha_standby_ts", "_tcp_standby_ts"):
         setattr(mgr, attr, None)
     mgr.standby_fuel_live = False
@@ -112,22 +113,28 @@ def _calib_write_busy_msg(mgr, mission, calibrator) -> str:
     return "Stop running stack before changing calibration" if _mgr_is_running(mgr) else ""
 
 
-def _clear_calib_draft(calibrator) -> None:
+def _set_calib_attr(calibrator, attr: str, val) -> None:
+    if hasattr(calibrator, attr):
+        setattr(calibrator, attr, val)
+
+
+def _clear_calib_draft(calibrator, message: str = "") -> None:
     if hasattr(calibrator, "draft") and isinstance(calibrator.draft, dict):
         calibrator.draft.clear()
+    _set_calib_attr(calibrator, "error", "")
+    if message:
+        _set_calib_attr(calibrator, "message", message)
 
 
-def _run_with_calib_lock(calibrator, fn, *args, clear_draft: bool = False):
+def _run_with_calib_lock(calibrator, fn, *args, clear_draft: bool = False, clear_msg: str = ""):
     lock = getattr(calibrator, "lock", None)
     if lock is not None:
         with lock:
             res = fn(*args)
-            if clear_draft:
-                _clear_calib_draft(calibrator)
+            if clear_draft: _clear_calib_draft(calibrator, clear_msg)
             return res
     res = fn(*args)
-    if clear_draft:
-        _clear_calib_draft(calibrator)
+    if clear_draft: _clear_calib_draft(calibrator, clear_msg)
     return res
 
 
@@ -138,7 +145,7 @@ def _invalidate_preview(mgr) -> None:
     mgr.last_preview = None
 
 
-def _run_calib_write_locked(mgr, mission, calibrator, fn, *args, clear_draft: bool = False):
+def _run_calib_write_locked(mgr, mission, calibrator, fn, *args, clear_draft: bool = False, clear_msg: str = ""):
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
         raise RuntimeError("Another mapping or calibration operation is in progress")
@@ -146,7 +153,7 @@ def _run_calib_write_locked(mgr, mission, calibrator, fn, *args, clear_draft: bo
         busy = _calib_write_busy_msg(mgr, mission, calibrator)
         if busy:
             raise RuntimeError(busy)
-        res = _run_with_calib_lock(calibrator, fn, *args, clear_draft=clear_draft)
+        res = _run_with_calib_lock(calibrator, fn, *args, clear_draft=clear_draft, clear_msg=clear_msg)
         _invalidate_preview(mgr)
         return res
     finally:
@@ -156,8 +163,12 @@ def _run_calib_write_locked(mgr, mission, calibrator, fn, *args, clear_draft: bo
 def calib_apply_locked(mgr, mission, calibrator) -> dict:
     """Apply calibration draft and sync active robot profile atomically under lock."""
     def _do():
+        from robot_profiles_helpers import restore_kin_bytes, snapshot_kin_bytes
+        get_active_robot()
+        snap = snapshot_kin_bytes()
         saved = calibrator.apply_draft()
-        sync_active_robot_kinematics(saved)
+        try: sync_active_robot_kinematics(saved)
+        except Exception: restore_kin_bytes(snap); raise
         return saved
     return _run_calib_write_locked(mgr, mission, calibrator, _do)
 
@@ -167,7 +178,7 @@ def calib_reset_locked(mgr, mission, calibrator) -> dict:
     def _do():
         _mid, saved = reset_active_robot_kinematics_to_model()
         return saved
-    return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True)
+    return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True, clear_msg="Reset calibration to model defaults")
 
 
 async def _h_robots_list(_mgr, _request):
@@ -420,7 +431,7 @@ async def _h_tuning_reset(mgr, request):
 
 
 def _calib_manual_locked(mgr, mission, calibrator, body: dict) -> dict:
-    return _run_calib_write_locked(mgr, mission, calibrator, apply_manual_kinematics, body, clear_draft=True)
+    return _run_calib_write_locked(mgr, mission, calibrator, apply_manual_kinematics, body, clear_draft=True, clear_msg="Manual calibration saved")
 
 
 def _calib_preset_locked(mgr, mission, calibrator, model: str) -> tuple:
@@ -431,7 +442,7 @@ def _calib_preset_locked(mgr, mission, calibrator, model: str) -> tuple:
             _apply_cal_target_fields(calibrator, active, clear_draft=False)
         _forward_suction_preset(mgr, (active.get("tuning") or {}).get("suction_preset"))
         return mid, saved
-    return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True)
+    return _run_calib_write_locked(mgr, mission, calibrator, _do, clear_draft=True, clear_msg="Loaded model preset defaults")
 
 
 async def _h_calib_manual(mgr, mission, calibrator, request):

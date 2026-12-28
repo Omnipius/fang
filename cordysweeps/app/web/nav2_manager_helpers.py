@@ -434,3 +434,38 @@ def prepare_or_hot_nav(mgr, timeout_s: float, allow_remap: bool = False):
         return {"success": True, "message": "Nav2 stack active"}, None
     state2, err2 = prepare_nav_start_locked(mgr, allow_remap=allow_remap)
     return (None, err2) if state2 == "err" else (None, None)
+
+
+def _keepout_sync_result(ok: bool, code: int, count: int, msg: str, skipped: bool = False) -> dict:
+    out = {"nav2_reload_ok": ok, "result": code, "enabled_keepouts": count, "message": msg}
+    if skipped:
+        out["skipped_corrupt"] = True
+    return out
+
+
+def _apply_keepout_result(mgr, ok: bool, msg: str, code: int, count: int, skipped: bool = False) -> dict:
+    mgr.keepout_sync_ok, mgr.keepout_sync_msg = ok, msg
+    return _keepout_sync_result(ok, code, count, msg, skipped=skipped)
+
+
+def _reload_driver_keepout(mgr, ap: dict, cnt: int) -> dict:
+    res = mgr.call_driver("POST", "/internal/reload_keepout", {"yaml_path": ap["keepout_yaml"]}, timeout=8.0)
+    ok, code = bool(res.get("nav2_reload_ok")), int(res.get("result", -1))
+    msg = f"KeepoutFilter synced ({cnt} active)" if ok else str(res.get("message") or f"load_map returned result={code}")
+    mgr.logger.info(f"Keepout mask sync: ok={ok} result={code} ({msg})")
+    return _apply_keepout_result(mgr, ok, msg, code, cnt)
+
+
+def sync_keepout_mask_locked(mgr, active_paths_fn) -> dict:
+    """Compile and reload keepout mask atomically under mgr.sync_lock without cross-floor races."""
+    with mgr.sync_lock:
+        ap = active_paths_fn()
+        compiled = mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+        if compiled.get("skipped_corrupt"):
+            return _apply_keepout_result(mgr, False, "Keepout sync skipped (corrupt zones.json)", -1, 0, skipped=True)
+        cnt = compiled["enabled_keepouts"]
+        if not mgr.is_running():
+            return _apply_keepout_result(mgr, True, f"Standby ({cnt} active)", 0, cnt)
+        if active_paths_fn()["floor_id"] != ap["floor_id"]:
+            return _apply_keepout_result(mgr, False, "Keepout sync aborted (active floor changed)", -1, cnt)
+        return _reload_driver_keepout(mgr, ap, cnt)

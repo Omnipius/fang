@@ -188,6 +188,9 @@ inline void ensure_trig_luts() {
 inline uint32_t passive_last_motors_ms = 0;
 inline uint32_t passive_last_lds_ms = 0;
 inline uint32_t passive_last_chg_ms = 0;
+inline uint32_t passive_last_dig_ms = 0;
+inline bool auto_digital_polled = false;
+inline bool auto_power_polled = false;
 inline uint32_t last_uart_rx_ms = 0;
 inline uint32_t last_telem_ms = 0;
 inline int uart_consec_timeouts = 0;
@@ -1137,9 +1140,47 @@ inline bool has_active_clean_motor_cmd(const std::string &cmd) {
   return raw_clean_on_mask_of(cmd) != 0;
 }
 
+inline const char *aux_cmd_interlock_tag(const std::string &cmd) {
+  if (!starts_with(cmd, "SetMotor")) return nullptr;
+  uint8_t on_m = raw_clean_on_mask_of(cmd);
+  if (on_m & RAW_CLEAN_VAC) return "vac";
+  if (on_m & RAW_CLEAN_BRUSH) return "brush";
+  if (on_m & RAW_CLEAN_SIDE) return "side_brush";
+  size_t pos = 0;
+  std::string tok;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (tok == "VacuumSpeed") {
+      long v = 0;
+      if (peek_int_token(cmd, pos, v) && v > 0) return "vac";
+    } else if (tok == "LWheelEnable" || tok == "RWheelEnable") {
+      return "wheels";
+    }
+  }
+  if (has_any_wheel_cmd(cmd) && is_nonzero_wheel_cmd(cmd)) return "wheels";
+  return nullptr;
+}
+
 inline void clear_aux() {
   aux_head = 0;
   aux_tail = 0;
+}
+
+inline void clear_activating_aux() {
+  std::string kept[AUX_CAP];
+  int n = 0;
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    const std::string &c = aux_queue[idx];
+    if (aux_cmd_interlock_tag(c) == nullptr) {
+      kept[n++] = c;
+    }
+    idx = (idx + 1) % AUX_CAP;
+  }
+  aux_head = 0;
+  aux_tail = n;
+  for (int i = 0; i < n; ++i) {
+    aux_queue[i] = kept[i];
+  }
 }
 
 inline void clear_aux_wheel_cmds() {
@@ -1262,14 +1303,10 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   if (uart && wheels_moving) {
-    if (wait_state == WAIT_NONE) {
-      write_wheel_stop(uart);
-      wait_state = WAIT_SETMOTOR;
-      wait_sent_ms = esphome::millis();
-      pending_stop_wheels = false;
-    } else {
-      pending_stop_wheels = true;
-    }
+    write_wheel_stop(uart);
+    wait_state = WAIT_SETMOTOR;
+    wait_sent_ms = esphome::millis();
+    pending_stop_wheels = false;
   }
   wheels_moving = false;
   v_cmd = 0.0f;
@@ -1403,6 +1440,9 @@ inline void reset_auto_state() {
   passive_last_motors_ms = 0;
   passive_last_lds_ms = 0;
   passive_last_chg_ms = 0;
+  passive_last_dig_ms = 0;
+  auto_digital_polled = false;
+  auto_power_polled = false;
   last_uart_rx_ms = 0;
   last_telem_ms = 0;
   uart_consec_timeouts = 0;
@@ -1844,6 +1884,7 @@ inline bool is_bumper_escape_mode(uint8_t bmask) {
   if (side_graze_until_ms > 0 && ms_before(esphome::millis(), side_graze_until_ms) && (bmask == 1 || bmask == 8)) {
     return true;
   }
+  if (bmask & 48) return false;
   if (ctrl_mode == MODE_MOVE && move_dir < 0.0f) return true;
   if (ctrl_mode == MODE_VEL && vel_target_v < -0.005f && fabsf(vel_target_w) < 0.10f) return true;
   if ((ctrl_mode == MODE_ROTATE || (ctrl_mode == MODE_PATH && rotating_in_place)) && !(bmask & 48)) {
@@ -1891,6 +1932,8 @@ inline void emit_bumper_event(uint8_t bmask) {
 }
 
 inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  auto_digital_polled = true;
+  passive_last_dig_ms = esphome::millis();
   uint8_t bmask = 0;
   bool left_drop = false, right_drop = false;
   const char *p = payload.c_str();
@@ -1995,6 +2038,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
     if (wheels_moving || v_cmd != 0.0f || w_cmd != 0.0f) {
       stop_wheels_only(uart);
     }
+    clear_activating_aux();
     bool single_drop = (left_drop != right_drop);
     bool dock_seated_drop = wheel_drop_ctx_dock_back && (ext_pwr == 1 || vext_v >= 10.0f || dock_seat_stage == 2);
     if (wheel_drop_streak == 2 && wheel_drop_settle_tries < 2) {
@@ -2237,6 +2281,7 @@ inline void handle_dock_power_check(esphome::uart::UARTComponent *uart) {
 inline void maybe_stop_clean_motors_on_pwr() {
   if (ctrl_mode == MODE_DOCK_BACK) return;
   if (!(ext_pwr == 1 || vext_v >= 10.0f)) return;
+  clear_aux_wheel_cmds();
   bool any_vac = (desired_vac_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_VAC) != 0);
   bool any_brush = (desired_brush_rpm > 0) || ((raw_clean_motor_mask & RAW_CLEAN_BRUSH) != 0);
   bool any_side = (desired_side_brush_pct > 0) || ((raw_clean_motor_mask & RAW_CLEAN_SIDE) != 0);
@@ -2273,6 +2318,7 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
 }
 
 inline void parse_charger(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  auto_power_polled = true;
   int raw_ext = -1;
   float raw_vext = -1.0f;
   const char *p = payload.c_str();
@@ -2374,6 +2420,7 @@ inline void parse_accel(const std::string &payload) {
 }
 
 inline void parse_analog_sensors(esphome::uart::UARTComponent *uart, const std::string &payload) {
+  auto_power_polled = true;
   uint32_t now_ms = esphome::millis();
   bool cliff_tripped = false;
   const char *p = payload.c_str();
@@ -4652,6 +4699,46 @@ inline void handle_client_line(esphome::uart::UARTComponent *uart, const std::st
   write_uart_line(uart, line);
 }
 
+inline void clear_interlocked_aux_state(const char *tag) {
+  if (strcmp(tag, "vac") == 0) {
+    desired_vac_pct = 0;
+    vac_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_VAC;
+  } else if (strcmp(tag, "brush") == 0) {
+    desired_brush_rpm = 0;
+    brush_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_BRUSH;
+  } else if (strcmp(tag, "side_brush") == 0) {
+    desired_side_brush_pct = 0;
+    side_brush_rearm_cnt = 0;
+    raw_clean_motor_mask &= (uint8_t) ~RAW_CLEAN_SIDE;
+  }
+}
+
+inline bool drain_aux_if_safe(esphome::uart::UARTComponent *uart, uint32_t now_ms) {
+  if (aux_head == aux_tail) return false;
+  const std::string &peek_cmd = aux_queue[aux_head];
+  const char *tag = aux_cmd_interlock_tag(peek_cmd);
+  if (tag != nullptr) {
+    if (!(auto_digital_polled && auto_power_polled)) return false;
+    if (wheel_drops || raw_wheel_drop || is_docked_power()) {
+      aux_head = (aux_head + 1) % AUX_CAP;
+      clear_interlocked_aux_state(tag);
+      char ib[48];
+      snprintf(ib, sizeof(ib), "#E MOTOR_INTERLOCK %s\x1A", tag);
+      emit_frame(ib);
+      return true;
+    }
+  }
+  std::string cmd = aux_queue[aux_head];
+  aux_head = (aux_head + 1) % AUX_CAP;
+  apply_aux_dequeued_wheel_state(cmd, now_ms);
+  write_uart_line(uart, cmd);
+  wait_state = WAIT_AUX;
+  wait_sent_ms = now_ms;
+  return true;
+}
+
 inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
   if (!auto_mode || client_fd < 0) return;
   uint32_t now_ms = esphome::millis();
@@ -4790,13 +4877,7 @@ inline void run_auto_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  if (aux_head != aux_tail) {
-    std::string cmd = aux_queue[aux_head];
-    aux_head = (aux_head + 1) % AUX_CAP;
-    apply_aux_dequeued_wheel_state(cmd, now_ms);
-    write_uart_line(uart, cmd);
-    wait_state = WAIT_AUX;
-    wait_sent_ms = now_ms;
+  if (drain_aux_if_safe(uart, now_ms)) {
     return;
   }
 
@@ -4997,6 +5078,7 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
       if (wait_state == WAIT_LDS) passive_last_lds_ms = now_ms;
       else if (wait_state == WAIT_MOTORS) passive_last_motors_ms = now_ms;
       else if (wait_state == WAIT_CHARGER) passive_last_chg_ms = now_ms;
+      else if (wait_state == WAIT_SENSORS) passive_last_dig_ms = now_ms;
       wait_state = WAIT_NONE;
     } else {
       return;
@@ -5035,12 +5117,22 @@ inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {
     return;
   }
 
-  if (aux_head != aux_tail) {
-    std::string cmd = aux_queue[aux_head];
-    aux_head = (aux_head + 1) % AUX_CAP;
-    apply_aux_dequeued_wheel_state(cmd, now_ms);
-    write_uart_line(uart, cmd);
-    wait_state = WAIT_AUX;
+  if (drain_aux_if_safe(uart, now_ms)) {
+    return;
+  }
+
+  if (passive_last_dig_ms == 0 || (now_ms - passive_last_dig_ms >= 200)) {
+    passive_last_dig_ms = now_ms;
+    write_uart_line(uart, "GetDigitalSensors");
+    wait_state = WAIT_SENSORS;
+    wait_sent_ms = now_ms;
+    return;
+  }
+
+  if (passive_last_chg_ms == 0) {
+    passive_last_chg_ms = now_ms;
+    write_uart_line(uart, "GetCharger");
+    wait_state = WAIT_CHARGER;
     wait_sent_ms = now_ms;
     return;
   }

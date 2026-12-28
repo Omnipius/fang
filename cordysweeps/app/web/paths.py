@@ -137,16 +137,17 @@ def ha_mirror_root_available() -> tuple:
     return (True, base) if os.path.isdir(base) else (_mirror_parent_ok(base), base)
 
 
-def get_ha_mirror_dir() -> str:
+def get_ha_mirror_dir(data_dir: str = None) -> str:
     """Return optional HA config mirror directory (empty string disables mirroring)."""
     if "NEATO_HA_MIRROR_DIR" in os.environ:
         return os.environ["NEATO_HA_MIRROR_DIR"].strip()
-    return "/homeassistant/neato_nav2"
+    dd = os.path.normpath(data_dir or get_data_dir())
+    return "/homeassistant/neato_nav2" if dd == os.path.normpath("/data") else ""
 
 
 def ha_floor_mirror_dir(floor_id: str = None, data_dir: str = None) -> str:
     """Return floor-scoped HA mirror dir (root for main_floor, subdir for additional floors)."""
-    base = get_ha_mirror_dir()
+    base = get_ha_mirror_dir(data_dir)
     if not base:
         return ""
     fid = slugify_floor_id(floor_id or get_active_floor_id(data_dir), DEFAULT_FLOOR_ID)
@@ -223,8 +224,9 @@ def _normalize_floors_index(data) -> dict:
 
 
 def load_floors_index(data_dir: str = None) -> dict:
+    from web.paths_cleanup import require_valid_floors_index
     path = _index_path(data_dir)
-    data = _read_json_safe(path) if os.path.isfile(path) else None
+    data = require_valid_floors_index(path, _read_json_safe, _valid_floors_list)
     return _normalize_floors_index(data)
 
 
@@ -275,7 +277,7 @@ def floor_paths(floor_id: str = None, data_dir: str = None) -> dict:
         "dock_cal_json": os.path.join(floor_dir, "dock_calibration.json"),
         "diagnostics_dir": os.path.join(dd, "diagnostics"),
         "kinematics_json": os.path.join(dd, "kinematics.json"),
-        "ha_mirror_dir": get_ha_mirror_dir(),
+        "ha_mirror_dir": get_ha_mirror_dir(dd),
     }
 
 
@@ -293,7 +295,7 @@ def legacy_paths(data_dir: str = None) -> dict:
         "dock_cal_json": os.path.join(dd, "dock_calibration.json"),
         "diagnostics_dir": os.path.join(dd, "diagnostics"),
         "kinematics_json": os.path.join(dd, "kinematics.json"),
-        "ha_mirror_dir": get_ha_mirror_dir(),
+        "ha_mirror_dir": get_ha_mirror_dir(dd),
     }
 
 
@@ -475,7 +477,7 @@ def _validate_deletable_floor(idx: dict, fid: str) -> None:
 
 def _remove_floor_mirror_dir(fid: str, dd: str, remaining_ids=None) -> None:
     from web.paths_cleanup import remove_floor_mirror_dir
-    remove_floor_mirror_dir(fid, dd, remaining_ids, get_ha_mirror_dir(), DEFAULT_FLOOR_ID, slugify_floor_id, _slug_set, floor_paths, ha_floor_mirror_dir, _MIRROR_SYNC_FILES, _MIRROR_OPTIONAL_PRUNE)
+    remove_floor_mirror_dir(fid, dd, remaining_ids, get_ha_mirror_dir(dd), DEFAULT_FLOOR_ID, slugify_floor_id, _slug_set, floor_paths, ha_floor_mirror_dir, _MIRROR_SYNC_FILES, _MIRROR_OPTIONAL_PRUNE)
 
 
 def _cleanup_deleted_floor_dirs(fid: str, dd: str, rem_ids: set) -> None:

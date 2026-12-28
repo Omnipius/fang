@@ -635,9 +635,47 @@ inline bool has_active_clean_motor_cmd(const std::string &cmd) {
   return raw_clean_on_mask_of(cmd) != 0;
 }
 
+inline const char *aux_cmd_interlock_tag(const std::string &cmd) {
+  if (!starts_with(cmd, "SetMotor")) return nullptr;
+  uint8_t on_m = raw_clean_on_mask_of(cmd);
+  if (on_m & RAW_CLEAN_VAC) return "vac";
+  if (on_m & RAW_CLEAN_BRUSH) return "brush";
+  if (on_m & RAW_CLEAN_SIDE) return "side_brush";
+  size_t pos = 0;
+  std::string tok;
+  while (next_ws_token(cmd, pos, tok)) {
+    if (tok == "VacuumSpeed") {
+      long v = 0;
+      if (peek_int_token(cmd, pos, v) && v > 0) return "vac";
+    } else if (tok == "LWheelEnable" || tok == "RWheelEnable") {
+      return "wheels";
+    }
+  }
+  if (has_any_wheel_cmd(cmd) && is_nonzero_wheel_cmd(cmd)) return "wheels";
+  return nullptr;
+}
+
 inline void clear_aux() {
   aux_head = 0;
   aux_tail = 0;
+}
+
+inline void clear_activating_aux() {
+  std::string kept[AUX_CAP];
+  int n = 0;
+  int idx = aux_head;
+  while (idx != aux_tail) {
+    const std::string &c = aux_queue[idx];
+    if (aux_cmd_interlock_tag(c) == nullptr) {
+      kept[n++] = c;
+    }
+    idx = (idx + 1) % AUX_CAP;
+  }
+  aux_head = 0;
+  aux_tail = n;
+  for (int i = 0; i < n; ++i) {
+    aux_queue[i] = kept[i];
+  }
 }
 
 inline void clear_aux_wheel_cmds() {
@@ -760,14 +798,10 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
 
 inline void stop_wheels_only(esphome::uart::UARTComponent *uart) {
   if (uart && wheels_moving) {
-    if (wait_state == WAIT_NONE) {
-      write_wheel_stop(uart);
-      wait_state = WAIT_SETMOTOR;
-      wait_sent_ms = esphome::millis();
-      pending_stop_wheels = false;
-    } else {
-      pending_stop_wheels = true;
-    }
+    write_wheel_stop(uart);
+    wait_state = WAIT_SETMOTOR;
+    wait_sent_ms = esphome::millis();
+    pending_stop_wheels = false;
   }
   wheels_moving = false;
   v_cmd = 0.0f;
@@ -901,6 +935,9 @@ inline void reset_auto_state() {
   passive_last_motors_ms = 0;
   passive_last_lds_ms = 0;
   passive_last_chg_ms = 0;
+  passive_last_dig_ms = 0;
+  auto_digital_polled = false;
+  auto_power_polled = false;
   last_uart_rx_ms = 0;
   last_telem_ms = 0;
   uart_consec_timeouts = 0;

@@ -141,19 +141,28 @@ def _matching_corrupt_backup(path: str) -> str:
     return ""
 
 
+def _next_corrupt_bak_path(path: str) -> str:
+    base = f"{path}.corrupt.{int(time.time())}"
+    if not os.path.exists(base):
+        return base
+    seq = 1
+    while os.path.exists(f"{base}.{seq}"):
+        seq += 1
+    return f"{base}.{seq}"
+
+
 def backup_corrupt_file(path: str) -> str:
     if not os.path.isfile(path):
-        return f"{path}.corrupt.{int(time.time())}"
+        return ""
     existing = _matching_corrupt_backup(path)
     if existing:
         return existing
-    bak = f"{path}.corrupt.{int(time.time())}"
-    if not os.path.exists(bak):
-        try:
-            shutil.copy2(path, bak)
-        except OSError:
-            pass
-    return bak
+    bak = _next_corrupt_bak_path(path)
+    try:
+        shutil.copy2(path, bak)
+        return bak
+    except OSError:
+        return ""
 
 
 def _tuning_env_map(t: dict) -> dict:
@@ -273,3 +282,43 @@ def save_kin_for_dir(save_fn, kin: dict, data_dir: str = None) -> dict:
     if data_dir is None:
         return save_fn(kin)
     return save_fn(kin, path=os.path.join(data_dir, "kinematics.json"), mirror_path="")
+
+
+def _kin_file_path(data_dir: str = None) -> str:
+    from web.paths import active_paths
+    return active_paths()["kinematics_json"] if data_dir is None else os.path.join(data_dir, "kinematics.json")
+
+
+def snapshot_kin_bytes(data_dir: str = None) -> tuple:
+    p = _kin_file_path(data_dir)
+    if not os.path.isfile(p):
+        return p, None
+    try:
+        with open(p, "rb") as fp:
+            return p, fp.read()
+    except OSError:
+        return p, None
+
+
+def restore_kin_bytes(snap: tuple) -> None:
+    p, raw = snap
+    from web.atomic_io import atomic_write_bytes, rm_quiet
+    try:
+        if raw is None:
+            rm_quiet(p)
+        else:
+            atomic_write_bytes(p, raw)
+    except OSError:
+        pass
+
+
+def write_robots_and_kinematics(atomic_write_fn, save_kin_fn, robots_path: str, data: dict, kin: dict, data_dir: str = None) -> dict:
+    """Save kinematics.json and robots.json together, rolling back kinematics.json if robots.json write fails."""
+    snap = snapshot_kin_bytes(data_dir)
+    saved = save_kin_for_dir(save_kin_fn, kin, data_dir)
+    try:
+        atomic_write_fn(robots_path, data)
+    except Exception:
+        restore_kin_bytes(snap)
+        raise
+    return saved

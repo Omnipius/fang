@@ -221,7 +221,7 @@ class HardwareAndReplanSafetyTests(unittest.TestCase):
         self.assertIn('stop_clean_motor(uart, RAW_CLEAN_BRUSH, "Brush", "SetMotor BrushDisable", "SideBrush");', bundle)
         self.assertGreaterEqual(bundle.count("move_allow_rear_touch = false;"), 10)
         p_sched = bundle[bundle.index("inline void run_passive_scheduler(esphome::uart::UARTComponent *uart) {"):]
-        self.assertLess(p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"), p_sched.index("if (aux_head != aux_tail)"))
+        self.assertLess(p_sched.index("pending_clean_off_mask & RAW_CLEAN_VAC"), p_sched.index("if (drain_aux_if_safe(uart, now_ms))"))
         tm_off = bundle[bundle.index('if (line == "TestMode Off")'):bundle.index('} else if (starts_with(line, "SetMotor"))')]
         self.assertIn("pending_clean_off_mask = 0;", tm_off)
         self.assertIn("desired_vac_pct = 0;", tm_off)

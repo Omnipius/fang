@@ -475,21 +475,5 @@ class Nav2Manager(MappingManagerMixin):
             return current_state_snapshot(self)
 
     def sync_keepout_mask(self) -> dict:
-        ap = active_paths()
-        with self.sync_lock:
-            compiled = self.zones_mgr.compile_keepout_mask(self.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
-            if compiled.get("skipped_corrupt"):
-                msg_txt = "Keepout sync skipped (corrupt zones.json)"
-                self.keepout_sync_ok, self.keepout_sync_msg = False, msg_txt
-                return {"nav2_reload_ok": False, "result": -1, "enabled_keepouts": 0, "skipped_corrupt": True, "message": msg_txt}
-            if not self.is_running():
-                msg_txt = f"Standby ({compiled['enabled_keepouts']} active)"
-                self.keepout_sync_ok, self.keepout_sync_msg = True, msg_txt
-                return {"nav2_reload_ok": True, "result": 0, "enabled_keepouts": compiled["enabled_keepouts"], "message": msg_txt}
-            res = self.call_driver("POST", "/internal/reload_keepout", {"yaml_path": ap["keepout_yaml"]}, timeout=8.0)
-            ok = bool(res.get("nav2_reload_ok"))
-            result_code = int(res.get("result", -1))
-            msg_txt = f"KeepoutFilter synced ({compiled['enabled_keepouts']} active)" if ok else str(res.get("message") or f"load_map returned result={result_code}")
-            self.keepout_sync_ok, self.keepout_sync_msg = ok, msg_txt
-            self.logger.info(f"Keepout mask sync: ok={ok} result={result_code} ({msg_txt})")
-            return {"nav2_reload_ok": ok, "result": result_code, "enabled_keepouts": compiled["enabled_keepouts"], "message": msg_txt}
+        from web.nav2_manager_helpers import sync_keepout_mask_locked
+        return sync_keepout_mask_locked(self, active_paths)

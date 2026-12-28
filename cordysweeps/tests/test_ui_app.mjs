@@ -2263,8 +2263,9 @@ test('RenameToggleZone fresh state, cancel 503 recovery, and defensive render gu
   };
   await sandbox.renameToggleZone('keepout', { id: 'k1', name: 'Old', enabled: false, polygon: [[1,1],[2,1],[2,2]] }, 'Keep-Out');
   assert.equal(posts.length, 1);
-  assert.equal(posts[0].body.enabled, true);
-  assert.deepEqual(posts[0].body.polygon, [[0, 0], [3, 0], [3, 3]]);
+  assert.deepEqual(posts[0].body, { id: 'k1', name: 'NewName', update_only: true });
+  assert.equal('enabled' in posts[0].body, false);
+  assert.equal('polygon' in posts[0].body, false);
   sandbox.uiPrompt = async () => {
     vm.runInContext('zones.keepout_zones = [];', sandbox);
     return 'Ghost';
@@ -2605,7 +2606,9 @@ test('Reopened calib refresh, strict floors validation, isZoneEnabled parity, st
   vm.runInContext('zones.keepout_zones = [{ id: "k1", name: "Rug", enabled: "false", polygon: [[0,0],[1,0],[1,1]] }];', sandbox);
   await sandbox.submitToggleZoneRename('keepout', 'k1', 'Rug2');
   const koPost = posts.find(p => p.url === 'api/zones/keepout');
-  assert.equal(koPost.body.enabled, false);
+  assert.deepEqual(koPost.body, { id: 'k1', name: 'Rug2', update_only: true });
+  assert.equal('enabled' in koPost.body, false);
+  assert.equal('polygon' in koPost.body, false);
   // 4. maybeRefreshStaleActiveCalib preserves calibPreserveErr
   getEl('calib_modal').open = true;
   vm.runInContext('calibPreserveErr = true; calibActionSeq = 2; calibModalEpoch = 1;', sandbox);
@@ -4053,4 +4056,11 @@ test('Overlay staleness, toast focus order, preset epoch guard, and delete locki
   sandbox.applyPreviewResponse({ stale: true });
   assert.equal(vm.runInContext('preview', sandbox), null);
   assert.equal(vm.runInContext('simPath', sandbox), null);
+
+  // clearCalibDirtyOnSave clears calibModelDirty when edit sequence is unchanged and keeps it if edited mid-flight
+  vm.runInContext('calibModelDirty = true; calibModelEditSeq = 3;', sandbox);
+  sandbox.clearCalibDirtyOnSave({ saved: true }, 'Reset', null, '', 2);
+  assert.equal(vm.runInContext('calibModelDirty', sandbox), true);
+  sandbox.clearCalibDirtyOnSave({ saved: true }, 'Reset', null, '', 3);
+  assert.equal(vm.runInContext('calibModelDirty', sandbox), false);
 });
