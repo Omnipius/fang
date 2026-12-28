@@ -279,13 +279,14 @@ class KinematicsCalibrator:
         return sock, buf
 
     @staticmethod
-    def _close_raw_cmds(with_lds: bool, with_motors: bool, bridge_gen: int = 3) -> list:
-        stop_d = 0 if int(bridge_gen) == 2 else 1
-        stop_spd = 0 if int(bridge_gen) == 2 else 20
-        cmds = [f"SetMotor LWheelDist {stop_d} RWheelDist {stop_d} Speed {stop_spd}"] if with_motors else []
+    def _resolve_stop_dist(bridge_gen: int, stop_dist_mm) -> int:
+        return int(stop_dist_mm) if stop_dist_mm is not None else (0 if int(bridge_gen) == 2 else 1)
+    @classmethod
+    def _close_raw_cmds(cls, with_lds: bool, with_motors: bool, bridge_gen: int = 3, stop_dist_mm=None) -> list:
+        stop_d = cls._resolve_stop_dist(bridge_gen, stop_dist_mm)
+        cmds = [f"SetMotor LWheelDist {stop_d} RWheelDist {stop_d} Speed {0 if stop_d == 0 else 20}"] if with_motors else []
         if with_lds: cmds.append("SetLDSRotation Off")
-        cmds.append("TestMode Off")
-        return cmds
+        return cmds + ["TestMode Off"]
 
     def _send_close_cmds(self, sock, buf, cmds: list):
         for cmd in cmds:
@@ -296,7 +297,8 @@ class KinematicsCalibrator:
     def _close_raw(self, sock, buf, with_lds: bool = True, with_motors: bool = False):
         if sock is not None:
             gen = int(getattr(self, "bridge_gen", 3) or 3)
-            self._send_close_cmds(sock, buf, self._close_raw_cmds(with_lds, with_motors, bridge_gen=gen))
+            sd = getattr(self, "stop_dist_mm", None)
+            self._send_close_cmds(sock, buf, self._close_raw_cmds(with_lds, with_motors, bridge_gen=gen, stop_dist_mm=sd))
         try: self._ha_switch("turn_off")
         except Exception: pass
 

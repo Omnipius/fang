@@ -735,6 +735,7 @@ inline void send_safe_stop(esphome::uart::UARTComponent *uart) {
   raw_clean_motor_mask = 0;
   clear_aux();
   rear_clear_until_ms = 0;
+  last_reverse_ms = 0;
   move_allow_rear_touch = false;
   desired_vac_pct = 0;
   desired_brush_rpm = 0;
@@ -805,6 +806,7 @@ inline void soft_stop_wheels(esphome::uart::UARTComponent *uart) {
 inline void brake_and_retract(esphome::uart::UARTComponent *uart, int dL, int dR, int spd) {
   clear_aux();
   ctrl_mode = MODE_IDLE;
+  last_reverse_ms = 0;
   move_allow_rear_touch = false;
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
@@ -840,6 +842,7 @@ inline void trigger_uart_recovery(esphome::uart::UARTComponent *uart, const char
     }
   }
   ctrl_mode = MODE_IDLE;
+  last_reverse_ms = 0;
   edge_hold_rem_m = 0.0f;
   rotating_in_place = false;
   move_allow_rear_touch = false;

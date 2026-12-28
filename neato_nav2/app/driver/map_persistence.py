@@ -18,20 +18,41 @@ from map_layers import (
 )
 
 
+def _stage_ppm_tmp(dst_path: str, im) -> str:
+    from web.atomic_io import _fsync_quiet, tmp_path_for
+    tmp = tmp_path_for(dst_path, ".pgm")
+    with open(tmp, "wb") as fp:
+        im.save(fp, format="PPM")
+        _fsync_quiet(fp)
+    return tmp
+
+
+def _stage_yaml_tmp(dst_path: str, text: str) -> str:
+    from web.atomic_io import _fsync_quiet, tmp_path_for
+    tmp = tmp_path_for(dst_path)
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write(text)
+        _fsync_quiet(fp)
+    return tmp
+
+
 def write_map_dir(d: str, raw_img, img, disp_img, yaml_text: str):
-    from web.atomic_io import _fsync_quiet, atomic_write_pgm_yaml_pair, rm_quiet, tmp_path_for
+    from web.atomic_io import replace_file_pair_with_rollback, rm_quiet
     os.makedirs(d, exist_ok=True)
-    atomic_write_pgm_yaml_pair(os.path.join(d, "map.pgm"), img, os.path.join(d, "map.yaml"), yaml_text)
-    for name, im in (("map.raw.pgm", raw_img), ("map_display.pgm", disp_img)):
-        p = os.path.join(d, name)
-        tmp = tmp_path_for(p, ".pgm")
-        try:
-            with open(tmp, "wb") as fp:
-                im.save(fp, format="PPM")
-                _fsync_quiet(fp)
-            os.replace(tmp, p)
-        finally:
-            rm_quiet(tmp)
+    raw_p, disp_p = os.path.join(d, "map.raw.pgm"), os.path.join(d, "map_display.pgm")
+    pgm_p, yml_p = os.path.join(d, "map.pgm"), os.path.join(d, "map.yaml")
+    tmps = []
+    try:
+        t_raw = _stage_ppm_tmp(raw_p, raw_img); tmps.append(t_raw)
+        t_disp = _stage_ppm_tmp(disp_p, disp_img); tmps.append(t_disp)
+        t_pgm = _stage_ppm_tmp(pgm_p, img); tmps.append(t_pgm)
+        t_yml = _stage_yaml_tmp(yml_p, yaml_text); tmps.append(t_yml)
+        os.replace(t_raw, raw_p)
+        os.replace(t_disp, disp_p)
+        replace_file_pair_with_rollback(t_pgm, t_yml, pgm_p, yml_p)
+    finally:
+        for tp in tmps:
+            rm_quiet(tp)
 
 
 def _remove_if_exists(path: str):

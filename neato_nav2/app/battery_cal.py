@@ -6,14 +6,23 @@ import math
 import os
 from typing import Optional
 
-_EMPTY_RAW_EXPLICIT = "NEATO_BATT_EMPTY_RAW_PCT" in os.environ
-_FULL_RAW_EXPLICIT = "NEATO_BATT_FULL_RAW_PCT" in os.environ
-BATT_EMPTY_RAW_PCT = float(os.environ.get("NEATO_BATT_EMPTY_RAW_PCT", "10.0"))
-BATT_FULL_RAW_PCT = float(os.environ.get("NEATO_BATT_FULL_RAW_PCT", "100.0"))
+def _env_float(name: str, default: float) -> tuple[float, bool]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default, False
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default, False
+    return (val, True) if math.isfinite(val) else (default, False)
+
+
+BATT_EMPTY_RAW_PCT, _EMPTY_RAW_EXPLICIT = _env_float("NEATO_BATT_EMPTY_RAW_PCT", 10.0)
+BATT_FULL_RAW_PCT, _FULL_RAW_EXPLICIT = _env_float("NEATO_BATT_FULL_RAW_PCT", 100.0)
 _INIT_EMPTY_RAW_PCT = BATT_EMPTY_RAW_PCT
 _INIT_FULL_RAW_PCT = BATT_FULL_RAW_PCT
 BATT_PROFILE = os.environ.get("NEATO_BATT_PROFILE", "liion_standard").strip().lower() or "liion_standard"
-BATT_CHARGE_DONE_MA = float(os.environ.get("NEATO_BATT_CHARGE_DONE_MA", "300.0"))
+BATT_CHARGE_DONE_MA, _ = _env_float("NEATO_BATT_CHARGE_DONE_MA", 300.0)
 
 _BATT_RAW_CURVE = (
     (40.0, 0.0),

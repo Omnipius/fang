@@ -7,28 +7,80 @@ inline bool parse_finite_float(const char *s, float &out) {
 }
 
 inline bool parse_strict_int(const char *s, int &out) {
+  errno = 0;
   char *end = nullptr;
   long v = strtol(s, &end, 10);
-  if (end == s) return false;
+  if (end == s || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
   while (*end == ' ' || *end == '\r' || *end == '\t') end++;
   if (*end != '\0' && *end != '\n' && *end != ',') return false;
   out = (int) v;
   return true;
 }
 
+inline void lds_ray_body_xy(int deg, float rm, float &bx, float &by) {
+  float px_raw = rm * lut_cos_deg[deg];
+  float py_raw = rm * lut_sin_deg[deg];
+  float u = lds_lat_offset_m / rm;
+  float inv_s = 1.0f / (1.0f + 0.5f * u * u);
+  bx = laser_x_offset + (px_raw + py_raw * u) * inv_s;
+  by = laser_y_offset + (py_raw - px_raw * u) * inv_s;
+}
+
+inline float chassis_eff_front_x() {
+  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_front_x;
+}
+
+inline float chassis_eff_rear_r() {
+  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_rear_r;
+}
+
+inline float chassis_eff_half_w() {
+  return chassis_is_round ? fmaxf(d_front_x, fmaxf(d_half_w, d_rear_r)) : d_half_w;
+}
+
 inline bool lds_front_lunge_clear(float lunge_m) {
   if (lds_front_m < (turret_to_front_m() + lunge_m)) return false;
   ensure_trig_luts();
-  const float x_lim = d_front_x + lunge_m;
-  const float y_lim = d_half_w + 0.02f;
+  const float x_lim = chassis_eff_front_x() + lunge_m;
+  const float y_lim = chassis_eff_half_w() + 0.02f;
   for (int deg = 0; deg < 360; ++deg) {
     uint16_t dist = lds_dist_mm[deg];
     if (dist < lds_min_mm || dist > lds_max_mm) continue;
-    float rm = dist * 0.001f;
-    float bx = laser_x_offset + rm * lut_cos_deg[deg];
-    if (bx <= 0.0f || bx >= x_lim) continue;
-    float by = laser_y_offset + rm * lut_sin_deg[deg];
-    if (fabsf(by) <= y_lim) return false;
+    float bx = 0.0f, by = 0.0f;
+    lds_ray_body_xy(deg, dist * 0.001f, bx, by);
+    if (bx > 0.0f && bx < x_lim && fabsf(by) <= y_lim) return false;
+  }
+  return true;
+}
+
+inline bool lds_rear_retract_clear(float retract_m) {
+  if (lds_rear_m < (turret_to_rear_m() + retract_m)) return false;
+  ensure_trig_luts();
+  const float x_lim = -(chassis_eff_rear_r() + retract_m);
+  const float y_lim = chassis_eff_half_w() + 0.02f;
+  for (int deg = 0; deg < 360; ++deg) {
+    uint16_t dist = lds_dist_mm[deg];
+    if (dist < lds_min_mm || dist > lds_max_mm) continue;
+    float bx = 0.0f, by = 0.0f;
+    lds_ray_body_xy(deg, dist * 0.001f, bx, by);
+    if (bx < 0.0f && bx > x_lim && fabsf(by) <= y_lim) return false;
+  }
+  return true;
+}
+
+inline bool lds_rotate_unwind_clear(float margin_m) {
+  if (lds_front_m < (turret_to_front_m() + margin_m) || lds_rear_m < (turret_to_rear_m() + margin_m)) return false;
+  ensure_trig_luts();
+  const float swing_r = chassis_is_round
+      ? chassis_eff_half_w()
+      : hypotf(fmaxf(chassis_eff_front_x(), chassis_eff_rear_r()), chassis_eff_half_w());
+  const float lim2 = (swing_r + margin_m) * (swing_r + margin_m);
+  for (int deg = 0; deg < 360; ++deg) {
+    uint16_t dist = lds_dist_mm[deg];
+    if (dist < lds_min_mm || dist > lds_max_mm) continue;
+    float bx = 0.0f, by = 0.0f;
+    lds_ray_body_xy(deg, dist * 0.001f, bx, by);
+    if ((bx * bx + by * by) < lim2) return false;
   }
   return true;
 }
@@ -51,10 +103,10 @@ inline void parse_motors(const std::string &payload) {
       if (parse_finite_float(lp + 24, v)) { wr = v; got_r = true; }
     } else if (ll > 11 && strncmp(lp, "Vacuum_RPM,", 11) == 0) {
       int iv = 0;
-      if (parse_strict_int(lp + 11, iv)) vac_rpm = iv;
+      vac_rpm = parse_strict_int(lp + 11, iv) ? iv : 0;
     } else if (ll > 10 && strncmp(lp, "Brush_RPM,", 10) == 0) {
       int iv = 0;
-      if (parse_strict_int(lp + 10, iv)) brush_rpm = iv;
+      brush_rpm = parse_strict_int(lp + 10, iv) ? iv : 0;
     } else if (ll > 14 && strncmp(lp, "SideBrush_RPM,", 14) == 0) {
       int iv = 0;
       if (parse_strict_int(lp + 14, iv)) {
@@ -64,6 +116,8 @@ inline void parse_motors(const std::string &payload) {
           side_brush_rpm_seen = true;
           if (!side_brush_host_disabled) cap_side_brush = true;
         }
+      } else {
+        side_brush_rpm = 0;
       }
     } else if (ll > 13 && strncmp(lp, "SideBrush_mA,", 13) == 0) {
       int iv = 0;
@@ -71,6 +125,8 @@ inline void parse_motors(const std::string &payload) {
         side_brush_ma = iv;
         side_brush_ma_seen = true;
         if (side_brush_ma > 0 && !side_brush_host_disabled) cap_side_brush = true;
+      } else {
+        side_brush_ma = 0;
       }
     }
     if (!nl) break;
@@ -245,14 +301,15 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
   if (raw_drop) {
     if (wheel_drop_start_ms == 0) {
       wheel_drop_start_ms = now_ms;
+      bool vel_fresh = (ctrl_mode == MODE_VEL && last_vel_ms > 0 && (now_ms - last_vel_ms) <= 1000);
       wheel_drop_ctx_dock_back = (ctrl_mode == MODE_DOCK_BACK);
       wheel_drop_ctx_backing = wheel_drop_ctx_dock_back ||
                                (ctrl_mode == MODE_MOVE && move_dir < 0.0f) ||
-                               (ctrl_mode == MODE_VEL && vel_target_v < -0.01f) ||
+                               (vel_fresh && vel_target_v < -0.01f) ||
                                (ctrl_mode == MODE_IDLE && last_reverse_ms > 0 && (now_ms - last_reverse_ms < 1500));
       wheel_drop_ctx_fwd = (ctrl_mode == MODE_PATH) ||
                            (ctrl_mode == MODE_MOVE && move_dir > 0.0f) ||
-                           (ctrl_mode == MODE_VEL && vel_target_v > 0.01f) ||
+                           (vel_fresh && vel_target_v > 0.01f) ||
                            (v_cmd > 0.01f);
       wheel_drop_ctx_rotate = (ctrl_mode == MODE_ROTATE);
       wheel_drop_ctx_w = w_cmd;
@@ -308,7 +365,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         clear_aux();
         uint32_t lds_age_lim = lds_fresh_window_ms();
         bool lds_fresh_rot = (last_lds_ms > 0 && (now_ms - last_lds_ms) < lds_age_lim);
-        bool rot_clear = lds_fresh_rot && lds_front_m >= (turret_to_front_m() + 0.04f) && lds_rear_m >= (turret_to_rear_m() + 0.04f);
+        bool rot_clear = lds_fresh_rot && lds_rotate_unwind_clear(0.04f);
         if (rot_clear) {
           rear_clear_until_ms = now_ms + 1400;
           drop_clear_is_fwd = true;
@@ -334,7 +391,7 @@ inline void parse_digital_sensors(esphome::uart::UARTComponent *uart, const std:
         clear_aux();
         uint32_t lds_age_lim = lds_fresh_window_ms();
         bool lds_fresh = (last_lds_ms > 0 && (now_ms - last_lds_ms < lds_age_lim));
-        if (lds_fresh && lds_rear_m >= (turret_to_rear_m() + 0.10f)) {
+        if (lds_fresh && lds_rear_retract_clear(0.10f)) {
           rear_clear_until_ms = now_ms + 1400;
           drop_clear_is_fwd = false;
           last_motion_ms = now_ms;
@@ -528,6 +585,7 @@ inline bool handle_cliff_sensor(esphome::uart::UARTComponent *uart, char side_ch
     brake_and_retract(uart, stop_dist_mm, stop_dist_mm, (stop_dist_mm > 0) ? 20 : 0);
   }
   rear_clear_until_ms = 0;
+  last_reverse_ms = 0;
   disable_clean_motors_queue();
   if (cliff_cooldown_ms == 0 || (now_ms - cliff_cooldown_ms) > 1500) {
     cliff_cooldown_ms = now_ms;
@@ -948,7 +1006,8 @@ inline bool parse_lds_and_emit(esphome::uart::UARTComponent *uart, const std::st
           if (e3 && *e3 == ',') {
             char *e4 = nullptr;
             long err = strtol(e3 + 1, &e4, 10);
-            if (err == 0 && dist >= (long) lds_min_mm && dist <= (long) lds_max_mm) {
+            bool err_ok = (e4 != e3 + 1 && (*e4 == '\0' || *e4 == '\r' || *e4 == '\n' || *e4 == ' ' || *e4 == '\t'));
+            if (err_ok && err == 0 && dist >= (long) lds_min_mm && dist <= (long) lds_max_mm) {
               tmp_dist[deg] = (uint16_t) dist;
               valid_cnt++;
             }

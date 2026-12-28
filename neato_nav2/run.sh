@@ -24,7 +24,7 @@ _atomic_cp() {
     cp -f "$1" "$2.tmp.$$" && mv -f "$2.tmp.$$" "$2"
 }
 _cleanup_sync_tmps() {
-    rm -f "${ACTIVE_MAPS_DIR}"/*.tmp."$$" "${ACTIVE_MAPS_DIR}/.ha_mirror.sha256.tmp.$$" "${ACTIVE_FLOOR_DIR}"/*.tmp."$$" 2>/dev/null || true
+    rm -f "${ACTIVE_MAPS_DIR}"/*.tmp."$$" "${ACTIVE_MAPS_DIR}"/*.tmp.*.bak "${ACTIVE_MAPS_DIR}/.ha_mirror.sha256.tmp.$$" "${ACTIVE_FLOOR_DIR}"/*.tmp."$$" 2>/dev/null || true
 }
 trap _cleanup_sync_tmps EXIT
 _CANON_MAPS_DIR="$(realpath -m "${ACTIVE_MAPS_DIR}" 2>/dev/null || readlink -f "${ACTIVE_MAPS_DIR}" 2>/dev/null || echo "${ACTIVE_MAPS_DIR}")"

@@ -143,11 +143,12 @@ class FrameParserMixin(FrameEventsMixin):
 
     def _parse_required_telem(self, parts: list) -> tuple:
         ox, oy, oth, vx_s, vth_s = self._parse_telem_pose(parts)
-        bmask, wd, ep = int(parts[6]), bool(int(parts[7])), int(parts[8])
-        if bmask < 0: raise ValueError(f"negative bumper mask: {bmask}")
+        bmask, wd_raw, ep = int(parts[6]), int(parts[7]), int(parts[8])
+        if not (0 <= bmask <= 63) or wd_raw not in (0, 1) or ep not in (0, 1):
+            raise ValueError(f"out-of-range telemetry flags: bmask={bmask} wd={wd_raw} ep={ep}")
         raw_fuel = self._finite_float(parts[9])
         mode, wp_idx = int(parts[10]), int(parts[11])
-        return ox, oy, oth, vx_s, vth_s, bmask, wd, ep, raw_fuel, mode, wp_idx
+        return ox, oy, oth, vx_s, vth_s, bmask, bool(wd_raw), ep, raw_fuel, mode, wp_idx
 
     def _apply_telem_parts(self, parts: list):
         ox, oy, oth, vx_s, vth_s, bmask, wd, ep, raw_fuel, mode, wp_idx = self._parse_required_telem(parts)
@@ -232,7 +233,7 @@ class FrameParserMixin(FrameEventsMixin):
             return None
 
     def _scan_hdr_odom(self, hp: list):
-        if len(hp) < 4:
+        if len(hp) < 2:
             return float(getattr(self, "odom_x", 0.0)), float(getattr(self, "odom_y", 0.0)), float(getattr(self, "odom_th", 0.0))
         return self._try_parse_odom_hdr(hp)
 

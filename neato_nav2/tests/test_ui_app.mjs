@@ -4030,4 +4030,18 @@ test('Overlay staleness, toast focus order, preset epoch guard, and delete locki
   getEl('ui_dlg_ok').onclick();
   await pPre;
   assert.equal(fetches.some((f) => f.url === 'api/calibration/preset'), false);
+
+  // Updating an already-visible toast in the same host preserves #btn_toast_close focus
+  events.length = 0;
+  toast.parentElement = doc.body;
+  dlg.open = false;
+  doc.activeElement = closeBtn;
+  sandbox.showToast('Updated notice', 0);
+  assert.deepEqual(events.slice(-2), ['show', 'focus']);
+
+  // Stale preview response clears existing canvas overlay immediately
+  vm.runInContext('preview = { segments: [[[0,0],[1,0]]] }; manualPreview = true; simPath = [[0,0],[1,0]];', sandbox);
+  sandbox.applyPreviewResponse({ stale: true });
+  assert.equal(vm.runInContext('preview', sandbox), null);
+  assert.equal(vm.runInContext('simPath', sandbox), null);
 });

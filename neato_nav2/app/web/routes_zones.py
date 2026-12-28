@@ -37,16 +37,26 @@ def _active_plan_kwargs() -> dict:
     return active_plan_kwargs()
 
 
+def _snapshot_and_compile_keepout(mgr) -> tuple:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(blocking=False):
+        raise RuntimeError("Another mapping or floor operation is in progress")
+    try:
+        ap, meta, zm = active_paths(), mgr.meta, mgr.zones_mgr
+        zm.compile_keepout_mask(meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
+        return ap, meta, _valid_cleaning_zones(zm)
+    finally:
+        _MAPPING_OP_LOCK.release()
+
+
 def _compute_preview(mgr, zone_ids: list) -> dict:
-    ap = active_paths()
-    mgr.zones_mgr.compile_keepout_mask(mgr.meta, pgm_path=ap["keepout_pgm"], yaml_path=ap["keepout_yaml"])
-    all_z = _valid_cleaning_zones(mgr.zones_mgr)
+    ap, meta, all_z = _snapshot_and_compile_keepout(mgr)
     sel = _select_zones(all_z, zone_ids) if zone_ids else list(all_z)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     pk = _active_plan_kwargs()
     from web.plan_worker import run_plan_coverage
     return run_plan_coverage(
-        plan_coverage, sel, mgr.meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"],
+        plan_coverage, sel, meta, map_pgm=ap["map_pgm"], keepout_pgm=ap["keepout_pgm"],
         **pk,
         start_xy=(float(amcl[0]), float(amcl[1])),
         display_pgm=ap["map_display_pgm"], all_zones=all_z,
@@ -54,13 +64,13 @@ def _compute_preview(mgr, zone_ids: list) -> dict:
 
 
 def _compute_simulation(mgr, zone_ids: list) -> dict:
-    ap = active_paths()
+    ap, meta, _ = _snapshot_and_compile_keepout(mgr)
     plan = _compute_preview(mgr, zone_ids)
     amcl = mgr.last_amcl or [0.0, 0.0, 0.0]
     sxy = (float(amcl[0]), float(amcl[1]))
     syaw = float(amcl[2]) if len(amcl) >= 3 else 0.0
     from web.plan_worker import run_simulate_plan
-    sim = run_simulate_plan(simulate_plan, plan, ap["map_pgm"], mgr.meta, keepout_pgm=ap["keepout_pgm"], start_xy=sxy, start_yaw=syaw, kinematics=load_kinematics())
+    sim = run_simulate_plan(simulate_plan, plan, ap["map_pgm"], meta, keepout_pgm=ap["keepout_pgm"], start_xy=sxy, start_yaw=syaw, kinematics=load_kinematics())
     return {"preview": plan, **sim}
 
 
@@ -101,14 +111,21 @@ async def _read_json_obj_strict(request) -> tuple:
     return (body, None) if isinstance(body, dict) else (None, "JSON object required")
 
 
+def _zone_exc_status(exc: Exception) -> int:
+    if isinstance(exc, KeyError): return 404
+    if isinstance(exc, RuntimeError): return 409
+    if isinstance(exc, OSError): return 500
+    return 400
+
+
 def _run_with_zones_lock(fn, *args):
     from web.routes_map import _MAPPING_OP_LOCK
     if not _MAPPING_OP_LOCK.acquire(blocking=False):
         return {"success": False, "message": "Another mapping or floor operation is in progress"}, 409
     try:
         return fn(*args), 200
-    except (ValueError, TypeError, KeyError) as exc:
-        return {"success": False, "message": str(exc)}, (404 if isinstance(exc, KeyError) else 400)
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+        return {"success": False, "message": str(exc)}, _zone_exc_status(exc)
     finally:
         _MAPPING_OP_LOCK.release()
 
@@ -166,24 +183,27 @@ def _err_resp(exc: Exception):
     return web.json_response({"success": False, "message": str(exc)}, status=status)
 
 
+def _sync_keepout_and_publish(mgr) -> dict:
+    try:
+        return mgr.sync_keepout_mask()
+    finally:
+        _publish_discovery(mgr)
+
+
 def _keepout_upsert_locked(mgr, body: dict):
     z = mgr.zones_mgr.upsert_keepout(body, update_only=_parse_bool_opt(body, "update_only", False))
-    _publish_discovery(mgr)
-    return {"success": True, "zone": z, **mgr.sync_keepout_mask()}
+    return {"success": True, "zone": z, **_sync_keepout_and_publish(mgr)}
 
 
 def _keepout_toggle_locked(mgr, zid: str, enabled):
     z = mgr.zones_mgr.toggle_keepout(zid, enabled)
-    _publish_discovery(mgr)
-    return {"success": True, "zone": z, **mgr.sync_keepout_mask()}
+    return {"success": True, "zone": z, **_sync_keepout_and_publish(mgr)}
 
 
 def _keepout_del_locked(mgr, zid: str):
-    deleted = mgr.zones_mgr.delete_keepout(zid)
-    if not deleted:
+    if not mgr.zones_mgr.delete_keepout(zid):
         return {"success": False}
-    _publish_discovery(mgr)
-    return {"success": True, **mgr.sync_keepout_mask()}
+    return {"success": True, **_sync_keepout_and_publish(mgr)}
 
 
 def _cleaning_upsert_locked(mgr, body: dict):
@@ -336,8 +356,8 @@ async def _h_preview(mgr, mission, request):
     tok = _preview_token(mgr)
     try:
         res = await run_bg(_compute_preview, mgr, zone_ids)
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+        return web.json_response({"success": False, "message": str(exc)}, status=_zone_exc_status(exc))
     fresh = _store_preview_if_fresh(mgr, mission, tok, res)
     return web.json_response(_stamp_preview_meta(res, tok, fresh))
 
@@ -352,8 +372,8 @@ async def _h_simulate(mgr, mission, request):
     tok = _preview_token(mgr)
     try:
         res = await run_bg(_compute_simulation, mgr, zone_ids)
-    except (ValueError, TypeError, KeyError) as exc:
-        return _err_resp(exc)
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+        return web.json_response({"success": False, "message": str(exc)}, status=_zone_exc_status(exc))
     fresh = _store_preview_if_fresh(mgr, mission, tok, res["preview"])
     return web.json_response(_stamp_preview_meta(res, tok, fresh))
 

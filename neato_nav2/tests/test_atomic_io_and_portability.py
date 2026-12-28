@@ -41,7 +41,12 @@ class AtomicIoAndPortabilityTests(unittest.TestCase):
                 orig = fp.read()
             with open(yml, "w", encoding="utf-8") as fp:
                 fp.write("image: map.pgm\nresolution: 0.05\norigin: [0, 0, 0]\nnegate: 1\n")
-            with patch("map_yaml._write_canonical_yaml", side_effect=OSError("disk full")):
+            real_replace = os.replace
+            def _fail_yaml_replace(src, dst):
+                if dst == yml:
+                    raise OSError("disk full")
+                return real_replace(src, dst)
+            with patch("web.atomic_io.os.replace", side_effect=_fail_yaml_replace):
                 with self.assertRaises(OSError):
                     normalize_ros_map(pgm, yml)
             with open(pgm, "rb") as fp:
@@ -172,3 +177,41 @@ class AtomicIoAndPortabilityTests(unittest.TestCase):
                 fp.write("{}")
             _refresh_normalized_companions(os.path.join(maps_d, "map.pgm"), rotated=True)
             self.assertFalse(os.path.exists(dock_parent))
+
+    def test_corrupt_zones_skips_keepout_overwrite_and_env_float_defaults(self):
+        import importlib
+        import battery_cal
+        from zones_manager import ZonesManager
+        with tempfile.TemporaryDirectory() as td:
+            zp = os.path.join(td, "zones.json")
+            ko_pgm, ko_yml = os.path.join(td, "ko.pgm"), os.path.join(td, "ko.yaml")
+            with open(zp, "w", encoding="utf-8") as fp:
+                fp.write("{bad")
+            with open(ko_pgm, "wb") as fp:
+                fp.write(b"EXISTING_MASK")
+            zm = ZonesManager(zp)
+            res = zm.compile_keepout_mask({"width": 10, "height": 10, "resolution": 0.05, "origin": [0, 0, 0]}, ko_pgm, ko_yml)
+            self.assertTrue(res.get("skipped_corrupt"))
+            with open(ko_pgm, "rb") as fp:
+                self.assertEqual(fp.read(), b"EXISTING_MASK")
+        with patch.dict(os.environ, {"NEATO_BATT_EMPTY_RAW_PCT": "", "NEATO_BATT_FULL_RAW_PCT": "bad"}):
+            val_e, exp_e = battery_cal._env_float("NEATO_BATT_EMPTY_RAW_PCT", 10.0)
+            val_f, exp_f = battery_cal._env_float("NEATO_BATT_FULL_RAW_PCT", 100.0)
+            self.assertEqual((val_e, exp_e, val_f, exp_f), (10.0, False, 100.0, False))
+            self.assertIsNotNone(importlib.reload(battery_cal))
+
+    def test_hardlink_backup_keeps_original_live_and_clears_corrupt_robots_silently(self):
+        from web.atomic_io import _backup_existing
+        from robot_profiles import clear_deleted_floor_refs
+        with tempfile.TemporaryDirectory() as td:
+            dst = os.path.join(td, "map.pgm")
+            with open(dst, "wb") as fp:
+                fp.write(b"LIVE_DATA")
+            bak = _backup_existing(dst)
+            self.assertTrue(os.path.isfile(dst))
+            self.assertTrue(bak and os.path.isfile(bak))
+            rp = os.path.join(td, "robots.json")
+            with open(rp, "w", encoding="utf-8") as fp:
+                fp.write("{corrupt")
+            self.assertEqual(clear_deleted_floor_refs("f2", "main_floor", td), 0)
+            self.assertEqual([n for n in os.listdir(td) if ".corrupt." in n], [])

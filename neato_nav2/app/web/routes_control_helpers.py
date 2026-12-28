@@ -17,27 +17,31 @@ async def run_bg(fn, *args):
     return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
 
 
-def is_returning_state(mgr, ms: dict) -> bool:
-    return bool(mgr.docking_active) or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower())
-
-
-def is_error_top_state(mgr, s: dict, ms_st: str) -> bool:
-    return bool(mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"))
-
-
+def is_returning_state(mgr, ms: dict) -> bool: return bool(mgr.docking_active) or (ms["state"] == "running" and "returning to dock" in (ms.get("message") or "").lower())
+def is_error_top_state(mgr, s: dict, ms_st: str) -> bool: return bool(mgr.error_state or ms_st in ("fault", "error") or s.get("wheel_drops"))
 def derive_top_state(mgr, live: dict, ms: dict, eff_ext_pwr=None) -> str:
     s, ms_st = live["status"], ms["state"]
-    if is_error_top_state(mgr, s, ms_st):
-        return "error"
-    if is_returning_state(mgr, ms):
-        return "returning"
+    if is_error_top_state(mgr, s, ms_st): return "error"
+    if is_returning_state(mgr, ms): return "returning"
     return _derive_non_error_state(live, ms_st, s, eff_ext_pwr=eff_ext_pwr)
-
-
 def _idle_or_docked_state(live: dict, ms_st: str, ep) -> str:
-    if ms_st == "recharging" or ep == 1:
-        return "docked"
+    if ms_st == "recharging" or ep == 1: return "docked"
     return "navigating" if live["nav_state"] == "navigating" else "idle"
+def _mqtt_publish_zones(mgr) -> None:
+    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
+    if mgr.mqtt_bridge: mgr.mqtt_bridge.publish_discovery(); mgr.mqtt_bridge.publish_state()
+def mqtt_toggle_keepout(mgr, kid, val) -> None:
+    from web.routes_map import _MAPPING_OP_LOCK
+    if not _MAPPING_OP_LOCK.acquire(timeout=2.0):
+        mgr.get_logger().warning(f"Skipping MQTT keepout toggle for {kid}: mapping or floor operation in progress"); return
+    try:
+        mgr.zones_mgr.toggle_keepout(kid, val)
+        try: mgr.sync_keepout_mask()
+        finally: _mqtt_publish_zones(mgr)
+    finally: _MAPPING_OP_LOCK.release()
+def estop_halt_motors(mgr) -> None:
+    if mgr.is_running():
+        for path in ("/internal/stop", "/internal/vacuum_off", "/internal/brush_off"): estop_call_path(mgr, path)
 
 
 def _derive_non_error_state(live: dict, ms_st: str, s: dict, eff_ext_pwr=None) -> str:
@@ -71,27 +75,11 @@ def estop_call_path(mgr, path: str) -> None:
         pass
 
 
-def estop_halt_motors(mgr) -> None:
-    if not mgr.is_running():
-        return
-    for path in ("/internal/stop", "/internal/vacuum_off", "/internal/brush_off"):
-        estop_call_path(mgr, path)
-
-
 def engaged_dock_err(mgr):
     if mgr.is_running() and mgr.get_live_state(force=True)["status"].get("engaged"):
         return None
     eng = mgr.engage()
     return None if eng.get("success") else eng
-
-
-def mqtt_toggle_keepout(mgr, kid, val) -> None:
-    mgr.zones_mgr.toggle_keepout(kid, val)
-    mgr.zones_version = int(getattr(mgr, "zones_version", 0)) + 1
-    mgr.sync_keepout_mask()
-    if mgr.mqtt_bridge:
-        mgr.mqtt_bridge.publish_discovery()
-        mgr.mqtt_bridge.publish_state()
 
 
 def mqtt_stop(mgr, mission) -> None:

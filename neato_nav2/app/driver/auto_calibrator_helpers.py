@@ -415,12 +415,11 @@ def cal_entry_busy(driver, owns_busy: bool) -> bool:
 
 
 def cal_under_lock_ready(cal, driver, owns_busy: bool) -> tuple:
-    if owns_busy:
-        return True, ""
     ok, msg = cal._prepare_run_sync(driver, False)
     if not ok:
         return False, msg
-    if getattr(driver, "busy_maneuver", None):
+    allowed = (None, "auto_cal") if owns_busy else (None,)
+    if getattr(driver, "busy_maneuver", None) not in allowed:
         return False, "Driver busy with another maneuver"
     return True, ""
 

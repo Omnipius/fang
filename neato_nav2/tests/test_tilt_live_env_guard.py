@@ -157,3 +157,32 @@ class TiltLiveEnvGuardTests(unittest.TestCase):
         be.stop_wheels = lambda: stopped.append(True)
         self.assertTrue(be._external_scan_frozen(drv, [1.0], 1, (0.0, 0.0, 0.0), 1.0))
         self.assertEqual(stopped, [True])
+
+    def test_truncated_scan_hdr_flag_bounds_and_ros2_frozen_scan_wake(self):
+        import threading
+        from types import SimpleNamespace
+        from driver.frame_parser import FrameParserMixin
+        from driver.robot_backend import StandardRos2Backend
+
+        class _Parser(FrameParserMixin):
+            pass
+
+        p = _Parser()
+        self.assertIsNone(p._scan_hdr_odom(["100", "0.1", "0.2"]))
+        with self.assertRaises(ValueError):
+            p._parse_required_telem(["#T", "0", "0", "0", "0", "0", "64", "0", "0", "80", "0", "0"])
+        with self.assertRaises(ValueError):
+            p._parse_required_telem(["#T", "0", "0", "0", "0", "0", "0", "2", "0", "80", "0", "0"])
+        woke = []
+        drv = SimpleNamespace(
+            engaged=True, nav_state="navigating", stalled_ev=threading.Event(),
+            _notify_motion=lambda: woke.append(True),
+        )
+        be = StandardRos2Backend(drv)
+        be.stop_wheels = lambda: True
+        be._stop_on_frozen_scan(drv)
+        self.assertTrue(drv.stalled_ev.is_set())
+        self.assertEqual(woke, [True])
+        self.assertFalse(be._valid_quat(SimpleNamespace(x=0.0, y=0.0, z=0.0, w=0.0)))
+        self.assertFalse(be._valid_quat(SimpleNamespace(x=0.0, y=0.0, z=float("inf"), w=float("inf"))))
+        self.assertTrue(be._valid_quat(SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0)))

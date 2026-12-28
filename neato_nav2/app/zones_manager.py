@@ -89,30 +89,17 @@ class ZonesManager:
         self.data = self._load_or_init()
 
     def _default_data(self) -> dict:
-        return {
-            "cleaning_zones": copy.deepcopy(DEFAULT_CLEANING_ZONES),
-            "keepout_zones": [],
-            "brush_off_zones": [],
-            "room_dividers": [],
-            "room_labels": [],
-        }
-
+        return {"cleaning_zones": copy.deepcopy(DEFAULT_CLEANING_ZONES), "keepout_zones": [], "brush_off_zones": [], "room_dividers": [], "room_labels": []}
     def _ensure_list_field(self, key: str) -> list:
-        val = self.data.get(key)
-        if not isinstance(val, list):
-            self.data[key] = []
+        if not isinstance(self.data.get(key), list): self.data[key] = []
         return self.data[key]
 
     @staticmethod
-    def _dict_list_or_empty(raw) -> list:
-        return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
-
+    def _dict_list_or_empty(raw) -> list: return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
     @classmethod
     def _normalize_loaded_lists(cls, loaded: dict) -> dict:
-        for key in ("cleaning_zones", "keepout_zones", "brush_off_zones", "room_labels"):
-            loaded[key] = cls._dict_list_or_empty(loaded.get(key))
-        if "room_dividers" in loaded:
-            loaded["room_dividers"] = cls._dict_list_or_empty(loaded.get("room_dividers"))
+        for key in ("cleaning_zones", "keepout_zones", "brush_off_zones", "room_labels"): loaded[key] = cls._dict_list_or_empty(loaded.get(key))
+        if "room_dividers" in loaded: loaded["room_dividers"] = cls._dict_list_or_empty(loaded.get("room_dividers"))
         return loaded
 
     def _try_load_existing(self):
@@ -132,6 +119,8 @@ class ZonesManager:
                 loaded = self._try_load_existing()
                 if loaded is not None:
                     return loaded
+                import logging
+                logging.getLogger("zones_manager").warning("zones.json at %s is corrupt or unreadable; refusing to overwrite", self.path)
                 self._corrupt_on_disk = True
                 return self._default_data()
             data = self._default_data()
@@ -149,7 +138,7 @@ class ZonesManager:
     def _save_or_restore(self, prev: dict):
         try:
             self._save_locked()
-        except (OSError, RuntimeError):
+        except Exception:
             self.data = prev
             raise
 
@@ -320,23 +309,31 @@ class ZonesManager:
         from web.paths import active_paths
         return active_paths()["map_pgm"]
 
+    def _partition_rooms_locked(self, meta: dict, mp: str) -> tuple:
+        had_prev = bool(self.data.get("cleaning_zones") or self.data.get("room_labels"))
+        new_zones = partition_rooms_data(self.data, meta, mp, _slugify, self._unique_id)
+        return new_zones, bool(new_zones or (had_prev and not self.data.get("cleaning_zones")))
+
     def recompute_rooms(self, meta: dict, map_pgm: str = None) -> list:
         """Partition the cleanable floor mask along wall-to-wall dividers into wall-hugging rooms."""
         mp = self._default_map_pgm(map_pgm)
         with self.lock:
             prev = copy.deepcopy(self.data)
-            had_prev = bool(self.data.get("cleaning_zones") or self.data.get("room_labels"))
-            new_zones = partition_rooms_data(self.data, meta, mp, _slugify, self._unique_id)
-            if new_zones or (had_prev and not self.data.get("cleaning_zones")):
-                self._save_or_restore(prev)
-            return copy.deepcopy(new_zones)
+            try:
+                new_zones, should_save = self._partition_rooms_locked(meta, mp)
+                if should_save:
+                    self._save_locked()
+                return copy.deepcopy(new_zones)
+            except Exception:
+                self.data = prev
+                raise
 
     def _recompute_and_save_locked(self, prev: dict, meta: dict, mp: str) -> list:
         try:
-            zones = self.recompute_rooms(meta, mp)
-            self._save_or_restore(prev)
-            return zones
-        except (OSError, RuntimeError):
+            zones, _ = self._partition_rooms_locked(meta, mp)
+            self._save_locked()
+            return copy.deepcopy(zones)
+        except Exception:
             self.data = prev
             raise
 
@@ -479,6 +476,10 @@ class ZonesManager:
         """Rasterize enabled keep-out polygons into a trinary Nav2 KeepoutFilter PGM/YAML."""
         pgm_path, yaml_path = self._resolve_keepout_paths(pgm_path, yaml_path)
         with self.lock:
+            if getattr(self, "_corrupt_on_disk", False):
+                import logging
+                logging.getLogger("zones_manager").warning("Skipping keepout mask compile because zones.json is corrupt: %s", self.path)
+                return {"enabled_keepouts": 0, "pgm_path": pgm_path, "yaml_path": yaml_path, "skipped_corrupt": True}
             w, h, res, ox, oy = self._keepout_meta_params(meta)
             img = Image.new("L", (w, h), 254)
             draw = ImageDraw.Draw(img)

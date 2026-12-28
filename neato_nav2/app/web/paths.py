@@ -89,16 +89,24 @@ def _sync_dock_and_raw_backup(maps_dir: str, floor_dir: str, mirror_dir: str) ->
     elif os.path.isfile(dst_dock): os.remove(dst_dock)
 
 
+def _sync_dock_if_newer(floor_dir: str, mirror_dir: str) -> None:
+    mir_dock, dst_dock = os.path.join(mirror_dir, "dock_calibration.json"), os.path.join(floor_dir, "dock_calibration.json")
+    if not os.path.isfile(mir_dock): return
+    try:
+        if not os.path.isfile(dst_dock) or os.path.getmtime(mir_dock) > os.path.getmtime(dst_dock): _copy_if_exists(mir_dock, dst_dock)
+    except OSError: pass
 def sync_floor_mirror_if_changed(maps_dir: str, floor_dir: str, mirror_dir: str) -> bool:
     """Sync custom map files placed in a floor's HA mirror directory when map hash changed."""
     from web.paths_cleanup import sync_mirror_files
-    if not _mirror_needs_sync(maps_dir, mirror_dir): return False
+    if not _mirror_needs_sync(maps_dir, mirror_dir):
+        if mirror_dir: _sync_dock_if_newer(floor_dir, mirror_dir)
+        return False
     sync_mirror_files(mirror_dir, maps_dir, _copy_if_exists)
     for name in _MIRROR_OPTIONAL_PRUNE: _prune_stale_mirror_file(mirror_dir, maps_dir, name)
     _sync_dock_and_raw_backup(maps_dir, floor_dir, mirror_dir)
     lp = os.path.join(maps_dir, "last_pose.json")
     if os.path.exists(lp): os.remove(lp)
-    write_mirror_hash(maps_dir, mirror_dir)
+    write_mirror_hash(maps_dir, maps_dir)
     return True
 
 

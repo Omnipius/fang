@@ -223,29 +223,13 @@ def list_robots(data_dir: str = None) -> dict:
     """Return active robot id, all robot profiles, model presets, and tuning schema."""
     with _ROBOTS_LOCK:
         _, data = _load_or_seed_locked(data_dir)
-        active = _active_robot_entry(data)
-        return {
-            "active_robot": active["id"],
-            "robots": [_normalized_robot_snap(r) for r in data["robots"]],
-            "models": model_preset_list(),
-            "tuning_schema": copy.deepcopy(list(TUNING_SCHEMA)),
-        }
-
-
+        return {"active_robot": _active_robot_entry(data)["id"], "robots": [_normalized_robot_snap(r) for r in data["robots"]], "models": model_preset_list(), "tuning_schema": copy.deepcopy(list(TUNING_SCHEMA))}
 def get_active_robot(data_dir: str = None) -> dict:
-    with _ROBOTS_LOCK:
-        _, data = _load_or_seed_locked(data_dir)
-        return _normalized_robot_snap(_active_robot_entry(data))
-
-
+    with _ROBOTS_LOCK: return _normalized_robot_snap(_active_robot_entry(_load_or_seed_locked(data_dir)[1]))
 def active_robot_env(data_dir: str = None) -> dict:
     """Return env var overrides for the active robot profile (empty if unavailable)."""
-    try:
-        if not has_robots_file(data_dir):
-            return {}
-        return build_robot_env(get_active_robot(data_dir))
-    except Exception:
-        return {}
+    try: return build_robot_env(get_active_robot(data_dir)) if has_robots_file(data_dir) else {}
+    except Exception: return {}
 
 
 def active_plan_kwargs(kin: dict = None, lane_override=None, data_dir: str = None) -> dict:
@@ -348,9 +332,9 @@ def update_robot(robot_id: str, payload: dict, data_dir: str = None) -> dict:
             raise KeyError(f"Robot '{robot_id}' not found")
         model_synced = _apply_robot_meta_updates(r, payload, data_dir)
         r["updated_at"] = _utc_now()
+        _atomic_write(p, data)
         if model_synced and _active_robot_entry(data).get("id") == robot_id:
             save_kin_for_dir(save_kinematics, r["kinematics"], data_dir)
-        _atomic_write(p, data)
         return _normalized_robot_snap(r)
 
 
@@ -375,9 +359,9 @@ def activate_robot(robot_id: str, data_dir: str = None, persist_kin: bool = True
         p, data = _load_or_seed_locked(data_dir)
         r = _find_robot(data, robot_id)
         if r is None: raise KeyError(f"Robot '{robot_id}' not found")
-        if persist_kin: save_kin_for_dir(save_kinematics, r.get("kinematics") or DEFAULT_KINEMATICS, data_dir)
         data["active_robot"] = robot_id
         _atomic_write(p, data)
+        if persist_kin: save_kin_for_dir(save_kinematics, r.get("kinematics") or DEFAULT_KINEMATICS, data_dir)
         return _normalized_robot_snap(r)
 
 
@@ -486,12 +470,22 @@ def _rewrite_deleted_floor_entries(robots: list, deleted_fid: str, fallback_fid:
         if isinstance(entry, dict) and entry.get("default_floor") == deleted_fid:
             entry["default_floor"], entry["updated_at"], changed = fallback_fid, _utc_now(), True
     return changed
+def _load_robots_readonly(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("robots"), list) else None
 def clear_deleted_floor_refs(deleted_fid: str, fallback_fid: str, data_dir: str = None) -> int:
     """Re-point any robot profiles whose default_floor references a deleted floor."""
-    try:
-        if not has_robots_file(data_dir): return 0
-        with _ROBOTS_LOCK:
-            p, data = _load_or_seed_locked(data_dir)
-            if not _rewrite_deleted_floor_entries(data["robots"], deleted_fid, fallback_fid): return 0
-            _atomic_write(p, data); return 1
-    except Exception: return 0
+    if not has_robots_file(data_dir): return 0
+    with _ROBOTS_LOCK:
+        p = _robots_path(data_dir)
+        data = _load_robots_readonly(p)
+        if data is None:
+            import logging
+            logging.getLogger("robot_profiles").warning("Skipping deleted-floor ref cleanup: %s is corrupt or unreadable", p)
+            return 0
+        if not _rewrite_deleted_floor_entries(data["robots"], deleted_fid, fallback_fid): return 0
+        _atomic_write(p, data); return 1

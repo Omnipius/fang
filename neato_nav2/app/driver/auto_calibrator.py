@@ -230,10 +230,8 @@ class AutoCalibrator:
         if th is not None and th.is_alive() and th is not threading.current_thread(): th.join(timeout=2.0)
 
     def _begin_auto_cal_locked(self, driver) -> bool:
-        if self.active or getattr(driver, "busy_maneuver", None):
-            return False
-        driver.busy_maneuver = "auto_cal"
-        self.active, self.error, self._driver = True, "", driver
+        if self.active or getattr(driver, "busy_maneuver", None) or not self._prepare_run_sync(driver, False)[0]: return False
+        driver.busy_maneuver, self.active, self.error, self._driver = "auto_cal", True, "", driver
         self.phase, self.message = "starting", "Starting autonomous calibration"
         self._stop_ev.clear()
         cancel_ev = getattr(driver, "goal_cancel_ev", None)
@@ -241,14 +239,11 @@ class AutoCalibrator:
         self._thread = threading.Thread(target=self.run_sync, args=(driver, False, True), daemon=True)
         self._thread.start()
         return True
-
     def start(self, driver):
         clk = getattr(driver, "ctrl_lock", None)
-        if clk is not None and not clk.acquire(blocking=False):
-            return False
+        if clk is not None and not clk.acquire(blocking=False): return False
         try:
-            with self._lock:
-                return self._begin_auto_cal_locked(driver)
+            with self._lock: return self._begin_auto_cal_locked(driver)
         finally:
             if clk is not None: clk.release()
 
@@ -476,9 +471,16 @@ class AutoCalibrator:
         if getattr(driver, "busy_maneuver", None) == "auto_cal":
             driver.busy_maneuver = None
 
+    def _abort_owned_cal(self, driver, msg: str):
+        self._release_auto_cal_busy(driver)
+        ph = "cancelled" if self._stop_ev.is_set() else "error"
+        self._set_state(ph, f"Auto-calibration {ph}: {msg}", active=False)
+
     def _exec_run_under_lock(self, driver, _owns_busy: bool) -> dict:
         ok, msg = cal_under_lock_ready(self, driver, _owns_busy)
-        if not ok: return {"success": False, "message": msg}
+        if not ok:
+            if _owns_busy: self._abort_owned_cal(driver, msg)
+            return {"success": False, "message": msg}
         driver.busy_maneuver = "auto_cal"
         try: return self._exec_run_phases(driver, load_kinematics())
         except Exception as exc:
@@ -492,9 +494,7 @@ class AutoCalibrator:
         if cal_entry_busy(driver, _owns_busy): return {"success": False, "message": "Driver busy with another maneuver"}
         ok, msg = self._prepare_run_sync(driver, clear_stop)
         if not ok:
-            if _owns_busy:
-                self._release_auto_cal_busy(driver)
-                self._set_state("error", f"Auto-calibration aborted: {msg}", active=False)
+            if _owns_busy: self._abort_owned_cal(driver, msg)
             return {"success": False, "message": msg}
         with (getattr(driver, "ctrl_lock", None) or nullcontext()):
             return self._exec_run_under_lock(driver, _owns_busy)

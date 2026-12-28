@@ -144,12 +144,21 @@ def _with_floor_lock(fn, *args) -> tuple:
         _MAPPING_OP_LOCK.release()
 
 
+def _floor_err_status(exc: Exception) -> int:
+    if isinstance(exc, KeyError): return 404
+    if isinstance(exc, RuntimeError): return 409
+    if isinstance(exc, OSError): return 500
+    return 400
+
+
 def _create_floor_locked(mgr, name: str, floor_id: str) -> tuple:
     try:
         entry = create_floor(name, floor_id)
     except ValueError as exc:
         msg = str(exc)
         return {"error": msg}, (409 if "exists" in msg.lower() else 400)
+    except (RuntimeError, OSError) as exc:
+        return {"error": str(exc)}, _floor_err_status(exc)
     _refresh_mqtt(mgr)
     return {"success": True, "floor": entry}, 201
 
@@ -157,10 +166,8 @@ def _create_floor_locked(mgr, name: str, floor_id: str) -> tuple:
 def _rename_floor_locked(mgr, floor_id: str, name: str) -> tuple:
     try:
         entry = rename_floor(floor_id, name)
-    except KeyError as exc:
-        return {"error": str(exc)}, 404
-    except ValueError as exc:
-        return {"error": str(exc)}, 400
+    except (KeyError, ValueError, RuntimeError, OSError) as exc:
+        return {"error": str(exc)}, _floor_err_status(exc)
     _refresh_mqtt(mgr)
     return {"success": True, "floor": entry}, 200
 
@@ -168,10 +175,9 @@ def _rename_floor_locked(mgr, floor_id: str, name: str) -> tuple:
 def _delete_floor_locked(mgr, floor_id: str) -> tuple:
     try:
         res = delete_floor(floor_id)
-    except KeyError as exc:
-        return {"error": str(exc)}, 404
-    except ValueError as exc:
-        return {"error": str(exc)}, 409
+    except (KeyError, ValueError, RuntimeError, OSError) as exc:
+        status = 409 if isinstance(exc, ValueError) else _floor_err_status(exc)
+        return {"error": str(exc)}, status
     _refresh_mqtt(mgr)
     return {"success": True, **res}, 200
 

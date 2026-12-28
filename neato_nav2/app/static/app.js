@@ -108,9 +108,9 @@ function restoreToastFocus(box, hadFocus) {
   if (hadFocus) document.getElementById('btn_toast_close')?.focus?.();
 }
 function syncToastHost(box) {
-  const host = openDialogModalEl() || document.body;
-  if (!host || typeof host.appendChild !== 'function' || box.parentElement === host) return { moved: false, hadFocus: false };
   const hadFocus = !!box.contains?.(document.activeElement);
+  const host = openDialogModalEl() || document.body;
+  if (!host || typeof host.appendChild !== 'function' || box.parentElement === host) return { moved: false, hadFocus };
   host.appendChild(box);
   return { moved: true, hadFocus };
 }
@@ -782,7 +782,7 @@ function syncRobotActionButtons() {
   setRobotBtnState('btn_robot_edit', robotActionsBusy || !hasActive, robotEditTitle(robotActionsBusy, hasActive));
   const dfSel = document.getElementById('robot_default_floor');
   if (dfSel) dfSel.disabled = !hasActive || robotActionsBusy || defaultFloorInFlight;
-  ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, floorSwitchInFlight));
+  ['btn_calib', 'btn_tuning', 'btn_onboard_calib', 'btn_robot_add'].forEach((id) => setBtnDisabled(id, floorSwitchInFlight || deleteOpInFlight));
 }
 function syncFloorSelectLock(flags) {
   const busy = floorSwitchInFlight || deleteOpInFlight || flags.active || flags.stopping || flags.inMap || flags.docking || flags.calibOn;
@@ -795,6 +795,10 @@ function syncFloorSelectLock(flags) {
 function syncTuningIfOpen() {
   if (tuningModalOpen()) syncTuningButtons(tuningBusy);
 }
+function syncDeleteOpLock() {
+  if (!deleteOpInFlight) return;
+  ['btn_clean_sel', 'btn_clean_all', 'btn_map_home', 'btn_remap_home', 'btn_dock', 'btn_preview', 'btn_sim'].forEach((id) => setBtnDisabled(id, true));
+}
 function syncButtonStates() {
   const s = st.status || {}, m = st.mission || {};
   const flags = missionActionFlags(m.state || 'idle');
@@ -802,9 +806,10 @@ function syncButtonStates() {
   const engaged = !!s.engaged;
   syncMissionButtons(m.state || 'idle');
   syncMapStopButtons(inMap);
+  syncDeleteOpLock();
   setBtnDisabled('btn_undock', !engaged || !s.ext_pwr);
   setBtnDisabled('btn_disengage', !engaged);
-  setBtnDisabled('btn_engage', engaged || inMap || flags.calibOn || floorSwitchInFlight || floorReloadDirty);
+  setBtnDisabled('btn_engage', engaged || inMap || flags.calibOn || floorSwitchInFlight || deleteOpInFlight || floorReloadDirty);
   syncFloorSelectLock(flags);
   syncCalibButtons(engaged);
   syncFloorDeleteButton();
@@ -2085,7 +2090,7 @@ function recordOverlayVersions(res) {
   }
 }
 function handleStalePlanRes(msg) {
-  clearPreviewStats();
+  clearPlanOverlays();
   setPlanStatsLive('polite');
   setFoot(msg);
 }
@@ -3050,12 +3055,18 @@ function draw() {
   if (viewRotated) ctx.restore();
 }
 
+function resetPoseDraftOnPinch() {
+  if (!poseDraft) return;
+  poseDraft = null;
+  if (mode === 'set_pose') setFoot(SET_POSE_HINT);
+  draw();
+}
 function beginPinch(ax, ay, bx, by) {
   const midX = (ax + bx) / 2, midY = (ay + by) / 2;
   pinchStartDist = Math.hypot(bx - ax, by - ay) || 1;
   pinchStartZoom = zoomFactor;
   pinchAnchor = captureZoomAnchor(midX, midY);
-  poseDraft = null;
+  resetPoseDraftOnPinch();
   clearDragPanState();
   suppressClickUntil = Date.now() + 400;
 }

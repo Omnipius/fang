@@ -346,29 +346,23 @@ def _rotate_trinary_grid(tri: np.ndarray, meta: dict) -> tuple:
     return out, min_x, min_y
 
 
-def _write_canonical_yaml(yaml_path: str, img_name: str, meta: dict, ox: float, oy: float) -> None:
-    from web.atomic_io import atomic_write_text
+def _format_canonical_yaml(img_name: str, meta: dict, ox: float, oy: float) -> str:
     res = float(meta.get("resolution", 0.05))
-    yaml_txt = (
+    return (
         f"image: {_format_yaml_image(img_name)}\nmode: {_map_mode(meta)}\nresolution: {res}\n"
         f"origin: [{ox:.4f}, {oy:.4f}, 0.0]\nnegate: {int(meta.get('negate', 0))}\n"
         f"occupied_thresh: {float(meta.get('occupied_thresh', 0.65))}\n"
         f"free_thresh: {float(meta.get('free_thresh', 0.196))}\n"
     )
-    atomic_write_text(yaml_path, yaml_txt)
-
-
+def _write_canonical_yaml(yaml_path: str, img_name: str, meta: dict, ox: float, oy: float) -> None:
+    from web.atomic_io import atomic_write_text
+    atomic_write_text(yaml_path, _format_canonical_yaml(img_name, meta, ox, oy))
 def _write_canonical_map(pgm_path: str, yaml_path: str, tri: np.ndarray, meta: dict, ox: float, oy: float) -> None:
-    from web.atomic_io import atomic_save_pgm, atomic_write_bytes
-    with open(pgm_path, "rb") as orig_fp:
-        orig_bytes = orig_fp.read()
-    atomic_save_pgm(pgm_path, tri)
+    from PIL import Image
+    from web.atomic_io import atomic_write_pgm_yaml_pair
     canon_meta = {**meta, "mode": "trinary", "negate": 0, "occupied_thresh": 0.65, "free_thresh": 0.196}
-    try:
-        _write_canonical_yaml(yaml_path, os.path.basename(pgm_path), canon_meta, ox, oy)
-    except Exception:
-        atomic_write_bytes(pgm_path, orig_bytes)
-        raise
+    yaml_txt = _format_canonical_yaml(os.path.basename(pgm_path), canon_meta, ox, oy)
+    atomic_write_pgm_yaml_pair(pgm_path, Image.fromarray(tri, mode="L"), yaml_path, yaml_txt)
 
 
 def _map_files_exist(pgm_path: str, yaml_path: str) -> bool:

@@ -107,20 +107,30 @@ def _restore_backup(dst_a: str, bak_a: str) -> None:
         return
     try:
         os.replace(bak_a, dst_a)
-    except OSError:
-        pass
+    except OSError as exc:
+        import logging
+        logging.getLogger("web.atomic_io").warning("Failed to restore %s from %s: %s", dst_a, bak_a, exc)
+
+
+def _copy_backup_fsync(src: str, dst: str) -> None:
+    with open(src, "rb") as sfp, open(dst, "wb") as dfp:
+        shutil.copyfileobj(sfp, dfp)
+        _fsync_quiet(dfp)
 
 
 def _backup_existing(dst_a: str) -> str:
     if not os.path.isfile(dst_a):
         return ""
     bak_a = tmp_path_for(dst_a, ".bak")
-    os.replace(dst_a, bak_a)
+    try:
+        os.link(dst_a, bak_a)
+    except OSError:
+        _copy_backup_fsync(dst_a, bak_a)
     return bak_a
 
 
 def replace_file_pair_with_rollback(tmp_a: str, tmp_b: str, dst_a: str, dst_b: str) -> None:
-    """Atomically swap a pair of staged files using same-filesystem backup rename on rollback."""
+    """Atomically swap a pair of staged files while keeping dst_a live via hardlink/copy backup."""
     bak_a = _backup_existing(dst_a)
     try:
         os.replace(tmp_a, dst_a)
